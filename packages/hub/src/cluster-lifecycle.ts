@@ -48,12 +48,13 @@ import {
   type ClusterSyncVaultPayload,
 } from "./cluster-sync.js";
 import { MANAGED_IDENTITY_DIRECTORY_KEY } from "./identity-files.js";
+import { verifyStagedHealthMeta } from "./cluster-sync-extras.js";
 import {
   BUILTIN_MEMORY_FAILOVER_PAUSE_FILE,
   CLUSTER_CONFLICT_CORE_FILES,
   CLUSTER_SYNC_SQLITE_DBS,
   CLUSTER_SYNC_SQLITE_WAL_SHM,
-  CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS,
+  clearStalePromotionFiles,
   enforceConnectionRuntimePermissions,
   verifyReplicaBuiltinMemoryMeta,
 } from "./cluster-sync-paths.js";
@@ -302,6 +303,7 @@ export async function applyReplicaForPromotion(
   }
   const replicaDb = path.join(replicaDir, "kulo.sqlite");
   if (!fs.existsSync(replicaDb)) throw new Error("备用副本缺少核心数据库，无法提升为主机。");
+  verifyStagedHealthMeta(replicaDir, replicaState.healthMeta);
   for (const dbName of CLUSTER_SYNC_SQLITE_DBS) {
     const dbFile = path.join(replicaDir, dbName);
     if (fs.existsSync(dbFile)) verifySqliteFile(dbFile);
@@ -364,9 +366,7 @@ export async function applyReplicaForPromotion(
 
   // Stage 2: Clean stale SQLite WAL/SHM/cache/backups & non-destructively copy replica -> hub/
   writeTransition("copying");
-  for (const stale of CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS) {
-    fs.rmSync(path.join(paths.hubStateDir, stale), { recursive: true, force: true });
-  }
+  clearStalePromotionFiles(paths.hubStateDir);
   // Remove stale managed identity/skills/connection-runtime directories before copying exact replicated snapshot
   for (const dir of ["identity", "skills", "connection-runtime"] as const) fs.rmSync(path.join(paths.hubStateDir, dir), { recursive: true, force: true });
 

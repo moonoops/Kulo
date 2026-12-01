@@ -22,6 +22,20 @@ export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [
   "conversation-history.sqlite-shm",
   "backups",
 ];
+
+export function clearStalePromotionFiles(stateDir: string): void {
+  // Delivery errors and badges belong to the previous primary's registrations.
+  const cacheDir = path.join(stateDir, "cache");
+  const cache = fs.lstatSync(cacheDir, { throwIfNoEntry: false });
+  if (cache) {
+    if (!cache.isDirectory()) throw new Error("Unsafe Hub cache directory during promotion.");
+    fs.rmSync(path.join(cacheDir, "apns-runtime-state.json"), { force: true });
+  }
+  for (const stale of CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS) {
+    fs.rmSync(path.join(stateDir, stale), { recursive: true, force: true });
+  }
+}
+
 export const CLUSTER_CONFLICT_CORE_FILES: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS,
   ...CLUSTER_SYNC_SQLITE_WAL_SHM,

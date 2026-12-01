@@ -1,4 +1,5 @@
 import { openTestHub } from "./helpers/secure-hub.js";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,6 +73,20 @@ function tlsRequest(
     req.on("error", reject);
     req.end(body === undefined ? undefined : JSON.stringify(body));
   });
+}
+
+async function pairIphone(f: Awaited<ReturnType<typeof fixture>>) {
+  const inviteResponse = await f.request("/api/mobile/invitations", "POST", { name: "iPhone 16 Pro" });
+  expect(inviteResponse.status).toBe(201);
+  const invite = await inviteResponse.json() as MobileInvitation;
+  const data = JSON.parse(Buffer.from(new URL(invite.qrValue).searchParams.get("data")!, "base64url").toString()) as MobileInvitationData;
+  const paired = await tlsRequest(f.origin, "/api/mobile/pair", "POST", {
+    invitationId: data.invitationId, invitationToken: data.invitationToken,
+    installationId: randomUUID(), attemptId: randomUUID(), deviceName: "iPhone 16 Pro",
+    info: { hostname: "iphone-16-pro", platform: "ios", arch: "arm64", release: "18.3", cpu: "A18 Pro", memoryBytes: 0, ips: [], model: "iPhone17,1" },
+  });
+  expect(paired.status).toBe(200);
+  return JSON.parse(paired.data) as MobilePairingProfile;
 }
 
 async function registeredEnv(origin: string, profile: MobilePairingProfile, lease: string) {
@@ -156,7 +171,11 @@ describe.skipIf(!fs.existsSync(executable))("real mobile TLS Hub integration", (
     const f = await fixture();
     expect((await f.request("/api/mobile/pair", "POST", f.pairBody, "")).status).toBe(403);
     const info = await tlsRequest(f.origin, "/api/mobile/info");
-    expect(JSON.parse(info.data).hubId).toBe(f.data.hubId);
+    expect(info.status).toBe(200);
+    expect(JSON.parse(info.data)).toMatchObject({
+      hubId: f.data.hubId, supportsPresence: true,
+      capabilities: expect.arrayContaining(["push-v1", "presence-v1", "apple-health-v1"]),
+    });
     const paired = await tlsRequest(f.origin, "/api/mobile/pair", "POST", f.pairBody);
     expect(paired.status).toBe(200);
     const profile = JSON.parse(paired.data) as MobilePairingProfile;
@@ -503,27 +522,100 @@ describe.skipIf(!fs.existsSync(executable))("real mobile TLS Hub integration", (
     expect(removeRes.status).toBe(200);
   });
 
+  it("enforces owner, paired mobile and iOS source permissions on push and Apple Health routes", async () => {
+    const f = await fixture();
+    const paired = await tlsRequest(f.origin, "/api/mobile/pair", "POST", f.pairBody);
+    expect(paired.status).toBe(200);
+    const android = JSON.parse(paired.data) as MobilePairingProfile;
+    const ios = await pairIphone(f);
+    const push = "/api/mobile/push", health = "/api/assistant/health";
+
+    for (const [method, route, body] of [
+      ["GET", push + "/config"], ["PUT", push + "/config", { enabled: false }], ["DELETE", push + "/config"],
+      ["GET", health + "/config"], ["PUT", health + "/config", { enabled: true }],
+      ["GET", health + "/status"], ["GET", health + "/summary"], ["DELETE", `${health}/sources/${ios.deviceId}`],
+      ["POST", health + "/clear", { confirm: true, expectedClearEpoch: 0 }],
+    ] as const) {
+      for (const peer of [ios, android]) {
+        const denied = await tlsRequest(f.origin, route, method, body, peer.clientToken);
+        expect(denied.status, `${peer.name} ${method} ${route}`).toBe(403);
+      }
+      expect((await f.request(route, method, body)).status, `owner ${method} ${route}`).toBe(200);
+    }
+
+    const testPush = await f.request(push + "/test", "POST", {});
+    expect(testPush.status).toBe(409);
+    expect(await testPush.json()).toMatchObject({ code: "apns_not_configured" });
+    for (const [peer, token] of [[ios, "01".repeat(32)], [android, "02".repeat(32)]] as const) {
+      const registration = { environment: "sandbox", bundleId: "io.kulo.app", apnsToken: token };
+      const activity = { environment: "sandbox", ticketId: "test-ticket", activityId: "test-activity", pushToken: token };
+      for (const [method, route, body] of [
+        ["POST", push + "/register", registration], ["GET", push + "/status"],
+        ["POST", push + "/live-activity", activity], ["DELETE", push + "/live-activity/test-ticket"],
+        ["DELETE", push + "/register"],
+      ] as const) {
+        expect((await f.request(route, method, body)).status, `owner ${method} ${route}`).toBe(403);
+        const allowed = await tlsRequest(f.origin, route, method, body, peer.clientToken);
+        expect(allowed.status, `${peer.name} ${method} ${route}`).toBe(200);
+      }
+      const testPush = await tlsRequest(f.origin, push + "/test", "POST", {}, peer.clientToken);
+      expect(testPush.status).toBe(409);
+      expect(JSON.parse(testPush.data)).toMatchObject({ code: "apns_not_configured" });
+    }
+
+    const batch = { sourceKind: "ios", batchId: randomUUID(), contentHash: "test-batch", clearEpoch: 1, syncedAt: Date.now() };
+    for (const [method, route, body] of [
+      ["GET", health + "/sync-state"], ["POST", health + "/ingest", batch], ["DELETE", health + "/self"],
+    ] as const) {
+      expect((await f.request(route, method, body)).status, `owner ${method} ${route}`).toBe(403);
+      const denied = await tlsRequest(f.origin, route, method, body, android.clientToken);
+      expect(denied.status, `Android ${method} ${route}`).toBe(403);
+      expect(JSON.parse(denied.data)).toMatchObject({ error: "health_ios_source_required" });
+      const allowed = await tlsRequest(f.origin, route, method, body, ios.clientToken);
+      expect(allowed.status, `iOS ${method} ${route}`).toBe(200);
+    }
+  });
+
+  it("revokes a removed iPhone's push registration and preserves its Health history until the owner deletes the source", async () => {
+    const f = await fixture();
+    const ios = await pairIphone(f);
+    const push = "/api/mobile/push", health = "/api/assistant/health";
+    const mobile = (route: string, method = "GET", body?: unknown) => tlsRequest(f.origin, route, method, body, ios.clientToken);
+    const registered = await mobile(push + "/register", "POST", {
+      apnsToken: "01".repeat(32), environment: "sandbox", bundleId: "io.kulo.app",
+    });
+    expect(registered.status).toBe(200);
+    expect(JSON.parse(registered.data)).toMatchObject({ registered: true, deviceId: ios.deviceId });
+    expect((await f.request(health + "/config", "PUT", { enabled: true })).status).toBe(200);
+    const now = Date.now();
+    const localDate = new Date(now).toISOString().slice(0, 10);
+    const ingested = await mobile(health + "/ingest", "POST", {
+      batchId: randomUUID(), contentHash: "steps-before-unpair", clearEpoch: 0, syncedAt: now, sourceKind: "ios",
+      dailyMetrics: [{ metric: "steps", category: "activity", unit: "count", sum: 120, computedAt: now, localDate, timezone: "UTC" }],
+    });
+    expect(ingested.status).toBe(200);
+    expect(JSON.parse(ingested.data)).toMatchObject({ accepted: { dailyMetrics: 1 } });
+
+    expect((await f.request(`/api/devices/${ios.deviceId}`, "DELETE")).status).toBe(200);
+    expect((await mobile(push + "/status")).status).toBe(401);
+    expect((await mobile(health + "/sync-state")).status).toBe(401);
+    expect(await (await f.request(push + "/config")).json()).toMatchObject({ registeredDevices: [] });
+    expect(await (await f.request(health + "/status")).json()).toMatchObject({
+      totalDays: 1, sources: [{ sourceDeviceId: ios.deviceId, sampleDays: 1 }],
+    });
+    expect(await (await f.request(health + "/summary?date=" + localDate)).json()).toMatchObject({
+      dailyMetrics: [{ localDate, metric: "steps", sum: 120 }],
+    });
+    expect((await f.request(`${health}/sources/${ios.deviceId}`, "DELETE")).status).toBe(200);
+    expect(await (await f.request(health + "/status")).json()).toMatchObject({ totalDays: 0, sources: [] });
+  });
+
   it("identifies paired iOS devices with deviceKind='ios' and empty capabilities while preserving Android compatibility", async () => {
     const f = await fixture();
     // Pair Android device first
     const androidProfile = JSON.parse((await tlsRequest(f.origin, "/api/mobile/pair", "POST", f.pairBody)).data) as MobilePairingProfile;
 
-    // Issue a second mobile invitation and pair an iPhone (platform: "ios")
-    const iosInviteRes = await f.request("/api/mobile/invitations", "POST", { name: "iPhone 16 Pro" });
-    expect(iosInviteRes.status).toBe(201);
-    const iosInvite = await iosInviteRes.json() as MobileInvitation;
-    const iosData = JSON.parse(Buffer.from(new URL(iosInvite.qrValue).searchParams.get("data")!, "base64url").toString()) as MobileInvitationData;
-    const iosPairBody = {
-      invitationId: iosData.invitationId,
-      invitationToken: iosData.invitationToken,
-      installationId: "9b2a4d11-1c35-48c7-8d2e-742209876543",
-      attemptId: "3d8c91a4-7b02-4ef1-9c44-112233445566",
-      deviceName: "iPhone 16 Pro",
-      info: { hostname: "iphone-16-pro", platform: "ios", arch: "arm64", release: "18.3", cpu: "A18 Pro", memoryBytes: 0, ips: [], model: "iPhone17,1" },
-    };
-    const iosPaired = await tlsRequest(f.origin, "/api/mobile/pair", "POST", iosPairBody);
-    expect(iosPaired.status).toBe(200);
-    const iosProfile = JSON.parse(iosPaired.data) as MobilePairingProfile;
+    const iosProfile = await pairIphone(f);
 
     // Connect iOS env with platform: "ios", capabilities: []
     const iosLease = JSON.parse((await tlsRequest(f.origin, "/api/mobile/connection/lease", "POST", {}, iosProfile.clientToken)).data).lease as string;

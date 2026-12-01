@@ -90,6 +90,23 @@ export {
 } from "./tool-step-summary.js";
 export { startKuloHubServer, type KuloHubServer, type KuloHubServerOptions } from "./server.js";
 export {
+  ApnsSender,
+  fitApnsPayload,
+  type ApnsCredentials,
+  type ApnsPayload,
+  type ApnsSendRequest,
+  type ApnsSendResult,
+} from "./apns-sender.js";
+export {
+  ApnsStore,
+  ApnsStoreError,
+  type ApnsDeviceState,
+  type ApnsStoreOptions,
+  type StoredApnsDevice,
+  type StoredApnsLiveActivity,
+} from "./apns-store.js";
+export { ApnsPushRuntime, createApnsRuntime, type ApnsRuntimeOptions } from "./apns-runtime.js";
+export {
   ExternalAgentQuotaService,
   QUOTA_AUTO_FAILURE_BACKOFF_MS,
   QUOTA_MAX_GLOBAL_CONCURRENCY,
@@ -352,6 +369,23 @@ export {
 } from "./session-notifications.js";
 export { SparkMailService, type SparkMailServiceHost } from "./connectors/spark-mail-service.js";
 export {
+  APPLE_HEALTH_EXPORT_SOURCE_ID,
+  AppleHealthStore,
+  AppleHealthStoreError,
+  type AppleHealthCoverage,
+  type AppleHealthQueryAction,
+  type AppleHealthQueryOptions,
+} from "./connectors/apple-health-store.js";
+export { AppleHealthService, type AppleHealthServiceOptions } from "./connectors/apple-health-service.js";
+export {
+  AppleHealthImportError,
+  AppleHealthImportManager,
+  type AppleHealthImportLimits,
+  type HealthImportWorkerInput,
+  type HealthImportWorkerMessage,
+} from "./connectors/apple-health-import.js";
+export { createHealthToolsExtension } from "./tools-health.js";
+export {
   DEFAULT_HA_ANNOUNCE_CONFIG,
   HomeAssistantService,
   assertSafeHaServiceCall,
@@ -428,6 +462,14 @@ export {
   type StandbyReplicaState,
   type StandbyReplicatorConfig,
 } from "./cluster-sync.js";
+export {
+  CLUSTER_APNS_FILES,
+  CLUSTER_APNS_HEALTH_CAPABILITY,
+  CLUSTER_SYNC_EXTRA_SQLITE_DBS,
+  CLUSTER_SYNC_SQLITE_DBS,
+  SUPPORTED_STANDBY_SYNC_CAPABILITIES,
+} from "./cluster-sync-paths.js";
+export type { AppleHealthClusterMeta } from "./cluster-sync-extras.js";
 export {
   ClusterFenceMonitor,
   applyReplicaForPromotion,

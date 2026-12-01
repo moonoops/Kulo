@@ -205,8 +205,11 @@ export function validateSnapshotForStaging(
 }
 
 export function verifyStagedHealthMeta(stageDir: string, expected: AppleHealthClusterMeta | undefined): void {
-  if (!expected) return;
   const dbPath = path.join(stageDir, "health.sqlite");
+  if (!expected) {
+    if (fs.lstatSync(dbPath, { throwIfNoEntry: false })) throw new Error("备用健康数据库缺少同步校验信息。");
+    return;
+  }
   const { sha256 } = sha256File(dbPath);
   if (sha256 !== expected.sha256) throw new Error("备用健康数据库的文件摘要校验失败。");
   assertSameHealthGeneration(readHealthBackupMeta(dbPath, sha256), expected);

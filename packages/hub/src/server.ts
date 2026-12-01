@@ -97,6 +97,7 @@ export interface KuloHubServer {
   readonly mcpAppSandboxUrl?: string;
   /** Actively check cluster fence and peers (for example after OS wake from sleep). */
   probeConnection(): void;
+  reloadApnsFromDisk(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -321,7 +322,9 @@ export async function startKuloHubServer(
     getClusterEpoch: () => devices.clusterEpoch,
     hasRemoteStandbys: () => devices.hasRemoteStandbys(),
     getEffectiveIdentityDir: () => hub.getEffectiveIdentityDir(),
-    backupSqliteDb: (name, destPath) => hub.backupSyncSqlite(name, destPath), getBuiltinMemoryMeta: () => hub.memoryRuntime.builtinMemory.getClusterMeta(),
+    backupSqliteDb: (name, destPath) => hub.backupSyncSqlite(name, destPath),
+    getBuiltinMemoryMeta: () => hub.memoryRuntime.builtinMemory.getClusterMeta(),
+    getHealthMeta: () => hub.appleHealth.getClusterMeta(),
     readVaultEntries: async () => (await hub.connectionManager.localVault?.entries()) ?? [],
     getSenderKeys: () => {
       if (!clusterKeys) throw new ClusterSyncHttpError(503, "cluster_keys_unavailable", "主机同步密钥尚未就绪。");
@@ -1780,6 +1783,7 @@ export async function startKuloHubServer(
       if (closing) return;
       void fenceMonitor.checkNow();
     },
+    reloadApnsFromDisk: () => apnsRuntime.reloadFromDisk(),
     close: async () => {
       closing = true;
       closeStreams();

@@ -7,7 +7,7 @@ import {
   type ConnectionRecordView, type ConnectionSaveRequest, type ConnectionSecrets, type ConnectionSetupInput,
   type ConnectionTestResult, type ConnectionUseOperation, type ConnectionUseResult, type ConnectionWorkspaceSnapshot, type ExecutionTrustMode,
 } from "@kulo/protocol";
-import { LocalConnectionVault } from "./connection-vault.js";
+import { hasRequiredStartupSecrets, LocalConnectionVault } from "./connection-vault.js";
 import { LocalConnectionExecutor, type ConnectionExecutionBackend, type ConnectionHostScan } from "./connection-execution.js";
 import { classifySshExecutionFailure, classifySshScanFailure } from "./connection-ssh-diagnostics.js";
 import {
@@ -34,13 +34,9 @@ export type DeviceSshConnectionEvent = {
   type: "identity-changed" | "credentials-rotated" | "host-mismatch" | "verified";
   connectionId: string;
 };
-export interface ConnectionVault {
-  get(ref: string): Promise<Record<string, string> | undefined>;
-  set(ref: string, fields: Record<string, string>): Promise<void>;
-  delete(ref: string): Promise<void>;
-  entries(): Promise<Array<{ ref: string; fields: Record<string, string> }>>;
+export interface ConnectionVault extends Pick<LocalConnectionVault, "get" | "set" | "delete" | "entries" | "ready"> {
   refs?(): Promise<string[]>;
-  ready(): Promise<{ available: boolean; error?: string }>;
+  storedRefs?(): Promise<string[]>;
 }
 interface StoredConnection extends ConnectionRecordView {
   credentialRef?: string;
@@ -89,7 +85,6 @@ export class KuloConnections {
   readonly #readableInformation = new Set<string>();
   readonly #mcpOAuthAuthorized = new Set<string>();
   readonly #applicationProbes = new Map<string, { revision: number; at: number; connected: boolean; error?: string }>();
-  #vaultState: { available: boolean; error?: string } = { available: true };
   #getExecutionTrustMode: () => ExecutionTrustMode = () => "sandboxed";
   #getBlockedEnvNames: () => Iterable<string> = () => [];
   #initialized = false; #closed = false;
@@ -278,9 +273,13 @@ export class KuloConnections {
   }
   async initialize(): Promise<void> {
     if (this.#initialized) return;
-    this.#vaultState = await this.#vault.ready();
-    if (Object.values(this.#doc.connections).some((record) => record.hasCredential || record.kind === "mcp") || this.#vault.refs && (await this.#vault.refs()).length > 0) {
-      if (!this.#vaultState.available) fail(this.#vaultState.error ?? "本地凭据库无法解锁。", "connection_vault_unavailable", 503);
+    const state = await this.#vault.ready();
+    const needsVault = Object.values(this.#doc.connections).some((record) => record.hasCredential || record.kind === "mcp");
+    if (!state.available) {
+      if (needsVault || await hasRequiredStartupSecrets(this.#vault).catch(() => true)) {
+        fail(state.error ?? "本地凭据库无法解锁。", "connection_vault_unavailable", 503);
+      }
+    } else if (needsVault || this.#vault.refs && (await this.#vault.refs()).length > 0) {
       try { for (const { ref, fields } of await this.#vault.entries()) this.#rememberStoredEntry(ref, fields); }
       catch { fail("本地凭据库无法解锁，请检查系统密钥库。", "connection_vault_unavailable", 503); }
     }

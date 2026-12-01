@@ -2,21 +2,29 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLUSTER_AUTH_HEADER,
   ClusterNonceGuard,
+  createClusterAuthHeader,
   parseClusterAuthHeader,
+  verifyAndDecryptClusterEnvelope,
+  type ClusterEncryptedEnvelope,
 } from "@kulo/env";
+import { ApnsPushConfigViewSchema } from "@kulo/protocol";
 import {
+  ApnsStore,
   AssistantLedger,
+  CLUSTER_APNS_FILES,
+  CLUSTER_APNS_HEALTH_CAPABILITY,
   ClusterSyncHttpError,
   ClusterSyncService,
   ConnectionVaultError,
   KuloIdentityFiles,
   LocalConnectionVault,
+  SUPPORTED_STANDBY_SYNC_CAPABILITIES,
   StandbyReplicator,
   applyReplicaForPromotion,
   createStandbyVaultNamespace,
@@ -24,10 +32,17 @@ import {
   readReplicaState,
   recoverInterruptedClusterTransition,
   resolveClusterPaths,
+  resolveHubConfig,
+  startKuloHubServer,
+  type ClusterSyncManifest,
   type ConnectionVaultKeyStore,
+  type KuloHub,
 } from "@kulo/hub";
+import { MobileConnector } from "../packages/hub/src/mobile-connector.js";
 import { resolveEffectiveIdentityDir } from "../packages/hub/src/settings.js";
 import { isSafeSyncRelativePath } from "../packages/hub/src/cluster-sync.js";
+import { fetchWithHubAuth, HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
+import { openTestHub } from "./helpers/secure-hub.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -59,6 +74,74 @@ class MemoryKeyStore implements ConnectionVaultKeyStore {
     if (!key) throw new ConnectionVaultError("connection_vault_key_missing");
     return Buffer.from(key);
   }
+}
+
+async function mobileSyncNode(id: string) {
+  const paths = resolveClusterPaths(tempDir(`kulo-sync-${id}-`));
+  const keyStore = new MemoryKeyStore();
+  const keys = await ensureLocalClusterKeys({ ...paths, keyStore });
+  async function openHub() {
+    const stateDir = paths.hubStateDir;
+    const hub = await openTestHub({
+      connectionVault: new LocalConnectionVault({ stateDir, keyStore }),
+      config: { stateDir, identityDir: path.join(stateDir, "identity"), authToken: HUB_TEST_ADMIN_TOKEN,
+        enableLocalEnv: false, memory: { ...resolveHubConfig({ stateDir }).memory, enabled: false } },
+    });
+    cleanups.push(() => hub.close());
+    return hub;
+  }
+  async function listen(hub: KuloHub) {
+    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0, clusterPaths: paths,
+      clusterKeyStore: keyStore, enableMcpAppSandboxProxy: false });
+    cleanups.push(() => server.close());
+    return server;
+  }
+  return { id, paths, keys, keyStore, openHub, listen };
+}
+
+async function mobileSyncCluster(withPhone = false) {
+  const primary = await mobileSyncNode("primary"), standby = await mobileSyncNode("standby");
+  const hubId = randomUUID(), syncToken = randomUUID(), phoneId = "paired-iphone";
+  const paired = (id: string) => ({ id, name: id, kind: "reverse-ws", rootDir: "", pairedAt: 1,
+    envToken: randomUUID(), clientToken: randomUUID() });
+  fs.writeFileSync(path.join(primary.paths.hubStateDir, "devices.json"), JSON.stringify({
+    version: 1, enabled: true, hubId, localNodeId: primary.id, primaryNodeId: primary.id,
+    preferredPrimaryNodeId: primary.id, clusterEpoch: 1, identityPublicKey: primary.keys.ed25519PublicKey,
+    devices: [
+      ...[primary, standby].map(node => ({ ...paired(node.id), standby: true, syncToken: node === standby ? syncToken : randomUUID(),
+        identityPublicKey: node.keys.ed25519PublicKey, standbyPublicKey: node.keys.x25519PublicKey })),
+      ...(withPhone ? [{ ...paired(phoneId), mobile: { invitationId: randomUUID(), installationHash: "a".repeat(64) } }] : []),
+    ],
+  }));
+  if (withPhone) {
+    const connector = vi.spyOn(MobileConnector.prototype, "ensure").mockResolvedValue({
+      hubId, spkiSHA256: "a".repeat(64), candidates: [], tailscale: { mode: "unavailable", state: "unavailable", loginAvailable: false },
+    });
+    cleanups.push(() => { connector.mockRestore(); });
+  }
+  const hub = await primary.openHub();
+  async function startReplication() {
+    const server = await primary.listen(hub);
+    const peer = new StandbyReplicator({
+      ...standby.paths, hubId, nodeId: standby.id, syncToken, keyStore: standby.keyStore,
+      getPrimaryUrl: () => server.url, getPrimaryNodeId: () => primary.id, getClusterEpoch: () => 1,
+      getPrimaryIdentityPublicKey: () => primary.keys.ed25519PublicKey, getNodeKeys: async () => standby.keys,
+    });
+    cleanups.push(() => peer.stop());
+    const manifestPath = "/api/cluster/sync/manifest";
+    const { header, nonce } = createClusterAuthHeader({ nodeId: standby.id, secret: syncToken, method: "GET", pathWithQuery: manifestPath });
+    const response = await fetch(server.url + manifestPath, { headers: { [CLUSTER_AUTH_HEADER]: header } });
+    expect(response.status).toBe(200);
+    const envelope = await response.json() as ClusterEncryptedEnvelope;
+    function readManifest(expectedResourceId: string): ClusterSyncManifest {
+      const payload = verifyAndDecryptClusterEnvelope({ envelope, expectedResourceId, expectedRequestNonce: nonce,
+        expectedHubId: hubId, expectedTargetNodeId: standby.id, expectedMinEpoch: 1,
+        expectedSenderIdentityPublicKey: primary.keys.ed25519PublicKey, recipientX25519PrivateDerB64: standby.keys.x25519PrivateDerB64 });
+      return JSON.parse(payload.toString("utf8"));
+    }
+    return { peer, readManifest };
+  }
+  return { primary, standby, phoneId, hub, startReplication };
 }
 
 async function startMockSyncPrimary(options: {
@@ -152,6 +235,140 @@ async function startMockSyncPrimary(options: {
 }
 
 describe("warm-standby tiered sync engine and crash-idempotent promotion", () => {
+  it("boots a promoted Hub with its replicated Health clear floor, samples, APNs registration and vault key", async () => {
+    const { primary, standby, phoneId, hub, startReplication } = await mobileSyncCluster(true);
+    const primaryDir = primary.paths.hubStateDir, promotedDir = standby.paths.hubStateDir;
+    const cacheFile = "cache/apns-runtime-state.json", importDir = "cache/health-import";
+    await hub.appleHealth.updateConfig({ enabled: true, allowedCategories: ["body"] });
+    const { clearEpoch, clearedAt } = await hub.appleHealth.clearAll(0);
+    expect(clearEpoch).toBe(1);
+    const measuredAtMs = Date.now();
+    const bodySample = { hkUuid: randomUUID(), metric: "body_mass_kg", value: 71.5, unit: "kg", measuredAtMs, timezone: "UTC" } as const;
+    const upload = await hub.appleHealth.ingest(phoneId, {
+      batchId: randomUUID(), contentHash: randomUUID(), clearEpoch, sourceKind: "ios", syncedAt: measuredAtMs, bodySamples: [bodySample],
+    });
+    expect(upload.accepted.bodySamples).toBe(1);
+    const sourceState = hub.appleHealth.getSyncState(phoneId);
+
+    const apns = new ApnsStore({ stateDir: primaryDir, connectionManager: hub.connectionManager,
+      devices: { isMobilePrincipal: id => id === phoneId }, env: {} });
+    await apns.ready;
+    const privateKeyPem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    await apns.saveConfig({ enabled: true, privateKeyPem, keyId: "A123456789", teamId: "B123456789", contentPreview: "title" });
+    const apnsToken = randomBytes(32).toString("hex");
+    apns.registerDevice(phoneId, { apnsToken, pushToStartToken: randomBytes(32).toString("hex"), environment: "sandbox", bundleId: "io.kulo.app" });
+    apns.updateDeviceState(phoneId, { pendingBadgeCount: 8, lastErrorCode: "BadDeviceToken" });
+    fs.mkdirSync(path.join(primaryDir, importDir), { recursive: true });
+    fs.writeFileSync(path.join(primaryDir, importDir, "partial.xml"), "<HealthData/>");
+
+    const getHealthMeta = vi.spyOn(hub.appleHealth, "getClusterMeta");
+    const { peer, readManifest } = await startReplication();
+    expect(getHealthMeta).toHaveBeenCalled();
+    const manifest = readManifest("manifest:" + CLUSTER_APNS_HEALTH_CAPABILITY);
+    expect(manifest.files.map(file => file.path)).toEqual(expect.arrayContaining([...CLUSTER_APNS_FILES]));
+    expect(manifest.files.map(file => file.path)).not.toContain(cacheFile);
+    expect(manifest.files.some(file => file.path.startsWith(importDir + "/"))).toBe(false);
+    const health = manifest.sqlite.find(db => db.name === "health.sqlite");
+    expect(health?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(manifest.healthMeta).toEqual({ clearTargetEpoch: clearEpoch, appliedClearEpoch: clearEpoch,
+      clearedAt, schemaVersion: 1, sha256: health!.sha256 });
+    const replica = await peer.syncForHandover(manifest.generation);
+    expect(replica.healthMeta).toEqual(manifest.healthMeta);
+    for (const file of CLUSTER_APNS_FILES) {
+      expect(fs.readFileSync(path.join(peer.replicaDir, file)).equals(fs.readFileSync(path.join(primaryDir, file)))).toBe(true);
+    }
+    for (const file of [cacheFile, importDir]) expect(fs.existsSync(path.join(peer.replicaDir, file))).toBe(false);
+    const replicaVault = new LocalConnectionVault({ stateDir: peer.replicaDir, helperStateDir: promotedDir,
+      namespaceOverride: createStandbyVaultNamespace(standby.paths.dataDir), keyStore: standby.keyStore });
+    expect((await replicaVault.get("apns:auth-key"))?.privateKey?.trim() === privateKeyPem.trim()).toBe(true);
+    await peer.stop();
+
+    fs.mkdirSync(path.join(promotedDir, importDir), { recursive: true });
+    fs.writeFileSync(path.join(promotedDir, importDir, "abandoned.xml"), "<HealthData/>");
+    fs.writeFileSync(path.join(promotedDir, "cache", "unrelated"), "host-local");
+    fs.writeFileSync(path.join(promotedDir, cacheFile), JSON.stringify({ version: 1, devices: {},
+      lastConfigError: "InvalidProviderToken", lastConfigErrorAt: Date.now() }));
+    await applyReplicaForPromotion(standby.paths, { nodeId: standby.id, targetEpoch: 2, reason: "handover",
+      primaryIdentityPublicKey: primary.keys.ed25519PublicKey, keyStore: standby.keyStore });
+    expect(fs.existsSync(path.join(promotedDir, cacheFile))).toBe(false);
+    const promotedHub = await standby.openHub();
+    const server = await standby.listen(promotedHub);
+    expect(fs.existsSync(path.join(promotedDir, importDir))).toBe(false);
+    expect(fs.readFileSync(path.join(promotedDir, "cache", "unrelated"), "utf8")).toBe("host-local");
+    expect(promotedHub.appleHealth.getSyncState(phoneId)).toEqual(sourceState);
+    const summary = promotedHub.appleHealth.query("summary", { date: new Date(measuredAtMs).toISOString().slice(0, 10) });
+    expect(summary.bodySamples).toMatchObject([{ metric: bodySample.metric, value: bodySample.value, measuredAtMs }]);
+
+    async function pushConfig() {
+      const response = await fetchWithHubAuth(server.url + "/api/mobile/push/config");
+      expect(response.status).toBe(200);
+      return ApnsPushConfigViewSchema.parse(await response.json());
+    }
+    const initial = await pushConfig();
+    expect(initial).toMatchObject({ ready: true, source: "vault", contentPreview: "title",
+      keyFingerprint: apns.getConfigView(true).keyFingerprint, registeredDevices: [
+        { deviceId: phoneId, tokenPrefix: apnsToken.slice(0, 8) + "…", hasPushToStartToken: true },
+      ] });
+    expect(initial.lastConfigError).toBeUndefined();
+    expect(initial.registeredDevices[0]?.lastErrorCode).toBeUndefined();
+    const configFile = path.join(promotedDir, "apns-config.json");
+    const configOnDisk = JSON.parse(fs.readFileSync(configFile, "utf8"));
+    fs.writeFileSync(configFile, JSON.stringify({ ...configOnDisk, contentPreview: "none" }));
+    expect((await pushConfig()).contentPreview).toBe("title");
+    await server.reloadApnsFromDisk();
+    expect(await pushConfig()).toMatchObject({ ready: true, contentPreview: "none", keyFingerprint: initial.keyFingerprint });
+  });
+
+  it("refuses promotion before touching the local Hub when the replica no longer matches its Health metadata", async () => {
+    const { primary, standby, hub, startReplication } = await mobileSyncCluster();
+    await hub.appleHealth.clearAll(0);
+    const { peer, readManifest } = await startReplication();
+    const manifest = readManifest("manifest:" + CLUSTER_APNS_HEALTH_CAPABILITY);
+    const state = await peer.syncForHandover(manifest.generation);
+    await peer.stop();
+    const promote = () => applyReplicaForPromotion(standby.paths, { nodeId: standby.id, targetEpoch: 2,
+      reason: "failover", primaryIdentityPublicKey: primary.keys.ed25519PublicKey, keyStore: standby.keyStore });
+    const dbPath = path.join(peer.replicaDir, "health.sqlite");
+    const statePath = path.join(peer.replicaDir, "replica-state.json");
+
+    fs.renameSync(dbPath, dbPath + ".saved");
+    await expect(promote()).rejects.toThrow(/health\.sqlite/);
+    fs.renameSync(dbPath + ".saved", dbPath);
+    fs.writeFileSync(statePath, JSON.stringify({ ...state, healthMeta: { ...state.healthMeta, sha256: "0".repeat(64) } }));
+    await expect(promote()).rejects.toThrow(/摘要/);
+    fs.writeFileSync(statePath, JSON.stringify({ ...state, healthMeta: undefined }));
+    await expect(promote()).rejects.toThrow(/缺少同步校验信息/);
+    expect(fs.existsSync(standby.paths.clusterTransitionPath)).toBe(false);
+    expect(fs.existsSync(path.join(standby.paths.hubStateDir, "kulo.sqlite"))).toBe(false);
+  });
+
+  it.each(["pristine", "health.sqlite", ...CLUSTER_APNS_FILES])("negotiates a %s primary with a standby lacking APNs/Health support", async feature => {
+    const { primary, standby, hub, startReplication } = await mobileSyncCluster();
+    if (feature === "health.sqlite") await hub.appleHealth.clearAll(0);
+    if (feature === "apns-config.json") fs.writeFileSync(path.join(primary.paths.hubStateDir, feature), JSON.stringify({ version: 1, enabled: false }));
+    if (feature === "apns-devices.json") fs.writeFileSync(path.join(primary.paths.hubStateDir, feature), JSON.stringify({ version: 1, tokenGeneration: 0, devices: {} }));
+    const { peer, readManifest } = await startReplication();
+    const supported = new Set([...SUPPORTED_STANDBY_SYNC_CAPABILITIES].filter(cap => cap !== CLUSTER_APNS_HEALTH_CAPABILITY));
+    const capabilities = vi.spyOn(SUPPORTED_STANDBY_SYNC_CAPABILITIES, "has").mockImplementation(cap => supported.has(cap));
+    try {
+      if (feature === "pristine") {
+        const manifest = readManifest("manifest");
+        expect(manifest.requiredCapabilities ?? []).not.toContain(CLUSTER_APNS_HEALTH_CAPABILITY);
+        const replica = await peer.syncForHandover(manifest.generation);
+        expect(replica.generation).toBeGreaterThanOrEqual(manifest.generation);
+        expect(replica.healthMeta).toBeUndefined();
+      } else {
+        const manifest = readManifest("manifest:" + CLUSTER_APNS_HEALTH_CAPABILITY);
+        expect(manifest.requiredCapabilities).toContain(CLUSTER_APNS_HEALTH_CAPABILITY);
+        expect(() => readManifest("manifest")).toThrow(/信封头校验失败/);
+        expect(await peer.triggerSync()).toBeNull();
+        expect(peer.status).toMatchObject({ state: "error", syncedGeneration: 0, error: expect.stringContaining(CLUSTER_APNS_HEALTH_CAPABILITY) });
+        expect(fs.existsSync(path.join(standby.paths.standbyDir, "staging"))).toBe(false);
+        expect(fs.existsSync(peer.replicaDir)).toBe(false);
+      }
+    } finally { capabilities.mockRestore(); }
+  });
+
   it("replicates kulo.sqlite + assistant.sqlite incrementally by 4KB pages, re-encrypts Vault across independent KeyStores, syncs uploads, and preserves local host files on promotion", async () => {
     const primaryData = tempDir("kulo-primary-");
     const standbyData = tempDir("kulo-standby-");

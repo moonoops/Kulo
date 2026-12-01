@@ -15,6 +15,12 @@ export { LinuxConnectionKeyStore, type LinuxConnectionKeyStoreOptions, type Linu
 
 export type ConnectionSecretFields = Record<string, string>;
 
+/** APNs can wait for an unlock. Every other vault owner needs its secrets during Hub startup. */
+export async function hasRequiredStartupSecrets(vault: Partial<Pick<LocalConnectionVault, "storedRefs" | "refs">>): Promise<boolean> {
+  const stored = await (vault.storedRefs?.() ?? vault.refs?.() ?? []);
+  return stored.some((ref) => ref !== "apns:auth-key");
+}
+
 interface EncryptedEntry { iv: string; tag: string; data: string }
 interface VaultDocument {
   version: 1;
@@ -484,6 +490,14 @@ export class LocalConnectionVault {
   }
 
   async refs(): Promise<string[]> { return (await this.entries()).map((entry) => entry.ref); }
+
+  /** Structurally validated names only. Authenticated reads still go through refs(), entries() or get(). */
+  async storedRefs(): Promise<string[]> {
+    return this.#run(async () => {
+      const document = this.#load();
+      return document ? Object.keys(document.entries) : [];
+    });
+  }
 
   async set(ref: string, fields: ConnectionSecretFields): Promise<void> {
     if (!validRef(ref)) throw new ConnectionVaultError("connection_vault_invalid_input");

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
-import { ConnectionVaultError, LocalConnectionVault, runWithLocalCredentialLock } from "./connection-vault.js";
+import { ConnectionVaultError, hasRequiredStartupSecrets, LocalConnectionVault, runWithLocalCredentialLock } from "./connection-vault.js";
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -266,6 +266,7 @@ export class SecureCredentialStore implements CredentialStore {
         for (const name of this.#temporaryNames()) await this.#archiveTemporary(name);
         await this.#migrate();
       });
+      if (!await hasRequiredStartupSecrets(this.#vault)) return;
       await this.#loadBackups();
       await this.#allSaved();
     })().catch((error: unknown) => { this.#initialization = undefined; throw error; });
@@ -275,7 +276,12 @@ export class SecureCredentialStore implements CredentialStore {
     assertProviderId(providerId);
     options?.signal?.throwIfAborted();
     await this.initialize();
-    return this.#readSaved(providerId);
+    try { return await this.#readSaved(providerId); }
+    catch (error) {
+      // Boot probes the gateway even when APNs owns the only stored credential.
+      if (error instanceof ConnectionVaultError && error.code === "connection_vault_locked" && !await hasRequiredStartupSecrets(this.#vault)) return undefined;
+      throw error;
+    }
   }
 
   async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
