@@ -14,7 +14,7 @@ import type { HubHttpRouteContext } from "./context.js";
 type ApnsRouteContext = Pick<HubHttpRouteContext, "req" | "res" | "authority" | "pathname" | "parsedUrl" | "readJsonObject" | "sendJson">;
 
 interface ApnsRouteDeps {
-  runtime: Pick<ApnsPushRuntime, "store" | "ready" | "isDeviceOnline" | "isDeviceActivelyForeground" | "sendTestPush">;
+  runtime: Pick<ApnsPushRuntime, "store" | "ready" | "reloadFromDisk" | "isDeviceOnline" | "isDeviceActivelyForeground" | "sendTestPush">;
   requireMobileConnector(req: IncomingMessage): void;
   mobileTestRequests: Map<string, number>;
 }
@@ -118,6 +118,8 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
         await store.saveConfig(parseRequest(ApnsPushConfigUpdateRequestSchema, body));
       } else if (req.method === "DELETE") {
         await store.clearConfig(parsedUrl.searchParams.get("clearDevices") === "true");
+      } else if (req.method === "GET" && !store.getConfigView(canManage).vaultAvailable) {
+        await runtime.reloadFromDisk();
       }
       const view = store.getConfigView(canManage, (id) => ({
         online: runtime.isDeviceOnline(id), foreground: runtime.isDeviceActivelyForeground(id),

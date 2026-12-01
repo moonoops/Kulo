@@ -85,6 +85,24 @@ async function harness(init: { tickets?: TicketCardView[]; topics?: TopicSummary
     events, devices, onPersist, stateDir, unsubscribe, registeredIds };
 }
 
+function bindToken(h: Awaited<ReturnType<typeof harness>>, kind: "device" | "start" | "activity") {
+  const token = kind === "activity" ? liveToken : kind === "start" ? startToken : standardToken;
+  const register = () => kind === "activity"
+    ? h.store.registerLiveActivity("phone", { activityId: "act", ticketId: "task", pushToken: token, environment: "sandbox" })
+    : h.register("phone", { pushToStartToken: startToken });
+  const record = () => kind === "activity" ? h.store.getDevice("phone")?.liveActivities.task : h.store.getDevice("phone");
+  register();
+  let sequence = 0;
+  const send = () => {
+    if (kind === "device") return h.runtime.sendTestPush({ deviceId: "phone" });
+    sequence++;
+    if (kind === "activity") h.cards(ticket("task", "running", { userSummary: "Update " + sequence }));
+    else h.cards(ticket("task-" + sequence, "blocked"));
+    return nextTurn();
+  };
+  return { token, register, record, send };
+}
+
 describe("Hub push routing", () => {
   it("requires a fresh open foreground socket, never resets on dial, and ignores stale presence sequences", async () => {
     const h = await harness();
@@ -299,6 +317,60 @@ describe("Hub push routing", () => {
     expect(h.requests().filter(r => r.token === startToken)).toHaveLength(1);
   });
 
+  it("ends background activities for removed tickets, including private and unknown tickets", async () => {
+    const h = await harness({ tickets: [
+      ticket("known", "running", { userSummary: "Review ready." }),
+      ticket("sensitive", "running", { title: "Heart rate", userSummary: "74 BPM" }),
+    ] });
+    await h.store.saveConfig({ contentPreview: "full" });
+    h.cards(ticket("sensitive", "running", { title: "Measurement 61.73", userSummary: "Result 61.73" }));
+    h.register("phone", { pushToStartToken: startToken });
+    h.register("tablet");
+    const activities = [["known", liveToken], ["sensitive", replacement], ["unknown", secondToken]] as const;
+    for (const [ticketId, pushToken] of activities) {
+      h.store.registerLiveActivity("phone", { ticketId, activityId: ticketId, pushToken, environment: "production" });
+    }
+    h.store.registerLiveActivity("tablet", { ticketId: "known", activityId: "fg", pushToken: startToken, environment: "sandbox" });
+    h.clock.now += 360_000;
+    h.runtime.onSocketOpen({ readyState: 1 }, "tablet", "foreground");
+    h.events.onTicketDelta({ upsert: [], removed: ["known", "sensitive", "unknown", "without-activity"] });
+    await nextTurn();
+
+    const timestamp = Math.floor(h.clock.now / 1000);
+    expect(h.requests()).toHaveLength(activities.length);
+    for (const [ticketId, token] of activities) {
+      const request = h.requests().find(req => req.token === token)!;
+      expect(request).toMatchObject({ environment: "production", collapseId: notificationCollapseId("hub", "activity." + ticketId) });
+      const { aps } = ApnsLiveActivityEndPayloadSchema.parse(request.payload);
+      expect(aps).toMatchObject({ event: "end", timestamp, "dismissal-date": timestamp + 300,
+        "content-state": { status: "Closed", needsAttention: false } });
+      if (ticketId === "sensitive") expect(aps["content-state"].summary).toBe("You have a new notification.");
+      expect(JSON.stringify(aps)).not.toMatch(/Release review|Review ready|heart rate|74 BPM|61\.73/i);
+      expect(h.store.getDevice("phone")?.liveActivities[ticketId]).toBeUndefined();
+    }
+    expect(h.store.getDevice("tablet")?.liveActivities.known?.activityId).toBe("fg");
+  });
+
+  it.each(["none", "title"] as const)("supersedes a queued update on removal and honors %s previews", async contentPreview => {
+    const h = await harness();
+    await h.store.saveConfig({ contentPreview });
+    h.store.registerLiveActivity("phone", { ticketId: "task", activityId: "act", pushToken: liveToken, environment: "sandbox" });
+    const first = deferred<ApnsSendResult>();
+    h.sender.send.mockImplementationOnce(() => first.promise);
+    h.cards(ticket("task", "running", { userSummary: "Earlier draft." }));
+    h.cards(ticket("task", "running", { userSummary: "Confidential revision." }));
+    h.events.onTicketDelta({ upsert: [], removed: ["task"] });
+    expect(h.requests()).toHaveLength(1);
+    first.resolve({ ok: true, status: 200 });
+    await nextTurn();
+    expect(h.requests()).toHaveLength(2);
+    const [update, end] = h.requests();
+    expect(end!.collapseId).toBe(update!.collapseId);
+    const { aps } = ApnsLiveActivityEndPayloadSchema.parse(end!.payload);
+    expect(aps["content-state"].summary).not.toMatch(/Release review|draft|revision/i);
+    expect(h.store.getDevice("phone")?.liveActivities.task).toBeUndefined();
+  });
+
   it("sends content-free badge sync hints after explicit foreground clears and throttles each destination", async () => {
     const h = await harness({ sharesBadgeOwner: (source, target) => source === "phone" && target === "tablet" });
     h.register("tablet");
@@ -339,23 +411,50 @@ describe("Hub push routing", () => {
 });
 
 describe("APNs delivery and binding lifecycle", () => {
-  it("retries a bad token once in the alternate environment before counting and CAS eviction", async () => {
+  it.each(["device", "start", "activity"] as const)("persists a successful alternate environment for the %s token", async kind => {
     const h = await harness();
-    h.sender.send.mockResolvedValueOnce({ ok: false, status: 400, reason: "BadDeviceToken" });
-    const first = await h.runtime.sendTestPush({ deviceId: "phone" });
-    expect(first.results[0]).toMatchObject({ ok: true, environment: "production", deviceName: "My iPhone" });
-    expect(h.requests().map(r => r.environment)).toEqual(["sandbox", "production"]);
-    expect(h.store.getDeviceState("phone").consecutiveBadTokenErrors).toBe(0);
+    const binding = bindToken(h, kind);
+    const { updatedAt, tokenGeneration } = binding.record()!;
+    if (kind === "device") {
+      h.register("tablet", { apnsToken: standardToken, environment: "production" });
+      h.store.updateDeviceState("tablet", { pendingBadgeCount: 9 });
+    }
+    h.store.updateDeviceState("phone", { pendingBadgeCount: 3 });
+    h.clock.now += 1_000;
+    h.sender.send.mockImplementation(async (_credentials, req) => req.token === binding.token && req.environment === "sandbox"
+      ? { ok: false, status: 400, reason: "BadDeviceToken" } : { ok: true, status: 200 });
+    const environments = () => h.requests().filter(req => req.token === binding.token).map(req => req.environment);
+    const first = await binding.send();
+    if (kind === "device") {
+      expect(first).toMatchObject({ results: [{ ok: true, environment: "production", deviceName: "My iPhone" }] });
+      expect(h.store.getDevice("tablet")).toBeUndefined();
+      h.register("tablet");
+      expect(h.store.getDeviceState("tablet").pendingBadgeCount).toBe(0);
+    }
+    expect(environments()).toEqual(["sandbox", "production"]);
+    expect(binding.record()).toMatchObject({ environment: "production", tokenGeneration, updatedAt });
+    await h.runtime.reloadFromDisk();
+    expect(binding.record()).toMatchObject({ environment: "production", tokenGeneration, updatedAt });
+    expect(h.store.getDevice("phone")?.environment).toBe(kind === "activity" ? "sandbox" : "production");
+    expect(h.store.getDeviceState("phone")).toMatchObject({ consecutiveBadTokenErrors: 0,
+      pendingBadgeCount: kind === "activity" ? 3 : 4, lastSuccessAt: h.clock.now });
+    h.sender.send.mockClear();
+    await binding.send();
+    expect(environments()).toEqual(["production"]);
+  });
+
+  it("counts bad tokens after the permitted environments fail and evicts on the second failure", async () => {
+    const h = await harness();
     h.sender.send.mockResolvedValue({ ok: false, status: 400, reason: "BadDeviceToken" });
     await h.runtime.sendTestPush({ deviceId: "phone" });
     expect(h.store.getDeviceState("phone").consecutiveBadTokenErrors).toBe(1);
     await h.runtime.sendTestPush({ deviceId: "phone" });
-    expect(h.requests()).toHaveLength(6);
+    expect(h.requests().map(req => req.environment)).toEqual(["sandbox", "production", "sandbox", "production"]);
     expect(h.store.getDevice("phone")).toBeUndefined();
     h.register("phone");
     await h.store.saveConfig({ keyScope: "sandbox" });
     await h.runtime.sendTestPush({});
-    expect(h.requests()).toHaveLength(7);
+    expect(h.requests()).toHaveLength(5);
     expect(h.store.getDeviceState("phone").consecutiveBadTokenErrors).toBe(1);
   });
 
@@ -381,22 +480,46 @@ describe("APNs delivery and binding lifecycle", () => {
     expect(h.store.getDeviceState("phone").lastErrorCode).toBeUndefined();
   });
 
-  it("removes the precise dead token with zero retries for 410 and keeps other bindings", async () => {
+  it.each(["device", "start", "activity"] as const)("keeps a re-confirmed %s token when a 410 predates the registration", async kind => {
+    const h = await harness();
+    const binding = bindToken(h, kind);
+    const original = { ...binding.record()! };
+    const stale = deferred<ApnsSendResult>();
+    h.sender.send.mockImplementation(async (_credentials, req) => req.token === binding.token ? stale.promise : { ok: true, status: 200 });
+    const sending = binding.send();
+    await nextTurn();
+    expect(h.requests().some(req => req.token === binding.token)).toBe(true);
+    const updatedAt = ++h.clock.now;
+    h.onPersist.mockClear();
+    binding.register();
+    binding.register();
+    h.clock.now--;
+    binding.register();
+    expect(h.onPersist).toHaveBeenCalledTimes(1);
+    stale.resolve({ ok: false, status: 410, reason: "Unregistered", timestamp: updatedAt - 1 });
+    await sending;
+    await nextTurn();
+    await h.runtime.reloadFromDisk();
+    expect(binding.record()).toMatchObject({ ...original, updatedAt });
+  });
+
+  it.each([epoch, epoch + 1, undefined])("removes only the rejected binding for a current 410 or missing timestamp (%s)", async timestamp => {
     const h = await harness();
     h.register("phone", { pushToStartToken: startToken, supportsLiveActivities: true });
     h.store.registerLiveActivity("phone", { activityId: "act", ticketId: "task", pushToken: liveToken, environment: "sandbox" });
-    h.sender.send.mockResolvedValue({ ok: false, status: 410, reason: "Unregistered" });
+    const unregistered: ApnsSendResult = { ok: false, status: 410, reason: "Unregistered" };
+    if (timestamp !== undefined) unregistered.timestamp = timestamp;
+    h.sender.send.mockResolvedValue(unregistered);
     h.cards(ticket("task", "running"));
     await nextTurn();
     expect(h.requests()).toHaveLength(1);
     expect(h.store.getDevice("phone")?.liveActivities.task).toBeUndefined();
     expect(h.store.getDevice("phone")?.apnsToken).toBe(standardToken);
-    h.sender.send.mockImplementation(async (_c, r) => r.token === startToken
-      ? { ok: false, status: 410, reason: "Unregistered" } : { ok: true, status: 200 });
+    h.sender.send.mockImplementation(async (_c, r) => r.token === startToken ? unregistered : { ok: true, status: 200 });
     h.cards(ticket("task", "blocked"));
     await nextTurn();
     expect(h.store.getDevice("phone")?.pushToStartToken).toBeUndefined();
-    h.sender.send.mockResolvedValue({ ok: false, status: 410, reason: "Unregistered" });
+    h.sender.send.mockResolvedValue(unregistered);
     await h.runtime.sendTestPush({});
     expect(h.store.getDevice("phone")).toBeUndefined();
     expect(h.requests()).toHaveLength(4);

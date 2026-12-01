@@ -53,11 +53,14 @@ function tempDir() {
   return dir;
 }
 
-function testVault(stateDir: string, isLocked = () => false) {
-  function checkUnlocked() { if (isLocked()) throw new ConnectionVaultError("connection_vault_locked"); }
+function testVault(stateDir: string, getError: () => ConnectionVaultError["code"] | undefined = () => undefined) {
+  function checkKeyStore() {
+    const error = getError();
+    if (error) throw new ConnectionVaultError(error);
+  }
   return new LocalConnectionVault({ stateDir, keyStore: {
-    async getOrCreateKey(namespace) { checkUnlocked(); return createHash("sha256").update(namespace).update(stateDir).digest(); },
-    async checkAvailability() { checkUnlocked(); },
+    async getOrCreateKey(namespace) { checkKeyStore(); return createHash("sha256").update(namespace).update(stateDir).digest(); },
+    async checkAvailability() { checkKeyStore(); },
   } });
 }
 
@@ -262,7 +265,8 @@ describe("APNs HTTP routes", () => {
       isLocalPrincipal: (id: string) => id === "host", isActivePairedPrincipal: () => false,
       isMobilePrincipal: () => false, isSshPrincipal: () => false };
     const store = new ApnsStore({ stateDir, devices, connectionManager: { localVault: testVault(stateDir), rememberSecrets: () => {} } });
-    const runtime = { store, ready: store.ready, isDeviceOnline: () => false, isDeviceActivelyForeground: () => false,
+    const runtime = { store, ready: store.ready, reloadFromDisk: () => store.reloadFromDisk(),
+      isDeviceOnline: () => false, isDeviceActivelyForeground: () => false,
       sendTestPush: async () => ({ results: [] }) };
     async function through(socket: Socket, method: string) {
       Object.defineProperty(socket, "remoteAddress", { value: "192.0.2.2" });
@@ -351,7 +355,7 @@ describe("APNs HTTP routes", () => {
 });
 
 describe("APNs configuration persistence", () => {
-  it("boots a Hub with a locked APNs-only vault and resumes push after unlock", async () => {
+  it("recovers a locked APNs-only vault on the first config GET after unlock", async () => {
     const stateDir = tempDir();
     const savedVault = testVault(stateDir);
     const store = new ApnsStore({ stateDir, env: {}, devices: { isMobilePrincipal: () => false },
@@ -361,7 +365,7 @@ describe("APNs configuration persistence", () => {
     expect(await savedVault.refs()).toEqual(["apns:auth-key"]);
 
     let locked = true;
-    const vault = testVault(stateDir, () => locked);
+    const vault = testVault(stateDir, () => locked ? "connection_vault_locked" : undefined);
     expect(await vault.storedRefs()).toEqual(["apns:auth-key"]);
     await expect(vault.refs()).rejects.toMatchObject({ code: "connection_vault_locked" });
     const hub = await openTestHub({ connectionVault: vault, config: { stateDir, identityDir: path.join(stateDir, "identity"),
@@ -376,7 +380,6 @@ describe("APNs configuration persistence", () => {
       vaultAvailable: false, vaultError: "connection_vault_locked" });
 
     locked = false;
-    await server.reloadApnsFromDisk();
     expect(await config()).toMatchObject({ source: "vault", ready: true, vaultAvailable: true,
       keyFingerprint: store.getConfigView(true).keyFingerprint });
   });
@@ -391,7 +394,7 @@ describe("APNs configuration persistence", () => {
       delete document.entries["apns:auth-key"].tag;
       fs.writeFileSync(savedVault.filePath, JSON.stringify(document));
     }
-    const vault = testVault(stateDir, () => true);
+    const vault = testVault(stateDir, () => "connection_vault_locked");
     const connections = new KuloConnections({ stateDir, vault });
     cleanups.push(() => connections.close());
     await expect(connections.initialize()).rejects.toMatchObject({ code: "connection_vault_unavailable", status: 503 });
@@ -401,19 +404,52 @@ describe("APNs configuration persistence", () => {
     });
   });
 
-  it("rechecks a locked vault after a provider credential is added by another writer", async () => {
-    const stateDir = tempDir(), savedVault = testVault(stateDir), legacyPath = path.join(stateDir, "credentials.json");
-    await savedVault.set("apns:auth-key", { privateKey: randomUUID() });
-    let locked = true;
-    const providers = new SecureCredentialStore({ vault: testVault(stateDir, () => locked), legacyPath });
-    expect(await providers.read("kulo-gateway")).toBeUndefined();
+  async function expectProviderReadsToFail(providers: SecureCredentialStore, code: ConnectionVaultError["code"]) {
+    await expect(providers.read("kulo-gateway")).rejects.toMatchObject({ code });
+    await expect(providers.list()).rejects.toMatchObject({ code });
+    await expect(providers.secrets()).rejects.toMatchObject({ code });
+  }
 
-    const writer = new SecureCredentialStore({ vault: savedVault, legacyPath });
-    await writer.modify("fixture-provider", async () => ({ type: "api_key", key: randomUUID() }));
-    await expect(providers.read("kulo-gateway")).rejects.toMatchObject({ code: "connection_vault_locked" });
-    locked = false;
-    expect((await providers.read("fixture-provider"))?.type).toBe("api_key");
+  it.each(["connection_vault_locked", "connection_vault_unavailable", "connection_vault_key_missing"] as const)(
+    "tolerates %s only for reads while APNs owns the only vault entry", async (code) => {
+      const stateDir = tempDir(), savedVault = testVault(stateDir), legacyPath = path.join(stateDir, "credentials.json");
+      await savedVault.set("apns:auth-key", { privateKey: randomUUID() });
+      let error: ConnectionVaultError["code"] | undefined = code;
+      const providers = new SecureCredentialStore({ vault: testVault(stateDir, () => error), legacyPath });
+      expect(await providers.read("kulo-gateway")).toBeUndefined();
+      expect(await providers.list()).toEqual([]);
+      expect(await providers.secrets()).toEqual([]);
+      await expect(providers.modify("kulo-gateway", async () => ({ type: "api_key", key: randomUUID() }))).rejects.toMatchObject({ code });
+      await expect(providers.delete("kulo-gateway")).rejects.toMatchObject({ code });
+
+      const writer = new SecureCredentialStore({ vault: savedVault, legacyPath });
+      await writer.modify("fixture-provider", async () => ({ type: "api_key", key: randomUUID() }));
+      await expectProviderReadsToFail(providers, code);
+      error = undefined;
+      expect((await providers.read("fixture-provider"))?.type).toBe("api_key");
+    },
+  );
+
+  it("retains archived redaction values when an APNs-only vault is locked", async () => {
+    const stateDir = tempDir(), vault = testVault(stateDir), legacyPath = path.join(stateDir, "credentials.json");
+    const archived = randomUUID();
+    fs.writeFileSync(legacyPath + ".12.123.tmp", JSON.stringify({ old: { type: "api_key", key: archived } }));
+    const providers = new SecureCredentialStore({ vault, legacyPath });
+    await providers.initialize();
+    await vault.replaceAllEntries([{ ref: "apns:auth-key", fields: { privateKey: randomUUID() } }]);
+    vi.spyOn(vault, "entries").mockRejectedValueOnce(new ConnectionVaultError("connection_vault_locked"));
+    expect(await providers.secrets()).toEqual([archived]);
   });
+
+  it.each(["connection_vault_corrupt", "connection_vault_io", "connection_vault_busy"] as const)(
+    "propagates %s from provider reads even when APNs owns the only vault entry", async (code) => {
+      const stateDir = tempDir();
+      await testVault(stateDir).set("apns:auth-key", { privateKey: randomUUID() });
+      const vault = testVault(stateDir, () => code);
+      const providers = new SecureCredentialStore({ vault, legacyPath: path.join(stateDir, "credentials.json") });
+      await expectProviderReadsToFail(providers, code);
+    },
+  );
 
   it("drops stale delivery errors after promotion without replicating badge or cache writes", async () => {
     const primaryDir = tempDir(), standbyDir = tempDir();

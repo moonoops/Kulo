@@ -206,6 +206,12 @@ export class SecureCredentialStore implements CredentialStore {
     return Promise.all(providers.map((entry) => this.#decode(entry.ref, entry.fields)));
   }
 
+  async #isIgnorableApnsOnlyVaultError(error: unknown): Promise<boolean> {
+    return error instanceof ConnectionVaultError
+      && (error.code === "connection_vault_locked" || error.code === "connection_vault_unavailable" || error.code === "connection_vault_key_missing")
+      && !(await hasRequiredStartupSecrets(this.#vault));
+  }
+
   #legacy(): { bytes: Buffer; stat: fs.Stats; credentials: Array<{ providerId: string; credential: Credential }> } | undefined {
     let stat: fs.Stats;
     try { stat = fs.lstatSync(this.#legacyPath); }
@@ -278,8 +284,7 @@ export class SecureCredentialStore implements CredentialStore {
     await this.initialize();
     try { return await this.#readSaved(providerId); }
     catch (error) {
-      // Boot probes the gateway even when APNs owns the only stored credential.
-      if (error instanceof ConnectionVaultError && error.code === "connection_vault_locked" && !await hasRequiredStartupSecrets(this.#vault)) return undefined;
+      if (await this.#isIgnorableApnsOnlyVaultError(error)) return undefined;
       throw error;
     }
   }
@@ -287,7 +292,12 @@ export class SecureCredentialStore implements CredentialStore {
   async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
     options?.signal?.throwIfAborted();
     await this.initialize();
-    return (await this.#allSaved()).map(({ providerId, credential }) => ({ providerId, type: credential.type }));
+    try {
+      return (await this.#allSaved()).map(({ providerId, credential }) => ({ providerId, type: credential.type }));
+    } catch (error) {
+      if (await this.#isIgnorableApnsOnlyVaultError(error)) return [];
+      throw error;
+    }
   }
 
   async modify(providerId: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>, options?: AuthOperationOptions): Promise<Credential | undefined> {
@@ -320,6 +330,11 @@ export class SecureCredentialStore implements CredentialStore {
   /** For trusted in-process redaction only; never return this from management APIs. */
   async secrets(): Promise<string[]> {
     await this.initialize();
-    return [...new Set([...this.#archivedSecrets, ...(await this.#allSaved()).flatMap(({ credential }) => secretValues(credential))])];
+    try {
+      return [...new Set([...this.#archivedSecrets, ...(await this.#allSaved()).flatMap(({ credential }) => secretValues(credential))])];
+    } catch (error) {
+      if (await this.#isIgnorableApnsOnlyVaultError(error)) return [...this.#archivedSecrets];
+      throw error;
+    }
   }
 }

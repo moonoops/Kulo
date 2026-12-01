@@ -315,12 +315,15 @@ export class ApnsPushRuntime {
       }
       if (!previous || card.status !== previous.status || attention !== needsAttention(previous) ||
           failed(card) !== failed(previous) || ticketSummary(previous) !== ticketSummary(card)) {
-        this.#onLiveActivity(card, attentionTransition);
+        this.#onLiveActivity(card.id, attentionTransition);
       }
     }
     for (const id of delta.removed) {
+      const previous = this.#tickets.get(id);
+      const privateContext = this.#ticketIsPrivate(id) || mentionsHealth(previous?.title, previous && ticketSummary(previous));
       this.#tickets.delete(id);
       this.#privateTickets.delete(id);
+      this.#onLiveActivity(id, false, privateContext);
     }
   }
 
@@ -374,49 +377,52 @@ export class ApnsPushRuntime {
 
   #safeText(text: string): string { return this.#ports.connectionManager.redact(text); }
 
-  #onLiveActivity(card: TicketCardView, attentionTransition: boolean): void {
+  #onLiveActivity(id: string, attentionTransition: boolean, privateAtPublication = this.#ticketIsPrivate(id)): void {
     if (!this.#canDispatch() || !this.store.getCredentials()) return;
+    const card = this.#tickets.get(id);
+    const createdAt = card?.updatedAt ?? this.#now();
+    const collapseId = notificationCollapseId("hub", "activity." + id);
     for (const device of this.store.listDevices()) {
       if (this.isDeviceActivelyForeground(device.deviceId)) continue;
-      const activity = device.liveActivities[card.id];
+      const activity = device.liveActivities[id];
       if (!activity && !(attentionTransition && device.supportsLiveActivities !== false && device.pushToStartToken &&
           !device.mutedCategories?.includes("ticket_attention"))) continue;
-      const binding: Binding = activity ? { kind: "activity", ticketId: card.id, token: activity.pushToken,
+      const binding: Binding = activity ? { kind: "activity", ticketId: id, token: activity.pushToken,
         generation: activity.tokenGeneration, environment: activity.environment }
         : { ...deviceBinding(device), kind: "start", token: device.pushToStartToken! };
-      const event = activity ? terminal(card) ? "end" : "update" : "start";
-      const privateAtPublication = this.#ticketIsPrivate(card.id);
-      const collapseId = notificationCollapseId("hub", "activity." + card.id);
-      void this.#queueSend(device, binding, collapseId, card.updatedAt, {
+      const event = !activity ? "start" : card && !terminal(card) ? "update" : "end";
+      void this.#queueSend(device, binding, collapseId, createdAt, {
         permitted: () => {
           if (this.isDeviceActivelyForeground(device.deviceId)) return false;
           if (event !== "start") return true;
           const current = this.store.getDevice(device.deviceId);
-          return needsAttention(this.#tickets.get(card.id)) && !!current && current.supportsLiveActivities !== false &&
-            !current.liveActivities[card.id] && !current.mutedCategories?.includes("ticket_attention");
+          return needsAttention(this.#tickets.get(id)) && !!current && current.supportsLiveActivities !== false &&
+            !current.liveActivities[id] && !current.mutedCategories?.includes("ticket_attention");
         },
-        build: (current, credentials) => this.#activityPayload(event, card, current, privateAtPublication ? "none" : credentials.contentPreview),
+        build: (current, credentials) => this.#activityPayload(event, id, card, current, privateAtPublication ? "none" : credentials.contentPreview),
         end: event === "end",
       });
     }
   }
 
-  #activityPayload(event: "start" | "update" | "end", card: TicketCardView, device: StoredApnsDevice, preview: ApnsContentPreviewMode): ApnsPayload {
-    const privateText = this.#ticketIsPrivate(card.id) || mentionsHealth(card.title, ticketSummary(card));
+  #activityPayload(event: "start" | "update" | "end", id: string, card: TicketCardView | undefined,
+    device: StoredApnsDevice, preview: ApnsContentPreviewMode): ApnsPayload {
+    const summary = card && ticketSummary(card);
+    const privateText = this.#ticketIsPrivate(id) || mentionsHealth(card?.title, summary);
     const mode = privateText ? "none" : preview;
-    const title = this.#safeText(mode === "none" ? "Kulo" : card.title);
     const attention = needsAttention(card);
     const notice = localized(device, mode === "none" ? genericNotice : attention ? notices.ticket_attention : ["A task has an update.", "任务有新进展。"]);
     const state = {
-      status: this.#safeText(localized(device, statusText[card.status])),
-      summary: this.#safeText(mode === "full" && ticketSummary(card) ? ticketSummary(card)! : notice), needsAttention: attention,
+      status: this.#safeText(localized(device, statusText[card?.status ?? "closed"])),
+      summary: this.#safeText(mode === "full" && summary ? summary : notice), needsAttention: attention,
     };
     const timestamp = Math.floor(this.#now() / 1000);
     const common = { timestamp, "content-state": state };
     if (event === "end") return { aps: { ...common, event, "dismissal-date": timestamp + 300 } };
     if (event === "update") return { aps: { ...common, event, "stale-date": timestamp + 720 } };
+    const title = this.#safeText(mode === "none" ? "Kulo" : card?.title ?? "Kulo");
     return { aps: { ...common, event, "stale-date": timestamp + 720, "attributes-type": "KuloTaskActivityAttributes",
-      attributes: { ticketId: card.id, hubId: this.#ports.hubId, title },
+      attributes: { ticketId: id, hubId: this.#ports.hubId, title },
       alert: { title, body: this.#safeText(notice), sound: "default" },
     } };
   }
@@ -481,12 +487,12 @@ export class ApnsPushRuntime {
         environment = binding.environment === "sandbox" ? "production" : "sandbox";
         result = await this.#sender.send(credentials, { ...request, environment });
       }
-      if (current() && result.reason !== "DispatchSuppressed") this.#record(id, binding, result, job.end === true);
+      if (current() && result.reason !== "DispatchSuppressed") this.#record(id, binding, result, job.end === true, environment);
       return { ...result, environment };
     });
   }
 
-  #record(id: string, binding: Binding, result: ApnsSendResult, end: boolean): void {
+  #record(id: string, binding: Binding, result: ApnsSendResult, end: boolean, environment: ApnsEnvironment): void {
     const reason = result.reason;
     const bad = result.status === 400 && reason === "BadDeviceToken";
     const key = id + "\0" + binding.kind + "\0" + (binding.ticketId ?? "");
@@ -501,6 +507,11 @@ export class ApnsPushRuntime {
         if (this.#badActivityTokens.size > 512) this.#badActivityTokens.delete(this.#badActivityTokens.keys().next().value!);
       } else this.#badActivityTokens.delete(key);
     }
+    if (result.ok && environment !== binding.environment) {
+      if (binding.kind === "activity") {
+        if (!end) this.store.updateLiveActivityEnvironmentIfMatches(id, binding.ticketId!, binding.token, binding.generation, environment);
+      } else this.store.updateDeviceEnvironmentIfMatches(id, binding.kind, binding.token, binding.generation, environment);
+    }
     this.store.updateDeviceState(id, {
       ...(binding.kind === "device" ? { consecutiveBadTokenErrors: errors } : {}),
       ...(result.ok ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
@@ -508,7 +519,13 @@ export class ApnsPushRuntime {
     });
     if (result.status === 403 && (reason === "InvalidProviderToken" || reason === "MissingProviderToken")) this.store.setLastConfigError(reason);
     if (result.ok && this.store.getCredentials()) this.store.setLastConfigError();
-    if ((result.status === 410 && reason === "Unregistered") || errors >= 2 || (binding.kind === "activity" && end && result.ok)) {
+    const unregistered = result.status === 410 && reason === "Unregistered";
+    if (unregistered && result.timestamp !== undefined) {
+      const device = this.store.getDevice(id);
+      const registration = binding.kind === "activity" ? device?.liveActivities[binding.ticketId!] : device;
+      if (!registration || result.timestamp < registration.updatedAt) return;
+    }
+    if (unregistered || errors >= 2 || (binding.kind === "activity" && end && result.ok)) {
       if (binding.kind === "activity") this.store.removeLiveActivityIfMatches(id, binding.ticketId!, binding.token, binding.generation);
       else if (binding.kind === "start") this.store.removePushToStartIfMatches(id, binding.token, binding.generation);
       else this.store.removeIfMatches(id, binding.token, binding.generation);

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto";
 import {
   ApnsPushConfigUpdateRequestSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterRequestSchema,
-  type ApnsContentPreviewMode, type ApnsKeyScope, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView,
+  type ApnsContentPreviewMode, type ApnsEnvironment, type ApnsKeyScope, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView,
   type MobileLiveActivityRegisterRequest, type MobilePushRegisterRequest, type MobilePushRegisterResponse, type MobilePushStatusView,
 } from "@kulo/protocol";
 import type { LocalConnectionVault } from "./connection-vault.js";
@@ -576,23 +576,35 @@ export class ApnsStore {
     const generation = rotated ? this.#tokenGeneration + 1 : old!.tokenGeneration;
     const device: StoredApnsDevice = { ...previous, ...input, deviceId: id, pushToStartToken: newStart,
       locale: input.locale ?? previous?.locale ?? "zh", tokenGeneration: generation,
-      clientGeneration: clientGeneration ?? previous?.clientGeneration, updatedAt: old?.updatedAt ?? this.#now(),
+      clientGeneration: clientGeneration ?? previous?.clientGeneration, updatedAt: Math.max(this.#now(), old?.updatedAt ?? 0),
       liveActivities: previous?.liveActivities ?? dict() };
-    const duplicates = this.listDevices().filter(d => d.deviceId !== id && d.apnsToken === device.apnsToken &&
-      d.environment === device.environment && d.bundleId === device.bundleId);
-    if (!equal(device, old) || duplicates.length) {
-      device.updatedAt = this.#now();
-      const next = dict(this.#devices);
-      for (const duplicate of duplicates) delete next[duplicate.deviceId];
-      next[id] = device;
-      this.#commitDevices(next, Math.max(this.#tokenGeneration, generation));
-      this.#forgetStates(duplicates.map(d => d.deviceId));
-      if (rotated && old) this.updateDeviceState(id, { consecutiveBadTokenErrors: 0, lastErrorAt: undefined, lastErrorCode: undefined });
-    }
+    this.#saveDeviceRegistration(device);
+    if (rotated && old) this.updateDeviceState(id, { consecutiveBadTokenErrors: 0, lastErrorAt: undefined, lastErrorCode: undefined });
     const status = this.getStatus(id);
     return { registered: true, deviceId: id, environment: device.environment, updatedAt: device.updatedAt, tokenGeneration: generation,
       apnsConfigured: status.apnsConfigured, apnsReady: status.apnsReady, bundleIdMatches: !!status.bundleIdMatches,
       liveActivitySupported: !!(device.supportsLiveActivities || device.pushToStartToken || Object.keys(device.liveActivities).length) };
+  }
+
+  #saveDeviceRegistration(device: StoredApnsDevice): void {
+    const id = device.deviceId;
+    const duplicates = this.listDevices().filter(d => d.deviceId !== id && d.apnsToken === device.apnsToken &&
+      d.environment === device.environment && d.bundleId === device.bundleId);
+    if (!duplicates.length && equal(device, this.getDevice(id))) return;
+    const next = dict(this.#devices);
+    for (const duplicate of duplicates) delete next[duplicate.deviceId];
+    next[id] = device;
+    this.#commitDevices(next, Math.max(this.#tokenGeneration, device.tokenGeneration));
+    this.#forgetStates(duplicates.map(d => d.deviceId));
+  }
+
+  updateDeviceEnvironmentIfMatches(id: string, kind: "device" | "start", sentToken: string, generation: number,
+    environment: ApnsEnvironment): boolean {
+    const device = this.getDevice(id);
+    if (!device || device.tokenGeneration !== generation || device.environment === environment ||
+        (kind === "device" ? device.apnsToken : device.pushToStartToken) !== sentToken) return false;
+    this.#saveDeviceRegistration({ ...device, environment });
+    return true;
   }
 
   removeDevice(id: string): void {
@@ -613,27 +625,44 @@ export class ApnsStore {
     const old = device.liveActivities[input.ticketId];
     if (clientGeneration !== undefined && old?.clientGeneration !== undefined && clientGeneration < old.clientGeneration)
       throw new ApnsStoreError(409, "stale_token_generation", "A newer Live Activity registration exists.");
-    if (old && old.activityId === input.activityId && old.environment === input.environment && old.pushToken === input.pushToken &&
-        (clientGeneration === undefined || old.clientGeneration === clientGeneration)) return;
-    const generation = this.#tokenGeneration + 1;
+    const rotated = !old || old.activityId !== input.activityId || old.environment !== input.environment || old.pushToken !== input.pushToken ||
+      (clientGeneration !== undefined && old.clientGeneration !== clientGeneration);
+    const updatedAt = Math.max(this.#now(), old?.updatedAt ?? 0);
+    if (!rotated && updatedAt === old.updatedAt) return;
+    const generation = rotated ? this.#tokenGeneration + 1 : old.tokenGeneration;
     const activities = dict(device.liveActivities);
     if (!old && Object.keys(activities).length >= 8) {
       const oldest = Object.values(activities).sort((a, b) => a.updatedAt - b.updatedAt || a.tokenGeneration - b.tokenGeneration)[0]!;
       delete activities[oldest.ticketId];
     }
-    activities[input.ticketId] = { ...input, clientGeneration: clientGeneration ?? old?.clientGeneration, tokenGeneration: generation, updatedAt: this.#now() };
-    const next = dict(this.#devices);
-    next[id] = { ...device, liveActivities: activities };
-    this.#commitDevices(next, generation);
+    activities[input.ticketId] = { ...input, clientGeneration: clientGeneration ?? old?.clientGeneration, tokenGeneration: generation, updatedAt };
+    this.#commitLiveActivities(device, activities, Math.max(this.#tokenGeneration, generation));
   }
+
+  updateLiveActivityEnvironmentIfMatches(id: string, ticketId: string, sentToken: string, generation: number,
+    environment: ApnsEnvironment): boolean {
+    const device = this.getDevice(id);
+    if (!device) return false;
+    const activity = device.liveActivities[ticketId];
+    if (activity?.pushToken !== sentToken || activity.tokenGeneration !== generation || activity.environment === environment) return false;
+    const activities = dict(device.liveActivities);
+    activities[ticketId] = { ...activity, environment };
+    this.#commitLiveActivities(device, activities, this.#tokenGeneration);
+    return true;
+  }
+
   removeLiveActivity(id: string, ticketId: string): void {
     const device = this.getDevice(id);
     if (!device?.liveActivities[ticketId]) return;
     const activities = dict(device.liveActivities);
     delete activities[ticketId];
+    this.#commitLiveActivities(device, activities, this.#tokenGeneration);
+  }
+
+  #commitLiveActivities(device: StoredApnsDevice, activities: StoredApnsDevice["liveActivities"], tokenGeneration: number): void {
     const next = dict(this.#devices);
-    next[id] = { ...device, liveActivities: activities };
-    this.#commitDevices(next, this.#tokenGeneration);
+    next[device.deviceId] = { ...device, liveActivities: activities };
+    this.#commitDevices(next, tokenGeneration);
   }
 
   removeIfMatches(id: string, sentToken: string, generation: number): boolean {
