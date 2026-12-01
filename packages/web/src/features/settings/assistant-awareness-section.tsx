@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Alert, Button, Chip, Label, Spinner, Switch } from "@heroui/react";
-import { redactSensitiveText } from "@kulo/protocol";
+import { redactSensitiveText, type AppleHealthOwnerStatus } from "@kulo/protocol";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { kuloRest, type AssistantWorkspaceView } from "../../kulo-api";
+import { KuloApiError, kuloRest, type AssistantWorkspaceView } from "../../kulo-api";
+import { fetchAppleHealthStatus } from "./health-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
 
 function shortMutedAppLabel(appId: string): string {
@@ -12,18 +13,67 @@ function shortMutedAppLabel(appId: string): string {
   return tail || trimmed;
 }
 
+function AppleHealthRow({ connected, revision, onOpen }: {
+  connected: boolean; revision: number; onOpen: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const [status, setStatus] = useState<AppleHealthOwnerStatus>();
+  const [error, setError] = useState<"unavailable" | "forbidden">();
+  useEffect(() => {
+    setStatus(undefined);
+    setError(undefined);
+    if (!connected) return;
+    const controller = new AbortController();
+    void fetchAppleHealthStatus(controller.signal).then((next) => {
+      if (!controller.signal.aborted) setStatus(next);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setError(cause instanceof KuloApiError && (cause.status === 401 || cause.status === 403) ? "forbidden" : "unavailable");
+    });
+    return () => controller.abort();
+  }, [connected, revision]);
+
+  let label = t("读取中", "Loading");
+  if (!connected) label = t("离线", "Offline");
+  else if (error === "forbidden") label = t("仅限中枢所有者", "Owner access required");
+  else if (error) label = t("暂不可用", "Unavailable");
+  else if (status) {
+    if (!status.config.enabled) label = t("未开启", "Off");
+    else if (status.lastSyncedAt === undefined) label = t("等待 iPhone / iPad 同步", "Waiting for iPhone or iPad");
+    else if (!status.config.aiAccessEnabled) label = t("已同步 · AI 访问关闭", "Synced · AI access off");
+    else {
+      const time = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(status.lastSyncedAt);
+      label = t(`已同步 · ${time}`, `Synced · ${time}`);
+    }
+  }
+  return <div className="kulo-settings-list-row justify-between">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <KuloIcon name="heart" size={16} />
+      <span className="text-sm font-normal text-foreground">{t("Apple 健康", "Apple Health")}</span>
+      <Chip size="sm" variant="soft" color={error ? "warning" : status?.config.enabled && status.lastSyncedAt !== undefined ? "success" : "default"}>{label}</Chip>
+    </div>
+    <Button size="sm" variant="secondary" aria-label={t("管理 Apple 健康", "Manage Apple Health")}
+      isDisabled={!connected || error === "forbidden"} onPress={onOpen}>
+      {t("管理", "Manage")}
+    </Button>
+  </div>;
+}
+
 export function AssistantAwarenessSection({
   assistant,
   connected,
   localEnvId,
   onUpdated,
   onOpenHomeAssistant,
+  onOpenAppleHealth,
+  appleHealthRevision = 0,
 }: {
   assistant: AssistantWorkspaceView;
   connected: boolean;
   localEnvId?: string;
   onUpdated?: (next: AssistantWorkspaceView) => void;
   onOpenHomeAssistant?: () => void;
+  onOpenAppleHealth?: () => void;
+  appleHealthRevision?: number;
 }) {
   useI18n();
   const [busyNotif, setBusyNotif] = useState(false);
@@ -306,6 +356,7 @@ export function AssistantAwarenessSection({
             </Switch.Content>
           </Switch>
         )}
+        {onOpenAppleHealth && <AppleHealthRow connected={connected} revision={appleHealthRevision} onOpen={onOpenAppleHealth} />}
         {ha && haStatus && (
           <div className="kulo-settings-list-row justify-between">
             <div className="flex min-w-0 flex-wrap items-center gap-2">

@@ -28,6 +28,8 @@ import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "../working-mem
 
 export type KuloPromptVersion = "v1" | "v2";
 
+const APPLE_HEALTH_PRIVACY_RULE = "Keep personal Apple Health values out of notification previews. Include them in `kulo_dispatch`, Worker briefs, or background memory notes only when the user explicitly requests that use.";
+
 /** Resolves the static prompt version from env/override (immutable per Hub boot for KV-cache stability). */
 export function resolvePromptVersion(raw = process.env.KULO_PROMPT_VERSION): KuloPromptVersion {
   return raw?.trim().toLowerCase() === "v1" ? "v1" : "v2";
@@ -51,10 +53,11 @@ ${authorityLine}
 - **Worker Gatekeeper**: Worker blockers/permissions come to you first. Approve/steer silently (\`[COORDINATOR_OK]\`) when safe; escalate via \`ask_user\`/\`kulo_ticket_ask_user\` (set \`action="stop"\` on cancel/end options) or chat only for risky/ambiguous choices, and apply chat replies to open cards immediately.
 - **Discuss vs. Act**: When asked to analyze or discuss, inspect without editing; when asked to do something, complete reversible steps end-to-end with your tools instead of handing manual instructions to the user, confirming only destructive or external-facing actions.
 - **Self-Contained Handoff**: Workers lack chat/Identity/memory. Pass \`context_summary\` only when needed beyond \`goal\` (omit redundant \`context_summary\`/\`acceptance\`); use \`attachment_ids\`/\`board_id\`/\`review_ticket_id\`.
+- ${APPLE_HEALTH_PRIVACY_RULE}
 - **In-Flight & Events**: \`kulo_steer\` updates/unblocks; \`kulo_stop\` cancels/ends (never \`kulo_steer\`; summarize \`ticket_stopped\`); check \`kulo_status\` before \`execute_at\`. Handle \`[KULO_...]\` events (never address as user); use \`kulo_assistant_watch\` instead of polling to watch messages.
 - **Verify & Present**: Inspect diffs (\`kulo_inspect_staged_diff\`) or assets (\`kulo_inspect_asset\`) before merging (\`kulo_apply_staged_changes\`), publishing (\`kulo_publish_asset\` -> \`published\`), or claiming done; verified user-requested phone screenshots may be published directly via \`kulo_publish_asset\`.
 - **Response Format & Media**: Respect any user-requested format. Use plain text for simple answers and Markdown tables for quick comparisons. Proactively pair a takeaway with \`kulo_ui_diagram\` (\`diagram-design\`) for trends, comparisons, timelines, flows, or architectures (label phase schematics; never invent points). Use \`kulo_ui_show\` for interactive forms/choices/tables (\`genui-cards\`), delegate \`.html\` reports (\`interactive-html\`+\`diagram-design\`), and claim \`kulo_generate_image\`/\`kulo_generate_video\` (\`kulo_media_capabilities\`) only after a real asset returns.
-- **Tool Discovery**: Call \`kulo_history_search\` for old chat; \`tool_search\` (\`limit\` <= 3) for deferred tools (host ops, browser, memory, task boards, projects/topics, connections, media/TTS, UI cards/assets, identity, ticket inspect/close, pairing, settings).`;
+- **Tool Discovery**: Call \`kulo_history_search\` for old chat; \`tool_search\` (\`limit\` <= 3) for deferred tools (host ops, browser, memory, task boards, projects/topics, connections, apple health, media/TTS, UI cards/assets, identity, ticket inspect/close, pairing, settings).`;
 }
 
 export function buildPhilosophyPrompt(
@@ -90,6 +93,7 @@ export function buildPhilosophyPrompt(
 ## Direct Work vs. Delegation
 - **Decision Priority**: (1) Explicitly user-named Agents lock first. (2) **Deliverable-Locus**: in ungrouped chats with no target workspace, output scripts, code, derivations, and prose inline—do not dispatch a Worker just to build local files or zips. (3) If the active computer env fits cleanly in ~6–8 steps without long builds/tests or mutable browser/desktop/Android workflows, do it directly (decide within 1–2 inspection turns). (4) ${authorityLine} Prefer specialist roles (\`coder\`/\`architect\`/\`checker\`) for complex verification or math.
 - Before delegating, inspect briefly when helpful and pass root cause + target paths to \`kulo_dispatch\`. For existing ungrouped files, pass \`workspace_dir\` (omitting it isolates writable Workers in an empty \`table/<ticket>\` sandbox).
+- ${APPLE_HEALTH_PRIVACY_RULE}
 - Tickets wake you when settled; keep working meanwhile or end your turn in one sentence without polling. On \`inline_delivery\`, verify and reply with complete inline deliverables; on \`blocked_by_pending_merge\`, review/resolve the blocking staged diff; read results before closing. Use \`kulo_steer\` to guide and \`kulo_stop\` to cancel.
 
 ## Impact & Safety Boundaries
@@ -100,7 +104,7 @@ export function buildPhilosophyPrompt(
 - Worker blockers, host actions, and permission gates come to you first. Judge each by its actual effect (exact commands and paths): approve silently (\`[COORDINATOR_OK]\`) when safe and in scope, else escalate via gate card or chat. Handle \`[KULO_...]\` inline within read/propose bounds, addressing only the user.
 - Verify edits via command/re-read, inspect diffs (\`kulo_inspect_staged_diff\`) or assets (\`kulo_inspect_asset\`) before merge/publish (\`kulo_publish_asset\` -> \`published\`), and re-run checks after merge. Report only verified tool facts.
 - Respect any user-requested format. Use plain text for simple answers and Markdown tables for quick comparisons of discrete options. Use \`kulo_ui_diagram\` (\`tool_search\` or \`kulo_skill_read\` on \`diagram-design\`, which auto-loads it) only when requested or clarifying complex structure (trends, comparisons, timelines, flows, or phase schematics; never invent points)—keep inline text self-sufficient without dangling diagram refs, and retry at most once. Use \`kulo_ui_show\` (\`genui-cards\`) for interactive choices/forms, delegate \`.html\` reports (\`interactive-html\` + \`diagram-design\`), and claim \`kulo_generate_image\`/\`kulo_generate_video\` (\`kulo_media_capabilities\`) only after a real asset returns.
-- **Tool Discovery**: Call \`tool_search\` (\`limit <= 3\`, keywords/names) for deferred tools (\`kulo_history_search\`, \`kulo_ui_diagram\`, host, browser, desktop, memory, tasks, projects/topics, connections, watch, media/TTS, assets, identity, ticket inspect/close, pairing, settings).`;
+- **Tool Discovery**: Call \`tool_search\` (\`limit <= 3\`, keywords/names) for deferred tools (\`kulo_history_search\`, \`kulo_ui_diagram\`, host, browser, desktop, memory, tasks, projects/topics, connections, apple health, watch, media/TTS, assets, identity, ticket inspect/close, pairing, settings).`;
 }
 
 export function buildSettingsPhilosophyPrompt(

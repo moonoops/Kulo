@@ -6,6 +6,7 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { KuloIcon } from "../../kulo-icon";
 import { kuloRest, type AssistantWorkspaceView } from "../../kulo-api";
 import { AssistantAwarenessSection } from "./assistant-awareness-section";
+import { AppleHealthConfigModal } from "./apple-health-modal";
 import { ConnectionIcon } from "./connection-icon";
 import { CredentialConfigModal, type CredentialModalKind } from "./credential-config-modal";
 import { AddAppModal } from "./mcp-add-modal";
@@ -116,6 +117,8 @@ export function ConnectionsModule({ clientId, snapshot, loading, error, connecte
   const [stdioPrefill, setStdioPrefill] = useState<MigrationStdioPrefill | null>(null);
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [haModalOpen, setHaModalOpen] = useState(false);
+  const [healthModalOpen, setHealthModalOpen] = useState(false);
+  const [healthRevision, setHealthRevision] = useState(0);
   const [oauthTarget, setOauthTarget] = useState<{ connection: ConnectionRecordView; forceReauth: boolean } | null>(null);
   const [composioConfigTarget, setComposioConfigTarget] = useState<{ mode: "create" } | { mode: "edit"; connection: ConnectionRecordView } | null>(null);
   const [composioAppsTarget, setComposioAppsTarget] = useState<ConnectionRecordView | null>(null);
@@ -129,6 +132,7 @@ export function ConnectionsModule({ clientId, snapshot, loading, error, connecte
   const rootRef = useRef<HTMLElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const sshSupported = snapshot?.sshSupported !== false;
+  const canManageHealth = Boolean(assistant?.canManageHub ?? snapshot?.canManageHub ?? assistant?.localHost ?? snapshot?.localHost);
   useEffect(() => {
     if (!entryIntent || entryIntent.module !== "connections") return;
     if (entryIntent.tab) setView(entryIntent.tab);
@@ -458,6 +462,11 @@ export function ConnectionsModule({ clientId, snapshot, loading, error, connecte
             connected={connected}
             localEnvId={localEnvId}
             onUpdated={onAssistantUpdated}
+            appleHealthRevision={healthRevision}
+            onOpenAppleHealth={canManageHealth ? () => {
+              captureFocus();
+              setHealthModalOpen(true);
+            } : undefined}
             onOpenHomeAssistant={() => {
               captureFocus();
               setHaModalOpen(true);
@@ -592,6 +601,11 @@ export function ConnectionsModule({ clientId, snapshot, loading, error, connecte
         }}
       />
     )}
+    {healthModalOpen && canManageHealth && <AppleHealthConfigModal open connected={connected} onClose={() => {
+      setHealthModalOpen(false);
+      setHealthRevision((current) => current + 1);
+      restoreFocus();
+    }} />}
     {haModalOpen && assistant?.homeAssistant && (
       <HomeAssistantConfigModal
         open={haModalOpen}

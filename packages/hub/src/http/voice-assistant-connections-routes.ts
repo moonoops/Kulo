@@ -13,6 +13,7 @@ import { handleComposioRoutes } from "../composio-routes.js";
 import { isNonPublicMcpUrl } from "../mcp-presets.js";
 import { VoiceError } from "../voice-service.js";
 import { assertHttpSameOrigin, type HubHttpRouteContext } from "./context.js";
+import { handleHealthRoutes } from "./health-routes.js";
 
 /**
  * Handles `/api/voice*`, `/api/assistant*` (excluding `/api/assistant/stream` SSE,
@@ -154,6 +155,9 @@ export async function handleVoiceAssistantConnectionsRoutes(ctx: HubHttpRouteCon
     return true;
   }
 
+  if (pathname === "/api/assistant/health" || pathname.startsWith("/api/assistant/health/")) {
+    return handleHealthRoutes(ctx);
+  }
   if (pathname === "/api/assistant" || pathname.startsWith("/api/assistant/")) {
     res.setHeader("cache-control", "no-store");
     const assertAssistantOwnerMutation = (originMessage: string, forbiddenMessage: string) => {
