@@ -1,0 +1,23 @@
+{
+  "aps": {
+    "timestamp": 1796112000,
+    "event": "start",
+    "attributes-type": "KuloTaskActivityAttributes",
+    "attributes": {
+      "ticketId": "ticket-42",
+      "title": "Release review",
+      "hubId": "hub-studio"
+    },
+    "content-state": {
+      "status": "Waiting for review",
+      "summary": "A task needs your attention.",
+      "needsAttention": true
+    },
+    "stale-date": 1796115600,
+    "alert": {
+      "title": "Kulo",
+      "body": "Open the task to review the next step.",
+      "sound": "default"
+    }
+  }
+}

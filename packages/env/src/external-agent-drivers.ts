@@ -18,6 +18,7 @@ import {
   parseLoginShellPathOutput,
   primeLoginShellPath,
   resolveLoginShellPath,
+  stripBlockedEnv,
 } from "./trusted-execution.js";
 export {
   augmentedNativePath,
@@ -198,16 +199,17 @@ export function approvedAgentEnv(kind:ExternalAgentKind):Record<string,string>{
 export function nativeAgentEnvironment(kind?: ExternalAgentKind, options?: NativeAgentEnvOptions): NodeJS.ProcessEnv {
   const filtered = filterNativeAgentEnvironment(process.env, kind, options);
   filtered.PATH = augmentedNativePath(process.env.PATH ?? "");
-  return filtered;
+  return stripBlockedEnv(filtered);
 }
 export function managedNativeProcess(options:{executable:string;args:string[];cwd:string;env:NodeJS.ProcessEnv;controlRoot:string;projectId?:string}):{child:ChildProcessWithoutNullStreams;cleanup():Promise<boolean>}{
   fs.mkdirSync(options.controlRoot,{recursive:true,mode:0o700});
   const control=fs.mkdtempSync(path.join(options.controlRoot,"kulo-worker-control-"));
   const temporaryDir=fs.mkdtempSync(path.join(os.tmpdir(),"kulo-worker-native-"));
   fs.writeFileSync(path.join(control,"owner.json"),JSON.stringify({ownerPid:process.pid,ownerIdentity:processFingerprint(process.pid),workspaceDir:options.cwd,projectId:options.projectId,temporaryDir,cleanupModel:"process-group"}),{mode:0o600});
-  const spec=resolveCrossPlatformSpawn(options.executable,options.args,{env:options.env});
+  const env = stripBlockedEnv(options.env);
+  const spec=resolveCrossPlatformSpawn(options.executable,options.args,{env});
   const command=supervisedCommand([spec.command,...spec.args],control,undefined,{windowsVerbatimArguments:spec.windowsVerbatimArguments});
-  const child=spawn(command[0]!,command.slice(1),{cwd:options.cwd,env:options.env,stdio:"pipe",windowsHide:true});
+  const child=spawn(command[0]!,command.slice(1),{cwd:options.cwd,env,stdio:"pipe",windowsHide:true});
   const exited=new Promise<void>(resolve=>{child.once("exit",()=>resolve());child.once("error",()=>resolve());});
   let cleaning:Promise<boolean>|undefined;
   const cleanup=()=>cleaning??=(async()=>{
@@ -263,9 +265,10 @@ function isWithinAcpDir(target: string, root: string): boolean {
 }
 export function isProtectedAcpPath(canonicalTarget: string, includeGitControl: boolean, currentKind?: ExternalAgentKind, trustMode?: ExecutionTrustMode): boolean {
   const normalized = canonicalTarget.replace(/\\/g, "/");
-  if (/(?:^|\/)(?:\.kulo-state|\.secure)(?:\/|$)/.test(normalized)) return true;
-  if (KULO_CORE_STATE_SENSITIVE_NAMES.includes(path.basename(canonicalTarget) as (typeof KULO_CORE_STATE_SENSITIVE_NAMES)[number])) return true;
-  if (/(?:^|\/)(?:connection\.json|connections\.json|devices\.json|runtime-token|node-identity\.json|cluster-membership\.json|cluster-transition\.json|cluster-sync-meta\.json|sync-key\.enc|vault-envelope\.enc|(?:kulo|assistant|memory)\.sqlite(?:-wal|-shm|\.(?:failover-paused|redaction-pending))?)$/.test(normalized)) return true;
+  const corePath = process.platform === "darwin" || process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  if (/(?:^|\/)(?:\.kulo-state|\.secure|cache\/health-import)(?:\/|$)/.test(corePath)) return true;
+  if (KULO_CORE_STATE_SENSITIVE_NAMES.includes(path.posix.basename(corePath) as (typeof KULO_CORE_STATE_SENSITIVE_NAMES)[number])) return true;
+  if (/(?:^|\/)(?:connection\.json|connections\.json|devices\.json|runtime-token|node-identity\.json|cluster-membership\.json|cluster-transition\.json|cluster-sync-meta\.json|sync-key\.enc|vault-envelope\.enc|(?:kulo|assistant|memory)\.sqlite(?:-wal|-shm|\.(?:failover-paused|redaction-pending))?)$/.test(corePath)) return true;
   if (trustMode === "trusted") return false;
   if (/\/Library\/Group Containers\/group\.com\.apple\.usernoted(?:\/|$)/.test(normalized)) return true;
   if (/^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/0\/com\.apple\.notificationcenter(?:\/|$)/.test(normalized)) return true;

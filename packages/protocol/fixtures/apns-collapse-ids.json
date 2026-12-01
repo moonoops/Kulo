@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "kind": "hub",
+      "id": "evt-81",
+      "expected": "hub.evt-81"
+    },
+    {
+      "kind": "blocked",
+      "id": "ticket-42",
+      "expected": "blocked.ticket-42"
+    },
+    {
+      "kind": "hub",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expected": "hub.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "hub",
+      "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expected": "hub.h.da1cc471a67d371fe64d2275ba5e86962712c2fec82c330b"
+    },
+    {
+      "kind": "hub",
+      "id": "界界界界界界界界界界界界界界界界界界界界",
+      "expected": "hub.界界界界界界界界界界界界界界界界界界界界"
+    },
+    {
+      "kind": "blocked",
+      "id": "进度更新🔔进度更新🔔进度更新🔔进度更新🔔",
+      "expected": "blocked.h.c85e99908e82b1177df4ca971484781652973fcfd5b0d5f6"
+    },
+    {
+      "kind": "hub",
+      "id": "evt\n81",
+      "expected": "hub.h.3e0feeac17617a92314888223e82d1aa302f812433e8e553"
+    },
+    {
+      "kind": "blocked",
+      "id": "ticket\u007f42",
+      "expected": "blocked.h.fb7056e976cc8f2f78b3864f3f1a4e689581379a908882fd"
+    },
+    {
+      "kind": "hub",
+      "id": "",
+      "expected": "hub.h.9f716c2d18fb0765ec28c0b8c960e1fae0fd9bb8377b2935"
+    }
+  ]
+}

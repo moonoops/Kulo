@@ -38,6 +38,16 @@ import type {
 // Client <-> Hub WebSocket Protocol (/ws/client)
 // ============================================================================
 
+export type ClientPresenceState = "foreground" | "background";
+
+export type ClientPresenceMessage = {
+  type: "client.presence";
+  state: ClientPresenceState;
+  activeTopicId?: string;
+  seq?: number;
+  requestId?: string;
+};
+
 export type ClientToHubMessage =
   | { type: "settings.assistant.subscribe"; context: SettingsAssistantContext; requestId?: string }
   | { type: "settings.assistant.context"; context: SettingsAssistantContext; requestId?: string }
@@ -128,6 +138,7 @@ export type ClientToHubMessage =
       requestId?: string;
     }
   | { type: "client.ping"; requestId?: string }
+  | ClientPresenceMessage
   | {
       type: "state.sync";
       requestId?: string;
@@ -145,6 +156,8 @@ export type HubToClientMessage =
       type: "hub.snapshot";
       deliveryIdentity?: { hubId: string; principalId: string };
       supportsPing?: boolean;
+      supportsPresence?: boolean;
+      capabilities?: string[];
       selectionVersion?: number;
       activeTopicId: string;
       activeConversationId?: number;

@@ -8,6 +8,8 @@ export * from "./projects.js";
 export * from "./devices.js";
 export * from "./cluster.js";
 export * from "./mobile-connect.js";
+export * from "./apns.js";
+export * from "./apple-health.js";
 export * from "./device-addresses.js";
 export * from "./errors.js";
 export * from "./roles.js";

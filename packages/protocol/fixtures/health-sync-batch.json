@@ -1,0 +1,85 @@
+{
+  "batchId": "84c86d9f-c621-44b3-ae30-cf5767827791",
+  "contentHash": "5adf249598f9a75a032c9684ef285097f1c5f6d013e37214aa437042f5e22e28",
+  "clearEpoch": 2,
+  "sourceKind": "ios",
+  "deviceName": "Example iPhone",
+  "platformVersion": "26.1",
+  "timezone": "Asia/Shanghai",
+  "enabledCategories": [
+    "activity",
+    "heart",
+    "sleep",
+    "workouts",
+    "body"
+  ],
+  "syncedAt": 1795957320000,
+  "dailyMetrics": [
+    {
+      "localDate": "2026-11-29",
+      "metric": "heart_rate_bpm",
+      "category": "heart",
+      "unit": "bpm",
+      "avg": 78.5,
+      "min": 59,
+      "max": 146,
+      "sampleCount": 128,
+      "timezone": "Asia/Shanghai",
+      "computedAt": 1795957200000
+    },
+    {
+      "localDate": "2026-11-29",
+      "metric": "steps",
+      "category": "activity",
+      "unit": "count",
+      "sum": 7240,
+      "timezone": "Asia/Shanghai",
+      "computedAt": 1795957260000
+    }
+  ],
+  "sleepSegments": [
+    {
+      "hkUuid": "7cb2d2d4-ac48-49d4-be94-4e6295854ca4",
+      "startMs": 1795889400000,
+      "endMs": 1795891620000,
+      "stage": "asleep_core",
+      "timezone": "Asia/Shanghai",
+      "sourceName": "Example Watch",
+      "sourceBundleId": "com.apple.health"
+    }
+  ],
+  "workouts": [
+    {
+      "hkUuid": "62752aab-cf38-49de-b56d-22ef6c13f6d2",
+      "activityType": "running",
+      "startMs": 1795907100000,
+      "endMs": 1795908900000,
+      "durationSec": 1800,
+      "timezone": "Asia/Shanghai",
+      "activeEnergyKcal": 242.5,
+      "distanceM": 4100,
+      "avgHrBpm": 132,
+      "maxHrBpm": 146,
+      "isIndoor": false,
+      "sourceName": "Example Watch"
+    }
+  ],
+  "bodySamples": [
+    {
+      "hkUuid": "d10db84e-bb1e-4507-b22b-762ccac6144a",
+      "metric": "body_mass_kg",
+      "value": 71.4,
+      "unit": "kg",
+      "measuredAtMs": 1795909500000,
+      "timezone": "Asia/Shanghai",
+      "sourceName": "Example Scale"
+    }
+  ],
+  "deletedUuids": [
+    {
+      "domain": "daily",
+      "hkUuid": "1bdf3698-b990-4892-865f-29a1de4acfe0",
+      "localDate": "2026-11-28"
+    }
+  ]
+}

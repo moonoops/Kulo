@@ -9,6 +9,8 @@ export interface MobileConnectionMetadata {
   /** When supplied, it must match the Hub that owns the device record. */
   hubId?: string;
   hubName: string;
+  supportsPresence?: boolean;
+  capabilities?: string[];
   spkiSHA256: string;
   candidates: MobileConnectionCandidate[];
 }

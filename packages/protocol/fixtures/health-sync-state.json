@@ -1,0 +1,16 @@
+{
+  "sourceDeviceId": "ios-example-01",
+  "enabled": true,
+  "allowedCategories": [
+    "activity",
+    "heart",
+    "vitals",
+    "sleep",
+    "workouts",
+    "body"
+  ],
+  "clearEpoch": 2,
+  "clearedAt": 1795708800000,
+  "retentionDays": 90,
+  "lastSyncedAt": 1795957320000
+}

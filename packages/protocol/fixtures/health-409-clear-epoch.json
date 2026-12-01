@@ -1,0 +1,6 @@
+{
+  "error": "clear_epoch_mismatch",
+  "currentClearEpoch": 3,
+  "clearedAt": 1796004000000,
+  "message": "Health data was cleared. Refresh sync state before uploading this batch."
+}

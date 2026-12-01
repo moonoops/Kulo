@@ -14,9 +14,9 @@ import {
 } from "./worker-supervisor.js";
 
 export const KULO_INTERNAL_SECRET_ENV_RE =
-  /^(?:KULO|HINDSIGHT)_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG)/i;
+  /^(?:KULO_APNS_PROXY_URL$|(?:KULO|HINDSIGHT)_.*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|PEER.*CONFIG))/i;
 
-/** Core Kulo runtime files/directories protected in both trusted and sandboxed modes. */
+/** Paths relative to the state directory, protected in both trusted and sandboxed modes. */
 export const KULO_CORE_STATE_SENSITIVE_NAMES = [
   "kulo.sqlite",
   "kulo.sqlite-wal",
@@ -27,6 +27,16 @@ export const KULO_CORE_STATE_SENSITIVE_NAMES = [
   "assistant.sqlite",
   "assistant.sqlite-wal",
   "assistant.sqlite-shm",
+  "health.sqlite",
+  "health.sqlite-wal",
+  "health.sqlite-shm",
+  "health.sqlite.failover-paused",
+  "health.sqlite.redaction-pending",
+  "apns-config.json",
+  "apns-devices.json",
+  "apns-runtime-state.json",
+  "cache/apns-runtime-state.json",
+  "cache/health-import",
   "credentials.json",
   "connection-vault.json",
   "devices.json",
@@ -614,7 +624,8 @@ export function createTrustedWorkerSession(options: TrustedWorkerSessionOptions)
 
   const envPolicy: SupervisorEnvPolicy = {
     mode: "trusted",
-    blockedEnvNames: options.blockedEnvNames ? [...options.blockedEnvNames] : [],
+    // The standalone supervisor filters its inherited environment in a separate process.
+    blockedEnvNames: ["KULO_APNS_PROXY_URL", ...(options.blockedEnvNames ?? [])],
     extraPath: augmentedNativePath(process.env.PATH ?? "", cachedLoginShellPath ?? []),
     nonInteractiveSudo: true,
     stripDesktopSsh: Boolean(process.env.KULO_DESKTOP_DATA_DIR),

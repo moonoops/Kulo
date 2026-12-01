@@ -1,0 +1,12 @@
+{
+  "aps": {
+    "timestamp": 1796112300,
+    "event": "update",
+    "stale-date": 1796115900,
+    "content-state": {
+      "status": "In progress",
+      "summary": "Review complete. The task has resumed.",
+      "needsAttention": false
+    }
+  }
+}

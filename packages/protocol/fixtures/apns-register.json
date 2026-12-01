@@ -1,0 +1,13 @@
+{
+  "apnsToken": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "environment": "sandbox",
+  "bundleId": "io.kulo.app",
+  "tokenGeneration": 3,
+  "supportsLiveActivities": true,
+  "pushToStartToken": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff101112131415161718191a1b1c1d1e1f",
+  "locale": "en",
+  "mutedCategories": ["proactive_topic"],
+  "appVersion": "0.1.11",
+  "osVersion": "17.2",
+  "deviceModel": "iPhone15,4"
+}

@@ -1,0 +1,27 @@
+{
+  "aps": {
+    "alert": {
+      "title": "Kulo",
+      "subtitle": "Release review",
+      "body": "Your reply is ready."
+    },
+    "sound": "default",
+    "badge": 1,
+    "thread-id": "topic:topic-release",
+    "interruption-level": "active",
+    "mutable-content": 0
+  },
+  "kulo": {
+    "v": 1,
+    "hubId": "hub-studio",
+    "kind": "reply_completed",
+    "notificationId": "evt-81",
+    "collapseId": "hub.evt-81",
+    "destination": {
+      "kind": "topic",
+      "hubId": "hub-studio",
+      "topicId": "topic-release"
+    },
+    "createdAt": 1796112000000
+  }
+}
