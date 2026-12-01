@@ -4,13 +4,17 @@ import { DatabaseSync } from "node:sqlite";
 
 export const SYNC_META_FILE = "cluster-sync-meta.json";
 
-export const CLUSTER_SYNC_SQLITE_DBS = ["kulo.sqlite", "assistant.sqlite", "memory.sqlite"] as const;
+export const CLUSTER_SYNC_EXTRA_SQLITE_DBS = ["assistant.sqlite", "memory.sqlite", "health.sqlite"] as const;
+export const CLUSTER_SYNC_SQLITE_DBS = ["kulo.sqlite", ...CLUSTER_SYNC_EXTRA_SQLITE_DBS] as const;
 export type ClusterSyncSqliteDbName = (typeof CLUSTER_SYNC_SQLITE_DBS)[number];
+export const CLUSTER_APNS_FILES = ["apns-config.json", "apns-devices.json"] as const;
 export const CLUSTER_SYNC_SQLITE_SET: ReadonlySet<string> = new Set(CLUSTER_SYNC_SQLITE_DBS);
 export const CLUSTER_SYNC_SQLITE_WAL_SHM: readonly string[] = CLUSTER_SYNC_SQLITE_DBS.flatMap((n) => [`${n}-wal`, `${n}-shm`]);
 export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS,
   ...CLUSTER_SYNC_SQLITE_WAL_SHM,
+  // Promotion overlays the replica, so a removed APNs configuration must be cleared first.
+  ...CLUSTER_APNS_FILES,
   "kulo.sqlite.redaction-pending",
   "memory.sqlite.redaction-pending",
   "conversation-history.sqlite",
@@ -26,8 +30,11 @@ export const CLUSTER_CONFLICT_CORE_FILES: readonly string[] = [
   SYNC_META_FILE,
 ];
 export const CLUSTER_BUILTIN_MEMORY_CAPABILITY = "builtin-memory-v1";
+export const CLUSTER_APNS_HEALTH_CAPABILITY = "apns-health-v1";
 export const BUILTIN_MEMORY_FAILOVER_PAUSE_FILE = "memory.sqlite.failover-paused";
-export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([CLUSTER_BUILTIN_MEMORY_CAPABILITY]);
+export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([
+  CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY,
+]);
 
 export function parseReplicaBuiltinMemoryMeta(raw: unknown): { clearTargetEpoch: number; appliedClearEpoch: number; lastAppliedSeq: number } | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -83,6 +90,7 @@ export function verifyReplicaBuiltinMemoryMeta(
 export const TIER3_FIXED_FILES = [
   "devices.json",
   "connections.json",
+  ...CLUSTER_APNS_FILES,
   "state-version.json",
   "models-cache.json",
   "model-metadata-cache.json",
@@ -123,7 +131,7 @@ export function shouldSkipUploadEntry(name: string): boolean {
 export function walkRegularFiles(
   rootDir: string,
   prefix: string,
-  options: { skipNames?: (name: string) => boolean } = {},
+  options: { skipNames?: (name: string) => boolean; excludedPaths?: ReadonlySet<string> } = {},
 ): Array<{ relPath: string; absPath: string; size: number; mtimeMs: number }> {
   const results: Array<{ relPath: string; absPath: string; size: number; mtimeMs: number }> = [];
   if (!fs.existsSync(rootDir)) return results;
@@ -134,6 +142,12 @@ export function walkRegularFiles(
     return results;
   }
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return results;
+  if (options.excludedPaths) {
+    rootDir = fs.realpathSync(rootDir);
+    for (const excluded of options.excludedPaths) {
+      if (rootDir === excluded || rootDir.startsWith(excluded + path.sep)) return results;
+    }
+  }
 
   const visit = (dirAbs: string, relBase: string): void => {
     let entries: fs.Dirent[];
@@ -146,6 +160,7 @@ export function walkRegularFiles(
     for (const entry of entries) {
       if (options.skipNames?.(entry.name)) continue;
       const abs = path.join(dirAbs, entry.name);
+      if (options.excludedPaths?.has(abs)) continue;
       let st: fs.Stats;
       try {
         st = fs.lstatSync(abs);

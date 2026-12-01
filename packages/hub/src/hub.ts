@@ -95,19 +95,20 @@ import { collectReviewPackAssets, formatReviewPromptSection, writeReviewPackToSc
 import { createHistoryToolsExtension } from "./tools-history.js";
 import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActiveAssistantItems } from "./assistant-state.js";
 import { AssistantLedger } from "./assistant-ledger.js";
-import { AmbientModelService } from "./ambient-model-service.js";
+import type { AmbientModelService } from "./ambient-model-service.js";
 import type { AssistantSorter } from "./assistant-sorter.js";
 import { AssistantEchoSuppressor } from "./assistant-echo.js";
 import type { AssistantCoordinator } from "./assistant-coordinator.js";
 import type { AssistantProactiveWakeService } from "./assistant-proactive-wake.js";
-import { createHubAssistantRuntime } from "./assistant-wiring.js";
+import { createHubAppleHealthWiring, createHubAssistantRuntime, createHubAssistantServices } from "./assistant-wiring.js";
+import { createHealthToolsExtension } from "./tools-health.js";
 import { createAssistantToolsExtension, type AssistantWatchRuleHost } from "./tools-assistant.js";
 import { LocalConfigMigrationService, createMigrationToolsExtension } from "./tools-migration.js";
-import { SparkMailService } from "./connectors/spark-mail-service.js";
+import type { SparkMailService } from "./connectors/spark-mail-service.js";
 import { HomeAssistantService } from "./connectors/home-assistant.js";
 import { isPrivateLocalModelEndpoint } from "./local-model-endpoint.js";
 import { HaLanAudioRelay } from "./connectors/ha-lan-audio.js";
-import { LarkConnectorService } from "./connectors/lark-connector.js";
+import type { LarkConnectorService } from "./connectors/lark-connector.js";
 import { ContextCompactionDoc, createContextCompactionController, validateBillionKernel, type BillionKernelRuntime } from "./context-compaction.js";
 import { HubMemoryRuntime } from "./hub-memory-runtime.js";
 import { EMPTY_MEDIA_CAPABILITIES, createConversationContextWindowResolver } from "./orchestrator-prompt-wiring.js";
@@ -551,6 +552,7 @@ export class KuloHub implements OrchestratorController {
   readonly history: KuloConversationHistory;
   readonly assistantLedger: AssistantLedger;
   readonly ambientModel: AmbientModelService;
+  readonly appleHealth: ReturnType<typeof createHubAppleHealthWiring>;
   readonly assistantProactiveWake: AssistantProactiveWakeService;
   readonly assistantWatchRules: AssistantWatchRuleHost;
   readonly assistantSorter: AssistantSorter;
@@ -605,6 +607,7 @@ export class KuloHub implements OrchestratorController {
   readonly #runHealth: ReturnType<typeof createRunHealthController>;
   readonly memoryRuntime: HubMemoryRuntime;
   readonly #historyExt: ReturnType<typeof createHistoryToolsExtension>;
+  readonly #healthToolsExt: ReturnType<typeof createHealthToolsExtension>;
   readonly #assistantToolsExt: ReturnType<typeof createAssistantToolsExtension>;
   readonly #customizationExtensions: ReturnType<typeof createCustomizationToolsExtension>[];
   #customizationService: Promise<KuloCustomizationService> | undefined;
@@ -717,6 +720,7 @@ export class KuloHub implements OrchestratorController {
     extensionsExt: ReturnType<typeof createExtensionsExtension>;
     extensionSetupExt: ReturnType<typeof createExtensionSetupExtension>;
     historyExt: ReturnType<typeof createHistoryToolsExtension>;
+    healthToolsExt: ReturnType<typeof createHealthToolsExtension>;
     assistantToolsExt: ReturnType<typeof createAssistantToolsExtension>;
     contextCompaction: ReturnType<typeof createContextCompactionController>;
     extensionPackages?: ExtensionPackageExecutor;
@@ -857,6 +861,7 @@ export class KuloHub implements OrchestratorController {
     this.#memoryLifecycleExt = params.memoryLifecycleExt;
     this.#historyExt = params.historyExt;
     this.#assistantToolsExt = params.assistantToolsExt;
+    this.#healthToolsExt = params.healthToolsExt;
     this.#customizationExtensions = params.customizationExt ? [params.customizationExt] : [];
     this.#contextCompaction = params.contextCompaction;
     this.history = new KuloConversationHistory({ harness: this.harness, stateDir: this.config.stateDir });
@@ -864,31 +869,20 @@ export class KuloHub implements OrchestratorController {
     this.assistantLedger.setOnWrite(() => this.#notifyClusterDirty("assistant"));
     const redactAssistantText = (text: string): string =>
       this.connectionManager.redact(redactSensitiveText(text));
-    this.ambientModel = new AmbientModelService({
-      stateDir: this.config.stateDir,
-      models: this.#models,
-      defaultModel: () => this.#resolveOrchestratorAgent().model,
-      modelConfig: () => this.#liveSettings.model,
-      persistedConfig: async () => (await this.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT))?.backgroundModel ?? { mode: "auto", revision: 1 },
-      saveConfig: async (next) => {
-        await this.harness.commit(async (tx) => {
-          const doc = await tx.doc(AssistantDoc);
-          ensureAssistantState(doc);
-          doc.backgroundModel = next;
-          doc.revision += 1;
-        }, BACKGROUND_CONTEXT);
+    ({ ambientModel: this.ambientModel, sparkMail: this.sparkMail, larkConnector: this.larkConnector } = createHubAssistantServices({
+      harness: this.harness, envManager: this.envManager, ledger: this.assistantLedger, redact: redactAssistantText,
+      model: {
+        stateDir: this.config.stateDir, models: this.#models,
+        defaultModel: () => this.#resolveOrchestratorAgent().model,
+        modelConfig: () => this.#liveSettings.model,
       },
-      redact: redactAssistantText,
+      onLarkEvents: (profile, events) => this.#ingestInternalAssistantEvents("lark-cli", events, `lark:${profile}`),
+    }));
+    this.appleHealth = createHubAppleHealthWiring(this.harness, {
+      stateDir: this.config.stateDir, identityDir: this.config.identityDir, getIdentityDir: () => this.getEffectiveIdentityDir(),
+      canWrite: () => this.#acceptingNewWork && !this.#recovering && !this.#handoverBarrierActive,
     });
-    this.sparkMail = new SparkMailService({
-      listOnlineEnvs: () => this.envManager.listEnvs(),
-      callConnector: (envId, request, timeoutMs) => this.envManager.callConnector(envId, request, timeoutMs),
-      isEnabled: async () => {
-        const snap = await this.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT);
-        return Boolean(snap?.spark?.enabled);
-      },
-      redact: redactAssistantText,
-    });
+    this.appleHealth.setOnWrite(() => this.#notifyClusterDirty("memory"));
     this.haLanAudio = new HaLanAudioRelay();
     this.homeAssistant = new HomeAssistantService({
       vault: this.connectionManager.localVault,
@@ -947,23 +941,6 @@ export class KuloHub implements OrchestratorController {
     if (this.homeAssistant.sentinel) {
       this.envManager.protectPaths([this.homeAssistant.sentinel.snapshotDir]);
     }
-    this.larkConnector = new LarkConnectorService({
-      persistedConfig: async () => {
-        const snap = await this.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT);
-        return snap?.lark ?? { enabled: false, selectedProfiles: [] };
-      },
-      saveConfig: async (next) => {
-        await this.harness.commit(async (tx) => {
-          const doc = await tx.doc(AssistantDoc);
-          ensureAssistantState(doc);
-          doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] };
-          doc.revision += 1;
-        }, BACKGROUND_CONTEXT);
-      },
-      redact: redactAssistantText,
-      cursorStore: this.assistantLedger.larkCursorStore(),
-      onEvents: (profile, events) => this.#ingestInternalAssistantEvents("lark-cli", events, `lark:${profile}`),
-    });
     const assistantRuntime = createHubAssistantRuntime({
       harness: this.harness,
       ledger: this.assistantLedger,
@@ -2357,6 +2334,7 @@ export class KuloHub implements OrchestratorController {
     const extensionsExt = createExtensionsExtension(() => hubRef!.extensions);
     const extensionSetupExt = createExtensionSetupExtension(() => hubRef!);
     const historyExt = createHistoryToolsExtension(() => hubRef!.history);
+    const healthToolsExt = createHealthToolsExtension(() => hubRef!.appleHealth);
     const assistantToolsExt = createAssistantToolsExtension(() => ({
       ledger: hubRef!.assistantLedger,
       sparkMail: hubRef!.sparkMail,
@@ -2418,6 +2396,7 @@ export class KuloHub implements OrchestratorController {
     });
     const registry = createRegistry();
     registry.install(redactionExt); registry.install(toolOverflowExt);
+    registry.install(healthToolsExt);
     registry.install(memoryRuntime.memoryFlushExt); registry.install(memoryRuntime.builtinMemoryRecallExt); registry.install(runHealth.extension);
     registry.install(schedulerExt); registry.install(codingToolsExt);
     registry.install(androidExt); registry.install(toolSearchExt);
@@ -2587,7 +2566,7 @@ export class KuloHub implements OrchestratorController {
     const rootAgent = {
       model: orchestratorAgent.model,
       thinkingLevel: orchestratorAgent.thinkingLevel,
-      extensions: [redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt, toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt, memoryRuntime.builtinMemoryRecallExt, runHealth.extension, mediaExt, voiceExt, memoryServiceExt, memorySetupExt, historyExt, assistantToolsExt, globalSettingsExt, ...(customizationExt ? [customizationExt] : []), contextCompaction.extension],
+      extensions: [redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt, computerUseExt, toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt, memoryRuntime.builtinMemoryRecallExt, healthToolsExt, runHealth.extension, mediaExt, voiceExt, memoryServiceExt, memorySetupExt, historyExt, assistantToolsExt, globalSettingsExt, ...(customizationExt ? [customizationExt] : []), contextCompaction.extension],
       cwd: mainWorkspaceDir,
       maxTurns: ORCHESTRATOR_MAX_TURNS,
     };
@@ -2650,6 +2629,7 @@ export class KuloHub implements OrchestratorController {
       extensionSetupExt,
       historyExt,
       assistantToolsExt,
+      healthToolsExt,
       contextCompaction,
       connectionManager,
       connections,
@@ -2684,6 +2664,7 @@ export class KuloHub implements OrchestratorController {
     await hub.#syncProviderVoiceModels();
     hub.#ttsEnabled = (await hub.voice.snapshot()).tts.enabled;
     const assistantSnap = await harness.snapshot(AssistantDoc, context);
+    await hub.appleHealth.start(assistantSnap?.appleHealth);
     hub.#assistantActive = Boolean(
       assistantSnap?.enabled ||
         assistantSnap?.spark?.enabled ||
@@ -3133,7 +3114,7 @@ export class KuloHub implements OrchestratorController {
       this.#projectExt,
       this.#skillExt,
       this.#orchestratorTailExt, this.#batchToolsExt,
-      this.memoryRuntime.builtinMemoryRecallExt, this.#runHealth.extension,
+      this.memoryRuntime.builtinMemoryRecallExt, this.#healthToolsExt, this.#runHealth.extension,
       this.#mediaExt,
       this.#voiceExt,
       ...(isRoot ? [this.#memoryServiceExt] : []),
@@ -4616,7 +4597,20 @@ export class KuloHub implements OrchestratorController {
   }
 
   setOnClusterDirty(hook: ((kind: "sqlite" | "assistant" | "memory" | "vault" | "files" | "uploads", options?: { immediate?: boolean }) => void) | undefined, hasRemoteStandbys?: () => boolean): void { this.#onClusterDirty = hook; this.#hasRemoteStandbys = hasRemoteStandbys; }
-  backupSyncSqlite(name: "assistant.sqlite" | "memory.sqlite", destPath: string): Promise<boolean> { return name === "memory.sqlite" ? this.memoryRuntime.builtinMemory.store.backupTo(destPath) : this.assistantLedger.backupTo(destPath); }
+  backupSyncSqlite(name: "assistant.sqlite" | "memory.sqlite" | "health.sqlite", destPath: string): Promise<boolean> {
+    switch (name) {
+      case "assistant.sqlite": return this.assistantLedger.backupTo(destPath);
+      case "memory.sqlite": return this.memoryRuntime.builtinMemory.store.backupTo(destPath);
+      case "health.sqlite": return this.appleHealth.store.backupTo(destPath);
+      default: throw new Error(`Unsupported SQLite backup: ${name satisfies never}`);
+    }
+  }
+
+  healthSourceClientKind(deviceId: string) {
+    const view = this.#deviceController?.view();
+    if (view?.enabled) return view.devices.find(device => device.id === deviceId && device.status !== "pending")?.deviceKind;
+  }
+
   async #onBuiltinMemoryModeChanged(state: BuiltinMemoryStateView): Promise<void> {
     if (this.#closed) return;
     await this.#reconfigureOrchestratorConversations(BACKGROUND_CONTEXT); await this.settingsAssistant.reconfigureActiveConversation(BACKGROUND_CONTEXT); await this.#reconfigureWorkerConversations(BACKGROUND_CONTEXT);
@@ -4764,6 +4758,7 @@ export class KuloHub implements OrchestratorController {
     this.#topics.stopAutoArchiveTimer();
     await finish(() => this.sideQuestions.close());
     await finish(() => this.memoryRuntime.close());
+    await finish(() => this.appleHealth.close());
     if (this.#uploadCleanupTimer) { clearInterval(this.#uploadCleanupTimer); this.#uploadCleanupTimer = null; }
     await finish(() => this.#customizationInstance?.close());
     await finish(() => this.voice.close());

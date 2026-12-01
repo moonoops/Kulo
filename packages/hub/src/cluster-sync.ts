@@ -3,8 +3,7 @@
  *
  * - Primary (`ClusterSyncService`):
  *   - Persists monotonically increasing `generation` & `vaultRevision` in `cluster-sync-meta.json`.
- *   - Debounced 15s (30s max) snapshots using `node:sqlite` online `backup()` for both
- *     `kulo.sqlite` and `assistant.sqlite` (zero-overhead when no remote Standbys exist).
+ *   - Debounced 15s (30s max) online SQLite backups when remote Standbys exist.
  *   - Compact 16-byte truncated SHA-256 per 4KB SQLite page (gzipped) for minimal delta transfers.
  *   - End-to-end authenticated encryption (`encryptClusterEnvelope`: Ed25519 + X25519 + AES-256-GCM)
  *     for every sync payload (manifest, SQLite pages, Tier 3 files, Vault, and Tier 4 upload chunks).
@@ -22,7 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import type { BuiltinMemoryClusterMeta, ClusterSyncStatus } from "@kulo/protocol";
 import {
   CLUSTER_AUTH_HEADER,
@@ -45,12 +44,17 @@ import {
   type ConnectionVaultKeyStore,
 } from "./connection-vault.js";
 import {
-  CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_SYNC_SQLITE_DBS, CLUSTER_SYNC_SQLITE_SET,
+  CLUSTER_SYNC_EXTRA_SQLITE_DBS, CLUSTER_SYNC_SQLITE_DBS, CLUSTER_SYNC_SQLITE_SET,
   SYNC_META_FILE, TIER3_FIXED_FILES, collectTrustedSshConnectionIds, collectTrustedSshKnownHostsFiles,
   enforceConnectionRuntimePermissions, isSafeSyncRelativePath, isTrustedSshKnownHostsPath,
   parseReplicaBuiltinMemoryMeta, shouldSkipTempFile, shouldSkipUploadEntry, verifyStagedManifestBuiltinMemory,
   walkRegularFiles, type ClusterSyncSqliteDbName,
 } from "./cluster-sync-paths.js";
+import {
+  APNS_HEALTH_MANIFEST_RESOURCE, assertHealthClearFloor, backupExtraSqlite, backupSnapshotSqlite, buildSnapshotExtras,
+  collectSnapshotIdentityFiles, manifestEnvelopeResource, parseHealthClusterMeta, sha256File, validateSnapshotForStaging, verifyStagedHealthMeta,
+  type AppleHealthClusterMeta,
+} from "./cluster-sync-extras.js";
 
 export { isSafeSyncRelativePath };
 export const CLUSTER_SYNC_PAGE_SIZE = 4096;
@@ -110,6 +114,7 @@ export interface ClusterSyncManifest {
   requiredCapabilities?: string[];
   requiredDbs?: ClusterSyncSqliteDbName[];
   builtinMemoryMeta?: BuiltinMemoryClusterMeta;
+  healthMeta?: AppleHealthClusterMeta;
 }
 
 export interface ClusterSyncSqlitePagesResponse {
@@ -147,6 +152,7 @@ export interface StandbyReplicaState {
   pendingVaultEnvelope: boolean;
   uploadsComplete: boolean;
   builtinMemoryMeta?: BuiltinMemoryClusterMeta;
+  healthMeta?: AppleHealthClusterMeta;
 }
 
 export interface EnsureClusterKeysOptions {
@@ -252,29 +258,11 @@ export function readReplicaState(replicaDir: string): StandbyReplicaState | null
       pendingVaultEnvelope: Boolean(parsed.pendingVaultEnvelope),
       uploadsComplete: Boolean(parsed.uploadsComplete),
       ...(builtinMemoryMeta ? { builtinMemoryMeta } : {}),
+      ...(parsed.healthMeta !== undefined ? { healthMeta: parseHealthClusterMeta(parsed.healthMeta) } : {}),
     };
   } catch {
     return null;
   }
-}
-
-function sha256File(filePath: string): { size: number; sha256: string; mtimeMs: number } {
-  const stat = fs.lstatSync(filePath);
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new Error(`Invalid regular file: ${filePath}`);
-  }
-  const hash = createHash("sha256");
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    let bytesRead = 0;
-    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      hash.update(buf.subarray(0, bytesRead));
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return { size: stat.size, sha256: hash.digest("hex"), mtimeMs: Math.floor(stat.mtimeMs) };
 }
 
 function computeSqlitePageHashes(
@@ -351,6 +339,7 @@ export interface ClusterSyncServiceOptions {
   backupAssistantLedger?: (destPath: string) => Promise<boolean>;
   backupSqliteDb?: (name: Exclude<ClusterSyncSqliteDbName, "kulo.sqlite">, destPath: string) => Promise<boolean>;
   getBuiltinMemoryMeta?: () => BuiltinMemoryClusterMeta | undefined;
+  getHealthMeta?: () => AppleHealthClusterMeta | undefined;
   readVaultEntries: () => Promise<Array<{ ref: string; fields: ConnectionSecretFields }>>;
   getSenderKeys: () => ClusterNodeKeyMaterial;
   resolveStandbyPublicKey: (nodeId: string) => string | undefined;
@@ -478,7 +467,7 @@ export class ClusterSyncService {
       generation: snap.generation,
       targetNodeId,
       requestNonce,
-      resourceId: "manifest",
+      resourceId: manifestEnvelopeResource(snap.manifest),
       recipientX25519PublicKey: pubKey,
     });
   }
@@ -723,9 +712,7 @@ export class ClusterSyncService {
       generation: nextGeneration,
       vaultRevision: this.#meta.vaultRevision,
     };
-    this.#meta = nextMeta;
     this.#dirty = false;
-    writeSyncMeta(this.#opts.stateDir, nextMeta);
 
     fs.mkdirSync(this.#snapshotRoot, { recursive: true, mode: 0o700 });
     const snapDir = path.join(this.#snapshotRoot, `gen-${nextGeneration}-${randomBytes(4).toString("hex")}`);
@@ -746,39 +733,32 @@ export class ClusterSyncService {
           pageCount: hashed.pageCount, pageHashesGzipBase64: gzipSync(hashed.pageHashes).toString("base64"),
         });
       };
-      const kuloDbSrc = path.join(this.#opts.stateDir, "kulo.sqlite");
-      if (fs.existsSync(kuloDbSrc)) {
-        const dst = path.join(snapDir, "kulo.sqlite");
-        await backupSqliteFileOnline(kuloDbSrc, dst);
-        pushSqlite("kulo.sqlite", dst);
+      const primaryDb = path.join(snapDir, "kulo.sqlite");
+      if (await backupSnapshotSqlite(path.join(this.#opts.stateDir, "kulo.sqlite"), primaryDb)) {
+        pushSqlite("kulo.sqlite", primaryDb);
       }
-      for (const extraDb of ["assistant.sqlite", "memory.sqlite"] as const) {
+      for (const extraDb of CLUSTER_SYNC_EXTRA_SQLITE_DBS) {
         const dst = path.join(snapDir, extraDb);
-        const backed = this.#opts.backupSqliteDb
-          ? await this.#opts.backupSqliteDb(extraDb, dst)
-          : extraDb === "assistant.sqlite" && this.#opts.backupAssistantLedger
-            ? await this.#opts.backupAssistantLedger(dst)
-            : false;
-        if (backed && fs.existsSync(dst)) pushSqlite(extraDb, dst);
+        if (await backupExtraSqlite(this.#opts, extraDb, dst)) pushSqlite(extraDb, dst);
       }
 
       // 3. Tier 3 point-in-time files (fixed allowlist + identity/** + skills/**).
       const tier3Entries: ClusterSyncFileEntry[] = [];
       for (const name of TIER3_FIXED_FILES) {
-        const src = path.join(this.#opts.stateDir, name);
-        if (!fs.existsSync(src)) continue;
-        let st: fs.Stats;
-        try { st = fs.lstatSync(src); } catch { continue; }
-        if (!st.isFile() || st.isSymbolicLink()) continue;
         const dst = safeResolveUnder(filesSnapDir, name);
-        fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
-        fs.copyFileSync(src, dst);
+        if (name === SYNC_META_FILE) {
+          writeSyncMeta(filesSnapDir, nextMeta);
+        } else {
+          const src = path.join(this.#opts.stateDir, name);
+          if (!fs.lstatSync(src, { throwIfNoEntry: false })?.isFile()) continue;
+          fs.copyFileSync(src, dst);
+        }
         const info = sha256File(dst);
         tier3Entries.push({ path: name, size: info.size, sha256: info.sha256, mtimeMs: info.mtimeMs });
       }
 
       const identityDir = this.#opts.getEffectiveIdentityDir();
-      for (const item of walkRegularFiles(identityDir, "identity", { skipNames: shouldSkipTempFile })) {
+      for (const item of collectSnapshotIdentityFiles(identityDir, this.#opts.stateDir, this.#snapshotRoot)) {
         const dst = safeResolveUnder(filesSnapDir, item.relPath);
         fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
         fs.copyFileSync(item.absPath, dst);
@@ -829,7 +809,6 @@ export class ClusterSyncService {
       uploadEntries.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
 
       const builtinMemoryMeta = this.#opts.getBuiltinMemoryMeta?.();
-      const hasMemoryDb = sqliteEntries.some((s) => s.name === "memory.sqlite");
       const manifest: ClusterSyncManifest = {
         version: 1,
         hubId: this.#opts.getHubId(),
@@ -842,10 +821,14 @@ export class ClusterSyncService {
         sqlite: sqliteEntries,
         files: tier3Entries,
         uploads: uploadEntries,
-        ...(hasMemoryDb ? { requiredCapabilities: [CLUSTER_BUILTIN_MEMORY_CAPABILITY], requiredDbs: sqliteEntries.map((s) => s.name) } : {}),
+        ...buildSnapshotExtras(snapDir, sqliteEntries, tier3Entries, this.#opts.getHealthMeta),
         ...(builtinMemoryMeta ? { builtinMemoryMeta } : {}),
       };
 
+      // Publish the generation only after every backup succeeds, preserving concurrent vault writes.
+      const committed = { ...this.#meta, generation: nextGeneration };
+      writeSyncMeta(this.#opts.stateDir, committed);
+      this.#meta = committed;
       const now = Date.now();
       for (const existing of this.#snapshots.values()) {
         if (existing.supersededAt === undefined) existing.supersededAt = now;
@@ -863,6 +846,7 @@ export class ClusterSyncService {
       this.#opts.notifySyncAvailable(nextGeneration, nextMeta.vaultRevision);
       return manifest;
     } catch (error) {
+      this.#dirty = true;
       fs.rmSync(snapDir, { recursive: true, force: true });
       throw error;
     }
@@ -917,16 +901,6 @@ export class ClusterSyncService {
 
   #zeroVaultEntries(entries: Array<{ ref: string; fields: ConnectionSecretFields }>): void {
     entries.length = 0;
-  }
-}
-
-async function backupSqliteFileOnline(sourcePath: string, destPath: string): Promise<void> {
-  const db = new DatabaseSync(sourcePath);
-  try {
-    db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;");
-    await sqliteBackup(db, destPath, { rate: 256 });
-  } finally {
-    db.close();
   }
 }
 
@@ -1117,12 +1091,14 @@ export class StandbyReplicator {
           keys,
           senderIdentityPub,
         );
+        validateSnapshotForStaging(manifest);
         this.#lastManifest = manifest;
 
         const minEpoch = this.#cfg.getClusterEpoch();
         if (manifest.hubId !== this.#cfg.hubId) {
           throw new Error("同步清单集群标识不匹配。");
         }
+        if (prev?.hubId === manifest.hubId) assertHealthClearFloor(prev.healthMeta, manifest.healthMeta);
         if (manifest.clusterEpoch < minEpoch) {
           throw new Error("拒绝低代次主机的过期同步清单。");
         }
@@ -1337,11 +1313,9 @@ export class StandbyReplicator {
 
       // 4. Commit staged generation into `standby/replica/`
       verifyStagedManifestBuiltinMemory(stageDir, manifest);
+      verifyStagedHealthMeta(stageDir, manifest.healthMeta);
       fs.mkdirSync(this.#replicaDir, { recursive: true, mode: 0o700 });
       const presentDbs = new Set(manifest.sqlite.map((s) => s.name));
-      for (const reqDb of manifest.requiredDbs ?? []) {
-        if (!presentDbs.has(reqDb)) throw new Error(`同步快照缺少必需数据库：${reqDb}`);
-      }
       for (const dbName of CLUSTER_SYNC_SQLITE_DBS) {
         const dst = path.join(this.#replicaDir, dbName);
         if (presentDbs.has(dbName)) fs.renameSync(path.join(stageDir, dbName), dst);
@@ -1397,6 +1371,7 @@ export class StandbyReplicator {
         pendingVaultEnvelope,
         uploadsComplete: this.#countMissingUploads(manifest) === 0,
         ...(manifest.builtinMemoryMeta ? { builtinMemoryMeta: manifest.builtinMemoryMeta } : {}),
+        ...(manifest.healthMeta ? { healthMeta: manifest.healthMeta } : {}),
       };
       writeFileAtomic(path.join(this.#replicaDir, "replica-state.json"), `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
       return nextState;
@@ -1660,7 +1635,8 @@ export class StandbyReplicator {
       expectedMinEpoch: this.#cfg.getClusterEpoch(),
       expectedTargetNodeId: this.#cfg.nodeId,
       expectedRequestNonce: nonce,
-      expectedResourceId,
+      expectedResourceId: expectedResourceId === "manifest" && envelope.header?.resourceId === APNS_HEALTH_MANIFEST_RESOURCE
+        ? APNS_HEALTH_MANIFEST_RESOURCE : expectedResourceId,
       expectedSenderIdentityPublicKey: senderIdentityPub,
       recipientX25519PrivateDerB64: keys.x25519PrivateDerB64,
     });

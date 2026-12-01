@@ -62,7 +62,8 @@ const HOME_ASSISTANT_CONFIRM_ACTIONS = new Set([
   "propose_delete_automation",
 ]);
 
-const MEMORY_REDACTED_TOOLS = new Set([
+const PRIVATE_RESULT_TOOLS = new Set([
+  "kulo_apple_health",
   "kulo_memory_recall",
   "kulo_memory_retain",
   "hindsight_recall",
@@ -413,6 +414,7 @@ function classifyCore(
   if (name === "kulo_assistant_digests") return { category: "read", labelKey: "kulo_assistant_digests" };
   if (name === "kulo_assistant_event_read") return { category: "read", labelKey: "kulo_assistant_event_read" };
   if (name === "kulo_assistant_read") return { category: "read", labelKey: "kulo_assistant_read" };
+  if (name === "kulo_apple_health") return { category: "read", labelKey: "connection_read", targetLabel: "Apple Health" };
   if (PROJECT_READ_TOOLS.has(name)) return { category: "read", labelKey: "kulo_projects_read" };
   if (SETTINGS_READ_TOOLS.has(name)) return { category: "read", labelKey: "kulo_settings_read" };
   if (name === "kulo_status" || name === "kulo_inspect" || name === "kulo_task_board") {
@@ -514,7 +516,7 @@ function extractSanitizedErrorBrief(
   content: ReadonlyArray<{ type?: string; text?: string }> | undefined,
   redactText: (text: string) => string,
 ): string | undefined {
-  if (MEMORY_REDACTED_TOOLS.has(name) || !Array.isArray(content)) return undefined;
+  if (PRIVATE_RESULT_TOOLS.has(name) || !Array.isArray(content)) return undefined;
   const rawJoined = content
     .filter((part) => part?.type === "text" && typeof part.text === "string")
     .map((part) => part.text!)

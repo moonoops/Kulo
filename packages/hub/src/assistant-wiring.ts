@@ -7,7 +7,7 @@ import type {
   TopicSummary,
 } from "@kulo/protocol";
 import type { EnvManager } from "@kulo/env";
-import type { AmbientModelService } from "./ambient-model-service.js";
+import { AmbientModelService, type AmbientModelServiceHost } from "./ambient-model-service.js";
 import { AssistantCoordinator } from "./assistant-coordinator.js";
 import type { AssistantEchoSuppressor } from "./assistant-echo.js";
 import type { AssistantLedger } from "./assistant-ledger.js";
@@ -29,9 +29,69 @@ import {
   sanitizeServiceData,
   type HomeAssistantService,
 } from "./connectors/home-assistant.js";
-import type { LarkConnectorService } from "./connectors/lark-connector.js";
-import type { SparkMailService } from "./connectors/spark-mail-service.js";
+import { LarkConnectorService, type LarkConnectorServiceHost } from "./connectors/lark-connector.js";
+import { SparkMailService } from "./connectors/spark-mail-service.js";
+import { AppleHealthService, type AppleHealthServiceOptions } from "./connectors/apple-health-service.js";
 import type { KuloUploadStore } from "./uploads.js";
+
+export function createHubAppleHealthWiring(harness: Harness, options: Omit<AppleHealthServiceOptions, "saveConfig">) {
+  return new AppleHealthService({
+    ...options,
+    saveConfig: async (config) => {
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(AssistantDoc);
+        ensureAssistantState(doc);
+        doc.appleHealth = config;
+        doc.revision += 1;
+      }, BACKGROUND_CONTEXT);
+    },
+  });
+}
+
+export function createHubAssistantServices(deps: {
+  harness: Harness;
+  envManager: Pick<EnvManager, "listEnvs" | "callConnector">;
+  ledger: AssistantLedger;
+  model: Pick<AmbientModelServiceHost, "stateDir" | "models" | "defaultModel" | "modelConfig">;
+  redact(text: string): string;
+  onLarkEvents: LarkConnectorServiceHost["onEvents"];
+}) {
+  const read = () => deps.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT);
+  const ambientModel = new AmbientModelService({
+    ...deps.model,
+    persistedConfig: async () => (await read())?.backgroundModel ?? { mode: "auto", revision: 1 },
+    saveConfig: async (next) => {
+      await deps.harness.commit(async (tx) => {
+        const doc = await tx.doc(AssistantDoc);
+        ensureAssistantState(doc);
+        doc.backgroundModel = next;
+        doc.revision += 1;
+      }, BACKGROUND_CONTEXT);
+    },
+    redact: deps.redact,
+  });
+  const sparkMail = new SparkMailService({
+    listOnlineEnvs: () => deps.envManager.listEnvs(),
+    callConnector: (envId, request, timeoutMs) => deps.envManager.callConnector(envId, request, timeoutMs),
+    isEnabled: async () => Boolean((await read())?.spark?.enabled),
+    redact: deps.redact,
+  });
+  const larkConnector = new LarkConnectorService({
+    persistedConfig: async () => (await read())?.lark ?? { enabled: false, selectedProfiles: [] },
+    saveConfig: async (next) => {
+      await deps.harness.commit(async (tx) => {
+        const doc = await tx.doc(AssistantDoc);
+        ensureAssistantState(doc);
+        doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] };
+        doc.revision += 1;
+      }, BACKGROUND_CONTEXT);
+    },
+    cursorStore: deps.ledger.larkCursorStore(),
+    redact: deps.redact,
+    onEvents: deps.onLarkEvents,
+  });
+  return { ambientModel, sparkMail, larkConnector };
+}
 
 export interface HubAssistantWiringDeps {
   harness: Harness;

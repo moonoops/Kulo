@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { defineDoc, type JsonObject } from "@earendil-works/pi-durable";
 import {
+  APPLE_HEALTH_CATEGORIES,
   compareAssistantItems,
   defaultAssistantItemTtlMs,
   isAssistantDecisionItem,
   isAssistantItemExpired,
   MAX_ASSISTANT_WATCH_RULES,
   type AmbientLocalEngine,
+  type AppleHealthOwnerConfig,
   type AssistantDismissTarget,
   type AssistantItemKind,
   type AssistantItemView,
@@ -47,6 +49,7 @@ export type AssistantDurableState = {
   mutedApps: string[];
   backgroundModel: AssistantBackgroundModelPersisted;
   spark?: { enabled: boolean };
+  appleHealth?: AppleHealthOwnerConfig;
   homeAssistant?: {
     enabled: boolean;
     baseUrl?: string;
@@ -60,6 +63,10 @@ export type AssistantDurableState = {
   situations: Record<string, AssistantSituationRecord>;
   items: AssistantItemView[];
 };
+
+export function defaultAppleHealthConfig(): AppleHealthOwnerConfig {
+  return { enabled: false, aiAccessEnabled: false, retentionDays: 90, allowedCategories: [...APPLE_HEALTH_CATEGORIES] };
+}
 
 /**
  * Checks whether the specific source app/connector is enabled in AssistantDoc so Home Assistant
@@ -92,6 +99,7 @@ export const AssistantDoc = defineDoc<AssistantDurableState & JsonObject>({
     ({
       revision: 1,
       enabled: false,
+      appleHealth: defaultAppleHealthConfig(),
       mutedApps: [],
       backgroundModel: {
         mode: "auto",
@@ -107,6 +115,7 @@ export const AssistantDoc = defineDoc<AssistantDurableState & JsonObject>({
 export function ensureAssistantState(doc: AssistantDurableState): void {
   if (!Number.isSafeInteger(doc.revision) || doc.revision < 1) doc.revision = 1;
   if (typeof doc.enabled !== "boolean") doc.enabled = false;
+  doc.appleHealth ??= defaultAppleHealthConfig();
   if (!Array.isArray(doc.mutedApps)) doc.mutedApps = [];
   if (!doc.backgroundModel || typeof doc.backgroundModel !== "object") {
     doc.backgroundModel = { mode: "auto", revision: 1 };

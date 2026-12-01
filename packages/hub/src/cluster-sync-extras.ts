@@ -1,0 +1,213 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
+import {
+  CLUSTER_APNS_FILES,
+  CLUSTER_APNS_HEALTH_CAPABILITY,
+  CLUSTER_BUILTIN_MEMORY_CAPABILITY,
+  CLUSTER_SYNC_SQLITE_SET,
+  SUPPORTED_STANDBY_SYNC_CAPABILITIES,
+  shouldSkipTempFile, walkRegularFiles,
+  type ClusterSyncSqliteDbName,
+} from "./cluster-sync-paths.js";
+
+export interface AppleHealthClusterMeta {
+  clearTargetEpoch: number;
+  appliedClearEpoch: number;
+  clearedAt: number;
+  schemaVersion: number;
+  sha256?: string;
+}
+
+interface SnapshotInventory {
+  sqlite: ReadonlyArray<{ name: string; sha256: string }>;
+  files: ReadonlyArray<{ path: string }>;
+}
+
+interface SnapshotRequirements {
+  requiredCapabilities?: readonly string[];
+  requiredDbs?: readonly string[];
+  healthMeta?: AppleHealthClusterMeta;
+}
+
+type ExtraDatabaseName = Exclude<ClusterSyncSqliteDbName, "kulo.sqlite">;
+
+interface BackupSources {
+  stateDir: string;
+  backupAssistantLedger?: (destPath: string) => Promise<boolean>;
+  backupSqliteDb?: (name: ExtraDatabaseName, destPath: string) => Promise<boolean>;
+}
+
+export function collectSnapshotIdentityFiles(identityDir: string, stateDir: string, snapshotsDir: string) {
+  // A custom identity directory can overlap Hub state. Never copy staging or live WAL
+  // files under a second manifest name that bypasses the SQLite backup and capability checks.
+  const root = fs.realpathSync(stateDir);
+  const excludedPaths = new Set([
+    path.join(root, "cache"), fs.realpathSync(snapshotsDir),
+    ...["health.sqlite", "health.sqlite-wal", "health.sqlite-shm", "health.sqlite-journal", ...CLUSTER_APNS_FILES]
+      .map(name => path.join(root, name)),
+  ]);
+  return walkRegularFiles(identityDir, "identity", { skipNames: shouldSkipTempFile, excludedPaths });
+}
+
+/** A missing source is the sole case where the replica should remove its previous DB. */
+export async function backupSnapshotSqlite(sourcePath: string, destPath: string): Promise<boolean> {
+  const stat = fs.lstatSync(sourcePath, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isFile()) throw new Error("数据库备份源必须为普通文件。");
+  const db = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    fs.closeSync(fs.openSync(destPath, "wx", 0o600));
+    db.exec("PRAGMA busy_timeout = 5000");
+    await sqliteBackup(db, destPath, { rate: 256 });
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+export async function backupExtraSqlite(
+  sources: BackupSources,
+  name: ExtraDatabaseName,
+  destPath: string,
+): Promise<boolean> {
+  if (sources.backupSqliteDb) return sources.backupSqliteDb(name, destPath);
+  if (name === "assistant.sqlite" && sources.backupAssistantLedger) return sources.backupAssistantLedger(destPath);
+  return backupSnapshotSqlite(path.join(sources.stateDir, name), destPath);
+}
+
+export function sha256File(filePath: string): { size: number; sha256: string; mtimeMs: number } {
+  const stat = fs.lstatSync(filePath);
+  if (!stat.isFile()) throw new Error(`Invalid regular file: ${filePath}`);
+  const hash = createHash("sha256");
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead: number;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { size: stat.size, sha256: hash.digest("hex"), mtimeMs: Math.floor(stat.mtimeMs) };
+}
+
+// Wave 0B requires exactly "manifest" before decryption and checks capabilities only after staging.
+export const APNS_HEALTH_MANIFEST_RESOURCE = `manifest:${CLUSTER_APNS_HEALTH_CAPABILITY}`;
+
+export function manifestEnvelopeResource(inventory: SnapshotInventory): string {
+  const hasHealth = inventory.sqlite.some((db) => db.name === "health.sqlite");
+  const hasApns = inventory.files.some((file) => CLUSTER_APNS_FILES.some((name) => name === file.path));
+  return hasHealth || hasApns ? APNS_HEALTH_MANIFEST_RESOURCE : "manifest";
+}
+
+export function requiredSnapshotCapabilities(inventory: SnapshotInventory): string[] {
+  const capabilities: string[] = [];
+  if (inventory.sqlite.some((db) => db.name === "memory.sqlite")) capabilities.push(CLUSTER_BUILTIN_MEMORY_CAPABILITY);
+  if (manifestEnvelopeResource(inventory) === APNS_HEALTH_MANIFEST_RESOURCE) {
+    capabilities.push(CLUSTER_APNS_HEALTH_CAPABILITY);
+  }
+  return capabilities;
+}
+
+function isEpoch(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function parseHealthClusterMeta(value: unknown): AppleHealthClusterMeta & { sha256: string } {
+  const meta = value as Partial<AppleHealthClusterMeta> | null;
+  if (!meta || meta.schemaVersion !== 1 || !isEpoch(meta.clearTargetEpoch) ||
+      meta.appliedClearEpoch !== meta.clearTargetEpoch || !isEpoch(meta.clearedAt) ||
+      typeof meta.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(meta.sha256)) {
+    throw new Error("同步快照的健康数据清除状态、版本或摘要无效。");
+  }
+  return {
+    clearTargetEpoch: meta.clearTargetEpoch,
+    appliedClearEpoch: meta.appliedClearEpoch,
+    clearedAt: meta.clearedAt,
+    schemaVersion: meta.schemaVersion,
+    sha256: meta.sha256,
+  };
+}
+
+function readHealthBackupMeta(dbPath: string, sha256: string): AppleHealthClusterMeta {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec("PRAGMA trusted_schema = OFF");
+    const row = db.prepare(`SELECT clear_epoch AS clearTargetEpoch, applied_clear_epoch AS appliedClearEpoch,
+      cleared_at AS clearedAt, schema_version AS schemaVersion FROM sync_meta WHERE id = 1`).get();
+    return parseHealthClusterMeta({ ...row, sha256 });
+  } finally {
+    db.close();
+  }
+}
+
+function assertSameHealthGeneration(left: AppleHealthClusterMeta, right: AppleHealthClusterMeta): void {
+  if (left.clearTargetEpoch !== right.clearTargetEpoch || left.appliedClearEpoch !== right.appliedClearEpoch ||
+      left.clearedAt !== right.clearedAt || left.schemaVersion !== right.schemaVersion) {
+    throw new Error("健康数据库与同步快照的清除状态或版本不一致。");
+  }
+}
+
+/** A pristine Hub may omit health.sqlite. Omitting a known clear would lose the cutoff on promotion. */
+export function assertHealthClearFloor(
+  previous: AppleHealthClusterMeta | undefined,
+  incoming: AppleHealthClusterMeta | undefined,
+): void {
+  if (!previous || (previous.clearTargetEpoch === 0 && previous.clearedAt === 0)) return;
+  if (!incoming || incoming.clearTargetEpoch < previous.clearTargetEpoch || incoming.clearedAt < previous.clearedAt) {
+    throw new Error("同步快照缺失或回退了已应用的健康数据清除记录。");
+  }
+}
+
+export function buildSnapshotExtras(
+  snapshotDir: string,
+  sqlite: ReadonlyArray<{ name: ClusterSyncSqliteDbName; sha256: string }>,
+  files: SnapshotInventory["files"],
+  getHealthMeta?: () => AppleHealthClusterMeta | undefined,
+): { requiredCapabilities?: string[]; requiredDbs?: ClusterSyncSqliteDbName[]; healthMeta?: AppleHealthClusterMeta } {
+  const requiredCapabilities = requiredSnapshotCapabilities({ sqlite, files });
+  const health = sqlite.find((db) => db.name === "health.sqlite");
+  const liveMeta = getHealthMeta?.();
+  if (!health) assertHealthClearFloor(liveMeta, undefined);
+  if (!requiredCapabilities.length) return {};
+  const requiredDbs = sqlite.map((db) => db.name);
+  if (!health) return { requiredCapabilities, requiredDbs };
+  const healthMeta = readHealthBackupMeta(path.join(snapshotDir, health.name), health.sha256);
+  // A concurrent clear invalidates the backup. The digest always describes the online backup's bytes.
+  if (liveMeta) assertSameHealthGeneration(healthMeta, liveMeta);
+  return { requiredCapabilities, requiredDbs, healthMeta };
+}
+
+export function validateSnapshotForStaging(
+  manifest: SnapshotInventory & SnapshotRequirements,
+  supported = SUPPORTED_STANDBY_SYNC_CAPABILITIES,
+): void {
+  const required = new Set([...requiredSnapshotCapabilities(manifest), ...(manifest.requiredCapabilities ?? [])]);
+  for (const capability of required) {
+    if (!supported.has(capability)) throw new Error(`当前备用主机不支持同步能力：${capability}`);
+  }
+  const databases = new Set<string>();
+  for (const db of manifest.sqlite) {
+    if (!CLUSTER_SYNC_SQLITE_SET.has(db.name) || databases.has(db.name)) throw new Error("同步清单包含未知或重复的数据库。");
+    databases.add(db.name);
+  }
+  for (const name of manifest.requiredDbs ?? []) {
+    if (!databases.has(name)) throw new Error(`同步快照缺少必需数据库：${name}`);
+  }
+  const health = manifest.sqlite.find((db) => db.name === "health.sqlite");
+  if (health && parseHealthClusterMeta(manifest.healthMeta).sha256 !== health.sha256) {
+    throw new Error("健康数据库和同步清单的摘要不匹配。");
+  }
+  if (!health && manifest.healthMeta !== undefined) throw new Error("同步快照缺少健康数据库。");
+}
+
+export function verifyStagedHealthMeta(stageDir: string, expected: AppleHealthClusterMeta | undefined): void {
+  if (!expected) return;
+  const dbPath = path.join(stageDir, "health.sqlite");
+  const { sha256 } = sha256File(dbPath);
+  if (sha256 !== expected.sha256) throw new Error("备用健康数据库的文件摘要校验失败。");
+  assertSameHealthGeneration(readHealthBackupMeta(dbPath, sha256), expected);
+}
