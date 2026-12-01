@@ -138,6 +138,7 @@ export type ClientWsActionType = ClientToHubMessage["type"];
 export type HubToClientMessage =
   | { type: "hub.capabilities"; snapshot: CapabilitiesWorkspaceSnapshot }
   | { type: "hub.voice"; snapshot: VoiceSnapshot }
+  | { type: "hub.device_ssh_job"; job: import("./devices.js").DeviceSshOnboardingJob }
   | { type: "hub.ui_card"; card: UiCardSnapshot }
   | { type: "hub.settings_assistant"; snapshot: SettingsAssistantSnapshot; requestId?: string }
   | {

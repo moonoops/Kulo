@@ -140,4 +140,35 @@ describe("ChatTargetDeviceMenu", () => {
     expect(resolveTargetDeviceFallbackName("device-missing", knownNames)).toBe("MacBook Pro");
     expect(resolveTargetDeviceFallbackName("device-unknown", knownNames)).toBe("device-unknown");
   });
+
+  it("hides capability-less iOS native devices while retaining Android devices with control capabilities", () => {
+    vi.spyOn(Dropdown, "Popover").mockImplementation(({ children }) => <>{children}</>);
+    const iphone = makeEnv({
+      id: "device-iphone",
+      name: "iPhone 16 Pro",
+      platform: "ios",
+      executionKind: "native-device",
+      capabilities: [],
+    });
+    const androidPhone = makeEnv({
+      id: "device-android",
+      name: "Pixel 9",
+      platform: "android",
+      executionKind: "native-device",
+      capabilities: ["android-device"],
+    });
+
+    // Only local Mac + iPhone -> single executable device -> menu hides itself
+    expect(
+      renderToStaticMarkup(<ChatTargetDeviceMenu envs={[local, iphone]} selectedDeviceId="" onSelect={vi.fn()} />),
+    ).toBe("");
+
+    // Local Mac + Android + iPhone -> menu shows Mac and Android, hides iPhone
+    const html = renderToStaticMarkup(
+      <ChatTargetDeviceMenu envs={[local, androidPhone, iphone]} selectedDeviceId="" onSelect={vi.fn()} />,
+    );
+    expect(html).toContain("Macmini.local");
+    expect(html).toContain("Pixel 9");
+    expect(html).not.toContain("iPhone 16 Pro");
+  });
 });

@@ -217,7 +217,7 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh }: {
     </Alert>}
     {busy && <div className="kulo-mobile-pairing-status" role="status"><Spinner size="sm" />{t("正在准备手机配对", "Preparing phone pairing")}</div>}
     {!busy && invitation && !expired && !paired && <>
-      <div className="kulo-mobile-pairing-qr" role="img" aria-label={t("用 Kulo 安卓 App 扫描配对二维码", "Scan the pairing code with the Kulo Android app")}>
+      <div className="kulo-mobile-pairing-qr" role="img" aria-label={t("用 Kulo 手机 App 扫描配对二维码", "Scan the pairing code with the Kulo mobile app")}>
         <QRCodeSVG value={invitation.qrValue} size={280} level="M" marginSize={4} title={t("Kulo 手机配对二维码", "Kulo phone pairing QR code")} />
       </div>
       <div className="kulo-mobile-pairing-status" role="status"><Spinner size="sm" />{t("等待手机扫码", "Waiting for phone to scan")}<span>{t(`${new Date(invitation.expiresAt).toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit" })} 前有效`, `Valid until ${new Date(invitation.expiresAt).toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit" })}`)}</span></div>

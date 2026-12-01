@@ -26,9 +26,15 @@ import {
   type ClusterPaths,
 } from "../cluster-lifecycle.js";
 import type { ClusterSyncService } from "../cluster-sync.js";
-import type { DeviceSshAddRequest } from "@kulo/protocol";
+import type { DeviceSshAddRequest, DeviceSshJobCreateRequest } from "@kulo/protocol";
 import type { DeviceSshConnector } from "../device-ssh.js";
-import { toDeviceSshHttpError } from "./device-ssh-routes.js";
+import type { DeviceSshJobManager } from "../device-ssh-jobs.js";
+import {
+  handleDeviceSshJobRoutes,
+  isAsyncSshRequest,
+  startAsyncSshFromLegacyRoute,
+  toDeviceSshHttpError,
+} from "./device-ssh-routes.js";
 import { DeviceConnectionError, type DeviceInterconnectionManager } from "../devices.js";
 import type { MobileConnector, MobileConnectorStatus } from "../mobile-connector.js";
 import type { HubHttpRouteContext } from "./context.js";
@@ -38,6 +44,7 @@ const CLUSTER_AUTH_HEADER = "x-kulo-cluster-auth";
 export interface DevicesClusterRoutesDeps {
   devices: DeviceInterconnectionManager;
   sshDevices: DeviceSshConnector;
+  sshJobs?: DeviceSshJobManager;
   mobileConnector: MobileConnector;
   roleTransitions: DeviceRoleTransitions;
   clusterSync: ClusterSyncService;
@@ -62,17 +69,23 @@ export async function handleDevicesAndClusterRoutes(
 ): Promise<boolean> {
   const { hub, req, res, parsedUrl, pathname, authority, readJsonObject, readJsonBody, sendJson, requestOrigin, currentDevice } = ctx;
   const {
-    devices, sshDevices, mobileConnector, roleTransitions, clusterSync, fenceMonitor, clusterPaths,
+    devices, sshDevices, sshJobs, mobileConnector, roleTransitions, clusterSync, fenceMonitor, clusterPaths,
     getActualPort, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
     requireMobileConnector, mobileMetadata, deviceView, setInterconnectionFromHttp, prepareJoinPeer, performRemoveDevice,
   } = deps;
   const actualPort = getActualPort();
 
+  const hasDeviceManageControl = Boolean(
+    authority.canManageDevices ?? (authority.hasOwnerHubControl || authority.isTrustedMobilePeer),
+  );
   const assertOwnerHubControl = (message: string, code = "device_owner_control_required") => {
     if (!authority.hasOwnerHubControl) throw new DeviceConnectionError(message, 403, code);
   };
+  const assertDeviceManageControl = (message: string, code = "device_owner_control_required") => {
+    if (!hasDeviceManageControl) throw new DeviceConnectionError(message, 403, code);
+  };
   const withSshOnboarding = (view: DeviceInterconnectionView): DeviceInterconnectionView => {
-    if (!authority.hasOwnerHubControl) return view;
+    if (!hasDeviceManageControl) return view;
     const sshOnboarding = sshDevices.listOnboardingProgress();
     return sshOnboarding.length > 0 ? { ...view, sshOnboarding } : view;
   };
@@ -147,7 +160,7 @@ export async function handleDevicesAndClusterRoutes(
     return true;
   }
   if (pathname === "/api/devices/chat-invitations" && req.method === "POST") {
-    assertOwnerHubControl("请通过受信任的 Kulo 客户端复制接入指令。");
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端复制接入指令。");
     const body = await readJsonObject(req, 4 * 1024);
     if (typeof body.enable !== "boolean" || typeof body.hubId !== "string") throw new DeviceConnectionError("接入邀请请求无效。");
     if (body.hubId !== devices.hubId) throw new DeviceConnectionError("这条邀请卡属于其他主机。", 409, "device_host_changed");
@@ -189,24 +202,31 @@ export async function handleDevicesAndClusterRoutes(
     return true;
   }
   if (pathname === "/api/devices/invitations" && req.method === "POST") {
-    assertOwnerHubControl("请通过受信任的 Kulo 客户端添加设备。");
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端添加设备。");
     const body = await readJsonBody(req) as { name?: unknown; hubUrl?: unknown };
     if (!body || typeof body !== "object") throw new DeviceConnectionError("添加设备请求无效。");
     sendJson(res, 201, devices.createInvitation({ name: body.name, hubUrl: body.hubUrl }).invitation);
     return true;
   }
   if (pathname.startsWith("/api/devices/invitations/") && req.method === "DELETE") {
-    assertOwnerHubControl("请通过受信任的 Kulo 客户端取消设备邀请。");
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端取消设备邀请。");
     devices.cancelInvitation(decodeURIComponent(pathname.slice("/api/devices/invitations/".length)));
     sendJson(res, 200, { ok: true });
     return true;
   }
+  if (await handleDeviceSshJobRoutes(ctx, { sshJobs, assertDeviceManageControl })) {
+    return true;
+  }
   if (pathname === "/api/devices/ssh" && req.method === "POST") {
-    assertOwnerHubControl("请通过受信任的 Kulo 客户端添加 SSH 设备。");
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端添加 SSH 设备。");
     if (!devices.enabled) throw new DeviceConnectionError("请先开启设备互联。", 409);
+    const body = await readJsonBody(req) as DeviceSshJobCreateRequest;
+    if (sshJobs && isAsyncSshRequest(ctx, body)) {
+      startAsyncSshFromLegacyRoute(ctx, sshJobs, body);
+      return true;
+    }
     // First-time onboarding may auto-install standalone Node.js + peer runtime over SSH.
     res.setTimeout?.(600_000);
-    const body = await readJsonBody(req) as DeviceSshAddRequest;
     const controller = new AbortController();
     const onAborted = () => controller.abort();
     const onClose = () => { if (!res.writableEnded) controller.abort(); };
@@ -214,7 +234,7 @@ export async function handleDevicesAndClusterRoutes(
     res.once("close", onClose);
     if (req.aborted || res.destroyed || res.writableEnded) controller.abort();
     try {
-      const record = await sshDevices.add(body, { signal: controller.signal });
+      const record = await sshDevices.add(body as DeviceSshAddRequest, { signal: controller.signal });
       if (controller.signal.aborted || res.destroyed || res.writableEnded) {
         sshDevices.remove(record.deviceId);
         devices.remove(record.deviceId);
@@ -410,14 +430,14 @@ export async function handleDevicesAndClusterRoutes(
   if (/^\/api\/devices\/[^/]+$/.test(pathname)) {
     const id = decodeURIComponent(pathname.slice("/api/devices/".length));
     if (req.method === "PATCH") {
-      assertOwnerHubControl("请通过受信任的 Kulo 客户端重命名设备。");
+      assertDeviceManageControl("请通过受信任的 Kulo 客户端重命名设备。");
       const body = await readJsonBody(req) as { name?: unknown };
       devices.rename(id, body?.name);
       sendJson(res, 200, withSshOnboarding(deviceView(req, parsedUrl)));
       return true;
     }
     if (req.method === "DELETE") {
-      assertOwnerHubControl("请通过受信任的 Kulo 客户端移除设备。");
+      assertDeviceManageControl("请通过受信任的 Kulo 客户端移除设备。");
       await performRemoveDevice(id, parsedUrl.searchParams.get("force") === "true");
       sendJson(res, 200, { ok: true });
       return true;

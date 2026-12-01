@@ -86,7 +86,7 @@ import { createMemorySetupExtension } from "./tools-memory-setup.js";
 import { KuloExtensions, createExtensionsExtension, type ExtensionPackageExecutor } from "./extensions.js";
 import { createExtensionSetupExtension } from "./tools-extensions.js";
 import { KuloConversationHistory } from "./conversation-history.js";
-import { deriveConnectedExternalClients, type BuiltinMemoryStateView, type ConversationSearchInput, type MainSessionNotificationEvent, type MemoryServiceJob, type TicketResumeOverrideRequest, type TicketResumeOverrideResponse } from "@kulo/protocol";
+import { deriveConnectedExternalClients, hasAndroidNativeCapability, type BuiltinMemoryStateView, type ConversationSearchInput, type MainSessionNotificationEvent, type MemoryServiceJob, type TicketResumeOverrideRequest, type TicketResumeOverrideResponse } from "@kulo/protocol";
 import { ExternalAgentQuotaService } from "./external-agent-quotas.js";
 import { topicActivity } from "./topic-activity.js";
 import { KuloSubagentRunner } from "./subagent-runner.js";
@@ -2189,11 +2189,11 @@ export class KuloHub implements OrchestratorController {
         };
         const hasOnlineAndroid = () =>
           envManager.listEnvs().some(
-            (env) => env.online && env.executionKind === "native-device" && env.android?.enabled !== false && !env.android?.paused,
+            (env) => env.online && hasAndroidNativeCapability(env) && env.android?.enabled !== false && !env.android?.paused,
           );
         const hasRegisteredAndroid = () =>
           envManager.listEnvs().some(
-            (env) => env.executionKind === "native-device" && env.android?.enabled !== false,
+            (env) => hasAndroidNativeCapability(env) && env.android?.enabled !== false,
           );
         const memoryKnowledgeForChat =
           hubRef!.#liveSettings.memory.enabled && Boolean(hubRef!.#liveSettings.memory.knowledgeGuidanceEnabled);

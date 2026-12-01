@@ -29,7 +29,9 @@ function sendRouteError(ctx: HubHttpRouteContext, error: unknown): boolean {
 }
 
 function assertBuiltinMemoryOwnerAuthority(ctx: HubHttpRouteContext): void {
-  if (!ctx.authority.hasOwnerHubControl || ctx.authority.isSshPrincipal) {
+  const allowed =
+    (ctx.authority.hasOwnerHubControl && !ctx.authority.isSshPrincipal) || ctx.authority.isTrustedMobilePeer === true;
+  if (!allowed) {
     throw new BuiltinMemoryError(403, "builtin_memory_owner_required", "需要主脑管理权限才能访问内置记忆设置。");
   }
 }

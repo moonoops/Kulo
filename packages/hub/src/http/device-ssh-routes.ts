@@ -1,12 +1,21 @@
-import type { ConnectionRecordView, DeviceSshAddRequest, InterconnectedDevice } from "@kulo/protocol";
+import type {
+  ConnectionRecordView,
+  DeviceSshAddRequest,
+  DeviceSshJobCreateRequest,
+  DeviceSshOnboardingJob,
+  InterconnectedDevice,
+} from "@kulo/protocol";
 import type { KuloConnections } from "../connections.js";
 import { ConnectionVaultError } from "../connection-vault.js";
 import { DeviceConnectionError } from "../device-helpers.js";
 import { DeviceSshConnector } from "../device-ssh.js";
+import { DeviceSshJobError, DeviceSshJobManager } from "../device-ssh-jobs.js";
 import type { DeviceInterconnectionManager } from "../devices.js";
+import type { HubHttpRouteContext } from "./context.js";
 
 export interface DeviceSshRuntime {
   connector: DeviceSshConnector;
+  jobs: DeviceSshJobManager;
   inspectSshCredential: (connectionId: string) => {
     connection?: ConnectionRecordView;
     boundDevice?: { id: string; name: string };
@@ -14,6 +23,117 @@ export interface DeviceSshRuntime {
     reason?: string;
   };
   addSshFromController: (request: DeviceSshAddRequest) => Promise<InterconnectedDevice | undefined>;
+}
+
+export function isAsyncSshRequest(ctx: Pick<HubHttpRouteContext, "req" | "parsedUrl">, body?: unknown): boolean {
+  if (ctx.parsedUrl.searchParams.get("async") === "1" || ctx.parsedUrl.searchParams.get("async") === "true") {
+    return true;
+  }
+  const prefer = ctx.req.headers.prefer;
+  if (typeof prefer === "string" && /\brespond-async\b/i.test(prefer)) return true;
+  if (body && typeof body === "object" && !Array.isArray(body) && (body as { async?: unknown }).async === true) {
+    return true;
+  }
+  return false;
+}
+
+function sendSshJobError(ctx: Pick<HubHttpRouteContext, "res" | "sendJson">, error: unknown): void {
+  if (error instanceof DeviceSshJobError) {
+    ctx.sendJson(ctx.res, error.status, {
+      error: error.message,
+      code: error.code,
+      ...(error.jobId ? { jobId: error.jobId } : {}),
+      ...(error.job ? { job: error.job } : {}),
+    });
+    return;
+  }
+  const mapped = toDeviceSshHttpError(error);
+  ctx.sendJson(ctx.res, mapped.status, { error: mapped.message, code: mapped.code });
+}
+
+export async function handleDeviceSshJobRoutes(
+  ctx: HubHttpRouteContext,
+  deps: {
+    sshJobs?: DeviceSshJobManager;
+    assertDeviceManageControl: (message: string, code?: string) => void;
+  },
+): Promise<boolean> {
+  const { req, res, pathname, readJsonBody, sendJson } = ctx;
+  const { sshJobs, assertDeviceManageControl } = deps;
+  if (!sshJobs) return false;
+
+  if (pathname === "/api/devices/ssh/jobs") {
+    res.setHeader("cache-control", "no-store");
+    if (req.method === "GET") {
+      assertDeviceManageControl("请通过受信任的 Kulo 客户端查看 SSH 装配任务。");
+      sendJson(res, 200, { jobs: sshJobs.list() });
+      return true;
+    }
+    if (req.method === "POST") {
+      assertDeviceManageControl("请通过受信任的 Kulo 客户端添加 SSH 设备。");
+      try {
+        const body = (await readJsonBody(req)) as DeviceSshJobCreateRequest;
+        const result = sshJobs.start(body);
+        const status = result.job.status === "running" || result.job.status === "cancelling" ? 202 : 200;
+        sendJson(res, status, result);
+      } catch (error) {
+        sendSshJobError(ctx, error);
+      }
+      return true;
+    }
+    sendJson(res, 405, { error: "此 SSH 任务接口不支持该操作。", code: "device_ssh_method_not_allowed" });
+    return true;
+  }
+
+  const jobMatch = /^\/api\/devices\/ssh\/jobs\/([^/]+)(?:\/(cancel))?$/.exec(pathname);
+  if (!jobMatch) return false;
+
+  res.setHeader("cache-control", "no-store");
+  let jobId: string;
+  try {
+    jobId = decodeURIComponent(jobMatch[1]!);
+  } catch {
+    sendJson(res, 404, { error: "找不到对应的 SSH 装配任务。", code: "device_ssh_job_not_found" });
+    return true;
+  }
+  const action = jobMatch[2];
+  if (!action && req.method === "GET") {
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端查看 SSH 装配任务。");
+    const job = sshJobs.get(jobId);
+    if (!job) {
+      sendJson(res, 404, { error: "找不到对应的 SSH 装配任务。", code: "device_ssh_job_not_found" });
+      return true;
+    }
+    sendJson(res, 200, { job });
+    return true;
+  }
+  if ((action === "cancel" && req.method === "POST") || (!action && req.method === "DELETE")) {
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端取消 SSH 装配任务。");
+    try {
+      const job = sshJobs.cancel(jobId);
+      sendJson(res, 200, { job });
+    } catch (error) {
+      sendSshJobError(ctx, error);
+    }
+    return true;
+  }
+  sendJson(res, 405, { error: "此 SSH 任务接口不支持该操作。", code: "device_ssh_method_not_allowed" });
+  return true;
+}
+
+export function startAsyncSshFromLegacyRoute(
+  ctx: Pick<HubHttpRouteContext, "res" | "sendJson">,
+  sshJobs: DeviceSshJobManager,
+  body: DeviceSshJobCreateRequest,
+): void {
+  ctx.res.setHeader("cache-control", "no-store");
+  try {
+    const result = sshJobs.start(body);
+    const status = result.job.status === "running" || result.job.status === "cancelling" ? 202 : 200;
+    ctx.sendJson(ctx.res, status, result);
+  } catch (error) {
+    sendSshJobError(ctx, error);
+  }
 }
 
 export function toDeviceSshHttpError(error: unknown): DeviceConnectionError {
@@ -36,8 +156,9 @@ export function createDeviceSshRuntime(deps: {
   devices: DeviceInterconnectionManager;
   hubPort: () => number;
   ensureEnabled: () => Promise<void>;
+  onJobUpdate?: (job: DeviceSshOnboardingJob) => void;
 }): DeviceSshRuntime {
-  const { connections, devices, hubPort, ensureEnabled } = deps;
+  const { connections, devices, hubPort, ensureEnabled, onJobUpdate } = deps;
   const connector = new DeviceSshConnector({
     hubPort,
     credentials: {
@@ -101,5 +222,23 @@ export function createDeviceSshRuntime(deps: {
     }
   };
 
-  return { connector, inspectSshCredential, addSshFromController };
+  const jobs = new DeviceSshJobManager({
+    connector,
+    inspectSshCredential,
+    isEnabled: () => devices.enabled,
+    recordSsh: (record) => devices.recordSsh(record),
+    removeDevice: (deviceId) => devices.remove(deviceId),
+    resolveDevice: (deviceId) =>
+      devices.view(hubPort(), `http://127.0.0.1:${hubPort()}`, devices.localNodeId).devices.find((d) => d.id === deviceId),
+    toHttpError: toDeviceSshHttpError,
+    onJobUpdate,
+  });
+
+  const originalCancelPending = connector.cancelPending.bind(connector);
+  connector.cancelPending = () => {
+    jobs.cancelAll();
+    originalCancelPending();
+  };
+
+  return { connector, jobs, inspectSshCredential, addSshFromController };
 }

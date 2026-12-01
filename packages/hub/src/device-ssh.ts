@@ -497,7 +497,14 @@ export class DeviceSshConnector {
     return { port: prepared.port, nodePath: prepared.nodePath, ...(remoteShell ? { remoteShell } : {}) };
   }
 
-  async add(raw: DeviceSshAddRequest, options?: { signal?: AbortSignal }): Promise<DeviceSshRecord> {
+  async add(
+    raw: DeviceSshAddRequest,
+    options?: {
+      signal?: AbortSignal;
+      jobId?: string;
+      onProgress?: (progress: DeviceSshOnboardingStatus) => void;
+    },
+  ): Promise<DeviceSshRecord> {
     if (this.#closed) fail("设备连接服务已关闭。", "device_ssh_closed", 503);
     const generation = this.#generation;
     const request = validateDeviceSshAddRequest(raw);
@@ -522,7 +529,13 @@ export class DeviceSshConnector {
       controller: bootstrapController,
       cancelling: false,
       done,
-      progress: { connectionId: request.connectionId, stage: "probing", startedAt, updatedAt: startedAt },
+      progress: {
+        connectionId: request.connectionId,
+        stage: "probing",
+        startedAt,
+        updatedAt: startedAt,
+        ...(options?.jobId ? { jobId: options.jobId } : {}),
+      },
     };
     this.#activeAdds.set(request.connectionId, active);
     this.#bootstraps.add(bootstrapController);
@@ -530,6 +543,7 @@ export class DeviceSshConnector {
       active.progress.stage = stage;
       active.progress.updatedAt = Date.now();
       if (nextDeviceId) active.progress.deviceId = nextDeviceId;
+      options?.onProgress?.({ ...active.progress });
     };
     const onExternalAbort = () => {
       active.cancelling = true;

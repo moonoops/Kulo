@@ -33,7 +33,7 @@ const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {
   "packages/hub/src/settings-assistant.ts": 2104,
   "packages/web/src/App.tsx": 1980,
   "packages/hub/src/providers.ts": 1937,
-  "packages/hub/src/server.ts": 1836,
+  "packages/hub/src/server.ts": 1834,
   "packages/hub/src/connectors/home-assistant.ts": 1810,
   "packages/hub/src/cluster-sync.ts": 1669,
   "packages/env/src/peer.ts": 1548,

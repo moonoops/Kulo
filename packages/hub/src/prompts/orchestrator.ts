@@ -3,6 +3,8 @@ import { ROOT_CONVERSATION_ID, section, type ConversationId } from "@earendil-wo
 import {
   directExternalClientRoleId,
   externalClientDisplayName,
+  hasAndroidNativeCapability,
+  isIosPlatform,
   isSupportedExternalAgentKind,
   isWorkerEnvReady,
   localizeDefaultRolePreset,
@@ -375,10 +377,11 @@ export function createOrchestratorSections(options: {
     if (!isMainOrchestratorConversation(input.conversationId, state, settings)) return undefined;
 
     const envs = [...options.getEnvs()].sort((a, b) => a.id.localeCompare(b.id));
-    const hasAndroid = envs.some((e) => e.executionKind === "native-device");
+    const hasAndroid = envs.some((e) => hasAndroidNativeCapability(e));
     const trustMode = options.getExecutionTrustMode?.() ?? "sandboxed";
     const summarizeEnvCapabilities = (e: EnvNodeDescriptor): string => {
       if (e.executionKind === "native-device") {
+        if (!hasAndroidNativeCapability(e)) return isIosPlatform(e.platform) ? "ios (chat only)" : "mobile (chat only)";
         if (e.android?.enabled === false) return "android (disabled)";
         return "android";
       }
@@ -392,11 +395,17 @@ export function createOrchestratorSections(options: {
       if (caps.has("agent-desktop")) tags.push("desktop");
       return tags.join(", ");
     };
+    const describeNativeRoot = (e: EnvNodeDescriptor): string =>
+      isIosPlatform(e.platform)
+        ? "iOS device (chat only, no computer fs)"
+        : hasAndroidNativeCapability(e)
+          ? "Android phone (no computer fs)"
+          : "Mobile device (chat only, no computer fs)";
 
     const envRows = envs.length
       ? envs.map(
           (e) =>
-            `| ${escapeCell(e.id)} | ${escapeCell(e.name)} | ${e.platform}/${e.arch} | ${escapeCell(summarizeEnvCapabilities(e))} | ${e.executionKind === "native-device" ? "Android phone (no computer fs)" : escapeCell(e.rootDir)} |`,
+            `| ${escapeCell(e.id)} | ${escapeCell(e.name)} | ${e.platform}/${e.arch} | ${escapeCell(summarizeEnvCapabilities(e))} | ${e.executionKind === "native-device" ? describeNativeRoot(e) : escapeCell(e.rootDir)} |`,
         )
       : ["| (none) | No execution environment connected | - | - | - |"];
 
@@ -416,8 +425,14 @@ export function createOrchestratorSections(options: {
         const target = topicId ? state?.topics?.[topicId]?.targetDeviceId : undefined;
         if (!target) return [];
         const device = envs.find((env) => env.id === target);
+        const deviceKindLabel =
+          device?.executionKind === "native-device"
+            ? isIosPlatform(device.platform)
+              ? "iOS device"
+              : "Android phone"
+            : "computer";
         return [
-          `Active target device constraint: ${target} (${device?.name ?? "unknown"}, ${device?.executionKind === "native-device" ? "Android phone" : "computer"})—never substitute another device.`,
+          `Active target device constraint: ${target} (${device?.name ?? "unknown"}, ${deviceKindLabel})—never substitute another device.`,
         ];
       })(),
     ].join("\n");

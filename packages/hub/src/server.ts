@@ -452,11 +452,11 @@ export async function startKuloHubServer(
     ...(options.clusterFenceIntervalMs !== undefined ? { intervalMs: options.clusterFenceIntervalMs } : {}),
   });
   const deviceClients = new Map<WebSocket, string>();
+  const deviceManageClients = new WeakSet<WebSocket>();
   const sshDeviceRuntime = createDeviceSshRuntime({
-    connections: hub.connectionManager,
-    devices,
-    hubPort: () => actualPort,
+    connections: hub.connectionManager, devices, hubPort: () => actualPort,
     ensureEnabled: async () => { await applyInterconnectionEnabled(true, false, false); },
+    onJobUpdate: (job) => { const encoded = JSON.stringify({ type: "hub.device_ssh_job", job }); for (const ws of deviceClients.keys()) if (ws.readyState === ws.OPEN && deviceManageClients.has(ws)) ws.send(encoded); },
   });
   const sshDevices = sshDeviceRuntime.connector;
   hub.envManager.protectPaths([webDistDir]);
@@ -584,7 +584,7 @@ export async function startKuloHubServer(
       ...devices.view(actualPort, requestOrigin(req), id),
       currentDeviceKnown,
       canSwitchRole,
-      canManageHub: auth.hasOwnerHubControl,
+      canManageHub: auth.canManageDevices,
       canManageStandby: auth.canManageStandby,
     };
   };
@@ -713,7 +713,7 @@ export async function startKuloHubServer(
         currentDeviceKnown: true,
         canSwitchRole: roleTransitions.canJoin && isLocal,
         canManageHub: hasControl,
-        canManageStandby: hasControl && !devices.isSshPrincipal(principal),
+        canManageStandby: hasControl && !devices.isSshPrincipal(principal) && !devices.isMobilePrincipal(principal),
       };
     },
     setEnabled: async (enabled, force = false) => {
@@ -757,11 +757,7 @@ export async function startKuloHubServer(
 
   const broadcastToAllClients = (msg: HubToClientMessage) => {
     const encoded = JSON.stringify(msg);
-    for (const ws of clientTopics.keys()) {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(encoded);
-      }
-    }
+    for (const ws of clientTopics.keys()) if (ws.readyState === ws.OPEN) ws.send(encoded);
   };
 
   const broadcastTopicView = (
@@ -889,7 +885,9 @@ export async function startKuloHubServer(
     let selection = { topicId: initialTopic, version: Number.isSafeInteger(initialVersion) && initialVersion >= 0 ? initialVersion : 0 };
     let initialized = false;
     const principal = currentDevice(req, parsedUrl);
-    const isLocalDisplay = requestAuthority(req, parsedUrl).isHubLocalDisplay;
+    const wsAuthority = requestAuthority(req, parsedUrl);
+    const isLocalDisplay = wsAuthority.isHubLocalDisplay;
+    if (wsAuthority.canManageDevices) deviceManageClients.add(ws);
     const sourceDeviceKnown = !devices.isLocalPrincipal(principal) || isDirectLocalRequest(req);
     deviceClients.set(ws, principal);
 
@@ -1258,7 +1256,7 @@ export async function startKuloHubServer(
   };
 
   const devicesClusterRouteDeps = {
-    devices, sshDevices, mobileConnector, roleTransitions, clusterSync, fenceMonitor, clusterPaths,
+    devices, sshDevices, sshJobs: sshDeviceRuntime.jobs, mobileConnector, roleTransitions, clusterSync, fenceMonitor, clusterPaths,
     peerRootDir: options.peerRootDir,
     getActualPort: () => actualPort,
     isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,

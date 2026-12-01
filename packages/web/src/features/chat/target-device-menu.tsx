@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button, Dropdown, Label, Separator } from "@heroui/react";
-import type { DeviceInterconnectionView, EnvNodeDescriptor } from "@kulo/protocol";
+import { canTargetEnvForExecution, type DeviceInterconnectionView, type EnvNodeDescriptor } from "@kulo/protocol";
 import { DeviceName, DevicePresence, formatDeviceLabel, orderDevices } from "../../components/device-identity";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
@@ -57,7 +57,9 @@ export function ChatTargetDeviceMenu({
 
   const resolvedCurrentDeviceId = currentDeviceId ?? (deviceView?.currentDeviceKnown === true ? deviceView.currentDeviceId : undefined);
   const knownNames = new Map(deviceView?.devices.map((device) => [device.id, device.name]) ?? []);
-  const displayEnvs = envs.map((env) => ({ ...env, name: knownNames.get(env.id) ?? env.name }));
+  const displayEnvs = envs
+    .filter((env) => canTargetEnvForExecution(env) || (normalizedSelectedId && env.id === normalizedSelectedId))
+    .map((env) => ({ ...env, name: knownNames.get(env.id) ?? env.name }));
   const sorted = sortTargetDevices(displayEnvs, resolvedCurrentDeviceId);
   const selectedDevice = normalizedSelectedId ? sorted.find((env) => env.id === normalizedSelectedId) : undefined;
   if (sorted.length <= 1 && !normalizedSelectedId) return null;

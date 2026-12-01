@@ -30,6 +30,7 @@ import {
   parseNoNodeMarker,
   resolveManagedNodeTarget,
 } from "../packages/hub/src/device-ssh-node.js";
+import { DeviceSshJobManager } from "../packages/hub/src/device-ssh-jobs.js";
 import { createDeviceSshRuntime, toDeviceSshHttpError } from "../packages/hub/src/http/device-ssh-routes.js";
 import { handleDevicesAndClusterRoutes } from "../packages/hub/src/http/devices-cluster-routes.js";
 import type { KuloConnections, ResolvedDeviceSshCredential } from "../packages/hub/src/connections.js";
@@ -1062,5 +1063,464 @@ describe("SSH credential-bound device onboarding", () => {
     postRes.emit("close");
     expect(capturedSignal!.aborted).toBe(true);
     expect(await routePromise).toBe(true);
+  });
+});
+
+describe("async SSH device onboarding jobs", () => {
+  const makeRes = () => {
+    const ee = new EventEmitter() as EventEmitter & {
+      statusCode?: number;
+      headers: Record<string, string>;
+      body?: string;
+      destroyed: boolean;
+      writableEnded: boolean;
+      setHeader: ReturnType<typeof vi.fn>;
+      setTimeout: ReturnType<typeof vi.fn>;
+      writeHead: ReturnType<typeof vi.fn>;
+      end: ReturnType<typeof vi.fn>;
+    };
+    ee.headers = {};
+    ee.destroyed = false;
+    ee.writableEnded = false;
+    ee.setHeader = vi.fn((k: string, v: string) => { ee.headers[k.toLowerCase()] = v; });
+    ee.setTimeout = vi.fn();
+    ee.writeHead = vi.fn((status: number, headers?: Record<string, string>) => {
+      ee.statusCode = status;
+      if (headers) {
+        for (const [k, v] of Object.entries(headers)) ee.headers[k.toLowerCase()] = v;
+      }
+    });
+    ee.end = vi.fn((chunk?: string) => { ee.body = chunk; ee.writableEnded = true; });
+    return ee;
+  };
+
+  const sendJson = (res: ReturnType<typeof makeRes>, status: number, payload: unknown) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify(payload));
+  };
+
+  function makeJobRouteHarness(options: {
+    eligible?: boolean;
+    boundDevice?: { id: string; name: string };
+    enabled?: boolean;
+  } = {}) {
+    let enabled = options.enabled ?? true;
+    let capturedSignal: AbortSignal | undefined;
+    let capturedProgress: ((progress: { connectionId: string; jobId?: string; stage: "probing" | "installing-node" | "opening-tunnel" | "downloading-peer" | "installing-deps" | "pairing"; startedAt: number; updatedAt: number; deviceId?: string }) => void) | undefined;
+    let resolveAdd!: (record: DeviceSshRecord) => void;
+    let rejectAdd!: (err: Error) => void;
+    let addCalls = 0;
+    let inFlight = false;
+    const jobEvents: Array<{ jobId: string; status: string; stage: string; deviceId?: string }> = [];
+    const recorded: DeviceSshRecord[] = [];
+    const removed: string[] = [];
+
+    const connector = {
+      add: vi.fn((_req: unknown, opts?: { signal?: AbortSignal; jobId?: string; onProgress?: typeof capturedProgress }) => {
+        addCalls += 1;
+        inFlight = true;
+        capturedSignal = opts?.signal;
+        capturedProgress = opts?.onProgress;
+        return new Promise<DeviceSshRecord>((resolve, reject) => {
+          resolveAdd = (rec) => { inFlight = false; resolve(rec); };
+          rejectAdd = (err) => { inFlight = false; reject(err); };
+        });
+      }),
+      isAddingConnection: vi.fn(() => inFlight),
+      listOnboardingProgress: vi.fn(() => []),
+      remove: vi.fn(),
+    };
+
+    const jobs = new DeviceSshJobManager({
+      connector,
+      inspectSshCredential: vi.fn(() => {
+        if (options.boundDevice) {
+          return { eligible: false, boundDevice: options.boundDevice, reason: `已关联设备「${options.boundDevice.name}」` };
+        }
+        if (options.eligible === false) {
+          return { eligible: false, reason: "该 SSH 凭据尚未验证通过。" };
+        }
+        return { eligible: true, connection: { id: CONNECTION_ID, name: "Workstation" } };
+      }),
+      isEnabled: () => enabled,
+      recordSsh: (record) => { recorded.push(record); },
+      removeDevice: (deviceId) => { removed.push(deviceId); },
+      resolveDevice: (deviceId) => ({
+        id: deviceId,
+        name: "Workstation",
+        kind: "ssh",
+        deviceKind: "computer",
+        status: "online",
+      }),
+      toHttpError: toDeviceSshHttpError,
+      onJobUpdate: (job) => {
+        jobEvents.push({ jobId: job.jobId, status: job.status, stage: job.stage, deviceId: job.deviceId });
+      },
+    });
+
+    const commonDeps = {
+      devices: {
+        get enabled() { return enabled; },
+        remove: vi.fn(),
+        recordSsh: vi.fn(),
+      },
+      sshDevices: connector,
+      sshJobs: jobs,
+      deviceView: () => ({
+        enabled,
+        role: "hub" as const,
+        hubId: "hub-1",
+        hubName: "Hub",
+        currentDeviceId: "local",
+        hubUrls: [],
+        devices: [],
+      }),
+      getActualPort: () => 7788,
+      isClusterActive: () => false,
+    };
+
+    const call = async (input: {
+      method: string;
+      url: string;
+      body?: unknown;
+      headers?: Record<string, string>;
+      authority?: Record<string, unknown>;
+    }) => {
+      const parsedUrl = new URL(`http://127.0.0.1:7788${input.url}`);
+      const req = Object.assign(new EventEmitter(), {
+        method: input.method,
+        aborted: false,
+        headers: input.headers ?? {},
+      });
+      const res = makeRes();
+      const handled = await handleDevicesAndClusterRoutes(
+        {
+          req,
+          res,
+          parsedUrl,
+          pathname: parsedUrl.pathname,
+          authority: input.authority ?? { hasOwnerHubControl: false, isTrustedMobilePeer: true, canManageDevices: true },
+          readJsonBody: vi.fn().mockResolvedValue(input.body ?? {}),
+          sendJson,
+        } as never,
+        commonDeps as never,
+      );
+      return { handled, req, res, json: res.body ? JSON.parse(res.body) : undefined };
+    };
+
+    return {
+      jobs,
+      connector,
+      jobEvents,
+      recorded,
+      removed,
+      call,
+      setEnabled: (next: boolean) => { enabled = next; },
+      get addCalls() { return addCalls; },
+      get signal() { return capturedSignal; },
+      emitProgress: (stage: "opening-tunnel" | "installing-deps", jobId: string) => {
+        capturedProgress?.({ connectionId: CONNECTION_ID, jobId, stage, startedAt: 100, updatedAt: 200 });
+      },
+      resolveAdd: (record: DeviceSshRecord) => resolveAdd(record),
+      rejectAdd: (err: Error) => rejectAdd(err),
+    };
+  }
+
+  it("runs detached from HTTP client disconnect, tracks stages, emits updates, and resolves device on completion", async () => {
+    const h = makeJobRouteHarness();
+    const started = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, commandId: "mobile-cmd-01" },
+    });
+    expect(started.handled).toBe(true);
+    expect(started.res.statusCode).toBe(202);
+    expect(started.res.headers["cache-control"]).toBe("no-store");
+    expect(started.json).toMatchObject({
+      deduplicated: false,
+      job: {
+        jobId: expect.stringMatching(/^sshjob-[a-f0-9]{16}$/),
+        connectionId: CONNECTION_ID,
+        name: "Workstation",
+        status: "running",
+        stage: "probing",
+      },
+    });
+    const jobId = started.json.job.jobId as string;
+
+    // Closing the initiating HTTP response must NOT abort the background SSH job
+    started.res.destroyed = true;
+    started.res.emit("close");
+    expect(h.signal?.aborted).toBe(false);
+
+    // Emit intermediate progress updates and verify polling + list endpoints
+    h.emitProgress("opening-tunnel", jobId);
+    h.emitProgress("installing-deps", jobId);
+    const polled = await h.call({ method: "GET", url: `/api/devices/ssh/jobs/${jobId}` });
+    expect(polled.res.statusCode).toBe(200);
+    expect(polled.json.job).toMatchObject({ jobId, status: "running", stage: "installing-deps" });
+    const listed = await h.call({ method: "GET", url: "/api/devices/ssh/jobs" });
+    expect(listed.res.statusCode).toBe(200);
+    expect(listed.json.jobs).toHaveLength(1);
+    expect(listed.json.jobs[0]).toMatchObject({ jobId, stage: "installing-deps" });
+
+    // Complete onboarding and confirm device is persisted & returned
+    h.resolveAdd({
+      deviceId: "device-ssh-1",
+      connectionId: CONNECTION_ID,
+      remotePort: 34123,
+      remoteNodePath: "/usr/bin/node",
+    });
+    const finalJob = await h.jobs.waitFor(jobId);
+    expect(finalJob).toMatchObject({
+      jobId,
+      status: "succeeded",
+      deviceId: "device-ssh-1",
+      device: { id: "device-ssh-1", name: "Workstation", kind: "ssh", status: "online" },
+    });
+    expect(h.recorded).toHaveLength(1);
+    expect(h.jobEvents.map((e) => `${e.status}:${e.stage}`)).toEqual([
+      "running:probing",
+      "running:opening-tunnel",
+      "running:installing-deps",
+      "succeeded:installing-deps",
+    ]);
+
+    // Idempotent replay with same commandId after terminal state returns 200 without restarting
+    const replayAfterDone = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, commandId: "mobile-cmd-01" },
+    });
+    expect(replayAfterDone.res.statusCode).toBe(200);
+    expect(replayAfterDone.json).toMatchObject({ deduplicated: true, job: { jobId, status: "succeeded" } });
+    expect(h.addCalls).toBe(1);
+  });
+
+  it("enforces commandId idempotency, active connectionId deduplication, and conflict codes", async () => {
+    const h = makeJobRouteHarness();
+    const first = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, name: "Studio", commandId: "cmd-alpha" },
+    });
+    expect(first.res.statusCode).toBe(202);
+    const jobId = first.json.job.jobId as string;
+
+    // Identical commandId + params -> deduplicated 202
+    const sameCmd = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, name: "Studio", commandId: "cmd-alpha" },
+    });
+    expect(sameCmd.res.statusCode).toBe(202);
+    expect(sameCmd.json).toMatchObject({ deduplicated: true, job: { jobId } });
+
+    // Same commandId + different params -> 409 device_ssh_command_conflict
+    const cmdConflict = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, name: "Studio", rootDir: "~/alt", commandId: "cmd-alpha" },
+    });
+    expect(cmdConflict.res.statusCode).toBe(409);
+    expect(cmdConflict.json).toMatchObject({ code: "device_ssh_command_conflict", jobId });
+
+    // Different commandId + same active connectionId + identical params -> attaches cleanly (deduplicated: true)
+    const sameActive = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, name: "Studio", commandId: "cmd-beta" },
+    });
+    expect(sameActive.res.statusCode).toBe(202);
+    expect(sameActive.json).toMatchObject({ deduplicated: true, job: { jobId } });
+
+    // Different commandId + same active connectionId + different params -> 409 device_ssh_adding with jobId
+    const activeConflict = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, name: "DifferentName" },
+    });
+    expect(activeConflict.res.statusCode).toBe(409);
+    expect(activeConflict.json).toMatchObject({ code: "device_ssh_adding", jobId });
+
+    // Invalid commandId -> 400
+    const badCmd = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID, commandId: "invalid command!" },
+    });
+    expect(badCmd.res.statusCode).toBe(400);
+    expect(badCmd.json).toMatchObject({ code: "invalid_device_ssh_command_id" });
+    expect(h.addCalls).toBe(1);
+
+    h.resolveAdd({ deviceId: "device-ssh-1", connectionId: CONNECTION_ID, remotePort: 34123, remoteNodePath: "/usr/bin/node" });
+    await h.jobs.waitFor(jobId);
+  });
+
+  it("supports explicit cancellation (POST /cancel and DELETE), blocks re-attaching during cancelling, and rejects cancelling terminal jobs", async () => {
+    const h = makeJobRouteHarness();
+    const started = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID },
+    });
+    const jobId = started.json.job.jobId as string;
+
+    // Cancel via POST /:jobId/cancel -> cancelling + aborts signal
+    const cancelling = await h.call({ method: "POST", url: `/api/devices/ssh/jobs/${jobId}/cancel` });
+    expect(cancelling.res.statusCode).toBe(200);
+    expect(cancelling.json.job).toMatchObject({ jobId, status: "cancelling" });
+    expect(h.signal?.aborted).toBe(true);
+
+    // A fresh POST for the same connectionId while cancelling must return 409 instead of attaching to a dying job
+    const duringCancel = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID },
+    });
+    expect(duringCancel.res.statusCode).toBe(409);
+    expect(duringCancel.json).toMatchObject({ code: "device_ssh_adding", jobId });
+
+    // Idempotent DELETE while cancelling
+    const repeatCancel = await h.call({ method: "DELETE", url: `/api/devices/ssh/jobs/${jobId}` });
+    expect(repeatCancel.res.statusCode).toBe(200);
+    expect(repeatCancel.json.job).toMatchObject({ jobId, status: "cancelling" });
+
+    // Reject underlying SSH promise -> transitions to cancelled
+    h.rejectAdd(Object.assign(new Error("设备接入已取消。"), { code: "device_ssh_cancelled", status: 409 }));
+    const terminal = await h.jobs.waitFor(jobId);
+    expect(terminal).toMatchObject({ jobId, status: "cancelled", errorCode: "device_ssh_cancelled" });
+
+    // Repeat cancel on cancelled job stays idempotent 200
+    const afterCancelled = await h.call({ method: "POST", url: `/api/devices/ssh/jobs/${jobId}/cancel` });
+    expect(afterCancelled.res.statusCode).toBe(200);
+    expect(afterCancelled.json.job).toMatchObject({ jobId, status: "cancelled" });
+
+    // Start a second job that completes -> cancel must return 409 device_ssh_job_already_finished
+    const second = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID },
+    });
+    const secondId = second.json.job.jobId as string;
+    h.resolveAdd({ deviceId: "device-ssh-2", connectionId: CONNECTION_ID, remotePort: 34124, remoteNodePath: "/usr/bin/node" });
+    await h.jobs.waitFor(secondId);
+    const cancelFinished = await h.call({ method: "POST", url: `/api/devices/ssh/jobs/${secondId}/cancel` });
+    expect(cancelFinished.res.statusCode).toBe(409);
+    expect(cancelFinished.json).toMatchObject({ code: "device_ssh_job_already_finished", jobId: secondId });
+
+    // Unknown job -> 404
+    const missing = await h.call({ method: "GET", url: "/api/devices/ssh/jobs/sshjob-0000000000000000" });
+    expect(missing.res.statusCode).toBe(404);
+    expect(missing.json).toMatchObject({ code: "device_ssh_job_not_found" });
+  });
+
+  it("supports legacy POST /api/devices/ssh async opt-in (?async=1, Prefer: respond-async), pre-flight validation, cancelPending, and authority enforcement", async () => {
+    const h = makeJobRouteHarness();
+    // Legacy endpoint with ?async=1 creates async job (202)
+    const viaQuery = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh?async=1",
+      body: { connectionId: CONNECTION_ID },
+    });
+    expect(viaQuery.res.statusCode).toBe(202);
+    expect(viaQuery.json).toMatchObject({ deduplicated: false, job: { status: "running" } });
+    const jobId = viaQuery.json.job.jobId as string;
+
+    // Legacy endpoint with Prefer: respond-async deduplicates onto active job
+    const viaPrefer = await h.call({
+      method: "POST",
+      url: "/api/devices/ssh",
+      headers: { prefer: "respond-async" },
+      body: { connectionId: CONNECTION_ID },
+    });
+    expect(viaPrefer.res.statusCode).toBe(202);
+    expect(viaPrefer.json).toMatchObject({ deduplicated: true, job: { jobId } });
+
+    // Unauthorized caller receives 403 on all job routes
+    const unauth = { hasOwnerHubControl: false, isTrustedMobilePeer: false, canManageDevices: false };
+    for (const req of [
+      { method: "GET", url: "/api/devices/ssh/jobs" },
+      { method: "POST", url: "/api/devices/ssh/jobs", body: { connectionId: CONNECTION_ID } },
+      { method: "GET", url: `/api/devices/ssh/jobs/${jobId}` },
+      { method: "POST", url: `/api/devices/ssh/jobs/${jobId}/cancel` },
+      { method: "DELETE", url: `/api/devices/ssh/jobs/${jobId}` },
+    ]) {
+      await expect(h.call({ ...req, authority: unauth })).rejects.toMatchObject({
+        status: 403,
+        code: "device_owner_control_required",
+      });
+    }
+
+    h.jobs.cancelAll();
+    expect(h.signal?.aborted).toBe(true);
+    h.rejectAdd(Object.assign(new Error("设备接入已取消。"), { code: "device_ssh_cancelled", status: 409 }));
+    await h.jobs.waitFor(jobId);
+
+    // Pre-flight credential checks reject before launching any SSH job
+    const ineligible = makeJobRouteHarness({ eligible: false });
+    const ineligibleRes = await ineligible.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID },
+    });
+    expect(ineligibleRes.res.statusCode).toBe(400);
+    expect(ineligibleRes.json).toMatchObject({ code: "device_ssh_credential_ineligible" });
+    expect(ineligible.addCalls).toBe(0);
+
+    const bound = makeJobRouteHarness({ boundDevice: { id: "dev-1", name: "ExistingBox" } });
+    const boundRes = await bound.call({
+      method: "POST",
+      url: "/api/devices/ssh/jobs",
+      body: { connectionId: CONNECTION_ID },
+    });
+    expect(boundRes.res.statusCode).toBe(409);
+    expect(boundRes.json).toMatchObject({ code: "device_ssh_credential_bound" });
+    expect(bound.addCalls).toBe(0);
+  });
+
+  it("propagates connector.cancelPending() to cancel active async jobs in createDeviceSshRuntime and exposes jobId in sshOnboarding", async () => {
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>((resolve) => { releaseAuth = resolve; });
+    mocks.prepareAuth.mockImplementationOnce(async () => {
+      await authGate;
+      return { environment: {}, args: ["--", "192.0.2.50"], cleanup: vi.fn().mockResolvedValue(undefined) };
+    });
+    const verifiedConn = makeConnection();
+    const connections = {
+      resolveSshForDevice: vi.fn().mockResolvedValue(makeResolved()),
+      setSshInUseGuard: vi.fn(),
+      setOnSshChangedHook: vi.fn(),
+      getConnectionRecord: vi.fn((id: string) => (id === verifiedConn.id ? verifiedConn : undefined)),
+      redact: vi.fn((text: string) => text),
+    } as unknown as KuloConnections;
+    const devices = {
+      enabled: true,
+      localNodeId: "local",
+      findSshDevicesByConnectionId: vi.fn(() => []),
+      createInvitation: vi.fn(),
+      setError: vi.fn(),
+      remove: vi.fn(),
+      recordSsh: vi.fn(),
+      view: vi.fn(() => ({ devices: [] })),
+    } as unknown as DeviceInterconnectionManager;
+
+    const runtime = createDeviceSshRuntime({
+      connections,
+      devices,
+      hubPort: () => 7788,
+      ensureEnabled: async () => {},
+    });
+    connectors.push(runtime.connector);
+
+    const { job } = runtime.jobs.start({ connectionId: CONNECTION_ID });
+    expect(runtime.connector.listOnboardingProgress()).toEqual([
+      expect.objectContaining({ connectionId: CONNECTION_ID, jobId: job.jobId, stage: "probing" }),
+    ]);
+
+    runtime.connector.cancelPending();
+    releaseAuth();
+    const final = await runtime.jobs.waitFor(job.jobId);
+    expect(final?.status).toBe("cancelled");
   });
 });

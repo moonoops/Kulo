@@ -170,11 +170,7 @@ export async function handleVoiceAssistantConnectionsRoutes(ctx: HubHttpRouteCon
         code: "assistant_origin_required",
         message: originMessage,
       });
-      const verifiedMobileItemAction =
-        authority.authSource === "bearer" &&
-        authority.isSameOrigin &&
-        authority.isMobilePrincipal &&
-        authority.isVerifiedMobileConnector;
+      const verifiedMobileItemAction = authority.isTrustedMobilePeer === true;
       if (authority.isSshPrincipal || (!authority.hasOwnerHubControl && !verifiedMobileItemAction)) {
         throw Object.assign(new Error(forbiddenMessage), { status: 403, code: "assistant_forbidden" });
       }

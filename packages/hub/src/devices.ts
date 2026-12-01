@@ -6,6 +6,7 @@ import { collectDeviceSystemInfo, type EnvManager } from "@kulo/env";
 import {
   WARM_STANDBY_CAPABILITY,
   formatDeviceInstallerInstructions,
+  resolveMobileDeviceKind,
   type ClusterFailbackOffer,
   type ClusterHubEndpoint,
   type ClusterSyncStatus,
@@ -229,7 +230,10 @@ export class DeviceInterconnectionManager {
       return { deviceId: id, name: this.#state.localName ?? this.#env.getEnvDescriptor(id)?.name ?? "主脑", kind: "computer" };
     }
     const device = this.enabled ? this.#state.devices.find((entry) => entry.id === deviceId && entry.pairedAt) : undefined;
-    if (device) return { deviceId, name: device.name, kind: device.mobile ? "android" : "computer" };
+    if (device) {
+      const platform = this.#env.getEnvDescriptor(deviceId)?.platform ?? device.info?.platform;
+      return { deviceId, name: device.name, kind: device.mobile ? resolveMobileDeviceKind(platform) : "computer" };
+    }
   }
 
   authenticateEnv(token: string | undefined): string | undefined {
@@ -525,6 +529,7 @@ export class DeviceInterconnectionManager {
           id: localId,
           name: hubName,
           kind: "local",
+          deviceKind: "computer",
           status: "online",
           rootDir: local?.rootDir ?? "",
           info: localInfo,
@@ -544,6 +549,7 @@ export class DeviceInterconnectionManager {
             id: d.id,
             name: d.name,
             kind: d.kind,
+            deviceKind: d.mobile ? resolveMobileDeviceKind(env?.platform ?? info?.platform) : ("computer" as const),
             status: env?.online ? "online" as const : !d.pairedAt ? "pending" as const : "offline" as const,
             rootDir: env?.rootDir ?? d.rootDir,
             info: info ? parseDeviceInfo(info) : undefined,
@@ -560,6 +566,7 @@ export class DeviceInterconnectionManager {
           id: e.id,
           name: this.#state.legacyNames && Object.hasOwn(this.#state.legacyNames, e.id) ? this.#state.legacyNames[e.id]! : e.name,
           kind: e.kind,
+          deviceKind: e.executionKind === "native-device" ? resolveMobileDeviceKind(e.platform) : ("computer" as const),
           status: e.online ? "online" as const : "offline" as const,
           rootDir: e.rootDir,
           info: e.info ? parseDeviceInfo(e.info) : undefined,

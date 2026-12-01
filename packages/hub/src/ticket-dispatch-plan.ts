@@ -3,6 +3,7 @@ import { ROOT_CONVERSATION_ID, type EntryRecord } from "@earendil-works/pi-durab
 import {
   LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
   externalClientConnectionId,
+  hasAndroidNativeCapability,
   isEffectiveExternalReadOnly,
   isPersonalExternalAgentKind,
   isWorkerEnvReady,
@@ -75,7 +76,7 @@ export function areTicketDevicesOnline(
     Boolean(getEnvDescriptor(ticket.envId)?.online) &&
     androidTargetsOf(ticket).every((id) => {
       const device = getEnvDescriptor(id);
-      return Boolean(device?.online && device.executionKind === "native-device" && device.android?.enabled && !device.android.paused);
+      return Boolean(device?.online && hasAndroidNativeCapability(device) && device.android?.enabled && !device.android.paused);
     })
   );
 }
@@ -207,12 +208,16 @@ export function resolveDispatchDomain(input: {
   );
   const namedComputerAgent = dispatchSource.intent?.targets.some(({ kind, agentId }) => kind || (agentId && activeRoles[agentId]?.external)) ||
     (dispatchSource.inheritedAssignment && activeRoles[dispatchSource.inheritedAssignment.agentId]?.external);
+  const senderDescriptor = sender.source?.deviceId ? getEnvDescriptor(sender.source.deviceId) : undefined;
+  const domainDescriptor = domainEnv ? getEnvDescriptor(domainEnv) : undefined;
   const inferSourcePhone =
     !domainEnv && !requestedProject && !namedComputerAgent && params.targetScope !== "hub_local" &&
     !(params.inheritBrowserSession && activeBrowserEnvId) &&
-    inputAttachmentIds.length === 0 && sender.source?.kind === "android";
+    inputAttachmentIds.length === 0 &&
+    sender.source?.kind === "android" &&
+    hasAndroidNativeCapability(senderDescriptor);
   const executionDomain = params.executionDomain ?? recoveryTicket?.executionDomain ??
-    (inferSourcePhone || getEnvDescriptor(domainEnv ?? "")?.executionKind === "native-device" ? "android" : "computer");
+    (inferSourcePhone || hasAndroidNativeCapability(domainDescriptor) ? "android" : "computer");
   const androidDeviceIds = [...new Set(params.androidDeviceIds ?? recoveryTicket?.androidDeviceIds ?? [])];
   if (androidDeviceIds.length > 8 || androidDeviceIds.some((id) => typeof id !== "string" || !id.trim() || id.length > 256)) {
     throw new ProjectError(400, "invalid_android_targets", "任务手机范围无效。");
@@ -284,6 +289,7 @@ export function resolveDispatchAgentAndEnv(input: {
   }
   const boundEnv = project?.deviceId ?? fixedTargetId ?? recoveryTicket?.envId ?? namedEnv;
   const sourceEnv = !boundEnv && sender.source?.kind === executionDomain &&
+    (executionDomain !== "android" || hasAndroidNativeCapability(getEnvDescriptor(sender.source.deviceId))) &&
     (!isLocalEnv(sender.source.deviceId) || getEnvDescriptor(localEnvId)) ? sender.source.deviceId : undefined;
   const sourceRootDir = sourceEnv ? getEnvDescriptor(sourceEnv)?.rootDir : undefined;
   const senderLocalSignals = Boolean(
@@ -446,7 +452,10 @@ export function resolveDispatchWorkspaceAndModel(input: {
     throw new ProjectError(409, "target_device_conflict", "当前手机任务默认使用发信手机。要操作其他手机，请明确指定目标设备。");
   }
   if (executionDomain === "android" && !androidDeviceIds.length) androidDeviceIds.push(targetEnvId);
-  if (executionDomain === "android" ? targetDescriptor?.executionKind !== "native-device" : targetDescriptor?.executionKind === "native-device") {
+  if (executionDomain === "android" ? !hasAndroidNativeCapability(targetDescriptor) : targetDescriptor?.executionKind === "native-device") {
+    if (executionDomain === "android" && targetDescriptor?.executionKind === "native-device") {
+      throw new ProjectError(409, "android_device_unavailable", `设备 ${targetDescriptor.name || targetEnvId} 不支持 Android 原生控制能力。`);
+    }
     throw new ProjectError(400, "execution_domain_mismatch", "任务执行类型与目标设备不符。");
   }
   if (executionDomain === "android" && !androidDeviceIds.includes(targetEnvId)) {
@@ -454,7 +463,7 @@ export function resolveDispatchWorkspaceAndModel(input: {
   }
   for (const id of androidDeviceIds) {
     const phone = getEnvDescriptor(id);
-    if (phone?.executionKind !== "native-device" || !phone.capabilities.includes("android-native-v1")) {
+    if (!hasAndroidNativeCapability(phone) || !phone?.capabilities.includes("android-native-v1")) {
       throw new ProjectError(409, "android_device_unavailable", `手机 ${id} 尚未接入原生控制协议。`);
     }
   }

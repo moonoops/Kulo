@@ -448,6 +448,8 @@ describe("Stage 2 P0-2: hub-local config discovery and credential-free safe impo
           hasOwnerHubControl: true,
           isMobilePrincipal: true,
           isVerifiedMobileConnector: true,
+          isTrustedMobilePeer: true,
+          canManageDevices: true,
           isSshPrincipal: false,
           canManageStandby: true,
         },

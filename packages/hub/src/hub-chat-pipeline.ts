@@ -4,8 +4,9 @@ import {
   type Conversation, type ConversationId, type Harness, type JsonObject,
 } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
-import type {
-  AgentDispatchIntent, ChatAttachment, ChatReplyReference,
+import {
+  canTargetEnvForExecution,
+  type AgentDispatchIntent, type ChatAttachment, type ChatReplyReference,
 } from "@kulo/protocol";
 import { extractAgentDispatchIntent } from "./agent-routing.js";
 import {
@@ -211,8 +212,12 @@ export class HubChatPipeline {
     const changed = target !== (topic.targetDeviceId ?? "");
     if (recorded !== undefined && !changed) return target;
     if (changed) {
-      if (target && !this.#deps.envManager.getEnvDescriptor(target)?.online) {
+      const targetEnv = target ? this.#deps.envManager.getEnvDescriptor(target) : undefined;
+      if (target && !targetEnv?.online) {
         throw new ProjectError(409, "target_device_unavailable", "目标设备尚未连接。");
+      }
+      if (target && !canTargetEnvForExecution(targetEnv)) {
+        throw new ProjectError(409, "target_device_unsupported", "该移动设备不支持远程执行任务，无法设为目标执行设备。");
       }
       const [live, inbox] = await Promise.all([
         this.#deps.harness.snapshot(LiveDoc, conversationId as ConversationId, context),

@@ -36,17 +36,21 @@ export interface HubRequestAuthority {
   readonly isSameOrigin: boolean;
   /** Physical local Hub display/process loopback (Hub admin token on direct loopback). */
   readonly isHubLocalDisplay: boolean;
-  /** Active paired Peer authenticated over a clean non-proxied, same-origin channel. */
+  /** Active paired non-mobile Peer authenticated over a clean non-proxied, same-origin channel. */
   readonly isTrustedPairedPeer: boolean;
-  /** Unified owner Hub command authority (Hub loopback OR trusted active paired peer; mutations are Bearer-only). */
+  /** Unified desktop/host owner Hub command authority (Hub loopback OR trusted non-mobile paired peer; mutations are Bearer-only). */
   readonly hasOwnerHubControl: boolean;
   /** Authenticated principal is a paired mobile device. */
   readonly isMobilePrincipal: boolean;
   /** Request arrived directly over the verified loopback mobile TLS connector without extra proxy headers. */
   readonly isVerifiedMobileConnector: boolean;
+  /** Active paired mobile principal authenticated over the verified loopback TLS connector (same-origin, Bearer-only mutations). */
+  readonly isTrustedMobilePeer: boolean;
+  /** Device management and mobile-delegated Hub controls (owner Hub control OR verified mobile peer). */
+  readonly canManageDevices: boolean;
   /** Authenticated principal is a headless SSH-managed device. */
   readonly isSshPrincipal: boolean;
-  /** Warm-standby cluster topology management (excludes headless SSH principals). */
+  /** Warm-standby cluster topology management (excludes headless SSH and mobile principals). */
   readonly canManageStandby: boolean;
 }
 
@@ -128,12 +132,16 @@ export function resolveHubRequestAuthority(input: {
   const isLocal = principalId !== undefined && devices.isLocalPrincipal(principalId);
   const isActivePaired =
     principalId !== undefined && !isLocal && devices.enabled && devices.isActivePairedPrincipal(principalId);
-  const isHubLocalDisplay = isDirectLoopback && isLocal && credentialOkForControl;
-  const isTrustedHubOwner = !proxied && isSameOrigin && isLocal && credentialOkForControl;
-  const isTrustedPairedPeer = !proxied && isSameOrigin && isActivePaired && credentialOkForControl;
-  const hasOwnerHubControl = isTrustedHubOwner || isTrustedPairedPeer;
   const isMobilePrincipal = principalId !== undefined && !isLocal && devices.isMobilePrincipal(principalId);
   const isSshPrincipal = principalId !== undefined && !isLocal && devices.isSshPrincipal(principalId);
+  const isHubLocalDisplay = isDirectLoopback && isLocal && credentialOkForControl;
+  const isTrustedHubOwner = !proxied && isSameOrigin && isLocal && credentialOkForControl;
+  const isTrustedPairedPeer =
+    !proxied && isSameOrigin && isActivePaired && !isMobilePrincipal && credentialOkForControl;
+  const hasOwnerHubControl = isTrustedHubOwner || isTrustedPairedPeer;
+  const isTrustedMobilePeer =
+    isVerifiedMobileConnector && isSameOrigin && isActivePaired && isMobilePrincipal && credentialOkForControl;
+  const canManageDevices = hasOwnerHubControl || isTrustedMobilePeer;
   const canManageStandby = hasOwnerHubControl && !isSshPrincipal;
   return {
     principalId,
@@ -145,6 +153,8 @@ export function resolveHubRequestAuthority(input: {
     hasOwnerHubControl,
     isMobilePrincipal,
     isVerifiedMobileConnector,
+    isTrustedMobilePeer,
+    canManageDevices,
     isSshPrincipal,
     canManageStandby,
   };

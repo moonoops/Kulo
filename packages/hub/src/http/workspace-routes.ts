@@ -105,7 +105,9 @@ export async function handleWorkspaceRoutes(ctx: HubHttpRouteContext): Promise<b
       const err = error as { status?: number; code?: string; message?: string };
       throw new ProjectError(err.status ?? 403, err.code ?? "main_archive_origin_required", err.message ?? "请在 Kulo 中归档主对话。");
     }
-    if (!ctx.authority.hasOwnerHubControl || ctx.authority.isSshPrincipal) {
+    const canArchiveMain =
+      (ctx.authority.hasOwnerHubControl && !ctx.authority.isSshPrincipal) || ctx.authority.isTrustedMobilePeer === true;
+    if (!canArchiveMain) {
       throw new ProjectError(403, "main_archive_owner_required", "需要主脑管理权限才能归档主对话。");
     }
     const body = await readJsonObject(req);

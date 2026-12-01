@@ -48,10 +48,21 @@ async function fixture() {
   return { hub, server, request, invitation, data, origin, pairBody };
 }
 
-function tlsRequest(origin: string, pathname: string, method = "GET", body?: unknown, token?: string) {
+function tlsRequest(
+  origin: string,
+  pathname: string,
+  method = "GET",
+  body?: unknown,
+  token?: string,
+  extraHeaders?: Record<string, string>,
+) {
   return new Promise<{ status: number; data: string }>((resolve, reject) => {
     const req = https.request(new URL(pathname, origin), { method, rejectUnauthorized: false,
-      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) } }, (res) => {
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...extraHeaders,
+      } }, (res) => {
       const buffers: Buffer[] = [];
       res.on("data", (chunk: Buffer) => buffers.push(chunk));
       res.on("end", () => resolve({ status: res.statusCode!, data: Buffer.concat(buffers).toString() }));
@@ -333,5 +344,228 @@ describe.skipIf(!fs.existsSync(executable))("real mobile TLS Hub integration", (
       mobileProfile.clientToken,
     );
     expect(dismissRes.status).toBe(200);
+  });
+
+  it("enforces the fine-grained mobile HTTP permission matrix across TLS connector, plaintext, proxy, query-token, and origin boundaries", async () => {
+    const f = await fixture();
+    const mobileProfile = JSON.parse((await tlsRequest(f.origin, "/api/mobile/pair", "POST", f.pairBody)).data) as MobilePairingProfile;
+
+    // Pair a second desktop peer so we can test rename/standby/remove from mobile
+    const desktopInviteRes = await f.request("/api/devices/invitations", "POST", { name: "Desktop Peer", hubUrl: "https://hub.example.test" });
+    expect(desktopInviteRes.status).toBe(201);
+    const desktopInvite = await desktopInviteRes.json() as { command: string };
+    const inviteToken = /'([A-Za-z0-9_-]+)'$/.exec(desktopInvite.command)?.[1];
+    const desktopPairRes = await f.request("/api/devices/pair", "POST", {
+      inviteToken,
+      info: { hostname: "desktop-peer", platform: process.platform, arch: process.arch, release: "test", cpu: "test", memoryBytes: 1024, ips: [] },
+    }, "");
+    expect(desktopPairRes.status).toBe(200);
+    const desktopPeer = await desktopPairRes.json() as { deviceId: string; clientToken: string };
+
+    // 1. Capability flags via verified mobile TLS connector:
+    //    /api/devices grants canManageHub=true, canManageStandby=false; /api/connections & /api/assistant keep canManageHub=false.
+    const devRes = await tlsRequest(f.origin, "/api/devices", "GET", undefined, mobileProfile.clientToken);
+    expect(devRes.status).toBe(200);
+    expect(JSON.parse(devRes.data)).toMatchObject({ canManageHub: true, canManageStandby: false });
+    const connRes = await tlsRequest(f.origin, "/api/connections", "GET", undefined, mobileProfile.clientToken);
+    expect(connRes.status).toBe(200);
+    expect(JSON.parse(connRes.data)).toMatchObject({ localHost: false, canManageHub: false });
+    const asstRes = await tlsRequest(f.origin, "/api/assistant", "GET", undefined, mobileProfile.clientToken);
+    expect(asstRes.status).toBe(200);
+    expect(JSON.parse(asstRes.data)).toMatchObject({ localHost: false, canManageHub: false });
+
+    // 2. Allowed mobile-delegated operations over verified TLS connector (Bearer):
+    // Device rename
+    const renameRes = await tlsRequest(f.origin, `/api/devices/${encodeURIComponent(desktopPeer.deviceId)}`, "PATCH", { name: "Renamed By Phone" }, mobileProfile.clientToken);
+    expect(renameRes.status).toBe(200);
+    expect(JSON.parse(renameRes.data).devices.find((d: { id: string }) => d.id === desktopPeer.deviceId)?.name).toBe("Renamed By Phone");
+
+    // Computer peer invitation create + cancel
+    const createPeerInvite = await tlsRequest(f.origin, "/api/devices/invitations", "POST", { name: "Laptop From Phone", hubUrl: "https://hub.example.test" }, mobileProfile.clientToken);
+    expect(createPeerInvite.status).toBe(201);
+    const peerInvId = (JSON.parse(createPeerInvite.data) as { id: string }).id;
+    expect((await tlsRequest(f.origin, `/api/devices/invitations/${encodeURIComponent(peerInvId)}`, "DELETE", undefined, mobileProfile.clientToken)).status).toBe(200);
+
+    // Built-in memory read / toggle / clear
+    const memGet = await tlsRequest(f.origin, "/api/builtin-memory", "GET", undefined, mobileProfile.clientToken);
+    expect(memGet.status).toBe(200);
+    const memState = JSON.parse(memGet.data) as { enabled: boolean; revision: number; clearTargetEpoch: number };
+    const memToggle = await tlsRequest(f.origin, "/api/builtin-memory/enabled", "POST", { enabled: !memState.enabled, expectedRevision: memState.revision }, mobileProfile.clientToken);
+    expect(memToggle.status).toBe(200);
+    const toggled = JSON.parse(memToggle.data) as { clearTargetEpoch: number };
+    const memClear = await tlsRequest(f.origin, "/api/builtin-memory/clear", "POST", { confirm: true, expectedEpoch: toggled.clearTargetEpoch, operationId: "mobile-clear-1" }, mobileProfile.clientToken);
+    expect(memClear.status).toBe(200);
+
+    // Main conversation archive
+    const topicsRes = await tlsRequest(f.origin, "/api/topics", "GET", undefined, mobileProfile.clientToken);
+    expect(topicsRes.status).toBe(200);
+    const rootTopic = (JSON.parse(topicsRes.data) as { items: Array<{ id: string; conversationId: number }> }).items.find((t) => t.id === "root");
+    expect(rootTopic?.conversationId).toBeGreaterThan(0);
+    const archiveRes = await tlsRequest(f.origin, "/api/topics/root/archive", "POST", { expectedConversationId: rootTopic!.conversationId }, mobileProfile.clientToken);
+    expect(archiveRes.status).toBe(200);
+
+    // Async SSH onboarding job endpoints are authorized for verified mobile peer
+    const sshJobsList = await tlsRequest(f.origin, "/api/devices/ssh/jobs", "GET", undefined, mobileProfile.clientToken);
+    expect(sshJobsList.status).toBe(200);
+    expect(JSON.parse(sshJobsList.data)).toEqual({ jobs: [] });
+    const sshJobMissingCred = await tlsRequest(
+      f.origin,
+      "/api/devices/ssh/jobs",
+      "POST",
+      { connectionId: "connection-11111111-2222-3333-4444-555555555555" },
+      mobileProfile.clientToken,
+    );
+    expect(sshJobMissingCred.status).toBe(400);
+    expect(JSON.parse(sshJobMissingCred.data)).toMatchObject({ code: "device_ssh_credential_ineligible" });
+
+    // 3. Redlines & host-boundary endpoints MUST remain 403 for mobile even over verified TLS connector:
+    // Global interconnection toggle (isHubLocalDisplay)
+    expect((await tlsRequest(f.origin, "/api/devices", "PATCH", { enabled: false }, mobileProfile.clientToken)).status).toBe(403);
+    // Role join / transition (isHubLocalDisplay)
+    expect((await tlsRequest(f.origin, "/api/devices/join", "POST", { input: "http://192.0.2.1:7788" }, mobileProfile.clientToken)).status).toBe(403);
+    // Mobile QR invitations & Tailscale login (assertDesktopOrHostOwner)
+    const invBlocked = await tlsRequest(f.origin, "/api/mobile/invitations", "POST", { name: "Nested" }, mobileProfile.clientToken);
+    expect(invBlocked.status).toBe(403);
+    expect(JSON.parse(invBlocked.data)).toMatchObject({ code: "device_owner_control_required" });
+    expect((await tlsRequest(f.origin, `/api/mobile/invitations/${f.invitation.id}`, "DELETE", undefined, mobileProfile.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/mobile/connection/login", "POST", {}, mobileProfile.clientToken)).status).toBe(403);
+    // Standby & handover (canManageStandby=false)
+    const standbyBlocked = await tlsRequest(f.origin, `/api/devices/${encodeURIComponent(desktopPeer.deviceId)}/standby`, "POST", { enabled: true }, mobileProfile.clientToken);
+    expect(standbyBlocked.status).toBe(403);
+    expect(JSON.parse(standbyBlocked.data)).toMatchObject({ code: "standby_local_control_required" });
+    const handoverBlocked = await tlsRequest(f.origin, "/api/cluster/handover", "POST", { targetNodeId: desktopPeer.deviceId }, mobileProfile.clientToken);
+    expect(handoverBlocked.status).toBe(403);
+    expect(JSON.parse(handoverBlocked.data)).toMatchObject({ code: "handover_control_required" });
+    // Cluster conflict notice dismissal (desktop/host owner only)
+    expect((await tlsRequest(f.origin, "/api/devices/cluster-conflict-notice", "DELETE", undefined, mobileProfile.clientToken)).status).toBe(403);
+    // Host-side assistant config / background model / spark / home-assistant / lark
+    expect((await tlsRequest(f.origin, "/api/assistant/configure", "POST", { enabled: false }, mobileProfile.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/assistant/background-model", "GET", undefined, mobileProfile.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/assistant/spark", "POST", { enabled: false }, mobileProfile.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/assistant/home-assistant", "POST", { enabled: false }, mobileProfile.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/assistant/lark", "POST", { enabled: false }, mobileProfile.clientToken)).status).toBe(403);
+    // Stdio & loopback MCP connections
+    const stdioMcp = await tlsRequest(f.origin, "/api/connections", "POST", { kind: "mcp", name: "Local Cmd", mcpTransport: "stdio", mcpCommand: "echo", mcpArgs: ["hi"] }, mobileProfile.clientToken);
+    expect(stdioMcp.status).toBe(403);
+    expect(JSON.parse(stdioMcp.data)).toMatchObject({ code: "connection_mcp_local_host_required" });
+    // Execution trust mode change
+    const settingsSnap = JSON.parse((await tlsRequest(f.origin, "/api/settings", "GET", undefined, mobileProfile.clientToken)).data) as { blocks: { executor: { revision: number; value: Record<string, unknown> } } };
+    const nextTrustMode = settingsSnap.blocks.executor.value.executionTrustMode === "trusted" ? "sandboxed" : "trusted";
+    const trustBlocked = await tlsRequest(f.origin, "/api/settings/executor", "POST", {
+      expectedRevision: settingsSnap.blocks.executor.revision,
+      value: { ...settingsSnap.blocks.executor.value, executionTrustMode: nextTrustMode },
+    }, mobileProfile.clientToken);
+    expect(trustBlocked.status).toBe(403);
+    // Local migration & macOS permission settings
+    expect((await tlsRequest(f.origin, "/api/migration/scan", "POST", {}, mobileProfile.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/connections/permission-settings", "POST", { kind: "calendar" }, mobileProfile.clientToken)).status).toBe(403);
+
+    // 4. Negative security invariants: plaintext bypass, query-token mutation, extra proxy header, and cross-site origin ALL rejected (403)
+    const plaintextDevices = await f.request("/api/devices", "GET", undefined, mobileProfile.clientToken);
+    expect(plaintextDevices.status).toBe(200);
+    expect(await plaintextDevices.json()).toMatchObject({ canManageHub: false, canManageStandby: false });
+    expect((await f.request(`/api/devices/${encodeURIComponent(desktopPeer.deviceId)}`, "PATCH", { name: "Plaintext Bypass" }, mobileProfile.clientToken)).status).toBe(403);
+    expect((await f.request("/api/assistant/configure", "POST", { enabled: false }, mobileProfile.clientToken)).status).toBe(403);
+    expect((await f.request("/api/builtin-memory", "GET", undefined, mobileProfile.clientToken)).status).toBe(403);
+    expect((await f.request("/api/devices/ssh/jobs", "GET", undefined, mobileProfile.clientToken)).status).toBe(403);
+    expect((await f.request("/api/devices/ssh/jobs", "POST", { connectionId: "connection-11111111-2222-3333-4444-555555555555" }, mobileProfile.clientToken)).status).toBe(403);
+    // Query-token mutation over TLS connector -> 403
+    const queryMutation = await tlsRequest(
+      f.origin,
+      `/api/devices/${encodeURIComponent(desktopPeer.deviceId)}?token=${encodeURIComponent(mobileProfile.clientToken)}`,
+      "PATCH",
+      { name: "Query Token Bypass" },
+    );
+    expect(queryMutation.status).toBe(403);
+    // Extra proxy header (X-Real-IP not stripped by connector) -> 403
+    const extraProxy = await tlsRequest(
+      f.origin,
+      `/api/devices/${encodeURIComponent(desktopPeer.deviceId)}`,
+      "PATCH",
+      { name: "Proxy Header Bypass" },
+      mobileProfile.clientToken,
+      { "x-real-ip": "203.0.113.99" },
+    );
+    expect(extraProxy.status).toBe(403);
+    // Cross-site Origin / Sec-Fetch-Site -> 403
+    const crossOrigin = await tlsRequest(
+      f.origin,
+      `/api/devices/${encodeURIComponent(desktopPeer.deviceId)}`,
+      "PATCH",
+      { name: "Cross Site Bypass" },
+      mobileProfile.clientToken,
+      { origin: "https://evil.example", "sec-fetch-site": "cross-site" },
+    );
+    expect(crossOrigin.status).toBe(403);
+
+    // 5. Mobile CAN remove paired peer device (including standby hosts per product spec)
+    const removeRes = await tlsRequest(f.origin, `/api/devices/${encodeURIComponent(desktopPeer.deviceId)}`, "DELETE", undefined, mobileProfile.clientToken);
+    expect(removeRes.status).toBe(200);
+  });
+
+  it("identifies paired iOS devices with deviceKind='ios' and empty capabilities while preserving Android compatibility", async () => {
+    const f = await fixture();
+    // Pair Android device first
+    const androidProfile = JSON.parse((await tlsRequest(f.origin, "/api/mobile/pair", "POST", f.pairBody)).data) as MobilePairingProfile;
+
+    // Issue a second mobile invitation and pair an iPhone (platform: "ios")
+    const iosInviteRes = await f.request("/api/mobile/invitations", "POST", { name: "iPhone 16 Pro" });
+    expect(iosInviteRes.status).toBe(201);
+    const iosInvite = await iosInviteRes.json() as MobileInvitation;
+    const iosData = JSON.parse(Buffer.from(new URL(iosInvite.qrValue).searchParams.get("data")!, "base64url").toString()) as MobileInvitationData;
+    const iosPairBody = {
+      invitationId: iosData.invitationId,
+      invitationToken: iosData.invitationToken,
+      installationId: "9b2a4d11-1c35-48c7-8d2e-742209876543",
+      attemptId: "3d8c91a4-7b02-4ef1-9c44-112233445566",
+      deviceName: "iPhone 16 Pro",
+      info: { hostname: "iphone-16-pro", platform: "ios", arch: "arm64", release: "18.3", cpu: "A18 Pro", memoryBytes: 0, ips: [], model: "iPhone17,1" },
+    };
+    const iosPaired = await tlsRequest(f.origin, "/api/mobile/pair", "POST", iosPairBody);
+    expect(iosPaired.status).toBe(200);
+    const iosProfile = JSON.parse(iosPaired.data) as MobilePairingProfile;
+
+    // Connect iOS env with platform: "ios", capabilities: []
+    const iosLease = JSON.parse((await tlsRequest(f.origin, "/api/mobile/connection/lease", "POST", {}, iosProfile.clientToken)).data).lease as string;
+    const envUrl = new URL("/ws/env", f.origin); envUrl.protocol = "wss:";
+    const iosWs = new WebSocket(envUrl, { rejectUnauthorized: false });
+    cleanup.push(() => { iosWs.terminate(); });
+    const registered = new Promise<void>((resolve, reject) => {
+      iosWs.once("error", reject);
+      iosWs.on("message", (raw) => { if (JSON.parse(raw.toString()).type === "hub.registered") resolve(); });
+    });
+    iosWs.on("open", () => iosWs.send(JSON.stringify({
+      type: "env.register",
+      envId: iosProfile.deviceId,
+      name: iosProfile.name,
+      rootDir: "",
+      platform: "ios",
+      arch: "arm64",
+      capabilities: [],
+      executionKind: "native-device",
+      connectionLease: iosLease,
+      token: iosProfile.envToken,
+    })));
+    await registered;
+
+    // Device list reports deviceKind="ios" for iPhone and deviceKind="android" for Android
+    const listRes = await f.request("/api/devices", "GET");
+    expect(listRes.status).toBe(200);
+    const view = await listRes.json() as { devices: Array<{ id: string; deviceKind?: string; info?: { platform?: string; model?: string } }> };
+    expect(view.devices.find((d) => d.id === iosProfile.deviceId)).toMatchObject({
+      id: iosProfile.deviceId,
+      deviceKind: "ios",
+      info: expect.objectContaining({ platform: "ios", model: "iPhone17,1" }),
+    });
+    expect(view.devices.find((d) => d.id === androidProfile.deviceId)).toMatchObject({
+      id: androidProfile.deviceId,
+      deviceKind: "android",
+    });
+    expect(f.hub.envManager.getEnvDescriptor(iosProfile.deviceId)).toMatchObject({
+      platform: "ios",
+      executionKind: "native-device",
+      capabilities: [],
+      online: true,
+    });
   });
 });

@@ -24,10 +24,29 @@ import "./device-interconnection.css";
 
 const statusLabels = () => ({ online: t("在线", "Online"), offline: t("离线", "Offline"), pending: t("等待接入", "Awaiting connection") });
 
+function isMobileDevice(device: InterconnectedDevice): boolean {
+  if (device.deviceKind === "ios" || device.deviceKind === "android") return true;
+  const platform = device.info?.platform?.toLowerCase();
+  return platform === "ios" || platform === "android";
+}
+
 function deviceSystem(device: InterconnectedDevice): string {
-  if (!device.info) return "";
-  const names: Record<string, string> = { darwin: "macOS", macos: "macOS", win32: "Windows", windows: "Windows", linux: "Linux", android: "Android" };
-  return [names[device.info.platform] ?? device.info.platform, device.info.arch].filter(Boolean).join(" · ");
+  if (!device.info) {
+    if (device.deviceKind === "ios") return "iOS";
+    if (device.deviceKind === "android") return "Android";
+    return "";
+  }
+  const names: Record<string, string> = {
+    darwin: "macOS",
+    macos: "macOS",
+    win32: "Windows",
+    windows: "Windows",
+    linux: "Linux",
+    android: "Android",
+    ios: "iOS",
+  };
+  const platformKey = device.info.platform.toLowerCase();
+  return [names[platformKey] ?? device.info.platform, device.info.arch].filter(Boolean).join(" · ");
 }
 
 function deviceMemory(device: InterconnectedDevice): string {
@@ -155,7 +174,7 @@ function DeviceCard({
         </div>
       </div>
       <div className="kulo-device-card-identity">
-        <div className="kulo-device-icon"><KuloIcon name="devices" size={22} /></div>
+        <div className="kulo-device-icon"><KuloIcon name={isMobileDevice(device) ? "smartphone" : "devices"} size={22} /></div>
         <Card.Title className="kulo-device-card-name" title={device.name}>{device.name}</Card.Title>
         <div className="kulo-device-actions">
           {canPromoteOffline && (

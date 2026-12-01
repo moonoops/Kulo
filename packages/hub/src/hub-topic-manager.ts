@@ -6,9 +6,10 @@ import {
   type EntryId, type EntryRecord, type Extension, type Harness, type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
-import type {
-  BuiltinThinkingEffort, ChatDisplayItem, ConversationSearchInput,
-  LiveStreamState, MainSessionNotificationEvent, TicketRecord, TopicSummary,
+import {
+  canTargetEnvForExecution,
+  type BuiltinThinkingEffort, type ChatDisplayItem, type ConversationSearchInput,
+  type LiveStreamState, type MainSessionNotificationEvent, type TicketRecord, type TopicSummary,
 } from "@kulo/protocol";
 import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
 import { chatReceiptData, queuedChatEntries } from "./chat-submissions.js";
@@ -416,8 +417,12 @@ export class HubTopicManager {
             throw new ProjectError(409, "project_topic_device_locked", "项目会话已绑定项目所在设备，不能单独修改目标设备。");
           }
         } else if (changed) {
-          if (target && !this.#deps.envManager.getEnvDescriptor(target)?.online) {
+          const targetEnv = target ? this.#deps.envManager.getEnvDescriptor(target) : undefined;
+          if (target && !targetEnv?.online) {
             throw new ProjectError(409, "target_device_unavailable", "目标设备尚未连接。");
+          }
+          if (target && !canTargetEnvForExecution(targetEnv)) {
+            throw new ProjectError(409, "target_device_unsupported", "该移动设备不支持远程执行任务，无法设为目标执行设备。");
           }
           const convId = t.conversationId as ConversationId;
           const [live, inbox] = await Promise.all([

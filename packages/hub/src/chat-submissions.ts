@@ -1,9 +1,10 @@
 import type { ConversationView, EntryRecord, InboxState } from "@earendil-works/pi-durable";
+import type { DeviceClientKind } from "@kulo/protocol";
 
 export interface ChatMessageSource {
   deviceId: string;
   name: string;
-  kind: "computer" | "android";
+  kind: DeviceClientKind;
 }
 
 export function chatRoutingData(entry: EntryRecord | undefined) {
@@ -12,7 +13,7 @@ export function chatRoutingData(entry: EntryRecord | undefined) {
   const source = data?.source as unknown as Partial<ChatMessageSource> | undefined;
   return {
     source: source && typeof source.deviceId === "string" && typeof source.name === "string" &&
-      (source.kind === "computer" || source.kind === "android") ? source as ChatMessageSource : undefined,
+      (source.kind === "computer" || source.kind === "android" || source.kind === "ios") ? source as ChatMessageSource : undefined,
     targetDeviceId: typeof data?.targetDeviceId === "string" ? data.targetDeviceId : undefined,
     requestId: typeof data?.requestId === "string" ? data.requestId : undefined,
     text: typeof data?.text === "string" ? data.text : undefined,

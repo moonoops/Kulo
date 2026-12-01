@@ -21,10 +21,39 @@ export function isDeviceSystemInfo(value: unknown): value is DeviceSystemInfo {
     info.ips.every((ip) => typeof ip === "string" && ip.length <= 100 && !/[\x00-\x20]/.test(ip));
 }
 
+export type DeviceClientKind = "computer" | "android" | "ios";
+
+export function isIosPlatform(platform?: string): boolean {
+  return platform?.trim().toLowerCase() === "ios";
+}
+
+export function resolveMobileDeviceKind(platform?: string): "android" | "ios" {
+  return isIosPlatform(platform) ? "ios" : "android";
+}
+
+export function hasAndroidNativeCapability(
+  descriptor: { executionKind?: string; platform?: string; capabilities?: readonly string[] } | undefined,
+): boolean {
+  if (!descriptor || descriptor.executionKind !== "native-device") return false;
+  if (isIosPlatform(descriptor.platform)) return false;
+  const caps = descriptor.capabilities ?? [];
+  return caps.includes("android-native-v1") || caps.includes("android-device");
+}
+
+export function canTargetEnvForExecution(
+  descriptor: { executionKind?: string; platform?: string; capabilities?: readonly string[] } | undefined,
+): boolean {
+  if (!descriptor) return false;
+  if (descriptor.executionKind !== "native-device") return true;
+  return hasAndroidNativeCapability(descriptor);
+}
+
 export interface InterconnectedDevice {
   id: string;
   name: string;
   kind: "local" | "reverse-ws" | "ssh";
+  /** Semantic client category for UI icons and routing; omitted by older hubs. */
+  deviceKind?: DeviceClientKind;
   status: "pending" | "online" | "offline";
   rootDir: string;
   info?: DeviceSystemInfo;
@@ -45,12 +74,38 @@ export type DeviceSshOnboardingStage =
   | "installing-deps"
   | "pairing";
 
+export type DeviceSshJobStatus = "running" | "cancelling" | "succeeded" | "failed" | "cancelled";
+
 export interface DeviceSshOnboardingStatus {
   connectionId: string;
   stage: DeviceSshOnboardingStage;
   startedAt: number;
   updatedAt: number;
   deviceId?: string;
+  jobId?: string;
+}
+
+export interface DeviceSshJobCreateRequest extends DeviceSshAddRequest {
+  /** Optional client-generated idempotency key (1–128 chars, `[a-zA-Z0-9_-]`). */
+  commandId?: string;
+}
+
+export interface DeviceSshOnboardingJob {
+  jobId: string;
+  connectionId: string;
+  name?: string;
+  rootDir?: string;
+  status: DeviceSshJobStatus;
+  stage: DeviceSshOnboardingStage;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  deviceId?: string;
+  /** Populated once `status === "succeeded"`. */
+  device?: InterconnectedDevice;
+  /** Redacted failure/cancellation summary when `status === "failed" | "cancelled"`. */
+  error?: string;
+  errorCode?: string;
 }
 
 export interface DeviceInterconnectionView {

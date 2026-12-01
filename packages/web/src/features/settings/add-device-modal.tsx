@@ -6,6 +6,7 @@ import type {
   ConnectionWorkspaceSnapshot,
   DeviceInterconnectionView,
   DeviceInvitation,
+  DeviceSshOnboardingJob,
   DeviceSshOnboardingStage,
 } from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
@@ -107,22 +108,23 @@ export function AddDeviceModal({
   const [rootDir, setRootDir] = useState("");
   const [invitation, setInvitation] = useState<DeviceInvitation>();
   const [sshDeviceId, setSshDeviceId] = useState<string>();
-  const [submittingConnectionId, setSubmittingConnectionId] = useState<string>();
-  const [sshStartedAt, setSshStartedAt] = useState<number>();
+  const [activeSshJob, setActiveSshJob] = useState<DeviceSshOnboardingJob>();
+  const [cancellingSsh, setCancellingSsh] = useState(false);
   const [mobileDeviceId, setMobileDeviceId] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [now, setNow] = useState(Date.now());
   const inviteRef = useRef<DeviceInvitation | undefined>(undefined);
   const requestRef = useRef<AbortController | null>(null);
+  const sshJobRunning = Boolean(activeSshJob && (activeSshJob.status === "running" || activeSshJob.status === "cancelling"));
   const addresses = view.hubUrls.filter(isShareableHubUrl);
   const targetId = mode === "command" ? invitation?.deviceId : mode === "mobile" ? mobileDeviceId : sshDeviceId;
   const target = view.devices.find((device) => device.id === targetId);
   const connected = target?.status === "online";
   const expired = !!invitation && now >= invitation.expiresAt && !connected;
   const addressValid = isShareableHubUrl(hubUrl.trim());
-  const sshProgress = busy === "ssh" && submittingConnectionId
-    ? view.sshOnboarding?.find((item) => item.connectionId === submittingConnectionId)
+  const sshProgress = activeSshJob
+    ? { stage: activeSshJob.stage, startedAt: activeSshJob.startedAt }
     : undefined;
 
   const boundSshIds = useMemo(
@@ -164,32 +166,90 @@ export function AddDeviceModal({
     setPlatform("posix");
     setInvitation(undefined);
     setSshDeviceId(undefined);
-    setSubmittingConnectionId(undefined);
-    setSshStartedAt(undefined);
+    setActiveSshJob(undefined);
+    setCancellingSsh(false);
     setMobileDeviceId(undefined);
     setBusy(undefined);
     setError(undefined);
     setNow(Date.now());
+    if (sshSupported && view.canManageHub !== false) {
+      const controller = new AbortController();
+      void deviceApi.listSshJobs(controller.signal).then(({ jobs }) => {
+        if (controller.signal.aborted) return;
+        const running = jobs.find((item) => item.status === "running" || item.status === "cancelling");
+        if (running) {
+          setActiveSshJob(running);
+          setSelectedConnectionId(running.connectionId);
+          setMode("ssh");
+        }
+      }).catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof KuloApiError && (err.status === 403 || err.status === 404)) return;
+        console.warn("[AddDeviceModal] failed to inspect active SSH jobs:", err);
+      });
+      return () => controller.abort();
+    }
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
     if (!selectedConnectionId || !sshState.eligible.some((item) => item.id === selectedConnectionId)) {
-      setSelectedConnectionId(sshState.eligible[0]?.id ?? "");
+      if (!sshJobRunning) setSelectedConnectionId(sshState.eligible[0]?.id ?? "");
     }
-  }, [open, selectedConnectionId, sshState.eligible]);
+  }, [open, selectedConnectionId, sshState.eligible, sshJobRunning]);
 
   useEffect(() => {
-    if (!open || !((invitation && !connected) || busy === "ssh")) return;
+    if (!open || !((invitation && !connected) || sshJobRunning)) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [open, invitation, connected, busy]);
+  }, [open, invitation, connected, sshJobRunning]);
 
   useEffect(() => {
-    if (!open || busy !== "ssh") return;
-    const timer = window.setInterval(() => { void onRefresh(); }, 1_500);
-    return () => window.clearInterval(timer);
-  }, [open, busy, onRefresh]);
+    if (!open || !activeSshJob || (activeSshJob.status !== "running" && activeSshJob.status !== "cancelling")) return;
+    const jobId = activeSshJob.jobId;
+    let disposed = false;
+    let pollController: AbortController | undefined;
+    const poll = async () => {
+      if (disposed) return;
+      pollController?.abort();
+      const controller = new AbortController();
+      pollController = controller;
+      try {
+        const { job } = await deviceApi.getSshJob(jobId, controller.signal);
+        if (disposed || controller.signal.aborted) return;
+        if (job.status === "succeeded") {
+          setActiveSshJob(undefined);
+          setCancellingSsh(false);
+          const resolvedId = job.deviceId ?? job.device?.id;
+          if (resolvedId) setSshDeviceId(resolvedId);
+          void onRefresh();
+        } else if (job.status === "failed") {
+          setActiveSshJob(undefined);
+          setCancellingSsh(false);
+          setError(job.error ?? t("添加 SSH 设备失败", "Failed to add SSH device"));
+          void onRefresh();
+        } else if (job.status === "cancelled") {
+          setActiveSshJob(undefined);
+          setCancellingSsh(false);
+          void onRefresh();
+        } else {
+          setActiveSshJob(job);
+        }
+      } catch (err) {
+        if (!disposed && !controller.signal.aborted && err instanceof KuloApiError && err.status === 404) {
+          setActiveSshJob(undefined);
+          setCancellingSsh(false);
+          void onRefresh();
+        }
+      }
+    };
+    const timer = window.setInterval(() => { void poll(); }, 1_200);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      pollController?.abort();
+    };
+  }, [open, activeSshJob?.jobId, activeSshJob?.status, onRefresh]);
 
   useEffect(() => () => {
     requestRef.current?.abort();
@@ -203,24 +263,16 @@ export function AddDeviceModal({
   }, []);
 
   const close = async () => {
-    if (busy && busy !== "ssh") return;
-    if (busy === "ssh") {
-      requestRef.current?.abort();
-      requestRef.current = null;
-      setSubmittingConnectionId(undefined);
-      setSshStartedAt(undefined);
-      setBusy(undefined);
-      onClose();
-      void onRefresh();
-      return;
-    }
+    if (busy) return;
     setBusy("close");
     try {
       await cancelInvitation();
     } catch (err) {
       toast.danger(err instanceof Error ? err.message : t("取消配对失败", "Failed to cancel pairing"));
     } finally {
+      // Aborting requestRef only cancels an in-flight start/invite request; detached Hub SSH jobs keep running.
       requestRef.current?.abort();
+      requestRef.current = null;
       setBusy(undefined);
       onClose();
       void onRefresh();
@@ -262,21 +314,27 @@ export function AddDeviceModal({
   };
 
   const addSsh = async () => {
-    if (busy || !selectedSsh) return;
+    if (busy || sshJobRunning || !selectedSsh) return;
     const started = Date.now();
-    setBusy("ssh");
-    setSubmittingConnectionId(selectedSsh.id);
-    setSshStartedAt(started);
+    setBusy("ssh-start");
     setNow(started);
     setError(undefined);
     const controller = new AbortController();
     requestRef.current = controller;
     try {
-      const request = buildDeviceSshAddRequest({ connectionId: selectedSsh.id, name, rootDir });
-      const device = await deviceApi.addSsh(request, controller.signal);
+      const baseRequest = buildDeviceSshAddRequest({ connectionId: selectedSsh.id, name, rootDir });
+      const commandId = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const { job } = await deviceApi.startSshJob({ ...baseRequest, commandId }, controller.signal);
       if (requestRef.current === controller && !controller.signal.aborted) {
-        setSshDeviceId(device.id);
-        await onRefresh();
+        if (job.status === "succeeded") {
+          const resolvedId = job.deviceId ?? job.device?.id;
+          if (resolvedId) setSshDeviceId(resolvedId);
+          await onRefresh();
+        } else if (job.status === "failed") {
+          setError(job.error ?? t("添加 SSH 设备失败", "Failed to add SSH device"));
+        } else if (job.status !== "cancelled") {
+          setActiveSshJob(job);
+        }
       }
     } catch (err) {
       if (requestRef.current === controller && !controller.signal.aborted) {
@@ -287,10 +345,27 @@ export function AddDeviceModal({
         requestRef.current = null;
         if (!controller.signal.aborted) {
           setBusy(undefined);
-          setSubmittingConnectionId(undefined);
-          setSshStartedAt(undefined);
         }
       }
+    }
+  };
+
+  const cancelSshJob = async () => {
+    if (!activeSshJob || cancellingSsh) return;
+    setCancellingSsh(true);
+    setError(undefined);
+    try {
+      const { job } = await deviceApi.cancelSshJob(activeSshJob.jobId);
+      if (job.status === "cancelled") {
+        setActiveSshJob(undefined);
+        setCancellingSsh(false);
+        void onRefresh();
+      } else {
+        setActiveSshJob(job);
+      }
+    } catch (err) {
+      setCancellingSsh(false);
+      setError(err instanceof Error ? err.message : t("取消安装失败", "Failed to cancel setup"));
     }
   };
 
@@ -321,7 +396,7 @@ export function AddDeviceModal({
           <Modal.Dialog aria-label={t("添加设备", "Add device")} className="kulo-add-device-dialog">
             <Modal.Header className="kulo-add-device-header">
               <Modal.Heading>{t("添加设备", "Add device")}</Modal.Heading>
-              <Modal.CloseTrigger aria-label={t("关闭添加设备", "Close add device")} className="kulo-add-device-close" isDisabled={!!busy && busy !== "ssh"} />
+              <Modal.CloseTrigger aria-label={t("关闭添加设备", "Close add device")} className="kulo-add-device-close" isDisabled={!!busy} />
             </Modal.Header>
             <Modal.Body className="kulo-add-device-body">
               {connected ? (
@@ -329,8 +404,8 @@ export function AddDeviceModal({
               ) : (
                 <Tabs className="kulo-add-device-tabs" selectedKey={mode} onSelectionChange={(key) => { setMode(String(key)); setError(undefined); }}>
                   <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0"><Tabs.List aria-label={t("设备接入方式", "Device connection method")} className="w-max">
-                    <Tabs.Tab id="command" className="w-auto shrink-0 whitespace-nowrap" isDisabled={!!busy || !!sshDeviceId}>{t("运行命令", "Run command")}<Tabs.Indicator /></Tabs.Tab>
-                    <Tabs.Tab id="mobile" className="w-auto shrink-0 whitespace-nowrap" isDisabled={!!busy || !!invitation || !!sshDeviceId}>{t("安卓扫码", "Scan with Android")}<Tabs.Indicator /></Tabs.Tab>
+                    <Tabs.Tab id="command" className="w-auto shrink-0 whitespace-nowrap" isDisabled={!!busy || sshJobRunning || !!sshDeviceId}>{t("运行命令", "Run command")}<Tabs.Indicator /></Tabs.Tab>
+                    <Tabs.Tab id="mobile" className="w-auto shrink-0 whitespace-nowrap" isDisabled={!!busy || sshJobRunning || !!invitation || !!sshDeviceId}>{t("手机扫码", "Scan with phone")}<Tabs.Indicator /></Tabs.Tab>
                     {sshSupported && <Tabs.Tab id="ssh" className="w-auto shrink-0 whitespace-nowrap" isDisabled={!!busy || !!invitation}>{t("SSH 连接", "SSH connection")}<Tabs.Indicator /></Tabs.Tab>}
                   </Tabs.List></Tabs.ListContainer>
                   {(error || pollError) && <Alert status="danger" className="kulo-add-device-alert"><Alert.Indicator /><Alert.Content><Alert.Title>{error ?? pollError}</Alert.Title></Alert.Content>
@@ -404,7 +479,7 @@ export function AddDeviceModal({
                           isRequired
                           value={selectedConnectionId || null}
                           disabledKeys={sshState.disabledKeys}
-                          isDisabled={!!busy || !!sshDeviceId}
+                          isDisabled={!!busy || sshJobRunning || !!sshDeviceId}
                           onChange={(value) => { setSelectedConnectionId(value ? String(value) : ""); setError(undefined); }}
                         >
                           <Label>{t("SSH 凭据", "SSH credential")}</Label>
@@ -438,12 +513,12 @@ export function AddDeviceModal({
                         </Select>
                         {onOpenSshCredentials && !sshDeviceId && (
                           <div className="kulo-add-device-ssh-links">
-                            <Button size="sm" variant="ghost" isDisabled={!!busy} onPress={() => void openSshCredentials("create")}>
+                            <Button size="sm" variant="ghost" isDisabled={!!busy || sshJobRunning} onPress={() => void openSshCredentials("create")}>
                               <KuloIcon name="add" size={14} />
                               {t("添加 SSH 凭据", "Add SSH credential")}
                             </Button>
                             {sshState.unverifiedCount > 0 && (
-                              <Button size="sm" variant="ghost" isDisabled={!!busy} onPress={() => void openSshCredentials("verify")}>
+                              <Button size="sm" variant="ghost" isDisabled={!!busy || sshJobRunning} onPress={() => void openSshCredentials("verify")}>
                                 {t("前往验证", "Verify credentials")}
                               </Button>
                             )}
@@ -452,10 +527,10 @@ export function AddDeviceModal({
                         <Disclosure className="kulo-add-device-options">
                           <Disclosure.Heading><Disclosure.Trigger className="kulo-add-device-options-trigger">{t("更多选项", "More options")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
                           <Disclosure.Content><Disclosure.Body className="kulo-form-stack kulo-add-device-option-fields">
-                            <TextField className="kulo-form-field" variant="secondary" fullWidth value={rootDir} onChange={(value) => changeTarget(setRootDir, value)} isDisabled={!!busy || !!sshDeviceId}>
+                            <TextField className="kulo-form-field" variant="secondary" fullWidth value={rootDir} onChange={(value) => changeTarget(setRootDir, value)} isDisabled={!!busy || sshJobRunning || !!sshDeviceId}>
                               <Label>{t("工作目录", "Working directory")}</Label><Input placeholder={t("使用默认目录", "Use default directory")} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
                             </TextField>
-                            <TextField className="kulo-form-field" variant="secondary" fullWidth value={name} onChange={(value) => changeTarget(setName, value)} isDisabled={!!busy || !!sshDeviceId} maxLength={100}>
+                            <TextField className="kulo-form-field" variant="secondary" fullWidth value={name} onChange={(value) => changeTarget(setName, value)} isDisabled={!!busy || sshJobRunning || !!sshDeviceId} maxLength={100}>
                               <Label>{t("设备名称", "Device name")}</Label><Input placeholder={selectedSsh?.name ?? t("自动识别", "Detect automatically")} />
                             </TextField>
                           </Disclosure.Body></Disclosure.Content>
@@ -485,15 +560,28 @@ export function AddDeviceModal({
                         )}
                       </div>
                     )}
-                    {busy === "ssh" && (
+                    {sshJobRunning && activeSshJob && (
                       <div className="kulo-add-device-status" role="status">
                         <span className="kulo-add-device-status-label">
                           <Spinner size="sm" />
-                          {sshOnboardingStageLabel(sshProgress?.stage)}
+                          {activeSshJob.status === "cancelling"
+                            ? t("正在取消安装…", "Cancelling setup…")
+                            : sshOnboardingStageLabel(sshProgress?.stage)}
                         </span>
-                        <span className="kulo-add-device-expiry" aria-hidden="true">
-                          {formatOnboardingElapsed(now - (sshProgress?.startedAt ?? sshStartedAt ?? now))}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="kulo-add-device-expiry" aria-hidden="true">
+                            {formatOnboardingElapsed(now - (sshProgress?.startedAt ?? now))}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            isPending={cancellingSsh || activeSshJob.status === "cancelling"}
+                            isDisabled={cancellingSsh || activeSshJob.status === "cancelling"}
+                            onPress={() => void cancelSshJob()}
+                          >
+                            {t("取消安装", "Cancel")}
+                          </Button>
+                        </div>
                       </div>
                     )}
                     {waiting && !pollError && <div className="kulo-add-device-status" role="status"><span className="kulo-add-device-status-label"><Spinner size="sm" />{t("等待设备上线", "Waiting for device to come online")}</span></div>}
@@ -503,13 +591,15 @@ export function AddDeviceModal({
               )}
             </Modal.Body>
             <Modal.Footer className="kulo-add-device-footer">
-              <Button variant={connected ? "primary" : "tertiary"} isDisabled={!!busy && busy !== "ssh"} onPress={() => void close()}>{connected ? t("完成", "Done") : t("取消", "Cancel")}</Button>
+              <Button variant={connected ? "primary" : "tertiary"} isDisabled={!!busy} onPress={() => void close()}>
+                {connected ? t("完成", "Done") : sshJobRunning ? t("后台继续", "Continue in background") : t("取消", "Cancel")}
+              </Button>
               {!connected && mode === "command" && (invitation && !expired ? <>
                 <Button variant="secondary" isDisabled={!!busy} onPress={() => void copy(invitation.agentInstructions)}>{t("复制给 Agent", "Copy for agent")}</Button>
                 <Button variant="primary" isDisabled={!!busy} onPress={() => command && void copy(command)}><KuloIcon name="copy" size={16} />{t("复制命令", "Copy command")}</Button>
               </> : <Button variant="primary" isPending={busy === "invite"} isDisabled={!!busy || !addressValid} onPress={() => void generate()}>{expired ? t("重新生成", "Regenerate") : t("生成接入命令", "Generate connection command")}</Button>)}
               {!connected && sshSupported && mode === "ssh" && !sshDeviceId && sshState.eligible.length > 0 && (
-                <Button type="submit" form="kulo-device-ssh" variant="primary" isPending={busy === "ssh"} isDisabled={!!busy || !selectedSsh}>
+                <Button type="submit" form="kulo-device-ssh" variant="primary" isPending={busy === "ssh-start" || sshJobRunning} isDisabled={!!busy || sshJobRunning || !selectedSsh}>
                   {t("添加设备", "Add device")}
                 </Button>
               )}

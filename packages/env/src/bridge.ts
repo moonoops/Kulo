@@ -886,7 +886,7 @@ export class EnvManager {
           return;
         }
         const executionKind = msg.executionKind ?? "pi-env";
-        if (executionKind === "native-device" && msg.capabilities.some((capability) => capability !== "android-device")) {
+        if (executionKind === "native-device" && (msg.capabilities.some((capability) => capability !== "android-device") || (msg.platform.toLowerCase() === "ios" && msg.capabilities.length > 0))) {
           ws.close(4002, "Unsupported native device capability");
           return;
         }
@@ -1153,7 +1153,7 @@ export class EnvManager {
       }
 
       if (msg.type === "env.android_status") {
-        if (peer.descriptor.executionKind !== "native-device" || !isAndroidEnvStatus(msg.status)) {
+        if (peer.descriptor.executionKind !== "native-device" || peer.descriptor.platform.toLowerCase() === "ios" || !isAndroidEnvStatus(msg.status)) {
           ws.close(4002, "Invalid Android capability status");
           return;
         }
@@ -1163,7 +1163,7 @@ export class EnvManager {
         peer.descriptor.capabilities = ["android-device", "android-native-v1", ...msg.status.capabilities.map((capability) => `android:${capability.action}`)];
         this.#notifyChange();
       } else if (msg.type === "env.notification_classify") {
-        if (peer.descriptor.executionKind !== "native-device" || !isAndroidNotificationClassification(msg.request) || msg.request.deviceId !== boundEnvId) {
+        if (peer.descriptor.executionKind !== "native-device" || peer.descriptor.platform.toLowerCase() === "ios" || !isAndroidNotificationClassification(msg.request) || msg.request.deviceId !== boundEnvId) {
           ws.close(4002, "Invalid Android notification request"); return;
         }
         const request = msg.request;
@@ -1548,7 +1548,7 @@ export class EnvManager {
     if (this.#closed) throw new Error("Env manager is closed");
     if (!this.#remoteConnectionsEnabled || this.#revokedDeviceIds.has(envId)) throw new Error("Android device authorization has been revoked");
     const peer = this.#wsPeers.get(envId);
-    if (peer?.descriptor.executionKind !== "native-device") throw new Error("Android operations require a native Android device");
+    if (peer?.descriptor.executionKind !== "native-device" || peer.descriptor.platform.toLowerCase() === "ios" || !peer.descriptor.capabilities.some((c) => c === "android-native-v1" || c === "android-device")) throw new Error("Android operations require a native Android device");
     if (!peer.descriptor.online || !peer.ws || peer.ws.readyState !== peer.ws.OPEN) throw new Error("Android device is offline");
     const lease = this.#deviceConnectionLeases.get(envId);
     if (lease !== undefined && !sameToken(peer.connectionLease, lease)) throw new Error("Android device connection lease changed");

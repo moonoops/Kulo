@@ -4,7 +4,7 @@
   "binaries": {
     "darwin-arm64": {
       "filename": "kulo-connector-darwin-arm64",
-      "sha256": "f1461cdc3e0e1635ca8e7aeb5d8ebd362771e5e411d5888485b8ac1344d06ad6"
+      "sha256": "c65d8b383a4891f202f3fd47d71b7711cdbb81851f265de73722bb6d502b67b"
     },
     "win32-x64": {
       "filename": "kulo-connector-win32-x64.exe",

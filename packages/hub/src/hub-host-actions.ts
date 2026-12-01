@@ -5,7 +5,7 @@ import {
   type Harness,
 } from "@earendil-works/pi-durable";
 import { validateHostMaintenanceCommands, type EnvManager } from "@kulo/env";
-import { classifyShellSafetyFloor, resolveEffectiveExecutionMode } from "@kulo/protocol";
+import { classifyShellSafetyFloor, isIosPlatform, resolveEffectiveExecutionMode } from "@kulo/protocol";
 import {
   buildHostActionConfirmCard,
   effectiveConfirmationEffect,
@@ -112,7 +112,7 @@ export class HubHostActions {
       if (!descriptor) throw new Error(`找不到执行设备 '${caller.envId}'。`);
       if (!descriptor.online) throw new Error(`目标设备 '${descriptor.name}' (${caller.envId}) 当前离线。`);
       if (descriptor.executionKind === "native-device") {
-        throw new Error(`设备 '${descriptor.name}' 是 Android 手机，不支持电脑本机操作。`);
+        throw new Error(`设备 '${descriptor.name}' 是${isIosPlatform(descriptor.platform) ? " iOS 设备" : " Android 手机"}，不支持电脑本机操作。`);
       }
       return { envId: descriptor.id, envName: descriptor.name || descriptor.id };
     }

@@ -1,7 +1,9 @@
 import type { JsonObject } from "@earendil-works/pi-durable";
 import {
+  resolveMobileDeviceKind,
   validateAppearanceCustomization,
   type ChatAttachment,
+  type DeviceClientKind,
   type DeviceInterconnectionView,
   type EnvNodeDescriptor,
   type SettingsAssistantContext,
@@ -26,7 +28,7 @@ const SETTINGS_MODULES: readonly SettingsAssistantModule[] = [
 export interface SettingsDeviceSummary {
   id: string;
   name: string;
-  kind: "computer" | "android";
+  kind: DeviceClientKind;
   isHub: boolean;
 }
 
@@ -104,7 +106,10 @@ export function resolveSettingsDeviceContext(input: {
     : resolvedId === "local" || resolvedId === hubId;
   const deviceEntry = deviceView?.devices.find((d) => d.id === resolvedId);
   const envEntry = envs.find((e) => e.id === resolvedId) ?? (isHubClient ? localEnv : undefined);
-  const kind: "computer" | "android" = envEntry?.executionKind === "native-device" ? "android" : "computer";
+  const kind: DeviceClientKind =
+    envEntry?.executionKind === "native-device"
+      ? resolveMobileDeviceKind(envEntry.platform)
+      : (deviceEntry?.deviceKind ?? "computer");
   const name = deviceEntry?.name ?? envEntry?.name ?? (isHubClient ? hubName : resolvedId);
   const canonicalId = isHubClient ? hubId : resolvedId;
   return {

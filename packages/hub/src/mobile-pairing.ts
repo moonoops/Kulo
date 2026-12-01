@@ -117,6 +117,7 @@ export function parseMobilePairingRequest(value: unknown): MobilePairingRequest 
       hostname: input.info.hostname, platform: input.info.platform, arch: input.info.arch,
       release: input.info.release, cpu: input.info.cpu, memoryBytes: input.info.memoryBytes,
       ips: filterDeviceIps(input.info.ips),
+      ...(input.info.model ? { model: input.info.model } : {}),
     },
   };
 }

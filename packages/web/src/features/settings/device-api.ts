@@ -5,6 +5,8 @@ import type {
   DeviceInvitation,
   DeviceRoleTransition,
   DeviceSshAddRequest,
+  DeviceSshJobCreateRequest,
+  DeviceSshOnboardingJob,
   InterconnectedDevice,
   MobileInvitation,
 } from "@kulo/protocol";
@@ -156,6 +158,14 @@ export const deviceApi = {
     apiRequest<void>(`${base}/invitations/${encodeURIComponent(id)}`, { method: "DELETE" }),
   addSsh: (request: DeviceSshAddRequest, signal?: AbortSignal) =>
     apiRequest<InterconnectedDevice>(`${base}/ssh`, { method: "POST", body: request, signal }),
+  startSshJob: (request: DeviceSshJobCreateRequest, signal?: AbortSignal) =>
+    apiRequest<{ job: DeviceSshOnboardingJob; deduplicated: boolean }>(`${base}/ssh/jobs`, { method: "POST", body: request, signal }),
+  listSshJobs: (signal?: AbortSignal) =>
+    apiRequest<{ jobs: DeviceSshOnboardingJob[] }>(`${base}/ssh/jobs`, { signal }),
+  getSshJob: (jobId: string, signal?: AbortSignal) =>
+    apiRequest<{ job: DeviceSshOnboardingJob }>(`${base}/ssh/jobs/${encodeURIComponent(jobId)}`, { signal }),
+  cancelSshJob: (jobId: string) =>
+    apiRequest<{ job: DeviceSshOnboardingJob }>(`${base}/ssh/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: {} }),
   rename: (id: string, name: string) =>
     apiRequest<DeviceInterconnectionView>(`${base}/${encodeURIComponent(id)}`, { method: "PATCH", body: { name } }),
   remove: (id: string, force = false) =>

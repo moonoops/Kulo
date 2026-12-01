@@ -339,6 +339,58 @@ it("uses a sending phone's native execution domain when dispatch omits both devi
   expect(f.execution).not.toHaveBeenCalled();
 });
 
+it("routes iOS and capability-less mobile senders to computer execution and blocks dispatching Android tools or topic target lock to iPhone", async () => {
+  const f = await fixture();
+  const computer = await f.pair("在线电脑");
+  await f.connectExecution(computer);
+  const iphone: EnvNodeDescriptor = {
+    id: "sending-iphone", name: "iPhone 16 Pro", kind: "reverse-ws", online: true, platform: "ios", arch: "arm64", rootDir: "",
+    executionKind: "native-device", capabilities: [], connectedAt: Date.now(), lastSeenAt: Date.now(),
+  };
+  const emptyAndroid: EnvNodeDescriptor = {
+    id: "empty-android", name: "NoCap Android", kind: "reverse-ws", online: true, platform: "android", arch: "arm64", rootDir: "",
+    executionKind: "native-device", capabilities: [], connectedAt: Date.now(), lastSeenAt: Date.now(),
+  };
+  const getEnv = f.hub.envManager.getEnvDescriptor.bind(f.hub.envManager);
+  const listEnvs = f.hub.envManager.listEnvs.bind(f.hub.envManager);
+  vi.spyOn(f.hub.envManager, "getEnvDescriptor").mockImplementation(
+    (id) => id === iphone.id ? iphone : id === emptyAndroid.id ? emptyAndroid : getEnv(id),
+  );
+  vi.spyOn(f.hub.envManager, "listEnvs").mockImplementation(() => [...listEnvs(), iphone, emptyAndroid]);
+
+  // 1. iPhone sender omitting domain/env falls back to computer execution (never mis-inferred as Android)
+  f.actions.set("[ios-source]", dispatch("from-iphone"));
+  await f.hub.sendUserMessage("[ios-source] 帮我整理今天的周报。", {
+    principalId: iphone.id, requestId: "ios-source", source: { deviceId: iphone.id, name: iphone.name, kind: "ios" },
+  });
+  await ready(f, "from-iphone", computer);
+  expect(await ticket(f, "from-iphone")).toMatchObject({ envId: computer.deviceId, executionDomain: "computer" });
+
+  // 2. Android sender with capabilities: [] also falls back to computer execution instead of failing Android inference
+  f.actions.set("[empty-android-source]", dispatch("from-empty-android"));
+  await f.hub.sendUserMessage("[empty-android-source] 帮我查下日志。", {
+    principalId: emptyAndroid.id, requestId: "empty-android-source", source: { deviceId: emptyAndroid.id, name: emptyAndroid.name, kind: "android" },
+  });
+  await ready(f, "from-empty-android", computer);
+  expect(await ticket(f, "from-empty-android")).toMatchObject({ envId: computer.deviceId, executionDomain: "computer" });
+
+  // 3. Explicit Android dispatch targeting iPhone is rejected with 409 android_device_unavailable
+  await expect(f.hub.dispatchTicket({
+    title: "iPhone android attempt",
+    goal: "Attempt android action on iPhone",
+    scope: "iPhone",
+    commandId: "ios-android-denied",
+    executionDomain: "android",
+    envId: iphone.id,
+    androidDeviceIds: [iphone.id],
+  })).rejects.toMatchObject({ status: 409, code: "android_device_unavailable" });
+
+  // 4. Locking a topic targetDeviceId to capability-less iPhone is rejected with 409 target_device_unsupported
+  const lockRes = await f.request("/api/topics/root", "PATCH", { targetDeviceId: iphone.id });
+  expect(lockRes.status).toBe(409);
+  expect(await lockRes.json()).toMatchObject({ code: "target_device_unsupported" });
+});
+
 it("binds a mixed-source follow-up batch to its current messages", async () => {
   const f = await fixture();
   const a = await f.pair("设备甲");

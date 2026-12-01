@@ -101,6 +101,46 @@ describe("native Android Env boundary", () => {
     expect(() => f.manager.pickDefaultEnvId()).toThrow("No execution environment");
   });
 
+  it("registers iOS native devices with empty capabilities and rejects Android capabilities or control frames on iOS", async () => {
+    const f = await fixture();
+    const ios = await f.connect({ name: "iPhone 16 Pro", platform: "ios", arch: "arm64", capabilities: [] });
+    expect(f.manager.getEnvDescriptor("phone")).toMatchObject({
+      id: "phone",
+      online: true,
+      platform: "ios",
+      executionKind: "native-device",
+      capabilities: [],
+    });
+    await expect(
+      f.manager.requestAndroid("phone", {
+        version: 1,
+        hubId: "hub-one",
+        deviceId: "phone",
+        ticketId: "T-1",
+        conversationId: 1,
+        runEpoch: 1,
+        operationId: "op-ios-reject",
+        action: "system_info",
+        args: {},
+        deadline: Date.now() + 5_000,
+      }),
+    ).rejects.toThrow("native Android device");
+
+    // Sending env.android_status from an iOS device closes the socket with 4002
+    const closedStatus = once(ios.socket, "close");
+    ios.socket.send(JSON.stringify({
+      type: "env.android_status",
+      status: { version: 1, catalogVersion: 3, enabled: true, paused: false, revision: 1, grants: ["device"], capabilities: [] },
+    }));
+    expect((await closedStatus)[0]).toBe(4002);
+
+    // Registering an iOS device that claims android-device capability is rejected with 4002
+    const bad = await f.openSocket();
+    const closedCap = once(bad.socket, "close");
+    bad.socket.send(JSON.stringify(f.registration({ name: "Spoof iPhone", platform: "ios", capabilities: ["android-device"] })));
+    expect((await closedCap)[0]).toBe(4002);
+  });
+
   it.each(["fs", "bash", "worker-isolation", "flow-browser", "ssh", "unexpected-capability"])(
     "rejects a native device declaring unsupported capability %s",
     async (capability) => {
