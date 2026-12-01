@@ -14,6 +14,7 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { AddDeviceModal } from "./add-device-modal";
+import { ApnsPushSection } from "./apns-push-section";
 import { JoinDeviceModal } from "./join-device-modal";
 import { deviceApi } from "./device-api";
 import { deviceAddresses } from "./device-addresses";
@@ -413,6 +414,7 @@ export function MachinesModule({
     return aPrimary - bPrimary;
   });
   const remoteDevices = view?.devices.filter((device) => !isHostDevice(device)) ?? [];
+  const currentDevice = view?.devices.find((device) => device.id === view.currentDeviceId);
   const mode = !view?.enabled ? t("单机模式", "Standalone mode") : view.role === "joined" ? t(`已连接主机 ${view.hubName}`, `Connected to host ${view.hubName}`) : t("本机作为主机", "This device is the host");
   const renameKind = rename && (rename.kind === "local" || rename.clusterRole === "primary") ? t("主机", "Host") : t("设备", "Device");
   const error = actionError ?? loadingError;
@@ -500,6 +502,8 @@ export function MachinesModule({
               </Card>}
             </div>
           </SettingsSection>}
+          {view.enabled && !view.hubError && view.canManageHub && currentDevice && currentDevice.kind !== "ssh" && !isMobileDevice(currentDevice) &&
+            <ApnsPushSection key={`${view.hubId}/${view.currentDeviceId}`} />}
           <AddDeviceModal
             open={addOpen}
             view={view}

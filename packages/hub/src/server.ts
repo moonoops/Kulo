@@ -18,6 +18,7 @@ import {
 } from "@kulo/env";
 import {
   KULO_VERSION,
+  MOBILE_HUB_CAPABILITIES,
   type ClusterClientSummary,
   type ClusterNodeStatus,
   type DeviceChatInvitation,
@@ -54,6 +55,9 @@ import { topicActivity } from "./topic-activity.js";
 import { SettingsUpdateError } from "./settings.js";
 import { createMediaHttpHandler } from "./media-http.js";
 import { snapshotChatUploadScope } from "./chat-attachment-deliveries.js";
+import { createApnsRuntime } from "./apns-runtime.js";
+import { handleApnsRoutes } from "./http/apns-routes.js";
+import { createAssistantStream } from "./http/assistant-stream.js";
 import type { HubHttpRouteContext } from "./http/context.js";
 import { authenticateHttpPrincipal, isDirectLocalHttpRequest, resolveHubRequestAuthority } from "./http/authority.js";
 import { handleCapabilitiesRoutes } from "./http/capabilities-routes.js";
@@ -95,6 +99,8 @@ export interface KuloHubServer {
   probeConnection(): void;
   close(): Promise<void>;
 }
+
+const mobileFeatures = { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] };
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -666,16 +672,18 @@ export async function startKuloHubServer(
       hub.envManager.sendStandbyWipe(id, "device_removed");
     }
     devices.remove(id);
-    if (isClusterActive()) {
-      const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
-      persistPrimaryClusterMembership();
-      hub.envManager.broadcastClusterTopology(topology);
+    try { apnsRuntime.onDeviceRemoved(id); } finally {
+      if (isClusterActive()) {
+        const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
+        persistPrimaryClusterMembership();
+        hub.envManager.broadcastClusterTopology(topology);
+      }
+      mediaHttp.revoke(id);
+      sshDevices.remove(id);
+      await Promise.all([...voiceClients.values()].filter((call) => call.principal === id).map((call) => hub.voiceCalls.end(call.id, call.principal)));
+      for (const [client, deviceId] of deviceClients) if (deviceId === id) client.close(4001, "Device removed");
+      for (const client of mobileProbeWss.clients) client.close(4001, "Device removed");
     }
-    mediaHttp.revoke(id);
-    sshDevices.remove(id);
-    await Promise.all([...voiceClients.values()].filter((call) => call.principal === id).map((call) => hub.voiceCalls.end(call.id, call.principal)));
-    for (const [client, deviceId] of deviceClients) if (deviceId === id) client.close(4001, "Device removed");
-    for (const client of mobileProbeWss.clients) client.close(4001, "Device removed");
   };
   const resolvePrincipalForClient = (clientId?: string): string => {
     if (!clientId) return devices.localNodeId;
@@ -777,23 +785,14 @@ export async function startKuloHubServer(
 
   const lastTopicActivities = new Map<string, string>();
   const inspectedTickets = new Map<WebSocket, string>();
-  const assistantStreamClients = new Set<{ res: http.ServerResponse; heartbeat: NodeJS.Timeout }>();
-  const broadcastAssistantSse = (event: string, data: unknown) => {
-    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of [...assistantStreamClients]) {
-      if (client.res.writableEnded || client.res.destroyed) {
-        clearInterval(client.heartbeat);
-        assistantStreamClients.delete(client);
-        continue;
-      }
-      try {
-        client.res.write(frame);
-      } catch {
-        clearInterval(client.heartbeat);
-        assistantStreamClients.delete(client);
-      }
-    }
-  };
+  const assistantStream = createAssistantStream();
+  const apnsRuntime = createApnsRuntime({
+    stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager,
+    subscribe: (listener) => hub.subscribe(listener), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(),
+    listTopics: () => hub.listTopics(), getSettings: () => hub.getSettingsView(),
+    isHandoverBarrierActive: () => hub.isHandoverBarrierActive, onPersist: () => clusterSync.markDirty("files"),
+  });
+  const apnsDeps = { runtime: apnsRuntime, requireMobileConnector, mobileTestRequests: new Map<string, number>() };
 
   const unsubscribeHub = hub.subscribe({
     onVoice: (snapshot) => broadcastToAllClients({ type: "hub.voice", snapshot }),
@@ -821,16 +820,16 @@ export async function startKuloHubServer(
     },
     onNotification: (event) => {
       broadcastToAllClients({ type: "hub.notification", event });
-      if (event.kind === "assistant_alert" || event.urgency === "high" || event.urgency === "critical") broadcastAssistantSse("assistant_alert", { event });
+      if (event.kind === "assistant_alert" || event.urgency === "high" || event.urgency === "critical") assistantStream.broadcast("assistant_alert", { event });
     },
     onTopics: (topics) => {
       const existing = new Set(topics.map((topic) => topic.id));
       for (const topicId of lastTopicActivities.keys()) if (!existing.has(topicId)) lastTopicActivities.delete(topicId);
       broadcastToAllClients({ type: "hub.topics", topics });
       const proactive = topics.filter((topic) => topic.origin === "proactive" && !topic.deletedAt);
-      if (proactive.length > 0) broadcastAssistantSse("proactive_topics", { topics: proactive });
+      if (proactive.length > 0) assistantStream.broadcast("proactive_topics", { topics: proactive });
     },
-    onAssistantItems: (assistantRevision, items) => { broadcastToAllClients({ type: "hub.assistant_items", assistantRevision, items }); broadcastAssistantSse("assistant_items", { assistantRevision, items }); },
+    onAssistantItems: (assistantRevision, items) => { broadcastToAllClients({ type: "hub.assistant_items", assistantRevision, items }); assistantStream.broadcast("assistant_items", { assistantRevision, items }); },
     onBatchWorkflows: (batches) => broadcastToAllClients({ type: "hub.batch_workflows", batches }),
     onProjects: (projects) => broadcastToAllClients({ type: "hub.projects", projects }),
     onTicketDelta: (delta, snapshot) => {
@@ -877,6 +876,12 @@ export async function startKuloHubServer(
     },
   });
 
+  const closeStreams = () => {
+    unsubscribeHub();
+    apnsRuntime.close();
+    assistantStream.close();
+  };
+
   clientWss.on("connection", (ws, req) => {
     const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const initialTopic = parsedUrl.searchParams.get("topic")?.trim() || "root";
@@ -884,12 +889,18 @@ export async function startKuloHubServer(
     const initialVersion = Number(parsedUrl.searchParams.get("selectionVersion"));
     let selection = { topicId: initialTopic, version: Number.isSafeInteger(initialVersion) && initialVersion >= 0 ? initialVersion : 0 };
     let initialized = false;
-    const principal = currentDevice(req, parsedUrl);
     const wsAuthority = requestAuthority(req, parsedUrl);
+    const principal = wsAuthority.principalId ?? devices.localNodeId;
     const isLocalDisplay = wsAuthority.isHubLocalDisplay;
     if (wsAuthority.canManageDevices) deviceManageClients.add(ws);
     const sourceDeviceKnown = !devices.isLocalPrincipal(principal) || isDirectLocalRequest(req);
     deviceClients.set(ws, principal);
+    if (wsAuthority.isMobilePrincipal) {
+      apnsRuntime.onSocketOpen(ws, principal, parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background");
+      const recordActivity = () => apnsRuntime.onSocketActivity(ws);
+      ws.on("ping", recordActivity).on("pong", recordActivity).on("message", recordActivity);
+      ws.once("close", () => apnsRuntime.onSocketClose(ws));
+    }
 
     const send = (msg: HubToClientMessage) => {
       if (ws.readyState === ws.OPEN) {
@@ -918,7 +929,7 @@ export async function startKuloHubServer(
         send({
           type: "hub.snapshot", ...snapshot, ...board, activeConversationId: view.conversationId, messages: view.messages, live: view.live, historyBefore: view.historyBefore,
           topicActivities: { ...snapshot.topicActivities, [view.topicId]: topicActivity(view.messages, view.live) },
-          selectionVersion: requested.version, supportsPing: true,
+          selectionVersion: requested.version, supportsPing: true, ...mobileFeatures,
           deliveryIdentity: { hubId: devices.hubId, principalId: deviceClients.get(ws)! },
           ...(clusterSummary ? { cluster: clusterSummary } : {}),
         });
@@ -947,8 +958,6 @@ export async function startKuloHubServer(
     const sendSnapshot = () => snapshotInFlight ??= readAndSendSnapshot().finally(() => { snapshotInFlight = undefined; });
 
     ws.on("message", async (raw) => {
-      // Older clients can subscribe on transport open, before their first snapshot is ready.
-      if (!initialized) await firstSnapshot;
       if (ws.readyState !== ws.OPEN || closing) return;
       let msg: ClientToHubMessage;
       try {
@@ -1006,6 +1015,14 @@ export async function startKuloHubServer(
       };
 
       try {
+        if (msg.type === "client.presence") {
+          apnsRuntime.onClientPresence(ws, msg.state, msg.activeTopicId, msg.seq);
+          sendAck();
+          return;
+        }
+        // Other commands from older clients can arrive before their initial snapshot.
+        if (!initialized) await firstSnapshot;
+        if (ws.readyState !== ws.OPEN || closing) return;
         if (!clientTopics.has(ws) && msg.type !== "state.sync" && msg.type !== "client.ping") {
           throw new ProjectError(503, "client_snapshot_unavailable", "中枢会话尚未就绪，请稍后重试。");
         }
@@ -1263,33 +1280,10 @@ export async function startKuloHubServer(
     requireMobileConnector, mobileMetadata, deviceView, setInterconnectionFromHttp,
     prepareJoinPeer, performRemoveDevice,
   };
-  const handleAssistantStreamRoute = async (ctx: HubHttpRouteContext): Promise<boolean> => {
-    if (ctx.pathname !== "/api/assistant/stream" || ctx.req.method !== "GET") return false;
-    const { req, res } = ctx;
-    res.setHeader("cache-control", "no-store");
-    const initial = await hub.getAssistantItemsSnapshot();
-    if (closing || res.writableEnded || res.destroyed) return true;
-    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-store, must-revalidate", connection: "keep-alive", "x-accel-buffering": "no" });
-    res.write(`event: assistant_items\ndata: ${JSON.stringify(initial)}\n\n`);
-    const heartbeat = setInterval(() => {
-      if (!res.writableEnded && !res.destroyed) {
-        try { res.write(": keepalive\n\n"); } catch { /* ignore */ }
-      }
-    }, 20_000);
-    heartbeat.unref();
-    const entry = { res, heartbeat };
-    assistantStreamClients.add(entry);
-    const cleanup = () => {
-      clearInterval(heartbeat);
-      assistantStreamClients.delete(entry);
-    };
-    req.on("close", cleanup);
-    res.on("close", cleanup);
-    return true;
-  };
   const apiRouteHandlers: ReadonlyArray<(ctx: HubHttpRouteContext) => Promise<boolean>> = [
     handleSystemPermissionsRoutes,
-    handleAssistantStreamRoute,
+    assistantStream.handleAssistantStreamRoute,
+    (ctx) => handleApnsRoutes(ctx, apnsDeps),
     handleMigrationRoutes,
     handleMcpAppRoutes,
     handleBatchWorkflowRoutes,
@@ -1351,7 +1345,7 @@ export async function startKuloHubServer(
 
       if (pathname === "/api/mobile/info" && req.method === "GET") {
         requireMobileConnector(req);
-        sendJson(res, 200, mobileMetadata(await mobileConnector.status()));
+        sendJson(res, 200, { ...mobileMetadata(await mobileConnector.status()), ...mobileFeatures });
         return;
       }
       if (pathname === "/api/mobile/pair" && req.method === "POST") {
@@ -1729,10 +1723,11 @@ export async function startKuloHubServer(
       }
     }
   }
-  await listenOn(host, requestedPort);
+  await listenOn(host, requestedPort).catch((error) => { closeStreams(); throw error; });
 
   const addr = httpServer.address();
   if (!addr || typeof addr === "string") {
+    closeStreams();
     throw new Error("Failed to resolve KuloHubServer listening port");
   }
   actualPort = addr.port;
@@ -1751,6 +1746,7 @@ export async function startKuloHubServer(
       });
       hub.mcpApps.setSandboxProxy(mcpAppSandboxProxy);
     } catch (error) {
+      closeStreams();
       httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       throw error;
@@ -1786,6 +1782,7 @@ export async function startKuloHubServer(
     },
     close: async () => {
       closing = true;
+      closeStreams();
       hub.mcpApps.setSandboxProxy(undefined);
       if (mcpAppSandboxProxy) { await mcpAppSandboxProxy.close().catch(() => {}); mcpAppSandboxProxy = undefined; }
       cancelMobileConnectorRestore();
@@ -1799,12 +1796,6 @@ export async function startKuloHubServer(
       mediaHttp.close();
       await listenerTransition;
       sshDevices.close();
-      unsubscribeHub();
-      for (const client of [...assistantStreamClients]) {
-        clearInterval(client.heartbeat);
-        try { client.res.end(); } catch { /* ignore */ }
-      }
-      assistantStreamClients.clear();
       for (const ws of clientWss.clients) {
         try {
           ws.close(1001, "Server closing");
