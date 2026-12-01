@@ -25,7 +25,7 @@ import {
   type WebSource,
   type WorkerInspectEntrySummary,
 } from "@kulo/protocol";
-import { chatReceiptData } from "./chat-submissions.js";
+import { chatReceiptData, chatRoutingData } from "./chat-submissions.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
 import { isContextSyncEntry } from "./recent-work-sync.js";
@@ -556,10 +556,12 @@ export function extractDisplayMessages(
             /* Ordinary user text retains its original display. */
           }
         }
+        const source = chatRoutingData(entry).source;
         items.push({
           id: entry.id as number,
           role: "user",
           text: displayText,
+          ...(source ? { sourceDeviceKind: source.kind } : {}),
           ...(data.replyTo ? { replyTo: cloneJson(data.replyTo) } : {}),
           ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
           ...(createdAt ? { createdAt } : {}),

@@ -18,6 +18,15 @@ const image: ChatAttachment = { id: "image", name: "会议草图.png", kind: "im
 const audio: ChatAttachment = { id: "audio", name: "访谈.wav", kind: "audio", mimeType: "audio/wav", size: 24000, url: "/api/uploads/audio", duration: 92 };
 
 describe("chat rich content", () => {
+  it("labels only user messages whose recorded source is an Apple Watch", () => {
+    const item = { id: 1, text: "查看今天的安排" };
+    expect(renderToStaticMarkup(<MessageContent item={{ ...item, role: "user", sourceDeviceKind: "watchos" }} />)).toContain("Apple Watch");
+    for (const sourceDeviceKind of [undefined, "ios", "computer", "android"] as const) {
+      expect(renderToStaticMarkup(<MessageContent item={{ ...item, role: "user", sourceDeviceKind }} />)).not.toContain("Apple Watch");
+    }
+    expect(renderToStaticMarkup(<MessageContent item={{ ...item, role: "assistant", sourceDeviceKind: "watchos" }} />)).not.toContain("Apple Watch");
+  });
+
   it("only renders the native invitation action for a connected assistant publication", () => {
     const part: MessagePart = { type: "device-invitation", partId: "invite-card", hubId: "original-id", hubName: "书房" };
     const item = { id: 1, text: "", parts: [part] };

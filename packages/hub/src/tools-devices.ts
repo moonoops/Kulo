@@ -4,7 +4,9 @@ import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import {
   SENSITIVE_TEXT_REDACTION,
   extractDeviceJoinMatches,
+  parseStandaloneDeviceInvitation,
   type ConnectionRecordView,
+  type DeviceChatInvitation,
   type DeviceInterconnectionView,
   type DeviceRoleTransition,
   type DeviceSshAddRequest,
@@ -18,10 +20,8 @@ import { DEVICES_INTERCONNECTION_GUIDE } from "./prompts.js";
 const JOIN_STAGING_TTL_MS = 10 * 60_000;
 const MAX_STAGED_JOINS = 128;
 
-interface StagedDeviceJoin {
+interface StagedDeviceJoin extends DeviceChatInvitation {
   ref: string;
-  hubUrl: string;
-  inviteToken: string;
   expiresAt: number;
 }
 
@@ -39,10 +39,11 @@ export class DeviceJoinStaging {
     return this.#entries.size > 0;
   }
 
-  stage(hubUrl: string, inviteToken: string, now = Date.now()): StagedDeviceJoin {
+  stage(hubUrl: string, inviteToken: string, now = Date.now(), identity: Pick<DeviceChatInvitation, "spkiSHA256" | "hubId"> = {}): StagedDeviceJoin {
     this.#expire(now);
     for (const existing of this.#entries.values()) {
-      if (existing.hubUrl === hubUrl && existing.inviteToken === inviteToken) {
+      if (existing.hubUrl === hubUrl && existing.inviteToken === inviteToken &&
+          existing.spkiSHA256 === identity.spkiSHA256 && existing.hubId === identity.hubId) {
         existing.expiresAt = now + JOIN_STAGING_TTL_MS;
         return existing;
       }
@@ -53,7 +54,10 @@ export class DeviceJoinStaging {
       this.#entries.delete(oldest);
     }
     const ref = `join_${randomBytes(8).toString("hex")}`;
-    const created: StagedDeviceJoin = { ref, hubUrl, inviteToken, expiresAt: now + JOIN_STAGING_TTL_MS };
+    const created: StagedDeviceJoin = { ref, hubUrl, inviteToken, expiresAt: now + JOIN_STAGING_TTL_MS,
+      ...(identity.spkiSHA256 !== undefined ? { spkiSHA256: identity.spkiSHA256 } : {}),
+      ...(identity.hubId !== undefined ? { hubId: identity.hubId } : {}),
+    };
     this.#entries.set(ref, created);
     return created;
   }
@@ -80,11 +84,13 @@ export class DeviceJoinStaging {
       sanitized = `${sanitized.slice(0, match.tokenStart)}${SENSITIVE_TEXT_REDACTION}${sanitized.slice(match.tokenEnd)}`;
     }
     const first = matches[0]!;
-    const ambiguous = matches.some((item) => item.hubUrl !== first.hubUrl || item.inviteToken !== first.inviteToken);
+    const ambiguous = matches.some((item) => item.hubUrl !== first.hubUrl || item.inviteToken !== first.inviteToken || item.spkiSHA256 !== first.spkiSHA256);
     if (ambiguous) {
       return { text: `${sanitized}\n[Multiple distinct device pairing commands detected; please paste a single invitation command]` };
     }
-    const staged = this.stage(first.hubUrl, first.inviteToken);
+    const staged = this.stage(first.hubUrl, first.inviteToken, Date.now(), {
+      spkiSHA256: first.spkiSHA256, hubId: parseStandaloneDeviceInvitation(text)?.hubId,
+    });
     return {
       text: `${sanitized}\n[Device join staged: join_ref=${staged.ref} hub=${staged.hubUrl}]`,
       joinRef: staged.ref,
@@ -95,8 +101,8 @@ export class DeviceJoinStaging {
 
 export interface HubDeviceController {
   view(clientId?: string): DeviceInterconnectionView;
-  setEnabled(enabled: boolean, force?: boolean): Promise<DeviceInterconnectionView>;
-  rename(deviceId: string, name: string): Promise<DeviceInterconnectionView>;
+  setEnabled(enabled: boolean, force?: boolean, clientId?: string): Promise<DeviceInterconnectionView>;
+  rename(deviceId: string, name: string, clientId?: string): Promise<DeviceInterconnectionView>;
   createInvitation(input: { hubUrl?: string; name?: string }): Promise<{ id: string; deviceId: string; hubUrl: string; expiresAt: number }>;
   inspectSshCredential?(connectionId: string): {
     connection?: ConnectionRecordView;
@@ -107,7 +113,7 @@ export interface HubDeviceController {
   addSsh(request: DeviceSshAddRequest): Promise<InterconnectedDevice | undefined>;
   removeDevice(deviceId: string, force?: boolean): Promise<void>;
   canSwitchRole(): boolean;
-  joinPeer?(input: { hubUrl: string; inviteToken: string }, force: boolean, id: string): Promise<PreparedDeviceRoleChange>;
+  joinPeer?(input: DeviceChatInvitation, force: boolean, id: string): Promise<PreparedDeviceRoleChange>;
   resumeJoin?(id: string, hubUrl: string, force: boolean): Promise<PreparedDeviceRoleChange | undefined>;
   canResumeJoin?(id: string, hubUrl: string): boolean;
   roleStatus?(id: string): DeviceRoleTransition | undefined;
@@ -124,7 +130,7 @@ export interface DeviceAssistantHost {
     clientOperation?: SettingsAssistantAction["clientOperation"];
     autoNavigateMachines?: boolean;
   }): Promise<SettingsAssistantAction>;
-  applyImmediateDeviceChange(commandId: string, run: (controller: HubDeviceController) => Promise<{
+  applyImmediateDeviceChange(commandId: string, run: (controller: HubDeviceController, clientId: string) => Promise<{
     title: string;
     changes: string[];
     result: unknown;
@@ -175,13 +181,13 @@ export function createDeviceToolsExtension(host: () => DeviceAssistantHost) {
             const action = await host().openDeviceDialog("add-device", api.callId);
             return jsonResult({ action, note: "已在页面打开添加设备弹窗。" });
           }
-          return jsonResult(await host().applyImmediateDeviceChange(api.callId, async (controller) => {
+          return jsonResult(await host().applyImmediateDeviceChange(api.callId, async (controller, clientId) => {
             if (args.action === "enable") {
               const current = await host().readDevices();
               if (!("unavailable" in current) && current.role === "joined" && current.enabled) {
                 return { title: "设备互联已开启", changes: [`主机「${current.hubName}」设备互联已开启`], result: current };
               }
-              const view = await controller.setEnabled(true);
+              const view = await controller.setEnabled(true, false, clientId);
               return { title: "开启设备互联", changes: ["设备互联：关闭 → 开启"], result: view };
             }
             if (args.action === "disable") {
@@ -190,7 +196,7 @@ export function createDeviceToolsExtension(host: () => DeviceAssistantHost) {
                 throw new Error(`关闭主机「${current.hubName}」的设备互联会立即断开当前设备连接且无法远程恢复；如需断开当前设备请使用 kulo_devices_leave，如需彻底关闭互联请在主机「${current.hubName}」上操作。`);
               }
               try {
-                const view = await controller.setEnabled(false, false);
+                const view = await controller.setEnabled(false, false, clientId);
                 return { title: "关闭设备互联", changes: ["设备互联：开启 → 关闭"], result: view };
               } catch (error) {
                 if (error && typeof error === "object" && "code" in error && error.code === "remote_tasks_running") {
@@ -211,7 +217,7 @@ export function createDeviceToolsExtension(host: () => DeviceAssistantHost) {
               const deviceId = args.device_id?.trim() || "local";
               const name = args.name?.trim();
               if (!name) throw new Error("请提供新的设备或主机名称。");
-              const view = await controller.rename(deviceId, name);
+              const view = await controller.rename(deviceId, name, clientId);
               const isHost = deviceId === "local" || deviceId === view.primaryNodeId;
               return { title: `重命名${isHost ? "主机" : "设备"}为 ${name}`, changes: [`名称 → ${name}`], result: view };
             }

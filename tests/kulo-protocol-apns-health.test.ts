@@ -17,7 +17,7 @@ import {
   AppleHealthClearEpochConflictSchema, AppleHealthClearResponseSchema, AppleHealthDailyMetricInputSchema,
   AppleHealthOwnerConfigUpdateSchema, AppleHealthOwnerStatusSchema, AppleHealthSourceSyncStateSchema,
   AppleHealthSyncBatchResponseSchema, AppleHealthSyncBatchSchema, MobileLiveActivityRegisterRequestSchema,
-  MobilePushRegisterRequestSchema, MobilePushRegisterResponseSchema, MobilePushStatusViewSchema,
+  MobilePushRegisterRequestSchema, MobilePushRegisterResponseSchema, MobilePushRegisterWireRequestSchema, MobilePushStatusViewSchema,
   notificationCollapseId, sha256Hex,
   type AssistantWorkspaceSnapshot, type ClientPresenceMessage, type ClientPresenceState,
   type ClientToHubMessage, type ConnectorSourceStatus, type HubToClientMessage,
@@ -91,6 +91,17 @@ describe("cross-platform notification identifiers", () => {
 });
 
 describe("APNs registration and payloads", () => {
+  it("normalizes the Watch token spelling and keeps inherited registration identity optional", () => {
+    const old = MobilePushRegisterRequestSchema.parse(readFixture("apns-register"));
+    expect(MobilePushRegisterWireRequestSchema.parse(old)).toEqual(old);
+    const token = old.apnsToken;
+    const watch = { environment: "sandbox", bundleId: "io.kulo.app.watchkitapp", platform: "watchos", companionDeviceId: "phone-id" };
+    expect(MobilePushRegisterWireRequestSchema.parse({ ...watch, token })).toEqual({ ...watch, apnsToken: token });
+    for (const fields of [{ platform: "android" }, { companionDeviceId: "two/segments" }, { token: "00" }, { apnsToken: token }]) {
+      expect(MobilePushRegisterWireRequestSchema.safeParse({ ...watch, token, ...fields }).success).toBe(false);
+    }
+  });
+
   it("validates hex tokens at each of the three registration entry points", () => {
     const device = MobilePushRegisterRequestSchema.parse(readFixture("apns-register"));
     const activity = { ticketId: "ticket-7", activityId: "activity-3", pushToken: device.apnsToken, environment: "sandbox" };
@@ -112,6 +123,8 @@ describe("APNs registration and payloads", () => {
 
   it("uses scoped topic and task destinations for alerts and silent sync", () => {
     const alert = ApnsAlertPayloadSchema.parse(readFixture("apns-alert-payload"));
+    expect(alert.aps.category).toBe("KULO_HUB_NOTIFICATION");
+    expect(ApnsAlertPayloadSchema.safeParse({ ...alert, aps: { ...alert.aps, category: "unknown" } }).success).toBe(false);
     expect(alert.kulo.destination.hubId).toBe(alert.kulo.hubId);
     expect(alert.kulo.collapseId).toBe(notificationCollapseId("hub", alert.kulo.notificationId));
     const topic = { kind: "topic", hubId: "hub-1", topicId: "topic-2" };

@@ -8,6 +8,7 @@ import {
   HTML_DIAGRAM_BROWSER_CSP, HTML_DIAGRAM_CSP,
   htmlArtifactBrowserDocument, htmlArtifactDocument, htmlDiagramBrowserDocument, isHtmlArtifact,
 } from "@kulo/protocol";
+import { resolveHttpRequestOrigin } from "./http/authority.js";
 import {
   MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES, MEDIA_UPLOAD_LIMITS,
   KuloUploadStore, UploadError, VISION_IMAGE_MIMES,
@@ -20,6 +21,7 @@ export interface MediaHttpOptions {
   thumbnailsDir?: string;
   thumbnailCache?: MediaThumbnailCache;
   authenticate: (req: IncomingMessage, url: URL) => string | undefined;
+  isMobileConnector?: (req: IncomingMessage) => boolean;
   isPrincipalActive?: (principalId: string) => boolean;
   canReadScope?: (principalId: string, scopeId: string) => boolean | Promise<boolean>;
   resolveScopeChecker?: (principalId: string) => Promise<(scopeId: string) => boolean>;
@@ -274,21 +276,17 @@ export function createMediaHttpHandler(options: MediaHttpOptions): MediaHttpHand
         bearerUrl.searchParams.delete("token");
         const principal = /^Bearer\s+\S+$/i.test(req.headers.authorization ?? "") ? options.authenticate(req, bearerUrl) : undefined;
         if (!principal || !active(principal)) { json(res, 401, { error: "Unauthorized" }); return true; }
-        if (req.headers.origin) {
-          let sameOrigin = false;
-          const protocol = Boolean((req.socket as { encrypted?: boolean }).encrypted) || req.headers["x-forwarded-proto"] === "https" ? "https:" : "http:";
-          try {
-            const origin = new URL(req.headers.origin);
-            sameOrigin = origin.host === req.headers.host && origin.protocol === protocol && origin.origin === req.headers.origin;
-          } catch { /* An invalid Origin is rejected. */ }
-          if (!sameOrigin) { json(res, 403, { error: "无效的资源会话来源" }); return true; }
+        const requestOrigin = resolveHttpRequestOrigin(req, options.isMobileConnector?.(req) === true);
+        const origin = req.headers.origin;
+        if (origin && (origin !== requestOrigin || URL.parse(origin)?.origin !== origin)) {
+          json(res, 403, { error: "无效的资源会话来源" }); return true;
         }
         for (const [id, session] of sessions) if (session.expiresAt <= now()) sessions.delete(id);
         if (sessions.size >= 256) sessions.delete(sessions.keys().next().value!);
         const id = crypto.randomBytes(24).toString("hex");
         const expiresAt = now() + ttl;
         sessions.set(id, { principalId: principal, expiresAt });
-        const encrypted = Boolean((req.socket as { encrypted?: boolean }).encrypted) || req.headers["x-forwarded-proto"] === "https";
+        const encrypted = requestOrigin.startsWith("https://");
         res.setHeader("set-cookie", `${COOKIE_NAME}=${id}; Path=/api/uploads/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(ttl / 1000)}${encrypted ? "; Secure" : ""}`);
         json(res, 200, { expiresAt, limits: MEDIA_UPLOAD_LIMITS });
         return true;

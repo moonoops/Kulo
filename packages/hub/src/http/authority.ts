@@ -1,10 +1,8 @@
 import type { IncomingMessage } from "node:http";
 import { timingSafeEqual } from "node:crypto";
+import { isIPv4 } from "node:net";
 
-/**
- * Forwarding headers that indicate a request traversed an HTTP reverse proxy.
- * Any presence forces both `isHubLocalDisplay` and `hasOwnerHubControl` to false.
- */
+/** Forwarding headers rule out direct HTTP. The verified TLS connector may forward the protocol for trusted peers. */
 export const UNTRUSTED_PROXY_HEADERS = [
   "forwarded",
   "x-forwarded-for",
@@ -36,15 +34,15 @@ export interface HubRequestAuthority {
   readonly isSameOrigin: boolean;
   /** Physical local Hub display/process loopback (Hub admin token on direct loopback). */
   readonly isHubLocalDisplay: boolean;
-  /** Active paired non-mobile Peer authenticated over a clean non-proxied, same-origin channel. */
+  /** Active paired non-mobile peer authenticated directly or through the verified TLS connector, same-origin. */
   readonly isTrustedPairedPeer: boolean;
-  /** Unified desktop/host owner Hub command authority (Hub loopback OR trusted non-mobile paired peer; mutations are Bearer-only). */
+  /** Direct Hub owner or trusted non-mobile paired peer. Mutations require Bearer authentication. */
   readonly hasOwnerHubControl: boolean;
   /** Authenticated principal is a paired mobile device. */
   readonly isMobilePrincipal: boolean;
   /** Request arrived directly over the verified loopback mobile TLS connector without extra proxy headers. */
   readonly isVerifiedMobileConnector: boolean;
-  /** Active paired mobile principal authenticated over the verified loopback TLS connector (same-origin, Bearer-only mutations). */
+  /** Active paired mobile principal authenticated by Bearer over the same-origin, verified loopback TLS connector. */
   readonly isTrustedMobilePeer: boolean;
   /** Device management and mobile-delegated Hub controls (owner Hub control OR verified mobile peer). */
   readonly canManageDevices: boolean;
@@ -52,10 +50,40 @@ export interface HubRequestAuthority {
   readonly isSshPrincipal: boolean;
   /** Warm-standby cluster topology management (excludes headless SSH and mobile principals). */
   readonly canManageStandby: boolean;
+  /** Public access configuration and relay management by the Hub owner or a paired computer. */
+  readonly canManagePublicAccess: boolean;
 }
 
-export function hasProxyForwardingHeaders(req: IncomingMessage): boolean {
-  return UNTRUSTED_PROXY_HEADERS.some((header) => req.headers[header] !== undefined);
+export function hasProxyForwardingHeaders(req: IncomingMessage, viaMobileConnector = false): boolean {
+  return UNTRUSTED_PROXY_HEADERS.some(
+    (header) => req.headers[header] !== undefined && !(viaMobileConnector && header === "x-forwarded-proto"),
+  );
+}
+
+function connectorHttpsOrigin(value: string | string[] | undefined): string | undefined {
+  if (typeof value !== "string" || value.length > 260) return;
+  const host = /^(\[[a-f\d:.]+\]|[\p{L}\p{M}\p{N}.-]+)(?::\d{1,5})?$/iu.exec(value)?.[1];
+  if (!host) return;
+  const url = URL.parse(`https://${value}`);
+  if (!url || url.port === "0") return;
+  if (!host.startsWith("[")) {
+    const name = url.hostname.replace(/\.$/u, "");
+    const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+    if (name.length > 253 || !name.split(".").every((label) => dnsLabel.test(label))) return;
+    // WHATWG URLs also interpret abbreviated and octal IPv4 spellings as addresses.
+    if (isIPv4(name) && host !== name) return;
+  }
+  return url.origin;
+}
+
+export function resolveHttpRequestOrigin(req: IncomingMessage, viaMobileConnector: boolean, fallbackHost = "localhost"): string {
+  if (viaMobileConnector) {
+    const externalOrigin = connectorHttpsOrigin(req.headers["x-kulo-external-host"]);
+    if (externalOrigin) return externalOrigin;
+  }
+  const secure = (req.socket as { encrypted?: boolean }).encrypted === true ||
+    (viaMobileConnector && req.headers["x-forwarded-proto"] === "https");
+  return `${secure ? "https" : "http"}://${req.headers.host ?? fallbackHost}`;
 }
 
 export function isLoopbackSocketAddress(address: string | undefined): boolean {
@@ -91,18 +119,20 @@ export function authenticateHttpPrincipal(
   parsedUrl: URL,
   hubAdminToken: string,
   devices: Pick<HubAuthorityDevices, "localNodeId" | "authenticateClient">,
+  options: { viaMobileConnector?: boolean } = {},
 ): { principalId: string | undefined; authSource: "bearer" | "query" | undefined } {
   const headerToken = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
-  const queryToken = parsedUrl.searchParams.get("token") ?? undefined;
+  const queryToken = options.viaMobileConnector ? undefined : parsedUrl.searchParams.get("token") ?? undefined;
   if (matchHubAdminToken(headerToken, hubAdminToken)) {
+    if (options.viaMobileConnector) return { principalId: undefined, authSource: undefined };
     return { principalId: devices.localNodeId, authSource: "bearer" };
   }
   if (matchHubAdminToken(queryToken, hubAdminToken)) {
     return { principalId: devices.localNodeId, authSource: "query" };
   }
-  const bearerPeer = devices.authenticateClient(headerToken);
+  const bearerPeer = headerToken && devices.authenticateClient(headerToken);
   if (bearerPeer) return { principalId: bearerPeer, authSource: "bearer" };
-  const queryPeer = devices.authenticateClient(queryToken);
+  const queryPeer = queryToken && devices.authenticateClient(queryToken);
   if (queryPeer) return { principalId: queryPeer, authSource: "query" };
   return { principalId: undefined, authSource: undefined };
 }
@@ -116,17 +146,17 @@ export function resolveHubRequestAuthority(input: {
   isMobileConnector?: boolean;
 }): HubRequestAuthority {
   const { req, parsedUrl, hubAdminToken, devices, requestOrigin, isMobileConnector } = input;
-  const { principalId, authSource } = authenticateHttpPrincipal(req, parsedUrl, hubAdminToken, devices);
-  const proxied = hasProxyForwardingHeaders(req);
-  const hasNonProtoProxyHeaders = UNTRUSTED_PROXY_HEADERS.some(
-    (header) => header !== "x-forwarded-proto" && req.headers[header] !== undefined,
-  );
+  const { principalId, authSource } = authenticateHttpPrincipal(req, parsedUrl, hubAdminToken, devices, {
+    viaMobileConnector: isMobileConnector,
+  });
+  const hasUntrustedProxyHeaders = hasProxyForwardingHeaders(req, isMobileConnector);
+  const isDirect = !isMobileConnector && !hasUntrustedProxyHeaders;
   const isVerifiedMobileConnector =
     isMobileConnector === true &&
-    !hasNonProtoProxyHeaders &&
+    !hasUntrustedProxyHeaders &&
     isLoopbackSocketAddress(req.socket.remoteAddress);
   const isSameOrigin = isSameOriginHttpRequest(req, requestOrigin);
-  const isDirectLoopback = !proxied && isSameOrigin && isLoopbackSocketAddress(req.socket.remoteAddress);
+  const isDirectLoopback = isDirect && isSameOrigin && isLoopbackSocketAddress(req.socket.remoteAddress);
   const isMutation = MUTATION_METHODS.has((req.method ?? "GET").toUpperCase());
   const credentialOkForControl = authSource === "bearer" || (!isMutation && authSource === "query");
   const isLocal = principalId !== undefined && devices.isLocalPrincipal(principalId);
@@ -135,14 +165,15 @@ export function resolveHubRequestAuthority(input: {
   const isMobilePrincipal = principalId !== undefined && !isLocal && devices.isMobilePrincipal(principalId);
   const isSshPrincipal = principalId !== undefined && !isLocal && devices.isSshPrincipal(principalId);
   const isHubLocalDisplay = isDirectLoopback && isLocal && credentialOkForControl;
-  const isTrustedHubOwner = !proxied && isSameOrigin && isLocal && credentialOkForControl;
+  const isTrustedHubOwner = isDirect && isSameOrigin && isLocal && credentialOkForControl;
   const isTrustedPairedPeer =
-    !proxied && isSameOrigin && isActivePaired && !isMobilePrincipal && credentialOkForControl;
+    (isDirect || isVerifiedMobileConnector) && isSameOrigin && isActivePaired && !isMobilePrincipal && credentialOkForControl;
   const hasOwnerHubControl = isTrustedHubOwner || isTrustedPairedPeer;
   const isTrustedMobilePeer =
     isVerifiedMobileConnector && isSameOrigin && isActivePaired && isMobilePrincipal && credentialOkForControl;
   const canManageDevices = hasOwnerHubControl || isTrustedMobilePeer;
   const canManageStandby = hasOwnerHubControl && !isSshPrincipal;
+  const canManagePublicAccess = hasOwnerHubControl && !isMobilePrincipal && !isSshPrincipal;
   return {
     principalId,
     authSource,
@@ -157,5 +188,6 @@ export function resolveHubRequestAuthority(input: {
     canManageDevices,
     isSshPrincipal,
     canManageStandby,
+    canManagePublicAccess,
   };
 }

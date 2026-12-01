@@ -38,19 +38,27 @@ describe("project navigation boundaries", () => {
     expect(projectDevices([], [project])[0]).toMatchObject({ id: "removed", name: "原工作站", online: false });
   });
 
+  it("keeps paired watches out of project hosts even with stale project or Env records", () => {
+    const watch = { id: "watch", name: "Apple Watch", status: "online", deviceKind: "watchos", rootDir: "" } as const;
+    const env: EnvNodeDescriptor = { id: watch.id, name: watch.name, kind: "reverse-ws", online: true, platform: "android", arch: "", rootDir: "", capabilities: [], connectedAt: 1, lastSeenAt: 2 };
+    const project = { deviceId: watch.id, deviceName: watch.name, availability: "ready" } as ProjectView;
+    expect(projectDevices([env], [project], [watch])).toEqual([]);
+    expect(projectDevices([{ ...env, platform: "watchos" }], [project])).toEqual([]);
+  });
+
   it("keeps saved device names while refreshing live connectivity and directories", () => {
     const envs: EnvNodeDescriptor[] = [{ id: "local", name: "Local (old-hostname)", kind: "local", online: false, platform: "darwin", arch: "arm64", rootDir: "/new/workspace", capabilities: ["fs"], connectedAt: 1, lastSeenAt: 2 }];
-    const known = [{ id: "local", name: "工作用 MacBook", online: true, rootDir: "/old/workspace" }];
+    const known = [{ id: "local", name: "工作用 MacBook", status: "online", rootDir: "/old/workspace" }] as const;
     expect(projectDevices(envs, [], known)).toEqual([{ id: "local", name: "工作用 MacBook", online: false, rootDir: "/new/workspace" }]);
     expect(projectDevices(envs, [ { deviceId: "local", deviceName: "旧项目设备名", availability: "ready" } as ProjectView ])[0]?.name).toBe("Local (old-hostname)");
   });
 
   it("orders the current device first ahead of the Hub, followed by online then offline devices", () => {
     const known = [
-      { id: "local", name: "Macmini.local", online: true, rootDir: "/hub" },
-      { id: "studio", name: "Office-Studio.local", online: false, rootDir: "/studio" },
-      { id: "macbook", name: "Dev-Laptop.local", online: true, rootDir: "/mbp" },
-    ];
+      { id: "local", name: "Macmini.local", status: "online", rootDir: "/hub" },
+      { id: "studio", name: "Office-Studio.local", status: "offline", rootDir: "/studio" },
+      { id: "macbook", name: "Dev-Laptop.local", status: "online", rootDir: "/mbp" },
+    ] as const;
     expect(projectDevices([], [], known, "macbook").map((device) => device.id)).toEqual(["macbook", "local", "studio"]);
     expect(projectDevices([], [], known).map((device) => device.id)).toEqual(["local", "macbook", "studio"]);
   });

@@ -10,22 +10,25 @@ import {
 } from "@kulo/env";
 import {
   BUILTIN_MEMORY_SYNC_CAPABILITY,
+  MOBILE_HUB_CAPABILITIES,
   formatDeviceChatInvitation,
+  formatDeviceInstallerInstructions,
+  isValidSpkiSha256,
   parseDeviceJoinInput,
   type ClusterLocalStatusView,
-  type ClusterNodeStatus,
   type DeviceChatInvitation,
   type DeviceInterconnectionView,
-  type DevicePeerConfig,
-  type MobileConnectionMetadata,
 } from "@kulo/protocol";
 import {
   clearConflictBackupNotice,
+  probeRemoteClusterNode,
   readConflictBackupNotice,
   type ClusterFenceMonitor,
   type ClusterPaths,
 } from "../cluster-lifecycle.js";
 import type { ClusterSyncService } from "../cluster-sync.js";
+import { clusterNodeUrls, fetchClusterNode } from "../cluster-sync-transport.js";
+import { buildDemotedPeerConfig, syncTlsIdentityToVault } from "../cluster-tls-identity.js";
 import type { DeviceSshAddRequest, DeviceSshJobCreateRequest } from "@kulo/protocol";
 import type { DeviceSshConnector } from "../device-ssh.js";
 import type { DeviceSshJobManager } from "../device-ssh-jobs.js";
@@ -35,11 +38,13 @@ import {
   startAsyncSshFromLegacyRoute,
   toDeviceSshHttpError,
 } from "./device-ssh-routes.js";
-import { DeviceConnectionError, type DeviceInterconnectionManager } from "../devices.js";
-import type { MobileConnector, MobileConnectorStatus } from "../mobile-connector.js";
+import { DeviceConnectionError, normalizedHubUrl, type DeviceInterconnectionManager } from "../devices.js";
+import type { MobileConnector } from "../mobile-connector.js";
+import type { PublicEndpointsService } from "../public-endpoints.js";
 import type { HubHttpRouteContext } from "./context.js";
 
 const CLUSTER_AUTH_HEADER = "x-kulo-cluster-auth";
+export const mobileFeatures = { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] };
 
 export interface DevicesClusterRoutesDeps {
   devices: DeviceInterconnectionManager;
@@ -56,11 +61,41 @@ export interface DevicesClusterRoutesDeps {
   ensurePrimaryClusterKeys: () => Promise<{ x25519PublicKey: string; ed25519PublicKey: string }>;
   persistPrimaryClusterMembership: (origin?: string) => void;
   requireMobileConnector: (req: http.IncomingMessage) => void;
-  mobileMetadata: (status: MobileConnectorStatus) => MobileConnectionMetadata;
+  publicEndpoints: Pick<PublicEndpointsService, "buildMobileMetadata" | "computeProbeProof" | "discoverableRelays" | "getNodeStatus" | "routeForOrigin">;
   deviceView: (req: http.IncomingMessage, url: URL) => DeviceInterconnectionView;
   setInterconnectionFromHttp: (res: http.ServerResponse, enabled: boolean, force?: boolean) => Promise<void>;
   prepareJoinPeer: (input: DeviceChatInvitation, force: boolean, id?: string, rootDir?: string) => Promise<PreparedDeviceRoleChange>;
   performRemoveDevice: (id: string, force: boolean) => Promise<void>;
+}
+
+/** These TLS entry points authenticate through the connector before a phone has a client token. */
+export async function handleMobileEntryRoutes(
+  ctx: Pick<HubHttpRouteContext, "req" | "res" | "pathname" | "readJsonBody" | "sendJson" | "requestOrigin">,
+  deps: Pick<DevicesClusterRoutesDeps, "devices" | "mobileConnector" | "requireMobileConnector" | "publicEndpoints">,
+): Promise<boolean> {
+  const { req, res, pathname, sendJson } = ctx;
+  const info = pathname === "/api/mobile/info" && req.method === "GET";
+  const pair = pathname === "/api/mobile/pair" && req.method === "POST";
+  if (!info && !pair) return false;
+  deps.requireMobileConnector(req);
+  if (info) {
+    const nonce = req.headers["x-kulo-probe-nonce"];
+    const proof = typeof nonce === "string" && deps.publicEndpoints.computeProbeProof(nonce, ctx.requestOrigin(req));
+    if (proof) res.setHeader("X-Kulo-Probe-Proof", proof);
+    const status = await deps.mobileConnector.status();
+    const { version, hubId, hubName, spkiSHA256 } = deps.publicEndpoints.buildMobileMetadata(status);
+    sendJson(res, 200, { version, hubId, hubName, spkiSHA256, candidates: status.candidates, ...mobileFeatures });
+  } else {
+    let body: unknown;
+    try { body = await ctx.readJsonBody(req, 32 * 1024); }
+    catch (error) {
+      if (error instanceof SyntaxError) throw new DeviceConnectionError("手机配对请求 JSON 无效。", 400, "mobile_invalid_request");
+      throw error;
+    }
+    const metadata = deps.publicEndpoints.buildMobileMetadata(await deps.mobileConnector.status());
+    sendJson(res, 200, deps.devices.pairMobile(body, metadata.spkiSHA256, metadata));
+  }
+  return true;
 }
 
 export async function handleDevicesAndClusterRoutes(
@@ -71,7 +106,7 @@ export async function handleDevicesAndClusterRoutes(
   const {
     devices, sshDevices, sshJobs, mobileConnector, roleTransitions, clusterSync, fenceMonitor, clusterPaths,
     getActualPort, isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
-    requireMobileConnector, mobileMetadata, deviceView, setInterconnectionFromHttp, prepareJoinPeer, performRemoveDevice,
+    requireMobileConnector, publicEndpoints, deviceView, setInterconnectionFromHttp, prepareJoinPeer, performRemoveDevice,
   } = deps;
   const actualPort = getActualPort();
 
@@ -94,6 +129,32 @@ export async function handleDevicesAndClusterRoutes(
       throw new DeviceConnectionError(message, 403, code);
     }
   };
+  const configuredInvitationOrigin = (hubUrl: string) => {
+    if (!hubUrl.startsWith("https://") || !devices.hasPublicOrRelayAccessConfigured()) return;
+    const target = new URL(hubUrl);
+    target.hostname = target.hostname.replace(/\.$/u, "");
+    // Populate configured origins even when the connector has not yet restored its listeners.
+    const view = devices.view(actualPort, `http://127.0.0.1:${actualPort}`);
+    for (const device of view.devices) publicEndpoints.getNodeStatus(device.id, view);
+    if (publicEndpoints.routeForOrigin(target.origin)) return target.origin;
+  };
+  const computerInvitationTarget = async (rawUrl: unknown, requirePinned = false) => {
+    const hubUrl = normalizedHubUrl(rawUrl);
+    const origin = configuredInvitationOrigin(hubUrl);
+    if (origin) {
+      const status = await mobileConnector.status();
+      if (!isValidSpkiSha256(status.spkiSHA256)) {
+        throw new DeviceConnectionError("未能获取主脑的 TLS 身份指纹。", 503, "connector_invalid_status");
+      }
+      const { candidates, hubName } = publicEndpoints.buildMobileMetadata(status);
+      if (candidates.some(c => c.origin === origin && (c.route === "public" || c.route === "relay") && c.tlsPinned !== false)) {
+        return { hubUrl: origin, spkiSHA256: status.spkiSHA256, hubName: hub.connectionManager.redact(hubName) };
+      }
+    } else if (!requirePinned) {
+      return { hubUrl };
+    }
+    throw new DeviceConnectionError("所选公网入口已不可用，请刷新地址后重试。", 409, "device_address_unavailable");
+  };
 
   if (pathname === "/api/mobile/connection" && req.method === "GET") {
     if (!devices.enabled) throw new DeviceConnectionError("请先开启设备互联。", 409);
@@ -101,13 +162,14 @@ export async function handleDevicesAndClusterRoutes(
     if (authority.isMobilePrincipal) {
       requireMobileConnector(req);
       const status = await mobileConnector.status();
-      const metadata = mobileMetadata(status);
-      sendJson(res, 200, { ...devices.mobileProfile(deviceId, metadata), tailscale: status.tailscale });
+      const metadata = publicEndpoints.buildMobileMetadata(status);
+      sendJson(res, 200, { ...devices.mobileProfile(deviceId, metadata, "hub-snapshot"), tailscale: status.tailscale });
       return true;
     }
     assertOwnerHubControl("请通过受信任的 Kulo 客户端查看手机连接配置。");
     const status = await mobileConnector.status();
-    sendJson(res, 200, { ...mobileMetadata(status), tailscale: status.tailscale });
+    sendJson(res, 200, { ...publicEndpoints.buildMobileMetadata(status), tailscale: status.tailscale,
+      ...(authority.canManagePublicAccess && { discoverableRelays: publicEndpoints.discoverableRelays() }) });
     return true;
   }
   if (pathname === "/api/mobile/connection/login" && req.method === "POST") {
@@ -117,11 +179,21 @@ export async function handleDevicesAndClusterRoutes(
     return true;
   }
   if (pathname === "/api/mobile/invitations" && req.method === "POST") {
-    assertDesktopOrHostOwner("请通过受信任的桌面端或主机添加手机。");
+    assertDeviceManageControl("请通过受信任的 Kulo 客户端添加移动设备。");
+    const body = await readJsonObject(req, 4 * 1024);
+    const { name, targetPlatform, deviceNameHint } = body;
+    let companionDeviceId = body.companionDeviceId;
+    if (targetPlatform === "watchos" && authority.isMobilePrincipal) {
+      if (!authority.isTrustedMobilePeer || !authority.principalId || devices.mobileIdentity(authority.principalId)?.platform !== "ios") {
+        throw new DeviceConnectionError("请通过已配对的 iPhone 添加 Apple Watch。", 403, "mobile_companion_required");
+      }
+      companionDeviceId = authority.principalId;
+    } else {
+      assertDesktopOrHostOwner("请通过受信任的桌面端或主机添加手机。");
+    }
     if (!devices.enabled) throw new DeviceConnectionError("请先开启设备互联。", 409);
-    const body = await readJsonObject(req);
-    const metadata = mobileMetadata(await mobileConnector.status());
-    sendJson(res, 201, devices.createMobileInvitation({ name: body.name, ...metadata }));
+    const metadata = publicEndpoints.buildMobileMetadata(await mobileConnector.status());
+    sendJson(res, 201, devices.createMobileInvitation({ name, targetPlatform, deviceNameHint, companionDeviceId, ...metadata }, "hub-snapshot"));
     return true;
   }
   if (pathname.startsWith("/api/mobile/invitations/") && req.method === "DELETE") {
@@ -133,10 +205,13 @@ export async function handleDevicesAndClusterRoutes(
   if (pathname === "/api/mobile/connection/lease" && req.method === "POST") {
     requireMobileConnector(req);
     const id = currentDevice(req, parsedUrl);
-    devices.mobileProfile(id, mobileMetadata(await mobileConnector.status()));
+    if (devices.mobileIdentity(id)?.platform === "watchos") throw new DeviceConnectionError("Apple Watch 不支持执行设备连接。", 403, "mobile_env_unsupported");
+    const { mode = "replace" } = await readJsonObject(req, 4 * 1024);
+    if (mode !== "staged" && mode !== "replace") throw new DeviceConnectionError("手机连接租约模式无效。", 400, "invalid_request");
+    devices.mobileProfile(id, publicEndpoints.buildMobileMetadata(await mobileConnector.status()), "hub-snapshot");
     if (res.destroyed || req.aborted) return true;
     const lease = randomBytes(32).toString("base64url");
-    hub.envManager.setDeviceConnectionLease(id, lease);
+    hub.envManager.setDeviceConnectionLease(id, lease, { mode });
     sendJson(res, 200, { lease });
     return true;
   }
@@ -169,8 +244,9 @@ export async function handleDevicesAndClusterRoutes(
     const hubUrl = localView.hubUrls[0];
     if (!hubUrl) throw new DeviceConnectionError("未找到其他设备可访问的本机网络地址。", 409, "device_address_unavailable");
     if (!devices.enabled) await setInterconnectionFromHttp(res, true);
-    const { invitation, inviteToken } = devices.createInvitation({ hubUrl });
-    const instruction = formatDeviceChatInvitation({ hubUrl, inviteToken, hubId: devices.hubId, hubName: hub.connectionManager.redact(localView.hubName) });
+    const target = await computerInvitationTarget(hubUrl);
+    const { invitation, inviteToken } = devices.createInvitation({ hubUrl: target.hubUrl });
+    const instruction = formatDeviceChatInvitation({ ...target, inviteToken, hubId: devices.hubId, hubName: hub.connectionManager.redact(localView.hubName) });
     sendJson(res, 201, { instruction, expiresAt: invitation.expiresAt });
     return true;
   }
@@ -203,9 +279,18 @@ export async function handleDevicesAndClusterRoutes(
   }
   if (pathname === "/api/devices/invitations" && req.method === "POST") {
     assertDeviceManageControl("请通过受信任的 Kulo 客户端添加设备。");
-    const body = await readJsonBody(req) as { name?: unknown; hubUrl?: unknown };
-    if (!body || typeof body !== "object") throw new DeviceConnectionError("添加设备请求无效。");
-    sendJson(res, 201, devices.createInvitation({ name: body.name, hubUrl: body.hubUrl }).invitation);
+    const body = await readJsonBody(req) as { name?: unknown; hubUrl?: unknown; requirePinned?: unknown };
+    if (!body || typeof body !== "object" || (body.requirePinned !== undefined && typeof body.requirePinned !== "boolean")) {
+      throw new DeviceConnectionError("添加设备请求无效。");
+    }
+    if (!devices.enabled) throw new DeviceConnectionError("请先开启设备互联。", 409);
+    const target = await computerInvitationTarget(body.hubUrl, body.requirePinned === true);
+    const { invitation, inviteToken } = devices.createInvitation({ name: body.name, hubUrl: target.hubUrl });
+    if (target.spkiSHA256) {
+      const input = { ...target, inviteToken, hubId: devices.hubId };
+      Object.assign(invitation, formatDeviceInstallerInstructions(input), { joinInstruction: formatDeviceChatInvitation(input) });
+    }
+    sendJson(res, 201, invitation);
     return true;
   }
   if (pathname.startsWith("/api/devices/invitations/") && req.method === "DELETE") {
@@ -331,8 +416,8 @@ export async function handleDevicesAndClusterRoutes(
     }
     const topology = devices.buildClusterTopology(actualPort, requestOrigin(req));
     const targetHub = topology.hubs.find((h) => h.nodeId === targetNodeId);
-    const targetUrls = targetHub?.urls ?? [];
-    if (targetUrls.length === 0) throw new DeviceConnectionError("未找到目标备用主机的可访问地址。", 409, "standby_address_unavailable");
+    const targetUrls = targetHub ? clusterNodeUrls(targetHub) : [];
+    if (!targetHub || targetUrls.length === 0) throw new DeviceConnectionError("未找到目标备用主机的可访问地址。", 409, "standby_address_unavailable");
     const activeWork = await hub.inspectActiveWorkForHandover();
     if (activeWork.busy && !force) {
       sendJson(res, 409, { error: "当前有正在进行的对话或任务，是否停止并切换主机？", code: "handover_busy", ...activeWork });
@@ -340,10 +425,15 @@ export async function handleDevicesAndClusterRoutes(
     }
     if (activeWork.busy && force) await hub.abortActiveWorkForHandover(10_000);
     await ensurePrimaryClusterKeys();
+    if (hub.isHandoverBarrierActive) throw new DeviceConnectionError("主机正在切换，请稍候。", 409, "cluster_handover_in_progress");
+    const selfRec = devices.getSelfDeviceRecord();
+    if (!selfRec?.syncToken) throw new DeviceConnectionError("本机缺少集群同步凭证，无法切回。", 500, "handover_self_credentials_missing");
+    syncTlsIdentityToVault(clusterPaths.hubStateDir, clusterPaths.dataDir, devices.hubId);
     const targetEpoch = devices.clusterEpoch + 1;
     const primaryUrl = devices.localHubUrls(actualPort, requestOrigin(req))[0] ?? `http://127.0.0.1:${actualPort}`;
-    fenceMonitor.stop();
-    hub.beginHandoverBarrier(30_000);
+    fenceMonitor.pause();
+    hub.beginHandoverBarrier(null);
+    let confirmed = false;
     try {
       const finalManifest = await clusterSync.flushNow();
       const acceptBody = JSON.stringify({ hubId: devices.hubId, targetEpoch, finalGeneration: finalManifest.generation, primaryUrl });
@@ -352,60 +442,47 @@ export async function handleDevicesAndClusterRoutes(
         targetUrls,
         async (origin, signal) => {
           const { header } = createClusterAuthHeader({ secret: targetRecord.syncToken!, nodeId: devices.localNodeId, method: "POST", pathWithQuery: acceptPath, body: acceptBody });
-          const r = await fetch(`${origin}${acceptPath}`, { method: "POST", headers: { "content-type": "application/json", [CLUSTER_AUTH_HEADER]: header }, body: acceptBody, signal });
+          const r = await fetchClusterNode(`${origin}${acceptPath}`, {
+            method: "POST", headers: { "content-type": "application/json", [CLUSTER_AUTH_HEADER]: header }, body: acceptBody, signal,
+          }, targetHub.spkiSHA256, targetHub.nodeId);
           if (!r.ok) throw new Error((await r.text().catch(() => "")) || `HTTP ${r.status}`);
           return origin;
         },
         { timeoutMs: 25_000, staggerMs: 150 },
-      );
-      if (!accepted) throw new DeviceConnectionError("目标备用主机未能完成切回前同步，原主机已恢复服务。", 502, "handover_accept_failed");
-      const newPrimaryUrl = accepted.url;
-      const selfRec = devices.getSelfDeviceRecord();
-      if (!selfRec?.syncToken) throw new DeviceConnectionError("本机缺少集群同步凭证，无法切回。", 500, "handover_self_credentials_missing");
+      ).catch(() => { throw new DeviceConnectionError("目标备用主机未能完成切回前同步，原主机已恢复服务。", 502, "handover_accept_failed"); });
+      let newPrimaryUrl = accepted.url;
+      let activeEpoch = targetEpoch;
       const deadline = Date.now() + 15_000;
-      let confirmed = false;
       while (Date.now() < deadline) {
         try {
-          const statusPath = "/_kulo/cluster/status";
-          const { header } = createClusterAuthHeader({ secret: selfRec.clientToken, nodeId: devices.localNodeId, method: "GET", pathWithQuery: statusPath });
-          const check = await fetch(`${newPrimaryUrl}${statusPath}`, { method: "GET", headers: { [CLUSTER_AUTH_HEADER]: header }, signal: AbortSignal.timeout(2_500) });
-          if (check.ok) {
-            const st = (await check.json()) as Partial<ClusterNodeStatus>;
-            if (st.hubId === devices.hubId && st.role === "primary" && st.active && (st.epoch ?? 0) >= targetEpoch) { confirmed = true; break; }
-          }
-        } catch { /* retry until new primary listener comes up */ }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+          const active = await probeUrlsHappyEyeballs([accepted.url, ...targetUrls], async (origin, signal) => {
+            const status = await probeRemoteClusterNode(origin, devices.localNodeId, selfRec.clientToken, signal, targetHub);
+            if (status?.hubId !== devices.hubId || status.role !== "primary" || !status.active || status.epoch < targetEpoch) {
+              throw new Error("目标主机尚未激活。");
+            }
+            return status.epoch;
+          }, { timeoutMs: 2_500 });
+          newPrimaryUrl = active.url;
+          activeEpoch = active.value;
+          confirmed = true;
+          break;
+        } catch { await new Promise((resolve) => setTimeout(resolve, 250)); }
       }
       if (!confirmed) throw new DeviceConnectionError("目标主机启动确认超时，原主机已恢复服务。", 504, "handover_activation_timeout");
-      hub.envManager.broadcastClusterHandover({
-        hubId: devices.hubId, epoch: targetEpoch, newPrimaryNodeId: targetNodeId,
-        newPrimaryUrls: [newPrimaryUrl, ...targetUrls.filter((u) => u !== newPrimaryUrl)],
-      });
       const nextHubs = topology.hubs.map((h) => ({
         ...h, role: (h.nodeId === targetNodeId ? "primary" : "standby") as "primary" | "standby",
         priority: h.nodeId === targetNodeId ? 0 : Math.max(1, h.priority),
       }));
-      const nextTopology = { ...topology, epoch: targetEpoch, primaryNodeId: targetNodeId, updatedAt: Date.now(), hubs: nextHubs };
-      const peerConfig: DevicePeerConfig = {
-        version: 1, deviceId: devices.localNodeId, name: selfRec.name, hubUrl: newPrimaryUrl,
-        envToken: selfRec.envToken, clientToken: selfRec.clientToken,
+      const nextTopology = { ...topology, epoch: activeEpoch, primaryNodeId: targetNodeId, updatedAt: Date.now(), hubs: nextHubs };
+      const selfTokens = { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken };
+      const peerConfig = buildDemotedPeerConfig({
+        deviceId: devices.localNodeId, name: selfRec.name, hubUrl: newPrimaryUrl, selfTokens,
         rootDir: selfRec.rootDir || deps.peerRootDir || hub.config.localEnvRoot || hub.config.stateDir,
-        cluster: nextTopology,
-        ...(selfRec.standbyPublicKey ? {
-          standby: {
-            enabled: true, syncToken: selfRec.syncToken, publicKey: selfRec.standbyPublicKey,
-            ...(selfRec.identityPublicKey ? { identityPublicKey: selfRec.identityPublicKey } : {}),
-          },
-        } : {}),
-      };
-      saveClusterMembership(clusterPaths.clusterMembershipPath, {
-        version: 1, hubId: devices.hubId, nodeId: devices.localNodeId, myRole: "standby", epoch: targetEpoch,
-        primaryNodeId: targetNodeId, preferredPrimaryNodeId: devices.preferredPrimaryNodeId,
-        selfTokens: { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken },
-        hubs: nextHubs, updatedAt: Date.now(),
+        cluster: nextTopology, publicAccess: devices.getNodePublicAccess(devices.localNodeId),
+        standbyPublicKey: selfRec.standbyPublicKey, identityPublicKey: selfRec.identityPublicKey,
       });
-      await clusterSync.close();
       const change = roleTransitions.demoteToPeer(peerConfig);
+      fenceMonitor.stop();
       let demoteScheduled = false;
       const startDemote = () => {
         if (demoteScheduled) return;
@@ -418,11 +495,24 @@ export async function handleDevicesAndClusterRoutes(
       res.setHeader("Connection", "close");
       res.once("finish", startDemote);
       res.once("close", startDemote);
-      if (res.destroyed) startDemote();
-      else sendJson(res, 202, { ok: true, targetNodeId, newPrimaryUrl, epoch: targetEpoch, receipt: change.receipt });
+      try {
+        saveClusterMembership(clusterPaths.clusterMembershipPath, {
+          version: 1, hubId: devices.hubId, nodeId: devices.localNodeId, myRole: "standby", epoch: activeEpoch,
+          primaryNodeId: targetNodeId, preferredPrimaryNodeId: devices.preferredPrimaryNodeId,
+          selfTokens, hubs: nextHubs, updatedAt: Date.now(),
+        });
+        hub.envManager.broadcastClusterHandover({
+          hubId: devices.hubId, epoch: activeEpoch, newPrimaryNodeId: targetNodeId,
+          newPrimaryUrls: [newPrimaryUrl, ...targetUrls.filter((u) => u !== newPrimaryUrl)],
+        });
+        await clusterSync.close();
+        sendJson(res, 202, { ok: true, targetNodeId, newPrimaryUrl, epoch: activeEpoch, receipt: change.receipt });
+      } finally {
+        if (res.destroyed) startDemote();
+      }
       return true;
     } catch (error) {
-      hub.releaseHandoverBarrier();
+      if (!confirmed) hub.releaseHandoverBarrier();
       if (isClusterActive()) fenceMonitor.start();
       throw error;
     }

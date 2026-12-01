@@ -3,8 +3,8 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto";
 import {
-  ApnsPushConfigUpdateRequestSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterRequestSchema,
-  type ApnsContentPreviewMode, type ApnsEnvironment, type ApnsKeyScope, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView,
+  apnsBundleForPlatform, ApnsPushConfigUpdateRequestSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterRequestSchema,
+  type ApnsContentPreviewMode, type ApnsEnvironment, type ApnsKeyScope, type ApnsPlatform, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView,
   type MobileLiveActivityRegisterRequest, type MobilePushRegisterRequest, type MobilePushRegisterResponse, type MobilePushStatusView,
 } from "@kulo/protocol";
 import type { LocalConnectionVault } from "./connection-vault.js";
@@ -17,7 +17,11 @@ const defaultBundle = "io.kulo.app";
 type Vault = Pick<LocalConnectionVault, "get" | "set" | "delete" | "ready">;
 export interface ApnsStoreOptions {
   stateDir: string;
-  devices: { isMobilePrincipal(deviceId: string): boolean; chatMessageSource?(deviceId: string): { name: string } | undefined };
+  devices: {
+    isMobilePrincipal(deviceId: string): boolean;
+    mobileIdentity?(deviceId: string): { platform: ApnsPlatform | "android"; companionDeviceId?: string } | undefined;
+    chatMessageSource?(deviceId: string): { name: string } | undefined;
+  };
   connectionManager: { readonly localVault?: Vault; rememberSecrets(values: readonly string[]): void };
   onPersist?: () => void;
   onCredentialsChanged?: (generation: number) => void;
@@ -253,9 +257,9 @@ export class ApnsStore {
       const bindings = new Map<string, StoredApnsDevice>();
       for (const [id, value] of Object.entries(doc.devices)) {
         if (!this.#options.devices.isMobilePrincipal(id)) { removed = true; continue; }
-        const device = storedDevice(id, value);
+        const device = this.#withPairingIdentity(storedDevice(id, value));
         if (device.tokenGeneration > diskGeneration || Object.values(device.liveActivities).some(a => a.tokenGeneration > diskGeneration)) throw invalidDisk();
-        const key = JSON.stringify([device.environment, device.bundleId, device.apnsToken]);
+        const key = JSON.stringify([device.platform === "watchos", device.environment, device.bundleId, device.apnsToken]);
         const previous = bindings.get(key);
         if (previous) {
           removed = true;
@@ -546,12 +550,33 @@ export class ApnsStore {
     if (!this.#options.devices.isMobilePrincipal(id)) throw new ApnsStoreError(403, "device_revoked", "The paired mobile device is unavailable.");
   }
 
-  getDevice(id: string): StoredApnsDevice | undefined { return this.#devices[id]; }
-  listDevices(): StoredApnsDevice[] { return Object.values(this.#devices); }
+  #pairingIdentity(id: string): Pick<StoredApnsDevice, "platform" | "companionDeviceId"> {
+    const identity = this.#options.devices.mobileIdentity?.(id);
+    if (!identity || identity.platform === "android") return {};
+    return identity.platform === "watchos" && identity.companionDeviceId
+      ? { platform: identity.platform, companionDeviceId: identity.companionDeviceId } : { platform: identity.platform };
+  }
+
+  #withPairingIdentity(device: StoredApnsDevice): StoredApnsDevice {
+    // Pairing can change while APNs remains registered, for example when the iPhone is removed.
+    const identity = this.#pairingIdentity(device.deviceId);
+    if (identity.platform === device.platform && identity.companionDeviceId === device.companionDeviceId) return device;
+    const { platform, companionDeviceId, ...registration } = device;
+    return { ...registration, ...identity };
+  }
+
+  getDevice(id: string): StoredApnsDevice | undefined {
+    const device = this.#devices[id];
+    return device && this.#withPairingIdentity(device);
+  }
+  listDevices(): StoredApnsDevice[] { return Object.values(this.#devices).map(device => this.#withPairingIdentity(device)); }
+  matchesBundle(device: StoredApnsDevice): boolean {
+    return device.bundleId === apnsBundleForPlatform(this.#config.bundleId, device.platform ?? "ios");
+  }
   getStatus(id: string): MobilePushStatusView {
     const d = this.getDevice(id);
     const { configured, ready, sandboxReady, productionReady } = this.#availability();
-    const bundleIdMatches = d && d.bundleId === this.#config.bundleId;
+    const bundleIdMatches = d && this.matchesBundle(d);
     const { lastSuccessAt, lastErrorAt, lastErrorCode } = this.getDeviceState(id);
     return { apnsConfigured: configured, apnsReady: !!(d && ready && bundleIdMatches && (d.environment === "production" ? productionReady : sandboxReady)),
       sandboxReady, productionReady, deviceRegistered: !!d, environment: d?.environment, bundleIdMatches,
@@ -566,6 +591,13 @@ export class ApnsStore {
     if (!parsed.success || !bundleIdIsValid(request.bundleId)) throw new ApnsStoreError(400, "invalid_push_registration", "The device registration is invalid.");
     const old = this.getDevice(id);
     const { tokenGeneration: clientGeneration, ...input } = parsed.data;
+    const identity = this.#pairingIdentity(id);
+    const otherBundle = apnsBundleForPlatform(this.#config.bundleId, identity.platform === "watchos" ? "ios" : "watchos");
+    if ((input.platform !== undefined && input.platform !== identity.platform) ||
+        (input.companionDeviceId !== undefined && input.companionDeviceId !== identity.companionDeviceId) ||
+        input.bundleId === otherBundle) {
+      throw new ApnsStoreError(403, "apns_device_identity_mismatch", "The push registration does not match the paired device.");
+    }
     if (clientGeneration !== undefined && old?.clientGeneration !== undefined && clientGeneration < old.clientGeneration)
       throw new ApnsStoreError(409, "stale_token_generation", "A newer device registration exists.");
     const sameApp = old && old.environment === input.environment && old.bundleId === input.bundleId;
@@ -574,7 +606,7 @@ export class ApnsStore {
     const rotated = !previous || previous.apnsToken !== input.apnsToken || previous.pushToStartToken !== newStart ||
       (clientGeneration !== undefined && clientGeneration !== previous.clientGeneration);
     const generation = rotated ? this.#tokenGeneration + 1 : old!.tokenGeneration;
-    const device: StoredApnsDevice = { ...previous, ...input, deviceId: id, pushToStartToken: newStart,
+    const device: StoredApnsDevice = { ...previous, ...input, ...identity, deviceId: id, pushToStartToken: newStart,
       locale: input.locale ?? previous?.locale ?? "zh", tokenGeneration: generation,
       clientGeneration: clientGeneration ?? previous?.clientGeneration, updatedAt: Math.max(this.#now(), old?.updatedAt ?? 0),
       liveActivities: previous?.liveActivities ?? dict() };
@@ -588,9 +620,10 @@ export class ApnsStore {
 
   #saveDeviceRegistration(device: StoredApnsDevice): void {
     const id = device.deviceId;
-    const duplicates = this.listDevices().filter(d => d.deviceId !== id && d.apnsToken === device.apnsToken &&
+    const duplicates = this.listDevices().filter(d => d.deviceId !== id && (d.platform === "watchos") === (device.platform === "watchos") &&
+      d.apnsToken === device.apnsToken &&
       d.environment === device.environment && d.bundleId === device.bundleId);
-    if (!duplicates.length && equal(device, this.getDevice(id))) return;
+    if (!duplicates.length && equal(device, this.#devices[id])) return;
     const next = dict(this.#devices);
     for (const duplicate of duplicates) delete next[duplicate.deviceId];
     next[id] = device;

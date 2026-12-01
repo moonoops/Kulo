@@ -15,6 +15,11 @@ export const APNS_MAX_PAYLOAD_BYTES = 4096;
 
 export const ApnsEnvironmentSchema = z.enum(["sandbox", "production"]);
 export type ApnsEnvironment = z.infer<typeof ApnsEnvironmentSchema>;
+export const ApnsPlatformSchema = z.enum(["ios", "watchos"]);
+export type ApnsPlatform = z.infer<typeof ApnsPlatformSchema>;
+export function apnsBundleForPlatform(baseBundleId: string, platform: ApnsPlatform): string {
+  return platform === "watchos" ? `${baseBundleId}.watchkitapp` : baseBundleId;
+}
 export const ApnsKeyScopeSchema = z.enum(["sandbox", "production", "both"]);
 export type ApnsKeyScope = z.infer<typeof ApnsKeyScopeSchema>;
 export const ApnsContentPreviewModeSchema = z.enum(["none", "title", "full"]);
@@ -24,6 +29,7 @@ export const ApnsPushCategorySchema = z.enum([
   "ticket_attention", "ticket_failed", "proactive_topic",
 ]);
 export type ApnsPushCategory = z.infer<typeof ApnsPushCategorySchema>;
+export const ApnsNotificationCategorySchema = z.enum(["KULO_HUB_NOTIFICATION", "KULO_TICKET_ATTENTION", "KULO_PROACTIVE_PUSH"]);
 export const ApnsCollapseKindSchema = z.enum(["hub", "blocked"]);
 export type ApnsCollapseKind = z.infer<typeof ApnsCollapseKindSchema>;
 
@@ -138,6 +144,8 @@ export const MobilePushRegisterRequestSchema = z.strictObject({
   apnsToken: hexToken.min(64).max(256),
   environment: ApnsEnvironmentSchema,
   bundleId: nonempty,
+  platform: ApnsPlatformSchema.optional(),
+  companionDeviceId: routeId.optional(),
   tokenGeneration: nonnegativeInteger.optional(),
   supportsLiveActivities: z.boolean().optional(),
   pushToStartToken: hexToken.nullable().optional(),
@@ -148,6 +156,13 @@ export const MobilePushRegisterRequestSchema = z.strictObject({
   deviceModel: z.string().optional(),
 });
 export type MobilePushRegisterRequest = z.infer<typeof MobilePushRegisterRequestSchema>;
+
+// Normalize the Watch registration's token field to the existing iOS storage format.
+export const MobilePushRegisterWireRequestSchema = z.union([
+  MobilePushRegisterRequestSchema,
+  MobilePushRegisterRequestSchema.omit({ apnsToken: true }).extend({ token: MobilePushRegisterRequestSchema.shape.apnsToken })
+    .transform(({ token, ...registration }) => ({ ...registration, apnsToken: token })),
+]);
 
 export const MobilePushRegisterResponseSchema = z.strictObject({
   registered: z.literal(true),
@@ -278,6 +293,7 @@ const destinationHubError = { path: ["destination", "hubId"], error: "Destinatio
 export const ApnsAlertPayloadSchema = z.strictObject({
   aps: z.strictObject({
     alert: alertText.extend({ subtitle: z.string().optional() }),
+    category: ApnsNotificationCategorySchema.optional(),
     sound: z.string().optional(),
     badge: nonnegativeInteger.optional(),
     "thread-id": z.string().optional(),
@@ -303,6 +319,7 @@ export const ApnsSilentBackgroundPayloadSchema = z.strictObject({
     hubId: routeId,
     kind: z.literal("sync_hint"),
     badge: nonnegativeInteger.optional(),
+    clearedTopicId: routeId.optional(),
     destination: ApnsPushDestinationSchema.optional(),
     createdAt: nonnegativeInteger,
   }).refine(hubMatchesDestination, destinationHubError),

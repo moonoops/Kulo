@@ -4694,9 +4694,10 @@ export class KuloHub implements OrchestratorController {
     }
   }
 
-  beginHandoverBarrier(maxDurationMs = 15_000): void {
+  beginHandoverBarrier(maxDurationMs: number | null = 15_000): void {
+    this.releaseHandoverBarrier();
     this.#handoverBarrierActive = true;
-    if (this.#handoverBarrierTimer) clearTimeout(this.#handoverBarrierTimer);
+    if (maxDurationMs === null) return;
     this.#handoverBarrierTimer = setTimeout(() => {
       this.#handoverBarrierActive = false;
       this.#handoverBarrierTimer = null;

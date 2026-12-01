@@ -9,26 +9,27 @@ import {
   CLUSTER_AUTH_HEADER,
   ClusterNonceGuard,
   DeviceRoleTransitions,
+  PublicIngressManager,
   localListenerOrigin,
   parseClusterAuthHeader,
-  renderPeerInstaller,
   saveClusterMembership,
   type ClusterNodeKeyMaterial,
   type LocalInstanceOwner,
 } from "@kulo/env";
 import {
   KULO_VERSION,
-  MOBILE_HUB_CAPABILITIES,
   type ClusterClientSummary,
   type ClusterNodeStatus,
   type DeviceChatInvitation,
   type DevicePeerConfig,
+  type ClientPresenceState,
   type ClientToHubMessage,
   type HubToClientMessage,
   type NativeAppPermissionKind,
 } from "@kulo/protocol";
 import type { ConnectionVaultKeyStore } from "./connection-vault.js";
 import { ClusterSyncHttpError, ClusterSyncService, ensureLocalClusterKeys } from "./cluster-sync.js";
+import { buildDemotedPeerConfig, syncTlsIdentityToVault } from "./cluster-tls-identity.js";
 import {
   ClusterFenceMonitor,
   archiveDivergedHubForConflict,
@@ -52,16 +53,22 @@ import { CapabilityError } from "./capabilities.js";
 import { AgentConfigurationError } from "./agent-configuration.js";
 import type { KuloHub } from "./hub.js";
 import { topicActivity } from "./topic-activity.js";
+import { assertClientCommandAvailable, clientCommandAck, clientCommandError, clientCommandReference, dispatchClientCommand, isSharedClientCommand, type ClientCommandReceipt } from "./http/client-commands.js";
 import { SettingsUpdateError } from "./settings.js";
 import { createMediaHttpHandler } from "./media-http.js";
 import { snapshotChatUploadScope } from "./chat-attachment-deliveries.js";
 import { createApnsRuntime } from "./apns-runtime.js";
 import { handleApnsRoutes } from "./http/apns-routes.js";
 import { createAssistantStream } from "./http/assistant-stream.js";
+import { createClientBroadcast } from "./http/client-broadcast.js";
+import { ClientEventStream } from "./http/client-event-stream.js";
+import { createClientSnapshotPublisher } from "./http/client-snapshot.js";
 import type { HubHttpRouteContext } from "./http/context.js";
-import { authenticateHttpPrincipal, isDirectLocalHttpRequest, resolveHubRequestAuthority } from "./http/authority.js";
+import { hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest, resolveHttpRequestOrigin, resolveHubRequestAuthority } from "./http/authority.js";
 import { handleCapabilitiesRoutes } from "./http/capabilities-routes.js";
-import { handleDevicesAndClusterRoutes } from "./http/devices-cluster-routes.js";
+import { handleConnectionEntryRoutes } from "./http/connection-entry-routes.js";
+import { handleDevicesAndClusterRoutes, handleMobileEntryRoutes } from "./http/devices-cluster-routes.js";
+import { handlePublicAccessRoutes } from "./http/public-access-routes.js";
 import { handleMcpAppRoutes } from "./http/mcp-app-routes.js";
 import { handleMigrationRoutes } from "./http/migration-routes.js";
 import { handleBatchWorkflowRoutes } from "./http/batch-workflow-routes.js";
@@ -72,6 +79,7 @@ import { handleSystemPermissionsRoutes, handleUiCardRoutes } from "./http/system
 import { handleTicketResumeRoutes } from "./http/ticket-resume-routes.js";
 import { handleVoiceAssistantConnectionsRoutes } from "./http/voice-assistant-connections-routes.js";
 import { handleWorkspaceRoutes } from "./http/workspace-routes.js";
+import { handleWatchClientRoutes } from "./http/watch-client-routes.js";
 import { SideQuestionError } from "./side-questions.js";
 import { MigrationError } from "./tools-migration.js";
 import { BatchWorkflowError } from "./batch-workflow-service.js";
@@ -83,7 +91,10 @@ import { isTicketUnfinished } from "./state.js";
 import { createDeviceSshRuntime } from "./http/device-ssh-routes.js";
 import { ProjectError } from "./projects.js";
 import { TaskDeliverableError } from "./task-deliverables.js";
-import { MobileConnector, type MobileConnectorOptions, type MobileConnectorStatus } from "./mobile-connector.js";
+import { MobileConnector, type MobileConnectorOptions } from "./mobile-connector.js";
+import { PublicEndpointsService } from "./public-endpoints.js";
+import { clusterEndpointCandidates } from "./public-endpoint-candidates.js";
+import { RelayHubBridge } from "./relay-bridge.js";
 import { attachComputerPreviewSocket } from "./computer-preview-socket.js";
 
 export interface KuloHubServer {
@@ -100,8 +111,6 @@ export interface KuloHubServer {
   reloadApnsFromDisk(): Promise<void>;
   close(): Promise<void>;
 }
-
-const mobileFeatures = { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] };
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -225,6 +234,8 @@ export interface KuloHubServerOptions {
   port?: number;
   webDistDir?: string;
   mobileConnector?: MobileConnectorOptions;
+  publicIngress?: PublicIngressManager;
+  getSshConnectionHost?: (connectionId: string) => string | undefined;
   peerConfigPath?: string;
   peerRootDir?: string;
   onJoinPeer?: (config: DevicePeerConfig) => Promise<void> | void;
@@ -356,18 +367,22 @@ export async function startKuloHubServer(
 
   hub.envManager.setClusterHandlers({
     getRegistrationPayload: (envId) => {
-      if (!isClusterActive()) return undefined;
-      const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
+      const paired = devices.isActivePairedPrincipal(envId);
+      const clustered = isClusterActive();
+      if (!paired && !clustered) return;
       const standbyRec = devices.getStandbyRecord(envId);
       return {
-        cluster: topology,
+        ...(clustered && { cluster: devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`) }),
+        ...(paired && { hubId: devices.hubId, ...peerHubRoutes() }),
         ...(standbyRec?.syncToken ? { standby: { enabled: true, syncToken: standbyRec.syncToken } } : {}),
       };
     },
     onSyncStatus: (envId, status) => {
       devices.updateStandbySyncStatus(envId, status); if (devices.hasRemoteStandbys() && devices.listRemoteStandbys().every((s) => { const st = devices.getStandbySyncStatus(s.id); return st?.state === "synced" && st.syncedGeneration !== undefined && clusterSync.getClearEpochForGeneration(st.syncedGeneration) >= hub.memoryRuntime.builtinMemory.getClusterMeta().clearTargetEpoch; })) hub.memoryRuntime.builtinMemory.setReplicaClearConfirmed(true);
     },
-    onPeerRegistered: (envId) => {
+    onPeerRegistered: (envId, descriptor) => {
+      devices.observeRegisteredEnv(descriptor);
+      void publicEndpoints.onPeerRegistered(envId).catch(reportPublicAccessError);
       if (!isClusterActive()) return;
       const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
       persistPrimaryClusterMembership();
@@ -378,6 +393,7 @@ export async function startKuloHubServer(
           .catch((error) => console.error("[ClusterSync] standby connect baseline failed:", error instanceof Error ? error.message : String(error)));
       }
     },
+    onRelayStatus: (id, report) => publicEndpoints.onRelayStatus(id, report),
   });
 
   const buildClusterClientSummary = (): ClusterClientSummary | undefined => {
@@ -404,59 +420,53 @@ export async function startKuloHubServer(
       if (closing || !roleTransitions.canJoin) return;
       const selfRec = devices.getSelfDeviceRecord();
       if (!selfRec?.syncToken) return;
+      const primaryNodeId = status.primaryNodeId ?? status.nodeId;
+      const preferredPrimaryNodeId = status.preferredPrimaryNodeId ?? devices.preferredPrimaryNodeId;
+      hub.beginHandoverBarrier(null);
+      syncTlsIdentityToVault(clusterPaths.hubStateDir, clusterPaths.dataDir, devices.hubId);
       archiveDivergedHubForConflict(clusterPaths, {
         remoteEpoch: status.epoch,
-        remotePrimaryNodeId: status.primaryNodeId,
+        remotePrimaryNodeId: primaryNodeId,
         remotePrimaryName: status.name,
       });
       const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
       const nextHubs = topology.hubs.map((h) => ({
         ...h,
-        role: (h.nodeId === status.primaryNodeId ? "primary" : "standby") as "primary" | "standby",
-        priority: h.nodeId === status.primaryNodeId ? 0 : Math.max(1, h.priority),
+        role: (h.nodeId === primaryNodeId ? "primary" : "standby") as "primary" | "standby",
+        priority: h.nodeId === primaryNodeId ? 0 : Math.max(1, h.priority),
       }));
       const nextTopology = {
         ...topology,
         epoch: status.epoch,
-        primaryNodeId: status.primaryNodeId,
-        preferredPrimaryNodeId: status.preferredPrimaryNodeId,
+        primaryNodeId,
+        preferredPrimaryNodeId,
         updatedAt: Date.now(),
         hubs: nextHubs,
       };
-      const peerConfig: DevicePeerConfig = {
-        version: 1,
+      const selfTokens = { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken };
+      const peerConfig = buildDemotedPeerConfig({
         deviceId: devices.localNodeId,
         name: selfRec.name,
         hubUrl: activePrimaryUrl,
-        envToken: selfRec.envToken,
-        clientToken: selfRec.clientToken,
+        selfTokens,
         rootDir: selfRec.rootDir || options.peerRootDir || hub.config.localEnvRoot || hub.config.stateDir,
         cluster: nextTopology,
-        ...(selfRec.standbyPublicKey ? {
-          standby: {
-            enabled: true,
-            syncToken: selfRec.syncToken,
-            publicKey: selfRec.standbyPublicKey,
-            ...(selfRec.identityPublicKey ? { identityPublicKey: selfRec.identityPublicKey } : {}),
-          },
-        } : {}),
-      };
-      saveClusterMembership(clusterPaths.clusterMembershipPath, {
-        version: 1,
-        hubId: devices.hubId,
-        nodeId: devices.localNodeId,
-        myRole: "standby",
-        epoch: status.epoch,
-        primaryNodeId: status.primaryNodeId,
-        preferredPrimaryNodeId: status.preferredPrimaryNodeId,
-        selfTokens: { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken },
-        hubs: nextHubs,
-        updatedAt: Date.now(),
+        publicAccess: devices.getNodePublicAccess(devices.localNodeId),
+        standbyPublicKey: selfRec.standbyPublicKey,
+        identityPublicKey: selfRec.identityPublicKey,
       });
-      fenceMonitor.stop();
-      await clusterSync.close();
       const change = roleTransitions.demoteToPeer(peerConfig);
-      void change.start();
+      fenceMonitor.stop();
+      try {
+        saveClusterMembership(clusterPaths.clusterMembershipPath, {
+          version: 1, hubId: devices.hubId, nodeId: devices.localNodeId, myRole: "standby", epoch: status.epoch,
+          primaryNodeId, preferredPrimaryNodeId,
+          selfTokens, hubs: nextHubs, updatedAt: Date.now(),
+        });
+        await clusterSync.close();
+      } finally {
+        void change.start();
+      }
     },
     ...(options.clusterFenceIntervalMs !== undefined ? { intervalMs: options.clusterFenceIntervalMs } : {}),
   });
@@ -474,7 +484,7 @@ export async function startKuloHubServer(
   const incrementalTicketClients = new WeakSet<WebSocket>();
   const settingsClients = new Map<WebSocket, string>();
   const clientWss = new WebSocketServer({ noServer: true });
-  const envWss = new WebSocketServer({ noServer: true });
+  const envWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   const mobileProbeWss = new WebSocketServer({ noServer: true, maxPayload: 2048 });
   const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
   const voiceClients = new Map<WebSocket, { id: string; principal: string }>();
@@ -498,7 +508,7 @@ export async function startKuloHubServer(
     mobileConnectorRestoreAttempt = 0;
   };
   const scheduleMobileConnectorRestore = (delayMs?: number) => {
-    if (closing || !devices.enabled || !devices.hasMobileClients() || mobileConnectorRestoreTimer) return;
+    if (!shouldRunMobileConnector() || mobileConnectorRestoreTimer) return;
     const waitMs = delayMs ?? Math.min(30_000, 2_000 * 2 ** Math.min(mobileConnectorRestoreAttempt, 4));
     mobileConnectorRestoreAttempt++;
     mobileConnectorRestoreTimer = setTimeout(() => {
@@ -522,17 +532,53 @@ export async function startKuloHubServer(
         });
       });
       return mobileHttpStarting;
-    }, options: options.mobileConnector, onUnexpectedExit: () => scheduleMobileConnectorRestore(1_000) });
+    }, options: options.mobileConnector, onUnexpectedExit: () => scheduleMobileConnectorRestore(1_000),
+    onEndpointsChanged: (status) => {
+      if (closing || !devices.enabled) return;
+      devices.recordLocalMobileSpkiSHA256(status.spkiSHA256, status.candidates);
+      void Promise.all([publicEndpoints.syncLocalPublicIngress(status), publicEndpoints.syncAllRelays(status)]).catch(reportPublicAccessError);
+    } });
+  const publicIngress = options.publicIngress ?? new PublicIngressManager();
+  const relayBridge = new RelayHubBridge({
+    devices, getLocalConnectorPort: () => mobileConnector.activeListenPort,
+    isRelayAllowed: (id) => {
+      const config = devices.getNodePublicAccess(id);
+      return !!config?.enabled && config.allowRelay !== false;
+    },
+  });
+  const rawDeviceView = (origin = `http://127.0.0.1:${actualPort}`, id = devices.localNodeId) => devices.view(actualPort, origin, id);
+  const publicEndpoints = new PublicEndpointsService({
+    devices, env: hub.envManager, connector: mobileConnector, ingress: publicIngress, getDeviceView: rawDeviceView,
+    getClusterTopology: () => isClusterActive() ? devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`) : undefined,
+    getSshConnectionHost: options.getSshConnectionHost ?? ((id) => {
+      const credential = hub.connectionManager.getConnectionRecord(id);
+      return credential?.kind === "ssh" && credential.status === "verified" ? credential.host : undefined;
+    }),
+  });
+  const reportPublicAccessError = (error: unknown) => console.error("[PublicAccess]", hub.connectionManager.redact(String(error)));
+  const revokeRelay = (id: string) => {
+    if (devices.isLocalPrincipal(id)) return;
+    publicEndpoints.disableRelayNode(id);
+    relayBridge.disconnectDevice(id);
+  };
+  const shouldRunMobileConnector = () => !closing && devices.enabled &&
+    (devices.hasMobileClients() || devices.hasPublicOrRelayAccessConfigured() || relayBridge.hasConnectedRelays());
+  function peerHubRoutes(): Pick<DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints"> {
+    const transport = mobileConnector.activeStatus ?? (shouldRunMobileConnector() ? devices.savedMobileConnectorTransport : undefined);
+    if (!transport) return { hubSpkiSHA256: devices.localMobileSpkiSHA256, hubEndpoints: [] };
+    const { spkiSHA256, candidates } = publicEndpoints.buildMobileMetadata(transport);
+    return { hubSpkiSHA256: spkiSHA256, hubEndpoints: clusterEndpointCandidates(candidates) };
+  }
   const restoreMobileConnector = () => {
-    if (closing || !devices.enabled || !devices.hasMobileClients()) return;
+    if (!shouldRunMobileConnector()) return;
     if (mobileConnectorRestoreTimer) {
       clearTimeout(mobileConnectorRestoreTimer);
       mobileConnectorRestoreTimer = undefined;
     }
     void mobileConnector.ensure().then(() => {
       mobileConnectorRestoreAttempt = 0;
-    }, (error: unknown) => {
-      if (closing || !devices.enabled || !devices.hasMobileClients()) return;
+    }).catch((error: unknown) => {
+      if (!shouldRunMobileConnector()) return;
       const code = error instanceof DeviceConnectionError ? error.code : undefined;
       console.error("恢复手机安全连接失败:", error instanceof Error ? error.message : String(error));
       if (!code || !nonRetryableMobileConnectorCodes.has(code)) {
@@ -551,11 +597,6 @@ export async function startKuloHubServer(
     if (!isMobileConnector(req)) throw new DeviceConnectionError("请通过手机安全连接入口访问。", 403, "mobile_tls_required");
     if (!devices.enabled) throw new DeviceConnectionError("设备互联已关闭。", 403, "device_interconnection_disabled");
   };
-  const mobileMetadata = (status: MobileConnectorStatus) => ({
-    version: 1 as const, hubId: devices.hubId,
-    hubName: devices.view(actualPort, `http://127.0.0.1:${actualPort}`).hubName,
-    spkiSHA256: status.spkiSHA256, candidates: status.candidates,
-  });
   mobileProbeWss.on("connection", (ws) => {
     const timeout = setTimeout(() => ws.close(1000, "Probe timeout"), 10_000);
     ws.once("message", (data, binary) => {
@@ -566,16 +607,34 @@ export async function startKuloHubServer(
     ws.once("close", () => clearTimeout(timeout));
   });
 
-  const requestOrigin = (req: http.IncomingMessage): string => `${req.headers["x-forwarded-proto"] === "https" ? "https" : "http"}://${req.headers.host ?? `localhost:${actualPort}`}`;
-  const requestAuthority = (req: http.IncomingMessage, url: URL) =>
-    resolveHubRequestAuthority({ req, parsedUrl: url, hubAdminToken: authToken, devices, requestOrigin, isMobileConnector: isMobileConnector(req) });
-  const authenticatedDevice = (req: http.IncomingMessage, parsedUrl: URL): string | undefined =>
-    authenticateHttpPrincipal(req, parsedUrl, authToken, devices).principalId;
-  const isAuthorizedHttp = (req: http.IncomingMessage, parsedUrl: URL): boolean => authenticatedDevice(req, parsedUrl) !== undefined;
+  const requestOrigin = (req: http.IncomingMessage) => resolveHttpRequestOrigin(req, isMobileConnector(req), `localhost:${actualPort}`);
+  const transportRoute = (req: http.IncomingMessage) => {
+    if (!isMobileConnector(req)) return;
+    const origin = requestOrigin(req);
+    return mobileConnector.routeForOrigin(origin) ?? publicEndpoints.routeForOrigin(origin);
+  };
+  const requestAuthority = (req: http.IncomingMessage, parsedUrl: URL) => {
+    const viaMobileConnector = isMobileConnector(req);
+    const authority = resolveHubRequestAuthority({ req, parsedUrl, hubAdminToken: authToken, devices, requestOrigin, isMobileConnector: viaMobileConnector });
+    if (authority.principalId && authority.isSameOrigin && !hasProxyForwardingHeaders(req, viaMobileConnector)) {
+      if (viaMobileConnector && typeof req.headers["x-kulo-external-host"] === "string") {
+        publicEndpoints.noteExternalAuthenticatedTraffic(req.headers["x-kulo-external-host"]);
+      }
+      if (authority.isMobilePrincipal && (authority.isTrustedMobilePeer || authority.isDirectLoopback) &&
+          authority.authSource === "bearer" && !parsedUrl.searchParams.has("token") &&
+          parsedUrl.pathname.startsWith("/api/") && !req.headers.upgrade &&
+          parsedUrl.pathname !== "/api/client/events" && parsedUrl.pathname !== "/api/mobile/presence") {
+        devices.mobilePresence.recordActivity(authority.principalId, transportRoute(req));
+      }
+    }
+    return authority;
+  };
+  const authenticatedDevice = (req: http.IncomingMessage, parsedUrl: URL) => requestAuthority(req, parsedUrl).principalId;
 
   const mediaHttp = createMediaHttpHandler({
     uploads: hub.uploads, thumbnailsDir: path.join(hub.config.stateDir, "cache", "thumbnails"),
     authenticate: authenticatedDevice,
+    isMobileConnector,
     isPrincipalActive: (principal) => devices.isLocalPrincipal(principal) || devices.isActivePairedPrincipal(principal),
     resolveScopeChecker: () => snapshotChatUploadScope(hub.harness, BACKGROUND_CONTEXT),
   });
@@ -584,17 +643,30 @@ export async function startKuloHubServer(
   const isDirectLocalRequest = isDirectLocalHttpRequest;
   const hasLocalDeviceControl = (req: http.IncomingMessage, url: URL) => requestAuthority(req, url).isHubLocalDisplay;
   const hasOwnerHubControl = (req: http.IncomingMessage, url: URL) => requestAuthority(req, url).hasOwnerHubControl;
+  const publicDeviceView = (id: string, manage: boolean, origin?: string) => {
+    const view = rawDeviceView(origin, id);
+    const cards = view.devices.map((device) => {
+      const status = publicEndpoints.getNodeStatus(device.id, view);
+      if (!manage) {
+        delete status.detectedPublicIps;
+        if (status.state === "disabled") delete status.effectiveOrigin;
+      }
+      return { ...device, publicAccessStatus: status };
+    });
+    return { ...view, devices: cards, ...(manage && { discoverableRelays: publicEndpoints.discoverableRelays(view) }) };
+  };
   const deviceView = (req: http.IncomingMessage, url: URL) => {
     const auth = requestAuthority(req, url);
     const id = auth.principalId ?? devices.localNodeId;
     const currentDeviceKnown = !devices.isLocalPrincipal(id) || isDirectLocalRequest(req);
     const canSwitchRole = roleTransitions.canJoin && devices.isLocalPrincipal(id) && currentDeviceKnown;
     return {
-      ...devices.view(actualPort, requestOrigin(req), id),
+      ...publicDeviceView(id, auth.canManagePublicAccess, requestOrigin(req)),
       currentDeviceKnown,
       canSwitchRole,
       canManageHub: auth.canManageDevices,
       canManageStandby: auth.canManageStandby,
+      canManagePublicAccess: auth.canManagePublicAccess,
     };
   };
   const guardRemoteTasks = async (ids: string[] | undefined, force: boolean) => {
@@ -608,11 +680,13 @@ export async function startKuloHubServer(
     listenerTransition = listenerTransition.then(async () => {
       if (closing || desiredHost === host) return;
       for (const client of clientWss.clients) client.terminate();
+      clientEvents.disconnect();
       for (const client of envWss.clients) client.terminate();
       for (const [ws, client] of previewClients) { client.dispose(); ws.terminate(); }
       previewClients.clear();
       for (const client of voiceWss.clients) client.terminate();
       for (const client of mobileProbeWss.clients) client.terminate();
+      for (const { id } of rawDeviceView().devices) relayBridge.disconnectDevice(id);
       httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       const previousHost = host;
@@ -622,6 +696,7 @@ export async function startKuloHubServer(
       } catch (error) {
         devices.setEnabled(false);
         cancelMobileConnectorRestore();
+        await publicEndpoints.syncLocalPublicIngress();
         await mobileConnector.stop();
         await listenOn(previousHost, actualPort);
         console.error("设备互联监听地址切换失败:", error instanceof Error ? error.message : String(error));
@@ -630,10 +705,15 @@ export async function startKuloHubServer(
   };
   const applyInterconnectionEnabled = async (enabled: boolean, force: boolean, deferListener = false): Promise<{ changedListener: boolean }> => {
     if (enabled === devices.enabled) return { changedListener: false };
-    if (!enabled) await guardRemoteTasks(undefined, force);
+    if (!enabled) {
+      await guardRemoteTasks(undefined, force);
+      for (const { id } of rawDeviceView().devices) revokeRelay(id);
+    }
     devices.setEnabled(enabled);
     if (!enabled) {
+      clientEvents.revoke(id => !devices.isLocalPrincipal(id));
       cancelMobileConnectorRestore();
+      await publicEndpoints.syncLocalPublicIngress();
       mediaHttp.revoke();
       sshDevices.cancelPending();
       await Promise.all([...voiceClients.values()].filter((call) => !devices.isLocalPrincipal(call.principal)).map((call) => hub.voiceCalls.end(call.id, call.principal)));
@@ -670,11 +750,14 @@ export async function startKuloHubServer(
   };
   const performRemoveDevice = async (id: string, force: boolean): Promise<void> => {
     await guardRemoteTasks([id], force);
+    revokeRelay(id);
     const wasStandby = Boolean(devices.getStandbyRecord(id));
     if (wasStandby) {
       hub.envManager.sendStandbyWipe(id, "device_removed");
     }
+    const unlinkedWatches = new Set(rawDeviceView().devices.filter(device => device.companionDeviceId === id).map(device => device.id));
     devices.remove(id);
+    clientEvents.revoke(principal => principal === id || unlinkedWatches.has(principal));
     try { apnsRuntime.onDeviceRemoved(id); } finally {
       if (isClusterActive()) {
         const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
@@ -714,34 +797,29 @@ export async function startKuloHubServer(
     if (!force) await guardJoinTasks(false);
     return roleTransitions.join(input, () => guardJoinTasks(force), id, rootDir);
   };
+  const controllerDeviceView = (clientId?: string) => {
+    const principal = resolvePrincipalForClient(clientId);
+    const isLocal = devices.isLocalPrincipal(principal);
+    const hasControl = isLocal || devices.isActivePairedPrincipal(principal);
+    const desktopControl = hasControl && !devices.isSshPrincipal(principal) && !devices.isMobilePrincipal(principal);
+    return {
+      ...publicDeviceView(principal, desktopControl),
+      currentDeviceKnown: true,
+      canSwitchRole: roleTransitions.canJoin && isLocal,
+      canManageHub: hasControl,
+      canManageStandby: desktopControl,
+      canManagePublicAccess: desktopControl,
+    };
+  };
   hub.bindDeviceController({
-    view: (clientId) => {
-      const principal = resolvePrincipalForClient(clientId);
-      const isLocal = devices.isLocalPrincipal(principal);
-      const hasControl = isLocal || devices.isActivePairedPrincipal(principal);
-      return {
-        ...devices.view(actualPort, `http://127.0.0.1:${actualPort}`, principal),
-        currentDeviceKnown: true,
-        canSwitchRole: roleTransitions.canJoin && isLocal,
-        canManageHub: hasControl,
-        canManageStandby: hasControl && !devices.isSshPrincipal(principal) && !devices.isMobilePrincipal(principal),
-      };
-    },
-    setEnabled: async (enabled, force = false) => {
+    view: controllerDeviceView,
+    setEnabled: async (enabled, force = false, clientId) => {
       await applyInterconnectionEnabled(enabled, force, false);
-      return {
-        ...devices.view(actualPort, `http://127.0.0.1:${actualPort}`, devices.localNodeId),
-        currentDeviceKnown: true,
-        canSwitchRole: roleTransitions.canJoin,
-      };
+      return controllerDeviceView(clientId);
     },
-    rename: async (deviceId, name) => {
+    rename: async (deviceId, name, clientId) => {
       devices.rename(deviceId, name);
-      return {
-        ...devices.view(actualPort, `http://127.0.0.1:${actualPort}`, devices.localNodeId),
-        currentDeviceKnown: true,
-        canSwitchRole: roleTransitions.canJoin,
-      };
+      return controllerDeviceView(clientId);
     },
     createInvitation: async ({ hubUrl, name }) => {
       if (!devices.enabled) await applyInterconnectionEnabled(true, false, false);
@@ -766,25 +844,11 @@ export async function startKuloHubServer(
     },
   });
 
-  const broadcastToAllClients = (msg: HubToClientMessage) => {
-    const encoded = JSON.stringify(msg);
-    for (const ws of clientTopics.keys()) if (ws.readyState === ws.OPEN) ws.send(encoded);
-  };
-
-  const broadcastTopicView = (
-    topicId: string,
-    messages: HubToClientMessage & { type: "hub.messages" },
-    live: HubToClientMessage & { type: "hub.live" },
-  ) => {
-    const msgEncoded = JSON.stringify(messages);
-    const liveEncoded = JSON.stringify(live);
-    for (const [ws, subscribedTopic] of clientTopics.entries()) {
-      if (ws.readyState === ws.OPEN && subscribedTopic === topicId) {
-        ws.send(msgEncoded);
-        ws.send(liveEncoded);
-      }
-    }
-  };
+  const publishClientSnapshot = createClientSnapshotPublisher(hub, () => devices.hubId, buildClusterClientSummary,
+    id => devices.isMobilePrincipal(id) ? devices.mobilePresence.readCursors(id) : undefined);
+  const clientEvents = new ClientEventStream(publishClientSnapshot, hub, () => hub.connectionManager.redactionRevision);
+  const { all: broadcastToAllClients, topic: broadcastTopicView, tickets: broadcastTickets } =
+    createClientBroadcast(clientTopics, incrementalTicketClients, clientEvents);
 
   const lastTopicActivities = new Map<string, string>();
   const inspectedTickets = new Map<WebSocket, string>();
@@ -835,22 +899,7 @@ export async function startKuloHubServer(
     onAssistantItems: (assistantRevision, items) => { broadcastToAllClients({ type: "hub.assistant_items", assistantRevision, items }); assistantStream.broadcast("assistant_items", { assistantRevision, items }); },
     onBatchWorkflows: (batches) => broadcastToAllClients({ type: "hub.batch_workflows", batches }),
     onProjects: (projects) => broadcastToAllClients({ type: "hub.projects", projects }),
-    onTicketDelta: (delta, snapshot) => {
-      let incremental: string | undefined;
-      let full: string | undefined;
-      for (const ws of clientTopics.keys()) {
-        if (ws.readyState !== ws.OPEN) continue;
-        if (incrementalTicketClients.has(ws)) {
-          ws.send(incremental ??= JSON.stringify({ type: "hub.ticket_delta", ...delta }));
-        } else {
-          if (full === undefined) {
-            const { tickets, slots } = snapshot();
-            full = JSON.stringify({ type: "hub.tickets", tickets, slots });
-          }
-          ws.send(full);
-        }
-      }
-    },
+    onTicketDelta: broadcastTickets,
     onTicketTelemetry: (telemetry) => {
       const encoded = JSON.stringify({
         type: "hub.ticket_telemetry",
@@ -879,10 +928,16 @@ export async function startKuloHubServer(
     },
   });
 
-  const closeStreams = () => {
+  const closeStreams = async () => {
+    closing = true;
     unsubscribeHub();
     apnsRuntime.close();
     assistantStream.close();
+    clientEvents.close();
+    hub.envManager.setClusterHandlers(undefined);
+    relayBridge.close();
+    await publicEndpoints.close();
+    if (!options.publicIngress) await publicIngress.stop();
   };
 
   clientWss.on("connection", (ws, req) => {
@@ -893,16 +948,24 @@ export async function startKuloHubServer(
     let selection = { topicId: initialTopic, version: Number.isSafeInteger(initialVersion) && initialVersion >= 0 ? initialVersion : 0 };
     let initialized = false;
     const wsAuthority = requestAuthority(req, parsedUrl);
-    const principal = wsAuthority.principalId ?? devices.localNodeId;
+    const principal = wsAuthority.principalId;
+    if (!principal) { ws.close(1008, "Unauthorized"); return; }
     const isLocalDisplay = wsAuthority.isHubLocalDisplay;
     if (wsAuthority.canManageDevices) deviceManageClients.add(ws);
     const sourceDeviceKnown = !devices.isLocalPrincipal(principal) || isDirectLocalRequest(req);
     deviceClients.set(ws, principal);
+    const initialPresence = parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background";
+    const mobileConnection = wsAuthority.isMobilePrincipal
+      ? devices.mobilePresence.openConnection(principal, initialPresence, initialTopic, transportRoute(req)) : undefined;
+    const updateSocketPresence = (state: ClientPresenceState, topicId?: string, seq?: number) => {
+      apnsRuntime.onClientPresence(ws, state, topicId, seq);
+      mobileConnection?.setPresence(state, topicId, seq);
+    };
     if (wsAuthority.isMobilePrincipal) {
-      apnsRuntime.onSocketOpen(ws, principal, parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background");
-      const recordActivity = () => apnsRuntime.onSocketActivity(ws);
+      apnsRuntime.onSocketOpen(ws, principal, initialPresence);
+      const recordActivity = () => { mobileConnection?.activity(); apnsRuntime.onSocketActivity(ws); };
       ws.on("ping", recordActivity).on("pong", recordActivity).on("message", recordActivity);
-      ws.once("close", () => apnsRuntime.onSocketClose(ws));
+      ws.once("close", () => { mobileConnection?.close(); apnsRuntime.onSocketClose(ws); });
     }
 
     const send = (msg: HubToClientMessage) => {
@@ -911,54 +974,48 @@ export async function startKuloHubServer(
       }
     };
 
-    const formatHubErrorMessage = (err: unknown) => {
-      if (err instanceof Error && err.name === "SessionFailed") {
-        return "本地会话存储连接异常，请重启 Kulo 后重试。";
-      }
-      return hub.connectionManager.redact(err instanceof Error ? err.message : String(err));
-    };
+    const redactError = (message: string) => hub.connectionManager.redact(message);
 
     const isCurrent = (requested: typeof selection) => requested === selection && ws.readyState === ws.OPEN && !closing;
-    const publishSnapshot = async (requested: typeof selection, topicId: string) => {
-      const snapshot = await hub.getFullClientSnapshot(topicId);
-      if (!isCurrent(requested)) return;
-      let published: string | undefined;
-      await hub.publishCurrentTopicView(snapshot.activeTopicId, (view) => {
-        if (!isCurrent(requested)) return;
-        const board = hub.getCurrentTicketBoard();
-        if (requested.topicId !== view.topicId) selection = { ...requested, topicId: view.topicId };
-        clientTopics.set(ws, view.topicId);
-        const clusterSummary = buildClusterClientSummary();
-        send({
-          type: "hub.snapshot", ...snapshot, ...board, activeConversationId: view.conversationId, messages: view.messages, live: view.live, historyBefore: view.historyBefore,
-          topicActivities: { ...snapshot.topicActivities, [view.topicId]: topicActivity(view.messages, view.live) },
-          selectionVersion: requested.version, supportsPing: true, ...mobileFeatures,
-          deliveryIdentity: { hubId: devices.hubId, principalId: deviceClients.get(ws)! },
-          ...(clusterSummary ? { cluster: clusterSummary } : {}),
-        });
-        published = view.topicId;
-      });
-      return published;
-    };
-
     const readAndSendSnapshot = async (): Promise<string | undefined> => {
       while (ws.readyState === ws.OPEN && !closing) {
         const requested = selection;
-        try {
-          const published = await publishSnapshot(requested, requested.topicId);
-          if (published) return published;
-        }
-        catch (error) {
-          if (!isCurrent(requested)) continue;
-          if (requested.topicId === "root" || !(error instanceof ProjectError) ||
-            !["topic_not_found", "topic_deleted", "project_not_found", "project_binding_pending"].includes(error.code)) throw error;
-          const published = await publishSnapshot(requested, "root");
-          if (published) return published;
-        }
+        let published: string | undefined;
+        await publishClientSnapshot(requested.topicId, principal, requested.version, frame => {
+          published = frame.activeTopicId;
+          if (requested.topicId !== published) selection = { ...requested, topicId: published };
+          clientTopics.set(ws, published);
+          send(frame);
+        }, { fallbackToRoot: true, isCurrent: () => isCurrent(requested) });
+        if (published) return published;
       }
     };
     let snapshotInFlight: Promise<string | undefined> | undefined;
     const sendSnapshot = () => snapshotInFlight ??= readAndSendSnapshot().finally(() => { snapshotInFlight = undefined; });
+
+    const selectTopic = async (msg: Extract<ClientToHubMessage, { type: "topic.select" }>) => {
+      if (msg.selectionVersion !== undefined && msg.selectionVersion < selection.version) return;
+      const requested = { topicId: msg.topicId, version: msg.selectionVersion ?? selection.version + 1 };
+      selection = requested;
+      try {
+        await hub.getTopicView(requested.topicId);
+        if (isCurrent(requested)) await hub.publishCurrentTopicView(requested.topicId, (view) => {
+          if (!isCurrent(requested)) return;
+          clientTopics.set(ws, view.topicId);
+          send({ type: "hub.topic_activity", topicId: view.topicId, activity: topicActivity(view.messages, view.live) });
+          send({ type: "hub.messages", topicId: view.topicId, conversationId: view.conversationId, messages: view.messages, historyBefore: view.historyBefore, selectionVersion: requested.version });
+          send({ type: "hub.live", topicId: view.topicId, conversationId: view.conversationId, live: view.live, selectionVersion: requested.version });
+        });
+      } catch (error) {
+        if (!isCurrent(requested)) return;
+        selection = { ...requested, topicId: clientTopics.get(ws) ?? "root" };
+        throw error;
+      }
+    };
+    const noteTopicClient = (topicId: string) => {
+      const clientId = settingsClients.get(ws);
+      if (clientId) hub.settingsAssistant.noteTopicClient(topicId, clientId);
+    };
 
     ws.on("message", async (raw) => {
       if (ws.readyState !== ws.OPEN || closing) return;
@@ -983,64 +1040,29 @@ export async function startKuloHubServer(
         return;
       }
 
-      const action = msg.type;
-      const reqId =
-        "requestId" in msg && typeof msg.requestId === "string" && msg.requestId.trim()
-          ? msg.requestId.trim()
-          : undefined;
-      const cmdId =
-        "commandId" in msg && typeof msg.commandId === "string" && msg.commandId.trim()
-          ? msg.commandId.trim()
-          : undefined;
-      let ctxTopicId =
-        "topicId" in msg && typeof msg.topicId === "string" && msg.topicId.trim()
-          ? msg.topicId.trim()
-          : undefined;
-      const ctxTicketId =
-        "ticketId" in msg && typeof msg.ticketId === "string" && msg.ticketId.trim()
-          ? msg.ticketId.trim()
-          : undefined;
-
-      const sendAck = (extra?: { topicId?: string; conversationId?: number; ticketId?: string; deduplicated?: boolean; submissionId?: number; delivery?: "queued" | "accepted" }) => {
-        if (!reqId && !cmdId) return;
-        send({
-          type: "hub.ack",
-          action,
-          ...(reqId ? { requestId: reqId } : {}),
-          ...(cmdId ? { commandId: cmdId } : {}),
-          ...(extra?.topicId ?? ctxTopicId ? { topicId: extra?.topicId ?? ctxTopicId } : {}),
-          ...(extra?.conversationId === undefined ? {} : { conversationId: extra.conversationId }),
-          ...(extra?.ticketId ?? ctxTicketId ? { ticketId: extra?.ticketId ?? ctxTicketId } : {}),
-          ...(extra?.deduplicated ? { deduplicated: true } : {}),
-          ...(extra?.submissionId === undefined ? {} : { submissionId: extra.submissionId }),
-          ...(extra?.delivery ? { delivery: extra.delivery } : {}),
-        });
+      let reference = clientCommandReference(msg);
+      const reqId = reference.requestId;
+      const sendAck = (receipt?: ClientCommandReceipt) => {
+        if (reqId || reference.commandId) send(clientCommandAck(reference, receipt));
       };
 
       try {
-        if (msg.type === "client.presence") {
-          apnsRuntime.onClientPresence(ws, msg.state, msg.activeTopicId, msg.seq);
-          sendAck();
-          return;
-        }
         // Other commands from older clients can arrive before their initial snapshot.
-        if (!initialized) await firstSnapshot;
+        if (msg.type !== "client.presence" && !initialized) await firstSnapshot;
         if (ws.readyState !== ws.OPEN || closing) return;
-        if (!clientTopics.has(ws) && msg.type !== "state.sync" && msg.type !== "client.ping") {
+        if (!clientTopics.has(ws) && msg.type !== "state.sync" && msg.type !== "client.ping" && msg.type !== "client.presence") {
           throw new ProjectError(503, "client_snapshot_unavailable", "中枢会话尚未就绪，请稍后重试。");
         }
-        if (
-          hub.isHandoverBarrierActive &&
-          msg.type !== "state.sync" &&
-          msg.type !== "client.ping" &&
-          msg.type !== "topic.select" &&
-          msg.type !== "ticket.inspect" &&
-          msg.type !== "settings.assistant.subscribe" &&
-          msg.type !== "settings.assistant.context" &&
-          msg.type !== "chat.abort"
-        ) {
-          throw new ProjectError(503, "cluster_handover_in_progress", "主机正在切换，请稍候。");
+        reference = clientCommandReference(msg, selection.topicId);
+        if (isSharedClientCommand(msg)) {
+          sendAck(await dispatchClientCommand(hub, devices, {
+            principalId: principal, sourceDeviceKnown, selectedTopic: selection.topicId, selectTopic,
+            syncState: sendSnapshot, noteTopicClient,
+            onPresence: frame => updateSocketPresence(frame.state, frame.activeTopicId, frame.seq),
+          }, msg));
+          return;
         }
+        assertClientCommandAvailable(hub, msg.type);
         switch (msg.type) {
           case "settings.assistant.subscribe":
           case "settings.assistant.context": {
@@ -1089,59 +1111,14 @@ export async function startKuloHubServer(
             sendAck();
             break;
           }
-          case "topic.select": {
-            if (typeof msg.topicId !== "string" || !msg.topicId.trim() ||
-              msg.selectionVersion !== undefined && (!Number.isSafeInteger(msg.selectionVersion) || msg.selectionVersion < 0)) {
-              throw new ProjectError(400, "invalid_topic_selection", "会话选择无效。");
-            }
-            if (msg.selectionVersion !== undefined && msg.selectionVersion < selection.version) { sendAck(); break; }
-            const requested = { topicId: msg.topicId, version: msg.selectionVersion ?? selection.version + 1 };
-            selection = requested;
-            try {
-              await hub.getTopicView(requested.topicId);
-              if (isCurrent(requested)) await hub.publishCurrentTopicView(requested.topicId, (view) => {
-                if (!isCurrent(requested)) return;
-                clientTopics.set(ws, view.topicId);
-                send({ type: "hub.topic_activity", topicId: view.topicId, activity: topicActivity(view.messages, view.live) });
-                send({ type: "hub.messages", topicId: view.topicId, conversationId: view.conversationId, messages: view.messages, historyBefore: view.historyBefore, selectionVersion: requested.version });
-                send({ type: "hub.live", topicId: view.topicId, conversationId: view.conversationId, live: view.live, selectionVersion: requested.version });
-              });
-            }
-            catch (error) {
-              if (!isCurrent(requested)) { sendAck(); break; }
-              selection = { ...requested, topicId: clientTopics.get(ws) ?? "root" };
-              throw error;
-            }
-            sendAck();
-            break;
-          }
-          case "chat.send": {
-            if (msg.targetDeviceId !== undefined && (typeof msg.targetDeviceId !== "string" ||
-              msg.targetDeviceId.length > 256 || /[\u0000-\u001f]/.test(msg.targetDeviceId))) {
-              throw new ProjectError(400, "invalid_device_target", "设备目标无效。");
-            }
-            const targetTopic = msg.topicId || selection.topicId;
-            ctxTopicId = targetTopic; const sendCid = settingsClients.get(ws); if (sendCid) hub.settingsAssistant.noteTopicClient(targetTopic, sendCid);
-            const source = sourceDeviceKnown ? devices.chatMessageSource(principal) : undefined;
-            if (!devices.isLocalPrincipal(principal) && !source) throw new DeviceConnectionError("设备互联已关闭或配对已失效。", 403);
-            const [deduplicated, receipt] = await Promise.all([
-              reqId ? hub.hasSubmittedRequest(targetTopic, reqId) : Promise.resolve(false),
-              hub.deliverClientMessage({ ...msg, topicId: targetTopic }, principal, BACKGROUND_CONTEXT, source),
-            ]);
-            sendAck({ ...receipt, deduplicated: receipt.deduplicated || deduplicated });
-            break;
-          }
-          case "chat.abort":
           case "chat.retry": {
             const targetTopic = msg.topicId || selection.topicId;
-            ctxTopicId = targetTopic; if (msg.type === "chat.retry") { const retryCid = settingsClients.get(ws); if (retryCid) hub.settingsAssistant.noteTopicClient(targetTopic, retryCid); }
+            noteTopicClient(targetTopic);
             sendAck(await hub.deliverClientMessage({ ...msg, topicId: targetTopic }, deviceClients.get(ws) ?? devices.localNodeId));
             break;
           }
-          case "ticket.steer":
           case "ticket.retry":
           case "ticket.stop":
-          case "ticket.close":
           case "schedule.stop":
           case "schedule.delete":
           case "assistant.item_action": {
@@ -1155,11 +1132,6 @@ export async function startKuloHubServer(
             sendAck({ ticketId: msg.ticketId });
             break;
           }
-          case "state.sync": {
-            ctxTopicId = selection.topicId;
-            sendAck({ topicId: await sendSnapshot() });
-            break;
-          }
           case "client.ping":
             sendAck();
             break;
@@ -1167,29 +1139,7 @@ export async function startKuloHubServer(
             throw Object.assign(new Error("当前中枢不支持此操作，请更新并重新启动中枢。"), { code: "unsupported_action" });
         }
       } catch (err) {
-        const code =
-          err && typeof err === "object" && "code" in err && typeof err.code === "string"
-            ? err.code
-            : undefined;
-        const declaredStatus = err && typeof err === "object" && "status" in err && typeof err.status === "number" ? err.status : undefined;
-        const sqliteCode = err && typeof err === "object" && "errcode" in err && typeof err.errcode === "number" ? err.errcode & 0xff : undefined;
-        const transient = err instanceof Error && (err.name === "SessionFailed" ||
-          Boolean(code && ["SQLITE_BUSY", "SQLITE_LOCKED", "EIO", "ENOSPC", "ECONNRESET", "EPIPE", "ETIMEDOUT", "EAI_AGAIN"].includes(code)) ||
-          code === "ERR_SQLITE_ERROR" && sqliteCode !== undefined && [5, 6, 10, 13].includes(sqliteCode));
-        const status = declaredStatus !== undefined && Number.isInteger(declaredStatus) && declaredStatus >= 400 && declaredStatus <= 599
-          ? declaredStatus : transient ? 503 : 400;
-        send({
-          type: "hub.error",
-          message: formatHubErrorMessage(err),
-          ...(code ? { code } : err instanceof Error && err.name === "SessionFailed" ? { code: "session_failed" } : {}),
-          status,
-          retryable: status === 408 || status === 429 || status >= 500,
-          action,
-          ...(reqId ? { requestId: reqId } : {}),
-          ...(cmdId ? { commandId: cmdId } : {}),
-          ...(ctxTopicId ? { topicId: ctxTopicId } : {}),
-          ...(ctxTicketId ? { ticketId: ctxTicketId } : {}),
-        });
+        send(clientCommandError(err, redactError, reference));
       }
     });
 
@@ -1203,12 +1153,9 @@ export async function startKuloHubServer(
     });
 
     const firstSnapshot = sendSnapshot().catch((err: unknown) => {
-      const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
-        ? err.code
-        : err instanceof Error && err.name === "SessionFailed" ? "session_failed" : undefined;
       send({
-        type: "hub.error", action: "state.sync", message: formatHubErrorMessage(err),
-        ...(code ? { code } : {}), status: err instanceof Error && err.name === "SessionFailed" ? 503 : 500, retryable: true,
+        ...clientCommandError(err, redactError, { action: "state.sync" }),
+        status: err instanceof Error && err.name === "SessionFailed" ? 503 : 500, retryable: true,
       });
     }).finally(() => { initialized = true; });
   });
@@ -1280,7 +1227,7 @@ export async function startKuloHubServer(
     peerRootDir: options.peerRootDir,
     getActualPort: () => actualPort,
     isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
-    requireMobileConnector, mobileMetadata, deviceView, setInterconnectionFromHttp,
+    requireMobileConnector, publicEndpoints, deviceView, setInterconnectionFromHttp,
     prepareJoinPeer, performRemoveDevice,
   };
   const apiRouteHandlers: ReadonlyArray<(ctx: HubHttpRouteContext) => Promise<boolean>> = [
@@ -1293,6 +1240,8 @@ export async function startKuloHubServer(
     handleVoiceAssistantConnectionsRoutes,
     handleUiCardRoutes,
     handleSideQuestionRoutes,
+    (ctx) => handlePublicAccessRoutes(ctx, { ...devicesClusterRouteDeps, getSandboxPort: () => mcpAppSandboxProxy?.port,
+      disconnectRelay: (id) => relayBridge.disconnectDevice(id) }),
     (ctx) => handleDevicesAndClusterRoutes(ctx, devicesClusterRouteDeps),
     handleCapabilitiesRoutes,
     handleProjectsRoutes,
@@ -1306,6 +1255,7 @@ export async function startKuloHubServer(
     const pathname = parsedUrl.pathname;
 
     try {
+      if (handleConnectionEntryRoutes(req, res, pathname, { devices, viaMobileConnector: isMobileConnector(req), streamStaticFile })) return;
       if (req.method === "GET" && pathname === "/_kulo/instance") {
         const verified = !closing && options.runtimeOwner?.proveLocalIdentity(req, res, authToken, { role: "hub" });
         res.writeHead(verified ? 200 : 403, { "cache-control": "no-store" }).end();
@@ -1346,57 +1296,18 @@ export async function startKuloHubServer(
         return;
       }
 
-      if (pathname === "/api/mobile/info" && req.method === "GET") {
-        requireMobileConnector(req);
-        sendJson(res, 200, { ...mobileMetadata(await mobileConnector.status()), ...mobileFeatures });
-        return;
-      }
-      if (pathname === "/api/mobile/pair" && req.method === "POST") {
-        requireMobileConnector(req);
-        let body: unknown;
-        try { body = await readJsonBody(req, 32 * 1024); }
-        catch (error) {
-          if (error instanceof SyntaxError) throw new DeviceConnectionError("手机配对请求 JSON 无效。", 400, "mobile_invalid_request");
-          throw error;
-        }
-        const metadata = mobileMetadata(await mobileConnector.status());
-        const profile = devices.pairMobile(body, metadata.spkiSHA256);
-        sendJson(res, 200, { ...profile, hubName: metadata.hubName, candidates: metadata.candidates });
-        return;
-      }
-
-      if (req.method === "GET" && pathname.startsWith("/connect/")) {
-        if (!devices.enabled) throw new DeviceConnectionError("设备互联已关闭。", 403);
-        res.setHeader("cache-control", "no-store");
-        res.setHeader("x-content-type-options", "nosniff");
-        if (pathname === "/connect/install.sh" || pathname === "/connect/install.ps1") {
-          res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-          res.end(renderPeerInstaller(pathname.endsWith(".sh") ? "posix" : "powershell"));
-          return;
-        }
-        if (pathname === "/connect/peer.mjs") {
-          const bundle = fileURLToPath(new URL("../../env/dist/peer.mjs", import.meta.url));
-          if (!fs.existsSync(bundle)) throw new DeviceConnectionError("设备接入程序尚未构建，请先运行 pnpm build。", 503);
-          streamStaticFile(bundle, res, {
-            "content-type": "application/javascript; charset=utf-8",
-            "cache-control": "no-store",
-            "referrer-policy": "no-referrer",
-            "x-content-type-options": "nosniff",
-          });
-          return;
-        }
-      }
+      if (await handleMobileEntryRoutes({ req, res, pathname, readJsonBody, sendJson, requestOrigin }, devicesClusterRouteDeps)) return;
 
       if (req.method === "POST" && pathname === "/api/devices/pair") {
         const body = await readJsonBody(req, 32 * 1024);
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new DeviceConnectionError("配对请求无效。");
         res.setHeader("cache-control", "no-store");
         const topology = isClusterActive() ? devices.buildClusterTopology(actualPort, requestOrigin(req)) : undefined;
-        sendJson(res, 200, devices.pair(body, topology));
+        sendJson(res, 200, devices.pair(body, topology, peerHubRoutes));
         return;
       }
 
-      if (pathname === "/_kulo/cluster/status" && req.method === "GET") {
+      if (req.method === "GET" && (pathname === "/api/cluster/node/status" || pathname === "/_kulo/cluster/status")) {
         const authHeader = typeof req.headers[CLUSTER_AUTH_HEADER] === "string" ? req.headers[CLUSTER_AUTH_HEADER] : undefined;
         const auth = clusterNonceGuard.verifyAndConsume({
           headerValue: authHeader,
@@ -1500,8 +1411,18 @@ export async function startKuloHubServer(
       }
 
       if (pathname.startsWith("/api/")) {
-        if (!isAuthorizedHttp(req, parsedUrl)) {
-          sendJson(res, 401, { error: "Unauthorized" });
+        const authority = requestAuthority(req, parsedUrl);
+        const routeCtx: HubHttpRouteContext = {
+          hub, req, res, parsedUrl, pathname, authority, readJsonObject, readJsonBody, sendJson,
+          requestOrigin, currentDevice, hasLocalDeviceControl, hasOwnerHubControl, conversationQueryContext,
+          isHubSecret: (candidate) => [authToken, ...Object.values(hub.config.envTokens ?? {})].some((token) => Boolean(token) && token === candidate.trim()),
+          openNativePermissionSettings: (kind) => options.openNativePermissionSettings ? options.openNativePermissionSettings(kind) : openNativePermissionSettings(kind),
+        };
+        if (await handleWatchClientRoutes(routeCtx, { devices, clientEvents, apnsRuntime, publishClientSnapshot, transportRoute })) return;
+        if (!authority.principalId) {
+          const forbiddenQuery = isMobileConnector(req) && parsedUrl.searchParams.has("token") &&
+            (pathname.startsWith("/api/mobile/push/") || req.method !== "GET" && req.method !== "HEAD");
+          sendJson(res, forbiddenQuery ? 403 : 401, { error: forbiddenQuery ? "Forbidden" : "Unauthorized" });
           return;
         }
         if (
@@ -1513,14 +1434,6 @@ export async function startKuloHubServer(
           sendJson(res, 503, { error: "主机正在切换，请稍候。", code: "cluster_handover_in_progress" });
           return;
         }
-        const authority = requestAuthority(req, parsedUrl);
-        const routeCtx: HubHttpRouteContext = {
-          hub, req, res, parsedUrl, pathname, authority, readJsonObject, readJsonBody, sendJson,
-          requestOrigin, currentDevice, hasLocalDeviceControl, hasOwnerHubControl, conversationQueryContext,
-          isHubSecret: (candidate) => [authToken, ...Object.values(hub.config.envTokens ?? {})].some((token) => Boolean(token) && token === candidate.trim()),
-          openNativePermissionSettings: (kind) => options.openNativePermissionSettings ? options.openNativePermissionSettings(kind) : openNativePermissionSettings(kind),
-        };
-
         for (const handleRoute of apiRouteHandlers) {
           if (await handleRoute(routeCtx)) return;
         }
@@ -1619,14 +1532,33 @@ export async function startKuloHubServer(
 
   const handleUpgrade = (req: http.IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
     const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-
-    if (parsedUrl.pathname === "/ws/computer-preview") {
-      const principal = authenticatedDevice(req, parsedUrl);
-      let sameOrigin = true;
-      if (req.headers.origin) {
-        try { sameOrigin = new URL(req.headers.origin).origin === new URL(requestOrigin(req)).origin; } catch { sameOrigin = false; }
+    if (parsedUrl.pathname === "/ws/relay") return relayBridge.handleUpgrade(req, socket, head);
+    const voiceRoute = /^\/api\/voice\/calls\/([^/]+)\/socket$/.exec(parsedUrl.pathname);
+    if (voiceRoute || parsedUrl.pathname === "/ws/client" || parsedUrl.pathname === "/ws/computer-preview") {
+      if (hasProxyForwardingHeaders(req, isMobileConnector(req))) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n"); socket.destroy(); return;
       }
-      if (closing || !principal || !sameOrigin) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); socket.destroy(); return; }
+      const principal = authenticatedDevice(req, parsedUrl);
+      if (!principal || !isSameOriginHttpRequest(req, requestOrigin)) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); socket.destroy(); return;
+      }
+      if (parsedUrl.pathname === "/ws/client") {
+        clientWss.handleUpgrade(req, socket, head, (ws) => clientWss.emit("connection", ws, req));
+        return;
+      }
+      if (voiceRoute) {
+        voiceWss.handleUpgrade(req, socket, head, (ws) => {
+          const id = decodeURIComponent(voiceRoute[1]!);
+          voiceClients.set(ws, { id, principal });
+          ws.once("close", () => voiceClients.delete(ws));
+          void hub.voiceCalls.attach(id, principal, ws).catch((error: unknown) => {
+            if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: hub.connectionManager.redact(error instanceof Error ? error.message : "通话连接失败。") }));
+            ws.close(1011, "Voice connection failed");
+          });
+        });
+        return;
+      }
+      if (closing) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); socket.destroy(); return; }
       const topicId = parsedUrl.searchParams.get("topicId") ?? "root";
       if (!topicId || topicId.length > 160 || /[\x00-\x20\x7f]/.test(topicId)) { socket.write("HTTP/1.1 400 Bad Request\r\n\r\n"); socket.destroy(); return; }
       if ([...previewClients.values()].filter((client) => client.principal === principal).length >= 4) {
@@ -1643,26 +1575,6 @@ export async function startKuloHubServer(
       return;
     }
 
-    const voiceRoute = /^\/api\/voice\/calls\/([^/]+)\/socket$/.exec(parsedUrl.pathname);
-    if (voiceRoute) {
-      const principal = authenticatedDevice(req, parsedUrl);
-      let sameOrigin = true;
-      if (req.headers.origin) {
-        try { sameOrigin = new URL(req.headers.origin).host === req.headers.host; } catch { sameOrigin = false; }
-      }
-      if (!principal || !sameOrigin) { socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); socket.destroy(); return; }
-      voiceWss.handleUpgrade(req, socket, head, (ws) => {
-        const id = decodeURIComponent(voiceRoute[1]!);
-        voiceClients.set(ws, { id, principal });
-        ws.once("close", () => voiceClients.delete(ws));
-        void hub.voiceCalls.attach(id, principal, ws).catch((error: unknown) => {
-          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: hub.connectionManager.redact(error instanceof Error ? error.message : "通话连接失败。") }));
-          ws.close(1011, "Voice connection failed");
-        });
-      });
-      return;
-    }
-
     if (parsedUrl.pathname === "/ws/mobile-probe") {
       const token = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
       const role = parsedUrl.searchParams.get("role");
@@ -1671,22 +1583,6 @@ export async function startKuloHubServer(
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n"); socket.destroy(); return;
       }
       mobileProbeWss.handleUpgrade(req, socket, head, (ws) => mobileProbeWss.emit("connection", ws, req));
-      return;
-    }
-
-    if (parsedUrl.pathname === "/ws/client") {
-      let sameOrigin = true;
-      if (req.headers.origin) {
-        try { sameOrigin = new URL(req.headers.origin).origin === new URL(requestOrigin(req)).origin; } catch { sameOrigin = false; }
-      }
-      if (!isAuthorizedHttp(req, parsedUrl) || !sameOrigin) {
-        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      clientWss.handleUpgrade(req, socket, head, (ws) => {
-        clientWss.emit("connection", ws, req);
-      });
       return;
     }
 
@@ -1726,11 +1622,11 @@ export async function startKuloHubServer(
       }
     }
   }
-  await listenOn(host, requestedPort).catch((error) => { closeStreams(); throw error; });
+  await listenOn(host, requestedPort).catch(async (error) => { await closeStreams(); throw error; });
 
   const addr = httpServer.address();
   if (!addr || typeof addr === "string") {
-    closeStreams();
+    await closeStreams();
     throw new Error("Failed to resolve KuloHubServer listening port");
   }
   actualPort = addr.port;
@@ -1749,12 +1645,13 @@ export async function startKuloHubServer(
       });
       hub.mcpApps.setSandboxProxy(mcpAppSandboxProxy);
     } catch (error) {
-      closeStreams();
+      await closeStreams();
       httpServer.closeAllConnections();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       throw error;
     }
   }
+  if (!devices.enabled || !devices.isLocalPublicAccessEnabled()) await publicIngress.stop();
   if (devices.enabled) {
     void sshDevices.restore(devices.sshRecords).catch((error: unknown) => {
       console.error("恢复 SSH 设备失败:", error instanceof Error ? error.message : String(error));
@@ -1785,15 +1682,13 @@ export async function startKuloHubServer(
     },
     reloadApnsFromDisk: () => apnsRuntime.reloadFromDisk(),
     close: async () => {
-      closing = true;
-      closeStreams();
+      await closeStreams();
       hub.mcpApps.setSandboxProxy(undefined);
       if (mcpAppSandboxProxy) { await mcpAppSandboxProxy.close().catch(() => {}); mcpAppSandboxProxy = undefined; }
       cancelMobileConnectorRestore();
       fenceMonitor.stop();
       hub.setOnClusterDirty(undefined);
       devices.setOnWrite(undefined);
-      hub.envManager.setClusterHandlers(undefined);
       await clusterSync.close();
       hub.bindDeviceController(undefined);
       await mobileConnector.close();

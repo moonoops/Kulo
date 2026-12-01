@@ -1,6 +1,6 @@
-import type { DevicePeerConfig, DeviceRoleTransition } from "@kulo/protocol";
+import { isValidSpkiSha256, parseDeviceJoinInput, type DevicePeerConfig, type DeviceRoleTransition, type ParsedDeviceJoinInput } from "@kulo/protocol";
 import { randomBytes } from "node:crypto";
-import { discoverDevicePeer, DevicePeerInUseError, localPeerProxyToken, waitForPeerReady } from "@kulo/env";
+import { discoverDevicePeer, DevicePeerInUseError, localPeerProxyToken, normalizePeerHubUrl, waitForPeerReady } from "@kulo/env";
 import type { TuiChatOptions } from "./tui-chat.js";
 
 export function cliFlag(args: readonly string[], flag: string): string | undefined {
@@ -10,6 +10,33 @@ export function cliFlag(args: readonly string[], flag: string): string | undefin
     return value && !value.startsWith("--") ? value : undefined;
   }
   return args.find((value) => value.startsWith(`${flag}=`))?.slice(flag.length + 1);
+}
+
+function cliSpki(args: readonly string[]): string | undefined {
+  const pin = cliFlag(args, "--spki");
+  if ((pin !== undefined || args.includes("--spki")) && !isValidSpkiSha256(pin)) {
+    throw new Error("--spki 需要 64 位小写十六进制主脑公钥指纹。");
+  }
+  return pin;
+}
+
+function savedHubPin(config: DevicePeerConfig): string | undefined {
+  if (config.hubSpkiSHA256 !== undefined) return config.hubSpkiSHA256;
+  const primary = config.cluster?.hubs.find((hub) => hub.nodeId === config.cluster?.primaryNodeId);
+  if (primary?.urls.includes(config.hubUrl) || primary?.endpoints?.some((endpoint) => endpoint.origin === config.hubUrl)) {
+    return primary.spkiSHA256;
+  }
+}
+
+export function cliJoinInput(args: readonly string[], previous: DevicePeerConfig | null): ParsedDeviceJoinInput {
+  const hubUrl = cliFlag(args, "--hub");
+  const inviteToken = cliFlag(args, "--invite");
+  if (!hubUrl || !inviteToken) throw new Error("请提供 --hub 主脑地址和 --invite 配对凭证。");
+  const explicitPin = cliSpki(args);
+  const savedPin = previous?.hubUrl.startsWith("https://") && previous.hubUrl === normalizePeerHubUrl(hubUrl)
+    ? savedHubPin(previous) : undefined;
+  const pin = explicitPin ?? savedPin;
+  return pin === undefined ? { hubUrl, inviteToken } : parseDeviceJoinInput(hubUrl, inviteToken, pin);
 }
 
 function localPort(args: readonly string[]): number | undefined {
@@ -30,7 +57,7 @@ export interface JoinedDeviceProcess {
 
 export interface DeviceLaunchDependencies {
   readConfig(): DevicePeerConfig | null;
-  stage(options: { hubUrl: string; inviteToken: string; rootDir?: string }): Promise<DevicePeerConfig>;
+  stage(options: ParsedDeviceJoinInput & { rootDir?: string }): Promise<DevicePeerConfig>;
   activate(config: DevicePeerConfig): void;
   findRunning(config: DevicePeerConfig, port?: number): Promise<{ url: string } | null>;
   confirmRunning(config: DevicePeerConfig): Promise<void>;
@@ -64,9 +91,13 @@ export async function confirmRunningPeer(discover: () => Promise<{ url: URL; sta
 /** Re-prove the local listener after a role switch before sending its management credential. */
 export async function joinRunningHub(
   discover: () => Promise<URL | undefined>,
-  input: { hubUrl: string; inviteToken: string; rootDir?: string },
+  input: ParsedDeviceJoinInput & { rootDir?: string },
   confirmInterrupt: (message: string) => Promise<boolean>,
 ): Promise<URL> {
+  // A legacy runtime rejects the three-field invitation instead of silently discarding an unfamiliar pin field.
+  const credentials = input.spkiSHA256 === undefined
+    ? { input: input.hubUrl, token: input.inviteToken }
+    : { input: `${input.hubUrl} ${input.inviteToken} ${input.spkiSHA256}` };
   let force = false;
   const endpoint = async () => {
     const url = await discover();
@@ -80,7 +111,7 @@ export async function joinRunningHub(
     const response = await fetch(new URL("/api/devices/join", source.url), {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
       headers: { ...source.headers, "content-type": "application/json", "x-kulo-transition-id": id },
-      body: JSON.stringify({ input: input.hubUrl, token: input.inviteToken, rootDir: input.rootDir, force }),
+      body: JSON.stringify({ ...credentials, rootDir: input.rootDir, force }),
     }).catch(() => undefined); // A listener swap may race its acknowledgement.
     if (response && response.status !== 202) {
       const result = await response.json().catch(() => ({})) as { code?: string; error?: string };
@@ -135,15 +166,13 @@ export async function runJoinedDeviceCommand(
 
   let config: DevicePeerConfig | null;
   if (command === "join") {
-    const hubUrl = cliFlag(args, "--hub");
-    const inviteToken = cliFlag(args, "--invite");
-    if (!hubUrl || !inviteToken) throw new Error("请提供 --hub 主脑地址和 --invite 配对凭证。");
     const previous = dependencies.readConfig();
+    const input = cliJoinInput(args, previous);
     if (previous && await dependencies.findRunning(previous, localPort(args))) {
       throw new Error("本机 Kulo 客户端仍在运行，请先退出客户端，再加入主脑。");
     }
     const rootDir = cliFlag(args, "--root");
-    config = await dependencies.stage({ hubUrl, inviteToken, ...(rootDir ? { rootDir } : {}) });
+    config = await dependencies.stage({ ...input, ...(rootDir ? { rootDir } : {}) });
   } else {
     config = dependencies.readConfig();
   }
@@ -273,17 +302,25 @@ export function resolveChatConnection(
   args: readonly string[],
   environment: { KULO_AUTH_TOKEN?: string },
   readConfig: () => DevicePeerConfig | null,
-): Pick<TuiChatOptions, "wsUrl" | "authToken"> {
+): Pick<TuiChatOptions, "wsUrl" | "authToken" | "spkiSHA256"> {
   const explicitUrl = cliFlag(args, "--url");
   const explicitToken = cliFlag(args, "--token");
-  if (explicitUrl) {
-    return { wsUrl: explicitUrl, authToken: explicitToken ?? environment.KULO_AUTH_TOKEN };
-  }
-  const config = readConfig();
+  const explicitPin = cliSpki(args);
+  const config = explicitUrl ? null : readConfig();
+  let wsUrl = explicitUrl || "ws://127.0.0.1:7788/ws/client";
+  let savedPin: string | undefined;
   if (config) {
     const url = new URL("/ws/client", config.hubUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    return { wsUrl: url.toString(), authToken: explicitToken ?? config.clientToken };
+    wsUrl = url.toString();
+    if (url.protocol === "wss:") savedPin = savedHubPin(config);
   }
-  return { wsUrl: "ws://127.0.0.1:7788/ws/client", authToken: explicitToken ?? environment.KULO_AUTH_TOKEN };
+  if (explicitPin !== undefined && new URL(wsUrl).protocol !== "wss:") {
+    throw new Error("--spki 需要使用 wss:// 主脑地址。");
+  }
+  if (savedPin !== undefined && explicitPin !== undefined && savedPin !== explicitPin && explicitToken === undefined) {
+    throw new Error("指定指纹与已保存的主脑指纹不一致，请核对后重新配对。");
+  }
+  const spkiSHA256 = explicitPin ?? savedPin;
+  return { wsUrl, authToken: explicitToken ?? config?.clientToken ?? environment.KULO_AUTH_TOKEN, ...(spkiSHA256 && { spkiSHA256 }) };
 }

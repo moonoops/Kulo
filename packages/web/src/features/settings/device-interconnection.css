@@ -247,11 +247,11 @@
     padding: var(--kulo-space-4);
   }
 
-  .kulo-device-card-identity {
+  .kulo-device-card-identity:not([data-device-kind="watchos"]) {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  .kulo-device-card-identity .kulo-device-icon {
+  .kulo-device-card-identity:not([data-device-kind="watchos"]) .kulo-device-icon {
     display: none;
   }
 

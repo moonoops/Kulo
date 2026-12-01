@@ -13,7 +13,7 @@ export function chatRoutingData(entry: EntryRecord | undefined) {
   const source = data?.source as unknown as Partial<ChatMessageSource> | undefined;
   return {
     source: source && typeof source.deviceId === "string" && typeof source.name === "string" &&
-      (source.kind === "computer" || source.kind === "android" || source.kind === "ios") ? source as ChatMessageSource : undefined,
+      (source.kind === "computer" || source.kind === "android" || source.kind === "ios" || source.kind === "watchos") ? source as ChatMessageSource : undefined,
     targetDeviceId: typeof data?.targetDeviceId === "string" ? data.targetDeviceId : undefined,
     requestId: typeof data?.requestId === "string" ? data.requestId : undefined,
     text: typeof data?.text === "string" ? data.text : undefined,

@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { TLSSocket } from "node:tls";
 import {
   ApnsPushConfigUpdateRequestSchema, ApnsPushConfigViewSchema, ApnsTestPushRequestSchema,
-  ApnsTestPushResponseSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterRequestSchema,
+  ApnsTestPushResponseSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterWireRequestSchema,
   MobilePushRegisterResponseSchema, MobilePushStatusViewSchema,
 } from "@kulo/protocol";
 import type { ApnsPushRuntime } from "../apns-runtime.js";
@@ -44,7 +44,7 @@ function assertTrustedMobile(ctx: ApnsRouteContext, deps: ApnsRouteDeps): void {
   const auth = ctx.authority;
   if (!auth.isVerifiedMobileConnector || !auth.isTrustedMobilePeer || auth.authSource !== "bearer"
     || auth.isSshPrincipal || ctx.parsedUrl.searchParams.has("token")) {
-    throw new DeviceConnectionError("请通过已配对手机的安全连接访问。", 403, "mobile_tls_required");
+    throw new DeviceConnectionError("请通过已配对移动设备的安全连接访问。", 403, "mobile_tls_required");
   }
 }
 
@@ -133,7 +133,7 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
       }
       sendJson(res, 200, ApnsTestPushResponseSchema.parse(await runtime.sendTestPush(input)));
     } else if (route === "register" && req.method === "POST") {
-      const registered = store.registerDevice(deviceId, parseRequest(MobilePushRegisterRequestSchema, body));
+      const registered = store.registerDevice(deviceId, parseRequest(MobilePushRegisterWireRequestSchema, body));
       sendJson(res, 200, MobilePushRegisterResponseSchema.parse(registered));
     } else if (route === "status") {
       sendJson(res, 200, MobilePushStatusViewSchema.parse(store.getStatus(deviceId)));

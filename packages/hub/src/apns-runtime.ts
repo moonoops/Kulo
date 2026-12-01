@@ -9,6 +9,7 @@ import {
 import { ApnsSender, fitApnsPayload, type ApnsPayload, type ApnsSendRequest, type ApnsSendResult } from "./apns-sender.js";
 import { ApnsStore, type StoredApnsDevice } from "./apns-store.js";
 import { DeviceConnectionError } from "./device-helpers.js";
+import type { MobilePresenceRegistry } from "./mobile-presence.js";
 
 type StoreOptions = ConstructorParameters<typeof ApnsStore>[0];
 type Credentials = NonNullable<ReturnType<ApnsStore["getCredentials"]>>;
@@ -25,7 +26,11 @@ interface ApnsEventListener {
 export interface ApnsRuntimeOptions {
   stateDir: string;
   hubId: string;
-  devices: StoreOptions["devices"] & { readonly enabled: boolean };
+  devices: StoreOptions["devices"] & {
+    readonly enabled: boolean;
+    readonly mobilePresence?: Pick<MobilePresenceRegistry,
+      "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesCompanionGroup">;
+  };
   connectionManager: StoreOptions["connectionManager"] & { redact(text: string): string };
   subscribe(listener: ApnsEventListener): () => void;
   getCurrentTicketBoard(): { tickets: TicketCardView[] };
@@ -49,7 +54,7 @@ type Queued = { collapseId: string; run(): Promise<Attempt>; settle(result: Atte
 type Queue = { active: Set<string>; pending: Queued[] };
 type Alert = {
   id: string; category: ApnsPushCategory; destination: ApnsPushDestination; collapseId: string; createdAt: number;
-  title?: string; subtitle?: string; summary?: string; situationKey?: string; breakthrough?: boolean; urgent?: boolean;
+  title?: string; subtitle?: string; summary?: string; dedupeKey?: string; breakthrough?: boolean; urgent?: boolean;
   privateContext?: boolean; test?: boolean;
 };
 type Localized = readonly [en: string, zh: string];
@@ -212,9 +217,13 @@ export class ApnsPushRuntime {
     socket.presence = state;
     socket.activeTopicId = activeTopicId;
     socket.lastActivityAt = this.#now();
-    if (state !== "foreground") return;
-    if (this.#loading) this.#pendingClears.add(socket.deviceId);
-    else this.#clearBadge(socket.deviceId);
+    if (state === "foreground") this.onDeviceForeground(socket.deviceId);
+  }
+
+  onDeviceForeground(id: string): void {
+    if (this.#closed || !this.#ports.devices.isMobilePrincipal(id)) return;
+    if (this.#loading) this.#pendingClears.add(id);
+    else this.#clearBadge(id);
   }
 
   #clearBadge(id: string): void {
@@ -225,14 +234,14 @@ export class ApnsPushRuntime {
 
   isDeviceOnline(id: string): boolean {
     for (const [ws, socket] of this.#sockets) if (socket.deviceId === id && ws.readyState === 1) return true;
-    return false;
+    return this.#ports.devices.mobilePresence?.isOnline(id) === true;
   }
 
   isDeviceActivelyForeground(id: string, now = this.#now()): boolean {
     for (const [ws, socket] of this.#sockets) {
-      if (socket.deviceId === id && ws.readyState === 1 && socket.presence === "foreground" && now - socket.lastActivityAt <= 15_000) return true;
+      if (socket.deviceId === id && ws.readyState === 1 && socket.presence === "foreground" && now - socket.lastActivityAt < 15_000) return true;
     }
-    return false;
+    return this.#ports.devices.mobilePresence?.isActivelyForeground(id, now) === true;
   }
 
   onDeviceRemoved(id: string): void {
@@ -274,9 +283,9 @@ export class ApnsPushRuntime {
     const topic = this.#topics.get(event.topicId);
     this.#broadcastAlert({
       id: event.id, category: event.kind, destination: { kind: "topic", hubId: this.#ports.hubId, topicId: event.topicId },
-      collapseId: notificationCollapseId("hub", event.id), createdAt: event.createdAt, summary: event.summary,
+      collapseId: notificationCollapseId("hub", event.dedupeKey || event.id), createdAt: event.createdAt, summary: event.summary,
       subtitle: event.topicTitle || (event.topicId === "root" ? undefined : topic?.title),
-      situationKey: event.dedupeKey?.startsWith("situation:") ? event.dedupeKey : undefined,
+      dedupeKey: event.dedupeKey,
       urgent: event.kind === "attention_required" || event.urgency === "critical" || event.urgency === "high",
       breakthrough: event.breakthroughForeground,
     });
@@ -292,7 +301,7 @@ export class ApnsPushRuntime {
       this.#broadcastAlert({
         id, category: "proactive_topic", collapseId: notificationCollapseId("hub", id), createdAt: topic.createdAt,
         destination: { kind: "topic", hubId: this.#ports.hubId, topicId: topic.id }, subtitle: topic.title,
-        summary: topic.lastMessagePreview, situationKey: topic.situationId ? "situation:" + topic.situationId : undefined,
+        summary: topic.lastMessagePreview, dedupeKey: topic.situationId ? "situation:" + topic.situationId : undefined,
       });
     }
   }
@@ -332,14 +341,31 @@ export class ApnsPushRuntime {
     for (const device of this.store.listDevices()) void this.#alert(device, alert);
   }
 
+  #companionHandlesAlert(device: StoredApnsDevice, breakthrough = false): boolean {
+    const phoneId = device.platform === "watchos" ? device.companionDeviceId : undefined;
+    if (!phoneId || this.#ports.devices.mobileIdentity?.(phoneId)?.platform !== "ios") return false;
+    if (!breakthrough && this.isDeviceActivelyForeground(phoneId)) return true;
+    return this.store.getStatus(phoneId).apnsReady &&
+      !this.#ports.devices.mobilePresence?.isWatchConfirmedDetached(device.deviceId, phoneId, this.#now());
+  }
+
   #alert(device: StoredApnsDevice, alert: Alert): Promise<Attempt> {
-    const eligible = () => alert.test || ((!this.isDeviceActivelyForeground(device.deviceId) || alert.breakthrough) &&
-      !this.store.getDevice(device.deviceId)?.mutedCategories?.includes(alert.category));
+    const eligible = () => {
+      const current = this.store.getDevice(device.deviceId);
+      if (!current) return false;
+      if (alert.test) return true;
+      if (current.mutedCategories?.includes(alert.category) ||
+          (!alert.breakthrough && this.isDeviceActivelyForeground(current.deviceId)) ||
+          this.#companionHandlesAlert(current, alert.breakthrough)) return false;
+      const { destination } = alert;
+      const readAt = destination.kind === "topic" ? this.#ports.devices.mobilePresence?.topicReadAt(current.deviceId, destination.topicId) : undefined;
+      return readAt === undefined || readAt < alert.createdAt;
+    };
     if (!eligible()) return Promise.resolve(suppressed);
     return this.#queueSend(device, deviceBinding(device), alert.collapseId, alert.createdAt, {
-      permitted: () => Boolean(eligible()),
+      permitted: eligible,
       build: (current, credentials) => {
-        const recentKeys = [alert.id, ...(alert.situationKey ? [alert.situationKey] : [])].map(key => current.deviceId + "\0" + key);
+        const recentKeys = [alert.id, ...(alert.dedupeKey ? [alert.dedupeKey] : [])].map(key => current.deviceId + "\0" + key);
         if (recentKeys.some(key => this.#now() - (this.#recent.get(key) ?? -Infinity) <= eventTtl)) return;
         const { destination } = alert;
         const privateContext = alert.privateContext || (destination.kind === "topic"
@@ -355,6 +381,8 @@ export class ApnsPushRuntime {
             body: text(preview === "full" && alert.summary ? alert.summary : localized(current,
               preview === "none" ? genericNotice : alert.test ? ["Test notification received.", "已收到测试推送。"] : notices[alert.category])),
           },
+          category: alert.category === "ticket_attention" ? "KULO_TICKET_ATTENTION"
+            : alert.category === "proactive_topic" ? "KULO_PROACTIVE_PUSH" : "KULO_HUB_NOTIFICATION",
           sound: "default", badge, "mutable-content": 0,
           "thread-id": destination.kind === "task" ? "task:" + destination.ticketId : "topic:" + destination.topicId,
           "interruption-level": alert.urgent || alert.breakthrough ? "time-sensitive" : "active",
@@ -383,7 +411,7 @@ export class ApnsPushRuntime {
     const createdAt = card?.updatedAt ?? this.#now();
     const collapseId = notificationCollapseId("hub", "activity." + id);
     for (const device of this.store.listDevices()) {
-      if (this.isDeviceActivelyForeground(device.deviceId)) continue;
+      if (this.isDeviceActivelyForeground(device.deviceId) || this.#companionHandlesAlert(device)) continue;
       const activity = device.liveActivities[id];
       if (!activity && !(attentionTransition && device.supportsLiveActivities !== false && device.pushToStartToken &&
           !device.mutedCategories?.includes("ticket_attention"))) continue;
@@ -393,10 +421,10 @@ export class ApnsPushRuntime {
       const event = !activity ? "start" : card && !terminal(card) ? "update" : "end";
       void this.#queueSend(device, binding, collapseId, createdAt, {
         permitted: () => {
-          if (this.isDeviceActivelyForeground(device.deviceId)) return false;
-          if (event !== "start") return true;
           const current = this.store.getDevice(device.deviceId);
-          return needsAttention(this.#tickets.get(id)) && !!current && current.supportsLiveActivities !== false &&
+          if (!current || this.isDeviceActivelyForeground(device.deviceId) || this.#companionHandlesAlert(current)) return false;
+          if (event !== "start") return true;
+          return needsAttention(this.#tickets.get(id)) && current.supportsLiveActivities !== false &&
             !current.liveActivities[id] && !current.mutedCategories?.includes("ticket_attention");
         },
         build: (current, credentials) => this.#activityPayload(event, id, card, current, privateAtPublication ? "none" : credentials.contentPreview),
@@ -444,6 +472,33 @@ export class ApnsPushRuntime {
     }
   }
 
+  onTopicsRead(sourceDeviceId: string, advancedTopicIds: readonly string[]): void {
+    if (this.#closed || !advancedTopicIds.length) return;
+    if (this.#loading) {
+      void this.ready.then(() => this.onTopicsRead(sourceDeviceId, advancedTopicIds), () => { /* Load failures are reported by #load. */ });
+      return;
+    }
+    if (!this.#canDispatch() || !this.store.getCredentials()) return;
+    const now = this.#now();
+    for (const device of this.store.listDevices()) void this.#sendReadHints(sourceDeviceId, device, advancedTopicIds, now);
+  }
+
+  async #sendReadHints(sourceId: string, device: StoredApnsDevice, topicIds: readonly string[], now: number): Promise<void> {
+    const permitted = () => this.#ports.devices.mobilePresence?.sharesCompanionGroup(sourceId, device.deviceId) === true;
+    const binding = deviceBinding(device);
+    // A full cursor snapshot can exceed the pending queue. Leave capacity for user-visible alerts.
+    for (const clearedTopicId of topicIds) {
+      if (!permitted()) return;
+      const result = await this.#queueSend(device, binding, notificationCollapseId("hub", "topic-read." + clearedTopicId), now, {
+        permitted,
+        build: () => ({ aps: { "content-available": 1 }, kulo: {
+          v: 1, hubId: this.#ports.hubId, kind: "sync_hint", clearedTopicId, createdAt: now,
+        } }),
+      });
+      if (result.reason === "DeviceNotReady" || result.reason === "DispatchSuppressed") return;
+    }
+  }
+
   async sendTestPush(input: ApnsTestPushRequest): Promise<ApnsTestPushResponse> {
     await this.ready;
     if (!this.store.getCredentials()) throw new DeviceConnectionError("APNs is not configured.", 409, "apns_not_configured");
@@ -467,18 +522,21 @@ export class ApnsPushRuntime {
   }): Promise<Attempt> {
     const id = device.deviceId;
     const credentials = this.store.getCredentials();
-    if (!credentials || !this.#canDispatch() || credentials.bundleId !== device.bundleId ||
+    if (!credentials || !this.#canDispatch() || !this.store.matchesBundle(device) ||
         (credentials.keyScope !== "both" && credentials.keyScope !== binding.environment)) {
       return Promise.resolve({ ok: false, reason: "DeviceNotReady" });
     }
-    const current = () => this.#canDispatch() && this.store.credentialGeneration === credentials.generation &&
-      this.#ports.devices.isMobilePrincipal(id) && matchesBinding(this.store.getDevice(id), binding);
+    const current = () => {
+      const currentDevice = this.store.getDevice(id);
+      return this.#canDispatch() && this.store.credentialGeneration === credentials.generation &&
+        this.#ports.devices.isMobilePrincipal(id) && !!currentDevice && this.store.matchesBundle(currentDevice) && matchesBinding(currentDevice, binding);
+    };
     const shouldSend = () => current() && !!this.store.getCredentials() && job.permitted() && this.#now() - createdAt <= eventTtl;
     return this.#enqueue(id, collapseId, async () => {
       if (!shouldSend()) return suppressed;
       const payload = job.build(this.store.getDevice(id)!, credentials);
       if (!payload) return suppressed;
-      const request: ApnsSendRequest = { token: binding.token, environment: binding.environment, payload: fitApnsPayload(payload),
+      const request: ApnsSendRequest = { token: binding.token, bundleId: device.bundleId, environment: binding.environment, payload: fitApnsPayload(payload),
         collapseId, createdAt, expiration: job.expiration, shouldSend };
       let result = await this.#sender.send(credentials, request);
       let environment = binding.environment;

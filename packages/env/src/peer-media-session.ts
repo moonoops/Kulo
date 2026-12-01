@@ -14,13 +14,17 @@ const CLEAR_MEDIA_COOKIE = `${COOKIE_NAME}=; Path=/api/uploads/; HttpOnly; SameS
 interface PeerMediaSessionEntry {
   upstreamCookie: string;
   expiresAt: number;
-  hubOrigin: string;
+  hubScope: string;
   generation: number;
 }
 
 export interface ResolvedPeerMediaRead {
   handle: string;
   upstreamCookie: string;
+}
+
+export function getHubScope(hubOrigin: string, hubId?: string, primaryNodeId?: string): string {
+  return hubId ? `${hubId}:${primaryNodeId ?? "single"}` : hubOrigin;
 }
 
 export function isReadableMediaUploadRoute(method: string | undefined, pathname: string): boolean {
@@ -53,6 +57,7 @@ function extractUpstreamMediaCookieId(setCookieHeader: string | string[] | undef
 
 export class PeerMediaSessionStore {
   readonly #sessions = new Map<string, PeerMediaSessionEntry>();
+  readonly #boundScopes = new Map<string, string>();
   readonly #now: () => number;
   #generation = 0;
 
@@ -70,7 +75,19 @@ export class PeerMediaSessionStore {
 
   invalidateAll(): void {
     this.#sessions.clear();
+    this.#boundScopes.clear();
     this.#generation += 1;
+  }
+
+  /** The caller has verified both scopes refer to the same primary. */
+  bindHubScope(previousScope: string, newScope: string): void {
+    if (previousScope === newScope) return;
+    // Keep earlier scopes for mint requests that were already in flight when identity was learned.
+    for (const [alias, scope] of this.#boundScopes) {
+      if (scope === previousScope) this.#boundScopes.set(alias, newScope);
+    }
+    this.#boundScopes.delete(newScope);
+    this.#boundScopes.set(previousScope, newScope);
   }
 
   evict(handle: string): void {
@@ -83,9 +100,10 @@ export class PeerMediaSessionStore {
   }
 
   resolveForRead(
-    request: http.IncomingMessage,
+    request: Pick<http.IncomingMessage, "method" | "headers">,
     pathname: string,
     activeHubOrigin: string,
+    hubScope: string = activeHubOrigin,
   ): ResolvedPeerMediaRead | undefined {
     if (!isReadableMediaUploadRoute(request.method, pathname)) return undefined;
     const handle = this.parseHandle(request.headers.cookie);
@@ -94,7 +112,7 @@ export class PeerMediaSessionStore {
     if (!entry) return undefined;
     if (
       entry.generation !== this.#generation ||
-      entry.hubOrigin !== activeHubOrigin ||
+      (this.#boundScopes.get(entry.hubScope) ?? entry.hubScope) !== hubScope ||
       entry.expiresAt <= this.#now()
     ) {
       this.#sessions.delete(handle);
@@ -107,6 +125,7 @@ export class PeerMediaSessionStore {
     setCookieHeader: string | string[] | undefined;
     bodyJson: unknown;
     hubOrigin: string;
+    hubScope?: string;
     expectedGeneration: number;
   }): string | undefined {
     if (input.expectedGeneration !== this.#generation) return undefined;
@@ -136,7 +155,7 @@ export class PeerMediaSessionStore {
     this.#sessions.set(handle, {
       upstreamCookie: `${COOKIE_NAME}=${upstreamId}`,
       expiresAt,
-      hubOrigin: input.hubOrigin,
+      hubScope: input.hubScope ?? input.hubOrigin,
       generation: this.#generation,
     });
     return `${COOKIE_NAME}=${handle}; Path=/api/uploads/; HttpOnly; SameSite=Strict; Max-Age=${ttlSec}`;
@@ -148,6 +167,7 @@ export interface ProxyPeerHttpOptions {
   response: http.ServerResponse;
   target: URL;
   activeHub: URL;
+  hubScope?: string;
   clientToken: string;
   httpAgent: http.Agent;
   httpsAgent: https.Agent;
@@ -163,6 +183,7 @@ export function proxyPeerHttpRequest(options: ProxyPeerHttpOptions): void {
     response,
     target,
     activeHub,
+    hubScope,
     clientToken,
     httpAgent,
     httpsAgent,
@@ -173,7 +194,7 @@ export function proxyPeerHttpRequest(options: ProxyPeerHttpOptions): void {
   } = options;
 
   target.searchParams.delete("token");
-  const isHttps = activeHub.protocol === "https:";
+  const isHttps = target.protocol === "https:";
   const transport = isHttps ? https : http;
   const agentForRequest = isHttps ? httpsAgent : httpAgent;
   const isMediaSessionMint = request.method === "POST" && target.pathname === "/api/media/session";
@@ -255,6 +276,7 @@ export function proxyPeerHttpRequest(options: ProxyPeerHttpOptions): void {
             setCookieHeader: rawSetCookie,
             bodyJson: parsedBody,
             hubOrigin: hubOriginBefore,
+            hubScope,
             expectedGeneration: generationBefore,
           });
           if (mintedCookie) {

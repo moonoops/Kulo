@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   isAuthorityHigher,
+  type AuthorityTuple,
   type ClusterConflictBackupNotice,
   type ClusterHubEndpoint,
   type ClusterNodeStatus,
@@ -16,6 +17,8 @@ import {
   type ClusterSyncStatus,
   type ClusterTopology,
   type DevicePeerConfig,
+  type MobileConnectionCandidate,
+  type NodePublicAccessConfig,
 } from "@kulo/protocol";
 import {
   CLUSTER_AUTH_HEADER,
@@ -25,6 +28,7 @@ import {
   probeUrlsHappyEyeballs,
   readClusterMembership,
   readOrCreateNodeIdentity,
+  readPeerConfig,
   removePeerConfig,
   saveClusterMembership,
   savePeerConfig,
@@ -47,6 +51,11 @@ import {
   readSyncMeta,
   type ClusterSyncVaultPayload,
 } from "./cluster-sync.js";
+import {
+  buildDemotedHubList, buildDemotedPeerConfig, demotedPublicAccess, ensureStandbyTlsIdentity,
+  storedNodeTransport, syncTlsIdentityFromVaultToHub, syncTlsIdentityToVault, type StoredDeviceLite,
+} from "./cluster-tls-identity.js";
+import { clusterNodeUrls, fetchClusterNode } from "./cluster-sync-transport.js";
 import { MANAGED_IDENTITY_DIRECTORY_KEY } from "./identity-files.js";
 import { verifyStagedHealthMeta } from "./cluster-sync-extras.js";
 import {
@@ -105,6 +114,7 @@ export function resolveClusterPaths(
 /** Absolute paths to add to `extraProtectedPaths` so Workers & ExternalAgents cannot read cluster secrets (P0-8). */
 export function getClusterProtectedPaths(paths: ClusterPaths): string[] {
   return [
+    path.join(paths.dataDir, "tls-identities"),
     paths.standbyDir,
     paths.standaloneBackupsDir,
     paths.clusterConflictBackupsDir,
@@ -114,22 +124,6 @@ export function getClusterProtectedPaths(paths: ClusterPaths): string[] {
     paths.conflictNoticePath,
     paths.peerConfigPath,
   ];
-}
-
-interface StoredDeviceLite {
-  id: string;
-  name: string;
-  envToken: string;
-  clientToken: string;
-  rootDir: string;
-  pairedAt?: number;
-  standby?: boolean;
-  standbyPriority?: number;
-  syncToken?: string;
-  standbyPublicKey?: string;
-  identityPublicKey?: string;
-  listenPort?: number;
-  info?: { ips?: string[] };
 }
 
 interface DevicesFileLite {
@@ -143,6 +137,9 @@ interface DevicesFileLite {
   primaryNodeId?: string;
   preferredPrimaryNodeId?: string;
   identityPublicKey?: string;
+  mobileSpkiSHA256?: string;
+  mobileDirectEndpoints?: MobileConnectionCandidate[];
+  localPublicAccess?: NodePublicAccessConfig;
   revokedIds?: string[];
   devices: StoredDeviceLite[];
   [key: string]: unknown;
@@ -316,6 +313,16 @@ export async function applyReplicaForPromotion(
   if (!replicaDevices || replicaDevices.hubId !== replicaState.hubId) {
     throw new Error("备用副本缺少有效的集群设备配置。");
   }
+  const savedMembership = readClusterMembership(paths.clusterMembershipPath);
+  const existingMembership = savedMembership?.hubId === replicaState.hubId && savedMembership.nodeId === options.nodeId
+    ? savedMembership : undefined;
+  const existingHubMap = new Map((existingMembership?.hubs ?? []).map((h) => [h.nodeId, h]));
+  const replicaSelf = replicaDevices.devices.find((d) => d.id === options.nodeId && d.pairedAt);
+  const peer = replicaSelf?.publicAccess ? null : readPeerConfig(paths.peerConfigPath);
+  const localPublicAccess = replicaSelf?.publicAccess ?? (
+    peer?.deviceId === options.nodeId && (peer.hubId ?? peer.cluster?.hubId) === replicaState.hubId
+      ? peer.publicAccess : undefined
+  );
 
   const keys = await ensureLocalClusterKeys({
     dataDir: paths.dataDir,
@@ -366,13 +373,20 @@ export async function applyReplicaForPromotion(
 
   // Stage 2: Clean stale SQLite WAL/SHM/cache/backups & non-destructively copy replica -> hub/
   writeTransition("copying");
+  const publishedPin = replicaSelf?.mobileSpkiSHA256 ?? existingHubMap.get(options.nodeId)?.spkiSHA256;
+  const restoredPin = syncTlsIdentityFromVaultToHub(paths.dataDir, replicaState.hubId, paths.hubStateDir, publishedPin)
+    ?? (existingHubDevices?.hubId === replicaState.hubId
+      ? syncTlsIdentityToVault(paths.hubStateDir, paths.dataDir, replicaState.hubId, publishedPin) : undefined);
+  if (publishedPin && !restoredPin) {
+    throw new Error("找不到备用主机已公布的 TLS 身份，无法升为主机。");
+  }
   clearStalePromotionFiles(paths.hubStateDir);
   // Remove stale managed identity/skills/connection-runtime directories before copying exact replicated snapshot
   for (const dir of ["identity", "skills", "connection-runtime"] as const) fs.rmSync(path.join(paths.hubStateDir, dir), { recursive: true, force: true });
 
   const skipOnCopy = new Set([
     "replica-state.json", "connection-vault.json", "vault-envelope.enc", ".connection-vault.lock",
-    "devices.json", "uploads", ...CLUSTER_SYNC_SQLITE_WAL_SHM,
+    "devices.json", "uploads", "mobile-connect", "tls-identities", ...CLUSTER_SYNC_SQLITE_WAL_SHM,
   ]);
   copyTreeNonDestructive(replicaDir, paths.hubStateDir, { skipNames: skipOnCopy });
   if (!memoryMetaCheck.ok) {
@@ -442,23 +456,40 @@ export async function applyReplicaForPromotion(
 
   // Stage 4: Rewrite devices.json, cluster-membership.json, remove peer.json & transition log
   writeTransition("finalizing");
+  const { mobileSpkiSHA256: replicaHostPin, mobileDirectEndpoints: replicaHostEndpoints,
+    localPublicAccess: replicaHostAccess, ...replicaStateFields } = replicaDevices;
+  const replicaHostId = replicaDevices.localNodeId ?? replicaState.primaryNodeId;
   const nextDevices: DevicesFileLite = {
-    ...replicaDevices,
+    ...replicaStateFields,
     enabled: true,
     localNodeId: options.nodeId,
     primaryNodeId: options.nodeId,
     clusterEpoch: options.targetEpoch,
     identityPublicKey: keys.ed25519PublicKey,
+    ...(localPublicAccess ? { localPublicAccess } : {}),
     devices: replicaDevices.devices.map((d) => {
+      const pin = d.mobileSpkiSHA256 ?? (d.id === replicaHostId ? replicaHostPin : undefined) ?? existingHubMap.get(d.id)?.spkiSHA256;
+      const record = {
+        ...d,
+        ...(pin !== undefined && { mobileSpkiSHA256: pin }),
+        ...(d.id === replicaHostId && pin && pin === replicaHostPin && !d.mobileDirectEndpoints &&
+          replicaHostEndpoints && { mobileDirectEndpoints: replicaHostEndpoints }),
+      };
       if (d.id === options.nodeId) {
         return {
-          ...d,
+          ...record,
+          ...(restoredPin ? { mobileSpkiSHA256: restoredPin } : {}),
+          ...(localPublicAccess ? { publicAccess: localPublicAccess } : {}),
           standby: true,
           standbyPublicKey: keys.x25519PublicKey,
           identityPublicKey: keys.ed25519PublicKey,
         };
       }
-      return d;
+      if (d.id === replicaHostId) {
+        const priorAccess = d.publicAccess ?? replicaHostAccess;
+        if (priorAccess) return { ...record, publicAccess: demotedPublicAccess(priorAccess) };
+      }
+      return record;
     }),
   };
   const selfRec = nextDevices.devices.find((d) => d.id === options.nodeId);
@@ -467,8 +498,6 @@ export async function applyReplicaForPromotion(
   }
   writeJsonAtomic(path.join(paths.hubStateDir, "devices.json"), nextDevices);
 
-  const existingMembership = readClusterMembership(paths.clusterMembershipPath);
-  const existingHubMap = new Map((existingMembership?.hubs ?? []).map((h) => [h.nodeId, h]));
   const updatedHubs: ClusterHubEndpoint[] = [];
   let standbyPrio = 1;
   for (const d of nextDevices.devices) {
@@ -480,7 +509,7 @@ export async function applyReplicaForPromotion(
       name: d.name,
       role,
       priority: role === "primary" ? 0 : (d.standbyPriority ?? standbyPrio++),
-      urls: prev?.urls ?? [],
+      ...storedNodeTransport(d, prev),
       online: d.id === options.nodeId ? true : (prev?.online ?? false),
       ...(d.standbyPublicKey ? { standbyPublicKey: d.standbyPublicKey } : prev?.standbyPublicKey ? { standbyPublicKey: prev.standbyPublicKey } : {}),
       ...(d.identityPublicKey ? { identityPublicKey: d.identityPublicKey } : prev?.identityPublicKey ? { identityPublicKey: prev.identityPublicKey } : {}),
@@ -565,35 +594,73 @@ export async function recoverInterruptedClusterTransition(
 /*  Pre-Start Fence & Conflict Backup (P1-6 / P2-1)                           */
 /* -------------------------------------------------------------------------- */
 
-async function probeRemoteClusterNode(
+export async function probeRemoteClusterNode(
   url: string,
   nodeId: string,
   clientSecret: string,
-  timeoutMs = PRE_START_PROBE_TIMEOUT_MS,
+  signal: AbortSignal,
+  target: Pick<ClusterHubEndpoint, "nodeId" | "spkiSHA256">,
 ): Promise<ClusterNodeStatus | null> {
-  const pathWithQuery = "/_kulo/cluster/status";
-  const { header } = createClusterAuthHeader({
-    secret: clientSecret,
-    nodeId,
-    method: "GET",
-    pathWithQuery,
-  });
-  const res = await fetch(`${url.replace(/\/$/, "")}${pathWithQuery}`, {
-    method: "GET",
-    headers: { [CLUSTER_AUTH_HEADER]: header },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) return null;
-  const body = (await res.json()) as Partial<ClusterNodeStatus>;
+  const get = (pathWithQuery: string) => {
+    const { header } = createClusterAuthHeader({ secret: clientSecret, nodeId, method: "GET", pathWithQuery });
+    return fetchClusterNode(`${url}${pathWithQuery}`, {
+      method: "GET", headers: { [CLUSTER_AUTH_HEADER]: header }, signal,
+    }, target.spkiSHA256, target.nodeId);
+  };
+  let res = await get("/api/cluster/node/status");
+  if (res.status === 404) {
+    await res.body?.cancel();
+    res = await get("/_kulo/cluster/status");
+  }
+  if (!res.ok) {
+    await res.body?.cancel();
+    return null;
+  }
+  const body = (await res.json()) as Partial<ClusterNodeStatus> | null;
   if (
-    typeof body.hubId !== "string" ||
-    typeof body.nodeId !== "string" ||
+    !body || typeof body.hubId !== "string" ||
+    body.nodeId !== target.nodeId ||
+    (body.role === "primary" && body.primaryNodeId !== undefined && body.primaryNodeId !== body.nodeId) ||
     (body.role !== "primary" && body.role !== "standby" && body.role !== "peer") ||
     typeof body.epoch !== "number"
   ) {
     return null;
   }
   return body as ClusterNodeStatus;
+}
+
+type FenceTarget = Pick<ClusterHubEndpoint, "nodeId" | "urls" | "endpoints" | "spkiSHA256">;
+
+async function findHigherPrimary(
+  hubs: readonly FenceTarget[], hubId: string, myNodeId: string, clientToken: string,
+  localAuthority: AuthorityTuple, timeoutMs: number,
+): Promise<{ url: string; value: ClusterNodeStatus } | null> {
+  const targets = new Map<string, FenceTarget[]>();
+  for (const hub of hubs) {
+    if (hub.nodeId === myNodeId) continue;
+    for (const origin of clusterNodeUrls(hub)) {
+      const entries = targets.get(origin) ?? [];
+      if (!entries.some((entry) => entry.nodeId === hub.nodeId)) entries.push(hub);
+      targets.set(origin, entries);
+    }
+  }
+  if (!targets.size) return null;
+  try {
+    return await probeUrlsHappyEyeballs([...targets.keys()], (origin, signal) => {
+      const entries = targets.get(origin)!;
+      // A shared relay may now terminate at either node. Never retry a known pin using ordinary TLS.
+      const pinned = origin.startsWith("https://") ? entries.filter((hub) => hub.spkiSHA256 !== undefined) : [];
+      return Promise.any((pinned.length ? pinned : entries).map(async (hub) => {
+        const status = await probeRemoteClusterNode(origin, myNodeId, clientToken, signal, hub);
+        if (!status || status.hubId !== hubId || status.role !== "primary" || !status.active) throw new Error("not_active_primary");
+        const authority = { epoch: status.epoch, isPreferredPrimary: status.isPreferredPrimary, nodeId: status.nodeId };
+        if (!isAuthorityHigher(authority, localAuthority)) throw new Error("not_higher_authority");
+        return status;
+      }));
+    }, { timeoutMs, staggerMs: 120 });
+  } catch {
+    return null;
+  }
 }
 
 export function archiveDivergedHubForConflict(
@@ -643,7 +710,8 @@ export async function runPreStartFence(
   options: { defaultRootDir: string; probeTimeoutMs?: number } = { defaultRootDir: process.cwd() },
 ): Promise<PreStartFenceResult> {
   const membership = readClusterMembership(paths.clusterMembershipPath);
-  const hubDevices = readDevicesFile(path.join(paths.hubStateDir, "devices.json"));
+  const localDevices = readDevicesFile(path.join(paths.hubStateDir, "devices.json"));
+  const hubDevices = !membership || localDevices?.hubId === membership.hubId ? localDevices : null;
 
   const hasClusterConfig = Boolean(
     membership ||
@@ -676,51 +744,15 @@ export async function runPreStartFence(
     nodeId: localPrimaryNodeId,
   };
 
-  // Collect candidate URLs from membership + devices.json
-  const candidateUrls: string[] = [];
-  for (const hub of membership?.hubs ?? []) {
-    if (hub.nodeId === myNodeId) continue;
-    for (const url of hub.urls) {
-      if (!candidateUrls.includes(url)) candidateUrls.push(url);
-    }
-  }
+  const membershipHubs = new Map((membership?.hubs ?? []).map((hub) => [hub.nodeId, hub]));
+  const candidates = new Map<string, FenceTarget>(membershipHubs);
   for (const d of hubDevices?.devices ?? []) {
-    if (d.id === myNodeId || !d.pairedAt || !d.standby || !d.listenPort) continue;
-    for (const ip of d.info?.ips ?? []) {
-      const origin = `http://${ip.includes(":") ? `[${ip}]` : ip}:${d.listenPort}`;
-      if (!candidateUrls.includes(origin)) candidateUrls.push(origin);
-    }
-  }
-  if (candidateUrls.length === 0) {
-    return { action: "start_hub" };
+    if (d.id === myNodeId || !d.pairedAt || !d.standby) continue;
+    candidates.set(d.id, { nodeId: d.id, ...storedNodeTransport(d, membershipHubs.get(d.id)) });
   }
 
   const timeoutMs = options.probeTimeoutMs ?? PRE_START_PROBE_TIMEOUT_MS;
-  let probed: { url: string; value: ClusterNodeStatus } | null = null;
-  try {
-    probed = await probeUrlsHappyEyeballs(
-      candidateUrls,
-      async (url) => {
-        const status = await probeRemoteClusterNode(url, myNodeId, selfTokens.clientToken, timeoutMs);
-        if (!status || status.hubId !== hubId || status.role !== "primary") {
-          throw new Error("not_active_primary");
-        }
-        const remoteNodeId = status.primaryNodeId ?? status.nodeId;
-        const remoteAuthority = {
-          epoch: status.epoch,
-          isPreferredPrimary: status.isPreferredPrimary,
-          nodeId: remoteNodeId,
-        };
-        if (!isAuthorityHigher(remoteAuthority, localAuthority)) {
-          throw new Error("not_higher_authority");
-        }
-        return status;
-      },
-      { timeoutMs, staggerMs: 120 },
-    );
-  } catch {
-    probed = null;
-  }
+  const probed = await findHigherPrimary([...candidates.values()], hubId, myNodeId, selfTokens.clientToken, localAuthority, timeoutMs);
 
   if (!probed) {
     return { action: "start_hub" };
@@ -751,30 +783,24 @@ export async function runPreStartFence(
     primaryNodeId: activePrimaryNodeId,
     preferredPrimaryNodeId: remoteStatus.preferredPrimaryNodeId ?? preferredPrimaryNodeId,
     updatedAt: Date.now(),
-    hubs: buildDemotedHubList(membership?.hubs ?? [], activePrimaryNodeId, activePrimaryUrl, myNodeId, hubDevices),
+    hubs: buildDemotedHubList(membership?.hubs ?? [], activePrimaryNodeId, activePrimaryUrl, myNodeId, hubDevices?.devices ?? []),
   };
 
   const myName = hubDevices?.localName ?? selfRec?.name ?? "主脑";
   const myPubKey = selfRec?.standbyPublicKey ?? membership?.hubs.find((h) => h.nodeId === myNodeId)?.standbyPublicKey ?? "";
   const myIdPubKey = selfRec?.identityPublicKey ?? hubDevices?.identityPublicKey;
-  const peerConfig: DevicePeerConfig = {
-    version: 1,
+  if (hubDevices?.hubId === hubId) syncTlsIdentityToVault(paths.hubStateDir, paths.dataDir, hubId);
+  const peerConfig = buildDemotedPeerConfig({
     deviceId: myNodeId,
     name: myName,
     hubUrl: activePrimaryUrl,
-    envToken: selfTokens.envToken,
-    clientToken: selfTokens.clientToken,
+    selfTokens,
     rootDir: selfRec?.rootDir || options.defaultRootDir,
     cluster: nextTopology,
-    ...(myPubKey ? {
-      standby: {
-        enabled: true,
-        syncToken: selfTokens.syncToken,
-        publicKey: myPubKey,
-        ...(myIdPubKey ? { identityPublicKey: myIdPubKey } : {}),
-      },
-    } : {}),
-  };
+    publicAccess: selfRec?.publicAccess ?? hubDevices?.localPublicAccess,
+    standbyPublicKey: myPubKey,
+    identityPublicKey: myIdPubKey,
+  });
 
   savePeerConfig(peerConfig, paths.peerConfigPath);
   saveClusterMembership(paths.clusterMembershipPath, {
@@ -796,59 +822,6 @@ export async function runPreStartFence(
     activePrimaryUrl,
     ...(conflictBackupPath ? { conflictBackupPath } : {}),
   };
-}
-
-function buildDemotedHubList(
-  existing: readonly ClusterHubEndpoint[],
-  activePrimaryNodeId: string,
-  activePrimaryUrl: string,
-  myNodeId: string,
-  hubDevices: DevicesFileLite | null,
-): ClusterHubEndpoint[] {
-  const byId = new Map<string, ClusterHubEndpoint>();
-  for (const h of existing) {
-    byId.set(h.nodeId, { ...h, urls: [...h.urls] });
-  }
-  for (const d of hubDevices?.devices ?? []) {
-    if (!d.pairedAt || !d.standby) continue;
-    const prev = byId.get(d.id);
-    const urls = [...(prev?.urls ?? [])];
-    if (d.listenPort) {
-      for (const ip of d.info?.ips ?? []) {
-        const origin = `http://${ip.includes(":") ? `[${ip}]` : ip}:${d.listenPort}`;
-        if (!urls.includes(origin)) urls.push(origin);
-      }
-    }
-    byId.set(d.id, {
-      nodeId: d.id,
-      name: d.name,
-      role: d.id === activePrimaryNodeId ? "primary" : "standby",
-      priority: d.id === activePrimaryNodeId ? 0 : (d.standbyPriority ?? 1),
-      urls,
-      online: d.id === activePrimaryNodeId ? true : (prev?.online ?? false),
-      ...(d.standbyPublicKey ? { standbyPublicKey: d.standbyPublicKey } : prev?.standbyPublicKey ? { standbyPublicKey: prev.standbyPublicKey } : {}),
-      ...(d.identityPublicKey ? { identityPublicKey: d.identityPublicKey } : prev?.identityPublicKey ? { identityPublicKey: prev.identityPublicKey } : {}),
-    });
-  }
-  const active = byId.get(activePrimaryNodeId);
-  if (active) {
-    active.role = "primary";
-    active.priority = 0;
-    active.online = true;
-    if (!active.urls.includes(activePrimaryUrl)) active.urls.unshift(activePrimaryUrl);
-  } else {
-    byId.set(activePrimaryNodeId, {
-      nodeId: activePrimaryNodeId,
-      name: "主机",
-      role: "primary",
-      priority: 0,
-      urls: [activePrimaryUrl],
-      online: true,
-    });
-  }
-  const self = byId.get(myNodeId);
-  if (self) self.role = "standby";
-  return [...byId.values()];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -873,6 +846,8 @@ export class ClusterFenceMonitor {
   #inFlight = false;
   #triggered = false;
   #closed = false;
+  #paused = false;
+  #generation = 0;
 
   constructor(options: ClusterFenceMonitorOptions) {
     this.#opts = options;
@@ -880,29 +855,34 @@ export class ClusterFenceMonitor {
 
   start(): void {
     if (this.#closed || this.#timer) return;
+    this.#paused = false;
     this.#timer = setInterval(() => {
       void this.checkNow();
     }, this.#opts.intervalMs ?? FENCE_INTERVAL_MS);
     this.#timer.unref?.();
   }
 
-  stop(): void {
-    this.#closed = true;
+  pause(): void {
+    this.#paused = true;
+    this.#generation++;
     if (this.#timer) {
       clearInterval(this.#timer);
       this.#timer = null;
     }
   }
 
+  stop(): void {
+    this.#closed = true;
+    this.pause();
+  }
+
   async checkNow(): Promise<void> {
-    if (this.#closed || this.#inFlight || this.#triggered) return;
+    if (this.#closed || this.#paused || this.#inFlight || this.#triggered) return;
     const myNodeId = this.#opts.getLocalNodeId();
     const clientToken = this.#opts.getSelfClientToken();
     if (!clientToken || myNodeId === "local") return;
-    const hubs = this.#opts.getRemoteClusterHubs().filter((h) => h.nodeId !== myNodeId && h.urls.length > 0);
-    if (hubs.length === 0) return;
-
     this.#inFlight = true;
+    const generation = this.#generation;
     try {
       const hubId = this.#opts.getHubId();
       const localPrimaryNodeId = this.#opts.getLocalPrimaryNodeId();
@@ -911,37 +891,14 @@ export class ClusterFenceMonitor {
         isPreferredPrimary: localPrimaryNodeId === this.#opts.getPreferredPrimaryNodeId(),
         nodeId: localPrimaryNodeId,
       };
-      const urls = hubs.flatMap((h) => h.urls);
-      let found: { url: string; value: ClusterNodeStatus } | null = null;
-      try {
-        found = await probeUrlsHappyEyeballs(
-          urls,
-          async (url) => {
-            const status = await probeRemoteClusterNode(url, myNodeId, clientToken, 2_500);
-            if (!status || status.hubId !== hubId || status.role !== "primary") {
-              throw new Error("not_active_primary");
-            }
-            const remoteAuthority = {
-              epoch: status.epoch,
-              isPreferredPrimary: status.isPreferredPrimary,
-              nodeId: status.primaryNodeId ?? status.nodeId,
-            };
-            if (!isAuthorityHigher(remoteAuthority, localAuthority)) {
-              throw new Error("not_higher_authority");
-            }
-            return status;
-          },
-          { timeoutMs: 2_500, staggerMs: 120 },
-        );
-      } catch {
-        found = null;
-      }
-      if (found && !this.#closed && !this.#triggered) {
+      const found = await findHigherPrimary(this.#opts.getRemoteClusterHubs(), hubId, myNodeId, clientToken, localAuthority, 2_500);
+      if (found && generation === this.#generation && !this.#triggered) {
         this.#triggered = true;
         await this.#opts.onHigherAuthorityDetected({ activePrimaryUrl: found.url, status: found.value });
       }
     } catch {
-      // Ignore transient network errors during fence checks
+      // A temporary local persistence failure must not permanently suppress the confirmed demotion.
+      this.#triggered = false;
     } finally {
       this.#inFlight = false;
     }
@@ -962,17 +919,7 @@ export function createStandbyHostBridge(options: CreateStandbyHostBridgeOptions)
   const { paths } = options;
   let cachedKeys: ClusterNodeKeyMaterial | null = null;
   let replicator: StandbyReplicator | null = null;
-  let activeConfig: {
-    hubId: string;
-    nodeId: string;
-    primaryUrl: string;
-    primaryNodeId: string;
-    primaryIdentityPublicKey?: string;
-    epoch: number;
-    syncToken: string;
-    onStatus: (status: ClusterSyncStatus) => void;
-    onRevoked: () => void;
-  } | null = null;
+  let activeConfig: Parameters<StandbyHostBridge["configureStandby"]>[0] | null = null;
 
   const ensureKeys = async (): Promise<ClusterNodeKeyMaterial> => {
     if (!cachedKeys) {
@@ -991,6 +938,7 @@ export function createStandbyHostBridge(options: CreateStandbyHostBridgeOptions)
   };
 
   return {
+    ensureStandbyMobileIdentity: (hubId) => ensureStandbyTlsIdentity(paths.dataDir, hubId, { hubStateDir: paths.hubStateDir }),
     getStandbyPublicKey() {
       return cachedKeys?.x25519PublicKey;
     },
@@ -1024,7 +972,8 @@ export function createStandbyHostBridge(options: CreateStandbyHostBridgeOptions)
           syncToken: input.syncToken,
           getPrimaryUrl: () => activeConfig?.primaryUrl ?? input.primaryUrl,
           getPrimaryNodeId: () => activeConfig?.primaryNodeId ?? input.primaryNodeId,
-          getPrimaryIdentityPublicKey: () => activeConfig?.primaryIdentityPublicKey ?? input.primaryIdentityPublicKey,
+          getPrimarySpkiSHA256: () => activeConfig?.primarySpkiSHA256,
+          getPrimaryIdentityPublicKey: () => activeConfig?.primaryIdentityPublicKey,
           getClusterEpoch: () => activeConfig?.epoch ?? input.epoch,
           getNodeKeys: ensureKeys,
           keyStore: options.keyStore,
@@ -1042,11 +991,13 @@ export function createStandbyHostBridge(options: CreateStandbyHostBridgeOptions)
     },
     async syncForHandover(input) {
       if (activeConfig) {
+        const samePrimary = activeConfig.primaryNodeId === input.primaryNodeId;
         activeConfig = {
           ...activeConfig,
           primaryUrl: input.primaryUrl,
           primaryNodeId: input.primaryNodeId,
-          ...(input.primaryIdentityPublicKey ? { primaryIdentityPublicKey: input.primaryIdentityPublicKey } : {}),
+          primarySpkiSHA256: input.primarySpkiSHA256 ?? (samePrimary ? activeConfig.primarySpkiSHA256 : undefined),
+          primaryIdentityPublicKey: input.primaryIdentityPublicKey ?? (samePrimary ? activeConfig.primaryIdentityPublicKey : undefined),
           epoch: input.epoch,
           syncToken: input.syncToken,
         };

@@ -10,7 +10,7 @@ import {
 } from "./peer.js";
 import { activateStagedPeer, pairingFingerprint, stageDevicePeer } from "./peer-config.js";
 import { discoverDevicePeer } from "./peer-runtime-owner.js";
-import type { DevicePeerConfig } from "@kulo/protocol";
+import { isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
 
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -108,9 +108,13 @@ async function main(): Promise<void> {
   process.env.KULO_PEER_CONFIG = configPath;
   if (command === "install") {
     const hubUrl = flag(args, "--hub");
+    const spkiSHA256 = flag(args, "--spki");
     const inviteToken = flag(args, "--invite") || process.env.KULO_PEER_INVITE;
     delete process.env.KULO_PEER_INVITE;
     if (!hubUrl || !inviteToken) throw new Error("设备接入需要主脑地址和配对凭证。");
+    if ((spkiSHA256 !== undefined || args.includes("--spki")) && !isValidSpkiSha256(spkiSHA256)) {
+      throw new Error("--spki 需要 64 位小写十六进制主脑公钥指纹。");
+    }
     const oldConfig = readPeerConfig(configPath);
     const previous = oldConfig ? await existingPeer(oldConfig, { ignoreReadinessError: true }) : null;
     if (previous) {
@@ -119,7 +123,7 @@ async function main(): Promise<void> {
         throw new Error("该设备客户端由其他 Kulo 入口管理，请先在原客户端断开连接。");
       }
     }
-    const input = { hubUrl, inviteToken, configPath, rootDir: flag(args, "--root") };
+    const input = { hubUrl, inviteToken, spkiSHA256, configPath, rootDir: flag(args, "--root") };
     const config = await stageDevicePeer(input);
     const launcher = installLauncher(fileURLToPath(import.meta.url), configPath);
     if (previous) await stopPeer(previous.pid);

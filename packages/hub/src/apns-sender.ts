@@ -7,7 +7,7 @@ import { resolveHttpProxyUrlForTarget } from "@earendil-works/pi-ai/utils/node-h
 import {
   APNS_MAX_PAYLOAD_BYTES, ApnsAlertPayloadSchema, ApnsSilentBackgroundPayloadSchema,
   ApnsLiveActivityStartPayloadSchema, ApnsLiveActivityUpdatePayloadSchema, ApnsLiveActivityEndPayloadSchema,
-  notificationCollapseId, type ApnsAlertPayload, type ApnsSilentBackgroundPayload, type ApnsEnvironment,
+  apnsBundleForPlatform, notificationCollapseId, type ApnsAlertPayload, type ApnsSilentBackgroundPayload, type ApnsEnvironment,
   type ApnsLiveActivityStartPayload, type ApnsLiveActivityUpdatePayload, type ApnsLiveActivityEndPayload,
 } from "@kulo/protocol";
 
@@ -25,6 +25,8 @@ export type ApnsPayload = ApnsAlertPayload | ApnsSilentBackgroundPayload
 
 export interface ApnsSendRequest {
   token: string;
+  /** Registered app topic. Older callers target the base iOS application. */
+  bundleId?: string;
   environment: ApnsEnvironment;
   payload: ApnsPayload;
   collapseId: string;
@@ -487,6 +489,10 @@ export class ApnsSender {
     let expiredRetry = false;
     let retries = 0;
     try {
+      const bundleId = request.bundleId ?? credentials.bundleId;
+      if (bundleId !== credentials.bundleId && bundleId !== apnsBundleForPlatform(credentials.bundleId, "watchos")) {
+        return { ok: false, reason: "BadTopic" };
+      }
       const { pushType, priority, body, headerId } = prepare(request);
       for (;;) {
         const stop = stopped();
@@ -500,7 +506,7 @@ export class ApnsSender {
           reply = await this.#post(entry, {
             ":method": "POST", ":path": `/3/device/${request.token}`,
             "authorization": `bearer ${jwt}`, "apns-id": apnsId, "apns-push-type": pushType, "apns-priority": priority,
-            "apns-topic": pushType === "liveactivity" ? `${credentials.bundleId}.push-type.liveactivity` : credentials.bundleId,
+            "apns-topic": pushType === "liveactivity" ? `${bundleId}.push-type.liveactivity` : bundleId,
             "apns-expiration": String(request.expiration ?? Math.floor(request.createdAt / 1000) + (pushType === "alert" ? 3600 : 600)),
             // node:http2 takes header values as octet strings; its default narrowing loses non-Latin-1 characters.
             "apns-collapse-id": Buffer.from(headerId, "utf8").toString("latin1"),

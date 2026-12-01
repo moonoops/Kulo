@@ -1,25 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isIP } from "node:net";
 import { randomBytes, randomUUID } from "node:crypto";
 import { collectDeviceSystemInfo, type EnvManager } from "@kulo/env";
 import {
   WARM_STANDBY_CAPABILITY,
   formatDeviceInstallerInstructions,
+  isValidSpkiSha256,
   resolveMobileDeviceKind,
+  validateNodePublicAccessConfig,
   type ClusterFailbackOffer,
-  type ClusterHubEndpoint,
   type ClusterSyncStatus,
   type ClusterTopology,
   type DeviceInterconnectionView,
   type DeviceInvitation,
   type DevicePeerConfig,
-  type DeviceSystemInfo,
   type EnvNodeDescriptor,
+  type MobileConnectionCandidate,
   type MobileConnectionMetadata,
+  type MobileDevicePlatform,
   type MobileInvitation,
+  type MobileInvitationData,
   type MobilePairingProfile,
   type MobilePublicProfile,
+  type NodePublicAccessConfig,
 } from "@kulo/protocol";
 import {
   isCredentialDeviceSshRecord,
@@ -30,8 +33,6 @@ import {
   BASE64URL_KEY_RE,
   DeviceConnectionError,
   NODE_ID_RE,
-  addressPriority,
-  buildUrlsFromIps,
   deviceName,
   digest,
   equalSecret,
@@ -42,64 +43,42 @@ import {
   normalizedHubUrl,
   parseDeviceInfo,
   peerConfig,
+  resolveDeviceHubUrls,
   secret,
 } from "./device-helpers.js";
-import type { ChatMessageSource } from "./chat-submissions.js";
 import {
+  buildClusterDeviceViews,
+  buildDeviceClusterTopology,
+  buildLocalHubUrls,
+  localPublicAccessConfig,
+  observeDeviceHeartbeats,
+  readStoredPublicAccess,
+  updatedMobileTransport,
+  validMobileTransport,
+  type DeviceState,
+  type StoredDevice,
+} from "./device-cluster-state.js";
+import type { ChatMessageSource } from "./chat-submissions.js";
+import { MobilePresenceRegistry } from "./mobile-presence.js";
+import {
+  buildMobileProfile,
   encodeMobileInvitation,
   isStoredMobileIdentity,
   isStoredMobileInvitation,
   MOBILE_INVITATION_TTL_MS,
   MOBILE_PAIRING_RECOVERY_TTL_MS,
+  WATCH_INVITATION_TTL_MS,
   mobileSecretHash,
   parseMobileInvitationInput,
   parseMobileMetadata,
   parseMobilePairingRequest,
   sameMobileHash,
+  type MobileProfileMetadata,
   type StoredMobileInvitation,
 } from "./mobile-pairing.js";
 
 export { DeviceConnectionError, normalizedHubUrl, parseDeviceInfo };
-
-export interface StoredDevice {
-  id: string;
-  name: string;
-  kind: "reverse-ws" | "ssh";
-  rootDir: string;
-  envToken: string;
-  clientToken: string;
-  pairedAt?: number;
-  info?: DeviceSystemInfo;
-  lastSeenAt?: number;
-  ssh?: StoredDeviceSshRecord;
-  error?: string;
-  mobile?: { invitationId: string; installationHash: string };
-  pairingRecovery?: { proofHash: string; hubUrl: string; expiresAt: number };
-  standby?: boolean;
-  standbyPriority?: number;
-  syncToken?: string;
-  standbyPublicKey?: string;
-  identityPublicKey?: string;
-  listenPort?: number;
-  urls?: string[];
-}
-
-export interface DeviceState {
-  version: 1;
-  hubId: string;
-  enabled: boolean;
-  localName?: string;
-  localNodeId?: string;
-  legacyLocalNodeId?: string;
-  clusterEpoch?: number;
-  primaryNodeId?: string;
-  preferredPrimaryNodeId?: string;
-  identityPublicKey?: string;
-  legacyNames?: Record<string, string>;
-  devices: StoredDevice[];
-  revokedIds?: string[];
-  mobileInvitations?: StoredMobileInvitation[];
-}
+export type { DeviceState, StoredDevice };
 
 export class DeviceInterconnectionManager {
   readonly #file: string;
@@ -108,6 +87,9 @@ export class DeviceInterconnectionManager {
   readonly #syncStatuses = new Map<string, ClusterSyncStatus>();
   #onWrite?: () => void;
   #state: DeviceState;
+  readonly mobilePresence = new MobilePresenceRegistry(
+    (id) => this.mobileIdentity(id), () => this.#state.devices.map((device) => device.id),
+  );
 
   constructor(stateDir: string, env: EnvManager, legacyEnabled = false) {
     this.#file = path.join(stateDir, "devices.json");
@@ -122,18 +104,29 @@ export class DeviceInterconnectionManager {
           (state.preferredPrimaryNodeId !== undefined && (typeof state.preferredPrimaryNodeId !== "string" || !NODE_ID_RE.test(state.preferredPrimaryNodeId) || state.preferredPrimaryNodeId === "local")) ||
           (state.clusterEpoch !== undefined && (!Number.isSafeInteger(state.clusterEpoch) || state.clusterEpoch < 1)) ||
           (state.identityPublicKey !== undefined && (typeof state.identityPublicKey !== "string" || !BASE64URL_KEY_RE.test(state.identityPublicKey))) ||
+          !validMobileTransport(state) ||
+          (state.mobileEndpointSnapshot !== undefined && (!state.mobileEndpointSnapshot ||
+            !Number.isSafeInteger(state.mobileEndpointSnapshot.revision) || state.mobileEndpointSnapshot.revision < 1 ||
+            !isValidSpkiSha256(state.mobileEndpointSnapshot.digest))) ||
           (state.legacyNames !== undefined && (!state.legacyNames || typeof state.legacyNames !== "object" || Array.isArray(state.legacyNames) ||
             Object.entries(state.legacyNames).some(([id, name]) => !isLegacyEnvId(id) || !isDeviceName(name)))) ||
           (state.mobileInvitations !== undefined && (!Array.isArray(state.mobileInvitations) || state.mobileInvitations.some((invite) => !isStoredMobileInvitation(invite) || invite.metadata.hubId !== undefined && invite.metadata.hubId !== state.hubId))) ||
           state.devices.some((d) => !NODE_ID_RE.test(d.id) || d.id === "local" || typeof d.envToken !== "string" || typeof d.clientToken !== "string" || !d.envToken || !d.clientToken || d.envToken === d.clientToken || d.mobile !== undefined && !isStoredMobileIdentity(d.mobile) ||
+            (d.companionDeviceId !== undefined && (!d.mobile || d.mobile.platform !== "watchos" || typeof d.companionDeviceId !== "string" || !NODE_ID_RE.test(d.companionDeviceId) || d.companionDeviceId === d.id)) ||
             (d.standby !== undefined && typeof d.standby !== "boolean") ||
             (d.syncToken !== undefined && (typeof d.syncToken !== "string" || !d.syncToken || /\s/.test(d.syncToken))) ||
             (d.standbyPublicKey !== undefined && (typeof d.standbyPublicKey !== "string" || !BASE64URL_KEY_RE.test(d.standbyPublicKey))) ||
             (d.identityPublicKey !== undefined && (typeof d.identityPublicKey !== "string" || !BASE64URL_KEY_RE.test(d.identityPublicKey))) ||
+            !validMobileTransport(d) ||
             (d.listenPort !== undefined && (!Number.isInteger(d.listenPort) || d.listenPort < 1 || d.listenPort > 65535)) ||
             (d.ssh !== undefined && !isValidStoredDeviceSshRecord(d.ssh)) ||
             d.pairingRecovery !== undefined && (!d.pairingRecovery || !/^[a-f0-9]{64}$/.test(d.pairingRecovery.proofHash) || typeof d.pairingRecovery.hubUrl !== "string" || !Number.isSafeInteger(d.pairingRecovery.expiresAt)))) {
         throw new Error("设备互联配置已损坏，请检查 devices.json。");
+      }
+      if (state.localPublicAccess !== undefined) state.localPublicAccess = readStoredPublicAccess(state.localPublicAccess);
+      for (const device of state.devices) {
+        if (device.publicAccess !== undefined) device.publicAccess = readStoredPublicAccess(device.publicAccess);
+        if (device.mobile && !device.mobile.platform) device.mobile = { ...device.mobile, platform: resolveMobileDeviceKind(device.info?.platform) };
       }
       const now = Date.now();
       this.#state = { ...state, devices: state.devices.filter((d) => d.pairedAt),
@@ -148,12 +141,7 @@ export class DeviceInterconnectionManager {
       this.#env.setLocalEnvId(this.#state.localNodeId);
     }
     for (const [id, name] of Object.entries(this.#state.legacyNames ?? {})) this.#env.setDeviceDisplayName(id, name);
-    for (const d of this.#state.devices) if (d.pairedAt) {
-      if (d.id !== this.#state.localNodeId) {
-        this.#env.setDeviceCredential(d.id, d.envToken);
-      }
-      this.#env.setDeviceDisplayName(d.id, d.name);
-    }
+    for (const d of this.#state.devices) if (d.pairedAt) this.#registerDeviceEnv(d);
     const localId = this.localNodeId;
     const selfRecord = this.#state.localNodeId ? this.#state.devices.find((d) => d.id === this.#state.localNodeId) : undefined;
     this.#env.setDeviceDisplayName(localId, this.#state.localName ?? selfRecord?.name);
@@ -175,6 +163,15 @@ export class DeviceInterconnectionManager {
   get primaryNodeId(): string { return this.#state.primaryNodeId ?? this.localNodeId; }
   get preferredPrimaryNodeId(): string { return this.#state.preferredPrimaryNodeId ?? this.primaryNodeId; }
   get identityPublicKey(): string | undefined { return this.#state.identityPublicKey; }
+  get localMobileSpkiSHA256(): string | undefined {
+    return this.#state.localNodeId ? this.getSelfDeviceRecord()?.mobileSpkiSHA256 : this.#state.mobileSpkiSHA256;
+  }
+  get savedMobileConnectorTransport(): { spkiSHA256: string; candidates: MobileConnectionCandidate[] } | undefined {
+    const spkiSHA256 = this.localMobileSpkiSHA256;
+    if (!spkiSHA256) return;
+    const { mobileDirectEndpoints } = this.getSelfDeviceRecord() ?? this.#state;
+    return { spkiSHA256, candidates: (mobileDirectEndpoints ?? []).map(c => ({ ...c })) };
+  }
   get sshRecords(): StoredDeviceSshRecord[] { return this.#state.devices.flatMap((d) => d.ssh ? [d.ssh] : []); }
 
   findSshDevicesByConnectionId(connectionId: string): Array<{ id: string; name: string }> {
@@ -189,6 +186,104 @@ export class DeviceInterconnectionManager {
       || Boolean(this.#state.mobileInvitations?.some((invite) => now < (invite.binding?.recoveryExpiresAt ?? invite.expiresAt)));
   }
 
+  hasPendingComputerInvitations(): boolean {
+    const now = Date.now();
+    return this.enabled && [...this.#invites.values()].some((invite) => invite.expiresAt > now);
+  }
+
+  isLocalPublicAccessEnabled(): boolean {
+    return localPublicAccessConfig(this.#state)?.enabled === true;
+  }
+
+  hasPublicOrRelayAccessConfigured(): boolean {
+    return this.isLocalPublicAccessEnabled() || this.#state.devices.some((device) =>
+      device.id !== this.localNodeId && device.pairedAt && !device.mobile && !this.isRevoked(device.id) &&
+      device.publicAccess?.enabled && device.publicAccess.allowRelay !== false &&
+      this.#env.getEnvDescriptor(device.id)?.executionKind !== "native-device");
+  }
+
+  getNodePublicAccess(id: string): NodePublicAccessConfig | undefined {
+    let config: NodePublicAccessConfig | undefined;
+    if (this.isLocalPrincipal(id)) config = localPublicAccessConfig(this.#state);
+    else {
+      const device = this.#activeRemoteDevice(id);
+      if (!device?.publicAccess || device.mobile || this.#env.getEnvDescriptor(id)?.executionKind === "native-device") return;
+      config = device.publicAccess;
+    }
+    return config && { ...config };
+  }
+
+  requirePublicAccessTarget(id: string): { id: string; online: boolean; listenPort?: number } {
+    if (this.isLocalPrincipal(id)) return { id: this.localNodeId, online: true };
+    const target = this.#activeRemoteDevice(id);
+    if (!target) throw new DeviceConnectionError("找不到已配对的设备。", 404);
+    const env = this.#env.getEnvDescriptor(id);
+    if (target.mobile || env?.executionKind === "native-device") {
+      throw new DeviceConnectionError("手机设备不支持公网入口。");
+    }
+    return { id: target.id, online: env?.online === true, listenPort: env?.listenPort ?? target.listenPort };
+  }
+
+  setLocalPublicAccess(config: NodePublicAccessConfig | undefined, preserveStoredConfig = false): void {
+    this.setDevicePublicAccess(this.localNodeId, config, preserveStoredConfig);
+  }
+
+  setDevicePublicAccess(id: string, config: NodePublicAccessConfig | undefined, preserveStoredConfig = false): void {
+    const target = this.requirePublicAccessTarget(id).id;
+    let next: NodePublicAccessConfig | undefined;
+    if (config !== undefined) {
+      const result = validateNodePublicAccessConfig(config);
+      if (!result.ok) throw new DeviceConnectionError(result.error);
+      next = result.config;
+      if (target === this.localNodeId && !preserveStoredConfig) next.allowRelay ??= false;
+    }
+    if (target === "local") {
+      const state = { ...this.#state };
+      if (next) state.localPublicAccess = next;
+      else delete state.localPublicAccess;
+      this.#commit(state);
+      return;
+    }
+    if (target === this.localNodeId && !this.getSelfDeviceRecord()) throw new DeviceConnectionError("找不到本机集群记录。", 409);
+    this.#commit({
+      ...this.#state,
+      // A promoted host also persists its inherited local setting at the top level.
+      ...(target === this.localNodeId && this.#state.localPublicAccess && { localPublicAccess: next }),
+      devices: this.#state.devices.map((device) => {
+        if (device.id !== target) return device;
+        const updated = { ...device };
+        if (next) updated.publicAccess = next;
+        else delete updated.publicAccess;
+        return updated;
+      }),
+    });
+  }
+
+  recordLocalMobileSpkiSHA256(pin: string, candidates?: readonly MobileConnectionCandidate[]): void {
+    const self = this.getSelfDeviceRecord();
+    const fields = updatedMobileTransport(self ?? this.#state, pin, candidates);
+    if (!fields) return;
+    if (self) {
+      this.#commit({ ...this.#state, devices: this.#state.devices.map((d) => d === self ? { ...d, ...fields } : d) });
+    } else this.#commit({ ...this.#state, ...fields });
+  }
+
+  observeRegisteredEnv(env: EnvNodeDescriptor): void {
+    const device = this.#activeRemoteDevice(env.id);
+    if (!this.enabled || !device || device.mobile || !env.online || env.executionKind === "native-device" ||
+        !isValidSpkiSha256(env.mobileSpkiSHA256)) return;
+    const fields = updatedMobileTransport(device, env.mobileSpkiSHA256);
+    if (fields) this.#commit({ ...this.#state, devices: this.#state.devices.map(d => d === device ? { ...d, ...fields } : d) });
+  }
+
+  publishMobileEndpointRevision(digest: string, now: number, changed: boolean): number {
+    const previous = this.#state.mobileEndpointSnapshot;
+    if (!changed && previous?.digest === digest) return previous.revision;
+    const revision = Math.max((previous?.revision ?? 0) + 1, now);
+    this.#commit({ ...this.#state, mobileEndpointSnapshot: { revision, digest } });
+    return revision;
+  }
+
   isLocalPrincipal(id: string): boolean { return id === "local" || id === this.localNodeId; }
   isRevoked(id: string): boolean { return Boolean(this.#state.revokedIds?.includes(id)); }
   #activeRemoteDevice(id: string): StoredDevice | undefined {
@@ -197,6 +292,14 @@ export class DeviceInterconnectionManager {
   }
   isActivePairedPrincipal(id: string): boolean { return Boolean(this.enabled && this.#activeRemoteDevice(id)); }
   isMobilePrincipal(id: string): boolean { return Boolean(this.#activeRemoteDevice(id)?.mobile); }
+  mobileIdentity(id: string): { platform: MobileDevicePlatform; companionDeviceId?: string } | undefined {
+    const device = this.enabled ? this.#activeRemoteDevice(id) : undefined;
+    if (!device?.mobile) return;
+    return {
+      platform: device.mobile.platform ?? resolveMobileDeviceKind(device.info?.platform),
+      ...(device.companionDeviceId && { companionDeviceId: device.companionDeviceId }),
+    };
+  }
   isSshPrincipal(id: string): boolean { return this.#activeRemoteDevice(id)?.kind === "ssh"; }
 
   hasRemoteStandbys(): boolean {
@@ -231,14 +334,14 @@ export class DeviceInterconnectionManager {
     }
     const device = this.enabled ? this.#state.devices.find((entry) => entry.id === deviceId && entry.pairedAt) : undefined;
     if (device) {
-      const platform = this.#env.getEnvDescriptor(deviceId)?.platform ?? device.info?.platform;
-      return { deviceId, name: device.name, kind: device.mobile ? resolveMobileDeviceKind(platform) : "computer" };
+      return { deviceId, name: device.name, kind: device.mobile?.platform ?? (device.mobile ? resolveMobileDeviceKind(device.info?.platform) : "computer") };
     }
   }
 
   authenticateEnv(token: string | undefined): string | undefined {
     if (!this.enabled || !token || token.length > 8192) return undefined;
-    return this.#state.devices.find((device) => device.pairedAt && device.id !== this.#state.localNodeId && !this.isRevoked(device.id) && equalSecret(token, device.envToken))?.id;
+    return this.#state.devices.find((device) => device.pairedAt && device.mobile?.platform !== "watchos" &&
+      device.id !== this.#state.localNodeId && !this.isRevoked(device.id) && equalSecret(token, device.envToken))?.id;
   }
 
   updateStandbySyncStatus(deviceId: string, status: ClusterSyncStatus): void {
@@ -267,20 +370,21 @@ export class DeviceInterconnectionManager {
     if (!BASE64URL_KEY_RE.test(input.standbyPublicKey) || !BASE64URL_KEY_RE.test(input.identityPublicKey)) {
       throw new DeviceConnectionError("集群节点密钥格式无效。");
     }
-    const newlyBootstrapped = !this.#state.localNodeId;
+    const state = { ...this.#state, devices: this.#state.devices.map((d) => d.id === input.nodeId ? { ...d } : d) };
+    const newlyBootstrapped = !state.localNodeId;
     const localInfo = collectDeviceSystemInfo();
     const localEnv = this.#env.listEnvs().find((e) => e.kind === "local");
     const displayName = this.#state.localName ?? (localEnv?.name && localEnv.name !== `Local (${localInfo.hostname})` ? localEnv.name : localInfo.hostname);
 
-    this.#state.localNodeId = input.nodeId;
-    this.#state.legacyLocalNodeId ??= input.nodeId;
-    this.#state.primaryNodeId = input.nodeId;
-    this.#state.preferredPrimaryNodeId ??= input.nodeId;
-    this.#state.clusterEpoch ??= 1;
-    this.#state.identityPublicKey = input.identityPublicKey;
-    this.#state.localName = displayName;
+    state.localNodeId = input.nodeId;
+    state.legacyLocalNodeId ??= input.nodeId;
+    state.primaryNodeId = input.nodeId;
+    state.preferredPrimaryNodeId ??= input.nodeId;
+    state.clusterEpoch ??= 1;
+    state.identityPublicKey = input.identityPublicKey;
+    state.localName = displayName;
 
-    let selfRecord = this.#state.devices.find((d) => d.id === input.nodeId);
+    let selfRecord = state.devices.find((d) => d.id === input.nodeId);
     if (!selfRecord) {
       selfRecord = {
         id: input.nodeId,
@@ -298,7 +402,7 @@ export class DeviceInterconnectionManager {
         identityPublicKey: input.identityPublicKey,
         ...(input.listenPort ? { listenPort: input.listenPort } : {}),
       };
-      this.#state.devices.push(selfRecord);
+      state.devices.push(selfRecord);
     } else {
       selfRecord.name = displayName;
       selfRecord.pairedAt ??= Date.now();
@@ -310,10 +414,18 @@ export class DeviceInterconnectionManager {
       if (input.listenPort) selfRecord.listenPort = input.listenPort;
     }
 
-    this.#save();
+    if (newlyBootstrapped) {
+      if (state.localPublicAccess) selfRecord.publicAccess = state.localPublicAccess;
+      if (state.mobileSpkiSHA256) selfRecord.mobileSpkiSHA256 = state.mobileSpkiSHA256;
+      if (state.mobileDirectEndpoints) selfRecord.mobileDirectEndpoints = state.mobileDirectEndpoints;
+      delete state.localPublicAccess;
+    }
+    delete state.mobileSpkiSHA256;
+    delete state.mobileDirectEndpoints;
+    this.#commit(state);
     this.#env.setLocalEnvId(input.nodeId);
     this.#env.setDeviceDisplayName(input.nodeId, displayName);
-    return { legacyLocalNodeId: this.#state.legacyLocalNodeId, selfRecord, newlyBootstrapped };
+    return { legacyLocalNodeId: state.legacyLocalNodeId, selfRecord, newlyBootstrapped };
   }
 
   /**
@@ -372,8 +484,8 @@ export class DeviceInterconnectionManager {
       if (env.identityPublicKey) device.identityPublicKey = env.identityPublicKey;
       if (env.listenPort) device.listenPort = env.listenPort;
       if (env.info) device.info = parseDeviceInfo(env.info);
-      if (device.listenPort && device.info?.ips.length) {
-        device.urls = buildUrlsFromIps(device.info.ips, device.listenPort);
+      if (device.listenPort || device.urls) {
+        device.urls = resolveDeviceHubUrls(device.info?.ips ?? [], device.listenPort, device.urls);
       }
       this.#syncStatuses.set(deviceId, { state: "pending" });
     } else {
@@ -394,23 +506,7 @@ export class DeviceInterconnectionManager {
   }
 
   localHubUrls(port: number, origin: string): string[] {
-    const localInfo = collectDeviceSystemInfo();
-    const urls: string[] = [];
-    const add = (raw: string, isRequestOrigin = false) => {
-      try {
-        const url = normalizedHubUrl(raw);
-        const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-        if (isRequestOrigin && isIP(host) && !localInfo.ips.includes(host)) return;
-        if (!urls.includes(url)) urls.push(url);
-      } catch (error) {
-        if (!(error instanceof DeviceConnectionError)) throw error;
-      }
-    };
-    add(origin, true);
-    for (const ip of [...localInfo.ips].sort((a, b) => addressPriority(a) - addressPriority(b))) {
-      add(`http://${ip.includes(":") ? `[${ip}]` : ip}:${port}`);
-    }
-    return urls;
+    return buildLocalHubUrls(collectDeviceSystemInfo().ips, port, origin);
   }
 
   buildClusterTopology(port: number, origin: string): ClusterTopology {
@@ -420,52 +516,21 @@ export class DeviceInterconnectionManager {
     const local = envs.find((e) => e.kind === "local");
     const hubName = this.#state.localName ?? (local?.name && local.name !== `Local (${localInfo.hostname})` ? local.name : localInfo.hostname);
     const primaryUrls = this.localHubUrls(port, origin);
-    const primaryNodeId = this.primaryNodeId;
-    const hubs: ClusterHubEndpoint[] = [
-      {
-        nodeId: primaryNodeId,
-        name: hubName,
-        role: "primary",
-        priority: 0,
-        urls: primaryUrls,
-        ...(this.#state.identityPublicKey ? { identityPublicKey: this.#state.identityPublicKey } : {}),
-        ...(this.getSelfDeviceRecord()?.standbyPublicKey ? { standbyPublicKey: this.getSelfDeviceRecord()!.standbyPublicKey } : {}),
-        online: true,
-      },
-    ];
-    let priorityIndex = 1;
-    for (const standby of this.listRemoteStandbys()) {
-      const env = envs.find((e) => e.id === standby.id);
-      const ips = env?.info?.ips ?? standby.info?.ips ?? [];
-      const listenPort = env?.listenPort ?? standby.listenPort;
-      const urls = listenPort ? buildUrlsFromIps(ips, listenPort) : (standby.urls ?? []);
-      const syncStatus = this.#syncStatuses.get(standby.id);
-      hubs.push({
-        nodeId: standby.id,
-        name: standby.name,
-        role: "standby",
-        priority: priorityIndex++,
-        urls,
-        ...(standby.standbyPublicKey ? { standbyPublicKey: standby.standbyPublicKey } : {}),
-        ...(standby.identityPublicKey ? { identityPublicKey: standby.identityPublicKey } : {}),
-        online: Boolean(env?.online),
-        ...(syncStatus ? {
-          syncState: syncStatus.state,
-          ...(syncStatus.syncedAt !== undefined ? { lastSyncedAt: syncStatus.syncedAt } : {}),
-          ...(syncStatus.syncedGeneration !== undefined ? { syncedGeneration: syncStatus.syncedGeneration } : {}),
-          ...(syncStatus.error ? { syncError: syncStatus.error } : {}),
-        } : {}),
-      });
-    }
-    return {
-      version: 1,
+    const cluster = {
       hubId: this.#state.hubId,
       epoch: this.clusterEpoch,
-      primaryNodeId,
+      primaryNodeId: this.primaryNodeId,
       preferredPrimaryNodeId: this.preferredPrimaryNodeId,
-      updatedAt: Date.now(),
-      hubs,
     };
+    const selfRecord = this.getSelfDeviceRecord();
+    const primary = {
+      name: hubName,
+      urls: primaryUrls,
+      identityPublicKey: this.#state.identityPublicKey,
+      standbyPublicKey: selfRecord?.standbyPublicKey,
+      spkiSHA256: this.localMobileSpkiSHA256,
+    };
+    return buildDeviceClusterTopology(cluster, primary, this.listRemoteStandbys(), envs, this.#syncStatuses);
   }
 
   getFailbackOffer(): ClusterFailbackOffer | undefined {
@@ -489,6 +554,7 @@ export class DeviceInterconnectionManager {
   setEnabled(enabled: boolean): void {
     this.#state.enabled = enabled;
     if (!enabled) {
+      this.mobilePresence.reset();
       this.#state.devices = this.#state.devices.filter((d) => d.pairedAt);
       for (const device of this.#state.devices) delete device.pairingRecovery;
     }
@@ -507,9 +573,7 @@ export class DeviceInterconnectionManager {
     const urls = this.localHubUrls(port, origin);
     const local = envs.find((e) => e.kind === "local");
     const hubName = this.#state.localName ?? (local?.name && local.name !== `Local (${localInfo.hostname})` ? local.name : localInfo.hostname);
-    const remoteEnvs = envs.filter((e) => e.kind !== "local");
     const localId = this.localNodeId;
-    const records = this.#state.devices.filter((d) => d.id !== this.#state.localNodeId);
     const isCurrentHub = this.isLocalPrincipal(currentDeviceId);
     const failbackOffer = this.getFailbackOffer();
     return {
@@ -524,57 +588,9 @@ export class DeviceInterconnectionManager {
       sshSupported: process.platform !== "win32",
       hubUrls: urls,
       ...(failbackOffer ? { failbackOffer } : {}),
-      devices: [
-        {
-          id: localId,
-          name: hubName,
-          kind: "local",
-          deviceKind: "computer",
-          status: "online",
-          rootDir: local?.rootDir ?? "",
-          info: localInfo,
-          clusterRole: "primary",
-          isPreferredPrimary: localId === this.preferredPrimaryNodeId,
-          warmStandbyCapable: true,
-        },
-        ...records.map((d) => {
-          const env = remoteEnvs.find((e) => e.id === d.id);
-          const info = env?.info ?? d.info;
-          const isStandby = Boolean(d.standby);
-          const syncStatus = isStandby ? this.#syncStatuses.get(d.id) : undefined;
-          const warmStandbyCapable = Boolean(
-            !d.mobile && d.kind !== "ssh" && (env?.capabilities.includes(WARM_STANDBY_CAPABILITY) || d.standbyPublicKey),
-          );
-          return {
-            id: d.id,
-            name: d.name,
-            kind: d.kind,
-            deviceKind: d.mobile ? resolveMobileDeviceKind(env?.platform ?? info?.platform) : ("computer" as const),
-            status: env?.online ? "online" as const : !d.pairedAt ? "pending" as const : "offline" as const,
-            rootDir: env?.rootDir ?? d.rootDir,
-            info: info ? parseDeviceInfo(info) : undefined,
-            lastSeenAt: env?.lastSeenAt ?? d.lastSeenAt,
-            ...(d.error ? { error: d.error } : {}),
-            ...(d.ssh && isCredentialDeviceSshRecord(d.ssh) ? { sshConnectionId: d.ssh.connectionId } : {}),
-            clusterRole: isStandby ? "standby" as const : "peer" as const,
-            isPreferredPrimary: d.id === this.preferredPrimaryNodeId,
-            warmStandbyCapable,
-            ...(syncStatus ? { syncStatus } : isStandby ? { syncStatus: { state: "pending" as const } } : {}),
-          };
-        }),
-        ...remoteEnvs.filter((e) => !records.some((d) => d.id === e.id) && e.id !== this.#state.localNodeId).map((e) => ({
-          id: e.id,
-          name: this.#state.legacyNames && Object.hasOwn(this.#state.legacyNames, e.id) ? this.#state.legacyNames[e.id]! : e.name,
-          kind: e.kind,
-          deviceKind: e.executionKind === "native-device" ? resolveMobileDeviceKind(e.platform) : ("computer" as const),
-          status: e.online ? "online" as const : "offline" as const,
-          rootDir: e.rootDir,
-          info: e.info ? parseDeviceInfo(e.info) : undefined,
-          lastSeenAt: e.lastSeenAt,
-          clusterRole: "peer" as const,
-          warmStandbyCapable: e.capabilities.includes(WARM_STANDBY_CAPABILITY),
-        })),
-      ],
+      devices: buildClusterDeviceViews(this.#state, envs, {
+        id: localId, name: hubName, rootDir: local?.rootDir ?? "", info: localInfo,
+      }, this.preferredPrimaryNodeId, this.#syncStatuses, this.mobilePresence),
     };
   }
 
@@ -596,7 +612,10 @@ export class DeviceInterconnectionManager {
     return { invitation: { id, deviceId, expiresAt, ...instructions }, inviteToken: token };
   }
 
-  pair(input: { inviteToken?: unknown; expectedHubId?: unknown; attemptKey?: unknown; info?: unknown; rootDir?: unknown }, cluster?: ClusterTopology): DevicePeerConfig {
+  pair(
+    input: { inviteToken?: unknown; expectedHubId?: unknown; attemptKey?: unknown; info?: unknown; rootDir?: unknown },
+    cluster?: ClusterTopology, getRoutes?: () => Pick<DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints">,
+  ): DevicePeerConfig {
     if (!this.enabled) throw new DeviceConnectionError("设备互联已关闭。", 403);
     this.#expireInvites();
     if (typeof input.inviteToken !== "string" || input.inviteToken.length > 200 || input.expectedHubId !== undefined && input.expectedHubId !== this.hubId) {
@@ -610,7 +629,9 @@ export class DeviceInterconnectionManager {
     if (!entry) {
       const device = proofHash ? this.#state.devices.find((item) => item.pairedAt && item.pairingRecovery &&
         Date.now() < item.pairingRecovery.expiresAt && equalSecret(proofHash, item.pairingRecovery.proofHash)) : undefined;
-      if (device?.pairingRecovery && !this.#state.revokedIds?.includes(device.id)) return peerConfig(device, device.pairingRecovery.hubUrl, cluster);
+      if (device?.pairingRecovery && !this.#state.revokedIds?.includes(device.id)) {
+        return peerConfig(device, device.pairingRecovery.hubUrl, this.hubId, cluster, getRoutes?.());
+      }
       throw new DeviceConnectionError("配对凭证无效、已使用或已过期，请重新添加设备。", 401, "device_invitation_invalid");
     }
     const [id, invite] = entry;
@@ -623,17 +644,26 @@ export class DeviceInterconnectionManager {
       ...(typeof input.rootDir === "string" ? { rootDir: input.rootDir } : {}),
       ...(proofHash ? { pairingRecovery: { proofHash, hubUrl: invite.hubUrl, expiresAt: pairedAt + MOBILE_PAIRING_RECOVERY_TTL_MS } } : {}),
     };
+    const config = peerConfig(device, invite.hubUrl, this.hubId, cluster, getRoutes?.());
     this.#commit({ ...this.#state, devices: this.#state.devices.map((item) => item.id === pending.id ? device : item) });
     this.#invites.delete(id);
     this.#env.setDeviceCredential(device.id, device.envToken);
     this.#env.setDeviceDisplayName(device.id, device.name);
-    return peerConfig(device, invite.hubUrl, cluster);
+    return config;
   }
 
-  createMobileInvitation(input: { name?: unknown; candidates: unknown; spkiSHA256: unknown; hubName: unknown; hubId?: unknown }): MobileInvitation {
+  createMobileInvitation(input: {
+    name?: unknown; candidates: unknown; spkiSHA256: unknown; hubName: unknown; hubId?: unknown; version?: 1 | 2;
+    targetPlatform?: unknown; deviceNameHint?: unknown; companionDeviceId?: unknown;
+  }, source?: "hub-snapshot"): MobileInvitation {
     this.#requireMobileEnabled();
-    const { name, metadata } = mobileInput(() => parseMobileInvitationInput(input));
+    const { version = 1 } = input;
+    if (version !== 1 && version !== 2) throw new DeviceConnectionError("手机邀请版本无效。", 400, "mobile_invalid_metadata");
+    const { name, metadata, options } = mobileInput(() => parseMobileInvitationInput(input, source));
     this.#checkMobileHub(metadata);
+    if (options.companionDeviceId && this.mobileIdentity(options.companionDeviceId)?.platform !== "ios") {
+      throw new DeviceConnectionError("伴侣设备必须是已配对的 iPhone。", 400, "mobile_companion_invalid");
+    }
     this.#expireInvites();
     this.#expireMobileInvitations();
     const invites = this.#state.mobileInvitations ?? [];
@@ -641,19 +671,21 @@ export class DeviceInterconnectionManager {
       throw new DeviceConnectionError("待接入设备过多，请先取消未使用的接入。", 429, "mobile_invitation_limit");
     }
     const id = randomUUID(), deviceId = `device-${randomBytes(8).toString("hex")}`, token = secret();
-    const expiresAt = Date.now() + MOBILE_INVITATION_TTL_MS;
-    const qrValue = mobileInput(() => encodeMobileInvitation({
-      kind: "kulo.mobile.invite", version: 1, hubId: this.hubId, hubName: metadata.hubName,
+    const isWatch = options.targetPlatform === "watchos";
+    const expiresAt = Date.now() + (isWatch ? WATCH_INVITATION_TTL_MS : MOBILE_INVITATION_TTL_MS);
+    const invitation: MobileInvitationData = {
+      kind: "kulo.mobile.invite", version, hubId: this.hubId, hubName: metadata.hubName,
       invitationId: id, invitationToken: token, deviceId, expiresAt,
-      spkiSHA256: metadata.spkiSHA256, candidates: metadata.candidates,
-    }));
+      spkiSHA256: metadata.spkiSHA256, candidates: metadata.candidates.map((candidate) => ({ ...candidate })), ...options,
+    };
+    const qrValue = mobileInput(() => encodeMobileInvitation(invitation));
     this.#commit({ ...this.#state, mobileInvitations: [...invites, {
-      id, deviceId, name, tokenHash: mobileSecretHash("invitation", token), metadata, expiresAt,
+      id, deviceId, name, tokenHash: mobileSecretHash("invitation", token), metadata, expiresAt, ...options,
     }] });
-    return { id, deviceId, expiresAt, qrValue };
+    return { id, deviceId, expiresAt, qrValue, ...options, ...(isWatch && { invitation }) };
   }
 
-  pairMobile(input: unknown, expectedSpkiSHA256?: string): MobilePairingProfile {
+  pairMobile(input: unknown, expectedSpkiSHA256?: string, currentMetadata?: MobileProfileMetadata): MobilePairingProfile {
     this.#requireMobileEnabled();
     const request = mobileInput(() => parseMobilePairingRequest(input));
     const invites = this.#state.mobileInvitations ?? [];
@@ -664,8 +696,19 @@ export class DeviceInterconnectionManager {
     if (expectedSpkiSHA256 !== undefined && invite.metadata.spkiSHA256 !== expectedSpkiSHA256) {
       throw new DeviceConnectionError("主脑身份已变化，请刷新二维码后重新配对。", 409, "mobile_identity_changed");
     }
+    const metadata = currentMetadata ? mobileInput(() => parseMobileMetadata(currentMetadata, "hub-snapshot")) : invite.metadata;
+    this.#checkMobileHub(metadata);
+    if (metadata.spkiSHA256 !== invite.metadata.spkiSHA256) {
+      throw new DeviceConnectionError("主脑身份已变化，请刷新二维码后重新配对。", 409, "mobile_identity_changed");
+    }
     if (this.#state.revokedIds?.includes(invite.deviceId)) {
       throw new DeviceConnectionError("手机设备已被移除。", 403, "mobile_device_revoked");
+    }
+    if (invite.targetPlatform && request.info.platform.trim().toLowerCase() !== invite.targetPlatform) {
+      throw new DeviceConnectionError("设备平台与邀请不匹配。", 409, "mobile_platform_mismatch");
+    }
+    if (request.companionDeviceId !== undefined && request.companionDeviceId !== invite.companionDeviceId) {
+      throw new DeviceConnectionError("伴侣设备与邀请不匹配。", 409, "mobile_companion_mismatch");
     }
     const now = Date.now();
     const installationHash = mobileSecretHash("installation", request.installationId);
@@ -683,13 +726,18 @@ export class DeviceInterconnectionManager {
       device = stored;
     } else {
       if (now >= invite.expiresAt) throw new DeviceConnectionError("手机邀请已过期，请刷新二维码。", 401, "mobile_invitation_expired");
+      if (invite.companionDeviceId && this.mobileIdentity(invite.companionDeviceId)?.platform !== "ios") {
+        throw new DeviceConnectionError("伴侣 iPhone 的配对已失效。", 403, "mobile_companion_revoked");
+      }
       if (this.#state.devices.some((entry) => entry.id === invite.deviceId)) {
         throw new DeviceConnectionError("手机配对记录发生冲突。", 409, "mobile_pairing_conflict");
       }
       device = {
         id: invite.deviceId, name: invite.name === "新手机" ? request.deviceName : invite.name,
         kind: "reverse-ws", rootDir: "", envToken: secret(), clientToken: secret(), pairedAt: now,
-        info: request.info, mobile: { invitationId: invite.id, installationHash },
+        info: request.info, mobile: { invitationId: invite.id, installationHash, platform: resolveMobileDeviceKind(request.info.platform),
+          ...(invite.targetPlatform && { targetPlatform: invite.targetPlatform }), ...(invite.deviceNameHint && { deviceNameHint: invite.deviceNameHint }) },
+        ...(invite.companionDeviceId && { companionDeviceId: invite.companionDeviceId }),
       };
       const completed: StoredMobileInvitation = { ...invite, binding: {
         installationHash, attemptHash, pairedAt: now, recoveryExpiresAt: now + MOBILE_PAIRING_RECOVERY_TTL_MS,
@@ -697,9 +745,8 @@ export class DeviceInterconnectionManager {
       this.#commit({ ...this.#state, devices: [...this.#state.devices, device],
         mobileInvitations: invites.map((entry) => entry.id === invite.id ? completed : entry) });
     }
-    this.#env.setDeviceCredential(device.id, device.envToken);
-    this.#env.setDeviceDisplayName(device.id, device.name);
-    return { ...this.#mobilePublicProfile(device, invite.metadata), clientToken: device.clientToken, envToken: device.envToken };
+    this.#registerDeviceEnv(device);
+    return { ...buildMobileProfile(this.hubId, device, metadata), clientToken: device.clientToken, envToken: device.envToken };
   }
 
   cancelMobileInvitation(id: string): void {
@@ -708,13 +755,13 @@ export class DeviceInterconnectionManager {
     this.#commit({ ...this.#state, mobileInvitations: invites.filter((invite) => invite.id !== id || invite.binding) });
   }
 
-  mobileProfile(deviceId: string, connectionMetadata: MobileConnectionMetadata): MobilePublicProfile {
+  mobileProfile(deviceId: string, connectionMetadata: MobileProfileMetadata, source?: "hub-snapshot"): MobilePublicProfile {
     this.#requireMobileEnabled();
-    const metadata = mobileInput(() => parseMobileMetadata(connectionMetadata));
+    const metadata = mobileInput(() => parseMobileMetadata(connectionMetadata, source));
     this.#checkMobileHub(metadata);
     const device = this.#state.devices.find((entry) => entry.id === deviceId && entry.pairedAt && entry.mobile && !this.#state.revokedIds?.includes(entry.id));
     if (!device) throw new DeviceConnectionError("找不到已配对的手机设备。", 404, "mobile_device_not_found");
-    return this.#mobilePublicProfile(device, metadata);
+    return buildMobileProfile(this.hubId, device, metadata);
   }
 
   cancelInvitation(id: string): void {
@@ -743,7 +790,7 @@ export class DeviceInterconnectionManager {
       this.#state.legacyNames = { ...this.#state.legacyNames, [id]: deviceName(name) };
     }
     this.#save();
-    this.#env.setDeviceDisplayName(id, device ? device.name : this.#state.legacyNames![id]);
+    if (device?.mobile?.platform !== "watchos") this.#env.setDeviceDisplayName(id, device ? device.name : this.#state.legacyNames![id]);
   }
 
   remove(id: string): void {
@@ -754,13 +801,18 @@ export class DeviceInterconnectionManager {
       if (!knownLegacy) throw new DeviceConnectionError("设备标识无效。");
     }
     const wasStandby = Boolean(this.#state.devices.find((d) => d.id === id)?.standby);
-    this.#state.revokedIds = [...new Set([...(this.#state.revokedIds ?? []), id])];
-    this.#state.devices = this.#state.devices.filter((d) => d.id !== id);
+    const devices = this.#state.devices.filter((d) => d.id !== id).map((device) => {
+      if (device.companionDeviceId !== id) return device;
+      const { companionDeviceId, ...standaloneWatch } = device;
+      return standaloneWatch;
+    });
+    const mobileInvitations = this.#state.mobileInvitations?.filter((invite) => invite.deviceId !== id && (invite.binding || invite.companionDeviceId !== id));
+    const legacyNames = this.#state.legacyNames && { ...this.#state.legacyNames };
+    if (legacyNames) delete legacyNames[id];
+    this.#commit({ ...this.#state, devices, revokedIds: [...new Set([...(this.#state.revokedIds ?? []), id])], mobileInvitations, legacyNames });
     this.#syncStatuses.delete(id);
-    if (this.#state.mobileInvitations) this.#state.mobileInvitations = this.#state.mobileInvitations.filter((invite) => invite.deviceId !== id);
-    if (this.#state.legacyNames) delete this.#state.legacyNames[id];
     for (const [key, invite] of this.#invites) if (invite.deviceId === id) this.#invites.delete(key);
-    this.#save();
+    this.mobilePresence.remove(id);
     if (wasStandby) this.#env.sendStandbyWipe(id, "device_removed");
     this.#env.removeDevice(id);
   }
@@ -778,39 +830,13 @@ export class DeviceInterconnectionManager {
   }
 
   #observe(envs: EnvNodeDescriptor[]): void {
-    let changed = false;
-    for (const device of this.#state.devices) {
-      if (device.id === this.#state.localNodeId) continue;
-      const env = envs.find((e) => e.id === device.id);
-      if (!env) continue;
-      if (env.info) {
-        const info = parseDeviceInfo(env.info);
-        if (JSON.stringify(device.info) !== JSON.stringify(info)) { device.info = info; changed = true; }
-      }
-      if (env.listenPort !== undefined && device.listenPort !== env.listenPort) {
-        device.listenPort = env.listenPort;
-        changed = true;
-      }
-      if (env.standbyPublicKey && device.standbyPublicKey !== env.standbyPublicKey && !device.standby) {
-        device.standbyPublicKey = env.standbyPublicKey;
-        changed = true;
-      }
-      if (env.identityPublicKey && device.identityPublicKey !== env.identityPublicKey && !device.standby) {
-        device.identityPublicKey = env.identityPublicKey;
-        changed = true;
-      }
-      if (device.listenPort && device.info?.ips.length) {
-        const nextUrls = buildUrlsFromIps(device.info.ips, device.listenPort);
-        if (JSON.stringify(device.urls ?? []) !== JSON.stringify(nextUrls)) {
-          device.urls = nextUrls;
-          changed = true;
-        }
-      }
-      if (device.rootDir !== env.rootDir) { device.rootDir = env.rootDir; changed = true; }
-      if (env.online && device.error) { delete device.error; changed = true; }
-      device.lastSeenAt = env.lastSeenAt;
-    }
-    if (changed) this.#save();
+    if (observeDeviceHeartbeats(this.#state, envs)) this.#save();
+  }
+
+  #registerDeviceEnv(device: StoredDevice): void {
+    if (device.mobile?.platform === "watchos") return;
+    if (device.id !== this.#state.localNodeId) this.#env.setDeviceCredential(device.id, device.envToken);
+    this.#env.setDeviceDisplayName(device.id, device.name);
   }
 
   #expireInvites(): void {
@@ -825,13 +851,6 @@ export class DeviceInterconnectionManager {
     if (metadata.hubId !== undefined && metadata.hubId !== this.hubId) {
       throw new DeviceConnectionError("手机连接信息不属于当前主脑。", 400, "mobile_identity_mismatch");
     }
-  }
-
-  #mobilePublicProfile(device: StoredDevice, metadata: MobileConnectionMetadata): MobilePublicProfile {
-    return {
-      version: 1, hubId: this.hubId, hubName: metadata.hubName, spkiSHA256: metadata.spkiSHA256,
-      deviceId: device.id, name: device.name, candidates: metadata.candidates.map((candidate) => ({ ...candidate })), pairedAt: device.pairedAt!,
-    };
   }
 
   #expireMobileInvitations(): void {

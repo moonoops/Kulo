@@ -112,7 +112,7 @@ export function ProjectsSidebar({ projects, topics, tickets, topicActivity = {},
       setDeviceView(knownView);
       setDeviceError(undefined);
       const knownCurrentId = currentDeviceId ?? (knownView.currentDeviceKnown === true ? knownView.currentDeviceId : undefined);
-      const devices = projectDevices(envs, projects, knownView.devices.map((device) => ({ ...device, online: device.status === "online" })), knownCurrentId);
+      const devices = projectDevices(envs, projects, knownView.devices, knownCurrentId);
       setDeviceFilter((current) => initialProjectDevice(current ?? savedDeviceFilter(), knownCurrentId, Boolean(knownCurrentId), devices));
     }).catch((err: unknown) => {
       if (!request.signal.aborted) {
@@ -125,9 +125,7 @@ export function ProjectsSidebar({ projects, topics, tickets, topicActivity = {},
   }, [connected, currentDeviceId, envKey, refresh]);
 
   const resolvedCurrentDeviceId = currentDeviceId ?? (deviceView?.currentDeviceKnown === true ? deviceView.currentDeviceId : undefined);
-  const devices = useMemo(() => projectDevices(envs, projects, deviceView?.devices.map((device) => ({
-    id: device.id, name: device.name, rootDir: device.rootDir, online: device.status === "online",
-  })), resolvedCurrentDeviceId), [envs, projects, deviceView, resolvedCurrentDeviceId]);
+  const devices = useMemo(() => projectDevices(envs, projects, deviceView?.devices, resolvedCurrentDeviceId), [envs, projects, deviceView, resolvedCurrentDeviceId]);
   useEffect(() => {
     const key = `${activeTopicId}:${activeProjectId ?? ""}`;
     if (previousTopic.current === key) return;

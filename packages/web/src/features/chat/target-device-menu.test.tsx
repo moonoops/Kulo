@@ -171,4 +171,15 @@ describe("ChatTargetDeviceMenu", () => {
     expect(html).toContain("Pixel 9");
     expect(html).not.toContain("iPhone 16 Pro");
   });
+
+  it("keeps the Watch out of execution choices and allows correcting an old binding", () => {
+    vi.spyOn(Dropdown, "Popover").mockImplementation(({ children }) => <>{children}</>);
+    const watch = makeEnv({ id: "watch", name: "QA Watch", platform: "watchos" });
+    expect(renderToStaticMarkup(<ChatTargetDeviceMenu envs={[local, watch]} selectedDeviceId="" onSelect={vi.fn()} />)).toBe("");
+    const html = renderToStaticMarkup(<ChatTargetDeviceMenu envs={[local, watch]} selectedDeviceId={watch.id} onSelect={vi.fn()} />);
+    expect(html).toContain("请重新选择设备");
+    expect(html).toContain("Macmini.local");
+    expect(html).not.toContain(watch.name);
+    expect(html).not.toContain("device:watch");
+  });
 });

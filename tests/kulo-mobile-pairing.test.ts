@@ -4,9 +4,12 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EnvManager } from "@kulo/env";
-import type { MobileConnectionMetadata, MobileInvitation, MobileInvitationData, MobilePairingProfile, MobilePairingRequest } from "@kulo/protocol";
+import {
+  canTargetEnvForExecution, hasAndroidNativeCapability, isWatchOsPlatform, resolveMobileDeviceKind,
+  type MobileConnectionMetadata, type MobileInvitation, type MobileInvitationData, type MobilePairingProfile, type MobilePairingRequest,
+} from "@kulo/protocol";
 import { DeviceConnectionError, DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
-import { MOBILE_INVITATION_TTL_MS, MOBILE_PAIRING_RECOVERY_TTL_MS } from "../packages/hub/src/mobile-pairing.js";
+import { MOBILE_INVITATION_TTL_MS, MOBILE_PAIRING_RECOVERY_TTL_MS, WATCH_INVITATION_TTL_MS } from "../packages/hub/src/mobile-pairing.js";
 
 vi.mock("@kulo/env", () => ({
   collectDeviceSystemInfo: () => ({ hostname: "test-hub", platform: "linux", arch: "x64", release: "test", cpu: "test-cpu", memoryBytes: 1024, ips: ["192.0.2.10"] }),
@@ -55,6 +58,11 @@ function request(invite: MobileInvitationData): MobilePairingRequest {
   };
 }
 
+function pairingForPlatform(invite: MobileInvitation, platform: string): MobilePairingRequest {
+  const input = request(decode(invite));
+  return { ...input, info: { ...input.info, platform } };
+}
+
 function fingerprints(profile: MobilePairingProfile): string[] {
   return [profile.clientToken, profile.envToken].map((value) => createHash("sha256").update(value).digest("hex"));
 }
@@ -70,6 +78,112 @@ function status(run: () => unknown): { status: number; code: string } {
 }
 
 describe("mobile device pairing", () => {
+  it("keeps a Watch identity and its complete candidates through redemption, recovery and restart", () => {
+    const f = fixture();
+    f.manager.setEnabled(true);
+    const phone = f.manager.pairMobile(pairingForPlatform(f.manager.createMobileInvitation(metadata), "iOS"));
+    const options = { targetPlatform: "watchos" as const, companionDeviceId: phone.deviceId, deviceNameHint: "My Watch" };
+    const candidates: MobileConnectionMetadata["candidates"] = [
+      { route: "lan", origin: "https://192.0.2.12", priority: 0, tlsPinned: true },
+      { route: "public", origin: "https://direct.example", priority: 1, tlsPinned: true },
+      { route: "relay", origin: "https://relay.example", priority: 2, tlsPinned: true, relayNodeId: "node-1", relayNodeName: "Studio" },
+      { route: "tailscale", origin: "https://100.64.2.12", priority: 3, tlsPinned: true },
+    ];
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const invite = f.manager.createMobileInvitation({ ...metadata, candidates, ...options });
+    expect(invite.expiresAt).toBe(now + WATCH_INVITATION_TTL_MS);
+    expect(decode(invite)).toMatchObject({ ...options, candidates });
+    expect(invite.invitation?.candidates).toEqual(candidates);
+
+    const input = pairingForPlatform(invite, "watchOS");
+    const spoofed = { ...input, companionDeviceId: "device-0000000000000000" };
+    expect(status(() => f.manager.pairMobile(spoofed)).code).toBe("mobile_companion_mismatch");
+    expect(status(() => f.manager.pairMobile({ ...input, info: { ...input.info, platform: "ios" } })).code).toBe("mobile_platform_mismatch");
+
+    const watch = f.manager.pairMobile(input);
+    expect(watch).toMatchObject({ ...options, deviceId: invite.deviceId, name: input.deviceName, candidates });
+    expect(watch.deviceId === phone.deviceId || watch.clientToken === phone.clientToken).toBe(false);
+    expect(f.manager.authenticateClient(watch.clientToken)).toBe(watch.deviceId);
+    expect(f.manager.authenticateEnv(watch.envToken)).toBeUndefined();
+    expect(f.env.setDeviceCredential.mock.calls.some(([id]) => id === watch.deviceId)).toBe(false);
+    expect(f.manager.chatMessageSource(watch.deviceId)?.kind).toBe("watchos");
+    expect(status(() => f.manager.pairMobile({ ...input, attemptId: randomUUID() })).code).toBe("mobile_pairing_conflict");
+    const reopened = fixture(f.stateDir);
+    expect(reopened.manager.mobileIdentity(watch.deviceId)).toEqual({ platform: "watchos", companionDeviceId: phone.deviceId });
+    expect(reopened.manager.mobileProfile(watch.deviceId, { ...metadata, candidates })).toMatchObject({ ...options, candidates });
+    expect(fingerprints(reopened.manager.pairMobile({ ...input, companionDeviceId: phone.deviceId }))).toEqual(fingerprints(watch));
+    expect(reopened.env.setDeviceCredential.mock.calls.some(([id]) => id === watch.deviceId)).toBe(false);
+  });
+
+  it("expires unclaimed Watch handoffs after five minutes and preserves independently paired watches on phone removal", () => {
+    const f = fixture();
+    f.manager.setEnabled(true);
+    const phone = f.manager.pairMobile(pairingForPlatform(f.manager.createMobileInvitation(metadata), "ios"));
+    const watchInvite = () => f.manager.createMobileInvitation({ ...metadata, targetPlatform: "watchos", companionDeviceId: phone.deviceId });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const expired = pairingForPlatform(watchInvite(), "watchos");
+    clock.mockReturnValue(now + WATCH_INVITATION_TTL_MS);
+    expect(status(() => f.manager.pairMobile(expired)).code).toBe("mobile_invitation_expired");
+    const claimed = pairingForPlatform(watchInvite(), "watchos");
+    const watch = f.manager.pairMobile(claimed);
+    const pending = pairingForPlatform(watchInvite(), "watchos");
+    vi.spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("connection state write failed"); });
+    expect(() => f.manager.remove(phone.deviceId)).toThrow("connection state write failed");
+    expect(f.manager.authenticateClient(phone.clientToken)).toBe(phone.deviceId);
+    expect(f.manager.mobileIdentity(watch.deviceId)?.companionDeviceId).toBe(phone.deviceId);
+    f.manager.remove(phone.deviceId);
+    expect(status(() => f.manager.pairMobile(pending)).status).toBe(401);
+    expect(f.manager.authenticateClient(watch.clientToken)).toBe(watch.deviceId);
+    expect(f.manager.mobileIdentity(watch.deviceId)).toEqual({ platform: "watchos" });
+    expect(f.manager.pairMobile(claimed).companionDeviceId).toBeUndefined();
+    expect(status(watchInvite).code).toBe("mobile_companion_invalid");
+  });
+
+  it("hands off every candidate even when the printable QR needs a smaller route set", () => {
+    const f = fixture();
+    f.manager.setEnabled(true);
+    const candidates: MobileConnectionMetadata["candidates"] = Array.from({ length: 40 }, (_, index) => ({
+      route: "relay", origin: `https://relay-${index}.example`, relayNodeId: `node-${index}`,
+      relayNodeName: `Relay ${index}`, priority: 2, tlsPinned: true,
+    }));
+    const invite = f.manager.createMobileInvitation({ ...metadata, version: 2, targetPlatform: "watchos", candidates }, "hub-snapshot");
+    const qr = decode(invite);
+    expect(Buffer.byteLength(invite.qrValue)).toBeLessThanOrEqual(2100);
+    expect(qr.candidates.length).toBeLessThan(candidates.length);
+    expect(qr.candidates.every((entry) => entry.tlsPinned === true)).toBe(true);
+    expect(invite.invitation?.candidates).toEqual(candidates);
+    expect(f.manager.pairMobile(pairingForPlatform(invite, "watchos")).candidates).toEqual(candidates);
+  });
+
+  it("enforces explicitly targeted phone platforms and refuses companion claims on generic invitations", () => {
+    const f = fixture();
+    f.manager.setEnabled(true);
+    for (const targetPlatform of ["android", "ios"] as const) {
+      const invite = f.manager.createMobileInvitation({ ...metadata, targetPlatform });
+      const correct = pairingForPlatform(invite, targetPlatform);
+      expect(status(() => f.manager.pairMobile({ ...correct, info: { ...correct.info, platform: "unknown" } })).code).toBe("mobile_platform_mismatch");
+      expect(f.manager.pairMobile(correct).targetPlatform).toBe(targetPlatform);
+    }
+    const plain = pairingForPlatform(f.manager.createMobileInvitation(metadata), "watchos");
+    expect(status(() => f.manager.pairMobile({ ...plain, companionDeviceId: "device-0000000000000000" })).code).toBe("mobile_companion_mismatch");
+    const standalone = f.manager.pairMobile(plain);
+    expect(f.manager.mobileIdentity(standalone.deviceId)).toEqual({ platform: "watchos" });
+    expect(status(() => f.manager.createMobileInvitation({ ...metadata, targetPlatform: "android", companionDeviceId: standalone.deviceId })).status).toBe(400);
+    expect(status(() => f.manager.createMobileInvitation({ ...metadata, targetPlatform: "macos" })).status).toBe(400);
+  });
+
+  it("keeps Watch out of execution, including descriptors advertising Android or desktop capabilities", () => {
+    expect(isWatchOsPlatform(" WatchOS ")).toBe(true);
+    expect(resolveMobileDeviceKind("watchOS")).toBe("watchos");
+    for (const executionKind of ["native-device", "pi-env", undefined]) {
+      const descriptor = { platform: "watchOS", executionKind, capabilities: ["android-native-v1", "android-device", "bash"] };
+      expect(hasAndroidNativeCapability(descriptor)).toBe(false);
+      expect(canTargetEnvForExecution(descriptor)).toBe(false);
+    }
+  });
+
   it("encodes only short-lived pairing metadata and hashes recovery secrets in the same state file", () => {
     const f = fixture();
     f.manager.setEnabled(true);

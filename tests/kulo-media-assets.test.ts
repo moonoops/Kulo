@@ -7,7 +7,7 @@ import {
   MAX_AUDIO_UPLOAD_BYTES, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES,
   MEDIA_UPLOAD_LIMITS, KuloUploadStore, UploadError, parseUserEntryContent, uploadByteLimit,
 } from "../packages/hub/src/uploads.js";
-import { createMediaHttpHandler, parseMediaRange, type MediaHttpHandler } from "../packages/hub/src/media-http.js";
+import { createMediaHttpHandler, parseMediaRange, type MediaHttpHandler, type MediaHttpOptions } from "../packages/hub/src/media-http.js";
 import { inspectMediaPrefix, probeMediaFile } from "../packages/hub/src/media-probe.js";
 
 const dirs: string[] = [];
@@ -52,7 +52,7 @@ function resizeAsset(store: KuloUploadStore, id: string, size: number): void {
   fs.writeFileSync(path.join(store.dir, `${id}.meta.json`), JSON.stringify({ ...loaded.record, size }));
 }
 
-async function httpFixture(options: { now?: () => number; isPrincipalActive?: (principal: string) => boolean } = {}) {
+async function httpFixture(options: Pick<MediaHttpOptions, "now" | "isPrincipalActive" | "isMobileConnector"> = {}) {
   const store = makeStore();
   const authenticate = (req: http.IncomingMessage, url: URL): string | undefined => {
     const token = req.headers.authorization?.replace(/^Bearer /, "") ?? url.searchParams.get("token");
@@ -447,13 +447,14 @@ describe("asset HTTP authentication and media responses", () => {
   });
 
   it("rejects foreign or downgraded session origins and sets Secure behind HTTPS", async () => {
-    const { origin } = await httpFixture();
+    const marker = "synthetic-media-connector";
+    const { origin } = await httpFixture({ isMobileConnector: (req) => req.headers["x-kulo-connector"] === marker });
     for (const requestOrigin of ["https://example.invalid", origin.replace("http:", "https:"), "null"]) {
       expect((await fetch(`${origin}/api/media/session`, { method: "POST", headers: { ...bearer, origin: requestOrigin } })).status).toBe(403);
     }
-    const httpsResponse = await fetch(`${origin}/api/media/session`, {
-      method: "POST", headers: { ...bearer, origin: origin.replace("http:", "https:"), "x-forwarded-proto": "https" },
-    });
+    const headers = { ...bearer, origin: origin.replace("http:", "https:"), "x-forwarded-proto": "https" };
+    expect((await fetch(`${origin}/api/media/session`, { method: "POST", headers })).status).toBe(403);
+    const httpsResponse = await fetch(`${origin}/api/media/session`, { method: "POST", headers: { ...headers, "x-kulo-connector": marker } });
     expect(httpsResponse.status).toBe(200);
     expect(httpsResponse.headers.get("set-cookie")!.split(";").map((part) => part.trim()).includes("Secure")).toBe(true);
   });

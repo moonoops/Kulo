@@ -1,5 +1,8 @@
 import type http from "node:http";
+import type https from "node:https";
+import type { Duplex } from "node:stream";
 import { timingSafeEqual } from "node:crypto";
+import WebSocket, { WebSocketServer } from "ws";
 import {
   parseDeviceJoinInput,
   type ClusterConflictBackupNotice,
@@ -14,7 +17,125 @@ import {
 } from "@kulo/protocol";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import type { PreparedDeviceRoleChange } from "./device-role-transitions.js";
+import { isLoopbackSocket } from "./cluster-security.js";
 import { invalidDeviceInvitation } from "./peer-config.js";
+
+export function peerWsUrl(origin: string, pathname: "/ws/env" | "/ws/relay"): string {
+  const url = new URL(pathname, origin);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.href;
+}
+
+/** Let outstanding responses finish on their original pin and discard each socket as it becomes idle. */
+export function drainPeerAgent(agent: http.Agent): void {
+  agent.keepSocketAlive = () => false;
+  for (const sockets of Object.values(agent.freeSockets)) {
+    for (const socket of sockets ?? []) socket.destroy();
+  }
+}
+
+export class PeerBrowserSockets {
+  readonly #server = new WebSocketServer({ noServer: true });
+  readonly #sockets = new Set<WebSocket>();
+  readonly #interactive = new Set<WebSocket>();
+
+  get hasInteractiveConnections(): boolean { return this.#interactive.size > 0; }
+
+  forward(request: http.IncomingMessage, socket: Duplex, head: Buffer, target: URL, token: string, agent?: https.Agent): void {
+    const origin = target.origin;
+    target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+    target.searchParams.delete("token");
+    const upstream = new WebSocket(target, { headers: { authorization: `Bearer ${token}`, origin }, agent });
+    this.#sockets.add(upstream);
+    if (target.pathname !== "/ws/client") this.#interactive.add(upstream);
+    const timeout = setTimeout(() => { upstream.terminate(); socket.destroy(); }, 10_000);
+    upstream.once("open", () => {
+      clearTimeout(timeout);
+      this.#server.handleUpgrade(request, socket, head, (client) => {
+        this.#sockets.add(client);
+        client.on("message", (data, binary) => {
+          if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary });
+        });
+        upstream.on("message", (data, binary) => {
+          if (client.readyState === WebSocket.OPEN) client.send(data, { binary });
+        });
+        client.once("close", () => { this.#sockets.delete(client); upstream.close(); });
+        upstream.once("close", () => client.close(1001));
+        client.on("error", () => upstream.terminate());
+      });
+    });
+    upstream.on("error", () => { clearTimeout(timeout); socket.destroy(); });
+    upstream.once("close", () => {
+      clearTimeout(timeout);
+      this.#sockets.delete(upstream);
+      this.#interactive.delete(upstream);
+      socket.destroy();
+    });
+    socket.once("close", () => upstream.terminate());
+  }
+
+  disconnect(reason?: string): void {
+    for (const ws of this.#sockets) {
+      if (reason && ws.readyState === WebSocket.OPEN) ws.close(1001, reason);
+      else ws.terminate();
+    }
+  }
+
+  close(): void { this.disconnect(); this.#server.close(); }
+}
+
+/** Share a periodic probe with wake requests and fence late results after close or another wake. */
+export function startPeerUpgradeChecks(check: (signal: AbortSignal) => Promise<void>, intervalMs = 60_000) {
+  let pending: { controller: AbortController; done: Promise<void> } | undefined;
+  let closed = false;
+  const probe = (wake = false): Promise<void> => {
+    if (closed) return Promise.resolve();
+    if (pending && !wake) return pending.done;
+    pending?.controller.abort();
+    const controller = new AbortController();
+    const done = check(controller.signal).finally(() => {
+      if (pending?.controller === controller) pending = undefined;
+    });
+    pending = { controller, done };
+    return done;
+  };
+  const timer = setInterval(() => { void probe(); }, intervalMs).unref();
+  return { probe, close() { closed = true; clearInterval(timer); pending?.controller.abort(); } };
+}
+
+const UNTRUSTED_PROXY_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"];
+export const hasPeerProxyHeaders = (request: http.IncomingMessage): boolean =>
+  UNTRUSTED_PROXY_HEADERS.some((header) => request.headers[header] !== undefined);
+
+export function isLocalPeerControl(request: http.IncomingMessage): boolean {
+  return isLoopbackSocket(request.socket.remoteAddress) && !hasPeerProxyHeaders(request);
+}
+
+export function localPeerRequestTarget(request: http.IncomingMessage, port: number, hub: URL): URL | null {
+  if (!isLocalPeerControl(request) || !request.url?.startsWith("/") || request.url.startsWith("//") || request.url.includes("\\")) return null;
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!hosts.includes(request.headers.host ?? "") || request.headers["sec-fetch-site"] === "cross-site") return null;
+  if (request.headers.origin && !hosts.some(host => request.headers.origin === `http://${host}`)) return null;
+  try {
+    const target = new URL(request.url, hub);
+    return target.origin === hub.origin ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyPeerSharedUi(port: number, token: string): Promise<void> {
+  const response = await fetch(`http://127.0.0.1:${port}/api/topics`, {
+    redirect: "error",
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10_000),
+  }).catch(() => { throw new Error("执行端已连接，但无法访问主脑对话，请检查主脑及网络连接。"); });
+  if (!response.ok) throw new Error(`执行端已连接，但主脑拒绝了界面访问（HTTP ${response.status}）。`);
+  const data: unknown = await response.json().catch(() => { throw new Error("主脑对话接口未返回有效数据。"); });
+  if (!data || typeof data !== "object" || !Array.isArray((data as { items?: unknown }).items)) {
+    throw new Error("主脑对话接口未返回有效数据。");
+  }
+}
 
 export function equalPeerToken(actual: string | undefined, expected: string): boolean {
   if (!actual) return false;
@@ -206,13 +327,14 @@ export function buildOfflineJoinedDeviceView(input: {
   return {
     enabled: true,
     role: "joined",
-    hubId: cluster?.hubId ?? activeHub.origin,
+    hubId: currentConfig.hubId ?? cluster?.hubId ?? activeHub.origin,
     hubName: primaryHub?.name ?? activeHub.host,
     currentDeviceId: currentConfig.deviceId,
     currentDeviceKnown: local,
     canSwitchRole: canSwitchRole && local,
     canManageHub: false,
     canManageStandby: false,
+    canManagePublicAccess: false,
     primaryNodeId: cluster?.primaryNodeId,
     preferredPrimaryNodeId: cluster?.preferredPrimaryNodeId,
     clusterEpoch: cluster?.epoch,

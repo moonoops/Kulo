@@ -1,3 +1,8 @@
+import { isPeerConnectionEndpoint, type DeviceInterconnectionView } from "@kulo/protocol";
+import { deviceDisplayKind } from "../../components/device-identity";
+import { translate as t } from "../../kulo-i18n";
+import { isShareableHubUrl } from "./device-api";
+
 function ipv4Parts(address: string): number[] | undefined {
   if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return;
   const parts = address.split(".").map(Number);
@@ -27,4 +32,39 @@ export function deviceAddresses(addresses: readonly string[]) {
     ipv6: all.filter((address) => !ipv4Parts(address) && address.includes(":")),
     other: all.filter((address) => !ipv4Parts(address) && !address.includes(":")),
   };
+}
+
+export function shareableInvitationOrigin(raw: string): string | undefined {
+  if (!isShareableHubUrl(raw)) return;
+  const url = new URL(raw);
+  // The Hub treats an absolute public DNS name and its ordinary spelling as the same TLS endpoint.
+  if (url.hostname.endsWith(".") && isPeerConnectionEndpoint({ route: "public", origin: url.origin })) {
+    url.hostname = url.hostname.slice(0, -1);
+  }
+  return url.origin;
+}
+
+export function deviceInvitationAddresses(view: DeviceInterconnectionView) {
+  const urls = new Set(view.hubUrls.map(shareableInvitationOrigin).filter((url) => url !== undefined));
+  const publicLabels = new Map<string, string>();
+  if (view.enabled) {
+    for (const device of view.devices) {
+      const { publicAccess: config, publicAccessStatus: status } = device;
+      if (!config?.enabled || !status?.effectiveOrigin || status.state === "disabled" || status.state === "unreachable") continue;
+      const primary = device.kind === "local" || device.clusterRole === "primary";
+      if (deviceDisplayKind(device) !== "computer") continue;
+      if (!primary && (device.status !== "online" || device.publicRelayCapable === false || config.allowRelay === false)) continue;
+      const url = shareableInvitationOrigin(status.effectiveOrigin);
+      if (!url || !isPeerConnectionEndpoint({ route: "public", origin: url })) continue;
+      // Two nodes advertising the same origin are one selectable destination. Prefer the host's own label.
+      if (!primary && publicLabels.has(url)) continue;
+      urls.add(url);
+      const label = primary ? t("公网直连", "Public direct") : t("公网中继", "Public relay");
+      publicLabels.set(url, `${label} · ${device.name} · ${url}`);
+    }
+  }
+  return Array.from(urls, (url) => {
+    const label = publicLabels.get(url);
+    return label ? { url, label, requirePinned: true as const } : { url, label: url };
+  });
 }

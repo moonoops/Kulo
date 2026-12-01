@@ -5,6 +5,7 @@
       "subtitle": "Release review",
       "body": "Your reply is ready."
     },
+    "category": "KULO_HUB_NOTIFICATION",
     "sound": "default",
     "badge": 1,
     "thread-id": "topic:topic-release",

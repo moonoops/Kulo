@@ -488,6 +488,15 @@ export {
   type PreStartFenceResult,
 } from "./cluster-lifecycle.js";
 export {
+  ensureStandbyTlsIdentity,
+  readTlsIdentitySpki,
+  resolveClusterTlsIdentityFile,
+  resolveClusterTlsIdentityParentDir,
+  syncTlsIdentityFromVaultToHub,
+  syncTlsIdentityToVault,
+  type StandbyTlsIdentityOptions,
+} from "./cluster-tls-identity.js";
+export {
   KuloSubagentRunner,
   aggregateTicketSubagentSummaries,
   buildTicketSubagentViews,

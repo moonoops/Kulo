@@ -3,7 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { canonicalExecutionPath, workerIsolationCapabilities, type WorkerSandbox } from "./isolation.js";
+import {
+  AgentTransportDialer, buildPiEnvRegistration, notifyHubRegistration, probePublicEndpoint,
+  type AgentHubRegistrationCallbacks, type AgentRegistrationOptions, type AgentTransportSelector, type AgentTransportTarget,
+} from "./agent-transport.js";
+import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
 import {
   buildAgentCoreProtectedPaths,
   buildAgentSandboxProtectedPaths,
@@ -13,13 +17,12 @@ import {
   type AgentStreamScope,
 } from "./agent-stream-spawn.js";
 import { primeLoginShellPath } from "./trusted-execution.js";
-import { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest } from "./external-agents.js";
+import { ExternalAgentService, isExternalAgentRequest } from "./external-agents.js";
 import type { ExternalAgentMcpInvocation } from "./external-agent-mcp.js";
 import { randomBytes } from "node:crypto";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
 import { StagedWorkspaceService } from "./staged-workspace-service.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
-import { collectDeviceSystemInfo } from "./device-info.js";
 import { FlowBrowserService } from "./browser.js";
 import { ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 import { HostActionService } from "./host-actions.js";
@@ -27,26 +30,21 @@ import { MacOsNotificationSensor } from "./connectors/macos-notifications.js";
 import { SparkMailConnector } from "./connectors/spark-mail.js";
 import { StreamResumeBuffer } from "./stream-resume.js";
 import {
-  STREAM_RESUME_CAPABILITY,
   STREAM_RESUME_GRACE_MS,
-  CONNECTORS_CAPABILITY,
-  BUILTIN_MEMORY_SYNC_CAPABILITY, CLUSTER_FAILOVER_CAPABILITY,
   LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
-  TRUSTED_HOST_EXECUTION_CAPABILITY,
-  WARM_STANDBY_CAPABILITY,
+  isClusterTopology,
   parseExecutionTrustMode,
   type ExecutionTrustMode,
+  type EnvRelayStatusReport,
   type ClusterHandoverDirective,
   type ClusterSyncAvailableNotification,
   type ClusterSyncStatus,
-  type ClusterTopology,
   isConnectorCallRequest,
   isConnectorSourceConfig,
   decodeSequencedStreamChunk,
   decodeStreamChunk,
   encodeSequencedStreamChunk,
   encodeStreamChunk,
-  type StreamResumeState,
   isComputerUseRequest,
   isComputerUseResult,
   isHostActionRequest,
@@ -68,24 +66,18 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_HEARTBEAT_IDLE_MS = 25_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
 
-export interface KuloEnvAgentOptions {
+export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubRegistrationCallbacks {
   /** Hub WebSocket URL, e.g. `ws://127.0.0.1:7788/ws/env` or `wss://hub.example.com/ws/env` */
   hubUrl: string;
-  /** Unique environment ID, e.g. `macbook`, `mac-mini`, `workstation` */
-  envId: string;
-  /** Human-readable label shown in UI */
-  name?: string;
+  spkiSHA256?: string;
+  selectTransport?: AgentTransportSelector;
   /** Root working directory for isolated ticket workspaces on this machine */
   rootDir: string;
-  /** Node-specific credential; never use the Hub management token. */
-  authToken?: string;
   protectedPaths?: string[];
   projectGrantFile?: string;
   browserService?: FlowBrowserService;
   computerUseService?: ComputerUseService;
   externalAgentService?: ExternalAgentService;
-  /** Optional extra capability tags, e.g. `["macos-gui"]` */
-  capabilities?: string[];
   /** Optional override for macOS notification database path (primarily for tests). */
   notificationsDbPath?: string;
   /** Auto-reconnect when disconnected (default: true) */
@@ -98,22 +90,11 @@ export interface KuloEnvAgentOptions {
   heartbeatIdleMs?: number;
   /** Max time in ms to wait for a ping or registration response before terminating the socket (default: 10_000). */
   heartbeatTimeoutMs?: number;
-  /** Local HTTP listen port for cluster topology advertisement. */
-  getListenPort?: () => number | undefined;
-  /** True only for full Desktop / CLI runtimes capable of promoting to Active Hub. */
-  warmStandbyCapable?: boolean;
-  /** Current cluster epoch known by this peer. */
-  getClusterEpoch?: () => number | undefined;
-  /** Base64url X25519 public key for Standby encrypted replication. */
-  getStandbyPublicKey?: () => string | undefined;
-  /** Base64url Ed25519 public key for cluster node identity verification. */
-  getIdentityPublicKey?: () => string | undefined;
-  onClusterTopology?: (topology: ClusterTopology) => void;
-  onStandbyAuth?: (standby: { enabled: boolean; syncToken: string }) => void;
   onSyncAvailable?: (notice: ClusterSyncAvailableNotification) => void;
   onStandbyWipe?: (reason: string) => void;
   onClusterHandover?: (directive: ClusterHandoverDirective) => void;
   onConnectionStateChange?: (registered: boolean, closeCode?: number) => void;
+  onTransportFailure?: (wsUrl: string) => void;
   onLog?: (msg: string) => void;
 }
 
@@ -124,10 +105,11 @@ export interface KuloEnvAgentOptions {
  */
 export class KuloEnvAgent {
   readonly #options: KuloEnvAgentOptions;
-  #hubUrl: string;
+  readonly #transport: AgentTransportDialer;
   readonly #rootDir: string;
   readonly #launchProtectedPaths: string[];
   #ws: WebSocket | null = null;
+  #socketLifetime?: AbortController;
   readonly #daemons = new Map<number, ChildProcessWithoutNullStreams>();
   readonly #workerSandboxes = new Map<number, WorkerSandbox>();
   readonly #streamScopes = new Map<number, AgentStreamScope>();
@@ -170,11 +152,13 @@ export class KuloEnvAgent {
 
   get registered(): boolean { return this.#registered && this.#ws?.readyState === WebSocket.OPEN; }
 
-  get hasActiveExecution(): boolean { return this.#daemons.size > 0 || this.#externalAgents.hasActiveRuns; }
+  get hasActiveExecution(): boolean {
+    return this.#daemons.size > 0 || this.#externalAgents.hasActiveRuns || this.#hostActionRequests.size > 0 || this.#computerRequests.size > 0;
+  }
 
   constructor(options: KuloEnvAgentOptions) {
     this.#options = options;
-    this.#hubUrl = options.hubUrl;
+    this.#transport = new AgentTransportDialer({ wsUrl: options.hubUrl, spkiSHA256: options.spkiSHA256 }, options.selectTransport);
     this.#streamResumeGraceMs = options.streamResumeGraceMs ?? STREAM_RESUME_GRACE_MS;
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.#heartbeatIdleMs = options.heartbeatIdleMs ?? DEFAULT_HEARTBEAT_IDLE_MS;
@@ -242,21 +226,26 @@ export class KuloEnvAgent {
     void primeLoginShellPath();
     await cleanupRecordedExecutions(path.join(this.#projectDirectories.privateDirectory, "executions"));
     await this.#externalAgents.recover?.();
+    if (this.#stopped) throw new Error("Env agent stopped");
+    if (this.registered) return;
     return new Promise<void>((resolve, reject) => {
       this.#registeredWaiters.push({ resolve, reject });
-      this.#connect();
+      if (!this.#ws) this.#connect();
     });
   }
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    const ws = this.#ws;
+    this.#ws = null;
+    this.#socketLifetime?.abort();
+    this.#transport.retire(ws, true);
+    const drained = this.#transport.drained;
+    this.#registered = false;
     for (const waiter of this.#registeredWaiters.splice(0)) {
       waiter.reject(new Error("Env agent stopped"));
     }
     this.#clearLivenessTimers();
-    this.#cancelComputerRequests();
-    this.#cancelHostActionRequests();
-    this.#cancelExternalQuotaRequests();
     if (this.#graceTimer) {
       clearTimeout(this.#graceTimer);
       this.#graceTimer = null;
@@ -269,35 +258,27 @@ export class KuloEnvAgent {
     this.#notificationSensor?.close();
     await this.#killAllDaemons();
     const browserCleanup = Promise.allSettled([this.#browser.suspend(), this.#computer.suspend(), this.#hostActions.suspend()]);
-    if (this.#ws) {
-      const ws = this.#ws;
-      this.#ws = null;
-      await new Promise<void>((resolve) => {
-        if (ws.readyState === WebSocket.CLOSED) {
-          resolve();
-          return;
-        }
-        ws.once("close", () => resolve());
-        if (ws.readyState === WebSocket.CONNECTING) ws.terminate();
-        else ws.close(1000, "Env agent stopping");
-      });
-    }
+    await drained;
     if ((await browserCleanup).some((result) => result.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
 
   /** Hot-switch the outbound WebSocket target to a new Active Hub without restarting the process. */
-  switchHub(nextHubUrl: string): void {
-    if (this.#stopped) return;
-    if (this.#hubUrl === nextHubUrl && this.#ws && (this.#ws.readyState === WebSocket.OPEN || this.#ws.readyState === WebSocket.CONNECTING)) {
+  switchHub(nextHubUrl: string, spkiSHA256: string | null = this.#transport.target.spkiSHA256 ?? null, force = false): void {
+    if (!force && this.#transport.target.wsUrl === nextHubUrl && this.#transport.target.spkiSHA256 === (spkiSHA256 ?? undefined) && this.#ws &&
+        (this.#ws.readyState === WebSocket.OPEN || this.#ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    this.#hubUrl = nextHubUrl;
-    this.#hubInstanceId = undefined;
+    this.#replaceTransport({ wsUrl: nextHubUrl, spkiSHA256: spkiSHA256 ?? undefined }, true);
+  }
+
+  /** Reconnect to the same primary through another verified route and negotiate existing stream sequences. */
+  reconnectTransport(nextWsUrl: string, nextSpkiSHA256?: string): void {
+    this.#replaceTransport({ wsUrl: nextWsUrl, spkiSHA256: nextSpkiSHA256 }, false);
+  }
+
+  #replaceTransport(target: AgentTransportTarget, switchingPrimary: boolean): void {
+    if (this.#stopped) return;
     this.#reconnectAttempt = 0;
-    if (this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = null;
-    }
     const previous = this.#ws;
     this.#ws = null;
     const wasRegistered = this.#registered;
@@ -305,22 +286,18 @@ export class KuloEnvAgent {
     this.#executionTrustMode = LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
     this.#connectorsNegotiated = false;
     this.#clearLivenessTimers();
-    if (previous) {
-      this.#cancelComputerRequests(previous);
-      this.#cancelHostActionRequests(previous);
-      this.#cancelExternalQuotaRequests(previous);
-      try {
-        if (previous.readyState === WebSocket.CONNECTING) previous.terminate();
-        else if (previous.readyState === WebSocket.OPEN) previous.close(1000, "Switching cluster primary");
-      } catch {
-        // ignore
-      }
+    this.#socketLifetime?.abort();
+    let cleanup: Promise<void> | undefined;
+    if (switchingPrimary) {
+      this.#hubInstanceId = undefined;
+      this.#streamResumeNegotiated = false;
+      cleanup = this.#suspendSessions();
+    } else if (wasRegistered && this.#streamResumeNegotiated) {
+      this.#startResumeWindow();
     }
-    if (wasRegistered) this.#options.onConnectionStateChange?.(false, 1000);
-    void this.#browser.suspend().catch(() => {});
-    void this.#computer.suspend().catch(() => {});
-    void this.#killAllDaemons(true).catch(() => {});
-    this.#connect();
+    this.#transport.retire(previous, switchingPrimary, cleanup);
+    this.#connect(target);
+    if (wasRegistered) this.#options.onConnectionStateChange?.(false, switchingPrimary ? 1000 : 1012);
   }
 
   sendSyncStatus(status: ClusterSyncStatus): void {
@@ -328,14 +305,17 @@ export class KuloEnvAgent {
     this.#sendControl(this.#ws, { type: "env.sync_status", status });
   }
 
+  sendRelayStatus(report: EnvRelayStatusReport): void {
+    if (this.#stopped || !this.#registered || !this.#ws) return;
+    this.#sendControl(this.#ws, { ...report, type: "env.relay_status" });
+  }
+
   /** Actively verify the Hub WebSocket or accelerate a pending reconnect (for example after OS wake from sleep). */
   probeConnection(): void {
     if (this.#stopped) return;
     const ws = this.#ws;
     if (!ws || ws.readyState === WebSocket.CLOSED) {
-      if (this.#reconnectTimer) {
-        clearTimeout(this.#reconnectTimer);
-        this.#reconnectTimer = null;
+      if (this.#reconnectTimer || this.#transport.selecting) {
         this.#reconnectAttempt = 0;
         this.#connect();
       }
@@ -379,16 +359,14 @@ export class KuloEnvAgent {
   #recordInboundActivity(ws: WebSocket): void {
     if (ws !== this.#ws) return;
     this.#lastInboundAt = Date.now();
-    if (this.#registered) {
-      this.#clearProbeTimer();
-    }
+    if (this.#registered) this.#clearProbeTimer();
   }
 
   #armProbeTimeout(ws: WebSocket, reason: string): void {
     if (this.#stopped || ws !== this.#ws || this.#heartbeatTimeoutMs <= 0 || this.#probeTimer) return;
     this.#probeTimer = setTimeout(() => {
-      this.#probeTimer = null;
       if (this.#stopped || ws !== this.#ws) return;
+      this.#probeTimer = null;
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.CLOSING) {
         this.#log(`${reason}; reconnecting...`);
         ws.terminate();
@@ -425,10 +403,7 @@ export class KuloEnvAgent {
     if (this.#heartbeatIdleMs <= 0) return;
     const checkEveryMs = Math.min(5_000, Math.max(25, Math.floor(this.#heartbeatIdleMs / 2)));
     this.#livenessTimer = setInterval(() => {
-      if (this.#stopped || ws !== this.#ws || ws.readyState !== WebSocket.OPEN) {
-        this.#clearLivenessTimers();
-        return;
-      }
+      if (this.#stopped || ws !== this.#ws || ws.readyState !== WebSocket.OPEN) return;
       const elapsed = Date.now() - this.#lastInboundAt;
       if (elapsed < 0 || elapsed >= this.#heartbeatIdleMs) {
         this.#sendProbe(ws);
@@ -437,18 +412,32 @@ export class KuloEnvAgent {
     this.#livenessTimer.unref();
   }
 
-  #connect(): void {
+  #connect(target?: AgentTransportTarget): void {
     if (this.#stopped) return;
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;
     }
+    void this.#transport.dial(target, this.#handshakeTimeoutMs, ws => this.#bindSocket(ws), error => this.#retryConnection(error));
+  }
+
+  #bindSocket(ws: WebSocket): void {
+    const wsUrl = this.#transport.target.wsUrl;
     this.#clearLivenessTimers();
     this.#connectStartedAt = Date.now();
-
-    const ws = new WebSocket(this.#hubUrl, {
-      ...(this.#handshakeTimeoutMs > 0 ? { handshakeTimeout: this.#handshakeTimeoutMs } : {}),
-    });
+    const publicProbes = new AbortController();
+    this.#socketLifetime = publicProbes;
+    publicProbes.signal.addEventListener("abort", () => {
+      this.#cancelComputerRequests(ws);
+      this.#cancelHostActionRequests(ws);
+      this.#cancelExternalQuotaRequests(ws);
+      for (const [id, pending] of this.#externalTools) {
+        if (pending.ws !== ws) continue;
+        clearTimeout(pending.timer);
+        this.#externalTools.delete(id);
+        pending.reject(new Error("Hub disconnected before task tool result was confirmed"));
+      }
+    }, { once: true });
     this.#ws = ws;
     this.#registered = false;
     // Always clear any trust policy from a previous Hub connection before re-negotiating.
@@ -463,64 +452,25 @@ export class KuloEnvAgent {
       this.#lastInboundAt = Date.now();
       this.#startLivenessWatch(ws);
       this.#armProbeTimeout(ws, "Hub registration timed out");
-      const defaultCaps =
-        process.platform === "darwin" ? ["fs", "bash", "macos-gui", CONNECTORS_CAPABILITY] : ["fs", "bash"];
-      const capabilities = Array.from(
-        new Set([
-          ...defaultCaps,
-          STREAM_RESUME_CAPABILITY,
-          CLUSTER_FAILOVER_CAPABILITY,
-          TRUSTED_HOST_EXECUTION_CAPABILITY,
-          ...(this.#options.warmStandbyCapable ? [WARM_STANDBY_CAPABILITY, BUILTIN_MEMORY_SYNC_CAPABILITY] : []),
-          ...EXTERNAL_AGENT_NODE_CAPABILITIES,
-          "host-actions",
-          ...workerIsolationCapabilities(),
-          ...(this.#options.capabilities ?? []).filter((capability) => !["flow-browser", "agent-browser", "agent-browser-v2", "agent-desktop"].includes(capability)),
-          ...(this.#browser.available ? ["flow-browser"] : []),
-          ...this.#computer.capabilities(),
-        ]),
-      );
-      const activeStreams: StreamResumeState[] = [];
-      for (const streamId of this.#daemons.keys()) {
-        const buffer = this.#streamBuffers.get(streamId);
-        activeStreams.push({ streamId, rxSeq: buffer?.rxSeq ?? 0 });
-      }
-      const listenPort = this.#options.getListenPort?.();
-      const clusterEpoch = this.#options.getClusterEpoch?.();
-      const standbyPublicKey = this.#options.getStandbyPublicKey?.();
-      const identityPublicKey = this.#options.getIdentityPublicKey?.();
-
-      this.#sendControl(ws, {
-        type: "env.register",
-        envId: this.#options.envId,
-        name: this.#options.name ?? `${this.#options.envId} (${os.hostname()})`,
+      const activeStreams = [...this.#streamBuffers].map(([streamId, buffer]) => ({ streamId, rxSeq: buffer.rxSeq }));
+      this.#sendControl(ws, buildPiEnvRegistration(this.#options, {
         rootDir: this.#rootDir,
-        platform: process.platform,
-        arch: process.arch,
-        capabilities,
-        token: this.#options.authToken,
-        info: collectDeviceSystemInfo(),
-        ...(this.#hubInstanceId ? { hubInstanceId: this.#hubInstanceId } : {}),
-        ...(activeStreams.length ? { activeStreams } : {}),
-        ...(listenPort !== undefined ? { listenPort } : {}),
-        ...(clusterEpoch !== undefined ? { clusterEpoch } : {}),
-        ...(standbyPublicKey ? { standbyPublicKey } : {}),
-        ...(identityPublicKey ? { identityPublicKey } : {}),
-      });
+        hubInstanceId: this.#hubInstanceId,
+        activeStreams,
+        browserAvailable: this.#browser.available,
+        computerCapabilities: this.#computer.capabilities(),
+      }));
     });
 
-    ws.on("pong", () => {
-      this.#recordInboundActivity(ws);
-    });
-
-    ws.on("ping", () => {
-      this.#recordInboundActivity(ws);
-    });
+    const recordActivity = () => this.#recordInboundActivity(ws);
+    ws.on("pong", recordActivity);
+    ws.on("ping", recordActivity);
 
     ws.on("message", (data, isBinary) => {
-      if (ws !== this.#ws) return;
+      if (ws !== this.#ws || this.#stopped) return;
       this.#recordInboundActivity(ws);
       if (isBinary) {
+        if (!this.#registered) return;
         try {
           const buf = Buffer.isBuffer(data)
             ? data
@@ -535,7 +485,7 @@ export class KuloEnvAgent {
               const accepted = buffer.acceptIncoming(seq, payload);
               if (accepted.status === "deliver") {
                 child.stdin.write(accepted.payload);
-                this.#scheduleStreamAck(ws, streamId, buffer, accepted.shouldAckNow);
+                this.#scheduleStreamAck(streamId, buffer, accepted.shouldAckNow);
               } else if (accepted.status === "gap") {
                 void this.#stopStream(streamId, true).catch(() => {});
               }
@@ -560,6 +510,7 @@ export class KuloEnvAgent {
         return;
       }
 
+      if (!msg || (!this.#registered && msg.type !== "hub.registered" && msg.type !== "hub.ping")) return;
       if (msg.type === "hub.registered") {
         if (msg.envId !== this.#options.envId || ws !== this.#ws) return;
         if (this.#graceTimer) {
@@ -576,18 +527,12 @@ export class KuloEnvAgent {
         }
         this.#registered = true;
         this.#clearProbeTimer();
-        this.#log(`Registered env '${msg.envId}' -> ${this.#rootDir}`);
-        this.#options.onConnectionStateChange?.(true);
-        if (msg.cluster) this.#options.onClusterTopology?.(msg.cluster);
-        if (msg.standby) this.#options.onStandbyAuth?.(msg.standby);
         if (this.#connectorsNegotiated && this.#notificationSensor) {
           this.#sendControl(ws, { type: "env.connector_status", status: this.#notificationSensor.status });
         }
 
         if (hubRestarted) {
-          void this.#browser.suspend().catch(() => {});
-          void this.#computer.suspend().catch(() => {});
-          void this.#killAllDaemons(true).catch(() => {});
+          void this.#suspendSessions(true);
         } else {
           const resumedMap = new Map((msg.resumedStreams ?? []).map((entry) => [entry.streamId, entry.rxSeq]));
           const toClose = new Set<number>(msg.closeStreams ?? []);
@@ -610,9 +555,23 @@ export class KuloEnvAgent {
           }
         }
 
-        for (const waiter of this.#registeredWaiters.splice(0)) {
-          waiter.resolve();
+        this.#options.onConnectionStateChange?.(true);
+        notifyHubRegistration(msg, this.#options, () => ws === this.#ws && !this.#stopped);
+        if (ws === this.#ws && !this.#stopped) {
+          for (const waiter of this.#registeredWaiters.splice(0)) waiter.resolve();
+          this.#log(`Registered env '${msg.envId}' -> ${this.#rootDir}`);
         }
+      } else if (msg.type === "hub.relay_config") {
+        if (!this.#registered || this.#stopped) return;
+        const { type, ...directive } = msg;
+        this.#options.onRelayConfig?.(directive);
+      } else if (msg.type === "hub.public_probe") {
+        if (!this.#registered || this.#stopped) return;
+        void probePublicEndpoint(msg, publicProbes.signal).then((result) => {
+          if (ws === this.#ws && this.#registered && !this.#stopped) {
+            this.#sendControl(ws, { ...result, type: "env.public_probe_result" });
+          }
+        });
       } else if (msg.type === "hub.execution_trust_mode") {
         const nextMode = parseExecutionTrustMode(msg.mode);
         if (nextMode) this.#executionTrustMode = nextMode;
@@ -692,8 +651,9 @@ export class KuloEnvAgent {
             });
         }
       } else if (msg.type === "hub.cluster_topology") {
+        if (!this.#registered || !isClusterTopology(msg.topology)) return;
         this.#options.onClusterTopology?.(msg.topology);
-        if (msg.standby) this.#options.onStandbyAuth?.(msg.standby);
+        if (msg.standby && ws === this.#ws && !this.#stopped) this.#options.onStandbyAuth?.(msg.standby);
       } else if (msg.type === "hub.sync_available") {
         this.#options.onSyncAvailable?.(msg.notice);
       } else if (msg.type === "hub.standby_wipe") {
@@ -706,18 +666,13 @@ export class KuloEnvAgent {
     });
 
     ws.on("close", (code, reasonBuf) => {
-      for (const [id, pending] of this.#externalTools) if (pending.ws === ws) { clearTimeout(pending.timer); this.#externalTools.delete(id); pending.reject(new Error("Hub disconnected before task tool result was confirmed")); }
-      const isCurrentSocket = ws === this.#ws;
-      if (!isCurrentSocket) return;
+      publicProbes.abort();
+      if (ws !== this.#ws) return;
       this.#ws = null;
       const wasRegistered = this.#registered;
       this.#registered = false;
       this.#connectorsNegotiated = false;
       this.#clearLivenessTimers();
-      this.#cancelComputerRequests(ws);
-      this.#cancelHostActionRequests(ws);
-      this.#cancelExternalQuotaRequests(ws);
-      if (wasRegistered) this.#options.onConnectionStateChange?.(false, code);
 
       const immediateRevokeOrStop =
         this.#stopped ||
@@ -730,24 +685,8 @@ export class KuloEnvAgent {
         this.#streamResumeGraceMs <= 0;
 
       if (immediateRevokeOrStop) {
-        if (this.#graceTimer) {
-          clearTimeout(this.#graceTimer);
-          this.#graceTimer = null;
-        }
-        void this.#browser.suspend().catch((error: unknown) => this.#log(error instanceof Error ? error.message : "Flow browser cleanup failed"));
-        void this.#computer.suspend().catch(() => this.#log("Computer-use session cleanup failed"));
-        void this.#killAllDaemons().catch((error: unknown) => this.#log(error instanceof Error ? error.message : "Worker cleanup failed"));
-      } else if (!this.#graceTimer) {
-        // Hold active daemons, browser, and computer sessions alive for the 20s reconnect grace window.
-        this.#graceTimer = setTimeout(() => {
-          this.#graceTimer = null;
-          if (this.#registered && this.#ws?.readyState === WebSocket.OPEN) return;
-          void this.#browser.suspend().catch((error: unknown) => this.#log(error instanceof Error ? error.message : "Flow browser cleanup failed"));
-          void this.#computer.suspend().catch(() => this.#log("Computer-use session cleanup failed"));
-          void this.#killAllDaemons().catch((error: unknown) => this.#log(error instanceof Error ? error.message : "Worker cleanup failed"));
-        }, this.#streamResumeGraceMs);
-        this.#graceTimer.unref();
-      }
+        void this.#suspendSessions();
+      } else this.#startResumeWindow();
 
       if (this.#stopped) return;
 
@@ -757,34 +696,44 @@ export class KuloEnvAgent {
         for (const waiter of this.#registeredWaiters.splice(0)) {
           waiter.reject(err);
         }
-        return;
-      }
-
-      if (this.#options.reconnect === false) {
-        const err = new Error(`Connection to Hub closed (${code}): ${reason}`);
-        for (const waiter of this.#registeredWaiters.splice(0)) {
-          waiter.reject(err);
-        }
-        return;
-      }
-
-      if (this.#reconnectTimer) {
-        clearTimeout(this.#reconnectTimer);
-        this.#reconnectTimer = null;
-      }
-      const attempt = this.#reconnectAttempt++;
-      const delayMs = attempt === 0 ? 300 : Math.min(15_000, 800 * 2 ** Math.min(attempt - 1, 4));
-      this.#log(`Disconnected from Hub (${code}). Reconnecting in ${delayMs}ms...`);
-      this.#reconnectTimer = setTimeout(() => {
-        this.#reconnectTimer = null;
-        this.#connect();
-      }, delayMs);
-      this.#reconnectTimer.unref();
+      } else this.#retryConnection(new Error(`Connection to Hub closed (${code}): ${reason}`));
+      if (code === 1006) this.#options.onTransportFailure?.(wsUrl);
+      if (wasRegistered) this.#options.onConnectionStateChange?.(false, code);
     });
 
     ws.on("error", (err) => {
-      this.#log(`WebSocket error: ${err.message}`);
+      if (ws === this.#ws) this.#log(`WebSocket error: ${err.message}`);
     });
+  }
+
+  #retryConnection(error: Error): void {
+    if (this.#stopped) return;
+    if (this.#options.reconnect === false) {
+      for (const waiter of this.#registeredWaiters.splice(0)) waiter.reject(error);
+      return;
+    }
+    if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
+    const attempt = this.#reconnectAttempt++;
+    const delayMs = attempt === 0 ? 300 : Math.min(15_000, 800 * 2 ** Math.min(attempt - 1, 4));
+    this.#reconnectTimer = setTimeout(() => { this.#reconnectTimer = null; this.#connect(); }, delayMs).unref();
+    this.#log(`${error.message}. Reconnecting in ${delayMs}ms...`);
+  }
+
+  async #suspendSessions(notifyClosed = false): Promise<void> {
+    if (this.#graceTimer) clearTimeout(this.#graceTimer);
+    this.#graceTimer = null;
+    const results = await Promise.allSettled([this.#browser.suspend(), this.#computer.suspend(), this.#killAllDaemons(notifyClosed)]);
+    for (const result of results) {
+      if (result.status === "rejected") this.#log(result.reason instanceof Error ? result.reason.message : "Env session cleanup failed");
+    }
+  }
+
+  #startResumeWindow(): void {
+    if (this.#graceTimer) return;
+    this.#graceTimer = setTimeout(() => {
+      this.#graceTimer = null;
+      if (!this.registered) void this.#suspendSessions();
+    }, this.#streamResumeGraceMs).unref();
   }
 
   #spawnDaemonStream(ws: WebSocket, message: Extract<HubToEnvControlMessage, { type: "hub.open_stream" }>): void {
@@ -845,8 +794,11 @@ export class KuloEnvAgent {
     this.#sendControl(ws, { type: "env.stream_ready", streamId });
 
     child.stdout.on("data", (chunk: Buffer) => {
+      if (this.#daemons.get(streamId) !== child) return;
       const activeWs = this.#ws;
       if (streamBuffer) {
+        // A revoked stream can still emit a final chunk while its child exits.
+        if (this.#streamBuffers.get(streamId) !== streamBuffer) return;
         const enqueued = streamBuffer.enqueueOutgoing(chunk, this.#unackedTotalBytes);
         if (!enqueued.ok) {
           this.#log(`[pi-env:${streamId}] Outgoing unacked buffer limit exceeded; stopping stream.`);
@@ -857,7 +809,7 @@ export class KuloEnvAgent {
         if (activeWs && this.#registered && activeWs.readyState === WebSocket.OPEN) {
           activeWs.send(encodeSequencedStreamChunk(streamId, enqueued.seq, enqueued.payload));
         }
-      } else if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+      } else if (activeWs === ws && this.#registered && ws.readyState === WebSocket.OPEN) {
         activeWs.send(encodeStreamChunk(streamId, chunk));
       }
     });
@@ -868,7 +820,7 @@ export class KuloEnvAgent {
     });
 
     const onExit = (code: number | null, err?: Error) => {
-      if (!this.#daemons.has(streamId)) return;
+      if (this.#daemons.get(streamId) !== child) return;
       this.#daemons.delete(streamId);
       const ackTimer = this.#streamAckTimers.get(streamId);
       if (ackTimer) {
@@ -884,7 +836,7 @@ export class KuloEnvAgent {
       if (sandbox) {
         void sandbox.cleanup().then((pending) => { if (!pending) { this.#workerSandboxes.delete(streamId); this.#streamScopes.delete(streamId); } }).catch((error: unknown) => this.#log(error instanceof Error ? error.message : "Worker cleanup failed"));
       } else this.#streamScopes.delete(streamId);
-      if (this.#ws && this.#ws.readyState === WebSocket.OPEN) {
+      if (this.#ws && this.registered) {
         this.#sendControl(this.#ws, {
           type: "env.stream_closed",
           streamId,
@@ -910,7 +862,7 @@ export class KuloEnvAgent {
     } catch (error) {
       if (ws === this.#ws) this.#sendControl(ws, { type: "env.external_agent_result", requestId: message.requestId, error: error instanceof Error ? error.message.slice(0, 2000) : "External agent request failed" });
     } finally {
-      if (controller) this.#externalQuotaRequests.delete(message.requestId);
+      if (controller && this.#externalQuotaRequests.get(message.requestId)?.controller === controller) this.#externalQuotaRequests.delete(message.requestId);
     }
   }
 
@@ -1098,7 +1050,7 @@ export class KuloEnvAgent {
     }
   }
 
-  #scheduleStreamAck(ws: WebSocket, streamId: number, buffer: StreamResumeBuffer, immediate: boolean): void {
+  #scheduleStreamAck(streamId: number, buffer: StreamResumeBuffer, immediate: boolean): void {
     const flush = () => {
       const timer = this.#streamAckTimers.get(streamId);
       if (timer) {
@@ -1106,8 +1058,8 @@ export class KuloEnvAgent {
         this.#streamAckTimers.delete(streamId);
       }
       if (!buffer.needsAck()) return;
-      const activeWs = this.#ws ?? ws;
-      if (activeWs.readyState === WebSocket.OPEN) {
+      const activeWs = this.#ws;
+      if (activeWs && this.registered && this.#streamBuffers.get(streamId) === buffer) {
         this.#sendControl(activeWs, { type: "env.stream_ack", streamId, rxSeq: buffer.rxSeq });
         buffer.markAckSent();
       }
@@ -1147,7 +1099,7 @@ export class KuloEnvAgent {
         this.#daemons.delete(streamId);
         this.#workerSandboxes.delete(streamId);
         this.#streamScopes.delete(streamId);
-        if (notifyClosed && this.#ws && this.#ws.readyState === WebSocket.OPEN) {
+        if (notifyClosed && this.#ws && this.registered) {
           this.#sendControl(this.#ws, { type: "env.stream_closed", streamId });
         }
       }
@@ -1163,7 +1115,7 @@ export class KuloEnvAgent {
   }
 
   #sendControl(ws: WebSocket, msg: EnvToHubControlMessage): void {
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws === this.#ws && !this.#stopped && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
     }
   }

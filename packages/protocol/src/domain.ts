@@ -245,6 +245,8 @@ export interface ChatDisplayItem {
   voiceSummary?: import("./voice.js").VoiceCallSummaryView;
   role: "user" | "assistant" | "relay" | "dispatch" | "system_note";
   text: string;
+  /** Authenticated origin of a user message, when recorded by the Hub. */
+  sourceDeviceKind?: import("./devices.js").DeviceClientKind;
   replyTo?: ChatReplyReference;
   attachments?: ChatAttachment[];
   sources?: import("./search.js").WebSource[];

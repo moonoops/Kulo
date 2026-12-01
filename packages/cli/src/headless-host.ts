@@ -7,6 +7,7 @@ import {
   claimKuloRuntime,
   DeviceRoleTransitions,
   ensureHostRuntimeToken,
+  PublicIngressManager,
   readHostRuntimePort,
   readPeerConfig,
   resolveDefaultHostDataDir,
@@ -78,6 +79,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
 
   // Always acquire the canonical runtime lock BEFORE replaying cluster transitions.
   const runtimeOwner: LocalInstanceOwner = claimKuloRuntime(paths.stateDir);
+  const publicIngress = new PublicIngressManager();
   const clusterPaths = resolveClusterPaths(paths.dataDir, {
     hubStateDir: paths.stateDir,
     peerConfigPath: paths.peerConfigPath,
@@ -109,9 +111,11 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
   let roles!: DeviceRoleTransitions;
 
   const startPeer = async (peerConfig: DevicePeerConfig): Promise<DevicePeerRuntime> => {
+    if (!peerConfig.publicAccess?.enabled || peerConfig.publicAccess.allowRelay === false) await publicIngress.stop();
     await closeActive();
     const peer = await startDevicePeer(peerConfig, {
       runtimeOwner,
+      publicIngress,
       port: activePort,
       configPath: paths.peerConfigPath,
       authToken: token,
@@ -149,6 +153,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
     try {
       server = await startKuloHubServer(hub, {
         runtimeOwner,
+        publicIngress,
         port: activePort,
         webDistDir,
         peerConfigPath: paths.peerConfigPath,
@@ -173,7 +178,8 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
         await roles?.settled();
         await closeActive();
       } finally {
-        runtimeOwner.close();
+        try { await publicIngress.stop(); }
+        finally { runtimeOwner.close(); }
       }
     })());
 

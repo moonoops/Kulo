@@ -23,6 +23,8 @@ import type { VoiceSnapshot } from "./voice.js";
 import type { ComputerUseRequest, ComputerUseResult } from "./computer-use.js";
 import type { ComputerPreviewInputEvent, ComputerPreviewTarget, ComputerPreviewUpdate } from "./computer-preview.js";
 import type { HostActionRequest, HostActionResult } from "./host-actions.js";
+import type { PeerConnectionEndpoint } from "./public-address.js";
+import type { EnvPublicProbeResult, EnvRelayStatusReport, HubPublicProbeRequest, HubRelayConfigDirective } from "./relay-protocol.js";
 import type {
   AssistantItemAction,
   AssistantItemView,
@@ -146,6 +148,11 @@ export type ClientToHubMessage =
 
 export type ClientWsActionType = ClientToHubMessage["type"];
 
+export const CLIENT_HTTP_COMMAND_TYPES = [
+  "state.sync", "chat.send", "chat.abort", "ticket.steer", "ticket.close", "topic.select", "client.presence",
+] as const satisfies readonly ClientWsActionType[];
+export type ClientHttpCommand = Extract<ClientToHubMessage, { type: typeof CLIENT_HTTP_COMMAND_TYPES[number] }>;
+
 export type HubToClientMessage =
   | { type: "hub.capabilities"; snapshot: CapabilitiesWorkspaceSnapshot }
   | { type: "hub.voice"; snapshot: VoiceSnapshot }
@@ -163,6 +170,7 @@ export type HubToClientMessage =
       activeConversationId?: number;
       topics: TopicSummary[];
       messages: ChatDisplayItem[];
+      topicReadAt?: Record<string, number>;
       topicActivities?: Record<string, TopicActivity>;
       historyBefore?: number;
       live: LiveStreamState;
@@ -185,6 +193,7 @@ export type HubToClientMessage =
   | { type: "hub.projects"; projects: ProjectView[] }
   | { type: "hub.topic_activity"; topicId: string; activity: TopicActivity }
   | { type: "hub.notification"; event: MainSessionNotificationEvent }
+  | { type: "hub.read_cursors"; topicReadAt: Record<string, number> }
   | {
       type: "hub.live";
       topicId?: string;
@@ -274,14 +283,40 @@ export type HubToClientMessage =
       ticketId?: string;
     };
 
+export interface ClientHttpCommandSuccess {
+  ok: true;
+  ack: Extract<HubToClientMessage, { type: "hub.ack" }>;
+  snapshot?: Extract<HubToClientMessage, { type: "hub.snapshot" }>;
+  events: Array<Extract<HubToClientMessage, { type: "hub.snapshot" | "hub.ack" }>>;
+}
+
+export type ClientHttpError = Partial<Extract<HubToClientMessage, { type: "hub.error" }>> & {
+  error: string;
+  code: string;
+  message: string;
+  retryable: boolean;
+};
+
+export type ClientTicketBoardResponse = Omit<Extract<HubToClientMessage, { type: "hub.tickets" }>, "type"> & {
+  ticketRevision: number;
+};
+
 // ============================================================================
 // Env Daemon Agent <-> Hub Reverse-Tunnel Protocol (/ws/env)
 // ============================================================================
 
 export const STREAM_RESUME_CAPABILITY = "stream-resume-v1" as const;
+export const PUBLIC_RELAY_CAPABILITY = "public-relay-v1" as const;
 export const STREAM_RESUME_GRACE_MS = 20_000;
 export const STREAM_UNACKED_MAX_BYTES = 8 * 1024 * 1024;
 export const DEVICE_UNACKED_MAX_BYTES = 32 * 1024 * 1024;
+
+declare module "./domain.js" {
+  interface EnvNodeDescriptor {
+    publicIps?: string[];
+    mobileSpkiSHA256?: string;
+  }
+}
 
 export interface StreamResumeState {
   streamId: number;
@@ -289,6 +324,8 @@ export interface StreamResumeState {
 }
 
 export type EnvToHubControlMessage =
+  | ({ type: "env.relay_status" } & EnvRelayStatusReport)
+  | ({ type: "env.public_probe_result" } & EnvPublicProbeResult)
   | { type: "env.external_agent_result"; requestId: string; result?: import("./external-agents.js").ExternalAgentResponse; error?: string }
   | { type: "env.external_agent_tool_request"; requestId: string; runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean; name: string; args: Record<string, unknown> }
   | { type: "env.computer_preview"; subscriptionId: string; update: ComputerPreviewUpdate }
@@ -335,6 +372,8 @@ export type EnvToHubControlMessage =
       activeStreams?: StreamResumeState[];
       /** Stable local HTTP listen port reported for cluster endpoint advertisement. */
       listenPort?: number;
+      publicIps?: string[];
+      mobileSpkiSHA256?: string;
       /** Current cluster epoch known by this node. */
       clusterEpoch?: number;
       /** Base64url X25519 public key used for standby sync envelope encryption. */
@@ -367,6 +406,8 @@ export type EnvToHubControlMessage =
     };
 
 export type HubToEnvControlMessage =
+  | ({ type: "hub.relay_config" } & HubRelayConfigDirective)
+  | ({ type: "hub.public_probe" } & HubPublicProbeRequest)
   | { type: "hub.external_agent_request"; requestId: string; request: import("./external-agents.js").ExternalAgentRequest }
   | { type: "hub.external_agent_tool_result"; requestId: string; runId: string; taskId: string; runEpoch: number; result?: unknown; error?: string }
   | { type: "hub.computer_preview_subscribe"; subscriptionId: string; target: ComputerPreviewTarget }
@@ -389,6 +430,9 @@ export type HubToEnvControlMessage =
       envId: string;
       /** Stable Hub identity used to scope per-Hub connector cursors on paired Envs. */
       hubId?: string;
+      hubSpkiSHA256?: string;
+      hubEndpoints?: PeerConnectionEndpoint[];
+      relayConfig?: HubRelayConfigDirective;
       /** True when Hub accepts connectors-v1 source status and event batches. */
       connectorsSupported?: boolean;
       /** Unique Hub runtime instance identifier for stream-resume-v1 validation. */
@@ -461,6 +505,9 @@ export type HubToEnvControlMessage =
       type: "hub.ping";
       ts: number;
     };
+
+export type EnvToHubMessage = EnvToHubControlMessage;
+export type HubToEnvMessage = HubToEnvControlMessage;
 
 export function encodeStreamChunk(streamId: number, chunk: Uint8Array): Buffer {
   const header = Buffer.allocUnsafe(4);

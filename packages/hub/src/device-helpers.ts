@@ -1,7 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
+  classifyIpAddress,
   filterDeviceIps,
   isDeviceSystemInfo,
+  isValidClusterOrigin,
   type ClusterTopology,
   type DevicePeerConfig,
   type DeviceSystemInfo,
@@ -49,10 +51,16 @@ export function normalizedHubUrl(raw: unknown, allowLoopback = false): string {
   return url.origin;
 }
 
+export function isAllowedLegacyHubUrl(raw: unknown): raw is string {
+  if (!isValidClusterOrigin(raw)) return false;
+  return raw.startsWith("https:") || classifyIpAddress(new URL(raw).hostname) !== "public";
+}
+
 export function buildUrlsFromIps(ips: readonly string[], port: number): string[] {
   const urls: string[] = [];
   if (!Number.isInteger(port) || port < 1 || port > 65535) return urls;
   for (const ip of [...filterDeviceIps(ips)].sort((a, b) => addressPriority(a) - addressPriority(b))) {
+    if (classifyIpAddress(ip) === "public") continue;
     try {
       const origin = normalizedHubUrl(`http://${ip.includes(":") ? `[${ip}]` : ip}:${port}`);
       if (!urls.includes(origin)) urls.push(origin);
@@ -63,16 +71,28 @@ export function buildUrlsFromIps(ips: readonly string[], port: number): string[]
   return urls;
 }
 
+export function resolveDeviceHubUrls(ips: readonly string[], port: number | undefined, storedUrls: readonly string[] = []): string[] {
+  const stored = storedUrls.filter(isAllowedLegacyHubUrl);
+  if (port === undefined) return stored;
+  // Interface reports can refresh HTTP addresses, but do not describe explicit TLS listeners.
+  const secure = stored.filter((url) => url.startsWith("https:"));
+  return [...new Set([...buildUrlsFromIps(ips, port), ...secure])];
+}
+
 export function peerConfig(
   device: { id: string; name: string; envToken: string; clientToken: string; rootDir: string },
   hubUrl: string,
+  hubId: string,
   cluster?: ClusterTopology,
+  routes?: Pick<DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints">,
 ): DevicePeerConfig {
   return {
     version: 1,
     deviceId: device.id,
     name: device.name,
     hubUrl,
+    hubId,
+    ...routes,
     envToken: device.envToken,
     clientToken: device.clientToken,
     rootDir: device.rootDir,

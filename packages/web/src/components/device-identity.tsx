@@ -1,4 +1,60 @@
+import { Chip } from "@heroui/react";
+import { isWatchOsPlatform, type DeviceClientKind, type DeviceConnectionMode, type EnvNodeDescriptor, type InterconnectedDevice } from "@kulo/protocol";
+import { KuloIcon } from "../kulo-icon";
+import type { KuloIconName } from "../kulo-icons";
 import { translate as translateText, useI18n } from "../kulo-i18n";
+
+export function deviceDisplayKind(device: Pick<InterconnectedDevice, "deviceKind" | "info">): DeviceClientKind {
+  const platform = device.info?.platform.trim().toLowerCase();
+  // Older Hubs classified every non-iOS mobile peer as Android.
+  if (platform === "watchos" || device.deviceKind === "watchos") return "watchos";
+  if (device.deviceKind === "ios" || device.deviceKind === "android") return device.deviceKind;
+  return platform === "ios" || platform === "android" ? platform : "computer";
+}
+
+export function watchDeviceIds(
+  paired: readonly Pick<InterconnectedDevice, "id" | "deviceKind" | "info">[] | undefined,
+  envs: readonly Pick<EnvNodeDescriptor, "id" | "platform">[],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const device of paired ?? []) if (deviceDisplayKind(device) === "watchos") ids.add(device.id);
+  for (const env of envs) if (isWatchOsPlatform(env.platform)) ids.add(env.id);
+  return ids;
+}
+
+const deviceIcons: Record<DeviceClientKind, KuloIconName> = {
+  computer: "devices", android: "smartphone", ios: "smartphone", watchos: "watch",
+};
+
+export function DeviceTypeIcon({ kind, size }: { kind: DeviceClientKind; size: number }) {
+  return <KuloIcon name={deviceIcons[kind]} size={size} />;
+}
+
+export function WatchConnectionBadge({ mode }: { mode?: DeviceConnectionMode }) {
+  const { t } = useI18n();
+  let label: string;
+  switch (mode) {
+    case "direct-lan":
+    case "direct-public":
+    case "direct-relay":
+      label = t("直连", "Direct");
+      break;
+    case "companion-relay":
+      label = t("经 iPhone 中继", "Via iPhone");
+      break;
+    default:
+      return null;
+  }
+  return <Chip size="sm" variant="soft"><Chip.Label>{label}</Chip.Label></Chip>;
+}
+
+export function WatchMessageSourceBadge() {
+  const { t } = useI18n();
+  return <Chip className="kulo-message-device-source" size="sm" variant="soft">
+    <DeviceTypeIcon kind="watchos" size={14} />
+    <Chip.Label><span className="sr-only">{t("消息来源：", "Message from ")}</span>Apple Watch</Chip.Label>
+  </Chip>;
+}
 
 export interface OrderableDevice {
   id: string;

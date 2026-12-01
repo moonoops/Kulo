@@ -182,6 +182,10 @@
   grid-template-columns: minmax(0, 1fr) 96px;
 }
 
+.kulo-form-grid--pair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 /* A field and its action stay together without changing the input's focus surface. */
 .kulo-field-action-row {
   display: flex;
@@ -213,6 +217,12 @@
 
 @container kulo-form (max-width: 400px) {
   .kulo-form-grid--port {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container kulo-form (max-width: 280px) {
+  .kulo-form-grid--pair {
     grid-template-columns: minmax(0, 1fr);
   }
 }

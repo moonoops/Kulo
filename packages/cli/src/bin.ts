@@ -8,14 +8,14 @@ import { createInterface } from "node:readline/promises";
 import { KULO_VERSION, type DevicePeerConfig } from "@kulo/protocol";
 import {
   activateStagedPeer, claimKuloRuntime, DeviceRoleTransitions, discoverDevicePeer, discoverKuloRuntime, getPeerConfigPath, LocalInstanceInUseError, KuloEnvAgent,
-  normalizePeerHubUrl, readExistingHostRuntimeToken, readPeerConfig, stageDevicePeer, startDevicePeer, type DevicePeerRuntime, type HostAppChannel, type LocalInstanceOwner,
+  normalizePeerHubUrl, PublicIngressManager, readExistingHostRuntimeToken, readPeerConfig, stageDevicePeer, startDevicePeer, type DevicePeerRuntime, type HostAppChannel, type LocalInstanceOwner,
 } from "@kulo/env";
 import {
   createStandbyHostBridge, findRunningHub, getClusterProtectedPaths, HubStateInUseError, KuloHub, loadDotEnv,
   recoverInterruptedClusterTransition, resolveClusterPaths, resolveHubStateDir, runPreStartFence, startKuloHubServer, type KuloHubServer,
 } from "@kulo/hub";
 import { runTuiChatClient } from "./tui-chat.js";
-import { confirmRunningPeer, findRunningDevicePeer, joinRunningHub, resolveChatConnection, runJoinedDeviceCommand } from "./device-launch.js";
+import { cliJoinInput, confirmRunningPeer, findRunningDevicePeer, joinRunningHub, resolveChatConnection, runJoinedDeviceCommand } from "./device-launch.js";
 import { startHeadlessHost } from "./headless-host.js";
 
 function resolveOptionalWebDistDir(): string | undefined {
@@ -45,7 +45,7 @@ Kulo v${KULO_VERSION} — Low-attention SuperAgent built on Pi Durable + Pi Env
   kulo [dev] [--port 7788] [--no-tui] [--standalone]
       已配对设备默认连接原主脑；单机启动本机 Hub 与 Pi Env
 
-  kulo join --hub <主脑地址> --invite <配对凭证> [--root ~/Kulo] [--no-open]
+  kulo join --hub <主脑地址> --invite <配对凭证> [--spki <SHA-256 指纹>] [--root ~/Kulo] [--no-open]
       加入主脑并保存连接，后续启动自动进入同一套对话和任务
 
   kulo open [--no-open]
@@ -60,7 +60,7 @@ Kulo v${KULO_VERSION} — Low-attention SuperAgent built on Pi Durable + Pi Env
   kulo env --connect ws://127.0.0.1:7788/ws/env --id <env-id> [--root ./workspace] [--token <node-token>]
       在任意电脑/服务器上启动 Pi Env 执行守护进程并反向注册至 Hub
 
-  kulo chat [--url ws://127.0.0.1:7788/ws/client] [--token <token>]
+  kulo chat [--url ws://127.0.0.1:7788/ws/client] [--token <token>] [--spki <SHA-256 指纹>]
       启动终端准全双工客户端连接运行中的 Hub
 
   kulo --version
@@ -101,7 +101,12 @@ function registerDeviceShutdown(close: () => Promise<void>): () => void {
   };
 }
 
-async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
+interface CliRuntimeResources {
+  owner?: LocalInstanceOwner;
+  publicIngress?: PublicIngressManager;
+}
+
+async function main(runtime: CliRuntimeResources): Promise<void> {
   loadDotEnv();
   const [, , subcommand = "dev", ...rest] = process.argv;
 
@@ -162,6 +167,7 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
     const noLocalEnv = hasFlag(rest, "--no-local-env");
     const noTui = subcommand !== "dev" || hasFlag(rest, "--no-tui") || !process.stdin.isTTY;
     const allowRoleSwitch = subcommand !== "hub" && noTui;
+    const publicIngress = runtime.publicIngress = new PublicIngressManager();
 
     let activeHub: KuloHub | undefined;
     let activeServer: KuloHubServer | undefined;
@@ -194,6 +200,7 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
       try {
         nextServer = await startKuloHubServer(nextHub, {
           runtimeOwner: runtime.owner,
+          publicIngress,
           ...(boundPort !== undefined ? { port: boundPort } : {}),
           ...(allowRoleSwitch ? { roleTransitions: roles } : {}),
           clusterPaths,
@@ -209,12 +216,14 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
     };
 
     const startCliPeer = async (config: DevicePeerConfig): Promise<DevicePeerRuntime> => {
+      if (!config.publicAccess?.enabled || config.publicAccess.allowRelay === false) await publicIngress.stop();
       await ensureClusterRecovered();
       if (activePeer) { await activePeer.close(); activePeer = undefined; }
       if (activeServer) { await activeServer.close(); activeServer = undefined; }
       if (activeHub) { await activeHub.close(); activeHub = undefined; }
       activePeer = await startDevicePeer(config, {
         runtimeOwner: runtime.owner,
+        publicIngress,
         port: boundPort, authToken: localToken,
         webDistDir: cliWebDistDir,
         protectedPaths: [directory, ...clusterProtectedPaths],
@@ -232,6 +241,7 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
       for (const service of [activePeer, activeServer, activeHub]) {
         try { await service?.close(); } catch (error) { failures.push(error); }
       }
+      try { await publicIngress.stop(); } catch (error) { failures.push(error); }
       runtime.owner?.close();
       if (failures.length) throw new AggregateError(failures, "未能完整关闭 Kulo。");
     })();
@@ -245,10 +255,8 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
       return;
     }
     if (subcommand === "join") {
-      const hubUrl = getFlag(rest, "--hub");
-      const inviteToken = getFlag(rest, "--invite");
-      if (!hubUrl || !inviteToken) throw new Error("请提供 --hub 主脑地址和 --invite 配对凭证。");
-      if (current?.status.role === "joined" && current.status.hubUrl === normalizePeerHubUrl(hubUrl)) {
+      const input = cliJoinInput(rest, readPeerConfig());
+      if (input.spkiSHA256 === undefined && current?.status.role === "joined" && current.status.hubUrl === normalizePeerHubUrl(input.hubUrl)) {
         await confirmRunningPeer(async () => {
           const next = await discoverKuloRuntime(directory, localToken);
           return next?.status.role === "joined" && next.status.hubUrl === current.status.hubUrl ? next : undefined;
@@ -261,7 +269,7 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
       if (existing) {
         const root = getFlag(rest, "--root");
         const confirmed = await joinRunningHub(async () => (await discoverKuloRuntime(directory, localToken))?.url ?? await findRunningHub(directory, localToken),
-          { hubUrl, inviteToken, rootDir: root && (root.startsWith("~") ? root : path.resolve(root)) }, async (message) => {
+          { ...input, rootDir: root && (root.startsWith("~") ? root : path.resolve(root)) }, async (message) => {
           if (!process.stdin.isTTY) return false;
           const prompt = createInterface({ input: process.stdin, output: process.stdout });
           try { return /^(y|yes|是)$/i.test((await prompt.question(`${message} 继续接入？[y/N] `)).trim()); }
@@ -410,10 +418,10 @@ async function main(runtime: { owner?: LocalInstanceOwner }): Promise<void> {
 
 async function launch(): Promise<void> {
   for (;;) {
-    const runtime: { owner?: LocalInstanceOwner } = {};
+    const runtime: CliRuntimeResources = {};
     try { return await main(runtime); }
     catch (error) {
-      runtime.owner?.close();
+      try { await runtime.publicIngress?.stop(); } finally { runtime.owner?.close(); }
       if (error instanceof LocalInstanceInUseError && ["open", "join"].includes(process.argv[2] ?? "")) continue;
       if (!(error instanceof HubStateInUseError) || process.argv[2] !== "open") throw error;
       const fallbackToken = process.env.KULO_AUTH_TOKEN?.trim() || readExistingHostRuntimeToken(path.join(error.stateDir, "runtime-token"));

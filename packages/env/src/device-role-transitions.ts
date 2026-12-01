@@ -196,17 +196,17 @@ export class DeviceRoleTransitions {
     nextConfig: DevicePeerConfig,
     requestedId?: string,
   ): PreparedDeviceRoleChange {
-    const { startHub, startPeer, configPath = getPeerConfigPath() } = this.#runtime;
+    const { startPeer, configPath = getPeerConfigPath() } = this.#runtime;
     if (!startPeer) throw Object.assign(new Error("当前运行模式不支持降级为备用主机。"), { status: 409 });
-    return this.#prepare(`demote:${nextConfig.hubUrl}:${nextConfig.cluster?.epoch ?? 0}`, "joined", async () => {
-      try {
-        savePeerConfig(nextConfig, configPath);
-        const peer = await startPeer(nextConfig);
-        await waitForPeerReady(peer);
-      } catch (error) {
-        await this.#restore(startHub);
-        throw error instanceof Error ? error : new Error("切换为备用主机失败，已恢复原主机运行。");
-      }
+    const pending = this.#current?.change;
+    const change = this.#prepare(`demote:${nextConfig.hubUrl}:${nextConfig.cluster?.epoch ?? 0}`, "joined", async () => {
+      const peer = await startPeer(nextConfig);
+      await waitForPeerReady(peer);
     }, requestedId);
+    if (change === pending || change.receipt.status !== "switching") return change;
+    // The successor is already authoritative. Commit the local role before the caller drains the old Hub.
+    try { savePeerConfig(nextConfig, configPath); }
+    catch (error) { change.cancel(); throw error; }
+    return change;
   }
 }

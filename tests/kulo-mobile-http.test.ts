@@ -146,6 +146,69 @@ async function openServerOnStateDir(stateDir: string) {
 
 // The Go binary is built by Kulo-mobile/tools/build_phase2.sh before this integration suite.
 describe.skipIf(!fs.existsSync(executable))("real mobile TLS Hub integration", () => {
+  it("binds a delegated Watch invitation to the authenticated iPhone and preserves ordinary invitation authority", async () => {
+    const f = await fixture();
+    const phone = await pairIphone(f);
+    const android = JSON.parse((await tlsRequest(f.origin, "/api/mobile/pair", "POST", f.pairBody)).data) as MobilePairingProfile;
+    const path = "/api/mobile/invitations";
+    const watchRequest = { targetPlatform: "watchos", deviceNameHint: "Apple Watch", companionDeviceId: android.deviceId };
+    expect((await f.request(path, "POST")).status).toBe(201);
+    expect((await tlsRequest(f.origin, path, "POST", undefined, phone.clientToken)).status).toBe(403);
+    for (const targetPlatform of ["ios", "android"]) {
+      expect((await tlsRequest(f.origin, path, "POST", { targetPlatform }, phone.clientToken)).status).toBe(403);
+    }
+    expect((await f.request(path, "POST", watchRequest, phone.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, path, "POST", watchRequest, android.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, path, "POST", watchRequest, phone.clientToken, { origin: "https://other.example" })).status).toBe(403);
+    expect((await tlsRequest(f.origin, `${path}?token=${encodeURIComponent(phone.clientToken)}`, "POST", watchRequest)).status).toBe(403);
+    expect((await f.request(path, "POST", { ...watchRequest, companionDeviceId: android.deviceId })).status).toBe(400);
+    expect((await f.request(path, "POST", { ...watchRequest, companionDeviceId: phone.deviceId })).status).toBe(201);
+
+    const issuedAt = Date.now();
+    const response = await tlsRequest(f.origin, path, "POST", watchRequest, phone.clientToken);
+    expect(response.status).toBe(201);
+    const issued = JSON.parse(response.data) as MobileInvitation;
+    expect(issued.expiresAt - issuedAt).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(issued.expiresAt - Date.now()).toBeLessThanOrEqual(5 * 60_000);
+    const invite = issued.invitation!;
+    expect(issued.companionDeviceId).toBe(phone.deviceId);
+    expect(invite.companionDeviceId).toBe(phone.deviceId);
+    const request = {
+      invitationId: invite.invitationId, invitationToken: invite.invitationToken, attemptId: randomUUID(),
+      installationId: randomUUID(), deviceName: "My Watch",
+      info: { hostname: "watch", platform: "watchos", arch: "arm64_32", release: "12", cpu: "Watch", memoryBytes: 0, ips: [] },
+    };
+    const pair = (body: unknown) => tlsRequest(f.origin, "/api/mobile/pair", "POST", body);
+    expect((await pair({ ...request, companionDeviceId: android.deviceId })).status).toBe(409);
+    expect((await pair({ ...request, info: { ...request.info, platform: "android" } })).status).toBe(409);
+    const paired = await pair(request);
+    expect(paired.status).toBe(200);
+    const watch = JSON.parse(paired.data) as MobilePairingProfile;
+    expect(watch).toMatchObject({ deviceId: invite.deviceId, name: "My Watch", companionDeviceId: phone.deviceId,
+      targetPlatform: "watchos", deviceNameHint: "Apple Watch", candidates: invite.candidates });
+    expect(watch.clientToken !== phone.clientToken && watch.deviceId !== phone.deviceId).toBe(true);
+    expect((await tlsRequest(f.origin, path, "POST", watchRequest, watch.clientToken)).status).toBe(403);
+    expect((await tlsRequest(f.origin, "/api/mobile/connection/lease", "POST", {}, watch.clientToken)).status).toBe(403);
+    const read = await tlsRequest(f.origin, "/api/mobile/connection", "GET", undefined, watch.clientToken);
+    expect(JSON.parse(read.data)).toMatchObject({ targetPlatform: "watchos", companionDeviceId: phone.deviceId, candidates: invite.candidates });
+    expect((await pair({ ...request, attemptId: randomUUID() })).status).toBe(409);
+    expect((await pair({ ...request, companionDeviceId: phone.deviceId })).status).toBe(200);
+
+    const envUrl = new URL("/ws/env", f.origin);
+    envUrl.protocol = "wss:";
+    for (const [profile, platform, capabilities, code] of [
+      [watch, "android", ["android-device"], 4001], [android, "watchOS", [], 4002],
+    ] as const) {
+      const denied = new WebSocket(envUrl, { rejectUnauthorized: false });
+      cleanup.push(() => denied.terminate());
+      const closed = new Promise<number>((resolve, reject) => { denied.once("close", resolve); denied.once("error", reject); });
+      denied.once("open", () => denied.send(JSON.stringify({ type: "env.register", envId: profile.deviceId, name: profile.name,
+        rootDir: "", platform, arch: "arm64", executionKind: "native-device", capabilities, token: profile.envToken })));
+      expect(await closed).toBe(code);
+    }
+    expect(f.hub.envManager.listEnvs().some((env) => env.id === watch.deviceId)).toBe(false);
+  });
+
   it("keeps the advertised LAN port and TLS identity when the managed process restarts", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-mobile-restart-"));
     cleanup.push(() => fs.rmSync(directory, { recursive: true, force: true }));

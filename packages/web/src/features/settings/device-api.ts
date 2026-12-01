@@ -7,8 +7,12 @@ import type {
   DeviceSshAddRequest,
   DeviceSshJobCreateRequest,
   DeviceSshOnboardingJob,
+  DiscoverableRelayCandidate,
   InterconnectedDevice,
+  MobileConnectionCandidate,
   MobileInvitation,
+  NodePublicAccessConfig,
+  PublicAccessRuntimeStatus,
 } from "@kulo/protocol";
 import { apiRequest, KuloApiError } from "../../kulo-api";
 
@@ -67,7 +71,10 @@ async function submitRoleChange(operation: "join" | "leave", body: object, signa
 export interface MobileHostConnection {
   hubId: string;
   spkiSHA256: string;
-  candidates: Array<{ route: "lan" | "tailscale"; origin: string }>;
+  candidates: MobileConnectionCandidate[];
+  discoverableRelays?: DiscoverableRelayCandidate[];
+  endpointRevision?: number;
+  cluster?: { epoch: number; primaryNodeId: string; preferredPrimaryNodeId: string };
   tailscale: {
     mode: "system" | "embedded" | "unavailable";
     state: string;
@@ -109,6 +116,10 @@ export const deviceApi = {
     apiRequest<DeviceInterconnectionView>(base, { method: "PATCH", body: { enabled, force } }),
   setStandby: (id: string, enabled: boolean) =>
     apiRequest<DeviceInterconnectionView>(`${base}/${encodeURIComponent(id)}/standby`, { method: "POST", body: { enabled } }),
+  setPublicAccess: (id: string, config: NodePublicAccessConfig) =>
+    apiRequest<DeviceInterconnectionView>(`${base}/${encodeURIComponent(id)}/public-access`, { method: "PUT", body: config }),
+  verifyPublicAccess: (id: string) =>
+    apiRequest<PublicAccessRuntimeStatus>(`${base}/${encodeURIComponent(id)}/public-access/verify`, { method: "POST", body: {} }),
   promote: async (targetNodeId?: string, signal?: AbortSignal, id = newDeviceTransitionId()): Promise<PromoteResponse> => {
     let acknowledgedId = id;
     try {
@@ -152,8 +163,8 @@ export const deviceApi = {
       throw error;
     }
   },
-  invite: (hubUrl: string, name?: string, signal?: AbortSignal) =>
-    apiRequest<DeviceInvitation>(`${base}/invitations`, { method: "POST", body: { hubUrl, name }, signal }),
+  invite: (hubUrl: string, name?: string, signal?: AbortSignal, options?: { requirePinned: true }) =>
+    apiRequest<DeviceInvitation>(`${base}/invitations`, { method: "POST", body: { hubUrl, name, ...options }, signal }),
   cancelInvite: (id: string) =>
     apiRequest<void>(`${base}/invitations/${encodeURIComponent(id)}`, { method: "DELETE" }),
   addSsh: (request: DeviceSshAddRequest, signal?: AbortSignal) =>

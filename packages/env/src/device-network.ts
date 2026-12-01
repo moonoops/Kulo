@@ -1,6 +1,6 @@
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-import { normalizeDeviceIp } from "@kulo/protocol";
+import { classifyIpAddress, normalizeDeviceIp, validatePublicHost } from "@kulo/protocol";
 
 interface NetworkAddress {
   address: string;
@@ -99,6 +99,26 @@ export function parseDarwinNetworkInterfaces(output: string): DeviceNetworkInter
 
 const auxiliaryInterface = /^(?:lo\d*|docker\d*|veth|virbr|br-[\da-f]+|cni|flannel|kube|utun|tun\d*|tap\d*|wg\d*|awdl|llw|nan|anpi|ap\d)/i;
 const tunnelKinds = new Set(["veth", "tun", "wireguard", "dummy", "gre", "gretap", "ipip", "sit", "ip6tnl", "vxlan"]);
+
+export function collectDevicePublicIps(interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()): string[] {
+  const ipv4 = new Set<string>();
+  const ipv6 = new Set<string>();
+  for (const [name, addresses] of Object.entries(interfaces)) {
+    if (/^(?:lo\d*$|loopback|tun|tap|wg|utun|tailscale|wireguard|docker|veth|br-|virbr|cni|flannel|kube|awdl|llw|anpi|ip6tnl|gre|sit\d|vxlan|dummy)/i.test(name)) continue;
+    for (const { address, internal } of addresses ?? []) {
+      if (internal || classifyIpAddress(address) !== "public") continue;
+      // Use the same canonical literal advertised in public origins, including IPv4-mapped IPv6.
+      const literal = validatePublicHost(address.split("%", 1)[0]);
+      if (literal.ok) (literal.kind === "ipv4" ? ipv4 : ipv6).add(literal.host);
+    }
+  }
+  return [...[...ipv4].sort(), ...[...ipv6].sort()];
+}
+
+export function hasSystemTailscaleInterface(interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()): boolean {
+  return Object.values(interfaces).some((entries) => entries?.some(({ address, internal }) =>
+    !internal && classifyIpAddress(address, [address]) === "tailscale"));
+}
 
 interface LinuxInterface {
   ifname: string;

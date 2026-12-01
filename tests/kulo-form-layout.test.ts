@@ -186,6 +186,14 @@ describe("global form layout guard", () => {
     expect(violations, violations.join("\n")).toEqual([]);
   });
 
+  it("uses equal columns for public access ports and stacks them at 280px", () => {
+    const layout = fs.readFileSync(path.join(webSrcDir, "kulo-forms.css"), "utf8");
+    const modal = fs.readFileSync(path.join(webSrcDir, "features/settings/public-access-modal.tsx"), "utf8");
+    expect(layout).toMatch(/\.kulo-form-grid--pair\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
+    expect(layout).toMatch(/@container\s+kulo-form\s*\(max-width:\s*280px\)\s*\{\s*\.kulo-form-grid--pair\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+    expect(modal).toContain('className="kulo-form-grid kulo-form-grid--pair"');
+  });
+
   it("keeps immediate preferences independent of the settings-page stacking threshold", () => {
     const layout = fs.readFileSync(path.join(webSrcDir, "kulo-forms.css"), "utf8");
     expect(layout).toMatch(/container\s*:\s*kulo-compact-fields\s*\/\s*inline-size/);

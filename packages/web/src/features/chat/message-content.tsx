@@ -2,6 +2,7 @@ import { translate as tr, useI18n } from "../../kulo-i18n";
 import { Button } from "@heroui/react";
 import { Component, useEffect, useLayoutEffect, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
 import { getMessageParts, messagePartFallback, type ChatAttachment, type ChatDisplayItem, type MessagePart } from "@kulo/protocol";
+import { WatchMessageSourceBadge } from "../../components/device-identity";
 import { KuloMarkdown } from "../../kulo-markdown";
 import { kuloRest } from "../../kulo-api";
 import { AssetImageGallery, type PreviewableImage } from "./asset-preview";
@@ -144,6 +145,7 @@ export function MessageContent({ item, onPreviewImage, renderUiPart, renderMcpAp
     {rows.map((row) => <ContentPresence key={row.group.id} present={row.present} animateEntry={row.animateEntry} onExited={() => setSnapshot((previous) => ({ ...previous, rows: previous.rows.filter((candidate) => candidate.group.id !== row.group.id || candidate.present) }))}>
       <ContentBoundary fallback={row.group.parts.map(messagePartFallback).join("\n\n")}>{render(row.group)}</ContentBoundary>
     </ContentPresence>)}
+    {item.role === "user" && item.sourceDeviceKind === "watchos" && <WatchMessageSourceBadge />}
     {assistantSources ? <MessageSources sources={assistantSources} searchSuggestions={item.searchSuggestions} highlightedSourceUrl={highlightedSourceUrl} onHighlightSource={setHighlightedSourceUrl} /> : null}
   </div>;
 }

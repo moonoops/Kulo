@@ -1,5 +1,6 @@
 import readline from "node:readline";
 import WebSocket from "ws";
+import { createPinnedWebSocket } from "@kulo/env";
 import type {
   ChatDisplayItem,
   ClientToHubMessage,
@@ -12,13 +13,15 @@ import type {
 export interface TuiChatOptions {
   wsUrl: string;
   authToken?: string;
+  spkiSHA256?: string;
   onExit?: () => Promise<void> | void;
 }
 
 export async function runTuiChatClient(options: TuiChatOptions): Promise<void> {
-  const ws = new WebSocket(options.wsUrl, options.authToken
-    ? { headers: { Authorization: `Bearer ${options.authToken}` } }
-    : {});
+  const headers = options.authToken ? { Authorization: `Bearer ${options.authToken}` } : undefined;
+  const ws = options.spkiSHA256 !== undefined && new URL(options.wsUrl).protocol === "wss:"
+    ? createPinnedWebSocket(options.wsUrl, { expectedSpkiSHA256: options.spkiSHA256, headers })
+    : new WebSocket(options.wsUrl, { headers, followRedirects: false });
   let printedUpToId = 0;
   let rootConversationId: number | undefined;
   let latestTickets: TicketCardView[] = [];

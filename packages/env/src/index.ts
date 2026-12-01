@@ -1,9 +1,16 @@
 export { EnvManager, BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST, type EnvManagerOptions } from "./bridge.js";
+export type { DeviceConnectionLeaseOptions } from "./bridge-leases.js";
+export { createPeerEndpointSelector, EndpointCooldownTracker, selectBestEndpoint, type PeerRouteTarget } from "./endpoint-selector.js";
 export { StreamResumeBuffer } from "./stream-resume.js";
+export {
+  createPinnedHttpsAgent, createPinnedWebSocket, pinnedFetch, verifyPeerSpkiSha256,
+  type PinnedFetchResponse, type PinnedHttpsAgentOptions, type PinnedTlsOptions, type PinnedWebSocketOptions,
+} from "./pinned-tls.js";
 export { DeviceRoleTransitions, waitForPeerReady, type PreparedDeviceRoleChange } from "./device-role-transitions.js";
 export { activateStagedPeer, localPeerProof, localPeerProxyToken, stageDevicePeer } from "./peer-config.js";
 export { FlowBrowserService, flowBrowserExecutable, type FlowBrowserDriver, type FlowBrowserServiceOptions } from "./browser.js";
 export { KuloEnvAgent, type KuloEnvAgentOptions } from "./agent.js";
+export { probePublicEndpoint, type PublicProbeTransport } from "./agent-transport.js";
 export { ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 export {
   AUTO_SNAPSHOT_MAX_CHARS,
@@ -39,6 +46,12 @@ export { buildLinuxSandboxArguments, isRestrictedLinuxProxyAddress } from "./iso
 export { buildWindowsSandboxPolicy, cleanupWindowsSandboxCommand, createWindowsBasicSandboxSetupCommand, createWindowsSandboxCommand } from "./isolation-windows.js";
 export { createMacSandboxCleanupCommand } from "./isolation-macos.js";
 export { collectDeviceSystemInfo } from "./device-info.js";
+export { collectDevicePublicIps, hasSystemTailscaleInterface } from "./device-network.js";
+export {
+  PublicIngressManager, type LocalHubTarget, type PublicIngressConnection, type PublicIngressHandler, type PublicIngressListenOptions,
+} from "./public-ingress.js";
+export { RelayServer, type RelayServerOptions, type WsRelayTarget } from "./relay-server.js";
+export { RelayMux, type RelayUpstream } from "./relay-mux.js";
 export { ProjectDirectoryRegistry, type AuthorizeDirectoryInput } from "./project-directories.js";
 export { getPeerConfigPath, readPeerConfig, savePeerConfig, removePeerConfig, updatePeerConfig, installDevicePeer, startDevicePeer, runInstalledPeer, normalizePeerHubUrl, type DevicePeerRuntime, type StartDevicePeerOptions, type StandbyHostBridge } from "./peer.js";
 export { INSTALL_STAGE_MARKER, PEER_RUNTIME_DEPS, renderPeerInstaller, type PeerInstallerRenderOptions } from "./peer-installer.js";

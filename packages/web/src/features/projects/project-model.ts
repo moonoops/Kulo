@@ -1,6 +1,6 @@
 import { translate as t } from "../../kulo-i18n";
-import type { EnvNodeDescriptor, ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
-import { orderDevices } from "../../components/device-identity";
+import type { EnvNodeDescriptor, InterconnectedDevice, ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
+import { orderDevices, watchDeviceIds } from "../../components/device-identity";
 
 export const ALL_PROJECT_DEVICES = "*";
 export type UpdateProjectCollection<T> = (next: T[] | ((previous: T[]) => T[])) => void;
@@ -34,16 +34,21 @@ export function projectTickets(projectId: string, topics: readonly TopicSummary[
 export function projectDevices(
   envs: readonly EnvNodeDescriptor[],
   projects: readonly ProjectView[],
-  known: readonly ProjectDevice[] = [],
+  known: readonly Pick<InterconnectedDevice, "id" | "name" | "status" | "rootDir" | "deviceKind" | "info">[] = [],
   currentDeviceId?: string,
 ): ProjectDevice[] {
   const byId = new Map<string, ProjectDevice>();
   for (const project of projects) byId.set(project.deviceId, {
     id: project.deviceId, name: project.deviceName, online: project.availability === "ready", rootDir: "",
   });
-  for (const device of known) byId.set(device.id, device);
-  const knownNames = new Map(known.map((device) => [device.id, device.name]));
-  for (const env of envs) byId.set(env.id, { id: env.id, name: knownNames.get(env.id) ?? env.name, online: env.online, rootDir: env.rootDir });
+  for (const device of known) {
+    byId.set(device.id, { id: device.id, name: device.name, online: device.status === "online", rootDir: device.rootDir });
+  }
+  const pairedNames = new Map(known.map((device) => [device.id, device.name]));
+  for (const env of envs) {
+    byId.set(env.id, { id: env.id, name: pairedNames.get(env.id) ?? env.name, online: env.online, rootDir: env.rootDir });
+  }
+  for (const id of watchDeviceIds(known, envs)) byId.delete(id);
   return orderDevices([...byId.values()], { currentDeviceId });
 }
 

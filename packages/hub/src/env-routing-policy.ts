@@ -1,6 +1,7 @@
 import {
   LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
-  isIosPlatform,
+  isWatchOsPlatform,
+  mobileDeviceLabel,
   isWorkerEnvReady,
   type DispatchTargetScope,
   type EnvNodeDescriptor,
@@ -725,8 +726,8 @@ export function resolveHostActionTargetEnv(input: {
         : `目标设备 '${descriptor.name}' (${envId}) 当前离线。`,
     };
   }
-  if (descriptor.executionKind === "native-device") {
-    return { ok: false, message: `设备 '${descriptor.name}' 是${isIosPlatform(descriptor.platform) ? " iOS 设备" : " Android 手机"}，不支持电脑本机操作。` };
+  if (descriptor.executionKind === "native-device" || isWatchOsPlatform(descriptor.platform)) {
+    return { ok: false, message: `设备 '${descriptor.name}' 是 ${mobileDeviceLabel(descriptor.platform)}，不支持电脑本机操作。` };
   }
   return { ok: true, envId: descriptor.id, descriptor, ...(routedToHubFallback ? { routedToHubFallback: true } : {}) };
 }

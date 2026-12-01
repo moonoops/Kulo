@@ -1,4 +1,5 @@
 import type { MobileConnectionCandidate } from "./mobile-connect.js";
+import { isPeerConnectionEndpoint, isValidSpkiSha256, type PeerConnectionEndpoint } from "./public-address.js";
 
 export const CLUSTER_FAILOVER_CAPABILITY = "cluster-failover-v1" as const;
 export const WARM_STANDBY_CAPABILITY = "warm-standby-v1" as const;
@@ -48,6 +49,8 @@ export interface ClusterHubEndpoint {
   role: "primary" | "standby";
   priority: number;
   urls: string[];
+  endpoints?: PeerConnectionEndpoint[];
+  spkiSHA256?: string;
   standbyPublicKey?: string;
   identityPublicKey?: string;
   mobile?: {
@@ -209,6 +212,9 @@ export function isClusterHubEndpoint(value: unknown): value is ClusterHubEndpoin
   if (hub.role !== "primary" && hub.role !== "standby") return false;
   if (typeof hub.priority !== "number" || !Number.isSafeInteger(hub.priority) || hub.priority < 0 || hub.priority > 1000) return false;
   if (!Array.isArray(hub.urls) || hub.urls.length > 64 || !hub.urls.every(isValidClusterOrigin)) return false;
+  if (hub.endpoints !== undefined && (!Array.isArray(hub.endpoints) || hub.endpoints.length > 64 ||
+      !hub.endpoints.every(isPeerConnectionEndpoint))) return false;
+  if (hub.spkiSHA256 !== undefined && !isValidSpkiSha256(hub.spkiSHA256)) return false;
   if (typeof hub.online !== "boolean") return false;
   if (hub.standbyPublicKey !== undefined && (typeof hub.standbyPublicKey !== "string" || !BASE64URL_KEY_RE.test(hub.standbyPublicKey))) return false;
   if (hub.identityPublicKey !== undefined && (typeof hub.identityPublicKey !== "string" || !BASE64URL_KEY_RE.test(hub.identityPublicKey))) return false;
@@ -219,13 +225,9 @@ export function isClusterHubEndpoint(value: unknown): value is ClusterHubEndpoin
   if (hub.mobile !== undefined) {
     if (!hub.mobile || typeof hub.mobile !== "object" || Array.isArray(hub.mobile)) return false;
     const mobile = hub.mobile as Record<string, unknown>;
-    if (typeof mobile.spkiSHA256 !== "string" || !/^[a-f0-9]{64}$/.test(mobile.spkiSHA256)) return false;
-    if (!Array.isArray(mobile.candidates) || mobile.candidates.length > 32) return false;
-    for (const candidate of mobile.candidates) {
-      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
-      const item = candidate as Record<string, unknown>;
-      if ((item.route !== "lan" && item.route !== "tailscale") || !isValidClusterOrigin(item.origin)) return false;
-    }
+    if (!isValidSpkiSha256(mobile.spkiSHA256)) return false;
+    if (!Array.isArray(mobile.candidates) || mobile.candidates.length > 32 ||
+        !mobile.candidates.every((candidate) => isPeerConnectionEndpoint(candidate) && candidate.origin.startsWith("https://"))) return false;
   }
   return true;
 }

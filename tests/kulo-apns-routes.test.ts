@@ -107,12 +107,14 @@ async function fixture() {
   const connectorHeaders = () => ({ "x-kulo-connector": connectorToken, "x-forwarded-proto": "https" });
   const push = (route: string, method = "GET", body?: unknown, token = HUB_TEST_ADMIN_TOKEN, headers?: Record<string, string>) =>
     request("/api/mobile/push/" + route, method, body, token, headers);
-  async function pair(name: string) {
-    const invitation = await json<MobileInvitation>(request("/api/mobile/invitations", "POST", { name }), 201);
+  async function pair(name: string, companion?: MobilePairingProfile) {
+    const invitation = await json<MobileInvitation>(companion
+      ? request("/api/mobile/invitations", "POST", { targetPlatform: "watchos", deviceNameHint: name }, companion.clientToken, connectorHeaders())
+      : request("/api/mobile/invitations", "POST", { name }), 201);
     const data = JSON.parse(Buffer.from(new URL(invitation.qrValue).searchParams.get("data")!, "base64url").toString()) as MobileInvitationData;
     return json<MobilePairingProfile>(request("/api/mobile/pair", "POST", {
       invitationId: data.invitationId, invitationToken: data.invitationToken, installationId: randomUUID(), attemptId: randomUUID(),
-      deviceName: name, info: { hostname: name, platform: "ios", arch: "arm64", release: "18", cpu: "", memoryBytes: 0, ips: [] },
+      deviceName: name, info: { hostname: name, platform: companion ? "watchos" : "ios", arch: "arm64", release: "18", cpu: "", memoryBytes: 0, ips: [] },
     }, "", connectorHeaders()));
   }
   const mobile = (phone: MobilePairingProfile, route: string, method = "GET", body?: unknown, headers: Record<string, string> = {}) =>
@@ -233,6 +235,47 @@ describe("APNs HTTP routes", () => {
     await json(f.mobile(a, "register", "POST", registration));
     expect((await json<ApnsPushConfigView>(f.push("config", "DELETE"))).registeredDevices).toHaveLength(1);
     expect((await json<ApnsPushConfigView>(f.push("config?clearDevices=true", "DELETE"))).registeredDevices).toHaveLength(0);
+  });
+
+  it("binds Watch pushes to the authenticated pairing and exact configured Watch app topic", async () => {
+    const f = await fixture();
+    const phone = await f.pair("iPhone");
+    const watch = await f.pair("Apple Watch", phone);
+    const baseBundle = "io.kulo.test";
+    const watchBundle = baseBundle + ".watchkitapp";
+    await json(f.push("config", "PUT", { ...credentials(), bundleId: baseBundle }));
+    const phoneRequest = { environment: "sandbox", bundleId: baseBundle, apnsToken: randomBytes(32).toString("hex") };
+    await json(f.mobile(phone, "register", "POST", phoneRequest));
+    const watchRequest = { environment: "sandbox", bundleId: watchBundle, token: randomBytes(32).toString("hex") };
+    expect(await json(f.mobile(watch, "register", "POST", watchRequest))).toMatchObject({ deviceId: watch.deviceId, bundleIdMatches: true, apnsReady: true });
+    const saved = JSON.parse(fs.readFileSync(path.join(f.stateDir, "apns-devices.json"), "utf8")).devices;
+    expect(saved[watch.deviceId]).toMatchObject({ platform: "watchos", companionDeviceId: phone.deviceId, bundleId: watchBundle });
+    for (const [peer, request] of [
+      [phone, watchRequest], [phone, { ...phoneRequest, platform: "watchos" }],
+      [phone, { ...phoneRequest, companionDeviceId: watch.deviceId }], [watch, { ...watchRequest, platform: "ios" }],
+      [watch, { ...watchRequest, companionDeviceId: randomUUID() }], [watch, { ...watchRequest, bundleId: baseBundle }],
+    ] as const) {
+      expect(await json(f.mobile(peer, "register", "POST", request), 403)).toMatchObject({ code: "apns_device_identity_mismatch" });
+    }
+    await json(f.mobile(watch, "register", "POST", { ...watchRequest, apnsToken: watchRequest.token }), 400);
+    expect(await json(f.mobile(watch, "register", "POST", { ...watchRequest, bundleId: watchBundle + ".other" })))
+      .toMatchObject({ bundleIdMatches: false, apnsReady: false });
+    expect(await json(f.mobile(watch, "register", "POST", { ...watchRequest, platform: "watchos", companionDeviceId: phone.deviceId })))
+      .toMatchObject({ bundleIdMatches: true, apnsReady: true });
+    await json(f.mobile(watch, "test", "POST", {}));
+    expect(f.delivered.mock.calls.map(([, request]) => request.bundleId)).toEqual([watchBundle]);
+    expect(await json(f.mobile(phone, "status"))).toMatchObject({ deviceRegistered: true, apnsReady: true });
+    f.delivered.mockClear();
+    const readAt = Date.now() - 10;
+    for (const [source, cursor] of [[phone, readAt], [phone, readAt], [watch, readAt + 1]] as const) {
+      const response = await f.request("/api/mobile/presence", "POST", { topicReadAt: { design: cursor } }, source.clientToken, f.connectorHeaders());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ topicReadAt: { design: cursor } });
+    }
+    expect(f.delivered.mock.calls.map(([, request]) => request.bundleId)).toEqual([watchBundle, baseBundle]);
+    for (const [, { payload }] of f.delivered.mock.calls) {
+      expect(payload).toMatchObject({ aps: { "content-available": 1 }, kulo: { hubId: f.hubId, kind: "sync_hint", clearedTopicId: "design" } });
+    }
   });
 
   it("allows owners to test all devices and limits each phone to a single self-directed test in ten seconds", async () => {

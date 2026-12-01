@@ -216,12 +216,12 @@ describe("Apple Health encrypted standby replication", () => {
 
 const healthRoot = "/api/assistant/health";
 
-function pairedDevice(id: string, platform: "ios" | "android" | "desktop" | "ssh") {
+function pairedDevice(id: string, platform: "ios" | "watchos" | "android" | "desktop" | "ssh") {
   return {
     id, name: id, kind: platform === "ssh" ? "ssh" : "reverse-ws", rootDir: "", pairedAt: Date.now(),
     clientToken: randomUUID(), envToken: randomUUID(),
     info: { platform, hostname: id, arch: "arm64", release: "1", cpu: "", memoryBytes: 0, ips: [] },
-    ...(["ios", "android"].includes(platform) ? {
+    ...(["ios", "watchos", "android"].includes(platform) ? {
       mobile: { invitationId: randomUUID(), installationHash: "c".repeat(64) },
     } : {}),
   };
@@ -245,6 +245,7 @@ async function openHealthServer(dir: string) {
   const peers = {
     first: pairedDevice("device-first", "ios"),
     second: pairedDevice("device-second", "ios"),
+    watch: pairedDevice("device-watch", "watchos"),
     android: pairedDevice("device-android", "android"),
     desktop: pairedDevice("device-desktop", "desktop"),
     ssh: pairedDevice("device-ssh", "ssh"),
@@ -321,7 +322,7 @@ describe("Apple Health HTTP authorities", () => {
       ];
       for (const [method, suffix] of ownerRoutes) {
         const endpoint = `${healthRoot}/${suffix}`;
-        for (const [device, viaConnector] of [[peers.first, true], [peers.android, true], [peers.ssh, false]] as const) {
+        for (const [device, viaConnector] of [[peers.first, true], [peers.watch, true], [peers.android, true], [peers.ssh, false]] as const) {
           expect((await request(endpoint, { method, token: device.clientToken, viaConnector })).status, suffix).toBe(403);
         }
         expect((await request(endpoint + `?token=${HUB_TEST_ADMIN_TOKEN}`, { method, token: null })).status, suffix).toBe(403);
@@ -347,11 +348,14 @@ describe("Apple Health HTTP authorities", () => {
         const endpoint = `${healthRoot}/${suffix}`;
         expect((await request(endpoint, { method, token: null })).status).toBe(401);
         expect((await request(endpoint, { method, token: peers.revoked.clientToken, viaConnector: true })).status).toBe(401);
-        for (const token of [HUB_TEST_ADMIN_TOKEN, peers.android.clientToken, peers.ssh.clientToken, peers.desktop.clientToken]) {
+        // The mobile connector authenticates only paired client bearers, including on health routes.
+        expect((await request(endpoint, { method, token: HUB_TEST_ADMIN_TOKEN, viaConnector: true })).status, suffix).toBe(401);
+        for (const token of [peers.watch.clientToken, peers.android.clientToken, peers.ssh.clientToken, peers.desktop.clientToken]) {
           expect((await request(endpoint, { method, token, viaConnector: true })).status, suffix).toBe(403);
         }
         expect((await request(endpoint, { method, token: peers.first.clientToken })).status).toBe(403);
-        expect((await request(endpoint + `?token=${peers.first.clientToken}`, { method, token: null, viaConnector: true })).status).toBe(403);
+        expect((await request(endpoint + `?token=${peers.first.clientToken}`, { method, token: null, viaConnector: true })).status)
+          .toBe(method === "GET" ? 401 : 403);
         expect((await request(endpoint + "?token=", { method, token: peers.first.clientToken, viaConnector: true })).status).toBe(403);
       }
     });

@@ -12,6 +12,7 @@ import {
 } from "@kulo/protocol";
 import { createApnsRuntime, type ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
 import type { ApnsCredentials, ApnsSendRequest, ApnsSendResult } from "../packages/hub/src/apns-sender.js";
+import { MobilePresenceRegistry } from "../packages/hub/src/mobile-presence.js";
 
 const epoch = 1_796_112_000_000;
 const standardToken = "12".repeat(32);
@@ -19,6 +20,8 @@ const secondToken = "34".repeat(32);
 const startToken = "56".repeat(32);
 const liveToken = "78".repeat(32);
 const replacement = "9a".repeat(32);
+const watchToken = "bc".repeat(32);
+const watchBundle = "io.kulo.app.watchkitapp";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 
@@ -45,11 +48,16 @@ async function harness(init: { tickets?: TicketCardView[]; topics?: TopicSummary
   };
   const remember = new Set<string>(["private-placeholder"]);
   const registeredIds = new Set(["phone", "tablet"]);
+  const identities = new Map<string, { platform: "ios" | "watchos"; companionDeviceId?: string }>([
+    ["phone", { platform: "ios" }], ["tablet", { platform: "ios" }],
+  ]);
+  const clock = { now: epoch, barrier: false, ticketBoard: init.tickets ?? [], topicList: init.topics ?? [] };
+  const mobileIdentity = (id: string) => registeredIds.has(id) ? identities.get(id) : undefined;
+  const mobilePresence = new MobilePresenceRegistry(mobileIdentity, () => [...registeredIds], () => clock.now);
   const devices = {
-    enabled: true, isMobilePrincipal: (id: string) => registeredIds.has(id),
+    enabled: true, isMobilePrincipal: (id: string) => registeredIds.has(id), mobileIdentity, mobilePresence,
     chatMessageSource: (id: string) => ({ name: id === "phone" ? "My iPhone" : "My iPad" }),
   };
-  const clock = { now: epoch, barrier: false, ticketBoard: init.tickets ?? [], topicList: init.topics ?? [] };
   const onPersist = vi.fn(), unsubscribe = vi.fn();
   let events!: Parameters<ApnsRuntimeOptions["subscribe"]>[0];
   const runtime = createApnsRuntime({
@@ -73,6 +81,11 @@ async function harness(init: { tickets?: TicketCardView[]; topics?: TopicSummary
     apnsToken: id === "phone" ? standardToken : secondToken, bundleId: "io.kulo.app", locale: "en", environment: "sandbox", ...patch,
   });
   register();
+  const registerWatch = (id = "watch", apnsToken = watchToken, companionDeviceId = "phone") => {
+    registeredIds.add(id);
+    identities.set(id, { platform: "watchos", companionDeviceId });
+    return register(id, { apnsToken, bundleId: watchBundle });
+  };
   let n = 0;
   const notify = (extra: Partial<MainSessionNotificationEvent> = {}) => events.onNotification({
     id: "event-" + ++n, kind: "reply_completed", topicId: "design",
@@ -82,7 +95,7 @@ async function harness(init: { tickets?: TicketCardView[]; topics?: TopicSummary
   const requests = () => sender.send.mock.calls.map(call => call[1]);
   const alerts = () => requests().flatMap(({ payload }) => "kulo" in payload && payload.kulo.kind !== "sync_hint" ? [ApnsAlertPayloadSchema.parse(payload)] : []);
   return { runtime, store: runtime.store, sender, register, clock, notify, cards, requests, alerts,
-    events, devices, onPersist, stateDir, unsubscribe, registeredIds };
+    events, devices, onPersist, stateDir, unsubscribe, registeredIds, identities, mobilePresence, registerWatch };
 }
 
 function bindToken(h: Awaited<ReturnType<typeof harness>>, kind: "device" | "start" | "activity") {
@@ -123,7 +136,7 @@ describe("Hub push routing", () => {
     expect(h.store.getDeviceState("phone").pendingBadgeCount).toBe(4);
     h.runtime.onClientPresence(mobile, "foreground", "design", 0);
     expect(h.store.getDeviceState("phone").pendingBadgeCount).toBe(0);
-    h.clock.now += 15_000;
+    h.clock.now += 14_999;
     expect(h.runtime.isDeviceActivelyForeground("phone")).toBe(true);
     h.clock.now += 1;
     expect(h.runtime.isDeviceActivelyForeground("phone")).toBe(false);
@@ -407,6 +420,173 @@ describe("Hub push routing", () => {
     expect(h.requests().filter(r => "content-available" in r.payload.aps)).toHaveLength(0);
     expect(h.store.getDeviceState("phone").pendingBadgeCount).toBe(0);
     expect(h.store.getDeviceState("tablet").pendingBadgeCount).toBe(1);
+  });
+});
+
+describe("iPhone and Apple Watch notification routing", () => {
+  it.each(["WebSocket", "HTTPS"])("suppresses both endpoints for a fresh foreground phone on %s, including a detached Watch", async transport => {
+    const h = await harness();
+    h.registerWatch();
+    if (transport === "WebSocket") h.runtime.onSocketOpen({ readyState: 1 }, "phone", "foreground");
+    else h.mobilePresence.report("phone", { presence: "foreground" });
+    h.notify();
+    h.notify({ breakthroughForeground: true });
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([standardToken]);
+    h.sender.send.mockClear();
+    h.mobilePresence.report("watch", { presence: "background", transportRoute: "public", detachedDirect: true });
+    h.clock.now += 14_999;
+    h.notify();
+    expect(h.requests()).toHaveLength(0);
+    h.notify({ breakthroughForeground: true });
+    await nextTurn();
+    expect(h.requests().map(request => request.token).sort()).toEqual([standardToken, watchToken].sort());
+    h.sender.send.mockClear();
+    h.clock.now++;
+    h.notify();
+    await nextTurn();
+    expect(h.requests()).toHaveLength(2);
+  });
+
+  it.each(["background", "locked"])("leaves a nearby Watch to iPhone mirroring when the phone is %s", async state => {
+    const h = await harness();
+    h.registerWatch();
+    if (state === "background") h.mobilePresence.report("phone", { presence: "background" });
+    h.notify({ dedupeKey: "release-reply" });
+    h.notify({ dedupeKey: "release-reply" });
+    h.cards(ticket("blocked", "blocked"), ticket("waiting", "waiting", { waiting: { since: epoch, reason: "user" } }));
+    h.events.onTopics([topic("new", { origin: "proactive" })]);
+    await nextTurn();
+    expect(h.requests().map(request => request.bundleId)).toEqual(Array(4).fill("io.kulo.app"));
+    expect(h.alerts().map(alert => [alert.kulo.collapseId, alert.aps.category])).toEqual([
+      ["hub.release-reply", "KULO_HUB_NOTIFICATION"], ["blocked.blocked", "KULO_TICKET_ATTENTION"],
+      ["blocked.waiting", "KULO_TICKET_ATTENTION"], ["hub.proactive.new", "KULO_PROACTIVE_PUSH"],
+    ]);
+  });
+
+  it("adds the Watch's direct topic only while detached and stops a pending retry as soon as the phone confirms reconnection", async () => {
+    const h = await harness();
+    expect(h.registerWatch()).toMatchObject({ bundleIdMatches: true, apnsReady: true });
+    const detached = () => h.mobilePresence.report("watch", { presence: "background", detachedDirect: true, transportRoute: "public" });
+    detached();
+    h.notify({ dedupeKey: "same-on-both" });
+    await nextTurn();
+    expect(h.requests().map(request => [request.token, request.bundleId, request.collapseId])).toEqual([
+      [standardToken, "io.kulo.app", "hub.same-on-both"], [watchToken, watchBundle, "hub.same-on-both"],
+    ]);
+    const watchRetry = h.requests()[1]!.shouldSend!;
+    expect(watchRetry()).toBe(true);
+    h.mobilePresence.report("phone", { watchLinkState: { watchDeviceId: "watch", reachable: true } });
+    expect(watchRetry()).toBe(false);
+    h.sender.send.mockClear();
+    h.notify();
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([standardToken]);
+    h.clock.now++;
+    detached();
+    h.clock.now += 120_001;
+    h.sender.send.mockClear();
+    h.notify();
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([standardToken]);
+  });
+
+  it("sends directly to the Watch when the phone has no usable registration and preserves foreground and mute checks", async () => {
+    const h = await harness();
+    h.registerWatch();
+    h.store.removeDevice("phone");
+    h.mobilePresence.report("phone", { presence: "foreground" });
+    h.notify();
+    expect(h.requests()).toHaveLength(0);
+    h.mobilePresence.report("phone", { presence: "background" });
+    h.notify();
+    await nextTurn();
+    h.register("phone", { environment: "production" });
+    await h.store.saveConfig({ keyScope: "sandbox" });
+    h.notify();
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([watchToken, watchToken]);
+    h.sender.send.mockClear();
+    h.register("watch", { apnsToken: watchToken, bundleId: watchBundle, mutedCategories: ["reply_completed"] });
+    h.notify();
+    h.mobilePresence.report("watch", { presence: "foreground", visibleTopicId: "design" });
+    h.notify({ kind: "run_failed" });
+    await nextTurn();
+    expect(h.requests()).toHaveLength(0);
+  });
+
+  it("refreshes registration identity from paired devices on reload and after an iPhone is unpaired", async () => {
+    const h = await harness();
+    h.registerWatch();
+    const file = path.join(h.stateDir, "apns-devices.json");
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    delete legacy.devices.phone.platform;
+    legacy.devices.watch.companionDeviceId = "tablet";
+    fs.writeFileSync(file, JSON.stringify(legacy));
+    await h.runtime.reloadFromDisk();
+    expect(h.store.getDevice("phone")).toMatchObject({ platform: "ios" });
+    expect(h.store.getDevice("watch")).toMatchObject({ platform: "watchos", companionDeviceId: "phone" });
+    h.identities.set("watch", { platform: "watchos" });
+    h.runtime.onSocketOpen({ readyState: 1 }, "phone", "foreground");
+    h.notify();
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([watchToken]);
+    expect(h.store.getDevice("watch")?.companionDeviceId).toBeUndefined();
+  });
+
+  it("clears each advanced topic only on current companions, even when the reader has no push registration", async () => {
+    const h = await harness();
+    h.registerWatch();
+    h.registerWatch("second-watch", replacement);
+    h.register("tablet");
+    const read = (from: string, topicReadAt: Record<string, number>) => {
+      const result = h.mobilePresence.report(from, { topicReadAt });
+      h.runtime.onTopicsRead(from, result.advancedTopicIds);
+    };
+    read("watch", { first: epoch, second: epoch });
+    read("watch", { first: epoch - 10, second: epoch });
+    await nextTurn();
+    const hints = h.requests().map(request => {
+      const payload = ApnsSilentBackgroundPayloadSchema.parse(request.payload);
+      expect(payload.aps).toEqual({ "content-available": 1 });
+      expect(payload.kulo).toEqual({ v: 1, hubId: "studio", kind: "sync_hint", clearedTopicId: payload.kulo.clearedTopicId, createdAt: epoch });
+      expect(request.collapseId).toBe("hub.topic-read." + payload.kulo.clearedTopicId);
+      return [request.token, payload.kulo.clearedTopicId];
+    });
+    expect(hints.sort()).toEqual([[standardToken, "first"], [standardToken, "second"], [replacement, "first"], [replacement, "second"]].sort());
+    const siblingHint = h.requests().find(request => request.token === replacement)!;
+    expect(siblingHint.shouldSend?.()).toBe(true);
+    h.identities.set("second-watch", { platform: "watchos", companionDeviceId: "tablet" });
+    expect(siblingHint.shouldSend?.()).toBe(false);
+    h.store.removeDevice("phone");
+    h.sender.send.mockClear();
+    h.clock.now++;
+    read("phone", { first: h.clock.now });
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([watchToken]);
+    h.sender.send.mockClear();
+    h.notify({ topicId: "first", createdAt: epoch });
+    await nextTurn();
+    expect(h.requests().map(request => request.token)).toEqual([secondToken]);
+    expect(h.alerts()[0]?.aps.badge).toBe(1);
+  });
+
+  it("delivers a full read-cursor snapshot without blocking alerts or evicting its first topics", async () => {
+    const h = await harness();
+    h.registerWatch();
+    h.store.removeDevice("phone");
+    const firstHint = deferred<ApnsSendResult>();
+    h.sender.send.mockImplementationOnce(() => firstHint.promise);
+    const cursors = Object.fromEntries(Array.from({ length: 80 }, (_, i) => ["topic-" + i, epoch]));
+    const { advancedTopicIds } = h.mobilePresence.report("phone", { topicReadAt: cursors });
+    h.runtime.onTopicsRead("phone", advancedTopicIds);
+    h.notify({ topicId: "unread" });
+    expect(h.requests()).toHaveLength(2);
+    expect(h.alerts()[0]?.kulo.destination).toMatchObject({ topicId: "unread" });
+    firstHint.resolve({ ok: true, status: 200 });
+    await nextTurn();
+    const cleared = h.requests().flatMap(({ payload }) => "kulo" in payload && payload.kulo.kind === "sync_hint" ? [payload.kulo.clearedTopicId] : []);
+    expect(cleared).toEqual(Object.keys(cursors));
   });
 });
 

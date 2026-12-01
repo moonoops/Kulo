@@ -30,6 +30,7 @@ const EXCLUDED_SELECTION_SELECTOR = [
   ".kulo-xlsx-bar",
   ".kulo-message-reply",
   ".kulo-message-sources",
+  ".kulo-message-device-source",
   ".kulo-message-footer",
   ".kulo-selection-quote-bar",
   "button",
@@ -54,6 +55,7 @@ const STRIP_SELECTION_SELECTOR = [
   ".kulo-xlsx-bar",
   ".kulo-message-reply",
   ".kulo-message-sources",
+  ".kulo-message-device-source",
   ".kulo-message-footer",
   ".kulo-selection-quote-bar",
 ].join(", ");

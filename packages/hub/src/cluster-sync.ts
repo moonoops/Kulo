@@ -24,13 +24,10 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import type { BuiltinMemoryClusterMeta, ClusterSyncStatus } from "@kulo/protocol";
 import {
-  CLUSTER_AUTH_HEADER,
-  createClusterAuthHeader,
   decryptKeyMaterialWithKek,
   encryptClusterEnvelope,
   encryptKeyMaterialWithKek,
   generateClusterNodeKeyMaterial,
-  verifyAndDecryptClusterEnvelope,
   type ClusterEncryptedEnvelope,
   type ClusterNodeKeyMaterial,
 } from "@kulo/env";
@@ -51,12 +48,19 @@ import {
   walkRegularFiles, type ClusterSyncSqliteDbName,
 } from "./cluster-sync-paths.js";
 import {
-  APNS_HEALTH_MANIFEST_RESOURCE, assertHealthClearFloor, backupExtraSqlite, backupSnapshotSqlite, buildSnapshotExtras,
+  assertHealthClearFloor, backupExtraSqlite, backupSnapshotSqlite, buildSnapshotExtras,
   collectSnapshotIdentityFiles, manifestEnvelopeResource, parseHealthClusterMeta, sha256File, validateSnapshotForStaging, verifyStagedHealthMeta,
   type AppleHealthClusterMeta,
 } from "./cluster-sync-extras.js";
+import {
+  ClusterSyncHttpError,
+  fetchAndDecryptEnvelope,
+  fetchEncryptedJson,
+  type ClusterSyncRequestContext,
+  type ClusterSyncTransportConfig,
+} from "./cluster-sync-transport.js";
 
-export { isSafeSyncRelativePath };
+export { ClusterSyncHttpError, isSafeSyncRelativePath };
 export const CLUSTER_SYNC_PAGE_SIZE = 4096;
 export const CLUSTER_SYNC_MAX_PAGES_PER_REQUEST = 512;
 export const CLUSTER_SYNC_UPLOAD_CHUNK_BYTES = 1024 * 1024;
@@ -65,17 +69,6 @@ const SNAPSHOT_TTL_MS = 120_000;
 const MAX_RETAINED_SNAPSHOTS = 2;
 const STALE_STAGING_MS = 24 * 60 * 60 * 1000;
 const SNAPSHOT_ROOT_DIR = ".cluster-sync-snapshots";
-
-export class ClusterSyncHttpError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ClusterSyncHttpError";
-  }
-}
 
 export interface ClusterSyncMeta {
   version: 1;
@@ -908,17 +901,12 @@ export class ClusterSyncService {
 /*  Standby Replicator                                                        */
 /* -------------------------------------------------------------------------- */
 
-export interface StandbyReplicatorConfig {
+export interface StandbyReplicatorConfig extends ClusterSyncTransportConfig {
   dataDir: string;
   hubStateDir: string;
   standbyDir: string;
-  hubId: string;
-  nodeId: string;
-  syncToken: string;
-  getPrimaryUrl: () => string;
   getPrimaryNodeId: () => string;
   getPrimaryIdentityPublicKey: () => string | undefined;
-  getClusterEpoch: () => number;
   getNodeKeys: () => Promise<ClusterNodeKeyMaterial>;
   keyStore?: ConnectionVaultKeyStore;
   onStatusChange?: (status: ClusterSyncStatus) => void;
@@ -1079,17 +1067,22 @@ export class StandbyReplicator {
       if (!senderIdentityPub) {
         throw new Error("缺少主机身份公钥，无法验证同步通道。");
       }
+      const requestContext: ClusterSyncRequestContext = {
+        config: this.#cfg,
+        stopSignal: this.#stopController.signal,
+        keys,
+        senderIdentityPub,
+      };
 
       let attempts = 0;
       while (attempts < 2) {
         attempts += 1;
-        const manifest = await this.#fetchEncryptedJson<ClusterSyncManifest>(
+        const manifest = await fetchEncryptedJson<ClusterSyncManifest>(
+          requestContext,
           "GET",
           "/api/cluster/sync/manifest",
           undefined,
           "manifest",
-          keys,
-          senderIdentityPub,
         );
         validateSnapshotForStaging(manifest);
         this.#lastManifest = manifest;
@@ -1125,7 +1118,7 @@ export class StandbyReplicator {
           nextState = { ...prev };
         } else {
           try {
-            nextState = await this.#stageAndCommitCore(manifest, prev, keys, senderIdentityPub);
+            nextState = await this.#stageAndCommitCore(manifest, prev, requestContext);
           } catch (error) {
             if (error instanceof ClusterSyncHttpError && error.status === 410 && attempts < 2) {
               continue;
@@ -1136,7 +1129,7 @@ export class StandbyReplicator {
 
         const missingUploads = this.#countMissingUploads(manifest);
         if (options.flushUploads) {
-          await this.#syncUploads(manifest, keys, senderIdentityPub);
+          await this.#syncUploads(manifest, requestContext);
           const remaining = this.#countMissingUploads(manifest);
           nextState = { ...nextState, uploadsComplete: remaining === 0 };
           writeFileAtomic(path.join(this.#replicaDir, "replica-state.json"), `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
@@ -1160,7 +1153,7 @@ export class StandbyReplicator {
             ...(nextState.pendingVaultEnvelope ? { vaultPending: true, error: "系统密钥库已锁定，凭据待解锁写入。" } : {}),
           });
           if (missingUploads > 0 && !this.#uploadInFlight && !this.#stopped) {
-            this.#uploadInFlight = this.#syncUploads(manifest, keys, senderIdentityPub)
+            this.#uploadInFlight = this.#syncUploads(manifest, requestContext)
               .then(() => {
                 const rem = this.#countMissingUploads(manifest);
                 const latest = readReplicaState(this.#replicaDir);
@@ -1204,8 +1197,7 @@ export class StandbyReplicator {
   async #stageAndCommitCore(
     manifest: ClusterSyncManifest,
     prev: StandbyReplicaState | null,
-    keys: ClusterNodeKeyMaterial,
-    senderIdentityPub: string,
+    requestContext: ClusterSyncRequestContext,
   ): Promise<StandbyReplicaState> {
     fs.mkdirSync(this.#stagingRoot, { recursive: true, mode: 0o700 });
     const stageDir = path.join(this.#stagingRoot, `gen-${manifest.generation}-${randomBytes(4).toString("hex")}`);
@@ -1216,7 +1208,7 @@ export class StandbyReplicator {
       for (const dbEntry of manifest.sqlite) {
         const stagedDb = path.join(stageDir, dbEntry.name);
         const existingDb = path.join(this.#replicaDir, dbEntry.name);
-        await this.#syncSqliteDatabase(manifest.generation, dbEntry, existingDb, stagedDb, keys, senderIdentityPub);
+        await this.#syncSqliteDatabase(manifest.generation, dbEntry, existingDb, stagedDb, requestContext);
       }
 
       // 2. Sync Tier 3 files
@@ -1239,13 +1231,12 @@ export class StandbyReplicator {
           }
         }
         const qs = new URLSearchParams({ generation: String(manifest.generation), path: fileEntry.path });
-        const resp = await this.#fetchEncryptedJson<ClusterSyncFileChunkResponse>(
+        const resp = await fetchEncryptedJson<ClusterSyncFileChunkResponse>(
+          requestContext,
           "GET",
           `/api/cluster/sync/file?${qs.toString()}`,
           undefined,
           `file:${fileEntry.path}:0`,
-          keys,
-          senderIdentityPub,
         );
         const content = Buffer.from(resp.dataBase64, "base64");
         if (content.length !== fileEntry.size) {
@@ -1269,13 +1260,12 @@ export class StandbyReplicator {
       let vaultAction: "copy-existing" | "write-staged-vault" | "write-staged-envelope" = "copy-existing";
       if (needsVaultFetch) {
         const qs = new URLSearchParams({ generation: String(manifest.generation) });
-        const { envelope, plaintext } = await this.#fetchAndDecryptEnvelope(
+        const { envelope, plaintext } = await fetchAndDecryptEnvelope(
+          requestContext,
           "GET",
           `/api/cluster/sync/vault?${qs.toString()}`,
           undefined,
           "vault",
-          keys,
-          senderIdentityPub,
         );
         let payload: ClusterSyncVaultPayload;
         try {
@@ -1385,8 +1375,7 @@ export class StandbyReplicator {
     entry: ClusterSyncSqliteEntry,
     existingPath: string,
     stagedPath: string,
-    keys: ClusterNodeKeyMaterial,
-    senderIdentityPub: string,
+    requestContext: ClusterSyncRequestContext,
   ): Promise<void> {
     const remoteHashes = gunzipSync(Buffer.from(entry.pageHashesGzipBase64, "base64"));
     if (remoteHashes.length !== entry.pageCount * PAGE_HASH_TRUNCATED_BYTES) {
@@ -1432,13 +1421,12 @@ export class StandbyReplicator {
       try {
         for (let i = 0; i < pagesToFetch.length; i += CLUSTER_SYNC_MAX_PAGES_PER_REQUEST) {
           const batch = pagesToFetch.slice(i, i + CLUSTER_SYNC_MAX_PAGES_PER_REQUEST);
-          const resp = await this.#fetchEncryptedJson<ClusterSyncSqlitePagesResponse>(
+          const resp = await fetchEncryptedJson<ClusterSyncSqlitePagesResponse>(
+            requestContext,
             "POST",
             "/api/cluster/sync/sqlite-pages",
             { generation, db: entry.name, pages: batch },
             `sqlite-pages:${entry.name}`,
-            keys,
-            senderIdentityPub,
           );
           for (const chunk of resp.chunks) {
             const buf = Buffer.from(chunk.dataBase64, "base64");
@@ -1487,8 +1475,7 @@ export class StandbyReplicator {
 
   async #syncUploads(
     manifest: ClusterSyncManifest,
-    keys: ClusterNodeKeyMaterial,
-    senderIdentityPub: string,
+    requestContext: ClusterSyncRequestContext,
   ): Promise<void> {
     const present = new Set(manifest.uploads.map((u) => u.path));
     // Prune deleted uploads
@@ -1537,13 +1524,12 @@ export class StandbyReplicator {
             offset: String(offset),
             length: String(length),
           });
-          const resp = await this.#fetchEncryptedJson<ClusterSyncFileChunkResponse>(
+          const resp = await fetchEncryptedJson<ClusterSyncFileChunkResponse>(
+            requestContext,
             "GET",
             `/api/cluster/sync/file?${qs.toString()}`,
             undefined,
             `file:${item.path}:${offset}`,
-            keys,
-            senderIdentityPub,
           );
           const buf = Buffer.from(resp.dataBase64, "base64");
           const fd = fs.openSync(partFile, offset === 0 ? "w" : "a", 0o600);
@@ -1568,78 +1554,5 @@ export class StandbyReplicator {
 
     const concurrency = Math.min(2, Math.max(1, queue.length));
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  }
-
-  async #fetchEncryptedJson<T>(
-    method: "GET" | "POST",
-    pathWithQuery: string,
-    body: unknown,
-    expectedResourceId: string,
-    keys: ClusterNodeKeyMaterial,
-    senderIdentityPub: string,
-  ): Promise<T> {
-    const { plaintext } = await this.#fetchAndDecryptEnvelope(
-      method,
-      pathWithQuery,
-      body,
-      expectedResourceId,
-      keys,
-      senderIdentityPub,
-    );
-    return JSON.parse(plaintext.toString("utf8")) as T;
-  }
-
-  async #fetchAndDecryptEnvelope(
-    method: "GET" | "POST",
-    pathWithQuery: string,
-    body: unknown,
-    expectedResourceId: string,
-    keys: ClusterNodeKeyMaterial,
-    senderIdentityPub: string,
-  ): Promise<{ envelope: ClusterEncryptedEnvelope; plaintext: Buffer }> {
-    const primaryUrl = this.#cfg.getPrimaryUrl().replace(/\/$/, "");
-    const serializedBody = body === undefined ? undefined : JSON.stringify(body);
-    const { header, nonce } = createClusterAuthHeader({
-      secret: this.#cfg.syncToken,
-      nodeId: this.#cfg.nodeId,
-      method,
-      pathWithQuery,
-      body: serializedBody,
-    });
-    const res = await fetch(`${primaryUrl}${pathWithQuery}`, {
-      method,
-      headers: {
-        [CLUSTER_AUTH_HEADER]: header,
-        ...(serializedBody !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
-      signal: AbortSignal.any([this.#stopController.signal, AbortSignal.timeout(30_000)]),
-    });
-    const raw = await res.text();
-    if (!res.ok) {
-      let code = "sync_http_error";
-      let message = `同步请求失败（HTTP ${res.status}）`;
-      try {
-        const parsed = JSON.parse(raw) as { code?: string; error?: string };
-        if (parsed.code) code = parsed.code;
-        if (parsed.error) message = parsed.error;
-      } catch {
-        // Keep fallback message
-      }
-      throw new ClusterSyncHttpError(res.status, code, message);
-    }
-    const envelope = JSON.parse(raw) as ClusterEncryptedEnvelope;
-    const plaintext = verifyAndDecryptClusterEnvelope({
-      envelope,
-      expectedHubId: this.#cfg.hubId,
-      expectedMinEpoch: this.#cfg.getClusterEpoch(),
-      expectedTargetNodeId: this.#cfg.nodeId,
-      expectedRequestNonce: nonce,
-      expectedResourceId: expectedResourceId === "manifest" && envelope.header?.resourceId === APNS_HEALTH_MANIFEST_RESOURCE
-        ? APNS_HEALTH_MANIFEST_RESOURCE : expectedResourceId,
-      expectedSenderIdentityPublicKey: senderIdentityPub,
-      recipientX25519PrivateDerB64: keys.x25519PrivateDerB64,
-    });
-    return { envelope, plaintext };
   }
 }

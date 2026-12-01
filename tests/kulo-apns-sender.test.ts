@@ -279,6 +279,32 @@ describe("APNs HTTP/2 sender", () => {
     expect(hub.deliveries.length).toBe(2);
   });
 
+  it("addresses Watch alerts and read hints on the exact configured Watch topic over HTTP/2", async () => {
+    const hub = await mockApns();
+    const client = sender(hub.origin);
+    const creds = { ...credentials, bundleId: "test.example.ios" };
+    const bundleId = creds.bundleId + ".watchkitapp";
+    const payload = baseAlert("blocked.ticket-1");
+    payload.aps.category = "KULO_TICKET_ATTENTION";
+    payload.kulo.kind = "ticket_attention";
+    payload.kulo.destination = { kind: "task", hubId: "h", ticketId: "ticket-1" };
+    const alert = request({ bundleId, payload, collapseId: payload.kulo.collapseId });
+    const hint = request({ bundleId, collapseId: "hub.topic-read.design", payload: {
+      aps: { "content-available": 1 }, kulo: { v: 1, hubId: "h", kind: "sync_hint", clearedTopicId: "design", createdAt: Date.now() },
+    } });
+    for (const push of [alert, hint]) expect((await client.send(creds, push)).ok).toBe(true);
+    expect(hub.deliveries.map(({ headers }) =>
+      [headers["apns-topic"], headers["apns-push-type"], headers["apns-priority"], headers["apns-collapse-id"]])).toEqual([
+      [bundleId, "alert", "10", alert.collapseId], [bundleId, "background", "5", hint.collapseId],
+    ]);
+    expect(JSON.parse(hub.deliveries[0]!.json).aps.category).toBe("KULO_TICKET_ATTENTION");
+    expect(JSON.parse(hub.deliveries[1]!.json)).toEqual(hint.payload);
+    for (const invalid of ["io.kulo.app.watchkitapp", bundleId + ".other", creds.bundleId + ".WATCHKITAPP"]) {
+      expect(await client.send(creds, { ...alert, bundleId: invalid })).toEqual({ ok: false, reason: "BadTopic" });
+    }
+    expect(hub.deliveries).toHaveLength(2);
+  });
+
   it("selects APNs topics and priorities for silent sync and every ActivityKit event", async () => {
     const hub = await mockApns();
     const client = sender(hub.origin);

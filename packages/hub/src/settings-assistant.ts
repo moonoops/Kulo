@@ -988,7 +988,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
 
   async applyImmediateDeviceChange(
     commandId: string,
-    run: (controller: HubDeviceController) => Promise<{
+    run: (controller: HubDeviceController, clientId: string) => Promise<{
       title: string;
       changes: string[];
       result: unknown;
@@ -1008,7 +1008,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
       const snapshot = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
       const prior = snapshot?.actions.find((item) => item.view.id === commandId);
       if (prior) return { action: clone(prior.view), ...(prior.workspaceResult !== undefined ? { result: clone(prior.workspaceResult) } : {}) };
-      const outcome = await run(controller);
+      const outcome = await run(controller, context.clientId);
       const pending = outcome.pendingOperation;
       const committed = await this.#host.harness.commit(async (tx) => {
         const state = await tx.doc(SettingsAssistantDoc);
@@ -1919,7 +1919,7 @@ export class SettingsAssistant implements DeviceAssistantHost {
           const controller = this.#host.deviceController?.();
           if (!controller) throw new Error("当前环境不支持设备互联管理。");
           if (op.kind === "device-disable") {
-            result = await controller.setEnabled(false, true);
+            result = await controller.setEnabled(false, true, clientId);
           } else if (op.kind === "device-remove") {
             await controller.removeDevice(op.deviceId, true);
             result = { removed: op.deviceId };
@@ -1934,8 +1934,8 @@ export class SettingsAssistant implements DeviceAssistantHost {
             try {
               if (workspace.view.status === "submitted") change = await controller.resumeJoin?.(actionId, op.hubUrl, force);
               if (!change) {
-                const staged = this.#host.joinStaging.resolve(op.joinRef);
-                change = await controller.joinPeer({ hubUrl: staged.hubUrl, inviteToken: staged.inviteToken }, force, actionId);
+                const { ref: _ref, expiresAt: _expiresAt, ...invitation } = this.#host.joinStaging.resolve(op.joinRef);
+                change = await controller.joinPeer(invitation, force, actionId);
               }
             } catch (error) {
               if (error && typeof error === "object" && "code" in error && error.code === "local_tasks_running") {

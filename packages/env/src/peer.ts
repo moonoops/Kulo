@@ -1,22 +1,20 @@
+import { existsSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { timingSafeEqual } from "node:crypto";
 import type { Socket } from "node:net";
-import WebSocket, { WebSocketServer } from "ws";
+import { isDeepStrictEqual } from "node:util";
 import {
   KULO_VERSION,
   compareAuthorityTuples,
-  isAuthorityHigher,
   isClusterTopology,
   type AuthorityTuple,
-  type ClusterConflictBackupNotice,
   type ClusterFailoverCandidate,
   type ClusterFailoverOffer,
   type ClusterHandoverDirective,
+  type ClusterHubEndpoint,
   type ClusterLocalStatusView,
   type ClusterNodeStatus,
-  type ClusterSyncAvailableNotification,
   type ClusterSyncStatus,
   type ClusterTopology,
   type DeviceChatInvitation,
@@ -24,84 +22,64 @@ import {
   type DevicePeerConfig,
 } from "@kulo/protocol";
 import { DeviceRoleTransitions, type PreparedDeviceRoleChange } from "./device-role-transitions.js";
-import { LocalInstanceOwner } from "./local-instance.js";
-import { claimDevicePeer } from "./peer-runtime-owner.js";
+import {
+  CLUSTER_PROBE_TIMEOUT_MS,
+  appendRemoteFailoverCandidates,
+  clusterHubUrls,
+  createPeerEndpointSelector,
+  type ObservedClusterNode,
+  type PeerRouteTarget,
+} from "./endpoint-selector.js";
+import type { LocalInstanceOwner } from "./local-instance.js";
+import { claimDevicePeer, DevicePeerInUseError, type DevicePeerOwner } from "./peer-runtime-owner.js";
 import {
   authenticatedPeerHub,
   deviceHostUnreachable,
+  fetchPeerHub,
   getPeerConfigPath,
   invalidDeviceInvitation,
-  localPeerProxyToken,
   normalizePeerHubUrl,
+  peerScopeHubId,
   readPeerConfig,
+  saveNewRegisteredPeerConfig,
   updatePeerConfig,
   validatePeerConfig,
 } from "./peer-config.js";
 export { getPeerConfigPath, readPeerConfig, savePeerConfig, removePeerConfig, installDevicePeer, normalizePeerHubUrl, updatePeerConfig } from "./peer-config.js";
 import { KuloEnvAgent } from "./agent.js";
 import {
+  CLUSTER_AUTH_HEADER,
   ClusterNonceGuard,
   createClusterAuthHeader,
   isLoopbackSocket,
-  probeUrlsHappyEyeballs,
 } from "./cluster-security.js";
 import {
   buildOfflineJoinedDeviceView,
   buildPeerLocalClusterStatus,
-  equalPeerToken,
-  readPeerBoundedBody,
-  readPeerJoinRequest,
+  drainPeerAgent, PeerBrowserSockets, peerWsUrl, startPeerUpgradeChecks, verifyPeerSharedUi,
+  hasPeerProxyHeaders as hasProxyHeaders, isLocalPeerControl as isLocalControl, localPeerRequestTarget,
+  readPeerBoundedBody as readBoundedBody,
+  readPeerJoinRequest as readPeerJoin,
   schedulePeerAfterResponse as scheduleAfterResponse,
-  startPeerAfterResponse,
+  startPeerAfterResponse as startAfterResponse,
 } from "./peer-http-helpers.js";
-import { PeerMediaSessionStore, proxyPeerHttpRequest } from "./peer-media-session.js";
+import { getHubScope, PeerMediaSessionStore, proxyPeerHttpRequest } from "./peer-media-session.js";
+import { createPinnedHttpsAgent } from "./pinned-tls.js";
+import { PublicIngressManager } from "./public-ingress.js";
+import { RelayServer, type WsRelayTarget } from "./relay-server.js";
 import { tryServeLocalWebAsset } from "./peer-static.js";
+import { createStandbyTlsRegistration, type StandbyHostBridge } from "./peer-standby.js";
+export type { StandbyHostBridge } from "./peer-standby.js";
 
-const CLUSTER_AUTH_HEADER = "x-kulo-cluster-auth";
 const DEFAULT_PROXY_CONNECT_TIMEOUT_MS = 15_000;
-const CLUSTER_PROBE_TIMEOUT_MS = 5_000;
+const CLUSTER_NODE_STATUS_PATH = "/api/cluster/node/status";
 const ALLOWED_REMOTE_CLUSTER_ROUTES = new Set([
+  `GET ${CLUSTER_NODE_STATUS_PATH}`,
   "GET /_kulo/cluster/status",
   "POST /_kulo/cluster/prepare-promote",
   "POST /_kulo/cluster/promote",
   "POST /_kulo/cluster/handover-accept",
 ]);
-
-export interface StandbyHostBridge {
-  getStandbyPublicKey(): string | undefined;
-  getIdentityPublicKey(): string | undefined;
-  ensureSyncKeys(): Promise<{ standbyPublicKey: string; identityPublicKey: string }>;
-  configureStandby(input: {
-    hubId: string;
-    nodeId: string;
-    primaryUrl: string;
-    primaryNodeId: string;
-    primaryIdentityPublicKey?: string;
-    epoch: number;
-    syncToken: string;
-    onStatus: (status: ClusterSyncStatus) => void;
-    onRevoked: () => void;
-  }): void;
-  notifySyncAvailable(notice: ClusterSyncAvailableNotification): void;
-  syncForHandover(input: {
-    primaryUrl: string;
-    primaryNodeId: string;
-    primaryIdentityPublicKey?: string;
-    epoch: number;
-    targetGeneration: number;
-    syncToken: string;
-  }): Promise<void>;
-  getSyncStatus(): ClusterSyncStatus;
-  canPromote(): boolean;
-  resolveClusterClientSecret(nodeId: string): string | undefined;
-  resolveClusterSyncSecret(nodeId: string): string | undefined;
-  isRevokedDevice(nodeId: string): boolean;
-  preparePromotion(input: { targetEpoch: number; reason: "failover" | "handover" }): Promise<void>;
-  readConflictNotice?(): ClusterConflictBackupNotice | null;
-  clearConflictNotice?(): void;
-  wipeStandby(reason: string): Promise<void>;
-  close(): Promise<void>;
-}
 
 export interface DevicePeerRuntime {
   url: string;
@@ -111,18 +89,17 @@ export interface DevicePeerRuntime {
   ready: Promise<void>;
   /** Actively verify or recover the outbound Env and Hub connection (for example after OS wake from sleep). */
   probeConnection(): void;
-  /** Hot-switch upstream Hub origin without restarting the local listener. */
+  /** Switch cluster primary and retire sessions issued by the previous primary. */
   switchHub(nextHubUrl: string): void;
+  switchRouteOrigin(nextOrigin: string, nextSpkiSHA256?: string): void;
+  getActiveHubUrl(): string;
+  probeUpgradeNow(): Promise<void>;
   close(): Promise<void>;
 }
 
-const equalToken = equalPeerToken;
-const readBoundedBody = readPeerBoundedBody;
-const readPeerJoin = readPeerJoinRequest;
-const startAfterResponse = startPeerAfterResponse;
-
 export interface StartDevicePeerOptions {
   runtimeOwner?: LocalInstanceOwner;
+  publicIngress?: PublicIngressManager;
   port?: number;
   configPath?: string;
   authToken?: string;
@@ -133,6 +110,9 @@ export interface StartDevicePeerOptions {
   roleTransitions?: DeviceRoleTransitions;
   heartbeatIdleMs?: number;
   heartbeatTimeoutMs?: number;
+  mobileSpkiSHA256?: string;
+  getMobileSpkiSHA256?: () => string | undefined;
+  upgradeCheckIntervalMs?: number;
   /** Optional warm-standby controller injected by full Desktop / CLI runtimes. */
   standbyHost?: StandbyHostBridge;
   /** Callback fired whenever local cluster topology or active Hub changes. */
@@ -150,7 +130,7 @@ export interface StartDevicePeerOptions {
 export async function startDevicePeer(configValue: DevicePeerConfig, options: StartDevicePeerOptions = {}): Promise<DevicePeerRuntime> {
   const config = validatePeerConfig(configValue);
   const resolvedConfigPath = path.resolve(options.configPath ?? getPeerConfigPath());
-  const owner = claimDevicePeer(config, resolvedConfigPath);
+  const owner = claimDevicePeer(config, resolvedConfigPath, options.authToken);
   try { return await listenDevicePeer(config, resolvedConfigPath, owner, options); }
   catch (error) { owner.close(); throw error; }
 }
@@ -158,13 +138,39 @@ export async function startDevicePeer(configValue: DevicePeerConfig, options: St
 async function listenDevicePeer(
   initialConfig: DevicePeerConfig,
   resolvedConfigPath: string,
-  owner: LocalInstanceOwner,
+  owner: DevicePeerOwner,
   options: StartDevicePeerOptions,
 ): Promise<DevicePeerRuntime> {
   const roleTransitions = options.roleTransitions ?? new DeviceRoleTransitions({ configPath: resolvedConfigPath, startHub: options.onLeave });
   const canSwitchRole = roleTransitions.canLeave;
   let currentConfig: DevicePeerConfig = initialConfig;
+  let createProfileOnRegistration = options.configPath !== undefined && !existsSync(resolvedConfigPath);
   let activeHub = new URL(initialConfig.hubUrl);
+  let activeTarget: PeerRouteTarget;
+  const endpoints = createPeerEndpointSelector({
+    get config() { return currentConfig; },
+    get activeHub() { return activeHub; },
+    get activeNodeId() { return activeTarget?.nodeId; },
+  });
+  let dialGeneration = endpoints.cooldown.networkGeneration;
+  const initialUrls = endpoints.currentPrimaryUrls();
+  const initialOrigin = initialUrls.includes(activeHub.origin) ? activeHub.origin : initialUrls[0];
+  if (!initialOrigin) throw new Error("没有可安全连接的主脑地址。");
+  activeTarget = endpoints.eligibleTarget(initialOrigin)!;
+  activeHub = new URL(initialOrigin);
+  const hubScope = () => getHubScope(activeHub.origin, peerScopeHubId(currentConfig), activeTarget.nodeId);
+  let publicIngress = options.publicIngress;
+  const publicAccess = initialConfig.publicAccess;
+  if (!publicAccess?.enabled || publicAccess.allowRelay === false) {
+    await publicIngress?.stop();
+  }
+  let relay: RelayServer | undefined;
+  const logRelayError = (error: unknown) => options.onLog?.(`Public relay: ${error instanceof Error ? error.message : String(error)}`);
+  const getWsRelayTarget = (): WsRelayTarget | null => {
+    const target = endpoints.relayControlTarget(activeTarget.nodeId);
+    if (!target) return null;
+    return { url: peerWsUrl(target.origin, "/ws/relay"), deviceId: currentConfig.deviceId, envToken: currentConfig.envToken, spkiSHA256: target.spkiSHA256 };
+  };
   const standbyHost = options.standbyHost;
   const nonceGuard = new ClusterNonceGuard(60_000, 10_000);
 
@@ -175,14 +181,16 @@ async function listenDevicePeer(
     });
   }
 
-  const webSockets = new Set<WebSocket>();
+  const browserSockets = new PeerBrowserSockets();
   const sockets = new Set<Socket>();
   const activeUpstreams = new Set<http.ClientRequest>();
   const mediaSessions = new PeerMediaSessionStore();
-  let httpAgent = new http.Agent({ keepAlive: true });
-  let httpsAgent = new https.Agent({ keepAlive: true });
   const proxyConnectTimeoutMs = options.proxyConnectTimeoutMs ?? DEFAULT_PROXY_CONNECT_TIMEOUT_MS;
-  const wss = new WebSocketServer({ noServer: true });
+  const makeHttpsAgent = () => activeHub.protocol === "https:" && activeTarget.spkiSHA256
+    ? createPinnedHttpsAgent(activeTarget.spkiSHA256, { nodeId: activeTarget.nodeId, keepAlive: true, timeoutMs: proxyConnectTimeoutMs })
+    : new https.Agent({ keepAlive: true });
+  let httpAgent = new http.Agent({ keepAlive: true });
+  let httpsAgent = makeHttpsAgent();
   let port = 0;
   let listenHost: "127.0.0.1" | "0.0.0.0" = Boolean(standbyHost && currentConfig.standby?.enabled) ? "0.0.0.0" : "127.0.0.1";
   let listenerTransition: Promise<void> = Promise.resolve();
@@ -208,46 +216,24 @@ async function listenDevicePeer(
   let consecutivePrimaryProbeFailures = 0;
   let awakeOfflineSince: number | undefined;
   let probeInFlight: Promise<void> | undefined;
-  let observedClusterNodes = new Map<string, { status: ClusterNodeStatus; url: string; observedAt: number }>();
+  const observedClusterNodes = new Map<string, ObservedClusterNode>();
   let failoverOffer: ClusterFailoverOffer | undefined;
   let standbySyncStatus: ClusterSyncStatus | undefined = standbyHost?.getSyncStatus();
 
   const isStandbyEnabled = (): boolean => Boolean(standbyHost && currentConfig.standby?.enabled);
+  let lastRegistrationPin: string | undefined;
+  const standbyTls = createStandbyTlsRegistration(standbyHost,
+    () => !closed && isStandbyEnabled() ? peerScopeHubId(currentConfig) : undefined,
+    refreshStandbyRegistration, options.onLog);
 
-  const localAuthToken = options.authToken?.trim() || localPeerProxyToken(initialConfig);
   const isAuthorizedLocalBearer = (request: http.IncomingMessage): boolean => {
     const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? "")?.[1];
-    return equalToken(bearer, localAuthToken);
+    return owner.acceptsToken(bearer);
   };
   const isAuthorizedLocal = (request: http.IncomingMessage, parsed: URL): boolean => {
     const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? "")?.[1];
-    return equalToken(bearer ?? parsed.searchParams.get("token") ?? undefined, localAuthToken);
+    return owner.acceptsToken(bearer ?? parsed.searchParams.get("token") ?? undefined);
   };
-  const isLocalControl = (request: http.IncomingMessage): boolean =>
-    !request.headers.forwarded && !request.headers["x-forwarded-for"] && !request.headers["x-real-ip"] &&
-    !request.headers["x-forwarded-host"] && !request.headers["x-forwarded-proto"] &&
-    isLoopbackSocket(request.socket.remoteAddress);
-
-  const allowedLocalRequest = (request: http.IncomingMessage): boolean => {
-    if (!isLoopbackSocket(request.socket.remoteAddress)) return false;
-    const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-    if (!hosts.includes(request.headers.host ?? "") || !request.url?.startsWith("/") ||
-        request.url.startsWith("//") || request.url.includes("\\")) return false;
-    const origin = request.headers.origin;
-    if (origin && !hosts.some((host) => origin === `http://${host}`)) return false;
-    return request.headers["sec-fetch-site"] !== "cross-site";
-  };
-
-  const upstreamTarget = (request: http.IncomingMessage): URL | null => {
-    if (!allowedLocalRequest(request)) return null;
-    try {
-      const target = new URL(request.url!, activeHub);
-      return target.origin === activeHub.origin ? target : null;
-    } catch {
-      return null;
-    }
-  };
-
   const myAuthorityTuple = (epochOverride?: number): AuthorityTuple => {
     const cluster = currentConfig.cluster;
     return {
@@ -263,7 +249,7 @@ async function listenDevicePeer(
     const role = isStandbyEnabled() ? "standby" : "peer";
     return {
       version: 1,
-      hubId: cluster?.hubId ?? activeHub.origin,
+      hubId: cluster?.hubId ?? currentConfig.hubId ?? activeHub.origin,
       nodeId: currentConfig.deviceId,
       name: currentConfig.name,
       role,
@@ -282,112 +268,41 @@ async function listenDevicePeer(
   };
 
   const persistConfigUpdate = (mutator: (prev: DevicePeerConfig) => DevicePeerConfig): void => {
-    currentConfig = mutator(currentConfig);
+    const next = mutator(currentConfig);
+    if (isDeepStrictEqual(next, currentConfig)) return;
+    owner.updateConfig(next);
+    currentConfig = next;
     try {
-      updatePeerConfig((disk) => mutator(disk), resolvedConfigPath);
-    } catch {
-      // During staged startup before activation, connection.json may not exist yet.
+      updatePeerConfig(mutator, resolvedConfigPath, initialConfig);
+    } catch (error) {
+      options.onLog?.(`保存设备配置失败：${error instanceof Error ? error.message : String(error)}`);
     }
     options.onClusterUpdate?.(currentConfig);
   };
 
-  const probeClusterNode = async (
-    urls: readonly string[],
-    secret: string,
-    signal?: AbortSignal,
-  ): Promise<{ url: string; status: ClusterNodeStatus }> => {
-    const result = await probeUrlsHappyEyeballs(urls, async (origin, attemptSignal) => {
-      const pathWithQuery = "/_kulo/cluster/status";
-      const { header } = createClusterAuthHeader({
-        secret,
-        nodeId: currentConfig.deviceId,
-        method: "GET",
-        pathWithQuery,
-      });
-      const response = await fetch(`${origin}${pathWithQuery}`, {
-        method: "GET",
-        redirect: "error",
-        headers: { [CLUSTER_AUTH_HEADER]: header },
-        signal: attemptSignal,
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data = await response.json() as ClusterNodeStatus;
-      if (!data || data.version !== 1 || typeof data.nodeId !== "string" || typeof data.epoch !== "number") {
-        throw new Error("Invalid cluster status payload");
-      }
-      if (currentConfig.cluster?.hubId && data.hubId !== currentConfig.cluster.hubId) {
-        throw new Error("Cluster hubId mismatch");
-      }
-      return data;
-    }, { timeoutMs: CLUSTER_PROBE_TIMEOUT_MS, staggerMs: 150, signal });
-    return { url: result.url, status: result.value };
-  };
-
-  const currentPrimaryUrls = (): string[] => {
-    const cluster = currentConfig.cluster;
-    const primary = cluster?.hubs.find((entry) => entry.nodeId === cluster.primaryNodeId);
-    const urls = [...(primary?.urls ?? [])];
-    if (!urls.includes(activeHub.origin)) urls.unshift(activeHub.origin);
-    return urls;
-  };
-
-  const isPrimaryCurrentlyReachable = async (): Promise<boolean> => {
-    const urls = currentPrimaryUrls();
-    try {
-      await probeUrlsHappyEyeballs(urls, async (origin, signal) => {
-        const pathWithQuery = "/_kulo/cluster/status";
-        const { header } = createClusterAuthHeader({
-          secret: currentConfig.clientToken,
-          nodeId: currentConfig.deviceId,
-          method: "GET",
-          pathWithQuery,
-        });
-        const response = await fetch(`${origin}${pathWithQuery}`, {
-          method: "GET",
-          redirect: "error",
-          headers: { [CLUSTER_AUTH_HEADER]: header },
-          signal,
-        });
-        if (response.ok) {
-          const data = await response.json() as ClusterNodeStatus;
-          if (
-            data &&
-            data.version === 1 &&
-            typeof data.nodeId === "string" &&
-            typeof data.epoch === "number" &&
-            (!currentConfig.cluster?.hubId || data.hubId === currentConfig.cluster.hubId) &&
-            data.active &&
-            (!currentConfig.cluster || data.nodeId === currentConfig.cluster.primaryNodeId)
-          ) {
-            return true;
-          }
-        }
-        // Only fall back to legacy /api/devices if the host responded at HTTP level without /_kulo/cluster/status.
-        if (response.status === 404 || response.status === 405 || response.status === 501) {
-          const legacy = await fetch(`${origin}/api/devices`, {
-            redirect: "error",
-            headers: { authorization: `Bearer ${currentConfig.clientToken}` },
-            signal,
-          });
-          if (legacy.ok) return true;
-        }
-        throw new Error(`HTTP ${response.status}`);
-      }, { timeoutMs: CLUSTER_PROBE_TIMEOUT_MS, staggerMs: 150 });
-      return true;
-    } catch {
-      return false;
+  const applyPeerUpdate = (update: () => void): void => {
+    if (closed) return;
+    try { update(); }
+    catch (error) {
+      recordReadinessError(error);
+      // Another legacy peer learned the same v2 identity first. Retire only this contender.
+      if (error instanceof DevicePeerInUseError) void closePeer().catch(recordReadinessError);
     }
   };
 
   const buildStandbyConfigForBridge = () => {
-    if (!standbyHost || !currentConfig.standby?.enabled || !currentConfig.cluster) return;
+    if (!standbyHost || !currentConfig.standby?.enabled) return;
+    void standbyTls.prepare();
+    if (!currentConfig.cluster) return;
     const cluster = currentConfig.cluster;
+    if (activeTarget.nodeId && cluster.primaryNodeId !== activeTarget.nodeId) return;
     const primaryHub = cluster.hubs.find((entry) => entry.nodeId === cluster.primaryNodeId);
     standbyHost.configureStandby({
       hubId: cluster.hubId,
       nodeId: currentConfig.deviceId,
       primaryUrl: activeHub.origin,
       primaryNodeId: cluster.primaryNodeId,
+      primarySpkiSHA256: activeTarget.spkiSHA256,
       ...(primaryHub?.identityPublicKey ? { primaryIdentityPublicKey: primaryHub.identityPublicKey } : {}),
       epoch: cluster.epoch,
       syncToken: currentConfig.standby.syncToken,
@@ -402,13 +317,19 @@ async function listenDevicePeer(
   };
 
   let agent: KuloEnvAgent;
+  const canUpgrade = () => !closed && !promoting && agent.registered && !agent.hasActiveExecution && !browserSockets.hasInteractiveConnections;
+  function refreshStandbyRegistration(): void {
+    const pin = standbyTls.getMobileSpkiSHA256();
+    if (pin && pin !== lastRegistrationPin && canUpgrade()) {
+      agent.reconnectTransport(peerWsUrl(activeHub.origin, "/ws/env"), activeTarget.spkiSHA256);
+    }
+  }
 
   const scheduleRebindListener = (desiredHost: "127.0.0.1" | "0.0.0.0") => {
     if (desiredHost === listenHost || closed || !port) return;
     listenerTransition = listenerTransition.then(async () => {
       if (closed || desiredHost === listenHost || !port) return;
-      for (const ws of webSockets) ws.terminate();
-      webSockets.clear();
+      browserSockets.disconnect();
       for (const socket of sockets) socket.destroy();
       sockets.clear();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -429,7 +350,6 @@ async function listenDevicePeer(
   };
 
   const revokeLocalStandby = async (reason: string): Promise<void> => {
-    mediaSessions.invalidateAll();
     standbySyncStatus = undefined;
     if (currentConfig.standby) {
       persistConfigUpdate((prev) => {
@@ -442,51 +362,101 @@ async function listenDevicePeer(
     scheduleRebindListener("127.0.0.1");
   };
 
-  const switchHub = (nextHubUrl: string): void => {
+  const installRoute = (next: PeerRouteTarget, changePrimary = false): void => {
+    const previousScope = hubScope();
+    const changed = next.origin !== activeHub.origin || next.spkiSHA256 !== activeTarget.spkiSHA256;
+    if (changePrimary || currentConfig.hubUrl !== next.origin || currentConfig.hubSpkiSHA256 !== next.spkiSHA256) {
+      const node = currentConfig.cluster?.hubs.find((entry) => entry.nodeId === next.nodeId);
+      persistConfigUpdate((prev) => ({
+        ...prev, hubUrl: next.origin, hubSpkiSHA256: next.spkiSHA256,
+        ...(changePrimary ? { hubEndpoints: node?.endpoints } : {}),
+      }));
+    }
+    if (!isDeepStrictEqual(activeTarget, next)) activeTarget = next;
+    activeHub = new URL(next.origin);
+    if (!changePrimary) mediaSessions.bindHubScope(previousScope, hubScope());
+    if (changed || changePrimary) {
+      if (changePrimary) httpsAgent.destroy();
+      else drainPeerAgent(httpsAgent);
+      httpsAgent = makeHttpsAgent();
+      buildStandbyConfigForBridge();
+      if (!changePrimary) relay?.refreshControlTarget();
+    }
+  };
+
+  const switchRouteOrigin = (nextOrigin: string, nextSpkiSHA256?: string): void => {
     if (closed) return;
-    const normalized = normalizePeerHubUrl(nextHubUrl);
-    const changed = normalized !== activeHub.origin;
-    activeHub = new URL(normalized);
-    persistConfigUpdate((prev) => ({ ...prev, hubUrl: normalized }));
+    const next = endpoints.primaryTargetForOrigin(normalizePeerHubUrl(nextOrigin), nextSpkiSHA256);
+    if (!next) return;
+    const transportChanged = next.origin !== activeHub.origin || (activeHub.protocol === "https:" && next.spkiSHA256 !== activeTarget.spkiSHA256);
+    installRoute(next);
+    if (transportChanged) {
+      dialGeneration = endpoints.cooldown.networkGeneration;
+      agent.reconnectTransport(peerWsUrl(next.origin, "/ws/env"), next.spkiSHA256);
+    }
+  };
+
+  const switchPrimaryNode = (nextHubUrl: string, nodeId?: string): void => {
+    if (closed) return;
+    const origin = normalizePeerHubUrl(nextHubUrl);
+    const resolvedNodeId = nodeId ?? endpoints.targetForOrigin(origin).nodeId;
+    if (resolvedNodeId === activeTarget.nodeId && endpoints.primaryTargetForOrigin(origin)) return switchRouteOrigin(origin);
+    const next = endpoints.eligibleTarget(origin, resolvedNodeId, resolvedNodeId ? undefined : activeTarget.spkiSHA256);
+    if (!next) return;
+    if (origin === activeHub.origin && next.nodeId === activeTarget.nodeId && next.spkiSHA256 === activeTarget.spkiSHA256) return;
+    installRoute(next, true);
+    mediaSessions.invalidateAll();
+    for (const req of activeUpstreams) req.destroy(new Error("Cluster primary changed"));
+    httpAgent.destroy();
+    httpAgent = new http.Agent({ keepAlive: true });
+    browserSockets.disconnect("Cluster primary changed");
+    const previousRelay = relay;
+    relay = undefined;
+    void previousRelay?.close().catch(logRelayError);
     consecutivePrimaryProbeFailures = 0;
     awakeOfflineSince = undefined;
     failoverOffer = undefined;
     readinessError = undefined;
     retryAttempt = 0;
-    const nextEnvUrl = new URL("/ws/env", activeHub);
-    nextEnvUrl.protocol = activeHub.protocol === "https:" ? "wss:" : "ws:";
-    agent.switchHub(nextEnvUrl.toString());
-    if (changed) {
-      mediaSessions.invalidateAll();
-      // Abort in-flight HTTP proxy requests to the previous primary and flush keep-alive pools
-      // so pending calls (such as /api/media/session) immediately fail over to the new primary.
-      for (const req of [...activeUpstreams]) {
-        req.destroy(new Error("Cluster primary changed"));
-      }
-      httpAgent.destroy();
-      httpsAgent.destroy();
-      httpAgent = new http.Agent({ keepAlive: true });
-      httpsAgent = new https.Agent({ keepAlive: true });
-      // Force active local browser WS proxies to reconnect immediately and fetch fresh hub.snapshot + media cookie.
-      for (const ws of [...webSockets]) {
-        try { ws.close(1001, "Cluster primary changed"); } catch { ws.terminate(); }
-      }
-    }
-    buildStandbyConfigForBridge();
+    dialGeneration = endpoints.cooldown.networkGeneration;
+    agent.switchHub(peerWsUrl(origin, "/ws/env"), next.spkiSHA256 ?? null, true);
     void probeSharedUi();
+  };
+
+  const refreshRegisteredRoute = (): void => {
+    // Apply the registration and its topology together before changing the socket again.
+    const previous = activeTarget;
+    queueMicrotask(() => {
+      if (closed || previous !== activeTarget) return;
+      const target = endpoints.primaryTargetForOrigin(activeHub.origin);
+      const origin = target?.origin ?? endpoints.currentPrimaryUrls()[0];
+      if (origin) applyPeerUpdate(() => switchRouteOrigin(origin, target?.spkiSHA256));
+    });
   };
 
   const applyClusterTopology = (topology: ClusterTopology): void => {
     const existing = currentConfig.cluster;
-    if (existing && existing.hubId === topology.hubId && topology.epoch < existing.epoch) {
-      return;
-    }
+    const expectedHubId = peerScopeHubId(currentConfig);
+    if ((expectedHubId && expectedHubId !== topology.hubId) ||
+        (existing && existing.hubId === topology.hubId && topology.epoch < existing.epoch)) return;
     const selfInHubs = topology.hubs.find((entry) => entry.nodeId === currentConfig.deviceId);
     const wasStandby = Boolean(currentConfig.standby?.enabled);
+    const primary = topology.hubs.find((entry) => entry.nodeId === topology.primaryNodeId);
+    const changedPrimary = activeTarget.nodeId !== undefined && activeTarget.nodeId !== topology.primaryNodeId;
+    const previousScope = hubScope();
     persistConfigUpdate((prev) => ({
-      ...prev,
-      cluster: topology,
+      ...prev, cluster: topology, hubId: topology.hubId,
+      ...(primary?.endpoints && !changedPrimary ? { hubEndpoints: primary.endpoints } : {}),
+      ...(primary?.spkiSHA256 && !changedPrimary ? { hubSpkiSHA256: primary.spkiSHA256 } : {}),
     }));
+    if (changedPrimary) {
+      const origin = clusterHubUrls(primary).find(url => endpoints.eligibleTarget(url, topology.primaryNodeId, primary?.spkiSHA256));
+      if (origin) switchPrimaryNode(origin, topology.primaryNodeId);
+    } else {
+      activeTarget = { ...activeTarget, nodeId: topology.primaryNodeId };
+      mediaSessions.bindHubScope(previousScope, hubScope());
+      refreshRegisteredRoute();
+    }
     if (wasStandby && (!selfInHubs || selfInHubs.role !== "standby")) {
       void revokeLocalStandby("removed_from_cluster_standbys");
       return;
@@ -500,11 +470,20 @@ async function listenDevicePeer(
     if (currentConfig.cluster && directive.epoch <= currentConfig.cluster.epoch) return;
     const urls = directive.newPrimaryUrls.filter(Boolean);
     if (!urls.length) return;
-    void probeClusterNode(urls, currentConfig.clientToken)
-      .then(({ url }) => switchHub(url))
+    const nodeId = directive.newPrimaryNodeId;
+    void endpoints.probeClusterNode(urls, currentConfig.clientToken, undefined, { nodeId })
+      .then(({ url }) => switchPrimaryNode(url, nodeId))
       .catch(() => {
-        switchHub(urls[0]!);
+        switchPrimaryNode(urls[0]!, nodeId);
       });
+  };
+
+  // Choose the transport with read-only requests before sending a state-changing promotion once.
+  const standbyRoute = async (hub: ClusterHubEndpoint): Promise<PeerRouteTarget> => {
+    const urls = clusterHubUrls(hub).filter(url => endpoints.eligibleTarget(url, hub.nodeId));
+    const url = urls.length === 1 ? urls[0]! :
+      (await endpoints.probeClusterNode(urls, currentConfig.clientToken, undefined, hub)).url;
+    return endpoints.eligibleTarget(url, hub.nodeId)!;
   };
 
   const acquirePromotionConsensus = async (targetEpoch: number): Promise<void> => {
@@ -512,7 +491,7 @@ async function listenDevicePeer(
     if (!cluster || !currentConfig.standby?.syncToken) return;
     const candidateTuple = myAuthorityTuple(targetEpoch);
     const otherStandbys = cluster.hubs.filter(
-      (entry) => entry.nodeId !== currentConfig.deviceId && entry.nodeId !== cluster.primaryNodeId && entry.urls.length > 0,
+      (entry) => entry.nodeId !== currentConfig.deviceId && entry.nodeId !== cluster.primaryNodeId && clusterHubUrls(entry).length > 0,
     );
     await Promise.all(otherStandbys.map(async (peerHub) => {
       try {
@@ -523,30 +502,28 @@ async function listenDevicePeer(
           isPreferredPrimary: candidateTuple.isPreferredPrimary,
           leaseMs: 10_000,
         });
-        await probeUrlsHappyEyeballs(peerHub.urls, async (origin, signal) => {
-          const pathWithQuery = "/_kulo/cluster/prepare-promote";
-          const { header } = createClusterAuthHeader({
-            secret: currentConfig.standby!.syncToken,
-            nodeId: currentConfig.deviceId,
-            method: "POST",
-            pathWithQuery,
-            body,
-          });
-          const res = await fetch(`${origin}${pathWithQuery}`, {
-            method: "POST",
-            redirect: "error",
-            headers: { "content-type": "application/json", [CLUSTER_AUTH_HEADER]: header },
-            body,
-            signal,
-          });
-          if (res.status === 409) {
-            const payload = await res.json().catch(() => ({})) as { error?: string; activeUrl?: string };
-            if (payload.activeUrl) switchHub(payload.activeUrl);
-            throw Object.assign(new Error(payload.error ?? "另一台备用主机正在切换为主机。"), { status: 409, code: "promote_conflict" });
-          }
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return true;
-        }, { timeoutMs: CLUSTER_PROBE_TIMEOUT_MS, staggerMs: 150 });
+        const { origin, spkiSHA256 } = await standbyRoute(peerHub);
+        const pathWithQuery = "/_kulo/cluster/prepare-promote";
+        const { header } = createClusterAuthHeader({
+          secret: currentConfig.standby!.syncToken,
+          nodeId: currentConfig.deviceId,
+          method: "POST",
+          pathWithQuery,
+          body,
+        });
+        const res = await fetchPeerHub(`${origin}${pathWithQuery}`, {
+          method: "POST",
+          redirect: "error",
+          headers: { "content-type": "application/json", [CLUSTER_AUTH_HEADER]: header },
+          body,
+          signal: AbortSignal.timeout(CLUSTER_PROBE_TIMEOUT_MS),
+        }, spkiSHA256, peerHub.nodeId);
+        if (res.status === 409) {
+          const payload = await res.json().catch(() => ({})) as { error?: string; activeUrl?: string };
+          if (payload.activeUrl) switchPrimaryNode(payload.activeUrl);
+          throw Object.assign(new Error(payload.error ?? "另一台备用主机正在切换为主机。"), { status: 409, code: "promote_conflict" });
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
       } catch (error) {
         if (error && typeof error === "object" && "code" in error && error.code === "promote_conflict") throw error;
         // Unreachable sibling standbys do not block explicit user-confirmed failover.
@@ -569,7 +546,7 @@ async function listenDevicePeer(
     if (promoting) {
       throw Object.assign(new Error("正在切换为主机，请稍候。"), { status: 409, code: "role_switch_busy" });
     }
-    if (input.requirePrimaryOffline && await isPrimaryCurrentlyReachable()) {
+    if (input.requirePrimaryOffline && await endpoints.isPrimaryCurrentlyReachable()) {
       throw Object.assign(new Error("当前主设备仍在线，无需切换。请检查发起设备的网络连接。"), { status: 409, code: "primary_still_reachable" });
     }
     const baseEpoch = currentConfig.cluster?.epoch ?? 1;
@@ -596,44 +573,43 @@ async function listenDevicePeer(
   const executeRemotePromotion = async (targetNodeId: string): Promise<{ epoch: number; url: string }> => {
     const cluster = currentConfig.cluster;
     const target = cluster?.hubs.find((entry) => entry.nodeId === targetNodeId && entry.role === "standby");
-    if (!cluster || !target || !target.urls.length) {
+    const urls = clusterHubUrls(target);
+    if (!cluster || !target || !urls.length) {
       throw Object.assign(new Error("找不到指定的备用主机。"), { status: 404, code: "standby_not_found" });
     }
     const body = JSON.stringify({ hubId: cluster.hubId, requestedBy: currentConfig.deviceId });
-    const { url, value } = await probeUrlsHappyEyeballs(target.urls, async (origin, signal) => {
-      const pathWithQuery = "/_kulo/cluster/promote";
-      const { header } = createClusterAuthHeader({
-        secret: currentConfig.clientToken,
-        nodeId: currentConfig.deviceId,
-        method: "POST",
-        pathWithQuery,
-        body,
+    const { origin: url, spkiSHA256 } = await standbyRoute(target);
+    const pathWithQuery = "/_kulo/cluster/promote";
+    const { header } = createClusterAuthHeader({
+      secret: currentConfig.clientToken,
+      nodeId: currentConfig.deviceId,
+      method: "POST",
+      pathWithQuery,
+      body,
+    });
+    const res = await fetchPeerHub(`${url}${pathWithQuery}`, {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json", [CLUSTER_AUTH_HEADER]: header },
+      body,
+      signal: AbortSignal.timeout(20_000),
+    }, spkiSHA256, target.nodeId);
+    const payload = await res.json().catch(() => ({})) as { error?: string; code?: string; epoch?: number; status?: string };
+    if (!res.ok) {
+      throw Object.assign(new Error(payload.error ?? `备用主机拒绝切换（HTTP ${res.status}）。`), {
+        status: res.status,
+        code: payload.code ?? "remote_promote_failed",
       });
-      const res = await fetch(`${origin}${pathWithQuery}`, {
-        method: "POST",
-        redirect: "error",
-        headers: { "content-type": "application/json", [CLUSTER_AUTH_HEADER]: header },
-        body,
-        signal,
-      });
-      const payload = await res.json().catch(() => ({})) as { error?: string; code?: string; epoch?: number; status?: string };
-      if (!res.ok) {
-        throw Object.assign(new Error(payload.error ?? `备用主机拒绝切换（HTTP ${res.status}）。`), {
-          status: res.status,
-          code: payload.code ?? "remote_promote_failed",
-        });
-      }
-      return payload;
-    }, { timeoutMs: 20_000, staggerMs: 150 });
+    }
 
     // Wait briefly for the promoted Standby to finish restarting as Active Hub, then hot-switch.
     const deadline = Date.now() + 25_000;
-    const expectedEpoch = typeof value.epoch === "number" ? value.epoch : cluster.epoch + 1;
+    const expectedEpoch = typeof payload.epoch === "number" ? payload.epoch : cluster.epoch + 1;
     while (Date.now() < deadline && !closed) {
       try {
-        const probed = await probeClusterNode(target.urls, currentConfig.clientToken);
+        const probed = await endpoints.probeClusterNode(urls, currentConfig.clientToken, undefined, { ...target, promoted: true });
         if (probed.status.active && probed.status.epoch >= expectedEpoch) {
-          switchHub(probed.url);
+          switchPrimaryNode(probed.url, target.nodeId);
           return { epoch: probed.status.epoch, url: probed.url };
         }
       } catch {
@@ -641,7 +617,7 @@ async function listenDevicePeer(
       }
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
-    switchHub(url);
+    switchPrimaryNode(url, target.nodeId);
     return { epoch: expectedEpoch, url };
   };
 
@@ -667,20 +643,16 @@ async function listenDevicePeer(
       reason,
       local,
       canSwitchRole,
-      primaryUrls: currentPrimaryUrls(),
+      primaryUrls: endpoints.currentPrimaryUrls(),
       failoverOffer,
     });
 
   const runClusterMonitorSweep = async (): Promise<void> => {
     if (closed || promoting) return;
     const now = Date.now();
-    // Wall-clock jump detection: if system slept between ticks, grant 8s recovery grace to prevent false alarms.
+    // A missed tick after sleep starts a fresh network generation, just like an explicit wake.
     if (now - lastTickAt > probeIntervalMs + 5_000) {
-      resumeGraceUntil = Math.max(resumeGraceUntil, now + resumeGraceMs);
-      consecutivePrimaryProbeFailures = 0;
-      awakeOfflineSince = undefined;
-      failoverOffer = undefined;
-      lastTickAt = now;
+      probeConnection();
       return;
     }
     lastTickAt = now;
@@ -695,13 +667,19 @@ async function listenDevicePeer(
 
     const cluster = currentConfig.cluster;
     if (!cluster || cluster.hubs.length === 0) return;
+    const previous = activeTarget;
+    const generation = endpoints.cooldown.networkGeneration;
+    const superseded = () => closed || promoting || generation !== endpoints.cooldown.networkGeneration ||
+      cluster !== currentConfig.cluster || previous !== activeTarget || (agent.registered && !readinessError);
 
-    // 1. Try all URLs of the current primary concurrently (Happy Eyeballs: LAN + Tailscale).
-    const primaryUrls = currentPrimaryUrls();
+    // Recover the current primary before considering another node's authority.
+    const primaryUrls = endpoints.currentPrimaryUrls();
     try {
-      const { url, status } = await probeClusterNode(primaryUrls, currentConfig.clientToken);
+      const { url, status } = await endpoints.probeClusterNode(primaryUrls, currentConfig.clientToken, undefined, { nodeId: activeTarget.nodeId ?? cluster.primaryNodeId });
+      if (superseded()) return;
       if (status.active) {
-        if (url !== activeHub.origin) switchHub(url);
+        if (activeTarget.nodeId !== status.nodeId) switchPrimaryNode(url, status.nodeId);
+        else if (url !== activeHub.origin && (!agent.registered || canUpgrade())) switchRouteOrigin(url);
         consecutivePrimaryProbeFailures = 0;
         awakeOfflineSince = undefined;
         failoverOffer = undefined;
@@ -711,39 +689,13 @@ async function listenDevicePeer(
       // Primary unreachable on all known URLs.
     }
 
-    // 2. Probe all other cluster hubs concurrently: auto-follow any higher-authority Active Hub!
-    const currentAuthority: AuthorityTuple = {
-      epoch: cluster.epoch,
-      isPreferredPrimary: cluster.primaryNodeId === cluster.preferredPrimaryNodeId,
-      nodeId: cluster.primaryNodeId,
-    };
-    const otherHubs = cluster.hubs.filter((entry) => entry.nodeId !== cluster.primaryNodeId && entry.nodeId !== currentConfig.deviceId);
-    let winningActive: { url: string; status: ClusterNodeStatus; authority: AuthorityTuple } | undefined;
+    if (superseded()) return;
+    const selection = endpoints.createActiveHubSelection(cluster);
+    await Promise.all(selection.otherHubs.map((candidate) => endpoints.probeOtherClusterHub(candidate, observedClusterNodes, selection)));
+    if (superseded()) return;
 
-    await Promise.all(otherHubs.map(async (candidate) => {
-      if (!candidate.urls.length) return;
-      try {
-        const probed = await probeClusterNode(candidate.urls, currentConfig.clientToken);
-        observedClusterNodes.set(candidate.nodeId, { status: probed.status, url: probed.url, observedAt: Date.now() });
-        if (probed.status.active) {
-          const authority: AuthorityTuple = {
-            epoch: probed.status.epoch,
-            isPreferredPrimary: probed.status.isPreferredPrimary,
-            nodeId: probed.status.nodeId,
-          };
-          if (isAuthorityHigher(authority, currentAuthority)) {
-            if (!winningActive || isAuthorityHigher(authority, winningActive.authority)) {
-              winningActive = { url: probed.url, status: probed.status, authority };
-            }
-          }
-        }
-      } catch {
-        // Candidate unreachable.
-      }
-    }));
-
-    if (winningActive) {
-      switchHub(winningActive.url);
+    if (selection.winningActive) {
+      switchPrimaryNode(selection.winningActive.url, selection.winningActive.status.nodeId);
       return;
     }
 
@@ -769,21 +721,7 @@ async function listenDevicePeer(
         canPromote: standbyHost.canPromote() && !promoting && roleTransitions.canLeave,
       });
     }
-    for (const hubEntry of otherHubs) {
-      const observed = observedClusterNodes.get(hubEntry.nodeId);
-      const fresh = Boolean(observed && Date.now() - observed.observedAt < 20_000);
-      candidates.push({
-        nodeId: hubEntry.nodeId,
-        name: hubEntry.name,
-        urls: hubEntry.urls,
-        syncedAt: observed?.status.syncedAt ?? hubEntry.lastSyncedAt,
-        syncedGeneration: observed?.status.syncedGeneration ?? hubEntry.syncedGeneration,
-        syncState: observed?.status.syncState ?? hubEntry.syncState,
-        reachable: fresh,
-        isSelf: false,
-        canPromote: Boolean(fresh && observed?.status.canPromote),
-      });
-    }
+    appendRemoteFailoverCandidates(candidates, selection.otherHubs, observedClusterNodes);
 
     const promotable = candidates.filter((entry) => entry.reachable && entry.canPromote);
     if (promotable.length > 0) {
@@ -801,7 +739,7 @@ async function listenDevicePeer(
 
   const handleRemoteClusterRequest = async (request: http.IncomingMessage, response: http.ServerResponse): Promise<void> => {
     const rawUrl = request.url ?? "";
-    if (!rawUrl.startsWith("/_kulo/cluster/") || rawUrl.includes("\\") || rawUrl.includes("?")) {
+    if ((!rawUrl.startsWith("/_kulo/cluster/") && rawUrl !== CLUSTER_NODE_STATUS_PATH) || rawUrl.includes("\\") || rawUrl.includes("?")) {
       response.writeHead(403, { connection: "close" }).end("Forbidden");
       return;
     }
@@ -809,9 +747,7 @@ async function listenDevicePeer(
     if (
       request.headers.origin ||
       request.headers.cookie ||
-      request.headers.forwarded ||
-      request.headers["x-forwarded-for"] ||
-      request.headers["x-real-ip"] ||
+      hasProxyHeaders(request) ||
       request.headers["sec-fetch-site"] === "cross-site"
     ) {
       response.writeHead(403, { connection: "close" }).end("Forbidden");
@@ -830,7 +766,7 @@ async function listenDevicePeer(
     const bodyBuf = request.method === "POST" ? await readBoundedBody(request, 64 * 1024) : Buffer.alloc(0);
     const authHeader = typeof request.headers[CLUSTER_AUTH_HEADER] === "string" ? request.headers[CLUSTER_AUTH_HEADER] : undefined;
 
-    if (routeKey === "GET /_kulo/cluster/status") {
+    if (routeKey === "GET /_kulo/cluster/status" || routeKey === `GET ${CLUSTER_NODE_STATUS_PATH}`) {
       const auth = nonceGuard.verifyAndConsume({
         headerValue: authHeader,
         method: "GET",
@@ -974,10 +910,14 @@ async function listenDevicePeer(
         return;
       }
       try {
-        const primaryHub = currentConfig.cluster.hubs.find((entry) => entry.nodeId === currentConfig.cluster!.primaryNodeId);
+        const primaryNodeId = currentConfig.cluster.primaryNodeId;
+        const primaryHub = currentConfig.cluster.hubs.find((entry) => entry.nodeId === primaryNodeId);
+        const route = endpoints.handoverTarget(primaryNodeId, payload.primaryUrl);
+        if (!route) throw new Error("没有可安全连接的主脑交接地址。");
         await standbyHost.syncForHandover({
-          primaryUrl: payload.primaryUrl ? normalizePeerHubUrl(payload.primaryUrl) : activeHub.origin,
-          primaryNodeId: currentConfig.cluster.primaryNodeId,
+          primaryUrl: route.origin,
+          primaryNodeId,
+          primarySpkiSHA256: route.spkiSHA256,
           ...(primaryHub?.identityPublicKey ? { primaryIdentityPublicKey: primaryHub.identityPublicKey } : {}),
           epoch: currentConfig.cluster.epoch,
           targetGeneration: payload.finalGeneration,
@@ -1003,10 +943,11 @@ async function listenDevicePeer(
   };
 
   const isSameHub = async (input: DeviceChatInvitation): Promise<boolean> => {
+    if (input.spkiSHA256 !== undefined && input.spkiSHA256 !== activeTarget.spkiSHA256) return false;
     const sameOrigin = input.hubUrl === activeHub.origin;
     if (!sameOrigin && (!input.hubId || !agent.registered)) return false;
     let identity: Awaited<ReturnType<typeof authenticatedPeerHub>>;
-    try { identity = await authenticatedPeerHub(currentConfig, sameOrigin ? 8_000 : 2_000); }
+    try { identity = await authenticatedPeerHub({ ...currentConfig, hubUrl: activeHub.origin }, sameOrigin ? 8_000 : 2_000, activeTarget.spkiSHA256); }
     catch (error) {
       if (!sameOrigin || (error && typeof error === "object" && "code" in error && error.code === "device_invitation_invalid")) return false;
       throw error;
@@ -1029,7 +970,7 @@ async function listenDevicePeer(
     }
 
     // Loopback cluster status / RPC also allowed when local loopback probes cluster endpoints directly (e.g. same-host tests).
-    if (request.url?.startsWith("/_kulo/cluster/") && request.headers[CLUSTER_AUTH_HEADER]) {
+    if ((request.url?.startsWith("/_kulo/cluster/") || request.url === CLUSTER_NODE_STATUS_PATH) && request.headers[CLUSTER_AUTH_HEADER]) {
       void handleRemoteClusterRequest(request, response).catch(() => {
         if (!response.headersSent) response.writeHead(500, { connection: "close" }).end();
         else response.destroy();
@@ -1037,9 +978,12 @@ async function listenDevicePeer(
       return;
     }
 
-    const target = upstreamTarget(request);
+    const target = localPeerRequestTarget(request, port, activeHub);
     if (!target) {
-      response.writeHead(403).end("Forbidden");
+      const permissions = request.url?.split("?", 1)[0] === "/api/devices"
+        ? { canManageHub: false, canManageStandby: false, canManagePublicAccess: false, canSwitchRole: false } : {};
+      response.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" })
+        .end(JSON.stringify({ error: "Forbidden", ...permissions }));
       return;
     }
     if (!target.pathname.startsWith("/api/") && !target.pathname.startsWith("/_kulo/") && !target.pathname.startsWith("/ws/") && !target.pathname.startsWith("/connect/")) {
@@ -1064,8 +1008,8 @@ async function listenDevicePeer(
     }
     if (request.method === "GET" && target.pathname === "/_kulo/instance") {
       const status = { role: "joined" as const, hubUrl: activeHub.origin, ready: initiallyReady && agent.registered && !readinessError, error: readinessError };
-      const verified = !closed && (owner.proveLocalIdentity(request, response, localAuthToken, status) ||
-        options.runtimeOwner?.proveLocalIdentity(request, response, localAuthToken, status));
+      const verified = !closed && (owner.proveLocalIdentity(request, response, status) ||
+        options.runtimeOwner?.proveLocalIdentity(request, response, owner.authToken, status));
       response.writeHead(verified ? 200 : 403, { "cache-control": "no-store" }).end();
       return;
     }
@@ -1078,7 +1022,7 @@ async function listenDevicePeer(
     const localAuthorized = isMediaSessionPost
       ? isAuthorizedLocalBearer(request) && isLocalControl(request)
       : isAuthorizedLocal(request, target);
-    const mediaRead = !localAuthorized ? mediaSessions.resolveForRead(request, target.pathname, activeHub.origin) : undefined;
+    const mediaRead = !localAuthorized ? mediaSessions.resolveForRead(request, target.pathname, activeHub.origin, hubScope()) : undefined;
     if (target.pathname.startsWith("/api/") && !localAuthorized && !mediaRead) {
       response.writeHead(401, { "content-type": "application/json", "cache-control": "no-store" });
       response.end(JSON.stringify({ error: "Unauthorized" }));
@@ -1099,12 +1043,12 @@ async function listenDevicePeer(
       void (async () => {
         let merged = localStatus;
         try {
-          const upstreamRes = await fetch(new URL("/api/devices/cluster-status", activeHub), {
+          const upstreamRes = await fetchPeerHub(new URL("/api/devices/cluster-status", activeHub), {
             method: "GET",
             redirect: "error",
             headers: { authorization: `Bearer ${currentConfig.clientToken}` },
             signal: AbortSignal.timeout(3_000),
-          });
+          }, activeTarget.spkiSHA256, activeTarget.nodeId);
           if (upstreamRes.ok) {
             const upstream = await upstreamRes.json() as Partial<ClusterLocalStatusView>;
             merged = {
@@ -1221,12 +1165,12 @@ async function listenDevicePeer(
       upstreamUrl.searchParams.delete("token");
       void (async () => {
         try {
-          const upstreamRes = await fetch(upstreamUrl, {
+          const upstreamRes = await fetchPeerHub(upstreamUrl, {
             method: "GET",
             redirect: "error",
             headers: { authorization: `Bearer ${currentConfig.clientToken}` },
             signal: AbortSignal.timeout(5_000),
-          });
+          }, activeTarget.spkiSHA256, activeTarget.nodeId);
           if (upstreamRes.ok) {
             const data = await upstreamRes.json() as DeviceInterconnectionView;
             response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1236,6 +1180,7 @@ async function listenDevicePeer(
               canSwitchRole: canSwitchRole && local,
               canManageHub: Boolean(data.canManageHub) && local,
               canManageStandby: Boolean(data.canManageStandby) && local,
+              canManagePublicAccess: Boolean(data.canManagePublicAccess) && local,
             }));
             return;
           }
@@ -1263,6 +1208,7 @@ async function listenDevicePeer(
       httpAgent,
       httpsAgent,
       activeUpstreams,
+      hubScope: hubScope(),
       proxyConnectTimeoutMs,
       mediaSessions,
       mediaRead,
@@ -1280,7 +1226,7 @@ async function listenDevicePeer(
       socket.destroy();
       return;
     }
-    const target = upstreamTarget(request);
+    const target = localPeerRequestTarget(request, port, activeHub);
     const allowedSocketPath = target && (
       target.pathname === "/ws/client" ||
       target.pathname === "/ws/computer-preview" ||
@@ -1294,46 +1240,10 @@ async function listenDevicePeer(
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       return;
     }
-    target.protocol = activeHub.protocol === "https:" ? "wss:" : "ws:";
-    target.searchParams.delete("token");
-    const upstream = new WebSocket(target, { headers: { authorization: `Bearer ${currentConfig.clientToken}`, origin: activeHub.origin } });
-    webSockets.add(upstream);
-    const timeout = setTimeout(() => {
-      upstream.terminate();
-      socket.destroy();
-    }, 10_000);
-    upstream.once("open", () => {
-      clearTimeout(timeout);
-      wss.handleUpgrade(request, socket, head, (client) => {
-        webSockets.add(client);
-        client.on("message", (data, binary) => {
-          if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary });
-        });
-        upstream.on("message", (data, binary) => {
-          if (client.readyState === WebSocket.OPEN) client.send(data, { binary });
-        });
-        client.on("close", () => {
-          webSockets.delete(client);
-          upstream.close();
-        });
-        upstream.on("close", () => client.close(1001));
-        client.on("error", () => upstream.terminate());
-      });
-    });
-    upstream.on("error", () => {
-      clearTimeout(timeout);
-      socket.destroy();
-    });
-    upstream.once("close", () => {
-      clearTimeout(timeout);
-      webSockets.delete(upstream);
-      if (!socket.destroyed) socket.destroy();
-    });
-    socket.once("close", () => upstream.terminate());
+    browserSockets.forward(request, socket, head, target, currentConfig.clientToken,
+      target.protocol === "https:" && activeTarget.spkiSHA256 ? httpsAgent : undefined);
   });
 
-  const envUrl = new URL("/ws/env", activeHub);
-  envUrl.protocol = activeHub.protocol === "https:" ? "wss:" : "ws:";
   const protectedPaths = Array.from(new Set([
     path.dirname(resolvedConfigPath),
     ...(options.protectedPaths ?? []).map((entry) => path.resolve(entry)),
@@ -1342,7 +1252,27 @@ async function listenDevicePeer(
   // Construct KuloEnvAgent before binding the port so invalid workspace configs never leak a listening socket;
   // `agent.start()` runs only AFTER `server.listen()` resolves so `getListenPort()` always reports the bound port.
   agent = new KuloEnvAgent({
-    hubUrl: envUrl.toString(),
+    hubUrl: peerWsUrl(activeHub.origin, "/ws/env"),
+    spkiSHA256: activeTarget.spkiSHA256,
+    getMobileSpkiSHA256: () => {
+      lastRegistrationPin = standbyTls.getMobileSpkiSHA256() ??
+        (options.getMobileSpkiSHA256 ? options.getMobileSpkiSHA256() : options.mobileSpkiSHA256);
+      return lastRegistrationPin;
+    },
+    selectTransport: async (signal) => {
+      await standbyTls.prepare();
+      signal.throwIfAborted();
+      const target = await endpoints.selectPrimaryRoute(signal);
+      signal.throwIfAborted();
+      installRoute(target);
+      dialGeneration = endpoints.cooldown.networkGeneration;
+      return { wsUrl: peerWsUrl(target.origin, "/ws/env"), spkiSHA256: target.spkiSHA256 };
+    },
+    onTransportFailure: (wsUrl) => {
+      if (dialGeneration === endpoints.cooldown.networkGeneration && wsUrl === peerWsUrl(activeHub.origin, "/ws/env")) {
+        endpoints.cooldown.recordFailure(activeHub.origin);
+      }
+    },
     envId: currentConfig.deviceId,
     name: currentConfig.name,
     rootDir: currentConfig.rootDir,
@@ -1353,8 +1283,41 @@ async function listenDevicePeer(
     getClusterEpoch: () => currentConfig.cluster?.epoch,
     getStandbyPublicKey: () => standbyHost?.getStandbyPublicKey(),
     getIdentityPublicKey: () => standbyHost?.getIdentityPublicKey(),
+    onHubRegistration: (metadata) => applyPeerUpdate(() => {
+      const previousScope = hubScope();
+      const expectedHubId = peerScopeHubId(currentConfig);
+      if (metadata.hubId && expectedHubId && metadata.hubId !== expectedHubId) return;
+      persistConfigUpdate((prev) => ({ ...prev, ...metadata }));
+      if (createProfileOnRegistration) {
+        saveNewRegisteredPeerConfig(currentConfig, resolvedConfigPath);
+        createProfileOnRegistration = false;
+      }
+      mediaSessions.bindHubScope(previousScope, hubScope());
+      refreshRegisteredRoute();
+    }),
+    onRelayConfig: (directive) => {
+      if (closed) return;
+      if (!relay) {
+        if (!directive.enabled) {
+          void publicIngress?.releaseIdleListener().catch(logRelayError);
+          agent.sendRelayStatus({ configRevision: directive.configRevision, state: "stopped", activeConnections: 0 });
+          return;
+        }
+        publicIngress ??= new PublicIngressManager();
+        const server: RelayServer = new RelayServer({
+          publicIngress, getWsRelayTarget,
+          onStatusChange: (report) => { if (!closed && relay === server) agent.sendRelayStatus(report); },
+        });
+        relay = server;
+      }
+      void relay.applyConfig(directive).catch(logRelayError);
+      if (directive.enabled) queueMicrotask(() => {
+        const next = endpoints.relayControlTarget(activeTarget.nodeId);
+        if (next && next.origin !== activeHub.origin) applyPeerUpdate(() => switchRouteOrigin(next.origin, next.spkiSHA256));
+      });
+    },
     onClusterTopology: (topology) => {
-      if (isClusterTopology(topology)) applyClusterTopology(topology);
+      if (isClusterTopology(topology)) applyPeerUpdate(() => applyClusterTopology(topology));
     },
     onStandbyAuth: (standby) => {
       if (!standbyHost) return;
@@ -1415,9 +1378,11 @@ async function listenDevicePeer(
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("无法启动本机 Kulo 访问入口。");
   port = address.port;
+  // A standby rebinds this same loopback port. Its discovery markers belong to the peer lifetime.
+  let unpublishRuntime: (() => void) | undefined;
   try {
-    server.once("close", owner.publish(address));
-    if (options.runtimeOwner) server.once("close", options.runtimeOwner.publish(address));
+    owner.publish(address);
+    unpublishRuntime = options.runtimeOwner?.publish(address);
   } catch (error) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     throw error;
@@ -1434,18 +1399,6 @@ async function listenDevicePeer(
     buildStandbyConfigForBridge();
   }
 
-  const verifySharedUi = async () => {
-    const response = await fetch(`http://127.0.0.1:${port}/api/topics`, {
-      redirect: "error",
-      headers: { authorization: `Bearer ${localAuthToken}` },
-      signal: AbortSignal.timeout(10_000),
-    }).catch(() => { throw new Error("执行端已连接，但无法访问主脑对话，请检查主脑及网络连接。"); });
-    if (!response.ok) throw new Error(`执行端已连接，但主脑拒绝了界面访问（HTTP ${response.status}）。`);
-    const data: unknown = await response.json().catch(() => { throw new Error("主脑对话接口未返回有效数据。"); });
-    if (!data || typeof data !== "object" || !Array.isArray((data as { items?: unknown }).items)) {
-      throw new Error("主脑对话接口未返回有效数据。");
-    }
-  };
   const recordReadinessError = (error: unknown) => {
     const message = error instanceof Error ? error.message : "设备连接失败。";
     if (readinessError !== message) options.onLog?.(message);
@@ -1453,7 +1406,7 @@ async function listenDevicePeer(
   };
   const probeSharedUi = (): Promise<void> => {
     if (readinessProbe) return readinessProbe;
-    const probe = verifySharedUi();
+    const probe = verifyPeerSharedUi(port, owner.authToken);
     readinessProbe = probe;
     void probe.then(() => {
       readinessProbe = undefined;
@@ -1474,6 +1427,14 @@ async function listenDevicePeer(
     return probe;
   };
 
+  const upgrades = startPeerUpgradeChecks(async (signal) => {
+    if (!agent.registered || closed || promoting) return;
+    const previous = activeTarget;
+    const next = await endpoints.probeBetterRoute(signal);
+    if (next && !signal.aborted && activeTarget === previous && canUpgrade()) {
+      applyPeerUpdate(() => switchRouteOrigin(next.origin, next.spkiSHA256));
+    } else if (!signal.aborted) refreshStandbyRegistration();
+  }, options.upgradeCheckIntervalMs);
   const clusterMonitorTimer = setInterval(() => {
     if (closed || probeInFlight) return;
     probeInFlight = runClusterMonitorSweep().finally(() => { probeInFlight = undefined; });
@@ -1486,56 +1447,70 @@ async function listenDevicePeer(
   });
 
   let closing: Promise<void> | undefined;
+  function closePeer(): Promise<void> {
+    closing ??= (async () => {
+      closed = true;
+      mediaSessions.invalidateAll();
+      upgrades.close();
+      clearInterval(clusterMonitorTimer);
+      if (readinessRetry) clearTimeout(readinessRetry);
+      await listenerTransition.catch(() => {});
+      for (const req of [...activeUpstreams]) req.destroy();
+      httpAgent.destroy();
+      httpsAgent.destroy();
+      browserSockets.close();
+      for (const socket of sockets) socket.destroy();
+      server.closeAllConnections?.();
+      const results = await Promise.allSettled([
+        standbyHost?.close(),
+        standbyTls.pending,
+        (async () => {
+          if (promoting && options.publicIngress) await relay?.handOffToHub();
+          else await relay?.close({ keepListening: true });
+          if (!options.publicIngress) await publicIngress?.stop();
+        })(),
+        agent.stop(),
+        new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
+      ]);
+      try { unpublishRuntime?.(); } finally { owner.close(); }
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    })();
+    return closing;
+  }
+
+  function probeConnection(): void {
+    if (closed) return;
+    const now = Date.now();
+    resumeGraceUntil = Math.max(resumeGraceUntil, now + resumeGraceMs);
+    lastTickAt = now;
+    consecutivePrimaryProbeFailures = 0;
+    awakeOfflineSince = undefined;
+    failoverOffer = undefined;
+    endpoints.networkChanged();
+    agent.probeConnection();
+    void upgrades.probe(true);
+    if (!initiallyReady || readinessError) {
+      if (readinessRetry) {
+        clearTimeout(readinessRetry);
+        readinessRetry = undefined;
+      }
+      retryAttempt = 0;
+      void probeSharedUi();
+    }
+  }
+
   return {
     url: `http://127.0.0.1:${port}`,
     port,
-    authToken: localAuthToken,
+    get authToken() { return owner.authToken; },
     ready,
-    probeConnection() {
-      if (closed) return;
-      // Grant 8s network recovery grace on OS wake from sleep (P1-2).
-      const now = Date.now();
-      resumeGraceUntil = Math.max(resumeGraceUntil, now + resumeGraceMs);
-      lastTickAt = now;
-      consecutivePrimaryProbeFailures = 0;
-      awakeOfflineSince = undefined;
-      failoverOffer = undefined;
-      agent.probeConnection();
-      if (!initiallyReady || readinessError) {
-        if (readinessRetry) {
-          clearTimeout(readinessRetry);
-          readinessRetry = undefined;
-        }
-        retryAttempt = 0;
-        void probeSharedUi();
-      }
-    },
-    switchHub,
-    close() {
-      closing ??= (async () => {
-        closed = true;
-        mediaSessions.invalidateAll();
-        clearInterval(clusterMonitorTimer);
-        if (readinessRetry) clearTimeout(readinessRetry);
-        await listenerTransition.catch(() => {});
-        for (const req of [...activeUpstreams]) req.destroy();
-        httpAgent.destroy();
-        httpsAgent.destroy();
-        for (const ws of webSockets) ws.terminate();
-        for (const socket of sockets) socket.destroy();
-        server.closeAllConnections?.();
-        wss.close();
-        const results = await Promise.allSettled([
-          standbyHost?.close(),
-          agent.stop(),
-          new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
-        ]);
-        owner.close();
-        const failed = results.find((result) => result.status === "rejected");
-        if (failed?.status === "rejected") throw failed.reason;
-      })();
-      return closing;
-    },
+    probeConnection,
+    switchHub: switchPrimaryNode,
+    switchRouteOrigin,
+    getActiveHubUrl: () => activeHub.origin,
+    probeUpgradeNow: () => upgrades.probe(),
+    close: closePeer,
   };
 }
 

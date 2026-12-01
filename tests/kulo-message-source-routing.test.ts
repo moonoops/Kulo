@@ -7,7 +7,10 @@ import WebSocket from "ws";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { UserEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import { KuloStateDoc, startKuloHubServer } from "@kulo/hub";
+import { extractDisplayMessages } from "../packages/hub/src/hub-display-projection.js";
+import { userDisplayEntry } from "../packages/hub/src/hub-chat-pipeline.js";
 import {
   inspectChatReadTarget,
   reconcileTopicRoutingTarget,
@@ -23,6 +26,17 @@ const context = BACKGROUND_CONTEXT;
 const cleanups: Array<() => unknown | Promise<unknown>> = [];
 const waitOptions = { timeout: 5_000, interval: 20 };
 type ToolCall = { name: string; args: Record<string, unknown> };
+
+it("projects only the authenticated device class into Watch chat history", () => {
+  const source = { deviceId: "watch-id", name: "Private watch name", kind: "watchos" } as const;
+  const entry = { id: 1, ...userDisplayEntry("hello", [], { createdAt: 1, source }) } as unknown as EntryRecord;
+  const [message] = extractDisplayMessages([entry]);
+  expect(message?.sourceDeviceKind).toBe("watchos");
+  expect(JSON.stringify(message)).not.toContain(source.deviceId);
+  expect(JSON.stringify(message)).not.toContain(source.name);
+  const legacy = { ...entry, kind: UserEntry.kind, model: [{ role: "user", content: "hello", timestamp: 1 }] } as unknown as EntryRecord;
+  expect(extractDisplayMessages([legacy])[0]?.sourceDeviceKind).toBeUndefined();
+});
 
 beforeEach(() => {
   const exists = fs.existsSync;

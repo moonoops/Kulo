@@ -1,7 +1,7 @@
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { canonicalExecutionPath, workerIsolationCapabilities, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
 import { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse, type ExternalAgentToolHandler } from "./external-agents.js";
@@ -28,6 +28,8 @@ import {
   type WorkerConnectionEntry,
 } from "./bridge-execution-env.js";
 import { executeComputerUseWithCompat } from "./computer-use-compat.js";
+import { BridgeRelayControl, validRegistrationPublicIps } from "./bridge-relay.js";
+import { BridgeConnectionLeases, isConnectionLease, sameToken, type DeviceConnectionLeaseOptions } from "./bridge-leases.js";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import {
   Connection,
@@ -38,6 +40,7 @@ import {
 import type { WebSocket } from "ws";
 import {
   STREAM_RESUME_CAPABILITY, STREAM_RESUME_GRACE_MS,
+  PUBLIC_RELAY_CAPABILITY,
   CONNECTORS_CAPABILITY,
   CONNECTOR_MAX_BATCH_BYTES,
   EXTERNAL_AGENT_QUOTA_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY,
@@ -65,6 +68,8 @@ import {
   encodeStreamChunk,
   type StreamResumeState,
   isDeviceSystemInfo,
+  isValidSpkiSha256,
+  hasAndroidNativeCapability, isWatchOsPlatform, resolveMobileDeviceKind,
   EXTERNAL_AGENT_KINDS,
   EXTERNAL_AGENT_MCP_TOOL_NAMES,
   type ExternalAgentMcpToolName,
@@ -93,6 +98,10 @@ import {
   type ExternalAgentResponse,
   redactSensitiveText,
   type EnvNodeDescriptor,
+  type EnvPublicProbeResult,
+  type EnvRelayStatusReport,
+  type HubPublicProbeRequest,
+  type HubRelayConfigDirective,
   type EnvToHubControlMessage,
   type HubToEnvControlMessage,
   type ProjectDirectoryGrant,
@@ -115,13 +124,6 @@ import {
 const STDIO_RELAY_PATH = fileURLToPath(new URL("../bin/stdio-relay.mjs", import.meta.url));
 export const BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST: readonly ExternalAgentMcpToolName[] = EXTERNAL_AGENT_MCP_TOOL_NAMES;
 const BRIDGE_EXTERNAL_AGENT_TOOL_SET = new Set<string>(BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST);
-
-function sameToken(actual: unknown, expected: unknown): boolean {
-  if (typeof actual !== "string" || typeof expected !== "string" || !actual || !expected) return false;
-  const actualBytes = Buffer.from(actual);
-  const expectedBytes = Buffer.from(expected);
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
-}
 
 function checkedBrowserResult(raw: unknown, profileRef: string, jobId?: string): BrowserResult {
   if (!raw || typeof raw !== "object") throw new Error("Invalid Flow browser response");
@@ -156,12 +158,14 @@ interface ActiveStream {
   projectId?: string;
   executionKey?: string;
   resumeBuffer?: StreamResumeBuffer;
+  acknowledgedTxSeq?: number;
   ackTimer?: NodeJS.Timeout;
   pausedForDisconnect?: boolean;
 }
 
 interface RemoteWsPeer {
   descriptor: EnvNodeDescriptor;
+  credentialDigest: string;
   ws: WebSocket | null;
   connection: Connection | null;
   connectionsByMode: Map<ExecutionTrustMode, Connection>;
@@ -222,6 +226,14 @@ interface SshPeer {
   connection: Connection;
 }
 
+interface EnvClusterHandlers {
+  getRegistrationPayload?: (envId: string) => Pick<Extract<HubToEnvControlMessage, { type: "hub.registered" }>,
+    "cluster" | "standby" | "relayConfig" | "hubId" | "hubEndpoints" | "hubSpkiSHA256"> | undefined;
+  onSyncStatus?: (envId: string, status: ClusterSyncStatus) => void;
+  onPeerRegistered?: (envId: string, descriptor: EnvNodeDescriptor) => void;
+  onRelayStatus?: (envId: string, status: EnvRelayStatusReport) => void;
+}
+
 export interface EnvManagerOptions {
   /** Enable a built-in local execution environment on the Hub host itself. */
   enableLocal?: boolean;
@@ -279,13 +291,19 @@ export class EnvManager {
   #localConnection: Connection | null = null;
   #localDescriptor: EnvNodeDescriptor | null = null;
   #localEnvId: string;
-  #clusterHandlers?: {
-    getRegistrationPayload?: (envId: string) => { cluster?: ClusterTopology; standby?: { enabled: boolean; syncToken: string } } | undefined;
-    onSyncStatus?: (envId: string, status: ClusterSyncStatus) => void;
-    onPeerRegistered?: (envId: string, descriptor: EnvNodeDescriptor) => void;
-  };
+  #clusterHandlers?: EnvClusterHandlers;
 
   readonly #wsPeers = new Map<string, RemoteWsPeer>();
+  readonly #relay = new BridgeRelayControl(
+    (envId) => {
+      const peer = this.#wsPeers.get(envId);
+      if (this.#closed || !this.#remoteConnectionsEnabled || this.#revokedDeviceIds.has(envId) ||
+          peer?.connectionState !== "online" || !peer.descriptor.online || !peer.ws || peer.ws.readyState !== peer.ws.OPEN ||
+          peer.descriptor.executionKind !== "pi-env" || !peer.descriptor.capabilities.includes(PUBLIC_RELAY_CAPABILITY)) return;
+      if (this.#deviceConnectionLeases.acceptsActive(envId, peer.connectionLease)) return peer.ws;
+    },
+    (envId, status) => this.#clusterHandlers?.onRelayStatus?.(envId, status),
+  );
   readonly #sshPeers = new Map<string, SshPeer>();
   readonly #workerConnections = new Map<string, WorkerConnectionEntry>();
   readonly #retiredWorkerConnections = new Set<WorkerConnectionEntry>();
@@ -322,7 +340,7 @@ export class EnvManager {
   readonly #cleanupTasks = new Set<Promise<boolean>>();
   readonly #additionalProtectedPaths = new Set<string>();
   readonly #deviceTokens = new Map<string, string>();
-  readonly #deviceConnectionLeases = new Map<string, string>();
+  readonly #deviceConnectionLeases = new BridgeConnectionLeases();
   readonly #deviceDisplayNames = new Map<string, string>();
   readonly #revokedDeviceIds = new Set<string>();
   #remoteConnectionsEnabled = true;
@@ -425,12 +443,44 @@ export class EnvManager {
     this.#notifyChange();
   }
 
-  setClusterHandlers(handlers?: {
-    getRegistrationPayload?: (envId: string) => { cluster?: ClusterTopology; standby?: { enabled: boolean; syncToken: string } } | undefined;
-    onSyncStatus?: (envId: string, status: ClusterSyncStatus) => void;
-    onPeerRegistered?: (envId: string, descriptor: EnvNodeDescriptor) => void;
-  }): void {
+  setClusterHandlers(handlers?: EnvClusterHandlers): void {
     this.#clusterHandlers = handlers;
+  }
+
+  sendRelayConfig(envId: string, directive: HubRelayConfigDirective): boolean {
+    return this.#relay.sendConfig(envId, directive);
+  }
+
+  requestPublicProbe(envId: string, request: HubPublicProbeRequest): Promise<EnvPublicProbeResult> {
+    return this.#relay.requestProbe(envId, request);
+  }
+
+  #acknowledgeRegistration(
+    ws: WebSocket, descriptor: EnvNodeDescriptor, supportsResume: boolean, closeStreams: number[], resumedStreams?: StreamResumeState[],
+  ): void {
+    const piEnv = descriptor.executionKind === "pi-env";
+    const metadata = piEnv ? this.#clusterHandlers?.getRegistrationPayload?.(descriptor.id) : undefined;
+    const connectorsSupported = piEnv && descriptor.capabilities.includes(CONNECTORS_CAPABILITY);
+    const relaySupported = piEnv && descriptor.capabilities.includes(PUBLIC_RELAY_CAPABILITY);
+    const trusted = piEnv && hasTrustedHostExecutionCapability(descriptor.capabilities);
+    this.#sendControl(ws, {
+      type: "hub.registered",
+      envId: descriptor.id,
+      hubId: metadata?.hubId ?? (connectorsSupported || relaySupported || metadata?.hubEndpoints || metadata?.hubSpkiSHA256 ? this.#hubId : undefined),
+      connectorsSupported: connectorsSupported || undefined,
+      hubInstanceId: supportsResume ? this.#hubInstanceId : undefined,
+      streamResumeSupported: supportsResume || undefined,
+      resumedStreams,
+      closeStreams: supportsResume && closeStreams.length ? closeStreams : undefined,
+      cluster: metadata?.cluster,
+      standby: metadata?.standby,
+      hubSpkiSHA256: metadata?.hubSpkiSHA256,
+      hubEndpoints: metadata?.hubEndpoints,
+      relayConfig: relaySupported ? metadata?.relayConfig : undefined,
+      executionTrustMode: trusted ? this.#executionTrustMode : undefined,
+      executionTrustModeRevision: trusted ? this.#executionTrustModeRevision : undefined,
+    });
+    if (connectorsSupported) this.#sendControl(ws, { type: "hub.connector_config", config: this.#connectorConfig });
   }
 
   broadcastClusterTopology(topology: ClusterTopology): void {
@@ -741,8 +791,7 @@ export class EnvManager {
 
     const touchPeerActivity = () => {
       if (this.#closed || !boundEnvId) return;
-      const currentLease = this.#deviceConnectionLeases.get(boundEnvId);
-      if (currentLease !== undefined && !sameToken(boundLease, currentLease)) {
+      if (!this.#deviceConnectionLeases.acceptsActive(boundEnvId, boundLease)) {
         ws.close(4009, "Stale connection lease");
         return;
       }
@@ -760,8 +809,7 @@ export class EnvManager {
         return;
       }
       if (boundEnvId) {
-        const currentLease = this.#deviceConnectionLeases.get(boundEnvId);
-        if (currentLease !== undefined && !sameToken(boundLease, currentLease)) {
+        if (!this.#deviceConnectionLeases.acceptsActive(boundEnvId, boundLease)) {
           ws.close(4009, "Stale connection lease");
           return;
         }
@@ -860,12 +908,13 @@ export class EnvManager {
           return;
         }
         const expectedToken = this.#remoteConnectionsEnabled && !this.#revokedDeviceIds.has(envId) ? this.#deviceTokens.get(envId) ?? this.#options.envTokens?.[envId] : undefined;
-        if (!sameToken(msg.token, expectedToken) || sameToken(msg.token, this.#options.authToken)) {
+        if (!expectedToken || !sameToken(msg.token, expectedToken) || sameToken(msg.token, this.#options.authToken)) {
           ws.close(4001, "Unauthorized Env identity");
           return;
         }
-        const expectedLease = this.#deviceConnectionLeases.get(envId);
-        if (expectedLease !== undefined && !sameToken(msg.connectionLease, expectedLease)) {
+        const credentialDigest = createHash("sha256").update(expectedToken).digest("hex");
+        const registrationLease = this.#deviceConnectionLeases.registration(envId, msg.connectionLease);
+        if (!registrationLease) {
           ws.close(4009, "Stale connection lease");
           return;
         }
@@ -873,9 +922,11 @@ export class EnvManager {
             typeof msg.platform !== "string" || typeof msg.arch !== "string" || !Array.isArray(msg.capabilities) || msg.capabilities.length > 100 ||
             msg.capabilities.some((capability) => typeof capability !== "string" || capability.length > 100) ||
             (msg.executionKind !== undefined && msg.executionKind !== "pi-env" && msg.executionKind !== "native-device") ||
-            (msg.connectionLease !== undefined && (typeof msg.connectionLease !== "string" || !msg.connectionLease || msg.connectionLease.length > 256 || /\s/.test(msg.connectionLease))) ||
+            (msg.connectionLease !== undefined && !isConnectionLease(msg.connectionLease)) ||
             (msg.hubInstanceId !== undefined && (typeof msg.hubInstanceId !== "string" || msg.hubInstanceId.length > 128)) ||
             (msg.listenPort !== undefined && (!Number.isInteger(msg.listenPort) || msg.listenPort < 1 || msg.listenPort > 65535)) ||
+            (msg.publicIps !== undefined && !validRegistrationPublicIps(msg.publicIps)) ||
+            (msg.mobileSpkiSHA256 !== undefined && !isValidSpkiSha256(msg.mobileSpkiSHA256)) ||
             (msg.clusterEpoch !== undefined && (!Number.isSafeInteger(msg.clusterEpoch) || msg.clusterEpoch < 1)) ||
             (msg.standbyPublicKey !== undefined && (typeof msg.standbyPublicKey !== "string" || !/^[A-Za-z0-9_-]{32,256}$/.test(msg.standbyPublicKey))) ||
             (msg.identityPublicKey !== undefined && (typeof msg.identityPublicKey !== "string" || !/^[A-Za-z0-9_-]{32,256}$/.test(msg.identityPublicKey))) ||
@@ -886,74 +937,97 @@ export class EnvManager {
           return;
         }
         const executionKind = msg.executionKind ?? "pi-env";
-        if (executionKind === "native-device" && (msg.capabilities.some((capability) => capability !== "android-device") || (msg.platform.toLowerCase() === "ios" && msg.capabilities.length > 0))) {
+        if (isWatchOsPlatform(msg.platform) || (executionKind === "native-device" && (msg.capabilities.some((capability) => capability !== "android-device") ||
+            (resolveMobileDeviceKind(msg.platform) !== "android" && msg.capabilities.length > 0)))) {
           ws.close(4002, "Unsupported native device capability");
           return;
         }
         const capabilities = executionKind === "native-device" || msg.capabilities.length ? msg.capabilities : ["fs", "bash"];
         const supportsResume = executionKind === "pi-env" && capabilities.includes(STREAM_RESUME_CAPABILITY);
-        const connectorsSupported = executionKind === "pi-env" && capabilities.includes(CONNECTORS_CAPABILITY);
         const reportedActiveStreams: StreamResumeState[] = msg.activeStreams ?? [];
 
-        boundEnvId = envId;
-        boundLease = msg.connectionLease;
         const now = Date.now();
         let peer = this.#wsPeers.get(envId);
 
-        const canResumeExisting = Boolean(
-          peer &&
-          peer.connectionState === "reconnecting" &&
-          supportsResume &&
-          peer.streamResumeSupported &&
-          msg.hubInstanceId === this.#hubInstanceId &&
-          executionKind === (peer.descriptor.executionKind ?? "pi-env"),
-        );
-
+        const previousSocket = peer?.ws;
+        const hasDeviceCredential = this.#deviceTokens.has(envId) || Object.hasOwn(this.#options.envTokens ?? {}, envId);
+        // A blackholed old path can still look open. An ambiguous credential cannot authorize that handoff.
+        const overlap = peer?.connectionState === "online" && previousSocket && previousSocket !== ws && reportedActiveStreams.length > 0 &&
+          (previousSocket.readyState === previousSocket.CLOSING || (hasDeviceCredential && this.#isExclusiveDeviceCredential(envId, expectedToken)));
+        const envStreamMap = new Map(reportedActiveStreams.map((s) => [s.streamId, s.rxSeq]));
+        let closeStreams = reportedActiveStreams.map((s) => s.streamId);
+        if (peer) closeStreams = [...new Set([...closeStreams, ...peer.pendingCloseStreamIds])];
         let resumedStreams: StreamResumeState[] | undefined;
-        let closeStreams: number[] = [];
-
-        if (peer && canResumeExisting) {
-          if (peer.graceTimer) {
-            clearTimeout(peer.graceTimer);
-            peer.graceTimer = undefined;
+        if (peer?.descriptor.online && peer.credentialDigest === credentialDigest && peer.streamResumeSupported && supportsResume && registrationLease === "active" &&
+            peer.connectionLease === msg.connectionLease && msg.hubInstanceId === this.#hubInstanceId &&
+            executionKind === (peer.descriptor.executionKind ?? "pi-env") &&
+            (peer.connectionState === "reconnecting" || overlap)) {
+          const matches: StreamResumeState[] = [];
+          const closeSet = new Set(peer.pendingCloseStreamIds);
+          for (const [streamId, rxSeq] of envStreamMap) {
+            const stream = peer.streams.get(streamId);
+            if (stream?.ready && stream.resumeBuffer && !stream.tcpSocket.destroyed && !closeSet.has(streamId) &&
+                rxSeq >= (stream.acknowledgedTxSeq ?? 0) && rxSeq <= stream.resumeBuffer.txSeq) {
+              matches.push({ streamId, rxSeq: stream.resumeBuffer.rxSeq });
+            } else closeSet.add(streamId);
           }
+          if (peer.connectionState === "reconnecting" || matches.length > 0) {
+            resumedStreams = matches;
+            closeStreams = [...closeSet];
+          }
+        }
+        const descriptor: EnvNodeDescriptor = {
+          id: envId,
+          name: msg.name || envId,
+          kind: "reverse-ws",
+          online: true,
+          platform: msg.platform,
+          arch: msg.arch,
+          rootDir: msg.rootDir,
+          executionKind,
+          capabilities,
+          connectedAt: peer && resumedStreams ? peer.descriptor.connectedAt : now,
+          lastSeenAt: now,
+          ...(msg.info ? { info: msg.info } : {}),
+          ...(msg.listenPort !== undefined ? { listenPort: msg.listenPort } : {}),
+          ...(msg.publicIps ? { publicIps: [...new Set(msg.publicIps)] } : {}),
+          ...(msg.mobileSpkiSHA256 ? { mobileSpkiSHA256: msg.mobileSpkiSHA256 } : {}),
+          ...(msg.standbyPublicKey ? { standbyPublicKey: msg.standbyPublicKey } : {}),
+          ...(msg.identityPublicKey ? { identityPublicKey: msg.identityPublicKey } : {}),
+          ...(msg.clusterEpoch !== undefined ? { clusterEpoch: msg.clusterEpoch } : {}),
+        };
+
+        const acknowledge = () => this.#acknowledgeRegistration(ws, descriptor, supportsResume, closeStreams, resumedStreams);
+        const handoff = registrationLease === "staged" || Boolean(resumedStreams && previousSocket);
+        if (ws.readyState !== ws.OPEN) return;
+        if (handoff && !this.#deviceConnectionLeases.acknowledgeHandoff(envId, msg.connectionLease, ws, acknowledge)) return;
+        boundEnvId = envId;
+        boundLease = msg.connectionLease;
+        if (peer?.graceTimer) {
+          clearTimeout(peer.graceTimer);
+          peer.graceTimer = undefined;
+        }
+
+        if (peer && (!resumedStreams || previousSocket)) {
+          this.#cancelAndroidNotificationClassification(envId);
+          this.#relay.disconnect(peer.ws, "Env connection was replaced before public probe completed");
+          this.#failAndroidRequests(envId, "Android device reconnected before confirming the operation");
+          this.#failBrowserRequests(envId, "Browser device reconnected before confirming the operation");
+          this.#failComputerRequests(envId, "Computer-use device reconnected before confirming the operation");
+          this.#failHostActionRequests(envId, "Device reconnected before confirming the host action");
+          this.#failProjectRequests(envId, "Project device reconnected before confirming the operation");
+          this.#failExternalAgentRequests(envId, "External agent device reconnected before confirming the operation");
+          if (previousSocket) this.#externalToolRequests.delete(previousSocket);
+        }
+        if (peer && resumedStreams) {
           peer.ws = ws;
           peer.connectionState = "online";
           peer.missedPings = 0;
           peer.connectionLease = msg.connectionLease;
-          peer.descriptor = {
-            id: envId,
-            name: msg.name || envId,
-            kind: "reverse-ws",
-            online: true,
-            platform: msg.platform,
-            arch: msg.arch,
-            rootDir: msg.rootDir,
-            executionKind,
-            capabilities,
-            connectedAt: peer.descriptor.connectedAt,
-            lastSeenAt: now,
-            ...(msg.info ? { info: msg.info } : {}),
-            ...(msg.listenPort !== undefined ? { listenPort: msg.listenPort } : {}),
-            ...(msg.standbyPublicKey ? { standbyPublicKey: msg.standbyPublicKey } : {}),
-            ...(msg.identityPublicKey ? { identityPublicKey: msg.identityPublicKey } : {}),
-            ...(msg.clusterEpoch !== undefined ? { clusterEpoch: msg.clusterEpoch } : {}),
-          };
-
-          const envStreamMap = new Map(reportedActiveStreams.map((s) => [s.streamId, s.rxSeq]));
-          resumedStreams = [];
-          const closeSet = new Set<number>(peer.pendingCloseStreamIds);
-
-          for (const [streamId] of envStreamMap) {
-            const hubStream = peer.streams.get(streamId);
-            if (hubStream && hubStream.ready && hubStream.resumeBuffer && !hubStream.tcpSocket.destroyed && !peer.pendingCloseStreamIds.has(streamId)) {
-              resumedStreams.push({ streamId, rxSeq: hubStream.resumeBuffer.rxSeq });
-            } else {
-              closeSet.add(streamId);
-            }
-          }
+          peer.descriptor = descriptor;
+          const kept = new Set(resumedStreams.map((stream) => stream.streamId));
           for (const [streamId, hubStream] of [...peer.streams]) {
-            if (!envStreamMap.has(streamId)) {
+            if (!kept.has(streamId)) {
               clearTimeout(hubStream.readyTimer);
               if (hubStream.ackTimer) clearTimeout(hubStream.ackTimer);
               if (hubStream.resumeBuffer) {
@@ -964,67 +1038,8 @@ export class EnvManager {
               else hubStream.tcpSocket.destroy();
             }
           }
-          closeStreams = [...closeSet];
-
-          const clusterPayload = executionKind === "pi-env" ? this.#clusterHandlers?.getRegistrationPayload?.(envId) : undefined;
-          const supportsTrusted = executionKind === "pi-env" && hasTrustedHostExecutionCapability(capabilities);
-          this.#sendControl(ws, {
-            type: "hub.registered",
-            envId,
-            ...(connectorsSupported ? { hubId: this.#hubId, connectorsSupported: true } : {}),
-            hubInstanceId: this.#hubInstanceId,
-            streamResumeSupported: true,
-            resumedStreams,
-            ...(closeStreams.length ? { closeStreams } : {}),
-            ...(clusterPayload?.cluster ? { cluster: clusterPayload.cluster } : {}),
-            ...(clusterPayload?.standby ? { standby: clusterPayload.standby } : {}),
-            ...(supportsTrusted
-              ? { executionTrustMode: this.#executionTrustMode, executionTrustModeRevision: this.#executionTrustModeRevision }
-              : {}),
-          });
-          if (connectorsSupported) {
-            this.#sendControl(ws, { type: "hub.connector_config", config: this.#connectorConfig });
-          }
-
-          // Replay Hub's unacked outgoing frames and lift TCP backpressure
-          for (const { streamId } of resumedStreams) {
-            const hubStream = peer.streams.get(streamId);
-            if (!hubStream?.resumeBuffer) continue;
-            const envRxSeq = envStreamMap.get(streamId) ?? 0;
-            const { freedBytes, frames } = hubStream.resumeBuffer.replayFrom(envRxSeq);
-            peer.unackedTotalBytes = Math.max(0, peer.unackedTotalBytes - freedBytes);
-            for (const frame of frames) {
-              if (ws.readyState === ws.OPEN) {
-                ws.send(encodeSequencedStreamChunk(streamId, frame.seq, frame.payload));
-              }
-            }
-            if (hubStream.pausedForDisconnect && !hubStream.tcpSocket.destroyed) {
-              hubStream.pausedForDisconnect = false;
-              hubStream.tcpSocket.resume();
-            }
-          }
         } else {
           if (peer) {
-            if (peer.graceTimer) {
-              clearTimeout(peer.graceTimer);
-              peer.graceTimer = undefined;
-            }
-            this.#cancelAndroidNotificationClassification(envId);
-            this.#failAndroidRequests(envId, "Android device reconnected before confirming the operation");
-            this.#failBrowserRequests(envId, "Browser device reconnected before confirming the operation");
-            this.#failComputerRequests(envId, "Computer-use device reconnected before confirming the operation");
-            this.#failHostActionRequests(envId, "Device reconnected before confirming the host action");
-            this.#failProjectRequests(envId, "Project device reconnected before confirming the operation");
-            this.#failExternalAgentRequests(envId, "External agent device reconnected before confirming the operation");
-            // Tear down previous socket & streams if replacing stale connection
-            if (peer.ws && peer.ws !== ws) {
-              try {
-                peer.ws.close(4000, "Replaced by newer connection");
-              } catch {
-                // ignore
-              }
-            }
-            closeStreams = [...new Set([...reportedActiveStreams.map((s) => s.streamId), ...peer.pendingCloseStreamIds])];
             peer.pendingCloseStreamIds.clear();
             this.#failAllStreams(peer, "Reconnected");
             if (executionKind !== (peer.descriptor.executionKind ?? "pi-env")) {
@@ -1039,45 +1054,12 @@ export class EnvManager {
             peer.streamResumeSupported = supportsResume;
             peer.unackedTotalBytes = 0;
             peer.connectionLease = msg.connectionLease;
-            peer.descriptor = {
-              id: envId,
-              name: msg.name || envId,
-              kind: "reverse-ws",
-              online: true,
-              platform: msg.platform,
-              arch: msg.arch,
-              rootDir: msg.rootDir,
-              executionKind,
-              capabilities,
-              connectedAt: now,
-              lastSeenAt: now,
-              ...(msg.info ? { info: msg.info } : {}),
-              ...(msg.listenPort !== undefined ? { listenPort: msg.listenPort } : {}),
-              ...(msg.standbyPublicKey ? { standbyPublicKey: msg.standbyPublicKey } : {}),
-              ...(msg.identityPublicKey ? { identityPublicKey: msg.identityPublicKey } : {}),
-              ...(msg.clusterEpoch !== undefined ? { clusterEpoch: msg.clusterEpoch } : {}),
-            };
+            peer.credentialDigest = credentialDigest;
+            peer.descriptor = descriptor;
           } else {
-            closeStreams = reportedActiveStreams.map((s) => s.streamId);
             peer = {
-              descriptor: {
-                id: envId,
-                name: msg.name || envId,
-                kind: "reverse-ws",
-                online: true,
-                platform: msg.platform,
-                arch: msg.arch,
-                rootDir: msg.rootDir,
-                executionKind,
-                capabilities,
-                connectedAt: now,
-                lastSeenAt: now,
-                ...(msg.info ? { info: msg.info } : {}),
-                ...(msg.listenPort !== undefined ? { listenPort: msg.listenPort } : {}),
-                ...(msg.standbyPublicKey ? { standbyPublicKey: msg.standbyPublicKey } : {}),
-                ...(msg.identityPublicKey ? { identityPublicKey: msg.identityPublicKey } : {}),
-                ...(msg.clusterEpoch !== undefined ? { clusterEpoch: msg.clusterEpoch } : {}),
-              },
+              descriptor,
+              credentialDigest,
               ws,
               connection: null,
               connectionsByMode: new Map(),
@@ -1097,31 +1079,26 @@ export class EnvManager {
               command: [process.execPath, STDIO_RELAY_PATH, String(this.#bridgePort), envId, this.#bridgeSecret],
             });
           }
+        }
+        if (previousSocket && previousSocket !== ws) previousSocket.close(4000, "Replaced by newer connection");
+        if (!handoff) acknowledge();
 
-          const clusterPayload = executionKind === "pi-env" ? this.#clusterHandlers?.getRegistrationPayload?.(envId) : undefined;
-          const supportsTrusted = executionKind === "pi-env" && hasTrustedHostExecutionCapability(capabilities);
-          this.#sendControl(ws, {
-            type: "hub.registered",
-            envId,
-            ...(connectorsSupported ? { hubId: this.#hubId, connectorsSupported: true } : {}),
-            ...(supportsResume
-              ? {
-                  hubInstanceId: this.#hubInstanceId,
-                  streamResumeSupported: true,
-                  ...(closeStreams.length ? { closeStreams } : {}),
-                }
-              : {}),
-            ...(clusterPayload?.cluster ? { cluster: clusterPayload.cluster } : {}),
-            ...(clusterPayload?.standby ? { standby: clusterPayload.standby } : {}),
-            ...(supportsTrusted
-              ? { executionTrustMode: this.#executionTrustMode, executionTrustModeRevision: this.#executionTrustModeRevision }
-              : {}),
-          });
-          if (connectorsSupported) {
-            this.#sendControl(ws, { type: "hub.connector_config", config: this.#connectorConfig });
+        // Replay Hub's unacked outgoing frames and lift TCP backpressure.
+        for (const { streamId } of resumedStreams ?? []) {
+          const hubStream = peer.streams.get(streamId);
+          if (!hubStream?.resumeBuffer) continue;
+          const envRxSeq = envStreamMap.get(streamId) ?? 0;
+          const { freedBytes, frames } = hubStream.resumeBuffer.replayFrom(envRxSeq);
+          hubStream.acknowledgedTxSeq = envRxSeq;
+          peer.unackedTotalBytes = Math.max(0, peer.unackedTotalBytes - freedBytes);
+          for (const frame of frames) {
+            if (ws.readyState === ws.OPEN) ws.send(encodeSequencedStreamChunk(streamId, frame.seq, frame.payload));
+          }
+          if (hubStream.pausedForDisconnect && !hubStream.tcpSocket.destroyed) {
+            hubStream.pausedForDisconnect = false;
+            hubStream.tcpSocket.resume();
           }
         }
-
         this.#clusterHandlers?.onPeerRegistered?.(envId, this.#displayDescriptor(peer.descriptor));
         const pendingRevocations = this.#pendingRevocations.get(envId);
         if (executionKind === "pi-env" && pendingRevocations?.size) {
@@ -1143,6 +1120,11 @@ export class EnvManager {
       peer.missedPings = 0;
       peer.descriptor.lastSeenAt = Date.now();
 
+      if (msg.type === "env.relay_status" || msg.type === "env.public_probe_result") {
+        this.#relay.receive(boundEnvId, ws, msg);
+        return;
+      }
+
       if (msg.type === "env.sync_status") {
         if (peer.descriptor.executionKind !== "pi-env" || !isClusterSyncStatus(msg.status)) {
           ws.close(4002, "Invalid cluster sync status");
@@ -1153,7 +1135,7 @@ export class EnvManager {
       }
 
       if (msg.type === "env.android_status") {
-        if (peer.descriptor.executionKind !== "native-device" || peer.descriptor.platform.toLowerCase() === "ios" || !isAndroidEnvStatus(msg.status)) {
+        if (peer.descriptor.executionKind !== "native-device" || resolveMobileDeviceKind(peer.descriptor.platform) !== "android" || !isAndroidEnvStatus(msg.status)) {
           ws.close(4002, "Invalid Android capability status");
           return;
         }
@@ -1163,7 +1145,7 @@ export class EnvManager {
         peer.descriptor.capabilities = ["android-device", "android-native-v1", ...msg.status.capabilities.map((capability) => `android:${capability.action}`)];
         this.#notifyChange();
       } else if (msg.type === "env.notification_classify") {
-        if (peer.descriptor.executionKind !== "native-device" || peer.descriptor.platform.toLowerCase() === "ios" || !isAndroidNotificationClassification(msg.request) || msg.request.deviceId !== boundEnvId) {
+        if (peer.descriptor.executionKind !== "native-device" || resolveMobileDeviceKind(peer.descriptor.platform) !== "android" || !isAndroidNotificationClassification(msg.request) || msg.request.deviceId !== boundEnvId) {
           ws.close(4002, "Invalid Android notification request"); return;
         }
         const request = msg.request;
@@ -1172,7 +1154,7 @@ export class EnvManager {
         if (pending.has(request.requestId)) return;
         const controller = new AbortController();
         const current = () => this.#wsPeers.get(request.deviceId)?.ws === ws && this.#remoteConnectionsEnabled && !this.#revokedDeviceIds.has(request.deviceId) &&
-          (this.#deviceConnectionLeases.get(request.deviceId) === undefined || sameToken(boundLease, this.#deviceConnectionLeases.get(request.deviceId))) &&
+          this.#deviceConnectionLeases.acceptsActive(request.deviceId, boundLease) &&
           peer.descriptor.android?.enabled && !peer.descriptor.android.paused && peer.descriptor.android.grants.includes("notifications");
         const { ruleText: _rules, defaultRule: _default, notification: _notification, ...identity } = request;
         const errorResult = (error: string): AndroidNotificationClassificationResult => ({ ...identity,
@@ -1232,8 +1214,7 @@ export class EnvManager {
       } else if (msg.type === "env.computer_preview") {
         const preview = this.#computerPreviews.get(msg.subscriptionId);
         if (!preview || preview.envId !== boundEnvId || preview.ws !== ws) return;
-        const lease = this.#deviceConnectionLeases.get(boundEnvId!);
-        if (lease !== undefined && !sameToken(preview.lease, lease)) return;
+        if (!this.#deviceConnectionLeases.acceptsActive(boundEnvId!, preview.lease)) return;
         if (!isComputerPreviewUpdate(msg.update)) {
           this.#endComputerPreview(msg.subscriptionId, { state: "closed", message: "设备返回的画面无效" });
           return;
@@ -1358,7 +1339,8 @@ export class EnvManager {
         }
       } else if (msg.type === "env.stream_ack") {
         const stream = peer.streams.get(msg.streamId);
-        if (stream?.resumeBuffer && Number.isSafeInteger(msg.rxSeq)) {
+        if (stream?.resumeBuffer && Number.isSafeInteger(msg.rxSeq) && msg.rxSeq > (stream.acknowledgedTxSeq ?? 0) && msg.rxSeq <= stream.resumeBuffer.txSeq) {
+          stream.acknowledgedTxSeq = msg.rxSeq;
           const freed = stream.resumeBuffer.ackOutgoing(msg.rxSeq);
           peer.unackedTotalBytes = Math.max(0, peer.unackedTotalBytes - freed);
         }
@@ -1382,6 +1364,7 @@ export class EnvManager {
     });
 
     ws.on("close", (code) => {
+      this.#relay.disconnect(ws, "Env disconnected before public probe completed");
       if (!boundEnvId) return;
       const peer = this.#wsPeers.get(boundEnvId);
       if (peer && peer.ws === ws) {
@@ -1444,13 +1427,13 @@ export class EnvManager {
     });
   }
 
-  /** List all known execution environments (local + remote). */
+  #isExclusiveDeviceCredential(id: string, token: string | undefined): boolean {
+    return typeof token === "string" && token.length > 0 && !sameToken(token, this.#options.authToken) &&
+      ![...Object.entries(this.#options.envTokens ?? {}), ...this.#deviceTokens].some(([other, value]) => other !== id && sameToken(token, value));
+  }
+
   setDeviceCredential(id: string, token: string): void {
-    const otherTokens = [
-      ...Object.entries(this.#options.envTokens ?? {}).filter(([envId]) => envId !== id).map(([, value]) => value),
-      ...[...this.#deviceTokens].filter(([envId]) => envId !== id).map(([, value]) => value),
-    ];
-    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id) || id === "local" || this.isLocalEnv(id) || !token || /\s/.test(token) || sameToken(token, this.#options.authToken) || otherTokens.some((other) => sameToken(token, other))) {
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id) || id === "local" || this.isLocalEnv(id) || /\s/.test(token) || !this.#isExclusiveDeviceCredential(id, token)) {
       throw new Error("Invalid device credential");
     }
     const previous = this.#deviceTokens.get(id) ?? this.#options.envTokens?.[id];
@@ -1462,6 +1445,7 @@ export class EnvManager {
       this.#failExternalAgentRequests(id, "External agent device credential changed");
       const peer = this.#wsPeers.get(id);
       if (peer) {
+        this.#relay.disconnect(peer.ws, "Device credential changed");
         peer.descriptor.online = false;
         peer.ws?.close(4001, "Device credential changed");
       }
@@ -1472,25 +1456,27 @@ export class EnvManager {
     return [...Object.values(this.#options.envTokens ?? {}), ...this.#deviceTokens.values()].some((candidate) => sameToken(token, candidate));
   }
 
-  /** Issuing a new route lease fences both pending registrations and already-bound sockets. */
-  setDeviceConnectionLease(envId: string, lease: string): void {
+  /** Staged routes keep the current socket until the candidate completes registration. */
+  setDeviceConnectionLease(envId: string, lease: string, options: DeviceConnectionLeaseOptions = {}): void {
     if (this.#closed) throw new Error("Env manager is closed");
-    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(envId) || envId === "local" || this.isLocalEnv(envId) || typeof lease !== "string" || !lease || lease.length > 256 || /\s/.test(lease)) {
-      throw new Error("Invalid device connection lease");
-    }
-    this.#deviceConnectionLeases.set(envId, lease);
-    if (this.#wsPeers.get(envId)?.connectionLease !== lease) {
+    if (envId === "local" || this.isLocalEnv(envId)) throw new Error("Invalid device connection lease");
+    const peer = this.#wsPeers.get(envId);
+    this.#deviceConnectionLeases.issue(envId, lease, options, peer);
+    if (options.mode !== "staged" && !this.#deviceConnectionLeases.acceptsActive(envId, peer?.connectionLease)) {
+      this.#relay.disconnect(peer?.ws, "Device connection lease changed");
       this.#cancelAndroidNotificationClassification(envId);
       this.#failComputerRequests(envId, "Computer-use device connection lease changed");
       this.#failHostActionRequests(envId, "Device connection lease changed");
       this.#failAndroidRequests(envId, "Android device connection lease changed");
       this.#failExternalAgentRequests(envId, "External agent device connection lease changed");
+      peer?.ws?.close(4009, "Stale connection lease");
     }
   }
 
   setRemoteConnectionsEnabled(enabled: boolean): void {
     this.#remoteConnectionsEnabled = enabled;
     if (!enabled) {
+      this.#relay.close("Device interconnection disabled");
       this.invalidateWorkerEnvironments();
       for (const peer of this.#wsPeers.values()) {
         if (peer.graceTimer) {
@@ -1526,6 +1512,7 @@ export class EnvManager {
     this.#revokedDeviceIds.add(id);
     const peer = this.#wsPeers.get(id);
     if (peer) {
+      this.#relay.disconnect(peer.ws, "Device removed");
       if (peer.graceTimer) {
         clearTimeout(peer.graceTimer);
         peer.graceTimer = undefined;
@@ -1548,10 +1535,9 @@ export class EnvManager {
     if (this.#closed) throw new Error("Env manager is closed");
     if (!this.#remoteConnectionsEnabled || this.#revokedDeviceIds.has(envId)) throw new Error("Android device authorization has been revoked");
     const peer = this.#wsPeers.get(envId);
-    if (peer?.descriptor.executionKind !== "native-device" || peer.descriptor.platform.toLowerCase() === "ios" || !peer.descriptor.capabilities.some((c) => c === "android-native-v1" || c === "android-device")) throw new Error("Android operations require a native Android device");
+    if (!peer || !hasAndroidNativeCapability(peer.descriptor)) throw new Error("Android operations require a native Android device");
+    if (!this.#deviceConnectionLeases.acceptsActive(envId, peer.connectionLease)) throw new Error("Android device connection lease changed");
     if (!peer.descriptor.online || !peer.ws || peer.ws.readyState !== peer.ws.OPEN) throw new Error("Android device is offline");
-    const lease = this.#deviceConnectionLeases.get(envId);
-    if (lease !== undefined && !sameToken(peer.connectionLease, lease)) throw new Error("Android device connection lease changed");
     return peer as RemoteWsPeer & { ws: WebSocket };
   }
 
@@ -1752,9 +1738,8 @@ export class EnvManager {
     if (signal?.aborted) throw Object.assign(new Error("Computer-use operation cancelled"), { name: "AbortError" });
     if (this.#computerRequests.size >= 32) throw new Error("Computer-use request limit reached");
     const peer = this.isLocalEnv(envId) ? undefined : this.#wsPeers.get(envId);
+    if (peer && !this.#deviceConnectionLeases.acceptsActive(envId, peer.connectionLease)) throw new Error("Computer-use device connection lease changed");
     if (this.isLocalEnv(envId) ? !this.#localComputer : !peer?.ws || peer.ws.readyState !== peer.ws.OPEN) throw new Error("Computer use requires the target device's authenticated Env connection");
-    const expectedLease = this.#deviceConnectionLeases.get(envId);
-    if (peer && expectedLease !== undefined && !sameToken(peer.connectionLease, expectedLease)) throw new Error("Computer-use device connection lease changed");
     const requestId = randomBytes(16).toString("hex");
     return new Promise((resolve, reject) => {
       const controller = new AbortController();
@@ -1792,8 +1777,7 @@ export class EnvManager {
     if (this.isLocalEnv(envId) ? !this.#localHostActions : !peer?.ws || peer.ws.readyState !== peer.ws.OPEN) {
       throw new Error("本机操作需要目标设备的有效节点连接");
     }
-    const expectedLease = this.#deviceConnectionLeases.get(envId);
-    if (peer && expectedLease !== undefined && !sameToken(peer.connectionLease, expectedLease)) {
+    if (peer && !this.#deviceConnectionLeases.acceptsActive(envId, peer.connectionLease)) {
       throw new Error("Device connection lease changed");
     }
     const scopedRequest = scopeHostActionForTarget(request, this.#executionTrustMode, descriptor.capabilities, this.isLocalEnv(envId));
@@ -1878,8 +1862,7 @@ export class EnvManager {
     if (this.#computerPreviews.size >= 16) throw new Error("Computer preview subscription limit reached");
     const peer = this.isLocalEnv(envId) ? undefined : this.#wsPeers.get(envId);
     if (this.isLocalEnv(envId) ? !this.#localComputer : !peer?.ws || peer.ws.readyState !== peer.ws.OPEN) throw new Error("Computer preview requires an authenticated Env connection");
-    const lease = this.#deviceConnectionLeases.get(envId);
-    if (peer && (this.#revokedDeviceIds.has(envId) || !this.#remoteConnectionsEnabled || lease !== undefined && !sameToken(peer.connectionLease, lease))) throw new Error("Computer preview device authorization changed");
+    if (peer && (this.#revokedDeviceIds.has(envId) || !this.#remoteConnectionsEnabled || !this.#deviceConnectionLeases.acceptsActive(envId, peer.connectionLease))) throw new Error("Computer preview device authorization changed");
     const subscriptionId = randomBytes(16).toString("hex");
     const preview: { envId: string; ws?: WebSocket; lease?: string; listener: (update: ComputerPreviewUpdate) => void; stop?: () => void } = { envId, ...(peer?.ws ? { ws: peer.ws, lease: peer.connectionLease } : {}), listener };
     this.#computerPreviews.set(subscriptionId, preview);
@@ -1901,8 +1884,7 @@ export class EnvManager {
     if (!descriptor?.online || !descriptor.capabilities.includes("agent-browser")) return false;
     if (this.isLocalEnv(envId)) return this.#localComputer?.sendPreviewInput(target, event) ?? false;
     const peer = this.#wsPeers.get(envId);
-    const lease = this.#deviceConnectionLeases.get(envId);
-    if (!peer?.ws || peer.ws.readyState !== peer.ws.OPEN || this.#revokedDeviceIds.has(envId) || !this.#remoteConnectionsEnabled || (lease !== undefined && !sameToken(peer.connectionLease, lease))) return false;
+    if (!peer?.ws || peer.ws.readyState !== peer.ws.OPEN || this.#revokedDeviceIds.has(envId) || !this.#remoteConnectionsEnabled || !this.#deviceConnectionLeases.acceptsActive(envId, peer.connectionLease)) return false;
     try { this.#sendControl(peer.ws, { type: "hub.computer_preview_input", target, event }); return true; }
     catch { return false; }
   }
@@ -2217,7 +2199,11 @@ export class EnvManager {
   }
 
   #displayDescriptor(descriptor: EnvNodeDescriptor): EnvNodeDescriptor {
-    return { ...descriptor, name: this.#deviceDisplayNames.get(descriptor.id) ?? descriptor.name };
+    return {
+      ...descriptor,
+      name: this.#deviceDisplayNames.get(descriptor.id) ?? descriptor.name,
+      ...(descriptor.publicIps ? { publicIps: [...descriptor.publicIps] } : {}),
+    };
   }
 
   /** Pick default environment ID when dispatch omits `envId`: prefer active remote if local disabled, else local envId or first online. */
@@ -2275,6 +2261,7 @@ export class EnvManager {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#relay.close("Env manager closed");
     for (const id of this.#computerPreviews.keys()) this.#endComputerPreview(id, { state: "closed" });
     this.#deviceConnectionLeases.clear();
     this.setAndroidNotificationClassifier(undefined);

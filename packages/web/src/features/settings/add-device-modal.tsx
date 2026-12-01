@@ -11,7 +11,8 @@ import type {
 } from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
-import { buildDeviceSshAddRequest, deviceApi, isShareableHubUrl } from "./device-api";
+import { deviceInvitationAddresses, shareableInvitationOrigin } from "./device-addresses";
+import { buildDeviceSshAddRequest, deviceApi } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
 import { MobilePairingPanel } from "./mobile-pairing-panel";
 import "./add-device-modal.css";
@@ -115,14 +116,18 @@ export function AddDeviceModal({
   const [error, setError] = useState<string>();
   const [now, setNow] = useState(Date.now());
   const inviteRef = useRef<DeviceInvitation | undefined>(undefined);
+  const pinnedSelection = useRef<string | undefined>(undefined);
   const requestRef = useRef<AbortController | null>(null);
   const sshJobRunning = Boolean(activeSshJob && (activeSshJob.status === "running" || activeSshJob.status === "cancelling"));
-  const addresses = view.hubUrls.filter(isShareableHubUrl);
+  const addresses = deviceInvitationAddresses(view);
   const targetId = mode === "command" ? invitation?.deviceId : mode === "mobile" ? mobileDeviceId : sshDeviceId;
   const target = view.devices.find((device) => device.id === targetId);
   const connected = target?.status === "online";
   const expired = !!invitation && now >= invitation.expiresAt && !connected;
-  const addressValid = isShareableHubUrl(hubUrl.trim());
+  const trimmedHubUrl = hubUrl.trim();
+  const shareableOrigin = shareableInvitationOrigin(trimmedHubUrl);
+  const selectedAddress = addresses.find((address) => address.url === shareableOrigin);
+  const addressValid = customAddress ? !!shareableOrigin : !!selectedAddress;
   const sshProgress = activeSshJob
     ? { stage: activeSshJob.stage, startedAt: activeSshJob.startedAt }
     : undefined;
@@ -138,6 +143,12 @@ export function AddDeviceModal({
   const selectedSsh = sshState.eligible.find((item) => item.id === selectedConnectionId);
   const vaultUnavailable = Boolean(connections && !connections.vault.available);
   const sshSupported = view.sshSupported !== false;
+
+  useEffect(() => {
+    // A refresh can remove a managed route while the same custom URL is still in the field.
+    if (open && selectedAddress?.requirePinned) pinnedSelection.current = shareableOrigin;
+    else if (!open || pinnedSelection.current !== shareableOrigin) pinnedSelection.current = undefined;
+  }, [open, selectedAddress?.requirePinned, shareableOrigin]);
 
   const cancelInvitation = async () => {
     const current = inviteRef.current;
@@ -156,7 +167,7 @@ export function AddDeviceModal({
 
   useEffect(() => {
     if (!open) return;
-    const initial = view.hubUrls.find(isShareableHubUrl) ?? "";
+    const initial = addresses[0]?.url ?? "";
     setHubUrl(initial);
     setCustomAddress(!initial);
     setName("");
@@ -287,12 +298,13 @@ export function AddDeviceModal({
 
   const validateAddress = () => {
     if (addressValid) return true;
-    setError(t("请输入其他设备可访问的主机地址，不能使用 localhost 或回环地址。", "Enter a host URL reachable by other devices. Do not use localhost or a loopback address."));
+    setError(t("请选择或输入其他设备可访问的 HTTP 或 HTTPS 地址。", "Select or enter an HTTP or HTTPS URL reachable by other devices."));
     return false;
   };
 
   const generate = async () => {
     if (busy || !validateAddress()) return;
+    const requirePinned = selectedAddress?.requirePinned || (shareableOrigin !== undefined && pinnedSelection.current === shareableOrigin);
     setBusy("invite");
     setError(undefined);
     const controller = new AbortController();
@@ -300,9 +312,14 @@ export function AddDeviceModal({
     try {
       await cancelInvitation();
       setInvitation(undefined);
-      const next = await deviceApi.invite(hubUrl.trim(), name.trim() || undefined, controller.signal);
+      const next = await deviceApi.invite(trimmedHubUrl, name.trim() || undefined, controller.signal,
+        requirePinned ? { requirePinned: true } : undefined);
       if (controller.signal.aborted) return;
       inviteRef.current = next;
+      if (requirePinned && !next.joinInstruction) {
+        await cancelInvitation();
+        throw new Error(t("主机未返回钉扎邀请，请更新主机后重试。", "Update the host to generate a pinned invitation."));
+      }
       setInvitation(next);
       setNow(Date.now());
       await onRefresh();
@@ -384,7 +401,10 @@ export function AddDeviceModal({
     setError(undefined);
   };
 
-  const command = platform === "windows" ? invitation?.windowsCommand : invitation?.command;
+  const offerInstalled = invitation ? !!invitation.joinInstruction : !!selectedAddress?.requirePinned;
+  const format = platform === "kulo" && !offerInstalled ? "posix" : platform;
+  const formatLabel = offerInstalled ? t("命令格式", "Command format") : t("目标系统", "Target system");
+  const command = format === "kulo" ? invitation?.joinInstruction : format === "windows" ? invitation?.windowsCommand : invitation?.command;
   const waiting = !!targetId && !connected && !expired && !target?.error;
   const fieldsDisabled = !!busy || !!invitation || !!sshDeviceId;
   const expiryLabel = invitation ? new Date(invitation.expiresAt).toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit" }) : "";
@@ -413,29 +433,30 @@ export function AddDeviceModal({
                   </Alert>}
                   <Tabs.Panel id="command" className="kulo-add-device-panel kulo-form-stack">
                     <div className="kulo-form-grid">
-                      {addresses.length > 0 && !customAddress ? (
-                        <Select className="kulo-form-field" variant="secondary" fullWidth value={hubUrl} isDisabled={fieldsDisabled} onChange={(value) => {
+                      {!customAddress ? (
+                        <Select className="kulo-form-field" variant="secondary" fullWidth value={addressValid ? hubUrl : null} placeholder={t("选择主机地址", "Select a host URL")} isDisabled={fieldsDisabled} onChange={(value) => {
                           if (value === "custom") { setCustomAddress(true); changeTarget(setHubUrl, ""); }
                           else if (value) changeTarget(setHubUrl, String(value));
                         }}>
                           <Label>{t("主机地址", "Host URL")}</Label>
                           <Select.Trigger><Select.Value className="kulo-add-device-address-value" /><Select.Indicator /></Select.Trigger>
                           <Select.Popover><ListBox aria-label={t("主机地址", "Host URL")}>
-                            {addresses.map((address) => <ListBox.Item key={address} id={address} textValue={address}>{address}<ListBox.ItemIndicator /></ListBox.Item>)}
+                            {addresses.map(({ url, label }) => <ListBox.Item key={url} id={url} textValue={label}>{label}<ListBox.ItemIndicator /></ListBox.Item>)}
                             <ListBox.Item id="custom" textValue={t("自定义地址", "Custom URL")}>{t("自定义地址", "Custom URL")}</ListBox.Item>
                           </ListBox></Select.Popover>
                         </Select>
                       ) : (
                         <TextField className="kulo-form-field" variant="secondary" fullWidth value={hubUrl} onChange={(value) => changeTarget(setHubUrl, value)} isDisabled={fieldsDisabled} isInvalid={!!hubUrl && !addressValid}>
                           <Label>{t("主机地址", "Host URL")}</Label><Input placeholder="http://192.168.1.10:7788" autoCapitalize="off" autoCorrect="off" spellCheck={false} />
-                          <FieldError>{t("请使用其他设备可访问的 HTTP 地址", "Use an HTTP URL reachable by other devices")}</FieldError>
+                          <FieldError>{t("请使用其他设备可访问的 HTTP 或 HTTPS 地址", "Use an HTTP or HTTPS URL reachable by other devices")}</FieldError>
                         </TextField>
                       )}
-                      <Select className="kulo-form-field" variant="secondary" fullWidth value={platform} isDisabled={!!busy} onChange={(value) => value && setPlatform(String(value))}>
-                        <Label>{t("目标系统", "Target system")}</Label><Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
-                        <Select.Popover><ListBox aria-label={t("目标系统", "Target system")}>
+                      <Select className="kulo-form-field" variant="secondary" fullWidth value={format} isDisabled={!!busy} onChange={(value) => value && setPlatform(String(value))}>
+                        <Label>{formatLabel}</Label><Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+                        <Select.Popover><ListBox aria-label={formatLabel}>
                           <ListBox.Item id="posix" textValue="macOS / Linux">macOS / Linux<ListBox.ItemIndicator /></ListBox.Item>
                           <ListBox.Item id="windows" textValue="Windows PowerShell">Windows PowerShell<ListBox.ItemIndicator /></ListBox.Item>
+                          {offerInstalled && <ListBox.Item id="kulo" textValue={t("已安装 Kulo", "Kulo installed")}>{t("已安装 Kulo", "Kulo installed")}<ListBox.ItemIndicator /></ListBox.Item>}
                         </ListBox></Select.Popover>
                       </Select>
                     </div>

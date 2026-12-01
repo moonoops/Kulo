@@ -11,11 +11,13 @@ import type {
   InterconnectedDevice,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
+import { DeviceTypeIcon, WatchConnectionBadge, deviceDisplayKind } from "../../components/device-identity";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { AddDeviceModal } from "./add-device-modal";
 import { ApnsPushSection } from "./apns-push-section";
 import { JoinDeviceModal } from "./join-device-modal";
+import { PublicAccessModal, publicAccessBadge } from "./public-access-modal";
 import { deviceApi } from "./device-api";
 import { deviceAddresses } from "./device-addresses";
 import { copyDeviceText } from "./device-clipboard";
@@ -25,18 +27,9 @@ import "./device-interconnection.css";
 
 const statusLabels = () => ({ online: t("在线", "Online"), offline: t("离线", "Offline"), pending: t("等待接入", "Awaiting connection") });
 
-function isMobileDevice(device: InterconnectedDevice): boolean {
-  if (device.deviceKind === "ios" || device.deviceKind === "android") return true;
-  const platform = device.info?.platform?.toLowerCase();
-  return platform === "ios" || platform === "android";
-}
-
 function deviceSystem(device: InterconnectedDevice): string {
-  if (!device.info) {
-    if (device.deviceKind === "ios") return "iOS";
-    if (device.deviceKind === "android") return "Android";
-    return "";
-  }
+  if (deviceDisplayKind(device) === "watchos") return ["watchOS", device.info?.arch].filter(Boolean).join(" · ");
+  if (!device.info) return "";
   const names: Record<string, string> = {
     darwin: "macOS",
     macos: "macOS",
@@ -124,6 +117,7 @@ function DeviceCard({
   actionBusy,
   promoteCandidate,
   onRename,
+  onPublicAccess,
   onRemove,
   onSetStandby,
   onUnsetStandby,
@@ -136,6 +130,7 @@ function DeviceCard({
   actionBusy?: boolean;
   promoteCandidate?: ClusterFailoverCandidate;
   onRename: () => void;
+  onPublicAccess: () => void;
   onRemove: () => void;
   onSetStandby: () => void;
   onUnsetStandby: () => void;
@@ -146,6 +141,11 @@ function DeviceCard({
   const isPrimary = device.kind === "local" || device.clusterRole === "primary";
   const isStandby = !isPrimary && device.clusterRole === "standby";
   const isCurrent = device.id === view.currentDeviceId;
+  const deviceKind = deviceDisplayKind(device);
+  const isWatch = deviceKind === "watchos";
+  const companion = isWatch && device.companionDeviceId
+    ? view.devices.find((candidate) => candidate.id === device.companionDeviceId)
+    : undefined;
   const roleBase = isPrimary
     ? t("主机", "Host")
     : isStandby
@@ -156,9 +156,16 @@ function DeviceCard({
   const canHandover = Boolean(isStandby && view.canManageStandby && !view.hubError && device.status === "online");
   const canRevokeStandby = Boolean(isStandby && view.canManageStandby && !view.hubError);
   const canPromoteOffline = Boolean(isStandby && view.hubError && promoteCandidate?.reachable && promoteCandidate?.canPromote && onPromote);
+  const canManageDevices = view.canManageHub ?? true;
+  const canConfigurePublic = Boolean(view.canManagePublicAccess) && (isPrimary ||
+    (deviceKind === "computer" && (device.publicRelayCapable || device.publicAccess?.enabled)));
+  const publicAction = isPrimary ? t("公网直连设置", "Public connection settings") : t("公网中继设置", "Public relay settings");
+  const publicStatus = device.publicAccess?.enabled && (isPrimary || device.status === "online") ? device.publicAccessStatus : undefined;
+  const badge = publicAccessBadge(publicStatus, isPrimary);
 
   const handleMenuAction = (key: Key) => {
     if (key === "rename") onRename();
+    else if (key === "public-access") onPublicAccess();
     else if (key === "set-standby") onSetStandby();
     else if (key === "unset-standby") onUnsetStandby();
     else if (key === "handover") onHandover();
@@ -169,13 +176,15 @@ function DeviceCard({
     <Card.Header className="kulo-device-card-header">
       <div className="kulo-device-card-role">
         <span>{role}</span>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
           {isStandby && !view.hubError && <StandbySyncBadge syncStatus={device.syncStatus} />}
           <DeviceStatus status={device.status} />
+          {badge && <Chip size="sm" variant="soft" color={badge.color}><Chip.Label>{badge.label}</Chip.Label></Chip>}
+          {isWatch && device.status === "online" && <WatchConnectionBadge mode={device.connectionMode} />}
         </div>
       </div>
-      <div className="kulo-device-card-identity">
-        <div className="kulo-device-icon"><KuloIcon name={isMobileDevice(device) ? "smartphone" : "devices"} size={22} /></div>
+      <div className="kulo-device-card-identity" data-device-kind={deviceKind}>
+        <div className="kulo-device-icon"><DeviceTypeIcon kind={deviceKind} size={22} /></div>
         <Card.Title className="kulo-device-card-name" title={device.name}>{device.name}</Card.Title>
         <div className="kulo-device-actions">
           {canPromoteOffline && (
@@ -183,17 +192,17 @@ function DeviceCard({
               {t("切为主机", "Switch to host")}
             </Button>
           )}
-          <Button size="sm" isIconOnly variant="ghost" isDisabled={disabled} aria-label={t(`修改${device.name}的${isPrimary ? "主机" : "设备"}名称`, `Rename ${isPrimary ? "host" : "device"} ${device.name}`)} onPress={onRename}><KuloIcon name="edit" size={16} /></Button>
-          {!isPrimary && <Dropdown>
+          {(canManageDevices || canConfigurePublic || canGrantStandby || canRevokeStandby) && <Dropdown>
             <Button size="sm" isIconOnly variant="ghost" isDisabled={disabled} aria-label={t(`${device.name}操作`, `Actions for ${device.name}`)}><KuloIcon name="more" size={18} /></Button>
             <Dropdown.Popover placement="bottom end">
               <Dropdown.Menu aria-label={t(`${device.name}操作`, `Actions for ${device.name}`)} onAction={handleMenuAction}>
-                <Dropdown.Item id="rename" textValue={t("重命名", "Rename")}><Label>{t("重命名", "Rename")}</Label></Dropdown.Item>
+                {canManageDevices && <Dropdown.Item id="rename" textValue={t("重命名", "Rename")}><Label>{t("重命名", "Rename")}</Label></Dropdown.Item>}
+                {canConfigurePublic && <Dropdown.Item id="public-access" textValue={publicAction}><Label>{publicAction}</Label></Dropdown.Item>}
                 {canGrantStandby && <Dropdown.Item id="set-standby" textValue={t("设为备用主机", "Set as standby host")}><Label>{t("设为备用主机", "Set as standby host")}</Label></Dropdown.Item>}
                 {canHandover && <Dropdown.Item id="handover" textValue={t("切换为主机", "Switch to host")}><Label>{t("切换为主机", "Switch to host")}</Label></Dropdown.Item>}
                 {canRevokeStandby && <Dropdown.Item id="unset-standby" textValue={t("取消备用主机", "Remove standby role")}><Label>{t("取消备用主机", "Remove standby role")}</Label></Dropdown.Item>}
-                <Separator />
-                <Dropdown.Item id="remove" textValue={t("移除设备", "Remove device")}><Label>{t("移除设备", "Remove device")}</Label></Dropdown.Item>
+                {!isPrimary && canManageDevices && <Separator />}
+                {!isPrimary && canManageDevices && <Dropdown.Item id="remove" textValue={t("移除设备", "Remove device")}><Label>{t("移除设备", "Remove device")}</Label></Dropdown.Item>}
               </Dropdown.Menu>
             </Dropdown.Popover>
           </Dropdown>}
@@ -201,12 +210,16 @@ function DeviceCard({
       </div>
     </Card.Header>
     <Card.Content>
-      {device.info ? <dl className="kulo-device-specs">
+      {device.info || isWatch ? <dl className="kulo-device-specs">
         <div><dt>{t("系统", "System")}</dt><dd>{deviceSystem(device)}</dd></div>
-        {device.info.cpu && <div><dt>{t("处理器", "Processor")}</dt><dd>{device.info.cpu}</dd></div>}
+        {device.info?.cpu && <div><dt>{t("处理器", "Processor")}</dt><dd>{device.info.cpu}</dd></div>}
         {deviceMemory(device) && <div><dt>{t("内存", "Memory")}</dt><dd>{deviceMemory(device)}</dd></div>}
+        {isWatch && device.companionDeviceId && <div className="col-span-full">
+          <dt>{t("关联 iPhone", "Paired iPhone")}</dt><dd>{companion?.name ?? t("名称未知", "Name unavailable")}</dd>
+        </div>}
       </dl> : <p className="text-sm text-muted">{t("等待设备信息", "Waiting for device information")}</p>}
       {device.error && <p role="alert" className="break-words text-xs text-danger">{device.error}</p>}
+      {publicStatus?.state === "unreachable" && publicStatus.error && <p className="truncate text-xs text-danger" title={publicStatus.error}>{publicStatus.error}</p>}
       {isStandby && device.syncStatus?.state === "error" && device.syncStatus.error && (
         <p role="alert" className="break-words text-xs text-danger">{device.syncStatus.error}</p>
       )}
@@ -247,6 +260,7 @@ export function MachinesModule({
   const [busy, setBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
+  const [publicAccessId, setPublicAccessId] = useState<string>();
   const [rename, setRename] = useState<InterconnectedDevice>();
   const [name, setName] = useState("");
   const [renameError, setRenameError] = useState<string>();
@@ -415,6 +429,7 @@ export function MachinesModule({
   });
   const remoteDevices = view?.devices.filter((device) => !isHostDevice(device)) ?? [];
   const currentDevice = view?.devices.find((device) => device.id === view.currentDeviceId);
+  const publicAccessDevice = view?.devices.find((device) => device.id === publicAccessId);
   const mode = !view?.enabled ? t("单机模式", "Standalone mode") : view.role === "joined" ? t(`已连接主机 ${view.hubName}`, `Connected to host ${view.hubName}`) : t("本机作为主机", "This device is the host");
   const renameKind = rename && (rename.kind === "local" || rename.clusterRole === "primary") ? t("主机", "Host") : t("设备", "Device");
   const error = actionError ?? loadingError;
@@ -432,6 +447,7 @@ export function MachinesModule({
         actionBusy={busy}
         promoteCandidate={candidate}
         onRename={() => { setRename(device); setName(device.name); setRenameError(undefined); }}
+        onPublicAccess={() => setPublicAccessId(device.id)}
         onRemove={() => { setConfirm({ kind: "remove", device }); setConfirmError(undefined); }}
         onSetStandby={() => void setStandby(device, true)}
         onUnsetStandby={() => { setConfirm({ kind: "unset-standby", device }); setConfirmError(undefined); }}
@@ -502,7 +518,7 @@ export function MachinesModule({
               </Card>}
             </div>
           </SettingsSection>}
-          {view.enabled && !view.hubError && view.canManageHub && currentDevice && currentDevice.kind !== "ssh" && !isMobileDevice(currentDevice) &&
+          {view.enabled && !view.hubError && view.canManageHub && currentDevice && currentDevice.kind !== "ssh" && deviceDisplayKind(currentDevice) === "computer" &&
             <ApnsPushSection key={`${view.hubId}/${view.currentDeviceId}`} />}
           <AddDeviceModal
             open={addOpen}
@@ -515,6 +531,8 @@ export function MachinesModule({
             onRefresh={refresh}
           />
           <JoinDeviceModal open={joinOpen} onClose={() => setJoinOpen(false)} onJoined={handleJoined} />
+          {view.canManagePublicAccess && publicAccessDevice && <PublicAccessModal key={publicAccessDevice.id} device={publicAccessDevice} view={view}
+            onClose={() => setPublicAccessId(undefined)} onSaved={(next) => { requestRef.current?.abort(); setView(next); }} />}
         </>
       )}
       <Modal isOpen={!!rename} onOpenChange={(open) => { if (!open && !busy) setRename(undefined); }}>
@@ -557,6 +575,8 @@ export function MachinesModule({
                 ? t("正在执行的远程任务将被中断，已添加的设备会保留。", "Running remote tasks will be interrupted. Added devices will be kept.")
                 : confirm?.kind === "unset-standby"
                   ? t("将停止同步并清除该设备上的备用数据，设备仍保留在互联列表中。", "Syncing will stop and standby data on that device will be cleared. The device stays paired.")
+                  : confirm?.kind === "remove" && deviceDisplayKind(confirm.device) === "watchos"
+                    ? t("将解除这只 Apple Watch 与主机的配对。", "This will unpair this Apple Watch from the host.")
                   : confirm?.kind === "remove" && confirm.force
                     ? t("这台设备上正在执行的任务将被中断，执行连接和界面访问将被撤销。", "Running tasks on this device will be interrupted. Execution connections and interface access will be revoked.")
                     : t("这台设备的执行连接和界面访问将被撤销。", "Execution connections and interface access for this device will be revoked.")

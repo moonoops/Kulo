@@ -16,6 +16,7 @@ interface Closable { close(): Promise<unknown>; probeConnection?(): void }
 export interface RuntimeResources {
   server?: Closable;
   hub?: Closable;
+  publicIngress?: { stop(): Promise<void> };
 }
 
 /** Always close the Hub even if closing the listener failed. */
@@ -23,9 +24,9 @@ export function createRuntimeShutdown(resources: RuntimeResources): () => Promis
   let closing: Promise<void> | undefined;
   return () => closing ??= (async () => {
     const errors: unknown[] = [];
-    for (const resource of [resources.server, resources.hub]) {
-      if (!resource) continue;
-      try { await resource.close(); }
+    const { server, hub, publicIngress } = resources;
+    for (const close of [() => server?.close(), () => hub?.close(), () => publicIngress?.stop()]) {
+      try { await close(); }
       catch (error) { errors.push(error); }
     }
     if (errors.length) throw new AggregateError(errors, "Kulo 后台服务未能完整关闭。");
@@ -138,7 +139,7 @@ export async function runDesktopRuntime(): Promise<void> {
 
   try {
     // Imports that discover credentials or configuration run only after isolation is established.
-    const { claimKuloRuntime, DeviceRoleTransitions, readPeerConfig, startDevicePeer } = await import("@kulo/env");
+    const { claimKuloRuntime, DeviceRoleTransitions, PublicIngressManager, readPeerConfig, startDevicePeer } = await import("@kulo/env");
     const {
       createStandbyHostBridge,
       getClusterProtectedPaths,
@@ -148,6 +149,8 @@ export async function runDesktopRuntime(): Promise<void> {
     } = await import("@kulo/hub");
     if (stopping) return;
     runtimeOwner = claimKuloRuntime(paths.stateDir);
+    const publicIngress = new PublicIngressManager();
+    resources.publicIngress = publicIngress;
     const clusterPaths = resolveClusterPaths(paths.dataDir, {
       hubStateDir: paths.stateDir,
       peerConfigPath: paths.peerConfigPath,
@@ -156,11 +159,13 @@ export async function runDesktopRuntime(): Promise<void> {
     await recoverInterruptedClusterTransition(clusterPaths);
 
     const startPeerRuntime = async (peerConfig: DevicePeerConfig) => {
+      if (!peerConfig.publicAccess?.enabled || peerConfig.publicAccess.allowRelay === false) await publicIngress.stop();
       await closeActiveResources();
       activePeer = peerConfig;
       mcpAppSandboxOrigin = undefined;
       const peer = await startDevicePeer(peerConfig, {
         runtimeOwner,
+        publicIngress,
         port: activePort,
         configPath: paths.peerConfigPath,
         authToken: token,
@@ -202,25 +207,33 @@ export async function runDesktopRuntime(): Promise<void> {
         } } : {}),
       } });
       resources.hub = hub;
-      hub.envManager.protectPaths([
-        path.dirname(paths.peerConfigPath),
-        path.join(paths.dataDir, "chromium"),
-        ...clusterProtectedPaths,
-      ]);
-      const server: KuloHubServer = await startKuloHubServer(hub, {
-        runtimeOwner,
-        port: activePort,
-        webDistDir: options.webDir,
-        peerConfigPath: paths.peerConfigPath,
-        peerRootDir: paths.workspaceDir,
-        roleTransitions: roles,
-        clusterPaths,
-      });
-      resources.server = server;
-      activePort = server.port;
-      mcpAppSandboxOrigin = server.mcpAppSandboxOrigin;
-      saveDesktopRuntimePort(paths, activePort);
-      return server.url;
+      try {
+        hub.envManager.protectPaths([
+          path.dirname(paths.peerConfigPath),
+          path.join(paths.dataDir, "chromium"),
+          ...clusterProtectedPaths,
+        ]);
+        const server: KuloHubServer = await startKuloHubServer(hub, {
+          runtimeOwner,
+          publicIngress,
+          port: activePort,
+          webDistDir: options.webDir,
+          peerConfigPath: paths.peerConfigPath,
+          peerRootDir: paths.workspaceDir,
+          roleTransitions: roles,
+          clusterPaths,
+        });
+        resources.server = server;
+        saveDesktopRuntimePort(paths, server.port);
+        activePort = server.port;
+        mcpAppSandboxOrigin = server.mcpAppSandboxOrigin;
+        return server.url;
+      } catch (error) {
+        const message = safeMessage(error);
+        await closeActiveResources();
+        if (error instanceof Error && message === error.message) throw error;
+        throw new Error(message, { cause: error });
+      }
     };
 
     roles = new DeviceRoleTransitions({

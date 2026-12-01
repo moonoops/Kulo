@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button, Dropdown, Label, Separator } from "@heroui/react";
 import { canTargetEnvForExecution, type DeviceInterconnectionView, type EnvNodeDescriptor } from "@kulo/protocol";
-import { DeviceName, DevicePresence, formatDeviceLabel, orderDevices } from "../../components/device-identity";
+import { DeviceName, DevicePresence, formatDeviceLabel, orderDevices, watchDeviceIds } from "../../components/device-identity";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { deviceApi } from "../settings/device-api";
@@ -57,8 +57,10 @@ export function ChatTargetDeviceMenu({
 
   const resolvedCurrentDeviceId = currentDeviceId ?? (deviceView?.currentDeviceKnown === true ? deviceView.currentDeviceId : undefined);
   const knownNames = new Map(deviceView?.devices.map((device) => [device.id, device.name]) ?? []);
+  const watches = watchDeviceIds(deviceView?.devices, envs);
+  const selectedWatch = watches.has(normalizedSelectedId);
   const displayEnvs = envs
-    .filter((env) => canTargetEnvForExecution(env) || (normalizedSelectedId && env.id === normalizedSelectedId))
+    .filter((env) => !watches.has(env.id) && (canTargetEnvForExecution(env) || env.id === normalizedSelectedId))
     .map((env) => ({ ...env, name: knownNames.get(env.id) ?? env.name }));
   const sorted = sortTargetDevices(displayEnvs, resolvedCurrentDeviceId);
   const selectedDevice = normalizedSelectedId ? sorted.find((env) => env.id === normalizedSelectedId) : undefined;
@@ -68,14 +70,12 @@ export function ChatTargetDeviceMenu({
   const fallbackDeviceName = normalizedSelectedId
     ? resolveTargetDeviceFallbackName(normalizedSelectedId, knownNames)
     : "";
-  const selectedLabel = selectedDevice
-    ? formatDeviceLabel(selectedDevice.name, isCurrent(selectedDevice.id))
+  const selectedLabel = selectedWatch ? t("请重新选择设备", "Choose another device")
+    : selectedDevice ? formatDeviceLabel(selectedDevice.name, isCurrent(selectedDevice.id))
     : fallbackDeviceName || t("自动", "Auto");
-  const triggerTitle = selectedDevice
-    ? `${selectedLabel} · ${selectedDevice.online ? t("在线", "Online") : t("离线", "Offline")}`
-    : fallbackDeviceName
-      ? `${fallbackDeviceName} · ${t("离线", "Offline")}`
-      : t("自动", "Auto");
+  const triggerTitle = normalizedSelectedId && !selectedWatch
+    ? `${selectedLabel} · ${selectedDevice?.online ? t("在线", "Online") : t("离线", "Offline")}`
+    : selectedLabel;
   const selectedKey = normalizedSelectedId ? `device:${normalizedSelectedId}` : AUTO_DEVICE_KEY;
   const disabledKeys = sorted
     .filter((env) => !env.online && env.id !== normalizedSelectedId)
@@ -98,8 +98,8 @@ export function ChatTargetDeviceMenu({
             </span>
             <DevicePresence online={selectedDevice.online} showOnlineText={false} />
           </> : normalizedSelectedId ? <>
-            <span className="hidden min-w-0 truncate sm:inline">{fallbackDeviceName}</span>
-            <DevicePresence online={false} showOnlineText={false} />
+            <span className="hidden min-w-0 truncate sm:inline">{selectedLabel}</span>
+            {!selectedWatch && <DevicePresence online={false} showOnlineText={false} />}
           </> : (
             <span className="hidden min-w-0 truncate sm:inline">{t("自动", "Auto")}</span>
           )}
@@ -111,7 +111,7 @@ export function ChatTargetDeviceMenu({
           className="kulo-navigation-menu"
           aria-label={t("执行设备", "Target device")}
           selectionMode="single"
-          selectedKeys={new Set([selectedKey])}
+          selectedKeys={selectedWatch ? [] : [selectedKey]}
           disabledKeys={disabledKeys}
           onAction={(key) => {
             const value = String(key);
@@ -123,7 +123,7 @@ export function ChatTargetDeviceMenu({
             <Label className="kulo-navigation-menu-label">{t("自动", "Auto")}</Label>
           </Dropdown.Item>
           <Separator />
-          {normalizedSelectedId && !selectedDevice && (
+          {normalizedSelectedId && !selectedDevice && !selectedWatch && (
             <Dropdown.Item
               id={`device:${normalizedSelectedId}`}
               textValue={fallbackDeviceName}
