@@ -23,7 +23,7 @@ export type {
   WorkerReportRecord,
   WorkerReportState,
 } from "./ticket-types.js";
-export const KULO_VERSION = "0.1.11";
+export const KULO_VERSION = "0.1.12";
 
 export type ActionConfirmationKind =
   | "customization_validate"

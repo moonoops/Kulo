@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.1.12 (2026-12-03)
+
+全面构建 Kulo 跨端互联、离线隐私推送与全量健康/运动档案生态：推出三路离线推送与 E2EE 盲中继架构（直连 APNs HTTP/2、独立 Apache-2.0 盲中继服务 `@kulo/push-relay` 与 Bark/ntfy/Webhook 外部推送通道）、升级 Apple Health v2 同步与多源运动训练档案（个人档案、动态基线、30 天热时序、训记连接器、CSV/截图提取与 Apple Health 融合）、新增独立 watchOS 客户端与 v2 多路径公网/中继互联，并细化移动端 HTTP 权限控制、异步 SSH 接入任务与主会话定时打卡调度（`v0.1.12`）。
+
+### Three-Way Offline Push & E2EE Blind Relay
+
+- **APNs 直连 HTTP/2 与端到端加密盲中继（`@kulo/push-relay`、`@kulo/protocol`、`@kulo/hub`、`@kulo/web`）**
+  - 新增独立 Apache-2.0 包 `packages/push-relay`（同时支持 Node.js 22 / Docker 与 Cloudflare Workers + Durable Objects）：基于 Apple App Attest 校验发放 90 天加密密封中继令牌，中继层仅转发定长密文信封与通用本地化模板，零明文可见。
+  - Hub 新增 `apns-e2ee.ts`、`apns-dispatch-queue.ts`、`apns-relay-sender.ts`、`apns-relay-store.ts`、`push-coordinator.ts` 与 `push-privacy.ts`：支持 AES-256-GCM 负载加密、盲化 `collapse-id` 聚合、Presence 在线快路径抑噪与锁库冷启动自愈。
+- **外部离线推送通道与出站安全守卫（`@kulo/protocol`、`@kulo/hub`、`@kulo/web`）**
+  - 新增 `push-channels-store.ts`、`push-channels-runtime.ts`、`push-channel-adapters/{bark,ntfy,webhook}.ts`、`push-outbound-guard.ts` 与 `http/push-channels-routes.ts`：支持自动识别 Bark / ntfy / Webhook 地址、配置加密落盘与热备集群同步、`fallback_when_no_apns` / `always_offline` 双路由模式，以及出站目标防 SSRF 与敏感地址拦截。
+  - Web 设置页新增 `push-channels-section.tsx`、`push-channel-modal.tsx` 并全面重构 `apns-push-section.tsx`。
+
+### Apple Health v2, Athletic Training Archive & Proactive Check-Ins
+
+- **Apple HealthKit v2 全量健康档案与动态基线（`@kulo/protocol`、`@kulo/hub`、`@kulo/web`）**
+  - 升级 `apple-health-schema.ts`、`apple-health-profile.ts`、`apple-health-baselines.ts`、`apple-health-queries.ts` 与 `apple-health-service.ts`：支持 v2 幂等增量同步协议、30 天高频热时序、`lifestyle` 扩展维度、个人健康档案与动态基线计算、流式导入及热备集群 v1/v2 安全迁移与清空水位防护。
+- **多源运动训练档案、训记连接器与运动融合（`@kulo/protocol`、`@kulo/hub`、`@kulo/web`）**
+  - 新增 `health-training-store.ts`、`health-training-extract.ts`、`health-csv-import.ts`、`health-workout-fusion.ts`、`health-activity-taxonomy.ts`、`xunji-connector.ts` 与 `http/health-training-routes.ts`：支持训记训练同步、CSV / 截图训练数据提取，并与 Apple Health 运动记录多源融合去重。
+  - 新增 `health-watch-bridge.ts`、`main-checkin-scheduler.ts`、`tools-health-write.ts` 与 `tools-assistant-watch.ts`，打通健康关注规则、AI 受控写入工具与主会话定时打卡（支持免打扰顺延与过期跳过）；Web 设置页新增 `apple-health-profile-section.tsx` 与 `apple-health-training-section.tsx`。
+
+### Multi-Route Connectivity, Standalone watchOS & Mobile Permissions
+
+- **v2 多路径公网/中继互联与独立 watchOS 客户端支持（`@kulo/protocol`、`@kulo/env`、`@kulo/hub`、`@kulo/web`）**
+  - 支持公网直连与中继多路径路由发现、签名端点动态推送与高优先级自动升切，以及独立 Apple Watch（`watchos`）配对、伴生绑定与连接管理。
+- **细粒度移动端权限、异步 SSH 接入与压缩脱敏加固（`@kulo/hub`、`@kulo/env`、`@kulo/desktop`）**
+  - 补齐移动端 HTTP 精细权限与 iOS 能力路由、异步 SSH 设备部署任务、4 平台 `kulo-connector` 校验清单同步，以及 `compaction-redaction.ts` 上下文压缩凭据脱敏防线。
+
 ## v0.1.11 (2026-11-28)
 
 全面增强 Kulo 的长期运行韧性、零摩擦对话交互与安全生态协同能力：新增额度用尽暂停与原工单同引擎换模续跑、重启自动恢复安全闸门与崩溃熔断、Hub 本机配置发现与无凭据安全导入、预览弹窗内联续聊、零工具单抽屉支线提问（`/btw`）、只读持久化批量扇出（`kulo_batch_dispatch`）、内置 Worker 单向遇卡升模试点及只读内联 MCP Apps 双层跨源沙箱原型，同时修复语音挂断时序、升级 ACP 三态思考强度与只读遥测，并对聊天工具步骤降噪与核心大文件完成系统性瘦身（`v0.1.11`）。
