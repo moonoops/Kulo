@@ -55,15 +55,26 @@ export interface ActiveProactiveWakeInfo {
   data: CoordinatorEventEntryData;
 }
 
+export function isGuardedAutonomousWakeEntry(
+  entry: EntryRecord,
+): entry is EntryRecord & { data: CoordinatorEventEntryData } {
+  return CoordinatorEventEntry.is(entry) &&
+    (entry.data.eventKind === "assistant_proactive_wake" || entry.data.eventKind === "main_scheduled_checkin");
+}
+
+export function isHealthAutonomousWake(data: CoordinatorEventEntryData): boolean {
+  return (data.eventKind === "main_scheduled_checkin" && data.checkinDomain === "health") ||
+    (data.eventKind === "assistant_proactive_wake" && data.triggerSourceApp === "apple-health");
+}
+
 /**
  * True when an `AssistantEntry` contains NO tool calls — i.e., a true turn-end boundary
  * (either a final visible reply or a non-tool-call error/aborted turn).
  */
 export function isNonToolCallAssistantEntry(entry: EntryRecord): boolean {
   if (!AssistantEntry.is(entry)) return false;
-  const msg = entry.model?.[0];
-  if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) return true;
-  return !msg.content.some((part) => part.type === "toolCall");
+  return !entry.model?.some((message) => message.role === "assistant" &&
+    Array.isArray(message.content) && message.content.some((part) => part.type === "toolCall"));
 }
 
 /**
@@ -75,18 +86,21 @@ export function isNonToolCallAssistantEntry(entry: EntryRecord): boolean {
 export function findActiveProactiveWakeInDescending(
   entriesDescending: readonly EntryRecord[],
 ): ActiveProactiveWakeInfo | null {
+  let newestWake: ActiveProactiveWakeInfo | null = null;
   for (const entry of entriesDescending) {
-    if (isNonToolCallAssistantEntry(entry)) return null;
-    if (CoordinatorEventEntry.is(entry) && entry.data.eventKind === "assistant_proactive_wake") {
-      return { wakeEntryId: Number(entry.id), data: entry.data };
-    }
+    if (isNonToolCallAssistantEntry(entry)) break;
+    if (!isGuardedAutonomousWakeEntry(entry)) continue;
+    const wake = { wakeEntryId: Number(entry.id), data: entry.data };
+    // All follow-ups in a batch share one run. The health allowlist applies to that entire run.
+    if (isHealthAutonomousWake(entry.data)) return wake;
+    newestWake ??= wake;
   }
-  return null;
+  return newestWake;
 }
 
 /**
  * Inspects an ascending entry window ending at `upToEntryId` (inclusive) to determine whether
- * the completed reply was attributed to an `assistant_proactive_wake` entry, and whether a
+ * the completed reply was attributed to an autonomous wake entry, and whether a
  * real user input (`UserEntry` / `kulo.user`) also arrived after that wake in the same turn.
  */
 export function findReplyWakeAttribution(
@@ -117,7 +131,7 @@ export function findReplyWakeAttribution(
       seenNewerUser = true;
       continue;
     }
-    if (CoordinatorEventEntry.is(entry) && entry.data.eventKind === "assistant_proactive_wake") {
+    if (isGuardedAutonomousWakeEntry(entry)) {
       return {
         wake: { wakeEntryId: Number(entry.id), data: entry.data },
         hasNewerUserInput: seenNewerUser,
@@ -136,6 +150,7 @@ export function isCriticalSafetyAlert(input: { sourceApp: string; title: string;
 
 export function readOnlyToolsForWakeSource(sourceApp: string): string[] {
   const norm = sourceApp.trim().toLowerCase();
+  if (norm === "apple-health" || norm === "com.apple.health") return ["kulo_apple_health", "kulo_ui_diagram"];
   const tools = ["kulo_assistant_digests", "kulo_assistant_event_read"];
   if (norm.startsWith("lark:") || norm === "com.electron.lark" || norm === "com.bytedance.feishu" || norm === "com.bytedance.lark") {
     tools.push("kulo_lark_bridge");
@@ -154,7 +169,7 @@ export interface ProactiveWakeGuardDeps {
 /**
  * Code-enforced L0-L2 `beforeTool` guardrail mounted onto `kulo-orchestrator-guard`
  * so ALL orchestrator conversations (including legacy/cold topics) stay fail-closed
- * during any untrusted `assistant_proactive_wake` turn.
+ * during event-driven wakes and scheduled check-ins.
  */
 export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps = {}) {
   const maxPropose = deps.maxProposePerWake ?? MAX_PROPOSE_CALLS_PER_WAKE;
@@ -198,24 +213,18 @@ export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps =
       if (cacheKey && runTaintCache.has(cacheKey)) {
         activeWake = runTaintCache.get(cacheKey)!;
       } else {
-        // Scan backward across pages until prior non-tool-call AssistantEntry (bounded to 4 pages = 320 entries).
+        // Recovery starts with an empty cache even when a still-active turn spans many pages.
         activeWake = null;
         let cursor = undefined;
-        for (let pageIdx = 0; pageIdx < 4; pageIdx += 1) {
+        for (;;) {
           const page = await api.entries({ order: "descending" }, 80, cursor, context);
-          let hitBoundary = false;
-          for (const entry of page.items) {
-            if (isNonToolCallAssistantEntry(entry)) {
-              hitBoundary = true;
-              break;
-            }
-            if (CoordinatorEventEntry.is(entry) && entry.data.eventKind === "assistant_proactive_wake") {
-              activeWake = { wakeEntryId: Number(entry.id), data: entry.data };
-              hitBoundary = true;
-              break;
-            }
+          const wake = findActiveProactiveWakeInDescending(page.items);
+          if (wake && isHealthAutonomousWake(wake.data)) {
+            activeWake = wake;
+            break;
           }
-          if (hitBoundary || !page.next) break;
+          activeWake ??= wake;
+          if (!page.next || page.items.some(isNonToolCallAssistantEntry)) break;
           cursor = page.next;
         }
         if (cacheKey) rememberTaint(cacheKey, activeWake);
@@ -228,6 +237,12 @@ export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps =
         ? (call.arguments as Record<string, unknown>)
         : {}) as Record<string, unknown>;
       const wakeKey = activeWake.data.wakeId ?? `entry:${activeWake.wakeEntryId}`;
+
+      if (isHealthAutonomousWake(activeWake.data)) {
+        if (toolName === "tool_search" || toolName === "kulo_apple_health" || toolName === "kulo_ui_diagram" ||
+            (toolName === "kulo_assistant_watch" && args.action === "list")) return undefined;
+        return { block: `健康自主跟进回合仅可查询健康数据、生成当前话题图表、列出关注规则及查找工具。已拦截工具 '${toolName}'。` };
+      }
 
       if (ALWAYS_ALLOWED_PROACTIVE_TOOLS.has(toolName)) {
         return undefined;

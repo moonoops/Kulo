@@ -1,5 +1,5 @@
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import { Socket, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { UserEntry, type ConversationId } from "@earendil-works/pi-durable";
@@ -21,6 +21,16 @@ function gate() {
   let open!: () => void;
   const promise = new Promise<void>(resolve => { open = resolve; });
   return { open, promise };
+}
+
+function parseEvent(raw: string) {
+  const match = /^id: (\d+)\nevent: ([\w.]+)\ndata: (.+)$/su.exec(raw);
+  if (!match) throw new Error("Invalid SSE event");
+  const message = JSON.parse(match[3]!) as HubToClientMessage;
+  expect(match[2]).toBe(message.type);
+  const id = Number(match[1]);
+  expect(Number.isSafeInteger(id)).toBe(true);
+  return { id, message };
 }
 
 function readStream(response: Response, cancel: () => void) {
@@ -46,13 +56,7 @@ function readStream(response: Response, cancel: () => void) {
     let raw = await block();
     while (raw?.startsWith(":")) raw = await block();
     if (!raw) throw new Error("Event stream ended");
-    const match = /^id: (\d+)\nevent: ([\w.]+)\ndata: (.+)$/su.exec(raw);
-    if (!match) throw new Error("Invalid SSE event");
-    const message = JSON.parse(match[3]!) as HubToClientMessage;
-    expect(match[2]).toBe(message.type);
-    const id = Number(match[1]);
-    expect(Number.isSafeInteger(id)).toBe(true);
-    return { id, message };
+    return parseEvent(raw);
   };
   const until = async <T extends HubToClientMessage["type"]>(type: T, matches?: (msg: Extract<HubToClientMessage, { type: T }>) => boolean) => {
     for (;;) {
@@ -74,8 +78,8 @@ const voice = {
   call: { enabled: false, voice: "", modelId: "", hasCredential: false, status: "unverified" },
 } as const;
 
-async function journalServer() {
-  let active = 0, privacy = 0;
+function journal() {
+  let privacy = 0;
   const conversations = new Map([["root", 1], ["alpha", 2], ["beta", 3]]);
   const view = (topicId: string) => {
     const conversationId = conversations.get(topicId);
@@ -92,6 +96,15 @@ async function journalServer() {
   const stream = new ClientEventStream(snapshot, {
     publishCurrentTopicView: async (topic, publish) => { publish(view(topic)); },
   }, () => privacy);
+  const emit = (msg: HubToClientMessage) => stream.broadcast(msg, JSON.stringify(msg));
+  const notify = (id: string) => emit({ type: "hub.notification", event: { id, kind: "reply_completed", topicId: "alpha", createdAt: 1 } });
+  return { stream, snapshot, emit, notify, conversations, markPrivate: () => { privacy++; } };
+}
+
+async function journalServer() {
+  let active = 0;
+  const fixture = journal();
+  const { stream } = fixture;
   const server = http.createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
     const principalId = String(req.headers["x-test-principal"]);
@@ -111,12 +124,40 @@ async function journalServer() {
       signal: controller.signal });
     return readStream(response, () => controller.abort());
   };
-  const emit = (msg: HubToClientMessage) => stream.broadcast(msg, JSON.stringify(msg));
-  const notify = (id: string) => emit({ type: "hub.notification", event: { id, kind: "reply_completed", topicId: "alpha", createdAt: 1 } });
-  return { open, emit, notify, stream, snapshot, conversations, registered: () => active, markPrivate: () => { privacy++; } };
+  return { ...fixture, open, registered: () => active };
 }
 
 describe("client SSE journal", () => {
+  it("queues a push config update behind the initial snapshot and replays it unchanged after reconnect", async () => {
+    const f = journal();
+    cleanup.push(() => f.stream.close());
+    const capture = async (cursor?: number) => {
+      const req = new http.IncomingMessage(new Socket());
+      if (cursor !== undefined) req.headers["last-event-id"] = String(cursor);
+      const res = new http.ServerResponse(req);
+      const frames: string[] = [];
+      vi.spyOn(res, "write").mockImplementation(chunk => { frames.push(String(chunk)); return true; });
+      await f.stream.open(req, res, new URL("http://localhost/api/client/events"), "watch");
+      return frames.map(frame => parseEvent(frame.trimEnd()));
+    };
+    const change = { type: "hub.push_config_updated", updatedAt: 10, pushRelayEnabled: true, directReady: false } as const;
+    const publishSnapshot = f.snapshot.getMockImplementation()!;
+    f.snapshot.mockImplementationOnce(async (...args) => {
+      f.emit(change);
+      return publishSnapshot(...args);
+    });
+    const initial = await capture();
+    expect(initial.map(frame => frame.message)).toEqual([expect.objectContaining({ type: "hub.snapshot" }), change]);
+    expect(initial[1]!.id).toBeGreaterThan(initial[0]!.id);
+    f.stream.disconnect();
+    const offline = { type: "hub.push_config_updated", updatedAt: 11, pushRelayEnabled: false } as const;
+    f.emit(offline);
+    const resumed = await capture(initial[0]!.id);
+    expect(resumed).toEqual([initial[1], { id: expect.any(Number), message: offline }]);
+    expect(resumed[1]!.id).toBeGreaterThan(resumed[0]!.id);
+    expect(f.snapshot).toHaveBeenCalledTimes(1);
+  });
+
   it("replays offline events with stable increasing IDs and binds progress to the authenticated principal, topic and ticket format", async () => {
     const f = await journalServer();
     const query = "?topic=alpha&ticketDeltas=1";

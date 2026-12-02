@@ -4,15 +4,26 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
+import {
+  UserEntry, type EntryRecord, type Extension, type GenerationHooks, type HookApi, type ToolExecutionApi,
+  type ToolExecutionResult, type ToolHookCall, type ToolHooks, type ToolRegistration,
+} from "@earendil-works/pi-durable";
 import { CLUSTER_AUTH_HEADER, generateClusterNodeKeyMaterial, parseClusterAuthHeader, verifyAndDecryptClusterEnvelope } from "@kulo/env";
 import {
-  APPLE_HEALTH_MAX_BATCH_BYTES, AppleHealthClearEpochConflictSchema, AppleHealthClearResponseSchema,
+  APPLE_HEALTH_CATEGORIES, APPLE_HEALTH_MAX_BATCH_BYTES, AppleHealthActivateConflictSchema,
+  AppleHealthActivateResponseSchema, AppleHealthBaselinesSchema, AppleHealthClearEpochConflictSchema, AppleHealthClearResponseSchema,
+  AppleHealthExtConfigSchema, AppleHealthMetricCoverageItemSchema, AppleHealthProfileConflictSchema, AppleHealthProfileSchema,
   AppleHealthImportJobStatusSchema, AppleHealthOwnerConfigSchema, AppleHealthOwnerStatusSchema,
-  AppleHealthSourceSyncStateSchema, AppleHealthSyncBatchResponseSchema, type AppleHealthSyncBatch,
+  AppleHealthSourceSyncStateSchema, AppleHealthSourceSyncStateV2Schema, AppleHealthSyncBatchResponseSchema,
+  AppleHealthSyncBatchResponseV2Schema, AppleHealthSyncBatchV2Schema, MainCheckinListResponseSchema, MainCheckinSchema,
+  type AppleHealthExtConfig, type AppleHealthOwnerConfig, type AppleHealthSourceSyncStateV2, type AppleHealthSyncBatch,
 } from "@kulo/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2 } from "../packages/hub/src/connectors/apple-health-schema.js";
+import { AppleHealthService } from "../packages/hub/src/connectors/apple-health-service.js";
+import { DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
+import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { validateSnapshotForStaging } from "../packages/hub/src/cluster-sync-extras.js";
 import {
   CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_BUILTIN_MEMORY_CAPABILITY, SUPPORTED_STANDBY_SYNC_CAPABILITIES,
@@ -24,7 +35,12 @@ import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush-extrac
 import { MobileConnector } from "../packages/hub/src/mobile-connector.js";
 import { startKuloHubServer } from "../packages/hub/src/server.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { MemoryContextEntry, MemoryContextRevocationEntry } from "../packages/hub/src/builtin-memory-entries.js";
+import { RecentWorkUpdateEntry } from "../packages/hub/src/recent-work-sync.js";
+import { classifyToolAction, finalizeToolActionMeta } from "../packages/hub/src/tool-step-summary.js";
+import { createHealthToolsExtension } from "../packages/hub/src/tools-health.js";
+import { createHealthWriteToolsExtension } from "../packages/hub/src/tools-health-write.js";
 import { isToolSurfaceAllowed, resolveSettingsPreloadedTools, type ToolSurfaceRuntimeState } from "../packages/hub/src/tool-surface.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { openTestHub } from "./helpers/secure-hub.js";
@@ -215,6 +231,10 @@ describe("Apple Health encrypted standby replication", () => {
 });
 
 const healthRoot = "/api/assistant/health";
+const statusSchema = AppleHealthOwnerStatusSchema.extend({
+  ext: AppleHealthExtConfigSchema.optional(), degraded: AppleHealthOwnerConfigSchema.shape.enabled.optional(),
+  degradedReason: AppleHealthActivateConflictSchema.shape.message, syncing: AppleHealthOwnerConfigSchema.shape.enabled.optional(),
+});
 
 function pairedDevice(id: string, platform: "ios" | "watchos" | "android" | "desktop" | "ssh") {
   return {
@@ -227,10 +247,11 @@ function pairedDevice(id: string, platform: "ios" | "watchos" | "android" | "des
   };
 }
 
-async function withHealthServer(run: (fixture: Awaited<ReturnType<typeof openHealthServer>>) => Promise<void>) {
+async function withHealthServer(run: (fixture: Awaited<ReturnType<typeof openHealthServer>>) => Promise<void>,
+  prepare?: (stateDir: string) => void) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-health-http-"));
   try {
-    const fixture = await openHealthServer(dir);
+    const fixture = await openHealthServer(dir, prepare);
     try {
       await run(fixture);
     } finally {
@@ -241,7 +262,7 @@ async function withHealthServer(run: (fixture: Awaited<ReturnType<typeof openHea
   }
 }
 
-async function openHealthServer(dir: string) {
+async function openHealthServer(dir: string, prepare?: (stateDir: string) => void) {
   const peers = {
     first: pairedDevice("device-first", "ios"),
     second: pairedDevice("device-second", "ios"),
@@ -253,6 +274,7 @@ async function openHealthServer(dir: string) {
   };
   const stateDir = path.join(dir, "hub");
   fs.mkdirSync(stateDir, { mode: 0o700 });
+  prepare?.(stateDir);
   fs.writeFileSync(path.join(stateDir, "devices.json"), JSON.stringify({
     version: 1, enabled: true, hubId: randomUUID(), devices: Object.values(peers), revokedIds: [peers.revoked.id],
   }), { mode: 0o600 });
@@ -318,7 +340,9 @@ describe("Apple Health HTTP authorities", () => {
       const ownerRoutes = [
         ["GET", "config"], ["PUT", "config"], ["GET", "status"], ["POST", "clear"], ["POST", "import"],
         ["GET", "import/missing"], ["DELETE", "sources/missing"], ["GET", "summary"], ["GET", "trends"],
-        ["GET", "sleep"], ["GET", "workouts"],
+        ["GET", "sleep"], ["GET", "workouts"], ["GET", "config/ext"], ["PUT", "config/ext"],
+        ...["coverage", "sleep-stages", "workout-detail", "timeseries", "cardio-events", "activity-summaries",
+          "baselines", "digest"].map(route => ["GET", route]),
       ];
       for (const [method, suffix] of ownerRoutes) {
         const endpoint = `${healthRoot}/${suffix}`;
@@ -344,7 +368,7 @@ describe("Apple Health HTTP authorities", () => {
         method: "POST", token: peers.desktop.clientToken, body: { filePath: "/unavailable" },
       })).status).toBe(403);
 
-      for (const [method, suffix] of [["GET", "sync-state"], ["POST", "ingest"], ["DELETE", "self"]]) {
+      for (const [method, suffix] of [["GET", "sync-state"], ["POST", "ingest"], ["POST", "source/activate"], ["DELETE", "self"]]) {
         const endpoint = `${healthRoot}/${suffix}`;
         expect((await request(endpoint, { method, token: null })).status).toBe(401);
         expect((await request(endpoint, { method, token: peers.revoked.clientToken, viaConnector: true })).status).toBe(401);
@@ -357,6 +381,16 @@ describe("Apple Health HTTP authorities", () => {
         expect((await request(endpoint + `?token=${peers.first.clientToken}`, { method, token: null, viaConnector: true })).status)
           .toBe(method === "GET" ? 401 : 403);
         expect((await request(endpoint + "?token=", { method, token: peers.first.clientToken, viaConnector: true })).status).toBe(403);
+      }
+      for (const [method, suffix] of [["GET", "profile"], ["PUT", "profile"], ["POST", "profile/rollback"],
+        ["GET", "checkins"], ["PATCH", "checkins/missing"], ["DELETE", "checkins/missing"]]) {
+        const endpoint = healthRoot + "/" + suffix + "?v=2";
+        expect((await request(endpoint, { method, token: null })).status).toBe(401);
+        expect((await request(endpoint, { method, token: peers.first.clientToken })).status).toBe(403);
+        for (const peer of [peers.watch, peers.android, peers.ssh]) {
+          expect((await request(endpoint, { method, token: peer.clientToken, viaConnector: true })).status).toBe(403);
+        }
+        expect((await request(endpoint, { method, token: peers.revoked.clientToken, viaConnector: true })).status).toBe(401);
       }
     });
   });
@@ -388,7 +422,7 @@ describe("Apple Health HTTP authorities", () => {
       expect((await request(endpoint, { ...ipad, method: "POST", body: other })).status).toBe(200);
       expect((await get("status")).body.sources).toHaveLength(2);
       expect((await request(healthRoot + "/self?sourceDeviceId=" + peers.second.id, { ...phone, method: "DELETE" })).status).toBe(200);
-      const remaining = AppleHealthOwnerStatusSchema.parse((await get("status")).body);
+      const remaining = statusSchema.parse((await get("status")).body);
       expect(remaining.sources.map((source) => source.sourceDeviceId)).toEqual([peers.second.id]);
       expect(remaining.totalDays).toBe(1);
 
@@ -410,7 +444,7 @@ describe("Apple Health HTTP authorities", () => {
       const staleClear = await request(healthRoot + "/clear", { method: "POST", body: { confirm: true, expectedClearEpoch: 0 } });
       expect(staleClear.status).toBe(409);
       expect(AppleHealthClearEpochConflictSchema.parse(staleClear.body).currentClearEpoch).toBe(cleared.clearEpoch);
-      expect(AppleHealthOwnerStatusSchema.parse((await get("status")).body).sources).toEqual([]);
+      expect(statusSchema.parse((await get("status")).body).sources).toEqual([]);
     });
   });
 
@@ -437,10 +471,308 @@ describe("Apple Health HTTP authorities", () => {
       expect((await request(healthRoot + "/import", {
         method: "POST", body: { filePath: path.join(hub.config.stateDir, "devices.json") },
       })).status).toBe(400);
-      const status = AppleHealthOwnerStatusSchema.parse((await request(healthRoot + "/status")).body);
+      const status = statusSchema.parse((await request(healthRoot + "/status")).body);
       expect(status.sources).toHaveLength(1);
       expect((await request(healthRoot + "/sources/" + encodeURIComponent(status.sources[0]!.sourceDeviceId), { method: "DELETE" })).status).toBe(200);
       expect((await request(healthRoot + "/status")).body.totalDays).toBe(0);
+    });
+  });
+});
+
+type HealthFixture = Awaited<ReturnType<typeof openHealthServer>>;
+
+function iosClient({ request, peers }: HealthFixture, peer = peers.first) {
+  const mobile = { token: peer.clientToken, viaConnector: true };
+  return {
+    get: (route: string, headers?: Record<string, string>) => request(healthRoot + route, { ...mobile, headers }),
+    put: (route: string, body: unknown) => request(healthRoot + route, { ...mobile, method: "PUT", body }),
+    post: (route: string, body: unknown) => request(healthRoot + route, { ...mobile, method: "POST", body }),
+    state: async () => AppleHealthSourceSyncStateV2Schema.parse((await request(healthRoot + "/sync-state?v=2", mobile)).body),
+  };
+}
+
+function activation(state: AppleHealthSourceSyncStateV2) {
+  return { protocolVersion: 2 as const, activationNonce: state.activationNonce!, consentRevision: state.consentRevision,
+    clearEpoch: state.clearEpoch, idempotencyKey: randomUUID(), deviceName: "Test phone", deviceModel: "iPhone",
+    enableAiByDefault: true, timezone: "UTC" };
+}
+
+describe("Apple Health v2 consent and profile contracts", () => {
+  it("negotiates v2, binds nonces to the device and consent, and replays exact activation receipts", async () => {
+    const clock = vi.spyOn(Date, "now");
+    await withHealthServer(async f => {
+      const phone = iosClient(f), other = iosClient(f, f.peers.second);
+      expect(AppleHealthSourceSyncStateSchema.parse((await phone.get("/sync-state")).body)).toMatchObject({ enabled: false });
+      const beforeProbe = Date.now(), state = await phone.state();
+      expect(state).toMatchObject({ protocolVersion: 2, sourceState: "never_configured", aiAccessSetBy: "unset",
+        consentRevision: 0, activationNonce: expect.any(String), activationNonceExpiresAt: expect.any(Number) });
+      expect(state.activationNonceExpiresAt!).toBeGreaterThanOrEqual(beforeProbe + 120_000);
+      expect(state.activationNonceExpiresAt!).toBeLessThanOrEqual(Date.now() + 120_000);
+      const byHeader = AppleHealthSourceSyncStateV2Schema.parse((await phone.get("/sync-state", { "X-Kulo-Health-Protocol": "2" })).body);
+      expect(byHeader.activationNonce).toBeTruthy();
+      expect(byHeader.activationNonce).not.toBe(state.activationNonce);
+      const body = activation(state);
+      for (const deviceModel of ["iPad Pro", "Apple Watch"]) {
+        expect(await phone.post("/source/activate", { ...body, deviceModel })).toMatchObject({
+          status: 403, body: { error: "health_iphone_source_required" },
+        });
+      }
+      expect(await other.post("/source/activate", body)).toMatchObject({ status: 409, body: { error: "nonce_invalid" } });
+      const first = await phone.post("/source/activate", body);
+      expect(first.status).toBe(200);
+      expect(AppleHealthActivateResponseSchema.parse(first.body)).toMatchObject({
+        alreadyActive: false, consentRevision: 1, aiAccessSetBy: "phone_activate", sourceState: "receiving",
+      });
+      expect(await phone.post("/source/activate", body)).toEqual(first);
+      expect(await phone.post("/source/activate", { ...body, timezone: "Asia/Tokyo" })).toMatchObject({
+        status: 409, body: { error: "idempotency_payload_mismatch" },
+      });
+      const stale = await phone.post("/source/activate", activation(byHeader));
+      expect(stale.status).toBe(409);
+      expect(AppleHealthActivateConflictSchema.parse(stale.body)).toMatchObject({ error: "stale_consent_revision", consentRevision: 1 });
+      expect(AppleHealthOwnerConfigSchema.parse((await f.request(healthRoot + "/config")).body).aiAccessEnabled).toBe(true);
+      const active = activation(await phone.state());
+      expect(await phone.post("/source/activate", active)).toMatchObject({ status: 200, body: { alreadyActive: true, consentRevision: 1 } });
+      expect(await phone.post("/source/activate", { ...active, idempotencyKey: randomUUID() })).toMatchObject({
+        status: 409, body: { error: "nonce_invalid" },
+      });
+      const expiring = await phone.state();
+      clock.mockReturnValue(expiring.activationNonceExpiresAt! + 1);
+      expect(await phone.post("/source/activate", activation(expiring))).toMatchObject({ status: 409, body: { error: "nonce_invalid" } });
+      await f.request(healthRoot + "/config", { method: "PUT", body: { enabled: false } });
+      const paused = await phone.state();
+      expect(paused).toMatchObject({ sourceState: "owner_paused", consentRevision: 2 });
+      expect(paused.activationNonce).toBeUndefined();
+      expect(await phone.post("/source/activate", activation(expiring))).toMatchObject({ status: 409,
+        body: { error: "health_source_paused_by_owner", sourceState: "owner_paused", consentRevision: 2 } });
+    }).finally(() => clock.mockRestore());
+  });
+
+  it("restores owner consent after a failed source commit and after restart at the same interruption point", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f), health = f.hub.appleHealth;
+      const original = activation(await phone.state());
+      const interruptedDir = path.join(path.dirname(f.hub.config.stateDir), "interrupted-hub");
+      fs.mkdirSync(interruptedDir);
+      let interrupted: { config: AppleHealthOwnerConfig; ext: AppleHealthExtConfig } | undefined;
+      const fail = vi.spyOn(health.store, "executeIdempotentWrite").mockImplementationOnce(async () => {
+        // Snapshot both durable resources after consent was saved but before the source or final receipt committed.
+        const doc = await f.hub.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT);
+        interrupted = { config: AppleHealthOwnerConfigSchema.parse(doc?.appleHealth), ext: AppleHealthExtConfigSchema.parse(doc?.appleHealthExt) };
+        await health.store.backupTo(path.join(interruptedDir, "health.sqlite"));
+        throw new Error("test final write failure");
+      });
+      try {
+        expect((await phone.post("/source/activate", original)).status).toBeGreaterThanOrEqual(500);
+      } finally { fail.mockRestore(); }
+      const persisted = await f.hub.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT);
+      expect(persisted?.appleHealth).toMatchObject({ enabled: false, aiAccessEnabled: false });
+      expect(persisted?.appleHealthExt).toMatchObject({ sourceState: "never_configured", consentRevision: 0 });
+      expect(health.getStatus().sources).toEqual([]);
+      expect(health.store.withReadDb(db => db?.prepare("SELECT COUNT(*) AS n FROM health_write_receipts").get()?.n)).toBe(0);
+      expect(await phone.post("/source/activate", activation(await phone.state()))).toMatchObject({ status: 200, body: { alreadyActive: false } });
+      expect(interrupted).toMatchObject({ config: { enabled: true }, ext: { sourceState: "receiving" } });
+      const saveConfigs = vi.fn(async () => {});
+      const restarted = new AppleHealthService({ stateDir: interruptedDir, identityDir: interruptedDir,
+        canWrite: () => true, saveConfig: async () => {}, saveConfigs });
+      try {
+        await restarted.start(interrupted!.config, interrupted!.ext);
+        expect(saveConfigs).toHaveBeenCalledWith(expect.objectContaining({ enabled: false, aiAccessEnabled: false }),
+          expect.objectContaining({ sourceState: "never_configured", consentRevision: 0 }));
+        expect(restarted.getStatus()).toMatchObject({ config: { enabled: false }, ext: { consentRevision: 0 }, sources: [] });
+        const challenge = activation(restarted.getSyncStateV2(f.peers.first.id));
+        const receipt = await restarted.activateSource(f.peers.first.id, challenge);
+        expect(receipt).toMatchObject({ ok: true, alreadyActive: false, consentRevision: 1 });
+        expect(await restarted.activateSource(f.peers.first.id, challenge)).toEqual(receipt);
+      } finally { await restarted.close(); }
+    });
+  });
+
+  it("preserves owner AI choices, frozen Web categories and consent revisions across both config endpoints", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f);
+      const put = (route: string, body: unknown) => f.request(healthRoot + route, { method: "PUT", body });
+      const ext = async () => AppleHealthExtConfigSchema.parse((await f.request(healthRoot + "/config/ext")).body);
+      expect(await ext()).toMatchObject({ extAllowedCategories: ["lifestyle"], consentRevision: 0 });
+      await put("/config", { aiAccessEnabled: false, allowedCategories: APPLE_HEALTH_CATEGORIES });
+      expect(await ext()).toMatchObject({ extAllowedCategories: ["lifestyle"], aiAccessSetBy: "owner", consentRevision: 1 });
+      expect(await phone.post("/source/activate", activation(await phone.state()))).toMatchObject({ status: 200,
+        body: { aiAccessSetBy: "owner", consentRevision: 2 } });
+      expect((await f.request(healthRoot + "/config")).body.aiAccessEnabled).toBe(false);
+      await put("/config", { enabled: false });
+      expect((await put("/config/ext", { sourceState: "owner_paused", extAllowedCategories: ["lifestyle", "lifestyle"] })).body)
+        .toMatchObject({ sourceState: "owner_paused", extAllowedCategories: ["lifestyle"], consentRevision: 3 });
+      const resumed = await put("/config/ext", { sourceState: "receiving" });
+      expect(resumed).toMatchObject({ status: 200, body: { sourceState: "receiving", consentRevision: 4 } });
+      expect(AppleHealthOwnerConfigSchema.parse((await f.request(healthRoot + "/config")).body)).toMatchObject({ enabled: true, aiAccessEnabled: false });
+      await put("/config/ext", { aiAccessSetBy: "unset", consentRevision: 0 });
+      expect(await ext()).toMatchObject({ aiAccessSetBy: "owner", consentRevision: 4 });
+    });
+  });
+
+  it("treats an existing disabled v1 source as an owner pause and keeps AI disabled after resuming", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f);
+      expect(await phone.state()).toMatchObject({ enabled: false, sourceState: "owner_paused", consentRevision: 0, aiAccessSetBy: "owner" });
+      expect((await phone.state()).activationNonce).toBeUndefined();
+      await f.request(healthRoot + "/config", { method: "PUT", body: { enabled: true } });
+      expect(await phone.post("/source/activate", activation(await phone.state()))).toMatchObject({
+        status: 200, body: { alreadyActive: true, aiAccessSetBy: "owner" },
+      });
+      expect((await f.request(healthRoot + "/config")).body.aiAccessEnabled).toBe(false);
+      expect((await f.hub.harness.snapshot(AssistantDoc, BACKGROUND_CONTEXT))?.appleHealthExt).toMatchObject({ aiAccessSetBy: "owner" });
+    }, dir => {
+      const db = new DatabaseSync(path.join(dir, "health.sqlite"));
+      try {
+        db.exec(APPLE_HEALTH_SCHEMA_V1);
+        db.prepare("INSERT INTO health_sources VALUES (?, ?, 'ios', NULL, 'UTC', '[]', ?)").run("device-first", "Legacy iPhone", Date.now());
+      } finally { db.close(); }
+    });
+  });
+
+  it("rechecks the paired principal immediately before an activation commit", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f);
+      const auth = vi.spyOn(DeviceInterconnectionManager.prototype, "authenticateClient");
+      const original = f.hub.appleHealth.activateSource.bind(f.hub.appleHealth);
+      const challenge = activation(await phone.state());
+      const manager = auth.mock.contexts[0]!;
+      let checks = 0;
+      const intercepted = vi.spyOn(f.hub.appleHealth, "activateSource").mockImplementation((id, body, check) =>
+        original(id, body, () => {
+          if (++checks === 2) manager.remove(id);
+          check!();
+        }));
+      try {
+        expect(await phone.post("/source/activate", challenge)).toMatchObject({ status: 403, body: { error: "health_pairing_revoked" } });
+        expect(checks).toBe(2);
+        expect((await f.request(healthRoot + "/config")).body.enabled).toBe(false);
+        expect(statusSchema.parse((await f.request(healthRoot + "/status")).body).sources).toEqual([]);
+      } finally { auth.mockRestore(); intercepted.mockRestore(); }
+    });
+  });
+
+  it("preserves strict batch response negotiation and projects all owner read endpoints from collected records", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f);
+      const fixture = fs.readFileSync(new URL("../packages/protocol/fixtures/v2-ingest-batch.json", import.meta.url), "utf8");
+      const batch = AppleHealthSyncBatchV2Schema.parse(JSON.parse(fixture));
+      const time = vi.spyOn(Date, "now").mockReturnValue(batch.syncedAt);
+      try {
+        await f.request(healthRoot + "/config", { method: "PUT", body: { enabled: true } });
+        const accepted = await phone.post("/ingest", { ...batch, sourceDeviceId: f.peers.second.id });
+        expect(accepted.status).toBe(200);
+        expect(AppleHealthSyncBatchResponseV2Schema.parse(accepted.body).accepted).toMatchObject({
+          timeseriesSamples: 2, workoutHrSeries: 1, activitySummaries: 1, characteristicsUpdated: true,
+        });
+        const { protocolVersion, ...body } = batch;
+        expect(AppleHealthSyncBatchResponseV2Schema.parse((await phone.post("/ingest?v=2", body)).body).duplicateBatch).toBe(true);
+        expect((await phone.post("/ingest?v=2", { ...body, protocolVersion: 3 })).status).toBe(400);
+        expect((await phone.post("/ingest", body)).status).toBe(400);
+        const date = batch.activitySummaries![0]!.localDate, id = batch.workouts![0]!.hkUuid;
+        const get = async (route: string) => {
+          const reply = await f.request(healthRoot + route);
+          expect(reply.status, route).toBe(200);
+          return reply.body;
+        };
+        const prefix = "?date=" + date;
+        const coverage = await get("/coverage" + prefix + "&sourceDeviceId=" + f.peers.first.id);
+        expect(coverage.sourceDeviceId).toBe(f.peers.first.id);
+        expect(AppleHealthMetricCoverageItemSchema.array().parse(coverage.items))
+          .toEqual(expect.arrayContaining([expect.objectContaining({ metric: "state_of_mind_valence", status: "ok" })]));
+        expect((await get("/sleep-stages" + prefix)).segments[0]).toMatchObject({ stage: "asleep_core" });
+        for (const flag of ["includeSegments", "include_segments"]) expect((await get("/sleep" + prefix + "&" + flag + "=true")).sleepSegments).toHaveLength(1);
+        for (const name of ["workoutId", "id"]) expect((await get("/workout-detail?" + name + "=" + id)).hrSeries).toHaveLength(3);
+        expect((await get("/timeseries" + prefix + "&days=1&maxPoints=10&metric=hr_5m&sourceDeviceId=" + f.peers.first.id)).points).toHaveLength(1);
+        expect((await get("/cardio-events" + prefix)).events).toHaveLength(1);
+        expect((await get("/activity-summaries" + prefix)).summaries[0]).toMatchObject({ activeEnergyKcal: 420 });
+        const baselines = AppleHealthBaselinesSchema.parse(await get("/baselines?days=1&metrics=wrist_temp,rhr&asOfDate=" + date));
+        expect(baselines.asOfDate).toBe(date);
+        expect(baselines.entries.map(entry => entry.metric)).toContain("wrist_temp");
+        expect(await get("/digest" + prefix)).toMatchObject({ date, today: { vitals: { wristTempC: 33.9 } } });
+        expect((await get("/baselines?days=366&asOfDate=" + date)).asOfDate).toBe(date);
+        for (const route of ["/baselines?metrics=unknown", "/baselines?days=-1", "/baselines?asOfDate=0000-01-01&days=2",
+          "/digest?date=2025-02-30"]) {
+          expect((await f.request(healthRoot + route)).status).toBe(400);
+        }
+      } finally { time.mockRestore(); }
+    });
+  });
+
+  it("serves the same strict profile and conflicts to owner and paired iOS, including revision expiry", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f);
+      const ownerPut = (body: unknown) => f.request(healthRoot + "/profile", { method: "PUT", body });
+      const ownerRollback = (body: unknown) => f.request(healthRoot + "/profile/rollback", { method: "POST", body });
+      expect(AppleHealthProfileSchema.parse((await phone.get("/profile?v=2")).body).subjectiveVersion).toBe(0);
+      const mobileUpdate = { protocolVersion: 2, expectedSubjectiveVersion: 0, trainingSplit: "A/B" };
+      expect((await phone.put("/profile?v=2", { ...mobileUpdate, unknown: true })).status).toBe(400);
+      expect((await phone.put("/profile?v=2", { ...mobileUpdate, protocolVersion: 3 })).status).toBe(400);
+      expect(AppleHealthProfileSchema.parse((await phone.put("/profile?v=2", mobileUpdate)).body)).toMatchObject({
+        subjectiveVersion: 1, updatedBy: "owner_ios", subjective: { trainingSplit: "A/B" },
+      });
+      const stale = await ownerPut({ expectedSubjectiveVersion: 0, trainingSplit: "C" });
+      expect(stale.status).toBe(409);
+      expect(AppleHealthProfileConflictSchema.parse(stale.body)).toMatchObject({ currentSubjectiveVersion: 1, profile: { subjectiveVersion: 1 } });
+      expect(AppleHealthProfileSchema.parse((await ownerPut({ expectedSubjectiveVersion: 1, dietNotes: "X" })).body).updatedBy).toBe("owner_web");
+      expect(AppleHealthProfileSchema.parse((await phone.post("/profile/rollback?v=2", {
+        protocolVersion: 2, targetVersion: 1, expectedSubjectiveVersion: 2,
+      })).body)).toMatchObject({ subjectiveVersion: 3, updatedBy: "owner_ios" });
+      expect(AppleHealthProfileSchema.parse((await ownerRollback({ targetVersion: 1, expectedSubjectiveVersion: 3 })).body))
+        .toMatchObject({ subjectiveVersion: 4, updatedBy: "owner_web" });
+      expect((await phone.get("/profile?includeRevisions=false")).body.revisions).toBeUndefined();
+      const revisions = (await phone.get("/profile?includeRevisionSnapshots=true&revisionLimit=1")).body.revisions;
+      expect(revisions).toHaveLength(1);
+      expect(revisions[0].subjective.trainingSplit).toBe("A/B");
+      for (let v = 4; v < 21; v++) await f.hub.appleHealth.updateProfile({ expectedSubjectiveVersion: v, trainingSplit: "Week " + v });
+      expect(await phone.post("/profile/rollback?v=2", { targetVersion: 1, expectedSubjectiveVersion: 21 })).toMatchObject({
+        status: 404, body: { error: "revision_expired", targetVersion: 1 },
+      });
+    });
+  });
+
+  it("exposes only health-domain check-ins and rejects enabling one with an expired binding", async () => {
+    await withHealthServer(async f => {
+      const phone = iosClient(f);
+      const create = (domain: "health" | "general") => f.hub.mainCheckins.create({
+        domain, title: "Review", instruction: "Review.", topicId: "root", boundConversationId: Number(f.hub.rootConversation.id),
+        schedule: { kind: "interval", everySeconds: 3600 }, enabled: false,
+      });
+      const health = await create("health"), general = await create("general");
+      const item = (id: string) => healthRoot + "/checkins/" + id;
+      const mobile = { token: f.peers.first.clientToken, viaConnector: true };
+      expect(MainCheckinListResponseSchema.parse((await phone.get("/checkins")).body).checkins.map(c => c.id)).toEqual([health.id]);
+      expect(MainCheckinSchema.parse((await f.request(item(health.id), { method: "PATCH", body: { enabled: true } })).body).enabled).toBe(true);
+      expect(MainCheckinSchema.parse((await f.request(item(health.id), { method: "PATCH", ...mobile, body: { enabled: false } })).body))
+        .toMatchObject({ enabled: false, pausedReason: "owner_paused" });
+      for (const id of [general.id, "missing"]) {
+        for (const method of ["PATCH", "DELETE"]) expect(await f.request(item(id), { method, ...mobile })).toMatchObject({
+          status: 404, body: { error: "checkin_not_found" },
+        });
+      }
+      await f.hub.harness.commit(async tx => { (await tx.doc(KuloStateDoc)).topics!.root!.archived = true; }, BACKGROUND_CONTEXT);
+      expect(await f.request(item(health.id), { method: "PATCH", ...mobile, body: { enabled: true } })).toMatchObject({
+        status: 409, body: { error: "checkin_binding_invalid" },
+      });
+      expect(await f.request(item(health.id), { method: "DELETE", ...mobile })).toEqual({ status: 200, body: { ok: true } });
+      expect((await f.request(healthRoot + "/checkins")).body).toEqual({ checkins: [] });
+      expect(await f.hub.mainCheckins.get(general.id)).toMatchObject({ domain: "general" });
+    });
+  });
+
+  it("boots the Hub with a future health schema and returns a recoverable status without serving private records", async () => {
+    await withHealthServer(async f => {
+      const status = await f.request(healthRoot + "/status");
+      expect(status.status).toBe(200);
+      expect(statusSchema.parse(status.body)).toMatchObject({ degraded: true, degradedReason: expect.any(String), totalDays: 0, sources: [] });
+      for (const route of ["/coverage", "/summary", "/profile", "/baselines", "/digest"]) {
+        expect(await f.request(healthRoot + route)).toMatchObject({ status: 503, body: { error: "health_subsystem_degraded" } });
+      }
+      expect(await iosClient(f).get("/sync-state?v=2")).toMatchObject({ status: 503, body: { error: "health_subsystem_degraded" } });
+    }, dir => {
+      const db = new DatabaseSync(path.join(dir, "health.sqlite"));
+      try { initHealthSchemaV2(db); db.exec("UPDATE sync_meta SET schema_version = 99 WHERE id = 1"); }
+      finally { db.close(); }
     });
   });
 });
@@ -467,7 +799,8 @@ describe("Apple Health AI disclosure boundaries", () => {
       expect(tool).toMatchObject({ deferred: true, replay: "safe", outputLimits: { maxBytes: 24_000, maxLines: 200 } });
       expect(agent.tools.some(t => t.name === tool.name)).toBe(false);
       const actions = (tool.parameters as { properties: { action: { enum: string[] } } }).properties;
-      expect(actions.action.enum.toSorted()).toEqual(["sleep", "status", "summary", "trends", "workouts"]);
+      expect(actions.action.enum.toSorted()).toEqual(["status", "summary", "trends", "sleep", "sleep_stages",
+        "workouts", "workout_detail", "timeseries", "profile_get", "baselines", "digest", "training_logs"].toSorted());
       expect(actions).not.toHaveProperty("ai_access_enabled");
       expect(actions).not.toHaveProperty("enabled");
       expect(resolveSettingsPreloadedTools(sourceSurface("settings"))).not.toContain(tool.name);
@@ -544,6 +877,137 @@ describe("Apple Health AI disclosure boundaries", () => {
       await (await hub.sendUserMessage("查询结束。")).wait(BACKGROUND_CONTEXT);
       expect(laterTurn).toContain("查询完成");
       expect(laterTurn).not.toContain("7926183");
+    });
+  });
+});
+
+function toolHooks(extension: Extension) {
+  const hooks = Object.assign({}, ...extension.hooks!.map(h => h.handlers)) as ToolHooks & GenerationHooks;
+  return {
+    ...hooks,
+    async restore(call: ToolHookCall, receipt: ToolExecutionResult, api: HookApi, previousTurn = false) {
+      const messages: Message[] = [
+        { role: "user", content: "Review", timestamp: 1 }, fauxAssistantMessage(call, { stopReason: "toolUse" }),
+        { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [], details: receipt.details, isError: false, timestamp: 2 },
+      ];
+      if (previousTurn) messages.push({ role: "user", content: "Another question", timestamp: 3 });
+      const projection = await hooks.beforeRequest({ messages }, api, BACKGROUND_CONTEXT);
+      const result = (projection?.messages ?? messages)[2]!;
+      return result.role === "toolResult" ? result.content : [];
+    },
+  };
+}
+
+function replyText(reply: ToolExecutionResult) {
+  const block = reply.output?.[0];
+  if (block?.type !== "text") throw new Error("Expected a text response");
+  return block.text;
+}
+
+describe("Apple Health split tool replay", () => {
+  it("downsamples nested curves across their full span, and rehydrates only current, authorized read receipts", async () => {
+    let clearEpoch = 3;
+    const points = Array.from({ length: 2600 }, (_, offset) => ({ offset, hr: 100 + offset % 38 }));
+    const getDigest = vi.fn(() => ({ detail: { hrSeries: points, points, segments: points } }));
+    const host = { getClearState: () => ({ clearEpoch }), getConfig: () => ({ enabled: true, aiAccessEnabled: true }),
+      getCoverage: () => ({ totalDays: 2 }), getDigest, getProfile: () => ({}), getBaselines: () => ({}), query: () => ({ coverage: {} }) };
+    const ext = createHealthToolsExtension(() => host), tool = ext.tools![0]!, hooks = toolHooks(ext);
+    const api = { conversationId: 1, snapshot: async () => undefined } as unknown as HookApi & ToolExecutionApi;
+    const call: ToolHookCall = { id: "read-1", name: tool.name, type: "toolCall", arguments: { action: "digest" } };
+    const reply = await tool.execute(call.arguments, api, BACKGROUND_CONTEXT);
+    const text = replyText(reply), parsed = JSON.parse(text);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(24_000);
+    expect(parsed.truncated).toBe(true);
+    for (const name of ["points", "hrSeries"]) {
+      const sampled = parsed.digest.detail[name];
+      expect(sampled[0]).toEqual(points[0]);
+      expect(sampled.at(-1)).toEqual(points.at(-1));
+      expect(sampled.length).toBeLessThan(points.length);
+    }
+    const saved = (await hooks.afterTool(call, reply, api, BACKGROUND_CONTEXT))!;
+    expect(saved).toMatchObject({ output: [], details: { conversationId: 1, clearEpoch: 3, mode: "read" } });
+    expect(await hooks.restore(call, saved, api)).toEqual(reply.output);
+    getDigest.mockClear();
+    expect(await hooks.restore(call, saved, api, true)).toEqual([]);
+    expect(await hooks.restore(call, saved, { ...api, conversationId: 2 as never })).toEqual([]);
+    for (const details of [{ ...saved.details as object, mode: "write" }, { ...saved.details as object, dataSource: "untrusted" }]) {
+      expect(await hooks.restore(call, { ...saved, details }, api)).toEqual([]);
+    }
+    clearEpoch++;
+    expect(JSON.stringify(await hooks.restore(call, saved, api))).toContain("health_data_cleared");
+    expect(getDigest).not.toHaveBeenCalled();
+  });
+
+  it("admits only genuine user turns, writes one durable mutation per call, and restores only neutral receipts", async () => {
+    await withHealthServer(async ({ hub }) => {
+      const host = hub.appleHealth;
+      const ext = createHealthWriteToolsExtension(() => host), tool = ext.tools![0]!, hooks = toolHooks(ext);
+      expect(tool).toMatchObject({ name: "kulo_health_write", deferred: true, replay: "unsafe", outputLimits: { maxBytes: 24_000, maxLines: 200 } });
+      expect((tool.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum).toEqual(["profile_update", "profile_rollback", "log_training", "update_training", "fuse_workout", "sync_training"]);
+      const user = { kind: UserEntry.kind, data: {}, model: [{ role: "user", content: "Remember my injury." }] } as EntryRecord;
+      const privateText = "TEST_PRIVATE_SHOULDER_17914";
+      const call: ToolHookCall = { id: "health-step", type: "toolCall", name: tool.name, arguments: {
+        action: "profile_update", expected_subjective_version: 0, injuries: { add: [{ id: "one", body_part: "shoulder",
+          description: privateText, status: "active", contraindications: [] }] },
+        custom_notes: { add: [{ id: "two", text: privateText }] }, sleep_preference: { target_bedtime: "22:30" },
+      } };
+      let entries: EntryRecord[] = [user];
+      const memo = new Map<string, unknown>();
+      let at = Date.now();
+      const api = { callId: call.id, conversationId: hub.rootConversation.id, now: () => at,
+        memo: async (key: string, value: unknown) => { if (!memo.has(key)) memo.set(key, value); return memo.get(key); },
+        snapshot: hub.harness.snapshot.bind(hub.harness), entries: async () => ({ items: entries }),
+      } as unknown as HookApi & ToolExecutionApi;
+      const execute = () => tool.execute(call.arguments, api, BACKGROUND_CONTEXT);
+      expect(JSON.stringify(await execute())).toContain("health_source_disabled");
+      await host.updateConfig({ enabled: true, aiAccessEnabled: true });
+      for (const kind of [CoordinatorEventEntry.kind, WorkerRelayEntry.kind, "unknown.custom.input"]) {
+        entries = [user, { kind, data: { eventKind: "main_scheduled_checkin", checkinDomain: "health" } } as EntryRecord];
+        expect(await hooks.beforeTool(call, api, BACKGROUND_CONTEXT)).toMatchObject({ block: expect.any(String) });
+        expect((await execute()).isError).toBe(true);
+      }
+      entries = [{ kind: MemoryContextEntry.kind } as EntryRecord];
+      expect(await hooks.beforeTool(call, api, BACKGROUND_CONTEXT)).toMatchObject({ block: expect.any(String) });
+      expect(host.getProfile().subjectiveVersion).toBe(0);
+      entries = [RecentWorkUpdateEntry.kind, MemoryContextRevocationEntry.kind, MemoryContextEntry.kind].map(kind => ({ kind }) as EntryRecord).concat(user);
+      expect(await hooks.beforeTool(call, api, BACKGROUND_CONTEXT)).toBeUndefined();
+      const reply = await execute();
+      expect(reply.isError).toBeFalsy();
+      const saved = (await hooks.afterTool(call, reply, api, BACKGROUND_CONTEXT))!;
+      expect(saved).toMatchObject({ output: [], details: { mode: "write", conversationId: Number(api.conversationId), clearEpoch: 0,
+        writeReceipt: { ok: true, action: "profile_update", subjectiveVersion: 1, updatedBy: "agent", replayed: false } } });
+      expect(JSON.stringify(saved)).not.toContain(privateText);
+      const receipt = saved.details as { writeReceipt: object };
+      expect(Object.keys(receipt.writeReceipt).sort()).toEqual(["ok", "action", "subjectiveVersion", "updatedAt", "updatedBy", "changeSummary", "replayed"].sort());
+      expect(host.getProfile().subjective).toMatchObject({ injuries: [{ description: privateText, notedAt: new Date(at).toISOString().slice(0, 10) }],
+        customNotes: [{ text: privateText, updatedAt: at }], sleepPreference: { targetBedtime: "22:30" } });
+      expect(host.store.withReadDb(db => db?.prepare("SELECT idempotency_key FROM health_write_receipts").get()?.idempotency_key))
+        .toBe("toolcall:" + Number(api.conversationId) + ":" + call.id);
+      at += 86_400_000;
+      const replay = await execute();
+      expect(replay.details).toMatchObject({ writeReceipt: { subjectiveVersion: 1, replayed: true } });
+      const conflict = await tool.execute({ action: "profile_update", expected_subjective_version: 0,
+        idempotency_key: "new-request", diet_notes: privateText }, api, BACKGROUND_CONTEXT);
+      expect(JSON.parse(replyText(conflict))).toMatchObject({ reason: "profile_version_conflict", currentSubjectiveVersion: 1 });
+      expect(JSON.stringify(conflict)).not.toContain(privateText);
+      const rollback = await tool.execute({ action: "profile_rollback", target_version: 0,
+        expected_subjective_version: 1, idempotency_key: "restore-zero" }, api, BACKGROUND_CONTEXT);
+      expect(rollback.details).toMatchObject({ writeReceipt: { targetVersion: 0, subjectiveVersion: 2 } });
+      expect(host.getProfile().subjective.injuries).toEqual([]);
+      const update = vi.spyOn(host, "updateProfile");
+      try {
+        const restored = await hooks.restore(call, saved, api);
+        expect(restored[0]?.type === "text" && JSON.parse(restored[0].text)).toEqual(receipt.writeReceipt);
+        expect(await hooks.restore(call, saved, api, true)).toEqual([]);
+        expect(update).not.toHaveBeenCalled();
+        await host.clearAll();
+        expect(JSON.stringify(await hooks.restore(call, saved, api))).toContain("health_data_cleared");
+        expect(update).not.toHaveBeenCalled();
+      } finally { update.mockRestore(); }
+      const meta = classifyToolAction({ name: tool.name, args: call.arguments });
+      expect(meta).toEqual({ category: "write", labelKey: "kulo_health_write", status: "running" });
+      expect(finalizeToolActionMeta(meta, { name: tool.name, isError: true, content: [{ type: "text", text: privateText }] }))
+        .toEqual({ category: "write", labelKey: "kulo_health_write", status: "error" });
     });
   });
 });

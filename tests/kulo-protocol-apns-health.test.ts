@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,19 +9,29 @@ import {
   APNS_COLLAPSE_ID_MAX_BYTES, APNS_MAX_PAYLOAD_BYTES, APNS_PUSH_CAPABILITY,
   APPLE_HEALTH_CAPABILITY, APPLE_HEALTH_CATEGORIES, APPLE_HEALTH_DAILY_METRIC_KEYS, APPLE_HEALTH_DEVICE_PRIORITY_KINDS,
   APPLE_HEALTH_MAX_BATCH_BYTES, APPLE_HEALTH_MAX_BATCH_SAMPLES,
-  CLIENT_PRESENCE_CAPABILITY, MOBILE_HUB_CAPABILITIES,
+  APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS_V2,
+  CLIENT_PRESENCE_CAPABILITY, MOBILE_HUB_CAPABILITIES, PUSH_RELAY_CAPABILITY,
   ApnsAlertPayloadSchema, ApnsCollapseIdVectorsSchema, ApnsLiveActivityEndPayloadSchema,
   ApnsLiveActivityStartPayloadSchema, ApnsLiveActivityUpdatePayloadSchema, ApnsPushConfigUpdateRequestSchema,
   ApnsPushConfigViewSchema, ApnsPushDestinationSchema, ApnsRegisteredDeviceSummarySchema,
   ApnsSilentBackgroundPayloadSchema, ApnsTestPushRequestSchema, ApnsTestPushResponseSchema,
+  AppleHealthActivateRequestSchema, AppleHealthActivateResponseSchema, AppleHealthBaselinesSchema, AppleHealthBodySampleInputV2Schema,
+  AppleHealthDailyMetricInputV2Schema, AppleHealthExtConfigSchema, AppleHealthExtConfigUpdateSchema, AppleHealthOwnerConfigSchema,
+  AppleHealthProfilePatchRequestSchema, AppleHealthProfileRollbackRequestSchema, AppleHealthProfileSchema,
+  AppleHealthSourceSyncStateV2Schema, AppleHealthSyncBatchResponseV2Schema, AppleHealthSyncBatchV2Schema,
+  AppleHealthTimeseriesSampleSchema, AppleHealthWorkoutInputV2Schema,
   AppleHealthClearEpochConflictSchema, AppleHealthClearResponseSchema, AppleHealthDailyMetricInputSchema,
   AppleHealthOwnerConfigUpdateSchema, AppleHealthOwnerStatusSchema, AppleHealthSourceSyncStateSchema,
   AppleHealthSyncBatchResponseSchema, AppleHealthSyncBatchSchema, MobileLiveActivityRegisterRequestSchema,
   MobilePushRegisterRequestSchema, MobilePushRegisterResponseSchema, MobilePushRegisterWireRequestSchema, MobilePushStatusViewSchema,
+  MainCheckinCreateInputSchema, MainCheckinListResponseSchema, MainCheckinScheduleSpecSchema, MainCheckinSchema, MainCheckinUpdateInputSchema,
+  SENSITIVE_TEXT_REDACTION, buildMainCheckinOccurrenceKey, escapeUntrustedText, isAutonomousCoordinatorPromptText,
+  isInternalCoordinatorPromptText, redactSensitiveText,
   notificationCollapseId, sha256Hex,
   type AssistantWorkspaceSnapshot, type ClientPresenceMessage, type ClientPresenceState,
   type ClientToHubMessage, type ConnectorSourceStatus, type HubToClientMessage,
   type MobileConnectionMetadata, type MobileHubCapability,
+  type MainSessionNotificationEvent,
 } from "@kulo/protocol";
 import { isProtectedAcpPath, nativeAgentEnvironment } from "../packages/env/src/external-agent-drivers.js";
 import {
@@ -32,6 +42,13 @@ function readFixture(name: string): unknown {
   return JSON.parse(readFileSync(new URL(`../packages/protocol/fixtures/${name}.json`, import.meta.url), "utf8"));
 }
 
+const v2Fixtures = [
+  ["v2-sync-state", AppleHealthSourceSyncStateV2Schema],
+  ["v2-ingest-batch", AppleHealthSyncBatchV2Schema],
+  ["v2-source-activate", AppleHealthActivateRequestSchema],
+  ["v2-profile", AppleHealthProfileSchema],
+] as const;
+
 const fixtures = [
   ["apns-register", MobilePushRegisterRequestSchema],
   ["apns-alert-payload", ApnsAlertPayloadSchema],
@@ -41,9 +58,16 @@ const fixtures = [
   ["health-sync-batch", AppleHealthSyncBatchSchema],
   ["health-sync-state", AppleHealthSourceSyncStateSchema],
   ["health-409-clear-epoch", AppleHealthClearEpochConflictSchema],
+  ...v2Fixtures,
 ] as const;
 
 describe("golden JSON shared with KuloCore", () => {
+  const mobileFixtures = new URL("../../kulo-mobile/ios/Packages/KuloCore/Tests/KuloCoreTests/Fixtures/", import.meta.url);
+  it.skipIf(!existsSync(mobileFixtures)).each(v2Fixtures)("matches KuloCore fixture %s byte for byte", (name) => {
+    const local = new URL(`../packages/protocol/fixtures/${name}.json`, import.meta.url);
+    expect(readFileSync(local).equals(readFileSync(new URL(`${name}.json`, mobileFixtures)))).toBe(true);
+  });
+
   it.each(fixtures)("round-trips every wire field in %s", (name, schema) => {
     const wire = readFixture(name);
     const parsed = schema.parse(wire);
@@ -295,11 +319,246 @@ describe("HealthKit consent, source identity and ingestion", () => {
   });
 });
 
+describe("HealthKit v2 wire contracts", () => {
+  const localDate = "2026-12-01";
+  const computedAt = Date.UTC(2026, 11, 1);
+  const hkUuid = "00000000-0000-4000-8000-000000000001";
+  const day = { localDate, timezone: "UTC", computedAt };
+  const baseBatch = { protocolVersion: 2, batchId: hkUuid, contentHash: "fixture", sourceKind: "ios", clearEpoch: 4, syncedAt: computedAt };
+  const bucket = { ...day, metric: "hr_5m", bucketStartMs: computedAt, resolutionSec: 300, unit: "bpm", valAvg: 72 };
+
+  it("keeps extension settings out of the frozen v1 owner config", () => {
+    const owner = { enabled: true, aiAccessEnabled: false, retentionDays: 30, allowedCategories: [...APPLE_HEALTH_CATEGORIES] };
+    expect(AppleHealthOwnerConfigSchema.parse(owner)).toStrictEqual(owner);
+    expect(AppleHealthOwnerConfigSchema.safeParse({ ...owner, allowedCategories: [...owner.allowedCategories, "lifestyle"] }).success).toBe(false);
+    expect(AppleHealthOwnerConfigSchema.safeParse({ ...owner, sourceState: "receiving" }).success).toBe(false);
+    expect(AppleHealthExtConfigSchema.parse({ futureSetting: true })).toStrictEqual({
+      extAllowedCategories: ["lifestyle"], sourceState: "never_configured", aiAccessSetBy: "unset", consentRevision: 0, hotTimeseriesDays: 30,
+    });
+    expect(AppleHealthExtConfigUpdateSchema.parse({ sourceState: "owner_paused" })).toStrictEqual({ sourceState: "owner_paused" });
+  });
+
+  it("enforces the canonical unit, aggregation mode and bounds on every daily statistic", () => {
+    const metrics = [
+      ["steps", "activity", "count", true], ["active_energy_kcal", "activity", "kcal", true],
+      ["basal_energy_kcal", "activity", "kcal", true], ["distance_walking_running_m", "activity", "m", true],
+      ["flights_climbed", "activity", "count", true], ["exercise_minutes", "activity", "min", true], ["stand_minutes", "activity", "min", true],
+      ["heart_rate_bpm", "heart", "bpm", false], ["resting_heart_rate_bpm", "heart", "bpm", false],
+      ["walking_heart_rate_avg_bpm", "heart", "bpm", false], ["hr_recovery_1m_bpm", "heart", "bpm", false],
+      ["hrv_sdnn_ms", "heart", "ms", false], ["vo2_max", "heart", "ml_kg_min", false],
+      ["respiratory_rate_rpm", "vitals", "rpm", false], ["spo2_pct", "vitals", "pct", false],
+      ["sleeping_wrist_temp_c", "vitals", "degC", false], ["sleep_breathing_disturbances", "vitals", "count", false],
+      ["bp_systolic_mmhg", "vitals", "mmHg", false], ["bp_diastolic_mmhg", "vitals", "mmHg", false],
+      ["blood_glucose_mg_dl", "vitals", "mg_dl", false], ["daylight_minutes", "lifestyle", "min", true],
+      ["env_audio_db", "lifestyle", "dBASPL", false], ["headphone_audio_db", "lifestyle", "dBASPL", false],
+      ["dietary_water_ml", "lifestyle", "ml", true], ["mindful_minutes", "lifestyle", "min", true],
+      ["state_of_mind_valence", "lifestyle", "score", false],
+    ] as const;
+    expect(new Set(APPLE_HEALTH_DAILY_METRIC_KEYS_V2)).toEqual(new Set(metrics.map(([key]) => key)));
+    const signedAndTemperatureCases: Record<string, { valid: number[]; invalid: number[] }> = {
+      state_of_mind_valence: { valid: [-1, -0.5, 1], invalid: [-1.1, 1.1] },
+      sleeping_wrist_temp_c: { valid: [20, 45], invalid: [19, 46] },
+    };
+    for (const [metric, category, unit, isCumulative] of metrics) {
+      expect(APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2[metric]).toMatchObject({ category, unit, isCumulative });
+      const row = { ...day, metric, category, unit };
+      expect(AppleHealthDailyMetricInputV2Schema.safeParse({ ...row, category: "body" }).success).toBe(false);
+      expect(AppleHealthDailyMetricInputV2Schema.safeParse({ ...row, unit: "other" }).success).toBe(false);
+      const { valid, invalid } = signedAndTemperatureCases[metric] ?? { valid: [0, 1], invalid: [-0.1] };
+      for (const field of ["sum", "avg", "min", "max", "latest"]) {
+        for (const value of valid) {
+          const sample = { ...row, [field]: value };
+          expect(AppleHealthDailyMetricInputV2Schema.parse(sample)).toStrictEqual(sample);
+        }
+        for (const value of [...invalid, Infinity, NaN]) {
+          expect(AppleHealthDailyMetricInputV2Schema.safeParse({ ...row, [field]: value }).success, `${metric}.${field} = ${value}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("accepts the five body metrics at both limits and rejects wrong units or out-of-range values", () => {
+    const metrics = [
+      ["body_mass_kg", "kg", 1, 500], ["body_fat_pct", "pct", 0, 100], ["height_cm", "cm", 30, 280],
+      ["bmi", "count", 5, 120], ["lean_body_mass_kg", "kg", 1, 400],
+    ] as const;
+    expect(new Set(APPLE_HEALTH_BODY_METRICS_V2)).toEqual(new Set(metrics.map(([key]) => key)));
+    for (const [metric, unit, min, max] of metrics) {
+      const row = { hkUuid, timezone: "UTC", measuredAtMs: computedAt, metric, unit };
+      for (const value of [min, max]) expect(AppleHealthBodySampleInputV2Schema.parse({ ...row, value })).toEqual({ ...row, value });
+      for (const value of [min - 0.01, max + 0.01, Infinity, NaN]) {
+        expect(AppleHealthBodySampleInputV2Schema.safeParse({ ...row, value }).success, metric).toBe(false);
+      }
+      expect(AppleHealthBodySampleInputV2Schema.safeParse({ ...row, value: min, unit: unit === "kg" ? "cm" : "kg" }).success).toBe(false);
+    }
+  });
+
+  it("distinguishes day-replaced buckets from UUID-addressable events and bounds each reading", () => {
+    const event = { ...bucket, metric: "ecg_summary", resolutionSec: 0, unit: "summary" };
+    expect(AppleHealthTimeseriesSampleSchema.parse(bucket)).toStrictEqual(bucket);
+    expect(AppleHealthTimeseriesSampleSchema.safeParse({ ...bucket, hkUuid }).success).toBe(false);
+    expect(AppleHealthTimeseriesSampleSchema.parse({ ...event, hkUuid })).toStrictEqual({ ...event, hkUuid });
+    expect(AppleHealthTimeseriesSampleSchema.safeParse(event).success).toBe(false);
+    expect(AppleHealthTimeseriesSampleSchema.safeParse({ ...event, hkUuid: "arbitrary" }).success).toBe(false);
+    const mood = { ...event, hkUuid, metric: "state_of_mind_valence", unit: "score", valAvg: -0.1 };
+    for (const field of ["valAvg", "valMin", "valMax"]) {
+      for (const value of [-1, 1]) expect(AppleHealthTimeseriesSampleSchema.safeParse({ ...mood, [field]: value }).success).toBe(true);
+      for (const value of [-1.1, 1.1]) expect(AppleHealthTimeseriesSampleSchema.safeParse({ ...mood, [field]: value }).success).toBe(false);
+      expect(AppleHealthTimeseriesSampleSchema.safeParse({ ...bucket, [field]: -0.1 }).success).toBe(false);
+    }
+  });
+
+  it("accepts metadata-only chunks with omitted or empty data arrays", () => {
+    const coverage = [{ metric: "steps", category: "activity", status: "no_data", recent30dDays: 0 }];
+    for (const metadata of [{ characteristics: { birthYear: null } }, { metricCoverage: coverage }]) {
+      const payload = { ...baseBatch, ...metadata };
+      expect(AppleHealthSyncBatchV2Schema.parse(payload)).toStrictEqual(payload);
+      expect(AppleHealthSyncBatchV2Schema.parse({ ...payload, dailyMetrics: [] })).toStrictEqual({ ...payload, dailyMetrics: [] });
+    }
+  });
+
+  it("shares a workout UUID across its dynamics, arbitrary metadata and HR series in the ingest fixture", () => {
+    const batch = AppleHealthSyncBatchV2Schema.parse(readFixture("v2-ingest-batch"));
+    const workout = batch.workouts!.find((row) => row.hkUuid === batch.workoutHrSeries![0]!.workoutHkUuid)!;
+    expect(workout).toMatchObject({ avgPaceSecPerKm: expect.any(Number), metadata: expect.any(Object) });
+    expect(AppleHealthWorkoutInputV2Schema.safeParse({ ...workout, endMs: workout.startMs - 1 }).success).toBe(false);
+    for (const field of ["avgPaceSecPerKm", "avgCadenceSpm", "avgPowerW", "avgStrideLengthM", "avgGctMs", "avgVerticalOscCm", "elevationGainM"]) {
+      expect(AppleHealthWorkoutInputV2Schema.safeParse({ ...workout, [field]: -1 }).success, field).toBe(false);
+    }
+    expect(batch.dailyMetrics?.find((row) => row.metric === "state_of_mind_valence")?.avg).toBeLessThan(0);
+    expect(batch.dailyMetrics?.some((row) => row.metric === "sleeping_wrist_temp_c")).toBe(true);
+    expect(batch.bodySamples?.some((row) => row.metric === "height_cm")).toBe(true);
+    expect(batch.deletedUuids?.some((row) => row.domain === "timeseries")).toBe(true);
+    expect(batch.timeseriesSamples).toEqual(expect.arrayContaining([
+      expect.objectContaining({ metric: "hr_5m", resolutionSec: 300 }),
+      expect.objectContaining({ metric: "ecg_summary", resolutionSec: 0, hkUuid: expect.any(String), meta: expect.any(Object) }),
+    ]));
+    for (const rows of [batch.timeseriesClearedDays, batch.activitySummaries, batch.metricCoverage]) expect(rows?.length).toBeGreaterThan(0);
+    expect(batch.characteristics).toBeDefined();
+  });
+
+  it("counts ordinary items, timeseries samples, workout points and serialized bytes independently", () => {
+    const series = { workoutHkUuid: hkUuid, localDate, stepSec: 10, points: [] };
+    const fixture = AppleHealthSyncBatchV2Schema.parse(readFixture("v2-ingest-batch"));
+    const metric = fixture.dailyMetrics![0]!;
+    const metrics = Array(249).fill(metric);
+    const atItemLimit = { ...baseBatch, dailyMetrics: metrics, workoutHrSeries: [series] };
+    expect(AppleHealthSyncBatchV2Schema.safeParse({ ...atItemLimit, timeseriesSamples: Array(600).fill(bucket) }).success).toBe(true);
+    expect(AppleHealthSyncBatchV2Schema.safeParse({ ...atItemLimit, timeseriesSamples: Array(601).fill(bucket) }).success).toBe(false);
+    for (const key of ["sleepSegments", "workouts", "bodySamples", "deletedUuids", "activitySummaries", "timeseriesClearedDays", "workoutHrSeries"] as const) {
+      const mixedBatch = { ...baseBatch, dailyMetrics: metrics, [key]: [fixture[key]![0]] };
+      expect(AppleHealthSyncBatchV2Schema.safeParse(mixedBatch).success, key).toBe(true);
+      expect(AppleHealthSyncBatchV2Schema.safeParse({ ...mixedBatch, dailyMetrics: [...metrics, metric] }).success, key).toBe(false);
+    }
+
+    const points = Array.from({ length: 360 }, (_, i) => [i * 10, 100]);
+    const workoutHrSeries = [...Array(27).fill({ ...series, points }), { ...series, points: points.slice(0, 279) }];
+    const pointLimit = { ...baseBatch, workoutHrSeries, timeseriesSamples: [bucket] }; // 27 × 360 + 279 + 1
+    expect(AppleHealthSyncBatchV2Schema.safeParse(pointLimit).success).toBe(true);
+    expect(AppleHealthSyncBatchV2Schema.safeParse({ ...pointLimit, timeseriesSamples: [bucket, bucket] }).success).toBe(false);
+    expect(AppleHealthSyncBatchV2Schema.safeParse({ ...baseBatch, workoutHrSeries: [{ ...series, points: [...points, [3600, 100]] }] }).success).toBe(false);
+
+    const withNote = (note: string) => ({ ...baseBatch, timeseriesSamples: [{ ...bucket, meta: { note } }] });
+    const room = APPLE_HEALTH_MAX_BATCH_BYTES - Buffer.byteLength(JSON.stringify(withNote("")));
+    const note = "测".repeat(Math.floor(room / 3)) + "x".repeat(room % 3);
+    expect(AppleHealthSyncBatchV2Schema.safeParse(withNote(note)).success).toBe(true);
+    expect(AppleHealthSyncBatchV2Schema.safeParse(withNote(note + "x")).success).toBe(false);
+  });
+
+  it("carries consent and v2 counters through strict activation and ingest acknowledgments", () => {
+    const request = AppleHealthActivateRequestSchema.parse(readFixture("v2-source-activate"));
+    expect(AppleHealthActivateRequestSchema.safeParse({ ...request, sourceDeviceId: "untrusted" }).success).toBe(false);
+    const activated = { ok: true, protocolVersion: 2, sourceDeviceId: "phone", sourceState: "receiving", aiAccessSetBy: "phone_activate",
+      consentRevision: 1, clearEpoch: 4, clearedAt: 0, allowedCategories: ["activity"], extAllowedCategories: ["lifestyle"],
+      retentionDays: 90, hotTimeseriesDays: 30, alreadyActive: false, serverTimeMs: computedAt };
+    expect(AppleHealthActivateResponseSchema.parse(activated)).toStrictEqual(activated);
+    expect(AppleHealthActivateResponseSchema.safeParse({ ...activated, allowedCategories: ["lifestyle"] }).success).toBe(false);
+    const accepted = { dailyMetrics: 1, sleepSegments: 0, workouts: 0, bodySamples: 0, deleted: 2, timeseriesSamples: 4,
+      timeseriesClearedDays: 1, workoutHrSeries: 0, activitySummaries: 0, characteristicsUpdated: true, metricCoverageUpdated: 3 };
+    const ack = { ok: true, protocolVersion: 2, batchId: hkUuid, duplicateBatch: false, clearEpoch: 4, clearedAt: 0,
+      accepted, ignoredDisallowedCategoryCount: 0, serverTimeMs: computedAt };
+    expect(AppleHealthSyncBatchResponseV2Schema.parse(ack)).toStrictEqual(ack);
+    expect(AppleHealthSyncBatchResponseV2Schema.safeParse({ ...ack, accepted: { ...accepted, metricCoverageUpdated: false } }).success).toBe(false);
+  });
+
+  it("requires a CAS version and addresses individual profile items by stable ID", () => {
+    const profile = AppleHealthProfileSchema.parse(readFixture("v2-profile"));
+    const goal = profile.subjective.goals[0]!;
+    const patch = { expectedSubjectiveVersion: profile.subjectiveVersion,
+      goals: { update: [{ id: goal.id, patch: { status: "achieved" } }] },
+      injuries: { removeIds: [profile.subjective.injuries[0]!.id] },
+      customNotes: { add: [{ id: "note-new", text: "Try a different route", updatedAt: computedAt }] }, dietNotes: null };
+    expect(AppleHealthProfilePatchRequestSchema.parse(patch)).toStrictEqual(patch);
+    for (const invalid of [{ ...patch, expectedSubjectiveVersion: undefined }, { ...patch, goals: [goal] },
+      { ...patch, goals: { update: [{ id: goal.id, patch: { id: "reassigned" } }] } }]) {
+      expect(AppleHealthProfilePatchRequestSchema.safeParse(invalid).success).toBe(false);
+    }
+    expect(AppleHealthProfileRollbackRequestSchema.parse({ targetVersion: 0 })).toStrictEqual({ targetVersion: 0 });
+    expect(AppleHealthProfileRollbackRequestSchema.safeParse({ expectedSubjectiveVersion: 4 }).success).toBe(false);
+  });
+
+  it("round-trips distinct cardio and strength baselines with insufficient history", () => {
+    const entry = { localDate, valueToday: null, mean7d: null, mean30d: null, sd30d: null, mean90d: null, sd90d: null,
+      zScore30d: null, validDays30d: 0, tzGraceActive: false, computedAt };
+    const baselines = { asOfDate: localDate, tzGraceActive: false,
+      entries: [{ ...entry, metric: "cardio_acwr" }, { ...entry, metric: "strength_acwr" }], anomalies: [] };
+    expect(AppleHealthBaselinesSchema.parse(baselines)).toStrictEqual(baselines);
+    expect(AppleHealthBaselinesSchema.safeParse({ ...baselines, entries: [{ ...entry, metric: "acwr" }] }).success).toBe(false);
+  });
+});
+
+describe("main-session check-ins and sensitive text", () => {
+  it("validates schedule boundaries and binds the occurrence to the plan version and conversation", () => {
+    const daily = { kind: "daily", hour: 23, minute: 59, timezone: "UTC" };
+    const weekly = { ...daily, kind: "weekly", daysOfWeek: [0, 6] };
+    for (const schedule of [daily, weekly, { kind: "interval", everySeconds: 1800 }, { kind: "interval", everySeconds: 30 * 86400 }]) {
+      expect(MainCheckinScheduleSpecSchema.parse(schedule)).toStrictEqual(schedule);
+    }
+    for (const schedule of [{ ...daily, hour: 24 }, { ...daily, minute: 60 }, { ...weekly, daysOfWeek: [7] },
+      { ...daily, timezone: "Europe/UnknownCity" },
+      { ...weekly, daysOfWeek: [] }, { ...weekly, daysOfWeek: Array(8).fill(0) }, { kind: "interval", everySeconds: 1799 },
+      { kind: "interval", everySeconds: 30 * 86400 + 1 }]) {
+      expect(MainCheckinScheduleSpecSchema.safeParse(schedule).success).toBe(false);
+    }
+    const plan = { id: "plan-42", version: 3, domain: "health", title: "Evening review", topicId: "topic-5",
+      boundConversationId: 8, schedule: daily, instruction: "Review the day.", enabled: true, createdAt: 0, updatedAt: 100 };
+    expect(MainCheckinSchema.parse(plan)).toStrictEqual(plan);
+    expect(MainCheckinSchema.safeParse({ ...plan, domain: "general", lastOutcome: "silent_ok" }).success).toBe(true);
+    expect(MainCheckinSchema.safeParse({ ...plan, boundConversationId: 0 }).success).toBe(false);
+    expect(buildMainCheckinOccurrenceKey({ checkinId: plan.id, planVersion: plan.version, scheduledAtMs: 1200, boundConversationId: 8 }))
+      .toBe("checkin:plan-42:v3:1200:8");
+  });
+
+  it("creates plans paused by default and keeps the conversation binding immutable on update", () => {
+    const input = { domain: "general", topicId: "topic-2", boundConversationId: 12, title: "Morning review",
+      instruction: "Review the upcoming tasks.", schedule: { kind: "interval", everySeconds: 86400 } };
+    expect(MainCheckinCreateInputSchema.parse(input)).toStrictEqual({ ...input, enabled: false });
+    expect(MainCheckinUpdateInputSchema.parse({ enabled: true })).toStrictEqual({ enabled: true });
+    for (const update of [{ topicId: "root" }, { boundConversationId: 42 }, { nextRunAt: 0 }]) {
+      expect(MainCheckinUpdateInputSchema.safeParse(update).success).toBe(false);
+    }
+    expect(MainCheckinListResponseSchema.parse({ checkins: [] })).toStrictEqual({ checkins: [] });
+  });
+
+  it("classifies the check-in marker as autonomous and neutralizes untrusted copies", () => {
+    const marker = "[KULO_MAIN_CHECKIN] Review";
+    expect(isInternalCoordinatorPromptText(marker)).toBe(true);
+    expect(isAutonomousCoordinatorPromptText(marker)).toBe(true);
+    expect(escapeUntrustedText(marker)).toBe("(KULO_MAIN_CHECKIN) Review");
+    expect(isInternalCoordinatorPromptText(escapeUntrustedText(marker))).toBe(false);
+    expectTypeOf<Pick<MainSessionNotificationEvent, "privateContext">>().toEqualTypeOf<{ privateContext?: boolean }>();
+  });
+
+  it("redacts bare Xunji tokens at the minimum suffix length", () => {
+    expect(redactSensitiveText("Before xjllm_Ab-1_9Cd after")).toBe(`Before ${SENSITIVE_TEXT_REDACTION} after`);
+    expect(redactSensitiveText("Before xjllm_1234567 after")).toBe("Before xjllm_1234567 after");
+  });
+});
+
 describe("mobile discovery and WebSocket contracts", () => {
   it("advertises the same versioned capabilities and accepts explicit mobile presence", () => {
-    expect([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY])
-      .toEqual(["push-v1", "presence-v1", "apple-health-v1"]);
-    expect(MOBILE_HUB_CAPABILITIES).toEqual([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY]);
+    expect([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY, PUSH_RELAY_CAPABILITY]).toEqual(["push-v1", "presence-v1", "apple-health-v1", "push-relay-v1"]);
+    expect(MOBILE_HUB_CAPABILITIES).toEqual([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY, PUSH_RELAY_CAPABILITY]);
     const advertised = { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] };
     const info = { hubName: "Test Hub", spkiSHA256: "test-pin", candidates: [], ...advertised } satisfies MobileConnectionMetadata;
     const snapshot = { type: "hub.snapshot", activeTopicId: "topic-1", topics: [], messages: [], tickets: [], envs: [],
@@ -316,7 +575,7 @@ describe("mobile discovery and WebSocket contracts", () => {
     type Advertisement = { supportsPresence?: boolean; capabilities?: string[] };
     expectTypeOf<Pick<MobileConnectionMetadata, keyof Advertisement>>().toEqualTypeOf<Advertisement>();
     expectTypeOf<Pick<HubSnapshot, keyof Advertisement>>().toEqualTypeOf<Advertisement>();
-    expectTypeOf<MobileHubCapability>().toEqualTypeOf<"push-v1" | "presence-v1" | "apple-health-v1">();
+    expectTypeOf<MobileHubCapability>().toEqualTypeOf<"push-v1" | "presence-v1" | "apple-health-v1" | "push-relay-v1">();
     expectTypeOf<ClientPresenceState>().toEqualTypeOf<"foreground" | "background">();
     expectTypeOf<Extract<ClientToHubMessage, { type: "client.presence" }>>().toEqualTypeOf<ClientPresenceMessage>();
     type HealthFields = "appleHealth" | "appleHealthSnapshot" | "health" | "devices" | "otherActiveDevices" |

@@ -1,6 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { isIPv4 } from "node:net";
+import { TLSSocket } from "node:tls";
 
 /** Forwarding headers rule out direct HTTP. The verified TLS connector may forward the protocol for trusted peers. */
 export const UNTRUSTED_PROXY_HEADERS = [
@@ -38,6 +39,8 @@ export interface HubRequestAuthority {
   readonly isTrustedPairedPeer: boolean;
   /** Direct Hub owner or trusted non-mobile paired peer. Mutations require Bearer authentication. */
   readonly hasOwnerHubControl: boolean;
+  /** Owner Bearer over direct loopback, native TLS, or a paired computer's verified TLS connector. */
+  readonly hasSecureOwnerTransport: boolean;
   /** Authenticated principal is a paired mobile device. */
   readonly isMobilePrincipal: boolean;
   /** Request arrived directly over the verified loopback mobile TLS connector without extra proxy headers. */
@@ -157,6 +160,7 @@ export function resolveHubRequestAuthority(input: {
     isLoopbackSocketAddress(req.socket.remoteAddress);
   const isSameOrigin = isSameOriginHttpRequest(req, requestOrigin);
   const isDirectLoopback = isDirect && isSameOrigin && isLoopbackSocketAddress(req.socket.remoteAddress);
+  const isDirectNativeTls = isDirect && req.socket instanceof TLSSocket && req.socket.encrypted === true;
   const isMutation = MUTATION_METHODS.has((req.method ?? "GET").toUpperCase());
   const credentialOkForControl = authSource === "bearer" || (!isMutation && authSource === "query");
   const isLocal = principalId !== undefined && devices.isLocalPrincipal(principalId);
@@ -169,6 +173,9 @@ export function resolveHubRequestAuthority(input: {
   const isTrustedPairedPeer =
     (isDirect || isVerifiedMobileConnector) && isSameOrigin && isActivePaired && !isMobilePrincipal && credentialOkForControl;
   const hasOwnerHubControl = isTrustedHubOwner || isTrustedPairedPeer;
+  const hasSecureOwnerTransport = hasOwnerHubControl && isSameOrigin && !isSshPrincipal && !isMobilePrincipal &&
+    authSource === "bearer" && !parsedUrl.searchParams.has("token") &&
+    (isDirectLoopback || isDirectNativeTls || (isTrustedPairedPeer && isVerifiedMobileConnector));
   const isTrustedMobilePeer =
     isVerifiedMobileConnector && isSameOrigin && isActivePaired && isMobilePrincipal && credentialOkForControl;
   const canManageDevices = hasOwnerHubControl || isTrustedMobilePeer;
@@ -182,6 +189,7 @@ export function resolveHubRequestAuthority(input: {
     isHubLocalDisplay,
     isTrustedPairedPeer,
     hasOwnerHubControl,
+    hasSecureOwnerTransport,
     isMobilePrincipal,
     isVerifiedMobileConnector,
     isTrustedMobilePeer,

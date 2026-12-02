@@ -1,15 +1,22 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { AssistantMessage, Message, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, ToolCall, Usage } from "@earendil-works/pi-ai";
 import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import {
-  CompactionTask, GenerationTask, LiveDoc, UsageDoc, defineDoc, defineEntry, defineExtension, defineTask, hook,
-  type CompactionHooks, type ConversationId, type EntryId, type EntryRecord, type Harness, type HookApi,
+  AssistantEntry, CompactionTask, GenerationTask, LiveDoc, ROOT_CONVERSATION_ID, SystemEntry, ToolResultEntry, UsageDoc, UserEntry, defineDoc, defineEntry, defineExtension, defineTask, hook,
+  type ConversationId, type EntryId, type EntryRecord, type Harness, type HookApi,
   type JsonObject, type SubmissionId, type TaskId, type TaskRuntime, type Tx,
 } from "@earendil-works/pi-durable";
 import type { CompressionBlock, CompressionCore, CompressionState, Config, CoreMessage } from "acp-kernel";
+import { HEALTH_PRIVATE_TOOL_NAMES, messageUsesTool, privateEntryIds, scrubHealthToolArguments } from "./builtin-memory-entries.js";
+import { createRedactedCompactionController, type CompactionHookInput } from "./compaction-redaction.js";
+import { transcriptPagePrivacy } from "./conversation-history.js";
+import { stripImageDataForCompaction } from "./compaction-redaction.js";
 import { DEFAULT_COMPACTION_CONFIG, clampCompactionConfigForWindow } from "./config.js";
+import { redactCredentialData } from "./credential-redaction.js";
 import { BILLION_SUMMARY_SYSTEM } from "./prompts.js";
+import { CoordinatorEventEntry } from "./state.js";
+import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 /** Only the reviewed library surface is passed through the managed extension boundary. */
 export interface BillionKernel {
@@ -68,16 +75,94 @@ export interface ContextCompactionOptions {
   getReserveTokens?: (conversationId: ConversationId) => number;
   /** Invoked when compaction selects a checkpoint boundary so idle deferred/event tools can be pruned cleanly. */
   onCompactionBaseline?: (conversationId: ConversationId, firstKept: number, context: Context) => Promise<void>;
+  /** Redacts in-memory messages, instructions, and generated summaries before leaving the Hub. */
+  redact?: (text: string) => string;
+  isKnownSecret?: (text: string) => boolean;
   /** A small source budget is useful for exercising multi-block checkpoints without a paid model. */
   maxSourceChars?: number;
 }
 
 const clean = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+function privateToolCall(part: ToolCall): ToolCall {
+  return { type: "toolCall", id: part.id, name: part.name, arguments: scrubHealthToolArguments(part.arguments) as JsonObject };
+}
+
+function privateCompactionMessage(message: Message): Message {
+  if (message.role === "assistant") {
+    const { diagnostics: _diagnostics, errorMessage: _error, ...safe } = message;
+    const content = message.content.flatMap((part) =>
+      part.type === "toolCall" && HEALTH_PRIVATE_TOOL_NAMES.has(part.name) ? [privateToolCall(part)] : []);
+    return { ...safe, content };
+  }
+  if (message.role === "toolResult") {
+    const { details: _details, nestedCalls: _nested, ...safe } = message;
+    return { ...safe, content: [] };
+  }
+  return { ...message, content: "" };
+}
+
+const compactionKinds = { user: UserEntry.kind, assistant: AssistantEntry.kind, toolResult: ToolResultEntry.kind, system: SystemEntry.kind };
+
+function projectHealthMessages(messages: readonly Message[], entries: readonly EntryRecord[], privateIds: ReadonlySet<number>): readonly Message[] {
+  if (!privateIds.size && !messages.some((msg) => messageUsesTool(msg, HEALTH_PRIVATE_TOOL_NAMES))) return messages;
+  // Edits can replace selected model contributions. Never recover their payload from the older entry.
+  const owners = new Map<string, EntryRecord>();
+  for (const entry of entries) for (const message of entry.model ?? []) {
+    const key = JSON.stringify(message);
+    if (privateIds.has(Number(entry.id)) || !owners.has(key)) owners.set(key, entry);
+  }
+  const project = new Set<number>();
+  const projectedEntries = messages.map((message, i): EntryRecord => {
+    const owner = owners.get(JSON.stringify(message));
+    if (privateIds.size && (!owner || privateIds.has(Number(owner.id)))) project.add(i + 1);
+    return { id: (i + 1) as EntryId, conversationId: owner?.conversationId ?? ROOT_CONVERSATION_ID,
+      kind: owner?.kind ?? compactionKinds[message.role], data: owner?.data, model: [message] };
+  });
+  const health = privateEntryIds(projectedEntries);
+  return messages.map((message, i) => project.has(i + 1) || health.has(i + 1) ? privateCompactionMessage(message) : message);
+}
+
+function projectHealthEntries(entries: readonly EntryRecord[], privateIds: ReadonlySet<number>): readonly EntryRecord[] {
+  if (!privateIds.size) return entries;
+  return entries.map((entry) => {
+    if (!privateIds.has(Number(entry.id))) return entry;
+    const data: JsonObject | undefined = CoordinatorEventEntry.is(entry) ? { eventKind: entry.data.eventKind, privateContext: true } :
+      VoiceTranscriptEntry.is(entry) ? { role: entry.data.role } : undefined;
+    return { id: entry.id, conversationId: entry.conversationId, kind: entry.kind, data, model: entry.model?.map(privateCompactionMessage) };
+  });
+}
+
+/** Accepts Durable entries, model messages, or individual content blocks without mutating the source. */
+export function scrubHealthToolDataForCompaction<T>(value: T, scope?: { entries: readonly EntryRecord[]; privateIds: ReadonlySet<number> }): T {
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    if (value.every((item) => item && typeof item.kind === "string" && "id" in item)) {
+      return projectHealthEntries(value, scope?.privateIds ?? privateEntryIds(value)) as T;
+    }
+    if (value.every((item) => item && Object.hasOwn(compactionKinds, item.role))) {
+      return projectHealthMessages(value, scope?.entries ?? [], scope?.privateIds ?? new Set()) as T;
+    }
+    return value.map((item) => scrubHealthToolDataForCompaction(item)) as T;
+  }
+  if (("kind" in value && typeof value.kind === "string" && "id" in value) ||
+      ("role" in value && Object.hasOwn(compactionKinds, String(value.role)))) {
+    return scrubHealthToolDataForCompaction([value], scope)[0]!;
+  }
+  if ("type" in value && value.type === "toolCall" && "name" in value && HEALTH_PRIVATE_TOOL_NAMES.has(String(value.name))) {
+    return privateToolCall(value as unknown as ToolCall) as T;
+  }
+  return value;
+}
+
 const textContent = (message: Message): string => {
+  if (message.role === "toolResult" && HEALTH_PRIVATE_TOOL_NAMES.has(message.toolName)) return "";
   if (typeof message.content === "string") return message.content;
   return message.content.flatMap((part) => {
     if (part.type === "text") return [part.text];
-    if (part.type === "toolCall") return [`[tool call ${part.name} ${part.id}] ${JSON.stringify(part.arguments)}`];
+    if (part.type === "toolCall") {
+      return [`[tool call ${part.name} ${part.id}] ${JSON.stringify(scrubHealthToolDataForCompaction(part).arguments)}`];
+    }
     if (part.type === "image") return ["[image attachment; original retained in conversation]"];
     return [];
   }).join("\n");
@@ -184,6 +269,9 @@ async function recordUsage(tx: Tx, conversationId: ConversationId, key: string, 
 }
 
 export function createContextCompactionController(options: ContextCompactionOptions) {
+  const redactedSummary = createRedactedCompactionController({
+    getHarness: options.getHarness, getReserveTokens: options.getReserveTokens, redact: options.redact ?? ((text) => text),
+  });
   const summaryTask = defineTask<SummaryInput, SummaryCheckpoint, SummaryResult>({
     name: "kulo.context-summary", version: 1,
     initial: () => ({ phase: "summarize", summaries: [], levels: [], next: [], attempt: 1 }),
@@ -227,7 +315,8 @@ export function createContextCompactionController(options: ContextCompactionOpti
     ] }, { ...stream, signal: runtime.signal, maxTokens, cacheRetention: "none", telemetry: context.telemetry });
     runtime.signal.throwIfAborted();
     const rawText = summaryText(message);
-    const text = rawText && rawText.length <= input.summaryChars ? rawText : undefined;
+    const safeText = rawText ? (options.redact ? options.redact(rawText) : rawText) : undefined;
+    const text = safeText && safeText.length <= input.summaryChars ? safeText : undefined;
     const retry = !text && message.stopReason === "error" && isRetryableAssistantError(message) && runtime.settings.retry.enabled && point.attempt <= runtime.settings.retry.maxRetries;
     await runtime.commit(async (tx) => {
       await recordUsage(tx, runtime.conversationId, `${input.model.provider}/${input.model.modelId}`, message.usage);
@@ -251,7 +340,32 @@ export function createContextCompactionController(options: ContextCompactionOpti
     }, context);
   }
 
-  async function beforeCompact(input: Parameters<CompactionHooks["beforeCompact"]>[0], api: HookApi, context: Context) {
+  async function beforeCompact(input: CompactionHookInput, api: HookApi, context: Context) {
+    const privacy = await transcriptPagePrivacy(api, input.entries, context);
+    if (privacy.openFrom !== undefined && (await api.snapshot(LiveDoc, api.conversationId, context))?.run !== undefined) {
+      for (const entry of input.entries) if (Number(entry.id) >= privacy.openFrom) privacy.privateIds.add(Number(entry.id));
+    }
+    const scope = { entries: input.entries, privateIds: privacy.privateIds };
+    const messages = scrubHealthToolDataForCompaction(input.messages, scope);
+    if (messages === input.messages && !privacy.privateIds.size) return compactWithKernel(input, api, context);
+    const entries = scrubHealthToolDataForCompaction(input.entries, scope);
+    input = { ...input, messages, entries };
+    const custom = await compactWithKernel(input, api, context);
+    if (custom) return custom;
+    // Native compaction re-reads its original transcript after hooks return. Hand off the safe copy directly.
+    const conversation = await options.getHarness().conversation(api.conversationId, context);
+    const agent = await conversation?.agent(context);
+    const available = agent?.extensions.some((ext) => ext.tasks?.some((task) => task.definition.name === redactedSummary.task.definition.name));
+    if (!available) return { decline: true as const };
+    if (options.redact) {
+      input = { ...input, messages: redactCredentialData(stripImageDataForCompaction(messages), options.redact, {
+        nativeContent: "messages", isKnownSecret: options.isKnownSecret,
+      }) };
+    }
+    return redactedSummary.summarize(input, api, context);
+  }
+
+  async function compactWithKernel(input: CompactionHookInput, api: HookApi, context: Context) {
     // Do NOT prune deferred tools here: background compaction runs concurrently with an active
     // foreground GenerationTask/ToolTask before its CompactionEntry commits. Pruning runs safely
     // in `pruneCommittedBaseline` only after the compaction head marker is actually committed.
@@ -270,12 +384,31 @@ export function createContextCompactionController(options: ContextCompactionOpti
       model.contextWindow,
     ).reserveTokens;
     const maxChars = Math.max(256, Math.min(options.maxSourceChars ?? 48_000, Math.floor(Math.max(256, model.contextWindow - reserveTokens - 768))));
-    const chunks = sourceChunks(input.entries, input.messages, maxChars);
+    const safeMessages = options.redact
+      ? redactCredentialData(stripImageDataForCompaction(input.messages), options.redact, {
+          nativeContent: "messages",
+          isKnownSecret: options.isKnownSecret,
+        })
+      : input.messages;
+    const safeEntries = options.redact
+      ? input.entries.map((entry) =>
+          entry.model
+            ? {
+                ...entry,
+                model: redactCredentialData(stripImageDataForCompaction(entry.model), options.redact!, {
+                  nativeContent: "messages",
+                  isKnownSecret: options.isKnownSecret,
+                }),
+              }
+            : entry,
+        )
+      : input.entries;
+    const chunks = sourceChunks(safeEntries, safeMessages, maxChars);
     if (!chunks.length) return;
     const sourceHash = createHash("sha256").update(JSON.stringify([input.firstKept, chunks])).digest("hex");
     const key = `${api.taskId}:${sourceHash}`;
     const summaryChars = Math.max(48, Math.min(Math.floor(maxChars / 4), Math.floor(reserveTokens * 0.8)));
-    const instructions = (input.instructions ?? "").slice(0, 2000);
+    const instructions = (options.redact && input.instructions ? options.redact(input.instructions) : (input.instructions ?? "")).slice(0, 2000);
     const selected = await harness.commit(async (tx) => {
       const doc = await tx.doc(ContextCompactionDoc, api.conversationId);
       if (!doc.enabled || options.isActive?.() === false) return undefined;
@@ -428,7 +561,7 @@ export function createContextCompactionController(options: ContextCompactionOpti
     }),
   ] });
   return {
-    extension, reconcile, pruneCommittedBaseline,
+    extension, reconcile, pruneCommittedBaseline, tryCompact: beforeCompact,
     async setEnabled(conversationId: ConversationId, enabled: boolean, context: Context = BACKGROUND_CONTEXT) {
       const loaded = enabled ? await options.getKernel() : null;
       if (enabled && !loaded) throw new Error("请先安装 Billion Context 上下文压缩。");

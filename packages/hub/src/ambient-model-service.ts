@@ -4,25 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import type { Api, Model, Models } from "@earendil-works/pi-ai";
+import type { Api, Model, Models, UserMessage } from "@earendil-works/pi-ai";
 import {
-  isConversationModel,
-  type AmbientLocalEngine,
-  type AssistantBackgroundModelAdvice,
-  type AssistantBackgroundModelJob,
-  type AssistantBackgroundModelStatus,
-  type CustomModelConfig,
-  type CustomProviderConfig,
+  isConversationModel, type AmbientLocalEngine, type AssistantBackgroundModelAdvice, type AssistantBackgroundModelJob,
+  type AssistantBackgroundModelStatus, type CustomModelConfig, type CustomProviderConfig,
 } from "@kulo/protocol";
 import { preserveWindowsCoreEnv } from "@kulo/env";
 import type { AssistantBackgroundModelPersisted } from "./assistant-state.js";
-import { buildAugmentedHostPath, findHostExecutable } from "./host-path.js";
+import { buildAugmentedHostPath, findHostExecutable as findExecutable } from "./host-path.js";
 import { isLoopbackBaseUrl } from "./usage-caps.js";
 import {
-  ZERO_TOOL_THINKING_HEADROOM_TOKENS,
-  isGoogleThinkingApi,
-  resolveZeroToolThinkingLevel,
-  suppressGoogleThoughtSummaries,
+  ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries,
 } from "./zero-tool-thinking.js";
 
 const GIB = 1024 ** 3;
@@ -38,6 +30,41 @@ export interface AmbientModelConfigSlice {
   subscriptionModels?: Record<string, CustomModelConfig[]>;
   defaultProvider?: string;
   defaultModel?: string;
+}
+
+export interface CompleteZeroToolMultimodalJsonImage {
+  data: string;
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+}
+
+export interface CompleteZeroToolMultimodalJsonInput {
+  systemPrompt: string;
+  userText?: string;
+  images?: CompleteZeroToolMultimodalJsonImage[];
+  maxTokens?: number;
+  signal?: AbortSignal;
+  preferMainModel?: boolean;
+  allowCloudFallback?: boolean;
+}
+
+function codedError(code: string, status?: number, message = code) {
+  return Object.assign(new Error(message), status === undefined ? { code } : { code, status });
+}
+
+export function normalizeMultimodalImage(image: unknown): CompleteZeroToolMultimodalJsonImage & { byteLength: number } {
+  if (!image || typeof image !== "object") throw codedError("invalid_multimodal_image", 400);
+  const { data, mimeType } = image as { data?: unknown; mimeType?: unknown };
+  if (mimeType !== "image/jpeg" && mimeType !== "image/png" && mimeType !== "image/webp") {
+    throw codedError("invalid_multimodal_mime", 400);
+  }
+  if (typeof data !== "string") throw codedError("invalid_multimodal_image", 400);
+  const clean = data.replace(/[\t-\r ]+/g, "");
+  if (clean.length > 5_700_000) throw codedError("multimodal_image_too_large", 413);
+  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) throw codedError("invalid_multimodal_image", 400);
+  const byteLength = Buffer.from(clean, "base64").byteLength;
+  if (!byteLength) throw codedError("invalid_multimodal_image", 400);
+  if (byteLength > 4 * 1024 * 1024) throw codedError("multimodal_image_too_large", 413);
+  return { data: clean, mimeType, byteLength };
 }
 
 interface ManagedOwnerRecord {
@@ -59,12 +86,8 @@ export interface AmbientModelServiceHost {
   redact(text: string): string;
   onStatusChanged?: () => void;
   /** Injectable command runner for tests. */
-  commandRunner?: (
-    command: string,
-    args: string[],
-    env: NodeJS.ProcessEnv,
-    signal?: AbortSignal,
-  ) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+  commandRunner?: (command: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) =>
+    Promise<{ ok: boolean; stdout: string; stderr: string }>;
   /** Injectable hardware probe for tests. */
   hardwareProbe?: () => {
     hostName: string;
@@ -83,10 +106,6 @@ function readProcessStartFingerprint(pid: number): string | undefined {
   const res = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000 });
   const text = res.status === 0 ? res.stdout.trim() : "";
   return text ? `${pid}:${text}` : undefined;
-}
-
-function findExecutable(name: string): string | undefined {
-  return findHostExecutable(name);
 }
 
 function detectFreeDiskBytes(dir: string): number {
@@ -299,15 +318,11 @@ export class AmbientModelService {
     };
   }
 
-  async #resolveActiveKuloProviderModel(
-    providerId: string | undefined,
-    modelId: string | undefined,
-  ): Promise<{ model: Model<Api> } | { reason: string }> {
+  async #resolveActiveKuloProviderModel(providerId: string | undefined, modelId: string | undefined):
+    Promise<{ model: Model<Api> } | { reason: string }> {
     const pid = providerId?.trim() ?? "";
     const mid = modelId?.trim() ?? "";
-    if (!pid || !mid) {
-      return { reason: "请选择有效的供应商与对话模型。" };
-    }
+    if (!pid || !mid) return { reason: "请选择有效的供应商与对话模型。" };
     if (!isConversationModel({ id: mid }) || NON_CONVERSATION_MODEL_RE.test(mid)) {
       return { reason: "仅支持选择对话文本模型作为后台处理模型。" };
     }
@@ -338,9 +353,7 @@ export class AmbientModelService {
       }
     }
     const model = this.#host.models.getModel(pid, mid);
-    if (!model) {
-      return { reason: "所选后台模型不可用或尚未注册。" };
-    }
+    if (!model) return { reason: "所选后台模型不可用或尚未注册。" };
     if (typeof this.#host.models.checkAuth === "function") {
       let auth: Awaited<ReturnType<Models["checkAuth"]>> | undefined;
       try {
@@ -348,9 +361,7 @@ export class AmbientModelService {
       } catch {
         auth = undefined;
       }
-      if (!auth) {
-        return { reason: "所选供应商尚未认证或密钥已失效。" };
-      }
+      if (!auth) return { reason: "所选供应商尚未认证或密钥已失效。" };
       if (isBuiltinProvider && auth.type !== "oauth") {
         return { reason: "内置供应商需通过 OAuth 订阅登录后使用。" };
       }
@@ -358,10 +369,7 @@ export class AmbientModelService {
     return { model };
   }
 
-  async #resolveActiveKuloModel(
-    cfg: AssistantBackgroundModelPersisted,
-    preferMainModel: boolean,
-  ): Promise<Model<Api> | undefined> {
+  async #resolveActiveKuloModel(cfg: AssistantBackgroundModelPersisted, preferMainModel: boolean): Promise<Model<Api> | undefined> {
     if (!preferMainModel && cfg.mode === "kulo-provider" && cfg.providerId && cfg.modelId) {
       const resolved = await this.#resolveActiveKuloProviderModel(cfg.providerId, cfg.modelId);
       if ("model" in resolved) return resolved.model;
@@ -518,10 +526,7 @@ export class AmbientModelService {
     }
   }
 
-  /**
-   * Returns true when `completeZeroToolJson(preferMainModel)` will hit a remote cloud model
-   * rather than a managed local oMLX/Ollama server or loopback custom provider.
-   */
+  /** Whether zero-tool text completion would use a remote model with this preference. */
   async willUseCloudModel(preferMainModel = false): Promise<boolean> {
     const cfg = await this.#host.persistedConfig();
     if (!preferMainModel && cfg.mode === "local-managed" && cfg.modelId && this.#running && this.#endpoint) {
@@ -532,11 +537,7 @@ export class AmbientModelService {
     return !isLoopbackBaseUrl(model.baseUrl);
   }
 
-  /**
-   * Executes a strictly zero-tool JSON generation using the configured background model
-   * (Hub-local oMLX/Ollama via direct loopback bypassing HTTP_PROXY, or fallback to Kulo model
-   * with `disableNativeTools: true`).
-   */
+  /** Zero-tool text completion through the managed loopback runtime or a configured Kulo model. */
   async completeZeroToolJson(input: {
     systemPrompt: string;
     userContent: string;
@@ -566,9 +567,7 @@ export class AmbientModelService {
         if (res.status >= 200 && res.status < 300) {
           const decoded = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: unknown } }> };
           const content = decoded?.choices?.[0]?.message?.content;
-          if (typeof content === "string" && content.trim()) {
-            return this.#host.redact(content);
-          }
+          if (typeof content === "string" && content.trim()) return this.#host.redact(content);
         }
       } catch {
         // Fall through cleanly to configured Kulo model when local runtime is temporarily busy/offline
@@ -578,45 +577,58 @@ export class AmbientModelService {
 
     const model = await this.#resolveActiveKuloModel(cfg, Boolean(input.preferMainModel));
     if (!model) throw new Error("assistant_model_unavailable");
-    if (input.allowCloudFallback === false && !isLoopbackBaseUrl(model.baseUrl)) {
-      throw Object.assign(new Error("ambient_cloud_fallback_disallowed"), {
-        code: "ambient_cloud_fallback_disallowed",
-      });
-    }
+    return this.#completeZeroToolModel(model, input, input.userContent, input.maxTokens ?? 1_200);
+  }
 
+  async completeZeroToolMultimodalJson(input: CompleteZeroToolMultimodalJsonInput): Promise<string> {
+    if (this.#closed) throw new Error("ambient_model_closed");
+    const images = input.images ?? [];
+    if (input.userText != null && typeof input.userText !== "string") throw codedError("invalid_multimodal_input", 400);
+    const userText = input.userText?.trim() ?? "";
+    if (!Array.isArray(images) || (!images.length && !userText)) throw codedError("invalid_multimodal_input", 400);
+    if (images.length > 5) throw codedError("multimodal_image_limit_exceeded", 413);
+    const contentParts: Exclude<UserMessage["content"], string> = [];
+    if (userText.length) contentParts.push({ type: "text", text: this.#host.redact(input.userText!) });
+    for (const image of images) {
+      const { data, mimeType } = normalizeMultimodalImage(image);
+      contentParts.push({ type: "image", data, mimeType });
+    }
+    const hasImages = images.length > 0;
+    const cfg = await this.#host.persistedConfig();
+    let model = await this.#resolveActiveKuloModel(cfg, Boolean(input.preferMainModel));
+    const supportsImages = (m: Model<Api>) => Array.isArray(m.input) && m.input.includes("image");
+    if (hasImages && !input.preferMainModel && model && !supportsImages(model)) {
+      model = await this.#resolveActiveKuloModel(cfg, true);
+    }
+    if (!model) throw codedError("assistant_model_unavailable");
+    if (hasImages && !supportsImages(model)) {
+      throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
+    }
+    input.signal?.throwIfAborted();
+    const baseTokens = Math.max(1, Math.trunc(input.maxTokens ?? 4_096));
+    return this.#completeZeroToolModel(model, input, contentParts, baseTokens);
+  }
+
+  async #completeZeroToolModel(model: Model<Api>, input: CompleteZeroToolMultimodalJsonInput,
+    content: UserMessage["content"], baseTokens: number): Promise<string> {
+    if (input.allowCloudFallback === false && !isLoopbackBaseUrl(model.baseUrl)) throw codedError("ambient_cloud_fallback_disallowed");
     const minThinking = resolveZeroToolThinkingLevel(model, this.#host.models);
     const needsHeadroom = minThinking !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages");
-    const baseTokens = input.maxTokens ?? 1_200;
     const targetTokens = baseTokens + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
-    const maxTokens = model.maxTokens ? Math.min(targetTokens, model.maxTokens) : targetTokens;
-    const isGoogle = isGoogleThinkingApi(model.api);
-
-    const message = await this.#host.models.completeSimple(
-      model,
-      {
-        systemPrompt: input.systemPrompt,
-        messages: [
-          { role: "user", content: this.#host.redact(input.userContent), timestamp: Date.now() },
-        ],
-      },
-      {
-        signal: input.signal,
-        maxTokens,
-        cacheRetention: "none",
-        disableNativeTools: true,
-        ...(minThinking !== "off" ? { reasoning: minThinking } : {}),
-        ...(isGoogle ? { onPayload: (payload: unknown) => suppressGoogleThoughtSummaries(model.api, payload) } : {}),
-      } as Parameters<Models["completeSimple"]>[2],
-    );
+    const userContent = typeof content === "string" ? this.#host.redact(content) : content;
+    const message = await this.#host.models.completeSimple(model, {
+      systemPrompt: input.systemPrompt, messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+    }, {
+      signal: input.signal, maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
+      cacheRetention: "none", disableNativeTools: true,
+      ...(minThinking !== "off" ? { reasoning: minThinking } : {}),
+      ...(isGoogleThinkingApi(model.api) ? { onPayload: (payload: unknown) => suppressGoogleThoughtSummaries(model.api, payload) } : {}),
+    } as Parameters<Models["completeSimple"]>[2]);
     if (message.stopReason !== "stop" || message.content.some((part) => part.type === "toolCall")) {
+      if (Array.isArray(content)) throw codedError("assistant_multimodal_invalid_response");
       throw new Error("assistant_model_invalid_response");
     }
-    return this.#host.redact(
-      message.content
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("\n"),
-    );
+    return this.#host.redact(message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n"));
   }
 
   /**
@@ -691,18 +703,12 @@ export class AmbientModelService {
     return token;
   }
 
-  #execCommand(
-    command: string,
-    args: string[],
-    signal?: AbortSignal,
-  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  #execCommand(command: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     const env = cleanRuntimeEnv();
     if (signal?.aborted) {
       return Promise.resolve({ ok: false, stdout: "", stderr: "aborted" });
     }
-    if (this.#host.commandRunner) {
-      return this.#host.commandRunner(command, args, env, signal);
-    }
+    if (this.#host.commandRunner) return this.#host.commandRunner(command, args, env, signal);
     return new Promise((resolve) => {
       const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       const out: Buffer[] = [];

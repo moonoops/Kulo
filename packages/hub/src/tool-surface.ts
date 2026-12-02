@@ -573,6 +573,8 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
   { name: "kulo_assistant_event_read", audiences: ["chat"], tier: "deferred", scope: "global", requires: (s) => Boolean(s.assistantActive) },
   { name: "kulo_assistant_watch", audiences: ["chat"], tier: "deferred", scope: "global" },
   { name: "kulo_apple_health", audiences: ["chat"], tier: "deferred", scope: "global" },
+  { name: "kulo_health_write", audiences: ["chat"], tier: "deferred", scope: "global" },
+  { name: "kulo_main_checkin", audiences: ["chat"], tier: "deferred", scope: "global" },
   {
     name: "kulo_assistant_read",
     audiences: ["chat", "settings"],

@@ -8,8 +8,11 @@ const REPLAY_BYTES = 2 * 1024 * 1024;
 const IDLE_STREAMS = 32;
 const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
 
-type EventName = "hub.messages" | "hub.live" | "hub.topics" | "hub.notification" | "hub.voice" |
-  "hub.tickets" | "hub.ticket_delta" | "hub.read_cursors";
+const GLOBAL_EVENTS = [
+  "hub.topics", "hub.notification", "hub.voice", "hub.push_config_updated",
+] as const satisfies readonly HubToClientMessage["type"][];
+type GlobalEventName = (typeof GLOBAL_EVENTS)[number];
+type EventName = GlobalEventName | "hub.messages" | "hub.live" | "hub.tickets" | "hub.ticket_delta" | "hub.read_cursors";
 type Payload = { name: EventName; data: string; bytes: number };
 type Entry = { id: number; payload?: Payload };
 type Channel = {
@@ -19,6 +22,10 @@ type Channel = {
 type Client = {
   res: ServerResponse; principalId: string; dispose(): void; channel?: Channel; heartbeat?: NodeJS.Timeout;
 };
+
+function isGlobalEvent(name: HubToClientMessage["type"]): name is GlobalEventName {
+  return GLOBAL_EVENTS.some(event => event === name);
+}
 
 function payload(name: EventName, data: string): Payload {
   return { name, data, bytes: Buffer.byteLength(data) };
@@ -87,8 +94,8 @@ export class ClientEventStream {
 
   #publish(channel: Channel, value: Payload): void {
     // Topic views and ticket revisions are read synchronously at initial snapshot publication.
-    // Notifications, voice, and the topic list can change while the asynchronous snapshot is being built.
-    if (!channel.ready && !["hub.notification", "hub.voice", "hub.topics"].includes(value.name)) return;
+    // Global events can arrive while the asynchronous snapshot is being built.
+    if (!channel.ready && !isGlobalEvent(value.name)) return;
     const id = this.#append(channel, value);
     if (!channel.ready) return;
     const frame = `id: ${id}\nevent: ${value.name}\ndata: ${value.data}\n\n`;
@@ -98,8 +105,7 @@ export class ClientEventStream {
   broadcast(message: HubToClientMessage, data: string): void {
     if (!this.#channels.size) return;
     const { type } = message;
-    if (type !== "hub.messages" && type !== "hub.live" && type !== "hub.topics" &&
-        type !== "hub.voice" && type !== "hub.notification") return;
+    if (type !== "hub.messages" && type !== "hub.live" && !isGlobalEvent(type)) return;
     this.#checkPrivacy();
     const value = payload(type, data);
     for (const channel of this.#channels) {

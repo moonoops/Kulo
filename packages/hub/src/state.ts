@@ -312,7 +312,8 @@ export type CoordinatorEventKind =
   | "host_action_result"
   | "connection_request"
   | "user_task_instruction"
-  | "assistant_proactive_wake";
+  | "assistant_proactive_wake"
+  | "main_scheduled_checkin";
 
 export type CoordinatorEventEntryData = {
   eventKind: CoordinatorEventKind;
@@ -323,10 +324,13 @@ export type CoordinatorEventEntryData = {
   envName?: string;
   /** Clean user-authored text when `eventKind === "user_task_instruction"` (never includes internal envelope tags). */
   manualText?: string;
-  /** Proactive wake correlation metadata when `eventKind === "assistant_proactive_wake"`. */
+  /** Correlates autonomous wakes and scheduled check-ins with their reply notifications. */
   wakeId?: string;
   situationId?: string;
-  wakeUrgency?: "high" | "critical";
+  wakeUrgency?: "normal" | "high" | "critical";
+  checkinId?: string;
+  checkinDomain?: "health" | "general";
+  privateContext?: boolean;
   suppressReplyNotification?: boolean;
   triggerChatId?: string;
   triggerSourceApp?: string;

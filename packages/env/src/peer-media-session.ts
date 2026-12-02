@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
+import { CONNECTION_ROUTE_PRIORITY, isPeerConnectionEndpoint, isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
+import { CLUSTER_AUTH_HEADER, ClusterNonceGuard, createClusterAuthHeader, parseClusterAuthHeader } from "./cluster-security.js";
+import type { createPeerEndpointSelector, PeerRouteTarget } from "./endpoint-selector.js";
+import { fetchPeerHub } from "./peer-config.js";
 import { forwardPeerRequestHeaders } from "./peer-http-helpers.js";
 
 const COOKIE_NAME = "kulo_media";
@@ -21,6 +25,170 @@ interface PeerMediaSessionEntry {
 export interface ResolvedPeerMediaRead {
   handle: string;
   upstreamCookie: string;
+}
+
+type PeerHubRoutes = Required<Pick<DevicePeerConfig, "hubId" | "hubSpkiSHA256" | "hubEndpoints">>;
+const PEER_ROUTES_PATH = "/api/devices/peer-routes";
+const MAX_PEER_ROUTES_BYTES = 256 * 1024;
+
+export function installedPeerPushPin(config: DevicePeerConfig): string | undefined {
+  return config.hubUrl.startsWith("https:") || config.hubEndpoints?.some(endpoint => endpoint.origin.startsWith("https:"))
+    ? config.hubSpkiSHA256 : undefined;
+}
+
+export function retainPairedPeerPin(config: DevicePeerConfig, pairedPin: string | undefined): DevicePeerConfig {
+  if (!config.hubSpkiSHA256 || config.hubSpkiSHA256 === pairedPin || (!pairedPin && !installedPeerPushPin(config))) return config;
+  // Unverified registration metadata must not become an installed push trust anchor after restart.
+  // A new cluster primary still has its own transport pin in its topology, pending a signed route snapshot.
+  return { ...config, hubSpkiSHA256: config.cluster ? undefined : pairedPin };
+}
+
+async function readRouteSnapshot(response: Response): Promise<Buffer | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return;
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, bytes);
+      bytes += value.byteLength;
+      if (bytes > MAX_PEER_ROUTES_BYTES) { await reader.cancel(); return; }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+}
+
+export async function fetchPairedHubRoutes(config: DevicePeerConfig, active: PeerRouteTarget, guard: ClusterNonceGuard,
+  signal: AbortSignal, after?: string): Promise<PeerHubRoutes | undefined> {
+  const { deviceId, clientToken } = config;
+  const pathWithQuery = after ? PEER_ROUTES_PATH + "?after=" + encodeURIComponent(after) : PEER_ROUTES_PATH;
+  const { header, nonce } = createClusterAuthHeader({ secret: clientToken, nodeId: deviceId, method: "GET", pathWithQuery });
+  // Discovery may run over a legacy plaintext LAN route. Only the path-bound MAC crosses it.
+  const response = await fetchPeerHub(new URL(pathWithQuery, active.origin), {
+    method: "GET", redirect: "error", headers: { [CLUSTER_AUTH_HEADER]: header },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(after ? 50_000 : 3_000)]),
+  }, active.spkiSHA256, active.nodeId).catch(() => undefined);
+  if (!response) return;
+  const headerValue = response.headers.get(CLUSTER_AUTH_HEADER) ?? undefined;
+  const signed = parseClusterAuthHeader(headerValue);
+  if (!response.ok || signed?.nodeId !== deviceId || signed.nonce !== nonce) {
+    // Aborted or reset responses can already have an errored body.
+    await response.body?.cancel().catch(() => undefined);
+    return;
+  }
+  const body = await readRouteSnapshot(response).catch(() => undefined);
+  if (!body || !guard.verifyAndConsume({ headerValue, method: "RESPONSE", pathWithQuery, body,
+    resolveSecret: id => id === deviceId ? clientToken : undefined }).ok) return;
+  let data: Partial<PeerHubRoutes> | null;
+  try { data = JSON.parse(body.toString("utf8")); } catch { return; }
+  const expectedHubId = config.hubId ?? config.cluster?.hubId;
+  if (typeof data?.hubId !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(data.hubId) || (expectedHubId && data.hubId !== expectedHubId) ||
+      !isValidSpkiSha256(data.hubSpkiSHA256) || !Array.isArray(data.hubEndpoints) || data.hubEndpoints.length > 64 ||
+      !data.hubEndpoints.every(endpoint => isPeerConnectionEndpoint(endpoint) && endpoint.origin.startsWith("https:") && endpoint.tlsPinned !== false)) return;
+  return { hubId: data.hubId, hubSpkiSHA256: data.hubSpkiSHA256, hubEndpoints: data.hubEndpoints };
+}
+
+function peerRouteDigest(routes: PeerHubRoutes): string {
+  return crypto.createHash("sha256").update(JSON.stringify(routes)).digest("hex");
+}
+
+export function createPeerRouteWatch(guard: ClusterNonceGuard, wake: () => void) {
+  let pending: { key: string; controller: AbortController } | undefined;
+  const cancel = () => { pending?.controller.abort(); pending = undefined; };
+  return {
+    cancel,
+    observe(config: DevicePeerConfig, active: PeerRouteTarget, routes: PeerHubRoutes) {
+      const digest = peerRouteDigest(routes);
+      const key = JSON.stringify([active.origin, active.spkiSHA256, digest]);
+      if (pending?.key === key) return;
+      cancel();
+      const controller = new AbortController();
+      pending = { key, controller };
+      const listen = async () => {
+        while (!controller.signal.aborted) {
+          const startedAt = Date.now();
+          const updated = await fetchPairedHubRoutes(config, active, guard, controller.signal, digest);
+          if (controller.signal.aborted || !updated) return;
+          if (peerRouteDigest(updated) !== digest) { wake(); return; }
+          // A replaced waiter or an older host may return the same snapshot immediately.
+          if (Date.now() - startedAt < 1_000) return;
+        }
+      };
+      void listen().finally(() => { if (pending?.controller === controller) pending = undefined; });
+    },
+  };
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  return ["127.0.0.1", "::1", "[::1]", "localhost"].includes(new URL(origin).hostname);
+}
+
+function needsPinnedRoute(active: PeerRouteTarget, pin: string | undefined): boolean {
+  return !isLoopbackOrigin(active.origin) && (!active.origin.startsWith("https:") || active.spkiSHA256 !== pin);
+}
+
+export async function probeSecurePeerUpgrade(endpoints: ReturnType<typeof createPeerEndpointSelector>, config: DevicePeerConfig,
+  active: PeerRouteTarget, pairedPushPin: string | undefined, signal: AbortSignal): Promise<PeerRouteTarget | undefined> {
+  if (signal.aborted || !isValidSpkiSha256(pairedPushPin) || !needsPinnedRoute(active, pairedPushPin)) return;
+  const secure = endpoints.currentPrimaryUrls().filter(origin => {
+    const candidate = endpoints.primaryTargetForOrigin(origin);
+    return origin.startsWith("https:") && candidate?.spkiSHA256 === pairedPushPin && candidate.tlsPinned !== false &&
+      CONNECTION_ROUTE_PRIORITY[candidate.route] <= CONNECTION_ROUTE_PRIORITY[active.route] && !endpoints.cooldown.isCoolingDown(origin);
+  });
+  if (!secure.length) return;
+  const result = await endpoints.probeClusterNode(secure, config.clientToken, signal, { nodeId: active.nodeId }).catch(() => undefined);
+  if (result?.status.active) return endpoints.primaryTargetForOrigin(result.url);
+}
+
+export function createPeerSecureRouteSync(endpoints: ReturnType<typeof createPeerEndpointSelector>, guard: ClusterNonceGuard, peer: {
+  readonly config: DevicePeerConfig;
+  readonly active: PeerRouteTarget;
+  available(): boolean;
+  save(routes: PeerHubRoutes): void;
+  tryUpgrade(target: PeerRouteTarget): boolean;
+}) {
+  let pairedPushPin = installedPeerPushPin(peer.config);
+  let pendingPin: string | undefined;
+  let immediate: AbortController | undefined;
+  const watch = createPeerRouteWatch(guard, refresh);
+  const needsSnapshot = (config: DevicePeerConfig, active: PeerRouteTarget) => !config.cluster || pendingPin !== undefined ||
+    (pairedPushPin === undefined ? !isLoopbackOrigin(active.origin) : needsPinnedRoute(active, pairedPushPin));
+
+  // Return the original route only while a periodic check can still consider its ordinary alternatives.
+  async function sync(signal: AbortSignal): Promise<PeerRouteTarget | undefined> {
+    const previous = peer.active;
+    const current = () => !signal.aborted && peer.available() && previous === peer.active;
+    if (!current()) return;
+    const saved = peer.config;
+    if (!needsSnapshot(saved, previous)) return previous;
+    const routes = await fetchPairedHubRoutes(saved, previous, guard, signal);
+    if (!current() || saved !== peer.config) return;
+    if (routes) {
+      pairedPushPin = routes.hubSpkiSHA256;
+      if (pendingPin === pairedPushPin) pendingPin = undefined;
+      peer.save(routes);
+      if (needsSnapshot(saved, previous)) watch.observe(peer.config, previous, routes);
+      else watch.cancel();
+    }
+    const config = peer.config;
+    const secure = await probeSecurePeerUpgrade(endpoints, config, previous, pairedPushPin, signal);
+    if (!current() || config !== peer.config || (secure && peer.tryUpgrade(secure))) return;
+    return previous;
+  }
+
+  function refresh(pin?: string): void {
+    if (pin !== undefined) pendingPin = pin === pairedPushPin ? undefined : pin;
+    if (!needsSnapshot(peer.config, peer.active)) return;
+    immediate?.abort();
+    immediate = new AbortController();
+    void sync(immediate.signal);
+  }
+  return {
+    get pairedPushPin() { return pairedPushPin; },
+    refresh, sync,
+    cancel() { immediate?.abort(); pendingPin = undefined; watch.cancel(); },
+  };
 }
 
 export function getHubScope(hubOrigin: string, hubId?: string, primaryNodeId?: string): string {
@@ -171,10 +339,28 @@ export interface ProxyPeerHttpOptions {
   clientToken: string;
   httpAgent: http.Agent;
   httpsAgent: https.Agent;
+  activeSpkiSHA256?: string;
+  pinnedHttpsRoute?: { origin: string; spkiSHA256?: string; agent: https.Agent };
   activeUpstreams: Set<http.ClientRequest>;
   proxyConnectTimeoutMs: number;
   mediaSessions: PeerMediaSessionStore;
   mediaRead?: ResolvedPeerMediaRead;
+}
+
+export function isPushCredentialMutationPath(method: string | undefined, pathname: string): boolean {
+  return /^(?:PUT|POST|PATCH|DELETE)$/i.test(method ?? "") &&
+    (pathname === "/api/mobile/push/config" || pathname.startsWith("/api/mobile/push/devices/") ||
+     pathname === "/api/push/channels" || pathname.startsWith("/api/push/channels/"));
+}
+
+function canForwardPushMutation(options: ProxyPeerHttpOptions): boolean {
+  const { target, activeHub, activeSpkiSHA256, pinnedHttpsRoute } = options;
+  if (target.origin !== activeHub.origin || target.searchParams.has("token") ||
+      (target.protocol !== "http:" && target.protocol !== "https:")) return false;
+  if (isLoopbackOrigin(target.origin)) return true;
+  return target.protocol === "https:" && isValidSpkiSha256(activeSpkiSHA256) &&
+    pinnedHttpsRoute?.origin === target.origin && pinnedHttpsRoute.spkiSHA256 === activeSpkiSHA256 &&
+    options.httpsAgent instanceof https.Agent && pinnedHttpsRoute.agent === options.httpsAgent;
 }
 
 export function proxyPeerHttpRequest(options: ProxyPeerHttpOptions): void {
@@ -193,6 +379,11 @@ export function proxyPeerHttpRequest(options: ProxyPeerHttpOptions): void {
     mediaRead,
   } = options;
 
+  if (isPushCredentialMutationPath(request.method, target.pathname) && !canForwardPushMutation(options)) {
+    response.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" });
+    response.end(JSON.stringify({ code: "apns_secure_transport_required", error: "当前到主机的连接未启用端到端加密，已阻止发送推送凭据。" }));
+    return;
+  }
   target.searchParams.delete("token");
   const isHttps = target.protocol === "https:";
   const transport = isHttps ? https : http;

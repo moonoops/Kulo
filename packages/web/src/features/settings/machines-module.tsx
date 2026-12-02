@@ -16,6 +16,7 @@ import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { AddDeviceModal } from "./add-device-modal";
 import { ApnsPushSection } from "./apns-push-section";
+import { PushChannelsSection } from "./push-channels-section";
 import { JoinDeviceModal } from "./join-device-modal";
 import { PublicAccessModal, publicAccessBadge } from "./public-access-modal";
 import { deviceApi } from "./device-api";
@@ -259,6 +260,7 @@ export function MachinesModule({
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [pushConfigRevision, setPushConfigRevision] = useState(0);
   const [joinOpen, setJoinOpen] = useState(false);
   const [publicAccessId, setPublicAccessId] = useState<string>();
   const [rename, setRename] = useState<InterconnectedDevice>();
@@ -366,6 +368,7 @@ export function MachinesModule({
     setConfirmError(undefined);
     try {
       await deviceApi.remove(confirm.device.id, confirm.force);
+      setPushConfigRevision(revision => revision + 1);
       setConfirm(undefined);
       requestRef.current?.abort();
       await refresh();
@@ -518,8 +521,10 @@ export function MachinesModule({
               </Card>}
             </div>
           </SettingsSection>}
-          {view.enabled && !view.hubError && view.canManageHub && currentDevice && currentDevice.kind !== "ssh" && deviceDisplayKind(currentDevice) === "computer" &&
-            <ApnsPushSection key={`${view.hubId}/${view.currentDeviceId}`} />}
+          {view.enabled && !view.hubError && (view.canManageHub ?? true) && currentDevice && currentDevice.kind !== "ssh" && deviceDisplayKind(currentDevice) === "computer" &&
+            <ApnsPushSection key={`apns/${view.hubId}/${view.currentDeviceId}`} refreshRevision={pushConfigRevision} />}
+          {!view.hubError && (view.canManageHub ?? true) && (!currentDevice || (currentDevice.kind !== "ssh" && deviceDisplayKind(currentDevice) === "computer")) &&
+            <PushChannelsSection key={`${view.hubId}/${view.currentDeviceId}`} />}
           <AddDeviceModal
             open={addOpen}
             view={view}
@@ -527,7 +532,8 @@ export function MachinesModule({
             connections={connections}
             connectionsLoading={connectionsLoading}
             onOpenSshCredentials={onOpenSshCredentials}
-            onClose={() => setAddOpen(false)}
+            onMobilePushSaved={() => setPushConfigRevision(revision => revision + 1)}
+            onClose={() => { setAddOpen(false); setPushConfigRevision(revision => revision + 1); }}
             onRefresh={refresh}
           />
           <JoinDeviceModal open={joinOpen} onClose={() => setJoinOpen(false)} onJoined={handleJoined} />
@@ -541,7 +547,10 @@ export function MachinesModule({
             <Modal.Dialog aria-label={t(`重命名${renameKind}`, `Rename ${renameKind}`)}>
               <Modal.Header><Modal.Heading>{t("重命名", "Rename ")}{renameKind}</Modal.Heading><Modal.CloseTrigger aria-label={t(`关闭重命名${renameKind}`, `Close rename ${renameKind}`)} isDisabled={busy} /></Modal.Header>
               <Modal.Body>
-                <form id="kulo-device-rename" onSubmit={(event) => { event.preventDefault(); void renameDevice(); }} className="kulo-form-stack">
+                <form id="kulo-device-rename" onSubmit={(event) => { event.preventDefault(); void renameDevice(); }} className="kulo-form-stack"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+                  }}>
                   <TextField className="kulo-form-field" variant="secondary" value={name} onChange={setName} isDisabled={busy} isRequired maxLength={100} fullWidth>
                     <Label>{t(`${renameKind}名称`, `${renameKind} name`)}</Label><Input autoFocus />
                   </TextField>

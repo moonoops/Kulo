@@ -46,6 +46,7 @@ import {
 } from "./connection-vault.js";
 import {
   StandbyReplicator,
+  advanceHealthClearFloor, assertRecordedHealthFloor,
   ensureLocalClusterKeys,
   readReplicaState,
   readSyncMeta,
@@ -58,6 +59,8 @@ import {
 import { clusterNodeUrls, fetchClusterNode } from "./cluster-sync-transport.js";
 import { MANAGED_IDENTITY_DIRECTORY_KEY } from "./identity-files.js";
 import { verifyStagedHealthMeta } from "./cluster-sync-extras.js";
+import { HEALTH_FAILOVER_PAUSE_FILE } from "./connectors/apple-health-service.js";
+import { AppleHealthStore } from "./connectors/apple-health-store.js";
 import {
   BUILTIN_MEMORY_FAILOVER_PAUSE_FILE,
   CLUSTER_CONFLICT_CORE_FILES,
@@ -280,6 +283,7 @@ export function clearConflictBackupNotice(paths: ClusterPaths): void {
 export interface ApplyReplicaPromotionOptions {
   nodeId: string;
   targetEpoch: number;
+  expectedMinHealthClearEpoch?: number;
   reason: "failover" | "handover";
   primaryIdentityPublicKey?: string;
   keyStore?: ConnectionVaultKeyStore;
@@ -348,21 +352,50 @@ export async function applyReplicaForPromotion(
 
   let archivedStandalonePath: string | undefined;
 
-  // Stage 1: Archive non-matching standalone Hub data (including old mobile-connect/ per P2-3)
-  writeTransition("archiving");
-  fs.mkdirSync(paths.hubStateDir, { recursive: true, mode: 0o700 });
   const existingHubDevices = readDevicesFile(path.join(paths.hubStateDir, "devices.json"));
   const existingHubDb = path.join(paths.hubStateDir, "kulo.sqlite");
   const hasStandaloneForeignHub =
     (existingHubDevices && existingHubDevices.hubId !== replicaState.hubId) ||
     (!existingHubDevices && fs.existsSync(existingHubDb));
 
+  // Stage 2 removes the active DB. Preserve its same-cluster cutoff before cleanup so a crash or retry cannot weaken it.
+  const localStore = !hasStandaloneForeignHub && existingHubDevices?.hubId === replicaState.hubId
+    ? new AppleHealthStore(paths.hubStateDir) : undefined;
+  const requestedFloor = options.expectedMinHealthClearEpoch;
+  if (requestedFloor !== undefined && (!Number.isSafeInteger(requestedFloor) || requestedFloor < 0)) throw new Error("健康数据清除底线无效。");
+  const healthPauseFile = path.join(paths.hubStateDir, HEALTH_FAILOVER_PAUSE_FILE);
+  const priorPause = readJsonSafe<{ hubId?: string; unverified?: boolean }>(healthPauseFile);
+  let unknownFloor = priorPause?.hubId === replicaState.hubId && priorPause.unverified === true;
+  let localMeta;
+  try { localMeta = localStore?.getClusterMeta(); }
+  catch { unknownFloor = true; }
+  finally { await localStore?.close(); }
+  let pauseHealth = false;
+  try {
+    const floor = advanceHealthClearFloor(paths.standbyDir, replicaState.hubId, localMeta,
+      requestedFloor === undefined ? undefined : { clearTargetEpoch: requestedFloor, clearedAt: 0 },
+      unknownFloor && options.reason === "failover" ? { clearTargetEpoch: 0, clearedAt: 0, unverified: true } : undefined);
+    unknownFloor ||= floor?.unverified === true;
+    if (!unknownFloor) {
+      try { assertRecordedHealthFloor(floor, replicaState.healthMeta); } catch { pauseHealth = true; }
+      if (!pauseHealth && replicaState.healthMeta) advanceHealthClearFloor(paths.standbyDir, replicaState.hubId, replicaState.healthMeta);
+    }
+  } catch {
+    // Keep unreadable on-disk evidence intact. The host-local marker also fences a retry after removal of the active SQLite file.
+    unknownFloor = true;
+  }
+  pauseHealth ||= unknownFloor;
+  if (pauseHealth && options.reason === "handover") throw new Error("备用副本健康数据清除状态落后于已知底线，无法切换为主机。");
+
+  // Stage 1: Archive non-matching standalone Hub data (including old mobile-connect/ per P2-3)
+  writeTransition("archiving");
+  fs.mkdirSync(paths.hubStateDir, { recursive: true, mode: 0o700 });
   if (hasStandaloneForeignHub) {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const archiveDir = path.join(paths.standaloneBackupsDir, `hub-${stamp}`);
     fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
     for (const entry of fs.readdirSync(paths.hubStateDir)) {
-      if (PRESERVED_LOCAL_HUB_ENTRIES.has(entry)) continue;
+      if (PRESERVED_LOCAL_HUB_ENTRIES.has(entry) || (entry === HEALTH_FAILOVER_PAUSE_FILE && priorPause?.hubId === replicaState.hubId)) continue;
       const src = path.join(paths.hubStateDir, entry);
       const dst = path.join(archiveDir, entry);
       fs.renameSync(src, dst);
@@ -380,15 +413,20 @@ export async function applyReplicaForPromotion(
   if (publishedPin && !restoredPin) {
     throw new Error("找不到备用主机已公布的 TLS 身份，无法升为主机。");
   }
+  if (pauseHealth) writeJsonAtomic(healthPauseFile, { reason: "failover_health_clear_floor_unverified", hubId: replicaState.hubId, ...(unknownFloor && { unverified: true }) });
   clearStalePromotionFiles(paths.hubStateDir);
+  fs.rmSync(path.join(paths.hubStateDir, "health.sqlite-journal"), { force: true });
   // Remove stale managed identity/skills/connection-runtime directories before copying exact replicated snapshot
   for (const dir of ["identity", "skills", "connection-runtime"] as const) fs.rmSync(path.join(paths.hubStateDir, dir), { recursive: true, force: true });
 
   const skipOnCopy = new Set([
     "replica-state.json", "connection-vault.json", "vault-envelope.enc", ".connection-vault.lock",
+    "health.sqlite-journal", HEALTH_FAILOVER_PAUSE_FILE,
     "devices.json", "uploads", "mobile-connect", "tls-identities", ...CLUSTER_SYNC_SQLITE_WAL_SHM,
   ]);
+  if (pauseHealth) skipOnCopy.add("health.sqlite");
   copyTreeNonDestructive(replicaDir, paths.hubStateDir, { skipNames: skipOnCopy });
+  if (!pauseHealth) fs.rmSync(healthPauseFile, { force: true });
   if (!memoryMetaCheck.ok) {
     fs.writeFileSync(path.join(paths.hubStateDir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE), `${memoryMetaCheck.reason ?? "unverified"}\n`, { mode: 0o600 });
   } else {

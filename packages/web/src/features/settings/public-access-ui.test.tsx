@@ -5,7 +5,7 @@ import type { Root } from "react-dom/client";
 import { formatDeviceChatInvitation, formatDeviceInstallerInstructions } from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
-  DeviceInterconnectionView, DiscoverableRelayCandidate, InterconnectedDevice,
+  ApnsPushConfigView, DeviceInterconnectionView, DiscoverableRelayCandidate, InterconnectedDevice,
   MobileInvitation, MobileInvitationData, PeerConnectionEndpoint, PublicAccessRuntimeStatus,
 } from "@kulo/protocol";
 
@@ -47,6 +47,7 @@ beforeAll(async () => {
   vi.stubGlobal("NodeFilter", { SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 });
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal("getComputedStyle", (element: HTMLElement) => element.style);
+  defineMissing(dom.window.Element.prototype, "getAnimations", () => []);
   // Portals read geometry when they open. A layout-free DOM has zero-sized elements.
   for (const key of ["scrollTop", "scrollLeft", "scrollWidth", "scrollHeight", "clientTop", "clientLeft",
     "clientWidth", "clientHeight", "offsetWidth", "offsetHeight"]) {
@@ -279,7 +280,59 @@ async function openDeviceActions(device: InterconnectedDevice) {
   return named(name, '[role="menu"]');
 }
 
+const offlinePushConfig: ApnsPushConfigView = {
+  configured: false, enabled: false, ready: false, canManageApnsCredentials: true, keyScope: "both",
+  sandboxReady: false, productionReady: false, source: "none", bundleId: "io.kulo.app", hasPrivateKey: false,
+  contentPreview: "title", vaultAvailable: true, registeredDevices: [], pushRelayEnabled: false,
+};
+
+function expectImeEnterGuard(input: HTMLElement) {
+  for (const [isComposing, keyCode, prevented] of [[true, 13, true], [false, 229, true], [false, 13, false]] as const) {
+    const enter = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Enter", isComposing, keyCode });
+    input.dispatchEvent(enter);
+    expect(enter.defaultPrevented).toBe(prevented);
+  }
+}
+
 describe("device cards and public access management", () => {
+  it("allows a name to be composed before Enter submits the rename form", async () => {
+    mockHttp({ "GET /api/devices": devices([primary, relay]) });
+    await mount(<MachinesModule envs={[]} />);
+    const menu = await openDeviceActions(primary);
+    await press(named("重命名", '[role="menuitem"]', menu));
+    expectImeEnterGuard(field("主机名称"));
+  });
+
+  it("refreshes push registrations after pairing closes and after device removal on a legacy host", async () => {
+    const phone: InterconnectedDevice = { id: "phone", name: "iPhone", kind: "reverse-ws", deviceKind: "ios", status: "online", rootDir: "" };
+    let view = devices([primary], { currentDeviceId: primary.id, canManageHub: undefined });
+    let registeredDevices: ApnsPushConfigView["registeredDevices"] = [];
+    const requests = mockHttp({
+      "GET /api/devices": () => view,
+      "GET /api/mobile/push/config": () => ({ ...offlinePushConfig, registeredDevices }),
+      "GET /api/push/channels": { canManagePushCredentials: true, vaultAvailable: true, channels: [] },
+      "DELETE /api/devices/phone": () => {
+        registeredDevices = [];
+        view = { ...view, devices: [primary] };
+      },
+    });
+    await mount(<MachinesModule envs={[]} />);
+    const noRegistrations = "尚无设备注册推送。";
+    expect(document.body.textContent).toContain(noRegistrations);
+    await press(named("添加设备"));
+    view = { ...view, devices: [primary, phone] };
+    registeredDevices = [{ deviceId: phone.id, deviceName: phone.name, environment: "production", bundleId: offlinePushConfig.bundleId,
+      tokenPrefix: "01234567…", online: true, foreground: false, hasPushToStartToken: false, activeLiveActivityCount: 0, updatedAt: 1 }];
+    await press(named("关闭添加设备"));
+    expect(document.querySelector('ul[aria-label="已注册设备"]')?.textContent).toContain(phone.name);
+
+    const menu = await openDeviceActions(phone);
+    await press(named("移除设备", '[role="menuitem"]', menu));
+    await press(named("移除设备", "button", document.querySelector('[role="alertdialog"]')!));
+    expect(document.body.textContent).toContain(noRegistrations);
+    expect(requests.filter(request => request.key === "GET /api/mobile/push/config")).toHaveLength(3);
+  });
+
   it("pairs each public status text with the matching semantic Chip and hides disabled endpoints", async () => {
     const cases: [InterconnectedDevice, PublicAccessRuntimeStatus["state"], string, string][] = [
       [primary, "ready", "公网直连", "success"], [relay, "ready", "公网中继", "success"],
@@ -583,5 +636,158 @@ describe("add-device command addresses", () => {
     expect(requests).toEqual([{ key: "POST /api/devices/invitations", body: { hubUrl: typed, requirePinned: true } }]);
     expect(document.querySelector('[data-slot="alert-root"]')?.textContent).toContain("此公网入口已撤销");
     expect(document.querySelector("pre")).toBeNull();
+  });
+});
+
+describe("offline push in mobile pairing", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const configPath = "/api/mobile/push/config";
+  const on = { ...offlinePushConfig, pushRelayEnabled: true };
+  const mobileTab = () => named("手机扫码", '[role="tab"]');
+  const commandTab = () => named("运行命令", '[role="tab"]');
+  const toggle = () => find("启用离线推送", "label")?.querySelector<HTMLInputElement>('input[role="switch"]');
+
+  function mockPairing(get: unknown, save?: unknown) {
+    return mockHttp({
+      ["GET " + configPath]: get,
+      ...(save !== undefined && { ["PUT " + configPath]: save }),
+      "GET /api/mobile/connection": connection(endpoints),
+      "POST /api/mobile/invitations": mobileInvitation("qr"),
+      "DELETE /api/mobile/invitations/qr": {},
+    });
+  }
+  function renderModal(open = true) {
+    return mount(<AddDeviceModal open={open} view={devices([primary])} onClose={vi.fn()} onRefresh={vi.fn()} />);
+  }
+  async function updateConfig() {
+    const { PUSH_CONFIG_UPDATED_EVENT } = await import("./apns-api");
+    await act(async () => { window.dispatchEvent(new Event(PUSH_CONFIG_UPDATED_EVENT)); });
+  }
+  async function enablePush() {
+    const input = toggle();
+    expect(input?.checked).toBe(false);
+    input!.checked = true;
+    await press(input!);
+  }
+  async function watchDangerToast() {
+    const { toast } = await import("@heroui/react");
+    return vi.spyOn(toast, "danger").mockReturnValue("offline-push-toast");
+  }
+
+  it("reads only in the open mobile tab, applies the newest response and reflects revoked permission", async () => {
+    let finishOldRead!: (config: ApnsPushConfigView) => void;
+    const get = vi.fn().mockReturnValueOnce(offlinePushConfig)
+      .mockImplementationOnce(() => new Promise(resolve => { finishOldRead = resolve; }))
+      .mockReturnValueOnce(on)
+      .mockReturnValueOnce({ ...on, canManageApnsCredentials: false })
+      .mockReturnValue(offlinePushConfig);
+    mockPairing(get);
+    await renderModal();
+    await updateConfig();
+    expect(get).toHaveBeenCalledTimes(0);
+    await press(mobileTab());
+    expect(toggle()?.checked).toBe(false);
+    await updateConfig();
+    await updateConfig();
+    expect(toggle()?.checked).toBe(true);
+    await act(async () => { finishOldRead(offlinePushConfig); });
+    expect(toggle()?.checked).toBe(true);
+    await updateConfig();
+    expect(toggle()).toBeUndefined();
+    await press(commandTab());
+    await updateConfig();
+    expect(get).toHaveBeenCalledTimes(4);
+    await press(mobileTab());
+    expect(toggle()?.checked).toBe(false);
+    await renderModal(false);
+    await updateConfig();
+    expect(get).toHaveBeenCalledTimes(5);
+  });
+
+  it("ignores remote notifications during a write and ignores a late read after the save", async () => {
+    let finishRead!: (config: ApnsPushConfigView) => void;
+    let finishSave!: (config: ApnsPushConfigView) => void;
+    const get = vi.fn().mockReturnValueOnce(offlinePushConfig)
+      .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const calls = mockPairing(get, () => new Promise(resolve => { finishSave = resolve; }));
+    await renderModal();
+    await press(mobileTab());
+    await updateConfig();
+    await enablePush();
+    expect(toggle()?.hasAttribute("disabled")).toBe(true);
+    expect(calls.filter(call => call.key === "PUT " + configPath)).toEqual([
+      { key: "PUT " + configPath, body: { pushRelayEnabled: true } },
+    ]);
+    await updateConfig();
+    expect(get).toHaveBeenCalledTimes(2);
+    await act(async () => { finishSave(on); });
+    await act(async () => { finishRead(offlinePushConfig); });
+    expect(toggle()?.hasAttribute("disabled")).toBe(false);
+    expect(toggle()?.checked).toBe(true);
+  });
+
+  const readOnly = "当前连接为只读，请在主机上或通过安全的 HTTPS 连接管理离线推送。";
+  const genericFailure = "离线推送设置保存失败。";
+  it.each([
+    [403, "apns_secure_transport_required", readOnly, true],
+    [403, "device_owner_control_required", readOnly, true],
+    [503, "connection_vault_key_missing", "请在主机上检查或解锁本地凭据库后重试。", false],
+    [503, "cluster_handover_in_progress", "主机正在切换，请稍后重试。", false],
+    [500, "device_owner_control_required", genericFailure, false],
+    [500, "other_error", genericFailure, false],
+  ] as const)("reports save failure %i %s and collapses only for read-only access", async (status, code, message, hidden) => {
+    const danger = await watchDangerToast();
+    mockPairing(offlinePushConfig, Response.json({ error: "server detail", code }, { status }));
+    await renderModal();
+    await press(mobileTab());
+    await enablePush();
+    expect(danger).toHaveBeenCalledExactlyOnceWith(message);
+    if (hidden) expect(toggle()).toBeUndefined();
+    else expect(toggle()?.checked).toBe(false);
+  });
+
+  it("suppresses forbidden and aborted reads, reports an initial server error and keeps background refresh quiet", async () => {
+    const danger = await watchDangerToast();
+    const failure = () => Response.json({ error: "unavailable" }, { status: 503 });
+    const get = vi.fn().mockReturnValueOnce(Response.json({ code: "device_owner_control_required" }, { status: 403 }))
+      .mockRejectedValueOnce(new DOMException("Request aborted", "AbortError")).mockImplementationOnce(failure)
+      .mockReturnValueOnce(offlinePushConfig).mockImplementationOnce(failure);
+    mockPairing(get);
+    await renderModal();
+    await press(mobileTab());
+    expect(toggle()).toBeUndefined();
+    await press(commandTab());
+    await press(mobileTab());
+    expect(danger).not.toHaveBeenCalled();
+    await press(commandTab());
+    await press(mobileTab());
+    expect(danger).toHaveBeenCalledExactlyOnceWith("离线推送设置读取失败。");
+    await updateConfig();
+    await updateConfig();
+    expect(toggle()?.checked).toBe(false);
+    expect(danger).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("add-device SSH form", () => {
+  it("lets the input method finish a composition before Enter can submit the SSH job", async () => {
+    const connectionId = "connection-11111111-2222-3333-4444-555555555555";
+    const calls = mockHttp({
+      "GET /api/devices/ssh/jobs": { jobs: [] },
+      "POST /api/devices/ssh/jobs": { job: { status: "succeeded", deviceId: "new-device" } },
+    });
+    await mount(<AddDeviceModal open view={devices([primary], { sshSupported: true })}
+      connections={{ vault: { available: true }, requests: [], inputs: [], connections: [{
+        id: connectionId, name: "Test host", kind: "ssh", host: "ssh.example", username: "test", hostFingerprint: "SHA256:fixture",
+        status: "verified", hasCredential: true, secretFields: [], revision: 1, createdAt: 1, updatedAt: 1,
+      }] }} onClose={vi.fn()} onRefresh={vi.fn()} />);
+    await press(named("SSH 连接", '[role="tab"]'));
+    const form = document.getElementById("kulo-device-ssh")!;
+    await press(named("更多选项", "button", form));
+    expectImeEnterGuard(field("工作目录"));
+    expect(calls).toHaveLength(1);
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(calls.at(-1)).toMatchObject({ key: "POST /api/devices/ssh/jobs", body: { connectionId } });
   });
 });

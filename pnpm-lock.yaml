@@ -223,6 +223,15 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
 
+  packages/push-relay:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/recovery:
     devDependencies:
       '@kulo/protocol':

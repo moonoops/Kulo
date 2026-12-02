@@ -41,6 +41,11 @@ const APP_ALIAS_GROUPS: ReadonlyArray<{ aliases: readonly string[]; canonical: s
     bundles: ["home-assistant"],
   },
   {
+    aliases: ["apple-health", "apple health", "applehealth", "healthkit", "健康", "苹果健康"],
+    canonical: "apple-health",
+    bundles: ["apple-health", "com.apple.Health"],
+  },
+  {
     aliases: ["slack"],
     canonical: "com.tinyspeck.slackmacgap",
     bundles: ["com.tinyspeck.slackmacgap"],
@@ -120,6 +125,10 @@ export function matchesWatchRuleApp(ruleApp: string, eventAppId: string, eventAp
     }
   }
   return Boolean(normLabel && matchesRuleToken(normLabel, normRule));
+}
+
+export function isAppleHealthWatchApp(apps: readonly string[] | undefined): boolean {
+  return Boolean(apps?.some((app) => matchesWatchRuleApp(app, "apple-health", "Apple Health")));
 }
 
 export function findMutedAppsConflict(
@@ -217,6 +226,34 @@ export function evaluateWatchRulesForEvents(
   return { deterministicMatches, semanticCandidates };
 }
 
+export function matchHealthWatchRules(
+  rules: readonly AssistantWatchRule[] | undefined, events: readonly StoredAssistantEvent[], now: number,
+): AssistantWatchRule[] {
+  const healthRules = rules?.filter((rule) => isAppleHealthWatchApp(rule.apps));
+  const { deterministicMatches, semanticCandidates } = evaluateWatchRulesForEvents(healthRules, events, now);
+  return [...deterministicMatches, ...semanticCandidates];
+}
+
+// Trigger counts and timestamps change on delivery without changing the owner's authorization.
+function healthWatchRuleConfig(rule: AssistantWatchRule): string {
+  return JSON.stringify([rule.label, rule.mode, rule.apps, rule.senders, rule.keywords, rule.chatIds,
+    rule.condition, rule.targetTopicId ?? "root", rule.expiresAt]);
+}
+
+export function canAdmitHealthWatchRules(
+  doc: { watchRules?: readonly AssistantWatchRule[]; quietHours?: AssistantQuietHours },
+  expected: readonly AssistantWatchRule[], events: readonly StoredAssistantEvent[], topicId: string, now: number,
+  afterDelivery = false,
+): boolean {
+  if (doc.quietHours?.allowWatchRules !== true && isWithinQuietHours(doc.quietHours, now)) return false;
+  if (!expected.length) return true;
+  const rules = doc.watchRules?.filter((rule) => (rule.targetTopicId ?? "root") === topicId).map((rule) =>
+    afterDelivery && rule.mode === "once" && rule.status === "triggered" ? { ...rule, status: "active" as const } : rule,
+  );
+  const active = matchHealthWatchRules(rules, events, now);
+  return expected.every((rule) => active.some((live) => live.id === rule.id && healthWatchRuleConfig(live) === healthWatchRuleConfig(rule)));
+}
+
 export function formatWatchRulesForPrompt(rules: readonly AssistantWatchRule[]): string {
   if (rules.length === 0) return "";
   const compact = rules.slice(0, MAX_ASSISTANT_WATCH_RULES).map((r) => ({
@@ -240,39 +277,50 @@ function parseHhMmToMinutes(raw: string): number | null {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
-function resolveLocalMinutes(now: number, timezone?: string): number {
-  const format = (tz?: string) =>
-    new Intl.DateTimeFormat("en-GB", {
-      ...(tz ? { timeZone: tz } : {}),
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).formatToParts(new Date(now));
-
-  let parts: Intl.DateTimeFormatPart[];
+function quietHoursPredicate(quietHours?: AssistantQuietHours): ((at: number) => boolean) | undefined {
+  if (!quietHours?.enabled) return undefined;
+  const startMin = parseHhMmToMinutes(quietHours.start);
+  const endMin = parseHhMmToMinutes(quietHours.end);
+  if (startMin === null || endMin === null || startMin === endMin) return undefined;
+  const format: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  let clock: Intl.DateTimeFormat;
   try {
-    parts = format(timezone?.trim() || undefined);
-  } catch {
-    parts = format(undefined);
+    clock = new Intl.DateTimeFormat("en-GB", { ...format, timeZone: quietHours.timezone?.trim() || undefined });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    clock = new Intl.DateTimeFormat("en-GB", format);
   }
-  const rawHour = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
-  const rawMinute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
-  const hour = Number.isFinite(rawHour) ? (rawHour === 24 ? 0 : Math.max(0, Math.min(23, rawHour))) : 0;
-  const minute = Number.isFinite(rawMinute) ? Math.max(0, Math.min(59, rawMinute)) : 0;
-  return hour * 60 + minute;
+  return (at) => {
+    const parts = clock.formatToParts(at);
+    const hour = Number(parts.find((part) => part.type === "hour")!.value);
+    const minute = Number(parts.find((part) => part.type === "minute")!.value);
+    const current = hour * 60 + minute;
+    return startMin < endMin ? current >= startMin && current < endMin : current >= startMin || current < endMin;
+  };
 }
 
 export function isWithinQuietHours(quietHours: AssistantQuietHours | undefined, now = Date.now()): boolean {
-  if (!quietHours?.enabled) return false;
-  const startMin = parseHhMmToMinutes(quietHours.start);
-  const endMin = parseHhMmToMinutes(quietHours.end);
-  if (startMin === null || endMin === null || startMin === endMin) return false;
-  const current = resolveLocalMinutes(now, quietHours.timezone);
-  if (startMin < endMin) {
-    return current >= startMin && current < endMin;
+  return quietHoursPredicate(quietHours)?.(now) ?? false;
+}
+
+export function computeQuietHoursEndAfter(quietHours: AssistantQuietHours | undefined, nowMs: number): number | null {
+  const isQuiet = quietHoursPredicate(quietHours);
+  if (!isQuiet?.(nowMs)) return null;
+  // Walk real minute boundaries so skipped or repeated wall-clock minutes preserve the active window.
+  let quiet = nowMs;
+  let end = (Math.floor(nowMs / 60_000) + 1) * 60_000;
+  while (isQuiet(end)) {
+    quiet = end;
+    end += 60_000;
   }
-  // Overnight span (e.g. 23:00 -> 08:00)
-  return current >= startMin || current < endMin;
+  if (isQuiet(end - 1)) return end;
+  // Historical IANA offsets can contain seconds. Locate the exact first non-quiet millisecond.
+  while (end - quiet > 1) {
+    const middle = Math.floor((quiet + end) / 2);
+    if (isQuiet(middle)) quiet = middle;
+    else end = middle;
+  }
+  return end;
 }
 
 function sanitizeTokenList(
@@ -329,8 +377,9 @@ export function sanitizeWatchRuleInput(
 ): SanitizedWatchRuleDraft {
   const label = cleanSingleLine(redact(input.label ?? ""), MAX_LABEL_CHARS);
   if (!label) throw new Error("关注规则需要提供简明名称 label。");
-  const mode: AssistantWatchRuleMode = input.mode === "continuous" ? "continuous" : "once";
   const apps = sanitizeTokenList(input.apps, redact);
+  const mode: AssistantWatchRuleMode = input.mode === "continuous" || (input.mode === undefined && isAppleHealthWatchApp(apps))
+    ? "continuous" : "once";
   const senders = sanitizeTokenList(input.senders, redact, { requireMinAsciiLen: true });
   const keywords = sanitizeTokenList(input.keywords, redact, { requireMinAsciiLen: true });
   const chatIds = sanitizeTokenList(input.chatIds, redact);

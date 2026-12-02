@@ -4,11 +4,15 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, ROOT_CONVERSATION_ID, ToolResultEntry, UserEntry,
-  type Conversation, type ConversationId, type EntryId, type EntryRecord, type Harness,
+  AssistantEntry, LiveDoc, ToolResultEntry, UserEntry,
+  type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness,
 } from "@earendil-works/pi-durable";
 import { isInternalCoordinatorPromptText, isSilentCoordinatorReplyText, type TopicSummary } from "@kulo/protocol";
-import { MEMORY_TOOL_ECHO_SKIP_NAMES } from "./builtin-memory-entries.js";
+import {
+  HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, marksPrivateHealthTurn, privateEntryIds, scrubHealthToolArguments,
+  startsTranscriptTurn, transcriptPrivacyTurns,
+} from "./builtin-memory-entries.js";
+import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { CoordinatorEventEntry, KuloStateDoc, isActiveRootConversation, isOrchestratorConversation } from "./state.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, settingsTopicId } from "./settings-doc.js";
@@ -19,7 +23,9 @@ const PAGE_SIZE = 200;
 const MAX_QUERY_CHARS = 256;
 const MAX_OUTPUT_CHARS = 16_000;
 const SCHEMA_VERSION = 1;
-const INVITATION_CLEANUP = "device-invitation-redaction-v1";
+const LEGACY_INDEX_POLICY = "device-invitation-redaction-v1";
+const INDEX_POLICY = "invitation-and-private-health-turns-v2";
+export { scrubHealthToolArguments };
 
 export type HistoryRole = "user" | "assistant" | "tool_result";
 export type HistoryScope = "conversation" | "project";
@@ -107,6 +113,7 @@ function timestamp(entry: EntryRecord): number {
 
 /** Read original text, never a model's thinking or positional system instructions. */
 export function historyEntryText(entry: EntryRecord): SourceText | undefined {
+  if (marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES)) return undefined;
   let text: string;
   let role: HistoryRole;
   let attachments: SourceText["attachments"];
@@ -152,6 +159,51 @@ export function historyEntryText(entry: EntryRecord): SourceText | undefined {
   return { text, searchable, role, createdAt: timestamp(entry), ...(attachments?.length ? { attachments } : {}) };
 }
 
+/** Inspect only the continuation of the cut turn, without retaining its payloads between pages. */
+async function adjacentTurn(conversation: Pick<Conversation, "entries">, edge: EntryRecord, direction: "ascending" | "descending", context: Context, latestId?: number) {
+  const back = direction === "descending";
+  const edgeId = Number(edge.id);
+  let firstId = edgeId;
+  let isPrivate = false;
+  const breakBefore = back ? isNonToolCallAssistantEntry : startsTranscriptTurn;
+  const breakAfter = back ? startsTranscriptTurn : isNonToolCallAssistantEntry;
+  if (breakAfter(edge)) return { firstId, isPrivate, closed: true };
+  if (back ? edgeId <= 1 : edgeId === latestId) return { firstId, isPrivate, closed: false };
+  const query = back ? { maxEntryId: (edgeId - 1) as EntryId } :
+    { minEntryId: (edgeId + 1) as EntryId, maxEntryId: latestId as EntryId | undefined };
+  let cursor: Cursor | undefined;
+  do {
+    const page = await conversation.entries({ ...query, order: direction }, 100, cursor, context);
+    for (const entry of page.items) {
+      if (breakBefore(entry)) return { firstId, isPrivate, closed: true };
+      if (back) firstId = Number(entry.id);
+      isPrivate ||= marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES);
+      if (breakAfter(entry)) return { firstId, isPrivate, closed: true };
+    }
+    cursor = page.next;
+  } while (cursor);
+  return { firstId, isPrivate, closed: false };
+}
+
+/** Resolve edge turns across page, character-budget, restart and compaction-cut boundaries. */
+export async function transcriptPagePrivacy(conversation: Pick<Conversation, "entries">, entries: readonly EntryRecord[], context: Context, latestId?: number) {
+  const first = entries[0];
+  if (!first) return { privateIds: new Set<number>(), openFrom: undefined, eraseFrom: undefined };
+  const turns = transcriptPrivacyTurns(entries);
+  const [before, after] = await Promise.all([
+    adjacentTurn(conversation, first, "descending", context),
+    adjacentTurn(conversation, entries.at(-1)!, "ascending", context, latestId),
+  ]);
+  turns[0]!.private ||= before.isPrivate;
+  const last = turns.at(-1)!;
+  last.private ||= after.isPrivate;
+  return {
+    privateIds: privateEntryIds(entries, turns),
+    openFrom: !last.private && !after.closed ? (last.from === 0 ? before.firstId : Number(entries[last.from]!.id)) : undefined,
+    eraseFrom: turns[0]!.private && before.firstId < Number(first.id) ? before.firstId : undefined,
+  };
+}
+
 function historyIndexFile(stateDir: string): string {
   const file = path.join(stateDir, "conversation-history.sqlite");
   if (fs.existsSync(file) && !fs.lstatSync(file).isFile()) throw new HistoryError(409, "history_index_invalid", "历史索引路径不是普通文件。");
@@ -172,7 +224,7 @@ export function invalidateDeviceInvitationSearchIndex(stateDir: string): void {
   try {
     historyIndexVersion(database);
     if (database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_maintenance'").get()) {
-      database.prepare("DELETE FROM history_maintenance WHERE name=?").run(INVITATION_CLEANUP);
+      database.prepare("DELETE FROM history_maintenance WHERE name IN (?,?)").run(INDEX_POLICY, LEGACY_INDEX_POLICY);
     }
   } finally { database.close(); }
 }
@@ -205,9 +257,11 @@ export class KuloConversationHistory {
         "CREATE TEMP TABLE history_scope (conversation_id INTEGER PRIMARY KEY);",
       ].join("\n"));
       if (version !== SCHEMA_VERSION) this.#db.exec("PRAGMA user_version=" + SCHEMA_VERSION);
-      if (!this.#db.prepare("SELECT 1 FROM history_maintenance WHERE name=?").get(INVITATION_CLEANUP)) {
+      const policy = this.#db.prepare("SELECT 1 FROM history_maintenance WHERE name=?");
+      if (!policy.get(INDEX_POLICY) || policy.get(LEGACY_INDEX_POLICY)) {
+        this.#db.prepare("DELETE FROM history_maintenance WHERE name IN (?,?)").run(INDEX_POLICY, LEGACY_INDEX_POLICY);
         if (version !== 0) {
-          // The old index kept lowercased invitations, including unlabelled echoes. Reindex from scrubbed Durable history.
+          // Pre-policy indexes may retain invitations or health text, including in old FTS segments.
           this.#db.exec(`
             PRAGMA secure_delete=ON;
             BEGIN IMMEDIATE;
@@ -220,7 +274,7 @@ export class KuloConversationHistory {
           const result = this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
           if (result?.busy !== 0) throw new HistoryError(409, "history_index_busy", "历史索引正在使用，请稍后重试。");
         }
-        this.#db.prepare("INSERT OR IGNORE INTO history_maintenance(name) VALUES (?)").run(INVITATION_CLEANUP);
+        this.#db.prepare("INSERT INTO history_maintenance(name) VALUES (?)").run(INDEX_POLICY);
       }
     } catch (error) {
       this.#db.close();
@@ -301,10 +355,19 @@ export class KuloConversationHistory {
       context.abortSignal?.throwIfAborted();
       const page = await conversation.entries({ minEntryId: (after + 1) as EntryId, maxEntryId: cutoff as EntryId, order: "ascending" }, PAGE_SIZE, undefined, context);
       if (!page.items.length) throw new HistoryError(409, "history_changed", "历史记录已变化，请重新检索。");
-      const next = Number(page.items.at(-1)!.id);
+      const privacy = await transcriptPagePrivacy(conversation, page.items, context, cutoff);
+      const openFrom = privacy.openFrom !== undefined && (await this.#harness.snapshot(LiveDoc, conversation.id, context))?.run !== undefined
+        ? privacy.openFrom : undefined;
+      const next = openFrom === undefined ? Number(page.items.at(-1)!.id) : openFrom - 1;
       this.#db.exec("BEGIN IMMEDIATE");
       try {
-        for (const entry of page.items) this.#put(id, entry);
+        // A previously idle, unfinished turn can acquire a health tool on a later sync.
+        if (privacy.eraseFrom !== undefined) this.#db.prepare("DELETE FROM history_entries WHERE conversation_id=? AND entry_id BETWEEN ? AND ?")
+          .run(id, privacy.eraseFrom, Number(page.items[0]!.id) - 1);
+        if (openFrom !== undefined) this.#db.prepare("DELETE FROM history_entries WHERE conversation_id=? AND entry_id>=?").run(id, openFrom);
+        for (const entry of page.items) {
+          if (Number(entry.id) <= next && !privacy.privateIds.has(Number(entry.id))) this.#put(id, entry);
+        }
         this.#db.prepare("INSERT INTO history_cursors(conversation_id,entry_id) VALUES (?,?) ON CONFLICT(conversation_id) DO UPDATE SET entry_id=excluded.entry_id").run(id, next);
         this.#db.exec("COMMIT");
       } catch (error) {
@@ -312,6 +375,7 @@ export class KuloConversationHistory {
         throw error;
       }
       after = next;
+      if (openFrom !== undefined) break;
     }
   }
 
@@ -427,7 +491,10 @@ export class KuloConversationHistory {
       const view = await this.#scope(callerConversationId, scope, context);
       const topic = view.topics.get(target);
       if (!topic) throw new HistoryError(403, "history_forbidden", "不能读取当前会话及所属项目以外的历史。");
-      const entry = await this.#entry(await this.#conversation(target, context), entryId, context);
+      const conversation = await this.#conversation(target, context);
+      await this.#sync(target, conversation, context);
+      const indexed = this.#db.prepare("SELECT 1 FROM history_entries WHERE conversation_id=? AND entry_id=?").get(target, entryId);
+      const entry = indexed ? await this.#entry(conversation, entryId, context) : undefined;
       const source = entry && historyEntryText(entry);
       if (!entry || !source) throw new HistoryError(404, "history_not_found", "历史原文不存在或不可回填。");
       if (offset > source.text.length) throw new HistoryError(400, "invalid_history_offset", "原文偏移超出记录长度。");

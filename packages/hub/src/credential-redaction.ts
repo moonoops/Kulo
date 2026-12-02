@@ -2,15 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import type { Context } from "@earendil-works/chord/context";
 import { apply, applyImmutable, type Op } from "@earendil-works/chord/delta";
 import {
   CompactionTask, defineExtension, GenerationTask, hook, ToolTask,
-  AssistantEntry, UserEntry, type DocumentId, type JsonObject, type Storage, type StorageWrite,
+  AssistantEntry, UserEntry, type AnyTask, type DocumentId, type HookApi, type JsonObject, type Storage, type StorageWrite,
 } from "@earendil-works/pi-durable";
 import {
   inspectSensitiveText, isVerifiedImageBinaryPayload, isVerifiedImageContainerValue, isVisionImageMime,
   mayContainDeviceInvitation, redactDeviceInvitationText, redactSensitiveText,
 } from "@kulo/protocol";
+import { createRedactedBeforeCompact, type CompactionHookInput } from "./compaction-redaction.js";
 import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js";
 import { CoordinatorEventEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
@@ -53,7 +55,7 @@ function isVerifiedImageMimeTag(parent: unknown, key: string | undefined, value:
   return false;
 }
 
-function sanitizeCorruptImagesInMessages<T>(messages: T): T {
+export function sanitizeCorruptImagesInMessages<T>(messages: T): T {
   if (!Array.isArray(messages)) return messages;
   let changed = false;
   const nextMessages = messages.map((message) => {
@@ -464,18 +466,25 @@ export function createCredentialRedactionExtension(
   redact: (text: string) => string,
   options: Pick<CredentialSealingOptions, "isKnownSecret"> & {
     onCompactionDeclined?: (conversationId: number, reasonCode: "unredacted_in_memory_secret") => void;
+    redactedCompactionTask?: AnyTask;
+    summarizeRedacted?: (
+      input: CompactionHookInput,
+      api: HookApi,
+      context: Context,
+    ) => Promise<{ summary: string } | { decline: true }>;
   } = {},
 ) {
+  const redactMessages = <T>(messages: T): T =>
+    redactCredentialData(messages, redact, {
+      nativeContent: "messages",
+      isKnownSecret: options.isKnownSecret,
+    });
   return defineExtension({
     name: "kulo-credential-redaction",
+    ...(options.redactedCompactionTask ? { tasks: [options.redactedCompactionTask] } : {}),
     hooks: [
       hook(GenerationTask, {
-        beforeRequest: (request) => ({
-          messages: redactCredentialData(sanitizeCorruptImagesInMessages(request.messages), redact, {
-            nativeContent: "messages",
-            isKnownSecret: options.isKnownSecret,
-          }),
-        }),
+        beforeRequest: (request) => ({ messages: redactMessages(sanitizeCorruptImagesInMessages(request.messages)) }),
         beforeProviderRequest: (request) => ({ payload: redactCredentialData(request.payload, redact, { nativeContent: "wire", isKnownSecret: options.isKnownSecret }) }),
       }),
       hook(ToolTask, {
@@ -483,18 +492,12 @@ export function createCredentialRedactionExtension(
         afterTool: (_call, result) => redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret }),
       }),
       hook(CompactionTask, {
-        beforeCompact: (input, api) => {
-          const safe = redactCredentialData(input.messages, redact, { nativeContent: "messages", isKnownSecret: options.isKnownSecret });
-          // Compaction hooks cannot replace source messages; decline rather than send a stale raw cache to its model.
-          if (JSON.stringify(safe) !== JSON.stringify(input.messages) || input.instructions && redact(input.instructions) !== input.instructions) {
-            const convId = Number(api?.conversationId);
-            if (Number.isSafeInteger(convId) && convId > 0) {
-              options.onCompactionDeclined?.(convId, "unredacted_in_memory_secret");
-            }
-            return { decline: true };
-          }
-          return undefined;
-        },
+        beforeCompact: createRedactedBeforeCompact({
+          redact,
+          sanitizeMessages: redactMessages,
+          summarizeRedacted: options.summarizeRedacted,
+          onCompactionDeclined: options.onCompactionDeclined,
+        }),
       }),
     ],
   });

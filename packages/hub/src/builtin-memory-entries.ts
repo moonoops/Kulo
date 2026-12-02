@@ -2,7 +2,12 @@
  * Shared durable entry tokens, predicates, and formatting helpers for Kulo memory context.
  * Pure leaf module (zero dependency on `memory-lifecycle.ts`, `builtin-memory-service.ts`, or `hub.ts`).
  */
-import { defineEntry, type JsonObject } from "@earendil-works/pi-durable";
+import { UserEntry, defineEntry, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
+import type { Message } from "@earendil-works/pi-ai";
+import { isHealthAutonomousWake, isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import { CoordinatorEventEntry } from "./state.js";
+import { KuloUserEntry } from "./ui-cards.js";
+import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 import type { TicketRecord } from "@kulo/protocol";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-query.js";
 
@@ -34,13 +39,69 @@ export type BuiltinMemoryToolName = (typeof BUILTIN_MEMORY_TOOL_NAMES)[number];
 /** Built-in memory tools whose arguments and output body must never be shown verbatim in UI summaries. */
 export const BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS: ReadonlySet<string> = new Set(BUILTIN_MEMORY_TOOL_NAMES);
 
-/** Memory tool results skipped by conversation history indexing and flush re-extraction to prevent echo loops. */
+export const HEALTH_PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set(["kulo_apple_health", "kulo_health_write"]);
+
+export function messageUsesTool(msg: Message, names: ReadonlySet<string>): boolean {
+  return (msg.role === "toolResult" && (names.has(msg.toolName) || msg.nestedCalls?.calls.some((call) => names.has(call.name)))) ||
+    (Array.isArray(msg.content) && msg.content.some((part) => part.type === "toolCall" && names.has(part.name)));
+}
+
+export function entryUsesHealthTool(entry: EntryRecord, healthTools: ReadonlySet<string> = HEALTH_PRIVATE_TOOL_NAMES): boolean {
+  return entry.model?.some((msg) => messageUsesTool(msg, healthTools)) ?? false;
+}
+
+export function scrubHealthToolArguments(args: unknown): Record<string, unknown> {
+  if (args && typeof args === "object" && !Array.isArray(args) && "action" in args && typeof args.action === "string") {
+    return { action: args.action };
+  }
+  return {};
+}
+
+/** History and working memory omit both recalled evidence and private health tool results. */
 export const MEMORY_TOOL_ECHO_SKIP_NAMES: ReadonlySet<string> = new Set([
+  ...HEALTH_PRIVATE_TOOL_NAMES,
   "kulo_memory_recall",
   "kulo_memory_retain",
   "hindsight_recall",
   "hindsight_retain",
 ]);
+
+export function startsTranscriptTurn(entry: EntryRecord): boolean {
+  return UserEntry.is(entry) || KuloUserEntry.is(entry) || CoordinatorEventEntry.is(entry) ||
+    (VoiceTranscriptEntry.is(entry) && entry.data.role === "user");
+}
+
+export function marksPrivateHealthTurn(entry: EntryRecord, privateTools: ReadonlySet<string> = HEALTH_PRIVATE_TOOL_NAMES): boolean {
+  return entryUsesHealthTool(entry, privateTools) || (CoordinatorEventEntry.is(entry) &&
+    (entry.data.privateContext === true || isHealthAutonomousWake(entry.data)));
+}
+
+interface TranscriptTurn { from: number; to: number; private: boolean }
+
+/** Half-open ranges in Durable entry order. User data is only classified through its owning turn. */
+export function transcriptPrivacyTurns(entries: readonly EntryRecord[]): TranscriptTurn[] {
+  const turns: TranscriptTurn[] = [];
+  let turn: TranscriptTurn | undefined;
+  for (const [i, entry] of entries.entries()) {
+    if (!turn || startsTranscriptTurn(entry)) {
+      turn = { from: i, to: i + 1, private: false };
+      turns.push(turn);
+    }
+    turn.to = i + 1;
+    turn.private ||= marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES);
+    if (isNonToolCallAssistantEntry(entry)) turn = undefined;
+  }
+  return turns;
+}
+
+export function privateEntryIds(entries: readonly EntryRecord[], turns = transcriptPrivacyTurns(entries)): Set<number> {
+  const ids = new Set<number>();
+  for (const turn of turns) {
+    if (!turn.private) continue;
+    for (let i = turn.from; i < turn.to; ++i) ids.add(Number(entries[i]!.id));
+  }
+  return ids;
+}
 
 export function isMemoryContextMessageText(text: string): boolean {
   return text.startsWith(MEMORY_CONTEXT_PREFIX);

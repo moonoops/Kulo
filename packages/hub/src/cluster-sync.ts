@@ -221,6 +221,55 @@ export function writeSyncMeta(stateDir: string, meta: ClusterSyncMeta): void {
   writeFileAtomic(path.join(stateDir, SYNC_META_FILE), `${JSON.stringify(meta, null, 2)}\n`, 0o600);
 }
 
+// A lost cutoff may exceed every recorded number. Further snapshots cannot resolve that uncertainty.
+type HealthClearFloor = Pick<AppleHealthClusterMeta, "clearTargetEpoch" | "clearedAt"> & { unverified?: true };
+const HEALTH_CLEAR_FLOOR_FILE = "health-clear-floor.json";
+
+function validCutoff(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function readHealthClearFloor(standbyDir: string, hubId: string): (HealthClearFloor & { hubId: string }) | undefined {
+  const file = path.join(standbyDir, HEALTH_CLEAR_FLOOR_FILE);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile()) throw new Error("备用健康数据清除底线文件无效。");
+  const content = fs.readFileSync(file, "utf8");
+  let saved;
+  try { saved = JSON.parse(content); } catch { throw new Error("备用健康数据清除底线文件无效。"); }
+  if (typeof saved?.hubId !== "string") throw new Error("备用健康数据清除底线无效。");
+  if (saved.hubId !== hubId) return undefined;
+  if (!validCutoff(saved.clearTargetEpoch) || !validCutoff(saved.clearedAt) || (saved.unverified !== undefined && saved.unverified !== true)) {
+    throw new Error("备用健康数据清除底线无效。");
+  }
+  return { hubId, clearTargetEpoch: saved.clearTargetEpoch, clearedAt: saved.clearedAt, ...(saved.unverified && { unverified: true }) };
+}
+
+export function advanceHealthClearFloor(standbyDir: string, hubId: string, ...observations: (HealthClearFloor | undefined)[]) {
+  const saved = readHealthClearFloor(standbyDir, hubId);
+  let floor = saved;
+  for (const observed of observations) {
+    if (!observed) continue;
+    if (!validCutoff(observed.clearTargetEpoch) || !validCutoff(observed.clearedAt)) throw new Error("健康数据清除底线无效。");
+    floor = { hubId, clearTargetEpoch: Math.max(floor?.clearTargetEpoch ?? 0, observed.clearTargetEpoch),
+      clearedAt: Math.max(floor?.clearedAt ?? 0, observed.clearedAt), ...((floor?.unverified || observed.unverified) && { unverified: true }) };
+  }
+  if (floor && (floor.clearTargetEpoch !== saved?.clearTargetEpoch || floor.clearedAt !== saved?.clearedAt || floor.unverified !== saved?.unverified)) {
+    writeFileAtomic(path.join(standbyDir, HEALTH_CLEAR_FLOOR_FILE), `${JSON.stringify(floor)}\n`);
+    if (process.platform !== "win32") {
+      const fd = fs.openSync(standbyDir, "r");
+      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    }
+  }
+  return floor;
+}
+
+export function assertRecordedHealthFloor(floor: HealthClearFloor | undefined, incoming: AppleHealthClusterMeta | undefined): void {
+  if (floor?.unverified) throw new Error("备用健康数据清除底线尚未验证。");
+  // The manifest comparator only consults the two cutoff fields of its lower bound.
+  if (floor) assertHealthClearFloor({ ...floor, appliedClearEpoch: floor.clearTargetEpoch, schemaVersion: incoming?.schemaVersion ?? 1 }, incoming);
+}
+
 export function readReplicaState(replicaDir: string): StandbyReplicaState | null {
   const filePath = path.join(replicaDir, "replica-state.json");
   if (!fs.existsSync(filePath)) return null;
@@ -1091,7 +1140,8 @@ export class StandbyReplicator {
         if (manifest.hubId !== this.#cfg.hubId) {
           throw new Error("同步清单集群标识不匹配。");
         }
-        if (prev?.hubId === manifest.hubId) assertHealthClearFloor(prev.healthMeta, manifest.healthMeta);
+        const floor = advanceHealthClearFloor(this.#cfg.standbyDir, manifest.hubId, prev?.hubId === manifest.hubId ? prev.healthMeta : undefined);
+        assertRecordedHealthFloor(floor, manifest.healthMeta);
         if (manifest.clusterEpoch < minEpoch) {
           throw new Error("拒绝低代次主机的过期同步清单。");
         }
@@ -1109,6 +1159,10 @@ export class StandbyReplicator {
           prev.hubId === manifest.hubId &&
           prev.epoch === manifest.clusterEpoch &&
           prev.generation === manifest.generation &&
+          prev.healthMeta?.sha256 === manifest.healthMeta?.sha256 &&
+          prev.healthMeta?.clearTargetEpoch === manifest.healthMeta?.clearTargetEpoch &&
+          prev.healthMeta?.clearedAt === manifest.healthMeta?.clearedAt &&
+          prev.healthMeta?.schemaVersion === manifest.healthMeta?.schemaVersion &&
           !prev.pendingVaultEnvelope &&
           (options.minGeneration === undefined || prev.generation >= options.minGeneration),
         );
@@ -1304,6 +1358,9 @@ export class StandbyReplicator {
       // 4. Commit staged generation into `standby/replica/`
       verifyStagedManifestBuiltinMemory(stageDir, manifest);
       verifyStagedHealthMeta(stageDir, manifest.healthMeta);
+      // Persist the verified cutoff first. A crash during the following renames can only leave an older, fenced replica.
+      assertRecordedHealthFloor(readHealthClearFloor(this.#cfg.standbyDir, manifest.hubId), manifest.healthMeta);
+      advanceHealthClearFloor(this.#cfg.standbyDir, manifest.hubId, manifest.healthMeta);
       fs.mkdirSync(this.#replicaDir, { recursive: true, mode: 0o700 });
       const presentDbs = new Set(manifest.sqlite.map((s) => s.name));
       for (const dbName of CLUSTER_SYNC_SQLITE_DBS) {

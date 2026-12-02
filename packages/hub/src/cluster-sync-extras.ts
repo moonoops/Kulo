@@ -3,14 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
 import {
-  CLUSTER_APNS_FILES,
   CLUSTER_APNS_HEALTH_CAPABILITY,
   CLUSTER_BUILTIN_MEMORY_CAPABILITY,
+  CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,
+  CLUSTER_PUSH_FILES, CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_PUSH_V2_FILES,
   CLUSTER_SYNC_SQLITE_SET,
   SUPPORTED_STANDBY_SYNC_CAPABILITIES,
-  shouldSkipTempFile, walkRegularFiles,
+  readApnsDevicesVersion, shouldSkipTempFile, walkRegularFiles,
   type ClusterSyncSqliteDbName,
 } from "./cluster-sync-paths.js";
+
+export { readApnsDevicesVersion };
 
 export interface AppleHealthClusterMeta {
   clearTargetEpoch: number;
@@ -45,7 +48,7 @@ export function collectSnapshotIdentityFiles(identityDir: string, stateDir: stri
   const root = fs.realpathSync(stateDir);
   const excludedPaths = new Set([
     path.join(root, "cache"), fs.realpathSync(snapshotsDir),
-    ...["health.sqlite", "health.sqlite-wal", "health.sqlite-shm", "health.sqlite-journal", ...CLUSTER_APNS_FILES]
+    ...["health.sqlite", "health.sqlite-wal", "health.sqlite-shm", "health.sqlite-journal", ...CLUSTER_PUSH_FILES]
       .map(name => path.join(root, name)),
   ]);
   return walkRegularFiles(identityDir, "identity", { skipNames: shouldSkipTempFile, excludedPaths });
@@ -99,15 +102,31 @@ export const APNS_HEALTH_MANIFEST_RESOURCE = `manifest:${CLUSTER_APNS_HEALTH_CAP
 
 export function manifestEnvelopeResource(inventory: SnapshotInventory): string {
   const hasHealth = inventory.sqlite.some((db) => db.name === "health.sqlite");
-  const hasApns = inventory.files.some((file) => CLUSTER_APNS_FILES.some((name) => name === file.path));
-  return hasHealth || hasApns ? APNS_HEALTH_MANIFEST_RESOURCE : "manifest";
+  const hasPush = inventory.files.some((file) => CLUSTER_PUSH_FILES.some((name) => name === file.path));
+  return hasHealth || hasPush ? APNS_HEALTH_MANIFEST_RESOURCE : "manifest";
 }
 
-export function requiredSnapshotCapabilities(inventory: SnapshotInventory): string[] {
+export function requiredSnapshotCapabilities(
+  inventory: SnapshotInventory & {
+    healthMeta?: Pick<AppleHealthClusterMeta, "schemaVersion">;
+    apnsDevicesVersion?: number;
+    readApnsDevicesVersion?: () => number | undefined;
+    filesDir?: string;
+  },
+): string[] {
   const capabilities: string[] = [];
   if (inventory.sqlite.some((db) => db.name === "memory.sqlite")) capabilities.push(CLUSTER_BUILTIN_MEMORY_CAPABILITY);
   if (manifestEnvelopeResource(inventory) === APNS_HEALTH_MANIFEST_RESOURCE) {
     capabilities.push(CLUSTER_APNS_HEALTH_CAPABILITY);
+  }
+  if (inventory.healthMeta?.schemaVersion === 2 && inventory.sqlite.some((db) => db.name === "health.sqlite")) {
+    capabilities.push(CLUSTER_HEALTH_PROFILE_V2_CAPABILITY);
+  }
+  const hasPushV2File = inventory.files.some(file => CLUSTER_PUSH_V2_FILES.some(name => name === file.path));
+  const devicesVersion = () => inventory.apnsDevicesVersion ?? inventory.readApnsDevicesVersion?.() ??
+    (inventory.filesDir === undefined ? undefined : readApnsDevicesVersion(path.join(inventory.filesDir, "apns-devices.json")));
+  if (hasPushV2File || (inventory.files.some(file => file.path === "apns-devices.json") && devicesVersion() === 2)) {
+    capabilities.push(CLUSTER_PUSH_V2_CAPABILITY);
   }
   return capabilities;
 }
@@ -118,7 +137,7 @@ function isEpoch(value: unknown): value is number {
 
 export function parseHealthClusterMeta(value: unknown): AppleHealthClusterMeta & { sha256: string } {
   const meta = value as Partial<AppleHealthClusterMeta> | null;
-  if (!meta || meta.schemaVersion !== 1 || !isEpoch(meta.clearTargetEpoch) ||
+  if (!meta || (meta.schemaVersion !== 1 && meta.schemaVersion !== 2) || !isEpoch(meta.clearTargetEpoch) ||
       meta.appliedClearEpoch !== meta.clearTargetEpoch || !isEpoch(meta.clearedAt) ||
       typeof meta.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(meta.sha256)) {
     throw new Error("同步快照的健康数据清除状态、版本或摘要无效。");
@@ -168,24 +187,24 @@ export function buildSnapshotExtras(
   files: SnapshotInventory["files"],
   getHealthMeta?: () => AppleHealthClusterMeta | undefined,
 ): { requiredCapabilities?: string[]; requiredDbs?: ClusterSyncSqliteDbName[]; healthMeta?: AppleHealthClusterMeta } {
-  const requiredCapabilities = requiredSnapshotCapabilities({ sqlite, files });
   const health = sqlite.find((db) => db.name === "health.sqlite");
+  const healthMeta = health ? readHealthBackupMeta(path.join(snapshotDir, health.name), health.sha256) : undefined;
   const liveMeta = getHealthMeta?.();
-  if (!health) assertHealthClearFloor(liveMeta, undefined);
+  // A concurrent clear invalidates the backup. The digest always describes the online backup's bytes.
+  if (!healthMeta) assertHealthClearFloor(liveMeta, undefined);
+  else if (liveMeta) assertSameHealthGeneration(healthMeta, liveMeta);
+  const requiredCapabilities = requiredSnapshotCapabilities({ sqlite, files, healthMeta, filesDir: path.join(snapshotDir, "files") });
   if (!requiredCapabilities.length) return {};
   const requiredDbs = sqlite.map((db) => db.name);
-  if (!health) return { requiredCapabilities, requiredDbs };
-  const healthMeta = readHealthBackupMeta(path.join(snapshotDir, health.name), health.sha256);
-  // A concurrent clear invalidates the backup. The digest always describes the online backup's bytes.
-  if (liveMeta) assertSameHealthGeneration(healthMeta, liveMeta);
-  return { requiredCapabilities, requiredDbs, healthMeta };
+  return { requiredCapabilities, requiredDbs, ...(healthMeta && { healthMeta }) };
 }
 
 export function validateSnapshotForStaging(
   manifest: SnapshotInventory & SnapshotRequirements,
   supported = SUPPORTED_STANDBY_SYNC_CAPABILITIES,
 ): void {
-  const required = new Set([...requiredSnapshotCapabilities(manifest), ...(manifest.requiredCapabilities ?? [])]);
+  const { sqlite, files, healthMeta } = manifest;
+  const required = new Set([...requiredSnapshotCapabilities({ sqlite, files, healthMeta }), ...(manifest.requiredCapabilities ?? [])]);
   for (const capability of required) {
     if (!supported.has(capability)) throw new Error(`当前备用主机不支持同步能力：${capability}`);
   }

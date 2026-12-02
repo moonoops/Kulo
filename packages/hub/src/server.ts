@@ -20,6 +20,7 @@ import {
   KULO_VERSION,
   type ClusterClientSummary,
   type ClusterNodeStatus,
+  type ClusterTopology,
   type DeviceChatInvitation,
   type DevicePeerConfig,
   type ClientPresenceState,
@@ -57,8 +58,7 @@ import { assertClientCommandAvailable, clientCommandAck, clientCommandError, cli
 import { SettingsUpdateError } from "./settings.js";
 import { createMediaHttpHandler } from "./media-http.js";
 import { snapshotChatUploadScope } from "./chat-attachment-deliveries.js";
-import { createApnsRuntime } from "./apns-runtime.js";
-import { handleApnsRoutes } from "./http/apns-routes.js";
+import { createPushWiring } from "./push-wiring.js";
 import { createAssistantStream } from "./http/assistant-stream.js";
 import { createClientBroadcast } from "./http/client-broadcast.js";
 import { ClientEventStream } from "./http/client-event-stream.js";
@@ -67,7 +67,7 @@ import type { HubHttpRouteContext } from "./http/context.js";
 import { hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest, resolveHttpRequestOrigin, resolveHubRequestAuthority } from "./http/authority.js";
 import { handleCapabilitiesRoutes } from "./http/capabilities-routes.js";
 import { handleConnectionEntryRoutes } from "./http/connection-entry-routes.js";
-import { handleDevicesAndClusterRoutes, handleMobileEntryRoutes } from "./http/devices-cluster-routes.js";
+import { createPeerRouteUpdates, handleDevicesAndClusterRoutes, handleMobileEntryRoutes } from "./http/devices-cluster-routes.js";
 import { handlePublicAccessRoutes } from "./http/public-access-routes.js";
 import { handleMcpAppRoutes } from "./http/mcp-app-routes.js";
 import { handleMigrationRoutes } from "./http/migration-routes.js";
@@ -108,6 +108,7 @@ export interface KuloHubServer {
   readonly mcpAppSandboxUrl?: string;
   /** Actively check cluster fence and peers (for example after OS wake from sleep). */
   probeConnection(): void;
+  reloadPushFromDisk(): Promise<void>;
   reloadApnsFromDisk(): Promise<void>;
   close(): Promise<void>;
 }
@@ -287,6 +288,7 @@ export async function startKuloHubServer(
   let listenerTransition: Promise<void> = Promise.resolve();
   let clusterKeys: ClusterNodeKeyMaterial | null = null;
   const clusterNonceGuard = new ClusterNonceGuard();
+  const peerRouteUpdates = createPeerRouteUpdates();
 
   const ensurePrimaryClusterKeys = async (): Promise<ClusterNodeKeyMaterial> => {
     if (!clusterKeys) {
@@ -302,9 +304,9 @@ export async function startKuloHubServer(
 
   const isClusterActive = (): boolean => devices.hasRemoteStandbys() || devices.localNodeId !== "local";
 
-  const persistPrimaryClusterMembership = (origin = `http://127.0.0.1:${actualPort}`): void => {
+  const persistPrimaryClusterMembership = (origin = `http://127.0.0.1:${actualPort}`, topology?: ClusterTopology): void => {
     if (!isClusterActive() || devices.localNodeId === "local") return;
-    const topology = devices.buildClusterTopology(actualPort, origin);
+    const hubs = topology?.hubs ?? devices.buildClusterTopology(actualPort, origin).hubs;
     const selfRec = devices.getSelfDeviceRecord();
     try {
       saveClusterMembership(clusterPaths.clusterMembershipPath, {
@@ -318,7 +320,7 @@ export async function startKuloHubServer(
         ...(selfRec?.syncToken
           ? { selfTokens: { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken } }
           : {}),
-        hubs: topology.hubs,
+        hubs,
         updatedAt: Date.now(),
       });
     } catch (error) {
@@ -361,10 +363,15 @@ export async function startKuloHubServer(
 
   hub.setOnClusterDirty((kind, opts) => clusterSync.markDirty(kind, opts), () => devices.hasRemoteStandbys());
   devices.setOnWrite(() => clusterSync.markDirty("files"));
-  hub.setClusterCloseHook(async () => {
-    await clusterSync.close();
-  });
+  hub.setClusterCloseHook(() => clusterSync.close());
 
+  const broadcastClusterTopology = () => {
+    const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
+    const primary = topology.hubs.find(node => node.nodeId === topology.primaryNodeId);
+    if (primary) primary.endpoints = peerHubRoutes().hubEndpoints;
+    persistPrimaryClusterMembership(undefined, topology);
+    hub.envManager.broadcastClusterTopology(topology);
+  };
   hub.envManager.setClusterHandlers({
     getRegistrationPayload: (envId) => {
       const paired = devices.isActivePairedPrincipal(envId);
@@ -384,9 +391,7 @@ export async function startKuloHubServer(
       devices.observeRegisteredEnv(descriptor);
       void publicEndpoints.onPeerRegistered(envId).catch(reportPublicAccessError);
       if (!isClusterActive()) return;
-      const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
-      persistPrimaryClusterMembership();
-      hub.envManager.broadcastClusterTopology(topology);
+      broadcastClusterTopology();
       if (devices.getStandbyRecord(envId)) {
         void ensurePrimaryClusterKeys()
           .then(() => clusterSync.triggerBaseline())
@@ -501,10 +506,8 @@ export async function startKuloHubServer(
     "connector_listener_changed",
   ]);
   const cancelMobileConnectorRestore = () => {
-    if (mobileConnectorRestoreTimer) {
-      clearTimeout(mobileConnectorRestoreTimer);
-      mobileConnectorRestoreTimer = undefined;
-    }
+    clearTimeout(mobileConnectorRestoreTimer);
+    mobileConnectorRestoreTimer = undefined;
     mobileConnectorRestoreAttempt = 0;
   };
   const scheduleMobileConnectorRestore = (delayMs?: number) => {
@@ -536,6 +539,8 @@ export async function startKuloHubServer(
     onEndpointsChanged: (status) => {
       if (closing || !devices.enabled) return;
       devices.recordLocalMobileSpkiSHA256(status.spkiSHA256, status.candidates);
+      peerRouteUpdates.notify();
+      if (isClusterActive()) broadcastClusterTopology();
       void Promise.all([publicEndpoints.syncLocalPublicIngress(status), publicEndpoints.syncAllRelays(status)]).catch(reportPublicAccessError);
     } });
   const publicIngress = options.publicIngress ?? new PublicIngressManager();
@@ -562,7 +567,7 @@ export async function startKuloHubServer(
     relayBridge.disconnectDevice(id);
   };
   const shouldRunMobileConnector = () => !closing && devices.enabled &&
-    (devices.hasMobileClients() || devices.hasPublicOrRelayAccessConfigured() || relayBridge.hasConnectedRelays());
+    (devices.hasMobileClients() || devices.hasPairedComputers() || devices.hasPublicOrRelayAccessConfigured() || relayBridge.hasConnectedRelays());
   function peerHubRoutes(): Pick<DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints"> {
     const transport = mobileConnector.activeStatus ?? (shouldRunMobileConnector() ? devices.savedMobileConnectorTransport : undefined);
     if (!transport) return { hubSpkiSHA256: devices.localMobileSpkiSHA256, hubEndpoints: [] };
@@ -571,11 +576,9 @@ export async function startKuloHubServer(
   }
   const restoreMobileConnector = () => {
     if (!shouldRunMobileConnector()) return;
-    if (mobileConnectorRestoreTimer) {
-      clearTimeout(mobileConnectorRestoreTimer);
-      mobileConnectorRestoreTimer = undefined;
-    }
-    void mobileConnector.ensure().then(() => {
+    clearTimeout(mobileConnectorRestoreTimer);
+    mobileConnectorRestoreTimer = undefined;
+    return mobileConnector.ensure().then(() => {
       mobileConnectorRestoreAttempt = 0;
     }).catch((error: unknown) => {
       if (!shouldRunMobileConnector()) return;
@@ -695,6 +698,7 @@ export async function startKuloHubServer(
         host = desiredHost;
       } catch (error) {
         devices.setEnabled(false);
+        peerRouteUpdates.notify();
         cancelMobileConnectorRestore();
         await publicEndpoints.syncLocalPublicIngress();
         await mobileConnector.stop();
@@ -711,6 +715,7 @@ export async function startKuloHubServer(
     }
     devices.setEnabled(enabled);
     if (!enabled) {
+      peerRouteUpdates.notify();
       clientEvents.revoke(id => !devices.isLocalPrincipal(id));
       cancelMobileConnectorRestore();
       await publicEndpoints.syncLocalPublicIngress();
@@ -757,13 +762,12 @@ export async function startKuloHubServer(
     }
     const unlinkedWatches = new Set(rawDeviceView().devices.filter(device => device.companionDeviceId === id).map(device => device.id));
     devices.remove(id);
+    peerRouteUpdates.notify(id);
     clientEvents.revoke(principal => principal === id || unlinkedWatches.has(principal));
-    try { apnsRuntime.onDeviceRemoved(id); } finally {
-      if (isClusterActive()) {
-        const topology = devices.buildClusterTopology(actualPort, `http://127.0.0.1:${actualPort}`);
-        persistPrimaryClusterMembership();
-        hub.envManager.broadcastClusterTopology(topology);
-      }
+    try { await pushWiring.onDeviceRemoved(id); }
+    catch { console.warn("Push cleanup deferred after device removal."); }
+    finally {
+      if (isClusterActive()) broadcastClusterTopology();
       mediaHttp.revoke(id);
       sshDevices.remove(id);
       await Promise.all([...voiceClients.values()].filter((call) => call.principal === id).map((call) => hub.voiceCalls.end(call.id, call.principal)));
@@ -853,13 +857,16 @@ export async function startKuloHubServer(
   const lastTopicActivities = new Map<string, string>();
   const inspectedTickets = new Map<WebSocket, string>();
   const assistantStream = createAssistantStream();
-  const apnsRuntime = createApnsRuntime({
+  const pushWiring = createPushWiring({
     stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager,
     subscribe: (listener) => hub.subscribe(listener), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(),
     listTopics: () => hub.listTopics(), getSettings: () => hub.getSettingsView(),
-    isHandoverBarrierActive: () => hub.isHandoverBarrierActive, onPersist: () => clusterSync.markDirty("files"),
+    isHandoverBarrierActive: () => hub.isHandoverBarrierActive, onPersist: info => clusterSync.markDirty(info?.vaultChanged ? "vault" : "files"),
+    requireMobileConnector, getHubName: () => rawDeviceView().hubName,
+    getInternalListeners: () => [actualPort, mobileHttpServer, mcpAppSandboxProxy?.port, publicIngress.listenPort,
+      mobileConnector.activeListenPort ?? (shouldRunMobileConnector() ? () => mobileConnector.localListenPort : undefined)],
+    broadcastPushConfigUpdated: event => broadcastToAllClients({ type: "hub.push_config_updated", ...event }),
   });
-  const apnsDeps = { runtime: apnsRuntime, requireMobileConnector, mobileTestRequests: new Map<string, number>() };
 
   const unsubscribeHub = hub.subscribe({
     onVoice: (snapshot) => broadcastToAllClients({ type: "hub.voice", snapshot }),
@@ -930,8 +937,9 @@ export async function startKuloHubServer(
 
   const closeStreams = async () => {
     closing = true;
+    peerRouteUpdates.close();
     unsubscribeHub();
-    apnsRuntime.close();
+    pushWiring.close();
     assistantStream.close();
     clientEvents.close();
     hub.envManager.setClusterHandlers(undefined);
@@ -958,14 +966,14 @@ export async function startKuloHubServer(
     const mobileConnection = wsAuthority.isMobilePrincipal
       ? devices.mobilePresence.openConnection(principal, initialPresence, initialTopic, transportRoute(req)) : undefined;
     const updateSocketPresence = (state: ClientPresenceState, topicId?: string, seq?: number) => {
-      apnsRuntime.onClientPresence(ws, state, topicId, seq);
+      pushWiring.apnsRuntime.onClientPresence(ws, state, topicId, seq);
       mobileConnection?.setPresence(state, topicId, seq);
     };
     if (wsAuthority.isMobilePrincipal) {
-      apnsRuntime.onSocketOpen(ws, principal, initialPresence);
-      const recordActivity = () => { mobileConnection?.activity(); apnsRuntime.onSocketActivity(ws); };
+      pushWiring.apnsRuntime.onSocketOpen(ws, principal, initialPresence);
+      const recordActivity = () => { mobileConnection?.activity(); pushWiring.apnsRuntime.onSocketActivity(ws); };
       ws.on("ping", recordActivity).on("pong", recordActivity).on("message", recordActivity);
-      ws.once("close", () => { mobileConnection?.close(); apnsRuntime.onSocketClose(ws); });
+      ws.once("close", () => { mobileConnection?.close(); pushWiring.apnsRuntime.onSocketClose(ws); });
     }
 
     const send = (msg: HubToClientMessage) => {
@@ -1223,7 +1231,7 @@ export async function startKuloHubServer(
   };
 
   const devicesClusterRouteDeps = {
-    devices, sshDevices, sshJobs: sshDeviceRuntime.jobs, mobileConnector, roleTransitions, clusterSync, fenceMonitor, clusterPaths,
+    devices, sshDevices, sshJobs: sshDeviceRuntime.jobs, mobileConnector, roleTransitions, clusterSync, clusterNonceGuard, peerRouteUpdates, fenceMonitor, clusterPaths,
     peerRootDir: options.peerRootDir,
     getActualPort: () => actualPort,
     isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,
@@ -1233,7 +1241,7 @@ export async function startKuloHubServer(
   const apiRouteHandlers: ReadonlyArray<(ctx: HubHttpRouteContext) => Promise<boolean>> = [
     handleSystemPermissionsRoutes,
     assistantStream.handleAssistantStreamRoute,
-    (ctx) => handleApnsRoutes(ctx, apnsDeps),
+    pushWiring.handlePushRoutes,
     handleMigrationRoutes,
     handleMcpAppRoutes,
     handleBatchWorkflowRoutes,
@@ -1301,9 +1309,11 @@ export async function startKuloHubServer(
       if (req.method === "POST" && pathname === "/api/devices/pair") {
         const body = await readJsonBody(req, 32 * 1024);
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new DeviceConnectionError("配对请求无效。");
-        res.setHeader("cache-control", "no-store");
-        const topology = isClusterActive() ? devices.buildClusterTopology(actualPort, requestOrigin(req)) : undefined;
-        sendJson(res, 200, devices.pair(body, topology, peerHubRoutes));
+        const paired = devices.pair(body);
+        await restoreMobileConnector();
+        if (!devices.isActivePairedPrincipal(paired.deviceId)) throw new DeviceConnectionError("设备配对已撤销。", 403, "device_revoked");
+        const cluster = isClusterActive() ? devices.buildClusterTopology(actualPort, requestOrigin(req)) : undefined;
+        sendJson(res, 200, { ...paired, ...peerHubRoutes(), cluster });
         return;
       }
 
@@ -1418,10 +1428,10 @@ export async function startKuloHubServer(
           isHubSecret: (candidate) => [authToken, ...Object.values(hub.config.envTokens ?? {})].some((token) => Boolean(token) && token === candidate.trim()),
           openNativePermissionSettings: (kind) => options.openNativePermissionSettings ? options.openNativePermissionSettings(kind) : openNativePermissionSettings(kind),
         };
-        if (await handleWatchClientRoutes(routeCtx, { devices, clientEvents, apnsRuntime, publishClientSnapshot, transportRoute })) return;
+        if (await handleWatchClientRoutes(routeCtx, { devices, clientEvents, apnsRuntime: pushWiring.apnsRuntime, publishClientSnapshot, transportRoute })) return;
         if (!authority.principalId) {
           const forbiddenQuery = isMobileConnector(req) && parsedUrl.searchParams.has("token") &&
-            (pathname.startsWith("/api/mobile/push/") || req.method !== "GET" && req.method !== "HEAD");
+            (pathname.startsWith("/api/mobile/push/") || pathname === "/api/push/channels" || req.method !== "GET" && req.method !== "HEAD");
           sendJson(res, forbiddenQuery ? 403 : 401, { error: forbiddenQuery ? "Forbidden" : "Unauthorized" });
           return;
         }
@@ -1680,7 +1690,8 @@ export async function startKuloHubServer(
       if (closing) return;
       void fenceMonitor.checkNow();
     },
-    reloadApnsFromDisk: () => apnsRuntime.reloadFromDisk(),
+    reloadPushFromDisk: pushWiring.reloadFromDisk,
+    reloadApnsFromDisk: pushWiring.reloadFromDisk,
     close: async () => {
       await closeStreams();
       hub.mcpApps.setSandboxProxy(undefined);

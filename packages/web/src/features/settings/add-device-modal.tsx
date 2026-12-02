@@ -1,6 +1,6 @@
 import { getLanguage, translate as t, useI18n } from "../../kulo-i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Disclosure, FieldError, Input, Label, ListBox, Modal, Select, Spinner, Tabs, TextField, toast } from "@heroui/react";
+import { Alert, Button, Disclosure, FieldError, Input, Label, ListBox, Modal, Select, Spinner, Switch, Tabs, TextField, toast } from "@heroui/react";
 import type {
   ConnectionRecordView,
   ConnectionWorkspaceSnapshot,
@@ -11,6 +11,7 @@ import type {
 } from "@kulo/protocol";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
+import { getApnsPushConfig, PUSH_CONFIG_UPDATED_EVENT, saveApnsPushConfig } from "./apns-api";
 import { deviceInvitationAddresses, shareableInvitationOrigin } from "./device-addresses";
 import { buildDeviceSshAddRequest, deviceApi } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
@@ -87,6 +88,7 @@ export function AddDeviceModal({
   connections,
   connectionsLoading = false,
   onOpenSshCredentials,
+  onMobilePushSaved,
   onClose,
   onRefresh,
 }: {
@@ -96,6 +98,7 @@ export function AddDeviceModal({
   connections?: ConnectionWorkspaceSnapshot | null;
   connectionsLoading?: boolean;
   onOpenSshCredentials?: (action: "create" | "verify") => void;
+  onMobilePushSaved?: () => void;
   onClose: () => void;
   onRefresh: () => Promise<void>;
 }) {
@@ -112,6 +115,10 @@ export function AddDeviceModal({
   const [activeSshJob, setActiveSshJob] = useState<DeviceSshOnboardingJob>();
   const [cancellingSsh, setCancellingSsh] = useState(false);
   const [mobileDeviceId, setMobileDeviceId] = useState<string>();
+  const [mobilePushEnabled, setMobilePushEnabled] = useState<boolean>();
+  const [mobilePushBusy, setMobilePushBusy] = useState(false);
+  const mobilePushBusyRef = useRef(false);
+  const mobilePushRevision = useRef(0);
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [now, setNow] = useState(Date.now());
@@ -143,6 +150,79 @@ export function AddDeviceModal({
   const selectedSsh = sshState.eligible.find((item) => item.id === selectedConnectionId);
   const vaultUnavailable = Boolean(connections && !connections.vault.available);
   const sshSupported = view.sshSupported !== false;
+
+  useEffect(() => {
+    setMobilePushEnabled(undefined);
+    mobilePushBusyRef.current = false;
+    setMobilePushBusy(false);
+    return () => { mobilePushRevision.current++; };
+  }, [open, view.hubId, view.currentDeviceId]);
+
+  useEffect(() => {
+    if (!open || mode !== "mobile" || typeof window === "undefined") return;
+    let read: AbortController | undefined;
+    const load = (quiet: boolean) => {
+      if (mobilePushBusyRef.current) return;
+      read?.abort();
+      const controller = new AbortController();
+      read = controller;
+      const revision = ++mobilePushRevision.current;
+      const current = () => !controller.signal.aborted && revision === mobilePushRevision.current;
+      void getApnsPushConfig(controller.signal).then((config) => {
+        if (current()) setMobilePushEnabled(previous =>
+          config.canManageApnsCredentials && !config.configured && (!config.pushRelayEnabled || previous !== undefined)
+            ? Boolean(config.pushRelayEnabled) : undefined);
+      }, (cause: unknown) => {
+        if (!current() || (cause instanceof Error && cause.name === "AbortError")) return;
+        if (cause instanceof KuloApiError && cause.status === 403) {
+          setMobilePushEnabled(undefined);
+        } else if (!quiet) {
+          setMobilePushEnabled(undefined);
+          toast.danger(t("离线推送设置读取失败。", "Failed to load offline push settings."));
+        }
+      });
+    };
+    const onConfigUpdated = () => load(true);
+    window.addEventListener(PUSH_CONFIG_UPDATED_EVENT, onConfigUpdated);
+    load(false);
+    return () => {
+      window.removeEventListener(PUSH_CONFIG_UPDATED_EVENT, onConfigUpdated);
+      read?.abort();
+    };
+  }, [open, mode, view.hubId, view.currentDeviceId]);
+
+  const toggleMobilePush = async (next: boolean) => {
+    if (mobilePushBusyRef.current || mobilePushEnabled === undefined) return;
+    const revision = ++mobilePushRevision.current;
+    mobilePushBusyRef.current = true;
+    setMobilePushBusy(true);
+    try {
+      const config = await saveApnsPushConfig({ pushRelayEnabled: next });
+      if (revision === mobilePushRevision.current) setMobilePushEnabled(config.canManageApnsCredentials && !config.configured
+        ? Boolean(config.pushRelayEnabled) : undefined);
+      onMobilePushSaved?.();
+    } catch (cause: unknown) {
+      if (revision !== mobilePushRevision.current) return;
+      const code = cause instanceof KuloApiError ? cause.code : undefined;
+      if (cause instanceof KuloApiError && cause.status === 403 &&
+        (code === "apns_secure_transport_required" || code === "device_owner_control_required")) {
+        setMobilePushEnabled(undefined);
+        toast.danger(t("当前连接为只读，请在主机上或通过安全的 HTTPS 连接管理离线推送。", "This connection is read-only. Manage offline push on the host or over a secure HTTPS connection."));
+      } else if (code?.startsWith("connection_vault_")) {
+        toast.danger(t("请在主机上检查或解锁本地凭据库后重试。", "Check or unlock the local credential vault on the host and try again."));
+      } else if (code === "cluster_handover_in_progress") {
+        toast.danger(t("主机正在切换，请稍后重试。", "Host handover is in progress. Try again shortly."));
+      } else {
+        toast.danger(t("离线推送设置保存失败。", "Failed to save offline push settings."));
+      }
+    } finally {
+      if (revision === mobilePushRevision.current) {
+        mobilePushRevision.current++;
+        mobilePushBusyRef.current = false;
+        setMobilePushBusy(false);
+      }
+    }
+  };
 
   useEffect(() => {
     // A refresh can remove a managed route while the same custom URL is still in the field.
@@ -480,6 +560,14 @@ export function AddDeviceModal({
                   </Tabs.Panel>
                   <Tabs.Panel id="mobile" className="kulo-add-device-panel kulo-form-stack">
                     {open && mode === "mobile" && <MobilePairingPanel view={view} onInvitation={setMobileDeviceId} onRefresh={onRefresh} />}
+                    {open && mode === "mobile" && mobilePushEnabled !== undefined && <div className="kulo-compact-fields">
+                      <Switch className="w-full" isSelected={mobilePushEnabled} isDisabled={mobilePushBusy} onChange={(next) => void toggleMobilePush(next)}>
+                        <Switch.Content className="kulo-compact-row kulo-compact-row--toggle">
+                          <Label className="text-sm text-foreground">{t("启用离线推送", "Enable offline push")}</Label>
+                          <Switch.Control><Switch.Thumb /></Switch.Control>
+                        </Switch.Content>
+                      </Switch>
+                    </div>}
                   </Tabs.Panel>
                   {sshSupported && <Tabs.Panel id="ssh" className="kulo-add-device-panel kulo-form-stack">
                     {connectionsLoading && !connections ? (
@@ -492,7 +580,10 @@ export function AddDeviceModal({
                         <Alert.Content><Alert.Title>{t("本地凭据库不可用", "Local credential vault unavailable")}</Alert.Title></Alert.Content>
                       </Alert>
                     ) : sshState.eligible.length > 0 ? (
-                      <form id="kulo-device-ssh" className="kulo-form-stack" onSubmit={(event) => { event.preventDefault(); void addSsh(); }}>
+                      <form id="kulo-device-ssh" className="kulo-form-stack" onSubmit={(event) => { event.preventDefault(); void addSsh(); }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+                        }}>
                         <Select
                           className="kulo-form-field"
                           variant="secondary"

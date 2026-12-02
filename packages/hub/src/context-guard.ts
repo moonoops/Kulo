@@ -30,7 +30,6 @@ import { ProjectError } from "./projects.js";
 import { KuloStateDoc } from "./state.js";
 
 const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
-const DECLINE_ERROR_MESSAGE = "安全脱敏保护暂缓了本次自动整理，请检查敏感内容或重启后重试。";
 
 export interface EstimatedContextTokens {
   tokens: number;
@@ -219,12 +218,6 @@ interface ContextCacheEntry {
   estimate: EstimatedContextTokens;
 }
 
-interface DeclineDiagnostic {
-  reason: CompactionDeclineReason;
-  at: number;
-  headIdAtDecline: number;
-}
-
 interface EarlyCompactCircuitState {
   tailEntryId: number;
   count: number;
@@ -258,7 +251,6 @@ export class HubContextGuard {
   readonly #deps: HubContextGuardDeps;
   readonly #cache = new Map<number, ContextCacheEntry>();
   readonly #inFlightEstimate = new Map<number, { cacheKey: string; promise: Promise<void> }>();
-  readonly #declines = new Map<number, DeclineDiagnostic>();
   readonly #pendingCompacts = new Map<number, Promise<TopicCompactResult>>();
   readonly #circuit = new Map<number, EarlyCompactCircuitState>();
   readonly #lastTailIds = new Map<number, number>();
@@ -272,16 +264,10 @@ export class HubContextGuard {
     return this.#deps.now ? this.#deps.now() : Date.now();
   }
 
-  recordCompactionDeclined(conversationId: number, reason: CompactionDeclineReason): void {
-    const currentHead = this.#lastKnownHeadId(conversationId);
+  /** Silently updates the internal early-compaction circuit breaker without surfacing a user warning. */
+  recordCompactionDeclined(conversationId: number, _reason: CompactionDeclineReason): void {
     const tailId = this.#lastTailIds.get(conversationId) ?? 0;
-    this.#declines.set(conversationId, {
-      reason,
-      at: this.#now(),
-      headIdAtDecline: currentHead,
-    });
     this.#recordCircuitFailure(conversationId, tailId);
-    this.#deps.onContextUpdated?.(conversationId);
   }
 
   isEarlyCompactionCircuitOpen(conversationId: number, tailEntryId: number, now = this.#now()): boolean {
@@ -338,10 +324,6 @@ export class HubContextGuard {
       this.#lastHeadIds.set(conversationId, latestCompactionId);
       this.#circuit.delete(conversationId);
     }
-    const existingDecline = this.#declines.get(conversationId);
-    if (existingDecline && latestCompactionId > existingDecline.headIdAtDecline) {
-      this.#declines.delete(conversationId);
-    }
 
     const tailId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
     this.#lastTailIds.set(conversationId, tailId);
@@ -364,10 +346,7 @@ export class HubContextGuard {
       }
     }
 
-    const activeDecline = this.#declines.get(conversationId);
-    const compactionError =
-      live?.compactionFailure?.error ??
-      (activeDecline ? DECLINE_ERROR_MESSAGE : undefined);
+    const compactionError = live?.compactionFailure?.error;
 
     return {
       ...(estimate ? { tokens: estimate.tokens, source: estimate.source } : {}),
@@ -503,7 +482,6 @@ export class HubContextGuard {
       return { compacted: false, reason: "nothing_to_compact" };
     }
 
-    this.#declines.delete(Number(conversationId));
     const taskId = await conversation.compact(undefined, context);
     this.#cache.delete(Number(conversationId));
     return { compacted: true, taskId: Number(taskId) };
@@ -542,14 +520,6 @@ export class HubContextGuard {
       if (CompactionEntry.is(entry) || entry.head !== undefined) return Number(entry.id);
     }
     return 0;
-  }
-
-  #lastKnownHeadId(conversationId: number): number {
-    const cachedKey = this.#cache.get(conversationId)?.cacheKey;
-    if (!cachedKey) return 0;
-    const parts = cachedKey.split("|");
-    const parsed = Number(parts[2]);
-    return Number.isFinite(parsed) ? parsed : 0;
   }
 
   #scheduleAsyncEstimate(conversationId: number, conversation: Conversation, cacheKey: string): void {

@@ -2,10 +2,17 @@ import { randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import { chmod, lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough, type Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setImmediate as yieldToHub } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
-import { APPLE_HEALTH_DAILY_METRIC_DEFINITIONS, type AppleHealthImportJobStatus } from "@kulo/protocol";
+import {
+  APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2, APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2,
+  type AppleHealthActivitySummaryInput, type AppleHealthBodySampleInputV2, type AppleHealthCharacteristicsInput,
+  type AppleHealthDailyMetricInputV2, type AppleHealthImportJobStatus, type AppleHealthSleepSegmentInput,
+  type AppleHealthTimeseriesSample, type AppleHealthWorkoutHrSeries, type AppleHealthWorkoutInputV2,
+} from "@kulo/protocol";
 
 export interface AppleHealthImportLimits {
   maxUploadBytes: number;
@@ -31,6 +38,56 @@ const defaults: AppleHealthImportLimits = {
 };
 
 type PublishCounts = Required<Pick<AppleHealthImportJobStatus, "importedDays" | "importedWorkouts" | "importedSleepNights">>;
+
+export type StagedHealthRow =
+  | { domain: "daily"; row: AppleHealthDailyMetricInputV2 & { earliestSampleMs?: number } }
+  | { domain: "sleep"; row: AppleHealthSleepSegmentInput }
+  | { domain: "workouts"; row: AppleHealthWorkoutInputV2 }
+  | { domain: "body"; row: AppleHealthBodySampleInputV2 }
+  | { domain: "timeseries"; row: AppleHealthTimeseriesSample }
+  | { domain: "workout_hr"; row: AppleHealthWorkoutHrSeries }
+  | { domain: "activity_summary"; row: AppleHealthActivitySummaryInput }
+  | { domain: "characteristics"; row: AppleHealthCharacteristicsInput };
+
+const stagedDomains: ReadonlySet<string> = new Set([
+  "daily", "sleep", "workouts", "body", "timeseries", "workout_hr", "activity_summary", "characteristics",
+] satisfies StagedHealthRow["domain"][]);
+
+export async function visitHealthImportRows(stagedPath: string, visit: (item: StagedHealthRow) => void, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const staged = new DatabaseSync(stagedPath, { readOnly: true });
+  try {
+    // A curve may precede its workout in staging. A second streaming pass avoids sorting or buffering payloads.
+    const scan = staged.prepare("SELECT domain, CASE WHEN (domain='workout_hr')=? THEN payload END AS payload FROM import_rows ORDER BY rowid");
+    let hasCurves = false, processed = 0;
+    for (const curvesOnly of [false, true]) {
+      if (curvesOnly && !hasCurves) break;
+      for (const item of scan.iterate(Number(curvesOnly))) {
+        const domain = String(item.domain);
+        if (!stagedDomains.has(domain)) throw new Error("Unexpected Apple Health staging record.");
+        const curve = domain === "workout_hr";
+        if (curve) hasCurves = true;
+        if (curve === curvesOnly) {
+          visit({ domain, row: JSON.parse(String(item.payload)) } as StagedHealthRow);
+        }
+        if (++processed % 128 === 0) { await yieldToHub(); signal?.throwIfAborted(); }
+      }
+    }
+    signal?.throwIfAborted();
+  } finally { staged.close(); }
+}
+
+export function healthImportCounts(dates: ReadonlyMap<string, number>, nights: ReadonlySet<string>, floor: string): PublishCounts {
+  let importedDays = 0, importedWorkouts = 0, importedSleepNights = 0;
+  for (const [date, workouts] of dates) {
+    if (date < floor) continue;
+    importedDays++;
+    importedWorkouts += workouts;
+    if (nights.has(date)) importedSleepNights++;
+  }
+  return { importedDays, importedWorkouts, importedSleepNights };
+}
+
 interface ImportOptions {
   stateDir: string;
   identityDir?: string;
@@ -44,7 +101,8 @@ export interface HealthImportWorkerInput {
   stagedPath: string;
   clearedAt: number;
   limits: AppleHealthImportLimits;
-  metrics: typeof APPLE_HEALTH_DAILY_METRIC_DEFINITIONS;
+  metrics: typeof APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2;
+  bodyMetrics: typeof APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2;
 }
 export type HealthImportWorkerMessage =
   | { type: "progress"; count: number }
@@ -274,7 +332,7 @@ export class AppleHealthImportManager {
       accept({ ...job });
       const stagedPath = path.join(dir, "staged.sqlite");
       await parseInWorker({ input, stagedPath, clearedAt: clearState.clearedAt, limits: this.#limits,
-        metrics: APPLE_HEALTH_DAILY_METRIC_DEFINITIONS }, signal, (count) => {
+        metrics: APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2, bodyMetrics: APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2 }, signal, (count) => {
         job.progressRecords = count;
         job.updatedAt = Date.now();
       });

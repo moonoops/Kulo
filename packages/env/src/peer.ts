@@ -63,7 +63,7 @@ import {
   schedulePeerAfterResponse as scheduleAfterResponse,
   startPeerAfterResponse as startAfterResponse,
 } from "./peer-http-helpers.js";
-import { getHubScope, PeerMediaSessionStore, proxyPeerHttpRequest } from "./peer-media-session.js";
+import { createPeerSecureRouteSync, getHubScope, PeerMediaSessionStore, proxyPeerHttpRequest, retainPairedPeerPin } from "./peer-media-session.js";
 import { createPinnedHttpsAgent } from "./pinned-tls.js";
 import { PublicIngressManager } from "./public-ingress.js";
 import { RelayServer, type WsRelayTarget } from "./relay-server.js";
@@ -173,6 +173,12 @@ async function listenDevicePeer(
   };
   const standbyHost = options.standbyHost;
   const nonceGuard = new ClusterNonceGuard(60_000, 10_000);
+  const secureRoutes = createPeerSecureRouteSync(endpoints, nonceGuard, {
+    get config() { return currentConfig; }, get active() { return activeTarget; },
+    available: () => !closed && !promoting && agent.registered,
+    save: routes => applyPeerUpdate(() => persistConfigUpdate(prev => ({ ...prev, ...routes }))),
+    tryUpgrade,
+  });
 
   // Pre-warm standby keypair if host runtime supports warm standby so env.register advertises public keys.
   if (standbyHost) {
@@ -186,11 +192,14 @@ async function listenDevicePeer(
   const activeUpstreams = new Set<http.ClientRequest>();
   const mediaSessions = new PeerMediaSessionStore();
   const proxyConnectTimeoutMs = options.proxyConnectTimeoutMs ?? DEFAULT_PROXY_CONNECT_TIMEOUT_MS;
-  const makeHttpsAgent = () => activeHub.protocol === "https:" && activeTarget.spkiSHA256
-    ? createPinnedHttpsAgent(activeTarget.spkiSHA256, { nodeId: activeTarget.nodeId, keepAlive: true, timeoutMs: proxyConnectTimeoutMs })
-    : new https.Agent({ keepAlive: true });
+  const makeHttpsRoute = () => {
+    const spkiSHA256 = activeHub.protocol === "https:" ? activeTarget.spkiSHA256 : undefined;
+    const agent = spkiSHA256 ? createPinnedHttpsAgent(spkiSHA256, { nodeId: activeTarget.nodeId, keepAlive: true, timeoutMs: proxyConnectTimeoutMs })
+      : new https.Agent({ keepAlive: true });
+    return { origin: activeHub.origin, spkiSHA256, agent };
+  };
   let httpAgent = new http.Agent({ keepAlive: true });
-  let httpsAgent = makeHttpsAgent();
+  let httpsRoute = makeHttpsRoute();
   let port = 0;
   let listenHost: "127.0.0.1" | "0.0.0.0" = Boolean(standbyHost && currentConfig.standby?.enabled) ? "0.0.0.0" : "127.0.0.1";
   let listenerTransition: Promise<void> = Promise.resolve();
@@ -268,12 +277,13 @@ async function listenDevicePeer(
   };
 
   const persistConfigUpdate = (mutator: (prev: DevicePeerConfig) => DevicePeerConfig): void => {
-    const next = mutator(currentConfig);
+    const checked = (prev: DevicePeerConfig) => retainPairedPeerPin(mutator(prev), secureRoutes.pairedPushPin);
+    const next = checked(currentConfig);
     if (isDeepStrictEqual(next, currentConfig)) return;
     owner.updateConfig(next);
     currentConfig = next;
     try {
-      updatePeerConfig(mutator, resolvedConfigPath, initialConfig);
+      updatePeerConfig(checked, resolvedConfigPath, initialConfig);
     } catch (error) {
       options.onLog?.(`保存设备配置失败：${error instanceof Error ? error.message : String(error)}`);
     }
@@ -376,9 +386,9 @@ async function listenDevicePeer(
     activeHub = new URL(next.origin);
     if (!changePrimary) mediaSessions.bindHubScope(previousScope, hubScope());
     if (changed || changePrimary) {
-      if (changePrimary) httpsAgent.destroy();
-      else drainPeerAgent(httpsAgent);
-      httpsAgent = makeHttpsAgent();
+      if (changePrimary) httpsRoute.agent.destroy();
+      else drainPeerAgent(httpsRoute.agent);
+      httpsRoute = makeHttpsRoute();
       buildStandbyConfigForBridge();
       if (!changePrimary) relay?.refreshControlTarget();
     }
@@ -395,6 +405,13 @@ async function listenDevicePeer(
       agent.reconnectTransport(peerWsUrl(next.origin, "/ws/env"), next.spkiSHA256);
     }
   };
+
+  function tryUpgrade(next: PeerRouteTarget): boolean {
+    if (!canUpgrade()) return false;
+    const previous = activeTarget;
+    applyPeerUpdate(() => switchRouteOrigin(next.origin, next.spkiSHA256));
+    return activeTarget !== previous;
+  }
 
   const switchPrimaryNode = (nextHubUrl: string, nodeId?: string): void => {
     if (closed) return;
@@ -423,14 +440,18 @@ async function listenDevicePeer(
     void probeSharedUi();
   };
 
-  const refreshRegisteredRoute = (): void => {
+  const refreshRegisteredRoute = (announcedPin?: string): void => {
     // Apply the registration and its topology together before changing the socket again.
     const previous = activeTarget;
     queueMicrotask(() => {
       if (closed || previous !== activeTarget) return;
+      // Authenticate an announced rotation over the current pinned route before replacing it.
+      if (activeHub.protocol === "https:" && previous.spkiSHA256 === secureRoutes.pairedPushPin &&
+          announcedPin && announcedPin !== secureRoutes.pairedPushPin) return secureRoutes.refresh(announcedPin);
       const target = endpoints.primaryTargetForOrigin(activeHub.origin);
       const origin = target?.origin ?? endpoints.currentPrimaryUrls()[0];
       if (origin) applyPeerUpdate(() => switchRouteOrigin(origin, target?.spkiSHA256));
+      secureRoutes.refresh(announcedPin);
     });
   };
 
@@ -439,6 +460,7 @@ async function listenDevicePeer(
     const expectedHubId = peerScopeHubId(currentConfig);
     if ((expectedHubId && expectedHubId !== topology.hubId) ||
         (existing && existing.hubId === topology.hubId && topology.epoch < existing.epoch)) return;
+    secureRoutes.cancel();
     const selfInHubs = topology.hubs.find((entry) => entry.nodeId === currentConfig.deviceId);
     const wasStandby = Boolean(currentConfig.standby?.enabled);
     const primary = topology.hubs.find((entry) => entry.nodeId === topology.primaryNodeId);
@@ -455,7 +477,7 @@ async function listenDevicePeer(
     } else {
       activeTarget = { ...activeTarget, nodeId: topology.primaryNodeId };
       mediaSessions.bindHubScope(previousScope, hubScope());
-      refreshRegisteredRoute();
+      refreshRegisteredRoute(primary?.spkiSHA256);
     }
     if (wasStandby && (!selfInHubs || selfInHubs.role !== "standby")) {
       void revokeLocalStandby("removed_from_cluster_standbys");
@@ -1206,7 +1228,8 @@ async function listenDevicePeer(
       activeHub,
       clientToken: currentConfig.clientToken,
       httpAgent,
-      httpsAgent,
+      httpsAgent: httpsRoute.agent, pinnedHttpsRoute: httpsRoute,
+      activeSpkiSHA256: activeTarget.spkiSHA256 === currentConfig.hubSpkiSHA256 ? secureRoutes.pairedPushPin : undefined,
       activeUpstreams,
       hubScope: hubScope(),
       proxyConnectTimeoutMs,
@@ -1241,7 +1264,7 @@ async function listenDevicePeer(
       return;
     }
     browserSockets.forward(request, socket, head, target, currentConfig.clientToken,
-      target.protocol === "https:" && activeTarget.spkiSHA256 ? httpsAgent : undefined);
+      target.protocol === "https:" && activeTarget.spkiSHA256 ? httpsRoute.agent : undefined);
   });
 
   const protectedPaths = Array.from(new Set([
@@ -1293,7 +1316,7 @@ async function listenDevicePeer(
         createProfileOnRegistration = false;
       }
       mediaSessions.bindHubScope(previousScope, hubScope());
-      refreshRegisteredRoute();
+      refreshRegisteredRoute(metadata.hubSpkiSHA256);
     }),
     onRelayConfig: (directive) => {
       if (closed) return;
@@ -1361,7 +1384,7 @@ async function listenDevicePeer(
         consecutivePrimaryProbeFailures = 0;
         awakeOfflineSince = undefined;
         failoverOffer = undefined;
-      }
+      } else secureRoutes.cancel();
     },
     ...(options.heartbeatIdleMs !== undefined ? { heartbeatIdleMs: options.heartbeatIdleMs } : {}),
     ...(options.heartbeatTimeoutMs !== undefined ? { heartbeatTimeoutMs: options.heartbeatTimeoutMs } : {}),
@@ -1428,12 +1451,10 @@ async function listenDevicePeer(
   };
 
   const upgrades = startPeerUpgradeChecks(async (signal) => {
-    if (!agent.registered || closed || promoting) return;
-    const previous = activeTarget;
+    const previous = await secureRoutes.sync(signal);
+    if (!previous || signal.aborted || activeTarget !== previous) return;
     const next = await endpoints.probeBetterRoute(signal);
-    if (next && !signal.aborted && activeTarget === previous && canUpgrade()) {
-      applyPeerUpdate(() => switchRouteOrigin(next.origin, next.spkiSHA256));
-    } else if (!signal.aborted) refreshStandbyRegistration();
+    if (!signal.aborted && activeTarget === previous && (!next || !tryUpgrade(next))) refreshStandbyRegistration();
   }, options.upgradeCheckIntervalMs);
   const clusterMonitorTimer = setInterval(() => {
     if (closed || probeInFlight) return;
@@ -1450,6 +1471,7 @@ async function listenDevicePeer(
   function closePeer(): Promise<void> {
     closing ??= (async () => {
       closed = true;
+      secureRoutes.cancel();
       mediaSessions.invalidateAll();
       upgrades.close();
       clearInterval(clusterMonitorTimer);
@@ -1457,7 +1479,7 @@ async function listenDevicePeer(
       await listenerTransition.catch(() => {});
       for (const req of [...activeUpstreams]) req.destroy();
       httpAgent.destroy();
-      httpsAgent.destroy();
+      httpsRoute.agent.destroy();
       browserSockets.close();
       for (const socket of sockets) socket.destroy();
       server.closeAllConnections?.();

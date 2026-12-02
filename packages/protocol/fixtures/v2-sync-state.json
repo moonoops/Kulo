@@ -1,0 +1,25 @@
+{
+  "protocolVersion": 2,
+  "sourceDeviceId": "ios-example-01",
+  "enabled": false,
+  "allowedCategories": [
+    "activity",
+    "heart",
+    "vitals",
+    "sleep",
+    "workouts",
+    "body"
+  ],
+  "extAllowedCategories": [
+    "lifestyle"
+  ],
+  "sourceState": "never_configured",
+  "aiAccessSetBy": "unset",
+  "consentRevision": 0,
+  "activationNonce": "example-activation-nonce-01",
+  "activationNonceExpiresAt": 1796104920000,
+  "clearEpoch": 0,
+  "clearedAt": 0,
+  "retentionDays": 90,
+  "hotTimeseriesDays": 30
+}

@@ -3,10 +3,12 @@ import { z } from "zod";
 export const APNS_PUSH_CAPABILITY = "push-v1" as const;
 export const CLIENT_PRESENCE_CAPABILITY = "presence-v1" as const;
 export const APPLE_HEALTH_CAPABILITY = "apple-health-v1" as const;
+export const PUSH_RELAY_CAPABILITY = "push-relay-v1" as const;
 export const MOBILE_HUB_CAPABILITIES = [
   APNS_PUSH_CAPABILITY,
   CLIENT_PRESENCE_CAPABILITY,
   APPLE_HEALTH_CAPABILITY,
+  PUSH_RELAY_CAPABILITY,
 ] as const;
 export type MobileHubCapability = (typeof MOBILE_HUB_CAPABILITIES)[number];
 
@@ -125,6 +127,7 @@ export type ApnsCollapseIdVectors = z.infer<typeof ApnsCollapseIdVectorsSchema>;
 
 const nonempty = z.string().min(1);
 const routeId = z.string().regex(/^[^\x00-\x20\x7f/\\]+$/u);
+export { routeId as ApnsRouteIdSchema };
 const nonnegativeInteger = z.int().nonnegative();
 const hexToken = z.string().regex(/^(?:[a-f0-9]{2})+$/);
 const appleId = z.string().regex(/^[A-Z0-9]{10}$/);
@@ -140,7 +143,67 @@ export const ApnsPushDestinationSchema = z.discriminatedUnion("kind", [
 ]);
 export type ApnsPushDestination = z.infer<typeof ApnsPushDestinationSchema>;
 
-export const MobilePushRegisterRequestSchema = z.strictObject({
+/** RFC 4648 unpadded encoding, including zero unused bits in the last sextet. */
+export function isPushBase64Url(value: string, minBytes: number, maxBytes: number): boolean {
+  const byteLength = Math.floor(value.length * 3 / 4);
+  if (byteLength < minBytes || byteLength > maxBytes || /[^A-Za-z0-9_-]/.test(value)) return false;
+  switch (value.length % 4) {
+    case 0: return true;
+    case 2: return /[AQgw]$/.test(value);
+    case 3: return /[AEIMQUYcgkosw048]$/.test(value);
+    default: return false;
+  }
+}
+
+export const PushRelayOriginSchema = z.string().refine(value => {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.protocol === "https:" && url.origin === value && url.port !== "0";
+}, "Expected a canonical HTTPS origin");
+
+export const PushRelayTokenSchema = z.string().refine(value => {
+  if (value.length > 5 + 64 + 1 + Math.ceil(4096 * 4 / 3)) return false;
+  const match = /^kpr1\.[A-Za-z0-9_-]{1,64}\.([A-Za-z0-9_-]+)$/.exec(value);
+  return !!match && isPushBase64Url(match[1]!, 12 + 1 + 16, 4096);
+}, "Invalid sealed relay token");
+
+export const PushRelayGrantSchema = z.strictObject({
+  relayToken: PushRelayTokenSchema,
+  expiresAt: nonnegativeInteger, // Unix milliseconds, in the mobile registration timebase.
+  grantGeneration: z.int().positive(),
+});
+export type PushRelayGrant = z.infer<typeof PushRelayGrantSchema>;
+export const MobilePushRelayRegistrationSchema = PushRelayGrantSchema.extend({ origin: PushRelayOriginSchema });
+export type MobilePushRelayRegistration = z.infer<typeof MobilePushRelayRegistrationSchema>;
+export const PushE2eeKeyIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export const MobilePushE2eeRegistrationSchema = z.strictObject({
+  v: z.literal(1).optional(),
+  alg: z.literal("A256GCM").optional(),
+  kid: PushE2eeKeyIdSchema,
+  keyVersion: z.int().positive(),
+  pushKeyB64Url: z.string().refine(value => isPushBase64Url(value, 32, 32), "Expected a 32-byte push key"),
+});
+export type MobilePushE2eeRegistration = z.infer<typeof MobilePushE2eeRegistrationSchema>;
+
+export const MobilePushRelayPolicySchema = z.discriminatedUnion("enabled", [
+  z.strictObject({ enabled: z.literal(false), origin: PushRelayOriginSchema.optional() }),
+  z.strictObject({ enabled: z.literal(true), origin: PushRelayOriginSchema }),
+]);
+export type MobilePushRelayPolicy = z.infer<typeof MobilePushRelayPolicySchema>;
+export const MobilePushActiveRouteSchema = z.enum(["direct", "pushRelay", "none"]);
+export type MobilePushActiveRoute = z.infer<typeof MobilePushActiveRouteSchema>;
+export const MobilePushE2eeStatusSchema = z.enum(["ready", "missing", "locked"]);
+export type MobilePushE2eeStatus = z.infer<typeof MobilePushE2eeStatusSchema>;
+const negotiatedStatusFields = {
+  directReady: z.boolean().optional(),
+  activeRoute: MobilePushActiveRouteSchema.optional(),
+  e2eeStatus: MobilePushE2eeStatusSchema.optional(),
+  relayPolicy: MobilePushRelayPolicySchema.optional(),
+  e2ee: MobilePushE2eeRegistrationSchema.pick({ kid: true, keyVersion: true }).partial({ keyVersion: true }).optional(),
+};
+
+const mobilePushRegisterV1 = z.strictObject({
+  // A relay-only Hub still receives the device token for registration deduplication.
   apnsToken: hexToken.min(64).max(256),
   environment: ApnsEnvironmentSchema,
   bundleId: nonempty,
@@ -155,14 +218,27 @@ export const MobilePushRegisterRequestSchema = z.strictObject({
   osVersion: z.string().optional(),
   deviceModel: z.string().optional(),
 });
+const relayRegistrationFields = {
+  pushRelay: MobilePushRelayRegistrationSchema.optional(),
+  e2ee: MobilePushE2eeRegistrationSchema.optional(),
+  resetE2ee: z.boolean().optional(),
+};
+export const MobilePushRegisterRequestSchema = mobilePushRegisterV1.extend(relayRegistrationFields);
 export type MobilePushRegisterRequest = z.infer<typeof MobilePushRegisterRequestSchema>;
 
-// Normalize the Watch registration's token field to the existing iOS storage format.
+const watchRegistrationV1 = mobilePushRegisterV1.omit({ apnsToken: true }).extend({ token: mobilePushRegisterV1.shape.apnsToken });
+function normalizeWatchToken<T extends { token: string }>({ token, ...registration }: T) {
+  return { ...registration, apnsToken: token };
+}
+// The current v1 HTTP handler persists its parsed input verbatim. Only the Vault-backed
+// handler may select the negotiated wire schema that carries a device's push key.
 export const MobilePushRegisterWireRequestSchema = z.union([
-  MobilePushRegisterRequestSchema,
-  MobilePushRegisterRequestSchema.omit({ apnsToken: true }).extend({ token: MobilePushRegisterRequestSchema.shape.apnsToken })
-    .transform(({ token, ...registration }) => ({ ...registration, apnsToken: token })),
+  mobilePushRegisterV1, watchRegistrationV1.transform(normalizeWatchToken),
 ]);
+export const MobilePushRegisterV2WireRequestSchema = z.union([
+  MobilePushRegisterRequestSchema, watchRegistrationV1.extend(relayRegistrationFields).transform(normalizeWatchToken),
+]);
+export type MobilePushRegisterV2WireRequest = z.input<typeof MobilePushRegisterV2WireRequestSchema>;
 
 export const MobilePushRegisterResponseSchema = z.strictObject({
   registered: z.literal(true),
@@ -174,6 +250,7 @@ export const MobilePushRegisterResponseSchema = z.strictObject({
   liveActivitySupported: z.boolean(),
   tokenGeneration: nonnegativeInteger.optional(),
   updatedAt: nonnegativeInteger,
+  ...negotiatedStatusFields,
 });
 export type MobilePushRegisterResponse = z.infer<typeof MobilePushRegisterResponseSchema>;
 
@@ -196,6 +273,7 @@ export const MobilePushStatusViewSchema = z.strictObject({
   activeLiveActivityCount: nonnegativeInteger,
   contentPreview: ApnsContentPreviewModeSchema.optional(),
   ...deliveryStatusFields,
+  ...negotiatedStatusFields,
 });
 export type MobilePushStatusView = z.infer<typeof MobilePushStatusViewSchema>;
 
@@ -220,6 +298,11 @@ export const ApnsRegisteredDeviceSummarySchema = z.strictObject({
   activeLiveActivityCount: nonnegativeInteger,
   updatedAt: nonnegativeInteger,
   ...deliveryStatusFields,
+  platform: ApnsPlatformSchema.optional(),
+  route: z.enum(["direct", "pushRelay", "pending", "unavailable"]).optional(),
+  relayExpiresAt: nonnegativeInteger.optional(),
+  e2eeKeyId: PushE2eeKeyIdSchema.optional(),
+  e2eeStatus: MobilePushE2eeStatusSchema.optional(),
 });
 export type ApnsRegisteredDeviceSummary = z.infer<typeof ApnsRegisteredDeviceSummarySchema>;
 
@@ -245,6 +328,8 @@ export const ApnsPushConfigViewSchema = z.strictObject({
   lastConfigError: z.string().optional(),
   updatedAt: nonnegativeInteger.optional(),
   registeredDevices: z.array(ApnsRegisteredDeviceSummarySchema),
+  pushRelayEnabled: z.boolean().optional(),
+  relayPolicy: MobilePushRelayPolicySchema.optional(),
 });
 export type ApnsPushConfigView = z.infer<typeof ApnsPushConfigViewSchema>;
 
@@ -259,6 +344,12 @@ export const ApnsPushConfigUpdateRequestSchema = z.strictObject({
   privateKeyPem: nonempty.optional(),
 });
 export type ApnsPushConfigUpdateRequest = z.infer<typeof ApnsPushConfigUpdateRequestSchema>;
+// The v1 store spreads its parsed update into apns-config.json. The v2 writer
+// routes this switch to push-relay.json so that older standby readers still work.
+export const ApnsPushConfigV2UpdateRequestSchema = ApnsPushConfigUpdateRequestSchema.extend({
+  pushRelayEnabled: z.boolean().optional(),
+});
+export type ApnsPushConfigV2UpdateRequest = z.infer<typeof ApnsPushConfigV2UpdateRequestSchema>;
 
 export const ApnsTestPushRequestSchema = z.strictObject({
   deviceId: nonempty.optional(),
@@ -280,8 +371,11 @@ export type ApnsTestPushResultItem = z.infer<typeof ApnsTestPushResultItemSchema
 export const ApnsTestPushResponseSchema = z.strictObject({ results: z.array(ApnsTestPushResultItemSchema) });
 export type ApnsTestPushResponse = z.infer<typeof ApnsTestPushResponseSchema>;
 
-function fitsPayload(payload: object): boolean {
-  return utf8.encode(JSON.stringify(payload)).byteLength <= APNS_MAX_PAYLOAD_BYTES;
+export function apnsPayloadByteLength(payload: object | string): number {
+  return utf8.encode(typeof payload === "string" ? payload : JSON.stringify(payload)).byteLength;
+}
+export function fitsApnsPayloadBudget(payload: object | string): boolean {
+  return apnsPayloadByteLength(payload) <= APNS_MAX_PAYLOAD_BYTES;
 }
 const payloadSizeError = "APNs payload exceeds 4096 UTF-8 bytes";
 
@@ -309,7 +403,7 @@ export const ApnsAlertPayloadSchema = z.strictObject({
     destination: ApnsPushDestinationSchema,
     createdAt: nonnegativeInteger,
   }).refine(hubMatchesDestination, destinationHubError),
-}).refine(fitsPayload, payloadSizeError);
+}).refine(fitsApnsPayloadBudget, payloadSizeError);
 export type ApnsAlertPayload = z.infer<typeof ApnsAlertPayloadSchema>;
 
 export const ApnsSilentBackgroundPayloadSchema = z.strictObject({
@@ -323,7 +417,7 @@ export const ApnsSilentBackgroundPayloadSchema = z.strictObject({
     destination: ApnsPushDestinationSchema.optional(),
     createdAt: nonnegativeInteger,
   }).refine(hubMatchesDestination, destinationHubError),
-}).refine(fitsPayload, payloadSizeError);
+}).refine(fitsApnsPayloadBudget, payloadSizeError);
 export type ApnsSilentBackgroundPayload = z.infer<typeof ApnsSilentBackgroundPayloadSchema>;
 
 export const ApnsLiveActivityAttributesSchema = z.strictObject({
@@ -353,7 +447,7 @@ export const ApnsLiveActivityStartPayloadSchema = z.strictObject({
     "stale-date": nonnegativeInteger.optional(),
     alert: alertText.extend({ sound: z.string().optional() }).optional(),
   }),
-}).refine(fitsPayload, payloadSizeError);
+}).refine(fitsApnsPayloadBudget, payloadSizeError);
 export type ApnsLiveActivityStartPayload = z.infer<typeof ApnsLiveActivityStartPayloadSchema>;
 
 export const ApnsLiveActivityUpdatePayloadSchema = z.strictObject({
@@ -362,7 +456,7 @@ export const ApnsLiveActivityUpdatePayloadSchema = z.strictObject({
     event: z.literal("update"),
     "stale-date": nonnegativeInteger.optional(),
   }),
-}).refine(fitsPayload, payloadSizeError);
+}).refine(fitsApnsPayloadBudget, payloadSizeError);
 export type ApnsLiveActivityUpdatePayload = z.infer<typeof ApnsLiveActivityUpdatePayloadSchema>;
 
 export const ApnsLiveActivityEndPayloadSchema = z.strictObject({
@@ -371,5 +465,5 @@ export const ApnsLiveActivityEndPayloadSchema = z.strictObject({
     event: z.literal("end"),
     "dismissal-date": nonnegativeInteger.optional(),
   }),
-}).refine(fitsPayload, payloadSizeError);
+}).refine(fitsApnsPayloadBudget, payloadSizeError);
 export type ApnsLiveActivityEndPayload = z.infer<typeof ApnsLiveActivityEndPayloadSchema>;

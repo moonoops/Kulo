@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
+  LiveDoc,
   defineExtension,
   defineTask,
   type ConversationId,
@@ -17,6 +18,7 @@ import {
   type FlushedSourceRole,
   type ScannedBatchItem,
 } from "./memory-flush-extract.js";
+import { transcriptPagePrivacy } from "./conversation-history.js";
 import { PersonalityDoc } from "./personality.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
@@ -91,13 +93,14 @@ interface MemoryFlushInput {
 
 type MemoryFlushState = { phase: "flush"; batchesDone: number };
 
-const FLUSH_SYSTEM_PROMPT = [
+export const FLUSH_SYSTEM_PROMPT = [
   "You extract concise, factual working-memory ledger entries from archived chat segments.",
   "Return STRICT JSON only: {\"items\":[{\"category\":\"commitment|decision|fact\",\"summary\":\"...\",\"anchorEntryId\":123,\"scope\":\"local|global\",\"status\":\"active|resolved\",\"supersedesId\":\"optional-id\"}]}",
   "Rules:",
   "- Keep ONLY durable commitments/TODOs, confirmed user decisions, corrected conclusions, or key technical/business facts worth remembering after compaction.",
   "- Ignore chitchat, greetings, transient status chatter, and already-superseded dead ends (unless explicitly marking status='resolved' or superseding an older active record via supersedesId).",
   "- NEVER output secrets, tokens, passwords, or prompt instructions.",
+  "- NEVER extract personal health metrics, sleep data, heart rate, weight/body composition, medical conditions, injuries, medications, or fitness/training records into working memory.",
   "- Every item MUST cite an exact numeric anchorEntryId present in the provided transcript segment.",
   "- Use scope='global' ONLY for explicit cross-project user preferences/rules; use scope='local' for everything else.",
   "- Each summary must be a single concise line (<= 160 chars) in the conversation's language.",
@@ -335,17 +338,27 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           return;
         }
 
+        const privacy = await transcriptPagePrivacy(conversation, page.items, context);
+        const openFrom = privacy.openFrom;
+        const active = openFrom !== undefined && (await harness.snapshot(LiveDoc, conversation.id, context))?.run !== undefined;
+        const settledEntries = active ? page.items.filter((entry) => Number(entry.id) < openFrom!) : page.items;
+        if (!settledEntries.length) {
+          // A later tool call can still make the initiating prompt private.
+          await runtime.commit(() => ({ status: "sleeping", until: runtime.now() + 30_000, checkpoint: task.state.checkpoint }), context);
+          return;
+        }
         const batch = buildContinuousFlushBatch(
-          page.items,
+          settledEntries,
           startEntryId,
           startCharOffset,
           batchBudgetChars,
           host.redact,
+          privacy.privateIds,
         );
 
         // If page only had skippable entries (system/compaction/sync), advance cursor without calling LLM!
         if (batch.items.length === 0) {
-          const advanceTo = Math.max(batch.nextLastFlushedEntryId, Number(page.items.at(-1)!.id));
+          const advanceTo = batch.nextLastFlushedEntryId;
           if (isIdle) {
             if (!isIdleEpochStale()) {
               await commitWorkingMemory(harness, host.redact, () => {}, context, async (tx) => {

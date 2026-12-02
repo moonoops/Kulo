@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!package.json
+!LICENSE
+!tsconfig.json
+!tsconfig.node.json
+!src
+!src/**

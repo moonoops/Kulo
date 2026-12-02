@@ -8,13 +8,15 @@ export const CLUSTER_SYNC_EXTRA_SQLITE_DBS = ["assistant.sqlite", "memory.sqlite
 export const CLUSTER_SYNC_SQLITE_DBS = ["kulo.sqlite", ...CLUSTER_SYNC_EXTRA_SQLITE_DBS] as const;
 export type ClusterSyncSqliteDbName = (typeof CLUSTER_SYNC_SQLITE_DBS)[number];
 export const CLUSTER_APNS_FILES = ["apns-config.json", "apns-devices.json"] as const;
+export const CLUSTER_PUSH_V2_FILES = ["push-relay.json", "push-channels.json", "push-privacy-state.json"] as const;
+export const CLUSTER_PUSH_FILES = [...CLUSTER_APNS_FILES, ...CLUSTER_PUSH_V2_FILES] as const;
 export const CLUSTER_SYNC_SQLITE_SET: ReadonlySet<string> = new Set(CLUSTER_SYNC_SQLITE_DBS);
 export const CLUSTER_SYNC_SQLITE_WAL_SHM: readonly string[] = CLUSTER_SYNC_SQLITE_DBS.flatMap((n) => [`${n}-wal`, `${n}-shm`]);
 export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS,
   ...CLUSTER_SYNC_SQLITE_WAL_SHM,
-  // Promotion overlays the replica, so a removed APNs configuration must be cleared first.
-  ...CLUSTER_APNS_FILES,
+  // Promotion overlays the replica, so push state removed on the primary must be cleared first.
+  ...CLUSTER_PUSH_FILES,
   "kulo.sqlite.redaction-pending",
   "memory.sqlite.redaction-pending",
   "conversation-history.sqlite",
@@ -30,6 +32,7 @@ export function clearStalePromotionFiles(stateDir: string): void {
   if (cache) {
     if (!cache.isDirectory()) throw new Error("Unsafe Hub cache directory during promotion.");
     fs.rmSync(path.join(cacheDir, "apns-runtime-state.json"), { force: true });
+    fs.rmSync(path.join(cacheDir, "push-runtime-state.json"), { force: true });
   }
   for (const stale of CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS) {
     fs.rmSync(path.join(stateDir, stale), { recursive: true, force: true });
@@ -45,10 +48,32 @@ export const CLUSTER_CONFLICT_CORE_FILES: readonly string[] = [
 ];
 export const CLUSTER_BUILTIN_MEMORY_CAPABILITY = "builtin-memory-v1";
 export const CLUSTER_APNS_HEALTH_CAPABILITY = "apns-health-v1";
+export const CLUSTER_HEALTH_PROFILE_V2_CAPABILITY = "health-profile-v2";
+export const CLUSTER_PUSH_V2_CAPABILITY = "push-v2";
 export const BUILTIN_MEMORY_FAILOVER_PAUSE_FILE = "memory.sqlite.failover-paused";
 export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([
-  CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY,
+  CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,
+  CLUSTER_PUSH_V2_CAPABILITY,
 ]);
+
+export function readApnsDevicesVersion(filePath: string): number | undefined {
+  const before = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!before?.isFile()) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) return undefined;
+    const version: unknown = JSON.parse(fs.readFileSync(fd, "utf8"))?.version;
+    return typeof version === "number" && Number.isInteger(version) ? version : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (error instanceof SyntaxError || code === "ENOENT" || code === "ELOOP") return undefined;
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
 
 export function parseReplicaBuiltinMemoryMeta(raw: unknown): { clearTargetEpoch: number; appliedClearEpoch: number; lastAppliedSeq: number } | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -65,6 +90,12 @@ export function verifyStagedManifestBuiltinMemory(
     if (!SUPPORTED_STANDBY_SYNC_CAPABILITIES.has(cap)) {
       throw new Error(`当前备用主机不支持同步能力：${cap}`);
     }
+  }
+  // A manifest can omit a requirement even when the staged registrations use its format.
+  if (!SUPPORTED_STANDBY_SYNC_CAPABILITIES.has(CLUSTER_PUSH_V2_CAPABILITY) &&
+      (CLUSTER_PUSH_V2_FILES.some(name => fs.lstatSync(path.join(stageDir, name), { throwIfNoEntry: false })) ||
+       readApnsDevicesVersion(path.join(stageDir, "apns-devices.json")) === 2)) {
+    throw new Error(`当前备用主机不支持同步能力：${CLUSTER_PUSH_V2_CAPABILITY}`);
   }
   const check = verifyReplicaBuiltinMemoryMeta(stageDir, manifest.builtinMemoryMeta);
   if (!check.ok) {
@@ -104,7 +135,7 @@ export function verifyReplicaBuiltinMemoryMeta(
 export const TIER3_FIXED_FILES = [
   "devices.json",
   "connections.json",
-  ...CLUSTER_APNS_FILES,
+  ...CLUSTER_PUSH_FILES,
   "state-version.json",
   "models-cache.json",
   "model-metadata-cache.json",

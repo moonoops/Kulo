@@ -112,6 +112,7 @@ export interface MainSessionNotificationEvent {
   urgency?: "normal" | "high" | "critical";
   soundOverride?: boolean;
   breakthroughForeground?: boolean;
+  privateContext?: boolean;
   dedupeKey?: string;
   createdAt: number;
 }

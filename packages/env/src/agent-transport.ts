@@ -17,6 +17,8 @@ import { EXTERNAL_AGENT_NODE_CAPABILITIES } from "./external-agents.js";
 import { workerIsolationCapabilities } from "./isolation.js";
 import { createPinnedWebSocket, pinnedFetch } from "./pinned-tls.js";
 
+export const PUSH_V2_SYNC_CAPABILITY = "push-v2" as const;
+
 export interface AgentTransportTarget {
   wsUrl: string;
   spkiSHA256?: string;
@@ -155,13 +157,13 @@ export function buildPiEnvRegistration(options: AgentRegistrationOptions, state:
   browserAvailable: boolean;
   computerCapabilities: readonly string[];
 }): Extract<EnvToHubControlMessage, { type: "env.register" }> {
-  const detectedCapabilities = ["flow-browser", "agent-browser", "agent-browser-v2", "agent-desktop"];
+  const detectedCapabilities = ["flow-browser", "agent-browser", "agent-browser-v2", "agent-desktop", PUSH_V2_SYNC_CAPABILITY];
   const capabilities = [...new Set([
     "fs", "bash",
     ...(process.platform === "darwin" ? ["macos-gui", CONNECTORS_CAPABILITY] : []),
     STREAM_RESUME_CAPABILITY, CLUSTER_FAILOVER_CAPABILITY, TRUSTED_HOST_EXECUTION_CAPABILITY,
     PUBLIC_RELAY_CAPABILITY,
-    ...(options.warmStandbyCapable ? [WARM_STANDBY_CAPABILITY, BUILTIN_MEMORY_SYNC_CAPABILITY] : []),
+    ...(options.warmStandbyCapable ? [WARM_STANDBY_CAPABILITY, BUILTIN_MEMORY_SYNC_CAPABILITY, PUSH_V2_SYNC_CAPABILITY] : []),
     ...EXTERNAL_AGENT_NODE_CAPABILITIES,
     "host-actions",
     ...workerIsolationCapabilities(),

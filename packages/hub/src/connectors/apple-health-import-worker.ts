@@ -7,8 +7,9 @@ import { pipeline } from "node:stream/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import { crc32, createInflateRaw } from "node:zlib";
 import type {
-  AppleHealthBodySampleInput, AppleHealthDailyMetricInput, AppleHealthDailyMetricKey,
-  AppleHealthSleepSegmentInput, AppleHealthSleepStage, AppleHealthWorkoutInput,
+  AppleHealthActivitySummaryInput, AppleHealthBiologicalSex, AppleHealthBodyMetricV2, AppleHealthBodySampleInputV2,
+  AppleHealthCharacteristicsInput, AppleHealthDailyMetricInputV2, AppleHealthDailyMetricKeyV2,
+  AppleHealthSleepSegmentInput, AppleHealthSleepStage, AppleHealthTimeseriesSample, AppleHealthWorkoutInputV2,
 } from "@kulo/protocol";
 import type { AppleHealthImportLimits, HealthImportWorkerInput, HealthImportWorkerMessage } from "./apple-health-import.js";
 
@@ -302,12 +303,35 @@ class HealthXmlParser {
   }
 }
 
-const dailyTypes: Readonly<Record<string, AppleHealthDailyMetricKey>> = {
+const dailyTypes: Readonly<Record<string, AppleHealthDailyMetricKeyV2>> = {
   StepCount: "steps", ActiveEnergyBurned: "active_energy_kcal", BasalEnergyBurned: "basal_energy_kcal",
   DistanceWalkingRunning: "distance_walking_running_m", FlightsClimbed: "flights_climbed",
   AppleExerciseTime: "exercise_minutes", AppleStandTime: "stand_minutes", HeartRate: "heart_rate_bpm",
   RestingHeartRate: "resting_heart_rate_bpm", HeartRateVariabilitySDNN: "hrv_sdnn_ms",
   VO2Max: "vo2_max", OxygenSaturation: "spo2_pct", RespiratoryRate: "respiratory_rate_rpm",
+  WalkingHeartRateAverage: "walking_heart_rate_avg_bpm", HeartRateRecoveryOneMinute: "hr_recovery_1m_bpm",
+  AppleSleepingWristTemperature: "sleeping_wrist_temp_c", AppleSleepingBreathingDisturbances: "sleep_breathing_disturbances",
+  BloodPressureSystolic: "bp_systolic_mmhg", BloodPressureDiastolic: "bp_diastolic_mmhg", BloodGlucose: "blood_glucose_mg_dl",
+  TimeInDaylight: "daylight_minutes", EnvironmentalAudioExposure: "env_audio_db", HeadphoneAudioExposure: "headphone_audio_db",
+  DietaryWater: "dietary_water_ml",
+};
+const bodyTypes: Readonly<Record<string, AppleHealthBodyMetricV2>> = {
+  BodyMass: "body_mass_kg", BodyFatPercentage: "body_fat_pct", Height: "height_cm", BodyMassIndex: "bmi",
+  LeanBodyMass: "lean_body_mass_kg",
+};
+const eventTypes = {
+  HKCategoryTypeIdentifierHighHeartRateEvent: "high_hr_event", HKCategoryTypeIdentifierLowHeartRateEvent: "low_hr_event",
+  HKCategoryTypeIdentifierIrregularHeartRhythmEvent: "irregular_rhythm_event",
+} as const;
+const dynamicStats = {
+  RunningPower: ["avgPowerW", "W"], CyclingPower: ["avgPowerW", "W"],
+  RunningSpeed: ["avgPaceSecPerKm", "pace"], CyclingSpeed: ["avgPaceSecPerKm", "pace"],
+  CyclingCadence: ["avgCadenceSpm", "spm"], RunningStrideLength: ["avgStrideLengthM", "m"],
+  RunningGroundContactTime: ["avgGctMs", "ms"], RunningVerticalOscillation: ["avgVerticalOscCm", "cm"],
+} as const;
+const biologicalSexes: Readonly<Record<string, AppleHealthBiologicalSex>> = {
+  HKBiologicalSexFemale: "female", HKBiologicalSexMale: "male", HKBiologicalSexOther: "other", HKBiologicalSexNotSet: "not_set",
+  "0": "not_set", "1": "female", "2": "male", "3": "other",
 };
 const sleepStages: Readonly<Record<string, AppleHealthSleepStage>> = {
   InBed: "in_bed", Awake: "awake", Asleep: "asleep_unspecified", AsleepUnspecified: "asleep_unspecified",
@@ -316,21 +340,37 @@ const sleepStages: Readonly<Record<string, AppleHealthSleepStage>> = {
 
 const factors: Record<string, Record<string, number>> = {
   count: { count: 1 }, kcal: { kcal: 1, Cal: 1, cal: 0.001, kJ: 1 / 4.184, J: 1 / 4184 },
-  m: { m: 1, km: 1000, mi: 1609.344, yd: 0.9144, ft: 0.3048 }, min: { min: 1, s: 1 / 60, hr: 60, h: 60 },
+  m: { m: 1, km: 1000, cm: 0.01, mm: 0.001, mi: 1609.344, yd: 0.9144, ft: 0.3048, in: 0.0254 },
+  cm: { cm: 1, m: 100, mm: 0.1, ft: 30.48, in: 2.54 }, min: { min: 1, s: 1 / 60, hr: 60, h: 60 },
   bpm: { "count/min": 1, bpm: 1 }, rpm: { "count/min": 1, rpm: 1 },
   ms: { ms: 1, s: 1000 }, ml_kg_min: { "mL/min·kg": 1, "mL/kg/min": 1, "ml/kg/min": 1, "mL/(kg*min)": 1 },
   kg: { kg: 1, g: 0.001, lb: 0.45359237, lbs: 0.45359237, st: 6.35029318 },
   s: { s: 1, sec: 1, min: 60, h: 3600, hr: 3600 },
+  hr: { hr: 1, h: 1, min: 1 / 60 }, mmHg: { mmHg: 1 }, dBASPL: { dBASPL: 1, dB: 1, dBA: 1 },
+  mg_dl: { "mg/dL": 1, "mg/dl": 1, "mmol/L": 18.015588, "mmol/l": 18.015588, "mmol<180.1558800000541>/L": 18.015588 },
+  ml: { mL: 1, ml: 1, L: 1000, l: 1000, fl_oz_us: 29.5735295625, fl_oz_imp: 28.4130625, cup_us: 236.5882365, pt_us: 473.176473 },
+  W: { W: 1, "J/s": 1, kW: 1000 }, spm: { spm: 1, "count/min": 1 },
+  pace: { "m/s": 1, "km/hr": 1 / 3.6, "km/h": 1 / 3.6, "mi/hr": 0.44704, mph: 0.44704 },
+  score: { score: 1 },
 };
 function quantity(raw: string | undefined, unit: string | undefined, target: string): number | undefined {
   if (!raw?.trim() || !unit) return;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) return;
+  if (!Number.isFinite(n) || (n < 0 && target !== "score")) return;
+  if (target === "degC") {
+    if (["degF", "°F", "F"].includes(unit)) return (n - 32) * 5 / 9;
+    if (["degC", "°C", "C"].includes(unit)) return n;
+    return;
+  }
   if (target === "pct") return unit === "%" || unit === "count" ? (n <= 1 ? n * 100 : n) : undefined;
   const factor = factors[target]?.[unit];
   if (typeof factor !== "number") return;
-  const value = n * factor;
+  const value = target === "pace" ? 1000 / (n * factor) : n * factor;
   return Number.isFinite(value) ? value : undefined;
+}
+function measurement(text: string | undefined, target: string, defaultUnit?: string) {
+  const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(.*)$/i.exec(text?.trim() ?? "");
+  return match ? quantity(match[1], match[2] || defaultUnit, target) : undefined;
 }
 function eventTime(text: string | undefined) {
   if (!text) return;
@@ -361,9 +401,43 @@ function exportId(parts: unknown[]) {
   return "export:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-type InputRecord = { name: string; attrs: Attributes; metadataZone?: string; indoor?: boolean; stats: Partial<AppleHealthWorkoutInput> };
+function characteristics(attrs: Attributes): AppleHealthCharacteristicsInput | undefined {
+  const year = Number(/^(\d{4})(?:-\d\d-\d\d(?:$|[T ])|$)/.exec(attrs.HKCharacteristicTypeIdentifierDateOfBirth ?? "")?.[1]);
+  const sex = attrs.HKCharacteristicTypeIdentifierBiologicalSex ?? "";
+  const result: AppleHealthCharacteristicsInput = {};
+  if (year >= 1900 && year <= 2100) result.birthYear = year;
+  if (Object.hasOwn(biologicalSexes, sex)) result.biologicalSex = biologicalSexes[sex];
+  return Object.keys(result).length ? result : undefined;
+}
+
+function activitySummary(attrs: Attributes, clearedAt: number): AppleHealthActivitySummaryInput | undefined {
+  const localDate = attrs.dateComponents;
+  if (!localDate || !/^\d{4}-\d\d-\d\d$/.test(localDate)) return;
+  const dayStart = Date.parse(localDate + "T00:00:00Z");
+  if (!Number.isFinite(dayStart) || dayStart < clearedAt || new Date(dayStart).toISOString().slice(0, 10) !== localDate) return;
+  const ring = (field: string, unit: string, sharedUnit?: string) =>
+    quantity(attrs[field], attrs[field + "Unit"] ?? sharedUnit ?? unit, unit);
+  const activeEnergyKcal = ring("activeEnergyBurned", "kcal");
+  const activeEnergyGoal = ring("activeEnergyBurnedGoal", "kcal", attrs.activeEnergyBurnedUnit);
+  const moveTimeMin = ring("appleMoveTime", "min");
+  const moveTimeGoal = ring("appleMoveTimeGoal", "min", attrs.appleMoveTimeUnit);
+  const mode = (attrs.activityMoveMode ?? attrs.moveMode)?.replace(/^HKActivityMoveMode/i, "").replaceAll("_", "").toLowerCase();
+  const moveTimeOnly = activeEnergyKcal === undefined && activeEnergyGoal === undefined && (moveTimeMin !== undefined || moveTimeGoal !== undefined);
+  return {
+    localDate, moveMode: mode === "applemovetime" || mode === "2" || (!mode && moveTimeOnly) ? "apple_move_time" : "active_energy",
+    activeEnergyKcal, activeEnergyGoal, moveTimeMin, moveTimeGoal,
+    exerciseMin: ring("appleExerciseTime", "min"), exerciseGoal: ring("appleExerciseTimeGoal", "min", attrs.appleExerciseTimeUnit),
+    standHours: ring("appleStandHours", "hr"), standGoal: ring("appleStandHoursGoal", "hr", attrs.appleStandHoursUnit),
+    isPaused: /^(?:true|1|yes)$/i.test(attrs.isPaused ?? ""), computedAt: Date.now(),
+  };
+}
+
+type InputRecord = {
+  name: string; depth: number; attrs: Attributes; metadataZone?: string; indoor?: boolean; thresholdBpm?: number;
+  stats: Partial<AppleHealthWorkoutInputV2>;
+};
 interface Bucket {
-  metric: AppleHealthDailyMetricKey; day: string; zone: string; earliest: number; latestMs: number;
+  metric: AppleHealthDailyMetricKeyV2; day: string; zone: string; earliest: number; latestMs: number;
   sum: number; n: number; min: number; max: number; latest: number; split: number;
 }
 
@@ -374,6 +448,9 @@ class ExportRows {
   readonly #lookup: StatementSync;
   readonly #replace: StatementSync;
   readonly #add: StatementSync;
+  readonly #mindful: StatementSync;
+  readonly #pressure: StatementSync;
+  #pressureCorrelation = false;
   #entry?: InputRecord;
   #count = 0;
   #contributions = 0;
@@ -392,9 +469,15 @@ class ExportRows {
         sum REAL, n REAL, min REAL, max REAL, latest REAL, latestMs INTEGER, earliest INTEGER, split INTEGER,
         PRIMARY KEY(metric,minute)) WITHOUT ROWID;
       CREATE INDEX buckets_daily ON buckets(metric,day,minute);
+      CREATE TABLE mindful_intervals(day TEXT, start_ms INTEGER, end_ms INTEGER, zone TEXT,
+        PRIMARY KEY(day,start_ms,end_ms,zone)) WITHOUT ROWID;
+      CREATE TABLE pressure_records(metric TEXT, start_ms INTEGER, end_ms INTEGER, value REAL, source TEXT, zone TEXT,
+        PRIMARY KEY(metric,start_ms,end_ms,value,source,zone)) WITHOUT ROWID;
       BEGIN;
     `);
     this.#insert = db.prepare("INSERT INTO import_rows VALUES (?,?)");
+    this.#mindful = db.prepare("INSERT OR IGNORE INTO mindful_intervals(day,start_ms,end_ms,zone) VALUES (?,?,?,?)");
+    this.#pressure = db.prepare("INSERT OR IGNORE INTO pressure_records(metric,start_ms,end_ms,value,source,zone) VALUES (?,?,?,?,?,?)");
     this.#lookup = db.prepare("SELECT priority,source FROM buckets WHERE metric=? AND minute=?");
     this.#replace = db.prepare("INSERT OR REPLACE INTO buckets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     this.#add = db.prepare(`UPDATE buckets SET sum=sum+?, n=n+?, min=MIN(min,?), max=MAX(max,?),
@@ -403,12 +486,35 @@ class ExportRows {
   }
 
   enter(name: string, attrs: Attributes, depth: number) {
-    if (depth === 2 && (name === "Record" || name === "Workout")) this.#entry = { name, attrs, stats: {} };
-    if (!this.#entry || depth !== 3) return;
-    if (name === "MetadataEntry" && attrs.key === "HKTimeZone" && attrs.value) this.#entry.metadataZone = attrs.value;
-    if (name === "MetadataEntry" && attrs.key === "HKIndoorWorkout") this.#entry.indoor = attrs.value === "1" || attrs.value === "true";
+    if (depth === 2) {
+      this.#pressureCorrelation = name === "Correlation" && attrs.type === "HKCorrelationTypeIdentifierBloodPressure";
+      if (name === "Record" || name === "Workout" || name === "StateOfMind" || name === "Me" || name === "ActivitySummary") {
+        this.#entry = { name, depth, attrs, stats: {} };
+      }
+      return;
+    }
+    if (this.#pressureCorrelation && depth === 3 && name === "Record" && /^HKQuantityTypeIdentifierBloodPressure(Systolic|Diastolic)$/.test(attrs.type ?? "")) {
+      this.#entry = { name, depth, attrs, stats: {} };
+      return;
+    }
+    if (!this.#entry || depth !== this.#entry.depth + 1) return;
+    if (name === "MetadataEntry") {
+      if (attrs.key === "HKTimeZone" && attrs.value) this.#entry.metadataZone = attrs.value;
+      if (attrs.key === "HKIndoorWorkout") this.#entry.indoor = attrs.value === "1" || attrs.value === "true";
+      if (attrs.key === "HKElevationAscended") this.#entry.stats.elevationGainM = measurement(attrs.value, "m");
+      if (attrs.key === "HKMetadataKeyHeartRateEventThreshold" || attrs.key === "HKHeartRateEventThreshold") {
+        this.#entry.thresholdBpm = measurement(attrs.value, "bpm", "bpm");
+      }
+      return;
+    }
     if (name !== "WorkoutStatistics" || this.#entry.name !== "Workout") return;
     const stats = this.#entry.stats;
+    const type = attrs.type?.replace(/^HKQuantityTypeIdentifier/, "") ?? "";
+    if (Object.hasOwn(dynamicStats, type)) {
+      const [field, unit] = dynamicStats[type as keyof typeof dynamicStats];
+      const value = quantity(attrs.average, attrs.unit, unit);
+      if (value !== undefined) stats[field] = value;
+    }
     if (attrs.type === "HKQuantityTypeIdentifierActiveEnergyBurned") stats.activeEnergyKcal = quantity(attrs.sum, attrs.unit, "kcal");
     if (/^HKQuantityTypeIdentifierDistance/.test(attrs.type ?? "")) {
       const distance = quantity(attrs.sum, attrs.unit, "m");
@@ -421,28 +527,36 @@ class ExportRows {
   }
 
   leave(name: string, depth: number) {
+    if (depth === 2 && name === "Correlation") this.#pressureCorrelation = false;
     const entry = this.#entry;
-    if (depth !== 2 || !entry || entry.name !== name) return;
+    if (!entry || entry.depth !== depth || entry.name !== name) return;
     this.#entry = undefined;
     if (++this.#count % 2000 === 0) post({ type: "progress", count: this.#count });
     const a = entry.attrs;
+    if (name === "Me" || name === "ActivitySummary") {
+      const row = name === "Me" ? characteristics(a) : activitySummary(a, this.#data.clearedAt);
+      if (row) this.#insert.run(name === "Me" ? "characteristics" : "activity_summary", JSON.stringify(row));
+      return;
+    }
     const start = eventTime(a.startDate);
     const end = eventTime(a.endDate ?? a.startDate);
     if (!start || !end || end.ms < start.ms || start.ms < this.#data.clearedAt) return;
     const clock = metadataClock(entry.metadataZone);
     const isSleep = a.type === "HKCategoryTypeIdentifierSleepAnalysis";
     const timezone = clock ? entry.metadataZone! : isSleep ? end.zone : start.zone;
+    const dayAt = (ms: number) => clock?.format(ms) ?? new Date(ms + start.offset * 60_000).toISOString().slice(0, 10);
     const sourceName = a.sourceName || undefined;
     if (entry.name === "Workout") {
       const activityType = a.workoutActivityType?.replace(/^HKWorkoutActivityType/, "").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
       if (!activityType) return;
-      const row: AppleHealthWorkoutInput = {
+      const row: AppleHealthWorkoutInputV2 = {
+        ...entry.stats,
         hkUuid: exportId(["workouts", activityType, start.ms, end.ms, sourceName]),
         activityType, startMs: start.ms, endMs: end.ms, timezone, sourceName,
         durationSec: quantity(a.duration, a.durationUnit, "s") ?? (end.ms - start.ms) / 1000,
         activeEnergyKcal: entry.stats.activeEnergyKcal ?? quantity(a.totalEnergyBurned, a.totalEnergyBurnedUnit, "kcal"),
         distanceM: entry.stats.distanceM ?? quantity(a.totalDistance, a.totalDistanceUnit, "m"),
-        avgHrBpm: entry.stats.avgHrBpm, maxHrBpm: entry.stats.maxHrBpm, isIndoor: entry.indoor,
+        isIndoor: entry.indoor,
       };
       this.#insert.run("workouts", JSON.stringify(row));
       return;
@@ -458,26 +572,44 @@ class ExportRows {
       this.#insert.run("sleep", JSON.stringify(row));
       return;
     }
-    const key = a.type?.replace(/^HKQuantityTypeIdentifier/, "");
-    if (key === "BodyMass" || key === "BodyFatPercentage") {
-      const unit = key === "BodyMass" ? "kg" : "pct";
-      const metric = key === "BodyMass" ? "body_mass_kg" : "body_fat_pct";
+    if (a.type === "HKCategoryTypeIdentifierMindfulSession") {
+      this.#mindfulInterval(start.ms, end.ms, timezone, dayAt);
+      return;
+    }
+    if (a.type && Object.hasOwn(eventTypes, a.type)) {
+      const metric = eventTypes[a.type as keyof typeof eventTypes];
+      const row: AppleHealthTimeseriesSample = {
+        metric, localDate: dayAt(start.ms), bucketStartMs: start.ms, resolutionSec: 0, sampleCount: 1, unit: "event",
+        hkUuid: exportId(["timeseries", metric, start.ms, end.ms, sourceName]), timezone, computedAt: Date.now(),
+        meta: entry.thresholdBpm === undefined ? undefined : { thresholdBpm: entry.thresholdBpm },
+      };
+      this.#insert.run("timeseries", JSON.stringify(row));
+      return;
+    }
+    const key = a.type?.replace(/^HKQuantityTypeIdentifier/, "") ?? "";
+    if (Object.hasOwn(bodyTypes, key)) {
+      const metric = bodyTypes[key]!;
+      const { unit, min, max } = this.#data.bodyMetrics[metric];
       const value = quantity(a.value, a.unit, unit);
-      if (value === undefined) return;
-      const row: AppleHealthBodySampleInput = {
+      if (value === undefined || value < min || value > max) return;
+      const row: AppleHealthBodySampleInputV2 = {
         hkUuid: exportId(["body", metric, start.ms, value, sourceName]), measuredAtMs: start.ms, metric, value, unit, timezone, sourceName,
       };
       this.#insert.run("body", JSON.stringify(row));
       return;
     }
-    if (!key || !Object.hasOwn(dailyTypes, key)) return;
-    const metric = dailyTypes[key]!;
+    const isMood = entry.name === "StateOfMind" || a.type === "HKStateOfMind";
+    if (!isMood && !Object.hasOwn(dailyTypes, key)) return;
+    const metric = isMood ? "state_of_mind_valence" : dailyTypes[key]!;
     const definition = this.#data.metrics[metric];
-    const value = quantity(a.value, a.unit, definition.unit);
-    if (value === undefined) return;
+    const value = isMood ? quantity(a.valence, "score", "score") : quantity(a.value, a.unit, definition.unit);
+    if (value === undefined || ("min" in definition && (value < definition.min || value > definition.max))) return;
     const device = [a.sourceName, a.device, a.sourceBundleId].filter(Boolean).join(" ");
     const priority = /watch/i.test(device) ? 3 : /iphone/i.test(device) ? 2 : 1;
     const source = a.sourceBundleId || a.sourceName || "";
+    // Blood pressure components may appear both at the top level and inside their correlation.
+    if ((metric === "bp_systolic_mmhg" || metric === "bp_diastolic_mmhg") &&
+        !this.#pressure.run(metric, start.ms, end.ms, value, source, timezone).changes) return;
     // Splitting an interval lets a Watch replace only the overlapping part of another device’s record.
     const until = Math.max(start.ms + 1, end.ms);
     const split = Number(Math.floor(start.ms / 60_000) !== Math.floor((until - 1) / 60_000));
@@ -489,8 +621,7 @@ class ExportRows {
       const part = value * weight;
       const owner = this.#lookup.get(metric, minute);
       if (!owner || priority > Number(owner.priority) || (priority === owner.priority && source < String(owner.source))) {
-        const day = clock?.format(at) ?? new Date(at + start.offset * 60_000).toISOString().slice(0, 10);
-        this.#replace.run(metric, minute, day, timezone, priority, source, part, weight, value, value, value, at, start.ms, split);
+        this.#replace.run(metric, minute, dayAt(at), timezone, priority, source, part, weight, value, value, value, at, start.ms, split);
       } else if (owner.priority === priority && owner.source === source) {
         this.#add.run(part, weight, value, value, at, value, at, start.ms, split, metric, minute);
       }
@@ -498,15 +629,55 @@ class ExportRows {
     }
   }
 
+  #mindfulInterval(start: number, end: number, zone: string, dayAt: (ms: number) => string) {
+    for (let at = start; at < end;) {
+      if (++this.#contributions > this.#data.limits.maxTokens * 4) invalid("Export interval budget exceeded.");
+      const day = dayAt(at);
+      let boundary = Math.min(end, at + 48 * 3_600_000);
+      // A local day can span a DST transition. Find the first instant assigned to the next date.
+      if (dayAt(boundary - 1) !== day) {
+        let lo = at + 1;
+        while (lo < boundary) {
+          const mid = lo + Math.floor((boundary - lo) / 2);
+          if (dayAt(mid) === day) lo = mid + 1;
+          else boundary = mid;
+        }
+      }
+      this.#mindful.run(day, at, boundary, zone);
+      at = boundary;
+    }
+  }
+
+  #finishMindful() {
+    let day: { date: string; zone: string; earliest: number; end: number; duration: number } | undefined;
+    const flush = () => {
+      if (!day) return;
+      const { category, unit } = this.#data.metrics.mindful_minutes;
+      this.#insert.run("daily", JSON.stringify({ localDate: day.date, metric: "mindful_minutes", category, unit, timezone: day.zone,
+        computedAt: Date.now(), earliestSampleMs: day.earliest, sum: day.duration / 60_000 }));
+    };
+    for (const row of this.#db.prepare("SELECT * FROM mindful_intervals ORDER BY day,start_ms,end_ms,zone").iterate()) {
+      const start = Number(row.start_ms), end = Number(row.end_ms);
+      if (!day || row.day !== day.date) {
+        flush();
+        day = { date: String(row.day), zone: String(row.zone), earliest: start, end: start, duration: 0 };
+      }
+      day.duration += Math.max(0, end - Math.max(start, day.end));
+      day.end = Math.max(day.end, end);
+    }
+    flush();
+  }
+
   finish() {
+    this.#finishMindful();
     let daily: Bucket | undefined;
     const flush = () => {
       if (!daily) return;
       const { metric, day, zone, sum, n, min, max, latest, earliest } = daily;
-      const { unit, category } = this.#data.metrics[metric];
-      const row: AppleHealthDailyMetricInput & { earliestSampleMs: number } = {
+      const { unit, category, isCumulative } = this.#data.metrics[metric];
+      const row: AppleHealthDailyMetricInputV2 & { earliestSampleMs: number } = {
         localDate: day, metric, category, unit, timezone: zone, computedAt: Date.now(), earliestSampleMs: earliest,
-        ...(category === "activity" ? { sum } : { avg: sum / n, min, max, latest, sampleCount: daily.split ? undefined : n }),
+        ...(isCumulative ? { sum } : { avg: sum / n, min, max, latest, sampleCount: daily.split ? undefined : n }),
       };
       this.#insert.run("daily", JSON.stringify(row));
     };
@@ -522,7 +693,7 @@ class ExportRows {
       daily.earliest = Math.min(daily.earliest, b.earliest);
     }
     flush();
-    this.#db.exec("DROP TABLE buckets; COMMIT;");
+    this.#db.exec("DROP TABLE buckets; DROP TABLE mindful_intervals; DROP TABLE pressure_records; COMMIT;");
     post({ type: "progress", count: this.#count });
   }
 }

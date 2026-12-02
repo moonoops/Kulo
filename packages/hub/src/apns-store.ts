@@ -3,18 +3,21 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, type KeyObject } from "node:crypto";
 import {
-  apnsBundleForPlatform, ApnsPushConfigUpdateRequestSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterRequestSchema,
-  type ApnsContentPreviewMode, type ApnsEnvironment, type ApnsKeyScope, type ApnsPlatform, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView,
+  apnsBundleForPlatform, ApnsPushConfigUpdateRequestSchema, ApnsPushConfigV2UpdateRequestSchema,
+  MobileLiveActivityRegisterRequestSchema, MobilePushE2eeRegistrationSchema, MobilePushRegisterRequestSchema, MobilePushRelayRegistrationSchema,
+  type ApnsContentPreviewMode, type ApnsEnvironment, type ApnsPlatform, type ApnsPushConfigV2UpdateRequest, type ApnsPushConfigView,
+  type ApnsRegisteredDeviceSummary, type MobilePushActiveRoute, type MobilePushE2eeRegistration, type MobilePushRelayRegistration,
   type MobileLiveActivityRegisterRequest, type MobilePushRegisterRequest, type MobilePushRegisterResponse, type MobilePushStatusView,
 } from "@kulo/protocol";
 import type { LocalConnectionVault } from "./connection-vault.js";
 import { ConnectionVaultError } from "./connection-vault-errors.js";
+import { ApnsRelayStore, ApnsRelayStoreError, type DevicePushE2eeMaterial } from "./apns-relay-store.js";
 
 const keyRef = "apns:auth-key";
 const maxKeyBytes = 8192;
 const defaultBundle = "io.kulo.app";
 
-type Vault = Pick<LocalConnectionVault, "get" | "set" | "delete" | "ready">;
+type Vault = Pick<LocalConnectionVault, "get" | "set" | "delete" | "ready"> & Partial<Pick<LocalConnectionVault, "entries" | "storedRefs">>;
 export interface ApnsStoreOptions {
   stateDir: string;
   devices: {
@@ -23,8 +26,9 @@ export interface ApnsStoreOptions {
     chatMessageSource?(deviceId: string): { name: string } | undefined;
   };
   connectionManager: { readonly localVault?: Vault; rememberSecrets(values: readonly string[]): void };
-  onPersist?: () => void;
-  onCredentialsChanged?: (generation: number) => void;
+  relayStore?: ApnsRelayStore;
+  onPersist?: (info?: { vaultChanged?: boolean }) => void;
+  onCredentialsChanged?: (generation: number, directBindingChanged: boolean) => void;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
 }
@@ -41,7 +45,9 @@ export interface StoredApnsLiveActivity extends MobileLiveActivityRegisterReques
   clientGeneration?: number;
   updatedAt: number;
 }
-export interface StoredApnsDevice extends MobilePushRegisterRequest {
+type StoredKey = Pick<DevicePushE2eeMaterial, "alg" | "kid" | "keyVersion">;
+export interface StoredApnsDevice extends Omit<MobilePushRegisterRequest, "e2ee" | "resetE2ee"> {
+  e2ee?: StoredKey;
   deviceId: string;
   tokenGeneration: number;
   clientGeneration?: number;
@@ -52,31 +58,33 @@ export interface StoredApnsDevice extends MobilePushRegisterRequest {
 export interface ApnsDeviceState {
   pendingBadgeCount: number;
   consecutiveBadTokenErrors: number;
+  badTokenRoute?: "direct" | "pushRelay";
   lastSuccessAt?: number;
   lastErrorAt?: number;
   lastErrorCode?: string;
 }
 type CachedDeviceState = ApnsDeviceState & { binding: string };
-interface StoreConfig {
-  enabled: boolean;
-  keyId?: string;
-  teamId?: string;
-  bundleId: string;
-  keyScope: ApnsKeyScope;
-  contentPreview: ApnsContentPreviewMode;
-  keyFingerprint?: string;
-  proxyUrl?: string;
-  hasProxyAuth: boolean;
-  updatedAt?: number;
-}
+type StoreConfig = Pick<ApnsPushConfigView, "enabled" | "keyId" | "teamId" | "bundleId" | "keyScope" | "contentPreview" |
+  "keyFingerprint" | "proxyUrl" | "updatedAt"> & { hasProxyAuth: boolean };
 type KeyMaterial = { pem: string; privateKey: KeyObject; fingerprint: string };
+type RouteLabel = NonNullable<ApnsRegisteredDeviceSummary["route"]>;
 type DevicePresence = (deviceId: string) => { online: boolean; foreground: boolean };
+type ProtocolOptions = { protocolVersion?: 1 | 2; activeRoute?: MobilePushActiveRoute };
+type KeyUpdate = { id: string; key?: MobilePushE2eeRegistration; reset?: boolean };
+const registerBase = MobilePushRegisterRequestSchema.omit({ pushRelay: true, e2ee: true, resetE2ee: true });
+const storedKey = MobilePushE2eeRegistrationSchema.pick({ alg: true, kid: true, keyVersion: true }).required();
+const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
+const tokenPrefix = (token: string) => token.slice(0, 8) + "…";
+const deviceBinding = (d: StoredApnsDevice) => JSON.stringify([d.platform === "watchos", d.environment, d.bundleId, tokenHash(d.apnsToken)]);
 const defaultConfig = (): StoreConfig => ({
   enabled: false, bundleId: defaultBundle, keyScope: "both", contentPreview: "title", hasProxyAuth: false,
 });
 const defaultState = (): ApnsDeviceState => ({ pendingBadgeCount: 0, consecutiveBadTokenErrors: 0 });
 function deliveryBinding(device: StoredApnsDevice): string {
-  return createHash("sha256").update(JSON.stringify([device.tokenGeneration, device.environment, device.bundleId, device.apnsToken])).digest("hex");
+  // Keep the original digest for direct-only registrations and their existing delivery caches.
+  const binding = [device.tokenGeneration, device.environment, device.bundleId, device.apnsToken];
+  if (device.pushRelay) binding.push(device.pushRelay.grantGeneration, device.pushRelay.relayToken, device.pushRelay.expiresAt);
+  return createHash("sha256").update(JSON.stringify(binding)).digest("hex");
 }
 const missingKey = () => new ApnsStoreError(400, "invalid_apns_credentials", "A valid PKCS#8 P-256 APNs key and Apple identifiers are required.");
 const invalidProxy = () => new ApnsStoreError(400, "invalid_apns_proxy", "Use an HTTP or HTTPS proxy origin.");
@@ -182,13 +190,16 @@ function readConfig(doc: Record<string, unknown>): StoreConfig {
   return { ...defaultConfig(), ...fields, proxyUrl: proxyUrl ?? undefined, keyFingerprint, hasProxyAuth: hasProxyAuth === true, updatedAt };
 }
 
-function storedDevice(id: string, raw: unknown): StoredApnsDevice {
+function storedDevice(id: string, raw: unknown, version: 1 | 2): StoredApnsDevice {
   if (!record(raw)) throw invalidDisk();
-  const { deviceId, updatedAt, clientGeneration, liveActivities, ...registration } = raw;
-  const input = MobilePushRegisterRequestSchema.safeParse(registration);
+  const { deviceId, updatedAt, clientGeneration, liveActivities, pushRelay, e2ee, tokenHash: hash, tokenPrefix: prefix, ...registration } = raw;
+  const input = registerBase.safeParse(registration);
   if (deviceId !== id || !input.success || !unsigned(input.data.tokenGeneration) || !unsigned(updatedAt) ||
       (clientGeneration !== undefined && !unsigned(clientGeneration)) || !record(liveActivities) ||
       Object.keys(liveActivities).length > 8 || !bundleIdIsValid(input.data.bundleId)) throw invalidDisk();
+  const relay = MobilePushRelayRegistrationSchema.optional().safeParse(pushRelay), key = storedKey.optional().safeParse(e2ee);
+  if (!relay.success || !key.success || (version === 1 && [pushRelay, e2ee, hash, prefix].some(v => v !== undefined)) ||
+      (version === 2 && (hash !== tokenHash(input.data.apnsToken) || prefix !== tokenPrefix(input.data.apnsToken)))) throw invalidDisk();
   const activities = dict<StoredApnsLiveActivity>();
   for (const [ticketId, item] of Object.entries(liveActivities)) {
     if (!record(item)) throw invalidDisk();
@@ -199,17 +210,18 @@ function storedDevice(id: string, raw: unknown): StoredApnsDevice {
     activities[ticketId] = { ...result.data, tokenGeneration: result.data.tokenGeneration, updatedAt: at, clientGeneration: client };
   }
   return { ...input.data, tokenGeneration: input.data.tokenGeneration, deviceId: id, locale: input.data.locale ?? "zh",
-    updatedAt, clientGeneration, liveActivities: activities };
+    updatedAt, clientGeneration, liveActivities: activities, pushRelay: relay.data, e2ee: key.data };
 }
 
 export class ApnsStore {
   readonly ready: Promise<void>;
+  readonly relayStore: ApnsRelayStore;
   readonly #options: ApnsStoreOptions;
   readonly #now: () => number;
   readonly #configFile: string;
   readonly #devicesFile: string;
   readonly #cacheFile: string;
-  #configWork: Promise<void> = Promise.resolve();
+  #pending?: Promise<void>;
   #config = defaultConfig();
   #configOnDisk = false;
   #source: ApnsPushConfigView["source"] = "none";
@@ -230,36 +242,54 @@ export class ApnsStore {
     this.#configFile = path.join(options.stateDir, "apns-config.json");
     this.#devicesFile = path.join(options.stateDir, "apns-devices.json");
     this.#cacheFile = path.join(options.stateDir, "cache", "apns-runtime-state.json");
-    this.ready = this.reloadFromDisk();
+    const vault = options.connectionManager.localVault;
+    this.relayStore = options.relayStore ?? new ApnsRelayStore({ ...options, connectionManager: {
+      // Legacy direct-only embedders expose individual Vault operations but cannot enumerate device keys.
+      localVault: vault?.entries ? vault as Vault & Pick<LocalConnectionVault, "entries"> : undefined, rememberSecrets: this.#remember,
+    } });
+    this.ready = this.#load(() => this.relayStore.ready);
   }
 
   get credentialGeneration(): number { return this.#generation; }
-  #rotate(): void {
+  #rotate(directBindingChanged = true): void {
     this.#generation++;
-    this.#options.onCredentialsChanged?.(this.#generation);
+    this.#options.onCredentialsChanged?.(this.#generation, directBindingChanged);
   }
   #remember = (values: string[]) => this.#options.connectionManager.rememberSecrets(values);
-  #serialize(operation: () => Promise<void>): Promise<void> {
-    const work = this.#configWork.then(operation);
-    this.#configWork = work.catch(() => {});
-    return work;
+  #serialize<T>(operation: () => T | Promise<T>, onSync?: (completed: Promise<T>, value: T) => void): Promise<T> {
+    const translate = (error: unknown) => { throw error instanceof ApnsRelayStoreError ? new ApnsStoreError(error.status, error.code, error.message) : error; };
+    try {
+      const result = this.#pending ? this.#pending.then(operation) : operation();
+      if (!(result instanceof Promise)) {
+        const completed = Promise.resolve(result);
+        onSync?.(completed, result);
+        return completed;
+      }
+      const work = result.catch(translate);
+      const release = () => { if (this.#pending === settled) this.#pending = undefined; };
+      const settled = work.then(release, release);
+      this.#pending = settled;
+      return work;
+    } catch (error) { return Promise.reject(error).catch(translate); }
   }
 
-  #loadDevices(): void {
+  async #loadDevices(): Promise<void> {
     const doc = readDoc(this.#devicesFile);
     const devices = dict<StoredApnsDevice>();
     let high = this.#tokenGeneration;
     let removed = false;
     if (doc) {
-      if (doc.version !== 1 || !record(doc.devices) || !unsigned(doc.tokenGeneration)) throw invalidDisk();
+      if ((doc.version !== 1 && doc.version !== 2) || !record(doc.devices) || !unsigned(doc.tokenGeneration) ||
+          Object.keys(doc).some(key => !["version", "devices", "tokenGeneration"].includes(key))) throw invalidDisk();
       const diskGeneration = doc.tokenGeneration;
       high = Math.max(high, diskGeneration);
       const bindings = new Map<string, StoredApnsDevice>();
       for (const [id, value] of Object.entries(doc.devices)) {
+        const device = this.#withPairingIdentity(storedDevice(id, value, doc.version));
+        if (device.pushRelay) this.#remember([device.pushRelay.relayToken]);
         if (!this.#options.devices.isMobilePrincipal(id)) { removed = true; continue; }
-        const device = this.#withPairingIdentity(storedDevice(id, value));
         if (device.tokenGeneration > diskGeneration || Object.values(device.liveActivities).some(a => a.tokenGeneration > diskGeneration)) throw invalidDisk();
-        const key = JSON.stringify([device.platform === "watchos", device.environment, device.bundleId, device.apnsToken]);
+        const key = deviceBinding(device);
         const previous = bindings.get(key);
         if (previous) {
           removed = true;
@@ -270,8 +300,12 @@ export class ApnsStore {
         devices[id] = device;
       }
     }
-    if (removed) this.#commitDevices(devices, high);
-    else { this.#devices = devices; this.#tokenGeneration = high; }
+    // A device can register a new APNs token without an E2EE key while cleanup is deferred.
+    const orphanKeys = this.relayStore.listDeviceKeyIds().filter(id => !devices[id]?.e2ee);
+    await this.#withKeys(orphanKeys, undefined, () => {
+      if (removed) this.#commitDevices(devices, high);
+      else { this.#devices = devices; this.#tokenGeneration = high; }
+    });
   }
 
   #loadCache(): void {
@@ -284,11 +318,13 @@ export class ApnsStore {
       if (!device) { changed = true; continue; }
       if (!record(value) || !unsigned(value.pendingBadgeCount) || value.pendingBadgeCount > 99 ||
           !unsigned(value.consecutiveBadTokenErrors) || (value.lastSuccessAt !== undefined && !unsigned(value.lastSuccessAt)) ||
+          (value.badTokenRoute !== undefined && value.badTokenRoute !== "direct" && value.badTokenRoute !== "pushRelay") ||
           (value.lastErrorAt !== undefined && !unsigned(value.lastErrorAt)) ||
           (value.lastErrorCode !== undefined && typeof value.lastErrorCode !== "string")) throw invalidDisk();
       const binding = deliveryBinding(device);
       if (value.binding === binding) {
         states[id] = { binding, pendingBadgeCount: value.pendingBadgeCount, consecutiveBadTokenErrors: value.consecutiveBadTokenErrors,
+          badTokenRoute: value.badTokenRoute ?? (value.consecutiveBadTokenErrors ? "direct" : undefined),
           lastErrorAt: value.lastErrorAt, lastSuccessAt: value.lastSuccessAt, lastErrorCode: value.lastErrorCode };
       } else {
         // A promoted registration can come from a different Hub while this cache stays local.
@@ -305,19 +341,23 @@ export class ApnsStore {
   }
 
   reloadFromDisk(): Promise<void> {
+    return this.#load(() => this.relayStore.reloadFromDisk());
+  }
+  #load(loadRelay: () => Promise<void>): Promise<void> {
     return this.#serialize(async () => {
       this.#key = undefined;
       this.#proxySecret = undefined;
       this.#rotate();
-      this.#loadDevices();
+      await loadRelay();
+      await this.#loadDevices();
       this.#loadCache();
       const disk = readDoc(this.#configFile);
-      this.#configOnDisk = !!disk;
+      this.#configOnDisk = !!disk && Object.keys(disk).some(k => !["version", "contentPreview", "updatedAt"].includes(k));
       this.#config = disk ? readConfig(disk) : defaultConfig();
       this.#source = this.#config.keyFingerprint || this.#config.keyId || this.#config.hasProxyAuth ? "vault" : "none";
       try {
         const secrets = await this.#readVault();
-        if (disk || secrets) {
+        if (this.#configOnDisk || secrets) {
           this.#loadStoredSecrets(secrets);
         } else {
           this.#loadEnvironment();
@@ -373,19 +413,21 @@ export class ApnsStore {
       keyId: env.KULO_APNS_KEY_ID, teamId: env.KULO_APNS_TEAM_ID, bundleId: env.KULO_APNS_BUNDLE_ID ?? defaultBundle,
     });
     if (!key || !fields.success || !fields.data.keyId || !fields.data.teamId || !bundleIdIsValid(fields.data.bundleId!)) throw missingKey();
-    this.#config = { ...defaultConfig(), enabled: true, keyId: fields.data.keyId, teamId: fields.data.teamId,
+    this.#config = { ...this.#config, enabled: true, keyId: fields.data.keyId, teamId: fields.data.teamId,
       bundleId: fields.data.bundleId!, keyFingerprint: key.fingerprint, proxyUrl: proxy?.origin, hasProxyAuth: !!proxy?.secret };
     this.#key = key;
     this.#proxySecret = proxy?.secret;
   }
 
+  getContentPreview(): ApnsContentPreviewMode { return this.#config.contentPreview; }
+  getProxyUrl(): string | undefined { return this.#proxySecret ?? this.#config.proxyUrl; }
   getCredentials() {
     const { enabled, keyId, teamId, bundleId, keyScope, contentPreview } = this.#config;
     if (!enabled || !keyId || !teamId || !this.#key) return undefined;
     if ((this.#lastConfigError === "InvalidProviderToken" || this.#lastConfigError === "MissingProviderToken") &&
         this.#now() - (this.#lastConfigErrorAt ?? 0) < 60_000) return undefined;
     return { generation: this.#generation, keyId, teamId, bundleId, keyScope, contentPreview, privateKey: this.#key.privateKey,
-      proxyUrl: this.#proxySecret ?? this.#config.proxyUrl };
+      proxyUrl: this.getProxyUrl() };
   }
 
   #availability() {
@@ -395,26 +437,38 @@ export class ApnsStore {
       sandboxReady: ready && keyScope !== "production", productionReady: ready && keyScope !== "sandbox" };
   }
 
-  getConfigView(canManageApnsCredentials: boolean, presence?: DevicePresence): ApnsPushConfigView {
+  getConfigView(canManageApnsCredentials: boolean, presence?: DevicePresence, resolveDeviceRoute?: (id: string) => RouteLabel): ApnsPushConfigView {
     const { keyFingerprint } = this.#config;
+    const relayVault = this.#options.relayStore ?? (this.#options.connectionManager.localVault?.entries ? this.relayStore : undefined);
     const registeredDevices = this.listDevices().map(d => {
       const { lastErrorAt, lastErrorCode, lastSuccessAt } = this.getDeviceState(d.deviceId);
       return { deviceId: d.deviceId, deviceName: this.#options.devices.chatMessageSource?.(d.deviceId)?.name ?? d.deviceId,
-        environment: d.environment, bundleId: d.bundleId, tokenPrefix: d.apnsToken.slice(0, 8) + "…",
+        environment: d.environment, bundleId: d.bundleId, tokenPrefix: tokenPrefix(d.apnsToken),
+        platform: d.platform ?? "ios", route: resolveDeviceRoute?.(d.deviceId) ?? this.#routeLabel(d), relayExpiresAt: d.pushRelay?.expiresAt,
+        e2eeKeyId: d.e2ee?.kid, e2eeStatus: this.#e2ee(d.deviceId).e2eeStatus,
         ...(presence?.(d.deviceId) ?? { online: false, foreground: false }), hasPushToStartToken: !!d.pushToStartToken,
         activeLiveActivityCount: Object.keys(d.liveActivities).length, updatedAt: d.updatedAt, lastErrorAt, lastErrorCode, lastSuccessAt };
     });
     return { ...this.#config, ...this.#availability(), canManageApnsCredentials, source: this.#source,
-      hasPrivateKey: !!keyFingerprint, vaultAvailable: this.#vaultAvailable, vaultError: this.#vaultError?.code,
+      pushRelayEnabled: this.relayStore.enabled, relayPolicy: this.relayStore.getRelayPolicy(),
+      hasPrivateKey: !!keyFingerprint, vaultAvailable: this.#vaultAvailable && (relayVault?.vaultAvailable ?? true),
+      vaultError: this.#vaultError?.code ?? relayVault?.vaultError,
       lastConfigError: this.#lastConfigError, registeredDevices };
   }
 
-  saveConfig(request: ApnsPushConfigUpdateRequest): Promise<void> {
+  saveConfig(request: ApnsPushConfigV2UpdateRequest): Promise<void> {
     return this.#serialize(async () => {
-      const parsed = ApnsPushConfigUpdateRequestSchema.safeParse(request);
+      const parsed = ApnsPushConfigV2UpdateRequestSchema.safeParse(request);
       if (!parsed.success || (request.bundleId && !bundleIdIsValid(request.bundleId))) throw missingKey();
-      const { privateKeyPem, proxyUrl, ...changes } = parsed.data;
+      const { pushRelayEnabled, ...direct } = parsed.data;
+      const finish = pushRelayEnabled !== undefined && this.relayStore.enabled !== pushRelayEnabled
+        ? () => this.relayStore.setEnabled(pushRelayEnabled) : undefined;
+      const { privateKeyPem, proxyUrl, ...changes } = direct;
       const prev = this.#config;
+      if (Object.keys(direct).every(k => k === "contentPreview") && (pushRelayEnabled !== undefined || changes.contentPreview !== undefined)) {
+        if (changes.contentPreview === undefined || changes.contentPreview === prev.contentPreview) { await finish?.(); return; }
+        return this.#commitConfig({ ...prev, contentPreview: changes.contentPreview }, this.#key, this.#proxySecret, false, finish, true);
+      }
       const needsOldKey = !privateKeyPem && prev.keyFingerprint && !this.#key;
       const needsOldProxy = proxyUrl === undefined && prev.hasProxyAuth && !this.#proxySecret;
       if ((needsOldKey || needsOldProxy) && ((changes.enabled ?? prev.enabled) || privateKeyPem || proxyUrl !== undefined)) {
@@ -429,35 +483,35 @@ export class ApnsStore {
         proxyUrl: proxyUrl === undefined ? prev.proxyUrl : proxy?.origin,
         hasProxyAuth: proxyUrl === undefined ? prev.hasProxyAuth : !!secret };
       if (next.enabled && !(key && next.keyId && next.teamId)) throw this.#vaultError && prev.keyFingerprint ? this.#vaultError : missingKey();
-      if (this.#configOnDisk && equal(next, prev) && secret === this.#proxySecret) return;
+      if (this.#configOnDisk && equal(next, prev) && secret === this.#proxySecret) { await finish?.(); return; }
       const adoptEnv = this.#source === "env" && !!key;
       // An explicit disable must work even on a headless host with no writable keychain.
       if (adoptEnv && !next.enabled && !this.#vaultAvailable && !privateKeyPem) {
         next.keyFingerprint = undefined;
         next.hasProxyAuth = false;
-        await this.#commitConfig(next, undefined, undefined, false);
+        await this.#commitConfig(next, undefined, undefined, false, finish);
       } else {
         const writeVault = !!privateKeyPem || adoptEnv || secret !== this.#proxySecret || next.hasProxyAuth !== prev.hasProxyAuth;
         if (writeVault && ((!key && prev.keyFingerprint) || (next.hasProxyAuth && !secret))) throw this.#vaultError ?? vaultFailure();
-        await this.#commitConfig(next, key, secret, writeVault);
+        await this.#commitConfig(next, key, secret, writeVault, finish);
       }
     });
   }
 
   clearConfig(clearDevices = false): Promise<void> {
     return this.#serialize(async () => {
-      const next = defaultConfig();
-      const removeEntry = this.#source === "vault" || !!this.#config.hasProxyAuth || !!this.#options.connectionManager.localVault;
-      await this.#commitConfig(next, undefined, undefined, removeEntry);
-      if (clearDevices && Object.keys(this.#devices).length) {
-        this.#commitDevices(dict(), this.#tokenGeneration);
-        this.#replaceStates(dict());
-      }
+      const next = { ...defaultConfig(), contentPreview: this.getContentPreview() };
+      const clear = clearDevices ? () => this.#withKeys([], undefined, () => {
+        if (this.listDevices().length) this.#commitDevices(dict(), this.#tokenGeneration);
+      }, true) : undefined;
+      await this.#commitConfig(next, undefined, undefined, this.#source === "vault" || this.#vaultAvailable, clear);
     });
   }
 
-  async #commitConfig(next: StoreConfig, key: KeyMaterial | undefined, proxySecret: string | undefined, writeVault: boolean): Promise<void> {
+  async #commitConfig(next: StoreConfig, key: KeyMaterial | undefined, proxySecret: string | undefined, writeVault: boolean,
+    finish?: () => unknown, previewOnly = false): Promise<void> {
     const vault = this.#options.connectionManager.localVault;
+    const before = finish ? readDoc(this.#configFile) : undefined;
     let previous: Record<string, string> | undefined;
     let changedVault = false;
     if (writeVault) {
@@ -479,46 +533,102 @@ export class ApnsStore {
       }
     }
     const same = this.#configOnDisk && equal({ ...this.#config, updatedAt: undefined }, { ...next, updatedAt: undefined });
-    if (!same || changedVault) {
-      next.updatedAt = Math.max(this.#now(), (this.#config.updatedAt ?? -1) + 1);
-      try { writeDoc(this.#configFile, { version: 1, ...next }); }
-      catch (error) {
-        // Keep the previous key and its metadata paired if the second write cannot commit.
-        if (changedVault && vault) {
-          try { if (previous) await vault.set(keyRef, previous); else await vault.delete(keyRef); }
-          catch (rollbackError) { this.#key = undefined; this.#rotate(); throw vaultFailure(rollbackError); }
-        }
-        throw error;
+    let written = false;
+    try {
+      if (!same || changedVault) {
+        next.updatedAt = Math.max(this.#now(), (this.#config.updatedAt ?? -1) + 1);
+        const fields = previewOnly && !this.#configOnDisk ? { contentPreview: next.contentPreview, updatedAt: next.updatedAt } : next;
+        writeDoc(this.#configFile, { version: 1, ...fields });
+        written = true;
+      } else next.updatedAt = this.#config.updatedAt;
+      await finish?.();
+    } catch (error) {
+      if (written) { if (before) writeDoc(this.#configFile, before); else fs.unlinkSync(this.#configFile); }
+      if (changedVault && vault) {
+        try { if (previous) await vault.set(keyRef, previous); else await vault.delete(keyRef); }
+        catch (rollbackError) { this.#key = undefined; this.#rotate(); throw vaultFailure(rollbackError); }
+        this.#options.onPersist?.({ vaultChanged: true });
       }
-    } else next.updatedAt = this.#config.updatedAt;
+      throw error;
+    }
     this.#config = next;
-    this.#configOnDisk = true;
-    this.#source = next.keyFingerprint || next.keyId || next.hasProxyAuth ? "vault" : "none";
+    if (!previewOnly) {
+      this.#configOnDisk = true;
+      this.#source = next.keyFingerprint || next.keyId || next.hasProxyAuth ? "vault" : "none";
+    }
     this.#key = key;
     this.#proxySecret = proxySecret;
-    this.#rotate();
-    if (!same || changedVault) this.#options.onPersist?.();
-    this.setLastConfigError(undefined);
+    this.#rotate(!previewOnly);
+    if (written) this.#options.onPersist?.({ vaultChanged: changedVault });
+    if (!previewOnly) this.setLastConfigError(undefined);
   }
 
   #commitDevices(devices: Record<string, StoredApnsDevice>, tokenGeneration: number): void {
-    writeDoc(this.#devicesFile, { version: 1, tokenGeneration, devices });
+    const extended = Object.values(devices).some(device => device.pushRelay || device.e2ee);
+    const rows = extended ? Object.fromEntries(Object.entries(devices).map(([id, d]) =>
+      [id, { ...d, tokenHash: tokenHash(d.apnsToken), tokenPrefix: tokenPrefix(d.apnsToken) }])) : devices;
+    const states = dict(this.#states);
+    let cacheChanged = false;
+    for (const [id, state] of Object.entries(states)) {
+      const device = devices[id];
+      if (device) {
+        if (device === this.#devices[id]) continue;
+        const binding = deliveryBinding(device);
+        if (state.binding === binding) continue;
+        states[id] = { ...defaultState(), binding, pendingBadgeCount: state.pendingBadgeCount };
+      } else delete states[id];
+      cacheChanged = true;
+    }
+    if (cacheChanged) this.#writeCache(states, this.#lastConfigError, this.#lastConfigErrorAt);
+    try { writeDoc(this.#devicesFile, { version: extended ? 2 : 1, tokenGeneration, devices: rows }); }
+    catch (error) {
+      if (cacheChanged) this.#writeCache(this.#states, this.#lastConfigError, this.#lastConfigErrorAt);
+      throw error;
+    }
+    this.#states = states;
     this.#devices = devices;
     this.#tokenGeneration = tokenGeneration;
-    this.#options.onPersist?.();
+    this.#options.onPersist?.({ vaultChanged: false });
+  }
+  #withKeys<T>(ids: string[], update: KeyUpdate | undefined, commit: () => T, all = false): T | Promise<T> {
+    const relay = this.relayStore;
+    if (update && !update.key) ids = [...ids, update.id];
+    const remove = ids.filter(id => this.#devices[id]?.e2ee || relay.getDeviceE2eeStatus(id) === "ready" ||
+      (relay.getDeviceE2eeStatus(id) === "locked" && this.#options.connectionManager.localVault?.entries));
+    if (!update?.key && !remove.length && !all) return commit();
+    return (async () => {
+      if (!relay.vaultAvailable) await relay.reloadFromDisk();
+      if (!relay.vaultAvailable && (update?.key || remove.length || (all && this.listDevices().some(d => d.e2ee)))) throw vaultFailure(relay.vaultError);
+      const undo = new Map<string, DevicePushE2eeMaterial | undefined>();
+      try {
+        if (update?.key) {
+          const previous = relay.getDevicePushKey(update.id);
+          await relay.saveDevicePushKey(update.id, update.key, { resetE2ee: update.reset });
+          if (!previous || previous.kid !== update.key.kid || previous.keyVersion !== update.key.keyVersion ||
+              previous.pushKeyB64Url !== update.key.pushKeyB64Url) undo.set(update.id, previous);
+        }
+        if (all) {
+          for (const id of relay.listDeviceKeyIds()) undo.set(id, relay.getDevicePushKey(id));
+          await relay.clearAllDeviceKeys();
+        } else for (const id of remove) {
+          const previous = relay.getDevicePushKey(id);
+          if (await relay.deleteDeviceKey(id)) undo.set(id, previous);
+        }
+        return commit();
+      } catch (error) {
+        for (const [id, previous] of undo) {
+          if (!previous) await relay.deleteDeviceKey(id);
+          else {
+            const { kid, keyVersion, pushKeyB64Url } = previous;
+            await relay.saveDevicePushKey(id, { kid, keyVersion, pushKeyB64Url }, { resetE2ee: true });
+          }
+        }
+        throw error;
+      }
+    })();
   }
   #writeCache(states: Record<string, CachedDeviceState>, lastConfigError?: string, lastConfigErrorAt?: number): void {
     writeDoc(this.#cacheFile, { version: 1, devices: states, lastConfigError, lastConfigErrorAt });
-  }
-  #replaceStates(states: Record<string, CachedDeviceState>): void {
-    this.#writeCache(states, this.#lastConfigError, this.#lastConfigErrorAt);
-    this.#states = states;
-  }
-  #forgetStates(ids: readonly string[]): void {
-    if (!ids.some(id => this.#states[id])) return;
-    const next = dict(this.#states);
-    for (const id of ids) delete next[id];
-    this.#replaceStates(next);
   }
   getDeviceState(id: string): ApnsDeviceState {
     const device = this.getDevice(id), cached = this.#states[id];
@@ -536,7 +646,8 @@ export class ApnsStore {
     if ((!this.#states[id] || this.#states[id].binding === binding) && equal(current, state)) return;
     const next = dict(this.#states);
     next[id] = { ...state, binding };
-    this.#replaceStates(next);
+    this.#writeCache(next, this.#lastConfigError, this.#lastConfigErrorAt);
+    this.#states = next;
   }
   setLastConfigError(code?: string): void {
     if (this.#lastConfigError === code && (!code || this.#lastConfigErrorAt === this.#now())) return;
@@ -573,82 +684,137 @@ export class ApnsStore {
   matchesBundle(device: StoredApnsDevice): boolean {
     return device.bundleId === apnsBundleForPlatform(this.#config.bundleId, device.platform ?? "ios");
   }
-  getStatus(id: string): MobilePushStatusView {
+  #routeLabel(d: StoredApnsDevice, directReady = this.getStatus(d.deviceId).apnsReady): RouteLabel {
+    if (directReady) return "direct";
+    if (!this.relayStore.enabled) return "unavailable";
+    return d.pushRelay?.origin === this.relayStore.relayOrigin && d.pushRelay.expiresAt > this.#now() ? "pushRelay" : "pending";
+  }
+  #e2ee(id: string) {
+    const meta = this.#devices[id]?.e2ee, key = this.relayStore.getDeviceE2eeMetadata(id);
+    const e2ee = key && key.kid === meta?.kid && key.keyVersion === meta.keyVersion ? key : undefined;
+    const status = this.relayStore.getDeviceE2eeStatus(id);
+    return { ...(e2ee && { e2ee }), e2eeStatus: status === "ready" && !e2ee ? "missing" as const : status };
+  }
+  getStatus(id: string, options: ProtocolOptions = {}): MobilePushStatusView {
     const d = this.getDevice(id);
+    const v2 = options.protocolVersion === 2;
     const { configured, ready, sandboxReady, productionReady } = this.#availability();
     const bundleIdMatches = d && this.matchesBundle(d);
     const { lastSuccessAt, lastErrorAt, lastErrorCode } = this.getDeviceState(id);
-    return { apnsConfigured: configured, apnsReady: !!(d && ready && bundleIdMatches && (d.environment === "production" ? productionReady : sandboxReady)),
+    const available = !!(d && ready && bundleIdMatches && (d.environment === "production" ? productionReady : sandboxReady));
+    const label = d && v2 && (options.activeRoute ?? this.#routeLabel(d, available));
+    const activeRoute = label === "pushRelay" || label === "direct" ? label : "none";
+    // Before registration the app asks whether it can send its token straight to this Hub.
+    const directReady = d ? activeRoute === "direct" : ready;
+    return { apnsConfigured: configured, apnsReady: v2 ? directReady || activeRoute === "pushRelay" : available,
       sandboxReady, productionReady, deviceRegistered: !!d, environment: d?.environment, bundleIdMatches,
       supportsLiveActivities: d?.supportsLiveActivities, hasPushToStartToken: !!d?.pushToStartToken,
       activeLiveActivityCount: Object.keys(d?.liveActivities ?? {}).length, contentPreview: this.#config.contentPreview,
-      lastSuccessAt, lastErrorAt, lastErrorCode };
+      lastSuccessAt, lastErrorAt, lastErrorCode, ...(v2 && { directReady, activeRoute,
+        relayPolicy: this.relayStore.getRelayPolicy(), ...this.#e2ee(id) }) };
   }
 
-  registerDevice(id: string, request: MobilePushRegisterRequest): MobilePushRegisterResponse {
+  registerDevice(id: string, request: MobilePushRegisterRequest, options: ProtocolOptions = {},
+    activeRoute?: () => MobilePushActiveRoute | undefined): Promise<MobilePushRegisterResponse> & Partial<MobilePushRegisterResponse> {
+    // Direct-only callers historically inspected the committed response before awaiting anything.
+    return this.#serialize(() => this.#register(id, request, options, activeRoute), (completed, response) => Object.assign(completed, response));
+  }
+  #register(id: string, request: MobilePushRegisterRequest, options: ProtocolOptions, resolveRoute?: () => MobilePushActiveRoute | undefined) {
     this.#paired(id);
-    const parsed = MobilePushRegisterRequestSchema.safeParse(request);
+    const v2 = options.protocolVersion === 2;
+    const parsed: ReturnType<typeof MobilePushRegisterRequestSchema.safeParse> = (v2 ? MobilePushRegisterRequestSchema : registerBase).safeParse(request);
     if (!parsed.success || !bundleIdIsValid(request.bundleId)) throw new ApnsStoreError(400, "invalid_push_registration", "The device registration is invalid.");
     const old = this.getDevice(id);
-    const { tokenGeneration: clientGeneration, ...input } = parsed.data;
+    const { tokenGeneration: clientGeneration, pushRelay, e2ee, resetE2ee, ...input } = parsed.data;
     const identity = this.#pairingIdentity(id);
     const otherBundle = apnsBundleForPlatform(this.#config.bundleId, identity.platform === "watchos" ? "ios" : "watchos");
     if ((input.platform !== undefined && input.platform !== identity.platform) ||
-        (input.companionDeviceId !== undefined && input.companionDeviceId !== identity.companionDeviceId) ||
-        input.bundleId === otherBundle) {
+        (input.companionDeviceId !== undefined && input.companionDeviceId !== identity.companionDeviceId) || input.bundleId === otherBundle)
       throw new ApnsStoreError(403, "apns_device_identity_mismatch", "The push registration does not match the paired device.");
-    }
+    if (pushRelay && pushRelay.origin !== this.relayStore.relayOrigin)
+      throw new ApnsStoreError(400, "invalid_push_relay_origin", "The relay origin does not match the configured relay.");
     if (clientGeneration !== undefined && old?.clientGeneration !== undefined && clientGeneration < old.clientGeneration)
       throw new ApnsStoreError(409, "stale_token_generation", "A newer device registration exists.");
-    const sameApp = old && old.environment === input.environment && old.bundleId === input.bundleId;
-    const previous = sameApp ? old : undefined;
+    const previous = old?.environment === input.environment && old.bundleId === input.bundleId ? old : undefined;
+    const oldGrant = previous?.apnsToken === input.apnsToken ? previous.pushRelay : undefined;
+    if (pushRelay && oldGrant && !resetE2ee && pushRelay.grantGeneration < oldGrant.grantGeneration)
+      throw new ApnsStoreError(409, "stale_relay_grant", "A newer relay registration exists.");
+    if (pushRelay) this.#remember([pushRelay.relayToken]);
     const newStart = input.pushToStartToken === undefined ? previous?.pushToStartToken : input.pushToStartToken;
     const rotated = !previous || previous.apnsToken !== input.apnsToken || previous.pushToStartToken !== newStart ||
       (clientGeneration !== undefined && clientGeneration !== previous.clientGeneration);
-    const generation = rotated ? this.#tokenGeneration + 1 : old!.tokenGeneration;
     const device: StoredApnsDevice = { ...previous, ...input, ...identity, deviceId: id, pushToStartToken: newStart,
-      locale: input.locale ?? previous?.locale ?? "zh", tokenGeneration: generation,
-      clientGeneration: clientGeneration ?? previous?.clientGeneration, updatedAt: Math.max(this.#now(), old?.updatedAt ?? 0),
-      liveActivities: previous?.liveActivities ?? dict() };
-    this.#saveDeviceRegistration(device);
-    if (rotated && old) this.updateDeviceState(id, { consecutiveBadTokenErrors: 0, lastErrorAt: undefined, lastErrorCode: undefined });
-    const status = this.getStatus(id);
-    return { registered: true, deviceId: id, environment: device.environment, updatedAt: device.updatedAt, tokenGeneration: generation,
-      apnsConfigured: status.apnsConfigured, apnsReady: status.apnsReady, bundleIdMatches: !!status.bundleIdMatches,
-      liveActivitySupported: !!(device.supportsLiveActivities || device.pushToStartToken || Object.keys(device.liveActivities).length) };
+      locale: input.locale ?? previous?.locale ?? "zh", tokenGeneration: rotated ? this.#tokenGeneration + 1 : previous.tokenGeneration,
+      clientGeneration: clientGeneration ?? previous?.clientGeneration,
+      // Two confirmations in the same millisecond must still fence an older 410 receipt.
+      updatedAt: Math.max(this.#now(), (old?.updatedAt ?? 0) + Number(!!old?.pushRelay)),
+      liveActivities: previous?.liveActivities ?? dict(), pushRelay: pushRelay ?? oldGrant,
+      e2ee: e2ee ? { alg: "A256GCM", kid: e2ee.kid, keyVersion: e2ee.keyVersion } : resetE2ee ? undefined : old?.e2ee };
+    return this.#saveDevice(device, e2ee || resetE2ee ? { id, key: e2ee, reset: resetE2ee } : undefined, () => {
+      const { apnsConfigured, apnsReady, bundleIdMatches, directReady, activeRoute, relayPolicy, e2eeStatus, e2ee: confirmed } =
+        this.getStatus(id, { ...options, activeRoute: resolveRoute?.() ?? options.activeRoute });
+      return { registered: true as const, deviceId: id, environment: device.environment, updatedAt: device.updatedAt,
+        tokenGeneration: device.tokenGeneration, apnsConfigured, apnsReady, bundleIdMatches: !!bundleIdMatches,
+        liveActivitySupported: !!(device.supportsLiveActivities || newStart || Object.keys(device.liveActivities).length),
+        ...(v2 && { directReady, activeRoute, e2eeStatus, relayPolicy, ...(confirmed && { e2ee: confirmed }) }) };
+    });
   }
-
-  #saveDeviceRegistration(device: StoredApnsDevice): void {
-    const id = device.deviceId;
-    const duplicates = this.listDevices().filter(d => d.deviceId !== id && (d.platform === "watchos") === (device.platform === "watchos") &&
-      d.apnsToken === device.apnsToken &&
-      d.environment === device.environment && d.bundleId === device.bundleId);
-    if (!duplicates.length && equal(device, this.#devices[id])) return;
-    const next = dict(this.#devices);
-    for (const duplicate of duplicates) delete next[duplicate.deviceId];
-    next[id] = device;
-    this.#commitDevices(next, Math.max(this.#tokenGeneration, device.tokenGeneration));
-    this.#forgetStates(duplicates.map(d => d.deviceId));
+  #saveDevice<T>(device: StoredApnsDevice, update: KeyUpdate | undefined, result: () => T): T | Promise<T> {
+    const id = device.deviceId, binding = deviceBinding(device);
+    const duplicates = this.listDevices().filter(d => d.deviceId !== id && deviceBinding(d) === binding).map(d => d.deviceId);
+    const committed = this.#withKeys(duplicates, update, () => {
+      if (duplicates.length || !equal(device, this.#devices[id])) {
+        const next = dict(this.#devices);
+        for (const duplicate of duplicates) delete next[duplicate];
+        next[id] = device;
+        this.#commitDevices(next, Math.max(this.#tokenGeneration, device.tokenGeneration));
+      }
+    });
+    return committed instanceof Promise ? committed.then(result) : result();
   }
-
-  updateDeviceEnvironmentIfMatches(id: string, kind: "device" | "start", sentToken: string, generation: number,
-    environment: ApnsEnvironment): boolean {
-    const device = this.getDevice(id);
-    if (!device || device.tokenGeneration !== generation || device.environment === environment ||
-        (kind === "device" ? device.apnsToken : device.pushToStartToken) !== sentToken) return false;
-    this.#saveDeviceRegistration({ ...device, environment });
-    return true;
+  updateDeviceEnvironmentIfMatches(id: string, kind: "device" | "start", sentToken: string, generation: number, environment: ApnsEnvironment) {
+    return this.#serialize(() => {
+      const d = this.getDevice(id);
+      if (!d || d.tokenGeneration !== generation || d.environment === environment ||
+          (kind === "device" ? d.apnsToken : d.pushToStartToken) !== sentToken) return false;
+      return this.#saveDevice({ ...d, environment, pushRelay: undefined }, undefined, () => true);
+    });
   }
-
-  removeDevice(id: string): void {
-    if (!this.getDevice(id)) return;
-    const next = dict(this.#devices);
-    delete next[id];
-    this.#commitDevices(next, this.#tokenGeneration);
-    this.#forgetStates([id]);
+  clearDevicePushRelay(id: string, expectedRelayToken?: string, timestamp?: number,
+    options?: { expectedGrant: Pick<MobilePushRelayRegistration, "grantGeneration" | "expiresAt">; receiptState?: Partial<ApnsDeviceState> }): Promise<boolean> {
+    return this.#serialize(() => {
+      const d = this.getDevice(id), expectedGrant = options?.expectedGrant;
+      if (!d?.pushRelay || (expectedRelayToken !== undefined && expectedRelayToken !== d.pushRelay.relayToken) ||
+          (expectedGrant && (expectedGrant.grantGeneration !== d.pushRelay.grantGeneration || expectedGrant.expiresAt !== d.pushRelay.expiresAt)) ||
+          (timestamp !== undefined && (!unsigned(timestamp) || timestamp < d.updatedAt))) return false;
+      return this.#saveDevice({ ...d, pushRelay: undefined }, undefined, () => {
+        if (options?.receiptState) this.updateDeviceState(id, options.receiptState);
+        return true;
+      });
+    });
   }
-
-  registerLiveActivity(id: string, request: MobileLiveActivityRegisterRequest): void {
+  removeDevice(id: string, options?: { allowDeferredVaultCleanup?: boolean }): Promise<void> {
+    return this.#serialize(() => this.#removeDevice(id, options?.allowDeferredVaultCleanup));
+  }
+  #removeDevice(id: string, allowDeferredVaultCleanup = false) {
+    const removeRegistration = () => {
+      if (!this.#devices[id]) return;
+      const next = dict(this.#devices);
+      delete next[id];
+      this.#commitDevices(next, this.#tokenGeneration);
+    };
+    if (!allowDeferredVaultCleanup) return this.#withKeys([id], undefined, removeRegistration);
+    removeRegistration();
+    return this.relayStore.deleteDeviceKey(id).then(() => undefined, error => {
+      if (!(error instanceof ApnsRelayStoreError) ||
+          !["connection_vault_locked", "connection_vault_unavailable", "connection_vault_key_missing"].includes(error.code)) throw error;
+      console.warn("APNs device key cleanup deferred until vault unlock.");
+    });
+  }
+  registerLiveActivity(id: string, request: MobileLiveActivityRegisterRequest): Promise<void> {
+    return this.#serialize(() => this.#registerActivity(id, request));
+  }
+  #registerActivity(id: string, request: MobileLiveActivityRegisterRequest): void {
     this.#paired(id);
     const device = this.getDevice(id);
     if (!device) throw new ApnsStoreError(409, "apns_not_registered", "Register the device before registering a Live Activity.");
@@ -672,50 +838,42 @@ export class ApnsStore {
     this.#commitLiveActivities(device, activities, Math.max(this.#tokenGeneration, generation));
   }
 
-  updateLiveActivityEnvironmentIfMatches(id: string, ticketId: string, sentToken: string, generation: number,
-    environment: ApnsEnvironment): boolean {
-    const device = this.getDevice(id);
-    if (!device) return false;
-    const activity = device.liveActivities[ticketId];
-    if (activity?.pushToken !== sentToken || activity.tokenGeneration !== generation || activity.environment === environment) return false;
-    const activities = dict(device.liveActivities);
-    activities[ticketId] = { ...activity, environment };
-    this.#commitLiveActivities(device, activities, this.#tokenGeneration);
-    return true;
+  updateLiveActivityEnvironmentIfMatches(id: string, ticketId: string, token: string, generation: number, environment: ApnsEnvironment) {
+    return this.#changeActivity(id, ticketId, token, generation, environment);
   }
-
-  removeLiveActivity(id: string, ticketId: string): void {
-    const device = this.getDevice(id);
-    if (!device?.liveActivities[ticketId]) return;
-    const activities = dict(device.liveActivities);
-    delete activities[ticketId];
-    this.#commitLiveActivities(device, activities, this.#tokenGeneration);
+  removeLiveActivity(id: string, ticketId: string): Promise<void> {
+    return this.#changeActivity(id, ticketId).then(() => undefined);
   }
-
+  removeLiveActivityIfMatches(id: string, ticketId: string, sentToken: string, generation: number) {
+    return this.#changeActivity(id, ticketId, sentToken, generation);
+  }
+  #changeActivity(id: string, ticketId: string, token?: string, generation?: number, environment?: ApnsEnvironment) {
+    return this.#serialize(() => {
+      const device = this.getDevice(id), activity = device?.liveActivities[ticketId];
+      if (!device || !activity || (token !== undefined && (activity.pushToken !== token || activity.tokenGeneration !== generation)) ||
+          activity.environment === environment) return false;
+      const activities = dict(device.liveActivities);
+      if (environment) activities[ticketId] = { ...activity, environment }; else delete activities[ticketId];
+      this.#commitLiveActivities(device, activities, this.#tokenGeneration);
+      return true;
+    });
+  }
   #commitLiveActivities(device: StoredApnsDevice, activities: StoredApnsDevice["liveActivities"], tokenGeneration: number): void {
-    const next = dict(this.#devices);
-    next[device.deviceId] = { ...device, liveActivities: activities };
-    this.#commitDevices(next, tokenGeneration);
+    this.#commitDevices(Object.assign(dict(this.#devices), { [device.deviceId]: { ...device, liveActivities: activities } }), tokenGeneration);
   }
-
-  removeIfMatches(id: string, sentToken: string, generation: number): boolean {
-    const device = this.getDevice(id);
-    if (device?.apnsToken !== sentToken || device.tokenGeneration !== generation) return false;
-    this.removeDevice(id);
-    return true;
+  removeIfMatches(id: string, sentToken: string, generation: number): Promise<boolean> {
+    return this.#serialize(() => {
+      const d = this.getDevice(id);
+      if (d?.apnsToken !== sentToken || d.tokenGeneration !== generation) return false;
+      const removed = this.#removeDevice(id, true);
+      return removed instanceof Promise ? removed.then(() => true) : true;
+    });
   }
-  removeLiveActivityIfMatches(id: string, ticketId: string, sentToken: string, generation: number): boolean {
-    const activity = this.getDevice(id)?.liveActivities[ticketId];
-    if (activity?.pushToken !== sentToken || activity.tokenGeneration !== generation) return false;
-    this.removeLiveActivity(id, ticketId);
-    return true;
-  }
-  removePushToStartIfMatches(id: string, sentToken: string, generation: number): boolean {
-    const device = this.getDevice(id);
-    if (!device || device.pushToStartToken !== sentToken || device.tokenGeneration !== generation) return false;
-    const next = dict(this.#devices);
-    next[id] = { ...device, pushToStartToken: undefined, tokenGeneration: this.#tokenGeneration + 1 };
-    this.#commitDevices(next, next[id].tokenGeneration);
-    return true;
+  removePushToStartIfMatches(id: string, sentToken: string, generation: number): Promise<boolean> {
+    return this.#serialize(() => {
+      const d = this.getDevice(id);
+      if (!d || d.pushToStartToken !== sentToken || d.tokenGeneration !== generation) return false;
+      return this.#saveDevice({ ...d, pushToStartToken: undefined, tokenGeneration: this.#tokenGeneration + 1 }, undefined, () => true);
+    });
   }
 }

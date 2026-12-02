@@ -193,6 +193,7 @@ export type HubToClientMessage =
   | { type: "hub.projects"; projects: ProjectView[] }
   | { type: "hub.topic_activity"; topicId: string; activity: TopicActivity }
   | { type: "hub.notification"; event: MainSessionNotificationEvent }
+  | { type: "hub.push_config_updated"; updatedAt?: number; pushRelayEnabled?: boolean; directReady?: boolean }
   | { type: "hub.read_cursors"; topicReadAt: Record<string, number> }
   | {
       type: "hub.live";

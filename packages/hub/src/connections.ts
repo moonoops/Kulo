@@ -246,8 +246,9 @@ export class KuloConnections {
     if (ref.startsWith("durable-secret:")) { if (fields.value) this.rememberSecrets([fields.value]); return; }
     // These owners decode their envelopes and report actual keys/tokens through onSecrets.
     if (ref.startsWith("provider:") || ref.startsWith("legacy-provider-backup:")) return;
-    const secretField = /^(?:password|passwd|passphrase|private[_-]?key|api[_-]?key|key|token|secret|access|refresh|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization)$/i;
-    this.rememberSecrets(Object.entries(fields).flatMap(([key, value]) => value && secretField.test(key) ? [value] : []));
+    const secretField = /^(?:password|passwd|passphrase|(?:private|api)[_-]?key|key|secret|access|refresh|(?:access|refresh)[_-]?token|(?:client|signing)[_-]?secret|authorization|(?:token|(?:push|device|bark[_-]?encrypt)[_-]?key|basic[_-]?password|auth[_-]?header)(?:[_-]?secret)?)$/i;
+    const sensitiveEndpoint = (url: URL | null) => url && (url.username || url.password || url.search || (url.pathname && url.pathname !== "/"));
+    this.rememberSecrets(Object.entries(fields).flatMap(([key, value]) => value && (secretField.test(key) || (/^endpoint[_-]?url[_-]?secret$/i.test(key) && sensitiveEndpoint(URL.parse(value)))) ? [value] : []));
   }
   get localVault(): LocalConnectionVault | undefined { return this.#vault instanceof LocalConnectionVault ? this.#vault : undefined; }
   get mcpBaseFetch(): typeof fetch | undefined { return this.#mcpBaseFetch; }

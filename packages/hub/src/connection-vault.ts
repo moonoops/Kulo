@@ -15,10 +15,14 @@ export { LinuxConnectionKeyStore, type LinuxConnectionKeyStoreOptions, type Linu
 
 export type ConnectionSecretFields = Record<string, string>;
 
-/** APNs can wait for an unlock. Every other vault owner needs its secrets during Hub startup. */
+export function isOptionalPushVaultRef(ref: string): boolean {
+  return ref === "apns:auth-key" || ref.startsWith("apns:device:") || ref.startsWith("push-channel:");
+}
+
+/** Push and health connections can defer vault access until after the Hub starts. */
 export async function hasRequiredStartupSecrets(vault: Partial<Pick<LocalConnectionVault, "storedRefs" | "refs">>): Promise<boolean> {
   const stored = await (vault.storedRefs?.() ?? vault.refs?.() ?? []);
-  return stored.some((ref) => ref !== "apns:auth-key");
+  return stored.some((ref) => !isOptionalPushVaultRef(ref) && !ref.startsWith("health:"));
 }
 
 interface EncryptedEntry { iv: string; tag: string; data: string }

@@ -1,0 +1,217 @@
+{
+  "protocolVersion": 2,
+  "batchId": "ded1477b-0c71-43af-b864-b5cd5a4f16f9",
+  "contentHash": "41d554cb88ac1ec95c640e12a6efad33641cbda418eb6681e1055d1d58ab7ce8",
+  "clearEpoch": 0,
+  "sourceKind": "ios",
+  "deviceName": "Example iPhone",
+  "deviceModel": "iPhone",
+  "platformVersion": "26.1",
+  "timezone": "UTC",
+  "collectorVersion": 2,
+  "enabledCategories": [
+    "activity",
+    "heart",
+    "vitals",
+    "sleep",
+    "workouts",
+    "body",
+    "lifestyle"
+  ],
+  "syncedAt": 1796155260000,
+  "isBackfill": true,
+  "dailyMetrics": [
+    {
+      "localDate": "2026-12-01",
+      "metric": "state_of_mind_valence",
+      "category": "lifestyle",
+      "unit": "score",
+      "avg": -0.35,
+      "min": -0.6,
+      "max": -0.1,
+      "latest": -0.1,
+      "sampleCount": 2,
+      "timezone": "UTC",
+      "computedAt": 1796155200000
+    },
+    {
+      "localDate": "2026-12-01",
+      "metric": "sleeping_wrist_temp_c",
+      "category": "vitals",
+      "unit": "degC",
+      "avg": 33.9,
+      "min": 33.4,
+      "max": 34.4,
+      "latest": 34.4,
+      "sampleCount": 2,
+      "timezone": "UTC",
+      "computedAt": 1796155200000
+    },
+    {
+      "localDate": "2026-12-01",
+      "metric": "daylight_minutes",
+      "category": "lifestyle",
+      "unit": "min",
+      "sum": 35,
+      "sampleCount": 2,
+      "timezone": "UTC",
+      "computedAt": 1796155200000
+    }
+  ],
+  "sleepSegments": [
+    {
+      "hkUuid": "fce53c82-76fd-4b38-9491-2f032e8a29e7",
+      "startMs": 1796082600000,
+      "endMs": 1796083500000,
+      "stage": "asleep_core",
+      "timezone": "UTC",
+      "sourceName": "Example Watch"
+    }
+  ],
+  "workouts": [
+    {
+      "hkUuid": "d6724b34-857a-4dbc-9ce9-7c7179f6e801",
+      "activityType": "running",
+      "startMs": 1796108400000,
+      "endMs": 1796110200000,
+      "durationSec": 1800,
+      "timezone": "UTC",
+      "activeEnergyKcal": 270,
+      "distanceM": 5000,
+      "avgHrBpm": 135,
+      "maxHrBpm": 150,
+      "isIndoor": false,
+      "sourceName": "Example Watch",
+      "avgPaceSecPerKm": 360,
+      "avgCadenceSpm": 165,
+      "avgPowerW": 210,
+      "avgStrideLengthM": 1.01,
+      "avgGctMs": 252,
+      "avgVerticalOscCm": 8.2,
+      "elevationGainM": 32,
+      "metadata": {
+        "lapCount": 5,
+        "cadenceDerivedFrom": "step_count"
+      }
+    }
+  ],
+  "bodySamples": [
+    {
+      "hkUuid": "3ba85d53-3a71-45ad-8293-2c6f091aef7c",
+      "metric": "height_cm",
+      "value": 171.5,
+      "unit": "cm",
+      "measuredAtMs": 1796112000000,
+      "timezone": "UTC",
+      "sourceName": "Example iPhone"
+    }
+  ],
+  "deletedUuids": [
+    {
+      "domain": "timeseries",
+      "hkUuid": "0f048f53-6566-4863-9925-e353410e413a",
+      "localDate": "2026-11-30"
+    }
+  ],
+  "timeseriesSamples": [
+    {
+      "metric": "hr_5m",
+      "localDate": "2026-12-01",
+      "bucketStartMs": 1796108400000,
+      "resolutionSec": 300,
+      "valAvg": 120,
+      "valMin": 112,
+      "valMax": 129,
+      "sampleCount": 14,
+      "unit": "bpm",
+      "timezone": "UTC",
+      "computedAt": 1796155200000
+    },
+    {
+      "metric": "ecg_summary",
+      "localDate": "2026-12-01",
+      "bucketStartMs": 1796138400000,
+      "resolutionSec": 0,
+      "hkUuid": "54e03b16-afb1-428f-9c1f-f30044dbf141",
+      "sampleCount": 1,
+      "unit": "summary",
+      "timezone": "UTC",
+      "computedAt": 1796155200000,
+      "meta": {
+        "classification": "sinus_rhythm",
+        "averageHeartRateBpm": 67,
+        "symptomsStatus": "none"
+      }
+    }
+  ],
+  "timeseriesClearedDays": [
+    {
+      "metric": "hr_5m",
+      "localDate": "2026-11-30",
+      "clearedAt": 1796155200000
+    }
+  ],
+  "workoutHrSeries": [
+    {
+      "workoutHkUuid": "d6724b34-857a-4dbc-9ce9-7c7179f6e801",
+      "localDate": "2026-12-01",
+      "stepSec": 10,
+      "points": [
+        [
+          0,
+          120
+        ],
+        [
+          900,
+          150
+        ],
+        [
+          1790,
+          135
+        ]
+      ]
+    }
+  ],
+  "activitySummaries": [
+    {
+      "localDate": "2026-12-01",
+      "moveMode": "active_energy",
+      "activeEnergyKcal": 420,
+      "activeEnergyGoal": 450,
+      "moveTimeMin": null,
+      "moveTimeGoal": null,
+      "exerciseMin": 36,
+      "exerciseGoal": 30,
+      "standHours": 11,
+      "standGoal": 12,
+      "isPaused": false,
+      "computedAt": 1796155200000
+    }
+  ],
+  "characteristics": {
+    "birthYear": 1990,
+    "biologicalSex": "not_set"
+  },
+  "metricCoverage": [
+    {
+      "metric": "sleeping_wrist_temp_c",
+      "category": "vitals",
+      "status": "ok",
+      "lastSampleDate": "2026-12-01",
+      "recent30dDays": 12
+    },
+    {
+      "metric": "state_of_mind_valence",
+      "category": "lifestyle",
+      "status": "ok",
+      "lastSampleDate": "2026-12-01",
+      "recent30dDays": 3
+    },
+    {
+      "metric": "blood_glucose_mg_dl",
+      "category": "vitals",
+      "status": "no_data",
+      "recent30dDays": 0
+    }
+  ]
+}

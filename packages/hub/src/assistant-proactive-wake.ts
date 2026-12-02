@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   InboxDoc,
@@ -8,6 +8,7 @@ import {
   type EntryRecord,
   type Harness,
   type SubmissionId,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import {
   escapeUntrustedText,
@@ -28,18 +29,24 @@ import type { StoredAssistantDigest, StoredAssistantEvent } from "./assistant-le
 import {
   findActiveProactiveWakeInDescending,
   findReplyWakeAttribution,
+  isNonToolCallAssistantEntry,
   readOnlyToolsForWakeSource,
 } from "./assistant-proactive-guard.js";
 import {
   AssistantDoc,
+  NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH,
   ensureAssistantState,
   isAssistantSourceEnabled,
   recordSituationWokenInDoc,
   recordWatchRulesTriggeredInDoc,
   selectActiveAssistantItems,
   upsertAssistantCardInDoc,
+  type AssistantDurableState,
 } from "./assistant-state.js";
+import { canAdmitHealthWatchRules } from "./assistant-watch-rules.js";
+import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import { submitAutomaticChatInput } from "./chat-control.js";
+import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import { ProjectError } from "./projects.js";
 import {
   CoordinatorEventEntry,
@@ -49,6 +56,8 @@ import {
   type KuloDurableState,
 } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
+
+export { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH };
 
 const WAKE_COOLDOWN_MS = 5 * 60 * 1_000;
 const CROSS_SOURCE_WINDOW_MS = 5 * 60 * 1_000;
@@ -92,20 +101,97 @@ export interface ExecuteProactiveWakeInput {
   isCritical: boolean;
   priorStatus?: "open" | "resolved" | "dismissed";
   priorUpdatedAt: number;
+  wakeEnvelopeOverride?: string;
+  dedupeExactKey?: string;
+  skipAssistantCard?: boolean;
+  privateContext?: boolean;
+  isHealthEpochCurrent?: () => boolean;
 }
 
 export type ExecuteProactiveWakeOutcome =
-  | { status: "woken"; topicId: string; wakeId: string }
+  | { status: "woken"; topicId: string; wakeId: string; deliveredRuleIds?: readonly string[] }
   | { status: "fallback_notified"; topicId: string; reason: string }
-  | { status: "cooled_down" | "deduplicated" | "deferred_by_gate" | "deferred_by_voice" | "dismissed" | "skipped" };
+  | { status: "cooled_down" | "deduplicated" | "deferred_by_gate" | "deferred_by_voice" | "dismissed" | "skipped" | "health_rules_changed" };
+
+function healthWakeId(key: string): string {
+  return `wake-health-${createHash("sha256").update(key).digest("hex")}`;
+}
+
+async function committedHealthWatchRuleIds(tx: Tx, conversationId: ConversationId, wakeId: string): Promise<string[] | undefined> {
+  const prior = await tx.submissionByRequest(conversationId, `kulo:assistant-wake:${wakeId}`);
+  if (!prior) return undefined;
+  if (prior.type !== "input") throw new Error("Health wake request ID conflicts with another submission");
+  const entry = prior.entry !== undefined ? await tx.entry(prior.entry)
+    : (await tx.doc(InboxDoc, conversationId)).items.find((item) => item.id === prior.id)?.entry;
+  const data = entry?.data as { wakeId?: unknown; eventKind?: unknown; privateContext?: unknown; healthWatchRuleIds?: unknown } | undefined;
+  if (entry?.kind !== CoordinatorEventEntry.kind || data?.eventKind !== "assistant_proactive_wake" || data.wakeId !== wakeId ||
+      data.privateContext !== true || !Array.isArray(data.healthWatchRuleIds) || !data.healthWatchRuleIds.every(id => typeof id === "string")) {
+    throw new Error("Health wake request ID has no matching coordinator entry");
+  }
+  return data.healthWatchRuleIds;
+}
+
+export function readCommittedHealthWatchRuleIds(harness: Pick<Harness, "commit">, conversationId: ConversationId, dedupeExactKey: string) {
+  return harness.commit(tx => committedHealthWatchRuleIds(tx, conversationId, healthWakeId(dedupeExactKey)), BACKGROUND_CONTEXT);
+}
 
 interface RecentWakeFingerprint {
-  appId: string;
-  threadHint: string;
-  senderTokens: string[];
-  normalizedText: string;
+  dedupeExactKey?: string;
+  fuzzy?: ReturnType<typeof fuzzyWakeFingerprint>;
   wokenAt: number;
-  isCritical: boolean;
+}
+type PrivateAdmissionCheck = (tx: Tx, doc: AssistantDurableState, now: number, afterDelivery?: boolean) =>
+  Promise<"skipped" | "health_rules_changed" | undefined>;
+
+function fuzzyWakeFingerprint(input: ExecuteProactiveWakeInput) {
+  const event = input.events.at(-1);
+  return {
+    appId: input.digest.appId,
+    threadHint: (input.digest.threadHint ?? event?.messageMeta?.chatId ?? "").trim().toLowerCase(),
+    normalizedText: normalizeDigestText(`${input.title} ${input.summary} ${input.digest.digest} ${event?.body ?? ""}`),
+    senderTokens: extractMatchTokens([event?.sender, event?.title, input.digest.threadHint].filter(Boolean).join(" ")),
+  };
+}
+
+function isPrivateHealthTurn(entries: readonly EntryRecord[], targetId: number): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    const id = Number(entry.id);
+    if (id > targetId) continue;
+    if (id < targetId && isNonToolCallAssistantEntry(entry)) break;
+    // Multiple follow-ups can share one run, including a later wake from another source.
+    if (marksPrivateHealthTurn(entry)) return true;
+  }
+  return false;
+}
+
+function updateWakeCard(
+  doc: AssistantDurableState,
+  input: ExecuteProactiveWakeInput,
+  now: number,
+  lastWokenAt?: number,
+  topicId?: string,
+) {
+  const existing = doc.items.find((item) => item.situationId === input.situationId);
+  if (input.skipAssistantCard || (existing && isAssistantDecisionItem(existing))) {
+    if (lastWokenAt !== undefined) recordSituationWokenInDoc(doc, input.situationId, lastWokenAt, topicId);
+    return undefined;
+  }
+  upsertAssistantCardInDoc(doc, {
+    situationId: input.situationId,
+    situationKey: input.situationKey,
+    kind: "alert",
+    sourceApp: input.digest.appId,
+    sourceLabel: input.digest.appLabel,
+    envName: input.envName,
+    title: input.title,
+    summary: input.summary,
+    snapshotRef: input.snapshotRef,
+    linkedTopicId: topicId === "root" ? undefined : topicId,
+    lastWokenAt,
+    now,
+  });
+  return { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, now) };
 }
 
 export class AssistantProactiveWakeService {
@@ -115,6 +201,7 @@ export class AssistantProactiveWakeService {
   readonly #fallbackTimeoutMs: number;
   readonly #postDoneGraceMs: number;
   readonly #recentWakes: RecentWakeFingerprint[] = [];
+  readonly #exactWakeQueue = new KeyedSerialQueue();
   readonly #notifiedWakeIds = new Map<string, number>();
   readonly #fallbackWaiters = new Set<Promise<void>>();
   readonly #abortController = new AbortController();
@@ -158,28 +245,32 @@ export class AssistantProactiveWakeService {
     entriesAscending: readonly EntryRecord[],
     maxVisibleAssistantId: number,
   ): MainSessionNotificationEvent | null {
-    if (event.kind !== "reply_completed" && event.kind !== "run_failed") return event;
     const targetId = event.kind === "reply_completed"
       ? maxVisibleAssistantId
       : Number(entriesAscending[entriesAscending.length - 1]?.id ?? 0);
-    if (targetId <= 0) return event;
-    const attribution = findReplyWakeAttribution(entriesAscending, targetId);
-    if (!attribution) return event;
-    const { wake, hasNewerUserInput } = attribution;
-    const wakeId = wake.data.wakeId;
-    // If a real user input arrived after the wake in the same span, never swallow their reply notification.
-    if (!hasNewerUserInput) {
-      if (wake.data.suppressReplyNotification || (wakeId && this.isWakeNotified(wakeId))) {
+    if (targetId <= 0 && event.privateContext !== true) return event;
+    const isReply = event.kind === "reply_completed" || event.kind === "run_failed";
+    const attribution = isReply ? findReplyWakeAttribution(entriesAscending, targetId) : null;
+    const privateTurn = event.privateContext === true || isPrivateHealthTurn(entriesAscending, targetId);
+    if (!attribution && !privateTurn) return event;
+    const decorated = { ...event };
+    if (attribution) {
+      const { data } = attribution.wake;
+      if (!attribution.hasNewerUserInput && (data.suppressReplyNotification || (data.wakeId && this.isWakeNotified(data.wakeId)))) {
         return null;
       }
+      if (data.wakeId) this.markWakeNotified(data.wakeId);
+      const scheduled = data.eventKind === "main_scheduled_checkin";
+      decorated.urgency = data.wakeUrgency ?? (scheduled ? "normal" : "high");
+      if (!scheduled || decorated.urgency !== "normal") decorated.soundOverride = true;
+      else delete decorated.soundOverride;
+      if (data.situationId) decorated.dedupeKey = `situation:${data.situationId}`;
     }
-    if (wakeId) this.markWakeNotified(wakeId);
-    const decorated: MainSessionNotificationEvent = {
-      ...event,
-      urgency: wake.data.wakeUrgency ?? "high",
-      soundOverride: true,
-      ...(wake.data.situationId ? { dedupeKey: `situation:${wake.data.situationId}` } : {}),
-    };
+    if (privateTurn) {
+      decorated.privateContext = true;
+      decorated.summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH;
+      delete decorated.topicTitle;
+    }
     this.#host.recordSelfNotification?.(decorated.summary);
     return decorated;
   }
@@ -190,15 +281,20 @@ export class AssistantProactiveWakeService {
     title: string;
     summary: string;
     isCritical?: boolean;
+    privateContext?: boolean;
   }): void {
-    const cleanTitle = this.#host.redact(input.title).trim();
-    const cleanSummary = this.#host.redact(input.summary).trim();
-    const combined = cleanSummary.includes(cleanTitle) ? cleanSummary : `${cleanTitle}：${cleanSummary}`;
+    let summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH;
+    if (input.privateContext !== true) {
+      const cleanTitle = this.#host.redact(input.title).trim();
+      const cleanSummary = this.#host.redact(input.summary).trim();
+      summary = (cleanSummary.includes(cleanTitle) ? cleanSummary : `${cleanTitle}：${cleanSummary}`).slice(0, 120);
+    }
     const event: MainSessionNotificationEvent = {
       id: `asst-alert-${randomUUID()}`,
       kind: "assistant_alert",
       topicId: input.topicId && input.topicId !== "root" ? input.topicId : "root",
-      summary: combined.slice(0, 120),
+      summary,
+      ...(input.privateContext === true ? { privateContext: true } : {}),
       urgency: input.isCritical ? "critical" : "high",
       soundOverride: true,
       ...(input.isCritical ? { breakthroughForeground: true } : {}),
@@ -217,7 +313,14 @@ export class AssistantProactiveWakeService {
     return findActiveProactiveWakeInDescending(page.items) !== null;
   }
 
-  async executeWake(input: ExecuteProactiveWakeInput): Promise<ExecuteProactiveWakeOutcome> {
+  executeWake(input: ExecuteProactiveWakeInput): Promise<ExecuteProactiveWakeOutcome> {
+    // Repeat admissions must see the preceding commit, even when two connector callbacks overlap.
+    return input.dedupeExactKey
+      ? this.#exactWakeQueue.enqueue(input.dedupeExactKey, () => this.#executeWake(input))
+      : this.#executeWake(input);
+  }
+
+  async #executeWake(input: ExecuteProactiveWakeInput): Promise<ExecuteProactiveWakeOutcome> {
     if (this.#closed) return { status: "skipped" };
     if (!this.#host.canMutateState()) return { status: "deferred_by_gate" };
 
@@ -226,7 +329,15 @@ export class AssistantProactiveWakeService {
     const hasFreshRuleMatch = matchedRuleIds.length > 0;
     const sampleEvent = input.events[input.events.length - 1];
     const triggerChatId = sampleEvent?.messageMeta?.chatId?.trim() || undefined;
-    const isCrossSourceDup = !input.isCritical && this.#isCrossSourceDuplicate(input, now);
+    const isCrossSourceDup = (Boolean(input.dedupeExactKey) || !input.isCritical) && this.#isCrossSourceDuplicate(input, now);
+    const isPrivateHealth = input.privateContext === true || input.digest.appId === "apple-health";
+    const notification = {
+      situationId: input.situationId,
+      isCritical: input.isCritical,
+      privateContext: isPrivateHealth,
+      title: isPrivateHealth ? "Kulo" : input.title,
+      summary: isPrivateHealth ? NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH : input.summary,
+    };
 
     // 1. Resolve target topic deterministically before entering per-topic queue.
     const [assistantSnap, stateSnap] = await Promise.all([
@@ -241,6 +352,32 @@ export class AssistantProactiveWakeService {
     }
 
     const priorSit = assistantSnap.situations?.[input.situationId];
+    const candidateTopicId = isPrivateHealth
+      ? (input.matchedRules[0]?.targetTopicId ?? "root")
+      : this.#pickCandidateTopicId(input.matchedRules, priorSit?.linkedTopicId, stateSnap);
+    const boundTopic = stateSnap?.topics?.[candidateTopicId];
+    const healthTargetIsLive = (topic?: TopicSummary) => Boolean(
+      topic && topic.deletedAt === undefined && !topic.archived && !topic.archivedFromRoot
+      && topic.conversationId === boundTopic?.conversationId,
+    );
+    if (isPrivateHealth && (!healthTargetIsLive(boundTopic) || input.isHealthEpochCurrent?.() === false)) return { status: "skipped" };
+    const validatePrivate: PrivateAdmissionCheck | undefined = isPrivateHealth ? async (tx, doc, at, afterDelivery) => {
+      const state = await tx.doc(KuloStateDoc);
+      if (this.#closed || !this.#host.canMutateState() || !healthTargetIsLive(state.topics?.[candidateTopicId]) ||
+          state.conversationToTopic?.[String(boundTopic?.conversationId)] !== candidateTopicId || input.isHealthEpochCurrent?.() === false ||
+          !isAssistantSourceEnabled(doc, input.digest.appId) || doc.mutedApps.includes(input.digest.appId)) return "skipped";
+      if (!canAdmitHealthWatchRules(doc, input.matchedRules, input.events, candidateTopicId, at, afterDelivery)) return "health_rules_changed";
+    } : undefined;
+    const stableWakeId = isPrivateHealth && input.dedupeExactKey ? healthWakeId(input.dedupeExactKey) : undefined;
+    const replay = (wakeId: string, deliveredRuleIds: readonly string[]) => {
+      this.#recordRecentWake(input, this.#now());
+      return { status: "woken" as const, topicId: candidateTopicId, wakeId, deliveredRuleIds };
+    };
+    // SQLite receipts follow the durable admission. Repair a crash between stores before optional alerts or rule consumption.
+    if (stableWakeId && boundTopic && !isCrossSourceDup) {
+      const prior = await this.#host.harness.commit(tx => committedHealthWatchRuleIds(tx, boundTopic.conversationId as ConversationId, stableWakeId), BACKGROUND_CONTEXT);
+      if (prior) return replay(stableWakeId, prior);
+    }
     const cooledDown =
       !input.isCritical &&
       !hasFreshRuleMatch &&
@@ -249,45 +386,34 @@ export class AssistantProactiveWakeService {
 
     // Cooldown or cross-source duplicate: update right-rail card only, no chat spam or duplicate popup.
     if (cooledDown || isCrossSourceDup) {
-      await this.#upsertAlertCardOnly(input, { markRulesTriggered: false });
+      await this.#upsertAlertCardOnly(input, { markRulesTriggered: false, validatePrivate });
       return { status: isCrossSourceDup ? "deduplicated" : "cooled_down" };
     }
 
     // Active voice call: defer text chat wake; update card, and still breakthrough for critical safety.
     if (this.#host.isVoiceCallActive()) {
-      await this.#upsertAlertCardOnly(input, { markRulesTriggered: input.isCritical });
-      if (input.isCritical) {
-        this.emitCardAlertNotification({
-          situationId: input.situationId,
-          topicId: this.#pickCandidateTopicId(input.matchedRules, priorSit?.linkedTopicId, stateSnap),
-          title: input.title,
-          summary: input.summary,
-          isCritical: true,
-        });
+      const saved = await this.#upsertAlertCardOnly(input, { markRulesTriggered: input.isCritical, validatePrivate });
+      if (typeof saved === "string") return { status: saved };
+      if (input.isCritical && (saved || !isPrivateHealth)) {
+        this.emitCardAlertNotification({ ...notification, topicId: candidateTopicId });
       }
       return { status: "deferred_by_voice" };
     }
 
     // Cloud usage cap gate: if main model is cloud and capped, downgrade to card + immediate fallback alert.
     if (await this.#host.shouldSkipCloudWake()) {
-      const targetTopicId = this.#pickCandidateTopicId(input.matchedRules, priorSit?.linkedTopicId, stateSnap);
       const saved = await this.#upsertAlertCardOnly(input, {
         markRulesTriggered: true,
         recordWokenAt: now,
+        validatePrivate,
       });
+      if (typeof saved === "string") return { status: saved };
       if (!saved) return { status: "dismissed" };
       this.#recordRecentWake(input, now);
-      this.emitCardAlertNotification({
-        situationId: input.situationId,
-        topicId: targetTopicId,
-        title: input.title,
-        summary: input.summary,
-        isCritical: input.isCritical,
-      });
-      return { status: "fallback_notified", topicId: targetTopicId, reason: "usage_capped" };
+      this.emitCardAlertNotification({ ...notification, topicId: candidateTopicId });
+      return { status: "fallback_notified", topicId: candidateTopicId, reason: "usage_capped" };
     }
 
-    const candidateTopicId = this.#pickCandidateTopicId(input.matchedRules, priorSit?.linkedTopicId, stateSnap);
     type TopicAttemptOutcome = ExecuteProactiveWakeOutcome | { status: "fallback_root" };
 
     const executeForTopic = async (requestedTopicId: string): Promise<TopicAttemptOutcome> =>
@@ -297,6 +423,7 @@ export class AssistantProactiveWakeService {
 
         const freshState = await this.#host.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
         const freshTopic = freshState?.topics?.[requestedTopicId];
+        if (isPrivateHealth && !healthTargetIsLive(freshTopic)) return { status: "skipped" } as const;
         if (requestedTopicId !== "root" && (!freshTopic || freshTopic.deletedAt !== undefined || freshTopic.archivedFromRoot)) {
           return { status: "fallback_root" } as const;
         }
@@ -320,6 +447,10 @@ export class AssistantProactiveWakeService {
         try {
           watched = await this.#host.resolveWatchedTopic(requestedTopicId, BACKGROUND_CONTEXT);
         } catch (err) {
+          if (isPrivateHealth) {
+            if (err instanceof ProjectError && (err.status === 404 || err.code === "conversation_missing")) return { status: "skipped" };
+            throw err;
+          }
           if (requestedTopicId !== "root" && err instanceof ProjectError) {
             return { status: "fallback_root" } as const;
           }
@@ -331,15 +462,19 @@ export class AssistantProactiveWakeService {
 
         const effectiveTopicId = requestedTopicId;
         const targetConvId = Number(watched.conversation.id);
-        const wakeId = `wake-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        const wakeEnvelope = this.#buildWakeEnvelope(input);
+        const wakeId = stableWakeId ?? `wake-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        const wakeEnvelope = input.wakeEnvelopeOverride ?? this.#buildWakeEnvelope(input);
         const preloadTools = readOnlyToolsForWakeSource(input.digest.appId);
 
         const committed = await this.#host.harness.commit(async (tx) => {
+          if (stableWakeId) {
+            const prior = await committedHealthWatchRuleIds(tx, watched.conversation.id, stableWakeId);
+            if (prior) return { kind: "replayed" as const, deliveredRuleIds: prior };
+          }
           const doc = await tx.doc(AssistantDoc);
           const state = await tx.doc(KuloStateDoc);
           ensureAssistantState(doc);
-          ensureDefaultRootTopic(state, this.#host.agentName());
+          if (!isPrivateHealth) ensureDefaultRootTopic(state, this.#host.agentName());
           if (!isAssistantSourceEnabled(doc, input.digest.appId) || doc.mutedApps.includes(input.digest.appId)) {
             return { kind: "skipped" as const };
           }
@@ -362,6 +497,10 @@ export class AssistantProactiveWakeService {
           }
 
           const liveTopic = state.topics?.[effectiveTopicId];
+          if (isPrivateHealth && (!healthTargetIsLive(liveTopic) || liveTopic?.conversationId !== targetConvId ||
+              state.conversationToTopic?.[String(targetConvId)] !== effectiveTopicId)) {
+            return { kind: "skipped" as const };
+          }
           if (!liveTopic || liveTopic.deletedAt !== undefined || Number(liveTopic.conversationId) !== targetConvId) {
             return { kind: "retry_root" as const };
           }
@@ -381,34 +520,12 @@ export class AssistantProactiveWakeService {
             }
           }
 
-          const existingAtSit = doc.items.find((item) => item.situationId === input.situationId);
-          const cardProtected = Boolean(existingAtSit && isAssistantDecisionItem(existingAtSit));
-          if (!cardProtected) {
-            upsertAssistantCardInDoc(doc, {
-              situationId: input.situationId,
-              situationKey: input.situationKey,
-              kind: "alert",
-              sourceApp: input.digest.appId,
-              sourceLabel: input.digest.appLabel,
-              ...(input.envName ? { envName: input.envName } : {}),
-              title: input.title,
-              summary: input.summary,
-              ...(effectiveTopicId !== "root" ? { linkedTopicId: effectiveTopicId } : {}),
-              ...(input.snapshotRef ? { snapshotRef: input.snapshotRef } : {}),
-              lastWokenAt: ts,
-              now: ts,
-            });
-          } else {
-            recordSituationWokenInDoc(doc, input.situationId, ts, effectiveTopicId);
-          }
-
+          const denied = await validatePrivate?.(tx, doc, ts);
+          if (denied) return { kind: denied };
+          const itemsChanged = updateWakeCard(doc, input, ts, ts, effectiveTopicId);
           if (matchedRuleIds.length > 0) {
             recordWatchRulesTriggeredInDoc(doc, matchedRuleIds, ts);
           }
-
-          const itemsChanged = !cardProtected
-            ? { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) }
-            : undefined;
 
           if (isPaused || hasFailedPendingInbox) {
             return {
@@ -434,6 +551,8 @@ export class AssistantProactiveWakeService {
                 suppressReplyNotification: input.isCritical,
                 ...(triggerChatId ? { triggerChatId } : {}),
                 triggerSourceApp: input.digest.appId,
+                ...(isPrivateHealth ? { privateContext: true } : {}),
+                ...(stableWakeId ? { healthWatchRuleIds: matchedRuleIds } : {}),
                 createdAt: ts,
               },
             },
@@ -447,9 +566,9 @@ export class AssistantProactiveWakeService {
           };
         }, BACKGROUND_CONTEXT);
 
-        if (committed.kind === "skipped") return { status: "skipped" } as const;
-        if (committed.kind === "dismissed") return { status: "dismissed" } as const;
-        if (committed.kind === "cooled_down") return { status: "cooled_down" } as const;
+        if (committed.kind === "replayed") return replay(wakeId, committed.deliveredRuleIds);
+        if (committed.kind === "skipped" || committed.kind === "health_rules_changed" ||
+            committed.kind === "dismissed" || committed.kind === "cooled_down") return { status: committed.kind };
         if (committed.kind === "retry_root") return { status: "fallback_root" } as const;
 
         if (committed.itemsChanged) {
@@ -459,13 +578,7 @@ export class AssistantProactiveWakeService {
 
         if (committed.kind === "fallback") {
           this.markWakeNotified(wakeId);
-          this.emitCardAlertNotification({
-            situationId: input.situationId,
-            topicId: effectiveTopicId,
-            title: input.title,
-            summary: input.summary,
-            isCritical: input.isCritical,
-          });
+          this.emitCardAlertNotification({ ...notification, topicId: effectiveTopicId });
           return { status: "fallback_notified", topicId: effectiveTopicId, reason: committed.reason } as const;
         }
 
@@ -473,25 +586,20 @@ export class AssistantProactiveWakeService {
 
         if (input.isCritical) {
           this.markWakeNotified(wakeId);
-          this.emitCardAlertNotification({
-            situationId: input.situationId,
-            topicId: effectiveTopicId,
-            title: input.title,
-            summary: input.summary,
-            isCritical: true,
-          });
+          this.emitCardAlertNotification({ ...notification, topicId: effectiveTopicId });
         } else if (committed.submissionId !== undefined) {
           this.#watchWakeFallback({
+            ...notification,
             submissionId: committed.submissionId,
             wakeId,
-            situationId: input.situationId,
             topicId: effectiveTopicId,
-            title: input.title,
-            summary: input.summary,
+            skipAssistantCard: input.skipAssistantCard,
+            allowFallback: validatePrivate && (() => this.#host.harness.commit(async tx =>
+              !await validatePrivate(tx, await tx.doc(AssistantDoc), this.#now(), true), BACKGROUND_CONTEXT)),
           });
         }
 
-        return { status: "woken", topicId: effectiveTopicId, wakeId } as const;
+        return { status: "woken", topicId: effectiveTopicId, wakeId, ...(stableWakeId ? { deliveredRuleIds: matchedRuleIds } : {}) } as const;
       });
 
     const firstOutcome = await executeForTopic(candidateTopicId);
@@ -535,8 +643,8 @@ export class AssistantProactiveWakeService {
 
   async #upsertAlertCardOnly(
     input: ExecuteProactiveWakeInput,
-    options: { markRulesTriggered: boolean; recordWokenAt?: number },
-  ): Promise<boolean> {
+    options: { markRulesTriggered: boolean; recordWokenAt?: number; validatePrivate?: PrivateAdmissionCheck },
+  ): Promise<boolean | "health_rules_changed" | "skipped"> {
     const matchedRuleIds = input.matchedRules.map((r) => r.id);
     const committed = await this.#host.harness.commit(async (tx) => {
       const doc = await tx.doc(AssistantDoc);
@@ -550,35 +658,18 @@ export class AssistantProactiveWakeService {
         return null;
       }
       const ts = this.#now();
-      const existingAtSit = doc.items.find((item) => item.situationId === input.situationId);
-      const cardProtected = Boolean(existingAtSit && isAssistantDecisionItem(existingAtSit));
-      if (!cardProtected) {
-        upsertAssistantCardInDoc(doc, {
-          situationId: input.situationId,
-          situationKey: input.situationKey,
-          kind: "alert",
-          sourceApp: input.digest.appId,
-          sourceLabel: input.digest.appLabel,
-          ...(input.envName ? { envName: input.envName } : {}),
-          title: input.title,
-          summary: input.summary,
-          ...(input.snapshotRef ? { snapshotRef: input.snapshotRef } : {}),
-          ...(options.recordWokenAt !== undefined ? { lastWokenAt: options.recordWokenAt } : {}),
-          now: ts,
-        });
-      } else if (options.recordWokenAt !== undefined) {
-        recordSituationWokenInDoc(doc, input.situationId, options.recordWokenAt);
-      }
+      const denied = await options.validatePrivate?.(tx, doc, ts);
+      if (denied) return denied;
+      const itemsChanged = updateWakeCard(doc, input, ts, options.recordWokenAt);
       if (options.markRulesTriggered && matchedRuleIds.length > 0) {
         recordWatchRulesTriggeredInDoc(doc, matchedRuleIds, ts);
       }
-      return !cardProtected
-        ? { revision: doc.assistantRevision, items: selectActiveAssistantItems(doc.items, ts) }
-        : { revision: doc.assistantRevision, items: null };
+      return { itemsChanged };
     }, BACKGROUND_CONTEXT);
     if (!committed) return false;
-    if (committed.items) {
-      this.#host.onItemsChanged(committed.revision, committed.items);
+    if (typeof committed === "string") return committed;
+    if (committed.itemsChanged) {
+      this.#host.onItemsChanged(committed.itemsChanged.revision, committed.itemsChanged.items);
     }
     return true;
   }
@@ -616,13 +707,10 @@ export class AssistantProactiveWakeService {
 
   #isCrossSourceDuplicate(input: ExecuteProactiveWakeInput, now: number): boolean {
     this.#pruneRecentWakes(now);
-    const thread = (input.digest.threadHint ?? input.events[input.events.length - 1]?.messageMeta?.chatId ?? "").trim().toLowerCase();
-    const text = normalizeDigestText(`${input.title} ${input.summary} ${input.digest.digest} ${input.events[input.events.length - 1]?.body ?? ""}`);
-    const senderTokens = extractMatchTokens(
-      [input.events[input.events.length - 1]?.sender, input.events[input.events.length - 1]?.title, input.digest.threadHint].filter(Boolean).join(" "),
-    );
-    for (const prev of this.#recentWakes) {
-      if (!isSameAssistantAppFamily(prev.appId, input.digest.appId)) continue;
+    if (input.dedupeExactKey) return this.#recentWakes.some((prev) => prev.dedupeExactKey === input.dedupeExactKey);
+    const { threadHint: thread, normalizedText: text, senderTokens } = fuzzyWakeFingerprint(input);
+    for (const { fuzzy: prev } of this.#recentWakes) {
+      if (!prev || !isSameAssistantAppFamily(prev.appId, input.digest.appId)) continue;
       if (thread.length >= 2 && prev.threadHint === thread && hasSharedContentSubstring(text, prev.normalizedText, 4)) {
         return true;
       }
@@ -639,18 +727,10 @@ export class AssistantProactiveWakeService {
 
   #recordRecentWake(input: ExecuteProactiveWakeInput, now: number): void {
     this.#pruneRecentWakes(now);
-    const threadHint = (input.digest.threadHint ?? input.events[input.events.length - 1]?.messageMeta?.chatId ?? "").trim().toLowerCase();
-    const normalizedText = normalizeDigestText(`${input.title} ${input.summary} ${input.digest.digest} ${input.events[input.events.length - 1]?.body ?? ""}`);
-    const senderTokens = extractMatchTokens(
-      [input.events[input.events.length - 1]?.sender, input.events[input.events.length - 1]?.title, input.digest.threadHint].filter(Boolean).join(" "),
-    );
     this.#recentWakes.push({
-      appId: input.digest.appId,
-      threadHint,
-      senderTokens,
-      normalizedText,
+      dedupeExactKey: input.dedupeExactKey,
+      fuzzy: input.dedupeExactKey ? undefined : fuzzyWakeFingerprint(input),
       wokenAt: now,
-      isCritical: input.isCritical,
     });
     if (this.#recentWakes.length > MAX_RECENT_WAKES) {
       this.#recentWakes.splice(0, this.#recentWakes.length - MAX_RECENT_WAKES);
@@ -694,15 +774,26 @@ export class AssistantProactiveWakeService {
     topicId: string;
     title: string;
     summary: string;
+    privateContext?: boolean;
+    skipAssistantCard?: boolean;
+    allowFallback?: () => Promise<boolean>;
   }): void {
-    const emitFallback = () => {
+    const emitFallback = async () => {
       if (this.#closed || this.isWakeNotified(params.wakeId)) return;
+      if (params.allowFallback) {
+        const allowed = await params.allowFallback().catch(() => {
+          if (!this.#closed) console.warn("[KuloAssistant] Could not verify health notification eligibility");
+          return false;
+        });
+        if (!allowed || this.#closed || this.isWakeNotified(params.wakeId)) return;
+      }
       this.markWakeNotified(params.wakeId);
       this.emitCardAlertNotification({
         situationId: params.situationId,
         topicId: params.topicId,
         title: params.title,
         summary: params.summary,
+        privateContext: params.privateContext,
         isCritical: false,
       });
     };
@@ -744,19 +835,17 @@ export class AssistantProactiveWakeService {
       if (this.#closed) return;
 
       if (result === "timeout" || result.status === "unanswered") {
-        emitFallback();
-        return;
+        return emitFallback();
       }
+      if (result.status === "done" && params.skipAssistantCard && params.privateContext) return;
 
       // On `status === "done"`, `HubTopicManager.refreshContent` normally emits the upgraded reply notification.
       // Wait briefly in case the woken turn produced only an L2 card / empty text with no `reply_completed` event.
       const completed = await this.#sleepWithAbort(this.#postDoneGraceMs);
       if (completed && !this.isWakeNotified(params.wakeId)) {
-        emitFallback();
+        return emitFallback();
       }
-    })().catch(() => {
-      emitFallback();
-    });
+    })().catch(emitFallback);
 
     this.#fallbackWaiters.add(task);
     void task.finally(() => {

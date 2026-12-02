@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ClientToHubMessage, HubToClientMessage, TicketCardView } from "@kulo/protocol";
+import { PUSH_CONFIG_UPDATED_EVENT } from "./features/settings/apns-api";
 import { useKuloHubConnection } from "./kulo-api";
 
 const hooks = vi.hoisted(() => ({
@@ -89,6 +90,17 @@ async function mountConnection() {
   await vi.advanceTimersByTimeAsync(0);
   return TestSocket.connections[0]!;
 }
+
+it("delivers push configuration updates from the active Hub socket, with or without a timestamp", async () => {
+  const socket = await mountConnection();
+  socket.open();
+  const updated = vi.fn();
+  window.addEventListener(PUSH_CONFIG_UPDATED_EVENT, updated);
+  for (const updatedAt of [1234, undefined]) {
+    socket.onmessage?.({ data: JSON.stringify({ type: "hub.push_config_updated", updatedAt }) });
+  }
+  expect(updated.mock.calls.map(([event]) => event.detail)).toEqual([{ updatedAt: 1234 }, { updatedAt: undefined }]);
+});
 
 it("recovers a missing ticket revision once, resumes deltas after sync and reconnect, and accepts legacy full boards", async () => {
   const first = await mountConnection();

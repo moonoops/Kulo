@@ -11,6 +11,9 @@ import {
   type BuiltinThinkingEffort, type ChatDisplayItem, type ConversationSearchInput,
   type LiveStreamState, type MainSessionNotificationEvent, type TicketRecord, type TopicSummary,
 } from "@kulo/protocol";
+import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
+import { NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH } from "./assistant-state.js";
+import { HEALTH_PRIVATE_TOOL_NAMES, marksPrivateHealthTurn, startsTranscriptTurn } from "./builtin-memory-entries.js";
 import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
 import { chatReceiptData, queuedChatEntries } from "./chat-submissions.js";
 import { abortConversationSafely } from "./conversation-abort.js";
@@ -38,6 +41,28 @@ import type { KuloVoiceCalls } from "./voice-calls.js";
 
 function cloneJson<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T;
+}
+
+function isLatestTurnPrivateHealth(entries: readonly EntryRecord[]): boolean {
+  let sawTurn = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    const endsTurn = isNonToolCallAssistantEntry(entry);
+    if (endsTurn && sawTurn) break;
+    if (marksPrivateHealthTurn(entry)) return true;
+    // Ignore trailing bookkeeping, but stop at the prior reply once a new turn has begun.
+    sawTurn ||= endsTurn || startsTranscriptTurn(entry);
+  }
+  return false;
+}
+
+function redactHealthToolSteps(messages: ChatDisplayItem[]): ChatDisplayItem[] {
+  return messages.map(item => {
+    if (!item.toolCalls?.some(call => HEALTH_PRIVATE_TOOL_NAMES.has(call.name))) return item;
+    return { ...item, toolCalls: item.toolCalls.map(call => HEALTH_PRIVATE_TOOL_NAMES.has(call.name)
+      ? { id: call.id, name: call.name, argsSummary: "", actionMeta: call.actionMeta }
+      : call) };
+  });
 }
 
 export interface WatchedTopicCache {
@@ -120,7 +145,17 @@ export class HubTopicManager {
   #topicAutoArchiveRun: Promise<TopicSummary[]> | null = null;
 
   constructor(deps: HubTopicManagerDeps) {
-    this.#deps = deps;
+    const projection = deps.projection;
+    this.#deps = { ...deps, projection: {
+      hydrateMessages: async (...args) => redactHealthToolSteps(await projection.hydrateMessages(...args)),
+      projectTopicMessages: (...args) => redactHealthToolSteps(projection.projectTopicMessages(...args)),
+      projectTopicLiveState: (...args) => {
+        const live = projection.projectTopicLiveState(...args);
+        return { ...live, activeTools: live.activeTools.map(tool => HEALTH_PRIVATE_TOOL_NAMES.has(tool.name)
+          ? { callId: tool.callId, name: tool.name, actionMeta: tool.actionMeta }
+          : tool) };
+      },
+    } };
     this.#topicTitles = new KuloTopicTitles({
       harness: deps.harness,
       agent: () => deps.orchestrator.resolveAgent(),
@@ -701,14 +736,8 @@ export class HubTopicManager {
     const convId = Number(cache.conversation.id);
     const messages = this.#deps.projection.projectTopicMessages(value, convId);
     cache.messages = messages;
-    const latestPreview = summarizeTopicPreview(messages);
-    if (latestPreview) this.#topicPreviewCache.set(cache.topicId, latestPreview);
     const wasBusy = cache.live.busy;
     cache.live = redactCredentialData(this.#deps.projection.projectTopicLiveState(value, convId, cache.conversation), (text) => this.#deps.connectionManager.redact(text));
-    if (wasBusy && !cache.live.busy) {
-      this.recordTopicActivity(cache.topicId, latestPreview, convId);
-      this.#deps.onTopicIdle?.(cache.topicId, convId, cache.live, value);
-    }
     if (!cache.live.busy && value.entries.some((entry) => CompactionEntry.is(entry))) {
       void this.#deps.contextCompaction.pruneCommittedBaseline(cache.conversation.id, BACKGROUND_CONTEXT, false).catch(() => {});
     }
@@ -722,8 +751,6 @@ export class HubTopicManager {
       redact: (text) => this.#deps.connectionManager.redact(text),
     });
     cache.notificationBaseline = notification.next;
-    this.#deps.voiceCalls.topicUpdated(cache.topicId, messages, cache.live);
-    this.#topicTitles.observe(cache.topicId, messages, cache.live.busy || Boolean(cache.live.runFailure));
     const recovering = this.#deps.runtimeGates.isRecovering();
     const decoratedNotification =
       notification.event && !recovering
@@ -731,6 +758,17 @@ export class HubTopicManager {
             ? this.#deps.decorateNotification(notification.event, value.entries, cache.notificationBaseline.lastVisibleAssistantId)
             : notification.event)
         : null;
+    const preview = summarizeTopicPreview(messages);
+    const latestPreview = isLatestTurnPrivateHealth(value.entries) || decoratedNotification?.privateContext
+      ? { ...preview, preview: NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH }
+      : preview;
+    if (latestPreview) this.#topicPreviewCache.set(cache.topicId, latestPreview);
+    if (wasBusy && !cache.live.busy) {
+      this.recordTopicActivity(cache.topicId, latestPreview, convId);
+      this.#deps.onTopicIdle?.(cache.topicId, convId, cache.live, value);
+    }
+    this.#deps.voiceCalls.topicUpdated(cache.topicId, messages, cache.live);
+    this.#topicTitles.observe(cache.topicId, messages, cache.live.busy || Boolean(cache.live.runFailure));
     for (const listener of this.#deps.listeners) {
       listener.onTopicView?.(cache.topicId, messages, cache.live, convId);
       if (cache.topicId === "root") listener.onRootView?.(messages, cache.live);
@@ -769,7 +807,10 @@ export class HubTopicManager {
     return topics.map((topic) => {
       const cached = this.#topicPreviewCache.get(topic.id);
       if (!cached) return topic;
-      if (topic.lastMessagePreview && (topic.lastMessageAt ?? 0) >= (cached.at ?? 0)) return topic;
+      const storedAt = topic.lastMessageAt ?? 0;
+      const cachedAt = cached.at ?? 0;
+      if (topic.lastMessagePreview && (storedAt > cachedAt ||
+        (storedAt === cachedAt && cached.preview !== NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH))) return topic;
       return { ...topic, lastMessagePreview: cached.preview, ...(cached.at ? { lastMessageAt: cached.at } : {}) };
     });
   }

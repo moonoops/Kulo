@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { defineDoc, type JsonObject } from "@earendil-works/pi-durable";
 import {
   APPLE_HEALTH_CATEGORIES,
+  AppleHealthExtConfigSchema,
   compareAssistantItems,
   defaultAssistantItemTtlMs,
   isAssistantDecisionItem,
   isAssistantItemExpired,
   MAX_ASSISTANT_WATCH_RULES,
   type AmbientLocalEngine,
+  type AppleHealthExtConfig,
   type AppleHealthOwnerConfig,
   type AssistantDismissTarget,
   type AssistantItemKind,
@@ -50,6 +52,7 @@ export type AssistantDurableState = {
   backgroundModel: AssistantBackgroundModelPersisted;
   spark?: { enabled: boolean };
   appleHealth?: AppleHealthOwnerConfig;
+  appleHealthExt?: AppleHealthExtConfig;
   homeAssistant?: {
     enabled: boolean;
     baseUrl?: string;
@@ -68,6 +71,12 @@ export function defaultAppleHealthConfig(): AppleHealthOwnerConfig {
   return { enabled: false, aiAccessEnabled: false, retentionDays: 90, allowedCategories: [...APPLE_HEALTH_CATEGORIES] };
 }
 
+export function defaultAppleHealthExtConfig(): AppleHealthExtConfig {
+  return AppleHealthExtConfigSchema.parse({});
+}
+
+export const NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH = "你有一条新的健康与训练更新";
+
 /**
  * Checks whether the specific source app/connector is enabled in AssistantDoc so Home Assistant
  * and Lark alerts still work when macOS Notification Center capture (`doc.enabled`) is off.
@@ -80,6 +89,9 @@ export function isAssistantSourceEnabled(
   if (appId === "home-assistant") return Boolean(doc.homeAssistant?.enabled);
   if (appId.startsWith("lark:")) return Boolean(doc.lark?.enabled);
   const norm = appId.trim().toLowerCase();
+  if (norm === "apple-health" || norm === "com.apple.health") {
+    return Boolean(doc.appleHealth?.enabled && doc.appleHealth?.aiAccessEnabled && doc.appleHealthExt?.sourceState !== "owner_paused");
+  }
   if (norm === "com.readdle.sparkdesktop" || norm === "com.readdle.sparkdesktop.appstore") {
     return Boolean(doc.spark?.enabled || doc.enabled);
   }

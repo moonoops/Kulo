@@ -1,0 +1,12 @@
+{
+  "protocolVersion": 2,
+  "activationNonce": "example-activation-nonce-01",
+  "consentRevision": 0,
+  "clearEpoch": 0,
+  "idempotencyKey": "example-health-activate-01",
+  "deviceName": "Example iPhone",
+  "deviceModel": "iPhone",
+  "platformVersion": "26.1",
+  "timezone": "UTC",
+  "enableAiByDefault": true
+}

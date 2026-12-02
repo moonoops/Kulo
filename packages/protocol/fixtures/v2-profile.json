@@ -1,0 +1,104 @@
+{
+  "subjective": {
+    "goals": [
+      {
+        "id": "example-goal-01",
+        "category": "endurance",
+        "summary": "Average 150 minutes of cardio a week.",
+        "targetMetric": "weeklyCardioMinutesAvg4w",
+        "targetValue": 150,
+        "targetDate": "2027-02-01",
+        "status": "active",
+        "updatedAt": 1795982400000
+      }
+    ],
+    "injuries": [
+      {
+        "id": "example-injury-01",
+        "bodyPart": "left_wrist",
+        "description": "Sore during loaded wrist extension.",
+        "contraindications": [
+          "push_ups"
+        ],
+        "status": "recovering",
+        "notedAt": "2026-12-01"
+      }
+    ],
+    "trainingSplit": "Two runs and one strength session per week.",
+    "preferredActivities": [
+      "running",
+      "strength_training"
+    ],
+    "sleepPreference": {
+      "targetBedtime": "22:30",
+      "targetWakeTime": "06:30",
+      "targetDurationMin": 480
+    },
+    "dietNotes": "Prefers a light breakfast before running.",
+    "customNotes": [
+      {
+        "id": "example-note-01",
+        "text": "The weekend run is easiest to schedule.",
+        "updatedAt": 1796158800000
+      }
+    ]
+  },
+  "objective": {
+    "birthYear": 1990,
+    "biologicalSex": "not_set",
+    "latestWeightKg": 66,
+    "latestBodyFatPct": 22.5,
+    "latestHeightCm": 171.5,
+    "latestBmi": 22.4,
+    "estimatedMaxHrBpm": 182,
+    "rhrBaseline30d": 58,
+    "hrvBaseline30d": 48.5,
+    "sleepMidpointBaseline30d": "02:30",
+    "weeklyCardioMinutesAvg4w": 128,
+    "weeklyHardSetsByMuscle4w": {
+      "quadriceps": 6
+    },
+    "keyLiftE1rmKg": {
+      "squat": {
+        "value": 70,
+        "date": "2026-11-29"
+      }
+    },
+    "recomputedAt": 1796155260000
+  },
+  "subjectiveVersion": 2,
+  "objectiveVersion": 1,
+  "updatedAt": 1796158800000,
+  "updatedBy": "owner_ios",
+  "revisions": [
+    {
+      "version": 2,
+      "changedBy": "owner_ios",
+      "changeSummary": "updated_profile_preferences",
+      "createdAt": 1796158800000
+    },
+    {
+      "version": 1,
+      "changedBy": "agent",
+      "changeSummary": "added_goals_1",
+      "createdAt": 1795982400000,
+      "subjective": {
+        "goals": [
+          {
+            "id": "example-goal-01",
+            "category": "endurance",
+            "summary": "Average 150 minutes of cardio a week.",
+            "targetMetric": "weeklyCardioMinutesAvg4w",
+            "targetValue": 150,
+            "targetDate": "2027-02-01",
+            "status": "active",
+            "updatedAt": 1795982400000
+          }
+        ],
+        "injuries": [],
+        "preferredActivities": [],
+        "customNotes": []
+      }
+    }
+  ]
+}

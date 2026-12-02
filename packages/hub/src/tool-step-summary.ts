@@ -64,6 +64,7 @@ const HOME_ASSISTANT_CONFIRM_ACTIONS = new Set([
 
 const PRIVATE_RESULT_TOOLS = new Set([
   "kulo_apple_health",
+  "kulo_health_write",
   "kulo_memory_recall",
   "kulo_memory_retain",
   "hindsight_recall",
@@ -351,7 +352,7 @@ function classifyCore(
     };
   }
 
-  if (name === "kulo_assistant_watch") {
+  if (name === "kulo_assistant_watch" || name === "kulo_main_checkin") {
     if (!hasArgs) return { category: "other", labelKey: "assistant_watch_write" };
     return action === "list"
       ? { category: "read", labelKey: "assistant_watch_read" }
@@ -415,6 +416,7 @@ function classifyCore(
   if (name === "kulo_assistant_event_read") return { category: "read", labelKey: "kulo_assistant_event_read" };
   if (name === "kulo_assistant_read") return { category: "read", labelKey: "kulo_assistant_read" };
   if (name === "kulo_apple_health") return { category: "read", labelKey: "connection_read", targetLabel: "Apple Health" };
+  if (name === "kulo_health_write") return { category: "write", labelKey: "kulo_health_write" };
   if (PROJECT_READ_TOOLS.has(name)) return { category: "read", labelKey: "kulo_projects_read" };
   if (SETTINGS_READ_TOOLS.has(name)) return { category: "read", labelKey: "kulo_settings_read" };
   if (name === "kulo_status" || name === "kulo_inspect" || name === "kulo_task_board") {

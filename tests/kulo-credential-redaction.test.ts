@@ -21,6 +21,7 @@ import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import {
   createCredentialRedactionExtension, redactCredentialData, scrubStoredConversationSecrets, wrapRedactedStorage,
 } from "../packages/hub/src/credential-redaction.js";
+import { withKuloCompactionModels } from "../packages/hub/src/compaction-redaction.js";
 
 const context = BACKGROUND_CONTEXT;
 const secret = "sensitive-history-value-98451";
@@ -1104,5 +1105,93 @@ describe("credential-safe durable history", () => {
     expect(outgoingJson).toContain("请看这张截图");
     expect(outgoingJson).toContain("Read image file [image/png].");
     expect(seedChat.id).toBe(chat.id);
+  });
+
+  it("ignores non-compaction-visible metadata in beforeCompact, delegates secret-bearing tool calls silently, and redacts compaction prompts in withKuloCompactionModels", async () => {
+    const redactAll = (text: string) => redactSensitiveText(text, [secret], { definiteOnly: true });
+    const onCompactionDeclined = vi.fn();
+    const summarizeRedacted = vi.fn(async (safeInput: { messages: unknown; instructions?: string }) => {
+      const serialized = JSON.stringify(safeInput);
+      expect(serialized).not.toContain(secret);
+      expect(serialized).not.toContain("opaque-tool-token-value");
+      expect(serialized).toContain("[已隐藏]");
+      return { summary: "redacted summary" };
+    });
+
+    const extension = createCredentialRedactionExtension(redactAll, {
+      onCompactionDeclined,
+      summarizeRedacted: summarizeRedacted as never,
+    });
+    const compaction = extension.hooks![2]!.handlers as {
+      beforeCompact: (input: unknown, api?: unknown, ctx?: unknown) => unknown;
+    };
+
+    // 1. Corrupt/non-raster images & native metadata URLs with ?sig= are NOT read by summarizers -> proceed synchronously.
+    const metadataOnlyMessages = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "普通用户消息" },
+          { type: "image", mimeType: "image/svg+xml", data: "not-a-raster-image" },
+        ],
+        timestamp: 1,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "普通模型回复" }],
+        kuloNativeContent: {
+          blocks: [{ type: "web_search_tool_result", content: [{ type: "web_search_result", url: "https://cdn.example.test/a?sig=raw_sig_value" }] }],
+        },
+        timestamp: 2,
+      },
+    ];
+    expect(compaction.beforeCompact({ entries: [], messages: metadataOnlyMessages, firstKept: 1 }, { conversationId: 1 }, context)).toBeUndefined();
+    expect(summarizeRedacted).not.toHaveBeenCalled();
+    expect(onCompactionDeclined).not.toHaveBeenCalled();
+
+    // 2. Compaction-visible secret or SECRET_FIELD toolCall argument delegates silently to summarizeRedacted.
+    const secretMessages = [
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: `包含 ${secret}` },
+          { type: "toolCall", id: "tc-1", name: "api_call", arguments: { token: "opaque-tool-token-value", id: "keep-id" } },
+        ],
+        timestamp: 3,
+      },
+    ];
+    const result = await compaction.beforeCompact(
+      { entries: [], messages: secretMessages, firstKept: 1, instructions: `focus ${secret}` },
+      { conversationId: 1, taskId: 9 },
+      context,
+    );
+    expect(result).toEqual({ summary: "redacted summary" });
+    expect(summarizeRedacted).toHaveBeenCalledTimes(1);
+    expect(onCompactionDeclined).not.toHaveBeenCalled();
+
+    // 3. Defense-in-depth: withKuloCompactionModels appends default focus and redacts compaction prompt text.
+    const seen: unknown[] = [];
+    const provider = fauxProvider({ provider: "compact-proxy", models: [{ id: "m1" }] });
+    provider.setResponses([
+      (input: TranscriptContext) => {
+        seen.push(input.messages);
+        return fauxAssistantMessage([fauxText("ok")]);
+      },
+    ]);
+    const baseModels = createModels();
+    baseModels.setProvider(provider.provider);
+    const wrapped = withKuloCompactionModels(baseModels, redactAll);
+    const model = wrapped.getModel("compact-proxy", "m1")!;
+    await wrapped.completeSimple(model, {
+      messages: [
+        { role: "system", content: "You are a context summarization assistant.\nOnly summarize.", timestamp: 1 },
+        { role: "user", content: [{ type: "text", text: `<conversation>\n[User]: ${secret}\n</conversation>` }], timestamp: 1 },
+      ],
+    });
+    expect(seen).toHaveLength(1);
+    const promptJson = JSON.stringify(seen[0]);
+    expect(promptJson).not.toContain(secret);
+    expect(promptJson).toContain("[已隐藏]");
+    expect(promptJson).toContain("Additional focus:");
   });
 });

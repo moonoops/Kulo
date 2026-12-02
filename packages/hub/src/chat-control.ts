@@ -42,6 +42,7 @@ function inferFallbackCoordinatorEventKind(content: InputSubmissionDraft["conten
   if (trimmed.startsWith("[KULO_HOST_ACTION_RESULT]")) return "host_action_result";
   if (trimmed.startsWith("[KULO_USER_TASK_INSTRUCTION]")) return "user_task_instruction";
   if (trimmed.startsWith("[KULO_ASSISTANT_WAKE]")) return "assistant_proactive_wake";
+  if (trimmed.startsWith("[KULO_MAIN_CHECKIN]")) return "main_scheduled_checkin";
   return "host_action_request";
 }
 
@@ -84,8 +85,10 @@ export async function submitAutomaticChatInput(
   if (!deferred) {
     return conversation.submit(tx, draft);
   }
-  // This is a live health check, not a result; the next watchdog tick checks fresh state after resume.
+  // Live schedule triggers recheck fresh state on the next tick after resume.
   if (entryKind === WorkerWatchdogEntry.kind) return undefined;
+  if (entryKind === CoordinatorEventEntry.kind &&
+      (draft.entry.data as { eventKind?: string } | undefined)?.eventKind === "main_scheduled_checkin") return undefined;
   if (draft.requestId && (deferred.some((item) => item.requestId === draft.requestId) || await tx.submissionByRequest(conversation.id, draft.requestId))) return undefined;
   deferred.push(JSON.parse(JSON.stringify(draft)) as InputSubmissionDraft);
   return undefined;

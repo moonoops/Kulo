@@ -28,7 +28,7 @@ import { KuloWorkingMemoryDoc, buildWorkingMemorySnapshot } from "../working-mem
 
 export type KuloPromptVersion = "v1" | "v2";
 
-const APPLE_HEALTH_PRIVACY_RULE = "Keep personal Apple Health values out of notification previews. Include them in `kulo_dispatch`, Worker briefs, or background memory notes only when the user explicitly requests that use.";
+const APPLE_HEALTH_PRIVACY_RULE = "Keep Apple Health metrics, injuries, and training records out of long-term memory, working memory, and notification previews. Share relevant summaries in `kulo_dispatch` or Worker briefs only on explicit request in this conversation. In normal chat, silently maintain user-mentioned goals, injuries, contraindications, and habits with `kulo_health_write`. Set up requested health alerts with `kulo_assistant_watch` and recurring check-ins with `kulo_main_checkin`.";
 
 /** Resolves the static prompt version from env/override (immutable per Hub boot for KV-cache stability). */
 export function resolvePromptVersion(raw = process.env.KULO_PROMPT_VERSION): KuloPromptVersion {

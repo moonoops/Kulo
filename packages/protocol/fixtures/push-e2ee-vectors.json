@@ -1,0 +1,423 @@
+{
+  "version": 1,
+  "pushKeyB64Url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "collapseCases": [
+    {
+      "kind": "hub",
+      "rawId": "evt-81",
+      "expected": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+    },
+    {
+      "kind": "blocked",
+      "rawId": "evt-81",
+      "expected": "blocked.h.ec164736f081e9e264402a9d8fd80117e8a4c2486907af65"
+    },
+    {
+      "kind": "blocked",
+      "rawId": "工单-42🔔",
+      "expected": "blocked.h.d86085522657120c057ecb13ee9b3c32c2eb15099407fa5e"
+    },
+    {
+      "kind": "hub",
+      "rawId": "话题-café-🧭",
+      "expected": "hub.h.552e302c45d09bf3ea15c0f15dbed0bf6569ed8d34c33fab"
+    },
+    {
+      "kind": "hub",
+      "rawId": "话题-café-🧭",
+      "expected": "hub.h.ebfa4b9e93acf40408eb8a65f348a8e9114d315ae0ca346a"
+    }
+  ],
+  "cases": [
+    {
+      "name": "alert-english",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 7,
+        "id": "a522a94f-4703-4548-a29a-b4e325b2b5d3",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e763100666978747572655f6b65792d3100370061353232613934662d343730332d343534382d613239612d623465333235623262356433006875622e682e613730343230383239353133333137653533373138303262656137643462633537393339666562383238383866366431",
+      "innerJson": "{\"kind\":\"reply_completed\",\"hubId\":\"hub-studio\",\"t\":\"Review complete\",\"b\":\"Your reply is ready.\\nOpen \\\"Release notes\\\" for details.\",\"dst\":{\"kind\":\"topic\",\"hubId\":\"hub-studio\",\"topicId\":\"topic-release\"}}",
+      "tagHex": "2d711cd631acf6896e54d8d1254e15cc",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "You have a new notification."
+          },
+          "category": "KULO_HUB_NOTIFICATION",
+          "badge": 1,
+          "sound": "default",
+          "interruption-level": "active",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "a522a94f-4703-4548-a29a-b4e325b2b5d3",
+          "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "fixture_key-1",
+            "kv": 7,
+            "iv": "gwIJKRs8L9MlUTdZ",
+            "ct": "012mH9Tq5dtLgeH1Iv7iQwqKv6xZUCQ86E25h-MuTglewEWgrZ03p_7wRAE5rzoo8vV1BhldC2lU778G4f-GmBUAnmHcoQ-cikW1l4ufg8-sV4QOLzSpoCc58AB_4GcyJqcvSSX9qcBdkhhqbBF_93ReGNdkF-QF_Xk9_P2F7zJPDzj9k_Uo8fpTI9QKscBGJRu4spghcgbKUlu6ULWQprKxaz6wIzdszE44Kbd_2mt7YN2zhsRdKLNnA_lue2D_HLc8tdvarwi9P8ItcRzWMaz2iW5U2NElThXM"
+          }
+        }
+      },
+      "innerBytes": 203,
+      "ctBytes": 219,
+      "ctChars": 292,
+      "apnsBytes": 690,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": true
+    },
+    {
+      "name": "alert-chinese-emoji-escapes",
+      "aad": {
+        "kid": "fixture_key-2",
+        "kv": 12,
+        "id": "2a77566f-a65f-40ad-800c-a8273077efe1",
+        "cid": "blocked.h.d86085522657120c057ecb13ee9b3c32c2eb15099407fa5e"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e763100666978747572655f6b65792d320031320032613737353636662d613635662d343061642d383030632d61383237333037376566653100626c6f636b65642e682e643836303835353232363537313230633035376563623133656539623363333263326562313530393934303766613565",
+      "innerJson": "{\"kind\":\"ticket_attention\",\"hubId\":\"hub-studio\",\"t\":\"任务待确认 🔔\",\"b\":\"第一行：\\\"准备好了吗？\\\"\\n第二行：路径 C:\\\\Review\\\\工单\\t已记录\\u0000\\u001f。\",\"st\":\"请确认下一步\",\"th\":\"task:工单-42🔔\",\"dst\":{\"kind\":\"task\",\"hubId\":\"hub-studio\",\"ticketId\":\"工单-42🔔\"}}",
+      "tagHex": "4679c912f31faa556a815335b3baa4d0",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "你有一条新通知。"
+          },
+          "category": "KULO_TICKET_ATTENTION",
+          "badge": 2,
+          "sound": "default",
+          "interruption-level": "time-sensitive",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "2a77566f-a65f-40ad-800c-a8273077efe1",
+          "cid": "blocked.h.d86085522657120c057ecb13ee9b3c32c2eb15099407fa5e",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "fixture_key-2",
+            "kv": 12,
+            "iv": "CL8XYpvHVq8oZd50",
+            "ct": "95QVsfXFtepatLSONbkbbxZKcTTbMv6ntLhP868BWjjps2LEhPOh_HFnoIt3wOu_FmCDYFvHG7YiLRBzfc5RzEHeOzUmXVLR6g40OlJyEOWhvEqhl503DDEbZDRu1jHeg5avPI6_vK2MJoECVG-G9MN-T3e5Fy2ZZChCx5lgkJ4mYf8aN_0K_6fpgV0Kpx6I0c3o6EwDUY2l-cV4ie0sxjF-dnPntqgP9grUURdJ9CfPknybjmKo3lYtn4yBIc5wFsbFTOKIM10gdB5tac2vf_eyMlw7K5YZRlwxs_yfQoGyF3RAS8rzkmAaIemTTKYTOdbjJ4jJgO4PKGnSOFd3GgXuRlKos0RgnYGHuXQysmH7DWdb49vmaXn2WipE3pvLYrLCJ4RAWVMiJauNuODMRnnJEvMfqlVqgVM1s7qk0A"
+          }
+        }
+      },
+      "innerBytes": 303,
+      "ctBytes": 319,
+      "ctChars": 426,
+      "apnsBytes": 833,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": true
+    },
+    {
+      "name": "background-sync-hint",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 1,
+        "id": "4b2ab40c-ce79-435b-a1cd-0fae7ac03ed0",
+        "cid": "hub.h.ebfa4b9e93acf40408eb8a65f348a8e9114d315ae0ca346a"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e763100666978747572655f6b65792d3100310034623261623430632d636537392d343335622d613163642d306661653761633033656430006875622e682e656266613462396539336163663430343038656238613635663334386138653931313464333135616530636133343661",
+      "innerJson": "{\"kind\":\"sync_hint\",\"badge\":0,\"clearedTopicId\":\"话题-café-🧭\",\"renewRelayToken\":true}",
+      "tagHex": "b7fd5c1c9e2942e4d9e9a31b4a871ac0",
+      "apns": {
+        "aps": {
+          "content-available": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "4b2ab40c-ce79-435b-a1cd-0fae7ac03ed0",
+          "cid": "hub.h.ebfa4b9e93acf40408eb8a65f348a8e9114d315ae0ca346a",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "fixture_key-1",
+            "kv": 1,
+            "iv": "yw0i4Am5D0AQTR2O",
+            "ct": "q2dw_G8oB6y4RI6dig0Idl2f7wHyVc8HKfJHrCof1AjXZhGjOduDjh-tiFvXsifcm18Y7SGgEfcoyNzrC_reOMG0FzI4Uv4CMEQeqxJyi2n3tz9nvbXlyuEKI7f9XByeKULk2emjG0qHGsA"
+          }
+        }
+      },
+      "innerBytes": 91,
+      "ctBytes": 107,
+      "ctChars": 143,
+      "apnsBytes": 387,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": true
+    },
+    {
+      "name": "inner-2683",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 1,
+        "id": "c13652c9-d0c9-4727-ae07-a5a36555df0b",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e763100666978747572655f6b65792d3100310063313336353263392d643063392d343732372d616530372d613561333635353564663062006875622e682e613730343230383239353133333137653533373138303262656137643462633537393339666562383238383866366431",
+      "innerJson": "{\"kind\":\"reply_completed\",\"hubId\":\"hub-studio\",\"t\":\"发布核对\",\"b\":\"检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 界界界..\",\"st\":\"Release review\",\"th\":\"topic:topic-release\",\"dst\":{\"kind\":\"topic\",\"hubId\":\"hub-studio\",\"topicId\":\"topic-release\"}}",
+      "tagHex": "19124b57dbbcd8f8a28d2d2cc400a763",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "你有一条新通知。"
+          },
+          "category": "KULO_HUB_NOTIFICATION",
+          "badge": 99,
+          "sound": "default",
+          "interruption-level": "time-sensitive",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "c13652c9-d0c9-4727-ae07-a5a36555df0b",
+          "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "fixture_key-1",
+            "kv": 1,
+            "iv": "FL2ZENTCJiedcWEk",
+            "ct": "zL8r2sSfUkx2txsIXz59os_ziOf5rtQCHMbcxJ9YRQjV9xwIxv67rLqyIKvMgov4Rvk46e-bsTTddQtEBnYGhXQhUxCTm3A1K8XvSmD-p6b6ZGMg1VHmWvOQuBz1xhMcyh8v6TZPKhMbvO9X9D1Jz8yCyGx3TRpMzx3otUgHtfWMt_FL-AqkOD63I8tY4yjbT9n1GDTofwujsHq7yoch-RU0ZIU9foEO1SBRUlx6SLmO1_faRR2HeB0B5RmrphuKgjXZK7ND0ocbycQnAbhYpF3fXAKQ2ClcPqVtSKJzn6XUQQYKIF-Q8qO6pstzT6duKlmH9knWCz39k6arnL8MpBi3Q0xQxGVNDtBrG6cITfyXcoHvp8TayDkLudVwcuWivt_a7NnNs-cnKdE8q9r1Z_jmM7DactEHI_3WvBRDhC_yB3uLeu1jYHQICK4_VSm8TmsAkKI37YQugO4uFESIbIhcNn8Ttn6S3btEaD2GahNIOY4mFDiyueHnb3KjO-ox8UskduZHfPhpCelPJIJdi7kyvECpUTQOxDFkLzodOWD2Kljg2tuuSPntk_1QCeesal6JxhRMS9TxnwCQn8CJofOaQO710Cv77vdlcVIRTbkoVmp2aizVYJd2rZhMFWQJPkyARdn7pV8CDbK0DMHbWVH957vSiZyNJQvjbZJcmkfvZG9TORb0iDhQbhU2nw9JT-waAr18ly1eezVvp1It4GUBJAVFou4gBuDoyna8F0VX5Fn5pc1FntNSAExwRcxBa4-X6SnVGASlYCaQs3bzWxq1kJSDR_XrIT6_EMVLz0dFZEhi3NKswB8cqT-EKBXSAaJBGmQHwYcwqVvhRcsOQL3L9A1g8Gs9DWzOtYI8vyGchpexXZnE4GDTWc8VP2nD7vcZy3PtoQPzOcQ0ibHjtGEJ9ve58ran51UA8Ax62nO2Xj9zNay7HhayToQwaOH5hVMc__AX8UanhucPNzbWK8yk3hmvgBX5915Basm9jk_JN2AufvGREgGwp5Cc0ZUGwlvV8P8ET3nbRSg8vWJVciJp45cR0OPTxshuPC1WmKfYFCgswAgJo9kU_lVOtOEX4hL_s5BVFgwZYgjgQ-UNkpsXEJH06tlzrhmGJsVwol1pCazeNUmcISYCgXUD20rq7wOwNZwOPqgJPz9DgnmJnhwSijw0aGlN18zmkt0ow8yuF8AfcqwyW1mHTlMlC47mE8JYul0ssqdlIYnBcEVrn0Ufds9Oj7Zgopfw9Gfes4weJrYPSWytgaBdnSDgTrnMyr3vsvPPj5l7FTODK47RjppiRC5N7znhsSdX_C_EP27-LOUYcUiuc9Zj1PNomdgJLF1LNWfvf0IQCMUoke3QznFgbtJEY56_c_mHX7jpttyu6z3NSBVpo92JfIhylGBCWTz0usDyJikTZ4ITdHCUj1R97QE4lQSSDFwNhjuz1OHMkJ43W_GZ1hlgCwWtlkNG669dcH1e8P9PJzN3--FhFB83-_ImvveqL8lYE6a1fs-IY8iBEEOL68YFJcOefKd1TOawVh6v_tVnAkBiRFv646sAM7oA7sECSRWUt27jKrGKBkT9iuI6rNivs67jvNqoNOjNpNlqK9RZOw5On-91EXK-ahgn0gtkpsYbtXtHjsWi2YykBtnMRM2ogf2t1L3yy3ySw7JkxLV8awbJtAQK6_k0svV0jFSg3jC_7Klx92c7QwSzEr_6ZL3cD19ReSMlFCwjmo2nqfkovGYF5dWv60H6H6Zp3D0g45JVTrjvu64jJ0iXpzidpBN9Qjf1_MxZWwQoGFTttsC1M2dWXKR460phbqdEWzqGPbPUymLP7M_ELOXxRV9DNP8Ll-vGq8d13N2TX7amnagPCfgDT4vQ5UBmrm2S9wCzxkkj2-RMPhauow9DyB1-aBg1Qm9wdkLYvNVDUeAVq_n-M0FI5nFdcFF9ddv3omK1Awou2FTcf7jypwbVVMmznV-raX1rAZdr_yBbJJKhyL7UsN4hvC9AYoWnpihf389Qub_2wWcOYl3nj2bquiRH8hUViZ1NGWa2y7q349HThicHkCsR4MKUpAhQHZL5i9JcgAIzGC1ulg4CYt369B3JxM2O_8_pf_ELl9bHdO0W3rFQw1GUssIFmC_GCIS2Wx6IU3HcdmCHWdzrX6iMydV_fIpQ3de9tFHpMs8kpZGflVzKdqsJhNTfnRYP-RYlRMT_0MZG-vGtCSTE_TviiVMC6HmLFd2cliYV4Z2K7x-3JDpePDVi495iN_mHiR5itIMsIIqdtIkK5cFti8PGPINj8HXNZdxaOBbJGeAi6Hy1X7LBWITwPcxsMCgCbGbl-VrYt-g9V65IJ9KuEOLuZ255mVru9sOIix2yuxHLjMDXwMgCWfbIEoWE0qA1GH0Sy8zT94UQLM9C8J8BaWRW7bi8OhCnWcwIvjmJtoR1ZeUiRnjr_IEwi2ELfsoBAqOoNtzZXU8tvXbzfK4nYbwG3IyqnLhHqHyBK0f2ZajWtupp9LAnrAHLBRq_kTJkxdi5JPFUKFzrgW9lvK3PuJTIhVKpjRQV6ZJW85NvybY8JgplH2OuZAr512aZwC8AdPiLrSbRcALoQcMXDhbhUN_cToqtbqSNNHq4PEhz2yrIh1nAdwf1AXote73rDgOdrrsDaEPwDWDlZ1l07p9h1nD5zpIMGY4fHPNlP3sfPl_oS1m0uM6Xy2v-f9eYdEewl4hvrkSHCAsq3xKbOo9laFOdmvTWv_OcR3VJWTVlgAZ-biWHpc7AREUqBdyJODRogVKQXdlL_yQuLlAues9EBQoENMTdYcEgwbRr8XK7eXphvL9SdCmBbppXNCHpf0ZqIkwhYmipmSoA-LXZ-0GJpp9hnEW8VyIQwhicGgn9ENkOw80atZjvBF3WvWFTkqehBBV-f5XEnl-ZCctDwn1J8ii2iCFz4zBryV-nx6O2FXJ0TIywWKr0UQO8WDLeU8HyfMwiTLceOjFNIzXI_8yQCeiPxYsMicRRKRkBGwBcWn7KDnGYfKzGVnnP_hpaPnej6alq7SEemRR4KsLc_efCBbT7aREi2id_fLO5EwE05MxBUiUevHjrZVQ-ZhNTcpFqnTMxD5ulfZIM8FnN2d8pSuMvOsS98xYaL9UgRc_09mi0EDeeJWMHe_4mRBTk-jzAVbsRjh2-5JAb3gjOP_eLIDt5531MBCynA-rKdVOD7vhxnFdyfFZkbmAv2XavWgGUB-ng1TXUFGhKteO5FOX_Aa27BydEejMOvlP0JdjRyezpV6Os3prJzHhwXpf1jlgwLe00koG_7_Xw-C44kdvjKCpcxKb5LtbaIX-fhbREUvkA8rqhyFRROjZcMrtFmEiklEJaNCtY2TvJSHEhzv58BXPeIEMoaXQKKdbtpe-GIlHlEewEMUtosH9EZWmg31--5j6f1iHBHAcS_NDtkY2jUN418jPZ1DzjHrhtaYzuuJ-Yc7IoLD2rogc7NHP_zjRSg3OTRtEy-WjnQCGEJnuBit0VPO4EPz6lkaaKquDy2hzo-hULGvbvnMPjJ-Yjur1BW-wtChk2rh3P13nF-YlN8RKmeKj7f8URuhkSS1fbvNj4oo0tLMQAp2M"
+          }
+        }
+      },
+      "innerBytes": 2683,
+      "ctBytes": 2699,
+      "ctChars": 3599,
+      "apnsBytes": 4002,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": true
+    },
+    {
+      "name": "inner-2685",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 1,
+        "id": "3cd5830d-2268-41b5-b7fc-e4d12b61754d",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e763100666978747572655f6b65792d3100310033636435383330642d323236382d343162352d623766632d653464313262363137353464006875622e682e613730343230383239353133333137653533373138303262656137643462633537393339666562383238383866366431",
+      "innerJson": "{\"kind\":\"reply_completed\",\"hubId\":\"hub-studio\",\"t\":\"发布核对\",\"b\":\"检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 界界界界.\",\"st\":\"Release review\",\"th\":\"topic:topic-release\",\"dst\":{\"kind\":\"topic\",\"hubId\":\"hub-studio\",\"topicId\":\"topic-release\"}}",
+      "tagHex": "e37ff1bb000f5cc4eb60ec5382e98702",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "你有一条新通知。"
+          },
+          "category": "KULO_HUB_NOTIFICATION",
+          "badge": 99,
+          "sound": "default",
+          "interruption-level": "time-sensitive",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "3cd5830d-2268-41b5-b7fc-e4d12b61754d",
+          "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "fixture_key-1",
+            "kv": 1,
+            "iv": "pDCuc6BMb_IGCXYX",
+            "ct": "xXZsOBjFYIDmuIM5LAAdyDrI79UQXHBbkrfjfNsxYCJne8ULmsgcmi5EN8npmXmj0BD8307QefTVHVOynR045eyQqbCTa7VTJwum3fTMmoclxgMUSdhMWvBM2AuBqVfrP3loLkDqAM5ddPghEJrC6JjJQ01BQGKvcllD4xPaWI146LT-TfCBTpYqb0aYrwk8rAmUzqhC8TLHRRME3bxmVXIraPSbqtpKfepXdKEhQaHHI1JgEz6mgN9iLEHY3m5Bi-M06BIIB9q5XjHNJcJcXLw4JmqjBmNvHckRgdmphaalEBaNja0Xt51IIXTl03xNpGV5j9HTjXELylnJQt4dVLdwOPwRyqtyGJZ5UXoJtoMYssc6DwpimlTrb8KUwfbUxsj6oYFJHRyn88aoBcwQS5LV2mhymF1mqQitu8F_zw-1wDKhvf1r5JsRvQoI1vt1nLnUvi6AopQdnKd4vLm1svoFpCH2EsSgokE9PLEzGbvDxdopaFPM_wKTq_duKe0G91DOr3e21bE-Xp1Bkw1dm2eLqZPZiOVSL9rak0mbl8A1zIIjV76lLuLgRCmet-YurokcT3J7tpyV-qaImtnd9bBpVq69peVnGSDJSagI5KlwUigRe14CA4Rq5BAi_pWV9HrsS8VIs2VXrhyBBbpCZSV_StsV0436L5ENEcFvi01vezRutd5XXvlczf7B72wf4SXpTXu6gaIHOrHcKiGhDC5nB54JjmZOmzZpLU9U7u9Usbkr3CGxBnX6H8ZwGVs0CcJw-03FXymIeOMq6v2WHVGyQnhwcUCtB6Yjun0qXEA4z30HlhrZXeuKkWBUA2YpQwGIImeDdWekLNX4U7vfOlLTx32UkvF0gefKiTHUHnWiTyt-Oy31x_OxgemQx9zyhLepTUQ-zJFL6RESG6TFCWlwOkCqjmuazFVwk4dYPy6aFuLHaDXd5uKuN5WAgBCJQe3YDXl838pexWSPkkz60eEwFEny8SpOGMgMiPSlq0MzIggkm38qft54g129LJKkM3DVasnvNYGixR-BGi3Iqh8tjUFqv5tunYtoHo_zIQus4G-DyqNogoKfHn1ep6NJYjRgQYJ0iGIHrdobkGy4kYJ5H3mtjcSphX7aJdRzuEMndSYId5zYhAXAsowSBRLFYYHEVGknKDPtyR06dep1XaBwrStBxZYpN6OaB-UFU92NAaLM7s-7WEaT9LkDDcPoPrVANKeamQbUtj5T-0tjUMUjOmZ3W_YhYetkbwGzBfI6LLeGITd0MnMRP0DCjAL-T_WGilQ-nyIogNH_EK7Bw8k5UF-XHb9XvyNp6H9gex2MlvyinPn4NPYFyAMcfRTBnRcLgzc_KULYHfZodWSTk5b0lIk9B4YTFYM6pUi78ut4g3MA9SQ3PM3q1uxHIHgZhuqkKSWXObf_0EMhIlGoVdfTZjBU3AGkUIfWpOpil6ccyfocHbjTdmAWF40nlKQtWUdHqVw50HiywxFtuINSZFUkPPUURDlcJSFQgbzoQSoTWC-T_7V5OjQJmsTqW6kvLFdp9DF4D4-hNOHth2daYnDLKixYa_-uZSFuhB5__a8GK2G9H-HLYWPqHpMmiKiNnsf07FhN1JUtGkkOy3h_SOX6m2YSNUCsduhz2HOPwKsVwfS8YFAtcznL7xQWixl_AQvJdV7V2vxVMe-h_fAnkf5HZHeqHhOFZwyC4HaMq5O6MYYDNgYpevCpI3bzu6aZipFsnaIUMer24A3UIeBMjsjQerOdTThiZn_0UWLxfFCJJJ7tfuVxqkpMbCHXuZ-fYqulm54UYUrBLZDakOq2D5GK74vTe_jXAapjlaIdzWeZfNfErR-Ib-tgMCePvKsoZnrs7o0QBex2jKF8TH-AWs9QSEHvx-d78MUWv5S795pwveF3gF3j3F9jAYaznW0CxYIN27mY_DZ1ZPu0dASuNnnjQd5y7tmT5Yf1QVwehZqJ3S-Iob-kmsvIIgDxb3vwqBKN4eTZNbLfg7EeLGt5HGxqhDXqE42Qjc1w95YWif8htsvAQF5E7bG1c9RhgNbfHDwpW3KV5QlqhuPkUltdO--C-aeHecj5dJ8SSfIRblot_RZCKCjtrvw03jt_pZN-QCCHzBFFWsOVBZV3mzTZkyAIma7-fOL7jba48UOIZuXQmVbEbtqFlJIeOxYIWGe6G0Z1REEONRj55SHbiGkN4BDdhhIFDAK7-IDpP9JmpjlhimRgDr-RlbkD-TGDiA7uZpQj6mzMtGN60lWeFx2lerCF0Nzl4iHXvBMOa8dBek_MWIqXvZlomzpu6KPyCMmpoO1RewwiyJTqywrvqaLSQpGm-5m5vPVlQM6AyZLTC0dX5YhXOLxkl_S9_avqYMOUBPnzuTYLcG38KFMs9osdJ4PaUaYfzi_xL7HZFeZnvBzYbmA-5Q3Rbpb1PWh0L1zJsUWDliIuUNaQjAu1Ap7_eOGas9my34KmiLeaIGk46PdTdz4fDrWDStbNV6dI-FAgMkzMhRgn98mPzAuZ89XHau2NRdFBUoQeVkDV5oWCWhsSWQFc1jXj7n7_h7qB8mZtM7D6rjz71KNblqhI5eurmYi6rAoo4Co4u-fEIeYy1_xv8279L22WhpVA4YVLUIOap88zOfH_ZlhwKUIvA39my4B9XfCwpmkAWJDzfViylCEowmBUkLuafq6Tj7CNI7A8J2vOhT8sFsn8u1SfctFQCldjgiH1Tq83JbUeWcZBojegvqYYSb3fhfQMi_XoQRDx3sKyQF7uJ_KzNtXvFDARrBoyI0qQOKLXO0d-gVq1EdluVB3l58dfQz8C-tt5C3L059N3tgm1dGJLl5KENvJUdDH2lMrKxtSyifyBhEfoO2nEGvkwjf27b_JLgUqtVoZNB0JPk2GA5Kc8tymDcIVB_zERdC2ENAAYAIC2KGgt1H1jg_kypn_SoFdmbqHAyrxrJdDVwzUYHjXMAAw6nkYxghUDa2Uhy0hVZQsbdjPVwkC6GJmYHKdvw1N91LK3yjH2OGlCEyMzQxJsF4KyrsIjJD7XMwUliVTtI4BexH5JP7pKimqVEkuY6g3L6nigZYN2mYBNx6s6F9p2L7wfRJSsYyOSvsNiecdXBaOLN6lapBLI6OcoctURRDxlHWMojZ9_nyn31fwAadWihHg-72ThP2DqLP34YwHR6hi-XdyvGMt0AIkfX2TCIyLHNrsQMhfuemxjU6W29Ah0GTukIDHKf0lU4UN0_Vi4_I7YpnN0Wwcic43IKH6t0wKRN3oVOOO1GRKuuNDfR3vHz9f8WYwyA0rZWzi3a84LjfaDP448mQQhFKYJmjHAlZQf810cIR9cBKluFFELXLa5DJ6qc84XLFgrJhYzLIB83pz-_jZTEMT4A3UkpOt2kiw5t40Nib5UzuQS33kqVE9SrjxjD_ZCuEVN4jI78SYXvNL9xNh1Kr6338l4njagM4u3dEMJNeVa3MGYqvjsHukJVnKp48Ut1yBXCPfr5TRJwIGJkOOcuQYN3blJe4cIfIA_ARIkaY1hYxrQ2sDyEBZfooGEP6zFoC8tmkWQJJVbgpr2n1peLGYzHpqfPHlv81px8tD443_xuwAPXMTrYOxTgumHAg"
+          }
+        }
+      },
+      "innerBytes": 2685,
+      "ctBytes": 2701,
+      "ctChars": 3602,
+      "apnsBytes": 4005,
+      "fitsInner": false,
+      "fitsEnvelope": false,
+      "fitsApns": true
+    },
+    {
+      "name": "apns-4095",
+      "aad": {
+        "kid": "ZmoqPernSM6dyLwbx3qlST6WTIMXautduBVcpnVkFpOs6KZ-2tofXI4RvgeilWmxp9r3BY5gLFsZGtli2YkVCQTHpPNveK50nPecCD1Vq",
+        "kv": 1,
+        "id": "d5f5725d-52df-48cf-8169-71ba1f49638c",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e7631005a6d6f715065726e534d3664794c77627833716c5354365754494d586175746475425663706e566b46704f73364b5a2d32746f6658493452766765696c576d7870397233425935674c46735a47746c6932596b564351544870504e76654b35306e506563434431567100310064356635373235642d353264662d343863662d383136392d373162613166343936333863006875622e682e613730343230383239353133333137653533373138303262656137643462633537393339666562383238383866366431",
+      "innerJson": "{\"kind\":\"reply_completed\",\"hubId\":\"hub-studio\",\"t\":\"发布核对\",\"b\":\"检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 界界界界\",\"st\":\"Release review\",\"th\":\"topic:topic-release\",\"dst\":{\"kind\":\"topic\",\"hubId\":\"hub-studio\",\"topicId\":\"topic-release\"}}",
+      "tagHex": "8cddb384c18fb568704af0c05a1af201",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "你有一条新通知。"
+          },
+          "category": "KULO_HUB_NOTIFICATION",
+          "badge": 99,
+          "sound": "default",
+          "interruption-level": "time-sensitive",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "d5f5725d-52df-48cf-8169-71ba1f49638c",
+          "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "ZmoqPernSM6dyLwbx3qlST6WTIMXautduBVcpnVkFpOs6KZ-2tofXI4RvgeilWmxp9r3BY5gLFsZGtli2YkVCQTHpPNveK50nPecCD1Vq",
+            "kv": 1,
+            "iv": "4N9ORYtyXpNKOkgq",
+            "ct": "Srime99z_Jy0qRPYKtdH4lkhX6CZ3dfMyblLt2U_EMYS4yyTaSJSCOn1pRMQXIEaJG5cw5oNNpFPIuEaoTP1gxC3N0hZTlTBiPrEq_33cAnnCE3zzAxQG9X5716TKvjiqMxWmTpR4EjkAX8WA6LzWphG_FN3AJMyuKwp88fvSaFtd7aBo6Gzm7UpGND3lMyUybokMAOmEve9S7Ijyy4YcrurWUF6SV9gojF87Bh7TOSuJBLkN2bYTQVpXEE680DdHuKZ2kz1LoDU2f_8H733xegNPwK1HaVxWOchvdEzCsod_zHFf-zIHpvWB1MpA1iRV8I0Vwh2BXv2fHRBGyfKh7GB4nHsSuY-A8xR0w8OHOzSxYasKvEylBxZKehR3eqOLGqjjg62P_YQQqctP0KWjWqEQb36sHSJtrkvwecizDtltBb2qxQW6b1cXXkwKmIFAYIoljmYVeDEkrAB277s4x44i6V5OBMmftGOBhiCAPCyvZFR08DqYUMud9TIjEMn5FbQY0WcSobrUo8qP72JRhW-fnv_TVJGxb28WHb_bMUPBCGqUOW7ns5_TjYXDMFYV73WMF1QgDB02-FczrljeSaJDJF1xhjP7SM7mv_opL3TuA82_8DvO7GYsCF5g1WXnFnkuUC6z2jpf-GuUl2BjE5GcssYFJalbXHrNNVWEwwT1p5XfOzPSEdtGv03ztrIflNCs9YeREmlaLQpXvhrTdqLwrwaOIZeTw7ydKQiLVqinuZIz2mBodpp7hXckEvDn2c-RORAuiWHnIKAvPPrBiPVWC7bHN89iskih097NALS6l4XhA13Gsywbz05X_YlRnan4cBLp7Kwt93s1P9m1lfP_cMds5EcQarZTwLQsfVqcQkv1qLzF9Ud0xx6mgu45cmLSBX64VyVpWaR4oeIfb1VNXHGLHfNX6v-PuFFG_RYiNkhuxh_Hlm5HDaruF_3dvVZEntu1bVgjImMnejsHIb-1Ib5TzBIR9njHCWDxZQVwlHPhT1FsKp2vbbzPMfpc8PJuShXDdIsRuirRju9RUVN44zPqdEhXu4Mx_sQMFp8C3sa8wk5EdEF62nQNBOlV3mtUq2P7O-H45B5-1LQLRZLX2G43N0k3wn9BdyDBIsBIsyhakJ8F01RbsH3oPHf23dzIX_6VxCOZnolHQUjJ4MT2UQOGlyBtiyB6bE63J_fn7MILtbNyYvRj31Rn0Hu6prD7t5Bxhb4-AjLcLJKTTc9GlwElx6hiyJvAB4XP1k_UPnjSgxXn_hWv3ZIDu-OLDsHIvezr5e0h1PIXqtkWS60Vb6yVCvqpcCHefUuvWc8h-j-GbfK32MlIlrNmWSqr3nKkPIRNIdEVU4q5zDc6BqF4Id4rC-DrUdrXlNticdygbNVB5dCMCFvoTx2maAbewp6NrUHlo7hwTy-fV8MI4VOUfEsRwsW3ADXt8r3Yfy-K3RH6Q8p6sA8BvLQQuyfrLILFvr6HhXEf4pSSDw6fxLuo-jgEILu-K9NdWLHplkNk7mYAtCRp4F6M-A2YRKUTdwFzL8K6Y_F7d63Nyb_ZABVAZ1hgFDI-GxlBNxQM6T733y_wxKQGje2ThEy5yiwSXFxaJVWsr3j5ZmXsLXE8DHE9G0Lrcl8DPNDvu5rvgDkIaMG1OTRLQ6XmbZADH_RQHPB4vprboanOT-B6xlqT2L1G07fov9rYWq_BkRJx5M9MIFpTcsOYs6kkEB9lk9laabe40WqIey0fcDJKPh9r85CnNqD3AVnZDB3zttVn5cFF_VYSkEweD-1S4TN-MjSO7HTbmBcGKi1DN17ics59ojapPLc2sAgw9035Lb5sBqWyw1NOtNPr3d68Wm-hqaBke-cZfz6tYWaxShRKdOw_ULa4yoOCyTQ_SEMP_X5B3-gFMXj5zekj30_ywTNMQX9CwivP-Sz8Rr6KPzmnR79HqmiN8HhwGQeQSZD07h4WJ0MVtm9TaOQEOMx57wys8nKNwlcRWkdsH8R57aJLaXU99yXIwwvwLmfTYrEw-RCaNs28DxqriAJQ8foFeIFFFVUgbBasuKKImFmZOwcoA7HsMdGooZVksiWi8ziTRFIY_9o-_uCgYZxZJxFOtZKK0wUQjhnuodbzI7uyEHCKR5_-DNob4WRqFmfiGUnmXgqyktNXho0Y1QkWCFxM9wR9GaMYIyY2pjWziLDVPIRNmaoGoHk5dDAwjSkFg77zHMj4vq5NGddf7cIKqfOdMqgbL2Gr7njC0bsFj8hO4-ZFmHT7UuW9SA1gzVjpXdFxBBWGNAjM7sDRzcPmqfLoNBanjwKzC6dm1Hv_gq5Y913VT8kEMgaqmzD4lrasjTZ0Vq8O_k_qjoQRs6zqgfgVwSTu1og-OC949yPL4pCPsylssUmtTneXV0YIvnVtOfE3mGVnK51bjIqHSOgoFBL5g1rwpuR3rJdp21W-O3Lh9q8eIqewgV6Xch3pNRXRnOYQV3b7Uzo8S2uWwYbNwEEWRqoCR8fokF2R1AT2CltWRrDtCNb9uM4mqlGTayBkGJXyAjkn3J71rytlFxMtTa9PCWu8Zgc7n0B7THCMYXkcdnTetZZu3khtcRbrdHe84qoJHqG-Z-Onk4zdYhubRZaAeDZWN0Obb4VfkjgIlFGzxjY1qyCuMiblRg_g4p53lCxfeAngZqE9kj3GxQxefjdkuIs_8DUodewP3kEwPrjB_Vh39grXcs98l3BtnAT0GRHiq8ciELEsDVNUaFqyx5KKwkXjN_a-UOak8T37CT-k-RZ5qSBcE81niuhDKmWGxX299tS1otpQ_--Wdz2oYEgfB7xra5IuffRH6GBbA6HgCdla_edJs8QAbceZoAqa-Kkas2X092XLOIq1EnvNC4Romu_Z7OX9WLntUAe_eWQsAyZ95v_5RD3T6zmkE4DsaR3MJtWWDWgbZAamPP8AfFKShQBPRuA-jBtaKKnWY2ps-gghp_kqnACN7-nlPWj3k1jiZ9wA-nB0wtfkAA91CssSzqHK7tYK15NQNdUCvdInyvhG_Vu7G34PsTKlN31kasaL2HpucvO5xSv71dnWA8tK03Ks4Ib3J6YqB7SYQ2WGmAR1_hkO0n0fuVQIrtS3r0sqqy3toZBlvmCIDHQXagSGIVWqW2QdFohD63UrwXjDdGicqCp6LqvGKkLMEr4i_nviHV_h4G2o38al6uwDkiyR9Z_Ckt-0ukAH60zl8IiRpSDTzMwvEn_uEjhHHAHyQdfByRMiwP8goeoKuyVpJSMfTPh-8RzSsMfniAzbOFEaN87difzBMQYQmF-ezfLXnODmmrDO7xhyKQ9x7ShvSToCDuv9c_X7Yle4avmeIll650Chame3uJPm8emDJzIDMNZt5NgZE26gf3VjAUIVtvQxpesCwYMxOEZHmg87ZdKR48IC4S--y-x2sSUvYx4-AJucBfLMOlUwdMIcFALV1NQ_le8yACjlnq7x_b_rpf1tMywLb9gYzkC0X632t9t8ciEmjxTy7LLqEEubtY54y1qYrusY3fw0pAZR_j-Xnu2lAdqPFsMVyrLFLLGwi3DqSqRI3nw5PaTLeAFnLzBjTX0kGqM3bOEwY-1aHBK8MBaGvIB"
+          }
+        }
+      },
+      "innerBytes": 2684,
+      "ctBytes": 2700,
+      "ctChars": 3600,
+      "apnsBytes": 4095,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": true
+    },
+    {
+      "name": "apns-4096",
+      "aad": {
+        "kid": "LPrj5N3Azicw3zLU7YgGI86lCQEhJCia4bUxa-HpHoip1KEcJBcBurbf-OCuspekKOo3FamRy4eWLJITORyekwk0DIQnc46gzeI93DRXvP",
+        "kv": 1,
+        "id": "72a190aa-7b86-4e6f-b39c-0a2b262b5934",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e7631004c50726a354e33417a696377337a4c55375967474938366c435145684a43696134625578612d4870486f6970314b45634a426342757262662d4f43757370656b4b4f6f3346616d52793465574c4a49544f5279656b776b304449516e633436677a65493933445258765000310037326131393061612d376238362d346536662d623339632d306132623236326235393334006875622e682e613730343230383239353133333137653533373138303262656137643462633537393339666562383238383866366431",
+      "innerJson": "{\"kind\":\"reply_completed\",\"hubId\":\"hub-studio\",\"t\":\"发布核对\",\"b\":\"检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 界界界界\",\"st\":\"Release review\",\"th\":\"topic:topic-release\",\"dst\":{\"kind\":\"topic\",\"hubId\":\"hub-studio\",\"topicId\":\"topic-release\"}}",
+      "tagHex": "7dda9af32ebb7353bc657bfce675474a",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "你有一条新通知。"
+          },
+          "category": "KULO_HUB_NOTIFICATION",
+          "badge": 99,
+          "sound": "default",
+          "interruption-level": "time-sensitive",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "72a190aa-7b86-4e6f-b39c-0a2b262b5934",
+          "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "LPrj5N3Azicw3zLU7YgGI86lCQEhJCia4bUxa-HpHoip1KEcJBcBurbf-OCuspekKOo3FamRy4eWLJITORyekwk0DIQnc46gzeI93DRXvP",
+            "kv": 1,
+            "iv": "iTKZumc2L_y1p0Og",
+            "ct": "8es0dHxqBjjbHH4iBJVm8aSjTmToV_pHMXSwwENM507AGXFkAzHzaLzonuh-SWm6i-Dy5cSP-d_P-xNowPKPgEh0rZA46cvu2i-gzklIoIbuEsr7EJzVARs1Z4n7Axi4XaUO-6jaQ3MiUL2ORazV7h_u07LHD2aWYAzk4m7SL9_peUNf1pSbHzHY2E-mjIQVBA5yvWlg09lOkyK0c9-saHzrnL_PgwxG0XMqDc2LPqdQ0YyfLVdUhvgBboxmmIC_ZD62HoV22CkfMqeGd4eFgMgDx9TCytO7x71B1qhYguohzi1CKiT5YmLHfjYRXgbS8DzvWwNei8bO-uyhzZcDZX7akllp0LsXzgJe6-B5WXaTIkidz8JL7ZJcNMiTm4tdiHb9Q686b2pdPm3vmIcBOkR5aSIcIeMPpSu3SrdKQPOQEblSqbzGex_i5pCQnhiTw0DVRfHmFIi5zhxzkUoGH1eHrm4zAhUMjiVa9y74k9rKMF_LY0KVkGlkNyYL8ugmVk3i8J5rmg-nHfabMTmqtnawJagMn2h8NqFJpabSXKH7Aq_KHOJ7mOh9ykj6xT0yJqIX_BQuuk7hdBowJH8zpgFMGMMfrRpWm4bCD0XkKCrE6uV4RLAR26GXA_UbSMByYB8wLikrc77qfJon7cQtSwFKEoaThorIMajtdRp0ajhfWHLirN2ryFl0xguQqxf5s89_Z3grLc8vmUhzqCSEwk36mefnPZjo096_WlglWOyY3rp0-sWTkFPGZZHfHqWB0TT0GDAjuVt5Bre7m3Ut-9pdn-nLtb1cSC_zfb-mo0RnObmb9fwcHVoyvF2ipNJ4cNT1TnlNN1ztjhNOI8F6SWkOGTe9ggAbyWMk68N2EfWXZ_JyunVpf9uAiyDm5Ef3pT_cB4Z5Gd_3iFaiWV5Un4oo3RjXMsaLEWj-fohVbSrrd8fvkFcmPnWRkqIVoTO6szsWnL1oJTKLBRAhUy1Iwm-b61dpHxmDAyZkpq33lGBBy5momoy-jdgH3qZxN_sZ0iR6goV00QJXf-GgMhBkUcx82RvvBCCAIIM9cHZcsQ-MoBef4QmtFjdsM97E0O6EXjYHlC9s0yqR6H-fWpzZOjJCuEuWEOfzbzolMyRkwuwbSYwFP7u9bJwP9CV5Qb7thhAQU14e4W7M1Gbf0z_tXJkkZTGb3p9xBYw4P_let7Z6AeWVMEP2ZB5azSaOS-95xHS2XQNCkLM4u_E7VQVQWaoFw2wR2ylOAIyjMhGJiYvmAJQ0XxOF9bsws-DElulfpaD3viCqxB2RTX316KNvBFywTCSIHZsW7BvEhTw9GCIFf6urkMCKNooPuEVRBHt4ocRCVjQloaglmkDUn7acVUSe214ZbRCbM4r2ULjR9NZio7PEORs5nDH6W_B_330QMc7YvWtw7gUjgN9QqgX7MlxB0oe-sS7W6FkC9enP3TR6uOO5dQkOQd9pVclUpyyX_ZGoPOcHg6oreItmcgLTgxl0iNHnFcFNTR0dfH0GtMV3U6ZQ9Laz-UXgzuf1HWryyGl0AGuQAr7MUFDHMEkKOjhy3xCiT-ZpP161EW6RYXczOdnbhY4EKWXgspzxbdkqKyD7tqID0EwehxBkC7lgF39-vnu8YfhjvtyaY448T3xhl96KECVFQ0FYItX5kBEY2B6-u70YxuuU_kc2efP1ifZGnuVK7IwJiVqxhaeFLMQXLYcM4QQXlTFwmw8uAe2Dj315zPGCTmqv8RCDLRKSZSRtcjgEwl3Pu6XORwGrdK5NcM84AagIqBRCVm5IJP-BsdiPZpUCWCfD71PX3KeoZ2Ro_GBJxM2pxyZKH2fA8E3sTSj4m0eyUPWNQWb5K80edzuKgHBZto81a7hpLNSmwo7w-gMYAnTgE-IDysZTccL7hpLJAA6K08xoqW1HKl5QoFUlmckNmHMGywxxPR19fnmtlGmjLXg8MrPOBK65ga7X5ijeq-__4Zn2fw6sjT3qW4w26YY-t7gTULlG8CQD7JDoLHthiPKUCWzkWtGVcYk_QQmvJVeWF4-lulPO6_rsZFwgX1U2rqLjviRrmf9ELJS1uQ5KTt3X8tfAkaEFCNt38Sq8x5QooblyhVLbeP7kJqbCPASiXy1RENVdPVUzWh4HBL4STfbMAAGyX9mOOPo60HStCUm61o0bXawS-enLpCgCb7u-ptexYDXPYX_PVHCFegUDVp33ufgnfmhRps1EnglAdcMb7oHQeDYPIVndZmxgpJAcWHuKscBJzu0aMVYJMwmCKhhQwAss8rT8nIzuL-bgZJmJbDjj9TWAgiUHCVD9aAT0dVwD13xubYjrrv3rREnwNcGncHvDxW3pH8AkOy18SSAmcwyHeu78NSi_AbRuY_lDBee-6iJ8Xvmd-tiSJaTa_Cl9VF5dLAvp50QPvJWyiwzkEO8HFztHb5mFGknWmGoc5kIiXyOpQt4DsF5kT4sDM3h3boMWKP71-6GnPgGNDOwZfoDUzwMoaco94-ESis5h7rJ8SjUkbBs9OpNQ5t8Rhm0OBNOq-peVqzodNyzK7JiWfCMIKFBfibjOLg66xX6oiDe-ls-B4Qx9CDbxWbXCTdOMZQjMS721T6y2jQTA4eeeVe52jVHY8Xol6ygx4GZ-HMwyUmzAu-xY8Al1PQLthdWnUbyp0GCogZBOyJmAfpKa3rDuQs0-USpywVhfAWcpECO-2HNes8in9BevspENbO8h9xps1FbLdYhtG5fsdNmcsVqAJwxvK1dZwzbjZki-74L17i5ndK9gC9fy86LU04BwnijNnBtpriI2_O7CjnlAT9P_aVcA712SW31fCh5pWE5Lly8-LNEA5bLN5Vn-TUJ_zgeLG8TJBx66gV3CecOdbCyUwqFZ5bhFERgAaVtUFTX7xU7TX5__vLvwq64co-zCwR0M-7HoT2RNJPtcfDoHFqKsIEWQFujQjLxNBwEUu9yb3TQgqy_ior3KcWoonRm62IagIc_jEG-cWVfFobUhKChAe-MsGBPEizmbG-lJ1JfDF9GnYotptZxpzarN2FsMskRRCFw8NQPbFJkW6Z9Qv5l5vq8ZtETKC8yc82SexHP_wheUrAjGS_yXHdQVoqRU-qFweEz_qbRxnBt3OjsFyVPzafmwyzIAgnLsfW6fPvdCMmOdrzAdJ6n6MkDbCx1d-O-4jSei07uVRM0USDwhYIoTsRw2LBTAjyg9f49mmq_SQEWkZ6MEoppaMdyb8lnNTapTJyqxSRx9GCgjgC02V4oww4tfWqB5HJb97aSRWhmTmQ-9z1fY7PqDT0fep6SIkFLU0pzL37LYbojbFPcVLXOu1-uKSVrWHkMl7gzwxmiY-KMuAckMDn7WiOfg6q0xWPbgRit8yNGz8HBhh__QghlMbNxInIUuDkOVPl20lsihYKZJEEtnnF5k2PMIp3C5Wdb_oS_tpay4zXX6j6L5RuFnyc2MkuLconti9hQA1h84TdaLjahx4TKjRwe5YbX6ocXeEGvbIF2RKxH4QTMs7nGNpmUIuXgfkmYNLoqeN5NoHnGshyzuA7KPFaI4rOmGr5I-HdMkrvlbbe7R3FCAM7KiX7592przLrtzU7xle_zmdUdK"
+          }
+        }
+      },
+      "innerBytes": 2684,
+      "ctBytes": 2700,
+      "ctChars": 3600,
+      "apnsBytes": 4096,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": true
+    },
+    {
+      "name": "apns-4097",
+      "aad": {
+        "kid": "vMosIx5W7KiJnFp0mJ8lDMpaT4t03Dkh9SevF60dEb72n3fc239Z-aEwZ27i6ra4sbuwUz_Z3LmRTgUytNr4nAH70cWUTwn29L_cB841Fqx",
+        "kv": 1,
+        "id": "a08e7d41-f78d-49a5-bfc8-87915a991a73",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      },
+      "aadHex": "6b756c6f2e707573682e653265652e763100764d6f7349783557374b694a6e4670306d4a386c444d70615434743033446b683953657646363064456237326e3366633233395a2d6145775a3237693672613473627577557a5f5a334c6d5254675579744e72346e4148373063575554776e32394c5f634238343146717800310061303865376434312d663738642d343961352d626663382d383739313561393931613733006875622e682e613730343230383239353133333137653533373138303262656137643462633537393339666562383238383866366431",
+      "innerJson": "{\"kind\":\"reply_completed\",\"hubId\":\"hub-studio\",\"t\":\"发布核对\",\"b\":\"检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 检查已完成。Review complete. 🔔 界界界界\",\"st\":\"Release review\",\"th\":\"topic:topic-release\",\"dst\":{\"kind\":\"topic\",\"hubId\":\"hub-studio\",\"topicId\":\"topic-release\"}}",
+      "tagHex": "098fb1949fae4f861e31aad17fef982f",
+      "apns": {
+        "aps": {
+          "alert": {
+            "title": "Kulo",
+            "body": "你有一条新通知。"
+          },
+          "category": "KULO_HUB_NOTIFICATION",
+          "badge": 99,
+          "sound": "default",
+          "interruption-level": "time-sensitive",
+          "mutable-content": 1
+        },
+        "kulo": {
+          "v": 2,
+          "id": "a08e7d41-f78d-49a5-bfc8-87915a991a73",
+          "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1",
+          "enc": {
+            "v": 1,
+            "alg": "A256GCM",
+            "kid": "vMosIx5W7KiJnFp0mJ8lDMpaT4t03Dkh9SevF60dEb72n3fc239Z-aEwZ27i6ra4sbuwUz_Z3LmRTgUytNr4nAH70cWUTwn29L_cB841Fqx",
+            "kv": 1,
+            "iv": "aQp3BaNo26V1n223",
+            "ct": "4xxKEz7PMVcWD8QgybS0dgFfa-kOLTXNFOWU30JlxSclbrRYhc8q5bNb5tFyl9guFtw83ugp6LzLrUMfqkSIRkpF-bovAUMGm7nKrjaSndQmAaM8cwThAtVVzofW4NpJWckGxeeodc5x4M-kp_ad0_nYH3dEVGlyq0nVotwGmCP46YHdM0wVMAcTYuDqSTvQXh9c-7HlfjTuPUkUhAx0X8IYJUVKRIpMPsaw7dzKZRhDzWOuAeGgRtjBFg_XCnW5w6Q4vuAHLpSqxl6X6GMIERFU4DgrPs86zaJ9mAWl9vNata56Hp5mK4ZuCigZRpdNxkKv2xcAQCWEX80cgUtcxRqsTRTnGUN0z3SSQFVUZZrx_qKb7xI6LygTNqaH54NhWQSIgJ0UyR_2C5rmHA_8zvROfhEgkiYusPQxlYJN3j1EkXonTmRx1Rv5EVNKmzl0ux7KqlaC7_AQSHzUkfeTroGVfZXHLjYAVIjeYSrycAytyVE9CiUIDbJXa2N8iUiLyciV7UVPdL9LcytKeAf93jN2FAKXnNLZ-X1KTd3lf7r4al1th-ibYEKzmEqcq2WbLrSrmuWgrpzT9sF2wNAhrncpwiWck4z0edPZp20wljPZG8naa4_nQ7Vs_B6qOS3FmwWsYM0FENN0IJGfaUF3CVSdmi28kb_z6iJyuw6YF4TKySrr1xN84D8CdTcnRRDGJzIecrWU5jEkdcZB9OI5_XtMXVaOmCOg8rIbOYNBtVBJiRG2qfP4rF_2cwLVLRBEgYls6rkDsMOjLd_j8jkY0nZyfCVKioOBN9DPTcjW13iJMS3LxpKnlSs30CmSIjkylBH2ukgcpQzy9zzTaCpNyWgDlLBGfLhUrysyKIYfaVt3lsjkPZogrMc0kJKEMRDLmThwomGfbEUeuJ4-VugL8wzzkwxkAljq1kx1GF6ysktrpGvuNlpEFTdGFqXZFF66IINTSBcRI_xmV_ZrNhN7mY0bqQS8ykCqp59wl2f2jjl5s0365sQIcKQcvc1XOAbgXOFuNhXby7SkHzU738JUfVghUm86uBuISJt54eOXt1CKHCdc8dRQ8cSMegGOyHcYpCGIg1q4r9UX7oyA_nhp2NWzri65t__IGTB6fm_3Ud_4PdaGircfJWCGYypH9u9AY9wY7LoMkTaH9Dr8_9vDlGFEogcJzwmbAvP0oIvzAF4wkQWJYdRoKAeE0DfilnA5m-FX7MLO4gVrztpH7Ntc4kugIXlsDD68dpu2FBIuwDiUhOyOzCYeG7iBevkiyAl1d7KptI073TuxDUEWdVBfXMJLefd3ZhJFKKm6RWWlBfdcESzqmb-tXrJAfrn-bGW-ifYrR9HtjsqBYkiekkc8nfladM02k5EZpiAxAod65hBEWCizgK22jSIPfVYYgpxN3N5bVv8BOEzUDHDgWwwqrXuAPMNQCtTSZg5BHA0N57QsIr_Sbgg2ndqQ7A2wN7k10iPuli1pKPeJYmW2RadEDDdWi4r-8-9DB3Su0NixHpH3G0fnx-0gGgfD5xJUOMsftLMcHLsBVMlefmD1D7phrzlgjttzunwCKG6W-mbvcmKyRiiETnTJLGYfFLLw7bhKWNjzpRb4OiGaAfTn4iVzdWGqyI2xF13c4BnI6S0cC3itxbxQsniO-8cVsZu2G_8ijaVQBlEHMLILc46AFPERiVHJjMz8OYMBVPkbyeunOUXXvf9SJIBviR3TPmxCEi38s8hvSWpdEPs5wX3YY2N_CPYUr-I8WmSMqED_gSb-Q77rsyhLyueT8O_eJfXGh36w9pDqEt0GEBqUz0FROqCAkhQsQd3PHteu5A-Ilm7WFs0A1EHodD3HsHlff2nANbB0ithDbNJOeaV_MLWqhld6NHJjBs9BEk7DsXU8p09_O3B6dlNDlJ3HeS_D9pufI15FNRXcWR81Ignhr2_irkf5iVURf2SzBtbikK1p-YQ4YhZjLagN1l4gFRWi3s7gSAsA8K9IHe6zx4579UbMBX9SXfmKrdu6Bfdi7IRCcH8iH-lVjp2ex6L9E0PWIhVvXuaOSPMsTAv1Q3q04On1Yf6oFvegKrmMwr_rdTNJnlHYNQ81Lm-DYHtDJ_0Nbl07vVVIPUqFw39x9ytpXNe2_7EXiqnyEFdVMGVa-leuDg0KMSoCxaf48Mda0ciDlcERBfQUB41_FR3GJ2LXb5UxnrWhGtvMTIjUcl0n6R9y2tXoWRTA_oslpNTBXHyoUg_THmCu_KN04yOEr3EBWqvAwMTG7rSIY6tp3tFJAHKdrWoN84nNBGb5jsZ-kAASKznE0qjD3nCGwOWiebC8nYNonqdzFhZBTvTYaSNwbBhU6WOklBMaT_JrVDBraJktqQbpIjymMBguorHhmCDjZbbtclwq0mr8c76QUW-kjy3tszl-4QQ9jHIuvh5-JyZkxNXFhORMD1V6jaHULNGpmfXYdYkSbbrqCqEVJ8gpuEE8x--SUihPCEBjG_pFBbeuoYKJ5Q9Akchwy9E2YYA6J_kCQegJE1F8BC02tRV21nA8E1uQmqeCGZAUJE7EIADBRY9Dm8aOdBbe9vL9ykXKr8QOXlmYTNX2Nx35vJc95MUQ7tIjik7n39w1xAnnXyndnJZrGVttFj6DaZOlnIikjEyMGskjEKBSmttNEppBbDQxCaTDc4Ase6dA8ruL-BiVgTiRjsqiSlTAtzOxvGiCVgK-ZXdfiZv_zqWdc-CkWxFk9opSo5MlFSHD-LEPvSHnq0ozVI06vgSBmLu_mqzU0NjJ2SSULPzx0wKQLAXFXpOmWCgM8Z4Wcyu9xF8tJQUsYLPDeqt10qqDtSb3NGdghHFBpXg-jQxb-eKg4AEOAsVLkBFsu0rnHiw_Om9e8OZcW7oI_JWN4qkPmpJ0K2Gh1zcb9hhMv12IRMdDO7_V4dUB1XfZiItTOIZQBjJcc3V2eQPQn45jVSWPfZHDay2b1QWiFOExbY2xNx5ik2UEuEEKt7x0xMBkz8UBuyu3tVUCa37adeUGQDJ5xf5b74n9xN2oBsrjyfxJq8Kt1s6id7rD_kIOp70dwi8U6VfHAtw9Q3LZfjdEYwhx2KBOE44qkA89wxOkTIGqZNGSc1Jcb5cx9B74Hn7tCQr0mkONdBaR2XFKj7rTvt_xcH9CGjtOfygjjlaBf0FMXFZPGUsq548SW8uulFv9HYLe7TGVfelwD8EUiuBohuDcd20aLiGd4vONtx-5vUWL0ybh2Ik_z1psDOndOGtlcDNfgC44bdIXp4g9ooE-4wcyKVMgumHCD4zlRyO-qTfLQwT7EaEk-mAiUdgoXWzJstgMkzSPPWzVEjgjg8c85zJ54yUvEelZ-h7lq7kwxSxh5Ie6VEKTp_4SJFJWoTplXk7j4qqjMXYSejOctzAUMXVt5c9Wf0EctIptHaWPrAcyAr9_gYsrhgIqLgrfQNxnKNj6MTBUAgHGUm1m82rG9pfhUgBhwjiLeZddvhExeE_7DV8kBJ_0SytzAkpMofunSwEpjWt47FzKjO2xjJZNTb4E5qIAy_j8NOFxcE9cUV-1BAQBSdbtJYXPRaqKLoEQA8uQIvgTP_aFNVYJj7GUn65Phh4xqtF_75gv"
+          }
+        }
+      },
+      "innerBytes": 2684,
+      "ctBytes": 2700,
+      "ctChars": 3600,
+      "apnsBytes": 4097,
+      "fitsInner": true,
+      "fitsEnvelope": true,
+      "fitsApns": false
+    }
+  ],
+  "aadTamperCases": [
+    {
+      "caseName": "alert-english",
+      "aad": {
+        "kid": "fixture_key-9",
+        "kv": 7,
+        "id": "a522a94f-4703-4548-a29a-b4e325b2b5d3",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      }
+    },
+    {
+      "caseName": "alert-english",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 8,
+        "id": "a522a94f-4703-4548-a29a-b4e325b2b5d3",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      }
+    },
+    {
+      "caseName": "alert-english",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 7,
+        "id": "cb7a7d6c-c1f6-425f-84b5-724583b1a7d7",
+        "cid": "hub.h.a70420829513317e5371802bea7d4bc57939feb82888f6d1"
+      }
+    },
+    {
+      "caseName": "alert-english",
+      "aad": {
+        "kid": "fixture_key-1",
+        "kv": 7,
+        "id": "a522a94f-4703-4548-a29a-b4e325b2b5d3",
+        "cid": "hub.h.552e302c45d09bf3ea15c0f15dbed0bf6569ed8d34c33fab"
+      }
+    }
+  ]
+}

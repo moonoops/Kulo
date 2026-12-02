@@ -8,6 +8,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@kulo/protocol": path.join(rootDir, "packages/protocol/src/index.ts"),
+      "@kulo/push-relay": path.join(rootDir, "packages/push-relay/src/index.ts"),
       "@kulo/recovery": path.join(rootDir, "packages/recovery/src/index.ts"),
       "@kulo/env": path.join(rootDir, "packages/env/src/index.ts"),
       "@kulo/hub": path.join(rootDir, "packages/hub/src/index.ts"),

@@ -1,6 +1,4 @@
-/**
- * Pure stateless transcript packing & 5-gate extraction verification for `memory-flush.ts`.
- */
+/** Transcript privacy boundaries, batch packing, and extraction verification. */
 import {
   AssistantEntry,
   CompactionEntry,
@@ -11,9 +9,12 @@ import {
 } from "@earendil-works/pi-durable";
 import { isSilentCoordinatorReplyText, redactSensitiveText } from "@kulo/protocol";
 import {
+  HEALTH_PRIVATE_TOOL_NAMES,
   MEMORY_TOOL_ECHO_SKIP_NAMES,
   MemoryContextEntry,
   MemoryContextRevocationEntry,
+  marksPrivateHealthTurn,
+  privateEntryIds,
 } from "./builtin-memory-entries.js";
 import { isSafeMemoryText } from "./hindsight.js";
 import { matchesForgottenTerm } from "./memory-forget.js";
@@ -61,6 +62,7 @@ export function extractEntryTextAndRole(
   redact: (text: string) => string,
 ): { role: FlushedSourceRole; text: string; timestamp: number } | undefined {
   if (
+    marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES) ||
     SystemEntry.is(entry) ||
     CompactionEntry.is(entry) ||
     isContextSyncEntry(entry) ||
@@ -167,6 +169,7 @@ export function buildContinuousFlushBatch(
   startCharOffset: number,
   budgetChars: number,
   redact: (text: string) => string,
+  privateIds = privateEntryIds(entries),
 ): {
   items: ScannedBatchItem[];
   nextLastFlushedEntryId: number;
@@ -184,12 +187,10 @@ export function buildContinuousFlushBatch(
     const entryId = Number(entry.id);
     if (entryId < startEntryId) continue;
 
-    const extracted = extractEntryTextAndRole(entry, redact);
+    const extracted = privateIds.has(entryId) ? undefined : extractEntryTextAndRole(entry, redact);
     if (!extracted) {
-      if (items.length === 0 || usedChars < budgetChars) {
-        nextEntryId = entryId;
-        nextCharOffset = 0;
-      }
+      nextEntryId = entryId;
+      nextCharOffset = 0;
       continue;
     }
 

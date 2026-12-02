@@ -1,22 +1,22 @@
 import type { IncomingMessage } from "node:http";
-import { TLSSocket } from "node:tls";
 import {
-  ApnsPushConfigUpdateRequestSchema, ApnsPushConfigViewSchema, ApnsTestPushRequestSchema,
+  ApnsPushConfigV2UpdateRequestSchema, ApnsPushConfigViewSchema, ApnsRouteIdSchema, ApnsTestPushRequestSchema,
   ApnsTestPushResponseSchema, MobileLiveActivityRegisterRequestSchema, MobilePushRegisterWireRequestSchema,
-  MobilePushRegisterResponseSchema, MobilePushStatusViewSchema,
+  MobilePushRegisterV2WireRequestSchema, MobilePushRegisterResponseSchema, MobilePushStatusViewSchema,
 } from "@kulo/protocol";
 import type { ApnsPushRuntime } from "../apns-runtime.js";
 import { ApnsStoreError } from "../apns-store.js";
 import { DeviceConnectionError } from "../device-helpers.js";
-import { isDirectLocalHttpRequest } from "./authority.js";
 import type { HubHttpRouteContext } from "./context.js";
 
 type ApnsRouteContext = Pick<HubHttpRouteContext, "req" | "res" | "authority" | "pathname" | "parsedUrl" | "readJsonObject" | "sendJson">;
 
 interface ApnsRouteDeps {
-  runtime: Pick<ApnsPushRuntime, "store" | "ready" | "reloadFromDisk" | "isDeviceOnline" | "isDeviceActivelyForeground" | "sendTestPush">;
+  runtime: Pick<ApnsPushRuntime, "store" | "ready" | "reloadFromDisk" | "isDeviceOnline" | "isDeviceActivelyForeground" | "sendTestPush"> &
+    Partial<Pick<ApnsPushRuntime, "getDeviceRouteLabel" | "onPushRegistrationRemoved">>;
   requireMobileConnector(req: IncomingMessage): void;
   mobileTestRequests: Map<string, number>;
+  onConfigUpdated?(): void | Promise<void>;
 }
 
 const PREFIX = "/api/mobile/push/";
@@ -28,15 +28,11 @@ const METHODS = new Map<string, readonly string[]>([
   ["live-activity", ["POST"]],
 ]);
 
-function assertDesktopOrHostOwner({ authority, parsedUrl }: ApnsRouteContext): void {
+export function assertDesktopOrHostOwner({ authority, parsedUrl }: ApnsRouteContext): void {
   if (!authority.hasOwnerHubControl || authority.isSshPrincipal || authority.isMobilePrincipal
     || authority.authSource !== "bearer" || parsedUrl.searchParams.has("token")) {
     throw new DeviceConnectionError("请使用受信任的桌面端或主机管理推送。", 403, "device_owner_control_required");
   }
-}
-
-function isVerifiedTlsRequest(req: IncomingMessage): boolean {
-  return req.socket instanceof TLSSocket && req.socket.encrypted === true;
 }
 
 function assertTrustedMobile(ctx: ApnsRouteContext, deps: ApnsRouteDeps): void {
@@ -57,12 +53,12 @@ function parseRequest<T>(
   return parsed.data;
 }
 
-function ticketFromPath(raw: string): string {
+function idFromPath(raw: string, device = false): string {
   try {
     const id = decodeURIComponent(raw);
-    if (/^[^\x00-\x20\x7f/\\]+$/u.test(id)) return id;
+    if (ApnsRouteIdSchema.safeParse(id).success) return id;
   } catch { /* Invalid percent encoding. */ }
-  throw new DeviceConnectionError("任务编号无效。", 400, "invalid_apns_request");
+  throw new DeviceConnectionError(device ? "设备编号无效。" : "任务编号无效。", 400, "invalid_apns_request");
 }
 
 function reserveMobileTest(requests: Map<string, number>, deviceId: string): void {
@@ -82,7 +78,8 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
   if (!pathname.startsWith(PREFIX)) return false;
   const route = pathname.slice(PREFIX.length);
   const activity = /^live-activity\/([^/]+)$/.exec(route);
-  const methods = activity ? ["DELETE"] : METHODS.get(route);
+  const device = /^devices\/([^/]*)$/.exec(route);
+  const methods = activity || device ? ["DELETE"] : METHODS.get(route);
   if (!methods) return false;
   res.setHeader("cache-control", "no-store");
   const deviceId = authority.principalId;
@@ -93,11 +90,11 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
     return true;
   }
 
-  const ownerRoute = route === "config" || (route === "test" && !authority.isMobilePrincipal);
+  const ownerRoute = !!device || route === "config" || (route === "test" && !authority.isMobilePrincipal);
   if (ownerRoute) assertDesktopOrHostOwner(ctx);
   else assertTrustedMobile(ctx, deps);
-  const canManage = ownerRoute && (isDirectLocalHttpRequest(req) || isVerifiedTlsRequest(req));
-  if (route === "config" && req.method !== "GET" && !canManage) {
+  const canManage = ownerRoute && authority.hasSecureOwnerTransport;
+  if (ownerRoute && req.method !== "GET" && !canManage) {
     throw new DeviceConnectionError("请在主机上或通过加密连接管理推送密钥。", 403, "apns_secure_transport_required");
   }
 
@@ -106,24 +103,39 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
     throw new DeviceConnectionError("推送请求超过大小限制。", 413, "apns_request_too_large");
   }
   const body = await readJsonObject(req, limit);
+  const v2 = req.headers["x-kulo-push-protocol"] === "2" || (route === "register" && req.method === "POST" &&
+    ["pushRelay", "e2ee", "resetE2ee"].some(key => Object.hasOwn(body, key)));
   const { runtime } = deps;
   const store = runtime.store;
+  const removeRegistration = async (id: string) => {
+    await store.removeDevice(id);
+    runtime.onPushRegistrationRemoved?.(id);
+  };
+  const protocolVersion = v2 ? 2 : 1;
+  const activeRoute = () => {
+    const label = runtime.getDeviceRouteLabel?.(deviceId);
+    return label === "pending" || label === "unavailable" ? "none" : label;
+  };
   try {
     await runtime.ready;
-    if (route === "config") {
-      if (req.method === "PUT") {
+    if (route === "config" || device) {
+      if (device) {
+        await removeRegistration(idFromPath(device[1]!, true));
+      } else if (req.method === "PUT") {
         if (typeof body.proxyUrl === "string" && /^socks[^:]*:/i.test(body.proxyUrl)) {
           throw new DeviceConnectionError("推送代理须使用 HTTP 或 HTTPS。", 400, "apns_proxy_scheme_unsupported");
         }
-        await store.saveConfig(parseRequest(ApnsPushConfigUpdateRequestSchema, body));
+        await store.saveConfig(parseRequest(ApnsPushConfigV2UpdateRequestSchema, body));
+        await deps.onConfigUpdated?.();
       } else if (req.method === "DELETE") {
         await store.clearConfig(parsedUrl.searchParams.get("clearDevices") === "true");
+        await deps.onConfigUpdated?.();
       } else if (req.method === "GET" && !store.getConfigView(canManage).vaultAvailable) {
         await runtime.reloadFromDisk();
       }
       const view = store.getConfigView(canManage, (id) => ({
         online: runtime.isDeviceOnline(id), foreground: runtime.isDeviceActivelyForeground(id),
-      }));
+      }), runtime.getDeviceRouteLabel?.bind(runtime));
       sendJson(res, 200, ApnsPushConfigViewSchema.parse(view));
     } else if (route === "test") {
       const input = parseRequest(ApnsTestPushRequestSchema, body);
@@ -133,14 +145,15 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
       }
       sendJson(res, 200, ApnsTestPushResponseSchema.parse(await runtime.sendTestPush(input)));
     } else if (route === "register" && req.method === "POST") {
-      const registered = store.registerDevice(deviceId, parseRequest(MobilePushRegisterWireRequestSchema, body));
+      const input = parseRequest(v2 ? MobilePushRegisterV2WireRequestSchema : MobilePushRegisterWireRequestSchema, body);
+      const registered = await store.registerDevice(deviceId, input, { protocolVersion }, v2 ? activeRoute : undefined);
       sendJson(res, 200, MobilePushRegisterResponseSchema.parse(registered));
     } else if (route === "status") {
-      sendJson(res, 200, MobilePushStatusViewSchema.parse(store.getStatus(deviceId)));
+      sendJson(res, 200, MobilePushStatusViewSchema.parse(store.getStatus(deviceId, { protocolVersion, activeRoute: v2 ? activeRoute() : undefined })));
     } else {
-      if (route === "register") store.removeDevice(deviceId);
-      else if (activity) store.removeLiveActivity(deviceId, ticketFromPath(activity[1]!));
-      else store.registerLiveActivity(deviceId, parseRequest(MobileLiveActivityRegisterRequestSchema, body));
+      if (route === "register") await removeRegistration(deviceId);
+      else if (activity) await store.removeLiveActivity(deviceId, idFromPath(activity[1]!));
+      else await store.registerLiveActivity(deviceId, parseRequest(MobileLiveActivityRegisterRequestSchema, body));
       sendJson(res, 200, { ok: true });
     }
   } catch (error) {

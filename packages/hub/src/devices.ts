@@ -186,6 +186,16 @@ export class DeviceInterconnectionManager {
       || Boolean(this.#state.mobileInvitations?.some((invite) => now < (invite.binding?.recoveryExpiresAt ?? invite.expiresAt)));
   }
 
+  hasPairedComputers(): boolean {
+    return this.#state.devices.some(d => d.pairedAt && !d.mobile && d.kind !== "ssh" &&
+      !this.isLocalPrincipal(d.id) && !this.isRevoked(d.id));
+  }
+
+  listMobileDeviceIds(): string[] {
+    return this.enabled ? this.#state.devices.filter(d => d.pairedAt && d.mobile &&
+      !this.isLocalPrincipal(d.id) && !this.isRevoked(d.id)).map(d => d.id) : [];
+  }
+
   hasPendingComputerInvitations(): boolean {
     const now = Date.now();
     return this.enabled && [...this.#invites.values()].some((invite) => invite.expiresAt > now);

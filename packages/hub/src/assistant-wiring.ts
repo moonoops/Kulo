@@ -31,22 +31,9 @@ import {
 } from "./connectors/home-assistant.js";
 import { LarkConnectorService, type LarkConnectorServiceHost } from "./connectors/lark-connector.js";
 import { SparkMailService } from "./connectors/spark-mail-service.js";
-import { AppleHealthService, type AppleHealthServiceOptions } from "./connectors/apple-health-service.js";
 import type { KuloUploadStore } from "./uploads.js";
 
-export function createHubAppleHealthWiring(harness: Harness, options: Omit<AppleHealthServiceOptions, "saveConfig">) {
-  return new AppleHealthService({
-    ...options,
-    saveConfig: async (config) => {
-      await harness.commit(async (tx) => {
-        const doc = await tx.doc(AssistantDoc);
-        ensureAssistantState(doc);
-        doc.appleHealth = config;
-        doc.revision += 1;
-      }, BACKGROUND_CONTEXT);
-    },
-  });
-}
+export { createHubAppleHealthService as createHubAppleHealthWiring } from "./health-wiring.js";
 
 export function createHubAssistantServices(deps: {
   harness: Harness;

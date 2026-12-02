@@ -11,7 +11,7 @@ import {
   fauxToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { AgentDoc, UserEntry } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, UserEntry } from "@earendil-works/pi-durable";
 import {
   CANDIDATE_CHAT_KEEP_RECENT_TOKENS,
   CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS,
@@ -319,13 +319,23 @@ describe("Stage 1: context thresholds, watch-window estimation, manual compact A
     expect(requests.length).toBe(6);
   });
 
-  it("surfaces a secret-free compactionError diagnostic when credential redaction declines compaction", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-s1-decline-"));
+  it("silently redacts unredacted in-memory secrets during compaction without surfacing a user warning", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-s1-silent-redact-"));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const rawSecret = "kulo_decline_probe_secret_9876543210";
+    const toolArgSecret = "kulo_opaque_tool_arg_token_987654";
+    const urlSigSecret = "kulo_presigned_url_sig_abcdef123456";
+    const seenPrompts: string[] = [];
     const provider = fauxProvider({
       provider: "s1-decline",
       models: [{ id: "m1", contextWindow: 16_384, maxTokens: 2_048 }],
     });
+    provider.setResponses([
+      (input: TranscriptContext) => {
+        seenPrompts.push(JSON.stringify(input.messages));
+        return fauxAssistantMessage([fauxText(`## Goal\n安全整理完成（${rawSecret}）`)]);
+      },
+    ]);
     const models = createModels();
     models.setProvider(provider.provider);
 
@@ -347,16 +357,26 @@ describe("Stage 1: context thresholds, watch-window estimation, manual compact A
     });
     cleanups.push(() => hub.close());
 
-    // First populate entries containing a later-registered secret so in-memory Session still has raw text.
-    const rawSecret = "kulo_decline_probe_secret_9876543210";
+    // Populate in-memory entries containing a later-registered secret and an assistant toolCall with SECRET_FIELD + signed URL.
     await hub.rootConversation.commit(async (tx) => {
       for (let i = 0; i < 18; i += 1) {
+        if (i === 3) {
+          await tx.appendEntry(AssistantEntry, hub.rootConversation.id, {
+            model: [
+              fauxAssistantMessage([
+                fauxText(`下载链接 https://cdn.example.test/doc?sig=${urlSigSecret} ${"填充内容测试".repeat(200)}`),
+                fauxToolCall("fetch_doc", { token: toolArgSecret, docId: "doc-1" }),
+              ]),
+            ],
+          });
+          continue;
+        }
         await tx.appendEntry(UserEntry, hub.rootConversation.id, {
           model: [{ role: "user", content: i === 2 ? `历史里包含 ${rawSecret} ${"填充内容测试".repeat(200)}` : `段落 ${i} ${"填充内容测试".repeat(200)}`, timestamp: i + 1 }],
         });
       }
     }, BACKGROUND_CONTEXT);
-    // Register secret after entry was already cached in memory so redactionExt.beforeCompact declines it.
+    // Register secret after entry was already cached in memory.
     hub.connectionManager.rememberSecrets([rawSecret]);
 
     const res = await hub.compactTopic("root", BACKGROUND_CONTEXT);
@@ -364,9 +384,23 @@ describe("Stage 1: context thresholds, watch-window estimation, manual compact A
     if (res.compacted) {
       await hub.harness.waitForTask(res.taskId as never, BACKGROUND_CONTEXT);
     }
+
+    // Compaction succeeds silently with a committed CompactionEntry and zero leaked secrets.
+    expect(seenPrompts.length).toBeGreaterThanOrEqual(1);
+    const outgoing = seenPrompts.join("\n");
+    expect(outgoing).toContain("[已隐藏]");
+    expect(outgoing).not.toContain(rawSecret);
+    expect(outgoing).not.toContain(toolArgSecret);
+    expect(outgoing).not.toContain(urlSigSecret);
+
+    const ctxAfter = await hub.rootConversation.context(BACKGROUND_CONTEXT);
+    expect(ctxAfter.head?.kind).toBe("pi.compaction");
+    const headText = JSON.stringify(ctxAfter.head?.model ?? []);
+    expect(headText).toContain("安全整理完成");
+    expect(headText).not.toContain(rawSecret);
+
     const view = await hub.getTopicView("root", BACKGROUND_CONTEXT);
-    expect(view.live.context?.compactionError).toBeTruthy();
-    expect(view.live.context?.compactionError).not.toContain(rawSecret);
+    expect(view.live.context?.compactionError).toBeUndefined();
   });
 
   it("paired replay comparison: chat-scoped 72k/16k policy caps peak active context well below legacy 128k/24k on 200K window", () => {

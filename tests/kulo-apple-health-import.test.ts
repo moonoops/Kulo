@@ -2,11 +2,13 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Readable } from "node:stream";
 import { crc32, deflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppleHealthImportLimits } from "../packages/hub/src/connectors/apple-health-import.js";
 import { AppleHealthService } from "../packages/hub/src/connectors/apple-health-service.js";
+import { APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2 } from "@kulo/protocol";
 
 interface Entry {
   name: string;
@@ -124,6 +126,202 @@ const dtd = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE HealthData [\n<!-
 const steps = record("StepCount", "count", 100, iphone, start, twoMinutes)
   + record("StepCount", "count", 60, watch, minute, twoMinutes);
 const sample = `<HealthData>${steps}</HealthData>`;
+
+function storedRows(service: AppleHealthService, sql: string) {
+  return service.store.withReadDb(db => db!.prepare(sql).all());
+}
+
+describe("Apple Health v2 XML import", () => {
+  it("converts 24 quantity metrics, honors their aggregation and rejects out-of-range temperatures", async () => {
+    const { service, upload } = await createService();
+    const examples = [
+      ["StepCount", "count", 41, "steps", 41], ["ActiveEnergyBurned", "kJ", 418.4, "active_energy_kcal", 100],
+      ["BasalEnergyBurned", "kcal", 1200, "basal_energy_kcal", 1200], ["DistanceWalkingRunning", "km", 2, "distance_walking_running_m", 2000],
+      ["FlightsClimbed", "count", 5, "flights_climbed", 5], ["AppleExerciseTime", "s", 180, "exercise_minutes", 3],
+      ["AppleStandTime", "min", 12, "stand_minutes", 12], ["HeartRate", "count/min", 75, "heart_rate_bpm", 75],
+      ["RestingHeartRate", "bpm", 55, "resting_heart_rate_bpm", 55], ["WalkingHeartRateAverage", "count/min", 95, "walking_heart_rate_avg_bpm", 95],
+      ["HeartRateRecoveryOneMinute", "bpm", 24, "hr_recovery_1m_bpm", 24], ["HeartRateVariabilitySDNN", "s", 0.044, "hrv_sdnn_ms", 44],
+      ["VO2Max", "mL/kg/min", 40, "vo2_max", 40], ["RespiratoryRate", "rpm", 14, "respiratory_rate_rpm", 14],
+      ["OxygenSaturation", "%", 0.97, "spo2_pct", 97], ["AppleSleepingWristTemperature", "degF", 98.6, "sleeping_wrist_temp_c", 37],
+      ["AppleSleepingBreathingDisturbances", "count", 2.5, "sleep_breathing_disturbances", 2.5],
+      ["BloodPressureSystolic", "mmHg", 121, "bp_systolic_mmhg", 121], ["BloodPressureDiastolic", "mmHg", 72, "bp_diastolic_mmhg", 72],
+      ["BloodGlucose", "mmol&lt;180.1558800000541&gt;/L", 5.5, "blood_glucose_mg_dl", 99.085734],
+      ["TimeInDaylight", "s", 1800, "daylight_minutes", 40], ["EnvironmentalAudioExposure", "dBASPL", 45, "env_audio_db", 55],
+      ["HeadphoneAudioExposure", "dBASPL", 71, "headphone_audio_db", 71], ["DietaryWater", "L", 1, "dietary_water_ml", 1129.5735295625],
+    ] as const;
+    const quantities = examples.filter(([type]) => type !== "BloodPressureDiastolic")
+      .map(([type, unit, value]) => record(type, unit, value, iphone)).join("");
+    const correlation = '<Correlation type="HKCorrelationTypeIdentifierBloodPressure">'
+      + record("BloodPressureSystolic", "mmHg", 121, iphone) + record("BloodPressureDiastolic", "mmHg", 72, iphone) + "</Correlation>";
+    const extra = record("TimeInDaylight", "min", 10, iphone) + record("EnvironmentalAudioExposure", "dB", 65, iphone)
+      + record("DietaryWater", "fl_oz_us", 1, iphone) + record("DietaryWater", "mL", 100, iphone)
+      + record("AppleSleepingWristTemperature", "C", 10, iphone) + record("AppleSleepingWristTemperature", "°F", 130, iphone);
+    expect(await upload("<HealthData>" + quantities + correlation + extra + "</HealthData>")).toMatchObject({ status: "succeeded", importedDays: 1 });
+    const rows = storedRows(service, "SELECT * FROM health_daily_metrics");
+    expect(rows).toHaveLength(examples.length);
+    for (const [, , , metric, value] of examples) {
+      const row = rows.find(r => r.metric === metric);
+      const { category, unit, isCumulative } = APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2[metric];
+      expect(row, metric).toMatchObject({ local_date: "2026-11-25", unit, category });
+      expect(row![isCumulative ? "sum_value" : "avg_value"], metric).toBeCloseTo(value, 7);
+      expect(row![isCumulative ? "avg_value" : "sum_value"], metric).toBeNull();
+    }
+    expect(rows.find(r => r.metric === "bp_systolic_mmhg")?.sample_count).toBe(1);
+    expect(rows.find(r => r.metric === "sleeping_wrist_temp_c")?.sample_count).toBe(1);
+    expect(rows.some(r => r.metric === "state_of_mind_valence" || r.metric === "mindful_minutes")).toBe(false);
+  });
+
+  it("unions overlapping mindful sessions across sources and splits them at the local midnight", async () => {
+    const { service, upload } = await createService();
+    const session = (from: string, to: string, source: string) => `<Record type="HKCategoryTypeIdentifierMindfulSession"
+      startDate="${from} +0000" endDate="${to} +0000" ${source}><MetadataEntry key="HKTimeZone" value="Asia/Kolkata"/></Record>`;
+    // Local midnight is 18:30 UTC. Sessions arrive out of order, including an exact duplicate.
+    const first = session("2026-11-25 18:28:30", "2026-11-25 18:31:30", iphone);
+    const second = session("2026-11-25 18:29:00", "2026-11-25 18:32:00", watch);
+    const third = session("2026-11-25 18:33:15", "2026-11-25 18:33:45", iphone);
+    const empty = session("2026-11-27 00:00:00", "2026-11-27 00:00:00", iphone);
+    expect(await upload("<HealthData>" + second + first + third + first + empty + "</HealthData>")).toMatchObject({ status: "succeeded" });
+    expect(storedRows(service, "SELECT local_date,sum_value FROM health_daily_metrics ORDER BY local_date")).toEqual([
+      { local_date: "2026-11-25", sum_value: 1.5 }, { local_date: "2026-11-26", sum_value: 2.5 },
+    ]);
+    await service.updateConfig({ allowedCategories: ["heart"] });
+    expect(await upload("<HealthData>" + session("2026-11-28 12:00:00", "2026-11-28 12:30:00", watch) + "</HealthData>"))
+      .toMatchObject({ status: "succeeded", importedDays: 0 });
+    expect(storedRows(service, "SELECT local_date FROM health_daily_metrics")).toHaveLength(2);
+  });
+
+  it("retains a supplied state-of-mind valence, including zero, and omits invalid or absent values", async () => {
+    const { service, upload } = await createService();
+    const mood = (value: string) => `<StateOfMind startDate="${start}" endDate="${start}" ${value}/>`;
+    const xml = ['valence="-0.5"', 'valence="0"', 'valence="-1.3"', ""].map(mood).join("");
+    expect(await upload("<HealthData>" + xml + "</HealthData>")).toMatchObject({ status: "succeeded" });
+    expect(storedRows(service, "SELECT metric,avg_value,min_value,max_value,sample_count FROM health_daily_metrics")).toEqual([
+      { metric: "state_of_mind_valence", avg_value: -0.25, min_value: -0.5, max_value: 0, sample_count: 2 },
+    ]);
+  });
+
+  it("normalizes five body metrics and drops samples outside their protocol bounds", async () => {
+    const { service, upload } = await createService();
+    const rows = [
+      ["BodyMass", "g", 66400], ["BodyFatPercentage", "%", 0.21], ["Height", "ft", 5.5], ["Height", "in", 72], ["Height", "cm", 162],
+      ["BodyMassIndex", "count", 25], ["LeanBodyMass", "kg", 48], ["BodyMass", "kg", 0.2], ["BodyFatPercentage", "%", 120],
+      ["Height", "m", 10], ["BodyMassIndex", "count", 4.99], ["LeanBodyMass", "kg", 401],
+    ] as const;
+    expect(await upload("<HealthData>" + rows.map(([k, u, v]) => record(k, u, v, iphone)).join("") + "</HealthData>"))
+      .toMatchObject({ status: "succeeded" });
+    const samples = storedRows(service, "SELECT metric,unit,value FROM health_body_samples ORDER BY metric,value");
+    expect(samples).toHaveLength(7);
+    expect(samples).toMatchObject([
+      { metric: "bmi", unit: "count", value: 25 }, { metric: "body_fat_pct", unit: "pct", value: 21 },
+      { metric: "body_mass_kg", unit: "kg", value: expect.closeTo(66.4) },
+      ...[162, 167.64, 182.88].map(v => ({ metric: "height_cm", unit: "cm", value: expect.closeTo(v) })),
+      { metric: "lean_body_mass_kg", unit: "kg", value: 48 },
+    ]);
+  });
+
+  it("imports workout and cycling dynamics from statistics and unit-bearing elevation metadata", async () => {
+    const { service, upload } = await createService();
+    const stat = (type: string, unit: string, avg: number) =>
+      `<WorkoutStatistics type="HKQuantityTypeIdentifier${type}" unit="${unit}" average="${avg}"/>`;
+    const workout = (activity: string, stats: string, elevation: string) => `<Workout workoutActivityType="HKWorkoutActivityType${activity}"
+      startDate="${start}" endDate="${twoMinutes}">${stats}<MetadataEntry key="HKElevationAscended" value="${elevation}"/></Workout>`;
+    const running = stat("RunningPower", "kW", 0.24) + stat("RunningSpeed", "km/hr", 12) + stat("RunningStrideLength", "cm", 105)
+      + stat("RunningGroundContactTime", "s", 0.252) + stat("RunningVerticalOscillation", "mm", 81);
+    const cycling = stat("CyclingSpeed", "mph", 10) + stat("CyclingCadence", "count/min", 92) + stat("CyclingPower", "J/s", 185);
+    expect(await upload("<HealthData>" + workout("Running", running, "3200 cm") + workout("Cycling", cycling, "41 m") + "</HealthData>"))
+      .toMatchObject({ status: "succeeded", importedWorkouts: 2 });
+    expect(service.query("workouts")).toMatchObject({ workouts: expect.arrayContaining([
+      expect.objectContaining({ activityType: "running", avgPowerW: 240, avgPaceSecPerKm: 300, avgStrideLengthM: 1.05,
+        avgGctMs: 252, avgVerticalOscCm: expect.closeTo(8.1), elevationGainM: 32 }),
+      expect.objectContaining({ activityType: "cycling", avgPowerW: 185, avgPaceSecPerKm: expect.closeTo(1000 / 4.4704),
+        avgCadenceSpm: 92, elevationGainM: 41 }),
+    ]) });
+  });
+
+  it.each([["midnight", 0], ["midday", 12]] as const)("filters activity summaries against a %s clear and preserves both move modes", async (_, hour) => {
+    const { service, upload } = await createService();
+    const today = new Date().toISOString().slice(0, 10);
+    const dayMs = 86_400_000, base = Date.parse(today + "T00:00:00Z") - 4 * dayMs;
+    const date = (offset: number) => new Date(base + offset * dayMs).toISOString().slice(0, 10);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(base + hour * 3_600_000);
+    try { await service.clearAll(); } finally { clock.mockRestore(); }
+    const ring = (offset: number, attrs: string) => `<ActivitySummary dateComponents="${date(offset)}" ${attrs}/>`;
+    const energy = 'activityMoveMode="HKActivityMoveModeActiveEnergy" activeEnergyBurned="418.4" activeEnergyBurnedGoal="836.8" '
+      + 'activeEnergyBurnedUnit="kJ" appleExerciseTime="40" appleExerciseTimeGoal="30" appleStandHours="8" appleStandHoursGoal="12"';
+    const move = 'moveMode="apple_move_time" appleMoveTime="0" appleMoveTimeGoal="60" isPaused="1"';
+    const xml = ring(-1, energy) + ring(0, energy) + ring(1, energy) + ring(2, move)
+      + '<ActivitySummary dateComponents="2026-02-31" activeEnergyBurned="500"/>';
+    const job = await upload("<HealthData>" + xml + "</HealthData>");
+    expect(job).toMatchObject({ status: "succeeded", importedDays: hour === 0 ? 3 : 2, progressRecords: 5 });
+    const rings = storedRows(service, "SELECT * FROM health_activity_summaries ORDER BY local_date");
+    expect(rings.map(r => r.local_date)).toEqual(hour === 0 ? [date(0), date(1), date(2)] : [date(1), date(2)]);
+    expect(rings.at(-2)).toMatchObject({ move_mode: "active_energy", active_energy_kcal: expect.closeTo(100),
+      active_energy_goal: expect.closeTo(200), move_time_min: null, exercise_min: 40, exercise_goal: 30,
+      stand_hours: 8, stand_goal: 12, is_paused: 0 });
+    expect(rings.at(-1)).toMatchObject({ move_mode: "apple_move_time", active_energy_kcal: null, active_energy_goal: null,
+      move_time_min: 0, move_time_goal: 60, exercise_min: null, stand_goal: null, is_paused: 1 });
+  });
+
+  it("stages only birth year and sex, and reimports cardio events under stable discrete sample IDs", async () => {
+    const { service, upload } = await createService();
+    const stagedTraits: unknown[] = [];
+    const publish = service.store.publishImport.bind(service.store);
+    vi.spyOn(service.store, "publishImport").mockImplementation((file, ...args) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        for (const row of db.prepare("SELECT payload FROM import_rows WHERE domain='characteristics'").iterate())
+          stagedTraits.push(JSON.parse(String(row.payload)));
+      } finally { db.close(); }
+      return publish(file, ...args);
+    });
+    const commits = vi.fn();
+    service.store.setOnCommit(commits);
+    const when = new Date(Date.now() - 86_400_000).toISOString();
+    const event = (kind: string, metadata = "") =>
+      `<Record type="HKCategoryTypeIdentifier${kind}" startDate="${when}" endDate="${when}">${metadata}</Record>`;
+    const me = '<Me HKCharacteristicTypeIdentifierDateOfBirth="1988-04-03" HKCharacteristicTypeIdentifierBiologicalSex="HKBiologicalSexOther" '
+      + 'HKCharacteristicTypeIdentifierBloodType="unused"/>';
+    const xml = "<HealthData>" + me + event("HighHeartRateEvent", '<MetadataEntry key="HKMetadataKeyHeartRateEventThreshold" value="120 count/min"/>')
+      + event("LowHeartRateEvent", '<MetadataEntry key="HKHeartRateEventThreshold" value="45"/>') + event("IrregularHeartRhythmEvent") + "</HealthData>";
+    const selectEvents = () => storedRows(service, "SELECT metric,unit,hk_uuid,resolution_sec,meta_json FROM health_timeseries_samples ORDER BY metric");
+    expect(await upload(xml)).toMatchObject({ status: "succeeded" });
+    const events = selectEvents();
+    expect(events).toEqual([
+      { metric: "high_hr_event", unit: "event", resolution_sec: 0, hk_uuid: expect.stringMatching(/^export:[0-9a-f]{64}$/), meta_json: JSON.stringify({ thresholdBpm: 120 }) },
+      { metric: "irregular_rhythm_event", unit: "event", resolution_sec: 0, hk_uuid: expect.stringMatching(/^export:/), meta_json: null },
+      { metric: "low_hr_event", unit: "event", resolution_sec: 0, hk_uuid: expect.stringMatching(/^export:/), meta_json: JSON.stringify({ thresholdBpm: 45 }) },
+    ]);
+    expect(await upload(xml)).toMatchObject({ status: "succeeded" });
+    expect(selectEvents()).toEqual(events);
+    expect(stagedTraits).toEqual(Array(2).fill({ birthYear: 1988, biologicalSex: "other" }));
+    expect(storedRows(service, "SELECT * FROM health_characteristics")).toEqual([{
+      source_device_id: "apple-health-export", birth_year: 1988, biological_sex: "other", updated_at: expect.any(Number),
+    }]);
+    expect(commits).toHaveBeenCalledTimes(2);
+    expect(commits).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "import", sourceDeviceId: "apple-health-export",
+      isBackfill: true, suppressProactiveEvents: true, characteristicsUpdated: true }));
+  });
+
+  it("publishes a staged workout HR series after its parent without deriving points from summary statistics", async () => {
+    const { service, root } = await createService();
+    const staged = path.join(root, "curves.sqlite");
+    const now = Date.now(), startMs = now - 60_000;
+    const localDate = new Date(startMs).toISOString().slice(0, 10);
+    const workout = { hkUuid: "export:test-workout", activityType: "running", startMs, endMs: now, durationSec: 60, timezone: "UTC" };
+    const db = new DatabaseSync(staged);
+    try {
+      db.exec("CREATE TABLE import_rows(domain TEXT,payload TEXT)");
+      const insert = db.prepare("INSERT INTO import_rows(domain,payload) VALUES (?,?)");
+      insert.run("workout_hr", JSON.stringify({ workoutHkUuid: workout.hkUuid, localDate, stepSec: 10, points: [[0, 118], [50, 135]] }));
+      insert.run("workouts", JSON.stringify(workout));
+    } finally { db.close(); }
+    expect(await service.store.publishImport(staged, 0, () => service.getConfig()))
+      .toEqual({ importedDays: 1, importedWorkouts: 1, importedSleepNights: 0 });
+    expect(storedRows(service, "SELECT offset_sec,hr_bpm FROM health_workout_hr_samples ORDER BY offset_sec")).toEqual([
+      { offset_sec: 0, hr_bpm: 118 }, { offset_sec: 50, hr_bpm: 135 },
+    ]);
+  });
+});
 
 describe("Apple Health export import", () => {
   it.each([["export.xml", 8, false], ["导出.xml", 0, false], ["Exportación.xml", 8, true]] as const)(

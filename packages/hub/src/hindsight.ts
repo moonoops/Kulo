@@ -106,7 +106,7 @@ function makeError(
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{20,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/, /\bxjllm_[A-Za-z0-9_-]{8,}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /-----BEGIN (?:RSA |EC |OPENSSH |PRIVATE )?KEY-----/,

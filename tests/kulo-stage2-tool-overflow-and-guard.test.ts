@@ -407,12 +407,13 @@ describe("Stage 2: Top-level chat tool overflow, internalOnly isolation, pruning
     expect(triggered?.compacted).toBe(true);
     expect(compactCalls).toHaveLength(1);
 
-    // Simulate 2 declines on the same tailEntryId (50) within 10 minutes -> circuit breaker opens!
+    // Simulate 2 declines on the same tailEntryId (50) within 10 minutes -> circuit breaker opens silently (no user compactionError)!
     guard.projectLiveContext(idleView, 1);
     for (let i = 0; i < EARLY_COMPACT_CIRCUIT_MAX_FAILURES; i += 1) {
       guard.recordCompactionDeclined(1, "unredacted_in_memory_secret");
     }
     expect(guard.isEarlyCompactionCircuitOpen(1, 50, nowMs)).toBe(true);
+    expect(guard.projectLiveContext(idleView, 1).compactionError).toBeUndefined();
 
     const blockedByCircuit = await guard.maybeTriggerEarlyCompaction("root", 1, { tokens: 210_000, window: 256_000, softLimit: 72_000, warnLimit: 108_000 }, idleView, BACKGROUND_CONTEXT);
     expect(blockedByCircuit).toBeUndefined();

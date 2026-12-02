@@ -20,6 +20,17 @@ export function formatMainSessionNotification(
     agentName: string;
   },
 ): FormattedSessionNotification {
+  const notification = {
+    title: APP_NOTIFICATION_TITLE,
+    topicId: event.topicId,
+    eventId: event.id,
+    dedupeKey: event.dedupeKey?.trim() || `topic:${event.topicId}`,
+    ...(event.breakthroughForeground === true ? { force: true } : {}),
+    ...(event.soundOverride === true ? { soundOverride: true } : {}),
+  };
+  if (event.privateContext === true) {
+    return { ...notification, body: t("你有一条新的健康与训练更新", "New health & training update") };
+  }
   const summary = event.summary?.trim();
   const topicFallback = event.topicId === "root"
     ? undefined
@@ -52,13 +63,5 @@ export function formatMainSessionNotification(
       || (topicFallback ? t(`已完成：${topicFallback}`, `Completed: ${topicFallback}`) : t("任务已完成", "Task completed"));
   }
 
-  return {
-    title: APP_NOTIFICATION_TITLE,
-    body,
-    topicId: event.topicId,
-    eventId: event.id,
-    dedupeKey: event.dedupeKey?.trim() || `topic:${event.topicId}`,
-    ...(event.breakthroughForeground === true ? { force: true } : {}),
-    ...(event.soundOverride === true ? { soundOverride: true } : {}),
-  };
+  return { ...notification, body };
 }
