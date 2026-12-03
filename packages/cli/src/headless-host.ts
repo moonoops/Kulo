@@ -79,7 +79,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
 
   // Always acquire the canonical runtime lock BEFORE replaying cluster transitions.
   const runtimeOwner: LocalInstanceOwner = claimKuloRuntime(paths.stateDir);
-  const publicIngress = new PublicIngressManager();
+  const publicIngress = new PublicIngressManager({ stateDir: paths.stateDir, onLog: log });
   const clusterPaths = resolveClusterPaths(paths.dataDir, {
     hubStateDir: paths.stateDir,
     peerConfigPath: paths.peerConfigPath,

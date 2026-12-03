@@ -560,8 +560,58 @@ describe("per-device native push delivery", () => {
     expect(f.relay.send).toHaveBeenCalledTimes(4);
   });
 
-  it.each(["invalid_relay_token", "relay_token_expired", "relay_token_revoked"])(
-    "invalidates the phone grant on 401 %s so the mirrored Watch receives the next alert", async reason => {
+  it.each([
+    { status: 403, reason: "InvalidProviderToken", configError: "InvalidProviderToken" },
+    { status: 403, reason: "ExpiredProviderToken", configError: "ExpiredProviderToken" },
+    { status: 403, reason: "MissingProviderToken", configError: "MissingProviderToken" },
+    { status: undefined, reason: "ProviderCircuitOpen", configError: undefined },
+  ])("falls back from direct to ready pushRelay on $reason and restores direct after credentials update or cooldown", async ({ status, reason, configError }) => {
+    const f = await nativeHarness();
+    await f.config({ ...nativeCredentials(), pushRelayEnabled: true });
+    await f.register("phone");
+    f.direct.send.mockResolvedValueOnce({ ok: false, ...(status !== undefined ? { status } : {}), reason });
+    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
+    expect(f.direct.send).toHaveBeenCalledTimes(1);
+    expect(f.relay.send).toHaveBeenCalledTimes(1);
+    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "pushRelay", directReady: false });
+    expect((await f.config()).registeredDevices[0]?.route).toBe("pushRelay");
+    expect((await f.config()).lastConfigError).toBe(configError);
+    await f.config({ contentPreview: "none" });
+    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
+    expect(f.direct.send).toHaveBeenCalledTimes(1);
+    expect(f.relay.send).toHaveBeenCalledTimes(2);
+    f.clock.now += 60_001;
+    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
+    expect(f.direct.send).toHaveBeenCalledTimes(2);
+    expect(f.relay.send).toHaveBeenCalledTimes(2);
+    expect((await f.config()).lastConfigError).toBeUndefined();
+    f.direct.send.mockResolvedValueOnce({ ok: false, ...(status !== undefined ? { status } : {}), reason });
+    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
+    expect(f.relay.send).toHaveBeenCalledTimes(3);
+    await f.config(nativeCredentials());
+    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "direct", directReady: true });
+    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
+    expect(f.direct.send).toHaveBeenCalledTimes(4);
+    expect(f.relay.send).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not fall back on direct InvalidProviderToken when pushRelay is disabled or ungranted", async () => {
+    const f = await nativeHarness();
+    await f.config(nativeCredentials());
+    await f.register("phone", nativeRegistration("phone"));
+    f.direct.send.mockResolvedValueOnce({ ok: false, status: 403, reason: "InvalidProviderToken" });
+    expect(await f.dispatch()).toMatchObject({ status: "all_failed", failedCount: 1 });
+    expect(f.relay.send).not.toHaveBeenCalled();
+    expect((await f.config()).lastConfigError).toBe("InvalidProviderToken");
+  });
+
+  it.each([
+    [401, "invalid_relay_token"],
+    [401, "relay_token_expired"],
+    [401, "relay_token_revoked"],
+    [403, "sandbox_disabled"],
+  ] as const)(
+    "invalidates the phone grant on %i %s so the mirrored Watch receives the next alert", async (status, reason) => {
       const f = await nativeHarness(), grant = testGrant("phone", 1, nativeEpoch + 60 * dayMs);
       const key = testKey("phone", reason === "relay_token_revoked" ? 2 : 1);
       await f.config({ pushRelayEnabled: true });
@@ -573,7 +623,7 @@ describe("per-device native push delivery", () => {
       await sent.promise;
       if (reason === "relay_token_expired") f.clock.now = grant.expiresAt;
       else await f.register("phone", relayRegistration("phone", { pushRelay: grant, e2ee: key }));
-      receipt.resolve({ ok: false, status: 401, reason });
+      receipt.resolve({ ok: false, status, reason });
       expect(await pending).toMatchObject({ status: "all_failed", failedCount: 1 });
       expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({
         activeRoute: "none", deviceRegistered: true, lastErrorCode: reason, lastErrorAt: f.clock.now, e2eeStatus: "ready", e2ee: { kid: key.kid } });
@@ -603,7 +653,9 @@ describe("per-device native push delivery", () => {
     await f.config({ pushRelayEnabled: true });
     await f.register("phone");
     for (const interruption of [{ ok: true, status: 200 }, { ok: false, status: 401, reason: "other_failure" },
-      ...[badToken, { ok: false, status: 401, reason: "invalid_relay_token" }, { ok: false, status: 410, reason: "Unregistered" }]
+      { ok: false, status: 403, reason: "InvalidProviderToken" },
+      ...[badToken, { ok: false, status: 401, reason: "invalid_relay_token" }, { ok: false, status: 403, reason: "sandbox_disabled" },
+        { ok: false, status: 410, reason: "Unregistered" }]
         .map(receipt => ({ ...receipt, uncertain: true }))]) {
       f.relay.send.mockResolvedValueOnce(badToken).mockResolvedValueOnce(interruption);
       await f.dispatch();

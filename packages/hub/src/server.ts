@@ -543,7 +543,7 @@ export async function startKuloHubServer(
       if (isClusterActive()) broadcastClusterTopology();
       void Promise.all([publicEndpoints.syncLocalPublicIngress(status), publicEndpoints.syncAllRelays(status)]).catch(reportPublicAccessError);
     } });
-  const publicIngress = options.publicIngress ?? new PublicIngressManager();
+  const publicIngress = options.publicIngress ?? new PublicIngressManager({ stateDir: hub.config.stateDir });
   const relayBridge = new RelayHubBridge({
     devices, getLocalConnectorPort: () => mobileConnector.activeListenPort,
     isRelayAllowed: (id) => {
@@ -566,8 +566,9 @@ export async function startKuloHubServer(
     publicEndpoints.disableRelayNode(id);
     relayBridge.disconnectDevice(id);
   };
+  let isCloudP2pEnabled = () => false;
   const shouldRunMobileConnector = () => !closing && devices.enabled &&
-    (devices.hasMobileClients() || devices.hasPairedComputers() || devices.hasPublicOrRelayAccessConfigured() || relayBridge.hasConnectedRelays());
+    (devices.hasMobileClients() || devices.hasPairedComputers() || devices.hasPublicOrRelayAccessConfigured() || relayBridge.hasConnectedRelays() || isCloudP2pEnabled());
   function peerHubRoutes(): Pick<DevicePeerConfig, "hubSpkiSHA256" | "hubEndpoints"> {
     const transport = mobileConnector.activeStatus ?? (shouldRunMobileConnector() ? devices.savedMobileConnectorTransport : undefined);
     if (!transport) return { hubSpkiSHA256: devices.localMobileSpkiSHA256, hubEndpoints: [] };
@@ -613,6 +614,7 @@ export async function startKuloHubServer(
   const requestOrigin = (req: http.IncomingMessage) => resolveHttpRequestOrigin(req, isMobileConnector(req), `localhost:${actualPort}`);
   const transportRoute = (req: http.IncomingMessage) => {
     if (!isMobileConnector(req)) return;
+    if (req.headers["x-kulo-connector-route"] === "p2p") return "p2p";
     const origin = requestOrigin(req);
     return mobileConnector.routeForOrigin(origin) ?? publicEndpoints.routeForOrigin(origin);
   };
@@ -620,7 +622,8 @@ export async function startKuloHubServer(
     const viaMobileConnector = isMobileConnector(req);
     const authority = resolveHubRequestAuthority({ req, parsedUrl, hubAdminToken: authToken, devices, requestOrigin, isMobileConnector: viaMobileConnector });
     if (authority.principalId && authority.isSameOrigin && !hasProxyForwardingHeaders(req, viaMobileConnector)) {
-      if (viaMobileConnector && typeof req.headers["x-kulo-external-host"] === "string") {
+      if (viaMobileConnector && typeof req.headers["x-kulo-external-host"] === "string" &&
+          req.headers["x-kulo-connector-route"] !== "p2p" && req.headers["x-kulo-external-host"].toLowerCase().split(":")[0] !== "p2p.kulo.internal") {
         publicEndpoints.noteExternalAuthenticatedTraffic(req.headers["x-kulo-external-host"]);
       }
       if (authority.isMobilePrincipal && (authority.isTrustedMobilePeer || authority.isDirectLoopback) &&
@@ -866,7 +869,10 @@ export async function startKuloHubServer(
     getInternalListeners: () => [actualPort, mobileHttpServer, mcpAppSandboxProxy?.port, publicIngress.listenPort,
       mobileConnector.activeListenPort ?? (shouldRunMobileConnector() ? () => mobileConnector.localListenPort : undefined)],
     broadcastPushConfigUpdated: event => broadcastToAllClients({ type: "hub.push_config_updated", ...event }),
+    broadcastCloudP2pUpdated: event => broadcastToAllClients({ type: "hub.cloud_p2p_updated", ...event }),
+    mobileConnector, ensureMobileConnector: restoreMobileConnector, getClusterEpoch: () => devices.clusterEpoch,
   });
+  isCloudP2pEnabled = () => pushWiring.cloudP2p.enabled;
 
   const unsubscribeHub = hub.subscribe({
     onVoice: (snapshot) => broadcastToAllClients({ type: "hub.voice", snapshot }),
@@ -1231,7 +1237,7 @@ export async function startKuloHubServer(
   };
 
   const devicesClusterRouteDeps = {
-    devices, sshDevices, sshJobs: sshDeviceRuntime.jobs, mobileConnector, roleTransitions, clusterSync, clusterNonceGuard, peerRouteUpdates, fenceMonitor, clusterPaths,
+    devices, sshDevices, sshJobs: sshDeviceRuntime.jobs, mobileConnector, cloudP2p: pushWiring.cloudP2p, roleTransitions, clusterSync, clusterNonceGuard, peerRouteUpdates, fenceMonitor, clusterPaths,
     peerRootDir: options.peerRootDir,
     getActualPort: () => actualPort,
     isClusterActive, ensurePrimaryClusterKeys, persistPrimaryClusterMembership,

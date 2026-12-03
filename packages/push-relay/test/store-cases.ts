@@ -7,6 +7,7 @@ import { Worker } from "node:worker_threads";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AttestKeyDurableObject, CloudflareRelayStateStore } from "../src/adapters/cloudflare-worker.js";
 import { NodeSqliteRelayStateStore } from "../src/adapters/node-sqlite-store.js";
+import type { RelayEnvironment } from "../src/core/config.js";
 import {
   InMemoryRelayStateStore, type AssertionCounterUpdate, type AttestKeyRecord, type RelayAttestStateStore,
 } from "../src/core/state-store.js";
@@ -52,16 +53,32 @@ class DurableTestStorage extends StorageSnapshot {
 
 export class TestDurableNamespace {
   readonly shards = new Map<string, DurableTestStorage>();
+  readonly actors = new Map<string, AttestKeyDurableObject>();
   readonly visits: string[] = [];
+  readonly rpcBodies: { shard: string; body: string }[] = [];
+
+  constructor(public env?: RelayEnvironment) {}
+
+  evictActor(name: string): void {
+    this.actors.delete(name);
+  }
+
   idFromName(name: string) { return name; }
   get(id: unknown) {
     const name = String(id);
     const storage = this.shards.get(name) ?? new DurableTestStorage();
     this.shards.set(name, storage);
-    return { fetch: (request: Request) => {
+    let actor = this.actors.get(name);
+    if (!actor) {
+      actor = new AttestKeyDurableObject({ storage, blockConcurrencyWhile: operation => operation() }, this.env);
+      this.actors.set(name, actor);
+    }
+    const target = actor;
+    return { fetch: async (request: Request) => {
       this.visits.push(name);
-      const actor = new AttestKeyDurableObject({ storage, blockConcurrencyWhile: operation => operation() });
-      return actor.fetch(request);
+      const body = await request.clone().text();
+      this.rpcBodies.push({ shard: name, body });
+      return target.fetch(request);
     } };
   }
 }

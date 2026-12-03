@@ -2,8 +2,10 @@ import type { IncomingMessage, Server } from "node:http";
 import type { PushChannelCreateRequest, PushChannelUpdateRequest } from "@kulo/protocol";
 import { ApnsRelayStore, type ApnsRelayStoreOptions } from "./apns-relay-store.js";
 import { ApnsPushRuntime, type ApnsRuntimeOptions } from "./apns-runtime.js";
+import { CloudP2pCoordinator, type CloudP2pCoordinatorOptions } from "./cloud-p2p-coordinator.js";
 import { DeviceConnectionError } from "./device-helpers.js";
 import { assertDesktopOrHostOwner, handleApnsRoutes } from "./http/apns-routes.js";
+import { handleCloudP2pRoutes } from "./http/cloud-p2p-routes.js";
 import { handlePushChannelRoutes, type PushChannelRouteContext } from "./http/push-channels-routes.js";
 import { PushChannelsRuntime } from "./push-channels-runtime.js";
 import { PushChannelStoreError, PushChannelsStore, type PushChannelsStoreOptions } from "./push-channels-store.js";
@@ -19,6 +21,10 @@ interface PushWiringOptions extends Pick<ApnsRuntimeOptions,
   connectionManager: ApnsRuntimeOptions["connectionManager"] & ApnsRelayStoreOptions["connectionManager"];
   subscribe: PushCoordinatorOptions["subscribe"];
   broadcastPushConfigUpdated: PushCoordinatorOptions["broadcastPushConfigUpdated"];
+  broadcastCloudP2pUpdated?: CloudP2pCoordinatorOptions["broadcastCloudP2pUpdated"];
+  mobileConnector?: CloudP2pCoordinatorOptions["mobileConnector"];
+  ensureMobileConnector?: CloudP2pCoordinatorOptions["ensureMobileConnector"];
+  getClusterEpoch?: CloudP2pCoordinatorOptions["getClusterEpoch"];
   requireMobileConnector(req: IncomingMessage): void;
   getInternalListeners(): readonly Listener[];
   getHubName(): string;
@@ -100,27 +106,35 @@ export function createPushWiring(options: PushWiringOptions) {
   const coordinator = new PushCoordinator({
     apnsRuntime, channelsRuntime, privacyTracker, subscribe, isHandoverBarrierActive, broadcastPushConfigUpdated,
   });
+  const cloudP2p = new CloudP2pCoordinator({
+    ...shared, hubId: options.hubId, mobileConnector: options.mobileConnector,
+    ensureMobileConnector: options.ensureMobileConnector, getClusterEpoch: options.getClusterEpoch,
+    getProxyUrl: () => apnsRuntime.store.getProxyUrl(), isHandoverBarrierActive,
+    broadcastCloudP2pUpdated: options.broadcastCloudP2pUpdated,
+  });
   const mobileTestRequests = new Map<string, number>();
   const apnsDeps = { runtime: apnsRuntime, requireMobileConnector: options.requireMobileConnector, mobileTestRequests,
     onConfigUpdated: () => coordinator.notifyPushConfigUpdated() };
+  const cloudP2pDeps = { coordinator: cloudP2p, requireMobileConnector: options.requireMobileConnector };
   const channelDeps = { runtime: channelsRuntime, assertOwnerAccess: assertDesktopOrHostOwner,
     canManagePushCredentials: (ctx: PushChannelRouteContext) => ctx.authority.hasSecureOwnerTransport };
 
   return {
-    apnsRuntime, channelsRuntime, coordinator, privacyTracker,
+    apnsRuntime, channelsRuntime, coordinator, privacyTracker, cloudP2p,
     async handlePushRoutes(ctx: PushChannelRouteContext): Promise<boolean> {
-      return await handleApnsRoutes(ctx, apnsDeps) || handlePushChannelRoutes(ctx, channelDeps);
+      return await handleApnsRoutes(ctx, apnsDeps) || await handleCloudP2pRoutes(ctx, cloudP2pDeps) || handlePushChannelRoutes(ctx, channelDeps);
     },
     async reloadFromDisk(): Promise<void> {
       privacyTracker.reloadFromDisk();
-      await Promise.all([apnsRuntime.reloadFromDisk(), channelsRuntime.reloadFromDisk()]);
+      await Promise.all([apnsRuntime.reloadFromDisk(), channelsRuntime.reloadFromDisk(), cloudP2p.reloadFromDisk()]);
     },
     async onDeviceRemoved(id: string): Promise<void> {
       mobileTestRequests.delete(id);
-      return apnsRuntime.onDeviceRemoved(id);
+      await Promise.all([apnsRuntime.onDeviceRemoved(id), cloudP2p.onDeviceRemoved(id)]);
     },
     close(): void {
       coordinator.close();
+      cloudP2p.close();
       apnsRuntime.close();
       channelsRuntime.close();
       mobileTestRequests.clear();

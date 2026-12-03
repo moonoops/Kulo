@@ -102,6 +102,7 @@ describe("APNs relay policy and device key storage", () => {
     expect(store.getConfig()).toEqual(DEFAULT_PUSH_RELAY_CONFIG);
     expect(store.enabled).toBe(false);
     expect(store.getRelayPolicy().enabled).toBe(false);
+    expect(KULO_OFFICIAL_PUSH_RELAY_ORIGIN).toBe("https://push-relay.kulo.dev");
     expect(store.relayOrigin).toBe(KULO_OFFICIAL_PUSH_RELAY_ORIGIN);
     expect(fs.existsSync(path.join(root, relayFile))).toBe(false);
     const env = { KULO_PUSH_RELAY_ORIGIN: "https://custom.example:8443" };

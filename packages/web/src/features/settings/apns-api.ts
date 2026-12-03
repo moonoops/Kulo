@@ -1,8 +1,6 @@
 import {
   ApnsPushConfigViewSchema,
-  ApnsTestPushResponseSchema,
   type ApnsPushConfigV2UpdateRequest,
-  type ApnsTestPushRequest,
 } from "@kulo/protocol";
 import { apiRequest } from "../../kulo-api";
 
@@ -19,14 +17,4 @@ export async function saveApnsPushConfig(body: ApnsPushConfigV2UpdateRequest) {
 
 export async function clearApnsPushConfig() {
   return ApnsPushConfigViewSchema.parse(await apiRequest(configPath, { method: "DELETE", redirect: "error" }));
-}
-
-export async function removeApnsPushDevice(deviceId: string) {
-  return ApnsPushConfigViewSchema.parse(await apiRequest(`/api/mobile/push/devices/${encodeURIComponent(deviceId)}`, {
-    method: "DELETE", redirect: "error",
-  }));
-}
-
-export async function sendApnsTestPush(body: ApnsTestPushRequest = {}) {
-  return ApnsTestPushResponseSchema.parse(await apiRequest("/api/mobile/push/test", { method: "POST", body, redirect: "error" }));
 }

@@ -664,12 +664,12 @@ export class DeviceInterconnectionManager {
 
   createMobileInvitation(input: {
     name?: unknown; candidates: unknown; spkiSHA256: unknown; hubName: unknown; hubId?: unknown; version?: 1 | 2;
-    targetPlatform?: unknown; deviceNameHint?: unknown; companionDeviceId?: unknown;
+    targetPlatform?: unknown; deviceNameHint?: unknown; companionDeviceId?: unknown; p2pPairing?: unknown;
   }, source?: "hub-snapshot"): MobileInvitation {
     this.#requireMobileEnabled();
     const { version = 1 } = input;
     if (version !== 1 && version !== 2) throw new DeviceConnectionError("手机邀请版本无效。", 400, "mobile_invalid_metadata");
-    const { name, metadata, options } = mobileInput(() => parseMobileInvitationInput(input, source));
+    const { name, metadata, options, p2pPairing } = mobileInput(() => parseMobileInvitationInput(input, source));
     this.#checkMobileHub(metadata);
     if (options.companionDeviceId && this.mobileIdentity(options.companionDeviceId)?.platform !== "ios") {
       throw new DeviceConnectionError("伴侣设备必须是已配对的 iPhone。", 400, "mobile_companion_invalid");
@@ -686,11 +686,11 @@ export class DeviceInterconnectionManager {
     const invitation: MobileInvitationData = {
       kind: "kulo.mobile.invite", version, hubId: this.hubId, hubName: metadata.hubName,
       invitationId: id, invitationToken: token, deviceId, expiresAt,
-      spkiSHA256: metadata.spkiSHA256, candidates: metadata.candidates.map((candidate) => ({ ...candidate })), ...options,
+      spkiSHA256: metadata.spkiSHA256, candidates: metadata.candidates.map((candidate) => ({ ...candidate })), ...options, ...(p2pPairing && { p2pPairing }),
     };
     const qrValue = mobileInput(() => encodeMobileInvitation(invitation));
     this.#commit({ ...this.#state, mobileInvitations: [...invites, {
-      id, deviceId, name, tokenHash: mobileSecretHash("invitation", token), metadata, expiresAt, ...options,
+      id, deviceId, name, tokenHash: mobileSecretHash("invitation", token), metadata, expiresAt, ...options, ...(p2pPairing && { p2pPairing }),
     }] });
     return { id, deviceId, expiresAt, qrValue, ...options, ...(isWatch && { invitation }) };
   }
@@ -706,7 +706,7 @@ export class DeviceInterconnectionManager {
     if (expectedSpkiSHA256 !== undefined && invite.metadata.spkiSHA256 !== expectedSpkiSHA256) {
       throw new DeviceConnectionError("主脑身份已变化，请刷新二维码后重新配对。", 409, "mobile_identity_changed");
     }
-    const metadata = currentMetadata ? mobileInput(() => parseMobileMetadata(currentMetadata, "hub-snapshot")) : invite.metadata;
+    const metadata = currentMetadata ? mobileInput(() => parseMobileMetadata(currentMetadata, "hub-snapshot", !!invite.p2pPairing)) : invite.metadata;
     this.#checkMobileHub(metadata);
     if (metadata.spkiSHA256 !== invite.metadata.spkiSHA256) {
       throw new DeviceConnectionError("主脑身份已变化，请刷新二维码后重新配对。", 409, "mobile_identity_changed");

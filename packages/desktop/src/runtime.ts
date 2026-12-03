@@ -149,7 +149,7 @@ export async function runDesktopRuntime(): Promise<void> {
     } = await import("@kulo/hub");
     if (stopping) return;
     runtimeOwner = claimKuloRuntime(paths.stateDir);
-    const publicIngress = new PublicIngressManager();
+    const publicIngress = new PublicIngressManager({ stateDir: paths.stateDir, onLog: (message) => console.log(safeText(message)) });
     resources.publicIngress = publicIngress;
     const clusterPaths = resolveClusterPaths(paths.dataDir, {
       hubStateDir: paths.stateDir,

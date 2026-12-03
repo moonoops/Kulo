@@ -43,6 +43,7 @@ import {
   toDeviceSshHttpError,
 } from "./device-ssh-routes.js";
 import { DeviceConnectionError, normalizedHubUrl, type DeviceInterconnectionManager } from "../devices.js";
+import type { CloudP2pCoordinator } from "../cloud-p2p-coordinator.js";
 import type { MobileConnector } from "../mobile-connector.js";
 import type { PublicEndpointsService } from "../public-endpoints.js";
 import { clusterEndpointCandidates } from "../public-endpoint-candidates.js";
@@ -84,6 +85,7 @@ export interface DevicesClusterRoutesDeps {
   sshDevices: DeviceSshConnector;
   sshJobs?: DeviceSshJobManager;
   mobileConnector: MobileConnector;
+  cloudP2p?: Pick<CloudP2pCoordinator, "enabled" | "getPolicy" | "createPairingSession" | "cancelPairingSession">;
   roleTransitions: DeviceRoleTransitions;
   clusterSync: ClusterSyncService;
   fenceMonitor: ClusterFenceMonitor;
@@ -106,7 +108,7 @@ export interface DevicesClusterRoutesDeps {
 /** Pairing and signed peer discovery authenticate before the general Bearer route gate. */
 export async function handleMobileEntryRoutes(
   ctx: Pick<HubHttpRouteContext, "req" | "res" | "pathname" | "readJsonBody" | "sendJson" | "requestOrigin">,
-  deps: Pick<DevicesClusterRoutesDeps, "devices" | "mobileConnector" | "requireMobileConnector" | "publicEndpoints" | "clusterNonceGuard" | "peerRouteUpdates">,
+  deps: Pick<DevicesClusterRoutesDeps, "devices" | "mobileConnector" | "cloudP2p" | "requireMobileConnector" | "publicEndpoints" | "clusterNonceGuard" | "peerRouteUpdates">,
 ): Promise<boolean> {
   const { req, res, pathname, sendJson } = ctx;
   if (pathname === "/api/devices/peer-routes" && req.method === "GET") {
@@ -152,7 +154,10 @@ export async function handleMobileEntryRoutes(
     if (proof) res.setHeader("X-Kulo-Probe-Proof", proof);
     const status = await deps.mobileConnector.status();
     const { version, hubId, hubName, spkiSHA256 } = deps.publicEndpoints.buildMobileMetadata(status);
-    sendJson(res, 200, { version, hubId, hubName, spkiSHA256, candidates: status.candidates, ...mobileFeatures });
+    sendJson(res, 200, {
+      version, hubId, hubName, spkiSHA256, candidates: status.candidates, ...mobileFeatures,
+      ...(deps.cloudP2p ? { cloudP2PPolicy: deps.cloudP2p.getPolicy() } : {}),
+    });
   } else {
     let body: unknown;
     try { body = await ctx.readJsonBody(req, 32 * 1024); }
@@ -160,8 +165,13 @@ export async function handleMobileEntryRoutes(
       if (error instanceof SyntaxError) throw new DeviceConnectionError("手机配对请求 JSON 无效。", 400, "mobile_invalid_request");
       throw error;
     }
-    const metadata = deps.publicEndpoints.buildMobileMetadata(await deps.mobileConnector.status());
-    sendJson(res, 200, deps.devices.pairMobile(body, metadata.spkiSHA256, metadata));
+    const base = deps.publicEndpoints.buildMobileMetadata(await deps.mobileConnector.status());
+    const metadata = deps.cloudP2p ? { ...base, cloudP2PPolicy: deps.cloudP2p.getPolicy() } : base;
+    const profile = deps.devices.pairMobile(body, metadata.spkiSHA256, metadata);
+    const invitationId = body && typeof body === "object" && typeof (body as { invitationId?: unknown }).invitationId === "string"
+      ? (body as { invitationId: string }).invitationId : undefined;
+    if (invitationId) void deps.cloudP2p?.cancelPairingSession(invitationId);
+    sendJson(res, 200, profile);
   }
   return true;
 }
@@ -227,16 +237,19 @@ export async function handleDevicesAndClusterRoutes(
   if (pathname === "/api/mobile/connection" && req.method === "GET") {
     if (!devices.enabled) throw new DeviceConnectionError("请先开启设备互联。", 409);
     const deviceId = currentDevice(req, parsedUrl);
+    const cloudP2PPolicy = deps.cloudP2p?.getPolicy();
     if (authority.isMobilePrincipal) {
       requireMobileConnector(req);
       const status = await mobileConnector.status();
-      const metadata = publicEndpoints.buildMobileMetadata(status);
+      const base = publicEndpoints.buildMobileMetadata(status);
+      const metadata = cloudP2PPolicy ? { ...base, cloudP2PPolicy } : base;
       sendJson(res, 200, { ...devices.mobileProfile(deviceId, metadata, "hub-snapshot"), tailscale: status.tailscale });
       return true;
     }
     assertOwnerHubControl("请通过受信任的 Kulo 客户端查看手机连接配置。");
     const status = await mobileConnector.status();
     sendJson(res, 200, { ...publicEndpoints.buildMobileMetadata(status), tailscale: status.tailscale,
+      ...(cloudP2PPolicy ? { cloudP2PPolicy } : {}),
       ...(authority.canManagePublicAccess && { discoverableRelays: publicEndpoints.discoverableRelays() }) });
     return true;
   }
@@ -261,12 +274,32 @@ export async function handleDevicesAndClusterRoutes(
     }
     if (!devices.enabled) throw new DeviceConnectionError("请先开启设备互联。", 409);
     const metadata = publicEndpoints.buildMobileMetadata(await mobileConnector.status());
-    sendJson(res, 201, devices.createMobileInvitation({ name, targetPlatform, deviceNameHint, companionDeviceId, ...metadata }, "hub-snapshot"));
+    let pairingSession: Awaited<ReturnType<NonNullable<typeof deps.cloudP2p>["createPairingSession"]>> | undefined;
+    if (deps.cloudP2p?.enabled && targetPlatform !== "watchos") {
+      try {
+        pairingSession = await deps.cloudP2p.createPairingSession({ hubId: devices.hubId, spkiSHA256: metadata.spkiSHA256 });
+      } catch (error) {
+        if (!metadata.candidates.length) throw error;
+      }
+    }
+    try {
+      const created = devices.createMobileInvitation({
+        name, targetPlatform, deviceNameHint, companionDeviceId, ...metadata,
+        ...(pairingSession ? { p2pPairing: pairingSession.pairing } : {}),
+      }, "hub-snapshot");
+      pairingSession?.bindInvitation(created.id);
+      sendJson(res, 201, created);
+    } catch (error) {
+      await pairingSession?.cancel();
+      throw error;
+    }
     return true;
   }
   if (pathname.startsWith("/api/mobile/invitations/") && req.method === "DELETE") {
     assertDesktopOrHostOwner("请通过受信任的桌面端或主机管理手机邀请。");
-    devices.cancelMobileInvitation(decodeURIComponent(pathname.slice("/api/mobile/invitations/".length)));
+    const invitationId = decodeURIComponent(pathname.slice("/api/mobile/invitations/".length));
+    devices.cancelMobileInvitation(invitationId);
+    void deps.cloudP2p?.cancelPairingSession(invitationId);
     sendJson(res, 200, { ok: true });
     return true;
   }

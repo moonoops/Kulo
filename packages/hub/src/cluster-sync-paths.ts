@@ -9,14 +9,16 @@ export const CLUSTER_SYNC_SQLITE_DBS = ["kulo.sqlite", ...CLUSTER_SYNC_EXTRA_SQL
 export type ClusterSyncSqliteDbName = (typeof CLUSTER_SYNC_SQLITE_DBS)[number];
 export const CLUSTER_APNS_FILES = ["apns-config.json", "apns-devices.json"] as const;
 export const CLUSTER_PUSH_V2_FILES = ["push-relay.json", "push-channels.json", "push-privacy-state.json"] as const;
+export const CLUSTER_CLOUD_P2P_FILE = "kulo-cloud-p2p.json" as const;
 export const CLUSTER_PUSH_FILES = [...CLUSTER_APNS_FILES, ...CLUSTER_PUSH_V2_FILES] as const;
 export const CLUSTER_SYNC_SQLITE_SET: ReadonlySet<string> = new Set(CLUSTER_SYNC_SQLITE_DBS);
 export const CLUSTER_SYNC_SQLITE_WAL_SHM: readonly string[] = CLUSTER_SYNC_SQLITE_DBS.flatMap((n) => [`${n}-wal`, `${n}-shm`]);
 export const CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS: readonly string[] = [
   ...CLUSTER_SYNC_SQLITE_DBS,
   ...CLUSTER_SYNC_SQLITE_WAL_SHM,
-  // Promotion overlays the replica, so push state removed on the primary must be cleared first.
+  // Promotion overlays the replica, so push/P2P state removed on the primary must be cleared first.
   ...CLUSTER_PUSH_FILES,
+  CLUSTER_CLOUD_P2P_FILE,
   "kulo.sqlite.redaction-pending",
   "memory.sqlite.redaction-pending",
   "conversation-history.sqlite",
@@ -50,10 +52,11 @@ export const CLUSTER_BUILTIN_MEMORY_CAPABILITY = "builtin-memory-v1";
 export const CLUSTER_APNS_HEALTH_CAPABILITY = "apns-health-v1";
 export const CLUSTER_HEALTH_PROFILE_V2_CAPABILITY = "health-profile-v2";
 export const CLUSTER_PUSH_V2_CAPABILITY = "push-v2";
+export const CLUSTER_KULO_CLOUD_P2P_CAPABILITY = "kulo-cloud-p2p-v1";
 export const BUILTIN_MEMORY_FAILOVER_PAUSE_FILE = "memory.sqlite.failover-paused";
 export const SUPPORTED_STANDBY_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([
   CLUSTER_BUILTIN_MEMORY_CAPABILITY, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,
-  CLUSTER_PUSH_V2_CAPABILITY,
+  CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_KULO_CLOUD_P2P_CAPABILITY,
 ]);
 
 export function readApnsDevicesVersion(filePath: string): number | undefined {
@@ -97,6 +100,10 @@ export function verifyStagedManifestBuiltinMemory(
        readApnsDevicesVersion(path.join(stageDir, "apns-devices.json")) === 2)) {
     throw new Error(`当前备用主机不支持同步能力：${CLUSTER_PUSH_V2_CAPABILITY}`);
   }
+  if (!SUPPORTED_STANDBY_SYNC_CAPABILITIES.has(CLUSTER_KULO_CLOUD_P2P_CAPABILITY) &&
+      fs.lstatSync(path.join(stageDir, CLUSTER_CLOUD_P2P_FILE), { throwIfNoEntry: false })) {
+    throw new Error(`当前备用主机不支持同步能力：${CLUSTER_KULO_CLOUD_P2P_CAPABILITY}`);
+  }
   const check = verifyReplicaBuiltinMemoryMeta(stageDir, manifest.builtinMemoryMeta);
   if (!check.ok) {
     throw new Error(`同步快照内置记忆校验失败（${check.reason ?? "unverified"}）。`);
@@ -136,6 +143,7 @@ export const TIER3_FIXED_FILES = [
   "devices.json",
   "connections.json",
   ...CLUSTER_PUSH_FILES,
+  CLUSTER_CLOUD_P2P_FILE,
   "state-version.json",
   "models-cache.json",
   "model-metadata-cache.json",

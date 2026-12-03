@@ -1,5 +1,7 @@
 import net, { type Server, type Socket } from "node:net";
+import type { PublicFirewallStatus } from "@kulo/protocol";
 import { verifyPinnedTarget } from "./pinned-tls.js";
+import { PublicFirewallManager, type PublicFirewallController } from "./public-firewall.js";
 
 const SNIFF_TIMEOUT_MS = 5_000;
 const SNIFF_LIMIT = 16 * 1024;
@@ -128,6 +130,12 @@ function closeServer(server: Server): Promise<void> {
   return new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 }
 
+export interface PublicIngressManagerOptions {
+  stateDir?: string;
+  firewall?: PublicFirewallController | false;
+  onLog?: (message: string) => void;
+}
+
 export class PublicIngressManager {
   #server?: Server;
   #requestedPort?: number;
@@ -139,11 +147,29 @@ export class PublicIngressManager {
   #maxPerIpConnections = 16;
   #changes = new Set<Change>();
   #queue = Promise.resolve();
+  readonly #firewall?: PublicFirewallController;
+  readonly #onLog?: (message: string) => void;
+  #firewallStatus?: PublicFirewallStatus;
+  #firewallSyncedPort: number | null | undefined = undefined;
+
+  constructor(options: PublicIngressManagerOptions = {}) {
+    this.#onLog = options.onLog;
+    if (options.firewall === false) {
+      this.#firewall = undefined;
+    } else if (options.firewall) {
+      this.#firewall = options.firewall;
+    } else if (!process.env.VITEST) {
+      this.#firewall = new PublicFirewallManager({ stateDir: options.stateDir, onLog: options.onLog });
+    }
+  }
 
   get mode(): "stopped" | "local-hub" | "relay" { return this.#route?.mode ?? "stopped"; }
   get listenPort(): number | undefined {
     const address = this.#server?.address();
     return address && typeof address !== "string" ? address.port : undefined;
+  }
+  get firewallStatus(): PublicFirewallStatus | undefined {
+    return this.#firewallStatus ? { ...this.#firewallStatus } : undefined;
   }
   isListening(): boolean { return this.#server?.listening === true; }
   ownsRelayHandler(handler: PublicIngressHandler): boolean {
@@ -220,10 +246,29 @@ export class PublicIngressManager {
     return this.#unbind(owner, true);
   }
 
+  async #syncFirewall(targetPort: number | null): Promise<void> {
+    if (!this.#firewall) return;
+    if (this.#firewallStatus?.state === "unsupported") return;
+    if (this.#firewallSyncedPort === targetPort && this.#firewallStatus && this.#firewallStatus.state !== "error") return;
+    try {
+      const status = await this.#firewall.sync(targetPort);
+      this.#firewallStatus = status;
+      this.#firewallSyncedPort = status.state === "error" ? undefined : targetPort;
+      if (status.state === "error" || status.state === "manual_required") {
+        this.#onLog?.(`[PublicFirewall] ${status.backend ?? "system"} (${status.state}): ${status.error ?? "unavailable"}`);
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.#firewallStatus = { state: "error", ...(targetPort !== null ? { port: targetPort } : {}), error: detail };
+      this.#firewallSyncedPort = undefined;
+      this.#onLog?.(`[PublicFirewall] sync failed: ${detail}`);
+    }
+  }
+
   async #unbind(owner: PublicIngressHandler | "idle" | undefined, waitForDrain: boolean): Promise<void> {
     // A queued promotion owns the listener once its verification commits.
     let drained: Promise<void> | undefined;
-    await this.#enqueue(() => {
+    await this.#enqueue(async () => {
       if (owner === "idle") {
         if (this.#route || this.#changes.size) return;
       } else if (owner && this.#listenerOwner !== owner) return;
@@ -233,6 +278,7 @@ export class PublicIngressManager {
       this.#listenerOwner = undefined;
       if (server && waitForDrain) drained = closeServer(server);
       else server?.close();
+      await this.#syncFirewall(null);
     });
     await drained;
   }
@@ -264,12 +310,16 @@ export class PublicIngressManager {
         signal.throwIfAborted();
         if (verify) await verify(signal);
         signal.throwIfAborted();
+        const stagedAddr = staged?.address();
+        const nextPort = stagedAddr && typeof stagedAddr !== "string" ? stagedAddr.port : this.listenPort;
+        if (nextPort !== undefined) await this.#syncFirewall(nextPort);
+        signal.throwIfAborted();
+        let previousServer: Server | undefined;
         if (staged) {
-          const previous = this.#server;
+          previousServer = this.#server;
           this.#server = staged;
           this.#requestedPort = port;
           staged = undefined;
-          previous?.close();
         }
         if (opts.maxConnections !== undefined) this.#maxConnections = opts.maxConnections;
         if (opts.maxPerIpConnections !== undefined) this.#maxPerIpConnections = opts.maxPerIpConnections;
@@ -279,6 +329,7 @@ export class PublicIngressManager {
           this.#listenerOwner = route.mode === "relay" ? route.handler : undefined;
           previous?.onRetire?.();
         }
+        previousServer?.close();
       } finally {
         this.#changes.delete(change);
         if (staged) await closeServer(staged);

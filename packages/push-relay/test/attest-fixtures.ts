@@ -102,6 +102,7 @@ export interface CertificateOptions {
   mismatchedAlgorithm?: boolean;
   invalidSignature?: boolean;
   subjectNameDefect?: NameDefect;
+  issuerNameDer?: Buffer;
   nonce?: Buffer;
 }
 
@@ -126,7 +127,7 @@ function certificate(subject: CertificateKey, issuer: CertificateKey, serial: nu
   const outerAlgorithm = algorithm(issuer.hash);
   const tbsAlgorithm = options.mismatchedAlgorithm ? algorithm(issuer.hash === "sha256" ? "sha384" : "sha256") : outerAlgorithm;
   const tbs = sequence(
-    der(0xa0, integer(2)), integer(serial), tbsAlgorithm, distinguishedName(issuer.name),
+    der(0xa0, integer(2)), integer(serial), tbsAlgorithm, options.issuerNameDer ?? distinguishedName(issuer.name),
     sequence(utc(from), utc(to)), distinguishedName(subject.name, options.subjectNameDefect),
     subject.publicKey.export({ type: "spki", format: "der" }),
     der(0xa3, sequence(...extensions)),

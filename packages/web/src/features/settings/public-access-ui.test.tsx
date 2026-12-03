@@ -5,7 +5,7 @@ import type { Root } from "react-dom/client";
 import { formatDeviceChatInvitation, formatDeviceInstallerInstructions } from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
-  ApnsPushConfigView, DeviceInterconnectionView, DiscoverableRelayCandidate, InterconnectedDevice,
+  ApnsPushConfigView, CloudP2pView, DeviceInterconnectionView, DiscoverableRelayCandidate, InterconnectedDevice,
   MobileInvitation, MobileInvitationData, PeerConnectionEndpoint, PublicAccessRuntimeStatus,
 } from "@kulo/protocol";
 
@@ -285,6 +285,10 @@ const offlinePushConfig: ApnsPushConfigView = {
   sandboxReady: false, productionReady: false, source: "none", bundleId: "io.kulo.app", hasPrivateKey: false,
   contentPreview: "title", vaultAvailable: true, registeredDevices: [], pushRelayEnabled: false,
 };
+const cloudP2pOffConfig: CloudP2pView = {
+  enabled: false, signalOrigin: "https://signal.kulo.dev", canManageCloudP2p: true, hubGrantReady: false,
+  vaultAvailable: true, roomEpoch: 1, pairedGrantCount: 0,
+};
 
 function expectImeEnterGuard(input: HTMLElement) {
   for (const [isComposing, keyCode, prevented] of [[true, 13, true], [false, 229, true], [false, 13, false]] as const) {
@@ -303,13 +307,15 @@ describe("device cards and public access management", () => {
     expectImeEnterGuard(field("主机名称"));
   });
 
-  it("refreshes push registrations after pairing closes and after device removal on a legacy host", async () => {
+  it("refreshes push settings after pairing closes and after device removal on a legacy host without rendering a duplicate registered-devices list", async () => {
     const phone: InterconnectedDevice = { id: "phone", name: "iPhone", kind: "reverse-ws", deviceKind: "ios", status: "online", rootDir: "" };
     let view = devices([primary], { currentDeviceId: primary.id, canManageHub: undefined });
+    let pushRelayEnabled = false;
     let registeredDevices: ApnsPushConfigView["registeredDevices"] = [];
     const requests = mockHttp({
       "GET /api/devices": () => view,
-      "GET /api/mobile/push/config": () => ({ ...offlinePushConfig, registeredDevices }),
+      "GET /api/mobile/push/config": () => ({ ...offlinePushConfig, pushRelayEnabled, registeredDevices }),
+      "GET /api/mobile/cloud/p2p/config": () => cloudP2pOffConfig,
       "GET /api/push/channels": { canManagePushCredentials: true, vaultAvailable: true, channels: [] },
       "DELETE /api/devices/phone": () => {
         registeredDevices = [];
@@ -317,19 +323,23 @@ describe("device cards and public access management", () => {
       },
     });
     await mount(<MachinesModule envs={[]} />);
-    const noRegistrations = "尚无设备注册推送。";
-    expect(document.body.textContent).toContain(noRegistrations);
+    const offlinePushSwitch = () => document.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="离线推送"]');
+    expect(offlinePushSwitch()?.checked).toBe(false);
+    expect(document.querySelector('ul[aria-label="已注册设备"]')).toBeNull();
     await press(named("添加设备"));
     view = { ...view, devices: [primary, phone] };
+    pushRelayEnabled = true;
     registeredDevices = [{ deviceId: phone.id, deviceName: phone.name, environment: "production", bundleId: offlinePushConfig.bundleId,
       tokenPrefix: "01234567…", online: true, foreground: false, hasPushToStartToken: false, activeLiveActivityCount: 0, updatedAt: 1 }];
     await press(named("关闭添加设备"));
-    expect(document.querySelector('ul[aria-label="已注册设备"]')?.textContent).toContain(phone.name);
+    expect(offlinePushSwitch()?.checked).toBe(true);
+    expect(document.querySelector('ul[aria-label="已注册设备"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("已注册设备");
 
     const menu = await openDeviceActions(phone);
     await press(named("移除设备", '[role="menuitem"]', menu));
     await press(named("移除设备", "button", document.querySelector('[role="alertdialog"]')!));
-    expect(document.body.textContent).toContain(noRegistrations);
+    expect(document.querySelector('ul[aria-label="已注册设备"]')).toBeNull();
     expect(requests.filter(request => request.key === "GET /api/mobile/push/config")).toHaveLength(3);
   });
 
@@ -648,13 +658,15 @@ describe("offline push in mobile pairing", () => {
   const commandTab = () => named("运行命令", '[role="tab"]');
   const toggle = () => find("启用离线推送", "label")?.querySelector<HTMLInputElement>('input[role="switch"]');
 
-  function mockPairing(get: unknown, save?: unknown) {
+  function mockPairing(get: unknown, save?: unknown, extra: Record<string, unknown> = {}) {
     return mockHttp({
       ["GET " + configPath]: get,
       ...(save !== undefined && { ["PUT " + configPath]: save }),
+      "GET /api/mobile/cloud/p2p/config": Response.json({ error: "not found" }, { status: 404 }),
       "GET /api/mobile/connection": connection(endpoints),
       "POST /api/mobile/invitations": mobileInvitation("qr"),
       "DELETE /api/mobile/invitations/qr": {},
+      ...extra,
     });
   }
   function renderModal(open = true) {
@@ -767,6 +779,68 @@ describe("offline push in mobile pairing", () => {
     await updateConfig();
     expect(toggle()?.checked).toBe(false);
     expect(danger).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the offline push shortcut when legacy direct credentials are disabled and hides it when direct push is enabled", async () => {
+    const disabledLegacy: ApnsPushConfigView = { ...offlinePushConfig, configured: true, enabled: false, hasPrivateKey: true, source: "vault" };
+    const enabledDirect: ApnsPushConfigView = { ...disabledLegacy, enabled: true, ready: true };
+    const get = vi.fn().mockReturnValueOnce(disabledLegacy).mockReturnValueOnce(enabledDirect);
+    mockPairing(get, { ...disabledLegacy, pushRelayEnabled: true });
+    await renderModal();
+    await press(mobileTab());
+    expect(toggle()?.checked).toBe(false);
+    await enablePush();
+    expect(toggle()?.checked).toBe(true);
+    await updateConfig();
+    expect(toggle()).toBeUndefined();
+  });
+
+  it("shows both cloud P2P and offline push toggles in one compact group, saves P2P first then regenerates the QR code, and renders P2P route summary", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let p2pEnabled = false;
+    const requests = mockHttp({
+      ["GET " + configPath]: offlinePushConfig,
+      "GET /api/mobile/cloud/p2p/config": () => ({ ...cloudP2pOffConfig, enabled: p2pEnabled }),
+      "PUT /api/mobile/cloud/p2p/config": (body: { enabled: boolean }) => {
+        p2pEnabled = body.enabled;
+        return { ...cloudP2pOffConfig, enabled: p2pEnabled };
+      },
+      "GET /api/mobile/connection": () => ({
+        ...connection(endpoints),
+        cloudP2PPolicy: { enabled: p2pEnabled, signalOrigin: "https://signal.kulo.dev", hubGrantReady: false },
+      }),
+      "POST /api/mobile/invitations": vi.fn()
+        .mockReturnValueOnce(mobileInvitation("qr-1"))
+        .mockReturnValueOnce(mobileInvitation("qr-2")),
+      "DELETE /api/mobile/invitations/qr-1": {},
+      "DELETE /api/mobile/invitations/qr-2": {},
+    });
+    const onMobilePushSaved = vi.fn();
+    await mount(<AddDeviceModal open view={devices([primary])} onClose={vi.fn()} onRefresh={vi.fn()} onMobilePushSaved={onMobilePushSaved} />);
+    await press(mobileTab());
+
+    const p2pToggle = () => find("启用远程直连（P2P）", "label")?.querySelector<HTMLInputElement>('input[role="switch"]');
+    expect(p2pToggle()?.checked).toBe(false);
+    expect(toggle()?.checked).toBe(false);
+    expect(document.querySelectorAll(".kulo-compact-fields")).toHaveLength(1);
+
+    p2pToggle()!.checked = true;
+    await press(p2pToggle()!);
+    expect(p2pToggle()?.checked).toBe(true);
+    expect(onMobilePushSaved).toHaveBeenCalledTimes(1);
+    expect(requests.filter((item) => item.key === "PUT /api/mobile/cloud/p2p/config")).toEqual([
+      { key: "PUT /api/mobile/cloud/p2p/config", body: { enabled: true } },
+    ]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const inviteKeys = requests.map((item) => item.key).filter((key) =>
+      key === "PUT /api/mobile/cloud/p2p/config" || key === "DELETE /api/mobile/invitations/qr-1" || key === "POST /api/mobile/invitations");
+    expect(inviteKeys).toEqual([
+      "POST /api/mobile/invitations",
+      "PUT /api/mobile/cloud/p2p/config",
+      "DELETE /api/mobile/invitations/qr-1",
+      "POST /api/mobile/invitations",
+    ]);
+    expect(document.body.textContent).toContain("P2P 直连");
   });
 });
 

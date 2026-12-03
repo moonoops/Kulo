@@ -560,6 +560,7 @@ export function useKuloHubConnection() {
           switch (msg.type) {
             case "hub.voice": setVoiceSnapshot(msg.snapshot); break;
             case "hub.push_config_updated": window.dispatchEvent(new CustomEvent("kulo:push-config-updated", { detail: { updatedAt: msg.updatedAt } })); break;
+            case "hub.cloud_p2p_updated": window.dispatchEvent(new CustomEvent("kulo:cloud-p2p-updated", { detail: msg })); break;
             case "hub.capabilities": setCapabilitiesUpdateVersion((version) => version + 1); break;
             case "hub.builtin_memory": window.dispatchEvent(new CustomEvent("kulo:builtin-memory-changed", { detail: msg.state })); break;
             case "hub.ui_card": {

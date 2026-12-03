@@ -1,3 +1,5 @@
+import type { PublicFirewallStatus } from "./public-address.js";
+
 export const KULO_RELAY_SUBPROTOCOL = "kulo-relay-mux-v1" as const;
 export const RELAY_MAX_FRAME_PAYLOAD_BYTES = 16 * 1024;
 const HEADER_BYTES = 5;
@@ -93,6 +95,7 @@ export interface EnvRelayStatusReport {
   listenPort?: number;
   backhaulMode?: "direct-tcp" | "ws-relay";
   activeConnections: number;
+  firewall?: PublicFirewallStatus;
   error?: string;
   errorCode?: "public_port_in_use" | "backhaul_unavailable" | "relay_error";
 }

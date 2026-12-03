@@ -7,7 +7,7 @@ import {
   type ClusterTopology, type ConnectionRoute, type DeviceInterconnectionView, type DiscoverableRelayCandidate, type EnvNodeDescriptor,
   type EnvPublicProbeResult, type EnvRelayStatusReport, type HubPublicProbeRequest, type HubRelayConfigDirective,
   type InterconnectedDevice, type MobileConnectionMetadata, type MobilePublicProfile,
-  type PublicAccessRuntimeStatus,
+  type PublicAccessRuntimeStatus, type PublicFirewallStatus,
 } from "@kulo/protocol";
 import type { DeviceInterconnectionManager } from "./devices.js";
 import { DeviceConnectionError } from "./device-helpers.js";
@@ -24,7 +24,9 @@ export interface PublicEndpointOptions extends PublicProbeTransport {
     "primaryNodeId" | "preferredPrimaryNodeId" | "recordLocalMobileSpkiSHA256" | "publishMobileEndpointRevision" | "isActivePairedPrincipal">;
   env: Pick<EnvManager, "listEnvs" | "sendRelayConfig" | "requestPublicProbe">;
   connector: Pick<MobileConnector, "status" | "activeListenPort">;
-  ingress: Pick<PublicIngressManager, "setLocalHubTarget" | "clearLocalHubTarget" | "releaseIdleListener">;
+  ingress: Pick<PublicIngressManager, "setLocalHubTarget" | "clearLocalHubTarget" | "releaseIdleListener"> & {
+    readonly firewallStatus?: PublicFirewallStatus;
+  };
   getDeviceView: () => DeviceInterconnectionView;
   getClusterTopology?: () => ClusterTopology | undefined;
   getSshConnectionHost?: (connectionId: string) => string | undefined;
@@ -47,6 +49,7 @@ interface NodeRuntime {
   attempt: number;
   syncAttempt: number;
   nextProbe: number;
+  firewall?: PublicFirewallStatus;
   flight?: Promise<PublicEndpointStatus>;
   portSave?: PublicPortSave;
 }
@@ -58,6 +61,16 @@ interface LocalSync { node: NodeRuntime; status?: MobileConnectorStatus }
 const RENEW_MS = 120_000, LEASE_MS = 300_000, BACKOFF_MS = 10_000;
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
+function formatUnreachableError(rawError: string, firewall?: PublicFirewallStatus, port?: number): string {
+  if (firewall?.state === "manual_required" && firewall.backend && port) {
+    return `${rawError}（节点无权限自动配置 ${firewall.backend}，请手动放行 ${port}/tcp）`;
+  }
+  if (firewall?.state === "error") {
+    return `${rawError}（自动配置本机防火墙失败${firewall.error ? `：${firewall.error}` : ""}）`;
+  }
+  return rawError;
+}
 
 export class PublicEndpointsService {
   readonly #key = randomBytes(32);
@@ -174,7 +187,7 @@ export class PublicEndpointsService {
   #update(node: NodeRuntime, state: PublicEndpointStatus["state"], extra: Partial<PublicEndpointStatus> = {}): void {
     const previous = node.status;
     node.status = { state, configRevision: node.revision, detectedPublicIps: node.status.detectedPublicIps,
-      effectiveOrigin: node.origins[0], ...extra };
+      effectiveOrigin: node.origins[0], ...(state !== "disabled" && node.firewall ? { firewall: node.firewall } : {}), ...extra };
     if (previous.state !== state || previous.effectiveOrigin !== node.status.effectiveOrigin ||
         previous.errorCode !== node.status.errorCode || previous.error !== node.status.error ||
         previous.verifiedAt !== node.status.verifiedAt) this.#metadataChanged = true;
@@ -204,8 +217,11 @@ export class PublicEndpointsService {
       node.excluded = new Set(results.filter(r => r.state === "unreachable").map(r => r.origin));
       const best = results.find(r => r.state === "ready") ?? results.find(r => r.state === "unverified_local") ?? results[0];
       const state = best?.state ?? "unreachable";
+      const errorText = state === "unreachable"
+        ? formatUnreachableError(best?.error ?? failure, node.firewall, currentDevice.publicAccess?.port)
+        : best?.error ?? failure;
       this.#update(node, state, { effectiveOrigin: best?.origin ?? node.origins[0],
-        ...(state === "ready" ? { verifiedAt: this.#now() } : { error: best?.error ?? failure }) });
+        ...(state === "ready" ? { verifiedAt: this.#now() } : { error: errorText }) });
       if (state !== "ready") node.nextProbe = this.#now() + BACKOFF_MS;
       return node.status;
     };
@@ -255,7 +271,7 @@ export class PublicEndpointsService {
     if (!this.options.devices.enabled || !node || node.status.state === "disabled" || node.status.errorCode) return;
     let origin: string;
     const authority = externalHost.replace(/^https:\/\//u, "");
-    if (/[\s/@\\?#]/u.test(authority)) return;
+    if (/[\s/@\\?#]/u.test(authority) || authority.toLowerCase().split(":")[0] === "p2p.kulo.internal") return;
     try { origin = new URL(`https://${authority}`).origin; }
     catch (error) { if (error instanceof TypeError) return; throw error; }
     if (!node.origins.includes(origin) || node.status.state === "ready" && node.status.effectiveOrigin === origin) return;
@@ -363,6 +379,8 @@ export class PublicEndpointsService {
       binding = this.#localBinding;
       await binding.promise;
       if (!current() || this.#localBinding !== binding || node.listening) return;
+      node.firewall = this.options.ingress.firewallStatus;
+      if (node.firewall) node.status.firewall = node.firewall;
       node.listening = true;
       node.portSave = undefined;
       if (node.status.errorCode) this.#update(node, "starting");
@@ -451,6 +469,10 @@ export class PublicEndpointsService {
     if (this.#closed || !node || !directive?.enabled || report.configRevision !== node.revision ||
         report.configRevision !== directive.configRevision || directive.leaseExpiresAt <= this.#now()) return;
     if (report.state === "listening" && (report.listenPort === undefined || report.listenPort === directive.listenPort)) {
+      if (report.firewall) {
+        node.firewall = report.firewall;
+        node.status.firewall = report.firewall;
+      }
       if (!node.listening) {
         node.listening = true;
         node.portSave = undefined;

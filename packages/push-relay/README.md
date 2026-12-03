@@ -56,9 +56,9 @@ Allow outbound TLS to `api.push.apple.com` and, for sandbox sends, `api.sandbox.
 
 ## Cloudflare Workers
 
-Use a hostname in an active Cloudflare zone. Replace `push-relay.example.com` in [wrangler.toml](wrangler.toml) with that hostname. The configuration disables `workers.dev` and preview URLs, binds the SQLite-backed Durable Object class `AttestKeyDurableObject` as `ATTEST_STATE`, and includes the initial migration. [Cloudflare custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) and [Durable Object migrations](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
+[wrangler.toml](wrangler.toml) is configured for the official custom domain `push-relay.kulo.dev` (replace it with a hostname in your own Cloudflare zone when self-hosting). The configuration disables `workers.dev` and preview URLs, binds the SQLite-backed Durable Object class `AttestKeyDurableObject` as `ATTEST_STATE` (also coordinating the singleton APNs JWT cache per signing key), and includes the initial migration. `ALLOW_SANDBOX_ATTEST` is set to `"true"` for single-environment TestFlight/dev rollout and can be switched back to `"false"` for broad public release. [Cloudflare custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) and [Durable Object migrations](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 
-From this package directory, use Wrangler's secret prompts or pipe values from the secret manager. Set the active key ID in Wrangler's `[vars]` for a staged rotation.
+From this package directory, supply secrets via Wrangler's interactive prompts or stdin pipes from your secret manager (avoid passing private keys as command-line arguments). Set the active key ID in Wrangler's `[vars]` for a staged rotation.
 
 ```sh
 npx wrangler secret put APPLE_TEAM_ID

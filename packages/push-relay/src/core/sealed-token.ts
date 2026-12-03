@@ -14,6 +14,25 @@ export interface SealKeyRing {
   getKey(kid: string): ImportedKey | undefined;
 }
 
+const maxCachedSealKeys = 32;
+// Cache only resolved non-extractable AES-GCM CryptoKeys keyed by SHA-256 digest of raw bytes.
+const cachedSealKeys = new Map<string, ImportedKey>();
+
+async function importSealKey(bytes: Uint8Array<ArrayBuffer>): Promise<ImportedKey> {
+  const digest = hexEncode(await sha256(bytes));
+  const existing = cachedSealKeys.get(digest);
+  if (existing) return existing;
+  const imported = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  if (!cachedSealKeys.has(digest)) {
+    if (cachedSealKeys.size >= maxCachedSealKeys) {
+      const oldest = cachedSealKeys.keys().next().value;
+      if (oldest !== undefined) cachedSealKeys.delete(oldest);
+    }
+    cachedSealKeys.set(digest, imported);
+  }
+  return cachedSealKeys.get(digest) ?? imported;
+}
+
 async function importRing(entries: Iterable<[string, SealKeyMaterial]>, activeKid?: string): Promise<SealKeyRing> {
   const keys = new Map<string, ImportedKey>();
   let first: string | undefined;
@@ -21,7 +40,7 @@ async function importRing(entries: Iterable<[string, SealKeyMaterial]>, activeKi
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(kid) || keys.has(kid)) throw new TypeError("invalid_seal_keys");
     const bytes = typeof material === "string" ? base64UrlDecode(material) : toArrayBufferBytes(material);
     if (bytes.length !== 32) throw new TypeError("invalid_seal_keys");
-    keys.set(kid, await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]));
+    keys.set(kid, await importSealKey(bytes));
     first ??= kid;
   }
   const active = activeKid ?? first;

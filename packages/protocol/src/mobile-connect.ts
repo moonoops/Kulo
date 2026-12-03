@@ -1,3 +1,4 @@
+import type { CloudP2pPolicy, CompactMobileP2pPairing, MobileP2pPairing } from "./cloud-p2p.js";
 import type { DeviceSystemInfo, MobileDevicePlatform } from "./devices.js";
 import type { ConnectionRoute, PeerConnectionEndpoint } from "./public-address.js";
 
@@ -11,6 +12,7 @@ export interface MobileConnectionMetadata {
   capabilities?: string[];
   spkiSHA256: string;
   candidates: MobileConnectionCandidate[];
+  cloudP2PPolicy?: CloudP2pPolicy;
 }
 
 /** Optional for existing owner-created, platform-neutral invitations. */
@@ -31,6 +33,7 @@ export interface MobileInvitationData extends MobileInvitationOptions {
   expiresAt: number;
   spkiSHA256: string;
   candidates: MobileConnectionCandidate[];
+  p2pPairing?: MobileP2pPairing | CompactMobileP2pPairing;
 }
 
 /** The QR value contains a short-lived private invitation. Do not put it in device lists or logs. */
@@ -76,6 +79,7 @@ export interface MobilePublicProfile extends MobileInvitationOptions {
   endpointRevision?: number;
   cluster?: { epoch: number; primaryNodeId: string; preferredPrimaryNodeId: string };
   clusterHubs?: MobileClusterHubInfo[];
+  cloudP2PPolicy?: CloudP2pPolicy;
 }
 
 /** Pairing response and phone-private storage only. Never return this through public metadata APIs. */

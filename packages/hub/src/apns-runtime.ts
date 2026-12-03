@@ -13,6 +13,7 @@ import {
   fitEncryptedInnerPayload, type PushE2eeInnerPayload,
 } from "./apns-e2ee.js";
 import { ApnsRelaySender } from "./apns-relay-sender.js";
+import { DIRECT_AUTH_FALLBACK_WINDOW_MS, classifyDirectFallback, directConfigErrorCode, isInvalidRelayGrantResponse } from "./apns-relay-policy.js";
 import type { ApnsRelayStore, DevicePushE2eeMaterial } from "./apns-relay-store.js";
 import { ApnsSender, fitApnsPayload, type ApnsPayload, type ApnsSendRequest, type ApnsSendResult } from "./apns-sender.js";
 import { ApnsStore, type ApnsDeviceState, type StoredApnsDevice } from "./apns-store.js";
@@ -92,7 +93,6 @@ function reportReceiptError(): void { console.warn("APNs delivery state could no
 const eventTtl = 5 * 60_000;
 const day = 86_400_000;
 const suppressed = { ok: false, reason: "DispatchSuppressed" };
-const invalidRelayGrants = new Set(["invalid_relay_token", "relay_token_expired", "relay_token_revoked"]);
 const uncertainDirect = new Set(["ApnsRequestTimeout", "ApnsStreamClosed", "ApnsGoaway", "InvalidApnsResponse", "ApnsSendFailed"]);
 const suppressionReasons = new Map<string, Suppression>([
   ["Foreground", "foreground"], ["AlreadyRead", "read"], ["Muted", "muted"], ["Duplicate", "duplicate"],
@@ -176,6 +176,7 @@ export class ApnsPushRuntime {
   readonly #sockets = new Map<MobileSocket, SocketState>();
   readonly #dispatchQueue = new ApnsDispatchQueue<Attempt>();
   readonly #directRejected = new Map<string, number>();
+  #directAuthFallbackUntil = 0;
   readonly #recipients = new WeakMap<PushAlertInput, string[]>();
   readonly #tickets = new Map<string, TicketCardView>();
   readonly #topics = new Map<string, TopicSummary>();
@@ -200,7 +201,7 @@ export class ApnsPushRuntime {
     this.#relaySender = ports.relaySender ?? new ApnsRelaySender({ now: this.#now });
     this.store = new ApnsStore({ stateDir: ports.stateDir, devices: ports.devices, connectionManager: ports.connectionManager,
       relayStore: ports.relayStore, now: this.#now, onPersist: ports.onPersist, onCredentialsChanged: (generation, directBindingChanged = true) => {
-        if (directBindingChanged) this.#directRejected.clear();
+        if (directBindingChanged) { this.#directRejected.clear(); this.#directAuthFallbackUntil = 0; }
         this.#sender.rotate(generation);
         this.#relaySender.rotate(generation);
       } });
@@ -481,13 +482,15 @@ export class ApnsPushRuntime {
 
   #resolveRoute(device?: StoredApnsDevice, env = device?.environment, grantValidAt = this.#now()): ResolvedPushRoute | undefined {
     if (!device || !this.#ports.devices.enabled || !this.#ports.devices.isMobilePrincipal(device.deviceId)) return;
+    const relay = this.store.relayStore, grant = device.pushRelay;
+    const relayReady = relay.enabled && !!grant && grant.origin === relay.relayOrigin && grant.expiresAt > grantValidAt;
     const credentials = this.store.getCredentials();
-    if (device.apnsToken && credentials && this.store.matchesBundle(device) && (credentials.keyScope === "both" || credentials.keyScope === env) &&
+    if (device.apnsToken && credentials && !(relayReady && grantValidAt < this.#directAuthFallbackUntil) &&
+        this.store.matchesBundle(device) && (credentials.keyScope === "both" || credentials.keyScope === env) &&
         this.#directRejected.get(device.deviceId) !== device.tokenGeneration) {
       return { kind: "direct", generation: credentials.generation, credentials };
     }
-    const relay = this.store.relayStore, grant = device.pushRelay;
-    if (!relay.enabled || !grant || grant.origin !== relay.relayOrigin || grant.expiresAt <= grantValidAt) return;
+    if (!relayReady) return;
     const key = relay.getDevicePushKey(device.deviceId);
     const e2ee = key?.kid === device.e2ee?.kid && key?.keyVersion === device.e2ee?.keyVersion ? key : undefined;
     return { kind: "pushRelay", generation: grant.grantGeneration, expiresAt: grant.expiresAt, relayOrigin: grant.origin,
@@ -762,9 +765,14 @@ export class ApnsPushRuntime {
         result = await this.#sender.send(credentials, { ...request, environment });
       }
       if (current() && result.reason !== "DispatchSuppressed") {
-        if (binding.kind === "device" && (result.status === 400 || result.status === 403) &&
-            (result.reason === "TopicDisallowed" || result.reason === "DeviceTokenNotForTopic")) {
-          this.#directRejected.set(id, deviceNow.tokenGeneration);
+        const fallback = binding.kind === "device" ? classifyDirectFallback(result) : undefined;
+        if (fallback) {
+          if (fallback === "topic_mismatch") this.#directRejected.set(id, deviceNow.tokenGeneration);
+          else {
+            const configError = directConfigErrorCode(result);
+            if (configError) this.store.setLastConfigError(configError);
+            this.#directAuthFallbackUntil = this.#now() + DIRECT_AUTH_FALLBACK_WINDOW_MS;
+          }
           const next = this.#resolveRoute(this.store.getDevice(id));
           if (next?.kind === "pushRelay" && permitted()) return relay(next);
         }
@@ -816,7 +824,7 @@ export class ApnsPushRuntime {
     const result = await this.#relaySender.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration,
       proxyUrl: route.proxyUrl, request, createdAt, shouldSend });
     const bad = !result.ok && !result.uncertain && result.status === 400 && result.reason === "BadDeviceToken";
-    const unauthorized = result.status === 401 && invalidRelayGrants.has(result.reason ?? "");
+    const unauthorized = isInvalidRelayGrantResponse(result);
     // A definitive grant rejection still applies if the same grant expired in flight or its encryption key rotated.
     const grantRejected = !result.ok && !result.uncertain && (result.status === 410 || unauthorized || bad);
     const receiptCurrent = grantRejected ? !!boundRoute(sentAt) : active();
@@ -861,7 +869,8 @@ export class ApnsPushRuntime {
       ...(result.ok ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
         : { lastErrorAt: this.#now(), lastErrorCode: reason ?? "ApnsDeliveryFailed" }),
     });
-    if (result.status === 403 && (reason === "InvalidProviderToken" || reason === "MissingProviderToken")) this.store.setLastConfigError(reason);
+    const configError = directConfigErrorCode(result);
+    if (configError) this.store.setLastConfigError(configError);
     if (result.ok && this.store.getCredentials()) this.store.setLastConfigError();
     const unregistered = result.status === 410 && reason === "Unregistered";
     if (unregistered && result.timestamp !== undefined) {

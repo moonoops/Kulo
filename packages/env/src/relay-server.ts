@@ -397,12 +397,15 @@ export class RelayServer {
     }
     const binding = this.#active;
     const active = binding && this.#options.publicIngress.ownsRelayHandler(binding.handle) ? binding : undefined;
+    if (!this.#bindError && !active && this.#pending) return;
+    const firewall = active ? this.#options.publicIngress.firewallStatus : undefined;
     const report: EnvRelayStatusReport = {
       configRevision: (!this.#bindError && active ? active.config : this.#latest)?.configRevision ?? 0,
       activeConnections: (active?.backhaul.activeConnections ?? 0) + draining,
       state: active ? "listening" : "stopped",
       ...(active && { listenPort: this.#options.publicIngress.listenPort }),
       ...(active?.backhaul.mode && { backhaulMode: active.backhaul.mode }),
+      ...(firewall && { firewall }),
     };
     if (this.#bindError) Object.assign(report, { state: "error", ...this.#bindError });
     else if (active?.backhaul.unavailable) Object.assign(report, {

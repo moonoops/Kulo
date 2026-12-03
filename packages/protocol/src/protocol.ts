@@ -194,6 +194,7 @@ export type HubToClientMessage =
   | { type: "hub.topic_activity"; topicId: string; activity: TopicActivity }
   | { type: "hub.notification"; event: MainSessionNotificationEvent }
   | { type: "hub.push_config_updated"; updatedAt?: number; pushRelayEnabled?: boolean; directReady?: boolean }
+  | { type: "hub.cloud_p2p_updated"; enabled: boolean; signalOrigin?: string; hubGrantReady: boolean; roomId?: string; roomEpoch?: number; updatedAt?: number }
   | { type: "hub.read_cursors"; topicReadAt: Record<string, number> }
   | {
       type: "hub.live";

@@ -5,9 +5,30 @@ import { fileURLToPath } from "node:url";
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
-import type { MobileConnectionCandidate } from "@kulo/protocol";
+import { CLOUD_P2P_SYNTHETIC_ORIGIN, type MobileConnectionCandidate } from "@kulo/protocol";
 import { DeviceConnectionError } from "./device-helpers.js";
 import { buildAugmentedHostPath } from "./host-path.js";
+
+export interface MobileConnectorP2pStatus {
+  enabled: boolean;
+  state: string;
+  roomConnected?: boolean;
+  pairingConnected?: boolean;
+  activeSessions?: number;
+  staleClusterEpoch?: boolean;
+  error?: string;
+}
+
+export interface MobileConnectorCloudP2pConfig {
+  enabled: boolean;
+  signalOrigin: string;
+  roomId?: string;
+  hubSignalToken?: string;
+  clusterEpoch?: number;
+  roomPrivateKey?: string;
+  hubProof?: string;
+  pairingSession?: { sessionId: string; hubPairingToken: string; expiresAt: number };
+}
 
 export interface MobileConnectorStatus {
   hubId: string;
@@ -15,6 +36,7 @@ export interface MobileConnectorStatus {
   boundPort?: number;
   candidates: MobileConnectionCandidate[];
   tailscale: { mode: "system" | "embedded" | "unavailable"; state: string; loginAvailable: boolean };
+  p2p?: MobileConnectorP2pStatus;
 }
 
 export interface MobileConnectorOptions {
@@ -107,6 +129,7 @@ export class MobileConnector {
   #systemOrigins: string[] = [];
   #systemCheckedAt = 0;
   #systemRefresh?: Promise<void>;
+  #desiredCloudP2p?: MobileConnectorCloudP2pConfig;
 
   constructor(input: {
     stateDir: string; hubId: string; upstream: () => Promise<string>; options?: MobileConnectorOptions;
@@ -140,7 +163,21 @@ export class MobileConnector {
   }
 
   routeForOrigin(origin: string): MobileConnectionCandidate["route"] | undefined {
+    if (origin === CLOUD_P2P_SYNTHETIC_ORIGIN) return "p2p";
     return this.#status?.candidates.find(candidate => candidate.origin === origin)?.route;
+  }
+
+  get desiredCloudP2pConfig(): MobileConnectorCloudP2pConfig | undefined {
+    return this.#desiredCloudP2p ? structuredClone(this.#desiredCloudP2p) : undefined;
+  }
+
+  async configureCloudP2P(config: MobileConnectorCloudP2pConfig): Promise<MobileConnectorStatus | undefined> {
+    this.#desiredCloudP2p = structuredClone(config);
+    if (this.#closed || this.#stopping || !this.#child || !this.#status) return undefined;
+    const generation = this.#generation;
+    await this.#requestStatus(generation, "configureCloudP2P", this.#desiredCloudP2p);
+    this.#checkGeneration(generation);
+    return this.#status ? structuredClone(this.#status) : undefined;
   }
 
   async status(): Promise<MobileConnectorStatus> {
@@ -265,6 +302,13 @@ export class MobileConnector {
         connectorToken: this.token, listen, systemTailscaleOrigins });
       if (this.#options.enableTailscale !== false) {
         await this.#requestStatus(generation, "ensureTailscale");
+      }
+      if (this.#desiredCloudP2p?.enabled) {
+        try { await this.#requestStatus(generation, "configureCloudP2P", this.#desiredCloudP2p); }
+        catch (error) {
+          if (this.#closed || this.#generation !== generation) throw error;
+          // Legacy connector binaries without configureCloudP2P still serve LAN/Tailscale.
+        }
       }
       this.#checkGeneration(generation);
       if (!this.#status) throw unavailable("connector_invalid_status");
@@ -409,7 +453,7 @@ export class MobileConnector {
       typeof input.tailscale.state !== "string" || typeof input.tailscale.loginAvailable !== "boolean") return;
     const candidates: MobileConnectionCandidate[] = [];
     for (const candidate of input.candidates) {
-      if (!candidate || !["lan", "tailscale"].includes(candidate.route) || typeof candidate.origin !== "string") return;
+      if (!candidate || !["lan", "p2p", "tailscale"].includes(candidate.route) || typeof candidate.origin !== "string") return;
       let origin: URL;
       try { origin = new URL(candidate.origin); } catch { return; }
       if (origin.protocol !== "https:" || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) return;
@@ -417,8 +461,21 @@ export class MobileConnector {
     }
     if (this.#status && this.#status.spkiSHA256 !== input.spkiSHA256) return;
     const boundPort = listenerPort(input.boundPort) ?? this.#status?.boundPort;
+    const rawP2p = input.p2p;
+    const p2p: MobileConnectorP2pStatus | undefined = rawP2p && typeof rawP2p === "object" &&
+      typeof rawP2p.enabled === "boolean" && typeof rawP2p.state === "string"
+      ? {
+          enabled: rawP2p.enabled,
+          state: rawP2p.state,
+          ...(typeof rawP2p.roomConnected === "boolean" ? { roomConnected: rawP2p.roomConnected } : {}),
+          ...(typeof rawP2p.pairingConnected === "boolean" ? { pairingConnected: rawP2p.pairingConnected } : {}),
+          ...(typeof rawP2p.activeSessions === "number" && Number.isInteger(rawP2p.activeSessions) ? { activeSessions: rawP2p.activeSessions } : {}),
+          ...(typeof rawP2p.staleClusterEpoch === "boolean" ? { staleClusterEpoch: rawP2p.staleClusterEpoch } : {}),
+          ...(typeof rawP2p.error === "string" ? { error: rawP2p.error } : {}),
+        }
+      : undefined;
     this.#status = { hubId: this.#hubId, spkiSHA256: input.spkiSHA256, candidates, tailscale: { ...input.tailscale },
-      ...(boundPort !== undefined && { boundPort }) };
+      ...(boundPort !== undefined && { boundPort }), ...(p2p && { p2p }) };
     this.#authURL = "";
     if (typeof input.authURL === "string") {
       try {

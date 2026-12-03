@@ -128,7 +128,7 @@ it("uses the standby's mapped public port and explicit TLS origins without claim
   expect(candidates).toEqual([
     { route: "lan", origin: "https://192.168.1.2:41611", priority: 0, tlsPinned: true },
     { route: "public", origin: "https://relay.example", priority: 1, tlsPinned: true },
-    { route: "tailscale", origin: "https://100.64.5.2:8443", priority: 3, tlsPinned: true },
+    { route: "tailscale", origin: "https://100.64.5.2:8443", priority: 4, tlsPinned: true },
   ]);
   expect(standbyEndpoints({ ...relayConfig, enabled: false }, [], ["http://192.168.1.2:7788"])).toEqual([]);
   const many = standbyEndpoints(relayConfig, [], Array.from({ length: 80 }, (_, i) => `https://10.0.0.${i + 1}:41443`), candidates);

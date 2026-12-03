@@ -603,4 +603,17 @@ describe("credential text admission", () => {
     expect(redactSensitiveText("泄露了 sk-proj-abcdefghijklmnopq0123456789", [], { definiteOnly: true })).toBe("泄露了 [已隐藏]");
     expect(redactSensitiveText("已保存口令 known-saved-secret-99", ["known-saved-secret-99"], { definiteOnly: true })).toBe("已保存口令 [已隐藏]");
   });
+
+  it.each(["kpr1", "kps1", "kpp1"] as const)("deterministically redacts sealed %s tokens in normal and definiteOnly modes", (prefix) => {
+    const sealed = `${prefix}.key_2026-01.${"AbCdEf0123456789_-".repeat(2)}`;
+    const normal = inspectSensitiveText(`relay log leaked ${sealed} in stack trace`);
+    expect(normal.secrets).toContainEqual({ kind: "token", value: sealed });
+    expect(normal.saveRequested).toBe(false);
+    expect(normal.text).toBe("relay log leaked [已隐藏] in stack trace");
+    expect(redactSensitiveText(`raw ${sealed}`, [], { definiteOnly: true })).toBe("raw [已隐藏]");
+    const tooShort = `${prefix}.k1.short_value`;
+    const missingKid = `${prefix}..${"a".repeat(24)}`;
+    expect(inspectSensitiveText(`${tooShort} ${missingKid}`).secrets).toEqual([]);
+    expect(redactSensitiveText(`${tooShort} ${missingKid}`, [], { definiteOnly: true })).toBe(`${tooShort} ${missingKid}`);
+  });
 });

@@ -702,6 +702,9 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
     ["apiKey", /\bak_[A-Za-z0-9_-]{16,}/gu],
     ["apiKey", /\bxjllm_[A-Za-z0-9_-]{8,}/gu],
     ["token", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu],
+    ["token", /\bkpr1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
+    ["token", /\bkps1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
+    ["token", /\bkpp1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
   ];
   for (const [kind, pattern] of tokens) {
     for (const match of text.matchAll(pattern)) add(kind, match[0], match.index, match.index + match[0].length);

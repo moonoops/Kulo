@@ -9,7 +9,7 @@ const IDLE_STREAMS = 32;
 const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
 
 const GLOBAL_EVENTS = [
-  "hub.topics", "hub.notification", "hub.voice", "hub.push_config_updated",
+  "hub.topics", "hub.notification", "hub.voice", "hub.push_config_updated", "hub.cloud_p2p_updated",
 ] as const satisfies readonly HubToClientMessage["type"][];
 type GlobalEventName = (typeof GLOBAL_EVENTS)[number];
 type EventName = GlobalEventName | "hub.messages" | "hub.live" | "hub.tickets" | "hub.ticket_delta" | "hub.read_cursors";

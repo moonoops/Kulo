@@ -4,11 +4,15 @@ import http from "node:http";
 import http2 from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { createCloudflareWorkerHandler } from "../src/adapters/cloudflare-worker.js";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import workerDefault, {
+  APNS_SHARED_JWT_REFRESH_MARGIN_MS, APNS_SHARED_JWT_TTL_MS, apnsJwtShardName,
+  createCloudflareApnsJwtProvider, createCloudflareWorkerHandler, type CfDurableObjectNamespace,
+} from "../src/adapters/cloudflare-worker.js";
 import { NodeApnsTransport } from "../src/adapters/node-apns.js";
 import { createConfiguredNodePushRelayServer, createNodePushRelayServer, loadNodeRelayConfigFromEnv } from "../src/adapters/node-server.js";
 import { NodeSqliteRelayStateStore } from "../src/adapters/node-sqlite-store.js";
+import { computeApnsKeyFingerprint } from "../src/core/apns-jwt.js";
 import { createConfiguredRelayHandler } from "../src/core/config.js";
 import { validatePushRelayAttestResponse } from "../src/core/schema.js";
 import { createLocalTlsIdentity, NativeTestNetwork } from "./native-network.js";
@@ -179,34 +183,251 @@ describe("Node HTTP service", () => {
 });
 
 describe("Worker service and Durable Object binding", () => {
-  it("registers through one handler instance and pushes through another without reading an attestation record", async () => {
-    const namespace = new TestDurableNamespace();
-    const { env } = runtimeCredentials();
-    const settings = { ...env, ATTEST_STATE: namespace };
-    const send = vi.fn(async () => ({ ok: true, status: 200 }));
-    const register = await createCloudflareWorkerHandler(settings, { send });
-    const push = await createCloudflareWorkerHandler(settings, { send });
-    const origin = "https://relay.test";
-    const headers = { "content-type": "application/json", "cf-connecting-ip": "192.0.2.5",
-      "X-Kulo-Relay-Register-Secret": env.RELAY_REGISTER_SECRET };
-    const challengeReply = await register(new Request(origin + "/v1/challenge", { headers }));
+  async function issueWorkerGrant(
+    handler: (request: Request) => Promise<Response>,
+    secret: string,
+    origin = "https://relay.test",
+  ) {
+    const headers = {
+      "content-type": "application/json",
+      "cf-connecting-ip": "192.0.2.5",
+      "X-Kulo-Relay-Register-Secret": secret,
+    };
+    const challengeReply = await handler(new Request(origin + "/v1/challenge", { headers }));
     const { challenge } = await challengeReply.json() as { challenge: string };
     expect(typeof challenge).toBe("string");
-    const registration = { kind: "device", env: "production", platform: "ios", bundleId: "io.kulo.app",
-      apnsToken: randomBytes(32).toString("hex"), keyId: randomBytes(32).toString("base64"), challenge, attestationObject: "AA" };
-    const grant = await register(new Request(origin + "/v1/register/attest", { method: "POST", headers, body: JSON.stringify(registration) }));
+    const registration = {
+      kind: "device", env: "production", platform: "ios", bundleId: "io.kulo.app",
+      apnsToken: randomBytes(32).toString("hex"), keyId: randomBytes(32).toString("base64"),
+      challenge, attestationObject: "AA",
+    };
+    const grant = await handler(new Request(origin + "/v1/register/attest", {
+      method: "POST", headers, body: JSON.stringify(registration),
+    }));
     expect(grant.status).toBe(200);
     const parsed = validatePushRelayAttestResponse(await grant.json());
     if (!parsed.ok) throw new Error("Worker returned an invalid relay grant");
-    const { relayToken } = parsed.value;
+    return { challenge, registration, relayToken: parsed.value.relayToken, headers };
+  }
+
+  function pushRequest(relayToken: string, headers: Record<string, string>, origin = "https://relay.test") {
+    return new Request(origin + "/v1/push", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        relayToken, pushType: "e2ee_background", collapseIdHash: "hub.h." + "2".repeat(48), notificationId: randomUUID(),
+      }),
+    });
+  }
+
+  it("registers through one handler instance and pushes through another without reading an attestation record", async () => {
+    const { env, publicKey } = runtimeCredentials();
+    const namespace = new TestDurableNamespace(env);
+    const settings = { ...env, ATTEST_STATE: namespace };
+    const sentJwts: string[] = [];
+    const send = vi.fn(async (input: { jwt: string }) => {
+      sentJwts.push(input.jwt);
+      return { ok: true, status: 200 };
+    });
+    const register = await createCloudflareWorkerHandler(settings, { send });
+    const push = await createCloudflareWorkerHandler(settings, { send });
+    const { challenge, registration, relayToken, headers } = await issueWorkerGrant(register, env.RELAY_REGISTER_SECRET);
     expect(namespace.visits).toContain("challenge:" + challenge);
     expect(namespace.visits).toContain("key:" + registration.keyId);
     namespace.visits.length = 0;
-    const result = await push(new Request(origin + "/v1/push", { method: "POST", headers, body: JSON.stringify({
-      relayToken, pushType: "e2ee_background", collapseIdHash: "hub.h." + "2".repeat(48), notificationId: randomUUID(),
-    }) }));
+    const result = await push(pushRequest(relayToken, headers));
     expect(await result.json()).toEqual({ ok: true, status: 200 });
     expect(send).toHaveBeenCalledTimes(1);
+    const fingerprint = await computeApnsKeyFingerprint(env.APNS_PRIVATE_KEY_P8);
+    const jwtShard = apnsJwtShardName(env.APPLE_TEAM_ID, env.APNS_KEY_ID, fingerprint);
+    expect(namespace.visits).toContain(jwtShard);
     expect(namespace.visits.some(shard => shard.startsWith("key:") || shard.startsWith("challenge:"))).toBe(false);
+    // WebCrypto JWT signing must stay outside storage.transaction and never transmit private keys over RPC.
+    expect(namespace.shards.get(jwtShard)?.transactions).toBe(0);
+    expect(namespace.rpcBodies.every(({ body }) => !body.includes("PRIVATE KEY"))).toBe(true);
+    const [head, claims, sig] = sentJwts[0]!.split(".");
+    expect(verify("sha256", Buffer.from(head + "." + claims), { key: publicKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(sig!, "base64url"))).toBe(true);
+  });
+
+  it("shares singleton DO APNs JWT across isolates, caches in L1 with 0 DO calls, and atomically refreshes on ExpiredProviderToken", async () => {
+    const { env, publicKey } = runtimeCredentials();
+    const namespace = new TestDurableNamespace(env);
+    const settings = { ...env, ATTEST_STATE: namespace };
+    const fingerprint = await computeApnsKeyFingerprint(env.APNS_PRIVATE_KEY_P8);
+    const jwtShard = apnsJwtShardName(env.APPLE_TEAM_ID, env.APNS_KEY_ID, fingerprint);
+    let clock = 1_820_000_000_000;
+    const signSpy = vi.spyOn(crypto.subtle, "sign");
+    onTestFinished(() => { signSpy.mockRestore(); });
+
+    const sentJwts: string[] = [];
+    const send = vi.fn(async (input: { jwt: string }) => {
+      sentJwts.push(input.jwt);
+      return { ok: true, status: 200 };
+    });
+    const isolateA = await createCloudflareWorkerHandler(settings, { send }, { now: () => clock });
+    const isolateB = await createCloudflareWorkerHandler(settings, { send }, { now: () => clock });
+    const isolateC = await createCloudflareWorkerHandler(settings, { send }, { now: () => clock });
+    const { relayToken, headers } = await issueWorkerGrant(isolateA, env.RELAY_REGISTER_SECRET);
+
+    // Cold concurrent mint from two isolates serializes in DO and signs only once.
+    namespace.visits.length = 0;
+    const [resA, resB] = await Promise.all([isolateA(pushRequest(relayToken, headers)), isolateB(pushRequest(relayToken, headers))]);
+    expect([resA.status, resB.status]).toEqual([200, 200]);
+    expect(sentJwts).toHaveLength(2);
+    expect(sentJwts[1]).toBe(sentJwts[0]);
+    expect(signSpy).toHaveBeenCalledTimes(1);
+    const jwt1 = sentJwts[0]!;
+
+    // L1 cache hit inside isolateA within 45m - 60s margin makes 0 DO calls to apns-jwt shard.
+    clock += APNS_SHARED_JWT_TTL_MS - APNS_SHARED_JWT_REFRESH_MARGIN_MS - 1;
+    namespace.visits.length = 0;
+    expect((await isolateA(pushRequest(relayToken, headers))).status).toBe(200);
+    expect(namespace.visits.filter(s => s === jwtShard)).toHaveLength(0);
+    expect(sentJwts.at(-1)).toBe(jwt1);
+    expect(signSpy).toHaveBeenCalledTimes(1);
+
+    // Even after DO restart (evicted memory), isolateC restores { token, issuedAt } from DO storage with 0 re-signs.
+    namespace.evictActor(jwtShard);
+    expect((await isolateC(pushRequest(relayToken, headers))).status).toBe(200);
+    expect(sentJwts.at(-1)).toBe(jwt1);
+    expect(signSpy).toHaveBeenCalledTimes(1);
+
+    // At exactly 60s remaining (not > 60s), isolateA refreshes via DO and mints a fresh JWT.
+    clock += 1;
+    expect((await isolateA(pushRequest(relayToken, headers))).status).toBe(200);
+    const jwt2 = sentJwts.at(-1)!;
+    expect(jwt2).not.toBe(jwt1);
+    expect(signSpy).toHaveBeenCalledTimes(2);
+
+    // ExpiredProviderToken awaits DO invalidation and retries once with a newly minted JWT.
+    send.mockImplementationOnce(async (input: { jwt: string }) => {
+      sentJwts.push(input.jwt);
+      clock += 2_000;
+      return { ok: false, status: 403, reason: "ExpiredProviderToken" };
+    });
+    const retried = await isolateA(pushRequest(relayToken, headers));
+    expect(retried.status).toBe(200);
+    const jwt3 = sentJwts.at(-1)!;
+    expect(jwt3).not.toBe(jwt2);
+    expect(signSpy).toHaveBeenCalledTimes(3);
+
+    // Stale invalidation / atomic getOrMintApnsJwt({ invalidateToken }) with an older token preserves jwt3.
+    const directProvider = createCloudflareApnsJwtProvider({
+      objects: namespace, teamId: env.APPLE_TEAM_ID, keyId: env.APNS_KEY_ID, keyFingerprint: fingerprint,
+    });
+    expect(await directProvider.refreshToken(clock + 1_000, jwt2)).toBe(jwt3);
+    expect(signSpy).toHaveBeenCalledTimes(3);
+    // Atomic getOrMintApnsJwt({ invalidateToken: jwt3 }) replaces jwt3 in a single DO RPC.
+    const jwt4 = await directProvider.refreshToken(clock + 2_000, jwt3);
+    expect(jwt4).not.toBe(jwt3);
+    expect(signSpy).toHaveBeenCalledTimes(4);
+    const [head, claims, sig] = jwt4.split(".");
+    expect(verify("sha256", Buffer.from(head + "." + claims), { key: publicKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(sig!, "base64url"))).toBe(true);
+  });
+
+  it("does not reuse an old JWT when the .p8 private key changes under the same teamId and keyId", async () => {
+    const first = runtimeCredentials();
+    const secondKeys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const secondEnv = {
+      ...first.env,
+      APNS_PRIVATE_KEY_P8: secondKeys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    };
+    const fp1 = await computeApnsKeyFingerprint(first.env.APNS_PRIVATE_KEY_P8);
+    const fp2 = await computeApnsKeyFingerprint(secondEnv.APNS_PRIVATE_KEY_P8);
+    expect(fp1).toMatch(/^[0-9a-f]{16}$/);
+    expect(fp2).toMatch(/^[0-9a-f]{16}$/);
+    expect(fp2).not.toBe(fp1);
+
+    const ns1 = new TestDurableNamespace(first.env);
+    const ns2 = new TestDurableNamespace(secondEnv);
+    const capturedAuth: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      capturedAuth.push(headers.get("authorization") ?? "");
+      return Response.json({}, { status: 200 });
+    });
+    onTestFinished(() => { fetchSpy.mockRestore(); });
+
+    const { relayToken, headers } = await issueWorkerGrant(
+      req => workerDefault.fetch(req, { ...first.env, ATTEST_STATE: ns1 }),
+      first.env.RELAY_REGISTER_SECRET,
+    );
+    const r1 = await workerDefault.fetch(pushRequest(relayToken, headers), { ...first.env, ATTEST_STATE: ns1 });
+    expect(r1.status).toBe(200);
+    const r2 = await workerDefault.fetch(pushRequest(relayToken, headers), { ...secondEnv, ATTEST_STATE: ns2 });
+    expect(r2.status).toBe(200);
+
+    expect(capturedAuth).toHaveLength(2);
+    const jwt1 = capturedAuth[0]!.replace(/^bearer /, "");
+    const jwt2 = capturedAuth[1]!.replace(/^bearer /, "");
+    expect(jwt2).not.toBe(jwt1);
+    expect(ns1.visits).toContain(apnsJwtShardName(first.env.APPLE_TEAM_ID, first.env.APNS_KEY_ID, fp1));
+    expect(ns2.visits).toContain(apnsJwtShardName(secondEnv.APPLE_TEAM_ID, secondEnv.APNS_KEY_ID, fp2));
+    const [h2, c2, s2] = jwt2.split(".");
+    expect(verify("sha256", Buffer.from(h2 + "." + c2), { key: secondKeys.publicKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(s2!, "base64url"))).toBe(true);
+    expect(verify("sha256", Buffer.from(h2 + "." + c2), { key: first.publicKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(s2!, "base64url"))).toBe(false);
+  });
+
+  it("never shares in-flight DO fetch Promises across requests and preserves SealKeyRing and circuitUntil across distinct env objects", async () => {
+    const { env } = runtimeCredentials();
+    const nsGood = new TestDurableNamespace(env);
+    const blockedGate = Promise.withResolvers<Response>();
+    const blockedStarted = Promise.withResolvers<void>();
+    const nsBlocked: CfDurableObjectNamespace = {
+      idFromName: name => nsGood.idFromName(name),
+      get(id) {
+        const shard = String(id);
+        if (shard.startsWith("apns-jwt:")) {
+          return {
+            fetch() {
+              blockedStarted.resolve();
+              return blockedGate.promise;
+            },
+          };
+        }
+        return nsGood.get(id);
+      },
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}, { status: 200 }));
+    onTestFinished(() => {
+      blockedGate.resolve(new Response(null, { status: 500 }));
+      fetchSpy.mockRestore();
+    });
+
+    const { relayToken, headers } = await issueWorkerGrant(
+      req => workerDefault.fetch(req, { ...env, ATTEST_STATE: nsGood }),
+      env.RELAY_REGISTER_SECRET,
+    );
+
+    // Request A stalls inside its own DO stub.fetch(); concurrent Request B must use its own env.ATTEST_STATE
+    // and succeed immediately without awaiting Request A's in-flight Promise.
+    const reqA = workerDefault.fetch(pushRequest(relayToken, headers), { ...env, ATTEST_STATE: nsBlocked });
+    await blockedStarted.promise;
+    const reqB = await workerDefault.fetch(pushRequest(relayToken, headers), { ...env, ATTEST_STATE: nsGood });
+    expect(reqB.status).toBe(200);
+    blockedGate.resolve(new Response(null, { status: 503 }));
+    expect((await reqA).status).toBe(500);
+
+    // Trigger InvalidProviderToken using a new env wrapper; verify circuitUntil and SealKeyRing persist across a fresh env object.
+    const fp = await computeApnsKeyFingerprint(env.APNS_PRIVATE_KEY_P8);
+    const jwtShard = apnsJwtShardName(env.APPLE_TEAM_ID, env.APNS_KEY_ID, fp);
+    fetchSpy.mockResolvedValueOnce(Response.json({ reason: "InvalidProviderToken" }, { status: 403 }));
+    const rejected = await workerDefault.fetch(pushRequest(relayToken, headers), { ...env, ATTEST_STATE: nsGood });
+    expect(rejected.status).toBe(403);
+    // Awaited invalidate cleared the cached JWT inside the DO storage.
+    expect(nsGood.shards.get(jwtShard)?.entries.has("apnsJwt")).toBe(false);
+
+    const importKeySpy = vi.spyOn(crypto.subtle, "importKey");
+    onTestFinished(() => { importKeySpy.mockRestore(); });
+    // Distinct env wrapper object with identical config values must reuse cached SealKeyRing & open circuit breaker.
+    const circuitBlocked = await workerDefault.fetch(pushRequest(relayToken, headers), { ...env, ATTEST_STATE: nsGood });
+    expect(circuitBlocked.status).toBe(503);
+    expect(await circuitBlocked.json()).toMatchObject({ ok: false, code: "apns_circuit_open" });
+    expect(importKeySpy).not.toHaveBeenCalled();
   });
 });

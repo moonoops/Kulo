@@ -9,7 +9,7 @@ import {
 
 describe("public addresses and connection routes", () => {
   it("ranks only supported routes", () => {
-    expect(CONNECTION_ROUTE_PRIORITY).toEqual({ lan: 0, public: 1, relay: 2, tailscale: 3 });
+    expect(CONNECTION_ROUTE_PRIORITY).toEqual({ lan: 0, public: 1, p2p: 2, relay: 3, tailscale: 4 });
     for (const route of Object.keys(CONNECTION_ROUTE_PRIORITY)) expect(isConnectionRoute(route)).toBe(true);
     for (const route of ["vpn", "PUBLIC", "toString", "__proto__", null]) expect(isConnectionRoute(route)).toBe(false);
   });
@@ -77,15 +77,17 @@ describe("public addresses and connection routes", () => {
     }
   });
 
-  it("validates complete peer endpoints for the four routes", () => {
+  it("validates complete peer endpoints for all five routes", () => {
     const origin = "https://hub.example:7790";
     for (const endpoint of [{ route: "public", origin }, { route: "public", origin, tlsPinned: true },
+      { route: "p2p", origin: "https://p2p.kulo.internal", tlsPinned: true },
       { route: "relay", origin, relayNodeId: "relay-1", relayNodeName: "中继", priority: 0 },
       { route: "lan", origin: "http://192.168.1.2:7788" }, { route: "tailscale", origin: "https://[fd7a:115c:a1e0::1]" }]) {
       expect(isPeerConnectionEndpoint(endpoint)).toBe(true);
     }
     for (const endpoint of [{ route: "relay", origin }, { route: "relay", origin, relayNodeId: "bad id" },
-      { route: "public", origin: "http://hub.example" }, { route: "relay", origin: "http://hub.example", relayNodeId: "relay-1" },
+      { route: "public", origin: "http://hub.example" }, { route: "p2p", origin: "http://p2p.kulo.internal" },
+      { route: "relay", origin: "http://hub.example", relayNodeId: "relay-1" },
       { route: "public", origin: "https://127.0.0.1" }, { route: "public", origin: "https://hub.example:6000" },
       { route: "lan", origin: origin + "/path" }, { route: "lan", origin: "https://u@hub.example" },
       { route: "public", origin, tlsPinned: 1 }, { route: "public", origin, priority: -1 }, { route: "unknown", origin }]) {

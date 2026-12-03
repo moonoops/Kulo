@@ -1,5 +1,6 @@
 import { translate as t } from "../../kulo-i18n";
 import type {
+  CloudP2pPolicy,
   ClusterLocalStatusView,
   DeviceInterconnectionView,
   DeviceInvitation,
@@ -74,6 +75,7 @@ export interface MobileHostConnection {
   candidates: MobileConnectionCandidate[];
   discoverableRelays?: DiscoverableRelayCandidate[];
   endpointRevision?: number;
+  cloudP2PPolicy?: CloudP2pPolicy;
   cluster?: { epoch: number; primaryNodeId: string; preferredPrimaryNodeId: string };
   tailscale: {
     mode: "system" | "embedded" | "unavailable";

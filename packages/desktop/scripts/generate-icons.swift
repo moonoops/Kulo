@@ -8,6 +8,10 @@ let sourceURL = assets.appendingPathComponent("kulo-icon-source.png")
 guard let source = NSImage(contentsOf: sourceURL) else {
     fatalError("Cannot load Kulo icon source: \(sourceURL.path)")
 }
+let traySourceURL = assets.appendingPathComponent("kulo-tray-source.png")
+guard let traySource = NSImage(contentsOf: traySourceURL) else {
+    fatalError("Cannot load Kulo tray icon source: \(traySourceURL.path)")
+}
 
 func render(image: NSImage, size: Int, inset: CGFloat, radius: CGFloat, to file: URL) throws {
     guard let bitmap = NSBitmapImageRep(
@@ -40,94 +44,9 @@ func render(size: Int, inset: CGFloat, radius: CGFloat, to file: URL) throws {
     try render(image: source, size: size, inset: inset, radius: radius, to: file)
 }
 
-/// Draws the macOS menu bar cat icon in a normalized 22x22pt vector canvas.
-/// Uses compact ~15pt optical bounds with rounded mochi cheeks and a light 1.3pt stroke
-/// so it matches native macOS menu bar icons in weight and visual height.
-func drawTrayTemplateIcon(in ctx: CGContext, ink: CGColor = NSColor.black.cgColor) {
-    let head = CGMutablePath()
-    // Soft arched forehead dome
-    head.move(to: CGPoint(x: 8.15, y: 15.15))
-    head.addQuadCurve(to: CGPoint(x: 13.85, y: 15.15), control: CGPoint(x: 11.0, y: 16.1))
-    // Right ear flowing smoothly into plump round cheek
-    head.addQuadCurve(to: CGPoint(x: 15.95, y: 17.2), control: CGPoint(x: 15.05, y: 16.45))
-    head.addQuadCurve(to: CGPoint(x: 17.35, y: 16.45), control: CGPoint(x: 17.05, y: 17.85))
-    head.addCurve(
-        to: CGPoint(x: 18.45, y: 9.45),
-        control1: CGPoint(x: 17.85, y: 14.35),
-        control2: CGPoint(x: 18.8, y: 11.85)
-    )
-    // Plump round lower cheeks & chin
-    head.addCurve(
-        to: CGPoint(x: 11.0, y: 4.1),
-        control1: CGPoint(x: 18.05, y: 6.15),
-        control2: CGPoint(x: 15.2, y: 4.1)
-    )
-    head.addCurve(
-        to: CGPoint(x: 3.55, y: 9.45),
-        control1: CGPoint(x: 6.8, y: 4.1),
-        control2: CGPoint(x: 3.95, y: 6.15)
-    )
-    // Left cheek flowing smoothly into soft rounded left ear
-    head.addCurve(
-        to: CGPoint(x: 4.65, y: 16.45),
-        control1: CGPoint(x: 3.2, y: 11.85),
-        control2: CGPoint(x: 4.15, y: 14.35)
-    )
-    head.addQuadCurve(to: CGPoint(x: 6.05, y: 17.2), control: CGPoint(x: 4.95, y: 17.85))
-    head.addQuadCurve(to: CGPoint(x: 8.15, y: 15.15), control: CGPoint(x: 6.95, y: 16.45))
-    head.closeSubpath()
-
-    ctx.setStrokeColor(ink)
-    ctx.setLineWidth(1.3)
-    ctx.setLineJoin(.round)
-    ctx.setLineCap(.round)
-    ctx.addPath(head)
-    ctx.strokePath()
-
-    // Soft rounded sunglasses meeting the inner cheek contour seamlessly.
-    let glasses = CGMutablePath()
-    glasses.move(to: CGPoint(x: 3.7, y: 11.2))
-    glasses.addQuadCurve(to: CGPoint(x: 10.05, y: 11.15), control: CGPoint(x: 7.0, y: 11.75))
-    glasses.addQuadCurve(to: CGPoint(x: 11.95, y: 11.15), control: CGPoint(x: 11.0, y: 11.25))
-    glasses.addQuadCurve(to: CGPoint(x: 18.3, y: 11.2), control: CGPoint(x: 15.0, y: 11.75))
-    glasses.addCurve(
-        to: CGPoint(x: 14.7, y: 8.0),
-        control1: CGPoint(x: 18.45, y: 9.35),
-        control2: CGPoint(x: 16.9, y: 8.0)
-    )
-    glasses.addCurve(
-        to: CGPoint(x: 11.8, y: 10.1),
-        control1: CGPoint(x: 12.8, y: 8.0),
-        control2: CGPoint(x: 12.05, y: 9.05)
-    )
-    glasses.addQuadCurve(to: CGPoint(x: 10.2, y: 10.1), control: CGPoint(x: 11.0, y: 10.45))
-    glasses.addCurve(
-        to: CGPoint(x: 7.3, y: 8.0),
-        control1: CGPoint(x: 9.95, y: 9.05),
-        control2: CGPoint(x: 9.2, y: 8.0)
-    )
-    glasses.addCurve(
-        to: CGPoint(x: 3.7, y: 11.2),
-        control1: CGPoint(x: 5.1, y: 8.0),
-        control2: CGPoint(x: 3.55, y: 9.35)
-    )
-    glasses.closeSubpath()
-
-    ctx.setFillColor(ink)
-    ctx.addPath(glasses)
-    ctx.fillPath()
-
-    // Small rounded ^ cat mouth.
-    ctx.setStrokeColor(ink)
-    ctx.setLineWidth(1.15)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    ctx.move(to: CGPoint(x: 10.05, y: 6.1))
-    ctx.addLine(to: CGPoint(x: 11.0, y: 6.95))
-    ctx.addLine(to: CGPoint(x: 11.95, y: 6.1))
-    ctx.strokePath()
-}
-
+/// Renders the macOS menu bar tray icon from `assets/kulo-tray-source.png`
+/// (1024x1024 monochrome alpha silhouette of the 3/4 round sunglasses cat)
+/// tinted into `ink`, with an optional top-right unread red dot badge.
 func renderTrayIcon(size: Int, to file: URL, ink: CGColor = NSColor.black.cgColor, badge: Bool = false) throws {
     guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
@@ -139,15 +58,21 @@ func renderTrayIcon(size: Int, to file: URL, ink: CGColor = NSColor.black.cgColo
     bitmap.size = NSSize(width: size, height: size)
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = context
+    context.imageInterpolation = .high
     let cg = context.cgContext
-    cg.clear(CGRect(x: 0, y: 0, width: size, height: size))
-    let scale = CGFloat(size) / 22.0
-    cg.scaleBy(x: scale, y: scale)
-    drawTrayTemplateIcon(in: cg, ink: ink)
+    let rect = CGRect(x: 0, y: 0, width: size, height: size)
+    cg.clear(rect)
+    traySource.draw(in: NSRect(x: 0, y: 0, width: size, height: size), from: .zero, operation: .sourceOver, fraction: 1)
+    cg.setBlendMode(.sourceIn)
+    cg.setFillColor(ink)
+    cg.fill(rect)
+    cg.setBlendMode(.normal)
     if badge {
-        let dotCenter = CGPoint(x: 17.6, y: 17.4)
-        let cutoutRadius: CGFloat = 3.1
-        let dotRadius: CGFloat = 2.3
+        let scale = CGFloat(size) / 22.0
+        cg.scaleBy(x: scale, y: scale)
+        let dotCenter = CGPoint(x: 17.8, y: 17.4)
+        let cutoutRadius: CGFloat = 3.0
+        let dotRadius: CGFloat = 2.2
         cg.saveGState()
         cg.setBlendMode(.clear)
         cg.addArc(center: dotCenter, radius: cutoutRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
@@ -172,8 +97,7 @@ try render(size: 32, inset: 0, radius: 0.14, to: webPublic.appendingPathComponen
 // Home-screen launchers supply their own mask; retain the full paper background.
 try render(size: 180, inset: 0, radius: 0, to: webPublic.appendingPathComponent("apple-touch-icon.png"))
 try render(size: 1024, inset: 0.09375, radius: 0.22, to: assets.appendingPathComponent("kulo-icon.png"))
-// macOS menu bar template icons rendered directly from CoreGraphics vectors (built-in optical margin in 0...22 space).
-try renderTrayIcon(size: 1024, to: assets.appendingPathComponent("kulo-tray-source.png"))
+// macOS menu bar template & unread-badge icons rendered from `assets/kulo-tray-source.png`.
 try renderTrayIcon(size: 22, to: assets.appendingPathComponent("kulo-trayTemplate.png"))
 try renderTrayIcon(size: 44, to: assets.appendingPathComponent("kulo-trayTemplate@2x.png"))
 let lightMenuBarInk = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.118, alpha: 1.0).cgColor

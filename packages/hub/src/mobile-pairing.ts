@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  CloudP2pPolicySchema,
   CONNECTION_ROUTE_PRIORITY,
+  decodeMobileP2pPairing,
+  encodeCompactMobileP2pPairing,
   filterDeviceIps,
   isConnectionRoute,
   isDeviceSystemInfo,
@@ -11,6 +14,7 @@ import {
   type MobileDevicePlatform,
   type MobileInvitationData,
   type MobileInvitationOptions,
+  type MobileP2pPairing,
   type MobilePairingRequest,
   type MobilePublicProfile,
 } from "@kulo/protocol";
@@ -40,6 +44,7 @@ export interface StoredMobileInvitation extends MobileInvitationOptions {
   name: string;
   expiresAt: number;
   metadata: MobileConnectionMetadata;
+  p2pPairing?: MobileP2pPairing;
   binding?: {
     installationHash: string;
     attemptHash: string;
@@ -151,16 +156,21 @@ function parseSnapshotFields(input: Record<string, unknown>): MobileSnapshotFiel
   };
 }
 
-export function parseMobileMetadata(value: unknown, source?: "hub-snapshot"): MobileProfileMetadata {
+export function parseMobileMetadata(value: unknown, source?: "hub-snapshot", allowEmptyCandidates = false): MobileProfileMetadata {
   const input = object(value);
   const hubName = text(input.hubName, 256, "主脑名称");
   if (!isValidSpkiSha256(input.spkiSHA256)) {
     throw new MobilePairingValidationError("主脑身份指纹须为小写 SHA-256。", 400, "mobile_invalid_metadata");
   }
   const snapshot = source === "hub-snapshot" ? parseSnapshotFields(input) : {};
+  const policy = input.cloudP2PPolicy === undefined ? undefined : CloudP2pPolicySchema.safeParse(input.cloudP2PPolicy);
+  if (policy && !policy.success) {
+    throw new MobilePairingValidationError("P2P 远程直连策略无效。", 400, "mobile_invalid_metadata");
+  }
   return {
     ...(input.hubId !== undefined ? { hubId: text(input.hubId, 256, "主脑标识") } : {}),
-    hubName, spkiSHA256: input.spkiSHA256, candidates: parseMobileCandidates(input.candidates, source, !!snapshot.cluster),
+    hubName, spkiSHA256: input.spkiSHA256, candidates: parseMobileCandidates(input.candidates, source, allowEmptyCandidates || !!snapshot.cluster),
+    ...(policy?.success ? { cloudP2PPolicy: policy.data } : {}),
     ...snapshot,
   };
 }
@@ -175,6 +185,7 @@ export function buildMobileProfile(
     ...(metadata.endpointRevision !== undefined && { endpointRevision: metadata.endpointRevision }),
     ...(metadata.cluster && { cluster: { ...metadata.cluster } }),
     ...(metadata.clusterHubs && { clusterHubs: structuredClone(metadata.clusterHubs) }),
+    ...(metadata.cloudP2PPolicy && { cloudP2PPolicy: { ...metadata.cloudP2PPolicy } }),
     ...(device.mobile?.targetPlatform && { targetPlatform: device.mobile.targetPlatform }),
     ...(device.mobile?.deviceNameHint && { deviceNameHint: device.mobile.deviceNameHint }),
     ...(device.companionDeviceId && { companionDeviceId: device.companionDeviceId }),
@@ -203,10 +214,16 @@ function invitationOptions(input: Record<string, unknown>): MobileInvitationOpti
 export function parseMobileInvitationInput(value: unknown, source?: "hub-snapshot") {
   const input = object(value);
   const options = invitationOptions(input);
-  const { hubId, hubName, spkiSHA256, candidates } = input;
+  const { hubId, hubName, spkiSHA256, candidates, p2pPairing: rawP2p } = input;
+  let p2pPairing: MobileP2pPairing | undefined;
+  if (rawP2p !== undefined) {
+    p2pPairing = decodeMobileP2pPairing(rawP2p);
+    if (!p2pPairing) throw new MobilePairingValidationError("P2P 配对信息无效。", 400, "mobile_invalid_metadata");
+  }
   return {
     name: input.name === undefined ? "新手机" : text(input.name, 100, "设备名称"),
-    options, metadata: parseMobileMetadata({ hubId, hubName, spkiSHA256, candidates }, source),
+    options, metadata: parseMobileMetadata({ hubId, hubName, spkiSHA256, candidates }, source, !!p2pPairing),
+    ...(p2pPairing ? { p2pPairing } : {}),
   };
 }
 
@@ -250,8 +267,12 @@ function truncateInvitationName(name: string): string {
 }
 
 export function buildInvitationPayloadWithQrBudget(value: MobileInvitationData): MobileInvitationData {
-  if (Buffer.byteLength(invitationUri(value)) <= QR_BUDGET_BYTES) return value;
-  const payload = { ...value, candidates: value.candidates.map(({ relayNodeName, ...rest }) => rest) };
+  const normalizedP2p = value.p2pPairing ? decodeMobileP2pPairing(value.p2pPairing, value.expiresAt) : undefined;
+  const baseValue: MobileInvitationData = normalizedP2p
+    ? { ...value, p2pPairing: encodeCompactMobileP2pPairing(normalizedP2p) }
+    : value;
+  if (Buffer.byteLength(invitationUri(baseValue)) <= QR_BUDGET_BYTES) return baseValue;
+  const payload = { ...baseValue, candidates: baseValue.candidates.map(({ relayNodeName, ...rest }) => rest) };
   const fits = (items: MobileConnectionCandidate[]) =>
     Buffer.byteLength(invitationUri({ ...payload, candidates: items })) <= QR_BUDGET_BYTES;
   if (fits(payload.candidates)) return payload;
@@ -274,7 +295,7 @@ export function buildInvitationPayloadWithQrBudget(value: MobileInvitationData):
   if (fits(candidates)) return { ...payload, candidates };
 
   const external = candidates.find(c => (c.route === "public" || c.route === "relay") && fits([c]))?.route;
-  const routes = [...new Set([...(external ? [external] : []), "lan", "public", "relay", "tailscale"])];
+  const routes = [...new Set([...(external ? [external] : []), "lan", "public", "p2p", "relay", "tailscale"])];
   const groups = routes
     .map(route => candidates.filter(c => c.route === route)).filter(group => group.length);
   let kept = groups.map(group => group[0]!);
@@ -299,7 +320,7 @@ export function buildInvitationPayloadWithQrBudget(value: MobileInvitationData):
   for (const candidate of [...first, ...secondary]) {
     if (fits([...kept, candidate])) kept.push(candidate);
   }
-  if (!kept.length) {
+  if (!kept.length && (!payload.p2pPairing || !fits([]))) {
     throw new MobilePairingValidationError("连接入口过多，无法生成可扫描的手机邀请。", 400, "mobile_invitation_too_large");
   }
   return { ...payload, candidates: kept.sort(compare) };
@@ -319,7 +340,9 @@ export function isStoredMobileInvitation(value: unknown): value is StoredMobileI
   try {
     text(row.name, 100, "设备名称");
     invitationOptions(object(row));
-    parseMobileMetadata(row.metadata, "hub-snapshot");
+    const hasP2p = row.p2pPairing !== undefined;
+    if (hasP2p && !decodeMobileP2pPairing(row.p2pPairing, row.expiresAt)) return false;
+    parseMobileMetadata(row.metadata, "hub-snapshot", hasP2p);
   } catch (error) {
     if (error instanceof MobilePairingValidationError) return false;
     throw error;

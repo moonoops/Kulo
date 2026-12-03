@@ -4,11 +4,13 @@ export const APNS_PUSH_CAPABILITY = "push-v1" as const;
 export const CLIENT_PRESENCE_CAPABILITY = "presence-v1" as const;
 export const APPLE_HEALTH_CAPABILITY = "apple-health-v1" as const;
 export const PUSH_RELAY_CAPABILITY = "push-relay-v1" as const;
+export const CLOUD_P2P_CAPABILITY = "cloud-p2p-v1" as const;
 export const MOBILE_HUB_CAPABILITIES = [
   APNS_PUSH_CAPABILITY,
   CLIENT_PRESENCE_CAPABILITY,
   APPLE_HEALTH_CAPABILITY,
   PUSH_RELAY_CAPABILITY,
+  CLOUD_P2P_CAPABILITY,
 ] as const;
 export type MobileHubCapability = (typeof MOBILE_HUB_CAPABILITIES)[number];
 

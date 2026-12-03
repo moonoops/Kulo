@@ -5,7 +5,9 @@ import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
 import {
   CLUSTER_APNS_HEALTH_CAPABILITY,
   CLUSTER_BUILTIN_MEMORY_CAPABILITY,
+  CLUSTER_CLOUD_P2P_FILE,
   CLUSTER_HEALTH_PROFILE_V2_CAPABILITY,
+  CLUSTER_KULO_CLOUD_P2P_CAPABILITY,
   CLUSTER_PUSH_FILES, CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_PUSH_V2_FILES,
   CLUSTER_SYNC_SQLITE_SET,
   SUPPORTED_STANDBY_SYNC_CAPABILITIES,
@@ -48,7 +50,7 @@ export function collectSnapshotIdentityFiles(identityDir: string, stateDir: stri
   const root = fs.realpathSync(stateDir);
   const excludedPaths = new Set([
     path.join(root, "cache"), fs.realpathSync(snapshotsDir),
-    ...["health.sqlite", "health.sqlite-wal", "health.sqlite-shm", "health.sqlite-journal", ...CLUSTER_PUSH_FILES]
+    ...["health.sqlite", "health.sqlite-wal", "health.sqlite-shm", "health.sqlite-journal", ...CLUSTER_PUSH_FILES, CLUSTER_CLOUD_P2P_FILE]
       .map(name => path.join(root, name)),
   ]);
   return walkRegularFiles(identityDir, "identity", { skipNames: shouldSkipTempFile, excludedPaths });
@@ -127,6 +129,9 @@ export function requiredSnapshotCapabilities(
     (inventory.filesDir === undefined ? undefined : readApnsDevicesVersion(path.join(inventory.filesDir, "apns-devices.json")));
   if (hasPushV2File || (inventory.files.some(file => file.path === "apns-devices.json") && devicesVersion() === 2)) {
     capabilities.push(CLUSTER_PUSH_V2_CAPABILITY);
+  }
+  if (inventory.files.some(file => file.path === CLUSTER_CLOUD_P2P_FILE)) {
+    capabilities.push(CLUSTER_KULO_CLOUD_P2P_CAPABILITY);
   }
   return capabilities;
 }

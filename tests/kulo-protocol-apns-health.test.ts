@@ -10,7 +10,7 @@ import {
   APPLE_HEALTH_CAPABILITY, APPLE_HEALTH_CATEGORIES, APPLE_HEALTH_DAILY_METRIC_KEYS, APPLE_HEALTH_DEVICE_PRIORITY_KINDS,
   APPLE_HEALTH_MAX_BATCH_BYTES, APPLE_HEALTH_MAX_BATCH_SAMPLES,
   APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS_V2,
-  CLIENT_PRESENCE_CAPABILITY, MOBILE_HUB_CAPABILITIES, PUSH_RELAY_CAPABILITY,
+  CLIENT_PRESENCE_CAPABILITY, CLOUD_P2P_CAPABILITY, MOBILE_HUB_CAPABILITIES, PUSH_RELAY_CAPABILITY,
   ApnsAlertPayloadSchema, ApnsCollapseIdVectorsSchema, ApnsLiveActivityEndPayloadSchema,
   ApnsLiveActivityStartPayloadSchema, ApnsLiveActivityUpdatePayloadSchema, ApnsPushConfigUpdateRequestSchema,
   ApnsPushConfigViewSchema, ApnsPushDestinationSchema, ApnsRegisteredDeviceSummarySchema,
@@ -557,8 +557,9 @@ describe("main-session check-ins and sensitive text", () => {
 
 describe("mobile discovery and WebSocket contracts", () => {
   it("advertises the same versioned capabilities and accepts explicit mobile presence", () => {
-    expect([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY, PUSH_RELAY_CAPABILITY]).toEqual(["push-v1", "presence-v1", "apple-health-v1", "push-relay-v1"]);
-    expect(MOBILE_HUB_CAPABILITIES).toEqual([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY, PUSH_RELAY_CAPABILITY]);
+    expect([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY, PUSH_RELAY_CAPABILITY, CLOUD_P2P_CAPABILITY])
+      .toEqual(["push-v1", "presence-v1", "apple-health-v1", "push-relay-v1", "cloud-p2p-v1"]);
+    expect(MOBILE_HUB_CAPABILITIES).toEqual([APNS_PUSH_CAPABILITY, CLIENT_PRESENCE_CAPABILITY, APPLE_HEALTH_CAPABILITY, PUSH_RELAY_CAPABILITY, CLOUD_P2P_CAPABILITY]);
     const advertised = { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] };
     const info = { hubName: "Test Hub", spkiSHA256: "test-pin", candidates: [], ...advertised } satisfies MobileConnectionMetadata;
     const snapshot = { type: "hub.snapshot", activeTopicId: "topic-1", topics: [], messages: [], tickets: [], envs: [],
@@ -575,7 +576,7 @@ describe("mobile discovery and WebSocket contracts", () => {
     type Advertisement = { supportsPresence?: boolean; capabilities?: string[] };
     expectTypeOf<Pick<MobileConnectionMetadata, keyof Advertisement>>().toEqualTypeOf<Advertisement>();
     expectTypeOf<Pick<HubSnapshot, keyof Advertisement>>().toEqualTypeOf<Advertisement>();
-    expectTypeOf<MobileHubCapability>().toEqualTypeOf<"push-v1" | "presence-v1" | "apple-health-v1" | "push-relay-v1">();
+    expectTypeOf<MobileHubCapability>().toEqualTypeOf<"push-v1" | "presence-v1" | "apple-health-v1" | "push-relay-v1" | "cloud-p2p-v1">();
     expectTypeOf<ClientPresenceState>().toEqualTypeOf<"foreground" | "background">();
     expectTypeOf<Extract<ClientToHubMessage, { type: "client.presence" }>>().toEqualTypeOf<ClientPresenceMessage>();
     type HealthFields = "appleHealth" | "appleHealthSnapshot" | "health" | "devices" | "otherActiveDevices" |

@@ -167,7 +167,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
     const noLocalEnv = hasFlag(rest, "--no-local-env");
     const noTui = subcommand !== "dev" || hasFlag(rest, "--no-tui") || !process.stdin.isTTY;
     const allowRoleSwitch = subcommand !== "hub" && noTui;
-    const publicIngress = runtime.publicIngress = new PublicIngressManager();
+    const publicIngress = runtime.publicIngress = new PublicIngressManager({ stateDir: directory });
 
     let activeHub: KuloHub | undefined;
     let activeServer: KuloHubServer | undefined;

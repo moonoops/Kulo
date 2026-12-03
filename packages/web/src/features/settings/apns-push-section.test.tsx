@@ -1,11 +1,12 @@
 import { isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Button, Chip, Input, ListBox, Select, Spinner, Switch, TextField } from "@heroui/react";
-import type { ApnsPushConfigView } from "@kulo/protocol";
+import { Button, Input, ListBox, Select, Spinner, Switch, TextField } from "@heroui/react";
+import type { ApnsPushConfigView, CloudP2pView } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { PUSH_CONFIG_UPDATED_EVENT } from "./apns-api";
 import { ApnsConfigEditor, ApnsPushSection } from "./apns-push-section";
+import { CLOUD_P2P_UPDATED_EVENT } from "./cloud-p2p-api";
 import { SettingsList } from "./settings-layout";
 
 const hooks = vi.hoisted(() => ({
@@ -79,12 +80,21 @@ function button(tree: ReactNode, label: string) {
 }
 function press(tree: ReactNode, label: string) { button(tree, label).onPress?.({} as never); }
 function confirm(tree: ReactNode) { return elements<ComponentProps<typeof ConfirmDialog>>(tree, ConfirmDialog)[0]!.props; }
-function toggle(tree: ReactNode) { return elements<ComponentProps<typeof Switch>>(tree, Switch)[0]!.props; }
+function toggle(tree: ReactNode, label?: string) {
+  const switches = elements<ComponentProps<typeof Switch>>(tree, Switch);
+  const matched = label ? switches.find(item => item.props["aria-label"] === label) : switches[0];
+  if (!matched) throw new Error(`Missing switch ${label ?? "(first)"}`);
+  return matched.props;
+}
 function choice(tree: ReactNode) { return elements<ComponentProps<typeof Select>>(tree, Select)[0]!.props; }
 
 const empty: ApnsPushConfigView = {
   enabled: false, configured: false, ready: false, keyScope: "both", sandboxReady: false, productionReady: false, source: "none",
   bundleId: "io.kulo.app", hasPrivateKey: false, canManageApnsCredentials: true, contentPreview: "title", vaultAvailable: true, registeredDevices: [],
+};
+const p2pOff: CloudP2pView = {
+  enabled: false, signalOrigin: "https://signal.kulo.dev", canManageCloudP2p: true, hubGrantReady: false,
+  vaultAvailable: true, roomEpoch: 1, pairedGrantCount: 0,
 };
 const ready: ApnsPushConfigView = {
   ...empty, configured: true, enabled: true, ready: true, sandboxReady: true, productionReady: true, source: "vault",
@@ -97,26 +107,38 @@ const ready: ApnsPushConfigView = {
 };
 const response = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 const configPath = "/api/mobile/push/config";
+const p2pPath = "/api/mobile/cloud/p2p/config";
 const pem = ["-----BEGIN PRIVATE KEY-----", btoa("synthetic-ui-fixture"), "-----END PRIVATE KEY-----"].join("\n");
 const upload = (value: string) => new File([value], "sample.p8");
 
-function start(initial: Response) {
-  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(initial);
-  vi.stubGlobal("fetch", fetch);
+function start(initial: Response, p2pInitial?: Response) {
+  const pushFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(initial);
+  const p2pFetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () =>
+    p2pInitial ? p2pInitial.clone() : response({ code: "not_found", error: "Not found" }, 404));
+  vi.stubGlobal("fetch", ((input: RequestInfo | URL, init?: RequestInit) =>
+    String(input) === p2pPath ? p2pFetch(input, init) : pushFetch(input, init)) as typeof globalThis.fetch);
   let refreshRevision = 0;
   const page = mount(() => ApnsPushSection({ refreshRevision }));
   page();
-  return { fetch, page, refreshFromParent() { refreshRevision++; page(); } };
+  return { fetch: pushFetch, p2pFetch, page, refreshFromParent() { refreshRevision++; page(); } };
 }
-async function load(view: ApnsPushConfigView) {
-  const page = start(response(view));
-  await vi.waitFor(() => expect(renderToStaticMarkup(page.page())).toContain("Registered devices"));
+async function load(view: ApnsPushConfigView, p2p?: CloudP2pView) {
+  const page = start(response(view), p2p ? response(p2p) : undefined);
+  await vi.waitFor(() => {
+    const html = renderToStaticMarkup(page.page());
+    expect(html).toContain("Kulo Official Service (kulo.dev)");
+    expect(html).not.toContain("Loading push configuration");
+    if (p2p?.canManageCloudP2p) expect(html).toContain("P2P direct access");
+  });
   return page;
 }
 function windowUpdates() {
   const target = new EventTarget();
   vi.stubGlobal("window", target);
-  return () => target.dispatchEvent(new Event(PUSH_CONFIG_UPDATED_EVENT));
+  return Object.assign(
+    () => target.dispatchEvent(new Event(PUSH_CONFIG_UPDATED_EVENT)),
+    { p2p: () => target.dispatchEvent(new Event(CLOUD_P2P_UPDATED_EVENT)) },
+  );
 }
 function deferFetch(fetch: ReturnType<typeof start>["fetch"]) {
   let finish!: (result: Response) => void;
@@ -161,15 +183,20 @@ function openEditor(page: () => ReactNode) {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-describe("iPhone and Apple Watch push settings", () => {
-  it("loads the two global preferences and keeps signing and proxy fields inside the direct configuration form", async () => {
-    const { page, fetch } = await load(empty);
+describe("Kulo Official Service push settings", () => {
+  it("loads the global preferences, places P2P direct access above offline push, omits debug clutter, and keeps signing and proxy fields inside the direct configuration form", async () => {
+    const hiddenRoomId = Buffer.alloc(32, 0x42).toString("base64url");
+    const { page, fetch, p2pFetch } = await load(empty, { ...p2pOff, roomId: hiddenRoomId, hubGrantReady: true });
     expect(fetch).toHaveBeenCalledExactlyOnceWith(configPath, expect.objectContaining({ method: "GET", redirect: "error", signal: expect.any(AbortSignal) }));
+    expect(p2pFetch).toHaveBeenCalledExactlyOnceWith(p2pPath, expect.objectContaining({ method: "GET", redirect: "error", signal: expect.any(AbortSignal) }));
     const tree = page(), html = renderToStaticMarkup(tree);
-    for (const text of ["iPhone and Apple Watch push", "Developer direct", "Encrypted push", "Lock screen preview", "No devices registered for push."]) expect(html).toContain(text);
-    for (const text of ["Unconfigured", "Key ID", "Bundle ID", ".p8", "<dl", "chip__label"]) expect(html).not.toContain(text);
+    for (const text of ["Kulo Official Service (kulo.dev)", "Developer direct", "P2P direct access", "Offline push", "Lock screen preview"]) expect(html).toContain(text);
+    expect(html.indexOf("P2P direct access")).toBeLessThan(html.indexOf("Offline push"));
+    expect(html.indexOf("Offline push")).toBeLessThan(html.indexOf("Lock screen preview"));
+    for (const text of ["iPhone and Apple Watch push", "Encrypted push", hiddenRoomId, "signal.kulo.dev", "Registered devices", "No devices registered for push.", "Unconfigured", "Key ID", "Bundle ID", ".p8", "<dl", "<ul", "chip__label"]) expect(html).not.toContain(text);
     expect(elements(tree, SettingsList)).toHaveLength(1);
-    expect(toggle(tree).isSelected).toBe(false);
+    expect(toggle(tree, "P2P direct access").isSelected).toBe(false);
+    expect(toggle(tree, "Offline push").isSelected).toBe(false);
     expect(choice(tree).value).toBe("title");
     expect(elements<ComponentProps<typeof ListBox.Item>>(tree, ListBox.Item).map(item => item.props.textValue)).toEqual(["Generic notification", "Title only", "Title and summary"]);
     const editor = openEditor(page);
@@ -180,9 +207,94 @@ describe("iPhone and Apple Watch push settings", () => {
     expect(toggle(editor.render()).isSelected).toBe(false);
   });
 
-  it.each(["window event", "parent revision"])("refreshes preferences and devices on a %s while preserving the open editor and its draft", async source => {
+  it("saves P2P direct access toggles, refreshes on cloud-p2p window events, surfaces errors, and hides the row on legacy 404 hosts", async () => {
+    const announce = windowUpdates();
+    const { page, p2pFetch } = await load(empty, p2pOff);
+    for (const value of [true, false]) {
+      p2pFetch.mockResolvedValueOnce(response({ ...p2pOff, enabled: value }));
+      toggle(page(), "P2P direct access").onChange?.(value);
+      expect(elements(page(), Spinner)).toHaveLength(1);
+      await vi.waitFor(() => expect(elements(page(), Spinner)).toHaveLength(0));
+      expect(p2pFetch.mock.lastCall).toEqual([p2pPath, expect.objectContaining({ method: "PUT", body: JSON.stringify({ enabled: value }), redirect: "error" })]);
+      expect(toggle(page(), "P2P direct access").isSelected).toBe(value);
+    }
+    p2pFetch.mockResolvedValueOnce(response({ ...p2pOff, enabled: true }));
+    announce.p2p();
+    await vi.waitFor(() => expect(toggle(page(), "P2P direct access").isSelected).toBe(true));
+    p2pFetch.mockResolvedValueOnce(response({ code: "cluster_handover_in_progress", error: "private detail" }, 503));
+    toggle(page(), "P2P direct access").onChange?.(false);
+    await vi.waitFor(() => expect(renderToStaticMarkup(page())).toContain("Host handover is in progress. Try again shortly."));
+    expect(renderToStaticMarkup(page())).not.toContain("private detail");
+    expect(toggle(page(), "P2P direct access").isSelected).toBe(true);
+
+    const legacy = await load(empty);
+    expect(renderToStaticMarkup(legacy.page())).not.toContain("P2P direct access");
+    expect(renderToStaticMarkup(legacy.page())).toContain("Offline push");
+    expect(elements(legacy.page(), Switch)).toHaveLength(1);
+  });
+
+  it("restores keyboard focus to the P2P and offline push switches when saving drops focus to body, without stealing user-moved focus", async () => {
+    const { page, fetch, p2pFetch } = await load(empty, p2pOff);
+    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => { fn(0); return 1; });
+
+    const body = {};
+    const other = {};
+    const ownerDocument: { body: object; activeElement: object } = { body, activeElement: body };
+    const attachInput = (label: string) => {
+      const ref = toggle(page(), label).inputRef;
+      if (!ref || typeof ref === "function") throw new Error(`Missing inputRef for ${label}`);
+      const focus = vi.fn(() => { ownerDocument.activeElement = input; });
+      const input = { focus, disabled: false, isConnected: true, ownerDocument } as unknown as HTMLInputElement;
+      ref.current = input;
+      return { focus, input };
+    };
+
+    const p2pInput = attachInput("P2P direct access");
+    const pushInput = attachInput("Offline push");
+
+    // 1. P2P switch focused before Space -> browser drops activeElement to body while disabled -> restored
+    ownerDocument.activeElement = p2pInput.input;
+    const finishP2p = deferFetch(p2pFetch);
+    toggle(page(), "P2P direct access").onChange?.(true);
+    ownerDocument.activeElement = body;
+    finishP2p({ ...p2pOff, enabled: true });
+    await vi.waitFor(() => expect(elements(page(), Spinner)).toHaveLength(0));
+    expect(p2pInput.focus).toHaveBeenCalledTimes(1);
+    expect(ownerDocument.activeElement).toBe(p2pInput.input);
+
+    // 2. Offline push switch focused before Space -> browser drops activeElement to body while disabled -> restored
+    ownerDocument.activeElement = pushInput.input;
+    const finishPush = deferFetch(fetch);
+    toggle(page(), "Offline push").onChange?.(true);
+    ownerDocument.activeElement = body;
+    finishPush({ ...empty, pushRelayEnabled: true });
+    await vi.waitFor(() => expect(elements(page(), Spinner)).toHaveLength(0));
+    expect(pushInput.focus).toHaveBeenCalledTimes(1);
+    expect(ownerDocument.activeElement).toBe(pushInput.input);
+
+    // 3. User Tabs away during save -> activeElement is another element -> must NOT steal focus
+    ownerDocument.activeElement = p2pInput.input;
+    const finishTabbed = deferFetch(p2pFetch);
+    toggle(page(), "P2P direct access").onChange?.(false);
+    ownerDocument.activeElement = other;
+    finishTabbed({ ...p2pOff, enabled: false });
+    await vi.waitFor(() => expect(elements(page(), Spinner)).toHaveLength(0));
+    expect(p2pInput.focus).toHaveBeenCalledTimes(1);
+    expect(ownerDocument.activeElement).toBe(other);
+
+    // 4. Triggered while unfocused -> must NOT pull focus onto switch
+    ownerDocument.activeElement = body;
+    fetch.mockResolvedValueOnce(response({ ...empty, pushRelayEnabled: false }));
+    toggle(page(), "Offline push").onChange?.(false);
+    await vi.waitFor(() => expect(elements(page(), Spinner)).toHaveLength(0));
+    expect(pushInput.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["window event", "parent revision"])("refreshes preferences on a %s while preserving the open editor and its draft", async source => {
     const announce = windowUpdates();
     const { page, fetch, refreshFromParent } = await load(ready);
+    expect(renderToStaticMarkup(page())).not.toContain("Paired iPhone");
+    expect(renderToStaticMarkup(page())).not.toContain("Registered devices");
     const editor = openEditor(page);
     editor.field("Bundle ID").onChange?.("io.kulo.draft");
     editor.paste(pem);
@@ -190,34 +302,32 @@ describe("iPhone and Apple Watch push settings", () => {
     if (source === "parent revision") refreshFromParent();
     else announce();
     expect(fetch.mock.lastCall).toEqual([configPath, expect.objectContaining({ method: "GET" })]);
-    expect(button(page(), "Refresh").isPending).toBe(false);
     expect(toggle(page()).isDisabled).toBe(false);
     expect(editor.field("Bundle ID").value).toBe("io.kulo.draft");
     finish({ ...ready, pushRelayEnabled: true, bundleId: "io.kulo.updated", registeredDevices: [] });
     await vi.waitFor(() => expect(toggle(page()).isSelected).toBe(true));
-    expect(renderToStaticMarkup(page())).toContain("No devices registered for push.");
     expect(editor.field("Bundle ID").value).toBe("io.kulo.draft");
     expect(editor.html()).toContain("New key selected");
     press(editor.render(), "Cancel");
     expect(openEditor(page).field("Bundle ID").value).toBe("io.kulo.updated");
   });
 
-  it("keeps a confirmation open while reading and dismisses it if the host revokes write access", async () => {
+  it("keeps the editor open while reading and dismisses it if the host revokes write access", async () => {
     const announce = windowUpdates();
     const { page, fetch } = await load(ready);
-    press(page(), "Remove Paired iPhone");
+    openEditor(page);
     fetch.mockResolvedValueOnce(response({ ...ready, contentPreview: "full" }));
     announce();
-    expect(confirm(page()).open).toBe(true);
     await vi.waitFor(() => expect(choice(page()).value).toBe("full"));
-    expect(confirm(page()).title).toBe("Remove push registration for Paired iPhone?");
+    expect(elements(page(), ApnsConfigEditor)).toHaveLength(1);
     fetch.mockResolvedValueOnce(response({ ...ready, canManageApnsCredentials: false }));
     announce();
-    await vi.waitFor(() => expect(elements(page(), ConfirmDialog)).toHaveLength(0));
-    expect(button(page(), "Test Paired iPhone").isDisabled).toBe(true);
+    await vi.waitFor(() => expect(elements(page(), ApnsConfigEditor)).toHaveLength(0));
+    expect(renderToStaticMarkup(page())).toContain("This connection is read-only.");
     fetch.mockResolvedValueOnce(response(ready));
     announce();
-    await vi.waitFor(() => expect(confirm(page()).open).toBe(false));
+    await vi.waitFor(() => expect(elements(page(), Switch)).toHaveLength(1));
+    expect(elements(page(), ApnsConfigEditor)).toHaveLength(0);
   });
 
   it("ignores superseded responses and stops listening and reading on unmount", async () => {
@@ -261,10 +371,9 @@ describe("iPhone and Apple Watch push settings", () => {
     older(empty);
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(choice(page()).value).toBe("full");
-    expect(button(page(), "Refresh").isPending).toBe(false);
     final({ ...ready, pushRelayEnabled: true, contentPreview: "full" });
     await vi.waitFor(() => expect(toggle(page()).isSelected).toBe(true));
-    expect(renderToStaticMarkup(page())).toContain("Paired iPhone");
+    expect(renderToStaticMarkup(page())).not.toContain("Paired iPhone");
   });
 
   it("retains the direct form and its save error while applying a deferred update after a failed write", async () => {
@@ -331,13 +440,13 @@ describe("iPhone and Apple Watch push settings", () => {
     expect(fetch.mock.calls.map(call => call[1]?.method)).toEqual(["GET", "PUT"]);
   });
 
-  it("saves both directions of the encrypted switch with only its boolean, and saves global preview without a signing key", async () => {
+  it("saves both directions of the offline push switch with only its boolean, and saves global preview without a signing key", async () => {
     const { page, fetch } = await load(empty);
     for (const value of [true, false]) {
       fetch.mockResolvedValueOnce(response({ ...empty, pushRelayEnabled: value }));
       toggle(page()).onChange?.(value);
       expect(elements(page(), Spinner)).toHaveLength(1);
-      expect(confirm(page()).open).toBe(false);
+      expect(elements(page(), ConfirmDialog)).toHaveLength(0);
       await vi.waitFor(() => expect(elements(page(), Spinner)).toHaveLength(0));
       expect(fetch.mock.lastCall).toEqual([configPath, expect.objectContaining({ method: "PUT", body: JSON.stringify({ pushRelayEnabled: value }), redirect: "error" })]);
       expect(toggle(page()).isSelected).toBe(value);
@@ -374,57 +483,13 @@ describe("iPhone and Apple Watch push settings", () => {
     expect(renderToStaticMarkup(page())).not.toContain("private failure");
   });
 
-  it("uses the server's device routes, shows one chip per device, and limits the sandbox suffix to sandbox devices", async () => {
-    const registeredDevices = (["direct", "pushRelay", "pending", "unavailable"] as const).map((route, index) => ({
-      ...ready.registeredDevices[index % 2]!, deviceId: String(index), deviceName: `Device ${index}`, route,
-    }));
-    const { page } = await load({ ...ready, registeredDevices });
-    const tree = page(), html = renderToStaticMarkup(tree);
-    expect(elements<ComponentProps<"ul">>(tree, "ul")[0]?.props.className).toBe("kulo-list-surface");
-    const chips = elements<ComponentProps<typeof Chip>>(tree, Chip);
-    expect(chips.map(chip => chip.props.color)).toEqual(["success", "success", "warning", "default"]);
-    expect(chips.map(chip => renderToStaticMarkup(chip).replace(/<[^>]*>/g, ""))).toEqual(["Direct · Sandbox", "Encrypted push", "Pending registration · Sandbox", "Unavailable"]);
-    expect(registeredDevices.map(device => button(tree, `Test ${device.deviceName}`).isDisabled)).toEqual([false, false, true, true]);
-    for (const device of registeredDevices) expect(button(tree, `Remove ${device.deviceName}`).isDisabled).toBe(false);
-    for (const text of ["Key fingerprint", ready.proxyUrl!, "01234567…", "Foreground", "Live Activities", "Send test push to all devices"]) expect(html).not.toContain(text);
-  });
-
-  it("uses each environment's direct readiness for legacy summaries, then falls back to pending or unavailable", async () => {
-    const views = [
-      { ...ready, productionReady: false, pushRelayEnabled: true },
-      { ...ready, sandboxReady: false },
-      { ...ready, ready: false, pushRelayEnabled: true },
-    ];
-    for (const [index, view] of views.entries()) {
-      const { page } = await load(view);
-      const chips = elements<ComponentProps<typeof Chip>>(page(), Chip).map(chip => renderToStaticMarkup(chip).replace(/<[^>]*>/g, ""));
-      expect(chips).toEqual([["Direct · Sandbox", "Pending registration"], ["Unavailable · Sandbox", "Direct"], ["Pending registration · Sandbox", "Pending registration"]][index]);
-    }
-  });
-
-  it("keeps actions identifiable when a legacy registration has an empty device name", async () => {
-    const device = { ...ready.registeredDevices[0]!, deviceName: "" };
-    const { page } = await load({ ...ready, registeredDevices: [device] });
-    expect(button(page(), "Test phone").isDisabled).toBe(false);
-    press(page(), "Remove phone");
-    expect(confirm(page()).title).toBe("Remove push registration for phone?");
-  });
-
-  it("shows public routes on a read-only connection and permits refresh while preventing every write and test", async () => {
+  it("shows read-only guidance on a read-only connection without rendering credentials or a registered-devices list", async () => {
     const readOnly = { ...ready, canManageApnsCredentials: false };
-    const { page, fetch } = await load(readOnly);
+    const { page } = await load(readOnly);
     const tree = page(), html = renderToStaticMarkup(tree);
     expect(html).toContain("This connection is read-only. Manage push settings on the host or over a secure HTTPS connection.");
-    for (const item of ["Direct settings", "Clear direct configuration", "Remove Paired iPhone", ready.bundleId, ready.keyId, ready.teamId, ready.proxyUrl]) expect(html).not.toContain(item);
+    for (const item of ["Direct settings", "Clear direct configuration", "Registered devices", "Paired iPhone", ready.bundleId, ready.keyId, ready.teamId, ready.proxyUrl]) expect(html).not.toContain(item);
     for (const control of [ApnsConfigEditor, ConfirmDialog, Switch, Select]) expect(elements(tree, control)).toHaveLength(0);
-    expect(button(tree, "Test Paired iPhone").isDisabled).toBe(true);
-    press(tree, "Test Paired iPhone");
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(button(tree, "Refresh").isDisabled).toBe(false);
-    fetch.mockResolvedValueOnce(response({ ...readOnly, registeredDevices: [] }));
-    press(tree, "Refresh");
-    await vi.waitFor(() => expect(renderToStaticMarkup(page())).toContain("No devices registered for push."));
-    expect(fetch.mock.lastCall).toEqual([configPath, expect.objectContaining({ method: "GET" })]);
   });
 
   it("validates the IDs and signing key, preserves multiline paste, and keeps global settings and secrets out of the direct form response", async () => {
@@ -513,36 +578,22 @@ describe("iPhone and Apple Watch push settings", () => {
     expect(JSON.parse(String(fetch.mock.calls[2]![1]!.body)).proxyUrl).toBeNull();
   });
 
-  it("shows vault and configuration errors and permits disabling incomplete direct credentials", async () => {
+  it("shows vault and configuration errors, permits refreshing after unlock, and permits disabling incomplete direct credentials", async () => {
     const { page, fetch } = await load({ ...empty, enabled: true, vaultAvailable: false, vaultError: "connection_vault_locked", lastConfigError: "InvalidProviderToken" });
     expect(renderToStaticMarkup(page())).toContain("The credential vault is unavailable");
     expect(renderToStaticMarkup(page())).toContain("InvalidProviderToken");
+    fetch.mockResolvedValueOnce(response({ ...empty, enabled: true, vaultAvailable: true, lastConfigError: "InvalidProviderToken" }));
+    press(page(), "Refresh");
+    await vi.waitFor(() => expect(renderToStaticMarkup(page())).not.toContain("The credential vault is unavailable"));
     const editor = openEditor(page);
     toggle(editor.render()).onChange?.(false);
     fetch.mockResolvedValueOnce(response(empty));
     editor.submit();
     await vi.waitFor(() => expect(renderToStaticMarkup(page())).toContain("Direct configuration saved."));
-    expect(JSON.parse(String(fetch.mock.calls[1]![1]!.body))).toEqual({ enabled: false });
+    expect(JSON.parse(String(fetch.mock.calls[2]![1]!.body))).toEqual({ enabled: false });
   });
 
-  it("tests only the chosen device and displays its failure even when direct push is disabled", async () => {
-    const [phone, tablet] = ready.registeredDevices;
-    const { page, fetch } = await load({ ...empty, pushRelayEnabled: true, registeredDevices: [{ ...phone!, route: "pushRelay" }, { ...tablet!, route: "pending" }] });
-    fetch.mockResolvedValueOnce(response({ results: [{ deviceId: "phone", deviceName: "Paired iPhone", environment: "sandbox", ok: false, status: 400, reason: "BadDeviceToken" }] }));
-    press(page(), "Test Paired iPhone");
-    expect(button(page(), "Test Paired iPhone").isDisabled).toBe(true);
-    await vi.waitFor(() => expect(renderToStaticMarkup(page())).toContain("BadDeviceToken"));
-    expect(fetch.mock.calls[1]).toEqual(["/api/mobile/push/test", expect.objectContaining({ method: "POST", body: '{"deviceId":"phone"}', redirect: "error" })]);
-    const [first, second] = elements(page(), "li");
-    expect(renderToStaticMarkup(first)).toContain("Test push failed");
-    expect(renderToStaticMarkup(second)).not.toContain("BadDeviceToken");
-    fetch.mockResolvedValueOnce(response({ results: [{ deviceId: "phone", deviceName: "Paired iPhone", environment: "sandbox", ok: true }] }));
-    press(page(), "Test Paired iPhone");
-    await vi.waitFor(() => expect(renderToStaticMarkup(page())).toContain("Test push accepted."));
-    expect(renderToStaticMarkup(page())).not.toContain("BadDeviceToken");
-  });
-
-  it("confirms clear inside the editor, supports cancel, and applies the returned global preferences and device view", async () => {
+  it("confirms clear inside the editor, supports cancel, and applies the returned global preferences", async () => {
     const { page, fetch } = await load({ ...ready, pushRelayEnabled: true, contentPreview: "full" });
     const headerFocus = vi.fn(), headerRef = button(page(), "Direct settings").ref;
     if (!headerRef || typeof headerRef === "function") throw new Error("Missing direct settings button ref");
@@ -567,35 +618,8 @@ describe("iPhone and Apple Watch push settings", () => {
     expect(fetch.mock.calls[1]).toEqual([configPath, expect.objectContaining({ method: "DELETE", redirect: "error" })]);
     expect(renderToStaticMarkup(page())).toContain("Developer direct");
     expect(headerFocus).toHaveBeenCalledOnce();
-    expect(renderToStaticMarkup(page())).toContain("Paired iPhone");
+    expect(renderToStaticMarkup(page())).not.toContain("Paired iPhone");
     expect([toggle(page()).isSelected, choice(page()).value]).toEqual([true, "full"]);
-  });
-
-  it("confirms removal of an individual encoded device ID and restores keyboard focus on cancel and success", async () => {
-    const device = { ...ready.registeredDevices[0]!, deviceId: "watch?#一", deviceName: "Watch" };
-    const { page, fetch } = await load({ ...ready, registeredDevices: [device, ready.registeredDevices[1]!] });
-    const trigger = { isConnected: true, focus: vi.fn() }, refresh = { focus: vi.fn() };
-    const refreshRef = button(page(), "Refresh").ref;
-    if (!refreshRef || typeof refreshRef === "function") throw new Error("Missing refresh button ref");
-    refreshRef.current = refresh as unknown as HTMLButtonElement;
-    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => { fn(0); return 1; });
-    const open = () => button(page(), "Remove Watch").onPress?.({ target: trigger } as never);
-    open();
-    expect(confirm(page()).title).toContain("Watch");
-    confirm(page()).onCancel();
-    confirm(page()).onCloseComplete?.();
-    expect(trigger.focus).toHaveBeenCalledOnce();
-    expect(fetch).toHaveBeenCalledTimes(1);
-    open();
-    fetch.mockResolvedValueOnce(response({ ...ready, registeredDevices: [ready.registeredDevices[1]!] }));
-    confirm(page()).onConfirm();
-    await vi.waitFor(() => expect(confirm(page()).open).toBe(false));
-    trigger.isConnected = false;
-    confirm(page()).onCloseComplete?.();
-    expect(refresh.focus).toHaveBeenCalledOnce();
-    expect(fetch.mock.lastCall).toEqual([`/api/mobile/push/devices/${encodeURIComponent(device.deviceId)}`, expect.objectContaining({ method: "DELETE", redirect: "error" })]);
-    expect(renderToStaticMarkup(page())).toContain("Paired iPad");
-    expect(renderToStaticMarkup(page())).not.toContain("Test Watch");
   });
 
   it("rejects a response containing proxy userinfo without rendering its value and recovers on refresh", async () => {

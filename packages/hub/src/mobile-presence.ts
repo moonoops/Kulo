@@ -8,7 +8,7 @@ import { DeviceConnectionError } from "./device-helpers.js";
 export const MOBILE_PRESENCE_LEASE_MS = 120_000;
 const FOREGROUND_WINDOW_MS = 15_000;
 const directModes = {
-  lan: "direct-lan", tailscale: "direct-lan", public: "direct-public", relay: "direct-relay",
+  lan: "direct-lan", tailscale: "direct-lan", public: "direct-public", p2p: "direct-public", relay: "direct-relay",
 } as const satisfies Record<ConnectionRoute, DeviceConnectionMode>;
 
 interface MobileIdentity {

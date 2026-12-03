@@ -7,6 +7,7 @@ import {
   type EnvToHubControlMessage,
   type HubPublicProbeRequest,
   type HubRelayConfigDirective,
+  type PublicFirewallStatus,
 } from "@kulo/protocol";
 
 type RelayMessage = Extract<EnvToHubControlMessage, { type: "env.relay_status" | "env.public_probe_result" }>;
@@ -31,13 +32,32 @@ function validCount(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-function validError(value: unknown): boolean {
+function validError(value: unknown): value is string | undefined {
   return value === undefined || (typeof value === "string" && value.length <= 2000);
 }
 
+const FIREWALL_STATES = new Set(["managed", "preexisting", "noop", "manual_required", "unsupported", "error"]);
+const FIREWALL_BACKENDS = new Set(["ufw", "firewalld"]);
+
+function readFirewallStatus(value: unknown): PublicFirewallStatus | null | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { state, backend, port, error } = value as Record<string, unknown>;
+  if (typeof state !== "string" || !FIREWALL_STATES.has(state)) return null;
+  if (backend !== undefined && (typeof backend !== "string" || !FIREWALL_BACKENDS.has(backend))) return null;
+  if (port !== undefined && (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)) return null;
+  if (!validError(error)) return null;
+  const status: PublicFirewallStatus = { state: state as PublicFirewallStatus["state"] };
+  if (backend !== undefined) status.backend = backend as PublicFirewallStatus["backend"];
+  if (port !== undefined) status.port = port;
+  if (error !== undefined) status.error = error;
+  return status;
+}
+
 function readRelayStatus(message: EnvRelayStatusReport): EnvRelayStatusReport | undefined {
-  const { configRevision, state, activeConnections, listenPort, backhaulMode, error, errorCode } = message;
-  if (!validCount(configRevision) || !validCount(activeConnections) || !["stopped", "listening", "error"].includes(state) ||
+  const { configRevision, state, activeConnections, listenPort, backhaulMode, firewall: rawFirewall, error, errorCode } = message;
+  const firewall = readFirewallStatus(rawFirewall);
+  if (firewall === null || !validCount(configRevision) || !validCount(activeConnections) || !["stopped", "listening", "error"].includes(state) ||
       (listenPort !== undefined && (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535)) ||
       (backhaulMode !== undefined && backhaulMode !== "direct-tcp" && backhaulMode !== "ws-relay") ||
       (errorCode !== undefined && !["public_port_in_use", "backhaul_unavailable", "relay_error"].includes(errorCode)) ||
@@ -46,6 +66,7 @@ function readRelayStatus(message: EnvRelayStatusReport): EnvRelayStatusReport | 
   const report: EnvRelayStatusReport = { configRevision, state, activeConnections };
   if (listenPort !== undefined) report.listenPort = listenPort;
   if (backhaulMode !== undefined) report.backhaulMode = backhaulMode;
+  if (firewall !== undefined) report.firewall = firewall;
   if (error !== undefined) report.error = error;
   if (errorCode !== undefined) report.errorCode = errorCode;
   return report;

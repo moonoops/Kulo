@@ -25,6 +25,7 @@ const defaultLimits: Record<RateBucket, number> = { challenge: 60, register: 60,
 
 export interface PushRelayRequestContext { clientKey?: string }
 export interface PushRelayLogEvent { event: Route; status: number; code?: RelayErrorCode }
+export interface PushRelayCircuitState { until: number }
 export interface PushRelayHandlerDeps {
   teamId: string;
   keyId: string;
@@ -39,6 +40,7 @@ export interface PushRelayHandlerDeps {
   now?: () => number;
   challengeTtlMs?: number;
   rateLimits?: Partial<Record<RateBucket, number>>;
+  circuitState?: PushRelayCircuitState;
   log?: (event: PushRelayLogEvent) => void;
 }
 
@@ -68,10 +70,10 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
   if (![challengeTtl, ...Object.values(limits)].every(n => Number.isSafeInteger(n) && n > 0)) {
     throw new TypeError("invalid_relay_limits");
   }
-  let circuitUntil = 0;
+  const circuit = deps.circuitState ?? { until: 0 };
 
   function checkCircuit() {
-    const remaining = circuitUntil - now();
+    const remaining = circuit.until - now();
     if (remaining > 0) throw new RelayError(503, "apns_circuit_open", remaining);
   }
 
@@ -157,8 +159,14 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
     if (sealed.env === "sandbox" && !deps.allowSandbox) throw new RelayError(403, "sandbox_disabled");
     const grantKey = deriveGrantRevocationKey(sealed.deviceHash, sealed.grantGeneration);
     if (await stateStore.isGrantRevoked(grantKey, now())) throw new RelayError(401, "relay_token_revoked");
-    await limit("device", sealed.deviceHash);
-    if (ctx.clientKey) await limit("client", await clientScope(ctx));
+    const rateNow = now();
+    const clientBucket = ctx.clientKey ? "client:" + await clientScope(ctx) : undefined;
+    const [deviceLimit, clientLimit] = await Promise.all([
+      stateStore.checkRateLimit("device:" + sealed.deviceHash, limits.device, rateWindowMs, rateNow),
+      clientBucket ? stateStore.checkRateLimit(clientBucket, limits.client, rateWindowMs, rateNow) : undefined,
+    ]);
+    if (!deviceLimit.allowed) throw new RelayError(429, "rate_limited", deviceLimit.retryAfterMs);
+    if (clientLimit && !clientLimit.allowed) throw new RelayError(429, "rate_limited", clientLimit.retryAfterMs);
     const input = {
       env: sealed.env, apnsToken: sealed.apnsToken,
       payload: buildApnsPushPayload(request), headers: buildApnsPushHeaders(request, sealed),
@@ -166,14 +174,14 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
     const jwt = await deps.apnsJwt.getToken(now());
     let result = await sendToApns({ ...input, jwt });
     if (result.status === 403 && result.reason === "ExpiredProviderToken") {
-      deps.apnsJwt.invalidate(teamId, keyId, jwt);
+      await deps.apnsJwt.invalidate(teamId, keyId, jwt);
       checkCircuit();
       const freshJwt = await deps.apnsJwt.getToken(now());
       result = await sendToApns({ ...input, jwt: freshJwt });
     }
     if (result.status === 403 && (result.reason === "InvalidProviderToken" || result.reason === "MissingProviderToken")) {
-      circuitUntil = now() + circuitDurationMs;
-      deps.apnsJwt.invalidate(teamId, keyId);
+      circuit.until = now() + circuitDurationMs;
+      await deps.apnsJwt.invalidate(teamId, keyId);
     }
     return json(result, result.status, result.retryAfterMs);
   }

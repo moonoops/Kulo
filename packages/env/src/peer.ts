@@ -1326,7 +1326,7 @@ async function listenDevicePeer(
           agent.sendRelayStatus({ configRevision: directive.configRevision, state: "stopped", activeConnections: 0 });
           return;
         }
-        publicIngress ??= new PublicIngressManager();
+        publicIngress ??= new PublicIngressManager({ stateDir: path.dirname(resolvedConfigPath), onLog: options.onLog });
         const server: RelayServer = new RelayServer({
           publicIngress, getWsRelayTarget,
           onStatusChange: (report) => { if (!closed && relay === server) agent.sendRelayStatus(report); },

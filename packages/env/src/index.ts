@@ -48,7 +48,18 @@ export { createMacSandboxCleanupCommand } from "./isolation-macos.js";
 export { collectDeviceSystemInfo } from "./device-info.js";
 export { collectDevicePublicIps, hasSystemTailscaleInterface } from "./device-network.js";
 export {
-  PublicIngressManager, type LocalHubTarget, type PublicIngressConnection, type PublicIngressHandler, type PublicIngressListenOptions,
+  PublicFirewallManager,
+  hasPreexistingUfwPublicTcpAllow,
+  parseUfwNumberedStatus,
+  type FirewallCommandResult,
+  type FirewallCommandRunner,
+  type ParsedUfwRule,
+  type ParsedUfwStatus,
+  type PublicFirewallController,
+  type PublicFirewallOptions,
+} from "./public-firewall.js";
+export {
+  PublicIngressManager, type LocalHubTarget, type PublicIngressConnection, type PublicIngressHandler, type PublicIngressListenOptions, type PublicIngressManagerOptions,
 } from "./public-ingress.js";
 export { RelayServer, type RelayServerOptions, type WsRelayTarget } from "./relay-server.js";
 export { RelayMux, type RelayUpstream } from "./relay-mux.js";

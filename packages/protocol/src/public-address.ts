@@ -1,4 +1,4 @@
-export const CONNECTION_ROUTE_PRIORITY = { lan: 0, public: 1, relay: 2, tailscale: 3 } as const;
+export const CONNECTION_ROUTE_PRIORITY = { lan: 0, public: 1, p2p: 2, relay: 3, tailscale: 4 } as const;
 export type ConnectionRoute = keyof typeof CONNECTION_ROUTE_PRIORITY;
 
 export function isConnectionRoute(value: unknown): value is ConnectionRoute {
@@ -17,6 +17,16 @@ export interface NodePublicAccessConfig {
 
 export type PublicAccessState = "disabled" | "starting" | "verifying" | "ready" | "unverified_local" | "unreachable";
 
+export type PublicFirewallBackend = "ufw" | "firewalld";
+export type PublicFirewallState = "managed" | "preexisting" | "noop" | "manual_required" | "unsupported" | "error";
+
+export interface PublicFirewallStatus {
+  state: PublicFirewallState;
+  backend?: PublicFirewallBackend;
+  port?: number;
+  error?: string;
+}
+
 export interface PublicAccessRuntimeStatus {
   state: PublicAccessState;
   detectedPublicIps?: string[];
@@ -24,6 +34,7 @@ export interface PublicAccessRuntimeStatus {
   verifiedAt?: number;
   error?: string;
   configRevision?: number;
+  firewall?: PublicFirewallStatus;
 }
 
 export interface PeerConnectionEndpoint {
@@ -160,6 +171,7 @@ export function isPeerConnectionEndpoint(value: unknown): value is PeerConnectio
   if (tlsPinned !== undefined && typeof tlsPinned !== "boolean") return false;
   if ((route === "public" || route === "relay") && (url.protocol !== "https:" ||
       !validatePublicHost(url.hostname).ok || isDisallowedPublicPort(Number(url.port || "443")))) return false;
+  if (route === "p2p" && url.protocol !== "https:") return false;
   if (priority !== undefined && (typeof priority !== "number" || !Number.isSafeInteger(priority) || priority < 0)) return false;
   if (route !== "relay") return relayNodeId === undefined && relayNodeName === undefined;
   return typeof relayNodeId === "string" && /^[a-zA-Z0-9_-]{1,100}$/u.test(relayNodeId) &&

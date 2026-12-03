@@ -106,25 +106,33 @@ function readableError(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-function routeSummary(candidates: MobileConnectionCandidate[], view: DeviceInterconnectionView): string {
-  const labels = [...candidates].sort((a, b) => CONNECTION_ROUTE_PRIORITY[a.route] - CONNECTION_ROUTE_PRIORITY[b.route]).map(candidate => {
+function routeSummary(connection: MobileHostConnection, view: DeviceInterconnectionView): string {
+  const routes: Array<{ route: MobileConnectionCandidate["route"]; label: string }> = connection.candidates.map(candidate => {
     switch (candidate.route) {
-      case "lan": return t("局域网", "LAN");
-      case "public": return t("公网直连", "Public direct");
-      case "tailscale": return "Tailscale";
+      case "lan": return { route: "lan", label: t("局域网", "LAN") };
+      case "public": return { route: "public", label: t("公网直连", "Public direct") };
+      case "p2p": return { route: "p2p", label: t("P2P 直连", "P2P direct") };
+      case "tailscale": return { route: "tailscale", label: "Tailscale" };
       case "relay": {
         const name = candidate.relayNodeName || view.devices.find(device => device.id === candidate.relayNodeId)?.name;
-        return name ? t(`公网中继（${name}）`, `Public relay (${name})`) : t("公网中继", "Public relay");
+        return { route: "relay", label: name ? t(`公网中继（${name}）`, `Public relay (${name})`) : t("公网中继", "Public relay") };
       }
     }
   });
+  if (connection.cloudP2PPolicy?.enabled && !routes.some(item => item.route === "p2p")) {
+    routes.push({ route: "p2p", label: t("P2P 直连", "P2P direct") });
+  }
+  const labels = routes
+    .sort((a, b) => CONNECTION_ROUTE_PRIORITY[a.route] - CONNECTION_ROUTE_PRIORITY[b.route])
+    .map(item => item.label);
   return [...new Set(labels)].join(" · ");
 }
 
-export function MobilePairingPanel({ view, onInvitation, onRefresh }: {
+export function MobilePairingPanel({ view, onInvitation, onRefresh, refreshTrigger = 0 }: {
   view: DeviceInterconnectionView;
   onInvitation: (deviceId: string) => void;
   onRefresh: () => Promise<void>;
+  refreshTrigger?: number;
 }) {
   useI18n();
   const [connection, setConnection] = useState<MobileHostConnection>();
@@ -154,7 +162,8 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh }: {
   const editingDevice = editingRelay && view.devices.find(device => device.id === editingRelay.deviceId);
   const relayStatus = view.devices.find(device => device.id === requiredRelayId)?.publicAccessStatus;
   const unreachable = relayStatus?.state === "unreachable";
-  const summary = connection && routeSummary(connection.candidates, view);
+  const summary = connection && routeSummary(connection, view);
+  const appliedRefreshTrigger = useRef(refreshTrigger);
 
   const generate = async (relayId?: string) => {
     const current = session.current;
@@ -202,6 +211,16 @@ export function MobilePairingPanel({ view, onInvitation, onRefresh }: {
       void current.dispose().catch((cause: unknown) => toast.danger(readableError(cause, t("取消手机配对失败。", "Failed to cancel phone pairing."))));
     };
   }, [owner]);
+
+  useEffect(() => {
+    if (!owner || busy || callbacks.current.paired || refreshTrigger === appliedRefreshTrigger.current) return;
+    const timer = window.setTimeout(() => {
+      if (!active.current || callbacks.current.paired) return;
+      appliedRefreshTrigger.current = refreshTrigger;
+      void generate(requiredRelayId);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [owner, busy, refreshTrigger, requiredRelayId]);
 
   useEffect(() => {
     if (!owner || busy) return;

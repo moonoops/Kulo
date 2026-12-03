@@ -1,7 +1,13 @@
+import {
+  computeApnsKeyFingerprint, createApnsJwtSigner, type ApnsJwtProvider, type ApnsJwtSigner,
+} from "../core/apns-jwt.js";
 import { parseApnsResponse, type ApnsTransport } from "../core/apns-transport.js";
-import { createConfiguredRelayHandler, type RelayEnvironment } from "../core/config.js";
+import { hexEncode, sha256, utf8Encode } from "../core/base64.js";
+import type { RelayEnvironment } from "../core/config.js";
+import { createPushRelayHandler, type PushRelayCircuitState, type PushRelayHandlerDeps } from "../core/handler.js";
 import { readBoundedBody } from "../core/http.js";
 import { fitsApnsPayloadBudget, type PushRelaySendResponse } from "../core/schema.js";
+import { parseSealKeyRing, type SealKeyRing } from "../core/sealed-token.js";
 import {
   checkStateTime, evaluateAssertionCounter, evaluateRateWindow, projectAttestRecord,
   type AdvanceAssertionResult, type AssertionCounterUpdate, type AttestKeyRecord, type IssuedChallenge,
@@ -25,6 +31,7 @@ interface CfDurableObjectTransaction {
 
 interface CfDurableObjectStorage extends CfDurableObjectTransaction {
   transaction<T>(operation: (tx: CfDurableObjectTransaction) => Promise<T>): Promise<T>;
+  delete?(key: string): Promise<boolean>;
   deleteAlarm(): Promise<void>;
   deleteAll(): Promise<void>;
 }
@@ -42,6 +49,31 @@ export interface CloudflareWorkerEnv extends RelayEnvironment {
   ATTEST_STATE: CfDurableObjectNamespace;
 }
 
+export interface CachedApnsJwt {
+  readonly token: string;
+  readonly issuedAt: number;
+}
+
+export const APNS_SHARED_JWT_TTL_MS = 45 * 60_000;
+export const APNS_SHARED_JWT_REFRESH_MARGIN_MS = 60_000;
+
+export function apnsJwtShardName(teamId: string, keyId: string, keyFingerprint: string): string {
+  return `apns-jwt:${teamId}:${keyId}:${keyFingerprint}`;
+}
+
+function isCachedApnsJwt(value: unknown): value is CachedApnsJwt {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.token === "string" && candidate.token.length > 0
+    && typeof candidate.issuedAt === "number" && Number.isSafeInteger(candidate.issuedAt) && candidate.issuedAt >= 0;
+}
+
+function isReusableSharedApnsJwt(entry: CachedApnsJwt | undefined, nowMs: number): entry is CachedApnsJwt {
+  if (!entry) return false;
+  return nowMs >= entry.issuedAt
+    && (entry.issuedAt + APNS_SHARED_JWT_TTL_MS - nowMs) > APNS_SHARED_JWT_REFRESH_MARGIN_MS;
+}
+
 type StateCommand =
   | { op: "issueChallenge"; now: number; expiresAt: number }
   | { op: "consumeChallenge"; now: number }
@@ -52,30 +84,48 @@ type StateCommand =
   | { op: "revokeGrant"; now: number; expiresAt: number }
   | { op: "checkRateLimit"; now: number; limit: number; windowMs: number };
 
+type JwtCommand =
+  | { op: "getOrMintApnsJwt"; now: number; invalidateToken?: string }
+  | { op: "invalidateApnsJwt"; expectedToken?: string };
+
+type DurableObjectCommand = StateCommand | JwtCommand;
+
 const rpcUrl = "https://relay-state.invalid/operation";
+const apnsJwtStorageKey = "apnsJwt";
 const decoder = new TextDecoder();
 const rpcLimit = 8192;
-type RpcResult = void | boolean | AttestKeyRecord | SaveAttestResult | AdvanceAssertionResult | RateLimitResult;
+type RpcResult = void | boolean | AttestKeyRecord | SaveAttestResult | AdvanceAssertionResult | RateLimitResult | CachedApnsJwt;
+
+async function callDurableObjectRpc<T extends RpcResult>(
+  objects: CfDurableObjectNamespace,
+  shard: string,
+  command: DurableObjectCommand,
+): Promise<T> {
+  // Create each stub in the current request's I/O context. Never cache stubs or in-flight fetch Promises.
+  const stub = objects.get(objects.idFromName(shard));
+  const response = await stub.fetch(new Request(rpcUrl, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(command),
+  }));
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    throw new Error("relay_state_unavailable");
+  }
+  const reply: unknown = JSON.parse(decoder.decode(await readBoundedBody(response, rpcLimit)));
+  if (!reply || typeof reply !== "object" || !("value" in reply)) throw new Error("invalid_state_response");
+  if ((command.op === "consumeChallenge" || command.op === "isGrantRevoked") && typeof reply.value !== "boolean") {
+    throw new Error("invalid_state_response");
+  }
+  if (command.op === "getOrMintApnsJwt" && !isCachedApnsJwt(reply.value)) {
+    throw new Error("invalid_state_response");
+  }
+  return (reply.value === null ? undefined : reply.value) as T;
+}
 
 export class CloudflareRelayStateStore implements RelayAttestStateStore {
   constructor(private readonly objects: CfDurableObjectNamespace) {}
 
-  async #call<T extends RpcResult>(shard: string, command: StateCommand): Promise<T> {
-    // Create each stub in the current request's I/O context. Only the namespace is shared.
-    const stub = this.objects.get(this.objects.idFromName(shard));
-    const response = await stub.fetch(new Request(rpcUrl, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(command),
-    }));
-    if (response.status !== 200) {
-      await response.body?.cancel();
-      throw new Error("relay_state_unavailable");
-    }
-    const reply: unknown = JSON.parse(decoder.decode(await readBoundedBody(response, rpcLimit)));
-    if (!reply || typeof reply !== "object" || !("value" in reply)) throw new Error("invalid_state_response");
-    if ((command.op === "consumeChallenge" || command.op === "isGrantRevoked") && typeof reply.value !== "boolean") {
-      throw new Error("invalid_state_response");
-    }
-    return (reply.value === null ? undefined : reply.value) as T;
+  #call<T extends RpcResult>(shard: string, command: StateCommand): Promise<T> {
+    return callDurableObjectRpc<T>(this.objects, shard, command);
   }
 
   issueChallenge({ challenge, expiresAt, now }: IssuedChallenge): Promise<void> {
@@ -104,24 +154,170 @@ export class CloudflareRelayStateStore implements RelayAttestStateStore {
   }
 }
 
+interface IsolateJwtSlot {
+  readonly shard: string;
+  entry?: CachedApnsJwt;
+  epoch: number;
+}
+
+// Module-level L1 cache holding only resolved plain { token, issuedAt } values (never a Promise or stub).
+let isolateApnsJwtSlot: IsolateJwtSlot | undefined;
+
+function getIsolateJwtSlot(shard: string): IsolateJwtSlot {
+  if (isolateApnsJwtSlot?.shard === shard) return isolateApnsJwtSlot;
+  isolateApnsJwtSlot = { shard, epoch: 0 };
+  return isolateApnsJwtSlot;
+}
+
+export interface CloudflareApnsJwtProvider extends ApnsJwtProvider {
+  readonly shard: string;
+  refreshToken(nowMs?: number, invalidateToken?: string): Promise<string>;
+}
+
+export function createCloudflareApnsJwtProvider(options: {
+  objects: CfDurableObjectNamespace;
+  teamId: string;
+  keyId: string;
+  keyFingerprint: string;
+  slot?: IsolateJwtSlot;
+}): CloudflareApnsJwtProvider {
+  const { objects, teamId, keyId } = options;
+  const shard = apnsJwtShardName(teamId, keyId, options.keyFingerprint);
+  const slot = options.slot ?? { shard, epoch: 0 };
+
+  async function fetchFromDo(nowMs: number, invalidateToken?: string): Promise<string> {
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("invalid_jwt_time");
+    const epoch = slot.epoch;
+    const command: JwtCommand = invalidateToken === undefined
+      ? { op: "getOrMintApnsJwt", now: nowMs }
+      : { op: "getOrMintApnsJwt", now: nowMs, invalidateToken };
+    const minted = await callDurableObjectRpc<CachedApnsJwt>(objects, shard, command);
+    const frozen: CachedApnsJwt = Object.freeze({ token: minted.token, issuedAt: minted.issuedAt });
+    if (slot.epoch === epoch) slot.entry = frozen;
+    return frozen.token;
+  }
+
+  return {
+    shard,
+    async getToken(nowMs = Date.now()): Promise<string> {
+      if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("invalid_jwt_time");
+      if (isReusableSharedApnsJwt(slot.entry, nowMs)) return slot.entry.token;
+      return fetchFromDo(nowMs);
+    },
+    async refreshToken(nowMs = Date.now(), invalidateToken?: string): Promise<string> {
+      if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("invalid_jwt_time");
+      slot.epoch++;
+      if (invalidateToken === undefined || slot.entry?.token === invalidateToken) slot.entry = undefined;
+      return fetchFromDo(nowMs, invalidateToken);
+    },
+    async invalidate(team: string, kid: string, expectedToken?: string): Promise<void> {
+      if (team !== teamId || kid !== keyId) return;
+      slot.epoch++;
+      if (expectedToken === undefined || slot.entry?.token === expectedToken) slot.entry = undefined;
+      await callDurableObjectRpc<void>(
+        objects,
+        shard,
+        expectedToken === undefined ? { op: "invalidateApnsJwt" } : { op: "invalidateApnsJwt", expectedToken },
+      );
+    },
+  };
+}
+
 interface TemporaryEntry { expiresAt: number }
 interface ChallengeEntry extends TemporaryEntry { consumed: boolean }
 
-/** Each named object owns exactly one attestation, challenge, revocation or rate window. */
+/** Each named object owns one attestation, challenge, revocation, rate window, or shared APNs JWT singleton. */
 export class AttestKeyDurableObject {
-  constructor(private readonly ctx: CfDurableObjectState) {}
+  #jwtQueue: Promise<void> = Promise.resolve();
+  #cachedJwt?: CachedApnsJwt;
+  #cachedSigner?: ApnsJwtSigner;
+
+  constructor(private readonly ctx: CfDurableObjectState, private readonly env?: RelayEnvironment) {}
 
   async fetch(request: Request): Promise<Response> {
     if (request.method !== "POST" || request.url !== rpcUrl) return new Response(null, { status: 404 });
-    let command: StateCommand;
+    let command: DurableObjectCommand;
     try {
       command = JSON.parse(decoder.decode(await readBoundedBody(request, rpcLimit)));
     } catch {
       return new Response(null, { status: 400 });
     }
     if (!command || typeof command !== "object") return new Response(null, { status: 400 });
+    if (command.op === "getOrMintApnsJwt" || command.op === "invalidateApnsJwt") {
+      const value = await this.#serializeJwt(() => this.#executeJwtCommand(command));
+      return Response.json({ value: value ?? null });
+    }
     const value = await this.ctx.storage.transaction(tx => this.#execute(tx, command));
     return Response.json({ value: value ?? null });
+  }
+
+  #serializeJwt<T>(operation: () => Promise<T>): Promise<T> {
+    const task = this.#jwtQueue.then(operation, operation);
+    this.#jwtQueue = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  async #readStoredJwt(): Promise<CachedApnsJwt | undefined> {
+    if (this.#cachedJwt) return this.#cachedJwt;
+    const stored = await this.ctx.storage.get<unknown>(apnsJwtStorageKey);
+    if (isCachedApnsJwt(stored)) {
+      this.#cachedJwt = Object.freeze({ token: stored.token, issuedAt: stored.issuedAt });
+      return this.#cachedJwt;
+    }
+    return undefined;
+  }
+
+  async #clearStoredJwt(): Promise<void> {
+    this.#cachedJwt = undefined;
+    if (this.ctx.storage.delete) await this.ctx.storage.delete(apnsJwtStorageKey);
+    else await this.ctx.storage.put(apnsJwtStorageKey, null);
+  }
+
+  async #getSigner(): Promise<ApnsJwtSigner> {
+    if (this.#cachedSigner) return this.#cachedSigner;
+    const teamId = this.env?.APPLE_TEAM_ID;
+    const keyId = this.env?.APNS_KEY_ID;
+    const privateKeyPem = this.env?.APNS_PRIVATE_KEY_P8;
+    if (!teamId || !keyId || !privateKeyPem) throw new Error("missing_apns_signing_config");
+    const signer = await createApnsJwtSigner({ teamId, keyId, privateKeyPem });
+    this.#cachedSigner = signer;
+    return signer;
+  }
+
+  async #executeJwtCommand(command: JwtCommand): Promise<CachedApnsJwt | void> {
+    // WebCrypto signing runs outside storage.transaction; persistence uses direct storage.get/put/delete.
+    if (command.op === "invalidateApnsJwt") {
+      if (command.expectedToken !== undefined && typeof command.expectedToken !== "string") {
+        throw new TypeError("invalid_apns_jwt_command");
+      }
+      const current = await this.#readStoredJwt();
+      if (command.expectedToken === undefined || current?.token === command.expectedToken) {
+        await this.#clearStoredJwt();
+      }
+      return;
+    }
+    checkStateTime(command.now);
+    if (command.invalidateToken !== undefined && typeof command.invalidateToken !== "string") {
+      throw new TypeError("invalid_apns_jwt_command");
+    }
+    let current = await this.#readStoredJwt();
+    const invalidated = command.invalidateToken !== undefined && current?.token === command.invalidateToken;
+    if (invalidated) {
+      current = undefined;
+      this.#cachedJwt = undefined;
+    }
+    if (isReusableSharedApnsJwt(current, command.now)) return current;
+    try {
+      const signer = await this.#getSigner();
+      const token = await signer.sign(command.now);
+      const minted: CachedApnsJwt = Object.freeze({ token, issuedAt: command.now });
+      await this.ctx.storage.put(apnsJwtStorageKey, { token: minted.token, issuedAt: minted.issuedAt });
+      this.#cachedJwt = minted;
+      return minted;
+    } catch (error) {
+      if (invalidated) await this.#clearStoredJwt();
+      throw error;
+    }
   }
 
   async #execute(tx: CfDurableObjectTransaction, command: StateCommand): Promise<RpcResult> {
@@ -202,7 +398,7 @@ export class AttestKeyDurableObject {
 }
 
 export class CloudflareApnsTransport implements ApnsTransport {
-  constructor(private readonly fetcher: typeof fetch = fetch) {}
+  constructor(private readonly fetcher?: typeof fetch) {}
 
   async send(input: Parameters<ApnsTransport["send"]>[0]): Promise<PushRelaySendResponse> {
     if (!/^(?:[a-f0-9]{2}){32,128}$/.test(input.apnsToken)) return { ok: false, status: 400, reason: "BadDeviceToken" };
@@ -216,7 +412,7 @@ export class CloudflareApnsTransport implements ApnsTransport {
     headers.set("content-type", "application/json");
     headers.set("authorization", `bearer ${input.jwt}`);
     try {
-      const fetcher = this.fetcher;
+      const fetcher = this.fetcher ?? fetch;
       const response = await fetcher(`https://${host}/3/device/${input.apnsToken}`, {
         method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(10_000),
       });
@@ -229,28 +425,151 @@ export class CloudflareApnsTransport implements ApnsTransport {
   }
 }
 
+interface ParsedWorkerSettings {
+  readonly fingerprint: string;
+  readonly teamId: string;
+  readonly keyId: string;
+  readonly keyFingerprint: string;
+  readonly sealKeysRaw: string;
+  readonly activeSealKid?: string;
+  readonly attestMode: "strict" | "secret";
+  readonly registerSecret?: string;
+  readonly allowSandbox: boolean;
+}
+
+interface CachedWorkerConfig {
+  readonly fingerprint: string;
+  readonly teamId: string;
+  readonly keyId: string;
+  readonly keyFingerprint: string;
+  readonly sealKeys: SealKeyRing;
+  readonly attestMode: "strict" | "secret";
+  readonly registerSecret?: string;
+  readonly allowSandbox: boolean;
+  readonly circuitState: PushRelayCircuitState;
+}
+
+async function parseWorkerSettings(env: RelayEnvironment): Promise<ParsedWorkerSettings> {
+  const teamId = env.APPLE_TEAM_ID;
+  const keyId = env.APNS_KEY_ID;
+  const privateKeyPem = env.APNS_PRIVATE_KEY_P8;
+  const sealKeysRaw = env.RELAY_SEAL_KEYS;
+  if (!teamId || !keyId || !privateKeyPem || !sealKeysRaw) throw new TypeError("missing_relay_configuration");
+  if (![teamId, keyId].every(id => /^[A-Z0-9]{10}$/.test(id))) throw new TypeError("invalid_apns_identity");
+  const attestMode = env.ATTEST_MODE ?? "strict";
+  if (attestMode !== "strict" && attestMode !== "secret") throw new TypeError("invalid_attest_mode");
+  if (attestMode === "secret" && !env.RELAY_REGISTER_SECRET) throw new TypeError("missing_register_secret");
+  const sandbox = env.ALLOW_SANDBOX_ATTEST ?? "false";
+  if (!["0", "1", "false", "true"].includes(sandbox)) throw new TypeError("invalid_sandbox_setting");
+  const allowSandbox = sandbox === "1" || sandbox === "true";
+  const [keyFingerprint, sealKeysDigest, registerSecretDigest] = await Promise.all([
+    computeApnsKeyFingerprint(privateKeyPem),
+    sha256(utf8Encode(sealKeysRaw)).then(hexEncode),
+    attestMode === "secret"
+      ? sha256(utf8Encode(env.RELAY_REGISTER_SECRET!)).then(hexEncode)
+      : Promise.resolve(""),
+  ]);
+  const fingerprint = [
+    teamId, keyId, attestMode, allowSandbox ? "1" : "0",
+    env.RELAY_ACTIVE_SEAL_KID ?? "", sealKeysDigest, keyFingerprint, registerSecretDigest,
+  ].join("\0");
+  return {
+    fingerprint, teamId, keyId, keyFingerprint, sealKeysRaw,
+    activeSealKid: env.RELAY_ACTIVE_SEAL_KID, attestMode, registerSecret: env.RELAY_REGISTER_SECRET, allowSandbox,
+  };
+}
+
+// Single-slot isolate cache keyed by config fingerprint: retains imported SealKeyRing and circuitUntil across requests
+// without caching env.ATTEST_STATE, DurableObjectStub, or in-flight Promises.
+let cachedWorkerConfig: CachedWorkerConfig | undefined;
+
+async function resolveIsolateWorkerConfig(env: RelayEnvironment): Promise<CachedWorkerConfig> {
+  const parsed = await parseWorkerSettings(env);
+  if (cachedWorkerConfig?.fingerprint === parsed.fingerprint) return cachedWorkerConfig;
+  const sealKeys = await parseSealKeyRing(parsed.sealKeysRaw, parsed.activeSealKid);
+  if (cachedWorkerConfig?.fingerprint === parsed.fingerprint) return cachedWorkerConfig;
+  const config: CachedWorkerConfig = {
+    fingerprint: parsed.fingerprint,
+    teamId: parsed.teamId,
+    keyId: parsed.keyId,
+    keyFingerprint: parsed.keyFingerprint,
+    sealKeys,
+    attestMode: parsed.attestMode,
+    registerSecret: parsed.registerSecret,
+    allowSandbox: parsed.allowSandbox,
+    circuitState: { until: 0 },
+  };
+  cachedWorkerConfig = config;
+  return config;
+}
+
 type WorkerHandler = (request: Request) => Promise<Response>;
 
-export async function createCloudflareWorkerHandler(env: CloudflareWorkerEnv, transport: ApnsTransport = new CloudflareApnsTransport()):
-  Promise<WorkerHandler> {
+export interface CloudflareWorkerHandlerOptions {
+  now?: () => number;
+  trustedRoots?: readonly Uint8Array[];
+  rateLimits?: PushRelayHandlerDeps["rateLimits"];
+}
+
+export async function createCloudflareWorkerHandler(
+  env: CloudflareWorkerEnv,
+  transport: ApnsTransport = new CloudflareApnsTransport(),
+  options: CloudflareWorkerHandlerOptions = {},
+): Promise<WorkerHandler> {
   const { ATTEST_STATE, ...settings } = env;
   if (!ATTEST_STATE) throw new Error("missing_attest_state_binding");
-  const handler = await createConfiguredRelayHandler(settings, new CloudflareRelayStateStore(ATTEST_STATE), transport);
+  const parsed = await parseWorkerSettings(settings);
+  const sealKeys = await parseSealKeyRing(parsed.sealKeysRaw, parsed.activeSealKid);
+  const handler = createPushRelayHandler({
+    teamId: parsed.teamId,
+    keyId: parsed.keyId,
+    sealKeys,
+    stateStore: new CloudflareRelayStateStore(ATTEST_STATE),
+    apnsJwt: createCloudflareApnsJwtProvider({
+      objects: ATTEST_STATE,
+      teamId: parsed.teamId,
+      keyId: parsed.keyId,
+      keyFingerprint: parsed.keyFingerprint,
+    }),
+    apnsTransport: transport,
+    attestMode: parsed.attestMode,
+    registerSecret: parsed.registerSecret,
+    allowSandbox: parsed.allowSandbox,
+    now: options.now,
+    trustedRoots: options.trustedRoots,
+    rateLimits: options.rateLimits,
+  });
   return request => handler(request, { clientKey: request.headers.get("cf-connecting-ip") ?? undefined });
 }
 
-// Retain only initialized handlers. An in-flight promise or stub belongs to the request that created it.
-const handlers = new WeakMap<CloudflareWorkerEnv, WorkerHandler>();
+const defaultApnsTransport = new CloudflareApnsTransport();
+
 export default {
   async fetch(request: Request, env: CloudflareWorkerEnv, _ctx?: CfExecutionContext): Promise<Response> {
     try {
-      let handler = handlers.get(env);
-      if (!handler) {
-        const initialized = await createCloudflareWorkerHandler(env);
-        handler = handlers.get(env) ?? initialized;
-        handlers.set(env, handler);
-      }
-      return await handler(request);
+      const { ATTEST_STATE, ...settings } = env;
+      if (!ATTEST_STATE) throw new Error("missing_attest_state_binding");
+      const config = await resolveIsolateWorkerConfig(settings);
+      const shard = apnsJwtShardName(config.teamId, config.keyId, config.keyFingerprint);
+      const handler = createPushRelayHandler({
+        teamId: config.teamId,
+        keyId: config.keyId,
+        sealKeys: config.sealKeys,
+        stateStore: new CloudflareRelayStateStore(ATTEST_STATE),
+        apnsJwt: createCloudflareApnsJwtProvider({
+          objects: ATTEST_STATE,
+          teamId: config.teamId,
+          keyId: config.keyId,
+          keyFingerprint: config.keyFingerprint,
+          slot: getIsolateJwtSlot(shard),
+        }),
+        apnsTransport: defaultApnsTransport,
+        attestMode: config.attestMode,
+        registerSecret: config.registerSecret,
+        allowSandbox: config.allowSandbox,
+        circuitState: config.circuitState,
+      });
+      return await handler(request, { clientKey: request.headers.get("cf-connecting-ip") ?? undefined });
     } catch {
       return Response.json({ ok: false, code: "relay_unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
     }

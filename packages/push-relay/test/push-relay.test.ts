@@ -1,9 +1,10 @@
 import { createHash, X509Certificate } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   createPushRelayHandler, InMemoryRelayStateStore, parseSealKeyRing, type PushRelayAttestResponse,
 } from "../src/index.js";
 import { decodeCbor } from "../src/core/cbor.js";
+import { DerReader, singleDer } from "../src/core/der.js";
 import { APPLE_APP_ATTEST_ROOT_PEM } from "../src/core/x509.js";
 import {
   appleExtensions, assertion, attestation, createAuthority, createDevice, NOW, productionGuid, registration, sandboxGuid, TEAM,
@@ -311,6 +312,7 @@ describe("App Attest certificate path", () => {
     ["mismatched intermediate signature algorithms", {}, { mismatchedAlgorithm: true }, {}],
     ["corrupted leaf signature", {}, {}, { invalidSignature: true }],
     ["corrupted intermediate signature", {}, { invalidSignature: true }, {}],
+    ["corrupted custom root self-signature", { invalidSignature: true }, {}, {}],
     ["signed leaf subject with excessive DER nesting", {}, {}, { subjectNameDefect: "deepValue" }],
     ["signed leaf subject with a child longer than its RDN SET", {}, {}, { subjectNameDefect: "childExceedsSet" }],
     ["signed leaf subject with a nonminimal short string length", {}, {}, { subjectNameDefect: "nonminimalLength" }],
@@ -326,6 +328,38 @@ describe("App Attest certificate path", () => {
   it("confines trust to the configured roots even when x5c supplies its own root", async () => {
     const app = await setup({ defaultRoots: true });
     rejected(await app.attest(await app.fresh(), { includeRoot: true }), "invalid_attestation", 401);
+  });
+
+  it("caches the built-in Apple Root CA without per-request P-384 self-signature checks while rejecting forged chains", async () => {
+    const appleRootDer = Buffer.from(APPLE_APP_ATTEST_ROOT_PEM.split("\n").slice(1, -1).join(""), "base64");
+    const cert = new DerReader(singleDer(appleRootDer, 0x30));
+    const tbs = new DerReader(cert.read(0x30).value);
+    tbs.read(0xa0); // version
+    tbs.read(0x02); // serial
+    tbs.read(0x30); // algorithm
+    tbs.read(0x30); // issuer
+    tbs.read(0x30); // validity
+    const appleRootSubjectDer = Buffer.from(tbs.read(0x30).encoded);
+
+    const forgedAuthority = createAuthority({}, { issuerNameDer: appleRootSubjectDer });
+    const app = await setup({ defaultRoots: true, authority: forgedAuthority });
+    // Warm the lazy module-level built-in Apple Root CA cache.
+    rejected(await app.attest(await app.fresh()), "invalid_attestation", 401);
+
+    const importSpy = vi.spyOn(crypto.subtle, "importKey");
+    const verifySpy = vi.spyOn(crypto.subtle, "verify");
+    onTestFinished(() => {
+      importSpy.mockRestore();
+      verifySpy.mockRestore();
+    });
+    rejected(await app.attest(await app.fresh()), "invalid_attestation", 401);
+    const p384Imports = importSpy.mock.calls.filter(([, , alg]) =>
+      typeof alg === "object" && alg !== null && "namedCurve" in alg && alg.namedCurve === "P-384");
+    const sha384Verifies = verifySpy.mock.calls.filter(([alg]) =>
+      typeof alg === "object" && alg !== null && "hash" in alg && alg.hash === "SHA-384");
+    expect(p384Imports).toHaveLength(0);
+    // Exactly one SHA-384 verify for tip -> built-in Apple Root CA, never a redundant self-verify of root -> root.
+    expect(sha384Verifies).toHaveLength(1);
   });
 });
 

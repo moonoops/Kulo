@@ -480,8 +480,9 @@ describe.skipIf(!(process.platform === "darwin" && process.arch === "arm64") && 
       { ...proofHeaders, "x-kulo-hub-id": "different-hub" })).status).toBe(404);
     const profile = await pair(f, relay.origin);
     const expected = ["lan", "public", "relay", "tailscale"];
+    const expectedPriorities: Record<string, number> = { lan: 0, public: 1, relay: 3, tailscale: 4 };
     expect([...new Set(profile.candidates.map(c => c.route))]).toEqual(expected);
-    expect(profile.candidates.map(c => c.priority)).toEqual(profile.candidates.map(c => expected.indexOf(c.route)));
+    expect(profile.candidates.map(c => c.priority)).toEqual(profile.candidates.map(c => expectedPriorities[c.route]));
     expect(profile.candidates).toEqual(expect.arrayContaining([
       expect.objectContaining({ route: "public", origin: primaryOrigin }),
       expect.objectContaining({ route: "relay", origin: relay.origin, relayNodeId: relay.peer.deviceId }),

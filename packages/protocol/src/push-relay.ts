@@ -7,8 +7,7 @@ import {
 } from "./apns.js";
 
 export { apnsPayloadByteLength, fitsApnsPayloadBudget } from "./apns.js";
-// The design reserves this setting but does not assign a deployment hostname.
-export const KULO_OFFICIAL_PUSH_RELAY_ORIGIN = "https://push-relay.invalid" as const;
+export const KULO_OFFICIAL_PUSH_RELAY_ORIGIN = "https://push-relay.kulo.dev" as const;
 export const PUSH_E2EE_VERSION = 1 as const;
 export const MAX_RELAY_ENC_CT_DECODED_BYTES = 2700;
 export const MAX_RELAY_ENC_CT_B64URL_CHARS = 3600;

@@ -196,11 +196,29 @@ function canIssue(cert: Certificate, subordinateCAs: number): boolean {
     && (cert.pathLen === undefined || cert.pathLen >= subordinateCAs);
 }
 
+type ImportedVerifyKey = Awaited<ReturnType<typeof importPublicKey>>;
+
 function importPublicKey(cert: Certificate) {
   return crypto.subtle.importKey("spki", toArrayBufferBytes(cert.spki), { name: "ECDSA", namedCurve: cert.curve }, false, ["verify"]);
 }
 
-async function signedBy(cert: Certificate, issuer: Certificate): Promise<boolean> {
+interface BuiltInRootAnchor {
+  readonly cert: Certificate;
+  readonly publicKey: ImportedVerifyKey;
+}
+
+// Lazily cache only resolved root cert and CryptoKey (never a pending Promise).
+let cachedAppleRoot: BuiltInRootAnchor | undefined;
+
+async function getBuiltInAppleRoot(): Promise<BuiltInRootAnchor> {
+  if (cachedAppleRoot) return cachedAppleRoot;
+  const cert = parseCertificate(appleRootDer);
+  const publicKey = await importPublicKey(cert);
+  cachedAppleRoot = { cert, publicKey };
+  return cachedAppleRoot;
+}
+
+async function signedBy(cert: Certificate, issuer: Certificate, issuerKey?: ImportedVerifyKey): Promise<boolean> {
   if (!constantTimeEqual(cert.issuer, issuer.subject)) return false;
   let signature: Uint8Array<ArrayBuffer>;
   try {
@@ -209,7 +227,12 @@ async function signedBy(cert: Certificate, issuer: Certificate): Promise<boolean
     // Candidate issuers can share a name but use curves with different scalar sizes.
     return false;
   }
-  return crypto.subtle.verify({ name: "ECDSA", hash: cert.hash }, await importPublicKey(issuer), signature, toArrayBufferBytes(cert.tbs));
+  return crypto.subtle.verify(
+    { name: "ECDSA", hash: cert.hash },
+    issuerKey ?? await importPublicKey(issuer),
+    signature,
+    toArrayBufferBytes(cert.tbs),
+  );
 }
 
 export interface CertificateChainOptions {
@@ -219,10 +242,15 @@ export interface CertificateChainOptions {
 
 export async function verifyCertificateChain(chain: readonly Uint8Array[], { now, trustedRoots }: CertificateChainOptions) {
   if (!Number.isFinite(now) || chain.length < 2 || chain.length > 5) throw new Error("Invalid certificate chain");
-  const roots = trustedRoots ?? [appleRootDer];
-  if (!roots.length || roots.length > 32) throw new Error("Invalid trust anchors");
+  let anchors: readonly { cert: Certificate; publicKey?: ImportedVerifyKey; builtIn: boolean }[];
+  if (trustedRoots === undefined) {
+    const builtIn = await getBuiltInAppleRoot();
+    anchors = [{ cert: builtIn.cert, publicKey: builtIn.publicKey, builtIn: true }];
+  } else {
+    if (!trustedRoots.length || trustedRoots.length > 32) throw new Error("Invalid trust anchors");
+    anchors = trustedRoots.map(root => ({ cert: parseCertificate(root), builtIn: false }));
+  }
   const path = chain.map(parseCertificate);
-  const anchors = roots.map(parseCertificate);
   const current = (cert: Certificate) => cert.notBefore <= now && now <= cert.notAfter;
   if (!path.every(current)) throw new Error("Certificate outside its validity period");
   const leaf = path[0]!;
@@ -238,11 +266,12 @@ export async function verifyCertificateChain(chain: readonly Uint8Array[], { now
   }
   const tip = path[path.length - 1]!;
   const selfSignedTip = tip.selfIssued && await signedBy(tip, tip);
-  for (const root of anchors) {
+  for (const anchor of anchors) {
+    const root = anchor.cert;
     if (!root.selfIssued || !current(root) || !canIssue(root, subordinateCAs)) continue;
     if (selfSignedTip) {
       if (!constantTimeEqual(tip.der, root.der)) continue;
-    } else if (!await signedBy(tip, root) || !await signedBy(root, root)) {
+    } else if (!await signedBy(tip, root, anchor.publicKey) || (!anchor.builtIn && !await signedBy(root, root))) {
       continue;
     }
     // This also rejects invalid SEC1 coordinates before the credential is persisted.

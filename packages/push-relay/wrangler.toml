@@ -1,12 +1,11 @@
 name = "kulo-push-relay"
 main = "src/adapters/cloudflare-worker.ts"
-compatibility_date = "2025-09-01"
+compatibility_date = "2026-02-24"
 workers_dev = false
 preview_urls = false
 
-# Replace the example with a hostname in your own Cloudflare zone.
 [[routes]]
-pattern = "push-relay.example.com"
+pattern = "push-relay.kulo.dev"
 custom_domain = true
 
 [[durable_objects.bindings]]
@@ -18,9 +17,10 @@ tag = "v1"
 new_sqlite_classes = ["AttestKeyDurableObject"]
 
 [vars]
-# Keep the official relay in strict mode. Sandbox proofs require a separate opt-in.
+# Keep the official relay in strict mode.
 ATTEST_MODE = "strict"
-ALLOW_SANDBOX_ATTEST = "false"
+# Enabled for single-environment TestFlight/dev testing; switch back to "false" for broad public release.
+ALLOW_SANDBOX_ATTEST = "true"
 # Set APPLE_TEAM_ID, APNS_KEY_ID, APNS_PRIVATE_KEY_P8 and RELAY_SEAL_KEYS with Wrangler secrets.
 # RELAY_ACTIVE_SEAL_KID can select the issuing key during a staged rotation.
 # An isolated development Worker in secret mode also requires the RELAY_REGISTER_SECRET secret.

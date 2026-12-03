@@ -1,20 +1,18 @@
 import { useEffect, useId, useRef, useState, type ClipboardEvent } from "react";
-import { Alert, Button, Chip, Input, Label, ListBox, Modal, Select, Spinner, Switch, TextField } from "@heroui/react";
-import {
-  redactSensitiveText, type ApnsKeyScope, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView,
-  type ApnsRegisteredDeviceSummary, type ApnsTestPushResultItem,
-} from "@kulo/protocol";
+import { Alert, Button, Input, Label, ListBox, Modal, Select, Spinner, Switch, TextField } from "@heroui/react";
+import { redactSensitiveText, type ApnsKeyScope, type ApnsPushConfigUpdateRequest, type ApnsPushConfigView, type CloudP2pView } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { KuloApiError } from "../../kulo-api";
 import { useI18n, translate as t } from "../../kulo-i18n";
-import { PUSH_CONFIG_UPDATED_EVENT, clearApnsPushConfig, getApnsPushConfig, removeApnsPushDevice, saveApnsPushConfig, sendApnsTestPush } from "./apns-api";
+import { PUSH_CONFIG_UPDATED_EVENT, clearApnsPushConfig, getApnsPushConfig, saveApnsPushConfig } from "./apns-api";
+import { CLOUD_P2P_UPDATED_EVENT, getCloudP2pConfig, saveCloudP2pConfig } from "./cloud-p2p-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
 
-const sectionTitle = () => t("iPhone 与 Apple Watch 推送", "iPhone and Apple Watch push");
-const encryptedPush = () => t("加密推送", "Encrypted push");
+const sectionTitle = () => t("Kulo 官方服务 (kulo.dev)", "Kulo Official Service (kulo.dev)");
+const p2pDirectAccess = () => t("P2P 远程直连", "P2P direct access");
+const offlinePush = () => t("离线推送", "Offline push");
 const directSettings = (configured: boolean) => configured ? t("直连设置", "Direct settings") : t("开发者直连", "Developer direct");
 const clearDirect = () => t("清除直连配置", "Clear direct configuration");
-const devicesTitle = () => t("已注册设备", "Registered devices");
 const scopeLabels = () => ({
   sandbox: t("沙盒", "Sandbox"), production: t("生产", "Production"), both: t("沙盒和生产", "Sandbox and production"),
 });
@@ -36,8 +34,6 @@ function actionError(error: unknown, fallback: string) {
     case "cluster_handover_in_progress": return t("主机正在切换，请稍后重试。", "Host handover is in progress. Try again shortly.");
     case "apns_secure_transport_required":
     case "device_owner_control_required": return error.status === 403 ? secureAccess() : fallback;
-    case "apns_not_configured": return t("请先配置并启用推送。", "Configure and enable push first.");
-    case "push_test_rate_limited": return t("请在十秒后再发送测试推送。", "Wait ten seconds before sending another test push.");
     default: return fallback;
   }
 }
@@ -233,44 +229,24 @@ export function ApnsConfigEditor({ config, onClose, onSaved, onSavingChange, onA
   </>;
 }
 
-type Route = NonNullable<ApnsRegisteredDeviceSummary["route"]>;
-function deviceRoute(config: ApnsPushConfigView, device: ApnsRegisteredDeviceSummary): Route {
-  if (device.route) return device.route;
-  if (config.ready && (device.environment === "sandbox" ? config.sandboxReady : config.productionReady)) return "direct";
-  return config.pushRelayEnabled ? "pending" : "unavailable";
-}
-const routeLabels = () => ({
-  direct: t("直连", "Direct"), pushRelay: encryptedPush(), pending: t("等待注册", "Pending registration"), unavailable: t("不可用", "Unavailable"),
-});
-const routeColors = { direct: "success", pushRelay: "success", pending: "warning", unavailable: "default" } as const;
-const testable = (route: Route) => route === "direct" || route === "pushRelay";
-const deviceName = (device: ApnsRegisteredDeviceSummary) => device.deviceName.trim() || device.deviceId;
-type DeviceAction = "test" | "remove";
-
-function testMessage(item?: ApnsTestPushResultItem) {
-  if (!item) return t("设备未能接收测试推送。", "The device was unavailable for the test push.");
-  if (item.ok) return t("测试推送已接受。", "Test push accepted.");
-  const detail = item.reason ? redactSensitiveText(item.reason) : item.status;
-  return [t("测试推送失败", "Test push failed"), detail].filter(Boolean).join(" · ");
-}
-
 export function ApnsPushSection({ refreshRevision }: { refreshRevision?: number } = {}) {
   useI18n();
   const [config, setConfig] = useState<ApnsPushConfigView | null>();
+  const [p2pConfig, setP2pConfig] = useState<CloudP2pView | null>();
   const [readError, setReadError] = useState("");
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<ApnsPushConfigView>();
-  const [removing, setRemoving] = useState<ApnsRegisteredDeviceSummary>();
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [result, setResult] = useState<{ id: string; ok: boolean; message: string }>();
-  const [pending, setPending] = useState<{ kind: DeviceAction; deviceId: string } | { kind: "pushRelayEnabled" | "contentPreview" }>();
+  const [pending, setPending] = useState<{ kind: "cloudP2pEnabled" | "pushRelayEnabled" | "contentPreview" }>();
   const inFlight = useRef(false);
   const activeRead = useRef<AbortController | null>(null);
+  const p2pRead = useRef<AbortController | null>(null);
   const refreshAfterWrite = useRef(false);
+  const p2pRefreshAfterWrite = useRef(false);
   const directButton = useRef<HTMLButtonElement>(null);
-  const refreshButton = useRef<HTMLButtonElement>(null);
-  const returnFocus = useRef<HTMLElement | null>(null);
+  const p2pSwitchInput = useRef<HTMLInputElement>(null);
+  const pushSwitchInput = useRef<HTMLInputElement>(null);
   const busy = loading || !!pending;
 
   function loadConfig() {
@@ -281,7 +257,7 @@ export function ApnsPushSection({ refreshRevision }: { refreshRevision?: number 
     getApnsPushConfig(controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setConfig(next); setReadError("");
-      if (!next.canManageApnsCredentials) { setEditing(undefined); setRemoving(undefined); }
+      if (!next.canManageApnsCredentials) setEditing(undefined);
     }).catch((cause) => {
       if (!controller.signal.aborted && !accessError(cause)) setReadError(actionError(cause, t("无法读取推送配置。", "Could not load the push configuration.")));
     }).finally(() => {
@@ -289,51 +265,104 @@ export function ApnsPushSection({ refreshRevision }: { refreshRevision?: number 
       if (!controller.signal.aborted) setLoading(false);
     });
   }
+  function loadP2pConfig() {
+    if (inFlight.current) { p2pRefreshAfterWrite.current = true; return; }
+    p2pRead.current?.abort();
+    const controller = new AbortController();
+    p2pRead.current = controller;
+    getCloudP2pConfig(controller.signal).then((next) => {
+      if (!controller.signal.aborted) setP2pConfig(next);
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      if (cause instanceof KuloApiError && (cause.status === 404 || cause.status === 403)) setP2pConfig(null);
+      else setP2pConfig((current) => current ?? null);
+    }).finally(() => {
+      if (p2pRead.current === controller) p2pRead.current = null;
+    });
+  }
   useEffect(() => {
     const target = typeof window !== "undefined" ? window : undefined;
     target?.addEventListener(PUSH_CONFIG_UPDATED_EVENT, loadConfig);
+    target?.addEventListener(CLOUD_P2P_UPDATED_EVENT, loadP2pConfig);
     loadConfig();
+    loadP2pConfig();
     return () => {
       target?.removeEventListener(PUSH_CONFIG_UPDATED_EVENT, loadConfig);
+      target?.removeEventListener(CLOUD_P2P_UPDATED_EVENT, loadP2pConfig);
       activeRead.current?.abort();
+      p2pRead.current?.abort();
       refreshAfterWrite.current = false;
+      p2pRefreshAfterWrite.current = false;
     };
   }, [refreshRevision]);
   function setWriting(writing: boolean) {
     inFlight.current = writing;
-    if (writing && activeRead.current) {
-      refreshAfterWrite.current = true;
-      activeRead.current.abort();
-    } else if (!writing && refreshAfterWrite.current) {
-      refreshAfterWrite.current = false;
-      loadConfig();
+    if (writing) {
+      if (activeRead.current) { refreshAfterWrite.current = true; activeRead.current.abort(); }
+      if (p2pRead.current) { p2pRefreshAfterWrite.current = true; p2pRead.current.abort(); }
+    } else {
+      if (refreshAfterWrite.current) { refreshAfterWrite.current = false; loadConfig(); }
+      if (p2pRefreshAfterWrite.current) { p2pRefreshAfterWrite.current = false; loadP2pConfig(); }
     }
   }
   function refresh() {
     setLoading(true);
-    setError(""); setReadError(""); setNotice(""); setResult(undefined);
+    setError(""); setReadError(""); setNotice("");
     loadConfig();
+    loadP2pConfig();
   }
   function restoreFocusAfterClear() {
     // Both overlays unmount on clear. Recover lost focus without overriding the user's next Tab.
     if (directButton.current) requestAnimationFrame(() => requestAnimationFrame(() => {
-      const target = directButton.current ?? refreshButton.current;
+      const target = directButton.current;
       if (target && target.ownerDocument.activeElement === target.ownerDocument.body) target.focus();
+    }));
+  }
+  function restoreSwitchFocus(ref: { current: HTMLInputElement | null }, hadFocus: boolean) {
+    // Disabling a switch while saving drops keyboard focus to body; restore only if the user hasn't Tabbed elsewhere.
+    if (!hadFocus || typeof requestAnimationFrame !== "function") return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const target = ref.current;
+      if (target && !target.disabled && target.isConnected !== false && target.ownerDocument.activeElement === target.ownerDocument.body) {
+        target.focus();
+      }
     }));
   }
   function accessError(cause: unknown) {
     if (!(cause instanceof KuloApiError) || cause.status !== 403) return false;
-    if (cause.code === "device_owner_control_required") setConfig(null);
-    else if (cause.code === "apns_secure_transport_required") setConfig(current => current && { ...current, canManageApnsCredentials: false });
-    else return false;
-    setEditing(undefined); setRemoving(undefined); setError(""); setReadError(""); setNotice("");
+    if (cause.code === "device_owner_control_required") { setConfig(null); setP2pConfig(null); }
+    else if (cause.code === "apns_secure_transport_required") {
+      setConfig(current => current && { ...current, canManageApnsCredentials: false });
+      setP2pConfig(current => current && { ...current, canManageCloudP2p: false });
+    } else return false;
+    setEditing(undefined); setError(""); setReadError(""); setNotice("");
     return true;
+  }
+
+  async function saveCloudP2p(enabled: boolean) {
+    if (!config?.canManageApnsCredentials || !p2pConfig?.canManageCloudP2p || loading || inFlight.current) return;
+    const target = p2pSwitchInput.current;
+    const hadFocus = Boolean(target && target.ownerDocument.activeElement === target);
+    setWriting(true);
+    setPending({ kind: "cloudP2pEnabled" });
+    setError(""); setNotice("");
+    try {
+      setP2pConfig(await saveCloudP2pConfig({ enabled }));
+    } catch (cause) {
+      if (!accessError(cause)) setError(actionError(cause, t("保存 P2P 远程直连设置失败，请重试。", "Could not save P2P direct access settings. Try again.")));
+    } finally {
+      setWriting(false); setPending(undefined);
+      restoreSwitchFocus(p2pSwitchInput, hadFocus);
+    }
   }
 
   async function savePreference(update: { pushRelayEnabled: boolean } | { contentPreview: ApnsPushConfigView["contentPreview"] }) {
     if (!config?.canManageApnsCredentials || loading || inFlight.current) return;
+    const isPushToggle = "pushRelayEnabled" in update;
+    const target = isPushToggle ? pushSwitchInput.current : null;
+    const hadFocus = Boolean(target && target.ownerDocument.activeElement === target);
     setWriting(true);
-    setPending({ kind: "pushRelayEnabled" in update ? "pushRelayEnabled" : "contentPreview" });
+    setPending({ kind: isPushToggle ? "pushRelayEnabled" : "contentPreview" });
     setError(""); setNotice("");
     try {
       setConfig(await saveApnsPushConfig(update));
@@ -341,34 +370,7 @@ export function ApnsPushSection({ refreshRevision }: { refreshRevision?: number 
       if (!accessError(cause)) setError(actionError(cause, t("保存推送设置失败，请重试。", "Could not save push settings. Try again.")));
     } finally {
       setWriting(false); setPending(undefined);
-    }
-  }
-
-  async function runDeviceAction(kind: DeviceAction, device: ApnsRegisteredDeviceSummary) {
-    if (!config?.canManageApnsCredentials || loading || inFlight.current) return;
-    if (kind === "test" && !testable(deviceRoute(config, device))) return;
-    if (kind === "remove" && removing?.deviceId !== device.deviceId) return;
-    const id = device.deviceId;
-    setWriting(true);
-    setPending({ kind, deviceId: id });
-    setError(""); setNotice(""); setResult(undefined);
-    try {
-      if (kind === "remove") {
-        setConfig(await removeApnsPushDevice(id));
-        setRemoving(undefined);
-        const name = deviceName(device);
-        setNotice(t(`已移除「${name}」的推送注册。`, `Removed push registration for ${name}.`));
-      } else {
-        const { results } = await sendApnsTestPush({ deviceId: id });
-        const item = results.find(entry => entry.deviceId === id);
-        setResult({ id, ok: !!item?.ok, message: testMessage(item) });
-      }
-    } catch (cause) {
-      if (accessError(cause)) return;
-      if (kind === "remove") setError(actionError(cause, t("移除推送注册失败，请重试。", "Could not remove the push registration. Try again.")));
-      else setResult({ id, ok: false, message: actionError(cause, t("发送测试推送失败，请重试。", "Could not send the test push. Try again.")) });
-    } finally {
-      setWriting(false); setPending(undefined);
+      if (isPushToggle) restoreSwitchFocus(pushSwitchInput, hadFocus);
     }
   }
 
@@ -379,16 +381,21 @@ export function ApnsPushSection({ refreshRevision }: { refreshRevision?: number 
   </SettingsSection>;
 
   const manage = config.canManageApnsCredentials;
-  const labels = routeLabels();
   const saving = t("保存中", "Saving");
-  const removalName = removing ? deviceName(removing) : "";
   return <SettingsSection title={sectionTitle()} action={manage && <Button ref={directButton} size="sm" variant="secondary" isDisabled={busy}
     onPress={() => { setError(""); setNotice(""); setEditing(config); }}>{directSettings(config.configured)}</Button>}>
     {manage ? <SettingsList label={sectionTitle()}>
-      <Switch className="w-full" aria-label={encryptedPush()} isSelected={config.pushRelayEnabled ?? false}
+      {p2pConfig?.canManageCloudP2p && <Switch inputRef={p2pSwitchInput} className="w-full" aria-label={p2pDirectAccess()} isSelected={p2pConfig.enabled}
+        isDisabled={busy} onChange={value => void saveCloudP2p(value)}>
+        <Switch.Content className="kulo-settings-row kulo-settings-row--toggle">
+          <Label className="kulo-field-label">{p2pDirectAccess()}{pending?.kind === "cloudP2pEnabled" && <Spinner size="sm" aria-label={saving} />}</Label>
+          <Switch.Control><Switch.Thumb /></Switch.Control>
+        </Switch.Content>
+      </Switch>}
+      <Switch inputRef={pushSwitchInput} className="w-full" aria-label={offlinePush()} isSelected={config.pushRelayEnabled ?? false}
         isDisabled={busy} onChange={value => void savePreference({ pushRelayEnabled: value })}>
         <Switch.Content className="kulo-settings-row kulo-settings-row--toggle">
-          <Label className="kulo-field-label">{encryptedPush()}{pending?.kind === "pushRelayEnabled" && <Spinner size="sm" aria-label={saving} />}</Label>
+          <Label className="kulo-field-label">{offlinePush()}{pending?.kind === "pushRelayEnabled" && <Spinner size="sm" aria-label={saving} />}</Label>
           <Switch.Control><Switch.Thumb /></Switch.Control>
         </Switch.Content>
       </Switch>
@@ -400,47 +407,15 @@ export function ApnsPushSection({ refreshRevision }: { refreshRevision?: number 
           <ListBox.Item key={id} id={id} textValue={name}>{name}<ListBox.ItemIndicator /></ListBox.Item>)}</ListBox></Select.Popover>
       </Select>
     </SettingsList> : <p className="kulo-item-description">{secureAccess()}</p>}
-    {!config.vaultAvailable && <Alert role="alert" status="warning"><Alert.Content>{t("本地凭据库不可用，请在主机上解锁后刷新。", "The credential vault is unavailable. Unlock it on the host and refresh.")}</Alert.Content></Alert>}
+    {(!config.vaultAvailable || (p2pConfig && !p2pConfig.vaultAvailable)) && <Alert role="alert" status="warning"><Alert.Content>{t("本地凭据库不可用，请在主机上解锁后刷新。", "The credential vault is unavailable. Unlock it on the host and refresh.")}</Alert.Content><Button size="sm" variant="secondary" isDisabled={busy} isPending={loading} onPress={refresh}>{t("刷新", "Refresh")}</Button></Alert>}
     {config.lastConfigError && <Alert role="alert" status="warning"><Alert.Content>{t("APNs 配置错误", "APNs configuration error")} · {redactSensitiveText(config.lastConfigError)}</Alert.Content></Alert>}
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="kulo-group-title">{devicesTitle()}</h3>
-      <Button ref={refreshButton} size="sm" variant="ghost" isDisabled={busy} isPending={loading} onPress={refresh}>{t("刷新", "Refresh")}</Button>
-    </div>
-    {config.registeredDevices.length === 0 ? <p className="kulo-settings-empty">{t("尚无设备注册推送。", "No devices registered for push.")}</p>
-      : <ul className="kulo-list-surface" aria-label={devicesTitle()}>{config.registeredDevices.map(device => {
-        const route = deviceRoute(config, device);
-        const name = deviceName(device);
-        const feedback = result?.id === device.deviceId ? result : undefined;
-        return <li key={device.deviceId} className="kulo-settings-list-row flex-wrap justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="kulo-item-title break-all">{name}</span>
-            <Chip size="sm" variant="soft" color={routeColors[route]}><Chip.Label>{labels[route]}{device.environment === "sandbox" && t(" · 沙盒", " · Sandbox")}</Chip.Label></Chip>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button size="sm" variant="secondary" aria-label={t(`测试 ${name}`, `Test ${name}`)}
-              isDisabled={!manage || busy || !testable(route)} isPending={pending?.kind === "test" && pending.deviceId === device.deviceId}
-              onPress={() => void runDeviceAction("test", device)}>{t("测试", "Test")}</Button>
-            {manage && <Button size="sm" variant="ghost" aria-label={t(`移除 ${name}`, `Remove ${name}`)} isDisabled={busy}
-              onPress={event => { returnFocus.current = event.target as HTMLElement; setError(""); setRemoving(device); }}>{t("移除", "Remove")}</Button>}
-          </div>
-          {feedback && <p className="basis-full" role={feedback.ok ? "status" : "alert"}>{feedback.message}</p>}
-        </li>;
-      })}</ul>}
     {notice && <p role="status">{notice}</p>}
     {readError && <Alert role="alert" status="danger"><Alert.Content>{readError}</Alert.Content></Alert>}
-    {error && !(manage && removing) && <Alert role="alert" status="danger"><Alert.Content>{error}</Alert.Content></Alert>}
+    {error && <Alert role="alert" status="danger"><Alert.Content>{error}</Alert.Content></Alert>}
     {manage && editing && <ApnsConfigEditor config={editing} onClose={() => setEditing(undefined)} onSavingChange={setWriting} onAccessError={accessError} onSaved={(next, action) => {
-      setConfig(next); setEditing(undefined); setResult(undefined);
+      setConfig(next); setEditing(undefined);
       if (action === "clear") restoreFocusAfterClear();
       setNotice(action === "clear" ? t("直连配置已清除。", "Direct configuration cleared.") : t("直连配置已保存。", "Direct configuration saved."));
     }} />}
-    {manage && <ConfirmDialog open={!!removing} title={t(`移除「${removalName}」的推送注册？`, `Remove push registration for ${removalName}?`)}
-      confirmLabel={t("移除", "Remove")} isPending={pending?.kind === "remove"} description={error && <Alert role="alert" status="danger"><Alert.Content>{error}</Alert.Content></Alert>}
-      onConfirm={() => { if (removing) void runDeviceAction("remove", removing); }} onCancel={() => { setError(""); setRemoving(undefined); }}
-      onCloseComplete={() => {
-        const trigger = returnFocus.current;
-        returnFocus.current = null;
-        if (trigger) requestAnimationFrame(() => (trigger.isConnected ? trigger : refreshButton.current)?.focus());
-      }} />}
   </SettingsSection>;
 }

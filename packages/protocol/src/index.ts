@@ -11,6 +11,7 @@ export * from "./mobile-connect.js";
 export * from "./mobile-presence.js";
 export * from "./apns.js";
 export * from "./push-relay.js";
+export * from "./cloud-p2p.js";
 export * from "./push-channels.js";
 export * from "./apple-health.js";
 export * from "./apple-health-v2.js";

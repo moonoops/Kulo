@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
-  base64Decode, base64Encode, base64UrlDecode, base64UrlEncode, concatBytes, constantTimeEqual,
+  base64Decode, base64Encode, base64UrlDecode, base64UrlEncode, computeApnsKeyFingerprint, concatBytes, constantTimeEqual,
   createApnsJwtProvider, createPushRelayHandler, createSealKeyRing, decodeCbor, decodeCborPrefix,
   derEcdsaToP1363, deriveDeviceHash, deriveGrantRevocationKey,
   hexDecode, hexEncode, InMemoryRelayStateStore, parseApnsResponse, parseSealKeyRing, PUSH_RELAY_TOKEN_TTL_MS,
@@ -130,6 +130,20 @@ describe("authenticated relay grants", () => {
     expect(deriveGrantRevocationKey(payload.deviceHash, 1)).not.toBe(deriveGrantRevocationKey(payload.deviceHash, 2));
     expect(await deriveDeviceHash(appleKeyId)).not.toBe(await deriveDeviceHash(randomBytes(32).toString("base64")));
   });
+
+  it("pre-imports and caches AES-GCM CryptoKeys during parseSealKeyRing so sealing and unsealing never call importKey", async () => {
+    const freshKey = randomBytes(32).toString("base64url");
+    const setting = "v1:" + freshKey;
+    const importSpy = vi.spyOn(crypto.subtle, "importKey");
+    onTestFinished(() => { importSpy.mockRestore(); });
+    const ring1 = await parseSealKeyRing(setting);
+    const ring2 = await parseSealKeyRing(setting);
+    expect(importSpy).toHaveBeenCalledTimes(1);
+    const payload = await defaultGrant();
+    const token = await sealRelayToken(ring1, payload, start);
+    expect(await unsealRelayToken(ring2, token, start)).toEqual(payload);
+    expect(importSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("APNs provider token", () => {
@@ -180,6 +194,19 @@ describe("APNs provider token", () => {
     provider.invalidate(teamId, keyId, held);
     expect(await provider.getToken(refreshTime)).toBe(replacement);
     expect(sign).toHaveBeenCalledTimes(2);
+  });
+
+  it("computes an 8-byte SHA-256 key fingerprint independent of newline escaping without leaking key bytes", async () => {
+    const firstPem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const secondPem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const fp1 = await computeApnsKeyFingerprint(firstPem);
+    const fpEscaped = await computeApnsKeyFingerprint("  " + firstPem.replaceAll("\n", "\\n") + "  ");
+    const fp2 = await computeApnsKeyFingerprint(secondPem);
+    expect(fp1).toMatch(/^[0-9a-f]{16}$/);
+    expect(fpEscaped).toBe(fp1);
+    expect(fp2).not.toBe(fp1);
+    expect(firstPem.includes(fp1)).toBe(false);
+    await expect(computeApnsKeyFingerprint("not-a-key")).rejects.toThrow("invalid_apns_signing_key");
   });
 });
 
@@ -234,6 +261,31 @@ describe("APNs receipt handling and provider token refresh", () => {
     const first = f.send.mock.calls[0]![0];
     expect(first.jwt).toBe("jwt1");
     expect(f.send.mock.calls[1]![0]).toEqual({ ...first, jwt: "jwt2" });
+  });
+
+  it("awaits async provider invalidation before retrying ExpiredProviderToken or returning InvalidProviderToken", async () => {
+    let invalidated = false;
+    const f = await handlerFixture();
+    f.jwt.getToken.mockImplementation(async () => (invalidated ? "fresh.jwt" : "stale.jwt"));
+    f.jwt.invalidate.mockImplementation(async () => {
+      await Promise.resolve();
+      invalidated = true;
+    });
+    f.send.mockResolvedValueOnce(expired).mockResolvedValueOnce({ ok: true, status: 200 });
+    const retried = await f.push();
+    expect(retried.status).toBe(200);
+    expect(f.send.mock.calls[0]![0].jwt).toBe("stale.jwt");
+    expect(f.send.mock.calls[1]![0].jwt).toBe("fresh.jwt");
+
+    let circuitInvalidated = false;
+    f.jwt.invalidate.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      circuitInvalidated = true;
+    });
+    f.send.mockResolvedValueOnce({ ok: false, status: 403, reason: "InvalidProviderToken" });
+    const rejected = await f.push();
+    expect(rejected.status).toBe(403);
+    expect(circuitInvalidated).toBe(true);
   });
 
   it("returns the second expired-token receipt and allows the next push", async () => {
@@ -499,6 +551,43 @@ describe("blind push, expiry and control-plane errors", () => {
     expect(lookup).not.toHaveBeenCalled();
   });
 
+  it("short-circuits revoked relay tokens before consuming device or client rate-limit quotas", async () => {
+    const f = await handlerFixture({ rateLimits: { device: 1, client: 1 } });
+    expect((await f.post("/v1/revoke", { relayToken: f.relayToken })).status).toBe(200);
+    const rateSpy = vi.spyOn(f.stateStore, "checkRateLimit");
+    for (let i = 0; i < 3; i++) {
+      const reply = await f.push(f.background, "same-client-ip");
+      expect(reply.status).toBe(401);
+      expect(await reply.json()).toEqual({ ok: false, code: "relay_token_revoked" });
+    }
+    expect(rateSpy).not.toHaveBeenCalled();
+    const nextGen = await sealRelayToken(await originalRing, { ...f.payload, grantGeneration: 2 }, start);
+    const validReply = await f.push({ ...f.background, relayToken: nextGen }, "same-client-ip");
+    expect(validReply.status).toBe(200);
+    expect(rateSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("evaluates device and client rate limits concurrently while preserving device-first rejection semantics", async () => {
+    const f = await handlerFixture({ rateLimits: { device: 1, client: 1 } });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const orig = f.stateStore.checkRateLimit.bind(f.stateStore);
+    vi.spyOn(f.stateStore, "checkRateLimit").mockImplementation(async (bucket, limit, windowMs, now) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Promise.resolve();
+      try { return await orig(bucket, limit, windowMs, now); }
+      finally { inFlight--; }
+    });
+    expect((await f.push(f.background, "ip-a")).status).toBe(200);
+    expect(maxInFlight).toBe(2);
+    // Advance clock so device (created at start) has shorter retryAfterMs than a fresh client bucket.
+    f.setTime(start + 10_000);
+    const limited = await f.push(f.background, "ip-b");
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ ok: false, code: "rate_limited", retryAfterMs: 50_000 });
+  });
+
   it("sanitizes upstream errors, timestamps, request identifiers and retry headers", () => {
     const headers = new Headers({ "apns-id": notificationId, "retry-after": new Date(start + 6123).toUTCString() });
     const value = parseApnsResponse(410, headers, JSON.stringify({ reason: "Unregistered", timestamp: start }), start);
@@ -522,6 +611,8 @@ it("keeps the standalone source and the Web Standards core isolated", () => {
   for (const path of files) {
     const source = readFileSync(path, "utf8");
     expect(source, path).not.toMatch(/@kulo\//);
-    if (path.startsWith(join(root, "core") + "/")) expect(source, path).not.toMatch(/node:|\bBuffer\b|\bprocess\b/);
+    if (path.startsWith(join(root, "core") + "/") || path === join(root, "adapters", "cloudflare-worker.ts")) {
+      expect(source, path).not.toMatch(/node:|\bBuffer\b|\bprocess\b/);
+    }
   }
 });
