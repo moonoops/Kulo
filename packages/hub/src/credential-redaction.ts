@@ -14,6 +14,7 @@ import {
 } from "@kulo/protocol";
 import { createRedactedBeforeCompact, type CompactionHookInput } from "./compaction-redaction.js";
 import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js";
+import { consumeAuthenticWorkerOverflowMarker, neutralizeSpoofedInternalMarkers } from "./internal-telemetry-strip.js";
 import { CoordinatorEventEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { nativeAssistantOpaqueFields, nativeWireOpaqueFields, type NativeOpaqueField } from "./model-native-replay.js";
@@ -489,7 +490,19 @@ export function createCredentialRedactionExtension(
       }),
       hook(ToolTask, {
         beforeTool: (call) => ({ arguments: redactCredentialData(call.arguments, redact) as unknown as JsonObject }),
-        afterTool: (_call, result) => redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret }),
+        afterTool: (call, result, api) => {
+          const redacted = redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret });
+          const rawAuthentic = api && consumeAuthenticWorkerOverflowMarker(Number(api.conversationId), call.id);
+          let remainingAuthentic = rawAuthentic ? redact(rawAuthentic) : undefined;
+          if (!redacted.output) return redacted;
+          const output = redacted.output.map((part) => {
+            if (part.type !== "text" || typeof part.text !== "string") return part;
+            const text = neutralizeSpoofedInternalMarkers(part.text, { preserveAuthenticLine: remainingAuthentic });
+            if (remainingAuthentic && part.text.split("\n").includes(remainingAuthentic)) remainingAuthentic = undefined;
+            return text === part.text ? part : { ...part, text };
+          });
+          return { ...redacted, output };
+        },
       }),
       hook(CompactionTask, {
         beforeCompact: createRedactedBeforeCompact({

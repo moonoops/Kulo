@@ -53,6 +53,7 @@ import { createComputerUseTools, type ComputerUseToolsOptions } from "./tools-co
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionTool, type HostActionController } from "./tools-host-action.js";
 import { isRemoteKuloCorePath } from "./orchestrator-coding-guard.js";
+import { DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS } from "./bash-telemetry-wrap.js";
 import type { UiAssetPublicationInput } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
 import {
@@ -61,8 +62,7 @@ import {
   spillOversizedReport,
 } from "./report-overflow.js";
 
-export const DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS = 120;
-export const MAX_WORKER_SHELL_TIMEOUT_SECONDS = 1800;
+export { DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS, MAX_WORKER_SHELL_TIMEOUT_SECONDS } from "./bash-telemetry-wrap.js";
 
 function pageToolResult(page: WebPageResult) {
   return { output: [{ type: "text" as const, text: [
@@ -673,16 +673,6 @@ export function createWorkerExtension(options: {
           for (const label of outwardLabels) {
             await options.onOutwardAction(activeScope.ticket.id, activeScope.ticket.runEpoch, label);
           }
-        }
-        const rawTimeout = (call.arguments as { timeout?: unknown }).timeout;
-        if (rawTimeout === undefined) {
-          return { arguments: { ...call.arguments, timeout: DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS } };
-        }
-        if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0 || rawTimeout > MAX_WORKER_SHELL_TIMEOUT_SECONDS) {
-          const clamped = typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
-            ? Math.min(Math.max(1, rawTimeout), MAX_WORKER_SHELL_TIMEOUT_SECONDS)
-            : DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS;
-          return { arguments: { ...call.arguments, timeout: clamped } };
         }
       }
 

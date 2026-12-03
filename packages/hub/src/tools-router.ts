@@ -270,7 +270,7 @@ export function createOrchestratorToolsExtension(
       provider_override: opt(str({ description: "Provider ID override for built-in Workers." })),
       model_override: opt(str({ description: "Model ID override for built-in Workers." })),
       task_kind: opt(oneOf(AGENT_TASK_KINDS, { description: "Task kind for default Agent routing." })),
-      thinking_level: opt(oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"], { description: "Thinking effort override ('low'/'medium' preferred for interactive UI tasks when role is 'auto')." })),
+      thinking_level: opt(oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"], { description: "Thinking effort override ('low'/'medium' preferred for interactive UI tasks when role is 'auto'). Pass 'high' when helpful for deep refactors or complex multi-constraint coding tasks." })),
       env_id: opt(str({ description: "Explicit target device ID; omit to infer from project_id/target_scope." })),
       execution_domain: opt(oneOf(["computer", "android"], { description: "'android' for phone-only Worker; 'computer' for filesystem/project work." })),
       source_request_id: opt(str({ description: "requestId from [KULO_MESSAGE_SOURCE] when disambiguating multi-device turns." })),

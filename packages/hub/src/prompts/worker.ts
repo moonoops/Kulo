@@ -14,7 +14,7 @@ import { formatInheritedBrowserSessionNote } from "../computer-session-transfer.
 import { KuloProjectsDoc } from "../projects.js";
 import { KuloStateDoc, getActiveStagedCwd, resolveTicketExecutionScope } from "../state.js";
 import { budgetExternalContextSections, escapeXmlContent, fitSectionBudget } from "./external-agent.js";
-import { formatMediaRoutingSummary } from "./orchestrator.js";
+import { formatMediaRoutingSummary, resolvePromptVersion, type KuloPromptVersion } from "./orchestrator.js";
 import { buildComputerWorkerCraftSection } from "./worker-craft.js";
 
 export interface ComposeWorkerOptions {
@@ -27,6 +27,7 @@ export interface ComposeWorkerOptions {
   localEnvId?: string;
   executionTrustMode?: ExecutionTrustMode;
   enabledTools?: ReadonlySet<string>;
+  promptVersion?: KuloPromptVersion;
 }
 
 const DEFAULT_SHELL_TIMEOUT = 120;
@@ -250,7 +251,11 @@ export function composeWorkerInstructions(
   }
 
   lines.push("");
-  lines.push(buildComputerWorkerCraftSection({ isReadOnly, hasScratchDir: Boolean(ticket.scratchDir) }));
+  lines.push(buildComputerWorkerCraftSection({
+    isReadOnly,
+    hasScratchDir: Boolean(ticket.scratchDir),
+    promptVersion: opts.promptVersion ?? resolvePromptVersion(),
+  }));
   lines.push("");
   lines.push("## Execution & Verification Rules");
   lines.push(
@@ -371,6 +376,7 @@ export function composeSubagentInstructions(params: {
   shellTimeoutSeconds?: number;
   executionTrustMode?: ExecutionTrustMode;
   enabledTools?: ReadonlySet<string>;
+  promptVersion?: KuloPromptVersion;
 }): string {
   const {
     parentTicket,
@@ -468,6 +474,7 @@ export function composeSubagentInstructions(params: {
     buildComputerWorkerCraftSection({
       isReadOnly: effectiveReadOnly,
       hasScratchDir: Boolean(parentTicket.scratchDir),
+      promptVersion: params.promptVersion ?? resolvePromptVersion(),
     }),
   );
   lines.push("");
@@ -499,8 +506,10 @@ export function createWorkerSections(options: {
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
   getLocalEnvId?: () => string;
   getExecutionTrustMode?: () => ExecutionTrustMode;
+  getPromptVersion?: () => KuloPromptVersion;
   shellTimeoutSeconds?: number;
 }) {
+  const defaultPromptVersion = resolvePromptVersion();
   const mandateSection = section("kulo_worker_mandate", async (input, context) => {
     // Preserve in-flight pre-upgrade tickets/subagents whose mandate was stored in `agent.instructions`.
     if (input.agent.instructions?.trim()) return undefined;
@@ -521,6 +530,7 @@ export function createWorkerSections(options: {
         ? frozenMode.mode
         : (options.getExecutionTrustMode?.() ?? "sandboxed");
     const enabledTools = collectEnabledAgentTools(input.agent);
+    const promptVersion = options.getPromptVersion?.() ?? defaultPromptVersion;
     if (scope.subagent) {
       const { roleId, preset } = resolveRolePresetFromPool(roles, scope.subagent.role);
       return composeSubagentInstructions({
@@ -535,6 +545,7 @@ export function createWorkerSections(options: {
         memoryMode,
         language,
         executionTrustMode,
+        promptVersion,
         ...(localEnvId ? { localEnvId } : {}),
         ...(options.shellTimeoutSeconds !== undefined ? { shellTimeoutSeconds: options.shellTimeoutSeconds } : {}),
         ...(enabledTools ? { enabledTools } : {}),
@@ -549,6 +560,7 @@ export function createWorkerSections(options: {
       shellTimeoutSeconds: options.shellTimeoutSeconds,
       language,
       executionTrustMode,
+      promptVersion,
       ...(localEnvId ? { localEnvId } : {}),
       ...(enabledTools ? { enabledTools } : {}),
     });

@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Message, Models } from "@earendil-works/pi-ai";
+import type { Models } from "@earendil-works/pi-ai";
 import {
   AgentDoc, AssistantEntry, GenerationTask, LiveDoc, ToolResultEntry, ToolTask,
   defineDoc, defineExtension, hook,
@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { KuloStateDoc, isOrchestratorConversation, resolveTicketExecutionScope } from "./state.js";
+import type { CapabilityDowngradeReason } from "./model-capability-profile.js";
 import {
   RunHealthEscalationEntry,
   applyWorkerHealthActionInTx,
@@ -20,12 +21,13 @@ import {
   type WorkerHealthCommitAction,
 } from "./run-health-escalation.js";
 import { evaluateRunHealthWithJudge, RUN_HEALTH_JUDGE_TIMEOUT_MS, type RunHealthJudgeInput } from "./run-health-judge.js";
+import { appendGuidanceToLastMessage, extractOutcomesForAssistantRound } from "./run-health-outcomes.js";
 import {
   buildBeforeToolBlockMessage, buildDeterministicWarningGuidance, buildJudgeGuidance,
   buildJudgeTrajectorySummary, buildJudgeTrajectoryTurn, buildSoftHandoffGuidance, buildWrapUpGuidance,
   createEmptyDoomLoopState, evaluateDoomLoopRound, isTerminatingToolRound,
   JUDGE_GOAL_MAX_CHARS, JUDGE_RECENT_TURNS_WINDOW, resolveRoleTurnBudget,
-  type DoomLoopTrackerState, type JudgeTrajectoryTurn, type ObservedToolCallOutcome,
+  type DoomLoopTrackerState, type JudgeTrajectoryTurn,
   type RunHealthJudgeVerdict, type RunHealthRole, type RunHealthWrapUpSource,
 } from "./run-health-policy.js";
 
@@ -74,6 +76,7 @@ export interface RunHealthExtensionOptions {
   getSettings?: () => RunHealthEscalationSettings;
   /** Optional callback invoked when escalation updates ticket durable state. */
   onTicketChanged?: () => void;
+  onRuntimeDowngrade?: (conversationId: ConversationId, runFirstEntryId: number, reason: CapabilityDowngradeReason) => void;
   redact: (text: string) => string;
   judgeTimeoutMs?: number;
   /** Optional custom judge evaluator (primarily for deterministic testing). */
@@ -131,90 +134,6 @@ function extractUserGoalTextFromEntry(entry: EntryRecord): string | undefined {
   if (!first || first.role !== "user") return undefined;
   const text = extractTextFromContent(first.content).replace(/\s+/g, " ").trim();
   return text ? text.slice(0, JUDGE_GOAL_MAX_CHARS) : undefined;
-}
-
-function extractOutcomesForAssistantRound(
-  assistantEntry: EntryRecord,
-  resultEntries: readonly EntryRecord[],
-): ObservedToolCallOutcome[] {
-  const assistantMsg = assistantEntry.model?.[0];
-  if (!assistantMsg || assistantMsg.role !== "assistant" || !Array.isArray(assistantMsg.content)) return [];
-  const calls = assistantMsg.content.filter(
-    (part): part is Extract<typeof part, { type: "toolCall" }> => part.type === "toolCall",
-  );
-  if (calls.length === 0) return [];
-
-  const resultByCallId = new Map<string, EntryRecord>();
-  for (const entry of resultEntries) {
-    const msg = entry.model?.[0];
-    if (msg && msg.role === "toolResult" && typeof msg.toolCallId === "string") {
-      resultByCallId.set(msg.toolCallId, entry);
-    }
-  }
-
-  return calls.map((call) => {
-    const resEntry = resultByCallId.get(call.id);
-    const resMsg = resEntry?.model?.[0];
-    const isToolResult = resMsg?.role === "toolResult";
-    const textParts =
-      isToolResult && Array.isArray(resMsg.content)
-        ? resMsg.content
-            .filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
-            .map((part) => part.text)
-        : [];
-    const outputText = textParts[0];
-    const extraOutputTexts = textParts.length > 1 ? textParts.slice(1) : undefined;
-    const isError = isToolResult ? Boolean(resMsg.isError) : false;
-    const diagnostics =
-      resEntry?.data && typeof resEntry.data === "object" && !Array.isArray(resEntry.data)
-        ? (resEntry.data as { diagnostics?: Array<{ code?: string; message?: string; severity?: string }> }).diagnostics
-        : undefined;
-    const errorDiag = diagnostics?.find((d) => d.severity === "error") ?? diagnostics?.[0];
-    const errorCode = isError ? errorDiag?.code : undefined;
-    const errorText = isError
-      ? [errorDiag?.message, outputText].filter((s): s is string => Boolean(s && s.trim())).join(" ")
-      : undefined;
-    const rawDuration =
-      resEntry && typeof (resEntry as { durationMs?: unknown }).durationMs === "number"
-        ? (resEntry as { durationMs?: number }).durationMs
-        : undefined;
-
-    return {
-      name: call.name,
-      arguments: call.arguments,
-      isError,
-      ...(errorCode ? { errorCode } : {}),
-      ...(errorText ? { errorText } : {}),
-      ...(outputText !== undefined ? { outputText } : {}),
-      ...(extraOutputTexts ? { extraOutputTexts } : {}),
-      ...(rawDuration !== undefined ? { durationMs: rawDuration } : {}),
-    };
-  });
-}
-
-function appendGuidanceToLastMessage(messages: readonly Message[], guidanceText: string): readonly Message[] {
-  let targetIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const role = messages[i]?.role;
-    if (role === "user" || role === "toolResult") { targetIdx = i; break; }
-  }
-  if (targetIdx < 0) return messages;
-
-  const target = messages[targetIdx]!;
-  let updated: Message;
-  if (target.role === "user") {
-    updated = typeof target.content === "string"
-      ? { ...target, content: target.content ? `${target.content}\n\n${guidanceText}` : guidanceText }
-      : { ...target, content: [...target.content, { type: "text", text: `\n\n${guidanceText}` }] };
-  } else if (target.role === "toolResult") {
-    updated = { ...target, content: [...target.content, { type: "text", text: `\n\n${guidanceText}` }] };
-  } else {
-    return messages;
-  }
-
-  const next = [...messages];
-  next[targetIdx] = updated;
-  return next;
 }
 
 function normalizeDocForRun(
@@ -382,6 +301,11 @@ export function createRunHealthController(options: RunHealthExtensionOptions): R
   const caches = new Map<number, RunHealthMemoryCache>();
   const pendingJudges = new Set<Promise<void>>();
   const judgeFn = options.evaluateJudge ?? evaluateRunHealthWithJudge;
+  const notifyDowngrade = (id: ConversationId, runFirstEntryId: number, reason: CapabilityDowngradeReason) => {
+    try {
+      options.onRuntimeDowngrade?.(id, runFirstEntryId, reason);
+    } catch { /* A downgrade observer must not interrupt run-health handling. */ }
+  };
 
   const commitDocUpdate = async (
     conversationId: ConversationId,
@@ -511,6 +435,7 @@ export function createRunHealthController(options: RunHealthExtensionOptions): R
           let workerStuckUpdate: { kind: "doom_loop" | "judge_stuck"; reason: string } | undefined;
           let layer1EscalationTrigger: ModelEscalationTrigger | undefined;
           if (evalAction === "brake" && evalBrakeReason) {
+            notifyDowngrade(api.conversationId, runFirstEntryId, "doom_loop_brake");
             const safeBrakeReason = sanitizeEscalationText(evalBrakeReason, options.redact) || evalBrakeReason;
             if (!nextDoc.forceWrapUp || nextDoc.forceWrapUp.source === "turn_limit") {
               nextDoc.forceWrapUp = { source: "doom_loop", reason: safeBrakeReason, setAtTurn: turns };
@@ -575,6 +500,7 @@ export function createRunHealthController(options: RunHealthExtensionOptions): R
                 : undefined,
             ).catch(() => ({ applied: false, escalated: false }));
             if (committed.escalated) {
+              notifyDowngrade(api.conversationId, runFirstEntryId, "model_escalation");
               escalatedThisTurn = true;
               // Immediately reset Layer-1 doom-loop streak so the escalated strong model starts fresh.
               cache.doomLoop = {
@@ -680,7 +606,11 @@ export function createRunHealthController(options: RunHealthExtensionOptions): R
                 BACKGROUND_CONTEXT,
                 judgeWorkerAction,
               );
+              if (verdict?.verdict === "stuck" && committed.applied) {
+                notifyDowngrade(convId, runFirstEntryId, "judge_stuck");
+              }
               if (committed.escalated) {
+                notifyDowngrade(convId, runFirstEntryId, "model_escalation");
                 const currentCache = caches.get(convNum);
                 if (currentCache && currentCache.runFirstEntryId === runFirstEntryId) {
                   currentCache.doomLoop = {

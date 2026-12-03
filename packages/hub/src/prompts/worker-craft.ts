@@ -1,3 +1,5 @@
+import type { KuloPromptVersion } from "./orchestrator.js";
+
 /**
  * Shared execution craft guidance for built-in computer-domain Workers and Subagents.
  * Intentionally excludes Android workers, avoids `kulo_report` / `kulo_subagent` tokens
@@ -7,7 +9,26 @@
 export function buildComputerWorkerCraftSection(options: {
   isReadOnly: boolean;
   hasScratchDir: boolean;
+  promptVersion?: KuloPromptVersion;
 }): string {
+  if (options.promptVersion === "v3-lean") {
+    const lines = [
+      "## Execution Craft",
+      "- Base conclusions on primary evidence: trace actual call chains and configs or read authoritative sources in full. Do not guess from filenames, snippets, or memory. Preserve exact entity names, owners/approvers, dates, figures, and filenames or IDs, including rejected or superseded ones.",
+      "- Respect authorized scope. Do not work around denied access. State the limitation and what you need in your handoff.",
+    ];
+    if (options.hasScratchDir) {
+      lines.push("- Keep a concise checklist or evidence note in your scratch directory for long tasks.");
+    }
+    if (!options.isReadOnly) {
+      lines.push(
+        "- Fix the root cause with minimal, scoped edits. Run targeted checks first, then build and test broadly for shared changes. Resolve failures without weakening assertions, removing tests, or mocking the behavior under test.",
+        "- Review only your own paths (`git status -- <paths>`, `git diff -- <paths>`). Leave unrelated changes untouched. Scope any checkout or reset to your authorized paths. Do not `git push`, publish packages, or run `gh pr` unless explicitly requested in the ticket.",
+      );
+    }
+    return lines.join("\n");
+  }
+
   const lines = [
     "## Execution Craft",
     "- Issue independent read-only calls together in one message instead of probing one file or command at a time.",

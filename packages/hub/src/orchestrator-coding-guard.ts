@@ -9,11 +9,6 @@ import { createProactiveWakeBeforeToolHook } from "./assistant-proactive-guard.j
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-assistant.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketHoldingWriteLock, ticketsShareWriteScope } from "./state.js";
 
-const ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS = 60;
-const ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS = 300;
-const TRUSTED_ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS = 120;
-const TRUSTED_ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS = 600;
-
 const HOME_SENSITIVE_DIR_NAMES = [
   ".ssh",
   ".gnupg",
@@ -315,22 +310,7 @@ export function createOrchestratorCodingGuardExtension(deps: OrchestratorCodingG
             `目标工作区 ${lockedByCommand.workspaceDir} 正在由活跃工单 ${lockedByCommand.id}（${lockedByCommand.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${lockedByCommand.id}') 或等待其释放写锁。`,
           );
         }
-        const defaultTimeout = trusted
-          ? TRUSTED_ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS
-          : ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS;
-        const maxTimeout = trusted
-          ? TRUSTED_ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS
-          : ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS;
-        const rawTimeout = (args as { timeout?: unknown })?.timeout;
-        const clampedTimeout =
-          typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
-            ? Math.min(rawTimeout, maxTimeout)
-            : defaultTimeout;
-        const nextArgs =
-          rawTimeout !== clampedTimeout
-            ? { ...(args as Record<string, unknown>), timeout: clampedTimeout }
-            : args;
-        return tool.execute(nextArgs as never, api, context);
+        return tool.execute(args, api, context);
       },
     }),
   });

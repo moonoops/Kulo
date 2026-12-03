@@ -3,11 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { ROOT_CONVERSATION_ID, type ToolHookCall } from "@earendil-works/pi-durable";
-import { describe, expect, it } from "vitest";
+import { ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolHookCall, type ToolRegistration } from "@earendil-works/pi-durable";
+import { createBashTool } from "@earendil-works/pi-durable/tools";
+import { describe, expect, it, vi } from "vitest";
 import { openTestHub } from "./helpers/secure-hub.js";
+import { createWorkerBashWrapExtension } from "../packages/hub/src/bash-telemetry-wrap.js";
 import { KuloStateDoc, WorkerWatchdogEntry } from "../packages/hub/src/state.js";
-import { createWorkerExtension, DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS } from "../packages/hub/src/tools-worker.js";
+import { createWorkerExtension, DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS, MAX_WORKER_SHELL_TIMEOUT_SECONDS } from "../packages/hub/src/tools-worker.js";
 
 function workerGuard() {
   const state = { tickets: { "T-1": { id: "T-1", status: "running" } }, conversationToTicket: { "8": "T-1" } };
@@ -21,12 +23,21 @@ function workerGuard() {
 }
 
 describe("Worker execution guards", () => {
-  it("bounds shell commands without a timeout while preserving explicit short and long limits", async () => {
+  it("passes raw timeouts through the guard and bounds them in the shell wrapper", async () => {
     const f = workerGuard();
-    expect(await f.invoke({ command: "ping -c 1 127.0.0.1" })).toEqual({ arguments: {
-      command: "ping -c 1 127.0.0.1", timeout: DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS,
-    } });
-    for (const timeout of [0.1, 900]) expect(await f.invoke({ command: "build", timeout })).toBeUndefined();
+    const wrap = createWorkerBashWrapExtension().wraps?.[0];
+    if (!wrap || !("tool" in wrap)) throw new Error("Missing worker bash wrapper");
+    const execute = vi.fn<ToolRegistration["execute"]>(async () => ({}));
+    const shell = wrap.wrap({ ...createBashTool(), execute });
+    const api = { diagnostic: vi.fn() } as unknown as ToolExecutionApi;
+    for (const [timeout, effective] of [
+      [undefined, DEFAULT_WORKER_SHELL_TIMEOUT_SECONDS], [0.1, 1], [900, 900], [9_000, MAX_WORKER_SHELL_TIMEOUT_SECONDS],
+    ]) {
+      const args = { command: "build", ...(timeout === undefined ? {} : { timeout }) };
+      expect(await f.invoke(args)).toBeUndefined();
+      await shell.execute(args, api, BACKGROUND_CONTEXT);
+      expect(execute).toHaveBeenLastCalledWith({ ...args, timeout: effective }, api, BACKGROUND_CONTEXT);
+    }
     expect(await f.invoke({ command: "query" }, ROOT_CONVERSATION_ID)).toBeUndefined();
   });
 

@@ -28,6 +28,7 @@ import {
 import { chatReceiptData, chatRoutingData } from "./chat-submissions.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
+import { stripInternalTelemetryBlocks } from "./internal-telemetry-strip.js";
 import { isContextSyncEntry } from "./recent-work-sync.js";
 import { resolveResponseContext } from "./response-context.js";
 import { RunHealthEscalationEntry } from "./run-health-escalation.js";
@@ -156,7 +157,7 @@ export function summarizeEntryForInspect(entry: EntryRecord): WorkerInspectEntry
     const errTag = raw?.isError ? " (ERROR)" : "";
     const snippet = Array.isArray(raw?.content)
       ? raw.content
-          .map((c) => (c?.type === "text" && typeof c.text === "string" ? c.text : ""))
+          .map((c) => (c?.type === "text" && typeof c.text === "string" ? stripInternalTelemetryBlocks(c.text) : ""))
           .join(" ")
           .replace(/\s+/g, " ")
           .trim()
@@ -401,11 +402,17 @@ export function extractDisplayMessages(
       if (msg?.role === "toolResult" && typeof msg.toolCallId === "string") {
         const call = pendingToolCalls.get(msg.toolCallId);
         if (call && call.name === msg.toolName) {
+          const content = Array.isArray(msg.content) ? msg.content.flatMap((part) => {
+            if (part?.type !== "text" || typeof part.text !== "string") return [part];
+            const text = stripInternalTelemetryBlocks(part.text);
+            if (text === part.text) return [part];
+            return text.trim() ? [{ ...part, text }] : [];
+          }) : undefined;
           if (call.actionMeta) {
             call.actionMeta = finalizeToolActionMeta(call.actionMeta, {
               name: call.name,
               isError: Boolean(msg.isError),
-              content: msg.content,
+              content,
               details: msg.details,
               redactText: redactToolText,
             });
@@ -418,9 +425,7 @@ export function extractDisplayMessages(
                 ...(createdAt ? { createdAt } : {}),
               };
             } else {
-              const output = Array.isArray(msg.content)
-                ? msg.content.filter((part) => part.type === "text" && typeof part.text === "string")
-                : [];
+              const output = content?.filter((part) => part?.type === "text" && typeof part.text === "string") ?? [];
               const limit = Math.min(4096, toolOutputRemaining);
               let text = "";
               let truncated = false;

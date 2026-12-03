@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message, Models, ModelThinkingLevel, Usage } from "@earendil-works/pi-ai";
 import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import {
+  ToolResultEntry,
   UsageDoc,
   defineTask,
   type CompactionHooks,
@@ -14,6 +15,7 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 import { DEFAULT_COMPACTION_CONFIG, clampCompactionConfigForWindow } from "./config.js";
+import { isInternalTelemetryDiagCode, stripInternalTelemetryBlocks } from "./internal-telemetry-strip.js";
 import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 
 /** Matches pi-durable's built-in CompactionTask summarization prompts and truncation limit. */
@@ -72,7 +74,8 @@ function truncateToolText(text: string, maxChars: number): string {
 
 /**
  * Serializes messages into the exact plain-text transcript format used by `pi-durable`'s
- * built-in compaction summarizer. System, thinking, signatures, images, and metadata are excluded.
+ * built-in compaction summarizer. System, thinking, signatures, images, metadata, and internal
+ * telemetry are excluded.
  */
 export function serializeCompactionMessages(messages: readonly Message[]): string {
   const parts: string[] = [];
@@ -94,7 +97,7 @@ export function serializeCompactionMessages(messages: readonly Message[]): strin
       if (text.length > 0) parts.push(`[Assistant]: ${text.join("\n")}`);
       if (calls.length > 0) parts.push(`[Assistant tool calls]: ${calls.join("; ")}`);
     } else if (message.role === "toolResult") {
-      const text = contentText(message.content);
+      const text = stripInternalTelemetryBlocks(contentText(message.content)).trim();
       if (text.length > 0) parts.push(`[Tool result]: ${truncateToolText(text, TOOL_RESULT_MAX_CHARS)}`);
     }
   }
@@ -148,12 +151,6 @@ export interface RedactedBeforeCompactOptions {
 }
 
 /**
- * Builds the `CompactionTask.beforeCompact` hook handler:
- * - Proceeds synchronously (`undefined`) when compaction-visible content is already clean.
- * - Silently delegates to `summarizeRedacted` when in-memory cache still holds unredacted content.
- * - Fails closed synchronously (`{ decline: true }`) when no summarizer is wired.
- */
-/**
  * Strips raw image payloads before compaction redaction because compaction summarizers
  * never send image bytes to the model. Prevents corrupt/non-raster image blocks from
  * triggering false redaction diffs or synthetic text placeholders.
@@ -182,6 +179,27 @@ export function stripImageDataForCompaction<T>(messages: T): T {
   return (changed ? next : messages) as T;
 }
 
+export function stripTelemetryFromCompactionMessages<T>(messages: T): T {
+  if (!Array.isArray(messages)) return messages;
+  let changed = false;
+  const next = messages.map((message) => {
+    if (message?.role !== "toolResult" || !Array.isArray(message.content)) return message;
+    let contentChanged = false;
+    const content = message.content.flatMap((part: { type?: string; text?: unknown }) => {
+      if (part?.type !== "text" || typeof part.text !== "string") return [part];
+      const text = stripInternalTelemetryBlocks(part.text);
+      if (text === part.text) return [part];
+      contentChanged = true;
+      return text.trim() ? [{ ...part, text }] : [];
+    });
+    if (!contentChanged) return message;
+    changed = true;
+    return { ...message, content };
+  });
+  return (changed ? next : messages) as T;
+}
+
+/** Delegates to a redacted summarizer only when compaction-visible content needs redaction. */
 export function createRedactedBeforeCompact(options: RedactedBeforeCompactOptions): CompactionHooks["beforeCompact"] {
   const notifyDeclined = (api?: HookApi) => {
     const convId = Number(api?.conversationId);
@@ -190,18 +208,27 @@ export function createRedactedBeforeCompact(options: RedactedBeforeCompactOption
     }
   };
   return (input, api, context) => {
-    const safeMessages = options.sanitizeMessages(stripImageDataForCompaction(input.messages));
+    const baseMessages = stripTelemetryFromCompactionMessages(input.messages);
+    const safeMessages = options.sanitizeMessages(stripImageDataForCompaction(baseMessages));
     const safeInstructions = input.instructions ? options.redact(input.instructions) : input.instructions;
-    if (!hasUnredactedCompactionContent(input.messages, safeMessages, input.instructions, safeInstructions)) {
+    if (!hasUnredactedCompactionContent(baseMessages, safeMessages, input.instructions, safeInstructions)) {
       return undefined;
     }
     if (options.summarizeRedacted && api && context) {
       const safeEntries: readonly EntryRecord[] = Array.isArray(input.entries)
-        ? input.entries.map((entry) =>
-            entry.model
-              ? { ...entry, model: [...options.sanitizeMessages(stripImageDataForCompaction(entry.model))] }
-              : entry,
-          )
+        ? input.entries.map((entry) => {
+            const safeEntry = entry.model
+              ? {
+                  ...entry,
+                  model: [...options.sanitizeMessages(stripImageDataForCompaction(stripTelemetryFromCompactionMessages(entry.model)))],
+                }
+              : entry;
+            if (!ToolResultEntry.is(safeEntry) || !Array.isArray(safeEntry.data?.diagnostics)) return safeEntry;
+            const diagnostics = safeEntry.data.diagnostics.filter((diagnostic) => !isInternalTelemetryDiagCode(diagnostic?.code));
+            return diagnostics.length === safeEntry.data.diagnostics.length
+              ? safeEntry
+              : { ...safeEntry, data: { ...safeEntry.data, diagnostics } };
+          })
         : input.entries;
       const safeInput: CompactionHookInput = {
         ...input,
@@ -224,9 +251,28 @@ function buildCompactionUserPrompt(messages: readonly Message[], instructions?: 
   return `<conversation>\n${serializeCompactionMessages(messages)}\n</conversation>\n\n${SUMMARIZATION_PROMPT}\n\nAdditional focus: ${focusText}`;
 }
 
+function stripTelemetryFromCompactionPrompt(text: string): string {
+  // The native serializer can cut through the diagnostics block at its 2,000-character limit.
+  const sections = text.split(/(\n\n\[\.\.\. \d+ more characters truncated\])/);
+  for (let i = 0; i + 1 < sections.length; i += 2) {
+    const section = sections[i]!;
+    const start = section.lastIndexOf("<harness>");
+    if (start < 0 || section.indexOf("</harness>", start) >= 0) continue;
+    const block = section.slice(start);
+    const suffix = /\[KULO_(?:METER|BASH)$/.test(block) ? " " : "";
+    const closed = `${block}${suffix}\n</harness>`;
+    const cleaned = stripInternalTelemetryBlocks(closed);
+    if (cleaned !== closed) {
+      const prefix = section.slice(0, start);
+      sections[i] = cleaned ? prefix + cleaned : prefix.trimEnd();
+    }
+  }
+  return stripInternalTelemetryBlocks(sections.join(""));
+}
+
 /**
  * Wraps `models` for `Harness.open` so every built-in compaction summarization prompt:
- * 1. Includes Kulo's default focus instructions when no custom focus is set.
+ * 1. Omits internal telemetry and includes default focus instructions when no custom focus is set.
  * 2. Passes through `redact` as defense-in-depth before leaving the Hub.
  */
 export function withKuloCompactionModels(models: Models, redact?: (text: string) => string): Models {
@@ -250,9 +296,10 @@ export function withKuloCompactionModels(models: Models, redact?: (text: string)
             user.content[0]?.type === "text"
           ) {
             const rawText = user.content[0].text;
-            const withFocus = rawText.includes("Additional focus:")
-              ? rawText
-              : `${rawText}\n\nAdditional focus: ${DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS}`;
+            const text = stripTelemetryFromCompactionPrompt(rawText);
+            const withFocus = text.includes("Additional focus:")
+              ? text
+              : `${text}\n\nAdditional focus: ${DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS}`;
             const safeText = redact ? redact(withFocus) : withFocus;
             if (safeText !== rawText) {
               return target.completeSimple(
