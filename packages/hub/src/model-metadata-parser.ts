@@ -82,6 +82,7 @@ export const PRESET_TO_REGISTRY_PROVIDERS: Readonly<Record<string, readonly stri
   mistral: ["mistral"],
   "azure-openai": ["azure", "openai"],
   "amazon-bedrock": ["amazon-bedrock"],
+  "fish-audio": ["fish-audio"],
 };
 
 export const API_TO_REGISTRY_PROVIDERS: Readonly<Partial<Record<CustomProviderApi, readonly string[]>>> = {
@@ -98,7 +99,7 @@ export const API_TO_REGISTRY_PROVIDERS: Readonly<Partial<Record<CustomProviderAp
 const VALID_MODALITIES = new Set<ModelModality>(["text", "image", "audio", "video", "pdf"]);
 const VALID_EFFORTS = new Set<string>(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const ORDERED_EFFORTS: readonly BuiltinThinkingEffort[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const GOOGLE_ALLOWED_EFFORTS = new Set<string>(["minimal", "low", "medium", "high"]);
+const GOOGLE_ALLOWED_EFFORTS = new Set<string>(["minimal", "low", "medium", "high", "xhigh"]);
 
 const LITELLM_PROVIDER_MAP: Readonly<Record<string, string>> = {
   openai: "openai",
@@ -592,6 +593,88 @@ export function isValidModelMetadataCatalog(raw: unknown): raw is ModelMetadataC
   );
 }
 
+const CURATED_FALLBACK_PROVIDER_METADATA: Readonly<Record<string, Readonly<Record<string, ModelMetadataEntry>>>> = {
+  google: {
+    "gemini-4-live": {
+      name: "Gemini 4 Live",
+      contextWindow: 131_072,
+      inputModalities: ["text", "audio", "image", "video"],
+      outputModalities: ["audio", "text"],
+      reasoning: false,
+      purpose: "live",
+      source: "models.dev",
+    },
+    "gemini-4-live-translate": {
+      name: "Gemini 4 Live Translate",
+      contextWindow: 131_072,
+      inputModalities: ["audio", "text"],
+      outputModalities: ["audio", "text"],
+      reasoning: false,
+      purpose: "live",
+      source: "models.dev",
+    },
+  },
+  "google-vertex": {
+    "gemini-4-live": {
+      name: "Gemini 4 Live",
+      contextWindow: 131_072,
+      inputModalities: ["text", "audio", "image", "video"],
+      outputModalities: ["audio", "text"],
+      reasoning: false,
+      purpose: "live",
+      source: "models.dev",
+    },
+    "gemini-4-live-translate": {
+      name: "Gemini 4 Live Translate",
+      contextWindow: 131_072,
+      inputModalities: ["audio", "text"],
+      outputModalities: ["audio", "text"],
+      reasoning: false,
+      purpose: "live",
+      source: "models.dev",
+    },
+  },
+  "fish-audio": {
+    "s3-pro-free": {
+      name: "Fish Audio S3 Pro (Free)",
+      inputModalities: ["text"],
+      outputModalities: ["audio"],
+      reasoning: false,
+      purpose: "tts",
+      source: "models.dev",
+    },
+    "s3-pro": {
+      name: "Fish Audio S3 Pro",
+      inputModalities: ["text"],
+      outputModalities: ["audio"],
+      reasoning: false,
+      purpose: "tts",
+      source: "models.dev",
+    },
+    "s2.1-pro": {
+      name: "Fish Audio S2.1 Pro",
+      inputModalities: ["text"],
+      outputModalities: ["audio"],
+      reasoning: false,
+      purpose: "tts",
+      source: "models.dev",
+    },
+    "s2-pro": {
+      name: "Fish Audio S2 Pro",
+      inputModalities: ["text"],
+      outputModalities: ["audio"],
+      reasoning: false,
+      purpose: "tts",
+      source: "models.dev",
+    },
+  },
+};
+
+const CURATED_FALLBACK_GLOBAL_METADATA: Readonly<Record<string, ModelMetadataEntry>> = {
+  ...CURATED_FALLBACK_PROVIDER_METADATA.google,
+  ...CURATED_FALLBACK_PROVIDER_METADATA["fish-audio"],
+};
+
 /** Lookup a model entry in a normalized catalog using provider scope + multi-stage ID normalization. */
 export function lookupModelInCatalog(
   catalog: ModelMetadataCatalog,
@@ -629,6 +712,22 @@ export function lookupModelInCatalog(
   for (const candidate of candidates) {
     if (Object.prototype.hasOwnProperty.call(catalog.models, candidate)) {
       return catalog.models[candidate];
+    }
+  }
+
+  for (const providerId of providerHints) {
+    const bucket = CURATED_FALLBACK_PROVIDER_METADATA[providerId];
+    if (!bucket) continue;
+    for (const candidate of candidates) {
+      if (Object.prototype.hasOwnProperty.call(bucket, candidate)) {
+        return bucket[candidate];
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (Object.prototype.hasOwnProperty.call(CURATED_FALLBACK_GLOBAL_METADATA, candidate)) {
+      return CURATED_FALLBACK_GLOBAL_METADATA[candidate];
     }
   }
 

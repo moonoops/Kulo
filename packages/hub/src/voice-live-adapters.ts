@@ -144,7 +144,7 @@ function safeFailure(provider: VoiceLiveProvider, status?: number, reason = ""):
   return new VoiceLiveError("voice_live_unavailable", "实时语音连接失败，请检查模型、音色与服务权限。", status);
 }
 function supportsAsyncFunction(modelId: string): boolean {
-  return /(?:^gemini-3\.8-live(?:-|$)|2\.5.*(?:native-audio|live)|^gemini-live-2\.5)/i.test(modelId);
+  return /(?:^gemini-(?:3\.8|(?:[4-9]|[1-9]\d)(?:\.\d+)?)-live(?:-|$)|^gemini-live-(?:2\.5|(?:[4-9]|[1-9]\d)(?:\.\d+)?)(?:-|$)|2\.5.*(?:native-audio|live))/i.test(modelId);
 }
 function history(input: VoiceLiveOpenInput): Array<{ role: "user" | "assistant"; text: string }> {
   const items = input.history ?? [];
@@ -548,7 +548,7 @@ class LiveConnection implements VoiceLiveConnection {
       if (object(content.outputTranscription) && typeof content.outputTranscription.text === "string") this.#transcript("assistant", content.outputTranscription.text);
       if (!this.#closing && object(content.modelTurn) && Array.isArray(content.modelTurn.parts)) for (const part of content.modelTurn.parts) {
         if (!object(part) || !object(part.inlineData) || typeof part.inlineData.data !== "string") continue;
-        if (typeof part.inlineData.mimeType !== "string" || !/^audio\/pcm(?:;rate=24000)?$/i.test(part.inlineData.mimeType)) { this.#fail(new VoiceLiveError("voice_live_unsupported_audio", "语音服务返回了不支持的音频编码。")); return; }
+        if (typeof part.inlineData.mimeType !== "string" || !/^audio\/pcm(?:\s*;\s*rate=24000)?$/i.test(part.inlineData.mimeType)) { this.#fail(new VoiceLiveError("voice_live_unsupported_audio", "语音服务返回了不支持的音频编码。")); return; }
         this.#audio(part.inlineData.data);
       }
       if (content.turnComplete === true) { this.#finalize("user"); this.#finalize("assistant"); if (!this.#closing && this.#speakingUntil <= Date.now()) this.#setState("listening"); }

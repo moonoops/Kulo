@@ -58,8 +58,10 @@ describe("available model refresh", () => {
 
   it("renders multi-purpose filter tabs, type badges, and type-specific parameter defaults", () => {
     const tts = buildManualModelConfig("gpt-4o-mini-tts", "tts", "openai-completions");
-    const live = buildManualModelConfig("gemini-2.5-flash-native-audio-preview", "live", "openai-completions");
+    const fishTts = buildManualModelConfig("s3-pro-free", "tts", "openai-completions", "fish-audio");
+    const live = buildManualModelConfig("gemini-4-live", "live", "google-generative-ai", "google");
     expect(tts).toMatchObject({ purpose: "tts", protocolAdapter: "openai-speech" });
+    expect(fishTts).toMatchObject({ purpose: "tts", protocolAdapter: "fish-tts", voices: ["default"] });
     expect(live).toMatchObject({ purpose: "live", protocolAdapter: "gemini-live" });
 
     const addedHtml = renderToStaticMarkup(

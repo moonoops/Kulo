@@ -1489,7 +1489,7 @@ describe("Kulo Phase 2 + GUI Integration Suite", () => {
 
       const geminiProvider = catalog.providers.find((p) => p.id === "api-gemini-custom");
       const geminiModel = geminiProvider?.models.find((m) => m.id === "gemini-custom");
-      expect(geminiModel?.thinkingLevelMap?.xhigh).toBe("high");
+      expect(geminiModel?.thinkingLevelMap?.xhigh).toBe("xhigh");
       expect(geminiModel?.thinkingLevelMap?.max).toBe("high");
 
       // 4) Origin-mismatch guard: saved key is NOT forwarded to different origin in discover-models
@@ -1733,7 +1733,7 @@ describe("Kulo Phase 2 + GUI Integration Suite", () => {
       const vertex = updatedCatalog.providers.find((p) => p.id === "vertex-custom");
       expect(vertex?.api).toBe("google-vertex");
       const vertexModel = vertex?.models.find((m) => m.id === "gemini-2.5-pro");
-      expect(vertexModel?.thinkingLevelMap?.xhigh).toBe("high");
+      expect(vertexModel?.thinkingLevelMap?.xhigh).toBe("xhigh");
       expect(vertexModel?.thinkingLevelMap?.max).toBe("high");
 
       expect(updatedCatalog.providers.find((p) => p.id === "pi-custom")?.api).toBe("pi-messages");

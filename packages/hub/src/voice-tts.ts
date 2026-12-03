@@ -10,6 +10,7 @@ export const VOICE_TTS_ORIGINS: Readonly<Record<VoiceTtsProvider, string>> = {
   "minimax-global": "https://api.minimax.io",
   gemini: "https://generativelanguage.googleapis.com",
   openai: "https://api.openai.com",
+  "fish-audio": "https://api.fish.audio",
 };
 export const MAX_VOICE_TTS_TEXT = 8_000;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -35,7 +36,7 @@ export class VoiceTtsError extends Error {
 
 export interface VoiceSynthesisConfig {
   provider: VoiceTtsProvider;
-  protocolAdapter?: Extract<ModelProtocolAdapter, "openai-speech" | "minimax-t2a" | "gemini-tts">;
+  protocolAdapter?: Extract<ModelProtocolAdapter, "openai-speech" | "minimax-t2a" | "gemini-tts" | "fish-tts">;
   baseUrl?: string;
   modelId: string;
   voice: string;
@@ -161,12 +162,71 @@ export async function synthesizeVoice(config: VoiceSynthesisConfig, apiKey: stri
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.timeoutMs ?? 60_000)]);
   signal.throwIfAborted();
 
-  const adapter = config.protocolAdapter ?? (config.provider === "openai" ? "openai-speech" : config.provider === "gemini" ? "gemini-tts" : "minimax-t2a");
+  const adapter = config.protocolAdapter ?? (
+    config.provider === "openai"
+      ? "openai-speech"
+      : config.provider === "gemini"
+        ? "gemini-tts"
+        : config.provider === "fish-audio"
+          ? "fish-tts"
+          : "minimax-t2a"
+  );
   const transport = (url: string | URL | Request, init?: RequestInit) => {
     const merged: RequestInit = { ...init, redirect: "error", signal };
     const target = typeof url === "string" || url instanceof URL ? url : url.url;
     return options.fetch ? options.fetch(target, merged) : serviceApiFetch(target, merged, { maxResponseBytes: MAX_RESPONSE_BYTES, timeoutMs: options.timeoutMs ?? 90_000 });
   };
+
+  if (adapter === "fish-tts") {
+    const resolvedOrigin = config.baseUrl ? resolveOrigin(config.baseUrl).origin : VOICE_TTS_ORIGINS["fish-audio"];
+    const url = `${resolvedOrigin}/v1/tts`;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      model,
+    };
+    const body: Record<string, unknown> = {
+      text,
+      format: "mp3",
+      mp3_bitrate: 128,
+      prosody: {
+        speed: ({ slow: 0.85, normal: 1, fast: 1.2 } as const)[config.speed],
+        volume: 0,
+      },
+      ...(voice !== "default" ? { reference_id: voice } : {}),
+    };
+    let response: Response;
+    try {
+      const init: RequestInit = { method: "POST", headers, body: JSON.stringify(body), signal, redirect: "error" };
+      response = options.fetch ? await options.fetch(url, init) : await serviceApiFetch(url, init, { maxResponseBytes: MAX_RESPONSE_BYTES, timeoutMs: options.timeoutMs ?? 90_000 });
+    } catch {
+      if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+      return fail(signal.aborted ? "voice_tts_timeout" : "voice_tts_connection_failed", signal.aborted ? "语音合成超时，请重试。" : "无法连接语音合成服务，请重试。");
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 401 || response.status === 403) {
+        fail("voice_tts_provider_error", "语音合成认证失败，请检查 API Key。");
+      }
+      if (response.status === 402) {
+        fail("voice_tts_provider_error", "语音合成额度不足，请检查账户余额或切换至免费模型。");
+      }
+      if (response.status === 429) {
+        fail("voice_tts_provider_error", "语音合成请求过多，请稍后重试。");
+      }
+      fail("voice_tts_provider_error", `语音合成服务返回 HTTP ${response.status}。`);
+    }
+    let bytes: Buffer;
+    try { bytes = await readAudioStream(response, signal); }
+    catch (error) {
+      if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+      if (error instanceof VoiceTtsError) throw error;
+      return fail(signal.aborted ? "voice_tts_timeout" : "voice_tts_connection_failed", signal.aborted ? "语音合成超时，请重试。" : "语音合成传输中断，请重试。");
+    }
+    if (isValidMp3(bytes)) return { bytes, mimeType: "audio/mpeg" };
+    if (isValidWav(bytes)) return { bytes, mimeType: "audio/wav" };
+    return fail("voice_tts_invalid_audio", "语音服务返回的音频格式无效。");
+  }
 
   if (adapter === "openai-speech") {
     const resolved = config.baseUrl ? resolveOrigin(config.baseUrl) : { origin: VOICE_TTS_ORIGINS.openai, baseUrl: `${VOICE_TTS_ORIGINS.openai}/v1` };

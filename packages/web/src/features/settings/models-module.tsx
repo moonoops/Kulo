@@ -633,7 +633,7 @@ export function ModelsModule({
       onEdit: openEditGatewayModal, onDelete: () => setDeleteConfirm({ kind: "gateway", label: gatewayDisplayName }),
     }] : []),
     ...customProviders.map((provider) => ({
-      id: provider.id, name: provider.name || provider.id, protocol: shortApiLabel(provider.api),
+      id: provider.id, name: provider.name || provider.id, protocol: shortApiLabel(provider.api, provider.preset),
       modelCount: countConfiguredModelsForProvider(modelBlock.value, provider.id, providers),
       authenticated: providerCatalogById.get(provider.id)?.authenticated ?? null,
       action: "编辑" as const, disabled: savingModelBlock || savingProvider,

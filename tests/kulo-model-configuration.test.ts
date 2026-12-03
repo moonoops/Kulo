@@ -70,14 +70,25 @@ describe("model configuration workspace", () => {
 
   it("rejects Google API invalid thinking levels and native web search immediately during draft update", async () => {
     const f = await fixture();
-    const draft = await f.service.prepare({ clientId: "window-a", preset: "google-vertex" });
+    let draft = await f.service.prepare({ clientId: "window-a", preset: "google-vertex" });
+    draft = await f.service.updateDraft({
+      clientId: draft.clientId,
+      draftId: draft.id,
+      expectedRevision: draft.revision,
+      provider: {
+        ...draft.provider,
+        models: [{ id: "gemini-4-neon", contextWindow: 1_048_576, maxTokens: 65_536, thinkingLevels: [{ id: "xhigh", label: "xhigh", value: "xhigh" }] }],
+      },
+      selectedModelIds: ["gemini-4-neon"],
+    });
+    expect(draft.provider.models[0]?.thinkingLevels).toEqual([{ id: "xhigh", label: "xhigh", value: "xhigh" }]);
     await expect(f.service.updateDraft({
       clientId: draft.clientId,
       draftId: draft.id,
       expectedRevision: draft.revision,
       provider: {
         ...draft.provider,
-        models: [{ id: "gemini-4-carbon", contextWindow: 1_048_576, maxTokens: 65_536, thinkingLevels: [{ id: "xhigh", label: "xhigh", value: "xhigh" }] }],
+        models: [{ id: "gemini-4-carbon", contextWindow: 1_048_576, maxTokens: 65_536, thinkingLevels: [{ id: "max", label: "max", value: "max" }] }],
       },
       selectedModelIds: ["gemini-4-carbon"],
     })).rejects.toMatchObject({ code: "invalid_model_thinking" });

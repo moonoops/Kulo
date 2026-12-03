@@ -48,11 +48,11 @@ const THINKING_MAP_KEYS: readonly BuiltinThinkingEffort[] = [
   "max",
 ];
 
-const GOOGLE_VALID_WIRE_LEVELS = new Set(["minimal", "low", "medium", "high"]);
+const GOOGLE_VALID_WIRE_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 
 /**
  * Sanitize a `ThinkingLevelMapConfig` for a target API format.
- * Google Gemini's adapter rejects `"xhigh"` / `"max"` wire strings, so clamp them to `"high"`.
+ * Google Gemini's adapter supports `minimal`/`low`/`medium`/`high`/`xhigh` and rejects `"max"`, so clamp unsupported strings to `"high"`.
  */
 export function sanitizeThinkingLevelMapForApi(
   map: ThinkingLevelMapConfig | undefined,

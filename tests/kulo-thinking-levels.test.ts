@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { KuloHub } from "../packages/hub/src/hub";
 import { KuloProviderManager } from "../packages/hub/src/providers";
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models";
+import { migrateGoogleXhighOnHydrate } from "../packages/hub/src/settings-role-migration";
 import type { KuloModelConfig } from "../packages/hub/src/config";
 import type { ThinkingLevelOption } from "@kulo/protocol";
 
@@ -301,7 +302,7 @@ describe("custom thinking strength levels", () => {
       ...initial.value,
       customProviders: [{
         ...initial.value.customProviders![0], api: "google-generative-ai",
-        models: [{ id: modelId, thinkingLevels: [{ id: "xhigh", label: "超高", value: "xhigh" }] }],
+        models: [{ id: modelId, thinkingLevels: [{ id: "max", label: "极限", value: "max" }] }],
       }],
     })).rejects.toThrow("Google API 不支持");
     await expect(hub.updateSettingsBlock("model", initial.revision, {
@@ -324,6 +325,105 @@ describe("custom thinking strength levels", () => {
       }] }],
     });
     expect(legacyNonReasoning.settings.blocks.model.value.thinkingLevel).toBe("off");
+  });
+
+  it.each([
+    ["google-generative-ai", "gemini-4-neon"],
+    ["google-vertex", "gemini-4-neon"],
+  ] as const)("sends native XHIGH thinkingLevel on the wire for %s %s", async (api, nativeModelId) => {
+    const capture = await nativeRequestCapture();
+    const modelConfig = config(capture.baseUrl);
+    modelConfig.defaultModel = nativeModelId;
+    modelConfig.thinkingLevel = "xhigh";
+    modelConfig.customProviders[0] = {
+      ...modelConfig.customProviders[0]!,
+      api,
+      ...(api === "google-vertex" ? { vertexProject: "test-proj", vertexLocation: "global" } : {}),
+      models: [{
+        id: nativeModelId,
+        reasoning: true,
+        thinkingEnabled: true,
+        thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+        thinkingLevels: [
+          { id: "low", label: "low", value: "low" },
+          { id: "medium", label: "medium", value: "medium" },
+          { id: "high", label: "high", value: "high" },
+          { id: "xhigh", label: "xhigh", value: "xhigh" },
+        ],
+      }],
+    };
+    const manager = new KuloProviderManager({ stateDir: stateDir() });
+    manager.syncProviders(modelConfig, {});
+    await manager.setApiKey(providerId, "local-thinking-test-key");
+    const models = withThinkingLevelModels(manager.models);
+    const selected = resolveModelThinkingSelection(models, providerId, nativeModelId, "xhigh", modelConfig);
+    expect(selected.thinkingLevel).toBe("xhigh");
+    await models.completeSimple(models.getModel(providerId, selected.model.modelId)!, {
+      messages: [{ role: "user", content: "capture xhigh request", timestamp: Date.now() }],
+    }, { reasoning: selected.thinkingLevel, maxRetries: 0, signal: AbortSignal.timeout(3_000) });
+    expect(capture.requests).toHaveLength(1);
+    expect(capture.requests[0]!.generationConfig).toMatchObject({
+      thinkingConfig: { includeThoughts: true, thinkingLevel: "XHIGH" },
+    });
+  });
+
+  it("upgrades persisted Gemini 4 Neon/Hydrogen configs to include xhigh once on hydrate without touching Carbon", () => {
+    const doc = {
+      model: {
+        baseUrl: "https://api.openai.com/v1",
+        apiMode: "openai-completions" as const,
+        defaultModel: "",
+        thinkingLevel: "high",
+        contextWindow: 256_000,
+        compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 24_000, backgroundTokens: 32_768 },
+        customProviders: [{
+          id: "api-google",
+          name: "Gemini",
+          api: "google-generative-ai" as const,
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          models: [
+            {
+              id: "gemini-4-neon",
+              reasoning: true,
+              thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
+              thinkingLevels: [
+                { id: "low", label: "low", value: "low" },
+                { id: "medium", label: "medium", value: "medium" },
+                { id: "high", label: "high", value: "high" },
+              ],
+            },
+            {
+              id: "gemini-4-carbon",
+              reasoning: true,
+              thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
+              thinkingLevels: [
+                { id: "low", label: "low", value: "low" },
+                { id: "medium", label: "medium", value: "medium" },
+                { id: "high", label: "high", value: "high" },
+              ],
+            },
+          ],
+        }],
+      },
+      externalClients: {
+        "antigravity:local": {
+          id: "antigravity:local",
+          kind: "antigravity" as const,
+          envId: "local",
+          updatedAt: 1,
+          models: [
+            { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high"], effortCapability: "supported" as const },
+            { id: "gemini-4-carbon", name: "Gemini 4 Carbon", efforts: ["low", "medium", "high"], effortCapability: "supported" as const },
+          ],
+        },
+      },
+    };
+    migrateGoogleXhighOnHydrate(doc);
+    expect(doc.model.customProviders[0]!.models[0]!.thinkingLevelMap?.xhigh).toBe("xhigh");
+    expect(doc.model.customProviders[0]!.models[0]!.thinkingLevels?.map((l) => l.id)).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(doc.model.customProviders[0]!.models[1]!.thinkingLevels?.map((l) => l.id)).toEqual(["low", "medium", "high"]);
+    expect(doc.externalClients["antigravity:local"]!.models[0]!.efforts).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(doc.externalClients["antigravity:local"]!.models[1]!.efforts).toEqual(["low", "medium", "high"]);
   });
 
   it("uses the mapped strength in a real Hub turn without exposing internal references in chat or usage", async () => {

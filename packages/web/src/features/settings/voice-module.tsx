@@ -53,6 +53,7 @@ const LOCAL_ASR_KEY = "__local__";
 
 function fallbackTtsVoices(draft: TtsDraft): string[] {
   if (draft.provider === "gemini") return defaultVoicesForAdapter("gemini-tts");
+  if (draft.provider === "fish-audio") return defaultVoicesForAdapter("fish-tts");
   if (draft.provider === "openai") return defaultVoicesForAdapter("openai-speech");
   if (draft.provider === "minimax-cn" || draft.provider === "minimax-global") return defaultVoicesForAdapter("minimax-t2a");
   return [];
@@ -217,7 +218,10 @@ export function VoiceSettingsFields({
       ? fallbackTtsVoices(draft.tts)
       : [];
   const ttsVoiceChoices = Object.fromEntries(
-    [...new Set([...ttsVoiceList, ...(hasSelectedTtsModel ? [draft.tts.voice] : [])])].filter(Boolean).map((v) => [v, v]),
+    [...new Set([...ttsVoiceList, ...(hasSelectedTtsModel ? [draft.tts.voice] : [])])].filter(Boolean).map((v) => [
+      v,
+      v === "default" ? t("默认音色", "Default") : v,
+    ]),
   );
   const activeTtsVoice = hasSelectedTtsModel && draft.tts.voice && Object.hasOwn(ttsVoiceChoices, draft.tts.voice) ? draft.tts.voice : null;
 

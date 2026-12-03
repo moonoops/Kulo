@@ -442,7 +442,10 @@ export function modelsFromConfig(
       collectEfforts(row.options);
     }
   }
-  const sessionModelState = extractModelsFromAcpModelState(obj(session.models));
+  const sessionModelState = extractModelsFromAcpModelState(
+    obj(session.models),
+    rawModels.length ? rawModels.map((item) => item.id) : undefined,
+  );
   if (!currentModel && sessionModelState.currentModelId) currentModel = sessionModelState.currentModelId;
   const perModelState = new Map<string, ExternalAgentModelInfo>(
     sessionModelState.models.map((item) => [item.id, item]),

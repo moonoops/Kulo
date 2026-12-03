@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { VoiceSnapshot } from "@kulo/protocol";
+import { shortApiLabel } from "./settings-helpers";
 import {
   acceptVoiceSettings,
   createVoiceSettingsEditor,
@@ -114,6 +115,24 @@ describe("voice settings save policy", () => {
     expect(discarded.conflicts).toEqual({ tts: false, call: true });
     expect(voiceFormDirty(discarded.draft, next, "tts")).toBe(false);
     expect(discarded.draft.call).toEqual(editor.draft.call);
+  });
+
+  it("maps Fish Audio TTS models to fish-audio provider and default voice", () => {
+    const next = selectTtsModelOption(createVoiceSettingsEditor(snapshot).draft.tts, {
+      providerId: "api-fish-audio",
+      modelId: "s3-pro-free",
+      protocolAdapter: "fish-tts",
+      preset: "fish-audio",
+      voices: ["default", "933563129e564b19a115bedd57b7406a"],
+    });
+    expect(next).toEqual({
+      provider: "fish-audio",
+      providerId: "api-fish-audio",
+      modelId: "s3-pro-free",
+      voice: "default",
+      speed: "normal",
+    });
+    expect(shortApiLabel("openai-completions", "fish-audio")).toBe("Fish Audio TTS");
   });
 
   it("accepts status-only refreshes without dirtying or conflicting drafts", () => {

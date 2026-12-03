@@ -1,15 +1,21 @@
 import {
   HISTORICAL_DEFAULT_ROLE_TEXTS,
   defaultRolePresets,
+  type CustomModelConfig,
+  type ExternalClientConnection,
+  type ModelGatewayConfig,
   type RolePreset,
 } from "@kulo/protocol";
 
 export interface RoleMigrationTarget {
   roles?: Record<string, RolePreset>;
+  model?: ModelGatewayConfig;
+  externalClients?: Record<string, ExternalClientConnection>;
   rolesMigratedV2?: boolean;
   rolesMigratedV3?: boolean;
   rolesMigratedV4?: boolean;
   rolesMigratedV5?: boolean;
+  googleXhighMigratedV1?: boolean;
   snapshots?: Array<{ previousState?: { roles?: Record<string, RolePreset> } }>;
 }
 
@@ -90,6 +96,7 @@ export function migrateSettingsRolesOnHydrate(doc: RoleMigrationTarget): void {
     doc.rolesMigratedV3 = true;
     doc.rolesMigratedV4 = true;
     doc.rolesMigratedV5 = true;
+    migrateGoogleXhighOnHydrate(doc);
     return;
   }
 
@@ -110,4 +117,56 @@ export function migrateSettingsRolesOnHydrate(doc: RoleMigrationTarget): void {
     doc.rolesMigratedV4 = true;
     doc.rolesMigratedV5 = true;
   }
+
+  migrateGoogleXhighOnHydrate(doc);
+}
+
+const GOOGLE_XHIGH_MODEL_PATTERN = /^gemini-4-(?:neon|hydrogen)(?:$|[-@])/i;
+const STANDARD_BASE_EFFORTS = new Set(["off", "minimal", "low", "medium", "high"]);
+
+function isGoogleXhighModelId(rawId: string): boolean {
+  const bare = rawId.trim().replace(/^(?:publishers\/[^/]+\/)?models\//i, "");
+  return GOOGLE_XHIGH_MODEL_PATTERN.test(bare);
+}
+
+function upgradeGoogleXhighModelEntry(model: CustomModelConfig): void {
+  if (!isGoogleXhighModelId(model.id)) return;
+  if (model.thinkingLevelMap && model.thinkingLevelMap.xhigh === null) {
+    model.thinkingLevelMap.xhigh = "xhigh";
+  }
+  if (
+    Array.isArray(model.thinkingLevels) &&
+    model.thinkingLevels.length > 0 &&
+    !model.thinkingLevels.some((level) => level.id === "xhigh" || level.value === "xhigh") &&
+    model.thinkingLevels.some((level) => level.id === "high") &&
+    model.thinkingLevels.every((level) => level.id === level.label && level.id === level.value && STANDARD_BASE_EFFORTS.has(level.id))
+  ) {
+    model.thinkingLevels.push({ id: "xhigh", label: "xhigh", value: "xhigh" });
+  }
+}
+
+/** One-time hydration upgrade restoring `xhigh` on persisted Gemini 4 Neon/Hydrogen configs. */
+export function migrateGoogleXhighOnHydrate(doc: RoleMigrationTarget): void {
+  if (doc.googleXhighMigratedV1) return;
+  if (doc.model) {
+    if ((doc.model.apiMode === "google-generative-ai" || doc.model.apiMode === "google-vertex") && doc.model.gatewayModels) {
+      for (const entry of doc.model.gatewayModels) upgradeGoogleXhighModelEntry(entry);
+    }
+    for (const provider of doc.model.customProviders ?? []) {
+      if (provider.api !== "google-generative-ai" && provider.api !== "google-vertex") continue;
+      for (const entry of provider.models) upgradeGoogleXhighModelEntry(entry);
+    }
+  }
+  if (doc.externalClients) {
+    for (const client of Object.values(doc.externalClients)) {
+      if (client.kind !== "antigravity") continue;
+      for (const model of client.models ?? []) {
+        if (!isGoogleXhighModelId(model.id)) continue;
+        if (model.effortCapability === "supported" && Array.isArray(model.efforts) && model.efforts.includes("high") && !model.efforts.includes("xhigh")) {
+          model.efforts.push("xhigh");
+        }
+      }
+    }
+  }
+  doc.googleXhighMigratedV1 = true;
 }

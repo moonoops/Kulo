@@ -151,7 +151,7 @@ describe("Live provider model discovery", () => {
     } finally { await fixture.close(); }
   });
 
-  it.each(MAINSTREAM_PROVIDER_PRESETS.filter((preset) => preset.api !== "google-vertex"))("requests fresh IDs for $name without appending its bundled catalog", async (preset) => {
+  it.each(MAINSTREAM_PROVIDER_PRESETS.filter((preset) => preset.api !== "google-vertex" && preset.id !== "fish-audio"))("requests fresh IDs for $name without appending its bundled catalog", async (preset) => {
     const providerManager = manager();
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ data: [{ id: "upstream-new-model" }] }));
     vi.stubGlobal("fetch", fetchMock);
@@ -160,6 +160,31 @@ describe("Live provider model discovery", () => {
     expect(result.models.map((model) => model.id)).toEqual(["upstream-new-model"]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ cache: "no-store", redirect: "error", headers: { "Cache-Control": "no-cache, no-store" } });
+  });
+
+  it("discovers Fish Audio S3 Pro models and voice reference IDs via GET /model and surfaces auth failures", async () => {
+    const providerManager = manager();
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
+      total: 1,
+      items: [{ _id: "933563129e564b19a115bedd57b7406a", title: "My Voice" }],
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await providerManager.discoverModels({ preset: "fish-audio", api: "openai-completions", apiKey: "dummy-fish-key" });
+    expect(result.ok, result.error).toBe(true);
+    expect(result.models.map((model) => model.id)).toEqual(["s3-pro-free", "s3-pro", "s2.1-pro", "s2-pro"]);
+    expect(result.models[0]).toMatchObject({
+      id: "s3-pro-free",
+      purpose: "tts",
+      protocolAdapter: "fish-tts",
+      voices: ["default", "933563129e564b19a115bedd57b7406a"],
+    });
+    expect(String(fetchMock.mock.calls[0][0])).toBe("https://api.fish.audio/model?page_size=20&self=true");
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ headers: { Authorization: "Bearer dummy-fish-key" } });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "Invalid API key" }, 401));
+    const failed = await providerManager.discoverModels({ preset: "fish-audio", api: "openai-completions", apiKey: "bad-key" });
+    expect(failed).toMatchObject({ ok: false, models: [] });
+    expect(failed.error).toContain("HTTP 401");
   });
 
   it.each(["https://aiplatform.googleapis.com", "https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/locations/us-central1"])("refreshes the official Vertex directory anonymously from %s", async (baseUrl) => {
@@ -474,13 +499,17 @@ describe("Provider model catalog provenance", () => {
     const piById = new Map(builtinProviders().map((p) => [p.id, p]));
 
     for (const preset of MAINSTREAM_PROVIDER_PRESETS) {
-      const pi = piById.get(preset.builtinId);
-      expect(pi, `pi-ai builtin provider ${preset.builtinId}`).toBeDefined();
-      const expectedUrl = preset.id === "google-vertex" ? "https://aiplatform.googleapis.com" : pi!.baseUrl;
-      expect(preset.baseUrl, `${preset.id} baseUrl`).toBe(expectedUrl);
-      const piApis = new Set<string>(pi!.getModels().map((m) => m.api));
-      if (piApis.size > 0) {
-        expect(piApis.has(preset.api), `${preset.id} api (${preset.api}) must exist in pi-ai (${[...piApis].join(",")})`).toBe(true);
+      if (preset.builtinId) {
+        const pi = piById.get(preset.builtinId);
+        expect(pi, `pi-ai builtin provider ${preset.builtinId}`).toBeDefined();
+        const expectedUrl = preset.id === "google-vertex" ? "https://aiplatform.googleapis.com" : pi!.baseUrl;
+        expect(preset.baseUrl, `${preset.id} baseUrl`).toBe(expectedUrl);
+        const piApis = new Set<string>(pi!.getModels().map((m) => m.api));
+        if (piApis.size > 0) {
+          expect(piApis.has(preset.api), `${preset.id} api (${preset.api}) must exist in pi-ai (${[...piApis].join(",")})`).toBe(true);
+        }
+      } else {
+        expect(preset.baseUrl, `${preset.id} standalone baseUrl`).toMatch(/^https:\/\//);
       }
       const webPreset = MAINSTREAM_PRESETS.find((w) => w.id === preset.id);
       expect(webPreset, `web fallback preset ${preset.id}`).toMatchObject({
@@ -489,6 +518,12 @@ describe("Provider model catalog provenance", () => {
         baseUrl: preset.baseUrl,
       });
     }
+    expect(MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === "fish-audio")).toMatchObject({
+      id: "fish-audio",
+      name: "Fish Audio",
+      api: "openai-completions",
+      baseUrl: "https://api.fish.audio/v1",
+    });
     expect(MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === "xai")?.api).toBe("openai-responses");
     expect(MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === "openrouter")?.supportedApis).toEqual(
       expect.arrayContaining(["openai-completions", "anthropic-messages"]),

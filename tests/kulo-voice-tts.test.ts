@@ -53,6 +53,68 @@ describe("official voice synthesis adapters", () => {
     });
   });
 
+  it("synthesizes Fish Audio s3-pro-free and s3-pro with model header, speed prosody, and optional reference_id", async () => {
+    const fetcher = vi.fn(async () => new Response(mp3, { status: 200, headers: { "content-type": "audio/mpeg" } }));
+    const freeRes = await synthesizeVoice(
+      { provider: "fish-audio", protocolAdapter: "fish-tts", modelId: "s3-pro-free", voice: "default", speed: "fast" },
+      key,
+      "你好，这是 S3 Pro 免费试用。",
+      { fetch: fetcher as typeof fetch },
+    );
+    expect(freeRes).toEqual({ bytes: mp3, mimeType: "audio/mpeg" });
+    expect(fetcher.mock.calls[0]?.[0]).toBe("https://api.fish.audio/v1/tts");
+    const freeReq = fetcher.mock.calls[0]?.[1] as RequestInit;
+    expect(freeReq.redirect).toBe("error");
+    expect(freeReq.headers).toMatchObject({
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json",
+      model: "s3-pro-free",
+    });
+    const freeBody = JSON.parse(String(freeReq.body));
+    expect(freeBody).toEqual({
+      text: "你好，这是 S3 Pro 免费试用。",
+      format: "mp3",
+      mp3_bitrate: 128,
+      prosody: { speed: 1.2, volume: 0 },
+    });
+    expect(freeBody).not.toHaveProperty("reference_id");
+    expect(freeBody).not.toHaveProperty("latency");
+
+    await synthesizeVoice(
+      {
+        provider: "fish-audio",
+        protocolAdapter: "fish-tts",
+        baseUrl: "https://api.fish.audio/v1",
+        modelId: "s3-pro",
+        voice: "933563129e564b19a115bedd57b7406a",
+        speed: "slow",
+      },
+      key,
+      "自定义音色测试。",
+      { fetch: fetcher as typeof fetch },
+    );
+    expect(fetcher.mock.calls[1]?.[0]).toBe("https://api.fish.audio/v1/tts");
+    const paidReq = fetcher.mock.calls[1]?.[1] as RequestInit;
+    expect(paidReq.headers).toMatchObject({ model: "s3-pro" });
+    expect(JSON.parse(String(paidReq.body))).toEqual({
+      text: "自定义音色测试。",
+      format: "mp3",
+      mp3_bitrate: 128,
+      prosody: { speed: 0.85, volume: 0 },
+      reference_id: "933563129e564b19a115bedd57b7406a",
+    });
+
+    const quotaFetcher = vi.fn(async () => new Response(key, { status: 402 }));
+    const err = await synthesizeVoice(
+      { provider: "fish-audio", modelId: "s3-pro", voice: "default", speed: "normal" },
+      key,
+      "余额不足",
+      { fetch: quotaFetcher as typeof fetch },
+    ).catch((cause: unknown) => cause);
+    expect(err).toMatchObject({ code: "voice_tts_provider_error", message: "语音合成额度不足，请检查账户余额或切换至免费模型。" });
+    expect(String(err)).not.toContain(key);
+  });
+
   it("rejects unsupported providers, invalid keys and oversized input before sending", async () => {
     const fetcher = vi.fn();
     await expect(synthesizeVoice({ ...config, provider: "https://other.example" as never }, key, "hello", { fetch: fetcher })).rejects.toMatchObject({ status: 400 });

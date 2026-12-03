@@ -88,11 +88,11 @@ export function settingsBuiltinLabel(label: string): string {
   return translate(label, BUILTIN_LABEL_ENGLISH[label] ?? label);
 }
 
-export function defaultModelThinkingLevels(api: CustomProviderApi): ThinkingLevelOption[] {
+export function defaultModelThinkingLevels(_api: CustomProviderApi): ThinkingLevelOption[] {
   return ["off", "low", "medium", "high", "xhigh"].map((id) => ({
     id,
     label: id,
-    value: id === "xhigh" && (api === "google-generative-ai" || api === "google-vertex") ? "high" : id,
+    value: id,
   }));
 }
 
@@ -251,6 +251,13 @@ export const MAINSTREAM_PRESETS: readonly MainstreamPresetMeta[] = [
     baseUrl: "https://api.mistral.ai",
     builtinId: "mistral",
   },
+  {
+    id: "fish-audio",
+    name: "Fish Audio",
+    api: "openai-completions",
+    baseUrl: "https://api.fish.audio/v1",
+    builtinId: "fish-audio",
+  },
 ];
 
 export const SUBSCRIPTION_PROVIDERS = [
@@ -305,7 +312,8 @@ export interface ThinkingMapRow {
   wire: string;
 }
 
-export function shortApiLabel(api: CustomProviderApi | string): string {
+export function shortApiLabel(api: CustomProviderApi | string, preset?: string): string {
+  if (preset === "fish-audio") return "Fish Audio TTS";
   switch (api) {
     case "openai-completions":
       return "OpenAI Chat";
@@ -335,7 +343,7 @@ export function shortApiLabel(api: CustomProviderApi | string): string {
 export function allowedWireEfforts(api: CustomProviderApi) {
   return api === "google-generative-ai" || api === "google-vertex"
     ? ALL_WIRE_EFFORTS.filter((o) =>
-        ["minimal", "low", "medium", "high"].includes(o.value),
+        ["minimal", "low", "medium", "high", "xhigh"].includes(o.value),
       )
     : ALL_WIRE_EFFORTS;
 }
@@ -344,7 +352,7 @@ export function normalizeWireForApi(wire: string, api: CustomProviderApi): strin
   const lower = wire.trim().toLowerCase();
   if (
     (api === "google-generative-ai" || api === "google-vertex") &&
-    !["minimal", "low", "medium", "high"].includes(lower)
+    !["minimal", "low", "medium", "high", "xhigh"].includes(lower)
   ) {
     return "high";
   }

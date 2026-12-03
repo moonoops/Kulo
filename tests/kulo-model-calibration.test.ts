@@ -116,7 +116,7 @@ describe("Multi-provider model metadata lookup & atomic calibration", () => {
             ],
             metadataSource: "models.dev",
           },
-          allowedThinkingWireValues: ["off", "minimal", "low", "medium", "high"],
+          allowedThinkingWireValues: ["off", "minimal", "low", "medium", "high", "xhigh"],
           nativeSearchAllowed: false,
         };
       }
@@ -153,13 +153,13 @@ describe("Multi-provider model metadata lookup & atomic calibration", () => {
           return fauxAssistantMessage([fauxToolCall("kulo_model_metadata_lookup", {})], { stopReason: "toolUse" });
         }
         if (phase === 2) {
-          // Simulate AI first accidentally passing invalid Google wire value "xhigh" -> must be rejected cleanly before mutating!
+          // Simulate AI first accidentally passing invalid Google wire value "max" -> must be rejected cleanly before mutating!
           return fauxAssistantMessage([
             fauxToolCall("kulo_model_calibrate", {
               updates_json: JSON.stringify([
                 {
                   providerId: "api-google-vertex",
-                  models: [{ id: "gemini-4-carbon", patch: { thinkingLevels: [{ id: "xhigh", label: "xhigh", value: "xhigh" }] } }],
+                  models: [{ id: "gemini-4-carbon", patch: { thinkingLevels: [{ id: "max", label: "max", value: "max" }] } }],
                 },
                 {
                   providerId: "api-openai",
@@ -231,8 +231,8 @@ describe("Multi-provider model metadata lookup & atomic calibration", () => {
       { timeout: 10_000, interval: 25 },
     );
 
-    // Phase 2 invalid Google "xhigh" error was caught and reported back to AI so it self-healed.
-    expect(toolResults.join("\n")).toContain("Google API 不支持思考强度映射值「xhigh」");
+    // Phase 2 invalid Google "max" error was caught and reported back to AI so it self-healed.
+    expect(toolResults.join("\n")).toContain("Google API 不支持思考强度映射值「max」");
 
     // Verify BOTH providers were updated atomically!
     const updatedProviders = f.hub.getSettingsView().blocks.model.value.customProviders ?? [];

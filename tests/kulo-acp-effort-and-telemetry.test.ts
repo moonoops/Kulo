@@ -185,6 +185,69 @@ describe("Stage 1 P0-1: tri-state effort capability & xhigh support", () => {
       effortCapability: "unsupported",
     });
     expect(cfg.models.find((m) => m.id === "claude-opus")?.efforts).toEqual(["low", "high", "xhigh"]);
+
+    // Antigravity ACP lists per-model efforts via `<baseId>-<effort>` in `models.availableModels`.
+    // Even when the active session model (`gemini-4-carbon`) only advertises low/medium/high in
+    // `configOptions.thought_level`, Gemini 4 Neon and Hydrogen must still expose `xhigh`, while
+    // Orchestrator variants stay `unsupported`.
+    const agySuffixCfg = modelsFromConfig({
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-4-carbon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+            { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+          ],
+        },
+        {
+          id: "thought_level",
+          category: "thought_level",
+          currentValue: "high",
+          options: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+        },
+      ],
+      models: {
+        currentModelId: "gemini-4-carbon-high",
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+          { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+          { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+          { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+          { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+          { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+          { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+        ],
+      },
+    });
+    expect(agySuffixCfg.models.find((m) => m.id === "gemini-4-neon")).toEqual({
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      efforts: ["low", "medium", "high", "xhigh"],
+      effortCapability: "supported",
+    });
+    expect(agySuffixCfg.models.find((m) => m.id === "gemini-4-hydrogen")?.efforts).toEqual(["high", "xhigh"]);
+    expect(agySuffixCfg.models.find((m) => m.id === "gemini-4-carbon")).toEqual({
+      id: "gemini-4-carbon",
+      name: "Gemini 4 Carbon",
+      efforts: ["low", "medium", "high"],
+      effortCapability: "supported",
+      isDefault: true,
+    });
+    expect(agySuffixCfg.models.find((m) => m.id === "gemini-pro-orchestrator-neon")).toEqual({
+      id: "gemini-pro-orchestrator-neon",
+      name: "Orchestrator (Neon)",
+      effortCapability: "unsupported",
+    });
   });
 
   it("clears stale thinkingLevel on unsupported models in settings-roles save validation while preserving valid xhigh", () => {

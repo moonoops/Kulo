@@ -316,6 +316,7 @@ const ADAPTER_OPTIONS_BY_PURPOSE: Record<Exclude<ModelPurpose, "chat">, Array<{ 
     { id: "openai-speech", label: "OpenAI Speech" },
     { id: "minimax-t2a", label: "MiniMax T2A" },
     { id: "gemini-tts", label: "Gemini TTS" },
+    { id: "fish-tts", label: "Fish Audio TTS" },
   ],
   asr: [
     { id: "openai-asr", label: "OpenAI Transcriptions" },

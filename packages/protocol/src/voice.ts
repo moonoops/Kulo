@@ -1,4 +1,4 @@
-export type VoiceTtsProvider = "minimax-cn" | "minimax-global" | "gemini" | "openai";
+export type VoiceTtsProvider = "minimax-cn" | "minimax-global" | "gemini" | "openai" | "fish-audio";
 export type VoiceLiveProvider = "openai" | "gemini" | "vertex";
 export type VoiceSpeed = "slow" | "normal" | "fast";
 export type VoiceAsrStatus = "unprepared" | "preparing" | "ready" | "error";

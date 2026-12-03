@@ -481,14 +481,14 @@ export type ModelPurpose = (typeof MODEL_PURPOSES)[number];
 
 export const MODEL_PROTOCOL_ADAPTERS = [
   "openai-image", "gemini-image", "vertex-image", "custom-image",
-  "openai-speech", "minimax-t2a", "gemini-tts",
+  "openai-speech", "minimax-t2a", "gemini-tts", "fish-tts",
   "openai-asr", "openai-realtime", "gemini-live", "vertex-live",
 ] as const;
 export type ModelProtocolAdapter = (typeof MODEL_PROTOCOL_ADAPTERS)[number];
 
 const IMAGE_MODEL_ID_PATTERN = /(?:^|\/)(?:gpt-image(?:-|$)|chatgpt-image(?:-|$)|dall-e(?:-|$)|imagen(?:[-.@]|$)|nano-banana(?:[-.@]|$)|gemini-(?:nano-banana(?:[-.@]|$)|[^/]*-image(?:[-.@]|$)))/i;
 const LIVE_MODEL_ID_PATTERN = /(?:^|[/-])(?:gpt-realtime|gpt-4o-realtime|gpt-live|gemini-live|gemini-[^/]*-live|gemini-[^/]*-native-audio)(?:[-.@]|$)/i;
-const TTS_MODEL_ID_PATTERN = /(?:^|[/-])(?:tts-\d|gpt-4o[^/]*-tts|gpt-audio[^/]*-tts|gemini-[^/]*-tts|speech-\d[\d.]*|qwen\d*-tts|cosyvoice|fish-speech|kokoro)(?:[-.@]|$)/i;
+const TTS_MODEL_ID_PATTERN = /(?:^|[/-])(?:tts-\d|gpt-4o[^/]*-tts|gpt-audio[^/]*-tts|gemini-[^/]*-tts|speech-\d[\d.]*|qwen\d*-tts|cosyvoice|fish-speech|s[23](?:\.\d+)?-pro(?:-free)?|kokoro)(?:[-.@]|$)/i;
 const ASR_MODEL_ID_PATTERN = /(?:^|[/-])(?:whisper(?:[-.@]|$)|gpt-4o[^/]*-transcribe|sensevoice|paraformer|funasr|canary-qwen)(?:[-.@]|$)/i;
 
 /** Infer primary model purpose from explicit declaration, output modalities, or well-known model family IDs. */
@@ -525,6 +525,7 @@ export function defaultProtocolAdapterForModel(
     return "openai-image";
   }
   if (purpose === "tts") {
+    if (preset === "fish-audio" || /(?:^|\/)(?:fish-speech|s[23](?:\.\d+)?-pro(?:-free)?)(?:$|-)/.test(lower)) return "fish-tts";
     if (preset === "minimax-cn" || preset === "minimax" || /(?:^|\/)speech-\d/.test(lower)) return "minimax-t2a";
     if (preset === "google" || providerApi === "google-generative-ai" || /(?:^|\/)gemini-/.test(lower)) return "gemini-tts";
     return "openai-speech";
@@ -546,6 +547,8 @@ export function defaultVoicesForAdapter(adapter: ModelProtocolAdapter | undefine
       return ["male-qn-qingse", "female-shaonv", "male-qn-jingying", "female-yujie"];
     case "gemini-tts":
       return ["Kore", "Aoede", "Puck", "Charon", "Zephyr", "Fenrir", "Leda", "Orus"];
+    case "fish-tts":
+      return ["default"];
     case "openai-speech":
       return ["marin", "alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"];
     case "openai-realtime":

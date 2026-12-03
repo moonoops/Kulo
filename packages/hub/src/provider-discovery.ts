@@ -3,7 +3,8 @@ import { request as httpsRequest } from "node:https";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { resolveHttpProxyUrlForTarget } from "@earendil-works/pi-ai/utils/node-http-proxy";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { inferModelPurpose, isImageGenerationModel, isOfficialVertexBaseUrl, MODEL_PURPOSES, redactSensitiveText, type CustomProviderApi, type ModelModality, type ModelPurpose } from "@kulo/protocol";
+import { inferModelPurpose, isImageGenerationModel, isOfficialVertexBaseUrl, MODEL_PURPOSES, redactSensitiveText, type CustomProviderApi, type ModelModality, type ModelProtocolAdapter, type ModelPurpose } from "@kulo/protocol";
+import { fetchFishAudioModels, isFishAudioBaseUrl } from "./fish-audio-catalog.js";
 import { getDirectDispatcher } from "./http-transport.js";
 import { isPrivateLocalModelEndpoint } from "./local-model-endpoint.js";
 import { fetchVertexPublicModels } from "./vertex-public-catalog.js";
@@ -11,6 +12,8 @@ import { fetchVertexPublicModels } from "./vertex-public-catalog.js";
 export interface RawDiscoveredModel {
   id: string;
   purpose?: ModelPurpose;
+  protocolAdapter?: ModelProtocolAdapter;
+  voices?: string[];
   inputModalities?: ModelModality[];
   outputModalities?: ModelModality[];
   reasoning?: boolean;
@@ -251,10 +254,19 @@ export async function fetchLiveProviderModels(options: {
   baseUrl: string;
   api: CustomProviderApi;
   apiKey?: string;
+  preset?: string;
   signal: AbortSignal;
 }): Promise<RawDiscoveredModel[]> {
   try {
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(30_000)]);
+    if (options.preset === "fish-audio" || isFishAudioBaseUrl(options.baseUrl)) {
+      return await fetchFishAudioModels({
+        baseUrl: options.baseUrl,
+        apiKey: options.apiKey,
+        fetchPage: fetchModelListPage,
+        signal,
+      });
+    }
     if (options.api === "google-vertex" && isOfficialVertexBaseUrl(options.baseUrl)) {
       return await fetchVertexPublicModels((url, pageSignal) => fetchModelListPage(url, {
         Accept: "text/html",

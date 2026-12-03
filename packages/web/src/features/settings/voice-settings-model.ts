@@ -39,6 +39,7 @@ export interface VoiceSettingsEditorState {
 
 export function ttsProviderForAdapter(adapter?: ModelProtocolAdapter, preset?: string): VoiceTtsProvider {
   if (adapter === "gemini-tts") return "gemini";
+  if (adapter === "fish-tts") return "fish-audio";
   if (adapter === "minimax-t2a") return preset === "minimax" ? "minimax-global" : "minimax-cn";
   return "openai";
 }

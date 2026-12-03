@@ -89,69 +89,10 @@ import {
   openAIResponsesCompat,
   sanitizeThinkingLevelMapForApi,
 } from "./models.js";
+import { wrapGoogleProviderStreams, wrapGoogleThinkingStreams } from "./google-thinking-stream.js";
+import { MAINSTREAM_PROVIDER_PRESETS, PRESET_BY_ID, type MainstreamProviderPreset } from "./provider-presets.js";
 
-export interface MainstreamProviderPreset {
-  id: string;
-  name: string;
-  api: CustomProviderApi;
-  supportedApis?: readonly CustomProviderApi[];
-  baseUrl: string;
-  builtinId: string;
-}
-
-const CURATED_PRESET_DEFINITIONS: ReadonlyArray<{
-  id: string;
-  name: string;
-  fallbackApi?: CustomProviderApi;
-  fallbackBaseUrl?: string;
-}> = [
-  { id: "openai", name: "OpenAI / Codex" },
-  { id: "google", name: "Gemini · AI Studio" },
-  { id: "google-vertex", name: "Google Vertex AI", fallbackBaseUrl: "https://aiplatform.googleapis.com" },
-  { id: "anthropic", name: "Claude" },
-  { id: "deepseek", name: "DeepSeek" },
-  { id: "openrouter", name: "OpenRouter", fallbackApi: "openai-completions" },
-  { id: "xai", name: "xAI Grok" },
-  { id: "moonshotai-cn", name: "Kimi" },
-  { id: "minimax-cn", name: "MiniMax · 国内" },
-  { id: "minimax", name: "MiniMax · 国际" },
-  { id: "zai-coding-cn", name: "智谱 GLM" },
-  { id: "qwen-token-plan-cn", name: "通义千问" },
-  { id: "groq", name: "Groq" },
-  { id: "mistral", name: "Mistral" },
-];
-
-function buildMainstreamProviderPresets(): readonly MainstreamProviderPreset[] {
-  const validApis = new Set<string>(CUSTOM_PROVIDER_APIS);
-  const builtinsById = new Map(builtinProviders().map((p) => [p.id, p]));
-  return CURATED_PRESET_DEFINITIONS.map((def) => {
-    const builtin = builtinsById.get(def.id);
-    if (!builtin) {
-      throw new Error(`Missing @earendil-works/pi-ai builtin provider '${def.id}'`);
-    }
-    const modelApis = [...new Set(
-      builtin.getModels()
-        .map((m) => m.api)
-        .filter((api): api is CustomProviderApi => validApis.has(api)),
-    )];
-    const api = (modelApis.length === 1 ? modelApis[0] : def.fallbackApi ?? modelApis[0]) ?? "openai-completions";
-    const baseUrl = builtin.baseUrl ?? def.fallbackBaseUrl ?? "";
-    return {
-      id: def.id,
-      name: def.name,
-      api,
-      ...(modelApis.length > 1 ? { supportedApis: modelApis } : {}),
-      baseUrl,
-      builtinId: def.id,
-    };
-  });
-}
-
-export const MAINSTREAM_PROVIDER_PRESETS: readonly MainstreamProviderPreset[] = buildMainstreamProviderPresets();
-
-const PRESET_BY_ID = new Map<string, MainstreamProviderPreset>(
-  MAINSTREAM_PROVIDER_PRESETS.map((p) => [p.id, p]),
-);
+export { MAINSTREAM_PROVIDER_PRESETS, type MainstreamProviderPreset };
 
 let lazyBuiltinsRegistered = false;
 function ensureLazyBuiltinsRegistered(): void {
@@ -384,9 +325,9 @@ function getStreamForCustomApi(api: CustomProviderApi): ProviderStreams {
     case "anthropic-messages":
       return anthropicMessagesApi();
     case "google-generative-ai":
-      return googleGenerativeAIApi();
+      return wrapGoogleThinkingStreams(googleGenerativeAIApi());
     case "google-vertex":
-      return googleVertexApi();
+      return wrapGoogleThinkingStreams(googleVertexApi());
     case "mistral-conversations":
       return mistralConversationsApi();
     case "azure-openai-responses":
@@ -405,8 +346,8 @@ function getAllCustomApiStreams(): Record<CustomProviderApi, ProviderStreams> {
     "openai-completions": openAICompletionsApi(),
     "openai-responses": openAIResponsesApi(),
     "anthropic-messages": anthropicMessagesApi(),
-    "google-generative-ai": googleGenerativeAIApi(),
-    "google-vertex": googleVertexApi(),
+    "google-generative-ai": wrapGoogleThinkingStreams(googleGenerativeAIApi()),
+    "google-vertex": wrapGoogleThinkingStreams(googleVertexApi()),
     "mistral-conversations": mistralConversationsApi(),
     "azure-openai-responses": azureOpenAIResponsesApi(),
     "openai-codex-responses": openAICodexResponsesApi(),
@@ -808,7 +749,7 @@ export class KuloProviderManager {
     this.#builtinIds = new Set(this.#builtins.map((p) => p.id));
     for (const p of this.#builtins) {
       this.#builtinModelTemplates.set(p.id, p.getModels());
-      const native: Provider<Api> = p.refreshModels ? {
+      const native: Provider<Api> = wrapGoogleProviderStreams(p.refreshModels ? {
         ...p,
         refreshModels: async (context: RefreshModelsContext) => {
           let publishedIds: ReadonlySet<string> | undefined;
@@ -827,7 +768,7 @@ export class KuloProviderManager {
             this.#recordModelRefresh(p.id);
           }
         },
-      } : p;
+      } : p);
       this.#nativeBuiltinProviders.set(p.id, native);
       this.models.setProvider(native);
     }
@@ -1025,7 +966,7 @@ export class KuloProviderManager {
       }
 
       const presetMeta = cp.preset ? PRESET_BY_ID.get(cp.preset) : undefined;
-      const multiApiTemplates = presetMeta?.supportedApis && isSameOrigin(normalizedBaseUrl, presetMeta.baseUrl)
+      const multiApiTemplates = presetMeta?.builtinId && presetMeta.supportedApis && isSameOrigin(normalizedBaseUrl, presetMeta.baseUrl)
         ? new Map((this.#builtinModelTemplates.get(presetMeta.builtinId) ?? []).map((t) => [t.id.toLowerCase(), t]))
         : undefined;
       const resolveModelApi = (id: string): CustomProviderApi => {
@@ -1064,7 +1005,7 @@ export class KuloProviderManager {
         fetchModels: async (ctx: RefreshModelsContext) => {
           const key = cp.api === "google-vertex" && isOfficialVertexBaseUrl(normalizedBaseUrl)
             ? undefined : apiKeyForOrigin(ctx.credential, normalizedBaseUrl);
-          const discovered = await fetchLiveProviderModels({ baseUrl: normalizedBaseUrl, api: cp.api, apiKey: key, signal: ctx.signal });
+          const discovered = await fetchLiveProviderModels({ baseUrl: normalizedBaseUrl, api: cp.api, apiKey: key, ...(cp.preset ? { preset: cp.preset } : {}), signal: ctx.signal });
           this.#recordModelRefresh(cp.id);
           const merged = new Map<string, CustomModelConfig>(
             modelConfigs.map((m) => [m.id, m]),
@@ -1264,6 +1205,8 @@ export class KuloProviderManager {
         const item = nonChatConfigToProviderModelItem({
           id: raw.id,
           purpose,
+          ...(raw.protocolAdapter ? { protocolAdapter: raw.protocolAdapter } : {}),
+          ...(raw.voices?.length ? { voices: [...raw.voices] } : {}),
           ...(raw.name ? { name: raw.name } : regEntry?.name ? { name: regEntry.name } : baseItem?.name ? { name: baseItem.name } : {}),
           ...(outputModalities ? { outputModalities } : {}),
           ...(raw.contextWindow ? { contextWindow: raw.contextWindow } : regEntry?.contextWindow ? { contextWindow: regEntry.contextWindow } : {}),
@@ -1475,6 +1418,7 @@ export class KuloProviderManager {
           baseUrl,
           api: targetApi,
           apiKey: resolvedKey,
+          ...(effectivePresetId ? { preset: effectivePresetId } : {}),
           signal: AbortSignal.timeout(30_000),
         }),
         metadataRefresh,

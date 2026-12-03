@@ -332,4 +332,29 @@ describe("voice settings and capability isolation", () => {
     expect(afterClear.call).toMatchObject({ enabled: false, modelId: "", voice: "" });
     expect(afterClear.call.providerId).toBeUndefined();
   });
+
+  it("synthesizes speech through a provider-backed Fish Audio S3 Pro Free model", async () => {
+    const mp3 = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00]);
+    const fetcher = vi.fn(async () => new Response(mp3, { status: 200, headers: { "content-type": "audio/mpeg" } }));
+    const f = await fixture({
+      fetch: fetcher as typeof fetch,
+      resolveModel: async (providerId, modelId) =>
+        providerId === "api-fish-audio" && modelId === "s3-pro-free"
+          ? { baseUrl: "https://api.fish.audio/v1", apiKey: key, protocolAdapter: "fish-tts", preset: "fish-audio" }
+          : undefined,
+    });
+    await f.service.syncProviderModels([
+      { purpose: "tts", providerId: "api-fish-audio", modelId: "s3-pro-free", protocolAdapter: "fish-tts", preset: "fish-audio", voices: ["default"], authenticated: true },
+    ]);
+    const bound = await f.service.snapshot();
+    expect(bound.tts).toMatchObject({ provider: "fish-audio", providerId: "api-fish-audio", modelId: "s3-pro-free", voice: "default", hasCredential: true });
+    await f.service.configure({
+      expectedRevision: bound.revision,
+      tts: { enabled: true, provider: "fish-audio", providerId: "api-fish-audio", modelId: "s3-pro-free", voice: "default", speed: "normal" },
+    });
+    const out = await f.service.synthesize("你好，Fish Audio。");
+    expect(out).toEqual({ bytes: mp3, mimeType: "audio/mpeg" });
+    expect(fetcher.mock.calls[0]?.[0]).toBe("https://api.fish.audio/v1/tts");
+    expect((fetcher.mock.calls[0]?.[1] as RequestInit).headers).toMatchObject({ model: "s3-pro-free" });
+  });
 });

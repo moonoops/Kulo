@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultModelThinkingLevels, getModelThinkingLevels, modelEffortOptions, toProviderModelItem, buildProviderModelGroups } from "./settings-helpers";
+import { allowedWireEfforts, defaultModelThinkingLevels, getModelThinkingLevels, modelEffortOptions, normalizeWireForApi, toProviderModelItem, buildProviderModelGroups } from "./settings-helpers";
 import type { KuloSettingsView } from "@kulo/protocol";
 
 describe("configurable model thinking levels", () => {
@@ -21,7 +21,10 @@ describe("configurable model thinking levels", () => {
       { id: "low", label: "low", value: "minimal" },
       { id: "high", label: "high", value: "max" },
     ]);
-    expect(defaultModelThinkingLevels("google-generative-ai").at(-1)).toEqual({ id: "xhigh", label: "xhigh", value: "high" });
+    expect(defaultModelThinkingLevels("google-generative-ai").at(-1)).toEqual({ id: "xhigh", label: "xhigh", value: "xhigh" });
+    expect(allowedWireEfforts("google-generative-ai").map((o) => o.value)).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
+    expect(normalizeWireForApi("xhigh", "google-vertex")).toBe("xhigh");
+    expect(normalizeWireForApi("max", "google-vertex")).toBe("high");
     expect(getModelThinkingLevels({ thinkingLevelMap: { off: null, high: "high" } }, "google-generative-ai")).toEqual([{ id: "high", label: "high", value: "high" }]);
     expect(getModelThinkingLevels({ thinkingLevelMap: { off: null } }, "google-generative-ai").map((level) => level.id)).toEqual(["low", "medium", "high", "xhigh"]);
   });

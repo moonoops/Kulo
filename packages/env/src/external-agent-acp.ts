@@ -367,12 +367,39 @@ export async function probeGrokQuota(options: {
   }
 }
 
-export function extractModelsFromAcpModelState(modelState: RpcValue): {
+const CANONICAL_EFFORT_SET = new Set<string>(CANONICAL_EFFORT_RANK);
+
+function splitKnownModelEffortSuffix(
+  rawId: string,
+  sortedKnownBaseIds: readonly string[],
+): { baseId: string; effort?: string } | undefined {
+  if (!sortedKnownBaseIds.length || rawId.includes("?")) return undefined;
+  if (sortedKnownBaseIds.includes(rawId)) return { baseId: rawId };
+  for (const baseId of sortedKnownBaseIds) {
+    if (!rawId.startsWith(`${baseId}-`)) continue;
+    const suffix = rawId.slice(baseId.length + 1).toLowerCase();
+    if (CANONICAL_EFFORT_SET.has(suffix)) {
+      return { baseId, effort: suffix };
+    }
+  }
+  return undefined;
+}
+
+export function extractModelsFromAcpModelState(
+  modelState: RpcValue,
+  knownBaseIds?: readonly string[],
+): {
   models: ExternalAgentModelInfo[];
   currentModelId?: string;
 } {
+  const sortedKnownBaseIds = knownBaseIds?.length
+    ? [...new Set(knownBaseIds.map((id) => id.trim()).filter(Boolean))].sort((a, b) => b.length - a.length)
+    : [];
   const rawCurrent = asString(modelState.currentModelId).trim();
-  const currentModelId = rawCurrent ? rawCurrent.split("?")[0] || undefined : undefined;
+  const rawCurrentBase = rawCurrent ? rawCurrent.split("?")[0] || undefined : undefined;
+  const currentModelId = rawCurrentBase
+    ? (splitKnownModelEffortSuffix(rawCurrentBase, sortedKnownBaseIds)?.baseId ?? rawCurrentBase)
+    : undefined;
   const listed: Array<{ id: string; name: string }> = [];
   const perModelEfforts = new Map<string, string[]>();
   const explicitUnsupportedIds = new Set<string>();
@@ -383,7 +410,9 @@ export function extractModelsFromAcpModelState(modelState: RpcValue): {
       const rawId = asString(entry.modelId).trim() || asString(entry.id).trim();
       if (!rawId) continue;
       const qIndex = rawId.indexOf("?");
-      const baseId = qIndex >= 0 ? rawId.slice(0, qIndex) : rawId;
+      const withoutQuery = qIndex >= 0 ? rawId.slice(0, qIndex) : rawId;
+      const suffixMatch = qIndex < 0 ? splitKnownModelEffortSuffix(withoutQuery, sortedKnownBaseIds) : undefined;
+      const baseId = suffixMatch?.baseId ?? withoutQuery;
       if (!baseId) continue;
       if (!listed.some((item) => item.id === baseId)) {
         listed.push({ id: baseId, name: asString(entry.name).trim() || baseId });
@@ -397,6 +426,10 @@ export function extractModelsFromAcpModelState(modelState: RpcValue): {
       if (explicitlyDisabled) {
         explicitUnsupportedIds.add(baseId);
         continue;
+      }
+
+      if (suffixMatch?.effort && !efforts.includes(suffixMatch.effort)) {
+        efforts.push(suffixMatch.effort);
       }
 
       if (qIndex >= 0) {

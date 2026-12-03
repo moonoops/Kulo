@@ -55,7 +55,51 @@ describe("Model metadata registry & official API defaults", () => {
     expect(vertex.model.supportedThinkingLevels).not.toContain("xhigh");
     expect(vertex.model.nativeTools).toBeUndefined();
     expect(vertex.nativeSearchAllowed).toBe(false);
-    expect(vertex.allowedThinkingWireValues).toEqual(["off", "minimal", "low", "medium", "high"]);
+    expect(vertex.allowedThinkingWireValues).toEqual(["off", "minimal", "low", "medium", "high", "xhigh"]);
+
+    // 1b. Gemini 4 Neon & Hydrogen expose xhigh on both Google AI Studio and Vertex AI
+    const neonAiStudio = await manager.resolveModelMetadata({
+      modelId: "gemini-4-neon",
+      api: "google-generative-ai",
+      preset: "google",
+    });
+    expect(neonAiStudio.model.supportedThinkingLevels).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(neonAiStudio.model.thinkingLevelMap?.xhigh).toBe("xhigh");
+    expect(neonAiStudio.model.thinkingLevels?.map((l) => l.value)).toEqual(["low", "medium", "high", "xhigh"]);
+
+    const neonVertex = await manager.resolveModelMetadata({
+      modelId: "gemini-4-neon",
+      api: "google-vertex",
+      preset: "google-vertex",
+    });
+    expect(neonVertex.model.supportedThinkingLevels).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(neonVertex.model.thinkingLevelMap?.xhigh).toBe("xhigh");
+
+    // 1c. Gemini 4 Live & Fish Audio S3 Pro metadata resolution
+    const gemini4Live = await manager.resolveModelMetadata({
+      modelId: "gemini-4-live",
+      api: "google-generative-ai",
+      preset: "google",
+    });
+    expect(gemini4Live.model).toMatchObject({
+      id: "gemini-4-live",
+      name: "Gemini 4 Live",
+      purpose: "live",
+      protocolAdapter: "gemini-live",
+    });
+
+    const fishS3Free = await manager.resolveModelMetadata({
+      modelId: "s3-pro-free",
+      api: "openai-completions",
+      preset: "fish-audio",
+    });
+    expect(fishS3Free.model).toMatchObject({
+      id: "s3-pro-free",
+      name: "Fish Audio S3 Pro (Free)",
+      purpose: "tts",
+      protocolAdapter: "fish-tts",
+      voices: ["default"],
+    });
 
     // 2. Official OpenAI Responses: gpt-5.4 & dated gpt-4.1-2025-04-14
     const gpt54 = await manager.resolveModelMetadata({

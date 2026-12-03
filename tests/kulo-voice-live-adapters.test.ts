@@ -177,6 +177,38 @@ describe("Live voice provider adapters", () => {
     connection.close(); await connection.closed;
   });
 
+  it("uses nonblocking Gemini function responses for gemini-4-live and tolerates spaced PCM mime types", async () => {
+    const { socket, connection, delegated, events } = await ready("gemini", "gemini-4-live");
+    expect(socket.sent[0]!.setup).toMatchObject({
+      model: "models/gemini-4-live",
+      tools: [{ functionDeclarations: [{ name: "delegate_to_kulo", behavior: "NON_BLOCKING" }] }],
+    });
+    socket.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [
+            { thought: true, text: "internal reasoning" },
+            { inlineData: { mimeType: "audio/pcm; rate=24000", data: Buffer.alloc(640).toString("base64") } },
+          ],
+        },
+      },
+    });
+    expect(events).toContainEqual(expect.objectContaining({ type: "audio", sampleRate: 24000 }));
+    socket.receive({ toolCall: { functionCalls: [{ id: "fc_g4", name: "delegate_to_kulo", args: { request: "查询今天日程" } }] } });
+    await Promise.resolve();
+    expect(delegated).toHaveBeenCalledExactlyOnceWith({ id: "fc_g4", text: "查询今天日程" });
+    connection.sendTaskResult("fc_g4", "正在查询", false);
+    expect(socket.sent.at(-1)).toMatchObject({
+      toolResponse: { functionResponses: [{ id: "fc_g4", scheduling: "SILENT", willContinue: true }] },
+    });
+    connection.sendTaskResult("fc_g4", "今天下午两点开会", true);
+    expect(socket.sent.at(-1)).toMatchObject({
+      toolResponse: { functionResponses: [{ id: "fc_g4", scheduling: "WHEN_IDLE", willContinue: false }] },
+    });
+    connection.close();
+    await connection.closed;
+  });
+
   it("releases synchronous tools promptly and does not cancel Kulo tasks on interruption", async () => {
     const { socket, delegated, connection, events } = await ready("gemini", "gemini-3.1-flash-live-preview");
     expect(socket.sent[0]!.setup.tools[0].functionDeclarations[0]).not.toHaveProperty("behavior");

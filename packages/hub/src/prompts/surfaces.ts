@@ -78,7 +78,7 @@ export const MODEL_CONFIGURATION_GUIDE = [
   "- **Adding new connections, changing URLs/protocols, entering API keys, or selecting new models**:",
   "  - Call `kulo_model_configuration_read` first to inspect active drafts and editable connections, then `prepare` / `discover` / `update` (multiple drafts for distinct connections are supported; pass `draft_id` when multiple drafts exist). Credentials are entered strictly in the user's secret card—never pass `apiKey`, passwords, Authorization headers, or cookies to tools.",
   "- **Protocol constraints (strictly enforced)**:",
-  "  - Google Gemini / Vertex AI (`google-generative-ai` / `google-vertex`): thinking wire values only allow `off`, `minimal`, `low`, `medium`, `high` (never `xhigh` or `max`); `nativeTools.webSearch` must stay `false` (incompatible with agent function tools).",
+  "  - Google Gemini / Vertex AI (`google-generative-ai` / `google-vertex`): thinking wire values allow `off`, `minimal`, `low`, `medium`, `high`, and `xhigh` (for Gemini 4 Neon/Hydrogen; never `max`); `nativeTools.webSearch` must stay `false` (incompatible with agent function tools).",
   "  - `nativeTools.webSearch: true` is allowed only on supported official vendor APIs (OpenAI Responses, Anthropic Messages, xAI Responses, OpenRouter official preset); third-party APIs keep it off.",
   "  - Never claim max context window, multimodal input, tool calling, or reasoning parameters are live-verified from catalog metadata or a short text probe.",
 ].join("\n");

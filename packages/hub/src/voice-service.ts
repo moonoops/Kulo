@@ -103,6 +103,7 @@ function callIdentity(call: StoredCall): string { return JSON.stringify([call.pr
 
 function ttsProviderFromAdapter(adapter: ModelProtocolAdapter | undefined, preset?: string): VoiceTtsProvider {
   if (adapter === "gemini-tts") return "gemini";
+  if (adapter === "fish-tts") return "fish-audio";
   if (adapter === "minimax-t2a") return preset === "minimax" ? "minimax-global" : "minimax-cn";
   return "openai";
 }
@@ -527,7 +528,7 @@ export class KuloVoiceService {
       if (!resolved) fail(409, "voice_model_required", "所选语音合成模型已不可用，请重新选择。");
       if (!resolved.apiKey) fail(409, "voice_credential_required", "请先在模型设置中配置语音合成模型的 API Key。");
       const rawAdapter = resolved.protocolAdapter ?? defaultProtocolAdapterForModel("tts", tts.modelId, undefined, resolved.preset);
-      const protocolAdapter = rawAdapter === "gemini-tts" || rawAdapter === "minimax-t2a" || rawAdapter === "openai-speech" ? rawAdapter : "openai-speech";
+      const protocolAdapter = rawAdapter === "gemini-tts" || rawAdapter === "minimax-t2a" || rawAdapter === "openai-speech" || rawAdapter === "fish-tts" ? rawAdapter : "openai-speech";
       return synthesizeVoice({ ...tts, provider: tts.provider ?? ttsProviderFromAdapter(protocolAdapter, resolved.preset), protocolAdapter, baseUrl: resolved.baseUrl }, resolved.apiKey, targetText, { fetch: this.#options.fetch, signal });
     }
     if (!tts.provider) fail(409, "voice_model_required", "请先在模型设置中添加并选择语音合成模型。");

@@ -112,11 +112,11 @@ function sanitizeModalities(
   return undefined;
 }
 
-const GOOGLE_VALID_WIRE_THINKING = new Set(["minimal", "low", "medium", "high"]);
+const GOOGLE_VALID_WIRE_THINKING = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 
 export function allowedThinkingWireValuesForApi(api?: CustomProviderApi): readonly string[] | undefined {
   if (api === "google-generative-ai" || api === "google-vertex") {
-    return ["off", "minimal", "low", "medium", "high"];
+    return ["off", "minimal", "low", "medium", "high", "xhigh"];
   }
   if (api === "anthropic-messages" || api === "bedrock-converse-stream") {
     return [...VALID_THINKING_KEYS];
@@ -147,7 +147,7 @@ export function sanitizeThinkingLevels(raw: unknown, api?: CustomProviderApi): T
     }
     if ((api === "google-generative-ai" || api === "google-vertex") &&
       wire !== "off" && !GOOGLE_VALID_WIRE_THINKING.has(wire)) {
-      throw new SettingsUpdateError(400, `Google API 不支持思考强度映射值「${wire}」，仅支持 off、minimal、low、medium、high。`);
+      throw new SettingsUpdateError(400, `Google API 不支持思考强度映射值「${wire}」，仅支持 off、minimal、low、medium、high、xhigh。`);
     }
     if ((api === "anthropic-messages" || api === "bedrock-converse-stream") &&
       !VALID_THINKING_KEYS.includes(wire as BuiltinThinkingEffort)) {
@@ -521,7 +521,7 @@ export type KuloDurableSettings = {
   rolesMigratedV3?: boolean;
   rolesMigratedV4?: boolean;
   rolesMigratedV5?: boolean;
-  gatewayMigratedV2?: boolean;
+  gatewayMigratedV2?: boolean; googleXhighMigratedV1?: boolean;
   executionTrustModeRevision?: number;
   globalRevision: number;
   revisions: Record<SettingsBlockName, number>;
@@ -551,7 +551,7 @@ export const KuloSettingsDoc = defineDoc<KuloDurableSettings & JsonObject>({
       rolesMigratedV3: true,
       rolesMigratedV4: true,
       rolesMigratedV5: true,
-      gatewayMigratedV2: true,
+      gatewayMigratedV2: true, googleXhighMigratedV1: true,
       executionTrustModeRevision: 1,
       globalRevision: 1,
       revisions: {
