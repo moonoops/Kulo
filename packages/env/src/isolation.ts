@@ -406,6 +406,11 @@ export function buildWorkerSandboxProfile(options: {
     "(allow process-info* (target same-sandbox))",
     "(deny file-write*)",
     '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (subpath "/dev/fd"))',
+    // Apple Bash 3.2 ignores TMPDIR for heredocs. It checks /private/var/tmp for
+    // write access, then creates, writes, and unlinks a regular sh-thd file there.
+    '(allow file-write-data (literal "/private/var/tmp"))',
+    '(allow file-write-create (require-all (regex #"^/private/var/tmp/sh-thd-[0-9]+$") (vnode-type REGULAR-FILE)))',
+    '(allow file-write-data file-write-unlink (regex #"^/private/var/tmp/sh-thd-[0-9]+$"))',
     ...writablePaths.map((entry) => `(allow file-read* file-write* (subpath ${quoted(entry)}))`),
     ...readOnlyPaths.map((entry) => `(allow file-read* (subpath ${quoted(entry)}))`),
     ...protectedPaths.flatMap((entry) => {
