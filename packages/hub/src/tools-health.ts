@@ -21,19 +21,19 @@ const READ_ACTIONS = [
   "timeseries", "profile_get", "baselines", "digest", "training_logs",
 ] as const;
 const READ_ACTIONS_SET: ReadonlySet<string> = new Set(READ_ACTIONS);
-const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "Local date (YYYY-MM-DD)." });
+const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" });
 const parameters = obj({
   action: oneOf(READ_ACTIONS),
-  date: opt(str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "Last local date in the window (YYYY-MM-DD)." })),
+  date: opt(str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "YYYY-MM-DD" })),
   from_date: opt(localDate), to_date: opt(localDate),
   source: opt(oneOf(TRAINING_SOURCE_APPS)), category: opt(oneOf(TRAINING_CATEGORIES)),
   muscle_group: opt(oneOf(TRAINING_MUSCLE_GROUPS)), exercise: opt(str({ minLength: 1, maxLength: 120 })),
   include_sets: opt(bool()),
-  days: opt(int({ minimum: 1, maximum: 365, description: "Number of days to include." })),
+  days: opt(int({ minimum: 1, maximum: 365 })),
   metric: opt(oneOf([...new Set([...APPLE_HEALTH_DAILY_METRIC_KEYS_V2, ...APPLE_HEALTH_BODY_METRICS_V2,
     ...APPLE_HEALTH_TIMESERIES_METRICS, ...APPLE_HEALTH_BASELINE_METRICS, "sleep_hours"] as const)])),
-  activity_type: opt(str({ minLength: 1, maxLength: 128, description: "Workout activity, such as running." })),
-  workout_id: opt(str({ minLength: 1, description: "Workout UUID for workout_detail." })),
+  activity_type: opt(str({ minLength: 1, maxLength: 128 })),
+  workout_id: opt(str({ minLength: 1 })),
   include_segments: opt(bool()),
   max_points: opt(int({ minimum: 10, maximum: 1000 })),
   limit: opt(int({ minimum: 1, maximum: 50 })),
@@ -167,8 +167,8 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
     name: "kulo-apple-health",
     tools: [defineTool({
       name: TOOL_NAME,
-      description: "Query private synced Apple Health wellness data and report coverage gaps. 关键词：Apple Health HealthKit 健康 步数 热量 心率 HRV 血氧 睡眠 锻炼 体重 趋势 呼吸频率 心率曲线 睡眠分期 腕温 健康档案 基线 恢复 血压 血糖 训练记录 动作 组数 重量 训记 e1RM",
-      parameters, replay: "safe", deferred: true, outputLimits: HEALTH_TOOL_LIMITS,
+      description: "Query private synced Apple Health data (summary, sleep, heart/HRV, workouts, training logs, baselines, digest) and coverage gaps.",
+      parameters, replay: "safe", outputLimits: HEALTH_TOOL_LIMITS,
       execute: async (args, api, context) => {
         const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
         if (!allowed || isSettings) return mainChatOnly();

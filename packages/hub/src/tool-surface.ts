@@ -130,7 +130,6 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
   { name: "kulo_inspect", audiences: ALL_ORCHESTRATOR, tier: "deferred", scope: "global" },
   { name: "kulo_close", audiences: ALL_ORCHESTRATOR, tier: "deferred", scope: "global" },
   { name: "kulo_task_board", audiences: ["chat"], tier: "deferred", scope: "global" },
-  { name: "kulo_batch_dispatch", audiences: ["chat", "computer-worker"], tier: "deferred", scope: "global" },
   { name: "kulo_external_permission", audiences: ALL_ORCHESTRATOR, tier: "event", scope: "global" },
   { name: "kulo_ticket_ask_user", audiences: ALL_ORCHESTRATOR, tier: "event", scope: "global" },
   { name: "kulo_inspect_staged_diff", audiences: ALL_ORCHESTRATOR, tier: "event", scope: "global" },
@@ -236,7 +235,8 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
   {
     name: "kulo_inspect_asset",
     audiences: ALL_ORCHESTRATOR,
-    tier: "event",
+    tier: "resident",
+    tierFor: (s) => (s.audience === "settings" ? "deferred" : "resident"),
     scope: "global",
   },
 
@@ -276,8 +276,8 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
   ),
 
   // 8. Persisted History
-  { name: "kulo_history_search", audiences: ALL_ORCHESTRATOR, tier: "deferred", scope: "global" },
-  { name: "kulo_history_read", audiences: ALL_ORCHESTRATOR, tier: "deferred", scope: "global" },
+  { name: "kulo_history_search", audiences: ALL_ORCHESTRATOR, tier: "resident", tierFor: (s) => (s.audience === "settings" ? "deferred" : "resident"), scope: "global" },
+  { name: "kulo_history_read", audiences: ALL_ORCHESTRATOR, tier: "resident", tierFor: (s) => (s.audience === "settings" ? "deferred" : "resident"), scope: "global" },
 
   // 9. Connections
   { name: "kulo_host_action", audiences: CHAT_SETTINGS_COMPUTER, tier: "deferred", scope: "global" },
@@ -477,13 +477,6 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
     scope: "window",
   },
   {
-    name: "kulo_migration_scan",
-    audiences: ["settings"],
-    tier: "deferred",
-    tierFor: (s) => (s.settingsModule === "connections" || s.settingsModule === "capabilities" ? "resident" : "deferred"),
-    scope: "window",
-  },
-  {
     name: "kulo_settings_remove_connection",
     audiences: ["settings"],
     tier: "deferred",
@@ -572,7 +565,7 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
   { name: "kulo_assistant_digests", audiences: ["chat"], tier: "deferred", scope: "global", requires: (s) => Boolean(s.assistantActive) },
   { name: "kulo_assistant_event_read", audiences: ["chat"], tier: "deferred", scope: "global", requires: (s) => Boolean(s.assistantActive) },
   { name: "kulo_assistant_watch", audiences: ["chat"], tier: "deferred", scope: "global" },
-  { name: "kulo_apple_health", audiences: ["chat"], tier: "deferred", scope: "global" },
+  { name: "kulo_apple_health", audiences: ["chat"], tier: "resident", scope: "global" },
   { name: "kulo_health_write", audiences: ["chat"], tier: "deferred", scope: "global" },
   { name: "kulo_main_checkin", audiences: ["chat"], tier: "deferred", scope: "global" },
   {
@@ -599,15 +592,15 @@ const CORE_TOOL_ENTRIES: readonly ToolSurfaceEntry[] = [
   {
     name: "kulo_home_assistant",
     audiences: ["chat", "settings"],
-    tier: "deferred",
-    tierFor: (s) => (s.audience === "settings" && s.settingsModule === "connections" ? "resident" : "deferred"),
+    tier: "resident",
+    tierFor: (s) => (s.audience === "settings" && s.settingsModule !== "connections" ? "deferred" : "resident"),
     scope: "global",
   },
   {
     name: "kulo_lark_bridge",
     audiences: ["chat", "settings"],
-    tier: "deferred",
-    tierFor: (s) => (s.audience === "settings" && s.settingsModule === "connections" ? "resident" : "deferred"),
+    tier: "resident",
+    tierFor: (s) => (s.audience === "settings" && s.settingsModule !== "connections" ? "deferred" : "resident"),
     scope: "global",
   },
 ];
@@ -748,6 +741,12 @@ export function resolveSettingsPreloadedTools(state: ToolSurfaceRuntimeState): s
     if (
       state.settingsModule === "schedules" &&
       (entry.name === "kulo_status" || entry.name === "kulo_stop")
+    ) {
+      if (!preloaded.includes(entry.name)) preloaded.push(entry.name);
+    }
+    if (
+      state.settingsModule === "connections" &&
+      (entry.name === "kulo_home_assistant" || entry.name === "kulo_lark_bridge")
     ) {
       if (!preloaded.includes(entry.name)) preloaded.push(entry.name);
     }

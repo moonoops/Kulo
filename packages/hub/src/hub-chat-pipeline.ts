@@ -33,6 +33,19 @@ import {
 } from "./state.js";
 import { resolveReplyTaskAnchor } from "./task-boards.js";
 import { createTopicTitleJob } from "./topic-titles.js";
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+export function formatLocalMessageTimestamp(ms: number): { sentAt: string; weekday: string } {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absOffset = Math.abs(offsetMin);
+  const tz = `${sign}${pad(Math.floor(absOffset / 60))}:${pad(absOffset % 60)}`;
+  const sentAt = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${tz}`;
+  return { sentAt, weekday: WEEKDAYS[d.getDay()]! };
+}
 import { KuloUserEntry } from "./ui-cards.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 
@@ -485,7 +498,12 @@ export class HubChatPipeline {
       ...(draft.requestId ? { requestId: draft.requestId } : {}),
       targetDeviceId: draft.targetDeviceId,
     };
-    const sourceContext = draft.source || draft.targetDeviceId ? `[KULO_MESSAGE_SOURCE]\n${JSON.stringify(messageContext)}` : "";
+    const sourceContext = `[KULO_MESSAGE_SOURCE]\n${JSON.stringify({
+      ...formatLocalMessageTimestamp(draft.receivedAt),
+      ...(draft.source ? { source: draft.source } : {}),
+      ...(draft.requestId ? { requestId: draft.requestId } : {}),
+      ...(draft.targetDeviceId ? { targetDeviceId: draft.targetDeviceId } : {}),
+    })}`;
     let replyAnchor: string | undefined;
     if (replyTo?.messageId !== undefined) {
       const [anchorState, anchorProjects, anchorSettings] = await Promise.all([

@@ -216,6 +216,45 @@ describe("first-turn topic titles", () => {
     }
     expect(titleCalls).toBe(0);
   });
+
+  it("routes topic title generation through the dedicated background model without touching the main cloud model", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-topic-titles-bg-"));
+    directories.push(stateDir);
+    let mainTitleCalls = 0;
+    let bgCalls = 0;
+    const mainProvider = fauxProvider({ provider: "main-cloud", models: [{ id: "gemini-main" }] });
+    mainProvider.setResponses(Array.from({ length: 10 }, () => (ctx: TranscriptContext) => {
+      if (titleRequest(ctx)) { mainTitleCalls++; return fauxAssistantMessage('{"title":"不该走主模型"}'); }
+      return fauxAssistantMessage("好的，这就排查你的网络配置。");
+    }));
+    const localProvider = fauxProvider({ provider: "local-bg", models: [{ id: "qwen-local", baseUrl: "http://127.0.0.1:18741/v1" }] });
+    localProvider.setResponses(Array.from({ length: 10 }, () => () => {
+      bgCalls++;
+      return fauxAssistantMessage('{"title":"本地模型生成的标题"}');
+    }));
+    const models = createModels();
+    models.setProvider(mainProvider.provider);
+    models.setProvider(localProvider.provider);
+    const hub = await openTestHub({
+      models,
+      providerId: "main-cloud",
+      config: {
+        stateDir, enableLocalEnv: false, watchdogMinutes: 0, memory: { enabled: false },
+        model: {
+          defaultProvider: "main-cloud", defaultModel: "gemini-main", thinkingLevel: "off" as const,
+          customProviders: [{ id: "local-bg", name: "Local BG", api: "openai-completions", baseUrl: "http://127.0.0.1:18741/v1", models: [{ id: "qwen-local" }] }],
+        },
+      },
+    });
+    hubs.push(hub);
+    await hub.configureAssistantBackgroundModel({ mode: "kulo-provider", providerId: "local-bg", modelId: "qwen-local" });
+    const topic = await hub.createTopic();
+    const sub = await hub.sendUserMessage("请帮我排查家里路由器的网络配置问题", { topicId: topic.id });
+    await sub.wait(BACKGROUND_CONTEXT);
+    await until(async () => (await hub.listTopics()).find((item) => item.id === topic.id)?.title === "本地模型生成的标题");
+    expect(bgCalls).toBe(1);
+    expect(mainTitleCalls).toBe(0);
+  });
 });
 
 describe("title response boundaries", () => {

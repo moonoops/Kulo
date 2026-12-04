@@ -145,7 +145,7 @@ describe("personality HTTP and main-model integration", () => {
     })).status).toBe(409);
   });
 
-  it("serves the same current-work snapshot and stops injecting it when disabled", async () => {
+  it("serves the current-work HTTP snapshot and clears it when disabled without bloating main chat prompts", async () => {
     const f = await fixture();
     await f.hub.harness.commit(async (tx) => {
       (await tx.doc(KuloStateDoc)).tickets.t1 = {
@@ -158,21 +158,11 @@ describe("personality HTTP and main-model integration", () => {
     expect(preview.status).toBe(200);
     expect(preview.data.content).toContain("请确认页面内容");
     expect((await f.request<RecentWorkSnapshot>("/api/personality/recent-work/refresh", {})).data).toEqual(preview.data);
-    await f.hub.sendUserMessage("查看近期工作。");
-    await f.hub.rootConversation.waitForIdle(BACKGROUND_CONTEXT);
-    const active = JSON.stringify(f.requests.at(-1));
-    expect(active).toContain(preview.data.content.replace(/\n/g, "\\n"));
     const snapshot = (await f.request<PersonalitySnapshot>("/api/personality")).data;
     expect((await f.request("/api/personality/settings", {
       expectedRevision: snapshot.revision, ...snapshot.settings, recentWorkEnabled: false,
     })).status).toBe(200);
     expect((await f.request<RecentWorkSnapshot>("/api/personality/recent-work")).data).toMatchObject({ enabled: false, content: "" });
-    await f.hub.sendUserMessage("继续。");
-    await f.hub.rootConversation.waitForIdle(BACKGROUND_CONTEXT);
-    const systems = f.requests.at(-1)!.messages.filter((message) => message.role === "system");
-    const latest = systems.filter((message) => message.sections?.kulo_recent_work !== undefined).at(-1);
-    expect(latest?.sections?.kulo_recent_work).toContain("Recent work snapshot injection is disabled");
-    expect(latest?.sections?.kulo_recent_work).not.toContain("请确认页面内容");
   });
 
   it("offers private personality tools to the main brain while keeping them out of Worker requests", async () => {
@@ -348,13 +338,10 @@ describe("personality HTTP and main-model integration", () => {
     await f.hub.sendUserMessage("继续普通聊天，不变更工作状态。");
     await f.hub.rootConversation.waitForIdle(BACKGROUND_CONTEXT);
     expect((await f.request<RecentWorkSnapshot>("/api/personality/recent-work")).data).toEqual(refreshed.data);
-    const sections = f.requests.at(-1)!.messages.filter((message) => message.role === "system" && message.sections?.kulo_recent_work !== undefined);
-    expect(sections).toHaveLength(1);
-    expect(sections[0]?.sections?.kulo_recent_work).toBe(`<kulo_recent_work>\n${initial.content}\n</kulo_recent_work>`);
     expect(f.requests).toHaveLength(3);
   });
 
-  it("reads changed committed work without history scans and injects the same bounded preview", async () => {
+  it("reads changed committed work without history scans via HTTP preview", async () => {
     const f = await fixture();
     const history = vi.spyOn(f.hub.harness, "conversation");
     const initial = (await f.request<RecentWorkSnapshot>("/api/personality/recent-work")).data;
@@ -372,11 +359,6 @@ describe("personality HTTP and main-model integration", () => {
     expect(history).not.toHaveBeenCalled();
     expect(f.requests).toHaveLength(0);
     history.mockRestore();
-    await f.hub.sendUserMessage("查看近期工作。");
-    await f.hub.rootConversation.waitForIdle(BACKGROUND_CONTEXT);
-    expect(f.requests).toHaveLength(1);
-    const sections = f.requests[0]!.messages.filter((message) => message.role === "system" && message.sections?.kulo_recent_work !== undefined);
-    expect(sections.at(-1)?.sections?.kulo_recent_work).toBe(`<kulo_recent_work>\n${updated.content}\n</kulo_recent_work>`);
   });
 
   it("counts cache writes in input totals and separates identical model names from different providers", async () => {

@@ -5,6 +5,12 @@ import type { Models } from "@earendil-works/pi-ai";
 import { isAndroidNotificationDecision, isProtectedAndroidNotification,
   type AndroidNotificationClassification, type AndroidNotificationClassificationResult, type AndroidNotificationDecision } from "@kulo/protocol";
 import { NOTIFICATION_CLASSIFIER_INSTRUCTIONS } from "./prompts.js";
+import {
+  ZERO_TOOL_THINKING_HEADROOM_TOKENS,
+  isGoogleThinkingApi,
+  resolveZeroToolThinkingLevel,
+  suppressGoogleThoughtSummaries,
+} from "./zero-tool-thinking.js";
 
 const INSTRUCTIONS = NOTIFICATION_CLASSIFIER_INSTRUCTIONS;
 
@@ -15,6 +21,12 @@ interface NotificationClassifierHost {
   agent(): { model: { provider: string; modelId: string } };
   hubId(): string;
   redact(text: string): string;
+  completeBackgroundJson?: (input: {
+    systemPrompt: string;
+    userContent: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }) => Promise<string | undefined>;
 }
 
 function canonical(value: unknown): string {
@@ -112,13 +124,40 @@ export class KuloAndroidNotifications {
     const timer = setTimeout(abort, 18_000); timer.unref();
     let physicalStarted = false;
     try {
+      const userContent = this.#host.redact(JSON.stringify({ userRules: request.ruleText, defaultRule: request.defaultRule, untrustedNotification: request.notification }));
+      if (this.#host.completeBackgroundJson) {
+        try {
+          const raw = await this.#host.completeBackgroundJson({
+            systemPrompt: INSTRUCTIONS,
+            userContent,
+            maxTokens: 600,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) throw new Error(signal.aborted ? "notification_cancelled" : "notification_model_timeout");
+          if (raw) return parseAndroidNotificationDecision(this.#host.redact(raw), request.defaultRule);
+        } catch (error) {
+          if (controller.signal.aborted) throw new Error(signal.aborted ? "notification_cancelled" : "notification_model_timeout");
+          if (error instanceof Error && (error.message === "notification_cancelled" || error.message === "notification_model_timeout")) throw error;
+          // Fall through cleanly to the default model when the local background model fails or emits invalid JSON.
+        }
+      }
       const selected = this.#host.agent().model;
       const model = this.#host.models.getModel(selected.provider, selected.modelId);
       if (!model) throw new Error("notification_model_required");
+      const minThinking = resolveZeroToolThinkingLevel(model, this.#host.models);
+      const needsHeadroom = minThinking !== "off" || (Boolean(model.reasoning) && model.api !== "anthropic-messages");
+      const targetTokens = 1500 + (needsHeadroom ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0);
       const completion = this.#host.models.completeSimple(model, { messages: [
         { role: "system", content: INSTRUCTIONS, timestamp: Date.now() },
-        { role: "user", content: this.#host.redact(JSON.stringify({ userRules: request.ruleText, defaultRule: request.defaultRule, untrustedNotification: request.notification })), timestamp: Date.now() },
-      ] }, { signal: controller.signal, maxTokens: Math.min(1500, model.maxTokens || 1500), cacheRetention: "none", disableNativeTools: true } as Parameters<Models["completeSimple"]>[2]);
+        { role: "user", content: userContent, timestamp: Date.now() },
+      ] }, {
+        signal: controller.signal,
+        maxTokens: model.maxTokens > 0 ? Math.min(targetTokens, model.maxTokens) : targetTokens,
+        cacheRetention: "none",
+        disableNativeTools: true,
+        ...(minThinking !== "off" ? { reasoning: minThinking } : {}),
+        ...(isGoogleThinkingApi(model.api) ? { onPayload: (payload: unknown) => suppressGoogleThoughtSummaries(model.api, payload) } : {}),
+      } as Parameters<Models["completeSimple"]>[2]);
       physicalStarted = true;
       void completion.finally(() => this.#controllers.delete(controller)).catch(() => {});
       const aborted = new Promise<never>((_resolve, reject) => {

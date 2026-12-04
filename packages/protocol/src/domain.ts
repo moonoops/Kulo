@@ -32,8 +32,7 @@ export type ActionConfirmationKind =
   | "memory_service_operation"
   | "host_action"
   | "ticket_decision"
-  | "computer_handoff"
-  | "batch_dispatch";
+  | "computer_handoff";
 
 export type BuiltinThinkingEffort =
   | "off"

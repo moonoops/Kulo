@@ -27,8 +27,6 @@ import { abortConversationSafely } from "../packages/hub/src/conversation-abort.
 import { MediaNoticesDoc } from "../packages/hub/src/hub-media-delivery.js";
 import { KuloMediaJobsDoc } from "../packages/hub/src/media-jobs.js";
 import { parseFlushExtraction } from "../packages/hub/src/memory-flush-extract.js";
-import { createOrchestratorSections } from "../packages/hub/src/prompts.js";
-import { createRecentWorkSyncHook, isSystemBaselinePending } from "../packages/hub/src/recent-work-sync.js";
 import { startKuloHubServer } from "../packages/hub/src/server.js";
 import {
   KuloStateDoc,
@@ -877,109 +875,5 @@ describe("Main conversation Archive & Rotate (v3 acceptance suite)", () => {
     const insp = await h.inspect(ctx);
     expect(insp.tasks.some((t) => t.record.id === protectedId)).toBe(true);
     expect(insp.tasks.some((t) => t.record.id === ordinaryId)).toBe(false);
-  });
-
-  it("6. preserves Prompt Cache byte-for-byte prefix invariance when a fresh rotated root starts with empty working memory and receives async global notes before Turn 2", async () => {
-    const capturedRequests: TranscriptContext[] = [];
-    const { models } = makeModelsWithReplies(["第一轮已答复", "第二轮已答复"], capturedRequests);
-
-    let harness!: Harness;
-    const extension = defineExtension({
-      name: "test-empty-baseline-cache",
-      sections: createOrchestratorSections({
-        getIdentityDir: () => "/nonexistent-archive-cache-test",
-        getRoles: () => ({}),
-        getEnvs: () => [],
-        getMemoryConfig: () => resolveHubConfig({}).memory,
-        getPersonalityContext: async () => ({
-          identityAgreement: "身份：Kulo",
-          relationship: "用户偏好简洁。",
-          recentWorkEnabled: true,
-        }),
-        freezeRecentWorkBaseline: true,
-        isSystemBaselinePending: (cid, c) => isSystemBaselinePending(harness, cid, c),
-      }),
-      hooks: [
-        createRecentWorkSyncHook({
-          getHarness: () => harness,
-          getPersonalityContext: async () => ({
-            recentWorkEnabled: true,
-          }),
-          redact: (x) => x,
-        }),
-      ],
-    });
-    const reg = createRegistry();
-    reg.install(extension);
-    harness = await Harness.open(new MemoryStorage(), { models, registry: reg }, ctx);
-    cleanups.push(() => harness.close(ctx));
-
-    const newRootConv = await harness.createConversation(
-      {
-        ownership: { kind: "ownerless" },
-        agent: {
-          model: { provider: "openai", modelId: "test-model" },
-          thinkingLevel: "off",
-          extensions: [extension],
-        },
-      },
-      ctx,
-    );
-    await harness.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      ensureDefaultRootTopic(s);
-      s.topics!["topic-archive-1"] = {
-        id: "topic-archive-1",
-        conversationId: 1,
-        title: "主对话归档 · 2026-11-23",
-        createdAt: 1000,
-        updatedAt: 2000,
-        archived: true,
-        archivedFromRoot: true,
-      };
-      s.topics!.root!.conversationId = Number(newRootConv.id);
-      s.conversationToTopic!["1"] = "topic-archive-1";
-      s.conversationToTopic![String(newRootConv.id)] = "root";
-    }, ctx);
-
-    // Turn 1: KuloWorkingMemoryDoc is EMPTY at start.
-    await (await newRootConv.submit({ type: "input", content: "新主对话的第一轮消息" }, ctx)).wait(ctx);
-    await newRootConv.waitForIdle(ctx);
-
-    // Archive flush completes asynchronously and commits a new global working memory record BEFORE Turn 2!
-    const today = formatLocalDate(Date.now());
-    await commitWorkingMemory(
-      harness,
-      (x) => x,
-      (doc) => {
-        upsertWorkingMemoryRecord(doc, {
-          id: "flush:archive-global-1",
-          bucketId: "global",
-          category: "decision",
-          evidenceLevel: "user_decision",
-          status: "active",
-          date: today,
-          summary: "用户偏好所有结论附带风险提示",
-          fingerprint: computeMemoryFingerprint("decision", "用户偏好所有结论附带风险提示"),
-          provenance: { conversationId: 1, topicId: "topic-archive-1", entryId: 1, sourceRole: "user" },
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        });
-      },
-      ctx,
-    );
-
-    // Turn 2: Turn 1 prefix & initial system prompt MUST stay byte-for-byte identical; new working memory arrives append-only!
-    await (await newRootConv.submit({ type: "input", content: "新主对话的第二轮消息" }, ctx)).wait(ctx);
-    await newRootConv.waitForIdle(ctx);
-
-    expect(capturedRequests).toHaveLength(2);
-    const turn1Messages = capturedRequests[0]!.messages;
-    const turn2Messages = capturedRequests[1]!.messages;
-    expect(turn2Messages.slice(0, turn1Messages.length)).toEqual(turn1Messages);
-    expect(JSON.stringify(turn2Messages.slice(turn1Messages.length))).toContain("用户偏好所有结论附带风险提示");
-    const wire0 = collapseSystemMessages(capturedRequests[0]!);
-    const wire1 = collapseSystemMessages(capturedRequests[1]!);
-    expect(getInitialSystemMessage(wire1.messages)).toEqual(getInitialSystemMessage(wire0.messages));
   });
 });

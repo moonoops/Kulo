@@ -58,12 +58,6 @@ async function send(hub: KuloHub, topicId: string) {
 function expectFormatPolicy(request: TranscriptContext) {
   const prompt = sections(request);
   expect(prompt.kulo_orchestrator).toMatch(/Respect any user-requested format/);
-  expect(prompt.kulo_orchestrator).toMatch(/plain text for simple answers and Markdown tables for quick comparisons/);
-  expect(prompt.kulo_orchestrator).toMatch(/kulo_ui_diagram.*tool_search.*diagram-design/);
-  expect(prompt.kulo_orchestrator).toMatch(/trends, comparisons, timelines.*phase schematics; never invent points/);
-  expect(prompt.kulo_orchestrator).toMatch(/kulo_ui_show.*genui-cards/);
-  expect(prompt.kulo_orchestrator).toMatch(/kulo_generate_image.*kulo_generate_video.*real asset/);
-  expect(prompt.kulo_orchestrator).toMatch(/kulo_media_capabilities/);
   expect(prompt.kulo_content).toBeUndefined();
   expect(prompt.kulo_skills).toContain("genui-cards");
   expect(prompt.kulo_skills).toContain("diagram-design");

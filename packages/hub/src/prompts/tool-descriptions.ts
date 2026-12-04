@@ -5,19 +5,19 @@
  */
 
 export const KULO_DISPATCH_DESCRIPTION =
-  "Run work as a durable background Worker ticket that reports back when it settles. Use it for multi-step coding, long builds/tests, browser/desktop/Android workflows, external Agents, standalone .html reports (load interactive-html + diagram-design), or complex audits needing a specialist model; deliver standalone chat code/scripts/derivations and quick edits directly. Routing: project_id pins device and directory—don't also pass env_id/workspace_dir. Omitting workspace_dir isolates writable Workers in an empty table/<ticket> sandbox (read-only roles infer referenced paths or remote root); pass workspace_dir explicitly when modifying existing ungrouped files. For ungrouped work set target_scope ('hub_local' for research/attachments, 'sender_device' for sender files/ports/GUI); phone work uses execution_domain='android'. Pass attachment_ids, board_id, or review_ticket_id instead of copying prose; reuse command_id on retry.";
+  "Dispatch a durable background Worker ticket (multi-step coding, builds/tests, browser/desktop/Android, external Agents, or standalone .html reports). Pin project_id without env_id/workspace_dir; omit workspace_dir for isolated table/<ticket> sandbox, or pass it for existing ungrouped files. Use target_scope ('hub_local'|'sender_device') when ungrouped; execution_domain='android' for phones. Pass attachment_ids/board_id/review_ticket_id instead of copying prose; reuse command_id on retry.";
 
 export const KULO_DISPATCH_GOAL_DESCRIPTION =
-  "The complete, self-contained task for the Worker. It does not see this chat, Identity files, or private memory, so include every fact it needs—and no secrets.";
+  "Self-contained task for the Worker (no chat/identity/private memory access; never include secrets).";
 
 export const KULO_DISPATCH_EXECUTE_AT_DESCRIPTION =
-  "ISO 8601 timestamp with timezone for scheduled execution; call kulo_status first to verify current time and timezone.";
+  "Scheduled ISO 8601 time with timezone (from sentAt in [KULO_MESSAGE_SOURCE]).";
 
 export const KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION =
-  "Positive integer interval in seconds (requires execute_at). To watch incoming messages or notifications, use kulo_assistant_watch via tool_search instead of a polling schedule.";
+  "Repeat interval in seconds (requires execute_at). For incoming messages/events use kulo_assistant_watch via tool_search.";
 
 export const KULO_STOP_DESCRIPTION =
-  "Immediately stop a Ticket when the user cancels, declines required permissions, or asks to end it. Never auto-resumes. On a card action already carrying systemEffect: ticket_stopped, summarize the stop briefly without calling kulo_stop or kulo_steer again.";
+  "Stop a Ticket immediately (never auto-resumes). Skip if card action already carries systemEffect: ticket_stopped.";
 
 export const KULO_REPORT_DESCRIPTION =
   'Report progress, a blocker, completion, or failure to the main Agent. Files are privately staged for the main Agent to inspect; only the main Agent may approve and publish them to the user. A ready report never means approved or sent. The main Agent does not receive your transcript, tool output, or reasoning, so a closing remark like "done" gives it nothing to use: include the result and the evidence. Report earlier when a partial finding changes what it should do next.';

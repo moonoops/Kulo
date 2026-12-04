@@ -37,7 +37,7 @@ import { startKuloHubServer } from "../packages/hub/src/server.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { MemoryContextEntry, MemoryContextRevocationEntry } from "../packages/hub/src/builtin-memory-entries.js";
-import { RecentWorkUpdateEntry } from "../packages/hub/src/recent-work-sync.js";
+import { RecentWorkUpdateEntry } from "../packages/hub/src/recent-work.js";
 import { classifyToolAction, finalizeToolActionMeta } from "../packages/hub/src/tool-step-summary.js";
 import { createHealthToolsExtension } from "../packages/hub/src/tools-health.js";
 import { createHealthWriteToolsExtension } from "../packages/hub/src/tools-health-write.js";
@@ -795,9 +795,9 @@ describe("Apple Health AI disclosure boundaries", () => {
       const privateMarker = /appleHealth|apple-health|private health sample source|"totalSleepNights"|9145723/;
       expect(JSON.stringify((await request("/api/assistant", { viaConnector: true, token: peers.android.clientToken })).body)).not.toMatch(privateMarker);
       const agent = await hub.rootConversation.agent(BACKGROUND_CONTEXT);
-      const tool = agent.deferred.find(t => t.name === "kulo_apple_health")!;
-      expect(tool).toMatchObject({ deferred: true, replay: "safe", outputLimits: { maxBytes: 24_000, maxLines: 200 } });
-      expect(agent.tools.some(t => t.name === tool.name)).toBe(false);
+      const tool = agent.tools.find(t => t.name === "kulo_apple_health")!;
+      expect(tool).toMatchObject({ replay: "safe", outputLimits: { maxBytes: 24_000, maxLines: 200 } });
+      expect(agent.deferred.some(t => t.name === tool.name)).toBe(false);
       const actions = (tool.parameters as { properties: { action: { enum: string[] } } }).properties;
       expect(actions.action.enum.toSorted()).toEqual(["status", "summary", "trends", "sleep", "sleep_stages",
         "workouts", "workout_detail", "timeseries", "profile_get", "baselines", "digest", "training_logs"].toSorted());

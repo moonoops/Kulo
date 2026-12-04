@@ -282,4 +282,19 @@ describe("user conversation queries", () => {
     expect((await f.request("/api/topics/root/messages/99999999")).status).toBe(404);
     expect((await f.hub.searchConversations({ query: '" OR *' })).items).toEqual([]);
   });
+
+  it("excludes voice messages and watch voice notes from conversation files while keeping real files", async () => {
+    const f = await fixture();
+    const fakeWav = Buffer.from("RIFF$\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0", "binary");
+    const voiceMsg = f.hub.uploads.saveUpload({ name: "voice-1.wav", mimeType: "audio/wav", bytes: fakeWav, ownerId: "local", presentation: "voice" });
+    const watchVoice = f.hub.uploads.saveUpload({ name: "watch-voice-123.wav", mimeType: "audio/wav", bytes: fakeWav, ownerId: "local" });
+    const realAudio = f.hub.uploads.saveUpload({ name: "podcast-clip.wav", mimeType: "audio/wav", bytes: fakeWav, ownerId: "local" });
+    f.hub.uploads.bindAttachments([voiceMsg, watchVoice, realAudio], `conversation:${f.root}`, "local");
+    await f.hub.harness.commit((tx) => tx.appendEntry(KuloUserEntry, f.root, {
+      data: { kuloContentVersion: 1, text: "", attachments: [voiceMsg, watchVoice, realAudio] },
+    }), BACKGROUND_CONTEXT);
+    const files = await f.hub.listTopicFiles("root");
+    expect(files.total).toBe(1);
+    expect(files.items.map((item) => item.asset.id)).toEqual([realAudio.id]);
+  });
 });

@@ -903,8 +903,6 @@ describe("Main-Agent Full Authority, Smart Judgment & Non-Blocking Interactive C
       type: "kulo.ui.action",
       systemEffect: { kind: "ticket_stopped", ticketId: t1.id, reason: "暂不授予，结束任务" },
     });
-    // Zero-race: at the moment Orchestrator woke up on 0ms fauxProvider, Recent Work already saw `stopped`.
-    expect(observedTicketStatusAtUiActionTurn).toContain(`${t1.id} · 截取手机屏幕 · stopped`);
 
     const snap1 = await hub.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
     expect(snap1?.tickets[t1.id]).toMatchObject({

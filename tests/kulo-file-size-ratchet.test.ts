@@ -27,14 +27,14 @@ const NEW_FILE_MAX_LINES = 900;
  * to permanently tighten the baseline (or delete the entry once <= 900 lines).
  */
 const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {
-  "packages/hub/src/hub.ts": 5566,
+  "packages/hub/src/hub.ts": 5511,
   "packages/protocol/src/android.ts": 3656,
   "packages/env/src/bridge.ts": 2558,
-  "packages/hub/src/settings-assistant.ts": 2104,
-  "packages/web/src/App.tsx": 1980,
+  "packages/hub/src/settings-assistant.ts": 2089,
+  "packages/web/src/App.tsx": 1973,
   "packages/hub/src/providers.ts": 1881,
   "packages/hub/src/connectors/home-assistant.ts": 1810,
-  "packages/hub/src/server.ts": 1741,
+  "packages/hub/src/server.ts": 1726,
   "packages/hub/src/cluster-sync.ts": 1615,
   "packages/env/src/peer.ts": 1545,
   "packages/hub/src/hindsight.ts": 1301,
@@ -45,7 +45,7 @@ const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {
   "packages/hub/src/cluster-lifecycle.ts": 1108,
   "packages/hub/skills/diagram-design/scripts/check-diagram.mjs": 1064,
   "packages/web/src/features/settings/external-agent-connect-card.tsx": 1062,
-  "packages/web/src/kulo-api.ts": 1045,
+  "packages/web/src/kulo-api.ts": 1037,
   "packages/hub/src/identity-files.ts": 1004,
   "packages/env/src/staged-workspace.ts": 1000,
   "packages/hub/src/hindsight-service.ts": 984,

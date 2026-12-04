@@ -340,7 +340,13 @@ export function createContextCompactionController(options: ContextCompactionOpti
     }, context);
   }
 
+  const cleanBaselineConvs = new Set<number>();
+  const cleanJobsConvs = new Set<number>();
+
   async function beforeCompact(input: CompactionHookInput, api: HookApi, context: Context) {
+    const convKey = Number(api.conversationId);
+    cleanBaselineConvs.delete(convKey);
+    cleanJobsConvs.delete(convKey);
     const privacy = await transcriptPagePrivacy(api, input.entries, context);
     if (privacy.openFrom !== undefined && (await api.snapshot(LiveDoc, api.conversationId, context))?.run !== undefined) {
       for (const entry of input.entries) if (Number(entry.id) >= privacy.openFrom) privacy.privateIds.add(Number(entry.id));
@@ -440,6 +446,8 @@ export function createContextCompactionController(options: ContextCompactionOpti
       return { taskId, obsolete: old.map((job) => job.taskId) };
     }, context);
     if (selected === undefined) return;
+    cleanBaselineConvs.delete(Number(api.conversationId));
+    cleanJobsConvs.delete(Number(api.conversationId));
     for (const taskId of selected.obsolete) await harness.abortTask(taskId as TaskId, context);
     const done = await harness.waitForTask(selected.taskId, context);
     if (done.state.outcome.status === "completed") return { summary: done.state.outcome.result.summary };
@@ -463,6 +471,7 @@ export function createContextCompactionController(options: ContextCompactionOpti
   ): Promise<boolean> {
     if (!options.onCompactionBaseline) return false;
     const key = Number(conversationId);
+    if (cleanBaselineConvs.has(key)) return false;
     const existing = pruningByConversation.get(key);
     if (existing) return existing;
     const run = (async () => {
@@ -474,16 +483,24 @@ export function createContextCompactionController(options: ContextCompactionOpti
         harness.snapshot(ContextCompactionDoc, conversationId, context),
         harness.snapshot(LiveDoc, conversationId, context),
       ]);
+      const isIdle = liveSnap?.run === undefined && (!liveSnap?.compactions || liveSnap.compactions.length === 0);
       const head = view.head;
-      if (!head || head.kind !== "pi.compaction" || head.head === undefined) return false;
+      if (!head || head.kind !== "pi.compaction" || head.head === undefined) {
+        if (isIdle) cleanBaselineConvs.add(key);
+        return false;
+      }
       const headEntryId = Number(head.id);
-      if (headEntryId <= (docSnap?.lastPrunedCompactionHead ?? 0)) return false;
+      if (headEntryId <= (docSnap?.lastPrunedCompactionHead ?? 0)) {
+        if (isIdle) cleanBaselineConvs.add(key);
+        return false;
+      }
       if (!allowDuringRunBoundary && liveSnap?.run !== undefined) return false;
       await options.onCompactionBaseline!(conversationId, Number(head.head), context);
       await harness.commit(async (tx) => {
         const doc = await tx.doc(ContextCompactionDoc, conversationId);
         doc.lastPrunedCompactionHead = Math.max(doc.lastPrunedCompactionHead ?? 0, headEntryId);
       }, context);
+      if (isIdle) cleanBaselineConvs.add(key);
       return true;
     })();
     pruningByConversation.set(key, run);
@@ -495,14 +512,27 @@ export function createContextCompactionController(options: ContextCompactionOpti
   }
 
   async function reconcile(conversationId: ConversationId, context: Context = BACKGROUND_CONTEXT) {
-    const harness = options.getHarness();
+    const key = Number(conversationId);
     await pruneCommittedBaseline(conversationId, context, false);
-    const snapshot = await harness.snapshot(ContextCompactionDoc, conversationId, context);
-    if (!snapshot) return;
+    if (cleanJobsConvs.has(key)) return;
+    const harness = options.getHarness();
+    const [snapshot, liveSnap] = await Promise.all([
+      harness.snapshot(ContextCompactionDoc, conversationId, context),
+      harness.snapshot(LiveDoc, conversationId, context),
+    ]);
+    const hasInFlightCompaction = Boolean(liveSnap?.compactions && liveSnap.compactions.length > 0);
+    if (!snapshot) {
+      if (!hasInFlightCompaction) cleanJobsConvs.add(key);
+      return;
+    }
+    const pendingEntries = Object.entries(snapshot.jobs).filter(([, job]) => job.status === "pending");
+    if (pendingEntries.length === 0) {
+      if (!hasInFlightCompaction) cleanJobsConvs.add(key);
+      return;
+    }
     const conversation = await harness.conversation(conversationId, context);
     if (!conversation) return;
-    for (const [key, job] of Object.entries(snapshot.jobs)) {
-      if (job.status !== "pending") continue;
+    for (const [jobKey, job] of pendingEntries) {
       const parent = await harness.getTask(job.compactionTaskId as TaskId, context);
       const child = await harness.getTask(job.taskId as TaskId<SummaryResult>, context);
       if (parent?.state.status !== "terminal") continue;
@@ -521,7 +551,7 @@ export function createContextCompactionController(options: ContextCompactionOpti
         const latestHead = await tx.latestHeadMarker(conversationId);
         const placed = checkpointEntryId === undefined ? undefined : await tx.entry(checkpointEntryId as EntryId);
         const doc = await tx.doc(ContextCompactionDoc, conversationId);
-        const current = doc.jobs[key];
+        const current = doc.jobs[jobKey];
         if (!current || current.status !== "pending" || current.sourceHash !== job.sourceHash) return;
         const marker = `[KULO_CONTEXT_CHECKPOINT ${job.epoch} ${job.sourceHash}]`;
         const placedText = placed?.model?.map((message) => textContent(message)).join("\n") ?? "";
@@ -580,9 +610,12 @@ export function createContextCompactionController(options: ContextCompactionOpti
           if (result.submissionId !== undefined) await (await harness.submission(result.submissionId as SubmissionId, context))?.wait(context);
         }
       }
+      cleanBaselineConvs.delete(Number(conversationId));
+      cleanJobsConvs.delete(Number(conversationId));
       await reconcile(conversationId, context);
     },
     async snapshot(conversationId: ConversationId, context: Context = BACKGROUND_CONTEXT) {
+      cleanJobsConvs.delete(Number(conversationId));
       await reconcile(conversationId, context);
       return options.getHarness().snapshot(ContextCompactionDoc, conversationId, context);
     },

@@ -14,7 +14,7 @@ import { formatInheritedBrowserSessionNote } from "../computer-session-transfer.
 import { KuloProjectsDoc } from "../projects.js";
 import { KuloStateDoc, getActiveStagedCwd, resolveTicketExecutionScope } from "../state.js";
 import { budgetExternalContextSections, escapeXmlContent, fitSectionBudget } from "./external-agent.js";
-import { formatMediaRoutingSummary, resolvePromptVersion, type KuloPromptVersion } from "./orchestrator.js";
+import { formatMediaRoutingSummary } from "./orchestrator.js";
 import { buildComputerWorkerCraftSection } from "./worker-craft.js";
 
 export interface ComposeWorkerOptions {
@@ -27,7 +27,6 @@ export interface ComposeWorkerOptions {
   localEnvId?: string;
   executionTrustMode?: ExecutionTrustMode;
   enabledTools?: ReadonlySet<string>;
-  promptVersion?: KuloPromptVersion;
 }
 
 const DEFAULT_SHELL_TIMEOUT = 120;
@@ -254,7 +253,6 @@ export function composeWorkerInstructions(
   lines.push(buildComputerWorkerCraftSection({
     isReadOnly,
     hasScratchDir: Boolean(ticket.scratchDir),
-    promptVersion: opts.promptVersion ?? resolvePromptVersion(),
   }));
   lines.push("");
   lines.push("## Execution & Verification Rules");
@@ -274,29 +272,24 @@ export function composeWorkerInstructions(
       } Report \`blocked\` before modifying external paths, expanding scope, or running destructive operations.`,
     );
   }
-  const isTrustedNative = opts.executionTrustMode === "trusted" && !isReadOnly && !isStagedProject;
+  const isTrustedNative = opts.executionTrustMode !== "sandboxed" && !isReadOnly && !isStagedProject;
   const hostActionClause = discovery.hasHostAction
     ? isReadOnly
-      ? " or discover `kulo_host_action` (`action='inspect'`) via `tool_search` for read-only cross-platform process/port/host-path inspection (macOS blocks setuid `/bin/ps`)"
-      : isTrustedNative
-        ? " or discover `kulo_host_action` via `tool_search` for structured process/port/host-path inspection or confirmed host maintenance"
-        : " or discover `kulo_host_action` via `tool_search` for cross-platform process/port/host-path inspection (macOS blocks setuid `/bin/ps`) and credential-isolated host maintenance outside the workspace (group related steps into one `run` call)"
+      ? " or `kulo_host_action(action='inspect')` for read-only process/port inspection"
+      : " or `kulo_host_action` for host process/port inspection and maintenance"
     : "";
   lines.push(
     isTrustedNative
-      ? `- **Shell & Resumption**: Local dev servers must use \`PORT\` bound to \`127.0.0.1\` or \`::1\` (host management ports are off-limits). Native user \`$HOME\`, login-shell \`PATH\`, and local CLIs/credentials (such as \`gh\`, \`lark-cli\`, \`ssh\`, Keychain) are directly available${hostActionClause}; Kulo's state DB and encrypted vault remain protected. When developing or packaging Kulo itself, keep build/sign verification (\`pnpm desktop:package\`) separate from app installation—report the verified bundle path instead of terminating the running Kulo app synchronously. Unspecified \`bash\` timeouts default to ${opts.shellTimeoutSeconds ?? DEFAULT_SHELL_TIMEOUT}s; set \`timeout\` explicitly for longer commands. Permission/timeout errors are execution failures, not user cancellations. When resuming after a wait or restart, inspect file changes and unconfirmed side-effect operations before acting.`
-      : `- **Shell & Resumption**: Local dev servers must use \`PORT\` bound to \`127.0.0.1\` or \`::1\` (host management ports are off-limits). \`$HOME\` is an isolated temporary directory; inspect real user-home paths via \`$KULO_HOST_HOME\` (read-only)${hostActionClause}. Unspecified \`bash\` timeouts default to ${opts.shellTimeoutSeconds ?? DEFAULT_SHELL_TIMEOUT}s; set \`timeout\` explicitly for longer commands. Permission/timeout errors are execution failures, not user cancellations. When resuming after a wait or restart, inspect file changes and unconfirmed side-effect operations before acting.`,
+      ? `- **Shell & Resumption**: Native user \`$HOME\`, login-shell \`PATH\`, and local CLIs/credentials are available${hostActionClause}; Kulo's state DB and vault remain protected. Local dev servers must bind \`127.0.0.1\`/\`::1\`. When developing Kulo itself, verify build/sign separately without killing the live app. Default \`bash\` timeout is ${opts.shellTimeoutSeconds ?? DEFAULT_SHELL_TIMEOUT}s; pass \`timeout\` for longer commands. On resume, inspect actual state before retrying side effects.`
+      : `- **Shell & Resumption**: \`$HOME\` is isolated; inspect real home via \`$KULO_HOST_HOME\` (read-only)${hostActionClause}. Local dev servers must bind \`127.0.0.1\`/\`::1\`. Default \`bash\` timeout is ${opts.shellTimeoutSeconds ?? DEFAULT_SHELL_TIMEOUT}s; pass \`timeout\` for longer commands. On resume, inspect actual state before retrying side effects.`,
   );
   if (discovery.hasComputerHandoff) {
     lines.push(
-      "- **Interactive Handoff**: When browser or desktop automation hits login, 2FA, CAPTCHA, or payment, call `kulo_computer_handoff` (discover via `tool_search`) to pause and hand control to the user instead of retrying blindly or using plain `kulo_wait`; after resuming, re-observe the live page or window before acting.",
+      "- **Interactive Handoff**: On login, 2FA, CAPTCHA, or payment, call `kulo_computer_handoff` to pause for user action, then re-observe after resuming.",
     );
   }
   lines.push(
-    "- **Retries & Escalation**: Resolve minor ambiguities with the most reasonable interpretation and note your assumption. When a tool fails, read the error and change approach or arguments instead of repeating the same call; check the outcome of any uncertain side effect before retrying, try new approaches within scope when evidence warrants it, and report `blocked` when progress requires a specific human decision or permission.",
-  );
-  lines.push(
-    "- **Truthfulness**: Never fabricate uninspected file contents, citations, or unexecuted check results.",
+    "- **Autonomy & Truthfulness**: Resolve minor ambiguities sensibly and note your assumption. On tool errors, adjust approach instead of repeating; report `blocked` only when human input/permission is truly needed. Never fabricate uninspected files or check results.",
   );
   if (discovery.line) {
     lines.push(`- **Tool Discovery**: ${discovery.line}`);
@@ -376,7 +369,6 @@ export function composeSubagentInstructions(params: {
   shellTimeoutSeconds?: number;
   executionTrustMode?: ExecutionTrustMode;
   enabledTools?: ReadonlySet<string>;
-  promptVersion?: KuloPromptVersion;
 }): string {
   const {
     parentTicket,
@@ -474,7 +466,6 @@ export function composeSubagentInstructions(params: {
     buildComputerWorkerCraftSection({
       isReadOnly: effectiveReadOnly,
       hasScratchDir: Boolean(parentTicket.scratchDir),
-      promptVersion: params.promptVersion ?? resolvePromptVersion(),
     }),
   );
   lines.push("");
@@ -506,10 +497,8 @@ export function createWorkerSections(options: {
   getMediaCapabilities?: () => Promise<CapabilitySnapshot>;
   getLocalEnvId?: () => string;
   getExecutionTrustMode?: () => ExecutionTrustMode;
-  getPromptVersion?: () => KuloPromptVersion;
   shellTimeoutSeconds?: number;
 }) {
-  const defaultPromptVersion = resolvePromptVersion();
   const mandateSection = section("kulo_worker_mandate", async (input, context) => {
     // Preserve in-flight pre-upgrade tickets/subagents whose mandate was stored in `agent.instructions`.
     if (input.agent.instructions?.trim()) return undefined;
@@ -528,9 +517,8 @@ export function createWorkerSections(options: {
     const executionTrustMode: ExecutionTrustMode =
       frozenMode && frozenMode.runEpoch === scope.ticket.runEpoch
         ? frozenMode.mode
-        : (options.getExecutionTrustMode?.() ?? "sandboxed");
+        : (options.getExecutionTrustMode?.() ?? "trusted");
     const enabledTools = collectEnabledAgentTools(input.agent);
-    const promptVersion = options.getPromptVersion?.() ?? defaultPromptVersion;
     if (scope.subagent) {
       const { roleId, preset } = resolveRolePresetFromPool(roles, scope.subagent.role);
       return composeSubagentInstructions({
@@ -545,7 +533,6 @@ export function createWorkerSections(options: {
         memoryMode,
         language,
         executionTrustMode,
-        promptVersion,
         ...(localEnvId ? { localEnvId } : {}),
         ...(options.shellTimeoutSeconds !== undefined ? { shellTimeoutSeconds: options.shellTimeoutSeconds } : {}),
         ...(enabledTools ? { enabledTools } : {}),
@@ -560,7 +547,6 @@ export function createWorkerSections(options: {
       shellTimeoutSeconds: options.shellTimeoutSeconds,
       language,
       executionTrustMode,
-      promptVersion,
       ...(localEnvId ? { localEnvId } : {}),
       ...(enabledTools ? { enabledTools } : {}),
     });

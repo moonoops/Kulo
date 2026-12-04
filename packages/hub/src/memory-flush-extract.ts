@@ -17,9 +17,8 @@ import {
   privateEntryIds,
 } from "./builtin-memory-entries.js";
 import { isSafeMemoryText } from "./hindsight.js";
-import { stripInternalTelemetryBlocks } from "./internal-telemetry-strip.js";
 import { matchesForgottenTerm } from "./memory-forget.js";
-import { isContextSyncEntry } from "./recent-work-sync.js";
+import { isContextSyncEntry } from "./recent-work.js";
 import {
   CoordinatorEventEntry,
   MediaRelayEntry,
@@ -139,10 +138,7 @@ export function extractEntryTextAndRole(
         if (MEMORY_TOOL_ECHO_SKIP_NAMES.has(msg.toolName)) continue;
         role ??= "tool_result";
         for (const block of msg.content) {
-          if (block.type !== "text" || !block.text) continue;
-          const cleaned = stripInternalTelemetryBlocks(block.text);
-          if (cleaned !== block.text && !cleaned.trim()) continue;
-          parts.push(`[tool:${msg.toolName}] ${cleaned}`);
+          if (block.type === "text" && block.text) parts.push(`[tool:${msg.toolName}] ${block.text}`);
         }
       }
     }

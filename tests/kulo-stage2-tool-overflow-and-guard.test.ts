@@ -123,7 +123,7 @@ describe("Stage 2: Top-level chat tool overflow, internalOnly isolation, pruning
     expect(spilled!.isError).toBe(true);
     expect(spilled!.details).toEqual(originalResult.details);
     expect(spilled!.structuredOutput).toEqual(originalResult.structuredOutput);
-    expect(spilled!.control?.addTools).toEqual(["kulo_history_read", "kulo_inspect_asset"]);
+    expect(spilled!.control?.addTools).toEqual(["kulo_history_read"]);
     expect(spilled!.output).toHaveLength(2);
     expect(spilled!.output![1]).toEqual({ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" });
 
@@ -333,8 +333,9 @@ describe("Stage 2: Top-level chat tool overflow, internalOnly isolation, pruning
         }],
       });
     }, BACKGROUND_CONTEXT);
-    const agentBefore = await hub.harness.snapshot(AgentDoc, hub.rootConversation.id, BACKGROUND_CONTEXT);
-    expect(agentBefore?.modelTools?.add ?? []).toContain("kulo_inspect_asset");
+    // kulo_inspect_asset is resident on root chat so overflow inspection requires zero dynamic addTools.
+    const rootAgent = await hub.rootConversation.agent(BACKGROUND_CONTEXT);
+    expect(rootAgent.tools.map((t) => t.name)).toContain("kulo_inspect_asset");
   });
 
   it("triggers 200k early async compaction when idle above ceiling and opens circuit-breaker after 2 failures on the same tail", async () => {

@@ -62,7 +62,7 @@ import {
   isCursorAhead,
 } from "../packages/hub/src/memory-flush-extract.js";
 import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
-import { RecentWorkUpdateEntry } from "../packages/hub/src/recent-work-sync.js";
+import { RecentWorkUpdateEntry } from "../packages/hub/src/recent-work.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { voiceHistory } from "../packages/hub/src/voice-context.js";

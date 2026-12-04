@@ -181,8 +181,7 @@ export function createHindsightTools(options: {
 
   const bankParam = opt(
     oneOf(options.defaultBank === "shared" ? ["shared"] : ["private", "shared"], {
-      description:
-        "Target Hindsight bank: 'private' (your private personal memory, main assistant only) or 'shared' (project-wide shared knowledge; main assistant read-only, Worker read/write).",
+      description: "'private' (personal) or 'shared' (project).",
     }),
   );
 
@@ -190,14 +189,14 @@ export function createHindsightTools(options: {
   const retainTool = defineTool({
     name: "hindsight_retain",
     description:
-      "Retain durable facts, user preferences, architectural decisions, or evidence-backed 'Correction: <topic>' into Hindsight memory. Work reports are retained automatically; never include secrets or re-ingest recalled memory. Router writes 'private' only; Workers write 'shared' only.",
+      "Save durable facts, preferences, decisions, or 'Correction: <topic>' to Hindsight (no secrets; Router='private', Worker='shared').",
     replay: "safe",
     outputLimits: { maxBytes: 4_000, maxLines: 80 },
     parameters: obj({
-      content: str({ description: "Durable factual text to retain (without secrets)." }),
-      title: opt(str({ description: "Short topic/context title (e.g. 'Correction: <topic>')." })),
-      document_id: opt(str({ description: "Optional logical document key when updating an existing topic." })),
-      tags: opt(arr(str({ description: "Optional user-defined domain tags (never reserved provenance prefixes)." }))),
+      content: str({ description: "Factual text (no secrets)." }),
+      title: opt(str({ description: "Topic title." })),
+      document_id: opt(str({ description: "Document key for updates." })),
+      tags: opt(arr(str({ description: "Domain tags." }))),
       bank: bankParam,
     }),
     execute: (args, api, context) =>
@@ -207,25 +206,25 @@ export function createHindsightTools(options: {
   const recallTool = defineTool({
     name: "hindsight_recall",
     description:
-      "Recall facts, experiences, and consolidated observations from Hindsight memory (supports `temporal_window` and `include_chunks`). Router defaults to 'private' (and may read 'shared'); Workers query 'shared'. Results are historical evidence, not live file ground truth.",
+      "Recall facts and observations from Hindsight memory (historical evidence, not live file truth).",
     replay: "safe",
     outputLimits: { maxBytes: 14_000, maxLines: 180 },
     parameters: obj({
-      query: str({ description: "Natural language recall query." }),
+      query: str({ description: "Recall query." }),
       bank: bankParam,
-      scope: opt(oneOf(["global", "project", "ticket", "session"], { description: "Shared defaults to current project; Private defaults to global." })),
-      ticket_id: opt(str({ description: "Optional Ticket ID when scope='ticket' (Router only)." })),
+      scope: opt(oneOf(["global", "project", "ticket", "session"])),
+      ticket_id: opt(str()),
       budget: opt(oneOf(["low", "mid", "high"])),
-      max_tokens: opt(num({ description: "Max token budget for recalled facts (default 2000)." })),
+      max_tokens: opt(num({ description: "Max tokens (default 2000)." })),
       types: opt(arr(oneOf(["world", "experience", "observation"]))),
       tags: opt(arr(str())),
       temporal_window: opt(
         obj({
-          start: opt(str({ description: "ISO 8601 start timestamp." })),
-          end: opt(str({ description: "ISO 8601 end timestamp." })),
+          start: opt(str({ description: "ISO 8601 start." })),
+          end: opt(str({ description: "ISO 8601 end." })),
         }),
       ),
-      include_chunks: opt(bool({ description: "Include verbatim source document chunks alongside recalled facts." })),
+      include_chunks: opt(bool({ description: "Include verbatim source chunks." })),
     }),
     execute: (args, api, context) => run("hindsight_recall", args as Record<string, unknown>, api, context),
   });

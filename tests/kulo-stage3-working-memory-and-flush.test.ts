@@ -21,10 +21,7 @@ import {
 import type { TicketRecord } from "@kulo/protocol";
 import {
   AmbientModelService,
-  IdleSoftCompactionService,
-  KuloStateDoc,
   KuloWorkingMemoryDoc,
-  RecentWorkSyncDoc,
   WORKING_MEMORY_DISPLAY_MAX_BYTES,
   bucketIdForScope,
   buildContinuousFlushBatch,
@@ -35,13 +32,11 @@ import {
   computeMemoryFingerprint,
   formatLocalDate,
   isSuspiciousMemoryInstruction,
-  resolveHubConfig,
   upsertWorkingMemoryRecord,
   verifyFlushExtraction,
   type KuloWorkingMemoryState,
   type WorkingMemoryRecord,
 } from "../packages/hub/src/index.js";
-import { LiveSettingsStore } from "../packages/hub/src/hub-kernel-ports.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -372,32 +367,14 @@ describe("Stage 3: Local Working Memory Ledger, Continuous Batched Flush, Revoca
 
     const scrubbedDoc = await hub.harness.snapshot(KuloWorkingMemoryDoc, BACKGROUND_CONTEXT);
     expect(JSON.stringify(scrubbedDoc)).not.toContain(lateSecret);
+    expect(JSON.stringify(scrubbedDoc)).toContain(forgetTarget);
 
-    // Turn 1: prompt includes working memory with forgetTarget (even if recentWorkEnabled is toggled off!).
-    const persSnap = await hub.personality.snapshot();
-    await hub.personality.updateSettings(persSnap.revision, { relationshipUpdate: { enabled: false, intervalDays: 1 }, recentWorkEnabled: false });
-    const sub1 = await hub.rootConversation.submit({ type: "input", content: "先确认一下当前记忆" }, BACKGROUND_CONTEXT);
-    await sub1.wait(BACKGROUND_CONTEXT);
-    const req1Text = JSON.stringify(requests[0]);
-    expect(req1Text).toContain(forgetTarget);
-    expect(req1Text).toContain("下周一补齐性能基准报告");
-
-    // Revoke forgetTarget via memoryRuntime.forgetFromWorkingMemory -> clears bucket, sets needsBaselineRefresh & clears RecentWorkSyncDoc cache!
+    // Revoke forgetTarget via memoryRuntime.forgetFromWorkingMemory -> clears matching record from durable doc!
     const revoked = await hub.memoryRuntime.forgetFromWorkingMemory(forgetTarget, "用户要求遗忘", BACKGROUND_CONTEXT);
     expect(revoked.removedRecords).toBe(1);
     const afterRevokeDoc = await hub.harness.snapshot(KuloWorkingMemoryDoc, BACKGROUND_CONTEXT);
-    expect(afterRevokeDoc?.cursors?.["1"]?.needsBaselineRefresh).toBe(true);
-    const syncDoc = await hub.harness.snapshot(RecentWorkSyncDoc, hub.rootConversation.id, BACKGROUND_CONTEXT);
-    expect(syncDoc?.lastEntryText).toBeUndefined();
-
-    // Turn 2: newly emitted system/sync context must NOT carry the forgotten term!
-    const sub2 = await hub.rootConversation.submit({ type: "input", content: "再次检查当前记忆" }, BACKGROUND_CONTEXT);
-    await sub2.wait(BACKGROUND_CONTEXT);
-    const latestSystemSections = [...requests[1]!.messages]
-      .reverse()
-      .find((m) => m.role === "system" && m.sections && Object.hasOwn(m.sections, "kulo_working_memory"));
-    expect(JSON.stringify(latestSystemSections ?? "")).not.toContain(forgetTarget);
-    expect(JSON.stringify(latestSystemSections ?? "")).toContain("下周一补齐性能基准报告");
+    expect(JSON.stringify(afterRevokeDoc)).not.toContain(forgetTarget);
+    expect(JSON.stringify(afterRevokeDoc)).toContain("下周一补齐性能基准报告");
   });
 
   it("enforces allowCloudFallback: false in AmbientModelService when UsageCaps cap is active (zero cloud calls)", async () => {
@@ -431,135 +408,5 @@ describe("Stage 3: Local Working Memory Ledger, Continuous Batched Flush, Revoca
       }),
     ).rejects.toMatchObject({ code: "ambient_cloud_fallback_disallowed" });
     expect(cloudSpy).not.toHaveBeenCalled();
-  });
-
-  it("executes 4-step O(1) idle soft compaction pre-filter with zero disk writes on no-op and protects paused/active/fresh-commitment topics", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-s3-idle-"));
-    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const provider = fauxProvider({
-      provider: "s3-idle",
-      models: [{ id: "m1", baseUrl: "http://127.0.0.1:11434/v1", contextWindow: 128_000, maxTokens: 4_096 }],
-    });
-    const models = createModels();
-    models.setProvider(provider.provider);
-
-    let nowMs = new Date("2026-11-22T10:00:00+08:00").getTime();
-    const yesterdayNight = new Date("2026-11-21T23:00:00+08:00").getTime();
-    let commits = 0;
-    let contextReads = 0;
-    const compactedConvs: number[] = [];
-
-    const wmState: KuloWorkingMemoryState = {
-      version: 1,
-      buckets: {
-        "topic:t-fresh-commit": [
-          {
-            id: "c-fresh",
-            bucketId: "topic:t-fresh-commit",
-            category: "commitment",
-            evidenceLevel: "user_decision",
-            status: "active",
-            date: "2026-11-22",
-            summary: "刚记下的承诺",
-            fingerprint: "fp1",
-            provenance: { conversationId: 4, topicId: "t-fresh-commit", sourceRole: "user" },
-            createdAt: nowMs - 10 * 60_000,
-            updatedAt: nowMs - 10 * 60_000,
-          },
-        ],
-      },
-      cursors: {},
-    };
-
-    const bigMessages = Array.from({ length: 16 }, (_, i) => ({
-      role: "user" as const,
-      content: `seg ${i} ${"内容".repeat(4_500)}`,
-      timestamp: yesterdayNight + i,
-    }));
-    const bigContextView = {
-      entries: Array.from({ length: 16 }, (_, i) => ({ id: (i + 1) as EntryId, kind: UserEntry.kind })),
-      contributions: bigMessages.map((m) => [m]),
-      messages: bigMessages,
-    };
-
-    const fakeState = {
-      topics: {
-        "t-paused": { id: "t-paused", conversationId: 2, title: "暂停", createdAt: yesterdayNight, updatedAt: yesterdayNight, lastMessageAt: yesterdayNight },
-        "t-ticket": { id: "t-ticket", conversationId: 3, title: "活跃工单", createdAt: yesterdayNight, updatedAt: yesterdayNight, lastMessageAt: yesterdayNight },
-        "t-fresh-commit": { id: "t-fresh-commit", conversationId: 4, title: "刚承诺", createdAt: yesterdayNight, updatedAt: yesterdayNight, lastMessageAt: yesterdayNight },
-        "t-eligible": { id: "t-eligible", conversationId: 5, title: "隔夜可整理", createdAt: yesterdayNight, updatedAt: yesterdayNight, lastMessageAt: yesterdayNight },
-      },
-      conversationToTopic: { "2": "t-paused", "3": "t-ticket", "4": "t-fresh-commit", "5": "t-eligible" },
-      conversationToTicket: {},
-      pausedChats: { "t-paused": { pausedAt: yesterdayNight } },
-      tickets: { "T-1": makeTicket({ id: "T-1", status: "running", originTopicId: "t-ticket", originConversationId: 3 }) },
-    };
-
-    const fakeHarness = {
-      snapshot: async (doc: unknown) => {
-        if (doc === KuloStateDoc) return fakeState;
-        if (doc === KuloWorkingMemoryDoc) return wmState;
-        return { run: undefined, compactions: [], items: [] };
-      },
-      conversation: async (id: ConversationId) => ({
-        id,
-        entries: async () => ({ items: [{ id: 16 as EntryId, kind: AssistantEntry.kind }], next: undefined }),
-        agent: async () => ({ model: { provider: "s3-idle", modelId: "m1" } }),
-        context: async () => {
-          contextReads += 1;
-          return bigContextView;
-        },
-      }),
-      commit: async (fn: (tx: { doc: () => Promise<KuloWorkingMemoryState> }) => Promise<void>) => {
-        const before = JSON.stringify(wmState);
-        await fn({ doc: async () => wmState });
-        if (JSON.stringify(wmState) !== before) commits += 1;
-      },
-    };
-
-    const settingsStore = new LiveSettingsStore(
-      resolveHubConfig({
-        stateDir: dir,
-        model: {
-          defaultProvider: "s3-idle",
-          defaultModel: "m1",
-          contextWindow: 128_000,
-          compaction: { enabled: true, reserveTokens: 2_048, keepRecentTokens: 2_048, backgroundTokens: 64_000 },
-        },
-      }),
-      path.join(dir, "identity"),
-    );
-
-    const idleService = new IdleSoftCompactionService({
-      harness: fakeHarness as never,
-      models,
-      settingsStore,
-      contextGuard: {
-        compactConversationAtomic: async (convId) => {
-          compactedConvs.push(convId);
-          return { compacted: true, taskId: 777 };
-        },
-      },
-      redact: (t) => t,
-      isClosed: () => false,
-      isRecovering: () => false,
-      isHandoverBarrierActive: () => false,
-      isPersonalityCapped: () => ({ capped: false }),
-      policy: { minTokens: 20_000, minDroppedTokens: 5_000 },
-      now: () => nowMs,
-    });
-
-    // Tick 1: skips paused/ticket/fresh-commit at Step 1 (0 context calls for them), compacts ONLY t-eligible (conv#5)!
-    const tick1 = await idleService.runTick(BACKGROUND_CONTEXT);
-    expect(tick1).toMatchObject({ action: "compacted", topicId: "t-eligible", conversationId: 5, taskId: 777, contextCalls: 1 });
-    expect(compactedConvs).toEqual([5]);
-    expect(contextReads).toBe(1);
-    const commitsAfterTick1 = commits;
-
-    // Tick 2 on same tailEntryId (16): O(1) no-op with ZERO context() calls and ZERO disk writes!
-    const tick2 = await idleService.runTick(BACKGROUND_CONTEXT);
-    expect(tick2).toMatchObject({ action: "noop", contextCalls: 0 });
-    expect(contextReads).toBe(1);
-    expect(commits).toBe(commitsAfterTick1);
   });
 });

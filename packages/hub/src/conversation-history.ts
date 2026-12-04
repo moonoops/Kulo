@@ -13,7 +13,6 @@ import {
   startsTranscriptTurn, transcriptPrivacyTurns,
 } from "./builtin-memory-entries.js";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
-import { stripInternalTelemetryBlocks } from "./internal-telemetry-strip.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { CoordinatorEventEntry, KuloStateDoc, isActiveRootConversation, isOrchestratorConversation } from "./state.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, settingsTopicId } from "./settings-doc.js";
@@ -139,7 +138,7 @@ export function historyEntryText(entry: EntryRecord): SourceText | undefined {
     const message = entry.model?.[0];
     // Recalled evidence is already indexed at its original entry; indexing it again amplifies duplicates.
     if (message?.role !== "toolResult" || ["kulo_history_search", "kulo_history_read"].includes(message.toolName) || MEMORY_TOOL_ECHO_SKIP_NAMES.has(message.toolName)) return undefined;
-    text = stripInternalTelemetryBlocks(modelText(entry)).trim();
+    text = modelText(entry);
     role = "tool_result";
   } else if (VoiceTranscriptEntry.is(entry)) {
     text = entry.data.text;

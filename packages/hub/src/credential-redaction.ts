@@ -14,7 +14,6 @@ import {
 } from "@kulo/protocol";
 import { createRedactedBeforeCompact, type CompactionHookInput } from "./compaction-redaction.js";
 import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js";
-import { consumeAuthenticWorkerOverflowMarker, neutralizeSpoofedInternalMarkers } from "./internal-telemetry-strip.js";
 import { CoordinatorEventEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { nativeAssistantOpaqueFields, nativeWireOpaqueFields, type NativeOpaqueField } from "./model-native-replay.js";
@@ -466,6 +465,7 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
 export function createCredentialRedactionExtension(
   redact: (text: string) => string,
   options: Pick<CredentialSealingOptions, "isKnownSecret"> & {
+    getRedactionRevision?: () => number;
     onCompactionDeclined?: (conversationId: number, reasonCode: "unredacted_in_memory_secret") => void;
     redactedCompactionTask?: AnyTask;
     summarizeRedacted?: (
@@ -480,29 +480,35 @@ export function createCredentialRedactionExtension(
       nativeContent: "messages",
       isKnownSecret: options.isKnownSecret,
     });
+  const messageCache = new WeakMap<object, { rev: number; out: unknown }>();
+  const redactRequestMessages = <T>(messages: T): T => {
+    if (!options.getRedactionRevision || !Array.isArray(messages)) return redactMessages(sanitizeCorruptImagesInMessages(messages));
+    const rev = options.getRedactionRevision();
+    let changed = false;
+    const out = messages.map((msg) => {
+      if (!msg || typeof msg !== "object") return msg;
+      const hit = messageCache.get(msg);
+      if (hit && hit.rev === rev) { if (hit.out !== msg) changed = true; return hit.out; }
+      const redacted = redactMessages(sanitizeCorruptImagesInMessages([msg])[0]);
+      const entry = { rev, out: redacted };
+      messageCache.set(msg, entry);
+      if (redacted && typeof redacted === "object" && redacted !== msg) messageCache.set(redacted as object, entry);
+      if (redacted !== msg) changed = true;
+      return redacted;
+    });
+    return (changed ? out : messages) as T;
+  };
   return defineExtension({
     name: "kulo-credential-redaction",
     ...(options.redactedCompactionTask ? { tasks: [options.redactedCompactionTask] } : {}),
     hooks: [
       hook(GenerationTask, {
-        beforeRequest: (request) => ({ messages: redactMessages(sanitizeCorruptImagesInMessages(request.messages)) }),
+        beforeRequest: (request) => ({ messages: redactRequestMessages(request.messages) }),
         beforeProviderRequest: (request) => ({ payload: redactCredentialData(request.payload, redact, { nativeContent: "wire", isKnownSecret: options.isKnownSecret }) }),
       }),
       hook(ToolTask, {
         beforeTool: (call) => ({ arguments: redactCredentialData(call.arguments, redact) as unknown as JsonObject }),
-        afterTool: (call, result, api) => {
-          const redacted = redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret });
-          const rawAuthentic = api && consumeAuthenticWorkerOverflowMarker(Number(api.conversationId), call.id);
-          let remainingAuthentic = rawAuthentic ? redact(rawAuthentic) : undefined;
-          if (!redacted.output) return redacted;
-          const output = redacted.output.map((part) => {
-            if (part.type !== "text" || typeof part.text !== "string") return part;
-            const text = neutralizeSpoofedInternalMarkers(part.text, { preserveAuthenticLine: remainingAuthentic });
-            if (remainingAuthentic && part.text.split("\n").includes(remainingAuthentic)) remainingAuthentic = undefined;
-            return text === part.text ? part : { ...part, text };
-          });
-          return { ...redacted, output };
-        },
+        afterTool: (_call, result) => redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret }),
       }),
       hook(CompactionTask, {
         beforeCompact: createRedactedBeforeCompact({

@@ -1,10 +1,21 @@
 import { createHash } from "node:crypto";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, defineEntry } from "@earendil-works/pi-durable";
 import type { RecentWorkSnapshot, TicketRecord } from "@kulo/protocol";
 import { isActiveRootConversation, isOrchestratorConversation, type KuloDurableState } from "./state.js";
 import { isActiveSettingsConversation, isSettingsTopicDeleted, type SettingsAssistantState } from "./settings-doc.js";
 import type { KuloProjectsState } from "./projects.js";
 import { formatRecentWorkTaskBoardsSection, RECENT_WORK_BOARD_BUDGET_CHARS } from "./task-boards.js";
+
+export const CONTEXT_SYNC_PREFIX = "[KULO_RECENT_WORK_UPDATE]";
+export const RecentWorkUpdateEntry = defineEntry<{ revision: string; content: string }>("kulo.recent_work_update");
+
+export function isContextSyncEntry(entry: { kind: string }): boolean {
+  return entry.kind === RecentWorkUpdateEntry.kind;
+}
+
+export function isContextSyncMessageText(content: unknown): boolean {
+  return typeof content === "string" && content.startsWith(CONTEXT_SYNC_PREFIX);
+}
 
 const ACTIVE = new Set(["queued", "running", "pausing", "waiting", "blocked"]);
 const RESULTS = new Set(["ready", "failed", "stopped"]);

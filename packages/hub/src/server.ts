@@ -70,8 +70,6 @@ import { handleConnectionEntryRoutes } from "./http/connection-entry-routes.js";
 import { createPeerRouteUpdates, handleDevicesAndClusterRoutes, handleMobileEntryRoutes } from "./http/devices-cluster-routes.js";
 import { handlePublicAccessRoutes } from "./http/public-access-routes.js";
 import { handleMcpAppRoutes } from "./http/mcp-app-routes.js";
-import { handleMigrationRoutes } from "./http/migration-routes.js";
-import { handleBatchWorkflowRoutes } from "./http/batch-workflow-routes.js";
 import { handleProjectsRoutes } from "./http/projects-routes.js";
 import { handleSettingsProvidersRoutes } from "./http/settings-providers-routes.js";
 import { handleSideQuestionRoutes } from "./http/side-question-routes.js";
@@ -81,8 +79,6 @@ import { handleVoiceAssistantConnectionsRoutes } from "./http/voice-assistant-co
 import { handleWorkspaceRoutes } from "./http/workspace-routes.js";
 import { handleWatchClientRoutes } from "./http/watch-client-routes.js";
 import { SideQuestionError } from "./side-questions.js";
-import { MigrationError } from "./tools-migration.js";
-import { BatchWorkflowError } from "./batch-workflow-service.js";
 import { McpAppError } from "./mcp-app-bridge.js";
 import { startMcpAppSandboxProxyServer, type McpAppSandboxProxyServer } from "./mcp-app-sandbox-proxy.js";
 import { UiCardError } from "./ui-cards.js";
@@ -910,7 +906,6 @@ export async function startKuloHubServer(
       if (proactive.length > 0) assistantStream.broadcast("proactive_topics", { topics: proactive });
     },
     onAssistantItems: (assistantRevision, items) => { broadcastToAllClients({ type: "hub.assistant_items", assistantRevision, items }); assistantStream.broadcast("assistant_items", { assistantRevision, items }); },
-    onBatchWorkflows: (batches) => broadcastToAllClients({ type: "hub.batch_workflows", batches }),
     onProjects: (projects) => broadcastToAllClients({ type: "hub.projects", projects }),
     onTicketDelta: broadcastTickets,
     onTicketTelemetry: (telemetry) => {
@@ -1248,9 +1243,7 @@ export async function startKuloHubServer(
     handleSystemPermissionsRoutes,
     assistantStream.handleAssistantStreamRoute,
     pushWiring.handlePushRoutes,
-    handleMigrationRoutes,
     handleMcpAppRoutes,
-    handleBatchWorkflowRoutes,
     handleVoiceAssistantConnectionsRoutes,
     handleUiCardRoutes,
     handleSideQuestionRoutes,
@@ -1500,14 +1493,6 @@ export async function startKuloHubServer(
       }
       if (err instanceof ClusterSyncHttpError) {
         sendJson(res, err.status, { error: err.message, code: err.code });
-        return;
-      }
-      if (err instanceof MigrationError) {
-        sendJson(res, err.status, { error: hub.connectionManager.redact(err.message), code: err.code });
-        return;
-      }
-      if (err instanceof BatchWorkflowError) {
-        sendJson(res, err.status, { error: hub.connectionManager.redact(err.message), code: err.code });
         return;
       }
       if (err instanceof McpAppError) {

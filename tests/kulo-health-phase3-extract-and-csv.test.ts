@@ -169,16 +169,16 @@ describe("AmbientModelService multimodal completions", () => {
     const request = { ...prompt, userText: "camera [private]", imageBase64: "c2V0", mimeType: "image/jpeg" as const };
     complete.mockResolvedValueOnce(fauxAssistantMessage("[private]"));
     expect(await svc.completeZeroToolVisionJson(request)).toBe("[redacted]");
-    expect(complete).toHaveBeenCalledExactlyOnceWith(model, { messages: [
-      { role: "system", content: prompt.systemPrompt, timestamp: expect.any(Number) },
-      { role: "user", content: [{ type: "text", text: "camera [redacted]" },
-        { type: "image", data: "c2V0", mimeType: "image/jpeg" }], timestamp: expect.any(Number) },
-    ] }, expect.objectContaining({ maxTokens: 400, cacheRetention: "none", disableNativeTools: true }));
-    expect(persistedConfig).not.toHaveBeenCalled();
+    expect(complete).toHaveBeenCalledExactlyOnceWith(model, {
+      systemPrompt: prompt.systemPrompt,
+      messages: [{ role: "user", content: [{ type: "text", text: "camera [redacted]" },
+        { type: "image", data: "c2V0", mimeType: "image/jpeg" }], timestamp: expect.any(Number) }],
+    }, expect.objectContaining({ maxTokens: 400, cacheRetention: "none", disableNativeTools: true }));
+    expect(persistedConfig).toHaveBeenCalled();
     complete.mockResolvedValueOnce(fauxAssistantMessage("truncated", { stopReason: "length" }));
     await expect(svc.completeZeroToolVisionJson(request)).rejects.toThrow("assistant_vision_invalid_response");
     await expect(ambient({ input: ["text"] }).svc.completeZeroToolVisionJson(request))
-      .rejects.toMatchObject({ code: "assistant_vision_model_unavailable", message: "当前默认模型不支持视觉图片识别" });
+      .rejects.toMatchObject({ code: "assistant_vision_model_unavailable", message: "当前模型不支持视觉图片识别" });
     await svc.close();
     await expect(svc.completeZeroToolVisionJson(request)).rejects.toThrow("ambient_model_closed");
   });

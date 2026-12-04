@@ -115,9 +115,8 @@ export function createContentToolsExtension(options: ContentToolsOptions) {
       ...(options.inspectAsset ? [defineTool({
         name: "kulo_inspect_asset",
         description:
-          "Coordinating assistant only: inspect the real image or paginated text of a staged artifact (`asset_id`, or `ticket_id` + `path` for prior tickets) without publishing to the user. Continue via `nextOffset` for long files/HTML before deciding to publish or request Worker revisions. 关键词：查看附件 检查图片 预览产物 审查素材",
+          "Inspect an image or paginated text of a staged artifact (`asset_id`, or `ticket_id` + `path`) without publishing to the user.",
         parameters: obj({ asset_id: opt(str()), ticket_id: opt(str()), path: opt(str()), offset: opt(int({ minimum: 0 })), limit: opt(int({ minimum: 1, maximum: 24000 })) }),
-        deferred: true,
         replay: "safe",
         execute: async (args, api, context) => {
           const input = { path: args.path ?? (args.asset_id ? `asset:${args.asset_id}` : ""), ...(args.asset_id ? { assetId: args.asset_id } : {}), ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), offset: args.offset, limit: args.limit };

@@ -537,6 +537,69 @@ export class AmbientModelService {
     return !isLoopbackBaseUrl(model.baseUrl);
   }
 
+  /**
+   * Attempts zero-tool JSON completion ONLY when a dedicated local-managed or custom background model is active.
+   * Returns `undefined` in `auto` mode or on transient local failure so callers can cleanly fall back.
+   */
+  async completeDedicatedBackgroundJson(input: {
+    systemPrompt: string;
+    userContent: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<string | undefined> {
+    if (this.#closed) return undefined;
+    const cfg = await this.#host.persistedConfig();
+    if (cfg.mode === "local-managed") {
+      if (!cfg.modelId || !this.#running || !this.#endpoint) return undefined;
+      return this.#completeLocalLoopback(cfg, input.systemPrompt, this.#host.redact(input.userContent), input.maxTokens ?? 800, input.signal);
+    }
+    if (cfg.mode === "kulo-provider") {
+      const model = await this.#resolveActiveKuloModel(cfg, false);
+      if (!model) return undefined;
+      try {
+        return await this.#completeZeroToolModel(model, input, input.userContent, input.maxTokens ?? 800);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  async #completeLocalLoopback(
+    cfg: AssistantBackgroundModelPersisted,
+    systemPrompt: string,
+    userContent: string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>,
+    maxTokens: number,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (!cfg.modelId || !this.#running || !this.#endpoint) return undefined;
+    const port = cfg.port ?? (cfg.engine === "omlx" ? DEFAULT_OMLX_PORT : DEFAULT_OLLAMA_PORT);
+    try {
+      const res = await loopbackJsonPost(
+        port,
+        "/v1/chat/completions",
+        {
+          model: cfg.modelId,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userContent },
+          ],
+          temperature: 0.1,
+          max_tokens: maxTokens,
+        },
+        { bearerToken: this.#bearerToken, timeoutMs: 18_000, signal },
+      );
+      if (res.status >= 200 && res.status < 300) {
+        const decoded = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: unknown } }> };
+        const content = decoded?.choices?.[0]?.message?.content;
+        if (typeof content === "string" && content.trim()) return this.#host.redact(content);
+      }
+    } catch {
+      // Fall through cleanly to configured Kulo model when local runtime is temporarily busy/offline.
+    }
+    return undefined;
+  }
+
   /** Zero-tool text completion through the managed loopback runtime or a configured Kulo model. */
   async completeZeroToolJson(input: {
     systemPrompt: string;
@@ -547,32 +610,9 @@ export class AmbientModelService {
     allowCloudFallback?: boolean;
   }): Promise<string> {
     const cfg = await this.#host.persistedConfig();
-    if (!input.preferMainModel && cfg.mode === "local-managed" && cfg.modelId && this.#running && this.#endpoint) {
-      const port = cfg.port ?? (cfg.engine === "omlx" ? DEFAULT_OMLX_PORT : DEFAULT_OLLAMA_PORT);
-      try {
-        const res = await loopbackJsonPost(
-          port,
-          "/v1/chat/completions",
-          {
-            model: cfg.modelId,
-            messages: [
-              { role: "system", content: input.systemPrompt },
-              { role: "user", content: this.#host.redact(input.userContent) },
-            ],
-            temperature: 0.1,
-            max_tokens: input.maxTokens ?? 800,
-          },
-          { bearerToken: this.#bearerToken, timeoutMs: 18_000, signal: input.signal },
-        );
-        if (res.status >= 200 && res.status < 300) {
-          const decoded = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: unknown } }> };
-          const content = decoded?.choices?.[0]?.message?.content;
-          if (typeof content === "string" && content.trim()) return this.#host.redact(content);
-        }
-      } catch {
-        // Fall through cleanly to configured Kulo model when local runtime is temporarily busy/offline
-        // unless cloud fallback has been explicitly disallowed by UsageCaps.
-      }
+    if (!input.preferMainModel && cfg.mode === "local-managed") {
+      const local = await this.#completeLocalLoopback(cfg, input.systemPrompt, this.#host.redact(input.userContent), input.maxTokens ?? 800, input.signal);
+      if (local) return local;
     }
 
     const model = await this.#resolveActiveKuloModel(cfg, Boolean(input.preferMainModel));
@@ -588,13 +628,24 @@ export class AmbientModelService {
     if (!Array.isArray(images) || (!images.length && !userText)) throw codedError("invalid_multimodal_input", 400);
     if (images.length > 5) throw codedError("multimodal_image_limit_exceeded", 413);
     const contentParts: Exclude<UserMessage["content"], string> = [];
-    if (userText.length) contentParts.push({ type: "text", text: this.#host.redact(input.userText!) });
+    const openAiParts: Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }> = [];
+    if (userText.length) {
+      const redactedText = this.#host.redact(input.userText!);
+      contentParts.push({ type: "text", text: redactedText });
+      openAiParts.push({ type: "text", text: redactedText });
+    }
     for (const image of images) {
       const { data, mimeType } = normalizeMultimodalImage(image);
       contentParts.push({ type: "image", data, mimeType });
+      openAiParts.push({ type: "image_url", image_url: { url: `data:${mimeType};base64,${data}` } });
     }
     const hasImages = images.length > 0;
     const cfg = await this.#host.persistedConfig();
+    const baseTokens = Math.max(1, Math.trunc(input.maxTokens ?? 4_096));
+    if (!input.preferMainModel && cfg.mode === "local-managed") {
+      const local = await this.#completeLocalLoopback(cfg, input.systemPrompt, openAiParts, baseTokens, input.signal);
+      if (local) return local;
+    }
     let model = await this.#resolveActiveKuloModel(cfg, Boolean(input.preferMainModel));
     const supportsImages = (m: Model<Api>) => Array.isArray(m.input) && m.input.includes("image");
     if (hasImages && !input.preferMainModel && model && !supportsImages(model)) {
@@ -605,7 +656,6 @@ export class AmbientModelService {
       throw codedError("assistant_vision_model_unavailable", undefined, "当前模型不支持视觉图片识别");
     }
     input.signal?.throwIfAborted();
-    const baseTokens = Math.max(1, Math.trunc(input.maxTokens ?? 4_096));
     return this.#completeZeroToolModel(model, input, contentParts, baseTokens);
   }
 
@@ -633,7 +683,7 @@ export class AmbientModelService {
 
   /**
    * Zero-tool, native-search-disabled multimodal JSON completion for opt-in Home Assistant camera triage.
-   * Only runs on models explicitly supporting image input; throws `assistant_vision_model_unavailable` otherwise.
+   * Prefers local/dedicated vision background models and falls back to the main vision model automatically.
    */
   async completeZeroToolVisionJson(input: {
     systemPrompt: string;
@@ -643,43 +693,20 @@ export class AmbientModelService {
     maxTokens?: number;
     signal?: AbortSignal;
   }): Promise<string> {
-    if (this.#closed) throw new Error("ambient_model_closed");
-    const chosen = this.#host.defaultModel();
-    const model = this.#host.models.getModel(chosen.provider, chosen.modelId);
-    if (!model || !Array.isArray(model.input) || !model.input.includes("image")) {
-      throw Object.assign(new Error("当前默认模型不支持视觉图片识别"), { code: "assistant_vision_model_unavailable" });
-    }
-    const message = await this.#host.models.completeSimple(
-      model,
-      {
-        messages: [
-          { role: "system", content: input.systemPrompt, timestamp: Date.now() },
-          {
-            role: "user",
-            content: [
-              { type: "text", text: this.#host.redact(input.userText) },
-              { type: "image", data: input.imageBase64, mimeType: input.mimeType },
-            ],
-            timestamp: Date.now(),
-          },
-        ],
-      },
-      {
+    try {
+      return await this.completeZeroToolMultimodalJson({
+        systemPrompt: input.systemPrompt,
+        userText: input.userText,
+        images: [{ data: input.imageBase64, mimeType: input.mimeType }],
+        maxTokens: input.maxTokens ?? 400,
         signal: input.signal,
-        maxTokens: Math.min(input.maxTokens ?? 400, model.maxTokens || 400),
-        cacheRetention: "none",
-        disableNativeTools: true,
-      } as Parameters<Models["completeSimple"]>[2],
-    );
-    if (message.stopReason !== "stop" || message.content.some((part) => part.type === "toolCall")) {
-      throw new Error("assistant_vision_invalid_response");
+      });
+    } catch (error) {
+      if (error && typeof error === "object" && (error as { code?: unknown }).code === "assistant_multimodal_invalid_response") {
+        throw new Error("assistant_vision_invalid_response");
+      }
+      throw error;
     }
-    return this.#host.redact(
-      message.content
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("\n"),
-    );
   }
 
   async close(): Promise<void> {

@@ -121,6 +121,7 @@ export interface HubTopicManagerDeps {
     redactionExt: Extension;
     mainWorkspaceDir: string;
   };
+  completeBackgroundTitle?: (input: { systemPrompt: string; userContent: string; signal?: AbortSignal }) => Promise<string | undefined>;
   projection: {
     hydrateMessages: (entries: readonly EntryRecord[], conversationId: number, context?: Context) => Promise<ChatDisplayItem[]>;
     projectTopicMessages: (value: ConversationView, conversationId: number) => ChatDisplayItem[];
@@ -162,6 +163,7 @@ export class HubTopicManager {
       publish: (topics) => this.emitTopics(topics),
       extensions: () => [deps.orchestrator.redactionExt],
       redact: (text) => deps.connectionManager.redact(text),
+      ...(deps.completeBackgroundTitle ? { completeBackgroundTitle: deps.completeBackgroundTitle } : {}),
     });
   }
 

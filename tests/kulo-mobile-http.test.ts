@@ -538,8 +538,7 @@ describe.skipIf(!fs.existsSync(executable))("real mobile TLS Hub integration", (
       value: { ...settingsSnap.blocks.executor.value, executionTrustMode: nextTrustMode },
     }, mobileProfile.clientToken);
     expect(trustBlocked.status).toBe(403);
-    // Local migration & macOS permission settings
-    expect((await tlsRequest(f.origin, "/api/migration/scan", "POST", {}, mobileProfile.clientToken)).status).toBe(403);
+    // macOS permission settings
     expect((await tlsRequest(f.origin, "/api/connections/permission-settings", "POST", { kind: "calendar" }, mobileProfile.clientToken)).status).toBe(403);
 
     // 4. Negative security invariants: plaintext bypass, query-token mutation, extra proxy header, and cross-site origin ALL rejected (403)

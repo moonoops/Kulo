@@ -104,7 +104,6 @@ import type { AssistantProactiveWakeService } from "./assistant-proactive-wake.j
 import { createHubAppleHealthWiring, createHubAssistantRuntime, createHubAssistantServices } from "./assistant-wiring.js";
 import { bindHubHealthWatchBridge, createHubHealthExtensions, type MainCheckinScheduler } from "./health-wiring.js";
 import { createAssistantToolsExtension, type AssistantWatchRuleHost } from "./tools-assistant.js";
-import { LocalConfigMigrationService, createMigrationToolsExtension } from "./tools-migration.js";
 import type { SparkMailService } from "./connectors/spark-mail-service.js";
 import { HomeAssistantService } from "./connectors/home-assistant.js";
 import { isPrivateLocalModelEndpoint } from "./local-model-endpoint.js";
@@ -112,13 +111,10 @@ import { HaLanAudioRelay } from "./connectors/ha-lan-audio.js";
 import type { LarkConnectorService } from "./connectors/lark-connector.js";
 import { ContextCompactionDoc, createContextCompactionController, validateBillionKernel, type BillionKernelRuntime } from "./context-compaction.js";
 import { HubMemoryRuntime } from "./hub-memory-runtime.js";
-import { EMPTY_MEDIA_CAPABILITIES, createConversationContextWindowResolver } from "./orchestrator-prompt-wiring.js";
 import { createOrchestratorToolOverflowExtension } from "./orchestrator-tool-overflow.js";
-import { createHarnessFrontierWiring, type OrchestratorExtensionParts } from "./harness-frontier-wiring.js";
-import { stripInternalTelemetryBlocks } from "./internal-telemetry-strip.js";
+import { composeOrchestratorExtensions, composeWorkerExtensions, type OrchestratorExtensionParts } from "./hub-extension-wiring.js";
 import { createRunHealthController } from "./run-health-extension.js";
 import { ORCHESTRATOR_MAX_TURNS, PROACTIVE_WAKE_MAX_TURNS, SUBAGENT_MAX_TURNS, WORKER_MAX_TURNS } from "./run-health-policy.js";
-import { createRecentWorkSyncHook, isSystemBaselinePending } from "./recent-work-sync.js";
 import { type LoadedBillionContextPackage } from "./extension-packages.js";
 import { stageProjectSkillSource } from "./skill-source-env.js";
 import {
@@ -215,7 +211,6 @@ import {
   assertUniqueExtensionTools,
   createSettingsTierExtension,
   injectEventToolsInTx,
-  resolveDeferredAddTools,
   resolveSettingsPreloadedTools,
   resolveSurfaceTools,
   type ToolSurfaceAudience,
@@ -371,7 +366,6 @@ import {
   type RunSubagentsRequest,
   type SubagentTaskOutcome,
 } from "./tools-worker.js";
-import { BatchWorkflowService, createBatchItemReadOnlyExtension, createBatchToolsExtension, createHubBatchWorkflows, resolveBatchItemExecutionEnv } from "./tools-batch.js";
 import type { createComputerUseExtension } from "./tools-computer-use.js";
 import { KuloUploadStore } from "./uploads.js";
 import { ContentPublicationEntry, KuloUserEntry, KuloUiCards, UiCardError, type ContentPublicationData } from "./ui-cards.js";
@@ -433,7 +427,6 @@ function resolveAgentModelAndThinking(
 export interface KuloHubInitOptions {
   voiceAsr?: VoiceAsrEngine;
   voiceOpenLive?: KuloVoiceCallsOptions["openLive"];
-  migrationHomeDir?: string;
   config?: KuloHubConfigOverrides;
   storage?: Storage;
   models?: Models;
@@ -455,7 +448,7 @@ export interface HubEventListener {
   onRootView?: (messages: ChatDisplayItem[], live: LiveStreamState) => void;
   onTopics?: (topics: TopicSummary[]) => void;
   onProjects?: (projects: ProjectView[]) => void;
-  onTickets?: (tickets: TicketCardView[], slots: SlotSummary) => void; onBatchWorkflows?: (batches: import("@kulo/protocol").BatchWorkflowCardView[]) => void;
+  onTickets?: (tickets: TicketCardView[], slots: SlotSummary) => void;
   onTicketDelta?: (delta: TicketBoardDelta, snapshot: () => ReturnType<TicketBoardProjection["snapshot"]>) => void;
   onTicketTelemetry?: (telemetry: ExternalTicketTelemetry) => void;
   onAssistantItems?: (assistantRevision: number, items: AssistantItemView[]) => void;
@@ -518,7 +511,6 @@ export class KuloHub implements OrchestratorController {
   #lanHttpEndpointProvider?: () => { lanReachable: boolean; port: number } | undefined;
   readonly connectionManager: KuloConnections; readonly mcpApps: McpAppBridgeService;
   readonly connections: ConnectionToolController;
-  readonly migration: LocalConfigMigrationService; readonly batchWorkflows: BatchWorkflowService; readonly #batchToolsExt: ReturnType<typeof createBatchToolsExtension>;
 
   readonly #providerId: string;
   readonly #models: Models;
@@ -550,7 +542,6 @@ export class KuloHub implements OrchestratorController {
   readonly #mediaExportExt: ReturnType<typeof createMediaExportExtension>;
   readonly #memoryLifecycleExt: ReturnType<typeof createMemoryLifecycleExtension>;
   readonly #redactionExt: ReturnType<typeof createCredentialRedactionExtension>;
-  readonly #frontierWiring: ReturnType<typeof createHarnessFrontierWiring>;
   readonly #orchestratorExtensionParts: OrchestratorExtensionParts;
   readonly #runHealth: ReturnType<typeof createRunHealthController>;
   readonly memoryRuntime: HubMemoryRuntime;
@@ -648,7 +639,6 @@ export class KuloHub implements OrchestratorController {
     modelConfigurationExt: ReturnType<typeof createModelConfigurationToolsExtension>;
     agentConfigurationExt: ReturnType<typeof createAgentConfigurationToolsExtension>;
     deviceToolsExt: ReturnType<typeof createDeviceToolsExtension>;
-    migrationToolsExt: ReturnType<typeof createMigrationToolsExtension>; migrationHomeDir?: string; batchToolsExt: ReturnType<typeof createBatchToolsExtension>; batchItemReadOnlyExt: ReturnType<typeof createBatchItemReadOnlyExtension>;
     deviceJoinStaging: DeviceJoinStaging;
     contentExt: ReturnType<typeof createContentToolsExtension>;
     projectExt: ReturnType<typeof createProjectToolsExtension>;
@@ -670,7 +660,6 @@ export class KuloHub implements OrchestratorController {
     connectionManager: KuloConnections;
     connections: ConnectionToolController;
     redactionExt: ReturnType<typeof createCredentialRedactionExtension>;
-    frontierWiring: ReturnType<typeof createHarnessFrontierWiring>;
     orchestratorExtensionParts: OrchestratorExtensionParts;
     runHealth: ReturnType<typeof createRunHealthController>;
     memoryRuntime: HubMemoryRuntime;
@@ -692,7 +681,6 @@ export class KuloHub implements OrchestratorController {
     this.connectionManager = params.connectionManager;
     this.connections = params.connections;
     this.#redactionExt = params.redactionExt;
-    this.#frontierWiring = params.frontierWiring;
     this.#orchestratorExtensionParts = params.orchestratorExtensionParts;
     this.#runHealth = params.runHealth;
     this.memoryRuntime = params.memoryRuntime;
@@ -728,9 +716,7 @@ export class KuloHub implements OrchestratorController {
       recordTicketOutwardAction: (ticketId, runEpoch, kind, label, ctx) =>
         this.#recordTicketOutwardAction(ticketId, runEpoch, kind, label, ctx),
     };
-    this.#androidNotifications = new KuloAndroidNotifications({ stateDir: this.config.stateDir, models: this.#models,
-      agent: () => this.#resolveOrchestratorAgent(), hubId: () => this.#androidHubId,
-      redact: text => this.connectionManager.redact(text) });
+    this.#androidNotifications = new KuloAndroidNotifications({ stateDir: this.config.stateDir, models: this.#models, agent: () => this.#resolveOrchestratorAgent(), hubId: () => this.#androidHubId, redact: text => this.connectionManager.redact(text), completeBackgroundJson: (input) => this.ambientModel?.completeDedicatedBackgroundJson(input) });
     this.#androidNotifications.setOnWrite(() => this.#notifyClusterDirty("files"));
     this.uploads.setOnWrite(() => this.#notifyClusterDirty("uploads"));
     this.identityFiles.setOnWrite(() => this.#notifyClusterDirty("files"));
@@ -1201,7 +1187,6 @@ export class KuloHub implements OrchestratorController {
       void this.settingsAssistant.refreshIfConversation(card.originConversationId);
     } });
     this.actionConfirmations = new KuloActionConfirmations({ harness: this.harness, uiCards: this.uiCards });
-    this.#batchToolsExt = params.batchToolsExt; this.batchWorkflows = createHubBatchWorkflows({ harness: this.harness, actionConfirmations: this.actionConfirmations, usageCaps: this.usageCaps, redact: (text) => this.connectionManager.redact(text), isClosed: () => this.#closed, getRoles: () => this.#liveSettings.roles, getMaxSubagentsPerTicket: () => this.#liveSettings.executor.maxSubagentsPerTicket ?? 4, isWebSearchAvailable: () => this.#webSearchAvailable, resolveItemAgent: (preset) => resolveAgentModelAndThinking(this.#models, this.#providerId, preset?.provider?.trim() || this.#liveSettings.model.defaultProvider, preset?.modelId?.trim() || this.#liveSettings.model.defaultModel, preset?.thinkingLevel === "auto" ? this.#liveSettings.model.thinkingLevel : preset?.thinkingLevel ?? this.#liveSettings.model.thinkingLevel, this.#liveSettings.model), itemExtensions: [this.#redactionExt, this.#codingToolsExt, params.batchItemReadOnlyExt, this.#toolSearchExt, this.#skillExt], onChanged: (batches) => { for (const l of this.#listeners) l.onBatchWorkflows?.(batches); } });
     this.#projection = new HubMessageProjection({
       harness: this.harness,
       uploads: this.uploads,
@@ -1217,7 +1202,6 @@ export class KuloHub implements OrchestratorController {
         }),
     });
     this.deviceJoinStaging = params.deviceJoinStaging;
-    this.migration = new LocalConfigMigrationService({ stateDir: this.config.stateDir, homeDir: params.migrationHomeDir, connections: this.connectionManager, skills: this.skills, getLocalNodeId: () => this.#clusterHostContext?.localNodeId ?? this.config.localEnvId ?? "local", onClusterDirty: (kind) => this.#onClusterDirty?.(kind) });
     this.settingsAssistant = new SettingsAssistant({
       harness: this.harness,
       extension: params.settingsAssistantExt,
@@ -1248,7 +1232,6 @@ export class KuloHub implements OrchestratorController {
       registerLocalModel: (input, signal) => this.modelConfiguration.registerLocalProvider(input, signal),
       agentConfigurationExtensions: [params.agentConfigurationExt],
       deviceExtensions: [params.deviceToolsExt],
-      migrationExtensions: [params.migrationToolsExt],
       securityExtensions: [params.redactionExt],
       customizationExtensions: [...params.orchestratorExtensionParts.customizationExtensions],
       processText: async (text, requestId) => {
@@ -1358,9 +1341,8 @@ export class KuloHub implements OrchestratorController {
         resolveAgent: () => this.#resolveOrchestratorAgent(),
         extensions: (isRoot) => this.#orchestratorExtensions(isRoot),
         tools: (isRoot) => this.#orchestratorTools(isRoot),
-        redactionExt: this.#redactionExt,
-        mainWorkspaceDir: this.#mainWorkspaceDir,
-      },
+        redactionExt: this.#redactionExt, mainWorkspaceDir: this.#mainWorkspaceDir },
+      completeBackgroundTitle: (input) => this.ambientModel.completeDedicatedBackgroundJson({ ...input, maxTokens: 160 }),
       projection: {
         hydrateMessages: (entries, conversationId, ctx) => this.#projection.hydrateMessages(entries, conversationId, undefined, ctx),
         projectTopicMessages: (value, conversationId) => this.#projection.projectTopicMessages(value, conversationId),
@@ -1369,7 +1351,7 @@ export class KuloHub implements OrchestratorController {
       cleanup: {
         closeOrchestratorBrowserSession: (topicId) => this.#computer.closeOrchestratorBrowserSession(topicId),
         discardTicketStagedWorkspace: (ticket) => this.#discardTicketStagedWorkspace(ticket),
-        onTopicDeleted: async (topicId, convId, ctx) => { await this.memoryRuntime.onTopicDeleted(topicId, convId, ctx); await this.#mediaDelivery?.onConversationDeleted(convId); await this.batchWorkflows.abortForTopic(topicId, convId, ctx); },
+        onTopicDeleted: async (topicId, convId, ctx) => { await this.memoryRuntime.onTopicDeleted(topicId, convId, ctx); await this.#mediaDelivery?.onConversationDeleted(convId); },
       },
     });
     this.#chat = new HubChatPipeline({
@@ -1732,32 +1714,12 @@ export class KuloHub implements OrchestratorController {
     });
 
     const getLiveRoles = () => settingsStore.getRoles();
-    const toolOverflowExt = createOrchestratorToolOverflowExtension({
-      uploads,
-      redact,
-      isKnownSecret,
-      resolveContextWindow: createConversationContextWindowResolver({
-        getHarness: () => hubRef?.harness,
-        models,
-        settingsStore,
-      }),
-      resolveDeferredTools: async (convId, candidates, ctx) => {
-        const conv = hubRef ? await hubRef.harness.conversation(convId, ctx) : undefined;
-        return conv ? resolveDeferredAddTools(conv, ctx, candidates) : [];
-      },
-    });
-    const resolveFallbackModel = () => hubRef ? hubRef.#resolveOrchestratorAgent().model : undefined;
-    const frontierWiring = createHarnessFrontierWiring({
-      getHarness: () => hubRef?.harness, getModels: () => models, resolveFallbackModel, redact, isKnownSecret,
-      getExecutionTrustMode: () => settingsStore.getExecutionTrustMode(), getCompactionConfig: () => settingsStore.getCompactionConfig(),
-      metadataRegistry: providerManager?.metadataRegistry,
-    });
-    const runHealth = createRunHealthController({
-      getHarness: () => hubRef?.harness, getModels: () => models, resolveFallbackModel, redact,
-      getSettings: () => ({ roles: settingsStore.getRoles(), model: settingsStore.getModel(), fallbackProviderId: providerId }),
-      onTicketChanged: () => { if (hubRef) void hubRef.#broadcastTickets(BACKGROUND_CONTEXT).catch(() => {}); },
-      onRuntimeDowngrade: (id, first, reason) => frontierWiring.markRunDowngraded(id, first, reason),
-    });
+    const emptyMediaCaps = {
+      revision: 1, connections: [], capabilities: [],
+      imageRouting: { mode: "auto" as const, preference: "balanced" as const, rules: [], instructions: "" },
+    };
+    const toolOverflowExt = createOrchestratorToolOverflowExtension({ uploads, redact, isKnownSecret });
+    const runHealth = createRunHealthController({ getHarness: () => hubRef?.harness });
     const getLiveMemory = () => {
       const mem = settingsStore.getMemory();
       return hubRef ? hubRef.#effectiveMemoryConfig(mem) : mem;
@@ -1838,7 +1800,7 @@ export class KuloHub implements OrchestratorController {
       decide: (caller, input, ctx) => hubRef!.#hostActions.decide(caller, input, ctx),
     };
     const memoryRuntime = new HubMemoryRuntime({
-      stateDir: config.stateDir, getHarness: () => hubRef!.harness, getModels: () => hubRef!.#models, getSettingsStore: () => hubRef!.#settingsStore, getContextGuard: () => hubRef!.#contextGuard, getRuntimeGates: () => hubRef!.#runtimeGates, getMemoryLifecycle: () => memoryLifecycleExt, getEffectiveMemoryConfig: getLiveMemory, getRawMemoryConfig: () => settingsStore.get().memory, onBuiltinMemoryModeChanged: (state) => { if (hubRef) return hubRef.#onBuiltinMemoryModeChanged(state); }, onBuiltinMemoryStoreWrite: () => { if (hubRef) hubRef.#notifyClusterDirty("memory"); }, isClusterStandbyActive: () => Boolean(hubRef && hubRef.#hasRemoteStandbys?.()), redact,
+      stateDir: config.stateDir, getHarness: () => hubRef!.harness, getRuntimeGates: () => hubRef!.#runtimeGates, getMemoryLifecycle: () => memoryLifecycleExt, getEffectiveMemoryConfig: getLiveMemory, getRawMemoryConfig: () => settingsStore.get().memory, onBuiltinMemoryModeChanged: (state) => { if (hubRef) return hubRef.#onBuiltinMemoryModeChanged(state); }, onBuiltinMemoryStoreWrite: () => { if (hubRef) hubRef.#notifyClusterDirty("memory"); }, isClusterStandbyActive: () => Boolean(hubRef && hubRef.#hasRemoteStandbys?.()), redact,
       isPersonalityCapped: () => { const c = hubRef!.usageCaps.isCappedFor("personality"); return { capped: c.capped, ...(c.resetAt !== null ? { resetAt: c.resetAt } : {}) }; }, willUseCloudModel: () => hubRef!.ambientModel.willUseCloudModel(false), completeZeroToolJson: (input) => hubRef!.ambientModel.completeZeroToolJson(input),
     });
     const workerExt = createWorkerExtension({
@@ -1859,7 +1821,7 @@ export class KuloHub implements OrchestratorController {
       getMediaCapabilities: () =>
         hubRef
           ? hubRef.capabilities.snapshot()
-          : Promise.resolve(EMPTY_MEDIA_CAPABILITIES),
+          : Promise.resolve(emptyMediaCaps),
       runSubagents: (req, ctx) => hubRef!.#runSubagents(req, ctx),
       mediaJob: async (id, conversationId) => {
         const source = await hubRef!.mediaSource(conversationId);
@@ -1910,7 +1872,7 @@ export class KuloHub implements OrchestratorController {
         });
       },
       onTicketSettled: async (ticketId) => {
-        if (hubRef) { hubRef.#externalTelemetry.clear(ticketId); hubRef.#watchdog.untrack(ticketId); await hubRef.#runHealth.onTicketSettled(ticketId); await hubRef.#settleStaleTicketConfirmations(ticketId); void hubRef.memoryRuntime.onTicketSettled(ticketId).catch(() => {}); void hubRef.batchWorkflows.abortForTicket(ticketId).catch(() => {}); }
+        if (hubRef) { hubRef.#externalTelemetry.clear(ticketId); hubRef.#watchdog.untrack(ticketId); await hubRef.#runHealth.onTicketSettled(ticketId); await hubRef.#settleStaleTicketConfirmations(ticketId); void hubRef.memoryRuntime.onTicketSettled(ticketId).catch(() => {}); }
       },
       onInlineCandidateSettled: (ticketId) => {
         if (hubRef) hubRef.#notifyInlineWaiters(ticketId);
@@ -1979,12 +1941,10 @@ export class KuloHub implements OrchestratorController {
       getMediaCapabilities: () =>
         hubRef
           ? hubRef.capabilities.snapshot()
-          : Promise.resolve(EMPTY_MEDIA_CAPABILITIES),
+          : Promise.resolve(emptyMediaCaps),
       getPersonalityContext: () => hubRef!.personality.context(),
-      freezeRecentWorkBaseline: true,
-      isSystemBaselinePending: (conversationId, ctx) => isSystemBaselinePending(hubRef!.harness, conversationId, ctx),
     });
-    const tailKeys = new Set(["kulo_envs", "kulo_projects", "kulo_recent_work", "kulo_working_memory"]);
+    const tailKeys = new Set(["kulo_envs", "kulo_projects"]);
     const headSections = allOrchestratorSections.filter((sec) => !tailKeys.has(sec.key));
     const tailSections = allOrchestratorSections.filter((sec) => tailKeys.has(sec.key));
 
@@ -1998,13 +1958,6 @@ export class KuloHub implements OrchestratorController {
     const orchestratorTailExt = defineExtension({
       name: "kulo-orchestrator-tail",
       sections: tailSections,
-      hooks: [
-        createRecentWorkSyncHook({
-          getHarness: () => hubRef!.harness,
-          getPersonalityContext: () => hubRef!.personality.context(),
-          redact,
-        }),
-      ],
     });
     const projectController: ProjectController = {
       listProjects: (ctx, includeDeleted) => hubRef!.projects.list(ctx, includeDeleted),
@@ -2024,8 +1977,6 @@ export class KuloHub implements OrchestratorController {
     const globalSettingsExt = createGlobalSettingsToolsExtension(() => hubRef!.settingsAssistant);
     const settingsAssistantExt = createSettingsAssistantExtension(() => hubRef!.settingsAssistant);
     const deviceToolsExt = createDeviceToolsExtension(() => hubRef!.settingsAssistant);
-    const migrationToolsExt = createMigrationToolsExtension({ service: () => hubRef!.migration, assertHubLocalDisplayTurn: () => hubRef!.settingsAssistant.assertHubLocalDisplayTurn(), redact });
-    const batchToolsExt = createBatchToolsExtension({ getService: () => hubRef!.batchWorkflows, getProjects: () => hubRef!.projects, getLocalEnvId: () => envManager.localEnvId, getDefaultWorkspaceDir: () => mainWorkspaceDir }); const batchItemReadOnlyExt = createBatchItemReadOnlyExtension({ getIdentityDir: getLiveIdentityDir, getStateDir: () => config.stateDir, getCoreProtectedPaths: () => settingsStore.getCoreProtectedPaths(), getLocalEnvId: () => envManager.localEnvId, getSearch: () => hubRef!.search });
     const customizationExt = config.customization ? createCustomizationToolsExtension({
       service: () => hubRef!.customizationService(),
       caller: (api) => hubRef!.#customizationCaller(api.conversationId),
@@ -2342,8 +2293,7 @@ export class KuloHub implements OrchestratorController {
       getKernel: () => hubRef!.#getContextKernel(),
       isActive: () => hubRef ? hubRef.#contextEnabled : false,
       getReserveTokens: () => settingsStore.getCompactionConfig().reserveTokens,
-      // The optional kernel serializes compaction input independently of the native models proxy.
-      redact: (text) => redact(stripInternalTelemetryBlocks(text)),
+      redact,
       isKnownSecret,
       onCompactionBaseline: async (conversationId, firstKept, ctx) => {
         if (hubRef) { await hubRef.#projection.pruneCompactedConversationTools(conversationId, firstKept, ctx); void hubRef.memoryRuntime.onCompactionCommitted(conversationId, firstKept, BACKGROUND_CONTEXT).catch(() => {}); }
@@ -2357,6 +2307,7 @@ export class KuloHub implements OrchestratorController {
     });
     const redactionExt = createCredentialRedactionExtension(redact, {
       isKnownSecret,
+      getRedactionRevision: () => connectionManager.redactionRevision,
       redactedCompactionTask: redactedCompaction.task,
       summarizeRedacted: redactedCompaction.summarize,
       onCompactionDeclined: (convId, reason) => { if (hubRef) hubRef.#contextGuard.recordCompactionDeclined(convId, reason); },
@@ -2364,7 +2315,6 @@ export class KuloHub implements OrchestratorController {
     const registry = createRegistry();
     registry.install(redactionExt); registry.install(toolOverflowExt);
     for (const extension of healthWiring.registryExtensions) registry.install(extension);
-    for (const extension of frontierWiring.registryExtensions) registry.install(extension);
     registry.install(memoryRuntime.memoryFlushExt); registry.install(memoryRuntime.builtinMemoryRecallExt); registry.install(runHealth.extension);
     registry.install(schedulerExt); registry.install(codingToolsExt);
     registry.install(androidExt); registry.install(toolSearchExt);
@@ -2373,7 +2323,7 @@ export class KuloHub implements OrchestratorController {
     registry.install(computerUseExt); registry.install(routerReadExt);
     registry.install(workerExt); registry.install(orchestratorExt);
     registry.install(orchestratorTailExt); registry.install(globalSettingsExt);
-    registry.install(settingsAssistantExt); registry.install(deviceToolsExt); registry.install(migrationToolsExt); registry.install(batchToolsExt); registry.install(batchItemReadOnlyExt);
+    registry.install(settingsAssistantExt); registry.install(deviceToolsExt);
     if (customizationExt) registry.install(customizationExt);
     registry.install(appearanceCustomizationExt); registry.install(modelConfigurationExt);
     registry.install(agentConfigurationExt); registry.install(contentExt);
@@ -2443,7 +2393,6 @@ export class KuloHub implements OrchestratorController {
             });
           }
 
-          const batchEnv = await resolveBatchItemExecutionEnv(target, ctx, envManager); if (batchEnv) return batchEnv;
           const execScope = resolveTicketExecutionScope(state, target.conversationId);
           const ticket = execScope?.ticket;
           if (!ticket || ticket.status !== "running") {
@@ -2533,8 +2482,7 @@ export class KuloHub implements OrchestratorController {
     const activeRootConvId = resolveActiveRootConversationId(bootState);
     const orchestratorExtensionParts: OrchestratorExtensionParts = {
       redactionExt, toolOverflowExt, orchestratorExt, codingToolsExt, orchestratorGuardExt,
-      computerUseExt, toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt, batchToolsExt,
-      builtinMemoryRecallExt: memoryRuntime.builtinMemoryRecallExt,
+      computerUseExt, toolSearchExt, contentExt, projectExt, skillExt, orchestratorTailExt,
       healthOrchestratorExts: healthWiring.orchestratorExtensions,
       runHealthExt: runHealth.extension,
       mediaExt, voiceExt, memoryServiceExt, memorySetupExt, historyExt, assistantToolsExt, globalSettingsExt,
@@ -2544,7 +2492,7 @@ export class KuloHub implements OrchestratorController {
     const rootAgent = {
       model: orchestratorAgent.model,
       thinkingLevel: orchestratorAgent.thinkingLevel,
-      extensions: frontierWiring.composeOrchestratorExtensions(orchestratorExtensionParts, { isRoot: true, includeBatchTools: false }),
+      extensions: composeOrchestratorExtensions(orchestratorExtensionParts, { isRoot: true }),
       cwd: mainWorkspaceDir,
       maxTurns: ORCHESTRATOR_MAX_TURNS,
     };
@@ -2589,7 +2537,7 @@ export class KuloHub implements OrchestratorController {
       appearanceCustomizationExt,
       modelConfigurationExt,
       agentConfigurationExt,
-      deviceToolsExt, migrationToolsExt, migrationHomeDir: init.migrationHomeDir, batchToolsExt, batchItemReadOnlyExt,
+      deviceToolsExt,
       deviceJoinStaging,
       contentExt,
       projectExt,
@@ -2611,7 +2559,6 @@ export class KuloHub implements OrchestratorController {
       connectionManager,
       connections,
       redactionExt,
-      frontierWiring,
       orchestratorExtensionParts,
       runHealth,
       memoryRuntime,
@@ -2736,7 +2683,7 @@ export class KuloHub implements OrchestratorController {
     await hub.usageCaps.start();
     await hub.personality.start();
     hub.#watchdog.start();
-    harness.resume(); void hub.batchWorkflows.recoverIncompleteOnStartup({ bootWasFailover, crashLoopTripped: bootGate.crashLoopTripped }, context).catch(() => {});
+    harness.resume();
     await hub.#topics.startTitles(context);
     await hub.settingsAssistant.start();
     await hub.#mediaDelivery.reconcilePendingRelays();
@@ -3081,7 +3028,7 @@ export class KuloHub implements OrchestratorController {
   }
 
   #orchestratorExtensions(isRoot: boolean): ReturnType<typeof defineExtension>[] {
-    return this.#frontierWiring.composeOrchestratorExtensions(this.#orchestratorExtensionParts, { isRoot, includeBatchTools: true });
+    return composeOrchestratorExtensions(this.#orchestratorExtensionParts, { isRoot });
   }
 
   #orchestratorTools(isRoot: boolean): ToolRegistration[] {
@@ -3094,9 +3041,9 @@ export class KuloHub implements OrchestratorController {
     androidTargetIds: readonly string[],
     readOnly = false,
   ): ReturnType<typeof defineExtension>[] {
-    return this.#frontierWiring.composeWorkerExtensions({
+    return composeWorkerExtensions({
       redactionExt: this.#redactionExt, codingToolsExt: this.#codingToolsExt, computerUseExt: this.#computerUseExt,
-      toolSearchExt: this.#toolSearchExt, workerExt: this.#workerExt, batchToolsExt: this.#batchToolsExt,
+      toolSearchExt: this.#toolSearchExt, workerExt: this.#workerExt,
       contentExt: this.#contentExt, skillExt: this.#skillExt, mediaExt: this.#mediaExt, voiceExt: this.#voiceExt,
       mediaExportExt: this.#mediaExportExt, memoryLifecycleExt: this.#memoryLifecycleExt,
       androidExt: this.#androidExt, computerMixedAndroidTierExt: this.#computerMixedAndroidTierExt,
@@ -3986,7 +3933,7 @@ export class KuloHub implements OrchestratorController {
     originArgument?: { conversationId: number; toolTaskId: number },
     suppliedIntent?: DeliveryIntent,
   ): Promise<TicketCardView> {
-    const stopped = await this.#ticketControl.stopTicket(ticketId, reason, context, commandIdOrOrigin, originArgument, suppliedIntent); await this.batchWorkflows.abortForTicket(ticketId, reason, context); return stopped;
+    return this.#ticketControl.stopTicket(ticketId, reason, context, commandIdOrOrigin, originArgument, suppliedIntent);
   }
 
   async #settleStaleTicketConfirmations(ticketId: string): Promise<void> {
@@ -4163,12 +4110,12 @@ export class KuloHub implements OrchestratorController {
     topicId = "root",
     context: Context = BACKGROUND_CONTEXT,
   ) {
-    const [board, topics, topicView, projects, assistantDoc, batchWorkflows] = await Promise.all([
+    const [board, topics, topicView, projects, assistantDoc] = await Promise.all([
       this.getBoardSnapshot(context),
       this.listTopics(context),
       this.getTopicView(topicId, context),
       this.projects.list(context),
-      this.harness.snapshot(AssistantDoc, context), this.batchWorkflows.listCardViews(context),
+      this.harness.snapshot(AssistantDoc, context),
     ]);
     return {
       activeTopicId: topicView.topicId,
@@ -4179,7 +4126,7 @@ export class KuloHub implements OrchestratorController {
         .map((cache) => [cache.topicId, topicActivity(cache.messages, cache.live)])),
       historyBefore: topicView.historyBefore,
       live: topicView.live,
-      ...board, batchWorkflows,
+      ...board,
       assistantItems: selectActiveAssistantItems(assistantDoc?.items, Date.now()),
       assistantRevision: assistantDoc?.assistantRevision ?? 1,
       projects,
@@ -4682,7 +4629,7 @@ export class KuloHub implements OrchestratorController {
     };
     await finish(() => this.voiceCalls.close());
     this.#closed = true;
-    this.#runHealth.close(); await finish(() => this.batchWorkflows.close());
+    this.#runHealth.close();
     this.externalClientQuotas.close();
     this.#externalClientAdmin.clearReceipts();
     this.releaseHandoverBarrier();
@@ -4732,7 +4679,6 @@ export class KuloHub implements OrchestratorController {
     // A cancelled caller may stop waiting on Durable before admitted writes have drained.
     await finish(() => this.#delivery.close());
     await finish(() => this.harness.close(withoutAbortSignal(context)));
-    this.#frontierWiring.close();
     const contextPackage = this.#contextPackage;
     this.#contextPackage = null;
     if (contextPackage) await finish(() => contextPackage.close());
@@ -5056,7 +5002,6 @@ export class KuloHub implements OrchestratorController {
       }
       return;
     }
-    if (resolved.payload.kind === "batch_dispatch") { await this.batchWorkflows.handleConfirmationResolved(resolved, approverPrincipalId); return; }
     if (resolved.status !== "approved") return;
     if (resolved.payload.kind === "ticket_decision" && resolved.selectedChoiceId) {
       try {

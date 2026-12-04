@@ -25,7 +25,6 @@ import {
 import {
   KuloConnections,
   KuloHub,
-  LocalConfigMigrationService,
   LocalConnectionVault,
   MCP_APP_INNER_SANDBOX_CSP,
   buildMcpAppSandboxProxyHtml,
@@ -761,32 +760,7 @@ describe("Stage 4 P2-2: Read-only inline MCP Apps prototype", () => {
     expect(optOutView.status).toBe(403);
     expect(optOutView.data.code).toBe("mcp_app_not_enabled");
 
-    // 5. P0-2 migration-imported HTTP MCP connection NEVER inherits mcpAppsEnabled
-    const migration = new LocalConfigMigrationService({
-      stateDir: makeTempDir("kulo-mig-state-"),
-      homeDir: fakeHome,
-      connections: connectionManager,
-      skills: hub.skills,
-      getLocalNodeId: () => "local",
-    });
-    const scan = await migration.scan({ principalId: "local", isHubLocalDisplay: true });
-    const cand = scan.httpMcpCandidates.find((c) => c.name === "migratedMetrics");
-    expect(cand).toBeDefined();
-    const imported = await migration.importSelected(
-      { principalId: "local", isHubLocalDisplay: true },
-      { scanId: scan.scanId, mcpCandidateIds: [cand!.candidateId] },
-    );
-    const createdId = imported.results.find((r) => r.status === "imported")?.createdId;
-    expect(createdId).toBeTruthy();
-    expect(connectionManager.getConnectionRecord(createdId!)?.mcpAppsEnabled).toBeUndefined();
-    const migView = await apiJson<{ code: string }>(server.url, "/api/mcp-apps/views", {
-      method: "POST",
-      body: { connectionId: createdId!, resourceUri: "ui://metrics/dashboard", toolName: "get_metrics" },
-    });
-    expect(migView.status).toBe(403);
-    expect(migView.data.code).toBe("mcp_app_not_enabled");
-
-    // 6. Wrong MIME (text/html) rejected 415; HTML > 2.5 MiB rejected 413
+    // 5. Wrong MIME (text/html) rejected 415; HTML > 2.5 MiB rejected 413
     const enabledConn = await connectionManager.save({
       name: "Enabled MCP",
       kind: "mcp",

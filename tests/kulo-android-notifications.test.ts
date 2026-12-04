@@ -60,6 +60,35 @@ describe("Android notification classifier contracts", () => {
     expect(fs.existsSync(path.join(f.dir, "android-notification-decisions.json"))).toBe(false);
   });
 
+  it("prefers the dedicated background model when available and falls back cleanly on invalid output", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-notifications-bg-"));
+    cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const complete = vi.fn().mockResolvedValue({ stopReason: "stop", content: [{ type: "text", text: '{"action":"retain"}' }] });
+    const getModel = vi.fn().mockReturnValue({ maxTokens: 4000 });
+    const bg = vi.fn()
+      .mockResolvedValueOnce('{"action":"clear","advertisement":true}')
+      .mockResolvedValueOnce("not valid json");
+    const service = new KuloAndroidNotifications({
+      stateDir: dir,
+      models: { getModel, completeSimple: complete } as unknown as Models,
+      agent: () => ({ model: { provider: "provider-one", modelId: "model-one" } }),
+      hubId: () => "hub-one",
+      redact: (text: string) => text,
+      completeBackgroundJson: bg,
+    });
+    cleanup.push(() => service.close());
+
+    const first = await service.classify(request({ notificationId: "1".repeat(64) }), new AbortController().signal);
+    expect(first.decision).toEqual({ action: "clear", advertisement: true });
+    expect(bg).toHaveBeenCalledTimes(1);
+    expect(complete).not.toHaveBeenCalled();
+
+    const second = await service.classify(request({ notificationId: "2".repeat(64) }), new AbortController().signal);
+    expect(second.decision).toEqual({ action: "retain" });
+    expect(bg).toHaveBeenCalledTimes(2);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
   it("uses the current Hub model without tools, redacts source, and persists idempotent decisions", async () => {
     const f = classifier(); const value = request({ notification: { ...request().notification, text: "private-token" } });
     const first = await f.service.classify(value, new AbortController().signal);

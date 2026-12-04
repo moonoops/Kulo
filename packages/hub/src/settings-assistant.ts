@@ -40,7 +40,6 @@ import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorC
 import type { DeviceAssistantHost, DeviceJoinStaging, HubDeviceController } from "./tools-devices.js";
 import { buildSettingsUserEntry, formatSettingsPromptContext, resolveSettingsDeviceContext, validateSettingsContextInput } from "./settings-client-context.js";
 import { describeModelCalibrationDiff, parseModelCalibrationUpdates } from "./settings-assistant-calibration.js";
-import { MigrationError, type MigrationCallerContext } from "./tools-migration.js";
 import type { PreparedDeviceRoleChange } from "@kulo/env";
 
 export {
@@ -171,7 +170,6 @@ interface AssistantHost {
   modelExtensions?: ReturnType<typeof defineExtension>[];
   agentConfigurationExtensions?: ReturnType<typeof defineExtension>[];
   deviceExtensions?: ReturnType<typeof defineExtension>[];
-  migrationExtensions?: ReturnType<typeof defineExtension>[];
   securityExtensions?: ReturnType<typeof defineExtension>[];
   customizationExtensions?: ReturnType<typeof defineExtension>[];
   processText?: (content: string, requestId?: string) => Promise<{ text: string }>;
@@ -422,17 +420,6 @@ export class SettingsAssistant implements DeviceAssistantHost {
     for (const [topic, cid] of this.#topicClients) {
       if (cid === clientId) this.#topicClients.delete(topic);
     }
-  }
-
-  async assertHubLocalDisplayTurn(): Promise<MigrationCallerContext> {
-    const turn = await this.#turn();
-    const isLocalDisplay = this.#clientLocalDisplay.get(turn.clientId) === true;
-    const deviceView = this.#host.deviceController?.()?.view(turn.clientId);
-    if (!isLocalDisplay || (deviceView && deviceView.role !== "hub")) {
-      throw new MigrationError(403, "migration_local_display_required", "本机配置发现仅限 Hub 本机控制台使用，远端设备、手机与 SSH 客户端无权访问。");
-    }
-    const principalId = this.#clientPrincipals.get(turn.clientId) ?? deviceView?.currentDeviceId ?? "local";
-    return { principalId, isHubLocalDisplay: true };
   }
 
   async #resolveMainChatClient(callerConversationId?: number): Promise<SettingsAssistantContext | undefined> {
@@ -853,7 +840,6 @@ export class SettingsAssistant implements DeviceAssistantHost {
       "kulo_connections",
       "kulo_connection_describe",
       "kulo_connection_prepare",
-      "kulo_migration_scan",
       "kulo_assistant_read",
       "kulo_assistant_configure",
       "kulo_spark_mail",
@@ -901,7 +887,6 @@ export class SettingsAssistant implements DeviceAssistantHost {
       ...(context?.module === "models" ? this.#host.modelExtensions ?? [] : []),
       ...(context?.module === "workers" && context.active === true ? this.#host.agentConfigurationExtensions ?? [] : []),
       ...(includeDevices ? this.#host.deviceExtensions ?? [] : []),
-      ...(this.#host.migrationExtensions ?? []),
       ...(this.#host.settingsTierExtension ? [this.#host.settingsTierExtension] : []),
     ]));
     const tools = this.#host.tools ? this.#host.tools(context, extensions) : undefined;

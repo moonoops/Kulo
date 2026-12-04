@@ -110,6 +110,10 @@ export const SETTINGS_DEFERRED_KEYWORDS: Readonly<Record<string, string>> = {
   kulo_memory_retain: "保存记忆 写入内置长期记忆",
   kulo_memory_recall: "回忆 检索内置长期记忆",
   kulo_history_search: "搜索聊天记录 查找历史对话 以前说过的话 回忆原文",
+  kulo_history_read: "读取历史原文 查看旧消息详情",
+  kulo_inspect_asset: "查看附件 检查图片 预览产物 审查素材",
+  kulo_home_assistant: "智能家居 Home Assistant 灯光 空调 传感器",
+  kulo_lark_bridge: "飞书 Lark 飞书消息 群聊 私聊",
   kulo_host_action: "本机诊断 进程列表 监听端口 宿主机排查 路径检查",
 };
 

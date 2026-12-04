@@ -4,7 +4,6 @@ import { getLanguage, translate as t, type KuloLanguage } from "./kulo-i18n";
 import { ProviderCatalogCache } from "./features/settings/provider-catalog";
 import type {
   AcpRegistryTemplate, AmbientLocalEngine, ArchiveMainConversationResult, AssistantWorkspaceSnapshot,
-  BatchWorkflowCardView, BatchWorkflowRetryRequest,
   CapabilitiesWorkspaceSnapshot, CapabilityConfigurationInput, CapabilityRecord, ChatAttachment, ChatDisplayItem,
   ComputerUseConfigurationInput, ComputerUseSettings, ConnectionPrepareRequest, ConnectionRecordView,
   ConnectionSaveRequest, ConnectionSetupInput, ConnectionTestResult, ConnectionWorkspaceSnapshot,
@@ -15,8 +14,7 @@ import type {
   HindsightProbeResult, HomeAssistantMigrationAdvice, IdentityBackup, IdentityFile, IdentityList, IdentityRead,
   IdentityRollbackRequest, IdentitySaved, IdentityWriteRequest, ImageCapabilityDraft, ImageModelDiscovery,
   ImageRoutingSettings, KuloSettingsView, McpOAuthSessionView, MediaJob, MemoryConnectionUpdateRequest,
-  MemoryConnectionUpdateResult, MemoryServicePrepareRequest, MemoryServiceSnapshot, MigrationImportRequest,
-  MigrationImportResult, MigrationScanResult, ModelProbeRequest,
+  MemoryConnectionUpdateResult, MemoryServicePrepareRequest, MemoryServiceSnapshot, ModelProbeRequest,
   ModelProbeResult, NativeAppPermissionKind, OAuthSessionView, PersonalitySettingsRequest, PersonalitySnapshot,
   ProjectDirectoryListing, ProjectView, ProviderCatalogItem, RecentWorkSnapshot, RelationshipRollbackRequest,
   RelationshipWriteRequest, ResolveModelMetadataRequest, ResolveModelMetadataResponse, SearchAttempt,
@@ -237,10 +235,6 @@ export const kuloRest = {
     apiRequest<{ session: McpOAuthSessionView }>(`/api/connections/oauth/${encodeURIComponent(sessionId)}/cancel`, { method: "POST", body: { ...(clientId ? { clientId } : {}) } }),
   openConnectionPermissionSettings: (kind: NativeAppPermissionKind) =>
     apiRequest<{ ok: true }>("/api/connections/permission-settings", { method: "POST", body: { kind } }),
-  scanLocalMigration: (signal?: AbortSignal) =>
-    apiRequest<MigrationScanResult>("/api/migration/scan", { method: "POST", body: {}, signal }),
-  importLocalMigration: (body: MigrationImportRequest, signal?: AbortSignal) =>
-    apiRequest<MigrationImportResult>("/api/migration/import", { method: "POST", body, signal }),
   getAssistantWorkspace: (signal?: AbortSignal) =>
     apiRequest<AssistantWorkspaceView>("/api/assistant", { signal }),
   configureAssistantNotifications: (body: { enabled?: boolean; muteApp?: string; unmuteApp?: string }) =>
@@ -495,17 +489,6 @@ export const kuloRest = {
     apiRequest<{ session: OAuthSessionView }>(`/api/providers/oauth/${encodeURIComponent(sessionId)}/respond`, { method: "POST", body: { promptId, value } }),
   cancelProviderOAuth: (sessionId: string) =>
     apiRequest<{ session: OAuthSessionView }>(`/api/providers/oauth/${encodeURIComponent(sessionId)}/cancel`, { method: "POST" }),
-  listBatchWorkflows: (filter?: { topicId?: string; ticketId?: string }) => {
-    const params = new URLSearchParams();
-    if (filter?.topicId) params.set("topicId", filter.topicId);
-    if (filter?.ticketId) params.set("ticketId", filter.ticketId);
-    const qs = params.toString();
-    return apiRequest<{ batches: BatchWorkflowCardView[] }>(`/api/batch-workflows${qs ? `?${qs}` : ""}`);
-  },
-  retryBatchWorkflow: (batchId: string, body: BatchWorkflowRetryRequest = {}) =>
-    apiRequest<{ batch: BatchWorkflowCardView }>(`/api/batch-workflows/${encodeURIComponent(batchId)}/retry`, { method: "POST", body }),
-  stopBatchWorkflow: (batchId: string, reason?: string) =>
-    apiRequest<{ batch: BatchWorkflowCardView }>(`/api/batch-workflows/${encodeURIComponent(batchId)}/stop`, { method: "POST", body: reason ? { reason } : {} }),
   uploadFile: async (
     file: File,
     overrideName?: string,

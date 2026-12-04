@@ -242,6 +242,48 @@ function isVerifiedBase64Range(str: string, start: number, end: number): boolean
   return true;
 }
 
+const VERIFIED_IMAGE_CACHE_MAX_ENTRIES = 16;
+const VERIFIED_IMAGE_CACHE_MAX_TOTAL_CHARS = 12 * 1024 * 1024;
+const VERIFIED_IMAGE_CACHE_MAX_ITEM_CHARS = 6 * 1024 * 1024;
+
+class BoundedVerifiedStringCache {
+  readonly #entries = new Map<string, number>();
+  #totalChars = 0;
+
+  has(value: string): boolean {
+    const len = this.#entries.get(value);
+    if (len === undefined) return false;
+    // Refresh LRU order.
+    this.#entries.delete(value);
+    this.#entries.set(value, len);
+    return true;
+  }
+
+  add(value: string): void {
+    const len = value.length;
+    if (len > VERIFIED_IMAGE_CACHE_MAX_ITEM_CHARS) return;
+    if (this.#entries.has(value)) {
+      this.#entries.delete(value);
+      this.#entries.set(value, len);
+      return;
+    }
+    this.#entries.set(value, len);
+    this.#totalChars += len;
+    while (
+      this.#entries.size > VERIFIED_IMAGE_CACHE_MAX_ENTRIES ||
+      this.#totalChars > VERIFIED_IMAGE_CACHE_MAX_TOTAL_CHARS
+    ) {
+      const oldest = this.#entries.entries().next().value;
+      if (!oldest) break;
+      this.#entries.delete(oldest[0]);
+      this.#totalChars -= oldest[1];
+    }
+  }
+}
+
+const verifiedBase64Cache = new BoundedVerifiedStringCache();
+const verifiedDataUrlCache = new BoundedVerifiedStringCache();
+
 /**
  * Verifies that `value` is a strictly valid base64-encoded raster image (PNG, JPEG, WebP, or GIF)
  * up to 20 MiB, with valid head and tail framing. Tolerates MIME/magic mismatch among the 4 raster
@@ -250,7 +292,10 @@ function isVerifiedBase64Range(str: string, start: number, end: number): boolean
 export function isVerifiedImageBinaryPayload(value: unknown, declaredMime?: unknown): value is string {
   if (declaredMime !== undefined && !isVisionImageMime(declaredMime)) return false;
   if (typeof value !== "string") return false;
-  return isVerifiedBase64Range(value, 0, value.length);
+  if (verifiedBase64Cache.has(value)) return true;
+  if (!isVerifiedBase64Range(value, 0, value.length)) return false;
+  verifiedBase64Cache.add(value);
+  return true;
 }
 
 /**
@@ -260,13 +305,16 @@ export function isVerifiedImageDataUrl(value: unknown): value is string {
   if (typeof value !== "string" || value.length < 28 || value.length > MAX_VERIFIED_IMAGE_BASE64_CHARS + 64) {
     return false;
   }
+  if (verifiedDataUrlCache.has(value)) return true;
   const comma = value.indexOf(",", 11);
   if (comma < 0 || comma > 64) return false;
   const header = value.slice(0, comma);
   const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64$/i.exec(header);
   if (!match) return false;
   if (!VISION_IMAGE_MIMES.has(match[1]!.toLowerCase())) return false;
-  return isVerifiedBase64Range(value, comma + 1, value.length);
+  if (!isVerifiedBase64Range(value, comma + 1, value.length)) return false;
+  verifiedDataUrlCache.add(value);
+  return true;
 }
 
 /**

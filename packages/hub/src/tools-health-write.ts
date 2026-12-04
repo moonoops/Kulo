@@ -23,7 +23,7 @@ import { AppleHealthStoreError, type AppleHealthStore } from "./connectors/apple
 import { HealthTrainingStoreError, type TrainingWriteReceipt } from "./connectors/health-training-store.js";
 import { WorkoutFusionError, type ManualWorkoutFusionResult } from "./connectors/health-workout-fusion.js";
 import { XunjiConnectorError } from "./connectors/xunji-connector.js";
-import { isContextSyncEntry } from "./recent-work-sync.js";
+import { isContextSyncEntry } from "./recent-work.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 import { CoordinatorEventEntry } from "./state.js";
 import {

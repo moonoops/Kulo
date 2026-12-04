@@ -72,6 +72,7 @@ interface TopicTitleHost {
   publish: (topics: TopicSummary[]) => void;
   extensions?: () => Extension[];
   redact?: (text: string) => string;
+  completeBackgroundTitle?: (input: { systemPrompt: string; userContent: string; signal?: AbortSignal }) => Promise<string | undefined>;
 }
 
 export class KuloTopicTitles {
@@ -136,6 +137,23 @@ export class KuloTopicTitles {
     }, context);
     if (!job) { this.#pending.delete(topicId); return; }
 
+    const userContent = JSON.stringify({ user: job.userText, attachments: job.attachmentNames, assistant: job.assistantText });
+    if (job.conversationId === undefined && this.#host.completeBackgroundTitle) {
+      try {
+        const raw = await this.#host.completeBackgroundTitle({
+          systemPrompt: TITLE_INSTRUCTIONS,
+          userContent,
+          signal: context.abortSignal,
+        });
+        if (raw) {
+          await this.#finish(topicId, "done", parseTopicTitle(raw));
+          return;
+        }
+      } catch {
+        // Fall through cleanly to the durable default-model path when the local background model is unavailable or unparseable.
+      }
+    }
+
     let conversation = job.conversationId === undefined ? undefined : await harness.conversation(job.conversationId as ConversationId, context);
     if (!conversation) {
       const selection = agent();
@@ -155,7 +173,7 @@ export class KuloTopicTitles {
 
     // Recovery reuses the admitted submission instead of appending another title request.
     const submission = await conversation.submit({ type: "input", whenBusy: "reject", requestId: `kulo:topic-title:${topicId}`,
-      content: JSON.stringify({ user: job.userText, attachments: job.attachmentNames, assistant: job.assistantText }) }, context);
+      content: userContent }, context);
     const settled = await submission.wait(context);
     const page = await conversation.entries({}, 8, undefined, context);
     const entry = page.items.find(AssistantEntry.is);

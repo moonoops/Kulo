@@ -1,19 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Models } from "@earendil-works/pi-ai";
 import { CompactionEntry, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import type { BuiltinMemoryStateView, HindsightMemoryConfig, MainArchiveFlushStatus, MemoryBank } from "@kulo/protocol";
 import { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-paths.js";
 import { abortConversationSafely } from "./conversation-abort.js";
 import { BUILTIN_MEMORY_REDACTION_PENDING_FILE, scrubBuiltinMemorySecrets } from "./credential-redaction.js";
-import type { HubContextGuard } from "./context-guard.js";
-import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
-import { IdleSoftCompactionService, type IdleCompactionPolicy } from "./idle-compaction.js";
+import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { createMemoryFlushExtension } from "./memory-flush.js";
 import type { createMemoryLifecycleExtension } from "./memory-lifecycle.js";
-import { invalidateRecentWorkSyncCaches } from "./recent-work-sync.js";
 import { KuloStateDoc } from "./state.js";
 import { createBuiltinMemoryTools } from "./tools-builtin-memory.js";
 import {
@@ -26,9 +22,6 @@ import {
 export interface HubMemoryRuntimeDeps {
   stateDir: string;
   getHarness: () => Harness;
-  getModels: () => Models;
-  getSettingsStore: () => LiveSettingsStore;
-  getContextGuard: () => Pick<HubContextGuard, "compactConversationAtomic">;
   getRuntimeGates: () => Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive">;
   getMemoryLifecycle: () => Pick<
     ReturnType<typeof createMemoryLifecycleExtension>,
@@ -49,7 +42,6 @@ export interface HubMemoryRuntimeDeps {
     signal?: AbortSignal;
     allowCloudFallback?: boolean;
   }) => Promise<string>;
-  idlePolicy?: Partial<IdleCompactionPolicy>;
 }
 
 export class HubMemoryRuntime {
@@ -57,7 +49,6 @@ export class HubMemoryRuntime {
   readonly builtinMemory: BuiltinMemoryService;
   readonly builtinMemoryRecallExt: ReturnType<BuiltinMemoryService["createRecallExtension"]>;
   readonly memoryFlushExt: ReturnType<typeof createMemoryFlushExtension>;
-  #idleCompaction: IdleSoftCompactionService | null = null;
   #startupScrub: Promise<void> | null = null;
   #closing = false;
 
@@ -104,28 +95,7 @@ export class HubMemoryRuntime {
       onRecordsCommitted: async (records, ctx) => {
         await deps.getMemoryLifecycle().retainGlobalWorkingMemoryRecords(records, ctx);
       },
-      onActiveRootMemoryUpdated: async (activeRootConversationId, ctx) => {
-        await invalidateRecentWorkSyncCaches(deps.getHarness(), [activeRootConversationId], ctx);
-      },
     });
-  }
-
-  get idleCompaction(): IdleSoftCompactionService {
-    if (!this.#idleCompaction) {
-      this.#idleCompaction = new IdleSoftCompactionService({
-        harness: this.#deps.getHarness(),
-        models: this.#deps.getModels(),
-        settingsStore: this.#deps.getSettingsStore(),
-        contextGuard: this.#deps.getContextGuard(),
-        redact: this.#deps.redact,
-        isClosed: () => this.#deps.getRuntimeGates().isClosed(),
-        isRecovering: () => this.#deps.getRuntimeGates().isRecovering(),
-        isHandoverBarrierActive: () => this.#deps.getRuntimeGates().isHandoverBarrierActive(),
-        isPersonalityCapped: this.#deps.isPersonalityCapped,
-        policy: this.#deps.idlePolicy,
-      });
-    }
-    return this.#idleCompaction;
   }
 
   createBuiltinMemoryTools(defaultBank: MemoryBank) {
@@ -142,8 +112,9 @@ export class HubMemoryRuntime {
 
   async start(options?: { hasCustomStorage?: boolean; isKnownSecret?: (text: string) => boolean }): Promise<void> {
     this.#closing = false;
-    this.idleCompaction.start();
-    void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
+    if (!this.#deps.getEffectiveMemoryConfig().enabled) {
+      void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
+    }
     const failoverPausePath = path.join(this.#deps.stateDir, BUILTIN_MEMORY_FAILOVER_PAUSE_FILE);
     if (fs.existsSync(failoverPausePath)) {
       this.builtinMemory.setFailoverPaused(true);
@@ -194,7 +165,6 @@ export class HubMemoryRuntime {
 
   async close(): Promise<void> {
     this.#closing = true;
-    this.#idleCompaction?.stop();
     await this.#startupScrub?.catch(() => {});
     await this.builtinMemory.close().catch(() => {});
   }
@@ -204,6 +174,8 @@ export class HubMemoryRuntime {
     firstKept: number,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
+    // Skip working-memory LLM extraction when Hindsight is the active memory backend.
+    if (this.#deps.getEffectiveMemoryConfig().enabled) return;
     try {
       const conv = await this.#deps.getHarness().conversation(conversationId, context);
       const latest = conv ? await conv.entries({}, 8, undefined, context) : undefined;
@@ -216,6 +188,8 @@ export class HubMemoryRuntime {
   }
 
   async onTicketSettled(ticketId: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    // Skip working-memory ledger churn when Hindsight is the active memory backend.
+    if (this.#deps.getEffectiveMemoryConfig().enabled) return;
     try {
       const harness = this.#deps.getHarness();
       const state = await harness.snapshot(KuloStateDoc, context);
@@ -245,7 +219,6 @@ export class HubMemoryRuntime {
   ): Promise<{ removedRecords: number }> {
     const harness = this.#deps.getHarness();
     const res = await revokeWorkingMemoryTerm(harness, this.#deps.redact, term, context);
-    await invalidateRecentWorkSyncCaches(harness, res.flaggedConversationIds, context);
     await this.#deps.getMemoryLifecycle().revokePrivateRetainsForTerm(term, reason, context).catch(() => {});
     return { removedRecords: res.removedRecords };
   }
@@ -263,15 +236,12 @@ export class HubMemoryRuntime {
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
     const harness = this.#deps.getHarness();
-    const purged = await purgeDeletedScopeWorkingMemory(
+    await purgeDeletedScopeWorkingMemory(
       harness,
       this.#deps.redact,
       { topicId, conversationIds: [conversationId] },
       context,
     );
-    if (purged.flaggedConversationIds.length > 0) {
-      await invalidateRecentWorkSyncCaches(harness, purged.flaggedConversationIds, context);
-    }
     await this.builtinMemory.schedulePurgeScope({ kind: "topic", targetId: topicId, conversationIds: [conversationId] }, context).catch(() => {});
   }
 
@@ -285,15 +255,12 @@ export class HubMemoryRuntime {
       const conv = await harness.conversation(convId as ConversationId, context).catch(() => undefined);
       if (conv) await abortConversationSafely(harness, conv, context);
     }
-    const purged = await purgeDeletedScopeWorkingMemory(
+    await purgeDeletedScopeWorkingMemory(
       harness,
       this.#deps.redact,
       { projectId, conversationIds },
       context,
     );
-    if (purged.flaggedConversationIds.length > 0) {
-      await invalidateRecentWorkSyncCaches(harness, purged.flaggedConversationIds, context);
-    }
     await this.builtinMemory.schedulePurgeScope({ kind: "project", targetId: projectId, conversationIds }, context).catch(() => {});
   }
 
@@ -310,6 +277,7 @@ export class HubMemoryRuntime {
     tailEntryId: number,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<MainArchiveFlushStatus> {
+    if (this.#deps.getEffectiveMemoryConfig().enabled) return "skipped";
     return this.memoryFlushExt.scheduleForArchive(conversationId, tailEntryId, context);
   }
 

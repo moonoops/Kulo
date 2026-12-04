@@ -339,7 +339,8 @@ describe("Step 3: tool_search bilingual recall, deterministic event injection & 
     await sub1.wait(BACKGROUND_CONTEXT);
     expect(seenInitialTools[0]).toContain("tool_search");
     expect(seenInitialTools[0]).not.toContain("kulo_settings_appearance");
-    expect(seenInitialTools[0]).not.toContain("kulo_inspect_asset");
+    expect(seenInitialTools[0]).not.toContain("kulo_publish_asset");
+    expect(seenInitialTools[0]).toContain("kulo_inspect_asset");
 
     const agentDocAfterSearch = await hub.harness.snapshot(AgentDoc, hub.rootConversation.id, BACKGROUND_CONTEXT);
     const loadedAfterSearch =

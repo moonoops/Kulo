@@ -239,7 +239,7 @@ describe("Stage 1: context thresholds, watch-window estimation, manual compact A
     await hub.harness.waitForTask(acceptedBody.taskId as never, BACKGROUND_CONTEXT);
   });
 
-  it("defers kulo_history_search on chat turn 1, loads via tool_search, skips mounting kulo_history_read on zero hits, and mounts it on hit", async () => {
+  it("keeps kulo_history_search and kulo_history_read resident on chat without tool_search detours", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-s1-hist-"));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const requests: TranscriptContext[] = [];
@@ -252,20 +252,6 @@ describe("Stage 1: context thresholds, watch-window estimation, manual compact A
         requests.push(structuredClone(ctx));
         return fauxAssistantMessage([fauxText("记住了：暗语 ALPHA-9941。")]);
       },
-      // Turn 2: search deferred tool first, then zero-hit search -> must NOT mount kulo_history_read
-      (ctx) => {
-        requests.push(structuredClone(ctx));
-        return fauxAssistantMessage([fauxToolCall("tool_search", { query: "搜索聊天记录 history search", limit: 3 })], { stopReason: "toolUse" });
-      },
-      (ctx) => {
-        requests.push(structuredClone(ctx));
-        return fauxAssistantMessage([fauxToolCall("kulo_history_search", { query: "NONEXISTENT_XYZ_777" })], { stopReason: "toolUse" });
-      },
-      (ctx) => {
-        requests.push(structuredClone(ctx));
-        return fauxAssistantMessage([fauxText("没搜到相关记录。")]);
-      },
-      // Turn 3: matching search -> MUST mount kulo_history_read and answer without tool_search
       (ctx) => {
         requests.push(structuredClone(ctx));
         return fauxAssistantMessage([fauxToolCall("kulo_history_search", { query: "ALPHA-9941" })], { stopReason: "toolUse" });
@@ -302,21 +288,15 @@ describe("Stage 1: context thresholds, watch-window estimation, manual compact A
       expect(done.status).toBe("done");
     };
 
+    const rootAgent = await hub.rootConversation.agent(BACKGROUND_CONTEXT);
+    expect(rootAgent.tools.map((t) => t.name)).toEqual(expect.arrayContaining(["kulo_history_search", "kulo_history_read"]));
+
     await send("请记住暗语 ALPHA-9941");
-    await send("查一下有没有记录过那串不存在的暗号");
-
-    // After zero-hit search, kulo_history_read must NOT be added to AgentDoc.modelTools.
-    const agentAfterZeroHit = await hub.harness.snapshot(AgentDoc, hub.rootConversation.id, BACKGROUND_CONTEXT);
-    expect(agentAfterZeroHit?.modelTools?.add ?? []).not.toContain("kulo_history_read");
-
     await send("回忆一下暗语 ALPHA-9941");
-    const agentAfterHit = await hub.harness.snapshot(AgentDoc, hub.rootConversation.id, BACKGROUND_CONTEXT);
-    expect(agentAfterHit?.modelTools?.add ?? []).toContain("kulo_history_read");
 
-    // Settings Assistant must still keep kulo_history_search deferred.
     const settingsSnap = await hub.settingsAssistant.getSnapshot();
     expect(settingsSnap).toBeDefined();
-    expect(requests.length).toBe(6);
+    expect(requests.length).toBe(3);
   });
 
   it("silently redacts unredacted in-memory secrets during compaction without surfacing a user warning", async () => {

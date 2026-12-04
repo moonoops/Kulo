@@ -141,8 +141,13 @@ describe("Prompt architecture, section ordering, budgets, and audience pruning",
       "kulo_skills",
       "kulo_envs",
       "kulo_projects",
-      "kulo_recent_work",
     ]);
+    // Every user message carries local sentAt & weekday in [KULO_MESSAGE_SOURCE]
+    const firstUser = first.messages.find((m) => m.role === "user");
+    const firstUserText = typeof firstUser?.content === "string"
+      ? firstUser.content
+      : (firstUser?.content ?? []).map((b) => (b.type === "text" ? b.text : "")).join("\n");
+    expect(firstUserText).toMatch(/\[KULO_MESSAGE_SOURCE\]\n\{.*"sentAt":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}","weekday":"(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)"/);
 
     const sec = extractSections(first);
     expect(sec.kulo_memory).toContain("Long-Term Memory (Built-in)");
@@ -164,7 +169,7 @@ describe("Prompt architecture, section ordering, budgets, and audience pruning",
     expect(sec.kulo_skills).toContain("genui-cards");
 
     const tools = offeredToolNames(first);
-    expect(tools).toHaveLength(15);
+    expect(tools).toHaveLength(21);
     expect(tools).toEqual(
       expect.arrayContaining([
         "kulo_dispatch",
@@ -182,10 +187,15 @@ describe("Prompt architecture, section ordering, budgets, and audience pruning",
         "kulo_skill_read",
         "kulo_memory_recall",
         "kulo_memory_retain",
+        "kulo_inspect_asset",
+        "kulo_history_search",
+        "kulo_history_read",
+        "kulo_apple_health",
+        "kulo_home_assistant",
+        "kulo_lark_bridge",
       ]),
     );
-    expect(tools).not.toContain("kulo_history_read");
-    expect(tools).not.toContain("kulo_history_search");
+    expect(tools).not.toContain("kulo_health_write");
     expect(tools).not.toContain("kulo_ui_diagram");
     const rootAgent = await hub.rootConversation.agent(BACKGROUND_CONTEXT);
     const callableNames = rootAgent.callable.map((t) => t.name);
@@ -194,14 +204,14 @@ describe("Prompt architecture, section ordering, budgets, and audience pruning",
     expect(callableNames).not.toContain("kulo_synthesize_speech");
     expect(callableNames.some((t) => t.startsWith("hindsight_"))).toBe(false);
 
-    // Budget gates (includes default-on built-in memory section + kulo_memory_recall/retain)
+    // Budget gates (lean unified system prompt + stable daily resident tools)
     const sysChars = systemTextLength(first);
     const schemaChars = JSON.stringify(offeredToolObjects(first)).length;
     expect(sysChars).toBeGreaterThan(2_000);
-    expect(sysChars).toBeLessThan(16_200);
+    expect(sysChars).toBeLessThan(11_000);
     expect(schemaChars).toBeGreaterThan(3_000);
-    expect(schemaChars).toBeLessThan(15_500);
-    expect(sysChars + schemaChars).toBeLessThan(31_500);
+    expect(schemaChars).toBeLessThan(21_000);
+    expect(sysChars + schemaChars).toBeLessThan(30_500);
 
     // Turning off built-in memory restores the exact minimal 13-tool baseline with no kulo_memory section
     await hub.memoryRuntime.builtinMemory.setEnabled(false, 1, BACKGROUND_CONTEXT);
@@ -209,7 +219,7 @@ describe("Prompt architecture, section ordering, budgets, and audience pruning",
     await subOff.wait(BACKGROUND_CONTEXT);
     const afterOff = requests.at(-1)!;
     expect(extractSections(afterOff).kulo_memory).toBeFalsy();
-    expect(offeredToolNames(afterOff)).toHaveLength(13);
+    expect(offeredToolNames(afterOff)).toHaveLength(19);
     expect(offeredToolNames(afterOff)).not.toContain("kulo_memory_recall");
     expect(offeredToolNames(afterOff)).not.toContain("kulo_memory_retain");
   });
