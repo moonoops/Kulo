@@ -148,10 +148,30 @@ function auditFormLayout(source: string, fileName: string): string[] {
 
 function hasDialog(source: string, fileName: string): boolean {
   const { file, heroName } = parse(source, fileName);
+  const primitiveImports = new Map<string, string>();
+  const primitiveNamespaces = new Set<string>();
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)
+      || !/(?:^|\/)ui-primitives(?:\.(?:ts|tsx|js|jsx))?$/.test(statement.moduleSpecifier.text)
+      || statement.importClause?.isTypeOnly) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) primitiveNamespaces.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const binding of bindings.elements) {
+        if (!binding.isTypeOnly) primitiveImports.set(binding.name.text, binding.propertyName?.text ?? binding.name.text);
+      }
+    }
+  }
   let result = false;
   function visit(node: ts.Node) {
-    if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node))
-      && /^(?:Modal|Drawer|AlertDialog)\.Dialog$/.test(heroName(node) ?? "")) result = true;
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      if (/^(?:Modal|Drawer|AlertDialog)\.Dialog$/.test(heroName(node) ?? "")) result = true;
+      const [head, ...members] = node.tagName.getText(file).split(".");
+      if (head && (primitiveNamespaces.has(head) && members.join(".") === "AppModal"
+        || members.length === 0 && primitiveImports.get(head) === "AppModal")) {
+        result = true;
+      }
+    }
     ts.forEachChild(node, visit);
   }
   visit(file);
@@ -268,9 +288,16 @@ describe("global form layout guard", () => {
     expect(auditFormLayout(source, "aliases.tsx")).toHaveLength(2);
   });
 
-  it("discovers newly introduced dialog files through aliases", () => {
+  it("discovers newly introduced dialog files through aliases and AppModal", () => {
     expect(hasDialog('import { Modal as Editor } from "@heroui/react"; const view = <Editor.Dialog/>;', "new.tsx")).toBe(true);
     expect(hasDialog('import * as Hero from "@heroui/react"; const view = <Hero.Drawer.Dialog/>;', "new.tsx")).toBe(true);
     expect(hasDialog('import { Modal } from "./domain"; const view = <Modal.Dialog/>;', "domain.tsx")).toBe(false);
+    expect(hasDialog('import { AppModal } from "../../components/ui-primitives"; const view = <AppModal open onClose={() => {}} title="X"><div/></AppModal>;', "modal.tsx")).toBe(true);
+    expect(hasDialog('import { AppModal as Sheet } from "./ui-primitives"; const view = <Sheet open onClose={() => {}} title="X"/>;', "alias.tsx")).toBe(true);
+    expect(hasDialog('import * as Ui from "../components/ui-primitives"; const view = <Ui.AppModal open onClose={() => {}} title="X"/>;', "ns.tsx")).toBe(true);
+    expect(hasDialog('import { AppModal } from "./domain"; const view = <AppModal/>;', "other.tsx")).toBe(false);
+    expect(hasDialog('import type { AppModal } from "../../components/ui-primitives"; const view = <AppModal/>;', "type-only.tsx")).toBe(false);
+    expect(hasDialog('import { AppModal } from "../../components/ui-primitives"; const view = <div/>;', "unused.tsx")).toBe(false);
+    expect(hasDialog('import { SelectField } from "../../components/ui-primitives"; const view = <SelectField/>;', "non-modal.tsx")).toBe(false);
   });
 });

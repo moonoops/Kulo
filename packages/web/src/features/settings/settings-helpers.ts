@@ -1,27 +1,10 @@
 import type {
-  CustomModelConfig,
-  BuiltinThinkingEffort,
-  CustomProviderApi,
-  DisplayThinkingEffort,
-  KuloSettingsView,
-  ModelModality,
-  ModelProtocolAdapter,
-  ModelPurpose,
-  ProviderCatalogItem,
-  ProviderModelItem,
-  RoleThinkingEffort,
-  SettingsBlockName,
-  ThinkingEffort,
-  ThinkingLevelMapConfig,
-  ThinkingLevelOption,
+  BuiltinThinkingEffort, CustomModelConfig, CustomProviderApi, KuloSettingsView,
+  ModelModality, ModelProtocolAdapter, ModelPurpose, ProviderCatalogItem,
+  ProviderModelItem, RoleThinkingEffort, ThinkingEffort, ThinkingLevelOption,
 } from "@kulo/protocol";
+import { defaultProtocolAdapterForModel, defaultVoicesForAdapter, inferModelPurpose, isConversationModel } from "@kulo/protocol";
 import type { KuloIconName } from "../../kulo-icons";
-import {
-  defaultProtocolAdapterForModel,
-  defaultVoicesForAdapter,
-  inferModelPurpose,
-  isConversationModel,
-} from "@kulo/protocol";
 import { getLanguage, translate, type KuloLanguage } from "../../kulo-i18n";
 
 /** A delayed HTTP acknowledgement must not replace a newer settings broadcast. */
@@ -46,29 +29,18 @@ export type SettingsModuleId = (typeof SETTINGS_MODULES)[number]["id"];
 
 const SETTINGS_MODULE_TITLES: Record<SettingsModuleId, string> = {
   appearance: "General", models: "Models", workers: "Agents", capabilities: "Tools & skills",
-  identity: "Memory", connections: "Credentials", permissions: "System permissions", machines: "Devices", schedules: "Scheduled tasks", archives: "Archived conversations",
+  identity: "Memory", connections: "Credentials", permissions: "System permissions",
+  machines: "Devices", schedules: "Scheduled tasks", archives: "Archived conversations",
 };
 
 export function settingsModuleTitle(id: SettingsModuleId, language: KuloLanguage = getLanguage()): string {
-  return language === "en" ? SETTINGS_MODULE_TITLES[id] : SETTINGS_MODULES.find((module) => module.id === id)!.title;
+  return language === "en" ? SETTINGS_MODULE_TITLES[id] : SETTINGS_MODULES.find((m) => m.id === id)!.title;
 }
 
-export const BLOCK_NAMES: Record<SettingsBlockName, string> = {
-  presentation: "显示名称",
-  executor: "运行设置",
-  roles: "智能体配置",
-  model: "模型配置",
-  identity: "身份目录",
-  memory: "长期记忆",
-};
-
 export const EFFORT_OPTIONS: Array<{ value: ThinkingEffort; label: string }> = [
-  { value: "off", label: "关闭" },
-  { value: "minimal", label: "极低" },
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-  { value: "xhigh", label: "超高" },
+  { value: "off", label: "关闭" }, { value: "minimal", label: "极低" },
+  { value: "low", label: "低" }, { value: "medium", label: "中" },
+  { value: "high", label: "高" }, { value: "xhigh", label: "超高" },
   { value: "max", label: "极限" },
 ];
 
@@ -77,23 +49,25 @@ export const ROLE_EFFORT_OPTIONS: Array<{ value: RoleThinkingEffort; label: stri
   ...EFFORT_OPTIONS,
 ];
 
-const BUILTIN_LABEL_ENGLISH: Record<string, string> = {
-  "关闭": "Off", "极低": "Minimal", "低": "Low", "中": "Medium", "高": "High", "超高": "Extra high", "极限": "Maximum", "自动": "Auto",
-  "文本": "Text", "图片": "Image", "音频": "Audio", "视频": "Video", "显示名称": "Display name", "运行设置": "Runtime",
-  "智能体配置": "Agent configuration", "模型配置": "Model configuration", "身份目录": "Identity directory", "长期记忆": "Long-term memory",
+const BUILTIN_LABEL_EN: Record<string, string> = {
+  "关闭": "Off", "极低": "Minimal", "低": "Low", "中": "Medium", "高": "High",
+  "超高": "Extra high", "极限": "Maximum", "自动": "Auto",
+  "文本": "Text", "图片": "Image", "音频": "Audio", "视频": "Video",
 };
 
 /** Only use for labels from the built-in option lists, never user-authored labels. */
 export function settingsBuiltinLabel(label: string): string {
-  return translate(label, BUILTIN_LABEL_ENGLISH[label] ?? label);
+  return translate(label, BUILTIN_LABEL_EN[label] ?? label);
 }
 
+const DEFAULT_THINKING_IDS = ["off", "low", "medium", "high", "xhigh"] as const;
+const LEGACY_THINKING_IDS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const WIRE_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const GOOGLE_WIRE_EFFORTS = new Set<string>(["minimal", "low", "medium", "high", "xhigh"]);
+const isGoogleApi = (api: CustomProviderApi) => api === "google-generative-ai" || api === "google-vertex";
+
 export function defaultModelThinkingLevels(_api: CustomProviderApi): ThinkingLevelOption[] {
-  return ["off", "low", "medium", "high", "xhigh"].map((id) => ({
-    id,
-    label: id,
-    value: id,
-  }));
+  return DEFAULT_THINKING_IDS.map((id) => ({ id, label: id, value: id }));
 }
 
 export function getModelThinkingLevels(
@@ -101,30 +75,30 @@ export function getModelThinkingLevels(
   api: CustomProviderApi,
 ): ThinkingLevelOption[] {
   if (model.thinkingLevels) return model.thinkingLevels;
-  const legacy = (["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const).flatMap((value) => {
-    const wire = model.thinkingLevelMap?.[value];
-    return typeof wire === "string" && wire.trim()
-      ? [{ id: value, label: value, value: wire }]
-      : [];
+  const legacy = LEGACY_THINKING_IDS.flatMap((id) => {
+    const wire = model.thinkingLevelMap?.[id];
+    return typeof wire === "string" && wire.trim() ? [{ id, label: id, value: wire }] : [];
   });
   if (legacy.length > 0) {
-    if (model.thinkingLevelMap?.off !== null && !legacy.some((level) => level.id === "off")) legacy.unshift({ id: "off", label: "off", value: "off" });
+    if (model.thinkingLevelMap?.off !== null && !legacy.some((lvl) => lvl.id === "off")) {
+      legacy.unshift({ id: "off", label: "off", value: "off" });
+    }
     return legacy;
   }
-  return defaultModelThinkingLevels(api).filter((level) => model.thinkingLevelMap?.[level.id as BuiltinThinkingEffort] !== null);
+  return defaultModelThinkingLevels(api).filter((lvl) => model.thinkingLevelMap?.[lvl.id as BuiltinThinkingEffort] !== null);
 }
 
 export function modelEffortOptions(model: ProviderModelItem | undefined): Array<{ value: ThinkingEffort; label: string }> {
   if (model?.reasoning === false || model?.thinkingEnabled === false) return [{ value: "off", label: translate("关闭", "Off") }];
-  if (model?.thinkingLevels?.length) return model.thinkingLevels.map((level) => ({ value: level.id, label: level.label }));
-  return EFFORT_OPTIONS.filter((option) => !model || model.supportedThinkingLevels.includes(option.value))
-    .map((option) => ({ ...option, label: settingsBuiltinLabel(option.label) }));
+  if (model?.thinkingLevels?.length) return model.thinkingLevels.map((lvl) => ({ value: lvl.id, label: lvl.label }));
+  return EFFORT_OPTIONS.filter((opt) => !model || model.supportedThinkingLevels.includes(opt.value))
+    .map((opt) => ({ ...opt, label: settingsBuiltinLabel(opt.label) }));
 }
 
 export function clampModelEffort(effort: ThinkingEffort, model: ProviderModelItem): ThinkingEffort {
   const options = modelEffortOptions(model);
-  if (options.some((option) => option.value === effort)) return effort;
-  return options.find((option) => option.value === "medium")?.value ?? options[0]?.value ?? "off";
+  if (options.some((opt) => opt.value === effort)) return effort;
+  return options.find((opt) => opt.value === "medium")?.value ?? options[0]?.value ?? "off";
 }
 
 export function selectedDefaultProvider(model: KuloSettingsView["blocks"]["model"]["value"]): string {
@@ -152,131 +126,39 @@ export interface MainstreamPresetMeta {
   builtinId: string;
 }
 
-export const MAINSTREAM_PRESETS: readonly MainstreamPresetMeta[] = [
-  {
-    id: "openai",
-    name: "OpenAI / Codex",
-    api: "openai-responses",
-    baseUrl: "https://api.openai.com/v1",
-    builtinId: "openai",
-  },
-  {
-    id: "google",
-    name: "Gemini · AI Studio",
-    api: "google-generative-ai",
-    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    builtinId: "google",
-  },
-  {
-    id: "google-vertex",
-    name: "Google Vertex AI",
-    api: "google-vertex",
-    baseUrl: "https://aiplatform.googleapis.com",
-    builtinId: "google-vertex",
-  },
-  {
-    id: "anthropic",
-    name: "Claude",
-    api: "anthropic-messages",
-    baseUrl: "https://api.anthropic.com",
-    builtinId: "anthropic",
-  },
-  {
-    id: "deepseek",
-    name: "DeepSeek",
-    api: "openai-completions",
-    baseUrl: "https://api.deepseek.com",
-    builtinId: "deepseek",
-  },
-  {
-    id: "openrouter",
-    name: "OpenRouter",
-    api: "openai-completions",
-    baseUrl: "https://openrouter.ai/api/v1",
-    builtinId: "openrouter",
-  },
-  {
-    id: "xai",
-    name: "xAI Grok",
-    api: "openai-responses",
-    baseUrl: "https://api.x.ai/v1",
-    builtinId: "xai",
-  },
-  {
-    id: "moonshotai-cn",
-    name: "Kimi",
-    api: "openai-completions",
-    baseUrl: "https://api.moonshot.cn/v1",
-    builtinId: "moonshotai-cn",
-  },
-  {
-    id: "minimax-cn",
-    name: "MiniMax · 国内",
-    api: "anthropic-messages",
-    baseUrl: "https://api.minimaxi.com/anthropic",
-    builtinId: "minimax-cn",
-  },
-  {
-    id: "minimax",
-    name: "MiniMax · 国际",
-    api: "anthropic-messages",
-    baseUrl: "https://api.minimax.io/anthropic",
-    builtinId: "minimax",
-  },
-  {
-    id: "zai-coding-cn",
-    name: "智谱 GLM",
-    api: "openai-completions",
-    baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
-    builtinId: "zai-coding-cn",
-  },
-  {
-    id: "qwen-token-plan-cn",
-    name: "通义千问",
-    api: "openai-completions",
-    baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-    builtinId: "qwen-token-plan-cn",
-  },
-  {
-    id: "groq",
-    name: "Groq",
-    api: "openai-completions",
-    baseUrl: "https://api.groq.com/openai/v1",
-    builtinId: "groq",
-  },
-  {
-    id: "mistral",
-    name: "Mistral",
-    api: "mistral-conversations",
-    baseUrl: "https://api.mistral.ai",
-    builtinId: "mistral",
-  },
-  {
-    id: "fish-audio",
-    name: "Fish Audio",
-    api: "openai-completions",
-    baseUrl: "https://api.fish.audio/v1",
-    builtinId: "fish-audio",
-  },
+const PRESET_ROWS: ReadonlyArray<readonly [string, string, CustomProviderApi, string]> = [
+  ["openai", "OpenAI / Codex", "openai-responses", "https://api.openai.com/v1"],
+  ["google", "Gemini · AI Studio", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta"],
+  ["google-vertex", "Google Vertex AI", "google-vertex", "https://aiplatform.googleapis.com"],
+  ["anthropic", "Claude", "anthropic-messages", "https://api.anthropic.com"],
+  ["deepseek", "DeepSeek", "openai-completions", "https://api.deepseek.com"],
+  ["openrouter", "OpenRouter", "openai-completions", "https://openrouter.ai/api/v1"],
+  ["xai", "xAI Grok", "openai-responses", "https://api.x.ai/v1"],
+  ["moonshotai-cn", "Kimi", "openai-completions", "https://api.moonshot.cn/v1"],
+  ["minimax-cn", "MiniMax · 国内", "anthropic-messages", "https://api.minimaxi.com/anthropic"],
+  ["minimax", "MiniMax · 国际", "anthropic-messages", "https://api.minimax.io/anthropic"],
+  ["zai-coding-cn", "智谱 GLM", "openai-completions", "https://open.bigmodel.cn/api/coding/paas/v4"],
+  ["qwen-token-plan-cn", "通义千问", "openai-completions", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"],
+  ["groq", "Groq", "openai-completions", "https://api.groq.com/openai/v1"],
+  ["mistral", "Mistral", "mistral-conversations", "https://api.mistral.ai"],
+  ["fish-audio", "Fish Audio", "openai-completions", "https://api.fish.audio/v1"],
 ];
 
+export const MAINSTREAM_PRESETS: readonly MainstreamPresetMeta[] = PRESET_ROWS.map(
+  ([id, name, api, baseUrl]) => ({ id, name, api, baseUrl, builtinId: id }),
+);
+
 export const SUBSCRIPTION_PROVIDERS = [
-  { id: "openai-codex", label: "OpenAI Codex" },
-  { id: "openai", label: "OpenAI" },
-  { id: "anthropic", label: "Claude Code" },
-  { id: "openrouter", label: "OpenRouter" },
-  { id: "github-copilot", label: "GitHub Copilot" },
-  { id: "kimi-coding", label: "Kimi Code" },
-  { id: "xai", label: "SuperGrok" },
-  { id: "meta", label: "Meta Muse" },
+  { id: "openai-codex", label: "OpenAI Codex" }, { id: "openai", label: "OpenAI" },
+  { id: "anthropic", label: "Claude Code" }, { id: "openrouter", label: "OpenRouter" },
+  { id: "github-copilot", label: "GitHub Copilot" }, { id: "kimi-coding", label: "Kimi Code" },
+  { id: "xai", label: "SuperGrok" }, { id: "meta", label: "Meta Muse" },
   { id: "radius", label: "Radius" },
 ] as const;
 
 export const MODALITIES: Array<{ value: ModelModality; label: string }> = [
-  { value: "text", label: "文本" },
-  { value: "image", label: "图片" },
-  { value: "audio", label: "音频" },
-  { value: "video", label: "视频" },
+  { value: "text", label: "文本" }, { value: "image", label: "图片" },
+  { value: "audio", label: "音频" }, { value: "video", label: "视频" },
   { value: "pdf", label: "PDF" },
 ];
 
@@ -290,145 +172,35 @@ export function getModelModalities(
   return catalog?.vision ? ["text", "image"] : ["text"];
 }
 
-export const DISPLAY_EFFORTS: readonly DisplayThinkingEffort[] = [
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
-
-export const ALL_WIRE_EFFORTS = [
-  { value: "minimal", label: "minimal" },
-  { value: "low", label: "low" },
-  { value: "medium", label: "medium" },
-  { value: "high", label: "high" },
-  { value: "xhigh", label: "xhigh" },
-  { value: "max", label: "max" },
-] as const;
-
-export interface ThinkingMapRow {
-  display: DisplayThinkingEffort;
-  wire: string;
-}
+const SHORT_API_LABELS: Record<string, string> = {
+  "openai-completions": "OpenAI Chat", "openai-responses": "OpenAI Responses",
+  "anthropic-messages": "Claude", "google-generative-ai": "Gemini",
+  "google-vertex": "Vertex AI", "mistral-conversations": "Mistral",
+  "azure-openai-responses": "Azure OpenAI", "openai-codex-responses": "Codex Responses",
+  "bedrock-converse-stream": "Bedrock", "pi-messages": "Pi",
+};
 
 export function shortApiLabel(api: CustomProviderApi | string, preset?: string): string {
-  if (preset === "fish-audio") return "Fish Audio TTS";
-  switch (api) {
-    case "openai-completions":
-      return "OpenAI Chat";
-    case "openai-responses":
-      return "OpenAI Responses";
-    case "anthropic-messages":
-      return "Claude";
-    case "google-generative-ai":
-      return "Gemini";
-    case "google-vertex":
-      return "Vertex AI";
-    case "mistral-conversations":
-      return "Mistral";
-    case "azure-openai-responses":
-      return "Azure OpenAI";
-    case "openai-codex-responses":
-      return "Codex Responses";
-    case "bedrock-converse-stream":
-      return "Bedrock";
-    case "pi-messages":
-      return "Pi";
-    default:
-      return api;
-  }
+  return preset === "fish-audio" ? "Fish Audio TTS" : (SHORT_API_LABELS[api] ?? api);
 }
 
 export function allowedWireEfforts(api: CustomProviderApi) {
-  return api === "google-generative-ai" || api === "google-vertex"
-    ? ALL_WIRE_EFFORTS.filter((o) =>
-        ["minimal", "low", "medium", "high", "xhigh"].includes(o.value),
-      )
-    : ALL_WIRE_EFFORTS;
+  const list = isGoogleApi(api) ? WIRE_EFFORTS.filter((v) => GOOGLE_WIRE_EFFORTS.has(v)) : WIRE_EFFORTS;
+  return list.map((value) => ({ value, label: value }));
 }
 
 export function normalizeWireForApi(wire: string, api: CustomProviderApi): string {
   const lower = wire.trim().toLowerCase();
-  if (
-    (api === "google-generative-ai" || api === "google-vertex") &&
-    !["minimal", "low", "medium", "high", "xhigh"].includes(lower)
-  ) {
-    return "high";
-  }
+  if (isGoogleApi(api) && !GOOGLE_WIRE_EFFORTS.has(lower)) return "high";
   return lower || "medium";
 }
 
-export function thinkingMapToRows(
-  map: ThinkingLevelMapConfig | undefined,
-  api: CustomProviderApi,
-  supported?: ThinkingEffort[],
-): ThinkingMapRow[] {
-  const rows: ThinkingMapRow[] = [];
-  if (map) {
-    for (const d of DISPLAY_EFFORTS) {
-      const wire = map[d];
-      if (typeof wire === "string" && wire.trim()) {
-        rows.push({ display: d, wire: normalizeWireForApi(wire, api) });
-      }
-    }
-  }
-  if (rows.length > 0) return rows;
-  if (supported && supported.length > 0) {
-    const matched = DISPLAY_EFFORTS.filter((d) => supported.includes(d));
-    if (matched.length > 0) {
-      return matched.map((d) => ({
-        display: d,
-        wire: normalizeWireForApi(d, api),
-      }));
-    }
-  }
-  return [
-    { display: "low", wire: "low" },
-    { display: "medium", wire: "medium" },
-    { display: "high", wire: "high" },
-  ];
-}
-
-export function rowsToThinkingLevelMap(
-  rows: ThinkingMapRow[],
-  api: CustomProviderApi,
-): ThinkingLevelMapConfig | undefined {
-  if (rows.length === 0) return undefined;
-  const map: ThinkingLevelMapConfig = {};
-  const chosen = new Set<DisplayThinkingEffort>();
-  for (const r of rows) {
-    chosen.add(r.display);
-    map[r.display] = normalizeWireForApi(r.wire, api);
-  }
-  map.minimal = null;
-  for (const d of DISPLAY_EFFORTS) {
-    if (!chosen.has(d)) {
-      map[d] = null;
-    }
-  }
-  return map;
-}
-
-export function allocateCustomProviderId(
-  rawBase: string,
-  existingIds: Set<string>,
-  builtinIds: Set<string>,
-): string {
-  let slug = rawBase
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  if (!slug) slug = "custom";
-  if (slug === "kulo-gateway" || builtinIds.has(slug)) {
-    slug = `api-${slug}`;
-  }
+export function allocateCustomProviderId(rawBase: string, existingIds: Set<string>, builtinIds: Set<string>): string {
+  let slug = rawBase.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "custom";
+  if (slug === "kulo-gateway" || builtinIds.has(slug)) slug = `api-${slug}`;
   if (!existingIds.has(slug) && !builtinIds.has(slug)) return slug;
   let i = 2;
-  while (existingIds.has(`${slug}-${i}`) || builtinIds.has(`${slug}-${i}`)) {
-    i += 1;
-  }
+  while (existingIds.has(`${slug}-${i}`) || builtinIds.has(`${slug}-${i}`)) i += 1;
   return `${slug}-${i}`;
 }
 
@@ -443,14 +215,10 @@ export function isOfficialPresetOrigin(
   baseUrl: string | undefined,
   presets: readonly Pick<MainstreamPresetMeta, "id" | "baseUrl">[] = MAINSTREAM_PRESETS,
 ): boolean {
-  if (!presetId || !baseUrl?.trim()) return false;
-  const preset = presets.find((item) => item.id === presetId);
-  if (!preset) return false;
-  try {
-    return new URL(baseUrl).origin === new URL(preset.baseUrl).origin;
-  } catch {
-    return false;
-  }
+  const preset = presetId && baseUrl?.trim() ? presets.find((item) => item.id === presetId) : undefined;
+  if (!preset || !baseUrl) return false;
+  try { return new URL(baseUrl).origin === new URL(preset.baseUrl).origin; }
+  catch { return false; }
 }
 
 export function toProviderModelItem(
@@ -467,27 +235,35 @@ export function toProviderModelItem(
   const modalities = getModelModalities(m, catalog);
   const protocolAdapter = m.protocolAdapter ?? catalog?.protocolAdapter;
   const voices = m.voices ?? catalog?.voices;
+  const imageProfile = m.imageProfile ?? catalog?.imageProfile;
+  const imageDefaults = m.imageDefaults ?? catalog?.imageDefaults;
+  const customImageAdapter = m.customImageAdapter ?? catalog?.customImageAdapter;
+  const outputModalities = m.outputModalities ?? catalog?.outputModalities;
+  const nativeTools = m.nativeTools ?? catalog?.nativeTools;
+  const thinkingLevelMap = m.thinkingLevelMap ?? catalog?.thinkingLevelMap;
+
   return {
     id: m.id,
+    name: m.name || catalog?.name || m.id,
+    reasoning,
+    vision: modalities.includes("image"),
+    modalities,
+    contextWindow: m.contextWindow ?? catalog?.contextWindow ?? (nonChat ? 0 : fallbackWindow),
+    maxTokens: m.maxTokens ?? catalog?.maxTokens ?? (nonChat ? 0 : 64_000),
+    supportedThinkingLevels: nonChat || !reasoning || thinkingEnabled === false
+      ? ["off"]
+      : thinkingLevels?.map((lvl) => lvl.id) ?? catalog?.supportedThinkingLevels ?? ["off", "low", "medium", "high"],
     ...(purpose ? { purpose } : {}),
     ...(protocolAdapter ? { protocolAdapter } : {}),
     ...(voices?.length ? { voices: [...voices] } : {}),
-    ...(m.imageProfile ?? catalog?.imageProfile ? { imageProfile: m.imageProfile ?? catalog?.imageProfile } : {}),
-    ...(m.imageDefaults ?? catalog?.imageDefaults ? { imageDefaults: m.imageDefaults ?? catalog?.imageDefaults } : {}),
-    ...(m.customImageAdapter ?? catalog?.customImageAdapter ? { customImageAdapter: m.customImageAdapter ?? catalog?.customImageAdapter } : {}),
-    ...(m.outputModalities ?? catalog?.outputModalities ? { outputModalities: [...(m.outputModalities ?? catalog?.outputModalities)!] } : {}),
-    name: m.name || catalog?.name || m.id,
-    reasoning,
+    ...(imageProfile ? { imageProfile } : {}),
+    ...(imageDefaults ? { imageDefaults } : {}),
+    ...(customImageAdapter ? { customImageAdapter } : {}),
+    ...(outputModalities ? { outputModalities: [...outputModalities] } : {}),
     ...(thinkingEnabled !== undefined ? { thinkingEnabled } : {}),
-    vision: modalities.includes("image"),
-    modalities,
-    contextWindow: nonChat ? (m.contextWindow ?? catalog?.contextWindow ?? 0) : (m.contextWindow ?? catalog?.contextWindow ?? fallbackWindow),
-    maxTokens: nonChat ? (m.maxTokens ?? catalog?.maxTokens ?? 0) : (m.maxTokens ?? catalog?.maxTokens ?? 64_000),
-    supportedThinkingLevels:
-      nonChat || !reasoning || thinkingEnabled === false ? ["off"] : thinkingLevels?.map((level) => level.id) ?? catalog?.supportedThinkingLevels ?? ["off", "low", "medium", "high"],
     ...(thinkingLevels ? { thinkingLevels } : {}),
-    ...(!nonChat && (m.nativeTools ?? catalog?.nativeTools) ? { nativeTools: { ...(m.nativeTools ?? catalog?.nativeTools) } } : {}),
-    ...(!nonChat && (m.thinkingLevelMap ?? catalog?.thinkingLevelMap) ? { thinkingLevelMap: m.thinkingLevelMap ?? catalog?.thinkingLevelMap } : {}),
+    ...(!nonChat && nativeTools ? { nativeTools: { ...nativeTools } } : {}),
+    ...(!nonChat && thinkingLevelMap ? { thinkingLevelMap } : {}),
   };
 }
 
@@ -513,67 +289,42 @@ export function buildConfiguredModelsForPurpose(
   hasGatewayKey = false,
 ): ConfiguredPurposeModelOption[] {
   const byId = new Map(providers.map((p) => [p.id, p]));
-  const options: ConfiguredPurposeModelOption[] = [];
-  const pushFromSource = (source: {
-    providerId: string;
-    providerName: string;
-    api: CustomProviderApi;
-    baseUrl: string;
-    preset?: string;
-    authenticated: boolean;
-    models: readonly CustomModelConfig[];
-  }) => {
-    const seen = new Set<string>();
-    for (const cm of source.models) {
-      const cleanId = cm.id?.trim();
-      if (!cleanId || seen.has(cleanId)) continue;
-      seen.add(cleanId);
-      if (inferModelPurpose(cm) !== purpose) continue;
-      const protocolAdapter = cm.protocolAdapter ?? defaultProtocolAdapterForModel(purpose, cleanId, source.api, source.preset);
-      const voices = cm.voices?.length ? [...cm.voices] : defaultVoicesForAdapter(protocolAdapter);
-      const modelName = cm.name?.trim() || cleanId;
-      options.push({
-        selectionKey: `${source.providerId}::${cleanId}`,
-        providerId: source.providerId,
-        providerName: source.providerName,
-        modelId: cleanId,
-        modelName,
-        label: `${modelName} · ${source.providerName}`,
-        api: source.api,
-        baseUrl: source.baseUrl,
-        ...(source.preset ? { preset: source.preset } : {}),
-        ...(protocolAdapter ? { protocolAdapter } : {}),
-        voices,
-        authenticated: source.authenticated,
-      });
-    }
-  };
-
-  if (!modelValue.gatewayDisabled && modelValue.gatewayModels?.length) {
-    const cat = byId.get("kulo-gateway");
-    pushFromSource({
+  const sources = [
+    ...(!modelValue.gatewayDisabled && modelValue.gatewayModels?.length ? [{
       providerId: "kulo-gateway",
       providerName: modelValue.gatewayName?.trim() || translate("兼容网关", "Compatible gateway"),
       api: modelValue.apiMode,
       baseUrl: modelValue.baseUrl,
-      authenticated: Boolean(hasGatewayKey || cat?.authenticated),
+      preset: undefined as string | undefined,
+      authenticated: Boolean(hasGatewayKey || byId.get("kulo-gateway")?.authenticated),
       models: modelValue.gatewayModels,
-    });
-  }
+    }] : []),
+    ...(modelValue.customProviders ?? []).map((cp) => ({
+      providerId: cp.id, providerName: cp.name || cp.id, api: cp.api, baseUrl: cp.baseUrl,
+      preset: cp.preset, authenticated: Boolean(byId.get(cp.id)?.authenticated), models: cp.models,
+    })),
+  ];
 
-  for (const cp of modelValue.customProviders ?? []) {
-    const cat = byId.get(cp.id);
-    pushFromSource({
-      providerId: cp.id,
-      providerName: cp.name || cp.id,
-      api: cp.api,
-      baseUrl: cp.baseUrl,
-      preset: cp.preset,
-      authenticated: Boolean(cat?.authenticated),
-      models: cp.models,
-    });
+  const options: ConfiguredPurposeModelOption[] = [];
+  for (const src of sources) {
+    const seen = new Set<string>();
+    for (const cm of src.models) {
+      const cleanId = cm.id?.trim();
+      if (!cleanId || seen.has(cleanId) || inferModelPurpose(cm) !== purpose) continue;
+      seen.add(cleanId);
+      const protocolAdapter = cm.protocolAdapter ?? defaultProtocolAdapterForModel(purpose, cleanId, src.api, src.preset);
+      const voices = cm.voices?.length ? [...cm.voices] : defaultVoicesForAdapter(protocolAdapter);
+      const modelName = cm.name?.trim() || cleanId;
+      options.push({
+        selectionKey: `${src.providerId}::${cleanId}`,
+        providerId: src.providerId, providerName: src.providerName, modelId: cleanId, modelName,
+        label: `${modelName} · ${src.providerName}`, api: src.api, baseUrl: src.baseUrl,
+        ...(src.preset ? { preset: src.preset } : {}),
+        ...(protocolAdapter ? { protocolAdapter } : {}),
+        voices, authenticated: src.authenticated,
+      });
+    }
   }
-
   return options;
 }
 
@@ -582,13 +333,9 @@ export function countConfiguredModelsForProvider(
   providerId: string,
   providers: ProviderCatalogItem[],
 ): number {
-  if (providerId === "kulo-gateway") {
-    return new Set((modelValue.gatewayModels ?? []).map((m) => m.id).filter(Boolean)).size;
-  }
+  if (providerId === "kulo-gateway") return new Set((modelValue.gatewayModels ?? []).map((m) => m.id).filter(Boolean)).size;
   const custom = (modelValue.customProviders ?? []).find((cp) => cp.id === providerId);
-  if (custom) {
-    return new Set(custom.models.map((m) => m.id).filter(Boolean)).size;
-  }
+  if (custom) return new Set(custom.models.map((m) => m.id).filter(Boolean)).size;
   return buildProviderModelGroups(modelValue, providers).find((g) => g.providerId === providerId)?.models.length ?? 0;
 }
 
@@ -601,96 +348,66 @@ export function buildProviderModelGroups(
   const groups: ProviderModelGroup[] = [];
   const seenProviders = new Set<string>();
 
-  const collectModels = (
-    providerId: string,
-    draftList: CustomModelConfig[] = [],
-  ): ProviderModelItem[] => {
-    const out: ProviderModelItem[] = [];
+  const collect = (providerId: string, list: CustomModelConfig[] = []): ProviderModelItem[] => {
     const seen = new Set<string>();
-    for (const cm of draftList) {
-      if (cm.id && !seen.has(cm.id)) {
-        seen.add(cm.id);
-        const catalogModel = byId.get(providerId)?.models.find((model) => model.id === cm.id);
-        const model = toProviderModelItem(cm, fallbackWindow, catalogModel);
-        if (isConversationModel(model)) out.push(model);
-      }
-    }
-    return out;
+    return list.flatMap((cm) => {
+      if (!cm.id || seen.has(cm.id)) return [];
+      seen.add(cm.id);
+      const item = toProviderModelItem(cm, fallbackWindow, byId.get(providerId)?.models.find((m) => m.id === cm.id));
+      return isConversationModel(item) ? [item] : [];
+    });
   };
 
-  const collectSubscriptionModels = (provider: ProviderCatalogItem): ProviderModelItem[] => {
-    const configured = provider.configuredModels ?? collectModels(provider.id, modelValue.subscriptionModels?.[provider.id]);
-    const configuredIds = new Set(configured.map((model) => model.id));
-    const catalog = provider.modelCatalogSource === "preset" ? [] : provider.models;
-    return [...configured, ...catalog.filter((model) => !configuredIds.has(model.id))].filter(isConversationModel);
+  const pushSub = (p: ProviderCatalogItem, label: string) => {
+    if (!p.authenticated || p.authType !== "oauth" || seenProviders.has(p.id)) return;
+    seenProviders.add(p.id);
+    const configured = p.configuredModels ?? collect(p.id, modelValue.subscriptionModels?.[p.id]);
+    const configuredIds = new Set(configured.map((m) => m.id));
+    const catalog = p.modelCatalogSource === "preset" ? [] : p.models;
+    const models = [...configured, ...catalog.filter((m) => !configuredIds.has(m.id))].filter(isConversationModel);
+    if (models.length > 0) groups.push({ providerId: p.id, label, models });
   };
 
   if (!modelValue.gatewayDisabled) {
     seenProviders.add("kulo-gateway");
-    const models = collectModels("kulo-gateway", modelValue.gatewayModels ?? []);
     if (modelValue.gatewayModels !== undefined) {
       groups.push({
         providerId: "kulo-gateway",
         label: modelValue.gatewayName?.trim() || translate("兼容网关", "Compatible gateway"),
-        models,
+        models: collect("kulo-gateway", modelValue.gatewayModels),
       });
     }
   }
-
   for (const cp of modelValue.customProviders ?? []) {
     if (seenProviders.has(cp.id)) continue;
     seenProviders.add(cp.id);
-    const models = collectModels(cp.id, cp.models);
-    groups.push({ providerId: cp.id, label: cp.name || cp.id, models });
+    groups.push({ providerId: cp.id, label: cp.name || cp.id, models: collect(cp.id, cp.models) });
   }
-
   for (const sub of SUBSCRIPTION_PROVIDERS) {
     const cat = byId.get(sub.id);
-    if (cat?.authenticated && cat.authType === "oauth" && !seenProviders.has(sub.id)) {
-      seenProviders.add(sub.id);
-      const models = collectSubscriptionModels(cat);
-      if (models.length > 0) {
-        groups.push({
-          providerId: sub.id,
-          label: sub.label,
-          models,
-        });
-      }
-    }
+    if (cat) pushSub(cat, sub.label);
   }
-
-  for (const p of providers) {
-    if (p.builtin && !p.isGateway && p.authenticated && p.authType === "oauth" && !seenProviders.has(p.id)) {
-      seenProviders.add(p.id);
-      const models = collectSubscriptionModels(p);
-      if (models.length > 0) {
-        groups.push({
-          providerId: p.id,
-          label: p.name,
-          models,
-        });
-      }
-    }
-  }
-
+  for (const p of providers) if (p.builtin && !p.isGateway) pushSub(p, p.name);
   return groups;
 }
+
+const OAUTH_PROGRESS_RULES: ReadonlyArray<readonly [RegExp, string, string]> = [
+  [/^Listening for .*OAuth callback/i, "等待浏览器完成授权…", "Waiting for browser authorization…"],
+  [/^Exchanging authorization code/i, "正在获取访问凭据…", "Getting access credentials…"],
+  [/^Enabling models/i, "正在同步可用模型…", "Syncing available models…"],
+  [/^Enabling .*API access/i, "正在开通接口权限…", "Enabling API access…"],
+];
 
 export function normalizeClientOAuthProgress(raw?: string): string {
   const text = (raw ?? "").trim();
   if (!text) return translate("等待浏览器完成授权…", "Waiting for browser authorization…");
-  if (/^Listening for .*OAuth callback/i.test(text)) return translate("等待浏览器完成授权…", "Waiting for browser authorization…");
-  if (/^Exchanging authorization code/i.test(text)) return translate("正在获取访问凭据…", "Getting access credentials…");
-  if (/^Enabling models/i.test(text)) return translate("正在同步可用模型…", "Syncing available models…");
-  if (/^Enabling .*API access/i.test(text)) return translate("正在开通接口权限…", "Enabling API access…");
-  return text;
+  const matched = OAUTH_PROGRESS_RULES.find(([pattern]) => pattern.test(text));
+  return matched ? translate(matched[1], matched[2]) : text;
 }
 
 export function normalizeClientOAuthPromptLabel(message: string, type: string): string {
   const text = message.trim();
-  if (type === "select" && /login method|Sign in to|authentication method/i.test(text)) {
-    return translate("授权方式", "Authorization method");
-  }
+  if (type === "select" && /login method|Sign in to|authentication method/i.test(text)) return translate("授权方式", "Authorization method");
   if (type === "manual_code") {
     if (/Paste the code .* shows/i.test(text)) return translate("授权码", "Authorization code");
     if (/authorization code\s*\/\s*redirect URL/i.test(text)) return translate("授权码或回调链接", "Authorization code or redirect URL");
@@ -701,16 +418,15 @@ export function normalizeClientOAuthPromptLabel(message: string, type: string): 
 }
 
 export function normalizeClientOAuthOptionLabel(id: string, label: string): string {
-  const lowerId = id.toLowerCase();
-  if (lowerId.includes("browser") || /browser/i.test(label)) return translate("浏览器授权", "Browser authorization");
-  if (lowerId.includes("device") || /device code/i.test(label)) return translate("设备码授权", "Device code");
-  if (lowerId.includes("copy") || /copy code/i.test(label)) return translate("粘贴授权码", "Paste authorization code");
+  const lower = id.toLowerCase();
+  if (lower.includes("browser") || /browser/i.test(label)) return translate("浏览器授权", "Browser authorization");
+  if (lower.includes("device") || /device code/i.test(label)) return translate("设备码授权", "Device code");
+  if (lower.includes("copy") || /copy code/i.test(label)) return translate("粘贴授权码", "Paste authorization code");
   return label.replace(/\s*\([^)]*\)\s*/g, "").trim() || label;
 }
 
 export function effortLabel(effort: RoleThinkingEffort | undefined, model?: ProviderModelItem): string {
   if (!effort || effort === "auto") return translate("自动", "Auto");
-  const custom = model?.thinkingLevels?.find((level) => level.id === effort);
-  if (custom) return custom.label;
-  return settingsBuiltinLabel(EFFORT_OPTIONS.find((item) => item.value === effort)?.label ?? effort);
+  const custom = model?.thinkingLevels?.find((lvl) => lvl.id === effort);
+  return custom ? custom.label : settingsBuiltinLabel(EFFORT_OPTIONS.find((item) => item.value === effort)?.label ?? effort);
 }
