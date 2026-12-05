@@ -1,54 +1,101 @@
 import type {
-  AgentExpressionState,
-  ChatAttachment,
-  ChatDisplayItem,
-  ChatReplyReference,
-  EnvNodeDescriptor,
-  LiveStreamState,
-  KuloSettingsView,
-  MainSessionNotificationEvent,
-  SlotSummary,
-  TicketCardView,
-  TicketClosureKind,
-  TicketRecord,
-  TopicSummary,
-  TopicActivity,
+  AgentExpressionState, ChatAttachment, ChatDisplayItem, ChatReplyReference, EnvNodeDescriptor,
+  KuloSettingsView, LiveStreamState, MainSessionNotificationEvent, SlotSummary, TicketCardView,
+  TicketClosureKind, TicketRecord, TopicActivity, TopicSummary,
 } from "./domain.js";
-import type { TicketBoardDelta } from "./ticket-board.js";
-import type { SettingsAssistantContext, SettingsAssistantDecision, SettingsAssistantSnapshot } from "./settings-assistant.js";
-import type { UiCardSnapshot } from "./genui.js";
-import type { ProjectView, ProjectEnvRequest, ProjectDirectoryListing, ProjectDirectoryGrant, StagedWorkspacePrepareResult } from "./projects.js";
-import type { BrowserRequest, BrowserResult, CapabilitiesWorkspaceSnapshot } from "./capabilities.js";
-import type { VoiceSnapshot } from "./voice.js";
-import type { ComputerUseRequest, ComputerUseResult } from "./computer-use.js";
-import type { ComputerPreviewInputEvent, ComputerPreviewTarget, ComputerPreviewUpdate } from "./computer-preview.js";
-import type { HostActionRequest, HostActionResult } from "./host-actions.js";
-import type { PeerConnectionEndpoint } from "./public-address.js";
-import type { EnvPublicProbeResult, EnvRelayStatusReport, HubPublicProbeRequest, HubRelayConfigDirective } from "./relay-protocol.js";
 import type {
-  AssistantItemAction,
-  AssistantItemView,
-  ConnectorBatchAck,
-  ConnectorCallRequest,
-  ConnectorCallResult,
-  ConnectorEventBatch,
-  ConnectorSourceConfig,
-  ConnectorSourceStatus,
+  ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing, ProjectEnvRequest, ProjectView,
+  StagedWorkspacePrepareResult, SubagentCardView, TicketBoardDelta,
+} from "./tickets.js";
+import type { SettingsAssistantContext, SettingsAssistantDecision, SettingsAssistantSnapshot } from "./roles.js";
+import type { UiCardSnapshot } from "./genui.js";
+import type { BrowserRequest, BrowserResult, CapabilitiesWorkspaceSnapshot, McpAppInlineMeta } from "./capabilities.js";
+import type { ComputerPreviewInputEvent, ComputerPreviewTarget, ComputerPreviewUpdate, ComputerUseRequest, ComputerUseResult, HostActionRequest, HostActionResult } from "./computer.js";
+import type { PeerConnectionEndpoint } from "./devices.js";
+import type { EnvPublicProbeResult, EnvRelayStatusReport, HubPublicProbeRequest, HubRelayConfigDirective } from "./cluster.js";
+import type {
+  AssistantItemAction, AssistantItemView, ConnectorBatchAck, ConnectorCallRequest,
+  ConnectorCallResult, ConnectorEventBatch, ConnectorSourceConfig, ConnectorSourceStatus,
 } from "./assistant.js";
 
-// ============================================================================
-// Client <-> Hub WebSocket Protocol (/ws/client)
-// ============================================================================
+// --- Rich Message Content & Parts ---
+
+export interface MediaTranscriptSegment { start: number; end?: number; text: string }
+export interface MediaTranscript { text: string; segments?: MediaTranscriptSegment[]; status?: "ready" | "processing" | "failed"; error?: string }
+export interface MediaCaptionTrack { url: string; label: string; language: string; assetId?: string }
+
+export type MessagePart =
+  | { partId: string; type: "markdown"; text: string }
+  | { partId: string; type: "code"; code: string; language?: string; fileName?: string }
+  | { partId: string; type: "device-invitation"; hubId: string; hubName: string }
+  | { partId: string; type: "image" | "audio" | "video" | "file"; assetId: string; asset?: ChatAttachment; caption?: string; fallbackText?: string }
+  | { partId: string; type: "ui"; cardId: string; fallbackText: string; card?: UiCardSnapshot }
+  | { partId: string; type: "mcp-app"; mcpApp: McpAppInlineMeta; fallbackText: string };
+
+export const attachmentMessagePart = (attachment: ChatAttachment, messageId: string | number): MessagePart => ({
+  partId: `${messageId}:asset:${attachment.id}`, type: attachment.kind, assetId: attachment.id, asset: attachment,
+});
+
+export function getMessageParts(item: Pick<ChatDisplayItem, "id" | "role" | "text" | "attachments" | "parts">): MessagePart[] {
+  if (item.parts) return item.parts;
+  const text: MessagePart[] = item.text ? [{ partId: `${item.id}:text`, type: "markdown", text: item.text }] : [];
+  const assets = (item.attachments ?? []).map((a) => attachmentMessagePart(a, item.id));
+  return item.role === "user" ? [...assets, ...text] : [...text, ...assets];
+}
+
+export function messagePartFallback(part: MessagePart): string {
+  switch (part.type) {
+    case "markdown": return part.text;
+    case "code": return `\`\`\`${part.language ?? ""}\n${part.code}\n\`\`\``;
+    case "ui":
+    case "mcp-app": return part.fallbackText;
+    case "device-invitation": return `邀请设备加入 ${part.hubName}`;
+    default: return part.fallbackText || part.caption || part.asset?.name || `[${part.type}]`;
+  }
+}
+
+// --- Voice Settings & Live Call Wire Types ---
+
+export type VoiceTtsProvider = "minimax-cn" | "minimax-global" | "gemini" | "openai" | "fish-audio";
+export type VoiceLiveProvider = "openai" | "gemini" | "vertex";
+export type VoiceSpeed = "slow" | "normal" | "fast";
+export type VoiceAsrStatus = "unprepared" | "preparing" | "ready" | "error";
+export type VoiceAsrSource = "local" | "provider";
+export type VoiceCallState = "connecting" | "listening" | "speaking" | "working" | "reconnecting" | "ended";
+
+export interface VoiceSnapshot {
+  revision: number;
+  asr: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string; hasCredential?: boolean; status: VoiceAsrStatus; progress?: number; error?: string };
+  tts: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; hasCredential: boolean };
+  call: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; hasCredential: boolean; status: "unverified" | "ready" | "error"; lastCheckedAt?: number; error?: string };
+}
+
+export interface VoiceSettingsInput {
+  expectedRevision: number;
+  asr?: { enabled: boolean; source?: VoiceAsrSource; providerId?: string; modelId?: string };
+  tts?: { enabled: boolean; provider?: VoiceTtsProvider; providerId?: string; modelId: string; voice: string; speed: VoiceSpeed; apiKey?: string };
+  call?: { enabled: boolean; provider?: VoiceLiveProvider; providerId?: string; modelId: string; voice: string; apiKey?: string };
+}
+
+export type VoiceCallEvent =
+  | { type: "state"; state: VoiceCallState }
+  | { type: "audio"; data: string; sampleRate: number }
+  | { type: "interrupted" }
+  | { type: "transcript"; role: "user" | "assistant"; text: string; final: boolean; id?: string; incomplete?: boolean }
+  | { type: "error"; message: string; code?: string };
+
+export interface VoiceCallTranscriptTurn { id?: string; role: "user" | "assistant"; text: string; createdAt?: number; incomplete?: boolean }
+export interface VoiceCallSummaryView {
+  callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[];
+  startedAt?: number; endedAt?: number; turns?: VoiceCallTranscriptTurn[];
+}
+export type VoiceCallInput = { type: "audio"; data: string } | { type: "mute"; muted: boolean } | { type: "close" };
+export interface VoiceCallSession { id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number }
+
+// --- Client <-> Hub WebSocket Protocol (/ws/client) ---
 
 export type ClientPresenceState = "foreground" | "background";
-
-export type ClientPresenceMessage = {
-  type: "client.presence";
-  state: ClientPresenceState;
-  activeTopicId?: string;
-  seq?: number;
-  requestId?: string;
-};
+export type ClientPresenceMessage = { type: "client.presence"; state: ClientPresenceState; activeTopicId?: string; seq?: number; requestId?: string };
 
 export type ClientToHubMessage =
   | { type: "settings.assistant.subscribe"; context: SettingsAssistantContext; requestId?: string }
@@ -59,97 +106,23 @@ export type ClientToHubMessage =
   | { type: "settings.assistant.select"; topicId: string; expectedTopicId: string | null; requestId?: string }
   | { type: "settings.assistant.delete"; topicId: string; expectedTopicId: string | null; requestId?: string }
   | { type: "settings.assistant.action"; actionId: string; decision: SettingsAssistantDecision; clientId: string; error?: string; expectedTopicId?: string | null; requestId?: string }
-  | {
-      type: "topic.select";
-      topicId: string;
-      selectionVersion?: number;
-      requestId?: string;
-    }
-  | {
-      type: "chat.send";
-      content: string;
-      replyTo?: ChatReplyReference;
-      attachments?: ChatAttachment[];
-      topicId?: string;
-      expectedConversationId?: number;
-      requestId?: string;
-      whenBusy?: "steer" | "followUp";
-      targetDeviceId?: string;
-      originDeviceId?: string;
-    }
-  | {
-      type: "chat.abort";
-      topicId?: string;
-      expectedConversationId?: number;
-      requestId?: string;
-      originDeviceId?: string;
-    }
-  | {
-      type: "chat.retry";
-      topicId?: string;
-      expectedConversationId?: number;
-      requestId?: string;
-    }
-  | {
-      type: "ticket.steer";
-      ticketId: string;
-      text: string;
-      replyTo?: ChatReplyReference;
-      attachments?: ChatAttachment[];
-      decisionOptionId?: string;
-      commandId?: string;
-    }
-  | {
-      type: "ticket.retry";
-      ticketId: string;
-      commandId?: string;
-    }
-  | {
-      type: "ticket.stop";
-      ticketId: string;
-      reason?: string;
-      commandId?: string;
-    }
-  | {
-      type: "ticket.close";
-      ticketId: string;
-      kind: TicketClosureKind;
-      reason: string;
-      replacementTicketId?: string;
-      commandId?: string;
-    }
-  | {
-      type: "schedule.stop";
-      ticketId: string;
-      commandId?: string;
-    }
-  | {
-      type: "schedule.delete";
-      ticketId: string;
-      commandId?: string;
-    }
-  | {
-      type: "ticket.inspect";
-      ticketId: string;
-      requestId?: string;
-    }
-  | {
-      type: "assistant.item_action";
-      itemId: string;
-      expectedRevision: number;
-      action: AssistantItemAction;
-      commandId?: string;
-      requestId?: string;
-    }
+  | { type: "topic.select"; topicId: string; selectionVersion?: number; requestId?: string }
+  | { type: "chat.send"; content: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; topicId?: string; expectedConversationId?: number; requestId?: string; whenBusy?: "steer" | "followUp"; targetDeviceId?: string; originDeviceId?: string }
+  | { type: "chat.abort"; topicId?: string; expectedConversationId?: number; requestId?: string; originDeviceId?: string }
+  | { type: "chat.retry"; topicId?: string; expectedConversationId?: number; requestId?: string }
+  | { type: "ticket.steer"; ticketId: string; text: string; replyTo?: ChatReplyReference; attachments?: ChatAttachment[]; decisionOptionId?: string; commandId?: string }
+  | { type: "ticket.retry"; ticketId: string; commandId?: string }
+  | { type: "ticket.stop"; ticketId: string; reason?: string; commandId?: string }
+  | { type: "ticket.close"; ticketId: string; kind: TicketClosureKind; reason: string; replacementTicketId?: string; commandId?: string }
+  | { type: "schedule.stop"; ticketId: string; commandId?: string }
+  | { type: "schedule.delete"; ticketId: string; commandId?: string }
+  | { type: "ticket.inspect"; ticketId: string; requestId?: string }
+  | { type: "assistant.item_action"; itemId: string; expectedRevision: number; action: AssistantItemAction; commandId?: string; requestId?: string }
   | { type: "client.ping"; requestId?: string }
   | ClientPresenceMessage
-  | {
-      type: "state.sync";
-      requestId?: string;
-    };
+  | { type: "state.sync"; requestId?: string };
 
 export type ClientWsActionType = ClientToHubMessage["type"];
-
 export const CLIENT_HTTP_COMMAND_TYPES = [
   "state.sync", "chat.send", "chat.abort", "ticket.steer", "ticket.close", "topic.select", "client.presence",
 ] as const satisfies readonly ClientWsActionType[];
@@ -162,146 +135,45 @@ export type HubToClientMessage =
   | { type: "hub.ui_card"; card: UiCardSnapshot }
   | { type: "hub.settings_assistant"; snapshot: SettingsAssistantSnapshot; requestId?: string }
   | {
-      type: "hub.snapshot";
-      deliveryIdentity?: { hubId: string; principalId: string };
-      supportsPing?: boolean;
-      supportsPresence?: boolean;
-      capabilities?: string[];
-      selectionVersion?: number;
-      activeTopicId: string;
-      activeConversationId?: number;
-      topics: TopicSummary[];
-      messages: ChatDisplayItem[];
-      topicReadAt?: Record<string, number>;
-      topicActivities?: Record<string, TopicActivity>;
-      historyBefore?: number;
-      live: LiveStreamState;
-      tickets: TicketCardView[];
-      ticketRevision?: number;
-      assistantItems?: AssistantItemView[];
-      assistantRevision?: number;
-      slots: SlotSummary;
-      envs: EnvNodeDescriptor[];
-      projects?: ProjectView[];
-      expression?: AgentExpressionState | null;
-      settings?: KuloSettingsView;
-      cluster?: import("./cluster.js").ClusterClientSummary;
+      type: "hub.snapshot"; deliveryIdentity?: { hubId: string; principalId: string };
+      supportsPing?: boolean; supportsPresence?: boolean; capabilities?: string[]; selectionVersion?: number;
+      activeTopicId: string; activeConversationId?: number; topics: TopicSummary[]; messages: ChatDisplayItem[];
+      topicReadAt?: Record<string, number>; topicActivities?: Record<string, TopicActivity>; historyBefore?: number;
+      live: LiveStreamState; tickets: TicketCardView[]; ticketRevision?: number;
+      assistantItems?: AssistantItemView[]; assistantRevision?: number; slots: SlotSummary;
+      envs: EnvNodeDescriptor[]; projects?: ProjectView[]; expression?: AgentExpressionState | null;
+      settings?: KuloSettingsView; cluster?: import("./cluster.js").ClusterClientSummary;
     }
-  | {
-      type: "hub.topics";
-      topics: TopicSummary[];
-    }
+  | { type: "hub.topics"; topics: TopicSummary[] }
   | { type: "hub.projects"; projects: ProjectView[] }
   | { type: "hub.topic_activity"; topicId: string; activity: TopicActivity }
   | { type: "hub.notification"; event: MainSessionNotificationEvent }
   | { type: "hub.push_config_updated"; updatedAt?: number; pushRelayEnabled?: boolean; directReady?: boolean }
   | { type: "hub.cloud_p2p_updated"; enabled: boolean; signalOrigin?: string; hubGrantReady: boolean; roomId?: string; roomEpoch?: number; updatedAt?: number }
   | { type: "hub.read_cursors"; topicReadAt: Record<string, number> }
-  | {
-      type: "hub.live";
-      topicId?: string;
-      conversationId?: number;
-      selectionVersion?: number;
-      live: LiveStreamState;
-    }
-  | {
-      type: "hub.messages";
-      topicId?: string;
-      conversationId?: number;
-      selectionVersion?: number;
-      messages: ChatDisplayItem[];
-      historyBefore?: number;
-    }
-  | {
-      type: "hub.tickets";
-      tickets: TicketCardView[];
-      slots: SlotSummary;
-    }
+  | { type: "hub.live"; topicId?: string; conversationId?: number; selectionVersion?: number; live: LiveStreamState }
+  | { type: "hub.messages"; topicId?: string; conversationId?: number; selectionVersion?: number; messages: ChatDisplayItem[]; historyBefore?: number }
+  | { type: "hub.tickets"; tickets: TicketCardView[]; slots: SlotSummary }
   | ({ type: "hub.ticket_delta" } & TicketBoardDelta)
-  | {
-      type: "hub.assistant_items";
-      assistantRevision: number;
-      items: AssistantItemView[];
-    }
-  | {
-      type: "hub.envs";
-      envs: EnvNodeDescriptor[];
-    }
-  | {
-      type: "hub.expression";
-      expression: AgentExpressionState | null;
-    }
-  | {
-      type: "hub.settings";
-      settings: KuloSettingsView;
-    }
-  | {
-      type: "hub.builtin_memory";
-      state: import("./builtin-memory.js").BuiltinMemoryStateView;
-    }
-  | {
-      type: "hub.ticket_detail";
-      ticket: TicketRecord;
-      transcript: ChatDisplayItem[];
-      live: LiveStreamState;
-      subagents?: import("./task-boards.js").SubagentCardView[];
-    }
-  | {
-      type: "hub.ticket_telemetry";
-      ticketId: string;
-      runEpoch: number;
-      sessionId?: string;
-      contextUsage?: import("./external-agents.js").ExternalAgentContextUsage;
-      activeSessionMode?: string;
-    }
-  | {
-      type: "hub.ack";
-      action: ClientWsActionType;
-      requestId?: string;
-      commandId?: string;
-      topicId?: string;
-      conversationId?: number;
-      ticketId?: string;
-      itemId?: string;
-      deduplicated?: boolean;
-      submissionId?: number;
-      delivery?: "queued" | "accepted";
-    }
-  | {
-      type: "hub.error";
-      message: string;
-      code?: string;
-      status?: number;
-      retryable?: boolean;
-      action?: ClientWsActionType;
-      requestId?: string;
-      commandId?: string;
-      topicId?: string;
-      conversationId?: number;
-      ticketId?: string;
-    };
+  | { type: "hub.assistant_items"; assistantRevision: number; items: AssistantItemView[] }
+  | { type: "hub.envs"; envs: EnvNodeDescriptor[] }
+  | { type: "hub.expression"; expression: AgentExpressionState | null }
+  | { type: "hub.settings"; settings: KuloSettingsView }
+  | { type: "hub.builtin_memory"; state: import("./memory-and-recovery.js").BuiltinMemoryStateView }
+  | { type: "hub.ticket_detail"; ticket: TicketRecord; transcript: ChatDisplayItem[]; live: LiveStreamState; subagents?: SubagentCardView[] }
+  | { type: "hub.ticket_telemetry"; ticketId: string; runEpoch: number; sessionId?: string; contextUsage?: import("./external-agents.js").ExternalAgentContextUsage; activeSessionMode?: string }
+  | { type: "hub.ack"; action: ClientWsActionType; requestId?: string; commandId?: string; topicId?: string; conversationId?: number; ticketId?: string; itemId?: string; deduplicated?: boolean; submissionId?: number; delivery?: "queued" | "accepted" }
+  | { type: "hub.error"; message: string; code?: string; status?: number; retryable?: boolean; action?: ClientWsActionType; requestId?: string; commandId?: string; topicId?: string; conversationId?: number; ticketId?: string };
 
 export interface ClientHttpCommandSuccess {
-  ok: true;
-  ack: Extract<HubToClientMessage, { type: "hub.ack" }>;
+  ok: true; ack: Extract<HubToClientMessage, { type: "hub.ack" }>;
   snapshot?: Extract<HubToClientMessage, { type: "hub.snapshot" }>;
   events: Array<Extract<HubToClientMessage, { type: "hub.snapshot" | "hub.ack" }>>;
 }
+export type ClientHttpError = Partial<Extract<HubToClientMessage, { type: "hub.error" }>> & { error: string; code: string; message: string; retryable: boolean };
+export type ClientTicketBoardResponse = Omit<Extract<HubToClientMessage, { type: "hub.tickets" }>, "type"> & { ticketRevision: number };
 
-export type ClientHttpError = Partial<Extract<HubToClientMessage, { type: "hub.error" }>> & {
-  error: string;
-  code: string;
-  message: string;
-  retryable: boolean;
-};
-
-export type ClientTicketBoardResponse = Omit<Extract<HubToClientMessage, { type: "hub.tickets" }>, "type"> & {
-  ticketRevision: number;
-};
-
-// ============================================================================
-// Env Daemon Agent <-> Hub Reverse-Tunnel Protocol (/ws/env)
-// ============================================================================
+// --- Env Daemon Agent <-> Hub Reverse-Tunnel Protocol (/ws/env) ---
 
 export const STREAM_RESUME_CAPABILITY = "stream-resume-v1" as const;
 export const PUBLIC_RELAY_CAPABILITY = "public-relay-v1" as const;
@@ -309,17 +181,7 @@ export const STREAM_RESUME_GRACE_MS = 20_000;
 export const STREAM_UNACKED_MAX_BYTES = 8 * 1024 * 1024;
 export const DEVICE_UNACKED_MAX_BYTES = 32 * 1024 * 1024;
 
-declare module "./domain.js" {
-  interface EnvNodeDescriptor {
-    publicIps?: string[];
-    mobileSpkiSHA256?: string;
-  }
-}
-
-export interface StreamResumeState {
-  streamId: number;
-  rxSeq: number;
-}
+export interface StreamResumeState { streamId: number; rxSeq: number }
 
 export type EnvToHubControlMessage =
   | ({ type: "env.relay_status" } & EnvRelayStatusReport)
@@ -330,7 +192,7 @@ export type EnvToHubControlMessage =
   | { type: "env.android_status"; status: import("./android-validation.js").AndroidEnvStatus }
   | { type: "env.android_result"; requestId: string; result: import("./android-validation.js").AndroidResult }
   | { type: "env.android_control_result"; requestId: string; result: import("./android-validation.js").AndroidControlResult }
-  | { type: "env.notification_classify"; request: import("./android-notifications.js").AndroidNotificationClassification }
+  | { type: "env.notification_classify"; request: import("./android-validation.js").AndroidNotificationClassification }
   | { type: "env.notification_cancel"; requestId: string; bindingId: string }
   | { type: "env.connector_status"; status: ConnectorSourceStatus }
   | { type: "env.connector_events"; batch: ConnectorEventBatch }
@@ -339,69 +201,23 @@ export type EnvToHubControlMessage =
   | { type: "env.host_action_result"; requestId: string; result?: HostActionResult; error?: string }
   | { type: "env.browser_result"; requestId: string; result?: BrowserResult; error?: string }
   | {
-      type: "env.project_result";
-      requestId: string;
-      result?:
-        | ProjectDirectoryListing
-        | ProjectDirectoryGrant
-        | { cleanupPending: boolean }
-        | StagedWorkspacePrepareResult
-        | import("./external-agents.js").StagedWorkspaceDiffDetail
-        | import("./external-agents.js").StagedWorkspaceApplyResult
-        | { discarded: boolean };
-      error?: string;
-      errorCode?: string;
+      type: "env.project_result"; requestId: string;
+      result?: ProjectDirectoryListing | ProjectDirectoryGrant | { cleanupPending: boolean } | StagedWorkspacePrepareResult
+        | import("./external-agents.js").StagedWorkspaceDiffDetail | import("./external-agents.js").StagedWorkspaceApplyResult | { discarded: boolean };
+      error?: string; errorCode?: string;
     }
   | {
-      type: "env.register";
-      envId: string;
-      name: string;
-      rootDir: string;
-      platform: string;
-      arch: string;
-      executionKind?: "pi-env" | "native-device";
-      connectionLease?: string;
-      capabilities: string[];
-      token?: string;
-      info?: import("./devices.js").DeviceSystemInfo;
-      /** Last Hub instance ID observed by this Env, used to validate stream-resume-v1 continuity. */
-      hubInstanceId?: string;
-      /** Streams still held open during the 20s reconnect grace window with their highest contiguous rxSeq. */
-      activeStreams?: StreamResumeState[];
-      /** Stable local HTTP listen port reported for cluster endpoint advertisement. */
-      listenPort?: number;
-      publicIps?: string[];
-      mobileSpkiSHA256?: string;
-      /** Current cluster epoch known by this node. */
-      clusterEpoch?: number;
-      /** Base64url X25519 public key used for standby sync envelope encryption. */
-      standbyPublicKey?: string;
-      /** Base64url Ed25519 public key used for node identity verification. */
-      identityPublicKey?: string;
+      type: "env.register"; envId: string; name: string; rootDir: string; platform: string; arch: string;
+      executionKind?: "pi-env" | "native-device"; connectionLease?: string; capabilities: string[]; token?: string;
+      info?: import("./devices.js").DeviceSystemInfo; hubInstanceId?: string; activeStreams?: StreamResumeState[];
+      listenPort?: number; publicIps?: string[]; mobileSpkiSHA256?: string; clusterEpoch?: number;
+      standbyPublicKey?: string; identityPublicKey?: string;
     }
-  | {
-      type: "env.sync_status";
-      status: import("./cluster.js").ClusterSyncStatus;
-    }
-  | {
-      type: "env.stream_ready";
-      streamId: number;
-    }
-  | {
-      type: "env.stream_ack";
-      streamId: number;
-      rxSeq: number;
-    }
-  | {
-      type: "env.stream_closed";
-      streamId: number;
-      code?: number | null;
-      error?: string;
-    }
-  | {
-      type: "env.pong";
-      ts: number;
-    };
+  | { type: "env.sync_status"; status: import("./cluster.js").ClusterSyncStatus }
+  | { type: "env.stream_ready"; streamId: number }
+  | { type: "env.stream_ack"; streamId: number; rxSeq: number }
+  | { type: "env.stream_closed"; streamId: number; code?: number | null; error?: string }
+  | { type: "env.pong"; ts: number };
 
 export type HubToEnvControlMessage =
   | ({ type: "hub.relay_config" } & HubRelayConfigDirective)
@@ -413,7 +229,7 @@ export type HubToEnvControlMessage =
   | { type: "hub.computer_preview_input"; target: ComputerPreviewTarget; event: ComputerPreviewInputEvent }
   | { type: "hub.android_request"; requestId: string; budgetMs: number; request: import("./android-validation.js").AndroidRequest }
   | { type: "hub.android_cancel"; requestId: string; request: import("./android-validation.js").AndroidCancel }
-  | { type: "hub.notification_decision"; result: import("./android-notifications.js").AndroidNotificationClassificationResult }
+  | { type: "hub.notification_decision"; result: import("./android-validation.js").AndroidNotificationClassificationResult }
   | { type: "hub.connector_ack"; ack: ConnectorBatchAck }
   | { type: "hub.connector_config"; config: ConnectorSourceConfig }
   | { type: "hub.connector_call"; requestId: string; request: ConnectorCallRequest }
@@ -424,85 +240,26 @@ export type HubToEnvControlMessage =
   | { type: "hub.browser_request"; requestId: string; request: BrowserRequest }
   | { type: "hub.project_request"; requestId: string; request: ProjectEnvRequest }
   | {
-      type: "hub.registered";
-      envId: string;
-      /** Stable Hub identity used to scope per-Hub connector cursors on paired Envs. */
-      hubId?: string;
-      hubSpkiSHA256?: string;
-      hubEndpoints?: PeerConnectionEndpoint[];
-      relayConfig?: HubRelayConfigDirective;
-      /** True when Hub accepts connectors-v1 source status and event batches. */
-      connectorsSupported?: boolean;
-      /** Unique Hub runtime instance identifier for stream-resume-v1 validation. */
-      hubInstanceId?: string;
-      /** True when stream-resume-v1 sequenced binary framing and 20s resume were negotiated. */
-      streamResumeSupported?: boolean;
-      /** Streams accepted for seamless resume with Hub's highest contiguous rxSeq from Env. */
-      resumedStreams?: StreamResumeState[];
-      /** Stream IDs that Env must terminate immediately (revoked, stopped, expired, or Hub restarted). */
-      closeStreams?: number[];
-      /** Latest cluster topology pushed on registration. */
-      cluster?: import("./cluster.js").ClusterTopology;
-      /** Standby sync authorization pushed to approved standby peers. */
-      standby?: { enabled: boolean; syncToken: string };
-      /** Current Hub execution trust mode pushed to trusted-host-v1 peers. */
-      executionTrustMode?: import("./execution-trust.js").ExecutionTrustMode;
-      /** Monotonic policy revision for execution trust mode. */
-      executionTrustModeRevision?: number;
+      type: "hub.registered"; envId: string; hubId?: string; hubSpkiSHA256?: string; hubEndpoints?: PeerConnectionEndpoint[];
+      relayConfig?: HubRelayConfigDirective; connectorsSupported?: boolean; hubInstanceId?: string;
+      streamResumeSupported?: boolean; resumedStreams?: StreamResumeState[]; closeStreams?: number[];
+      cluster?: import("./cluster.js").ClusterTopology; standby?: { enabled: boolean; syncToken: string };
+      executionTrustMode?: ExecutionTrustMode; executionTrustModeRevision?: number;
     }
+  | { type: "hub.execution_trust_mode"; mode: ExecutionTrustMode; revision?: number }
+  | { type: "hub.cluster_topology"; topology: import("./cluster.js").ClusterTopology; standby?: { enabled: boolean; syncToken: string } }
+  | { type: "hub.sync_available"; notice: import("./cluster.js").ClusterSyncAvailableNotification }
+  | { type: "hub.standby_wipe"; reason: string }
+  | { type: "hub.cluster_handover"; directive: import("./cluster.js").ClusterHandoverDirective }
   | {
-      type: "hub.execution_trust_mode";
-      mode: import("./execution-trust.js").ExecutionTrustMode;
-      revision?: number;
-    }
-  | {
-      type: "hub.cluster_topology";
-      topology: import("./cluster.js").ClusterTopology;
-      /** Optional standby authorization update pushed specifically to this peer. */
-      standby?: { enabled: boolean; syncToken: string };
-    }
-  | {
-      type: "hub.sync_available";
-      notice: import("./cluster.js").ClusterSyncAvailableNotification;
-    }
-  | {
-      type: "hub.standby_wipe";
-      reason: string;
-    }
-  | {
-      type: "hub.cluster_handover";
-      directive: import("./cluster.js").ClusterHandoverDirective;
-    }
-  | {
-      type: "hub.open_stream";
-      streamId: number;
-      daemonToken: string;
-      projectId?: string;
-      grantRevision?: number;
-      stagedTaskId?: string;
-      readOnly?: boolean;
-      workspaceDir?: string;
-      scratchDir?: string;
-      protectedPaths?: string[];
+      type: "hub.open_stream"; streamId: number; daemonToken: string; projectId?: string; grantRevision?: number;
+      stagedTaskId?: string; readOnly?: boolean; workspaceDir?: string; scratchDir?: string; protectedPaths?: string[];
       network?: { localConnectPorts?: number[]; localListenPorts?: number[]; offline?: boolean };
-      /** Explicit execution trust mode negotiated with trusted-host-v1 peers. */
-      executionMode?: import("./execution-trust.js").ExecutionTrustMode;
-      /** Per-task owner key for scoped remote stream & process-tree cleanup (trusted-host-v1 peers only). */
-      executionKey?: string;
+      executionMode?: ExecutionTrustMode; executionKey?: string;
     }
-  | {
-      type: "hub.stream_ack";
-      streamId: number;
-      rxSeq: number;
-    }
-  | {
-      type: "hub.close_stream";
-      streamId: number;
-    }
-  | {
-      type: "hub.ping";
-      ts: number;
-    };
+  | { type: "hub.stream_ack"; streamId: number; rxSeq: number }
+  | { type: "hub.close_stream"; streamId: number }
+  | { type: "hub.ping"; ts: number };
 
 export type EnvToHubMessage = EnvToHubControlMessage;
 export type HubToEnvMessage = HubToEnvControlMessage;
@@ -513,17 +270,10 @@ export function encodeStreamChunk(streamId: number, chunk: Uint8Array): Buffer {
   return Buffer.concat([header, chunk]);
 }
 
-export function decodeStreamChunk(raw: Buffer | Uint8Array): {
-  streamId: number;
-  payload: Buffer;
-} {
+export function decodeStreamChunk(raw: Buffer | Uint8Array): { streamId: number; payload: Buffer } {
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-  if (buf.byteLength < 4) {
-    throw new Error(`Invalid binary stream frame length: ${buf.byteLength}`);
-  }
-  const streamId = buf.readUInt32BE(0);
-  const payload = buf.subarray(4);
-  return { streamId, payload };
+  if (buf.byteLength < 4) throw new Error(`Invalid binary stream frame length: ${buf.byteLength}`);
+  return { streamId: buf.readUInt32BE(0), payload: buf.subarray(4) };
 }
 
 export function encodeSequencedStreamChunk(streamId: number, seq: number, chunk: Uint8Array): Buffer {
@@ -533,17 +283,8 @@ export function encodeSequencedStreamChunk(streamId: number, seq: number, chunk:
   return Buffer.concat([header, chunk]);
 }
 
-export function decodeSequencedStreamChunk(raw: Buffer | Uint8Array): {
-  streamId: number;
-  seq: number;
-  payload: Buffer;
-} {
+export function decodeSequencedStreamChunk(raw: Buffer | Uint8Array): { streamId: number; seq: number; payload: Buffer } {
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-  if (buf.byteLength < 8) {
-    throw new Error(`Invalid sequenced binary stream frame length: ${buf.byteLength}`);
-  }
-  const streamId = buf.readUInt32BE(0);
-  const seq = buf.readUInt32BE(4);
-  const payload = buf.subarray(8);
-  return { streamId, seq, payload };
+  if (buf.byteLength < 8) throw new Error(`Invalid sequenced binary stream frame length: ${buf.byteLength}`);
+  return { streamId: buf.readUInt32BE(0), seq: buf.readUInt32BE(4), payload: buf.subarray(8) };
 }

@@ -1,41 +1,16 @@
-import type { KuloLanguage, RolePreset } from "./domain.js";
+import type { ChatDisplayItem, IdentityVersion, KuloLanguage, LiveStreamState, RolePreset, RoleThinkingEffort } from "./domain.js";
+import type { AppearanceCustomization } from "./appearance.js";
 
-/**
- * Legacy and localized role aliases so older transcripts, Chinese voice/chat mentions
- * (including "临时工"), env vars, or callers map cleanly when the corresponding key
- * is not explicitly present as a separate custom role ID.
- */
+// --- Built-in Worker Role Presets & Localization ---
+
 export const LEGACY_ROLE_ALIASES: Readonly<Record<string, string>> = {
-  engineer: "coder",
-  developer: "coder",
-  reviewer: "checker",
-  "code-reviewer": "checker",
-  explorer: "scout",
-  "ui-designer": "designer",
-  "临时工": "scout",
-  "侦察员": "scout",
-  "架构师": "architect",
-  "开发者": "coder",
-  "检验员": "checker",
-  "设计师": "designer",
-  "写作者": "writer",
+  engineer: "coder", developer: "coder", reviewer: "checker", "code-reviewer": "checker",
+  explorer: "scout", "ui-designer": "designer", "临时工": "scout", "侦察员": "scout",
+  "架构师": "architect", "开发者": "coder", "检验员": "checker", "设计师": "designer", "写作者": "writer",
 };
 
-/**
- * Historical V1–V3 factory text values per built-in role ID.
- * Used during settings migration so ONLY unmodified factory text fields upgrade to V4,
- * while any user-edited text or permission flag (`readOnly`, `allowSubagents`, etc.) is preserved.
- */
-export const HISTORICAL_DEFAULT_ROLE_TEXTS: Readonly<
-  Record<
-    string,
-    {
-      labels: readonly string[];
-      whenToUse: readonly string[];
-      prompts: readonly string[];
-    }
-  >
-> = {
+/** Historical V1–V3 factory text values per built-in role ID for non-destructive settings migration. */
+export const HISTORICAL_DEFAULT_ROLE_TEXTS: Readonly<Record<string, { labels: readonly string[]; whenToUse: readonly string[]; prompts: readonly string[] }>> = {
   scout: {
     labels: ["临时工", "侦察员", "Scout", "Explorer"],
     whenToUse: [
@@ -117,259 +92,140 @@ export const HISTORICAL_DEFAULT_ROLE_TEXTS: Readonly<
 };
 
 export function resolveRolePresetFromPool(
-  roles: Readonly<Record<string, RolePreset>>,
-  requestedRole?: string,
-  fallbackId = "coder",
+  roles: Readonly<Record<string, RolePreset>>, requestedRole?: string, fallbackId = "coder",
 ): { roleId: string; preset: RolePreset | undefined } {
   const clean = requestedRole?.trim();
   if (clean) {
-    if (roles[clean]) {
-      return { roleId: clean, preset: roles[clean] };
-    }
+    if (roles[clean]) return { roleId: clean, preset: roles[clean] };
     const aliased = LEGACY_ROLE_ALIASES[clean];
-    if (aliased && roles[aliased]) {
-      return { roleId: aliased, preset: roles[aliased] };
-    }
-    return { roleId: clean, preset: undefined };
+    return aliased && roles[aliased] ? { roleId: aliased, preset: roles[aliased] } : { roleId: clean, preset: undefined };
   }
-
-  if (roles[fallbackId] && roles[fallbackId]!.enabled !== false) {
-    return { roleId: fallbackId, preset: roles[fallbackId] };
-  }
-  if (roles.engineer && roles.engineer.enabled !== false) {
-    return { roleId: "engineer", preset: roles.engineer };
-  }
+  if (roles[fallbackId] && roles[fallbackId]!.enabled !== false) return { roleId: fallbackId, preset: roles[fallbackId] };
+  if (roles.engineer && roles.engineer.enabled !== false) return { roleId: "engineer", preset: roles.engineer };
   const firstEnabled = Object.values(roles).find((r) => r.enabled !== false);
-  if (firstEnabled) {
-    return { roleId: firstEnabled.id, preset: firstEnabled };
-  }
-  return { roleId: fallbackId, preset: roles[fallbackId] };
+  return firstEnabled ? { roleId: firstEnabled.id, preset: firstEnabled } : { roleId: fallbackId, preset: roles[fallbackId] };
 }
 
-export interface BuiltinRoleTexts {
-  label: string;
-  whenToUse: string;
-  prompt: string;
-}
+export interface BuiltinRoleTexts { label: string; whenToUse: string; prompt: string }
 
 export const BUILTIN_ROLE_TEXTS: Readonly<Record<string, Readonly<Record<KuloLanguage, BuiltinRoleTexts>>>> = {
   scout: {
-    en: {
-      label: "Scout",
-      whenToUse:
-        "Fast codebase reconnaissance, call-chain tracing, and primary-source web verification.",
-      prompt:
-        "Focus on fast, high-signal reconnaissance and fact-finding. Locate implementations, trace call chains, and check primary external sources when needed. Deliver concise conclusions with exact file paths, symbols, line numbers, and core mechanics rather than raw search logs or code dumps.",
-    },
-    "zh-CN": {
-      label: "侦察员",
-      whenToUse:
-        "快速检索代码、追踪调用链与联网核实一手资料。",
-      prompt:
-        "专注于快速、高信噪比的代码侦察与事实核查。定位实现、追踪调用链，并在需要时核实外部一手资料。交付精炼结论，附上精确文件路径、符号、行号与核心机制说明，而非原始搜索日志或大段代码堆砌。",
-    },
+    en: { label: "Scout", whenToUse: "Fast codebase reconnaissance, call-chain tracing, and primary-source web verification.", prompt: "Focus on fast, high-signal reconnaissance and fact-finding. Locate implementations, trace call chains, and check primary external sources when needed. Deliver concise conclusions with exact file paths, symbols, line numbers, and core mechanics rather than raw search logs or code dumps." },
+    "zh-CN": { label: "侦察员", whenToUse: "快速检索代码、追踪调用链与联网核实一手资料。", prompt: "专注于快速、高信噪比的代码侦察与事实核查。定位实现、追踪调用链，并在需要时核实外部一手资料。交付精炼结论，附上精确文件路径、符号、行号与核心机制说明，而非原始搜索日志或大段代码堆砌。" },
   },
   architect: {
-    en: {
-      label: "Architect",
-      whenToUse:
-        "Unclear boundaries, cross-module design, multi-source conflict adjudication, compliance trade-offs, and multi-role coordination.",
-      prompt:
-        "Inspect existing code, primary evidence, dependencies, and constraints before proposing a design or verdict, separating verified facts from assumptions. Favor the minimum viable architecture: resolve conflicting sources explicitly, define goals and non-goals, interfaces and data contracts, compatibility/migration steps, edge risks, and concrete verification steps without speculative over-engineering.",
-    },
-    "zh-CN": {
-      label: "架构师",
-      whenToUse:
-        "需求边界不清、跨模块设计、多源冲突证据裁决、复杂规则权衡及多角色协作统筹。",
-      prompt:
-        "提出方案或裁决前先核实现有代码、一手证据、依赖与约束，严格区分已验证事实与假设。遵循最小可行架构原则：显式裁决冲突来源，明确目标与非目标、接口与数据契约、兼容迁移步骤、边界风险及可执行的验证步骤，避免脱离证据的过度设计。",
-    },
+    en: { label: "Architect", whenToUse: "Unclear boundaries, cross-module design, multi-source conflict adjudication, compliance trade-offs, and multi-role coordination.", prompt: "Inspect existing code, primary evidence, dependencies, and constraints before proposing a design or verdict, separating verified facts from assumptions. Favor the minimum viable architecture: resolve conflicting sources explicitly, define goals and non-goals, interfaces and data contracts, compatibility/migration steps, edge risks, and concrete verification steps without speculative over-engineering." },
+    "zh-CN": { label: "架构师", whenToUse: "需求边界不清、跨模块设计、多源冲突证据裁决、复杂规则权衡及多角色协作统筹。", prompt: "提出方案或裁决前先核实现有代码、一手证据、依赖与约束，严格区分已验证事实与假设。遵循最小可行架构原则：显式裁决冲突来源，明确目标与非目标、接口与数据契约、兼容迁移步骤、边界风险及可执行的验证步骤，避免脱离证据的过度设计。" },
   },
   coder: {
-    en: {
-      label: "Coder",
-      whenToUse:
-        "Feature implementation, bug fixes, scripted data/log parsing, quantitative reconciliation, structured output, and build/test checks.",
-      prompt:
-        "Read target modules, schemas, and primary files before acting. Make minimal, clean changes or write deterministic verification scripts for quantitative reconciliation, log parsing, and structured file generation while preserving compatibility and security boundaries. Write or update targeted tests and run relevant checks to verify outputs.",
-    },
-    "zh-CN": {
-      label: "开发者",
-      whenToUse:
-        "范围明确的功能实现、多文件修改、缺陷修复、脚本化数据/日志解析与定量对账计算、严格结构化输出及构建测试验证。",
-      prompt:
-        "动手前先阅读目标模块、数据格式与一手文件。做最小、干净的修改，或编写确定性脚本完成定量对账、日志解析与严格结构化产物生成，同时守护兼容性与安全边界。编写或更新针对性测试，并运行相关校验命令核实结果。",
-    },
+    en: { label: "Coder", whenToUse: "Feature implementation, bug fixes, scripted data/log parsing, quantitative reconciliation, structured output, and build/test checks.", prompt: "Read target modules, schemas, and primary files before acting. Make minimal, clean changes or write deterministic verification scripts for quantitative reconciliation, log parsing, and structured file generation while preserving compatibility and security boundaries. Write or update targeted tests and run relevant checks to verify outputs." },
+    "zh-CN": { label: "开发者", whenToUse: "范围明确的功能实现、多文件修改、缺陷修复、脚本化数据/日志解析与定量对账计算、严格结构化输出及构建测试验证。", prompt: "动手前先阅读目标模块、数据格式与一手文件。做最小、干净的修改，或编写确定性脚本完成定量对账、日志解析与严格结构化产物生成，同时守护兼容性与安全边界。编写或更新针对性测试，并运行相关校验命令核实结果。" },
   },
   checker: {
-    en: {
-      label: "Checker",
-      whenToUse:
-        "Read-only defect review, edge-case & quantitative audit, security/privacy verification, and final acceptance.",
-      prompt:
-        "Audit target changes, codebases, or deliverables independently without modifying workspace files. On large audits, maintain a checklist and evidence notes in the scratch directory so context compaction never drops coverage. Prioritize real correctness bugs, quantitative discrepancies, race conditions, security/privacy gaps, regressions, and missing coverage; group findings by severity (high, medium, low) with exact locations, trigger conditions, and fix directions.",
-    },
-    "zh-CN": {
-      label: "检验员",
-      whenToUse:
-        "在不改动工作区源码的前提下进行独立缺陷复核、边界与数值审计、安全隐私合规检查及交付物验收。",
-      prompt:
-        "在不修改工作区文件的前提下独立审视目标变更、代码库或交付产物。大型复核时在草稿目录维护核查清单与证据笔记，防止上下文压缩遗漏覆盖面。优先聚焦真实的正确性缺陷、数值核对偏差、并发竞态、安全隐私缺口、回归与覆盖缺失；按严重程度（高、中、低）分级给出精确位置、触发条件与修复方向。",
-    },
+    en: { label: "Checker", whenToUse: "Read-only defect review, edge-case & quantitative audit, security/privacy verification, and final acceptance.", prompt: "Audit target changes, codebases, or deliverables independently without modifying workspace files. On large audits, maintain a checklist and evidence notes in the scratch directory so context compaction never drops coverage. Prioritize real correctness bugs, quantitative discrepancies, race conditions, security/privacy gaps, regressions, and missing coverage; group findings by severity (high, medium, low) with exact locations, trigger conditions, and fix directions." },
+    "zh-CN": { label: "检验员", whenToUse: "在不改动工作区源码的前提下进行独立缺陷复核、边界与数值审计、安全隐私合规检查及交付物验收。", prompt: "在不修改工作区文件的前提下独立审视目标变更、代码库或交付产物。大型复核时在草稿目录维护核查清单与证据笔记，防止上下文压缩遗漏覆盖面。优先聚焦真实的正确性缺陷、数值核对偏差、并发竞态、安全隐私缺口、回归与覆盖缺失；按严重程度（高、中、低）分级给出精确位置、触发条件与修复方向。" },
   },
   designer: {
-    en: {
-      label: "Designer",
-      whenToUse:
-        "UI/UX layout, visual hierarchy, styling tokens, motion polish, and interactive HTML/component design.",
-      prompt:
-        "Establish clear visual hierarchy, spacing rhythm, typography, and theme consistency before building, consulting any listed design skills when available. Check contrast in both light and dark modes, narrow-viewport responsiveness, keyboard focus, reduced motion, and complete interactive states (default, hover, focus, loading, empty, error); verify UI code changes with relevant typecheck or build checks.",
-    },
-    "zh-CN": {
-      label: "设计师",
-      whenToUse:
-        "UI/UX 布局、视觉层级、样式 token、动效打磨以及交互式 HTML 与组件设计。",
-      prompt:
-        "动手构建前先确立清晰的视觉层级、间距节奏、排版与主题一致性，并按需参考可用的设计技能。核查明暗模式对比度、窄屏响应式、键盘焦点、减弱动效以及完整交互状态（默认、悬停、聚焦、加载、空态、错误）；涉及界面代码改动时通过类型检查或构建验证。",
-    },
+    en: { label: "Designer", whenToUse: "UI/UX layout, visual hierarchy, styling tokens, motion polish, and interactive HTML/component design.", prompt: "Establish clear visual hierarchy, spacing rhythm, typography, and theme consistency before building, consulting any listed design skills when available. Check contrast in both light and dark modes, narrow-viewport responsiveness, keyboard focus, reduced motion, and complete interactive states (default, hover, focus, loading, empty, error); verify UI code changes with relevant typecheck or build checks." },
+    "zh-CN": { label: "设计师", whenToUse: "UI/UX 布局、视觉层级、样式 token、动效打磨以及交互式 HTML 与组件设计。", prompt: "动手构建前先确立清晰的视觉层级、间距节奏、排版与主题一致性，并按需参考可用的设计技能。核查明暗模式对比度、窄屏响应式、键盘焦点、减弱动效以及完整交互状态（默认、悬停、聚焦、加载、空态、错误）；涉及界面代码改动时通过类型检查或构建验证。" },
   },
   writer: {
-    en: {
-      label: "Writer",
-      whenToUse:
-        "Prose, READMEs, and docs once facts/decisions are settled—never for debugging, math/reconciliation, log forensics, or audits (even for .txt/.md notes).",
-      prompt:
-        "Clarify audience, purpose, and structure first, grounding prose in settled facts, repository docs, or primary sources. Distinguish verified facts, inferences, and recommendations plainly rather than inventing citations. Modify only explicitly requested documentation files (or write standalone drafts in the scratch directory); never alter application source code.",
-    },
-    "zh-CN": {
-      label: "写作者",
-      whenToUse:
-        "在底层事实、数值与技术决策已确定后撰写文档、README、使用指南与说明文字；不用于代码调试、数值对账、日志取证或安全合规审查（即使产出为 .txt/.md 笔记）。",
-      prompt:
-        "先明确受众、目标与结构，基于已确定的事实、仓库文档或一手来源撰写清晰文稿。严格区分已验证事实、推断与建议，坦诚标出不确定性而不编造引用。仅修改明确要求更新的文档文件（或在草稿目录撰写独立文稿），不改动应用业务源码。",
-    },
+    en: { label: "Writer", whenToUse: "Prose, READMEs, and docs once facts/decisions are settled—never for debugging, math/reconciliation, log forensics, or audits (even for .txt/.md notes).", prompt: "Clarify audience, purpose, and structure first, grounding prose in settled facts, repository docs, or primary sources. Distinguish verified facts, inferences, and recommendations plainly rather than inventing citations. Modify only explicitly requested documentation files (or write standalone drafts in the scratch directory); never alter application source code." },
+    "zh-CN": { label: "写作者", whenToUse: "在底层事实、数值与技术决策已确定后撰写文档、README、使用指南与说明文字；不用于代码调试、数值对账、日志取证或安全合规审查（即使产出为 .txt/.md 笔记）。", prompt: "先明确受众、目标与结构，基于已确定的事实、仓库文档或一手来源撰写清晰文稿。严格区分已验证事实、推断与建议，坦诚标出不确定性而不编造引用。仅修改明确要求更新的文档文件（或在草稿目录撰写独立文稿），不改动应用业务源码。" },
   },
 };
 
-export function isFactoryRoleText(
-  roleId: string,
-  field: keyof BuiltinRoleTexts,
-  value: string,
-): boolean {
-  const texts = BUILTIN_ROLE_TEXTS[roleId];
-  if (!texts) return false;
-  return value === texts.en[field] || value === texts["zh-CN"][field];
-}
+export const isFactoryRoleText = (roleId: string, field: keyof BuiltinRoleTexts, value: string): boolean => {
+  const t = BUILTIN_ROLE_TEXTS[roleId];
+  return Boolean(t && (value === t.en[field] || value === t["zh-CN"][field]));
+};
 
-export function localizeDefaultRolePreset(
-  role: RolePreset,
-  language: KuloLanguage,
-): RolePreset {
-  const texts = BUILTIN_ROLE_TEXTS[role.id];
-  if (!texts) return role;
-  const target = texts[language];
+export function localizeDefaultRolePreset(role: RolePreset, language: KuloLanguage): RolePreset {
+  const target = BUILTIN_ROLE_TEXTS[role.id]?.[language];
+  if (!target) return role;
   const label = isFactoryRoleText(role.id, "label", role.label) ? target.label : role.label;
   const whenToUse = isFactoryRoleText(role.id, "whenToUse", role.whenToUse) ? target.whenToUse : role.whenToUse;
   const prompt = isFactoryRoleText(role.id, "prompt", role.prompt) ? target.prompt : role.prompt;
-  if (label === role.label && whenToUse === role.whenToUse && prompt === role.prompt) return role;
-  return { ...role, label, whenToUse, prompt };
+  return label === role.label && whenToUse === role.whenToUse && prompt === role.prompt ? role : { ...role, label, whenToUse, prompt };
 }
 
-export function localizeRolePresets(
-  roles: Readonly<Record<string, RolePreset>>,
-  language: KuloLanguage,
-): Record<string, RolePreset> {
-  return Object.fromEntries(
-    Object.entries(roles).map(([id, role]) => [id, localizeDefaultRolePreset(role, language)]),
-  );
-}
+export const localizeRolePresets = (roles: Readonly<Record<string, RolePreset>>, language: KuloLanguage): Record<string, RolePreset> =>
+  Object.fromEntries(Object.entries(roles).map(([id, role]) => [id, localizeDefaultRolePreset(role, language)]));
 
-/**
- * Built-in default Worker role presets for Kulo's multi-role background execution pool
- * and Worker-level Subagent delegation. Prompts state domain methodology only;
- * runtime permissions, available tools, and subagent authority are injected dynamically.
- */
+const DEFAULT_ROLE_SPECS: ReadonlyArray<readonly [string, boolean, boolean, RoleThinkingEffort]> = [
+  ["scout", true, false, "low"], ["architect", false, true, "high"], ["coder", false, true, "auto"],
+  ["checker", true, true, "high"], ["designer", false, false, "high"], ["writer", false, false, "medium"],
+];
+
 export function defaultRolePresets(language: KuloLanguage = "en"): Record<string, RolePreset> {
-  return {
-    scout: {
-      id: "scout",
-      ...BUILTIN_ROLE_TEXTS.scout![language],
-      enabled: true,
-      readOnly: true,
-      allowSubagents: false,
-      thinkingLevel: "low",
-    },
-    architect: {
-      id: "architect",
-      ...BUILTIN_ROLE_TEXTS.architect![language],
-      enabled: true,
-      readOnly: false,
-      allowSubagents: true,
-      thinkingLevel: "high",
-    },
-    coder: {
-      id: "coder",
-      ...BUILTIN_ROLE_TEXTS.coder![language],
-      enabled: true,
-      readOnly: false,
-      allowSubagents: true,
-      thinkingLevel: "auto",
-    },
-    checker: {
-      id: "checker",
-      ...BUILTIN_ROLE_TEXTS.checker![language],
-      enabled: true,
-      readOnly: true,
-      allowSubagents: true,
-      thinkingLevel: "high",
-    },
-    designer: {
-      id: "designer",
-      ...BUILTIN_ROLE_TEXTS.designer![language],
-      enabled: true,
-      readOnly: false,
-      allowSubagents: false,
-      thinkingLevel: "high",
-    },
-    writer: {
-      id: "writer",
-      ...BUILTIN_ROLE_TEXTS.writer![language],
-      enabled: true,
-      readOnly: false,
-      allowSubagents: false,
-      thinkingLevel: "medium",
-    },
-  };
+  return Object.fromEntries(DEFAULT_ROLE_SPECS.map(([id, readOnly, allowSubagents, thinkingLevel]) => [
+    id, { id, ...BUILTIN_ROLE_TEXTS[id]![language], enabled: true, readOnly, allowSubagents, thinkingLevel },
+  ]));
 }
 
-export function areInternalRolesAtDefaults(
-  roles: Readonly<Record<string, RolePreset>>,
-): boolean {
-  const defaults = defaultRolePresets("en");
-  const defaultKeys = Object.keys(defaults);
-  const roleKeys = Object.keys(roles);
-  if (roleKeys.length !== defaultKeys.length) return false;
-  for (const id of defaultKeys) {
-    const raw = roles[id];
-    const def = defaults[id]!;
+export function areInternalRolesAtDefaults(roles: Readonly<Record<string, RolePreset>>): boolean {
+  const defaults = defaultRolePresets("en"), defaultKeys = Object.keys(defaults);
+  if (Object.keys(roles).length !== defaultKeys.length) return false;
+  return defaultKeys.every((id) => {
+    const raw = roles[id], def = defaults[id]!;
     if (!raw || raw.external || raw.externalClientId || raw.dispatchPolicy) return false;
-    const actual = localizeDefaultRolePreset(raw, "en");
-    if (
-      actual.id !== def.id ||
-      actual.label !== def.label ||
-      actual.whenToUse !== def.whenToUse ||
-      actual.prompt !== def.prompt ||
-      (actual.enabled ?? true) !== (def.enabled ?? true) ||
-      Boolean(actual.readOnly) !== Boolean(def.readOnly) ||
-      Boolean(actual.allowSubagents) !== Boolean(def.allowSubagents) ||
-      (actual.provider?.trim() || undefined) !== def.provider ||
-      (actual.modelId?.trim() || undefined) !== def.modelId ||
-      (actual.serviceTier?.trim() || undefined) !== def.serviceTier ||
-      (actual.thinkingLevel ?? "auto") !== (def.thinkingLevel ?? "auto") ||
-      Boolean(actual.escalationModel)
-    ) {
-      return false;
-    }
-  }
-  return true;
+    const a = localizeDefaultRolePreset(raw, "en");
+    return a.id === def.id && a.label === def.label && a.whenToUse === def.whenToUse && a.prompt === def.prompt
+      && (a.enabled ?? true) === (def.enabled ?? true) && Boolean(a.readOnly) === Boolean(def.readOnly)
+      && Boolean(a.allowSubagents) === Boolean(def.allowSubagents)
+      && (a.provider?.trim() || undefined) === def.provider && (a.modelId?.trim() || undefined) === def.modelId
+      && (a.serviceTier?.trim() || undefined) === def.serviceTier
+      && (a.thinkingLevel ?? "auto") === (def.thinkingLevel ?? "auto") && !a.escalationModel;
+  });
+}
+
+// --- Personality & Relationship Settings ---
+
+export interface RelationshipUpdateSettings { enabled: boolean; intervalDays: number }
+export interface PersonalitySettings { relationshipUpdate: RelationshipUpdateSettings; recentWorkEnabled: boolean }
+export interface RelationshipUpdateStatus {
+  lastCheckedAt: number | null; lastUpdatedAt: number | null; nextRunAt: number | null;
+  lastResult: "never" | "unchanged" | "updated" | "skipped" | "error"; lastError?: string;
+}
+export interface IdentityProposal { id: string; content: string; summary: string; expected: IdentityVersion }
+export interface PersonalitySnapshot {
+  revision: number; settings: PersonalitySettings;
+  relationshipStatus: RelationshipUpdateStatus; identityProposal: IdentityProposal | null;
+}
+export interface PersonalitySettingsRequest extends PersonalitySettings { expectedRevision: number }
+export interface RelationshipWriteRequest { expected: IdentityVersion; content: string; summary: string }
+export interface RelationshipRollbackRequest { expected: IdentityVersion; backupId: string; summary: string }
+export interface RecentWorkSnapshot { enabled: boolean; content: string; revision: string; topicId?: string; projectId?: string }
+
+// --- Settings Assistant ---
+
+export const SETTINGS_ASSISTANT_MODULES = [
+  "models", "workers", "identity", "machines", "appearance", "capabilities", "connections", "permissions", "schedules", "archives",
+] as const;
+export type SettingsAssistantModule = (typeof SETTINGS_ASSISTANT_MODULES)[number];
+export type SettingsAssistantAppearance = "system" | "light" | "dark";
+export const SETTINGS_ASSISTANT_INTENTS = [
+  "add-api", "add-oauth", "edit-identity", "configure-memory", "add-connection", "add-ssh-credential", "add-device", "join-device",
+] as const;
+export type SettingsAssistantIntent = (typeof SETTINGS_ASSISTANT_INTENTS)[number];
+export type SettingsAssistantDecision = "confirm" | "reject" | "undo" | "client-applied" | "client-failed";
+
+export interface SettingsAssistantContext {
+  module: SettingsAssistantModule; active?: boolean; pageGeneration?: number; hasUnsavedChanges: boolean;
+  appearance: SettingsAssistantAppearance; appearanceCustomization?: AppearanceCustomization | null; clientId: string;
+  target?: { kind: "capability" | "skill" | "connection" | "extension" | "external-agent"; id: string };
+}
+export interface SettingsAssistantAction {
+  id: string; kind: "settings" | "appearance" | "appearance-customization" | "navigate";
+  title: string; description?: string; changes: string[];
+  status: "pending" | "submitted" | "applied" | "rejected" | "undone" | "failed";
+  requiresConfirmation: boolean; canUndo: boolean; error?: string; historical?: boolean; clientId?: string;
+  fromMainChat?: boolean; appearance?: SettingsAssistantAppearance; previousAppearance?: SettingsAssistantAppearance;
+  customization?: AppearanceCustomization; previousCustomization?: AppearanceCustomization | null;
+  module?: SettingsAssistantModule; intent?: SettingsAssistantIntent; clientOperation?: "leave-device" | "join-device";
+}
+export interface SettingsAssistantConversation { topicId: string; title: string; createdAt: number; updatedAt: number; module?: SettingsAssistantModule }
+export interface SettingsAssistantSnapshot {
+  topicId: string | null; messages: ChatDisplayItem[]; live: LiveStreamState;
+  actions: SettingsAssistantAction[]; conversations: SettingsAssistantConversation[];
 }
