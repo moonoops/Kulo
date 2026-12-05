@@ -1,172 +1,90 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const CMD_EXT_RE = /\.(?:cmd|bat)$/i;
+const NPM_SHIM_JS_RE = /"(?:%dp0%[\\/]+|%~dp0[\\/]*?)([^"\r\n]+?\.(?:c?js|mjs))"/gi;
 export const WINDOWS_CORE_ENV_KEYS = [
-  "SystemRoot",
-  "SYSTEMROOT",
-  "WINDIR",
-  "USERPROFILE",
-  "APPDATA",
-  "LOCALAPPDATA",
-  "TEMP",
-  "TMP",
-  "COMSPEC",
-  "ComSpec",
-  "PATHEXT",
+  "SystemRoot", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA",
+  "LOCALAPPDATA", "TEMP", "TMP", "COMSPEC", "ComSpec", "PATHEXT",
 ] as const;
 
+export interface CrossPlatformSpawnSpec {
+  command: string; args: string[]; windowsVerbatimArguments?: boolean; windowsHide: true;
+}
+
 export function preserveWindowsCoreEnv(
-  target: NodeJS.ProcessEnv,
-  source: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
+  target: NodeJS.ProcessEnv, source: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   if (platform !== "win32") return target;
-  for (const key of WINDOWS_CORE_ENV_KEYS) {
-    if (target[key] === undefined && source[key] !== undefined) {
-      target[key] = source[key];
-    }
-  }
+  for (const key of WINDOWS_CORE_ENV_KEYS) if (target[key] === undefined && source[key] !== undefined) target[key] = source[key];
   return target;
 }
 
 export function quoteWindowsCmdArg(arg: string): string {
-  if (/[\0\r\n]/.test(arg)) {
-    throw new Error("Windows command argument cannot contain NUL or newline characters");
-  }
-  if (/%[A-Za-z_][A-Za-z0-9_]*%|%~/.test(arg)) {
-    throw new Error("Windows command argument cannot contain cmd.exe variable expansion sequences");
-  }
+  if (/[\0\r\n]/.test(arg)) throw new Error("Windows command argument cannot contain NUL or newline characters");
+  if (/%[A-Za-z_][A-Za-z0-9_]*%|%~/.test(arg)) throw new Error("Windows command argument cannot contain cmd.exe variable expansion sequences");
   if (arg === "") return '""';
   if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
-  const escaped = arg
-    .replace(/(\\*)"/g, '$1$1""')
-    .replace(/(\\+)$/, "$1$1");
-  return `"${escaped}"`;
+  return `"${arg.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, "$1$1")}"`;
 }
 
-function locateWindowsCmdPath(
-  cmdPath: string,
-  envPath?: string,
-  platform: NodeJS.Platform = process.platform,
-): string | undefined {
+const isRegularFile = (filePath: string): boolean => {
+  try { return fs.lstatSync(filePath).isFile(); } catch { return false; }
+};
+
+function locateWindowsCmdPath(cmdPath: string, envPath?: string, platform: NodeJS.Platform = process.platform): string | undefined {
   if (/[\\/]/.test(cmdPath)) return cmdPath;
   const rawPath = envPath ?? process.env.PATH ?? process.env.Path ?? "";
-  if (!rawPath) return undefined;
-  const delimiter = platform === "win32" ? ";" : path.delimiter;
-  for (const entry of rawPath.split(delimiter)) {
+  for (const entry of rawPath.split(platform === "win32" ? ";" : path.delimiter)) {
     const trimmed = entry.trim().replace(/^"(.*)"$/, "$1");
-    if (!trimmed) continue;
-    const candidate = path.join(trimmed, cmdPath);
-    try {
-      if (fs.lstatSync(candidate).isFile()) return candidate;
-    } catch {
-      // Try next PATH entry
-    }
+    if (trimmed && isRegularFile(path.join(trimmed, cmdPath))) return path.join(trimmed, cmdPath);
   }
   return undefined;
 }
 
-/**
- * Inspects standard npm/pnpm `.cmd` shims (`"%dp0%\..."` / `"%~dp0\..."`) and returns
- * the underlying JS entrypoint when it resolves cleanly inside the shim's directory tree.
- * Executing that JS file directly with `process.execPath` avoids Node 22+ CVE-2024-27980 `EINVAL`
- * without invoking `cmd.exe`.
- */
+/** Resolves npm/pnpm `.cmd` shims to their JS entry to avoid Node 22+ CVE-2024-27980 `EINVAL`. */
 export function resolveWindowsNpmCmdTarget(
-  cmdPath: string,
-  options: { envPath?: string; platform?: NodeJS.Platform } = {},
+  cmdPath: string, options: { envPath?: string; platform?: NodeJS.Platform } = {},
 ): { scriptPath: string } | undefined {
-  if (!/\.(?:cmd|bat)$/i.test(cmdPath)) return undefined;
-  const actualCmdPath = locateWindowsCmdPath(cmdPath, options.envPath, options.platform ?? "win32");
-  if (!actualCmdPath) return undefined;
+  if (!CMD_EXT_RE.test(cmdPath)) return undefined;
+  const actual = locateWindowsCmdPath(cmdPath, options.envPath, options.platform ?? "win32");
+  if (!actual) return undefined;
   let content: string;
   try {
-    const stat = fs.lstatSync(actualCmdPath);
+    const stat = fs.lstatSync(actual);
     if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
-    content = fs.readFileSync(actualCmdPath, "utf8");
-  } catch {
-    return undefined;
-  }
-  const baseDir = path.dirname(actualCmdPath);
-  const matches = [
-    ...content.matchAll(/"(?:%dp0%[\\/]+|%~dp0[\\/]*?)([^"\r\n]+?\.(?:c?js|mjs))"/gi),
-  ];
-  for (const match of matches) {
+    content = fs.readFileSync(actual, "utf8");
+  } catch { return undefined; }
+  const baseDir = path.dirname(actual);
+  for (const match of content.matchAll(NPM_SHIM_JS_RE)) {
     const relative = match[1]?.replace(/\\/g, path.sep);
-    if (!relative) continue;
-    const candidate = path.resolve(baseDir, relative);
-    try {
-      if (fs.lstatSync(candidate).isFile()) {
-        return { scriptPath: candidate };
-      }
-    } catch {
-      // Try next match
-    }
+    if (relative && isRegularFile(path.resolve(baseDir, relative))) return { scriptPath: path.resolve(baseDir, relative) };
   }
   return undefined;
 }
 
-export interface CrossPlatformSpawnSpec {
-  command: string;
-  args: string[];
-  windowsVerbatimArguments?: boolean;
-  windowsHide: true;
-}
-
-/**
- * Prepares safe spawn arguments across platforms, handling Windows `.cmd`/`.bat`
- * execution under Node 22+ (`CVE-2024-27980`, where `shell: false` throws `EINVAL`).
- */
+/** Prepares safe cross-platform spawn args, handling Windows `.cmd`/`.bat` under Node 22+. */
 export function resolveCrossPlatformSpawn(
-  command: string,
-  args: readonly string[],
-  options: {
-    platform?: NodeJS.Platform;
-    execPath?: string;
-    comSpec?: string;
-    env?: NodeJS.ProcessEnv;
-  } = {},
+  command: string, args: readonly string[],
+  options: { platform?: NodeJS.Platform; execPath?: string; comSpec?: string; env?: NodeJS.ProcessEnv } = {},
 ): CrossPlatformSpawnSpec {
   const platform = options.platform ?? process.platform;
-  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(command)) {
-    return { command, args: [...args], windowsHide: true };
-  }
+  if (platform !== "win32" || !CMD_EXT_RE.test(command)) return { command, args: [...args], windowsHide: true };
   const envPath = options.env?.PATH ?? options.env?.Path ?? process.env.PATH ?? process.env.Path;
   const resolvedJs = resolveWindowsNpmCmdTarget(command, { envPath, platform });
-  if (resolvedJs) {
-    return {
-      command: options.execPath ?? process.execPath,
-      args: [resolvedJs.scriptPath, ...args],
-      windowsHide: true,
-    };
-  }
+  if (resolvedJs) return { command: options.execPath ?? process.execPath, args: [resolvedJs.scriptPath, ...args], windowsHide: true };
   const comSpec = options.comSpec ?? options.env?.ComSpec ?? options.env?.COMSPEC ?? process.env.ComSpec ?? process.env.COMSPEC ?? "cmd.exe";
   const commandLine = `${quoteWindowsCmdArg(command)} ${args.map(quoteWindowsCmdArg).join(" ")}`.trim();
-  return {
-    command: comSpec,
-    args: ["/d", "/s", "/v:off", "/c", `"${commandLine}"`],
-    windowsVerbatimArguments: true,
-    windowsHide: true,
-  };
+  return { command: comSpec, args: ["/d", "/s", "/v:off", "/c", `"${commandLine}"`], windowsVerbatimArguments: true, windowsHide: true };
 }
 
-/**
- * On Windows, explicitly resolves `%SystemRoot%\System32\tar.exe` (bsdtar) so Git for Windows'
- * GNU `tar.exe` does not misinterpret `C:\...` paths as remote `host:file` specs.
- */
-export function resolveSystemTarExecutable(
-  platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
+/** Resolves `%SystemRoot%\System32\tar.exe` (bsdtar) on Windows to avoid Git GNU tar drive quirks. */
+export function resolveSystemTarExecutable(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
   if (platform !== "win32") return "tar";
   const root = env.SystemRoot ?? env.SYSTEMROOT;
   if (root) {
     const candidate = path.win32.join(root, "System32", "tar.exe");
-    try {
-      if (fs.existsSync(candidate)) return candidate;
-    } catch {
-      // Fall back to PATH lookup
-    }
+    try { if (fs.existsSync(candidate)) return candidate; } catch { /* fallback */ }
   }
   return "tar.exe";
 }

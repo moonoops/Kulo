@@ -2,248 +2,132 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import type { StagedWorkspaceApplyResult, StagedWorkspaceDiffDetail, StagedWorkspaceDiffSummary } from "@kulo/protocol";
+import type { StagedWorkspaceApplyResult, StagedWorkspaceDiffDetail } from "@kulo/protocol";
+import { isWithinCanonicalDir, safeChmodSync } from "./platform-fs.js";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
-import { isAutoExecSensitivePath } from "./staged-workspace-policy.js";
-import { buildParentDirSet, evictStagedStatCache, getStagedStatCache, setStagedStatCache } from "./staged-workspace-cache.js";
 
 export interface ManifestEntry {
-  sha256: string;
-  size: number;
-  mode: number;
-  binary: boolean;
-  symlinkTarget?: string;
-  kind?: "file" | "dir" | "symlink";
-  mtimeMs?: number;
-  mtimeNs?: string;
-  ino?: number;
-  manifestVersion?: number;
+  sha256: string; size: number; mode: number; binary: boolean; symlinkTarget?: string;
+  kind?: "file" | "dir" | "symlink"; mtimeMs?: number; mtimeNs?: string; ino?: number; manifestVersion?: number;
 }
-
 export type WorkspaceManifest = Record<string, ManifestEntry>;
+export interface CloneStagedWorkspaceOptions {
+  onWarning?: (message: string) => void; maxNonCowBytes?: number; maxNonCowFiles?: number; forceNonCow?: boolean;
+}
 
 export const SAFE_HOST_GIT_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"] as const;
-
-export function safeHostGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return {
-    ...baseEnv,
-    GIT_CONFIG_NOSYSTEM: "1",
-  };
-}
-
-const MANIFEST_VERSION = 2;
-const HARD_IGNORED_NAMES = new Set([".git", ".kulo-env", "node_modules", ".DS_Store"]);
-const DEFAULT_BUILD_CACHE_DIRS = new Set([
-  "dist",
-  "coverage",
-  "target",
-  ".next",
-  ".nuxt",
-  ".turbo",
-  ".parcel-cache",
-  ".vite",
-  ".pytest_cache",
-  ".mypy_cache",
-  ".ruff_cache",
-  "__pycache__",
-  ".venv",
-]);
-const DEFAULT_BUILD_CACHE_FILE_SUFFIXES = [".tsbuildinfo", ".pyc", ".pyo"];
-const MAX_TEXT_DIFF_FILE_BYTES = 512 * 1024;
-const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
-const STAT_CACHE_RACY_WINDOW_MS = 2000;
-
 export const STAGED_NON_COW_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 export const STAGED_NON_COW_MAX_FILES = 50_000;
+export const safeHostGitEnv = (base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv =>
+  ({ ...base, GIT_CONFIG_NOSYSTEM: "1" });
+
+const VER = 2;
+const HARD_IGNORED = new Set([".git", ".kulo-env", "node_modules", ".DS_Store"]);
+const CACHE_DIRS = new Set("dist coverage target .next .nuxt .turbo .parcel-cache .vite .pytest_cache .mypy_cache .ruff_cache __pycache__ .venv".split(" "));
+const CACHE_SUFFIXES = [".tsbuildinfo", ".pyc", ".pyo"];
+const LIFECYCLE_KEYS = new Set("preinstall install postinstall prepare prepublish prepublishOnly prepack postpack preuninstall uninstall postuninstall preversion version postversion".split(" "));
+const AUTO_EXEC_RE = /(?:^|\/)(?:\.husky|\.vscode|\.github\/workflows)(?:\/|$)|(?:^|\/)(?:\.envrc|agents(?:\.override)?\.md|claude\.md)$/i;
+const FICLONE_UNSUPPORTED = new Set(["ENOTSUP", "EXDEV", "EOPNOTSUPP", "EINVAL", "ENOSYS"]);
+const HASH_CHUNK = 64 * 1024;
+const MAX_DIFF_FILE = 512 * 1024;
 
 export class StagedWorkspaceConflictError extends Error {
   readonly code = "staged_workspace_conflict";
+  readonly name = "StagedWorkspaceConflictError";
   constructor(readonly conflictFiles: string[]) {
     super(`目标项目目录在任务执行期间发生了并发修改，存在冲突文件：${conflictFiles.join(", ")}`);
-    this.name = "StagedWorkspaceConflictError";
   }
 }
-
 export class StagedWorkspaceOversizedError extends Error {
   readonly code = "staged_workspace_oversized";
-  constructor(
-    readonly details: {
-      totalBytes: number;
-      totalFiles: number;
-      maxBytes: number;
-      maxFiles: number;
-    },
-  ) {
-    const mb = Math.round(details.totalBytes / (1024 * 1024));
-    const maxMb = Math.round(details.maxBytes / (1024 * 1024));
-    super(
-      `当前文件系统不支持写时复制克隆，且项目非构建缓存文件体积过大（约 ${mb} MiB / ${details.totalFiles} 个文件，上限 ${maxMb} MiB / ${details.maxFiles} 个文件）。`,
-    );
-    this.name = "StagedWorkspaceOversizedError";
+  readonly name = "StagedWorkspaceOversizedError";
+  constructor(readonly details: { totalBytes: number; totalFiles: number; maxBytes: number; maxFiles: number }) {
+    super(`当前文件系统不支持写时复制克隆，且项目非构建缓存文件体积过大（约 ${Math.round(details.totalBytes / 1048576)} MiB / ${details.totalFiles} 个文件，上限 ${Math.round(details.maxBytes / 1048576)} MiB / ${details.maxFiles} 个文件）。`);
   }
 }
 
-interface GitignoreRule {
-  baseDir: string;
-  negated: boolean;
-  dirOnly: boolean;
-  anchored: boolean;
-  regex: RegExp;
+const statCaches = new Map<string, WorkspaceManifest>();
+const cacheKey = (dir: string) => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
+function touchStatCache(dir: string, next?: WorkspaceManifest): WorkspaceManifest | undefined {
+  const key = cacheKey(dir), entry = next ?? statCaches.get(key);
+  if (!entry) return undefined;
+  statCaches.delete(key);
+  statCaches.set(key, entry);
+  if (statCaches.size > 64) statCaches.delete(statCaches.keys().next().value!);
+  return entry;
 }
-
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function globToRegexSource(glob: string): string {
-  let out = "";
-  let i = 0;
-  while (i < glob.length) {
-    const ch = glob[i]!;
-    if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        if (glob[i + 2] === "/") {
-          out += "(?:.*/)?";
-          i += 3;
-        } else {
-          out += ".*";
-          i += 2;
-        }
-      } else {
-        out += "[^/]*";
-        i += 1;
-      }
-    } else if (ch === "?") {
-      out += "[^/]";
-      i += 1;
-    } else if (ch === "[") {
-      const close = glob.indexOf("]", i + 1);
-      if (close > i + 1) {
-        const body = glob.slice(i + 1, close).replace(/^!/, "^");
-        out += `[${body}]`;
-        i = close + 1;
-      } else {
-        out += "\\[";
-        i += 1;
-      }
-    } else {
-      out += escapeRegexChar(ch);
-      i += 1;
-    }
+const evictStatCache = (dir: string) => { statCaches.delete(cacheKey(dir)); statCaches.delete(path.resolve(dir)); };
+const toPosix = (rel: string) => rel.split(path.sep).join("/");
+function parentDirSet(manifest: WorkspaceManifest): Set<string> {
+  const parents = new Set<string>();
+  for (const key of Object.keys(manifest)) {
+    for (let i = key.indexOf("/"); i >= 0; i = key.indexOf("/", i + 1)) parents.add(key.slice(0, i));
   }
-  return out;
+  return parents;
 }
-
-function parseGitignoreFile(filePath: string, baseDir: string): GitignoreRule[] {
-  let raw = "";
+function lifecycleScripts(filePath?: string): Record<string, string> | null {
+  if (!filePath || !fs.existsSync(filePath)) return {};
   try {
-    const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.size > 512 * 1024) return [];
-    raw = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return [];
-  }
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as { scripts?: unknown } | null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (!raw.scripts || typeof raw.scripts !== "object" || Array.isArray(raw.scripts)) return {};
+    return Object.fromEntries(Object.entries(raw.scripts as Record<string, unknown>).filter(([k, v]) => LIFECYCLE_KEYS.has(k) && typeof v === "string")) as Record<string, string>;
+  } catch { return null; }
+}
+function isAutoExecSensitive(rel: string, beforePath?: string, afterPath?: string): boolean {
+  if (AUTO_EXEC_RE.test(rel)) return true;
+  if (rel !== "package.json" && !rel.endsWith("/package.json")) return false;
+  const before = lifecycleScripts(beforePath) ?? {}, after = lifecycleScripts(afterPath);
+  return !after || [...new Set([...Object.keys(before), ...Object.keys(after)])].some((k) => before[k] !== after[k]);
+}
+
+interface GitignoreRule { baseDir: string; negated: boolean; dirOnly: boolean; regex: RegExp; }
+
+function parseGitignore(filePath: string, baseDir: string): GitignoreRule[] {
+  let raw = "";
+  try { const st = fs.lstatSync(filePath); if (!st.isFile() || st.size > MAX_DIFF_FILE) return []; raw = fs.readFileSync(filePath, "utf8"); }
+  catch { return []; }
   const rules: GitignoreRule[] = [];
   for (const rawLine of raw.split(/\r?\n/)) {
     let line = rawLine.replace(/(?<!\\)\s+$/, "");
     if (!line || line.startsWith("#")) continue;
-    let negated = false;
-    if (line.startsWith("!")) {
-      negated = true;
-      line = line.slice(1);
-    } else if (line.startsWith("\\#") || line.startsWith("\\!")) {
-      line = line.slice(1);
-    }
-    if (!line) continue;
-    let dirOnly = false;
-    if (line.endsWith("/")) {
-      dirOnly = true;
-      line = line.replace(/\/+$/, "");
-    }
-    if (!line) continue;
+    const negated = line.startsWith("!");
+    if (negated || line.startsWith("\\#") || line.startsWith("\\!")) line = line.slice(1);
+    const dirOnly = line.endsWith("/");
+    line = line.replace(/\/+$/, "");
     const anchored = line.includes("/");
-    if (line.startsWith("/")) {
-      line = line.slice(1);
-    }
+    line = line.replace(/^\//, "");
     if (!line) continue;
-    const pattern = globToRegexSource(line);
-    const regex = anchored
-      ? new RegExp(`^${pattern}(?:/.*)?$`)
-      : new RegExp(`(?:^|/)${pattern}(?:/.*)?$`);
-    rules.push({ baseDir, negated, dirOnly, anchored, regex });
+    const pat = line.replace(/\*\*\/|\*\*|\*|\?|\[[^\]]+\]|[.*+?^${}()|[\]\\]/g, (t) =>
+      t === "**/" ? "(?:.*/)?" : t === "**" ? ".*" : t === "*" ? "[^/]*" : t === "?" ? "[^/]"
+        : t.startsWith("[") && t.length > 2 ? `[${t.slice(1, -1).replace(/^!/, "^")}]` : `\\${t}`);
+    rules.push({ baseDir, negated, dirOnly, regex: new RegExp(anchored ? `^${pat}(?:/.*)?$` : `(?:^|/)${pat}(?:/.*)?$`) });
   }
   return rules;
 }
 
-function matchesGitignore(relPosix: string, isDir: boolean, rules: readonly GitignoreRule[]): boolean | undefined {
-  let matched: boolean | undefined;
-  for (const rule of rules) {
-    let candidate = relPosix;
-    if (rule.baseDir) {
-      if (!relPosix.startsWith(`${rule.baseDir}/`)) continue;
-      candidate = relPosix.slice(rule.baseDir.length + 1);
-    }
-    if (rule.dirOnly && !isDir) {
-      // Directory-only rule still matches children inside the directory via (?:/.*)?
-      // Check whether any ancestor directory matches when anchored/non-anchored:
-      const slashIdx = candidate.lastIndexOf("/");
-      if (slashIdx < 0) continue;
-      const parentCandidate = candidate.slice(0, slashIdx);
-      if (rule.regex.test(parentCandidate)) {
-        matched = !rule.negated;
-      }
-      continue;
-    }
-    if (rule.regex.test(candidate)) {
-      matched = !rule.negated;
-    }
-  }
-  return matched;
-}
-
-function isDefaultBuildCache(name: string, isDir: boolean): boolean {
-  if (isDir) return DEFAULT_BUILD_CACHE_DIRS.has(name);
-  return DEFAULT_BUILD_CACHE_FILE_SUFFIXES.some((suffix) => name.endsWith(suffix));
-}
-
-function shouldIgnoreEntry(
-  relPosix: string,
-  name: string,
-  isDir: boolean,
-  rules: readonly GitignoreRule[],
-  baseline?: WorkspaceManifest,
-  extraIgnoredPrefixes?: readonly string[],
+function shouldIgnore(
+  rel: string, name: string, isDir: boolean, rules: readonly GitignoreRule[],
+  baseline?: WorkspaceManifest, extraIgnored?: readonly string[],
 ): boolean {
-  if (HARD_IGNORED_NAMES.has(name)) return true;
-  if (extraIgnoredPrefixes?.some((prefix) => relPosix === prefix || relPosix.startsWith(`${prefix}/`))) {
-    return true;
+  if (HARD_IGNORED.has(name) || extraIgnored?.some((p) => rel === p || rel.startsWith(`${p}/`))) return true;
+  if (baseline && Object.hasOwn(baseline, rel)) return false;
+  let matched: boolean | undefined;
+  for (const r of rules) {
+    if (r.baseDir && !rel.startsWith(`${r.baseDir}/`)) continue;
+    const cand = r.baseDir ? rel.slice(r.baseDir.length + 1) : rel;
+    const target = r.dirOnly && !isDir ? (cand.includes("/") ? cand.slice(0, cand.lastIndexOf("/")) : "") : cand;
+    if (target && r.regex.test(target)) matched = !r.negated;
   }
-  // Never let new .gitignore rules hide changes/deletions of files already in baseline
-  if (baseline && Object.hasOwn(baseline, relPosix)) {
-    return false;
-  }
-  const gitignoreDecision = matchesGitignore(relPosix, isDir, rules);
-  if (gitignoreDecision !== undefined) {
-    return gitignoreDecision;
-  }
-  return isDefaultBuildCache(name, isDir);
+  return matched ?? (isDir ? CACHE_DIRS.has(name) : CACHE_SUFFIXES.some((s) => name.endsWith(s)));
 }
 
-function toPosixRelative(rel: string): string {
-  return rel.split(path.sep).join("/");
+function assertSafeRel(rel: string): string {
+  if (!rel || rel.startsWith("/") || rel.includes("\0")) throw new Error(`Invalid relative workspace path: ${rel}`);
+  const segs = rel.split("/");
+  if (segs.some((s) => !s || s === "." || s === ".." || HARD_IGNORED.has(s))) throw new Error(`Disallowed relative workspace path: ${rel}`);
+  return segs.join(path.sep);
 }
-
-function assertSafeRelativePath(relPosix: string): string {
-  if (!relPosix || relPosix.startsWith("/") || relPosix.includes("\0")) {
-    throw new Error(`Invalid relative workspace path: ${relPosix}`);
-  }
-  const segments = relPosix.split("/");
-  if (segments.some((seg) => !seg || seg === "." || seg === ".." || HARD_IGNORED_NAMES.has(seg))) {
-    throw new Error(`Disallowed relative workspace path: ${relPosix}`);
-  }
-  return segments.join(path.sep);
-}
-
 function truncateUtf8(value: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
   if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
@@ -252,740 +136,343 @@ function truncateUtf8(value: string, maxBytes: number): string {
   while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) end--;
   return buf.subarray(0, end).toString("utf8");
 }
-
-function assertNoSymlinkEscape(rootDir: string, relPosix: string, options?: { allowTargetSymlink?: boolean }): string {
-  const segments = relPosix.split("/");
-  let current = rootDir;
-  for (let i = 0; i < segments.length - 1; i++) {
-    current = path.join(current, segments[i]!);
-    if (fs.existsSync(current)) {
-      const stat = fs.lstatSync(current);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new Error(`Refusing to traverse symbolic link or non-directory when applying staged path: ${relPosix}`);
-      }
+function assertNoSymlinkEscape(rootDir: string, rel: string, allowTargetLink = false): string {
+  const segs = rel.split("/");
+  let cur = rootDir;
+  for (let i = 0; i < segs.length - 1; i++) {
+    cur = path.join(cur, segs[i]!);
+    if (fs.existsSync(cur) && (fs.lstatSync(cur).isSymbolicLink() || !fs.lstatSync(cur).isDirectory())) {
+      throw new Error(`Refusing to traverse symbolic link or non-directory when applying staged path: ${rel}`);
     }
   }
-  const target = path.join(rootDir, ...segments);
-  if (!options?.allowTargetSymlink && fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
-    throw new Error(`Refusing to overwrite symbolic link in project workspace: ${relPosix}`);
+  const target = path.join(rootDir, ...segs);
+  if (!allowTargetLink && fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symbolic link in project workspace: ${rel}`);
   }
   return target;
 }
-
-function inspectFile(filePath: string, stat: fs.BigIntStats, cached?: ManifestEntry, nowMs = Date.now(), sharedBuf?: Buffer): ManifestEntry {
-  const mode = Number(stat.mode) & 0o777;
-  const size = Number(stat.size);
-  const mtimeMs = Number(stat.mtimeMs);
-  const mtimeNs = stat.mtimeNs.toString();
-  const ino = Number(stat.ino);
-
-  if (
-    cached &&
-    cached.manifestVersion === MANIFEST_VERSION &&
-    cached.kind === "file" &&
-    cached.symlinkTarget === undefined &&
-    cached.size === size &&
-    cached.mtimeNs === mtimeNs &&
-    cached.ino === ino &&
-    ino !== 0 &&
-    nowMs - mtimeMs > STAT_CACHE_RACY_WINDOW_MS
-  ) {
-    return { sha256: cached.sha256, size, mode, binary: cached.binary, kind: "file", mtimeMs, mtimeNs, ino, manifestVersion: MANIFEST_VERSION };
+function assertLinkWithin(root: string, linkPath: string, rawLink: string, rel: string, label: string, checkTarget = false): void {
+  const lex = path.resolve(fs.realpathSync(path.dirname(linkPath)), rawLink);
+  if (!isWithinCanonicalDir(lex, root) || (checkTarget && fs.existsSync(linkPath) && !isWithinCanonicalDir(fs.realpathSync(linkPath), root))) {
+    throw new Error(`Refusing symbolic link escaping ${label}: ${rel}`);
   }
+}
 
-  const hash = createHash("sha256");
-  const buffer = sharedBuf ?? Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
-  let binary = false;
-  let checkedBinary = false;
+function inspectFile(filePath: string, stat: fs.BigIntStats, cached?: ManifestEntry, nowMs = Date.now(), buf?: Buffer): ManifestEntry {
+  const mode = Number(stat.mode) & 0o777, size = Number(stat.size), mtimeMs = Number(stat.mtimeMs);
+  const mtimeNs = stat.mtimeNs.toString(), ino = Number(stat.ino);
+  if (cached?.manifestVersion === VER && cached.kind === "file" && cached.symlinkTarget === undefined &&
+      cached.size === size && cached.mtimeNs === mtimeNs && cached.ino === ino && ino !== 0 && nowMs - mtimeMs > 2000) {
+    return { ...cached, mode, mtimeMs };
+  }
+  const hash = createHash("sha256"), chunkBuf = buf ?? Buffer.allocUnsafe(HASH_CHUNK);
+  let binary = false, checked = false;
   const fd = fs.openSync(filePath, "r");
   try {
-    let bytesRead = 0;
-    while ((bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
-      const chunk = buffer.subarray(0, bytesRead);
-      if (!checkedBinary) {
-        checkedBinary = true;
-        binary = chunk.subarray(0, Math.min(bytesRead, 8192)).includes(0);
-      }
+    for (let n = 0; (n = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0; ) {
+      const chunk = chunkBuf.subarray(0, n);
+      if (!checked) { checked = true; binary = chunk.subarray(0, Math.min(n, 8192)).includes(0); }
       hash.update(chunk);
     }
-  } finally {
-    fs.closeSync(fd);
-  }
-
-  return { sha256: hash.digest("hex"), size, mode, binary, kind: "file", mtimeMs, mtimeNs, ino, manifestVersion: MANIFEST_VERSION };
+  } finally { fs.closeSync(fd); }
+  return { sha256: hash.digest("hex"), size, mode, binary, kind: "file", mtimeMs, mtimeNs, ino, manifestVersion: VER };
 }
 
-function isWithinRoot(canonicalRoot: string, candidatePath: string): boolean {
-  const relTarget = path.relative(canonicalRoot, candidatePath);
-  return relTarget === "" || (relTarget !== ".." && !relTarget.startsWith(`..${path.sep}`) && !path.isAbsolute(relTarget));
-}
+const inspectSymlink = (rawLink: string): ManifestEntry => ({
+  sha256: createHash("sha256").update(`symlink:${rawLink}`).digest("hex"),
+  size: Buffer.byteLength(rawLink, "utf8"), mode: 0o777, binary: false, symlinkTarget: rawLink, kind: "symlink", manifestVersion: VER,
+});
+const inspectEmptyDir = (mode: number): ManifestEntry =>
+  ({ sha256: "dir:empty", size: 0, mode: mode & 0o777, binary: false, kind: "dir", manifestVersion: VER });
 
-function inspectSymlink(rawLink: string): ManifestEntry {
-  return {
-    sha256: createHash("sha256").update(`symlink:${rawLink}`).digest("hex"),
-    size: Buffer.byteLength(rawLink, "utf8"),
-    mode: 0o777,
-    binary: false,
-    symlinkTarget: rawLink,
-    kind: "symlink",
-    manifestVersion: MANIFEST_VERSION,
+function walkWorkspace(
+  rootDir: string,
+  { baseline, extraIgnored, tolerateErrors }: { baseline?: WorkspaceManifest; extraIgnored?: readonly string[]; tolerateErrors?: boolean },
+  onEntry: (rel: string, fullPath: string, stat: fs.BigIntStats, childCount?: number) => void,
+): void {
+  const walk = (dir: string, relDir: string, inherited: readonly GitignoreRule[]): number => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch (err) { if (tolerateErrors) return 0; throw err; }
+    const local = entries.some((e) => e.name === ".gitignore") ? parseGitignore(path.join(dir, ".gitignore"), relDir) : [];
+    const rules = local.length ? [...inherited, ...local] : inherited;
+    let kept = 0;
+    for (const entry of entries) {
+      if (HARD_IGNORED.has(entry.name)) continue;
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const ignore = (isDir: boolean) => shouldIgnore(rel, entry.name, isDir, rules, baseline, extraIgnored);
+      const known = entry.isDirectory() || entry.isFile() || entry.isSymbolicLink();
+      if (known && ignore(entry.isDirectory())) continue;
+      const fullPath = path.join(dir, entry.name);
+      let stat: fs.BigIntStats;
+      try { stat = fs.lstatSync(fullPath, { bigint: true }); }
+      catch (err) { if (tolerateErrors) continue; throw err; }
+      if (!known && ignore(stat.isDirectory())) continue;
+      if (stat.isDirectory()) { kept += 1; onEntry(rel, fullPath, stat, walk(fullPath, rel, rules)); }
+      else if (stat.isFile() || stat.isSymbolicLink()) { kept += 1; onEntry(rel, fullPath, stat); }
+    }
+    return kept;
   };
-}
-
-function inspectEmptyDir(mode: number): ManifestEntry {
-  return {
-    sha256: "dir:empty",
-    size: 0,
-    mode: mode & 0o777,
-    binary: false,
-    kind: "dir",
-    manifestVersion: MANIFEST_VERSION,
-  };
+  walk(rootDir, "", parseGitignore(path.join(rootDir, ".git", "info", "exclude"), ""));
 }
 
 export function scanWorkspaceManifest(
   rootDir: string,
-  options?: {
-    rejectExternalSymlinks?: boolean;
-    baseline?: WorkspaceManifest;
-    statCache?: WorkspaceManifest;
-    extraIgnoredPaths?: readonly string[];
-  },
+  options?: { rejectExternalSymlinks?: boolean; baseline?: WorkspaceManifest; statCache?: WorkspaceManifest; extraIgnoredPaths?: readonly string[] },
 ): WorkspaceManifest {
   const manifest: WorkspaceManifest = {};
   if (!fs.existsSync(rootDir)) return manifest;
-  const canonicalRoot = fs.realpathSync(rootDir);
-  const nowMs = Date.now();
-  const extraIgnoredPrefixes = options?.extraIgnoredPaths
-    ?.map((candidate) => {
-      try {
-        const resolved = fs.existsSync(candidate) ? fs.realpathSync(candidate) : path.resolve(candidate);
-        if (!isWithinRoot(canonicalRoot, resolved)) return undefined;
-        const rel = toPosixRelative(path.relative(canonicalRoot, resolved));
-        return rel && rel !== "." ? rel : undefined;
-      } catch {
-        return undefined;
+  const { rejectExternalSymlinks, baseline, statCache, extraIgnoredPaths } = options ?? {};
+  const canonicalRoot = fs.realpathSync(rootDir), nowMs = Date.now(), sharedBuf = Buffer.allocUnsafe(HASH_CHUNK);
+  const extraIgnored = extraIgnoredPaths?.flatMap((cand) => {
+    try {
+      const res = fs.existsSync(cand) ? fs.realpathSync(cand) : path.resolve(cand);
+      const rel = isWithinCanonicalDir(res, canonicalRoot) ? toPosix(path.relative(canonicalRoot, res)) : "";
+      return rel && rel !== "." ? [rel] : [];
+    } catch { return []; }
+  });
+  walkWorkspace(rootDir, { baseline, extraIgnored }, (rel, fullPath, stat, childCount) => {
+    if (stat.isSymbolicLink()) {
+      const rawLink = fs.readlinkSync(fullPath);
+      if (rejectExternalSymlinks && baseline?.[rel]?.symlinkTarget !== rawLink) {
+        assertLinkWithin(canonicalRoot, fullPath, rawLink, rel, "staged workspace", true);
       }
-    })
-    .filter((value): value is string => Boolean(value));
-
-  const rootRules = parseGitignoreFile(path.join(rootDir, ".git", "info", "exclude"), "");
-  const sharedHashBuf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
-
-  const walk = (currentDir: string, relDir: string, inheritedRules: readonly GitignoreRule[]): number => {
-    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    const hasLocalGitignore = entries.some((entry) => entry.name === ".gitignore");
-    const localGitignore = hasLocalGitignore ? parseGitignoreFile(path.join(currentDir, ".gitignore"), relDir) : [];
-    const activeRules = localGitignore.length > 0 ? [...inheritedRules, ...localGitignore] : inheritedRules;
-    let nonIgnoredCount = 0;
-
-    for (const entry of entries) {
-      if (HARD_IGNORED_NAMES.has(entry.name)) continue;
-      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      const isDirHint = entry.isDirectory();
-      const hasKnownType = isDirHint || entry.isFile() || entry.isSymbolicLink();
-      if (hasKnownType && shouldIgnoreEntry(rel, entry.name, isDirHint, activeRules, options?.baseline, extraIgnoredPrefixes)) {
-        continue;
-      }
-      const fullPath = path.join(currentDir, entry.name);
-      const lstat = fs.lstatSync(fullPath, { bigint: true });
-      const isDir = lstat.isDirectory();
-
-      if (!hasKnownType && shouldIgnoreEntry(rel, entry.name, isDir, activeRules, options?.baseline, extraIgnoredPrefixes)) {
-        continue;
-      }
-
-      if (lstat.isSymbolicLink()) {
-        nonIgnoredCount += 1;
-        const rawLink = fs.readlinkSync(fullPath);
-        const unchangedBaselineSymlink = options?.baseline?.[rel]?.symlinkTarget === rawLink;
-        if (options?.rejectExternalSymlinks && !unchangedBaselineSymlink) {
-          const parentReal = fs.realpathSync(path.dirname(fullPath));
-          const lexicalTarget = path.resolve(parentReal, rawLink);
-          if (!isWithinRoot(canonicalRoot, lexicalTarget)) {
-            throw new Error(`Refusing symbolic link escaping staged workspace: ${rel}`);
-          }
-          if (fs.existsSync(fullPath) && !isWithinRoot(canonicalRoot, fs.realpathSync(fullPath))) {
-            throw new Error(`Refusing symbolic link escaping staged workspace: ${rel}`);
-          }
-        }
-        manifest[rel] = inspectSymlink(rawLink);
-        continue;
-      }
-
-      if (isDir) {
-        const childCount = walk(fullPath, rel, activeRules);
-        nonIgnoredCount += 1;
-        if (childCount === 0) {
-          manifest[rel] = inspectEmptyDir(Number(lstat.mode));
-        }
-      } else if (lstat.isFile()) {
-        nonIgnoredCount += 1;
-        manifest[rel] = inspectFile(fullPath, lstat, options?.statCache?.[rel], nowMs, sharedHashBuf);
-      }
-    }
-
-    return nonIgnoredCount;
-  };
-
-  walk(rootDir, "", rootRules);
+      manifest[rel] = inspectSymlink(rawLink);
+    } else if (stat.isDirectory()) {
+      if (childCount === 0) manifest[rel] = inspectEmptyDir(Number(stat.mode));
+    } else manifest[rel] = inspectFile(fullPath, stat, statCache?.[rel], nowMs, sharedBuf);
+  });
   return manifest;
 }
 
-export interface CloneStagedWorkspaceOptions {
-  onWarning?: (message: string) => void;
-  maxNonCowBytes?: number;
-  maxNonCowFiles?: number;
-  forceNonCow?: boolean;
-}
-
-export function preflightNonCowWorkspace(
-  sourceDir: string,
-  options?: { maxBytes?: number; maxFiles?: number },
-): { totalBytes: number; totalFiles: number } {
-  const maxBytes = options?.maxBytes ?? STAGED_NON_COW_MAX_BYTES;
-  const maxFiles = options?.maxFiles ?? STAGED_NON_COW_MAX_FILES;
-  const rootRules = [
-    ...parseGitignoreFile(path.join(sourceDir, ".git", "info", "exclude"), ""),
-    ...parseGitignoreFile(path.join(sourceDir, ".gitignore"), ""),
-  ];
-  let totalBytes = 0;
-  let totalFiles = 0;
-
-  const walk = (absDir: string, relDir: string, inheritedRules: readonly GitignoreRule[]) => {
-    const localRules = relDir ? parseGitignoreFile(path.join(absDir, ".gitignore"), relDir) : [];
-    const activeRules = localRules.length > 0 ? [...inheritedRules, ...localRules] : inheritedRules;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (HARD_IGNORED_NAMES.has(entry.name)) continue;
-      const fullPath = path.join(absDir, entry.name);
-      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      let stat: fs.Stats;
-      try {
-        stat = fs.lstatSync(fullPath);
-      } catch {
-        continue;
-      }
-      const isDir = stat.isDirectory();
-      if (shouldIgnoreEntry(rel, entry.name, isDir, activeRules)) continue;
-      if (isDir) {
-        walk(fullPath, rel, activeRules);
-      } else if (stat.isFile() || stat.isSymbolicLink()) {
-        totalFiles += 1;
-        totalBytes += stat.isFile() ? stat.size : 0;
-        if (totalFiles > maxFiles || totalBytes > maxBytes) {
-          throw new StagedWorkspaceOversizedError({ totalBytes, totalFiles, maxBytes, maxFiles });
-        }
-      }
-    }
-  };
-
-  walk(sourceDir, "", rootRules);
+export function preflightNonCowWorkspace(sourceDir: string, options?: { maxBytes?: number; maxFiles?: number }): { totalBytes: number; totalFiles: number } {
+  const maxBytes = options?.maxBytes ?? STAGED_NON_COW_MAX_BYTES, maxFiles = options?.maxFiles ?? STAGED_NON_COW_MAX_FILES;
+  let totalBytes = 0, totalFiles = 0;
+  walkWorkspace(sourceDir, { tolerateErrors: true }, (_rel, _full, stat) => {
+    if (stat.isDirectory()) return;
+    totalFiles += 1;
+    totalBytes += stat.isFile() ? Number(stat.size) : 0;
+    if (totalFiles > maxFiles || totalBytes > maxBytes) throw new StagedWorkspaceOversizedError({ totalBytes, totalFiles, maxBytes, maxFiles });
+  });
   return { totalBytes, totalFiles };
 }
 
-function tryOfflinePnpmInstall(sourceDir: string, stagedDir: string, onWarning?: (message: string) => void): void {
+function tryOfflinePnpmInstall(sourceDir: string, stagedDir: string, onWarning?: (msg: string) => void): void {
   if (!fs.existsSync(path.join(stagedDir, "pnpm-lock.yaml")) || !fs.existsSync(path.join(sourceDir, "node_modules"))) return;
-  const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-  const runPnpm = (args: string[], timeout: number) => {
-    const spec = resolveCrossPlatformSpawn(pnpmBin, args);
+  const run = (args: string[], timeout: number) => {
+    const spec = resolveCrossPlatformSpawn(process.platform === "win32" ? "pnpm.cmd" : "pnpm", args);
     return spawnSync(spec.command, spec.args, { cwd: stagedDir, encoding: "utf8", timeout, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
   };
-  const storeCheck = runPnpm(["store", "path"], 10_000);
-  const storePath = storeCheck.status === 0 ? storeCheck.stdout.trim() : "";
-  if (!storePath || !fs.existsSync(storePath)) {
-    onWarning?.("Staged workspace excluded node_modules on non-CoW platform and no local pnpm store was found; dependencies may need to be installed if tests require them.");
-    return;
+  const store = run(["store", "path"], 10_000);
+  if (store.status !== 0 || !store.stdout.trim() || !fs.existsSync(store.stdout.trim())) {
+    return onWarning?.("Staged workspace excluded node_modules on non-CoW platform and no local pnpm store was found; dependencies may need to be installed if tests require them.");
   }
-  const install = runPnpm(["install", "--offline", "--frozen-lockfile", "--ignore-scripts"], 60_000);
-  if (install.status !== 0) {
-    onWarning?.(`Offline pnpm install in staged workspace failed (exit ${install.status ?? "unknown"}); proceeding without node_modules.`);
-  }
-}
-
-function isFicloneUnsupported(error: unknown): boolean {
-  const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "";
-  return code === "ENOTSUP" || code === "EXDEV" || code === "EOPNOTSUPP" || code === "EINVAL" || code === "ENOSYS";
+  const res = run(["install", "--offline", "--frozen-lockfile", "--ignore-scripts"], 60_000);
+  if (res.status !== 0) onWarning?.(`Offline pnpm install in staged workspace failed (exit ${res.status ?? "unknown"}); proceeding without node_modules.`);
 }
 
 export function cloneStagedWorkspace(
-  sourceDir: string,
-  stagedDir: string,
-  options?: CloneStagedWorkspaceOptions,
+  sourceDir: string, stagedDir: string, { onWarning, maxNonCowBytes, maxNonCowFiles, forceNonCow }: CloneStagedWorkspaceOptions = {},
 ): WorkspaceManifest {
   const baseline = scanWorkspaceManifest(sourceDir);
-  evictStagedStatCache(stagedDir);
+  evictStatCache(stagedDir);
   fs.rmSync(stagedDir, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(stagedDir), { recursive: true, mode: 0o700 });
-
-  const rootRules = [
-    ...parseGitignoreFile(path.join(sourceDir, ".git", "info", "exclude"), ""),
-    ...parseGitignoreFile(path.join(sourceDir, ".gitignore"), ""),
-  ];
+  const rootRules = [...parseGitignore(path.join(sourceDir, ".git", "info", "exclude"), ""), ...parseGitignore(path.join(sourceDir, ".gitignore"), "")];
   const resolvedSource = path.resolve(sourceDir);
-
-  const makeFilter = (includeNodeModules: boolean) => (src: string): boolean => {
-    const resolvedSrc = path.resolve(src);
-    const relRaw = path.relative(resolvedSource, resolvedSrc);
-    if (!relRaw) return true;
-    if (relRaw === ".." || relRaw.startsWith(`..${path.sep}`) || path.isAbsolute(relRaw)) return false;
-    const relPosix = toPosixRelative(relRaw);
-    const name = path.basename(resolvedSrc);
-    if (name === ".kulo-env") return false;
-    if (name === ".git" || relPosix.startsWith(".git/")) return true;
-    if (name === "node_modules") return includeNodeModules;
-    if (!includeNodeModules) {
+  const copy = (cow: boolean) => fs.cpSync(sourceDir, stagedDir, {
+    recursive: true, verbatimSymlinks: true, ...(cow ? { mode: fs.constants.COPYFILE_FICLONE } : {}),
+    filter: (src: string) => {
+      const res = path.resolve(src);
+      if (!isWithinCanonicalDir(res, resolvedSource)) return false;
+      const relRaw = path.relative(resolvedSource, res);
+      if (!relRaw) return true;
+      const rel = toPosix(relRaw), name = path.basename(res);
+      if (name === ".kulo-env") return false;
+      if (name === ".git" || rel.startsWith(".git/") || cow) return true;
       let isDir = false;
-      try {
-        isDir = fs.lstatSync(resolvedSrc).isDirectory();
-      } catch {
-        isDir = false;
-      }
-      if (shouldIgnoreEntry(relPosix, name, isDir, rootRules, baseline)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  let usedCow = false;
-  if (!options?.forceNonCow && (process.platform === "darwin" || process.platform === "linux")) {
-    try {
-      fs.cpSync(sourceDir, stagedDir, {
-        recursive: true,
-        verbatimSymlinks: true,
-        mode: fs.constants.COPYFILE_FICLONE,
-        filter: makeFilter(true),
-      });
-      usedCow = true;
-    } catch (error) {
-      if (!isFicloneUnsupported(error)) throw error;
+      try { isDir = fs.lstatSync(res).isDirectory(); } catch { /* ignore */ }
+      return !shouldIgnore(rel, name, isDir, rootRules, baseline);
+    },
+  });
+  if (!forceNonCow && (process.platform === "darwin" || process.platform === "linux")) {
+    try { copy(true); return baseline; }
+    catch (err) {
+      if (!FICLONE_UNSUPPORTED.has((err as NodeJS.ErrnoException | undefined)?.code ?? "")) throw err;
       fs.rmSync(stagedDir, { recursive: true, force: true });
     }
   }
-
-  if (!usedCow) {
-    preflightNonCowWorkspace(sourceDir, {
-      maxBytes: options?.maxNonCowBytes,
-      maxFiles: options?.maxNonCowFiles,
-    });
-    fs.cpSync(sourceDir, stagedDir, {
-      recursive: true,
-      verbatimSymlinks: true,
-      filter: makeFilter(false),
-    });
-    tryOfflinePnpmInstall(sourceDir, stagedDir, options?.onWarning);
-  }
-
+  preflightNonCowWorkspace(sourceDir, { maxBytes: maxNonCowBytes, maxFiles: maxNonCowFiles });
+  copy(false);
+  tryOfflinePnpmInstall(sourceDir, stagedDir, onWarning);
   return baseline;
 }
 
-function hasExecBitDiff(before: ManifestEntry | undefined, after: ManifestEntry | undefined): boolean {
-  if (process.platform === "win32") return false;
-  if (!before || !after) return false;
-  if (before.kind === "dir" || after.kind === "dir") return false;
-  if (before.symlinkTarget !== undefined || after.symlinkTarget !== undefined) return false;
-  return (before.mode & 0o111) !== (after.mode & 0o111);
-}
-
-function formatOctalMode(mode: number): string {
-  return `100${(mode & 0o777).toString(8).padStart(3, "0")}`;
-}
+const hasExecBitDiff = (a?: ManifestEntry, b?: ManifestEntry) =>
+  process.platform !== "win32" && Boolean(a && b && a.kind !== "dir" && b.kind !== "dir" &&
+    a.symlinkTarget === undefined && b.symlinkTarget === undefined && (a.mode & 0o111) !== (b.mode & 0o111));
+const entriesEqual = (a?: ManifestEntry, b?: ManifestEntry) =>
+  (!a && !b) || Boolean(a && b && a.sha256 === b.sha256 && !hasExecBitDiff(a, b));
+const octalMode = (mode: number) => `100${(mode & 0o777).toString(8).padStart(3, "0")}`;
+const readLines = (p?: string) => (p && fs.existsSync(p) ? fs.readFileSync(p, "utf8").split("\n") : []);
+const sliceLines = (lines: readonly string[], pfx: string, limit: number, label = "lines") => [
+  ...lines.slice(0, limit).map((l) => `${pfx}${l}`),
+  ...(lines.length > limit ? [`${pfx}... (${lines.length - limit} more ${label})`] : []),
+];
 
 function renderUnifiedFileDiff(
-  relPath: string,
-  beforePath: string | undefined,
-  afterPath: string | undefined,
-  beforeMeta: ManifestEntry | undefined,
-  afterMeta: ManifestEntry | undefined,
-  options?: { isConflict?: boolean; modeChanged?: boolean },
+  rel: string, beforePath?: string, afterPath?: string,
+  bMeta?: ManifestEntry, aMeta?: ManifestEntry, opts?: { isConflict?: boolean; modeChanged?: boolean },
 ): string {
-  const conflictBanner = options?.isConflict
-    ? "[Source file modified concurrently since task baseline; diff shown against current live file]\n"
-    : "";
-  if (beforeMeta?.kind === "dir" || afterMeta?.kind === "dir") {
-    const action = !beforeMeta ? "added" : "deleted";
-    return `diff --staged a/${relPath} b/${relPath}\n${conflictBanner}[${action} empty directory]\n`;
+  const conflict = opts?.isConflict ? "[Source file modified concurrently since task baseline; diff shown against current live file]\n" : "";
+  const pfx = `diff --staged a/${rel} b/${rel}\n`, head = `${pfx}${conflict}`, action = !bMeta ? "added" : !aMeta ? "deleted" : "modified";
+  if (bMeta?.kind === "dir" || aMeta?.kind === "dir") return `${head}[${action} empty directory]\n`;
+  if (bMeta?.symlinkTarget !== undefined || aMeta?.symlinkTarget !== undefined) {
+    return `${head}[${action} symlink: ${bMeta?.symlinkTarget ?? "(none)"} -> ${aMeta?.symlinkTarget ?? "(none)"}]\n`;
   }
-  if (beforeMeta?.symlinkTarget !== undefined || afterMeta?.symlinkTarget !== undefined) {
-    const action = !beforeMeta ? "added" : !afterMeta ? "deleted" : "modified";
-    return `diff --staged a/${relPath} b/${relPath}\n${conflictBanner}[${action} symlink: ${beforeMeta?.symlinkTarget ?? "(none)"} -> ${afterMeta?.symlinkTarget ?? "(none)"}]\n`;
+  const modeLines = opts?.modeChanged && bMeta && aMeta ? [`old mode ${octalMode(bMeta.mode)}`, `new mode ${octalMode(aMeta.mode)}`] : [];
+  if (bMeta && aMeta && bMeta.sha256 === aMeta.sha256 && opts?.modeChanged && !opts?.isConflict) return `${pfx}${modeLines.join("\n")}\n`;
+  if (bMeta?.binary || aMeta?.binary || (bMeta?.size ?? 0) > MAX_DIFF_FILE || (aMeta?.size ?? 0) > MAX_DIFF_FILE) {
+    return `${head}${modeLines.length ? `${modeLines.join("\n")}\n` : ""}[${action} binary or large file: ${bMeta?.size ?? 0}B -> ${aMeta?.size ?? 0}B]\n`;
   }
-  const modeLines =
-    options?.modeChanged && beforeMeta && afterMeta
-      ? [`old mode ${formatOctalMode(beforeMeta.mode)}`, `new mode ${formatOctalMode(afterMeta.mode)}`]
-      : [];
-  if (
-    beforeMeta &&
-    afterMeta &&
-    beforeMeta.sha256 === afterMeta.sha256 &&
-    options?.modeChanged &&
-    !options?.isConflict
-  ) {
-    return `diff --staged a/${relPath} b/${relPath}\n${modeLines.join("\n")}\n`;
-  }
-  if ((beforeMeta?.binary || afterMeta?.binary) || (beforeMeta?.size ?? 0) > MAX_TEXT_DIFF_FILE_BYTES || (afterMeta?.size ?? 0) > MAX_TEXT_DIFF_FILE_BYTES) {
-    const action = !beforeMeta ? "added" : !afterMeta ? "deleted" : "modified";
-    const modeNote = modeLines.length > 0 ? `${modeLines.join("\n")}\n` : "";
-    return `diff --staged a/${relPath} b/${relPath}\n${conflictBanner}${modeNote}[${action} binary or large file: ${beforeMeta?.size ?? 0}B -> ${afterMeta?.size ?? 0}B]\n`;
-  }
-  const beforeLines = beforePath && fs.existsSync(beforePath) ? fs.readFileSync(beforePath, "utf8").split("\n") : [];
-  const afterLines = afterPath && fs.existsSync(afterPath) ? fs.readFileSync(afterPath, "utf8").split("\n") : [];
-  const header = [
-    ...(conflictBanner ? [conflictBanner.trimEnd()] : []),
-    ...modeLines,
-    `--- ${beforeMeta ? `a/${relPath}` : "/dev/null"}`,
-    `+++ ${afterMeta ? `b/${relPath}` : "/dev/null"}`,
-  ];
-  if (!beforeMeta) {
-    return [...header, `@@ -0,0 +1,${afterLines.length} @@`, ...afterLines.slice(0, 120).map((l) => `+${l}`), ...(afterLines.length > 120 ? [`+... (${afterLines.length - 120} more lines)`] : []), ""].join("\n");
-  }
-  if (!afterMeta) {
-    return [...header, `@@ -1,${beforeLines.length} +0,0 @@`, ...beforeLines.slice(0, 80).map((l) => `-${l}`), ...(beforeLines.length > 80 ? [`-... (${beforeLines.length - 80} more lines)`] : []), ""].join("\n");
-  }
-  let prefix = 0;
-  const minLen = Math.min(beforeLines.length, afterLines.length);
-  while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) prefix++;
-  let suffix = 0;
-  while (
-    suffix < minLen - prefix &&
-    beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
-  ) {
-    suffix++;
-  }
-  const ctxStart = Math.max(0, prefix - 3);
-  const beforeEnd = Math.min(beforeLines.length, beforeLines.length - suffix + 3);
-  const afterEnd = Math.min(afterLines.length, afterLines.length - suffix + 3);
-  const removedMid = beforeLines.slice(prefix, beforeLines.length - suffix);
-  const addedMid = afterLines.slice(prefix, afterLines.length - suffix);
-  const preCtx = beforeLines.slice(ctxStart, prefix).map((l) => ` ${l}`);
-  const postCtx = beforeLines.slice(beforeLines.length - suffix, beforeEnd).map((l) => ` ${l}`);
-  const body = [
-    ...preCtx,
-    ...removedMid.slice(0, 120).map((l) => `-${l}`),
-    ...(removedMid.length > 120 ? [`-... (${removedMid.length - 120} more removed lines)`] : []),
-    ...addedMid.slice(0, 120).map((l) => `+${l}`),
-    ...(addedMid.length > 120 ? [`+... (${addedMid.length - 120} more added lines)`] : []),
-    ...postCtx,
-  ];
+  const before = readLines(beforePath), after = readLines(afterPath);
+  const hdr = [...(conflict ? [conflict.trimEnd()] : []), ...modeLines, `--- ${bMeta ? `a/${rel}` : "/dev/null"}`, `+++ ${aMeta ? `b/${rel}` : "/dev/null"}`];
+  if (!bMeta) return [...hdr, `@@ -0,0 +1,${after.length} @@`, ...sliceLines(after, "+", 120), ""].join("\n");
+  if (!aMeta) return [...hdr, `@@ -1,${before.length} +0,0 @@`, ...sliceLines(before, "-", 80), ""].join("\n");
+  let pre = 0, suf = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (pre < minLen && before[pre] === after[pre]) pre++;
+  while (suf < minLen - pre && before[before.length - 1 - suf] === after[after.length - 1 - suf]) suf++;
+  const ctx = Math.max(0, pre - 3), bEnd = Math.min(before.length, before.length - suf + 3), aEnd = Math.min(after.length, after.length - suf + 3);
   return [
-    ...header,
-    `@@ -${ctxStart + 1},${Math.max(0, beforeEnd - ctxStart)} +${ctxStart + 1},${Math.max(0, afterEnd - ctxStart)} @@`,
-    ...body,
-    "",
+    ...hdr, `@@ -${ctx + 1},${Math.max(0, bEnd - ctx)} +${ctx + 1},${Math.max(0, aEnd - ctx)} @@`,
+    ...before.slice(ctx, pre).map((l) => ` ${l}`),
+    ...sliceLines(before.slice(pre, before.length - suf), "-", 120, "removed lines"),
+    ...sliceLines(after.slice(pre, after.length - suf), "+", 120, "added lines"),
+    ...before.slice(before.length - suf, bEnd).map((l) => ` ${l}`), "",
   ].join("\n");
 }
 
-export function computeStagedDiff(options: {
-  sourceDir: string;
-  stagedDir: string;
-  baseline: WorkspaceManifest;
-  filePath?: string;
-  maxPreviewBytes?: number;
-  extraIgnoredPaths?: readonly string[];
+export function computeStagedDiff({ sourceDir, stagedDir, baseline, filePath, maxPreviewBytes = 24 * 1024, extraIgnoredPaths }: {
+  sourceDir: string; stagedDir: string; baseline: WorkspaceManifest;
+  filePath?: string; maxPreviewBytes?: number; extraIgnoredPaths?: readonly string[];
 }): StagedWorkspaceDiffDetail {
-  const staged = scanWorkspaceManifest(options.stagedDir, {
-    rejectExternalSymlinks: true,
-    baseline: options.baseline,
-    statCache: getStagedStatCache(options.stagedDir),
-    extraIgnoredPaths: options.extraIgnoredPaths,
-  });
-  setStagedStatCache(options.stagedDir, staged);
-  const currentSource = scanWorkspaceManifest(options.sourceDir, {
-    baseline: options.baseline,
-    statCache: options.baseline,
-    extraIgnoredPaths: options.extraIgnoredPaths,
-  });
-
-  const baselineKeys = Object.keys(options.baseline);
-  const baselineHasV2 = baselineKeys.length === 0 || Object.values(options.baseline).some((entry) => entry.manifestVersion === MANIFEST_VERSION);
-  const allPaths = [...new Set([...baselineKeys, ...Object.keys(staged)])].sort();
-  let baselineParents: Set<string> | undefined;
-  let stagedParents: Set<string> | undefined;
-  let sourceParents: Set<string> | undefined;
-
-  const added: string[] = [];
-  const modified: string[] = [];
-  const deleted: string[] = [];
-  const emptyDirsAdded: string[] = [];
-  const emptyDirsDeleted: string[] = [];
-  const modeChanged: string[] = [];
-  const conflictFiles: string[] = [];
-  const sensitiveSet = new Set<string>();
-  const autoExecSet = new Set<string>();
-
-  for (const rel of allPaths) {
-    const base = options.baseline[rel];
-    const next = staged[rel];
-    const isDirEntry = base?.kind === "dir" || next?.kind === "dir";
-
-    if (isDirEntry) {
-      if (!baselineHasV2) continue;
-      if (!base && next?.kind === "dir") {
-        // Directory became empty because files were deleted vs brand new empty dir
-        if (!(baselineParents ??= buildParentDirSet(options.baseline)).has(rel)) {
-          emptyDirsAdded.push(rel);
-          const liveSource = currentSource[rel];
-          if (liveSource && liveSource.kind !== "dir") {
-            conflictFiles.push(rel);
-          }
-        }
+  const staged = scanWorkspaceManifest(stagedDir, { rejectExternalSymlinks: true, baseline, statCache: touchStatCache(stagedDir), extraIgnoredPaths });
+  touchStatCache(stagedDir, staged);
+  const source = scanWorkspaceManifest(sourceDir, { baseline, statCache: baseline, extraIgnoredPaths });
+  const baseKeys = Object.keys(baseline);
+  const hasV2 = !baseKeys.length || Object.values(baseline).some((e) => e.manifestVersion === VER);
+  const parents = new Map<WorkspaceManifest, Set<string>>();
+  const hasParent = (m: WorkspaceManifest, rel: string) => (parents.get(m) ?? parents.set(m, parentDirSet(m)).get(m)!).has(rel);
+  const optJoin = (m: ManifestEntry | undefined, dir: string, safeRel: string) => (m ? path.join(dir, safeRel) : undefined);
+  const added: string[] = [], modified: string[] = [], deleted: string[] = [];
+  const emptyDirsAdded: string[] = [], emptyDirsDeleted: string[] = [], modeChanged: string[] = [], conflictFiles: string[] = [];
+  const sensitiveSet = new Set<string>(), autoExecSet = new Set<string>();
+  for (const rel of [...new Set([...baseKeys, ...Object.keys(staged)])].sort()) {
+    const base = baseline[rel], next = staged[rel];
+    if (base?.kind === "dir" || next?.kind === "dir") {
+      if (!hasV2) continue;
+      if (!base && next?.kind === "dir" && !hasParent(baseline, rel)) {
+        emptyDirsAdded.push(rel);
+        if (source[rel] && source[rel].kind !== "dir") conflictFiles.push(rel);
       } else if (base?.kind === "dir" && !next) {
-        const stillExistsInStaged = fs.existsSync(path.join(options.stagedDir, assertSafeRelativePath(rel)));
-        if (!stillExistsInStaged && !(stagedParents ??= buildParentDirSet(staged)).has(rel)) {
+        const safeRel = assertSafeRel(rel);
+        if (!fs.existsSync(path.join(stagedDir, safeRel)) && !hasParent(staged, rel)) {
           emptyDirsDeleted.push(rel);
-          const liveExists = fs.existsSync(path.join(options.sourceDir, assertSafeRelativePath(rel)));
-          if (liveExists && (sourceParents ??= buildParentDirSet(currentSource)).has(rel)) {
-            conflictFiles.push(rel);
-          }
+          if (fs.existsSync(path.join(sourceDir, safeRel)) && hasParent(source, rel)) conflictFiles.push(rel);
         }
       }
       continue;
     }
-
-    const contentChanged = Boolean(base && next && base.sha256 !== next.sha256);
     const execChanged = hasExecBitDiff(base, next);
-
     if (!base && next) {
       added.push(rel);
-      if (process.platform !== "win32" && next.symlinkTarget === undefined && (next.mode & 0o111) !== 0) {
-        sensitiveSet.add(rel);
-      }
-    } else if (base && !next) {
-      deleted.push(rel);
-    } else if (contentChanged || execChanged) {
+      if (process.platform !== "win32" && next.symlinkTarget === undefined && (next.mode & 0o111) !== 0) sensitiveSet.add(rel);
+    } else if (base && !next) deleted.push(rel);
+    else if (base && next && (base.sha256 !== next.sha256 || execChanged)) {
       modified.push(rel);
-      if (execChanged) {
-        modeChanged.push(rel);
-        sensitiveSet.add(rel);
-      }
-    } else {
-      continue;
+      if (execChanged) { modeChanged.push(rel); sensitiveSet.add(rel); }
+    } else continue;
+    if (base?.symlinkTarget !== undefined || next?.symlinkTarget !== undefined) sensitiveSet.add(rel);
+    const safeRel = assertSafeRel(rel);
+    if (isAutoExecSensitive(rel, optJoin(base, sourceDir, safeRel), optJoin(next, stagedDir, safeRel))) {
+      sensitiveSet.add(rel); autoExecSet.add(rel);
     }
-
-    if (base?.symlinkTarget !== undefined || next?.symlinkTarget !== undefined) {
-      sensitiveSet.add(rel);
-    }
-
-    const safeRel = assertSafeRelativePath(rel);
-    const beforePath = base ? path.join(options.sourceDir, safeRel) : undefined;
-    const afterPath = next ? path.join(options.stagedDir, safeRel) : undefined;
-    if (isAutoExecSensitivePath(rel, beforePath, afterPath)) {
-      sensitiveSet.add(rel);
-      autoExecSet.add(rel);
-    }
-
-    const liveSource = currentSource[rel];
-    const sourceContentChanged =
-      (!base && Boolean(liveSource)) ||
-      (Boolean(base) && !liveSource) ||
-      (Boolean(base) && Boolean(liveSource) && (base!.sha256 !== liveSource!.sha256 || hasExecBitDiff(base, liveSource)));
-    if (sourceContentChanged) {
-      const sameAsStaged =
-        (!next && !liveSource) ||
-        (Boolean(next) && Boolean(liveSource) && next!.sha256 === liveSource!.sha256 && !hasExecBitDiff(next, liveSource));
-      if (!sameAsStaged) conflictFiles.push(rel);
-    }
+    if (!entriesEqual(base, source[rel]) && !entriesEqual(next, source[rel])) conflictFiles.push(rel);
   }
-
-  const conflictSet = new Set(conflictFiles);
-  const modeChangedSet = new Set(modeChanged);
-  const changedPaths = [...added, ...modified, ...deleted, ...emptyDirsAdded, ...emptyDirsDeleted].sort();
-  const requestedFilter = options.filePath?.trim() ? toPosixRelative(options.filePath.trim()).replace(/^\/+/, "") : undefined;
-  const targetPaths = requestedFilter
-    ? changedPaths.filter((p) => p === requestedFilter || p.startsWith(`${requestedFilter}/`))
-    : changedPaths;
-  const limit = options.maxPreviewBytes ?? 24 * 1024;
-  let diffText = "";
-  let usedBytes = 0;
-  let truncated = false;
-
-  for (const rel of targetPaths) {
-    const safeRel = assertSafeRelativePath(rel);
-    const isConflict = conflictSet.has(rel);
-    const beforeMeta = isConflict ? currentSource[rel] : options.baseline[rel];
-    const beforePath = beforeMeta ? path.join(options.sourceDir, safeRel) : undefined;
-    const afterMeta = staged[rel];
-    const afterPath = afterMeta ? path.join(options.stagedDir, safeRel) : undefined;
-
-    const chunk = renderUnifiedFileDiff(rel, beforePath, afterPath, beforeMeta, afterMeta, {
-      isConflict,
-      modeChanged: modeChangedSet.has(rel),
-    });
-    const chunkBytes = Buffer.byteLength(chunk, "utf8");
-    if (usedBytes + chunkBytes > limit) {
-      const remaining = Math.max(0, limit - usedBytes);
-      if (remaining > 64) diffText += truncateUtf8(chunk, remaining);
-      truncated = true;
-      break;
-    }
-    diffText += chunk;
-    usedBytes += chunkBytes;
+  const conflictSet = new Set(conflictFiles), modeSet = new Set(modeChanged);
+  const changed = [...added, ...modified, ...deleted, ...emptyDirsAdded, ...emptyDirsDeleted].sort();
+  const filteredPath = filePath?.trim() ? toPosix(filePath.trim()).replace(/^\/+/, "") : undefined;
+  const targets = filteredPath ? changed.filter((p) => p === filteredPath || p.startsWith(`${filteredPath}/`)) : changed;
+  let diff = "", used = 0, truncated = false;
+  for (const rel of targets) {
+    const safeRel = assertSafeRel(rel), isConflict = conflictSet.has(rel);
+    const bMeta = isConflict ? source[rel] : baseline[rel], aMeta = staged[rel];
+    const chunk = renderUnifiedFileDiff(rel, optJoin(bMeta, sourceDir, safeRel), optJoin(aMeta, stagedDir, safeRel), bMeta, aMeta, { isConflict, modeChanged: modeSet.has(rel) });
+    const bytes = Buffer.byteLength(chunk, "utf8");
+    if (used + bytes > maxPreviewBytes) { if (maxPreviewBytes - used > 64) diff += truncateUtf8(chunk, maxPreviewBytes - used); truncated = true; break; }
+    diff += chunk; used += bytes;
   }
-
-  const sensitivePaths = [...sensitiveSet].sort();
-  const autoExecPaths = [...autoExecSet].sort();
-  const summary: StagedWorkspaceDiffSummary = {
-    hasChanges: changedPaths.length > 0,
-    added,
-    modified,
-    deleted,
-    ...(emptyDirsAdded.length > 0 ? { emptyDirsAdded } : {}),
-    ...(emptyDirsDeleted.length > 0 ? { emptyDirsDeleted } : {}),
-    ...(modeChanged.length > 0 ? { modeChanged } : {}),
-    ...(sensitivePaths.length > 0 ? { sensitivePaths } : {}),
-    ...(autoExecPaths.length > 0 ? { autoExecPaths } : {}),
-    conflictFiles,
-    unifiedPreview: truncateUtf8(diffText, 24 * 1024),
-    truncated,
-  };
+  const sensitivePaths = [...sensitiveSet].sort(), autoExecPaths = [...autoExecSet].sort();
   return {
-    ...summary,
-    diff: diffText,
-    ...(requestedFilter ? { filteredPath: requestedFilter } : {}),
+    hasChanges: changed.length > 0, added, modified, deleted, conflictFiles,
+    ...(emptyDirsAdded.length ? { emptyDirsAdded } : {}), ...(emptyDirsDeleted.length ? { emptyDirsDeleted } : {}),
+    ...(modeChanged.length ? { modeChanged } : {}), ...(sensitivePaths.length ? { sensitivePaths } : {}),
+    ...(autoExecPaths.length ? { autoExecPaths } : {}),
+    unifiedPreview: truncateUtf8(diff, 24 * 1024), truncated, diff, ...(filteredPath ? { filteredPath } : {}),
   };
 }
 
-export function applyStagedChanges(options: {
-  sourceDir: string;
-  stagedDir: string;
-  baseline: WorkspaceManifest;
-  paths?: string[];
-  allowConflicts?: boolean;
+export function applyStagedChanges({ sourceDir, stagedDir, baseline, paths, allowConflicts }: {
+  sourceDir: string; stagedDir: string; baseline: WorkspaceManifest; paths?: string[]; allowConflicts?: boolean;
 }): StagedWorkspaceApplyResult {
-  const detail = computeStagedDiff({
-    sourceDir: options.sourceDir,
-    stagedDir: options.stagedDir,
-    baseline: options.baseline,
-    maxPreviewBytes: 4096,
-  });
-  const filterSet = options.paths?.length
-    ? new Set(
-        options.paths.map((p) => {
-          const clean = toPosixRelative(p.trim()).replace(/^\/+/, "");
-          assertSafeRelativePath(clean);
-          return clean;
-        }),
-      )
+  const detail = computeStagedDiff({ sourceDir, stagedDir, baseline, maxPreviewBytes: 4096 });
+  const filterSet = paths?.length
+    ? new Set(paths.map((p) => { const c = toPosix(p.trim()).replace(/^\/+/, ""); assertSafeRel(c); return c; }))
     : undefined;
-  const selectedConflicts = detail.conflictFiles.filter((file) => !filterSet || filterSet.has(file));
-  if (selectedConflicts.length > 0 && !options.allowConflicts) {
-    throw new StagedWorkspaceConflictError(selectedConflicts);
-  }
-
-  const toAdd = detail.added.filter((file) => !filterSet || filterSet.has(file));
-  const toModify = detail.modified.filter((file) => !filterSet || filterSet.has(file));
-  const toDelete = detail.deleted.filter((file) => !filterSet || filterSet.has(file));
-  const toAddDirs = (detail.emptyDirsAdded ?? []).filter((dir) => !filterSet || filterSet.has(dir));
-  const toDeleteDirs = (detail.emptyDirsDeleted ?? []).filter((dir) => !filterSet || filterSet.has(dir));
-  const canonicalSourceRoot = fs.realpathSync(options.sourceDir);
-
-  // Hard reject any attempt to target .git/**
-  for (const rel of [...toAdd, ...toModify, ...toDelete, ...toAddDirs, ...toDeleteDirs]) {
-    if (rel === ".git" || rel.startsWith(".git/") || rel.includes("/.git/")) {
-      throw new Error(`Refusing to apply staged change inside .git metadata: ${rel}`);
-    }
-  }
-
-  const applyHashBuf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
+  const pick = (items?: readonly string[]) => (items ?? []).filter((f) => !filterSet || filterSet.has(f));
+  const selectedConflicts = pick(detail.conflictFiles);
+  if (selectedConflicts.length && !allowConflicts) throw new StagedWorkspaceConflictError(selectedConflicts);
+  const toAdd = pick(detail.added), toModify = pick(detail.modified), toDelete = pick(detail.deleted);
+  const toAddDirs = pick(detail.emptyDirsAdded), toDeleteDirs = pick(detail.emptyDirsDeleted);
+  const canonicalSourceRoot = fs.realpathSync(sourceDir);
+  const gitHit = [...toAdd, ...toModify, ...toDelete, ...toAddDirs, ...toDeleteDirs].find((r) => /(?:^|\/)\.git(?:\/|$)/.test(r));
+  if (gitHit) throw new Error(`Refusing to apply staged change inside .git metadata: ${gitHit}`);
+  const safeDest = (rel: string, allowLink = false) => assertNoSymlinkEscape(sourceDir, (assertSafeRel(rel), rel), allowLink);
+  const applyBuf = Buffer.allocUnsafe(HASH_CHUNK);
   for (const rel of [...toAdd, ...toModify]) {
-    const safeRel = assertSafeRelativePath(rel);
-    const srcFile = path.join(options.stagedDir, safeRel);
-    const stat = fs.lstatSync(srcFile, { bigint: true });
-    if (stat.isSymbolicLink()) {
-      const rawLink = fs.readlinkSync(srcFile);
-      const destFile = assertNoSymlinkEscape(options.sourceDir, rel, { allowTargetSymlink: options.baseline[rel]?.symlinkTarget !== undefined });
-      fs.mkdirSync(path.dirname(destFile), { recursive: true });
-      const parentReal = fs.realpathSync(path.dirname(destFile));
-      if (!isWithinRoot(canonicalSourceRoot, path.resolve(parentReal, rawLink))) {
-        throw new Error(`Refusing symbolic link escaping project workspace: ${rel}`);
-      }
-      const tempLink = path.join(path.dirname(destFile), `.kulo-apply-${randomUUID()}.tmp`);
-      try {
-        fs.symlinkSync(rawLink, tempLink);
-        fs.renameSync(tempLink, destFile);
-        options.baseline[rel] = inspectSymlink(rawLink);
-      } finally {
-        if (fs.existsSync(tempLink) || (() => { try { return fs.lstatSync(tempLink).isSymbolicLink(); } catch { return false; } })()) {
-          fs.rmSync(tempLink, { force: true });
-        }
-      }
-      continue;
-    }
-    if (!stat.isFile()) {
-      throw new Error(`Refusing to apply non-regular staged file: ${rel}`);
-    }
-    const destFile = assertNoSymlinkEscape(options.sourceDir, rel);
+    const srcFile = path.join(stagedDir, assertSafeRel(rel)), stat = fs.lstatSync(srcFile, { bigint: true });
+    const isLink = stat.isSymbolicLink();
+    if (!isLink && !stat.isFile()) throw new Error(`Refusing to apply non-regular staged file: ${rel}`);
+    const destFile = assertNoSymlinkEscape(sourceDir, rel, isLink && baseline[rel]?.symlinkTarget !== undefined);
     fs.mkdirSync(path.dirname(destFile), { recursive: true });
-    const tempFile = path.join(path.dirname(destFile), `.kulo-apply-${randomUUID()}.tmp`);
+    const tempPath = path.join(path.dirname(destFile), `.kulo-apply-${randomUUID()}.tmp`);
     try {
-      fs.copyFileSync(srcFile, tempFile);
-      if (process.platform !== "win32") {
-        fs.chmodSync(tempFile, Number(stat.mode) & 0o777);
+      if (isLink) {
+        const rawLink = fs.readlinkSync(srcFile);
+        assertLinkWithin(canonicalSourceRoot, destFile, rawLink, rel, "project workspace");
+        fs.symlinkSync(rawLink, tempPath); fs.renameSync(tempPath, destFile);
+        baseline[rel] = inspectSymlink(rawLink);
+      } else {
+        fs.copyFileSync(srcFile, tempPath); safeChmodSync(tempPath, Number(stat.mode) & 0o777); fs.renameSync(tempPath, destFile);
+        baseline[rel] = inspectFile(destFile, fs.lstatSync(destFile, { bigint: true }), undefined, undefined, applyBuf);
       }
-      fs.renameSync(tempFile, destFile);
-      options.baseline[rel] = inspectFile(destFile, fs.lstatSync(destFile, { bigint: true }), undefined, undefined, applyHashBuf);
-    } finally {
-      if (fs.existsSync(tempFile)) fs.rmSync(tempFile, { force: true });
-    }
+    } finally { fs.rmSync(tempPath, { force: true }); }
   }
-
   for (const rel of toAddDirs) {
-    assertSafeRelativePath(rel);
-    const destDir = assertNoSymlinkEscape(options.sourceDir, rel);
+    const destDir = safeDest(rel);
     fs.mkdirSync(destDir, { recursive: true });
-    const dirStat = fs.lstatSync(destDir, { bigint: true });
-    options.baseline[rel] = inspectEmptyDir(Number(dirStat.mode));
+    baseline[rel] = inspectEmptyDir(Number(fs.lstatSync(destDir, { bigint: true }).mode));
   }
-
-  for (const rel of toDelete) {
-    assertSafeRelativePath(rel);
-    const destFile = assertNoSymlinkEscape(options.sourceDir, rel, { allowTargetSymlink: options.baseline[rel]?.symlinkTarget !== undefined });
-    if (fs.existsSync(destFile) || (() => { try { return fs.lstatSync(destFile).isSymbolicLink(); } catch { return false; } })()) {
-      fs.rmSync(destFile, { force: true });
-    }
-    delete options.baseline[rel];
-  }
-
-  // Delete empty directories deepest-first
+  for (const rel of toDelete) { fs.rmSync(safeDest(rel, baseline[rel]?.symlinkTarget !== undefined), { force: true }); delete baseline[rel]; }
   for (const rel of [...toDeleteDirs].sort((a, b) => b.length - a.length)) {
-    assertSafeRelativePath(rel);
-    const destDir = assertNoSymlinkEscape(options.sourceDir, rel);
-    if (fs.existsSync(destDir)) {
-      const stat = fs.lstatSync(destDir);
-      if (stat.isDirectory() && !stat.isSymbolicLink()) {
-        try {
-          fs.rmdirSync(destDir);
-        } catch {
-          // Directory no longer empty; preserve live contents safely
-        }
-      }
-    }
-    delete options.baseline[rel];
+    const destDir = safeDest(rel);
+    const st = fs.existsSync(destDir) ? fs.lstatSync(destDir) : undefined;
+    if (st?.isDirectory() && !st.isSymbolicLink()) try { fs.rmdirSync(destDir); } catch { /* non-empty */ }
+    delete baseline[rel];
   }
-
-  const totalPending =
-    detail.added.length +
-    detail.modified.length +
-    detail.deleted.length +
-    (detail.emptyDirsAdded?.length ?? 0) +
-    (detail.emptyDirsDeleted?.length ?? 0);
-  const totalApplied = toAdd.length + toModify.length + toDelete.length + toAddDirs.length + toDeleteDirs.length;
-  const appliedAll = !filterSet || totalApplied === totalPending;
-  if (appliedAll) {
-    evictStagedStatCache(options.stagedDir);
-    fs.rmSync(options.stagedDir, { recursive: true, force: true });
-  }
-
-  return {
-    appliedAdded: toAdd,
-    appliedModified: toModify,
-    appliedDeleted: toDelete,
-    cleanedUp: appliedAll,
-  };
+  const pending = [detail.added, detail.modified, detail.deleted, detail.emptyDirsAdded, detail.emptyDirsDeleted].reduce((n, a) => n + (a?.length ?? 0), 0);
+  const appliedAll = !filterSet || (toAdd.length + toModify.length + toDelete.length + toAddDirs.length + toDeleteDirs.length) === pending;
+  if (appliedAll) { evictStatCache(stagedDir); fs.rmSync(stagedDir, { recursive: true, force: true }); }
+  return { appliedAdded: toAdd, appliedModified: toModify, appliedDeleted: toDelete, cleanedUp: appliedAll };
 }
