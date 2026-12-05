@@ -13,11 +13,13 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && esbuild src/index.ts --bundle --platform=neutral --conditions=worker,import,default --target=es2023 --format=esm --outfile=dist/index.js && esbuild src/adapters/node-server.ts --bundle --platform=node --target=node22 --format=esm --external:node:* --outfile=dist/node/adapters/node-server.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit"
   },
   "devDependencies": {
+    "@kulo/edge-core": "workspace:*",
     "@types/node": "^22.15.0",
+    "esbuild": "0.28.2",
     "typescript": "^5.8.3"
   }
 }

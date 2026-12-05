@@ -1,61 +1,155 @@
-import { verifyAppAttestAssertion, verifyAppAttestAttestation } from "./app-attest.js";
-import type { ApnsJwtProvider } from "./apns-jwt.js";
-import type { ApnsTransport, ApnsTransportInput } from "./apns-transport.js";
-import { base64UrlEncode, constantTimeEqual, hexEncode, sha256, utf8Encode } from "./base64.js";
-import { RelayError, type RelayErrorCode } from "./errors.js";
-import { PUSH_RELAY_ATTEST_BODY_LIMIT, PUSH_RELAY_BODY_LIMIT, readRelayJson } from "./http.js";
+// SPDX-License-Identifier: Apache-2.0
 import {
+  BaseInMemoryAttestStore, checkStateTime, completeAppleAttestFlow, createEdgeFetch,
+  evaluateAssertionCounter, evaluateRateWindow, ExpiringEntries, hashClientScope,
+  issueEdgeChallengeResponse, jsonResponse, parseEdgeBaseAuth, parseSealKeyRing,
+  projectAttestRecord, sha256, utf8Encode, verifyCoreAppAttestAssertion,
+  verifyCoreAppAttestAttestation, verifyRegisterSecretHeader,
+  type AdvanceAssertionResult, type BaseAssertionCounterUpdate, type BaseAttestKeyRecord,
+  type BaseAttestStateStore, type CertificateChainOptions, type IssuedChallenge,
+  type RateLimitResult, type RateWindow, type SaveAttestResult, type SealKeyRing,
+} from "@kulo/edge-core";
+import {
+  computeApnsKeyFingerprint, createApnsJwtProvider, type ApnsJwtProvider,
+  type ApnsTransport, type ApnsTransportInput,
+} from "./apns.js";
+import {
+  buildApnsPushHeaders, buildApnsPushPayload, deriveGrantRevocationKey, issueSealedRelayGrant,
+  PUSH_RELAY_ATTEST_BODY_LIMIT, PUSH_RELAY_BODY_LIMIT, readRelayJson, RelayError, unsealRelayToken,
   validatePushRelayAssertRequest, validatePushRelayAttestRequest, validatePushRelayRevokeRequest,
-  validatePushRelaySendRequest, validatePushRelaySendResponse, type PushRelayAssertRequest,
-  type PushRelayAttestRequest, type PushRelayValidation,
+  validatePushRelaySendRequest, validatePushRelaySendResponse,
+  type PushRelayAssertRequest, type PushRelayAttestRequest, type PushRelayValidation,
+  type RelayBundleId, type RelayEnv, type RelayErrorCode, type RelayPlatform,
 } from "./schema.js";
-import { deriveGrantRevocationKey, issueSealedRelayGrant, unsealRelayToken, type SealKeyRing } from "./sealed-token.js";
-import type { AttestKeyRecord, RelayAttestStateStore } from "./state-store.js";
-import { buildApnsPushHeaders, buildApnsPushPayload } from "./templates.js";
+
+export {
+  checkStateTime, evaluateAssertionCounter, evaluateRateWindow, projectAttestRecord,
+  type AdvanceAssertionResult, type IssuedChallenge, type RateLimitResult, type RateWindow, type SaveAttestResult,
+};
+
+// --- State Store & App Attest Wrappers ---
+
+export type AttestKeyRecord = BaseAttestKeyRecord<RelayEnv, RelayPlatform, RelayBundleId>;
+export type AssertionCounterUpdate = BaseAssertionCounterUpdate<RelayEnv, RelayPlatform, string>;
+
+export interface RelayAttestStateStore extends BaseAttestStateStore<RelayEnv, RelayPlatform, RelayBundleId> {
+  isGrantRevoked(grantKey: string, now: number): Promise<boolean>;
+  revokeGrant(grantKey: string, expiresAt: number, now: number): Promise<void>;
+}
+
+export class InMemoryRelayStateStore
+  extends BaseInMemoryAttestStore<RelayEnv, RelayPlatform, RelayBundleId>
+  implements RelayAttestStateStore {
+  readonly #revoked: ExpiringEntries<{ expiresAt: number }>;
+  constructor(maxEntries = 10_000) { super(maxEntries); this.#revoked = new ExpiringEntries(maxEntries); }
+  async isGrantRevoked(grantKey: string, now: number): Promise<boolean> {
+    checkStateTime(now);
+    return this.#revoked.get(grantKey, now) !== undefined;
+  }
+  async revokeGrant(grantKey: string, expiresAt: number, now: number): Promise<void> {
+    checkStateTime(now); checkStateTime(expiresAt);
+    const prev = this.#revoked.get(grantKey, now);
+    if (expiresAt <= now || (prev && prev.expiresAt >= expiresAt)) return;
+    if (!this.#revoked.put(grantKey, { expiresAt }, now)) throw new Error("state_capacity_exceeded");
+  }
+}
+
+type ClientData = Pick<PushRelayAttestRequest, "challenge" | "kind" | "env" | "platform" | "bundleId" | "apnsToken">;
+export const buildCanonicalClientData = (r: ClientData): Uint8Array<ArrayBuffer> =>
+  utf8Encode(["kulo.app-attest.v1", r.challenge, r.kind, r.env, r.platform, r.bundleId, r.apnsToken].join("\0"));
+
+export async function verifyAppAttestAttestation(
+  input: PushRelayAttestRequest, options: CertificateChainOptions & { teamId: string; allowSandbox?: boolean },
+): Promise<Omit<AttestKeyRecord, "lastSignCount" | "grantGeneration" | "aaguid"> & { aaguid: string }> {
+  const parsed = validatePushRelayAttestRequest(input);
+  if (!parsed.ok) throw new Error("Invalid App Attest registration");
+  const r = parsed.value;
+  return verifyCoreAppAttestAttestation({
+    keyId: r.keyId, env: r.env, platform: r.platform, bundleId: r.bundleId,
+    attestationObject: r.attestationObject, clientData: buildCanonicalClientData(r),
+  }, options);
+}
+
+export async function verifyAppAttestAssertion(
+  input: PushRelayAssertRequest, record: AttestKeyRecord, options: { teamId: string },
+): Promise<number> {
+  const parsed = validatePushRelayAssertRequest(input);
+  if (!parsed.ok) throw new Error("Invalid App Attest assertion request");
+  const r = parsed.value;
+  return verifyCoreAppAttestAssertion({
+    keyId: r.keyId, env: r.env, platform: r.platform, bundleId: r.bundleId,
+    assertion: r.assertion, clientData: buildCanonicalClientData(r),
+  }, record, options);
+}
+
+// --- Configuration ---
+
+export interface RelayEnvironment {
+  APPLE_TEAM_ID?: string; APNS_KEY_ID?: string; APNS_PRIVATE_KEY_P8?: string;
+  RELAY_SEAL_KEYS?: string; RELAY_ACTIVE_SEAL_KID?: string; ATTEST_MODE?: string;
+  RELAY_REGISTER_SECRET?: string; ALLOW_SANDBOX_ATTEST?: string;
+}
+
+export interface ParsedRelaySettings {
+  readonly fingerprint: string; readonly teamId: string; readonly keyId: string; readonly keyFingerprint: string;
+  readonly privateKeyPem: string; readonly sealKeysRaw: string; readonly activeSealKid?: string;
+  readonly attestMode: "strict" | "secret"; readonly registerSecret?: string; readonly allowSandbox: boolean;
+}
+
+export async function parseRelaySettings(env: RelayEnvironment): Promise<ParsedRelaySettings> {
+  const { APNS_KEY_ID: keyId, APNS_PRIVATE_KEY_P8: p8 } = env;
+  if (!keyId || !p8) throw new TypeError("missing_relay_configuration");
+  const base = await parseEdgeBaseAuth({
+    teamId: env.APPLE_TEAM_ID, sealKeysRaw: env.RELAY_SEAL_KEYS, activeSealKid: env.RELAY_ACTIVE_SEAL_KID,
+    attestMode: env.ATTEST_MODE, registerSecret: env.RELAY_REGISTER_SECRET, allowSandboxRaw: env.ALLOW_SANDBOX_ATTEST,
+    missingError: "missing_relay_configuration", teamIdError: "invalid_apns_identity",
+  });
+  if (!/^[A-Z0-9]{10}$/.test(keyId)) throw new TypeError("invalid_apns_identity");
+  const keyFingerprint = await computeApnsKeyFingerprint(p8);
+  const fingerprint = [
+    base.teamId, keyId, base.attestMode, base.allowSandbox ? "1" : "0",
+    base.activeSealKid ?? "", base.sealDigest, keyFingerprint, base.secretDigest,
+  ].join("\0");
+  return { ...base, fingerprint, keyId, keyFingerprint, privateKeyPem: p8.replaceAll("\\n", "\n") };
+}
+
+export async function createConfiguredRelayHandler(
+  env: RelayEnvironment, stateStore: RelayAttestStateStore, apnsTransport: ApnsTransport,
+) {
+  const s = await parseRelaySettings(env);
+  const [sealKeys, apnsJwt] = await Promise.all([
+    parseSealKeyRing(s.sealKeysRaw, s.activeSealKid),
+    createApnsJwtProvider({ teamId: s.teamId, keyId: s.keyId, privateKeyPem: s.privateKeyPem }),
+  ]);
+  return createPushRelayHandler({ ...s, sealKeys, apnsJwt, stateStore, apnsTransport });
+}
+
+// --- HTTP Handler ---
 
 type Route = "health" | "challenge" | "attest" | "assert" | "push" | "revoke" | "unknown";
-const routes: ReadonlyMap<string, Route> = new Map([
+const ROUTES: ReadonlyMap<string, Route> = new Map([
   ["/healthz", "health"], ["/v1/challenge", "challenge"], ["/v1/register/attest", "attest"],
   ["/v1/register/assert", "assert"], ["/v1/push", "push"], ["/v1/revoke", "revoke"],
 ]);
 type RateBucket = "challenge" | "register" | "revoke" | "device" | "client";
-const rateWindowMs = 60_000;
-const circuitDurationMs = 60_000;
-const defaultLimits: Record<RateBucket, number> = { challenge: 60, register: 60, revoke: 60, device: 120, client: 240 };
+const RATE_WINDOW_MS = 60_000;
+const DEFAULT_LIMITS: Record<RateBucket, number> = { challenge: 60, register: 60, revoke: 60, device: 120, client: 240 };
 
 export interface PushRelayRequestContext { clientKey?: string }
 export interface PushRelayLogEvent { event: Route; status: number; code?: RelayErrorCode }
 export interface PushRelayCircuitState { until: number }
 export interface PushRelayHandlerDeps {
-  teamId: string;
-  keyId: string;
-  sealKeys: SealKeyRing;
-  stateStore: RelayAttestStateStore;
-  apnsJwt: ApnsJwtProvider;
-  apnsTransport: ApnsTransport;
-  attestMode?: "strict" | "secret";
-  registerSecret?: string;
-  allowSandbox?: boolean;
-  trustedRoots?: readonly Uint8Array[];
-  now?: () => number;
-  challengeTtlMs?: number;
-  rateLimits?: Partial<Record<RateBucket, number>>;
-  circuitState?: PushRelayCircuitState;
-  log?: (event: PushRelayLogEvent) => void;
+  teamId: string; keyId: string; sealKeys: SealKeyRing; stateStore: RelayAttestStateStore;
+  apnsJwt: ApnsJwtProvider; apnsTransport: ApnsTransport; attestMode?: "strict" | "secret";
+  registerSecret?: string; allowSandbox?: boolean; trustedRoots?: readonly Uint8Array[];
+  now?: () => number; challengeTtlMs?: number; rateLimits?: Partial<Record<RateBucket, number>>;
+  circuitState?: PushRelayCircuitState; log?: (event: PushRelayLogEvent) => void;
 }
 
-function validated<T>(result: PushRelayValidation<T>): T {
-  if (result.ok) return result.value;
-  if (result.error.path[0] === "relayToken" && result.error.code !== "missing_field") {
-    throw new RelayError(401, "invalid_relay_token");
-  }
+function validated<T>(res: PushRelayValidation<T>): T {
+  if (res.ok) return res.value;
+  if (res.error.path[0] === "relayToken" && res.error.code !== "missing_field") throw new RelayError(401, "invalid_relay_token");
   throw new RelayError(400, "invalid_request");
-}
-
-function json(body: object, status = 200, retryAfterMs?: number): Response {
-  const headers: Record<string, string> = { "cache-control": "no-store" };
-  if (retryAfterMs !== undefined) headers["retry-after"] = String(Math.ceil(retryAfterMs / 1000));
-  return Response.json(body, { status, headers });
 }
 
 export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
@@ -66,84 +160,40 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
   if (mode === "secret" && !deps.registerSecret) throw new TypeError("missing_register_secret");
   const secretHash = mode === "secret" ? sha256(utf8Encode(deps.registerSecret!)) : undefined;
   const challengeTtl = deps.challengeTtlMs ?? 5 * 60_000;
-  const limits = { ...defaultLimits, ...deps.rateLimits };
+  const limits = { ...DEFAULT_LIMITS, ...deps.rateLimits };
   if (![challengeTtl, ...Object.values(limits)].every(n => Number.isSafeInteger(n) && n > 0)) {
     throw new TypeError("invalid_relay_limits");
   }
   const circuit = deps.circuitState ?? { until: 0 };
 
-  function checkCircuit() {
-    const remaining = circuit.until - now();
-    if (remaining > 0) throw new RelayError(503, "apns_circuit_open", remaining);
-  }
-
-  async function limit(bucket: RateBucket, subject: string) {
-    const result = await stateStore.checkRateLimit(bucket + ":" + subject, limits[bucket], rateWindowMs, now());
-    if (!result.allowed) throw new RelayError(429, "rate_limited", result.retryAfterMs);
-  }
-
-  async function clientScope(ctx: PushRelayRequestContext) {
-    return ctx.clientKey ? hexEncode(await sha256(utf8Encode(ctx.clientKey))) : "unidentified";
-  }
-
-  async function attest(request: PushRelayAttestRequest) {
-    let record: AttestKeyRecord;
-    if (mode === "secret") {
-      const { keyId, bundleId, platform, env } = request;
-      const rpIdHashHex = hexEncode(await sha256(utf8Encode(teamId + "." + bundleId)));
-      record = { keyId, bundleId, platform, env, rpIdHashHex, spkiB64Url: "", lastSignCount: 0, grantGeneration: 1 };
-    } else {
-      try {
-        const proof = await verifyAppAttestAttestation(request, {
-          teamId, now: now(), allowSandbox: deps.allowSandbox, trustedRoots: deps.trustedRoots,
-        });
-        record = { ...proof, lastSignCount: 0, grantGeneration: 1 };
-      } catch { throw new RelayError(401, "invalid_attestation"); }
-    }
-    const saved = await stateStore.saveAttestRecord(record);
-    if (!saved.ok) throw new RelayError(409, saved.code);
-    return json(await issueSealedRelayGrant(deps.sealKeys, request, 1, now()));
-  }
-
-  async function renew(request: PushRelayAssertRequest) {
-    const record = await stateStore.getAttestRecord(request.keyId);
-    if (!record) throw new RelayError(401, "unknown_key");
-    const expectedRpIdHash = hexEncode(await sha256(utf8Encode(teamId + "." + request.bundleId)));
-    let nextSignCount = record.lastSignCount + 1;
-    if (mode === "strict") {
-      if (!record.spkiB64Url) throw new RelayError(401, "invalid_assertion");
-      try { nextSignCount = await verifyAppAttestAssertion(request, record, { teamId }); }
-      catch (error) {
-        if (error instanceof Error && error.message === "stale_assertion_counter") throw new RelayError(409, "stale_assertion_counter");
-        throw new RelayError(401, "invalid_assertion");
-      }
-    }
-    const update = await stateStore.advanceAssertionCounter({
-      keyId: request.keyId, nextSignCount, expectedRpIdHash, expectedBundleId: request.bundleId,
-      expectedEnv: request.env, expectedPlatform: request.platform, now: now(),
-    });
-    if (!update.ok) throw new RelayError(update.code === "stale_assertion_counter" ? 409 : 401, update.code);
-    return json(await issueSealedRelayGrant(deps.sealKeys, request, update.grantGeneration, now()));
-  }
+  const checkCircuit = () => { const rem = circuit.until - now(); if (rem > 0) throw new RelayError(503, "apns_circuit_open", rem); };
+  const checkLimit = async (bucket: RateBucket, subject: string) => {
+    const r = await stateStore.checkRateLimit(`${bucket}:${subject}`, limits[bucket], RATE_WINDOW_MS, now());
+    if (!r.allowed) throw new RelayError(429, "rate_limited", r.retryAfterMs);
+  };
 
   async function register(http: Request, route: "attest" | "assert", ctx: PushRelayRequestContext) {
     const body = await readRelayJson(http, route === "attest" ? PUSH_RELAY_ATTEST_BODY_LIMIT : PUSH_RELAY_BODY_LIMIT);
-    const request = route === "attest" ? validated(validatePushRelayAttestRequest(body)) : validated(validatePushRelayAssertRequest(body));
-    await limit("register", await clientScope(ctx));
-    if (secretHash) {
-      const header = http.headers.get("X-Kulo-Relay-Register-Secret") ?? "";
-      if (!constantTimeEqual(await sha256(utf8Encode(header)), await secretHash)) throw new RelayError(401, "invalid_register_secret");
-    }
-    if (!await stateStore.consumeChallenge(request.challenge, now())) throw new RelayError(401, "invalid_challenge");
-    if (request.env === "sandbox" && !deps.allowSandbox) throw new RelayError(403, "sandbox_disabled");
-    return "attestationObject" in request ? attest(request) : renew(request);
+    const req = route === "attest" ? validated(validatePushRelayAttestRequest(body)) : validated(validatePushRelayAssertRequest(body));
+    await checkLimit("register", await hashClientScope(ctx.clientKey));
+    await verifyRegisterSecretHeader(http, "X-Kulo-Relay-Register-Secret", secretHash, () => new RelayError(401, "invalid_register_secret"));
+    if (!await stateStore.consumeChallenge(req.challenge, now())) throw new RelayError(401, "invalid_challenge");
+    if (req.env === "sandbox" && !deps.allowSandbox) throw new RelayError(403, "sandbox_disabled");
+    const gen = await completeAppleAttestFlow({
+      mode, teamId, now: now(), allowSandbox: deps.allowSandbox, trustedRoots: deps.trustedRoots, store: stateStore,
+      keyId: req.keyId, env: req.env, platform: req.platform, bundleId: req.bundleId,
+      clientData: buildCanonicalClientData(req),
+      attestationObject: "attestationObject" in req ? req.attestationObject : undefined,
+      assertion: "assertion" in req ? req.assertion : undefined,
+      fail: (status, code) => new RelayError(status, code),
+    });
+    return jsonResponse(await issueSealedRelayGrant(deps.sealKeys, req, gen, now()));
   }
 
   async function sendToApns(input: ApnsTransportInput) {
     checkCircuit();
     let result;
-    try { result = await deps.apnsTransport.send(input); }
-    catch { throw new RelayError(502, "apns_transport_error"); }
+    try { result = await deps.apnsTransport.send(input); } catch { throw new RelayError(502, "apns_transport_error"); }
     const checked = validatePushRelaySendResponse(result);
     if (!checked.ok || checked.value.reason === "ApnsDeliveryUnknown"
       || checked.value.status < 200 || [204, 205, 304].includes(checked.value.status)) {
@@ -154,81 +204,57 @@ export function createPushRelayHandler(deps: PushRelayHandlerDeps) {
 
   async function push(http: Request, ctx: PushRelayRequestContext) {
     checkCircuit();
-    const request = validated(validatePushRelaySendRequest(await readRelayJson(http, PUSH_RELAY_BODY_LIMIT)));
-    const sealed = await unsealRelayToken(deps.sealKeys, request.relayToken, now());
+    const req = validated(validatePushRelaySendRequest(await readRelayJson(http, PUSH_RELAY_BODY_LIMIT)));
+    const sealed = await unsealRelayToken(deps.sealKeys, req.relayToken, now());
     if (sealed.env === "sandbox" && !deps.allowSandbox) throw new RelayError(403, "sandbox_disabled");
-    const grantKey = deriveGrantRevocationKey(sealed.deviceHash, sealed.grantGeneration);
-    if (await stateStore.isGrantRevoked(grantKey, now())) throw new RelayError(401, "relay_token_revoked");
+    if (await stateStore.isGrantRevoked(deriveGrantRevocationKey(sealed.deviceHash, sealed.grantGeneration), now())) {
+      throw new RelayError(401, "relay_token_revoked");
+    }
     const rateNow = now();
-    const clientBucket = ctx.clientKey ? "client:" + await clientScope(ctx) : undefined;
-    const [deviceLimit, clientLimit] = await Promise.all([
-      stateStore.checkRateLimit("device:" + sealed.deviceHash, limits.device, rateWindowMs, rateNow),
-      clientBucket ? stateStore.checkRateLimit(clientBucket, limits.client, rateWindowMs, rateNow) : undefined,
+    const clientBucket = ctx.clientKey ? `client:${await hashClientScope(ctx.clientKey)}` : undefined;
+    const [devLim, cliLim] = await Promise.all([
+      stateStore.checkRateLimit(`device:${sealed.deviceHash}`, limits.device, RATE_WINDOW_MS, rateNow),
+      clientBucket ? stateStore.checkRateLimit(clientBucket, limits.client, RATE_WINDOW_MS, rateNow) : undefined,
     ]);
-    if (!deviceLimit.allowed) throw new RelayError(429, "rate_limited", deviceLimit.retryAfterMs);
-    if (clientLimit && !clientLimit.allowed) throw new RelayError(429, "rate_limited", clientLimit.retryAfterMs);
-    const input = {
-      env: sealed.env, apnsToken: sealed.apnsToken,
-      payload: buildApnsPushPayload(request), headers: buildApnsPushHeaders(request, sealed),
-    };
+    if (!devLim.allowed) throw new RelayError(429, "rate_limited", devLim.retryAfterMs);
+    if (cliLim && !cliLim.allowed) throw new RelayError(429, "rate_limited", cliLim.retryAfterMs);
+    const input = { env: sealed.env, apnsToken: sealed.apnsToken, payload: buildApnsPushPayload(req), headers: buildApnsPushHeaders(req, sealed) };
     const jwt = await deps.apnsJwt.getToken(now());
-    let result = await sendToApns({ ...input, jwt });
-    if (result.status === 403 && result.reason === "ExpiredProviderToken") {
+    let res = await sendToApns({ ...input, jwt });
+    if (res.status === 403 && res.reason === "ExpiredProviderToken") {
       await deps.apnsJwt.invalidate(teamId, keyId, jwt);
       checkCircuit();
-      const freshJwt = await deps.apnsJwt.getToken(now());
-      result = await sendToApns({ ...input, jwt: freshJwt });
+      res = await sendToApns({ ...input, jwt: await deps.apnsJwt.getToken(now()) });
     }
-    if (result.status === 403 && (result.reason === "InvalidProviderToken" || result.reason === "MissingProviderToken")) {
-      circuit.until = now() + circuitDurationMs;
+    if (res.status === 403 && (res.reason === "InvalidProviderToken" || res.reason === "MissingProviderToken")) {
+      circuit.until = now() + 60_000;
       await deps.apnsJwt.invalidate(teamId, keyId);
     }
-    return json(result, result.status, result.retryAfterMs);
+    return jsonResponse(res, res.status, res.retryAfterMs);
   }
 
   async function dispatch(http: Request, route: Route, ctx: PushRelayRequestContext): Promise<Response> {
     if (route === "unknown") throw new RelayError(404, "not_found");
-    const isGet = route === "health" || route === "challenge";
-    if (http.method !== (isGet ? "GET" : "POST")) throw new RelayError(405, "method_not_allowed");
-    switch (route) {
-      case "health": return json({ ok: true, attestMode: mode, ready: true });
-      case "challenge": {
-        await limit("challenge", await clientScope(ctx));
-        const challenge = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
-        const issued = now();
-        const expiresAt = issued + challengeTtl;
-        await stateStore.issueChallenge({ challenge, expiresAt, now: issued });
-        return json({ challenge, expiresAt });
-      }
-      case "attest":
-      case "assert": return register(http, route, ctx);
-      case "push": return push(http, ctx);
-      case "revoke": {
-        const { relayToken } = validated(validatePushRelayRevokeRequest(await readRelayJson(http, PUSH_RELAY_BODY_LIMIT)));
-        await limit("revoke", await clientScope(ctx));
-        try {
-          const sealed = await unsealRelayToken(deps.sealKeys, relayToken, now());
-          await stateStore.revokeGrant(deriveGrantRevocationKey(sealed.deviceHash, sealed.grantGeneration), sealed.exp, now());
-        } catch (error) {
-          if (!(error instanceof RelayError && error.code === "relay_token_expired")) throw error;
-        }
-        return json({ ok: true });
-      }
+    if (http.method !== (route === "health" || route === "challenge" ? "GET" : "POST")) throw new RelayError(405, "method_not_allowed");
+    if (route === "health") return jsonResponse({ ok: true, attestMode: mode, ready: true });
+    if (route === "challenge") {
+      await checkLimit("challenge", await hashClientScope(ctx.clientKey));
+      return issueEdgeChallengeResponse(stateStore, now, challengeTtl);
     }
+    if (route === "attest" || route === "assert") return register(http, route, ctx);
+    if (route === "push") return push(http, ctx);
+    const { relayToken } = validated(validatePushRelayRevokeRequest(await readRelayJson(http, PUSH_RELAY_BODY_LIMIT)));
+    await checkLimit("revoke", await hashClientScope(ctx.clientKey));
+    try {
+      const sealed = await unsealRelayToken(deps.sealKeys, relayToken, now());
+      await stateStore.revokeGrant(deriveGrantRevocationKey(sealed.deviceHash, sealed.grantGeneration), sealed.exp, now());
+    } catch (err) { if (!(err instanceof RelayError && err.code === "relay_token_expired")) throw err; }
+    return jsonResponse({ ok: true });
   }
 
-  return async (request: Request, ctx: PushRelayRequestContext = {}): Promise<Response> => {
-    const event = routes.get(new URL(request.url).pathname) ?? "unknown";
-    let response: Response;
-    let code: RelayErrorCode | undefined;
-    try { response = await dispatch(request, event, ctx); }
-    catch (error) {
-      const failure = error instanceof RelayError ? error : new RelayError(500, "internal_error");
-      code = failure.code;
-      response = json({ ok: false, code, retryAfterMs: failure.retryAfterMs }, failure.status, failure.retryAfterMs);
-    }
-    // Observability must never turn an already submitted push into a retry.
-    try { deps.log?.({ event, status: response.status, ...(code ? { code } : {}) }); } catch { /* Observer failure. */ }
-    return response;
-  };
+  const run = createEdgeFetch<Route, RelayErrorCode, PushRelayRequestContext>({
+    routes: ROUTES, unknownRoute: "unknown", internalCode: "internal_error",
+    isError: (err): err is RelayError => err instanceof RelayError, dispatch, log: deps.log,
+  });
+  return (request: Request, ctx: PushRelayRequestContext = {}) => run(request, ctx);
 }

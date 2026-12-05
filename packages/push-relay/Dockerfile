@@ -1,15 +1,20 @@
+# Build from workspace root: docker build -f packages/push-relay/Dockerfile .
 FROM node:22-slim AS build
-WORKDIR /build
-COPY package.json tsconfig.json tsconfig.node.json ./
-RUN npm install --include=dev --ignore-scripts --no-audit --no-fund
-COPY src ./src
-RUN ./node_modules/.bin/tsc -p tsconfig.node.json
+WORKDIR /workspace
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/edge-core/package.json packages/edge-core/tsconfig.json packages/edge-core/tsconfig.node.json ./packages/edge-core/
+COPY packages/push-relay/package.json packages/push-relay/tsconfig.json packages/push-relay/tsconfig.node.json ./packages/push-relay/
+RUN pnpm install --frozen-lockfile --filter @kulo/push-relay...
+COPY packages/edge-core/src ./packages/edge-core/src
+COPY packages/push-relay/src ./packages/push-relay/src
+RUN pnpm --filter @kulo/push-relay... build
 
 FROM node:22-slim
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8080 RELAY_SQLITE_PATH=/data/relay-state.sqlite
 WORKDIR /opt/relay
-COPY package.json LICENSE ./
-COPY --from=build /build/dist/node ./dist/node
+COPY packages/push-relay/package.json packages/push-relay/LICENSE ./
+COPY --from=build /workspace/packages/push-relay/dist/node ./dist/node
 RUN mkdir -p /data && chown node:node /data
 USER node
 VOLUME ["/data"]

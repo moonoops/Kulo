@@ -334,5 +334,15 @@ it("ships its own Apache 2.0 license and requires no other runtime package", () 
   expect(license).toContain("END OF TERMS AND CONDITIONS");
   expect(Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies, ...manifest.optionalDependencies })).toEqual([]);
   expect(manifest.bundledDependencies ?? manifest.bundleDependencies ?? []).toEqual([]);
-  expect(Object.keys(manifest.devDependencies ?? {}).filter(name => name.startsWith("@kulo/"))).toEqual([]);
+  const kuloDevDeps = Object.keys(manifest.devDependencies ?? {}).filter(name => name.startsWith("@kulo/"));
+  expect(kuloDevDeps.every(name => name === "@kulo/edge-core")).toBe(true);
+  if (kuloDevDeps.includes("@kulo/edge-core")) {
+    const edgeBase = new URL("../packages/edge-core/", import.meta.url);
+    const edgeManifest = JSON.parse(readFileSync(new URL("package.json", edgeBase), "utf8"));
+    const edgeLicense = readFileSync(new URL("LICENSE", edgeBase), "utf8");
+    expect(edgeManifest.license).toBe("Apache-2.0");
+    expect(edgeLicense).toMatch(/Apache License\s+Version 2\.0, January 2004/);
+    expect(Object.keys({ ...edgeManifest.dependencies, ...edgeManifest.peerDependencies, ...edgeManifest.optionalDependencies })).toEqual([]);
+    expect(Object.keys(edgeManifest.devDependencies ?? {}).filter(name => name.startsWith("@kulo/"))).toEqual([]);
+  }
 });

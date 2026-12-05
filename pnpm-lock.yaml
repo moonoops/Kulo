@@ -109,6 +109,15 @@ importers:
         specifier: ^6.3.5
         version: 6.4.6(@types/node@22.20.5)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1)
 
+  packages/edge-core:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.5
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/env:
     dependencies:
       '@anthropic-ai/claude-agent-sdk':
@@ -219,9 +228,15 @@ importers:
 
   packages/p2p-signal:
     devDependencies:
+      '@kulo/edge-core':
+        specifier: workspace:*
+        version: link:../edge-core
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.5
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
       typescript:
         specifier: ^5.8.3
         version: 5.9.3
@@ -234,9 +249,15 @@ importers:
 
   packages/push-relay:
     devDependencies:
+      '@kulo/edge-core':
+        specifier: workspace:*
+        version: link:../edge-core
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.5
+      esbuild:
+        specifier: 0.28.2
+        version: 0.28.2
       typescript:
         specifier: ^5.8.3
         version: 5.9.3

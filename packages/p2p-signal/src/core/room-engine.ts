@@ -1,81 +1,130 @@
 // SPDX-License-Identifier: Apache-2.0
-import { constantTimeEqual, hexDecode, sha256, utf8Encode } from "./base64.js";
 import {
-  WS_CLOSE_BINARY_NOT_ALLOWED, WS_CLOSE_GRANT_REVOKED, WS_CLOSE_INVALID_FRAME,
-  WS_CLOSE_MESSAGE_TOO_BIG, WS_CLOSE_PAIRING_EXPIRED, WS_CLOSE_RATE_LIMITED,
-  WS_CLOSE_ROOM_FULL, WS_CLOSE_SESSION_REPLACED, WS_CLOSE_STALE_CLUSTER_EPOCH,
-  WS_CLOSE_TOKEN_EXPIRED,
-} from "./errors.js";
-import type { SignalIceConfig } from "./ice-config.js";
-import { deriveSignalGrantRevocationKey } from "./sealed-token.js";
+  constantTimeEqual, hexDecode, sha256, utf8Encode,
+  type CfDurableObjectStorage, type CfDurableObjectTransaction,
+} from "@kulo/edge-core";
 import {
-  parseIncomingSignalMessage, SIGNAL_ACTIVE_WINDOW_MS, SIGNAL_MAX_CANDIDATES_PER_ATTEMPT,
-  SIGNAL_MAX_MESSAGES_PER_MIN, SIGNAL_RATE_WINDOW_MS,
-} from "./signal-frames.js";
+  deriveSignalGrantRevocationKey, WS_CLOSE_BINARY_NOT_ALLOWED, WS_CLOSE_GRANT_REVOKED,
+  WS_CLOSE_INVALID_FRAME, WS_CLOSE_MESSAGE_TOO_BIG, WS_CLOSE_PAIRING_EXPIRED,
+  WS_CLOSE_RATE_LIMITED, WS_CLOSE_ROOM_FULL, WS_CLOSE_SESSION_REPLACED,
+  WS_CLOSE_STALE_CLUSTER_EPOCH, WS_CLOSE_TOKEN_EXPIRED, type SignalIceConfig, type SignalIceServer,
+} from "./schema.js";
 
+// --- Strict Whitelisted Anti-Relay Signaling Frames ---
+
+export const SIGNAL_MAX_FRAME_BYTES = 4096;
+export const SIGNAL_MAX_MESSAGES_PER_MIN = 30;
+export const SIGNAL_RATE_WINDOW_MS = 60_000;
+export const SIGNAL_MAX_CANDIDATES_PER_ATTEMPT = 16;
+export const SIGNAL_ACTIVE_WINDOW_MS = 30_000;
 export const MAX_ROOM_CLIENTS = 8;
 export const PAIRING_CLIENT_DEVICE_ID = "pairing-client";
+
+export interface DialRequestFrame {
+  type: "dial_request"; attemptId: string; ufrag: string; pwd: string; candidates?: string[]; fromDeviceId?: string;
+}
+export interface DialAnswerFrame {
+  type: "dial_answer"; attemptId: string; toDeviceId?: string; ufrag: string; pwd: string; candidates?: string[];
+}
+export interface TrickleCandidateFrame {
+  type: "trickle_candidate"; attemptId: string; toDeviceId?: string; fromDeviceId?: string; candidate: string;
+}
+export interface DialCancelFrame {
+  type: "dial_cancel"; attemptId: string; toDeviceId?: string; fromDeviceId?: string; reason?: string;
+}
+export interface PeerStatusFrame {
+  type: "peer_status"; role?: "hub" | "client"; deviceId?: string; online?: boolean; roomEpoch?: number;
+}
+export interface IceConfigFrame {
+  type: "ice_config"; roomEpoch?: number; peerOnline?: boolean; expiresAt?: number; iceServers?: SignalIceServer[];
+}
+export type SignalControlFrame =
+  | DialRequestFrame | DialAnswerFrame | TrickleCandidateFrame | DialCancelFrame | PeerStatusFrame | IceConfigFrame;
+export type FrameParseResult =
+  | { ok: true; kind: "ping" }
+  | { ok: true; kind: "frame"; frame: SignalControlFrame }
+  | { ok: false; reason: "binary_not_allowed" | "message_too_big" | "invalid_frame" };
+
+const ATTEMPT_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const DEVICE_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const CTRL_RE = /[\x00-\x1f\x7f]/;
+const INVALID: FrameParseResult = { ok: false, reason: "invalid_frame" };
+const isClean = (v: unknown, min: number, max: number): v is string =>
+  typeof v === "string" && v.length >= min && v.length <= max && !CTRL_RE.test(v);
+const FRAME_KEYS: Record<string, readonly string[]> = {
+  dial_request: ["type", "attemptId", "ufrag", "pwd", "candidates"],
+  dial_answer: ["type", "attemptId", "toDeviceId", "ufrag", "pwd", "candidates"],
+  trickle_candidate: ["type", "attemptId", "toDeviceId", "candidate"],
+  dial_cancel: ["type", "attemptId", "toDeviceId", "reason"],
+  peer_status: ["type"],
+  ice_config: ["type"],
+};
+
+/** Anti-relay physical hard lock: reject binary (1003), plain "ping", >4096B UTF-8 (1009), strict whitelist. */
+export function parseIncomingSignalMessage(raw: string | ArrayBuffer | ArrayBufferView): FrameParseResult {
+  if (typeof raw !== "string") return { ok: false, reason: "binary_not_allowed" };
+  if (raw === "ping") return { ok: true, kind: "ping" };
+  if (utf8Encode(raw).byteLength > SIGNAL_MAX_FRAME_BYTES) return { ok: false, reason: "message_too_big" };
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return INVALID; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return INVALID;
+  const o = parsed as Record<string, unknown>;
+  const type = typeof o.type === "string" ? o.type : "";
+  const allowed = FRAME_KEYS[type];
+  if (!allowed || !Reflect.ownKeys(o).every(k => typeof k === "string" && allowed.includes(k))) return INVALID;
+  if (type === "peer_status" || type === "ice_config") return { ok: true, kind: "frame", frame: { type } };
+  if (typeof o.attemptId !== "string" || !ATTEMPT_RE.test(o.attemptId)) return INVALID;
+  const toDeviceId = type !== "dial_request" ? o.toDeviceId : undefined;
+  if (toDeviceId !== undefined && (typeof toDeviceId !== "string" || !DEVICE_RE.test(toDeviceId))) return INVALID;
+  const toOpt = toDeviceId !== undefined ? { toDeviceId } : {};
+
+  if (type === "dial_request" || type === "dial_answer") {
+    if (!isClean(o.ufrag, 1, 128) || !isClean(o.pwd, 1, 256)) return INVALID;
+    if (o.candidates !== undefined
+      && (!Array.isArray(o.candidates) || o.candidates.length > SIGNAL_MAX_CANDIDATES_PER_ATTEMPT
+        || !o.candidates.every(c => isClean(c, 1, 512)))) return INVALID;
+    const candOpt = o.candidates !== undefined ? { candidates: o.candidates as string[] } : {};
+    return {
+      ok: true, kind: "frame",
+      frame: type === "dial_request"
+        ? { type, attemptId: o.attemptId, ufrag: o.ufrag, pwd: o.pwd, ...candOpt }
+        : { type, attemptId: o.attemptId, ufrag: o.ufrag, pwd: o.pwd, ...toOpt, ...candOpt },
+    };
+  }
+  if (type === "trickle_candidate") {
+    if (!isClean(o.candidate, 1, 512)) return INVALID;
+    return { ok: true, kind: "frame", frame: { type, attemptId: o.attemptId, candidate: o.candidate, ...toOpt } };
+  }
+  if (o.reason !== undefined && !isClean(o.reason, 1, 64)) return INVALID;
+  return {
+    ok: true, kind: "frame",
+    frame: { type: "dial_cancel", attemptId: o.attemptId, ...toOpt, ...(o.reason !== undefined ? { reason: o.reason } : {}) },
+  };
+}
+
+// --- Hibernation-Safe Signal Room & 10-Minute Pairing Engine ---
+
 const MAX_TRACKED_ATTEMPTS = 6;
 const ROOM_META_KEY = "room_meta";
 const PAIRING_SESSION_KEY = "pairing_session";
 
 export interface SignalSocketAttachment {
-  v: 1;
-  kind: "room" | "pairing";
-  role: "hub" | "client";
-  roomId: string;
-  deviceId?: string;
-  deviceHash: string;
-  grantGeneration: number;
-  roomEpoch: number;
-  clusterEpoch: number;
-  exp: number;
-  winStart: number;
-  msgCount: number;
-  attempts: Record<string, number>;
-  dialExp?: number;
-  dialAttemptId?: string;
+  v: 1; kind: "room" | "pairing"; role: "hub" | "client"; roomId: string; deviceId?: string;
+  deviceHash: string; grantGeneration: number; roomEpoch: number; clusterEpoch: number;
+  exp: number; winStart: number; msgCount: number; attempts: Record<string, number>;
+  dialExp?: number; dialAttemptId?: string;
 }
-
-export interface PersistedRoomMeta {
-  maxClusterEpoch: number;
-  minRoomEpoch: number;
-  revokedGrants: Record<string, number>;
-}
-
+export interface PersistedRoomMeta { maxClusterEpoch: number; minRoomEpoch: number; revokedGrants: Record<string, number> }
 export interface PersistedPairingSession {
-  sessionId: string;
-  hubId: string;
-  spkiSHA256: string;
-  joinSecretHash: string;
-  ipHash: string;
-  createdAt: number;
-  expiresAt: number;
-  clientJoined: boolean;
-  clientDeviceHash?: string;
+  sessionId: string; hubId: string; spkiSHA256: string; joinSecretHash: string;
+  ipHash: string; createdAt: number; expiresAt: number; clientJoined: boolean; clientDeviceHash?: string;
 }
-
 export interface SignalWebSocket {
-  accept?(): void;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-  serializeAttachment(value: unknown): void;
-  deserializeAttachment(): unknown;
+  accept?(): void; send(data: string): void; close(code?: number, reason?: string): void;
+  serializeAttachment(value: unknown): void; deserializeAttachment(): unknown;
 }
-
-export interface SignalRoomStorageTx {
-  get<T>(key: string): Promise<T | undefined>;
-  put<T>(key: string, value: T): Promise<void>;
-  setAlarm(time: number): Promise<void>;
-}
-
-export interface SignalRoomStorage extends SignalRoomStorageTx {
-  delete?(key: string): Promise<boolean>;
-  deleteAll(): Promise<void>;
-  deleteAlarm(): Promise<void>;
-  transaction<T>(operation: (tx: SignalRoomStorageTx) => Promise<T>): Promise<T>;
-}
-
+export type SignalRoomStorageTx = CfDurableObjectTransaction;
+export type SignalRoomStorage = CfDurableObjectStorage;
 export interface SignalRoomHost {
   readonly storage: SignalRoomStorage;
   acceptWebSocket(ws: SignalWebSocket, tags: string[]): void;
@@ -85,196 +134,133 @@ export interface SignalRoomHost {
   getIceConfig(now: number): SignalIceConfig;
   onPairingClosed?(ipHash: string, sessionId: string, now: number): Promise<void> | void;
 }
-
 export interface ConnectPeerParams {
-  kind: "room" | "pairing";
-  role: "hub" | "client";
-  roomId: string;
-  hubId: string;
-  spkiSHA256: string;
-  deviceId?: string;
-  deviceHash: string;
-  grantGeneration: number;
-  roomEpoch: number;
-  clusterEpoch: number;
-  exp: number;
+  kind: "room" | "pairing"; role: "hub" | "client"; roomId: string; hubId: string; spkiSHA256: string;
+  deviceId?: string; deviceHash: string; grantGeneration: number; roomEpoch: number; clusterEpoch: number; exp: number;
 }
-
 export interface RoomRevokeCommand {
   target?: { deviceHash: string; grantGeneration: number; expiresAt: number };
-  bumpRoomEpoch?: boolean;
-  minRoomEpoch?: number;
-  hubRoomEpoch?: number;
+  bumpRoomEpoch?: boolean; minRoomEpoch?: number; hubRoomEpoch?: number;
 }
-
-export interface RoomRevokeResult {
-  minRoomEpoch: number;
-  kickedCount: number;
-}
-
+export interface RoomRevokeResult { minRoomEpoch: number; kickedCount: number }
 export type PairingJoinOutcome =
   | { ok: true; hubId: string; spkiSHA256: string; expiresAt: number }
   | { ok: false; code: "pairing_session_not_found" | "pairing_session_expired" | "pairing_slot_taken" | "invalid_invite_proof" };
 
-function defaultRoomMeta(): PersistedRoomMeta {
-  return { maxClusterEpoch: 0, minRoomEpoch: 1, revokedGrants: {} };
-}
+const defaultMeta = (): PersistedRoomMeta => ({ maxClusterEpoch: 0, minRoomEpoch: 1, revokedGrants: {} });
+const safeSend = (ws: SignalWebSocket, payload: object) => { try { ws.send(JSON.stringify(payload)); } catch { /* closing */ } };
+const safeClose = (ws: SignalWebSocket, code: number, reason: string) => { try { ws.close(code, reason); } catch { /* closed */ } };
 
-function safeSend(ws: SignalWebSocket, payload: object): void {
-  try {
-    ws.send(JSON.stringify(payload));
-  } catch { /* socket closing */ }
-}
-
-function safeClose(ws: SignalWebSocket, code: number, reason: string): void {
-  try {
-    ws.close(code, reason);
-  } catch { /* socket already closed */ }
-}
-
-function rejectPendingSocket(ws: SignalWebSocket, code: number, reason: string): { accepted: false; closeCode: number; closeReason: string } {
-  try {
-    ws.accept?.();
-  } catch { /* already accepted */ }
+function rejectPending(ws: SignalWebSocket, code: number, reason: string) {
+  try { ws.accept?.(); } catch { /* accepted */ }
   safeClose(ws, code, reason);
-  return { accepted: false, closeCode: code, closeReason: reason };
-}
-
-function isAttachment(value: unknown): value is SignalSocketAttachment {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const a = value as Record<string, unknown>;
-  return a.v === 1
-    && (a.kind === "room" || a.kind === "pairing")
-    && (a.role === "hub" || a.role === "client")
-    && typeof a.roomId === "string"
-    && typeof a.deviceHash === "string"
-    && typeof a.grantGeneration === "number"
-    && typeof a.roomEpoch === "number"
-    && typeof a.clusterEpoch === "number"
-    && typeof a.exp === "number"
-    && typeof a.winStart === "number"
-    && typeof a.msgCount === "number"
-    && a.attempts !== null && typeof a.attempts === "object" && !Array.isArray(a.attempts);
+  return { accepted: false as const, closeCode: code, closeReason: reason };
 }
 
 function readAttachment(ws: SignalWebSocket): SignalSocketAttachment | undefined {
   const raw = ws.deserializeAttachment();
-  return isAttachment(raw) ? raw : undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const a = raw as Record<string, unknown>;
+  const ok = a.v === 1 && (a.kind === "room" || a.kind === "pairing") && (a.role === "hub" || a.role === "client")
+    && typeof a.roomId === "string" && typeof a.deviceHash === "string"
+    && typeof a.grantGeneration === "number" && typeof a.roomEpoch === "number"
+    && typeof a.clusterEpoch === "number" && typeof a.exp === "number"
+    && typeof a.winStart === "number" && typeof a.msgCount === "number"
+    && a.attempts !== null && typeof a.attempts === "object" && !Array.isArray(a.attempts);
+  return ok ? (raw as SignalSocketAttachment) : undefined;
 }
 
-function isGrantRevokedInMeta(meta: PersistedRoomMeta, state: SignalSocketAttachment, now: number): boolean {
+function isRevoked(meta: PersistedRoomMeta, state: SignalSocketAttachment, now: number): boolean {
   if (state.roomEpoch < meta.minRoomEpoch) return true;
   if (state.role !== "client") return false;
-  const key = deriveSignalGrantRevocationKey(state.deviceHash, state.grantGeneration);
-  const exp = meta.revokedGrants[key];
+  const exp = meta.revokedGrants[deriveSignalGrantRevocationKey(state.deviceHash, state.grantGeneration)];
   return exp !== undefined && exp > now;
 }
 
-/**
- * Hibernation-safe room & 10-minute pairing state machine.
- * Hot-path `handleMessage` performs ZERO SQLite writes (persists counters solely in `ws.serializeAttachment()`).
- */
+/** Hot-path `handleMessage` performs ZERO SQLite writes (persists counters solely in `ws.serializeAttachment()`). */
 export class SignalRoomEngine {
   #metaCache?: PersistedRoomMeta;
-  #alarmScheduledAt?: number;
+  #alarmAt?: number;
 
   constructor(private readonly host: SignalRoomHost) {}
 
-  async #readRoomMeta(): Promise<PersistedRoomMeta> {
-    if (this.#metaCache) return this.#metaCache;
-    const stored = await this.host.storage.get<PersistedRoomMeta>(ROOM_META_KEY);
-    this.#metaCache = stored ?? defaultRoomMeta();
-    return this.#metaCache;
+  async #readMeta(): Promise<PersistedRoomMeta> {
+    return (this.#metaCache ??= (await this.host.storage.get<PersistedRoomMeta>(ROOM_META_KEY)) ?? defaultMeta());
   }
 
-  async #scheduleAlarmEarlier(deadline: number): Promise<void> {
+  async #scheduleEarlier(deadline: number): Promise<void> {
     if (!Number.isSafeInteger(deadline) || deadline <= 0) return;
-    if (this.#alarmScheduledAt !== undefined && this.#alarmScheduledAt <= deadline) return;
-    this.#alarmScheduledAt = deadline;
+    if (this.#alarmAt !== undefined && this.#alarmAt <= deadline) return;
+    this.#alarmAt = deadline;
     await this.host.storage.setAlarm(deadline);
   }
 
   async initPairingSession(session: Omit<PersistedPairingSession, "clientJoined">): Promise<void> {
     await this.host.storage.transaction(async tx => {
       const existing = await tx.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
-      if (existing && existing.expiresAt > session.createdAt) {
-        throw new Error("pairing_session_collision");
-      }
-      const record: PersistedPairingSession = { ...session, clientJoined: false };
-      await tx.put(PAIRING_SESSION_KEY, record);
+      if (existing && existing.expiresAt > session.createdAt) throw new Error("pairing_session_collision");
+      await tx.put(PAIRING_SESSION_KEY, { ...session, clientJoined: false });
       await tx.setAlarm(session.expiresAt);
     });
-    this.#alarmScheduledAt = session.expiresAt;
+    this.#alarmAt = session.expiresAt;
   }
 
   async joinPairingSession(inviteProof: string, deviceHash: string, now = this.host.now()): Promise<PairingJoinOutcome> {
     const computedHash = await sha256(utf8Encode(inviteProof));
     return this.host.storage.transaction(async tx => {
-      const session = await tx.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
-      if (!session) return { ok: false, code: "pairing_session_not_found" };
-      if (session.expiresAt <= now) return { ok: false, code: "pairing_session_expired" };
-      if (session.clientJoined) return { ok: false, code: "pairing_slot_taken" };
-      const expectedBytes = hexDecode(session.joinSecretHash);
-      if (!constantTimeEqual(computedHash, expectedBytes)) return { ok: false, code: "invalid_invite_proof" };
-      const updated: PersistedPairingSession = { ...session, clientJoined: true, clientDeviceHash: deviceHash };
-      await tx.put(PAIRING_SESSION_KEY, updated);
-      return { ok: true, hubId: session.hubId, spkiSHA256: session.spkiSHA256, expiresAt: session.expiresAt };
+      const s = await tx.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
+      if (!s) return { ok: false, code: "pairing_session_not_found" };
+      if (s.expiresAt <= now) return { ok: false, code: "pairing_session_expired" };
+      if (s.clientJoined) return { ok: false, code: "pairing_slot_taken" };
+      if (!constantTimeEqual(computedHash, hexDecode(s.joinSecretHash))) return { ok: false, code: "invalid_invite_proof" };
+      await tx.put(PAIRING_SESSION_KEY, { ...s, clientJoined: true, clientDeviceHash: deviceHash });
+      return { ok: true, hubId: s.hubId, spkiSHA256: s.spkiSHA256, expiresAt: s.expiresAt };
     });
   }
 
   async cancelPairingSession(expectedHubId: string, now = this.host.now()): Promise<boolean> {
     const session = await this.host.storage.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
     if (!session || session.hubId !== expectedHubId) return false;
-    for (const ws of this.host.getWebSockets()) {
-      safeClose(ws, WS_CLOSE_PAIRING_EXPIRED, "pairing_expired");
-    }
-    this.#alarmScheduledAt = undefined;
+    await this.#teardownPairing(session, now);
+    return true;
+  }
+
+  async #teardownPairing(session: PersistedPairingSession, now: number): Promise<void> {
+    for (const ws of this.host.getWebSockets()) safeClose(ws, WS_CLOSE_PAIRING_EXPIRED, "pairing_expired");
+    this.#alarmAt = undefined;
     await this.host.storage.deleteAlarm();
     await this.host.storage.deleteAll();
     await this.host.onPairingClosed?.(session.ipHash, session.sessionId, now);
-    return true;
   }
 
   async revoke(command: RoomRevokeCommand, now = this.host.now()): Promise<RoomRevokeResult> {
     let nextMeta!: PersistedRoomMeta;
     let nextAlarm: number | undefined;
     await this.host.storage.transaction(async tx => {
-      const meta = (await tx.get<PersistedRoomMeta>(ROOM_META_KEY)) ?? defaultRoomMeta();
+      const meta = (await tx.get<PersistedRoomMeta>(ROOM_META_KEY)) ?? defaultMeta();
       const pruned: Record<string, number> = {};
       for (const [key, exp] of Object.entries(meta.revokedGrants)) {
-        if (exp > now) {
-          pruned[key] = exp;
-          nextAlarm = nextAlarm === undefined ? exp : Math.min(nextAlarm, exp);
-        }
+        if (exp > now) { pruned[key] = exp; nextAlarm = nextAlarm === undefined ? exp : Math.min(nextAlarm, exp); }
       }
       if (command.target && command.target.expiresAt > now) {
         const key = deriveSignalGrantRevocationKey(command.target.deviceHash, command.target.grantGeneration);
-        const existing = pruned[key] ?? 0;
-        const exp = Math.max(existing, command.target.expiresAt);
+        const exp = Math.max(pruned[key] ?? 0, command.target.expiresAt);
         pruned[key] = exp;
         nextAlarm = nextAlarm === undefined ? exp : Math.min(nextAlarm, exp);
       }
       let minRoomEpoch = meta.minRoomEpoch;
-      if (command.bumpRoomEpoch) {
-        minRoomEpoch = Math.max(minRoomEpoch, command.hubRoomEpoch ?? minRoomEpoch) + 1;
-      }
-      if (command.minRoomEpoch !== undefined) {
-        minRoomEpoch = Math.max(minRoomEpoch, command.minRoomEpoch);
-      }
+      if (command.bumpRoomEpoch) minRoomEpoch = Math.max(minRoomEpoch, command.hubRoomEpoch ?? minRoomEpoch) + 1;
+      if (command.minRoomEpoch !== undefined) minRoomEpoch = Math.max(minRoomEpoch, command.minRoomEpoch);
       nextMeta = { maxClusterEpoch: meta.maxClusterEpoch, minRoomEpoch, revokedGrants: pruned };
       await tx.put(ROOM_META_KEY, nextMeta);
       if (nextAlarm !== undefined) await tx.setAlarm(nextAlarm);
     });
     this.#metaCache = nextMeta;
-    if (nextAlarm !== undefined) {
-      this.#alarmScheduledAt = this.#alarmScheduledAt === undefined ? nextAlarm : Math.min(this.#alarmScheduledAt, nextAlarm);
-    }
-
+    if (nextAlarm !== undefined) this.#alarmAt = this.#alarmAt === undefined ? nextAlarm : Math.min(this.#alarmAt, nextAlarm);
     let kickedCount = 0;
     for (const ws of this.host.getWebSockets()) {
       const state = readAttachment(ws);
-      if (!state || state.kind !== "room") continue;
-      if (isGrantRevokedInMeta(nextMeta, state, now)) {
+      if (state?.kind === "room" && isRevoked(nextMeta, state, now)) {
         safeClose(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
         kickedCount++;
       }
@@ -284,418 +270,215 @@ export class SignalRoomEngine {
 
   async connectWebSocket(ws: SignalWebSocket, params: ConnectPeerParams): Promise<{ accepted: boolean; closeCode?: number; closeReason?: string }> {
     const now = this.host.now();
-    if (params.exp <= now) {
-      return rejectPendingSocket(ws, WS_CLOSE_TOKEN_EXPIRED, "token_expired");
-    }
-
-    if (params.kind === "pairing") {
-      return this.#connectPairingSocket(ws, params, now);
-    }
-    return this.#connectRoomSocket(ws, params, now);
+    if (params.exp <= now) return rejectPending(ws, WS_CLOSE_TOKEN_EXPIRED, "token_expired");
+    return params.kind === "pairing" ? this.#connectPairing(ws, params, now) : this.#connectRoom(ws, params, now);
   }
 
-  async #connectPairingSocket(ws: SignalWebSocket, params: ConnectPeerParams, now: number) {
-    const session = await this.host.storage.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
-    if (!session || session.expiresAt <= now) {
-      return rejectPendingSocket(ws, WS_CLOSE_PAIRING_EXPIRED, "pairing_expired");
-    }
-    if (session.hubId !== params.hubId || session.spkiSHA256 !== params.spkiSHA256) {
-      return rejectPendingSocket(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
-    }
-    if (params.role === "client" && (!session.clientJoined || session.clientDeviceHash !== params.deviceHash)) {
-      return rejectPendingSocket(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
-    }
-
-    const roleTag = `role:${params.role}`;
-    for (const prev of this.host.getWebSockets(roleTag)) {
-      safeClose(prev, WS_CLOSE_SESSION_REPLACED, "session_replaced");
-    }
-    const deviceId = params.role === "client" ? PAIRING_CLIENT_DEVICE_ID : undefined;
-    const tags = params.role === "client" ? [roleTag, `device:${PAIRING_CLIENT_DEVICE_ID}`] : [roleTag];
-    const attachment: SignalSocketAttachment = {
-      v: 1,
-      kind: "pairing",
-      role: params.role,
-      roomId: params.roomId,
-      ...(deviceId ? { deviceId } : {}),
-      deviceHash: params.deviceHash,
-      grantGeneration: 1,
-      roomEpoch: 1,
-      clusterEpoch: 0,
-      exp: Math.min(params.exp, session.expiresAt),
-      winStart: now,
-      msgCount: 0,
-      attempts: {},
-    };
+  async #acceptAndInit(ws: SignalWebSocket, tags: string[], state: SignalSocketAttachment, minRoomEpoch: number, now: number) {
     this.host.acceptWebSocket(ws, tags);
-    ws.serializeAttachment(attachment);
-    await this.#scheduleAlarmEarlier(attachment.exp);
-    this.#sendInitialFrames(ws, attachment, 1, now);
-    return { accepted: true };
+    ws.serializeAttachment(state);
+    await this.#scheduleEarlier(state.exp);
+    const effective = Math.max(state.roomEpoch, minRoomEpoch);
+    const peers = this.host.getWebSockets(state.role === "hub" ? "role:client" : "role:hub");
+    this.#sendIce(ws, effective, peers.length > 0, now);
+    const status = state.role === "hub"
+      ? { type: "peer_status", role: "hub", online: true, roomEpoch: effective }
+      : { type: "peer_status", role: "client", deviceId: state.deviceId, online: true };
+    for (const peer of peers) safeSend(peer, status);
+    return { accepted: true as const };
   }
 
-  async #connectRoomSocket(ws: SignalWebSocket, params: ConnectPeerParams, now: number) {
-    let meta = await this.#readRoomMeta();
-    const candidateState: SignalSocketAttachment = {
-      v: 1,
-      kind: "room",
-      role: params.role,
-      roomId: params.roomId,
-      ...(params.role === "client" && params.deviceId ? { deviceId: params.deviceId } : {}),
-      deviceHash: params.deviceHash,
-      grantGeneration: params.grantGeneration,
-      roomEpoch: params.roomEpoch,
-      clusterEpoch: params.clusterEpoch,
-      exp: params.exp,
-      winStart: now,
-      msgCount: 0,
-      attempts: {},
-    };
+  #sendIce(ws: SignalWebSocket, roomEpoch: number, peerOnline: boolean, now: number): void {
+    const ice = this.host.getIceConfig(now);
+    safeSend(ws, { type: "ice_config", roomEpoch, peerOnline, ...(ice.expiresAt !== undefined ? { expiresAt: ice.expiresAt } : {}), iceServers: ice.iceServers });
+  }
 
-    if (isGrantRevokedInMeta(meta, candidateState, now)) {
-      return rejectPendingSocket(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
+  async #connectPairing(ws: SignalWebSocket, params: ConnectPeerParams, now: number) {
+    const session = await this.host.storage.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
+    if (!session || session.expiresAt <= now) return rejectPending(ws, WS_CLOSE_PAIRING_EXPIRED, "pairing_expired");
+    if (session.hubId !== params.hubId || session.spkiSHA256 !== params.spkiSHA256) return rejectPending(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
+    if (params.role === "client" && (!session.clientJoined || session.clientDeviceHash !== params.deviceHash)) {
+      return rejectPending(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
     }
+    const roleTag = `role:${params.role}`;
+    for (const prev of this.host.getWebSockets(roleTag)) safeClose(prev, WS_CLOSE_SESSION_REPLACED, "session_replaced");
+    const isClient = params.role === "client";
+    const attachment: SignalSocketAttachment = {
+      v: 1, kind: "pairing", role: params.role, roomId: params.roomId,
+      ...(isClient ? { deviceId: PAIRING_CLIENT_DEVICE_ID } : {}),
+      deviceHash: params.deviceHash, grantGeneration: 1, roomEpoch: 1, clusterEpoch: 0,
+      exp: Math.min(params.exp, session.expiresAt), winStart: now, msgCount: 0, attempts: {},
+    };
+    return this.#acceptAndInit(ws, isClient ? [roleTag, `device:${PAIRING_CLIENT_DEVICE_ID}`] : [roleTag], attachment, 1, now);
+  }
 
+  async #connectRoom(ws: SignalWebSocket, params: ConnectPeerParams, now: number) {
+    let meta = await this.#readMeta();
+    const state: SignalSocketAttachment = {
+      v: 1, kind: "room", role: params.role, roomId: params.roomId,
+      ...(params.role === "client" && params.deviceId ? { deviceId: params.deviceId } : {}),
+      deviceHash: params.deviceHash, grantGeneration: params.grantGeneration, roomEpoch: params.roomEpoch,
+      clusterEpoch: params.clusterEpoch, exp: params.exp, winStart: now, msgCount: 0, attempts: {},
+    };
+    if (isRevoked(meta, state, now)) return rejectPending(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
     if (params.role === "hub") {
-      if (params.clusterEpoch < meta.maxClusterEpoch) {
-        return rejectPendingSocket(ws, WS_CLOSE_STALE_CLUSTER_EPOCH, "stale_cluster_epoch");
-      }
+      if (params.clusterEpoch < meta.maxClusterEpoch) return rejectPending(ws, WS_CLOSE_STALE_CLUSTER_EPOCH, "stale_cluster_epoch");
       if (params.clusterEpoch > meta.maxClusterEpoch) {
         let stale = false;
         await this.host.storage.transaction(async tx => {
-          const current = (await tx.get<PersistedRoomMeta>(ROOM_META_KEY)) ?? defaultRoomMeta();
-          if (params.clusterEpoch < current.maxClusterEpoch) {
-            stale = true;
-            meta = current;
-            return;
-          }
-          meta = { ...current, maxClusterEpoch: params.clusterEpoch };
+          const cur = (await tx.get<PersistedRoomMeta>(ROOM_META_KEY)) ?? defaultMeta();
+          if (params.clusterEpoch < cur.maxClusterEpoch) { stale = true; meta = cur; return; }
+          meta = { ...cur, maxClusterEpoch: params.clusterEpoch };
           await tx.put(ROOM_META_KEY, meta);
         });
         this.#metaCache = meta;
-        if (stale) {
-          return rejectPendingSocket(ws, WS_CLOSE_STALE_CLUSTER_EPOCH, "stale_cluster_epoch");
-        }
+        if (stale) return rejectPending(ws, WS_CLOSE_STALE_CLUSTER_EPOCH, "stale_cluster_epoch");
       }
-      for (const prevHub of this.host.getWebSockets("role:hub")) {
-        safeClose(prevHub, WS_CLOSE_SESSION_REPLACED, "session_replaced");
-      }
-      this.host.acceptWebSocket(ws, ["role:hub"]);
-      ws.serializeAttachment(candidateState);
-      await this.#scheduleAlarmEarlier(candidateState.exp);
-      this.#sendInitialFrames(ws, candidateState, meta.minRoomEpoch, now);
-      return { accepted: true };
+      for (const prev of this.host.getWebSockets("role:hub")) safeClose(prev, WS_CLOSE_SESSION_REPLACED, "session_replaced");
+      return this.#acceptAndInit(ws, ["role:hub"], state, meta.minRoomEpoch, now);
     }
-
-    const deviceId = params.deviceId!;
-    const deviceTag = `device:${deviceId}`;
-    const existingForDevice = this.host.getWebSockets(deviceTag);
-    const allClients = this.host.getWebSockets("role:client");
-    const otherClients = allClients.filter(sock => !existingForDevice.includes(sock));
-    if (otherClients.length >= MAX_ROOM_CLIENTS) {
-      return rejectPendingSocket(ws, WS_CLOSE_ROOM_FULL, "room_full");
+    const deviceTag = `device:${params.deviceId!}`;
+    const existing = this.host.getWebSockets(deviceTag);
+    if (this.host.getWebSockets("role:client").filter(s => !existing.includes(s)).length >= MAX_ROOM_CLIENTS) {
+      return rejectPending(ws, WS_CLOSE_ROOM_FULL, "room_full");
     }
-    for (const prev of existingForDevice) {
-      safeClose(prev, WS_CLOSE_SESSION_REPLACED, "session_replaced");
-    }
-    this.host.acceptWebSocket(ws, ["role:client", deviceTag]);
-    ws.serializeAttachment(candidateState);
-    await this.#scheduleAlarmEarlier(candidateState.exp);
-    this.#sendInitialFrames(ws, candidateState, meta.minRoomEpoch, now);
-    return { accepted: true };
+    for (const prev of existing) safeClose(prev, WS_CLOSE_SESSION_REPLACED, "session_replaced");
+    return this.#acceptAndInit(ws, ["role:client", deviceTag], state, meta.minRoomEpoch, now);
   }
 
-  #sendInitialFrames(ws: SignalWebSocket, state: SignalSocketAttachment, minRoomEpoch: number, now: number): void {
-    const ice = this.host.getIceConfig(now);
-    const hubs = this.host.getWebSockets("role:hub");
-    const clients = this.host.getWebSockets("role:client");
-    const effectiveRoomEpoch = Math.max(state.roomEpoch, minRoomEpoch);
-
-    if (state.role === "hub") {
-      safeSend(ws, {
-        type: "ice_config",
-        roomEpoch: effectiveRoomEpoch,
-        peerOnline: clients.length > 0,
-        ...(ice.expiresAt !== undefined ? { expiresAt: ice.expiresAt } : {}),
-        iceServers: ice.iceServers,
-      });
-      for (const client of clients) {
-        safeSend(client, { type: "peer_status", role: "hub", online: true, roomEpoch: effectiveRoomEpoch });
-      }
-    } else {
-      safeSend(ws, {
-        type: "ice_config",
-        roomEpoch: effectiveRoomEpoch,
-        peerOnline: hubs.length > 0,
-        ...(ice.expiresAt !== undefined ? { expiresAt: ice.expiresAt } : {}),
-        iceServers: ice.iceServers,
-      });
-      for (const hub of hubs) {
-        safeSend(hub, { type: "peer_status", role: "client", deviceId: state.deviceId, online: true });
-      }
-    }
-  }
-
-  /** Hot-path message handler: ZERO SQLite writes. Uses only deserializeAttachment / serializeAttachment + getWebSockets. */
   async handleMessage(ws: SignalWebSocket, raw: string | ArrayBuffer | ArrayBufferView): Promise<void> {
     const parsed = parseIncomingSignalMessage(raw);
     if (!parsed.ok) {
-      if (parsed.reason === "binary_not_allowed") safeClose(ws, WS_CLOSE_BINARY_NOT_ALLOWED, "binary_not_allowed");
-      else if (parsed.reason === "message_too_big") safeClose(ws, WS_CLOSE_MESSAGE_TOO_BIG, "message_too_big");
-      else safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame");
+      safeClose(ws, parsed.reason === "binary_not_allowed" ? WS_CLOSE_BINARY_NOT_ALLOWED
+        : parsed.reason === "message_too_big" ? WS_CLOSE_MESSAGE_TOO_BIG : WS_CLOSE_INVALID_FRAME, parsed.reason);
       return;
     }
-
-    // Plain-text "ping" -> "pong" fallback for non-Cloudflare runtimes (Workers answers at edge without waking DO).
-    if (parsed.kind === "ping") {
-      try { ws.send("pong"); } catch { /* closing */ }
-      return;
-    }
-
+    if (parsed.kind === "ping") { try { ws.send("pong"); } catch { /* closing */ } return; }
     const now = this.host.now();
     const state = readAttachment(ws);
-    if (!state) {
-      safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame");
-      return;
-    }
+    if (!state) { safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame"); return; }
     if (now >= state.exp) {
-      safeClose(ws, state.kind === "pairing" ? WS_CLOSE_PAIRING_EXPIRED : WS_CLOSE_TOKEN_EXPIRED,
-        state.kind === "pairing" ? "pairing_expired" : "token_expired");
+      const p = state.kind === "pairing";
+      safeClose(ws, p ? WS_CLOSE_PAIRING_EXPIRED : WS_CLOSE_TOKEN_EXPIRED, p ? "pairing_expired" : "token_expired");
       return;
     }
-
     let minRoomEpoch = 1;
     if (state.kind === "room") {
-      const meta = await this.#readRoomMeta();
+      const meta = await this.#readMeta();
       minRoomEpoch = meta.minRoomEpoch;
-      if (isGrantRevokedInMeta(meta, state, now)) {
-        safeClose(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked");
-        return;
-      }
+      if (isRevoked(meta, state, now)) { safeClose(ws, WS_CLOSE_GRANT_REVOKED, "grant_revoked"); return; }
     }
-
-    // Sliding/fixed 60s window rate limit (30 msg/min) persisted purely in ws.serializeAttachment().
-    if (now - state.winStart >= SIGNAL_RATE_WINDOW_MS) {
-      state.winStart = now;
-      state.msgCount = 0;
+    if (now - state.winStart >= SIGNAL_RATE_WINDOW_MS) { state.winStart = now; state.msgCount = 0; }
+    if (++state.msgCount > SIGNAL_MAX_MESSAGES_PER_MIN) {
+      ws.serializeAttachment(state); safeClose(ws, WS_CLOSE_RATE_LIMITED, "rate_limited"); return;
     }
-    state.msgCount += 1;
-    if (state.msgCount > SIGNAL_MAX_MESSAGES_PER_MIN) {
-      ws.serializeAttachment(state);
-      safeClose(ws, WS_CLOSE_RATE_LIMITED, "rate_limited");
-      return;
-    }
-
     const frame = parsed.frame;
+    const effective = Math.max(state.roomEpoch, minRoomEpoch);
     if (frame.type === "ice_config") {
       ws.serializeAttachment(state);
-      const ice = this.host.getIceConfig(now);
-      const peerOnline = state.role === "hub"
-        ? this.host.getWebSockets("role:client").length > 0
-        : this.host.getWebSockets("role:hub").length > 0;
-      safeSend(ws, {
-        type: "ice_config",
-        roomEpoch: Math.max(state.roomEpoch, minRoomEpoch),
-        peerOnline,
-        ...(ice.expiresAt !== undefined ? { expiresAt: ice.expiresAt } : {}),
-        iceServers: ice.iceServers,
-      });
+      this.#sendIce(ws, effective, this.host.getWebSockets(state.role === "hub" ? "role:client" : "role:hub").length > 0, now);
       return;
     }
-
     if (frame.type === "peer_status") {
       ws.serializeAttachment(state);
-      if (state.role === "client") {
-        safeSend(ws, {
-          type: "peer_status",
-          role: "hub",
-          online: this.host.getWebSockets("role:hub").length > 0,
-          roomEpoch: Math.max(state.roomEpoch, minRoomEpoch),
-        });
-      } else {
-        safeSend(ws, {
-          type: "peer_status",
-          role: "client",
-          online: this.host.getWebSockets("role:client").length > 0,
-        });
-      }
+      safeSend(ws, state.role === "client"
+        ? { type: "peer_status", role: "hub", online: this.host.getWebSockets("role:hub").length > 0, roomEpoch: effective }
+        : { type: "peer_status", role: "client", online: this.host.getWebSockets("role:client").length > 0 });
       return;
     }
-
     if (frame.type === "trickle_candidate") {
-      const current = state.attempts[frame.attemptId] ?? 0;
-      if (current >= SIGNAL_MAX_CANDIDATES_PER_ATTEMPT) {
-        ws.serializeAttachment(state);
-        return;
-      }
+      const count = state.attempts[frame.attemptId] ?? 0;
+      if (count >= SIGNAL_MAX_CANDIDATES_PER_ATTEMPT) { ws.serializeAttachment(state); return; }
       const keys = Object.keys(state.attempts);
-      if (!Object.hasOwn(state.attempts, frame.attemptId) && keys.length >= MAX_TRACKED_ATTEMPTS) {
-        delete state.attempts[keys[0]!];
-      }
-      state.attempts[frame.attemptId] = current + 1;
+      if (!Object.hasOwn(state.attempts, frame.attemptId) && keys.length >= MAX_TRACKED_ATTEMPTS) delete state.attempts[keys[0]!];
+      state.attempts[frame.attemptId] = count + 1;
       ws.serializeAttachment(state);
-      this.#forwardPeerFrame(state, frame);
+      this.#forwardPeer(state, frame);
       return;
     }
-
     if (frame.type === "dial_request") {
-      if (state.role !== "client") {
-        ws.serializeAttachment(state);
-        safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame");
-        return;
-      }
-      const dialExp = Math.min(state.exp, now + SIGNAL_ACTIVE_WINDOW_MS);
-      state.dialExp = dialExp;
+      if (state.role !== "client") { ws.serializeAttachment(state); safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame"); return; }
+      state.dialExp = Math.min(state.exp, now + SIGNAL_ACTIVE_WINDOW_MS);
       state.dialAttemptId = frame.attemptId;
       ws.serializeAttachment(state);
-      await this.#scheduleAlarmEarlier(dialExp);
+      await this.#scheduleEarlier(state.dialExp);
       const hubs = this.host.getWebSockets("role:hub");
-      if (hubs.length === 0) {
-        safeSend(ws, {
-          type: "peer_status",
-          role: "hub",
-          online: false,
-          roomEpoch: Math.max(state.roomEpoch, minRoomEpoch),
-        });
-        return;
-      }
-      const outbound = { ...frame, fromDeviceId: state.deviceId };
-      for (const hub of hubs) safeSend(hub, outbound);
+      if (!hubs.length) { safeSend(ws, { type: "peer_status", role: "hub", online: false, roomEpoch: effective }); return; }
+      for (const hub of hubs) safeSend(hub, { ...frame, fromDeviceId: state.deviceId });
       return;
     }
-
     if (frame.type === "dial_answer") {
-      if (state.role !== "hub") {
-        ws.serializeAttachment(state);
-        safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame");
-        return;
-      }
+      if (state.role !== "hub") { ws.serializeAttachment(state); safeClose(ws, WS_CLOSE_INVALID_FRAME, "invalid_frame"); return; }
       ws.serializeAttachment(state);
-      const targets = this.#resolveClientTargets(state.kind, frame.toDeviceId);
-      for (const target of targets) {
-        const targetState = readAttachment(target);
-        if (targetState && targetState.dialAttemptId === frame.attemptId) {
-          targetState.dialExp = undefined;
-          targetState.dialAttemptId = undefined;
-          target.serializeAttachment(targetState);
-        }
+      for (const target of this.#clientTargets(state.kind, frame.toDeviceId)) {
+        const ts = readAttachment(target);
+        if (ts?.dialAttemptId === frame.attemptId) { ts.dialExp = undefined; ts.dialAttemptId = undefined; target.serializeAttachment(ts); }
         safeSend(target, frame);
       }
       return;
     }
-
-    if (frame.type === "dial_cancel") {
-      if (state.role === "client" && state.dialAttemptId === frame.attemptId) {
-        state.dialExp = undefined;
-        state.dialAttemptId = undefined;
-      }
-      ws.serializeAttachment(state);
-      this.#forwardPeerFrame(state, frame);
-    }
+    if (state.role === "client" && state.dialAttemptId === frame.attemptId) { state.dialExp = undefined; state.dialAttemptId = undefined; }
+    ws.serializeAttachment(state);
+    this.#forwardPeer(state, frame);
   }
 
-  #resolveClientTargets(kind: "room" | "pairing", toDeviceId?: string): SignalWebSocket[] {
-    if (toDeviceId) return this.host.getWebSockets(`device:${toDeviceId}`);
-    if (kind === "pairing") return this.host.getWebSockets("role:client");
-    return [];
+  #clientTargets(kind: "room" | "pairing", toDeviceId?: string): SignalWebSocket[] {
+    return toDeviceId ? this.host.getWebSockets(`device:${toDeviceId}`)
+      : kind === "pairing" ? this.host.getWebSockets("role:client") : [];
   }
 
-  #forwardPeerFrame(
-    sender: SignalSocketAttachment,
-    frame: { type: "trickle_candidate" | "dial_cancel"; attemptId: string; toDeviceId?: string; candidate?: string; reason?: string },
-  ): void {
+  #forwardPeer(sender: SignalSocketAttachment, frame: { toDeviceId?: string }): void {
     if (sender.role === "client") {
-      const outbound = { ...frame, fromDeviceId: sender.deviceId };
-      for (const hub of this.host.getWebSockets("role:hub")) safeSend(hub, outbound);
-      return;
+      for (const hub of this.host.getWebSockets("role:hub")) safeSend(hub, { ...frame, fromDeviceId: sender.deviceId });
+    } else {
+      for (const target of this.#clientTargets(sender.kind, frame.toDeviceId)) safeSend(target, frame);
     }
-    const targets = this.#resolveClientTargets(sender.kind, frame.toDeviceId);
-    for (const target of targets) safeSend(target, frame);
   }
 
   handleClose(ws: SignalWebSocket): void {
     const state = readAttachment(ws);
     if (!state) return;
     if (state.role === "hub") {
-      const remainingHubs = this.host.getWebSockets("role:hub").filter(sock => sock !== ws);
-      if (remainingHubs.length === 0) {
-        for (const client of this.host.getWebSockets("role:client")) {
-          safeSend(client, { type: "peer_status", role: "hub", online: false });
-        }
+      if (!this.host.getWebSockets("role:hub").some(s => s !== ws)) {
+        for (const c of this.host.getWebSockets("role:client")) safeSend(c, { type: "peer_status", role: "hub", online: false });
       }
-      return;
-    }
-    if (state.deviceId) {
-      const remainingSame = this.host.getWebSockets(`device:${state.deviceId}`).filter(sock => sock !== ws);
-      if (remainingSame.length === 0) {
-        for (const hub of this.host.getWebSockets("role:hub")) {
-          safeSend(hub, { type: "peer_status", role: "client", deviceId: state.deviceId, online: false });
-        }
-      }
+    } else if (state.deviceId && !this.host.getWebSockets(`device:${state.deviceId}`).some(s => s !== ws)) {
+      for (const h of this.host.getWebSockets("role:hub")) safeSend(h, { type: "peer_status", role: "client", deviceId: state.deviceId, online: false });
     }
   }
 
   async handleAlarm(): Promise<void> {
     await this.host.blockConcurrencyWhile(async () => {
       const now = this.host.now();
-      this.#alarmScheduledAt = undefined;
+      this.#alarmAt = undefined;
       const pairing = await this.host.storage.get<PersistedPairingSession>(PAIRING_SESSION_KEY);
-      if (pairing && now >= pairing.expiresAt) {
-        for (const ws of this.host.getWebSockets()) {
-          safeClose(ws, WS_CLOSE_PAIRING_EXPIRED, "pairing_expired");
-        }
-        await this.host.storage.deleteAlarm();
-        await this.host.storage.deleteAll();
-        await this.host.onPairingClosed?.(pairing.ipHash, pairing.sessionId, now);
-        return;
-      }
-
+      if (pairing && now >= pairing.expiresAt) { await this.#teardownPairing(pairing, now); return; }
       let nextAlarm = pairing ? pairing.expiresAt : Infinity;
       for (const ws of this.host.getWebSockets()) {
         const state = readAttachment(ws);
         if (!state) continue;
-        if (now >= state.exp) {
-          safeClose(ws, WS_CLOSE_TOKEN_EXPIRED, "token_expired");
-          continue;
-        }
+        if (now >= state.exp) { safeClose(ws, WS_CLOSE_TOKEN_EXPIRED, "token_expired"); continue; }
         nextAlarm = Math.min(nextAlarm, state.exp);
         if (state.dialExp !== undefined) {
           if (now >= state.dialExp) {
             const attemptId = state.dialAttemptId;
-            state.dialExp = undefined;
-            state.dialAttemptId = undefined;
+            state.dialExp = undefined; state.dialAttemptId = undefined;
             ws.serializeAttachment(state);
             if (attemptId) safeSend(ws, { type: "dial_cancel", attemptId, reason: "signal_window_timeout" });
-          } else {
-            nextAlarm = Math.min(nextAlarm, state.dialExp);
-          }
+          } else nextAlarm = Math.min(nextAlarm, state.dialExp);
         }
       }
-
       const meta = await this.host.storage.get<PersistedRoomMeta>(ROOM_META_KEY);
       if (meta) {
         let dirty = false;
         const kept: Record<string, number> = {};
         for (const [key, exp] of Object.entries(meta.revokedGrants)) {
-          if (exp > now) {
-            kept[key] = exp;
-            nextAlarm = Math.min(nextAlarm, exp);
-          } else {
-            dirty = true;
-          }
+          if (exp > now) { kept[key] = exp; nextAlarm = Math.min(nextAlarm, exp); } else dirty = true;
         }
-        if (dirty) {
-          const updated: PersistedRoomMeta = { ...meta, revokedGrants: kept };
-          await this.host.storage.put(ROOM_META_KEY, updated);
-          this.#metaCache = updated;
-        }
+        if (dirty) { this.#metaCache = { ...meta, revokedGrants: kept }; await this.host.storage.put(ROOM_META_KEY, this.#metaCache); }
       }
-
-      if (Number.isFinite(nextAlarm)) {
-        await this.#scheduleAlarmEarlier(nextAlarm);
-      } else {
-        await this.host.storage.deleteAlarm();
-      }
+      if (Number.isFinite(nextAlarm)) await this.#scheduleEarlier(nextAlarm);
+      else await this.host.storage.deleteAlarm();
     });
   }
 }
