@@ -120,13 +120,14 @@ describe("capability workspace", () => {
     expect(failed).toContain("产品图片");
   });
 
-  it("orders the eight tabs, includes Computer Use, and keeps Colab as a placeholder", () => {
-    const html = renderWorkspace(snapshot, undefined, "colab");
-    const positions = ["图像", "语音", "视频", "搜索", "电脑操控", "技能", "Colab", "其他"].map((label) => html.indexOf(`>${label}<`));
+  it("orders the seven active tabs, includes Computer Use, and omits the removed Colab placeholder", () => {
+    const html = renderWorkspace(snapshot, undefined, "other");
+    const positions = ["图像", "语音", "视频", "搜索", "电脑操控", "技能", "其他"].map((label) => html.indexOf(`>${label}<`));
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
-    expect(html).toContain("Colab CLI");
-    expect(html).toContain("暂未开放");
+    expect(html).not.toContain(">Colab<");
+    expect(html).not.toContain("Colab CLI");
+    expect(html).not.toContain("暂未开放");
     expect(html).not.toContain("添加图像模型");
     expect(html).not.toContain("连接 Google Flow");
     const computerHtml = renderWorkspace({ ...snapshot, computerUse: { browserEnabled: true, desktopEnabled: false } }, undefined, "computer");

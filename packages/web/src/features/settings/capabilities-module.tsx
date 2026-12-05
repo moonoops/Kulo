@@ -199,7 +199,6 @@ export function CapabilitiesModule({ snapshot, settings, loading, error, connect
       <Tabs.Panel id="search"><SearchModule snapshot={snapshot?.search} connected={connected} disabled={requestsDisabled} onRefresh={onRefresh} onDirtyChange={setSearchDirty} /></Tabs.Panel>
       <Tabs.Panel id="computer"><ComputerUseModule state={snapshot ? { revision: snapshot.revision, computerUse: snapshot.computerUse ?? { browserEnabled: true, desktopEnabled: true } } : null} envs={envs} connected={connected} disabled={requestsDisabled} onRefresh={onRefresh} /></Tabs.Panel>
       <Tabs.Panel id="skills"><SkillsModule snapshot={snapshot ? { revision: snapshot.skillRevision, skills: snapshot.skills } : null} connected={connected} disabled={requestsDisabled} localHost={localHost} onRequest={onRequest} onRefresh={onRefresh} onDirtyChange={setSkillsDirty} /></Tabs.Panel>
-      <Tabs.Panel id="colab"><SettingsSection title="Colab CLI"><div className="kulo-table-empty-state rounded-2xl bg-surface-secondary">{t("暂未开放", "Not available yet")}</div></SettingsSection></Tabs.Panel>
       <Tabs.Panel id="other"><OtherExtensionsModule snapshot={snapshot?.extensions} connected={connected} disabled={requestsDisabled} target={target} onRequest={onRequest} onRefresh={onRefresh} /></Tabs.Panel>
     </Tabs>
     <Modal isOpen={flowPickerOpen} onOpenChange={(open) => { if (!open) closeFlowPicker(); }}>

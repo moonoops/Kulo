@@ -1,9 +1,17 @@
 import { useI18n } from "../../kulo-i18n";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button, Dropdown, Input, Label, Separator, Tooltip } from "@heroui/react";
 import type { TopicSummary } from "@kulo/protocol";
 import { KuloIcon } from "../../kulo-icon";
 import { KuloThinkingIndicator } from "../chat/thinking-indicator";
+import { localizeNeutralHealthSummary } from "../notifications/session-notification-format";
+
+export function localizeTopicPreview(
+  preview: string | undefined,
+  translateFn?: (zh: string, en: string) => string,
+): string | undefined {
+  return localizeNeutralHealthSummary(preview, translateFn);
+}
 
 export interface TopicRowActivity {
   running: boolean;
@@ -11,7 +19,37 @@ export interface TopicRowActivity {
   unread: boolean;
 }
 
-export function TopicRow({
+export interface TopicRowProps {
+  topic: TopicSummary;
+  selected: boolean;
+  attentionCount: number;
+  failureCount?: number;
+  onSelect: (topicId: string) => void;
+  onPatch: (patch: { title?: string; pinned?: boolean; archived?: boolean }, topic: TopicSummary) => void;
+  onRequestDelete: (topic: TopicSummary) => void;
+  layout?: "topic" | "project";
+  activity?: TopicRowActivity;
+}
+
+function areTopicRowPropsEqual(prev: TopicRowProps, next: TopicRowProps): boolean {
+  return (
+    prev.topic === next.topic
+    && prev.selected === next.selected
+    && prev.attentionCount === next.attentionCount
+    && (prev.failureCount ?? 0) === (next.failureCount ?? 0)
+    && (prev.layout ?? "topic") === (next.layout ?? "topic")
+    && prev.onSelect === next.onSelect
+    && prev.onPatch === next.onPatch
+    && prev.onRequestDelete === next.onRequestDelete
+    && (prev.activity === next.activity || (
+      Boolean(prev.activity?.running) === Boolean(next.activity?.running)
+      && Boolean(prev.activity?.queued) === Boolean(next.activity?.queued)
+      && Boolean(prev.activity?.unread) === Boolean(next.activity?.unread)
+    ))
+  );
+}
+
+export const TopicRow = memo(function TopicRow({
   topic,
   selected,
   attentionCount,
@@ -21,17 +59,7 @@ export function TopicRow({
   onRequestDelete,
   layout = "topic",
   activity,
-}: {
-  topic: TopicSummary;
-  selected: boolean;
-  attentionCount: number;
-  failureCount?: number;
-  onSelect: () => void;
-  onPatch: (patch: { title?: string; pinned?: boolean; archived?: boolean }) => void;
-  onRequestDelete: () => void;
-  layout?: "topic" | "project";
-  activity?: TopicRowActivity;
-}) {
+}: TopicRowProps) {
   const { t } = useI18n();
   const statusId = useId();
   const [renaming, setRenaming] = useState(false);
@@ -40,8 +68,10 @@ export function TopicRow({
   const inputRef = useRef<HTMLInputElement>(null);
   const selectionRef = useRef<HTMLButtonElement>(null);
   const restoreSelectionFocus = useRef(false);
+  const renameComposingRef = useRef(false);
 
-  const title = topic.title || t("新对话", "New conversation");
+  const localizedTopicTitle = localizeTopicPreview(topic.title, t);
+  const title = localizedTopicTitle || t("新对话", "New conversation");
   const pinLabel = topic.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin");
   const archiveLabel = topic.archived ? t("恢复话题", "Restore topic") : t("归档", "Archive");
 
@@ -63,11 +93,12 @@ export function TopicRow({
   }, [renaming]);
 
   const finishRename = (commit: boolean, returnFocus = false) => {
+    renameComposingRef.current = false;
     const val = renameText.trim();
     if (returnFocus) restoreSelectionFocus.current = true;
     setRenaming(false);
     if (commit && val && val !== topic.title) {
-      onPatch({ title: val });
+      onPatch({ title: val }, topic);
     }
   };
 
@@ -81,9 +112,12 @@ export function TopicRow({
           onChange={(e) => setRenameText(e.target.value)}
           onClick={(e) => e.stopPropagation()}
           onBlur={() => finishRename(true)}
+          onCompositionStart={() => { renameComposingRef.current = true; }}
+          onCompositionEnd={() => { renameComposingRef.current = false; }}
           onKeyDown={(e) => {
             e.stopPropagation();
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+            if (e.nativeEvent.isComposing || renameComposingRef.current || e.keyCode === 229) return;
+            if (e.key === "Enter") {
               e.preventDefault();
               finishRename(true, true);
             } else if (e.key === "Escape") {
@@ -103,7 +137,7 @@ export function TopicRow({
           className="kulo-topic-action kulo-topic-quick-action"
           aria-label={topic.pinned ? t(`取消置顶：${title}`, `Unpin: ${title}`) : t(`置顶：${title}`, `Pin: ${title}`)}
           aria-pressed={Boolean(topic.pinned)}
-          onPress={() => onPatch({ pinned: !topic.pinned })}
+          onPress={() => onPatch({ pinned: !topic.pinned }, topic)}
         >
           <KuloIcon name="pin" size={16} />
         </Button>
@@ -118,7 +152,7 @@ export function TopicRow({
             variant="ghost"
             className="kulo-topic-action kulo-topic-quick-action"
             aria-label={topic.archived ? t(`恢复话题：${title}`, `Restore topic: ${title}`) : t(`归档：${title}`, `Archive: ${title}`)}
-            onPress={() => onPatch({ archived: !topic.archived })}
+            onPress={() => onPatch({ archived: !topic.archived }, topic)}
           >
             <KuloIcon name={topic.archived ? "unarchive" : "archive"} size={16} />
           </Button>
@@ -131,7 +165,7 @@ export function TopicRow({
           isIconOnly
           size="sm"
           variant="ghost"
-          aria-label={t(`${topic.title || "话题"}操作`, `${topic.title || "Topic"} actions`)}
+          aria-label={t(`${localizedTopicTitle || "话题"}操作`, `${localizedTopicTitle || "Topic"} actions`)}
           className="kulo-topic-action kulo-topic-actions"
         >
           <KuloIcon name="more" size={16} />
@@ -139,16 +173,16 @@ export function TopicRow({
         <Dropdown.Popover placement="bottom end">
           <Dropdown.Menu
             className="kulo-navigation-menu"
-            aria-label={t(`${topic.title || "话题"}操作`, `${topic.title || "Topic"} actions`)}
+            aria-label={t(`${localizedTopicTitle || "话题"}操作`, `${localizedTopicTitle || "Topic"} actions`)}
             onAction={(key) => {
               if (key === "rename") {
                 setRenaming(true);
               } else if (key === "pin") {
-                onPatch({ pinned: !topic.pinned });
+                onPatch({ pinned: !topic.pinned }, topic);
               } else if (key === "archive") {
-                onPatch({ archived: !topic.archived });
+                onPatch({ archived: !topic.archived }, topic);
               } else if (key === "delete") {
-                onRequestDelete();
+                onRequestDelete(topic);
               }
             }}
           >
@@ -218,7 +252,7 @@ export function TopicRow({
           aria-label={title}
           aria-describedby={status ? statusId : undefined}
           aria-current={selected ? "page" : undefined}
-          onPress={onSelect}
+          onPress={() => onSelect(topic.id)}
         >
           <span className="kulo-topic-label">
             <span className="min-w-0 truncate" title={title}>
@@ -243,5 +277,5 @@ export function TopicRow({
       {!renaming && actionBar}
     </div>
   );
-}
+}, areTopicRowPropsEqual);
 

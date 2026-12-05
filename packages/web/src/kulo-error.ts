@@ -1,14 +1,110 @@
 import {
   describeKuloError,
   parseTurnLimitStepCount,
+  redactSecrets,
   type FriendlyErrorDescriptor,
   type FriendlyErrorInput,
   type FriendlyErrorKind,
 } from "@kulo/protocol";
 import { getLanguage } from "./kulo-i18n";
 
+type MainBrainErrorReason =
+  | "main_brain_quota"
+  | "main_brain_offline"
+  | "main_brain_auth"
+  | "main_brain_isolation"
+  | "main_brain";
+
+const MAIN_BRAIN_MESSAGES: Record<
+  MainBrainErrorReason,
+  {
+    kind: FriendlyErrorKind;
+    retryable: boolean;
+    zh: Pick<FriendlyErrorDescriptor, "title" | "hint">;
+    en: Pick<FriendlyErrorDescriptor, "title" | "hint">;
+  }
+> = {
+  main_brain_quota: {
+    kind: "quota",
+    retryable: true,
+    zh: {
+      title: "Antigravity 配额已达上限",
+      hint: "Antigravity 订阅额度暂时用完，未自动切换付费 API。请稍后重试，或在「模型设置」切换其他模型。",
+    },
+    en: {
+      title: "Antigravity quota reached",
+      hint: "Antigravity subscription quota is temporarily exhausted. Wait for quota to refresh, or switch models in Models.",
+    },
+  },
+  main_brain_offline: {
+    kind: "gateway_unavailable",
+    retryable: true,
+    zh: {
+      title: "Antigravity 设备离线",
+      hint: "当前没有在线的 Antigravity 设备可响应主对话。请检查设备连接，或在「模型设置」切换其他模型。",
+    },
+    en: {
+      title: "Antigravity device offline",
+      hint: "No online Antigravity device is available for main chat. Check device connectivity, or switch models in Models.",
+    },
+  },
+  main_brain_auth: {
+    kind: "auth",
+    retryable: true,
+    zh: {
+      title: "Antigravity 登录已过期",
+      hint: "Antigravity 账号登录态已过期，请重新登录后重试，或在「模型设置」切换其他模型。",
+    },
+    en: {
+      title: "Antigravity sign-in expired",
+      hint: "Antigravity authentication has expired. Sign in again on the host device, or switch models in Models.",
+    },
+  },
+  main_brain_isolation: {
+    kind: "forbidden",
+    retryable: false,
+    zh: {
+      title: "Antigravity 隔离校验未通过",
+      hint: "主脑运行环境未通过安全隔离校验，已中止启动。请检查本机配置，或在「模型设置」切回其他模型。",
+    },
+    en: {
+      title: "Antigravity isolation check failed",
+      hint: "Antigravity main-brain launch was blocked by the safety isolation check. Check local configuration, or switch models in Models.",
+    },
+  },
+  main_brain: {
+    kind: "unknown",
+    retryable: true,
+    zh: {
+      title: "Antigravity 主对话中断",
+      hint: "Antigravity 主对话执行意外中断。你可以直接重试，或在「模型设置」切换其他模型。",
+    },
+    en: {
+      title: "Antigravity main chat interrupted",
+      hint: "The Antigravity main chat session was interrupted. Retry, or switch models in Models.",
+    },
+  },
+};
+
 export function describeLocalizedKuloError(input: FriendlyErrorInput): FriendlyErrorDescriptor {
   const error = describeKuloError(input);
+  const reason = input.reason?.trim();
+  if (reason && Object.hasOwn(MAIN_BRAIN_MESSAGES, reason)) {
+    const meta = MAIN_BRAIN_MESSAGES[reason as MainBrainErrorReason];
+    const copy = getLanguage() === "en" ? meta.en : meta.zh;
+    const rawGuidance = input.detail?.trim() || input.rawMessage?.trim() || "";
+    const serverGuidance = rawGuidance ? redactSecrets(rawGuidance) : "";
+    return {
+      ...error,
+      kind: meta.kind,
+      title: copy.title,
+      hint: serverGuidance || copy.hint,
+      retryable: meta.retryable,
+      suggestModelSettings: true,
+      isUserAbort: false,
+    };
+  }
+
   if (getLanguage() !== "en") return error;
 
   const model = input.modelId?.trim();

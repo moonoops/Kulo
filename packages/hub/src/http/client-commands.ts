@@ -3,6 +3,7 @@ import {
   CLIENT_HTTP_COMMAND_TYPES, type ClientHttpCommand, type ClientHttpCommandSuccess, type ClientHttpError,
   type ClientPresenceMessage, type ClientToHubMessage, type HubToClientMessage,
 } from "@kulo/protocol";
+import type { ChatMessageSource } from "../chat-submissions.js";
 import type { DeliveryAck } from "../delivery-receipts.js";
 import { DeviceConnectionError } from "../device-helpers.js";
 import type { DeviceInterconnectionManager } from "../devices.js";
@@ -18,7 +19,25 @@ type ErrorFrame = Extract<HubToClientMessage, { type: "hub.error" }>;
 type SnapshotFrame = Extract<HubToClientMessage, { type: "hub.snapshot" }>;
 type CommandReference = Pick<AckFrame, "action" | "requestId" | "commandId" | "topicId" | "ticketId">;
 export type ClientCommandReceipt = DeliveryAck & { deduplicated?: boolean };
-type CommandDevices = Pick<DeviceInterconnectionManager, "isLocalPrincipal" | "isActivePairedPrincipal" | "chatMessageSource">;
+type CommandDevices = Pick<DeviceInterconnectionManager, "isLocalPrincipal" | "isActivePairedPrincipal" | "chatMessageSource"> &
+  Partial<Pick<DeviceInterconnectionManager, "mobileIdentity">>;
+
+function resolveCommandSource(
+  devices: CommandDevices,
+  principalId: string,
+  originDeviceId: unknown,
+): ChatMessageSource | undefined {
+  if (typeof originDeviceId === "string" && !devices.isLocalPrincipal(principalId)) {
+    const origin = originDeviceId.trim();
+    if (origin && origin.length <= 256 && !/[\u0000-\u001f]/.test(origin)) {
+      const identity = devices.mobileIdentity?.(origin);
+      if (identity?.platform === "watchos" && identity.companionDeviceId === principalId && devices.isActivePairedPrincipal(origin)) {
+        return devices.chatMessageSource(origin);
+      }
+    }
+  }
+  return devices.chatMessageSource(principalId);
+}
 type CommandHub = Pick<KuloHub, "isHandoverBarrierActive" | "hasSubmittedRequest" | "deliverClientMessage">;
 
 export function isSharedClientCommand(value: { type?: unknown }): value is ClientHttpCommand {
@@ -106,8 +125,10 @@ export async function dispatchClientCommand(hub: CommandHub, devices: CommandDev
     case "client.presence":
       session.onPresence(msg);
       return;
-    case "chat.abort":
-      return hub.deliverClientMessage({ ...msg, topicId: msg.topicId || selectedTopic }, principalId);
+    case "chat.abort": {
+      const source = session.sourceDeviceKnown ? resolveCommandSource(devices, principalId, msg.originDeviceId) : undefined;
+      return hub.deliverClientMessage({ ...msg, topicId: msg.topicId || selectedTopic }, principalId, BACKGROUND_CONTEXT, source);
+    }
     case "chat.send": {
       if (msg.targetDeviceId !== undefined && (typeof msg.targetDeviceId !== "string" ||
           msg.targetDeviceId.length > 256 || /[\u0000-\u001f]/.test(msg.targetDeviceId))) {
@@ -115,7 +136,7 @@ export async function dispatchClientCommand(hub: CommandHub, devices: CommandDev
       }
       const topicId = msg.topicId || selectedTopic;
       session.noteTopicClient?.(topicId);
-      const source = session.sourceDeviceKnown ? devices.chatMessageSource(principalId) : undefined;
+      const source = session.sourceDeviceKnown ? resolveCommandSource(devices, principalId, msg.originDeviceId) : undefined;
       if (!isLocal && !source) throw new DeviceConnectionError("设备互联已关闭或配对已失效。", 403);
       const requestId = trimmed(msg.requestId);
       const [submitted, receipt] = await Promise.all([

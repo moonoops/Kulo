@@ -218,4 +218,13 @@ describe("task failure details", () => {
     expect(legacyEnv).not.toContain("上下文 ");
     expect(legacyEnv).not.toContain("模式 ");
   });
+
+  it("displays resolved human deviceName in task details and falls back to raw envId when absent", () => {
+    const humanized = render({ envId: "env-macmini-01" }, { deviceName: "书房 Mac mini" });
+    expect(humanized).toContain("<dt>设备</dt><dd>书房 Mac mini</dd>");
+    expect(humanized).not.toContain("<dd>env-macmini-01</dd>");
+
+    const fallback = render({ envId: "env-macmini-01" }, { deviceName: "   " });
+    expect(fallback).toContain("<dt>设备</dt><dd>env-macmini-01</dd>");
+  });
 });

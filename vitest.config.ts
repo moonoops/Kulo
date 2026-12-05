@@ -6,15 +6,17 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   resolve: {
-    alias: {
-      "@kulo/protocol": path.join(rootDir, "packages/protocol/src/index.ts"),
-      "@kulo/push-relay": path.join(rootDir, "packages/push-relay/src/index.ts"),
-      "@kulo/p2p-signal": path.join(rootDir, "packages/p2p-signal/src/index.ts"),
-      "@kulo/recovery": path.join(rootDir, "packages/recovery/src/index.ts"),
-      "@kulo/env": path.join(rootDir, "packages/env/src/index.ts"),
-      "@kulo/hub": path.join(rootDir, "packages/hub/src/index.ts"),
-      "@kulo/cli": path.join(rootDir, "packages/cli/src/index.ts"),
-    },
+    alias: [
+      { find: /^@kulo\/env\/local-instance$/, replacement: path.join(rootDir, "packages/env/src/local-instance.ts") },
+      { find: /^@kulo\/hub\/cluster-lifecycle$/, replacement: path.join(rootDir, "packages/hub/src/cluster-lifecycle.ts") },
+      { find: "@kulo/protocol", replacement: path.join(rootDir, "packages/protocol/src/index.ts") },
+      { find: "@kulo/push-relay", replacement: path.join(rootDir, "packages/push-relay/src/index.ts") },
+      { find: "@kulo/p2p-signal", replacement: path.join(rootDir, "packages/p2p-signal/src/index.ts") },
+      { find: "@kulo/recovery", replacement: path.join(rootDir, "packages/recovery/src/index.ts") },
+      { find: "@kulo/env", replacement: path.join(rootDir, "packages/env/src/index.ts") },
+      { find: "@kulo/hub", replacement: path.join(rootDir, "packages/hub/src/index.ts") },
+      { find: "@kulo/cli", replacement: path.join(rootDir, "packages/cli/src/index.ts") },
+    ],
   },
   test: {
     include: [

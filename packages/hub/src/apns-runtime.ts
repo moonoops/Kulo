@@ -2,28 +2,25 @@ import { randomUUID } from "node:crypto";
 import {
   APPLE_HEALTH_BODY_METRICS, APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS,
   APPLE_HEALTH_DAILY_METRIC_KEYS_V2, PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS, notificationCollapseId,
-  type ApnsAlertPayload, type ApnsContentPreviewMode, type ApnsEnvironment, type ApnsPushCategory,
-  type ApnsPushDestination, type ApnsTestPushRequest, type ApnsTestPushResponse, type ChatDisplayItem,
-  type ClientPresenceState, type LiveStreamState, type MainSessionNotificationEvent, type TicketBoardDelta,
-  type PushRelaySendRequest, type TicketCardView, type TopicSummary,
+  type ApnsEnvironment, type ApnsPushCategory, type ApnsPushDestination, type ApnsTestPushRequest,
+  type ApnsTestPushResponse, type ChatDisplayItem, type ClientPresenceState, type LiveStreamState,
+  type MainSessionNotificationEvent, type PushRelaySendRequest, type TicketBoardDelta, type TicketCardView,
+  type TopicSummary,
 } from "@kulo/protocol";
 import { ApnsDispatchQueue } from "./apns-dispatch-queue.js";
 import {
   APNS_MAX_PAYLOAD_BYTES, blindCollapseId, randomBlindCollapseId, encryptPushInnerPayload, estimateRelayApnsBytes,
   fitEncryptedInnerPayload, type PushE2eeInnerPayload,
 } from "./apns-e2ee.js";
-import { ApnsRelaySender } from "./apns-relay-sender.js";
-import { DIRECT_AUTH_FALLBACK_WINDOW_MS, classifyDirectFallback, directConfigErrorCode, isInvalidRelayGrantResponse } from "./apns-relay-policy.js";
+import { ApnsRelaySender, type ApnsRelaySendResult } from "./apns-relay-sender.js";
+import { isInvalidRelayGrantResponse } from "./apns-relay-policy.js";
 import type { ApnsRelayStore, DevicePushE2eeMaterial } from "./apns-relay-store.js";
-import { ApnsSender, fitApnsPayload, type ApnsPayload, type ApnsSendRequest, type ApnsSendResult } from "./apns-sender.js";
 import { ApnsStore, type ApnsDeviceState, type StoredApnsDevice } from "./apns-store.js";
 import { DeviceConnectionError } from "./device-helpers.js";
 import type { MobilePresenceRegistry } from "./mobile-presence.js";
 import type { PushPrivacyPort } from "./push-privacy.js";
 
 type StoreOptions = ConstructorParameters<typeof ApnsStore>[0];
-type Credentials = NonNullable<ReturnType<ApnsStore["getCredentials"]>>;
-type Sender = Pick<ApnsSender, "send" | "rotate" | "close">;
 type Delta = Pick<TicketBoardDelta, "upsert" | "removed">;
 
 export interface ApnsEventListener {
@@ -51,7 +48,6 @@ export interface ApnsRuntimeOptions {
   sharesBadgeOwner?(sourceDeviceId: string, targetDeviceId: string): boolean;
   onPersist?: StoreOptions["onPersist"];
   now?: () => number;
-  sender?: Sender;
   relaySender?: Pick<ApnsRelaySender, "send" | "rotate" | "close">;
   relayStore?: ApnsRelayStore;
   privacy?: PushPrivacyPort;
@@ -59,16 +55,12 @@ export interface ApnsRuntimeOptions {
 
 type MobileSocket = { readonly readyState: number };
 type SocketState = { deviceId: string; presence: ClientPresenceState; lastActivityAt: number; seq?: number; activeTopicId?: string };
-type Binding = {
-  token: string; generation: number; environment: ApnsEnvironment;
-  kind: "device" | "start" | "activity"; ticketId?: string;
-};
-type Attempt = ApnsSendResult & { environment?: ApnsEnvironment; uncertain?: boolean };
-type RelayRoute = {
+type Binding = { token: string; generation: number; environment: ApnsEnvironment };
+type Attempt = ApnsRelaySendResult & { environment?: ApnsEnvironment };
+export type ResolvedPushRoute = {
   kind: "pushRelay"; generation: number; expiresAt: number; relayOrigin: string; relayToken: string;
-  e2ee?: DevicePushE2eeMaterial; proxyUrl?: string;
+  e2ee?: DevicePushE2eeMaterial;
 };
-export type ResolvedPushRoute = RelayRoute | { kind: "direct"; generation: number; credentials: Credentials };
 export type PushAlertInput = {
   eventId: string; category: ApnsPushCategory; destination: ApnsPushDestination; collapseId: string; createdAt: number;
   title?: string; subtitle?: string; summary?: string; dedupeKey?: string; collapseRawId?: string;
@@ -82,18 +74,38 @@ export interface NativeDispatchSummary {
   attemptedCount: number; deliveredCount: number; unknownCount: number; failedCount: number;
 }
 type Publish = (alert: PushAlertInput) => void;
+type RelayJobPayload =
+  | {
+    kind: "alert";
+    category: ApnsPushCategory;
+    notificationCategory: "KULO_HUB_NOTIFICATION" | "KULO_TICKET_ATTENTION" | "KULO_PROACTIVE_PUSH";
+    title: string;
+    subtitle?: string;
+    body: string;
+    destination: ApnsPushDestination;
+    threadId: string;
+    badge: number;
+    urgent: boolean;
+    collapseRawId: string;
+  }
+  | {
+    kind: "sync_hint";
+    badge?: number;
+    clearedTopicId?: string;
+    renewRelayToken?: true;
+    collapseRawId: string;
+  };
 type SendJob = {
   permitted(): boolean;
-  build(current: StoredApnsDevice): ApnsPayload | undefined;
-  end?: boolean; expiration?: number; renew?: boolean; collapseRawId?: string;
+  build(current: StoredApnsDevice): RelayJobPayload | undefined;
+  expiration?: number;
 };
 type Localized = readonly [en: string, zh: string];
 function reportReceiptError(): void { console.warn("APNs delivery state could not be updated."); }
 
 const eventTtl = 5 * 60_000;
 const day = 86_400_000;
-const suppressed = { ok: false, reason: "DispatchSuppressed" };
-const uncertainDirect = new Set(["ApnsRequestTimeout", "ApnsStreamClosed", "ApnsGoaway", "InvalidApnsResponse", "ApnsSendFailed"]);
+const suppressed: Attempt = { ok: false, reason: "DispatchSuppressed" };
 const suppressionReasons = new Map<string, Suppression>([
   ["Foreground", "foreground"], ["AlreadyRead", "read"], ["Muted", "muted"], ["Duplicate", "duplicate"],
   ["EventExpired", "expired"], ["Superseded", "superseded"], ["DispatchSuppressed", "superseded"], ["Handover", "handover"],
@@ -108,11 +120,6 @@ const notices: Record<ApnsPushCategory, Localized> = {
   ticket_attention: ["A task needs your attention.", "有一项任务需要你确认。"],
   ticket_failed: ["A task failed. Open Kulo for details.", "任务执行失败，请打开 Kulo 查看。"],
   proactive_topic: ["Your assistant started a topic.", "你的助手发起了新话题。"],
-};
-const statusText: Record<TicketCardView["status"], Localized> = {
-  queued: ["Queued", "排队中"], running: ["In progress", "进行中"], pausing: ["Pausing", "暂停中"],
-  waiting: ["Waiting", "等待中"], blocked: ["Needs attention", "待确认"], ready: ["Complete", "已完成"],
-  failed: ["Failed", "失败"], stopped: ["Stopped", "已停止"], closed: ["Closed", "已关闭"],
 };
 const healthNames = [...new Set([...APPLE_HEALTH_DAILY_METRIC_KEYS, ...APPLE_HEALTH_DAILY_METRIC_KEYS_V2,
   ...APPLE_HEALTH_BODY_METRICS, ...APPLE_HEALTH_BODY_METRICS_V2])].filter(name => name !== "steps");
@@ -140,29 +147,22 @@ function needsAttention(card: TicketCardView | undefined): boolean {
   return card?.status === "blocked" || (card?.status === "waiting" && card.waiting?.reason === "user");
 }
 function failed(card: TicketCardView | undefined): boolean { return card?.status === "failed" && card.recovery?.state !== "recovering"; }
-function terminal(card: TicketCardView): boolean { return failed(card) || ["ready", "stopped", "closed"].includes(card.status); }
 function ticketSummary(card: TicketCardView): string | undefined {
   return card.latestReport?.question || card.waiting?.detail || card.latestReport?.summary || card.userSummary;
 }
 function deviceBinding(device: StoredApnsDevice): Binding {
-  return { kind: "device", token: device.apnsToken, generation: device.tokenGeneration, environment: device.environment };
+  return { token: device.apnsToken, generation: device.tokenGeneration, environment: device.environment };
 }
 function matchesBinding(device: StoredApnsDevice | undefined, binding: Binding): boolean {
-  if (!device) return false;
-  if (binding.kind === "activity") {
-    const activity = device.liveActivities[binding.ticketId!];
-    return activity?.pushToken === binding.token && activity.tokenGeneration === binding.generation;
-  }
-  const token = binding.kind === "start" ? device.pushToStartToken : device.apnsToken;
-  return token === binding.token && device.tokenGeneration === binding.generation;
+  return !!device && device.apnsToken === binding.token && device.tokenGeneration === binding.generation;
 }
-function sameRelayGrant(route: ResolvedPushRoute | undefined, expected: RelayRoute): route is RelayRoute {
-  return route?.kind === "pushRelay" && route.relayToken === expected.relayToken &&
+function sameRelayGrant(route: ResolvedPushRoute | undefined, expected: ResolvedPushRoute): route is ResolvedPushRoute {
+  return !!route && route.relayToken === expected.relayToken &&
     route.generation === expected.generation && route.expiresAt === expected.expiresAt;
 }
-function nextBadTokenCount(store: ApnsStore, id: string, route: ResolvedPushRoute["kind"]): number {
+function nextBadTokenCount(store: ApnsStore, id: string): number {
   const state = store.getDeviceState(id);
-  return (state.badTokenRoute ?? "direct") === route ? state.consecutiveBadTokenErrors + 1 : 1;
+  return state.badTokenRoute === "pushRelay" ? state.consecutiveBadTokenErrors + 1 : 1;
 }
 
 export class ApnsPushRuntime {
@@ -170,13 +170,10 @@ export class ApnsPushRuntime {
   #ready: Promise<void>;
   readonly #ports: ApnsRuntimeOptions;
   readonly #now: () => number;
-  readonly #sender: Sender;
   readonly #relaySender: NonNullable<ApnsRuntimeOptions["relaySender"]>;
   readonly #unsubscribe?: () => void;
   readonly #sockets = new Map<MobileSocket, SocketState>();
   readonly #dispatchQueue = new ApnsDispatchQueue<Attempt>();
-  readonly #directRejected = new Map<string, number>();
-  #directAuthFallbackUntil = 0;
   readonly #recipients = new WeakMap<PushAlertInput, string[]>();
   readonly #tickets = new Map<string, TicketCardView>();
   readonly #topics = new Map<string, TopicSummary>();
@@ -188,7 +185,6 @@ export class ApnsPushRuntime {
   readonly #renewals = new Map<string, { at: number; delivery: Promise<Attempt> }>();
   readonly #renewalTimer: NodeJS.Timeout;
   readonly #pendingClears = new Set<string>();
-  readonly #badActivityTokens = new Map<string, { generation: number; count: number }>();
   #loading = true;
   #closed = false;
   #baseline = 0;
@@ -197,14 +193,16 @@ export class ApnsPushRuntime {
   constructor(ports: ApnsRuntimeOptions) {
     this.#ports = ports;
     this.#now = ports.now ?? Date.now;
-    this.#sender = ports.sender ?? new ApnsSender({ now: this.#now });
     this.#relaySender = ports.relaySender ?? new ApnsRelaySender({ now: this.#now });
-    this.store = new ApnsStore({ stateDir: ports.stateDir, devices: ports.devices, connectionManager: ports.connectionManager,
-      relayStore: ports.relayStore, now: this.#now, onPersist: ports.onPersist, onCredentialsChanged: (generation, directBindingChanged = true) => {
-        if (directBindingChanged) { this.#directRejected.clear(); this.#directAuthFallbackUntil = 0; }
-        this.#sender.rotate(generation);
-        this.#relaySender.rotate(generation);
-      } });
+    this.store = new ApnsStore({
+      stateDir: ports.stateDir,
+      devices: ports.devices,
+      connectionManager: ports.connectionManager,
+      relayStore: ports.relayStore,
+      now: this.#now,
+      onPersist: ports.onPersist,
+      onCredentialsChanged: (generation) => { this.#relaySender.rotate(generation); },
+    });
     this.#ready = this.#load(this.store.ready);
     this.#renewalTimer = setInterval(() => { void this.renewExpiringDevices(); }, day).unref();
     this.#unsubscribe = ports.subscribe?.({
@@ -219,7 +217,6 @@ export class ApnsPushRuntime {
 
   #load(loaded: Promise<void>): Promise<void> {
     const ready = this.#seed(loaded);
-    // Hub can start serving before the first push route observes this promise.
     void ready.catch(() => { if (!this.#closed) console.warn("APNs state could not be loaded."); });
     return ready;
   }
@@ -311,9 +308,7 @@ export class ApnsPushRuntime {
     this.#dispatchQueue.discardDevice(id);
     this.#hintTimes.delete(id);
     this.#renewals.delete(id);
-    this.#directRejected.delete(id);
     this.#pendingClears.delete(id);
-    for (const key of this.#badActivityTokens.keys()) if (key.startsWith(id + "\0")) this.#badActivityTokens.delete(key);
     for (const key of this.#recent.keys()) if (key.startsWith(id + "\0")) this.#recent.delete(key);
   }
 
@@ -330,7 +325,6 @@ export class ApnsPushRuntime {
     this.#unsubscribe?.();
     this.#dispatchQueue.close();
     this.#sockets.clear();
-    this.#sender.close();
     this.#relaySender.close();
   }
 
@@ -354,7 +348,6 @@ export class ApnsPushRuntime {
     const { destination } = alert;
     const unread = (id: string) => alert.breakthrough || destination.kind !== "topic" ||
       (this.#ports.devices.mobilePresence?.topicReadAt(id, destination.topicId) ?? -Infinity) < alert.createdAt;
-    // A definitive 410 can remove the last registration before the coordinator rechecks its recipients.
     let ids = this.#recipients.get(alert);
     if (!ids?.length) {
       const paired = this.store.listDevices().filter(device => this.#ports.devices.isMobilePrincipal(device.deviceId));
@@ -393,7 +386,6 @@ export class ApnsPushRuntime {
   }
 
   #publish(alert: PushAlertInput, publish?: Publish): void {
-    // Root provenance can change on the very next turn, before any delivery queue runs.
     alert.privateContext ||= alert.explicitPrivateContext || this.#destinationPrivate(alert.destination) ||
       this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, this.#ports.getSettings().blocks.presentation.value.agentName);
     if (publish) publish(alert);
@@ -466,48 +458,34 @@ export class ApnsPushRuntime {
           createdAt: card.updatedAt, title: card.title, summary: ticketSummary(card), urgent: attentionTransition, privateContext: this.isTicketPrivate(card.id),
         }, publish);
       }
-      if (!previous || card.status !== previous.status || attention !== needsAttention(previous) ||
-          failed(card) !== failed(previous) || ticketSummary(previous) !== ticketSummary(card)) {
-        this.#onLiveActivity(card.id, attentionTransition);
-      }
     }
     for (const id of delta.removed) {
-      const previous = this.#tickets.get(id);
-      const privateContext = this.isTicketPrivate(id) || this.#mentionsHealth(previous?.title, previous && ticketSummary(previous));
       this.#tickets.delete(id);
       this.#privateTickets.delete(id);
-      this.#onLiveActivity(id, false, privateContext);
     }
   }
 
-  #resolveRoute(device?: StoredApnsDevice, env = device?.environment, grantValidAt = this.#now()): ResolvedPushRoute | undefined {
+  #resolveRoute(device?: StoredApnsDevice, grantValidAt = this.#now()): ResolvedPushRoute | undefined {
     if (!device || !this.#ports.devices.enabled || !this.#ports.devices.isMobilePrincipal(device.deviceId)) return;
     const relay = this.store.relayStore, grant = device.pushRelay;
-    const relayReady = relay.enabled && !!grant && grant.origin === relay.relayOrigin && grant.expiresAt > grantValidAt;
-    const credentials = this.store.getCredentials();
-    if (device.apnsToken && credentials && !(relayReady && grantValidAt < this.#directAuthFallbackUntil) &&
-        this.store.matchesBundle(device) && (credentials.keyScope === "both" || credentials.keyScope === env) &&
-        this.#directRejected.get(device.deviceId) !== device.tokenGeneration) {
-      return { kind: "direct", generation: credentials.generation, credentials };
-    }
-    if (!relayReady) return;
+    if (!relay.enabled || !grant || grant.origin !== relay.relayOrigin || grant.expiresAt <= grantValidAt) return;
     const key = relay.getDevicePushKey(device.deviceId);
     const e2ee = key?.kid === device.e2ee?.kid && key?.keyVersion === device.e2ee?.keyVersion ? key : undefined;
     return { kind: "pushRelay", generation: grant.grantGeneration, expiresAt: grant.expiresAt, relayOrigin: grant.origin,
-      relayToken: grant.relayToken, e2ee, proxyUrl: this.store.getProxyUrl() };
+      relayToken: grant.relayToken, e2ee };
   }
 
-  getDeviceRouteLabel(id: string): "direct" | "pushRelay" | "pending" | "unavailable" {
-    const route = this.#resolveRoute(this.store.getDevice(id));
-    return route?.kind ?? (this.#ports.devices.enabled && this.#ports.devices.isMobilePrincipal(id) &&
-      this.store.relayStore.enabled ? "pending" : "unavailable");
+  getDeviceRouteLabel(id: string): "pushRelay" | "pending" | "unavailable" {
+    if (this.#resolveRoute(this.store.getDevice(id))) return "pushRelay";
+    return this.#ports.devices.enabled && this.#ports.devices.isMobilePrincipal(id) &&
+      this.store.relayStore.enabled ? "pending" : "unavailable";
   }
 
   async dispatchAlert(alert: PushAlertInput, onProgress?: (result: NativeDispatchSummary) => void): Promise<NativeDispatchSummary> {
     const counts = { attemptedCount: 0, deliveredCount: 0, unknownCount: 0, failedCount: 0 };
     const privateAtPublication = alert.privateContext || alert.explicitPrivateContext || this.#destinationPrivate(alert.destination);
     while (this.#loading && !this.#closed && !this.#ports.isHandoverBarrierActive()) {
-      try { await this.ready; } catch { break; } // #load reports a failed baseline; the gate below stays closed.
+      try { await this.ready; } catch { break; }
     }
     if (this.#closed || this.#loading || this.#ports.isHandoverBarrierActive()) return { ...counts, status: "suppressed", reason: "handover" };
     if (this.#now() - alert.createdAt > eventTtl) return { ...counts, status: "suppressed", reason: "expired" };
@@ -555,12 +533,14 @@ export class ApnsPushRuntime {
     };
     const reason = skipped();
     if (reason) return Promise.resolve({ ok: false, reason });
-    // Capture provenance before the queue yields and a newer root turn can replace it.
     const destinationPrivate = () => this.#destinationPrivate(destination);
     const privateAtPublication = alert.privateContext || alert.explicitPrivateContext || destinationPrivate();
+    const kind = alert.category === "ticket_attention" ? "blocked" : "hub";
+    const prefix = kind + ".";
+    const headerRawId = alert.collapseId.startsWith(prefix) ? alert.collapseId.slice(prefix.length) : undefined;
+    const collapseRawId = alert.collapseRawId || headerRawId || alert.eventId;
     return this.#dispatchDevice(device, deviceBinding(device), alert.collapseId, alert.createdAt, {
       permitted: () => !skipped(),
-      collapseRawId: alert.collapseRawId,
       build: current => {
         const recentKeys = [alert.eventId, ...(alert.dedupeKey ? [alert.dedupeKey] : [])].map(key => current.deviceId + "\0" + key);
         if (recentKeys.some(key => this.#now() - (this.#recent.get(key) ?? -Infinity) <= eventTtl)) return;
@@ -571,22 +551,21 @@ export class ApnsPushRuntime {
         const privateNotice = alert.explicitPrivateContext && globalPreview !== "none" ? healthPrivateNotice : genericNotice;
         const text = this.#safeText.bind(this);
         const badge = Math.min(99, this.store.getDeviceState(current.deviceId).pendingBadgeCount + 1);
-        const payload: ApnsAlertPayload = { aps: {
-          alert: {
-            title: text(preview === "none" ? "Kulo" : alert.title || agent || "Kulo"),
-            ...(preview !== "none" && alert.subtitle ? { subtitle: text(alert.subtitle) } : {}),
-            body: text(preview === "full" && alert.summary ? alert.summary : localized(current,
-              preview === "none" ? privateNotice : alert.test ? ["Test notification received.", "已收到测试推送。"] : notices[alert.category])),
-          },
-          category: alert.category === "ticket_attention" ? "KULO_TICKET_ATTENTION"
+        const payload: RelayJobPayload = {
+          kind: "alert",
+          category: alert.category,
+          notificationCategory: alert.category === "ticket_attention" ? "KULO_TICKET_ATTENTION"
             : alert.category === "proactive_topic" ? "KULO_PROACTIVE_PUSH" : "KULO_HUB_NOTIFICATION",
-          sound: "default", badge, "mutable-content": 0,
-          "thread-id": destination.kind === "task" ? "task:" + destination.ticketId : "topic:" + destination.topicId,
-          "interruption-level": alert.urgent || alert.breakthrough ? "time-sensitive" : "active",
-        }, kulo: {
-          v: 1, hubId: this.#ports.hubId, kind: alert.category, notificationId: alert.eventId,
-          collapseId: alert.collapseId, destination, createdAt: alert.createdAt,
-        } };
+          title: text(preview === "none" ? "Kulo" : alert.title || agent || "Kulo"),
+          ...(preview !== "none" && alert.subtitle ? { subtitle: text(alert.subtitle) } : {}),
+          body: text(preview === "full" && alert.summary ? alert.summary : localized(current,
+            preview === "none" ? privateNotice : alert.test ? ["Test notification received.", "已收到测试推送。"] : notices[alert.category])),
+          destination,
+          threadId: destination.kind === "task" ? "task:" + destination.ticketId : "topic:" + destination.topicId,
+          badge,
+          urgent: !!(alert.urgent || alert.breakthrough),
+          collapseRawId,
+        };
         this.store.updateDeviceState(current.deviceId, { pendingBadgeCount: badge });
         for (const key of recentKeys) {
           this.#recent.delete(key);
@@ -598,62 +577,12 @@ export class ApnsPushRuntime {
       expiration: alert.test ? 0 : undefined,
     }).then(result => {
       if (!alert.test && result.ok) this.#maybeRenew(device);
-      const reason = result.reason === "DispatchSuppressed" && !result.uncertain ? skipped() : undefined;
-      return reason ? { ...result, reason } : result;
+      const suppressedReason = result.reason === "DispatchSuppressed" && !result.uncertain ? skipped() : undefined;
+      return suppressedReason ? { ...result, reason: suppressedReason } : result;
     });
   }
 
   #safeText(text: string): string { return this.#ports.connectionManager.redact(text); }
-
-  #onLiveActivity(id: string, attentionTransition: boolean, privateAtPublication = this.isTicketPrivate(id)): void {
-    if (!this.#canDispatch()) return;
-    const card = this.#tickets.get(id);
-    const createdAt = card?.updatedAt ?? this.#now();
-    const collapseId = notificationCollapseId("hub", "activity." + id);
-    for (const device of this.store.listDevices()) {
-      if (this.isDeviceActivelyForeground(device.deviceId) || this.#companionHandlesAlert(device)) continue;
-      const activity = device.liveActivities[id];
-      if (!activity && !(attentionTransition && device.supportsLiveActivities !== false && device.pushToStartToken &&
-          !device.mutedCategories?.includes("ticket_attention"))) continue;
-      const binding: Binding = activity ? { kind: "activity", ticketId: id, token: activity.pushToken,
-        generation: activity.tokenGeneration, environment: activity.environment }
-        : { ...deviceBinding(device), kind: "start", token: device.pushToStartToken! };
-      const event = !activity ? "start" : card && !terminal(card) ? "update" : "end";
-      void this.#dispatchDevice(device, binding, collapseId, createdAt, {
-        permitted: () => {
-          const current = this.store.getDevice(device.deviceId);
-          if (!current || this.isDeviceActivelyForeground(device.deviceId) || this.#companionHandlesAlert(current)) return false;
-          if (event !== "start") return true;
-          return needsAttention(this.#tickets.get(id)) && current.supportsLiveActivities !== false &&
-            !current.liveActivities[id] && !current.mutedCategories?.includes("ticket_attention");
-        },
-        build: current => this.#activityPayload(event, id, card, current, privateAtPublication ? "none" : this.store.getContentPreview()),
-        end: event === "end",
-      });
-    }
-  }
-
-  #activityPayload(event: "start" | "update" | "end", id: string, card: TicketCardView | undefined,
-    device: StoredApnsDevice, preview: ApnsContentPreviewMode): ApnsPayload {
-    const summary = card && ticketSummary(card);
-    const privateText = this.isTicketPrivate(id) || this.#mentionsHealth(card?.title, summary);
-    const mode = privateText ? "none" : preview;
-    const attention = needsAttention(card);
-    const notice = localized(device, mode === "none" ? genericNotice : attention ? notices.ticket_attention : ["A task has an update.", "任务有新进展。"]);
-    const state = {
-      status: this.#safeText(localized(device, statusText[card?.status ?? "closed"])),
-      summary: this.#safeText(mode === "full" && summary ? summary : notice), needsAttention: attention,
-    };
-    const timestamp = Math.floor(this.#now() / 1000);
-    const common = { timestamp, "content-state": state };
-    if (event === "end") return { aps: { ...common, event, "dismissal-date": timestamp + 300 } };
-    if (event === "update") return { aps: { ...common, event, "stale-date": timestamp + 720 } };
-    const title = this.#safeText(mode === "none" ? "Kulo" : card?.title ?? "Kulo");
-    return { aps: { ...common, event, "stale-date": timestamp + 720, "attributes-type": "KuloTaskActivityAttributes",
-      attributes: { ticketId: id, hubId: this.#ports.hubId, title },
-      alert: { title, body: this.#safeText(notice), sound: "default" },
-    } };
-  }
 
   #hintOtherDevices(sourceId: string): void {
     const sharesOwner = this.#ports.sharesBadgeOwner;
@@ -680,7 +609,6 @@ export class ApnsPushRuntime {
 
   async #sendReadHints(sourceId: string, device: StoredApnsDevice, topicIds: readonly string[], now: number): Promise<void> {
     const permitted = () => this.#ports.devices.mobilePresence?.sharesCompanionGroup(sourceId, device.deviceId) === true;
-    // A full cursor snapshot can exceed the pending queue. Leave capacity for user-visible alerts.
     for (const clearedTopicId of topicIds) {
       if (!permitted()) return;
       const result = await this.#background(device, "topic-read." + clearedTopicId, now, { clearedTopicId }, permitted);
@@ -690,8 +618,17 @@ export class ApnsPushRuntime {
 
   #background(device: StoredApnsDevice, key: string, now: number, fields: { badge?: number; clearedTopicId?: string },
     permitted: () => boolean, renew = false): Promise<Attempt> {
-    return this.#dispatchDevice(device, deviceBinding(device), notificationCollapseId("hub", key), now, { permitted, renew,
-      build: () => ({ aps: { "content-available": 1 }, kulo: { v: 1, hubId: this.#ports.hubId, kind: "sync_hint", ...fields, createdAt: now } }) });
+    const collapseRawId = fields.clearedTopicId ? "topic-read\0" + fields.clearedTopicId : renew ? "relay-renewal\0" : "badge-sync\0";
+    return this.#dispatchDevice(device, deviceBinding(device), notificationCollapseId("hub", key), now, {
+      permitted,
+      build: () => ({
+        kind: "sync_hint",
+        ...(fields.badge !== undefined ? { badge: fields.badge } : {}),
+        ...(fields.clearedTopicId ? { clearedTopicId: fields.clearedTopicId } : {}),
+        ...(renew ? { renewRelayToken: true } : {}),
+        collapseRawId,
+      }),
+    });
   }
 
   async renewExpiringDevices(): Promise<void> {
@@ -705,7 +642,7 @@ export class ApnsPushRuntime {
     if (prior && now - prior.at < day) return prior.delivery;
     const permitted = () => {
       const route = this.#resolveRoute(this.store.getDevice(device.deviceId));
-      return route?.kind === "pushRelay" && !!route.e2ee && route.relayToken === grant.relayToken;
+      return !!route && !!route.e2ee && route.relayToken === grant.relayToken;
     };
     if (!permitted()) return;
     const delivery = this.#background(device, "relay-renewal", now, {}, permitted, true);
@@ -719,7 +656,7 @@ export class ApnsPushRuntime {
   async sendTestPush(input: ApnsTestPushRequest): Promise<ApnsTestPushResponse> {
     await this.ready;
     const devices = this.store.listDevices().filter(device => !input.deviceId || device.deviceId === input.deviceId);
-    if (!this.store.getCredentials() && !devices.some(device => this.#resolveRoute(device))) {
+    if (!devices.some(device => this.#resolveRoute(device))) {
       throw new DeviceConnectionError("APNs is not configured.", 409, "apns_not_configured");
     }
     const id = "test." + randomUUID();
@@ -734,9 +671,9 @@ export class ApnsPushRuntime {
   }
 
   #dispatchDevice(device: StoredApnsDevice, binding: Binding, collapseId: string, createdAt: number, job: SendJob): Promise<Attempt> {
-    const id = device.deviceId, initial = this.#resolveRoute(device, binding.environment);
+    const id = device.deviceId, initial = this.#resolveRoute(device);
     const lifecycle = this.store.credentialGeneration;
-    if (!this.#canDispatch() || !initial || (binding.kind !== "device" && initial.kind !== "direct")) {
+    if (!this.#canDispatch() || !initial) {
       return Promise.resolve({ ok: false, reason: "DeviceNotReady" });
     }
     const current = () => this.#canDispatch() && this.store.credentialGeneration === lifecycle &&
@@ -745,73 +682,50 @@ export class ApnsPushRuntime {
     return this.#dispatchQueue.enqueue(id, collapseId, async () => {
       if (!permitted()) return this.#now() - createdAt > eventTtl ? { ok: false, reason: "EventExpired" } : suppressed;
       const deviceNow = this.store.getDevice(id)!;
-      const route = this.#resolveRoute(deviceNow, binding.environment);
-      if (!route || (binding.kind !== "device" && route.kind !== "direct")) return suppressed;
-      if (initial.kind === "pushRelay" && !sameRelayGrant(route, initial)) return suppressed;
+      const route = this.#resolveRoute(deviceNow);
+      if (!sameRelayGrant(route, initial)) return suppressed;
       const payload = job.build(deviceNow);
       if (!payload) return { ok: false, reason: "Duplicate" };
-      const relay = (target: RelayRoute) =>
-        this.#sendRelay(this.store.getDevice(id)!, target, payload, createdAt, job, current, permitted);
-      if (route.kind === "pushRelay") return relay(route);
-      const { credentials } = route;
-      const shouldSend = () => permitted() && this.#resolveRoute(this.store.getDevice(id), binding.environment)?.kind === "direct";
-      const request: ApnsSendRequest = { token: binding.token, bundleId: deviceNow.bundleId, environment: binding.environment,
-        payload: fitApnsPayload(payload), collapseId, createdAt, expiration: job.expiration, shouldSend };
-      let result = await this.#sender.send(credentials, request);
-      let environment = binding.environment;
-      if (result.status === 400 && result.reason === "BadDeviceToken" && credentials.keyScope === "both") {
-        if (!shouldSend()) return suppressed;
-        environment = binding.environment === "sandbox" ? "production" : "sandbox";
-        result = await this.#sender.send(credentials, { ...request, environment });
-      }
-      if (current() && result.reason !== "DispatchSuppressed") {
-        const fallback = binding.kind === "device" ? classifyDirectFallback(result) : undefined;
-        if (fallback) {
-          if (fallback === "topic_mismatch") this.#directRejected.set(id, deviceNow.tokenGeneration);
-          else {
-            const configError = directConfigErrorCode(result);
-            if (configError) this.store.setLastConfigError(configError);
-            this.#directAuthFallbackUntil = this.#now() + DIRECT_AUTH_FALLBACK_WINDOW_MS;
-          }
-          const next = this.#resolveRoute(this.store.getDevice(id));
-          if (next?.kind === "pushRelay" && permitted()) return relay(next);
-        }
-        await this.#record(id, binding, result, job.end === true, environment, current).catch(reportReceiptError);
-      }
-      return { ...result, environment, ...(uncertainDirect.has(result.reason ?? "") && { uncertain: true }) };
+      return this.#sendRelay(this.store.getDevice(id)!, route, payload, createdAt, job.expiration, current, permitted);
     });
   }
 
-  async #sendRelay(device: StoredApnsDevice, route: RelayRoute, payload: ApnsPayload,
-    createdAt: number, job: SendJob, current: () => boolean, permitted: () => boolean): Promise<Attempt> {
-    if (!("kulo" in payload)) return suppressed;
-    const { kulo } = payload, key = route.e2ee, deviceId = device.deviceId;
-    const alert = kulo.kind === "sync_hint" ? undefined : (payload as ApnsAlertPayload).aps;
-    const kind = kulo.kind === "ticket_attention" ? "blocked" : "hub";
-    let rawId: string, inner: PushE2eeInnerPayload;
-    if (kulo.kind === "sync_hint") {
-      // A silent cursor update must never replace the alert for that same topic at APNs.
-      rawId = kulo.clearedTopicId ? "topic-read\0" + kulo.clearedTopicId : job.renew ? "relay-renewal\0" : "badge-sync\0";
-      inner = { kind: "sync_hint", badge: kulo.badge, clearedTopicId: kulo.clearedTopicId, ...(job.renew && { renewRelayToken: true }) };
-    } else {
-      const dst = kulo.destination, text = alert!.alert;
-      const prefix = kind + ".";
-      const headerRawId = kulo.collapseId?.startsWith(prefix) ? kulo.collapseId.slice(prefix.length) : undefined;
-      rawId = job.collapseRawId || headerRawId || kulo.notificationId;
-      inner = { kind: kulo.kind, hubId: kulo.hubId, t: text.title, st: text.subtitle, b: text.body, dst, th: alert!["thread-id"] };
-    }
-    const cid = key ? await blindCollapseId(kind, rawId, key.pushKey) : randomBlindCollapseId(kind);
+  async #sendRelay(device: StoredApnsDevice, route: ResolvedPushRoute, payload: RelayJobPayload,
+    createdAt: number, expiration: number | undefined, current: () => boolean, permitted: () => boolean): Promise<Attempt> {
+    const key = route.e2ee, deviceId = device.deviceId;
+    const kind = payload.kind === "alert" && payload.category === "ticket_attention" ? "blocked" : "hub";
+    const inner: PushE2eeInnerPayload = payload.kind === "sync_hint"
+      ? {
+        kind: "sync_hint",
+        ...(payload.badge !== undefined ? { badge: payload.badge } : {}),
+        ...(payload.clearedTopicId ? { clearedTopicId: payload.clearedTopicId } : {}),
+        ...(payload.renewRelayToken ? { renewRelayToken: true } : {}),
+      }
+      : {
+        kind: payload.category,
+        hubId: this.#ports.hubId,
+        t: payload.title,
+        ...(payload.subtitle ? { st: payload.subtitle } : {}),
+        b: payload.body,
+        dst: payload.destination,
+        th: payload.threadId,
+      };
+    const cid = key ? await blindCollapseId(kind, payload.collapseRawId, key.pushKey) : randomBlindCollapseId(kind);
     const id = randomUUID();
-    const base = { relayToken: route.relayToken, collapseIdHash: cid, notificationId: id, expiration: job.expiration };
-    const request: PushRelaySendRequest = alert ? { ...base, pushType: "e2ee_alert", locale: device.locale,
-      category: alert.category!, urgent: alert["interruption-level"] === "time-sensitive", badge: alert.badge } : { ...base, pushType: "e2ee_background" };
+    const base = { relayToken: route.relayToken, collapseIdHash: cid, notificationId: id, expiration };
+    const request: PushRelaySendRequest = payload.kind === "alert"
+      ? {
+        ...base, pushType: "e2ee_alert", locale: device.locale,
+        category: payload.notificationCategory, urgent: payload.urgent, badge: payload.badge,
+      }
+      : { ...base, pushType: "e2ee_background" };
     if (key) {
       const aad = { kid: key.kid, kv: key.keyVersion, id, cid };
       request.enc = encryptPushInnerPayload(fitEncryptedInnerPayload(inner, { ...request, ...aad }), key.pushKey, aad);
     }
     if (estimateRelayApnsBytes(request, request.enc) > APNS_MAX_PAYLOAD_BYTES) return { ok: false, reason: "PayloadTooLarge" };
     const boundRoute = (at?: number) => {
-      const target = this.#resolveRoute(this.store.getDevice(deviceId), undefined, at);
+      const target = this.#resolveRoute(this.store.getDevice(deviceId), at);
       return current() && sameRelayGrant(target, route) ? target : undefined;
     };
     const active = () => {
@@ -821,19 +735,27 @@ export class ApnsPushRuntime {
     const shouldSend = () => permitted() && active();
     const sentAt = this.#now();
     if (!shouldSend()) return suppressed;
-    const result = await this.#relaySender.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration,
-      proxyUrl: route.proxyUrl, request, createdAt, shouldSend });
+    const result = await this.#relaySender.send({
+      relayOrigin: route.relayOrigin,
+      generation: this.store.credentialGeneration,
+      request,
+      createdAt,
+      shouldSend,
+    });
     const bad = !result.ok && !result.uncertain && result.status === 400 && result.reason === "BadDeviceToken";
     const unauthorized = isInvalidRelayGrantResponse(result);
-    // A definitive grant rejection still applies if the same grant expired in flight or its encryption key rotated.
     const grantRejected = !result.ok && !result.uncertain && (result.status === 410 || unauthorized || bad);
     const receiptCurrent = grantRejected ? !!boundRoute(sentAt) : active();
     if (!receiptCurrent || result.reason === "DispatchSuppressed") return result;
     try {
-      const errors = bad ? nextBadTokenCount(this.store, deviceId, "pushRelay") : 0;
-      const receiptState: Partial<ApnsDeviceState> = { consecutiveBadTokenErrors: errors, badTokenRoute: bad ? "pushRelay" : undefined,
-        ...(result.ok ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
-          : { lastErrorAt: this.#now(), lastErrorCode: result.reason ?? "RelayDeliveryFailed" }) };
+      const errors = bad ? nextBadTokenCount(this.store, deviceId) : 0;
+      const receiptState: Partial<ApnsDeviceState> = {
+        consecutiveBadTokenErrors: errors,
+        badTokenRoute: bad ? "pushRelay" : undefined,
+        ...(result.ok
+          ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
+          : { lastErrorAt: this.#now(), lastErrorCode: result.reason ?? "RelayDeliveryFailed" }),
+      };
       if (grantRejected && (!bad || errors >= 2)) {
         const timestamp = result.status === 410 ? result.timestamp ?? device.updatedAt : undefined;
         const expectedGrant = { grantGeneration: route.generation, expiresAt: route.expiresAt };
@@ -841,48 +763,6 @@ export class ApnsPushRuntime {
       } else this.store.updateDeviceState(deviceId, receiptState);
     } catch { reportReceiptError(); }
     return result;
-  }
-
-  async #record(id: string, binding: Binding, result: ApnsSendResult, end: boolean, environment: ApnsEnvironment, current: () => boolean): Promise<void> {
-    const reason = result.reason;
-    const bad = result.status === 400 && reason === "BadDeviceToken";
-    const key = id + "\0" + binding.kind + "\0" + (binding.ticketId ?? "");
-    let errors = 0;
-    if (binding.kind === "device") {
-      errors = bad ? nextBadTokenCount(this.store, id, "direct") : 0;
-    } else {
-      const previous = this.#badActivityTokens.get(key);
-      errors = bad ? 1 + (previous?.generation === binding.generation ? previous.count : 0) : 0;
-      if (errors === 1) {
-        this.#badActivityTokens.set(key, { generation: binding.generation, count: errors });
-        if (this.#badActivityTokens.size > 512) this.#badActivityTokens.delete(this.#badActivityTokens.keys().next().value!);
-      } else this.#badActivityTokens.delete(key);
-    }
-    if (result.ok && environment !== binding.environment) {
-      if (binding.kind === "activity") {
-        if (!end) await this.store.updateLiveActivityEnvironmentIfMatches(id, binding.ticketId!, binding.token, binding.generation, environment);
-      } else await this.store.updateDeviceEnvironmentIfMatches(id, binding.kind, binding.token, binding.generation, environment);
-      if (!current()) return;
-    }
-    this.store.updateDeviceState(id, {
-      ...(binding.kind === "device" ? { consecutiveBadTokenErrors: errors, badTokenRoute: bad ? "direct" : undefined } : {}),
-      ...(result.ok ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
-        : { lastErrorAt: this.#now(), lastErrorCode: reason ?? "ApnsDeliveryFailed" }),
-    });
-    const configError = directConfigErrorCode(result);
-    if (configError) this.store.setLastConfigError(configError);
-    if (result.ok && this.store.getCredentials()) this.store.setLastConfigError();
-    const unregistered = result.status === 410 && reason === "Unregistered";
-    if (unregistered && result.timestamp !== undefined) {
-      const device = this.store.getDevice(id);
-      const registration = binding.kind === "activity" ? device?.liveActivities[binding.ticketId!] : device;
-      if (!registration || result.timestamp < registration.updatedAt) return;
-    }
-    if (unregistered || errors >= 2 || (binding.kind === "activity" && end && result.ok)) {
-      if (binding.kind === "activity") await this.store.removeLiveActivityIfMatches(id, binding.ticketId!, binding.token, binding.generation);
-      else if (binding.kind === "start") await this.store.removePushToStartIfMatches(id, binding.token, binding.generation);
-      else await this.store.removeIfMatches(id, binding.token, binding.generation);
-    }
   }
 }
 

@@ -546,9 +546,11 @@ export class AmbientModelService {
     userContent: string;
     maxTokens?: number;
     signal?: AbortSignal;
+    localOnly?: boolean;
   }): Promise<string | undefined> {
     if (this.#closed) return undefined;
     const cfg = await this.#host.persistedConfig();
+    if (input.localOnly && cfg.mode !== "local-managed") return undefined;
     if (cfg.mode === "local-managed") {
       if (!cfg.modelId || !this.#running || !this.#endpoint) return undefined;
       return this.#completeLocalLoopback(cfg, input.systemPrompt, this.#host.redact(input.userContent), input.maxTokens ?? 800, input.signal);

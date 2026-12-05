@@ -430,9 +430,11 @@ export class HostActionService {
         if (lstat.isSymbolicLink()) {
           results.push({ path: raw, resolvedPath: resolved, status: "symlink" });
         } else if (lstat.isDirectory()) {
-          const allEntries = fs.readdirSync(resolved)
+          const rawEntries = fs.readdirSync(resolved);
+          const allEntries = rawEntries
             .filter((name) => !isProtectedPath(path.join(resolved, name), canonicalProtected, trusted))
             .sort((a, b) => a.localeCompare(b));
+          const protectedEntriesOmitted = allEntries.length < rawEntries.length;
           const maxEntries = 40;
           results.push({
             path: raw,
@@ -440,6 +442,7 @@ export class HostActionService {
             status: "directory",
             entries: allEntries.slice(0, maxEntries),
             ...(allEntries.length > maxEntries ? { truncated: true } : {}),
+            ...(protectedEntriesOmitted ? { protectedEntriesOmitted: true } : {}),
           });
         } else {
           results.push({ path: raw, resolvedPath: resolved, status: "file" });

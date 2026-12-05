@@ -269,6 +269,64 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
     };
   }
 
+  const mainBrainMeta =
+    reason === "main_brain_quota"
+      ? {
+          kind: "quota" as const,
+          title: "主脑订阅额度暂时不足",
+          fallbackHint: "Antigravity 订阅额度暂时用完，未自动切换付费 API。请稍后重试，或在「模型设置」切换其他模型。",
+          retryable: true,
+        }
+      : reason === "main_brain_offline"
+        ? {
+            kind: "gateway_unavailable" as const,
+            title: "主脑设备当前离线",
+            fallbackHint: "当前没有在线的 Antigravity 设备可用，未自动切换付费 API。请检查设备连接，或在「模型设置」切换其他模型。",
+            retryable: true,
+          }
+        : reason === "main_brain_auth"
+          ? {
+              kind: "auth" as const,
+              title: "主脑登录状态已过期",
+              fallbackHint: "Antigravity 登录态已过期，请重新登录后重试，或在「模型设置」暂时切换其他模型。",
+              retryable: true,
+            }
+          : reason === "main_brain_isolation"
+            ? {
+                kind: "forbidden" as const,
+                title: "主脑隔离校验未通过",
+                fallbackHint: "检测到 Antigravity 运行环境未通过安全隔离校验，已中止启动。请检查本机配置，或在「模型设置」切换其他模型。",
+                retryable: false,
+              }
+            : reason === "main_brain"
+              ? {
+                  kind: "unknown" as const,
+                  title: "主脑未能完成本次回复",
+                  fallbackHint: "Antigravity 主脑本次执行意外中断，未自动切换付费 API。请点击「重试」，或在「模型设置」切换其他模型。",
+                  retryable: true,
+                }
+              : undefined;
+
+  if (mainBrainMeta) {
+    const guidance = sourceText ? redactSecrets(sourceText) : "";
+    const rawCandidate = rawMessage && rawMessage !== detail ? redactSecrets(rawMessage) : undefined;
+    const extraRaw = rawCandidate
+      ? rawCandidate.length > 2000
+        ? `${rawCandidate.slice(0, 2000)}…`
+        : rawCandidate
+      : undefined;
+    return {
+      kind: mainBrainMeta.kind,
+      title: mainBrainMeta.title,
+      hint: guidance || mainBrainMeta.fallbackHint,
+      ...(info.statusCode !== undefined ? { statusCode: info.statusCode } : {}),
+      ...(extraRaw ? { rawDetail: extraRaw } : {}),
+      retryable: mainBrainMeta.retryable,
+      suggestModelSettings: true,
+      isUserAbort: false,
+    };
+  }
+
   const haystack = [
     reason ?? "",
     info.combinedText,

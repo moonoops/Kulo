@@ -258,10 +258,16 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
     const apns = new ApnsStore({ stateDir: primaryDir, connectionManager: hub.connectionManager,
       devices: { isMobilePrincipal: id => id === phoneId }, env: {} });
     await apns.ready;
-    const privateKeyPem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    await apns.saveConfig({ enabled: true, privateKeyPem, keyId: "A123456789", teamId: "B123456789", contentPreview: "title" });
+    await apns.saveConfig({ pushRelayEnabled: true, contentPreview: "full" });
+    await apns.saveConfig({ contentPreview: "title" });
     const apnsToken = randomBytes(32).toString("hex");
-    apns.registerDevice(phoneId, { apnsToken, pushToStartToken: randomBytes(32).toString("hex"), environment: "sandbox", bundleId: "io.kulo.app" });
+    const pushKeyB64Url = randomBytes(32).toString("base64url");
+    const relayToken = "kpr1.cluster." + randomBytes(32).toString("base64url");
+    await apns.registerDevice(phoneId, {
+      apnsToken, pushToStartToken: randomBytes(32).toString("hex"), environment: "sandbox", bundleId: "io.kulo.app",
+      pushRelay: { origin: apns.relayStore.relayOrigin, relayToken, grantGeneration: 1, expiresAt: Date.now() + 90 * 86_400_000 },
+      e2ee: { kid: "cluster-k1", keyVersion: 1, pushKeyB64Url },
+    }, { protocolVersion: 2 });
     apns.updateDeviceState(phoneId, { pendingBadgeCount: 8, lastErrorCode: "BadDeviceToken" });
     fs.mkdirSync(path.join(primaryDir, importDir), { recursive: true });
     fs.writeFileSync(path.join(primaryDir, importDir, "partial.xml"), "<HealthData/>");
@@ -286,7 +292,7 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
     for (const file of [cacheFile, importDir]) expect(fs.existsSync(path.join(peer.replicaDir, file))).toBe(false);
     const replicaVault = new LocalConnectionVault({ stateDir: peer.replicaDir, helperStateDir: promotedDir,
       namespaceOverride: createStandbyVaultNamespace(standby.paths.dataDir), keyStore: standby.keyStore });
-    expect((await replicaVault.get("apns:auth-key"))?.privateKey?.trim() === privateKeyPem.trim()).toBe(true);
+    expect((await replicaVault.get("apns:device:" + phoneId))?.pushKeySecret === pushKeyB64Url).toBe(true);
     await peer.stop();
 
     fs.mkdirSync(path.join(promotedDir, importDir), { recursive: true });
@@ -311,18 +317,17 @@ describe("warm-standby tiered sync engine and crash-idempotent promotion", () =>
       return ApnsPushConfigViewSchema.parse(await response.json());
     }
     const initial = await pushConfig();
-    expect(initial).toMatchObject({ ready: true, source: "vault", contentPreview: "title",
-      keyFingerprint: apns.getConfigView(true).keyFingerprint, registeredDevices: [
-        { deviceId: phoneId, tokenPrefix: apnsToken.slice(0, 8) + "…", hasPushToStartToken: true },
+    expect(initial).toMatchObject({ pushRelayEnabled: true, contentPreview: "title", vaultAvailable: true,
+      registeredDevices: [
+        { deviceId: phoneId, tokenPrefix: apnsToken.slice(0, 8) + "…", hasPushToStartToken: true, route: "pushRelay", e2eeStatus: "ready", e2eeKeyId: "cluster-k1" },
       ] });
-    expect(initial.lastConfigError).toBeUndefined();
     expect(initial.registeredDevices[0]?.lastErrorCode).toBeUndefined();
     const configFile = path.join(promotedDir, "apns-config.json");
     const configOnDisk = JSON.parse(fs.readFileSync(configFile, "utf8"));
     fs.writeFileSync(configFile, JSON.stringify({ ...configOnDisk, contentPreview: "none" }));
     expect((await pushConfig()).contentPreview).toBe("title");
     await server.reloadApnsFromDisk();
-    expect(await pushConfig()).toMatchObject({ ready: true, contentPreview: "none", keyFingerprint: initial.keyFingerprint });
+    expect(await pushConfig()).toMatchObject({ pushRelayEnabled: true, contentPreview: "none", vaultAvailable: true });
   });
 
   it("refuses promotion before touching the local Hub when the replica no longer matches its Health metadata", async () => {

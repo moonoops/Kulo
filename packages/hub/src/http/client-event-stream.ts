@@ -11,6 +11,7 @@ const MAX_QUEUED_BYTES = 8 * 1024 * 1024;
 const GLOBAL_EVENTS = [
   "hub.topics", "hub.notification", "hub.voice", "hub.push_config_updated", "hub.cloud_p2p_updated",
 ] as const satisfies readonly HubToClientMessage["type"][];
+const GLOBAL_EVENT_SET: ReadonlySet<HubToClientMessage["type"]> = new Set(GLOBAL_EVENTS);
 type GlobalEventName = (typeof GLOBAL_EVENTS)[number];
 type EventName = GlobalEventName | "hub.messages" | "hub.live" | "hub.tickets" | "hub.ticket_delta" | "hub.read_cursors";
 type Payload = { name: EventName; data: string; bytes: number };
@@ -24,7 +25,7 @@ type Client = {
 };
 
 function isGlobalEvent(name: HubToClientMessage["type"]): name is GlobalEventName {
-  return GLOBAL_EVENTS.some(event => event === name);
+  return GLOBAL_EVENT_SET.has(name);
 }
 
 function payload(name: EventName, data: string): Payload {
@@ -102,19 +103,31 @@ export class ClientEventStream {
     for (const client of channel.clients) this.#write(client, frame);
   }
 
+  get hasChannels(): boolean {
+    return this.#channels.size > 0;
+  }
+
+  hasTopicChannel(topicId: string): boolean {
+    for (const channel of this.#channels) {
+      if (channel.ready && channel.topicId === topicId) return true;
+    }
+    return false;
+  }
+
   broadcast(message: HubToClientMessage, data: string): void {
     if (!this.#channels.size) return;
     const { type } = message;
     if (type !== "hub.messages" && type !== "hub.live" && !isGlobalEvent(type)) return;
     this.#checkPrivacy();
-    const value = payload(type, data);
+    let value: Payload | undefined;
     for (const channel of this.#channels) {
       if ((type === "hub.messages" || type === "hub.live") && message.topicId !== channel.topicId) continue;
-      this.#publish(channel, value);
+      this.#publish(channel, value ??= payload(type, data));
     }
   }
 
   broadcastTickets(encode: (deltas: boolean) => string): void {
+    if (!this.#channels.size) return;
     this.#checkPrivacy();
     let delta: Payload | undefined, full: Payload | undefined;
     for (const channel of this.#channels) {
@@ -125,10 +138,13 @@ export class ClientEventStream {
   }
 
   publishReadCursors(principalId: string, topicReadAt: Record<string, number>): void {
+    if (!this.#channels.size) return;
     this.#checkPrivacy();
     const message = { type: "hub.read_cursors", topicReadAt } as const satisfies HubToClientMessage;
-    const value = payload(message.type, JSON.stringify(message));
-    for (const channel of this.#channels) if (channel.principalId === principalId) this.#publish(channel, value);
+    let value: Payload | undefined;
+    for (const channel of this.#channels) {
+      if (channel.principalId === principalId) this.#publish(channel, value ??= payload(message.type, JSON.stringify(message)));
+    }
   }
 
   #trimIdle(): void {

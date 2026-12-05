@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 declare const KULO_MACOS_CLEANUP_BINARY: string | undefined;
 declare const KULO_MACOS_CLEANUP_SOURCE: string | undefined;
 let helperBinary: Buffer | undefined;
+let helperProbed = false;
 
 export function macSandboxCleanupAvailable(): boolean {
   if (helperBinary || typeof KULO_MACOS_CLEANUP_BINARY === "string" && KULO_MACOS_CLEANUP_BINARY || fs.existsSync(fileURLToPath(new URL("./macos-worker-cleanup", import.meta.url)))) return true;
@@ -31,7 +32,10 @@ export function createMacSandboxCleanupCommand(controlDirectory: string, marker:
   }
   fs.writeFileSync(executable, helperBinary, { mode: 0o500 });
   fs.chmodSync(executable, 0o500);
-  const probe = spawnSync(executable, ["--probe"], { timeout: 5_000, stdio: "ignore" });
-  if (probe.error || probe.status !== 0) throw new Error("macOS native sandbox membership checks are unavailable; Worker execution is disabled");
+  if (!helperProbed) {
+    const probe = spawnSync(executable, ["--probe"], { timeout: 5_000, stdio: "ignore" });
+    if (probe.error || probe.status !== 0) throw new Error("macOS native sandbox membership checks are unavailable; Worker execution is disabled");
+    helperProbed = true;
+  }
   return [executable, "--cleanup", marker, negative];
 }

@@ -1,11 +1,13 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   ROOT_CONVERSATION_ID,
+  type ConversationHandle,
   type ConversationId,
   type Harness,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { validateHostMaintenanceCommands, type EnvManager } from "@kulo/env";
-import { classifyShellSafetyFloor, isWatchOsPlatform, mobileDeviceLabel, resolveEffectiveExecutionMode } from "@kulo/protocol";
+import { classifyShellSafetyFloor, isMainBrainProviderId, isWatchOsPlatform, mobileDeviceLabel, resolveEffectiveExecutionMode } from "@kulo/protocol";
 import {
   buildHostActionConfirmCard,
   effectiveConfirmationEffect,
@@ -29,8 +31,10 @@ import type {
   InlineDispatchWaiters,
   TurnContextReader,
 } from "./hub-kernel-ports.js";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloProjects } from "./projects.js";
 import { formatHostActionRequestMessage, formatHostActionResultMessage } from "./prompts.js";
+import { KuloSettingsDoc } from "./settings.js";
 import { CoordinatorEventEntry, KuloStateDoc, isTicketUnfinished } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import type {
@@ -68,6 +72,32 @@ export function buildHostActionResultDraft(params: {
       },
     },
   };
+}
+
+async function submitHostActionWakeInTx(
+  tx: Tx,
+  origin: ConversationHandle,
+  draft: AutomaticChatInputDraft,
+  injectTools?: () => Promise<void>,
+): Promise<{ contextOnly: boolean }> {
+  const settings = await tx.doc(KuloSettingsDoc);
+  const stateInTx = await tx.doc(KuloStateDoc);
+  if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), stateInTx)) {
+    const topicId = stateInTx.conversationToTopic?.[String(origin.id)];
+    const topic = topicId ? stateInTx.topics?.[topicId] : undefined;
+    if (topic && (topic.deletedAt !== undefined || topic.archived)) return { contextOnly: true };
+    if (draft.requestId && (await tx.submissionByRequest(origin.id, draft.requestId))) return { contextOnly: true };
+    const text = typeof draft.content === "string" ? draft.content : "";
+    await origin.submit(tx, {
+      type: "write",
+      ...(draft.requestId ? { requestId: draft.requestId } : {}),
+      entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind, (draft.entry.data ?? {}) as Record<string, unknown>),
+    });
+    return { contextOnly: true };
+  }
+  await injectTools?.();
+  await submitAutomaticChatInput(tx, origin, draft);
+  return { contextOnly: false };
 }
 
 export interface HubHostActionsDeps {
@@ -359,27 +389,33 @@ export class HubHostActions {
       summary: this.#deps.connectionManager.redact(payload.summary),
       commands: redactedCommands,
     });
-    await this.#deps.harness.commit(async (tx) => {
-      await injectEventToolsInTx(tx, origin.id, ["kulo_host_action_decide"]);
-      return submitAutomaticChatInput(tx, origin, {
-        type: "input",
-        content: this.#deps.connectionManager.redact(message),
-        whenBusy: "followUp",
-        requestId: `kulo:host-action-request:${confirmation.id}`,
-        entry: {
-          kind: CoordinatorEventEntry.kind,
-          data: {
-            eventKind: "host_action_request",
-            requestId: confirmation.id,
-            ticketId: ticket.id,
-            envId: payload.envId,
-            envName: safeEnvName,
-            createdAt: Date.now(),
+    const outcome = await this.#deps.harness.commit(
+      (tx) =>
+        submitHostActionWakeInTx(
+          tx,
+          origin,
+          {
+            type: "input",
+            content: this.#deps.connectionManager.redact(message),
+            whenBusy: "followUp",
+            requestId: `kulo:host-action-request:${confirmation.id}`,
+            entry: {
+              kind: CoordinatorEventEntry.kind,
+              data: {
+                eventKind: "host_action_request",
+                requestId: confirmation.id,
+                ticketId: ticket.id,
+                envId: payload.envId,
+                envName: safeEnvName,
+                createdAt: Date.now(),
+              },
+            },
           },
-        },
-      });
-    }, BACKGROUND_CONTEXT);
-    this.#deps.runtimeGates.resumeIfNotRecovering();
+          () => injectEventToolsInTx(tx, origin.id, ["kulo_host_action_decide"]),
+        ),
+      BACKGROUND_CONTEXT,
+    );
+    if (!outcome.contextOnly) this.#deps.runtimeGates.resumeIfNotRecovering();
     await this.#deps.runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
   }
 
@@ -590,23 +626,16 @@ export class HubHostActions {
 
     const origin = await this.#deps.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
     if (origin) {
-      await this.#deps.harness.commit(
-        (tx) =>
-          submitAutomaticChatInput(
-            tx,
-            origin,
-            buildHostActionResultDraft({
-              requestId: `kulo:host-action-result:${refId}`,
-              refId,
-              envId: payload.envId,
-              envName: payload.envName,
-              body: summaryText,
-              instruction: "请用当前对话语言向用户简洁反馈实际执行结果，不要暴露内部卡片或工单编号。",
-              redact: (text) => this.#deps.connectionManager.redact(text),
-            }),
-          ),
-        BACKGROUND_CONTEXT,
-      );
+      const draft = buildHostActionResultDraft({
+        requestId: `kulo:host-action-result:${refId}`,
+        refId,
+        envId: payload.envId,
+        envName: payload.envName,
+        body: summaryText,
+        instruction: "请用当前对话语言向用户简洁反馈实际执行结果，不要暴露内部卡片或工单编号。",
+        redact: (text) => this.#deps.connectionManager.redact(text),
+      });
+      await this.#deps.harness.commit((tx) => submitHostActionWakeInTx(tx, origin, draft), BACKGROUND_CONTEXT);
     }
   }
 }

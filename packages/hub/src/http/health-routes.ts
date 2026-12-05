@@ -60,7 +60,9 @@ function isV2HeaderOrQuery(ctx: HubHttpRouteContext): boolean {
 }
 
 function resolveOwnerOrIosPrincipal(ctx: HubHttpRouteContext) {
-  if (ctx.authority.isMobilePrincipal || ctx.authority.isVerifiedMobileConnector) {
+  // Paired desktop peers also reach the Hub through the verified TLS connector,
+  // so select the mobile check strictly by principal identity rather than transport.
+  if (ctx.authority.isMobilePrincipal) {
     requireMobileConnector(ctx);
     return { actor: "owner_ios" as const };
   }

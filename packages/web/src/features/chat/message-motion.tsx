@@ -3,7 +3,7 @@ import type { ChatDisplayItem, LiveStreamState } from "@kulo/protocol";
 import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "./asset-preview";
 import type { ChatViewItem } from "./chat-submissions";
-import { useReducedContentMotion } from "./use-content-motion";
+import { getReducedContentMotion, useReducedContentMotion } from "./use-content-motion";
 import "./message-motion.css";
 
 export function messageMotionKey(item: Pick<ChatDisplayItem, "id" | "requestId" | "role" | "responseId">): string {
@@ -55,7 +55,7 @@ export function useMessageEntryMotion(conversationKey: string, messages: readonl
 }
 
 function motionReduced(reduced: boolean): boolean {
-  return reduced || document.documentElement.dataset.reduceMotion === "true" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return reduced || getReducedContentMotion();
 }
 
 export function MessageMotion({ animateEntry = false, scopeKey, className = "", as = "div", children }: {
@@ -84,22 +84,47 @@ export function StreamingMessage({ text, onPreviewImage }: { text: string; onPre
   const ref = useRef<HTMLDivElement>(null);
   const seen = useRef(new WeakSet<Element>());
   const running = useRef(new Set<Animation>());
+  const lastSignature = useRef<{ count: number; last: Element | null }>({ count: 0, last: null });
   const reduced = useReducedContentMotion();
   useLayoutEffect(() => {
-    const root = ref.current;
-    if (!root) return;
-    // Keep existing paragraphs and text nodes mounted as tokens arrive. Only new
-    // Markdown blocks enter; updates never fade previously readable text again.
-    for (const node of root.querySelectorAll(".kulo-chat-markdown > *, .kulo-chat-markdown li")) {
-      if (seen.current.has(node)) continue;
+    if (motionReduced(reduced)) return;
+    const markdown = ref.current?.firstElementChild;
+    if (!markdown) return;
+    const count = markdown.childElementCount;
+    const last = markdown.lastElementChild;
+    if (
+      count === lastSignature.current.count
+      && last === lastSignature.current.last
+      && last?.tagName !== "UL"
+      && last?.tagName !== "OL"
+      && last?.tagName !== "BLOCKQUOTE"
+    ) {
+      return;
+    }
+    lastSignature.current = { count, last };
+    const animateNode = (node: Element) => {
+      if (seen.current.has(node)) return;
       seen.current.add(node);
-      if (!motionReduced(reduced) && typeof node.animate === "function") {
+      if (typeof node.animate === "function") {
         const animation = node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: "ease-out" });
         running.current.add(animation);
         void animation.finished.then(() => running.current.delete(animation), () => running.current.delete(animation));
       }
+    };
+    // Keep existing paragraphs and text nodes mounted as tokens arrive. Only new
+    // Markdown blocks enter; updates never fade previously readable text again.
+    const children = markdown.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i]!;
+      const isContainer = child.tagName === "UL" || child.tagName === "OL" || child.tagName === "BLOCKQUOTE";
+      const alreadySeen = seen.current.has(child);
+      if (alreadySeen && (i < children.length - 1 || !isContainer)) break;
+      if (!alreadySeen) animateNode(child);
+      if (isContainer) {
+        for (const li of child.querySelectorAll("li")) animateNode(li);
+      }
     }
   }, [text, reduced]);
   useEffect(() => () => { for (const animation of running.current) animation.cancel(); running.current.clear(); }, []);
-  return <div ref={ref} className="kulo-streaming-message"><KuloMarkdown text={text} onPreviewImage={onPreviewImage} /></div>;
+  return <div ref={ref} className="kulo-streaming-message"><KuloMarkdown text={text} streaming onPreviewImage={onPreviewImage} /></div>;
 }

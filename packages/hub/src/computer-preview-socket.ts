@@ -22,23 +22,40 @@ export function attachComputerPreviewSocket(
   const latestFrames = new Map<string, ComputerPreviewUpdate>();
   const retryAfter = new Map<string, number>();
   let sessions = new Map<string, ComputerPreviewSessionView>();
+  let frameTimer: ReturnType<typeof setInterval> | undefined;
   let signature: string | undefined;
   let visible = true;
   let closed = false;
   let polling = false;
   let lastError: string | undefined;
 
+  const stopFrameTimer = () => {
+    if (!frameTimer) return;
+    clearInterval(frameTimer);
+    frameTimer = undefined;
+  };
+  const syncFrameTimer = () => {
+    if (!closed && visible && sessions.size > 0 && latestFrames.size > 0) {
+      if (!frameTimer) {
+        frameTimer = setInterval(flushFrames, 100);
+        frameTimer.unref();
+      }
+    } else {
+      stopFrameTimer();
+    }
+  };
   const removeSubscription = (id: string) => {
     const subscription = subscriptions.get(id);
     subscriptions.delete(id);
     latestFrames.delete(id);
     subscription?.dispose?.();
+    syncFrameTimer();
   };
   const cleanup = () => {
     if (closed) return;
     closed = true;
     clearInterval(pollTimer);
-    clearInterval(frameTimer);
+    stopFrameTimer();
     for (const id of subscriptions.keys()) removeSubscription(id);
     latestFrames.clear();
     retryAfter.clear();
@@ -58,12 +75,13 @@ export function attachComputerPreviewSocket(
     catch { close(1011, "Preview transport failed"); return false; }
   };
   const flushFrames = () => {
-    if (closed || !visible || ws.readyState !== ws.OPEN) return;
+    if (closed || !visible || ws.readyState !== ws.OPEN) { stopFrameTimer(); return; }
     for (const [id, update] of latestFrames) {
       if (ws.bufferedAmount > 512 * 1024) break;
       latestFrames.delete(id);
       if (sessions.has(id) && subscriptions.has(id)) send({ type: "preview.update", id, update });
     }
+    syncFrameTimer();
   };
   const subscribe = (id: string) => {
     const subscription: Subscription = {};
@@ -72,6 +90,7 @@ export function attachComputerPreviewSocket(
       if (closed || !visible || subscriptions.get(id) !== subscription || !sessions.has(id)) return;
       if (!isComputerPreviewUpdate(update)) {
         latestFrames.delete(id);
+        syncFrameTimer();
         send({ type: "preview.update", id, update: { state: "unavailable", message: "画面格式无效。" } });
         return;
       }
@@ -86,6 +105,7 @@ export function attachComputerPreviewSocket(
         flushFrames();
       } else {
         latestFrames.delete(id);
+        syncFrameTimer();
         send({ type: "preview.update", id, update });
       }
     }).then((dispose) => {
@@ -109,6 +129,7 @@ export function attachComputerPreviewSocket(
       for (const id of subscriptions.keys()) if (!next.has(id)) removeSubscription(id);
       for (const id of retryAfter.keys()) if (!next.has(id)) retryAfter.delete(id);
       sessions = next;
+      syncFrameTimer();
       const nextSignature = JSON.stringify(available);
       if (signature !== nextSignature) {
         signature = nextSignature;
@@ -122,6 +143,7 @@ export function attachComputerPreviewSocket(
       if (!closed) {
         for (const id of subscriptions.keys()) removeSubscription(id);
         sessions.clear();
+        stopFrameTimer();
         signature = undefined;
         const message = "暂时无法获取操作画面。";
         if (lastError !== message) send({ type: "preview.error", message });
@@ -147,8 +169,12 @@ export function attachComputerPreviewSocket(
         return;
       }
       visible = msg.visible;
-      if (!visible) for (const id of subscriptions.keys()) removeSubscription(id);
-      else void poll();
+      if (!visible) {
+        for (const id of subscriptions.keys()) removeSubscription(id);
+        stopFrameTimer();
+      } else {
+        void poll();
+      }
       return;
     }
     if (msg.type === "preview.input") {
@@ -168,9 +194,7 @@ export function attachComputerPreviewSocket(
   };
   const onSocketError = () => cleanup();
   const pollTimer = setInterval(() => { void poll(); }, options.pollMs ?? 500);
-  const frameTimer = setInterval(flushFrames, 100);
   pollTimer.unref();
-  frameTimer.unref();
   ws.on("message", onMessage);
   ws.once("close", cleanup);
   ws.once("error", onSocketError);

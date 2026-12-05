@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, defineEntry, type ConversationId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { defineDoc, defineEntry, type ConversationId, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
+import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloStateDoc } from "./state.js";
 import {
   UiActionInputSchema, getUiSpecFields, messagePartFallback, validateUiActionValues, validateUiCardInput, validateUiValues,
@@ -115,16 +116,30 @@ export interface UiSubmitOptions {
   }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject } | void>;
 }
 
+export interface AcpMainBrainCardTurnInput {
+  topicId: string;
+  conversationId: number;
+  inputEntryId?: number;
+  promptText: string;
+  requestId?: string;
+  whenBusy?: "steer" | "followUp";
+  receivedAt?: number;
+}
+
 export interface KuloUiCardsOptions {
   harness: Harness;
   onChange?: (card: UiCardSnapshot) => void | Promise<void>;
   validateAssetReferences?: (spec: UiSpec, source: UiCardSource) => void;
+  isAcpMainBrainActive?: () => boolean;
+  onAcpMainBrainCardTurn?: (input: AcpMainBrainCardTurnInput) => void;
 }
 
 export class KuloUiCards {
   readonly #host: KuloUiCardsOptions;
   readonly #imports = new Map<string, { fingerprint: string; promise: Promise<ChatAttachment> }>();
-  constructor(host: KuloUiCardsOptions) { this.#host = host; }
+  constructor(host: KuloUiCardsOptions) {
+    this.#host = host;
+  }
 
   async snapshot(conversationId: number): Promise<UiCardSnapshot[]> {
     const doc = await this.#host.harness.snapshot(UiCardsDoc, BACKGROUND_CONTEXT);
@@ -220,6 +235,7 @@ export class KuloUiCards {
     const fingerprint = hash(input);
     const commandKey = `command_${hash([actor.conversationId, input.commandId])}`;
     let changed = false;
+    let acpTurn: { topicId: string; conversationId: number; submissionId: SubmissionId; promptText: string; requestId: string; receivedAt: number } | undefined;
     const outcome = await this.#host.harness.commit<ActionOutcome>(async (tx) => {
       const [doc, state] = await Promise.all([tx.doc(UiCardsDoc), tx.doc(KuloStateDoc)]);
       const current = doc.cards[input.cardId];
@@ -262,17 +278,55 @@ export class KuloUiCards {
       };
       // Admission must precede appendEntry; Pi makes the input, lock and receipt one durable commit.
       const text = JSON.stringify(structured);
-      const submissionId = await conversation.submit(tx, { type: "input", content: text, whenBusy: "followUp",
-        entry: { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [] } } });
+      const isAcpTurn = shouldSubmitAsContextOnlyWrite(
+        Boolean(this.#host.isAcpMainBrainActive?.()),
+        Number(conversation.id),
+        state,
+      );
+      const requestId = `kulo:ui-action:${actor.conversationId}:${input.commandId}`;
+      const submittedAt = Date.now();
+      const submissionId = isAcpTurn
+        ? await conversation.submit(tx, {
+            type: "write",
+            requestId,
+            entry: {
+              kind: KuloUserEntry.kind,
+              data: { kuloContentVersion: 1, text, attachments: [], requestId, createdAt: submittedAt },
+              model: [{ role: "user", content: text, timestamp: submittedAt }],
+            },
+          })
+        : await conversation.submit(tx, {
+            type: "input",
+            content: text,
+            whenBusy: "followUp",
+            entry: { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [] } },
+          });
       const receipt: UiActionReceipt = { commandId: input.commandId, cardId: card.cardId, revision: card.revision, status: card.status, card: clone(card) };
       doc.cards[input.cardId] = clone(card);
       doc.receipts[commandKey] = { fingerprint, outcome: { ok: true, receipt: clone(receipt) } };
       await tx.appendEntry(UiActionEntry, actor.conversationId as ConversationId, { data: { ...structured, submissionId: Number(submissionId), receipt: clone(receipt) } as unknown as JsonObject });
       changed = true;
+      if (isAcpTurn) {
+        acpTurn = { topicId: topicId ?? "root", conversationId: Number(conversation.id), submissionId, promptText: text, requestId, receivedAt: submittedAt };
+      }
       return { ok: true, receipt };
     }, BACKGROUND_CONTEXT);
     if (!outcome.ok) throw new UiCardError(outcome.error.code, outcome.error.message, outcome.error.status, outcome.error.card);
     if (changed && outcome.receipt.card) await this.#host.onChange?.(clone(outcome.receipt.card));
+    if (acpTurn) {
+      const sub = await this.#host.harness.submission(acpTurn.submissionId, BACKGROUND_CONTEXT);
+      const subRecord = sub ? await sub.status(BACKGROUND_CONTEXT) : undefined;
+      const inputEntryId = subRecord?.status === "done" && subRecord.entry !== undefined ? Number(subRecord.entry) : undefined;
+      this.#host.onAcpMainBrainCardTurn?.({
+        topicId: acpTurn.topicId,
+        conversationId: acpTurn.conversationId,
+        ...(inputEntryId !== undefined ? { inputEntryId } : {}),
+        promptText: acpTurn.promptText,
+        requestId: acpTurn.requestId,
+        whenBusy: "followUp",
+        receivedAt: acpTurn.receivedAt,
+      });
+    }
     return clone(outcome.receipt);
   }
 

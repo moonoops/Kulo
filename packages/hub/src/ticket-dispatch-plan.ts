@@ -1,5 +1,5 @@
 import path from "node:path";
-import { ROOT_CONVERSATION_ID, type EntryRecord } from "@earendil-works/pi-durable";
+import { AssistantEntry, ROOT_CONVERSATION_ID, type EntryRecord } from "@earendil-works/pi-durable";
 import {
   LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
   externalClientConnectionId,
@@ -42,11 +42,114 @@ import {
 import { ProjectError } from "./projects.js";
 import {
   hasPendingWorkspaceApply,
+  isInternalCoordinatorInputEntry,
+  isLegacyInternalUserEntry,
+  isRecoveryInputBoundary,
   ticketsShareWriteScope,
   type KuloDurableState,
 } from "./state.js";
 import { resolveWorkerEffectiveModel } from "./ticket-model-arbiter.js";
 import type { DispatchTicketParams } from "./tools-router.js";
+import { TurnAbortedEntry } from "./turn-aborted.js";
+import { KuloUserEntry } from "./ui-cards.js";
+
+export const MAX_ORIGIN_TURN_INPUT_ENTRY_IDS = 64;
+
+export interface ModelOriginTurn {
+  conversationId: number;
+  inputEntryIds: readonly number[];
+}
+
+export type DispatchTicketInput = DispatchTicketParams & {
+  originTurn?: ModelOriginTurn;
+};
+
+export function hasModelDispatchOrigin(
+  params: Pick<DispatchTicketInput, "originToolTaskId" | "originTurn">,
+): boolean {
+  return params.originToolTaskId !== undefined || params.originTurn !== undefined;
+}
+
+export function isModelDispatch(
+  params: Pick<DispatchTicketInput, "parentTicketId" | "originToolTaskId" | "originTurn">,
+): boolean {
+  return !params.parentTicketId && hasModelDispatchOrigin(params);
+}
+
+export function isTrustedManualDispatch(
+  params: Pick<DispatchTicketInput, "originToolTaskId" | "originTurn">,
+): boolean {
+  return params.originToolTaskId === undefined && params.originTurn === undefined;
+}
+
+export function normalizeModelOriginTurn(
+  originTurn: ModelOriginTurn | undefined,
+  expectedConversationId?: number,
+  originToolTaskId?: number,
+): { conversationId: number; inputEntryIds: number[] } | undefined {
+  if (originTurn === undefined) return undefined;
+  if (originToolTaskId !== undefined) {
+    throw new ProjectError(400, "invalid_origin_turn", "不能同时指定工具任务来源与回合来源。");
+  }
+  if (!originTurn || typeof originTurn !== "object" || Array.isArray(originTurn)) {
+    throw new ProjectError(400, "invalid_origin_turn", "任务来源回合无效。");
+  }
+  const { conversationId, inputEntryIds } = originTurn;
+  if (typeof conversationId !== "number" || !Number.isSafeInteger(conversationId) || conversationId < 1) {
+    throw new ProjectError(400, "invalid_origin_turn", "任务来源会话无效。");
+  }
+  if (expectedConversationId !== undefined && expectedConversationId !== conversationId) {
+    throw new ProjectError(409, "origin_turn_conversation_mismatch", "任务来源回合与当前会话不一致。");
+  }
+  if (!Array.isArray(inputEntryIds) || inputEntryIds.length === 0 || inputEntryIds.length > MAX_ORIGIN_TURN_INPUT_ENTRY_IDS) {
+    throw new ProjectError(400, "invalid_origin_turn", "任务来源回合缺少有效输入消息记录。");
+  }
+  const unique = new Set<number>();
+  for (const id of inputEntryIds) {
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+      throw new ProjectError(400, "invalid_origin_turn", "任务来源回合包含无效消息编号。");
+    }
+    unique.add(id);
+  }
+  return {
+    conversationId,
+    inputEntryIds: [...unique].sort((a, b) => a - b),
+  };
+}
+
+export function selectOriginTurnControlInputs(entries: readonly EntryRecord[]): EntryRecord[] {
+  const sortedDesc = [...entries].sort((a, b) => Number(b.id) - Number(a.id));
+  const inputs: EntryRecord[] = [];
+  for (const entry of sortedDesc) {
+    if (inputs.length && (AssistantEntry.is(entry) || TurnAbortedEntry.is(entry))) break;
+    if (!isRecoveryInputBoundary(entry)) continue;
+    if (isInternalCoordinatorInputEntry(entry) || isLegacyInternalUserEntry(entry)) {
+      return inputs.length ? inputs : [entry];
+    }
+    inputs.push(entry);
+  }
+  return inputs;
+}
+
+export function collectPriorUserTurns(
+  entries: readonly EntryRecord[],
+  excludeIds: ReadonlySet<EntryRecord["id"]>,
+  limit = 12,
+): PriorUserDeviceTurn[] {
+  const turns: PriorUserDeviceTurn[] = [];
+  for (const entry of [...entries].reverse()) {
+    if (excludeIds.has(entry.id)) continue;
+    if (!KuloUserEntry.is(entry)) continue;
+    const routing = chatRoutingData(entry);
+    turns.push({
+      text: routing.text,
+      targetDeviceId: routing.targetDeviceId || undefined,
+      sourceDeviceId: routing.source?.deviceId,
+    });
+    if (turns.length >= limit) break;
+  }
+  return turns;
+}
 
 export type DurableTopicRecord = NonNullable<KuloDurableState["topics"]>[string];
 
@@ -97,7 +200,7 @@ export function findPendingMergeBlocker(
 export function checkDispatchAdmission(input: {
   state: Readonly<KuloDurableState> | undefined;
   paused: boolean;
-  params: Readonly<DispatchTicketParams>;
+  params: Readonly<DispatchTicketInput>;
   originConversationId: number;
   dispatchSource: DispatchSourceContext;
   activeRoles: Readonly<Record<string, RolePreset>>;
@@ -170,7 +273,7 @@ export interface DispatchDomainPlan {
 }
 
 export function resolveDispatchDomain(input: {
-  params: Readonly<DispatchTicketParams>;
+  params: Readonly<DispatchTicketInput>;
   sender: ReturnType<typeof chatRoutingData>;
   dispatchSource: DispatchSourceContext;
   recoveryTicket?: Readonly<TicketRecord>;
@@ -245,7 +348,7 @@ export interface DispatchAgentEnvPlan {
 }
 
 export function resolveDispatchAgentAndEnv(input: {
-  params: Readonly<DispatchTicketParams>;
+  params: Readonly<DispatchTicketInput>;
   domain: DispatchDomainPlan;
   project?: Readonly<ProjectRecord>;
   modelDispatch: boolean;
@@ -306,8 +409,9 @@ export function resolveDispatchAgentAndEnv(input: {
       throw new ProjectError(409, "agent_device_conflict", `该任务涉及发信设备「${sender.source?.name}」本地环境，不能改派到绑定其他设备的外部 Agent「${proposedRole.label}」。`);
     }
   }
+  const trustedManual = isTrustedManualDispatch(params);
   const routingEnv = boundEnv ?? (
-    params.originToolTaskId === undefined
+    trustedManual
       ? proposedEnv
       : namedAgent
         ? undefined
@@ -323,7 +427,7 @@ export function resolveDispatchAgentAndEnv(input: {
   const routing = resolveAgentDispatch({
     roles: selectionRoles, externalClients: activeExternalClients, language: activeLanguage, ...dispatchSource,
     requestedRole: params.role, taskKind: params.taskKind, workspaceMode: params.workspaceMode,
-    projectId: project?.id, envId: routingEnv, trustedManual: params.originToolTaskId === undefined,
+    projectId: project?.id, envId: routingEnv, trustedManual,
   });
   const roleId = routing.role;
   const rolePreset = resolveRoleOrDirectClient(roleId, activeRoles, activeExternalClients, activeLanguage);
@@ -407,7 +511,7 @@ export interface ResolvedDispatchWorkspace {
 }
 
 export function resolveDispatchWorkspaceAndModel(input: {
-  params: Readonly<DispatchTicketParams>;
+  params: Readonly<DispatchTicketInput>;
   domain: DispatchDomainPlan;
   plan: DispatchAgentEnvPlan;
   project?: Readonly<ProjectRecord>;

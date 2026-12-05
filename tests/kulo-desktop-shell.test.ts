@@ -141,10 +141,32 @@ describe("desktop menu shortcuts and window close lifecycle", () => {
     });
 
     const items = template.flatMap((section) => Array.isArray(section.submenu) ? section.submenu : []);
+    expect(items.some((item) => item.label === "显示 Kulo Dev")).toBe(true);
+    expect(items.some((item) => item.label === "显示 Kulo")).toBe(false);
+    expect(items.some((item) => item.role === "about" && item.label === "关于 Kulo Dev")).toBe(true);
+    expect(items.some((item) => item.role === "hide" && item.label === "隐藏 Kulo Dev")).toBe(true);
+    expect(items.some((item) => item.role === "quit" && item.label === "退出 Kulo Dev")).toBe(true);
     expect(items.some((item) => item.role === "close" && item.label === "关闭窗口")).toBe(true);
     expect(items.some((item) => item.role === "pasteAndMatchStyle" && item.label === "粘贴并匹配样式")).toBe(true);
     expect(items.some((item) => item.role === "zoomIn" && item.accelerator === "CmdOrCtrl+=")).toBe(true);
     expect(items.some((item) => item.role === "minimize" && item.label === "最小化")).toBe(true);
+
+    const releaseTemplate = createDesktopMenuTemplate({
+      appName: "Kulo",
+      platform: "darwin",
+      showUseInstalled: false,
+      onFocusWindow: vi.fn(),
+      onOpenDataDir: vi.fn(),
+      onOpenLog: vi.fn(),
+      onRestartServices: vi.fn(),
+      onUseInstalled: vi.fn(),
+      onCopyRepair: vi.fn(),
+      onReload: vi.fn(),
+      onCommand: vi.fn(),
+    });
+    const releaseItems = releaseTemplate.flatMap((section) => Array.isArray(section.submenu) ? section.submenu : []);
+    expect(releaseItems.some((item) => item.label === "显示 Kulo")).toBe(true);
+    expect(releaseItems.some((item) => item.role === "quit" && item.label === "退出 Kulo")).toBe(true);
 
     const byAccelerator = new Map(items.filter((item) => item.accelerator).map((item) => [item.accelerator!, item]));
     for (const [accelerator, expected] of [
@@ -308,5 +330,15 @@ describe("desktop menu shortcuts and window close lifecycle", () => {
     expect(onCopyLink).toHaveBeenCalledWith("https://example.com/docs");
 
     expect(createDesktopContextMenuTemplate({ isEditable: false, selectionText: "   " })).toEqual([]);
+  });
+
+  it("wires shell.ts theme background sync and boot-time intent flushing without focus-composer IPC", () => {
+    const shellSource = fs.readFileSync(path.resolve(import.meta.dirname, "../packages/desktop/src/shell.ts"), "utf8");
+    expect(shellSource).toContain("backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors)");
+    expect(shellSource).toMatch(/nativeTheme\.on\("updated",\s*\(\)\s*=>\s*\{[\s\S]*?trayController\.refreshTheme\(\);[\s\S]*?window\.setBackgroundColor\(resolveWindowBackgroundColor\(nativeTheme\.shouldUseDarkColors\)\);[\s\S]*?\}\);/);
+    expect((shellSource.match(/flushPendingBootIntent\(\);/g) ?? []).length).toBe(2);
+    expect(shellSource).toContain("bootIntentQueue.clear();");
+    expect(shellSource).not.toContain("focus-composer");
+    expect(isDesktopAppCommand("focus-composer")).toBe(false);
   });
 });

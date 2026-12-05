@@ -1,6 +1,6 @@
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { useState } from "react";
-import { Alert, Button, Chip, Disclosure } from "@heroui/react";
+import { Alert, Button, Chip, Disclosure, toast } from "@heroui/react";
 import type { FriendlyErrorDescriptor } from "@kulo/protocol";
 import { KuloIcon } from "../../kulo-icon";
 
@@ -24,9 +24,16 @@ export function KuloTurnErrorCard({
 
   const copyDetail = () => {
     if (!descriptor.rawDetail) return;
-    navigator.clipboard?.writeText(descriptor.rawDetail).then(() => {
+    const writeText = typeof navigator !== "undefined" ? navigator.clipboard?.writeText : undefined;
+    if (typeof writeText !== "function") {
+      toast.danger(tr("复制失败，请选择文字复制", "Copy failed. Select the text to copy it."));
+      return;
+    }
+    void navigator.clipboard.writeText(descriptor.rawDetail).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
+    }).catch(() => {
+      toast.danger(tr("复制失败，请选择文字复制", "Copy failed. Select the text to copy it."));
     });
   };
 

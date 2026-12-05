@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { createDecipheriv, createHash, createHmac, generateKeyPairSync, hkdfSync, randomUUID } from "node:crypto";
+import { createDecipheriv, createHash, createHmac, hkdfSync, randomUUID } from "node:crypto";
 import { Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,7 +10,6 @@ import {
   type MobilePushE2eeRegistration, type MobilePushRegisterRequest, type MobilePushRelayRegistration, type PushRelaySendRequest,
 } from "@kulo/protocol";
 import { createApnsRuntime, type PushAlertInput } from "../packages/hub/src/apns-runtime.js";
-import type { ApnsCredentials, ApnsSendRequest, ApnsSendResult } from "../packages/hub/src/apns-sender.js";
 import type { ApnsRelaySendInput, ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
 import { ApnsRelayStore, apnsDeviceVaultRef } from "../packages/hub/src/apns-relay-store.js";
 import { buildRelayOuterApnsPayload } from "../packages/hub/src/apns-e2ee.js";
@@ -58,11 +57,6 @@ function nativeRegistration(device: TestMobile, patch: Partial<MobilePushRegiste
 function relayRegistration(device: TestMobile, patch: Partial<MobilePushRegisterRequest> = {}): MobilePushRegisterRequest {
   return nativeRegistration(device, { pushRelay: testGrant(device), e2ee: testKey(device), ...patch });
 }
-function nativeCredentials() {
-  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  return { enabled: true, keyId: "A123456789", teamId: "T123456789", bundleId: "io.kulo.app",
-    privateKeyPem: privateKey.export({ format: "pem", type: "pkcs8" }).toString() };
-}
 
 // Reproduce what an independent mobile receiver knows, including the exact NUL-separated AAD.
 function openRelayPayload(request: PushRelaySendRequest, key: MobilePushE2eeRegistration) {
@@ -105,12 +99,10 @@ async function nativeHarness(options: { stateDir?: string; locked?: boolean } = 
     authenticateClient: (bearer: string | undefined) => mobileNames.find(id => bearer === id + "-test-client"),
     mobileIdentity, mobilePresence: presence, listMobileDeviceIds: () => mobileNames,
   };
-  const direct = { rotate: vi.fn(), close: vi.fn(),
-    send: vi.fn(async (_credentials: ApnsCredentials, _request: ApnsSendRequest): Promise<ApnsSendResult> => ({ ok: true, status: 200 })) };
   const relay = { rotate: vi.fn(), close: vi.fn(),
     send: vi.fn(async (_input: ApnsRelaySendInput): Promise<ApnsRelaySendResult> => ({ ok: true, status: 200 })) };
   const runtime = createApnsRuntime({ stateDir, hubId: nativeHubId, devices, connectionManager, relayStore, privacy,
-    sender: direct, relaySender: relay, now: () => clock.now,
+    relaySender: relay, now: () => clock.now,
     getCurrentTicketBoard: () => ({ tickets: [] }), listTopics: async () => [],
     getSettings: () => ({ blocks: { presentation: { value: { agentName: "Kulo" } } } }), isHandoverBarrierActive: () => false });
   nativeCleanups.push(() => runtime.close());
@@ -161,16 +153,17 @@ async function nativeHarness(options: { stateDir?: string; locked?: boolean } = 
     expect(input.relayOrigin).toBe(relayOrigin);
     return PushRelaySendRequestSchema.parse(input.request);
   });
-  return { runtime, stateDir, clock, keyStore, devices, connectionManager, vault, privacy, relayStore, presence, direct, relay,
+  return { runtime, stateDir, clock, keyStore, devices, connectionManager, vault, privacy, relayStore, presence, relay,
     request, success, register, config, dispatch, relayRequests };
 }
 
 describe("native push registration and policy", () => {
-  it("reports a ready developer route before the App has to contact the relay for its first registration", async () => {
+  it("reports relay policy and rejects legacy developer direct configuration fields", async () => {
     const f = await nativeHarness();
-    await f.config({ ...nativeCredentials(), pushRelayEnabled: true });
+    expect(await f.request("host", "config", "PUT", { enabled: true, keyId: "A123456789" })).toMatchObject({ status: 400, body: { code: "invalid_apns_request" } });
+    await f.config({ pushRelayEnabled: true });
     expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({
-      deviceRegistered: false, activeRoute: "none", directReady: true, apnsReady: true, relayPolicy: { enabled: true },
+      deviceRegistered: false, activeRoute: "none", directReady: false, apnsReady: false, relayPolicy: { enabled: true, origin: relayOrigin },
     });
     const legacy = await f.success("phone", "status");
     expect(legacy.apnsReady).toBe(false);
@@ -191,7 +184,7 @@ describe("native push registration and policy", () => {
     expect(JSON.parse(fs.readFileSync(file, "utf8")).version).toBe(1);
     expect((await f.request("phone", "register", "POST", { ...nativeRegistration("phone"), extraField: true })).status).toBe(400);
     expect(await f.config({ pushRelayEnabled: true, contentPreview: "full" })).toMatchObject({
-      pushRelayEnabled: true, configured: false, contentPreview: "full" });
+      pushRelayEnabled: true, contentPreview: "full", relayPolicy: { enabled: true, origin: relayOrigin } });
     expect(await f.success("phone", "register", "POST", nativeRegistration("phone"), true)).toMatchObject({
       activeRoute: "none", directReady: false, e2eeStatus: "missing", relayPolicy: { enabled: true, origin: relayOrigin } });
     const confirmed = await f.register("phone");
@@ -354,32 +347,21 @@ describe("native push registration and policy", () => {
   });
 });
 
-type NativeRoute = "direct" | "pushRelay";
 const badToken = { ok: false, status: 400, reason: "BadDeviceToken" };
 describe("per-device native push delivery", () => {
-  it.each<[NativeRoute, NativeRoute]>([
-    ["direct", "direct"], ["direct", "pushRelay"], ["pushRelay", "direct"], ["pushRelay", "pushRelay"],
-  ])("arbitrates S1–S4 with the phone on %s and the Watch on %s", async (phoneRoute, watchRoute) => {
+  it("arbitrates S1–S4 between iPhone and Apple Watch over official push relay", async () => {
     const f = await nativeHarness();
-    await f.config({ pushRelayEnabled: true, ...(phoneRoute === "direct" || watchRoute === "direct" ? { ...nativeCredentials(), keyScope: "sandbox" } : {}) });
-    for (const [id, route] of [["phone", phoneRoute], ["watch", watchRoute]] as const) {
-      expect(await f.register(id, relayRegistration(id, { environment: route === "direct" ? "sandbox" : "production" })))
-        .toMatchObject({ activeRoute: route });
+    await f.config({ pushRelayEnabled: true });
+    for (const id of ["phone", "watch"] as const) {
+      expect(await f.register(id, relayRegistration(id))).toMatchObject({ activeRoute: "pushRelay" });
     }
     function recipients() {
-      const deliveries = [
-        ...f.direct.send.mock.calls.map(([, input]) => ["direct", input.token]),
-        ...f.relayRequests().map(input => [input.pushType, input.relayToken]),
-      ];
-      f.direct.send.mockClear();
+      const deliveries = f.relayRequests().map(input => [input.pushType, input.relayToken]);
       f.relay.send.mockClear();
       return deliveries.sort();
     }
-    function recipient(id: TestMobile, route: NativeRoute) {
-      return route === "direct" ? ["direct", apnsToken(mobileNumber(id))] : ["e2ee_alert", testGrant(id).relayToken];
-    }
-    const phone = recipient("phone", phoneRoute);
-    const watch = recipient("watch", watchRoute);
+    const phone = ["e2ee_alert", testGrant("phone").relayToken];
+    const watch = ["e2ee_alert", testGrant("watch").relayToken];
     f.presence.report("phone", { presence: "foreground" });
     expect(await f.dispatch()).toMatchObject({ status: "suppressed", reason: "foreground", attemptedCount: 0 });
     expect(recipients()).toEqual([]);
@@ -412,19 +394,13 @@ describe("per-device native push delivery", () => {
     const reply = await notification("reply.1", "reply_completed"), attention = await notification("review.1", "attention_required");
     expect([reply, attention]).toEqual([expectedBlindId("hub", "reply.1", key), expectedBlindId("hub", "review.1", key)]);
     expect(attention).not.toBe(reply);
-    const dedupeKey = "release." + "同一事件".repeat(16); // The direct APNs header hashes this long key.
+    const dedupeKey = "release." + "同一事件".repeat(16);
     const first = await notification("review.2", "attention_required", dedupeKey);
     f.clock.now += 300_001;
     expect(await notification("review.3", "attention_required", dedupeKey)).toBe(first);
     expect(first).toBe(expectedBlindId("hub", dedupeKey, key));
     await f.dispatch({ eventId: "legacy-notice", collapseId: "blocked.other-kind" });
     expect(f.relayRequests().at(-1)!.collapseIdHash).toBe(expectedBlindId("hub", "legacy-notice", key));
-    await f.config({ ...nativeCredentials(), keyScope: "production" });
-    await f.register("tablet", nativeRegistration("tablet", { environment: "production" }));
-    await f.runtime.sendTestPush({});
-    const payload = f.direct.send.mock.calls[0]![1].payload;
-    if (!("kulo" in payload) || payload.kulo.kind === "sync_hint") throw new Error("Expected a direct test alert");
-    expect(f.relayRequests().at(-1)!.collapseIdHash).toBe(expectedBlindId("hub", payload.kulo.notificationId, key));
   });
 
   it("authenticates a detached Watch alert with its own key and per-device blinded ticket ID", async () => {
@@ -467,7 +443,6 @@ describe("per-device native push delivery", () => {
       }
     }
     expect(outerIds.size).toBe(4);
-    expect(f.direct.send).not.toHaveBeenCalled();
   });
 
   it("uses the Watch when the companion has no route and keeps persisted health provenance out of the decrypted text", async () => {
@@ -488,21 +463,20 @@ describe("per-device native push delivery", () => {
 
   it("continues encrypted-push policy and global preview edits while the credential vault is locked, using only generic alerts", async () => {
     const before = await nativeHarness();
-    await before.config({ ...nativeCredentials(), pushRelayEnabled: true, contentPreview: "full" });
+    await before.config({ pushRelayEnabled: true, contentPreview: "full" });
     await before.register("phone");
     before.runtime.close();
     const f = await nativeHarness({ stateDir: before.stateDir, locked: true });
     expect(await f.config({ pushRelayEnabled: false })).toMatchObject({ pushRelayEnabled: false, vaultAvailable: false });
     expect(await f.config({ contentPreview: "none" })).toMatchObject({ contentPreview: "none", pushRelayEnabled: false });
     expect(await f.config({ pushRelayEnabled: true, contentPreview: "full" })).toMatchObject({
-      pushRelayEnabled: true, contentPreview: "full", ready: false, hasPrivateKey: true, vaultAvailable: false });
+      pushRelayEnabled: true, contentPreview: "full", vaultAvailable: false });
     expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "pushRelay", directReady: false, e2eeStatus: "locked" });
     for (let index = 0; index < 2; index++) {
       expect(await f.dispatch({ title: "Hidden lock title", summary: "Hidden lock body" })).toMatchObject({ status: "delivered" });
     }
     const locked = f.relayRequests();
     expect(locked).toHaveLength(2);
-    expect(f.direct.send).not.toHaveBeenCalled();
     for (const wire of locked) {
       expect(wire).toMatchObject({ pushType: "e2ee_alert", collapseIdHash: expect.stringMatching(/^hub\.h\.[a-f0-9]{48}$/) });
       expect(wire).not.toHaveProperty("enc");
@@ -520,89 +494,12 @@ describe("per-device native push delivery", () => {
     expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ deviceRegistered: true, activeRoute: "pushRelay" });
     f.keyStore.locked = false;
     await f.runtime.reloadFromDisk();
-    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "direct", directReady: true, e2eeStatus: "ready",
+    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "pushRelay", directReady: false, e2eeStatus: "ready",
       e2ee: { kid: testKey("phone").kid } });
-    await f.config({ enabled: false });
     await f.dispatch();
     const recovered = f.relayRequests().at(-1)!;
     expect(recovered.relayToken === testGrant("phone").relayToken).toBe(true);
     expect(openRelayPayload(recovered, testKey("phone"))).toMatchObject({ kind: "reply_completed" });
-  });
-
-  it.each(["TopicDisallowed", "DeviceTokenNotForTopic"])("downgrades a %s once per direct binding until its token or credentials change", async reason => {
-    const f = await nativeHarness();
-    await f.config({ ...nativeCredentials(), pushRelayEnabled: true });
-    await f.register("phone");
-    const reject = () => f.direct.send.mockResolvedValueOnce({ ok: false, status: 400, reason });
-    reject();
-    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
-    expect(f.direct.send).toHaveBeenCalledTimes(1);
-    expect(f.relay.send).toHaveBeenCalledTimes(1);
-    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "pushRelay", directReady: false });
-    expect((await f.config()).registeredDevices[0]?.route).toBe("pushRelay");
-    await f.config({ contentPreview: "none" });
-    expect(await f.dispatch()).toMatchObject({ status: "delivered" });
-    expect(f.direct.send).toHaveBeenCalledTimes(1);
-    expect(f.relay.send).toHaveBeenCalledTimes(2);
-    await f.register("phone", relayRegistration("phone", { apnsToken: apnsToken(190), pushRelay: testGrant("phone", 2) }));
-    expect(await f.dispatch()).toMatchObject({ status: "delivered" });
-    expect(f.direct.send).toHaveBeenCalledTimes(2);
-    expect(f.relay.send).toHaveBeenCalledTimes(2);
-    reject();
-    await f.dispatch();
-    await f.dispatch();
-    expect(f.direct.send).toHaveBeenCalledTimes(3);
-    expect(f.relay.send).toHaveBeenCalledTimes(4);
-    await f.config(nativeCredentials());
-    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "direct", directReady: true });
-    await f.dispatch();
-    expect(f.direct.send).toHaveBeenCalledTimes(4);
-    expect(f.relay.send).toHaveBeenCalledTimes(4);
-  });
-
-  it.each([
-    { status: 403, reason: "InvalidProviderToken", configError: "InvalidProviderToken" },
-    { status: 403, reason: "ExpiredProviderToken", configError: "ExpiredProviderToken" },
-    { status: 403, reason: "MissingProviderToken", configError: "MissingProviderToken" },
-    { status: undefined, reason: "ProviderCircuitOpen", configError: undefined },
-  ])("falls back from direct to ready pushRelay on $reason and restores direct after credentials update or cooldown", async ({ status, reason, configError }) => {
-    const f = await nativeHarness();
-    await f.config({ ...nativeCredentials(), pushRelayEnabled: true });
-    await f.register("phone");
-    f.direct.send.mockResolvedValueOnce({ ok: false, ...(status !== undefined ? { status } : {}), reason });
-    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
-    expect(f.direct.send).toHaveBeenCalledTimes(1);
-    expect(f.relay.send).toHaveBeenCalledTimes(1);
-    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "pushRelay", directReady: false });
-    expect((await f.config()).registeredDevices[0]?.route).toBe("pushRelay");
-    expect((await f.config()).lastConfigError).toBe(configError);
-    await f.config({ contentPreview: "none" });
-    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
-    expect(f.direct.send).toHaveBeenCalledTimes(1);
-    expect(f.relay.send).toHaveBeenCalledTimes(2);
-    f.clock.now += 60_001;
-    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
-    expect(f.direct.send).toHaveBeenCalledTimes(2);
-    expect(f.relay.send).toHaveBeenCalledTimes(2);
-    expect((await f.config()).lastConfigError).toBeUndefined();
-    f.direct.send.mockResolvedValueOnce({ ok: false, ...(status !== undefined ? { status } : {}), reason });
-    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
-    expect(f.relay.send).toHaveBeenCalledTimes(3);
-    await f.config(nativeCredentials());
-    expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "direct", directReady: true });
-    expect(await f.dispatch()).toMatchObject({ status: "delivered", deliveredCount: 1 });
-    expect(f.direct.send).toHaveBeenCalledTimes(4);
-    expect(f.relay.send).toHaveBeenCalledTimes(3);
-  });
-
-  it("does not fall back on direct InvalidProviderToken when pushRelay is disabled or ungranted", async () => {
-    const f = await nativeHarness();
-    await f.config(nativeCredentials());
-    await f.register("phone", nativeRegistration("phone"));
-    f.direct.send.mockResolvedValueOnce({ ok: false, status: 403, reason: "InvalidProviderToken" });
-    expect(await f.dispatch()).toMatchObject({ status: "all_failed", failedCount: 1 });
-    expect(f.relay.send).not.toHaveBeenCalled();
-    expect((await f.config()).lastConfigError).toBe("InvalidProviderToken");
   });
 
   it.each([
@@ -634,20 +531,6 @@ describe("per-device native push delivery", () => {
       expect(f.relayRequests()[1]!.relayToken === testGrant("watch").relayToken).toBe(true);
     });
 
-  it("keeps the direct route and its delivery diagnostics when a previous relay request returns 401", async () => {
-    const f = await nativeHarness();
-    await f.config({ pushRelayEnabled: true });
-    await f.register("phone");
-    f.relay.send.mockImplementationOnce(async () => {
-      await f.config(nativeCredentials());
-      expect(await f.dispatch()).toMatchObject({ deliveredCount: 1 });
-      return { ok: false, status: 401, reason: "invalid_relay_token" };
-    });
-    expect(await f.dispatch()).toMatchObject({ failedCount: 1 });
-    expect(f.runtime.getDeviceRouteLabel("phone")).toBe("direct");
-    expect(f.runtime.store.getDeviceState("phone")).toMatchObject({ lastSuccessAt: f.clock.now, lastErrorCode: undefined });
-  });
-
   it("counts consecutive definitive relay bad-token replies and clears only the grant after two concurrent failures", async () => {
     const f = await nativeHarness();
     await f.config({ pushRelayEnabled: true });
@@ -673,21 +556,6 @@ describe("per-device native push delivery", () => {
     expect((await sending).map(summary => summary.status)).toEqual(["all_failed", "all_failed"]);
     expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({
       activeRoute: "none", deviceRegistered: true, e2eeStatus: "ready", lastErrorCode: "BadDeviceToken" });
-  });
-
-  it.each(["direct", "pushRelay"] as const)("starts the bad-token streak over when switching away from %s", async first => {
-    const f = await nativeHarness();
-    await f.config({ ...nativeCredentials(), keyScope: "sandbox", pushRelayEnabled: true, enabled: first === "direct" });
-    await f.register("phone");
-    f.direct.send.mockResolvedValue(badToken);
-    f.relay.send.mockResolvedValue(badToken);
-    await f.dispatch();
-    await f.config({ enabled: first !== "direct" });
-    await f.dispatch();
-    expect(f.direct.send).toHaveBeenCalledOnce();
-    expect(f.relay.send).toHaveBeenCalledOnce();
-    expect(f.runtime.store.getDeviceState("phone").consecutiveBadTokenErrors).toBe(1);
-    expect(f.runtime.store.getDevice("phone")?.pushRelay).toBeDefined();
   });
 
   it.each([badToken, { ok: true, status: 200 }, { ok: false, status: 401, reason: "relay_token_revoked" },
@@ -799,10 +667,6 @@ describe("per-device native push delivery", () => {
     expect(await f.success("phone", "status", "GET", {}, true)).toMatchObject({ activeRoute: "none", deviceRegistered: true, e2eeStatus: "ready" });
     expect(await f.dispatch()).toMatchObject({ status: "no_ready_device", attemptedCount: 0 });
     expect(f.relay.send).toHaveBeenCalledTimes(1);
-    await f.config(nativeCredentials());
-    await f.dispatch();
-    expect(f.direct.send.mock.calls[0]?.[1].token === nativeRegistration("phone").apnsToken).toBe(true);
-    await f.config({ enabled: false });
     expect(await f.register("phone", relayRegistration("phone", { pushRelay: testGrant("phone", 2) }))).toMatchObject({ activeRoute: "pushRelay" });
     await f.dispatch();
     expect(f.relayRequests().at(-1)!.relayToken === testGrant("phone", 2).relayToken).toBe(true);
@@ -917,16 +781,16 @@ describe("Hub alert arbitration", () => {
 
   it.each(["no registration", "no route", "interconnection disabled"])("sends both external modes immediately with %s", async scenario => {
     const h = await arbitrationHarness();
-    if (scenario !== "no registration") await h.register("phone", nativeRegistration("phone"));
+    if (scenario !== "no registration") await h.register("phone", scenario === "interconnection disabled" ? relayRegistration("phone") : nativeRegistration("phone"));
     if (scenario === "interconnection disabled") {
-      await h.config(nativeCredentials());
+      await h.config({ pushRelayEnabled: true });
       h.devices.enabled = false;
     }
     vi.useFakeTimers();
     try {
       expect(await h.fire("no-ready")).toMatchObject({ status: "no_ready_device", attemptedCount: 0 });
       expect(h.modes().sort()).toEqual([parallel, fallback].sort());
-      expect(h.direct.send).not.toHaveBeenCalled();
+      expect(h.relay.send).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
   });
 
@@ -950,15 +814,15 @@ describe("Hub alert arbitration", () => {
 
   it("also suppresses parallel channels for an active mobile without a push registration", async () => {
     const h = await arbitrationHarness();
-    await h.config(nativeCredentials());
-    await h.register("phone", nativeRegistration("phone"));
+    await h.config({ pushRelayEnabled: true });
+    await h.register("phone");
     h.presence.report("tablet", { presence: "foreground" });
     expect(await h.fire("foreground")).toMatchObject({ reason: "foreground" });
     expect(h.modes()).toEqual([]);
-    expect(h.direct.send).not.toHaveBeenCalled();
+    expect(h.relay.send).not.toHaveBeenCalled();
     expect(await h.fire("urgent", { breakthrough: true })).toMatchObject({ status: "delivered" });
     expect(h.modes()).toEqual([]);
-    expect(h.direct.send).toHaveBeenCalledTimes(1);
+    expect(h.relay.send).toHaveBeenCalledTimes(1);
   });
 
   it.each(["offline", "foreground", "read", "handover", "expired"] as const)(
@@ -988,25 +852,25 @@ describe("Hub alert arbitration", () => {
     expect(h.modes()).toEqual([parallel]);
   });
 
-  it("rechecks the actual recipient's read cursor even after a 410 removed its registration", async () => {
+  it("rechecks the actual recipient's read cursor even after a 410 cleared its relay grant", async () => {
     const h = await arbitrationHarness();
-    await h.config(nativeCredentials());
-    await h.register("phone", nativeRegistration("phone"));
-    const started = Promise.withResolvers<void>(), receipt = Promise.withResolvers<ApnsSendResult>();
-    h.direct.send.mockImplementationOnce(() => { started.resolve(); return receipt.promise; });
+    await h.config({ pushRelayEnabled: true });
+    await h.register("phone");
+    const started = Promise.withResolvers<void>(), receipt = Promise.withResolvers<ApnsRelaySendResult>();
+    h.relay.send.mockImplementationOnce(() => { started.resolve(); return receipt.promise; });
     const sending = h.fire("removed-while-reading");
     await started.promise;
     h.presence.report("phone", { topicReadAt: { build: h.clock.now } });
     receipt.resolve({ ok: false, status: 410, reason: "Unregistered", timestamp: h.clock.now });
     expect(await sending).toMatchObject({ status: "all_failed", failedCount: 1 });
-    expect(h.runtime.store.getDevice("phone")).toBeUndefined();
+    expect(h.runtime.store.getDevice("phone")?.pushRelay).toBeUndefined();
     expect(h.modes()).toEqual([parallel]);
   });
 
-  it.each(["direct", "pushRelay"] as const)("preserves the %s delivery receipt when diagnostics cannot be written", async route => {
+  it("preserves the pushRelay delivery receipt when diagnostics cannot be written", async () => {
     const h = await arbitrationHarness();
-    await h.config(route === "direct" ? nativeCredentials() : { pushRelayEnabled: true });
-    await h.register("phone", route === "direct" ? nativeRegistration("phone") : relayRegistration("phone"));
+    await h.config({ pushRelayEnabled: true });
+    await h.register("phone");
     const write = h.runtime.store.updateDeviceState.bind(h.runtime.store);
     vi.spyOn(h.runtime.store, "updateDeviceState").mockImplementation((id, state) => {
       if (state.lastSuccessAt !== undefined || state.lastErrorAt !== undefined) throw new Error("diagnostic storage unavailable");
@@ -1015,7 +879,6 @@ describe("Hub alert arbitration", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       expect(await h.fire("received")).toMatchObject({ status: "delivered", deliveredCount: 1 });
-      h.direct.send.mockResolvedValue({ ok: false, reason: "ApnsRequestTimeout" });
       h.relay.send.mockResolvedValue({ ok: false, reason: "RelayRequestTimeout", uncertain: true });
       expect(await h.fire("unconfirmed")).toMatchObject({ status: "unknown", unknownCount: 1 });
       expect(h.modes()).toEqual([parallel, parallel]);
@@ -1054,11 +917,11 @@ describe("Hub alert arbitration", () => {
       } finally { vi.useRealTimers(); }
     });
 
-  it("publishes task transitions and proactive topics once and keeps activity updates and read hints native", async () => {
+  it("publishes task transitions and proactive topics once and keeps read hints native", async () => {
     const h = await arbitrationHarness();
-    await h.config({ ...nativeCredentials(), keyScope: "sandbox", pushRelayEnabled: true });
-    await h.register("phone", nativeRegistration("phone", { supportsLiveActivities: true, pushToStartToken: apnsToken(17) }));
-    await h.register("watch", nativeRegistration("watch"));
+    await h.config({ pushRelayEnabled: true });
+    await h.register("phone");
+    await h.register("watch");
     await h.register("tablet", relayRegistration("tablet", { environment: "production" }));
     const dispatch = vi.spyOn(h.coordinator, "dispatchAlert");
     const topic = { id: "initiative", origin: "proactive" as const, title: "Check in", conversationId: 9,
@@ -1069,7 +932,6 @@ describe("Hub alert arbitration", () => {
       envId: "local", workspaceDir: "/work", createdAt: h.clock.now, updatedAt: h.clock.now };
     h.events.onTicketDelta({ upsert: [ticket], removed: [] });
     await Promise.all(dispatch.mock.results.map(result => result.value));
-    expect(h.direct.send.mock.calls.some(([, req]) => "event" in req.payload.aps && req.payload.aps.event === "start")).toBe(true);
     await h.success("phone", "live-activity", "POST", { ticketId: ticket.id, activityId: "indicator",
       pushToken: apnsToken(18), environment: "sandbox" });
     h.events.onTicketDelta({ upsert: [{ ...ticket, status: "running", updatedAt: ++h.clock.now }], removed: [] });
@@ -1083,10 +945,10 @@ describe("Hub alert arbitration", () => {
     expect(dispatch.mock.calls.map(([input]) => input.category)).toEqual(categories);
     expect(h.request.mock.calls.map(([req]) => JSON.parse(req.body).event)).toEqual(categories);
     const key = testKey("tablet"), blocked = expectedBlindId("blocked", ticket.id, key);
-    expect(h.relayRequests().filter(wire => wire.pushType === "e2ee_alert").map(wire => wire.collapseIdHash).sort())
+    expect(h.relayRequests().filter(wire => wire.pushType === "e2ee_alert" && wire.relayToken === testGrant("tablet").relayToken).map(wire => wire.collapseIdHash).sort())
       .toEqual([expectedBlindId("hub", "proactive." + topic.id, key), blocked, blocked,
         expectedBlindId("hub", "failed." + ticket.id + "." + h.clock.now, key)].sort());
-    expect(h.direct.send.mock.calls.some(([, req]) => "kulo" in req.payload && req.payload.kulo.kind === "sync_hint")).toBe(true);
+    expect(h.relayRequests().some(wire => wire.pushType === "e2ee_background" && wire.relayToken === testGrant("watch").relayToken)).toBe(true);
   });
 
   it("captures private root publications before asynchronous fallback and restores full previews on the next turn", async () => {

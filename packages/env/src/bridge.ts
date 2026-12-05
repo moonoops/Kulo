@@ -4,7 +4,8 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { canonicalExecutionPath, workerIsolationCapabilities, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
-import { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse, type ExternalAgentToolHandler } from "./external-agents.js";
+import { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
+import { isValidExternalToolRequestMessage } from "./external-agent-validation.js";
 import { ProjectDirectoryRegistry, type AuthorizeDirectoryInput } from "./project-directories.js";
 import { StagedWorkspaceService } from "./staged-workspace-service.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
@@ -123,7 +124,6 @@ import {
 
 const STDIO_RELAY_PATH = fileURLToPath(new URL("../bin/stdio-relay.mjs", import.meta.url));
 export const BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST: readonly ExternalAgentMcpToolName[] = EXTERNAL_AGENT_MCP_TOOL_NAMES;
-const BRIDGE_EXTERNAL_AGENT_TOOL_SET = new Set<string>(BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST);
 
 function checkedBrowserResult(raw: unknown, profileRef: string, jobId?: string): BrowserResult {
   if (!raw || typeof raw !== "object") throw new Error("Invalid Flow browser response");
@@ -310,7 +310,7 @@ export class EnvManager {
   #localProjects: ProjectDirectoryRegistry | null = null;
   #localStagedWorkspaces: StagedWorkspaceService | null = null;
   #localExternalAgents: ExternalAgentService | null = null;
-  #externalAgentToolHandler?: ExternalAgentToolHandler;
+  #externalAgentToolHandler?: ExternalAgentToolHandler; #mainBrainToolHandler?: MainBrainToolHandler;
   readonly #externalAgentRequests = new Map<string, { envId: string; ws: WebSocket; request: ExternalAgentRequest; resolve: (result: ExternalAgentResponse) => void; reject: (error: Error) => void; finish: () => void }>();
   readonly #externalToolRequests = new Map<WebSocket, Set<string>>();
   #localBrowser: FlowBrowserService | null = null;
@@ -690,7 +690,7 @@ export class EnvManager {
         getExecutionTrustMode: () => this.#executionTrustMode,
         getBlockedEnvNames: () => this.#options.getBlockedEnvNames?.() ?? [],
       });
-      this.#localExternalAgents = new ExternalAgentService({ envId: localId, rootDir, projectRegistry: this.#localProjects, getExecutionTrustMode: () => this.#executionTrustMode, getBlockedEnvNames: () => this.#options.getBlockedEnvNames?.() ?? [], toolHandler: this.#externalAgentToolHandler });
+      this.#localExternalAgents = new ExternalAgentService({ envId: localId, rootDir, projectRegistry: this.#localProjects, getExecutionTrustMode: () => this.#executionTrustMode, getBlockedEnvNames: () => this.#options.getBlockedEnvNames?.() ?? [], toolHandler: this.#externalAgentToolHandler, mainBrainToolHandler: this.#mainBrainToolHandler });
       await this.#localExternalAgents.recover();
       await cleanupRecordedExecutions(path.join(this.#localProjects.privateDirectory, "executions"));
       this.#localConnection = new Connection({
@@ -1246,18 +1246,17 @@ export class EnvManager {
           if (valid) pending.resolve(result); else pending.reject(new Error("Invalid external agent response"));
         }
       } else if (msg.type === "env.external_agent_tool_request") {
-        if (!boundEnvId || !this.#externalAgentToolHandler || !/^[a-f0-9]{32}$/.test(msg.requestId) || typeof msg.runId !== "string" || typeof msg.taskId !== "string" || !Number.isSafeInteger(msg.runEpoch)
-          || typeof msg.cwd !== "string" || typeof msg.allowSubagents !== "boolean"
-          || !BRIDGE_EXTERNAL_AGENT_TOOL_SET.has(msg.name)
-          || !msg.args || typeof msg.args !== "object" || Array.isArray(msg.args) || data.toString("utf8").length > 130_000) return;
+        const handler = msg.scopeKind === "main" ? (this.#mainBrainToolHandler ?? this.#externalAgentToolHandler) : this.#externalAgentToolHandler;
+        if (!boundEnvId || !handler || !isValidExternalToolRequestMessage(msg, data.toString("utf8").length)) return;
         let pending = this.#externalToolRequests.get(ws); if (!pending) this.#externalToolRequests.set(ws, pending = new Set());
         if (pending.has(msg.requestId) || pending.size >= 32) return; pending.add(msg.requestId);
         const envId = boundEnvId;
-        const invocation = { runId: msg.runId, taskId: msg.taskId, runEpoch: msg.runEpoch, cwd: msg.cwd, allowSubagents: msg.allowSubagents, name: msg.name, args: msg.args, envId };
-        void this.#externalAgentToolHandler(invocation).then(result => {
-          if (this.#wsPeers.get(envId)?.ws === ws && !this.#closed) this.#sendControl(ws, { type: "hub.external_agent_tool_result", requestId: msg.requestId, runId: msg.runId, taskId: msg.taskId, runEpoch: msg.runEpoch, result });
+        const meta = msg.scopeKind === "main" ? { scopeKind: "main" as const, conversationId: msg.conversationId!, turnToken: msg.turnToken! } : {};
+        const invocation = { ...meta, runId: msg.runId, taskId: msg.taskId, runEpoch: msg.runEpoch, cwd: msg.cwd, allowSubagents: msg.allowSubagents, name: msg.name, args: msg.args, envId };
+        void handler(invocation as never).then(result => {
+          if (this.#wsPeers.get(envId)?.ws === ws && !this.#closed) this.#sendControl(ws, { type: "hub.external_agent_tool_result", ...meta, requestId: msg.requestId, runId: msg.runId, taskId: msg.taskId, runEpoch: msg.runEpoch, result });
         }, (error: unknown) => {
-          if (this.#wsPeers.get(envId)?.ws === ws && !this.#closed) this.#sendControl(ws, { type: "hub.external_agent_tool_result", requestId: msg.requestId, runId: msg.runId, taskId: msg.taskId, runEpoch: msg.runEpoch, error: redactSensitiveText(error instanceof Error ? error.message : "Kulo task tool failed").slice(0, 2000) });
+          if (this.#wsPeers.get(envId)?.ws === ws && !this.#closed) this.#sendControl(ws, { type: "hub.external_agent_tool_result", ...meta, requestId: msg.requestId, runId: msg.runId, taskId: msg.taskId, runEpoch: msg.runEpoch, error: redactSensitiveText(error instanceof Error ? error.message : "Kulo task tool failed").slice(0, 2000) });
         }).finally(() => pending!.delete(msg.requestId));
       } else if (msg.type === "env.connector_status") {
         if (peer.descriptor.executionKind !== "pi-env" || !isConnectorSourceStatus(msg.status)) return;
@@ -1637,10 +1636,8 @@ export class EnvManager {
     }
   }
 
-  setExternalAgentToolHandler(handler: ExternalAgentToolHandler | undefined): void {
-    this.#externalAgentToolHandler = handler;
-    this.#localExternalAgents?.setToolHandler(handler);
-  }
+  setExternalAgentToolHandler(handler: ExternalAgentToolHandler | undefined): void { this.#externalAgentToolHandler = handler; this.#localExternalAgents?.setToolHandler(handler); }
+  setMainBrainToolHandler(handler: MainBrainToolHandler | undefined): void { this.#mainBrainToolHandler = handler; this.#localExternalAgents?.setMainBrainToolHandler(handler); }
 
   async requestExternalAgent(envId: string, request: ExternalAgentRequest, signal?: AbortSignal): Promise<ExternalAgentResponse> {
     if (this.#closed) throw new Error("Env manager is closed");

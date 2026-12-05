@@ -65,11 +65,24 @@ const HOME_ASSISTANT_CONFIRM_ACTIONS = new Set([
 const PRIVATE_RESULT_TOOLS = new Set([
   "kulo_apple_health",
   "kulo_health_write",
+  "kulo_memory",
   "kulo_memory_recall",
   "kulo_memory_retain",
   "hindsight_recall",
   "hindsight_retain",
 ]);
+
+const MAIN_BRAIN_MCP_PREFIX_RE = /^(?:run\s+)?mcp_kulo-brain_(kulo_memory|kulo_dispatch|kulo_tasks)\b/i;
+const SEARCH_WEB_RE = /^search_web\b/i;
+
+/** Normalize ACP main-brain prefixed/aliased tool titles to canonical Kulo tool identifiers. */
+export function normalizeToolActionName(raw: string): string {
+  const trimmed = raw.trim();
+  const mcpMatch = MAIN_BRAIN_MCP_PREFIX_RE.exec(trimmed);
+  if (mcpMatch) return mcpMatch[1]!.toLowerCase();
+  if (SEARCH_WEB_RE.test(trimmed)) return "web_search";
+  return trimmed;
+}
 
 const MEMORY_READ_TOOLS = new Set([
   "kulo_memory_recall",
@@ -224,11 +237,12 @@ interface ClassificationCore {
 }
 
 function classifyCore(
-  name: string,
+  rawName: string,
   args: Record<string, unknown> | undefined,
   redactText: (text: string) => string,
   resolveConnectionLabel?: (connectionId: string) => string | undefined,
 ): ClassificationCore {
+  const name = normalizeToolActionName(rawName);
   const safeTarget = (value: unknown) => redactAndTruncate(asNonEmptyString(value), redactText, MAX_TARGET_LABEL_CHARS);
   const hasArgs = Boolean(args);
   const action = hasArgs ? asNonEmptyString(args?.action) : undefined;
@@ -419,6 +433,18 @@ function classifyCore(
   if (name === "kulo_health_write") return { category: "write", labelKey: "kulo_health_write" };
   if (PROJECT_READ_TOOLS.has(name)) return { category: "read", labelKey: "kulo_projects_read" };
   if (SETTINGS_READ_TOOLS.has(name)) return { category: "read", labelKey: "kulo_settings_read" };
+  if (name === "kulo_memory") {
+    if (action === "recall") return { category: "read", labelKey: "memory_recall" };
+    if (action === "history_search") return { category: "read", labelKey: "kulo_history_search" };
+    if (action === "retain") return { category: "write", labelKey: "memory_retain" };
+    if (action === "forget") return { category: "write", labelKey: "memory_forget" };
+    return { category: "other", labelKey: "memory_access" };
+  }
+  if (name === "kulo_tasks") {
+    if (action === "stop") return { category: "write", labelKey: "kulo_stop" };
+    if (action === "status") return { category: "read", labelKey: "kulo_status" };
+    return { category: "other", labelKey: "kulo_status" };
+  }
   if (name === "kulo_status" || name === "kulo_inspect" || name === "kulo_task_board") {
     return { category: "read", labelKey: name };
   }
@@ -518,7 +544,7 @@ function extractSanitizedErrorBrief(
   content: ReadonlyArray<{ type?: string; text?: string }> | undefined,
   redactText: (text: string) => string,
 ): string | undefined {
-  if (PRIVATE_RESULT_TOOLS.has(name) || !Array.isArray(content)) return undefined;
+  if (PRIVATE_RESULT_TOOLS.has(normalizeToolActionName(name)) || !Array.isArray(content)) return undefined;
   const rawJoined = content
     .filter((part) => part?.type === "text" && typeof part.text === "string")
     .map((part) => part.text!)

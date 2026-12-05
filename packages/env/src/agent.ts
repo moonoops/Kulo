@@ -17,8 +17,7 @@ import {
   type AgentStreamScope,
 } from "./agent-stream-spawn.js";
 import { primeLoginShellPath } from "./trusted-execution.js";
-import { ExternalAgentService, isExternalAgentRequest } from "./external-agents.js";
-import type { ExternalAgentMcpInvocation } from "./external-agent-mcp.js";
+import { ExternalAgentService, isExternalAgentRequest, type ExternalAgentToolPayload } from "./external-agents.js";
 import { randomBytes } from "node:crypto";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
 import { StagedWorkspaceService } from "./staged-workspace-service.js";
@@ -134,7 +133,7 @@ export class KuloEnvAgent {
   readonly #computer: ComputerUseService;
   readonly #hostActions: HostActionService;
   readonly #externalAgents: ExternalAgentService;
-  readonly #externalTools = new Map<string, { ws: WebSocket; scope: ExternalAgentMcpInvocation; resolve: (result: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  readonly #externalTools = new Map<string, { ws: WebSocket; scope: ExternalAgentToolPayload; resolve: (result: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   readonly #computerRequests = new Map<string, { ws: WebSocket; controller: AbortController }>();
   readonly #hostActionRequests = new Map<string, { ws: WebSocket; controller: AbortController }>();
   readonly #externalQuotaRequests = new Map<string, { ws: WebSocket; controller: AbortController }>();
@@ -589,7 +588,7 @@ export class KuloEnvAgent {
         void this.#handleExternalAgentRequest(ws, msg);
       } else if (msg.type === "hub.external_agent_tool_result") {
         const pending = this.#externalTools.get(msg.requestId);
-        if (!pending || pending.ws !== ws || ws !== this.#ws || pending.scope.runId !== msg.runId || pending.scope.taskId !== msg.taskId || pending.scope.runEpoch !== msg.runEpoch) return;
+        if (!pending || pending.ws !== ws || ws !== this.#ws || pending.scope.runId !== msg.runId || pending.scope.taskId !== msg.taskId || pending.scope.runEpoch !== msg.runEpoch || ("scopeKind" in pending.scope && pending.scope.scopeKind === "main" && (msg.scopeKind !== "main" || msg.conversationId !== pending.scope.conversationId || msg.turnToken !== pending.scope.turnToken))) return;
         clearTimeout(pending.timer); this.#externalTools.delete(msg.requestId);
         if (msg.error) pending.reject(new Error(msg.error.slice(0, 2000))); else pending.resolve(msg.result);
       } else if (msg.type === "hub.project_request") {
@@ -874,7 +873,7 @@ export class KuloEnvAgent {
     }
   }
 
-  async #requestExternalTool(scope: ExternalAgentMcpInvocation): Promise<unknown> {
+  async #requestExternalTool(scope: ExternalAgentToolPayload): Promise<unknown> {
     const ws = this.#ws;
     if (!ws || !this.#registered || this.#stopped || ws.readyState !== ws.OPEN) throw new Error("Hub is offline; task tool request was not sent");
     if (this.#externalTools.size >= 32) throw new Error("External task tool request limit reached");
@@ -882,7 +881,7 @@ export class KuloEnvAgent {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.#externalTools.delete(requestId); reject(new Error("Hub task tool request timed out; inspect task state before retrying")); }, 45_000); timer.unref();
       this.#externalTools.set(requestId, { ws, scope, resolve, reject, timer });
-      this.#sendControl(ws, { type: "env.external_agent_tool_request", requestId, ...scope });
+      this.#sendControl(ws, { type: "env.external_agent_tool_request", requestId, ...("scopeKind" in scope && scope.scopeKind === "main" ? { scopeKind: "main" as const, conversationId: scope.conversationId, turnToken: scope.turnToken } : {}), runId: scope.runId, taskId: scope.taskId, runEpoch: scope.runEpoch, cwd: scope.cwd, allowSubagents: scope.allowSubagents, name: scope.name, args: scope.args });
     });
   }
 

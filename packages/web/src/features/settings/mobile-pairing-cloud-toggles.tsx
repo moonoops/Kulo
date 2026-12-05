@@ -109,7 +109,7 @@ export function MobilePairingCloudToggles({
       void getApnsPushConfig(controller.signal).then((config) => {
         if (current()) {
           setMobilePushEnabled((previous) =>
-            config.canManageApnsCredentials && !(config.configured && config.enabled) && (!config.pushRelayEnabled || previous !== undefined)
+            config.canManageApnsCredentials && (!config.pushRelayEnabled || previous !== undefined)
               ? Boolean(config.pushRelayEnabled)
               : undefined,
           );
@@ -172,8 +172,7 @@ export function MobilePairingCloudToggles({
     try {
       const config = await saveApnsPushConfig({ pushRelayEnabled: next });
       if (revision === mobilePushRevision.current) {
-        setMobilePushEnabled(config.canManageApnsCredentials && !(config.configured && config.enabled)
-          ? Boolean(config.pushRelayEnabled) : undefined);
+        setMobilePushEnabled(config.canManageApnsCredentials ? Boolean(config.pushRelayEnabled) : undefined);
       }
       onMobilePushSaved?.();
     } catch (cause: unknown) {

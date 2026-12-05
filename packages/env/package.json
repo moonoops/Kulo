@@ -10,6 +10,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./local-instance": {
+      "types": "./src/local-instance.ts",
+      "default": "./dist/local-instance.js"
     }
   },
   "dependencies": {

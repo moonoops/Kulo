@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { StagedWorkspaceApplyResult, StagedWorkspaceDiffDetail, StagedWorkspaceDiffSummary } from "@kulo/protocol";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
 import { isAutoExecSensitivePath } from "./staged-workspace-policy.js";
+import { buildParentDirSet, evictStagedStatCache, getStagedStatCache, setStagedStatCache } from "./staged-workspace-cache.js";
 
 export interface ManifestEntry {
   sha256: string;
@@ -134,7 +135,6 @@ function globToRegexSource(glob: string): string {
 }
 
 function parseGitignoreFile(filePath: string, baseDir: string): GitignoreRule[] {
-  if (!fs.existsSync(filePath)) return [];
   let raw = "";
   try {
     const stat = fs.lstatSync(filePath);
@@ -272,7 +272,7 @@ function assertNoSymlinkEscape(rootDir: string, relPosix: string, options?: { al
   return target;
 }
 
-function inspectFile(filePath: string, stat: fs.BigIntStats, cached?: ManifestEntry, nowMs = Date.now()): ManifestEntry {
+function inspectFile(filePath: string, stat: fs.BigIntStats, cached?: ManifestEntry, nowMs = Date.now(), sharedBuf?: Buffer): ManifestEntry {
   const mode = Number(stat.mode) & 0o777;
   const size = Number(stat.size);
   const mtimeMs = Number(stat.mtimeMs);
@@ -290,21 +290,11 @@ function inspectFile(filePath: string, stat: fs.BigIntStats, cached?: ManifestEn
     ino !== 0 &&
     nowMs - mtimeMs > STAT_CACHE_RACY_WINDOW_MS
   ) {
-    return {
-      sha256: cached.sha256,
-      size,
-      mode,
-      binary: cached.binary,
-      kind: "file",
-      mtimeMs,
-      mtimeNs,
-      ino,
-      manifestVersion: MANIFEST_VERSION,
-    };
+    return { sha256: cached.sha256, size, mode, binary: cached.binary, kind: "file", mtimeMs, mtimeNs, ino, manifestVersion: MANIFEST_VERSION };
   }
 
   const hash = createHash("sha256");
-  const buffer = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
+  const buffer = sharedBuf ?? Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
   let binary = false;
   let checkedBinary = false;
   const fd = fs.openSync(filePath, "r");
@@ -322,17 +312,7 @@ function inspectFile(filePath: string, stat: fs.BigIntStats, cached?: ManifestEn
     fs.closeSync(fd);
   }
 
-  return {
-    sha256: hash.digest("hex"),
-    size,
-    mode,
-    binary,
-    kind: "file",
-    mtimeMs,
-    mtimeNs,
-    ino,
-    manifestVersion: MANIFEST_VERSION,
-  };
+  return { sha256: hash.digest("hex"), size, mode, binary, kind: "file", mtimeMs, mtimeNs, ino, manifestVersion: MANIFEST_VERSION };
 }
 
 function isWithinRoot(canonicalRoot: string, candidatePath: string): boolean {
@@ -389,22 +369,29 @@ export function scanWorkspaceManifest(
     })
     .filter((value): value is string => Boolean(value));
 
-  const rootRules: GitignoreRule[] = [];
-  const gitExclude = path.join(rootDir, ".git", "info", "exclude");
-  rootRules.push(...parseGitignoreFile(gitExclude, ""));
+  const rootRules = parseGitignoreFile(path.join(rootDir, ".git", "info", "exclude"), "");
+  const sharedHashBuf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
 
   const walk = (currentDir: string, relDir: string, inheritedRules: readonly GitignoreRule[]): number => {
-    const localGitignore = parseGitignoreFile(path.join(currentDir, ".gitignore"), relDir);
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    const hasLocalGitignore = entries.some((entry) => entry.name === ".gitignore");
+    const localGitignore = hasLocalGitignore ? parseGitignoreFile(path.join(currentDir, ".gitignore"), relDir) : [];
     const activeRules = localGitignore.length > 0 ? [...inheritedRules, ...localGitignore] : inheritedRules;
     let nonIgnoredCount = 0;
 
-    for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
-      const fullPath = path.join(currentDir, entry.name);
+    for (const entry of entries) {
+      if (HARD_IGNORED_NAMES.has(entry.name)) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const isDirHint = entry.isDirectory();
+      const hasKnownType = isDirHint || entry.isFile() || entry.isSymbolicLink();
+      if (hasKnownType && shouldIgnoreEntry(rel, entry.name, isDirHint, activeRules, options?.baseline, extraIgnoredPrefixes)) {
+        continue;
+      }
+      const fullPath = path.join(currentDir, entry.name);
       const lstat = fs.lstatSync(fullPath, { bigint: true });
       const isDir = lstat.isDirectory();
 
-      if (shouldIgnoreEntry(rel, entry.name, isDir, activeRules, options?.baseline, extraIgnoredPrefixes)) {
+      if (!hasKnownType && shouldIgnoreEntry(rel, entry.name, isDir, activeRules, options?.baseline, extraIgnoredPrefixes)) {
         continue;
       }
 
@@ -434,7 +421,7 @@ export function scanWorkspaceManifest(
         }
       } else if (lstat.isFile()) {
         nonIgnoredCount += 1;
-        manifest[rel] = inspectFile(fullPath, lstat, options?.statCache?.[rel], nowMs);
+        manifest[rel] = inspectFile(fullPath, lstat, options?.statCache?.[rel], nowMs, sharedHashBuf);
       }
     }
 
@@ -532,6 +519,7 @@ export function cloneStagedWorkspace(
   options?: CloneStagedWorkspaceOptions,
 ): WorkspaceManifest {
   const baseline = scanWorkspaceManifest(sourceDir);
+  evictStagedStatCache(stagedDir);
   fs.rmSync(stagedDir, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(stagedDir), { recursive: true, mode: 0o700 });
 
@@ -693,11 +681,6 @@ function renderUnifiedFileDiff(
   ].join("\n");
 }
 
-function hasChildEntry(manifest: WorkspaceManifest, dirRel: string): boolean {
-  const prefix = `${dirRel}/`;
-  return Object.keys(manifest).some((key) => key.startsWith(prefix));
-}
-
 export function computeStagedDiff(options: {
   sourceDir: string;
   stagedDir: string;
@@ -709,8 +692,10 @@ export function computeStagedDiff(options: {
   const staged = scanWorkspaceManifest(options.stagedDir, {
     rejectExternalSymlinks: true,
     baseline: options.baseline,
+    statCache: getStagedStatCache(options.stagedDir),
     extraIgnoredPaths: options.extraIgnoredPaths,
   });
+  setStagedStatCache(options.stagedDir, staged);
   const currentSource = scanWorkspaceManifest(options.sourceDir, {
     baseline: options.baseline,
     statCache: options.baseline,
@@ -720,6 +705,9 @@ export function computeStagedDiff(options: {
   const baselineKeys = Object.keys(options.baseline);
   const baselineHasV2 = baselineKeys.length === 0 || Object.values(options.baseline).some((entry) => entry.manifestVersion === MANIFEST_VERSION);
   const allPaths = [...new Set([...baselineKeys, ...Object.keys(staged)])].sort();
+  let baselineParents: Set<string> | undefined;
+  let stagedParents: Set<string> | undefined;
+  let sourceParents: Set<string> | undefined;
 
   const added: string[] = [];
   const modified: string[] = [];
@@ -740,7 +728,7 @@ export function computeStagedDiff(options: {
       if (!baselineHasV2) continue;
       if (!base && next?.kind === "dir") {
         // Directory became empty because files were deleted vs brand new empty dir
-        if (!hasChildEntry(options.baseline, rel)) {
+        if (!(baselineParents ??= buildParentDirSet(options.baseline)).has(rel)) {
           emptyDirsAdded.push(rel);
           const liveSource = currentSource[rel];
           if (liveSource && liveSource.kind !== "dir") {
@@ -749,10 +737,10 @@ export function computeStagedDiff(options: {
         }
       } else if (base?.kind === "dir" && !next) {
         const stillExistsInStaged = fs.existsSync(path.join(options.stagedDir, assertSafeRelativePath(rel)));
-        if (!stillExistsInStaged && !hasChildEntry(staged, rel)) {
+        if (!stillExistsInStaged && !(stagedParents ??= buildParentDirSet(staged)).has(rel)) {
           emptyDirsDeleted.push(rel);
           const liveExists = fs.existsSync(path.join(options.sourceDir, assertSafeRelativePath(rel)));
-          if (liveExists && hasChildEntry(currentSource, rel)) {
+          if (liveExists && (sourceParents ??= buildParentDirSet(currentSource)).has(rel)) {
             conflictFiles.push(rel);
           }
         }
@@ -814,6 +802,7 @@ export function computeStagedDiff(options: {
     : changedPaths;
   const limit = options.maxPreviewBytes ?? 24 * 1024;
   let diffText = "";
+  let usedBytes = 0;
   let truncated = false;
 
   for (const rel of targetPaths) {
@@ -828,7 +817,6 @@ export function computeStagedDiff(options: {
       isConflict,
       modeChanged: modeChangedSet.has(rel),
     });
-    const usedBytes = Buffer.byteLength(diffText, "utf8");
     const chunkBytes = Buffer.byteLength(chunk, "utf8");
     if (usedBytes + chunkBytes > limit) {
       const remaining = Math.max(0, limit - usedBytes);
@@ -837,6 +825,7 @@ export function computeStagedDiff(options: {
       break;
     }
     diffText += chunk;
+    usedBytes += chunkBytes;
   }
 
   const sensitivePaths = [...sensitiveSet].sort();
@@ -903,6 +892,7 @@ export function applyStagedChanges(options: {
     }
   }
 
+  const applyHashBuf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
   for (const rel of [...toAdd, ...toModify]) {
     const safeRel = assertSafeRelativePath(rel);
     const srcFile = path.join(options.stagedDir, safeRel);
@@ -939,7 +929,7 @@ export function applyStagedChanges(options: {
         fs.chmodSync(tempFile, Number(stat.mode) & 0o777);
       }
       fs.renameSync(tempFile, destFile);
-      options.baseline[rel] = inspectFile(destFile, fs.lstatSync(destFile, { bigint: true }));
+      options.baseline[rel] = inspectFile(destFile, fs.lstatSync(destFile, { bigint: true }), undefined, undefined, applyHashBuf);
     } finally {
       if (fs.existsSync(tempFile)) fs.rmSync(tempFile, { force: true });
     }
@@ -988,6 +978,7 @@ export function applyStagedChanges(options: {
   const totalApplied = toAdd.length + toModify.length + toDelete.length + toAddDirs.length + toDeleteDirs.length;
   const appliedAll = !filterSet || totalApplied === totalPending;
   if (appliedAll) {
+    evictStagedStatCache(options.stagedDir);
     fs.rmSync(options.stagedDir, { recursive: true, force: true });
   }
 

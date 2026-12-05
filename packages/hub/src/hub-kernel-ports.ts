@@ -31,6 +31,7 @@ import {
   isRecoveryInputBoundary,
   type WorkerRecoveryEntryData,
 } from "./state.js";
+import { TurnAbortedEntry } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 export interface LiveSettingsReplaceResult {
@@ -395,7 +396,7 @@ export class TurnContextReader {
       : [];
     const inputs: EntryRecord[] = [];
     for (const entry of [...entries].reverse()) {
-      if (inputs.length && AssistantEntry.is(entry)) break;
+      if (inputs.length && (AssistantEntry.is(entry) || TurnAbortedEntry.is(entry))) break;
       if (!isRecoveryInputBoundary(entry)) continue;
       if (isInternalCoordinatorInputEntry(entry) || isLegacyInternalUserEntry(entry)) {
         return inputs.length ? inputs : [entry];

@@ -37,6 +37,7 @@ export interface WorkbenchTitlebarProps {
   connected: boolean;
   liveBusy: boolean;
   liveContext?: LiveContextState;
+  isMainBrain?: boolean;
   hasMessages?: boolean;
   hasPendingOutbox?: boolean;
   longTermMemoryActive?: boolean;
@@ -76,6 +77,7 @@ export function WorkbenchTitlebar({
   connected,
   liveBusy,
   liveContext,
+  isMainBrain = false,
   hasMessages = true,
   hasPendingOutbox = false,
   longTermMemoryActive,
@@ -170,6 +172,7 @@ export function WorkbenchTitlebar({
             isMasterTopic={Boolean(activeTopic?.master || activeTopicId === "root")}
             isArchivedTopic={Boolean(activeTopic?.archived && !activeTopic?.master)}
             isLocalTopic={isLocalTopic}
+            isMainBrain={isMainBrain}
             connected={connected}
             liveBusy={liveBusy}
             hasMessages={hasMessages}

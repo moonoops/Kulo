@@ -141,7 +141,7 @@ export function createHostActionTool(
       env_id: opt(str({ description: "Target device env ID (orchestrator only; Workers lock to their bound device). When omitted, targets the user's current computer (or falls back to the Hub host when sent from a phone). Explicitly pass the Hub host's env_id when inspecting Hub-hosted services such as Hindsight, Home Assistant, or connection bridges." })),
       scope: opt(oneOf(["summary", "processes", "ports"], { description: "For action='inspect': summary (default), processes, or ports." })),
       filter: opt(str({ description: "Optional case-insensitive filter keyword for processes or ports (e.g. 'hindsight' or '3000')." })),
-      paths: opt(arr(str(), { description: "Optional host paths (up to 32, supports '~/' for real user home) to check existence/listing while respecting protected credential paths." })),
+      paths: opt(arr(str(), { description: "Optional host paths (up to 32, supports '~/' for real user home) to check existence/listing while respecting protected credential paths. When a directory result includes protectedEntriesOmitted=true, protected files were hidden by security policy—never infer that omitted files are missing or unconfigured." })),
       limit: opt(num({ description: "Optional max rows for processes/ports (1..200)." })),
       summary: opt(str({ description: "Required for action='run': concise 1-line summary of the host maintenance operation shown to the user." })),
       commands: opt(arr(str(), { description: "Required for action='run': 1..8 sequential shell commands to run inside the credential-isolated host maintenance sandbox." })),

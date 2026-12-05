@@ -549,12 +549,13 @@ export class SettingsAssistant implements DeviceAssistantHost {
     return { id: updated.topicId, conversationId: id, title: updated.title, createdAt: updated.createdAt, updatedAt: updated.updatedAt };
   }
 
-  async #emit(source?: SettingsConversationObservation): Promise<void> {
+  async #emit(source?: SettingsConversationObservation, observeTitle = false): Promise<void> {
     const seq = ++this.#emitSeq;
     const snapshot = await this.#snapshot();
     if (this.#closed || (source && this.#observation !== source) || seq < this.#lastEmittedSeq) return;
     this.#lastEmittedSeq = seq;
     this.#host.emit(snapshot);
+    if (observeTitle) this.#observeTitle(snapshot);
   }
 
   #serialize<T>(run: () => Promise<T>): Promise<T> {
@@ -590,10 +591,9 @@ export class SettingsAssistant implements DeviceAssistantHost {
     if (!conversation) return null;
     const convNum = Number(conversation.id);
     await this.#host.hydrateConversation?.(convNum);
-    const attached = await attachSettingsConversationObservation(this.#host.harness, conversation.id, { min: 80, max: 160 }, (view, source) => {
+    const attached = await attachSettingsConversationObservation(this.#host.harness, conversation.id, { min: 80, max: 160 }, (_view, source) => {
       if (this.#observation !== source || this.#closed) return;
-      void this.#emit(source).catch(() => {});
-      this.#observeTitle({ topicId: topicId(convNum), ...this.#host.display(view, convNum), actions: [], conversations: [] });
+      void this.#emit(source, true).catch(() => {});
     });
     if (!this.#host.display(attached.view, convNum).live.busy) {
       try { await this.#configureConversation(conversation, doc?.turnContext ?? undefined, false, BACKGROUND_CONTEXT); }

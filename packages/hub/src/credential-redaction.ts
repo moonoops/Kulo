@@ -17,6 +17,7 @@ import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js
 import { CoordinatorEventEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { nativeAssistantOpaqueFields, nativeWireOpaqueFields, type NativeOpaqueField } from "./model-native-replay.js";
+import { checkScrubWatermarkFile, readScrubWatermark, recordScrubWatermark, type ScrubWatermarkOptions } from "./scrub-watermark.js";
 
 const SECRET_FIELD = /^(?:password|passwd|passphrase|secret|token|api[_-]?key|(?:router|worker|sharedRead)ApiKey|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization|proxy-authorization|cookie|set-cookie|密码|口令|密钥|私钥)$/i;
 const STRUCTURAL_FIELDS = new Set([
@@ -61,18 +62,14 @@ export function sanitizeCorruptImagesInMessages<T>(messages: T): T {
   const nextMessages = messages.map((message) => {
     if (!message || typeof message !== "object") return message;
     const record = message as Record<string, unknown>;
-    if ((record.role !== "user" && record.role !== "toolResult") || !Array.isArray(record.content)) {
-      return message;
-    }
+    if ((record.role !== "user" && record.role !== "toolResult") || !Array.isArray(record.content)) return message;
     let contentChanged = false;
     const nextContent = record.content.map((block) => {
       if (!block || typeof block !== "object") return block;
       const part = block as Record<string, unknown>;
       if (part.type !== "image") return block;
       const mime = part.mimeType ?? part.mime_type;
-      if (typeof mime === "string" && isVerifiedImageBinaryPayload(part.data, mime)) {
-        return block;
-      }
+      if (typeof mime === "string" && isVerifiedImageBinaryPayload(part.data, mime)) return block;
       contentChanged = true;
       return { type: "text", text: CORRUPT_IMAGE_PLACEHOLDER_TEXT };
     });
@@ -95,6 +92,8 @@ export interface CredentialSealingOptions {
   processUserText?: (text: string, requestId: string) => Promise<unknown>;
   /** Invoked after each durable storage commit succeeds. */
   onCommit?: () => void;
+  /** Optional post-clean-close/post-scrub watermark fast-path (passed by Hub boot). */
+  watermark?: ScrubWatermarkOptions;
 }
 
 class SettingsSecretSealer {
@@ -140,23 +139,21 @@ class SettingsSecretSealer {
   async unseal(value: unknown): Promise<JsonObject> { return await this.#visit(value, false) as JsonObject; }
 }
 
-/** Preserve protocol identities while filtering free text and explicitly named secret fields. */
-export function redactCredentialData<T>(value: T, redact: (text: string) => string, options: {
+export interface RedactCredentialDataOptions {
   preserveSealedReferences?: boolean;
   nativeContent?: "records" | "messages" | "wire" | "live" | "toolResult";
   isKnownSecret?: (text: string) => boolean;
-} = {}): T {
-  const seen = new WeakMap<object, unknown>();
+}
+
+/** Preserve protocol identities while filtering free text and explicitly named secret fields (copy-on-write). */
+export function redactCredentialDataTracked<T>(value: T, redact: (text: string) => string, options: RedactCredentialDataOptions = {}): { value: T; changed: boolean } {
   const opaqueFields = new Map<string, string>();
   const protect = (fields: NativeOpaqueField[], prefix: Array<string | number> = [], redactKnown = false) => {
     for (const { owner, field, path } of fields) {
-      const value = owner[field];
-      if (typeof value !== "string") continue;
-      if (options.isKnownSecret?.(value)) {
-        if (redactKnown) continue;
-        throw documentLeak();
-      }
-      opaqueFields.set(JSON.stringify([...prefix, ...path]), value);
+      const v = owner[field];
+      if (typeof v !== "string") continue;
+      if (options.isKnownSecret?.(v)) { if (redactKnown) continue; throw documentLeak(); }
+      opaqueFields.set(JSON.stringify([...prefix, ...path]), v);
     }
   };
   const protectLive = (live: unknown, prefix: Array<string | number> = []) => {
@@ -165,7 +162,6 @@ export function redactCredentialData<T>(value: T, redact: (text: string) => stri
     if (!generation || typeof generation !== "object") return;
     protect(nativeAssistantOpaqueFields((generation as Record<string, unknown>).message), [...prefix, "generation", "message"], true);
   };
-  // Call sites opt into actual transcript/entry domains. User data and tool result metadata never authorize exemptions.
   if (options.isKnownSecret && options.nativeContent === "messages" && Array.isArray(value)) {
     for (const [index, message] of value.entries()) protect(nativeAssistantOpaqueFields(message), [index]);
   } else if (options.isKnownSecret && options.nativeContent === "wire") protect(nativeWireOpaqueFields(value));
@@ -184,146 +180,121 @@ export function redactCredentialData<T>(value: T, redact: (text: string) => stri
     records(value);
   }
   const mode = options.nativeContent;
-  const visit = (
-    input: unknown,
-    field?: string,
-    referenceMap = false,
-    payload = false,
-    dynamicKeys = false,
-    currentPath: Array<string | number> = [],
-    imageChannel = mode === "wire",
-    blockedImageSubtree = false,
-    parentObj?: unknown,
-    inArray = false,
-  ): unknown => {
-    if (typeof input === "string") {
-      if (opaqueFields.get(JSON.stringify(currentPath)) === input) return input;
-      if (imageChannel && !dynamicKeys && !blockedImageSubtree) {
-        if (isVerifiedImageContainerValue(parentObj, field, input)) return input;
-        if (isVerifiedImageMimeTag(parentObj, field, input)) return input;
-      }
-      if (options.preserveSealedReferences && field && SETTINGS_SECRET_FIELD.test(field) && /^kulo-secret:durable-secret:[a-f0-9-]{36}$/.test(input)) return input;
-      // Memory setup indexes secret fields by opaque store handles; those handles are not credential values.
-      if (referenceMap && /^(?:memory-service|media|connection|durable-secret):[a-zA-Z0-9._:-]+$/.test(input)) return redact(input);
-      if (field && SECRET_FIELD.test(field)) return input ? REDACTED : input;
-      if (!payload && field && STRUCTURAL_FIELDS.has(field) && !(mode === "wire" && field === "state")) return input;
-      return redact(input);
-    }
-    if (input === null || typeof input !== "object") return input;
-    if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer) return input;
-    const previous = seen.get(input);
-    if (previous) return previous;
-    if (Array.isArray(input)) {
-      const result: unknown[] = [];
-      seen.set(input, result);
-      const itemField = field === "images" && inArray ? undefined : field;
-      for (const [index, item] of input.entries()) {
-        result.push(visit(
-          item,
-          itemField,
-          referenceMap,
-          payload,
-          dynamicKeys,
-          [...currentPath, index],
-          imageChannel,
-          blockedImageSubtree,
-          input,
-          true,
-        ));
-      }
-      return result;
-    }
-    const prototype = Object.getPrototypeOf(input);
-    if (prototype !== Object.prototype && prototype !== null) return input;
-    const result: Record<string, unknown> = Object.create(prototype) as Record<string, unknown>;
-    seen.set(input, result);
-    const obj = input as Record<string, unknown>;
-    const isNonTranscriptDocEnvelope =
-      mode === "records" &&
-      !payload &&
-      !dynamicKeys &&
-      Boolean(obj.record && typeof obj.record === "object" && !Array.isArray(obj.record)) &&
-      !isTranscriptDocument((obj.record as Record<string, unknown>).kind as string | undefined);
-    const isNestedCallResult =
-      mode === "records" &&
-      !payload &&
-      !dynamicKeys &&
-      !blockedImageSubtree &&
-      typeof obj.taskId === "number" &&
-      typeof obj.isError === "boolean";
-    const isReadStructuredOutputHost =
-      (mode === "toolResult" && currentPath.length === 0) || isNestedCallResult;
-
-    for (const [key, item] of Object.entries(input)) {
-      if (key === "structuredOutput" && isReadStructuredOutputHost && isTopLevelReadImageBlock(item)) {
-        Object.defineProperty(result, key, {
-          value: { type: "image", mimeType: item.mimeType, data: item.data },
-          enumerable: true, writable: true, configurable: true,
-        });
-        continue;
-      }
-      let nextKey = dynamicKeys ? redact(key) : key;
-      let suffix = 1;
-      while (Object.hasOwn(result, nextKey)) nextKey = `${REDACTED}:${suffix++}`;
-
-      const nextPayload = payload || PAYLOAD_FIELDS.has(key);
-      const nextDynamicKeys = dynamicKeys || DYNAMIC_KEY_FIELDS.has(key);
-      const blocksImagesHere =
-        blockedImageSubtree ||
-        nextDynamicKeys ||
-        key === "arguments" ||
-        (isNonTranscriptDocEnvelope && key === "value") ||
-        (mode === "wire" && (
-          key === "function" ||
-          (key === "input" && obj.type === "tool_use") ||
-          (key === "args" && typeof obj.name === "string") ||
-          obj.role === "assistant" ||
-          obj.role === "model"
-        ));
-
-      let nextImageChannel = false;
-      if (!blocksImagesHere) {
-        if (mode === "wire") {
-          nextImageChannel = imageChannel;
-        } else if (mode === "messages") {
-          nextImageChannel =
-            imageChannel ||
-            (!payload && key === "content" && (obj.role === "user" || obj.role === "toolResult"));
-        } else if (mode === "toolResult") {
-          nextImageChannel =
-            imageChannel ||
-            (currentPath.length === 0 && key === "output" && Array.isArray(item));
-        } else if (mode === "records") {
-          nextImageChannel =
-            imageChannel ||
-            (!payload && key === "content" && (
-              obj.role === "user" ||
-              obj.role === "toolResult" ||
-              obj.mode === "steer" ||
-              obj.mode === "followUp"
-            ));
+  const trackPath = opaqueFields.size > 0;
+  const defineProp = (target: Record<string, unknown>, k: string, v: unknown) =>
+    Object.defineProperty(target, k, { value: v, enumerable: true, writable: true, configurable: true });
+  const run = (eager: boolean): { value: T; changed: boolean; hitCycle: boolean } => {
+    const seen = new WeakMap<object, unknown>();
+    const active = new Set<object>();
+    const pathStack: Array<string | number> = [];
+    let mutated = false;
+    let hitCycle = false;
+    const visit = (
+      input: unknown, field?: string, referenceMap = false, payload = false, dynamicKeys = false,
+      depth = 0, imageChannel = mode === "wire", blockedImageSubtree = false, parentObj?: unknown, inArray = false,
+    ): unknown => {
+      if (typeof input === "string") {
+        if (trackPath && opaqueFields.get(JSON.stringify(pathStack)) === input) return input;
+        if (imageChannel && !dynamicKeys && !blockedImageSubtree) {
+          if (isVerifiedImageContainerValue(parentObj, field, input) || isVerifiedImageMimeTag(parentObj, field, input)) return input;
         }
+        if (options.preserveSealedReferences && field && SETTINGS_SECRET_FIELD.test(field) && /^kulo-secret:durable-secret:[a-f0-9-]{36}$/.test(input)) return input;
+        if (referenceMap && /^(?:memory-service|media|connection|durable-secret):[a-zA-Z0-9._:-]+$/.test(input)) {
+          const out = redact(input); if (out !== input) mutated = true; return out;
+        }
+        if (field && SECRET_FIELD.test(field)) { const out = input ? REDACTED : input; if (out !== input) mutated = true; return out; }
+        if (!payload && field && STRUCTURAL_FIELDS.has(field) && !(mode === "wire" && field === "state")) return input;
+        const out = redact(input);
+        if (out !== input) mutated = true;
+        return out;
       }
-
-      Object.defineProperty(result, nextKey, {
-        value: visit(
-          item,
-          key,
-          field === "credentialRefs",
-          nextPayload,
-          nextDynamicKeys,
-          [...currentPath, key],
-          nextImageChannel,
-          blocksImagesHere,
-          input,
-          false,
-        ),
-        enumerable: true, writable: true, configurable: true,
-      });
-    }
-    return result;
+      if (input === null || typeof input !== "object" || ArrayBuffer.isView(input) || input instanceof ArrayBuffer) return input;
+      if (seen.has(input)) return seen.get(input);
+      if (!eager && active.has(input)) { hitCycle = true; return input; }
+      if (Array.isArray(input)) {
+        const itemField = field === "images" && inArray ? undefined : field;
+        let result: unknown[] | undefined = eager ? [] : undefined;
+        if (result) seen.set(input, result); else active.add(input);
+        for (let i = 0; i < input.length; i++) {
+          if (trackPath) pathStack.push(i);
+          const item = input[i];
+          const next = visit(item, itemField, referenceMap, payload, dynamicKeys, depth + 1, imageChannel, blockedImageSubtree, input, true);
+          if (trackPath) pathStack.pop();
+          if (result) result.push(next);
+          else if (next !== item) { mutated = true; result = input.slice(0, i); result.push(next); }
+        }
+        if (!eager) active.delete(input);
+        const out = result ?? input;
+        seen.set(input, out);
+        return out;
+      }
+      const prototype = Object.getPrototypeOf(input);
+      if (prototype !== Object.prototype && prototype !== null) return input;
+      const obj = input as Record<string, unknown>;
+      const entries = Object.entries(obj);
+      let result: Record<string, unknown> | undefined = eager ? (Object.create(prototype) as Record<string, unknown>) : undefined;
+      if (result) seen.set(input, result); else active.add(input);
+      const materialize = (upto: number) => {
+        if (result) return result;
+        result = Object.create(prototype) as Record<string, unknown>;
+        for (let j = 0; j < upto; j++) defineProp(result, entries[j]![0], entries[j]![1]);
+        return result;
+      };
+      const isNonTranscriptDocEnvelope = mode === "records" && !payload && !dynamicKeys &&
+        Boolean(obj.record && typeof obj.record === "object" && !Array.isArray(obj.record)) &&
+        !isTranscriptDocument((obj.record as Record<string, unknown>).kind as string | undefined);
+      const isReadStructuredOutputHost = (mode === "toolResult" && depth === 0) ||
+        (mode === "records" && !payload && !dynamicKeys && !blockedImageSubtree && typeof obj.taskId === "number" && typeof obj.isError === "boolean");
+      for (let i = 0; i < entries.length; i++) {
+        const [key, item] = entries[i]!;
+        if (key === "structuredOutput" && isReadStructuredOutputHost && isTopLevelReadImageBlock(item)) {
+          if (result) defineProp(result, key, { type: "image", mimeType: item.mimeType, data: item.data });
+          continue;
+        }
+        let nextKey = dynamicKeys ? redact(key) : key;
+        if (nextKey !== key) {
+          mutated = true;
+          const target = materialize(i);
+          let suffix = 1;
+          while (Object.hasOwn(target, nextKey)) nextKey = `${REDACTED}:${suffix++}`;
+        } else if (result) {
+          let suffix = 1;
+          while (Object.hasOwn(result, nextKey)) nextKey = `${REDACTED}:${suffix++}`;
+          if (nextKey !== key) mutated = true;
+        }
+        const nextPayload = payload || PAYLOAD_FIELDS.has(key);
+        const nextDynamicKeys = dynamicKeys || DYNAMIC_KEY_FIELDS.has(key);
+        const blocksImagesHere = blockedImageSubtree || nextDynamicKeys || key === "arguments" ||
+          (isNonTranscriptDocEnvelope && key === "value") ||
+          (mode === "wire" && (key === "function" || (key === "input" && obj.type === "tool_use") ||
+            (key === "args" && typeof obj.name === "string") || obj.role === "assistant" || obj.role === "model"));
+        let nextImageChannel = false;
+        if (!blocksImagesHere) {
+          if (mode === "wire") nextImageChannel = imageChannel;
+          else if (mode === "messages") nextImageChannel = imageChannel || (!payload && key === "content" && (obj.role === "user" || obj.role === "toolResult"));
+          else if (mode === "toolResult") nextImageChannel = imageChannel || (depth === 0 && key === "output" && Array.isArray(item));
+          else if (mode === "records") nextImageChannel = imageChannel || (!payload && key === "content" && (obj.role === "user" || obj.role === "toolResult" || obj.mode === "steer" || obj.mode === "followUp"));
+        }
+        if (trackPath) pathStack.push(key);
+        const nextVal = visit(item, key, field === "credentialRefs", nextPayload, nextDynamicKeys, depth + 1, nextImageChannel, blocksImagesHere, input, false);
+        if (trackPath) pathStack.pop();
+        if (nextVal !== item || nextKey !== key) { mutated = true; defineProp(materialize(i), nextKey, nextVal); }
+        else if (result) defineProp(result, nextKey, nextVal);
+      }
+      if (!eager) active.delete(input);
+      const out = result ?? input;
+      seen.set(input, out);
+      return out;
+    };
+    return { value: visit(value) as T, changed: mutated, hitCycle };
   };
-  return visit(value) as T;
+  const first = run(false);
+  if (first.hitCycle && first.changed) { const second = run(true); return { value: second.value, changed: second.changed }; }
+  return { value: first.value, changed: first.changed };
+}
+
+export function redactCredentialData<T>(value: T, redact: (text: string) => string, options: RedactCredentialDataOptions = {}): T {
+  return redactCredentialDataTracked(value, redact, options).value;
 }
 
 function documentLeak(): Error {
@@ -347,32 +318,38 @@ const TRANSCRIPT_DOCUMENTS = new Set(["pi.live", "pi.inbox", "pi.tool.nested-cal
 const isTranscriptDocument = (kind: string | undefined): boolean =>
   Boolean(kind && (TRANSCRIPT_DOCUMENTS.has(kind) || kind.startsWith("pi.")));
 
+const DOC_CACHE_MAX = 64;
+
 /** The last disk boundary; callers must also filter live views because Session adopts its original records. */
 export function wrapRedactedStorage(storage: Storage, redact: (text: string) => string, options: CredentialSealingOptions = {}): Storage {
   const sealer = options.vault ? new SettingsSecretSealer({ ...options, vault: options.vault }) : undefined;
   const rawDocuments = new Map<DocumentId, { kind: string; value: JsonObject }>();
+  const docCache = new Map<DocumentId, { kind: string; value: JsonObject }>();
+  const setDocCache = (id: DocumentId, entry: { kind: string; value: JsonObject }) => {
+    docCache.delete(id);
+    docCache.set(id, entry);
+    if (docCache.size > DOC_CACHE_MAX) docCache.delete(docCache.keys().next().value!);
+  };
   let pending: Promise<unknown> = Promise.resolve();
   const commit: Storage["commit"] = (batches, receive, context) => {
     const run = pending.then(async () => {
       const values = new Map<DocumentId, JsonObject>();
       const kinds = new Map<DocumentId, string>();
       const stagedRaw = new Map<DocumentId, { kind: string; value: JsonObject } | null>();
-      const getRaw = (id: DocumentId): { kind: string; value: JsonObject } | undefined =>
-        stagedRaw.has(id) ? (stagedRaw.get(id) ?? undefined) : rawDocuments.get(id);
+      const stagedDocs = new Map<DocumentId, { kind: string; value: JsonObject } | null>();
+      const getRaw = (id: DocumentId) => stagedRaw.has(id) ? (stagedRaw.get(id) ?? undefined) : rawDocuments.get(id);
+      const getCachedDoc = (id: DocumentId) => stagedDocs.has(id) ? (stagedDocs.get(id) ?? undefined) : docCache.get(id);
       const load = async (id: DocumentId) => {
         const cached = values.get(id);
         if (cached) return cached;
-        const raw = getRaw(id);
-        if (raw) {
-          kinds.set(id, raw.kind);
-          values.set(id, raw.value);
-          return raw.value;
-        }
+        const fromMem = getRaw(id) ?? getCachedDoc(id);
+        if (fromMem) { kinds.set(id, fromMem.kind); values.set(id, fromMem.value); return fromMem.value; }
         const stored = await storage.document(id, "current", context);
         if (!stored) throw new Error("Conversation document is unavailable");
         kinds.set(id, stored.record.kind);
         const value = sealer && stored.record.kind === "kulo.settings" ? await sealer.unseal(stored.value) : stored.value;
         values.set(id, value);
+        stagedDocs.set(id, { kind: stored.record.kind, value });
         return value;
       };
       const safeBatches: StorageWrite[][] = [];
@@ -381,41 +358,43 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
         for (const write of batch) {
           if (write.type === "document.copy") {
             const rawSource = write.source.at === "current" ? getRaw(write.source.id) : undefined;
-            const source = rawSource ? undefined : await storage.document(write.source.id, write.source.at, context);
-            const value = values.get(write.source.id) ?? rawSource?.value ?? (source && (sealer && source.record.kind === "kulo.settings" ? await sealer.unseal(source.value) : source.value));
+            const memSource = rawSource ?? (write.source.at === "current" ? getCachedDoc(write.source.id) : undefined);
+            const source = memSource ? undefined : await storage.document(write.source.id, write.source.at, context);
+            const value = values.get(write.source.id) ?? memSource?.value ?? (source && (sealer && source.record.kind === "kulo.settings" ? await sealer.unseal(source.value) : source.value));
             if (!value) throw new Error("Conversation document copy is unavailable");
             values.set(write.record.id, value);
             kinds.set(write.record.id, write.record.kind);
-            if (rawSource) stagedRaw.set(write.record.id, { kind: write.record.kind, value });
-            else stagedRaw.set(write.record.id, null);
+            stagedRaw.set(write.record.id, rawSource ? { kind: write.record.kind, value } : null);
+            stagedDocs.set(write.record.id, { kind: write.record.kind, value });
             safeBatch.push(write);
           } else if (write.type === "document.retire") {
             values.delete(write.id);
             stagedRaw.set(write.id, null);
+            stagedDocs.set(write.id, null);
             safeBatch.push(write);
           } else if (write.type === "document.create" || write.type === "document.change") {
             const id = write.type === "document.create" ? write.record.id : write.id;
             if (write.type === "document.create") kinds.set(id, write.record.kind);
-            const value = write.content.kind === "base" ? write.content.value
-              : applyImmutable(await load(id), write.content.ops);
+            const value = write.content.kind === "base" ? write.content.value : applyImmutable(await load(id), write.content.ops);
             if (!kinds.has(id)) await load(id);
             const kind = kinds.get(id);
             if (isTranscriptDocument(kind)) {
-              const sanitized = redactCredentialData(value, redact, {
+              const { value: sanitized, changed } = redactCredentialDataTracked(value, redact, {
                 nativeContent: kind === "pi.live" ? "live" : "records",
                 isKnownSecret: options.isKnownSecret,
               });
               const hadRaw = getRaw(id) !== undefined;
-              const changed = JSON.stringify(sanitized) !== JSON.stringify(value);
               values.set(id, value);
               stagedRaw.set(id, changed ? { kind: kind!, value } : null);
+              stagedDocs.set(id, { kind: kind!, value });
               safeBatch.push(changed || (hadRaw && write.content.kind === "delta")
                 ? { ...write, content: { kind: "base", version: write.content.version, value: sanitized } }
                 : write);
             } else {
               const sealed = sealer && kind === "kulo.settings" ? await sealer.seal(value) : value;
-              if (JSON.stringify(redactCredentialData(sealed, redact, { preserveSealedReferences: Boolean(sealer) })) !== JSON.stringify(sealed)) throw documentLeak();
+              if (redactCredentialDataTracked(sealed, redact, { preserveSealedReferences: Boolean(sealer) }).changed) throw documentLeak();
               values.set(id, value);
+              stagedDocs.set(id, { kind: kind!, value });
               safeBatch.push(sealed === value ? write : { ...write, content: { kind: "base", version: write.content.version, value: sealed } });
             }
           } else {
@@ -429,11 +408,11 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
         if (raw === null) rawDocuments.delete(id);
         else rawDocuments.set(id, raw);
       }
-      try {
-        options.onCommit?.();
-      } catch {
-        // Ignore observer errors
+      for (const [id, doc] of stagedDocs) {
+        if (doc === null) docCache.delete(id);
+        else setDocCache(id, doc);
       }
+      try { options.onCommit?.(); } catch { /* Ignore observer errors */ }
       return result;
     });
     pending = run.catch(() => undefined);
@@ -445,13 +424,13 @@ export function wrapRedactedStorage(storage: Storage, redact: (text: string) => 
       const member: unknown = Reflect.get(target, property, target);
       if (typeof member !== "function") return member;
       if (property === "document") return async (...args: Parameters<Storage["document"]>) => {
-        if (args[1] === "current") rawDocuments.delete(args[0]);
+        if (args[1] === "current") { rawDocuments.delete(args[0]); docCache.delete(args[0]); }
         const stored = await storage.document(...args);
         if (sealer && stored?.record.kind === "kulo.settings") return { ...stored, value: await sealer.unseal(stored.value) };
         return redactCredentialData(stored, redact, { nativeContent: "records", isKnownSecret: options.isKnownSecret });
       };
       if (property === "close") return async (...args: Parameters<Storage["close"]>) => {
-        rawDocuments.clear();
+        rawDocuments.clear(); docCache.clear();
         return storage.close(...args);
       };
       if (typeof property === "string" && READS.has(property)) {
@@ -476,10 +455,7 @@ export function createCredentialRedactionExtension(
   } = {},
 ) {
   const redactMessages = <T>(messages: T): T =>
-    redactCredentialData(messages, redact, {
-      nativeContent: "messages",
-      isKnownSecret: options.isKnownSecret,
-    });
+    redactCredentialData(messages, redact, { nativeContent: "messages", isKnownSecret: options.isKnownSecret });
   const messageCache = new WeakMap<object, { rev: number; out: unknown }>();
   const redactRequestMessages = <T>(messages: T): T => {
     if (!options.getRedactionRevision || !Array.isArray(messages)) return redactMessages(sanitizeCorruptImagesInMessages(messages));
@@ -511,12 +487,7 @@ export function createCredentialRedactionExtension(
         afterTool: (_call, result) => redactCredentialData(result, redact, { nativeContent: "toolResult", isKnownSecret: options.isKnownSecret }),
       }),
       hook(CompactionTask, {
-        beforeCompact: createRedactedBeforeCompact({
-          redact,
-          sanitizeMessages: redactMessages,
-          summarizeRedacted: options.summarizeRedacted,
-          onCompactionDeclined: options.onCompactionDeclined,
-        }),
+        beforeCompact: createRedactedBeforeCompact({ redact, sanitizeMessages: redactMessages, summarizeRedacted: options.summarizeRedacted, onCompactionDeclined: options.onCompactionDeclined }),
       }),
     ],
   });
@@ -530,12 +501,10 @@ function prepareRecordCleanup(database: DatabaseSync, redact: (text: string) => 
   const changes: RecordCleanup[] = [];
   for (const table of RECORD_TABLES) {
     if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) continue;
-    const rows = database.prepare(`SELECT id, record FROM ${table}`).all() as Array<{ id: number; record: string }>;
-    for (const row of rows) {
+    for (const row of database.prepare(`SELECT id, record FROM ${table}`).iterate() as Iterable<{ id: number; record: string }>) {
       const parsed: unknown = JSON.parse(row.record);
-      const next = redactCredentialData(parsed, redact, { nativeContent: "records", isKnownSecret: options.isKnownSecret });
-      const encoded = JSON.stringify(next);
-      if (encoded !== JSON.stringify(parsed)) changes.push({ table, id: row.id, record: encoded });
+      const { value: next, changed } = redactCredentialDataTracked(parsed, redact, { nativeContent: "records", isKnownSecret: options.isKnownSecret });
+      if (changed) changes.push({ table, id: row.id, record: JSON.stringify(next) });
     }
   }
   return changes;
@@ -545,11 +514,9 @@ async function prepareRevisionCleanup(database: DatabaseSync, redact: (text: str
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'document_revisions'").get()) return [];
   const ids = database.prepare("SELECT DISTINCT document_id FROM document_revisions").all() as Array<{ document_id: number }>;
   const read = database.prepare("SELECT seq, kind, version, content FROM document_revisions WHERE document_id = ? ORDER BY seq");
-  const settingsIds = new Set<number>();
-  const liveIds = new Set<number>();
-  const transcriptIds = new Set<number>();
+  const settingsIds = new Set<number>(), liveIds = new Set<number>(), transcriptIds = new Set<number>();
   if (database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'documents'").get()) {
-    for (const row of database.prepare("SELECT id, record FROM documents").all() as Array<{ id: number; record: string }>) {
+    for (const row of database.prepare("SELECT id, record FROM documents").iterate() as Iterable<{ id: number; record: string }>) {
       const kind = (JSON.parse(row.record) as { kind?: string }).kind;
       if (sealer && kind === "kulo.settings") settingsIds.add(row.id);
       if (kind === "pi.live") liveIds.add(row.id);
@@ -558,12 +525,9 @@ async function prepareRevisionCleanup(database: DatabaseSync, redact: (text: str
     if (sealer) {
       // Discover every historical settings credential first so earlier prose/entries can be filtered by exact value.
       for (const id of settingsIds) {
-        let value: unknown;
-        let version: number | undefined;
-        for (const row of read.all(id) as Array<{ kind: string; version: number; content: string }>) {
-          const parsed: unknown = JSON.parse(row.content);
-          value = restoreRevision(value, version, row, parsed);
-          value = await sealer.unseal(value);
+        let value: unknown, version: number | undefined;
+        for (const row of read.iterate(id) as Iterable<{ kind: string; version: number; content: string }>) {
+          value = await sealer.unseal(restoreRevision(value, version, row, JSON.parse(row.content)));
           version = row.version;
         }
       }
@@ -571,33 +535,36 @@ async function prepareRevisionCleanup(database: DatabaseSync, redact: (text: str
   }
   const changes: RevisionCleanup[] = [];
   for (const { document_id: id } of ids) {
-    const revisions = read.all(id) as Array<{ seq: number; kind: string; version: number; content: string }>;
-    let value: unknown;
-    let version: number | undefined;
-    let dirty = false;
-    const sanitized: Array<{ seq: number; content: string }> = [];
-    for (const revision of revisions) {
+    const isSettings = Boolean(sealer && settingsIds.has(id));
+    const redactOpts: RedactCredentialDataOptions = {
+      preserveSealedReferences: Boolean(sealer),
+      ...(liveIds.has(id) ? { nativeContent: "live" as const, isKnownSecret: options.isKnownSecret }
+        : transcriptIds.has(id) ? { nativeContent: "records" as const, isKnownSecret: options.isKnownSecret } : {}),
+    };
+    let value: unknown, version: number | undefined, dirty = false;
+    for (const revision of read.iterate(id) as Iterable<{ seq: number; kind: string; version: number; content: string }>) {
       const parsed: unknown = JSON.parse(revision.content);
       value = restoreRevision(value, version, revision, parsed);
       version = revision.version;
-      if (sealer && settingsIds.has(id)) value = await sealer.unseal(value);
-      const sealed = sealer && settingsIds.has(id) ? await sealer.seal(value) : value;
-      const next = JSON.stringify(redactCredentialData(sealed, redact, {
-        preserveSealedReferences: Boolean(sealer),
-        ...(liveIds.has(id)
-          ? { nativeContent: "live" as const, isKnownSecret: options.isKnownSecret }
-          : transcriptIds.has(id)
-            ? { nativeContent: "records" as const, isKnownSecret: options.isKnownSecret }
-            : {}),
-      }));
-      if (next !== JSON.stringify(parsed) || revision.kind !== "base") {
-        if (next !== JSON.stringify(value) || settingsIds.has(id)) dirty = true;
+      if (isSettings) {
+        value = await sealer!.unseal(value);
+        const sealed = await sealer!.seal(value);
+        const { value: nextVal, changed } = redactCredentialDataTracked(sealed, redact, redactOpts);
+        if (revision.kind !== "base" || changed || JSON.stringify(nextVal) !== JSON.stringify(parsed)) { dirty = true; break; }
+      } else if (redactCredentialDataTracked(value, redact, redactOpts).changed) {
+        dirty = true; break;
       }
-      sanitized.push({ seq: revision.seq, content: next });
     }
     if (!dirty) continue;
     // A sanitized base per historical point preserves snapshots without replaying old secret fragments or offsets.
-    for (const revision of sanitized) changes.push({ documentId: id, ...revision });
+    value = undefined; version = undefined;
+    for (const revision of read.iterate(id) as Iterable<{ seq: number; kind: string; version: number; content: string }>) {
+      value = restoreRevision(value, version, revision, JSON.parse(revision.content));
+      version = revision.version;
+      if (isSettings) value = await sealer!.unseal(value);
+      const sealed = isSettings ? await sealer!.seal(value) : value;
+      changes.push({ documentId: id, seq: revision.seq, content: JSON.stringify(redactCredentialData(sealed, redact, redactOpts)) });
+    }
   }
   return changes;
 }
@@ -771,10 +738,22 @@ export async function scrubStoredConversationSecrets(
       }
     }
   }
-  let databases = 0;
-  let rows = 0;
+  let databases = 0, rows = 0;
   try {
-    const { requests, inviteTokens } = collectHistoricalCredentials(files, Boolean(options.processUserText));
+    const digest = options.watermark?.secretsDigest;
+    const cleanFiles: string[] = [];
+    let scanFiles: string[] = files;
+    if (digest) {
+      const doc = readScrubWatermark(stateDir);
+      scanFiles = [];
+      for (const filename of files) {
+        const status = checkScrubWatermarkFile(stateDir, filename, doc, digest);
+        if (status === "clean") cleanFiles.push(filename);
+        else if (status === "dirty") scanFiles.push(filename);
+      }
+      if (scanFiles.length === 0) return { databases: cleanFiles.length, rows: 0 };
+    }
+    const { requests, inviteTokens } = collectHistoricalCredentials(scanFiles, Boolean(options.processUserText));
     // A different entry or document revision can echo a token without its invitation.
     const knownInvites = historicalInvitePatterns(inviteTokens);
     const withoutInvites = (text: string): string => {
@@ -782,9 +761,13 @@ export async function scrubStoredConversationSecrets(
       for (const pattern of knownInvites) safe = safe.replace(pattern, REDACTED);
       return safe;
     };
-    const cleanupOptions = knownInvites.length ? { ...options, isKnownSecret: (text: string) =>
-      knownInvites.some((pattern) => text.search(pattern) >= 0) || Boolean(options.isKnownSecret?.(text)) } : options;
-    const sealer = options.vault ? new SettingsSecretSealer({ ...options, vault: options.vault }, withoutInvites) : undefined;
+    let discoveredSecrets = false;
+    const trackedOptions: CredentialSealingOptions = digest && options.rememberSecrets
+      ? { ...options, rememberSecrets: (vals) => { if (vals.length) discoveredSecrets = true; options.rememberSecrets!(vals); } }
+      : options;
+    const cleanupOptions = knownInvites.length ? { ...trackedOptions, isKnownSecret: (text: string) =>
+      knownInvites.some((pattern) => text.search(pattern) >= 0) || Boolean(trackedOptions.isKnownSecret?.(text)) } : trackedOptions;
+    const sealer = trackedOptions.vault ? new SettingsSecretSealer({ ...trackedOptions, vault: trackedOptions.vault }, withoutInvites) : undefined;
     if (options.processUserText) {
       const toArchive = new Map<string, string>();
       for (const request of requests) {
@@ -801,12 +784,25 @@ export async function scrubStoredConversationSecrets(
       for (const [requestId, text] of toArchive) await options.processUserText(text, requestId);
     }
     if (inviteTokens.size) invalidateDeviceInvitationSearchIndex(stateDir);
-    for (const filename of files) {
+    const scrubTargets = digest && (inviteTokens.size > 0 || requests.length > 0) ? files : scanFiles;
+    const scrubbed = new Set<string>();
+    for (const filename of scrubTargets) {
       if (!fs.existsSync(filename) || fs.statSync(filename).size === 0) continue;
       rows += await scrubDatabase(filename, (text) => redact(withoutInvites(text)), sealer, cleanupOptions);
+      scrubbed.add(filename);
       databases++;
     }
-    return { databases, rows };
+    if (digest && discoveredSecrets && scrubTargets !== files) {
+      for (const filename of cleanFiles) {
+        if (scrubbed.has(filename) || !fs.existsSync(filename) || fs.statSync(filename).size === 0) continue;
+        rows += await scrubDatabase(filename, (text) => redact(withoutInvites(text)), sealer, cleanupOptions);
+        scrubbed.add(filename);
+        databases++;
+      }
+    }
+    const skippedClean = cleanFiles.filter((f) => !scrubbed.has(f)).length;
+    if (digest) recordScrubWatermark(stateDir, [...cleanFiles, ...scrubbed], digest);
+    return { databases: databases + skippedClean, rows };
   } catch {
     // SQLite/JSON diagnostics may embed stored text; the caller receives only a safe readiness failure.
     throw Object.assign(new Error("未能安全清理对话中的凭据，请确认没有其他 Kulo 进程占用本地记录。"), { code: "credential_history_unavailable" });
@@ -823,75 +819,58 @@ export const BUILTIN_MEMORY_REDACTION_PENDING_FILE = "memory.sqlite.redaction-pe
 export async function scrubBuiltinMemorySecrets(
   stateDir: string,
   redact: (text: string) => string,
-  options: { isKnownSecret?: (text: string) => boolean } = {},
+  options: { isKnownSecret?: (text: string) => boolean; watermark?: ScrubWatermarkOptions } = {},
 ): Promise<{ deletedRows: number }> {
   const dbPath = path.join(stateDir, "memory.sqlite");
   const markerPath = path.join(stateDir, BUILTIN_MEMORY_REDACTION_PENDING_FILE);
   const hadPendingMarker = fs.existsSync(markerPath);
+  const digest = options.watermark?.secretsDigest;
+  if (digest && !hadPendingMarker) {
+    const status = checkScrubWatermarkFile(stateDir, dbPath, readScrubWatermark(stateDir), digest);
+    if (status === "skip") { try { fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ } return { deletedRows: 0 }; }
+    if (status === "clean") return { deletedRows: 0 };
+  }
   if (!fs.existsSync(dbPath) || fs.statSync(dbPath).size === 0) {
     try { fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
     return { deletedRows: 0 };
   }
+  if (!fs.lstatSync(dbPath).isFile()) throw new Error("Built-in memory storage must be a regular file");
   const database = new DatabaseSync(dbPath);
   let deletedRows = 0;
   try {
-    database.exec("PRAGMA busy_timeout = 5000;");
-    database.exec("PRAGMA secure_delete = ON;");
+    database.exec("PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;");
     const integrity = database.prepare("PRAGMA quick_check").get() as { quick_check?: string } | undefined;
     if (integrity?.quick_check !== "ok") throw new Error("Built-in memory storage integrity check failed");
-    const hasMemories = Boolean(
-      database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memories'").get(),
-    );
+    const hasMemories = Boolean(database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memories'").get());
     if (hasMemories) {
-      const hasFts = Boolean(
-        database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memories_fts'").get(),
-      );
-      if (hasFts) {
-        try { database.exec("INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);"); } catch { /* older sqlite */ }
-      }
+      const hasFts = Boolean(database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memories_fts'").get());
+      if (hasFts) { try { database.exec("INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1);"); } catch { /* older sqlite */ } }
       const matchedIds: string[] = [];
       for (const row of database.prepare("SELECT id, content FROM memories").iterate() as Iterable<{ id: string; content: string }>) {
         const text = String(row.content ?? "");
-        const hasSecret =
-          redact(text) !== text ||
-          redactSensitiveText(text) !== text ||
-          redactDeviceInvitationText(text) !== text ||
-          Boolean(options.isKnownSecret?.(text));
-        if (hasSecret) matchedIds.push(String(row.id));
+        if (redact(text) !== text || redactSensitiveText(text) !== text || redactDeviceInvitationText(text) !== text || Boolean(options.isKnownSecret?.(text))) {
+          matchedIds.push(String(row.id));
+        }
       }
       const needsCompact = matchedIds.length > 0 || hadPendingMarker;
-      if (needsCompact && !hadPendingMarker) {
-        fs.writeFileSync(markerPath, `${Date.now()}\n`, { mode: 0o600 });
-      }
+      if (needsCompact && !hadPendingMarker) fs.writeFileSync(markerPath, `${Date.now()}\n`, { mode: 0o600 });
       if (matchedIds.length > 0 || (hasFts && hadPendingMarker)) {
         database.exec("BEGIN IMMEDIATE;");
         try {
           if (matchedIds.length > 0) {
             const del = database.prepare("DELETE FROM memories WHERE id = ?");
             const delFts = hasFts ? database.prepare("DELETE FROM memories_fts WHERE memory_id = ?") : null;
-            for (const id of matchedIds) {
-              del.run(id);
-              delFts?.run(id);
-            }
+            for (const id of matchedIds) { del.run(id); delFts?.run(id); }
           }
-          if (hasFts) {
-            database.exec("DELETE FROM memories_fts WHERE memory_id NOT IN (SELECT id FROM memories)");
-          }
+          if (hasFts) database.exec("DELETE FROM memories_fts WHERE memory_id NOT IN (SELECT id FROM memories)");
           database.exec("COMMIT;");
           deletedRows = matchedIds.length;
-        } catch (err) {
-          try { database.exec("ROLLBACK;"); } catch { /* ignore */ }
-          throw err;
-        }
+        } catch (err) { try { database.exec("ROLLBACK;"); } catch { /* ignore */ } throw err; }
       }
-      if (needsCompact) {
-        database.exec("VACUUM;");
-        database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      }
+      if (needsCompact) { database.exec("VACUUM;"); database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); }
     }
-  } finally {
-    database.close();
-  }
+  } finally { database.close(); }
   try { fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
+  if (digest) recordScrubWatermark(stateDir, [dbPath], digest);
   return { deletedRows };
 }

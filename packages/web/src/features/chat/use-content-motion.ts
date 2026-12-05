@@ -1,21 +1,70 @@
-import { createElement, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createElement, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 
-export function useReducedContentMotion(): boolean {
-  const [reduced, setReduced] = useState(false);
-  useEffect(() => {
-    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const update = () => setReduced(query.matches || document.documentElement.dataset.reduceMotion === "true");
-    const observer = new MutationObserver(update);
-    update();
-    query.addEventListener("change", update);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-reduce-motion"] });
-    return () => { query.removeEventListener("change", update); observer.disconnect(); };
-  }, []);
-  return reduced;
+const reducedMotionListeners = new Set<() => void>();
+let reducedMotionQuery: MediaQueryList | null = null;
+let reducedMotionObserver: MutationObserver | null = null;
+let reducedMotionSnapshot = false;
+
+function readReducedMotion(): boolean {
+  if (typeof document === "undefined" || typeof window === "undefined") return false;
+  const queryMatches = reducedMotionQuery
+    ? reducedMotionQuery.matches
+    : typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return document.documentElement.dataset.reduceMotion === "true" || queryMatches;
 }
 
-function hasReducedMotion(): boolean {
-  return document.documentElement.dataset.reduceMotion === "true" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+function notifyReducedMotion(): void {
+  const next = readReducedMotion();
+  if (next === reducedMotionSnapshot) return;
+  reducedMotionSnapshot = next;
+  for (const listener of reducedMotionListeners) listener();
+}
+
+function subscribeReducedMotion(listener: () => void): () => void {
+  reducedMotionListeners.add(listener);
+  if (reducedMotionListeners.size === 1 && typeof document !== "undefined" && typeof window !== "undefined") {
+    reducedMotionQuery = typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
+    reducedMotionSnapshot = readReducedMotion();
+    reducedMotionQuery?.addEventListener("change", notifyReducedMotion);
+    if (typeof MutationObserver !== "undefined") {
+      reducedMotionObserver = new MutationObserver(notifyReducedMotion);
+      reducedMotionObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-reduce-motion"],
+      });
+    }
+  }
+  return () => {
+    reducedMotionListeners.delete(listener);
+    if (reducedMotionListeners.size === 0) {
+      reducedMotionQuery?.removeEventListener("change", notifyReducedMotion);
+      reducedMotionQuery = null;
+      reducedMotionObserver?.disconnect();
+      reducedMotionObserver = null;
+    }
+  };
+}
+
+function getReducedMotionSnapshot(): boolean {
+  return reducedMotionListeners.size > 0 ? reducedMotionSnapshot : readReducedMotion();
+}
+
+function getReducedMotionServerSnapshot(): boolean {
+  return false;
+}
+
+export function getReducedContentMotion(): boolean {
+  return readReducedMotion();
+}
+
+export function useReducedContentMotion(): boolean {
+  return useSyncExternalStore(
+    subscribeReducedMotion,
+    getReducedMotionSnapshot,
+    getReducedMotionServerSnapshot,
+  );
 }
 
 /** The wrapper owns completion, so a child's animation cannot remove its card. */
@@ -37,24 +86,27 @@ export function useContentMotion(ref: RefObject<HTMLElement | null>, { present, 
     const initial = first.current; first.current = false;
     if (!present) for (const media of node.querySelectorAll("audio, video")) (media as HTMLMediaElement).pause();
     const wasAnimating = animations.current.length > 0;
-    const previousHeight = interruptedFrame.current?.height ?? node.getBoundingClientRect().height;
-    const previousOpacity = interruptedFrame.current?.opacity ?? getComputedStyle(node).opacity;
+    const interrupted = interruptedFrame.current;
     interruptedFrame.current = null;
+    const shouldReduce = reduced || readReducedMotion() || typeof node.animate !== "function";
+    const willAnimateEnter = present && !shouldReduce && ((initial && animateEntry) || wasAnimating);
+    const willAnimateExit = !present && !shouldReduce && animateExit;
+    const needsPriorFrame = willAnimateExit || (willAnimateEnter && wasAnimating);
+    const previousHeight = needsPriorFrame ? (interrupted?.height ?? node.getBoundingClientRect().height) : 0;
+    const previousOpacity = needsPriorFrame ? (interrupted?.opacity ?? getComputedStyle(node).opacity) : "1";
     for (const animation of animations.current) animation.cancel();
     animations.current = [];
-    if (reduced || hasReducedMotion() || !present && !animateExit || typeof node.animate !== "function") {
+    if (shouldReduce || (!present && !animateExit)) {
       if (!present) exited.current?.();
       return;
     }
-    if (present) {
-      if ((initial && animateEntry) || wasAnimating) {
-        const opacity = node.animate([{ opacity: wasAnimating ? previousOpacity : 0 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
-        const next = [opacity];
-        if (wasAnimating) next.push(node.animate([{ height: `${previousHeight}px` }, { height: `${node.scrollHeight}px` }], { duration: 200, easing: "cubic-bezier(.25,.46,.45,.94)" }));
-        animations.current = next;
-        Promise.all(next.map((animation) => animation.finished)).then(() => { if (desired.current) animations.current = []; }, () => {});
-      }
-    } else {
+    if (willAnimateEnter) {
+      const opacity = node.animate([{ opacity: wasAnimating ? previousOpacity : 0 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
+      const next = [opacity];
+      if (wasAnimating) next.push(node.animate([{ height: `${previousHeight}px` }, { height: `${node.scrollHeight}px` }], { duration: 200, easing: "cubic-bezier(.25,.46,.45,.94)" }));
+      animations.current = next;
+      Promise.all(next.map((animation) => animation.finished)).then(() => { if (desired.current) animations.current = []; }, () => {});
+    } else if (willAnimateExit) {
       const opacity = node.animate([{ opacity: previousOpacity }, { opacity: 0 }], { duration: 100, easing: "ease-out", fill: "forwards" });
       const height = node.animate([{ height: `${previousHeight}px`, marginBlock: getComputedStyle(node).marginBlock }, { height: "0px", marginBlock: "0px" }], { duration: 200, easing: "cubic-bezier(.25,.46,.45,.94)", fill: "forwards" });
       animations.current = [opacity, height];
@@ -88,8 +140,9 @@ export function useContentResize(ref: RefObject<HTMLElement | null>, changeKey: 
     running.current?.cancel(); running.current = null;
     if (!node || previous.current === undefined) return;
     const from = previous.current; previous.current = undefined;
+    if (reduced || readReducedMotion() || typeof node.animate !== "function") return;
     const to = node.getBoundingClientRect().height;
-    if (reduced || hasReducedMotion() || typeof node.animate !== "function" || from === to) return;
+    if (from === to) return;
     const animation = node.animate([{ height: `${from}px`, maxHeight: `${from}px` }, { height: `${to}px`, maxHeight: `${to}px` }], { duration: 200, easing: "cubic-bezier(.25,.46,.45,.94)" });
     running.current = animation;
     return () => { animation.cancel(); };

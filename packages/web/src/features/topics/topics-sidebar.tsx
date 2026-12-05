@@ -1,5 +1,5 @@
 import { useI18n } from "../../kulo-i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Popover,
@@ -21,12 +21,11 @@ import { useVoiceWorkspace } from "../voice/voice-context";
 import { hasSidebarVoiceCall } from "../voice/voice-call-panel";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
-import { SETTINGS_MODULES, type SettingsModuleId } from "../../kulo-settings";
-import { settingsModuleTitle } from "../settings/settings-helpers";
+import { SETTINGS_MODULES, settingsModuleTitle, type SettingsModuleId } from "../settings/settings-helpers";
 import { ConversationModelSettings } from "./conversation-model-settings";
 import { UsageStatsPopover } from "./usage-stats-popover";
 import { TopicRow, type TopicRowActivity } from "./topic-row";
-import { topicNotifications } from "./topic-activity";
+import { EMPTY_TOPIC_NOTIFICATIONS, indexTopicNotifications } from "./topic-activity";
 import { ProjectsSidebar } from "../projects/projects-sidebar";
 import { ordinaryTopics, unfinishedTicket, type ProjectNavigationRequest, type UpdateProjectCollection } from "../projects/project-model";
 
@@ -120,7 +119,8 @@ export function TopicsSidebar({
   const { t, language } = useI18n();
   const voice = useVoiceWorkspace();
   const sidebarRef = useRef<HTMLDivElement>(null);
-  const activeProjectId = currentProjectId ?? topics.find((topic) => topic.id === activeTopicId)?.projectId;
+  const activeTopic = useMemo(() => topics.find((topic) => topic.id === activeTopicId), [topics, activeTopicId]);
+  const activeProjectId = currentProjectId ?? activeTopic?.projectId;
   const [sideTab, setSideTab] = useState<"topics" | "projects">(() => activeProjectId || projectNavigation ? "projects" : "topics");
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>(() => projectNavigation?.projectId ?? activeProjectId ?? undefined);
   const selectedProject = projects.find((project) => project.id === selectedProjectId && !project.deletedAt);
@@ -175,6 +175,8 @@ export function TopicsSidebar({
     }).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   }, [topics, searchQuery]);
 
+  const notificationsByTopic = useMemo(() => indexTopicNotifications(tickets), [tickets]);
+
   const confirmDelete = async () => {
     if (!deleteTarget || deleting) return;
     const index = filteredTopics.findIndex((topic) => topic.id === deleteTarget.id);
@@ -202,6 +204,23 @@ export function TopicsSidebar({
       if (restoreAfterArchive) focusSurvivingTopic(nextTopicId);
     });
   };
+
+  const rowCallbacksRef = useRef({ onSelectTopic, patchTopicFromList });
+  rowCallbacksRef.current = { onSelectTopic, patchTopicFromList };
+  const handleSelectTopic = useCallback((topicId: string) => {
+    rowCallbacksRef.current.onSelectTopic(topicId);
+  }, []);
+  const handlePatchTopic = useCallback(
+    (patch: { title?: string; pinned?: boolean; archived?: boolean }, topic: TopicSummary) => {
+      rowCallbacksRef.current.patchTopicFromList(topic, patch);
+    },
+    [],
+  );
+  const handleRequestDeleteTopic = useCallback((topic: TopicSummary) => {
+    setDeleteError(undefined);
+    setDeleteNeedsStop(false);
+    setDeleteTarget(topic);
+  }, []);
 
   useEffect(() => {
     if (!activeProjectId) return;
@@ -234,7 +253,7 @@ export function TopicsSidebar({
             live={agentLive}
             activityScope={activeTopicId}
             tickets={tickets}
-            mainChatSelected={!settingsMode && !projectedTicketId && Boolean(topics.find((topic) => topic.id === activeTopicId)?.master)}
+            mainChatSelected={!settingsMode && !projectedTicketId && Boolean(activeTopic?.master)}
             onAgentClick={onAgentClick}
             onOpenCallTopic={onSelectTopic}
             onCallClosed={settingsMode ? () => {
@@ -309,16 +328,18 @@ export function TopicsSidebar({
                 aria-label={t("话题列表", "Topics")}
               >
                 {filteredTopics.map((topic) => {
+                  const counts = notificationsByTopic.get(topic.id) ?? EMPTY_TOPIC_NOTIFICATIONS;
                   return (
                     <TopicRow
                       key={topic.id}
                       topic={topic}
                       selected={topic.id === activeTopicId && !projectedTicketId}
-                      {...topicNotifications(tickets, topic.id)}
+                      attentionCount={counts.attentionCount}
+                      failureCount={counts.failureCount}
                       activity={topicActivity[topic.id]}
-                      onSelect={() => onSelectTopic(topic.id)}
-                      onPatch={(patch) => patchTopicFromList(topic, patch)}
-                      onRequestDelete={() => { setDeleteError(undefined); setDeleteNeedsStop(false); setDeleteTarget(topic); }}
+                      onSelect={handleSelectTopic}
+                      onPatch={handlePatchTopic}
+                      onRequestDelete={handleRequestDeleteTopic}
                     />
                   );
                 })}
@@ -332,12 +353,14 @@ export function TopicsSidebar({
             </Tabs.Panel>
 
             <Tabs.Panel id="projects" shouldForceMount className="mt-0 flex min-h-0 flex-1 flex-col gap-2 p-0 data-[inert=true]:hidden">
-              <ProjectsSidebar projects={projects} topics={topics} tickets={tickets} topicActivity={topicActivity} envs={envs} connected={connected}
-                creating={creatingProject} onCreatingChange={setCreatingProject}
-                selectedProjectId={selectedProjectId} onSelectedProjectChange={setSelectedProjectId} query={projectQuery} onQueryChange={setProjectQuery}
-                activeTopicId={activeTopicId} projectedTicketId={projectedTicketId} onCreateTopic={onCreateTopic} onSelectTopic={onSelectTopic}
-                projectNavigation={projectNavigation} onProjectNavigationHandled={onProjectNavigationHandled} onPatchTopic={onPatchTopic} onRequestDeleteTopic={(topic) => { setDeleteError(undefined); setDeleteNeedsStop(false); setDeleteTarget(topic); }}
-                onProjectsChange={onProjectsChange} onTopicsChange={onTopicsChange} onManageDevices={() => { onSelectSettingsModule("machines"); onEnterSettings(); }} />
+              {sideTab === "projects" ? (
+                <ProjectsSidebar projects={projects} topics={topics} tickets={tickets} topicActivity={topicActivity} envs={envs} connected={connected}
+                  creating={creatingProject} onCreatingChange={setCreatingProject}
+                  selectedProjectId={selectedProjectId} onSelectedProjectChange={setSelectedProjectId} query={projectQuery} onQueryChange={setProjectQuery}
+                  activeTopicId={activeTopicId} projectedTicketId={projectedTicketId} onCreateTopic={onCreateTopic} onSelectTopic={onSelectTopic}
+                  projectNavigation={projectNavigation} onProjectNavigationHandled={onProjectNavigationHandled} onPatchTopic={onPatchTopic} onRequestDeleteTopic={handleRequestDeleteTopic}
+                  onProjectsChange={onProjectsChange} onTopicsChange={onTopicsChange} onManageDevices={() => { onSelectSettingsModule("machines"); onEnterSettings(); }} />
+              ) : null}
             </Tabs.Panel>
           </Tabs>
 

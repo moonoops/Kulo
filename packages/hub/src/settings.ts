@@ -22,7 +22,6 @@ import {
   validateImageModelProfile,
   VertexConfigError,
   type AgentExpressionState,
-  type CompactionConfig,
   type CustomModelConfig,
   type CustomProviderApi,
   type CustomProviderConfig,
@@ -67,14 +66,19 @@ import {
   applyRolesBlockUpdate,
   assertConversationModelSelection,
   bindingFromExternalClient,
+  clampInt,
   cleanupRemovedRoleModels,
   configuredModel,
   isValidThinkingSelection,
+  normalizeCompactionConfig,
   normalizeRoleThinkingSelections,
+  parseMainBrainConfig,
+  resolveMainBrainBlockUpdate,
   syncExternalClientsInSettings,
+  validateMainBrainConfig,
 } from "./settings-roles.js";
 
-export { bindingFromExternalClient, normalizeExecutorConfig, SettingsUpdateError, syncExternalClientsInSettings };
+export { bindingFromExternalClient, normalizeExecutorConfig, parseMainBrainConfig, SettingsUpdateError, syncExternalClientsInSettings, validateMainBrainConfig };
 
 const VALID_CUSTOM_APIS = new Set<CustomProviderApi>(CUSTOM_PROVIDER_APIS);
 
@@ -370,23 +374,6 @@ function sanitizeSubscriptionModels(raw: unknown): Record<string, CustomModelCon
   return groups;
 }
 
-function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
-  const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(n)));
-}
-
-function normalizeCompactionConfig(raw: unknown, fallback = DEFAULT_COMPACTION_CONFIG): CompactionConfig {
-  if (!raw || typeof raw !== "object") return { ...fallback };
-  const obj = raw as Record<string, unknown>;
-  return {
-    enabled: obj.enabled !== undefined ? Boolean(obj.enabled) : fallback.enabled,
-    reserveTokens: clampInt(obj.reserveTokens, fallback.reserveTokens, 1024, 256_000),
-    keepRecentTokens: clampInt(obj.keepRecentTokens, fallback.keepRecentTokens, 2048, 512_000),
-    backgroundTokens: clampInt(obj.backgroundTokens, fallback.backgroundTokens, 4096, 1_000_000),
-  };
-}
-
 function sanitizeCustomProviders(raw: unknown): CustomProviderConfig[] {
   if (!Array.isArray(raw)) return [];
   const seenIds = new Set<string>();
@@ -472,6 +459,7 @@ function normalizeModelConfig(raw: unknown): ModelGatewayConfig {
     ? sanitizeCustomModelList(obj.gatewayModels, apiMode)
     : undefined;
   const subscriptionModels = sanitizeSubscriptionModels(obj.subscriptionModels);
+  const mainBrain = parseMainBrainConfig(obj.mainBrain);
   const gatewayDisabled =
     Boolean(obj.gatewayDisabled) && defaultProvider !== "kulo-gateway";
 
@@ -485,6 +473,7 @@ function normalizeModelConfig(raw: unknown): ModelGatewayConfig {
       typeof obj.thinkingLevel === "string" ? obj.thinkingLevel : undefined,
       "medium",
     ),
+    ...(mainBrain ? { mainBrain } : {}),
     contextWindow,
     compaction,
     customProviders,
@@ -1040,6 +1029,7 @@ export function applySettingsBlockUpdate(
             ? doc.model.apiKey
             : undefined;
 
+      const mainBrain = resolveMainBrainBlockUpdate(val, prevModel.mainBrain, doc.externalClients);
       const nextModel: ModelGatewayConfig = {
         baseUrl,
         apiMode,
@@ -1047,6 +1037,7 @@ export function applySettingsBlockUpdate(
         ...(defaultProvider !== undefined ? { defaultProvider } : {}),
         defaultModel,
         thinkingLevel,
+        ...(mainBrain ? { mainBrain } : {}),
         contextWindow,
         compaction,
         customProviders,
@@ -1075,7 +1066,9 @@ export function applySettingsBlockUpdate(
       const rolesCleaned = cleanupRemovedRoleModels(doc.roles, prevModel, doc.model);
       const rolesThinkingNormalized = normalizeRoleThinkingSelections(doc.roles, doc.model);
       if (rolesCleaned || rolesThinkingNormalized) doc.revisions.roles += 1;
-      summary = `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
+      summary = mainBrain
+        ? `更新主对话模型（Antigravity/${mainBrain.modelId}）`
+        : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
       break;
     }
 

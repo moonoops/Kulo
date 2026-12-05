@@ -10,7 +10,7 @@ export interface DesktopTrayMenuOptions {
 
 export function createDesktopTrayMenuTemplate(options: DesktopTrayMenuOptions): MenuItemConstructorOptions[] {
   return [
-    { label: "显示 Kulo", click: options.onFocusWindow },
+    { label: `显示 ${options.appName}`, click: options.onFocusWindow },
     { label: "新建话题", click: options.onNewTopic },
     { label: "设置…", click: options.onOpenSettings },
     { type: "separator" },

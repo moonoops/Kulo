@@ -1,5 +1,5 @@
 import { useI18n } from "../../kulo-i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Disclosure, Dropdown, Input, Label, Modal, Separator, Spinner, TextField } from "@heroui/react";
 import type { DeviceInterconnectionView, EnvNodeDescriptor, ProjectView, TicketCardView, TopicSummary } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
@@ -8,9 +8,11 @@ import { KuloApiError, kuloRest } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { deviceApi } from "../settings/device-api";
 import { TopicRow, type TopicRowActivity } from "../topics/topic-row";
-import { topicNotifications } from "../topics/topic-activity";
+import { EMPTY_TOPIC_NOTIFICATIONS, indexTopicNotifications } from "../topics/topic-activity";
 import { CreateProjectDialog } from "./create-project-dialog";
-import { ALL_PROJECT_DEVICES, initialProjectDevice, projectDevices, projectTickets, topicsForProject, unfinishedTicket, type ProjectNavigationRequest, type UpdateProjectCollection } from "./project-model";
+import { ALL_PROJECT_DEVICES, initialProjectDevice, projectDevices, projectTickets, unfinishedTicket, type ProjectNavigationRequest, type UpdateProjectCollection } from "./project-model";
+
+const EMPTY_TOPICS: readonly TopicSummary[] = [];
 
 const filterKey = "kulo:projects:device";
 const expandedKey = "kulo:projects:expanded";
@@ -153,6 +155,35 @@ export function ProjectsSidebar({ projects, topics, tickets, topicActivity = {},
     return () => cancelAnimationFrame(frame);
   }, [projectNavigation]);
 
+  const topicsByProject = useMemo(() => {
+    const map = new Map<string, TopicSummary[]>();
+    for (const topic of topics) {
+      if (topic.deletedAt || !topic.projectId) continue;
+      const list = map.get(topic.projectId);
+      if (list) list.push(topic);
+      else map.set(topic.projectId, [topic]);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+    }
+    return map;
+  }, [topics]);
+  const notificationsByTopic = useMemo(() => indexTopicNotifications(tickets), [tickets]);
+  const rowCallbacksRef = useRef({ onSelectTopic, onPatchTopic, onRequestDeleteTopic });
+  rowCallbacksRef.current = { onSelectTopic, onPatchTopic, onRequestDeleteTopic };
+  const handleSelectTopic = useCallback((topicId: string) => {
+    rowCallbacksRef.current.onSelectTopic(topicId);
+  }, []);
+  const handlePatchTopic = useCallback(
+    (patch: { title?: string; pinned?: boolean; archived?: boolean }, topic: TopicSummary) => {
+      void rowCallbacksRef.current.onPatchTopic(topic.id, patch);
+    },
+    [],
+  );
+  const handleRequestDeleteTopic = useCallback((topic: TopicSummary) => {
+    rowCallbacksRef.current.onRequestDeleteTopic(topic);
+  }, []);
+
   const selectedDevice = devices.find((device) => device.id === deviceFilter);
   const isCurrentDevice = (id: string) => Boolean(resolvedCurrentDeviceId && id === resolvedCurrentDeviceId);
   const label = (id: string, name: string) => formatDeviceLabel(name, isCurrentDevice(id));
@@ -162,18 +193,36 @@ export function ProjectsSidebar({ projects, topics, tickets, topicActivity = {},
   const selectedDeviceTitle = selectedDevice
     ? `${selectedDeviceLabel} · ${selectedDevice.online ? t("在线", "Online") : t("离线", "Offline")}`
     : selectedDeviceLabel;
-  const matchingProjects = projects.filter((project) => !project.deletedAt && (deviceFilter === undefined || deviceFilter === ALL_PROJECT_DEVICES || project.deviceId === deviceFilter))
-    .filter((project) => !query.trim() || project.name.toLowerCase().includes(query.trim().toLowerCase()) || topicsForProject(topics, project.id).some((topic) => topic.title.toLowerCase().includes(query.trim().toLowerCase())))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const normalizedQuery = query.trim().toLowerCase();
+  const matchingProjects = useMemo(
+    () => projects
+      .filter((project) => !project.deletedAt && (deviceFilter === undefined || deviceFilter === ALL_PROJECT_DEVICES || project.deviceId === deviceFilter))
+      .filter((project) => !normalizedQuery
+        || project.name.toLowerCase().includes(normalizedQuery)
+        || (topicsByProject.get(project.id) ?? EMPTY_TOPICS).some((topic) => topic.title.toLowerCase().includes(normalizedQuery)))
+      .sort((a, b) => b.updatedAt - a.updatedAt),
+    [projects, deviceFilter, normalizedQuery, topicsByProject],
+  );
   const visibleProjectIds = matchingProjects.map((project) => project.id).join("\0");
   useEffect(() => {
     if (matchingProjects.some((project) => project.id === selectedProjectId)) return;
     onSelectedProjectChange(matchingProjects.find((project) => project.id === activeProjectId)?.id ?? matchingProjects[0]?.id);
   }, [visibleProjectIds, selectedProjectId, activeProjectId, onSelectedProjectChange]);
 
-  const groups = deviceFilter === ALL_PROJECT_DEVICES || deviceFilter === undefined
-    ? devices.map((device) => ({ device, projects: matchingProjects.filter((project) => project.deviceId === device.id) })).filter((group) => group.projects.length)
-    : [{ device: selectedDevice, projects: matchingProjects }];
+  const groups = useMemo(() => {
+    if (deviceFilter !== ALL_PROJECT_DEVICES && deviceFilter !== undefined) {
+      return [{ device: selectedDevice, projects: matchingProjects }];
+    }
+    const projectsByDevice = new Map<string, ProjectView[]>();
+    for (const project of matchingProjects) {
+      const list = projectsByDevice.get(project.deviceId);
+      if (list) list.push(project);
+      else projectsByDevice.set(project.deviceId, [project]);
+    }
+    return devices
+      .map((device) => ({ device, projects: projectsByDevice.get(device.id) ?? [] }))
+      .filter((group) => group.projects.length);
+  }, [deviceFilter, selectedDevice, matchingProjects, devices]);
   const unfinished = deleteTarget ? projectTickets(deleteTarget.id, topics, tickets).filter(unfinishedTicket) : [];
   const mustStop = unfinished.length > 0 || deleteNeedsStop;
 
@@ -243,10 +292,11 @@ export function ProjectsSidebar({ projects, topics, tickets, topicActivity = {},
           <DevicePresence online={group.device.online} showOnlineText={false} />
         </div>}
         {group.projects.map((project) => {
-          const projectTopics = topicsForProject(topics, project.id);
+          const projectTopics = topicsByProject.get(project.id) ?? EMPTY_TOPICS;
           const archived = Boolean(showArchived[project.id]);
-          const visible = projectTopics.filter((topic) => Boolean(topic.archived) === archived && (!query.trim() || project.name.toLowerCase().includes(query.trim().toLowerCase()) || topic.title.toLowerCase().includes(query.trim().toLowerCase())));
-          const isOpen = Boolean(expanded[project.id]) || Boolean(query.trim());
+          const projectMatchesQuery = Boolean(normalizedQuery && project.name.toLowerCase().includes(normalizedQuery));
+          const visible = projectTopics.filter((topic) => Boolean(topic.archived) === archived && (!normalizedQuery || projectMatchesQuery || topic.title.toLowerCase().includes(normalizedQuery)));
+          const isOpen = Boolean(expanded[project.id]) || Boolean(normalizedQuery);
           return <Disclosure key={project.id} data-project-id={project.id} isExpanded={isOpen} onExpandedChange={(open) => setExpanded((current) => { const next = { ...current, [project.id]: open }; savePreference(expandedKey, next); return next; })} className="flex min-w-0 flex-col">
             <div className="kulo-navigation-row kulo-project-row" data-selected={project.id === selectedProjectId || undefined}>
               <Disclosure.Heading className="min-w-0">
@@ -270,10 +320,23 @@ export function ProjectsSidebar({ projects, topics, tickets, topicActivity = {},
               </Dropdown>
             </div>
             <Disclosure.Content className="kulo-project-content"><Disclosure.Body className="kulo-project-topic-list flex min-w-0 flex-col gap-0 p-0">
-              {visible.map((topic) => <TopicRow key={topic.id} layout="project" topic={topic} selected={topic.id === activeTopicId && !projectedTicketId}
-                activity={topicActivity[topic.id]}
-                {...topicNotifications(tickets, topic.id)}
-                onSelect={() => onSelectTopic(topic.id)} onPatch={(patch) => void onPatchTopic(topic.id, patch)} onRequestDelete={() => onRequestDeleteTopic(topic)} />)}
+              {visible.map((topic) => {
+                const counts = notificationsByTopic.get(topic.id) ?? EMPTY_TOPIC_NOTIFICATIONS;
+                return (
+                  <TopicRow
+                    key={topic.id}
+                    layout="project"
+                    topic={topic}
+                    selected={topic.id === activeTopicId && !projectedTicketId}
+                    activity={topicActivity[topic.id]}
+                    attentionCount={counts.attentionCount}
+                    failureCount={counts.failureCount}
+                    onSelect={handleSelectTopic}
+                    onPatch={handlePatchTopic}
+                    onRequestDelete={handleRequestDeleteTopic}
+                  />
+                );
+              })}
               {visible.length === 0 && <Button variant="ghost" size="sm" className="min-w-0 justify-start gap-2 px-2 font-normal" isDisabled={!connected} onPress={() => void onCreateTopic(project.id)}><KuloIcon name="chat-add" size={16} className="shrink-0" />{t("新建会话", "New conversation")}</Button>}
               {(projectTopics.some((topic) => topic.archived) || archived) && <Button variant="ghost" size="sm" className="self-start px-2 font-normal" onPress={() => setShowArchived((current) => ({ ...current, [project.id]: !archived }))}>{archived ? t("返回活跃会话", "Back to active conversations") : t("已归档会话", "Archived conversations")}</Button>}
             </Disclosure.Body></Disclosure.Content>

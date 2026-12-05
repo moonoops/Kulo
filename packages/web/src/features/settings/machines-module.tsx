@@ -274,6 +274,14 @@ export function MachinesModule({
   >();
   const [confirmError, setConfirmError] = useState<string>();
   const requestRef = useRef<AbortController | null>(null);
+  const viewJsonRef = useRef<string | undefined>(undefined);
+
+  const applyView = useCallback((next: DeviceInterconnectionView) => {
+    const serialized = JSON.stringify(next);
+    if (serialized === viewJsonRef.current) return;
+    viewJsonRef.current = serialized;
+    setView(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (requestRef.current && !requestRef.current.signal.aborted) return;
@@ -282,22 +290,31 @@ export function MachinesModule({
     try {
       const next = await deviceApi.get(controller.signal);
       if (!controller.signal.aborted) {
-        setView(next);
-        setLoadingError(undefined);
+        applyView(next);
+        setLoadingError((cur) => (cur === undefined ? cur : undefined));
       }
     } catch (err) {
       if (!controller.signal.aborted) setLoadingError(err instanceof Error ? err.message : t("读取设备失败", "Failed to load devices"));
     } finally {
       if (requestRef.current === controller) requestRef.current = null;
     }
-  }, []);
+  }, [applyView]);
 
   useEffect(() => {
     if (joinOpen || (busy && confirm?.kind === "leave")) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 3_000);
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      void refresh();
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") void refresh();
+    }, 3_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       requestRef.current?.abort();
     };
   }, [refresh, envs, joinOpen, busy, confirm?.kind]);
@@ -311,7 +328,7 @@ export function MachinesModule({
       requestRef.current?.abort();
       const next = await deviceApi.setEnabled(enabled, force);
       requestRef.current?.abort();
-      setView(next);
+      applyView(next);
       setConfirm(undefined);
       return true;
     } catch (err) {
@@ -389,7 +406,7 @@ export function MachinesModule({
     try {
       const next = await deviceApi.rename(rename.id, name.trim());
       requestRef.current?.abort();
-      setView(next);
+      applyView(next);
       setRename(undefined);
       toast.success(t(`${rename.kind === "local" ? "主机" : "设备"}已重命名`, `${rename.kind === "local" ? "Host" : "Device"} renamed`));
     } catch (err) {
@@ -407,7 +424,7 @@ export function MachinesModule({
     try {
       requestRef.current?.abort();
       const next = await deviceApi.setStandby(device.id, enabled);
-      setView(next);
+      applyView(next);
       setConfirm(undefined);
       toast.success(
         enabled
@@ -538,7 +555,7 @@ export function MachinesModule({
           />
           <JoinDeviceModal open={joinOpen} onClose={() => setJoinOpen(false)} onJoined={handleJoined} />
           {view.canManagePublicAccess && publicAccessDevice && <PublicAccessModal key={publicAccessDevice.id} device={publicAccessDevice} view={view}
-            onClose={() => setPublicAccessId(undefined)} onSaved={(next) => { requestRef.current?.abort(); setView(next); }} />}
+            onClose={() => setPublicAccessId(undefined)} onSaved={(next) => { requestRef.current?.abort(); applyView(next); }} />}
         </>
       )}
       <Modal isOpen={!!rename} onOpenChange={(open) => { if (!open && !busy) setRename(undefined); }}>

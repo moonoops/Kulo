@@ -3,6 +3,19 @@ import { translate as t } from "../../kulo-i18n";
 
 const APP_NOTIFICATION_TITLE = "Kulo";
 
+export const NEUTRAL_HEALTH_SUMMARY_ZH = "你有一条新的健康与训练更新";
+export const NEUTRAL_HEALTH_SUMMARY_EN = "New health & training update";
+
+export function localizeNeutralHealthSummary(
+  text: string | undefined,
+  translateFn: (zh: string, en: string) => string = t,
+): string | undefined {
+  if (text === undefined) return undefined;
+  return text.trim() === NEUTRAL_HEALTH_SUMMARY_ZH
+    ? translateFn(NEUTRAL_HEALTH_SUMMARY_ZH, NEUTRAL_HEALTH_SUMMARY_EN)
+    : text;
+}
+
 export interface FormattedSessionNotification {
   title: string;
   body: string;
@@ -29,9 +42,9 @@ export function formatMainSessionNotification(
     ...(event.soundOverride === true ? { soundOverride: true } : {}),
   };
   if (event.privateContext === true) {
-    return { ...notification, body: t("你有一条新的健康与训练更新", "New health & training update") };
+    return { ...notification, body: t(NEUTRAL_HEALTH_SUMMARY_ZH, NEUTRAL_HEALTH_SUMMARY_EN) };
   }
-  const summary = event.summary?.trim();
+  const summary = localizeNeutralHealthSummary(event.summary?.trim(), t);
   const topicFallback = event.topicId === "root"
     ? undefined
     : event.topicTitle?.trim()

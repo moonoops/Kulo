@@ -42,6 +42,7 @@ import {
 } from "./state.js";
 import { ContentPublicationEntry, KuloUserEntry, UiActionEntry } from "./ui-cards.js";
 import { buildLiveToolActionMeta, classifyToolAction, finalizeToolActionMeta } from "./tool-step-summary.js";
+import { TurnAbortedEntry, formatTurnAbortedDisplayText } from "./turn-aborted.js";
 import { parseUserEntryContent } from "./uploads.js";
 import { VoiceCallSummaryEntry, formatVoiceCallSummaryText } from "./voice-call-summary.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
@@ -82,6 +83,9 @@ export function entryTimestamp(entry: EntryRecord): number | undefined {
   }
   if (RunHealthEscalationEntry.is(entry) && typeof entry.data.at === "number" && Number.isFinite(entry.data.at)) {
     return entry.data.at;
+  }
+  if (TurnAbortedEntry.is(entry) && typeof entry.data.abortedAt === "number" && Number.isFinite(entry.data.abortedAt)) {
+    return entry.data.abortedAt;
   }
   return undefined;
 }
@@ -185,6 +189,15 @@ export function summarizeEntryForInspect(entry: EntryRecord): WorkerInspectEntry
       id,
       kind: "other",
       summary: text,
+      ...(createdAt ? { createdAt } : {}),
+    };
+  }
+
+  if (TurnAbortedEntry.is(entry)) {
+    return {
+      id,
+      kind: "other",
+      summary: formatTurnAbortedDisplayText(entry.data),
       ...(createdAt ? { createdAt } : {}),
     };
   }
@@ -384,6 +397,16 @@ export function extractDisplayMessages(
           ...(createdAt !== undefined ? { createdAt } : {}),
         });
       }
+      continue;
+    }
+
+    if (TurnAbortedEntry.is(entry)) {
+      items.push({
+        id: Number(entry.id),
+        role: "system_note",
+        text: formatTurnAbortedDisplayText(entry.data, redactToolText),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+      });
       continue;
     }
 
@@ -680,14 +703,39 @@ export function extractDisplayMessages(
   });
 }
 
+function resolveCurrentResponseId(entries: readonly EntryRecord[], lastBoundaryIdx: number): number | undefined {
+  let currentResponseId = lastBoundaryIdx >= 0 ? Number(entries[lastBoundaryIdx]!.id) : undefined;
+  for (let i = lastBoundaryIdx + 1; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (TurnAbortedEntry.is(entry)) {
+      currentResponseId = undefined;
+      continue;
+    }
+    if (!AssistantEntry.is(entry)) continue;
+    const message = entry.model?.[0];
+    if (message?.role !== "assistant") continue;
+    currentResponseId ??= Number(entry.id);
+    if (message.stopReason !== "toolUse" && !message.content.some((part) => part.type === "toolCall")) {
+      currentResponseId = undefined;
+    }
+  }
+  return currentResponseId;
+}
+
 export function extractLiveState(
   view: ConversationView,
   responseEntries: readonly EntryRecord[] = view.entries,
 ): LiveStreamState {
   const live = view.docs["pi.live"] as LiveState | undefined;
   const inbox = view.docs["pi.inbox"] as { items?: unknown[] } | undefined;
-  const lastInput = [...responseEntries].reverse().find(isRecoveryInputBoundary);
-  if (lastInput && WorkerRecoveryEntry.is(lastInput)) {
+  let lastBoundaryIdx = -1;
+  for (let i = responseEntries.length - 1; i >= 0; i--) {
+    if (isRecoveryInputBoundary(responseEntries[i]!)) {
+      lastBoundaryIdx = i;
+      break;
+    }
+  }
+  if (lastBoundaryIdx >= 0 && WorkerRecoveryEntry.is(responseEntries[lastBoundaryIdx]!)) {
     return {
       busy: Boolean(live?.run),
       activeTools: [],
@@ -737,10 +785,10 @@ export function extractLiveState(
     streamingText = sanitizeMarkdownTrackingLinks(rawStreamingText);
   }
 
-  const { currentResponseId } = resolveResponseContext(responseEntries);
+  const currentResponseId = live?.run ? resolveCurrentResponseId(responseEntries, lastBoundaryIdx) : undefined;
   return {
     busy: Boolean(live?.run),
-    ...(live?.run && currentResponseId !== undefined ? { responseId: currentResponseId } : {}),
+    ...(currentResponseId !== undefined ? { responseId: currentResponseId } : {}),
     ...(streamingText ? { streamingText } : {}),
     ...(streamingThinking ? { streamingThinking } : {}),
     activeTools,

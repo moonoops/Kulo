@@ -66,18 +66,48 @@ import {
 import { assertRecoveryGuard } from "./task-recovery.js";
 import { validateReviewTargetTicket } from "./ticket-review-pack.js";
 import {
-  admitDispatchInTx,
-  bindDispatchedAttachments,
-  checkDispatchAdmission,
-  findPendingMergeBlocker,
-  parseDispatchSchedule,
-  resolveDispatchAgentAndEnv,
-  resolveDispatchDomain,
-  resolveDispatchWorkspaceAndModel,
-  type DispatchSourceContext,
+  admitDispatchInTx, bindDispatchedAttachments, checkDispatchAdmission, collectPriorUserTurns, findPendingMergeBlocker,
+  hasModelDispatchOrigin, isModelDispatch, normalizeModelOriginTurn, parseDispatchSchedule, resolveDispatchAgentAndEnv,
+  resolveDispatchDomain, resolveDispatchWorkspaceAndModel, selectOriginTurnControlInputs,
+  type DispatchSourceContext, type DispatchTicketInput, type ModelOriginTurn,
 } from "./ticket-dispatch.js";
-import type { DispatchTicketModelOutcome, DispatchTicketParams } from "./tools-router.js";
+import type { DispatchTicketModelOutcome } from "./tools-router.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
+
+export {
+  MAX_ORIGIN_TURN_INPUT_ENTRY_IDS, hasModelDispatchOrigin, isModelDispatch, isTrustedManualDispatch,
+  normalizeModelOriginTurn, selectOriginTurnControlInputs, type DispatchTicketInput, type ModelOriginTurn,
+} from "./ticket-dispatch.js";
+
+export async function resolveOriginTurnControlInputs(
+  harness: Harness, originTurn: ModelOriginTurn, context: Context, expectedConversationId?: number,
+): Promise<EntryRecord[]> {
+  const normalized = normalizeModelOriginTurn(originTurn, expectedConversationId);
+  if (!normalized) return [];
+  const conversation = await harness.conversation(normalized.conversationId as ConversationId, context);
+  if (!conversation) throw new ProjectError(409, "agent_assignment_source_missing", "无法核对这次任务的原始用户消息，请重新发起指派。");
+  const wanted = new Set(normalized.inputEntryIds);
+  const found = new Map<number, EntryRecord>();
+  const minId = normalized.inputEntryIds[0]!;
+  const maxId = normalized.inputEntryIds[normalized.inputEntryIds.length - 1]!;
+  const collect = (items: readonly EntryRecord[]) => {
+    for (const item of items) {
+      const id = Number(item.id);
+      if (wanted.has(id) && Number(item.conversationId) === normalized.conversationId) found.set(id, item);
+    }
+  };
+  if (maxId - minId + 1 <= 200) {
+    collect((await conversation.entries({ minEntryId: minId as EntryId, maxEntryId: maxId as EntryId }, 200, undefined, context)).items);
+  } else {
+    for (const id of normalized.inputEntryIds) {
+      collect((await conversation.entries({ minEntryId: id as EntryId, maxEntryId: id as EntryId }, 1, undefined, context)).items);
+    }
+  }
+  if (found.size !== wanted.size) throw new ProjectError(409, "origin_turn_entries_missing", "无法核对任务来源回合的输入消息。");
+  const inputs = selectOriginTurnControlInputs([...found.values()]);
+  if (!inputs.length) throw new ProjectError(409, "agent_assignment_source_missing", "无法核对这次任务的原始用户消息，请重新发起指派。");
+  return inputs;
+}
 
 function cloneJson<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T;
@@ -125,14 +155,14 @@ export class TicketDispatchService {
 
   /** Dispatch a durable Worker Ticket onto Kulo's table. */
   async dispatchTicket(
-    params: DispatchTicketParams,
+    params: DispatchTicketInput,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<TicketCardView> {
     return (await this.#dispatchTicketInternal(params, context)).card;
   }
 
   async #dispatchTicketInternal(
-    params: DispatchTicketParams,
+    params: DispatchTicketInput,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<{
     card: TicketCardView;
@@ -155,7 +185,13 @@ export class TicketDispatchService {
     } = this.#deps;
 
     params = redactCredentialData(params, (text) => connectionManager.redact(text));
-    const inputs = await turnContext.currentControlInputs(params.originConversationId, context, params.originToolTaskId);
+    const normalizedTurn = normalizeModelOriginTurn(params.originTurn, params.originConversationId, params.originToolTaskId);
+    if (normalizedTurn) {
+      params = { ...params, originConversationId: normalizedTurn.conversationId, originTurn: normalizedTurn };
+    }
+    const inputs = normalizedTurn
+      ? await resolveOriginTurnControlInputs(harness, normalizedTurn, context, params.originConversationId)
+      : await turnContext.currentControlInputs(params.originConversationId, context, params.originToolTaskId);
     const recoveryGuard = inputs[0] && WorkerRecoveryEntry.is(inputs[0]) ? inputs[0].data : undefined;
     const originConversationId = params.originConversationId ?? Number(getRootConversation().id);
     const settingsSnapshotLive = liveSettings.get();
@@ -163,7 +199,7 @@ export class TicketDispatchService {
     const activeExternalClients = settingsSnapshotLive.externalClients;
     const activeLanguage = settingsSnapshotLive.presentation.language;
     const existingState = await harness.snapshot(KuloStateDoc, context);
-    const modelDispatch = !params.parentTicketId && params.originToolTaskId !== undefined;
+    const modelDispatch = isModelDispatch(params);
     const selectedInput = params.sourceRequestId
       ? inputs.find((input) => chatRoutingData(input).requestId === params.sourceRequestId)
       : inputs[0];
@@ -175,7 +211,8 @@ export class TicketDispatchService {
           params.originConversationId,
           params.originToolTaskId,
           context,
-          params.sourceRequestId ? selectedInput?.id : undefined,
+          params.sourceRequestId ? selectedInput?.id : normalizedTurn ? inputs[0]?.id : undefined,
+          normalizedTurn,
         )
       : { intent: undefined, entryId: undefined, inheritedAssignment: undefined, input: undefined, continuing: false };
     const rawSender = chatRoutingData(modelDispatch ? selectedInput ?? dispatchSource.input : undefined);
@@ -286,7 +323,7 @@ export class TicketDispatchService {
         if (loaded.record.internalOnly) {
           throw new ProjectError(403, "internal_overflow_asset_not_dispatchable", "内部工具溢出资产仅限当前对话主 Agent 审阅，不可转发给后台任务。");
         }
-        if (params.originToolTaskId !== undefined && !uploads.canReadUpload(id, `agent:${originConversationId}`, (scope) => allowedScopes.has(scope))) {
+        if (hasModelDispatchOrigin(params) && !uploads.canReadUpload(id, `agent:${originConversationId}`, (scope) => allowedScopes.has(scope))) {
           throw new ProjectError(403, "attachment_forbidden", "当前对话无权将该附件传递给后台任务。");
         }
       }
@@ -297,10 +334,11 @@ export class TicketDispatchService {
     const localEnvId = envManager.localEnvId;
     const localEnv = envManager.getEnvDescriptor(localEnvId);
     const priorUserTurns = modelDispatch && !recoveryTicket
-      ? await turnContext.recentPriorUserTurns(
+      ? await this.#recentPriorUserTurns(
           params.originConversationId,
           context,
           params.originToolTaskId,
+          normalizedTurn,
           new Set(inputs.map((entry) => entry.id)),
         )
       : [];
@@ -557,8 +595,19 @@ export class TicketDispatchService {
     return collectCoordinatorEvidencePaths(page.items, { redact: (text) => connectionManager.redact(text) });
   }
 
+  async #recentPriorUserTurns(
+    conversationId: number | undefined, context: Context, toolTaskId: number | undefined,
+    originTurn: { conversationId: number; inputEntryIds: number[] } | undefined, excludeIds: ReadonlySet<EntryId>,
+  ) {
+    if (!originTurn) return this.#deps.turnContext.recentPriorUserTurns(conversationId, context, toolTaskId, excludeIds);
+    const conversation = await this.#deps.harness.conversation(originTurn.conversationId as ConversationId, context);
+    if (!conversation) return [];
+    const at = originTurn.inputEntryIds[originTurn.inputEntryIds.length - 1]! as EntryId;
+    return collectPriorUserTurns((await conversation.context(context, { at })).entries, excludeIds);
+  }
+
   async dispatchTicketForModel(
-    params: DispatchTicketParams,
+    params: DispatchTicketInput,
     context: Context = BACKGROUND_CONTEXT,
   ): Promise<DispatchTicketModelOutcome> {
     const { harness, inlineDispatchWaitMs, liveSettings, runtimeGates, inlineWaiters } = this.#deps;
@@ -679,15 +728,21 @@ export class TicketDispatchService {
     toolTaskId: number | undefined,
     context: Context,
     selectedInput?: EntryId,
+    originTurn?: ModelOriginTurn,
   ): Promise<DispatchSourceContext> {
-    if (conversationId === undefined) return {};
+    const normalizedTurn = normalizeModelOriginTurn(originTurn, conversationId, toolTaskId);
+    const effectiveConversationId = conversationId ?? normalizedTurn?.conversationId;
+    if (effectiveConversationId === undefined) return {};
     const { harness, liveSettings, envManager } = this.#deps;
-    const conversation = await harness.conversation(conversationId as ConversationId, context);
+    const conversation = await harness.conversation(effectiveConversationId as ConversationId, context);
     if (!conversation) {
       throw new ProjectError(409, "agent_assignment_source_missing", "无法核对这次任务的原始用户消息，请重新发起指派。");
     }
     let assistant: number | undefined = selectedInput;
-    if (toolTaskId !== undefined && assistant === undefined) {
+    if (normalizedTurn !== undefined && assistant === undefined) {
+      const turnInputs = await resolveOriginTurnControlInputs(harness, normalizedTurn, context, effectiveConversationId);
+      assistant = Number(turnInputs[0]!.id);
+    } else if (toolTaskId !== undefined && assistant === undefined) {
       let current = toolTaskId;
       for (let depth = 0; depth < 16; depth++) {
         const task = await harness.commit((tx) => tx.task(current as never), context);
@@ -792,7 +847,7 @@ export class TicketDispatchService {
         if (!intent && continuing) {
           const state = await harness.snapshot(KuloStateDoc, context);
           const assignments = Object.values(state?.tickets ?? {})
-            .filter((ticket) => ticket.originConversationId === conversationId && ticket.agentAssignment?.sourceEntryId === Number(entry.id))
+            .filter((ticket) => ticket.originConversationId === effectiveConversationId && ticket.agentAssignment?.sourceEntryId === Number(entry.id))
             .flatMap((ticket) => (ticket.agentAssignment ? [ticket.agentAssignment] : []));
           const byAgent = new Map(assignments.map((assignment) => [assignment.agentId, assignment]));
           if (byAgent.size > 1) {
@@ -804,7 +859,7 @@ export class TicketDispatchService {
         return { entryId: Number(entry.id), intent, input, continuing };
       }
       if (!page.next) {
-        if (toolTaskId !== undefined) {
+        if (toolTaskId !== undefined || normalizedTurn !== undefined) {
           throw new ProjectError(409, "agent_assignment_source_missing", "原始派发消息已不可用，请重新说明任务和指定 Agent。");
         }
         return {};

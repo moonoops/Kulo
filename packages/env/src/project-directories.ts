@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import type { ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing } from "@kulo/protocol";
-import { canonicalExecutionPath, defaultProtectedPaths, isApplicationPrivatePath } from "./isolation.js";
+import { canonicalDefaultProtectedPaths, canonicalExecutionPath, isApplicationPrivatePath } from "./isolation.js";
 
 interface StoredGrant extends ProjectDirectoryGrant {
   operationId: string;
@@ -112,24 +112,26 @@ export class ProjectDirectoryRegistry {
       const core = this.#getCoreProtectedPaths ? this.#getCoreProtectedPaths() : [];
       return [this.privateDirectory, ...core].map(canonicalExecutionPath);
     }
-    return [...defaultProtectedPaths(), this.privateDirectory, ...this.#getProtectedPaths()].map(canonicalExecutionPath);
+    return [...canonicalDefaultProtectedPaths(), ...[this.privateDirectory, ...this.#getProtectedPaths()].map(canonicalExecutionPath)];
   }
 
-  #assertAllowed(directory: string, granting: boolean): void {
+  #assertAllowed(directory: string, granting: boolean, protectedPaths?: readonly string[]): void {
     const trusted = this.#getExecutionTrustMode?.() === "trusted";
     if (granting && (directory === path.parse(directory).root || directory === canonicalExecutionPath(os.homedir()))) {
       throw new Error("Select a project directory, not the filesystem or home root");
     }
     if (!trusted && isApplicationPrivatePath(directory)) throw new ProtectedDirectoryError("Project directory overlaps protected application data");
     const managedRoot = path.dirname(this.scratchRoot);
-    if (this.protectedPaths().some((entry) => within(directory, entry) && !(entry !== managedRoot && within(managedRoot, entry) && within(directory, managedRoot)))) {
+    const activeProtected = protectedPaths ?? this.protectedPaths();
+    if (activeProtected.some((entry) => within(directory, entry) && !(entry !== managedRoot && within(managedRoot, entry) && within(directory, managedRoot)))) {
       throw new ProtectedDirectoryError("Project directory overlaps protected device data");
     }
   }
 
   list(directory?: string): ProjectDirectoryListing {
     const current = absoluteDirectory(directory ?? os.homedir());
-    this.#assertAllowed(current, false);
+    const activeProtected = this.protectedPaths();
+    this.#assertAllowed(current, false, activeProtected);
     if (!fs.statSync(current).isDirectory()) throw new Error("Selected path is not a directory");
     const entries: ProjectDirectoryListing["entries"] = [];
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
@@ -137,7 +139,7 @@ export class ProjectDirectoryRegistry {
       const candidate = path.join(current, entry.name);
       try {
         const actual = absoluteDirectory(candidate);
-        this.#assertAllowed(actual, false);
+        this.#assertAllowed(actual, false, activeProtected);
         if (fs.statSync(actual).isDirectory()) entries.push({ name: entry.name, path: candidate });
       } catch (error) {
         if (error instanceof ProtectedDirectoryError || error instanceof ProjectDirectoryUnavailableError) continue;

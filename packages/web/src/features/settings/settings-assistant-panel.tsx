@@ -107,6 +107,7 @@ export function SettingsAssistantPanel({
     previousStreaming.current = Boolean(snapshot.live.busy && snapshot.live.streamingText);
   }, [snapshot.topicId, loaded, snapshot.messages, snapshot.live.busy, snapshot.live.streamingText]);
   const hasModel = Boolean(settings?.blocks.model.value.defaultModel.trim());
+  const hasApiProvider = (settings?.blocks.model.value.customProviders?.length ?? 0) > 0;
   const visibleActions = snapshot.actions.filter((action) => !(action.fromMainChat && action.kind === "navigate"));
   const hasConversation = snapshot.messages.length > 0 || visibleActions.length > 0 || snapshot.live.busy;
   const modelRecoveryKey = modelPendingSaveKey ? `save:${modelPendingSaveKey}` : modelDraftKey;
@@ -295,6 +296,7 @@ export function SettingsAssistantPanel({
         setAgentPanel(shortcut.action);
         break;
       case "model":
+        if ((shortcut.action === "diagnose" || (shortcut.action === "calibrate" && !hasModel)) && !hasApiProvider) break;
         setDismissedModelDraft(null);
         if (shortcut.action === "connect" || shortcut.action === "diagnose" || !hasModel) {
           setModelAction(shortcut.action);
@@ -347,12 +349,17 @@ export function SettingsAssistantPanel({
     <div className="kulo-settings-assistant-suggestions" aria-label={imageView ? t("图像配置", "Image configuration") : t("可以交给 Kulo 的任务", "Tasks for Kulo")}>
       {shortcuts.map((shortcut) => {
         const directModel = shortcut.kind === "model" && (shortcut.action === "connect" || shortcut.action === "diagnose" || !hasModel);
+        const directModelUnavailable = shortcut.kind === "model" && (
+          shortcut.action === "diagnose" ? !hasApiProvider
+            : shortcut.action === "calibrate" && !hasModel ? !hasApiProvider
+              : false
+        );
         const disabled = controls.switchingConversation || (
           shortcut.kind === "image" ? imageDisabled || !capabilitiesWorkspace
             : shortcut.kind === "connection" ? !connected || connectionPreparing
               : shortcut.kind === "agent" ? !connected
                 : shortcut.kind === "prefill" ? !connected || !hasModel || !loaded
-                  : directModel ? !connected
+                  : directModel ? !connected || directModelUnavailable
                     : (shortcut.kind === "ask" || shortcut.kind === "model") && (!connected || controls.sending || snapshot.live.busy || controls.unconfirmedSend || !hasModel || !loaded)
         );
         return (

@@ -281,9 +281,9 @@ async function openDeviceActions(device: InterconnectedDevice) {
 }
 
 const offlinePushConfig: ApnsPushConfigView = {
-  configured: false, enabled: false, ready: false, canManageApnsCredentials: true, keyScope: "both",
-  sandboxReady: false, productionReady: false, source: "none", bundleId: "io.kulo.app", hasPrivateKey: false,
-  contentPreview: "title", vaultAvailable: true, registeredDevices: [], pushRelayEnabled: false,
+  canManageApnsCredentials: true,
+  contentPreview: "title", vaultAvailable: true, registeredDevices: [],
+  pushRelayEnabled: false, relayPolicy: { enabled: false },
 };
 const cloudP2pOffConfig: CloudP2pView = {
   enabled: false, signalOrigin: "https://signal.kulo.dev", canManageCloudP2p: true, hubGrantReady: false,
@@ -329,7 +329,7 @@ describe("device cards and public access management", () => {
     await press(named("添加设备"));
     view = { ...view, devices: [primary, phone] };
     pushRelayEnabled = true;
-    registeredDevices = [{ deviceId: phone.id, deviceName: phone.name, environment: "production", bundleId: offlinePushConfig.bundleId,
+    registeredDevices = [{ deviceId: phone.id, deviceName: phone.name, environment: "production", bundleId: "io.kulo.app",
       tokenPrefix: "01234567…", online: true, foreground: false, hasPushToStartToken: false, activeLiveActivityCount: 0, updatedAt: 1 }];
     await press(named("关闭添加设备"));
     expect(offlinePushSwitch()?.checked).toBe(true);
@@ -781,11 +781,10 @@ describe("offline push in mobile pairing", () => {
     expect(danger).toHaveBeenCalledTimes(1);
   });
 
-  it("shows the offline push shortcut when legacy direct credentials are disabled and hides it when direct push is enabled", async () => {
-    const disabledLegacy: ApnsPushConfigView = { ...offlinePushConfig, configured: true, enabled: false, hasPrivateKey: true, source: "vault" };
-    const enabledDirect: ApnsPushConfigView = { ...disabledLegacy, enabled: true, ready: true };
-    const get = vi.fn().mockReturnValueOnce(disabledLegacy).mockReturnValueOnce(enabledDirect);
-    mockPairing(get, { ...disabledLegacy, pushRelayEnabled: true });
+  it("keeps the offline push shortcut visible after enabling in the modal and hides it when write permission is revoked", async () => {
+    const readOnly: ApnsPushConfigView = { ...offlinePushConfig, canManageApnsCredentials: false };
+    const get = vi.fn().mockReturnValueOnce(offlinePushConfig).mockReturnValueOnce(readOnly);
+    mockPairing(get, { ...offlinePushConfig, pushRelayEnabled: true, relayPolicy: { enabled: true, origin: "https://push-relay.kulo.dev" } });
     await renderModal();
     await press(mobileTab());
     expect(toggle()?.checked).toBe(false);

@@ -161,6 +161,7 @@ export function KuloTaskProjection({
   onOpenOrigin,
   onOpenProject,
   projectName,
+  deviceName,
   onPreviewImage,
   onReply,
 }: {
@@ -186,6 +187,7 @@ export function KuloTaskProjection({
   onOpenOrigin?: () => void;
   onOpenProject?: () => void;
   projectName?: string;
+  deviceName?: string;
   onPreviewImage?: (image: PreviewableImage) => void;
   onReply?: (reply: ChatReplyReference) => void;
 }) {
@@ -197,6 +199,7 @@ export function KuloTaskProjection({
   const answerCmdIdRef = useRef<{ ticketId: string; text: string; commandId: string } | null>(null);
   const activeTicketIdRef = useRef(ticket.id);
   activeTicketIdRef.current = ticket.id;
+  const blockerComposingRef = useRef(false);
   const submittingAnswer = Boolean(pendingAnswers[ticket.id] || pendingAnswer);
   const overviewHeadingRef = useRef<HTMLHeadingElement>(null);
   const [submittedAnswer, setSubmittedAnswer] = useState<{
@@ -221,6 +224,7 @@ export function KuloTaskProjection({
     setControlError(null);
     setConfirmStopOpen(false);
     setConfirmDiscardOpen(false);
+    blockerComposingRef.current = false;
   }, [ticket.id]);
 
   useEffect(() => {
@@ -478,6 +482,16 @@ export function KuloTaskProjection({
                       setAnswer(e.target.value);
                       answerCmdIdRef.current = null;
                     }}
+                    onCompositionStart={() => { blockerComposingRef.current = true; }}
+                    onCompositionEnd={() => { blockerComposingRef.current = false; }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || blockerComposingRef.current || e.keyCode === 229) return;
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+                        e.preventDefault();
+                        void submitDecision(answer);
+                      }
+                    }}
+                    aria-keyshortcuts="Meta+Enter Control+Enter"
                     fullWidth
                   />
                   {answerError && <p className="kulo-task-action-error" role="alert">{answerError}</p>}
@@ -532,7 +546,7 @@ export function KuloTaskProjection({
                 <div><dt>{t("任务目标", "Goal")}</dt><dd>{ticket.goal}</dd></div>
                 {ticket.scope && <div><dt>{t("范围", "Scope")}</dt><dd>{ticket.scope}</dd></div>}
                 {ticket.acceptance && <div><dt>{t("验收要求", "Acceptance criteria")}</dt><dd>{ticket.acceptance}</dd></div>}
-                <div><dt>{t("设备", "Device")}</dt><dd>{ticket.envId}</dd></div>
+                <div><dt>{t("设备", "Device")}</dt><dd>{deviceName?.trim() || ticket.envId}</dd></div>
                 <div><dt>{t("工作目录", "Working directory")}</dt><dd className="kulo-task-workspace">{ticket.workspaceDir}</dd></div>
                 {ticket.scratchDir && <div><dt>{t("草稿目录", "Scratch directory")}</dt><dd className="kulo-task-workspace">{ticket.scratchDir}</dd></div>}
               </dl>

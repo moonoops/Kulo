@@ -1,5 +1,5 @@
 import { translate as tr, useI18n } from "../../kulo-i18n";
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { redactSecrets, type VoiceSettingsInput, type VoiceSnapshot } from "@kulo/protocol";
 import { voiceApi } from "./voice-api";
 import { useVoiceCall } from "./use-voice-call";
@@ -60,7 +60,20 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
     if (current?.audio) { current.audio.pause(); current.audio.onended = null; current.audio.onerror = null; current.audio.removeAttribute("src"); current.audio.load(); }
     if (mounted.current) setSpeech(null);
   }, []);
-  const call = useVoiceCall(clientId, stopSpeech);
+  const rawCall = useVoiceCall(clientId, stopSpeech);
+  const call = useMemo(
+    () => ({
+      call: rawCall.call,
+      active: rawCall.active,
+      start: rawCall.start,
+      hangup: rawCall.hangup,
+      toggleMute: rawCall.toggleMute,
+      toggleCaptions: rawCall.toggleCaptions,
+      minimize: rawCall.minimize,
+      expand: rawCall.expand,
+    }),
+    [rawCall.call, rawCall.active, rawCall.start, rawCall.hangup, rawCall.toggleMute, rawCall.toggleCaptions, rawCall.minimize, rawCall.expand],
+  );
   const ttsFingerprint = snapshot ? voiceTtsFingerprint(snapshot) : "";
   useEffect(() => {
     stopSpeech();
@@ -146,7 +159,28 @@ export function VoiceProvider({ children, connected, clientId, updateVersion = 0
     }
   }, [call.active, clientId, snapshot?.tts.enabled, snapshot?.tts.hasCredential, ttsFingerprint, stopSpeech]);
 
-  return <VoiceContext.Provider value={{ clientId, connected, snapshot, loading, error, refresh, save, prepare, probe, call, recordingActive, setRecordingActive, speech, speak, stopSpeech }}>
+  const contextValue = useMemo<VoiceWorkspace>(
+    () => ({
+      clientId,
+      connected,
+      snapshot,
+      loading,
+      error,
+      refresh,
+      save,
+      prepare,
+      probe,
+      call,
+      recordingActive,
+      setRecordingActive,
+      speech,
+      speak,
+      stopSpeech,
+    }),
+    [clientId, connected, snapshot, loading, error, refresh, save, prepare, probe, call, recordingActive, speech, speak, stopSpeech],
+  );
+
+  return <VoiceContext.Provider value={contextValue}>
     {children}
   </VoiceContext.Provider>;
 }

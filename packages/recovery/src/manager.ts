@@ -66,6 +66,11 @@ export class RecoveryManager {
   readonly #now: () => number;
   readonly #alive: (pid: number) => boolean;
   #queue: Promise<unknown> = Promise.resolve();
+  #verifiedIdentity?: {
+    root: string;
+    inventoryHash: string;
+    entries: Array<{ filename: string; realPath: string; dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; mode: number }>;
+  };
 
   constructor(dataDir: string, options: RecoveryManagerOptions = {}) {
     this.dataDir = dataDirectory(dataDir);
@@ -347,10 +352,51 @@ export class RecoveryManager {
     return null;
   }
 
+  async #snapshotVerifiedIdentity(root: string, identity: RecoveryReleaseIdentity): Promise<void> {
+    const entries = await Promise.all(identity.entryFiles.map(async (expected) => {
+      const filename = path.join(root, expected.path);
+      const [st, realPath] = await Promise.all([fsp.lstat(filename, { bigint: true }), fsp.realpath(filename)]);
+      return {
+        filename,
+        realPath,
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeNs: st.mtimeNs,
+        mode: process.platform === "win32" ? 0 : Number(st.mode) & 0o111,
+      };
+    }));
+    this.#verifiedIdentity = { root, inventoryHash: identity.inventoryHash, entries };
+  }
+
+  async #matchesVerifiedIdentity(root: string, identity: RecoveryReleaseIdentity): Promise<boolean> {
+    const cached = this.#verifiedIdentity;
+    this.#verifiedIdentity = undefined;
+    if (!cached || cached.root !== root || cached.inventoryHash !== identity.inventoryHash || cached.entries.length !== identity.entryFiles.length) {
+      return false;
+    }
+    try {
+      const rootStat = await fsp.lstat(root);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || await fsp.realpath(root) !== root) return false;
+      for (const entry of cached.entries) {
+        const [st, realPath] = await Promise.all([fsp.lstat(entry.filename, { bigint: true }), fsp.realpath(entry.filename)]);
+        if (!st.isFile() || st.isSymbolicLink() || realPath !== entry.realPath ||
+            st.dev !== entry.dev || st.ino !== entry.ino || st.size !== entry.size || st.mtimeNs !== entry.mtimeNs ||
+            (process.platform !== "win32" && (Number(st.mode) & 0o111) !== entry.mode)) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async initializeBaseline(root: string, input: RecoveryReleaseManifest | RecoveryReleaseIdentity): Promise<RecoveryReleaseRecord> {
     const manifest = "files" in input ? releaseIdentity(input) : validateReleaseIdentity(input);
     const canonical = fs.realpathSync(root);
     await verifyReleaseIdentity(canonical, manifest);
+    await this.#snapshotVerifiedIdentity(canonical, manifest);
     return this.#mutate(async (catalog) => {
       if (!this.#compatible(manifest)) fail("incompatible_release", "基础版本与当前平台、外壳或数据格式不兼容。");
       const oldBaseline = catalog.baseline;
@@ -482,7 +528,9 @@ export class RecoveryManager {
       try {
         record = this.#record(catalog, target);
         if (!this.#compatible(record.manifest) || record.status === "failed") fail("incompatible_release", "目标版本与当前数据或运行环境不兼容。");
-        await verifyReleaseIdentity(record.root, record.manifest);
+        if (!await this.#matchesVerifiedIdentity(record.root, record.manifest)) {
+          await verifyReleaseIdentity(record.root, record.manifest);
+        }
       } catch (error) {
         catalog.releases[target]!.status = "failed";
         const fallback = await this.#fallback(catalog, target);

@@ -135,7 +135,9 @@ export class KuloPersonality {
     return !this.#closed && ready;
   }
   async snapshot(): Promise<PersonalitySnapshot> {
-    let state = await this.#state();
+    return this.#snapshotFrom(await this.#state());
+  }
+  async #snapshotFrom(state: PersonalityState): Promise<PersonalitySnapshot> {
     const proposal = state.identityProposal;
     if (proposal) {
       const canonical = await this.#options.identityFiles.read(IDENTITY_AGREEMENT_FILE);
@@ -162,10 +164,22 @@ export class KuloPersonality {
   async start(): Promise<void> {
     if (this.#closed || this.#timer) return;
     await this.#options.harness.commit(async (tx) => { await tx.doc(PersonalityDoc); }, BACKGROUND_CONTEXT);
-    const tick = () => { void this.checkRelationship().catch((error) => {
-      if (this.#options.onError) this.#options.onError(error);
-      else console.error("Kulo 协作关系更新未完成。", error);
-    }); };
+    const tick = () => {
+      if (this.#closed || this.#active) return;
+      void this.#options.harness.snapshot(PersonalityDoc, BACKGROUND_CONTEXT).then((raw) => {
+        if (this.#closed || !raw) return;
+        const legacy = raw.settings.relationshipUpdate as unknown as Record<string, unknown>;
+        if (!Object.hasOwn(legacy, "time") && !Object.hasOwn(legacy, "timeZone") && (
+          !raw.settings.relationshipUpdate.enabled ||
+          this.#options.isUsageCapped?.() ||
+          (!raw.pendingUpdate && (raw.relationshipStatus.nextRunAt === null || raw.relationshipStatus.nextRunAt > this.#now()))
+        )) return;
+        return this.checkRelationship();
+      }).catch((error) => {
+        if (this.#options.onError) this.#options.onError(error);
+        else console.error("Kulo 协作关系更新未完成。", error);
+      });
+    };
     this.#timer = setInterval(tick, 30_000);
     this.#timer.unref();
     tick();
@@ -310,12 +324,12 @@ export class KuloPersonality {
   }
   async #check(force: boolean): Promise<PersonalitySnapshot> {
     const state = await this.#state();
-    if (this.#closed || (!force && !state.settings.relationshipUpdate.enabled)) return this.snapshot();
-    if (!force && this.#options.isUsageCapped?.()) return this.snapshot();
-    if (!force && !state.pendingUpdate && (state.relationshipStatus.nextRunAt === null || state.relationshipStatus.nextRunAt > this.#now())) return this.snapshot();
+    if (this.#closed || (!force && !state.settings.relationshipUpdate.enabled)) return this.#snapshotFrom(state);
+    if (!force && this.#options.isUsageCapped?.()) return this.#snapshotFrom(state);
+    if (!force && !state.pendingUpdate && (state.relationshipStatus.nextRunAt === null || state.relationshipStatus.nextRunAt > this.#now())) return this.#snapshotFrom(state);
     const checkedAt = this.#now();
     try {
-      if (!await this.#ready()) return this.snapshot();
+      if (!await this.#ready()) return this.#snapshotFrom(state);
       if (state.pendingUpdate) return this.#applyPending(state.pendingUpdate);
       const current = await this.#options.identityFiles.read("relationship.md");
       const input = await this.#options.collectRelationshipInput(state.sourceCursor);

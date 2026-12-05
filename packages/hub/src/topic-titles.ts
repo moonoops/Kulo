@@ -7,12 +7,23 @@ import { KuloStateDoc, listSortedTopics, type KuloDurableState, type TopicTitleJ
 
 export { TITLE_INSTRUCTIONS };
 
-export function createTopicTitleJob(userText: string, attachmentNames: string[], fallbackTitle: string): TopicTitleJob | undefined {
+export function createTopicTitleJob(
+  userText: string,
+  attachmentNames: string[],
+  fallbackTitle: string,
+  options?: { localOnly?: boolean },
+): TopicTitleJob | undefined {
   const text = userText.trim();
   const hasSubject = /\p{L}/u.test(text) && Array.from(text).length >= 3 &&
     !/^(?:你好|您好|嗨|哈{1,4}|在吗|测试|hello|hi|hey)[\s\p{P}\p{S}]*$/iu.test(text);
   if (!hasSubject && !attachmentNames.length) return undefined;
-  return { status: "pending", fallbackTitle, userText: text.slice(0, 4000), attachmentNames: attachmentNames.slice(0, 20).map((name) => name.slice(0, 240)) };
+  return {
+    status: "pending",
+    fallbackTitle,
+    userText: text.slice(0, 4000),
+    attachmentNames: attachmentNames.slice(0, 20).map((name) => name.slice(0, 240)),
+    ...(options?.localOnly ? { localOnly: true as const } : {}),
+  };
 }
 
 export function parseTopicTitle(raw: string): string | null {
@@ -72,7 +83,7 @@ interface TopicTitleHost {
   publish: (topics: TopicSummary[]) => void;
   extensions?: () => Extension[];
   redact?: (text: string) => string;
-  completeBackgroundTitle?: (input: { systemPrompt: string; userContent: string; signal?: AbortSignal }) => Promise<string | undefined>;
+  completeBackgroundTitle?: (input: { systemPrompt: string; userContent: string; signal?: AbortSignal; localOnly?: boolean }) => Promise<string | undefined>;
 }
 
 export class KuloTopicTitles {
@@ -144,6 +155,7 @@ export class KuloTopicTitles {
           systemPrompt: TITLE_INSTRUCTIONS,
           userContent,
           signal: context.abortSignal,
+          ...(job.localOnly ? { localOnly: true } : {}),
         });
         if (raw) {
           await this.#finish(topicId, "done", parseTopicTitle(raw));
@@ -152,6 +164,10 @@ export class KuloTopicTitles {
       } catch {
         // Fall through cleanly to the durable default-model path when the local background model is unavailable or unparseable.
       }
+    }
+    if (job.localOnly) {
+      if (!this.#closed) await this.#finish(topicId, "cancelled");
+      return;
     }
 
     let conversation = job.conversationId === undefined ? undefined : await harness.conversation(job.conversationId as ConversationId, context);
@@ -182,7 +198,7 @@ export class KuloTopicTitles {
     await this.#finish(topicId, "done", completedTopicTitle(settled.status, message?.role === "assistant" ? message : undefined));
   }
 
-  async #finish(topicId: string, status: "done" | "failed", title?: string | null, failure?: TitleFailure): Promise<void> {
+  async #finish(topicId: string, status: "done" | "failed" | "cancelled", title?: string | null, failure?: TitleFailure): Promise<void> {
     const topics = await this.#host.harness.commit(async (tx) => {
       const state = await tx.doc(KuloStateDoc);
       const job = state.topicTitles?.[topicId];

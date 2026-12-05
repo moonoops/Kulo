@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { defaultRolePresets, type KuloSettingsView, type SettingsAssistantAction } from "@kulo/protocol";
@@ -519,5 +521,46 @@ describe("settings assistant visible states", () => {
     expect(html).not.toContain("打开设置");
     expect(html).toContain("kulo-settings-assistant-intro");
     expect(html).toContain("想要构建什么样的能力？");
+  });
+
+  it("keeps model quick-action chips honest across unconfigured, provider-only, and ready states", () => {
+    const buttonTags = (markup: string) => markup.match(/<button\b[^>]*class="[^"]*kulo-settings-assistant-suggestion[^"]*"[^>]*>/g) ?? [];
+    const customProvider = { id: "api-demo", name: "Demo API", api: "openai-completions" as const, baseUrl: "https://api.example.com/v1", models: [{ id: "m1", name: "M1" }] };
+
+    // Fresh first-run (no default model, no API provider): only "自动接入供应商" is actionable.
+    const freshHtml = renderToStaticMarkup(<SettingsAssistantPanel module="models" agentName="Kulo" settings={settings} envs={[]} snapshot={EMPTY_SETTINGS_ASSISTANT} loaded connected error={null} controls={controls()} />);
+    const freshButtons = buttonTags(freshHtml);
+    expect(freshButtons).toHaveLength(4);
+    expect(freshButtons[0]).not.toContain("disabled");
+    expect(freshButtons[1]).toContain("disabled");
+    expect(freshButtons[2]).toContain("disabled");
+    expect(freshButtons[3]).toContain("disabled");
+    expect(freshHtml).toContain('data-action="configure"');
+
+    // Existing API provider without a default model: connect, calibrate, and diagnose are actionable; conversational ask stays disabled.
+    const withProvider: KuloSettingsView = {
+      ...settings,
+      blocks: { ...settings.blocks, model: { ...settings.blocks.model, value: { ...settings.blocks.model.value, customProviders: [customProvider] } } },
+    };
+    const providerButtons = buttonTags(renderToStaticMarkup(<SettingsAssistantPanel module="models" agentName="Kulo" settings={withProvider} envs={[]} snapshot={EMPTY_SETTINGS_ASSISTANT} loaded connected error={null} controls={controls()} />));
+    expect(providerButtons[0]).not.toContain("disabled");
+    expect(providerButtons[1]).not.toContain("disabled");
+    expect(providerButtons[2]).not.toContain("disabled");
+    expect(providerButtons[3]).toContain("disabled");
+
+    // Configured default model + API provider: all 4 quick actions are enabled.
+    const ready: KuloSettingsView = {
+      ...withProvider,
+      blocks: { ...withProvider.blocks, model: { ...withProvider.blocks.model, value: { ...withProvider.blocks.model.value, defaultModel: "api-demo/m1" } } },
+    };
+    const readyButtons = buttonTags(renderToStaticMarkup(<SettingsAssistantPanel module="models" agentName="Kulo" settings={ready} envs={[]} snapshot={EMPTY_SETTINGS_ASSISTANT} loaded connected error={null} controls={controls()} />));
+    for (const btn of readyButtons) expect(btn).not.toContain("disabled");
+
+    // Composer container query wraps the narrow Settings Assistant rail composer so placeholders never clip against "Connect a model".
+    const composerCss = fs.readFileSync(path.resolve(import.meta.dirname, "../chat/composer-media.css"), "utf8");
+    const kuloCss = fs.readFileSync(path.resolve(import.meta.dirname, "../../kulo.css"), "utf8");
+    expect(kuloCss).toContain("container: kulo-composer / inline-size;");
+    expect(composerCss).toContain("@container kulo-composer (max-width: 420px)");
+    expect(composerCss).toContain("@container kulo-composer (max-width: 480px)");
   });
 });

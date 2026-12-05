@@ -1,12 +1,23 @@
 import { useI18n } from "../../kulo-i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, Label, Popover, Separator, Spinner, Switch } from "@heroui/react";
-import type { KuloSettingsView } from "@kulo/protocol";
+import { Alert, Button, Label, Popover, Separator, Spinner, Switch, Tooltip } from "@heroui/react";
+import type { KuloSettingsView, MainBrainConfig } from "@kulo/protocol";
 import { kuloRest } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { ModelSelectionFields } from "../settings/model-selection-fields";
 import { useProviderCatalog } from "../settings/use-provider-catalog";
-import { buildProviderModelGroups, clampModelEffort, selectedDefaultProvider } from "../settings/settings-helpers";
+import { buildProviderModelGroups, effortLabel } from "../settings/settings-helpers";
+import {
+  buildMainModelChangePatch,
+  buildMainProviderChangePatch,
+  buildMainThinkingChangePatch,
+  resolveActiveMainModelSelection,
+  withMainBrainProviderGroup,
+} from "../settings/main-brain-provider-options";
+
+type ModelBlockPatch = Omit<Partial<KuloSettingsView["blocks"]["model"]["value"]>, "mainBrain"> & {
+  mainBrain?: MainBrainConfig | null;
+};
 
 export function ConversationModelSettings({ settings, onSettingsUpdated, showProcess, onShowProcessChange }: {
   settings: KuloSettingsView | null;
@@ -28,15 +39,34 @@ export function ConversationModelSettings({ settings, onSettingsUpdated, showPro
   }, [saving, open]);
   const loadError = catalogError ? catalogError instanceof Error ? catalogError.message : t("加载模型连接失败", "Failed to load model connections") : undefined;
   const block = settings?.blocks.model;
-  const groups = useMemo(() => block ? buildProviderModelGroups(block.value, providers) : [], [block, providers, language]);
-  const provider = block ? selectedDefaultProvider(block.value) : "";
+  const groups = useMemo(
+    () => block ? withMainBrainProviderGroup(buildProviderModelGroups(block.value, providers), settings?.externalClients, block.value.mainBrain) : [],
+    [block, providers, settings?.externalClients, language],
+  );
+  const active = block
+    ? resolveActiveMainModelSelection(block.value)
+    : { providerId: "", modelId: "", thinkingLevel: "medium" as const, isMainBrain: false };
+  const activeModel = groups
+    .find((group) => group.providerId === active.providerId)
+    ?.models.find((model) => model.id === active.modelId);
+  const activeModelName = activeModel?.name?.trim() || active.modelId.trim();
+  const activeEffortText = activeModelName ? effortLabel(active.thinkingLevel, activeModel) : "";
+  const activeSummary = activeModelName
+    ? activeEffortText
+      ? `${activeModelName} · ${activeEffortText}`
+      : activeModelName
+    : "";
+  const baseLabel = t("模型选择", "Model selection");
+  const triggerAriaLabel = activeSummary ? `${baseLabel} · ${activeSummary}` : baseLabel;
+  const tooltipLabel = activeSummary || baseLabel;
 
-  const save = async (patch: Partial<KuloSettingsView["blocks"]["model"]["value"]>) => {
+  const save = async (patch: ModelBlockPatch) => {
     if (!block || saving) return;
     setSaving(true);
     setSaveError(undefined);
     try {
-      const result = await kuloRest.saveSettingsBlock("model", block.revision, { ...block.value, ...patch });
+      const payload: ModelBlockPatch = { ...block.value, ...patch };
+      const result = await kuloRest.saveSettingsBlock("model", block.revision, payload);
       onSettingsUpdated(result.settings);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : t("切换模型设置失败", "Failed to change model settings"));
@@ -44,9 +74,12 @@ export function ConversationModelSettings({ settings, onSettingsUpdated, showPro
   };
 
   return <Popover isOpen={open} onOpenChange={setOpen}>
-    <Button isIconOnly variant="ghost" aria-label={t("模型选择", "Model selection")}>
-      <KuloIcon name="token" size={18} />
-    </Button>
+    <Tooltip delay={350} isDisabled={open}>
+      <Button isIconOnly variant="ghost" aria-label={triggerAriaLabel}>
+        <KuloIcon name="token" size={18} />
+      </Button>
+      <Tooltip.Content placement="top">{tooltipLabel}</Tooltip.Content>
+    </Tooltip>
     <Popover.Content placement="top start" className="w-[360px] max-w-[calc(100vw-24px)] motion-reduce:animate-none">
       <Popover.Dialog ref={dialogRef} className="kulo-compact-fields outline-none">
         <div className="flex items-center justify-between gap-2">
@@ -55,22 +88,27 @@ export function ConversationModelSettings({ settings, onSettingsUpdated, showPro
         </div>
         <ModelSelectionFields
           layout="compact"
-          groups={groups} providerId={provider} modelId={block?.value.defaultModel ?? ""}
-          thinkingLevel={block?.value.thinkingLevel ?? "medium"}
+          groups={groups} providerId={active.providerId} modelId={active.modelId}
+          thinkingLevel={active.thinkingLevel}
           isDisabled={!block || saving} isLoading={loading}
           onProviderChange={(next) => {
-            const firstModel = next ? groups.find((group) => group.providerId === next)?.models[0] : undefined;
-            void save(
-              firstModel && block
-                ? { defaultProvider: next, defaultModel: firstModel.id, thinkingLevel: clampModelEffort(block.value.thinkingLevel, firstModel) }
-                : { defaultProvider: next, defaultModel: "" },
-            );
+            if (!block) return;
+            const patch = buildMainProviderChangePatch(block.value, next, groups, settings?.externalClients);
+            if (!patch) {
+              setSaveError(t("Antigravity 客户端尚未同步可用模型，请先在智能体页面刷新验证。", "No models discovered on the Antigravity client yet. Refresh it in Agents first."));
+              return;
+            }
+            void save(patch as ModelBlockPatch);
           }}
           onModelChange={(id) => {
-            const model = groups.find((group) => group.providerId === provider)?.models.find((item) => item.id === id);
-            if (model && block) void save({ defaultProvider: provider, defaultModel: id, thinkingLevel: clampModelEffort(block.value.thinkingLevel, model) });
+            if (!block) return;
+            const patch = buildMainModelChangePatch(block.value, id, groups);
+            if (patch) void save(patch as ModelBlockPatch);
           }}
-          onThinkingChange={(thinkingLevel) => void save({ thinkingLevel })}
+          onThinkingChange={(thinkingLevel) => {
+            if (!block) return;
+            void save(buildMainThinkingChangePatch(block.value, thinkingLevel) as ModelBlockPatch);
+          }}
         />
         {(saveError || loadError) && <Alert status="danger">
           <Alert.Indicator />

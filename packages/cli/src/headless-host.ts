@@ -3,32 +3,35 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { KULO_VERSION, type DevicePeerConfig } from "@kulo/protocol";
-import {
-  claimKuloRuntime,
+import type {
+  DevicePeerRuntime,
   DeviceRoleTransitions,
-  ensureHostRuntimeToken,
-  PublicIngressManager,
-  readHostRuntimePort,
-  readPeerConfig,
-  resolveDefaultHostDataDir,
-  resolveKuloHostLayout,
-  saveHostRuntimePort,
-  startDevicePeer,
-  type DevicePeerRuntime,
-  type HostAppChannel,
-  type LocalInstanceOwner,
+  HostAppChannel,
+  LocalInstanceOwner,
 } from "@kulo/env";
-import {
-  createStandbyHostBridge,
-  getClusterProtectedPaths,
-  KuloHub,
-  loadDotEnv,
-  recoverInterruptedClusterTransition,
-  resolveClusterPaths,
-  runPreStartFence,
-  startKuloHubServer,
-  type KuloHubServer,
-} from "@kulo/hub";
+import type { KuloHub, KuloHubServer } from "@kulo/hub";
+
+function loadDotEnv(envFilePath = path.resolve(process.cwd(), ".env")): void {
+  if (!fs.existsSync(envFilePath)) return;
+  const content = fs.readFileSync(envFilePath, "utf8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
 
 export interface RunHeadlessHostOptions {
   dataDir?: string;
@@ -67,6 +70,30 @@ function resolvePackagedWebDistDir(): string | undefined {
  */
 export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): Promise<HeadlessHostHandle> {
   loadDotEnv();
+  const [
+    {
+      claimKuloRuntime,
+      DeviceRoleTransitions: DeviceRoleTransitionsCtor,
+      ensureHostRuntimeToken,
+      PublicIngressManager,
+      readHostRuntimePort,
+      readPeerConfig,
+      resolveDefaultHostDataDir,
+      resolveKuloHostLayout,
+      saveHostRuntimePort,
+      startDevicePeer,
+    },
+    {
+      createStandbyHostBridge,
+      getClusterProtectedPaths,
+      recoverInterruptedClusterTransition,
+      resolveClusterPaths,
+      runPreStartFence,
+    },
+  ] = await Promise.all([
+    import("@kulo/env"),
+    import("@kulo/hub/cluster-lifecycle"),
+  ]);
   const log = options.onLog ?? ((message: string) => console.log(message));
   const dataDir = options.dataDir
     ? path.resolve(options.dataDir)
@@ -133,6 +160,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
 
   const startHub = async (): Promise<{ hub: KuloHub; server: KuloHubServer }> => {
     await closeActive();
+    const { KuloHub, startKuloHubServer } = await import("@kulo/hub");
     const hub = await KuloHub.open({
       config: {
         stateDir: paths.stateDir,
@@ -183,7 +211,7 @@ export async function startHeadlessHost(options: RunHeadlessHostOptions = {}): P
       }
     })());
 
-  roles = new DeviceRoleTransitions({
+  roles = new DeviceRoleTransitionsCtor({
     configPath: paths.peerConfigPath,
     rootDir: paths.workspaceDir,
     startHub: async () => (await startHub()).server.url,

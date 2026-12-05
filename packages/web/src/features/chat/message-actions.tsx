@@ -1,7 +1,7 @@
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { Button, Spinner } from "@heroui/react";
 import { createPortal } from "react-dom";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
 import { getMessageParts, messagePartFallback, type ChatAttachment, type ChatDisplayItem, type ChatReplyReference } from "@kulo/protocol";
 import { KuloIcon } from "../../kulo-icon";
 import { formatMessageTime } from "./message-time";
@@ -205,6 +205,78 @@ export function messageQuote(item: ChatDisplayItem): { text: string; attachments
   };
 }
 
+interface SelectionObserverEntry {
+  root: RefObject<HTMLElement | null>;
+  setSelectionBar: Dispatch<SetStateAction<SelectionQuoteBarPosition | null>>;
+}
+
+const selectionEntries = new Set<SelectionObserverEntry>();
+let activeSelectionEntry: SelectionObserverEntry | null = null;
+let selectionListenersAttached = false;
+
+function clearSharedSelectionBar(): void {
+  if (activeSelectionEntry) {
+    activeSelectionEntry.setSelectionBar(null);
+    activeSelectionEntry = null;
+  }
+}
+
+function handleSharedSelectionChange(): void {
+  const selection = typeof window !== "undefined" ? window.getSelection() : null;
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0 || !selection.anchorNode || !selection.focusNode) {
+    clearSharedSelectionBar();
+    return;
+  }
+  let nextActive: SelectionObserverEntry | null = null;
+  let nextPosition: SelectionQuoteBarPosition | null = null;
+  for (const entry of selectionEntries) {
+    const root = entry.root.current;
+    if (root && root.contains(selection.anchorNode) && root.contains(selection.focusNode)) {
+      nextActive = entry;
+      nextPosition = extractValidMessageSelection(root);
+      break;
+    }
+  }
+  if (activeSelectionEntry && activeSelectionEntry !== nextActive) {
+    activeSelectionEntry.setSelectionBar(null);
+  }
+  if (nextActive && nextPosition) {
+    activeSelectionEntry = nextActive;
+    nextActive.setSelectionBar(nextPosition);
+  } else {
+    if (nextActive) nextActive.setSelectionBar(null);
+    activeSelectionEntry = null;
+  }
+}
+
+function handleSharedKeyDown(event: KeyboardEvent): void {
+  if (event.key === "Escape") clearSharedSelectionBar();
+}
+
+function subscribeSelectionObserver(entry: SelectionObserverEntry): () => void {
+  selectionEntries.add(entry);
+  if (!selectionListenersAttached && typeof document !== "undefined" && typeof window !== "undefined") {
+    selectionListenersAttached = true;
+    document.addEventListener("selectionchange", handleSharedSelectionChange);
+    window.addEventListener("scroll", clearSharedSelectionBar, true);
+    window.addEventListener("resize", clearSharedSelectionBar);
+    window.addEventListener("blur", clearSharedSelectionBar);
+    document.addEventListener("keydown", handleSharedKeyDown);
+  }
+  return () => {
+    selectionEntries.delete(entry);
+    if (activeSelectionEntry === entry) activeSelectionEntry = null;
+    if (selectionEntries.size === 0 && selectionListenersAttached && typeof document !== "undefined" && typeof window !== "undefined") {
+      selectionListenersAttached = false;
+      document.removeEventListener("selectionchange", handleSharedSelectionChange);
+      window.removeEventListener("scroll", clearSharedSelectionBar, true);
+      window.removeEventListener("resize", clearSharedSelectionBar);
+      window.removeEventListener("blur", clearSharedSelectionBar);
+      document.removeEventListener("keydown", handleSharedKeyDown);
+    }
+  };
+}
+
 export function MessageActions({ item, children, onReply, onSideQuestion, showFooter = true }: {
   item: ChatDisplayItem;
   children: ReactNode;
@@ -219,7 +291,7 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
   const [selectionBar, setSelectionBar] = useState<SelectionQuoteBarPosition | null>(null);
-  const quote = messageQuote(item);
+  const quote = useMemo(() => messageQuote(item), [item]);
   const speechKey = `${item.role}:${item.id}:${quote.text}`;
   const currentSpeech = voice?.speech?.key === speechKey ? voice.speech : null;
   const timestamp = item.role === "user" || item.role === "assistant" || item.role === "dispatch" ? formatMessageTime(item.createdAt) : undefined;
@@ -249,26 +321,7 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
       setSelectionBar(null);
       return;
     }
-    const syncSelection = () => {
-      const extracted = extractValidMessageSelection(root.current);
-      setSelectionBar(extracted);
-    };
-    const clearBar = () => setSelectionBar(null);
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSelectionBar(null);
-    };
-    document.addEventListener("selectionchange", syncSelection);
-    window.addEventListener("scroll", clearBar, true);
-    window.addEventListener("resize", clearBar);
-    window.addEventListener("blur", clearBar);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("selectionchange", syncSelection);
-      window.removeEventListener("scroll", clearBar, true);
-      window.removeEventListener("resize", clearBar);
-      window.removeEventListener("blur", clearBar);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    return subscribeSelectionObserver({ root, setSelectionBar });
   }, [quoteExcerpt, canSideQuestion]);
   const copy = async () => {
     setError("");

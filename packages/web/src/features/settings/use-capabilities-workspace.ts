@@ -97,18 +97,20 @@ export function useCapabilitiesWorkspace(options: CapabilitiesWorkspaceOptions) 
   useI18n();
   const { enabled, active = enabled, connected, clientId, updateVersion, assistantBusy } = options;
   const [loader] = useState(() => new CapabilitiesWorkspaceLoader());
+  const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState !== "hidden");
   const state = useSyncExternalStore(loader.subscribe, loader.getState, loader.getState);
 
   useEffect(() => {
-    loader.update({ enabled, active, connected, clientId, updateVersion, assistantBusy });
-  }, [loader, enabled, active, connected, clientId, updateVersion, assistantBusy]);
-  useEffect(() => () => loader.dispose(), [loader]);
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => setVisible(document.visibilityState !== "hidden");
+    onVisibilityChange();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
   useEffect(() => {
-    if (!enabled || !active || !connected) return;
-    const visible = () => { if (document.visibilityState === "visible") void loader.refresh(); };
-    document.addEventListener("visibilitychange", visible);
-    return () => document.removeEventListener("visibilitychange", visible);
-  }, [loader, enabled, active, connected]);
+    loader.update({ enabled: enabled && visible, active: active && visible, connected, clientId, updateVersion, assistantBusy });
+  }, [loader, enabled, active, visible, connected, clientId, updateVersion, assistantBusy]);
+  useEffect(() => () => loader.dispose(), [loader]);
 
   // A changed client must never briefly render another client's private input requests.
   const owned = state.clientId === clientId;

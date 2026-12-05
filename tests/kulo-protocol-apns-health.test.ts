@@ -199,22 +199,22 @@ describe("APNs registration and payloads", () => {
   it("keeps tokens, private keys and proxy credentials out of public diagnostics", () => {
     const summary = { deviceId: "device-1", deviceName: "Test iPad", environment: "sandbox", bundleId: "io.kulo.app",
       tokenPrefix: "1234abcd…", online: false, foreground: false, hasPushToStartToken: false,
-      activeLiveActivityCount: 0, updatedAt: 1000 };
-    const view = { configured: true, enabled: true, ready: true, canManageApnsCredentials: true, keyScope: "sandbox",
-      sandboxReady: true, productionReady: false, source: "vault", keyId: "ABCD012345", bundleId: "io.kulo.app",
-      hasPrivateKey: true, vaultAvailable: true, proxyUrl: "http://proxy.example.invalid:8080", hasProxyAuth: true,
-      contentPreview: "none", registeredDevices: [summary] };
+      activeLiveActivityCount: 0, updatedAt: 1000, route: "pushRelay" as const, e2eeStatus: "ready" as const };
+    const view = { canManageApnsCredentials: true, vaultAvailable: true, contentPreview: "none",
+      pushRelayEnabled: true, relayPolicy: { enabled: true, origin: "https://push-relay.kulo.dev" },
+      registeredDevices: [summary] };
     expect(ApnsPushConfigViewSchema.parse(view)).toStrictEqual(view);
     expect(ApnsRegisteredDeviceSummarySchema.safeParse({ ...summary, tokenPrefix: "a".repeat(64) }).success).toBe(false);
     expect(ApnsRegisteredDeviceSummarySchema.safeParse({ ...summary, apnsToken: "a".repeat(64) }).success).toBe(false);
-    for (const proxyUrl of ["http://user@proxy.example.invalid", "http://proxy.example.invalid/example/../",
-      "http://proxy.example.invalid?auth=fixture", "http://proxy.example.invalid/#example"]) {
-      expect(ApnsPushConfigViewSchema.safeParse({ ...view, proxyUrl }).success).toBe(false);
-    }
+    expect(ApnsPushConfigViewSchema.safeParse({ ...view, proxyUrl: "http://proxy.example.invalid:8080" }).success).toBe(false);
     expect(ApnsPushConfigViewSchema.safeParse({ ...view, privateKeyPem: "example" }).success).toBe(false);
-    expect(ApnsPushConfigUpdateRequestSchema.parse({ enabled: false, proxyUrl: null })).toEqual({ enabled: false, proxyUrl: null });
-    const status = { apnsConfigured: true, apnsReady: true, sandboxReady: true, productionReady: false,
-      deviceRegistered: true, supportsLiveActivities: false, hasPushToStartToken: false, activeLiveActivityCount: 0 };
+    expect(ApnsPushConfigViewSchema.safeParse({ ...view, keyId: "ABCD012345" }).success).toBe(false);
+    expect(ApnsPushConfigUpdateRequestSchema.parse({ pushRelayEnabled: true, contentPreview: "full" })).toEqual({ pushRelayEnabled: true, contentPreview: "full" });
+    expect(ApnsPushConfigUpdateRequestSchema.safeParse({ enabled: false, proxyUrl: null }).success).toBe(false);
+    expect(ApnsPushConfigUpdateRequestSchema.safeParse({ privateKeyPem: "example" }).success).toBe(false);
+    const status = { apnsConfigured: false, apnsReady: true, sandboxReady: false, productionReady: false,
+      deviceRegistered: true, supportsLiveActivities: false, hasPushToStartToken: false, activeLiveActivityCount: 0,
+      directReady: false, activeRoute: "pushRelay" as const };
     expect(MobilePushStatusViewSchema.parse(status)).toStrictEqual(status);
     expect(ApnsTestPushRequestSchema.parse({})).toStrictEqual({});
     const result = { deviceId: summary.deviceId, deviceName: summary.deviceName, environment: summary.environment,

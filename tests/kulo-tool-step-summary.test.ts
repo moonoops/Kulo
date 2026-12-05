@@ -9,6 +9,7 @@ import {
   extractSafeHostname,
   finalizeToolActionMeta,
 } from "../packages/hub/src/index.js";
+import { normalizeToolActionName } from "../packages/hub/src/tool-step-summary.js";
 
 const entry = (id: number, kind: string, model: unknown) =>
   ({ id, kind, conversationId: 1, model: [model] }) as unknown as EntryRecord;
@@ -316,5 +317,81 @@ describe("tool-step-summary classification and safety", () => {
     expect(ordinary.every((item) => item.toolCalls?.every((tc) => tc.result === undefined))).toBe(true);
     expect(JSON.stringify(ordinary)).not.toContain("RAW LARK MESSAGE TRANSCRIPT SECRET");
     expect(JSON.stringify(ordinary)).not.toContain("RAW SEARCH OUTPUT BODY");
+  });
+
+  it("normalizes ACP main-brain mcp_kulo-brain_* and search_web tool titles cleanly and fails closed on unknown variants (W1.3)", () => {
+    expect(normalizeToolActionName("mcp_kulo-brain_kulo_memory")).toBe("kulo_memory");
+    expect(normalizeToolActionName("Run mcp_kulo-brain_kulo_memory")).toBe("kulo_memory");
+    expect(normalizeToolActionName("run mcp_kulo-brain_kulo_dispatch")).toBe("kulo_dispatch");
+    expect(normalizeToolActionName("Run mcp_kulo-brain_kulo_tasks")).toBe("kulo_tasks");
+    expect(normalizeToolActionName("search_web")).toBe("web_search");
+    expect(normalizeToolActionName("search_web: Tokyo weather")).toBe("web_search");
+    expect(normalizeToolActionName("mcp_kulo-brain_kulo_memory_extra")).toBe("mcp_kulo-brain_kulo_memory_extra");
+    expect(normalizeToolActionName("search_web_extra")).toBe("search_web_extra");
+
+    // Live streaming (no args): kulo_memory uses neutral memory_access so writes aren't mislabeled as recall.
+    expect(buildLiveToolActionMeta("Run mcp_kulo-brain_kulo_memory")).toEqual({
+      category: "other",
+      labelKey: "memory_access",
+      status: "running",
+    });
+    expect(buildLiveToolActionMeta("mcp_kulo-brain_kulo_dispatch")).toEqual({
+      category: "write",
+      labelKey: "kulo_dispatch",
+      status: "running",
+    });
+    expect(buildLiveToolActionMeta("Run mcp_kulo-brain_kulo_tasks")).toEqual({
+      category: "other",
+      labelKey: "kulo_status",
+      status: "running",
+    });
+    expect(buildLiveToolActionMeta("search_web")).toEqual({
+      category: "read",
+      labelKey: "web_search",
+      status: "running",
+    });
+
+    // Sub-action classification when args are available.
+    expect(classifyToolAction({ name: "mcp_kulo-brain_kulo_memory", args: { action: "recall", query: "secret" } })).toEqual({
+      category: "read",
+      labelKey: "memory_recall",
+      status: "running",
+    });
+    expect(classifyToolAction({ name: "mcp_kulo-brain_kulo_memory", args: { action: "retain", content: "secret" } })).toEqual({
+      category: "write",
+      labelKey: "memory_retain",
+      status: "running",
+    });
+    expect(classifyToolAction({ name: "mcp_kulo-brain_kulo_tasks", args: { action: "status" } })).toEqual({
+      category: "read",
+      labelKey: "kulo_status",
+      status: "running",
+    });
+    expect(classifyToolAction({ name: "mcp_kulo-brain_kulo_tasks", args: { action: "stop", task_id: "T-1" } })).toEqual({
+      category: "write",
+      labelKey: "kulo_stop",
+      status: "running",
+    });
+
+    // Private result protection applies to normalized kulo_memory errors too.
+    const memErr = finalizeToolActionMeta(buildLiveToolActionMeta("Run mcp_kulo-brain_kulo_memory"), {
+      name: "Run mcp_kulo-brain_kulo_memory",
+      isError: true,
+      content: [{ type: "text", text: "PRIVATE MEMORY ERROR DETAIL" }],
+    });
+    expect(memErr.status).toBe("error");
+    expect(memErr.errorBrief).toBeUndefined();
+
+    // Unrecognized prefixed variants fail closed.
+    expect(buildLiveToolActionMeta("mcp_kulo-brain_kulo_memory_extra")).toEqual({
+      category: "other",
+      labelKey: "generic_action",
+      status: "running",
+    });
+    expect(buildLiveToolActionMeta("search_web_extra")).toEqual({
+      category: "other",
+      labelKey: "generic_action",
+      status: "running",
+    });
   });
 });

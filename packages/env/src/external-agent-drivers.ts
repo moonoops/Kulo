@@ -10,7 +10,7 @@ import { isBlockedCustomAcpExecutableName, isBundledClaudeSdkExecutable, isSuppo
 import { ACP_FLAVORS, acpReadableSkillSubdirs, extractModelsFromAcpInitialize, extractModelsFromAcpModelState, getAcpFlavor, isSensitiveCredentialFilename, sortEffortTokens } from "./external-agent-acp.js";
 import { filterNativeAgentEnvironment, type NativeAgentEnvOptions } from "./external-agent-env.js";
 import { resolveCrossPlatformSpawn } from "./platform-process.js";
-import { prependKuloInstructions, resolveSafeExternalImages } from "./external-agent-validation.js";
+import { buildAcpPromptBlocks, prependKuloInstructions } from "./external-agent-validation.js";
 import {
   augmentedNativePath,
   isValidAbsolutePathSegment,
@@ -47,7 +47,7 @@ export interface ExternalDriverContext {
   timeoutMs: number;
   servers: Array<{name:string;url:string;headers?:Array<{name:string;value:string}>}>;
   pipe: ExternalAgentPipeFactory;
-  event(type:"message"|"tool"|"permission"|"state"|"error", text:string):void;
+  event(type:"message"|"thought"|"tool"|"permission"|"state"|"error", text:string):void;
   activity?(label?:string):void;
   quota?(snapshot: ExternalAgentQuotaProbeResult):void;
   contextUsage?(usage: ExternalAgentContextUsage, scope: { envId: string; sessionId: string; runEpoch: number }): void;
@@ -55,14 +55,16 @@ export interface ExternalDriverContext {
   session(id:string):void;
   submitted():void;
   complete(state:"completed"|"failed"|"cancelled"|"uncertain", error?:string):void;
-  permission(id:string,title:string,choices:Array<{id:string;label:string}>):Promise<string>;
+  permission(id:string,title:string,choices:Array<{id:string;label:string}>,toolName?:string):Promise<string>;
   controlRoot?:string;
   projectId?:string;
   trustMode?: ExecutionTrustMode;
   blockedEnvNames?: Iterable<string>;
   registerCleanup?:(cleanup:()=>Promise<boolean>)=>void;
+  noLocalClient?: boolean; extraArgs?: string[]; systemPromptMetaAppend?: string;
+  onAvailableCommands?: (names: string[]) => void; waitForAvailableCommandsMs?: number;
 }
-export interface ExternalDriver { cancel():Promise<void>; close():void; cleanup?():Promise<boolean> }
+export interface ExternalDriver { cancel():Promise<void>; steer?(prompt:string,attachments?:ExternalAgentInputAttachment[]):Promise<boolean>; close():void; cleanup?():Promise<boolean> }
 export const externalCapabilities = (kind:ExternalAgentKind):ExternalAgentCapabilities => {
   const supported = isSupportedExternalAgentKind(kind);
   return {
@@ -527,10 +529,11 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
   } else {
     launchArgs = ["acp", "--process-per-session"];
   }
+  if (ctx.extraArgs?.length) launchArgs.push(...ctx.extraArgs);
 
   const isResumingSession = Boolean(ctx.sessionId);
   const runEpoch = ctx.runEpoch ?? 0;
-  let sessionId=ctx.sessionId;let submitted=false;let closed=false;let cancelRequested=false;let permissionCancelled=false;let sawToolOrOutput=false;let promptSettled=false;
+  let sessionId=ctx.sessionId;let submitted=false;let closed=false;let cancelRequested=false;let permissionCancelled=false;let sawToolOrOutput=false;let promptSettled=false;let activePromptGen=0;let supportsPromptImage=false;
   let activePromptId: string | undefined;
   let settlePromptFn: ((stopReason: string, errorMessage?: string) => void) | undefined;
   let lastReportedMode: string | undefined;
@@ -539,6 +542,7 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
   const bufferedUsage = new Map<string, ExternalAgentContextUsage>();
   const bufferedModes = new Map<string, string>();
   const configWaiters = new Set<() => void>();
+  let sawAvailableCommands = false;
   let replayWaiterKick: (() => void) | undefined;
   const notifyConfigWaiters = () => {
     for (const wake of [...configWaiters]) wake();
@@ -557,16 +561,16 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
       ctx.event("state", `External client reported session mode: ${clean}`);
     }
   };
-  const local=createAcpLocalClient(ctx);
+  const local=ctx.noLocalClient?undefined:createAcpLocalClient(ctx);
   const rpc=new ExternalAgentRpc({request:async(method,params,id)=>{
     if(params.sessionId!==sessionId)throw new Error("Stale external agent session");
-    if(method!=="session/request_permission")return local.request(method,params);
+    if(method!=="session/request_permission"){if(ctx.noLocalClient||!local)throw Object.assign(new Error(`Local ACP client method disabled: ${method}`),{code:-32601});return local.request(method,params);}
     if(!submitted||closed||cancelRequested)return{outcome:{outcome:"cancelled"}};
-    const call=obj(params.toolCall);const callId=text(call.toolCallId);const detail=text(call.title)||tools.get(callId)||"External agent permission";
+    const call=obj(params.toolCall);const callId=text(call.toolCallId);const callName=text(call.name).trim()||undefined;const detail=text(call.title)||callName||tools.get(callId)||"External agent permission";
     const options=(Array.isArray(params.options)?params.options:[]).map(value=>obj(value)).filter(value=>typeof value.optionId==="string");
     const choices=options.map(value=>({id:text(value.optionId),label:text(value.name)||text(value.kind)}));
     if(!choices.length)return{outcome:{outcome:"cancelled"}};
-    const choice=await ctx.permission(`acp:${createHash("sha256").update(String(id)).digest("hex")}`,detail,choices);
+    const choice=await ctx.permission(`acp:${createHash("sha256").update(String(id)).digest("hex")}`,detail,choices,callName);
     const option=options.find(value=>value.optionId===choice);
     if(!option){if(!closed&&!cancelRequested)permissionCancelled=true;return{outcome:{outcome:"cancelled"}};}
     const optKind=text(option.kind).toLowerCase();
@@ -611,6 +615,8 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
           bufferedModes.set(notifSessionId, mode);
         }
       }
+    } else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+      if (!sessionId || notifSessionId === sessionId) { sawAvailableCommands = true; ctx.onAvailableCommands?.(update.availableCommands.map((c) => text(obj(c).name)).filter(Boolean)); notifyConfigWaiters(); }
     }
     if (!submitted) {
       if (replayWaiterKick && (!sessionId || notifSessionId === sessionId)) {
@@ -631,11 +637,23 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
         const content=obj(update.content);if(content.type==="text"){const chunk=text(content.text);if(chunk)sawToolOrOutput=true;ctx.event("message",chunk);}
       }
     }
-    if(kind==="agent_thought_chunk")ctx.activity?.("Thinking...");
+    if(kind==="agent_thought_chunk"){ctx.activity?.("Thinking...");for(const b of Array.isArray(update.content)?update.content:[update.content]){const i=obj(b);if(i.type==="text"&&text(i.text))ctx.event("thought",text(i.text));}}
     if(kind==="plan"||kind==="current_mode_update"||kind==="config_option_update"||kind==="compaction_update"||kind==="compaction_summary_chunk"||kind==="usage_update"||kind==="notice"||kind==="session_info_update")ctx.activity?.("Working...");
     if(kind==="tool_call"||kind==="tool_call_update"){sawToolOrOutput=true;const id=text(update.toolCallId);if(update.title)tools.set(id,text(update.title));ctx.event("tool",text(update.title)||tools.get(id)||"Tool update");}
   },failed:error=>{if(!closed&&submitted&&!promptSettled)ctx.complete("uncertain",error.message);}});
   const pipe=await ctx.pipe({executable:ctx.executable,args:launchArgs,cwd:ctx.cwd,env:{},isolated:false,readOnly:effectiveReadOnly,runtimePaths:externalRuntimePaths(ctx.executable),onStdout:data=>rpc.accept(data),onStderr:data=>ctx.event("error",Buffer.from(data).toString("utf8"))});rpc.attach(pipe);
+  const sendPrompt=(promptText:string,attachments?:readonly ExternalAgentInputAttachment[]):boolean=>{
+    if(closed||promptSettled||cancelRequested||!submitted||!sessionId)return false;
+    const gen=++activePromptGen;
+    const promptBlocks=buildAcpPromptBlocks({promptText,supportsImage:supportsPromptImage,attachments,expectedInputsDir:ctx.inputsDir,overlapsProtected:ctx.overlapsProtected,onSkip:(reason)=>ctx.event("state",reason)});
+    const promptParams:RpcValue={sessionId,prompt:promptBlocks};
+    if(flavor?.xaiPromptCompletionFallback){activePromptId=`kulo-xai-prompt-${randomUUID()}`;promptParams._meta={promptId:activePromptId,requestId:activePromptId};}
+    void rpc.call("session/prompt",promptParams,ctx.timeoutMs).then(
+      (result)=>{if(gen===activePromptGen)settlePromptFn?.(text(result.stopReason));},
+      (error)=>{if(gen!==activePromptGen||promptSettled)return;promptSettled=true;ctx.complete("uncertain",error instanceof Error?error.message:"Agent prompt failed");driver.close();},
+    );
+    return true;
+  };
   const driver:ExternalDriver={
     cancel:async()=>{
       cancelRequested=true;
@@ -643,13 +661,14 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
         rpc.notify("session/cancel",{sessionId,...(flavor?.cancelMeta?{_meta:flavor.cancelMeta}:{})});
       }
     },
+    steer:async(prompt,attachments)=>sendPrompt(prompt,attachments),
     close:()=>{
       if(closed)return;
       closed=true;
       try{if(sessionId)rpc.notify("session/close",{sessionId});}catch{/* The protocol may already have ended. */}finally{rpc.close();}
     },
     cleanup:async()=>{
-      const processes=await local.close();
+      const processes=local?await local.close():true;
       return (await(pipe.cleanup?.()??pipe.exited.then(()=>true,()=>false)))&&processes;
     },
   };
@@ -673,7 +692,7 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
       "initialize",
       {
         protocolVersion:1,
-        clientCapabilities:{fs:{readTextFile:true,writeTextFile:true},terminal:true},
+        clientCapabilities:ctx.noLocalClient?{fs:{readTextFile:false,writeTextFile:false},terminal:false}:{fs:{readTextFile:true,writeTextFile:true},terminal:true},
         clientInfo:{name:"kulo",version:KULO_VERSION},
         ...(flavor?.initializeMeta?{_meta:flavor.initializeMeta}:{}),
       },
@@ -684,18 +703,20 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
       validateRequestedModel(initModels.models);
       return { driver, models: initModels.models };
     }
-    const capabilities=obj(init.agentCapabilities);const mcpServers=obj(capabilities.mcpCapabilities).http?ctx.servers.map(server=>({type:"http",name:server.name,url:server.url,headers:server.headers??[]})):[];
+    const capabilities=obj(init.agentCapabilities);supportsPromptImage=Boolean(obj(capabilities.promptCapabilities).image);const mcpServers=obj(capabilities.mcpCapabilities).http?ctx.servers.map(server=>({type:"http",name:server.name,url:server.url,headers:server.headers??[]})):[];
     const noHttpMcpFallback=ctx.servers.length>0&&!mcpServers.length;
     if(noHttpMcpFallback)ctx.event("state","This client does not advertise HTTP MCP; continuing with its native tools");
     const supportsSessionSystemPrompt=Boolean(obj(capabilities.sessionCapabilities).systemPrompt);
     const systemPromptParam=supportsSessionSystemPrompt&&ctx.developerInstructions?.trim()?{systemPrompt:{mode:"append",text:ctx.developerInstructions.trim()}}:{};
+    const metaAppend=ctx.systemPromptMetaAppend?.trim();
+    const sessionMetaParam=metaAppend?{_meta:{antigravity:{systemPrompt:{append:metaAppend}}}}:{};
     let session:RpcValue;
     if(sessionId){
       const canResume = Boolean(obj(capabilities.sessionCapabilities).resume);
       if(!capabilities.loadSession&&!canResume)throw new Error("Installed agent does not support native session resume");
       if (!canResume && flavor?.sessionLoadReplayIdleReadiness) {
         let idleTimer: NodeJS.Timeout | undefined;
-        const loadPromise = rpc.call("session/load",{sessionId,cwd:ctx.cwd,mcpServers,...systemPromptParam});
+        const loadPromise = rpc.call("session/load",{sessionId,cwd:ctx.cwd,mcpServers,...systemPromptParam,...sessionMetaParam});
         session = await new Promise<RpcValue>((resolve, reject) => {
           let done = false;
           const finish = (value: RpcValue | Error) => {
@@ -714,10 +735,10 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
           void loadPromise.then(finish, (err: unknown) => finish(err instanceof Error ? err : new Error("ACP session/load failed")));
         });
       } else {
-        session=await rpc.call(canResume?"session/resume":"session/load",{sessionId,cwd:ctx.cwd,mcpServers,...systemPromptParam});
+        session=await rpc.call(canResume?"session/resume":"session/load",{sessionId,cwd:ctx.cwd,mcpServers,...systemPromptParam,...sessionMetaParam});
       }
     } else {
-      session=await rpc.call("session/new",{cwd:ctx.cwd,mcpServers,...systemPromptParam});
+      session=await rpc.call("session/new",{cwd:ctx.cwd,mcpServers,...systemPromptParam,...sessionMetaParam});
     }
     sessionId=text(session.sessionId)||sessionId;if(!sessionId)throw new Error("Agent did not return a native session ID");ctx.session(sessionId);
 
@@ -814,6 +835,16 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
       }
     }
 
+    if(!probe && !isResumingSession && ctx.waitForAvailableCommandsMs && ctx.waitForAvailableCommandsMs > 0 && !sawAvailableCommands){
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => { if (done) return; done = true; clearTimeout(timer); configWaiters.delete(onUpdate); resolve(); };
+        const onUpdate = () => { if (sawAvailableCommands || closed) finish(); };
+        const timer = setTimeout(finish, ctx.waitForAvailableCommandsMs); timer.unref(); configWaiters.add(onUpdate); onUpdate();
+      });
+      if (!sawAvailableCommands) throw new Error("main_brain_isolation_failed: ACP did not advertise available_commands_update on session/new");
+    }
+
     if(!probe){
       submitted=true;
       ctx.submitted();
@@ -838,39 +869,7 @@ export async function connectAcp(ctx:ExternalDriverContext,probe=false):Promise<
       if (noHttpMcpFallback) {
         promptText = `${promptText}\n\nNote: kulo-task HTTP MCP tools are unavailable in this client; deliver your full findings and status directly in your final response.`;
       }
-      const promptBlocks: RpcValue[] = [{ type: "text", text: promptText }];
-      if (Boolean(obj(capabilities.promptCapabilities).image) && ctx.attachments?.length) {
-        // Keep combined base64 payload safely under ExternalAgentRpc's 8 MiB inbound replay frame cap.
-        const images = resolveSafeExternalImages({
-          attachments: ctx.attachments,
-          expectedInputsDir: ctx.inputsDir,
-          overlapsProtected: ctx.overlapsProtected,
-          maxCount: 4,
-          maxFileBytes: 3 * 1024 * 1024,
-          maxTotalBytes: 4 * 1024 * 1024,
-          readBytes: true,
-          onSkip: (reason) => ctx.event("state", reason),
-        });
-        for (const img of images) {
-          promptBlocks.push({ type: "image", mimeType: img.mimeType, data: img.base64! });
-        }
-      }
-      const promptParams: RpcValue = { sessionId, prompt: promptBlocks };
-      if (flavor?.xaiPromptCompletionFallback) {
-        activePromptId = `kulo-xai-prompt-${randomUUID()}`;
-        promptParams._meta = { promptId: activePromptId, requestId: activePromptId };
-      }
-      void rpc.call("session/prompt", promptParams, ctx.timeoutMs).then(
-        (result) => {
-          settlePromptFn?.(text(result.stopReason));
-        },
-        (error) => {
-          if (promptSettled) return;
-          promptSettled = true;
-          ctx.complete("uncertain", error instanceof Error ? error.message : "Agent prompt failed");
-          driver.close();
-        },
-      );
+      sendPrompt(promptText, ctx.attachments);
     }
     return{driver,models};
   }catch(error){driver.close();throw error;}

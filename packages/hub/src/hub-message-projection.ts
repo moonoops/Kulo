@@ -26,6 +26,7 @@ import {
   type DisplayMessageOptions,
 } from "./hub-display-projection.js";
 import { containsToolOverflowMarker } from "./orchestrator-tool-overflow.js";
+import { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-acp-runner.js";
 import { loadSearchEvidencePrefix, SearchEvidenceHistory } from "./search-history.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
 import { KuloStateDoc, isOrchestratorConversation, isTicketUnfinished } from "./state.js";
@@ -46,6 +47,7 @@ export interface HubMessageProjectionDeps {
   actionConfirmations: Pick<KuloActionConfirmations, "listPendingForConversation">;
   getContextGuard: () => Pick<HubContextGuard, "projectLiveContext">;
   hasPendingMediaRelay: (conversationId: number) => boolean;
+  getMainBrainLiveOverlay?: (conversationId: number) => MainBrainLiveOverlay | undefined;
   getSettingsSurfaceState: (turnContext?: SettingsAssistantContext | null) => ToolSurfaceRuntimeState;
 }
 
@@ -53,6 +55,7 @@ export class HubMessageProjection {
   readonly #deps: HubMessageProjectionDeps;
   readonly #cardSnapshots = new Map<string, UiCardSnapshot>();
   readonly #searchHistories = new Map<number, SearchEvidenceHistory>();
+  readonly #projectionEntriesCache = new Map<number, { entriesRef: readonly EntryRecord[]; result: readonly EntryRecord[] }>();
 
   constructor(deps: HubMessageProjectionDeps) {
     this.#deps = deps;
@@ -89,6 +92,7 @@ export class HubMessageProjection {
         this.#searchHistory(conversationId).remember(
           await loadSearchEvidencePrefix(conversation, entries[0], context),
         );
+        this.#projectionEntriesCache.delete(conversationId);
       }
     }
     await this.hydrateCards(conversationId);
@@ -101,10 +105,10 @@ export class HubMessageProjection {
     options?: DisplayMessageOptions,
   ): ChatDisplayItem[] {
     const resolvedOptions = this.#displayOptions(options);
+    const projection = this.#projectionEntries(conversationId, entries);
+    const visible = new Set(entries.map((entry) => Number(entry.id)));
     return this.decorateChatMessages(
-      this.#searchHistory(conversationId).project(entries, (projection) =>
-        extractDisplayMessages(projection, resolvedOptions),
-      ),
+      extractDisplayMessages(projection, resolvedOptions).filter((item) => visible.has(item.id)),
       conversationId,
     );
   }
@@ -146,20 +150,20 @@ export class HubMessageProjection {
     view: ConversationView,
     conversationId?: number,
   ): { messages: ChatDisplayItem[]; live: LiveStreamState } {
-    return redactCredentialData(
-      {
-        messages:
-          conversationId !== undefined
-            ? this.projectMessages(view.entries, conversationId)
-            : extractDisplayMessages(view.entries, this.#displayOptions()),
-        live: extractLiveState(view),
-      },
-      (text) => this.#deps.connectionManager.redact(text),
-    );
+    const redact = (text: string) => this.#deps.connectionManager.redact(text);
+    return {
+      messages:
+        conversationId !== undefined
+          ? this.projectMessages(view.entries, conversationId)
+          : redactCredentialData(extractDisplayMessages(view.entries, this.#displayOptions()), redact),
+      live: redactCredentialData(extractLiveState(view), redact),
+    };
   }
 
   projectTopicMessages(value: ConversationView, conversationId: number): ChatDisplayItem[] {
     const queued = queuedChatEntries(value);
+    const committed = this.projectMessages(value.entries, conversationId);
+    if (queued.entries.length === 0) return committed;
     // Inbox receipts are not transcript boundaries and must never enter evidence history.
     const pending = this.decorateChatMessages(
       extractDisplayMessages(queued.entries, this.#displayOptions()),
@@ -168,7 +172,7 @@ export class HubMessageProjection {
       const delivery = queued.deliveries.get(item.id);
       return delivery ? { ...item, ...delivery } : item;
     });
-    return [...this.projectMessages(value.entries, conversationId), ...pending];
+    return [...committed, ...pending];
   }
 
   projectTopicLiveState(
@@ -178,12 +182,13 @@ export class HubMessageProjection {
   ): LiveStreamState {
     const live = extractLiveState(
       value,
-      this.#searchHistory(conversationId).projectionEntries(value.entries),
+      this.#projectionEntries(conversationId, value.entries),
     );
-    return {
+    const baseLive: LiveStreamState = {
       ...live,
       context: this.#deps.getContextGuard().projectLiveContext(value, conversationId, conversation),
     };
+    return mergeMainBrainLiveOverlay(baseLive, this.#deps.getMainBrainLiveOverlay?.(conversationId));
   }
 
   async pruneCompactedConversationTools(
@@ -296,6 +301,14 @@ export class HubMessageProjection {
         options?.resolveConnectionLabel ??
         ((id) => this.#deps.connectionManager.getConnectionRecord?.(id)?.name),
     };
+  }
+
+  #projectionEntries(conversationId: number, entries: readonly EntryRecord[]): readonly EntryRecord[] {
+    const cached = this.#projectionEntriesCache.get(conversationId);
+    if (cached && cached.entriesRef === entries) return cached.result;
+    const result = this.#searchHistory(conversationId).projectionEntries(entries);
+    this.#projectionEntriesCache.set(conversationId, { entriesRef: entries, result });
+    return result;
   }
 
   #searchHistory(conversationId: number): SearchEvidenceHistory {

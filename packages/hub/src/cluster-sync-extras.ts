@@ -82,6 +82,92 @@ export async function backupExtraSqlite(
   return backupSnapshotSqlite(path.join(sources.stateDir, name), destPath);
 }
 
+export function linkOrCopyFile(src: string, dst: string): void {
+  try {
+    fs.linkSync(src, dst);
+  } catch {
+    fs.copyFileSync(src, dst);
+  }
+}
+
+export function reuseSnapshotTier3Files<T extends { path: string; size: number; sha256: string; mtimeMs: number }>(params: {
+  prevFilesDir: string;
+  filesSnapDir: string;
+  prevFiles: readonly T[];
+  syncMetaFile: string;
+  resolveFile: (root: string, rel: string) => string;
+  writeSyncMeta: () => void;
+}): Array<{ path: string; size: number; sha256: string; mtimeMs: number }> {
+  const entries: Array<{ path: string; size: number; sha256: string; mtimeMs: number }> = [];
+  let wroteMeta = false;
+  for (const prevFile of params.prevFiles) {
+    const dst = params.resolveFile(params.filesSnapDir, prevFile.path);
+    fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
+    if (prevFile.path === params.syncMetaFile) {
+      params.writeSyncMeta();
+      const info = sha256File(dst);
+      entries.push({ path: params.syncMetaFile, size: info.size, sha256: info.sha256, mtimeMs: info.mtimeMs });
+      wroteMeta = true;
+    } else {
+      linkOrCopyFile(params.resolveFile(params.prevFilesDir, prevFile.path), dst);
+      entries.push({ ...prevFile });
+    }
+  }
+  if (!wroteMeta) {
+    const dst = params.resolveFile(params.filesSnapDir, params.syncMetaFile);
+    params.writeSyncMeta();
+    const info = sha256File(dst);
+    entries.push({ path: params.syncMetaFile, size: info.size, sha256: info.sha256, mtimeMs: info.mtimeMs });
+  }
+  return entries;
+}
+
+const PAGE_HASH_TRUNCATED_BYTES = 16;
+const PAGE_HASH_CHUNK_BYTES = 2 * 1024 * 1024;
+
+export async function computeSqlitePageHashesAsync(
+  filePath: string,
+  pageSize = 4096,
+): Promise<{ size: number; sha256: string; pageCount: number; pageHashes: Buffer }> {
+  const stat = await fs.promises.lstat(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`Invalid SQLite snapshot file: ${filePath}`);
+  }
+  const pageCount = Math.ceil(stat.size / pageSize);
+  const pageHashes = Buffer.allocUnsafe(pageCount * PAGE_HASH_TRUNCATED_BYTES);
+  const fullHash = createHash("sha256");
+  if (stat.size === 0) {
+    return { size: 0, sha256: fullHash.digest("hex"), pageCount: 0, pageHashes };
+  }
+  const pagesPerChunk = Math.max(1, Math.floor(PAGE_HASH_CHUNK_BYTES / pageSize));
+  const chunkBuf = Buffer.allocUnsafe(Math.min(stat.size, pagesPerChunk * pageSize));
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    let offset = 0;
+    let page = 0;
+    while (offset < stat.size) {
+      const target = Math.min(chunkBuf.length, stat.size - offset);
+      let filled = 0;
+      while (filled < target) {
+        const { bytesRead } = await fh.read(chunkBuf, filled, target - filled, offset + filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      if (filled === 0) break;
+      const chunk = chunkBuf.subarray(0, filled);
+      fullHash.update(chunk);
+      for (let pos = 0; pos < filled; pos += pageSize, page++) {
+        const slice = chunk.subarray(pos, Math.min(pos + pageSize, filled));
+        createHash("sha256").update(slice).digest().copy(pageHashes, page * PAGE_HASH_TRUNCATED_BYTES, 0, PAGE_HASH_TRUNCATED_BYTES);
+      }
+      offset += filled;
+    }
+  } finally {
+    await fh.close();
+  }
+  return { size: stat.size, sha256: fullHash.digest("hex"), pageCount, pageHashes };
+}
+
 export function sha256File(filePath: string): { size: number; sha256: string; mtimeMs: number } {
   const stat = fs.lstatSync(filePath);
   if (!stat.isFile()) throw new Error(`Invalid regular file: ${filePath}`);

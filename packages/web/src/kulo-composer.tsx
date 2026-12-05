@@ -251,11 +251,12 @@ export function useTopicAttachments() {
 }
 
 export function KuloComposer({
-  draftText, onDraftTextChange, attachments, onEnqueueFiles, onRemoveAttachment, onRetryAttachment, onCancelAttachment, onPreviewImage, onSubmit, onAbort,
+  draftText, draftRevision, onDraftTextChange, attachments, onEnqueueFiles, onRemoveAttachment, onRetryAttachment, onCancelAttachment, onPreviewImage, onSubmit, onAbort,
   busy = false, connected, canQueueMessages = connected, placeholder = composerPlaceholder(), textareaRef, allowAttachments = true, isSendDisabled = false, onConfigure, conversationKey, onTranscribeVoice,
   voiceCallTarget, onResolveVoiceCallTarget, onOpenCall, onConfigureVoice, replyTo, onCancelReply, deviceJoin, allowVoice = true, uploadMenuKinds = DEFAULT_UPLOAD_MENU_KINDS,
 }: {
   draftText: string;
+  draftRevision?: number;
   onDraftTextChange: (next: string) => void;
   attachments: readonly DraftAttachment[];
   onEnqueueFiles: (files: FileList | File[]) => void;
@@ -298,7 +299,23 @@ export function KuloComposer({
   const voiceActionRef = useRef<HTMLButtonElement>(null);
   const localTextareaRef = useRef<HTMLTextAreaElement>(null);
   const inputRef = textareaRef ?? localTextareaRef;
-  const displayedDraft = deviceJoin?.preview ?? draftText;
+  const [localDraft, setLocalDraft] = useState(draftText);
+  const syncedDraftRef = useRef({ draftText, draftRevision, conversationKey });
+  if (
+    syncedDraftRef.current.draftText !== draftText ||
+    syncedDraftRef.current.draftRevision !== draftRevision ||
+    syncedDraftRef.current.conversationKey !== conversationKey
+  ) {
+    syncedDraftRef.current = { draftText, draftRevision, conversationKey };
+    if (localDraft !== draftText) setLocalDraft(draftText);
+  }
+  const onDraftTextChangeRef = useRef(onDraftTextChange);
+  onDraftTextChangeRef.current = onDraftTextChange;
+  const updateDraft = useCallback((next: string) => {
+    setLocalDraft(next);
+    onDraftTextChangeRef.current(next);
+  }, []);
+  const displayedDraft = deviceJoin?.preview ?? localDraft;
   const joining = deviceJoin?.phase === "joining";
   const { chatFontSize } = useKuloAppearance();
   const { focusProps, isFocusVisible } = useFocusRing({ within: true });
@@ -308,11 +325,11 @@ export function KuloComposer({
   const [preparingCall, setPreparingCall] = useState(false);
   const [callPreparationError, setCallPreparationError] = useState<string>();
   const callOperation = useRef(0);
-  const draftRef = useRef({ draftText, onDraftTextChange });
-  draftRef.current = { draftText, onDraftTextChange };
+  const draftRef = useRef({ draftText: localDraft, updateDraft });
+  draftRef.current = { draftText: localDraft, updateDraft };
   const voice = useVoiceRecorder(conversationKey, onTranscribeVoice, (text) => {
     const current = draftRef.current;
-    current.onDraftTextChange(`${current.draftText}${current.draftText && !/\s$/.test(current.draftText) ? "\n" : ""}${text}`);
+    current.updateDraft(`${current.draftText}${current.draftText && !/\s$/.test(current.draftText) ? "\n" : ""}${text}`);
     requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
   });
   const voiceActive = allowVoice && (voice.phase === "requesting" || voice.phase === "recording" || voice.phase === "transcribing");
@@ -359,31 +376,35 @@ export function KuloComposer({
     requestAnimationFrame(() => microphoneRef.current?.focus({ preventScroll: true }));
   };
   useEffect(() => { setDragActive(false); dragDepthRef.current = 0; }, [conversationKey]);
-  useLayoutEffect(() => {
+  const fitTextareaHeight = useCallback(() => {
     const element = inputRef.current;
     if (!element) return;
-    const fit = () => {
-      element.style.height = "auto";
-      const style = getComputedStyle(element);
-      const borderHeight = parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
-      const minHeight = parseFloat(style.minHeight);
-      // scrollHeight includes padding, while the textarea's border-box height also includes its borders.
-      const contentHeight = element.value ? element.scrollHeight + borderHeight : minHeight;
-      element.style.height = `${Math.min(parseFloat(style.maxHeight), Math.max(minHeight, contentHeight))}px`;
-    };
-    fit();
+    element.style.height = "auto";
+    const style = getComputedStyle(element);
+    const borderHeight = parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+    const minHeight = parseFloat(style.minHeight);
+    // scrollHeight includes padding, while the textarea's border-box height also includes its borders.
+    const contentHeight = element.value ? element.scrollHeight + borderHeight : minHeight;
+    element.style.height = `${Math.min(parseFloat(style.maxHeight), Math.max(minHeight, contentHeight))}px`;
+  }, [inputRef]);
+  useLayoutEffect(() => {
+    fitTextareaHeight();
+  }, [displayedDraft, chatFontSize, voiceActive, fitTextareaHeight]);
+  useLayoutEffect(() => {
+    const element = inputRef.current;
+    if (!element || typeof ResizeObserver !== "function") return;
     let width = element.clientWidth;
     const observer = new ResizeObserver(() => {
       if (element.clientWidth === width) return;
       width = element.clientWidth;
-      fit();
+      fitTextareaHeight();
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [displayedDraft, inputRef, chatFontSize, voiceActive]);
+  }, [inputRef, voiceActive, fitTextareaHeight]);
   const uploadingCount = attachments.filter((item) => item.status === "uploading").length;
   const hasFailed = attachments.some((item) => item.status === "error");
-  const hasSendablePayload = draftText.trim().length > 0 || attachments.some((item) => item.status === "ready" && item.attachment);
+  const hasSendablePayload = localDraft.trim().length > 0 || attachments.some((item) => item.status === "ready" && item.attachment);
   const canSend = deviceJoin ? !voiceActive && (deviceJoin.phase === "preview" || deviceJoin.phase === "retry")
     : canQueueMessages && !isSendDisabled && !onConfigure && !voiceActive && uploadingCount === 0 && !hasFailed && hasSendablePayload;
   const { primary: action, showStop } = deviceJoin
@@ -411,15 +432,16 @@ export function KuloComposer({
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229 || joining) return;
-    const action = composerEnterAction(event, platform);
-    if (!action) return;
+    const keyAction = composerEnterAction(event, platform);
+    if (!keyAction) return;
     event.preventDefault();
-    if (action === "send") {
+    if (keyAction === "send") {
       if (canSend) onSubmit();
+      else if (onConfigure && !voiceActive && !deviceJoin && (hasSendablePayload || attachments.length > 0)) onConfigure();
     } else {
       const element = event.currentTarget;
       const next = insertComposerNewline(element.value, element.selectionStart, element.selectionEnd);
-      onDraftTextChange(next.text);
+      updateDraft(next.text);
       requestAnimationFrame(() => {
         if (inputRef.current === element && element.value === next.text) element.setSelectionRange(next.caret, next.caret);
       });
@@ -490,7 +512,7 @@ export function KuloComposer({
         </div>;
       })}
     </div>}
-    <div className="kulo-composer-input-row flex w-full items-end gap-2" data-voice-active={voiceActive || undefined}>
+    <div className="kulo-composer-input-row flex w-full items-end gap-2" data-action={action} data-voice-active={voiceActive || undefined}>
       {voiceActive ? <>
         <Button isIconOnly variant="tertiary" aria-label={voice.phase === "transcribing" ? tr("取消转写", "Cancel transcription") : tr("取消录音", "Cancel recording")} className="kulo-composer-button kulo-composer-control" onPress={discardVoice}><KuloIcon name="close" size={20} /></Button>
         <RecordingWaveform levels={voice.levels} />
@@ -514,7 +536,7 @@ export function KuloComposer({
         </Dropdown.Menu></Dropdown.Popover>
       </Dropdown>}
       <TextArea ref={inputRef} data-kulo-companion-input="" rows={1} aria-label={deviceJoin ? tr("接入邀请", "Device invitation") : placeholder} aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`} variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={displayedDraft} readOnly={joining}
-        onChange={(event) => onDraftTextChange(event.target.value)} onKeyDown={handleKeyDown} onPaste={allowAttachments ? handlePaste : undefined}
+        onChange={(event) => updateDraft(event.target.value)} onKeyDown={handleKeyDown} onPaste={allowAttachments ? handlePaste : undefined}
         onCompositionStart={() => { composingRef.current = true; }} onCompositionEnd={() => { composingRef.current = false; }} />
       {allowVoice && allowAttachments && !onConfigure && !deviceJoin && <div className="kulo-composer-voice-control">
         <Button ref={microphoneRef} isIconOnly variant="tertiary" aria-label={tr("语音输入", "Voice input")}

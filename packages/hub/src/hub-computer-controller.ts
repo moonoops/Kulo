@@ -10,6 +10,7 @@ import {
   type ComputerUseConfigurationInput,
   type ComputerUseSettings,
   type InheritedBrowserSession,
+  type TicketRecord,
 } from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
 import type { KuloCapabilities } from "./capabilities.js";
@@ -93,6 +94,7 @@ export class HubComputerController {
   readonly #inFlightOrchestratorBrowser = new Map<string, number>();
   readonly #transferTombstones = new TransferredBrowserSessionTombstones();
   readonly #closedTicketSessions = new Set<string>();
+  #hydratedTicketsRef: Readonly<Record<string, TicketRecord>> | undefined;
   #computerUseSettings: ComputerUseSettings = { browserEnabled: true, desktopEnabled: true };
   #runtime: HubComputerRuntimeDeps | null = null;
 
@@ -382,7 +384,12 @@ export class HubComputerController {
       const topic = state?.topics?.[topicId];
       if (!topic || topic.deletedAt) return [];
     }
-    hydrateInheritedTicketSessionsForPreview(state?.tickets, this.#computerSessions, this.#closedTicketSessions);
+    const tickets = state?.tickets;
+    if (tickets !== this.#hydratedTicketsRef) {
+      this.#hydratedTicketsRef = tickets;
+      hydrateInheritedTicketSessionsForPreview(tickets, this.#computerSessions, this.#closedTicketSessions);
+    }
+    if (this.#computerSessions.size === 0 && this.#orchestratorSessions.size === 0) return [];
     const sessions: ComputerPreviewSessionView[] = [];
     for (const [key, session] of this.#computerSessions) {
       const scope = session.conversationId !== undefined

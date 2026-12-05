@@ -613,6 +613,18 @@ export interface CompactionConfig {
   backgroundTokens: number;
 }
 
+export type MainBrainProviderId = "acp:antigravity";
+
+export interface MainBrainConfig {
+  provider: MainBrainProviderId;
+  modelId: string;
+  thinkingLevel: ThinkingEffort;
+}
+
+export function isMainBrainProviderId(value: unknown): value is MainBrainProviderId {
+  return value === "acp:antigravity";
+}
+
 export interface ModelGatewayConfig {
   baseUrl: string;
   apiMode: CustomProviderApi;
@@ -621,6 +633,7 @@ export interface ModelGatewayConfig {
   defaultProvider?: string;
   defaultModel: string;
   thinkingLevel: ThinkingEffort;
+  mainBrain?: MainBrainConfig;
   contextWindow?: number;
   compaction?: CompactionConfig;
   customProviders?: CustomProviderConfig[];

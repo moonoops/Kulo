@@ -809,15 +809,12 @@ it("publishes the same push policy change to connected mobile WebSocket and SSE 
   }
   const invalid = await f.request("/api/mobile/push/config", "PUT", { pushRelayEnabled: "invalid" });
   expect(invalid.status).toBe(400);
+  const directRejected = await f.request("/api/mobile/push/config", "PUT", { enabled: true, keyId: "A123456789" });
+  expect(directRejected.status).toBe(400);
+  const deleted = await f.request("/api/mobile/push/config", "DELETE");
+  expect(deleted.status).toBe(405);
   await flushSocketFrames(ws);
   expect(changes).toHaveLength(2);
-  const [event, sseEvent, cleared] = await Promise.all([nextPushFrame(ws, "hub.push_config_updated"), nextSse("hub.push_config_updated"),
-    f.request("/api/mobile/push/config", "DELETE")]);
-  expect(cleared.status).toBe(200);
-  expect(event).toEqual({ type: "hub.push_config_updated", updatedAt: expect.any(Number), directReady: false, pushRelayEnabled: false });
-  expect(sseEvent).toEqual(event);
-  await flushSocketFrames(ws);
-  expect(changes).toHaveLength(3);
 });
 
 it("rejects protected notification destinations on create and edit without changing metadata or encrypted credentials", async () => {

@@ -12,7 +12,7 @@ import {
   wrapUntrustedXmlBlock,
   type TicketRecord,
 } from "../packages/protocol/src/index.js";
-import { validateHostMaintenanceCommands } from "../packages/env/src/host-actions.js";
+import { HostActionService, validateHostMaintenanceCommands } from "../packages/env/src/host-actions.js";
 import { filterNativeAgentEnvironment } from "../packages/env/src/external-agent-env.js";
 import { connectAcp, connectCodex, type ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
 import type { ExternalAgentPipeOptions } from "../packages/env/src/external-agent-rpc.js";
@@ -469,5 +469,39 @@ describe("Batch 1 #10 Layer 1: external agent environment isolation", () => {
     expect(desktop.SSH_CONNECTION).toBeUndefined();
     expect(desktop.SSH_TTY).toBeUndefined();
     expect(desktop.SSH_AUTH_SOCK).toBe("/var/run/com.apple.launchd.test/Listeners");
+  });
+});
+
+describe("HostActionService inspect path protection signal", () => {
+  it("flags protectedEntriesOmitted when sensitive state files are hidden from directory listings without naming them", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-host-inspect-"));
+    tempDirs.push(dir);
+    const cleanDir = path.join(dir, "clean");
+    const hubDir = path.join(dir, "hub");
+    const controlDir = path.join(dir, "control");
+    fs.mkdirSync(cleanDir, { recursive: true });
+    fs.mkdirSync(hubDir, { recursive: true });
+    fs.writeFileSync(path.join(cleanDir, "visible.txt"), "ok");
+    fs.writeFileSync(path.join(hubDir, "state-version.json"), "{}");
+    fs.writeFileSync(path.join(hubDir, "push-relay.json"), "{}");
+    fs.writeFileSync(path.join(hubDir, "apns-devices.json"), "{}");
+    const service = new HostActionService({
+      controlRoot: controlDir,
+      getProtectedPaths: () => [path.join(hubDir, "push-relay.json"), path.join(hubDir, "apns-devices.json")],
+      getCoreProtectedPaths: () => [path.join(hubDir, "push-relay.json"), path.join(hubDir, "apns-devices.json")],
+      getExecutionTrustMode: () => "trusted",
+    });
+    const result = await service.execute({
+      kind: "inspect",
+      scope: "ports",
+      paths: [hubDir, cleanDir, path.join(hubDir, "push-relay.json")],
+      executionMode: "trusted",
+    });
+    expect(result.paths).toEqual([
+      expect.objectContaining({ path: hubDir, status: "directory", entries: ["state-version.json"], protectedEntriesOmitted: true }),
+      expect.objectContaining({ path: cleanDir, status: "directory", entries: ["visible.txt"] }),
+      { path: path.join(hubDir, "push-relay.json"), status: "denied" },
+    ]);
+    expect(result.paths?.[1]).not.toHaveProperty("protectedEntriesOmitted");
   });
 });

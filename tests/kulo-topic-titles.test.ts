@@ -276,5 +276,9 @@ describe("title response boundaries", () => {
     for (const raw of ["直接输出标题", '{"title":true}', '{"title":"一行\\n两行"}', JSON.stringify({ title: "长".repeat(49) })]) expect(() => parseTopicTitle(raw)).toThrow();
     expect(createTopicTitleJob("123...", [], "123...")).toBeUndefined();
     expect(createTopicTitleJob("", ["screenshot.png"], "screenshot.png")).toBeDefined();
+    expect(createTopicTitleJob("排查本机网络问题", [], "排查本机网络问题", { localOnly: true })).toMatchObject({
+      status: "pending",
+      localOnly: true,
+    });
   });
 });

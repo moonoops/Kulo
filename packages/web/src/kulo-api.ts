@@ -10,73 +10,74 @@ import { deliveryIntentKey } from "./features/chat/reliable-intents";
 import { updateAgentTerminal, type AgentTerminalState } from "./features/topics/agent-terminal-state";
 import { evaluateTopicConversationFrame, findRootConversationId } from "./features/shell/root-rotation";
 import {
-  ensureMediaSession,
-  getAuthTokenFromUrl,
-  KuloApiError,
-  kuloRest,
-  providerCatalog,
-  resetMediaSession,
+  ensureMediaSession, getAuthTokenFromUrl, KuloApiError, kuloRest, providerCatalog, resetMediaSession,
   type ChatHistoryPage,
 } from "./kulo-api-rest";
 import type {
-  AgentExpressionState,
-  AssistantItemView,
-  ChatDisplayItem,
-  ClientToHubMessage,
-  ClusterClientSummary,
-  EnvNodeDescriptor,
-  HubToClientMessage,
-  KuloSettingsView,
-  LiveStreamState,
-  MainSessionNotificationEvent,
-  ProjectView,
-  SettingsAssistantSnapshot,
-  SlotSummary,
-  SubagentCardView,
-  TicketCardView,
-  TicketRecord,
-  TopicActivity,
-  TopicSummary,
-  VoiceSnapshot,
+  AgentExpressionState, AssistantItemView, ChatDisplayItem, ClientToHubMessage, ClusterClientSummary,
+  EnvNodeDescriptor, HubToClientMessage, KuloSettingsView, LiveStreamState, MainSessionNotificationEvent,
+  ProjectView, SettingsAssistantSnapshot, SlotSummary, SubagentCardView, TicketCardView, TicketRecord,
+  TopicActivity, TopicSummary, VoiceSnapshot,
 } from "@kulo/protocol";
 
 export {
-  apiRequest,
-  ensureMediaSession,
-  getAuthTokenFromUrl,
-  KuloApiError,
-  kuloRest,
-  providerCatalog,
-  resolveAssetUrl,
-  type AssistantWorkspaceView,
-  type ChatHistoryPage,
-  type MediaSession,
-  type TicketDeliverable,
+  apiRequest, ensureMediaSession, getAuthTokenFromUrl, KuloApiError, kuloRest, providerCatalog, resolveAssetUrl,
+  type AssistantWorkspaceView, type ChatHistoryPage, type MediaSession, type TicketDeliverable,
 } from "./kulo-api-rest";
 
+const EMPTY_TERMINAL_ENTRIES: AgentTerminalState["entries"] = [];
+const CATALOG_FOCUS_REFRESH_TTL_MS = 30_000;
+const SETTINGS_FALLBACK_DELAY_MS = 1_500;
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameJsonValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const keysA = Object.keys(a), keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(b, key) || !sameJsonValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false;
+  }
+  return true;
+}
+
+function reuseUnchangedMessages(previous: ChatDisplayItem[], next: ChatDisplayItem[]): ChatDisplayItem[] {
+  if (!previous.length || !next.length) return !previous.length && !next.length ? previous : next;
+  const prevById = new Map<number, ChatDisplayItem>();
+  for (const item of previous) prevById.set(item.id, item);
+  let sameArray = previous.length === next.length;
+  let reusedAny = false;
+  const merged = next.map((item, index) => {
+    const prev = prevById.get(item.id);
+    if (prev && prev.role === item.role && prev.text === item.text && sameJsonValue(prev, item)) {
+      reusedAny = true;
+      if (sameArray && previous[index] !== prev) sameArray = false;
+      return prev;
+    }
+    sameArray = false;
+    return item;
+  });
+  return sameArray ? previous : reusedAny ? merged : next;
+}
+
 export const EMPTY_SETTINGS_ASSISTANT: SettingsAssistantSnapshot = {
-  topicId: null,
-  messages: [],
-  live: { busy: false, activeTools: [], queuedCount: 0 },
-  actions: [],
-  conversations: [],
+  topicId: null, messages: [], live: { busy: false, activeTools: [], queuedCount: 0 }, actions: [], conversations: [],
 };
 
 function readStored<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
     return raw !== null ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
+  } catch { return fallback; }
 }
 
 function writeStored(key: string, value: unknown): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // ignore
-  }
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ }
 }
 
 export interface TicketDetailSnapshot {
@@ -99,37 +100,17 @@ export interface KuloWsAckResult {
 }
 
 const COMMAND_ID_MESSAGE_TYPES = new Set<ClientToHubMessage["type"]>([
-  "ticket.steer",
-  "ticket.retry",
-  "ticket.stop",
-  "ticket.close",
-  "schedule.stop",
-  "schedule.delete",
-  "assistant.item_action",
+  "ticket.steer", "ticket.retry", "ticket.stop", "ticket.close", "schedule.stop", "schedule.delete", "assistant.item_action",
 ]);
 
-function attachTrackingId(msg: ClientToHubMessage): {
-  envelope: ClientToHubMessage;
-  trackingKey: string;
-} {
-  if (COMMAND_ID_MESSAGE_TYPES.has(msg.type)) {
-    const existing =
-      "commandId" in msg && typeof msg.commandId === "string" && msg.commandId.trim()
-        ? msg.commandId.trim()
-        : `cmd:${msg.type}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
-    return {
-      envelope: { ...msg, commandId: existing } as ClientToHubMessage,
-      trackingKey: existing,
-    };
-  }
-  const existing =
-    "requestId" in msg && typeof msg.requestId === "string" && msg.requestId.trim()
-      ? msg.requestId.trim()
-      : `req:${msg.type}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
-  return {
-    envelope: { ...msg, requestId: existing } as ClientToHubMessage,
-    trackingKey: existing,
-  };
+function attachTrackingId(msg: ClientToHubMessage): { envelope: ClientToHubMessage; trackingKey: string } {
+  const isCommand = COMMAND_ID_MESSAGE_TYPES.has(msg.type);
+  const field = isCommand ? "commandId" : "requestId";
+  const raw = field in msg ? (msg as Record<string, unknown>)[field] : undefined;
+  const key = typeof raw === "string" && raw.trim()
+    ? raw.trim()
+    : `${isCommand ? "cmd" : "req"}:${msg.type}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+  return { envelope: { ...msg, [field]: key } as ClientToHubMessage, trackingKey: key };
 }
 
 export function useKuloHubConnection() {
@@ -150,15 +131,21 @@ export function useKuloHubConnection() {
   const [historyBefore, setHistoryBefore] = useState<number>();
   const [historyPage, setHistoryPage] = useState<ChatHistoryPage & { topicId: string }>({ topicId: activeTopicId, messages: [], hasMore: true });
   const [historyLoading, setHistoryLoading] = useState(false);
+  const mergedHistoryRef = useRef<{ history: ChatDisplayItem[]; recent: ChatDisplayItem[]; merged: ChatDisplayItem[] } | null>(null);
   const messages = historyPage.topicId === activeTopicId && historyPage.messages.length
-    ? mergeChatHistory(historyPage.messages, recentMessages)
+    ? (mergedHistoryRef.current?.history === historyPage.messages && mergedHistoryRef.current.recent === recentMessages
+        ? mergedHistoryRef.current.merged
+        : (mergedHistoryRef.current = { history: historyPage.messages, recent: recentMessages, merged: mergeChatHistory(historyPage.messages, recentMessages) }).merged)
     : recentMessages;
   const canLoadHistory = historyPage.topicId === activeTopicId && historyPage.messages.length ? historyPage.hasMore : historyBefore !== undefined;
-  const [live, setLive] = useState<LiveStreamState>({
-    busy: false,
-    activeTools: [],
-    queuedCount: 0,
-  });
+  const [live, setLive] = useState<LiveStreamState>({ busy: false, activeTools: [], queuedCount: 0 });
+  const pendingLiveRef = useRef<{ frameId: number; topicId: string; live: LiveStreamState } | null>(null);
+  const cancelPendingLive = useCallback(() => {
+    const pending = pendingLiveRef.current;
+    if (!pending) return;
+    pendingLiveRef.current = null;
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(pending.frameId);
+  }, []);
   const [agentTerminal, setAgentTerminal] = useState<AgentTerminalState | null>(null);
   const [tickets, setTickets] = useState<TicketCardView[]>([]);
   const [assistantItems, setAssistantItems] = useState<AssistantItemView[]>([]);
@@ -167,36 +154,24 @@ export function useKuloHubConnection() {
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [ticketSnapshotVersion, setTicketSnapshotVersion] = useState(0);
-  const [slots, setSlots] = useState<SlotSummary>({
-    used: 0,
-    max: 3,
-    queuedCount: 0,
-  });
+  const [slots, setSlots] = useState<SlotSummary>({ used: 0, max: 3, queuedCount: 0 });
   const [envs, setEnvs] = useState<EnvNodeDescriptor[]>([]);
   const [cluster, setCluster] = useState<ClusterClientSummary | null>(null);
   const clusterPrimaryKeyRef = useRef<string | null>(null);
   const [expression, setExpression] = useState<AgentExpressionState | null>(null);
   const [settings, setSettings] = useState<KuloSettingsView | null>(null);
-  useEffect(() => {
-    if (settings) void providerCatalog.configure(settings);
-  }, [settings]);
+  useEffect(() => { if (settings) void providerCatalog.configure(settings); }, [settings]);
   const [settingsAssistant, setSettingsAssistant] = useState<SettingsAssistantSnapshot>(EMPTY_SETTINGS_ASSISTANT);
   const [settingsAssistantLoaded, setSettingsAssistantLoaded] = useState(false);
   const [settingsAssistantError, setSettingsAssistantError] = useState<string | null>(null);
   const [capabilitiesUpdateVersion, setCapabilitiesUpdateVersion] = useState(0);
   const [voiceSnapshot, setVoiceSnapshot] = useState<VoiceSnapshot | undefined>(undefined);
   const settingsSubscriptionErrorRef = useRef<string | null>(null);
-  const [inspectedTicket, setInspectedTicket] =
-    useState<TicketDetailSnapshot | null>(null);
-  const [inspectError, setInspectError] = useState<{
-    ticketId: string;
-    message: string;
-  } | null>(null);
+  const [inspectedTicket, setInspectedTicket] = useState<TicketDetailSnapshot | null>(null);
+  const [inspectError, setInspectError] = useState<{ ticketId: string; message: string } | null>(null);
   const [topicErrors, setTopicErrors] = useState<Record<string, string>>({});
   const [globalError, setGlobalError] = useState<string | null>(null);
-  const [showProcess, setShowProcessState] = useState<boolean>(() =>
-    readStored<boolean>("kulo:show-process", false),
-  );
+  const [showProcess, setShowProcessState] = useState<boolean>(() => readStored<boolean>("kulo:show-process", false));
 
   const wsRef = useRef<WebSocket | null>(null);
   const readySocketRef = useRef<WebSocket | null>(null);
@@ -401,6 +376,7 @@ export function useKuloHubConnection() {
   const selectTopic = useCallback(
     (topicId: string) => {
       if (topicId === activeTopicRef.current && !changingTopicRef.current) return;
+      cancelPendingLive();
       activeTopicRef.current = topicId;
       activeConversationIdRef.current = undefined;
       selectionVersionRef.current++;
@@ -417,15 +393,21 @@ export function useKuloHubConnection() {
       writeStored("kulo:active-topic", topicId);
       sendTopicSelection();
     },
-    [sendTopicSelection],
+    [cancelPendingLive, sendTopicSelection],
   );
 
   useEffect(() => {
     let closed = false;
     let hasConnected = false;
+    let settingsReceived = false;
+    let lastCatalogRefreshAt = Date.now();
     void providerCatalog.ensure();
     const refreshCatalogWhenVisible = () => {
-      if (document.visibilityState === "visible" && !providerCatalog.getSnapshot().refreshing) void providerCatalog.refresh();
+      if (document.visibilityState !== "visible" || providerCatalog.getSnapshot().refreshing) return;
+      const now = Date.now();
+      if (now - lastCatalogRefreshAt < CATALOG_FOCUS_REFRESH_TTL_MS) return;
+      lastCatalogRefreshAt = now;
+      void providerCatalog.refresh();
     };
     window.addEventListener("focus", refreshCatalogWhenVisible);
     document.addEventListener("visibilitychange", refreshCatalogWhenVisible);
@@ -462,6 +444,7 @@ export function useKuloHubConnection() {
     };
 
     const disconnect = (reason: string) => {
+      cancelPendingLive();
       const ws = wsRef.current;
       wsRef.current = null;
       readySocketRef.current = null;
@@ -509,6 +492,7 @@ export function useKuloHubConnection() {
       const ws = new WebSocket(wsUrl);
       let versionedSelections = false;
       const resetRootViewState = (nextRootConvId: number) => {
+        cancelPendingLive();
         activeConversationIdRef.current = nextRootConvId;
         rootConversationIdRef.current = nextRootConvId;
         changingTopicRef.current = false;
@@ -541,7 +525,10 @@ export function useKuloHubConnection() {
 
       ws.onopen = () => {
         if (closed || wsRef.current !== ws) return;
-        if (hasConnected) void providerCatalog.refresh();
+        if (hasConnected) {
+          lastCatalogRefreshAt = Date.now();
+          void providerCatalog.refresh();
+        }
         hasConnected = true;
         lastReceivedAt = Date.now();
         clearTimeout(openingTimer);
@@ -585,6 +572,7 @@ export function useKuloHubConnection() {
               }
               break;
             case "hub.snapshot": {
+              cancelPendingLive();
               const first = readySocketRef.current !== ws;
               const selectionVersion = selectionVersionRef.current;
               const selectedTopic = activeTopicRef.current;
@@ -651,7 +639,7 @@ export function useKuloHubConnection() {
                 setAgentTerminal((previous) => updateAgentTerminal(convChanged ? null : previous, {
                   topicId: msg.activeTopicId, messages: msg.messages, live: msg.live, tickets: msg.tickets,
                 }));
-                setMessages(msg.messages);
+                setMessages((previous) => convChanged ? msg.messages : reuseUnchangedMessages(previous, msg.messages));
                 seenMessageIdsRef.current = new Set(msg.messages.map((item) => item.id));
                 setConversationLoaded(true);
                 setNewMessageIds(new Set());
@@ -686,7 +674,11 @@ export function useKuloHubConnection() {
               setSlots(msg.slots);
               setEnvs(msg.envs);
               if (msg.expression !== undefined) setExpression(msg.expression);
-              if (msg.settings) setSettings(msg.settings);
+              if (msg.settings) {
+                settingsReceived = true;
+                clearTimeout(settingsFallbackTimer);
+                setSettings(msg.settings);
+              }
               break;
             }
             case "hub.topics": {
@@ -725,16 +717,30 @@ export function useKuloHubConnection() {
                 setNewMessageIds((previous) => new Set(msg.messages.filter((item) => previous.has(item.id) || fresh.includes(item.id)).map((item) => item.id)));
                 changingTopicRef.current = false;
                 setHistoryBefore(msg.historyBefore);
-                setMessages(msg.messages);
+                setMessages((previous) => reuseUnchangedMessages(previous, msg.messages));
                 setConversationLoaded(true);
               }
               break;
             case "hub.live":
               if (acceptsTopicFrame(msg.topicId, msg.selectionVersion, msg.conversationId)) {
-                setAgentTerminal((previous) => updateAgentTerminal(previous, {
-                  topicId: msg.topicId ?? activeTopicRef.current, live: msg.live,
-                }));
-                setLive(msg.live);
+                const liveTopicId = msg.topicId ?? activeTopicRef.current;
+                if (!msg.live.busy || typeof requestAnimationFrame !== "function") {
+                  cancelPendingLive();
+                  setAgentTerminal((previous) => updateAgentTerminal(previous, { topicId: liveTopicId, live: msg.live }));
+                  setLive(msg.live);
+                } else if (pendingLiveRef.current) {
+                  pendingLiveRef.current.topicId = liveTopicId;
+                  pendingLiveRef.current.live = msg.live;
+                } else {
+                  const frameId = requestAnimationFrame(() => {
+                    const queued = pendingLiveRef.current;
+                    pendingLiveRef.current = null;
+                    if (!queued || closed) return;
+                    setAgentTerminal((previous) => updateAgentTerminal(previous, { topicId: queued.topicId, live: queued.live }));
+                    setLive(queued.live);
+                  });
+                  pendingLiveRef.current = { frameId, topicId: liveTopicId, live: msg.live };
+                }
               }
               break;
             case "hub.tickets":
@@ -782,42 +788,28 @@ export function useKuloHubConnection() {
               setExpression(msg.expression);
               break;
             case "hub.settings":
+              settingsReceived = true;
+              clearTimeout(settingsFallbackTimer);
               setSettings(msg.settings);
               break;
             case "hub.ticket_detail":
-              setInspectError((cur) =>
-                cur?.ticketId === msg.ticket.id ? null : cur,
-              );
+              setInspectError((cur) => (cur?.ticketId === msg.ticket.id ? null : cur));
               setInspectedTicket({
-                ticket: msg.ticket,
-                transcript: msg.transcript,
-                live: msg.live,
+                ticket: msg.ticket, transcript: msg.transcript, live: msg.live,
                 ...(msg.subagents?.length ? { subagents: msg.subagents } : {}),
               });
               break;
             case "hub.ticket_telemetry":
               setInspectedTicket((current) => {
-                if (
-                  !current ||
-                  current.ticket.id !== msg.ticketId ||
-                  current.ticket.runEpoch !== msg.runEpoch ||
-                  !current.ticket.externalExecution
-                ) {
-                  return current;
-                }
-                if (
-                  current.ticket.externalExecution.sessionId &&
-                  msg.sessionId &&
-                  current.ticket.externalExecution.sessionId !== msg.sessionId
-                ) {
-                  return current;
-                }
+                const ext = current?.ticket.externalExecution;
+                if (!current || current.ticket.id !== msg.ticketId || current.ticket.runEpoch !== msg.runEpoch || !ext) return current;
+                if (ext.sessionId && msg.sessionId && ext.sessionId !== msg.sessionId) return current;
                 return {
                   ...current,
                   ticket: {
                     ...current.ticket,
                     externalExecution: {
-                      ...current.ticket.externalExecution,
+                      ...ext,
                       ...(msg.contextUsage !== undefined ? { contextUsage: msg.contextUsage } : {}),
                       ...(msg.activeSessionMode !== undefined ? { activeSessionMode: msg.activeSessionMode } : {}),
                     },
@@ -844,9 +836,7 @@ export function useKuloHubConnection() {
                 }
               }
               if (msg.action === "ticket.inspect" && msg.ticketId) {
-                setInspectError((cur) =>
-                  cur?.ticketId === msg.ticketId ? null : cur,
-                );
+                setInspectError((cur) => (cur?.ticketId === msg.ticketId ? null : cur));
               }
               break;
             }
@@ -867,17 +857,11 @@ export function useKuloHubConnection() {
                 }
               }
               if (msg.action === "ticket.inspect" && msg.ticketId) {
-                setInspectError({
-                  ticketId: msg.ticketId,
-                  message: msg.message,
-                });
+                setInspectError({ ticketId: msg.ticketId, message: msg.message });
                 break;
               }
               if (!consumedByCaller) {
-                if (msg.action?.startsWith("settings.assistant.")) {
-                  setSettingsAssistantError(msg.message);
-                  break;
-                }
+                if (msg.action?.startsWith("settings.assistant.")) { setSettingsAssistantError(msg.message); break; }
                 if (msg.action === "topic.select" && msg.topicId === activeTopicRef.current && msg.topicId !== "root" &&
                   msg.requestId === `select:${selectionVersionRef.current}` &&
                   ["topic_not_found", "topic_deleted", "project_not_found", "project_binding_pending"].includes(msg.code ?? "")) {
@@ -885,17 +869,9 @@ export function useKuloHubConnection() {
                   setGlobalError(msg.message);
                   break;
                 }
-                if (msg.action === "state.sync" || (!msg.topicId && (!topicsLoadedRef.current || !schedulesLoadedRef.current))) {
-                  setSnapshotError(msg.message);
-                }
-                if (msg.topicId) {
-                  setTopicErrors((prev) => ({
-                    ...prev,
-                    [msg.topicId!]: msg.message,
-                  }));
-                } else {
-                  setGlobalError(msg.message);
-                }
+                if (msg.action === "state.sync" || (!msg.topicId && (!topicsLoadedRef.current || !schedulesLoadedRef.current))) setSnapshotError(msg.message);
+                if (msg.topicId) setTopicErrors((prev) => ({ ...prev, [msg.topicId!]: msg.message }));
+                else setGlobalError(msg.message);
               }
               break;
             }
@@ -935,13 +911,15 @@ export function useKuloHubConnection() {
         if (!closed) setGlobalError(error instanceof Error ? error.message : t("媒体连接已过期", "The media connection has expired"));
       });
     }, 60_000);
-    kuloRest
-      .getSettings()
-      .then((s) => setSettings((cur) => cur ?? s))
-      .catch(() => {});
+    const settingsFallbackTimer = setTimeout(() => {
+      if (closed || settingsReceived) return;
+      void kuloRest.getSettings().then((s) => setSettings((cur) => cur ?? s)).catch(() => {});
+    }, SETTINGS_FALLBACK_DELAY_MS);
 
     return () => {
       closed = true;
+      cancelPendingLive();
+      clearTimeout(settingsFallbackTimer);
       window.removeEventListener("focus", refreshCatalogWhenVisible);
       document.removeEventListener("visibilitychange", refreshCatalogWhenVisible);
       connectionRecoveryRef.current = undefined;
@@ -960,7 +938,7 @@ export function useKuloHubConnection() {
       const ws = wsRef.current; wsRef.current = null; readySocketRef.current = null;
       if (ws) { ws.onclose = null; ws.close(); }
     };
-  }, [bindOutbox, selectTopic, sendTopicSelection, transmitWsWithAck]);
+  }, [bindOutbox, cancelPendingLive, selectTopic, sendTopicSelection, transmitWsWithAck]);
 
   const loadEarlierMessages = async () => {
     const before = historyPage.topicId === activeTopicId && historyPage.messages.length ? historyPage.beforeEntryId : historyBefore;
@@ -1027,7 +1005,7 @@ export function useKuloHubConnection() {
     enqueueWs, waitForQueuedAck, retryQueuedWs, removeAcceptedWs, discardFailedWs,
     activeTopicId, selectTopic, topics, topicsLoaded, topicActivities, setTopics, projects, setProjects,
     messages, conversationLoaded, newMessageIds, canLoadHistory, historyLoading, loadEarlierMessages,
-    live, terminalEntries: agentTerminal?.topicId === activeTopicId ? agentTerminal.entries : [],
+    live, terminalEntries: agentTerminal?.topicId === activeTopicId ? agentTerminal.entries : EMPTY_TERMINAL_ENTRIES,
     tickets, assistantItems, ticketsLoaded, schedulesLoaded, snapshotError, refreshSnapshot, ticketSnapshotVersion,
     slots, envs, cluster, expression, settings, setSettings,
     settingsAssistant, settingsAssistantLoaded, settingsAssistantError, setSettingsAssistantError,

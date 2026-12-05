@@ -25,16 +25,21 @@ const WINDOWS_JOB_RUNNER_PATH = path.resolve(
   "../native/windows-job-runner.ps1",
 );
 
+let cachedSelfFingerprint: string | undefined;
+let cachedSelfFingerprintReady = false;
+
 export function processFingerprint(pid: number): string | undefined {
+  if (pid === process.pid && cachedSelfFingerprintReady) return cachedSelfFingerprint;
+  let value: string | undefined;
   try {
     if (process.platform === "linux") {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      return stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)[19];
-    }
-    if (process.platform === "darwin") return execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
-    if (process.platform === "win32") {
+      value = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/)[19];
+    } else if (process.platform === "darwin") {
+      value = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+    } else if (process.platform === "win32") {
       const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      return execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000, windowsHide: true }).trim() || undefined;
+      value = execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000, windowsHide: true }).trim() || undefined;
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -42,7 +47,11 @@ export function processFingerprint(pid: number): string | undefined {
     if (typeof (error as { status?: number }).status === "number" || code) return undefined;
     throw error;
   }
-  return undefined;
+  if (pid === process.pid) {
+    cachedSelfFingerprint = value;
+    cachedSelfFingerprintReady = true;
+  }
+  return value;
 }
 
 async function workerSupervisor(): Promise<void> {
@@ -297,9 +306,18 @@ export async function cleanSupervisedExecution(controlDirectory: string): Promis
     const cleanup = state.sandboxCleanup;
     if (cleanup.length !== 4 || cleanup[0] !== path.join(fs.realpathSync(controlDirectory), "macos-worker-cleanup") || cleanup[1] !== "--cleanup" || cleanup.some((value) => typeof value !== "string")) throw new Error("Invalid sandbox cleanup receipt");
     const supervisorActive = () => {
-      if (!state.supervisorPid || !state.supervisorIdentity || processFingerprint(state.supervisorPid) !== state.supervisorIdentity) return false;
-      try { return !execFileSync("/bin/ps", ["-p", String(state.supervisorPid), "-o", "stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z"); }
-      catch (error) { if ((error as { status?: number }).status === 1 || (error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+      if (!state.supervisorPid || !state.supervisorIdentity) return false;
+      if (process.platform !== "darwin") return processFingerprint(state.supervisorPid) === state.supervisorIdentity;
+      try {
+        const output = execFileSync("/bin/ps", ["-p", String(state.supervisorPid), "-o", "stat=,lstart="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        const match = output.match(/^(\S+)\s+(.+)$/);
+        return Boolean(match && match[2] === state.supervisorIdentity && !match[1]!.startsWith("Z"));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code && !["ENOENT", "ESRCH"].includes(code)) throw error;
+        if (typeof (error as { status?: number }).status === "number" || code) return false;
+        throw error;
+      }
     };
     if (supervisorActive()) {
       try { process.kill(state.supervisorPid!, "SIGTERM"); }
@@ -319,11 +337,13 @@ export async function cleanSupervisedExecution(controlDirectory: string): Promis
     });
     if (result) return true;
     const until = Date.now() + 2_500;
+    let delay = 15;
     while (supervisorActive() && Date.now() < until) {
       if (!fs.existsSync(stateFile)) return false;
       state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as typeof state;
       if (state.state === "stopped") return false;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(1, until - Date.now()))));
+      delay = Math.min(delay * 2, 200);
     }
     return supervisorActive();
   }
@@ -353,19 +373,25 @@ export async function cleanSupervisedExecution(controlDirectory: string): Promis
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
       }
       const until = Date.now() + 2_000;
-      while (alive() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 30));
+      let delay = 15;
+      while (alive() && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(1, until - Date.now()))));
+        delay = Math.min(delay * 2, 200);
+      }
       return alive();
     }
     try { process.kill(state.supervisorPid, "SIGTERM"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   }
   const until = Date.now() + 2_500;
+  let delay = 15;
   while (Date.now() < until) {
     if (!fs.existsSync(stateFile)) return false;
     state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as typeof state;
     if (state.state === "stopped") return false;
     if (state.state === "cleanup_pending") return true;
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(1, until - Date.now()))));
+    delay = Math.min(delay * 2, 200);
   }
   return true;
 }

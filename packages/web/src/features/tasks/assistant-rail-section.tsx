@@ -3,6 +3,7 @@ import { Button, Card, Dropdown, Label, Spinner, Tooltip } from "@heroui/react";
 import { isAssistantDecisionItem, type AssistantItemAction, type AssistantItemView } from "@kulo/protocol";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
+import { localizeNeutralHealthSummary } from "../notifications/session-notification-format";
 import { dismissAssistantItems, type DismissAssistantItemsResult } from "./assistant-rail-api";
 import {
   assistantItemAgeLabel,
@@ -226,7 +227,7 @@ export function AssistantRailSection({
                     onPress={() => void runAssistantAction(item, "promote_to_topic")}
                   >
                     <strong className="kulo-task-title" title={item.title}>{item.title}</strong>
-                    {item.summary && <span className="kulo-assistant-summary">{item.summary}</span>}
+                    {item.summary && <span className="kulo-assistant-summary">{localizeNeutralHealthSummary(item.summary, t)}</span>}
                     {item.pendingAction?.previewText && (
                       <span className="kulo-assistant-preview" title={item.pendingAction.previewText}>{item.pendingAction.previewText}</span>
                     )}

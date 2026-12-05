@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { Button, Tooltip } from "@heroui/react";
 import { useFocusVisible } from "react-aria";
 import { activeConversationTurn, conversationTurnId, TURN_SCROLL_PADDING, type ConversationTurn } from "./conversation-outline-model";
-import { useReducedContentMotion } from "./use-content-motion";
+import { getReducedContentMotion, useReducedContentMotion } from "./use-content-motion";
 import { useOutlineScrollActivity } from "./use-outline-scroll-activity";
 import "./conversation-outline.css";
 
@@ -28,6 +28,7 @@ export function ConversationOutline({ turns, topicId, scrollRef, onNavigate }: {
     const scroll = scrollRef.current;
     if (!scroll || turns.length < 2) return;
     let frame = 0;
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     let measure = true;
     let anchors: Array<{ id: number; top: number }> = [];
     const update = () => {
@@ -43,12 +44,21 @@ export function ConversationOutline({ turns, topicId, scrollRef, onNavigate }: {
       setActiveId(activeConversationTurn(anchors, scroll.scrollTop, scroll.clientHeight, scroll.scrollHeight));
     };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
-    const observer = new ResizeObserver(() => { measure = true; schedule(); });
+    const scheduleResize = () => {
+      if (resizeTimer !== undefined) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = undefined;
+        measure = true;
+        schedule();
+      }, 180);
+    };
+    const observer = new ResizeObserver(scheduleResize);
     observer.observe(scroll);
     if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
     scroll.addEventListener("scroll", schedule, { passive: true });
     schedule();
     return () => {
+      clearTimeout(resizeTimer);
       cancelAnimationFrame(frame);
       observer.disconnect();
       scroll.removeEventListener("scroll", schedule);
@@ -84,7 +94,7 @@ export function ConversationOutline({ turns, topicId, scrollRef, onNavigate }: {
       node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - scroll.clientTop + scroll.scrollTop - TURN_SCROLL_PADDING));
     if (Math.abs(top - scroll.scrollTop) < 1) return;
     onNavigate();
-    const reduced = reducedMotion || document.documentElement.dataset.reduceMotion === "true" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduced = reducedMotion || getReducedContentMotion();
     scroll.scrollTo({ top, behavior: reduced ? "instant" : "smooth" });
   };
 

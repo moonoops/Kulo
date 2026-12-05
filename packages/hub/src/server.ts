@@ -1,8 +1,7 @@
-import fs from "node:fs";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import http from "node:http";
 import path from "node:path";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { URL, fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
@@ -63,6 +62,7 @@ import { createAssistantStream } from "./http/assistant-stream.js";
 import { createClientBroadcast } from "./http/client-broadcast.js";
 import { ClientEventStream } from "./http/client-event-stream.js";
 import { createClientSnapshotPublisher } from "./http/client-snapshot.js";
+import { createStaticAssetHandler, sendJson, streamStaticFile } from "./http/static-assets.js";
 import type { HubHttpRouteContext } from "./http/context.js";
 import { hasProxyForwardingHeaders, isDirectLocalHttpRequest, isSameOriginHttpRequest, resolveHttpRequestOrigin, resolveHubRequestAuthority } from "./http/authority.js";
 import { handleCapabilitiesRoutes } from "./http/capabilities-routes.js";
@@ -109,21 +109,6 @@ export interface KuloHubServer {
   close(): Promise<void>;
 }
 
-const MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
-  ".ico": "image/x-icon",
-};
-
 function resolveDefaultWebDistDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, "../../web/dist");
@@ -168,61 +153,6 @@ async function readJsonObject(req: http.IncomingMessage, maxBytes?: number): Pro
     throw new ProjectError(400, "invalid_request", "请求参数必须是对象。");
   }
   return value as Record<string, unknown>;
-}
-
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  if (res.headersSent || res.writableEnded || res.destroyed) { if (!res.writableEnded && !res.destroyed) res.end(); return; }
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-  });
-  res.end(JSON.stringify(payload));
-}
-
-function webUiContentSecurityPolicy(html: string, mcpAppSandboxOrigin?: string): string {
-  const inlineHashes = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
-    .filter((match) => !/\bsrc\s*=/.test(match[1]!) && match[2]!.trim())
-    .map((match) => `'sha256-${createHash("sha256").update(match[2]!).digest("base64")}'`);
-  const frameSrc = mcpAppSandboxOrigin ? `frame-src 'self' about: ${mcpAppSandboxOrigin}` : "frame-src 'self' about:";
-  return [
-    "default-src 'self'",
-    `script-src 'self' 'wasm-unsafe-eval'${inlineHashes.length ? ` ${inlineHashes.join(" ")}` : ""}`,
-    "script-src-attr 'none'",
-    "style-src 'self' 'unsafe-inline'",
-    "font-src 'self' data:",
-    "img-src 'self' data: blob: https: http:",
-    "media-src 'self' data: blob: https: http:",
-    "connect-src 'self' ws: wss:",
-    "worker-src 'self' blob:",
-    frameSrc,
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'self'",
-  ].join("; ");
-}
-
-function streamStaticFile(filePath: string, res: http.ServerResponse, headers: http.OutgoingHttpHeaders): void {
-  const stream = fs.createReadStream(filePath);
-  res.on("close", () => stream.destroy());
-  stream.once("open", () => {
-    if (!res.headersSent) res.writeHead(200, headers);
-    stream.pipe(res);
-  });
-  stream.once("error", () => {
-    if (!res.headersSent) {
-      res.writeHead(500, {
-        "content-type": "text/plain; charset=utf-8",
-        "cache-control": "no-store",
-        "referrer-policy": "no-referrer",
-        "x-content-type-options": "nosniff",
-      });
-      res.end("Internal Server Error");
-    } else {
-      res.destroy();
-    }
-  });
 }
 
 export interface KuloHubServerOptions {
@@ -484,7 +414,10 @@ export async function startKuloHubServer(
   const clientTopics = new Map<WebSocket, string>();
   const incrementalTicketClients = new WeakSet<WebSocket>();
   const settingsClients = new Map<WebSocket, string>();
-  const clientWss = new WebSocketServer({ noServer: true });
+  const clientWss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 },
+  });
   const envWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   const mobileProbeWss = new WebSocketServer({ noServer: true, maxPayload: 2048 });
   const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
@@ -860,7 +793,7 @@ export async function startKuloHubServer(
     stateDir: hub.config.stateDir, hubId: devices.hubId, devices, connectionManager: hub.connectionManager,
     subscribe: (listener) => hub.subscribe(listener), getCurrentTicketBoard: () => hub.getCurrentTicketBoard(),
     listTopics: () => hub.listTopics(), getSettings: () => hub.getSettingsView(),
-    isHandoverBarrierActive: () => hub.isHandoverBarrierActive, onPersist: info => clusterSync.markDirty(info?.vaultChanged ? "vault" : "files"),
+    isHandoverBarrierActive: () => hub.isHandoverBarrierActive, onPersist: info => { if (info?.vaultChanged) clusterSync.markDirty("vault"); clusterSync.markDirty("files"); },
     requireMobileConnector, getHubName: () => rawDeviceView().hubName,
     getInternalListeners: () => [actualPort, mobileHttpServer, mcpAppSandboxProxy?.port, publicIngress.listenPort,
       mobileConnector.activeListenPort ?? (shouldRunMobileConnector() ? () => mobileConnector.localListenPort : undefined)],
@@ -884,7 +817,7 @@ export async function startKuloHubServer(
         }
       }
     },
-    onTopicView: (topicId, messages, live, conversationId) => {
+    onTopicView: (topicId, messages, live, conversationId, options?: { messagesChanged?: boolean }) => {
       const activity = topicActivity(messages, live);
       const signature = JSON.stringify(activity);
       if (lastTopicActivities.get(topicId) !== signature) {
@@ -892,7 +825,8 @@ export async function startKuloHubServer(
         broadcastToAllClients({ type: "hub.topic_activity", topicId, activity });
       }
       const convField = conversationId === undefined ? {} : { conversationId };
-      broadcastTopicView(topicId, { type: "hub.messages", topicId, ...convField, messages, historyBefore: hub.getTopicHistoryBefore(topicId) }, { type: "hub.live", topicId, ...convField, live });
+      const messagesFrame = options?.messagesChanged === false ? null : { type: "hub.messages" as const, topicId, ...convField, messages, historyBefore: hub.getTopicHistoryBefore(topicId) };
+      broadcastTopicView(topicId, messagesFrame, { type: "hub.live", topicId, ...convField, live });
     },
     onNotification: (event) => {
       broadcastToAllClients({ type: "hub.notification", event });
@@ -1173,63 +1107,10 @@ export async function startKuloHubServer(
     hub.envManager.handleEnvWebSocket(ws);
   });
 
-  const tryServeStaticAsset = (pathname: string, res: http.ServerResponse): boolean => {
-    if (!fs.existsSync(webDistDir)) return false;
-    const canonicalRoot = fs.realpathSync(webDistDir);
-    const indexHtmlPath = path.join(canonicalRoot, "index.html");
-    if (!fs.existsSync(indexHtmlPath)) return false;
-
-    const relativeReq =
-      pathname === "/"
-        ? "index.html"
-        : pathname === "/favicon.ico" && !fs.existsSync(path.join(canonicalRoot, "favicon.ico"))
-          ? "favicon-32.png"
-          : pathname.replace(/^\/+/, "");
-    const candidate = path.resolve(canonicalRoot, relativeReq);
-    const rel = path.relative(canonicalRoot, candidate);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      return false;
-    }
-
-    let fileToServe = candidate;
-    if (!fs.existsSync(fileToServe) || !fs.statSync(fileToServe).isFile()) {
-      if (!path.extname(pathname)) {
-        fileToServe = indexHtmlPath;
-      } else {
-        return false;
-      }
-    }
-
-    const canonicalFile = fs.realpathSync(fileToServe);
-    const canonicalRel = path.relative(canonicalRoot, canonicalFile);
-    if (canonicalRel.startsWith("..") || path.isAbsolute(canonicalRel)) {
-      return false;
-    }
-
-    const ext = path.extname(canonicalFile).toLowerCase();
-    const mime = MIME_BY_EXT[ext] ?? "application/octet-stream";
-    const cacheHeader =
-      ext === ".html" ? "no-cache" : "public, max-age=31536000, immutable";
-    if (ext === ".html") {
-      const html = fs.readFileSync(canonicalFile, "utf8");
-      res.writeHead(200, {
-        "content-type": mime,
-        "cache-control": cacheHeader,
-        "content-security-policy": webUiContentSecurityPolicy(html, mcpAppSandboxProxy?.origin),
-        "referrer-policy": "no-referrer",
-        "x-content-type-options": "nosniff",
-      });
-      res.end(html);
-      return true;
-    }
-    streamStaticFile(canonicalFile, res, {
-      "content-type": mime,
-      "cache-control": cacheHeader,
-      "referrer-policy": "no-referrer",
-      "x-content-type-options": "nosniff",
-    });
-    return true;
-  };
+  const tryServeStaticAsset = createStaticAssetHandler({
+    webDistDir,
+    getMcpAppSandboxOrigin: () => mcpAppSandboxProxy?.origin,
+  });
 
   const devicesClusterRouteDeps = {
     devices, sshDevices, sshJobs: sshDeviceRuntime.jobs, mobileConnector, cloudP2p: pushWiring.cloudP2p, roleTransitions, clusterSync, clusterNonceGuard, peerRouteUpdates, fenceMonitor, clusterPaths,
@@ -1452,7 +1333,7 @@ export async function startKuloHubServer(
       }
 
       if (req.method === "GET") {
-        if (tryServeStaticAsset(pathname, res)) {
+        if (tryServeStaticAsset(pathname, req, res)) {
           return;
         }
         if (pathname === "/") {

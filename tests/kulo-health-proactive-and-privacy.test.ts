@@ -17,7 +17,9 @@ import {
   type AssistantWatchRule, type MainCheckinCreateInput, type MainCheckinScheduleSpec, type MainSessionNotificationEvent,
 } from "@kulo/protocol";
 import { createApnsRuntime, type ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
-import type { ApnsCredentials, ApnsSendRequest } from "../packages/hub/src/apns-sender.js";
+import { createDecipheriv, randomBytes } from "node:crypto";
+import { PushE2eeInnerPayloadSchema, type PushRelaySendRequest } from "@kulo/protocol";
+import type { ApnsRelaySendInput } from "../packages/hub/src/apns-relay-sender.js";
 import { HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, scrubHealthToolArguments } from "../packages/hub/src/builtin-memory-entries.js";
 import { KuloConversationHistory, historyEntryText } from "../packages/hub/src/conversation-history.js";
 import { buildContinuousFlushBatch } from "../packages/hub/src/memory-flush-extract.js";
@@ -822,8 +824,8 @@ describe("health information stays inside the originating conversation", () => {
     } finally { setLanguage(previous); }
   });
 
-  it("redacts explicitly private APNs events and Live Activities while restoring full root previews on the next turn", async () => {
-    const stateDir = privacyTempDir(), vault = new Map<string, Record<string, string>>(), requests: ApnsSendRequest[] = [];
+  it("redacts explicitly private APNs events while restoring full root previews on the next turn", async () => {
+    const stateDir = privacyTempDir(), vault = new Map<string, Record<string, string>>(), requests: ApnsRelaySendInput[] = [];
     let events!: Parameters<ApnsRuntimeOptions["subscribe"]>[0];
     const runtime = createApnsRuntime({
       stateDir, hubId: "privacy", now: () => epoch, devices: { enabled: true, isMobilePrincipal: () => true },
@@ -831,23 +833,43 @@ describe("health information stays inside the originating conversation", () => {
       getCurrentTicketBoard: () => ({ tickets: [] }), listTopics: async () => [],
       getSettings: () => ({ blocks: { presentation: { value: { agentName: "Agent" } } } }),
       connectionManager: { redact: text => text, rememberSecrets() {}, localVault: {
-        async ready() { return { available: true }; }, async get(key) { return vault.get(key); },
-        async set(key, value) { vault.set(key, value); }, async delete(key) { vault.delete(key); },
+        async ready() { return { available: true }; },
+        async entries() { return [...vault.entries()].map(([ref, fields]) => ({ ref, fields })); },
+        async get(key) { return vault.get(key); },
+        async set(key, value) { vault.set(key, value); },
+        async delete(key) { vault.delete(key); },
       } },
-      sender: { async send(_c: ApnsCredentials, request) { requests.push(request); return { ok: true, status: 200 }; }, rotate() {}, close() {} },
+      relaySender: { async send(input) { requests.push(input); return { ok: true, status: 200 }; }, rotate() {}, close() {} },
     });
     wpCleanups.push(() => runtime.close());
     await runtime.ready;
-    const privateKeyPem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    await runtime.store.saveConfig({ enabled: true, keyId: "ABC1234567", teamId: "TEAM123456", bundleId: "io.kulo.app", privateKeyPem, contentPreview: "full" });
-    for (const [locale, hex] of [["en", "12"], ["zh", "34"]] as const) runtime.store.registerDevice(locale, {
-      locale, bundleId: "io.kulo.app", environment: "sandbox", apnsToken: hex.repeat(32), ...(locale === "en" ? { pushToStartToken: "56".repeat(32) } : {}),
-    });
+    await runtime.store.saveConfig({ pushRelayEnabled: true, contentPreview: "full" });
+    const keys = new Map<string, Buffer>();
+    for (const [locale, hex] of [["en", "12"], ["zh", "34"]] as const) {
+      const pushKey = randomBytes(32);
+      const relayToken = "kpr1.privacy." + randomBytes(32).toString("base64url");
+      keys.set(relayToken, pushKey);
+      await runtime.store.registerDevice(locale, {
+        locale, bundleId: "io.kulo.app", environment: "sandbox", apnsToken: hex.repeat(32),
+        pushRelay: { origin: runtime.store.relayStore.relayOrigin, relayToken, grantGeneration: 1, expiresAt: epoch + 90 * 86_400_000 },
+        e2ee: { kid: "k-" + locale, keyVersion: 1, pushKeyB64Url: pushKey.toString("base64url") },
+      }, { protocolVersion: 2 });
+    }
+    const open = (request: PushRelaySendRequest) => {
+      const enc = request.enc!;
+      const sealed = Buffer.from(enc.ct, "base64url");
+      const decipher = createDecipheriv("aes-256-gcm", keys.get(request.relayToken)!, Buffer.from(enc.iv, "base64url"));
+      decipher.setAAD(Buffer.from(["kulo.push.e2ee.v1", enc.kid, String(enc.kv), request.notificationId, request.collapseIdHash].join("\0")));
+      decipher.setAuthTag(sealed.subarray(-16));
+      const inner = PushE2eeInnerPayloadSchema.parse(JSON.parse(Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).toString("utf8")));
+      if (inner.kind === "sync_hint") throw new Error("Expected alert payload");
+      return { title: inner.t, body: inner.b };
+    };
     const notify = async (id: string, options: Partial<MainSessionNotificationEvent> = {}) => {
       const start = requests.length;
       events.onNotification(rootNotice({ id, ...options }));
-      await nextTurn();
-      return requests.slice(start).map(r => ApnsAlertPayloadSchema.parse(r.payload).aps.alert);
+      await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(start + 2));
+      return requests.slice(start).map(r => open(r.request));
     };
     expect(await notify("explicit", { privateContext: true })).toEqual(expect.arrayContaining([
       { title: "Kulo", body: healthNoticeEn }, { title: "Kulo", body: healthNoticeZh },
@@ -859,11 +881,11 @@ describe("health information stays inside the originating conversation", () => {
     const inferred = await notify("inferred");
     expect(inferred).toHaveLength(2);
     expect(inferred).toContainEqual({ title: "Kulo", body: "You have a new notification." });
+    const beforeTicket = requests.length;
     events.onTicketDelta({ upsert: [{ id: "record", title: medicalCanary, userSummary: medicalCanary, originTopicId: "root",
       role: "worker", roleLabel: "Worker", status: "blocked", envId: "local", workspaceDir: "/work", createdAt: epoch, updatedAt: epoch }], removed: [] });
-    await nextTurn();
-    const start = requests.find(r => "event" in r.payload.aps && r.payload.aps.event === "start");
-    expect(ApnsLiveActivityStartPayloadSchema.parse(start?.payload).aps.attributes.title).toBe("Kulo");
+    await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(beforeTicket + 2));
+    expect(requests.slice(-2).map(r => open(r.request).title)).toEqual(["Kulo", "Kulo"]);
     events.onTopics([{ id: "root", conversationId: 1, title: "Health", lastMessagePreview: "HRV", createdAt: epoch, updatedAt: epoch }]);
     events.onTopicView("root", [...privateView, { role: "user", id: 3, text: "Review the deployment steps" }], live);
     const ordinary = await notify("ordinary", { topicTitle: "Deployment", summary: plainWork });
@@ -871,6 +893,6 @@ describe("health information stays inside the originating conversation", () => {
     expect(ordinary.every(alert => alert.title === "Agent" && alert.body === plainWork)).toBe(true);
     await runtime.store.saveConfig({ contentPreview: "none" });
     expect(await notify("preview-off", { privateContext: true })).toContainEqual({ title: "Kulo", body: "You have a new notification." });
-    expect(JSON.stringify(requests.map(request => request.payload))).not.toContain(medicalCanary);
+    expect(JSON.stringify(requests.map(request => request.request))).not.toContain(medicalCanary);
   });
 });

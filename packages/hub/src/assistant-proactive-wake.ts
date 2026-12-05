@@ -13,6 +13,7 @@ import {
 import {
   escapeUntrustedText,
   isAssistantDecisionItem,
+  isMainBrainProviderId,
   safeJsonForXmlTag,
   type AssistantItemView,
   type AssistantWatchRule,
@@ -47,7 +48,9 @@ import { canAdmitHealthWatchRules } from "./assistant-watch-rules.js";
 import { marksPrivateHealthTurn } from "./builtin-memory-entries.js";
 import { submitAutomaticChatInput } from "./chat-control.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { ProjectError } from "./projects.js";
+import { KuloSettingsDoc } from "./settings.js";
 import {
   CoordinatorEventEntry,
   ensureDefaultRootTopic,
@@ -120,7 +123,7 @@ function healthWakeId(key: string): string {
 async function committedHealthWatchRuleIds(tx: Tx, conversationId: ConversationId, wakeId: string): Promise<string[] | undefined> {
   const prior = await tx.submissionByRequest(conversationId, `kulo:assistant-wake:${wakeId}`);
   if (!prior) return undefined;
-  if (prior.type !== "input") throw new Error("Health wake request ID conflicts with another submission");
+  if (prior.type !== "input" && prior.type !== "write") throw new Error("Health wake request ID conflicts with another submission");
   const entry = prior.entry !== undefined ? await tx.entry(prior.entry)
     : (await tx.doc(InboxDoc, conversationId)).items.find((item) => item.id === prior.id)?.entry;
   const data = entry?.data as { wakeId?: unknown; eventKind?: unknown; privateContext?: unknown; healthWatchRuleIds?: unknown } | undefined;
@@ -535,33 +538,50 @@ export class AssistantProactiveWakeService {
             };
           }
 
-          await injectEventToolsInTx(tx, targetConvId as ConversationId, preloadTools);
-          const submissionId = await submitAutomaticChatInput(tx, watched.conversation, {
-            type: "input",
-            whenBusy: "followUp",
-            requestId: `kulo:assistant-wake:${wakeId}`,
-            content: wakeEnvelope,
-            entry: {
-              kind: CoordinatorEventEntry.kind,
-              data: {
-                eventKind: "assistant_proactive_wake",
-                wakeId,
-                situationId: input.situationId,
-                wakeUrgency: input.isCritical ? "critical" : "high",
-                suppressReplyNotification: input.isCritical,
-                ...(triggerChatId ? { triggerChatId } : {}),
-                triggerSourceApp: input.digest.appId,
-                ...(isPrivateHealth ? { privateContext: true } : {}),
-                ...(stableWakeId ? { healthWatchRuleIds: matchedRuleIds } : {}),
-                createdAt: ts,
-              },
-            },
-          });
+          const wakeData = {
+            eventKind: "assistant_proactive_wake" as const,
+            wakeId,
+            situationId: input.situationId,
+            wakeUrgency: input.isCritical ? ("critical" as const) : ("high" as const),
+            suppressReplyNotification: input.isCritical,
+            ...(triggerChatId ? { triggerChatId } : {}),
+            triggerSourceApp: input.digest.appId,
+            ...(isPrivateHealth ? { privateContext: true } : {}),
+            ...(stableWakeId ? { healthWatchRuleIds: matchedRuleIds } : {}),
+            createdAt: ts,
+          };
+          const wakeRequestId = `kulo:assistant-wake:${wakeId}`;
+          const settingsDoc = await tx.doc(KuloSettingsDoc);
+          const contextOnly = shouldSubmitAsContextOnlyWrite(
+            isMainBrainProviderId(settingsDoc.model?.mainBrain?.provider),
+            targetConvId,
+            state,
+          );
+          let submissionId: SubmissionId | undefined;
+          if (contextOnly) {
+            if (!(await tx.submissionByRequest(watched.conversation.id, wakeRequestId))) {
+              submissionId = await watched.conversation.submit(tx, {
+                type: "write",
+                requestId: wakeRequestId,
+                entry: buildContextOnlyWriteEntry(wakeEnvelope, CoordinatorEventEntry.kind, wakeData),
+              });
+            }
+          } else {
+            await injectEventToolsInTx(tx, targetConvId as ConversationId, preloadTools);
+            submissionId = await submitAutomaticChatInput(tx, watched.conversation, {
+              type: "input",
+              whenBusy: "followUp",
+              requestId: wakeRequestId,
+              content: wakeEnvelope,
+              entry: { kind: CoordinatorEventEntry.kind, data: wakeData },
+            });
+          }
 
           return {
             kind: submissionId !== undefined ? ("woken" as const) : ("fallback" as const),
-            reason: submissionId !== undefined ? "submitted" : "submit_deferred",
+            reason: submissionId !== undefined ? (contextOnly ? "context_only" : "submitted") : "submit_deferred",
             submissionId,
+            contextOnly,
             itemsChanged,
           };
         }, BACKGROUND_CONTEXT);
@@ -582,11 +602,16 @@ export class AssistantProactiveWakeService {
           return { status: "fallback_notified", topicId: effectiveTopicId, reason: committed.reason } as const;
         }
 
-        this.#host.resumeIfNotRecovering();
+        if (!committed.contextOnly) this.#host.resumeIfNotRecovering();
 
         if (input.isCritical) {
           this.markWakeNotified(wakeId);
           this.emitCardAlertNotification({ ...notification, topicId: effectiveTopicId });
+        } else if (committed.contextOnly) {
+          if (!(input.skipAssistantCard && isPrivateHealth)) {
+            this.markWakeNotified(wakeId);
+            this.emitCardAlertNotification({ ...notification, topicId: effectiveTopicId });
+          }
         } else if (committed.submissionId !== undefined) {
           this.#watchWakeFallback({
             ...notification,

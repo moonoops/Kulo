@@ -19,8 +19,35 @@ import { extractNotificationPlist } from "./bplist.js";
 
 const APPLE_EPOCH_OFFSET_MS = 978_307_200_000;
 const DEFAULT_POLL_MS = 4_000;
+const WATCH_HEALTHY_POLL_MS = 30_000;
 const REJECT_BACKOFF_MS = 15_000;
 const WATCH_DEBOUNCE_MS = 400;
+
+interface DbFileStamp {
+  dbPath: string;
+  cursorKey: string;
+  dbDev: bigint;
+  dbIno: bigint;
+  dbSize: bigint;
+  dbMtimeNs: bigint;
+  walIno: bigint;
+  walSize: bigint;
+  walMtimeNs: bigint;
+}
+
+function stampsEqual(a: DbFileStamp, b: DbFileStamp): boolean {
+  return (
+    a.dbPath === b.dbPath &&
+    a.cursorKey === b.cursorKey &&
+    a.dbDev === b.dbDev &&
+    a.dbIno === b.dbIno &&
+    a.dbSize === b.dbSize &&
+    a.dbMtimeNs === b.dbMtimeNs &&
+    a.walIno === b.walIno &&
+    a.walSize === b.walSize &&
+    a.walMtimeNs === b.walMtimeNs
+  );
+}
 
 interface StoredCursor {
   sourceEpoch: string;
@@ -114,7 +141,12 @@ function isPermissionError(error: unknown): boolean {
   return msg.includes("operation not permitted") || msg.includes("permission denied") || msg.includes("unable to open database");
 }
 
-function isSchemaCompatible(db: DatabaseSync): boolean {
+interface SchemaInfo {
+  compatible: boolean;
+  hasDeliveredDate: boolean;
+}
+
+function inspectSchema(db: DatabaseSync): SchemaInfo {
   const recordCols = new Set(
     (db.prepare("PRAGMA table_info('record')").all() as Array<{ name?: unknown }>)
       .map((row) => (typeof row.name === "string" ? row.name : "")),
@@ -123,11 +155,13 @@ function isSchemaCompatible(db: DatabaseSync): boolean {
     (db.prepare("PRAGMA table_info('app')").all() as Array<{ name?: unknown }>)
       .map((row) => (typeof row.name === "string" ? row.name : "")),
   );
-  return recordCols.has("rec_id") &&
+  const compatible =
+    recordCols.has("rec_id") &&
     recordCols.has("app_id") &&
     recordCols.has("data") &&
     appCols.has("app_id") &&
     appCols.has("identifier");
+  return { compatible, hasDeliveredDate: recordCols.has("delivered_date") };
 }
 
 export class MacOsNotificationSensor {
@@ -135,6 +169,7 @@ export class MacOsNotificationSensor {
   readonly #platform: NodeJS.Platform;
   readonly #connectorsDir: string;
   readonly #cursorFilePath: string;
+  readonly #explicitPollIntervalMs?: number;
   readonly #pollIntervalMs: number;
 
   #hubId = "default";
@@ -148,6 +183,8 @@ export class MacOsNotificationSensor {
   #watcher: fs.FSWatcher | null = null;
   #pollTimer: NodeJS.Timeout | null = null;
   #debounceTimer: NodeJS.Timeout | null = null;
+  #lastCleanStamp: DbFileStamp | null = null;
+  #schemaCache: { dev: bigint; ino: bigint; hasDeliveredDate: boolean } | null = null;
   #backoffUntil = 0;
   #scanning = false;
   #closed = false;
@@ -157,7 +194,8 @@ export class MacOsNotificationSensor {
     this.#platform = options.platform ?? process.platform;
     this.#connectorsDir = path.join(options.privateDir, "connectors");
     this.#cursorFilePath = path.join(this.#connectorsDir, "cursors.json");
-    this.#pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_POLL_MS);
+    this.#explicitPollIntervalMs = options.pollIntervalMs !== undefined ? Math.max(250, options.pollIntervalMs) : undefined;
+    this.#pollIntervalMs = this.#explicitPollIntervalMs ?? DEFAULT_POLL_MS;
     this.#loadCursors();
     if (this.#platform === "darwin") {
       this.#permission = this.#probePermissionOnly();
@@ -183,6 +221,7 @@ export class MacOsNotificationSensor {
     if (!normalized || normalized === this.#hubId) return;
     this.#hubId = normalized;
     this.#inFlight = null;
+    this.#lastCleanStamp = null;
   }
 
   configure(config: ConnectorSourceConfig): void {
@@ -191,6 +230,7 @@ export class MacOsNotificationSensor {
     const wasEnabled = this.#enabled;
     this.#enabled = config.enabled && this.#platform === "darwin";
     this.#backoffUntil = 0;
+    this.#lastCleanStamp = null;
     if (!this.#enabled) {
       this.#stopLoop();
       this.#inFlight = null;
@@ -287,8 +327,9 @@ export class MacOsNotificationSensor {
   #probePermissionOnly(): ConnectorPermissionState {
     if (this.#platform !== "darwin") return "unavailable";
     const dbPath = this.#dbPath();
+    let stat: fs.BigIntStats;
     try {
-      const stat = fs.statSync(dbPath);
+      stat = fs.statSync(dbPath, { bigint: true });
       if (!stat.isFile()) return "unsupported_schema";
     } catch (error) {
       return errnoCode(error) === "ENOENT" ? "database_missing" : "full_disk_access_required";
@@ -297,7 +338,12 @@ export class MacOsNotificationSensor {
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
       db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000;");
-      return isSchemaCompatible(db) ? "granted" : "unsupported_schema";
+      const schema = inspectSchema(db);
+      if (schema.compatible) {
+        this.#schemaCache = { dev: stat.dev, ino: stat.ino, hasDeliveredDate: schema.hasDeliveredDate };
+        return "granted";
+      }
+      return "unsupported_schema";
     } catch (error) {
       return isPermissionError(error) ? "full_disk_access_required" : "error";
     } finally {
@@ -305,9 +351,32 @@ export class MacOsNotificationSensor {
     }
   }
 
-  async #withReadableDb<T>(fn: (db: DatabaseSync, stat: fs.Stats) => T): Promise<T> {
-    const dbPath = this.#dbPath();
-    const stat = fs.statSync(dbPath);
+  #readStamp(dbPath: string, stat: fs.BigIntStats, cursorKey: string): DbFileStamp {
+    let walIno = -1n;
+    let walSize = -1n;
+    let walMtimeNs = -1n;
+    try {
+      const wal = fs.statSync(`${dbPath}-wal`, { bigint: true });
+      walIno = wal.ino;
+      walSize = wal.size;
+      walMtimeNs = wal.mtimeNs;
+    } catch {
+      // No active WAL sidecar.
+    }
+    return {
+      dbPath,
+      cursorKey,
+      dbDev: stat.dev,
+      dbIno: stat.ino,
+      dbSize: stat.size,
+      dbMtimeNs: stat.mtimeNs,
+      walIno,
+      walSize,
+      walMtimeNs,
+    };
+  }
+
+  async #withReadableDb<T>(dbPath: string, stat: fs.BigIntStats, fn: (db: DatabaseSync, stat: fs.BigIntStats) => T): Promise<T> {
     if (!stat.isFile()) {
       throw Object.assign(new Error("Notification database path is not a regular file"), { kuloPermission: "unsupported_schema" as const });
     }
@@ -357,6 +426,9 @@ export class MacOsNotificationSensor {
   async #runScan(): Promise<void> {
     const prevPermission = this.#permission;
     const prevError = this.#lastError;
+    const dbPath = this.#dbPath();
+    const cursorKey = this.#cursorKey();
+    let stamp: DbFileStamp | null = null;
     let scanResult: {
       sourceEpoch: string;
       maxRecId: number;
@@ -365,9 +437,30 @@ export class MacOsNotificationSensor {
       gapDetected: boolean;
     };
     try {
-      scanResult = await this.#withReadableDb((db, stat) => {
-        if (!isSchemaCompatible(db)) {
-          throw Object.assign(new Error("Unsupported macOS notification database schema"), { kuloPermission: "unsupported_schema" as const });
+      const stat = fs.statSync(dbPath, { bigint: true });
+      if (stat.isFile()) {
+        stamp = this.#readStamp(dbPath, stat, cursorKey);
+        if (
+          this.#lastCleanStamp &&
+          this.#permission === "granted" &&
+          !this.#lastError &&
+          this.#cursors[cursorKey] &&
+          stampsEqual(this.#lastCleanStamp, stamp)
+        ) {
+          return;
+        }
+      }
+      scanResult = await this.#withReadableDb(dbPath, stat, (db, dbStat) => {
+        let hasDeliveredDate: boolean;
+        if (this.#schemaCache && this.#schemaCache.dev === dbStat.dev && this.#schemaCache.ino === dbStat.ino) {
+          hasDeliveredDate = this.#schemaCache.hasDeliveredDate;
+        } else {
+          const schema = inspectSchema(db);
+          if (!schema.compatible) {
+            throw Object.assign(new Error("Unsupported macOS notification database schema"), { kuloPermission: "unsupported_schema" as const });
+          }
+          this.#schemaCache = { dev: dbStat.dev, ino: dbStat.ino, hasDeliveredDate: schema.hasDeliveredDate };
+          hasDeliveredDate = schema.hasDeliveredDate;
         }
         const bounds = db.prepare("SELECT COALESCE(MIN(rec_id), 0) AS minId, COALESCE(MAX(rec_id), 0) AS maxId FROM record").get() as {
           minId?: number;
@@ -375,8 +468,8 @@ export class MacOsNotificationSensor {
         };
         const minRecId = Number(bounds.minId ?? 0);
         const maxRecId = Number(bounds.maxId ?? 0);
-        const sourceEpoch = `${stat.dev}:${stat.ino}:${minRecId}`;
-        const saved = this.#cursors[this.#cursorKey()];
+        const sourceEpoch = `${dbStat.dev}:${dbStat.ino}:${minRecId}`;
+        const saved = this.#cursors[cursorKey];
 
         if (!saved) {
           return { sourceEpoch, maxRecId, rows: [], resetBaseline: true, gapDetected: false };
@@ -392,8 +485,6 @@ export class MacOsNotificationSensor {
           return { sourceEpoch, maxRecId, rows: [], resetBaseline: false, gapDetected: false };
         }
 
-        const hasDeliveredDate = (db.prepare("PRAGMA table_info('record')").all() as Array<{ name?: string }>)
-          .some((col) => col.name === "delivered_date");
         const sql = hasDeliveredDate
           ? "SELECT r.rec_id AS recId, a.identifier AS appIdentifier, r.delivered_date AS deliveredDate, r.data AS data FROM record r JOIN app a ON r.app_id = a.app_id WHERE r.rec_id > ? ORDER BY r.rec_id ASC LIMIT ?"
           : "SELECT r.rec_id AS recId, a.identifier AS appIdentifier, NULL AS deliveredDate, r.data AS data FROM record r JOIN app a ON r.app_id = a.app_id WHERE r.rec_id > ? ORDER BY r.rec_id ASC LIMIT ?";
@@ -422,6 +513,7 @@ export class MacOsNotificationSensor {
       this.#permission = "granted";
       this.#lastError = undefined;
     } catch (error) {
+      this.#lastCleanStamp = null;
       const explicit = error && typeof error === "object" && "kuloPermission" in error
         ? (error as { kuloPermission?: ConnectorPermissionState }).kuloPermission
         : undefined;
@@ -447,9 +539,13 @@ export class MacOsNotificationSensor {
 
     if (scanResult.resetBaseline) {
       this.#saveCursor(scanResult.sourceEpoch, scanResult.maxRecId);
+      this.#lastCleanStamp = stamp;
       return;
     }
-    if (scanResult.rows.length === 0) return;
+    if (scanResult.rows.length === 0) {
+      this.#lastCleanStamp = stamp;
+      return;
+    }
 
     const now = Date.now();
     const events: RawConnectorEvent[] = [];
@@ -499,9 +595,11 @@ export class MacOsNotificationSensor {
       // Advance past rows that were all filtered (OTP / muted / empty) so we never rescan them.
       const lastScanned = scanResult.rows[scanResult.rows.length - 1]!.recId;
       this.#saveCursor(scanResult.sourceEpoch, lastScanned);
+      this.#lastCleanStamp = scanResult.rows.length < CONNECTOR_MAX_BATCH_EVENTS ? stamp : null;
       return;
     }
 
+    this.#lastCleanStamp = null;
     const batchId = `nb-${randomUUID()}`;
     const batch: ConnectorEventBatch = {
       batchId,
@@ -522,13 +620,18 @@ export class MacOsNotificationSensor {
     this.#options.onBatch(batch);
   }
 
-  #startLoop(): void {
-    if (!this.#pollTimer) {
-      this.#pollTimer = setInterval(() => {
-        void this.scanNow();
-      }, this.#pollIntervalMs);
-      this.#pollTimer.unref();
+  #resetPollTimer(intervalMs: number): void {
+    if (this.#pollTimer) {
+      clearInterval(this.#pollTimer);
+      this.#pollTimer = null;
     }
+    this.#pollTimer = setInterval(() => {
+      void this.scanNow();
+    }, intervalMs);
+    this.#pollTimer.unref();
+  }
+
+  #startLoop(): void {
     if (!this.#watcher) {
       const dir = path.dirname(this.#dbPath());
       try {
@@ -544,11 +647,18 @@ export class MacOsNotificationSensor {
           this.#watcher.on("error", () => {
             try { this.#watcher?.close(); } catch { /* ignore */ }
             this.#watcher = null;
+            if (this.#explicitPollIntervalMs === undefined && this.#enabled && !this.#closed) {
+              this.#resetPollTimer(this.#pollIntervalMs);
+            }
           });
         }
       } catch {
         this.#watcher = null;
       }
+    }
+    if (!this.#pollTimer) {
+      const intervalMs = this.#explicitPollIntervalMs ?? (this.#watcher ? WATCH_HEALTHY_POLL_MS : this.#pollIntervalMs);
+      this.#resetPollTimer(intervalMs);
     }
   }
 

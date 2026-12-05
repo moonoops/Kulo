@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   EXTERNAL_AGENT_KINDS,
+  EXTERNAL_AGENT_MCP_TOOL_NAMES,
+  MAIN_BRAIN_MCP_TOOL_NAMES,
   validateCustomAcpArgs,
   type ExternalAgentBinding,
   type ExternalAgentContextUsage,
@@ -13,6 +15,7 @@ import {
   type ExternalAgentRequest,
   type ExternalAgentResponse,
   type ExternalAgentUncertainReason,
+  type MainBrainRunOptions,
   type ReadOnlyViolationSummary,
   type StagedWorkspaceDiffSummary,
   type WorkerExecutionPhase,
@@ -22,6 +25,8 @@ import { canonicalExecutionPath } from "./isolation.js";
 
 const WORKER_PHASES = new Set<WorkerExecutionPhase>(["starting", "investigating", "editing", "verifying", "responding", "waiting_permission"]);
 const UNCERTAIN_REASONS = new Set<ExternalAgentUncertainReason>(["timeout", "disconnect", "env_restart", "closed"]);
+const EXTERNAL_TOOL_NAME_SET = new Set<string>(EXTERNAL_AGENT_MCP_TOOL_NAMES);
+const MAIN_BRAIN_TOOL_NAME_SET = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 export type ExternalImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 const INLINE_IMAGE_MIMES = new Set<ExternalImageMimeType>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
@@ -114,17 +119,52 @@ function validInputAttachment(value: unknown): value is ExternalAgentInputAttach
   return true;
 }
 
+function validMainBrainRunOptions(value: unknown): value is MainBrainRunOptions {
+  if (!object(value)) return false;
+  const allowed = ["mode", "conversationId", "turnToken", "systemPromptAppend", "agentName"];
+  if (Object.keys(value).some((key) => !allowed.includes(key))) return false;
+  if (value.mode !== "main_brain") return false;
+  if (typeof value.conversationId !== "number" || !Number.isSafeInteger(value.conversationId) || value.conversationId < 0) return false;
+  if (typeof value.turnToken !== "string" || !/^[a-zA-Z0-9:_-]{1,128}$/.test(value.turnToken) || ["__proto__", "constructor", "prototype"].includes(value.turnToken)) return false;
+  if (value.systemPromptAppend !== undefined && (typeof value.systemPromptAppend !== "string" || value.systemPromptAppend.length > 64_000 || value.systemPromptAppend.includes("\0"))) return false;
+  if (typeof value.agentName !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(value.agentName) || ["__proto__", "constructor", "prototype"].includes(value.agentName)) return false;
+  return true;
+}
+
+export function isValidExternalToolRequestMessage(msg: unknown, rawByteLength?: number): boolean {
+  if (!object(msg) || (rawByteLength !== undefined && rawByteLength > 130_000)) return false;
+  if (
+    typeof msg.requestId !== "string" || !/^[a-f0-9]{32}$/.test(msg.requestId) ||
+    typeof msg.runId !== "string" || typeof msg.taskId !== "string" ||
+    !Number.isSafeInteger(msg.runEpoch) || typeof msg.cwd !== "string" ||
+    typeof msg.allowSubagents !== "boolean" || !object(msg.args)
+  ) return false;
+  if (msg.scopeKind === "main") {
+    return (
+      typeof msg.name === "string" && MAIN_BRAIN_TOOL_NAME_SET.has(msg.name) &&
+      typeof msg.conversationId === "number" && Number.isSafeInteger(msg.conversationId) && msg.conversationId >= 0 &&
+      typeof msg.turnToken === "string" && /^[a-zA-Z0-9:_-]{1,128}$/.test(msg.turnToken)
+    );
+  }
+  return (
+    (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
+    msg.conversationId === undefined && msg.turnToken === undefined &&
+    typeof msg.name === "string" && EXTERNAL_TOOL_NAME_SET.has(msg.name)
+  );
+}
+
 export function isExternalAgentRequest(value: unknown): value is ExternalAgentRequest {
   if (!object(value)) return false;
   const fields: Record<string, string[]> = {
     detect: ["operation", "kind", "executable"],
     probe: ["operation", "binding", "modelId"],
     quota: ["operation", "binding"],
-    run: ["operation", "binding", "taskId", "runEpoch", "requestId", "prompt", "developerInstructions", "attachments", "cwd", "workspaceMode", "modelId", "thinkingLevel", "serviceTier", "sessionId", "readOnly", "allowSubagents", "taskTools", "hasConnections", "memoryEnabled", "memoryMode", "projectId", "directoryId", "grantRevision", "timeoutMs", "mcpServers"],
+    run: ["operation", "binding", "taskId", "runEpoch", "requestId", "prompt", "developerInstructions", "attachments", "cwd", "workspaceMode", "modelId", "thinkingLevel", "serviceTier", "sessionId", "readOnly", "allowSubagents", "taskTools", "hasConnections", "memoryEnabled", "memoryMode", "projectId", "directoryId", "grantRevision", "timeoutMs", "mcpServers", "mainBrain"],
     inspect: ["operation", "runId", "afterSequence", "compact", "ackReportIds"],
     diff: ["operation", "taskId", "filePath"],
     apply: ["operation", "taskId", "projectId", "directoryId", "grantRevision", "paths", "allowConflicts"],
     cancel: ["operation", "runId"],
+    steer: ["operation", "runId", "prompt", "attachments"],
     respond: ["operation", "runId", "permissionId", "choiceId"],
     close: ["operation", "runId", "discardStaged"],
   };
@@ -140,6 +180,19 @@ export function isExternalAgentRequest(value: unknown): value is ExternalAgentRe
   if (["inspect", "cancel", "close"].includes(String(value.operation))) {
     return id(value.runId) && (value.afterSequence === undefined || (Number.isSafeInteger(value.afterSequence) && Number(value.afterSequence) >= 0)) && (value.compact === undefined || typeof value.compact === "boolean") && (value.ackReportIds === undefined || (Array.isArray(value.ackReportIds) && value.ackReportIds.length <= 32 && value.ackReportIds.every((item) => id(item)))) && (value.discardStaged === undefined || typeof value.discardStaged === "boolean");
   }
+  if (value.operation === "steer") {
+    return (
+      id(value.runId) &&
+      typeof value.prompt === "string" &&
+      value.prompt.length > 0 &&
+      value.prompt.length <= 256_000 &&
+      !value.prompt.includes("\0") &&
+      (value.attachments === undefined ||
+        (Array.isArray(value.attachments) &&
+          value.attachments.length <= EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS &&
+          value.attachments.every(validInputAttachment)))
+    );
+  }
   if (value.operation === "respond") return id(value.runId) && id(value.permissionId) && optionalString(value.choiceId, 200) && typeof value.choiceId === "string";
   if (value.operation !== "run" || !binding(value.binding) || !id(value.taskId) || !id(value.requestId) || !Number.isSafeInteger(value.runEpoch) || Number(value.runEpoch) < 0 || typeof value.prompt !== "string" || value.prompt.length > 256_000 || typeof value.cwd !== "string" || !path.isAbsolute(value.cwd) || value.cwd.length > 8192 || /[\x00-\x1f\x7f]/.test(value.cwd) || typeof value.readOnly !== "boolean" || typeof value.allowSubagents !== "boolean" || !Number.isSafeInteger(value.timeoutMs) || Number(value.timeoutMs) < 1000 || Number(value.timeoutMs) > 86_400_000) {
     return false;
@@ -154,6 +207,7 @@ export function isExternalAgentRequest(value: unknown): value is ExternalAgentRe
   if (value.memoryMode !== undefined && value.memoryMode !== "hindsight" && value.memoryMode !== "builtin") return false;
   if (value.workspaceMode !== undefined && !["staged", "direct", "read_only"].includes(String(value.workspaceMode))) return false;
   if (!optionalString(value.modelId, 512) || !optionalString(value.thinkingLevel, 512) || !optionalString(value.serviceTier, 128) || !optionalString(value.sessionId, 512) || (value.projectId !== undefined && !id(value.projectId)) || (value.directoryId !== undefined && !id(value.directoryId)) || (value.grantRevision !== undefined && (!Number.isSafeInteger(value.grantRevision) || Number(value.grantRevision) < 1))) return false;
+  if (value.mainBrain !== undefined && !validMainBrainRunOptions(value.mainBrain)) return false;
   // Only Env creates task-scoped MCP endpoints; arbitrary URLs/credentials are not accepted from control messages.
   return value.mcpServers === undefined || (Array.isArray(value.mcpServers) && value.mcpServers.length === 0);
 }
@@ -181,10 +235,10 @@ export function isExternalAgentResponse(value: unknown): value is ExternalAgentR
   }
   if (value.type !== "run" || !object(value.run)) return false;
   const run = value.run;
-  if (!id(run.id) || !id(run.taskId) || !Number.isSafeInteger(run.runEpoch) || Number(run.runEpoch) < 0 || !EXTERNAL_AGENT_KINDS.includes(run.kind as ExternalAgentKind) || !["starting", "running", "waiting", "completed", "failed", "cancelled", "uncertain"].includes(String(run.state)) || typeof run.text !== "string" || run.text.length > 256_000 || !Array.isArray(run.events) || run.events.length > 401 || !Array.isArray(run.permissions) || run.permissions.length > 64 || !Number.isSafeInteger(run.nextSequence) || Number(run.nextSequence) < 1 || (run.quiescent !== undefined && typeof run.quiescent !== "boolean") || !optionalString(run.sessionId, 512) || !optionalString(run.stagedCwd, 8192) || !optionalString(run.scratchNotesDir, 8192) || (run.stagedDiff !== undefined && !validDiffSummary(run.stagedDiff)) || (run.uncertainReason !== undefined && !UNCERTAIN_REASONS.has(run.uncertainReason as ExternalAgentUncertainReason)) || (run.phase !== undefined && !WORKER_PHASES.has(run.phase as WorkerExecutionPhase)) || (run.touchedFiles !== undefined && !validPathList(run.touchedFiles, 25, 1024)) || (run.readOnlyViolation !== undefined && !validReadOnlyViolation(run.readOnlyViolation)) || (run.pendingReports !== undefined && (!Array.isArray(run.pendingReports) || run.pendingReports.length > 16 || !run.pendingReports.every(validPendingReport))) || (run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota)) || (run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage)) || !optionalString(run.activeSessionMode, 128) || !optionalString(run.error, 4000)) return false;
+  if (!id(run.id) || !id(run.taskId) || !Number.isSafeInteger(run.runEpoch) || Number(run.runEpoch) < 0 || !EXTERNAL_AGENT_KINDS.includes(run.kind as ExternalAgentKind) || !["starting", "running", "waiting", "completed", "failed", "cancelled", "uncertain"].includes(String(run.state)) || typeof run.text !== "string" || run.text.length > 256_000 || (run.streamingThinking !== undefined && (typeof run.streamingThinking !== "string" || run.streamingThinking.length > 128_000)) || !Array.isArray(run.events) || run.events.length > 401 || !Array.isArray(run.permissions) || run.permissions.length > 64 || !Number.isSafeInteger(run.nextSequence) || Number(run.nextSequence) < 1 || (run.quiescent !== undefined && typeof run.quiescent !== "boolean") || !optionalString(run.sessionId, 512) || !optionalString(run.stagedCwd, 8192) || !optionalString(run.scratchNotesDir, 8192) || (run.stagedDiff !== undefined && !validDiffSummary(run.stagedDiff)) || (run.uncertainReason !== undefined && !UNCERTAIN_REASONS.has(run.uncertainReason as ExternalAgentUncertainReason)) || (run.phase !== undefined && !WORKER_PHASES.has(run.phase as WorkerExecutionPhase)) || (run.touchedFiles !== undefined && !validPathList(run.touchedFiles, 25, 1024)) || (run.readOnlyViolation !== undefined && !validReadOnlyViolation(run.readOnlyViolation)) || (run.pendingReports !== undefined && (!Array.isArray(run.pendingReports) || run.pendingReports.length > 16 || !run.pendingReports.every(validPendingReport))) || (run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota)) || (run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage)) || !optionalString(run.activeSessionMode, 128) || !optionalString(run.error, 4000)) return false;
   let previous = 0;
   for (const event of run.events) {
-    if (!object(event) || !Number.isSafeInteger(event.sequence) || Number(event.sequence) <= previous || Number(event.sequence) >= Number(run.nextSequence) || !Number.isFinite(event.at) || !["message", "tool", "permission", "state", "error"].includes(String(event.type)) || typeof event.text !== "string" || event.text.length > 16_000) return false;
+    if (!object(event) || !Number.isSafeInteger(event.sequence) || Number(event.sequence) <= previous || Number(event.sequence) >= Number(run.nextSequence) || !Number.isFinite(event.at) || !["message", "thought", "tool", "permission", "state", "error"].includes(String(event.type)) || typeof event.text !== "string" || event.text.length > 16_000) return false;
     previous = Number(event.sequence);
   }
   return run.permissions.every((permission) => object(permission) && id(permission.id) && typeof permission.title === "string" && permission.title.length <= 4000 && Array.isArray(permission.choices) && permission.choices.length > 0 && permission.choices.length <= 20 && permission.choices.every((choice) => object(choice) && typeof choice.id === "string" && choice.id.length > 0 && choice.id.length <= 200 && typeof choice.label === "string" && choice.label.length <= 500));
@@ -354,4 +408,32 @@ export function resolveSafeExternalImages(options: {
   }
 
   return results;
+}
+
+export function buildAcpPromptBlocks(options: {
+  promptText: string;
+  supportsImage: boolean;
+  attachments?: readonly ExternalAgentInputAttachment[];
+  expectedInputsDir?: string;
+  overlapsProtected?: (canonicalPath: string) => boolean;
+  onSkip?: (reason: string) => void;
+}): Array<Record<string, unknown>> {
+  const blocks: Array<Record<string, unknown>> = [{ type: "text", text: options.promptText }];
+  if (options.supportsImage && options.attachments?.length) {
+    // Keep combined base64 payload safely under ExternalAgentRpc's 8 MiB inbound replay frame cap.
+    const images = resolveSafeExternalImages({
+      attachments: options.attachments,
+      expectedInputsDir: options.expectedInputsDir,
+      overlapsProtected: options.overlapsProtected,
+      maxCount: 4,
+      maxFileBytes: 3 * 1024 * 1024,
+      maxTotalBytes: 4 * 1024 * 1024,
+      readBytes: true,
+      onSkip: options.onSkip,
+    });
+    for (const img of images) {
+      blocks.push({ type: "image", mimeType: img.mimeType, data: img.base64! });
+    }
+  }
+  return blocks;
 }

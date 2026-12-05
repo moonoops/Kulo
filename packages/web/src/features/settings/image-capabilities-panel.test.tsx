@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ComponentProps, ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -123,5 +125,16 @@ describe("left image workspace handoff", () => {
     expect(html).toContain("生成完成");
     expect(html).toContain("cat-cone.png");
     expect(html).toContain("重新生成");
+  });
+
+  it("keeps wide capability tables within desktop pane width while preserving narrow-screen horizontal scroll", () => {
+    const kuloCss = fs.readFileSync(path.resolve(import.meta.dirname, "../../kulo.css"), "utf8");
+    const wideTableMinWidth = /\.kulo-settings-table-content--wide,\s*\.kulo-skills-table-content\s*\{[^}]*min-width:\s*(\d+)px/.exec(kuloCss)?.[1];
+    expect(Number(wideTableMinWidth)).toBe(640);
+    const widePrimary = /\.kulo-settings-table-content--wide \.kulo-settings-table-primary[\s\S]*?\{[^}]*min-width:\s*(\d+)px/.exec(kuloCss)?.[1];
+    const wideDetail = /\.kulo-settings-table-content--wide \.kulo-settings-table-detail\s*\{[^}]*min-width:\s*(\d+)px/.exec(kuloCss)?.[1];
+    const capabilities = /\.kulo-settings-table-capabilities\s*\{[^}]*min-width:\s*(\d+)px/.exec(kuloCss)?.[1];
+    const wideStatus = /\.kulo-settings-table-content--wide \.kulo-settings-table-status\s*\{[^}]*min-width:\s*(\d+)px/.exec(kuloCss)?.[1];
+    expect(Number(widePrimary) + Number(wideDetail) + Number(capabilities) + Number(wideStatus)).toBeLessThanOrEqual(520);
   });
 });

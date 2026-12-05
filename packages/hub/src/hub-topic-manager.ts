@@ -72,6 +72,11 @@ export interface WatchedTopicCache {
   messages: ChatDisplayItem[];
   live: LiveStreamState;
   notificationBaseline: TopicNotificationBaseline;
+  lastEntriesRef?: readonly EntryRecord[];
+  lastInboxRef?: unknown;
+  lastRedactionRevision?: number;
+  lastUploadRevision?: number;
+  lastPreview?: { preview: string; at?: number };
 }
 
 export type TopicView = Pick<WatchedTopicCache, "topicId" | "messages" | "live"> & {
@@ -87,7 +92,7 @@ export function requireTopic(state: Readonly<KuloDurableState> | undefined, topi
 }
 
 export interface TopicEventListener {
-  onTopicView?: (topicId: string, messages: ChatDisplayItem[], live: LiveStreamState, conversationId?: number) => void;
+  onTopicView?: (topicId: string, messages: ChatDisplayItem[], live: LiveStreamState, conversationId?: number, options?: { messagesChanged?: boolean }) => void;
   onRootView?: (messages: ChatDisplayItem[], live: LiveStreamState) => void;
   onTopics?: (topics: TopicSummary[]) => void;
   onNotification?: (event: MainSessionNotificationEvent) => void;
@@ -108,6 +113,7 @@ export interface HubTopicManagerDeps {
     pruneCommittedBaseline: (conversationId: ConversationId, context: Context, force: boolean) => Promise<unknown>;
   };
   onTopicIdle?: (topicId: string, conversationId: number, live: LiveStreamState, value: ConversationView) => void;
+  isMainBrainBusy?: (conversationId: number) => boolean;
   hasPendingMediaRelay?: (conversationId: number) => boolean;
   decorateNotification?: (
     event: MainSessionNotificationEvent,
@@ -235,6 +241,12 @@ export class HubTopicManager {
     if (cache) this.refreshContent(cache);
   }
 
+  /** Live-only refresh (e.g. ACP streaming overlay ticks) that preserves memoized messages when unchanged. */
+  refreshTopicLive(topicId: string): void {
+    const cache = this.#topicCaches.get(topicId);
+    if (cache) this.refreshContent(cache, cache.watch.value, { allowMemoize: true });
+  }
+
   refreshByConversation(conversationId: number): void {
     for (const cache of this.#topicCaches.values()) {
       if (Number(cache.conversation.id) === conversationId) this.refreshContent(cache);
@@ -298,6 +310,16 @@ export class HubTopicManager {
   }
 
   async #archiveInactiveTopics(context: Context): Promise<TopicSummary[]> {
+    const [settingsSnap, stateSnap] = await Promise.all([
+      this.#deps.harness.snapshot(KuloSettingsDoc, context),
+      this.#deps.harness.snapshot(KuloStateDoc, context),
+    ]);
+    if (this.#deps.runtimeGates.isClosed() || settingsSnap?.executor.autoArchiveEnabled === false || !stateSnap) return [];
+    const preCutoff = Date.now() - (settingsSnap?.executor.autoArchiveDays ?? 7) * 86_400_000;
+    const hasCandidate = Object.values(stateSnap.topics ?? {}).some((topic) =>
+      topic.id !== "root" && !topic.master && !topic.deletedAt && !topic.archived && topic.updatedAt < preCutoff &&
+      !this.#topicActivityUpdates.has(topic.id) && !this.#topicCaches.get(topic.id)?.live.busy && !this.#deps.isMainBrainBusy?.(topic.conversationId));
+    if (!hasCandidate) return [];
     const { archived, allTopics, sideQuestionConvIds } = await this.#deps.harness.commit(async (tx) => {
       const settings = await tx.doc(KuloSettingsDoc);
       if (this.#deps.runtimeGates.isClosed() || settings.executor.autoArchiveEnabled === false) {
@@ -322,7 +344,7 @@ export class HubTopicManager {
         const conversationId = topic.conversationId as ConversationId;
         const live = await tx.doc(LiveDoc, conversationId);
         const inbox = await tx.doc(InboxDoc, conversationId);
-        if (live.run || inbox.items.length || state.pausedChats?.[String(conversationId)]?.length) continue;
+        if (live.run || inbox.items.length || state.pausedChats?.[String(conversationId)]?.length || this.#deps.isMainBrainBusy?.(topic.conversationId)) continue;
         const recent = await tx.scanEntries({ conversationId }, 32);
         const timestamps = recent.items.flatMap((entry) => {
           const at = entryTimestamp(entry) ?? chatReceiptData(entry.data).createdAt;
@@ -466,7 +488,7 @@ export class HubTopicManager {
             tx.doc(LiveDoc, convId),
             tx.doc(InboxDoc, convId),
           ]);
-          if (live.run || inbox.items.length) {
+          if (live.run || inbox.items.length || this.#deps.isMainBrainBusy?.(t.conversationId)) {
             throw new ProjectError(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");
           }
           if (target) t.targetDeviceId = target;
@@ -709,12 +731,16 @@ export class HubTopicManager {
     const cache: WatchedTopicCache = {
       topicId, conversation, watch, messages: initialMessages, live: initialLive,
       notificationBaseline: createTopicNotificationBaseline(initialMessages, initialLive),
+      lastEntriesRef: watch.value.entries,
+      lastInboxRef: watch.value.docs["pi.inbox"],
+      lastRedactionRevision: this.#deps.connectionManager.redactionRevision,
+      lastUploadRevision: this.#deps.uploads.revision,
     };
     this.#topicCaches.set(topicId, cache);
 
     watch.start(async (call) => {
       if (call.kind !== "value") return;
-      this.refreshContent(cache, call.value);
+      this.refreshContent(cache, call.value, { allowMemoize: true });
     });
     return cache;
   }
@@ -733,14 +759,32 @@ export class HubTopicManager {
     if (conversation) await this.ensureTopicWatched(topicId, conversation, context);
   }
 
-  refreshContent(cache: WatchedTopicCache, value = cache.watch.value): void {
+  refreshContent(cache: WatchedTopicCache, value = cache.watch.value, options?: { allowMemoize?: boolean }): void {
     if (this.#deps.runtimeGates.isClosed() || this.#topicCaches.get(cache.topicId) !== cache) return;
     const convId = Number(cache.conversation.id);
-    const messages = this.#deps.projection.projectTopicMessages(value, convId);
-    cache.messages = messages;
+    const preRedactionRev = this.#deps.connectionManager.redactionRevision;
+    const uploadRev = this.#deps.uploads.revision;
+    const inboxRef = value.docs["pi.inbox"];
     const wasBusy = cache.live.busy;
     cache.live = redactCredentialData(this.#deps.projection.projectTopicLiveState(value, convId, cache.conversation), (text) => this.#deps.connectionManager.redact(text));
-    if (!cache.live.busy && value.entries.some((entry) => CompactionEntry.is(entry))) {
+    const redactionRev = this.#deps.connectionManager.redactionRevision;
+    const canReuseMessages =
+      Boolean(options?.allowMemoize) &&
+      cache.lastEntriesRef === value.entries &&
+      cache.lastInboxRef === inboxRef &&
+      cache.lastRedactionRevision === preRedactionRev &&
+      redactionRev === preRedactionRev &&
+      cache.lastUploadRevision === uploadRev;
+    const messagesChanged = !canReuseMessages;
+    const messages = canReuseMessages ? cache.messages : this.#deps.projection.projectTopicMessages(value, convId);
+    if (messagesChanged) {
+      cache.messages = messages;
+      cache.lastEntriesRef = value.entries;
+      cache.lastInboxRef = inboxRef;
+      cache.lastRedactionRevision = this.#deps.connectionManager.redactionRevision;
+      cache.lastUploadRevision = uploadRev;
+    }
+    if ((messagesChanged || wasBusy) && !cache.live.busy && value.entries.some((entry) => CompactionEntry.is(entry))) {
       void this.#deps.contextCompaction.pruneCommittedBaseline(cache.conversation.id, BACKGROUND_CONTEXT, false).catch(() => {});
     }
     const notification = detectMainSessionNotification({
@@ -760,19 +804,27 @@ export class HubTopicManager {
             ? this.#deps.decorateNotification(notification.event, value.entries, cache.notificationBaseline.lastVisibleAssistantId)
             : notification.event)
         : null;
-    const preview = summarizeTopicPreview(messages);
-    const latestPreview = isLatestTurnPrivateHealth(value.entries) || decoratedNotification?.privateContext
-      ? { ...preview, preview: NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH }
-      : preview;
-    if (latestPreview) this.#topicPreviewCache.set(cache.topicId, latestPreview);
+    const busyChanged = wasBusy !== cache.live.busy;
+    const needsMetaRefresh = messagesChanged || busyChanged || Boolean(decoratedNotification);
+    let latestPreview = cache.lastPreview;
+    if (needsMetaRefresh) {
+      const preview = summarizeTopicPreview(messages);
+      latestPreview = isLatestTurnPrivateHealth(value.entries) || decoratedNotification?.privateContext
+        ? { ...preview, preview: NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH }
+        : preview;
+      cache.lastPreview = latestPreview;
+      if (latestPreview) this.#topicPreviewCache.set(cache.topicId, latestPreview);
+    }
     if (wasBusy && !cache.live.busy) {
       this.recordTopicActivity(cache.topicId, latestPreview, convId);
       this.#deps.onTopicIdle?.(cache.topicId, convId, cache.live, value);
     }
     this.#deps.voiceCalls.topicUpdated(cache.topicId, messages, cache.live);
-    this.#topicTitles.observe(cache.topicId, messages, cache.live.busy || Boolean(cache.live.runFailure));
+    if (needsMetaRefresh || Boolean(cache.live.runFailure)) {
+      this.#topicTitles.observe(cache.topicId, messages, cache.live.busy || Boolean(cache.live.runFailure));
+    }
     for (const listener of this.#deps.listeners) {
-      listener.onTopicView?.(cache.topicId, messages, cache.live, convId);
+      listener.onTopicView?.(cache.topicId, messages, cache.live, convId, { messagesChanged });
       if (cache.topicId === "root") listener.onRootView?.(messages, cache.live);
       if (decoratedNotification) listener.onNotification?.(decoratedNotification);
     }

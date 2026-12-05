@@ -463,9 +463,14 @@ function jsonStringBoundaries(text: string): JsonTextRanges | undefined {
   return { ranges, boundaries, literals, literalAt };
 }
 
-function withKnownSpans(text: string, spans: SecretSpan[], secrets: readonly string[]): boolean {
-  const shortPunctuation = (secret: string) => secret.length > 0 && secret.length < 4 && /^[^\p{L}\p{N}_]+$/u.test(secret);
-  const json = secrets.some(shortPunctuation) ? jsonStringBoundaries(text) : undefined;
+const shortPunctuation = (secret: string) => secret.length > 0 && secret.length < 4 && /^[^\p{L}\p{N}_]+$/u.test(secret);
+interface CompiledKnownVariants {
+  hasShortPunctuation: boolean;
+  plainVariants: Map<string, { bounded: boolean; jsonContentOnly: boolean }>;
+}
+const frozenKnownCache = new WeakMap<readonly string[], CompiledKnownVariants>();
+
+function buildKnownVariants(secrets: readonly string[], json?: JsonTextRanges): Map<string, { bounded: boolean; jsonContentOnly: boolean }> {
   const variants = new Map<string, { bounded: boolean; jsonContentOnly: boolean }>();
   for (const secret of secrets) {
     if (!secret) continue;
@@ -480,6 +485,25 @@ function withKnownSpans(text: string, spans: SecretSpan[], secrets: readonly str
       const previous = variants.get(variant);
       variants.set(variant, { bounded: (previous?.bounded ?? true) && secret.length < 4, jsonContentOnly: (previous?.jsonContentOnly ?? true) && jsonContentOnly });
     }
+  }
+  return variants;
+}
+
+function withKnownSpans(text: string, spans: SecretSpan[], secrets: readonly string[]): boolean {
+  if (!secrets.length) return true;
+  let json: JsonTextRanges | undefined;
+  let variants: Map<string, { bounded: boolean; jsonContentOnly: boolean }>;
+  if (Object.isFrozen(secrets)) {
+    let cached = frozenKnownCache.get(secrets);
+    if (!cached) {
+      cached = { hasShortPunctuation: secrets.some(shortPunctuation), plainVariants: buildKnownVariants(secrets) };
+      frozenKnownCache.set(secrets, cached);
+    }
+    json = cached.hasShortPunctuation ? jsonStringBoundaries(text) : undefined;
+    variants = json ? buildKnownVariants(secrets, json) : cached.plainVariants;
+  } else {
+    json = secrets.some(shortPunctuation) ? jsonStringBoundaries(text) : undefined;
+    variants = buildKnownVariants(secrets, json);
   }
   const wordCharacter = (character: string | undefined) => character !== undefined && /[\p{L}\p{N}_]/u.test(character);
   for (const [variant, { bounded, jsonContentOnly }] of variants) {
@@ -544,7 +568,7 @@ function normalizedLabel(label: string): string {
 function urlMetadataAndSecrets(
   text: string,
   add: (kind: SensitiveSecretKind, value: string, start: number, end: number) => void,
-  metadata: SensitiveTextInspection["metadata"],
+  metadata?: SensitiveTextInspection["metadata"],
 ): SecretSpan[] {
   const urls: SecretSpan[] = [];
   for (const match of text.matchAll(URL_PATTERN)) {
@@ -564,7 +588,7 @@ function urlMetadataAndSecrets(
         const password = userinfo.slice(colon + 1);
         if (password) add("password", safeDecode(password), start + authorityStart + colon + 1, start + authorityStart + at);
       }
-      if (url.username && !metadata.username) metadata.username = safeDecode(url.username);
+      if (metadata && url.username && !metadata.username) metadata.username = safeDecode(url.username);
     }
     const query = raw.indexOf("?");
     if (query >= 0) {
@@ -584,16 +608,34 @@ function urlMetadataAndSecrets(
         offset += parameter.length + 1;
       }
     }
-    if (url.protocol === "ssh:" || url.protocol === "sftp:") {
-      metadata.kind = "ssh";
-      metadata.host ??= url.hostname.replace(/^\[|\]$/gu, "");
-      if (url.port) metadata.port ??= Number(url.port);
-    } else if ((url.protocol === "http:" || url.protocol === "https:") && !metadata.url) {
-      metadata.url = `${url.origin}${url.pathname}`;
+    if (metadata) {
+      if (url.protocol === "ssh:" || url.protocol === "sftp:") {
+        metadata.kind = "ssh";
+        metadata.host ??= url.hostname.replace(/^\[|\]$/gu, "");
+        if (url.port) metadata.port ??= Number(url.port);
+      } else if ((url.protocol === "http:" || url.protocol === "https:") && !metadata.url) {
+        metadata.url = `${url.origin}${url.pathname}`;
+      }
     }
   }
   return urls;
 }
+
+const DEFINITE_TOKEN_PATTERNS: ReadonlyArray<[SensitiveSecretKind, RegExp]> = [
+  ["apiKey", /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}/gu],
+  ["token", /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})/gu],
+  ["token", /\bxox[baprs]-[A-Za-z0-9-]{10,}/gu],
+  ["apiKey", /\bAIza[A-Za-z0-9_-]{20,}/gu],
+  ["apiKey", /\b(?:tvly-|xai-|pplx-|hf_|r8_)[A-Za-z0-9_-]{16,}/gu],
+  ["apiKey", /\bBSA[A-Za-z0-9_-]{16,}/gu],
+  ["apiKey", /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gu],
+  ["apiKey", /\bak_[A-Za-z0-9_-]{16,}/gu],
+  ["apiKey", /\bxjllm_[A-Za-z0-9_-]{8,}/gu],
+  ["token", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu],
+  ["token", /\bkpr1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
+  ["token", /\bkps1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
+  ["token", /\bkpp1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
+];
 
 function firstField(text: string, pattern: RegExp, allowBare: boolean, quotedEnds?: ReadonlySet<number>): string | undefined {
   for (const match of text.matchAll(pattern)) {
@@ -616,9 +658,11 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
   if (text.length > MAX_TEXT_LENGTH) {
     return { text: "[消息过长，敏感内容已隐藏]", secrets: [], saveRequested: false, metadata: {} };
   }
+  const definiteOnly = Boolean(options.definiteOnly);
   const spans: SecretSpan[] = [];
-  const quotedEnds = closingQuotes(text);
-  const json = /^\s*(?:\{|\[)/u.test(text) ? jsonStringBoundaries(text) : undefined;
+  let quotedEndsCache: ReadonlySet<number> | undefined;
+  const getQuotedEnds = () => (quotedEndsCache ??= closingQuotes(text));
+  const json = !definiteOnly && /^\s*(?:\{|\[)/u.test(text) ? jsonStringBoundaries(text) : undefined;
   const secrets: SensitiveTextInspection["secrets"] = [];
   const metadata: SensitiveTextInspection["metadata"] = {};
   const seen = new Set<string>();
@@ -630,13 +674,16 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
     if (secrets.length > MAX_SECRETS_PER_TEXT || spans.length > MAX_REPLACEMENTS) overloaded = true;
   };
 
-  for (const match of text.matchAll(/-----BEGIN ((?:[A-Z0-9]+ )?PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/gu)) {
-    add("privateKey", match[0], match.index, match.index + match[0].length);
+  if (text.includes("PRIVATE KEY")) {
+    for (const match of text.matchAll(/-----BEGIN ((?:[A-Z0-9]+ )?PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/gu)) {
+      add("privateKey", match[0], match.index, match.index + match[0].length);
+    }
   }
-  const urls = urlMetadataAndSecrets(text, add, metadata);
-  const explicitSave = !options.definiteOnly && !/^\s*[\[{]/u.test(text) && SAVE_REQUEST.test(text) && !SAVE_NEGATION.test(text) && !/^(?:怎么|如何|怎样|讨论|\s*how\b)/iu.test(text.trim());
+  const urls = text.includes("://") ? urlMetadataAndSecrets(text, add, definiteOnly ? undefined : metadata) : [];
+  const explicitSave = !definiteOnly && !/^\s*[\[{]/u.test(text) && SAVE_REQUEST.test(text) && !SAVE_NEGATION.test(text) && !/^(?:怎么|如何|怎样|讨论|\s*how\b)/iu.test(text.trim());
   const requestedCredentialContext = explicitSave && !DECLARATIVE_SAVE.test(text.trim()) && GENERIC_SAVE_COMMAND.test(text.trim()) && (STRONG_CREDENTIAL_CONTEXT.test(text) || !CODE_KEY_CONTEXT.test(text));
-  if (!options.definiteOnly) {
+  if (!definiteOnly) {
+    const quotedEnds = getQuotedEnds();
     const protectedRanges = [...spans, ...urls].sort((a, b) => a.start - b.start);
     let protectedIndex = 0;
     let handledUntil = -1;
@@ -682,39 +729,38 @@ export function inspectSensitiveText(text: string, options: SensitiveTextOptions
       }
     }
   }
-  for (const match of text.matchAll(/\b(?:Authorization|Proxy-Authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+([A-Za-z0-9._~+/%=-]{4,})/giu)) {
-    const value = match[1]!;
-    add("token", value, match.index + match[0].lastIndexOf(value), match.index + match[0].length);
+  if (/authorization/iu.test(text)) {
+    for (const match of text.matchAll(/\b(?:Authorization|Proxy-Authorization)["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+([A-Za-z0-9._~+/%=-]{4,})/giu)) {
+      const value = match[1]!;
+      add("token", value, match.index + match[0].lastIndexOf(value), match.index + match[0].length);
+    }
   }
-  for (const match of text.matchAll(/\bBearer\s+([A-Za-z0-9._~+/%=-]{8,})/gu)) {
-    const value = match[1]!;
-    if (/^[A-Za-z]{1,19}$/u.test(value)) continue;
-    add("token", value, match.index + match[0].lastIndexOf(value), match.index + match[0].length);
+  if (text.includes("Bearer")) {
+    for (const match of text.matchAll(/\bBearer\s+([A-Za-z0-9._~+/%=-]{8,})/gu)) {
+      const value = match[1]!;
+      if (/^[A-Za-z]{1,19}$/u.test(value)) continue;
+      add("token", value, match.index + match[0].lastIndexOf(value), match.index + match[0].length);
+    }
   }
-  const tokens: Array<[SensitiveSecretKind, RegExp]> = [
-    ["apiKey", /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}/gu],
-    ["token", /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})/gu],
-    ["token", /\bxox[baprs]-[A-Za-z0-9-]{10,}/gu],
-    ["apiKey", /\bAIza[A-Za-z0-9_-]{20,}/gu],
-    ["apiKey", /\b(?:tvly-|xai-|pplx-|hf_|r8_)[A-Za-z0-9_-]{16,}/gu],
-    ["apiKey", /\bBSA[A-Za-z0-9_-]{16,}/gu],
-    ["apiKey", /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gu],
-    ["apiKey", /\bak_[A-Za-z0-9_-]{16,}/gu],
-    ["apiKey", /\bxjllm_[A-Za-z0-9_-]{8,}/gu],
-    ["token", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu],
-    ["token", /\bkpr1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
-    ["token", /\bkps1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
-    ["token", /\bkpp1\.[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9_-]{20,}/gu],
-  ];
-  for (const [kind, pattern] of tokens) {
+  for (const [kind, pattern] of DEFINITE_TOKEN_PATTERNS) {
     for (const match of text.matchAll(pattern)) add(kind, match[0], match.index, match.index + match[0].length);
   }
-  for (const match of text.matchAll(/\bsshpass\s+-p\s+/gu)) {
-    const parsed = readValue(text, match.index + match[0].length, true, quotedEnds);
-    if (parsed) add("password", parsed.value, parsed.start, parsed.end);
+  if (text.includes("sshpass")) {
+    for (const match of text.matchAll(/\bsshpass\s+-p\s+/gu)) {
+      const parsed = readValue(text, match.index + match[0].length, true, getQuotedEnds());
+      if (parsed) add("password", parsed.value, parsed.start, parsed.end);
+    }
   }
   if (overloaded) return { text: "[敏感内容过多，请通过连接授权分别填写]", secrets: [], saveRequested: false, metadata: {} };
-  const genericCredential = options.definiteOnly ? undefined : parseGenericCredential(text, secrets.map((secret) => secret.value));
+  if (definiteOnly) {
+    if (!spans.length) return { text, secrets, saveRequested: false, metadata };
+    const values = secrets.map((secret) => secret.value);
+    const literalForms = spans.map((span) => text.slice(span.start, span.end));
+    if (!withKnownSpans(text, spans, [...values, ...literalForms])) return { text: "[敏感内容已隐藏]", secrets, saveRequested: false, metadata: {} };
+    return { text: replaceSpans(text, spans), secrets, saveRequested: false, metadata };
+  }
+  const quotedEnds = getQuotedEnds();
+  const genericCredential = parseGenericCredential(text, secrets.map((secret) => secret.value));
   if (genericCredential?.fallback) return opaqueCredential(text, !SAVE_NEGATION.test(text));
   if (genericCredential) {
     for (const field of genericCredential.fields) add("apiKey", field.value, field.start, field.end);

@@ -66,9 +66,20 @@ export function canonicalExecutionPath(value: string): string {
   return path.join(fs.realpathSync(current), ...tail);
 }
 
+const SEP_CODE = path.sep.charCodeAt(0);
+
 function inside(candidate: string, directory: string): boolean {
-  const relative = path.relative(directory, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  if (process.platform === "win32") {
+    const relative = path.relative(directory, candidate);
+    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  }
+  if (candidate === directory) return true;
+  if (directory === "/") return candidate.startsWith("/");
+  return (
+    candidate.length > directory.length &&
+    candidate.charCodeAt(directory.length) === SEP_CODE &&
+    candidate.startsWith(directory)
+  );
 }
 
 export function nativeProtectedPaths(values: readonly string[]): string[] {
@@ -201,28 +212,60 @@ export function applicationProtectedPaths(homeDir = os.homedir()): string[] {
 const PRIVATE_APP_CONTAINER = /^(?:com\.apple\.(?:mail|MobileSMS|iChat|messages)(?:\.[^/\\]+)?|com\.apple\.share\.Mail\.compose)$/u;
 const LEGACY_NOTIFICATION_CENTER_PATH = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/0\/com\.apple\.notificationcenter(?:\/|$)/u;
 
+interface CanonicalHomePaths {
+  home: string;
+  defaultProtected: readonly string[];
+  appProtected: readonly string[];
+  containers: string;
+}
+
+const MAX_CANONICAL_HOME_CACHE = 16;
+const canonicalHomeCache = new Map<string, CanonicalHomePaths>();
+
+function getCanonicalHomePaths(homeDir = os.homedir()): CanonicalHomePaths {
+  const cached = canonicalHomeCache.get(homeDir);
+  if (cached) return cached;
+  const entry: CanonicalHomePaths = {
+    home: canonicalExecutionPath(homeDir),
+    defaultProtected: [...new Set(nativeProtectedPaths(defaultProtectedPaths(homeDir)).map(canonicalExecutionPath))],
+    appProtected: nativeProtectedPaths(applicationProtectedPaths(homeDir)).map(canonicalExecutionPath),
+    containers: canonicalExecutionPath(path.join(homeDir, "Library/Containers")),
+  };
+  if (canonicalHomeCache.size >= MAX_CANONICAL_HOME_CACHE) {
+    const oldest = canonicalHomeCache.keys().next().value;
+    if (oldest !== undefined) canonicalHomeCache.delete(oldest);
+  }
+  canonicalHomeCache.set(homeDir, entry);
+  return entry;
+}
+
+export function canonicalDefaultProtectedPaths(homeDir = os.homedir()): readonly string[] {
+  return getCanonicalHomePaths(homeDir).defaultProtected;
+}
+
+function isCanonicalApplicationPrivatePath(actual: string, homePaths: CanonicalHomePaths): boolean {
+  if (process.platform !== "darwin") return false;
+  if (LEGACY_NOTIFICATION_CENTER_PATH.test(actual)) return true;
+  if (homePaths.appProtected.some((entry) => inside(actual, entry))) return true;
+  const relative = path.relative(homePaths.containers, actual);
+  return !relative.startsWith("..") && !path.isAbsolute(relative) && PRIVATE_APP_CONTAINER.test(relative.split(path.sep)[0] ?? "");
+}
+
 export function isApplicationPrivatePath(value: string): boolean {
   if (process.platform !== "darwin") return false;
-  const actual = canonicalExecutionPath(value);
-  if (LEGACY_NOTIFICATION_CENTER_PATH.test(actual)) return true;
-  if (applicationProtectedPaths().some((entry) => inside(actual, canonicalExecutionPath(entry)))) return true;
-  const containers = canonicalExecutionPath(path.join(os.homedir(), "Library/Containers"));
-  const relative = path.relative(containers, actual);
-  return !relative.startsWith("..") && !path.isAbsolute(relative) && PRIVATE_APP_CONTAINER.test(relative.split(path.sep)[0] ?? "");
+  return isCanonicalApplicationPrivatePath(canonicalExecutionPath(value), getCanonicalHomePaths());
 }
 
 function legacyNotificationCenterFilter(): string {
   return '(regex #"^/private/var/folders/[^/]+/[^/]+/0/com[.]apple[.]notificationcenter(/|$)")';
 }
 
-function applicationContainerFilter(): string {
-  const containers = canonicalExecutionPath(path.join(os.homedir(), "Library/Containers"));
-  const escaped = containers.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function applicationContainerFilter(homePaths = getCanonicalHomePaths()): string {
+  const escaped = homePaths.containers.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return `(regex #${quoted(`^${escaped}/(com[.]apple[.](mail|MobileSMS|iChat|messages)([.][^/]*)?|com[.]apple[.]share[.]Mail[.]compose)(/|$)`)})`;
 }
 
-export function workerExecutionPath(protectedPaths: readonly string[]): string {
-  const homeDir = os.homedir();
+function buildWorkerExecutionPath(canonicalProtected: readonly string[], homeDir: string): string {
   const candidates = [
     ...(process.env.PATH ?? "").split(path.delimiter),
     path.join(homeDir, "Library/pnpm"),
@@ -242,7 +285,6 @@ export function workerExecutionPath(protectedPaths: readonly string[]): string {
     "/usr/sbin",
     "/sbin",
   ];
-  const canonicalProtected = protectedPaths.map(canonicalExecutionPath);
   const seen = new Set<string>();
   for (const raw of candidates) {
     const entry = raw.trim();
@@ -256,6 +298,10 @@ export function workerExecutionPath(protectedPaths: readonly string[]): string {
     seen.add(entry);
   }
   return [...seen].join(":");
+}
+
+export function workerExecutionPath(protectedPaths: readonly string[]): string {
+  return buildWorkerExecutionPath(protectedPaths.map(canonicalExecutionPath), os.homedir());
 }
 
 export function workerProxyEnvironment(): string[] {
@@ -348,6 +394,40 @@ export function discoverGitWriteDeniedPaths(workspaceDir: string): string[] {
   return [...targets];
 }
 
+function validateSandboxPolicy(options: {
+  visiblePaths: readonly string[];
+  protectedPaths: readonly string[];
+  writeDeniedPaths: readonly string[];
+  executable: string;
+  scopedRoots: readonly string[];
+  network?: WorkerNetworkPolicy;
+  homePaths: CanonicalHomePaths;
+}): void {
+  normalizedPorts(options.network?.localConnectPorts);
+  normalizedPorts(options.network?.localListenPorts);
+  quoted(options.executable);
+  for (const entry of options.writeDeniedPaths) quoted(entry);
+  for (const workspace of options.visiblePaths) {
+    quoted(workspace);
+    if (isCanonicalApplicationPrivatePath(workspace, options.homePaths)) {
+      throw new Error("Worker workspace overlaps protected application data");
+    }
+    if (workspace === path.parse(workspace).root || workspace === options.homePaths.home) {
+      throw new Error("Worker workspace must be a project directory, not the filesystem or home root");
+    }
+    if (
+      options.protectedPaths.some(
+        (entry) =>
+          inside(workspace, entry) &&
+          (isCanonicalApplicationPrivatePath(entry, options.homePaths) ||
+            !options.scopedRoots.some((root) => root !== entry && inside(root, entry) && inside(workspace, root))),
+      )
+    ) {
+      throw new Error("Worker workspace overlaps protected Hub data");
+    }
+  }
+}
+
 /** The profile covers the daemon's file operations as well as every child command. */
 export function buildWorkerSandboxProfile(options: {
   writablePaths: readonly string[];
@@ -360,26 +440,17 @@ export function buildWorkerSandboxProfile(options: {
   network?: WorkerNetworkPolicy;
   sandboxIdentity?: { marker: string; negative: string };
 }): string {
+  const homePaths = getCanonicalHomePaths();
   const writablePaths = [...new Set(options.writablePaths.map(canonicalExecutionPath))];
   const readOnlyPaths = [...new Set((options.readOnlyPaths ?? []).map(canonicalExecutionPath))];
   const visiblePaths = [...new Set([...writablePaths, ...readOnlyPaths])];
-  const protectedPaths = [...new Set(nativeProtectedPaths([...defaultProtectedPaths(), ...options.protectedPaths, ...applicationProtectedPaths()]).map(canonicalExecutionPath))];
+  const protectedPaths = [...new Set([...homePaths.defaultProtected, ...nativeProtectedPaths(options.protectedPaths).map(canonicalExecutionPath)])];
   const writeDeniedPaths = [...new Set(nativeProtectedPaths(options.writeDeniedPaths ?? []).map(canonicalExecutionPath))];
   const workspaceRoot = options.workspaceRoot ? canonicalExecutionPath(options.workspaceRoot) : undefined;
   const managedScratchRoot = options.managedScratchRoot ? canonicalExecutionPath(options.managedScratchRoot) : undefined;
-  const scopedException = (candidate: string, protectedPath: string) => !isApplicationPrivatePath(protectedPath) && [workspaceRoot, managedScratchRoot].some((root) => root && root !== protectedPath && inside(root, protectedPath) && inside(candidate, root));
-  normalizedPorts(options.network?.localConnectPorts);
-  normalizedPorts(options.network?.localListenPorts);
-  for (const workspace of visiblePaths) {
-    if (isApplicationPrivatePath(workspace)) throw new Error("Worker workspace overlaps protected application data");
-    if (workspace === path.parse(workspace).root || workspace === canonicalExecutionPath(os.homedir())) {
-      throw new Error("Worker workspace must be a project directory, not the filesystem or home root");
-    }
-    if (protectedPaths.some((entry) => inside(workspace, entry) && !scopedException(workspace, entry))) {
-      throw new Error("Worker workspace overlaps protected Hub data");
-    }
-  }
+  const scopedRoots = [workspaceRoot, managedScratchRoot].filter((root): root is string => Boolean(root));
   const executable = canonicalExecutionPath(options.executable);
+  validateSandboxPolicy({ visiblePaths, protectedPaths, writeDeniedPaths, executable, scopedRoots, network: options.network, homePaths });
   const protectedAncestors = new Set<string>();
   for (const entry of [...protectedPaths, ...writeDeniedPaths]) {
     for (let ancestor = path.dirname(entry); ancestor !== path.dirname(ancestor); ancestor = path.dirname(ancestor)) {
@@ -393,6 +464,7 @@ export function buildWorkerSandboxProfile(options: {
       if (current === path.dirname(current)) break;
     }
   }
+  const ancestorList = [...ancestors];
   return [
     "(version 1)",
     "(allow default)",
@@ -414,11 +486,19 @@ export function buildWorkerSandboxProfile(options: {
     ...writablePaths.map((entry) => `(allow file-read* file-write* (subpath ${quoted(entry)}))`),
     ...readOnlyPaths.map((entry) => `(allow file-read* (subpath ${quoted(entry)}))`),
     ...protectedPaths.flatMap((entry) => {
-      const taskExceptions = writablePaths.filter((writable) => scopedException(writable, entry)).map((writable) => `(require-not (subpath ${quoted(writable)}))`);
+      const eligibleRoots =
+        scopedRoots.length === 0 || isCanonicalApplicationPrivatePath(entry, homePaths)
+          ? []
+          : scopedRoots.filter((root) => root !== entry && inside(root, entry));
+      const taskExceptions = eligibleRoots.length
+        ? writablePaths.filter((writable) => eligibleRoots.some((root) => inside(writable, root))).map((writable) => `(require-not (subpath ${quoted(writable)}))`)
+        : [];
       const readExceptions = [
         ...taskExceptions,
-        ...readOnlyPaths.filter((readOnly) => scopedException(readOnly, entry)).map((readOnly) => `(require-not (subpath ${quoted(readOnly)}))`),
-        ...[...ancestors].filter((ancestor) => inside(ancestor, entry)).map((ancestor) => `(require-not (literal ${quoted(ancestor)}))`),
+        ...(eligibleRoots.length
+          ? readOnlyPaths.filter((readOnly) => eligibleRoots.some((root) => inside(readOnly, root))).map((readOnly) => `(require-not (subpath ${quoted(readOnly)}))`)
+          : []),
+        ...ancestorList.filter((ancestor) => inside(ancestor, entry)).map((ancestor) => `(require-not (literal ${quoted(ancestor)}))`),
         ...(inside(executable, entry) ? [`(require-not (literal ${quoted(executable)}))`] : []),
       ];
       const filter = (exceptions: string[]) => exceptions.length ? `(require-all (subpath ${quoted(entry)}) ${exceptions.join(" ")})` : `(subpath ${quoted(entry)})`;
@@ -426,7 +506,7 @@ export function buildWorkerSandboxProfile(options: {
     }),
     ...writeDeniedPaths.map((entry) => `(deny file-write* (subpath ${quoted(entry)}))`),
     ...(process.platform === "darwin" ? [
-      `(deny file-read* file-write* ${applicationContainerFilter()})`,
+      `(deny file-read* file-write* ${applicationContainerFilter(homePaths)})`,
       `(deny file-read* file-write* ${legacyNotificationCenterFilter()})`,
     ] : []),
     // A writable ancestor cannot be renamed to move a private or write-denied entry beyond its path rule.
@@ -455,14 +535,12 @@ export function buildHostMaintenanceSandboxProfile(options: {
   protectedPaths: readonly string[];
   sandboxIdentity?: { marker: string; negative: string };
 }): string {
+  const homePaths = getCanonicalHomePaths();
   const protectedPaths = [
-    ...new Set(
-      nativeProtectedPaths([
-        ...defaultProtectedPaths(),
-        ...options.protectedPaths,
-        ...applicationProtectedPaths(),
-      ]).map(canonicalExecutionPath),
-    ),
+    ...new Set([
+      ...homePaths.defaultProtected,
+      ...nativeProtectedPaths(options.protectedPaths).map(canonicalExecutionPath),
+    ]),
   ];
   const protectedAncestors = new Set<string>();
   for (const entry of protectedPaths) {
@@ -480,7 +558,7 @@ export function buildHostMaintenanceSandboxProfile(options: {
     "(allow process-info* (target same-sandbox))",
     ...protectedPaths.map((entry) => `(deny file-read* file-write* (subpath ${quoted(entry)}))`),
     ...(process.platform === "darwin" ? [
-      `(deny file-read* file-write* ${applicationContainerFilter()})`,
+      `(deny file-read* file-write* ${applicationContainerFilter(homePaths)})`,
       `(deny file-read* file-write* ${legacyNotificationCenterFilter()})`,
     ] : []),
     ...[...protectedAncestors].map((entry) => `(deny file-write-unlink (literal ${quoted(entry)}))`),
@@ -500,26 +578,41 @@ export function createWorkerSandbox(options: WorkerSandboxOptions): WorkerSandbo
       !["darwin", "linux", "win32"].includes(process.platform)) {
     throw new Error("Worker execution requires a configured native OS isolation backend; unrestricted host execution is disabled.");
   }
+  const homePaths = getCanonicalHomePaths();
   const workspaceDir = canonicalExecutionPath(options.workspaceDir);
   const scratchDir = options.scratchDir ? canonicalExecutionPath(options.scratchDir) : undefined;
-  const protectedPaths = nativeProtectedPaths([...defaultProtectedPaths(), ...(options.protectedPaths ?? [])]);
-  const writeDeniedPaths = nativeProtectedPaths([
+  const extraProtected = nativeProtectedPaths(options.protectedPaths ?? []).map(canonicalExecutionPath);
+  const canonicalProtected = [...new Set([...homePaths.defaultProtected, ...extraProtected])];
+  const writeDeniedPaths = [...new Set(nativeProtectedPaths([
     ...discoverGitWriteDeniedPaths(workspaceDir),
     ...(options.writeDeniedPaths ?? []),
-  ]);
+  ]).map(canonicalExecutionPath))];
   const runtimePaths = [...new Set((options.runtimePaths ?? []).map(canonicalExecutionPath))];
   for (const directory of runtimePaths) {
-    if (directory === path.parse(directory).root || directory === canonicalExecutionPath(os.homedir()) ||
-        protectedPaths.some((entry) => inside(directory, canonicalExecutionPath(entry))) ||
-        [".claude", ".gemini", ".antigravity", ".agents", ".dsh", ".codex", ".grok", ".cursor", ".opencode", ".kiro", ".copilot"].some((name) => inside(directory, canonicalExecutionPath(path.join(os.homedir(), name))))) {
+    if (
+      directory === path.parse(directory).root ||
+      directory === homePaths.home ||
+      canonicalProtected.some((entry) => inside(directory, entry))
+    ) {
       throw new Error("Agent runtime code cannot expose private account or application directories");
     }
   }
-  // Validate before provisioning any task directories outside the sandbox.
-  const executable = localDaemon();
+  // Validate paths and ports synchronously before creating any task directories on disk.
+  const executable = canonicalExecutionPath(localDaemon());
   const projectWritable = options.readOnly ? [] : [workspaceDir];
   const projectReadOnly = [...(options.readOnly ? [workspaceDir] : []), ...runtimePaths];
-  buildWorkerSandboxProfile({ writablePaths: [...projectWritable, ...(scratchDir ? [scratchDir] : [])], readOnlyPaths: projectReadOnly, executable, protectedPaths, writeDeniedPaths, workspaceRoot: options.workspaceRoot, managedScratchRoot: options.managedScratchRoot, network: options.network });
+  const workspaceRoot = options.workspaceRoot ? canonicalExecutionPath(options.workspaceRoot) : undefined;
+  const managedScratchRoot = options.managedScratchRoot ? canonicalExecutionPath(options.managedScratchRoot) : undefined;
+  const scopedRoots = [workspaceRoot, managedScratchRoot].filter((root): root is string => Boolean(root));
+  validateSandboxPolicy({
+    visiblePaths: [...new Set([...projectWritable, ...(scratchDir ? [scratchDir] : []), ...projectReadOnly])],
+    protectedPaths: canonicalProtected,
+    writeDeniedPaths,
+    executable,
+    scopedRoots,
+    network: options.network,
+    homePaths,
+  });
   fs.mkdirSync(workspaceDir, { recursive: true });
   if (scratchDir) fs.mkdirSync(scratchDir, { recursive: true });
   const temporaryDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kulo-worker-")));
@@ -542,14 +635,15 @@ export function createWorkerSandbox(options: WorkerSandboxOptions): WorkerSandbo
       localListenPorts: [...(options.network?.localListenPorts ?? []), port],
       ...(options.network?.offline ? { offline: true } : {}),
     };
+    const allProtected = [...canonicalProtected, controlDir];
     const profile = buildWorkerSandboxProfile({
       writablePaths: [...projectWritable, ...(scratchDir ? [scratchDir] : []), temporaryDir],
       readOnlyPaths: projectReadOnly,
       executable,
-      protectedPaths: [...protectedPaths, controlDir],
+      protectedPaths: [...extraProtected, controlDir],
       writeDeniedPaths,
-      workspaceRoot: options.workspaceRoot,
-      managedScratchRoot: options.managedScratchRoot,
+      workspaceRoot,
+      managedScratchRoot,
       network,
       sandboxIdentity,
     });
@@ -569,17 +663,17 @@ export function createWorkerSandbox(options: WorkerSandboxOptions): WorkerSandbo
         workspaceDir,
         temporaryDir,
         executable,
-        protectedPaths: [...protectedPaths, controlDir],
+        protectedPaths: allProtected,
         writeDeniedPaths,
         port,
         networkBackend,
         network: networkBackend === "basic" ? {} : network,
       });
     } else if (process.platform === "linux") {
-      innerCommand = createLinuxSandboxCommand({ ...options, workspaceDir, temporaryDir, controlDir, executable, protectedPaths: [...protectedPaths, controlDir], writeDeniedPaths, port, network });
+      innerCommand = createLinuxSandboxCommand({ ...options, workspaceDir, temporaryDir, controlDir, executable, protectedPaths: allProtected, writeDeniedPaths, port, network });
     } else {
       innerCommand = [
-        "/usr/bin/env", "-i", `PATH=${workerExecutionPath([...protectedPaths, controlDir])}`,
+        "/usr/bin/env", "-i", `PATH=${buildWorkerExecutionPath(allProtected, os.homedir())}`,
         `HOME=${homeDir}`, `KULO_HOST_HOME=${os.homedir()}`, `TMPDIR=${tempDir}`, `PORT=${port}`, "LANG=en_US.UTF-8", "SHELL=/bin/bash",
         ...(network.offline ? [] : workerProxyEnvironment()),
         "/usr/bin/sandbox-exec", "-p", profile, executable,

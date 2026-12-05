@@ -15,14 +15,19 @@ export const MAX_ATTACHMENTS_PER_MESSAGE = 16;
 
 const UPLOAD_ID_RE = /^att_[a-z0-9_]{6,48}$/;
 const PREFIX_BYTES = 64 * 1024;
+const MAX_UPLOAD_CACHE_ENTRIES = 2_048;
+
+interface CachedUploadEntry {
+  loaded: LoadedUpload;
+  metaIno: bigint; metaSize: bigint; metaMtimeNs: bigint;
+  fileIno: bigint; fileSize: bigint; fileMtimeNs: bigint;
+}
+const lstatBigInt = (targetPath: string): fs.BigIntStats | undefined =>
+  fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
 
 export const MEDIA_UPLOAD_LIMITS = Object.freeze({
-  imageBytes: MAX_UPLOAD_BYTES,
-  audioBytes: MAX_AUDIO_UPLOAD_BYTES,
-  videoBytes: MAX_VIDEO_UPLOAD_BYTES,
-  fileBytes: MAX_UPLOAD_BYTES,
-  messageBytes: MAX_MESSAGE_UPLOAD_BYTES,
-  maxAttachments: MAX_ATTACHMENTS_PER_MESSAGE,
+  imageBytes: MAX_UPLOAD_BYTES, audioBytes: MAX_AUDIO_UPLOAD_BYTES, videoBytes: MAX_VIDEO_UPLOAD_BYTES,
+  fileBytes: MAX_UPLOAD_BYTES, messageBytes: MAX_MESSAGE_UPLOAD_BYTES, maxAttachments: MAX_ATTACHMENTS_PER_MESSAGE,
 });
 
 export function uploadByteLimit(kind: UploadKind): number {
@@ -32,63 +37,22 @@ export function uploadByteLimit(kind: UploadKind): number {
 export { VISION_IMAGE_MIMES };
 
 const EXT_TO_MIME: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".markdown": "text/markdown",
-  ".json": "application/json",
-  ".jsonl": "application/x-ndjson",
-  ".csv": "text/csv",
-  ".tsv": "text/tab-separated-values",
-  ".yaml": "text/yaml",
-  ".yml": "text/yaml",
-  ".xml": "application/xml",
-  ".html": "text/html",
-  ".htm": "text/html",
-  ".css": "text/css",
-  ".js": "text/javascript",
-  ".mjs": "text/javascript",
-  ".ts": "text/typescript",
-  ".tsx": "text/typescript",
-  ".py": "text/x-python",
-  ".sh": "text/x-shellscript",
-  ".log": "text/plain",
-  ".pdf": "application/pdf",
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml",
+  ".txt": "text/plain", ".md": "text/markdown", ".markdown": "text/markdown", ".json": "application/json", ".jsonl": "application/x-ndjson",
+  ".csv": "text/csv", ".tsv": "text/tab-separated-values", ".yaml": "text/yaml", ".yml": "text/yaml", ".xml": "application/xml",
+  ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript",
+  ".ts": "text/typescript", ".tsx": "text/typescript", ".py": "text/x-python", ".sh": "text/x-shellscript", ".log": "text/plain",
+  ".pdf": "application/pdf", ".zip": "application/zip", ".vtt": "text/vtt",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ".zip": "application/zip",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".m4a": "audio/mp4",
-  ".aac": "audio/aac",
-  ".ogg": "audio/ogg",
-  ".opus": "audio/ogg",
-  ".flac": "audio/flac",
-  ".aiff": "audio/aiff",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-  ".mov": "video/quicktime",
-  ".mkv": "video/x-matroska",
-  ".vtt": "text/vtt",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".aiff": "audio/aiff",
+  ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
 };
 
 const TEXT_SNIPPET_MIMES = new Set([
-  "application/json",
-  "application/ld+json",
-  "application/xml",
-  "application/javascript",
-  "application/typescript",
-  "application/x-ndjson",
-  "application/yaml",
-  "application/x-yaml",
-  "application/toml",
-  "image/svg+xml",
+  "application/json", "application/ld+json", "application/xml", "application/javascript", "application/typescript",
+  "application/x-ndjson", "application/yaml", "application/x-yaml", "application/toml", "image/svg+xml",
 ]);
 
 const ATTACHMENTS_MARKER_START = "<!--kulo-attachments:";
@@ -240,12 +204,26 @@ export class KuloUploadStore {
   readonly dir: string;
   private readonly activeUploads = new Set<string>();
   private readonly pendingPublications = new Map<string, { ownerId?: string; result: Promise<ChatAttachment> }>();
+  private readonly uploadCache = new Map<string, CachedUploadEntry>();
   private chatScopes: Readonly<Record<string, readonly string[]>> = {};
   private legacyLocalPrincipal?: string;
   private onWriteHook?: () => void;
+  private _revision = 0;
 
   constructor(uploadsDir: string) {
     this.dir = path.resolve(uploadsDir);
+  }
+
+  get revision(): number {
+    return this._revision;
+  }
+
+  private cacheUpload(id: string, entry: CachedUploadEntry): void {
+    this.uploadCache.delete(id);
+    this.uploadCache.set(id, entry);
+    if (this.uploadCache.size > MAX_UPLOAD_CACHE_ENTRIES) {
+      this.uploadCache.delete(this.uploadCache.keys().next().value!);
+    }
   }
 
   setLegacyLocalPrincipal(nodeId: string | undefined): void {
@@ -272,6 +250,8 @@ export class KuloUploadStore {
       fs.closeSync(descriptor);
       descriptor = undefined;
       fs.renameSync(temporary, metadataPath);
+      this.uploadCache.delete(record.id);
+      this._revision++;
       this.onWriteHook?.();
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);
@@ -423,6 +403,7 @@ export class KuloUploadStore {
 
   setCommittedChatScopes(scopes: Readonly<Record<string, readonly string[]>>): void {
     this.chatScopes = scopes;
+    this._revision++;
   }
 
   getUpload(id: string): LoadedUpload | null {
@@ -434,17 +415,29 @@ export class KuloUploadStore {
 
   private readStoredUpload(id: string): LoadedUpload | null {
     if (!UPLOAD_ID_RE.test(id)) return null;
-    if (fs.existsSync(this.dir) && !fs.lstatSync(this.dir).isDirectory()) throw new UploadError("资源目录不可用", 500);
     const metaPath = path.join(this.dir, `${id}.meta.json`);
-    if (!fs.existsSync(metaPath)) return null;
-    if (!fs.lstatSync(metaPath).isFile()) throw new UploadError("资源索引不可用", 500);
+    const cached = this.uploadCache.get(id);
+    if (cached) {
+      const metaStat = lstatBigInt(metaPath);
+      if (!metaStat) { this.uploadCache.delete(id); this._revision++; return null; }
+      if (!metaStat.isFile()) { this.uploadCache.delete(id); this._revision++; throw new UploadError("资源索引不可用", 500); }
+      if (metaStat.ino === cached.metaIno && metaStat.size === cached.metaSize && metaStat.mtimeNs === cached.metaMtimeNs) {
+        const fileStat = lstatBigInt(cached.loaded.filePath);
+        if (!fileStat) { this.uploadCache.delete(id); this._revision++; return null; }
+        if (!fileStat.isFile() || fileStat.size !== BigInt(cached.loaded.record.size)) { this.uploadCache.delete(id); this._revision++; throw new UploadError("资源文件不可用", 500); }
+        if (fileStat.ino === cached.fileIno && fileStat.size === cached.fileSize && fileStat.mtimeNs === cached.fileMtimeNs) return cached.loaded;
+      }
+      this.uploadCache.delete(id);
+      this._revision++;
+    }
+    const dirStat = lstatBigInt(this.dir);
+    if (dirStat && !dirStat.isDirectory()) throw new UploadError("资源目录不可用", 500);
+    let metaStat = lstatBigInt(metaPath);
+    if (!metaStat) return null;
+    if (!metaStat.isFile()) throw new UploadError("资源索引不可用", 500);
 
     let parsed: StoredUploadRecord;
-    try {
-      parsed = JSON.parse(fs.readFileSync(metaPath, "utf8")) as StoredUploadRecord;
-    } catch {
-      throw new UploadError("资源索引损坏", 500);
-    }
+    try { parsed = JSON.parse(fs.readFileSync(metaPath, "utf8")) as StoredUploadRecord; } catch { throw new UploadError("资源索引损坏", 500); }
     if (!parsed || parsed.id !== id || typeof parsed.fileName !== "string" || path.basename(parsed.fileName) !== parsed.fileName ||
       typeof parsed.name !== "string" || sanitizeDisplayFilename(parsed.name) !== parsed.name ||
       typeof parsed.mimeType !== "string" || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(parsed.mimeType) ||
@@ -463,21 +456,23 @@ export class KuloUploadStore {
     }
 
     const resolvedFile = path.resolve(this.dir, path.basename(parsed.fileName));
-    if (path.dirname(resolvedFile) !== this.dir || !fs.existsSync(resolvedFile)) {
-      return null;
-    }
-    const stat = fs.lstatSync(resolvedFile);
-    if (!stat.isFile() || stat.size !== parsed.size) throw new UploadError("资源文件不可用", 500);
+    if (path.dirname(resolvedFile) !== this.dir) return null;
+    const stat = lstatBigInt(resolvedFile);
+    if (!stat) return null;
+    if (!stat.isFile() || stat.size !== BigInt(parsed.size)) throw new UploadError("资源文件不可用", 500);
     const migrated = parsed.version !== 2;
     if (migrated) {
+      const fileBytes = Number(stat.size);
       const handle = fs.openSync(resolvedFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      const prefix = Buffer.alloc(Math.min(PREFIX_BYTES, stat.size));
+      const prefix = Buffer.alloc(Math.min(PREFIX_BYTES, fileBytes));
       try { fs.readSync(handle, prefix, 0, prefix.length, 0); } finally { fs.closeSync(handle); }
-      parsed = { ...parsed, ...inspectMediaPrefix(prefix, parsed.mimeType, stat.size), version: 2 };
+      parsed = { ...parsed, ...inspectMediaPrefix(prefix, parsed.mimeType, fileBytes), version: 2 };
     }
     try { validateUploadPresentation(parsed, { kind: parsed.kind, name: parsed.name, mimeType: parsed.mimeType }); } catch { throw new UploadError("资源索引损坏", 500); }
-    if (migrated) this.writeRecord(parsed);
-    return { record: parsed, filePath: resolvedFile };
+    if (migrated) { this.writeRecord(parsed); metaStat = lstatBigInt(metaPath) ?? metaStat; }
+    const loaded: LoadedUpload = { record: parsed, filePath: resolvedFile };
+    this.cacheUpload(id, { loaded, metaIno: metaStat.ino, metaSize: metaStat.size, metaMtimeNs: metaStat.mtimeNs, fileIno: stat.ino, fileSize: stat.size, fileMtimeNs: stat.mtimeNs });
+    return loaded;
   }
 
   readUploadBytes(loaded: LoadedUpload): Buffer {
@@ -553,6 +548,21 @@ export class KuloUploadStore {
     }
   }
 
+  private isExpiredToolOverflow(record: StoredUploadRecord, now: number, maxAgeMs: number, expiredConvs?: ReadonlySet<number>): boolean {
+    if (!record.internalOnly || record.internalKind !== "tool-overflow") return false;
+    if (record.createdAt < now - maxAgeMs) return true;
+    if (!expiredConvs || expiredConvs.size === 0) return false;
+    const convScopes = (record.referenceScopes ?? [])
+      .map((scope) => /^conversation:(\d+)$/.exec(scope)?.[1])
+      .filter((raw): raw is string => raw !== undefined)
+      .map(Number);
+    return convScopes.length > 0 && convScopes.every((convId) => expiredConvs.has(convId));
+  }
+
+  private incompleteUploadId(name: string): string | undefined {
+    return /^\.(att_[a-z0-9_]{6,48})\.partial$/.exec(name)?.[1] ?? /^(att_[a-z0-9_]{6,48})\.meta\.json\.[a-f0-9]{12}\.tmp$/.exec(name)?.[1];
+  }
+
   cleanupDrafts(before = Date.now() - 7 * 24 * 60 * 60 * 1000): number {
     if (!fs.existsSync(this.dir)) return 0;
     let removed = 0;
@@ -563,8 +573,10 @@ export class KuloUploadStore {
       if (!loaded || loaded.record.ownerId === undefined || loaded.record.referenceScopes?.length || loaded.record.createdAt >= before) continue;
       fs.rmSync(loaded.filePath);
       fs.rmSync(path.join(this.dir, name));
+      this.uploadCache.delete(id);
       removed++;
     }
+    if (removed > 0) this._revision++;
     return removed;
   }
 
@@ -577,41 +589,29 @@ export class KuloUploadStore {
     if (!fs.existsSync(this.dir)) return 0;
     const now = options.now ?? Date.now();
     const maxAgeMs = options.maxAgeMs ?? 14 * 24 * 60 * 60 * 1000;
-    const expiredConvs = options.expiredConversationIds;
     let removed = 0;
     for (const name of fs.readdirSync(this.dir)) {
       if (!name.endsWith(".meta.json")) continue;
       const id = name.slice(0, -".meta.json".length);
       let loaded: LoadedUpload | null = null;
       try { loaded = this.readStoredUpload(id); } catch { continue; }
-      if (!loaded || !loaded.record.internalOnly || loaded.record.internalKind !== "tool-overflow") continue;
-      const agedOut = loaded.record.createdAt < now - maxAgeMs;
-      let ownerExpired = false;
-      if (!agedOut && expiredConvs && expiredConvs.size > 0) {
-        const convScopes = (loaded.record.referenceScopes ?? [])
-          .map((scope) => (/^conversation:(\d+)$/.exec(scope)?.[1]))
-          .filter((raw): raw is string => raw !== undefined)
-          .map((raw) => Number(raw));
-        if (convScopes.length > 0 && convScopes.every((convId) => expiredConvs.has(convId))) {
-          ownerExpired = true;
-        }
-      }
-      if (!agedOut && !ownerExpired) continue;
+      if (!loaded || !this.isExpiredToolOverflow(loaded.record, now, maxAgeMs, options.expiredConversationIds)) continue;
       fs.rmSync(loaded.filePath, { force: true });
       fs.rmSync(path.join(this.dir, name), { force: true });
+      this.uploadCache.delete(id);
       removed++;
     }
+    if (removed > 0) this._revision++;
     return removed;
   }
 
   cleanupIncompleteUploads(before = Date.now() - 24 * 60 * 60 * 1000): number {
-    if (!fs.existsSync(this.dir)) return 0;
-    if (!fs.lstatSync(this.dir).isDirectory()) throw new UploadError("资源目录不可用", 500);
+    const dirStat = lstatBigInt(this.dir);
+    if (!dirStat) return 0;
+    if (!dirStat.isDirectory()) throw new UploadError("资源目录不可用", 500);
     let removed = 0;
     for (const name of fs.readdirSync(this.dir)) {
-      const partial = /^\.(att_[a-z0-9_]{6,48})\.partial$/.exec(name);
-      const metadata = /^(att_[a-z0-9_]{6,48})\.meta\.json\.[a-f0-9]{12}\.tmp$/.exec(name);
-      const id = partial?.[1] ?? metadata?.[1];
+      const id = this.incompleteUploadId(name);
       if (!id || this.activeUploads.has(id)) continue;
       const filePath = path.join(this.dir, name);
       const stat = fs.lstatSync(filePath);
@@ -619,6 +619,83 @@ export class KuloUploadStore {
       fs.rmSync(filePath);
       removed++;
     }
+    if (removed > 0) this._revision++;
+    return removed;
+  }
+
+  private shouldCleanMeta(id: string, draftsBefore: number, now: number, overflowMaxAgeMs: number, expiredConvs?: ReadonlySet<number>): LoadedUpload | null {
+    let loaded: LoadedUpload | null = null;
+    try { loaded = this.readStoredUpload(id); } catch { return null; }
+    if (!loaded) return null;
+    const isExpiredDraft = loaded.record.ownerId !== undefined && !loaded.record.referenceScopes?.length &&
+      !this.chatScopes[id]?.length && loaded.record.createdAt < draftsBefore;
+    return isExpiredDraft || this.isExpiredToolOverflow(loaded.record, now, overflowMaxAgeMs, expiredConvs) ? loaded : null;
+  }
+
+  private resolveCleanupThresholds(options: { now?: number; incompleteBefore?: number; draftsBefore?: number; overflowMaxAgeMs?: number }) {
+    const now = options.now ?? Date.now();
+    return { now, incompleteBefore: options.incompleteBefore ?? now - 24 * 60 * 60 * 1000, draftsBefore: options.draftsBefore ?? now - 7 * 24 * 60 * 60 * 1000, overflowMaxAgeMs: options.overflowMaxAgeMs ?? 14 * 24 * 60 * 60 * 1000 };
+  }
+
+  /** Single-pass synchronous cleanup of incomplete uploads, abandoned drafts, and expired tool overflows. */
+  cleanupAll(options: { now?: number; incompleteBefore?: number; draftsBefore?: number; overflowMaxAgeMs?: number; expiredConversationIds?: ReadonlySet<number> } = {}): number {
+    const dirStat = lstatBigInt(this.dir);
+    if (!dirStat) return 0;
+    if (!dirStat.isDirectory()) throw new UploadError("资源目录不可用", 500);
+    const { now, incompleteBefore, draftsBefore, overflowMaxAgeMs } = this.resolveCleanupThresholds(options);
+    let removed = 0;
+    for (const name of fs.readdirSync(this.dir)) {
+      if (name.endsWith(".meta.json")) {
+        const id = name.slice(0, -".meta.json".length);
+        const loaded = this.shouldCleanMeta(id, draftsBefore, now, overflowMaxAgeMs, options.expiredConversationIds);
+        if (!loaded) continue;
+        fs.rmSync(loaded.filePath, { force: true });
+        fs.rmSync(path.join(this.dir, name), { force: true });
+        this.uploadCache.delete(id);
+        removed++;
+      } else {
+        const id = this.incompleteUploadId(name);
+        if (!id || this.activeUploads.has(id)) continue;
+        const filePath = path.join(this.dir, name);
+        const stat = fs.lstatSync(filePath);
+        if (stat.isFile() && stat.mtimeMs < incompleteBefore) { fs.rmSync(filePath, { force: true }); removed++; }
+      }
+    }
+    if (removed > 0) this._revision++;
+    return removed;
+  }
+
+  /** Single-pass async cleanup for periodic Hub maintenance without blocking the event loop. */
+  async cleanupAllAsync(options: { now?: number; incompleteBefore?: number; draftsBefore?: number; overflowMaxAgeMs?: number; expiredConversationIds?: ReadonlySet<number> } = {}): Promise<number> {
+    let dirStat: fs.Stats;
+    try { dirStat = await fs.promises.lstat(this.dir); } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return 0;
+      throw err;
+    }
+    if (!dirStat.isDirectory()) throw new UploadError("资源目录不可用", 500);
+    const { now, incompleteBefore, draftsBefore, overflowMaxAgeMs } = this.resolveCleanupThresholds(options);
+    const entries = await fs.promises.readdir(this.dir);
+    let removed = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (i > 0 && (i & 63) === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      const name = entries[i]!;
+      if (name.endsWith(".meta.json")) {
+        const id = name.slice(0, -".meta.json".length);
+        const loaded = this.shouldCleanMeta(id, draftsBefore, now, overflowMaxAgeMs, options.expiredConversationIds);
+        if (!loaded) continue;
+        await fs.promises.rm(loaded.filePath, { force: true });
+        await fs.promises.rm(path.join(this.dir, name), { force: true });
+        this.uploadCache.delete(id);
+        removed++;
+      } else {
+        const id = this.incompleteUploadId(name);
+        if (!id || this.activeUploads.has(id)) continue;
+        const filePath = path.join(this.dir, name);
+        const stat = await fs.promises.lstat(filePath).catch(() => undefined);
+        if (stat?.isFile() && stat.mtimeMs < incompleteBefore) { await fs.promises.rm(filePath, { force: true }); removed++; }
+      }
+    }
+    if (removed > 0) this._revision++;
     return removed;
   }
 

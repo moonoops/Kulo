@@ -72,7 +72,8 @@ export function startsTranscriptTurn(entry: EntryRecord): boolean {
 }
 
 export function marksPrivateHealthTurn(entry: EntryRecord, privateTools: ReadonlySet<string> = HEALTH_PRIVATE_TOOL_NAMES): boolean {
-  return entryUsesHealthTool(entry, privateTools) || (CoordinatorEventEntry.is(entry) &&
+  const data = entry.data && typeof entry.data === "object" && !Array.isArray(entry.data) ? entry.data : undefined;
+  return data?.privateHealth === true || entryUsesHealthTool(entry, privateTools) || (CoordinatorEventEntry.is(entry) &&
     (entry.data.privateContext === true || isHealthAutonomousWake(entry.data)));
 }
 

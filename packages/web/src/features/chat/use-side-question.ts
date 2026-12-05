@@ -5,8 +5,9 @@ import { translate as t } from "../../kulo-i18n";
 import type { TopicDraftStore } from "../topics/topic-drafts";
 import { newDeliveryId } from "./reliable-intents";
 
-const POLL_INTERVAL_MS = 320;
-const MAX_IDLE_WAIT_POLLS = 90;
+const ACTIVE_POLL_INTERVAL_MS = 650;
+const IDLE_POLL_INTERVAL_MS = 1000;
+const MAX_IDLE_WAIT_POLLS = 35;
 
 export interface SideQuestionSelectionInput {
   quoteSnippet: string;
@@ -40,17 +41,25 @@ export function useSideQuestion(params: UseSideQuestionParams) {
   const generationRef = useRef(0);
   const idleWaitPollsRef = useRef(0);
   const sideQuestionRef = useRef<SideQuestionView | null>(null);
+  const sideQuestionJsonRef = useRef<string | null>(null);
   sideQuestionRef.current = sideQuestion;
+
+  const applySideQuestion = useCallback((next: SideQuestionView | null) => {
+    const serialized = next ? JSON.stringify(next) : null;
+    if (serialized === sideQuestionJsonRef.current) return;
+    sideQuestionJsonRef.current = serialized;
+    setSideQuestion(next);
+  }, []);
 
   useEffect(() => {
     generationRef.current += 1;
     idleWaitPollsRef.current = 0;
     setOpen(false);
-    setSideQuestion(null);
+    applySideQuestion(null);
     setLoading(false);
     setSubmitting(false);
     setError(null);
-  }, [scopeKey]);
+  }, [scopeKey, applySideQuestion]);
 
   const resolveTopicId = useCallback(async () => {
     if (params.topicDrafts.isLocal(params.activeTopicId)) {
@@ -66,7 +75,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
     setOpen(true);
     setError(null);
     setLoading(true);
-    setSideQuestion(null);
+    applySideQuestion(null);
     try {
       const topicId = await resolveTopicId();
       if (generationRef.current !== gen) return true;
@@ -76,7 +85,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
         requestId: newDeliveryId("sideq"),
       });
       if (generationRef.current !== gen) return true;
-      setSideQuestion(view);
+      applySideQuestion(view);
       return true;
     } catch (err) {
       if (generationRef.current === gen) {
@@ -88,7 +97,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
         setLoading(false);
       }
     }
-  }, [params.activeTopicConvId, resolveTopicId]);
+  }, [params.activeTopicConvId, resolveTopicId, applySideQuestion]);
 
   const openFromSelection = useCallback((input: SideQuestionSelectionInput) => {
     const snippet = input.quoteSnippet.trim();
@@ -98,7 +107,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
     setOpen(true);
     setError(null);
     setLoading(true);
-    setSideQuestion(null);
+    applySideQuestion(null);
     void (async () => {
       try {
         const topicId = await resolveTopicId();
@@ -111,7 +120,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
           ...(params.activeTopicConvId !== undefined ? { expectedParentConversationId: params.activeTopicConvId } : {}),
         });
         if (generationRef.current !== gen) return;
-        setSideQuestion(view);
+        applySideQuestion(view);
       } catch (err) {
         if (generationRef.current === gen) {
           setError(err instanceof Error ? err.message : t("开启支线提问失败", "Could not start the side question"));
@@ -122,7 +131,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
         }
       }
     })();
-  }, [params.activeTopicConvId, resolveTopicId]);
+  }, [params.activeTopicConvId, resolveTopicId, applySideQuestion]);
 
   const sendMessage = useCallback(async (questionRaw: string): Promise<boolean> => {
     const question = questionRaw.trim();
@@ -138,7 +147,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
         requestId: newDeliveryId("sideq"),
       });
       if (generationRef.current !== gen) return false;
-      setSideQuestion(next);
+      applySideQuestion(next);
       return true;
     } catch (err) {
       if (generationRef.current === gen) {
@@ -150,7 +159,7 @@ export function useSideQuestion(params: UseSideQuestionParams) {
         setSubmitting(false);
       }
     }
-  }, []);
+  }, [applySideQuestion]);
 
   const hideDrawer = useCallback(() => {
     setOpen(false);
@@ -161,14 +170,14 @@ export function useSideQuestion(params: UseSideQuestionParams) {
     generationRef.current += 1;
     idleWaitPollsRef.current = 0;
     setOpen(false);
-    setSideQuestion(null);
+    applySideQuestion(null);
     setLoading(false);
     setSubmitting(false);
     setError(null);
     if (current) {
       await kuloRest.closeSideQuestion(current.record.id).catch(() => {});
     }
-  }, []);
+  }, [applySideQuestion]);
 
   const awaitingReply = isSideQuestionAwaitingReply(sideQuestion);
   const pollTopicId = sideQuestion?.record.parentTopicId;
@@ -177,14 +186,26 @@ export function useSideQuestion(params: UseSideQuestionParams) {
   useEffect(() => {
     if (!open || !params.connected || !awaitingReply || !pollTopicId || !pollSideId) return;
     let alive = true;
+    let timer: number | undefined;
     let controller: AbortController | null = null;
     const gen = generationRef.current;
 
-    const timer = window.setInterval(() => {
+    const scheduleNext = (delayMs: number) => {
       if (!alive || generationRef.current !== gen) return;
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void pollOnce();
+      }, delayMs);
+    };
+
+    const pollOnce = async () => {
+      if (!alive || generationRef.current !== gen) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       const latest = sideQuestionRef.current;
       if (!latest || latest.record.id !== pollSideId) return;
-      if (!latest.live.busy && latest.live.queuedCount === 0) {
+      const activelyRunning = latest.live.busy || latest.live.queuedCount > 0;
+      if (!activelyRunning) {
         idleWaitPollsRef.current += 1;
         if (idleWaitPollsRef.current > MAX_IDLE_WAIT_POLLS) return;
       } else {
@@ -192,28 +213,38 @@ export function useSideQuestion(params: UseSideQuestionParams) {
       }
       controller?.abort();
       controller = new AbortController();
-      void kuloRest
-        .getActiveSideQuestion(pollTopicId, controller.signal)
-        .then((next) => {
-          if (!alive || generationRef.current !== gen) return;
-          if (!next || next.record.id !== pollSideId) {
-            setSideQuestion(null);
-            setOpen(false);
-            return;
-          }
-          setSideQuestion(next);
-        })
-        .catch(() => {
-          // Ignore transient poll cancellations or disconnects.
-        });
-    }, POLL_INTERVAL_MS);
+      try {
+        const next = await kuloRest.getActiveSideQuestion(pollTopicId, controller.signal);
+        if (!alive || generationRef.current !== gen) return;
+        if (!next || next.record.id !== pollSideId) {
+          applySideQuestion(null);
+          setOpen(false);
+          return;
+        }
+        applySideQuestion(next);
+        if (isSideQuestionAwaitingReply(next)) {
+          scheduleNext(next.live.busy || next.live.queuedCount > 0 ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS);
+        }
+      } catch {
+        // Ignore transient poll cancellations or disconnects; retry on next tick if still alive.
+        if (alive && generationRef.current === gen) scheduleNext(IDLE_POLL_INTERVAL_MS);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") scheduleNext(0);
+      else if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    scheduleNext(ACTIVE_POLL_INTERVAL_MS);
 
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       controller?.abort();
     };
-  }, [open, params.connected, awaitingReply, pollTopicId, pollSideId]);
+  }, [open, params.connected, awaitingReply, pollTopicId, pollSideId, applySideQuestion]);
 
   return {
     open,

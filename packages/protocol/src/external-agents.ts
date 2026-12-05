@@ -144,6 +144,30 @@ export const EXTERNAL_AGENT_MCP_TOOL_NAMES = [
 ] as const;
 export type ExternalAgentMcpToolName = typeof EXTERNAL_AGENT_MCP_TOOL_NAMES[number];
 
+export const MAIN_BRAIN_MCP_TOOL_NAMES = [
+  "kulo_memory",
+  "kulo_dispatch",
+  "kulo_tasks",
+] as const;
+export type MainBrainMcpToolName = typeof MAIN_BRAIN_MCP_TOOL_NAMES[number];
+
+export type ExternalAgentToolScopeKind = "ticket" | "main";
+
+export interface MainBrainSessionBinding {
+  clientId: string;
+  envId: string;
+  sessionId: string;
+  syncedThroughEntryId?: number;
+}
+
+export interface MainBrainRunOptions {
+  mode: "main_brain";
+  conversationId: number;
+  turnToken: string;
+  systemPromptAppend?: string;
+  agentName: string;
+}
+
 export type WorkerExecutionPhase =
   | "starting"
   | "investigating"
@@ -522,7 +546,7 @@ export interface ExternalAgentDetection {
 export interface ExternalAgentRuntimeEvent {
   sequence: number;
   at: number;
-  type: "message" | "tool" | "permission" | "state" | "error";
+  type: "message" | "thought" | "tool" | "permission" | "state" | "error";
   text: string;
 }
 
@@ -592,6 +616,7 @@ export interface ExternalAgentRun {
   phase?: WorkerExecutionPhase;
   touchedFiles?: string[];
   text: string;
+  streamingThinking?: string;
   events: ExternalAgentRuntimeEvent[];
   permissions: ExternalAgentPermission[];
   nextSequence: number;
@@ -616,11 +641,12 @@ export type ExternalAgentRequest =
   | { operation: "detect"; kind: ExternalAgentKind; executable?: string }
   | { operation: "probe"; binding: ExternalAgentBinding; modelId?: string }
   | { operation: "quota"; binding: ExternalAgentBinding }
-  | { operation: "run"; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }> }
+  | { operation: "run"; binding: ExternalAgentBinding; taskId: string; runEpoch: number; requestId: string; prompt: string; developerInstructions?: string; attachments?: ExternalAgentInputAttachment[]; cwd: string; workspaceMode?: ExternalWorkspaceMode; modelId?: string; thinkingLevel?: string; serviceTier?: string; sessionId?: string; readOnly: boolean; allowSubagents: boolean; taskTools?: boolean; hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin"; projectId?: string; directoryId?: string; grantRevision?: number; timeoutMs: number; mcpServers?: Array<{ name: string; url: string; headers?: Array<{ name: string; value: string }> }>; mainBrain?: MainBrainRunOptions }
   | { operation: "inspect"; runId: string; afterSequence?: number; compact?: boolean; ackReportIds?: string[] }
   | { operation: "diff"; taskId: string; filePath?: string }
   | { operation: "apply"; taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }
   | { operation: "cancel"; runId: string }
+  | { operation: "steer"; runId: string; prompt: string; attachments?: ExternalAgentInputAttachment[] }
   | { operation: "respond"; runId: string; permissionId: string; choiceId: string }
   | { operation: "close"; runId: string; discardStaged?: boolean };
 

@@ -235,7 +235,7 @@ describe("desktop tray lifecycle, template icon and red-dot badge", () => {
       onQuit,
     });
     expect(template.map((item) => item.label ?? item.type)).toEqual([
-      "显示 Kulo",
+      "显示 Kulo Dev",
       "新建话题",
       "设置…",
       "separator",
@@ -248,6 +248,21 @@ describe("desktop tray lifecycle, template icon and red-dot badge", () => {
     expect(onNewTopic).toHaveBeenCalledOnce();
     expect(onOpenSettings).toHaveBeenCalledOnce();
     expect(onQuit).toHaveBeenCalledOnce();
+
+    const releaseTemplate = createDesktopTrayMenuTemplate({
+      appName: "Kulo",
+      onFocusWindow,
+      onNewTopic,
+      onOpenSettings,
+      onQuit,
+    });
+    expect(releaseTemplate.map((item) => item.label ?? item.type)).toEqual([
+      "显示 Kulo",
+      "新建话题",
+      "设置…",
+      "separator",
+      "退出 Kulo",
+    ]);
   });
 
   it("creates, updates, toggles badge/theme, and disposes the tray cleanly across platforms", () => {

@@ -11,13 +11,46 @@ export interface SeenTopicActivity {
 }
 export type SeenTopicActivities = Record<string, SeenTopicActivity>;
 
-export function topicNotifications(tickets: readonly TicketCardView[], topicId: string): { failureCount: number; attentionCount: number } {
+export interface TopicNotificationCounts { failureCount: number; attentionCount: number }
+export const EMPTY_TOPIC_NOTIFICATIONS: TopicNotificationCounts = { failureCount: 0, attentionCount: 0 };
+
+function isTicketFailure(ticket: TicketCardView): boolean {
+  return ticket.status === "failed" && !taskIsRecovering(ticket);
+}
+
+function isTicketAttention(ticket: TicketCardView): boolean {
+  return Boolean(
+    ticket.cleanupPending
+    || ticket.status === "blocked"
+    || (ticket.status === "waiting" && (ticket.waiting?.reason === "user" || ticket.waiting?.reason === "quota")),
+  );
+}
+
+export function indexTopicNotifications(tickets: readonly TicketCardView[]): Map<string, TopicNotificationCounts> {
+  const counts = new Map<string, TopicNotificationCounts>();
+  for (const ticket of tickets) {
+    const failure = isTicketFailure(ticket);
+    const attention = isTicketAttention(ticket);
+    if (!failure && !attention) continue;
+    const topicId = ticket.originTopicId ?? "root";
+    let entry = counts.get(topicId);
+    if (!entry) {
+      entry = { failureCount: 0, attentionCount: 0 };
+      counts.set(topicId, entry);
+    }
+    if (failure) entry.failureCount++;
+    if (attention) entry.attentionCount++;
+  }
+  return counts;
+}
+
+export function topicNotifications(tickets: readonly TicketCardView[], topicId: string): TopicNotificationCounts {
   let failureCount = 0;
   let attentionCount = 0;
   for (const ticket of tickets) {
     if ((ticket.originTopicId ?? "root") !== topicId) continue;
-    if (ticket.status === "failed" && !taskIsRecovering(ticket)) failureCount++;
-    if (ticket.cleanupPending || ticket.status === "blocked" || (ticket.status === "waiting" && (ticket.waiting?.reason === "user" || ticket.waiting?.reason === "quota"))) attentionCount++;
+    if (isTicketFailure(ticket)) failureCount++;
+    if (isTicketAttention(ticket)) attentionCount++;
   }
   return { failureCount, attentionCount };
 }
@@ -43,6 +76,8 @@ function taskToken(ticket: TicketCardView): string {
   return JSON.stringify([ticket.status, ticket.latestReport?.at ?? null, ticket.waiting?.reason ?? null, Boolean(ticket.cleanupPending)]);
 }
 
+const EMPTY_TICKETS: readonly TicketCardView[] = [];
+
 export function reconcileTopicActivity({ topics, tickets, topicActivities, seen, readableTopicId }: {
   topics: readonly TopicSummary[];
   tickets: readonly TicketCardView[];
@@ -51,12 +86,19 @@ export function reconcileTopicActivity({ topics, tickets, topicActivities, seen,
   readableTopicId?: string;
 }): { seen: SeenTopicActivities; states: Record<string, TopicActivityState> } {
   if (!topics.length) return { seen, states: {} };
+  const ticketsByTopic = new Map<string, TicketCardView[]>();
+  for (const ticket of tickets) {
+    const key = ticket.originTopicId ?? "root";
+    const list = ticketsByTopic.get(key);
+    if (list) list.push(ticket);
+    else ticketsByTopic.set(key, [ticket]);
+  }
   const nextSeen: SeenTopicActivities = {};
   const states: Record<string, TopicActivityState> = {};
   for (const topic of topics) {
     if (topic.deletedAt) continue;
     const activity = topicActivities[topic.id];
-    const associated = tickets.filter((ticket) => (ticket.originTopicId ?? "root") === topic.id);
+    const associated = ticketsByTopic.get(topic.id) ?? EMPTY_TICKETS;
     const tasks = Object.fromEntries(associated.map((ticket) => [ticket.id, taskToken(ticket)]));
     const previous = seen[topic.id];
     const assistant = activity ? activity.lastAssistantMessageId ?? 0 : previous?.assistant ?? null;

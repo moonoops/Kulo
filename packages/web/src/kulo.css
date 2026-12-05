@@ -884,6 +884,7 @@
 .kulo-composer {
   position: relative;
   display: flex;
+  width: 100%;
   flex-direction: column;
   gap: 8px;
   padding: 8px 12px;
@@ -891,6 +892,7 @@
   border-radius: 28px;
   background: var(--surface-secondary);
   box-shadow: 0 4px 18px color-mix(in oklab, var(--foreground) 4%, transparent);
+  container: kulo-composer / inline-size;
   transition: background-color 180ms, box-shadow 180ms;
 }
 
@@ -1036,7 +1038,7 @@
 
 .kulo-settings-table-content--wide,
 .kulo-skills-table-content {
-  min-width: 760px;
+  min-width: 640px;
 }
 
 .kulo-settings-table-column {
@@ -1077,23 +1079,43 @@
   min-width: 164px;
 }
 
+.kulo-settings-table-content--wide .kulo-settings-table-primary,
+.kulo-skills-table-content .kulo-settings-table-primary {
+  min-width: 156px;
+}
+
+.kulo-settings-table-content--wide .kulo-settings-table-primary > .kulo-settings-table-stack,
+.kulo-skills-table-content .kulo-settings-table-primary > .kulo-settings-table-stack {
+  min-width: 124px;
+}
+
 .kulo-settings-table-detail {
   width: 144px;
   min-width: 144px;
 }
 
+.kulo-settings-table-content--wide .kulo-settings-table-detail {
+  width: 120px;
+  min-width: 112px;
+}
+
 .kulo-settings-table-capabilities {
-  min-width: 212px;
+  min-width: 148px;
 }
 
 .kulo-settings-table-capabilities > .kulo-settings-table-stack {
-  min-width: 180px;
+  min-width: 116px;
 }
 
 .kulo-settings-table-status {
   width: 96px;
   min-width: 88px;
   white-space: nowrap;
+}
+
+.kulo-settings-table-content--wide .kulo-settings-table-status {
+  width: 88px;
+  min-width: 84px;
 }
 
 .kulo-settings-table-status-note {
@@ -1130,6 +1152,12 @@
   width: 128px;
   min-width: 112px;
   white-space: nowrap;
+}
+
+.kulo-settings-table-content--wide .kulo-settings-table-meta,
+.kulo-skills-table-content .kulo-settings-table-meta {
+  width: 112px;
+  min-width: 100px;
 }
 
 .kulo-settings-empty {

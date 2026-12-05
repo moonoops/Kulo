@@ -26,6 +26,7 @@ export type TopicTitleJob = {
   fallbackTitle: string;
   userText: string;
   attachmentNames: string[];
+  localOnly?: true;
   assistantText?: string;
   conversationId?: number;
   retryCount?: number;
@@ -515,32 +516,71 @@ export function isTicketHoldingWriteLock(ticket: Readonly<TicketRecord>): boolea
   );
 }
 
+const slotWaiters = new Set<() => void>();
+let slotWakePending = false;
+
+export function notifySlotWaiters(): void {
+  if (slotWaiters.size === 0 || slotWakePending) return;
+  slotWakePending = true;
+  const timer = setTimeout(() => {
+    slotWakePending = false;
+    for (const wake of [...slotWaiters]) wake();
+  }, 0);
+  timer.unref?.();
+}
+
+export function waitForSlotWake(
+  setTimer: (callback: () => void, delayMs: number) => () => void,
+  signal: AbortSignal | undefined,
+  fallbackMs = 2_000,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    const finish = (aborted: boolean) => {
+      if (done) return;
+      done = true;
+      slotWaiters.delete(onWake);
+      disarm();
+      signal?.removeEventListener("abort", onAbort);
+      resolve(aborted);
+    };
+    const onWake = () => finish(false);
+    const onAbort = () => finish(true);
+    slotWaiters.add(onWake);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const disarm = setTimer(() => finish(false), fallbackMs);
+  });
+}
+
 function ensureWriteHolders(state: KuloDurableState): string[] {
   const holders = ensureHolders(state);
-  state.slots.writeHolders ??= [];
+  const set = new Set((state.slots.writeHolders ?? []).filter((id) => Boolean(state.tickets[id])));
   for (const id of holders) {
-    if (state.tickets[id] && !isTicketWriteExempt(state.tickets[id]!) && !state.slots.writeHolders.includes(id)) {
-      state.slots.writeHolders.push(id);
-    }
+    const ticket = state.tickets[id];
+    if (ticket && !isTicketWriteExempt(ticket)) set.add(id);
   }
   for (const ticket of Object.values(state.tickets)) {
     if (
       (ticket.cleanupPending ||
         hasPendingWorkspaceApply(ticket) ||
         (ticket.status === "waiting" && ticket.waiting?.reason === "quota")) &&
-      !isTicketWriteExempt(ticket) &&
-      !state.slots.writeHolders.includes(ticket.id)
+      !isTicketWriteExempt(ticket)
     ) {
-      state.slots.writeHolders.push(ticket.id);
+      set.add(ticket.id);
     }
   }
-  state.slots.writeHolders = state.slots.writeHolders.filter((id) => Boolean(state.tickets[id]));
+  state.slots.writeHolders = [...set];
   return state.slots.writeHolders;
 }
 
-function canClaimWrite(state: KuloDurableState, ticket: Readonly<TicketRecord>): boolean {
+function canClaimWrite(
+  state: KuloDurableState,
+  ticket: Readonly<TicketRecord>,
+  writeHolders: readonly string[],
+): boolean {
   if (isTicketWriteExempt(ticket)) return true;
-  return !ensureWriteHolders(state).some((id) =>
+  return !writeHolders.some((id) =>
     id !== ticket.id && ticketsShareWriteScope(ticket, state.tickets[id]!),
   );
 }
@@ -562,8 +602,9 @@ export function tryClaimSlot(
   options: { isRunnable?: (ticket: Readonly<TicketRecord>) => boolean } = {},
 ): boolean {
   const holders = ensureHolders(state);
-  ensureWriteHolders(state);
-  if (holders.includes(ticketId)) {
+  const writeHolders = ensureWriteHolders(state);
+  const holderSet = new Set(holders);
+  if (holderSet.has(ticketId)) {
     return true;
   }
   if (holders.length >= maxConcurrentWorkers) {
@@ -572,7 +613,7 @@ export function tryClaimSlot(
 
   const self = state.tickets[ticketId];
   if (self) {
-    if (!isQueueCandidate(self) || options.isRunnable?.(self) === false || !canClaimWrite(state, self)) {
+    if (!isQueueCandidate(self) || options.isRunnable?.(self) === false || !canClaimWrite(state, self, writeHolders)) {
       return false;
     }
     let olderQueued = 0;
@@ -580,10 +621,10 @@ export function tryClaimSlot(
       if (
         t.id !== ticketId &&
         isQueueCandidate(t) &&
-        !holders.includes(t.id) &&
+        !holderSet.has(t.id) &&
         compareQueueOrder(t, self) < 0 &&
         options.isRunnable?.(t) !== false &&
-        canClaimWrite(state, t)
+        canClaimWrite(state, t, writeHolders)
       ) {
         if (!isTicketWriteExempt(t) && !isTicketWriteExempt(self) && ticketsShareWriteScope(t, self)) return false;
         olderQueued++;
@@ -595,9 +636,8 @@ export function tryClaimSlot(
   }
 
   holders.push(ticketId);
-  if (self && !isTicketWriteExempt(self)) {
-    const writeHolders = ensureWriteHolders(state);
-    if (!writeHolders.includes(ticketId)) writeHolders.push(ticketId);
+  if (self && !isTicketWriteExempt(self) && !writeHolders.includes(ticketId)) {
+    writeHolders.push(ticketId);
   }
   return true;
 }
@@ -610,7 +650,9 @@ export function releaseProjectWrite(
   const ticket = state.tickets[ticketId];
   if (!options.force && (ticket?.cleanupPending || (ticket && hasPendingWorkspaceApply(ticket)))) return false;
   const holders = ensureWriteHolders(state);
-  state.slots.writeHolders = holders.filter((id) => id !== ticketId);
+  const next = holders.filter((id) => id !== ticketId);
+  if (next.length !== holders.length) notifySlotWaiters();
+  state.slots.writeHolders = next;
   return true;
 }
 
@@ -622,7 +664,9 @@ export function releaseSlot(
   if (!options.force && hasActiveSubagents(state, ticketId)) return false;
   ensureWriteHolders(state);
   const holders = ensureHolders(state);
-  state.slots.holders = holders.filter((id) => id !== ticketId);
+  const next = holders.filter((id) => id !== ticketId);
+  if (next.length !== holders.length) notifySlotWaiters();
+  state.slots.holders = next;
   if (options.releaseWrite !== false) releaseProjectWrite(state, ticketId);
   return true;
 }

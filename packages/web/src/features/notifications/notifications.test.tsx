@@ -11,7 +11,12 @@ import {
   readBrowserNotificationPreferences,
   saveBrowserNotificationPreferences,
 } from "./notification-preferences";
-import { formatMainSessionNotification } from "./session-notification-format";
+import {
+  formatMainSessionNotification,
+  NEUTRAL_HEALTH_SUMMARY_EN,
+  NEUTRAL_HEALTH_SUMMARY_ZH,
+} from "./session-notification-format";
+import { AssistantRailSection } from "../tasks/assistant-rail-section";
 
 afterEach(() => {
   setLanguage("zh-CN");
@@ -184,6 +189,55 @@ describe("main-session notification formatting", () => {
       dedupeKey: "situation:sit_boss",
       soundOverride: true,
     });
+
+    // Private-health neutral summary localizes in EN even when carried via summary/assistant item without privateContext flag
+    setLanguage("en");
+    expect(formatMainSessionNotification({
+      id: "e7",
+      kind: "reply_completed",
+      topicId: "topic_1",
+      summary: NEUTRAL_HEALTH_SUMMARY_ZH,
+      createdAt: 7,
+    }, { topics, agentName: "Kulo" }).body).toBe(NEUTRAL_HEALTH_SUMMARY_EN);
+
+    const railHtml = renderToStaticMarkup(
+      <AssistantRailSection
+        state={{
+          visibleItems: [
+            {
+              id: "health-1",
+              revision: 1,
+              situationId: "sit-health-1",
+              kind: "alert",
+              sourceApp: "apple-health",
+              sourceLabel: "Apple Health",
+              title: "Health update",
+              summary: NEUTRAL_HEALTH_SUMMARY_ZH,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          busyIds: new Set(),
+          setBusyIds: vi.fn(),
+          hoveredId: undefined,
+          setHoveredId: vi.fn(),
+          focusedId: undefined,
+          setFocusedId: vi.fn(),
+          openMenuId: undefined,
+          setOpenMenuId: vi.fn(),
+          optimisticDismissed: new Map(),
+          setOptimisticDismissed: vi.fn(),
+        }}
+        now={10_000}
+        connected={true}
+        hasTasks={false}
+        scrollRef={{ current: null }}
+        listRef={{ current: null }}
+        onActionError={vi.fn()}
+      />,
+    );
+    expect(railHtml).toContain(NEUTRAL_HEALTH_SUMMARY_EN.replaceAll("&", "&amp;"));
+    expect(railHtml).not.toContain(NEUTRAL_HEALTH_SUMMARY_ZH);
   });
 });
 

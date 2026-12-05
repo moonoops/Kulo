@@ -1,4 +1,4 @@
-import { discoverKuloRuntime, readExistingHostRuntimeToken } from "@kulo/env";
+import fs from "node:fs";
 import { resolveDesktopRuntimePaths } from "./runtime-config.js";
 
 export interface AttachedHostRuntime {
@@ -9,6 +9,25 @@ export interface AttachedHostRuntime {
 export interface AttachExternalHostDeps {
   readToken?: (tokenPath: string) => string | undefined;
   discover?: (stateDir: string, token: string) => Promise<{ url: URL } | undefined>;
+}
+
+function readExistingToken(tokenPath: string): string | undefined {
+  let descriptor: number;
+  try {
+    descriptor = fs.openSync(tokenPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(descriptor);
+    const ownerMismatch = process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid();
+    if (!stat.isFile() || stat.size !== 64 || ownerMismatch) return undefined;
+    const token = fs.readFileSync(descriptor, "utf8");
+    return /^[a-f0-9]{64}$/.test(token) ? token : undefined;
+  } finally {
+    fs.closeSync(descriptor);
+  }
 }
 
 /**
@@ -23,8 +42,7 @@ export async function tryAttachExternalHostRuntime(
   deps: AttachExternalHostDeps = {},
 ): Promise<AttachedHostRuntime | undefined> {
   const paths = resolveDesktopRuntimePaths(dataDir);
-  const readToken = deps.readToken ?? readExistingHostRuntimeToken;
-  const discover = deps.discover ?? discoverKuloRuntime;
+  const readToken = deps.readToken ?? readExistingToken;
   let token: string | undefined;
   try {
     token = readToken(paths.tokenPath);
@@ -33,6 +51,7 @@ export async function tryAttachExternalHostRuntime(
   }
   if (!token) return undefined;
   try {
+    const discover = deps.discover ?? (await import("@kulo/env/local-instance")).discoverKuloRuntime;
     const running = await discover(paths.stateDir, token);
     if (!running) return undefined;
     return { url: running.url.origin, token };

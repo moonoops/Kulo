@@ -1,16 +1,18 @@
 /** Kulo SuperAgent shell with a single-column conversation (HeroUI v3). */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Alert, Button, Disclosure, Spinner, toast } from "@heroui/react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
+import { Alert, Button, Spinner, toast } from "@heroui/react";
 import {
   formatSideQuestionInsertDraft,
+  isMainBrainProviderId,
+  parseStandaloneDeviceInvitation,
   redactDeviceInvitationText,
   type AssistantItemAction, type AssistantItemView, type ChatReplyReference,
   type ConversationMessageWindow, type SettingsAssistantContext, type TicketCardView,
+  type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { KuloTurnErrorCard } from "./features/chat/turn-error-card";
 import { useTargetDeviceSelection } from "./features/chat/use-target-device-selection";
-import { ComputerPreviewModal } from "./features/computer-preview/computer-preview";
 import { describeLocalizedKuloError } from "./kulo-error";
 import {
   WorkbenchShell,
@@ -53,7 +55,11 @@ import {
 } from "./kulo-api";
 import { useKuloAppearance } from "./kulo-appearance";
 import { getLanguage, hasStoredLanguage, setLanguage, useI18n, translate as t } from "./kulo-i18n";
-import { acceptSettingsSnapshot } from "./features/settings/settings-helpers";
+import {
+  acceptSettingsSnapshot,
+  SETTINGS_MODULES,
+  type SettingsModuleId,
+} from "./features/settings/settings-helpers";
 import {
   AttachmentLightbox,
   composerPlaceholder,
@@ -61,47 +67,46 @@ import {
   useTopicAttachments,
 } from "./kulo-composer";
 import { KuloIcon } from "./kulo-icon";
-import { ConnectedMessageContent } from "./features/chat/connected-message-content";
-import { liveResponseMessageId, mergeResponseMessages } from "./features/chat/response-messages";
-import { KuloLiveWaitRow } from "./features/chat/live-wait-row";
-import { VoiceCallSummaryCard } from "./features/chat/voice-call-summary-card";
-import { ChatToolStepList } from "./features/chat/tool-step-list";
-import { mergeChatSubmissions, splitChatTimeline, submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./features/chat/chat-submissions";
-import { UserDeliveryStatus, useDeliveryStatusClock, visibleChatDeliveryLabel, visibleTaskSubmissionStatus } from "./features/chat/delivery-status";
+import { ConversationMessageList } from "./features/chat/conversation-message-row";
+import { mergeResponseMessages } from "./features/chat/response-messages";
+import { mergeChatSubmissions, splitChatTimeline, submissionKey, type PendingSubmissionBackup } from "./features/chat/chat-submissions";
+import { useDeliveryStatusClock, visibleTaskSubmissionStatus } from "./features/chat/delivery-status";
 import { computeChatScrollState, useChatAutoScroll } from "./features/chat/use-chat-autoscroll";
 import { blockerDraftKey, consumedOutboxReceipts, outboxSubmissions } from "./features/chat/outbox-submissions";
 import { newDeliveryId } from "./features/chat/reliable-intents";
 import { useChatDeviceJoin } from "./features/chat/use-chat-device-join";
 import { useChatSubmission } from "./features/chat/use-chat-submission";
-import { SideQuestionDrawer } from "./features/chat/side-question-drawer";
 import { useSideQuestion } from "./features/chat/use-side-question";
 import { restoreReplyDraft, type ReplyDrafts } from "./features/chat/reply-reference";
 import { ConversationOutline } from "./features/chat/conversation-outline";
 import { ConversationScene } from "./features/chat/conversation-scene";
 import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
 import { isTaskUnfinished } from "./features/tasks/task-model";
-import { ConversationSearchDialog, type ConversationDestination } from "./features/chat/conversation-library";
+import type { ConversationDestination } from "./features/chat/conversation-library";
 import {
+  hasBlockingOverlay,
   ShortcutSaveProvider,
   useShortcutSaveTrigger,
 } from "./features/shortcuts/shortcuts";
 import { mergeLocatedMessages, visibleMessageId } from "./features/chat/conversation-navigation";
 import { cardAdjustmentDraft } from "./features/genui/card-value-summary";
-import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage, useLiveResponseEntryMotion, useMessageEntryMotion } from "./features/chat/message-motion";
-import { buildConversationTurns, conversationTurnId, isConversationTurn } from "./features/chat/conversation-outline-model";
+import { useLiveResponseEntryMotion, useMessageEntryMotion } from "./features/chat/message-motion";
+import { buildConversationTurns } from "./features/chat/conversation-outline-model";
 import { VoiceProvider, useVoiceWorkspace } from "./features/voice/voice-context";
 import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
 import { useClusterFailover } from "./features/cluster/use-cluster-failover";
 import { ClusterStatusBanner } from "./features/cluster/cluster-status-banner";
 import { hasSidebarVoiceCall } from "./features/voice/voice-call-panel";
 import { VoiceIcon } from "./features/voice/voice-icons";
-import {
-  KuloSettingsBoard,
-  KuloSettingsRail,
-  SETTINGS_MODULES,
-  type SettingsModuleId,
-} from "./kulo-settings";
-import { KuloTaskProjection, KuloTaskRail, useTaskRailClearAllHost } from "./kulo-tasks";
+import { KuloTaskRail } from "./features/tasks/task-rail";
+import { useTaskRailClearAllHost } from "./features/tasks/task-rail-clear-all";
+
+const KuloSettingsBoard = lazy(() => import("./kulo-settings").then((m) => ({ default: m.KuloSettingsBoard })));
+const KuloSettingsRail = lazy(() => import("./features/settings/settings-rail").then((m) => ({ default: m.KuloSettingsRail })));
+const KuloTaskProjection = lazy(() => import("./kulo-tasks").then((m) => ({ default: m.KuloTaskProjection })));
+const ComputerPreviewModal = lazy(() => import("./features/computer-preview/computer-preview").then((m) => ({ default: m.ComputerPreviewModal })));
+const SideQuestionDrawer = lazy(() => import("./features/chat/side-question-drawer").then((m) => ({ default: m.SideQuestionDrawer })));
+const ConversationSearchDialog = lazy(() => import("./features/chat/conversation-library").then((m) => ({ default: m.ConversationSearchDialog })));
 
 function subscribeWindowSize(cb: () => void) {
   window.addEventListener("resize", cb);
@@ -148,67 +153,21 @@ function AppShell() {
   const { language } = useI18n();
   const triggerShortcutSave = useShortcutSaveTrigger();
   const {
-    connected,
-    subscriptionsReady,
-    deliveryScope,
-    outboxReady,
-    outboxRecords,
-    enqueueWs,
-    waitForQueuedAck,
-    retryQueuedWs,
-    removeAcceptedWs,
-    discardFailedWs,
-    activeTopicId: persistedActiveTopicId,
-    selectTopic: selectPersistedTopic,
-    topics: persistedTopics,
-    topicsLoaded,
-    setTopics,
-    projects,
-    setProjects,
-    messages: persistedMessages,
-    newMessageIds,
-    conversationLoaded,
-    canLoadHistory: canLoadPersistedHistory,
-    historyLoading,
-    loadEarlierMessages,
-    live: persistedLive,
-    tickets,
-    assistantItems,
-    topicActivities,
-    ticketsLoaded,
-    schedulesLoaded,
-    snapshotError,
-    refreshSnapshot,
-    ticketSnapshotVersion,
-    slots,
-    envs,
-    cluster,
-    terminalEntries,
-    settings,
-    setSettings,
-    settingsAssistant,
-    settingsAssistantLoaded,
-    settingsAssistantError,
-    capabilitiesUpdateVersion,
-    voiceSnapshot,
-    setSettingsAssistantError,
-    inspectedTicket,
-    setInspectedTicket,
-    inspectError,
-    clearInspectError,
-    showProcess,
-    setShowProcess,
-    lastError,
-    clearError,
-    sendWs,
-    sendWsWithAck,
-    subscribeNotification,
+    connected, subscriptionsReady, deliveryScope, outboxReady, outboxRecords,
+    enqueueWs, waitForQueuedAck, retryQueuedWs, removeAcceptedWs, discardFailedWs,
+    activeTopicId: persistedActiveTopicId, selectTopic: selectPersistedTopic,
+    topics: persistedTopics, topicsLoaded, setTopics, projects, setProjects,
+    messages: persistedMessages, newMessageIds, conversationLoaded,
+    canLoadHistory: canLoadPersistedHistory, historyLoading, loadEarlierMessages,
+    live: persistedLive, tickets, assistantItems, topicActivities,
+    ticketsLoaded, schedulesLoaded, snapshotError, refreshSnapshot, ticketSnapshotVersion,
+    slots, envs, cluster, terminalEntries, settings, setSettings,
+    settingsAssistant, settingsAssistantLoaded, settingsAssistantError,
+    capabilitiesUpdateVersion, voiceSnapshot, setSettingsAssistantError,
+    inspectedTicket, setInspectedTicket, inspectError, clearInspectError,
+    showProcess, setShowProcess, lastError, clearError, sendWs, sendWsWithAck, subscribeNotification,
   } = useKuloHubConnection();
-  const clusterFailover = useClusterFailover({
-    connected,
-    cluster,
-    onRoleChanged: refreshSnapshot,
-  });
+  const clusterFailover = useClusterFailover({ connected, cluster, onRoleChanged: refreshSnapshot });
   const [messageWindow, setMessageWindow] = useState<ConversationMessageWindow>();
   const [messageWindowLoading, setMessageWindowLoading] = useState(false);
   const [locatingMessage, setLocatingMessage] = useState(false);
@@ -361,21 +320,32 @@ function AppShell() {
   const [retryingTurn, setRetryingTurn] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({});
+  const composerDraftsRef = useRef<Record<string, string>>({});
+  const [composerDraftsVersion, setComposerDraftsVersion] = useState(0);
   const [replyDrafts, setReplyDrafts] = useState<ReplyDrafts>({});
   const currentConversationDraftKey = composerDraftKey(activeTopicId, projectedTicketId);
   const currentDraftKey = scopedDraftKey(currentConversationDraftKey);
-  const currentDraft = composerDrafts[currentDraftKey] ?? "";
+  const currentDraftKeyRef = useRef(currentDraftKey);
+  currentDraftKeyRef.current = currentDraftKey;
+  const currentDraft = composerDraftsRef.current[currentDraftKey] ?? "";
   const currentReply = replyDrafts[currentDraftKey];
-  const setCurrentReply = (reply: ChatReplyReference | undefined) => {
+  const setCurrentReply = useCallback((reply: ChatReplyReference | undefined) => {
     draftEditRevisionRef.current++;
-    setReplyDrafts((current) => ({ ...current, [currentDraftKey]: reply }));
-  };
-  const setCurrentDraft = (val: string) => {
+    setReplyDrafts((current) => ({ ...current, [currentDraftKeyRef.current]: reply }));
+  }, []);
+  const setComposerDrafts = useCallback((next: SetStateAction<Record<string, string>>) => {
+    const previous = composerDraftsRef.current;
+    const resolved = typeof next === "function" ? next(previous) : next;
+    if (resolved === previous) return;
+    composerDraftsRef.current = resolved;
+    setComposerDraftsVersion((version) => version + 1);
+  }, []);
+  const setCurrentDraft = useCallback((val: string) => {
+    const key = currentDraftKeyRef.current;
     draftEditRevisionRef.current++;
-    if (!val) editingSubmissionRef.current.delete(currentDraftKey);
-    setComposerDrafts((cur) => ({ ...cur, [currentDraftKey]: val }));
-  };
+    if (!val) editingSubmissionRef.current.delete(key);
+    setComposerDrafts((cur) => ({ ...cur, [key]: val }));
+  }, [setComposerDrafts]);
   const {
     getAttachments,
     enqueueFiles,
@@ -385,9 +355,24 @@ function AppShell() {
     restoreAttachments,
   } = useTopicAttachments();
   const currentAttachments = getAttachments(currentDraftKey);
-  const canReceiveDeviceInvitation = !settingsMode && !projectedTicketId && !currentReply && !currentAttachments.length && !editingSubmissionRef.current.has(currentDraftKey);
+  const canReceiveDeviceInvitationBase = !settingsMode && !projectedTicketId && !currentReply && !currentAttachments.length;
+  const canReceiveDeviceInvitation = canReceiveDeviceInvitationBase && !editingSubmissionRef.current.has(currentDraftKey);
+  const canReceiveDeviceInvitationBaseRef = useRef(canReceiveDeviceInvitationBase);
+  canReceiveDeviceInvitationBaseRef.current = canReceiveDeviceInvitationBase;
+  const resolvedDeviceJoinDraft = canReceiveDeviceInvitation && parseStandaloneDeviceInvitation(currentDraft) ? currentDraft : "";
+  const resolvedDeviceJoinDraftRef = useRef(resolvedDeviceJoinDraft);
+  resolvedDeviceJoinDraftRef.current = resolvedDeviceJoinDraft;
+  const handleComposerDraftChange = useCallback((val: string) => {
+    const key = currentDraftKeyRef.current;
+    draftEditRevisionRef.current++;
+    if (!val) editingSubmissionRef.current.delete(key);
+    composerDraftsRef.current = { ...composerDraftsRef.current, [key]: val };
+    const allowInvite = canReceiveDeviceInvitationBaseRef.current && !editingSubmissionRef.current.has(key);
+    const nextInvite = allowInvite && parseStandaloneDeviceInvitation(val) ? val : "";
+    if (nextInvite !== resolvedDeviceJoinDraftRef.current) setComposerDraftsVersion((version) => version + 1);
+  }, []);
   const deviceJoin = useChatDeviceJoin({
-    enabled: canReceiveDeviceInvitation, draftKey: currentDraftKey, draft: currentDraft,
+    enabled: canReceiveDeviceInvitation, draftKey: currentDraftKey, draft: resolvedDeviceJoinDraft,
     onSource: (view) => {
       // A device may join before its first WebSocket snapshot. Keep earlier drafts with their originating hub.
       firstDraftScopeRef.current ??= JSON.stringify([window.location.origin, view.hubId, view.currentDeviceId]);
@@ -403,10 +388,10 @@ function AppShell() {
   });
   const animateMessageEntry = useMessageEntryMotion(currentDraftKey, messages, newMessageIds, Boolean(localTopics.selected) || conversationLoaded);
   const animateLiveEntry = useLiveResponseEntryMotion(currentDraftKey, live, Boolean(localTopics.selected) || conversationLoaded);
-  const replyToMessage = (reply: ChatReplyReference) => {
+  const replyToMessage = useCallback((reply: ChatReplyReference) => {
     setCurrentReply(reply);
     requestAnimationFrame(() => composerRef.current?.focus());
-  };
+  }, [setCurrentReply]);
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatNavigatingRef = useRef(false);
@@ -643,7 +628,7 @@ function AppShell() {
   });
 
   const capabilitiesWorkspace = useCapabilitiesWorkspace({
-    enabled: true,
+    enabled: settingsMode,
     active: settingsMode && settingsModule === "capabilities",
     connected,
     clientId: settingsAssistantControls.clientId,
@@ -652,7 +637,8 @@ function AppShell() {
   });
   const [connectionPreparing, setConnectionPreparing] = useState(false);
   const connectionsWorkspace = useConnectionsWorkspace({
-    enabled: settingsMode,
+    enabled: settingsMode && (settingsModule === "connections" || settingsModule === "machines" || settingsModule === "capabilities"),
+    poll: settingsMode && settingsModule === "connections",
     connected,
     clientId: settingsAssistantControls.clientId,
     assistantBusy: settingsAssistant.live.busy,
@@ -734,7 +720,7 @@ function AppShell() {
     if (topicDrafts.isLocal(activeTopicId)) return;
     if (topics.length && !topics.some((topic) => topic.id === activeTopicId && !topic.deletedAt)) selectTopic("root");
   }, [activeTopicId, projects, topics, selectTopic, topicDrafts]);
-  const currentModelId = settings?.blocks.model.value.defaultModel;
+  const currentModelId = settings?.blocks.model.value.mainBrain?.modelId || settings?.blocks.model.value.defaultModel;
   const hasConfiguredModel = Boolean(currentModelId?.trim());
   const lastMessageId = messages[messages.length - 1]?.id ?? 0;
   const openTopicFromNotification = useCallback((topicId: string) => {
@@ -747,6 +733,7 @@ function AppShell() {
       setProjectedTicketId(undefined);
       setSheet(undefined);
       selectTopic(targetTopicId);
+      requestAnimationFrame(() => { if (!hasBlockingOverlay(document)) composerRef.current?.focus({ preventScroll: true }); });
     });
   }, [topics, runGuardedNavigation, settingsDirty, selectTopic]);
   useKuloNotifications({
@@ -792,13 +779,6 @@ function AppShell() {
     },
     [activeRunFailure?.key, clearError],
   );
-
-  const openModelSettings = useCallback(() => {
-    setProjectedTicketId(undefined);
-    setSettingsModule("models");
-    setSettingsMode(true);
-    setActionError(null);
-  }, []);
 
   const topBannerError = useMemo(() => {
     const rawMsg = actionError || lastError;
@@ -1028,7 +1008,9 @@ function AppShell() {
   } = useChatSubmission({
     connected, outboxReady, deliveryScope, activeTopicId, activeTopic, topics, rootConversationId,
     projectedTicketId, projectedTicketRef, ticketById, inspectedTicket, topicDrafts,
-    currentDraftKey, currentConversationDraftKey, currentDraft, currentReply, currentAttachments,
+    currentDraftKey, currentConversationDraftKey,
+    get currentDraft() { return composerDraftsRef.current[currentDraftKeyRef.current] ?? ""; },
+    currentReply, currentAttachments,
     draftEditRevisionRef, editingSubmissionRef, selectedTargetDeviceId, persistedTargetDeviceId,
     topicTargetOverrides, setTopicTargetOverrides, waitForPendingTargetDevice, viewingHistory,
     clearMessageWindow: () => setMessageWindow(undefined), nearBottomRef, setShowToBottom,
@@ -1151,7 +1133,6 @@ function AppShell() {
       }).finally(() => { if (messageNavigationRequest.current === controller) setLocatingMessage(false); });
     });
   };
-  const navigateReply = (messageId: number) => navigateConversation({ topicId: activeTopicId, messageId });
   const openVoiceSettings = () => {
     runGuardedNavigation(() => {
       setSettingsMode(true);
@@ -1200,13 +1181,15 @@ function AppShell() {
     ...(projectedCallProjectId ? { projectId: projectedCallProjectId } : {}),
   };
 
-  const enterSettings = () => {
+  const enterSettings = useCallback((module?: SettingsModuleId) => {
     transitionSettingsLayout("enter", () => {
+      if (typeof module === "string") setSettingsModule(module);
       setSettingsMode(true);
       setProjectedTicketId(undefined);
       setSheet(undefined);
     });
-  };
+  }, []);
+  const openModelSettings = useCallback(() => { setActionError(null); enterSettings("models"); }, [enterSettings]);
   const exitSettings = () => {
     runGuardedNavigation(() => {
       transitionSettingsLayout("exit", () => {
@@ -1300,111 +1283,30 @@ function AppShell() {
     />
   );
 
-  const liveMessageId = !viewingHistory ? liveResponseMessageId(responseMessages, live) : undefined;
-  const activeToolIds = useMemo(
-    () => new Set(live.activeTools.map((tool) => tool.callId)),
-    [live.activeTools],
-  );
-  const responseScopes = responseMotionScopes(responseMessages, chatTimeline.pending, live);
-
-  const renderConversationMessage = (item: ChatViewItem) => {
-    if (item.role === "user") {
-      if (!isConversationTurn(item)) return null;
-      const backup = item.clientSubmission ? pendingSubmissions.find((submission) => submissionKey(submission) === item.clientSubmission!.key) : undefined;
-      const state = item.clientSubmission?.state;
-      const status = visibleChatDeliveryLabel(item, connected, deliveryStatusNow);
-      return (
-        <div key={messageMotionKey(item)} id={conversationTurnId(activeTopicId, item.id)} data-message-id={item.id} data-role="user" tabIndex={-1} data-request-id={item.requestId} data-delivery={state ?? item.delivery} className="kulo-message-target flex flex-col items-end gap-1.5">
-          <MessageMotion className="w-full" scopeKey={messageMotionKey(item)} animateEntry={animateMessageEntry(item)}>
-            <ConnectedMessageContent item={item} connected={connected} conversationKey={activeTopicId} deliveryScope={deliveryScope} onPreviewImage={setLightboxImage} onReply={replyToMessage} onSideQuestion={sideQuestion.openFromSelection} onNavigateReply={navigateReply} />
-          </MessageMotion>
-          <UserDeliveryStatus item={item} status={status} backup={backup} outboxReady={outboxReady} editing={Boolean(backup && editingSubmissionRef.current.has(scopedDraftKey(backup.draftKey, backup.outboxScope)))} isLastPaused={item.id === lastPausedMessageId} resumingPaused={resumingQueuedTopic === activeTopicId} liveBusy={live.busy} onRetry={(target) => { void dispatchSubmissionWithAck(target).catch((error: unknown) => setActionError(error instanceof Error ? error.message : t("无法恢复待发消息", "Could not restore the pending message"))); }} onEdit={(target) => { void recoverPendingSubmission(target); }} onResumePaused={() => resumeQueuedMessages(activeTopicId)} />
-        </div>
-      );
-    }
-
-    if (item.role === "dispatch" || item.role === "relay") {
-      return null;
-    }
-
-    if (item.role === "system_note") {
-      if (item.voiceSummary) {
-        return (
-          <div key={item.id} data-message-id={item.id} className="w-full">
-            <VoiceCallSummaryCard summary={item.voiceSummary} topicId={activeTopicId} agentName={agentName} />
-          </div>
-        );
-      }
-      return (
-        <div
-          key={item.id}
-          className="self-center rounded-full bg-surface-secondary px-3 py-1 text-xs text-muted"
-        >
-          {item.text}
-        </div>
-      );
-    }
-
-    const hasVisibleContent =
-      Boolean(item.text || item.parts?.length || item.attachments?.length) ||
-      (showProcess && Boolean(item.thinking || item.toolCalls?.length));
-    if (!hasVisibleContent) return null;
-
-    return (
-      <div key={responseScopes.messages.get(item.id) ?? messageMotionKey(item)} data-message-id={item.id} tabIndex={-1} className="kulo-message-target"><MessageMotion as="article" scopeKey={responseScopes.messages.get(item.id) ?? messageMotionKey(item)} animateEntry={animateMessageEntry(item)} className="flex flex-col gap-2.5">
-        {showProcess && item.thinking && (
-          <Disclosure className="rounded-xl border border-border bg-surface-secondary px-3 py-2">
-            <Disclosure.Heading>
-              <Disclosure.Trigger className="flex items-center gap-1.5 text-xs font-medium text-muted hover:text-foreground">
-                <Disclosure.Indicator />
-                {t("思考过程", "Thinking")}
-              </Disclosure.Trigger>
-            </Disclosure.Heading>
-            <Disclosure.Content>
-              <Disclosure.Body className="mt-1.5">
-                <pre className="scrollbar max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-muted">
-                  {item.thinking}
-                </pre>
-              </Disclosure.Body>
-            </Disclosure.Content>
-          </Disclosure>
-        )}
-        {showProcess &&
-          item.toolCalls &&
-          item.toolCalls.length > 0 && (() => {
-            const isLiveTurn =
-              !viewingHistory &&
-              live.busy &&
-              (item.id === liveMessageId ||
-                (live.responseId !== undefined && item.responseId === live.responseId) ||
-                item.toolCalls.some((tc) => activeToolIds.has(tc.id)));
-            return (
-              <ChatToolStepList
-                toolCalls={item.toolCalls}
-                activeToolIds={isLiveTurn ? activeToolIds : undefined}
-                liveBusy={isLiveTurn}
-              />
-            );
-          })()}
-        <ConnectedMessageContent item={item} connected={connected} conversationKey={activeTopicId} deliveryScope={deliveryScope} onPreviewImage={setLightboxImage} onReply={replyToMessage} onSideQuestion={sideQuestion.openFromSelection} onNavigateReply={navigateReply}
-          trailingContent={item.id === liveMessageId ? liveResponseNode : undefined}
-          onAdjust={(card, values) => {
-            setCurrentDraft(cardAdjustmentDraft(card, values));
-            requestAnimationFrame(() => composerRef.current?.focus());
-          }} />
-      </MessageMotion></div>
+  const rowActionsRef = useRef({ activeTopicId, navigateConversation, dispatchSubmissionWithAck, recoverPendingSubmission, resumeQueuedMessages, scopedDraftKey });
+  rowActionsRef.current = { activeTopicId, navigateConversation, dispatchSubmissionWithAck, recoverPendingSubmission, resumeQueuedMessages, scopedDraftKey };
+  const handleNavigateReply = useCallback((messageId: number) => {
+    rowActionsRef.current.navigateConversation({ topicId: rowActionsRef.current.activeTopicId, messageId });
+  }, []);
+  const handleRetrySubmission = useCallback((target: PendingSubmissionBackup) => {
+    void rowActionsRef.current.dispatchSubmissionWithAck(target).catch((error: unknown) =>
+      setActionError(error instanceof Error ? error.message : t("无法恢复待发消息", "Could not restore the pending message")),
     );
-  };
-
-  const liveResponseNode = !viewingHistory && live.busy ? (
-    <MessageMotion key={responseScopes.live} as={liveMessageId === undefined ? "article" : "div"} className="flex flex-col gap-2" scopeKey={responseScopes.live} animateEntry={animateLiveEntry && liveMessageId === undefined}>
-      {live.streamingText ? (
-        <StreamingMessage text={live.streamingText} onPreviewImage={setLightboxImage} />
-      ) : (
-        <KuloLiveWaitRow live={live} topicKey={activeTopicId} showProcess={showProcess} />
-      )}
-    </MessageMotion>
-  ) : null;
+  }, []);
+  const handleEditSubmission = useCallback((target: PendingSubmissionBackup) => {
+    void rowActionsRef.current.recoverPendingSubmission(target);
+  }, []);
+  const handleResumePaused = useCallback(() => {
+    rowActionsRef.current.resumeQueuedMessages(rowActionsRef.current.activeTopicId);
+  }, []);
+  const handleAdjustCard = useCallback((card: UiCardSnapshot, values: UiValues) => {
+    setCurrentDraft(cardAdjustmentDraft(card, values));
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, [setCurrentDraft]);
+  const isEditingSubmission = useCallback(
+    (backup: PendingSubmissionBackup) => editingSubmissionRef.current.has(rowActionsRef.current.scopedDraftKey(backup.draftKey, backup.outboxScope)),
+    [],
+  );
 
   const titlebarNode = (
     <WorkbenchTitlebar
@@ -1425,6 +1327,7 @@ function AppShell() {
       connected={connected}
       liveBusy={live.busy}
       liveContext={live.context}
+      isMainBrain={isMainBrainProviderId(settings?.blocks.model.value.mainBrain?.provider)}
       hasMessages={messages.length > 0 || canLoadHistory}
       hasPendingOutbox={outboxRecords.some((r) => r.envelope.type === "chat.send" && r.envelope.topicId === activeTopicId && (r.state === "queued" || r.state === "sending"))}
       onSelectTargetDevice={selectTargetDevice}
@@ -1504,7 +1407,7 @@ function AppShell() {
               </Alert.Description>
             </Alert.Content>
             <div className="flex shrink-0 items-center gap-1.5">
-              <Button size="sm" variant="ghost" onPress={() => { void recoverPendingSubmission(failedTaskSubmission); }}>编辑</Button>
+              <Button size="sm" variant="ghost" onPress={() => { void recoverPendingSubmission(failedTaskSubmission); }}>{t("编辑", "Edit")}</Button>
               {outboxReady && (
                 <Button
                   size="sm"
@@ -1525,6 +1428,7 @@ function AppShell() {
       </div>}
 
       {settingsMode ? (
+        <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Spinner size="lg" aria-label={t("加载设置", "Loading settings")} /></div>}>
         <KuloSettingsBoard
           scheduledTaskActions={{
             canQueue: outboxReady,
@@ -1580,9 +1484,11 @@ function AppShell() {
           onRequestAssistantPrompt={requestAssistantPrompt}
           onNavigateSettings={navigateFromSettingsAssistant}
         />
+        </Suspense>
       ) : projectedTicketId ? (
         projectedDetail ? (
           <PreviewCommandProvider value={projectedPreviewCommandContext}>
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Spinner size="lg" aria-label={t("加载任务详情", "Loading task details")} /></div>}>
             <KuloTaskProjection
               key={projectedTicketId}
               detail={projectedDetail}
@@ -1627,6 +1533,7 @@ function AppShell() {
               onArchiveClose={ignoreTicket}
               onDefer={closeProjection}
               projectName={projectedProject?.name}
+              deviceName={envs.find((env) => env.id === projectedDetail.ticket.envId)?.name}
               onOpenProject={projectedProject ? () => {
                 setProjectNavigation((current) => ({ projectId: projectedProject.id, sequence: (current?.sequence ?? 0) + 1 }));
                 if (sizeClass === "compact") setSheet("left");
@@ -1639,6 +1546,7 @@ function AppShell() {
               onPreviewImage={setLightboxImage}
               onReply={replyToMessage}
             />
+            </Suspense>
 
             <div className="mx-auto flex w-full max-w-[880px] shrink-0 flex-col gap-2 px-4 pb-4 pt-2">
               <div className="inline-flex w-fit max-w-full items-center gap-1.5 rounded-full border border-border bg-surface-secondary px-3 py-1 text-xs text-muted">
@@ -1658,9 +1566,10 @@ function AppShell() {
               <KuloComposer
                 textareaRef={composerRef}
                 draftText={currentDraft}
+                draftRevision={composerDraftsVersion}
                 replyTo={currentReply}
                 onCancelReply={() => setCurrentReply(undefined)}
-                onDraftTextChange={setCurrentDraft}
+                onDraftTextChange={handleComposerDraftChange}
                 attachments={currentAttachments}
                 onEnqueueFiles={(files) => enqueueFiles(currentDraftKey, files)}
                 onRemoveAttachment={(localId) => removeAttachment(currentDraftKey, localId)}
@@ -1748,11 +1657,16 @@ function AppShell() {
                     if (node) node.scrollTop = previousTop + node.scrollHeight - previousHeight;
                   })).catch((error: unknown) => toast.danger(error instanceof Error ? error.message : t("加载历史失败", "Could not load history")));
                 }}>{historyLoading || messageWindowLoading ? t("加载中…", "Loading…") : t("更早的消息", "Earlier messages")}</Button>}
-                {[
-                  ...responseMessages.map((item) => renderConversationMessage(item)),
-                  liveMessageId !== undefined ? null : liveResponseNode,
-                  ...chatTimeline.pending.map((item) => renderConversationMessage(item)),
-                ]}
+                <ConversationMessageList
+                  responseMessages={responseMessages} pendingMessages={chatTimeline.pending} pendingSubmissions={pendingSubmissions}
+                  activeTopicId={activeTopicId} agentName={agentName} connected={connected} deliveryScope={deliveryScope}
+                  showProcess={showProcess} viewingHistory={viewingHistory} live={live} outboxReady={outboxReady}
+                  deliveryStatusNow={deliveryStatusNow} lastPausedMessageId={lastPausedMessageId} resumingQueuedTopic={resumingQueuedTopic}
+                  animateMessageEntry={animateMessageEntry} animateLiveEntry={animateLiveEntry} isEditingSubmission={isEditingSubmission}
+                  onPreviewImage={setLightboxImage} onReply={replyToMessage} onSideQuestion={sideQuestion.openFromSelection}
+                  onNavigateReply={handleNavigateReply} onRetrySubmission={handleRetrySubmission} onEditSubmission={handleEditSubmission}
+                  onResumePaused={handleResumePaused} onAdjustCard={handleAdjustCard}
+                />
 
                 {activeRunFailure && (
                   <KuloTurnErrorCard
@@ -1791,11 +1705,12 @@ function AppShell() {
             <KuloComposer
               textareaRef={composerRef}
               draftText={currentDraft}
+              draftRevision={composerDraftsVersion}
               deviceJoin={deviceJoin}
               allowAttachments={!deviceJoin}
               replyTo={currentReply}
               onCancelReply={() => setCurrentReply(undefined)}
-              onDraftTextChange={setCurrentDraft}
+              onDraftTextChange={handleComposerDraftChange}
               attachments={currentAttachments}
               onEnqueueFiles={(files) => enqueueFiles(currentDraftKey, files)}
               onRemoveAttachment={(localId) => removeAttachment(currentDraftKey, localId)}
@@ -1835,6 +1750,7 @@ function AppShell() {
 
   const rightNode =
     settingsMode ? (
+      <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Spinner size="sm" aria-label={t("加载设置助手", "Loading settings assistant")} /></div>}>
       <KuloSettingsRail
         module={settingsModule}
         agentName={agentName}
@@ -1859,6 +1775,7 @@ function AppShell() {
         onConnectionPrepare={requestConnectionPrepare}
         onConnectionsRefresh={() => void connectionsWorkspace.refresh()}
       />
+      </Suspense>
     ) : (
       <KuloTaskRail
         tickets={tickets}
@@ -1883,6 +1800,11 @@ function AppShell() {
         {...taskRailClearAll.railProps}
       />
     );
+
+  const overlayMountedRef = useRef({ search: false, sideQuestion: false, preview: false });
+  if (conversationSearchOpen) overlayMountedRef.current.search = true;
+  if (sideQuestion.open) overlayMountedRef.current.sideQuestion = true;
+  if (computerPreview.state.expanded && computerPreview.state.sessions.length > 0) overlayMountedRef.current.preview = true;
 
   return (
     <VoiceProvider connected={connected} clientId={settingsAssistantControls.clientId} incoming={voiceSnapshot} agentName={agentName}>
@@ -1918,41 +1840,53 @@ function AppShell() {
         } : undefined}
       />
 
-      <ConversationSearchDialog isOpen={conversationSearchOpen} onOpenChange={setConversationSearchOpen} topicId={activeTopicId} scopeKey={deliveryScope} initialScope={conversationSearchScope} scopeVersion={conversationSearchScopeVersion} onNavigate={navigateConversation} />
+      {overlayMountedRef.current.search && (
+        <Suspense fallback={null}>
+          <ConversationSearchDialog isOpen={conversationSearchOpen} onOpenChange={setConversationSearchOpen} topicId={activeTopicId} scopeKey={deliveryScope} initialScope={conversationSearchScope} scopeVersion={conversationSearchScopeVersion} onNavigate={navigateConversation} />
+        </Suspense>
+      )}
 
-      <SideQuestionDrawer
-        open={sideQuestion.open}
-        sideQuestion={sideQuestion.sideQuestion}
-        loading={sideQuestion.loading}
-        submitting={sideQuestion.submitting}
-        error={sideQuestion.error}
-        connected={connected}
-        onSend={sideQuestion.sendMessage}
-        onInsertToMainComposer={(text) => {
-          setComposerDrafts((cur) => ({ ...cur, [currentDraftKey]: formatSideQuestionInsertDraft(text, cur[currentDraftKey]) }));
-          sideQuestion.hideDrawer();
-          requestAnimationFrame(() => composerRef.current?.focus());
-        }}
-        onClose={() => { void sideQuestion.closeAndDiscard(); }}
-      />
+      {overlayMountedRef.current.sideQuestion && (
+        <Suspense fallback={null}>
+          <SideQuestionDrawer
+            open={sideQuestion.open}
+            sideQuestion={sideQuestion.sideQuestion}
+            loading={sideQuestion.loading}
+            submitting={sideQuestion.submitting}
+            error={sideQuestion.error}
+            connected={connected}
+            onSend={sideQuestion.sendMessage}
+            onInsertToMainComposer={(text) => {
+              setComposerDrafts((cur) => ({ ...cur, [currentDraftKey]: formatSideQuestionInsertDraft(text, cur[currentDraftKey]) }));
+              sideQuestion.hideDrawer();
+              requestAnimationFrame(() => composerRef.current?.focus());
+            }}
+            onClose={() => { void sideQuestion.closeAndDiscard(); }}
+          />
+        </Suspense>
+      )}
 
       <AttachmentLightbox
         image={lightboxImage}
         onClose={closeLightbox}
       />
 
-      <ComputerPreviewModal
-        state={computerPreview.state}
-        client={computerPreview.client}
-        connected={connected}
-        onStop={stopComputerPreviewTask}
-        activeTopicId={activeTopicId}
-        activeConversationId={activeTopicConvId}
-        topics={topics}
-        tickets={tickets}
-        onSendToTopic={sendToFrozenTopic}
-        onSteerTicket={steerFrozenTicket}
-      />
+      {overlayMountedRef.current.preview && (
+        <Suspense fallback={null}>
+          <ComputerPreviewModal
+            state={computerPreview.state}
+            client={computerPreview.client}
+            connected={connected}
+            onStop={stopComputerPreviewTask}
+            activeTopicId={activeTopicId}
+            activeConversationId={activeTopicConvId}
+            topics={topics}
+            tickets={tickets}
+            onSendToTopic={sendToFrozenTopic}
+            onSteerTicket={steerFrozenTicket}
+          />
+        </Suspense>
+      )}
 
       <ConfirmDialog
         open={settingsNavigation.needsConfirmation}

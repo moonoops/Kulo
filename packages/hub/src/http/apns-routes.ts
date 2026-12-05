@@ -21,7 +21,7 @@ interface ApnsRouteDeps {
 
 const PREFIX = "/api/mobile/push/";
 const METHODS = new Map<string, readonly string[]>([
-  ["config", ["GET", "PUT", "DELETE"]],
+  ["config", ["GET", "PUT"]],
   ["register", ["POST", "DELETE"]],
   ["status", ["GET"]],
   ["test", ["POST"]],
@@ -98,7 +98,7 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
     throw new DeviceConnectionError("请在主机上或通过加密连接管理推送密钥。", 403, "apns_secure_transport_required");
   }
 
-  const limit = route === "config" && req.method === "PUT" ? 32 * 1024 : 16 * 1024;
+  const limit = 16 * 1024;
   if (Number(req.headers["content-length"]) > limit) {
     throw new DeviceConnectionError("推送请求超过大小限制。", 413, "apns_request_too_large");
   }
@@ -114,7 +114,7 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
   const protocolVersion = v2 ? 2 : 1;
   const activeRoute = () => {
     const label = runtime.getDeviceRouteLabel?.(deviceId);
-    return label === "pending" || label === "unavailable" ? "none" : label;
+    return label === "pushRelay" ? "pushRelay" : "none";
   };
   try {
     await runtime.ready;
@@ -122,13 +122,7 @@ export async function handleApnsRoutes(ctx: ApnsRouteContext, deps: ApnsRouteDep
       if (device) {
         await removeRegistration(idFromPath(device[1]!, true));
       } else if (req.method === "PUT") {
-        if (typeof body.proxyUrl === "string" && /^socks[^:]*:/i.test(body.proxyUrl)) {
-          throw new DeviceConnectionError("推送代理须使用 HTTP 或 HTTPS。", 400, "apns_proxy_scheme_unsupported");
-        }
         await store.saveConfig(parseRequest(ApnsPushConfigV2UpdateRequestSchema, body));
-        await deps.onConfigUpdated?.();
-      } else if (req.method === "DELETE") {
-        await store.clearConfig(parsedUrl.searchParams.get("clearDevices") === "true");
         await deps.onConfigUpdated?.();
       } else if (req.method === "GET" && !store.getConfigView(canManage).vaultAvailable) {
         await runtime.reloadFromDisk();

@@ -75,12 +75,14 @@ export type ClientToHubMessage =
       requestId?: string;
       whenBusy?: "steer" | "followUp";
       targetDeviceId?: string;
+      originDeviceId?: string;
     }
   | {
       type: "chat.abort";
       topicId?: string;
       expectedConversationId?: number;
       requestId?: string;
+      originDeviceId?: string;
     }
   | {
       type: "chat.retry";
@@ -323,7 +325,7 @@ export type EnvToHubControlMessage =
   | ({ type: "env.relay_status" } & EnvRelayStatusReport)
   | ({ type: "env.public_probe_result" } & EnvPublicProbeResult)
   | { type: "env.external_agent_result"; requestId: string; result?: import("./external-agents.js").ExternalAgentResponse; error?: string }
-  | { type: "env.external_agent_tool_request"; requestId: string; runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean; name: string; args: Record<string, unknown> }
+  | { type: "env.external_agent_tool_request"; requestId: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean; conversationId?: number; turnToken?: string; name: string; args: Record<string, unknown> }
   | { type: "env.computer_preview"; subscriptionId: string; update: ComputerPreviewUpdate }
   | { type: "env.android_status"; status: import("./android-validation.js").AndroidEnvStatus }
   | { type: "env.android_result"; requestId: string; result: import("./android-validation.js").AndroidResult }
@@ -405,7 +407,7 @@ export type HubToEnvControlMessage =
   | ({ type: "hub.relay_config" } & HubRelayConfigDirective)
   | ({ type: "hub.public_probe" } & HubPublicProbeRequest)
   | { type: "hub.external_agent_request"; requestId: string; request: import("./external-agents.js").ExternalAgentRequest }
-  | { type: "hub.external_agent_tool_result"; requestId: string; runId: string; taskId: string; runEpoch: number; result?: unknown; error?: string }
+  | { type: "hub.external_agent_tool_result"; requestId: string; scopeKind?: import("./external-agents.js").ExternalAgentToolScopeKind; runId: string; taskId: string; runEpoch: number; conversationId?: number; turnToken?: string; result?: unknown; error?: string }
   | { type: "hub.computer_preview_subscribe"; subscriptionId: string; target: ComputerPreviewTarget }
   | { type: "hub.computer_preview_unsubscribe"; subscriptionId: string }
   | { type: "hub.computer_preview_input"; target: ComputerPreviewTarget; event: ComputerPreviewInputEvent }

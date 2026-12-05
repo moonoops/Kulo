@@ -41,8 +41,10 @@ export async function runDesktopPrepareStateStorage(): Promise<void> {
 
   const paths = resolveDesktopRuntimePaths(options.dataDir);
   if (process.platform !== "win32") process.umask(0o077);
-  const { claimKuloRuntime } = await import("@kulo/env");
-  const { prepareStateStorage } = await import("@kulo/hub");
+  const [{ claimKuloRuntime }, { prepareStateStorage }] = await Promise.all([
+    import("@kulo/env/local-instance"),
+    import("@kulo/hub"),
+  ]);
   const runtimeOwner = claimKuloRuntime(paths.stateDir);
   try {
     await prepareStateStorage(paths.stateDir);
@@ -139,14 +141,19 @@ export async function runDesktopRuntime(): Promise<void> {
 
   try {
     // Imports that discover credentials or configuration run only after isolation is established.
-    const { claimKuloRuntime, DeviceRoleTransitions, PublicIngressManager, readPeerConfig, startDevicePeer } = await import("@kulo/env");
-    const {
-      createStandbyHostBridge,
-      getClusterProtectedPaths,
-      recoverInterruptedClusterTransition,
-      resolveClusterPaths,
-      runPreStartFence,
-    } = await import("@kulo/hub");
+    const [
+      { claimKuloRuntime, DeviceRoleTransitions, PublicIngressManager, readPeerConfig, startDevicePeer },
+      {
+        createStandbyHostBridge,
+        getClusterProtectedPaths,
+        recoverInterruptedClusterTransition,
+        resolveClusterPaths,
+        runPreStartFence,
+      },
+    ] = await Promise.all([
+      import("@kulo/env"),
+      import("@kulo/hub/cluster-lifecycle"),
+    ]);
     if (stopping) return;
     runtimeOwner = claimKuloRuntime(paths.stateDir);
     const publicIngress = new PublicIngressManager({ stateDir: paths.stateDir, onLog: (message) => console.log(safeText(message)) });

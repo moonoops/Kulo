@@ -109,7 +109,7 @@ export function createPushWiring(options: PushWiringOptions) {
   const cloudP2p = new CloudP2pCoordinator({
     ...shared, hubId: options.hubId, mobileConnector: options.mobileConnector,
     ensureMobileConnector: options.ensureMobileConnector, getClusterEpoch: options.getClusterEpoch,
-    getProxyUrl: () => apnsRuntime.store.getProxyUrl(), isHandoverBarrierActive,
+    isHandoverBarrierActive,
     broadcastCloudP2pUpdated: options.broadcastCloudP2pUpdated,
   });
   const mobileTestRequests = new Map<string, number>();

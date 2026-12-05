@@ -7,6 +7,7 @@ import { BuiltinMemoryService } from "./builtin-memory-service.js";
 import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-paths.js";
 import { abortConversationSafely } from "./conversation-abort.js";
 import { BUILTIN_MEMORY_REDACTION_PENDING_FILE, scrubBuiltinMemorySecrets } from "./credential-redaction.js";
+import type { ScrubWatermarkOptions } from "./scrub-watermark.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { createMemoryFlushExtension } from "./memory-flush.js";
 import type { createMemoryLifecycleExtension } from "./memory-lifecycle.js";
@@ -51,6 +52,7 @@ export class HubMemoryRuntime {
   readonly memoryFlushExt: ReturnType<typeof createMemoryFlushExtension>;
   #startupScrub: Promise<void> | null = null;
   #closing = false;
+  #scrubClean = false;
 
   constructor(deps: HubMemoryRuntimeDeps) {
     this.#deps = deps;
@@ -110,8 +112,13 @@ export class HubMemoryRuntime {
     });
   }
 
-  async start(options?: { hasCustomStorage?: boolean; isKnownSecret?: (text: string) => boolean }): Promise<void> {
+  isScrubClean(): boolean {
+    return this.#scrubClean;
+  }
+
+  async start(options?: { hasCustomStorage?: boolean; isKnownSecret?: (text: string) => boolean; watermark?: ScrubWatermarkOptions }): Promise<void> {
     this.#closing = false;
+    this.#scrubClean = false;
     if (!this.#deps.getEffectiveMemoryConfig().enabled) {
       void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
     }
@@ -125,12 +132,14 @@ export class HubMemoryRuntime {
     const markerPath = path.join(this.#deps.stateDir, BUILTIN_MEMORY_REDACTION_PENDING_FILE);
     const needsScrub = !options?.hasCustomStorage && (fs.existsSync(dbPath) || fs.existsSync(markerPath));
     if (needsScrub) {
+      this.#scrubClean = false;
       this.builtinMemory.setScrubBlocked(true);
       // Queue exclusive scrub synchronously onto store.#serial before returning so concurrent
       // clusterSync backupTo() / getStateView() / close() calls serialize behind scrub.
       const scrubWork = this.builtinMemory.store.runExclusiveUnopened(() =>
         scrubBuiltinMemorySecrets(this.#deps.stateDir, this.#deps.redact, {
           ...(options?.isKnownSecret ? { isKnownSecret: options.isKnownSecret } : {}),
+          ...(options?.watermark ? { watermark: options.watermark } : {}),
         }),
       );
       let task: Promise<void> | null = null;
@@ -139,6 +148,7 @@ export class HubMemoryRuntime {
           const res = await scrubWork;
           if (res.deletedRows > 0) this.#deps.onBuiltinMemoryStoreWrite?.();
           if (this.#closing) return;
+          this.#scrubClean = true;
           this.builtinMemory.setScrubBlocked(false);
           await this.builtinMemory.start(BACKGROUND_CONTEXT);
           void this.builtinMemory.drainOutbox(BACKGROUND_CONTEXT).catch(() => {});
@@ -152,6 +162,7 @@ export class HubMemoryRuntime {
       this.#startupScrub = task;
       return;
     }
+    this.#scrubClean = !options?.hasCustomStorage;
     try {
       await this.builtinMemory.start(BACKGROUND_CONTEXT);
     } catch (error) {

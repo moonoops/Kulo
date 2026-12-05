@@ -25,6 +25,7 @@ export interface TopicContextMenuProps {
   isMasterTopic?: boolean;
   isArchivedTopic?: boolean;
   isLocalTopic: boolean;
+  isMainBrain?: boolean;
   connected: boolean;
   liveBusy: boolean;
   hasMessages?: boolean;
@@ -42,6 +43,7 @@ export function TopicContextMenu({
   isMasterTopic = false,
   isArchivedTopic = false,
   isLocalTopic,
+  isMainBrain = false,
   connected,
   liveBusy,
   hasMessages = true,
@@ -78,10 +80,12 @@ export function TopicContextMenu({
     }
   }, [open, isCompacting]);
 
-  if (isLocalTopic) return null;
+  const isAcpWithoutContext = Boolean(isMainBrain && context?.tokens === undefined);
+  if (isLocalTopic || (isAcpWithoutContext && !isMasterTopic)) return null;
 
-  const hasError = Boolean(context?.compactionError);
+  const hasError = !isAcpWithoutContext && Boolean(context?.compactionError);
   const isWarning =
+    !isAcpWithoutContext &&
     !hasError &&
     context?.tokens !== undefined &&
     context.warnLimit > 0 &&
@@ -94,14 +98,16 @@ export function TopicContextMenu({
   const softLimitLabel = context ? formatContextTokens(context.softLimit) : "";
   const windowLabel = context ? formatContextTokens(context.window) : "";
 
-  const triggerAriaLabel = hasError
-    ? t("上下文整理异常", "Context compaction issue")
-    : context
-      ? t(
-          `上下文 ${tokensLabel} · 整理阈值 ${softLimitLabel}`,
-          `Context ${tokensLabel} · compact threshold ${softLimitLabel}`,
-        )
-      : t("上下文", "Context");
+  const triggerAriaLabel = isAcpWithoutContext
+    ? t("归档并开始新对话", "Archive and start new conversation")
+    : hasError
+      ? t("上下文整理异常", "Context compaction issue")
+      : context
+        ? t(
+            `上下文 ${tokensLabel} · 整理阈值 ${softLimitLabel}`,
+            `Context ${tokensLabel} · compact threshold ${softLimitLabel}`,
+          )
+        : t("上下文", "Context");
 
   const handleCompact = async () => {
     const targetTopicId = topicId;
@@ -162,71 +168,81 @@ export function TopicContextMenu({
           )}
         </Button>
         <Popover.Content placement="bottom end" className="w-[280px] max-w-[calc(100vw-24px)] motion-reduce:animate-none">
-          <Popover.Dialog ref={dialogRef} className="flex flex-col gap-3 outline-none">
-            <div className="flex items-center justify-between gap-2">
-              <Popover.Heading className="text-sm font-semibold text-foreground">
-                {t("上下文", "Context")}
-              </Popover.Heading>
-              {isCompacting && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-muted">
-                  <Spinner size="sm" aria-label={t("整理中", "Compacting")} />
-                  {t("整理中", "Compacting")}
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-baseline justify-between gap-2 text-sm">
-                <span className="text-muted">{t("当前占用", "Active")}</span>
-                <span className="font-medium text-foreground">
-                  {context
-                    ? t(`${tokensLabel} · 整理阈值 ${softLimitLabel}`, `${tokensLabel} · target ${softLimitLabel}`)
-                    : tokensLabel}
-                </span>
-              </div>
-              {context && (
-                <div className="flex items-baseline justify-between gap-2 text-xs">
-                  <span className="text-muted">{t("模型窗口", "Model window")}</span>
-                  <span className="text-muted">{windowLabel}</span>
+          <Popover.Dialog
+            ref={dialogRef}
+            aria-label={isAcpWithoutContext ? t("主会话操作", "Main conversation actions") : undefined}
+            className="flex flex-col gap-3 outline-none"
+          >
+            {!isAcpWithoutContext && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <Popover.Heading className="text-sm font-semibold text-foreground">
+                    {t("上下文", "Context")}
+                  </Popover.Heading>
+                  {isCompacting && (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-muted">
+                      <Spinner size="sm" aria-label={t("整理中", "Compacting")} />
+                      {t("整理中", "Compacting")}
+                    </span>
+                  )}
                 </div>
-              )}
-            </div>
 
-            {context?.compactionError && (
-              <Alert status="warning">
-                <Alert.Indicator />
-                <Alert.Content>
-                  <Alert.Description className="text-xs">{context.compactionError}</Alert.Description>
-                </Alert.Content>
-              </Alert>
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-baseline justify-between gap-2 text-sm">
+                    <span className="text-muted">{t("当前占用", "Active")}</span>
+                    <span className="font-medium text-foreground">
+                      {context
+                        ? t(`${tokensLabel} · 整理阈值 ${softLimitLabel}`, `${tokensLabel} · target ${softLimitLabel}`)
+                        : tokensLabel}
+                    </span>
+                  </div>
+                  {context && (
+                    <div className="flex items-baseline justify-between gap-2 text-xs">
+                      <span className="text-muted">{t("模型窗口", "Model window")}</span>
+                      <span className="text-muted">{windowLabel}</span>
+                    </div>
+                  )}
+                </div>
+
+                {context?.compactionError && (
+                  <Alert status="warning">
+                    <Alert.Indicator />
+                    <Alert.Content>
+                      <Alert.Description className="text-xs">{context.compactionError}</Alert.Description>
+                    </Alert.Content>
+                  </Alert>
+                )}
+
+                {feedback && (
+                  feedback.tone === "danger" ? (
+                    <Alert status="danger">
+                      <Alert.Indicator />
+                      <Alert.Content>
+                        <Alert.Description className="text-xs">{feedback.text}</Alert.Description>
+                      </Alert.Content>
+                    </Alert>
+                  ) : (
+                    <p className="text-xs text-muted">{feedback.text}</p>
+                  )
+                )}
+
+                <Separator />
+              </>
             )}
-
-            {feedback && (
-              feedback.tone === "danger" ? (
-                <Alert status="danger">
-                  <Alert.Indicator />
-                  <Alert.Content>
-                    <Alert.Description className="text-xs">{feedback.text}</Alert.Description>
-                  </Alert.Content>
-                </Alert>
-              ) : (
-                <p className="text-xs text-muted">{feedback.text}</p>
-              )
-            )}
-
-            <Separator />
 
             <div className="flex flex-col gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                className="w-full"
-                isDisabled={!connected || liveBusy || isCompacting || isArchivedTopic}
-                isPending={submitting}
-                onPress={() => void handleCompact()}
-              >
-                {t("整理上下文", "Compact context")}
-              </Button>
+              {!isAcpWithoutContext && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="w-full"
+                  isDisabled={!connected || liveBusy || isCompacting || isArchivedTopic}
+                  isPending={submitting}
+                  onPress={() => void handleCompact()}
+                >
+                  {t("整理上下文", "Compact context")}
+                </Button>
+              )}
               {isMasterTopic && (
                 <Button
                   size="sm"
@@ -239,7 +255,7 @@ export function TopicContextMenu({
                     setArchiveOpen(true);
                   }}
                 >
-                  {t("归档并开始新对话", "Archive & start fresh")}
+                  {t("归档并开始新对话", "Archive and start new conversation")}
                 </Button>
               )}
             </div>

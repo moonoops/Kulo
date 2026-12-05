@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
 import { Link, Tooltip } from "@heroui/react";
-import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, type ComponentProps, type ReactNode } from "react";
 import type { WebSource } from "@kulo/protocol";
 import { AssetImage, safeContentUrl, type PreviewableImage } from "./features/chat/asset-preview";
 import { CodeBlock } from "./features/chat/code-block";
@@ -90,18 +90,105 @@ function SourceCitationLink({
   </Tooltip>;
 }
 
-export function KuloMarkdown({
+const REF_DEF_RE = /^\s*\[[^\]]+\]:/m;
+const FOOTNOTE_RE = /\[\^/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+const LIST_LINE_RE = /^[ \t]*(?:[-+*]|\d+[.)])(?:[ \t]|$)/;
+const POTENTIAL_LIST_OR_INDENT_RE = /^(?:[ \t]+|[-+*](?:[ \t]|$)|\d+(?:[.)](?:[ \t]|$)|$))/;
+
+export function splitStreamingMarkdownBlocks(text: string): string[] | null {
+  if (!text.includes("\n\n") && !text.includes("\r\n\r\n")) return null;
+  if (REF_DEF_RE.test(text) || FOOTNOTE_RE.test(text)) return null;
+
+  const lines = text.split("\n");
+  const blocks: string[] = [];
+  let blockStart = 0;
+  let blockHasContent = false;
+  let blockIsList = false;
+  let pendingSplitEnd = -1;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const isBlank = /^[ \t]*$/.test(line);
+
+    if (fenceChar) {
+      const closeMatch = FENCE_CLOSE_RE.exec(line);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    if (isBlank) {
+      if (blockHasContent && pendingSplitEnd < 0) pendingSplitEnd = i;
+      continue;
+    }
+
+    if (pendingSplitEnd >= 0) {
+      const keepTogether = /^[ \t]+/.test(line) || (blockIsList && POTENTIAL_LIST_OR_INDENT_RE.test(line));
+      if (!keepTogether) {
+        blocks.push(lines.slice(blockStart, pendingSplitEnd).join("\n"));
+        blockStart = i;
+        blockHasContent = false;
+        blockIsList = false;
+      }
+      pendingSplitEnd = -1;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? "";
+      if (marker[0] === "~" || !info.includes("`")) {
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      }
+    }
+
+    if (!blockHasContent) {
+      blockHasContent = true;
+      blockIsList = LIST_LINE_RE.test(line);
+    } else if (LIST_LINE_RE.test(line)) {
+      blockIsList = true;
+    }
+  }
+
+  if (blocks.length === 0) return null;
+  blocks.push(lines.slice(blockStart).join("\n"));
+  return blocks;
+}
+
+const MemoizedMarkdownChunk = memo(function MemoizedMarkdownChunk({
+  text,
+  remarkPlugins,
+  components,
+}: {
+  text: string;
+  remarkPlugins: ComponentProps<typeof Markdown>["remarkPlugins"];
+  components: Components;
+}) {
+  return <Markdown skipHtml remarkPlugins={remarkPlugins} urlTransform={markdownUrlTransform} components={components}>{text}</Markdown>;
+});
+
+export const KuloMarkdown = memo(function KuloMarkdown({
   text,
   sources,
   highlightedSourceUrl,
   onHighlightSource,
   onPreviewImage,
+  streaming = false,
 }: {
   text: string;
   sources?: readonly WebSource[];
   highlightedSourceUrl?: string;
   onHighlightSource?: (url?: string) => void;
   onPreviewImage?: (image: PreviewableImage) => void;
+  streaming?: boolean;
 }) {
   const { language } = useI18n();
   const sourceMap = useMemo(() => {
@@ -153,8 +240,19 @@ export function KuloMarkdown({
     input: ({ checked }) => <span className="kulo-chat-task-mark" role="img" aria-label={checked ? tr("已完成", "Complete") : tr("未完成", "Incomplete")}>{checked ? "☑" : "☐"}</span>,
   }), [onPreviewImage, language, sourceMap]);
 
+  const streamingBlocks = useMemo(
+    () => (streaming ? (splitStreamingMarkdownBlocks(text) ?? [text]) : null),
+    [streaming, text],
+  );
+
   if (!text) return null;
   return <CitationHighlightContext.Provider value={highlightContext}>
-    <div className="kulo-chat-markdown"><Markdown skipHtml remarkPlugins={remarkPlugins} urlTransform={markdownUrlTransform} components={components}>{text}</Markdown></div>
+    <div className="kulo-chat-markdown">
+      {streamingBlocks
+        ? streamingBlocks.map((block, index) => (
+          <MemoizedMarkdownChunk key={index} text={block} remarkPlugins={remarkPlugins} components={components} />
+        ))
+        : <Markdown skipHtml remarkPlugins={remarkPlugins} urlTransform={markdownUrlTransform} components={components}>{text}</Markdown>}
+    </div>
   </CitationHighlightContext.Provider>;
-}
+});

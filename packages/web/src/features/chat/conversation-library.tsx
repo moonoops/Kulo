@@ -33,6 +33,8 @@ export function ConversationSearchDialog({ isOpen, onOpenChange, topicId, scopeK
   const [attempt, setAttempt] = useState(0);
   const request = useRef<AbortController | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const resultsListRef = useRef<HTMLDivElement>(null);
+  const composingRef = useRef(false);
   const needle = query.trim();
   useEffect(() => { setQuery(""); setPage({ items: [] }); setError(""); }, [scopeKey]);
   useEffect(() => {
@@ -73,13 +75,29 @@ export function ConversationSearchDialog({ isOpen, onOpenChange, topicId, scopeK
       <Modal.Header><Modal.Heading>{t("搜索对话", "Search conversations")}</Modal.Heading><Modal.CloseTrigger aria-label={t("关闭对话搜索", "Close conversation search")} /></Modal.Header>
       <Modal.Body className="kulo-conversation-library-body">
         <SearchField variant="secondary" className="kulo-context-field" aria-label={t("搜索标题或正文", "Search titles or messages")} value={query} onChange={setQuery} fullWidth>
-          <SearchField.Group><SearchField.SearchIcon /><SearchField.Input ref={input} autoFocus maxLength={256} placeholder={t("搜索标题或正文…", "Search titles or messages…")} /><SearchField.ClearButton aria-label={t("清空对话搜索", "Clear conversation search")} /></SearchField.Group>
+          <SearchField.Group><SearchField.SearchIcon /><SearchField.Input ref={input} autoFocus maxLength={256} placeholder={t("搜索标题或正文…", "Search titles or messages…")} onCompositionStart={() => { composingRef.current = true; }} onCompositionEnd={() => { composingRef.current = false; }} onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) return;
+            if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+              if (!loading && page.items.length > 0) {
+                event.preventDefault();
+                const first = page.items[0]!;
+                onOpenChange(false);
+                onNavigate({ topicId: first.topicId, messageId: first.messageId });
+              }
+            } else if (event.key === "ArrowDown" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+              const firstOption = resultsListRef.current?.querySelector<HTMLElement>('[role="option"]');
+              if (firstOption) {
+                event.preventDefault();
+                firstOption.focus();
+              }
+            }
+          }} /><SearchField.ClearButton aria-label={t("清空对话搜索", "Clear conversation search")} /></SearchField.Group>
         </SearchField>
         <div className="kulo-conversation-library-scope">
-          <Button size="sm" variant="ghost" aria-pressed={!currentOnly} onPress={() => setCurrentOnly(false)}>{t("全部对话", "All conversations")}</Button>
-          <Button size="sm" variant="ghost" aria-pressed={currentOnly} onPress={() => setCurrentOnly(true)}>{t("当前对话", "This conversation")}</Button>
+          <Button size="sm" variant={!currentOnly ? "secondary" : "ghost"} aria-pressed={!currentOnly} onPress={() => setCurrentOnly(false)}>{t("全部对话", "All conversations")}</Button>
+          <Button size="sm" variant={currentOnly ? "secondary" : "ghost"} aria-pressed={currentOnly} onPress={() => setCurrentOnly(true)}>{t("当前对话", "This conversation")}</Button>
         </div>
-        {page.items.length > 0 && <ListBox aria-label={t("对话搜索结果", "Conversation search results")} selectionMode="none" onAction={(selected) => {
+        {page.items.length > 0 && <ListBox ref={resultsListRef} aria-label={t("对话搜索结果", "Conversation search results")} selectionMode="none" onAction={(selected) => {
           const match = page.items.find((item) => key(item) === String(selected));
           if (match) { onOpenChange(false); onNavigate({ topicId: match.topicId, messageId: match.messageId }); }
         }}>{page.items.map((match) => <ListBox.Item key={key(match)} id={key(match)} textValue={`${match.topicTitle} ${match.excerpt}`}>

@@ -6,7 +6,7 @@ import {
   type Harness,
 } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
-import { escapeUntrustedText, type TicketCardView, type TicketRecord } from "@kulo/protocol";
+import { escapeUntrustedText, isMainBrainProviderId, type TicketCardView, type TicketRecord } from "@kulo/protocol";
 import { submitAutomaticChatInput } from "./chat-control.js";
 import type { KuloConnections } from "./connections.js";
 import type { HubComputerController } from "./hub-computer-controller.js";
@@ -14,6 +14,7 @@ import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
 import type { HubHostActions } from "./hub-host-actions.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import type { HubWatchdog } from "./hub-watchdog.js";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { KuloProjects, ProjectError } from "./projects.js";
 import {
@@ -24,6 +25,7 @@ import {
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
 import { isSettingsTopicDeleted, SettingsAssistantDoc } from "./settings-assistant.js";
+import { KuloSettingsDoc } from "./settings.js";
 import {
   CoordinatorEventEntry,
   getEffectiveWorkspaceDir,
@@ -214,22 +216,37 @@ export class TicketReconciler {
     const origin = await harness.conversation((ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) as ConversationId, BACKGROUND_CONTEXT);
     if (!origin) return;
     await harness.commit(async (tx) => {
+      const content = connectionManager.redact(
+        formatConnectionRequestMessage(JSON.stringify({ requestId: request.id, ticketId, connectionId: request.connectionId, reason: request.reason })),
+      );
+      const requestId = `kulo:connection-request:${request.id}`;
+      const entryData = {
+        eventKind: "connection_request" as const,
+        requestId: request.id,
+        ticketId,
+        connectionId: request.connectionId,
+        createdAt: Date.now(),
+      };
+      const settings = await tx.doc(KuloSettingsDoc);
+      const stateInTx = await tx.doc(KuloStateDoc);
+      if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), stateInTx)) {
+        const topicId = stateInTx.conversationToTopic?.[String(origin.id)];
+        const topic = topicId ? stateInTx.topics?.[topicId] : undefined;
+        if (topic && (topic.deletedAt !== undefined || topic.archived)) return undefined;
+        if (await tx.submissionByRequest(origin.id, requestId)) return undefined;
+        return origin.submit(tx, {
+          type: "write",
+          requestId,
+          entry: buildContextOnlyWriteEntry(content, CoordinatorEventEntry.kind, entryData),
+        });
+      }
       await injectEventToolsInTx(tx, origin.id, ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"]);
       return submitAutomaticChatInput(tx, origin, {
         type: "input",
-        content: connectionManager.redact(formatConnectionRequestMessage(JSON.stringify({ requestId: request.id, ticketId, connectionId: request.connectionId, reason: request.reason }))),
+        content,
         whenBusy: "followUp",
-        requestId: `kulo:connection-request:${request.id}`,
-        entry: {
-          kind: CoordinatorEventEntry.kind,
-          data: {
-            eventKind: "connection_request",
-            requestId: request.id,
-            ticketId,
-            connectionId: request.connectionId,
-            createdAt: Date.now(),
-          },
-        },
+        requestId,
+        entry: { kind: CoordinatorEventEntry.kind, data: entryData },
       });
     }, BACKGROUND_CONTEXT);
     await runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
@@ -358,24 +375,37 @@ export class TicketReconciler {
         if (origin) {
           await ports.ensureTopicWatchedByConversation(Number(origin.id), context);
           await harness.commit(async (tx) => {
+            const content = isBlockedCoordinatorWait
+              ? formatWorkerRelayMessage({
+                  ticketId, title: current.title, role: current.role,
+                  report: report ?? { state: "blocked", summary: question, question, at: Date.now() },
+                })
+              : `[KULO_WORKER_RELAY]\nTicket ${escapeUntrustedText(ticket.title)} is waiting on user confirmation: ${escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`;
+            const requestId = isBlockedCoordinatorWait ? `kulo:relay:${ticketId}:${epoch}` : `kulo:wait-user:${ticketId}:${epoch}`;
+            const relayData = {
+              ticketId, title: current.title, role: current.role, state: "blocked" as const,
+              summary: report?.summary ?? question, question, deliverable: report?.deliverable ?? null,
+            };
+            const settings = await tx.doc(KuloSettingsDoc);
+            const stateInTx = await tx.doc(KuloStateDoc);
+            if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), stateInTx)) {
+              const topicId = stateInTx.conversationToTopic?.[String(origin.id)];
+              const topic = topicId ? stateInTx.topics?.[topicId] : undefined;
+              if (topic && (topic.deletedAt !== undefined || topic.archived)) return undefined;
+              if (await tx.submissionByRequest(origin.id, requestId)) return undefined;
+              return origin.submit(tx, {
+                type: "write",
+                requestId,
+                entry: buildContextOnlyWriteEntry(content, CoordinatorEventEntry.kind, relayData),
+              });
+            }
             if (isBlockedCoordinatorWait) await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_ticket_ask_user"]);
             return submitAutomaticChatInput(tx, origin, {
               type: "input",
-              content: isBlockedCoordinatorWait
-                ? formatWorkerRelayMessage({
-                    ticketId, title: current.title, role: current.role,
-                    report: report ?? { state: "blocked", summary: question, question, at: Date.now() },
-                  })
-                : `[KULO_WORKER_RELAY]\nTicket ${escapeUntrustedText(ticket.title)} is waiting on user confirmation: ${escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`,
+              content,
               whenBusy: "followUp",
-              requestId: isBlockedCoordinatorWait ? `kulo:relay:${ticketId}:${epoch}` : `kulo:wait-user:${ticketId}:${epoch}`,
-              entry: {
-                kind: WorkerRelayEntry.kind,
-                data: {
-                  ticketId, title: current.title, role: current.role, state: "blocked",
-                  summary: report?.summary ?? question, question, deliverable: report?.deliverable ?? null,
-                },
-              },
+              requestId,
+              entry: { kind: WorkerRelayEntry.kind, data: relayData },
             });
           }, context);
         }

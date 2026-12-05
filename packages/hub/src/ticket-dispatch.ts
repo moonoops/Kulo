@@ -40,30 +40,40 @@ import {
   androidTargetsOf,
   areTicketDevicesOnline,
   checkDispatchAdmission,
+  isTrustedManualDispatch,
   slugifyDispatchTitle,
   type DispatchAgentEnvPlan,
   type DispatchDomainPlan,
   type DispatchSourceContext,
+  type DispatchTicketInput,
   type ResolvedDispatchWorkspace,
 } from "./ticket-dispatch-plan.js";
 import { validateReviewTargetTicket } from "./ticket-review-pack.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
-import type { DispatchTicketParams } from "./tools-router.js";
 import type { KuloUploadStore } from "./uploads.js";
 
 export {
+  MAX_ORIGIN_TURN_INPUT_ENTRY_IDS,
   androidTargetsOf,
   areTicketDevicesOnline,
   checkDispatchAdmission,
+  collectPriorUserTurns,
   findPendingMergeBlocker,
+  hasModelDispatchOrigin,
+  isModelDispatch,
+  isTrustedManualDispatch,
+  normalizeModelOriginTurn,
   parseDispatchSchedule,
   resolveDispatchAgentAndEnv,
   resolveDispatchDomain,
   resolveDispatchWorkspaceAndModel,
+  selectOriginTurnControlInputs,
   slugifyDispatchTitle,
   type DispatchAgentEnvPlan,
   type DispatchDomainPlan,
   type DispatchSourceContext,
+  type DispatchTicketInput,
+  type ModelOriginTurn,
   type ResolvedDispatchWorkspace,
 } from "./ticket-dispatch-plan.js";
 
@@ -121,7 +131,7 @@ export interface AdmitDispatchOutcome {
 export async function admitDispatchInTx(
   tx: Tx,
   input: {
-    params: Readonly<DispatchTicketParams>;
+    params: Readonly<DispatchTicketInput>;
     originConversationId: number;
     originIsSettings: boolean;
     modelDispatch: boolean;
@@ -212,7 +222,7 @@ export async function admitDispatchInTx(
     workspaceMode: params.workspaceMode,
     projectId: project?.id,
     envId: routingEnv,
-    trustedManual: params.originToolTaskId === undefined,
+    trustedManual: isTrustedManualDispatch(params),
   });
   const currentResolvedRole = resolveRoleOrDirectClient(roleId, currentRoles, currentExternalClients, settings.presentation.language);
   if (currentRouting.role !== roleId || !isDeepStrictEqual(currentResolvedRole, rolePreset)) {

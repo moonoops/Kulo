@@ -79,7 +79,7 @@ export class PushCoordinator {
     if (this.#closed) return;
     const { store } = this.#options.apnsRuntime;
     this.#options.broadcastPushConfigUpdated({
-      updatedAt: this.#now(), pushRelayEnabled: store.relayStore.enabled, directReady: !!store.getCredentials(),
+      updatedAt: this.#now(), pushRelayEnabled: store.relayStore.enabled, directReady: false,
     });
   }
 

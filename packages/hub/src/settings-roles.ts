@@ -7,22 +7,26 @@ import {
   isBlockedCustomAcpExecutableName,
   isBundledClaudeSdkExecutable,
   isConversationModel,
+  isMainBrainProviderId,
   isPersonalExternalAgentKind,
   isValidCustomAcpAgentRef,
   resolveExternalModelEffortPolicy,
   validateCustomAcpArgs,
   type BuiltinThinkingEffort,
+  type CompactionConfig,
   type CustomModelConfig,
   type ExternalAgentBinding,
   type ExternalAgentModelInfo,
   type ExternalClientConnection,
+  type MainBrainConfig,
   type ModelGatewayConfig,
   type RoleEscalationModel,
   type RolePreset,
   type RoleThinkingEffort,
+  type ThinkingEffort,
 } from "@kulo/protocol";
 import { AgentRoutingError, assertAgentDefaultScopes, normalizeAgentDispatchPolicy } from "./agent-routing.js";
-import { parseThinking } from "./config.js";
+import { DEFAULT_COMPACTION_CONFIG, parseThinking } from "./config.js";
 import { SettingsUpdateError } from "./settings-executor.js";
 
 export const VALID_THINKING_KEYS: readonly BuiltinThinkingEffort[] = [
@@ -123,11 +127,120 @@ export function isValidThinkingSelection(model: CustomModelConfig | undefined, s
     : VALID_THINKING_KEYS.includes(selection as BuiltinThinkingEffort);
 }
 
+export function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+export function normalizeCompactionConfig(raw: unknown, fallback = DEFAULT_COMPACTION_CONFIG): CompactionConfig {
+  if (!raw || typeof raw !== "object") return { ...fallback };
+  const obj = raw as Record<string, unknown>;
+  return {
+    enabled: obj.enabled !== undefined ? Boolean(obj.enabled) : fallback.enabled,
+    reserveTokens: clampInt(obj.reserveTokens, fallback.reserveTokens, 1024, 256_000),
+    keepRecentTokens: clampInt(obj.keepRecentTokens, fallback.keepRecentTokens, 2048, 512_000),
+    backgroundTokens: clampInt(obj.backgroundTokens, fallback.backgroundTokens, 4096, 1_000_000),
+  };
+}
+
+export function parseMainBrainConfig(raw: unknown): MainBrainConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new SettingsUpdateError(400, "主对话模型配置无效。");
+  }
+  const rec = raw as Record<string, unknown>;
+  if (Object.keys(rec).some((key) => key !== "provider" && key !== "modelId" && key !== "thinkingLevel")) {
+    throw new SettingsUpdateError(400, "主对话模型配置包含无效字段。");
+  }
+  const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
+  if (!isMainBrainProviderId(provider)) {
+    throw new SettingsUpdateError(400, "不支持的主对话模型供应商。");
+  }
+  const modelId = typeof rec.modelId === "string" ? rec.modelId.trim() : "";
+  if (!modelId || modelId.length > 200 || /[\x00-\x1f\x7f]/.test(modelId)) {
+    throw new SettingsUpdateError(400, "请填写有效的主对话模型 ID。");
+  }
+  let thinkingLevel: ThinkingEffort = "medium";
+  if (rec.thinkingLevel !== undefined) {
+    if (typeof rec.thinkingLevel !== "string") {
+      throw new SettingsUpdateError(400, "主对话模型的思考强度无效。");
+    }
+    const trimmed = rec.thinkingLevel.trim();
+    if (!trimmed || trimmed === "auto" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(trimmed)) {
+      throw new SettingsUpdateError(400, "主对话模型的思考强度无效。");
+    }
+    thinkingLevel = trimmed as ThinkingEffort;
+  }
+  return { provider, modelId, thinkingLevel };
+}
+
+export function validateMainBrainConfig(
+  mainBrain: MainBrainConfig | undefined,
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+): void {
+  if (!mainBrain) return;
+  const parsed = parseMainBrainConfig(mainBrain)!;
+  const antigravityClients = Object.values(externalClients ?? {}).filter(
+    (client) => client.kind === "antigravity",
+  );
+  if (antigravityClients.length === 0) {
+    throw new SettingsUpdateError(400, "请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。");
+  }
+  if (!antigravityClients.some((client) => (client.models?.length ?? 0) > 0)) return;
+  const matchedPairs = antigravityClients.flatMap((client) => {
+    const model = (client.models ?? []).find((item) => item.id === parsed.modelId);
+    return model ? [{ client, model }] : [];
+  });
+  if (matchedPairs.length === 0) {
+    throw new SettingsUpdateError(400, `Antigravity 客户端中不存在模型「${parsed.modelId}」。`);
+  }
+  let hasUnknown = false;
+  let hasSupported = false;
+  const supportedEfforts = new Set<string>();
+  for (const { client, model } of matchedPairs) {
+    const policy = resolveExternalModelEffortPolicy(model, "antigravity", client.models);
+    if (policy.capability === "supported") {
+      hasSupported = true;
+      for (const effort of policy.efforts) supportedEfforts.add(effort);
+    } else if (policy.capability === "unknown") {
+      hasUnknown = true;
+    }
+  }
+  if (hasSupported && !hasUnknown && !supportedEfforts.has(parsed.thinkingLevel)) {
+    throw new SettingsUpdateError(400, `模型「${parsed.modelId}」不支持思考强度「${parsed.thinkingLevel}」。`);
+  }
+  if (!hasSupported && !hasUnknown && parsed.thinkingLevel !== "off") {
+    throw new SettingsUpdateError(400, `模型「${parsed.modelId}」不支持思考强度「${parsed.thinkingLevel}」。`);
+  }
+}
+
+export function resolveMainBrainBlockUpdate(
+  val: Record<string, unknown>,
+  prevMainBrain: MainBrainConfig | undefined,
+  externalClients?: Readonly<Record<string, ExternalClientConnection>>,
+): MainBrainConfig | undefined {
+  const hasMainBrain = Object.hasOwn(val, "mainBrain");
+  const switchingDefaultModel = val.defaultProvider !== undefined || val.defaultModel !== undefined;
+  const nextMainBrain = hasMainBrain
+    ? parseMainBrainConfig(val.mainBrain)
+    : switchingDefaultModel
+      ? undefined
+      : prevMainBrain;
+  if (nextMainBrain && (!prevMainBrain || !isDeepStrictEqual(nextMainBrain, prevMainBrain))) {
+    validateMainBrainConfig(nextMainBrain, externalClients);
+  }
+  return nextMainBrain;
+}
+
 export function assertConversationModelSelection(
   config: ModelGatewayConfig,
   provider: string | undefined,
   modelId: string,
 ): void {
+  if (isMainBrainProviderId(provider)) {
+    throw new SettingsUpdateError(400, "主对话引擎不能直接设为默认 API 供应商，请使用 mainBrain 配置。");
+  }
   if (!modelId) return;
   const candidate = configuredModel(config, provider, modelId) ?? { id: modelId };
   const purpose = inferModelPurpose(candidate);

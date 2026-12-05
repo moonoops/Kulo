@@ -3,10 +3,10 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import {
   defineDoc, defineExtension, defineTask, InboxDoc, LiveDoc,
   type ConversationHandle, type ConversationId, type Cursor, type Harness, type JsonObject,
-  type RunningTask, type TaskId, type TaskRuntime, type Tx,
+  type RunningTask, type SubmissionId, type TaskId, type TaskRuntime, type Tx,
 } from "@earendil-works/pi-durable";
 import {
-  buildMainCheckinOccurrenceKey, escapeUntrustedText, MainCheckinCreateInputSchema,
+  buildMainCheckinOccurrenceKey, escapeUntrustedText, isMainBrainProviderId, MainCheckinCreateInputSchema,
   MainCheckinSchema, MainCheckinUpdateInputSchema, safeJsonForXmlTag,
   type MainCheckin, type MainCheckinCreateInput, type MainCheckinDomain, type MainCheckinOutcome,
   type MainCheckinPausedReason, type MainCheckinScheduleSpec, type MainCheckinUpdateInput,
@@ -14,6 +14,8 @@ import {
 import { AssistantDoc, isAssistantSourceEnabled } from "./assistant-state.js";
 import { computeQuietHoursEndAfter } from "./assistant-watch-rules.js";
 import { submitAutomaticChatInput } from "./chat-control.js";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { KuloSettingsDoc } from "./settings.js";
 import { CoordinatorEventEntry, KuloStateDoc, type KuloDurableState } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 
@@ -413,7 +415,6 @@ export class MainCheckinScheduler {
       if (!prepared.conversation || prepared.conversation.id !== id) return pause("topic_deleted");
       if (!this.#canRun()) return sleep(now + 30_000, checkpoint);
       const health = record.domain === "health";
-      if (health) await injectEventToolsInTx(tx, id, ["kulo_apple_health", "kulo_ui_diagram"]);
       const sanitize = (text: string) => escapeUntrustedText(this.redact(text));
       const envelope = [
         "[KULO_MAIN_CHECKIN]",
@@ -422,13 +423,27 @@ export class MainCheckinScheduler {
         ...(health ? ["Read current data with the read-only kulo_apple_health tool before evaluating the instruction."] : []),
         "If nothing warrants notifying the owner, reply only [COORDINATOR_OK] silently.",
       ].join("\n");
-      const submissionId = await submitAutomaticChatInput(tx, prepared.conversation, {
-        type: "input", whenBusy: "followUp", requestId: `kulo:main-checkin:${occurrenceKey}`, content: envelope,
-        entry: { kind: CoordinatorEventEntry.kind, data: {
-          eventKind: "main_scheduled_checkin", wakeId: `checkin:${occurrenceKey}`, wakeUrgency: "normal",
-          checkinId: record.id, checkinDomain: record.domain, privateContext: health, createdAt: now,
-        } },
-      });
+      const requestId = `kulo:main-checkin:${occurrenceKey}`;
+      const entryData = {
+        eventKind: "main_scheduled_checkin" as const, wakeId: `checkin:${occurrenceKey}`, wakeUrgency: "normal" as const,
+        checkinId: record.id, checkinDomain: record.domain, privateContext: health, createdAt: now,
+      };
+      const settings = await tx.doc(KuloSettingsDoc);
+      let submissionId: SubmissionId | undefined;
+      if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(id), state)) {
+        if (!(await tx.submissionByRequest(prepared.conversation.id, requestId))) {
+          submissionId = await prepared.conversation.submit(tx, {
+            type: "write", requestId,
+            entry: buildContextOnlyWriteEntry(envelope, CoordinatorEventEntry.kind, entryData),
+          });
+        }
+      } else {
+        if (health) await injectEventToolsInTx(tx, id, ["kulo_apple_health", "kulo_ui_diagram"]);
+        submissionId = await submitAutomaticChatInput(tx, prepared.conversation, {
+          type: "input", whenBusy: "followUp", requestId, content: envelope,
+          entry: { kind: CoordinatorEventEntry.kind, data: entryData },
+        });
+      }
       record.lastDeliveredOccurrenceKey = occurrenceKey;
       delivered = submissionId !== undefined;
       return advance(delivered ? "completed" : "failed");

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { AssistantEntry, ToolResultEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import { isRecoveryInputBoundary, WorkerRecoveryEntry } from "./state.js";
+import { TurnAbortedEntry } from "./turn-aborted.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 
 const hash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -20,6 +21,12 @@ export function resolveResponseContext(entries: readonly EntryRecord[]): { respo
       calls.clear();
       legacyAssets.clear();
       recovering = WorkerRecoveryEntry.is(entry);
+      continue;
+    }
+    if (TurnAbortedEntry.is(entry)) {
+      currentResponseId = undefined;
+      calls.clear();
+      legacyAssets.clear();
       continue;
     }
     if (recovering) continue;

@@ -76,17 +76,23 @@ function detectHardwareModel(): string | undefined {
   return detected;
 }
 
+let cachedStaticInfo: Omit<DeviceSystemInfo, "hostname" | "ips"> | undefined;
+
 export function collectDeviceSystemInfo(): DeviceSystemInfo {
-  const ips = collectDeviceIps();
-  const model = detectHardwareModel();
+  if (!cachedStaticInfo) {
+    const model = detectHardwareModel();
+    cachedStaticInfo = {
+      platform: os.platform(),
+      arch: os.arch(),
+      release: os.release(),
+      cpu: os.cpus()[0]?.model ?? "",
+      memoryBytes: os.totalmem(),
+      ...(model ? { model } : {}),
+    };
+  }
   return {
     hostname: os.hostname(),
-    platform: os.platform(),
-    arch: os.arch(),
-    release: os.release(),
-    cpu: os.cpus()[0]?.model ?? "",
-    memoryBytes: os.totalmem(),
-    ips,
-    ...(model ? { model } : {}),
+    ...cachedStaticInfo,
+    ips: collectDeviceIps(),
   };
 }

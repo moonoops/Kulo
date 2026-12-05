@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
@@ -12,7 +12,7 @@ import { buildPiEnvRegistration, PUSH_V2_SYNC_CAPABILITY } from "../packages/env
 import { buildCoreStateProtectedPaths, createTrustedWorkerSession, KULO_CORE_STATE_SENSITIVE_NAMES } from "../packages/env/src/trusted-execution.js";
 import { ApnsRelayStore, apnsDeviceVaultRef, resolvePushRelayOrigin } from "../packages/hub/src/apns-relay-store.js";
 import { createApnsRuntime, type ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
-import type { ApnsSender } from "../packages/hub/src/apns-sender.js";
+import type { ApnsRelaySendInput, ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
 import { applyReplicaForPromotion, resolveClusterPaths } from "../packages/hub/src/cluster-lifecycle.js";
 import { APNS_HEALTH_MANIFEST_RESOURCE, manifestEnvelopeResource, readApnsDevicesVersion, requiredSnapshotCapabilities } from "../packages/hub/src/cluster-sync-extras.js";
 import {
@@ -326,13 +326,13 @@ function connectionStores(vault: LocalConnectionVault) {
 }
 
 async function pushRuntime(localVault: ApnsRuntimeOptions["connectionManager"]["localVault"], relayStore?: ApnsRelayStore) {
-  const send = vi.fn<ApnsSender["send"]>(async () => ({ ok: true, status: 200 }));
+  const send = vi.fn(async (_input: ApnsRelaySendInput): Promise<ApnsRelaySendResult> => ({ ok: true, status: 200 }));
   const isMobilePrincipal = (id: string) => id === deviceId || id === retainedDeviceId;
   const devices = { enabled: true, localNodeId: "host", authenticateClient: () => undefined,
     isLocalPrincipal: (id: string) => id === "host", isMobilePrincipal,
     isActivePairedPrincipal: isMobilePrincipal, isSshPrincipal: () => false };
   const runtime = createApnsRuntime({
-    stateDir: root, hubId: "hub", devices, relayStore, sender: { send, close: vi.fn(), rotate: vi.fn() },
+    stateDir: root, hubId: "hub", devices, relayStore, relaySender: { send, close: vi.fn(), rotate: vi.fn() },
     connectionManager: { localVault, rememberSecrets: vi.fn(), redact: text => text },
     getCurrentTicketBoard: () => ({ tickets: [] }), listTopics: async () => [], isHandoverBarrierActive: () => false,
     getSettings: () => ({ blocks: { presentation: { value: { agentName: "Test" } } } }),
@@ -360,22 +360,19 @@ function directOnlyVault(vault: LocalConnectionVault) {
 }
 
 describe("APNs registration and delivery state across vault transitions", () => {
-  it.each([false, true])("collects the key orphaned by a direct 410 during lock with same-ID re-registration %s", async reRegister => {
+  it.each([false, true])("collects the key orphaned by deferred unpair removal during lock with same-ID re-registration %s", async reRegister => {
     const { vault, localVault, lock, unlock } = lockablePushVault();
-    const { runtime, store, device, send } = await pushRuntime(localVault);
-    const privateKeyPem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    await store.saveConfig({ enabled: true, keyId: "A123456789", teamId: "B123456789", privateKeyPem });
+    const { runtime, store, device } = await pushRuntime(localVault);
+    await store.saveConfig({ pushRelayEnabled: true });
     const key = registration();
     const retainedKey = registration("tablet");
     await store.registerDevice(retainedDeviceId, { ...device, apnsToken: randomBytes(32).toString("hex"), e2ee: retainedKey }, { protocolVersion: 2 });
     await store.registerDevice(deviceId, { ...device, e2ee: key, tokenGeneration: 1 }, { protocolVersion: 2 });
-    const initialGeneration = store.getDevice(deviceId)!.tokenGeneration;
     await store.registerDevice(deviceId, { ...device, tokenGeneration: 2 }, { protocolVersion: 2 });
     store.updateDeviceState(deviceId, { pendingBadgeCount: 4 });
     const rows = () => JSON.parse(fs.readFileSync(path.join(root, devicesFile), "utf8")).devices;
     const encrypted = fs.readFileSync(vault.filePath);
     lock();
-    expect(await store.removeIfMatches(deviceId, device.apnsToken, initialGeneration)).toBe(false);
     await expect(store.removeDevice(deviceId)).rejects.toMatchObject({ code: "connection_vault_locked" });
     expect(rows()[deviceId].e2ee.kid).toBe(key.kid);
     const removeKey = store.relayStore.deleteDeviceKey.bind(store.relayStore);
@@ -384,8 +381,7 @@ describe("APNs registration and delivery state across vault transitions", () => 
       return removeKey(id);
     });
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    send.mockResolvedValueOnce({ ok: false, status: 410, reason: "Unregistered" });
-    expect((await runtime.sendTestPush({ deviceId })).results[0]).toMatchObject({ deviceId, status: 410, reason: "Unregistered" });
+    await runtime.onDeviceRemoved(deviceId);
     expect(rows()[deviceId]).toBeUndefined();
     expect(store.getDevice(deviceId)).toBeUndefined();
     expect(warning.mock.calls).toEqual([["APNs device key cleanup deferred until vault unlock."]]);
@@ -397,7 +393,6 @@ describe("APNs registration and delivery state across vault transitions", () => 
     await runtime.reloadFromDisk();
     expect(await vault.get(deviceRef)).toBeUndefined();
     expect(await vault.get(apnsDeviceVaultRef(retainedDeviceId))).toEqual(storedKey(retainedKey));
-    expect(await vault.refs()).toContain("apns:auth-key");
     expect(store.getDevice(deviceId)?.apnsToken).toBe(reRegister ? replacement.apnsToken : undefined);
     if (reRegister) {
       await expect(store.registerDevice(deviceId, { ...replacement, e2ee: registration("new-kid", 1) }, { protocolVersion: 2 }))
@@ -484,15 +479,20 @@ describe("APNs registration and delivery state across vault transitions", () => 
     expect(store.getConfigView(true).vaultError).toBeUndefined();
   });
 
-  it("retains direct vault availability and reads direct error counts from older caches without a route", async () => {
+  it("preserves contentPreview when upgrading from a legacy apns-config.json containing direct APNs metadata", async () => {
     const { vault } = vaultFixture();
-    const { store, device } = await pushRuntime(directOnlyVault(vault));
-    await store.registerDevice(deviceId, device);
-    store.updateDeviceState(deviceId, { consecutiveBadTokenErrors: 1 });
-    await store.reloadFromDisk();
-    expect(store.relayStore.vaultAvailable).toBe(false);
-    expect(store.getConfigView(true)).toMatchObject({ vaultAvailable: true, vaultError: undefined });
-    expect(store.getDeviceState(deviceId)).toMatchObject({ consecutiveBadTokenErrors: 1, badTokenRoute: "direct" });
+    writeJson(root, "apns-config.json", {
+      version: 1, enabled: true, keyId: "A123456789", teamId: "B123456789",
+      bundleId: "io.kulo.app", keyScope: "both", contentPreview: "full",
+      keyFingerprint: "0123456789ab", proxyUrl: "https://proxy.example.test", hasProxyAuth: false, updatedAt: 1000,
+    });
+    const { store } = await pushRuntime(vault);
+    expect(store.getConfigView(true)).toMatchObject({ contentPreview: "full", pushRelayEnabled: false, vaultAvailable: true });
+    await store.saveConfig({ contentPreview: "none" });
+    const rewritten = JSON.parse(fs.readFileSync(path.join(root, "apns-config.json"), "utf8"));
+    expect(rewritten).toMatchObject({ version: 1, contentPreview: "none" });
+    expect(rewritten).not.toHaveProperty("keyId");
+    expect(rewritten).not.toHaveProperty("proxyUrl");
   });
 });
 

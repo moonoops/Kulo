@@ -42,6 +42,7 @@ export interface HostPathCheck {
   status: "file" | "directory" | "symlink" | "missing" | "denied" | "error";
   entries?: string[];
   truncated?: boolean;
+  protectedEntriesOmitted?: boolean;
 }
 
 export interface HostActionStepResult {

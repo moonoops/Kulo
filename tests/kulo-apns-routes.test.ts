@@ -2,22 +2,25 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { Socket } from "node:net";
 import { TLSSocket } from "node:tls";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
-  ApnsPushConfigViewSchema, MOBILE_HUB_CAPABILITIES, MobilePushRegisterRequestSchema,
+  ApnsPushConfigViewSchema, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, MOBILE_HUB_CAPABILITIES,
+  MobilePushRegisterRequestSchema, PushE2eeInnerPayloadSchema,
   type ApnsPushConfigView, type ApnsTestPushResponse, type HubToClientMessage, type MobileInvitation,
-  type MobileInvitationData, type MobilePairingProfile, type MobilePushRegisterResponse, type MobilePushStatusView,
+  type MobileInvitationData, type MobilePairingProfile, type MobilePushE2eeRegistration,
+  type MobilePushRegisterResponse, type MobilePushRelayRegistration, type MobilePushStatusView,
+  type PushRelaySendRequest,
 } from "@kulo/protocol";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { startKuloHubServer } from "../packages/hub/src/server.js";
-import { ApnsSender } from "../packages/hub/src/apns-sender.js";
+import { ApnsRelaySender } from "../packages/hub/src/apns-relay-sender.js";
 import { ApnsStore } from "../packages/hub/src/apns-store.js";
 import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import { ConnectionVaultError } from "../packages/hub/src/connection-vault-errors.js";
@@ -31,17 +34,31 @@ const registration = MobilePushRegisterRequestSchema.parse(JSON.parse(
   fs.readFileSync(new URL("../packages/protocol/fixtures/apns-register.json", import.meta.url), "utf8"),
 ));
 const cleanups: Array<() => void | Promise<void>> = [];
-const keyId = "A123456789", teamId = "B123456789", bundleId = "io.kulo.app";
-const credentials = () => ({
-  keyId, teamId, bundleId, enabled: true,
-  privateKeyPem: generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-});
 
-beforeEach(() => {
-  for (const key of ["KEY_ID", "TEAM_ID", "BUNDLE_ID", "PRIVATE_KEY_PEM", "PRIVATE_KEY_PATH", "PROXY_URL"]) {
-    vi.stubEnv("KULO_APNS_" + key, undefined);
-  }
-});
+function relayGrant(tag: string, grantGeneration = 1, expiresAt = Date.now() + 90 * 86_400_000): MobilePushRelayRegistration {
+  return {
+    origin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN,
+    relayToken: "kpr1.routes." + createHash("sha384").update(tag + "/" + grantGeneration).digest("base64url"),
+    grantGeneration,
+    expiresAt,
+  };
+}
+function relayKey(tag: string, keyVersion = 1): MobilePushE2eeRegistration {
+  return {
+    kid: "kid-" + tag + "-" + keyVersion,
+    keyVersion,
+    pushKeyB64Url: createHash("sha256").update("push-key/" + tag + "/" + keyVersion).digest("base64url"),
+  };
+}
+function openInner(request: PushRelaySendRequest, key: MobilePushE2eeRegistration) {
+  const enc = request.enc!;
+  const sealed = Buffer.from(enc.ct, "base64url");
+  const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key.pushKeyB64Url, "base64url"), Buffer.from(enc.iv, "base64url"));
+  decipher.setAAD(Buffer.from(["kulo.push.e2ee.v1", enc.kid, String(enc.kv), request.notificationId, request.collapseIdHash].join("\0")));
+  decipher.setAuthTag(sealed.subarray(-16));
+  return PushE2eeInnerPayloadSchema.parse(JSON.parse(Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).toString("utf8")));
+}
+
 afterEach(async () => {
   try { for (const close of cleanups.splice(0).reverse()) await close(); }
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
@@ -81,8 +98,6 @@ async function fixture() {
       id, name: id, kind: id === "ssh" ? "ssh" : "reverse-ws", rootDir: "", pairedAt: Date.now(), clientToken, envToken: randomUUID(),
     })),
   }), { mode: 0o600 });
-  // Exercise the real upstream auth check with its per-instance connector credential.
-  // The native binary has its own TLS integration suite and is optional in worktrees.
   let connectorToken = "";
   const status: MobileConnectorStatus = { hubId, spkiSHA256: "a".repeat(64),
     candidates: [{ route: "lan", origin: "https://192.0.2.10:7789" }],
@@ -92,7 +107,7 @@ async function fixture() {
     connectorToken = this.token;
     return status;
   });
-  const delivered = vi.spyOn(ApnsSender.prototype, "send").mockImplementation(async () => ({ ok: true, status: 200, apnsId: randomUUID() }));
+  const delivered = vi.spyOn(ApnsRelaySender.prototype, "send").mockImplementation(async () => ({ ok: true, status: 200, apnsId: randomUUID() }));
   const hub = await openTestHub({ config: { stateDir, identityDir: path.join(stateDir, "identity"), authToken: HUB_TEST_ADMIN_TOKEN,
     enableLocalEnv: false, memory: { enabled: false } } });
   cleanups.push(() => hub.close());
@@ -136,8 +151,8 @@ describe("APNs HTTP routes", () => {
     await json(f.mobile(phone, "status", "GET", undefined, { "x-real-ip": "192.0.2.5" }), 403);
     await json(f.mobile(phone, "register", "POST", registration, { "sec-fetch-site": "cross-site" }), 403);
     await json(f.mobile(phone, "test", "POST", {}, { origin: "https://example.test" }), 403);
-    for (const method of ["GET", "PUT", "DELETE"]) {
-      const body = method === "PUT" ? { enabled: false } : undefined;
+    for (const method of ["GET", "PUT"]) {
+      const body = method === "PUT" ? { pushRelayEnabled: false } : undefined;
       expect(await json(f.mobile(phone, "config", method, body), 403)).toMatchObject({ code: "device_owner_control_required" });
       expect(await json(f.push("config", method, body, f.clientTokens.ssh), 403)).toMatchObject({ code: "device_owner_control_required" });
       await json(f.push("config?token=" + HUB_TEST_ADMIN_TOKEN, method, body, ""), 403);
@@ -155,64 +170,65 @@ describe("APNs HTTP routes", () => {
     await json(f.mobile(phone, "register", "POST", { ...registration, deviceId: "other" }), 400);
     await json(f.mobile(phone, "register", "POST", { ...registration, apnsToken: "short" }), 400);
     await json(f.mobile(phone, "register", "POST", { ...registration, appVersion: "x".repeat(16 * 1024) }), 413);
-    await json(f.push("config", "PUT", { privateKeyPem: "x".repeat(32 * 1024) }), 413);
+    await json(f.push("config", "PUT", { contentPreview: "x".repeat(16 * 1024) }), 413);
     await json(f.push("config", "POST", {}), 405);
+    await json(f.push("config", "DELETE"), 405);
   });
 
-  it("validates PKCS#8 P-256 keys, redacts proxy credentials, and returns only the public configuration", async () => {
+  it("saves official relay toggle and preview mode, and rejects legacy direct APNs credential fields", async () => {
     const f = await fixture();
-    expect(await json(f.push("config"))).toMatchObject({ configured: false, ready: false, contentPreview: "title", keyScope: "both" });
-    const body = credentials();
-    const wrongKey = generateKeyPairSync("ec", { namedCurve: "secp384r1" }).privateKey;
-    const rsaKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
-    for (const privateKeyPem of ["invalid", wrongKey.export({ format: "pem", type: "pkcs8" }), rsaKey.export({ format: "pem", type: "pkcs8" }),
-      wrongKey.export({ format: "pem", type: "sec1" })]) {
-      expect(await json(f.push("config", "PUT", { ...body, privateKeyPem }), 400)).toMatchObject({ code: "invalid_apns_credentials" });
+    expect(await json(f.push("config"))).toMatchObject({
+      canManageApnsCredentials: true, contentPreview: "title", vaultAvailable: true,
+      pushRelayEnabled: false, relayPolicy: { enabled: false }, registeredDevices: [],
+    });
+    for (const bad of [
+      { enabled: true },
+      { keyId: "A123456789", teamId: "B123456789" },
+      { privateKeyPem: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----" },
+      { proxyUrl: "http://proxy.example.test:3128" },
+      { contentPreview: "invalid" },
+    ]) {
+      expect(await json(f.push("config", "PUT", bad), 400)).toMatchObject({ code: "invalid_apns_request" });
     }
-    await json(f.push("config", "PUT", { ...body, keyId: "abc" }), 400);
-    expect(await json(f.push("config", "PUT", { ...body, proxyUrl: "socks5://localhost" }), 400)).toMatchObject({ code: "apns_proxy_scheme_unsupported" });
-    const password = randomBytes(24).toString("hex");
-    const proxyUrl = "http://test-user:" + password + "@proxy.example.test:3128";
-    const saved = ApnsPushConfigViewSchema.parse(await json(f.push("config", "PUT", {
-      ...body, privateKeyPem: body.privateKeyPem.replaceAll("\n", "\r\n"), proxyUrl, keyScope: "sandbox",
-    })));
-    expect(saved).toMatchObject({ configured: true, enabled: true, ready: true, sandboxReady: true, productionReady: false,
-      source: "vault", keyScope: "sandbox", hasPrivateKey: true, hasProxyAuth: true, proxyUrl: "http://proxy.example.test:3128" });
-    expect(saved.keyFingerprint).toMatch(/^[0-9a-f]{12}$/);
-    const fields = await f.hub.connectionManager.localVault!.get("apns:auth-key");
-    expect(fields?.privateKey.trim() === body.privateKeyPem.trim()).toBe(true);
+    const saved = ApnsPushConfigViewSchema.parse(await json(f.push("config", "PUT", { pushRelayEnabled: true, contentPreview: "full" })));
+    expect(saved).toMatchObject({
+      pushRelayEnabled: true,
+      relayPolicy: { enabled: true, origin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN },
+      contentPreview: "full",
+      vaultAvailable: true,
+    });
     const configPath = path.join(f.stateDir, "apns-config.json");
+    const relayPath = path.join(f.stateDir, "push-relay.json");
     expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
-    for (const value of [body.privateKeyPem.trim(), ...body.privateKeyPem.trim().split("\n").slice(1, -1), password]) {
-      expect(f.hub.connectionManager.redact(value).includes(value)).toBe(false);
-      for (const text of [fs.readFileSync(configPath, "utf8"), fs.readFileSync(f.hub.connectionManager.localVault!.filePath, "utf8"), JSON.stringify(saved)]) {
-        expect(text.includes(value)).toBe(false);
-      }
-    }
-    const edited = await json<ApnsPushConfigView>(f.push("config", "PUT", { contentPreview: "full", keyScope: "production" }));
-    expect(edited).toMatchObject({ keyFingerprint: saved.keyFingerprint, hasProxyAuth: true, sandboxReady: false, productionReady: true });
-    expect(await json(f.push("config", "DELETE"))).toMatchObject({ configured: false, enabled: false, hasPrivateKey: false, hasProxyAuth: false });
-    expect((await f.hub.connectionManager.localVault!.get("apns:auth-key")) === undefined).toBe(true);
+    expect(fs.statSync(relayPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toMatchObject({ version: 1, contentPreview: "full" });
+    expect(JSON.parse(fs.readFileSync(relayPath, "utf8"))).toMatchObject({ version: 1, enabled: true });
+    const disabled = ApnsPushConfigViewSchema.parse(await json(f.push("config", "PUT", { pushRelayEnabled: false })));
+    expect(disabled).toMatchObject({ pushRelayEnabled: false, relayPolicy: { enabled: false }, contentPreview: "full" });
   });
 
   it("keeps registrations scoped to the authenticated device, evicts old activities and purges removed phones", async () => {
     const f = await fixture();
     const a = await f.pair("iPhone"), b = await f.pair("iPad");
-    expect(await json(f.mobile(a, "register", "POST", registration))).toMatchObject({ registered: true, deviceId: a.deviceId, apnsConfigured: false });
-    await json(f.push("config", "PUT", credentials()));
-    expect(await json(f.mobile(a, "status"))).toMatchObject({ apnsConfigured: true, apnsReady: true, deviceRegistered: true });
-    expect(await json(f.mobile(b, "status"))).toMatchObject({ deviceRegistered: false });
-    const same = await json<MobilePushRegisterResponse>(f.mobile(b, "register", "POST", registration));
+    await json(f.push("config", "PUT", { pushRelayEnabled: true }));
+    const grantA = relayGrant("iphone"), keyA = relayKey("iphone");
+    const grantB = relayGrant("ipad"), keyB = relayKey("ipad");
+    expect(await json(f.mobile(a, "register", "POST", { ...registration, pushRelay: grantA, e2ee: keyA }, { "x-kulo-push-protocol": "2" })))
+      .toMatchObject({ registered: true, deviceId: a.deviceId, apnsConfigured: false, apnsReady: true, activeRoute: "pushRelay" });
+    expect(await json(f.mobile(a, "status", "GET", undefined, { "x-kulo-push-protocol": "2" })))
+      .toMatchObject({ apnsConfigured: false, apnsReady: true, directReady: false, activeRoute: "pushRelay", deviceRegistered: true });
+    expect(await json(f.mobile(b, "status", "GET", undefined, { "x-kulo-push-protocol": "2" }))).toMatchObject({ deviceRegistered: false });
+    const same = await json<MobilePushRegisterResponse>(f.mobile(b, "register", "POST", { ...registration, pushRelay: grantB, e2ee: keyB }, { "x-kulo-push-protocol": "2" }));
     expect(same.deviceId).toBe(b.deviceId);
     expect(await json(f.mobile(a, "status"))).toMatchObject({ deviceRegistered: false });
-    await json(f.mobile(a, "register", "POST", { ...registration, environment: "production" }));
+    await json(f.mobile(a, "register", "POST", { ...registration, environment: "production", pushRelay: grantA, e2ee: keyA }, { "x-kulo-push-protocol": "2" }));
     const storePath = path.join(f.stateDir, "apns-devices.json");
     expect(fs.statSync(storePath).mode & 0o777).toBe(0o600);
     const pushToken = randomBytes(32).toString("hex");
     for (let i = 0; i < 9; i++) {
       await json(f.mobile(b, "live-activity", "POST", { ticketId: "ticket-" + i, activityId: "activity-" + i, pushToken, environment: "sandbox" }));
     }
-    const status = await json<MobilePushStatusView>(f.mobile(b, "status"));
+    const status = await json<MobilePushStatusView>(f.mobile(b, "status", "GET", undefined, { "x-kulo-push-protocol": "2" }));
     expect(status).toMatchObject({ activeLiveActivityCount: 8, hasPushToStartToken: true, deviceRegistered: true });
     expect(JSON.parse(fs.readFileSync(storePath, "utf8")).devices[b.deviceId].liveActivities).not.toHaveProperty("ticket-0");
     await json(f.mobile(a, "live-activity/ticket-8", "DELETE"));
@@ -223,8 +239,8 @@ describe("APNs HTTP routes", () => {
     const view = ApnsPushConfigViewSchema.parse(await json(f.push("config")));
     expect(view.registeredDevices.map(d => d.deviceId).sort()).toEqual([a.deviceId, b.deviceId].sort());
     const summary = view.registeredDevices.find(d => d.deviceId === b.deviceId);
-    expect(summary).toMatchObject({ deviceName: "iPad", tokenPrefix: registration.apnsToken.slice(0, 8) + "…", activeLiveActivityCount: 7 });
-    for (const secret of [registration.apnsToken, registration.pushToStartToken!, pushToken]) {
+    expect(summary).toMatchObject({ deviceName: "iPad", tokenPrefix: registration.apnsToken.slice(0, 8) + "…", activeLiveActivityCount: 7, route: "pushRelay", e2eeStatus: "ready" });
+    for (const secret of [registration.apnsToken, registration.pushToStartToken!, pushToken, grantA.relayToken, grantB.relayToken, keyA.pushKeyB64Url, keyB.pushKeyB64Url]) {
       expect(JSON.stringify([status, view]).includes(secret)).toBe(false);
     }
     await json(f.request("/api/devices/" + b.deviceId, "DELETE", { force: true }));
@@ -232,22 +248,22 @@ describe("APNs HTTP routes", () => {
     await json(f.mobile(b, "status"), 401);
     await json(f.mobile(a, "register", "DELETE"));
     expect(await json(f.mobile(a, "status"))).toMatchObject({ deviceRegistered: false, activeLiveActivityCount: 0, hasPushToStartToken: false });
-    await json(f.mobile(a, "register", "POST", registration));
-    expect((await json<ApnsPushConfigView>(f.push("config", "DELETE"))).registeredDevices).toHaveLength(1);
-    expect((await json<ApnsPushConfigView>(f.push("config?clearDevices=true", "DELETE"))).registeredDevices).toHaveLength(0);
   });
 
-  it("binds Watch pushes to the authenticated pairing and exact configured Watch app topic", async () => {
+  it("binds Watch pushes to the authenticated pairing and routes Watch test and read sync hints via official relay", async () => {
     const f = await fixture();
     const phone = await f.pair("iPhone");
     const watch = await f.pair("Apple Watch", phone);
-    const baseBundle = "io.kulo.test";
+    const baseBundle = "io.kulo.app";
     const watchBundle = baseBundle + ".watchkitapp";
-    await json(f.push("config", "PUT", { ...credentials(), bundleId: baseBundle }));
-    const phoneRequest = { environment: "sandbox", bundleId: baseBundle, apnsToken: randomBytes(32).toString("hex") };
-    await json(f.mobile(phone, "register", "POST", phoneRequest));
-    const watchRequest = { environment: "sandbox", bundleId: watchBundle, token: randomBytes(32).toString("hex") };
-    expect(await json(f.mobile(watch, "register", "POST", watchRequest))).toMatchObject({ deviceId: watch.deviceId, bundleIdMatches: true, apnsReady: true });
+    await json(f.push("config", "PUT", { pushRelayEnabled: true }));
+    const phoneGrant = relayGrant("watch-phone"), phoneKey = relayKey("watch-phone");
+    const watchGrant = relayGrant("watch-device"), watchKey = relayKey("watch-device");
+    const phoneRequest = { environment: "sandbox", bundleId: baseBundle, apnsToken: randomBytes(32).toString("hex"), pushRelay: phoneGrant, e2ee: phoneKey };
+    await json(f.mobile(phone, "register", "POST", phoneRequest, { "x-kulo-push-protocol": "2" }));
+    const watchRequest = { environment: "sandbox", bundleId: watchBundle, token: randomBytes(32).toString("hex"), pushRelay: watchGrant, e2ee: watchKey };
+    expect(await json(f.mobile(watch, "register", "POST", watchRequest, { "x-kulo-push-protocol": "2" })))
+      .toMatchObject({ deviceId: watch.deviceId, bundleIdMatches: true, apnsReady: true, activeRoute: "pushRelay" });
     const saved = JSON.parse(fs.readFileSync(path.join(f.stateDir, "apns-devices.json"), "utf8")).devices;
     expect(saved[watch.deviceId]).toMatchObject({ platform: "watchos", companionDeviceId: phone.deviceId, bundleId: watchBundle });
     for (const [peer, request] of [
@@ -255,16 +271,14 @@ describe("APNs HTTP routes", () => {
       [phone, { ...phoneRequest, companionDeviceId: watch.deviceId }], [watch, { ...watchRequest, platform: "ios" }],
       [watch, { ...watchRequest, companionDeviceId: randomUUID() }], [watch, { ...watchRequest, bundleId: baseBundle }],
     ] as const) {
-      expect(await json(f.mobile(peer, "register", "POST", request), 403)).toMatchObject({ code: "apns_device_identity_mismatch" });
+      expect(await json(f.mobile(peer, "register", "POST", request, { "x-kulo-push-protocol": "2" }), 403)).toMatchObject({ code: "apns_device_identity_mismatch" });
     }
-    await json(f.mobile(watch, "register", "POST", { ...watchRequest, apnsToken: watchRequest.token }), 400);
-    expect(await json(f.mobile(watch, "register", "POST", { ...watchRequest, bundleId: watchBundle + ".other" })))
-      .toMatchObject({ bundleIdMatches: false, apnsReady: false });
-    expect(await json(f.mobile(watch, "register", "POST", { ...watchRequest, platform: "watchos", companionDeviceId: phone.deviceId })))
-      .toMatchObject({ bundleIdMatches: true, apnsReady: true });
+    await json(f.mobile(watch, "register", "POST", { ...watchRequest, apnsToken: watchRequest.token }, { "x-kulo-push-protocol": "2" }), 400);
+    expect(await json(f.mobile(watch, "register", "POST", { ...watchRequest, platform: "watchos", companionDeviceId: phone.deviceId }, { "x-kulo-push-protocol": "2" })))
+      .toMatchObject({ bundleIdMatches: true, apnsReady: true, activeRoute: "pushRelay" });
     await json(f.mobile(watch, "test", "POST", {}));
-    expect(f.delivered.mock.calls.map(([, request]) => request.bundleId)).toEqual([watchBundle]);
-    expect(await json(f.mobile(phone, "status"))).toMatchObject({ deviceRegistered: true, apnsReady: true });
+    expect(f.delivered.mock.calls.map(([input]) => input.request.relayToken)).toEqual([watchGrant.relayToken]);
+    expect(await json(f.mobile(phone, "status", "GET", undefined, { "x-kulo-push-protocol": "2" }))).toMatchObject({ deviceRegistered: true, apnsReady: true, activeRoute: "pushRelay" });
     f.delivered.mockClear();
     const readAt = Date.now() - 10;
     for (const [source, cursor] of [[phone, readAt], [phone, readAt], [watch, readAt + 1]] as const) {
@@ -272,28 +286,31 @@ describe("APNs HTTP routes", () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ topicReadAt: { design: cursor } });
     }
-    expect(f.delivered.mock.calls.map(([, request]) => request.bundleId)).toEqual([watchBundle, baseBundle]);
-    for (const [, { payload }] of f.delivered.mock.calls) {
-      expect(payload).toMatchObject({ aps: { "content-available": 1 }, kulo: { hubId: f.hubId, kind: "sync_hint", clearedTopicId: "design" } });
-    }
+    await vi.waitFor(() => {
+      expect(f.delivered.mock.calls.map(([input]) => input.request.relayToken)).toEqual([watchGrant.relayToken, phoneGrant.relayToken]);
+    });
+    expect(openInner(f.delivered.mock.calls[0]![0].request, watchKey)).toEqual({ kind: "sync_hint", clearedTopicId: "design" });
+    expect(openInner(f.delivered.mock.calls[1]![0].request, phoneKey)).toEqual({ kind: "sync_hint", clearedTopicId: "design" });
   });
 
   it("allows owners to test all devices and limits each phone to a single self-directed test in ten seconds", async () => {
     const f = await fixture();
     const a = await f.pair("Phone"), b = await f.pair("Tablet");
-    await json(f.mobile(a, "register", "POST", registration));
-    await json(f.mobile(b, "register", "POST", { ...registration, apnsToken: randomBytes(32).toString("hex") }));
+    const grantA = relayGrant("test-a"), keyA = relayKey("test-a");
+    const grantB = relayGrant("test-b"), keyB = relayKey("test-b");
+    await json(f.mobile(a, "register", "POST", { ...registration, pushRelay: grantA, e2ee: keyA }, { "x-kulo-push-protocol": "2" }));
+    await json(f.mobile(b, "register", "POST", { ...registration, apnsToken: randomBytes(32).toString("hex"), pushRelay: grantB, e2ee: keyB }, { "x-kulo-push-protocol": "2" }));
     let now = Date.now();
     vi.spyOn(Date, "now").mockImplementation(() => now);
     expect(await json(f.mobile(a, "test", "POST", {}), 409)).toMatchObject({ code: "apns_not_configured" });
     expect(await json(f.push("test", "POST", {}), 409)).toMatchObject({ code: "apns_not_configured" });
-    await json(f.push("config", "PUT", credentials()));
+    await json(f.push("config", "PUT", { pushRelayEnabled: true }));
     await json(f.mobile(a, "test", "POST", {}), 429);
     now += 10_000;
     const first = await json<ApnsTestPushResponse>(f.mobile(a, "test", "POST", { deviceId: b.deviceId }));
     expect(first.results.map(v => v.deviceId)).toEqual([a.deviceId]);
     expect(f.delivered.mock.calls.length).toBe(1);
-    expect(f.delivered.mock.calls[0]![1].token === registration.apnsToken).toBe(true);
+    expect(f.delivered.mock.calls[0]![0].request.relayToken === grantA.relayToken).toBe(true);
     expect(await json(f.mobile(a, "test", "POST", {}), 429)).toMatchObject({ code: "push_test_rate_limited" });
     await json(f.mobile(b, "test", "POST", {}));
     const owner = await json<ApnsTestPushResponse>(f.push("test", "POST", {}));
@@ -323,17 +340,15 @@ describe("APNs HTTP routes", () => {
           requestOrigin: () => parsedUrl.origin });
         expect(authority.hasOwnerHubControl).toBe(true);
         let view: unknown;
-        await handleApnsRoutes({ req, res, authority, parsedUrl, pathname: parsedUrl.pathname, readJsonObject: async () => ({ enabled: false }),
+        await handleApnsRoutes({ req, res, authority, parsedUrl, pathname: parsedUrl.pathname, readJsonObject: async () => ({ pushRelayEnabled: false }),
           sendJson: (_, status, payload) => { expect(status).toBe(200); view = payload; } },
         { runtime, requireMobileConnector: () => { throw new Error("Unexpected mobile authorization"); }, mobileTestRequests: new Map() });
         return view;
       } finally { socket.destroy(); }
     }
     expect(await through(new Socket(), "GET")).toMatchObject({ canManageApnsCredentials: false });
-    for (const method of ["PUT", "DELETE"]) {
-      await expect(through(new Socket(), method)).rejects.toMatchObject({ status: 403, code: "apns_secure_transport_required" });
-      expect(await through(new TLSSocket(new Socket(), { isServer: true }), method)).toMatchObject({ canManageApnsCredentials: true });
-    }
+    await expect(through(new Socket(), "PUT")).rejects.toMatchObject({ status: 403, code: "apns_secure_transport_required" });
+    expect(await through(new TLSSocket(new Socket(), { isServer: true }), "PUT")).toMatchObject({ canManageApnsCredentials: true });
   });
 
   it("fast-paths mobile presence while the first snapshot and handover are pending and preserves badges on reconnect", async () => {
@@ -398,18 +413,20 @@ describe("APNs HTTP routes", () => {
 });
 
 describe("APNs configuration persistence", () => {
-  it("recovers a locked APNs-only vault on the first config GET after unlock", async () => {
+  it("recovers a locked push-only vault on the first config GET after unlock", async () => {
     const stateDir = tempDir();
     const savedVault = testVault(stateDir);
-    const store = new ApnsStore({ stateDir, env: {}, devices: { isMobilePrincipal: () => false },
+    const store = new ApnsStore({ stateDir, env: {}, devices: { isMobilePrincipal: (id) => id === "phone" },
       connectionManager: { localVault: savedVault, rememberSecrets: () => {} } });
     await store.ready;
-    await store.saveConfig(credentials());
-    expect(await savedVault.refs()).toEqual(["apns:auth-key"]);
+    await store.saveConfig({ pushRelayEnabled: true });
+    const key = relayKey("locked-phone");
+    await store.registerDevice("phone", { ...registration, pushRelay: relayGrant("locked-phone"), e2ee: key }, { protocolVersion: 2 });
+    expect(await savedVault.refs()).toEqual(["apns:device:phone"]);
 
     let locked = true;
     const vault = testVault(stateDir, () => locked ? "connection_vault_locked" : undefined);
-    expect(await vault.storedRefs()).toEqual(["apns:auth-key"]);
+    expect(await vault.storedRefs()).toEqual(["apns:device:phone"]);
     await expect(vault.refs()).rejects.toMatchObject({ code: "connection_vault_locked" });
     const hub = await openTestHub({ connectionVault: vault, config: { stateDir, identityDir: path.join(stateDir, "identity"),
       authToken: HUB_TEST_ADMIN_TOKEN, enableLocalEnv: false, memory: { ...resolveHubConfig({ stateDir }).memory, enabled: false } } });
@@ -419,12 +436,10 @@ describe("APNs configuration persistence", () => {
     const config = () => json<ApnsPushConfigView>(fetch(server.url + "/api/mobile/push/config", {
       headers: { authorization: "Bearer " + HUB_TEST_ADMIN_TOKEN },
     }));
-    expect(await config()).toMatchObject({ source: "vault", configured: true, ready: false,
-      vaultAvailable: false, vaultError: "connection_vault_locked" });
+    expect(await config()).toMatchObject({ pushRelayEnabled: true, vaultAvailable: false, vaultError: "connection_vault_locked" });
 
     locked = false;
-    expect(await config()).toMatchObject({ source: "vault", ready: true, vaultAvailable: true,
-      keyFingerprint: store.getConfigView(true).keyFingerprint });
+    expect(await config()).toMatchObject({ pushRelayEnabled: true, vaultAvailable: true });
   });
 
   it.each(["another secret", "a malformed entry"])("fails closed at startup with %s in the locked vault", async (condition) => {
@@ -518,54 +533,34 @@ describe("APNs configuration persistence", () => {
     expect(dirty).not.toHaveBeenCalled();
   });
 
-  it("loads a regular headless key, registers redaction, rejects symlinks and enforces persisted disable on reload", async () => {
-    const stateDir = tempDir(), keyPath = path.join(stateDir, "headless.p8");
-    const key = credentials();
-    fs.writeFileSync(keyPath, key.privateKeyPem, { mode: 0o600 });
-    const env = { KULO_APNS_PRIVATE_KEY_PATH: keyPath, KULO_APNS_KEY_ID: key.keyId, KULO_APNS_TEAM_ID: key.teamId,
-      KULO_APNS_PROXY_URL: "http://proxy-user:secret-value@proxy.example.test:3128" };
-    const remember = vi.fn<(values: readonly string[]) => void>();
-    const persist = vi.fn<() => void>();
-    const options = { stateDir, env, devices: { isMobilePrincipal: () => true },
-      connectionManager: { localVault: testVault(stateDir), rememberSecrets: remember }, onPersist: persist };
-    const store = new ApnsStore(options);
+  it("ignores legacy direct APNs environment variables and preserves contentPreview from legacy apns-config.json", async () => {
+    const stateDir = tempDir();
+    fs.writeFileSync(path.join(stateDir, "apns-config.json"), JSON.stringify({
+      version: 1, enabled: true, keyId: "A123456789", teamId: "B123456789",
+      bundleId: "io.kulo.app", keyScope: "both", contentPreview: "full", keyFingerprint: "abcdef012345",
+    }), { mode: 0o600 });
+    const store = new ApnsStore({
+      stateDir,
+      env: { KULO_APNS_KEY_ID: "A123456789", KULO_APNS_TEAM_ID: "B123456789", KULO_APNS_PRIVATE_KEY_PEM: "ignored" },
+      devices: { isMobilePrincipal: () => true },
+      connectionManager: { localVault: testVault(stateDir), rememberSecrets: vi.fn() },
+    });
     await store.ready;
-    expect(store.getConfigView(false)).toMatchObject({ source: "env", ready: true, enabled: true, keyScope: "both", hasProxyAuth: true });
-    expect(remember.mock.calls.flatMap(([values]) => values).includes(key.privateKeyPem.trim())).toBe(true);
-    expect(persist).not.toHaveBeenCalled();
-    const generation = store.credentialGeneration;
-    fs.symlinkSync(keyPath, path.join(stateDir, "linked.p8"));
-    env.KULO_APNS_PRIVATE_KEY_PATH = path.join(stateDir, "linked.p8");
-    await store.reloadFromDisk();
-    expect(store.credentialGeneration).toBeGreaterThan(generation);
-    expect(store.getConfigView(false)).toMatchObject({ ready: false, lastConfigError: "invalid_apns_credentials" });
-    env.KULO_APNS_PRIVATE_KEY_PATH = keyPath;
-    fs.writeFileSync(keyPath, " ".repeat(8193), { mode: 0o600 });
-    await store.reloadFromDisk();
-    expect(store.getConfigView(false)).toMatchObject({ ready: false });
-    fs.writeFileSync(keyPath, key.privateKeyPem, { mode: 0o600 });
-    await store.reloadFromDisk();
-    expect(store.getConfigView(false)).toMatchObject({ ready: true });
-    await store.clearConfig();
-    expect(persist).toHaveBeenCalledTimes(1);
-    const restarted = new ApnsStore(options);
-    await restarted.ready;
-    expect(restarted.getConfigView(false)).toMatchObject({ configured: false, enabled: false, ready: false, source: "none" });
+    expect(store.getConfigView(true)).toMatchObject({ contentPreview: "full", pushRelayEnabled: false, vaultAvailable: true });
+    await store.saveConfig({ pushRelayEnabled: true, contentPreview: "none" });
+    expect(store.getConfigView(true)).toMatchObject({ contentPreview: "none", pushRelayEnabled: true });
   });
 
-  it("reconciles unknown devices and reports a locked key after promotion without falling back to env credentials", async () => {
+  it("reconciles unknown devices and reloads vault lock state cleanly after promotion", async () => {
     const stateDir = tempDir(), localVault = testVault(stateDir);
     const paired = new Set(["a", "b"]), onPersist = vi.fn();
-    const key = credentials();
     const options = { stateDir, connectionManager: { localVault, rememberSecrets: vi.fn() }, onPersist,
-      devices: { isMobilePrincipal: (id: string) => paired.has(id) },
-      env: { KULO_APNS_KEY_ID: key.keyId, KULO_APNS_TEAM_ID: key.teamId, KULO_APNS_PRIVATE_KEY_PEM: key.privateKeyPem.replaceAll("\n", "\\n") } };
+      devices: { isMobilePrincipal: (id: string) => paired.has(id) } };
     const store = new ApnsStore(options);
     await store.ready;
-    expect(store.getConfigView(false)).toMatchObject({ source: "env", ready: true });
-    await store.saveConfig(key);
-    const a = store.registerDevice("a", registration);
-    store.registerDevice("b", { ...registration, apnsToken: randomBytes(32).toString("hex") });
+    await store.saveConfig({ pushRelayEnabled: true });
+    const a = await store.registerDevice("a", { ...registration, pushRelay: relayGrant("a"), e2ee: relayKey("a") }, { protocolVersion: 2 });
+    await store.registerDevice("b", { ...registration, apnsToken: randomBytes(32).toString("hex"), pushRelay: relayGrant("b"), e2ee: relayKey("b") }, { protocolVersion: 2 });
     onPersist.mockClear();
     store.updateDeviceState("a", { pendingBadgeCount: 3, consecutiveBadTokenErrors: 1, lastSuccessAt: Date.now() });
     const cache = path.join(stateDir, "cache", "apns-runtime-state.json");
@@ -574,21 +569,16 @@ describe("APNs configuration persistence", () => {
     const replica = fs.readFileSync(path.join(stateDir, "apns-devices.json"), "utf8");
     expect(replica).not.toMatch(/pendingBadgeCount|consecutiveBadTokenErrors|lastSuccessAt/);
     paired.delete("b");
-    const rotated = credentials();
     const promoted = new ApnsStore(options);
     await promoted.ready;
     expect(promoted.listDevices().map(d => d.deviceId)).toEqual(["a"]);
-    const oldCredentialGeneration = store.credentialGeneration;
-    await promoted.saveConfig(rotated);
+    const oldGeneration = store.credentialGeneration;
     await store.reloadFromDisk();
-    expect(store.credentialGeneration).toBeGreaterThan(oldCredentialGeneration);
-    expect(store.getConfigView(true).keyFingerprint).toBe(promoted.getConfigView(true).keyFingerprint);
+    expect(store.credentialGeneration).toBeGreaterThan(oldGeneration);
     expect(store.getDevice("a")?.tokenGeneration).toBe(a.tokenGeneration);
     expect(store.getDeviceState("a").pendingBadgeCount).toBe(3);
-    vi.spyOn(localVault, "ready").mockResolvedValue({ available: false, error: "locked" });
-    vi.spyOn(localVault, "get").mockRejectedValue(new ConnectionVaultError("connection_vault_locked"));
+    vi.spyOn(localVault, "ready").mockResolvedValue({ available: false, error: "connection_vault_locked" });
     await store.reloadFromDisk();
-    expect(store.getCredentials()).toBeUndefined();
-    expect(store.getConfigView(false)).toMatchObject({ source: "vault", vaultAvailable: false, ready: false, vaultError: "connection_vault_locked" });
+    expect(store.getConfigView(false)).toMatchObject({ vaultAvailable: false, vaultError: "connection_vault_locked" });
   });
 });

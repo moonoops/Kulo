@@ -45,6 +45,13 @@ import {
   selectedDefaultProvider,
   shortApiLabel,
 } from "./settings-helpers";
+import {
+  buildMainModelChangePatch,
+  buildMainProviderChangePatch,
+  buildMainThinkingChangePatch,
+  resolveActiveMainModelSelection,
+  withMainBrainProviderGroup,
+} from "./main-brain-provider-options";
 
 type DeleteConfirmState =
   | { kind: "gateway"; label: string }
@@ -118,6 +125,11 @@ export function ModelsModule({
     () => buildProviderModelGroups(modelBlock.value, providers),
     [modelBlock.value, providers, t],
   );
+  const mainModelGroups = useMemo(
+    () => withMainBrainProviderGroup(providerModelGroups, settings.externalClients, modelBlock.value.mainBrain),
+    [providerModelGroups, settings.externalClients, modelBlock.value.mainBrain, t],
+  );
+  const activeMainSelection = resolveActiveMainModelSelection(modelBlock.value);
   const getModelsForProvider = (providerId: string): ProviderModelItem[] =>
     providerModelGroups.find((group) => group.providerId === providerId)?.models ?? [];
 
@@ -140,6 +152,7 @@ export function ModelsModule({
         defaultProvider: selectedDefaultProvider(modelBlock.value),
         defaultModel: modelBlock.value.defaultModel,
         thinkingLevel: modelBlock.value.thinkingLevel,
+        ...(modelBlock.value.mainBrain ? { mainBrain: modelBlock.value.mainBrain } : {}),
         contextWindow: modelBlock.value.contextWindow ?? 256_000,
         compaction: modelBlock.value.compaction,
         customProviders: modelBlock.value.customProviders ?? [],
@@ -169,18 +182,22 @@ export function ModelsModule({
     }
   };
 
-  const handleDefaultModelChange = (nextModel: string) => {
-    const meta = getModelsForProvider(defaultProvider).find((model) => model.id === nextModel);
-    if (!meta) return;
-    void persistModelBlock({
-      defaultProvider,
-      defaultModel: nextModel,
-      thinkingLevel: clampModelEffort(thinkingLevel, meta),
-    });
+  const handleMainProviderChange = (provider: string) => {
+    const patch = buildMainProviderChangePatch(modelBlock.value, provider, mainModelGroups, settings.externalClients);
+    if (!patch) {
+      setError(t("Antigravity 客户端尚未同步可用模型，请先在智能体页面刷新验证。", "No models discovered on the Antigravity client yet. Refresh it in Agents first."));
+      return;
+    }
+    void persistModelBlock(patch);
   };
 
-  const handleThinkingChange = (nextEffort: ThinkingEffort) => {
-    void persistModelBlock({ thinkingLevel: nextEffort });
+  const handleMainModelChange = (nextModel: string) => {
+    const patch = buildMainModelChangePatch(modelBlock.value, nextModel, mainModelGroups);
+    if (patch) void persistModelBlock(patch);
+  };
+
+  const handleMainThinkingChange = (nextEffort: ThinkingEffort) => {
+    void persistModelBlock(buildMainThinkingChangePatch(modelBlock.value, nextEffort));
   };
 
   const openCreateProviderModal = () => {
@@ -660,24 +677,17 @@ export function ModelsModule({
 
         <SettingsList label={t("默认模型", "Default model")}>
           <ModelSelectionFields
-            groups={providerModelGroups}
-            providerId={defaultProvider}
-            modelId={defaultModel}
-            thinkingLevel={thinkingLevel}
+            groups={mainModelGroups}
+            providerId={activeMainSelection.providerId}
+            modelId={activeMainSelection.modelId}
+            thinkingLevel={activeMainSelection.thinkingLevel}
             defaults
             layout="settings"
             isDisabled={savingModelBlock || savingProvider}
             isLoading={loadingProviders}
-            onProviderChange={(provider) => {
-              const firstModel = provider ? getModelsForProvider(provider)[0] : undefined;
-              void persistModelBlock(
-                firstModel
-                  ? { defaultProvider: provider, defaultModel: firstModel.id, thinkingLevel: clampModelEffort(thinkingLevel, firstModel) }
-                  : { defaultProvider: provider, defaultModel: "" },
-              );
-            }}
-            onModelChange={handleDefaultModelChange}
-            onThinkingChange={handleThinkingChange}
+            onProviderChange={handleMainProviderChange}
+            onModelChange={handleMainModelChange}
+            onThinkingChange={handleMainThinkingChange}
           />
         </SettingsList>
       </section>

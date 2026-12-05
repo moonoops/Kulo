@@ -1,4 +1,7 @@
 import type { ConversationHandle, InputSubmissionDraft, JsonObject, SubmissionId, Tx } from "@earendil-works/pi-durable";
+import { isMainBrainProviderId } from "@kulo/protocol";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
+import { KuloSettingsDoc } from "./settings.js";
 import {
   CoordinatorEventEntry,
   KuloStateDoc,
@@ -28,16 +31,18 @@ export type AutomaticChatInputDraft = Omit<InputSubmissionDraft, "entry"> & {
   entry: NonNullable<InputSubmissionDraft["entry"]> & { kind: AutomaticChatEntryKind };
 };
 
+function extractAutomaticDraftText(content: InputSubmissionDraft["content"]): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .flatMap((part) => (part && typeof part === "object" && "type" in part && part.type === "text" && typeof part.text === "string" ? [part.text] : []))
+      .join("\n");
+  }
+  return "";
+}
+
 function inferFallbackCoordinatorEventKind(content: InputSubmissionDraft["content"]): CoordinatorEventKind {
-  const text =
-    typeof content === "string"
-      ? content
-      : Array.isArray(content)
-        ? content
-            .flatMap((part) => (part && typeof part === "object" && "type" in part && part.type === "text" && typeof part.text === "string" ? [part.text] : []))
-            .join("\n")
-        : "";
-  const trimmed = text.trimStart();
+  const trimmed = extractAutomaticDraftText(content).trimStart();
   if (trimmed.startsWith("[KULO_CONNECTION_REQUEST]")) return "connection_request";
   if (trimmed.startsWith("[KULO_HOST_ACTION_RESULT]")) return "host_action_result";
   if (trimmed.startsWith("[KULO_USER_TASK_INSTRUCTION]")) return "user_task_instruction";
@@ -82,13 +87,38 @@ export async function submitAutomaticChatInput(
     return undefined;
   }
   const deferred = state.pausedChats?.[String(conversation.id)];
+  if (deferred) {
+    // Live schedule triggers recheck fresh state on the next tick after resume.
+    if (entryKind === WorkerWatchdogEntry.kind) return undefined;
+    if (entryKind === CoordinatorEventEntry.kind &&
+        (draft.entry.data as { eventKind?: string } | undefined)?.eventKind === "main_scheduled_checkin") return undefined;
+  }
+  const settings = await tx.doc(KuloSettingsDoc);
+  if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(conversation.id), state)) {
+    if (draft.requestId && (await tx.submissionByRequest(conversation.id, draft.requestId))) {
+      return undefined;
+    }
+    const rawData = draft.entry.data;
+    const data: Record<string, unknown> =
+      rawData && typeof rawData === "object" && !Array.isArray(rawData)
+        ? { ...(rawData as Record<string, unknown>) }
+        : {};
+    if (entryKind !== CoordinatorEventEntry.kind && data.sourceEntryKind === undefined) {
+      data.sourceEntryKind = entryKind;
+    }
+    return conversation.submit(tx, {
+      type: "write",
+      ...(draft.requestId ? { requestId: draft.requestId } : {}),
+      entry: buildContextOnlyWriteEntry(
+        extractAutomaticDraftText(draft.content),
+        CoordinatorEventEntry.kind,
+        data,
+      ),
+    });
+  }
   if (!deferred) {
     return conversation.submit(tx, draft);
   }
-  // Live schedule triggers recheck fresh state on the next tick after resume.
-  if (entryKind === WorkerWatchdogEntry.kind) return undefined;
-  if (entryKind === CoordinatorEventEntry.kind &&
-      (draft.entry.data as { eventKind?: string } | undefined)?.eventKind === "main_scheduled_checkin") return undefined;
   if (draft.requestId && (deferred.some((item) => item.requestId === draft.requestId) || await tx.submissionByRequest(conversation.id, draft.requestId))) return undefined;
   deferred.push(JSON.parse(JSON.stringify(draft)) as InputSubmissionDraft);
   return undefined;

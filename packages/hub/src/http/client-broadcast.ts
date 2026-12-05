@@ -9,20 +9,26 @@ export function createClientBroadcast(
 ) {
   return {
     all(message: HubToClientMessage): void {
-      const encoded = JSON.stringify(message);
-      for (const ws of topics.keys()) if (ws.readyState === ws.OPEN) ws.send(encoded);
-      stream.broadcast(message, encoded);
+      const hasSse = stream.hasChannels;
+      if (topics.size === 0 && !hasSse) return;
+      let encoded: string | undefined;
+      for (const ws of topics.keys()) if (ws.readyState === ws.OPEN) ws.send(encoded ??= JSON.stringify(message));
+      if (hasSse) stream.broadcast(message, encoded ?? JSON.stringify(message));
     },
-    topic(topicId: string, messages: Message<"hub.messages">, live: Message<"hub.live">): void {
-      const encodedMessages = JSON.stringify(messages), encodedLive = JSON.stringify(live);
+    topic(topicId: string, messages: Message<"hub.messages"> | null, live: Message<"hub.live">): void {
+      const hasSse = stream.hasTopicChannel(topicId);
+      let encodedMessages: string | null | undefined = messages ? undefined : null;
+      let encodedLive: string | undefined;
       for (const [ws, subscribed] of topics) if (ws.readyState === ws.OPEN && subscribed === topicId) {
-        ws.send(encodedMessages);
-        ws.send(encodedLive);
+        if (messages) ws.send(encodedMessages ??= JSON.stringify(messages));
+        ws.send(encodedLive ??= JSON.stringify(live));
       }
-      stream.broadcast(messages, encodedMessages);
-      stream.broadcast(live, encodedLive);
+      if (!hasSse) return;
+      if (messages) stream.broadcast(messages, encodedMessages ??= JSON.stringify(messages));
+      stream.broadcast(live, encodedLive ?? JSON.stringify(live));
     },
     tickets(delta: TicketBoardDelta, snapshot: () => Omit<Message<"hub.tickets">, "type">): void {
+      if (topics.size === 0 && !stream.hasChannels) return;
       let incremental: string | undefined, full: string | undefined;
       const encode = (deltas: boolean) => {
         if (deltas) return incremental ??= JSON.stringify({ type: "hub.ticket_delta", ...delta });

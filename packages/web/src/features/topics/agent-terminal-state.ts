@@ -40,6 +40,21 @@ function compact(value: string, length = 100): string {
   return value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(-length);
 }
 
+function arraysEqual<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function recordsEqual(a: Record<string, string> | undefined, b: Record<string, string>): boolean {
+  if (!a) return false;
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  for (const key of keysA) if (a[key] !== b[key]) return false;
+  return true;
+}
+
 export function updateAgentTerminal(previous: AgentTerminalState | null, update: {
   topicId: string;
   messages?: readonly ChatDisplayItem[];
@@ -50,7 +65,20 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
   const state: AgentTerminalState = initial ? {
     topicId: update.topicId, entries: [], sequence: 0, messagesSeen: [], messagesLoaded: false,
     liveLoaded: false, busy: false, tools: {}, activeToolIds: [],
-  } : { ...previous, entries: [...previous.entries], tools: { ...previous.tools } };
+  } : { ...previous };
+  let changed = initial;
+  let toolsCloned = initial;
+  let toolsMutated = false;
+
+  const mutableTools = () => {
+    if (!toolsCloned) {
+      state.tools = { ...state.tools };
+      toolsCloned = true;
+    }
+    toolsMutated = true;
+    changed = true;
+    return state.tools;
+  };
   const settledFields = (id: string, settlement?: Settlement) => settlement ? {
     outcome: settlement.outcome,
     eventId: settlement.eventId ?? `${id}:${settlement.outcome}`,
@@ -59,18 +87,28 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
   const append = (text: string, tone: AgentTerminalEntry["tone"], settlement?: Settlement): string => {
     const id = `${state.topicId}:${++state.sequence}`;
     state.entries = [...state.entries, { id, text, tone, ...settledFields(id, settlement) }].slice(-80);
+    changed = true;
     return id;
   };
   const stage = (key: string, text: string, tone: AgentTerminalEntry["tone"], settlement?: Settlement) => {
-    if (state.stage === key && state.entries.some((entry) => entry.id === state.stageEntryId)) {
+    const existing = state.stage === key ? state.entries.find((entry) => entry.id === state.stageEntryId) : undefined;
+    if (existing) {
+      const sameSettlement = settlement
+        ? existing.outcome === settlement.outcome && existing.eventId === (settlement.eventId ?? `${existing.id}:${settlement.outcome}`)
+        : existing.outcome === undefined;
+      if (existing.text === text && existing.tone === tone && sameSettlement) return;
       state.entries = state.entries.map((entry) => entry.id === state.stageEntryId ? { ...entry, text, tone, ...settledFields(entry.id, settlement) } : entry);
-    } else state.stageEntryId = append(text, tone, settlement);
-    state.stage = key;
+      changed = true;
+    } else {
+      state.stageEntryId = append(text, tone, settlement);
+      state.stage = key;
+      changed = true;
+    }
   };
   const tool = (callId: string, name: string) => {
     if (!state.tools[callId]) {
       stage(`tool:${callId}`, t(`调用工具 · ${compact(name)}`, `Tool call · ${compact(name)}`), "tool");
-      state.tools[callId] = { name, ended: false, order: state.sequence };
+      mutableTools()[callId] = { name, ended: false, order: state.sequence };
     }
   };
 
@@ -80,34 +118,48 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
     state.failure = undefined;
     state.thinking = undefined;
     state.replying = false;
+    changed = true;
   }
 
   if (update.messages) {
+    const seenSet = new Set(state.messagesSeen);
     const lastUserIndex = update.messages.findLastIndex((message) => message.role === "user");
     const recent = state.messagesLoaded ? update.messages : update.messages.slice(lastUserIndex >= 0 ? lastUserIndex : -1);
     for (const message of recent) {
-      if (state.messagesSeen.includes(message.id) || message.role !== "assistant") continue;
+      if (seenSet.has(message.id) || message.role !== "assistant") continue;
       if (message.thinking && message.thinking !== state.thinking) {
         stage(`message-thinking:${message.id}`, t(`思考中 · ${compact(message.thinking)}`, `Thinking · ${compact(message.thinking)}`), "thinking");
         state.thinking = message.thinking;
+        changed = true;
       }
       for (const call of message.toolCalls ?? []) tool(call.id, call.name);
       if (message.text.trim()) {
         state.latestReplyId = message.id;
         state.failure = undefined;
         stage(`message-reply:${message.id}`, t("生成回复", "Generating reply"), "output");
+        changed = true;
       }
     }
-    state.messagesSeen = update.messages.map((message) => message.id).slice(-200);
-    state.messagesLoaded = true;
+    const nextSeen = update.messages.map((message) => message.id).slice(-200);
+    if (!arraysEqual(state.messagesSeen, nextSeen)) {
+      state.messagesSeen = nextSeen;
+      changed = true;
+    }
+    if (!state.messagesLoaded) {
+      state.messagesLoaded = true;
+      changed = true;
+    }
   }
 
   if (update.live) {
     const live = update.live;
     if (live.retrying) {
       const retry = `${live.retrying.attempt}:${live.retrying.at}`;
-      if (state.retry !== retry) stage(`retry:${retry}`, t(`重试 · 第 ${live.retrying.attempt} 次`, `Retry · Attempt ${live.retrying.attempt}`), "info");
-      state.retry = retry;
+      if (state.retry !== retry) {
+        stage(`retry:${retry}`, t(`重试 · 第 ${live.retrying.attempt} 次`, `Retry · Attempt ${live.retrying.attempt}`), "info");
+        state.retry = retry;
+        changed = true;
+      }
     }
     if (live.streamingThinking && live.streamingThinking !== state.thinking) stage("thinking", t(`思考中 · ${compact(live.streamingThinking)}`, `Thinking · ${compact(live.streamingThinking)}`), "thinking");
     else if (!live.streamingThinking && live.busy && !live.activeTools.length && !live.streamingText && !live.retrying) stage("thinking", t("思考中", "Thinking"), "thinking");
@@ -120,8 +172,9 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
         const text = t(`工具输出 · ${output}`, `Tool output · ${output}`);
         if (outputEntryId && state.entries.some((entry) => entry.id === outputEntryId)) {
           state.entries = state.entries.map((entry) => entry.id === outputEntryId ? { ...entry, text } : entry);
+          changed = true;
         } else outputEntryId = append(text, "output");
-        state.tools[active.callId] = { ...prior, output, outputEntryId, order: state.sequence };
+        mutableTools()[active.callId] = { ...prior, output, outputEntryId, order: state.sequence };
       }
     }
     const activeIds = new Set(live.activeTools.map((active) => active.callId));
@@ -129,10 +182,14 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
       const ended = state.tools[callId];
       if (ended && !ended.ended && !activeIds.has(callId)) {
         stage(`tool-end:${callId}`, t(`调用结束 · ${compact(ended.name)}`, `Tool finished · ${compact(ended.name)}`), "tool");
-        state.tools[callId] = { ...ended, ended: true, order: state.sequence };
+        mutableTools()[callId] = { ...ended, ended: true, order: state.sequence };
       }
     }
-    state.activeToolIds = [...activeIds];
+    const nextActiveToolIds = [...activeIds];
+    if (!arraysEqual(state.activeToolIds, nextActiveToolIds)) {
+      state.activeToolIds = nextActiveToolIds;
+      changed = true;
+    }
     if (live.streamingText && !state.replying) stage("reply", t("生成回复", "Generating reply"), "output");
     if (!live.busy) {
       if (live.runFailure) {
@@ -141,17 +198,23 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
           const error = describeLocalizedKuloError(live.runFailure);
           stage("settled", error.isUserAbort ? t("已停止", "Stopped") : t(`执行失败 · ${compact(error.title)}`, `Execution failed · ${compact(error.title)}`), error.isUserAbort ? "info" : "error", { outcome: error.isUserAbort ? "stopped" : "failed" });
           state.failure = signature;
+          changed = true;
         }
-        state.settledReplyId = state.latestReplyId;
+        if (state.settledReplyId !== state.latestReplyId) {
+          state.settledReplyId = state.latestReplyId;
+          changed = true;
+        }
       } else if (!state.failure && (state.busy || state.latestReplyId !== undefined && state.latestReplyId !== state.settledReplyId)) {
         stage("settled", t("执行完成", "Execution completed"), "done", { outcome: "completed" });
         state.settledReplyId = state.latestReplyId;
+        changed = true;
       }
     }
-    state.busy = live.busy;
-    state.thinking = live.streamingThinking;
-    state.replying = Boolean(live.streamingText);
-    state.liveLoaded = true;
+    if (state.busy !== live.busy) { state.busy = live.busy; changed = true; }
+    if (state.thinking !== live.streamingThinking) { state.thinking = live.streamingThinking; changed = true; }
+    const nextReplying = Boolean(live.streamingText);
+    if (state.replying !== nextReplying) { state.replying = nextReplying; changed = true; }
+    if (!state.liveLoaded) { state.liveLoaded = true; changed = true; }
   }
 
   if (update.tickets) {
@@ -171,11 +234,22 @@ export function updateAgentTerminal(previous: AgentTerminalState | null, update:
         ticket.status === "failed" ? "error" : ticket.status === "ready" ? "done" : "info",
         outcome ? { outcome, eventAt, eventId: `ticket:${ticket.id}:${outcome}:${eventAt}` } : undefined);
     }
-    state.ticketsSeen = signatures;
+    if (!recordsEqual(state.ticketsSeen, signatures)) {
+      state.ticketsSeen = signatures;
+      changed = true;
+    }
   }
-  const active = new Set(state.activeToolIds);
-  const recentTools = Object.entries(state.tools).filter(([id]) => !active.has(id))
-    .sort((a, b) => b[1].order - a[1].order).slice(0, 80);
-  state.tools = Object.fromEntries([...recentTools, ...Object.entries(state.tools).filter(([id]) => active.has(id))]);
+
+  if (!changed) return previous!;
+
+  if (toolsMutated) {
+    const active = new Set(state.activeToolIds);
+    const entries = Object.entries(state.tools);
+    const inactive = entries.filter(([id]) => !active.has(id));
+    if (inactive.length > 80) {
+      const recentTools = inactive.sort((a, b) => b[1].order - a[1].order).slice(0, 80);
+      state.tools = Object.fromEntries([...recentTools, ...entries.filter(([id]) => active.has(id))]);
+    }
+  }
   return state;
 }

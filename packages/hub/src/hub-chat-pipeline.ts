@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import {
-  canTargetEnvForExecution,
+  canTargetEnvForExecution, isMainBrainProviderId,
   type AgentDispatchIntent, type ChatAttachment, type ChatReplyReference,
 } from "@kulo/protocol";
 import { extractAgentDispatchIntent } from "./agent-routing.js";
@@ -25,14 +25,17 @@ import {
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import type { HubTopicManager, WatchedTopicCache } from "./hub-topic-manager.js";
+import type { MainBrainAcpRunner } from "./main-brain-acp-runner.js";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import {
-  KuloStateDoc, applyTopicPreview, ensureDefaultRootTopic, listSortedTopics,
+  CoordinatorEventEntry, KuloStateDoc, applyTopicPreview, ensureDefaultRootTopic, listSortedTopics,
   recordProcessedCommand, summarizeTopicPreview,
 } from "./state.js";
 import { resolveReplyTaskAnchor } from "./task-boards.js";
 import { createTopicTitleJob } from "./topic-titles.js";
+import { TurnAbortedEntry, buildTurnAbortedEntryDraft } from "./turn-aborted.js";
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
@@ -177,6 +180,8 @@ export interface HubChatPipelineDeps {
     context: Context,
     force: boolean,
   ) => Promise<unknown>;
+  mainBrainRunner?: Pick<MainBrainAcpRunner, "isActiveForSettings" | "isBusy" | "enqueueTurn" | "abortConversation" | "retryConversation">;
+  getMainBrainRunner?: () => Pick<MainBrainAcpRunner, "isActiveForSettings" | "isBusy" | "enqueueTurn" | "abortConversation" | "retryConversation"> | undefined;
 }
 
 export class HubChatPipeline {
@@ -184,6 +189,10 @@ export class HubChatPipeline {
 
   constructor(deps: HubChatPipelineDeps) {
     this.#deps = deps;
+  }
+
+  #mainBrain() {
+    return this.#deps.mainBrainRunner ?? this.#deps.getMainBrainRunner?.();
   }
 
   async hasSubmittedRequest(
@@ -236,7 +245,7 @@ export class HubChatPipeline {
         this.#deps.harness.snapshot(LiveDoc, conversationId as ConversationId, context),
         this.#deps.harness.snapshot(InboxDoc, conversationId as ConversationId, context),
       ]);
-      if (live?.run || inbox?.items.length) {
+      if (live?.run || inbox?.items.length || this.#mainBrain()?.isBusy(conversationId)) {
         throw new ProjectError(409, "target_device_busy", "请等待当前回复结束，再切换目标设备。");
       }
     }
@@ -302,7 +311,7 @@ export class HubChatPipeline {
         const attachments = options.attachments;
         if (attachments?.length && !receipt.continuation.attachmentsBound) {
           const record = await submission.status(context);
-          if (record.type !== "input" || record.requestId !== intent?.id || receipt.ack.topicId !== key) {
+          if ((record.type !== "input" && record.type !== "write") || record.requestId !== intent?.id || receipt.ack.topicId !== key) {
             legacyDeliveryConflict();
           }
           await this.#deps.harness.commit(async (tx) => {
@@ -347,12 +356,12 @@ export class HubChatPipeline {
       ? await this.#deps.harness.commit((tx) => tx.submissionByRequest(cache.conversation.id, cleanReqId), context)
       : undefined;
     if (repeated) {
-      if (repeated.type !== "input") {
+      if (repeated.type !== "input" && repeated.type !== "write") {
         throw Object.assign(new Error("消息标识已用于另一项操作。"), { code: "request_intent_conflict", status: 409 });
       }
       await this.#deps.harness.commit(async (tx) => {
         const current = await tx.submissionByRequest(cache.conversation.id, cleanReqId!);
-        if (!current || current.type !== "input" || options.voiceDelegation) legacyDeliveryConflict();
+        if (!current || (current.type !== "input" && current.type !== "write") || options.voiceDelegation) legacyDeliveryConflict();
         let stored: { text: string; attachments: ChatAttachment[]; replyTo?: ChatReplyReference } | undefined;
         let queueMode: "steer" | "followUp" | undefined;
         if (current.entry !== undefined) {
@@ -369,7 +378,7 @@ export class HubChatPipeline {
           }
         }
         assertLegacyChatPayload(stored, content, options.attachments ?? [], options.replyTo);
-        if ((options.whenBusy ?? "steer") !== (queueMode ?? "steer")) legacyDeliveryConflict();
+        if (current.type === "input" && (options.whenBusy ?? "steer") !== (queueMode ?? "steer")) legacyDeliveryConflict();
         if (options.targetDeviceId !== undefined) {
           const state = await tx.doc(KuloStateDoc);
           const targetKey = chatRequestTargetKey(Number(cache.conversation.id), `req:${cache.topicId}:${cleanReqId}`);
@@ -393,7 +402,8 @@ export class HubChatPipeline {
     }
 
     const liveSettings = this.#deps.settingsStore.get();
-    if (!liveSettings.model.defaultModel.trim()) {
+    const useMainBrain = Boolean(this.#mainBrain()?.isActiveForSettings(liveSettings));
+    if (!liveSettings.model.defaultModel.trim() && !(useMainBrain && liveSettings.model.mainBrain?.modelId?.trim())) {
       throw Object.assign(new Error("请先选择供应商和模型，再发送消息。"), { code: "model_not_selected" });
     }
     if (Array.isArray(options.attachments) && options.attachments.length > 0) {
@@ -531,13 +541,16 @@ export class HubChatPipeline {
       ? undefined
       : summarizeTopicPreview([{ role: "user", text: this.#deps.connectionManager.redact(content), createdAt: draft.receivedAt }]);
 
+    const mainBrain = this.#mainBrain();
+    const useMainBrain = Boolean(mainBrain?.isActiveForSettings(this.#deps.settingsStore.get()));
+
     // Keep an immediate fallback while the first completed reply supplies context for a generated title.
     const { allTopics, pendingTitle, submissionId } = await this.#deps.harness.commit(async (tx) => {
       const state = await tx.doc(KuloStateDoc);
       assertChatDestination(state, draft);
       const live = await tx.doc(LiveDoc, cache.conversation.id);
       const inbox = await tx.doc(InboxDoc, cache.conversation.id);
-      const queued = Boolean(live.run || inbox.items.length);
+      const queued = Boolean(live.run || inbox.items.length || (useMainBrain && mainBrain?.isBusy(Number(cache.conversation.id))));
       if (draft.requestId) {
         recordProcessedCommand(state, `req:${cache.topicId}:${draft.requestId}`, cache.topicId, "chat.send");
       }
@@ -550,7 +563,12 @@ export class HubChatPipeline {
         if (t.draft) {
           t.title = deriveAutoTopicTitle(content, prepared.attachments.map((a) => a.name));
           delete t.draft;
-          const titleJob = createTopicTitleJob(content, prepared.attachments.map((attachment) => attachment.name), t.title);
+          const titleJob = createTopicTitleJob(
+            content,
+            prepared.attachments.map((attachment) => attachment.name),
+            t.title,
+            useMainBrain ? { localOnly: true } : undefined,
+          );
           if (titleJob) {
             state.topicTitles ??= {};
             state.topicTitles[cache.topicId] = titleJob;
@@ -564,13 +582,23 @@ export class HubChatPipeline {
         await bindChatAttachments(tx, this.#deps.uploads, draft, draft.attachmentIds, draft.principalId, draft.sourceScopes);
         if (pendingKey) await removePendingChatAttachments(tx, pendingKey);
       }
-      const submissionId = await cache.conversation.submit(tx, {
-        type: "input",
-        content: prepared.content,
-        entry: displayEntry,
-        whenBusy: draft.whenBusy,
-        ...(draft.requestId ? { requestId: draft.requestId } : {}),
-      });
+      const submissionId = useMainBrain
+        ? await cache.conversation.submit(tx, {
+            type: "write",
+            entry: {
+              kind: displayEntry.kind,
+              data: displayEntry.data,
+              model: [{ role: "user", content: prepared.content, timestamp: draft.receivedAt }],
+            },
+            ...(draft.requestId ? { requestId: draft.requestId } : {}),
+          })
+        : await cache.conversation.submit(tx, {
+            type: "input",
+            content: prepared.content,
+            entry: displayEntry,
+            whenBusy: draft.whenBusy,
+            ...(draft.requestId ? { requestId: draft.requestId } : {}),
+          });
       await writeDeliveryReceipt(tx, draft.receipt, {
         topicId: cache.topicId,
         conversationId: Number(cache.conversation.id),
@@ -586,6 +614,27 @@ export class HubChatPipeline {
     const submission = await this.#deps.harness.submission(submissionId, context);
     if (!submission) throw new Error("Admitted request has no submission");
     await this.#resumePausedChat(cache.conversation, context);
+    if (useMainBrain && mainBrain) {
+      const subRecord = await submission.status(context);
+      const inputEntryId = subRecord.status === "done" ? Number(subRecord.entry) : undefined;
+      const mainBrainPromptText = [
+        replyContext(content, replyTo),
+        replyAnchor,
+        agentDispatchIntent ? agentIntentContext(agentDispatchIntent) : "",
+      ].filter(Boolean).join("\n\n");
+      mainBrain.enqueueTurn({
+        topicId: cache.topicId,
+        conversationId: Number(cache.conversation.id),
+        inputEntryId,
+        promptText: mainBrainPromptText,
+        ...(draft.attachmentIds.length ? { attachmentIds: draft.attachmentIds } : {}),
+        requestId: draft.requestId,
+        whenBusy: draft.whenBusy,
+        receivedAt: draft.receivedAt,
+        ...(draft.source ? { source: draft.source } : {}),
+        sourceDeviceId: draft.source?.deviceId,
+      });
+    }
     this.#deps.topics.refreshContent(cache);
     return submission;
   }
@@ -595,11 +644,12 @@ export class HubChatPipeline {
     context: Context = BACKGROUND_CONTEXT,
     intent?: DeliveryIntent,
     expectedConversationId?: number,
+    source?: ChatMessageSource,
   ): Promise<void> {
     return this.#deps.delivery.withDelivery(
       intent,
       context,
-      (receipt) => this.#deps.delivery.queueChat(topicId, () => this.#abortForegroundTurn(topicId, context, intent, receipt, expectedConversationId)),
+      (receipt) => this.#deps.delivery.queueChat(topicId, () => this.#abortForegroundTurn(topicId, context, intent, receipt, expectedConversationId, source)),
       async () => {},
     );
   }
@@ -610,6 +660,7 @@ export class HubChatPipeline {
     intent?: DeliveryIntent,
     prior?: Readonly<DeliveryReceipt>,
     expectedConversationId?: number,
+    source?: ChatMessageSource,
   ): Promise<void> {
     const cache = await this.#deps.topics.resolveWatchedTopic(topicId, context);
     if (prior?.phase !== "admitted" && expectedConversationId !== undefined && Number(cache.conversation.id) !== expectedConversationId) {
@@ -633,12 +684,46 @@ export class HubChatPipeline {
       return taskId;
     }, context);
     const current = await this.#deps.harness.snapshot(LiveDoc, cache.conversation.id, context);
+    let stoppedDurable = false;
     // A replay may finish an interrupted stop, but must never stop a later run in this conversation.
     if (typeof taskId === "number" && current?.run?.taskId === taskId) {
       await this.#deps.harness.abortTask(taskId as never, context);
       await this.#deps.harness.waitForTask(taskId as never, context);
+      stoppedDurable = true;
     }
-    await this.#deps.harness.commit((tx) => writeDeliveryReceipt(tx, intent, { topicId, conversationId: convId }), context);
+    const mainBrain = this.#mainBrain();
+    let stoppedMainBrain = false;
+    if (mainBrain?.isBusy(convId)) {
+      stoppedMainBrain = await mainBrain.abortConversation(convId);
+    }
+    await this.#deps.harness.commit(async (tx) => {
+      let shouldAppendAbortNotice = false;
+      if (stoppedDurable || stoppedMainBrain) {
+        const settledTask = stoppedDurable && typeof taskId === "number" ? await tx.task(taskId as never) : undefined;
+        const durableAborted = settledTask?.state.status === "terminal" && settledTask.state.outcome.status === "aborted";
+        if (durableAborted || stoppedMainBrain) {
+          const latestId = await tx.latestEntryId(cache.conversation.id);
+          const latestEntry = latestId === undefined ? undefined : await tx.entry(latestId);
+          const duplicate =
+            latestEntry !== undefined &&
+            TurnAbortedEntry.is(latestEntry) &&
+            (typeof taskId !== "number" || latestEntry.data.abortedTaskId === taskId);
+          shouldAppendAbortNotice = !duplicate;
+        }
+      }
+      if (shouldAppendAbortNotice) {
+        await tx.appendEntry(
+          cache.conversation.id,
+          buildTurnAbortedEntryDraft({
+            abortedAt: Date.now(),
+            ...(typeof taskId === "number" && stoppedDurable ? { abortedTaskId: taskId } : {}),
+            source,
+            redact: (text) => this.#deps.connectionManager.redact(text),
+          }),
+        );
+      }
+      await writeDeliveryReceipt(tx, intent, { topicId, conversationId: convId });
+    }, context);
     this.#deps.topics.refreshContent(cache);
   }
 
@@ -675,6 +760,23 @@ export class HubChatPipeline {
       throw new ProjectError(409, "root_conversation_rotated", "主对话已归档并开启新对话，旧重试指令已忽略。");
     }
     const convId = Number(cache.conversation.id);
+    const mainBrain = this.#mainBrain();
+    if (mainBrain?.isActiveForSettings(this.#deps.settingsStore.get())) {
+      await this.#deps.harness.commit(async (tx) => {
+        const topic = (await tx.doc(KuloStateDoc)).topics?.[topicId];
+        if (!topic || topic.deletedAt !== undefined) throw new ProjectError(404, "topic_deleted", "会话已删除。");
+        if (topic.archived) throw new ProjectError(409, "topic_archived", "会话已归档，请还原后再重试。");
+        if (expectedConversationId !== undefined && topic.conversationId !== expectedConversationId) {
+          throw new ProjectError(409, "root_conversation_rotated", "主对话已归档并开启新对话，旧重试指令已忽略。");
+        }
+      }, context);
+      const retried = await mainBrain.retryConversation(topicId, convId, context);
+      await this.#deps.harness.commit(
+        (tx) => writeDeliveryReceipt(tx, intent, { topicId, conversationId: convId }, "complete", { retried }),
+        context,
+      );
+      return { retried };
+    }
     const retried = await this.#deps.harness.commit(async (tx) => {
       const state = await tx.doc(KuloStateDoc);
       const topic = state.topics?.[topicId];
@@ -714,7 +816,30 @@ export class HubChatPipeline {
         const draft = deferred[0];
         if (!draft) { delete state.pausedChats![key]; return false; }
         // Each native admission and removal share a commit, so recovery cannot lose or repeat a report.
-        await conversation.submit(tx, normalizePausedAutomaticDraft(draft));
+        const normalized = normalizePausedAutomaticDraft(draft);
+        const mainBrainActive = isMainBrainProviderId(this.#deps.settingsStore.get().model?.mainBrain?.provider);
+        if (shouldSubmitAsContextOnlyWrite(mainBrainActive, Number(conversation.id), state)) {
+          const text = typeof normalized.content === "string"
+            ? normalized.content
+            : Array.isArray(normalized.content)
+              ? normalized.content
+                  .flatMap((part) => (part && typeof part === "object" && "type" in part && part.type === "text" && typeof part.text === "string" ? [part.text] : []))
+                  .join("\n")
+              : "";
+          const prior = normalized.requestId ? await tx.submissionByRequest(conversation.id, normalized.requestId) : undefined;
+          if (!prior) {
+            const rawData = normalized.entry?.data && typeof normalized.entry.data === "object"
+              ? (normalized.entry.data as Record<string, unknown>)
+              : {};
+            await conversation.submit(tx, {
+              type: "write",
+              ...(normalized.requestId ? { requestId: normalized.requestId } : {}),
+              entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind, rawData),
+            });
+          }
+        } else {
+          await conversation.submit(tx, normalized);
+        }
         deferred.shift();
         return true;
       }, context);

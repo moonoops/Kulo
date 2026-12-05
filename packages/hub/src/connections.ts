@@ -77,6 +77,7 @@ export class KuloConnections {
   #doc: ConnectionDocument;
   #chain: Promise<unknown> = Promise.resolve();
   readonly #known = new Set<string>();
+  #knownList: readonly string[] = Object.freeze([]); #redactionRev = 0;
   readonly #grants = new Map<string, { runEpoch: number; ids: Set<string>; revisions: Map<string, number> }>();
   readonly #requests = new Map<string, ConnectionAccessRequest>();
   readonly #scans = new Map<string, { revision: number; value: ConnectionHostScan; at: number }>();
@@ -252,24 +253,21 @@ export class KuloConnections {
   }
   get localVault(): LocalConnectionVault | undefined { return this.#vault instanceof LocalConnectionVault ? this.#vault : undefined; }
   get mcpBaseFetch(): typeof fetch | undefined { return this.#mcpBaseFetch; }
-  get redactionRevision(): number { return this.#known.size; }
+  get redactionRevision(): number { return this.#redactionRev; }
+  get knownSecrets(): readonly string[] { return this.#knownList; }
   rememberSecrets(values: readonly string[]): void {
+    const before = this.#known.size;
     for (const value of values) {
       if (typeof value !== "string" || !value) continue;
       this.#known.add(value);
-      if (value.length >= 4) {
-        this.#known.add(Buffer.from(value, "utf8").toString("base64"));
-        this.#known.add(Buffer.from(value, "utf8").toString("base64url"));
-      }
+      if (value.length >= 4) { const b = Buffer.from(value, "utf8"); this.#known.add(b.toString("base64")); this.#known.add(b.toString("base64url")); }
     }
+    if (this.#known.size !== before) { this.#redactionRev++; this.#knownList = Object.freeze([...this.#known]); }
   }
-  containsKnownSecret(text: string): boolean {
-    for (const value of this.#known) if (value.length >= 4 ? text.includes(value) : text === value) return true;
-    return false;
-  }
+  containsKnownSecret(text: string): boolean { return this.#knownList.some((v) => v.length >= 4 ? text.includes(v) : text === v); }
   #metadataHasSecret(text: string): boolean {
     const inspection = inspectSensitiveText(text);
-    const known = [...this.#known].filter((value) => value.length >= 4 || text === value);
+    const known = this.#knownList.filter((value) => value.length >= 4 || text === value);
     return inspection.secrets.length > 0 || redactSensitiveText(text, known) !== text;
   }
   async initialize(): Promise<void> {
@@ -288,7 +286,7 @@ export class KuloConnections {
   }
   redact(text: string): string {
     const safe = redactDeviceInvitationText(text, (values) => this.rememberSecrets(values));
-    return redactSensitiveText(safe, [...this.#known], { definiteOnly: true });
+    return redactSensitiveText(safe, this.#knownList, { definiteOnly: true });
   }
   async snapshot(clientId?: string): Promise<ConnectionWorkspaceSnapshot> {
     const vault = await this.#vault.ready();

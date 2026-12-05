@@ -593,7 +593,7 @@ describe.skipIf(!fs.existsSync(executable))("real mobile TLS Hub integration", (
     const push = "/api/mobile/push", health = "/api/assistant/health";
 
     for (const [method, route, body] of [
-      ["GET", push + "/config"], ["PUT", push + "/config", { enabled: false }], ["DELETE", push + "/config"],
+      ["GET", push + "/config"], ["PUT", push + "/config", { pushRelayEnabled: false }],
       ["GET", health + "/config"], ["PUT", health + "/config", { enabled: true }],
       ["GET", health + "/status"], ["GET", health + "/summary"], ["DELETE", `${health}/sources/${ios.deviceId}`],
       ["POST", health + "/clear", { confirm: true, expectedClearEpoch: 0 }],

@@ -47,12 +47,17 @@
 .kulo-composer-recording-time { flex: none; color: var(--muted); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .kulo-composer-microphone { transition-property: background-color, color, box-shadow, transform; }
 .kulo-composer-legacy-attachments { display: flex; min-width: 0; width: 100%; flex-direction: column; gap: var(--kulo-space-2); }
-@media (max-width: 420px) {
-  .kulo-composer-input-row { flex-wrap: wrap; }
-  .kulo-composer-input-row .kulo-composer-input { order: -1; flex-basis: 100%; }
+@container kulo-composer (max-width: 420px) {
+  .kulo-composer-input-row:not([data-voice-active]) { flex-wrap: wrap; }
+  .kulo-composer-input-row:not([data-voice-active]) .kulo-composer-input { order: -1; flex-basis: 100%; }
   .kulo-composer-voice-control { margin-inline-start: auto; }
-  .kulo-composer-input-row > :is(.button, .kulo-composer-actions):last-child { margin-inline-start: auto; }
+  .kulo-composer-input-row:not([data-voice-active]) > :is(.button, .kulo-composer-actions):last-child { margin-inline-start: auto; }
   .kulo-composer-voice-control + :is(.button, .kulo-composer-actions):last-child { margin-inline-start: 0; }
+}
+@container kulo-composer (max-width: 480px) {
+  .kulo-composer-input-row[data-action="configure"]:not([data-voice-active]) { flex-wrap: wrap; }
+  .kulo-composer-input-row[data-action="configure"]:not([data-voice-active]) .kulo-composer-input { order: -1; flex-basis: 100%; }
+  .kulo-composer-input-row[data-action="configure"]:not([data-voice-active]) > :is(.button, .kulo-composer-actions):last-child { margin-inline-start: auto; }
 }
 @media (pointer: coarse) { .kulo-composer-media-item > .button { min-width: 44px; min-height: 44px; } }
 @media (pointer: coarse) {

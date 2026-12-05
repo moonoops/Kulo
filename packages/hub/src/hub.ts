@@ -45,7 +45,8 @@ import { appendTicketOutwardAction, createFailureRecoveryTask, isSilentRecoveryF
 import { ExternalTelemetryCache, type ExternalTicketTelemetry } from "./scheduler-external-settle.js";
 import { prepareStateStorage } from "./state-storage.js";
 import { HubStateOwner } from "./state-owner.js";
-import { KuloConnections } from "./connections.js";
+import { KuloConnections, type ConnectionVault } from "./connections.js";
+import { computeScrubSecretsDigest, recordScrubWatermark } from "./scrub-watermark.js";
 import { LocalConnectionVault } from "./connection-vault.js";
 import { SecureCredentialStore } from "./secure-provider-credentials.js";
 import { createRedactedCompactionController, withKuloCompactionModels } from "./compaction-redaction.js";
@@ -289,6 +290,7 @@ import { HubFailureRecovery, HubWatchdog } from "./hub-watchdog.js";
 import { TicketControlService } from "./ticket-control-service.js";
 import { TicketDispatchService } from "./ticket-dispatch-service.js";
 import { TicketExternalRuntime } from "./ticket-external-runtime.js";
+import { createMainBrainWiring, type MainBrainWiring } from "./main-brain-wiring.js";
 import { TicketInspectionService } from "./ticket-inspection.js";
 import { TicketReconciler } from "./ticket-reconciler.js";
 import { resolveWorkerEffectiveModel } from "./ticket-model-arbiter.js";
@@ -347,6 +349,7 @@ import {
   getEffectiveWorkspaceDir,
   isTicketUnfinished,
   resolveTicketExecutionScope,
+  notifySlotWaiters,
   transitionTicketStatus,
   summarizeTopicPreview,
   type KuloDurableState,
@@ -444,7 +447,7 @@ export interface HubEventListener {
   onVoice?: (snapshot: VoiceSnapshot) => void;
   onCapabilities?: (snapshot: CapabilitiesWorkspaceSnapshot) => void;
   onBuiltinMemory?: (state: BuiltinMemoryStateView) => void;
-  onTopicView?: (topicId: string, messages: ChatDisplayItem[], live: LiveStreamState, conversationId?: number) => void;
+  onTopicView?: (topicId: string, messages: ChatDisplayItem[], live: LiveStreamState, conversationId?: number, options?: { messagesChanged?: boolean }) => void;
   onRootView?: (messages: ChatDisplayItem[], live: LiveStreamState) => void;
   onTopics?: (topics: TopicSummary[]) => void;
   onProjects?: (projects: ProjectView[]) => void;
@@ -578,7 +581,7 @@ export class KuloHub implements OrchestratorController {
   readonly #computer: HubComputerController;
   readonly #ticketDispatch: TicketDispatchService;
   readonly #externalClientAdmin: ExternalClientAdminService;
-  readonly #externalRuntime: TicketExternalRuntime;
+  readonly #externalRuntime: TicketExternalRuntime; readonly #mainBrain: MainBrainWiring;
   readonly #ticketInspection: TicketInspectionService;
   readonly deviceJoinStaging: DeviceJoinStaging;
   readonly assistantEchoSuppressor = new AssistantEchoSuppressor();
@@ -589,7 +592,7 @@ export class KuloHub implements OrchestratorController {
   #cleanupRetryDelayMs = 500;
   readonly #settingsStore: LiveSettingsStore;
   readonly #bootGate: BootGateStartResult;
-  readonly #bootWasFailover: boolean;
+  readonly #bootWasFailover: boolean; readonly #kuloScrubDigest?: string; #memScrubDigest?: string; readonly #hasCustomStorage: boolean;
   #bootCompleted = false;
   #recovering = true;
   #acceptingNewWork = true;
@@ -669,12 +672,12 @@ export class KuloHub implements OrchestratorController {
     watchdogCheckIntervalMs: number;
     watchdogStallMsOverride?: number;
     bootGate: BootGateStartResult;
-    bootWasFailover: boolean;
+    bootWasFailover: boolean; kuloScrubDigest?: string; hasCustomStorage?: boolean;
   }) {
     this.#releaseProxy = params.releaseProxy;
     this.#stateOwner = params.stateOwner;
     this.#bootGate = params.bootGate;
-    this.#bootWasFailover = params.bootWasFailover;
+    this.#bootWasFailover = params.bootWasFailover; this.#kuloScrubDigest = params.kuloScrubDigest; this.#hasCustomStorage = Boolean(params.hasCustomStorage);
     this.config = params.config;
     this.envManager = params.envManager;
     this.harness = params.harness;
@@ -981,7 +984,7 @@ export class KuloHub implements OrchestratorController {
             return cloneJson(doc) as KuloDurableSettings;
           }
           const model = { ...cloneJson(doc.model), customProviders: [...(doc.model.customProviders ?? []).filter((item) => item.id !== provider.id), provider],
-            ...(defaultModelId ? { defaultProvider: provider.id, defaultModel: defaultModelId } : {}) };
+            ...(defaultModelId ? { defaultProvider: provider.id, defaultModel: defaultModelId, mainBrain: undefined } : {}) };
           // Validate the version and full configuration before touching credentials.
           applySettingsBlockUpdate(doc, "model", expectedSettingsRevision, model);
           if (apiKey) await params.credentialStore.modify(provider.id, async (current) => {
@@ -1185,21 +1188,15 @@ export class KuloHub implements OrchestratorController {
       for (const listener of this.#listeners) listener.onUiCard?.(card);
       this.#topics.refreshByConversation(card.originConversationId);
       void this.settingsAssistant.refreshIfConversation(card.originConversationId);
-    } });
+    }, isAcpMainBrainActive: () => this.#mainBrain?.runner.isActiveForSettings() ?? false,
+    onAcpMainBrainCardTurn: (input) => { this.#mainBrain?.runner.enqueueTurn(input); } });
     this.actionConfirmations = new KuloActionConfirmations({ harness: this.harness, uiCards: this.uiCards });
     this.#projection = new HubMessageProjection({
-      harness: this.harness,
-      uploads: this.uploads,
-      uiCards: this.uiCards,
-      connectionManager: this.connectionManager,
-      actionConfirmations: this.actionConfirmations,
-      getContextGuard: () => this.#contextGuard,
+      harness: this.harness, uploads: this.uploads, uiCards: this.uiCards, connectionManager: this.connectionManager,
+      actionConfirmations: this.actionConfirmations, getContextGuard: () => this.#contextGuard,
       hasPendingMediaRelay: (conversationId) => this.#mediaDelivery.hasPendingRelay(conversationId),
-      getSettingsSurfaceState: (turnContext) =>
-        this.#surfaceRuntimeState("settings", {
-          settingsModule: turnContext?.module,
-          settingsActive: turnContext?.active,
-        }),
+      getMainBrainLiveOverlay: (conversationId) => this.#mainBrain?.runner.getLiveOverlay(conversationId),
+      getSettingsSurfaceState: (turnContext) => this.#surfaceRuntimeState("settings", { settingsModule: turnContext?.module, settingsActive: turnContext?.active }),
     });
     this.deviceJoinStaging = params.deviceJoinStaging;
     this.settingsAssistant = new SettingsAssistant({
@@ -1299,6 +1296,7 @@ export class KuloHub implements OrchestratorController {
       display: (view, conversationId) => this.#projection.projectSettingsDisplay(view, conversationId),
       applied: async (doc) => {
         await this.#applyLiveSettings(doc, BACKGROUND_CONTEXT);
+        notifySlotWaiters();
         this.#emitSettings(this.getSettingsView());
         await this.#broadcastTickets(BACKGROUND_CONTEXT);
       },
@@ -1328,9 +1326,10 @@ export class KuloHub implements OrchestratorController {
           this.#contextCompaction.pruneCommittedBaseline(conversationId, ctx, force),
       },
       onTopicIdle: (topicId, conversationId, live, value) => {
-        void this.#contextGuard.maybeTriggerEarlyCompaction(topicId, conversationId, live.context, value, BACKGROUND_CONTEXT).catch(() => {});
+        if (!this.#mainBrain?.runner.isActiveForSettings()) void this.#contextGuard.maybeTriggerEarlyCompaction(topicId, conversationId, live.context, value, BACKGROUND_CONTEXT).catch(() => {});
         this.#mediaDelivery?.onConversationIdle(conversationId);
       },
+      isMainBrainBusy: (conversationId) => this.#mainBrain?.runner.isBusy(conversationId) ?? false,
       hasPendingMediaRelay: (conversationId) => this.#mediaDelivery?.hasPendingRelay(conversationId) ?? false,
       decorateNotification: (event, entries, maxVisibleAssistantId) => {
         const decorated = this.assistantProactiveWake.decorateTopicNotification(event, entries, maxVisibleAssistantId);
@@ -1355,17 +1354,11 @@ export class KuloHub implements OrchestratorController {
       },
     });
     this.#chat = new HubChatPipeline({
-      harness: this.harness,
-      settingsStore: this.#settingsStore,
-      runtimeGates: this.#runtimeGates,
-      delivery: this.#delivery,
-      topics: this.#topics,
-      uploads: this.uploads,
-      envManager: this.envManager,
-      connectionManager: this.connectionManager,
+      harness: this.harness, settingsStore: this.#settingsStore, runtimeGates: this.#runtimeGates,
+      delivery: this.#delivery, topics: this.#topics, uploads: this.uploads, envManager: this.envManager,
+      connectionManager: this.connectionManager, getMainBrainRunner: () => this.#mainBrain?.runner,
       transcribeVoiceAsset: (assetId, options, ctx) => this.transcribeVoiceAsset(assetId, options, ctx),
-      pruneCompactionBaseline: (conversationId, ctx, force) =>
-        this.#contextCompaction.pruneCommittedBaseline(conversationId, ctx, force),
+      pruneCompactionBaseline: (conversationId, ctx, force) => this.#contextCompaction.pruneCommittedBaseline(conversationId, ctx, force),
     });
     this.#connectionsBridge = new HubConnectionsBridge({ harness: this.harness, connectionManager: this.connectionManager, mcpApps: this.mcpApps, envManager: this.envManager, projects: this.projects, settingsAssistant: this.settingsAssistant, runtimeGates: this.#runtimeGates, steerTicket: (req, ctx) => this.steerTicket(req, ctx) });
     this.#hostActions = new HubHostActions({
@@ -1555,6 +1548,13 @@ export class KuloHub implements OrchestratorController {
       },
     });
     this.envManager.setExternalAgentToolHandler(this.#externalRuntime.createToolHandler());
+    this.#mainBrain = createMainBrainWiring({
+      harness: this.harness, envManager: this.envManager, getSettings: () => this.#liveSettings,
+      getIdentityDir: () => resolveEffectiveIdentityDir(this.#liveSettings, this.#defaultIdentityDir),
+      ambientModel: this.ambientModel, memory: { getEffectiveConfig: () => this.#effectiveMemoryConfig(this.#liveSettings.memory), builtinMemory: this.memoryRuntime.builtinMemory, getForgottenTerms: () => this.personality.getForgottenTerms() },
+      history: this.history, uploads: this.uploads, projects: this.projects, tickets: { dispatch: this.#ticketDispatch, stop: this.#ticketControl },
+      onLiveChange: (topicId) => this.#topics.refreshTopicLive(topicId), redact: (text) => this.connectionManager.redact(text),
+    });
     this.#ticketInspection = new TicketInspectionService({
       harness: this.harness,
       envManager: this.envManager,
@@ -1624,8 +1624,10 @@ export class KuloHub implements OrchestratorController {
     const redact = (text: string) => connectionManager.redact(text);
     const isKnownSecret = (text: string) => connectionManager.containsKnownSecret(text);
     const sealing = { vault: connectionVault, rememberSecrets: (values: readonly string[]) => connectionManager.rememberSecrets(values), isKnownSecret };
+    const scrubDigest = !init.storage ? await computeScrubSecretsDigest(connectionManager.knownSecrets, connectionVault) : undefined;
     if (!init.storage) await scrubStoredConversationSecrets(config.stateDir, redact, {
       ...sealing,
+      ...(scrubDigest ? { watermark: { secretsDigest: scrubDigest } } : {}),
       processUserText: (text, requestId) => connectionManager.processText(text, { requestId }),
     });
     const mainWorkspaceDir = path.resolve(
@@ -1648,9 +1650,7 @@ export class KuloHub implements OrchestratorController {
       path.join(runtimeRoot, "packages/hub/dist/kulo-native-applications"),
     ];
     const uploads = new KuloUploadStore(path.join(config.stateDir, "uploads"));
-    uploads.cleanupIncompleteUploads();
-    uploads.cleanupDrafts();
-    uploads.cleanupToolOverflows();
+    uploads.cleanupAll();
 
     fs.mkdirSync(config.stateDir, { recursive: true });
     fs.mkdirSync(mainWorkspaceDir, { recursive: true });
@@ -1685,19 +1685,14 @@ export class KuloHub implements OrchestratorController {
             }
           }
           hubRef.#emitEnvs(envs);
+          notifySlotWaiters();
           hubRef.#queueEnvReconcile();
         }
       },
     });
     partialEnv = envManager;
-    await envManager.start();
-
-    const providerManager = init.models
-      ? null
-      : new KuloProviderManager({ stateDir: config.stateDir, credentials: credentialStore });
-    if (providerManager) {
-      await providerManager.restoreOfflineCache();
-    }
+    const providerManager = init.models ? null : new KuloProviderManager({ stateDir: config.stateDir, credentials: credentialStore });
+    await Promise.all([envManager.start(), providerManager?.restoreOfflineCache()]);
     const providerId =
       init.providerId ?? (init.models ? KULO_PROVIDER_ID : KULO_GATEWAY_PROVIDER_ID);
     const models: Models = withNativeToolsModels(
@@ -2570,35 +2565,20 @@ export class KuloHub implements OrchestratorController {
         ? { watchdogStallMsOverride: init.watchdogStallMsOverride }
         : {}),
       bootGate,
-      bootWasFailover,
+      bootWasFailover, kuloScrubDigest: scrubDigest, hasCustomStorage: Boolean(init.storage),
     });
     hubRef = hub;
-    await observeChatAttachmentGrants(harness, uploads, context);
-    await hub.#ticketBoard.open(harness, () => {
-      if (hub.#closed) return;
-      try { hub.#refreshTicketState(); }
-      catch (error) { console.error("[KuloTickets]", redact(error instanceof Error ? error.message : String(error))); }
-    }, context);
-    await hub.skills.initialize();
-    await hub.capabilities.initialize();
-    hub.#computer.setInitialSettings((await hub.capabilities.computerUseSettings()).computerUse);
-    await hub.#syncProviderImageCapabilities();
-    await hub.search.initialize();
-    hub.#webSearchAvailable = (await hub.search.snapshot()).plans.some((plan) => plan.enabled && plan.status !== "needs_auth");
-    await hub.voice.initialize({ prepareAsr: false });
-    await hub.#syncProviderVoiceModels();
-    hub.#ttsEnabled = (await hub.voice.snapshot()).tts.enabled;
-    const assistantSnap = await harness.snapshot(AssistantDoc, context);
-    hub.#assistantActive = Boolean(
-      assistantSnap?.enabled ||
-        assistantSnap?.spark?.enabled ||
-        assistantSnap?.homeAssistant?.enabled ||
-        assistantSnap?.lark?.enabled ||
-        (await hub.assistantLedger.hasAnyRecords()),
-    );
-    await hub.ambientModel.start();
-    await hub.homeAssistant.start().catch(() => {});
-    await hub.larkConnector.start().catch(() => {});
+    const [assistantSnap, hasLedgerRecords] = await Promise.all([
+      harness.snapshot(AssistantDoc, context), hub.assistantLedger.hasAnyRecords(),
+      observeChatAttachmentGrants(harness, uploads, context),
+      hub.#ticketBoard.open(harness, () => { if (hub.#closed) return; try { hub.#refreshTicketState(); } catch (error) { console.error("[KuloTickets]", redact(error instanceof Error ? error.message : String(error))); } }, context),
+      hub.skills.initialize(),
+      hub.capabilities.initialize().then(async () => { hub.#computer.setInitialSettings((await hub.capabilities.computerUseSettings()).computerUse); await hub.#syncProviderImageCapabilities(); }),
+      hub.search.initialize().then(async () => { hub.#webSearchAvailable = (await hub.search.snapshot()).plans.some((plan) => plan.enabled && plan.status !== "needs_auth"); }),
+      hub.voice.initialize({ prepareAsr: false }).then(async () => { await hub.#syncProviderVoiceModels(); hub.#ttsEnabled = (await hub.voice.snapshot()).tts.enabled; }),
+    ]);
+    hub.#assistantActive = Boolean(assistantSnap?.enabled || assistantSnap?.spark?.enabled || assistantSnap?.homeAssistant?.enabled || assistantSnap?.lark?.enabled || hasLedgerRecords);
+    void hub.ambientModel.start().catch(() => {}); void hub.homeAssistant.start().catch(() => {}); void hub.larkConnector.start().catch(() => {});
     void hub.assistantSorter.recoverUndigested().catch(() => {});
     if (assistantSnap?.enabled) {
       envManager.setConnectorConfig({
@@ -2668,32 +2648,25 @@ export class KuloHub implements OrchestratorController {
       await abortActiveOrchestratorConversationsBeforeResume(harness, topicState, unfinished, activeRootConvId, context);
       await hub.sideQuestions.interruptActiveOnFailover(context);
     }
-    await hub.projects.reconcileCancellations(context);
-    await hub.#queueWaitReconcile();
-    await hub.#queueEnvReconcile();
-    await hub.extensions.initialize();
-    await hub.#chat.recoverChatAttachments(context);
-    await hub.assistantCoordinator.start(context);
+    await Promise.all([
+      hub.projects.reconcileCancellations(context).then(() => hub.#queueWaitReconcile()).then(() => hub.#queueEnvReconcile()),
+      hub.extensions.initialize(), hub.#chat.recoverChatAttachments(context), hub.assistantCoordinator.start(context),
+    ]);
     hub.#recovering = false;
-    await hub.appleHealth.start(assistantSnap?.appleHealth, assistantSnap?.appleHealthExt);
-    await hub.mainCheckins.reconcile(context);
-    await hub.#reconcileDispatchedConfirmations(context);
-    await hub.#failureRecovery.startLegacyRecovery(context);
-    await hub.mediaJobs.start();
-    await hub.usageCaps.start();
-    await hub.personality.start();
-    hub.#watchdog.start();
-    harness.resume();
-    await hub.#topics.startTitles(context);
-    await hub.settingsAssistant.start();
-    await hub.#mediaDelivery.reconcilePendingRelays();
-
-    await hub.archiveInactiveTopics(context);
-    hub.#topics.startAutoArchive();
-    await hub.sideQuestions.start(context);
-    hub.#startUploadCleanup();
-    await hub.memoryRuntime.start({ hasCustomStorage: Boolean(init.storage), isKnownSecret });
-    hub.#bootCompleted = true;
+    await Promise.all([
+      hub.appleHealth.start(assistantSnap?.appleHealth, assistantSnap?.appleHealthExt), hub.mainCheckins.reconcile(context),
+      hub.#reconcileDispatchedConfirmations(context), hub.#failureRecovery.startLegacyRecovery(context),
+      hub.mediaJobs.start(), hub.usageCaps.start(), hub.personality.start(),
+    ]);
+    hub.#watchdog.start(); harness.resume();
+    const memScrubDigest = !init.storage ? await computeScrubSecretsDigest(connectionManager.knownSecrets, connectionVault) : undefined;
+    hub.#memScrubDigest = memScrubDigest;
+    await Promise.all([
+      hub.#topics.startTitles(context), hub.settingsAssistant.start(), hub.#mediaDelivery.reconcilePendingRelays(),
+      hub.archiveInactiveTopics(context), hub.sideQuestions.start(context),
+      hub.memoryRuntime.start({ hasCustomStorage: Boolean(init.storage), isKnownSecret, ...(memScrubDigest ? { watermark: { secretsDigest: memScrubDigest } } : {}) }),
+    ]);
+    hub.#topics.startAutoArchive(); hub.#startUploadCleanup(); hub.#bootCompleted = true;
     return hub;
     } catch (error) {
       const cleanup = hubRef ? [() => hubRef!.close(BACKGROUND_CONTEXT)] :
@@ -3521,7 +3494,7 @@ export class KuloHub implements OrchestratorController {
         break;
       }
       case "chat.abort":
-        await this.abortForegroundTurn(message.topicId || "root", context, intent, message.expectedConversationId);
+        await this.abortForegroundTurn(message.topicId || "root", context, intent, message.expectedConversationId, source);
         fallback = { topicId: message.topicId || "root" }; break;
       case "chat.retry":
         await this.retryTurn(message.topicId || "root", message.requestId, context, intent, message.expectedConversationId);
@@ -3595,8 +3568,9 @@ export class KuloHub implements OrchestratorController {
     context: Context = BACKGROUND_CONTEXT,
     intent?: DeliveryIntent,
     expectedConversationId?: number,
+    source?: ChatMessageSource,
   ): Promise<void> {
-    return this.#chat.abortForegroundTurn(topicId, context, intent, expectedConversationId);
+    return this.#chat.abortForegroundTurn(topicId, context, intent, expectedConversationId, source);
   }
 
   /** Retry the most recent unanswered turn in an idle topic without re-sending user input. */
@@ -4644,7 +4618,7 @@ export class KuloHub implements OrchestratorController {
     this.#watchdog.stopTimer();
     this.#topics.stopAutoArchiveTimer();
     await finish(() => this.sideQuestions.close());
-    await finish(() => this.memoryRuntime.close());
+    await finish(() => this.#mainBrain.close()); await finish(() => this.memoryRuntime.close());
     this.mainCheckins.close();
     await finish(this.#closeHealthBridge);
     await finish(() => this.appleHealth.close());
@@ -4687,6 +4661,15 @@ export class KuloHub implements OrchestratorController {
     await finish(() => this.search.close());
     await finish(() => this.#releaseProxy());
     if (this.#bootCompleted && errors.length === 0) {
+      if (!this.#hasCustomStorage) {
+        const kuloDb = path.join(this.config.stateDir, "kulo.sqlite");
+        const memDb = this.memoryRuntime.isScrubClean() ? path.join(this.config.stateDir, "memory.sqlite") : undefined;
+        if (this.#kuloScrubDigest && this.#kuloScrubDigest === this.#memScrubDigest && memDb) recordScrubWatermark(this.config.stateDir, [kuloDb, memDb], this.#kuloScrubDigest);
+        else {
+          if (this.#kuloScrubDigest) recordScrubWatermark(this.config.stateDir, [kuloDb], this.#kuloScrubDigest);
+          if (this.#memScrubDigest && memDb) recordScrubWatermark(this.config.stateDir, [memDb], this.#memScrubDigest);
+        }
+      }
       const shutdownNodeId =
         this.#clusterHostContext?.localNodeId && this.#clusterHostContext.localNodeId !== "local"
           ? this.#clusterHostContext.localNodeId
@@ -5499,8 +5482,7 @@ export class KuloHub implements OrchestratorController {
     if (this.#uploadCleanupTimer || this.#closed) return;
     this.#uploadCleanupTimer = setInterval(() => {
       if (this.#closed) return;
-      try { this.uploads.cleanupIncompleteUploads(); this.uploads.cleanupDrafts(); this.uploads.cleanupToolOverflows(); }
-      catch (error) { console.warn("[KuloUploads] Periodic upload cleanup failed", error); }
+      void this.uploads.cleanupAllAsync().catch((error) => console.warn("[KuloUploads] Periodic upload cleanup failed", error));
     }, 60 * 60_000);
     this.#uploadCleanupTimer.unref?.();
   }

@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import {
+  isMainBrainProviderId,
   resolveEffectiveExecutionMode,
   resolveRolePresetFromPool,
   type TicketCardView,
@@ -41,10 +42,12 @@ import type {
   TurnContextReader,
 } from "./hub-kernel-ports.js";
 import type { HubWatchdog } from "./hub-watchdog.js";
+import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { KuloProjects, ProjectError } from "./projects.js";
 import { formatUserTaskInstructionMessage } from "./prompts.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
+import { KuloSettingsDoc } from "./settings.js";
 import { classifyTicketOutcome, recordTicketOutcomeToWorkingMemory } from "./working-memory.js";
 import {
   CoordinatorEventEntry,
@@ -55,11 +58,19 @@ import {
   recordProcessedCommand,
   toTicketCardView,
   WorkerRecoveryEntry,
+  type WorkerRecoveryEntryData,
 } from "./state.js";
 import { assertRecoveryGuard } from "./task-recovery.js";
 import { admitTicketCloseInTx, admitTicketSteerInTx } from "./ticket-control-tx.js";
-import type { TicketDispatchService } from "./ticket-dispatch-service.js";
-import { areTicketDevicesOnline } from "./ticket-dispatch.js";
+import {
+  resolveOriginTurnControlInputs,
+  type TicketDispatchService,
+} from "./ticket-dispatch-service.js";
+import {
+  areTicketDevicesOnline,
+  normalizeModelOriginTurn,
+  type ModelOriginTurn,
+} from "./ticket-dispatch.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
 import type { TicketStagedApplyService } from "./ticket-staged-apply.js";
 import {
@@ -73,6 +84,18 @@ import { injectEventToolsInTx } from "./tool-surface.js";
 import type { CloseTicketParams, SteerTicketParams } from "./tools-router.js";
 import type { KuloUiCards } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
+
+export type SteerTicketInput = SteerTicketParams & {
+  originTurn?: ModelOriginTurn;
+};
+
+export type CloseTicketInput = CloseTicketParams & {
+  originTurn?: ModelOriginTurn;
+};
+
+export type StopTicketOrigin =
+  | { conversationId: number; toolTaskId: number }
+  | { conversationId?: number; originTurn: ModelOriginTurn };
 
 export interface TicketControlPorts {
   turnContext: TurnContextReader;
@@ -114,6 +137,22 @@ export class TicketControlService {
 
   #ticketDevicesOnline(ticket: Readonly<TicketRecord>): boolean {
     return areTicketDevicesOnline(ticket, (id) => this.#deps.envManager.getEnvDescriptor(id));
+  }
+
+  async #resolveRecoveryGuard(
+    originConversationId: number | undefined,
+    originToolTaskId: number | undefined,
+    originTurn: ModelOriginTurn | undefined,
+    context: Context,
+  ): Promise<{ normalizedTurn?: { conversationId: number; inputEntryIds: number[] }; recoveryGuard?: WorkerRecoveryEntryData }> {
+    const normalizedTurn = normalizeModelOriginTurn(originTurn, originConversationId, originToolTaskId);
+    if (normalizedTurn) {
+      const inputs = await resolveOriginTurnControlInputs(this.#deps.harness, normalizedTurn, context, originConversationId);
+      const first = inputs[0];
+      return { normalizedTurn, recoveryGuard: first && WorkerRecoveryEntry.is(first) ? first.data : undefined };
+    }
+    const recoveryGuard = await this.#deps.ports.turnContext.currentRecoveryGuard(originConversationId, context, originToolTaskId);
+    return { recoveryGuard };
   }
 
   async receiptTicket(receipt: Readonly<DeliveryReceipt>, context: Context): Promise<TicketCardView> {
@@ -163,7 +202,7 @@ export class TicketControlService {
   }
 
   async steerTicket(
-    params: SteerTicketParams,
+    params: SteerTicketInput,
     context: Context = BACKGROUND_CONTEXT,
     suppliedIntent?: DeliveryIntent,
   ): Promise<TicketCardView> {
@@ -183,13 +222,22 @@ export class TicketControlService {
   }
 
   async #steerTicket(
-    params: SteerTicketParams,
+    params: SteerTicketInput,
     context: Context,
     intent?: DeliveryIntent,
     prior?: Readonly<DeliveryReceipt>,
   ): Promise<TicketCardView> {
     const { harness, envManager, projects, uploads, connectionManager, actionConfirmations, uiCards, liveSettings, runtimeGates, ports } = this.#deps;
-    const recoveryGuard = await ports.turnContext.currentRecoveryGuard(params.originConversationId, context, params.originToolTaskId);
+    const { normalizedTurn, recoveryGuard } = await this.#resolveRecoveryGuard(
+      params.originConversationId,
+      params.originToolTaskId,
+      params.originTurn,
+      context,
+    );
+    const effectiveParams = normalizedTurn && params.originConversationId === undefined
+      ? { ...params, originConversationId: normalizedTurn.conversationId }
+      : params;
+    const originConversationId = effectiveParams.originConversationId;
     if (params.attachments?.some((asset) => uploads.getUpload(asset.id)?.record.internalOnly)) {
       throw Object.assign(new Error("内部资源不可作为普通附件发送。"), { code: "attachment_forbidden", status: 403 });
     }
@@ -209,7 +257,7 @@ export class TicketControlService {
     }
     let effectiveText = params.text;
     const live = liveSettings.get();
-    if (params.originConversationId === undefined && params.decisionOptionId) {
+    if (originConversationId === undefined && params.decisionOptionId) {
       const linkedPending = ticket.waiting?.requestId
         ? await actionConfirmations.getById(ticket.waiting.requestId, context)
         : undefined;
@@ -229,7 +277,7 @@ export class TicketControlService {
         return toTicketCardView(ticket, live.roles);
       }
     }
-    if (params.originConversationId === undefined && ticket.waiting?.requestId) {
+    if (originConversationId === undefined && ticket.waiting?.requestId) {
       const pending = await actionConfirmations.getById(ticket.waiting.requestId, context);
       if (pending && pending.payload.kind === "computer_handoff" && pending.status === "pending") {
         ports.computer.clearHandoff(params.ticketId);
@@ -290,30 +338,43 @@ export class TicketControlService {
             };
             liveTicket.updatedAt = now;
             if (originConv) {
-              await injectEventToolsInTx(tx, originConv.id, ["kulo_host_action_decide"]);
-              await submitAutomaticChatInput(tx, originConv, {
-                type: "input",
-                content: connectionManager.redact(
-                  formatUserTaskInstructionMessage({
-                    title: liveTicket.title,
-                    ticketId: liveTicket.id,
-                    requestId: pending.id,
-                    manualText,
-                  }),
-                ),
-                whenBusy: "followUp",
-                requestId: `kulo:task-manual:${pending.id}:${cleanCmdId ?? randomUUID()}`,
-                entry: {
-                  kind: CoordinatorEventEntry.kind,
-                  data: {
-                    eventKind: "user_task_instruction",
-                    requestId: pending.id,
-                    ticketId: liveTicket.id,
-                    manualText,
-                    createdAt: now,
-                  },
-                },
-              });
+              const content = connectionManager.redact(
+                formatUserTaskInstructionMessage({
+                  title: liveTicket.title,
+                  ticketId: liveTicket.id,
+                  requestId: pending.id,
+                  manualText,
+                }),
+              );
+              const requestId = `kulo:task-manual:${pending.id}:${cleanCmdId ?? randomUUID()}`;
+              const entryData = {
+                eventKind: "user_task_instruction" as const,
+                requestId: pending.id,
+                ticketId: liveTicket.id,
+                manualText,
+                createdAt: now,
+              };
+              const settings = await tx.doc(KuloSettingsDoc);
+              if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(originConv.id), state)) {
+                const topicId = state.conversationToTopic?.[String(originConv.id)];
+                const topic = topicId ? state.topics?.[topicId] : undefined;
+                if (!(topic && (topic.deletedAt !== undefined || topic.archived)) && !(await tx.submissionByRequest(originConv.id, requestId))) {
+                  await originConv.submit(tx, {
+                    type: "write",
+                    requestId,
+                    entry: buildContextOnlyWriteEntry(content, CoordinatorEventEntry.kind, entryData),
+                  });
+                }
+              } else {
+                await injectEventToolsInTx(tx, originConv.id, ["kulo_host_action_decide"]);
+                await submitAutomaticChatInput(tx, originConv, {
+                  type: "input",
+                  content,
+                  whenBusy: "followUp",
+                  requestId,
+                  entry: { kind: CoordinatorEventEntry.kind, data: entryData },
+                });
+              }
             }
             return toTicketCardView(liveTicket, live.roles);
           }, context);
@@ -329,22 +390,22 @@ export class TicketControlService {
       if (pending && pending.payload.kind === "ticket_decision" && (pending.status === "pending" || pending.status === "pending_orchestrator")) {
         await actionConfirmations.resolveProgrammatically(pending.id, {
           status: "approved", selectedChoiceId: params.decisionOptionId ?? "chat",
-          resultSummary: params.originConversationId !== undefined ? "已通过对话处理" : "已在任务详情确认", markExecuted: true,
+          resultSummary: originConversationId !== undefined ? "已通过对话处理" : "已在任务详情确认", markExecuted: true,
         }, context);
       } else if (!pending && ticket.waiting.cardId) {
         await uiCards.settle(ticket.waiting.cardId, {
-          status: "submitted", resultSummary: params.originConversationId !== undefined ? "已通过对话处理" : "已在任务详情确认",
+          status: "submitted", resultSummary: originConversationId !== undefined ? "已通过对话处理" : "已在任务详情确认",
         });
       }
     }
 
     const isUserFreeTextSteer =
-      params.originConversationId === undefined &&
+      originConversationId === undefined &&
       !params.internalResume &&
       !params.decisionOptionId &&
       effectiveText === params.text;
-    const assignmentSource = params.originConversationId !== undefined
-      ? await ports.ticketDispatch.agentDispatchSource(params.originConversationId, params.originToolTaskId, context)
+    const assignmentSource = originConversationId !== undefined
+      ? await ports.ticketDispatch.agentDispatchSource(originConversationId, params.originToolTaskId, context, undefined, normalizedTurn)
       : isUserFreeTextSteer
         ? { intent: extractAgentDispatchIntent(effectiveText, live.roles, envManager.listEnvs(), live.externalClients) }
         : {};
@@ -400,7 +461,7 @@ export class TicketControlService {
     const { card, created, injected, interruptTarget } = await harness.commit(
       (tx) =>
         admitTicketSteerInTx(tx, {
-          params, cleanCmdId, intent, recoveryGuard, workerConv, prompt, modelPrompt, replyTo,
+          params: effectiveParams, cleanCmdId, intent, recoveryGuard, workerConv, prompt, modelPrompt, replyTo,
           preparedContent: prepared.content, preparedAttachments: prepared.attachments, attachmentIds,
           activeRoles: liveSettings.get().roles,
           isParking: (id) => ports.reconciler.isParking(id),
@@ -432,12 +493,12 @@ export class TicketControlService {
     ticketId: string,
     reason: string | undefined,
     context: Context = BACKGROUND_CONTEXT,
-    commandIdOrOrigin?: string | { conversationId: number; toolTaskId: number },
-    originArgument?: { conversationId: number; toolTaskId: number },
+    commandIdOrOrigin?: string | StopTicketOrigin,
+    originArgument?: StopTicketOrigin,
     suppliedIntent?: DeliveryIntent,
   ): Promise<TicketCardView> {
     const commandId = typeof commandIdOrOrigin === "string" ? commandIdOrOrigin : undefined;
-    const origin = typeof commandIdOrOrigin === "object" ? commandIdOrOrigin : originArgument;
+    const origin = commandIdOrOrigin && typeof commandIdOrOrigin === "object" ? commandIdOrOrigin : originArgument;
     const intent = suppliedIntent ?? clientDeliveryIntent({ type: "ticket.stop", ticketId, commandId, reason });
     return this.#deps.delivery.withDelivery(
       intent, context,
@@ -489,13 +550,22 @@ export class TicketControlService {
     reason: string | undefined,
     context: Context,
     commandId: string | undefined,
-    origin: { conversationId: number; toolTaskId: number } | undefined,
+    origin: StopTicketOrigin | undefined,
     intent?: DeliveryIntent,
     prior?: Readonly<DeliveryReceipt>,
     deleteSchedule = false,
   ): Promise<TicketCardView> {
     const { harness, actionConfirmations, liveSettings, ports } = this.#deps;
-    const controlInput = await ports.turnContext.currentControlInput(origin?.conversationId, context, origin?.toolTaskId);
+    const normalizedTurn = origin && "originTurn" in origin
+      ? normalizeModelOriginTurn(origin.originTurn, origin.conversationId, "toolTaskId" in origin ? (origin as { toolTaskId?: number }).toolTaskId : undefined)
+      : undefined;
+    const controlInput = normalizedTurn
+      ? (await resolveOriginTurnControlInputs(harness, normalizedTurn, context, origin?.conversationId))[0]
+      : await ports.turnContext.currentControlInput(
+          origin?.conversationId,
+          context,
+          origin && "toolTaskId" in origin ? origin.toolTaskId : undefined,
+        );
     if (controlInput && WorkerRecoveryEntry.is(controlInput)) {
       throw new ProjectError(409, "recovery_stop_denied", "自动恢复回合不能自行停止任务，请保留现有执行或请求用户决定。");
     }
@@ -584,7 +654,7 @@ export class TicketControlService {
   }
 
   async closeTicket(
-    params: CloseTicketParams,
+    params: CloseTicketInput,
     context: Context = BACKGROUND_CONTEXT,
     suppliedIntent?: DeliveryIntent,
   ): Promise<TicketCardView> {
@@ -599,13 +669,21 @@ export class TicketControlService {
     );
   }
 
-  async #closeTicket(params: CloseTicketParams, context: Context, intent?: DeliveryIntent): Promise<TicketCardView> {
+  async #closeTicket(params: CloseTicketInput, context: Context, intent?: DeliveryIntent): Promise<TicketCardView> {
     const { harness, actionConfirmations, liveSettings, runtimeGates, ports } = this.#deps;
-    const recoveryGuard = await ports.turnContext.currentRecoveryGuard(params.originConversationId, context, params.originToolTaskId);
+    const { normalizedTurn, recoveryGuard } = await this.#resolveRecoveryGuard(
+      params.originConversationId,
+      params.originToolTaskId,
+      params.originTurn,
+      context,
+    );
+    const effectiveParams = normalizedTurn && params.originConversationId === undefined
+      ? { ...params, originConversationId: normalizedTurn.conversationId }
+      : params;
     const activeRoles = liveSettings.get().roles;
-    const cleanCmdId = params.commandId?.trim();
+    const cleanCmdId = effectiveParams.commandId?.trim();
     const { card, changed, stagedToDiscard } = await harness.commit(
-      (tx) => admitTicketCloseInTx(tx, { params, cleanCmdId, intent, recoveryGuard, activeRoles }),
+      (tx) => admitTicketCloseInTx(tx, { params: effectiveParams, cleanCmdId, intent, recoveryGuard, activeRoles }),
       context,
     );
     if (stagedToDiscard) {

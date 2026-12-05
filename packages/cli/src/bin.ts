@@ -4,19 +4,41 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createInterface } from "node:readline/promises";
 import { KULO_VERSION, type DevicePeerConfig } from "@kulo/protocol";
-import {
-  activateStagedPeer, claimKuloRuntime, DeviceRoleTransitions, discoverDevicePeer, discoverKuloRuntime, getPeerConfigPath, LocalInstanceInUseError, KuloEnvAgent,
-  normalizePeerHubUrl, PublicIngressManager, readExistingHostRuntimeToken, readPeerConfig, stageDevicePeer, startDevicePeer, type DevicePeerRuntime, type HostAppChannel, type LocalInstanceOwner,
+import type {
+  DevicePeerRuntime,
+  DeviceRoleTransitions,
+  HostAppChannel,
+  LocalInstanceOwner,
+  PublicIngressManager,
 } from "@kulo/env";
-import {
-  createStandbyHostBridge, findRunningHub, getClusterProtectedPaths, HubStateInUseError, KuloHub, loadDotEnv,
-  recoverInterruptedClusterTransition, resolveClusterPaths, resolveHubStateDir, runPreStartFence, startKuloHubServer, type KuloHubServer,
-} from "@kulo/hub";
-import { runTuiChatClient } from "./tui-chat.js";
-import { cliJoinInput, confirmRunningPeer, findRunningDevicePeer, joinRunningHub, resolveChatConnection, runJoinedDeviceCommand } from "./device-launch.js";
-import { startHeadlessHost } from "./headless-host.js";
+import type { KuloHub, KuloHubServer } from "@kulo/hub";
+
+function loadDotEnv(envFilePath = path.resolve(process.cwd(), ".env")): void {
+  if (!fs.existsSync(envFilePath)) return;
+  const content = fs.readFileSync(envFilePath, "utf8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+function resolveHubStateDir(override?: string): string {
+  return path.resolve(override ?? process.env.KULO_STATE_DIR ?? path.join(process.cwd(), ".kulo-state"));
+}
 
 function resolveOptionalWebDistDir(): string | undefined {
   const candidate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
@@ -107,7 +129,6 @@ interface CliRuntimeResources {
 }
 
 async function main(runtime: CliRuntimeResources): Promise<void> {
-  loadDotEnv();
   const [, , subcommand = "dev", ...rest] = process.argv;
 
   if (subcommand === "-v" || subcommand === "--version" || subcommand === "version") {
@@ -120,18 +141,18 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
     return;
   }
 
-  const cliWebDistDir = resolveOptionalWebDistDir();
   if (subcommand === "host") {
     const portRaw = getFlag(rest, "--port");
     const port = portRaw !== undefined ? Number.parseInt(portRaw, 10) : undefined;
     const channelRaw = getFlag(rest, "--channel");
     const channel: HostAppChannel = channelRaw === "dev" ? "dev" : "release";
+    const { startHeadlessHost } = await import("./headless-host.js");
     const handle = await startHeadlessHost({
       dataDir: getFlag(rest, "--data-dir"),
       channel,
       host: getFlag(rest, "--host"),
       ...(port !== undefined && Number.isInteger(port) ? { port } : {}),
-      webDistDir: getFlag(rest, "--web-dir") ?? cliWebDistDir,
+      webDistDir: getFlag(rest, "--web-dir") ?? resolveOptionalWebDistDir(),
       noLocalEnv: hasFlag(rest, "--no-local-env"),
     });
     const shutdown = () => {
@@ -146,45 +167,76 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
   }
 
   if (subcommand === "hub" || subcommand === "dev" || subcommand === "open" || subcommand === "join") {
+    loadDotEnv();
+    const cliWebDistDir = resolveOptionalWebDistDir();
     const host = getFlag(rest, "--host");
     const portStr = getFlag(rest, "--port");
     const stateDir = getFlag(rest, "--state-dir");
     const directory = resolveHubStateDir(stateDir);
+    const {
+      activateStagedPeer, claimKuloRuntime, DeviceRoleTransitions: DeviceRoleTransitionsCtor, discoverDevicePeer,
+      discoverKuloRuntime, getPeerConfigPath, normalizePeerHubUrl, PublicIngressManager: PublicIngressManagerCtor,
+      readExistingHostRuntimeToken, readPeerConfig, stageDevicePeer, startDevicePeer,
+    } = await import("@kulo/env");
+    let localToken = process.env.KULO_AUTH_TOKEN?.trim() || readExistingHostRuntimeToken(path.join(directory, "runtime-token")) || undefined;
+    const current = subcommand === "open" || subcommand === "join" ? await discoverKuloRuntime(directory, localToken) : undefined;
+    if (subcommand === "open" && current) {
+      console.log(`Kulo 已在运行，Web 控制台：${current.url.origin}`);
+      if (!hasFlag(rest, "--no-open")) await openHubConsole(current.url);
+      return;
+    }
+
+    const { cliJoinInput, confirmRunningPeer, findRunningDevicePeer, joinRunningHub, runJoinedDeviceCommand } = await import("./device-launch.js");
+    let hubModPromise: Promise<typeof import("@kulo/hub")> | undefined;
+    const loadHub = () => (hubModPromise ??= import("@kulo/hub"));
     const peerConfigPath = getPeerConfigPath();
-    const clusterPaths = resolveClusterPaths(path.dirname(directory), {
-      hubStateDir: directory,
-      peerConfigPath,
-    });
-    const clusterProtectedPaths = getClusterProtectedPaths(clusterPaths);
+    let clusterContextPromise: Promise<{
+      hubMod: typeof import("@kulo/hub");
+      clusterPaths: ReturnType<typeof import("@kulo/hub")["resolveClusterPaths"]>;
+      clusterProtectedPaths: string[];
+    }> | undefined;
+    const getClusterContext = () => (clusterContextPromise ??= (async () => {
+      const hubMod = await loadHub();
+      const clusterPaths = hubMod.resolveClusterPaths(path.dirname(directory), {
+        hubStateDir: directory,
+        peerConfigPath,
+      });
+      return {
+        hubMod,
+        clusterPaths,
+        clusterProtectedPaths: hubMod.getClusterProtectedPaths(clusterPaths),
+      };
+    })());
     const claimRuntime = () => runtime.owner ??= claimKuloRuntime(directory);
     let clusterRecovered = false;
-    const ensureClusterRecovered = async (): Promise<void> => {
-      if (clusterRecovered) return;
+    const ensureClusterRecovered = async () => {
+      const context = await getClusterContext();
+      if (clusterRecovered) return context;
       claimRuntime();
-      await recoverInterruptedClusterTransition(clusterPaths);
+      await context.hubMod.recoverInterruptedClusterTransition(context.clusterPaths);
       clusterRecovered = true;
+      return context;
     };
     const noLocalEnv = hasFlag(rest, "--no-local-env");
     const noTui = subcommand !== "dev" || hasFlag(rest, "--no-tui") || !process.stdin.isTTY;
     const allowRoleSwitch = subcommand !== "hub" && noTui;
-    const publicIngress = runtime.publicIngress = new PublicIngressManager({ stateDir: directory });
+    const publicIngress = runtime.publicIngress = new PublicIngressManagerCtor({ stateDir: directory });
 
     let activeHub: KuloHub | undefined;
     let activeServer: KuloHubServer | undefined;
     let activePeer: DevicePeerRuntime | undefined;
     let boundPort = portStr ? Number.parseInt(portStr, 10) : undefined;
-    let localToken = process.env.KULO_AUTH_TOKEN?.trim() || readExistingHostRuntimeToken(path.join(directory, "runtime-token")) || undefined;
     let roles: DeviceRoleTransitions;
 
     const startCliHub = async (): Promise<{ hub: KuloHub; server: KuloHubServer }> => {
-      await ensureClusterRecovered();
+      const { hubMod, clusterPaths, clusterProtectedPaths } = await ensureClusterRecovered();
       if (activePeer) {
         await activePeer.close();
         activePeer = undefined;
       }
       if (activeServer) { await activeServer.close(); activeServer = undefined; }
       if (activeHub) { await activeHub.close(); activeHub = undefined; }
-      const nextHub = await KuloHub.open({
+      const nextHub = await hubMod.KuloHub.open({
         config: {
           ...(host ? { host } : {}),
           ...(boundPort !== undefined ? { port: boundPort } : {}),
@@ -198,7 +250,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
       localToken = nextHub.config.authToken ?? localToken;
       let nextServer: KuloHubServer;
       try {
-        nextServer = await startKuloHubServer(nextHub, {
+        nextServer = await hubMod.startKuloHubServer(nextHub, {
           runtimeOwner: runtime.owner,
           publicIngress,
           ...(boundPort !== undefined ? { port: boundPort } : {}),
@@ -217,7 +269,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
 
     const startCliPeer = async (config: DevicePeerConfig): Promise<DevicePeerRuntime> => {
       if (!config.publicAccess?.enabled || config.publicAccess.allowRelay === false) await publicIngress.stop();
-      await ensureClusterRecovered();
+      const { hubMod, clusterPaths, clusterProtectedPaths } = await ensureClusterRecovered();
       if (activePeer) { await activePeer.close(); activePeer = undefined; }
       if (activeServer) { await activeServer.close(); activeServer = undefined; }
       if (activeHub) { await activeHub.close(); activeHub = undefined; }
@@ -227,7 +279,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
         port: boundPort, authToken: localToken,
         webDistDir: cliWebDistDir,
         protectedPaths: [directory, ...clusterProtectedPaths],
-        standbyHost: createStandbyHostBridge({ paths: clusterPaths }),
+        standbyHost: hubMod.createStandbyHostBridge({ paths: clusterPaths }),
         ...(allowRoleSwitch ? { roleTransitions: roles } : {}),
         onLog: (message) => console.log(message),
       });
@@ -245,15 +297,9 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
       runtime.owner?.close();
       if (failures.length) throw new AggregateError(failures, "未能完整关闭 Kulo。");
     })();
-    roles = new DeviceRoleTransitions({ startHub: startCliHub, startPeer: startCliPeer,
+    roles = new DeviceRoleTransitionsCtor({ startHub: startCliHub, startPeer: startCliPeer,
       onRecoveryFailure: (error) => { console.error(error.message); process.exitCode = 1; },
     });
-    const current = subcommand === "open" || subcommand === "join" ? await discoverKuloRuntime(directory, localToken) : undefined;
-    if (subcommand === "open" && current) {
-      console.log(`Kulo 已在运行，Web 控制台：${current.url.origin}`);
-      if (!hasFlag(rest, "--no-open")) await openHubConsole(current.url);
-      return;
-    }
     if (subcommand === "join") {
       const input = cliJoinInput(rest, readPeerConfig());
       if (input.spkiSHA256 === undefined && current?.status.role === "joined" && current.status.hubUrl === normalizePeerHubUrl(input.hubUrl)) {
@@ -265,12 +311,13 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
         if (!hasFlag(rest, "--no-open")) await openHubConsole(current.url);
         return;
       }
-      const existing = current?.url ?? await findRunningHub(directory, localToken);
+      const existing = current?.url ?? await (await loadHub()).findRunningHub(directory, localToken);
       if (existing) {
         const root = getFlag(rest, "--root");
-        const confirmed = await joinRunningHub(async () => (await discoverKuloRuntime(directory, localToken))?.url ?? await findRunningHub(directory, localToken),
+        const confirmed = await joinRunningHub(async () => (await discoverKuloRuntime(directory, localToken))?.url ?? await (await loadHub()).findRunningHub(directory, localToken),
           { ...input, rootDir: root && (root.startsWith("~") ? root : path.resolve(root)) }, async (message) => {
           if (!process.stdin.isTTY) return false;
+          const { createInterface } = await import("node:readline/promises");
           const prompt = createInterface({ input: process.stdin, output: process.stdout });
           try { return /^(y|yes|是)$/i.test((await prompt.question(`${message} 继续接入？[y/N] `)).trim()); }
           finally { prompt.close(); }
@@ -280,6 +327,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
         if (process.stdin.isTTY && !hasFlag(rest, "--no-tui")) {
           const ws = new URL("/ws/client", confirmed);
           ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
+          const { runTuiChatClient } = await import("./tui-chat.js");
           await runTuiChatClient({ wsUrl: ws.toString(), authToken: confirmed.searchParams.get("token") ?? undefined });
         }
         return;
@@ -300,7 +348,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
         localToken = peer.authToken;
         return { url: peer.url, ready: peer.ready, close: closeRuntime };
       },
-      runTui: (options) => runTuiChatClient({ ...options, authToken: localToken }),
+      runTui: async (options) => (await import("./tui-chat.js")).runTuiChatClient({ ...options, authToken: localToken }),
       openBrowser: async (url) => {
         const entry = new URL(url);
         if (localToken) entry.searchParams.set("token", localToken);
@@ -312,8 +360,8 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
       if (!activePeer && !activeHub) runtime.owner?.close();
       return;
     }
-    await ensureClusterRecovered();
-    const fence = await runPreStartFence(clusterPaths, { defaultRootDir: process.cwd() });
+    const { hubMod, clusterPaths } = await ensureClusterRecovered();
+    const fence = await hubMod.runPreStartFence(clusterPaths, { defaultRootDir: process.cwd() });
     if (fence.action === "start_peer") {
       const peer = await startCliPeer(fence.peerConfig);
       localToken = peer.authToken;
@@ -357,6 +405,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
     }
 
     if (!noTui) {
+      const { runTuiChatClient } = await import("./tui-chat.js");
       await runTuiChatClient({
         wsUrl: server.clientWsUrl,
         authToken: hub.config.authToken,
@@ -367,6 +416,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
   }
 
   if (subcommand === "env") {
+    loadDotEnv();
     const connectUrl =
       getFlag(rest, "--connect") ??
       process.env.KULO_HUB_WS_URL ??
@@ -382,6 +432,7 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
     const authToken = getFlag(rest, "--token") ?? process.env.KULO_ENV_TOKEN;
     if (!authToken?.trim()) throw new Error("Env registration requires KULO_ENV_TOKEN or --token with a node-specific credential.");
 
+    const { KuloEnvAgent } = await import("@kulo/env");
     const agent = new KuloEnvAgent({
       hubUrl: connectUrl,
       envId,
@@ -407,6 +458,12 @@ async function main(runtime: CliRuntimeResources): Promise<void> {
   }
 
   if (subcommand === "chat") {
+    loadDotEnv();
+    const [{ readPeerConfig }, { resolveChatConnection }, { runTuiChatClient }] = await Promise.all([
+      import("@kulo/env"),
+      import("./device-launch.js"),
+      import("./tui-chat.js"),
+    ]);
     await runTuiChatClient(resolveChatConnection(rest, process.env, () => readPeerConfig()));
     return;
   }
@@ -422,14 +479,23 @@ async function launch(): Promise<void> {
     try { return await main(runtime); }
     catch (error) {
       try { await runtime.publicIngress?.stop(); } finally { runtime.owner?.close(); }
-      if (error instanceof LocalInstanceInUseError && ["open", "join"].includes(process.argv[2] ?? "")) continue;
-      if (!(error instanceof HubStateInUseError) || process.argv[2] !== "open") throw error;
-      const fallbackToken = process.env.KULO_AUTH_TOKEN?.trim() || readExistingHostRuntimeToken(path.join(error.stateDir, "runtime-token"));
-      const url = await findRunningHub(error.stateDir, fallbackToken);
-      if (!url) continue;
-      console.log(`Kulo 已在运行，Web 控制台：${url.origin}`);
-      if (!hasFlag(process.argv.slice(3), "--no-open")) await openHubConsole(url);
-      return;
+      const subcommand = process.argv[2] ?? "";
+      if (subcommand === "open" || subcommand === "join") {
+        const { LocalInstanceInUseError, readExistingHostRuntimeToken } = await import("@kulo/env");
+        if (error instanceof LocalInstanceInUseError) continue;
+        if (subcommand === "open" && error instanceof Error && "stateDir" in error && typeof (error as { stateDir?: unknown }).stateDir === "string") {
+          const { HubStateInUseError, findRunningHub } = await import("@kulo/hub");
+          if (error instanceof HubStateInUseError) {
+            const fallbackToken = process.env.KULO_AUTH_TOKEN?.trim() || readExistingHostRuntimeToken(path.join(error.stateDir, "runtime-token"));
+            const url = await findRunningHub(error.stateDir, fallbackToken);
+            if (!url) continue;
+            console.log(`Kulo 已在运行，Web 控制台：${url.origin}`);
+            if (!hasFlag(process.argv.slice(3), "--no-open")) await openHubConsole(url);
+            return;
+          }
+        }
+      }
+      throw error;
     }
   }
 }

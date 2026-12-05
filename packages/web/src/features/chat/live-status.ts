@@ -45,6 +45,10 @@ export const TOOL_ACTION_LABELS: Readonly<Record<string, BilingualActionPhrase>>
     running: ["正在查看任务状态", "Checking task status"],
     done: ["查看任务状态", "Checked task status"],
   },
+  kulo_tasks: {
+    running: ["正在查看任务状态", "Checking task status"],
+    done: ["查看任务状态", "Checked task status"],
+  },
   kulo_inspect: {
     running: ["正在查看任务状态", "Checking task status"],
     done: ["检查任务详情", "Inspected task"],
@@ -66,6 +70,10 @@ export const TOOL_ACTION_LABELS: Readonly<Record<string, BilingualActionPhrase>>
     done: ["应用工作区修改", "Applied workspace changes"],
   },
   web_search: {
+    running: ["正在搜索", "Searching"],
+    done: ["搜索网页", "Searched web"],
+  },
+  search_web: {
     running: ["正在搜索", "Searching"],
     done: ["搜索网页", "Searched web"],
   },
@@ -96,6 +104,14 @@ export const TOOL_ACTION_LABELS: Readonly<Record<string, BilingualActionPhrase>>
   kulo_computer_handoff: {
     running: ["正在请求人工接管", "Requesting handoff"],
     done: ["请求人工接管", "Requested handoff"],
+  },
+  memory_access: {
+    running: ["正在访问记忆", "Accessing memory"],
+    done: ["访问记忆", "Accessed memory"],
+  },
+  kulo_memory: {
+    running: ["正在访问记忆", "Accessing memory"],
+    done: ["访问记忆", "Accessed memory"],
   },
   memory_recall: {
     running: ["正在检索记忆", "Searching memory"],
@@ -418,9 +434,9 @@ export function resolveLiveWaitStatus(
       running: true,
       language: options.language,
     });
-    const detail = active.actionMeta?.targetLabel ?? active.name;
+    const detail = active.actionMeta?.targetLabel?.trim();
     return {
-      label: options.showProcess ? `${base} · ${detail}` : `${base}…`,
+      label: options.showProcess && detail ? `${base} · ${detail}` : `${base}…`,
       elapsedSuffix: null,
     };
   }

@@ -98,8 +98,8 @@ export {
   type ParsedClusterAuthHeader,
 } from "./cluster-security.js";
 
-export { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse, type ClaudeAuthStatusProbe, type ExternalAgentServiceOptions, type ExternalAgentToolHandler } from "./external-agents.js";
-export { normalizeExternalImageMimeType, prependKuloInstructions, resolveSafeExternalImages, type ExternalImageMimeType, type ResolvedExternalImage } from "./external-agent-validation.js";
+export { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse, type ClaudeAuthStatusProbe, type ExternalAgentServiceOptions, type ExternalAgentToolHandler, type ExternalAgentToolPayload, type MainBrainToolHandler } from "./external-agents.js";
+export { isValidExternalToolRequestMessage, normalizeExternalImageMimeType, prependKuloInstructions, resolveSafeExternalImages, type ExternalImageMimeType, type ResolvedExternalImage } from "./external-agent-validation.js";
 export {
   clampQuotaPercent,
   formatQuotaCurrencyAmount,
@@ -123,6 +123,8 @@ export { probeGrokQuota, type GrokQuotaCliRunner } from "./external-agent-acp.js
 export { SAFE_HOST_GIT_ARGS, STAGED_NON_COW_MAX_BYTES, STAGED_NON_COW_MAX_FILES, StagedWorkspaceConflictError, StagedWorkspaceOversizedError, applyStagedChanges, cloneStagedWorkspace, computeStagedDiff, preflightNonCowWorkspace, safeHostGitEnv, scanWorkspaceManifest, type CloneStagedWorkspaceOptions } from "./staged-workspace.js";
 export { StagedWorkspaceService, type StagedWorkspaceServiceOptions } from "./staged-workspace-service.js";
 export { EXTERNAL_AGENT_MCP_DEFINED_TOOL_NAMES, EXTERNAL_AGENT_MCP_TOOLS, type ExternalAgentMcpInvocation, type ExternalAgentMcpScope } from "./external-agent-mcp.js";
+export { MAIN_BRAIN_MCP_DEFINED_TOOL_NAMES, MAIN_BRAIN_MCP_SERVER_NAME, MAIN_BRAIN_MCP_TOOLS, startMainBrainMcp, validateMainBrainToolArguments, type MainBrainMcpInvocation, type MainBrainMcpOptions, type MainBrainMcpScope, type MainBrainMcpServer } from "./main-brain-mcp.js";
+export { assertIsolatedMainBrainCommands, ensureMainBrainIsolationDirs, isAllowedMainBrainPermission, launchMainBrainAcpTurn, MAIN_BRAIN_ALLOWED_BUILTIN_COMMANDS, MAIN_BRAIN_ALLOWED_PERMISSIONS, MAIN_BRAIN_DEFAULT_AGENT_NAME, MAIN_BRAIN_ISOLATION_ERROR_CODE, renderMainBrainAgentMarkdown, selectMainBrainPermissionChoice, type MainBrainAcpHostLaunchOptions, type MainBrainIsolationDirs } from "./main-brain-acp-host.js";
 export {
   HUB_STATE_LOCK_FILES,
   KULO_RUNTIME_INSTANCE_FILES,

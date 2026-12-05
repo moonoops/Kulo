@@ -3,8 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { TopicSummary } from "@kulo/protocol";
-import { describe, expect, it } from "vitest";
-import { TopicRow, type TopicRowActivity } from "./topic-row";
+import { afterEach, describe, expect, it } from "vitest";
+import { setLanguage } from "../../kulo-i18n";
+import { NEUTRAL_HEALTH_SUMMARY_EN, NEUTRAL_HEALTH_SUMMARY_ZH } from "../notifications/session-notification-format";
+import { localizeTopicPreview, TopicRow, type TopicRowActivity } from "./topic-row";
 
 function render(
   layout: "topic" | "project",
@@ -153,5 +155,25 @@ describe("neutral dropdown delete menu items", () => {
     const projectsSidebar = fs.readFileSync(path.join(webSrc, "features/projects/projects-sidebar.tsx"), "utf8");
     expect(topicRow).toContain('<KuloIcon name="delete" size={16} />');
     expect(projectsSidebar).toContain('<KuloIcon name="delete" size={16} />');
+  });
+});
+
+describe("private-health neutral preview localization", () => {
+  afterEach(() => {
+    setLanguage("zh-CN");
+  });
+
+  it("localizes the neutral health preview summary in English while preserving ordinary text", () => {
+    setLanguage("zh-CN");
+    expect(localizeTopicPreview(NEUTRAL_HEALTH_SUMMARY_ZH)).toBe(NEUTRAL_HEALTH_SUMMARY_ZH);
+    expect(localizeTopicPreview("普通回复预览")).toBe("普通回复预览");
+
+    setLanguage("en");
+    expect(localizeTopicPreview(NEUTRAL_HEALTH_SUMMARY_ZH)).toBe(NEUTRAL_HEALTH_SUMMARY_EN);
+    expect(localizeTopicPreview("Ordinary preview")).toBe("Ordinary preview");
+
+    const html = render("topic", undefined, 0, false, 0, { title: NEUTRAL_HEALTH_SUMMARY_ZH });
+    expect(html).toContain(NEUTRAL_HEALTH_SUMMARY_EN.replaceAll("&", "&amp;"));
+    expect(html).not.toContain(NEUTRAL_HEALTH_SUMMARY_ZH);
   });
 });

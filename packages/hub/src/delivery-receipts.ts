@@ -108,6 +108,7 @@ export function validateReliableClientMessage(message: ReliableClientMessage): v
   const invalid = () => { throw Object.assign(new Error("消息内容或操作参数无效。"), { code: "invalid_message", status: 400 }); };
   const identifier = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.length <= 256 && !/[\u0000-\u001f]/.test(value);
   if ("topicId" in message && message.topicId !== undefined && !identifier(message.topicId)) invalid();
+  if ("originDeviceId" in message && message.originDeviceId !== undefined && !identifier(message.originDeviceId)) invalid();
   if ("expectedConversationId" in message && message.expectedConversationId !== undefined &&
       (!Number.isSafeInteger(message.expectedConversationId) || message.expectedConversationId < 1)) invalid();
   if ("ticketId" in message && !identifier(message.ticketId)) invalid();

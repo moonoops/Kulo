@@ -132,12 +132,6 @@ const routeId = z.string().regex(/^[^\x00-\x20\x7f/\\]+$/u);
 export { routeId as ApnsRouteIdSchema };
 const nonnegativeInteger = z.int().nonnegative();
 const hexToken = z.string().regex(/^(?:[a-f0-9]{2})+$/);
-const appleId = z.string().regex(/^[A-Z0-9]{10}$/);
-const proxyUrl = z.url({ protocol: /^https?$/ });
-// Check the wire spelling too: URL parsing can silently discard path segments and whitespace.
-const redactedProxyUrl = proxyUrl.pipe(z.string().regex(
-  /^https?:\/\/[^@/?#\\\s]+\/?$/i, "Expected a proxy origin without credentials",
-));
 
 export const ApnsPushDestinationSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("topic"), hubId: routeId, topicId: routeId }),
@@ -301,7 +295,7 @@ export const ApnsRegisteredDeviceSummarySchema = z.strictObject({
   updatedAt: nonnegativeInteger,
   ...deliveryStatusFields,
   platform: ApnsPlatformSchema.optional(),
-  route: z.enum(["direct", "pushRelay", "pending", "unavailable"]).optional(),
+  route: z.enum(["pushRelay", "pending", "unavailable"]).optional(),
   relayExpiresAt: nonnegativeInteger.optional(),
   e2eeKeyId: PushE2eeKeyIdSchema.optional(),
   e2eeStatus: MobilePushE2eeStatusSchema.optional(),
@@ -309,49 +303,24 @@ export const ApnsRegisteredDeviceSummarySchema = z.strictObject({
 export type ApnsRegisteredDeviceSummary = z.infer<typeof ApnsRegisteredDeviceSummarySchema>;
 
 export const ApnsPushConfigViewSchema = z.strictObject({
-  configured: z.boolean(),
-  enabled: z.boolean(),
-  ready: z.boolean(),
   canManageApnsCredentials: z.boolean(),
-  keyScope: ApnsKeyScopeSchema,
-  sandboxReady: z.boolean(),
-  productionReady: z.boolean(),
-  source: z.enum(["vault", "env", "none"]),
-  keyId: appleId.optional(),
-  teamId: appleId.optional(),
-  bundleId: nonempty,
-  hasPrivateKey: z.boolean(),
-  keyFingerprint: z.string().regex(/^[a-f0-9]{12}$/).optional(),
-  proxyUrl: redactedProxyUrl.optional(),
-  hasProxyAuth: z.boolean().optional(),
   contentPreview: ApnsContentPreviewModeSchema,
   vaultAvailable: z.boolean(),
   vaultError: z.string().optional(),
-  lastConfigError: z.string().optional(),
   updatedAt: nonnegativeInteger.optional(),
   registeredDevices: z.array(ApnsRegisteredDeviceSummarySchema),
-  pushRelayEnabled: z.boolean().optional(),
-  relayPolicy: MobilePushRelayPolicySchema.optional(),
+  pushRelayEnabled: z.boolean(),
+  relayPolicy: MobilePushRelayPolicySchema,
 });
 export type ApnsPushConfigView = z.infer<typeof ApnsPushConfigViewSchema>;
 
 export const ApnsPushConfigUpdateRequestSchema = z.strictObject({
-  enabled: z.boolean().optional(),
-  keyId: appleId.optional(),
-  teamId: appleId.optional(),
-  bundleId: nonempty.optional(),
-  keyScope: ApnsKeyScopeSchema.optional(),
+  pushRelayEnabled: z.boolean().optional(),
   contentPreview: ApnsContentPreviewModeSchema.optional(),
-  proxyUrl: proxyUrl.nullable().optional(),
-  privateKeyPem: nonempty.optional(),
 });
 export type ApnsPushConfigUpdateRequest = z.infer<typeof ApnsPushConfigUpdateRequestSchema>;
-// The v1 store spreads its parsed update into apns-config.json. The v2 writer
-// routes this switch to push-relay.json so that older standby readers still work.
-export const ApnsPushConfigV2UpdateRequestSchema = ApnsPushConfigUpdateRequestSchema.extend({
-  pushRelayEnabled: z.boolean().optional(),
-});
-export type ApnsPushConfigV2UpdateRequest = z.infer<typeof ApnsPushConfigV2UpdateRequestSchema>;
+export const ApnsPushConfigV2UpdateRequestSchema = ApnsPushConfigUpdateRequestSchema;
+export type ApnsPushConfigV2UpdateRequest = ApnsPushConfigUpdateRequest;
 
 export const ApnsTestPushRequestSchema = z.strictObject({
   deviceId: nonempty.optional(),

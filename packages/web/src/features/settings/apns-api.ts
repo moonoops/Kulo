@@ -14,7 +14,3 @@ export async function getApnsPushConfig(signal?: AbortSignal) {
 export async function saveApnsPushConfig(body: ApnsPushConfigV2UpdateRequest) {
   return ApnsPushConfigViewSchema.parse(await apiRequest(configPath, { method: "PUT", body, redirect: "error" }));
 }
-
-export async function clearApnsPushConfig() {
-  return ApnsPushConfigViewSchema.parse(await apiRequest(configPath, { method: "DELETE", redirect: "error" }));
-}

@@ -395,6 +395,45 @@ describe("Apple Health HTTP authorities", () => {
     });
   });
 
+  it("allows paired desktop peers over the verified TLS connector to manage owner, profile, check-in, and training routes", async () => {
+    await withHealthServer(async ({ peers, request }) => {
+      const desktopViaConnector = { token: peers.desktop.clientToken, viaConnector: true };
+
+      for (const suffix of ["status", "config/ext", "coverage", "summary", "checkins", "profile", "training/sessions?v=2", "training-sources/xunji?v=2"]) {
+        expect((await request(`${healthRoot}/${suffix}`, desktopViaConnector)).status, suffix).toBe(200);
+      }
+
+      const updated = await request(healthRoot + "/profile", {
+        ...desktopViaConnector, method: "PUT", body: { expectedSubjectiveVersion: 0, trainingSplit: "Upper / Lower" },
+      });
+      expect(updated.status).toBe(200);
+      expect(AppleHealthProfileSchema.parse(updated.body)).toMatchObject({
+        subjectiveVersion: 1, updatedBy: "owner_web", subjective: { trainingSplit: "Upper / Lower" },
+      });
+
+      const rolledBack = await request(healthRoot + "/profile/rollback", {
+        ...desktopViaConnector, method: "POST", body: { expectedSubjectiveVersion: 1, targetVersion: 0 },
+      });
+      expect(rolledBack.status).toBe(200);
+      expect(AppleHealthProfileSchema.parse(rolledBack.body)).toMatchObject({
+        subjectiveVersion: 2, updatedBy: "owner_web",
+      });
+
+      // Desktop peers over the connector must still fail closed on cross-origin, untrusted proxy headers, query tokens, and local host imports.
+      expect((await request(healthRoot + "/profile", {
+        ...desktopViaConnector, method: "PUT", headers: { origin: "https://unrelated.invalid" },
+        body: { expectedSubjectiveVersion: 2, trainingSplit: "Blocked" },
+      })).status).toBe(403);
+      expect((await request(healthRoot + "/checkins", {
+        ...desktopViaConnector, headers: { "x-real-ip": "203.0.113.10" },
+      })).status).toBe(403);
+      expect((await request(healthRoot + "/checkins?token=", desktopViaConnector)).status).toBe(403);
+      expect((await request(healthRoot + "/import", {
+        ...desktopViaConnector, method: "POST", body: { filePath: "/unavailable" },
+      })).status).toBe(403);
+    });
+  });
+
   it("uses the authenticated source for reads, writes and self-removal and preserves clear conflicts on the wire", async () => {
     await withHealthServer(async ({ peers, request }) => {
       const phone = { token: peers.first.clientToken, viaConnector: true };

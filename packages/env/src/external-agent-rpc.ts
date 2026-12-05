@@ -71,7 +71,11 @@ export class ExternalAgentRpc {
           const id = message.id;
           void this.#request(message.method, params, id).then(
             (result) => this.#respond(id, result),
-            () => this.#respond(id, undefined, { code: -32603, message: "Client refused the agent request" }),
+            (err: unknown) => {
+              const code = typeof (err as { code?: unknown })?.code === "number" ? (err as { code: number }).code : -32603;
+              const msg = code === -32601 && err instanceof Error && err.message ? err.message.slice(0, 200) : "Client refused the agent request";
+              this.#respond(id, undefined, { code, message: msg });
+            },
           );
         } else this.#notification(message.method, params);
       } else if (typeof message.id === "number") {
