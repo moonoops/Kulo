@@ -283,6 +283,6 @@ const DesktopSystemPermissionsSchema = z.strictObject({
     kind: z.enum(["accessibility", "screen"]),
     state: z.enum(["granted", "not-determined", "denied", "restricted", "unknown", "unsupported"]),
     detail: z.string().max(1000).optional(),
-  })).length(2).refine((items) => items[0]!.kind !== items[1]!.kind),
+  })).length(2).refine((items) => items.length === 2 && items[0]?.kind !== items[1]?.kind),
 });
 export const isDesktopSystemPermissions = (v: unknown): v is DesktopSystemPermissions => DesktopSystemPermissionsSchema.safeParse(v).success;

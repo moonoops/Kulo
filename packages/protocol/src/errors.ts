@@ -153,7 +153,7 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
   const parts = [reason && !(reason === "model_error" && detail) ? reason : "", detail ?? "", rawMessage && rawMessage !== detail ? rawMessage : ""].filter(Boolean);
   const rawDetail = parts.length ? truncateRedacted(parts.join(" · ")) : undefined;
   const sourceText = detail || rawMessage || "", info = extractUpstreamErrorInfo(sourceText);
-  const make = (kind: FriendlyErrorKind, title: string, hint: string, retryable: boolean, suggestModelSettings: boolean, customRaw = rawDetail): FriendlyErrorDescriptor => ({
+  const make = (kind: FriendlyErrorKind, title: string, hint: string, retryable: boolean, suggestModelSettings: boolean, customRaw: string | null = rawDetail ?? null): FriendlyErrorDescriptor => ({
     kind, title, hint, retryable, suggestModelSettings, isUserAbort: false,
     ...(info.statusCode !== undefined ? { statusCode: info.statusCode } : {}), ...(customRaw ? { rawDetail: customRaw } : {}),
   });
@@ -168,7 +168,7 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
   const mainBrain = reason ? MAIN_BRAIN_ERRORS[reason] : undefined;
   if (mainBrain) {
     const extraRaw = rawMessage && rawMessage !== detail ? truncateRedacted(rawMessage) : undefined;
-    return make(mainBrain[0], mainBrain[1], (sourceText ? redactSecrets(sourceText) : "") || mainBrain[2], mainBrain[3], true, extraRaw);
+    return make(mainBrain[0], mainBrain[1], (sourceText ? redactSecrets(sourceText) : "") || mainBrain[2], mainBrain[3], true, extraRaw ?? null);
   }
   const haystack = [reason ?? "", info.combinedText, info.errorType ?? "", info.errorCode ?? ""].join("\n").toLowerCase();
   const rule = ERROR_RULES.find(([match]) => match({ reason, haystack, statusCode: info.statusCode, errorType: info.errorType, errorCode: info.errorCode, hasImageContext: hasAny(haystack, IMAGE_CONTEXT_TERMS) }));
@@ -177,5 +177,5 @@ export function describeKuloError(input: FriendlyErrorInput): FriendlyErrorDescr
     return make(kind, title, typeof hint === "function" ? hint(modelLabel) : hint, retryable, suggest);
   }
   const clean = info.cleanMessage ? redactSecrets(info.cleanMessage) : "";
-  return make("unknown", "操作未能完成", clean && clean.length <= 180 ? clean : "请求处理过程中遇到异常，请稍后重试。", false, false, rawDetail && rawDetail !== clean ? rawDetail : undefined);
+  return make("unknown", "操作未能完成", clean && clean.length <= 180 ? clean : "请求处理过程中遇到异常，请稍后重试。", false, false, rawDetail && rawDetail !== clean ? rawDetail : null);
 }
