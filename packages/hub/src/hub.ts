@@ -328,6 +328,7 @@ import {
   toPublicSettingsView,
   type KuloDurableSettings,
 } from "./settings.js";
+import { createHubServices, type HubServices } from "./core/hub-kernel.js";
 import { isLoopbackHost } from "./mcp-presets.js";
 
 function isLoopbackEndpointUrl(rawUrl: string): boolean {
@@ -519,6 +520,10 @@ export class KuloHub implements OrchestratorController {
   readonly #models: Models;
   readonly #releaseProxy: () => Promise<void>;
   readonly #stateOwner: HubStateOwner;
+  #services?: HubServices;
+  get services(): HubServices {
+    return (this.#services ??= createHubServices(this, { settings: this.#settingsStore, runtimeGates: this.#runtimeGates, turnContext: this.#turnContext, inlineWaiters: this.#inlineWaiters, notifyClusterDirty: (k) => this.#notifyClusterDirty(k) }));
+  }
   get localInstance(): Pick<HubStateOwner, "publish" | "proveLocalIdentity"> { return this.#stateOwner; }
   get bootGate(): Readonly<BootGateStartResult & { bootWasFailover: boolean }> {
     return { ...this.#bootGate, bootWasFailover: this.#bootWasFailover };
