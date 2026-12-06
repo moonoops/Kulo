@@ -27,10 +27,7 @@ const NEW_FILE_MAX_LINES = 900;
  * to permanently tighten the baseline (or delete the entry once <= 900 lines).
  */
 const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {
-  "packages/hub/src/hub.ts": 5498,
   "packages/protocol/src/android.ts": 3656,
-  "packages/web/src/App.tsx": 1907,
-  "packages/hub/src/server.ts": 1607,
 };
 
 function countLines(content: string): number {
