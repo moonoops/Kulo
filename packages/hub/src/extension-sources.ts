@@ -1,1 +1,1 @@
-export { analyzeExtensionSource, ExtensionSourceError, type ExtensionSourceAnalysis, type ExtensionSourceRoute } from "./extensions.js";
+export * from "./extension-packages.js";

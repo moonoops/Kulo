@@ -28,19 +28,13 @@ export function sanitizeSearchSources(value: unknown, opts?: { allowPrivateNetwo
 export function nativeSearchEvidence(value: unknown): { sources: WebSource[]; searchSuggestions: string[] } {
   if (!isRecord(value) || value.role !== "assistant" || ["error", "aborted", "length"].includes(String(value.stopReason))) return { sources: [], searchSuggestions: [] };
   const sources = sanitizeSearchSources(value.kuloSearchSources);
-  const searchSuggestions = sources.length && Array.isArray(value.kuloSearchSuggestions)
-    ? value.kuloSearchSuggestions.filter((x): x is string => typeof x === "string" && x.length <= 24_000).slice(-4) : [];
+  const searchSuggestions = sources.length && Array.isArray(value.kuloSearchSuggestions) ? value.kuloSearchSuggestions.filter((x): x is string => typeof x === "string" && x.length <= 24_000).slice(-4) : [];
   return { sources, searchSuggestions };
 }
 
-function isEscaped(s: string, idx: number): boolean {
-  let n = 0;
-  for (let i = idx - 1; i >= 0 && s[i] === "\\"; i--) n++;
-  return n % 2 === 1;
-}
-
+const isEscaped = (s: string, idx: number) => { let n = 0; for (let i = idx - 1; i >= 0 && s[i] === "\\"; i--) n++; return n % 2 === 1; };
 function withoutCode(value: string): string {
-  let fence: { mark: string; length: number } | undefined;
+  let fence: { mark: string; length: number } | undefined, out = "", off = 0;
   const lines = value.slice(0, 200_000).split("\n").map((line) => {
     const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) { if (m?.[1]?.[0] === fence.mark && m[1].length >= fence.length && !m[2]?.trim()) fence = undefined; return ""; }
@@ -49,24 +43,13 @@ function withoutCode(value: string): string {
   }).join("\n");
   const ticks = [...lines.matchAll(/`+/g)], following = new Map<number, number>(), next = new Array<number>(ticks.length).fill(-1);
   for (let i = ticks.length - 1; i >= 0; i--) { const len = ticks[i]![0].length; next[i] = following.get(len) ?? -1; following.set(len, i); }
-  let out = "", off = 0;
-  for (let i = 0; i < ticks.length; i++) {
-    const close = next[i]!;
-    if (close < 0) continue;
-    out += lines.slice(off, ticks[i]!.index); off = ticks[close]!.index + ticks[close]![0].length; i = close;
-  }
+  for (let i = 0; i < ticks.length; i++) { const close = next[i]!; if (close < 0) continue; out += lines.slice(off, ticks[i]!.index); off = ticks[close]!.index + ticks[close]![0].length; i = close; }
   return out + lines.slice(off);
 }
-
 function closingBracket(s: string, start: number): number {
-  for (let i = start + 1, d = 1; i < s.length; i++) {
-    if (isEscaped(s, i)) continue;
-    if (s[i] === "[") d++;
-    if (s[i] === "]" && --d === 0) return i;
-  }
+  for (let i = start + 1, d = 1; i < s.length; i++) if (!isEscaped(s, i)) { if (s[i] === "[") d++; else if (s[i] === "]" && --d === 0) return i; }
   return -1;
 }
-
 function destination(s: string, start: number): { url: string; end: number } | undefined {
   let i = start, raw = "";
   const skipWs = () => { while (i < s.length && /\s/.test(s[i]!)) i++; };
@@ -85,15 +68,9 @@ function destination(s: string, start: number): { url: string; end: number } | u
     if (depth !== 0) return undefined;
   }
   skipWs();
-  if (s[i] === '"' || s[i] === "'") {
-    const q = s[i++]!;
-    while (i < s.length && (s[i] !== q || isEscaped(s, i))) i++;
-    if (s[i++] !== q) return undefined;
-    skipWs();
-  }
+  if (s[i] === '"' || s[i] === "'") { const q = s[i++]!; while (i < s.length && (s[i] !== q || isEscaped(s, i))) i++; if (s[i++] !== q) return undefined; skipWs(); }
   return s[i] === ")" ? { url: raw, end: i } : undefined;
 }
-
 function citedUrls(markdown: string, opts?: { allowPrivateNetwork?: boolean }): Set<string> {
   const urls = new Set<string>(), refs = new Map<string, string>();
   const add = (raw?: string) => { const u = raw ? normalizeWebSourceUrl(raw.replace(/&amp;/g, "&"), opts) : undefined; if (u) urls.add(u); };
