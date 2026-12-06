@@ -29,14 +29,8 @@ const NEW_FILE_MAX_LINES = 900;
 const LEGACY_FILE_LINE_CEILINGS: Record<string, number> = {
   "packages/hub/src/hub.ts": 5498,
   "packages/protocol/src/android.ts": 3656,
-  "packages/hub/src/settings-assistant.ts": 2089,
   "packages/web/src/App.tsx": 1907,
-  "packages/hub/src/providers.ts": 1881,
   "packages/hub/src/server.ts": 1607,
-  "packages/hub/src/settings.ts": 1236,
-  "packages/hub/src/scheduler.ts": 1204,
-  "packages/web/src/features/settings/external-agent-connect-card.tsx": 1062,
-  "packages/web/src/features/settings/api-provider-modal.tsx": 924,
 };
 
 function countLines(content: string): number {
