@@ -1,7 +1,7 @@
 import * as P from "@kulo/protocol";
 import { parseCodexRateLimitsSnapshot, quotaStatus, runQuotaProbe } from "./external-agent-quota.js";
 import * as R from "./external-agent-rpc.js";
-import { approvedAgentEnv, createExternalPipeFactory, externalRuntimePaths, headersMap, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
+import { approvedAgentEnv, attachDriverPipe, createExternalPipeFactory, externalRuntimePaths, headersMap, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
 import { prependKuloInstructions, resolveDriverImages } from "./external-agent-validation.js";
 
 const { arr, asObj, asStr, defined, trim } = R;
@@ -157,11 +157,7 @@ export async function connectCodex(
     },
     failed: (err) => { if (!st.closed && st.submitted) complete("uncertain", err.message); },
   });
-  const pipe = await ctx.pipe({
-    executable: ctx.executable, args: ["app-server"], cwd, env: {}, isolated: false, readOnly: ro,
-    runtimePaths: externalRuntimePaths(ctx.executable), onStdout: (d) => rpc.accept(d), onStderr: (d) => event("error", Buffer.from(d).toString("utf8")),
-  });
-  rpc.attach(pipe);
+  const pipe = await attachDriverPipe(ctx, ["app-server"], ro, rpc);
   const driver: ExternalDriver = {
     cancel: async () => {
       st.cancelReq = true;

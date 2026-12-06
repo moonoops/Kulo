@@ -24,6 +24,7 @@ import { executeComputerUseWithCompat } from "./computer-browser-batch.js";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import { isExternalAgentRequest, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
 import { canonicalExecutionPath as canon, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
+import { closeServer, listenServer } from "./platform-fs.js";
 import type { AuthorizeDirectoryInput } from "./project-directories.js";
 import {
   AbortableTaskMap, abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, errMsg, failRpcMap,
@@ -109,9 +110,7 @@ export class EnvManager {
         const p = peers.get(id);
         if (!p) return null;
         if (!hasTrusted(p.descriptor.capabilities)) return p.conn;
-        let c = p.modeConns.get(mode);
-        if (!c) p.modeConns.set(mode, (c = this.#relayConn(id, { executionMode: mode })));
-        return c;
+        return p.modeConns.get(mode) ?? p.modeConns.set(mode, this.#relayConn(id, { executionMode: mode })).get(mode)!;
       },
       getSandboxProtectedPaths: () => this.#protPaths(options.getProtectedPaths),
       getCoreProtectedPaths: () => this.#protPaths(options.getCoreProtectedPaths),
@@ -284,7 +283,7 @@ export class EnvManager {
     if (this.#srv) return;
     const s = this.#s;
     const srv = net.createServer((sock) => attachBridgeRelaySocket(sock, s.bridgeSecret, (id) => s.peers.get(id)));
-    await new Promise<void>((res, rej) => srv.once("error", rej).listen(0, "127.0.0.1", () => res(void srv.removeListener("error", rej))));
+    await listenServer(srv, { port: 0, host: "127.0.0.1" });
     const addr = srv.address();
     if (!addr || typeof addr === "string") throw new Error("Failed to bind internal EnvManager loopback bridge");
     this.#srv = srv;
@@ -397,6 +396,11 @@ export class EnvManager {
     this.#notify();
   }
 
+  #onlinePeer(id: string, offlineMsg: string): RemoteWsPeer & { ws: WebSocket } {
+    const p = this.#s.peers.get(id);
+    if (!p?.descriptor.online || !isOpenWs(p.ws)) throw new Error(offlineMsg);
+    return p as RemoteWsPeer & { ws: WebSocket };
+  }
   #androidPeer(id: string): RemoteWsPeer & { ws: WebSocket } {
     this.#assertOpen();
     const s = this.#s;
@@ -404,8 +408,7 @@ export class EnvManager {
     const p = s.peers.get(id);
     if (!p || !P.hasAndroidNativeCapability(p.descriptor)) throw new Error("Android operations require a native Android device");
     if (!s.leases.acceptsActive(id, p.lease)) throw new Error("Android device connection lease changed");
-    if (!p.descriptor.online || !isOpenWs(p.ws)) throw new Error("Android device is offline");
-    return p as RemoteWsPeer & { ws: WebSocket };
+    return this.#onlinePeer(id, "Android device is offline");
   }
   async requestAndroid(id: string, input: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult> {
     if (!P.isAndroidRequest(input) || input.deviceId !== id) throw new Error("Invalid Android operation request");
@@ -468,11 +471,9 @@ export class EnvManager {
       if (!this.#l?.externalAgents) throw new Error("Local external agent runtime is not enabled");
       return this.#l.externalAgents.request(request, signal);
     }
-    const p = this.#s.peers.get(id);
-    if (!p?.descriptor.online || !isOpenWs(p.ws)) throw new Error(`External agent device '${id}' is offline`);
-    const caps = p.descriptor.capabilities;
+    const p = this.#onlinePeer(id, `External agent device '${id}' is offline`);
     const needCap = (cap: string, what: string) => {
-      if (!caps.includes(cap)) throw new Error(`The selected device must update its Kulo Env before ${what}`);
+      if (!p.descriptor.capabilities.includes(cap)) throw new Error(`The selected device must update its Kulo Env before ${what}`);
     };
     needCap("external-agents", "connecting external agents");
     if (request.operation === "quota") needCap(P.EXTERNAL_AGENT_QUOTA_CAPABILITY, "checking external agent quotas");
@@ -488,8 +489,7 @@ export class EnvManager {
   }
   #projReq(id: string, request: P.ProjectEnvRequest): Promise<ProjectResultValue> {
     this.#openPi(id);
-    const p = this.#s.peers.get(id);
-    if (!p?.descriptor.online || !isOpenWs(p.ws)) throw new Error(`Project device '${id}' is offline`);
+    const p = this.#onlinePeer(id, `Project device '${id}' is offline`);
     return this.#s.rpc.project.send(p.ws, "hub.project_request", { request }, {
       envId: id, meta: undefined, timeoutMs: request.action.startsWith("staged_") ? 60_000 : 15_000,
       timeoutError: "Project device did not confirm the operation in time",
@@ -663,8 +663,8 @@ export class EnvManager {
       const rec = this.#l ? await cleanupRecordedExecutions(path.join(this.#l.projects.privateDirectory, "executions"), { projectId }) : false;
       return { cleanupPending: Boolean(ext || res.some((r) => r.cleanupPending) || rec) };
     }
-    let ids = s.pRev.get(id);
-    if (!ids) s.pRev.set(id, (ids = new Set()));
+    const ids = s.pRev.get(id) ?? new Set<string>();
+    s.pRev.set(id, ids);
     ids.add(projectId);
     if (abortPeerStreamsIfOffline(s.peers.get(id), (m) => m.projectId === projectId, "Project execution revoked during disconnect")) return { cleanupPending: true };
     const result = await this.#projReq(id, { action: "revoke", projectId });
@@ -730,11 +730,9 @@ export class EnvManager {
     s.localConnection?.close();
     s.localConnection = null;
     for (const p of s.peers.values()) teardownPeer(p, "Hub shutting down", true, [1001, "Hub shutting down"]);
-    if (this.#srv) {
-      const srv = this.#srv;
-      this.#srv = null;
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
+    const srv = this.#srv;
+    this.#srv = null;
+    if (srv) await closeServer(srv).catch(() => {});
     if ((await localCleanup).some((r) => r.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
   #notify() { this.#o.onChange?.(this.listEnvs()); }

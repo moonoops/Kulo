@@ -216,39 +216,36 @@ export const quotaClaudeOptions = (executable: string, cwd: string, blockedEnvNa
   canUseTool: async () => ({ behavior: "deny", message: "Quota probe is read-only" }),
 });
 
-export async function probeClaudeQuota(o: {
+export function probeClaudeQuota(o: {
   executable: string; cwd: string; controlRoot: string; signal?: AbortSignal;
   timeoutMs?: number; redact?: (v: string) => string; queryFn?: ClaudeQueryFn; blockedEnvNames?: Iterable<string>;
 }): Promise<ExternalAgentQuotaProbeResult> {
-  if (o.signal?.aborted) return Q.quotaStatus("claude-code", "unavailable", "Quota check aborted");
-  const q = await openClaudeQuery({
-    cwd: o.cwd, controlRoot: o.controlRoot, queryFn: o.queryFn, options: quotaClaudeOptions(o.executable, o.cwd, o.blockedEnvNames),
-    buildMessage: () => ({ type: "user", message: { role: "user", content: "" }, parent_tool_use_id: null, session_id: "" }),
-  });
-  let timedOut = false;
-  let timer: NodeJS.Timeout | undefined;
-  o.signal?.addEventListener("abort", q.stop, { once: true });
-  const deadline = new Promise<never>((_, rej) => {
-    timer = setTimeout(() => {
-      timedOut = true;
+  return Q.runQuotaProbe("claude-code", o.signal, o.redact, "Claude quota failed", async () => {
+    const q = await openClaudeQuery({
+      cwd: o.cwd, controlRoot: o.controlRoot, queryFn: o.queryFn, options: quotaClaudeOptions(o.executable, o.cwd, o.blockedEnvNames),
+      buildMessage: () => ({ type: "user", message: { role: "user", content: "" }, parent_tool_use_id: null, session_id: "" }),
+    });
+    let timer: NodeJS.Timeout | undefined;
+    o.signal?.addEventListener("abort", q.stop, { once: true });
+    const deadline = new Promise<never>((_, rej) => {
+      timer = setTimeout(() => {
+        rej(new Error("Claude quota timed out"));
+        q.stop();
+      }, o.timeoutMs ?? 10_000).unref();
+    });
+    try {
+      await Promise.race([q.agent.initializationResult(), deadline]);
+      const usageFn = (q.agent as unknown as Record<string, unknown>).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+      if (typeof usageFn !== "function") return Q.quotaStatus("claude-code", "unavailable", "Installed Claude SDK does not expose active usage API");
+      const res = await Promise.race([(usageFn as (x?: { skipBehaviors?: boolean }) => Promise<unknown>).call(q.agent, { skipBehaviors: true }), deadline]);
+      return Q.parseClaudeControlUsageResponse(res, Date.now());
+    } finally {
+      clearTimeout(timer);
+      o.signal?.removeEventListener("abort", q.stop);
       q.stop();
-      rej(new Error("Claude quota timed out"));
-    }, o.timeoutMs ?? 10_000).unref();
+      await q.cleanup().catch(() => false);
+    }
   });
-  try {
-    await Promise.race([q.agent.initializationResult(), deadline]);
-    const usageFn = (q.agent as unknown as Record<string, unknown>).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
-    if (typeof usageFn !== "function") return Q.quotaStatus("claude-code", "unavailable", "Installed Claude SDK does not expose active usage API");
-    const res = await Promise.race([(usageFn as (x?: { skipBehaviors?: boolean }) => Promise<unknown>).call(q.agent, { skipBehaviors: true }), deadline]);
-    return Q.parseClaudeControlUsageResponse(res, Date.now());
-  } catch (err) {
-    return Q.quotaStatus("claude-code", "unavailable", Q.sanitizeQuotaError(timedOut ? "Claude quota timed out" : R.errMsg(err, "Claude quota failed"), o.redact));
-  } finally {
-    clearTimeout(timer);
-    o.signal?.removeEventListener("abort", q.stop);
-    q.stop();
-    await q.cleanup().catch(() => false);
-  }
 }
 
 export async function probeClaudeQuotaWithAuth(o: {

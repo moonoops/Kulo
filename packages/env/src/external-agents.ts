@@ -540,6 +540,14 @@ export class ExternalAgentService {
     return structuredClone({ ...st.run, events });
   }
 
+  #resolveExe(kind: P.ExternalAgentKind, req?: string): { exe?: string; err?: string } {
+    try {
+      const exe = D.resolveExternalExecutable(kind, req);
+      return exe ? { exe } : { err: kind === "acp" ? "Custom ACP requires absolute path" : "Local client executable was not found" };
+    } catch (e) {
+      return { err: this.#redact(R.errMsg(e, "Executable unavailable")) };
+    }
+  }
   async #detect(kind: P.ExternalAgentKind, requested?: string): Promise<P.ExternalAgentDetection> {
     await D.primeLoginShellPath();
     const base = emptyDet(kind);
@@ -548,13 +556,8 @@ export class ExternalAgentService {
       const app = S.detectMacApp("Grok Bot.app");
       return R.defined({ ...base, desktopAppInstalled: app.installed || undefined, version: app.version, error: "Experimental: specify local CDP endpoint and Bot ID" });
     }
-    let exe: string | undefined;
-    try {
-      exe = D.resolveExternalExecutable(kind, requested);
-    } catch (e) {
-      return { ...base, error: this.#redact(R.errMsg(e, "Executable unavailable")) };
-    }
-    if (!exe) return { ...base, error: kind === "acp" ? "Custom ACP requires absolute path" : "Local client executable was not found" };
+    const { exe, err } = this.#resolveExe(kind, requested);
+    if (!exe) return { ...base, error: err };
     const flavor = getAcpFlavor(kind);
     const r = await R.runBoundedProcess({
       executable: exe, args: [...(flavor?.versionArgs ?? ["--version"])],
@@ -608,13 +611,8 @@ export class ExternalAgentService {
     this.#bindingEnv(val);
     await D.primeLoginShellPath();
     if (!P.isQuotaSupportedExternalAgentKind(val.kind)) return Q.quotaStatus(val.kind, "unsupported");
-    let exe: string | undefined;
-    try {
-      exe = D.resolveExternalExecutable(val.kind, val.executable);
-    } catch (err) {
-      return Q.quotaStatus(val.kind, "unavailable", Q.sanitizeQuotaError(R.errMsg(err, "Executable unavailable"), this.#redact));
-    }
-    if (!exe) return Q.quotaStatus(val.kind, "unavailable", "Local client executable was not found");
+    const { exe, err } = this.#resolveExe(val.kind, val.executable);
+    if (!exe) return Q.quotaStatus(val.kind, "unavailable", err ? Q.sanitizeQuotaError(err, this.#redact) : undefined);
     const ctl = new AbortController();
     const onAbort = () => ctl.abort();
     if (extSig?.aborted) ctl.abort();
@@ -623,15 +621,15 @@ export class ExternalAgentService {
     const cwd = privDir(path.join(this.#o.rootDir, "external-agent-quota"));
     const runProbe = (async () =>
       val.kind === "codex"
-        ? D.probeCodexQuota({ executable: exe!, cwd, controlRoot: this.#ctl, pipeFactory: this.#o.pipeFactory, signal: ctl.signal, redact: this.#redact })
+        ? D.probeCodexQuota({ executable: exe, cwd, controlRoot: this.#ctl, pipeFactory: this.#o.pipeFactory, signal: ctl.signal, redact: this.#redact })
         : val.kind === "claude-code"
           ? C.probeClaudeQuotaWithAuth({
-            executable: exe!, cwd, controlRoot: this.#ctl, signal: ctl.signal, redact: this.#redact,
+            executable: exe, cwd, controlRoot: this.#ctl, signal: ctl.signal, redact: this.#redact,
             blockedEnvNames: this.#o.getBlockedEnvNames?.(), authStatus: this.#o.claudeAuthStatus, quotaProbe: this.#o.claudeQuotaProbe,
           })
           : probeGrokQuota({
-            executable: exe!, cwd, pathEnv: D.augmentedNativePath(process.env.PATH ?? ""), pipeFactory: this.#pipeFactory("grok"),
-            runtimePaths: D.externalRuntimePaths(exe!), runner: this.#o.grokQuotaRunner, signal: ctl.signal, redact: this.#redact,
+            executable: exe, cwd, pathEnv: D.augmentedNativePath(process.env.PATH ?? ""), pipeFactory: this.#pipeFactory("grok"),
+            runtimePaths: D.externalRuntimePaths(exe), runner: this.#o.grokQuotaRunner, signal: ctl.signal, redact: this.#redact,
           })
     )().finally(() => {
       extSig?.removeEventListener("abort", onAbort);
