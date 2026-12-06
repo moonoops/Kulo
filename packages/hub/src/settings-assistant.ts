@@ -9,7 +9,7 @@ import { SerialQueue } from "./core/json-store.js";
 import { jsonToolResult, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { LocalModelRegisterRequest } from "./model-configuration.js";
-import { buildSettingsAssistantPrompt } from "./prompts.js";
+import { buildSettingsAssistantPrompt } from "./prompts/surfaces.js";
 import { clonePlain as cp } from "./provider-connections.js";
 import { SETTINGS_ASSISTANT_MAX_TURNS } from "./run-health-policy.js";
 import * as ACT from "./settings-assistant-actions.js";

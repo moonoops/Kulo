@@ -25,12 +25,12 @@ import {
   BuiltinMemoryStore, BuiltinMemoryStoreError, isChitchatRecallQuery,
   type BuiltinMemoryRecallHit, type BuiltinMemoryRetainInput,
 } from "./builtin-memory-store.js";
-import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-paths.js";
+import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { isSafeMemoryText, type MemoryCallerContext } from "./hindsight.js";
-import { findMatchingForgottenTerm, matchesForgottenTerm, type ForgottenTermEntry } from "./memory-forget.js";
+import { findMatchingForgottenTerm, matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import { PersonalityDoc } from "./personality.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";

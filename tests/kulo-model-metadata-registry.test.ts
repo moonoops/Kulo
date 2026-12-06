@@ -7,7 +7,9 @@ import type {
   CustomProviderConfig, KuloSettingsView, ModelConfigurationDraft, ModelConfigurationSaveResult,
   ModelConfigurationWorkspace, ModelModality, ProviderCatalogItem, ProviderModelItem, ResolveModelMetadataResponse,
 } from "@kulo/protocol";
-import { KuloProviderManager, resolveHubConfig, startKuloHubServer, type KuloModelConfig } from "@kulo/hub";
+import { startKuloHubServer } from "@kulo/hub";
+import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
+import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { KuloModelConfiguration, ModelConfigurationDoc, type ModelConfigurationOptions } from "../packages/hub/src/model-configuration.js";
 import { normalizeModelIdCandidates } from "../packages/hub/src/model-metadata-parser.js";
 import { KuloModelMetadataRegistry } from "../packages/hub/src/model-metadata-registry.js";

@@ -14,12 +14,12 @@ import { extractAgentDispatchIntent } from "../packages/hub/src/agent-routing.js
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
 import { buildMainBrainDeltaContext, mergeMainBrainLiveOverlay } from "../packages/hub/src/main-brain-delta-sync.js";
-import { generateMainBrainFallback } from "../packages/hub/src/main-brain-fallback.js";
+import { generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "../packages/hub/src/main-brain-wake-gate.js";
 import { buildMainBrainSystemPromptAppend } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
-import { buildLiveToolActionMeta, finalizeToolActionMeta } from "../packages/hub/src/tool-step-summary.js";
+import { buildLiveToolActionMeta, finalizeToolActionMeta } from "../packages/hub/src/tool-surface.js";
 import { resolveLiveWaitStatus, resolveToolActionLabel } from "../packages/web/src/features/chat/live-status.js";
 import { describeLocalizedKuloError } from "../packages/web/src/kulo-error.js";
 import { setLanguage } from "../packages/web/src/kulo-i18n.js";

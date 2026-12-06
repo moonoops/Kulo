@@ -245,7 +245,6 @@ export const MAIN_BRAIN_MCP_TOOLS: readonly McpToolDef<MainBrainMcpToolName>[] =
   }, ["goal"]), false),
   T("kulo_tasks", "Inspect or stop background tasks.", O({ action: E(["status", "stop"]), task_id: S(120) }, ["action"]), false),
 ];
-export const MAIN_BRAIN_MCP_DEFINED_TOOL_NAMES: readonly MainBrainMcpToolName[] = MAIN_BRAIN_MCP_TOOLS.map((t) => t.name);
 void (MAIN_BRAIN_MCP_TOOL_NAMES satisfies readonly MainBrainMcpToolName[]);
 
 const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;

@@ -8,7 +8,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { defineEntry, type ConversationId } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import { KuloHub, KuloStateDoc, startKuloHubServer } from "@kulo/hub";
+import { KuloHub, startKuloHubServer } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
 import { collectContextTools, contentText, textTurn as txt, toolTurn as call } from "./helpers/hub-harness.js";

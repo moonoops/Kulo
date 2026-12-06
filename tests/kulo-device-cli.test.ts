@@ -10,6 +10,8 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import * as envMod from "@kulo/env";
+import type { EnvManagerOptions } from "../packages/env/src/bridge.js";
+import { installDevicePeer } from "../packages/env/src/peer.js";
 import {
   extractDeviceJoinMatches as extractJoins, filterDeviceIps,
   formatDeviceChatInvitation as fmtInvite, formatDeviceInstallerInstructions as fmtInst,
@@ -74,7 +76,7 @@ const mkDeps = (over: Partial<DeviceLaunchDependencies> = {}): DeviceLaunchDepen
   registerShutdown: vi.fn(() => vi.fn()), log: vi.fn(), ...over,
 });
 
-function nameFix(opts: envMod.EnvManagerOptions = {}) {
+function nameFix(opts: EnvManagerOptions = {}) {
   vi.spyOn(envMod, "collectDeviceSystemInfo").mockReturnValue(sysInfo);
   const dir = useTempDir("kulo-names-");
   const env = new envMod.EnvManager({
@@ -510,7 +512,7 @@ describe("one-time device pairing recovery", () => {
 
     const { inviteToken } = mgr.createInvitation({ hubUrl: srv.url, allowLoopback: true });
     const cfgPath = j(f.dir, "local", "connection.json");
-    const join = () => envMod.installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: cfgPath });
+    const join = () => installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: cfgPath });
     await expect(join()).rejects.toThrow();
     const pending = `${cfgPath}.pending`;
     const attemptFile = j(pending, fs.readdirSync(pending)[0]!);
@@ -523,7 +525,7 @@ describe("one-time device pairing recovery", () => {
     ]).toEqual([2, null, true, true, false]);
 
     mgr = f.reopen();
-    await expect(envMod.installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: j(f.dir, "other", "connection.json") })).rejects.toThrow();
+    await expect(installDevicePeer({ hubUrl: srv.url, inviteToken, configPath: j(f.dir, "other", "connection.json") })).rejects.toThrow();
     expect(attempts[2]).not.toBe(attempts[0]);
     drop = 1;
     const res = await join();

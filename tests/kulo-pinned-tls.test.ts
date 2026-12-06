@@ -11,11 +11,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { WebSocketServer } from "ws";
 import * as E from "@kulo/env";
 import * as H from "@kulo/hub";
+import { ClusterFenceMonitor } from "../packages/hub/src/cluster-lifecycle.js";
+import { ensureStandbyTlsIdentity, readTlsIdentitySpki, resolveClusterTlsIdentityFile, resolveClusterTlsIdentityParentDir, syncTlsIdentityFromVaultToHub, syncTlsIdentityToVault } from "../packages/hub/src/cluster-tls-identity.js";
 import { parseDeviceJoinInput } from "@kulo/protocol";
 import { cliJoinInput, joinRunningHub, resolveChatConnection } from "../packages/cli/src/device-launch.js";
 import { createPinnedHttpsAgent, createPinnedWebSocket, pinnedFetch, verifyPeerSpkiSha256 } from "../packages/env/src/pinned-tls.js";
 import { probeRemoteClusterNode } from "../packages/hub/src/cluster-lifecycle.js";
-import { fetchAndDecryptEnvelope } from "../packages/hub/src/cluster-sync-transport.js";
+import { fetchAndDecryptEnvelope } from "../packages/hub/src/cluster-sync-extras.js";
 import { buildDemotedPeerConfig, storedNodeTransport } from "../packages/hub/src/cluster-tls-identity.js";
 import { makePeerConfig } from "./helpers/domain-fixtures.js";
 import { connectWsClient, listenServer, waitWsClosed, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
@@ -387,8 +389,8 @@ describe("cluster pinned transport, CLI pinning & TLS vault", () => {
     const data = useTempDir("kulo-cluster-identity-", { realpath: false });
     const [hub, mobile] = [j(data, "custom-hub"), j(data, "custom-hub", "mobile-connect")];
     const idFile = (d: string) => j(d, "fixture-identity.json");
-    const syncTo = (g: string) => H.syncTlsIdentityToVault(hub, data, g);
-    const resolveId = (g: string) => H.resolveClusterTlsIdentityFile(data, g);
+    const syncTo = (g: string) => syncTlsIdentityToVault(hub, data, g);
+    const resolveId = (g: string) => resolveClusterTlsIdentityFile(data, g);
     const first = writeIdentity(mobile, data);
     writeFile(j(mobile, "listener.json"), '{"port":7777}');
     fs.mkdirSync(j(mobile, "tsnet"));
@@ -397,20 +399,20 @@ describe("cluster pinned transport, CLI pinning & TLS vault", () => {
     eq([vault, fs.readdirSync(path.dirname(vault))], [j(data, "tls-identities", "group", "mobile-connect", "fixture-identity.json"), ["fixture-identity.json"]]);
     expect(H.getClusterProtectedPaths(H.resolveClusterPaths(data))).toContain(j(data, "tls-identities"));
     if (process.platform !== "win32") {
-      for (const d of [path.dirname(vault), H.resolveClusterTlsIdentityParentDir(data, "group"), j(data, "tls-identities")]) is(fs.statSync(d).mode & 0o777, 0o700);
+      for (const d of [path.dirname(vault), resolveClusterTlsIdentityParentDir(data, "group"), j(data, "tls-identities")]) is(fs.statSync(d).mode & 0o777, 0o700);
       is(fs.statSync(vault).mode & 0o777, 0o600);
     }
 
     const second = writeIdentity(mobile, data);
-    expect(() => H.syncTlsIdentityFromVaultToHub(data, "group", hub, second)).toThrow("已公布的指纹");
-    eq([H.readTlsIdentitySpki(idFile(mobile)), syncTo("group"), H.readTlsIdentitySpki(vault)], [second, second, second]);
+    expect(() => syncTlsIdentityFromVaultToHub(data, "group", hub, second)).toThrow("已公布的指纹");
+    eq([readTlsIdentitySpki(idFile(mobile)), syncTo("group"), readTlsIdentitySpki(vault)], [second, second, second]);
     const restored = j(data, "restored-hub");
-    eq([H.syncTlsIdentityFromVaultToHub(data, "group", restored), fs.readdirSync(j(restored, "mobile-connect")), H.readTlsIdentitySpki(idFile(j(restored, "mobile-connect")))], [
+    eq([syncTlsIdentityFromVaultToHub(data, "group", restored), fs.readdirSync(j(restored, "mobile-connect")), readTlsIdentitySpki(idFile(j(restored, "mobile-connect")))], [
       second, ["fixture-identity.json"], second,
     ]);
 
     const opts = { hubStateDir: hub, connectorOptions: { binaryPath: j(data, "absent-connector") } };
-    const ensure = (g: string) => H.ensureStandbyTlsIdentity(data, g, opts);
+    const ensure = (g: string) => ensureStandbyTlsIdentity(data, g, opts);
     writeJson(j(hub, "devices.json"), { hubId: "local-group" });
     await expect(ensure("group")).resolves.toBe(second);
     if (fs.existsSync(j(data, "tls-identities", "GROUP"))) await expect(ensure("GROUP")).rejects.toThrow("大小写");
@@ -421,7 +423,7 @@ describe("cluster pinned transport, CLI pinning & TLS vault", () => {
     if (process.platform !== "win32") {
       const foreign = j(data, "foreign");
       fs.mkdirSync(foreign);
-      fs.symlinkSync(foreign, H.resolveClusterTlsIdentityParentDir(data, "linked"));
+      fs.symlinkSync(foreign, resolveClusterTlsIdentityParentDir(data, "linked"));
       expect(() => syncTo("linked")).toThrow();
       eq(fs.readdirSync(foreign), []);
     }
@@ -461,7 +463,7 @@ describe("cluster pinned transport, CLI pinning & TLS vault", () => {
     const def = createDeferred<Response>();
     pinned.mockReturnValueOnce(def.promise);
     const onHigher = vi.fn().mockRejectedValueOnce(new Error("temporary storage failure"));
-    const mon = new H.ClusterFenceMonitor({
+    const mon = new ClusterFenceMonitor({
       getHubId: () => "group", getLocalNodeId: () => "old", getLocalEpoch: () => 1,
       getLocalPrimaryNodeId: () => "old", getPreferredPrimaryNodeId: () => "old",
       getSelfClientToken: () => "test-client", onHigherAuthorityDetected: onHigher,

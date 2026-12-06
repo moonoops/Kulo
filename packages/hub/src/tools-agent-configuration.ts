@@ -9,7 +9,7 @@ import {
 } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { KuloModelConfiguration } from "./model-configuration.js";
-import { MODEL_CONFIGURATION_GUIDE } from "./prompts.js";
+import { MODEL_CONFIGURATION_GUIDE } from "./prompts/surfaces.js";
 import { isSafeConfigId } from "./provider-connections.js";
 import type { SettingsAssistant } from "./settings-assistant.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";

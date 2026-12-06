@@ -11,7 +11,7 @@ import type {
   HindsightMemoryConfig, HindsightProbeResult, MemoryConnectionUpdateRequest,
   MemoryServicePrepareRequest, MemoryServiceSnapshot, TicketRecord,
 } from "@kulo/protocol";
-import { MEMORY_LLM_BRIDGE_FILENAME, MEMORY_LLM_BRIDGE_OWNER, MEMORY_LLM_BRIDGE_PATH } from "@kulo/hub";
+import { MEMORY_LLM_BRIDGE_FILENAME, MEMORY_LLM_BRIDGE_OWNER, MEMORY_LLM_BRIDGE_PATH } from "../packages/hub/src/memory-llm-bridge.js";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { executeHindsightTool, memoryDocumentId, probeHindsightConnection, resolveHindsightToken } from "../packages/hub/src/hindsight.js";
 import {

@@ -126,7 +126,6 @@ export interface AssistantWorkspaceSnapshot {
 }
 export type AssistantWatchRuleMode = "once" | "continuous";
 export type AssistantWatchRuleStatus = "active" | "paused" | "triggered" | "expired";
-export type AssistantNotificationUrgency = "normal" | "high" | "critical";
 export interface AssistantWatchRule {
   id: string; label: string; status: AssistantWatchRuleStatus; mode: AssistantWatchRuleMode;
   apps?: string[]; senders?: string[]; keywords?: string[]; chatIds?: string[]; condition?: string;
@@ -186,10 +185,8 @@ const ConnectorCallRequestSchema = z.object({
 });
 const AssistantDismissTargetSchema = z.object({ id: safeIdSchema(160), expectedRevision: safeInt(1), expectedUpdatedAt: safeInt(0) });
 
-export const isConnectorDriverId = (v: unknown): v is ConnectorDriverId => DriverIdSchema.safeParse(v).success;
 export const isConnectorSourceConfig = (v: unknown): v is ConnectorSourceConfig => ConnectorSourceConfigSchema.safeParse(v).success;
 export const isConnectorSourceStatus = (v: unknown): v is ConnectorSourceStatus => ConnectorSourceStatusSchema.safeParse(v).success;
-export const isRawConnectorEvent = (v: unknown): v is RawConnectorEvent => RawConnectorEventSchema.safeParse(v).success;
 export function isConnectorEventBatch(v: unknown): v is ConnectorEventBatch {
   if (!ConnectorEventBatchSchema.safeParse(v).success) return false;
   try { return new TextEncoder().encode(JSON.stringify(v)).length <= CONNECTOR_MAX_BATCH_BYTES; } catch { return false; }

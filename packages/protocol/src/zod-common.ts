@@ -1,7 +1,6 @@
 import { z } from "zod";
 
 export const nonempty = z.string().min(1);
-export const trimmedNonempty = z.string().trim().min(1);
 export const count = z.int().nonnegative();
 export const timestampMs = z.int().nonnegative();
 export const localDate = z.iso.date();

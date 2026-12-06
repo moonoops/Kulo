@@ -11,7 +11,7 @@ import {
   isComputerUseRequest, isComputerUseResult,
   type ComputerPreviewUpdate, type ComputerUseRequest as CuReq, type ComputerUseResult,
 } from "@kulo/protocol";
-import { KuloStateDoc } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { AgentCliError, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
 import {
   parseMacosChromeBackgroundTasksStatus, resolveManagedBrowserExecutable,

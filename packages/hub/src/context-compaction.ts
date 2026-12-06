@@ -14,7 +14,7 @@ import { compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { ProjectError } from "./projects.js";
-import { BILLION_SUMMARY_SYSTEM } from "./prompts.js";
+import { BILLION_SUMMARY_SYSTEM } from "./prompts/events-and-jobs.js";
 import { CoordinatorEventEntry, KuloStateDoc } from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
@@ -557,7 +557,6 @@ export class HubContextGuard {
     p.n++;
     if (k) p.k = k;
   }
-  invalidateConversation(id: number) { this.#c.delete(id); }
   invalidateAll() { this.#c.clear(); }
   isCompacting(id: number) { return this.#p.has(id); }
   #ok() {

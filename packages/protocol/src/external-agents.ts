@@ -25,8 +25,6 @@ export const ASSISTANT_CONFIGURABLE_EXTERNAL_AGENT_KINDS = [...AUTO_SCAN_EXTERNA
 
 export const isSupportedExternalAgentKind = (kind: unknown): kind is typeof SUPPORTED_EXTERNAL_AGENT_KINDS[number] =>
   typeof kind === "string" && (SUPPORTED_EXTERNAL_AGENT_KINDS as readonly string[]).includes(kind);
-export const isAutoScanExternalAgentKind = (kind: unknown): kind is typeof AUTO_SCAN_EXTERNAL_AGENT_KINDS[number] =>
-  typeof kind === "string" && (AUTO_SCAN_EXTERNAL_AGENT_KINDS as readonly string[]).includes(kind);
 export const isPersonalExternalAgentKind = (kind: unknown): kind is typeof PERSONAL_EXTERNAL_AGENT_KINDS[number] =>
   typeof kind === "string" && (PERSONAL_EXTERNAL_AGENT_KINDS as readonly string[]).includes(kind);
 

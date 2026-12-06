@@ -15,7 +15,7 @@ import {
   originForHindsightModel, originForHindsightReranker, validateHindsightServicePayloads,
   type LocalHindsightModel,
 } from "./memory-llm-bridge.js";
-import { HINDSIGHT_RETAIN_MISSIONS } from "./prompts.js";
+import { HINDSIGHT_RETAIN_MISSIONS } from "./prompts/events-and-jobs.js";
 
 export {
   DEFAULT_LOCAL_EMBEDDINGS, DEFAULT_LOCAL_RERANKER, EMBEDDINGS_REMOTE_SPECS, HindsightServiceError,

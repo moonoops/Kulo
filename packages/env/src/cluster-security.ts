@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import {
   createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey,
   diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, sign as cryptoSign, timingSafeEqual,
@@ -84,10 +83,6 @@ export function validateClusterMembership(v: unknown): ClusterMembership {
 }
 export const readClusterMembership = (file: string): ClusterMembership | null => { const r = readPrivateJson(file, FS_ERRS); return r === undefined ? null : validateClusterMembership(r); };
 export const saveClusterMembership = (file: string, m: ClusterMembership): void => writePrivateJsonAtomic(file, validateClusterMembership(m), FS_ERRS);
-export function removeClusterMembership(file: string): void {
-  const st = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (st?.isFile() && !st.isSymbolicLink()) fs.unlinkSync(file);
-}
 
 export function generateClusterNodeKeyMaterial(): ClusterNodeKeyMaterial {
   const x = generateKeyPairSync("x25519"), ed = generateKeyPairSync("ed25519");

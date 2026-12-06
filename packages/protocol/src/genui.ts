@@ -86,7 +86,6 @@ export const UiElementSchema = z.strictObject({
   type: z.enum(UI_COMPONENT_NAMES as [UiComponentName, ...UiComponentName[]]),
   props: z.record(z.string(), z.unknown()), children: z.array(identifier).max(UI_LIMITS.nodes).optional(),
 });
-export type UiElement = z.infer<typeof UiElementSchema>;
 
 /** Reject expressions, prototype keys and oversized structures before parsing the tree. */
 function boundedJson(value: unknown): boolean {
@@ -197,7 +196,6 @@ export const UiCardInputSchema = z.strictObject({
 });
 export type UiCardInput = z.infer<typeof UiCardInputSchema>;
 export const UiCardStatusSchema = z.enum(["ready", "submitted", "cancelled", "failed", "expired"]);
-export type UiCardStatus = z.infer<typeof UiCardStatusSchema>;
 export const UiCardSnapshotSchema = z.strictObject({
   cardId: identifier, schemaVersion: z.literal(1), catalogVersion: z.literal(1), revision: z.number().int().positive(),
   title: label.min(1), spec: UiSpecSchema, actions: z.array(UiActionDefinitionSchema).max(12), committedState: UiValuesSchema,
@@ -215,7 +213,6 @@ export type UiActionInput = z.infer<typeof UiActionInputSchema>;
 export const UiActionReceiptSchema = z.strictObject({ commandId: identifier, cardId: identifier, revision: z.number().int().positive(), status: UiCardStatusSchema, deduplicated: z.boolean().optional(), card: UiCardSnapshotSchema.optional() });
 export type UiActionReceipt = z.infer<typeof UiActionReceiptSchema>;
 
-export function validateUiSpec(raw: unknown): UiSpec { return UiSpecSchema.parse(raw); }
 export function validateUiCardInput(raw: unknown): UiCardInput { return UiCardInputSchema.parse(raw); }
 
 export function validateUiValues(fields: readonly UiFieldDefinition[], raw: unknown, requireAll = true): UiValues {

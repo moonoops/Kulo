@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj } from "@earendil-works/pi-schema";
-import type { MainBrainMcpInvocation } from "@kulo/env";
+import type { MainBrainMcpInvocation } from "../packages/env/src/loopback-mcp-server.js";
 import {
   directExternalClientRoleId, type EnvNodeDescriptor, type ExternalAgentRequest,
   type ExternalAgentResponse, type ExternalClientConnection, type RolePreset, type TicketCardView,
@@ -22,17 +22,16 @@ import {
   assertIsolatedMainBrainCommands, ensureMainBrainIsolationDirs, isAllowedMainBrainPermission,
   launchMainBrainAcpTurn, MAIN_BRAIN_ISOLATION_ERROR_CODE as ISO_ERR, selectMainBrainPermissionChoice,
 } from "../packages/env/src/main-brain-acp-host.js";
-import { startMainBrainMcp, validateMainBrainToolArguments } from "../packages/env/src/main-brain-mcp.js";
+import { startMainBrainMcp, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
-import {
-  AssistantDoc, AssistantProactiveWakeService, CoordinatorEventEntry, KuloSettingsDoc, KuloStateDoc,
-  WorkerRelayEntry, ensureAssistantState, extractDisplayMessages, resolveHubConfig, SettingsUpdateError,
-  type KuloDurableState,
-} from "@kulo/hub";
-import {
-  ORCHESTRATOR_MAX_TURNS, SETTINGS_ASSISTANT_MAX_TURNS, SUBAGENT_MAX_TURNS,
-  WORKER_MAX_TURNS, WRAP_UP_MARGIN_TURNS, createRunHealthController, resolveRoleTurnBudget,
-} from "../packages/hub/src/index.js";
+import { AssistantProactiveWakeService } from "../packages/hub/src/assistant-proactive.js";
+import { AssistantDoc, ensureAssistantState } from "../packages/hub/src/assistant-state.js";
+import { resolveHubConfig } from "../packages/hub/src/config.js";
+import { extractDisplayMessages } from "../packages/hub/src/hub.js";
+import { KuloSettingsDoc, SettingsUpdateError } from "../packages/hub/src/settings.js";
+import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry, type KuloDurableState } from "../packages/hub/src/state.js";
+import { createRunHealthController } from "../packages/hub/src/run-health-extension.js";
+import { ORCHESTRATOR_MAX_TURNS, SETTINGS_ASSISTANT_MAX_TURNS, SUBAGENT_MAX_TURNS, WORKER_MAX_TURNS, WRAP_UP_MARGIN_TURNS, resolveRoleTurnBudget } from "../packages/hub/src/run-health-policy.js";
 import { submitAutomaticChatInput } from "../packages/hub/src/chat-control.js";
 import { HubDeliveryCoordinator } from "../packages/hub/src/hub-delivery-coordinator.js";
 import { HubHostActions } from "../packages/hub/src/hub-host-actions.js";
@@ -51,11 +50,11 @@ import {
 import {
   createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES, MainBrainMcpDispatchError,
   type MainBrainAuthorizedTurn, type MainBrainMcpDispatchDeps,
-} from "../packages/hub/src/main-brain-mcp-dispatch.js";
+} from "../packages/hub/src/main-brain-wiring.js";
 import {
   TicketControlService, type StopTicketOrigin, type TicketControlPorts,
 } from "../packages/hub/src/ticket-control-service.js";
-import { resolveDispatchAgentAndEnv, resolveDispatchDomain } from "../packages/hub/src/ticket-dispatch-plan.js";
+import { resolveDispatchAgentAndEnv, resolveDispatchDomain } from "../packages/hub/src/ticket-dispatch.js";
 import {
   hasModelDispatchOrigin, isModelDispatch, isTrustedManualDispatch, MAX_ORIGIN_TURN_INPUT_ENTRY_IDS,
   normalizeModelOriginTurn, resolveOriginTurnControlInputs, selectOriginTurnControlInputs,

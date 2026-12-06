@@ -16,7 +16,7 @@ import {
   MANAGED_NODE_TARGETS, MANAGED_NODE_VERSION, POSIX_PREPARE_COMMAND, PREPARE_MARKER,
   buildPosixNodeBootstrapCommand, buildWindowsNodeBootstrapCommand,
   extractBootstrapError, parseNoNodeMarker, resolveManagedNodeTarget,
-} from "../packages/hub/src/device-ssh-node.js";
+} from "../packages/hub/src/device-ssh.js";
 import { DeviceSshJobManager } from "../packages/hub/src/device-ssh-jobs.js";
 import { createDeviceSshRuntime, toDeviceSshHttpError } from "../packages/hub/src/http/device-ssh-routes.js";
 import { handleDevicesAndClusterRoutes } from "../packages/hub/src/http/devices-cluster-routes.js";

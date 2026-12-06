@@ -11,24 +11,22 @@ import {
   isMacOsSensitiveBundleId, isSensitiveNotificationPayload,
   type ChatDisplayItem, type LiveStreamState, type TicketRecord, type UiCardSnapshot,
 } from "@kulo/protocol";
-import {
-  KuloStateDoc, KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory,
-  computeMemoryFingerprint, createTopicNotificationBaseline, detectMainSessionNotification,
-  formatLocalDate, upsertWorkingMemoryRecord,
-} from "@kulo/hub";
+import { createTopicNotificationBaseline, detectMainSessionNotification } from "../packages/hub/src/session-notifications.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatLocalDate, upsertWorkingMemoryRecord } from "../packages/hub/src/working-memory.js";
 import { ActionConfirmationsDoc } from "../packages/hub/src/action-confirmations.js";
-import { BuiltinMemoryDoc } from "../packages/hub/src/builtin-memory-doc.js";
+import { BuiltinMemoryDoc } from "../packages/hub/src/builtin-memory-service.js";
 import {
   ContextBlocksEntry, ContextCompactionDoc, createContextCompactionController, validateBillionKernel,
 } from "../packages/hub/src/context-compaction.js";
 import { abortConversationSafely } from "../packages/hub/src/conversation-abort.js";
 import { MediaNoticesDoc } from "../packages/hub/src/hub-media-delivery.js";
 import { KuloMediaJobsDoc } from "../packages/hub/src/media-jobs.js";
-import { parseFlushExtraction } from "../packages/hub/src/memory-flush-extract.js";
+import { parseFlushExtraction } from "../packages/hub/src/memory-flush.js";
 import { isActiveRootConversation, resolveActiveRootConversationId } from "../packages/hub/src/state.js";
-import { rehomeRootWorkingMemoryOnArchive } from "../packages/hub/src/working-memory-archive.js";
-import { mergeChatSubmissions, reconcileSubmissions, type PendingSubmissionBackup } from "../packages/web/src/features/chat/chat-submissions.js";
-import { consumedOutboxReceipts } from "../packages/web/src/features/chat/outbox-submissions.js";
+import { rehomeRootWorkingMemoryOnArchive } from "../packages/hub/src/working-memory.js";
+import { mergeChatSubmissions, reconcileSubmissions, type PendingSubmissionBackup } from "../packages/web/src/features/chat/reliable-outbox.js";
+import { consumedOutboxReceipts } from "../packages/web/src/features/chat/reliable-outbox.js";
 import type { ReliableOutboxRecord } from "../packages/web/src/features/chat/reliable-outbox.js";
 import { evaluateTopicConversationFrame } from "../packages/web/src/features/shell/root-rotation.js";
 import { makeUiFormCard } from "./helpers/domain-fixtures.js";

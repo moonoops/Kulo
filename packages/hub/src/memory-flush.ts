@@ -11,10 +11,10 @@ import {
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText } from "./hindsight.js";
-import { matchesForgottenTerm } from "./memory-forget.js";
+import { matchesForgottenTerm } from "./personality.js";
 import { PersonalityDoc } from "./personality.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
-import { isContextSyncEntry } from "./recent-work.js";
+import { isContextSyncEntry } from "./task-boards.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
 import {
   CoordinatorEventEntry, KuloStateDoc, MediaRelayEntry, WorkerRecoveryEntry, WorkerRelayEntry, WorkerWatchdogEntry,

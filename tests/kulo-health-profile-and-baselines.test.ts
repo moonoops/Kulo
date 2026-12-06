@@ -5,7 +5,7 @@ import {
   type Api, type Model,
 } from "@earendil-works/pi-ai";
 import * as P from "@kulo/protocol";
-import { AmbientModelService } from "@kulo/hub";
+import { AmbientModelService } from "../packages/hub/src/ambient-model-service.js";
 import type {
   AmbientModelServiceHost, CompleteZeroToolMultimodalJsonImage as ImgIn,
   CompleteZeroToolMultimodalJsonInput as MmIn,

@@ -19,7 +19,7 @@ import { executeHindsightTool, isSafeMemoryText } from "./hindsight.js";
 import { readIdentityContext } from "./identity-files.js";
 import { MainBrainAcpRunner, type MainBrainAuthorizedTurn, type MainBrainSettingsSlice } from "./main-brain-acp-runner.js";
 import { selectMainBrainInlineImageIds, type MainBrainUploadReader } from "./main-brain-delta-sync.js";
-import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./memory-forget.js";
+import { findMatchingForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import type { KuloProjects } from "./projects.js";
 import { KuloStateDoc, isTicketUnfinished } from "./state.js";
 import type { StopTicketOrigin, TicketControlService } from "./ticket-control-service.js";

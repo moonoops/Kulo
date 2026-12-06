@@ -20,14 +20,18 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { verifyAndDecryptClusterEnvelope } from "@kulo/env";
-import {
-  AppleHealthService, AssistantDoc, AssistantProactiveWakeService, CLUSTER_APNS_HEALTH_CAPABILITY,
-  CoordinatorEventEntry, KuloStateDoc, KuloWorkingMemoryDoc, RecentWorkUpdateEntry,
-  SUPPORTED_STANDBY_SYNC_CAPABILITIES, WorkerRelayEntry, buildContinuousFlushBatch,
-  classifyToolAction, createHealthToolsExtension, createProactiveWakeBeforeToolHook,
-  finalizeToolActionMeta, readOnlyToolsForWakeSource, readReplicaState, sanitizeWatchRuleInput,
-  type ExecuteProactiveWakeInput, type ProactiveWakeHost,
-} from "@kulo/hub";
+import { createProactiveWakeBeforeToolHook, readOnlyToolsForWakeSource } from "../packages/hub/src/assistant-proactive-guard.js";
+import { AssistantProactiveWakeService, sanitizeWatchRuleInput, type ExecuteProactiveWakeInput, type ProactiveWakeHost } from "../packages/hub/src/assistant-proactive.js";
+import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
+import { CLUSTER_APNS_HEALTH_CAPABILITY, SUPPORTED_STANDBY_SYNC_CAPABILITIES } from "../packages/hub/src/cluster-sync-extras.js";
+import { readReplicaState } from "../packages/hub/src/cluster-sync.js";
+import { AppleHealthService } from "../packages/hub/src/connectors/apple-health-service.js";
+import { buildContinuousFlushBatch } from "../packages/hub/src/memory-flush.js";
+import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { RecentWorkUpdateEntry } from "../packages/hub/src/task-boards.js";
+import { classifyToolAction, finalizeToolActionMeta } from "../packages/hub/src/tool-surface.js";
+import { createHealthToolsExtension } from "../packages/hub/src/tools-health.js";
+import { KuloWorkingMemoryDoc } from "../packages/hub/src/working-memory.js";
 import * as P from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isGuardedAutonomousWakeEntry } from "../packages/hub/src/assistant-proactive-guard.js";
@@ -35,14 +39,14 @@ import {
   NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH as NEUTRAL_ZH,
   defaultAppleHealthConfig, defaultAppleHealthExtConfig, isAssistantSourceEnabled,
 } from "../packages/hub/src/assistant-state.js";
-import { computeQuietHoursEndAfter, isAppleHealthWatchApp } from "../packages/hub/src/assistant-watch-rules.js";
+import { computeQuietHoursEndAfter, isAppleHealthWatchApp } from "../packages/hub/src/assistant-proactive.js";
 import {
   HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry,
   MemoryContextRevocationEntry, scrubHealthToolArguments,
 } from "../packages/hub/src/builtin-memory-entries.js";
 import { normalizePausedAutomaticDraft, submitAutomaticChatInput } from "../packages/hub/src/chat-control.js";
 import { validateSnapshotForStaging } from "../packages/hub/src/cluster-sync-extras.js";
-import { CLUSTER_BUILTIN_MEMORY_CAPABILITY } from "../packages/hub/src/cluster-sync-paths.js";
+import { CLUSTER_BUILTIN_MEMORY_CAPABILITY } from "../packages/hub/src/cluster-sync-extras.js";
 import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2 } from "../packages/hub/src/connectors/apple-health-schema.js";
 import { TRAINING_IMPORT_MAX_BYTES } from "../packages/hub/src/connectors/health-csv-import.js";
 import {
@@ -57,7 +61,7 @@ import { KeyedSerialQueue } from "../packages/hub/src/hub-delivery-coordinator.j
 import {
   KuloMainCheckinsDoc, MAIN_CHECKIN_TASK_NAME, MainCheckinScheduler, computeNextMainCheckinRunAt,
 } from "../packages/hub/src/main-checkin-scheduler.js";
-import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush-extract.js";
+import { extractEntryTextAndRole } from "../packages/hub/src/memory-flush.js";
 import { FLUSH_SYSTEM_PROMPT } from "../packages/hub/src/memory-flush.js";
 import { MobileConnector } from "../packages/hub/src/mobile-connector.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
@@ -66,7 +70,7 @@ import { isToolSurfaceAllowed, resolveSettingsPreloadedTools, type ToolSurfaceRu
 import { createAssistantToolsExtension } from "../packages/hub/src/tools-assistant.js";
 import {
   createAssistantWatchTool, createMainCheckinTool, createMainCheckinToolsExtension,
-} from "../packages/hub/src/tools-assistant-watch.js";
+} from "../packages/hub/src/tools-assistant.js";
 import { createHealthWriteToolsExtension } from "../packages/hub/src/tools-health-write.js";
 import { formatMainSessionNotification } from "../packages/web/src/features/notifications/session-notification-format.js";
 import { getLanguage, setLanguage } from "../packages/web/src/kulo-i18n.js";

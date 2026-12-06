@@ -9,10 +9,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { FileError, type BinaryReader, type ExecutionEnv, type FileInfo } from "@earendil-works/pi-durable/env";
-import { inspectAssetContent } from "../packages/hub/src/asset-inspection.js";
+import { inspectAssetContent } from "../packages/hub/src/asset-publication.js";
 import { publishExecutionAsset, type ExecutionAssetOptions } from "../packages/hub/src/content-assets.js";
-import { createMediaHttpHandler, parseMediaRange, type MediaHttpOptions } from "../packages/hub/src/media-http.js";
-import { inspectMediaPrefix, probeMediaFile } from "../packages/hub/src/media-probe.js";
+import { createMediaHttpHandler, parseMediaRange, type MediaHttpOptions } from "../packages/hub/src/http/media-routes.js";
+import { inspectMediaPrefix, probeMediaFile } from "../packages/hub/src/uploads.js";
 import {
   isValidWebp, isValidWebpHeader, MediaThumbnailCache, THUMBNAIL_VERSION as TV,
 } from "../packages/hub/src/media-thumbnails.js";

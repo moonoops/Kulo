@@ -5,7 +5,7 @@ import type { DeviceSshAddRequest, DeviceSshOnboardingStage, DeviceSshOnboarding
 import { KuloHttpError } from "./core/errors.js";
 import { compact, isRecord } from "./core/validation.js";
 import { captureSshProcess, prepareSshAuthSession } from "./connection-ssh-auth.js";
-import { classifySshExecutionFailure } from "./connection-ssh-diagnostics.js";
+import { classifySshExecutionFailure } from "./connection-ssh-auth.js";
 import type { DeviceSshConnectionEvent, ResolvedDeviceSshCredential } from "./connections.js";
 
 export const MANAGED_NODE_VERSION = "22.23.5";

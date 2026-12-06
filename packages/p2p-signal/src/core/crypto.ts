@@ -22,8 +22,6 @@ export async function verifyEd25519Signature(pub: string | Uint8Array, sigB64Url
     return sig.length === 64 && await crypto.subtle.verify("Ed25519", await importEd25519PublicKey(pub), sig, E.toArrayBufferBytes(msg));
   } catch { return false; }
 }
-export const signEd25519Message = async (key: E.WebCryptoKey, msg: Uint8Array) =>
-  E.base64UrlEncode(new Uint8Array(await crypto.subtle.sign("Ed25519", key, E.toArrayBufferBytes(msg))));
 async function verifyRoomSig(pub: string, roomId: string, sig: string, msg: Uint8Array): Promise<boolean> {
   try {
     return E.constantTimeEqual(E.utf8Encode(await deriveRoomId(pub)), E.utf8Encode(roomId)) && await verifyEd25519Signature(pub, sig, msg);

@@ -8,17 +8,15 @@ import {
   type ConversationId, type EntryId, type EntryRecord, type SubmissionId,
 } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
-import {
-  AmbientModelService, AssistantCoordinator, AssistantDoc, AssistantLedger, AssistantSorter,
-  CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry, dismissAssistantItemsInDoc, ensureAssistantState,
-  evaluateWatchRulesForEvents, fallbackCoordinatorDecision, findActiveProactiveWakeInDescending,
-  findMutedAppsConflict, findReplyWakeAttribution, formatWatchRulesForPrompt, isPassiveDevToolApp,
-  isSameAssistantAppFamily, isWithinQuietHours, loopbackJsonPost, matchesRuleToken, muteAssistantAppInDoc,
-  normalizeSorterDisposition, parseCoordinatorDecision, parseSorterOutput, pruneExpiredAssistantItemsInDoc,
-  sanitizeQuietHoursInput, sanitizeWatchRuleInput, selectActiveAssistantItems, situationIdFromKey,
-  upsertAssistantCardInDoc, type KuloHub,
-} from "@kulo/hub";
-import { AssistantEchoSuppressor } from "../packages/hub/src/assistant-echo.js";
+import type { KuloHub } from "@kulo/hub";
+import { AmbientModelService, loopbackJsonPost } from "../packages/hub/src/ambient-model-service.js";
+import { AssistantCoordinator, AssistantSorter, parseCoordinatorDecision, parseSorterOutput, situationIdFromKey } from "../packages/hub/src/assistant-engine.js";
+import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
+import { findActiveProactiveWakeInDescending, findReplyWakeAttribution } from "../packages/hub/src/assistant-proactive-guard.js";
+import { evaluateWatchRulesForEvents, findMutedAppsConflict, formatWatchRulesForPrompt, isWithinQuietHours, matchesRuleToken, sanitizeQuietHoursInput, sanitizeWatchRuleInput } from "../packages/hub/src/assistant-proactive.js";
+import { AssistantDoc, dismissAssistantItemsInDoc, ensureAssistantState, fallbackCoordinatorDecision, isPassiveDevToolApp, isSameAssistantAppFamily, muteAssistantAppInDoc, normalizeSorterDisposition, pruneExpiredAssistantItemsInDoc, selectActiveAssistantItems, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
+import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
+import { AssistantEchoSuppressor } from "../packages/hub/src/assistant-engine.js";
 import { makeAssistantEvent, makeConnectorBatch, makeConnectorEvent } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN, withHubTestAuth } from "./helpers/hub-auth.js";
 import { createHubFixture, textTurn as txt, toolTurn as call } from "./helpers/hub-harness.js";

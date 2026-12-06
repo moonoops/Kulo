@@ -4,10 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { AssistantEntry, type ConversationId, type JsonObject } from "@earendil-works/pi-durable";
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
-import {
-  AssistantDoc, CoordinatorEventEntry, KuloSettingsDoc, KuloStateDoc,
-  type KuloHub, type KuloHubConfigOverrides,
-} from "@kulo/hub";
+import type { KuloHub } from "@kulo/hub";
+import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
+import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { CoordinatorEventEntry, KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   defaultRolePresets, describeKuloError, type EnvNodeDescriptor, type ExternalAgentRequest,
   type ExternalAgentResponse, type ExternalClientConnection, type LiveStreamState, type ProjectView, type RolePreset,
@@ -15,7 +16,7 @@ import {
 import { ExternalAgentService } from "../packages/env/src/external-agents.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
-import { fixedMainBrainFallbackMessage, generateMainBrainFallback } from "../packages/hub/src/main-brain-fallback.js";
+import { fixedMainBrainFallbackMessage, generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildContextOnlyWriteEntry } from "../packages/hub/src/main-brain-wake-gate.js";
 import { buildMainBrainSystemPromptAppend, formatMainBrainUserPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { TicketDispatchService } from "../packages/hub/src/ticket-dispatch-service.js";

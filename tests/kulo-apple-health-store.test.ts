@@ -8,13 +8,14 @@ import { PassThrough, Readable } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { crc32, deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  APPLE_HEALTH_EXPORT_SOURCE_ID as EXP_SRC, AppleHealthService, AppleHealthStore,
-  SUPPORTED_STANDBY_SYNC_CAPABILITIES, isSafeMemoryText, type AppleHealthImportLimits,
-} from "@kulo/hub";
+import { SUPPORTED_STANDBY_SYNC_CAPABILITIES } from "../packages/hub/src/cluster-sync-extras.js";
+import type { AppleHealthImportLimits } from "../packages/hub/src/connectors/apple-health-import.js";
+import { AppleHealthService } from "../packages/hub/src/connectors/apple-health-service.js";
+import { APPLE_HEALTH_EXPORT_SOURCE_ID as EXP_SRC, AppleHealthStore } from "../packages/hub/src/connectors/apple-health-store.js";
+import { isSafeMemoryText } from "../packages/hub/src/hindsight.js";
 import * as P from "@kulo/protocol";
 import { buildSnapshotExtras, parseHealthClusterMeta, validateSnapshotForStaging } from "../packages/hub/src/cluster-sync-extras.js";
-import { CLUSTER_HEALTH_PROFILE_V2_CAPABILITY } from "../packages/hub/src/cluster-sync-paths.js";
+import { CLUSTER_HEALTH_PROFILE_V2_CAPABILITY } from "../packages/hub/src/cluster-sync-extras.js";
 import { hasRequiredStartupSecrets } from "../packages/hub/src/connection-vault.js";
 import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2, migrateHealthSchemaV1ToV2 } from "../packages/hub/src/connectors/apple-health-schema.js";
 import { AppleHealthSchemaVersionError } from "../packages/hub/src/connectors/apple-health-store.js";

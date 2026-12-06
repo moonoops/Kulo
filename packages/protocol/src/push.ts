@@ -15,15 +15,13 @@ export const APNS_COLLAPSE_ID_MAX_BYTES = 64, APNS_MAX_PAYLOAD_BYTES = 4096;
 export const KULO_OFFICIAL_PUSH_RELAY_ORIGIN = "https://push-relay.kulo.dev" as const;
 export const PUSH_E2EE_VERSION = 1 as const;
 export const MAX_RELAY_ENC_CT_DECODED_BYTES = 2700, MAX_RELAY_ENC_CT_B64URL_CHARS = 3600, MAX_RELAY_INNER_PLAINTEXT_BYTES = 2684;
-export const PUSH_RELAY_TOKEN_VALIDITY_DAYS = 90, PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS = 14;
+export const PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS = 14;
 
 export const ApnsEnvironmentSchema = z.enum(["sandbox", "production"]);
 export type ApnsEnvironment = z.infer<typeof ApnsEnvironmentSchema>;
 export const ApnsPlatformSchema = z.enum(["ios", "watchos"]);
 export type ApnsPlatform = z.infer<typeof ApnsPlatformSchema>;
 export const apnsBundleForPlatform = (baseBundleId: string, platform: ApnsPlatform) => platform === "watchos" ? `${baseBundleId}.watchkitapp` : baseBundleId;
-export const ApnsKeyScopeSchema = z.enum(["sandbox", "production", "both"]);
-export type ApnsKeyScope = z.infer<typeof ApnsKeyScopeSchema>;
 export const ApnsContentPreviewModeSchema = z.enum(["none", "title", "full"]);
 export type ApnsContentPreviewMode = z.infer<typeof ApnsContentPreviewModeSchema>;
 export const ApnsPushCategorySchema = z.enum(["reply_completed", "attention_required", "run_failed", "assistant_alert", "ticket_attention", "ticket_failed", "proactive_topic"]);
@@ -49,7 +47,6 @@ export const ApnsCollapseIdVectorsSchema = z.strictObject({
   version: z.literal(1),
   cases: z.array(z.strictObject({ kind: ApnsCollapseKindSchema, id: z.string(), expected: collapseId })),
 });
-export type ApnsCollapseIdVectors = z.infer<typeof ApnsCollapseIdVectorsSchema>;
 export const ApnsPushDestinationSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("topic"), hubId: routeId, topicId: routeId }),
   z.strictObject({ kind: z.literal("task"), hubId: routeId, ticketId: routeId }),
@@ -73,7 +70,6 @@ export const PushRelayTokenSchema = z.string().refine((v) => {
 }, "Invalid sealed relay token");
 
 export const PushRelayGrantSchema = z.strictObject({ relayToken: PushRelayTokenSchema, expiresAt: uint, grantGeneration: keyVersion });
-export type PushRelayGrant = z.infer<typeof PushRelayGrantSchema>;
 export const MobilePushRelayRegistrationSchema = PushRelayGrantSchema.extend({ origin: PushRelayOriginSchema });
 export type MobilePushRelayRegistration = z.infer<typeof MobilePushRelayRegistrationSchema>;
 export const PushE2eeKeyIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -112,7 +108,6 @@ const watchRegistrationV1 = mobilePushRegisterV1.omit({ apnsToken: true }).exten
 const normalizeWatchToken = <T extends { token: string }>({ token, ...reg }: T) => ({ ...reg, apnsToken: token });
 export const MobilePushRegisterWireRequestSchema = z.union([mobilePushRegisterV1, watchRegistrationV1.transform(normalizeWatchToken)]);
 export const MobilePushRegisterV2WireRequestSchema = z.union([MobilePushRegisterRequestSchema, watchRegistrationV1.extend(relayRegistrationFields).transform(normalizeWatchToken)]);
-export type MobilePushRegisterV2WireRequest = z.input<typeof MobilePushRegisterV2WireRequestSchema>;
 
 export const MobilePushRegisterResponseSchema = z.strictObject({
   registered: z.literal(true), deviceId: nonempty, environment: ApnsEnvironmentSchema,
@@ -159,7 +154,6 @@ export const ApnsTestPushResultItemSchema = z.strictObject({
   deviceId: nonempty, deviceName: z.string(), environment: ApnsEnvironmentSchema, ok: z.boolean(),
   status: z.int().min(100).max(599).optional(), apnsId: nonempty.optional(), reason: z.string().optional(),
 });
-export type ApnsTestPushResultItem = z.infer<typeof ApnsTestPushResultItemSchema>;
 export const ApnsTestPushResponseSchema = z.strictObject({ results: z.array(ApnsTestPushResultItemSchema) });
 export type ApnsTestPushResponse = z.infer<typeof ApnsTestPushResponseSchema>;
 
@@ -179,28 +173,21 @@ export const ApnsAlertPayloadSchema = z.strictObject({
   }),
   kulo: z.strictObject({ v: z.literal(1), hubId: routeId, kind: ApnsPushCategorySchema, notificationId: nonempty, collapseId, destination: ApnsPushDestinationSchema, createdAt: uint }).refine(...hubMatchesDest),
 }).refine(fitsApnsPayloadBudget, payloadSizeError);
-export type ApnsAlertPayload = z.infer<typeof ApnsAlertPayloadSchema>;
 
 export const ApnsSilentBackgroundPayloadSchema = z.strictObject({
   aps: z.strictObject({ "content-available": z.literal(1) }),
   kulo: z.strictObject({ v: z.literal(1), hubId: routeId, kind: z.literal("sync_hint"), badge: uint.optional(), clearedTopicId: routeId.optional(), destination: ApnsPushDestinationSchema.optional(), createdAt: uint }).refine(...hubMatchesDest),
 }).refine(fitsApnsPayloadBudget, payloadSizeError);
-export type ApnsSilentBackgroundPayload = z.infer<typeof ApnsSilentBackgroundPayloadSchema>;
 
 export const ApnsLiveActivityAttributesSchema = z.strictObject({ ticketId: routeId, title: z.string(), hubId: routeId.optional() });
-export type ApnsLiveActivityAttributes = z.infer<typeof ApnsLiveActivityAttributesSchema>;
 export const ApnsLiveActivityContentStateSchema = z.strictObject({ status: z.string(), summary: z.string(), needsAttention: z.boolean() });
-export type ApnsLiveActivityContentState = z.infer<typeof ApnsLiveActivityContentStateSchema>;
 
 const activityFields = { timestamp: uint, "content-state": ApnsLiveActivityContentStateSchema };
 export const ApnsLiveActivityStartPayloadSchema = z.strictObject({
   aps: z.strictObject({ ...activityFields, event: z.literal("start"), "attributes-type": z.literal("KuloTaskActivityAttributes"), attributes: ApnsLiveActivityAttributesSchema, "stale-date": uint.optional(), alert: alertText.extend({ sound: z.string().optional() }).optional() }),
 }).refine(fitsApnsPayloadBudget, payloadSizeError);
-export type ApnsLiveActivityStartPayload = z.infer<typeof ApnsLiveActivityStartPayloadSchema>;
 export const ApnsLiveActivityUpdatePayloadSchema = z.strictObject({ aps: z.strictObject({ ...activityFields, event: z.literal("update"), "stale-date": uint.optional() }) }).refine(fitsApnsPayloadBudget, payloadSizeError);
-export type ApnsLiveActivityUpdatePayload = z.infer<typeof ApnsLiveActivityUpdatePayloadSchema>;
 export const ApnsLiveActivityEndPayloadSchema = z.strictObject({ aps: z.strictObject({ ...activityFields, event: z.literal("end"), "dismissal-date": uint.optional() }) }).refine(fitsApnsPayloadBudget, payloadSizeError);
-export type ApnsLiveActivityEndPayload = z.infer<typeof ApnsLiveActivityEndPayloadSchema>;
 
 // --- E2EE Blind Push Relay ---
 
@@ -244,7 +231,6 @@ export const PushRelaySendResponseSchema = z.strictObject({
   ok: z.boolean(), status: z.int().min(100).max(599), reason: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,127}$/).optional(),
   apnsId: z.guid().optional(), timestamp: uint.optional(), retryAfterMs: uint.optional(),
 }).refine((d) => d.ok === (d.status === 200), { path: ["ok"], error: "Inconsistent APNs status" });
-export type PushRelaySendResponse = z.infer<typeof PushRelaySendResponseSchema>;
 export const PushRelayConfigSchema = z.strictObject({ version: z.literal(1), enabled: z.boolean(), updatedAt: uint.optional() });
 export type PushRelayConfig = z.infer<typeof PushRelayConfigSchema>;
 export const DEFAULT_PUSH_RELAY_CONFIG = Object.freeze({ version: 1, enabled: false } as const satisfies PushRelayConfig);
@@ -267,13 +253,6 @@ export const PushRelayAssertResponseSchema = PushRelayGrantSchema;
 export const PushRelayRevokeRequestSchema = z.strictObject({ relayToken: PushRelayTokenSchema });
 export const PushRelayRevokeResponseSchema = z.strictObject({ ok: z.literal(true) });
 export const PushRelayErrorResponseSchema = z.strictObject({ ok: z.literal(false), code: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/), retryAfterMs: uint.optional() });
-export type PushRelayAttestRequest = z.infer<typeof PushRelayAttestRequestSchema>;
-export type PushRelayAssertRequest = z.infer<typeof PushRelayAssertRequestSchema>;
-export type PushRelayAttestResponse = z.infer<typeof PushRelayAttestResponseSchema>;
-export type PushRelayAssertResponse = z.infer<typeof PushRelayAssertResponseSchema>;
-export type PushRelayRevokeRequest = z.infer<typeof PushRelayRevokeRequestSchema>;
-export type PushRelayRevokeResponse = z.infer<typeof PushRelayRevokeResponseSchema>;
-export type PushRelayErrorResponse = z.infer<typeof PushRelayErrorResponseSchema>;
 
 const fixtureAps = z.union([
   z.strictObject({ "content-available": z.literal(1) }),
@@ -381,7 +360,6 @@ export const PushChannelCreateRequestSchema = z.discriminatedUnion("type", [
   BarkPushChannelConfigSchema.extend(createPolicy), NtfyPushChannelConfigSchema.extend(createPolicy), WebhookPushChannelConfigSchema.omit({ signingSecret: true }).extend(createPolicy),
 ]).transform((req) => ({ ...req, name: req.name ?? new URL(req.type === "webhook" ? req.url : req.serverOrigin).hostname }));
 export type PushChannelCreateRequest = z.input<typeof PushChannelCreateRequestSchema>;
-export type ParsedPushChannelCreateRequest = z.output<typeof PushChannelCreateRequestSchema>;
 
 const policyPatch = z.strictObject(policy).partial();
 export const PushChannelUpdateRequestSchema = z.union([
@@ -416,4 +394,3 @@ export const WebhookPushPayloadV1Schema = z.discriminatedUnion("contentPreview",
   z.strictObject({ ...webhookEvent, contentPreview: z.literal("title"), ...previewFields, body: genericBody }),
   z.strictObject({ ...webhookEvent, contentPreview: z.literal("full"), ...previewFields, subtitle: z.string().optional(), body: z.string() }),
 ]);
-export type WebhookPushPayloadV1 = z.infer<typeof WebhookPushPayloadV1Schema>;

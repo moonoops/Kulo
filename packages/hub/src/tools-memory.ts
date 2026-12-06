@@ -14,9 +14,9 @@ import {
 import { compact, isRecord } from "./core/validation.js";
 import { executeHindsightTool, type MemoryCallerContext, type OfficialHindsightToolName } from "./hindsight.js";
 import { findHostExecutable } from "./host-path.js";
-import { findMatchingForgottenTerm, type ForgottenTermEntry, type MemoryForgetOutcome } from "./memory-forget.js";
+import { findMatchingForgottenTerm, type ForgottenTermEntry, type MemoryForgetOutcome } from "./personality.js";
 import type { KuloMemoryService } from "./memory-service.js";
-import { MEMORY_SETUP_GUIDE } from "./prompts.js";
+import { MEMORY_SETUP_GUIDE } from "./prompts/surfaces.js";
 import { SettingsAssistantDoc, type SettingsAssistant } from "./settings-assistant.js";
 import { isActiveSettingsConversation, isMainOrchestratorApi, isMainOrchestratorConversation, type SettingsAssistantState } from "./settings-doc.js";
 import { KuloStateDoc, resolveTicketExecutionScope, type KuloDurableState } from "./state.js";

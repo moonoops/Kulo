@@ -16,7 +16,6 @@ export type ActionConfirmationKind =
 export type BuiltinThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ThinkingEffort = BuiltinThinkingEffort | (string & {});
 export type RoleThinkingEffort = ThinkingEffort | "auto";
-export type DisplayThinkingEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type ThinkingLevelMapConfig = Partial<Record<BuiltinThinkingEffort, string | null>>;
 export type OpenAIApiMode = "openai-completions" | "openai-responses";
 
@@ -167,7 +166,6 @@ export interface HindsightProbeResult {
 // --- Kulo Runtime Settings & Model Registry ---
 export type KuloLanguage = "zh-CN" | "en";
 export const normalizeKuloLanguage = (value: unknown): KuloLanguage | undefined => (value === "zh-CN" || value === "en" ? value : undefined);
-export const resolveKuloLanguage = (value: unknown): KuloLanguage => (value === "en" ? "en" : "zh-CN");
 
 export interface PresentationConfig { agentName: string; workbenchName: string; language?: KuloLanguage }
 export type CompletedTaskDisplayHours = 1 | 3 | 6 | null;

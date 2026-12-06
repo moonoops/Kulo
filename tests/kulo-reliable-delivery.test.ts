@@ -32,7 +32,7 @@ import {
 import { resolveResponseContext as rc } from "../packages/hub/src/response-context.js";
 import {
   SearchEvidenceHistory, loadSearchEvidencePrefix as loadPref,
-} from "../packages/hub/src/search-history.js";
+} from "../packages/hub/src/search.js";
 import {
   CoordinatorEventEntry, KuloStateDoc,
   WorkerRecoveryEntry, WorkerRelayEntry,

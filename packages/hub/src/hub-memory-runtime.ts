@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { CompactionEntry, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import type { BuiltinMemoryStateView, HindsightMemoryConfig, MainArchiveFlushStatus, MemoryBank } from "@kulo/protocol";
 import { BuiltinMemoryService } from "./builtin-memory-service.js";
-import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-paths.js";
+import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { abortConversationSafely } from "./conversation-abort.js";
 import { compact } from "./core/validation.js";
 import { BUILTIN_MEMORY_REDACTION_PENDING_FILE, scrubBuiltinMemorySecrets } from "./credential-redaction.js";

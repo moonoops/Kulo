@@ -4,7 +4,7 @@ import { arr, int, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-sche
 import type { ChatAttachment, DiagramMotionMode, UiCardInput } from "@kulo/protocol";
 import { jsonToolResult, optBool, optEnum, optStr, reqStr, toolErrorResult, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
-import type { PublishedDiagramResult } from "./diagram-publication.js";
+import type { PublishedDiagramResult } from "./asset-publication.js";
 import { KULO_UI_DIAGRAM_DESCRIPTION, KULO_UI_SHOW_DESCRIPTION } from "./prompts/tool-descriptions.js";
 import { KuloStateDoc, isOrchestratorConversation } from "./state.js";
 import { resolveDeferredAddTools } from "./tool-surface.js";

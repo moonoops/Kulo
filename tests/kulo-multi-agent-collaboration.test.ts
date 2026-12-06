@@ -13,13 +13,10 @@ import {
 } from "@kulo/protocol";
 import { KuloEnvAgent, type KuloEnvAgentOptions } from "../packages/env/src/agent.js";
 import { AgentTransportDialer, type AgentTransportTarget } from "../packages/env/src/agent-transport.js";
-import {
-  KuloStateDoc, KuloSubagentRunner, aggregateTicketSubagentSummaries, buildRecentWorkSnapshot,
-  buildTicketSubagentViews, canAccessTaskBoard, clampSubagentTimeoutSeconds, collectReviewPackAssets,
-  extractCurrentTurnAssistantText, formatTaskBoardWorkerContext, pruneClosedSubagentsInTx,
-  readTaskBoard, resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards,
-  settlePendingSubagentsInTx, validateReviewTargetTicket, writeTaskBoardInTx, type KuloDurableState,
-} from "../packages/hub/src/index.js";
+import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
+import { KuloSubagentRunner, aggregateTicketSubagentSummaries, buildTicketSubagentViews, clampSubagentTimeoutSeconds, extractCurrentTurnAssistantText, pruneClosedSubagentsInTx, settlePendingSubagentsInTx } from "../packages/hub/src/subagent-runner.js";
+import { buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, readTaskBoard, resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx } from "../packages/hub/src/task-boards.js";
+import { collectReviewPackAssets, validateReviewTargetTicket } from "../packages/hub/src/ticket-inspection.js";
 import { createMemoryLifecycleExtension, MemoryContextEntry, MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "../packages/hub/src/projects.js";
 import {

@@ -22,7 +22,7 @@ import {
   COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession,
   disconnectComposioAccount, generateComposioUserId, listComposioAccounts,
 } from "../packages/hub/src/composio-bridge.js";
-import { handleComposioRoutes } from "../packages/hub/src/composio-routes.js";
+import { handleComposioRoutes } from "../packages/hub/src/http/voice-assistant-connections-routes.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode,

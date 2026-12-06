@@ -29,7 +29,6 @@ export type SignalEnv = E.EdgeEnv;
 export type SignalPlatform = "ios" | "watchos" | "android";
 export type SignalBundleId = E.AppleBundleId;
 export type AttestPlatform = "apple_app_attest" | "google_play_integrity";
-export type SignalValidationError = E.ValidationError;
 export type SignalValidation<T> = E.ValidationResult<T>;
 export interface AppleAppAttestProof {
   attestPlatform: "apple_app_attest"; platform: E.ApplePlatform; bundleId: SignalBundleId;
@@ -44,9 +43,6 @@ interface SignalGrantBase {
   spkiSHA256: string; roomEpoch: number; voucherExp: number; hubGrantVoucher: string; includeHubToken?: boolean;
 }
 export type SignalGrantRequest = SignalGrantBase & HardwareAttestationProof;
-export interface SignalGrantResponse {
-  clientSignalToken: string; hubSignalToken?: string; roomId: string; roomEpoch: number; expiresAt: number; grantGeneration: number;
-}
 export interface ClientSignalRevokeRequest { clientSignalToken: string }
 export interface HubSignalRevokeTarget { deviceHash: string; grantGeneration: number; expiresAt?: number }
 export interface HubSignalRevokeRequest {
@@ -57,8 +53,6 @@ export type SignalRevokeRequest = ClientSignalRevokeRequest | HubSignalRevokeReq
 export interface PairingSessionRequest { hubId: string; spkiSHA256: string; joinSecretHash: string }
 interface PairingJoinBase { sessionId: string; inviteProof: string; challenge: string; env: SignalEnv }
 export type PairingJoinRequest = PairingJoinBase & HardwareAttestationProof;
-export const isKps1TokenFormat = (v: string) => E.isSealedTokenFormat(v, "kps1");
-export const isKpp1TokenFormat = (v: string) => E.isSealedTokenFormat(v, "kpp1");
 
 const kps1 = E.sealedTokenReader("kps1");
 const b16 = E.base64Url(16, 16);

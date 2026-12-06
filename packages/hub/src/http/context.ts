@@ -2,7 +2,7 @@ import type { IncomingMessage, OutgoingHttpHeaders, Server, ServerResponse } fro
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { NativeAppPermissionKind } from "@kulo/protocol";
 import { ClusterSyncHttpError } from "../cluster-sync.js";
-import { ConversationQueryError } from "../conversation-query.js";
+import { ConversationQueryError } from "../conversation-history.js";
 import { KuloHttpError, toHttpErrorResponse } from "../core/errors.js";
 import {
   HttpRouter, assertSameOrigin, jsonResponse, type HttpBaseContext, type HttpMethod,

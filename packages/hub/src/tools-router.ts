@@ -5,7 +5,7 @@ import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
 import type { MemoryCallerContext } from "./hindsight.js";
-import type { ForgottenTermEntry, MemoryForgetOutcome } from "./memory-forget.js";
+import type { ForgottenTermEntry, MemoryForgetOutcome } from "./personality.js";
 import {
   KULO_DISPATCH_DESCRIPTION, KULO_DISPATCH_EXECUTE_AT_DESCRIPTION, KULO_DISPATCH_GOAL_DESCRIPTION,
   KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION, KULO_STOP_DESCRIPTION,
@@ -16,7 +16,7 @@ import { resolveDeferredAddTools } from "./tool-surface.js";
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionDecideTool, createHostActionTool, type HostActionController } from "./tools-host-action.js";
 import { createHindsightTools } from "./tools-memory.js";
-import { createWebSearchTool } from "./tools-search.js";
+import { createWebSearchTool } from "./search.js";
 import { createWebFetchTool, type WebFetchToolOptions } from "./tools-worker.js";
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -147,7 +147,7 @@ const srcOf = (api: ToolExecutionApi): ToolSource =>
 
 export function createOrchestratorToolsExtension(
   ctl: OrchestratorController,
-  sections: ReturnType<typeof import("./prompts.js").createOrchestratorSections>,
+  sections: ReturnType<typeof import("./prompts/orchestrator.js").createOrchestratorSections>,
   getMemoryConfig: () => P.HindsightMemoryConfig,
   getSearch?: () => KuloSearch,
   builtinMemoryTools: readonly ToolRegistration[] = [],

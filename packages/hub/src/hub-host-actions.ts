@@ -17,7 +17,7 @@ import { reconcileTopicRoutingTarget, resolveHostActionTargetEnv } from "./env-r
 import type { HubRuntimeGates, InlineDispatchWaiters, TurnContextReader } from "./hub-kernel-ports.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloProjects } from "./projects.js";
-import { formatHostActionRequestMessage, formatHostActionResultMessage } from "./prompts.js";
+import { formatHostActionRequestMessage, formatHostActionResultMessage } from "./prompts/events-and-jobs.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { CoordinatorEventEntry, KuloStateDoc, isTicketUnfinished } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";

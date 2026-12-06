@@ -9,9 +9,21 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
 import { fileMapDigest, mkdirPrivateSync, walkSyncSegments } from "./archive-source-installer.js";
 import {
-  assertRelPath, cloneDoc as clone, decodeUtf8, isContained, isErrCode, isHex64, isRegularDir,
-  kset, matchCommandReceipt, own, readNoFollowFileSync, readSafeId, readSafeText, safeInt,
-  sha256 as digest, vals,
+  assertRelPath,
+  cloneDoc as clone,
+  decodeUtf8,
+  isContained,
+  isErrCode,
+  isHex64,
+  isRegularDir,
+  kset,
+  matchCommandReceipt,
+  own,
+  readNoFollowFileSync,
+  readSafeId,
+  safeInt,
+  sha256 as digest,
+  vals,
 } from "./capability-helpers.js";
 import {
   COMPUTER_ONLY_SKILLS, SKILL_AUDIENCES, SkillRuntimeError, detectReactWorkspace, isSkillApplicable,
@@ -72,8 +84,6 @@ export interface ManageSkillInput {
 interface PreparedSkill {
   record: SkillRecord; files: Record<string, SkillFile>; manualOnly: boolean; commit?: string; created?: boolean;
 }
-type StagedResult = PreparedSkill | { skippedExistingId: string };
-
 function fail(status: number, code: string, msg: string): never {
   throw new SkillError(status, code, msg);
 }
@@ -96,7 +106,6 @@ const decodeSkillText = (bytes: Uint8Array, largeMsg: string, binMsg: string) =>
   if (bytes.byteLength > MAX_TEXT) fail(413, "skill_resource_too_large", largeMsg);
   return decodeUtf8(bytes, () => fail(400, "skill_resource_binary", binMsg));
 };
-const text = (v: unknown, label: string, max: number) => readSafeText(v, max, () => invalid(`${label}无效。`));
 const verBytes = (v: SkillVersion) => vals(v.files).reduce((s, f) => s + f.size, 0);
 const sortSkills = (a: SkillRecord, b: SkillRecord) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
 const vkey = (id: string, v: string) => `${id}:${v}`;
@@ -203,8 +212,6 @@ export class KuloSkills {
   }
   #checkCmd = (s: Readonly<KuloSkillsState> | undefined, cmd: string, fp: string): boolean =>
     Boolean(matchCommandReceipt(s?.commands, cmd, fp, () => fail(409, "skill_command_conflict", "同一操作编号不能用于不同的 Skill 请求。")));
-  #findConflict = (s: Readonly<KuloSkillsState> | undefined, name: string, id: string) =>
-    vals(s?.skills).find((e) => !e.removed && (e.record.name === name || e.record.id === id));
   #builtinRoot() {
     const adj = fileURLToPath(new URL("./skills/", import.meta.url));
     return fs.existsSync(adj) ? adj : fileURLToPath(new URL("../skills/", import.meta.url));
@@ -383,14 +390,12 @@ export class KuloSkills {
   }
   #stageSnapshot(
     work: string, canonical: string, id: string, kind: SkillRecord["source"],
-    opts: { scope?: SkillAudience[]; sourceUrl?: string; enabled?: boolean; commit?: string; skipIfConflict?: Readonly<KuloSkillsState> },
-  ): StagedResult {
+    opts: { scope?: SkillAudience[]; sourceUrl?: string; enabled?: boolean; commit?: string },
+  ): PreparedSkill {
     const dest = path.join(work, "snapshot");
     mkdirPrivateSync(dest);
     const files = scanSkillDirectory(canonical, dest);
     const { manualOnly, ...meta } = skillMetadata(dest, files, opts.scope);
-    const hit = opts.skipIfConflict ? this.#findConflict(opts.skipIfConflict, meta.name, id) : undefined;
-    if (hit) return { skippedExistingId: hit.record.id };
     const version = fileMapDigest(files);
     const target = this.#dir(id, version);
     walkSyncSegments(this.#root, ["packages", id], { create: true, requireDir: true, onBad: () => invalid("Skill 管理目录不能包含符号链接。") });
@@ -617,46 +622,6 @@ export class KuloSkills {
     });
   }
 
-  importLocalSnapshot(input: {
-    stagingDirectory: string; sourceLocator: string; commandId: string; enabled?: boolean; audiences?: SkillAudience[];
-  }): Promise<{ status: "imported" | "skipped"; record?: SkillRecord; existingId?: string; snapshot: SkillSnapshot }> {
-    return this.#serial(async () => {
-      const cmd = this.#cmdId(input.commandId);
-      const sourceLocator = text(input.sourceLocator, "Skill 来源", 4096);
-      const scope = audiences(input.audiences ?? ["worker"]);
-      const enabled = input.enabled === true;
-      this.#ensureRoot();
-      const canonical = this.#resolveLocalRoot(input.stagingDirectory);
-      const id = `import-${digest(sourceLocator).slice(0, 32)}`;
-      const fp = digest(JSON.stringify({ action: "import-snapshot", id, sourceLocator, audiences: scope, enabled }));
-      const before = await this.#state();
-      if (this.#checkCmd(before, cmd, fp)) {
-        const snap = await this.snapshot();
-        const rec = snap.skills.find((e) => e.id === id);
-        return { status: rec ? "imported" : "skipped", ...(rec ? { record: rec } : {}), snapshot: snap };
-      }
-      const staged = await this.#withStaging((work) => this.#stageSnapshot(work, canonical, id, "local", { scope, sourceUrl: sourceLocator, enabled, skipIfConflict: before }));
-      if ("skippedExistingId" in staged) return { status: "skipped", existingId: staged.skippedExistingId, snapshot: await this.snapshot() };
-      const skippedId = await this.#commitPrepared(before, staged, (s) => {
-        if (this.#checkCmd(s, cmd, fp)) return undefined;
-        const hit = this.#findConflict(s, staged.record.name, staged.record.id);
-        if (hit) return hit.record.id;
-        this.#put(s, staged, own(s.skills, staged.record.id));
-        s.skills[staged.record.id]!.record.enabled = enabled;
-        s.skills[staged.record.id]!.record.audiences = scope;
-        s.commands[cmd] = { fingerprint: fp };
-        s.revision++;
-        return undefined;
-      });
-      if (skippedId) {
-        await this.#discardPrepared(staged);
-        return { status: "skipped", existingId: skippedId, snapshot: await this.snapshot() };
-      }
-      const snapshot = await this.#afterMutation();
-      return { status: "imported", record: snapshot.skills.find((e) => e.id === staged.record.id), snapshot };
-    });
-  }
-
   async #prepare(source: SkillSourceSpec, id: string, kind: SkillRecord["source"], scope?: SkillAudience[], prev?: StoredSkill): Promise<PreparedSkill> {
     this.#ensureRoot();
     return this.#withStaging(async (work) => {
@@ -683,7 +648,7 @@ export class KuloSkills {
         });
         return this.#stageSnapshot(work, fs.realpathSync(resolved.directory), id, kind, {
           scope, sourceUrl: kind !== "builtin" ? source.locator : undefined, commit: resolved.commit,
-        }) as PreparedSkill;
+        });
       } catch (e) {
         if (e instanceof SkillError) throw e;
         if (e instanceof SkillSourceError) fail(e.status, e.code, e.message);

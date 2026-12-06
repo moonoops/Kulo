@@ -8,7 +8,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { obj } from "@earendil-works/pi-schema";
 import type { EnvManager } from "@kulo/env";
 import type { SubagentRecord, TicketRecord, TopicSummary } from "@kulo/protocol";
-import { KuloStateDoc, WorkerRelayEntry } from "@kulo/hub";
+import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import {

@@ -10,7 +10,7 @@ import { assertAgentDefaultScopes, normalizeAgentDispatchPolicy } from "./agent-
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts.js";
+import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/worker.js";
 import * as PC from "./provider-connections.js";
 
 const cp = PC.clonePlain;

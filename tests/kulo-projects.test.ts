@@ -9,16 +9,17 @@ import {
   type Conversation, type ConversationId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { KuloStateDoc, type KuloHub } from "@kulo/hub";
+import type { KuloHub } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import type {
   ProjectDirectoryGrant, ProjectDirectoryListing, ProjectRecord, ProjectView, TicketRecord, TopicSummary,
 } from "@kulo/protocol";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { KuloProjects, KuloProjectsDoc, type KuloProjectsState, type ProjectEnvManager } from "../packages/hub/src/projects.js";
-import { buildRecentWorkSnapshot, RECENT_WORK_LIMIT, RECENT_WORK_TICKET_LIMIT } from "../packages/hub/src/recent-work.js";
+import { buildRecentWorkSnapshot, RECENT_WORK_LIMIT, RECENT_WORK_TICKET_LIMIT } from "../packages/hub/src/task-boards.js";
 import { ensureDefaultRootTopic, type KuloDurableState } from "../packages/hub/src/state.js";
 import { injectEventToolsInTx } from "../packages/hub/src/tool-surface.js";
-import { createProjectToolsExtension, type ProjectController } from "../packages/hub/src/tools-projects.js";
+import { createProjectToolsExtension, type ProjectController } from "../packages/hub/src/tools-capability-setup.js";
 import {
   allToolResults, createHubFixture, createScriptedModels, sendAndWait, textTurn, toolResultText, toolTurn,
 } from "./helpers/hub-harness.js";

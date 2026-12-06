@@ -12,7 +12,7 @@ import type {
 import { ActionConfirmationsDoc, effectiveConfirmationEffect, type PendingActionConfirmation } from "./action-confirmations.js";
 import { PendingChatAttachmentsDoc } from "./chat-attachment-deliveries.js";
 import type { KuloConnections } from "./connections.js";
-import type { HubContextGuard } from "./context-guard.js";
+import type { HubContextGuard } from "./context-compaction.js";
 import { compact } from "./core/validation.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import { extractDisplayMessages } from "./hub-display-projection.js";
@@ -21,14 +21,14 @@ import { MediaNoticesDoc } from "./hub-media-delivery.js";
 import type { HubMemoryRuntime } from "./hub-memory-runtime.js";
 import type { HubTopicManager } from "./hub-topic-manager.js";
 import { KuloMediaJobsDoc } from "./media-jobs.js";
-import { extractEntryTextAndRole } from "./memory-flush-extract.js";
+import { extractEntryTextAndRole } from "./memory-flush.js";
 import { ProjectError } from "./projects.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { abortSideQuestionConversations, offlineSideQuestionsInTx } from "./side-questions.js";
 import { KuloStateDoc, ensureDefaultRootTopic, hasPendingWorkspaceApply, isTicketUnfinished, type KuloDurableState } from "./state.js";
 import { UiCardsDoc } from "./ui-cards.js";
 import type { KuloVoiceCalls } from "./voice-calls.js";
-import { rehomeRootWorkingMemoryOnArchive } from "./working-memory-archive.js";
+import { rehomeRootWorkingMemoryOnArchive } from "./working-memory.js";
 
 export type { MainArchiveFinalizeRecord, MainArchiveFinalizeSteps };
 

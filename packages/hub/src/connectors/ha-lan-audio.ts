@@ -11,7 +11,7 @@ import { KuloHttpError } from "../core/errors.js";
 import { hubFetch, readBoundedResponseBuffer } from "../core/http-client.js";
 import { asRecord, compact } from "../core/validation.js";
 import { buildAugmentedHostPath, findHostExecutable } from "../host-path.js";
-import { parseMediaRange } from "../media-http.js";
+import { parseMediaRange } from "../http/media-routes.js";
 import {
   isPrivateIpAddress, isPrivateIpv4, isPrivateIpv6, stripBrackets, unwrapIpv4MappedIpv6,
 } from "../net-policy.js";

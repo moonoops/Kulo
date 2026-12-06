@@ -16,19 +16,21 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 import { redactSensitiveText, type CustomModelConfig, type ThinkingLevelOption } from "@kulo/protocol";
-import { KuloProviderManager, KuloSettingsDoc, resolveHubConfig, type KuloModelConfig } from "@kulo/hub";
+import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
+import { KuloProviderManager } from "../packages/hub/src/providers.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import {
   createCredentialRedactionExtension, redactCredentialData,
   scrubStoredConversationSecrets, wrapRedactedStorage,
 } from "../packages/hub/src/credential-redaction.js";
-import { MAX_NATIVE_CONTENT_BYTES, nativeContentHash } from "../packages/hub/src/model-native-replay.js";
+import { MAX_NATIVE_CONTENT_BYTES, nativeContentHash } from "../packages/hub/src/model-native-tools.js";
 import {
   addNativeWebSearch, supportsNativeWebSearch, withNativeToolsModels, type NativeSearchMessage,
 } from "../packages/hub/src/model-native-tools.js";
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
 import { toProviderModelItem } from "../packages/hub/src/providers.js";
 import { applySettingsBlockUpdate } from "../packages/hub/src/settings.js";
-import { migrateGoogleXhighOnHydrate } from "../packages/hub/src/settings-role-migration.js";
+import { migrateGoogleXhighOnHydrate } from "../packages/hub/src/settings-roles.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   collectContextTools, createHubFixture, extractSkillCatalog, reportTurn,

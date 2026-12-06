@@ -5,7 +5,8 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { EnvManager, type ExternalAgentToolHandler } from "@kulo/env";
+import { EnvManager } from "@kulo/env";
+import type { ExternalAgentToolHandler } from "../packages/env/src/external-agents.js";
 import type {
   AgentDispatchPolicy, AgentTaskKind, ExternalAgentDetection, ExternalAgentKind,
   ExternalAgentQuickConnectResult, ExternalAgentRequest, ExternalAgentResponse,

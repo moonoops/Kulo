@@ -605,7 +605,6 @@ export const createWebSearchTool = (getSearch?: () => KuloSearch) => defineTool(
     }
   },
 });
-export const webSearchTool = createWebSearchTool();
 
 const isBoundary = (e: EntryRecord) => (UserEntry.is(e) && !isLegacyInternalUserEntry(e)) || e.kind === "kulo.user";
 

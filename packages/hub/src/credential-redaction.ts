@@ -16,7 +16,7 @@ import { createRedactedBeforeCompact, type CompactionHookInput } from "./compact
 import { invalidateDeviceInvitationSearchIndex } from "./conversation-history.js";
 import { SerialQueue } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
-import { nativeAssistantOpaqueFields, nativeWireOpaqueFields, type NativeOpaqueField } from "./model-native-replay.js";
+import { nativeAssistantOpaqueFields, nativeWireOpaqueFields, type NativeOpaqueField } from "./model-native-tools.js";
 import {
   BUILTIN_MEMORY_REDACTION_PENDING_FILE, checkScrubWatermarkFile, checkpointSqliteTruncate,
   isMissingOrEmptyFile, readDocRevisionsStmt, readScrubWatermark, recordScrubWatermark,

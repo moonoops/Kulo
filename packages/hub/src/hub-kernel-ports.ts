@@ -22,7 +22,6 @@ export class LiveSettingsStore {
   constructor(private c: KuloHubConfig, private dir: string) {}
   get defaultIdentityDir() { return this.dir; }
   peek() { return this.#s; }
-  isHydrated() { return this.#s !== null; }
   hydrate(doc: DurSet) { return (this.#s = doc); }
   get() {
     if (!this.#s) throw new Error("LiveSettingsStore accessed before settings hydration.");
@@ -82,11 +81,6 @@ export class LiveSettingsStore {
 const gFile = (d: string) => path.join(d, "failover-trust-guard.json");
 export const hasFailoverTrustGuard = (d: string) => fs.existsSync(gFile(d));
 export function clearFailoverTrustGuard(d: string) { try { fs.rmSync(gFile(d), { force: true }); } catch {} }
-export function consumeFailoverTrustGuard(d: string) {
-  if (!hasFailoverTrustGuard(d)) return false;
-  clearFailoverTrustGuard(d);
-  return true;
-}
 
 export class InlineDispatchWaiters {
   #w = new Map<string, Set<() => void>>();

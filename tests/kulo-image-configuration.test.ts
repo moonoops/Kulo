@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
-import { KuloSettingsDoc } from "@kulo/hub";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import {
   cleanGoogleImageModelId, describeKuloError, getImageModelPreset, getImageModelProfile,
   isConversationModel, isImageGenerationModel, isOfficialVertexBaseUrl,

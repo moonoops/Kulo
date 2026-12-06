@@ -17,7 +17,7 @@ import type { KuloExtensions } from "./extensions.js";
 import type { KuloImageConfiguration } from "./image-configuration.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { ProjectError, type ProjectHistoryMatch, type ProjectPatch, type RemoveProjectResult } from "./projects.js";
-import { APPEARANCE_CUSTOMIZATION_GUIDE, EXTENSIONS_SETUP_GUIDE } from "./prompts.js";
+import { APPEARANCE_CUSTOMIZATION_GUIDE, EXTENSIONS_SETUP_GUIDE } from "./prompts/surfaces.js";
 import { SettingsAssistantDoc, type SettingsAssistant, type WorkspaceUndoSupport } from "./settings-assistant.js";
 import { isMainOrchestratorApi, settingsTopicId } from "./settings-doc.js";
 import { SkillError, type KuloSkills, type SkillRuntimeContext } from "./skills.js";

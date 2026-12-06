@@ -4,8 +4,8 @@ import { isSilentCoordinatorReplyText, type HindsightMemoryConfig } from "@kulo/
 import { MemoryContextRevocationEntry, isMemoryContextMessageText } from "./builtin-memory-entries.js";
 import { compact } from "./core/validation.js";
 import { executeHindsightTool } from "./hindsight.js";
-import { buildVoiceCallInstructions } from "./prompts.js";
-import { isContextSyncEntry, isContextSyncMessageText } from "./recent-work.js";
+import { buildVoiceCallInstructions } from "./prompts/surfaces.js";
+import { isContextSyncEntry, isContextSyncMessageText } from "./task-boards.js";
 import { WorkerRecoveryEntry, isInternalCoordinatorInputEntry, isLegacyInternalUserEntry, isRecoveryInputBoundary, type KuloDurableState } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
 import { VoiceCallSummaryEntry } from "./voice-call-summary.js";

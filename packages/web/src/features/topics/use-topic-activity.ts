@@ -6,7 +6,6 @@ export type TopicActivityState = { running: boolean; queued: boolean; unread: bo
 export type SeenTopicActivity = { assistant: number | null; settled: number | null; tasks: Record<string, string>; unread?: boolean; proactiveSeq?: number };
 export type SeenTopicActivities = Record<string, SeenTopicActivity>;
 export type TopicNotificationCounts = { failureCount: number; attentionCount: number };
-export const EMPTY_TOPIC_NOTIFICATIONS: TopicNotificationCounts = { failureCount: 0, attentionCount: 0 };
 type ActivityInput = { topics: readonly P.TopicSummary[]; tickets: readonly P.TicketCardView[]; topicActivities: Readonly<Record<string, P.TopicActivity>> };
 const SEEN_KEY = "kulo:topics:seen-activity";
 const PROG = new Set(["ready", "failed", "blocked", "waiting", "stopped"]);

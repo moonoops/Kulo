@@ -3,11 +3,11 @@ import * as P from "@kulo/protocol";
 import type { ApnsPushRuntime } from "../apns-runtime.js";
 import { ApnsStoreError } from "../apns-store.js";
 import type { CloudP2pCoordinator } from "../cloud-p2p-coordinator.js";
-import { CloudP2pStoreError } from "../cloud-p2p-store.js";
+import { CloudP2pStoreError } from "../cloud-p2p-coordinator.js";
 import type { HttpMethod } from "../core/http-router.js";
 import { DeviceConnectionError } from "../device-helpers.js";
 import type { PushChannelsRuntime } from "../push-channels-runtime.js";
-import { PushChannelStoreError } from "../push-channels-store.js";
+import { PushChannelStoreError } from "../push-channels-runtime.js";
 import { isDesktopOwnerAuth } from "./authority.js";
 import {
   createHubRouter, decodeUriParam, isJsonSyntaxError, jsonResponse, noStore,

@@ -24,10 +24,8 @@ export function trySync<T>(fn: () => T, fallback?: T): T | undefined {
 }
 export const tryJson = <T = unknown>(raw: string): T | undefined => trySync(() => JSON.parse(raw) as T);
 export const errMsg = (e: unknown, fb?: string): string => (e instanceof Error ? e.message : (fb ?? String(e)));
-export const isWindowsPlatform = (p: NodeJS.Platform = process.platform): boolean => p === "win32";
 export const safeChmodSync = (file: string, mode: number, p: NodeJS.Platform = process.platform): void => { if (p !== "win32") fs.chmodSync(file, mode); };
 export const safeFchmodSync = (fd: number, mode: number, p: NodeJS.Platform = process.platform): void => { if (p !== "win32") fs.fchmodSync(fd, mode); };
-export async function safeHandleChmod(h: fsp.FileHandle, mode: number, p: NodeJS.Platform = process.platform): Promise<void> { if (p !== "win32") await h.chmod(mode); }
 export const hasForbiddenPosixPermissions = (stat: Pick<fs.Stats, "mode">, mask = 0o077, p: NodeJS.Platform = process.platform): boolean => p !== "win32" && (stat.mode & mask) !== 0;
 export const isOwnerMismatch = (stat: Pick<fs.Stats, "uid">): boolean => typeof process.getuid === "function" && stat.uid !== process.getuid();
 export const isExecutableFile = (cand: string): boolean => trySync(() => fs.statSync(cand).isFile() && (fs.accessSync(cand, fs.constants.X_OK), true), false);
@@ -155,15 +153,5 @@ export function removeReadonlyTreeSync(target: string, p: NodeJS.Platform = proc
     if (!canRetryReadonly(error, p)) throw error;
     clearReadonlyAttributesSync(target);
     fs.rmSync(target, { recursive: true, force: true });
-  }
-}
-export async function removeReadonlyTree(target: string, p: NodeJS.Platform = process.platform): Promise<void> {
-  if (p === "win32") clearReadonlyAttributesSync(target);
-  try {
-    await fsp.rm(target, { recursive: true, force: true });
-  } catch (error) {
-    if (!canRetryReadonly(error, p)) throw error;
-    clearReadonlyAttributesSync(target);
-    await fsp.rm(target, { recursive: true, force: true });
   }
 }

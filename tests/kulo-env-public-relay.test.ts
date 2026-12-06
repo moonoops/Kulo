@@ -3,6 +3,11 @@ import { EventEmitter } from "node:events";
 import type { NetworkInterfaceInfo } from "node:os";
 import { Duplex } from "node:stream";
 import * as E from "@kulo/env";
+import { hasSystemTailscaleInterface } from "../packages/env/src/device-network.js";
+import { createPeerEndpointSelector } from "../packages/env/src/endpoint-selector.js";
+import type { PinnedTlsOptions } from "../packages/env/src/pinned-tls.js";
+import type { PublicIngressConnection } from "../packages/env/src/public-ingress.js";
+import { RelayServer } from "../packages/env/src/relay-server.js";
 import * as P from "@kulo/protocol";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -176,7 +181,7 @@ async function startRelay(directTargets: P.RelayDirectTarget[], leaseMs: number)
   const { server, listen } = mockListener();
   const ingress = new E.PublicIngressManager();
   const reports: P.EnvRelayStatusReport[] = [];
-  const relay = new E.RelayServer({
+  const relay = new RelayServer({
     publicIngress: ingress, onStatusChange: (r) => reports.push(r),
     getWsRelayTarget: () => ({ url: "wss://hub.example.invalid/ws/relay", envToken: "test-env", deviceId: "env", spkiSHA256: pin }),
   });
@@ -204,14 +209,14 @@ describe("public ingress, relay mux & relay server", () => {
     const noTs = { eth0: snap.eth0, utun4: snap.utun4, ppp0: [ifa("100.128.0.1")], lo: [ifa("100.64.10.1", true), ifa("fd7a:115c:a1e0::1", true)] };
     eq([
       E.collectDevicePublicIps(snap), selectDeviceNetworkIps(fallbackNetworkInterfaces("linux", snap)),
-      E.hasSystemTailscaleInterface(noTs), E.hasSystemTailscaleInterface({ tailscale0: [ifa("100.64.10.1")] }),
-      E.hasSystemTailscaleInterface({ utun7: [ifa("fd7a:115c:a1e0::1")] }),
+      hasSystemTailscaleInterface(noTs), hasSystemTailscaleInterface({ tailscale0: [ifa("100.64.10.1")] }),
+      hasSystemTailscaleInterface({ utun7: [ifa("fd7a:115c:a1e0::1")] }),
     ], [["8.8.8.8", "2606:4700:4700::1111"], ["192.168.10.2", "100.64.10.1", "fd7a:115c:a1e0::1"], false, true, true]);
 
     const { server, listen } = mockListener();
     const ing = new E.PublicIngressManager();
     clean(() => ing.stop());
-    const [h1, h2] = [vi.fn<(i: E.PublicIngressConnection) => void>(), vi.fn<(i: E.PublicIngressConnection) => void>()];
+    const [h1, h2] = [vi.fn<(i: PublicIngressConnection) => void>(), vi.fn<(i: PublicIngressConnection) => void>()];
     await ing.setRelayHandler(h1, { maxPerIpConnections: 1 });
     is(calls(createServer), 0);
     await ing.ensureListening(7790);
@@ -459,7 +464,7 @@ describe("public endpoint probe & EnvManager relay control", () => {
   it("pins DNS, blocks bad/timeout probes & binds EnvManager", async () => {
     const [sel, ipv4]: LookupAddress[] = [{ address: "2606:4700::1111", family: 6 }, { address: "203.0.113.7", family: 4 }];
     lookup.mockResolvedValue([sel, ipv4]);
-    pinnedFetch.mockImplementation(async (url: URL, init: RequestInit, policy: E.PinnedTlsOptions) => {
+    pinnedFetch.mockImplementation(async (url: URL, init: RequestInit, policy: PinnedTlsOptions) => {
       const h = new Headers(init.headers);
       const dial = vi.fn();
       policy.lookup!("edge.example", {}, dial);
@@ -505,7 +510,7 @@ describe("public endpoint probe & EnvManager relay control", () => {
         hubs: [{ nodeId: "hub", name: "Primary", role: "primary", priority: 1, online: true, urls: [self], mobile: { spkiSHA256: spki, candidates: [selfRelay] } }],
       },
     });
-    const eps = E.createPeerEndpointSelector({ config: cfg, activeHub: new URL(self) });
+    const eps = createPeerEndpointSelector({ config: cfg, activeHub: new URL(self) });
     eq([eps.relayControlTarget(), eps.currentPrimaryUrls()], [undefined, []]);
     [cfg.hubEndpoints, cfg.hubSpkiSHA256] = [[selfRelay, { route: "relay", origin: alt, relayNodeId: "other" }], spki];
     eq([eps.relayControlTarget(), eps.currentPrimaryUrls()], [{ origin: alt, spkiSHA256: spki }, [alt]]);

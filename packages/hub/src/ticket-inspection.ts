@@ -12,7 +12,7 @@ import {
   TaskDeliverableError, type TaskDeliverableOptions,
 } from "./task-deliverables.js";
 import { extractLiveState, summarizeEntryForInspect, type DisplayMessageOptions } from "./hub-display-projection.js";
-import type { HubWatchdog } from "./hub-watchdog.js";
+import type { HubWatchdog } from "./restart-gate.js";
 import { boundInspectResult, inferBuiltInWorkerPhaseAndFiles } from "./report-overflow.js";
 import { sanitizeExternalSessionMode } from "./scheduler-external-settle.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";

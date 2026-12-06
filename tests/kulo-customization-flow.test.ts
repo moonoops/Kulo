@@ -27,7 +27,7 @@ import {
   customizationSignatureData as sigData, fetchSignedCustomizationUpdate as fetchUpd,
   readSignedCustomizationUpdate as readUpd,
 } from "../packages/hub/src/customization-updates.js";
-import { createCustomizationToolsExtension } from "../packages/hub/src/tools-customization.js";
+import { createCustomizationToolsExtension } from "../packages/hub/src/tools-capability-setup.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
 import {
   createGate, readJson, registerCleanup, useTempDir, waitFor, writeFile, writeJson, writeTree,

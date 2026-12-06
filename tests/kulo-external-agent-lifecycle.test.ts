@@ -5,14 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import {
-  EXTERNAL_AGENT_NODE_CAPABILITIES, EnvManager,
-  ExternalAgentService, ProjectDirectoryRegistry,
-  type ExternalAgentToolHandler,
-} from "@kulo/env";
+import { EnvManager } from "@kulo/env";
+import { EXTERNAL_AGENT_NODE_CAPABILITIES, ExternalAgentService, type ExternalAgentToolHandler } from "../packages/env/src/external-agents.js";
+import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import type { KuloHub } from "@kulo/hub";
 import type { ExternalAgentRequest, ExternalAgentResponse, ExternalAgentRun, RolePreset, TicketRecord } from "@kulo/protocol";
-import { startExternalAgentMcp } from "../packages/env/src/external-agent-mcp.js";
+import { startExternalAgentMcp } from "../packages/env/src/loopback-mcp-server.js";
 import { KuloConnections } from "../packages/hub/src/connections.js";
 import {
   createExternalAgentToolHandler, externalAgentCollaborationFingerprint as collabFp,

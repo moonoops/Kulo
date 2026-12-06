@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { EnvManager } from "@kulo/env";
-import { KuloStateDoc } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import type {
   BrowserRequest, BrowserResult, ComputerUseRequest, ComputerUseResult, HubToEnvControlMessage,
 } from "@kulo/protocol";
@@ -27,7 +27,7 @@ import {
 import {
   BROWSER_SESSION_TRANSFERRED_ERROR, TransferredBrowserSessionTombstones,
   evaluateBrowserSessionTransferEligibility,
-} from "../packages/hub/src/computer-session-transfer.js";
+} from "../packages/hub/src/action-confirmations.js";
 import { canSwitchEnvDuringRecovery, resolveComputerEnvBinding } from "../packages/hub/src/env-routing-policy.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import {

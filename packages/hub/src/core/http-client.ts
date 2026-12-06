@@ -6,7 +6,6 @@ import {
   isPrivateOrLoopbackHost, prepareSafeHttpRedirect, validateTargetUrl, type HttpUrlPolicy,
 } from "../net-policy.js";
 import { KuloHttpError, isKuloHttpError } from "./errors.js";
-import { parseWithSchema, type SafeParseSchema } from "./validation.js";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
@@ -21,9 +20,6 @@ export interface HubFetchOptions {
   redirect?: "error" | "manual" | "safe"; maxRedirects?: number; authHeaderName?: string;
   proxy?: boolean; bypassProxyForPrivate?: boolean; policy?: HttpUrlPolicy;
   baseFetch?: typeof fetch; redact?: (text: string) => string;
-}
-export interface HubFetchJsonOptions<T> extends HubFetchOptions {
-  schema?: SafeParseSchema<T>; allowEmpty?: boolean; errorMessage?: string;
 }
 
 function createCheckedLookup(policy: HttpUrlPolicy) {
@@ -142,23 +138,3 @@ export async function hubFetch(target: string | URL, options: HubFetchOptions = 
   }
 }
 
-export async function hubFetchJson<T = unknown>(target: string | URL, options: HubFetchJsonOptions<T> = {}): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (!headers.has("accept")) headers.set("accept", "application/json");
-  const response = await hubFetch(target, { ...options, headers });
-  const text = await readBoundedResponseText(response, options.maxBytes ?? DEFAULT_MAX_BYTES);
-  if (!response.ok) {
-    const snippet = (options.redact ?? ((s: string) => s))(text.trim().slice(0, 300));
-    throw new KuloHttpError(response.status, "upstream_http_error", options.errorMessage ?? `上游服务返回 HTTP ${response.status}`, {
-      details: { upstreamStatus: response.status, ...(snippet ? { snippet } : {}) },
-    });
-  }
-  if (!text.trim()) {
-    if (options.allowEmpty) return undefined as T;
-    throw new KuloHttpError(502, "upstream_invalid_json", "上游返回空响应。");
-  }
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); }
-  catch (cause) { throw new KuloHttpError(502, "upstream_invalid_json", "上游响应不是有效的 JSON。", { cause }); }
-  return options.schema ? parseWithSchema(options.schema, parsed, { status: 502, code: "upstream_invalid_json" }) : (parsed as T);
-}

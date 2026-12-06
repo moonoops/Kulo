@@ -6,14 +6,16 @@ import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createModels, type SimpleStreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage, type ConversationId, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { KuloStateDoc, type KuloHub, type KuloHubConfigOverrides } from "@kulo/hub";
+import type { KuloHub } from "@kulo/hub";
+import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import type { CapabilityConfigurationInput, MediaJobSource, ProjectView, SettingsAssistantContext } from "@kulo/protocol";
 import { processFingerprint } from "../packages/env/src/worker-supervisor.js";
 import { ExecutionFileError } from "../packages/hub/src/execution-files.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
 import { KuloSkills } from "../packages/hub/src/skills.js";
 import { createMediaExporter, type MediaExportOptions } from "../packages/hub/src/tools-media-export.js";
-import { materializeSkill, type SkillToolsOptions } from "../packages/hub/src/tools-skills.js";
+import { materializeSkill, type SkillToolsOptions } from "../packages/hub/src/tools-capability-setup.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import {
   allUserText, createHubFixture, extractSystemText, isOrchestratorContext, reportTurn, textTurn, toolTurn,

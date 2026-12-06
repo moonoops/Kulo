@@ -4,7 +4,7 @@ import { HttpsProxyAgent } from "https-proxy-agent";
 import { resolveHttpProxyUrlForTarget } from "@earendil-works/pi-ai/utils/node-http-proxy";
 import { redactSecrets, redactSensitiveText, type VoiceCallEvent, type VoiceCallState, type VoiceLiveProvider } from "@kulo/protocol";
 import { compact, isRecord } from "./core/validation.js";
-import { VOICE_FALLBACK_INSTRUCTIONS } from "./prompts.js";
+import { VOICE_FALLBACK_INSTRUCTIONS } from "./prompts/surfaces.js";
 import { decodePcm16Base64, parseVoiceHttpUrl } from "./voice-tts.js";
 
 const MAX_AUDIO = 128 * 1024, MAX_BUF = 1024 * 1024, MAX_CTX = 32 * 1024, DELEGATE = "delegate_to_kulo";

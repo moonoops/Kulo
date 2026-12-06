@@ -15,11 +15,9 @@ import {
   type HubToClientMessage, type HubToEnvControlMessage, type KuloSettingsView, type RolePreset,
   type SettingsAssistantContext, type TicketRecord,
 } from "@kulo/protocol";
-import {
-  KuloStateDoc, canSwitchEnvDuringRecovery as canSw, detectSenderLocalSignals as hasLocalSig,
-  hasExplicitSenderReference as hasSenderRef, hasWorkerIsolation, namedDispatchDevices as namedDevs,
-  resolveComputerEnvBinding, resolveNamedOrContextualEnv as resolveNamed,
-} from "@kulo/hub";
+import { namedDispatchDevices as namedDevs } from "../packages/hub/src/agent-routing.js";
+import { canSwitchEnvDuringRecovery as canSw, detectSenderLocalSignals as hasLocalSig, hasExplicitSenderReference as hasSenderRef, hasWorkerIsolation, resolveComputerEnvBinding, resolveNamedOrContextualEnv as resolveNamed } from "../packages/hub/src/env-routing-policy.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { EnvManager } from "../packages/env/src/bridge.js";
 import { ComputerPreviewService } from "../packages/env/src/computer-preview.js";
 import type { ComputerUseService } from "../packages/env/src/computer-use.js";
@@ -32,7 +30,7 @@ import {
   extractAgentDispatchIntent as ext, normalizeAgentDispatchPolicy as normPol, resolveAgentDispatch as res,
   resolveRoleOrDirectClient,
 } from "../packages/hub/src/agent-routing.js";
-import { ActiveComputerHandoffTracker, buildComputerHandoffCard, formatComputerHandoffResumePrompt as fmtHo } from "../packages/hub/src/computer-handoff.js";
+import { ActiveComputerHandoffTracker, buildComputerHandoffCard, formatComputerHandoffResumePrompt as fmtHo } from "../packages/hub/src/action-confirmations.js";
 import {
   inspectChatReadTarget as inspRead, reconcileTopicRoutingTarget as recTarget,
   resolveOrchestratorTargetEnv, resolvePriorContextualComputerId as priorComp, verifyChatReadTargetEnv as verifyRead,

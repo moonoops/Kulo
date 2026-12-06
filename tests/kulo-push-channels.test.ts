@@ -11,12 +11,12 @@ import {
 } from "@kulo/protocol";
 import { DeviceConnectionError } from "../packages/hub/src/device-helpers.js";
 import { resolveHubRequestAuthority } from "../packages/hub/src/http/authority.js";
-import { handlePushChannelRoutes } from "../packages/hub/src/http/push-channels-routes.js";
+import { handlePushChannelRoutes } from "../packages/hub/src/http/push-routes.js";
 import { buildBarkRequest, decryptBarkCiphertext, interpretBarkResponse } from "../packages/hub/src/push-channel-adapters/bark.js";
-import { buildNtfyRequest } from "../packages/hub/src/push-channel-adapters/ntfy.js";
-import * as wh from "../packages/hub/src/push-channel-adapters/webhook.js";
+import { buildNtfyRequest } from "../packages/hub/src/push-channel-adapters/bark.js";
+import * as wh from "../packages/hub/src/push-channel-adapters/bark.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
-import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
+import { PushChannelsStore } from "../packages/hub/src/push-channels-runtime.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
 import { createDeferred, readJson, registerCleanup, useTempDir, writeJson } from "./helpers/temp-env.js";
 

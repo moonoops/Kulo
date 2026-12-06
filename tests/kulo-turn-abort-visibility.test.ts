@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import { dispatchClientCommand } from "../packages/hub/src/http/client-commands.js";
 import { buildMainBrainDeltaContext } from "../packages/hub/src/main-brain-delta-sync.js";
-import { selectOriginTurnControlInputs } from "../packages/hub/src/ticket-dispatch-plan.js";
+import { selectOriginTurnControlInputs } from "../packages/hub/src/ticket-dispatch.js";
 import { TurnAbortedEntry, buildTurnAbortedEntryDraft } from "../packages/hub/src/turn-aborted.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { createHubFixture, waitForTopicSettled } from "./helpers/hub-harness.js";

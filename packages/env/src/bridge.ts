@@ -20,7 +20,7 @@ import {
   type NotificationClassifier, type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
 } from "./bridge-ws.js";
 import { type ComputerUseService, computerUseConfiguration } from "./computer-use.js";
-import { executeComputerUseWithCompat } from "./computer-use-compat.js";
+import { executeComputerUseWithCompat } from "./computer-browser-batch.js";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import { isExternalAgentRequest, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
 import { canonicalExecutionPath as canon, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
@@ -137,7 +137,6 @@ export class EnvManager {
 
   getExecutionTrustMode(): P.ExecutionTrustMode { return this.#s.executionTrustMode; }
   getExecutionTrustModeRevision(): number { return this.#s.trustRev; }
-  isTrustModeHydrated(): boolean { return this.#hydrated; }
   get localEnvId(): string { return this.#s.localEnvId; }
   get hubInstanceId(): string { return this.#s.hubInstanceId; }
   isLocalEnv(id: string): boolean { return id === this.#s.localEnvId; }
@@ -585,11 +584,6 @@ export class EnvManager {
       localRun: (_a, sig) => this.#l!.hostActions.execute(scoped, sig), validate: P.isHostActionResult,
       mapLocalErr: (e) => (e instanceof Error ? e : new Error("本机操作执行失败")),
     });
-  }
-  async closeComputerUseSession(id: string, sessionId: string): Promise<void> {
-    const d = this.getEnvDescriptor(id);
-    if (!d?.online || this.#s.closed) return;
-    await Promise.all((["browser", "desktop"] as const).filter((t) => d.capabilities.includes(`agent-${t}`)).map((tool) => this.requestComputerUse(id, { tool, action: "close", sessionId })));
   }
   subscribeComputerPreview(id: string, target: P.ComputerPreviewTarget, listener: (u: P.ComputerPreviewUpdate) => void): () => void {
     this.#assertOpen();

@@ -10,10 +10,10 @@ import {
   collectDeviceSystemInfo, DeviceRoleTransitions,
   readPeerConfig, savePeerConfig, startDevicePeer,
 } from "@kulo/env";
-import {
-  KuloStateDoc, startKuloHubServer,
-  type KuloHub, type KuloHubConfigOverrides, type KuloHubServerOptions,
-} from "@kulo/hub";
+import { startKuloHubServer, type KuloHub } from "@kulo/hub";
+import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import type { KuloHubServerOptions } from "../packages/hub/src/server.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   parseDeviceJoinInput, parseStandaloneDeviceInvitation,
   type ChatAttachment, type ChatDisplayItem, type DeviceInterconnectionView,

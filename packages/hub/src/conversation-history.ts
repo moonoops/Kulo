@@ -57,8 +57,6 @@ export interface HistorySource {
   conversationId: number; entryId: number; topicId: string; topicTitle: string; kind: string; role: HistoryRole; createdAt: number; historical: true;
 }
 export interface HistorySearchMatch extends HistorySource { excerpt: string; totalLength: number }
-export interface HistorySearchResult { matches: HistorySearchMatch[]; nextCursor?: string }
-export interface HistoryReadResult extends HistorySource { text: string; offset: number; totalLength: number; nextOffset?: number; attachments?: { id: string; name: string }[] }
 export class HistoryError extends Error {
   override readonly name = "HistoryError";
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }

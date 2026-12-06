@@ -7,9 +7,9 @@ import {
   type Api, type Model, type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
-import {
-  KuloStateDoc, WorkerRelayEntry, normalizeOpenAIBaseUrl, startKuloHubServer, type KuloHub,
-} from "@kulo/hub";
+import { startKuloHubServer, type KuloHub } from "@kulo/hub";
+import { normalizeOpenAIBaseUrl } from "../packages/hub/src/config.js";
+import { KuloStateDoc, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { describeKuloError, type TicketCardView } from "@kulo/protocol";
 import { createOrchestratorToolsExtension } from "../packages/hub/src/tools-router.js";
 import { MemoryLlmBridge } from "../packages/hub/src/memory-llm-bridge.js";

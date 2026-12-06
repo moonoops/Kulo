@@ -2,8 +2,6 @@ import type * as P from "@kulo/protocol";
 import { translate as t } from "../../kulo-i18n";
 import { apiRequest, ensureMediaSession, getAuthTokenFromUrl, KuloApiError } from "../../kulo-api";
 
-export interface VoiceCallTarget { topicId: string; projectId?: string; title: string }
-
 export function voiceSocketUrl(path: string, clientId: string): string {
   const url = new URL(path, window.location.origin);
   if (url.origin !== window.location.origin) throw new Error(t("通话连接地址无效", "Invalid call connection address"));

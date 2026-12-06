@@ -11,7 +11,7 @@ import { chatReceiptData, chatRoutingData, type ChatMessageSource } from "./chat
 import { compact, isRecord } from "./core/validation.js";
 import { formatMainBrainMessageHeader } from "./prompts/main-brain-acp.js";
 import { CoordinatorEventEntry } from "./state.js";
-import { buildLiveToolActionMeta, normalizeToolActionName } from "./tool-step-summary.js";
+import { buildLiveToolActionMeta, normalizeToolActionName } from "./tool-surface.js";
 import { TurnAbortedEntry, formatTurnAbortedModelContent } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import {

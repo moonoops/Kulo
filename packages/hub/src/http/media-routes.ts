@@ -112,9 +112,6 @@ function serveMediaFile(req: IncomingMessage, res: ServerResponse, target: Media
   });
 }
 
-export const serveUploadedAsset = (req: IncomingMessage, res: ServerResponse, loaded: LoadedUpload, download = false): Promise<void> =>
-  serveMediaFile(req, res, originalTarget(loaded, download));
-
 function serveHtmlPreview(req: IncomingMessage, res: ServerResponse, loaded: LoadedUpload, browser = false): Promise<void> {
   if (!isHtmlArtifact(loaded.record)) upErr("此文件不支持 HTML 预览", 415);
   if (loaded.record.size > MAX_UPLOAD_BYTES) upErr("HTML 文件最大支持 25 MiB", 413);

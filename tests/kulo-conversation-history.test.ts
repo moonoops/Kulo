@@ -16,10 +16,12 @@ import {
   type ChatAttachment, type ChatReplyReference, type ConversationFilesPage, type ConversationMessageWindow,
   type ConversationSearchPage, type ProjectRecord,
 } from "@kulo/protocol";
-import {
-  KuloIdentityFiles, KuloSettingsDoc, KuloStateDoc, KuloWorkingMemoryDoc, SideQuestionService, SideQuestionsDoc,
-  extractDisplayMessages, findSafeForkBoundary, selectSafeForkBoundaryFromDescending, type KuloDurableSettings,
-} from "@kulo/hub";
+import { extractDisplayMessages } from "../packages/hub/src/hub.js";
+import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
+import { KuloSettingsDoc, type KuloDurableSettings } from "../packages/hub/src/settings.js";
+import { SideQuestionService, SideQuestionsDoc, findSafeForkBoundary, selectSafeForkBoundaryFromDescending } from "../packages/hub/src/side-questions.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloWorkingMemoryDoc } from "../packages/hub/src/working-memory.js";
 import { KuloConversationHistory } from "../packages/hub/src/conversation-history.js";
 import { wrapRedactedStorage } from "../packages/hub/src/credential-redaction.js";
 import {

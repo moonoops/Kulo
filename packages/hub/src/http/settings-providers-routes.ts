@@ -1,7 +1,7 @@
 import * as P from "@kulo/protocol";
-import { fetchAcpRegistryTemplates } from "../acp-registry.js";
+import { fetchAcpRegistryTemplates } from "../external-agent-quotas.js";
 import { AgentConfigurationError } from "../agent-configuration.js";
-import { BuiltinMemoryError } from "../builtin-memory-doc.js";
+import { BuiltinMemoryError } from "../builtin-memory-service.js";
 import { compact, readNonEmptyString } from "../core/validation.js";
 import { getIdentityTemplate } from "../identity-files.js";
 import { MemoryServiceError } from "../memory-service.js";

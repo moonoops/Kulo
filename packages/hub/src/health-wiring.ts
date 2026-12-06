@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { defineExtension, defineTask, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { redactSensitiveText, type AppleHealthExtConfig, type AppleHealthOwnerConfig } from "@kulo/protocol";
 import type { AmbientModelService } from "./ambient-model-service.js";
-import type { AssistantProactiveWakeService } from "./assistant-proactive-wake.js";
+import type { AssistantProactiveWakeService } from "./assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState } from "./assistant-state.js";
 import { AppleHealthService, hasDeliveredCanonicalSessionWake, type AppleHealthServiceOptions } from "./connectors/apple-health-service.js";
 import { AppleHealthStoreError } from "./connectors/apple-health-store.js";
@@ -19,7 +19,7 @@ import { isRecord } from "./core/validation.js";
 import { KeyedSerialQueue } from "./hub-delivery-coordinator.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import { createMainCheckinScheduler, KuloMainCheckinsDoc } from "./main-checkin-scheduler.js";
-import { createMainCheckinToolsExtension } from "./tools-assistant-watch.js";
+import { createMainCheckinToolsExtension } from "./tools-assistant.js";
 import { createHealthToolsExtension } from "./tools-health.js";
 import { createHealthWriteToolsExtension } from "./tools-health-write.js";
 import type { KuloUploadStore } from "./uploads.js";

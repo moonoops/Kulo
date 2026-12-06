@@ -401,7 +401,6 @@ export class LarkConnectorService {
     const name = this.#authCache.get(profile)?.userName?.trim();
     return name ? [...new Set([name, `我 (${name})`])] : [];
   }
-  wasSentByKulo(messageId: string | undefined): boolean { return Boolean(messageId && this.#sentMessageIds.has(messageId)); }
   async start(): Promise<void> { if ((await this.#host.persistedConfig()).enabled) this.#schedulePolling(true); }
 
   async listProfiles(): Promise<LarkProfileView[]> {

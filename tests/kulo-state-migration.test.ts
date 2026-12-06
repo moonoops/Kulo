@@ -16,7 +16,8 @@ import {
   claimKuloRuntime as claimRt, discoverKuloRuntime as discover,
   savePeerConfig as savePeer, startDevicePeer as startPeer,
 } from "@kulo/env";
-import { KuloStateDoc, startKuloHubServer as startHubSrv } from "@kulo/hub";
+import { startKuloHubServer as startHubSrv } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import type { SubagentRecord, TicketRecord } from "@kulo/protocol";
 import { SettingsAssistant } from "../packages/hub/src/settings-assistant.js";
 import type { KuloDurableState } from "../packages/hub/src/state.js";

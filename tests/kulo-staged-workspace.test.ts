@@ -13,21 +13,22 @@ import {
   type ChatAttachment, type ChatDisplayItem, type ExternalAgentRun, type MessagePart,
   type TicketCardView, type TopicSummary, type WorkerInspectResult,
 } from "@kulo/protocol";
-import {
-  BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST as BRIDGE_TOOLS, EXTERNAL_AGENT_MCP_DEFINED_TOOL_NAMES as DEF_TOOLS,
-  EnvManager, ExternalAgentService, ProjectDirectoryRegistry as DirReg,
-  SAFE_HOST_GIT_ARGS as GIT_ARGS, StagedWorkspaceConflictError as ConflictErr,
-  StagedWorkspaceOversizedError as OversizeErr, StagedWorkspaceService as StagedSvc, StreamResumeBuffer,
-  applyStagedChanges as rawApply, buildLinuxSandboxArguments as linuxArgs, buildWindowsSandboxPolicy as winPol,
-  buildWorkerSandboxProfile as macProf, cloneStagedWorkspace as cloneWs, computeStagedDiff as rawDiff,
-  discoverGitWriteDeniedPaths as gitDenied, isExternalAgentRequest, isExternalAgentResponse, safeHostGitEnv as gitEnv,
-} from "@kulo/env";
-import {
-  EXTERNAL_AGENT_TOOL_HANDLER_NAMES as HANDLER_TOOLS, INSPECT_RESULT_MAX_UTF8_BYTES as MAX_INSP,
-  KuloStateDoc, KuloUploadStore, boundInspectResult as boundInsp, clampTicketCardReport as clampRep,
-  hasPendingWorkspaceApply as hasPend, inferBuiltInWorkerPhaseAndFiles as inferPhase,
-  spillOversizedReport as spillRep, type KuloHub,
-} from "@kulo/hub";
+import { EnvManager, applyStagedChanges as rawApply, buildWorkerSandboxProfile as macProf } from "@kulo/env";
+import { BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST as BRIDGE_TOOLS } from "../packages/env/src/bridge.js";
+import { ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse } from "../packages/env/src/external-agents.js";
+import { buildLinuxSandboxArguments as linuxArgs } from "../packages/env/src/isolation-linux.js";
+import { buildWindowsSandboxPolicy as winPol } from "../packages/env/src/isolation-windows.js";
+import { discoverGitWriteDeniedPaths as gitDenied } from "../packages/env/src/isolation.js";
+import { EXTERNAL_AGENT_MCP_DEFINED_TOOL_NAMES as DEF_TOOLS } from "../packages/env/src/loopback-mcp-server.js";
+import { ProjectDirectoryRegistry as DirReg } from "../packages/env/src/project-directories.js";
+import { StreamResumeBuffer } from "../packages/env/src/rpc-channel.js";
+import { StagedWorkspaceService as StagedSvc } from "../packages/env/src/staged-workspace-service.js";
+import { SAFE_HOST_GIT_ARGS as GIT_ARGS, StagedWorkspaceConflictError as ConflictErr, StagedWorkspaceOversizedError as OversizeErr, cloneStagedWorkspace as cloneWs, computeStagedDiff as rawDiff, safeHostGitEnv as gitEnv } from "../packages/env/src/staged-workspace.js";
+import type { KuloHub } from "@kulo/hub";
+import { EXTERNAL_AGENT_TOOL_HANDLER_NAMES as HANDLER_TOOLS } from "../packages/hub/src/external-agent-tools.js";
+import { INSPECT_RESULT_MAX_UTF8_BYTES as MAX_INSP, boundInspectResult as boundInsp, clampTicketCardReport as clampRep, inferBuiltInWorkerPhaseAndFiles as inferPhase, spillOversizedReport as spillRep } from "../packages/hub/src/report-overflow.js";
+import { KuloStateDoc, hasPendingWorkspaceApply as hasPend } from "../packages/hub/src/state.js";
+import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { formatStagedDiffRelayLines as fmtDiff, formatWorkerRelayMessage as fmtRelay } from "../packages/hub/src/prompts/events-and-jobs.js";
 import {
   MAX_TASK_DELIVERABLE_BYTES as MAX_DELIV, TaskDeliverableError as DelivErr,

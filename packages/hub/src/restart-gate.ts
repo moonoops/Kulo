@@ -10,7 +10,7 @@ import { PROTECTED_ROOT_SYSTEM_TASK_KINDS, abortConversationSafely } from "./con
 import { readJsonFile, writeJsonFileAtomic } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { canSwitchEnvDuringRecovery } from "./env-routing-policy.js";
-import * as PR from "./prompts.js";
+import * as PR from "./prompts/events-and-jobs.js";
 import { SettingsAssistantDoc as SetDoc, isSettingsTopicDeleted as isSetDel } from "./settings-assistant.js";
 import * as S from "./state.js";
 import * as TR from "./task-recovery.js";

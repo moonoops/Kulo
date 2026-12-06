@@ -89,7 +89,6 @@ export interface VoiceCallSummaryView {
   callId: string; durationMs: number; turnCount: number; delegatedTicketIds: string[];
   startedAt?: number; endedAt?: number; turns?: VoiceCallTranscriptTurn[];
 }
-export type VoiceCallInput = { type: "audio"; data: string } | { type: "mute"; muted: boolean } | { type: "close" };
 export interface VoiceCallSession { id: string; wsPath: string; inputSampleRate: number; outputSampleRate: number }
 
 // --- Client <-> Hub WebSocket Protocol (/ws/client) ---
@@ -260,9 +259,6 @@ export type HubToEnvControlMessage =
   | { type: "hub.stream_ack"; streamId: number; rxSeq: number }
   | { type: "hub.close_stream"; streamId: number }
   | { type: "hub.ping"; ts: number };
-
-export type EnvToHubMessage = EnvToHubControlMessage;
-export type HubToEnvMessage = HubToEnvControlMessage;
 
 export function encodeStreamChunk(streamId: number, chunk: Uint8Array): Buffer {
   const header = Buffer.allocUnsafe(4);

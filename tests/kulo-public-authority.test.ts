@@ -8,16 +8,18 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import * as E from "@kulo/env";
-import { DeviceJoinStaging } from "@kulo/hub";
+import { type FirewallCommandResult, type FirewallCommandRunner, PublicFirewallManager, hasPreexistingUfwPublicTcpAllow, parseUfwNumberedStatus } from "../packages/env/src/public-firewall.js";
+import { RelayServer } from "../packages/env/src/relay-server.js";
+import { DeviceJoinStaging } from "../packages/hub/src/tools-devices.js";
 import * as P from "@kulo/protocol";
-import { BridgeRelayControl } from "../packages/env/src/bridge-relay.js";
+import { BridgeRelayControl } from "../packages/env/src/bridge-ws.js";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "../packages/hub/node_modules/undici/index.js";
 import { buildLocalHubUrls } from "../packages/hub/src/device-cluster-state.js";
 import { buildUrlsFromIps } from "../packages/hub/src/device-helpers.js";
 import { DeviceInterconnectionManager, type DeviceState } from "../packages/hub/src/devices.js";
 import { proxyFetch, retainEnvironmentProxy } from "../packages/hub/src/http-transport.js";
 import { authenticateHttpPrincipal, resolveHttpRequestOrigin, resolveHubRequestAuthority } from "../packages/hub/src/http/authority.js";
-import { handleConnectionEntryRoutes } from "../packages/hub/src/http/connection-entry-routes.js";
+import { handleConnectionEntryRoutes } from "../packages/hub/src/http/devices-cluster-routes.js";
 import { handleDevicesAndClusterRoutes } from "../packages/hub/src/http/devices-cluster-routes.js";
 import { handlePublicAccessRoutes } from "../packages/hub/src/http/public-access-routes.js";
 import type { MobileConnectorStatus } from "../packages/hub/src/mobile-connector.js";
@@ -785,14 +787,14 @@ describe("PublicEndpointsService lifecycle, probing & leases", () => {
 // 5. Public firewall managers, ingress sync & BridgeRelayControl
 describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
   type Rule = [to: string, from: string, comment?: string];
-  const cmd = (stdout = "", exitCode = 0, stderr = ""): E.FirewallCommandResult => ({ exitCode, stdout, stderr });
+  const cmd = (stdout = "", exitCode = 0, stderr = ""): FirewallCommandResult => ({ exitCode, stdout, stderr });
   const fw = (backend: "ufw" | "firewalld", port: number | null, state = port === null ? "noop" : "managed") =>
     ({ state, backend, ...(port !== null && { port }) }) as P.PublicFirewallStatus;
   const uw = (p: number | null, s?: string) => fw("ufw", p, s);
   const fd = (p: number | null, s?: string) => fw("firewalld", p, s);
   const baseRules: Rule[] = [["Anywhere on tailscale0", "Anywhere", "ts"], ["443/tcp", "Anywhere", "ngx"]];
-  const mkUfw = (runCommand: E.FirewallCommandRunner, extra: Partial<ConstructorParameters<typeof E.PublicFirewallManager>[0]> = {}) =>
-    new E.PublicFirewallManager({ platform: "linux", getuid: () => 0, existsSync: (p) => p === "/usr/sbin/ufw", runCommand, ...extra });
+  const mkUfw = (runCommand: FirewallCommandRunner, extra: Partial<ConstructorParameters<typeof PublicFirewallManager>[0]> = {}) =>
+    new PublicFirewallManager({ platform: "linux", getuid: () => 0, existsSync: (p) => p === "/usr/sbin/ufw", runCommand, ...extra });
 
   async function freePort() {
     const srv = net.createServer();
@@ -805,7 +807,7 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
     const rules: Rule[] = [...initial];
     const log: string[][] = [];
     const render = () => !active ? "Status: inactive\n" : ["Status: active", ...rules.map(([to, from, c], i) => `[${i + 1}] ${to} ALLOW IN ${from}${c ? ` # ${c}` : ""}`)].join("\n");
-    const runCommand: E.FirewallCommandRunner = async (_f, args) => {
+    const runCommand: FirewallCommandRunner = async (_f, args) => {
       log.push([...args]);
       const [c, a1, a2, a3] = args;
       if (c === "status" && a1 === "numbered") return cmd(render());
@@ -827,7 +829,7 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
   function mockFirewalld(rtInit: number[], permInit: number[] = []) {
     const [runtime, permanent] = [new Set(rtInit), new Set(permInit)];
     const portOf = (s: string) => Number(s.split("=")[1]!.replace("/tcp", ""));
-    const runCommand: E.FirewallCommandRunner = async (_f, [a0, a1]) => {
+    const runCommand: FirewallCommandRunner = async (_f, [a0, a1]) => {
       if (a0 === "--state") return cmd("running\n");
       if (a0 === "--permanent" && a1?.startsWith("--query-port=")) return cmd("", permanent.has(portOf(a1)) ? 0 : 1);
       if (a0?.startsWith("--query-port=")) return cmd("", runtime.has(portOf(a0)) ? 0 : 1);
@@ -849,13 +851,13 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
       "47898/tcp ALLOW Anywhere # kulo-public-ingress-demo", "47898/tcp (v6) ALLOW IN Anywhere (v6) # kulo-public-ingress-demo",
       "Anywhere (v6) on tailscale0 ALLOW IN Anywhere (v6) # ts",
     ];
-    const parsed = E.parseUfwNumberedStatus(["Status: active", "", "To Action From", "-- ------ ----", ...rows.map((r, i) => `[${String(i + 1).padStart(2)}] ${r}`), ""].join("\n"));
+    const parsed = parseUfwNumberedStatus(["Status: active", "", "To Action From", "-- ------ ----", ...rows.map((r, i) => `[${String(i + 1).padStart(2)}] ${r}`), ""].join("\n"));
     eq([parsed?.active, parsed?.rules.length], [true, 10]);
     has(parsed!.rules[0]!, { index: 1, iface: "tailscale0", target: "Anywhere", ipv6: false });
     has(parsed!.rules[7]!, { index: 8, direction: "IN", ownedPort: 47898, comment: "kulo-public-ingress-demo" });
     has(parsed!.rules[8]!, { index: 9, ipv6: true, ownedPort: 47898, comment: "kulo-public-ingress-demo" });
     for (const [p, ok] of [[443, true], [47795, true], [41641, false], [48000, false], [48001, false], [48002, false], [47898, false], [7790, false]] as const) {
-      is(E.hasPreexistingUfwPublicTcpAllow(parsed!.rules, p, "kulo-public-ingress-demo"), ok, String(p));
+      is(hasPreexistingUfwPublicTcpAllow(parsed!.rules, p, "kulo-public-ingress-demo"), ok, String(p));
     }
 
     const ufw = mockUfw(baseRules);
@@ -888,7 +890,7 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
 
     const stateDir = useTempDir("kulo-fw-fd-");
     const fwd = mockFirewalld([443], [443]);
-    const mkFd = () => new E.PublicFirewallManager({
+    const mkFd = () => new PublicFirewallManager({
       stateDir, platform: "linux", getuid: () => 0, existsSync: (p) => p === "/usr/bin/firewall-cmd" || fs.existsSync(p), runCommand: fwd.runCommand,
     });
     const m1 = mkFd();
@@ -950,7 +952,7 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
     await once(wsSrv, "listening");
     registerCleanup(() => new Promise<void>((r) => wsSrv.close(() => r())));
     const reports: P.EnvRelayStatusReport[] = [];
-    const relay = new E.RelayServer({
+    const relay = new RelayServer({
       publicIngress: ing3, onStatusChange: (r) => reports.push(r),
       getWsRelayTarget: () => ({ url: `ws://127.0.0.1:${(wsSrv.address() as net.AddressInfo).port}/ws/relay`, deviceId: "relay-1", envToken: "tok" }),
     });

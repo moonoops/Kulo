@@ -8,25 +8,23 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { IpcMain, IpcMainInvokeEvent, MenuItemConstructorOptions } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  buildWindowsSandboxPolicy, ensureHostRuntimeToken, hasWorkerBasicOrFullIsolation,
-  hasWorkerStrictNetworkIsolation, HUB_STATE_LOCK_FILES, KULO_RUNTIME_INSTANCE_FILES,
-  preserveWindowsCoreEnv, quoteWindowsCmdArg, readExistingHostRuntimeToken, readHostRuntimePort,
-  removeReadonlyTreeSync, renderPeerInstaller, resolveCrossPlatformSpawn, resolveDefaultHostDataDir,
-  resolveKuloHostLayout, resolveSystemTarExecutable, saveHostRuntimePort,
-} from "@kulo/env";
+import { ensureHostRuntimeToken, HUB_STATE_LOCK_FILES, KULO_RUNTIME_INSTANCE_FILES, preserveWindowsCoreEnv, readExistingHostRuntimeToken, readHostRuntimePort, renderPeerInstaller, resolveDefaultHostDataDir, resolveKuloHostLayout, resolveSystemTarExecutable, saveHostRuntimePort } from "@kulo/env";
+import { buildWindowsSandboxPolicy } from "../packages/env/src/isolation-windows.js";
+import { hasWorkerBasicOrFullIsolation, hasWorkerStrictNetworkIsolation } from "../packages/env/src/isolation.js";
+import { removeReadonlyTreeSync } from "../packages/env/src/platform-fs.js";
+import { quoteWindowsCmdArg, resolveCrossPlatformSpawn } from "../packages/env/src/platform-process.js";
 import {
   createReleaseManifest, readReleaseIdentity, readReleaseManifest, verifyRelease, writeReleaseManifest,
 } from "@kulo/recovery";
 import { supervisedCommand } from "../packages/env/src/worker-supervisor.js";
 import { LinuxConnectionKeyStore } from "../packages/hub/src/linux-keystore.js";
 import { hasWorkerIsolation } from "../packages/hub/src/env-routing-policy.js";
-import { tryAttachExternalHostRuntime } from "../packages/desktop/src/attach-runtime.js";
+import { tryAttachExternalHostRuntime } from "../packages/desktop/src/shell-lifecycle.js";
 import {
   resolveDesktopAppIdentity, resolveDesktopTrayIconChoice, resolvePackagedNodePath,
   resolvePackagedRescuePath, resolveWindowIconPath,
 } from "../packages/desktop/src/desktop-config.js";
-import { createDesktopIntentQueue, type DesktopBootIntent } from "../packages/desktop/src/desktop-intent-queue.js";
+import { createDesktopIntentQueue, type DesktopBootIntent } from "../packages/desktop/src/shell-lifecycle.js";
 import {
   createDesktopContextMenuTemplate, createDesktopMenuTemplate, createMainWindowCloseController,
   DESKTOP_APP_COMMANDS, isDesktopAppCommand, shouldRevealWindowForCommand, type DesktopAppCommand,

@@ -8,7 +8,7 @@ import { CONNECTION_APPLICATIONS } from "../packages/hub/src/connection-applicat
 import {
   ConnectionVaultError, LocalConnectionVault, type ConnectionSecretFields, type ConnectionVaultKeyStore,
 } from "../packages/hub/src/connection-vault.js";
-import { composeSubagentInstructions, composeWorkerInstructions } from "../packages/hub/src/prompts.js";
+import { composeSubagentInstructions, composeWorkerInstructions } from "../packages/hub/src/prompts/worker.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
 import {
   createTestVault, makeApiKeyCred as ak, makeOAuthCred as oa, MemoryKeyStore as MemKeys,

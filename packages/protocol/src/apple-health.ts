@@ -11,7 +11,6 @@ export const APPLE_HEALTH_MAX_WORKOUT_HR_POINTS = 360;
 
 export const APPLE_HEALTH_CATEGORIES = ["activity", "heart", "vitals", "sleep", "workouts", "body"] as const;
 export const AppleHealthCategorySchema = z.enum(APPLE_HEALTH_CATEGORIES);
-export type AppleHealthCategory = z.infer<typeof AppleHealthCategorySchema>;
 export const APPLE_HEALTH_EXT_CATEGORIES = ["lifestyle"] as const;
 export const AppleHealthExtCategorySchema = z.enum(APPLE_HEALTH_EXT_CATEGORIES);
 export type AppleHealthExtCategory = z.infer<typeof AppleHealthExtCategorySchema>;
@@ -56,7 +55,6 @@ export const AppleHealthSleepStageSchema = z.enum(APPLE_HEALTH_SLEEP_STAGES);
 export type AppleHealthSleepStage = z.infer<typeof AppleHealthSleepStageSchema>;
 export const APPLE_HEALTH_BODY_METRICS = ["body_mass_kg", "body_fat_pct"] as const;
 export const AppleHealthBodyMetricSchema = z.enum(APPLE_HEALTH_BODY_METRICS);
-export type AppleHealthBodyMetric = z.infer<typeof AppleHealthBodyMetricSchema>;
 
 export const APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2 = {
   body_mass_kg: { unit: "kg", min: 1, max: 500 },
@@ -71,13 +69,10 @@ export const AppleHealthBodyMetricV2Schema = z.enum(APPLE_HEALTH_BODY_METRICS_V2
 
 export const APPLE_HEALTH_INGEST_SOURCE_KINDS = ["ios", "ipados", "watch"] as const;
 export const AppleHealthIngestSourceKindSchema = z.enum(APPLE_HEALTH_INGEST_SOURCE_KINDS);
-export type AppleHealthIngestSourceKind = z.infer<typeof AppleHealthIngestSourceKindSchema>;
 export const APPLE_HEALTH_SOURCE_KINDS = [...APPLE_HEALTH_INGEST_SOURCE_KINDS, "mac_import"] as const;
 export const AppleHealthSourceKindSchema = z.enum(APPLE_HEALTH_SOURCE_KINDS);
 export type AppleHealthSourceKind = z.infer<typeof AppleHealthSourceKindSchema>;
 export const APPLE_HEALTH_DEVICE_PRIORITY_KINDS = ["watch", "iphone", "mac_import", "ipad"] as const;
-export const AppleHealthDevicePriorityKindSchema = z.enum(APPLE_HEALTH_DEVICE_PRIORITY_KINDS);
-export type AppleHealthDevicePriorityKind = z.infer<typeof AppleHealthDevicePriorityKindSchema>;
 
 const protocolVersion = z.literal(APPLE_HEALTH_PROTOCOL_VERSION_V2);
 const hotTimeseriesDays = z.literal(APPLE_HEALTH_HOT_TIMESERIES_DAYS);
@@ -106,9 +101,7 @@ export type AppleHealthOwnerConfig = z.infer<typeof AppleHealthOwnerConfigSchema
 export const AppleHealthOwnerConfigUpdateSchema = AppleHealthOwnerConfigSchema.partial();
 export type AppleHealthOwnerConfigUpdate = z.infer<typeof AppleHealthOwnerConfigUpdateSchema>;
 export const AppleHealthSourceStateSchema = z.enum(["never_configured", "receiving", "owner_paused"]);
-export type AppleHealthSourceState = z.infer<typeof AppleHealthSourceStateSchema>;
 export const AppleHealthAiAccessSetBySchema = z.enum(["unset", "phone_activate", "owner"]);
-export type AppleHealthAiAccessSetBy = z.infer<typeof AppleHealthAiAccessSetBySchema>;
 
 const extConfigBase = {
   extAllowedCategories, sourceState: AppleHealthSourceStateSchema, aiAccessSetBy: AppleHealthAiAccessSetBySchema,
@@ -159,8 +152,6 @@ export const AppleHealthSourceSyncStateV2Schema = AppleHealthSourceSyncStateSche
   activationNonce: activationNonce.optional(), activationNonceExpiresAt: timestampMs.optional(), hotTimeseriesDays,
 });
 export type AppleHealthSourceSyncStateV2 = z.infer<typeof AppleHealthSourceSyncStateV2Schema>;
-export const AppleHealthSyncStateV2Schema = AppleHealthSourceSyncStateV2Schema;
-export type AppleHealthSyncStateV2 = AppleHealthSourceSyncStateV2;
 
 // --- Sample & batch ingestion schemas (v1 + v2) ---
 
@@ -227,7 +218,6 @@ export const AppleHealthBodySampleInputV2Schema = z.strictObject({
 export type AppleHealthBodySampleInputV2 = z.infer<typeof AppleHealthBodySampleInputV2Schema>;
 
 export const AppleHealthDeletedUuidInputSchema = z.strictObject({ domain: z.enum(["sleep", "workouts", "body", "daily"]), hkUuid: z.uuid(), localDate: localDate.optional() });
-export type AppleHealthDeletedUuidInput = z.infer<typeof AppleHealthDeletedUuidInputSchema>;
 export const AppleHealthDeletedUuidV2Schema = z.strictObject({ domain: z.enum(["daily", "sleep", "workouts", "body", "timeseries"]), hkUuid: z.uuid(), localDate: localDate.optional() });
 export type AppleHealthDeletedUuidV2 = z.infer<typeof AppleHealthDeletedUuidV2Schema>;
 
@@ -327,7 +317,6 @@ export type AppleHealthSyncBatchResponseV2 = z.infer<typeof AppleHealthSyncBatch
 export const AppleHealthClearEpochConflictSchema = z.strictObject({
   error: z.literal("clear_epoch_mismatch"), currentClearEpoch: count, clearedAt: timestampMs, message: z.string().optional(),
 });
-export type AppleHealthClearEpochConflict = z.infer<typeof AppleHealthClearEpochConflictSchema>;
 
 // --- Activation, Profile & Baselines (v2) ---
 
@@ -346,7 +335,6 @@ export const AppleHealthActivateConflictSchema = z.strictObject({
   sourceState: AppleHealthSourceStateSchema.optional(), consentRevision: count.optional(),
   currentClearEpoch: count.optional(), clearedAt: timestampMs.optional(), message: z.string().optional(),
 });
-export type AppleHealthActivateConflict = z.infer<typeof AppleHealthActivateConflictSchema>;
 
 export const ProfileGoalItemSchema = z.strictObject({
   id: nonempty, category: z.enum(["fat_loss", "muscle_gain", "endurance", "sleep", "general_health", "rehab"]),
@@ -360,11 +348,9 @@ export const ProfileInjuryItemSchema = z.strictObject({
 });
 export type ProfileInjuryItem = z.infer<typeof ProfileInjuryItemSchema>;
 export const ProfileCustomNoteItemSchema = z.strictObject({ id: nonempty, text: z.string(), updatedAt: timestampMs });
-export type ProfileCustomNoteItem = z.infer<typeof ProfileCustomNoteItemSchema>;
 export const HealthProfileSleepPreferenceSchema = z.strictObject({
   targetBedtime: localTime.optional(), targetWakeTime: localTime.optional(), targetDurationMin: nonnegative.optional(),
 });
-export type HealthProfileSleepPreference = z.infer<typeof HealthProfileSleepPreferenceSchema>;
 export const HealthProfileSubjectiveSchema = z.strictObject({
   goals: z.array(ProfileGoalItemSchema), injuries: z.array(ProfileInjuryItemSchema),
   trainingSplit: z.string().optional(), preferredActivities: z.array(nonempty),
@@ -388,7 +374,6 @@ export const AppleHealthProfileRevisionSchema = z.strictObject({
   version: count, changedBy: AppleHealthProfileActorSchema, changeSummary: z.string().max(160),
   createdAt: timestampMs, subjective: HealthProfileSubjectiveSchema.optional(),
 });
-export type AppleHealthProfileRevision = z.infer<typeof AppleHealthProfileRevisionSchema>;
 export const AppleHealthProfileSchema = z.strictObject({
   subjective: HealthProfileSubjectiveSchema, objective: HealthProfileObjectiveSchema,
   subjectiveVersion: count, objectiveVersion: count, updatedAt: timestampMs,

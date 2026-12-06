@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
-import type { StoredAssistantEvent } from "@kulo/hub";
+import type { StoredAssistantEvent } from "../../packages/hub/src/assistant-ledger.js";
 import type {
   AppleHealthSyncBatch, AppleHealthSyncBatchV2, ConnectionSaveRequest,
   ConnectorEventBatch, DevicePeerConfig, EnvNodeDescriptor, HindsightMemoryConfig,

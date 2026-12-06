@@ -6,7 +6,6 @@ import * as S from "./schema.js";
 
 // --- Auth State Store & Pairing Concurrency Slots ---
 export type SignalAttestKeyRecord = E.BaseAttestKeyRecord<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>;
-export type AssertionCounterUpdate = E.BaseAssertionCounterUpdate<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>;
 export interface PairingSlotEntry { sessionId: string; expiresAt: number }
 export interface SignalAuthStateStore extends E.BaseAttestStateStore<S.SignalEnv, S.SignalPlatform, S.SignalBundleId> {
   consumeOneTimeNonce(namespace: string, nonce: string, expiresAt: number, now: number): Promise<boolean>;

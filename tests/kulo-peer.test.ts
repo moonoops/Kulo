@@ -10,10 +10,8 @@ import { duplexPair, type Duplex } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { buildPeer } from "../packages/env/scripts/build-peer.mjs";
-import {
-  collectDeviceSystemInfo, DevicePeerInUseError, DeviceRoleTransitions, installDevicePeer,
-  localPeerProxyToken as lpt, readPeerConfig as rc, savePeerConfig, startDevicePeer, type DevicePeerRuntime,
-} from "@kulo/env";
+import { collectDeviceSystemInfo, DevicePeerInUseError, DeviceRoleTransitions, localPeerProxyToken as lpt, readPeerConfig as rc, savePeerConfig, startDevicePeer, type DevicePeerRuntime } from "@kulo/env";
+import { installDevicePeer } from "../packages/env/src/peer.js";
 import {
   decodeStreamChunk, encodeStreamChunk, formatDeviceChatInvitation, KULO_VERSION,
   type ClusterLocalStatusView, type ClusterTopology, type DevicePeerConfig,
@@ -28,7 +26,7 @@ import {
 } from "../packages/env/src/peer-config.js";
 import { claimDevicePeer as claim, discoverDevicePeer as disc } from "../packages/env/src/peer-runtime-owner.js";
 import type { StandbyHostBridge } from "../packages/env/src/peer.js";
-import { createMediaHttpHandler } from "../packages/hub/src/media-http.js";
+import { createMediaHttpHandler } from "../packages/hub/src/http/media-routes.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { makePeerConfig } from "./helpers/domain-fixtures.js";
 import { createHubApiClient } from "./helpers/hub-harness.js";

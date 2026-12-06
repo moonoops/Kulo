@@ -19,7 +19,7 @@ import { SettingsAssistantDoc } from "./settings-assistant.js";
 import * as S from "./state.js";
 import { resolveReplyTaskAnchor } from "./task-boards.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
-import { createTopicTitleJob } from "./topic-titles.js";
+import { createTopicTitleJob } from "./hub-topic-manager.js";
 import { TurnAbortedEntry, buildTurnAbortedEntryDraft, formatLocalIsoTimestamp } from "./turn-aborted.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";

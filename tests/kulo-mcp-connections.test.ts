@@ -23,14 +23,13 @@ import {
   type McpOAuthSessionView, type McpPresetDefinition as McpPreset,
 } from "@kulo/protocol";
 import type { SearchPlanView } from "../packages/protocol/src/search.js";
-import {
-  KuloConnections, MCP_APP_INNER_SANDBOX_CSP, MCP_PRESET_CATALOG,
-  buildMcpAppSandboxProxyHtml, buildMcpStdioEnv, createMcpFetch,
-  extractDisplayMessages, extractMcpOAuthSecrets, isCloudMetadataIp,
-  isHostApprovedReadOnlyMcpAppTool, isNonPublicMcpUrl, isPrivateOrReservedIp,
-  mcpOAuthVaultRef, parseMcpOAuthVaultEntry, sanitizeMcpCallContent,
-  serializeMcpOAuthVaultEntry, validateMcpTargetUrl,
-} from "../packages/hub/src/index.js";
+import { KuloConnections } from "../packages/hub/src/connections.js";
+import { extractDisplayMessages } from "../packages/hub/src/hub.js";
+import { MCP_APP_INNER_SANDBOX_CSP, buildMcpAppSandboxProxyHtml } from "../packages/hub/src/mcp-app-sandbox-proxy.js";
+import { buildMcpStdioEnv, isHostApprovedReadOnlyMcpAppTool, sanitizeMcpCallContent } from "../packages/hub/src/mcp-connections.js";
+import { createMcpFetch, validateMcpTargetUrl } from "../packages/hub/src/mcp-fetch.js";
+import { extractMcpOAuthSecrets, mcpOAuthVaultRef, parseMcpOAuthVaultEntry, serializeMcpOAuthVaultEntry } from "../packages/hub/src/mcp-oauth.js";
+import { MCP_PRESET_CATALOG, isCloudMetadataIp, isNonPublicMcpUrl, isPrivateOrReservedIp } from "../packages/hub/src/mcp-presets.js";
 import { desktopContentSecurityPolicy, shouldAuthorizeDesktopRequest } from "../packages/desktop/src/desktop-config.js";
 import { createSettingsAssistantExtension } from "../packages/hub/src/settings-assistant.js";
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";

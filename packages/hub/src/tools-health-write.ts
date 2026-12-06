@@ -19,7 +19,7 @@ import { XunjiConnectorError } from "./connectors/xunji-connector.js";
 import { defineJsonTool, optBool, optEnum, rawToolResult, toolObj } from "./core/tool-helpers.js";
 import { isRecord } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
-import { isContextSyncEntry } from "./recent-work.js";
+import { isContextSyncEntry } from "./task-boards.js";
 import { CoordinatorEventEntry } from "./state.js";
 import {
   HEALTH_TOOL_LIMITS, HEALTH_TOOL_PRIVACY, healthDataCleared, healthErr, healthTextOut, healthToolResult,

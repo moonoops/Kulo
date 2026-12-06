@@ -11,7 +11,7 @@ import { buildPiEnvRegistration, PUSH_V2_SYNC_CAPABILITY } from "../packages/env
 import { buildCoreStateProtectedPaths, createTrustedWorkerSession, KULO_CORE_STATE_SENSITIVE_NAMES } from "../packages/env/src/trusted-execution.js";
 import { buildRelayOuterApnsPayload } from "../packages/hub/src/apns-e2ee.js";
 import type { ApnsRelaySendResult } from "../packages/hub/src/apns-relay-sender.js";
-import { ApnsRelayStore, apnsDeviceVaultRef, resolvePushRelayOrigin } from "../packages/hub/src/apns-relay-store.js";
+import { ApnsRelayStore, apnsDeviceVaultRef, resolvePushRelayOrigin } from "../packages/hub/src/apns-store.js";
 import type { ApnsRuntimeOptions, PushAlertInput } from "../packages/hub/src/apns-runtime.js";
 import { applyReplicaForPromotion } from "../packages/hub/src/cluster-lifecycle.js";
 import {
@@ -20,15 +20,15 @@ import {
 import {
   clearStalePromotionFiles, CLUSTER_APNS_HEALTH_CAPABILITY, CLUSTER_PUSH_FILES, CLUSTER_PUSH_V2_CAPABILITY,
   SUPPORTED_STANDBY_SYNC_CAPABILITIES, verifyStagedManifestBuiltinMemory,
-} from "../packages/hub/src/cluster-sync-paths.js";
+} from "../packages/hub/src/cluster-sync-extras.js";
 import { readReplicaState } from "../packages/hub/src/cluster-sync.js";
 import {
   ConnectionVaultError, isOptionalPushVaultRef, LocalConnectionVault,
 } from "../packages/hub/src/connection-vault.js";
 import { KuloConnections } from "../packages/hub/src/connections.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
-import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
-import { PushCoordinator, type PushCoordinatorOptions } from "../packages/hub/src/push-coordinator.js";
+import { PushChannelsStore } from "../packages/hub/src/push-channels-runtime.js";
+import { PushCoordinator, type PushCoordinatorOptions } from "../packages/hub/src/push-wiring.js";
 import { PushPrivacyTracker } from "../packages/hub/src/push-privacy.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
 import {

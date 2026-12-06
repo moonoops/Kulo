@@ -1,8 +1,7 @@
 import path from "node:path";
 import { vi } from "vitest";
-import {
-  ExternalAgentService, ProjectDirectoryRegistry, type ExternalAgentServiceOptions,
-} from "@kulo/env";
+import { ExternalAgentService, type ExternalAgentServiceOptions } from "../../packages/env/src/external-agents.js";
+import { ProjectDirectoryRegistry } from "../../packages/env/src/project-directories.js";
 import type { KuloHub } from "@kulo/hub";
 import type { ExternalAgentRequest } from "@kulo/protocol";
 import { createHubFixture } from "./hub-harness.js";

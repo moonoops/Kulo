@@ -13,8 +13,10 @@ import { fileURLToPath } from "node:url";
 import type WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { openProcess, RemoteExecutionEnv } from "@earendil-works/pi-env";
-import { createPinnedWebSocket, EnvManager, pinnedFetch, PublicIngressManager, readClusterMembership, RelayServer, startDevicePeer } from "@kulo/env";
-import { applyReplicaForPromotion, createStandbyHostBridge, resolveClusterPaths } from "@kulo/hub";
+import { createPinnedWebSocket, EnvManager, pinnedFetch, PublicIngressManager, readClusterMembership, startDevicePeer } from "@kulo/env";
+import { RelayServer } from "../packages/env/src/relay-server.js";
+import { createStandbyHostBridge, resolveClusterPaths } from "@kulo/hub";
+import { applyReplicaForPromotion } from "../packages/hub/src/cluster-lifecycle.js";
 import * as P from "@kulo/protocol";
 import * as R from "@kulo/push-relay";
 import {
@@ -28,7 +30,7 @@ import {
 import { createPeerEndpointSelector } from "../packages/env/src/endpoint-selector.js";
 import { localPeerProxyToken, readPeerConfig, savePeerConfig } from "../packages/env/src/peer-config.js";
 import { claimDevicePeer, DevicePeerInUseError, discoverDevicePeer } from "../packages/env/src/peer-runtime-owner.js";
-import { ApnsDispatchQueue } from "../packages/hub/src/apns-dispatch-queue.js";
+import { ApnsDispatchQueue } from "../packages/hub/src/apns-runtime.js";
 import {
   blindCollapseId, buildPushE2eeAad, buildRelayOuterApnsPayload as outerApns, decodePushE2eeKey,
   decryptPushInnerJson as decJson, decryptPushInnerPayload as decInner, encryptPushInnerPayload as encInner,
@@ -41,8 +43,8 @@ import type { DeviceState, StoredDevice } from "../packages/hub/src/device-clust
 import { DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
 import { orderedCandidates } from "../packages/hub/src/public-endpoint-candidates.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
-import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
-import { PushCoordinator } from "../packages/hub/src/push-coordinator.js";
+import { PushChannelsStore } from "../packages/hub/src/push-channels-runtime.js";
+import { PushCoordinator } from "../packages/hub/src/push-wiring.js";
 import { makePeerConfig, MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture } from "./helpers/hub-harness.js";

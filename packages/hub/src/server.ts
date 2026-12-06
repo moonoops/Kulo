@@ -6,7 +6,7 @@ import { DeviceRoleTransitions, PublicIngressManager, localListenerOrigin, type 
 import { KULO_VERSION, type DevicePeerConfig, type NativeAppPermissionKind } from "@kulo/protocol";
 import { resolveClusterPaths, type ClusterPaths } from "./cluster-lifecycle.js";
 import { snapshotChatUploadScope } from "./chat-attachment-deliveries.js";
-import { openNativePermissionSettings } from "./connection-native-apps.js";
+import { openNativePermissionSettings } from "./connection-applications.js";
 import type { ConnectionVaultKeyStore } from "./connection-vault.js";
 import { readJsonBody, readJsonObject, withRequestAbortSignal } from "./core/http-router.js";
 import { DeviceConnectionError, DeviceInterconnectionManager } from "./devices.js";

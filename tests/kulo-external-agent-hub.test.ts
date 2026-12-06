@@ -5,10 +5,9 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import {
-  EnvManager, ExternalAgentService,
-  ProjectDirectoryRegistry, type ExternalAgentToolHandler,
-} from "@kulo/env";
+import { EnvManager } from "@kulo/env";
+import { ExternalAgentService, type ExternalAgentToolHandler } from "../packages/env/src/external-agents.js";
+import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import type { KuloHub } from "@kulo/hub";
 import {
   defaultRolePresets, isSupportedExternalAgentKind,

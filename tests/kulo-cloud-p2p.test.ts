@@ -8,12 +8,12 @@ import { NodeSignalRoomBroker } from "../packages/p2p-signal/src/adapters/node-s
 import {
   CLUSTER_KULO_CLOUD_P2P_CAPABILITY as P2P_CAP, CLUSTER_SYNC_STALE_SQLITE_ARTIFACTS,
   SUPPORTED_STANDBY_SYNC_CAPABILITIES as CAPS, TIER3_FIXED_FILES,
-} from "../packages/hub/src/cluster-sync-paths.js";
+} from "../packages/hub/src/cluster-sync-extras.js";
 import { collectSnapshotIdentityFiles, requiredSnapshotCapabilities, validateSnapshotForStaging } from "../packages/hub/src/cluster-sync-extras.js";
 import { CloudP2pCoordinator } from "../packages/hub/src/cloud-p2p-coordinator.js";
-import { CLOUD_P2P_CONFIG_FILE, CLOUD_P2P_VAULT_REF, CloudP2pStore } from "../packages/hub/src/cloud-p2p-store.js";
+import { CLOUD_P2P_CONFIG_FILE, CLOUD_P2P_VAULT_REF, CloudP2pStore } from "../packages/hub/src/cloud-p2p-coordinator.js";
 import { hasRequiredStartupSecrets, isOptionalPushVaultRef } from "../packages/hub/src/connection-vault.js";
-import { handleCloudP2pRoutes } from "../packages/hub/src/http/cloud-p2p-routes.js";
+import { handleCloudP2pRoutes } from "../packages/hub/src/http/push-routes.js";
 import { MobileConnector, type MobileConnectorCloudP2pConfig } from "../packages/hub/src/mobile-connector.js";
 import { buildMobileProfile, encodeMobileInvitation, isStoredMobileInvitation, parseMobileMetadata } from "../packages/hub/src/mobile-pairing.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";

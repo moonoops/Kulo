@@ -10,8 +10,8 @@ import {
   type ClusterFenceMonitor, type ClusterPaths,
 } from "../cluster-lifecycle.js";
 import { ClusterSyncHttpError, type ClusterSyncService } from "../cluster-sync.js";
-import { CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_PUSH_V2_FILES, readApnsDevicesVersion } from "../cluster-sync-paths.js";
-import { clusterNodeUrls, fetchClusterNode } from "../cluster-sync-transport.js";
+import { CLUSTER_PUSH_V2_CAPABILITY, CLUSTER_PUSH_V2_FILES, readApnsDevicesVersion } from "../cluster-sync-extras.js";
+import { clusterNodeUrls, fetchClusterNode } from "../cluster-sync-extras.js";
 import { buildDemotedPeerConfig, syncTlsIdentityToVault } from "../cluster-tls-identity.js";
 import type { CloudP2pCoordinator } from "../cloud-p2p-coordinator.js";
 import { readRawBody, type HttpMethod, type RoutePathPattern } from "../core/http-router.js";

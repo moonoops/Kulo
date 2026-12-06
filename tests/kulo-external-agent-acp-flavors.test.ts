@@ -7,10 +7,9 @@ import {
   isBlockedCustomAcpExecutableName, isBundledClaudeSdkExecutable,
   validateCustomAcpArgs, type ExternalAgentRequest, type TicketRecord,
 } from "@kulo/protocol";
-import {
-  ExternalAgentService, ProjectDirectoryRegistry,
-  isExternalAgentRequest, resolveSafeExternalImages,
-} from "@kulo/env";
+import { resolveSafeExternalImages } from "../packages/env/src/external-agent-validation.js";
+import { ExternalAgentService, isExternalAgentRequest } from "../packages/env/src/external-agents.js";
+import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import {
   detectGrokAuthenticated, extractModelsFromAcpInitialize, isAcpAuthRequiredError,
   isSensitiveCredentialFilename, parseGrokModelsOutput, sortEffortTokens,
@@ -25,7 +24,7 @@ import {
   type ExternalDriverContext,
 } from "../packages/env/src/external-agent-drivers.js";
 import { defaultProtectedPaths } from "../packages/env/src/isolation.js";
-import { parseAcpRegistryPayload } from "../packages/hub/src/acp-registry.js";
+import { parseAcpRegistryPayload } from "../packages/hub/src/external-agent-quotas.js";
 import {
   buildExternalAgentPrompt, buildExternalAgentRunRequest,
   budgetExternalContextSections, stripMemoryContextHeader,

@@ -4,7 +4,7 @@ import {
   defineTool, type ToolControl, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
-  arr, bool, compile, int, num, obj, oneOf, opt, str,
+  arr, bool, int, num, obj, oneOf, opt, str,
   type Annotations, type Optional, type Properties, type Schema, type StaticObject,
 } from "@earendil-works/pi-schema";
 import { isKuloHttpError } from "./errors.js";
@@ -98,10 +98,6 @@ export const strEnum = <const V extends readonly string[]>(values: V, descriptio
   oneOf(values, description ? { description } : undefined);
 export const optEnum = <const V extends readonly string[]>(values: V, options?: Annotations<V[number]>): Optional<Schema<V[number]>> =>
   opt(oneOf(values, options));
-export const compileSchemaCheck = <T>(schema: Schema<T>): ((value: unknown) => value is T) => {
-  const compiled = compile(schema);
-  return (value: unknown): value is T => compiled.check(value);
-};
 export const safeJsonParse = <T = unknown>(raw: string, onInvalid: () => never, maxBytes?: number): T => {
   if (maxBytes !== undefined && Buffer.byteLength(raw, "utf8") > maxBytes) onInvalid();
   try {

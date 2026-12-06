@@ -9,8 +9,8 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord, type SafeParseSchema } from "./core/validation.js";
 import { secret } from "./device-helpers.js";
 import { buildBarkRequest, interpretBarkResponse, type PushChannelOutboundRequest } from "./push-channel-adapters/bark.js";
-import { buildNtfyRequest } from "./push-channel-adapters/ntfy.js";
-import { buildWebhookBody, buildWebhookRequest, type WebhookAdapterPayload } from "./push-channel-adapters/webhook.js";
+import { buildNtfyRequest } from "./push-channel-adapters/bark.js";
+import { buildWebhookBody, buildWebhookRequest, type WebhookAdapterPayload } from "./push-channel-adapters/bark.js";
 import type { PushOutboundHttpResult, PushOutboundRequester } from "./push-outbound-guard.js";
 import type { PushPrivacyPort } from "./push-privacy.js";
 import {

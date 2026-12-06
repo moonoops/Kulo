@@ -4,18 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AssistantEntry, LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
 import type { TicketRecord } from "@kulo/protocol";
-import {
-  BOOT_GATE_FILENAME as BG_FILE,
-  CRASH_LOOP_WINDOW_MS as CL_WIN,
-  KuloStateDoc,
-  RESTART_GATE_CONTINUE_OPTION_ID as CONT_ID,
-  RESTART_GATE_WAIT_TOKEN_PREFIX as WAIT_PFX,
-  evaluateTicketRestartAutoResume as evalResume,
-  isDeclaredReadOnlyTool as isRoTool,
-  recordBootStart, recordGracefulShutdown, resolveBootGateLocalNodeId as resolveNodeId,
-  type KuloHub, type KuloHubConfigOverrides,
-} from "@kulo/hub";
-import { isSafeSyncRelativePath, TIER3_FIXED_FILES } from "../packages/hub/src/cluster-sync-paths.js";
+import type { KuloHub } from "@kulo/hub";
+import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import { BOOT_GATE_FILENAME as BG_FILE, CRASH_LOOP_WINDOW_MS as CL_WIN, RESTART_GATE_CONTINUE_OPTION_ID as CONT_ID, RESTART_GATE_WAIT_TOKEN_PREFIX as WAIT_PFX, evaluateTicketRestartAutoResume as evalResume, isDeclaredReadOnlyTool as isRoTool, recordBootStart, recordGracefulShutdown, resolveBootGateLocalNodeId as resolveNodeId } from "../packages/hub/src/restart-gate.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { isSafeSyncRelativePath, TIER3_FIXED_FILES } from "../packages/hub/src/cluster-sync-extras.js";
 import { hasFailoverTrustGuard } from "../packages/hub/src/hub-kernel-ports.js";
 import { appendTicketOutwardAction } from "../packages/hub/src/task-recovery.js";
 import {

@@ -3,11 +3,11 @@ import type { EnvManager } from "@kulo/env";
 import type { KuloActionConfirmations } from "../action-confirmations.js";
 import type { KuloAgentConfiguration } from "../agent-configuration.js";
 import type { AmbientModelService } from "../ambient-model-service.js";
-import type { AssistantCoordinator } from "../assistant-coordinator.js";
-import type { AssistantEchoSuppressor } from "../assistant-echo.js";
+import type { AssistantCoordinator } from "../assistant-engine.js";
+import type { AssistantEchoSuppressor } from "../assistant-engine.js";
 import type { AssistantLedger } from "../assistant-ledger.js";
-import type { AssistantProactiveWakeService } from "../assistant-proactive-wake.js";
-import type { AssistantSorter } from "../assistant-sorter.js";
+import type { AssistantProactiveWakeService } from "../assistant-proactive.js";
+import type { AssistantSorter } from "../assistant-engine.js";
 import type { KuloCapabilities } from "../capabilities.js";
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
@@ -78,7 +78,6 @@ export interface HubServiceRegistry {
 }
 
 export type HubServices = HubServiceRegistry & HubKernelPorts;
-export type HubServiceSlice<K extends keyof HubServices> = Pick<HubServices, K>;
 export type HubPortsInput = Omit<HubKernelPorts, "redact" | "rememberSecrets"> & Partial<Pick<HubKernelPorts, "redact" | "rememberSecrets">>;
 
 /** Wraps a `KuloHub` host + kernel ports into a live `HubServices` view preserving private getters. */

@@ -1,6 +1,6 @@
 import {
   cleanGoogleImageModelId, getImageModelProfile, isOfficialVertexBaseUrl, normalizeImageGenerationParameters,
-  type CustomImageAdapter, type ImageGenerationParameters, type ImageJsonValue, type MediaConnectionView, type MediaJob,
+  type ImageGenerationParameters, type ImageJsonValue, type MediaConnectionView, type MediaJob,
 } from "@kulo/protocol";
 import { isGoogleImageAdapter, isOfficialGoogleImageHost } from "./capability-helpers.js";
 import { isKuloHttpError } from "./core/errors.js";

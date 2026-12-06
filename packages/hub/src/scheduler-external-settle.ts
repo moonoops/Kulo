@@ -3,7 +3,8 @@ import { ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord, type TaskRunti
 import * as P from "@kulo/protocol";
 import { submitAutomaticChatInput } from "./chat-control.js";
 import { compact } from "./core/validation.js";
-import { buildExternalAgentRunRequest, formatExternalPermissionMessage, reconcileConsumedResumeState } from "./prompts.js";
+import { buildExternalAgentRunRequest, reconcileConsumedResumeState } from "./prompts/worker.js";
+import { formatExternalPermissionMessage } from "./prompts/events-and-jobs.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
 import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";

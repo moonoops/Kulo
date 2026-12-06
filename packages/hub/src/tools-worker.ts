@@ -24,7 +24,7 @@ import { createComputerUseTools, type ComputerUseToolsOptions } from "./tools-co
 import { createConnectionTools, type ConnectionToolController } from "./tools-connections.js";
 import { createHostActionTool, type HostActionController } from "./tools-host-action.js";
 import { createHindsightTools } from "./tools-memory.js";
-import { createWebSearchTool } from "./tools-search.js";
+import { createWebSearchTool } from "./search.js";
 import type { UiAssetPublicationInput } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
 import { fetchWebPage, fetchWebPageViaEnv, validatePublicWebUrl } from "./web-content.js";

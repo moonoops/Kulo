@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { AssistantMessageDirection, AssistantMessageMeta, ConnectorEventBatch, RawConnectorEvent } from "@kulo/protocol";
-import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lark-im-sync.js";
+import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lark-connector.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
@@ -400,9 +400,6 @@ export class AssistantLedger {
       );
     });
   }
-  deleteHaSentinelState(entityId: string) {
-    return this.#run(() => { if (this.#exec("DELETE FROM ha_sentinel_state WHERE entity_id=?", entityId) > 0) this.#onWrite?.(); });
-  }
 
   recordHaAutomationBackup(i: { automationId: string; alias: string; previousConfigJson?: string; appliedConfigJson: string; now?: number }): Promise<HaAutomationBackupRow> {
     return this.#write(() => {
@@ -420,9 +417,6 @@ export class AssistantLedger {
       const row = this.#get(`SELECT * FROM ha_automation_backups ${w} ORDER BY created_at DESC LIMIT 1`, ...p);
       return row ? mapBackup(row) : undefined;
     });
-  }
-  listHaAutomationBackups(limit = 20) {
-    return this.#run(() => this.#all("SELECT * FROM ha_automation_backups ORDER BY created_at DESC LIMIT ?", Math.max(1, Math.min(MAX_BACKUPS, limit))).map(mapBackup));
   }
   countDigestsSince(sinceMs: number) {
     return this.#run(() => Number(this.#get("SELECT COUNT(*) AS cnt FROM digests WHERE created_at>=?", sinceMs)?.cnt ?? 0));

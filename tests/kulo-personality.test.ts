@@ -8,7 +8,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type {
   IdentityRead, IdentitySaved, PersonalitySettings, PersonalitySnapshot, RecentWorkSnapshot, UsageStatsView,
 } from "@kulo/protocol";
-import { KuloStateDoc, type KuloHub } from "@kulo/hub";
+import type { KuloHub } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
 import { KuloPersonality, PersonalityDoc, nextRelationshipRun } from "../packages/hub/src/personality.js";
 import {

@@ -13,7 +13,7 @@ import type {
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact } from "./core/validation.js";
-import { matchesForgottenTerm } from "./memory-forget.js";
+import { matchesForgottenTerm } from "./personality.js";
 
 const DAY_MS = 86_400_000, SCHEMA_VERSION = 1, MAX_ACTIVE_PER_BANK = 5_000;
 const FTS_LIMIT = 36, EXACT_LIMIT = 24, VECTOR_LIMIT = 36, VECTOR_MIN_COSINE = 0.52;

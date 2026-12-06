@@ -14,18 +14,19 @@ import {
   startDevicePeer, verifyAndDecryptClusterEnvelope as decEnv,
   type ClusterEncryptedEnvelope, type DevicePeerRuntime,
 } from "@kulo/env";
-import {
-  ApnsStore, AssistantLedger, CLUSTER_APNS_FILES as APNS_F,
-  CLUSTER_APNS_HEALTH_CAPABILITY as APNS_CAP, ClusterSyncHttpError, ClusterSyncService,
-  KuloHub, KuloIdentityFiles, KuloSettingsDoc, KuloStateDoc, LocalConnectionVault,
-  SUPPORTED_STANDBY_SYNC_CAPABILITIES as CAPS, StandbyReplicator,
-  applyReplicaForPromotion as applyProm, createStandbyHostBridge,
-  createStandbyVaultNamespace as sbNs, ensureLocalClusterKeys, getClusterProtectedPaths,
-  migrateLegacyLocalReferences as migrateLocal, readReplicaState,
-  recoverInterruptedClusterTransition as recoverProm, resolveClusterPaths, resolveHubConfig,
-  runPreStartFence, startKuloHubServer,
-  type ClusterSyncManifest, type KuloHubConfigOverrides, type KuloHubServer, type KuloHubServerOptions,
-} from "@kulo/hub";
+import { KuloHub, createStandbyHostBridge, getClusterProtectedPaths, recoverInterruptedClusterTransition as recoverProm, resolveClusterPaths, runPreStartFence, startKuloHubServer, type KuloHubServer } from "@kulo/hub";
+import { ApnsStore } from "../packages/hub/src/apns-store.js";
+import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
+import { applyReplicaForPromotion as applyProm } from "../packages/hub/src/cluster-lifecycle.js";
+import { migrateLegacyLocalReferences as migrateLocal } from "../packages/hub/src/cluster-migration.js";
+import { CLUSTER_APNS_FILES as APNS_F, CLUSTER_APNS_HEALTH_CAPABILITY as APNS_CAP, SUPPORTED_STANDBY_SYNC_CAPABILITIES as CAPS } from "../packages/hub/src/cluster-sync-extras.js";
+import { ClusterSyncHttpError, ClusterSyncService, StandbyReplicator, ensureLocalClusterKeys, readReplicaState, type ClusterSyncManifest } from "../packages/hub/src/cluster-sync.js";
+import { resolveHubConfig, type KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import { LocalConnectionVault, createStandbyVaultNamespace as sbNs } from "../packages/hub/src/connection-vault.js";
+import { KuloIdentityFiles } from "../packages/hub/src/identity-files.js";
+import type { KuloHubServerOptions } from "../packages/hub/src/server.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   ApnsPushConfigViewSchema, compareAuthorityTuples, isAuthorityHigher,
   type ClusterLocalStatusView, type DeviceInterconnectionView, type DevicePeerConfig,
@@ -33,7 +34,7 @@ import {
 import { KuloCapabilitiesDoc } from "../packages/hub/src/capabilities.js";
 import { isSafeSyncRelativePath as isSafeRel, readHealthClearFloor as readFloor } from "../packages/hub/src/cluster-sync.js";
 import { sha256File, verifyStagedHealthMeta } from "../packages/hub/src/cluster-sync-extras.js";
-import { CLUSTER_HEALTH_PROFILE_V2_CAPABILITY as V2_CAP } from "../packages/hub/src/cluster-sync-paths.js";
+import { CLUSTER_HEALTH_PROFILE_V2_CAPABILITY as V2_CAP } from "../packages/hub/src/cluster-sync-extras.js";
 import { APPLE_HEALTH_SCHEMA_V1 } from "../packages/hub/src/connectors/apple-health-schema.js";
 import { HEALTH_FAILOVER_PAUSE_FILE as PAUSE_F } from "../packages/hub/src/connectors/apple-health-service.js";
 import { AppleHealthStore } from "../packages/hub/src/connectors/apple-health-store.js";

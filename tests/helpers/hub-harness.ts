@@ -7,11 +7,11 @@ import {
   type Model, type Models, type SimpleStreamOptions, type ToolCall,
   type ToolResultMessage, type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import {
-  KuloStateDoc, resolveHubConfig, startKuloHubServer,
-  type KuloHub, type KuloHubConfigOverrides, type KuloHubInitOptions,
-  type KuloHubServer, type KuloHubServerOptions,
-} from "@kulo/hub";
+import { startKuloHubServer, type KuloHub, type KuloHubServer } from "@kulo/hub";
+import { resolveHubConfig, type KuloHubConfigOverrides } from "../../packages/hub/src/config.js";
+import type { KuloHubInitOptions } from "../../packages/hub/src/hub.js";
+import type { KuloHubServerOptions } from "../../packages/hub/src/server.js";
+import { KuloStateDoc } from "../../packages/hub/src/state.js";
 import type { ExecutionTrustMode, TicketCardView } from "@kulo/protocol";
 import { HUB_TEST_ADMIN_TOKEN } from "./hub-auth.js";
 import { openTestHub } from "./secure-hub.js";

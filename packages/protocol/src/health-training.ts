@@ -27,7 +27,6 @@ export const TrainingFusionMethodSchema = z.enum(TRAINING_FUSION_METHODS);
 export type TrainingFusionMethod = z.infer<typeof TrainingFusionMethodSchema>;
 export const TRAINING_WORKOUT_LINK_ROLES = ["primary", "secondary"] as const;
 export const TrainingWorkoutLinkRoleSchema = z.enum(TRAINING_WORKOUT_LINK_ROLES);
-export type TrainingWorkoutLinkRole = z.infer<typeof TrainingWorkoutLinkRoleSchema>;
 
 const id = nonempty.max(128), effort = finite.min(0).max(10), confidence = finite.min(0).max(1);
 const timezone = nonempty.max(128), rawMeta = z.record(z.string(), z.unknown()).nullable(), idempotencyKey = nonempty.max(128).optional(), rawName = nonempty.max(200);
@@ -41,12 +40,10 @@ export const HealthTrainingSetInputSchema = z.strictObject({
   setType: TrainingSetTypeSchema.default("working"), inputWeight: nonnegative.nullish(),
   inputUnit: TrainingInputUnitSchema.default("kg"), completed: z.boolean().default(true),
 });
-export type HealthTrainingSetInput = z.input<typeof HealthTrainingSetInputSchema>;
 export const HealthTrainingSetSchema = z.strictObject({
   ...setMeasures.shape, id, exerciseId: id, setIndex: count,
   setType: TrainingSetTypeSchema, inputUnit: TrainingInputUnitSchema, completed: z.boolean(), e1rmKg: nonnegative.nullable(),
 });
-export type HealthTrainingSet = z.infer<typeof HealthTrainingSetSchema>;
 
 const exerciseDetails = z.strictObject({
   canonicalName: nonempty.max(120).nullable(), muscleGroup: TrainingMuscleGroupSchema.nullable(),
@@ -61,7 +58,6 @@ export type HealthTrainingExerciseInput = z.input<typeof HealthTrainingExerciseI
 export const HealthTrainingExerciseSchema = z.strictObject({
   ...exerciseDetails.shape, id, sessionId: id, orderIndex: count, rawName, sets: z.array(HealthTrainingSetSchema),
 });
-export type HealthTrainingExercise = z.infer<typeof HealthTrainingExerciseSchema>;
 
 export const HealthTrainingWorkoutLinkSchema = z.strictObject({
   sessionId: id, workoutHkUuid: id, iouScore: confidence, fusionMethod: TrainingFusionMethodSchema,
@@ -69,7 +65,6 @@ export const HealthTrainingWorkoutLinkSchema = z.strictObject({
   startMs: timestampMs.optional(), endMs: timestampMs.optional(), durationSec: nonnegative.optional(),
   avgHrBpm: nonnegative.nullish(), maxHrBpm: nonnegative.nullish(), activeEnergyKcal: nonnegative.nullish(), sourceName: z.string().nullish(),
 });
-export type HealthTrainingWorkoutLink = z.infer<typeof HealthTrainingWorkoutLinkSchema>;
 
 const sessionDetails = z.strictObject({
   startMs: timestampMs.nullable(), endMs: timestampMs.nullable(), durationSec: count.nullable(),
@@ -120,7 +115,6 @@ export const HealthTrainingLogsQuerySchema = z.strictObject({
 export type HealthTrainingLogsQuery = z.input<typeof HealthTrainingLogsQuerySchema>;
 
 export const HealthTrainingE1rmPointSchema = z.strictObject({ localDate, e1rmKg: nonnegative, weightKg: nonnegative, reps: z.int().positive(), sessionId: id });
-export type HealthTrainingE1rmPoint = z.infer<typeof HealthTrainingE1rmPointSchema>;
 export const HealthTrainingE1rmSeriesSchema = z.strictObject({
   canonicalName: nonempty.max(120), displayName: nonempty.max(200), muscleGroup: TrainingMuscleGroupSchema.nullable(),
   bestE1rmKg: nonnegative, bestDate: localDate, latestE1rmKg: nonnegative, latestDate: localDate, points: z.array(HealthTrainingE1rmPointSchema),
@@ -154,7 +148,6 @@ export const TrainingExtractImageInputSchema = z.strictObject({
   data: nonempty.max(5_600_000).refine((v) => v.replace(/[\t-\r ]+/g, "").length % 4 === 0, { message: "Expected complete base64 image data." }),
   mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
 });
-export type TrainingExtractImageInput = z.input<typeof TrainingExtractImageInputSchema>;
 export const TrainingExtractRequestSchema = z.strictObject({
   images: z.array(TrainingExtractImageInputSchema).max(5).optional(), assetIds: z.array(id).max(5).optional(),
   text: z.string().max(20_000).optional(), sourceAppHint: TrainingSourceAppSchema.optional(),

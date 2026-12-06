@@ -114,10 +114,6 @@ type NightInterval = { startMs: number | null; endMs: number | null; totalAsleep
 const coldMidpoint = (n?: NightInterval) =>
   !n || n.startMs === null || n.endMs === null || n.endMs <= n.startMs || n.totalAsleepSec < 10_800
     ? null : getLocalMinuteOfDay(Math.round((n.endMs + n.startMs) / 2), n.timezone ?? "UTC");
-export function getNightMidpointMinutes(segments: readonly SleepSegment[], night?: NightInterval): number | null {
-  const cl = extractPrimarySleepCluster(segments);
-  return cl ? getLocalMinuteOfDay(cl.midpointMs, cl.timezone) : segments.length ? null : coldMidpoint(night);
-}
 const NON_CARDIO = [
   "traditional_strength_training", "functional_strength_training", "strength_training",
   "weight_training", "core_training", "flexibility", "mind_and_body", "yoga", "pilates",

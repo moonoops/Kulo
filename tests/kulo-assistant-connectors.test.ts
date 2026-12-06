@@ -6,17 +6,18 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { buildSparkCliArgs, SparkMailConnector } from "@kulo/env";
+import { buildSparkCliArgs, SparkMailConnector } from "../packages/env/src/connectors/spark-mail.js";
 import type { ConnectorEventBatch, RawConnectorEvent } from "@kulo/protocol";
-import {
-  AssistantLedger, AssistantSorter, HaLanAudioRelay, HomeAssistantSentinel, HomeAssistantService,
-  LarkConnectorService, assertSafeHaServiceCall, assertSafeHaServiceCallDeep, buildImConnectorEvent,
-  curateHomeAssistantEntities, extractCalendarEventsFromData, foldShadowedAssistantDigests,
-  normalizeSorterDisposition, parseLarkAuthStatus, parseLarkCliEnvelope, parseLarkProfileList,
-  resolveAndVerifyLanHost, sanitizeServiceData, selectPhysicalLanIpv4, validateHaAutomationDraft,
-  validateLanHaUrl, type LarkExecResult, type LarkExecRunner, type LarkSyncCursorRecord,
-} from "@kulo/hub";
-import { extractNotificationPlist, MacOsNotificationSensor, parseBinaryPlist } from "../packages/env/src/index.js";
+import { AssistantSorter } from "../packages/hub/src/assistant-engine.js";
+import { AssistantLedger, foldShadowedAssistantDigests } from "../packages/hub/src/assistant-ledger.js";
+import { normalizeSorterDisposition } from "../packages/hub/src/assistant-state.js";
+import { HaLanAudioRelay, selectPhysicalLanIpv4 } from "../packages/hub/src/connectors/ha-lan-audio.js";
+import { HomeAssistantSentinel } from "../packages/hub/src/connectors/ha-sentinel.js";
+import { HomeAssistantService, assertSafeHaServiceCall, assertSafeHaServiceCallDeep, curateHomeAssistantEntities, resolveAndVerifyLanHost, sanitizeServiceData, validateHaAutomationDraft, validateLanHaUrl } from "../packages/hub/src/connectors/home-assistant.js";
+import { buildImConnectorEvent, extractCalendarEventsFromData, parseLarkAuthStatus, parseLarkCliEnvelope } from "../packages/hub/src/connectors/lark-cli-parsers.js";
+import { LarkConnectorService, parseLarkProfileList, type LarkExecResult, type LarkExecRunner, type LarkSyncCursorRecord } from "../packages/hub/src/connectors/lark-connector.js";
+import { extractNotificationPlist, parseBinaryPlist } from "../packages/env/src/connectors/bplist.js";
+import { MacOsNotificationSensor } from "../packages/env/src/connectors/macos-notifications.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { createAssistantToolsExtension } from "../packages/hub/src/tools-assistant.js";

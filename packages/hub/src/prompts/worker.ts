@@ -4,7 +4,7 @@ import {
   type ActiveMemoryMode, type CapabilitySnapshot, type ExecutionTrustMode,
   type KuloLanguage, type RolePreset, type TicketRecord,
 } from "@kulo/protocol";
-import { formatInheritedBrowserSessionNote } from "../computer-session-transfer.js";
+import { formatInheritedBrowserSessionNote } from "../action-confirmations.js";
 import { compact } from "../core/validation.js";
 import { KuloProjectsDoc } from "../projects.js";
 import { KuloStateDoc, getActiveStagedCwd, resolveTicketExecutionScope } from "../state.js";

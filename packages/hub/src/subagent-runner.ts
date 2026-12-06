@@ -142,7 +142,6 @@ export class KuloSubagentRunner {
   readonly #draining = new Set<string>();
 
   constructor(private readonly h: SubagentRunnerHost) {}
-  isDraining(id: string) { return this.#draining.has(id); }
 
   async runSubagents(req: RunSubagentsRequest, ctx: Context = BG): Promise<SubagentTaskOutcome[]> {
     let q = this.#queues.get(req.callerConversationId);

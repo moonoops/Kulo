@@ -33,11 +33,9 @@ interface PushRelayDeviceRegistration {
 export interface PushRelayAttestRequest extends PushRelayDeviceRegistration { attestationObject: string }
 export interface PushRelayAssertRequest extends PushRelayDeviceRegistration { assertion: string }
 export interface PushRelayAttestResponse { relayToken: string; expiresAt: number; grantGeneration: number }
-export type PushRelayAssertResponse = PushRelayAttestResponse;
 export interface PushRelayRevokeRequest { relayToken: string }
 export interface PushRelayRevokeResponse { ok: true }
 export interface PushRelayErrorResponse { ok: false; code: string; retryAfterMs?: number }
-export type PushRelayValidationError = E.ValidationError;
 export type PushRelayValidation<T> = E.ValidationResult<T>;
 export type RelayEnv = E.EdgeEnv;
 export type RelayPlatform = E.ApplePlatform;

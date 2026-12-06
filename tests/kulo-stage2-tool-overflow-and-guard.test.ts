@@ -7,14 +7,11 @@ import {
   CompactionEntry, Harness, LiveDoc, MemoryStorage, ToolResultEntry, UserEntry, createRegistry,
   type ConversationId, type ConversationView, type EntryId, type ToolExecutionResult, type ToolHookCall,
 } from "@earendil-works/pi-durable";
-import {
-  CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT,
-  DEFAULT_COMPACTION_CONFIG as DEF, EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HARD_CONTEXT_GUARD_CEILING_TOKENS as HARD_CEIL,
-  HubContextGuard, KuloStateDoc, KuloUploadStore, TOOL_OVERFLOW_MARKER_RE, buildAdaptiveCompactionPolicy,
-  buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, containsToolOverflowMarker,
-  createOrchestratorToolOverflowExtension, estimateActiveContextFromContextView, estimateContextFromWatchView,
-  resolveHubConfig, type OrchestratorToolOverflowEvent,
-} from "@kulo/hub";
+import { CANDIDATE_CHAT_KEEP_RECENT_TOKENS as CAND_KEEP, CANDIDATE_CHAT_SOFT_BACKGROUND_TRIGGER_TOKENS as CAND_SOFT, DEFAULT_COMPACTION_CONFIG as DEF, HARD_CONTEXT_GUARD_CEILING_TOKENS as HARD_CEIL, buildAdaptiveCompactionPolicy, buildChatCompactionPolicy, clampCompactionConfigForWindow, computeContextThresholds, resolveHubConfig } from "../packages/hub/src/config.js";
+import { EARLY_COMPACT_CIRCUIT_MAX_FAILURES, HubContextGuard, estimateActiveContextFromContextView, estimateContextFromWatchView } from "../packages/hub/src/context-compaction.js";
+import { TOOL_OVERFLOW_MARKER_RE, containsToolOverflowMarker, createOrchestratorToolOverflowExtension, type OrchestratorToolOverflowEvent } from "../packages/hub/src/orchestrator-tool-overflow.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { createContextCompactionController, validateBillionKernel } from "../packages/hub/src/context-compaction.js";
 import { LiveSettingsStore } from "../packages/hub/src/hub-kernel-ports.js";
 import { ORCHESTRATOR_TOOL_OVERFLOW_MAX_BYTES as OVERFLOW_MAX } from "../packages/hub/src/orchestrator-tool-overflow.js";

@@ -11,7 +11,7 @@ import type { KuloHub } from "../hub.js";
 import { MobileConnector } from "../mobile-connector.js";
 import { clusterEndpointCandidates } from "../public-endpoint-candidates.js";
 import { PublicEndpointsService } from "../public-endpoints.js";
-import { RelayHubBridge } from "../relay-bridge.js";
+import { RelayHubBridge } from "../public-endpoints.js";
 import type { KuloHubServerOptions } from "../server.js";
 import { isTicketUnfinished } from "../state.js";
 import {

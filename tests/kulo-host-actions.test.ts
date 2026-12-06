@@ -5,16 +5,14 @@ import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { validateUiCardInput as validCard, type EnvNodeDescriptor as EnvDesc } from "@kulo/protocol";
-import {
-  EnvManager, HostActionService,
-  buildHostMaintenanceSandboxProfile as hostProf,
-  defaultProtectedPaths as defPriv,
-  validateHostMaintenanceCommands as checkCmds,
-} from "@kulo/env";
-import { KuloStateDoc, type KuloHub } from "@kulo/hub";
+import { EnvManager, defaultProtectedPaths as defPriv, validateHostMaintenanceCommands as checkCmds } from "@kulo/env";
+import { HostActionService } from "../packages/env/src/host-actions.js";
+import { buildHostMaintenanceSandboxProfile as hostProf } from "../packages/env/src/isolation.js";
+import type { KuloHub } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { buildHostActionConfirmCard as mkCard, type PendingActionConfirmation as PendingConf } from "../packages/hub/src/action-confirmations.js";
 import { resolveHostActionTargetEnv as resolveTarget } from "../packages/hub/src/env-routing-policy.js";
-import { executeApprovedHostAction as execApproved } from "../packages/hub/src/host-action-execution.js";
+import { executeApprovedHostAction as execApproved } from "../packages/hub/src/hub-host-actions.js";
 import { makeEnvDescriptor as mkEnv } from "./helpers/domain-fixtures.js";
 import {
   allUserText, collectContextTools as ctxTools, createHubFixture as openHub, lastUserText, reportTurn,

@@ -51,7 +51,6 @@ const isLowerUuid = (v: unknown): v is string => typeof v === "string" && UUID.t
 
 export const mobileSecretHash = (kind: "invitation" | "installation" | "attempt", v: string) =>
   createHash("sha256").update(`kulo.mobile.${kind}\0`).update(v).digest("hex");
-export const sameMobileHash = equalSecret;
 
 function parseCandidates(val: unknown, source?: SnapSrc, allowEmpty = false): Cand[] {
   if (!Array.isArray(val) || (!allowEmpty && !val.length) || (source !== SNAP && val.length > 32)) badMeta("请提供有效的主脑连接入口。");

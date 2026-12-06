@@ -12,7 +12,10 @@ import { translate as t, useI18n } from "../../kulo-i18n";
 import { MediaMessage } from "../chat/media-message";
 import { capabilityStatusColor as statusColor, capabilityStatusLabel as statusLabel, getAddImagePrompt, getImageRoutingPrompt } from "./capability-views";
 import { SettingsList, SettingsSection } from "./settings-layout";
-import { actionBtn as btn, bindMapRef, cellCls, emptyTableState as emptyState, focusLater, modalFooter as mFooter, Note, onSubmitForm as onForm, statusChip as chip, TableCols, td } from "./settings-shared-utils";
+import {
+  actionBtn as btn, bindMapRef, cellCls, emptyTableState as emptyState, focusLater,
+  modalFooter as mFooter, Note, onSubmitForm as onForm, statusChip as chip, TableCols,
+} from "./settings-shared-utils";
 import { formatRedactedError, generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
 
 type Target = Ctx["target"];

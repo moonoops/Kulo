@@ -24,10 +24,10 @@ import { historyEntryText as histText } from "../packages/hub/src/conversation-h
 import { extractDisplayMessages as dispMsgs, extractLiveState } from "../packages/hub/src/hub-display-projection.js";
 import { buildHostActionResultDraft } from "../packages/hub/src/hub-host-actions.js";
 import { buildContinuousFlushBatch as flushBatch } from "../packages/hub/src/memory-flush.js";
-import { formatUserTaskInstructionMessage as fmtInstr } from "../packages/hub/src/prompts.js";
+import { formatUserTaskInstructionMessage as fmtInstr } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { voiceHistory } from "../packages/hub/src/voice-context.js";
-import { consumedOutboxReceipts } from "../packages/web/src/features/chat/outbox-submissions.js";
+import { consumedOutboxReceipts } from "../packages/web/src/features/chat/reliable-outbox.js";
 import {
   createHubFixture, sendAndWait, textTurn, toolResults, toolTurn, type HubFixture,
 } from "./helpers/hub-harness.js";

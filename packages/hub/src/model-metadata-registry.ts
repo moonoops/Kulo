@@ -96,10 +96,6 @@ export class KuloModelMetadataRegistry {
   }
 
   getCatalog = () => this.#load();
-  getCatalogInfo() {
-    const c = this.#load();
-    return { source: this.#source, generatedAt: c.generatedAt, fetchedAt: this.#fetchedAt, modelCount: Object.keys(c.models).length };
-  }
   lookup = (modelId: string, options?: { preset?: string; api?: CustomProviderApi }) =>
     lookupModelInCatalog(this.#load(), modelId, options);
 

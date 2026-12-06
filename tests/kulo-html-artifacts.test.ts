@@ -26,11 +26,11 @@ import {
   wrapInlineDiagramDocument, type ChatAttachment, type UiActionInput, type UiCardInput,
 } from "@kulo/protocol";
 import { buildStandaloneDiagramCheckerSource } from "../packages/hub/scripts/sync-diagram-checker.mjs";
-import { inspectAssetContent } from "../packages/hub/src/asset-inspection.js";
+import { inspectAssetContent } from "../packages/hub/src/asset-publication.js";
 import { publishExecutionAsset } from "../packages/hub/src/content-assets.js";
-import { bundleHtmlArtifact } from "../packages/hub/src/html-bundle.js";
+import { bundleHtmlArtifact } from "../packages/hub/src/content-assets.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub.js";
-import { createMediaHttpHandler } from "../packages/hub/src/media-http.js";
+import { createMediaHttpHandler } from "../packages/hub/src/http/media-routes.js";
 import { WorkerRecoveryEntry, WorkerRelayEntry } from "../packages/hub/src/state.js";
 import { createContentToolsExtension } from "../packages/hub/src/tools-content.js";
 import {

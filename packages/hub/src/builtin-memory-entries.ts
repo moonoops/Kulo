@@ -19,7 +19,6 @@ export const MemoryContextEntry = defineEntry<MemoryContextEntryData & JsonObjec
 export const MemoryContextRevocationEntry = defineEntry<MemoryContextRevocationData & JsonObject>("kulo.memory-context-revocation");
 
 export const BUILTIN_MEMORY_TOOL_NAMES = ["kulo_memory_recall", "kulo_memory_retain"] as const;
-export type BuiltinMemoryToolName = (typeof BUILTIN_MEMORY_TOOL_NAMES)[number];
 export const BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS: ReadonlySet<string> = new Set(BUILTIN_MEMORY_TOOL_NAMES);
 export const HEALTH_PRIVATE_TOOL_NAMES: ReadonlySet<string> = new Set(["kulo_apple_health", "kulo_health_write"]);
 export const MEMORY_TOOL_ECHO_SKIP_NAMES: ReadonlySet<string> = new Set([

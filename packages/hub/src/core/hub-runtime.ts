@@ -10,7 +10,7 @@ import { AssistantDoc, ensureAssistantState, muteAssistantAppInDoc, selectActive
 import type { KuloHubConfig } from "../config.js";
 import type { KuloConnections } from "../connections.js";
 import { ContextCompactionDoc, validateBillionKernel, type BillionKernelRuntime } from "../context-compaction.js";
-import { createDesktopCustomizationService } from "../customization-host.js";
+import { createDesktopCustomizationService } from "../customization.js";
 import type { KuloCustomizationService } from "../customization.js";
 import type { DeliveryIntent } from "../delivery-receipts.js";
 import type { ExtensionPackageExecutor } from "../extensions.js";
@@ -32,7 +32,7 @@ import * as S from "../state.js";
 import { appendTicketOutwardAction, isSilentRecoveryFailure } from "../task-recovery.js";
 import { cloneDurable } from "../ticket-card-view.js";
 import { androidTargetsOf, areTicketDevicesOnline } from "../ticket-dispatch.js";
-import { resolveWorkerEffectiveModel } from "../ticket-model-arbiter.js";
+import { resolveWorkerEffectiveModel } from "../ticket-card-view.js";
 import * as TS from "../tool-surface.js";
 import type { ApplyStagedChangesParams, CloseTicketParams, DispatchTicketParams, SteerTicketParams } from "../tools-router.js";
 import type { KuloUploadStore } from "../uploads.js";

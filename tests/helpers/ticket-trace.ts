@@ -1,4 +1,5 @@
-import type { KuloDurableState, KuloHub } from "@kulo/hub";
+import type { KuloHub } from "@kulo/hub";
+import type { KuloDurableState } from "../../packages/hub/src/state.js";
 
 export function traceTicketTransitions(hub: KuloHub, ticketId: string) {
   const events: unknown[] = [];

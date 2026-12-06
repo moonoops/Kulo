@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
 import { CapabilityError } from "../capabilities.js";
-import { decodeConversationTopicId } from "../conversation-query.js";
+import { decodeConversationTopicId } from "../conversation-history.js";
 import type { HttpMethod, RoutePathPattern } from "../core/http-router.js";
 import { compact } from "../core/validation.js";
 import { DeviceConnectionError } from "../devices.js";

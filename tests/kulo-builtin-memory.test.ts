@@ -15,26 +15,26 @@ import {
   type HindsightMemoryConfig, type TicketRecord,
 } from "@kulo/protocol";
 import { isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
-import { collectAllConversationIds } from "../packages/hub/src/builtin-memory-doc.js";
+import { collectAllConversationIds } from "../packages/hub/src/builtin-memory-service.js";
 import { MemoryContextEntry } from "../packages/hub/src/builtin-memory-entries.js";
-import { isChitchatRecallQuery, rankAndFoldAuthorizedCandidates } from "../packages/hub/src/builtin-memory-query.js";
+import { isChitchatRecallQuery, rankAndFoldAuthorizedCandidates } from "../packages/hub/src/builtin-memory-store.js";
 import { BuiltinMemoryDoc, BuiltinMemoryService } from "../packages/hub/src/builtin-memory-service.js";
 import { BuiltinMemoryStore, BuiltinMemoryStoreError } from "../packages/hub/src/builtin-memory-store.js";
 import {
   BUILTIN_MEMORY_FAILOVER_PAUSE_FILE as PAUSE_FILE,
   CLUSTER_BUILTIN_MEMORY_CAPABILITY as SYNC_CAP,
   verifyReplicaBuiltinMemoryMeta, verifyStagedManifestBuiltinMemory,
-} from "../packages/hub/src/cluster-sync-paths.js";
+} from "../packages/hub/src/cluster-sync-extras.js";
 import { ClusterSyncService, readReplicaState } from "../packages/hub/src/cluster-sync.js";
 import { historyEntryText } from "../packages/hub/src/conversation-history.js";
 import { BUILTIN_MEMORY_REDACTION_PENDING_FILE as REDACT_FILE, scrubBuiltinMemorySecrets } from "../packages/hub/src/credential-redaction.js";
-import { handleBuiltinMemoryRoutes } from "../packages/hub/src/http/builtin-memory-routes.js";
+import { handleBuiltinMemoryRoutes } from "../packages/hub/src/http/settings-providers-routes.js";
 import type { HubHttpRouteContext } from "../packages/hub/src/http/context.js";
 import { extractDisplayMessages, extractLiveState, summarizeEntryForInspect } from "../packages/hub/src/hub-display-projection.js";
-import { extractEntryTextAndRole, isCursorAhead } from "../packages/hub/src/memory-flush-extract.js";
-import { executeMemoryForget } from "../packages/hub/src/memory-forget.js";
+import { extractEntryTextAndRole, isCursorAhead } from "../packages/hub/src/memory-flush.js";
+import { executeMemoryForget } from "../packages/hub/src/personality.js";
 import { buildExternalAgentRunRequest } from "../packages/hub/src/prompts/external-agent.js";
-import { RecentWorkUpdateEntry } from "../packages/hub/src/recent-work.js";
+import { RecentWorkUpdateEntry } from "../packages/hub/src/task-boards.js";
 import { KuloStateDoc, ensureDefaultRootTopic } from "../packages/hub/src/state.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
 import { voiceHistory } from "../packages/hub/src/voice-context.js";

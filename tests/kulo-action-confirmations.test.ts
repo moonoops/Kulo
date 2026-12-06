@@ -5,13 +5,13 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { validateUiCardInput } from "@kulo/protocol";
-import { KuloStateDoc } from "@kulo/hub";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   ActionConfirmationsDoc, KuloActionConfirmations, buildCustomizationConfirmCard, buildExternalPermissionCard,
   buildHostActionConfirmCard, buildMemoryServiceConfirmCard, buildStagedApplyConfirmCard, buildTicketDecisionCard,
   customizationValidateFingerprint, effectiveConfirmationEffect, ticketDecisionFingerprint,
 } from "../packages/hub/src/action-confirmations.js";
-import { AssistantCoordinator } from "../packages/hub/src/assistant-coordinator.js";
+import { AssistantCoordinator } from "../packages/hub/src/assistant-engine.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { isHomeAssistantPreDispatchError } from "../packages/hub/src/connectors/home-assistant.js";

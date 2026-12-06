@@ -4,7 +4,7 @@ import * as P from "@kulo/protocol";
 import type { PreparedDeviceRoleChange } from "@kulo/env";
 import { defineJsonTool, optStr, reqStr, strEnum, toolObj } from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
-import { DEVICES_INTERCONNECTION_GUIDE } from "./prompts.js";
+import { DEVICES_INTERCONNECTION_GUIDE } from "./prompts/surfaces.js";
 import type { DeviceAssistantOperation } from "./settings-doc.js";
 
 const JOIN_TTL_MS = 10 * 60_000;

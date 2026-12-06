@@ -31,7 +31,7 @@ vi.mock("node:child_process", async (orig) => {
 });
 
 import { LocalConnectionExecutor, type ConnectionExecutionBackend } from "../packages/hub/src/connection-execution.js";
-import { classifySshExecutionFailure, isLocalNetworkHost } from "../packages/hub/src/connection-ssh-diagnostics.js";
+import { classifySshExecutionFailure, isLocalNetworkHost } from "../packages/hub/src/connection-ssh-auth.js";
 import { prepareSshAuthSession } from "../packages/hub/src/connection-ssh-auth.js";
 import { KuloConnections, type ConnectionVault } from "../packages/hub/src/connections.js";
 import {
@@ -41,11 +41,11 @@ import {
 import {
   NATIVE_CONNECTION_APPLICATIONS, NativeConnectionApplications,
   openNativePermissionSettings, type NativeApplicationRequest,
-} from "../packages/hub/src/connection-native-apps.js";
+} from "../packages/hub/src/connection-applications.js";
 import {
   WEB_CONNECTION_APPLICATIONS, WebConnectionApplications,
   isWebApplicationActionReadOnly as isWebRO, validateWebApplicationOperation,
-} from "../packages/hub/src/connection-web-apps.js";
+} from "../packages/hub/src/connection-applications.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
 import { createOrchestratorToolsExtension, type OrchestratorController } from "../packages/hub/src/tools-router.js";
 import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";

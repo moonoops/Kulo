@@ -120,12 +120,6 @@ export function syncOpenAICompatibleModels(
   }));
 }
 
-export function createOpenAICompatibleModels(config: KuloModelConfig, roles: Record<string, P.RolePreset>): Models {
-  const models = createModels();
-  syncOpenAICompatibleModels(models, () => config, () => roles);
-  return models;
-}
-
 const probeSignal = (ms: number, ext?: AbortSignal) =>
   ext && typeof AbortSignal.any === "function" ? AbortSignal.any([ext, AbortSignal.timeout(ms)]) : (ext ?? AbortSignal.timeout(ms));
 

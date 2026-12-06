@@ -18,12 +18,9 @@ import {
   type ExternalAgentRequest, type TicketCardView,
   type TicketRecord,
 } from "@kulo/protocol";
-import {
-  KuloStateDoc as StateDoc, classifyQuotaPauseFromExternalFailure as extQuota,
-  classifyQuotaPauseFromUnanswered as unansQuota, closeSettledTicketsForDeletedTopic as closeDel,
-  downgradeQuotaWaitingToUser as downgradeQ, resolveWorkerEffectiveModel as effModel,
-  sanitizeTicketQuotaText as sanQuota, type KuloDurableState,
-} from "@kulo/hub";
+import { KuloStateDoc as StateDoc, closeSettledTicketsForDeletedTopic as closeDel, type KuloDurableState } from "../packages/hub/src/state.js";
+import { resolveWorkerEffectiveModel as effModel } from "../packages/hub/src/ticket-card-view.js";
+import { classifyQuotaPauseFromExternalFailure as extQuota, classifyQuotaPauseFromUnanswered as unansQuota, downgradeQuotaWaitingToUser as downgradeQ, sanitizeTicketQuotaText as sanQuota } from "../packages/hub/src/ticket-quota-pause.js";
 import {
   assertReadOnlyWorkspaceExists as assertRo,
 } from "../packages/env/src/agent-stream-spawn.js";
@@ -38,17 +35,17 @@ import {
 import {
   MAX_EVIDENCE_PATHS as MAX_EV, collectCoordinatorEvidencePaths as collectEv,
   formatEvidenceManifest as fmtEv,
-} from "../packages/hub/src/dispatch-evidence-manifest.js";
+} from "../packages/hub/src/ticket-dispatch.js";
 import {
   extractAbsolutePaths as extPaths, inferDispatchWorkspace as inferWs,
   isDedicatedRemoteRoot as isDedRoot,
-} from "../packages/hub/src/dispatch-workspace-infer.js";
+} from "../packages/hub/src/ticket-dispatch.js";
 import {
   extractDisplayMessages as extDisp, extractLiveState as extLive,
 } from "../packages/hub/src/hub.js";
 import {
   prepareNativeReplay as prepReplay, nativeContentHash as natHash,
-} from "../packages/hub/src/model-native-replay.js";
+} from "../packages/hub/src/model-native-tools.js";
 import { KuloProjectsDoc as ProjDoc } from "../packages/hub/src/projects.js";
 import {
   KuloSettingsDoc as SetDoc, applySettingsBlockUpdate as updBlock,

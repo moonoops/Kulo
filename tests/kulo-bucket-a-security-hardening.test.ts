@@ -6,23 +6,26 @@ import {
   detectOutwardShellCommandsFromToolText, escapeUntrustedText, safeJsonForXmlTag,
   wrapUntrustedXmlBlock, type TicketRecord,
 } from "@kulo/protocol";
-import { HostActionService, validateHostMaintenanceCommands } from "@kulo/env";
-import { AssistantLedger, AssistantSorter, KuloConnections } from "@kulo/hub";
+import { validateHostMaintenanceCommands } from "@kulo/env";
+import { HostActionService } from "../packages/env/src/host-actions.js";
+import { AssistantSorter } from "../packages/hub/src/assistant-engine.js";
+import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
+import { KuloConnections } from "../packages/hub/src/connections.js";
 import { connectAcp, connectCodex, type ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
 import { filterNativeAgentEnvironment as flt } from "../packages/env/src/external-agent-env.js";
-import { AssistantEchoSuppressor } from "../packages/hub/src/assistant-echo.js";
-import { MAX_SORTER_PROMPT_EVENTS } from "../packages/hub/src/assistant-sorter.js";
+import { AssistantEchoSuppressor } from "../packages/hub/src/assistant-engine.js";
+import { MAX_SORTER_PROMPT_EVENTS } from "../packages/hub/src/assistant-engine.js";
 import type { ConnectionExecutor } from "../packages/hub/src/connections.js";
 import {
   checkRelationshipAntiWipe, findMatchingForgottenTerm, matchesForgottenTerm,
   stripForgottenLinesFromMarkdown, validateRelationshipReviewDecision,
-} from "../packages/hub/src/memory-forget.js";
+} from "../packages/hub/src/personality.js";
 import { formatHostActionRequestMessage, formatWorkerRelayMessage } from "../packages/hub/src/prompts/events-and-jobs.js";
 import { appendTicketOutwardAction, epochOutwardActions, formatOutwardActionsSummary } from "../packages/hub/src/task-recovery.js";
 import {
   KuloUsageCaps, UsageLedgerDoc, computeCapDeferredDueAt, isLoopbackBaseUrl, withUsageMeterModels,
 } from "../packages/hub/src/usage-caps.js";
-import { prepareSpeechText } from "../packages/hub/src/voice-speech-text.js";
+import { prepareSpeechText } from "../packages/hub/src/voice-tts.js";
 import { createFakeAcpPipe, type FakeAcpHarness } from "./helpers/acp-harness.js";
 import {
   createTestVault, makeAssistantEvent, makeConnection, makeConnectorBatch, makeConnectorEvent,

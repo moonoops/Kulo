@@ -5,7 +5,9 @@ import {
   isAllowedPrivateModelIp, isPrivateLocalModelEndpoint, supportsKeylessLocalModel,
   unwrapIpv4MappedIpv6, type ClusterHubEndpoint, type DevicePeerConfig, type ExternalAgentBinding,
 } from "@kulo/protocol";
-import { KuloProviderManager, KuloSettingsDoc, resolveHubConfig } from "@kulo/hub";
+import { resolveHubConfig } from "../packages/hub/src/config.js";
+import { KuloProviderManager } from "../packages/hub/src/providers.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
 import { modelFetch, retainEnvironmentProxy } from "../packages/hub/src/http-transport.js";
 import { assertResolvedLocalModelEndpoint, LOCAL_KEYLESS_SYNTHETIC_API_KEY as SYN_KEY } from "../packages/hub/src/local-model-endpoint.js";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";

@@ -97,9 +97,7 @@ export const isClusterStandbyPeerConfig = (v: unknown): v is ClusterStandbyPeerC
 export { CLOUD_P2P_CAPABILITY };
 export const KULO_OFFICIAL_P2P_SIGNAL_ORIGIN = "https://signal.kulo.dev" as const;
 export const CLOUD_P2P_SYNTHETIC_ORIGIN = "https://p2p.kulo.internal" as const;
-export const CLOUD_P2P_SYNTHETIC_HOST = "p2p.kulo.internal" as const;
-export const CLOUD_P2P_INTERNAL_ROUTE_HEADER = "x-kulo-connector-route" as const;
-export const CLOUD_P2P_PAIRING_TTL_MS = 10 * 60_000, CLOUD_P2P_VOUCHER_TTL_MS = 5 * 60_000, CLOUD_P2P_MAX_VOUCHER_TTL_MS = 10 * 60_000;
+export const CLOUD_P2P_VOUCHER_TTL_MS = 5 * 60_000, CLOUD_P2P_MAX_VOUCHER_TTL_MS = 10 * 60_000;
 
 const utf8 = new TextEncoder(), positiveInt = z.int().positive(), sha256Hex = z.string().regex(/^[0-9a-f]{64}$/), identifier = z.string().regex(/^[A-Za-z0-9._-]{1,128}$/);
 const base64Url = (min: number, max: number) => z.string().refine((v) => isPushBase64Url(v, min, max), "Invalid canonical Base64URL encoding");
@@ -171,10 +169,6 @@ export const MobileCloudP2pGrantRequestSchema = z.strictObject({
 export type MobileCloudP2pGrantRequest = z.infer<typeof MobileCloudP2pGrantRequestSchema>;
 export const MobileCloudP2pGrantResponseSchema = z.strictObject({ ok: z.literal(true), roomId: CloudP2pRoomIdSchema, roomEpoch: positiveInt, hubGrantReady: z.boolean() });
 export type MobileCloudP2pGrantResponse = z.infer<typeof MobileCloudP2pGrantResponseSchema>;
-export const CloudP2pIceServerSchema = z.strictObject({
-  urls: z.array(z.string().min(6).max(256)).min(1).max(8), username: z.string().min(1).max(256).optional(), credential: z.string().min(1).max(256).optional(), expiresAt: nonnegativeInt.optional(),
-});
-export type CloudP2pIceServer = z.infer<typeof CloudP2pIceServerSchema>;
 
 export interface CloudP2pGrantVoucherMessageFields { roomId: string; hubId: string; deviceId: string; spkiSHA256: string; roomEpoch: number; voucherExp: number }
 export const buildCloudP2pGrantVoucherMessage = (f: CloudP2pGrantVoucherMessageFields): Uint8Array<ArrayBuffer> =>

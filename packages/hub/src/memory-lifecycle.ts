@@ -13,7 +13,7 @@ import {
   memoryDocumentId, memoryOperationId, resolveHindsightToken, retainHindsightDocument,
   type MemoryCallerContext,
 } from "./hindsight.js";
-import { matchesForgottenTerm } from "./memory-forget.js";
+import { matchesForgottenTerm } from "./personality.js";
 import { PersonalityDoc } from "./personality.js";
 import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";

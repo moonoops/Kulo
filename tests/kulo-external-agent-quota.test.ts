@@ -14,14 +14,14 @@ import {
   type ExternalAgentModelInfo, type ExternalAgentQuotaProbeResult,
   type ExternalAgentRun, type ExternalClientConnection, type TicketRecord,
 } from "@kulo/protocol";
-import {
-  EnvManager, ExternalAgentService, ProjectDirectoryRegistry,
-  formatQuotaCurrencyAmount, isExternalAgentRequest, isExternalAgentResponse,
-  isValidQuotaProbeResult, mergeQuotaProbeResults, normalizeQuotaPlanLabel,
-  parseClaudeControlUsageResponse, parseClaudeRateLimitEvent, probeClaudeQuota,
-  probeCodexQuota, probeGrokQuota, quotaClaudeOptions, sanitizeQuotaError,
-} from "@kulo/env";
-import { ExternalAgentQuotaService } from "@kulo/hub";
+import { EnvManager, isValidQuotaProbeResult, mergeQuotaProbeResults, sanitizeQuotaError } from "@kulo/env";
+import { probeGrokQuota } from "../packages/env/src/external-agent-acp.js";
+import { probeClaudeQuota, quotaClaudeOptions } from "../packages/env/src/external-agent-claude.js";
+import { probeCodexQuota } from "../packages/env/src/external-agent-drivers.js";
+import { formatQuotaCurrencyAmount, normalizeQuotaPlanLabel, parseClaudeControlUsageResponse, parseClaudeRateLimitEvent } from "../packages/env/src/external-agent-quota.js";
+import { ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse } from "../packages/env/src/external-agents.js";
+import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { ExternalAgentQuotaService } from "../packages/hub/src/external-agent-quotas.js";
 import { extractModelsFromAcpModelState } from "../packages/env/src/external-agent-acp.js";
 import {
   connectAcp, connectCodex, isProtectedAcpPath, modelsFromConfig,

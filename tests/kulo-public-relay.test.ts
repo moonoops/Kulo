@@ -11,12 +11,16 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as E from "@kulo/env";
-import { AssistantDoc, situationIdFromKey, upsertAssistantCardInDoc } from "@kulo/hub";
+import type { EnvManagerOptions } from "../packages/env/src/bridge.js";
+import { verifyPeerSpkiSha256 } from "../packages/env/src/pinned-tls.js";
+import { RelayServer } from "../packages/env/src/relay-server.js";
+import { situationIdFromKey } from "../packages/hub/src/assistant-engine.js";
+import { AssistantDoc, upsertAssistantCardInDoc } from "../packages/hub/src/assistant-state.js";
 import * as P from "@kulo/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { MobileConnector } from "../packages/hub/src/mobile-connector.js";
-import { RelayHubBridge } from "../packages/hub/src/relay-bridge.js";
+import { RelayHubBridge } from "../packages/hub/src/public-endpoints.js";
 import { makeHealthBatch } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
@@ -292,7 +296,7 @@ describe("EnvManager connection leases & stream resumption", () => {
   }
 
   let mgr: E.EnvManager;
-  let opts: E.EnvManagerOptions & { envTokens: Record<string, string> };
+  let opts: EnvManagerOptions & { envTokens: Record<string, string> };
   const resetMgr = () => {
     opts = { enableLocal: false, envTokens: { phone: "t-phone", other: "t-other" } };
     mgr = new E.EnvManager(opts);
@@ -635,7 +639,7 @@ async function startRelay(f: Hub, mode: "direct-tcp" | "ws-relay") {
   const ingress = new E.PublicIngressManager();
   const reports: P.EnvRelayStatusReport[] = [];
   let lastCfg: P.HubRelayConfigDirective | undefined;
-  const relay = new E.RelayServer({
+  const relay = new RelayServer({
     publicIngress: ingress,
     getWsRelayTarget: () => ({ url: f.server.envWsUrl, envToken: peer.envToken, deviceId: peer.deviceId }),
     onStatusChange(r) {
@@ -734,7 +738,7 @@ async function rawTls(orig: string, pin: string, socket?: net.Socket) {
   registerCleanup(() => s.destroy());
   s.setTimeout(8_000, () => s.destroy(new Error("Raw TLS timed out")));
   await once(s, "secureConnect");
-  const err = E.verifyPeerSpkiSha256(s.getPeerCertificate(true), pin);
+  const err = verifyPeerSpkiSha256(s.getPeerCertificate(true), pin);
   if (err) {
     s.destroy();
     throw err;

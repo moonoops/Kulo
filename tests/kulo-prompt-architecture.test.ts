@@ -11,12 +11,11 @@ import {
 } from "@kulo/protocol";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { KULO_IDENTITY_TEMPLATES as TPL_EN, KULO_IDENTITY_TEMPLATES_ZH as TPL_ZH } from "../packages/hub/src/identity-files.js";
-import {
-  DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS, VOICE_FALLBACK_INSTRUCTIONS, buildPhilosophyPrompt,
-  buildSettingsAssistantPrompt, buildVoiceCallInstructions, createOrchestratorSections,
-} from "../packages/hub/src/prompts.js";
+import { DEFAULT_COMPACTION_FOCUS_INSTRUCTIONS } from "../packages/hub/src/prompts/events-and-jobs.js";
+import { VOICE_FALLBACK_INSTRUCTIONS, buildSettingsAssistantPrompt, buildVoiceCallInstructions } from "../packages/hub/src/prompts/surfaces.js";
+import { buildPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
 import { composeSubagentInstructions, composeWorkerInstructions } from "../packages/hub/src/prompts/worker.js";
-import { buildRecentWorkSnapshot } from "../packages/hub/src/recent-work.js";
+import { buildRecentWorkSnapshot } from "../packages/hub/src/task-boards.js";
 import {
   KuloSettingsDoc, applySettingsBlockUpdate, hydrateSettingsFromConfig,
   rollbackSettingsToSnapshot, type KuloDurableSettings,

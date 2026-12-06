@@ -10,7 +10,7 @@ import type { ChatMessageSource } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { asRecord, compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import type { LocalModelRegisterRequest, LocalModelRegisterResult } from "./model-configuration.js";
-import { SETTINGS_TITLE_INSTRUCTIONS } from "./prompts.js";
+import { SETTINGS_TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { clonePlain as cp } from "./provider-connections.js";
 import {
   SettingsAssistantDoc, type SettingsAssistantState, type SettingsTitleJob,
@@ -21,7 +21,7 @@ import { isLegacyInternalUserEntry, type TopicTitleJob } from "./state.js";
 import type { DeviceJoinStaging, HubDeviceController } from "./tools-devices.js";
 import {
   completedTopicTitle, createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle, titleGenerationFailure,
-} from "./topic-titles.js";
+} from "./hub-topic-manager.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
 type Ext = ReturnType<typeof defineExtension>;

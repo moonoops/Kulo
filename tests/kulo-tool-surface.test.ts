@@ -13,17 +13,19 @@ import {
   ANDROID_TOOL_CATALOG, inspectSensitiveText, redactSensitiveText,
   type AndroidEnvStatus, type SettingsAssistantContext, type TicketRecord,
 } from "@kulo/protocol";
-import {
-  KuloProviderManager, KuloStateDoc, KuloUploadStore, buildLiveToolActionMeta as liveMeta,
-  buildRecentWorkSnapshot, classifyToolAction, extractDisplayMessages, extractLiveState,
-  extractSafeHostname, finalizeToolActionMeta as finMeta, resolveHubConfig, type KuloModelConfig,
-} from "@kulo/hub";
-import { ASSET_INSPECTION_MAX_SERIALIZED_BYTES as MAX_ASSET_BYTES, inspectAssetContent } from "../packages/hub/src/asset-inspection.js";
+import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
+import { extractDisplayMessages, extractLiveState } from "../packages/hub/src/hub.js";
+import { KuloProviderManager } from "../packages/hub/src/providers.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { buildRecentWorkSnapshot } from "../packages/hub/src/task-boards.js";
+import { buildLiveToolActionMeta as liveMeta, classifyToolAction, extractSafeHostname, finalizeToolActionMeta as finMeta } from "../packages/hub/src/tool-surface.js";
+import { KuloUploadStore } from "../packages/hub/src/uploads.js";
+import { ASSET_INSPECTION_MAX_SERIALIZED_BYTES as MAX_ASSET_BYTES, inspectAssetContent } from "../packages/hub/src/asset-publication.js";
 import { createOpenAIModelEntry } from "../packages/hub/src/models.js";
-import { buildPhilosophyPrompt, buildSettingsPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts.js";
-import { buildComputerWorkerCraftSection } from "../packages/hub/src/prompts/worker-craft.js";
+import { buildPhilosophyPrompt, buildSettingsPhilosophyPrompt, createOrchestratorSections } from "../packages/hub/src/prompts/orchestrator.js";
+import { buildComputerWorkerCraftSection } from "../packages/hub/src/prompts/worker.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
-import { normalizeToolActionName } from "../packages/hub/src/tool-step-summary.js";
+import { normalizeToolActionName } from "../packages/hub/src/tool-surface.js";
 import {
   ANDROID_HIGH_RISK_PERMISSIONS, TOOL_SURFACE_BY_NAME, TOOL_SURFACE_ENTRIES, assertUniqueExtensionTools,
   resolveSettingsPreloadedTools, resolveSurfaceTools, type ToolSurfaceRuntimeState,

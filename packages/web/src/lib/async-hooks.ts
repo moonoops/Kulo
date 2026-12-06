@@ -285,7 +285,6 @@ export function useCopyText(resetMs = 2_000) {
 
 let cachedDeviceId: { value: string; expiresAt: number } | null = null;
 let inFlightDeviceId: Promise<string | null> | null = null;
-export function invalidateCurrentDeviceIdCache(): void { cachedDeviceId = null; }
 
 async function fetchCurrentDeviceId(force = false): Promise<string | null> {
   if (!force && cachedDeviceId && cachedDeviceId.expiresAt > Date.now()) return cachedDeviceId.value;

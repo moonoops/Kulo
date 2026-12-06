@@ -6,10 +6,8 @@ import { evaluateInlineClaim } from "./android-delivery.js";
 import { submitAutomaticChatInput } from "./chat-control.js";
 import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
-import {
-  escapeXmlContent, formatStagedDiffRelayLines, formatWorkerInitialPrompt, formatWorkerRelayMessage,
-  reconcileConsumedResumeState, type MaterializedExternalAttachment,
-} from "./prompts.js";
+import { escapeXmlContent, formatWorkerInitialPrompt, reconcileConsumedResumeState, type MaterializedExternalAttachment } from "./prompts/worker.js";
+import { formatStagedDiffRelayLines, formatWorkerRelayMessage } from "./prompts/events-and-jobs.js";
 import * as ES from "./scheduler-external-settle.js";
 import { selectCitedSources } from "./search-sources.js";
 import * as S from "./state.js";

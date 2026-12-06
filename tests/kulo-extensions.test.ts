@@ -23,8 +23,8 @@ import {
   loadBundledBillionContextPackage as loadBun, removeBillionContextPackage as rmPkg,
   resolveExtensionNpmCommand, summarizeExtensionInstallFailure, terminateExtensionInstaller, type ExtensionPackageInfo,
 } from "../packages/hub/src/extension-packages.js";
-import { analyzeExtensionSource } from "../packages/hub/src/extension-sources.js";
-import { createExtensionSetupExtension } from "../packages/hub/src/tools-extensions.js";
+import { analyzeExtensionSource } from "../packages/hub/src/extensions.js";
+import { createExtensionSetupExtension } from "../packages/hub/src/tools-capability-setup.js";
 import * as webContent from "../packages/hub/src/web-content.js";
 import { createHubFixture, sendAndWait, textTurn, toolTurn, type ScriptedReply } from "./helpers/hub-harness.js";
 import { createGate, readJson, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeJson } from "./helpers/temp-env.js";

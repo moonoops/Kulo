@@ -8,10 +8,10 @@ import { createModels } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CustomModelConfig, CustomProviderApi } from "@kulo/protocol";
-import {
-  KuloHub, KuloProviderManager, KuloSettingsDoc, resolveHubConfig,
-  type KuloDurableSettings, type KuloModelConfig,
-} from "@kulo/hub";
+import { KuloHub } from "@kulo/hub";
+import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
+import { KuloProviderManager } from "../packages/hub/src/providers.js";
+import { KuloSettingsDoc, type KuloDurableSettings } from "../packages/hub/src/settings.js";
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../packages/hub/src/providers.js";

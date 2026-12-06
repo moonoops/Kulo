@@ -101,7 +101,6 @@ export class McpAppBridgeService {
 
   setSandboxProxy(proxy: Pick<McpAppSandboxProxyServer, "origin" | "url" | "allowHostOrigin"> | undefined): void { this.#sandboxProxy = proxy; }
   allowHostOrigin(origin: string): boolean { return this.#sandboxProxy?.allowHostOrigin(origin) ?? false; }
-  get activeViewCount(): number { return this.#views.size; }
   getConfig(): McpAppSandboxConfig {
     return compact({
       enabled: Boolean(this.#sandboxProxy?.origin && this.#sandboxProxy?.url),

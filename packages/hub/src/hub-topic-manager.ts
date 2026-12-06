@@ -18,7 +18,7 @@ import { redactCredentialData } from "./credential-redaction.js";
 import { entryTimestamp } from "./hub-display-projection.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding } from "./projects.js";
-import { TITLE_INSTRUCTIONS } from "./prompts.js";
+import { TITLE_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { createTopicNotificationBaseline, detectMainSessionNotification, type TopicNotificationBaseline } from "./session-notifications.js";
 import { KuloSettingsDoc } from "./settings.js";

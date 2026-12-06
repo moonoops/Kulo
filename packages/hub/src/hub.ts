@@ -17,7 +17,7 @@ import { probeHindsightConnection } from "./hindsight.js";
 import { extractDisplayMessages, extractLiveState } from "./hub-display-projection.js";
 import type { TopicView } from "./hub-topic-manager.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
-import { buildRecentWorkSnapshot } from "./recent-work.js";
+import { buildRecentWorkSnapshot } from "./task-boards.js";
 import * as S from "./settings.js";
 import { KuloStateDoc } from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";

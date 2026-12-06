@@ -115,7 +115,6 @@ export class CloudP2pStore {
   get vaultError() { return this.#vErr; }
   get hubGrantReady() { return this.#vOk && !!this.#s?.hubSignalToken && !!this.roomId; }
   getConfig(): P.CloudP2pConfig { return cloneJson(this.#c); }
-  getDeviceGrant(id: string): P.CloudP2pDeviceGrantRecord | undefined { const e = this.#c.devices[id]; return e && { ...e }; }
   #https(fb?: string) { return this.#origin.startsWith("https://") ? this.#origin : fb; }
 
   getPolicy(): P.CloudP2pPolicy {

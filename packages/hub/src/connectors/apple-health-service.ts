@@ -155,7 +155,6 @@ export class AppleHealthService {
     console.warn("[AppleHealth] Health subsystem degraded:", reason);
   }
   isDegraded() { return this.#degradedReason !== undefined; }
-  getDegradedReason() { return this.#degradedReason; }
   assertHealthy() {
     if (this.isDegraded()) throw storeErr(503, "health_subsystem_degraded", this.#degradedReason ?? "Health subsystem is degraded.");
   }
@@ -536,7 +535,6 @@ export class AppleHealthService {
       if (!this.#closed && !this.isDegraded() && this.#xunji === connector) await connector?.start();
     }).catch(() => console.warn("[AppleHealth] Could not start training source."));
   }
-  getXunjiConnector() { return this.#xunji; }
   readXunjiSyncState() { return this.#readV2((db) => readTrainingSyncState(db, "xunji")); }
   writeXunjiSyncState(patch: TrainingSyncStatePatch, expectedClearEpoch = this.getClearState().clearEpoch) {
     return this.#authorizedWrite({ expectedClearEpoch }, (db) => upsertTrainingSyncState(db, "xunji", patch));

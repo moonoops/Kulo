@@ -10,7 +10,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { KuloStateDoc, MediaRelayEntry, type KuloHub } from "@kulo/hub";
+import type { KuloHub } from "@kulo/hub";
+import { KuloStateDoc, MediaRelayEntry } from "../packages/hub/src/state.js";
 import {
   escapeUntrustedText,
   type BrowserRequest, type BrowserResult, type CapabilityRecord, type CustomImageAdapter,
@@ -28,7 +29,7 @@ import {
 } from "../packages/hub/src/media-jobs.js";
 import {
   enqueuePendingMediaRelay, pruneMediaNotices, type MediaNoticesState,
-} from "../packages/hub/src/media-relay-policy.js";
+} from "../packages/hub/src/hub-media-delivery.js";
 import { FileCredentialStore } from "../packages/hub/src/providers.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";

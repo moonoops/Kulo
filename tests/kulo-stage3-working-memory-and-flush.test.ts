@@ -10,14 +10,14 @@ import {
   EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY as STRUCT_CAP,
   type ExternalAgentRequest, type TicketRecord,
 } from "@kulo/protocol";
-import { ExternalAgentService, ProjectDirectoryRegistry } from "@kulo/env";
-import {
-  AmbientModelService, KuloStateDoc, KuloWorkingMemoryDoc, MEMORY_PRIVATE_RETAIN_TASK_NAME, MemoryLifecycleDoc,
-  WORKING_MEMORY_DISPLAY_MAX_BYTES as WM_MAX, bucketIdForScope, buildContinuousFlushBatch,
-  buildTicketOutcomeRecord, buildWorkingMemorySnapshot, classifyTicketOutcome, commitWorkingMemory,
-  computeMemoryFingerprint, executeHindsightTool, formatLocalDate, isSuspiciousMemoryInstruction,
-  upsertWorkingMemoryRecord, verifyFlushExtraction, type KuloWorkingMemoryState, type WorkingMemoryRecord,
-} from "@kulo/hub";
+import { ExternalAgentService } from "../packages/env/src/external-agents.js";
+import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
+import { AmbientModelService } from "../packages/hub/src/ambient-model-service.js";
+import { executeHindsightTool } from "../packages/hub/src/hindsight.js";
+import { buildContinuousFlushBatch, verifyFlushExtraction } from "../packages/hub/src/memory-flush.js";
+import { MEMORY_PRIVATE_RETAIN_TASK_NAME, MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { KuloWorkingMemoryDoc, WORKING_MEMORY_DISPLAY_MAX_BYTES as WM_MAX, bucketIdForScope, buildTicketOutcomeRecord, buildWorkingMemorySnapshot, classifyTicketOutcome, commitWorkingMemory, computeMemoryFingerprint, formatLocalDate, isSuspiciousMemoryInstruction, upsertWorkingMemoryRecord, type KuloWorkingMemoryState, type WorkingMemoryRecord } from "../packages/hub/src/working-memory.js";
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
 import {
   buildTicketRecallQuery, createMemoryLifecycleExtension, formatRecalledMemoryItems, parseRecallPayload,

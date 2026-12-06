@@ -11,7 +11,7 @@ import type {
 } from "@kulo/protocol";
 import { dispatchClientCommand as dispatchCmd } from "../packages/hub/src/http/client-commands.js";
 import { ClientEventStream } from "../packages/hub/src/http/client-event-stream.js";
-import type { PublishClientSnapshot as PubSnap } from "../packages/hub/src/http/client-snapshot.js";
+import type { PublishClientSnapshot as PubSnap } from "../packages/hub/src/http/client-event-stream.js";
 import { ProjectError } from "../packages/hub/src/projects.js";
 import { seedKuloTicket as seedTicket } from "./helpers/hub-harness.js";
 import { listenServer as listen, waitWsClosed as waitClosed } from "./helpers/net-ws-harness.js";

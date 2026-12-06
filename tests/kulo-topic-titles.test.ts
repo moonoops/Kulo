@@ -5,14 +5,16 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxProvider, type TranscriptContext } from "@earendil-works/pi-ai";
 import { InboxDoc, ToolResultEntry, type ConversationId, type SubmissionId } from "@earendil-works/pi-durable";
 import type { ProjectRecord, TicketRecord, TopicSummary } from "@kulo/protocol";
-import { KuloSettingsDoc, KuloStateDoc, resolveHubConfig, type KuloDurableState } from "@kulo/hub";
+import { resolveHubConfig } from "../packages/hub/src/config.js";
+import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
+import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import {
   applySettingsBlockUpdate, hydrateSettingsFromConfig, rollbackSettingsToSnapshot, toPublicSettingsView,
 } from "../packages/hub/src/settings.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-assistant.js";
 import { applyTopicPreview, summarizeTopicPreview, type TopicTitleJob } from "../packages/hub/src/state.js";
-import { createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle } from "../packages/hub/src/topic-titles.js";
+import { createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle } from "../packages/hub/src/hub-topic-manager.js";
 import { makeTopicSummary } from "./helpers/domain-fixtures.js";
 import {
   createHubFixture, createScriptedModels, extractSystemText, sendAndWait, textTurn, toolTurn,

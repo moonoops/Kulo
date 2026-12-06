@@ -12,14 +12,14 @@ import {
   redactDiagnosticText, releaseIdentity, validateReleaseManifest, verifyRelease, writeReleaseManifest,
 } from "../packages/recovery/src/index.js";
 import { runRecoveryCli } from "../packages/recovery/src/bin.js";
-import { acquireCustomizationOperationLock } from "../packages/recovery/src/customization-executions.js";
+import { acquireCustomizationOperationLock } from "../packages/recovery/src/manifest.js";
 import { resolveDesktopDataDirectory } from "../packages/desktop/src/desktop-config.js";
 import { DESKTOP_LOG_FILE_BYTES, writeDesktopLog } from "../packages/desktop/src/desktop-log.js";
-import { DesktopStartupReady } from "../packages/desktop/src/startup-ready.js";
+import { DesktopStartupReady } from "../packages/desktop/src/shell-lifecycle.js";
 import { createBuildIdentity, prepareRuntimePayload, readUpdateTrustFile } from "../packages/desktop/scripts/package.mjs";
 import { pruneInstallerBackups, recordInstallerBackup } from "../packages/desktop/scripts/installer-history.mjs";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
-import { createDesktopCustomizationService } from "../packages/hub/src/customization-host.js";
+import { createDesktopCustomizationService } from "../packages/hub/src/customization.js";
 import { createCustomizationSourceArchive } from "../packages/hub/src/customization-source.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import {

@@ -56,8 +56,6 @@ export const MainCheckinSchema = z.strictObject({
   createdAt: timestampMs, updatedAt: timestampMs,
 });
 export type MainCheckin = z.infer<typeof MainCheckinSchema>;
-export type MainCheckinSchedule = MainCheckin;
-export const MainCheckinScheduleSchema = MainCheckinSchema;
 
 const editableCheckin = { title: true, schedule: true, instruction: true, enabled: true } as const;
 export const MainCheckinCreateInputSchema = MainCheckinSchema
@@ -67,7 +65,6 @@ export type MainCheckinCreateInput = z.input<typeof MainCheckinCreateInputSchema
 export const MainCheckinUpdateInputSchema = MainCheckinSchema.pick(editableCheckin).partial();
 export type MainCheckinUpdateInput = z.infer<typeof MainCheckinUpdateInputSchema>;
 export const MainCheckinListResponseSchema = z.strictObject({ checkins: z.array(MainCheckinSchema) });
-export type MainCheckinListResponse = z.infer<typeof MainCheckinListResponseSchema>;
 
 export function buildMainCheckinOccurrenceKey(p: { checkinId: string; planVersion: number; scheduledAtMs: number; boundConversationId: number }): string {
   return `checkin:${p.checkinId}:v${p.planVersion}:${p.scheduledAtMs}:${p.boundConversationId}`;

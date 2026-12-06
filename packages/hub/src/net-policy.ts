@@ -143,10 +143,6 @@ export function isLocalNetworkHost(host: string): boolean {
   if (LOCAL_NET_SUFFIX_RE.test(t)) return true;
   return isIP(t) ? isPrivateIpAddress(t, { includeLoopback: false, includeCgnat: false }) : !t.includes(".") && /^[a-z0-9][a-z0-9_-]*$/.test(t);
 }
-export const isLoopbackUrl = (rawUrl: string): boolean => {
-  const u = parseUrl(rawUrl);
-  return Boolean(u && isLoopbackHost(u.hostname));
-};
 const isNonPublicHost = (host: string) =>
   !host || isLoopbackHost(host) || (isIP(host) ? isPrivateOrReservedIp(host) : NON_PUBLIC_HOST_RE.test(host) || !host.includes("."));
 export const isNonPublicUrl = (rawUrl: string): boolean => {

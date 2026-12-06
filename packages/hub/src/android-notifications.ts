@@ -8,7 +8,7 @@ import {
 } from "@kulo/protocol";
 import { writeFileAtomic } from "./core/json-store.js";
 import { isRecord } from "./core/validation.js";
-import { NOTIFICATION_CLASSIFIER_INSTRUCTIONS } from "./prompts.js";
+import { NOTIFICATION_CLASSIFIER_INSTRUCTIONS } from "./prompts/events-and-jobs.js";
 import {
   ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi, resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries,
 } from "./zero-tool-thinking.js";

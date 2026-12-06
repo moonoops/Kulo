@@ -42,10 +42,6 @@ let loginShellPathPromise: Promise<string[]> | undefined;
 
 export const isValidAbsolutePathSegment = (seg: string): boolean =>
   seg.length > 0 && path.isAbsolute(seg) && !/[\x00-\x1f\x7f]/.test(seg);
-export const getCachedLoginShellPath = (): readonly string[] => cachedLoginShellPath ?? [];
-export function resetLoginShellPathCacheForTest(override?: string[]): void {
-  cachedLoginShellPath = override; loginShellPathPromise = undefined;
-}
 
 function dedupeValidPaths(dirs: Iterable<string>, ci = false): string[] {
   const seen = new Set<string>(), out: string[] = [];
