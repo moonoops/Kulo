@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { redactSensitiveText, type DeviceInterconnectionView, type KuloSettingsView, type SettingsBlockName } from "@kulo/protocol";
 import { apiRequest, KuloApiError, kuloRest } from "../kulo-api";
 import { translate as t } from "../kulo-i18n";
@@ -74,7 +74,7 @@ export function useAbortSlot() {
       return undefined;
     } finally { if (gen === slot.gen) stopLoad?.(); }
   }, [slot, start]);
-  return { abort, start, runGuarded, slot };
+  return useMemo(() => ({ abort, start, runGuarded, slot }), [abort, start, runGuarded, slot]);
 }
 
 export function useMountedRef(): RefObject<boolean> {

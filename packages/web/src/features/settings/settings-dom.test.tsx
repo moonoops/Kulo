@@ -3,13 +3,16 @@ import { act } from "react";
 import * as P from "@kulo/protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDomHarness, type MockHttpReply } from "../../../test/helpers/dom-harness";
-import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, mo } from "../../../test/helpers/fixtures";
+import { eq, makeConnection, makeConnectionWorkspace, makeDevice, makeDeviceView, makeSettings, mo } from "../../../test/helpers/fixtures";
 import { setLanguage } from "../../kulo-i18n";
 
 const dom = createDomHarness();
 const { click, expectImeEnterGuard, field, fill, find, mockHttp, mount, named, press, q, qa, submitForm, toggleInput, toggleSwitch, unmount } = dom;
 let AddDeviceModal: typeof import("./add-device-modal").AddDeviceModal;
+let IdentityModule: typeof import("./identity-module").IdentityModule;
+let kuloRest: typeof import("../../kulo-api").kuloRest;
 let MachinesModule: typeof import("./machines-module").MachinesModule;
+let MemoryServicePanel: typeof import("./memory-service-panel").MemoryServicePanel;
 let MobilePairingPanel: typeof import("./mobile-pairing-panel").MobilePairingPanel;
 let PublicAccessModal: typeof import("./public-access-modal").PublicAccessModal;
 let PushChannelsSection: typeof import("./push-channels-section").PushChannelsSection;
@@ -17,7 +20,10 @@ let PushChannelsSection: typeof import("./push-channels-section").PushChannelsSe
 beforeAll(async () => {
   await dom.setup();
   ({ AddDeviceModal } = await import("./add-device-modal"));
+  ({ IdentityModule } = await import("./identity-module"));
+  ({ kuloRest } = await import("../../kulo-api"));
   ({ MachinesModule } = await import("./machines-module"));
+  ({ MemoryServicePanel } = await import("./memory-service-panel"));
   ({ MobilePairingPanel } = await import("./mobile-pairing-panel"));
   ({ PublicAccessModal } = await import("./public-access-modal"));
   ({ PushChannelsSection } = await import("./push-channels-section"));
@@ -503,5 +509,35 @@ describe("external push channel settings DOM", () => {
 
     await start(Response.json({ code: "device_owner_control_required", error: "Owner" }, { status: 403 }));
     expect(document.querySelector("section")).toBeNull();
+  });
+});
+
+describe("IdentityModule & MemoryServicePanel DOM", () => {
+  it("mounts with pending initial requests and switches to long-term memory without update depth errors", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    const memSpy = vi.spyOn(kuloRest, "getMemoryService").mockImplementation(() => new Promise(() => {}));
+    const memSettings = makeSettings({ blocks: { memory: { value: {
+      enabled: true, endpoint: "http://127.0.0.1:8888", endpoints: ["http://127.0.0.1:8888"],
+      caCertPem: "", routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "",
+      autoAttachTopLevelRouters: true, banks: { private: "kulo-private", shared: "kulo-shared" },
+    } } } });
+    try {
+      await mount(<MemoryServicePanel settings={memSettings} onSettingsUpdated={vi.fn()} />);
+      expect(memSpy).toHaveBeenCalledTimes(1);
+      await unmount();
+
+      memSpy.mockClear();
+      await mount(<IdentityModule settings={memSettings} onSettingsUpdated={vi.fn()} />);
+      const tabs = qa('[role="tab"]');
+      expect(tabs.map((el) => el.textContent?.trim())).toEqual(["身份约定", "协作关系", "长期记忆", "近期工作"]);
+      expect(memSpy).toHaveBeenCalledTimes(1);
+
+      await click("长期记忆", '[role="tab"]');
+      expect(named("长期记忆", '[role="tab"]').getAttribute("aria-selected")).toBe("true");
+      hasBody("启用内置记忆");
+    } finally {
+      memSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
   });
 });

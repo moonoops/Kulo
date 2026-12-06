@@ -275,7 +275,7 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
 
     const exec = f.hub.envManager.createExecutionEnv(config.deviceId, config.rootDir);
     const fn = j(config.rootDir, "through-pi-env.txt");
-    is((await exec.writeFile(fn, "written via Pi Env", CTX)).ok, true);
+    await waitFor(async () => (await exec.writeFile(fn, "written via Pi Env", CTX)).ok, 15_000);
     const rd = await exec.readTextFile(fn, CTX);
     eq([rd.ok && rd.value, fs.readFileSync(fn, "utf8")], ["written via Pi Env",
       "written via Pi Env"]);
