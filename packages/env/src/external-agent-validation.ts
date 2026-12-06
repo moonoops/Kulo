@@ -1,437 +1,249 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  EXTERNAL_AGENT_KINDS,
-  EXTERNAL_AGENT_MCP_TOOL_NAMES,
-  MAIN_BRAIN_MCP_TOOL_NAMES,
-  validateCustomAcpArgs,
-  type ExternalAgentBinding,
-  type ExternalAgentContextUsage,
-  type ExternalAgentInputAttachment,
-  type ExternalAgentKind,
-  type ExternalAgentPendingReport,
-  type ExternalAgentPendingReportFile,
-  type ExternalAgentRequest,
-  type ExternalAgentResponse,
-  type ExternalAgentUncertainReason,
-  type MainBrainRunOptions,
-  type ReadOnlyViolationSummary,
-  type StagedWorkspaceDiffSummary,
-  type WorkerExecutionPhase,
+  EXTERNAL_AGENT_KINDS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, validateCustomAcpArgs,
+  type ExternalAgentBinding, type ExternalAgentContextUsage, type ExternalAgentInputAttachment,
+  type ExternalAgentKind, type ExternalAgentRequest, type ExternalAgentResponse,
 } from "@kulo/protocol";
 import { isValidQuotaProbeResult } from "./external-agent-quota.js";
+import { CTRL_RE, FORBIDDEN, isObj, isSafeId, sha256, V, type Pred } from "./external-agent-rpc.js";
 import { canonicalExecutionPath } from "./isolation.js";
+import { isWithinCanonicalDir } from "./platform-fs.js";
 
-const WORKER_PHASES = new Set<WorkerExecutionPhase>(["starting", "investigating", "editing", "verifying", "responding", "waiting_permission"]);
-const UNCERTAIN_REASONS = new Set<ExternalAgentUncertainReason>(["timeout", "disconnect", "env_restart", "closed"]);
-const EXTERNAL_TOOL_NAME_SET = new Set<string>(EXTERNAL_AGENT_MCP_TOOL_NAMES);
-const MAIN_BRAIN_TOOL_NAME_SET = new Set<string>(MAIN_BRAIN_MCP_TOOL_NAMES);
 export type ExternalImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
-const INLINE_IMAGE_MIMES = new Set<ExternalImageMimeType>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-
 export const EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS = 24_000;
 export const EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS = 8;
 
-function object(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
+const IMAGE_MIMES = new Set<ExternalImageMimeType>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const TOKEN_RE = /^[a-zA-Z0-9:_-]{1,128}$/;
+
+const { str: S, optStr: OS, clean: C, bool: B, optBool: OB, fin: F, int: I, oneOf: E, opt: O, list: L, shape: H } = V;
+const paths = (max = 5000, len = 4096) => L(max, S(len));
+const isKind: Pred = (v) => EXTERNAL_AGENT_KINDS.includes(v as ExternalAgentKind);
+const absClean = (max: number): Pred => (v) => C(max)(v) && path.isAbsolute(v as string);
+const shaStr: Pred = (v) => typeof v === "string" && SHA256_RE.test(v);
+const noNull = (max: number, min = 1): Pred => (v) => S(max, min)(v) && !(v as string).includes("\0");
+
+const okBinding = (v: unknown): v is ExternalAgentBinding =>
+  H({ kind: isKind, envId: isSafeId, executable: OS(), agentRef: OS(), cdpUrl: OS() })(v) &&
+  ((v as Record<string, unknown>).acpArgs === undefined ||
+    ((v as Record<string, unknown>).kind === "acp" && validateCustomAcpArgs((v as Record<string, unknown>).acpArgs).ok));
+
+const okDiff = H({
+  hasChanges: B, truncated: B, unifiedPreview: S(64_000, 0),
+  added: paths(), modified: paths(), deleted: paths(), conflictFiles: paths(),
+  emptyDirsAdded: O(paths()), emptyDirsDeleted: O(paths()), modeChanged: O(paths()),
+  sensitivePaths: O(paths()), autoExecPaths: O(paths()),
+});
+const okReportFile = H({
+  originalPath: S(4096), snapshotPath: S(4096), name: OS(240), mimeType: OS(120),
+  caption: OS(500), size: I(0, 25 * 1024 * 1024), sha256: shaStr,
+});
+const okReport = H({
+  reportId: isSafeId, state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000),
+  deliverable: O(S(60_000, 0)), question: O(S(2000, 0)), files: O(L(16, okReportFile)), at: F(),
+});
+const okAttach = H({
+  id: OS(200), name: C(240), mimeType: C(120), path: absClean(4096),
+  size: O(I(0, 50 * 1024 * 1024)), sha256: O(shaStr),
+}, true);
+const okMainBrain = H({
+  mode: (v) => v === "main_brain", conversationId: I(0),
+  turnToken: (v) => typeof v === "string" && TOKEN_RE.test(v) && !FORBIDDEN.has(v),
+  systemPromptAppend: O(noNull(64_000, 0)),
+  agentName: (v) => typeof v === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(v) && !FORBIDDEN.has(v),
+}, true);
+
+export function isValidExternalContextUsage(v: unknown): v is ExternalAgentContextUsage {
+  return H({ usedTokens: F(0), contextWindow: O(F(0, Infinity, true)), percent: O(F(0, 100)), updatedAt: F(0, Infinity, true) }, true)(v) &&
+    ((v as Record<string, unknown>).percent === undefined || (v as Record<string, unknown>).contextWindow !== undefined);
 }
 
-function id(value: unknown): value is string {
-  return typeof value === "string" && /^[a-zA-Z0-9:_.-]{1,200}$/.test(value) && !["__proto__", "constructor", "prototype"].includes(value);
-}
-
-function optionalString(value: unknown, max = 8192): boolean {
-  return value === undefined || (typeof value === "string" && value.length > 0 && value.length <= max && !/[\x00]/.test(value));
-}
-
-function binding(value: unknown): value is ExternalAgentBinding {
-  if (!object(value) || !EXTERNAL_AGENT_KINDS.includes(value.kind as ExternalAgentKind) || !id(value.envId) || !optionalString(value.executable) || !optionalString(value.agentRef) || !optionalString(value.cdpUrl)) {
-    return false;
-  }
-  if (value.acpArgs !== undefined) {
-    if (value.kind !== "acp") return false;
-    if (!validateCustomAcpArgs(value.acpArgs).ok) return false;
-  }
-  return true;
-}
-
-function validPathList(value: unknown, maxItems = 5000, maxLen = 4096): boolean {
-  return Array.isArray(value) && value.length <= maxItems && value.every((item) => typeof item === "string" && item.length > 0 && item.length <= maxLen);
-}
-
-function validDiffSummary(value: unknown): value is StagedWorkspaceDiffSummary {
-  if (!object(value) || typeof value.hasChanges !== "boolean" || typeof value.truncated !== "boolean" || typeof value.unifiedPreview !== "string" || value.unifiedPreview.length > 64_000) return false;
-  if (!["added", "modified", "deleted", "conflictFiles"].every((key) => validPathList(value[key]))) return false;
-  return ["emptyDirsAdded", "emptyDirsDeleted", "modeChanged", "sensitivePaths", "autoExecPaths"].every((key) => value[key] === undefined || validPathList(value[key]));
-}
-
-function validReadOnlyViolation(value: unknown): value is ReadOnlyViolationSummary {
-  return object(value) && validPathList(value.mutatedPaths, 50, 4096) && typeof value.totalCount === "number" && Number.isSafeInteger(value.totalCount) && value.totalCount >= 1 && typeof value.discardedFromClone === "boolean";
-}
-
-export function isValidExternalContextUsage(value: unknown): value is ExternalAgentContextUsage {
-  if (!object(value)) return false;
-  if (Object.keys(value).some((key) => !["usedTokens", "contextWindow", "percent", "updatedAt"].includes(key))) {
-    return false;
-  }
-  if (typeof value.usedTokens !== "number" || !Number.isFinite(value.usedTokens) || value.usedTokens < 0) {
-    return false;
-  }
-  if (
-    value.contextWindow !== undefined &&
-    (typeof value.contextWindow !== "number" || !Number.isFinite(value.contextWindow) || value.contextWindow <= 0)
-  ) {
-    return false;
-  }
-  if (
-    value.percent !== undefined &&
-    (value.contextWindow === undefined ||
-      typeof value.percent !== "number" ||
-      !Number.isFinite(value.percent) ||
-      value.percent < 0 ||
-      value.percent > 100)
-  ) {
-    return false;
-  }
-  return typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt > 0;
-}
-
-function validPendingReportFile(value: unknown): value is ExternalAgentPendingReportFile {
-  return object(value) && typeof value.originalPath === "string" && value.originalPath.length > 0 && value.originalPath.length <= 4096 && typeof value.snapshotPath === "string" && value.snapshotPath.length > 0 && value.snapshotPath.length <= 4096 && optionalString(value.name, 240) && optionalString(value.mimeType, 120) && optionalString(value.caption, 500) && typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size >= 0 && value.size <= 25 * 1024 * 1024 && typeof value.sha256 === "string" && /^[a-f0-9]{64}$/.test(value.sha256);
-}
-
-function validPendingReport(value: unknown): value is ExternalAgentPendingReport {
-  return object(value) && id(value.reportId) && ["progress", "blocked", "ready", "failed"].includes(String(value.state)) && typeof value.summary === "string" && value.summary.length > 0 && value.summary.length <= 4000 && (value.deliverable === undefined || (typeof value.deliverable === "string" && value.deliverable.length <= 60_000)) && (value.question === undefined || (typeof value.question === "string" && value.question.length <= 2000)) && (value.files === undefined || (Array.isArray(value.files) && value.files.length <= 16 && value.files.every(validPendingReportFile))) && typeof value.at === "number" && Number.isFinite(value.at);
-}
-
-/** Pure in-memory attachment validation — never performs fs I/O inside control-frame validation. */
-function validInputAttachment(value: unknown): value is ExternalAgentInputAttachment {
-  if (!object(value)) return false;
-  const allowed = ["id", "name", "mimeType", "path", "size", "sha256"];
-  if (Object.keys(value).some((key) => !allowed.includes(key))) return false;
-  if (value.id !== undefined && !optionalString(value.id, 200)) return false;
-  if (typeof value.name !== "string" || !value.name.length || value.name.length > 240 || /[\x00-\x1f\x7f]/.test(value.name)) return false;
-  if (typeof value.mimeType !== "string" || !value.mimeType.length || value.mimeType.length > 120 || /[\x00-\x1f\x7f]/.test(value.mimeType)) return false;
-  if (typeof value.path !== "string" || !value.path.length || value.path.length > 4096 || !path.isAbsolute(value.path) || /[\x00-\x1f\x7f]/.test(value.path)) return false;
-  if (value.size !== undefined && (typeof value.size !== "number" || !Number.isSafeInteger(value.size) || value.size < 0 || value.size > 50 * 1024 * 1024)) return false;
-  if (value.sha256 !== undefined && (typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256))) return false;
-  return true;
-}
-
-function validMainBrainRunOptions(value: unknown): value is MainBrainRunOptions {
-  if (!object(value)) return false;
-  const allowed = ["mode", "conversationId", "turnToken", "systemPromptAppend", "agentName"];
-  if (Object.keys(value).some((key) => !allowed.includes(key))) return false;
-  if (value.mode !== "main_brain") return false;
-  if (typeof value.conversationId !== "number" || !Number.isSafeInteger(value.conversationId) || value.conversationId < 0) return false;
-  if (typeof value.turnToken !== "string" || !/^[a-zA-Z0-9:_-]{1,128}$/.test(value.turnToken) || ["__proto__", "constructor", "prototype"].includes(value.turnToken)) return false;
-  if (value.systemPromptAppend !== undefined && (typeof value.systemPromptAppend !== "string" || value.systemPromptAppend.length > 64_000 || value.systemPromptAppend.includes("\0"))) return false;
-  if (typeof value.agentName !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(value.agentName) || ["__proto__", "constructor", "prototype"].includes(value.agentName)) return false;
-  return true;
-}
-
-export function isValidExternalToolRequestMessage(msg: unknown, rawByteLength?: number): boolean {
-  if (!object(msg) || (rawByteLength !== undefined && rawByteLength > 130_000)) return false;
-  if (
-    typeof msg.requestId !== "string" || !/^[a-f0-9]{32}$/.test(msg.requestId) ||
-    typeof msg.runId !== "string" || typeof msg.taskId !== "string" ||
-    !Number.isSafeInteger(msg.runEpoch) || typeof msg.cwd !== "string" ||
-    typeof msg.allowSubagents !== "boolean" || !object(msg.args)
-  ) return false;
+export function isValidExternalToolRequestMessage(msg: unknown, rawBytes?: number): boolean {
+  if (!isObj(msg) || (rawBytes !== undefined && rawBytes > 130_000)) return false;
+  if (!H({
+    requestId: (v) => typeof v === "string" && /^[a-f0-9]{32}$/.test(v),
+    runId: (v) => typeof v === "string", taskId: (v) => typeof v === "string",
+    runEpoch: (v) => typeof v === "number" && Number.isSafeInteger(v),
+    cwd: (v) => typeof v === "string", allowSubagents: B, args: isObj,
+  })(msg)) return false;
   if (msg.scopeKind === "main") {
-    return (
-      typeof msg.name === "string" && MAIN_BRAIN_TOOL_NAME_SET.has(msg.name) &&
-      typeof msg.conversationId === "number" && Number.isSafeInteger(msg.conversationId) && msg.conversationId >= 0 &&
-      typeof msg.turnToken === "string" && /^[a-zA-Z0-9:_-]{1,128}$/.test(msg.turnToken)
-    );
+    return E(MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) &&
+      typeof msg.turnToken === "string" && TOKEN_RE.test(msg.turnToken);
   }
-  return (
-    (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
-    msg.conversationId === undefined && msg.turnToken === undefined &&
-    typeof msg.name === "string" && EXTERNAL_TOOL_NAME_SET.has(msg.name)
-  );
+  return (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
+    msg.conversationId === undefined && msg.turnToken === undefined && E(EXTERNAL_AGENT_MCP_TOOL_NAMES)(msg.name);
 }
 
-export function isExternalAgentRequest(value: unknown): value is ExternalAgentRequest {
-  if (!object(value)) return false;
-  const fields: Record<string, string[]> = {
-    detect: ["operation", "kind", "executable"],
-    probe: ["operation", "binding", "modelId"],
-    quota: ["operation", "binding"],
-    run: ["operation", "binding", "taskId", "runEpoch", "requestId", "prompt", "developerInstructions", "attachments", "cwd", "workspaceMode", "modelId", "thinkingLevel", "serviceTier", "sessionId", "readOnly", "allowSubagents", "taskTools", "hasConnections", "memoryEnabled", "memoryMode", "projectId", "directoryId", "grantRevision", "timeoutMs", "mcpServers", "mainBrain"],
-    inspect: ["operation", "runId", "afterSequence", "compact", "ackReportIds"],
-    diff: ["operation", "taskId", "filePath"],
-    apply: ["operation", "taskId", "projectId", "directoryId", "grantRevision", "paths", "allowConflicts"],
-    cancel: ["operation", "runId"],
-    steer: ["operation", "runId", "prompt", "attachments"],
-    respond: ["operation", "runId", "permissionId", "choiceId"],
-    close: ["operation", "runId", "discardStaged"],
-  };
-  const allowed = fields[String(value.operation)];
-  if (!allowed || Object.keys(value).some((key) => !allowed.includes(key))) return false;
-  if (value.operation === "detect") return EXTERNAL_AGENT_KINDS.includes(value.kind as ExternalAgentKind) && optionalString(value.executable);
-  if (value.operation === "probe") return binding(value.binding) && optionalString(value.modelId, 512);
-  if (value.operation === "quota") return binding(value.binding);
-  if (value.operation === "diff") return id(value.taskId) && optionalString(value.filePath, 4096);
-  if (value.operation === "apply") {
-    return id(value.taskId) && id(value.projectId) && (value.directoryId === undefined || id(value.directoryId)) && (value.grantRevision === undefined || (Number.isSafeInteger(value.grantRevision) && Number(value.grantRevision) >= 1)) && (value.allowConflicts === undefined || typeof value.allowConflicts === "boolean") && (value.paths === undefined || (Array.isArray(value.paths) && value.paths.length <= 2000 && value.paths.every((p) => typeof p === "string" && p.length > 0 && p.length <= 4096 && !/[\x00]/.test(p))));
-  }
-  if (["inspect", "cancel", "close"].includes(String(value.operation))) {
-    return id(value.runId) && (value.afterSequence === undefined || (Number.isSafeInteger(value.afterSequence) && Number(value.afterSequence) >= 0)) && (value.compact === undefined || typeof value.compact === "boolean") && (value.ackReportIds === undefined || (Array.isArray(value.ackReportIds) && value.ackReportIds.length <= 32 && value.ackReportIds.every((item) => id(item)))) && (value.discardStaged === undefined || typeof value.discardStaged === "boolean");
-  }
-  if (value.operation === "steer") {
-    return (
-      id(value.runId) &&
-      typeof value.prompt === "string" &&
-      value.prompt.length > 0 &&
-      value.prompt.length <= 256_000 &&
-      !value.prompt.includes("\0") &&
-      (value.attachments === undefined ||
-        (Array.isArray(value.attachments) &&
-          value.attachments.length <= EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS &&
-          value.attachments.every(validInputAttachment)))
-    );
-  }
-  if (value.operation === "respond") return id(value.runId) && id(value.permissionId) && optionalString(value.choiceId, 200) && typeof value.choiceId === "string";
-  if (value.operation !== "run" || !binding(value.binding) || !id(value.taskId) || !id(value.requestId) || !Number.isSafeInteger(value.runEpoch) || Number(value.runEpoch) < 0 || typeof value.prompt !== "string" || value.prompt.length > 256_000 || typeof value.cwd !== "string" || !path.isAbsolute(value.cwd) || value.cwd.length > 8192 || /[\x00-\x1f\x7f]/.test(value.cwd) || typeof value.readOnly !== "boolean" || typeof value.allowSubagents !== "boolean" || !Number.isSafeInteger(value.timeoutMs) || Number(value.timeoutMs) < 1000 || Number(value.timeoutMs) > 86_400_000) {
-    return false;
-  }
-  if (value.developerInstructions !== undefined && (typeof value.developerInstructions !== "string" || value.developerInstructions.length > EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS || value.developerInstructions.includes("\0"))) {
-    return false;
-  }
-  if (value.attachments !== undefined && (!Array.isArray(value.attachments) || value.attachments.length > EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS || !value.attachments.every(validInputAttachment))) {
-    return false;
-  }
-  if ((value.taskTools !== undefined && typeof value.taskTools !== "boolean") || (value.hasConnections !== undefined && typeof value.hasConnections !== "boolean") || (value.memoryEnabled !== undefined && typeof value.memoryEnabled !== "boolean")) return false;
-  if (value.memoryMode !== undefined && value.memoryMode !== "hindsight" && value.memoryMode !== "builtin") return false;
-  if (value.workspaceMode !== undefined && !["staged", "direct", "read_only"].includes(String(value.workspaceMode))) return false;
-  if (!optionalString(value.modelId, 512) || !optionalString(value.thinkingLevel, 512) || !optionalString(value.serviceTier, 128) || !optionalString(value.sessionId, 512) || (value.projectId !== undefined && !id(value.projectId)) || (value.directoryId !== undefined && !id(value.directoryId)) || (value.grantRevision !== undefined && (!Number.isSafeInteger(value.grantRevision) || Number(value.grantRevision) < 1))) return false;
-  if (value.mainBrain !== undefined && !validMainBrainRunOptions(value.mainBrain)) return false;
-  // Only Env creates task-scoped MCP endpoints; arbitrary URLs/credentials are not accepted from control messages.
-  return value.mcpServers === undefined || (Array.isArray(value.mcpServers) && value.mcpServers.length === 0);
-}
+const req = (f: Record<string, Pred>) => H({ operation: S(16), ...f }, true);
+const REQ_SPECS: Record<string, Pred> = {
+  detect: req({ kind: isKind, executable: OS() }),
+  probe: req({ binding: okBinding, modelId: OS(512) }),
+  quota: req({ binding: okBinding }),
+  diff: req({ taskId: isSafeId, filePath: OS(4096) }),
+  apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: O(isSafeId), grantRevision: O(I(1)), allowConflicts: OB, paths: O(L(2000, noNull(4096))) }),
+  inspect: req({ runId: isSafeId, afterSequence: O(I(0)), compact: OB, ackReportIds: O(L(32, isSafeId)) }),
+  cancel: req({ runId: isSafeId }),
+  close: req({ runId: isSafeId, discardStaged: OB }),
+  steer: req({ runId: isSafeId, prompt: noNull(256_000), attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)) }),
+  respond: req({ runId: isSafeId, permissionId: isSafeId, choiceId: noNull(200) }),
+  run: req({
+    binding: okBinding, taskId: isSafeId, runEpoch: I(0), requestId: isSafeId, prompt: S(256_000, 0),
+    developerInstructions: O(noNull(EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS, 0)),
+    attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)),
+    cwd: absClean(8192), workspaceMode: O(E(["staged", "direct", "read_only"])),
+    modelId: OS(512), thinkingLevel: OS(512), serviceTier: OS(128), sessionId: OS(512),
+    readOnly: B, allowSubagents: B, taskTools: OB, hasConnections: OB, memoryEnabled: OB,
+    memoryMode: O(E(["hindsight", "builtin"])), projectId: O(isSafeId), directoryId: O(isSafeId),
+    grantRevision: O(I(1)), timeoutMs: I(1000, 86_400_000),
+    mcpServers: O((v) => Array.isArray(v) && v.length === 0), mainBrain: O(okMainBrain),
+  }),
+};
 
-export function isExternalAgentResponse(value: unknown): value is ExternalAgentResponse {
-  if (!object(value)) return false;
-  if (value.type === "detection") {
-    const detection = value.detection;
-    if (!object(detection) || !EXTERNAL_AGENT_KINDS.includes(detection.kind as ExternalAgentKind) || typeof detection.installed !== "boolean" || (detection.desktopAppInstalled !== undefined && typeof detection.desktopAppInstalled !== "boolean") || (detection.authenticated !== null && typeof detection.authenticated !== "boolean") || !Array.isArray(detection.models) || detection.models.length > 1000 || !optionalString(detection.executable) || !optionalString(detection.version, 200) || !optionalString(detection.error, 4000)) return false;
-    const capabilities = detection.capabilities;
-    if (!object(capabilities) || !["resume", "cancel", "models", "permissions", "collaboration"].every((key) => typeof capabilities[key] === "boolean") || !["native", "observed", "none"].includes(String(capabilities.terminalEvidence))) return false;
-    return detection.models.every((model) => object(model) && typeof model.id === "string" && model.id.length > 0 && model.id.length <= 4096 && typeof model.name === "string" && model.name.length <= 4096 && (model.isDefault === undefined || typeof model.isDefault === "boolean") && (model.effortCapability === undefined || model.effortCapability === "unknown" || model.effortCapability === "unsupported" || model.effortCapability === "supported") && (model.defaultServiceTier === undefined || (typeof model.defaultServiceTier === "string" && model.defaultServiceTier.length > 0 && model.defaultServiceTier.length <= 128)) && (model.efforts === undefined || (Array.isArray(model.efforts) && model.efforts.length <= 32 && model.efforts.every((effort) => typeof effort === "string" && effort.length > 0 && effort.length <= 64))) && (model.serviceTiers === undefined || (Array.isArray(model.serviceTiers) && model.serviceTiers.length <= 32 && model.serviceTiers.every((tier) => object(tier) && typeof tier.id === "string" && tier.id.length > 0 && tier.id.length <= 64 && (tier.name === undefined || (typeof tier.name === "string" && tier.name.length <= 128)) && (tier.description === undefined || (typeof tier.description === "string" && tier.description.length <= 512))))));
+export const isExternalAgentRequest = (v: unknown): v is ExternalAgentRequest =>
+  isObj(v) && typeof v.operation === "string" && Boolean(REQ_SPECS[v.operation]?.(v));
+
+const okModel = H({
+  id: S(4096), name: S(4096, 0), isDefault: OB, effortCapability: O(E(["unknown", "unsupported", "supported"])),
+  defaultServiceTier: O(S(128)), efforts: O(L(32, S(64))),
+  serviceTiers: O(L(32, H({ id: S(64), name: O(S(128, 0)), description: O(S(512, 0)) }))),
+});
+const okDetection = H({
+  kind: isKind, installed: B, desktopAppInstalled: OB,
+  authenticated: (v) => v === null || typeof v === "boolean",
+  executable: OS(), version: OS(200), error: OS(4000), models: L(1000, okModel),
+  capabilities: H({ resume: B, cancel: B, models: B, permissions: B, collaboration: B, terminalEvidence: E(["native", "observed", "none"]) }),
+});
+const okRun = H({
+  id: isSafeId, taskId: isSafeId, runEpoch: I(0), kind: isKind,
+  state: E(["starting", "running", "waiting", "completed", "failed", "cancelled", "uncertain"]),
+  text: S(256_000, 0), streamingThinking: O(S(128_000, 0)),
+  events: (v) => Array.isArray(v) && v.length <= 401,
+  permissions: L(64, H({ id: isSafeId, title: S(4000, 0), choices: L(20, H({ id: S(200), label: S(500, 0) }), 1) })),
+  nextSequence: I(1), quiescent: OB, sessionId: OS(512), stagedCwd: OS(8192), scratchNotesDir: OS(8192),
+  stagedDiff: O(okDiff), uncertainReason: O(E(["timeout", "disconnect", "env_restart", "closed"])),
+  phase: O(E(["starting", "investigating", "editing", "verifying", "responding", "waiting_permission"])),
+  touchedFiles: O(paths(25, 1024)),
+  readOnlyViolation: O(H({ mutatedPaths: paths(50), totalCount: I(1), discardedFromClone: B })),
+  pendingReports: O(L(16, okReport)), latestQuota: O(isValidQuotaProbeResult),
+  contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), error: OS(4000),
+});
+const okEvType = E(["message", "thought", "tool", "permission", "state", "error"]);
+
+export function isExternalAgentResponse(v: unknown): v is ExternalAgentResponse {
+  if (!isObj(v)) return false;
+  if (v.type === "detection") return okDetection(v.detection);
+  if (v.type === "quota") return H({ type: S(16), quota: isValidQuotaProbeResult }, true)(v);
+  if (v.type === "diff") return isObj(v.diff) && S(256_000, 0)(v.diff.diff) && OS(4096)(v.diff.filteredPath) && okDiff(v.diff);
+  if (v.type === "apply") return H({ cleanedUp: B, appliedAdded: paths(), appliedModified: paths(), appliedDeleted: paths() })(v.applied);
+  if (v.type !== "run" || !okRun(v.run)) return false;
+  const r = v.run as Record<string, unknown>;
+  let prev = 0;
+  for (const ev of r.events as unknown[]) {
+    if (!isObj(ev) || !I(prev + 1, Number(r.nextSequence) - 1)(ev.sequence) || !F()(ev.at) ||
+      !okEvType(ev.type) || !S(16_000, 0)(ev.text)) return false;
+    prev = Number(ev.sequence);
   }
-  if (value.type === "quota") {
-    if (Object.keys(value).some((key) => key !== "type" && key !== "quota")) return false;
-    return isValidQuotaProbeResult(value.quota);
-  }
-  if (value.type === "diff") {
-    const d = value.diff;
-    return object(d) && typeof d.diff === "string" && d.diff.length <= 256_000 && optionalString(d.filteredPath, 4096) && validDiffSummary(d);
-  }
-  if (value.type === "apply") {
-    const applied = value.applied;
-    return object(applied) && typeof applied.cleanedUp === "boolean" && ["appliedAdded", "appliedModified", "appliedDeleted"].every((key) => Array.isArray(applied[key]) && (applied[key] as unknown[]).length <= 5000 && (applied[key] as unknown[]).every((item) => typeof item === "string" && item.length > 0 && item.length <= 4096));
-  }
-  if (value.type !== "run" || !object(value.run)) return false;
-  const run = value.run;
-  if (!id(run.id) || !id(run.taskId) || !Number.isSafeInteger(run.runEpoch) || Number(run.runEpoch) < 0 || !EXTERNAL_AGENT_KINDS.includes(run.kind as ExternalAgentKind) || !["starting", "running", "waiting", "completed", "failed", "cancelled", "uncertain"].includes(String(run.state)) || typeof run.text !== "string" || run.text.length > 256_000 || (run.streamingThinking !== undefined && (typeof run.streamingThinking !== "string" || run.streamingThinking.length > 128_000)) || !Array.isArray(run.events) || run.events.length > 401 || !Array.isArray(run.permissions) || run.permissions.length > 64 || !Number.isSafeInteger(run.nextSequence) || Number(run.nextSequence) < 1 || (run.quiescent !== undefined && typeof run.quiescent !== "boolean") || !optionalString(run.sessionId, 512) || !optionalString(run.stagedCwd, 8192) || !optionalString(run.scratchNotesDir, 8192) || (run.stagedDiff !== undefined && !validDiffSummary(run.stagedDiff)) || (run.uncertainReason !== undefined && !UNCERTAIN_REASONS.has(run.uncertainReason as ExternalAgentUncertainReason)) || (run.phase !== undefined && !WORKER_PHASES.has(run.phase as WorkerExecutionPhase)) || (run.touchedFiles !== undefined && !validPathList(run.touchedFiles, 25, 1024)) || (run.readOnlyViolation !== undefined && !validReadOnlyViolation(run.readOnlyViolation)) || (run.pendingReports !== undefined && (!Array.isArray(run.pendingReports) || run.pendingReports.length > 16 || !run.pendingReports.every(validPendingReport))) || (run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota)) || (run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage)) || !optionalString(run.activeSessionMode, 128) || !optionalString(run.error, 4000)) return false;
-  let previous = 0;
-  for (const event of run.events) {
-    if (!object(event) || !Number.isSafeInteger(event.sequence) || Number(event.sequence) <= previous || Number(event.sequence) >= Number(run.nextSequence) || !Number.isFinite(event.at) || !["message", "thought", "tool", "permission", "state", "error"].includes(String(event.type)) || typeof event.text !== "string" || event.text.length > 16_000) return false;
-    previous = Number(event.sequence);
-  }
-  return run.permissions.every((permission) => object(permission) && id(permission.id) && typeof permission.title === "string" && permission.title.length <= 4000 && Array.isArray(permission.choices) && permission.choices.length > 0 && permission.choices.length <= 20 && permission.choices.every((choice) => object(choice) && typeof choice.id === "string" && choice.id.length > 0 && choice.id.length <= 200 && typeof choice.label === "string" && choice.label.length <= 500));
+  return true;
 }
 
 export function normalizeExternalImageMimeType(raw: string): ExternalImageMimeType | undefined {
-  const cleaned = raw.trim().toLowerCase().split(";")[0]?.trim() ?? "";
-  const normalized = cleaned === "image/jpg" ? "image/jpeg" : cleaned;
-  return INLINE_IMAGE_MIMES.has(normalized as ExternalImageMimeType) ? normalized as ExternalImageMimeType : undefined;
+  const c = raw.trim().toLowerCase().split(";")[0]?.trim() ?? "";
+  const n = c === "image/jpg" ? "image/jpeg" : c;
+  return IMAGE_MIMES.has(n as ExternalImageMimeType) ? (n as ExternalImageMimeType) : undefined;
 }
 
 export function prependKuloInstructions(developerInstructions: string | undefined, prompt: string): string {
-  const trimmed = developerInstructions?.trim();
-  if (!trimmed) return prompt;
-  return `<kulo_instructions>\n${trimmed}\n</kulo_instructions>\n\n${prompt}`;
+  const t = developerInstructions?.trim();
+  return t ? `<kulo_instructions>\n${t}\n</kulo_instructions>\n\n${prompt}` : prompt;
 }
 
 export interface ResolvedExternalImage {
-  name: string;
-  mimeType: ExternalImageMimeType;
-  path: string;
-  size: number;
-  base64?: string;
+  name: string; mimeType: ExternalImageMimeType; path: string; size: number; base64?: string;
 }
 
-function isWithinDir(candidate: string, root: string): boolean {
-  const rel = path.relative(root, candidate);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
-
-function hasSymlinkUnderRoot(rawPath: string, expectedInputsDir: string): boolean {
-  const resolvedRoot = path.resolve(expectedInputsDir);
-  const resolvedTarget = path.resolve(rawPath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
+function hasSymlinkUnderRoot(rawPath: string, expectedDir: string): boolean {
+  const root = path.resolve(expectedDir), rel = path.relative(root, path.resolve(rawPath));
   if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
-  let cursor = resolvedRoot;
-  for (const segment of rel.split(path.sep)) {
-    cursor = path.join(cursor, segment);
-    try {
-      if (fs.lstatSync(cursor).isSymbolicLink()) return true;
-    } catch {
-      return true;
-    }
+  let cur = root;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    try { if (fs.lstatSync(cur).isSymbolicLink()) return true; } catch { return true; }
   }
   return false;
 }
 
-/**
- * Runtime-only attachment resolution for external drivers.
- * Checks lstatSync (rejecting symlinks) BEFORE canonicalExecutionPath containment, then opens a
- * controlled fd to verify regular file size and optional sha256 snapshot digest.
- */
-export function resolveSafeExternalImages(options: {
-  attachments?: readonly ExternalAgentInputAttachment[];
-  expectedInputsDir?: string;
+/** Runtime-only attachment resolution rejecting symlinks before containment and verifying fd size/sha256. */
+export function resolveSafeExternalImages(opts: {
+  attachments?: readonly ExternalAgentInputAttachment[]; expectedInputsDir?: string;
   overlapsProtected?: (canonicalPath: string) => boolean;
-  maxCount: number;
-  maxFileBytes: number;
-  maxTotalBytes: number;
-  readBytes: boolean;
+  maxCount: number; maxFileBytes: number; maxTotalBytes: number; readBytes: boolean;
   onSkip?: (reason: string) => void;
 }): ResolvedExternalImage[] {
-  const { attachments, expectedInputsDir, overlapsProtected, maxCount, maxFileBytes, maxTotalBytes, readBytes, onSkip } = options;
-  if (!attachments?.length || !expectedInputsDir || maxCount <= 0) return [];
-  let canonicalRoot: string;
-  try {
-    if (!fs.existsSync(expectedInputsDir)) return [];
-    canonicalRoot = canonicalExecutionPath(expectedInputsDir);
-  } catch {
-    return [];
-  }
+  const { attachments, expectedInputsDir: dir, overlapsProtected, maxCount, maxFileBytes, maxTotalBytes, readBytes, onSkip } = opts;
+  if (!attachments?.length || !dir || maxCount <= 0 || !fs.existsSync(dir)) return [];
+  let root: string;
+  try { root = canonicalExecutionPath(dir); } catch { return []; }
 
-  const results: ResolvedExternalImage[] = [];
-  const seenPaths = new Set<string>();
-  let totalBytes = 0;
-
+  const out: ResolvedExternalImage[] = [], seen = new Set<string>();
+  let total = 0;
   for (const item of attachments) {
     const mimeType = normalizeExternalImageMimeType(item.mimeType);
     if (!mimeType) continue;
-    if (results.length >= maxCount) {
-      onSkip?.(`Skipped inline image "${item.name}": exceeds max inline image count (${maxCount}); path remains listed.`);
-      continue;
-    }
-    const rawPath = item.path;
-    if (!path.isAbsolute(rawPath) || /[\x00-\x1f\x7f]/.test(rawPath)) {
-      onSkip?.(`Skipped inline image "${item.name}": invalid path.`);
-      continue;
-    }
-    let rawStat: fs.Stats;
+    const skip = (m: string) => onSkip?.(`Skipped image "${item.name}": ${m}`);
+    if (out.length >= maxCount) { skip(`max ${maxCount} inline images`); continue; }
+    if (!path.isAbsolute(item.path) || CTRL_RE.test(item.path)) { skip("invalid path"); continue; }
+    let canon: string;
     try {
-      rawStat = fs.lstatSync(rawPath);
-    } catch {
-      onSkip?.(`Skipped inline image "${item.name}": file unavailable on execution device.`);
-      continue;
-    }
-    if (!rawStat.isFile() || rawStat.isSymbolicLink() || hasSymlinkUnderRoot(rawPath, expectedInputsDir)) {
-      onSkip?.(`Skipped inline image "${item.name}": symlinks and non-regular files are not allowed.`);
-      continue;
-    }
-    let canonical: string;
-    try {
-      canonical = canonicalExecutionPath(rawPath);
-    } catch {
-      onSkip?.(`Skipped inline image "${item.name}": path could not be resolved.`);
-      continue;
-    }
-    if (!isWithinDir(canonical, canonicalRoot) || overlapsProtected?.(canonical)) {
-      onSkip?.(`Skipped inline image "${item.name}": path lies outside authorized task inputs.`);
-      continue;
-    }
-    if (seenPaths.has(canonical)) continue;
+      const st0 = fs.lstatSync(item.path);
+      if (!st0.isFile() || st0.isSymbolicLink() || hasSymlinkUnderRoot(item.path, dir)) { skip("symlinks or non-files disallowed"); continue; }
+      canon = canonicalExecutionPath(item.path);
+    } catch { skip("file unavailable"); continue; }
+    if (!isWithinCanonicalDir(canon, root) || overlapsProtected?.(canon)) { skip("outside authorized task inputs"); continue; }
+    if (seen.has(canon)) continue;
     let fd: number | undefined;
     try {
-      fd = fs.openSync(canonical, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size <= 0) {
-        onSkip?.(`Skipped inline image "${item.name}": empty or non-regular file.`);
-        continue;
-      }
-      if (item.size !== undefined && stat.size !== item.size) {
-        onSkip?.(`Skipped inline image "${item.name}": size mismatch with dispatched snapshot.`);
-        continue;
-      }
-      if (stat.size > maxFileBytes || totalBytes + stat.size > maxTotalBytes) {
-        onSkip?.(`Skipped inline image "${item.name}": exceeds inline byte budget; path remains listed.`);
-        continue;
-      }
+      fd = fs.openSync(canon, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size <= 0) { skip("empty or non-file"); continue; }
+      if (item.size !== undefined && st.size !== item.size) { skip("size mismatch"); continue; }
+      if (st.size > maxFileBytes || total + st.size > maxTotalBytes) { skip("exceeds byte budget"); continue; }
       let base64: string | undefined;
       if (readBytes || item.sha256) {
-        const buffer = Buffer.alloc(stat.size);
-        let offset = 0;
-        while (offset < stat.size) {
-          const n = fs.readSync(fd, buffer, offset, stat.size - offset, offset);
-          if (n <= 0) break;
-          offset += n;
-        }
-        const bytes = offset === stat.size ? buffer : buffer.subarray(0, offset);
-        if (bytes.byteLength !== stat.size) {
-          onSkip?.(`Skipped inline image "${item.name}": truncated read.`);
-          continue;
-        }
-        if (item.sha256) {
-          const digest = createHash("sha256").update(bytes).digest("hex");
-          if (digest !== item.sha256) {
-            onSkip?.(`Skipped inline image "${item.name}": digest mismatch with dispatched snapshot.`);
-            continue;
-          }
-        }
-        if (readBytes) base64 = bytes.toString("base64");
+        const buf = Buffer.alloc(st.size);
+        let off = 0;
+        for (let n = 1; off < st.size && n > 0; off += n) n = fs.readSync(fd, buf, off, st.size - off, off);
+        if (off !== st.size) { skip("truncated read"); continue; }
+        if (item.sha256 && sha256(buf) !== item.sha256) { skip("digest mismatch"); continue; }
+        if (readBytes) base64 = buf.toString("base64");
       }
-      seenPaths.add(canonical);
-      totalBytes += stat.size;
-      results.push({
-        name: item.name,
-        mimeType,
-        path: canonical,
-        size: stat.size,
-        ...(base64 !== undefined ? { base64 } : {}),
-      });
-    } catch {
-      onSkip?.(`Skipped inline image "${item.name}": unreadable snapshot.`);
-    } finally {
-      if (fd !== undefined) {
-        try { fs.closeSync(fd); } catch { /* ignore */ }
-      }
-    }
+      seen.add(canon); total += st.size;
+      out.push({ name: item.name, mimeType, path: canon, size: st.size, ...(base64 !== undefined ? { base64 } : {}) });
+    } catch { skip("unreadable"); }
+    finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } } }
   }
-
-  return results;
+  return out;
 }
 
-export function buildAcpPromptBlocks(options: {
-  promptText: string;
-  supportsImage: boolean;
-  attachments?: readonly ExternalAgentInputAttachment[];
-  expectedInputsDir?: string;
-  overlapsProtected?: (canonicalPath: string) => boolean;
-  onSkip?: (reason: string) => void;
+export const resolveDriverImages = (
+  ctx: { attachments?: readonly ExternalAgentInputAttachment[]; inputsDir?: string; overlapsProtected?: (p: string) => boolean; event: (t: "state", m: string) => void },
+  maxFileBytes: number, maxTotalBytes: number, readBytes: boolean,
+): ResolvedExternalImage[] => resolveSafeExternalImages({
+  attachments: ctx.attachments, expectedInputsDir: ctx.inputsDir, overlapsProtected: ctx.overlapsProtected,
+  maxCount: 4, maxFileBytes, maxTotalBytes, readBytes, onSkip: (r) => ctx.event("state", r),
+});
+
+export function buildAcpPromptBlocks(opts: {
+  promptText: string; supportsImage: boolean; attachments?: readonly ExternalAgentInputAttachment[];
+  expectedInputsDir?: string; overlapsProtected?: (canonicalPath: string) => boolean; onSkip?: (reason: string) => void;
 }): Array<Record<string, unknown>> {
-  const blocks: Array<Record<string, unknown>> = [{ type: "text", text: options.promptText }];
-  if (options.supportsImage && options.attachments?.length) {
-    // Keep combined base64 payload safely under ExternalAgentRpc's 8 MiB inbound replay frame cap.
-    const images = resolveSafeExternalImages({
-      attachments: options.attachments,
-      expectedInputsDir: options.expectedInputsDir,
-      overlapsProtected: options.overlapsProtected,
-      maxCount: 4,
-      maxFileBytes: 3 * 1024 * 1024,
-      maxTotalBytes: 4 * 1024 * 1024,
-      readBytes: true,
-      onSkip: options.onSkip,
-    });
-    for (const img of images) {
+  const blocks: Array<Record<string, unknown>> = [{ type: "text", text: opts.promptText }];
+  if (opts.supportsImage && opts.attachments?.length) {
+    for (const img of resolveDriverImages({
+      attachments: opts.attachments, inputsDir: opts.expectedInputsDir, overlapsProtected: opts.overlapsProtected,
+      event: (_t, r) => opts.onSkip?.(r),
+    }, 3 * 1024 * 1024, 4 * 1024 * 1024, true)) {
       blocks.push({ type: "image", mimeType: img.mimeType, data: img.base64! });
     }
   }

@@ -1,889 +1,826 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
-import { EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_QUOTA_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, isBundledClaudeSdkExecutable, isPersonalExternalAgentKind, isQuotaSupportedExternalAgentKind, normalizeExternalContextUsage, validateCustomAcpArgs, type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentContextUsage, type ExternalAgentDetection, type ExternalAgentKind, type ExternalAgentPendingReport, type ExternalAgentPendingReportFile, type ExternalAgentQuotaProbeResult, type ExternalAgentRequest, type ExternalAgentResponse, type ExternalAgentRun, type ExternalAgentUncertainReason, type ExternalWorkspaceMode, type WorkerExecutionPhase } from "@kulo/protocol";
-import { canonicalExecutionPath } from "./isolation.js";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import {
+  EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY, EXTERNAL_AGENT_QUOTA_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY,
+  isBundledClaudeSdkExecutable, isPersonalExternalAgentKind, isQuotaSupportedExternalAgentKind,
+  normalizeExternalContextUsage, validateCustomAcpArgs,
+  type ExecutionTrustMode, type ExternalAgentBinding, type ExternalAgentDetection, type ExternalAgentKind,
+  type ExternalAgentPendingReport, type ExternalAgentPendingReportFile, type ExternalAgentQuotaProbeResult,
+  type ExternalAgentRequest, type ExternalAgentResponse, type ExternalAgentRun,
+  type ExternalAgentUncertainReason, type ExternalWorkspaceMode, type WorkerExecutionPhase,
+} from "@kulo/protocol";
+import { canonicalExecutionPath as canon } from "./isolation.js";
+import { ensurePrivateDir as privDir, isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
 import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-supervisor.js";
 import { ProjectDirectoryRegistry } from "./project-directories.js";
 import { getAcpFlavor, isAcpAuthRequiredError, probeGrokQuota, type GrokQuotaCliRunner } from "./external-agent-acp.js";
-import { augmentedNativePath, connectAcp, connectCodex, createExternalPipeFactory, externalCapabilities, externalRuntimePaths, nativeAgentEnvironment, primeLoginShellPath, probeCodexQuota, resolveExternalExecutable, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
+import {
+  augmentedNativePath, connectAcp, connectCodex, createExternalPipeFactory, externalCapabilities,
+  externalRuntimePaths, nativeAgentEnvironment, primeLoginShellPath, probeCodexQuota,
+  resolveExternalExecutable, type ExternalDriver, type ExternalDriverContext,
+} from "./external-agent-drivers.js";
 import { connectGrok, detectGrok } from "./external-agent-grok.js";
 import { connectClaude, probeClaudeQuota } from "./external-agent-claude.js";
-import { startExternalAgentMcp, type ExternalAgentMcpInvocation, type ExternalAgentMcpServer } from "./external-agent-mcp.js";
+import { startExternalAgentMcp, type ExternalAgentMcpInvocation, type ExternalAgentMcpServer, type MainBrainMcpInvocation, type MainBrainMcpServer } from "./loopback-mcp-server.js";
 import { ensureMainBrainIsolationDirs, launchMainBrainAcpTurn } from "./main-brain-acp-host.js";
-import type { MainBrainMcpInvocation, MainBrainMcpServer } from "./main-brain-mcp.js";
-import { isValidQuotaProbeResult, mergeQuotaProbeResults, sanitizeQuotaError } from "./external-agent-quota.js";
-import type { ExternalAgentPipeFactory } from "./external-agent-rpc.js";
+import { isValidQuotaProbeResult, mergeQuotaProbeResults, quotaStatus, sanitizeQuotaError } from "./external-agent-quota.js";
+import { cleanupPipe, CTRL_RE, errMsg, isObj, isSafeId, runBoundedProcess, sha256, waitUntil, type ExternalAgentPipeFactory } from "./external-agent-rpc.js";
 import { isExternalAgentRequest, isExternalAgentResponse, isValidExternalContextUsage } from "./external-agent-validation.js";
-import { preserveWindowsCoreEnv, resolveCrossPlatformSpawn } from "./platform-process.js";
+import { preserveWindowsCoreEnv } from "./platform-process.js";
 import { SAFE_HOST_GIT_ARGS, applyStagedChanges, cloneStagedWorkspace, computeStagedDiff, safeHostGitEnv, type WorkspaceManifest } from "./staged-workspace.js";
 import { EnvSecretCache, RunReceiptPersister, redactWithKnownSecrets } from "./external-agent-persist.js";
 
 export { isExternalAgentRequest, isExternalAgentResponse };
 export const EXTERNAL_AGENT_NODE_CAPABILITIES = [
-  "external-agents",
-  EXTERNAL_AGENT_QUOTA_CAPABILITY,
-  EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY,
-  EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
+  "external-agents", EXTERNAL_AGENT_QUOTA_CAPABILITY, EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, EXTERNAL_AGENT_MEMORY_MODE_CAPABILITY,
 ] as const;
+export type ExternalAgentToolPayload = ExternalAgentMcpInvocation | MainBrainMcpInvocation;
+export type ExternalAgentToolHandler = (inv: ExternalAgentToolPayload & { envId: string }) => Promise<unknown>;
+export type MainBrainToolHandler = (inv: MainBrainMcpInvocation & { envId: string }) => Promise<unknown>;
+export interface ClaudeAuthStatusProbe { loggedIn: boolean | null; authMethod?: string; apiProvider?: string; }
 
-export type ExternalAgentToolPayload=ExternalAgentMcpInvocation|MainBrainMcpInvocation;
-export type ExternalAgentToolHandler=(invocation:ExternalAgentToolPayload & {envId:string})=>Promise<unknown>;
-export type MainBrainToolHandler=(invocation:MainBrainMcpInvocation & {envId:string})=>Promise<unknown>;
-type RunRequest=Extract<ExternalAgentRequest,{operation:"run"}>;
-type DirectReadOnlySnapshot =
-  | { kind: "git"; entries: Map<string, string> }
-  | { kind: "stat"; files: Map<string, string> }
-  | { kind: "skipped" };
-interface StoredStagedTask {version:1;taskId:string;projectId?:string;sourceDir:string;stagedDir:string;scratchNotesDir:string;workspaceMode:ExternalWorkspaceMode;baseline:WorkspaceManifest;appliedAt?:number}
-interface StoredRun {version:1;managedProcesses?:boolean;fingerprint:string;cwd:string;executionCwd?:string;workspaceMode?:ExternalWorkspaceMode;scratchNotesDir?:string;executable:string;projectId?:string;directoryId?:string;grantRevision?:number;readOnly:boolean;pendingReports?:ExternalAgentPendingReport[];run:ExternalAgentRun}
-interface LiveRun {stored:StoredRun;deadline?:number;lastHeartbeatAt?:number;driver?:ExternalDriver;mcp?:ExternalAgentMcpServer|MainBrainMcpServer;submitted:boolean;launched?:boolean;readOnlyBeforeSnapshot?:DirectReadOnlySnapshot;cleanups?:Array<()=>Promise<boolean>>;terminalWaiters?:Set<()=>void>;driverWaiters?:Set<()=>void>;timer?:NodeJS.Timeout;permissions:Map<string,{choices:Set<string>;resolve:(value:string)=>void}>;eventBytes:number[];totalEventBytes:number;settling?:Promise<boolean>}
-const READ_ONLY_SNAPSHOT_MAX_FILES = 10_000;
-const READ_ONLY_IGNORED_DIRS = new Set([".git", ".kulo-env", "node_modules", ".DS_Store", "dist", "coverage", "target", ".next", ".nuxt", ".turbo", ".parcel-cache", ".vite", ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__", ".venv"]);
-const READ_ONLY_IGNORED_SUFFIXES = [".tsbuildinfo", ".pyc", ".pyo"];
-function object(value:unknown):value is Record<string,unknown>{return !!value&&typeof value==="object"&&!Array.isArray(value);}
-function id(value:unknown):value is string{return typeof value==="string"&&/^[a-zA-Z0-9:_.-]{1,200}$/.test(value)&&!["__proto__","constructor","prototype"].includes(value);}
-function isIgnoredReadOnlyPath(relPosix:string,scratchRel?:string):boolean{
-  if(scratchRel&&(relPosix===scratchRel||relPosix.startsWith(`${scratchRel}/`)))return true;
-  const parts=relPosix.split("/");
-  if(parts.some(seg=>READ_ONLY_IGNORED_DIRS.has(seg)))return true;
-  const base=parts[parts.length-1]??"";
-  return READ_ONLY_IGNORED_SUFFIXES.some(suffix=>base.endsWith(suffix));
+type Kind = ExternalAgentKind; type Bind = ExternalAgentBinding; type Det = ExternalAgentDetection;
+type Run = ExternalAgentRun; type Quota = ExternalAgentQuotaProbeResult; type Report = ExternalAgentPendingReport;
+type RunRequest = Extract<ExternalAgentRequest, { operation: "run" }>;
+type RoSnap = { kind: "git" | "stat"; entries: Map<string, string> } | { kind: "skipped" };
+
+interface StoredStagedTask {
+  version: 1; taskId: string; projectId?: string; sourceDir: string; stagedDir: string;
+  scratchNotesDir: string; workspaceMode: ExternalWorkspaceMode; baseline: WorkspaceManifest; appliedAt?: number;
 }
-function scratchRelativeToCwd(cwd:string,scratchNotesDir?:string):string|undefined{
-  if(!scratchNotesDir)return undefined;
-  try{
-    const root=fs.existsSync(cwd)?fs.realpathSync(cwd):path.resolve(cwd);
-    const scratch=fs.existsSync(scratchNotesDir)?fs.realpathSync(scratchNotesDir):path.resolve(scratchNotesDir);
-    const rel=path.relative(root,scratch);
-    if(!rel||rel===".."||rel.startsWith(`..${path.sep}`)||path.isAbsolute(rel))return undefined;
-    return rel.split(path.sep).join("/");
-  }catch{return undefined;}
+interface StoredRun {
+  version: 1; managedProcesses?: boolean; fingerprint: string; cwd: string; executionCwd?: string;
+  workspaceMode?: ExternalWorkspaceMode; scratchNotesDir?: string; executable: string; projectId?: string;
+  directoryId?: string; grantRevision?: number; readOnly: boolean; pendingReports?: Report[]; run: Run;
 }
-function parseGitPorcelainStatus(stdout:string,scratchRel?:string):Map<string,string>{
-  const map=new Map<string,string>();
-  for(const rawLine of stdout.split(/\r?\n/)){
-    if(rawLine.length<4)continue;
-    const status=rawLine.slice(0,2);
-    let filePath=rawLine.slice(3).trim();
-    const renameIdx=filePath.lastIndexOf(" -> ");
-    if(renameIdx>=0)filePath=filePath.slice(renameIdx+4);
-    if(filePath.startsWith('"')&&filePath.endsWith('"'))filePath=filePath.slice(1,-1);
-    const relPosix=filePath.replace(/\\/g,"/");
-    if(!relPosix||isIgnoredReadOnlyPath(relPosix,scratchRel))continue;
-    map.set(relPosix,status);
+interface LiveRun {
+  stored: StoredRun; deadline?: number; lastHb?: number; driver?: ExternalDriver;
+  mcp?: ExternalAgentMcpServer | MainBrainMcpServer; submitted: boolean; launched?: boolean;
+  roBefore?: RoSnap; cleanups?: Array<() => Promise<boolean>>;
+  termW?: Set<() => void>; drvW?: Set<() => void>; timer?: NodeJS.Timeout;
+  perms: Map<string, { choices: Set<string>; resolve: (v: string) => void }>;
+  evBytes: number[]; evBytesTotal: number; settling?: Promise<boolean>;
+}
+
+const RO_IGNORED = new Set(".git .kulo-env node_modules .DS_Store dist coverage target .next .nuxt .turbo .parcel-cache .vite .pytest_cache .mypy_cache .ruff_cache __pycache__ .venv".split(" "));
+const CLAUDE_AUTH_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
+const TERMINAL = new Set<Run["state"]>(["completed", "failed", "cancelled", "uncertain"]);
+const isTerm = (s: Run["state"]) => TERMINAL.has(s);
+const safeSeg = (id: string) => id.replace(/[^A-Za-z0-9._-]/g, "_");
+const runCleanups = (cs?: Array<() => Promise<boolean>>) =>
+  cs?.length ? Promise.all(cs.map((c) => c().catch(() => false))).then((r) => r.every(Boolean)) : Promise.resolve(false);
+const isIgnoredRo = (rel: string, scratch?: string) => {
+  if (scratch && (rel === scratch || rel.startsWith(`${scratch}/`))) return true;
+  const p = rel.split("/");
+  return p.some((s) => RO_IGNORED.has(s)) || [".tsbuildinfo", ".pyc", ".pyo"].some((x) => (p.at(-1) ?? "").endsWith(x));
+};
+
+function captureRoSnapshot(cwd: string, scratchDir?: string): RoSnap {
+  let scratchRel: string | undefined;
+  if (scratchDir) {
+    try {
+      const r = path.relative(fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd), fs.existsSync(scratchDir) ? fs.realpathSync(scratchDir) : path.resolve(scratchDir));
+      if (r && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r)) scratchRel = r.split(path.sep).join("/");
+    } catch { /* ignore */ }
   }
-  return map;
-}
-function captureDirectReadOnlySnapshot(cwd:string,scratchNotesDir?:string):DirectReadOnlySnapshot{
-  const scratchRel=scratchRelativeToCwd(cwd,scratchNotesDir);
-  if(fs.existsSync(path.join(cwd,".git"))){
-    const res=spawnSync("git",[...SAFE_HOST_GIT_ARGS,"-C",cwd,"status","--porcelain=v1","-uall"],{encoding:"utf8",env:safeHostGitEnv(),timeout:10_000,maxBuffer:4*1024*1024});
-    if(!res.error&&res.status===0){
-      return{kind:"git",entries:parseGitPorcelainStatus(res.stdout,scratchRel)};
+  const entries = new Map<string, string>();
+  if (fs.existsSync(path.join(cwd, ".git"))) {
+    const res = spawnSync("git", [...SAFE_HOST_GIT_ARGS, "-C", cwd, "status", "--porcelain=v1", "-uall"], { encoding: "utf8", env: safeHostGitEnv(), timeout: 10_000, maxBuffer: 4 * 1024 * 1024 });
+    if (!res.error && res.status === 0) {
+      for (const line of res.stdout.split(/\r?\n/)) {
+        if (line.length < 4) continue;
+        let fp = line.slice(3).trim();
+        const ren = fp.lastIndexOf(" -> "); if (ren >= 0) fp = fp.slice(ren + 4);
+        if (fp.startsWith('"') && fp.endsWith('"')) fp = fp.slice(1, -1);
+        const rel = fp.replace(/\\/g, "/");
+        if (rel && !isIgnoredRo(rel, scratchRel)) entries.set(rel, line.slice(0, 2));
+      }
+      return { kind: "git", entries };
     }
   }
-  const files=new Map<string,string>();
-  let exceeded=false;
-  const walk=(dir:string,relDir:string)=>{
-    if(exceeded)return;
-    let entries:fs.Dirent[];
-    try{entries=fs.readdirSync(dir,{withFileTypes:true});}catch{return;}
-    for(const entry of entries){
-      if(exceeded)return;
-      const rel=relDir?`${relDir}/${entry.name}`:entry.name;
-      if(isIgnoredReadOnlyPath(rel,scratchRel))continue;
-      const full=path.join(dir,entry.name);
-      let stat:fs.Stats;
-      try{stat=fs.lstatSync(full);}catch{continue;}
-      if(stat.isDirectory()&&!stat.isSymbolicLink()){
-        walk(full,rel);
-      }else if(stat.isFile()||stat.isSymbolicLink()){
-        if(files.size>=READ_ONLY_SNAPSHOT_MAX_FILES){exceeded=true;return;}
-        files.set(rel,stat.isSymbolicLink()?`symlink:${fs.readlinkSync(full)}`:`${stat.size}:${Math.trunc(stat.mtimeMs)}`);
+  let exceeded = false;
+  const walk = (dir: string, relDir: string) => {
+    let list: fs.Dirent[];
+    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of list) {
+      if (exceeded) return;
+      const rel = relDir ? `${relDir}/${e.name}` : e.name, full = path.join(dir, e.name);
+      if (isIgnoredRo(rel, scratchRel)) continue;
+      let st: fs.Stats; try { st = fs.lstatSync(full); } catch { continue; }
+      if (st.isDirectory() && !st.isSymbolicLink()) walk(full, rel);
+      else if (st.isFile() || st.isSymbolicLink()) {
+        if (entries.size >= 10_000) { exceeded = true; return; }
+        entries.set(rel, st.isSymbolicLink() ? `symlink:${fs.readlinkSync(full)}` : `${st.size}:${Math.trunc(st.mtimeMs)}`);
       }
     }
   };
-  walk(cwd,"");
-  return exceeded?{kind:"skipped"}:{kind:"stat",files};
+  walk(cwd, "");
+  return exceeded ? { kind: "skipped" } : { kind: "stat", entries };
 }
-function diffDirectReadOnlySnapshot(before:DirectReadOnlySnapshot,cwd:string,scratchNotesDir?:string):string[]{
-  if(before.kind==="skipped")return[];
-  const after=captureDirectReadOnlySnapshot(cwd,scratchNotesDir);
-  if(after.kind!==before.kind)return[];
-  const mutated:string[]=[];
-  if(before.kind==="git"&&after.kind==="git"){
-    const keys=new Set([...before.entries.keys(),...after.entries.keys()]);
-    for(const key of keys){
-      if(before.entries.get(key)!==after.entries.get(key))mutated.push(key);
-    }
-  }else if(before.kind==="stat"&&after.kind==="stat"){
-    const keys=new Set([...before.files.keys(),...after.files.keys()]);
-    for(const key of keys){
-      if(before.files.get(key)!==after.files.get(key))mutated.push(key);
-    }
+
+function inferPhase(type: Run["events"][number]["type"], text: string, hasPerms: boolean, cur?: WorkerExecutionPhase): WorkerExecutionPhase {
+  if (hasPerms || type === "permission") return "waiting_permission";
+  if (type === "message") return "responding";
+  if (type !== "tool") return cur ?? "starting";
+  if (/\b(test|vitest|jest|pytest|lint|eslint|build|typecheck|tsc|cargo\s+test|go\s+test|npm\s+test|pnpm\s+(?:test|build|typecheck|lint))\b/i.test(text)) return "verifying";
+  return /\b(write|edit|patch|apply_patch|replace|create_file|write_file|delete_file|write_to_file|multi_replace|sed\s+-i|mv\s+|rm\s+)\b/i.test(text) ? "editing" : "investigating";
+}
+
+function recordTouchedFiles(run: Run, text: string, cwd: string): void {
+  const existing = new Set(run.touchedFiles ?? []), normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  for (const m of text.matchAll(/(?:^|[\s"'`(])((?:\/[^\s"'`),;:]+)|(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12}))/g)) {
+    const raw = m[1]?.trim();
+    if (!raw || raw.includes("://") || raw.startsWith("//")) continue;
+    let c = raw.replace(/[.,;:]+$/, "");
+    if (normCwd && c.startsWith(`${normCwd}/`)) c = c.slice(normCwd.length + 1); else if (c.startsWith("/")) continue;
+    if (!c || c.length > 240 || c.startsWith("..") || c.startsWith(".git/")) continue;
+    if (!existing.has(c)) { if (existing.size >= 25) break; existing.add(c); }
   }
-  return mutated.sort();
+  if (existing.size) run.touchedFiles = [...existing];
 }
-function inferPhaseFromEvent(type:ExternalAgentRun["events"][number]["type"],text:string,hasPendingPermissions:boolean,current?:WorkerExecutionPhase):WorkerExecutionPhase{
-  if(hasPendingPermissions||type==="permission")return"waiting_permission";
-  if(type==="message")return"responding";
-  if(type==="tool"){
-    if(/\b(test|vitest|jest|pytest|lint|eslint|build|typecheck|tsc|cargo\s+test|go\s+test|npm\s+test|pnpm\s+(?:test|build|typecheck|lint))\b/i.test(text))return"verifying";
-    if(/\b(write|edit|patch|apply_patch|replace|create_file|write_file|delete_file|write_to_file|multi_replace|sed\s+-i|mv\s+|rm\s+)\b/i.test(text))return"editing";
-    return"investigating";
+
+function detectMacApp(bundle: string): { installed: boolean; version?: string } {
+  if (process.platform !== "darwin") return { installed: false };
+  for (const b of [path.join("/Applications", bundle), path.join(os.homedir(), "Applications", bundle)]) {
+    try {
+      if (!fs.statSync(b).isDirectory()) continue;
+      let version: string | undefined;
+      try { const v = fs.readFileSync(path.join(b, "Contents", "Info.plist"), "utf8").match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]{1,64})<\/string>/)?.[1]?.trim(); if (v && !CTRL_RE.test(v)) version = v; } catch { /* ignore */ }
+      return { installed: true, ...(version ? { version } : {}) };
+    } catch { /* ignore */ }
   }
-  return current??"starting";
+  return { installed: false };
 }
-function recordTouchedFiles(run:ExternalAgentRun,text:string,cwd:string):void{
-  const existing=new Set(run.touchedFiles??[]);
-  const normalizedCwd=cwd.replace(/\\/g,"/").replace(/\/+$/,"");
-  const matches=text.matchAll(/(?:^|[\s"'`(])((?:\/[^\s"'`),;:]+)|(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12}))/g);
-  for(const match of matches){
-    const raw=match[1]?.trim();
-    if(!raw||raw.includes("://")||raw.startsWith("//"))continue;
-    let candidate=raw.replace(/[.,;:]+$/,"");
-    if(normalizedCwd&&candidate.startsWith(`${normalizedCwd}/`)){
-      candidate=candidate.slice(normalizedCwd.length+1);
-    }else if(candidate.startsWith("/")){
-      continue;
-    }
-    if(!candidate||candidate.length>240||candidate.startsWith("..")||candidate.startsWith(".git/"))continue;
-    if(!existing.has(candidate)){
-      if(existing.size>=25)break;
-      existing.add(candidate);
-    }
-  }
-  if(existing.size>0)run.touchedFiles=[...existing];
+
+function hasClaudeExtAuth(): boolean {
+  if (CLAUDE_AUTH_KEYS.some((k) => Boolean(process.env[k]))) return true;
+  try {
+    const f = path.join(os.homedir(), ".claude", "settings.json");
+    if (!fs.existsSync(f)) return false;
+    const raw = JSON.parse(fs.readFileSync(f, "utf8")) as Record<string, unknown>;
+    return (typeof raw.apiKeyHelper === "string" && raw.apiKeyHelper.trim().length > 0) || (isObj(raw.env) && CLAUDE_AUTH_KEYS.some((k) => Boolean((raw.env as Record<string, unknown>)[k])));
+  } catch { return false; }
 }
-function within(candidate:string,root:string):boolean{const rel=path.relative(root,candidate);return rel===""||rel!==".."&&!rel.startsWith(`..${path.sep}`)&&!path.isAbsolute(rel);}
-function terminal(state:ExternalAgentRun["state"]):boolean{return["completed","failed","cancelled","uncertain"].includes(state);}
-function hash(value:string):string{return createHash("sha256").update(value).digest("hex");}
-async function executableOutput(executable:string,args:string[],timeout=10_000):Promise<string>{
-  return new Promise((resolve,reject)=>{
-    const spec=resolveCrossPlatformSpawn(executable,args);
-    const child=spawn(spec.command,spec.args,{env:preserveWindowsCoreEnv({HOME:os.homedir(),PATH:augmentedNativePath(process.env.PATH??"")}),stdio:["ignore","pipe","pipe"],windowsHide:true,...(spec.windowsVerbatimArguments?{windowsVerbatimArguments:true}:{})});let output="";
-    const collect=(data:Buffer)=>{output+=data.toString("utf8");if(output.length>64_000){child.kill();reject(new Error("Agent information response exceeds its limit"));}};
-    child.stdout.on("data",collect);child.stderr.on("data",collect);
-    const timer=setTimeout(()=>{child.kill();reject(new Error("Local agent information request timed out"));},timeout);timer.unref();
-    child.once("error",error=>{clearTimeout(timer);reject(error);});child.once("exit",code=>{clearTimeout(timer);if(code===0)resolve(output.trim());else reject(new Error(`Local agent information request failed (${code??"signal"})`));});
-  });
+
+async function detectClaudeAuthStatus(exe: string, signal?: AbortSignal, blockedEnvNames?: Iterable<string>): Promise<ClaudeAuthStatusProbe> {
+  try {
+    const res = await runBoundedProcess({ executable: exe, args: ["auth", "status", "--json"], env: nativeAgentEnvironment("claude-code", { blockedEnvNames }), timeoutMs: 5_000, maxBytes: 32_000, signal, ignoreStderr: true });
+    if (res.overflow) return { loggedIn: null };
+    const p = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+    if (typeof p.loggedIn !== "boolean") return { loggedIn: null };
+    return {
+      loggedIn: p.loggedIn,
+      ...(typeof p.authMethod === "string" && p.authMethod.trim() ? { authMethod: p.authMethod.trim() } : {}),
+      ...(typeof p.apiProvider === "string" && p.apiProvider.trim() ? { apiProvider: p.apiProvider.trim() } : {}),
+    };
+  } catch { return { loggedIn: null }; }
 }
-function detectMacDesktopApp(appBundleName:string):{installed:boolean;version?:string}{
-  if(process.platform!=="darwin")return{installed:false};
-  const candidates=[
-    path.join("/Applications",appBundleName),
-    path.join(os.homedir(),"Applications",appBundleName),
-  ];
-  for(const bundle of candidates){
-    try{
-      if(!fs.statSync(bundle).isDirectory())continue;
-      const plistPath=path.join(bundle,"Contents","Info.plist");
-      let version:string|undefined;
-      try{
-        const raw=fs.readFileSync(plistPath,"utf8");
-        const match=raw.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]{1,64})<\/string>/);
-        const parsed=match?.[1]?.trim();
-        if(parsed&&!/[\x00-\x1f\x7f]/.test(parsed))version=parsed;
-      }catch{/* binary or unreadable plist: still report installed */}
-      return{installed:true,...(version?{version}:{})};
-    }catch{/* not present */}
-  }
-  return{installed:false};
-}
-function hasClaudeExternalAuthConfig():boolean{
-  if(process.env.ANTHROPIC_API_KEY||process.env.ANTHROPIC_AUTH_TOKEN||process.env.CLAUDE_CODE_USE_BEDROCK||process.env.CLAUDE_CODE_USE_VERTEX||process.env.CLAUDE_CODE_USE_FOUNDRY)return true;
-  try{
-    const settingsFile=path.join(os.homedir(),".claude","settings.json");
-    if(!fs.existsSync(settingsFile))return false;
-    const raw=JSON.parse(fs.readFileSync(settingsFile,"utf8")) as Record<string,unknown>;
-    if(typeof raw.apiKeyHelper==="string"&&raw.apiKeyHelper.trim().length>0)return true;
-    const envBlock=raw.env&&typeof raw.env==="object"&&!Array.isArray(raw.env)?raw.env as Record<string,unknown>:undefined;
-    if(envBlock&&(envBlock.ANTHROPIC_API_KEY||envBlock.ANTHROPIC_AUTH_TOKEN||envBlock.CLAUDE_CODE_USE_BEDROCK||envBlock.CLAUDE_CODE_USE_VERTEX||envBlock.CLAUDE_CODE_USE_FOUNDRY))return true;
-  }catch{/* ignore unreadable settings */}
-  return false;
-}
-export interface ClaudeAuthStatusProbe {
-  loggedIn: boolean | null;
-  authMethod?: string;
-  apiProvider?: string;
-}
-async function detectClaudeAuthStatus(executable:string,signal?:AbortSignal,blockedEnvNames?:Iterable<string>):Promise<ClaudeAuthStatusProbe>{
-  return new Promise(resolve=>{
-    if(signal?.aborted)return resolve({loggedIn:null});
-    let stdout="";
-    let settled=false;
-    const finish=(value:ClaudeAuthStatusProbe)=>{if(settled)return;settled=true;clearTimeout(timer);signal?.removeEventListener("abort",onAbort);resolve(value);};
-    const spec=resolveCrossPlatformSpawn(executable,["auth","status","--json"]);
-    const child=spawn(spec.command,spec.args,{env:nativeAgentEnvironment("claude-code",{blockedEnvNames}),stdio:["ignore","pipe","ignore"],windowsHide:true,...(spec.windowsVerbatimArguments?{windowsVerbatimArguments:true}:{})});
-    const onAbort=()=>{try{child.kill();}catch{/* ignore */}finish({loggedIn:null});};
-    signal?.addEventListener("abort",onAbort,{once:true});
-    const timer=setTimeout(()=>{try{child.kill();}catch{/* ignore */}finish({loggedIn:null});},5_000);timer.unref();
-    child.stdout.on("data",(data:Buffer)=>{stdout+=data.toString("utf8");if(stdout.length>32_000){try{child.kill();}catch{/* ignore */}finish({loggedIn:null});}});
-    child.once("error",()=>finish({loggedIn:null}));
-    child.once("exit",()=>{
-      try{
-        const parsed=JSON.parse(stdout.trim()) as Record<string,unknown>;
-        const authMethod=typeof parsed.authMethod==="string"&&parsed.authMethod.trim()?parsed.authMethod.trim():undefined;
-        const apiProvider=typeof parsed.apiProvider==="string"&&parsed.apiProvider.trim()?parsed.apiProvider.trim():undefined;
-        if(typeof parsed.loggedIn==="boolean"){
-          return finish({loggedIn:parsed.loggedIn,...(authMethod?{authMethod}:{}),...(apiProvider?{apiProvider}:{})});
-        }
-      }catch{/* older claude CLI or non-JSON output */}
-      finish({loggedIn:null});
-    });
-  });
-}
-async function detectClaudeAuthenticated(executable:string,blockedEnvNames?:Iterable<string>):Promise<boolean|null>{
-  const status=await detectClaudeAuthStatus(executable,undefined,blockedEnvNames);
-  if(status.loggedIn===true)return true;
-  if(status.loggedIn===false)return hasClaudeExternalAuthConfig()?null:false;
-  return null;
-}
+
 export interface ExternalAgentServiceOptions {
-  envId:string;rootDir:string;projectRegistry:ProjectDirectoryRegistry;
-  getExecutionTrustMode?:()=>ExecutionTrustMode;
-  getBlockedEnvNames?:()=>Iterable<string>;
-  toolHandler?:ExternalAgentToolHandler;mainBrainToolHandler?:MainBrainToolHandler;pipeFactory?:ExternalAgentPipeFactory;
-  claudeAuthStatus?:(executable:string,signal?:AbortSignal)=>Promise<ClaudeAuthStatusProbe>;
-  claudeQuotaProbe?:typeof probeClaudeQuota;
-  grokQuotaRunner?:GrokQuotaCliRunner;
+  envId: string; rootDir: string; projectRegistry: ProjectDirectoryRegistry;
+  getExecutionTrustMode?: () => ExecutionTrustMode; getBlockedEnvNames?: () => Iterable<string>;
+  toolHandler?: ExternalAgentToolHandler; mainBrainToolHandler?: MainBrainToolHandler;
+  pipeFactory?: ExternalAgentPipeFactory;
+  claudeAuthStatus?: (executable: string, signal?: AbortSignal) => Promise<ClaudeAuthStatusProbe>;
+  claudeQuotaProbe?: typeof probeClaudeQuota; grokQuotaRunner?: GrokQuotaCliRunner;
 }
+
 export class ExternalAgentService {
-  readonly rootDir:string;
-  readonly #options:ExternalAgentServiceOptions;
-  readonly #runs=new Map<string,StoredRun>();
-  readonly #staged=new Map<string,StoredStagedTask>();
-  readonly #live=new Map<string,LiveRun>();
-  readonly #activeQuotas=new Set<AbortController>();
-  readonly #ephemeralSecrets=new Set<string>();
-  readonly #envSecrets=new EnvSecretCache();
-  readonly #persister:RunReceiptPersister<StoredRun>;
-  readonly #background=new Set<Promise<unknown>>();
-  #backgroundError?:Error;
-  #handler?:ExternalAgentToolHandler;
-  #mainBrainHandler?:MainBrainToolHandler;
-  #closed=false;
-  #recovery?:Promise<void>;
-  get hasActiveRuns(): boolean {
-    return [...this.#live.values()].some(({ stored }) => !terminal(stored.run.state));
-  }
-  constructor(options:ExternalAgentServiceOptions){
-    this.#options=options;this.#handler=options.toolHandler;this.#mainBrainHandler=options.mainBrainToolHandler;this.rootDir=path.join(options.projectRegistry.privateDirectory,"external-agents");
-    fs.mkdirSync(this.rootDir,{recursive:true,mode:0o700});fs.chmodSync(this.rootDir,0o700);
-    this.#persister=new RunReceiptPersister(this.rootDir,hash,error=>{this.#backgroundError=error;});
+  readonly rootDir: string;
+  readonly #o: ExternalAgentServiceOptions; readonly #reg: ProjectDirectoryRegistry; readonly #ctl: string;
+  readonly #runs = new Map<string, StoredRun>(); readonly #staged = new Map<string, StoredStagedTask>();
+  readonly #live = new Map<string, LiveRun>(); readonly #quotas = new Set<AbortController>();
+  readonly #eph = new Set<string>(); readonly #sec = new EnvSecretCache();
+  readonly #p: RunReceiptPersister<StoredRun>; readonly #bg = new Set<Promise<unknown>>();
+  #bgErr?: Error; #handler?: ExternalAgentToolHandler; #mbHandler?: MainBrainToolHandler;
+  #closed = false; #recovery?: Promise<void>;
+
+  get hasActiveRuns(): boolean { return [...this.#live.values()].some(({ stored }) => !isTerm(stored.run.state)); }
+
+  constructor(o: ExternalAgentServiceOptions) {
+    this.#o = o; this.#reg = o.projectRegistry; this.#ctl = path.join(this.#reg.privateDirectory, "external-executions");
+    this.#handler = o.toolHandler; this.#mbHandler = o.mainBrainToolHandler;
+    this.rootDir = privDir(path.join(this.#reg.privateDirectory, "external-agents"));
+    this.#p = new RunReceiptPersister(this.rootDir, sha256, (e) => { this.#bgErr = e; });
     void primeLoginShellPath();
-    for(const name of fs.readdirSync(this.rootDir)){
-      if(/^staged-[a-f0-9]{64}\.json$/.test(name)){
-        const staged=JSON.parse(fs.readFileSync(path.join(this.rootDir,name),"utf8")) as StoredStagedTask;
-        if(staged.version===1&&id(staged.taskId)&&path.isAbsolute(staged.sourceDir)&&path.isAbsolute(staged.stagedDir))this.#staged.set(staged.taskId,staged);
+    const readJson = (n: string) => JSON.parse(fs.readFileSync(path.join(this.rootDir, n), "utf8"));
+    for (const name of fs.readdirSync(this.rootDir)) {
+      if (/^staged-[a-f0-9]{64}\.json$/.test(name)) {
+        const s = readJson(name) as StoredStagedTask;
+        if (s.version === 1 && isSafeId(s.taskId) && path.isAbsolute(s.sourceDir) && path.isAbsolute(s.stagedDir)) this.#staged.set(s.taskId, s);
         continue;
       }
-      if(!/^[a-f0-9]{64}\.json$/.test(name))continue;const stored=JSON.parse(fs.readFileSync(path.join(this.rootDir,name),"utf8")) as StoredRun;
-      if(stored.version!==1||!id(stored.run?.id)||!id(stored.run.taskId)||typeof stored.fingerprint!=="string"||!path.isAbsolute(stored.cwd))throw new Error("Invalid external agent execution receipt");
-      let dirty=false;
-      if(!Array.isArray(stored.run.permissions)||stored.run.permissions.length>0){stored.run.permissions=[];dirty=true;}
-      if(stored.run.latestQuota!==undefined&&!isValidQuotaProbeResult(stored.run.latestQuota)){delete stored.run.latestQuota;dirty=true;}
-      if(stored.run.contextUsage!==undefined&&!isValidExternalContextUsage(stored.run.contextUsage)){delete stored.run.contextUsage;dirty=true;}
-      if(stored.run.activeSessionMode!==undefined&&(typeof stored.run.activeSessionMode!=="string"||!stored.run.activeSessionMode.trim()||stored.run.activeSessionMode.length>128)){delete stored.run.activeSessionMode;dirty=true;}
-      if(!terminal(stored.run.state)){stored.run.state="uncertain";stored.run.uncertainReason="env_restart";stored.run.quiescent=false;stored.run.error="Env restarted before the native terminal result was recorded; this task was not resubmitted";dirty=true;}
-      this.#runs.set(stored.run.id,stored);if(dirty)this.#persister.writeSyncIfIdle(stored);
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const st = readJson(name) as StoredRun, { run } = st;
+      if (st.version !== 1 || !isSafeId(run?.id) || !isSafeId(run.taskId) || typeof st.fingerprint !== "string" || !path.isAbsolute(st.cwd)) throw new Error("Invalid receipt");
+      let dirty = false;
+      if (!Array.isArray(run.permissions) || run.permissions.length) { run.permissions = []; dirty = true; }
+      if (run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota)) { delete run.latestQuota; dirty = true; }
+      if (run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage)) { delete run.contextUsage; dirty = true; }
+      if (run.activeSessionMode !== undefined && (typeof run.activeSessionMode !== "string" || !run.activeSessionMode.trim() || run.activeSessionMode.length > 128)) { delete run.activeSessionMode; dirty = true; }
+      if (!isTerm(run.state)) { run.state = "uncertain"; run.uncertainReason = "env_restart"; run.quiescent = false; run.error = "Env restarted before terminal result"; dirty = true; }
+      this.#runs.set(run.id, st);
+      if (dirty) this.#p.writeSyncIfIdle(st);
     }
   }
-  async recover():Promise<void>{return this.#recovery??=(async()=>{
-    const control=path.join(this.#options.projectRegistry.privateDirectory,"external-executions");
-    for(const stored of this.#runs.values())if(stored.managedProcesses&&stored.run.quiescent!==true){
-      const dirs=[...new Set([stored.cwd,...(stored.executionCwd?[stored.executionCwd]:[])])];
-      let pending=false;
-      for(const dir of dirs){
-        const dirPending=await cleanupRecordedExecutions(control,{workspaceDir:dir});
-        if(dirPending||hasOrphanedExecution(control,dir))pending=true;
+
+  async recover(): Promise<void> {
+    return (this.#recovery ??= (async () => {
+      for (const st of this.#runs.values()) {
+        if (!st.managedProcesses || st.run.quiescent === true) continue;
+        let pending = false;
+        for (const dir of new Set([st.cwd, ...(st.executionCwd ? [st.executionCwd] : [])])) {
+          if ((await cleanupRecordedExecutions(this.#ctl, { workspaceDir: dir })) || hasOrphanedExecution(this.#ctl, dir)) pending = true;
+        }
+        if (!pending) { st.run.quiescent = true; await this.#p.flush(st); }
       }
-      if(!pending){stored.run.quiescent=true;await this.#persister.flush(stored);}
+    })());
+  }
+
+  setToolHandler(h: ExternalAgentToolHandler | undefined): void { this.#handler = h; }
+  setMainBrainToolHandler(h: MainBrainToolHandler | undefined): void { this.#mbHandler = h; }
+
+  async request(req: ExternalAgentRequest, signal?: AbortSignal): Promise<ExternalAgentResponse> {
+    await this.recover(); this.#sec.invalidate();
+    if (this.#closed) throw new Error("Runtime closed");
+    if (!isExternalAgentRequest(req)) throw new Error("Invalid external agent request");
+    if (signal?.aborted) throw new Error("Request aborted");
+    if (req.operation === "detect") return { type: "detection", detection: await this.#detect(req.kind, req.executable) };
+    if (req.operation === "probe") { this.#bindingEnv(req.binding); return { type: "detection", detection: await this.#probe(req.binding, req.modelId) }; }
+    if (req.operation === "quota") { this.#bindingEnv(req.binding); return { type: "quota", quota: await this.#quota(req.binding, signal) }; }
+    if (req.operation === "run") {
+      if (!req.binding.executable || (req.binding.kind === "claude-code" && isBundledClaudeSdkExecutable(req.binding.executable))) await primeLoginShellPath();
+      return { type: "run", run: this.#start(req) };
     }
-  })();}
-  setToolHandler(handler:ExternalAgentToolHandler|undefined):void{this.#handler=handler;}
-  setMainBrainToolHandler(handler:MainBrainToolHandler|undefined):void{this.#mainBrainHandler=handler;}
-  async request(request:ExternalAgentRequest,signal?:AbortSignal):Promise<ExternalAgentResponse>{
-    await this.recover();this.#envSecrets.invalidate();
-    if(this.#closed)throw new Error("External agent runtime is closed");if(!isExternalAgentRequest(request))throw new Error("Invalid external agent request");if(signal?.aborted)throw new Error("External agent request was aborted");
-    if(request.operation==="detect")return{type:"detection",detection:await this.#detect(request.kind,request.executable)};
-    if(request.operation==="probe"){this.#bindingEnv(request.binding);return{type:"detection",detection:await this.#probe(request.binding,request.modelId)};}
-    if(request.operation==="quota"){this.#bindingEnv(request.binding);return{type:"quota",quota:await this.#quota(request.binding,signal)};}
-    if(request.operation==="run"){if(!request.binding.executable||(request.binding.kind==="claude-code"&&isBundledClaudeSdkExecutable(request.binding.executable)))await primeLoginShellPath();return{type:"run",run:this.#start(request)};}
-    if(request.operation==="diff")return{type:"diff",diff:this.#diff(request.taskId,request.filePath)};
-    if(request.operation==="apply")return{type:"apply",applied:this.#apply(request)};
-    const stored=this.#runs.get(request.runId);if(!stored)throw new Error("External agent run was not found on this device");const live=this.#live.get(request.runId);
-    if(request.operation==="respond"){
-      const pending=live?.permissions.get(request.permissionId);if(!pending||!pending.choices.has(request.choiceId))throw new Error("External agent permission is no longer active");
-      live!.permissions.delete(request.permissionId);pending.resolve(request.choiceId);stored.run.permissions=stored.run.permissions.filter(item=>item.id!==request.permissionId);if(!stored.run.permissions.length&&!terminal(stored.run.state)){stored.run.state="running";stored.run.phase="investigating";}await this.#persister.flush(stored);
-    }
-    if(request.operation==="steer"){
-      if(!live||terminal(stored.run.state))throw new Error("External agent run is no longer active");
-      if(!live.driver){
-        await new Promise<void>(resolve=>{const done=()=>{clearTimeout(timer);signal?.removeEventListener("abort",done);live.driverWaiters?.delete(done);resolve();};const timer=setTimeout(done,10_000);timer.unref();signal?.addEventListener("abort",done,{once:true});(live.driverWaiters??=new Set()).add(done);});
-        if(signal?.aborted)throw new Error("External agent request was aborted");
-      }
-      if(terminal(stored.run.state)||!live.driver?.steer)throw new Error("External agent run is no longer steerable");
-      if(!await live.driver.steer(request.prompt,request.attachments))throw new Error("External agent run is no longer active");
-      this.#event(live,"state","Steered active external agent run with new user message");
-    }
-    if(request.operation==="cancel"){
-      if(live?.driver&&!terminal(stored.run.state)){await live.driver.cancel();this.#event(live,"state","Cancellation requested; waiting for the local client's terminal result");
-        if(!terminal(stored.run.state))await new Promise<void>(resolve=>{const done=()=>{clearTimeout(timer);live.terminalWaiters?.delete(done);resolve();};const timer=setTimeout(done,2000);timer.unref();(live.terminalWaiters??=new Set()).add(done);});
-        if(terminal(stored.run.state))await this.#settle(live);
-      }
-      else if(live&&!live.submitted&&!terminal(stored.run.state))this.#finish(live,"cancelled","Cancelled before native submission");
-      else if(!terminal(stored.run.state))throw new Error("Native agent has not acknowledged a cancellable session yet");
-    }
-    if(request.operation==="close"){
-      if(live){live.driver?.close();this.#finish(live,"uncertain","Native connection closed before a terminal result was recorded","closed");await this.#settle(live);}
-      if(request.discardStaged&&stored.run.quiescent===true){
-        const staged=this.#staged.get(stored.run.taskId);
-        if(staged&&!staged.appliedAt&&fs.existsSync(staged.stagedDir)){fs.rmSync(staged.stagedDir,{recursive:true,force:true});}
-        if(stored.run.taskId.startsWith("agent-setup-")){
-          const tableRoot=canonicalExecutionPath(path.join(this.#options.rootDir,"table"));
-          const runCwd=canonicalExecutionPath(stored.cwd);
-          if(runCwd!==tableRoot&&within(runCwd,tableRoot)&&fs.existsSync(runCwd)){
-            try{fs.rmSync(runCwd,{recursive:true,force:true});}catch{/* ignore cleanup race */}
-          }
+    if (req.operation === "diff") return { type: "diff", diff: this.#diff(req.taskId, req.filePath) };
+    if (req.operation === "apply") return { type: "apply", applied: this.#apply(req) };
+
+    const st = this.#runs.get(req.runId);
+    if (!st) throw new Error("Run not found");
+    const live = this.#live.get(req.runId), { run } = st;
+    if (req.operation === "respond") {
+      const p = live?.perms.get(req.permissionId);
+      if (!p || !p.choices.has(req.choiceId)) throw new Error("Permission is no longer active");
+      live!.perms.delete(req.permissionId); p.resolve(req.choiceId);
+      run.permissions = run.permissions.filter((x) => x.id !== req.permissionId);
+      if (!run.permissions.length && !isTerm(run.state)) { run.state = "running"; run.phase = "investigating"; }
+      await this.#p.flush(st);
+    } else if (req.operation === "steer") {
+      if (!live || isTerm(run.state)) throw new Error("Run is no longer active");
+      if (!live.driver) { await waitUntil((live.drvW ??= new Set()), 10_000, () => Boolean(live.driver) || isTerm(run.state), signal); if (signal?.aborted) throw new Error("Request aborted"); }
+      if (isTerm(run.state) || !live.driver?.steer || !(await live.driver.steer(req.prompt, req.attachments))) throw new Error("Run is no longer active");
+      this.#event(live, "state", "Steered active run");
+    } else if (req.operation === "cancel") {
+      if (live?.driver && !isTerm(run.state)) {
+        await live.driver.cancel(); this.#event(live, "state", "Cancellation requested");
+        await waitUntil((live.termW ??= new Set()), 2000, () => isTerm(run.state));
+        if (isTerm(run.state)) await this.#settle(live);
+      } else if (live && !live.submitted && !isTerm(run.state)) this.#finish(live, "cancelled", "Cancelled before submission");
+      else if (!isTerm(run.state)) throw new Error("Session not cancellable yet");
+    } else if (req.operation === "close") {
+      if (live) { live.driver?.close(); this.#finish(live, "uncertain", "Connection closed", "closed"); await this.#settle(live); }
+      if (req.discardStaged && run.quiescent === true) {
+        const s = this.#staged.get(run.taskId);
+        if (s && !s.appliedAt && fs.existsSync(s.stagedDir)) fs.rmSync(s.stagedDir, { recursive: true, force: true });
+        if (run.taskId.startsWith("agent-setup-")) {
+          const tableRoot = canon(path.join(this.#o.rootDir, "table")), runCwd = canon(st.cwd);
+          if (runCwd !== tableRoot && within(runCwd, tableRoot) && fs.existsSync(runCwd)) try { fs.rmSync(runCwd, { recursive: true, force: true }); } catch { /* ignore */ }
         }
       }
-    }
-    if(request.operation==="inspect"&&request.ackReportIds?.length&&stored.pendingReports?.length){
-      const ackSet=new Set(request.ackReportIds);
-      const remaining:ExternalAgentPendingReport[]=[];
-      let changed=false;
-      for(const pending of stored.pendingReports){
-        if(ackSet.has(pending.reportId)){
-          changed=true;
-          for(const file of pending.files??[]){
-            try{fs.rmSync(file.snapshotPath,{force:true});}catch{/* ignore cleanup race */}
-          }
-        }else{
-          remaining.push(pending);
+    } else if (req.operation === "inspect") {
+      if (req.ackReportIds?.length && st.pendingReports?.length) {
+        const ack = new Set(req.ackReportIds), rem: Report[] = [];
+        let changed = false;
+        for (const p of st.pendingReports) {
+          if (ack.has(p.reportId)) { changed = true; for (const f of p.files ?? []) try { fs.rmSync(f.snapshotPath, { force: true }); } catch { /* ignore */ } }
+          else rem.push(p);
         }
+        if (changed) { if (rem.length) st.pendingReports = rem; else delete st.pendingReports; await this.#p.flush(st); }
       }
-      if(changed){
-        if(remaining.length)stored.pendingReports=remaining;else delete stored.pendingReports;
-        await this.#persister.flush(stored);
-      }
+      if (run.quiescent === true) await this.#p.whenIdle(run.id);
     }
-    if(request.operation==="inspect"&&stored.run.quiescent===true)await this.#persister.whenIdle(stored.run.id);
-    return{type:"run",run:this.#snapshot(stored,request.operation==="inspect"?request.afterSequence:undefined,request.operation==="inspect"?request.compact:undefined)};
+    return { type: "run", run: this.#snapshot(st, req.operation === "inspect" ? req.afterSequence : undefined, req.operation === "inspect" ? req.compact : undefined) };
   }
-  #bindingEnv(value:ExternalAgentBinding):void{if(value.envId!==this.#options.envId)throw new Error("External agent binding belongs to another device");}
-  #protected():string[]{return this.#options.projectRegistry.protectedPaths().map(canonicalExecutionPath);}
-  #overlapsProtected(candidate:string):boolean{
-    const managedRoot=canonicalExecutionPath(this.#options.rootDir);
-    return this.#protected().some(protectedPath=>within(candidate,protectedPath)&&!(protectedPath!==managedRoot&&within(managedRoot,protectedPath)&&within(candidate,managedRoot)));
+
+  #bindingEnv(v: Bind): void { if (v.envId !== this.#o.envId) throw new Error("Binding belongs to another device"); }
+  #overlapsProtected(cand: string): boolean {
+    const root = canon(this.#o.rootDir);
+    return this.#reg.protectedPaths().map(canon).some((p) => within(cand, p) && !(p !== root && within(root, p) && within(cand, root)));
   }
-  #workspace(request:RunRequest):string{
-    const actual=canonicalExecutionPath(request.cwd);
-    if(request.projectId){const grant=this.#options.projectRegistry.validate(request.projectId,actual,request.grantRevision);if(request.directoryId&&grant.directoryId!==request.directoryId)throw new Error("External agent directory grant changed");}
-    else{if(!within(actual,canonicalExecutionPath(this.#options.rootDir)))throw new Error("External agent workspace requires a current project directory grant");this.#options.projectRegistry.assertUnregistered(actual);}
-    if(actual===path.parse(actual).root||actual===canonicalExecutionPath(os.homedir())||this.#overlapsProtected(actual))throw new Error("External agent workspace overlaps protected data");
-    // Create only a validated Env child or granted project child, then verify its physical destination again.
-    if(!fs.existsSync(actual))fs.mkdirSync(actual,{recursive:true,mode:0o700});
-    if(canonicalExecutionPath(request.cwd)!==actual||!fs.statSync(actual).isDirectory())throw new Error("External agent workspace changed during preparation");
-    if(request.projectId)this.#options.projectRegistry.validate(request.projectId,actual,request.grantRevision);
+
+  #workspace(req: RunRequest): string {
+    const actual = canon(req.cwd);
+    if (req.projectId) {
+      const g = this.#reg.validate(req.projectId, actual, req.grantRevision);
+      if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Directory grant changed");
+    } else {
+      if (!within(actual, canon(this.#o.rootDir))) throw new Error("Workspace requires a current project directory grant");
+      this.#reg.assertUnregistered(actual);
+    }
+    if (actual === path.parse(actual).root || actual === canon(os.homedir()) || this.#overlapsProtected(actual)) throw new Error("Workspace overlaps protected data");
+    if (!fs.existsSync(actual)) fs.mkdirSync(actual, { recursive: true, mode: 0o700 });
+    if (canon(req.cwd) !== actual || !fs.statSync(actual).isDirectory()) throw new Error("Workspace changed");
+    if (req.projectId) this.#reg.validate(req.projectId, actual, req.grantRevision);
     return actual;
   }
-  #persistStaged(staged:StoredStagedTask):void{
-    const file=path.join(this.rootDir,`staged-${hash(staged.taskId)}.json`);
-    const temp=file+`.${randomUUID()}.tmp`;
-    fs.writeFileSync(temp,JSON.stringify(staged),{mode:0o600});
-    fs.renameSync(temp,file);
+
+  #persistStaged(s: StoredStagedTask): void { writePrivateJsonAtomic(path.join(this.rootDir, `staged-${sha256(s.taskId)}.json`), s, { pretty: false, fsync: false }); }
+  #stagedEntry(taskId: string): StoredStagedTask { const s = this.#staged.get(taskId); if (!s || s.workspaceMode !== "staged") throw new Error("No staged workspace"); return s; }
+  #runDiff(s: StoredStagedTask, maxPreviewBytes: number, filePath?: string, extraIgnoredPaths?: string[]) {
+    return computeStagedDiff({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, maxPreviewBytes, filePath, extraIgnoredPaths });
   }
-  #diff(taskId:string,filePath?:string){
-    const staged=this.#staged.get(taskId);
-    if(!staged||staged.workspaceMode!=="staged")throw new Error("No staged workspace is recorded for this task");
-    if(staged.appliedAt)throw new Error("Staged workspace changes were already merged");
-    if(!fs.existsSync(staged.stagedDir))throw new Error("Staged workspace directory is no longer available");
-    const detail=computeStagedDiff({sourceDir:staged.sourceDir,stagedDir:staged.stagedDir,baseline:staged.baseline,filePath,maxPreviewBytes:128*1024});
-    return{...detail,unifiedPreview:this.#redact(detail.unifiedPreview).slice(0,24*1024),diff:this.#redact(detail.diff).slice(0,128*1024)};
+
+  #diff(taskId: string, filePath?: string) {
+    const s = this.#stagedEntry(taskId);
+    if (s.appliedAt) throw new Error("Staged changes already merged");
+    if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
+    const d = this.#runDiff(s, 128 * 1024, filePath);
+    return { ...d, unifiedPreview: this.#redact(d.unifiedPreview).slice(0, 24 * 1024), diff: this.#redact(d.diff).slice(0, 128 * 1024) };
   }
-  #apply(request:Extract<ExternalAgentRequest,{operation:"apply"}>){
-    const staged=this.#staged.get(request.taskId);
-    if(!staged||staged.workspaceMode!=="staged")throw new Error("No staged workspace is recorded for this task");
-    if(staged.appliedAt)return{appliedAdded:[],appliedModified:[],appliedDeleted:[],cleanedUp:true};
-    if([...this.#runs.values()].some(item=>item.run.taskId===request.taskId&&item.run.quiescent!==true))throw new Error("Wait for the external agent run to finish before applying staged changes");
-    const grant=this.#options.projectRegistry.validate(request.projectId,staged.sourceDir,request.grantRevision);
-    if(request.directoryId&&grant.directoryId!==request.directoryId)throw new Error("Project directory identity changed before staged merge");
-    if(!fs.existsSync(staged.stagedDir))throw new Error("Staged workspace directory is no longer available");
-    const applied=applyStagedChanges({sourceDir:staged.sourceDir,stagedDir:staged.stagedDir,baseline:staged.baseline,paths:request.paths,allowConflicts:request.allowConflicts});
-    if(applied.cleanedUp)staged.appliedAt=Date.now();
-    this.#persistStaged(staged);
-    return applied;
+
+  #apply(req: Extract<ExternalAgentRequest, { operation: "apply" }>) {
+    const s = this.#stagedEntry(req.taskId);
+    if (s.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+    if ([...this.#runs.values()].some((i) => i.run.taskId === req.taskId && i.run.quiescent !== true)) throw new Error("Wait for run to finish");
+    const g = this.#reg.validate(req.projectId, s.sourceDir, req.grantRevision);
+    if (req.directoryId && g.directoryId !== req.directoryId) throw new Error("Project directory changed");
+    if (!fs.existsSync(s.stagedDir)) throw new Error("Staged workspace unavailable");
+    const res = applyStagedChanges({ sourceDir: s.sourceDir, stagedDir: s.stagedDir, baseline: s.baseline, paths: req.paths, allowConflicts: req.allowConflicts });
+    if (res.cleanedUp) s.appliedAt = Date.now();
+    this.#persistStaged(s);
+    return res;
   }
-  #prepareExecutionWorkspace(request:RunRequest,sourceCwd:string):{executionCwd:string;scratchNotesDir?:string;workspaceMode?:ExternalWorkspaceMode}{
-    const mode=request.workspaceMode;
-    if(request.runEpoch<=0)return{executionCwd:sourceCwd};
-    const taskScratch=path.join(this.#options.projectRegistry.scratchRoot,request.taskId.replace(/[^A-Za-z0-9._-]/g,"_"));
-    const scratchNotesDir=path.join(taskScratch,"notes");
-    fs.mkdirSync(scratchNotesDir,{recursive:true,mode:0o700});
-    this.#options.projectRegistry.validateScratch(scratchNotesDir);
-    if(!request.projectId||!mode||mode==="direct"||request.binding.kind==="grok-bot")return{executionCwd:sourceCwd,scratchNotesDir,workspaceMode:mode};
-    const stagedDir=path.join(taskScratch,"staged");
-    const prior=this.#staged.get(request.taskId);
-    if(prior&&!prior.appliedAt&&prior.sourceDir===sourceCwd&&prior.workspaceMode===mode&&fs.existsSync(stagedDir)){
-      this.#options.projectRegistry.validateScratch(stagedDir);
-      return{executionCwd:stagedDir,scratchNotesDir,workspaceMode:mode};
+
+  #prepareWorkspace(req: RunRequest, src: string): { executionCwd: string; scratchNotesDir?: string; workspaceMode?: ExternalWorkspaceMode } {
+    const mode = req.workspaceMode;
+    if (req.runEpoch <= 0) return { executionCwd: src };
+    const scratch = path.join(this.#reg.scratchRoot, safeSeg(req.taskId)), notes = path.join(scratch, "notes");
+    fs.mkdirSync(notes, { recursive: true, mode: 0o700 }); this.#reg.validateScratch(notes);
+    if (!req.projectId || !mode || mode === "direct" || req.binding.kind === "grok-bot") return { executionCwd: src, scratchNotesDir: notes, workspaceMode: mode };
+    const stagedDir = path.join(scratch, "staged"), prior = this.#staged.get(req.taskId);
+    if (prior && !prior.appliedAt && prior.sourceDir === src && prior.workspaceMode === mode && fs.existsSync(stagedDir)) {
+      this.#reg.validateScratch(stagedDir); return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
     }
-    const baseline=cloneStagedWorkspace(sourceCwd,stagedDir);
-    this.#options.projectRegistry.validateScratch(stagedDir);
-    const record:StoredStagedTask={version:1,taskId:request.taskId,projectId:request.projectId,sourceDir:sourceCwd,stagedDir,scratchNotesDir,workspaceMode:mode,baseline};
-    this.#staged.set(request.taskId,record);
-    this.#persistStaged(record);
-    return{executionCwd:stagedDir,scratchNotesDir,workspaceMode:mode};
+    const baseline = cloneStagedWorkspace(src, stagedDir);
+    this.#reg.validateScratch(stagedDir);
+    const rec: StoredStagedTask = { version: 1, taskId: req.taskId, projectId: req.projectId, sourceDir: src, stagedDir, scratchNotesDir: notes, workspaceMode: mode, baseline };
+    this.#staged.set(req.taskId, rec); this.#persistStaged(rec);
+    return { executionCwd: stagedDir, scratchNotesDir: notes, workspaceMode: mode };
   }
-  #start(request:RunRequest):ExternalAgentRun{
-    this.#bindingEnv(request.binding);
-    const isMainBrain=request.mainBrain?.mode==="main_brain";
-    let cwd="",startupError:Error|undefined;
-    if(isMainBrain){
-      try{cwd=ensureMainBrainIsolationDirs(this.rootDir,request.mainBrain!.agentName).workspaceDir;}
-      catch(error){cwd=path.join(this.rootDir,"main-brain-workspace");startupError=error instanceof Error?error:new Error("Main-brain isolation preparation failed");}
-    }else{cwd=this.#workspace(request);}
-    const existing=this.#runs.get(request.requestId);
-    let executable=existing?.executable??"";
-    if(!existing&&!startupError){
-      try{executable=resolveExternalExecutable(request.binding.kind,request.binding.executable)??"";}
-      catch(error){executable=request.binding.executable??"";startupError=new Error(`Local ${request.binding.kind} client could not start: ${error instanceof Error?error.message:"Agent executable is unavailable on this device"}. No task was submitted.`);}
+
+  #conflicts(entry: StoredRun, cwd: string, req: RunRequest): boolean {
+    if (!within(cwd, entry.cwd) && !within(entry.cwd, cwd)) return false;
+    const reqIso = Boolean(req.projectId) && req.workspaceMode === "read_only" && req.runEpoch > 0;
+    const entIso = entry.workspaceMode === "read_only" && Boolean(entry.executionCwd) && entry.executionCwd !== entry.cwd;
+    return !(reqIso && entIso && entry.run.taskId !== req.taskId);
+  }
+
+  #mkLive(stored: StoredRun, timeoutMs?: number, roBefore?: RoSnap): LiveRun {
+    return { stored, ...(timeoutMs ? { deadline: Date.now() + timeoutMs } : {}), submitted: false, roBefore, perms: new Map(), evBytes: [], evBytesTotal: 0 };
+  }
+
+  #connectDriver(kind: Kind, ctx: ExternalDriverContext, probe: boolean) {
+    return kind === "codex" ? connectCodex(ctx, probe) : kind === "claude-code" ? connectClaude(ctx, probe) : connectAcp(ctx, probe);
+  }
+
+  #start(req: RunRequest): Run {
+    this.#bindingEnv(req.binding);
+    const isMb = req.mainBrain?.mode === "main_brain";
+    let cwd = "", startupErr: Error | undefined;
+    if (isMb) {
+      try { cwd = ensureMainBrainIsolationDirs(this.rootDir, req.mainBrain!.agentName).workspaceDir; }
+      catch (e) { cwd = path.join(this.rootDir, "main-brain-workspace"); startupErr = e instanceof Error ? e : new Error("Main-brain isolation failed"); }
+    } else cwd = this.#workspace(req);
+    const existing = this.#runs.get(req.requestId);
+    let executable = existing?.executable ?? "";
+    if (!existing && !startupErr) {
+      try { executable = resolveExternalExecutable(req.binding.kind, req.binding.executable) ?? ""; }
+      catch (e) { executable = req.binding.executable ?? ""; startupErr = new Error(`Local ${req.binding.kind} client could not start: ${errMsg(e, "Agent executable unavailable")}. No task was submitted.`); }
     }
-    const fingerprint=hash(JSON.stringify({...request,binding:{...request.binding,verifiedAt:undefined,capabilities:undefined},cwd,executable}));
-    if(existing){if(existing.fingerprint!==fingerprint)throw new Error("External agent request ID was reused with a different task");return this.#snapshot(existing);}
-    if([...this.#runs.values()].some(item=>item.run.taskId===request.taskId&&item.run.runEpoch===request.runEpoch))throw new Error("This task epoch already has an external execution receipt; inspect it before dispatching again");
-    const requestIsolatedReadOnly=Boolean(request.projectId)&&request.workspaceMode==="read_only"&&request.runEpoch>0;
-    const isIsolatedReadOnly=(entry:StoredRun)=>entry.workspaceMode==="read_only"&&Boolean(entry.executionCwd)&&entry.executionCwd!==entry.cwd;
-    if(!isMainBrain&&[...this.#runs.values()].some(stored=>{
-      if(stored.run.quiescent===true)return false;
-      if(!(within(cwd,stored.cwd)||within(stored.cwd,cwd)))return false;
-      if(requestIsolatedReadOnly&&isIsolatedReadOnly(stored)&&stored.run.taskId!==request.taskId)return false;
-      return true;
-    }))throw new Error("Previous external execution cleanup is pending for this workspace");
-    if(!isMainBrain&&[...this.#live.values()].some(item=>{
-      if(terminal(item.stored.run.state))return false;
-      if(!(within(cwd,item.stored.cwd)||within(item.stored.cwd,cwd)))return false;
-      if(requestIsolatedReadOnly&&isIsolatedReadOnly(item.stored)&&item.stored.run.taskId!==request.taskId)return false;
-      return true;
-    }))throw new Error("Another external task owns write access to this workspace");
-    if(!isMainBrain&&request.sessionId&&!startupError&&!this.#ownedSession(request,cwd,executable))throw new Error("Native session does not belong to this Kulo task and workspace");
-    const prepared=startupError||isMainBrain?{executionCwd:cwd}:this.#prepareExecutionWorkspace(request,cwd);
-    const readOnlyBeforeSnapshot=!startupError&&!isMainBrain&&request.readOnly&&prepared.executionCwd===cwd?captureDirectReadOnlySnapshot(cwd,prepared.scratchNotesDir):undefined;
-    const stored:StoredRun={version:1,managedProcesses:request.binding.kind!=="grok-bot",fingerprint,cwd,executionCwd:prepared.executionCwd,workspaceMode:prepared.workspaceMode,scratchNotesDir:prepared.scratchNotesDir,executable,projectId:request.projectId,directoryId:request.directoryId,grantRevision:request.grantRevision,readOnly:request.readOnly,run:{id:request.requestId,taskId:request.taskId,runEpoch:request.runEpoch,kind:request.binding.kind,sessionId:startupError?undefined:request.sessionId,state:"starting",phase:"starting",text:"",events:[],permissions:[],nextSequence:1,quiescent:false,...(prepared.executionCwd!==cwd?{stagedCwd:prepared.executionCwd}:{}),...(prepared.scratchNotesDir?{scratchNotesDir:prepared.scratchNotesDir}:{})}};
-    const live:LiveRun={stored,deadline:Date.now()+request.timeoutMs,submitted:false,readOnlyBeforeSnapshot,permissions:new Map(),eventBytes:[],totalEventBytes:0};this.#runs.set(stored.run.id,stored);this.#live.set(stored.run.id,live);this.#persister.writeSyncIfIdle(stored);
-    // A proven preflight rejection needs a receipt too; otherwise a lost acknowledgement hides its cause.
-    if(startupError){this.#finish(live,"failed",startupError.message);return this.#snapshot(stored);}
-    live.timer=setTimeout(()=>{live.driver?.close();this.#finish(live,"uncertain","External agent deadline expired before a terminal result was recorded","timeout");},request.timeoutMs);live.timer.unref();
-    // Intent is durable before creating a process or sending the prompt. Lost acks are inspected, never replayed.
-    this.#track(this.#launch(live,request).catch(async(error:unknown)=>{
-      const safeBeforeSubmission=!live.submitted&&((live.cleanups?.length? (await Promise.all(live.cleanups.map(cleanup=>cleanup().catch(()=>false)))).every(Boolean):false)||(error as {externalAgentQuiescent?:boolean})?.externalAgentQuiescent===true);
-      this.#finish(live,live.submitted?"uncertain":"failed",error instanceof Error?error.message:"External agent startup failed",live.submitted?"disconnect":undefined);
-      if(safeBeforeSubmission){live.stored.run.quiescent=true;await this.#persister.flush(live.stored);this.#live.delete(live.stored.run.id);}
+    const fp = sha256(JSON.stringify({ ...req, binding: { ...req.binding, verifiedAt: undefined, capabilities: undefined }, cwd, executable }));
+    if (existing) { if (existing.fingerprint !== fp) throw new Error("Request ID was reused with a different task"); return this.#snapshot(existing); }
+    const runs = [...this.#runs.values()];
+    if (runs.some((i) => i.run.taskId === req.taskId && i.run.runEpoch === req.runEpoch)) throw new Error("Task epoch already has a receipt");
+    if (!isMb && runs.some((s) => s.run.quiescent !== true && this.#conflicts(s, cwd, req))) throw new Error("Previous execution cleanup is pending for this workspace");
+    if (!isMb && [...this.#live.values()].some((l) => !isTerm(l.stored.run.state) && this.#conflicts(l.stored, cwd, req))) throw new Error("Another task owns write access");
+      if (!isMb && req.sessionId && !startupErr && !runs.some((i) =>
+        i.run.sessionId === req.sessionId && i.run.taskId === req.taskId && i.run.kind === req.binding.kind &&
+        i.run.quiescent === true && i.projectId === req.projectId && i.directoryId === req.directoryId &&
+        i.cwd === cwd && i.executable === executable && isTerm(i.run.state))) {
+      throw new Error("Native session does not belong to this task and workspace");
+    }
+
+    const prep = startupErr || isMb ? { executionCwd: cwd } : this.#prepareWorkspace(req, cwd);
+    const roSnap = !startupErr && !isMb && req.readOnly && prep.executionCwd === cwd ? captureRoSnapshot(cwd, prep.scratchNotesDir) : undefined;
+    const stored: StoredRun = {
+      version: 1, managedProcesses: req.binding.kind !== "grok-bot", fingerprint: fp, cwd, executionCwd: prep.executionCwd,
+      workspaceMode: prep.workspaceMode, scratchNotesDir: prep.scratchNotesDir, executable, projectId: req.projectId,
+      directoryId: req.directoryId, grantRevision: req.grantRevision, readOnly: req.readOnly,
+      run: {
+        id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind,
+        sessionId: startupErr ? undefined : req.sessionId, state: "starting", phase: "starting",
+        text: "", events: [], permissions: [], nextSequence: 1, quiescent: false,
+        ...(prep.executionCwd !== cwd ? { stagedCwd: prep.executionCwd } : {}), ...(prep.scratchNotesDir ? { scratchNotesDir: prep.scratchNotesDir } : {}),
+      },
+    };
+    const live = this.#mkLive(stored, req.timeoutMs, roSnap);
+    this.#runs.set(stored.run.id, stored); this.#live.set(stored.run.id, live); this.#p.writeSyncIfIdle(stored);
+    if (startupErr) { this.#finish(live, "failed", startupErr.message); return this.#snapshot(stored); }
+    live.timer = setTimeout(() => { live.driver?.close(); this.#finish(live, "uncertain", "Deadline expired", "timeout"); }, req.timeoutMs);
+    live.timer.unref();
+    this.#track(this.#launch(live, req).catch(async (err: unknown) => {
+      const safe = !live.submitted && ((await runCleanups(live.cleanups)) || (err as { externalAgentQuiescent?: boolean })?.externalAgentQuiescent === true);
+      this.#finish(live, live.submitted ? "uncertain" : "failed", errMsg(err, "Startup failed"), live.submitted ? "disconnect" : undefined);
+      if (safe) { stored.run.quiescent = true; await this.#p.flush(stored); this.#live.delete(stored.run.id); }
     }));
     return this.#snapshot(stored);
   }
-  #ownedSession(request:RunRequest,cwd:string,executable:string):boolean{return[...this.#runs.values()].some(item=>item.run.sessionId===request.sessionId&&item.run.taskId===request.taskId&&item.run.kind===request.binding.kind&&item.run.quiescent===true&&item.projectId===request.projectId&&item.directoryId===request.directoryId&&item.cwd===cwd&&item.executable===executable&&terminal(item.run.state));}
-  async #launch(live:LiveRun,request:RunRequest):Promise<void>{
-    const kind=request.binding.kind;
-    if(["dots","muse"].includes(kind))throw new Error(`${kind} is reserved; no supported local task-control interface is configured`);
-    if(kind!=="grok-bot"&&!live.stored.executable)throw new Error("Local agent client is not installed or its executable is unavailable");
-    if(request.mainBrain?.mode==="main_brain"){
-      const ctx=this.#context(live,request);live.launched=true;
-      const launched=await launchMainBrainAcpTurn({stateDir:this.rootDir,request,executable:live.stored.executable,inputsDir:ctx.inputsDir,overlapsProtected:ctx.overlapsProtected,pipe:ctx.pipe,registerCleanup:ctx.registerCleanup,redact:value=>this.#redact(value),event:ctx.event,activity:ctx.activity,contextUsage:ctx.contextUsage,sessionMode:ctx.sessionMode,session:ctx.session,submitted:ctx.submitted,complete:ctx.complete,toolHandler:async invocation=>{
-        if(this.#closed||this.#live.get(live.stored.run.id)!==live||terminal(live.stored.run.state))throw new Error("Main-brain turn scope has expired");
-        const fn=this.#mainBrainHandler??this.#handler;if(!fn)throw new Error("Main-brain tool handler is unavailable");
-        return fn({...invocation,envId:this.#options.envId});
-      }});
-      live.mcp=launched.mcp;for(const header of launched.mcp.server.headers){this.#ephemeralSecrets.add(header.value);if(header.value.startsWith("Bearer "))this.#ephemeralSecrets.add(header.value.slice(7));}
-      live.driver=launched.driver;for(const wake of live.driverWaiters??[])wake();live.driverWaiters?.clear();if(terminal(live.stored.run.state)){live.driver.close();await this.#settle(live);}
-      return;
-    }
-    if(kind!=="grok-bot"&&(request.taskTools||request.allowSubagents||request.hasConnections||request.memoryEnabled)&&this.#handler&&request.runEpoch>=1){
-      live.mcp=await startExternalAgentMcp({runId:live.stored.run.id,taskId:request.taskId,runEpoch:request.runEpoch,cwd:live.stored.cwd,allowSubagents:Boolean(request.allowSubagents),hasConnections:Boolean(request.hasConnections),memoryEnabled:Boolean(request.memoryEnabled),...(request.memoryMode?{memoryMode:request.memoryMode}:{}),redact:value=>this.#redact(value),handler:async invocation=>{
-        if(this.#closed||this.#live.get(live.stored.run.id)!==live||terminal(live.stored.run.state))throw new Error("External collaboration scope has expired");
-        this.#workspace(request);
-        try{
-          return await this.#handler!({...invocation,envId:this.#options.envId});
-        }catch(error){
-          const msg=error instanceof Error?error.message:String(error);
-          if(invocation.name==="kulo_task_report"&&/Hub is offline|Hub disconnected|not sent|timed out/i.test(msg)){
-            return this.#recordOfflineTaskReport(live,invocation.args);
-          }
-          throw error;
-        }
-      }});
-      for(const header of live.mcp.server.headers){this.#ephemeralSecrets.add(header.value);if(header.value.startsWith("Bearer "))this.#ephemeralSecrets.add(header.value.slice(7));}
-    }
-    if(terminal(live.stored.run.state)){await live.mcp?.close();return;}
-    const context=this.#context(live,request);
-    live.launched=true;
-    const result=kind==="codex"?await connectCodex(context):kind==="claude-code"?await connectClaude(context):kind==="grok-bot"?await this.#grok(context):await connectAcp(context);
-    live.driver=result.driver;for(const wake of live.driverWaiters??[])wake();live.driverWaiters?.clear();
-    if(terminal(live.stored.run.state)){live.driver.close();await this.#settle(live);}
-  }
-  async #grok(context:ExternalDriverContext):Promise<{driver:ExternalDriver}>{return {driver:await connectGrok(context)};}
-  #context(live:LiveRun,request:RunRequest):ExternalDriverContext{
-    const executionCwd=live.stored.executionCwd??live.stored.cwd;
-    const inputsDir=path.join(this.#options.projectRegistry.scratchRoot,request.taskId.replace(/[^A-Za-z0-9._-]/g,"_"),"inputs");
-    const trustMode=this.#options.getExecutionTrustMode?.()??"sandboxed";
-    const blockedEnvNames=[...(this.#options.getBlockedEnvNames?.()??[])];
-    const fallbackReadOnlyNote=!request.developerInstructions&&request.readOnly&&!/Workspace Mode:\s*read_only|Read-only mode:/i.test(request.prompt)
-      ?"Read-only mode: inspect and analyze only; never modify files or perform write operations."
-      :"";
-    return{
-    binding:request.binding,executable:live.stored.executable,cwd:executionCwd,workspaceMode:live.stored.workspaceMode,scratchNotesDir:live.stored.scratchNotesDir,controlRoot:path.join(this.#options.projectRegistry.privateDirectory,"external-executions"),projectId:request.projectId,readOnly:request.readOnly,trustMode,blockedEnvNames,
-    prompt:[request.prompt,fallbackReadOnlyNote].filter(Boolean).join("\n\n"),
-    developerInstructions:request.developerInstructions,attachments:request.attachments,inputsDir,overlapsProtected:candidate=>this.#overlapsProtected(candidate),
-    modelId:request.modelId,thinkingLevel:request.thinkingLevel,serviceTier:request.serviceTier,sessionId:request.sessionId,runEpoch:request.runEpoch,timeoutMs:request.timeoutMs,servers:live.mcp?[live.mcp.server]:[],
-    pipe:async spec=>{
-      const factory=this.#options.pipeFactory??createExternalPipeFactory({controlRoot:path.join(this.#options.projectRegistry.privateDirectory,"external-executions"),projectId:request.projectId,kind:request.binding.kind,trustMode,blockedEnvNames});
-      const pipe=await factory(spec);const cleanup=async()=>{pipe.close();return pipe.cleanup?.()??pipe.exited.then(()=>true,()=>false);};
-      (live.cleanups??=[]).push(cleanup);
-      if(terminal(live.stored.run.state)||this.#closed){const quiescent=await cleanup();throw Object.assign(new Error("External agent scope expired during process launch"),{externalAgentQuiescent:quiescent});}
-      return pipe;
-    },
-    registerCleanup:cleanup=>{(live.cleanups??=[]).push(cleanup);},
-    event:(type,value)=>this.#event(live,type,value),activity:label=>this.#activity(live,label),quota:snapshot=>this.#recordPassiveQuota(live,snapshot),contextUsage:(usage,scope)=>this.#recordContextUsage(live,usage,scope),sessionMode:(mode,scope)=>this.#recordSessionMode(live,mode,scope),session:sessionId=>{if(typeof sessionId!=="string"||!sessionId||sessionId.length>512)throw new Error("Invalid native agent session ID");live.stored.run.sessionId=sessionId;void this.#persister.flush(live.stored);},
-    submitted:()=>{if(terminal(live.stored.run.state)||Date.now()>=(live.deadline??Infinity))throw new Error("External agent run has expired");live.submitted=true;live.stored.run.state="running";if(!live.stored.run.phase||live.stored.run.phase==="starting")live.stored.run.phase="investigating";this.#event(live,"state","Task accepted by local agent protocol");},complete:(state,error)=>this.#finish(live,state,error,state==="uncertain"?"disconnect":undefined),
-    permission:async(permissionId,title,choices)=>{
-      if(terminal(live.stored.run.state))throw new Error("External agent permission scope expired");
-      if(live.permissions.has(permissionId))throw new Error("Duplicate native permission request");
-      return new Promise<string>(resolve=>{live.permissions.set(permissionId,{choices:new Set(choices.map(choice=>choice.id)),resolve});live.stored.run.state="waiting";live.stored.run.phase="waiting_permission";live.stored.run.permissions.push({id:permissionId,title:this.#redact(title).slice(0,4000),choices:choices.map(choice=>({id:choice.id,label:this.#redact(choice.label).slice(0,500)}))});this.#event(live,"permission",title);});
-    },
 
-  };}
-  #redact(value:string):string{return redactWithKnownSecrets(value,this.#ephemeralSecrets,this.#envSecrets.get());}
-  #recordPassiveQuota(live:LiveRun,snapshot:ExternalAgentQuotaProbeResult):void{
-    if(live.stored.fingerprint==="probe"||snapshot.kind!==live.stored.run.kind)return;
-    const merged=mergeQuotaProbeResults(live.stored.run.latestQuota,snapshot);
-    if(!isValidQuotaProbeResult(merged))return;
-    live.stored.run.latestQuota=merged;
-    void this.#persister.flush(live.stored);
+  #addMcpSecrets(mcp: ExternalAgentMcpServer | MainBrainMcpServer): void {
+    for (const h of mcp.server.headers) { this.#eph.add(h.value); if (h.value.startsWith("Bearer ")) this.#eph.add(h.value.slice(7)); }
   }
-  #recordContextUsage(live:LiveRun,usage:ExternalAgentContextUsage,scope:{envId:string;sessionId:string;runEpoch:number}):void{
-    if(live.stored.fingerprint==="probe"||terminal(live.stored.run.state)||this.#live.get(live.stored.run.id)!==live)return;
-    if(scope.envId!==this.#options.envId||scope.runEpoch!==live.stored.run.runEpoch||!live.stored.run.sessionId||scope.sessionId!==live.stored.run.sessionId)return;
-    const normalized=normalizeExternalContextUsage(usage);
-    if(!normalized)return;
-    live.stored.run.contextUsage=normalized;
-  }
-  #recordSessionMode(live:LiveRun,mode:string,scope:{envId:string;sessionId:string;runEpoch:number}):void{
-    if(live.stored.fingerprint==="probe"||terminal(live.stored.run.state)||this.#live.get(live.stored.run.id)!==live)return;
-    if(scope.envId!==this.#options.envId||scope.runEpoch!==live.stored.run.runEpoch||!live.stored.run.sessionId||scope.sessionId!==live.stored.run.sessionId)return;
-    const clean=this.#redact(mode).replace(/[\x00-\x1f\x7f]/g,"").trim().slice(0,128);
-    if(!clean)return;
-    live.stored.run.activeSessionMode=clean;
-  }
-  #activity(live:LiveRun,label?:string):void{
-    if(terminal(live.stored.run.state))return;
-    const now=Date.now();
-    if(now-(live.lastHeartbeatAt??0)<10_000)return;
-    live.lastHeartbeatAt=now;
-    this.#event(live,"state",label||"Working...");
-  }
-  #event(live:LiveRun,type:ExternalAgentRun["events"][number]["type"],value:string):void{
-    if(terminal(live.stored.run.state))return;const text=this.#redact(value).slice(0,16_000);if(!text)return;
-    const run=live.stored.run,event={sequence:run.nextSequence++,at:Date.now(),type,text},bytes=Buffer.byteLength(JSON.stringify(event),"utf8");
-    run.events.push(event);live.eventBytes.push(bytes);live.totalEventBytes+=bytes;
-    while(run.events.length>400||(run.events.length>0&&2+live.totalEventBytes+(run.events.length-1)>512_000)){run.events.shift();live.totalEventBytes-=live.eventBytes.shift()??0;}
-    if(type==="message")run.text=(run.text+text).slice(-256_000);
-    if(type==="thought")run.streamingThinking=((run.streamingThinking??"")+text).slice(-128_000);
-    run.phase=inferPhaseFromEvent(type,text,run.permissions.length>0,run.phase);
-    if(type==="tool")recordTouchedFiles(run,text,live.stored.executionCwd??live.stored.cwd);
-    if(type==="message"||type==="thought")this.#persister.schedule(live.stored);else void this.#persister.flush(live.stored);
-  }
-  #finish(live:LiveRun,state:"completed"|"failed"|"cancelled"|"uncertain",error?:string,uncertainReason?:ExternalAgentUncertainReason):void{
-    if(terminal(live.stored.run.state))return;const run=live.stored.run;run.state=state;if(state==="uncertain"&&uncertainReason)run.uncertainReason=uncertainReason;run.quiescent=!live.launched;for(const resolve of live.terminalWaiters??[])resolve();live.terminalWaiters?.clear();for(const wake of live.driverWaiters??[])wake();live.driverWaiters?.clear();run.error=error?this.#redact(error).slice(0,4000):undefined;run.permissions=[];
-    for(const pending of live.permissions.values())pending.resolve("");live.permissions.clear();if(live.timer)clearTimeout(live.timer);
-    if(live.stored.workspaceMode==="staged"){
-      const staged=this.#staged.get(run.taskId);
-      if(staged&&!staged.appliedAt&&fs.existsSync(staged.stagedDir)){
-        try{
-          const detail=computeStagedDiff({sourceDir:staged.sourceDir,stagedDir:staged.stagedDir,baseline:staged.baseline,maxPreviewBytes:24*1024,extraIgnoredPaths:live.stored.scratchNotesDir?[live.stored.scratchNotesDir]:undefined});
-          run.stagedDiff={
-            hasChanges:detail.hasChanges,
-            added:detail.added,
-            modified:detail.modified,
-            deleted:detail.deleted,
-            ...(detail.emptyDirsAdded?.length?{emptyDirsAdded:detail.emptyDirsAdded}:{}),
-            ...(detail.emptyDirsDeleted?.length?{emptyDirsDeleted:detail.emptyDirsDeleted}:{}),
-            ...(detail.modeChanged?.length?{modeChanged:detail.modeChanged}:{}),
-            ...(detail.sensitivePaths?.length?{sensitivePaths:detail.sensitivePaths}:{}),
-            conflictFiles:detail.conflictFiles,
-            unifiedPreview:this.#redact(detail.unifiedPreview).slice(0,24*1024),
-            truncated:detail.truncated,
-          };
-        }catch{/* Keep terminal receipt durable even if diff inspection fails */}
+
+  async #launch(live: LiveRun, req: RunRequest): Promise<void> {
+    const { stored, stored: { run } } = live, kind = req.binding.kind;
+    if (kind === "dots" || kind === "muse") throw new Error(`${kind} is reserved`);
+    if (kind !== "grok-bot" && !stored.executable) throw new Error("Local agent executable unavailable");
+    const expired = () => this.#closed || this.#live.get(run.id) !== live || isTerm(run.state);
+
+    let driver: ExternalDriver;
+    if (req.mainBrain?.mode === "main_brain") {
+      const ctx = this.#context(live, req); live.launched = true;
+      const launched = await launchMainBrainAcpTurn({
+        ...ctx, stateDir: this.rootDir, request: req, redact: (v) => this.#redact(v),
+        toolHandler: async (inv) => {
+          if (expired()) throw new Error("Main-brain turn expired");
+          const fn = this.#mbHandler ?? this.#handler;
+          if (!fn) throw new Error("Main-brain handler unavailable");
+          return fn({ ...inv, envId: this.#o.envId });
+        },
+      });
+      live.mcp = launched.mcp; this.#addMcpSecrets(launched.mcp); driver = launched.driver;
+    } else {
+      if (kind !== "grok-bot" && (req.taskTools || req.allowSubagents || req.hasConnections || req.memoryEnabled) && this.#handler && req.runEpoch >= 1) {
+        live.mcp = await startExternalAgentMcp({
+          runId: run.id, taskId: req.taskId, runEpoch: req.runEpoch, cwd: stored.cwd,
+          allowSubagents: Boolean(req.allowSubagents), hasConnections: Boolean(req.hasConnections),
+          memoryEnabled: Boolean(req.memoryEnabled), ...(req.memoryMode ? { memoryMode: req.memoryMode } : {}),
+          redact: (v) => this.#redact(v),
+          handler: async (inv) => {
+            if (expired()) throw new Error("Collaboration scope expired");
+            this.#workspace(req);
+            try { return await this.#handler!({ ...inv, envId: this.#o.envId }); }
+            catch (err) {
+              if (inv.name === "kulo_task_report" && /Hub is offline|Hub disconnected|not sent|timed out/i.test(errMsg(err, String(err)))) return this.#recordOfflineReport(live, inv.args);
+              throw err;
+            }
+          },
+        });
+        this.#addMcpSecrets(live.mcp);
       }
-    }else if(live.stored.workspaceMode==="read_only"&&live.stored.executionCwd&&live.stored.executionCwd!==live.stored.cwd){
-      const staged=this.#staged.get(run.taskId);
-      if(staged&&fs.existsSync(staged.stagedDir)){
-        try{
-          const detail=computeStagedDiff({sourceDir:staged.sourceDir,stagedDir:staged.stagedDir,baseline:staged.baseline,maxPreviewBytes:4096,extraIgnoredPaths:live.stored.scratchNotesDir?[live.stored.scratchNotesDir]:undefined});
-          const mutated=[...new Set([...detail.added,...detail.modified,...detail.deleted,...(detail.emptyDirsAdded??[]),...(detail.emptyDirsDeleted??[])])].sort();
-          if(mutated.length>0){
-            run.readOnlyViolation={mutatedPaths:mutated.slice(0,50),totalCount:mutated.length,discardedFromClone:true};
-          }
-        }catch{/* Never fail terminal settlement on read-only audit */}
-      }
-    }else if(live.stored.readOnly&&live.readOnlyBeforeSnapshot&&live.readOnlyBeforeSnapshot.kind!=="skipped"){
-      try{
-        const mutated=diffDirectReadOnlySnapshot(live.readOnlyBeforeSnapshot,live.stored.cwd,live.stored.scratchNotesDir);
-        if(mutated.length>0){
-          run.readOnlyViolation={mutatedPaths:mutated.slice(0,50),totalCount:mutated.length,discardedFromClone:false};
-        }
-      }catch{/* Never fail terminal settlement on read-only audit */}
+      if (isTerm(run.state)) { await live.mcp?.close(); return; }
+      const ctx = this.#context(live, req); live.launched = true;
+      driver = kind === "grok-bot" ? await connectGrok(ctx) : (await this.#connectDriver(kind, ctx, false)).driver;
     }
-    run.events.push({sequence:run.nextSequence++,at:Date.now(),type:state==="failed"||state==="uncertain"?"error":"state",text:run.error??state});
-    if(!live.launched)this.#persister.writeSyncIfIdle(live.stored);else void this.#persister.flush(live.stored);
-    if(run.quiescent)this.#live.delete(run.id);else this.#track(this.#settle(live));
-    if(live.mcp)this.#track(live.mcp.close());
+    live.driver = driver;
+    for (const wake of live.drvW ?? []) wake(); live.drvW?.clear();
+    if (isTerm(run.state)) { driver.close(); await this.#settle(live); }
   }
-  async #settle(live:LiveRun):Promise<boolean>{
-    if(live.stored.run.quiescent===true){await this.#persister.whenIdle(live.stored.run.id);return true;}
-    if(!terminal(live.stored.run.state))return false;
-    return live.settling??=(async()=>{
-      let quiescent=false;
-      if(!live.driver){
-        if(!live.cleanups?.length)return false;
-        quiescent=(await Promise.all(live.cleanups.map(cleanup=>cleanup().catch(()=>false)))).every(Boolean)&&live.stored.run.kind!=="grok-bot";
-      }else{
-        live.driver.close();
-        const reaped=await live.driver.cleanup?.().catch(()=>false)??false;
-        quiescent=reaped&&live.stored.run.kind!=="grok-bot";
-      }
-      if(quiescent&&live.stored.workspaceMode==="read_only"&&live.stored.executionCwd&&live.stored.executionCwd!==live.stored.cwd){fs.rmSync(live.stored.executionCwd,{recursive:true,force:true});}
-      live.stored.run.quiescent=quiescent;await this.#persister.flush(live.stored);
-      if(quiescent)this.#live.delete(live.stored.run.id);
+
+  #context(live: LiveRun, req: RunRequest): ExternalDriverContext {
+    const { stored, stored: { run } } = live, cwd = stored.executionCwd ?? stored.cwd;
+    const inputsDir = path.join(this.#reg.scratchRoot, safeSeg(req.taskId), "inputs");
+    const trustMode = this.#o.getExecutionTrustMode?.() ?? "sandboxed", blockedEnvNames = [...(this.#o.getBlockedEnvNames?.() ?? [])];
+    const roNote = !req.developerInstructions && req.readOnly && !/Workspace Mode:\s*read_only|Read-only mode:/i.test(req.prompt)
+      ? "Read-only mode: inspect and analyze only; never modify files or perform write operations." : "";
+    return {
+      binding: req.binding, executable: stored.executable, cwd, workspaceMode: stored.workspaceMode,
+      scratchNotesDir: stored.scratchNotesDir, controlRoot: this.#ctl, projectId: req.projectId, readOnly: req.readOnly,
+      trustMode, blockedEnvNames, prompt: [req.prompt, roNote].filter(Boolean).join("\n\n"),
+      developerInstructions: req.developerInstructions, attachments: req.attachments, inputsDir,
+      overlapsProtected: (c) => this.#overlapsProtected(c), modelId: req.modelId, thinkingLevel: req.thinkingLevel,
+      serviceTier: req.serviceTier, sessionId: req.sessionId, runEpoch: req.runEpoch, timeoutMs: req.timeoutMs,
+      servers: live.mcp ? [live.mcp.server] : [],
+      pipe: async (spec) => {
+        const pipe = await (this.#o.pipeFactory ?? createExternalPipeFactory({
+          controlRoot: this.#ctl, projectId: req.projectId, kind: req.binding.kind, trustMode, blockedEnvNames,
+        }))(spec);
+        const cleanup = () => { pipe.close(); return cleanupPipe(pipe); };
+        (live.cleanups ??= []).push(cleanup);
+        if (isTerm(run.state) || this.#closed) {
+          throw Object.assign(new Error("Scope expired during launch"), { externalAgentQuiescent: await cleanup() });
+        }
+        return pipe;
+      },
+      registerCleanup: (c) => { (live.cleanups ??= []).push(c); },
+      event: (t, v) => this.#event(live, t, v),
+      activity: (l) => {
+        if (!isTerm(run.state) && Date.now() - (live.lastHb ?? 0) >= 10_000) {
+          live.lastHb = Date.now();
+          this.#event(live, "state", l || "Working...");
+        }
+      },
+      quota: (snap) => {
+        if (stored.fingerprint === "probe" || snap.kind !== run.kind) return;
+        const m = mergeQuotaProbeResults(run.latestQuota, snap);
+        if (isValidQuotaProbeResult(m)) { run.latestQuota = m; void this.#p.flush(stored); }
+      },
+      contextUsage: (u, s) => this.#recordScoped(live, s, () => {
+        const n = normalizeExternalContextUsage(u);
+        if (n) run.contextUsage = n;
+      }),
+      sessionMode: (m, s) => this.#recordScoped(live, s, () => {
+        const c = this.#redact(m).replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 128);
+        if (c) run.activeSessionMode = c;
+      }),
+      session: (sid) => {
+        if (typeof sid !== "string" || !sid || sid.length > 512) throw new Error("Invalid session ID");
+        run.sessionId = sid;
+        void this.#p.flush(stored);
+      },
+      submitted: () => {
+        if (isTerm(run.state) || Date.now() >= (live.deadline ?? Infinity)) throw new Error("Run expired");
+        live.submitted = true; run.state = "running";
+        if (!run.phase || run.phase === "starting") run.phase = "investigating";
+        this.#event(live, "state", "Task accepted");
+      },
+      complete: (st, err) => this.#finish(live, st, err, st === "uncertain" ? "disconnect" : undefined),
+      permission: async (permId, title, choices) => {
+        if (isTerm(run.state)) throw new Error("Permission scope expired");
+        if (live.perms.has(permId)) throw new Error("Duplicate permission");
+        return new Promise<string>((resolve) => {
+          live.perms.set(permId, { choices: new Set(choices.map((c) => c.id)), resolve });
+          run.state = "waiting"; run.phase = "waiting_permission";
+          run.permissions.push({ id: permId, title: this.#redact(title).slice(0, 4000), choices: choices.map((c) => ({ id: c.id, label: this.#redact(c.label).slice(0, 500) })) });
+          this.#event(live, "permission", title);
+        });
+      },
+    };
+  }
+
+  #redact(v: string): string { return redactWithKnownSecrets(v, this.#eph, this.#sec.get()); }
+  #recordScoped(live: LiveRun, scope: { envId: string; sessionId: string; runEpoch: number }, apply: () => void): void {
+    const { stored, stored: { run } } = live;
+    if (stored.fingerprint !== "probe" && !isTerm(run.state) && this.#live.get(run.id) === live &&
+      scope.envId === this.#o.envId && scope.runEpoch === run.runEpoch && run.sessionId && scope.sessionId === run.sessionId) apply();
+  }
+
+  #event(live: LiveRun, type: Run["events"][number]["type"], value: string): void {
+    const { stored, stored: { run } } = live;
+    if (isTerm(run.state)) return;
+    const text = this.#redact(value).slice(0, 16_000);
+    if (!text) return;
+    const ev = { sequence: run.nextSequence++, at: Date.now(), type, text }, bytes = Buffer.byteLength(JSON.stringify(ev), "utf8");
+    run.events.push(ev); live.evBytes.push(bytes); live.evBytesTotal += bytes;
+    while (run.events.length > 400 || (run.events.length > 0 && 2 + live.evBytesTotal + (run.events.length - 1) > 512_000)) {
+      run.events.shift(); live.evBytesTotal -= live.evBytes.shift() ?? 0;
+    }
+    if (type === "message") run.text = (run.text + text).slice(-256_000);
+    if (type === "thought") run.streamingThinking = ((run.streamingThinking ?? "") + text).slice(-128_000);
+    run.phase = inferPhase(type, text, run.permissions.length > 0, run.phase);
+    if (type === "tool") recordTouchedFiles(run, text, stored.executionCwd ?? stored.cwd);
+    if (type === "message" || type === "thought") this.#p.schedule(stored); else void this.#p.flush(stored);
+  }
+
+  #finish(live: LiveRun, state: "completed" | "failed" | "cancelled" | "uncertain", error?: string, reason?: ExternalAgentUncertainReason): void {
+    const { stored, stored: { run } } = live;
+    if (isTerm(run.state)) return;
+    run.state = state; if (state === "uncertain" && reason) run.uncertainReason = reason;
+    run.quiescent = !live.launched;
+    for (const w of [...(live.termW ?? []), ...(live.drvW ?? [])]) w();
+    live.termW?.clear(); live.drvW?.clear();
+    run.error = error ? this.#redact(error).slice(0, 4000) : undefined;
+    run.permissions = []; for (const p of live.perms.values()) p.resolve(""); live.perms.clear();
+    if (live.timer) clearTimeout(live.timer);
+
+    const extraIgnored = stored.scratchNotesDir ? [stored.scratchNotesDir] : undefined, staged = this.#staged.get(run.taskId);
+    const setRo = (m: string[], discardedFromClone: boolean) => { if (m.length) run.readOnlyViolation = { mutatedPaths: m.slice(0, 50), totalCount: m.length, discardedFromClone }; };
+    if (stored.workspaceMode === "staged" && staged && !staged.appliedAt && fs.existsSync(staged.stagedDir)) {
+      try {
+        const { diff: _d, filteredPath: _f, autoExecPaths: _a, ...summary } = this.#runDiff(staged, 24 * 1024, undefined, extraIgnored);
+        run.stagedDiff = { ...summary, unifiedPreview: this.#redact(summary.unifiedPreview).slice(0, 24 * 1024) };
+      } catch { /* ignore */ }
+    } else if (stored.workspaceMode === "read_only" && stored.executionCwd && stored.executionCwd !== stored.cwd && staged && fs.existsSync(staged.stagedDir)) {
+      try {
+        const d = this.#runDiff(staged, 4096, undefined, extraIgnored);
+        setRo([...new Set([...d.added, ...d.modified, ...d.deleted, ...(d.emptyDirsAdded ?? []), ...(d.emptyDirsDeleted ?? [])])].sort(), true);
+      } catch { /* ignore */ }
+    } else if (stored.readOnly && live.roBefore && live.roBefore.kind !== "skipped") {
+      try {
+        const b = live.roBefore, a = captureRoSnapshot(stored.cwd, stored.scratchNotesDir);
+        if (a.kind === b.kind) setRo([...new Set([...b.entries.keys(), ...a.entries.keys()])].filter((k) => b.entries.get(k) !== a.entries.get(k)).sort(), false);
+      } catch { /* ignore */ }
+    }
+    run.events.push({ sequence: run.nextSequence++, at: Date.now(), type: state === "failed" || state === "uncertain" ? "error" : "state", text: run.error ?? state });
+    if (!live.launched) this.#p.writeSyncIfIdle(stored); else void this.#p.flush(stored);
+    if (run.quiescent) this.#live.delete(run.id); else this.#track(this.#settle(live));
+    if (live.mcp) this.#track(live.mcp.close());
+  }
+
+  async #settle(live: LiveRun): Promise<boolean> {
+    const { stored, stored: { run } } = live;
+    if (run.quiescent === true) { await this.#p.whenIdle(run.id); return true; }
+    if (!isTerm(run.state)) return false;
+    return (live.settling ??= (async () => {
+      const ok = !live.driver ? await runCleanups(live.cleanups) : (live.driver.close(), await live.driver.cleanup?.().catch(() => false) ?? false);
+      const quiescent = ok && run.kind !== "grok-bot";
+      if (quiescent && stored.workspaceMode === "read_only" && stored.executionCwd && stored.executionCwd !== stored.cwd) fs.rmSync(stored.executionCwd, { recursive: true, force: true });
+      run.quiescent = quiescent; await this.#p.flush(stored);
+      if (quiescent) this.#live.delete(run.id);
       return quiescent;
-    })().finally(()=>{live.settling=undefined;});
+    })().finally(() => { live.settling = undefined; }));
   }
-  #track(task:Promise<unknown>):void{this.#background.add(task);void task.then(()=>this.#background.delete(task),(error:unknown)=>{this.#background.delete(task);this.#backgroundError=error instanceof Error?error:new Error("External runtime cleanup failed");});}
-  async #recordOfflineTaskReport(live:LiveRun,rawArgs:Record<string,unknown>):Promise<{recorded:true;queuedOffline:true;reportId:string;pendingNativeCompletion:true;instruction?:string}>{
-    const existing=live.stored.pendingReports??[];
-    if(existing.length>=16)throw new Error("Offline report outbox limit reached");
-    const state=String(rawArgs.state);
-    if(!["progress","blocked","ready","failed"].includes(state))throw new Error("Invalid task report state");
-    const summaryRaw=typeof rawArgs.summary==="string"?rawArgs.summary.trim():"";
-    if(!summaryRaw||summaryRaw.length>4000||summaryRaw.includes("\0"))throw new Error("Invalid task report summary");
-    const deliverableRaw=rawArgs.deliverable===undefined?undefined:typeof rawArgs.deliverable==="string"&&rawArgs.deliverable.trim()&&rawArgs.deliverable.length<=60_000&&!rawArgs.deliverable.includes("\0")?rawArgs.deliverable.trim():(()=>{throw new Error("Invalid task report deliverable");})();
-    const questionRaw=rawArgs.question===undefined?undefined:typeof rawArgs.question==="string"&&rawArgs.question.trim()&&rawArgs.question.length<=2000&&!rawArgs.question.includes("\0")?rawArgs.question.trim():(()=>{throw new Error("Invalid task report question");})();
 
-    const reportId=`outbox-${randomUUID().replace(/-/g,"").slice(0,20)}`;
-    const snappedFiles:ExternalAgentPendingReportFile[]=[];
-    if(rawArgs.files!==undefined){
-      if(!Array.isArray(rawArgs.files)||rawArgs.files.length>16)throw new Error("Invalid task report files");
-      const baseRoot=canonicalExecutionPath(live.stored.executionCwd??live.stored.cwd);
-      const scratchRoot=live.stored.scratchNotesDir?canonicalExecutionPath(live.stored.scratchNotesDir):undefined;
-      const outboxDir=path.join(this.rootDir,"outbox",hash(live.stored.run.id));
-      fs.mkdirSync(outboxDir,{recursive:true,mode:0o700});
-      let totalBytes=0;
-      const MAX_SINGLE_FILE=25*1024*1024;
-      const MAX_TOTAL_BYTES=50*1024*1024;
-      for(const [index,rawItem] of rawArgs.files.entries()){
-        if(!object(rawItem)||typeof rawItem.path!=="string"||!rawItem.path.trim()||rawItem.path.length>4096||rawItem.path.includes("\0"))throw new Error("Invalid offline report file path");
-        const rawPath=rawItem.path.trim();
-        const candidate=path.isAbsolute(rawPath)?rawPath:path.resolve(baseRoot,rawPath);
-        const canonicalCandidate=canonicalExecutionPath(candidate);
-        const allowed=within(canonicalCandidate,baseRoot)||(scratchRoot?within(canonicalCandidate,scratchRoot):false);
-        if(!allowed||this.#overlapsProtected(canonicalCandidate)){
-          throw new Error(`Offline report file escapes authorized task workspace: ${rawPath}`);
+  #track(t: Promise<unknown>): void {
+    this.#bg.add(t);
+    void t.then(() => this.#bg.delete(t), (e: unknown) => { this.#bg.delete(t); this.#bgErr = e instanceof Error ? e : new Error("Cleanup failed"); });
+  }
+
+  async #recordOfflineReport(live: LiveRun, raw: Record<string, unknown>) {
+    const { stored, stored: { run } } = live, existing = stored.pendingReports ?? [];
+    if (existing.length >= 16) throw new Error("Outbox full");
+    const state = String(raw.state);
+    if (!["progress", "blocked", "ready", "failed"].includes(state)) throw new Error("Invalid report state");
+    const field = (v: unknown, max: number, req: boolean) => {
+      if (v === undefined) { if (req) throw new Error("Missing field"); return undefined; }
+      if (typeof v !== "string" || !v.trim() || v.length > max || v.includes("\0")) throw new Error("Invalid field");
+      return v.trim();
+    };
+    const trimOpt = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
+    const summaryRaw = field(raw.summary, 4000, true)!, deliverableRaw = field(raw.deliverable, 60_000, false), questionRaw = field(raw.question, 2000, false);
+    const reportId = `outbox-${randomUUID().replace(/-/g, "").slice(0, 20)}`, files: ExternalAgentPendingReportFile[] = [];
+    if (raw.files !== undefined) {
+      if (!Array.isArray(raw.files) || raw.files.length > 16) throw new Error("Invalid report files");
+      const base = canon(stored.executionCwd ?? stored.cwd), scratch = stored.scratchNotesDir ? canon(stored.scratchNotesDir) : undefined;
+      const outboxDir = privDir(path.join(this.rootDir, "outbox", sha256(run.id)));
+      let total = 0;
+      for (const [idx, item] of raw.files.entries()) {
+        if (!isObj(item)) throw new Error("Invalid file entry");
+        const rawPath = field(item.path, 4096, true)!, c = canon(path.isAbsolute(rawPath) ? rawPath : path.resolve(base, rawPath));
+        if (!(within(c, base) || Boolean(scratch && within(c, scratch))) || this.#overlapsProtected(c)) throw new Error(`File escapes workspace: ${rawPath}`);
+        const st = fs.lstatSync(c);
+        if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 25 * 1024 * 1024 || (total += st.size) > 50 * 1024 * 1024) {
+          throw new Error(`Invalid snapshot file: ${rawPath}`);
         }
-        const stat=fs.lstatSync(canonicalCandidate);
-        if(!stat.isFile()||stat.isSymbolicLink())throw new Error(`Offline report file must be a regular file: ${rawPath}`);
-        if(stat.size<=0||stat.size>MAX_SINGLE_FILE||totalBytes+stat.size>MAX_TOTAL_BYTES){
-          throw new Error(`Offline report file exceeds snapshot size limit: ${rawPath}`);
-        }
-        totalBytes+=stat.size;
-        const safeBase=path.basename(canonicalCandidate).replace(/[^A-Za-z0-9._-]/g,"_").slice(0,80)||"file";
-        const snapshotPath=path.join(outboxDir,`${reportId}-${index}-${safeBase}`);
-        const bytes=fs.readFileSync(canonicalCandidate);
-        const sha256=createHash("sha256").update(bytes).digest("hex");
-        fs.writeFileSync(snapshotPath,bytes,{mode:0o600});
-        snappedFiles.push({
-          originalPath:rawPath,
-          snapshotPath,
-          ...(typeof rawItem.name==="string"&&rawItem.name.trim()?{name:rawItem.name.trim().slice(0,180)}:{}),
-          ...(typeof rawItem.mime_type==="string"&&rawItem.mime_type.trim()?{mimeType:rawItem.mime_type.trim().slice(0,120)}:{}),
-          ...(typeof rawItem.caption==="string"&&rawItem.caption.trim()?{caption:rawItem.caption.trim().slice(0,500)}:{}),
-          size:bytes.byteLength,
-          sha256,
+        const snapshotPath = path.join(outboxDir, `${reportId}-${idx}-${safeSeg(path.basename(c)).slice(0, 80) || "file"}`);
+        const bytes = fs.readFileSync(c);
+        fs.writeFileSync(snapshotPath, bytes, { mode: 0o600 });
+        const name = trimOpt(item.name, 180), mimeType = trimOpt(item.mime_type, 120), caption = trimOpt(item.caption, 500);
+        files.push({
+          originalPath: rawPath, snapshotPath, size: bytes.byteLength, sha256: sha256(bytes),
+          ...(name ? { name } : {}), ...(mimeType ? { mimeType } : {}), ...(caption ? { caption } : {}),
         });
       }
     }
-
-    const entry:ExternalAgentPendingReport={
-      reportId,
-      state:state as ExternalAgentPendingReport["state"],
-      summary:this.#redact(summaryRaw),
-      ...(deliverableRaw?{deliverable:this.#redact(deliverableRaw)}:{}),
-      ...(questionRaw?{question:this.#redact(questionRaw)}:{}),
-      ...(snappedFiles.length?{files:snappedFiles}:{}),
-      at:Date.now(),
+    const entry: Report = {
+      reportId, state: state as Report["state"], summary: this.#redact(summaryRaw), at: Date.now(),
+      ...(deliverableRaw ? { deliverable: this.#redact(deliverableRaw) } : {}),
+      ...(questionRaw ? { question: this.#redact(questionRaw) } : {}),
+      ...(files.length ? { files } : {}),
     };
-    live.stored.pendingReports=[...existing,entry];
-    await this.#persister.flush(live.stored);
-    return{
-      recorded:true,
-      queuedOffline:true,
-      reportId,
-      pendingNativeCompletion:true,
-      ...(["ready","blocked","failed"].includes(state)?{instruction:"Report recorded. End your turn immediately with one brief sentence; do not repeat the full report or make further edits."}:{}),
+    stored.pendingReports = [...existing, entry]; await this.#p.flush(stored);
+    return {
+      recorded: true as const, queuedOffline: true as const, reportId, pendingNativeCompletion: true as const,
+      ...(["ready", "blocked", "failed"].includes(state) ? { instruction: "Report recorded. End your turn immediately with one brief sentence." } : {}),
     };
   }
-  #snapshot(stored:StoredRun,after?:number,compact?:boolean):ExternalAgentRun{
-    const filteredEvents=stored.run.events.filter(event=>after===undefined||event.sequence>after);
-    if(compact){
-      const {latestQuota:_omittedQuota,...compactRun}=stored.run;
-      return structuredClone({
-        ...compactRun,
-        text:stored.run.text.slice(-1600),
-        events:filteredEvents.slice(-15),
-      });
-    }
-    const pending=stored.pendingReports;
-    if(pending?.length){
-      // Anti-race iron rule: withhold terminal state until Hub consumes & ACKs every buffered offline report.
-      return structuredClone({
-        ...stored.run,
-        state:terminal(stored.run.state)?"running":stored.run.state,
-        pendingReports:pending,
-        events:filteredEvents,
-      });
-    }
-    return structuredClone({...stored.run,events:filteredEvents});
+
+  #snapshot(st: StoredRun, after?: number, compact?: boolean): Run {
+    const events = st.run.events.filter((e) => after === undefined || e.sequence > after);
+    if (compact) { const { latestQuota: _, ...rest } = st.run; return structuredClone({ ...rest, text: st.run.text.slice(-1600), events: events.slice(-15) }); }
+    if (st.pendingReports?.length) return structuredClone({ ...st.run, state: isTerm(st.run.state) ? "running" : st.run.state, pendingReports: st.pendingReports, events });
+    return structuredClone({ ...st.run, events });
   }
-  async #detect(kind:ExternalAgentKind,requested?:string):Promise<ExternalAgentDetection>{
+
+  async #detect(kind: Kind, requested?: string): Promise<Det> {
     await primeLoginShellPath();
-    if(isPersonalExternalAgentKind(kind)){
-      if(kind==="grok-bot"){
-        const appInfo=detectMacDesktopApp("Grok Bot.app");
-        return{kind,installed:false,...(appInfo.installed?{desktopAppInstalled:true}:{}),...(appInfo.version?{version:appInfo.version}:{}),authenticated:null,models:[],capabilities:externalCapabilities(kind),error:"Experimental: specify an existing local CDP endpoint and a dedicated Bot"};
-      }
-      return{kind,installed:false,authenticated:null,models:[],capabilities:externalCapabilities(kind),error:"Reserved local adapter"};
+    const base = { kind, installed: false, authenticated: null as boolean | null, models: [], capabilities: externalCapabilities(kind) };
+    if (isPersonalExternalAgentKind(kind)) {
+      if (kind !== "grok-bot") return { ...base, error: "Reserved local adapter" };
+      const app = detectMacApp("Grok Bot.app");
+      return { ...base, ...(app.installed ? { desktopAppInstalled: true } : {}), ...(app.version ? { version: app.version } : {}), error: "Experimental: specify local CDP endpoint and Bot ID" };
     }
-    let executable:string|undefined;
-    try{
-      executable=resolveExternalExecutable(kind,requested);
-    }catch(error){
-      return{kind,installed:false,authenticated:null,models:[],capabilities:externalCapabilities(kind),error:this.#redact(error instanceof Error?error.message:"Local client executable is unavailable")};
-    }
-    if(!executable)return{kind,installed:false,authenticated:null,models:[],capabilities:externalCapabilities(kind),error:kind==="acp"?"Custom ACP client requires an absolute native executable path":"Local client executable was not found"};
-    const flavor=getAcpFlavor(kind);
-    let version:string|undefined;
-    try{version=this.#redact(await executableOutput(executable,[...(flavor?.versionArgs??["--version"])])).slice(0,200);}catch{/* Protocol probe reports executable readiness separately. */}
-    const authenticated=kind==="claude-code"
-      ? await detectClaudeAuthenticated(executable,this.#options.getBlockedEnvNames?.())
-      : flavor?.detectAuth
-        ? await flavor.detectAuth(executable,augmentedNativePath(process.env.PATH??""))
-        : null;
-    return{kind,installed:true,executable,version,authenticated,models:[],capabilities:externalCapabilities(kind)};
-  }
-  async #probe(value:ExternalAgentBinding,modelId?:string):Promise<ExternalAgentDetection>{
-    if(value.kind==="grok-bot")return detectGrok(value);
-    if(value.kind==="acp"&&value.acpArgs!==undefined){
-      const validated=validateCustomAcpArgs(value.acpArgs);
-      if(!validated.ok)return{kind:value.kind,installed:false,authenticated:null,models:[],capabilities:externalCapabilities(value.kind),error:validated.error};
-    }
-    const detection=await this.#detect(value.kind,value.executable);
-    if(!detection.installed||detection.authenticated===false)return detection;
-    const cwd=path.join(this.#options.rootDir,"external-agent-check");fs.mkdirSync(cwd,{recursive:true,mode:0o700});
-    const request:RunRequest={operation:"run",binding:value,taskId:`probe:${randomUUID()}`,runEpoch:0,requestId:`probe:${randomUUID()}`,prompt:"",cwd,readOnly:true,allowSubagents:false,timeoutMs:30_000,modelId};this.#workspace(request);
-    const stored:StoredRun={version:1,fingerprint:"probe",cwd,executable:detection.executable!,readOnly:true,run:{id:request.requestId,taskId:request.taskId,runEpoch:0,kind:value.kind,state:"starting",text:"",events:[],permissions:[],nextSequence:1,quiescent:false}};
-    const live:LiveRun={stored,submitted:false,permissions:new Map(),eventBytes:[],totalEventBytes:0};const context=this.#context(live,request);
-    // No prompt and no provider request: successful initialize is connectivity, not an authentication claim.
-    let driver:ExternalDriver|undefined;try{
-      const result=value.kind==="codex"?await connectCodex(context,true):value.kind==="claude-code"?await connectClaude(context,true):await connectAcp(context,true);driver=result.driver;detection.models=result.models;detection.authenticated="authenticated" in result&&typeof result.authenticated==="boolean"?result.authenticated:detection.authenticated;
-    }catch(error){
-      if(value.kind!=="codex"&&value.kind!=="claude-code"&&isAcpAuthRequiredError(error))detection.authenticated=false;
-      else detection.error=this.#redact(error instanceof Error?error.message:"Local agent protocol probe failed");
-    }finally{driver?.close();const cleanup=await Promise.all((live.cleanups??[]).map(close=>close().catch(()=>false)));if(cleanup.some(value=>!value))detection.error=detection.error??"Local protocol process cleanup is pending";}
-    return detection;
-  }
-  async #quota(value:ExternalAgentBinding,externalSignal?:AbortSignal):Promise<ExternalAgentQuotaProbeResult>{
-    await primeLoginShellPath();
-    if(!isQuotaSupportedExternalAgentKind(value.kind)){
-      return{kind:value.kind,status:"unsupported",source:"live",fetchedAt:Date.now(),windows:[]};
-    }
-    let executable:string|undefined;
-    try{
-      executable=resolveExternalExecutable(value.kind,value.executable);
-    }catch(error){
-      return{kind:value.kind,status:"unavailable",source:"live",fetchedAt:Date.now(),windows:[],error:sanitizeQuotaError(error instanceof Error?error.message:"Local client executable is unavailable",v=>this.#redact(v))};
-    }
-    if(!executable){
-      return{kind:value.kind,status:"unavailable",source:"live",fetchedAt:Date.now(),windows:[],error:"Local client executable was not found"};
-    }
-    const controller=new AbortController();
-    const onExternalAbort=()=>controller.abort();
-    if(externalSignal?.aborted)controller.abort();
-    else externalSignal?.addEventListener("abort",onExternalAbort,{once:true});
-    this.#activeQuotas.add(controller);
-    const controlRoot=path.join(this.#options.projectRegistry.privateDirectory,"external-executions");
-    const cwd=path.join(this.#options.rootDir,"external-agent-quota");
-    fs.mkdirSync(cwd,{recursive:true,mode:0o700});
-    const runProbe=(async():Promise<ExternalAgentQuotaProbeResult>=>{
-      if(value.kind==="codex"){
-        return probeCodexQuota({
-          executable,
-          cwd,
-          controlRoot,
-          pipeFactory:this.#options.pipeFactory,
-          signal:controller.signal,
-          redact:v=>this.#redact(v),
-        });
-      }
-      if(value.kind==="claude-code"){
-        const blockedEnvNames=this.#options.getBlockedEnvNames?.();
-        const authProbe=await (this.#options.claudeAuthStatus??((exe,sig)=>detectClaudeAuthStatus(exe,sig,blockedEnvNames)))(executable,controller.signal);
-        if(authProbe.loggedIn===false){
-          return{kind:"claude-code",status:hasClaudeExternalAuthConfig()?"api_key_billing":"unauthenticated",source:"live",fetchedAt:Date.now(),windows:[]};
-        }
-        if(authProbe.loggedIn===true){
-          const nonFirstParty=Boolean(authProbe.apiProvider&&authProbe.apiProvider!=="firstParty");
-          const nonSubscriptionMethod=Boolean(authProbe.authMethod&&authProbe.authMethod!=="claude.ai"&&authProbe.authMethod!=="oauth");
-          if(nonFirstParty||nonSubscriptionMethod){
-            return{kind:"claude-code",status:"api_key_billing",source:"live",fetchedAt:Date.now(),windows:[]};
-          }
-        }
-        const claudeProbe=this.#options.claudeQuotaProbe??probeClaudeQuota;
-        return claudeProbe({
-          executable,
-          cwd,
-          controlRoot,
-          signal:controller.signal,
-          redact:v=>this.#redact(v),
-          blockedEnvNames,
-        });
-      }
-      const grokPipeFactory=this.#options.pipeFactory??createExternalPipeFactory({controlRoot,kind:"grok",trustMode:this.#options.getExecutionTrustMode?.()??"sandboxed",blockedEnvNames:this.#options.getBlockedEnvNames?.()});
-      return probeGrokQuota({
-        executable,
-        cwd,
-        pathEnv:augmentedNativePath(process.env.PATH??""),
-        pipeFactory:grokPipeFactory,
-        runtimePaths:externalRuntimePaths(executable),
-        runner:this.#options.grokQuotaRunner,
-        signal:controller.signal,
-        redact:v=>this.#redact(v),
+    let executable: string | undefined;
+    try { executable = resolveExternalExecutable(kind, requested); } catch (e) { return { ...base, error: this.#redact(errMsg(e, "Executable unavailable")) }; }
+    if (!executable) return { ...base, error: kind === "acp" ? "Custom ACP requires absolute path" : "Local client executable was not found" };
+    const flavor = getAcpFlavor(kind);
+    let version: string | undefined, authenticated: boolean | null = null;
+    try {
+      const r = await runBoundedProcess({
+        executable, args: [...(flavor?.versionArgs ?? ["--version"])],
+        env: preserveWindowsCoreEnv({ HOME: os.homedir(), PATH: augmentedNativePath(process.env.PATH ?? "") }), timeoutMs: 10_000,
       });
-    })().finally(()=>{
-      externalSignal?.removeEventListener("abort",onExternalAbort);
-      this.#activeQuotas.delete(controller);
+      if (!r.overflow && r.code === 0) version = this.#redact(r.output.trim()).slice(0, 200);
+    } catch { /* ignore */ }
+    if (kind === "claude-code") {
+      const s = await detectClaudeAuthStatus(executable, undefined, this.#o.getBlockedEnvNames?.());
+      authenticated = s.loggedIn === true ? true : s.loggedIn === false ? (hasClaudeExtAuth() ? null : false) : null;
+    } else if (flavor?.detectAuth) authenticated = await flavor.detectAuth(executable, augmentedNativePath(process.env.PATH ?? ""));
+    return { ...base, installed: true, executable, version, authenticated };
+  }
+
+  async #probe(value: Bind, modelId?: string): Promise<Det> {
+    if (value.kind === "grok-bot") return detectGrok(value);
+    if (value.kind === "acp" && value.acpArgs !== undefined) {
+      const v = validateCustomAcpArgs(value.acpArgs);
+      if (!v.ok) return { kind: value.kind, installed: false, authenticated: null, models: [], capabilities: externalCapabilities(value.kind), error: v.error };
+    }
+    const det = await this.#detect(value.kind, value.executable);
+    if (!det.installed || det.authenticated === false) return det;
+    const cwd = privDir(path.join(this.#o.rootDir, "external-agent-check"));
+    const req: RunRequest = {
+      operation: "run", binding: value, taskId: `probe:${randomUUID()}`, runEpoch: 0,
+      requestId: `probe:${randomUUID()}`, prompt: "", cwd, readOnly: true, allowSubagents: false, timeoutMs: 30_000, modelId,
+    };
+    this.#workspace(req);
+    const live = this.#mkLive({
+      version: 1, fingerprint: "probe", cwd, executable: det.executable!, readOnly: true,
+      run: {
+        id: req.requestId, taskId: req.taskId, runEpoch: 0, kind: value.kind,
+        state: "starting", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false,
+      },
     });
-    this.#track(runProbe.then(()=>undefined,()=>undefined));
-    const result=await runProbe;
-    if(!isValidQuotaProbeResult(result)){
-      return{kind:value.kind,status:"unavailable",source:"live",fetchedAt:Date.now(),windows:[],error:"Quota snapshot failed validation"};
+    let driver: ExternalDriver | undefined;
+    try {
+      const res = await this.#connectDriver(value.kind, this.#context(live, req), true);
+      driver = res.driver; det.models = res.models;
+      if ("authenticated" in res && typeof res.authenticated === "boolean") det.authenticated = res.authenticated;
+    } catch (err) {
+      if (value.kind !== "codex" && value.kind !== "claude-code" && isAcpAuthRequiredError(err)) det.authenticated = false;
+      else det.error = this.#redact(errMsg(err, "Protocol probe failed"));
+    } finally {
+      driver?.close();
+      if (live.cleanups?.length && !(await runCleanups(live.cleanups))) det.error ??= "Local protocol process cleanup is pending";
     }
-    return result;
+    return det;
   }
-  async stopProject(projectId:string):Promise<boolean>{const pending=await this.#stopMatching(item=>item.stored.projectId===projectId,"Project directory grant was revoked");return pending||[...this.#runs.values()].some(item=>item.projectId===projectId&&item.run.quiescent!==true);}
-  async stopWorkspace(cwd:string):Promise<boolean>{const actual=canonicalExecutionPath(cwd);const pending=await this.#stopMatching(item=>within(item.stored.cwd,actual)||within(actual,item.stored.cwd),"Task workspace cleanup requested");return pending||[...this.#runs.values()].some(item=>item.run.quiescent!==true&&(within(item.cwd,actual)||within(actual,item.cwd)));}
-  async #stopMatching(match:(live:LiveRun)=>boolean,message:string):Promise<boolean>{let pending=false;for(const live of[...this.#live.values()])if(match(live)){if(!live.driver)for(const cleanup of live.cleanups??[])await cleanup().catch(()=>false);live.driver?.close();this.#finish(live,"uncertain",message,"closed");if(!await this.#settle(live))pending=true;}return pending;}
-  async close():Promise<void>{this.#closed=true;for(const controller of this.#activeQuotas)controller.abort();await this.#stopMatching(()=>true,"Env runtime stopped before native completion");while(this.#background.size)await Promise.allSettled([...this.#background]);await this.#persister.flushAll();if(this.#backgroundError)throw this.#backgroundError;}
+
+  async #quota(value: Bind, extSig?: AbortSignal): Promise<Quota> {
+    await primeLoginShellPath();
+    if (!isQuotaSupportedExternalAgentKind(value.kind)) return quotaStatus(value.kind, "unsupported");
+    const redact = (v: string) => this.#redact(v);
+    let exe: string | undefined;
+    try { exe = resolveExternalExecutable(value.kind, value.executable); } catch (err) { return quotaStatus(value.kind, "unavailable", sanitizeQuotaError(errMsg(err, "Executable unavailable"), redact)); }
+    if (!exe) return quotaStatus(value.kind, "unavailable", "Local client executable was not found");
+    const ctl = new AbortController(), onAbort = () => ctl.abort();
+    if (extSig?.aborted) ctl.abort(); else extSig?.addEventListener("abort", onAbort, { once: true });
+    this.#quotas.add(ctl);
+    const cwd = privDir(path.join(this.#o.rootDir, "external-agent-quota"));
+    const runProbe = (async () => {
+      if (value.kind === "codex") {
+        return probeCodexQuota({ executable: exe!, cwd, controlRoot: this.#ctl, pipeFactory: this.#o.pipeFactory, signal: ctl.signal, redact });
+      }
+      if (value.kind === "claude-code") {
+        const blocked = this.#o.getBlockedEnvNames?.();
+        const auth = await (this.#o.claudeAuthStatus ?? ((e, s) => detectClaudeAuthStatus(e, s, blocked)))(exe!, ctl.signal);
+        if (auth.loggedIn === false) return quotaStatus("claude-code", hasClaudeExtAuth() ? "api_key_billing" : "unauthenticated");
+        if (auth.loggedIn === true && ((auth.apiProvider && auth.apiProvider !== "firstParty") || (auth.authMethod && auth.authMethod !== "claude.ai" && auth.authMethod !== "oauth"))) {
+          return quotaStatus("claude-code", "api_key_billing");
+        }
+        return (this.#o.claudeQuotaProbe ?? probeClaudeQuota)({
+          executable: exe!, cwd, controlRoot: this.#ctl, signal: ctl.signal, redact, blockedEnvNames: blocked,
+        });
+      }
+      const pipeFactory = this.#o.pipeFactory ?? createExternalPipeFactory({
+        controlRoot: this.#ctl, kind: "grok", trustMode: this.#o.getExecutionTrustMode?.() ?? "sandboxed", blockedEnvNames: this.#o.getBlockedEnvNames?.(),
+      });
+      return probeGrokQuota({
+        executable: exe!, cwd, pathEnv: augmentedNativePath(process.env.PATH ?? ""), pipeFactory,
+        runtimePaths: externalRuntimePaths(exe!), runner: this.#o.grokQuotaRunner, signal: ctl.signal, redact,
+      });
+    })().finally(() => { extSig?.removeEventListener("abort", onAbort); this.#quotas.delete(ctl); });
+    this.#track(runProbe.then(() => undefined, () => undefined));
+    const res = await runProbe;
+    return isValidQuotaProbeResult(res) ? res : quotaStatus(value.kind, "unavailable", "Quota snapshot failed validation");
+  }
+
+  async stopProject(projectId: string): Promise<boolean> {
+    return (await this.#stopMatching((i) => i.stored.projectId === projectId, "Project grant revoked")) ||
+      [...this.#runs.values()].some((i) => i.projectId === projectId && i.run.quiescent !== true);
+  }
+  async stopWorkspace(cwd: string): Promise<boolean> {
+    const actual = canon(cwd), hit = (d: string) => within(d, actual) || within(actual, d);
+    return (await this.#stopMatching((i) => hit(i.stored.cwd), "Workspace cleanup requested")) ||
+      [...this.#runs.values()].some((i) => i.run.quiescent !== true && hit(i.cwd));
+  }
+  async #stopMatching(match: (live: LiveRun) => boolean, msg: string): Promise<boolean> {
+    let pending = false;
+    for (const live of [...this.#live.values()]) {
+      if (!match(live)) continue;
+      if (!live.driver) await runCleanups(live.cleanups);
+      live.driver?.close(); this.#finish(live, "uncertain", msg, "closed");
+      if (!(await this.#settle(live))) pending = true;
+    }
+    return pending;
+  }
+  async close(): Promise<void> {
+    this.#closed = true; for (const c of this.#quotas) c.abort();
+    await this.#stopMatching(() => true, "Env runtime stopped");
+    while (this.#bg.size) await Promise.allSettled([...this.#bg]);
+    await this.#p.flushAll();
+    if (this.#bgErr) throw this.#bgErr;
+  }
 }

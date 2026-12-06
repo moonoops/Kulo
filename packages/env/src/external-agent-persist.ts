@@ -2,218 +2,109 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { redactSensitiveText } from "@kulo/protocol";
+import { atomicReplaceFile, writePrivateJsonAtomic } from "./platform-fs.js";
 
-const ENV_SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTHORIZATION)/i;
-const DEFAULT_DEBOUNCE_MS = 250;
+const SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTHORIZATION)/i;
 
 export class EnvSecretCache {
   #keys: string[] = [];
   #entries: Array<[string, string]> = [];
   #values: string[] = [];
-  #checkedInTick = false;
-
-  invalidate(): void {
-    this.#checkedInTick = false;
-  }
-
+  #checked = false;
+  invalidate(): void { this.#checked = false; }
   get(): readonly string[] {
-    if (!this.#checkedInTick) {
-      this.#checkedInTick = true;
-      queueMicrotask(() => {
-        this.#checkedInTick = false;
-      });
-      this.#refreshIfChanged();
+    if (!this.#checked) {
+      this.#checked = true;
+      queueMicrotask(() => { this.#checked = false; });
+      const keys = Object.keys(process.env);
+      const same = keys.length === this.#keys.length && keys.every((k, i) => k === this.#keys[i]) &&
+        this.#entries.every(([n, v]) => process.env[n] === v);
+      if (!same) {
+        const entries: Array<[string, string]> = [], seen = new Set<string>();
+        for (const name of keys) {
+          const val = SECRET_KEY_RE.test(name) ? process.env[name] : undefined;
+          if (val && val.length >= 4) { entries.push([name, val]); seen.add(val); }
+        }
+        this.#keys = keys; this.#entries = entries; this.#values = [...seen];
+      }
     }
     return this.#values;
   }
-
-  #refreshIfChanged(): void {
-    const keys = Object.keys(process.env);
-    let unchanged = keys.length === this.#keys.length;
-    if (unchanged) {
-      for (let i = 0; i < keys.length; i++) {
-        if (keys[i] !== this.#keys[i]) {
-          unchanged = false;
-          break;
-        }
-      }
-    }
-    if (unchanged) {
-      for (const [name, cachedVal] of this.#entries) {
-        if (process.env[name] !== cachedVal) {
-          unchanged = false;
-          break;
-        }
-      }
-    }
-    if (unchanged) return;
-
-    const entries: Array<[string, string]> = [];
-    const seen = new Set<string>();
-    for (const name of keys) {
-      if (!ENV_SECRET_KEY_RE.test(name)) continue;
-      const secret = process.env[name];
-      if (!secret || secret.length < 4) continue;
-      entries.push([name, secret]);
-      seen.add(secret);
-    }
-    this.#keys = keys;
-    this.#entries = entries;
-    this.#values = [...seen];
-  }
 }
 
-export function redactWithKnownSecrets(
-  value: string,
-  ephemeralSecrets: Iterable<string>,
-  envSecrets: readonly string[],
-): string {
+export function redactWithKnownSecrets(value: string, ephemeral: Iterable<string>, envSecrets: readonly string[]): string {
   let safe = redactSensitiveText(value);
-  for (const secret of ephemeralSecrets) {
-    if (secret && safe.includes(secret)) safe = safe.replaceAll(secret, "[REDACTED]");
-  }
-  for (const secret of envSecrets) {
-    if (safe.includes(secret)) safe = safe.replaceAll(secret, "[REDACTED]");
-  }
+  for (const s of ephemeral) if (s && safe.includes(s)) safe = safe.replaceAll(s, "[REDACTED]");
+  for (const s of envSecrets) if (safe.includes(s)) safe = safe.replaceAll(s, "[REDACTED]");
   return safe;
 }
 
-interface PersistSlot<T> {
-  readonly runId: string;
-  readonly file: string;
-  timer?: NodeJS.Timeout;
-  pending?: T;
-  inFlight: boolean;
-  chain: Promise<void>;
+interface Slot<T> {
+  readonly runId: string; readonly file: string;
+  timer?: NodeJS.Timeout; pending?: T; inFlight: boolean; chain: Promise<void>;
 }
 
-/**
- * Per-runId serialized atomic receipt persister.
- * Coalesces rapid streaming deltas via a debounce timer and guarantees that an
- * in-flight async rename can never overwrite a subsequent terminal snapshot.
- */
+/** Per-runId serialized atomic receipt persister with debounced streaming coalescing. */
 export class RunReceiptPersister<T extends { fingerprint: string; run: { id: string } }> {
-  readonly #rootDir: string;
-  readonly #hash: (value: string) => string;
-  readonly #onError: (error: Error) => void;
-  readonly #slots = new Map<string, PersistSlot<T>>();
-
-  constructor(rootDir: string, hashFn: (value: string) => string, onError: (error: Error) => void) {
-    this.#rootDir = rootDir;
-    this.#hash = hashFn;
-    this.#onError = onError;
-  }
+  readonly #slots = new Map<string, Slot<T>>();
+  constructor(private readonly rootDir: string, private readonly hash: (v: string) => string, private readonly onError: (e: Error) => void) {}
 
   writeSyncIfIdle(stored: T): void {
     if (stored.fingerprint === "probe") return;
     const slot = this.#slots.get(stored.run.id);
-    if (slot?.inFlight) {
-      void this.flush(stored);
-      return;
-    }
-    if (slot) {
-      if (slot.timer) {
-        clearTimeout(slot.timer);
-        slot.timer = undefined;
-      }
-      slot.pending = undefined;
-      this.#slots.delete(stored.run.id);
-    }
-    const file = slot?.file ?? this.#fileFor(stored.run.id);
-    const temp = `${file}.${randomUUID()}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(stored), { mode: 0o600 });
-    fs.renameSync(temp, file);
+    if (slot?.inFlight) { void this.flush(stored); return; }
+    if (slot) { if (slot.timer) clearTimeout(slot.timer); this.#slots.delete(stored.run.id); }
+    writePrivateJsonAtomic(slot?.file ?? path.join(this.rootDir, `${this.hash(stored.run.id)}.json`), stored, { pretty: false, fsync: false });
   }
 
-  schedule(stored: T, debounceMs = DEFAULT_DEBOUNCE_MS): void {
-    if (stored.fingerprint === "probe") return;
-    const slot = this.#slot(stored.run.id);
-    slot.pending = stored;
-    if (!slot.timer && !slot.inFlight) {
-      slot.timer = setTimeout(() => {
-        slot.timer = undefined;
-        void this.#kick(slot);
-      }, debounceMs);
-      slot.timer.unref();
-    }
-  }
-
-  flush(stored: T): Promise<void> {
-    if (stored.fingerprint === "probe") return Promise.resolve();
-    const slot = this.#slot(stored.run.id);
-    if (slot.timer) {
-      clearTimeout(slot.timer);
-      slot.timer = undefined;
-    }
-    slot.pending = stored;
-    return this.#kick(slot);
-  }
-
-  whenIdle(runId: string): Promise<void> {
-    const slot = this.#slots.get(runId);
-    return slot ? slot.chain : Promise.resolve();
-  }
+  schedule(stored: T, debounceMs = 250): void { void this.#enqueue(stored, debounceMs); }
+  flush(stored: T): Promise<void> { return this.#enqueue(stored); }
+  whenIdle(runId: string): Promise<void> { return this.#slots.get(runId)?.chain ?? Promise.resolve(); }
 
   async flushAll(): Promise<void> {
     while (this.#slots.size > 0) {
       const chains: Array<Promise<void>> = [];
-      for (const slot of [...this.#slots.values()]) {
-        if (slot.timer) {
-          clearTimeout(slot.timer);
-          slot.timer = undefined;
-        }
-        if (slot.pending) {
-          chains.push(this.#kick(slot));
-        } else if (slot.inFlight) {
-          chains.push(slot.chain);
-        } else {
-          this.#slots.delete(slot.runId);
-        }
+      for (const s of [...this.#slots.values()]) {
+        if (s.timer) { clearTimeout(s.timer); s.timer = undefined; }
+        if (s.pending) chains.push(this.#kick(s));
+        else if (s.inFlight) chains.push(s.chain);
+        else this.#slots.delete(s.runId);
       }
-      if (chains.length === 0) break;
+      if (!chains.length) break;
       await Promise.allSettled(chains);
     }
   }
 
-  #fileFor(runId: string): string {
-    return path.join(this.#rootDir, `${this.#hash(runId)}.json`);
-  }
-
-  #slot(runId: string): PersistSlot<T> {
-    let slot = this.#slots.get(runId);
-    if (!slot) {
-      slot = { runId, file: this.#fileFor(runId), inFlight: false, chain: Promise.resolve() };
-      this.#slots.set(runId, slot);
+  #enqueue(stored: T, debounceMs?: number): Promise<void> {
+    if (stored.fingerprint === "probe") return Promise.resolve();
+    const id = stored.run.id;
+    let slot = this.#slots.get(id);
+    if (!slot) this.#slots.set(id, (slot = { runId: id, file: path.join(this.rootDir, `${this.hash(id)}.json`), inFlight: false, chain: Promise.resolve() }));
+    slot.pending = stored;
+    if (debounceMs !== undefined) {
+      if (!slot.timer && !slot.inFlight) {
+        slot.timer = setTimeout(() => { slot!.timer = undefined; void this.#kick(slot!); }, debounceMs);
+        slot.timer.unref();
+      }
+      return slot.chain;
     }
-    return slot;
+    if (slot.timer) { clearTimeout(slot.timer); slot.timer = undefined; }
+    return this.#kick(slot);
   }
 
-  #kick(slot: PersistSlot<T>): Promise<void> {
+  #kick(slot: Slot<T>): Promise<void> {
     if (slot.inFlight || !slot.pending) return slot.chain;
     slot.inFlight = true;
     const run = async () => {
       try {
         while (slot.pending) {
-          const target = slot.pending;
-          slot.pending = undefined;
-          const payload = JSON.stringify(target);
+          const target = slot.pending; slot.pending = undefined;
           const temp = `${slot.file}.${randomUUID()}.tmp`;
-          try {
-            await fs.promises.writeFile(temp, payload, { mode: 0o600 });
-            await fs.promises.rename(temp, slot.file);
-          } catch (error) {
-            await fs.promises.unlink(temp).catch(() => {});
-            this.#onError(error instanceof Error ? error : new Error("External receipt persistence failed"));
-          }
+          try { await fs.promises.writeFile(temp, JSON.stringify(target), { mode: 0o600 }); await atomicReplaceFile(temp, slot.file); }
+          catch (err) { await fs.promises.unlink(temp).catch(() => {}); this.onError(err instanceof Error ? err : new Error("Receipt persistence failed")); }
         }
-      } finally {
-        slot.inFlight = false;
-        if (!slot.timer && !slot.pending) {
-          this.#slots.delete(slot.runId);
-        }
-      }
+      } finally { slot.inFlight = false; if (!slot.timer && !slot.pending) this.#slots.delete(slot.runId); }
     };
-    slot.chain = slot.chain.then(run, run);
-    return slot.chain;
+    return (slot.chain = slot.chain.then(run, run));
   }
 }
