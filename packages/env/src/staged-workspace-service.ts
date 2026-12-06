@@ -5,7 +5,7 @@ import {
   redactSensitiveText, type StagedWorkspaceApplyResult, type StagedWorkspaceDiffDetail, type StagedWorkspacePrepareResult,
 } from "@kulo/protocol";
 import { canonicalExecutionPath } from "./isolation.js";
-import { isWithinCanonicalDir, writePrivateJsonAtomic } from "./platform-fs.js";
+import { isWithinCanonicalDir, tryJson, trySync, writePrivateJsonAtomic } from "./platform-fs.js";
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
 import { applyStagedChanges, cloneStagedWorkspace, computeStagedDiff, type WorkspaceManifest } from "./staged-workspace.js";
 
@@ -19,79 +19,79 @@ export interface StagedWorkspaceServiceOptions {
 }
 
 const hashId = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 32);
-
-function assertValidTaskId(taskId: string): string {
-  if (typeof taskId !== "string" || !/^[A-Za-z0-9:_.-]{1,200}$/.test(taskId) || ["__proto__", "constructor", "prototype"].includes(taskId)) {
+const assertValidTaskId = (id: string): string => {
+  if (typeof id !== "string" || !/^[A-Za-z0-9:_.-]{1,200}$/.test(id) || ["__proto__", "constructor", "prototype"].includes(id)) {
     throw new Error("Invalid staged workspace task ID");
   }
-  return taskId;
-}
+  return id;
+};
 
 export class StagedWorkspaceService {
   readonly rootDir: string;
   readonly #options: StagedWorkspaceServiceOptions;
+  readonly #reg: ProjectDirectoryRegistry;
   readonly #records = new Map<string, StoredBuiltInStagedTask>();
   #loaded = false;
 
   constructor(options: StagedWorkspaceServiceOptions) {
     this.#options = options;
-    this.rootDir = options.rootDir ?? path.join(options.projectRegistry.privateDirectory, "staged-workspaces");
+    this.#reg = options.projectRegistry;
+    this.rootDir = options.rootDir ?? path.join(this.#reg.privateDirectory, "staged-workspaces");
   }
 
-  #redact(value: string): string {
-    return redactSensitiveText(this.#options.redact ? this.#options.redact(value) : value);
-  }
-
+  #redact = (v: string) => redactSensitiveText(this.#options.redact ? this.#options.redact(v) : v);
   #ensureLoaded(): void {
     if (this.#loaded) return;
     this.#loaded = true;
     if (!fs.existsSync(this.rootDir)) return;
     for (const file of fs.readdirSync(this.rootDir)) {
       if (!file.startsWith("staged-") || !file.endsWith(".json")) continue;
-      try {
-        const p = JSON.parse(fs.readFileSync(path.join(this.rootDir, file), "utf8")) as StoredBuiltInStagedTask;
-        if (p?.version === 1 && typeof p.taskId === "string" && typeof p.projectId === "string" &&
-            typeof p.sourceDir === "string" && typeof p.stagedDir === "string" && p.baseline && typeof p.baseline === "object") {
-          this.#records.set(p.taskId, p);
-        }
-      } catch { /* ignore corrupted stale record files */ }
+      const p = trySync(() => tryJson<StoredBuiltInStagedTask>(fs.readFileSync(path.join(this.rootDir, file), "utf8")));
+      if (p?.version === 1 && typeof p.taskId === "string" && typeof p.projectId === "string" &&
+          typeof p.sourceDir === "string" && typeof p.stagedDir === "string" && p.baseline && typeof p.baseline === "object") {
+        this.#records.set(p.taskId, p);
+      }
     }
   }
-
   #lookup(taskId: string): StoredBuiltInStagedTask | undefined {
     this.#ensureLoaded();
     return this.#records.get(assertValidTaskId(taskId));
   }
-
   #persist(record: StoredBuiltInStagedTask): void {
     writePrivateJsonAtomic(path.join(this.rootDir, `staged-${hashId(record.taskId)}.json`), record, { pretty: false, fsync: false });
   }
-
   #markDiscarded(record: StoredBuiltInStagedTask): void {
     if (fs.existsSync(record.stagedDir)) {
-      this.#options.projectRegistry.validateScratch(record.stagedDir);
+      this.#reg.validateScratch(record.stagedDir);
       fs.rmSync(record.stagedDir, { recursive: true, force: true });
     }
     record.discardedAt = Date.now();
     this.#persist(record);
   }
+  #requireActive(taskId: string, projectId?: string, allowApplied = false): StoredBuiltInStagedTask {
+    const r = this.#lookup(taskId);
+    if (!r || (projectId !== undefined && r.projectId !== projectId)) throw new Error("No staged workspace is recorded for this task");
+    if (!allowApplied && r.appliedAt) throw new Error("Staged workspace changes were already merged");
+    if (r.discardedAt) throw new Error("Staged workspace was already discarded");
+    return r;
+  }
 
   prepare(input: { taskId: string; projectId: string; sourceDir: string; directoryId?: string; grantRevision?: number; fresh?: boolean }): StagedWorkspacePrepareResult {
     const prior = this.#lookup(input.taskId);
-    const grant = this.#options.projectRegistry.validate(input.projectId, input.sourceDir, input.grantRevision);
+    const grant = this.#reg.validate(input.projectId, input.sourceDir, input.grantRevision);
     if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Project directory identity changed before staged workspace preparation");
     if (!input.fresh && prior && !prior.appliedAt && !prior.discardedAt &&
         prior.projectId === input.projectId && prior.sourceDir === grant.workspaceDir && fs.existsSync(prior.stagedDir)) {
-      this.#options.projectRegistry.validateScratch(prior.stagedDir);
+      this.#reg.validateScratch(prior.stagedDir);
       return { stagedCwd: canonicalExecutionPath(prior.stagedDir), reused: true };
     }
-    const stagedDir = path.join(this.#options.projectRegistry.scratchRoot, "staged", input.taskId.replace(/[^A-Za-z0-9._-]/g, "_"));
+    const stagedDir = path.join(this.#reg.scratchRoot, "staged", input.taskId.replace(/[^A-Za-z0-9._-]/g, "_"));
     const warnings: string[] = [];
     const baseline = cloneStagedWorkspace(grant.workspaceDir, stagedDir, {
       onWarning: (msg) => warnings.push(msg), maxNonCowBytes: this.#options.maxNonCowBytes,
       maxNonCowFiles: this.#options.maxNonCowFiles, forceNonCow: this.#options.forceNonCow,
     });
-    this.#options.projectRegistry.validateScratch(stagedDir);
+    this.#reg.validateScratch(stagedDir);
     const canonicalStagedDir = canonicalExecutionPath(stagedDir);
     const record: StoredBuiltInStagedTask = {
       version: 1, taskId: input.taskId, projectId: input.projectId, sourceDir: grant.workspaceDir,
@@ -99,68 +99,55 @@ export class StagedWorkspaceService {
     };
     this.#records.set(input.taskId, record);
     this.#persist(record);
-    return { stagedCwd: canonicalStagedDir, reused: false, ...(warnings.length ? { warnings } : {}) };
+    return { stagedCwd: canonicalStagedDir, reused: false, ...(warnings.length && { warnings }) };
   }
 
   validateStagedCwd(taskId: string, projectId: string, candidateCwd: string, grantRevision?: number): { stagedDir: string; sourceDir: string } {
-    const record = this.#lookup(taskId);
-    if (!record || record.projectId !== projectId || record.appliedAt || record.discardedAt) {
-      throw new Error("Staged workspace for this task is missing, applied, or discarded");
-    }
-    const grant = this.#options.projectRegistry.validate(projectId, record.sourceDir, grantRevision);
-    if (grant.workspaceDir !== record.sourceDir) throw new Error("Project workspace binding changed; staged copy is stale");
-    this.#options.projectRegistry.validateScratch(record.stagedDir);
-    if (!fs.existsSync(record.stagedDir)) throw new Error("Staged workspace directory is no longer available on disk");
-    const stagedDir = canonicalExecutionPath(record.stagedDir);
+    const r = this.#lookup(taskId);
+    if (!r || r.projectId !== projectId || r.appliedAt || r.discardedAt) throw new Error("Staged workspace for this task is missing, applied, or discarded");
+    const grant = this.#reg.validate(projectId, r.sourceDir, grantRevision);
+    if (grant.workspaceDir !== r.sourceDir) throw new Error("Project workspace binding changed; staged copy is stale");
+    this.#reg.validateScratch(r.stagedDir);
+    if (!fs.existsSync(r.stagedDir)) throw new Error("Staged workspace directory is no longer available on disk");
+    const stagedDir = canonicalExecutionPath(r.stagedDir);
     if (!isWithinCanonicalDir(canonicalExecutionPath(candidateCwd), stagedDir)) {
       throw new Error("Worker execution path is outside the task's authorized staged workspace");
     }
-    return { stagedDir, sourceDir: record.sourceDir };
+    return { stagedDir, sourceDir: r.sourceDir };
   }
 
   diff(taskId: string, filePath?: string): StagedWorkspaceDiffDetail {
-    const record = this.#lookup(taskId);
-    if (!record) throw new Error("No staged workspace is recorded for this task");
-    if (record.appliedAt) throw new Error("Staged workspace changes were already merged");
-    if (record.discardedAt) throw new Error("Staged workspace was already discarded");
-    if (!fs.existsSync(record.stagedDir)) throw new Error("Staged workspace directory is no longer available");
+    const r = this.#requireActive(taskId);
+    if (!fs.existsSync(r.stagedDir)) throw new Error("Staged workspace directory is no longer available");
     const detail = computeStagedDiff({
-      sourceDir: record.sourceDir, stagedDir: record.stagedDir, baseline: record.baseline,
+      sourceDir: r.sourceDir, stagedDir: r.stagedDir, baseline: r.baseline,
       filePath, maxPreviewBytes: filePath ? 128 * 1024 : 24 * 1024,
     });
     return { ...detail, unifiedPreview: this.#redact(detail.unifiedPreview).slice(0, 24 * 1024), diff: this.#redact(detail.diff).slice(0, 128 * 1024) };
   }
 
   apply(input: { taskId: string; projectId: string; directoryId?: string; grantRevision?: number; paths?: string[]; allowConflicts?: boolean }): StagedWorkspaceApplyResult {
-    const record = this.#lookup(input.taskId);
-    if (!record || record.projectId !== input.projectId) throw new Error("No staged workspace is recorded for this task");
-    if (record.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
-    if (record.discardedAt) throw new Error("Staged workspace was already discarded");
-    const grant = this.#options.projectRegistry.validate(input.projectId, record.sourceDir, input.grantRevision);
+    const r = this.#requireActive(input.taskId, input.projectId, true);
+    if (r.appliedAt) return { appliedAdded: [], appliedModified: [], appliedDeleted: [], cleanedUp: true };
+    const grant = this.#reg.validate(input.projectId, r.sourceDir, input.grantRevision);
     if (input.directoryId && grant.directoryId !== input.directoryId) throw new Error("Project directory identity changed before staged merge");
-    if (!fs.existsSync(record.stagedDir)) throw new Error("Staged workspace directory is no longer available");
-    const applied = applyStagedChanges({
-      sourceDir: record.sourceDir, stagedDir: record.stagedDir, baseline: record.baseline,
-      paths: input.paths, allowConflicts: input.allowConflicts,
-    });
-    if (applied.cleanedUp) record.appliedAt = Date.now();
-    this.#persist(record);
+    if (!fs.existsSync(r.stagedDir)) throw new Error("Staged workspace directory is no longer available");
+    const applied = applyStagedChanges({ sourceDir: r.sourceDir, stagedDir: r.stagedDir, baseline: r.baseline, paths: input.paths, allowConflicts: input.allowConflicts });
+    if (applied.cleanedUp) r.appliedAt = Date.now();
+    this.#persist(r);
     return applied;
   }
 
   discard(taskId: string, projectId?: string): { discarded: boolean } {
-    const record = this.#lookup(taskId);
-    if (!record) return { discarded: false };
-    if (projectId && record.projectId !== projectId) throw new Error("Staged workspace belongs to another project");
-    this.#markDiscarded(record);
+    const r = this.#lookup(taskId);
+    if (!r) return { discarded: false };
+    if (projectId && r.projectId !== projectId) throw new Error("Staged workspace belongs to another project");
+    this.#markDiscarded(r);
     return { discarded: true };
   }
 
   discardProject(projectId: string): void {
     this.#ensureLoaded();
-    for (const record of this.#records.values()) {
-      if (record.projectId !== projectId || record.appliedAt || record.discardedAt) continue;
-      try { this.#markDiscarded(record); } catch { /* best-effort cleanup */ }
-    }
+    for (const r of this.#records.values()) if (r.projectId === projectId && !r.appliedAt && !r.discardedAt) trySync(() => this.#markDiscarded(r));
   }
 }

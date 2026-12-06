@@ -1,15 +1,38 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ExternalAgentModelInfo, ExternalAgentQuotaProbeResult } from "@kulo/protocol";
 import { headersMap, managedNativeProcess, nativeAgentEnvironment, type ExternalDriver, type ExternalDriverContext } from "./external-agent-drivers.js";
-import { parseClaudeControlUsageResponse, parseClaudeRateLimitEvent, quotaStatus, sanitizeQuotaError } from "./external-agent-quota.js";
-import { errMsg, isObj } from "./external-agent-rpc.js";
+import * as Q from "./external-agent-quota.js";
+import * as R from "./external-agent-rpc.js";
 import { resolveDriverImages, type ResolvedExternalImage } from "./external-agent-validation.js";
 
+export interface ClaudeAuthStatusProbe { loggedIn: boolean | null; authMethod?: string; apiProvider?: string; }
 const RO_DISALLOWED = ["Edit", "Write", "MultiEdit", "NotebookEdit"] as const;
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const AUTH_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
 type ClaudeQueryFn = typeof import("@anthropic-ai/claude-agent-sdk")["query"];
 
+export function hasClaudeExtAuth(): boolean {
+  if (AUTH_KEYS.some((k) => Boolean(process.env[k]))) return true;
+  return R.tryOr(() => {
+    const f = path.join(os.homedir(), ".claude", "settings.json");
+    if (!fs.existsSync(f)) return false;
+    const raw = JSON.parse(fs.readFileSync(f, "utf8")) as Record<string, unknown>;
+    return Boolean(R.trim(raw.apiKeyHelper)) || (R.isObj(raw.env) && AUTH_KEYS.some((k) => Boolean((raw.env as Record<string, unknown>)[k])));
+  }, false);
+}
+export async function detectClaudeAuthStatus(exe: string, signal?: AbortSignal, blockedEnvNames?: Iterable<string>): Promise<ClaudeAuthStatusProbe> {
+  const res = await R.runBoundedProcess({
+    executable: exe, args: ["auth", "status", "--json"],
+    env: nativeAgentEnvironment("claude-code", { blockedEnvNames }), timeoutMs: 5_000, maxBytes: 32_000, signal, ignoreStderr: true,
+  }).catch(() => undefined);
+  const p = res && !res.overflow ? R.parseJson(res.stdout.trim()) : R.BAD_JSON;
+  return R.isObj(p) && typeof p.loggedIn === "boolean"
+    ? R.defined({ loggedIn: p.loggedIn, authMethod: R.trim(p.authMethod), apiProvider: R.trim(p.apiProvider) }) : { loggedIn: null };
+}
 export function claudeThinkingOptions(level?: string): Pick<Options, "effort" | "thinking"> {
   if (level === undefined) return {};
   if (level === "none" || level === "disabled") return { thinking: { type: "disabled" } };
@@ -17,7 +40,6 @@ export function claudeThinkingOptions(level?: string): Pick<Options, "effort" | 
   if (EFFORTS.has(level)) return { effort: level as Options["effort"] };
   throw new Error("Selected thinking level is not supported by Claude Code");
 }
-
 export function claudeServiceTierOptions(tier?: string): Pick<Options, "settings"> {
   if (tier === undefined) return {};
   if (tier === "fast") return { settings: { fastMode: true } };
@@ -26,71 +48,68 @@ export function claudeServiceTierOptions(tier?: string): Pick<Options, "settings
 }
 
 async function openClaudeQuery(cfg: {
-  cwd: string; controlRoot?: string; projectId?: string;
-  registerCleanup?: (c: () => Promise<boolean>) => void;
+  cwd: string; controlRoot?: string; projectId?: string; registerCleanup?: (c: () => Promise<boolean>) => void;
   options: Options; buildMessage: () => SDKUserMessage; queryFn?: ClaudeQueryFn;
 }) {
   const queryFn = cfg.queryFn ?? (await import("@anthropic-ai/claude-agent-sdk")).query;
-  const abortController = new AbortController();
-  let release: (go: boolean) => void = () => {};
-  let child: ChildProcessWithoutNullStreams | undefined;
-  let cleanup: (() => Promise<boolean>) | undefined;
-  const gate = new Promise<boolean>((r) => { release = r; });
+  const ac = new AbortController();
+  const st = { rel: (_go: boolean) => {}, child: undefined as ChildProcessWithoutNullStreams | undefined, cleanup: undefined as (() => Promise<boolean>) | undefined };
+  const gate = new Promise<boolean>((r) => { st.rel = r; });
   async function* prompt(): AsyncGenerator<SDKUserMessage> { if (await gate) yield cfg.buildMessage(); }
   const spawnClaudeCodeProcess: Options["spawnClaudeCodeProcess"] = (spec) => {
     if (!cfg.controlRoot) throw new Error("Claude process supervision unavailable");
-    const m = managedNativeProcess({
-      executable: spec.command, args: spec.args, cwd: cfg.cwd, env: spec.env, controlRoot: cfg.controlRoot, projectId: cfg.projectId,
-    });
-    child = m.child; cleanup = m.cleanup;
-    const onAbort = () => { child?.kill(); }, detach = () => spec.signal.removeEventListener("abort", onAbort);
+    const m = managedNativeProcess({ executable: spec.command, args: spec.args, cwd: cfg.cwd, env: spec.env, controlRoot: cfg.controlRoot, projectId: cfg.projectId });
+    st.child = m.child;
+    st.cleanup = m.cleanup;
+    const onAbort = () => st.child?.kill();
+    const detach = () => spec.signal.removeEventListener("abort", onAbort);
     spec.signal.addEventListener("abort", onAbort, { once: true });
-    child.once("exit", detach); child.once("error", detach);
+    st.child.once("exit", detach);
+    st.child.once("error", detach);
     cfg.registerCleanup?.(m.cleanup);
-    return child;
+    return st.child;
   };
-  const agent = queryFn({ prompt: prompt(), options: { spawnClaudeCodeProcess, ...cfg.options, abortController } });
-  const stop = () => { release(false); abortController.abort(); try { agent.close(); } catch { /* ignore */ } };
-  return { agent, release: (go: boolean) => release(go), stop, cleanup: () => cleanup?.() ?? Promise.resolve(false) };
+  const agent = queryFn({ prompt: prompt(), options: { spawnClaudeCodeProcess, ...cfg.options, abortController: ac } });
+  const stop = () => {
+    st.rel(false);
+    ac.abort();
+    R.ignore(() => agent.close());
+  };
+  return { agent, release: (go: boolean) => st.rel(go), stop, cleanup: () => st.cleanup?.() ?? Promise.resolve(false) };
 }
 
 export function nativeClaudeOptions(ctx: ExternalDriverContext): Options {
-  const readOnly = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only"), append = ctx.developerInstructions?.trim();
-  return {
-    cwd: ctx.cwd, ...(ctx.modelId ? { model: ctx.modelId } : {}), ...(ctx.sessionId ? { resume: ctx.sessionId } : {}),
-    settingSources: ["user", "project", "local"], pathToClaudeCodeExecutable: ctx.executable, includePartialMessages: true,
-    env: nativeAgentEnvironment("claude-code", { trustMode: ctx.trustMode, blockedEnvNames: ctx.blockedEnvNames }),
-    systemPrompt: { type: "preset", preset: "claude_code", ...(append ? { append, snapshot: true } : {}) },
-    ...claudeThinkingOptions(ctx.thinkingLevel), ...claudeServiceTierOptions(ctx.serviceTier),
-    ...(readOnly ? { disallowedTools: [...RO_DISALLOWED] } : {}),
-    ...(ctx.servers.length ? {
-      mcpServers: Object.fromEntries(ctx.servers.map((s) => [s.name, { type: "http" as const, url: s.url, headers: headersMap(s) }])),
-    } : {}),
-    canUseTool: async (name, input, req) => {
-      if (readOnly && (RO_DISALLOWED as readonly string[]).includes(name)) {
-        return { behavior: "deny", message: "Write tools disabled in read-only mode" };
-      }
-      const sug = req.suggestions ?? [];
-      const choices = [
-        { id: "allow", label: "Allow once" },
-        ...(sug.length ? [{ id: "allow-suggested", label: "Allow with suggested permissions" }] : []),
-        { id: "deny", label: "Reject" },
-      ];
-      const choice = await ctx.permission(`claude:${req.toolUseID}`, `${name}: ${JSON.stringify(input)}`, choices);
-      return choice === "allow" || choice === "allow-suggested"
-        ? { behavior: "allow", updatedInput: input, ...(choice === "allow-suggested" ? { updatedPermissions: sug } : {}) }
-        : { behavior: "deny", message: "Tool request declined" };
-    },
-    stderr: (m) => ctx.event("error", m),
+  const { cwd, modelId, sessionId, executable, trustMode, blockedEnvNames, thinkingLevel, serviceTier, servers } = ctx;
+  const ro = Boolean(ctx.readOnly || ctx.workspaceMode === "read_only");
+  const append = ctx.developerInstructions?.trim();
+  const canUseTool: NonNullable<Options["canUseTool"]> = async (name, input, req) => {
+    if (ro && (RO_DISALLOWED as readonly string[]).includes(name)) return { behavior: "deny", message: "Write tools disabled in read-only mode" };
+    const sug = req.suggestions ?? [];
+    const ch = [{ id: "allow", label: "Allow once" }, ...(sug.length ? [{ id: "allow-suggested", label: "Allow with suggested permissions" }] : []), { id: "deny", label: "Reject" }];
+    const c = await ctx.permission(`claude:${req.toolUseID}`, `${name}: ${JSON.stringify(input)}`, ch);
+    return c === "allow" || c === "allow-suggested"
+      ? { behavior: "allow", updatedInput: input, ...(c === "allow-suggested" ? { updatedPermissions: sug } : {}) }
+      : { behavior: "deny", message: "Tool request declined" };
   };
+  return R.defined({
+    cwd, model: modelId || undefined, resume: sessionId || undefined,
+    settingSources: ["user", "project", "local"] as Options["settingSources"], pathToClaudeCodeExecutable: executable, includePartialMessages: true,
+    env: nativeAgentEnvironment("claude-code", { trustMode, blockedEnvNames }),
+    systemPrompt: { type: "preset" as const, preset: "claude_code" as const, ...(append ? { append, snapshot: true } : {}) },
+    ...claudeThinkingOptions(thinkingLevel), ...claudeServiceTierOptions(serviceTier),
+    disallowedTools: ro ? [...RO_DISALLOWED] : undefined,
+    mcpServers: servers.length ? Object.fromEntries(servers.map((s) => [s.name, { type: "http" as const, url: s.url, headers: headersMap(s) }])) : undefined,
+    canUseTool, stderr: (m: string) => ctx.event("error", m),
+  });
 }
 
 export async function connectClaude(
   ctx: ExternalDriverContext, probe = false,
 ): Promise<{ driver: ExternalDriver; models: ExternalAgentModelInfo[]; authenticated: boolean | null }> {
-  const thinking = claudeThinkingOptions(ctx.thinkingLevel);
-  claudeServiceTierOptions(ctx.serviceTier);
-  let started = false, cancelReq = false, closed = false, images: ResolvedExternalImage[] = [];
+  const { modelId, thinkingLevel, serviceTier, event, activity, complete } = ctx;
+  const thinking = claudeThinkingOptions(thinkingLevel);
+  claudeServiceTierOptions(serviceTier);
+  const st = { started: false, cancelReq: false, closed: false, imgs: [] as ResolvedExternalImage[] };
   const q = await openClaudeQuery({
     cwd: ctx.cwd, controlRoot: ctx.controlRoot, projectId: ctx.projectId, registerCleanup: ctx.registerCleanup,
     options: nativeClaudeOptions(ctx),
@@ -98,87 +117,94 @@ export async function connectClaude(
       type: "user", parent_tool_use_id: null, session_id: ctx.sessionId ?? "",
       message: {
         role: "user",
-        content: images.length
-          ? [{ type: "text", text: ctx.prompt }, ...images.map((i) => ({
-            type: "image" as const, source: { type: "base64" as const, media_type: i.mimeType, data: i.base64! },
-          }))] : ctx.prompt,
+        content: st.imgs.length
+          ? [{ type: "text", text: ctx.prompt }, ...st.imgs.map((i) => ({ type: "image" as const, source: { type: "base64" as const, media_type: i.mimeType, data: i.base64! } }))]
+          : ctx.prompt,
       },
     }),
   });
   const driver: ExternalDriver = {
-    cancel: async () => { cancelReq = true; await q.agent.interrupt(); },
-    close: () => { if (!closed) { closed = true; q.stop(); } },
+    cancel: async () => {
+      st.cancelReq = true;
+      await q.agent.interrupt();
+    },
+    close: () => {
+      if (st.closed) return;
+      st.closed = true;
+      q.stop();
+    },
     cleanup: () => q.cleanup(),
   };
   try {
     await q.agent.initializationResult();
     const catalog = await q.agent.supportedModels();
-    const models: ExternalAgentModelInfo[] = catalog.map((m) => ({
+    const models: ExternalAgentModelInfo[] = catalog.map((m) => R.defined({
       id: m.value, name: m.displayName,
       efforts: [...new Set([...(m.supportsAdaptiveThinking ? ["adaptive"] : []), ...(m.supportsEffort ? m.supportedEffortLevels ?? [] : []), "none"])],
-      ...(m.supportsFastMode ? { serviceTiers: [{ id: "fast", name: "Fast" }] } : {}),
-      ...(m.value === "default" ? { isDefault: true } : {}),
+      serviceTiers: m.supportsFastMode ? [{ id: "fast", name: "Fast" }] : undefined, isDefault: m.value === "default" || undefined,
     }));
-    const sel = catalog.find((m) => m.value === (ctx.modelId ?? "default") || (ctx.modelId !== undefined && m.resolvedModel === ctx.modelId));
-    if (ctx.modelId && !sel) throw new Error("Selected model is not advertised by Claude Code");
-    if (ctx.thinkingLevel && thinking.effort && (!sel?.supportsEffort || !sel.supportedEffortLevels?.includes(thinking.effort))) {
-      throw new Error("Selected thinking level is not supported by Claude Code");
-    }
-    if (ctx.thinkingLevel === "adaptive" && !sel?.supportsAdaptiveThinking) {
-      throw new Error("Adaptive thinking is not supported by Claude Code");
-    }
-    if (ctx.serviceTier === "fast" && !sel?.supportsFastMode) throw new Error("Fast service tier is not supported by Claude Code");
-
+    const sel = catalog.find((m) => m.value === (modelId ?? "default") || (modelId !== undefined && m.resolvedModel === modelId));
+    if (modelId && !sel) throw new Error("Selected model is not advertised by Claude Code");
+    if (thinkingLevel && thinking.effort && (!sel?.supportsEffort || !sel.supportedEffortLevels?.includes(thinking.effort))) throw new Error("Selected thinking level is not supported by Claude Code");
+    if (thinkingLevel === "adaptive" && !sel?.supportsAdaptiveThinking) throw new Error("Adaptive thinking is not supported by Claude Code");
+    if (serviceTier === "fast" && !sel?.supportsFastMode) throw new Error("Fast service tier is not supported by Claude Code");
     if (!probe) {
-      images = resolveDriverImages(ctx, Math.floor(3.5 * 1024 * 1024), 10 * 1024 * 1024, true);
-      started = true; ctx.submitted(); q.release(true);
+      st.imgs = resolveDriverImages(ctx, Math.floor(3.5 * 1024 * 1024), 10 * 1024 * 1024, true);
+      st.started = true;
+      ctx.submitted();
+      q.release(true);
       void (async () => {
-        let done = false, streamed = false;
-        const seenTools = new Set<string>();
+        const s = { done: false, streamed: false };
+        const seen = new Set<string>();
         try {
           for await (const msg of q.agent) {
             if ("session_id" in msg && typeof msg.session_id === "string") ctx.session(msg.session_id);
             if (msg.type === "stream_event") {
               const ev = msg.event;
               if (ev.type === "content_block_start" && ev.content_block.type === "tool_use") {
-                if (typeof ev.content_block.id === "string") seenTools.add(ev.content_block.id);
-                ctx.event("tool", ev.content_block.name || "tool_use");
+                if (typeof ev.content_block.id === "string") seen.add(ev.content_block.id);
+                event("tool", ev.content_block.name || "tool_use");
               } else if (ev.type === "content_block_delta") {
-                if (ev.delta.type === "text_delta") { streamed = true; ctx.event("message", ev.delta.text); }
-                else if (ev.delta.type === "thinking_delta" || ev.delta.type === "input_json_delta") ctx.activity?.("Thinking...");
+                if (ev.delta.type === "text_delta") {
+                  s.streamed = true;
+                  event("message", ev.delta.text);
+                } else if (ev.delta.type === "thinking_delta" || ev.delta.type === "input_json_delta") activity?.("Thinking...");
               }
-            } else if (msg.type === "tool_progress") ctx.activity?.("Running tool...");
+            } else if (msg.type === "tool_progress") activity?.("Running tool...");
             else if (msg.type === "assistant") {
               for (const b of msg.message.content) {
-                if (b.type === "text" && !streamed) ctx.event("message", b.text);
-                if (b.type === "tool_use") {
-                  const inp = isObj(b.input) ? b.input : undefined;
-                  const detail = typeof inp?.file_path === "string" ? inp.file_path
-                    : typeof inp?.path === "string" ? inp.path
-                      : typeof inp?.command === "string" ? inp.command.slice(0, 160) : "";
-                  if (!(typeof b.id === "string" && seenTools.has(b.id)) || detail) {
-                    if (typeof b.id === "string") seenTools.add(b.id);
-                    ctx.event("tool", detail ? `${b.name} ${detail}` : b.name);
-                  }
+                if (b.type === "text" && !s.streamed) event("message", b.text);
+                if (b.type !== "tool_use") continue;
+                const inp = R.isObj(b.input) ? b.input : undefined;
+                const det = typeof inp?.file_path === "string" ? inp.file_path : typeof inp?.path === "string" ? inp.path : typeof inp?.command === "string" ? inp.command.slice(0, 160) : "";
+                if (!(typeof b.id === "string" && seen.has(b.id)) || det) {
+                  if (typeof b.id === "string") seen.add(b.id);
+                  event("tool", det ? `${b.name} ${det}` : b.name);
                 }
               }
-            } else if (msg.type === "rate_limit_event") { const p = parseClaudeRateLimitEvent(msg.rate_limit_info); if (p) ctx.quota?.(p); }
-            else if (msg.type === "result") {
-              done = true;
-              if (msg.subtype === "success" && !msg.is_error) ctx.complete(cancelReq && msg.stop_reason !== "end_turn" ? "cancelled" : "completed");
-              else ctx.complete(cancelReq ? "cancelled" : "failed", "errors" in msg ? msg.errors.join("\n") : "Claude Code error");
+            } else if (msg.type === "rate_limit_event") {
+              const p = Q.parseClaudeRateLimitEvent(msg.rate_limit_info);
+              if (p) ctx.quota?.(p);
+            } else if (msg.type === "result") {
+              s.done = true;
+              if (msg.subtype === "success" && !msg.is_error) complete(st.cancelReq && msg.stop_reason !== "end_turn" ? "cancelled" : "completed");
+              else complete(st.cancelReq ? "cancelled" : "failed", "errors" in msg ? msg.errors.join("\n") : "Claude Code error");
               break;
             }
           }
-          if (!done && !closed) ctx.complete("uncertain", "Claude ended without terminal result");
-        } catch (err) { if (!closed) ctx.complete("uncertain", errMsg(err, "Claude transport failed")); }
-        finally { driver.close(); }
+          if (!s.done && !st.closed) complete("uncertain", "Claude ended without terminal result");
+        } catch (err) {
+          if (!st.closed) complete("uncertain", R.errMsg(err, "Claude transport failed"));
+        } finally {
+          driver.close();
+        }
       })();
     }
     return { driver, models, authenticated: null };
   } catch (err) {
-    if (started) ctx.complete("uncertain", errMsg(err, "Claude init failed"));
-    driver.close(); throw err;
+    if (st.started) complete("uncertain", R.errMsg(err, "Claude init failed"));
+    driver.close();
+    throw err;
   }
 }
 
@@ -194,32 +220,47 @@ export async function probeClaudeQuota(o: {
   executable: string; cwd: string; controlRoot: string; signal?: AbortSignal;
   timeoutMs?: number; redact?: (v: string) => string; queryFn?: ClaudeQueryFn; blockedEnvNames?: Iterable<string>;
 }): Promise<ExternalAgentQuotaProbeResult> {
-  if (o.signal?.aborted) return quotaStatus("claude-code", "unavailable", "Quota check aborted");
+  if (o.signal?.aborted) return Q.quotaStatus("claude-code", "unavailable", "Quota check aborted");
   const q = await openClaudeQuery({
     cwd: o.cwd, controlRoot: o.controlRoot, queryFn: o.queryFn, options: quotaClaudeOptions(o.executable, o.cwd, o.blockedEnvNames),
     buildMessage: () => ({ type: "user", message: { role: "user", content: "" }, parent_tool_use_id: null, session_id: "" }),
   });
-  let timedOut = false, timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+  let timer: NodeJS.Timeout | undefined;
   o.signal?.addEventListener("abort", q.stop, { once: true });
   const deadline = new Promise<never>((_, rej) => {
-    timer = setTimeout(() => { timedOut = true; q.stop(); rej(new Error("Claude quota timed out")); }, o.timeoutMs ?? 10_000);
-    timer.unref();
+    timer = setTimeout(() => {
+      timedOut = true;
+      q.stop();
+      rej(new Error("Claude quota timed out"));
+    }, o.timeoutMs ?? 10_000).unref();
   });
   try {
     await Promise.race([q.agent.initializationResult(), deadline]);
     const usageFn = (q.agent as unknown as Record<string, unknown>).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
-    if (typeof usageFn !== "function") {
-      return quotaStatus("claude-code", "unavailable", "Installed Claude SDK does not expose active usage API");
-    }
-    const res = await Promise.race([
-      (usageFn as (x?: { skipBehaviors?: boolean }) => Promise<unknown>).call(q.agent, { skipBehaviors: true }), deadline,
-    ]);
-    return parseClaudeControlUsageResponse(res, Date.now());
+    if (typeof usageFn !== "function") return Q.quotaStatus("claude-code", "unavailable", "Installed Claude SDK does not expose active usage API");
+    const res = await Promise.race([(usageFn as (x?: { skipBehaviors?: boolean }) => Promise<unknown>).call(q.agent, { skipBehaviors: true }), deadline]);
+    return Q.parseClaudeControlUsageResponse(res, Date.now());
   } catch (err) {
-    const msg = timedOut ? "Claude quota timed out" : errMsg(err, "Claude quota failed");
-    return quotaStatus("claude-code", "unavailable", sanitizeQuotaError(msg, o.redact));
+    return Q.quotaStatus("claude-code", "unavailable", Q.sanitizeQuotaError(timedOut ? "Claude quota timed out" : R.errMsg(err, "Claude quota failed"), o.redact));
   } finally {
-    if (timer) clearTimeout(timer);
-    o.signal?.removeEventListener("abort", q.stop); q.stop(); await q.cleanup().catch(() => false);
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", q.stop);
+    q.stop();
+    await q.cleanup().catch(() => false);
   }
+}
+
+export async function probeClaudeQuotaWithAuth(o: {
+  executable: string; cwd: string; controlRoot: string; signal?: AbortSignal; redact?: (v: string) => string;
+  blockedEnvNames?: Iterable<string>; authStatus?: (exe: string, sig?: AbortSignal) => Promise<ClaudeAuthStatusProbe>;
+  quotaProbe?: typeof probeClaudeQuota;
+}): Promise<ExternalAgentQuotaProbeResult> {
+  const auth = await (o.authStatus ?? ((e, s) => detectClaudeAuthStatus(e, s, o.blockedEnvNames)))(o.executable, o.signal);
+  if (auth.loggedIn === false) return Q.quotaStatus("claude-code", hasClaudeExtAuth() ? "api_key_billing" : "unauthenticated");
+  const isApi = (auth.apiProvider && auth.apiProvider !== "firstParty") || (auth.authMethod && auth.authMethod !== "claude.ai" && auth.authMethod !== "oauth");
+  if (auth.loggedIn === true && isApi) return Q.quotaStatus("claude-code", "api_key_billing");
+  return (o.quotaProbe ?? probeClaudeQuota)({
+    executable: o.executable, cwd: o.cwd, controlRoot: o.controlRoot, signal: o.signal, redact: o.redact, blockedEnvNames: o.blockedEnvNames,
+  });
 }

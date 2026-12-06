@@ -1,16 +1,22 @@
 const TRACKING_QUERY_PARAM_EXACT: ReadonlySet<string> = new Set(
   "fbclid gclid dclid msclkid msockid yclid wickedid mc_cid mc_eid igshid trk _hsenc _hsmi mkt_tok oly_anon_id oly_enc_id vero_id ref_src spm".split(" "),
 );
+const HTTP_RE = /^https?:\/\//i;
+const TITLE_CLOSE_RE = /^([\t ]*(?:(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')[\t ]*)?)\)/;
+const isEscaped = (s: string, i: number) => ((s.slice(0, i).match(/\\+$/)?.[0].length ?? 0) & 1) === 1;
+const skipWs = (s: string, i: number) => i + (s.slice(i).match(/^[ \t]*/)?.[0].length ?? 0);
 
-export const isTrackingQueryParam = (name: string): boolean => {
-  const lower = name.toLowerCase();
-  return lower.startsWith("utm_") || TRACKING_QUERY_PARAM_EXACT.has(lower);
-};
+export const isTrackingQueryParam = (name: string): boolean =>
+  name.toLowerCase().startsWith("utm_") || TRACKING_QUERY_PARAM_EXACT.has(name.toLowerCase());
 
 /** Strips analytics/referral tracking params (`utm_*`, `fbclid`, `msockid`, etc.) in place. */
 export function stripTrackingSearchParams(url: URL): boolean {
   let changed = false;
-  for (const key of [...url.searchParams.keys()]) if (isTrackingQueryParam(key)) { url.searchParams.delete(key); changed = true; }
+  for (const key of [...url.searchParams.keys()]) {
+    if (!isTrackingQueryParam(key)) continue;
+    url.searchParams.delete(key);
+    changed = true;
+  }
   return changed;
 }
 
@@ -19,58 +25,56 @@ export function stripTrackingParamsFromUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     return (parsed.protocol === "http:" || parsed.protocol === "https:") && stripTrackingSearchParams(parsed) ? parsed.toString() : rawUrl;
-  } catch { return rawUrl; }
+  } catch {
+    return rawUrl;
+  }
 }
-
-const isEscaped = (value: string, index: number): boolean => {
-  let n = 0;
-  for (let i = index - 1; i >= 0 && value[i] === "\\"; i--) n++;
-  return n % 2 === 1;
-};
 
 function findClosingBracket(value: string, openIndex: number): number {
   for (let i = openIndex + 1, depth = 1; i < value.length; i++) {
     if (value[i] === "\n" && value[i + 1] === "\n") return -1;
     if (isEscaped(value, i)) continue;
-    if (value[i] === "[") depth++; else if (value[i] === "]" && --depth === 0) return i;
+    if (value[i] === "[") depth++;
+    else if (value[i] === "]" && --depth === 0) return i;
   }
   return -1;
 }
-
-function parseMarkdownDestination(value: string, start: number): { url: string; angleBracketed: boolean; suffix: string; closeParenIndex: number } | undefined {
-  let i = start, url = "", angleBracketed = false;
-  const skipWs = () => { while (i < value.length && (value[i] === " " || value[i] === "\t")) i++; };
-  skipWs();
-  if (value[i] === "<") {
-    const closeAngle = value.indexOf(">", i + 1);
-    if (closeAngle < 0 || value.slice(i + 1, closeAngle).includes("\n")) return undefined;
-    url = value.slice(i + 1, closeAngle); angleBracketed = true; i = closeAngle + 1;
-  } else {
+function parseMarkdownDestination(value: string, start: number) {
+  let i = skipWs(value, start);
+  let url = "";
+  const angle = value[i] === "<" ? /^<([^>\n]*)>/.exec(value.slice(i)) : null;
+  if (angle) {
+    url = angle[1]!;
+    i += angle[0].length;
+  } else if (value[i] === "<") return undefined;
+  else {
     let depth = 0;
     for (; i < value.length; i++) {
       const ch = value[i]!;
       if (ch === "\\" && i + 1 < value.length && /[\\()]/.test(value[i + 1]!)) url += ch + value[++i]!;
-      else if (ch === "(") { if (++depth > 16) return undefined; url += ch; }
-      else if (ch === ")") { if (depth === 0) break; depth--; url += ch; }
-      else if (/\s/.test(ch)) break;
+      else if (ch === ")" && depth === 0) break;
+      else if (ch === "(" || ch === ")") {
+        depth += ch === "(" ? 1 : -1;
+        if (depth > 16) return undefined;
+        url += ch;
+      } else if (/\s/.test(ch)) break;
       else url += ch;
     }
     if (depth !== 0) return undefined;
   }
-  const suffixStart = i;
-  skipWs();
-  if (value[i] === '"' || value[i] === "'") {
-    const quote = value[i++]!;
-    while (i < value.length && (value[i] !== quote || isEscaped(value, i))) if (value[i++] === "\n") return undefined;
-    if (value[i++] !== quote) return undefined;
-    skipWs();
-  }
-  return value[i] === ")" ? { url, angleBracketed, suffix: value.slice(suffixStart, i), closeParenIndex: i } : undefined;
+  const tail = TITLE_CLOSE_RE.exec(value.slice(i));
+  return tail ? { url, angleBracketed: Boolean(angle), suffix: tail[1]!, closeParenIndex: i + tail[0].length - 1 } : undefined;
 }
-
+function parseMdLink(text: string, bracket: number) {
+  const close = findClosingBracket(text, bracket);
+  if (close < 0 || text[close + 1] !== "(") return undefined;
+  const dest = parseMarkdownDestination(text, close + 2);
+  if (!dest) return { close, dest: undefined };
+  const rawUrl = dest.url.replace(/\\([\\()])/g, "$1");
+  return { close, dest, rawUrl, cleanedUrl: stripTrackingParamsFromUrl(rawUrl) };
+}
 function cleanBareHttpUrlToken(token: string): string {
-  let end = token.length;
-  while (end > 0 && /[.,;:!?]/.test(token[end - 1]!)) end--;
+  let end = token.replace(/[.,;:!?]+$/, "").length;
   while (end > 0 && token[end - 1] === ")") {
     const c = token.slice(0, end - 1);
     if ((c.match(/\)/g) ?? []).length < (c.match(/\(/g) ?? []).length) break;
@@ -78,53 +82,51 @@ function cleanBareHttpUrlToken(token: string): string {
   }
   return `${stripTrackingParamsFromUrl(token.slice(0, end))}${token.slice(end)}`;
 }
-
 function readCitationSpan(text: string, pos: number): { end: number; canonicalUrl: string } | undefined {
-  const wrapped = text[pos] === "(" && text[pos + 1] === "[", bracket = wrapped ? pos + 1 : text[pos] === "[" ? pos : -1;
+  const wrapped = text[pos] === "(" && text[pos + 1] === "[";
+  const bracket = wrapped ? pos + 1 : text[pos] === "[" ? pos : -1;
   if (bracket < 0 || (bracket > 0 && text[bracket - 1] === "!" && !isEscaped(text, bracket - 1))) return undefined;
-  const close = findClosingBracket(text, bracket);
-  const dest = close >= 0 && text[close + 1] === "(" ? parseMarkdownDestination(text, close + 2) : undefined;
-  if (!dest) return undefined;
-  const end = wrapped ? (text[dest.closeParenIndex + 1] === ")" ? dest.closeParenIndex + 2 : -1) : dest.closeParenIndex + 1;
-  const rawDest = dest.url.replace(/\\([\\()])/g, "$1");
-  return end >= 0 && /^https?:\/\//i.test(rawDest) ? { end, canonicalUrl: stripTrackingParamsFromUrl(rawDest) } : undefined;
+  const link = parseMdLink(text, bracket);
+  if (!link?.dest || !HTTP_RE.test(link.rawUrl)) return undefined;
+  const end = wrapped ? (text[link.dest.closeParenIndex + 1] === ")" ? link.dest.closeParenIndex + 2 : -1) : link.dest.closeParenIndex + 1;
+  return end >= 0 ? { end, canonicalUrl: link.cleanedUrl } : undefined;
 }
-
 function sanitizeProseSegment(prose: string): string {
   if (!/https?:\/\//i.test(prose)) return prose;
-  let out = "", folded = "";
+  let out = "";
   for (let i = 0; i < prose.length;) {
-    if (prose[i] === "<" && !isEscaped(prose, i)) {
-      const auto = /^<(https?:\/\/[^<>\s]+)>/i.exec(prose.slice(i));
-      if (auto) { out += `<${stripTrackingParamsFromUrl(auto[1]!)}>`; i += auto[0].length; continue; }
-    }
-    if (prose[i] === "[" && !isEscaped(prose, i)) {
-      const close = findClosingBracket(prose, i);
-      if (close >= 0 && prose[close + 1] === "(") {
-        const dest = parseMarkdownDestination(prose, close + 2);
-        if (!dest) { if (!prose.slice(close + 2).includes("\n")) { out += prose.slice(i); break; } }
-        else {
-          const rawLabel = prose.slice(i + 1, close), cleanedUrl = stripTrackingParamsFromUrl(dest.url.replace(/\\([\\()])/g, "$1"));
-          const cleanLabel = /^https?:\/\//i.test(rawLabel.trim()) ? stripTrackingParamsFromUrl(rawLabel.trim()) : rawLabel;
-          out += `[${cleanLabel}](${dest.angleBracketed ? `<${cleanedUrl}>` : cleanedUrl}${dest.suffix})`;
-          i = dest.closeParenIndex + 1; continue;
-        }
+    const tail = prose.slice(i);
+    const auto = prose[i] === "<" && !isEscaped(prose, i) ? /^<(https?:\/\/[^<>\s]+)>/i.exec(tail) : null;
+    if (auto) {
+      out += `<${stripTrackingParamsFromUrl(auto[1]!)}>`;
+      i += auto[0].length;
+    } else if (prose[i] === "[" && !isEscaped(prose, i)) {
+      const link = parseMdLink(prose, i);
+      if (link && !link.dest && !prose.slice(link.close + 2).includes("\n")) {
+        out += tail;
+        break;
       }
+      if (link?.dest) {
+        const rawLabel = prose.slice(i + 1, link.close);
+        const cleanLabel = HTTP_RE.test(rawLabel.trim()) ? stripTrackingParamsFromUrl(rawLabel.trim()) : rawLabel;
+        out += `[${cleanLabel}](${link.dest.angleBracketed ? `<${link.cleanedUrl}>` : link.cleanedUrl}${link.dest.suffix})`;
+        i = link.dest.closeParenIndex + 1;
+      } else out += prose[i++]!;
+    } else {
+      const bare = (i === 0 || !/[A-Za-z0-9]/.test(prose[i - 1]!)) ? /^https?:\/\/[^\s<>[\]"'`]+/i.exec(tail) : null;
+      if (bare) {
+        out += cleanBareHttpUrlToken(bare[0]);
+        i += bare[0].length;
+      } else out += prose[i++]!;
     }
-    const bare = /^https?:\/\/[^\s<>[\]"'`]+/i.exec(prose.slice(i));
-    if (bare && (i === 0 || !/[A-Za-z0-9]/.test(prose[i - 1]!))) { out += cleanBareHttpUrlToken(bare[0]); i += bare[0].length; continue; }
-    out += prose[i++]!;
   }
+  let folded = "";
   for (let pos = 0; pos < out.length;) {
     const first = readCitationSpan(out, pos);
-    if (!first) { folded += out[pos++]!; continue; }
-    folded += out.slice(pos, (pos = first.end));
-    for (let ws = pos; ; ws = pos) {
-      while (ws < out.length && (out[ws] === " " || out[ws] === "\t")) ws++;
-      const next = readCitationSpan(out, ws);
-      if (!next || next.canonicalUrl !== first.canonicalUrl) break;
-      pos = next.end;
-    }
+    if (first) {
+      folded += out.slice(pos, (pos = first.end));
+      for (let n = readCitationSpan(out, skipWs(out, pos)); n?.canonicalUrl === first.canonicalUrl; n = readCitationSpan(out, skipWs(out, pos))) pos = n.end;
+    } else folded += out[pos++]!;
   }
   return folded;
 }
@@ -133,30 +135,23 @@ export function sanitizeMarkdownTrackingLinks(markdown: string): string {
   if (!markdown || !/https?:\/\//i.test(markdown)) return markdown;
   let result = "";
   for (let pos = 0; pos < markdown.length;) {
-    if (pos === 0 || markdown[pos - 1] === "\n") {
-      const fence = /^ {0,3}(`{3,}|~{3,})([^\n]*)(?:\n|$)/.exec(markdown.slice(pos));
-      if (fence && !(fence[1]![0] === "`" && fence[2]!.includes("`"))) {
-        const scan = pos + fence[0].length;
-        const closeHit = new RegExp(`^ {0,3}${fence[1]![0]!}{${fence[1]!.length},}[ \\t]*(?:\\n|$)`, "m").exec(markdown.slice(scan));
-        const end = closeHit ? scan + closeHit.index + closeHit[0].length : markdown.length;
-        result += markdown.slice(pos, end); pos = end; continue;
-      }
+    const fence = pos === 0 || markdown[pos - 1] === "\n" ? /^ {0,3}(`{3,}|~{3,})([^\n]*)(?:\n|$)/.exec(markdown.slice(pos)) : null;
+    if (fence && !(fence[1]![0] === "`" && fence[2]!.includes("`"))) {
+      const scan = pos + fence[0].length;
+      const closeHit = new RegExp(`^ {0,3}${fence[1]![0]!}{${fence[1]!.length},}[ \\t]*(?:\\n|$)`, "m").exec(markdown.slice(scan));
+      const end = closeHit ? scan + closeHit.index + closeHit[0].length : markdown.length;
+      result += markdown.slice(pos, (pos = end));
+    } else if (markdown[pos] === "`") {
+      const run = /^`+/.exec(markdown.slice(pos))![0];
+      const closeHit = new RegExp(`(?<!\`)${run}(?!\`)`).exec(markdown.slice(pos + run.length));
+      const end = closeHit ? pos + run.length + closeHit.index + run.length : pos + run.length;
+      result += markdown.slice(pos, (pos = end));
+    } else {
+      const nextTick = markdown.indexOf("`", pos);
+      const nextNl = markdown.indexOf("\n", pos);
+      const boundary = Math.min(markdown.length, nextTick >= 0 ? nextTick : markdown.length, nextNl >= 0 ? nextNl + 1 : markdown.length);
+      result += sanitizeProseSegment(markdown.slice(pos, (pos = boundary)));
     }
-    const nextTick = markdown.indexOf("`", pos);
-    if (nextTick === pos) {
-      let tickEnd = pos;
-      while (tickEnd < markdown.length && markdown[tickEnd] === "`") tickEnd++;
-      const run = markdown.slice(pos, tickEnd);
-      let nextPos = tickEnd;
-      for (let s = tickEnd, c = 0; (c = markdown.indexOf(run, s)) >= 0; s = c + 1) {
-        if (markdown[c - 1] !== "`" && markdown[c + run.length] !== "`") { nextPos = c + run.length; break; }
-      }
-      result += markdown.slice(pos, nextPos); pos = nextPos; continue;
-    }
-    const nextNl = markdown.indexOf("\n", pos);
-    const boundary = Math.min(markdown.length, nextTick >= 0 ? nextTick : markdown.length, nextNl >= 0 ? nextNl + 1 : markdown.length);
-    result += sanitizeProseSegment(markdown.slice(pos, boundary));
-    pos = boundary;
   }
   return result;
 }

@@ -6,7 +6,7 @@ import WebSocket from "ws";
 import * as P from "@kulo/protocol";
 import {
   buildAgentCoreProtectedPaths, buildAgentSandboxProtectedPaths, createLocalEnvServices,
-  ownRuntimeProtectedPaths, prepareAgentDaemonSpawn, runAgentProjectRequest,
+  ownRuntimeProtectedPaths, prepareAgentDaemonSpawn, recoverLocalEnvServices, runAgentProjectRequest,
   type AgentStreamScope, type LocalEnvServices,
 } from "./agent-stream-spawn.js";
 import {
@@ -18,12 +18,13 @@ import type { FlowBrowserService } from "./browser.js";
 import type { ComputerUseService } from "./computer-use.js";
 import { type ExternalAgentService, isExternalAgentRequest, type ExternalAgentToolPayload } from "./external-agents.js";
 import { canonicalExecutionPath, type WorkerSandbox } from "./isolation.js";
-import { AbortableTaskMap, HEX_32_RE, PendingRpcChannel, errMsg, isOpenWs, sendWsJson, type HubMsg } from "./rpc-channel.js";
-import { primeLoginShellPath } from "./trusted-execution.js";
-import { cleanupRecordedExecutions } from "./worker-supervisor.js";
-import { WsStreamMux } from "./ws-stream-mux.js";
+import {
+  AbortableTaskMap, after, clearTimer, errMsg, HEX_32_RE, isOpenWs, mainScopeMeta,
+  PendingRpcChannel, sendWsJson, tryCall, WsStreamMux, type HubMsg,
+} from "./rpc-channel.js";
 
-const IMMEDIATE_CLOSE_CODES = new Set([1000, 4001, 4002, 4003]);
+const IMMEDIATE_CLOSE = new Set([1000, 4001, 4002, 4003]);
+const LEGACY_MODE = P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
 interface AgentStreamMeta { child: ChildProcessWithoutNullStreams; scope: AgentStreamScope; sandbox?: WorkerSandbox; exited?: boolean; }
 
 export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubRegistrationCallbacks {
@@ -41,471 +42,465 @@ export interface KuloEnvAgentOptions extends AgentRegistrationOptions, AgentHubR
 }
 
 export class KuloEnvAgent {
-  readonly #options: KuloEnvAgentOptions;
-  readonly #transport: AgentTransportDialer;
-  readonly #liveness: WsLivenessMonitor;
+  readonly #o: KuloEnvAgentOptions;
+  readonly #tr: AgentTransportDialer;
+  readonly #lv: WsLivenessMonitor;
   readonly #previews = new AgentPreviewRelay();
-  readonly #rootDir: string;
-  readonly #launchProtected: string[];
-  readonly #getCore: (privDir?: string) => string[];
-  readonly #getSandbox: (privDir?: string) => string[];
-  readonly #svc: LocalEnvServices;
-  readonly #mux = new WsStreamMux<AgentStreamMeta>();
-  readonly #cleaningStreams = new Map<number, Promise<boolean>>();
-  readonly #externalTools = new PendingRpcChannel<unknown, ExternalAgentToolPayload>();
-  readonly #computerTasks = new AbortableTaskMap();
-  readonly #hostActionTasks = new AbortableTaskMap();
-  readonly #externalQuotaTasks = new AbortableTaskMap();
-  readonly #resumeGraceMs: number;
-  readonly #handshakeTimeoutMs: number;
+  readonly #root: string;
+  readonly #launchProt: string[];
+  readonly #v: LocalEnvServices;
+  readonly #m = new WsStreamMux<AgentStreamMeta>();
+  readonly #cl = new Map<number, Promise<boolean>>();
+  readonly #extTools = new PendingRpcChannel<unknown, ExternalAgentToolPayload>();
+  readonly #t = { computer: new AbortableTaskMap(), hostAction: new AbortableTaskMap(), quota: new AbortableTaskMap() };
+  readonly #w: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+  readonly #s = {
+    ws: null as WebSocket | null, life: undefined as AbortController | undefined, hubId: undefined as string | undefined,
+    trustMode: LEGACY_MODE as P.ExecutionTrustMode, connOn: false, resumeOn: false,
+    graceT: undefined as NodeJS.Timeout | undefined, reg: false, ctrlQ: Promise.resolve(),
+    stopped: false, retryN: 0, retryT: undefined as NodeJS.Timeout | undefined, connAt: 0,
+  };
 
-  #ws: WebSocket | null = null;
-  #socketLifetime?: AbortController;
-  #hubInstanceId?: string;
-  #trustMode: P.ExecutionTrustMode = P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
-  #connectorsOn = false;
-  #resumeOn = false;
-  #graceTimer: NodeJS.Timeout | null = null;
-  #registered = false;
-  #controlQueue: Promise<void> = Promise.resolve();
-  #stopped = false;
-  #reconnectAttempt = 0;
-  #reconnectTimer: NodeJS.Timeout | null = null;
-  #connectStartedAt = 0;
-  #waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
-
-  get registered(): boolean { return this.#registered && isOpenWs(this.#ws); }
+  get registered(): boolean { return this.#s.reg && isOpenWs(this.#s.ws); }
   get hasActiveExecution(): boolean {
-    return [...this.#mux.streams.values()].some((e) => !e.meta.exited) ||
-      this.#svc.externalAgents.hasActiveRuns || this.#hostActionTasks.size > 0 || this.#computerTasks.size > 0;
+    return [...this.#m.streams.values()].some((e) => !e.meta.exited) ||
+      this.#v.externalAgents.hasActiveRuns || this.#t.hostAction.size > 0 || this.#t.computer.size > 0;
   }
 
   constructor(options: KuloEnvAgentOptions) {
-    this.#options = options;
-    this.#transport = new AgentTransportDialer({ wsUrl: options.hubUrl, spkiSHA256: options.spkiSHA256 }, options.selectTransport);
-    this.#resumeGraceMs = options.streamResumeGraceMs ?? P.STREAM_RESUME_GRACE_MS;
-    this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000;
-    this.#liveness = new WsLivenessMonitor(
+    this.#o = options;
+    this.#tr = new AgentTransportDialer({ wsUrl: options.hubUrl, spkiSHA256: options.spkiSHA256 }, options.selectTransport);
+    this.#lv = new WsLivenessMonitor(
       options.heartbeatIdleMs ?? 25_000, options.heartbeatTimeoutMs ?? 10_000,
-      (ws) => this.#isCurrent(ws), () => this.#registered, (m) => this.#log(m),
+      (ws) => this.#isCur(ws), () => this.#s.reg, (m) => this.#log(m),
     );
-    this.#rootDir = path.resolve(options.rootDir);
-    this.#launchProtected = [
-      path.resolve(".env"), path.resolve(process.env.KULO_PEER_CONFIG?.trim() || path.join(os.homedir(), ".kulo", "connection.json")),
-    ];
-    fs.mkdirSync(this.#rootDir, { recursive: true });
-    const privFallback = path.dirname(path.resolve(options.projectGrantFile ?? path.join(this.#rootDir, ".kulo-env", "project-grants.json")));
-    const priv = (d?: string) => d ?? this.#svc?.projects.privateDirectory ?? privFallback;
-    this.#getCore = (d) => buildAgentCoreProtectedPaths({ rootDir: this.#rootDir, privateDirectory: priv(d), extraProtectedPaths: options.protectedPaths });
-    this.#getSandbox = (d) => buildAgentSandboxProtectedPaths({
-      rootDir: this.#rootDir, privateDirectory: priv(d), launchProtectedPaths: this.#launchProtected, extraProtectedPaths: options.protectedPaths,
-    });
-    this.#svc = createLocalEnvServices({
-      envId: options.envId, envName: options.name ?? `${options.envId} (${os.hostname()})`, rootDir: this.#rootDir,
+    this.#root = path.resolve(options.rootDir);
+    this.#launchProt = [path.resolve(".env"), path.resolve(process.env.KULO_PEER_CONFIG?.trim() || path.join(os.homedir(), ".kulo", "connection.json"))];
+    fs.mkdirSync(this.#root, { recursive: true });
+    const sendConn = (m: P.EnvToHubControlMessage) => this.#s.connOn && this.registered && this.#send(this.#s.ws!, m);
+    this.#v = createLocalEnvServices({
+      envId: options.envId, envName: options.name ?? `${options.envId} (${os.hostname()})`, rootDir: this.#root,
       projectGrantFile: options.projectGrantFile,
-      getProtectedPaths: () => [...this.#launchProtected, ...ownRuntimeProtectedPaths(), ...(options.protectedPaths ?? [])],
-      getCoreProtectedPaths: () => this.#getCore(), getHostActionProtectedPaths: (d) => this.#getSandbox(d),
-      getExecutionTrustMode: () => this.#trustMode, browserService: options.browserService,
+      getProtectedPaths: () => [...this.#launchProt, ...ownRuntimeProtectedPaths(), ...(options.protectedPaths ?? [])],
+      getCoreProtectedPaths: () => this.#prot("core"), getHostActionProtectedPaths: (d) => this.#prot("sandbox", d),
+      getExecutionTrustMode: () => this.#s.trustMode, browserService: options.browserService,
       computerUseService: options.computerUseService, externalAgentService: options.externalAgentService,
-      toolHandler: (inv) => this.#requestExternalTool(inv), notificationsDbPath: options.notificationsDbPath,
-      onServiceRoots: (b, c) => this.#launchProtected.push(b, c),
-      onNotificationStatus: (status) => { if (this.#connectorsOn && this.registered) this.#send(this.#ws!, { type: "env.connector_status", status }); },
-      onNotificationBatch: (batch) => { if (this.#connectorsOn && this.registered) this.#send(this.#ws!, { type: "env.connector_events", batch }); },
+      toolHandler: (inv) => this.#reqExtTool(inv), notificationsDbPath: options.notificationsDbPath,
+      onServiceRoots: (b, c) => this.#launchProt.push(b, c),
+      onNotificationStatus: (status) => sendConn({ type: "env.connector_status", status }),
+      onNotificationBatch: (batch) => sendConn({ type: "env.connector_events", batch }),
     });
   }
+
+  #prot(kind: "core" | "sandbox", privDir?: string) {
+    const fallback = path.dirname(path.resolve(this.#o.projectGrantFile ?? path.join(this.#root, ".kulo-env", "project-grants.json")));
+    const priv = privDir ?? this.#v?.projects.privateDirectory ?? fallback;
+    return kind === "core"
+      ? buildAgentCoreProtectedPaths(this.#root, priv, this.#o.protectedPaths)
+      : buildAgentSandboxProtectedPaths(this.#root, priv, this.#launchProt, this.#o.protectedPaths);
+  }
+  #graceMs() { return this.#o.streamResumeGraceMs ?? P.STREAM_RESUME_GRACE_MS; }
+  #hsMs() { return this.#o.handshakeTimeoutMs ?? 15_000; }
 
   async start(): Promise<void> {
-    this.#stopped = false;
-    void primeLoginShellPath();
-    await cleanupRecordedExecutions(path.join(this.#svc.projects.privateDirectory, "executions"));
-    await this.#svc.externalAgents.recover?.();
-    if (this.#stopped) throw new Error("Env agent stopped");
+    this.#s.stopped = false;
+    await recoverLocalEnvServices(this.#v);
+    if (this.#s.stopped) throw new Error("Env agent stopped");
     if (this.registered) return;
-    return new Promise<void>((resolve, reject) => { this.#waiters.push({ resolve, reject }); if (!this.#ws) this.#connect(); });
+    return new Promise<void>((resolve, reject) => {
+      this.#w.push({ resolve, reject });
+      if (!this.#s.ws) this.#connect();
+    });
   }
-
   async stop(): Promise<void> {
-    this.#stopped = true;
+    this.#s.stopped = true;
     const { prev } = this.#resetConn(false, true);
-    this.#transport.retire(prev, true);
-    const drained = this.#transport.drained;
-    for (const w of this.#waiters.splice(0)) w.reject(new Error("Env agent stopped"));
-    if (this.#graceTimer) { clearTimeout(this.#graceTimer); this.#graceTimer = null; }
-    if (this.#reconnectTimer) { clearTimeout(this.#reconnectTimer); this.#reconnectTimer = null; }
-    await this.#svc.externalAgents.close();
-    this.#svc.notificationSensor?.close();
-    await this.#killAllDaemons();
-    const cleanup = Promise.allSettled([this.#svc.browser.suspend(), this.#svc.computer.suspend(), this.#svc.hostActions.suspend()]);
+    this.#tr.retire(prev, true);
+    const drained = this.#tr.drained;
+    for (const w of this.#w.splice(0)) w.reject(new Error("Env agent stopped"));
+    Object.assign(this.#s, { graceT: clearTimer(this.#s.graceT), retryT: clearTimer(this.#s.retryT) });
+    await this.#v.externalAgents.close();
+    this.#v.notificationSensor?.close();
+    await this.#killAll();
+    const cleanup = Promise.allSettled([this.#v.browser.suspend(), this.#v.computer.suspend(), this.#v.hostActions.suspend()]);
     await drained;
     if ((await cleanup).some((r) => r.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
 
-  switchHub(nextHubUrl: string, spkiSHA256: string | null = this.#transport.target.spkiSHA256 ?? null, force = false): void {
+  switchHub(nextHubUrl: string, spkiSHA256: string | null = this.#tr.target.spkiSHA256 ?? null, force = false): void {
     const spki = spkiSHA256 ?? undefined;
-    if (!force && this.#transport.target.wsUrl === nextHubUrl && this.#transport.target.spkiSHA256 === spki &&
-        this.#ws && (this.#ws.readyState === WebSocket.OPEN || this.#ws.readyState === WebSocket.CONNECTING)) return;
+    const ws = this.#s.ws;
+    if (
+      !force && this.#tr.target.wsUrl === nextHubUrl && this.#tr.target.spkiSHA256 === spki &&
+      ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+    ) return;
     this.#replaceTransport({ wsUrl: nextHubUrl, spkiSHA256: spki }, true);
   }
-  reconnectTransport(nextWsUrl: string, nextSpkiSHA256?: string): void { this.#replaceTransport({ wsUrl: nextWsUrl, spkiSHA256: nextSpkiSHA256 }, false); }
-  sendSyncStatus(status: P.ClusterSyncStatus): void { if (this.registered) this.#send(this.#ws!, { type: "env.sync_status", status }); }
-  sendRelayStatus(report: P.EnvRelayStatusReport): void { if (this.#ws && this.#isActive(this.#ws)) this.#send(this.#ws, { ...report, type: "env.relay_status" }); }
+  reconnectTransport(wsUrl: string, spkiSHA256?: string): void { this.#replaceTransport({ wsUrl, spkiSHA256 }, false); }
+  sendSyncStatus(status: P.ClusterSyncStatus): void { if (this.registered) this.#send(this.#s.ws!, { type: "env.sync_status", status }); }
+  sendRelayStatus(report: P.EnvRelayStatusReport): void { if (this.#s.ws && this.#isAct(this.#s.ws)) this.#send(this.#s.ws, { ...report, type: "env.relay_status" }); }
 
-  #isCurrent(ws: WebSocket): boolean { return ws === this.#ws && !this.#stopped; }
-  #isActive(ws: WebSocket): boolean { return this.#isCurrent(ws) && this.#registered; }
-  #isLive(ws: WebSocket): boolean { return this.#isActive(ws) && isOpenWs(ws); }
+  #isCur(ws: WebSocket) { return ws === this.#s.ws && !this.#s.stopped; }
+  #isAct(ws: WebSocket) { return this.#isCur(ws) && this.#s.reg; }
+  #isLive(ws: WebSocket) { return this.#isAct(ws) && isOpenWs(ws); }
 
-  #resetConn(resetTrust: boolean, abortLifetime: boolean): { prev: WebSocket | null; wasReg: boolean } {
-    const prev = this.#ws, wasReg = this.#registered;
-    this.#ws = null; this.#registered = false; this.#connectorsOn = false;
-    if (resetTrust) this.#trustMode = P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
-    this.#liveness.clear();
-    if (abortLifetime) this.#socketLifetime?.abort();
+  #resetConn(resetTrust: boolean, abortLife: boolean) {
+    const { ws: prev, reg: wasReg } = this.#s;
+    Object.assign(this.#s, { ws: null, reg: false, connOn: false, ...(resetTrust ? { trustMode: LEGACY_MODE } : {}) });
+    this.#lv.clear();
+    if (abortLife) this.#s.life?.abort();
     return { prev, wasReg };
   }
-
-  #replaceTransport(target: AgentTransportTarget, switchingPrimary: boolean): void {
-    if (this.#stopped) return;
-    this.#reconnectAttempt = 0;
+  #replaceTransport(target: AgentTransportTarget, primary: boolean) {
+    if (this.#s.stopped) return;
+    this.#s.retryN = 0;
     const { prev, wasReg } = this.#resetConn(true, true);
     let cleanup: Promise<void> | undefined;
-    if (switchingPrimary) { this.#hubInstanceId = undefined; this.#resumeOn = false; cleanup = this.#suspendSessions(); }
-    else if (wasReg && this.#resumeOn) this.#startResumeWindow();
-    this.#transport.retire(prev, switchingPrimary, cleanup);
+    if (primary) {
+      Object.assign(this.#s, { hubId: undefined, resumeOn: false });
+      cleanup = this.#suspend();
+    } else if (wasReg && this.#s.resumeOn) {
+      this.#startGrace();
+    }
+    this.#tr.retire(prev, primary, cleanup);
     this.#connect(target);
-    if (wasReg) this.#options.onConnectionStateChange?.(false, switchingPrimary ? 1000 : 1012);
+    if (wasReg) this.#o.onConnectionStateChange?.(false, primary ? 1000 : 1012);
   }
-
   probeConnection(): void {
-    if (this.#stopped) return;
-    const ws = this.#ws;
+    if (this.#s.stopped) return;
+    const ws = this.#s.ws;
     if (!ws || ws.readyState === WebSocket.CLOSED) {
-      if (this.#reconnectTimer || this.#transport.selecting) { this.#reconnectAttempt = 0; this.#connect(); }
-      return;
+      if (!this.#s.retryT && !this.#tr.selecting) return;
+      this.#s.retryN = 0;
+      return this.#connect();
     }
     if (ws.readyState === WebSocket.OPEN) {
-      this.#liveness.sendProbe(ws, { forcePing: true, reason: this.#registered ? "Hub connection heartbeat timed out" : "Hub registration timed out" });
-    } else if (ws.readyState === WebSocket.CLOSING) ws.terminate();
-    else if (ws.readyState === WebSocket.CONNECTING) {
-      const elapsed = Date.now() - this.#connectStartedAt;
-      if (elapsed < 0 || elapsed >= (this.#handshakeTimeoutMs > 0 ? Math.min(2_000, this.#handshakeTimeoutMs) : 2_000)) ws.terminate();
+      return this.#lv.sendProbe(ws, {
+        forcePing: true, reason: this.#s.reg ? "Hub connection heartbeat timed out" : "Hub registration timed out",
+      });
     }
+    if (ws.readyState === WebSocket.CLOSING) return ws.terminate();
+    if (ws.readyState !== WebSocket.CONNECTING) return;
+    const elapsed = Date.now() - this.#s.connAt;
+    const hs = this.#hsMs();
+    if (elapsed < 0 || elapsed >= (hs > 0 ? Math.min(2_000, hs) : 2_000)) ws.terminate();
   }
 
-  #connect(target?: AgentTransportTarget): void {
-    if (this.#stopped) return;
-    if (this.#reconnectTimer) { clearTimeout(this.#reconnectTimer); this.#reconnectTimer = null; }
-    void this.#transport.dial(target, this.#handshakeTimeoutMs, (ws) => this.#bindSocket(ws), (err) => this.#retryConnection(err));
+  #connect(target?: AgentTransportTarget) {
+    if (this.#s.stopped) return;
+    this.#s.retryT = clearTimer(this.#s.retryT);
+    void this.#tr.dial(target, this.#hsMs(), (ws) => this.#bindSocket(ws), (err) => this.#retry(err));
   }
-
-  #bindSocket(ws: WebSocket): void {
-    const wsUrl = this.#transport.target.wsUrl;
-    this.#liveness.clear(); this.#connectStartedAt = Date.now();
-    const lifetime = new AbortController();
-    this.#socketLifetime = lifetime;
-    lifetime.signal.addEventListener("abort", () => {
+  #bindSocket(ws: WebSocket) {
+    const wsUrl = this.#tr.target.wsUrl;
+    this.#lv.clear();
+    const life = new AbortController();
+    Object.assign(this.#s, { connAt: Date.now(), life, ws, reg: false, trustMode: LEGACY_MODE });
+    life.signal.addEventListener("abort", () => {
       this.#previews.clearForWs(ws);
-      this.#computerTasks.abortAll(ws); this.#hostActionTasks.abortAll(ws); this.#externalQuotaTasks.abortAll(ws);
-      this.#externalTools.failForWs(ws, "Hub disconnected before task tool result was confirmed");
+      for (const m of Object.values(this.#t)) m.abortAll(ws);
+      this.#extTools.fail("Hub disconnected before task tool result was confirmed", ws);
     }, { once: true });
-    this.#ws = ws; this.#registered = false; this.#trustMode = P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
-
     ws.on("open", () => {
-      if (!this.#isCurrent(ws)) { ws.terminate(); return; }
-      this.#reconnectAttempt = 0;
-      this.#liveness.startWatch(ws); this.#liveness.armProbeTimeout(ws, "Hub registration timed out");
-      this.#send(ws, buildPiEnvRegistration(this.#options, {
-        rootDir: this.#rootDir, hubInstanceId: this.#hubInstanceId, activeStreams: this.#mux.activeStates(),
-        browserAvailable: this.#svc.browser.available, computerCapabilities: this.#svc.computer.capabilities(),
+      if (!this.#isCur(ws)) return ws.terminate();
+      this.#s.retryN = 0;
+      this.#lv.startWatch(ws);
+      this.#lv.armProbeTimeout(ws, "Hub registration timed out");
+      this.#send(ws, buildPiEnvRegistration(this.#o, {
+        rootDir: this.#root, hubInstanceId: this.#s.hubId, activeStreams: this.#m.activeStates(),
+        browserAvailable: this.#v.browser.available, computerCapabilities: this.#v.computer.capabilities(),
       }));
     });
-    const record = () => this.#liveness.recordActivity(ws);
-    ws.on("pong", record); ws.on("ping", record);
-    ws.on("message", (data, isBinary) => {
-      if (!this.#isCurrent(ws)) return;
-      this.#liveness.recordActivity(ws);
-      if (isBinary) {
-        if (!this.#registered) return;
-        this.#mux.handleBinary(data, this.#resumeOn, {
+    const rec = () => this.#lv.recordActivity(ws);
+    ws.on("pong", rec).on("ping", rec).on("error", (e) => ws === this.#s.ws && this.#log(`WebSocket error: ${e.message}`));
+    ws.on("message", (data, isBin) => {
+      if (!this.#isCur(ws)) return;
+      this.#lv.recordActivity(ws);
+      if (isBin) {
+        if (!this.#s.reg) return;
+        return this.#m.handleBinary(data, this.#s.resumeOn, {
           canDeliver: (e) => !e.meta.exited && !e.meta.child.killed,
-          deliver: (e, payload) => { e.meta.child.stdin.write(payload); },
-          sendAck: (streamId, rxSeq) => this.registered && sendWsJson(this.#ws, { type: "env.stream_ack", streamId, rxSeq }),
+          deliver: (e, p) => { e.meta.child.stdin.write(p); },
+          sendAck: (streamId, rxSeq) => this.registered && sendWsJson(this.#s.ws, { type: "env.stream_ack", streamId, rxSeq }),
           onGap: (e) => { void this.#stopStream(e.streamId, true).catch(() => {}); },
         });
-        return;
       }
-      let msg: P.HubToEnvControlMessage;
-      try { msg = JSON.parse(data.toString("utf8")) as P.HubToEnvControlMessage; } catch { return; }
-      if (!msg || (!this.#registered && msg.type !== "hub.registered" && msg.type !== "hub.ping")) return;
-      this.#dispatchHubMessage(ws, msg, lifetime.signal);
+      const msg = tryCall(() => JSON.parse(data.toString("utf8")) as P.HubToEnvControlMessage);
+      if (!msg || (!this.#s.reg && msg.type !== "hub.registered" && msg.type !== "hub.ping")) return;
+      this.#dispatch(ws, msg, life.signal);
     });
     ws.on("close", (code, reasonBuf) => {
-      lifetime.abort();
-      if (ws !== this.#ws) return;
+      life.abort();
+      if (ws !== this.#s.ws) return;
       const { wasReg } = this.#resetConn(false, false);
-      const immediate = this.#stopped || IMMEDIATE_CLOSE_CODES.has(code) || this.#options.reconnect === false ||
-        !this.#resumeOn || this.#resumeGraceMs <= 0;
-      if (immediate) void this.#suspendSessions(); else this.#startResumeWindow();
-      if (this.#stopped) return;
+      if (this.#s.stopped || IMMEDIATE_CLOSE.has(code) || this.#o.reconnect === false || !this.#s.resumeOn || this.#graceMs() <= 0) void this.#suspend();
+      else this.#startGrace();
+      if (this.#s.stopped) return;
       const reason = reasonBuf.toString("utf8");
       if (code === 4001 || code === 4002) {
         const err = new Error(`Hub rejected env registration (${code}): ${reason}`);
-        for (const w of this.#waiters.splice(0)) w.reject(err);
-      } else this.#retryConnection(new Error(`Connection to Hub closed (${code}): ${reason}`));
-      if (code === 1006) this.#options.onTransportFailure?.(wsUrl);
-      if (wasReg) this.#options.onConnectionStateChange?.(false, code);
+        for (const w of this.#w.splice(0)) w.reject(err);
+      } else {
+        this.#retry(new Error(`Connection to Hub closed (${code}): ${reason}`));
+      }
+      if (code === 1006) this.#o.onTransportFailure?.(wsUrl);
+      if (wasReg) this.#o.onConnectionStateChange?.(false, code);
     });
-    ws.on("error", (err) => { if (ws === this.#ws) this.#log(`WebSocket error: ${err.message}`); });
   }
 
-  #dispatchHubMessage(ws: WebSocket, msg: P.HubToEnvControlMessage, socketSignal: AbortSignal): void {
-    const svc = this.#svc;
+  #dispatch(ws: WebSocket, msg: P.HubToEnvControlMessage, sig: AbortSignal) {
+    const svc = this.#v;
     switch (msg.type) {
-      case "hub.registered": this.#handleRegistered(ws, msg); return;
-      case "hub.relay_config": if (this.#isActive(ws)) { const { type: _t, ...dir } = msg; this.#options.onRelayConfig?.(dir); } return;
+      case "hub.registered": return this.#onReg(ws, msg);
+      case "hub.relay_config": {
+        if (!this.#isAct(ws)) return;
+        const { type: _t, ...dir } = msg;
+        return void this.#o.onRelayConfig?.(dir);
+      }
       case "hub.public_probe":
-        if (this.#isActive(ws)) void probePublicEndpoint(msg, socketSignal).then((res) => { if (this.#isActive(ws)) this.#send(ws, { ...res, type: "env.public_probe_result" }); });
-        return;
-      case "hub.execution_trust_mode": { const m = P.parseExecutionTrustMode(msg.mode); if (m) this.#trustMode = m; return; }
-      case "hub.ping": this.#send(ws, { type: "env.pong", ts: msg.ts }); return;
-      case "hub.open_stream": this.#spawnDaemonStream(ws, msg); return;
-      case "hub.stream_ack": this.#mux.ackOutgoing(msg.streamId, msg.rxSeq, false); return;
-      case "hub.close_stream": void this.#stopStream(msg.streamId, true).catch((e: unknown) => this.#log(errMsg(e, "Worker cleanup failed"))); return;
-      case "hub.external_agent_request": void this.#handleExternalAgentRequest(ws, msg); return;
-      case "hub.external_agent_tool_result": {
-        const e = this.#externalTools.match(msg.requestId, this.#options.envId, ws);
-        if (!e || ws !== this.#ws) return;
-        const s = e.meta;
-        if (s.runId !== msg.runId || s.taskId !== msg.taskId || s.runEpoch !== msg.runEpoch ||
-            ("scopeKind" in s && s.scopeKind === "main" &&
-              (msg.scopeKind !== "main" || msg.conversationId !== s.conversationId || msg.turnToken !== s.turnToken))) return;
-        this.#externalTools.finish(msg.requestId, msg.error ? undefined : msg.result, msg.error ? new Error(msg.error.slice(0, 2000)) : undefined);
+        return void (this.#isAct(ws) && probePublicEndpoint(msg, sig).then((res) => this.#isAct(ws) && this.#send(ws, { ...res, type: "env.public_probe_result" })));
+      case "hub.execution_trust_mode": {
+        const m = P.parseExecutionTrustMode(msg.mode);
+        if (m) this.#s.trustMode = m;
         return;
       }
+      case "hub.ping": return this.#send(ws, { type: "env.pong", ts: msg.ts });
+      case "hub.open_stream": return this.#spawnStream(ws, msg);
+      case "hub.stream_ack": return this.#m.ackOutgoing(msg.streamId, msg.rxSeq, false);
+      case "hub.close_stream": return void this.#stopStream(msg.streamId, true).catch(this.#logClean);
+      case "hub.external_agent_request":
+        return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
+          tasks: msg.request?.operation === "quota" ? this.#t.quota : undefined,
+          resultType: "env.external_agent_result", validateRequest: isExternalAgentRequest,
+          execute: (req, _a, s) => svc.externalAgents.request(req, s),
+          formatError: (e) => errMsg(e, "External agent request failed").slice(0, 2000),
+          replyOnOk: (w) => this.#isAct(w), replyOnError: (w) => w === this.#s.ws,
+        });
+      case "hub.external_agent_tool_result": {
+        const e = this.#extTools.match(msg.requestId, this.#o.envId, ws);
+        if (!e || ws !== this.#s.ws) return;
+        const s = e.meta;
+        if (s.runId !== msg.runId || s.taskId !== msg.taskId || s.runEpoch !== msg.runEpoch ||
+            ("scopeKind" in s && s.scopeKind === "main" && (msg.scopeKind !== "main" || msg.conversationId !== s.conversationId || msg.turnToken !== s.turnToken))) return;
+        return this.#extTools.finish(msg.requestId, msg.error ? undefined : msg.result, msg.error ? new Error(msg.error.slice(0, 2000)) : undefined);
+      }
       case "hub.project_request":
-        this.#controlQueue = this.#controlQueue.then(async () => {
-          if (ws === this.#ws && isOpenWs(ws)) {
-            this.#send(ws, await runAgentProjectRequest(msg.requestId, msg.request, svc, this.#scopeMap(), (id) => this.#stopStream(id)));
-          }
+        this.#s.ctrlQ = this.#s.ctrlQ.then(async () => {
+          if (ws !== this.#s.ws || !isOpenWs(ws)) return;
+          this.#send(ws, await runAgentProjectRequest(msg.requestId, msg.request, svc, this.#scopeMap(), (id) => this.#stopStream(id)));
         }).catch((e: unknown) => this.#log(errMsg(e, "Project control request failed")));
         return;
       case "hub.browser_request":
-        if (this.#isLive(ws)) {
-          void svc.browser.request(msg.request, () => this.#isLive(ws)).then(
-            (result) => this.#send(ws, { type: "env.browser_result", requestId: msg.requestId, result }),
-            () => this.#send(ws, { type: "env.browser_result", requestId: msg.requestId, error: "Flow browser operation failed; check the original job before retrying" }),
-          );
-        }
-        return;
+        return void (this.#isLive(ws) && svc.browser.request(msg.request, () => this.#isLive(ws)).then(
+          (result) => this.#send(ws, { type: "env.browser_result", requestId: msg.requestId, result }),
+          () => this.#send(ws, {
+            type: "env.browser_result", requestId: msg.requestId,
+            error: "Flow browser operation failed; check the original job before retrying",
+          }),
+        ));
       case "hub.computer_request":
-        void this.#runAbortableRpc(ws, msg.requestId, msg.request, {
-          tasks: this.#computerTasks, limit: 32, resultType: "env.computer_result",
-          invalidError: "Invalid computer-use request", limitError: "Computer-use request limit reached",
-          validateRequest: P.isComputerUseRequest, validateResult: P.isComputerUseResult,
-          execute: (req, active, sig) => svc.computer.request(req, active, sig),
+        return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
+          tasks: this.#t.computer, limit: 32, resultType: "env.computer_result", invalidError: "Invalid computer-use request",
+          limitError: "Computer-use request limit reached", validateRequest: P.isComputerUseRequest, validateResult: P.isComputerUseResult,
+          execute: (req, active, s) => svc.computer.request(req, active, s!),
           formatError: () => "Computer-use operation was not confirmed; observe the target before retrying",
-        }); return;
-      case "hub.computer_cancel": if (this.#isActive(ws) && typeof msg.requestId === "string") this.#computerTasks.abort(msg.requestId, ws); return;
-      case "hub.computer_preview_subscribe":
-        this.#previews.subscribe(ws, msg.subscriptionId, msg.target, svc.computer, (w) => this.#isLive(w), (w, m) => this.#send(w, m)); return;
-      case "hub.computer_preview_unsubscribe": this.#previews.unsubscribe(ws, msg.subscriptionId); return;
-      case "hub.computer_preview_input": if (this.#isActive(ws)) svc.computer.sendPreviewInput(msg.target, msg.event); return;
+        });
+      case "hub.computer_cancel":
+      case "hub.host_action_cancel":
+        return void (this.#isAct(ws) && typeof msg.requestId === "string" && this.#t[msg.type === "hub.computer_cancel" ? "computer" : "hostAction"].abort(msg.requestId, ws));
+      case "hub.computer_preview_subscribe": return this.#previews.subscribe(ws, msg.subscriptionId, msg.target, svc.computer, (w) => this.#isLive(w), (w, m) => this.#send(w, m));
+      case "hub.computer_preview_unsubscribe": return this.#previews.unsubscribe(ws, msg.subscriptionId);
+      case "hub.computer_preview_input": return void (this.#isAct(ws) && svc.computer.sendPreviewInput(msg.target, msg.event));
       case "hub.host_action_request":
-        void this.#runAbortableRpc(ws, msg.requestId, msg.request, {
-          tasks: this.#hostActionTasks, limit: 16, resultType: "env.host_action_result",
-          invalidError: "Invalid host action request", limitError: "Host action request limit reached",
-          validateRequest: P.isHostActionRequest, validateResult: P.isHostActionResult,
-          execute: (req, _a, sig) => svc.hostActions.execute(req, sig), formatError: (e) => errMsg(e, "Host action failed").slice(0, 2000),
-        }); return;
-      case "hub.host_action_cancel": if (this.#isActive(ws) && typeof msg.requestId === "string") this.#hostActionTasks.abort(msg.requestId, ws); return;
-      case "hub.connector_config": if (this.#connectorsOn && P.isConnectorSourceConfig(msg.config)) svc.notificationSensor?.configure(msg.config); return;
-      case "hub.connector_ack": if (this.#connectorsOn && msg.ack) svc.notificationSensor?.handleAck(msg.ack); return;
+        return void this.#runTaskRpc(ws, msg.requestId, msg.request, {
+          tasks: this.#t.hostAction, limit: 16, resultType: "env.host_action_result", invalidError: "Invalid host action request",
+          limitError: "Host action request limit reached", validateRequest: P.isHostActionRequest, validateResult: P.isHostActionResult,
+          execute: (req, _a, s) => svc.hostActions.execute(req, s!), formatError: (e) => errMsg(e, "Host action failed").slice(0, 2000),
+        });
+      case "hub.connector_config": return void (this.#s.connOn && P.isConnectorSourceConfig(msg.config) && svc.notificationSensor?.configure(msg.config));
+      case "hub.connector_ack": return void (this.#s.connOn && msg.ack && svc.notificationSensor?.handleAck(msg.ack));
       case "hub.connector_call":
-        if (!this.#connectorsOn || typeof msg.requestId !== "string" || !P.isConnectorCallRequest(msg.request)) return;
-        void svc.sparkConnector.invoke(msg.request).then(
-          (result) => { if (ws === this.#ws) sendWsJson(ws, { type: "env.connector_call_result", requestId: msg.requestId, result }); },
-          (err: unknown) => { if (ws === this.#ws) sendWsJson(ws, { type: "env.connector_call_result", requestId: msg.requestId, result: { ok: false, code: "internal_error", error: errMsg(err, "连接器执行失败") } }); },
-        ); return;
+        if (!this.#s.connOn || typeof msg.requestId !== "string" || !P.isConnectorCallRequest(msg.request)) return;
+        return void svc.sparkConnector.invoke(msg.request).then(
+          (result) => ws === this.#s.ws && sendWsJson(ws, { type: "env.connector_call_result", requestId: msg.requestId, result }),
+          (e: unknown) => ws === this.#s.ws && sendWsJson(ws, {
+            type: "env.connector_call_result", requestId: msg.requestId,
+            result: { ok: false, code: "internal_error", error: errMsg(e, "连接器执行失败") },
+          }),
+        );
       case "hub.cluster_topology":
-        if (!this.#registered || !P.isClusterTopology(msg.topology)) return;
-        this.#options.onClusterTopology?.(msg.topology);
-        if (msg.standby && this.#isCurrent(ws)) this.#options.onStandbyAuth?.(msg.standby);
-        return;
-      case "hub.sync_available": this.#options.onSyncAvailable?.(msg.notice); return;
-      case "hub.standby_wipe": this.#options.onStandbyWipe?.(msg.reason); return;
-      case "hub.cluster_handover": this.#options.onClusterHandover?.(msg.directive); return;
+        if (!this.#s.reg || !P.isClusterTopology(msg.topology)) return;
+        this.#o.onClusterTopology?.(msg.topology);
+        return void (msg.standby && this.#isCur(ws) && this.#o.onStandbyAuth?.(msg.standby));
+      case "hub.sync_available": return void this.#o.onSyncAvailable?.(msg.notice);
+      case "hub.standby_wipe": return void this.#o.onStandbyWipe?.(msg.reason);
+      case "hub.cluster_handover": return void this.#o.onClusterHandover?.(msg.directive);
     }
   }
 
-  #handleRegistered(ws: WebSocket, msg: HubMsg<"hub.registered">): void {
-    if (msg.envId !== this.#options.envId || ws !== this.#ws) return;
-    if (this.#graceTimer) { clearTimeout(this.#graceTimer); this.#graceTimer = null; }
-    const hubRestarted = Boolean(this.#hubInstanceId && msg.hubInstanceId && this.#hubInstanceId !== msg.hubInstanceId);
-    this.#hubInstanceId = msg.hubInstanceId;
-    this.#trustMode = P.parseExecutionTrustMode(msg.executionTrustMode) ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
-    this.#resumeOn = Boolean(msg.streamResumeSupported); this.#connectorsOn = Boolean(msg.connectorsSupported);
-    const sensor = this.#svc.notificationSensor;
-    if (this.#connectorsOn && sensor && msg.hubId) sensor.setHubIdentity(msg.hubId);
-    this.#registered = true; this.#liveness.clearProbe();
-    if (this.#connectorsOn && sensor) this.#send(ws, { type: "env.connector_status", status: sensor.status });
-    if (hubRestarted) void this.#suspendSessions(true);
-    else {
+  #onReg(ws: WebSocket, msg: HubMsg<"hub.registered">) {
+    if (msg.envId !== this.#o.envId || ws !== this.#s.ws) return;
+    const restarted = Boolean(this.#s.hubId && msg.hubInstanceId && this.#s.hubId !== msg.hubInstanceId);
+    Object.assign(this.#s, {
+      graceT: clearTimer(this.#s.graceT), hubId: msg.hubInstanceId,
+      trustMode: P.parseExecutionTrustMode(msg.executionTrustMode) ?? LEGACY_MODE,
+      resumeOn: Boolean(msg.streamResumeSupported), connOn: Boolean(msg.connectorsSupported), reg: true,
+    });
+    const sensor = this.#v.notificationSensor;
+    if (this.#s.connOn && sensor && msg.hubId) sensor.setHubIdentity(msg.hubId);
+    this.#lv.clearProbe();
+    if (this.#s.connOn && sensor) this.#send(ws, { type: "env.connector_status", status: sensor.status });
+    if (restarted) {
+      void this.#suspend(true);
+    } else {
       const resumed = new Map((msg.resumedStreams ?? []).map((e) => [e.streamId, e.rxSeq]));
       const toClose = new Set<number>(msg.closeStreams ?? []);
-      for (const [id, e] of this.#mux.streams) if (!e.meta.exited && !resumed.has(id)) toClose.add(id);
-      for (const id of toClose) void this.#stopStream(id, true).catch((e: unknown) => this.#log(errMsg(e, "Worker cleanup failed")));
-      for (const [id, rxSeq] of resumed) this.#mux.replay(id, rxSeq, ws);
+      for (const [id, e] of this.#m.streams) if (!e.meta.exited && !resumed.has(id)) toClose.add(id);
+      for (const id of toClose) void this.#stopStream(id, true).catch(this.#logClean);
+      for (const [id, rx] of resumed) this.#m.replay(id, rx, ws);
     }
-    this.#options.onConnectionStateChange?.(true);
-    notifyHubRegistration(msg, this.#options, () => this.#isCurrent(ws));
-    if (this.#isCurrent(ws)) { for (const w of this.#waiters.splice(0)) w.resolve(); this.#log(`Registered env '${msg.envId}' -> ${this.#rootDir}`); }
+    this.#o.onConnectionStateChange?.(true);
+    notifyHubRegistration(msg, this.#o, () => this.#isCur(ws));
+    if (!this.#isCur(ws)) return;
+    for (const w of this.#w.splice(0)) w.resolve();
+    this.#log(`Registered env '${msg.envId}' -> ${this.#root}`);
   }
 
-  #retryConnection(error: Error): void {
-    if (this.#stopped) return;
-    if (this.#options.reconnect === false) { for (const w of this.#waiters.splice(0)) w.reject(error); return; }
-    if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
-    const attempt = this.#reconnectAttempt++;
+  #retry(error: Error) {
+    if (this.#s.stopped) return;
+    if (this.#o.reconnect === false) {
+      for (const w of this.#w.splice(0)) w.reject(error);
+      return;
+    }
+    clearTimer(this.#s.retryT);
+    const attempt = this.#s.retryN++;
     const delayMs = attempt === 0 ? 300 : Math.min(15_000, 800 * 2 ** Math.min(attempt - 1, 4));
-    this.#reconnectTimer = setTimeout(() => { this.#reconnectTimer = null; this.#connect(); }, delayMs).unref();
+    this.#s.retryT = after(delayMs, () => {
+      this.#s.retryT = undefined;
+      this.#connect();
+    });
     this.#log(`${error.message}. Reconnecting in ${delayMs}ms...`);
   }
-
-  async #suspendSessions(notifyClosed = false): Promise<void> {
-    if (this.#graceTimer) { clearTimeout(this.#graceTimer); this.#graceTimer = null; }
-    for (const r of await Promise.allSettled([this.#svc.browser.suspend(), this.#svc.computer.suspend(), this.#killAllDaemons(notifyClosed)])) {
+  async #suspend(notifyClosed = false) {
+    this.#s.graceT = clearTimer(this.#s.graceT);
+    for (const r of await Promise.allSettled([this.#v.browser.suspend(), this.#v.computer.suspend(), this.#killAll(notifyClosed)])) {
       if (r.status === "rejected") this.#log(errMsg(r.reason, "Env session cleanup failed"));
     }
   }
-
-  #startResumeWindow(): void {
-    if (!this.#graceTimer) this.#graceTimer = setTimeout(() => { this.#graceTimer = null; if (!this.registered) void this.#suspendSessions(); }, this.#resumeGraceMs).unref();
+  #startGrace() {
+    this.#s.graceT ??= after(this.#graceMs(), () => {
+      this.#s.graceT = undefined;
+      if (!this.registered) void this.#suspend();
+    });
   }
+  #scopeMap() { return new Map([...this.#m.streams].map(([id, e]) => [id, e.meta.scope])); }
 
-  #scopeMap(): Map<number, AgentStreamScope> { return new Map([...this.#mux.streams].map(([id, e]) => [id, e.meta.scope])); }
-
-  #spawnDaemonStream(ws: WebSocket, message: HubMsg<"hub.open_stream">): void {
-    const { streamId, daemonToken } = message;
-    if (this.#mux.streams.has(streamId)) { this.#send(ws, { type: "env.stream_closed", streamId, error: "Duplicate execution stream" }); return; }
-    let prepared: ReturnType<typeof prepareAgentDaemonSpawn>;
+  #spawnStream(ws: WebSocket, msg: HubMsg<"hub.open_stream">) {
+    const { streamId, daemonToken } = msg;
+    if (this.#m.streams.has(streamId)) return this.#send(ws, { type: "env.stream_closed", streamId, error: "Duplicate execution stream" });
+    let prep: ReturnType<typeof prepareAgentDaemonSpawn>;
     try {
-      prepared = prepareAgentDaemonSpawn(message, {
-        rootDir: this.#rootDir, projectDirectories: this.#svc.projects, stagedWorkspaces: this.#svc.stagedWorkspaces,
-        cleaningStreams: this.#cleaningStreams, streamScopes: this.#scopeMap(), executionTrustMode: this.#trustMode,
-        sandboxProtectedPaths: () => this.#getSandbox(), coreProtectedPaths: () => this.#getCore(),
+      prep = prepareAgentDaemonSpawn(msg, {
+        rootDir: this.#root, projects: this.#v.projects, staged: this.#v.stagedWorkspaces, cleaning: this.#cl,
+        scopes: this.#scopeMap(), trustMode: this.#s.trustMode, sandboxProt: () => this.#prot("sandbox"), coreProt: () => this.#prot("core"),
       });
-    } catch (err) { this.#send(ws, { type: "env.stream_closed", streamId, error: errMsg(err, String(err)) }); return; }
-    const [exe, ...args] = prepared.command;
-    const child = spawn(exe!, [...args, "serve", "--token", daemonToken], { cwd: prepared.cwd, stdio: ["pipe", "pipe", "pipe"], env: prepared.env });
+    } catch (err) {
+      return this.#send(ws, { type: "env.stream_closed", streamId, error: errMsg(err, String(err)) });
+    }
+    const [exe, ...args] = prep.command;
+    const child = spawn(exe!, [...args, "serve", "--token", daemonToken], { cwd: prep.cwd, stdio: ["pipe", "pipe", "pipe"], env: prep.env });
     child.stdin.on("error", () => {});
-    const sequenced = this.#resumeOn;
+    const seq = this.#s.resumeOn;
     const scope: AgentStreamScope = {
-      workspaceDir: prepared.workerSandbox?.workspaceDir, scratchDir: message.scratchDir ? canonicalExecutionPath(message.scratchDir) : undefined,
-      projectId: message.projectId, executionKey: message.executionKey, controlDir: prepared.workerSandbox?.controlDir,
+      workspaceDir: prep.workerSandbox?.workspaceDir, scratchDir: msg.scratchDir ? canonicalExecutionPath(msg.scratchDir) : undefined,
+      projectId: msg.projectId, executionKey: msg.executionKey, controlDir: prep.workerSandbox?.controlDir,
     };
-    const entry = this.#mux.register(streamId, sequenced, { child, scope, sandbox: prepared.workerSandbox });
+    const entry = this.#m.register(streamId, seq, { child, scope, sandbox: prep.workerSandbox });
     this.#send(ws, { type: "env.stream_ready", streamId });
-
     child.stdout.on("data", (chunk: Buffer) => {
-      if (this.#mux.streams.get(streamId)?.meta.child !== child || entry.meta.exited || (sequenced && !entry.buffer)) return;
-      const targetWs = sequenced ? (this.registered ? this.#ws : null) : (this.#ws === ws && this.registered ? this.#ws : null);
-      this.#mux.sendChunk(streamId, chunk, sequenced, targetWs, {
+      if (this.#m.streams.get(streamId)?.meta.child !== child || entry.meta.exited || (seq && !entry.buffer)) return;
+      const targetWs = seq ? (this.registered ? this.#s.ws : null) : (this.#s.ws === ws && this.registered ? this.#s.ws : null);
+      this.#m.sendChunk(streamId, chunk, seq, targetWs, {
         onLimit: () => {
           this.#log(`[pi-env:${streamId}] Outgoing unacked buffer limit exceeded; stopping stream.`);
           void this.#stopStream(streamId, true).catch(() => {});
         },
       });
     });
-    child.stderr.setEncoding("utf8").on("data", (text: string) => { const t = text.trim(); if (t) this.#log(`[pi-env:${streamId}] ${t}`); });
-
+    child.stderr.setEncoding("utf8").on("data", (text: string) => text.trim() && this.#log(`[pi-env:${streamId}] ${text.trim()}`));
     const onExit = (code: number | null, err?: Error) => {
-      if (this.#mux.streams.get(streamId)?.meta.child !== child || entry.meta.exited) return;
-      entry.meta.exited = true; this.#mux.releaseBuffer(streamId);
-      if (entry.meta.sandbox) {
-        void entry.meta.sandbox.cleanup().then((p) => { if (!p) this.#mux.remove(streamId); })
-          .catch((e: unknown) => this.#log(errMsg(e, "Worker cleanup failed")));
-      } else this.#mux.remove(streamId);
-      if (this.registered) this.#send(this.#ws!, { type: "env.stream_closed", streamId, code, error: err?.message });
+      if (this.#m.streams.get(streamId)?.meta.child !== child || entry.meta.exited) return;
+      entry.meta.exited = true;
+      this.#m.release(streamId);
+      if (entry.meta.sandbox) void entry.meta.sandbox.cleanup().then((p) => !p && this.#m.release(streamId, true)).catch(this.#logClean);
+      else this.#m.release(streamId, true);
+      if (this.registered) this.#send(this.#s.ws!, { type: "env.stream_closed", streamId, code, error: err?.message });
     };
-    child.on("error", (err) => onExit(null, err)); child.on("close", (code) => onExit(code));
+    child.on("error", (err) => onExit(null, err)).on("close", (code) => onExit(code));
   }
 
-  async #handleExternalAgentRequest(ws: WebSocket, msg: HubMsg<"hub.external_agent_request">): Promise<void> {
-    if (!this.#isLive(ws) || !HEX_32_RE.test(msg.requestId) || !isExternalAgentRequest(msg.request)) return;
-    const ctrl = msg.request.operation === "quota" ? this.#externalQuotaTasks.start(msg.requestId, ws, undefined) : undefined;
+  async #runTaskRpc<Q, R>(
+    ws: WebSocket, requestId: string, request: Q,
+    c: {
+      tasks?: AbortableTaskMap; limit?: number; resultType: "env.computer_result" | "env.host_action_result" | "env.external_agent_result";
+      invalidError?: string; limitError?: string; validateRequest: (r: unknown) => r is Q;
+      validateResult?: (res: unknown, r: Q) => res is R; execute: (r: Q, active: () => boolean, sig?: AbortSignal) => Promise<R>;
+      formatError: (err: unknown) => string; replyOnError?: (ws: WebSocket) => boolean; replyOnOk?: (ws: WebSocket) => boolean;
+    },
+  ) {
+    if (!this.#isLive(ws)) return;
+    const reply = (body: Record<string, unknown>) => this.#send(ws, { type: c.resultType, requestId, ...body } as P.EnvToHubControlMessage);
+    const validId = typeof requestId === "string" && HEX_32_RE.test(requestId);
+    if (!validId || !c.validateRequest(request)) return void (validId && c.invalidError && reply({ error: c.invalidError }));
+    if (c.tasks?.has(requestId)) return;
+    if (c.tasks && c.limit !== undefined && c.tasks.size >= c.limit) return reply({ error: c.limitError! });
+    const ctrl = c.tasks?.start(requestId, ws, undefined);
+    const active = () => this.#isLive(ws) && !ctrl?.signal.aborted;
     try {
-      const result = await this.#svc.externalAgents.request(msg.request, ctrl?.signal);
-      if (this.#isActive(ws)) this.#send(ws, { type: "env.external_agent_result", requestId: msg.requestId, result });
+      const result = await c.execute(request, active, ctrl?.signal);
+      if (!(c.replyOnOk ? c.replyOnOk(ws) : active())) return;
+      if (c.validateResult && !c.validateResult(result, request)) throw new Error("Invalid RPC result");
+      reply({ result });
     } catch (err) {
-      if (ws === this.#ws) this.#send(ws, { type: "env.external_agent_result", requestId: msg.requestId, error: errMsg(err, "External agent request failed").slice(0, 2000) });
-    } finally { if (ctrl) this.#externalQuotaTasks.release(msg.requestId, ctrl); }
+      if (c.replyOnError ? c.replyOnError(ws) : active()) reply({ error: c.formatError(err) });
+    } finally {
+      if (ctrl) c.tasks!.release(requestId, ctrl);
+    }
   }
-
-  #requestExternalTool(scope: ExternalAgentToolPayload): Promise<unknown> {
-    const ws = this.#ws;
+  #reqExtTool(scope: ExternalAgentToolPayload): Promise<unknown> {
+    const ws = this.#s.ws;
     if (!ws || !this.#isLive(ws)) throw new Error("Hub is offline; task tool request was not sent");
-    const main = "scopeKind" in scope && scope.scopeKind === "main"
-      ? { scopeKind: "main" as const, conversationId: scope.conversationId, turnToken: scope.turnToken } : {};
     const { runId, taskId, runEpoch, cwd, allowSubagents, name, args } = scope;
-    return this.#externalTools.open({
-      envId: this.#options.envId, ws, meta: scope, timeoutMs: 45_000, limit: 32,
+    return this.#extTools.open({
+      envId: this.#o.envId, ws, meta: scope, timeoutMs: 45_000, limit: 32,
       limitError: "External task tool request limit reached", timeoutError: "Hub task tool request timed out; inspect task state before retrying",
-      dispatch: (e) => this.#send(ws, { type: "env.external_agent_tool_request", requestId: e.id, ...main, runId, taskId, runEpoch, cwd, allowSubagents, name, args }),
+      dispatch: (e) => this.#send(ws, { type: "env.external_agent_tool_request", requestId: e.id, ...mainScopeMeta(scope), runId, taskId, runEpoch, cwd, allowSubagents, name, args }),
     });
   }
-
-  async #runAbortableRpc<TReq, TRes>(
-    ws: WebSocket, requestId: string, request: TReq,
-    cfg: {
-      tasks: AbortableTaskMap; limit: number; resultType: "env.computer_result" | "env.host_action_result";
-      invalidError: string; limitError: string; validateRequest: (r: unknown) => r is TReq;
-      validateResult: (res: unknown, r: TReq) => res is TRes;
-      execute: (r: TReq, active: () => boolean, sig: AbortSignal) => Promise<TRes>; formatError: (err: unknown) => string;
-    },
-  ): Promise<void> {
-    if (!this.#isLive(ws)) return;
-    const validId = typeof requestId === "string" && HEX_32_RE.test(requestId);
-    if (!validId || !cfg.validateRequest(request)) {
-      if (validId) this.#send(ws, { type: cfg.resultType, requestId, error: cfg.invalidError } as P.EnvToHubControlMessage);
-      return;
-    }
-    if (cfg.tasks.has(requestId)) return;
-    if (cfg.tasks.size >= cfg.limit) { this.#send(ws, { type: cfg.resultType, requestId, error: cfg.limitError } as P.EnvToHubControlMessage); return; }
-    const ctrl = cfg.tasks.start(requestId, ws, undefined), active = () => this.#isLive(ws) && !ctrl.signal.aborted;
-    try {
-      const result = await cfg.execute(request, active, ctrl.signal);
-      if (!active()) return;
-      if (!cfg.validateResult(result, request)) throw new Error("Invalid RPC result");
-      this.#send(ws, { type: cfg.resultType, requestId, result } as P.EnvToHubControlMessage);
-    } catch (err) {
-      if (active()) this.#send(ws, { type: cfg.resultType, requestId, error: cfg.formatError(err) } as P.EnvToHubControlMessage);
-    } finally { cfg.tasks.release(requestId, ctrl); }
-  }
-
   #stopStream(streamId: number, notifyClosed = false): Promise<boolean> {
-    const existing = this.#cleaningStreams.get(streamId);
+    const existing = this.#cl.get(streamId);
     if (existing) return existing;
     const cleanup = (async () => {
-      this.#mux.releaseBuffer(streamId);
-      const entry = this.#mux.streams.get(streamId), child = entry?.meta.child;
+      this.#m.release(streamId);
+      const entry = this.#m.streams.get(streamId);
+      const child = entry?.meta.child;
       const alive = () => Boolean(child && child.exitCode === null && child.signalCode === null);
       if (alive()) child!.kill("SIGTERM");
       const pending = entry?.meta.sandbox ? await entry.meta.sandbox.cleanup() : false;
-      if (alive()) {
-        await Promise.race([new Promise<void>((r) => child!.once("close", () => r())), new Promise<void>((r) => { setTimeout(r, 2_500).unref(); })]);
-      }
+      if (alive()) await Promise.race([new Promise<void>((r) => child!.once("close", () => r())), new Promise<void>((r) => void after(2_500, r))]);
       const childPending = alive();
       if (!pending && !childPending) {
-        this.#mux.remove(streamId);
-        if (notifyClosed && this.registered) this.#send(this.#ws!, { type: "env.stream_closed", streamId });
+        this.#m.release(streamId, true);
+        if (notifyClosed && this.registered) this.#send(this.#s.ws!, { type: "env.stream_closed", streamId });
       }
       return pending || childPending;
     })();
-    this.#cleaningStreams.set(streamId, cleanup);
-    void cleanup.finally(() => this.#cleaningStreams.delete(streamId)).catch((e: unknown) => this.#log(errMsg(e, "Worker cleanup failed")));
+    this.#cl.set(streamId, cleanup);
+    void cleanup.finally(() => this.#cl.delete(streamId)).catch(this.#logClean);
     return cleanup;
   }
-
-  async #killAllDaemons(notifyClosed = false): Promise<void> { await Promise.all([...this.#mux.streams.keys()].map((id) => this.#stopStream(id, notifyClosed))); }
-  #send(ws: WebSocket, msg: P.EnvToHubControlMessage): void { if (this.#isCurrent(ws)) sendWsJson(ws, msg); }
-  #log(msg: string): void { this.#options.onLog?.(msg); }
+  async #killAll(notifyClosed = false) { await Promise.all([...this.#m.streams.keys()].map((id) => this.#stopStream(id, notifyClosed))); }
+  #send(ws: WebSocket, msg: P.EnvToHubControlMessage) { if (this.#isCur(ws)) sendWsJson(ws, msg); }
+  #log(msg: string) { this.#o.onLog?.(msg); }
+  readonly #logClean = (e: unknown) => this.#log(errMsg(e, "Worker cleanup failed"));
 }

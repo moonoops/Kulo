@@ -1,10 +1,12 @@
 import http from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, redactSensitiveText,
   type ExternalAgentMcpToolName, type MainBrainMcpToolName,
 } from "@kulo/protocol";
 import { errMsg, isObj } from "./external-agent-rpc.js";
+import { closeServer, listenServer, readBoundedBody, safeTokenEqual, tryJson } from "./platform-fs.js";
+export { readBoundedBody, safeTokenEqual } from "./platform-fs.js";
 
 const BODY_LIMIT = 256 * 1024;
 const RESULT_LIMIT = 128 * 1024;
@@ -28,26 +30,6 @@ const O = (properties: Record<string, SchemaField>, required: readonly string[] 
 const A = (items: SchemaField, maxItems = 16): SchemaField => ({ type: "array", maxItems, items });
 const T = <N extends string>(name: N, description: string, inputSchema: SchemaField, readOnlyHint: boolean): McpToolDef<N> =>
   ({ name, description, inputSchema, annotations: { readOnlyHint, openWorldHint: false } });
-
-export function safeTokenEqual(actual: unknown, expected: Buffer | string): boolean {
-  if (typeof actual !== "string") return false;
-  const a = Buffer.from(actual), b = Buffer.isBuffer(expected) ? expected : Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-export async function readBoundedBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
-  let bytes = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if ((bytes += data.length) > limit) {
-      req.resume();
-      throw Object.assign(new Error("Payload too large"), { code: "BODY_LIMIT" });
-    }
-    chunks.push(data);
-  }
-  return Buffer.concat(chunks);
-}
 
 function validBySchema(v: unknown, f: SchemaField, noNull: boolean): boolean {
   if (f.type === "string") {
@@ -80,35 +62,40 @@ async function startLoopbackMcp<N extends string>(cfg: {
 }): Promise<LoopbackMcpServer<N>> {
   const bearer = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
   const allowed = new Set(cfg.tools.map((t) => t.name));
-  let closed = false, port = 0, closing: Promise<void> | undefined;
+  let closed = false;
+  let port = 0;
+  let closing: Promise<void> | undefined;
   const redact = (v: string) => redactSensitiveText(cfg.redact?.(v) ?? v);
   const send = (res: http.ServerResponse, status: number, body?: unknown) => {
     if (res.destroyed || res.writableEnded) return;
     res.writeHead(status, {
       "Content-Type": "application/json", "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff", ...(status >= 400 ? { Connection: "close" } : {}),
-    });
-    res.end(body === undefined ? undefined : JSON.stringify(body));
+      "X-Content-Type-Options": "nosniff", ...(status >= 400 && { Connection: "close" }),
+    }).end(body === undefined ? undefined : JSON.stringify(body));
   };
 
   const server = http.createServer(async (req, res) => {
     const host = `127.0.0.1:${port}`;
     if (closed) return send(res, 503);
-    if (req.headers.host !== host || req.url !== "/mcp" || (req.headers.origin !== undefined && req.headers.origin !== `http://${host}`)) return send(res, 403);
+    const badOrigin = req.headers.origin !== undefined && req.headers.origin !== `http://${host}`;
+    if (req.headers.host !== host || req.url !== "/mcp" || badOrigin) return send(res, 403);
     if (!safeTokenEqual(req.headers.authorization, bearer)) return send(res, 401);
     if (req.method === "DELETE") return send(res, 204);
-    if (req.method !== "POST") { res.setHeader("Allow", "POST, DELETE"); return send(res, 405); }
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST, DELETE");
+      return send(res, 405);
+    }
     if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) return send(res, 415);
     if (Number(req.headers["content-length"] ?? 0) > BODY_LIMIT) return send(res, 413);
-
     let raw: Buffer;
-    try { raw = await readBoundedBody(req, BODY_LIMIT); }
-    catch (e) { return send(res, (e as { code?: string })?.code === "BODY_LIMIT" ? 413 : 400); }
+    try {
+      raw = await readBoundedBody(req, BODY_LIMIT);
+    } catch (e) {
+      return send(res, (e as { code?: string })?.code === "BODY_LIMIT" ? 413 : 400);
+    }
     if (closed) return send(res, 503);
-
-    let msg: unknown;
-    try { msg = JSON.parse(raw.toString("utf8")); }
-    catch { return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } }); }
+    const msg = tryJson(raw.toString("utf8"));
+    if (msg === undefined) return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON" } });
     if (!isObj(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" ||
       (msg.id !== undefined && typeof msg.id !== "string" && typeof msg.id !== "number" && msg.id !== null)) {
       return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } });
@@ -117,7 +104,6 @@ async function startLoopbackMcp<N extends string>(cfg: {
     const id = msg.id;
     const reply = (result: unknown) => send(res, 200, { jsonrpc: "2.0", id, result });
     const fail = (code: number, message: string) => send(res, 200, { jsonrpc: "2.0", id, error: { code, message } });
-
     if (msg.method === "initialize") {
       const ver = isObj(msg.params) ? msg.params.protocolVersion : undefined;
       return reply({
@@ -129,48 +115,54 @@ async function startLoopbackMcp<N extends string>(cfg: {
     if (msg.method === "ping") return reply({});
     if (msg.method === "tools/list") return reply({ tools: cfg.tools });
     if (msg.method !== "tools/call") return fail(-32601, "Method not found");
-
-    const params = msg.params, args = isObj(params) ? (params.arguments ?? {}) : undefined;
+    const params = msg.params;
+    const args = isObj(params) ? (params.arguments ?? {}) : undefined;
     if (!isObj(params) || typeof params.name !== "string" || !allowed.has(params.name) || !cfg.validateArgs(params.name, args)) {
       return fail(-32602, `Invalid ${cfg.label} tool or arguments`);
     }
     try {
       const serialized = JSON.stringify(await cfg.invoke(params.name, args));
-      if (serialized === undefined || Buffer.byteLength(serialized) > RESULT_LIMIT) throw new Error(`${cfg.label} result unbounded`);
+      if (serialized === undefined || Buffer.byteLength(serialized) > RESULT_LIMIT) {
+        throw new Error(`${cfg.label} result unbounded`);
+      }
       reply({ content: [{ type: "text", text: redact(serialized) }] });
     } catch (e) {
-      reply({ isError: true, content: [{ type: "text", text: redact(errMsg(e, `${cfg.label} tool failed`)).slice(0, 2000) }] });
+      const msg = redact(errMsg(e, `${cfg.label} tool failed`)).slice(0, 2000);
+      reply({ isError: true, content: [{ type: "text", text: msg }] });
     }
   });
 
-  server.requestTimeout = cfg.requestTimeoutMs; server.headersTimeout = 10_000;
-  await new Promise<void>((ok, rej) => {
-    server.once("error", rej);
-    server.listen(0, "127.0.0.1", () => { server.removeListener("error", rej); ok(); });
-  });
+  server.requestTimeout = cfg.requestTimeoutMs;
+  server.headersTimeout = 10_000;
+  await listenServer(server, { port: 0, host: "127.0.0.1" });
   const addr = server.address();
-  if (!addr || typeof addr === "string") { server.close(); throw new Error(`Unable to bind ${cfg.label} MCP`); }
+  if (!addr || typeof addr === "string") {
+    server.close();
+    throw new Error(`Unable to bind ${cfg.label} MCP`);
+  }
   port = addr.port;
   return {
     server: { name: cfg.serverName, url: `http://127.0.0.1:${port}/mcp`, headers: [{ name: "Authorization", value: bearer.toString() }] },
     port,
-    close: () => (closing ??= (closed = true, new Promise<void>((ok, rej) => {
-      server.close((e) => (e ? rej(e) : ok()));
-      server.closeAllConnections();
-    }))),
+    close: () => {
+      if (!closing) {
+        closed = true;
+        closing = closeServer(server);
+        server.closeAllConnections();
+      }
+      return closing;
+    },
   };
 }
 
 const validBaseScope = (o: { runId: string; taskId: string; runEpoch: number; cwd: string }) =>
   Boolean(o.runId && o.taskId && Number.isSafeInteger(o.runEpoch) && o.runEpoch >= 1 && o.cwd);
 
-// --- External Agent Task MCP Manifest ---
-
 export interface ExternalAgentMcpScope {
   runId: string; taskId: string; runEpoch: number; cwd: string; allowSubagents: boolean;
   hasConnections?: boolean; memoryEnabled?: boolean; memoryMode?: "hindsight" | "builtin";
 }
-export interface ExternalAgentMcpInvocation extends ExternalAgentMcpScope { name: string; args: Record<string, unknown>; }
+export interface ExternalAgentMcpInvocation extends ExternalAgentMcpScope { name: string; args: Record<string, unknown> }
 export interface ExternalAgentMcpOptions extends ExternalAgentMcpScope {
   handler: (inv: ExternalAgentMcpInvocation) => Promise<unknown>; redact?: (t: string) => string;
 }
@@ -200,7 +192,6 @@ const EXT_SPECS: ReadonlyArray<readonly ["core" | "collab" | "bmem" | "mem" | "c
     body: S(64_000, 0), content_type: S(256), action: S(64), params_json: S(65_536),
   }, ["connection_id", "operation"]), false)],
 ];
-
 export const EXTERNAL_AGENT_MCP_TOOLS: readonly McpToolDef<ExternalAgentMcpToolName>[] = EXT_SPECS.map(([, d]) => d);
 export const EXTERNAL_AGENT_MCP_DEFINED_TOOL_NAMES: readonly ExternalAgentMcpToolName[] = EXTERNAL_AGENT_MCP_TOOLS.map((t) => t.name);
 void (EXTERNAL_AGENT_MCP_TOOL_NAMES satisfies readonly ExternalAgentMcpToolName[]);
@@ -222,12 +213,15 @@ export function startExternalAgentMcp(o: ExternalAgentMcpOptions): Promise<Exter
   ].filter(Boolean).join(" ");
   return startLoopbackMcp({
     serverName: "kulo-task", label: "task", instructions, tools, redact: o.redact, requestTimeoutMs: 30_000,
-    validateArgs: (name, args): args is Record<string, unknown> => Boolean(byName.get(name) && validBySchema(args, byName.get(name)!.inputSchema, false)),
-    invoke: (name, args) => o.handler({ runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd, allowSubagents: o.allowSubagents, name, args }),
+    validateArgs: (name, args): args is Record<string, unknown> => {
+      const def = byName.get(name);
+      return Boolean(def && validBySchema(args, def.inputSchema, false));
+    },
+    invoke: (name, args) => o.handler({
+      runId: o.runId, taskId: o.taskId, runEpoch: o.runEpoch, cwd: o.cwd, allowSubagents: o.allowSubagents, name, args,
+    }),
   });
 }
-
-// --- Main Brain MCP Manifest ---
 
 export const MAIN_BRAIN_MCP_SERVER_NAME = "kulo-brain" as const;
 export interface MainBrainMcpScope {
@@ -255,7 +249,6 @@ export const MAIN_BRAIN_MCP_DEFINED_TOOL_NAMES: readonly MainBrainMcpToolName[] 
 void (MAIN_BRAIN_MCP_TOOL_NAMES satisfies readonly MainBrainMcpToolName[]);
 
 const nonBlank = (v: unknown) => typeof v === "string" && v.trim().length > 0;
-
 export function validateMainBrainToolArguments(name: string, value: unknown): value is Record<string, unknown> {
   const def = MAIN_BRAIN_MCP_TOOLS.find((t) => t.name === name);
   if (!def || !isObj(value) || !validBySchema(value, def.inputSchema, true)) return false;

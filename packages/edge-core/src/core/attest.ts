@@ -1,46 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  base64Decode, base64UrlDecode, base64UrlEncode, concatBytes, constantTimeEqual,
-  decodeCbor, decodeCborPrefix, derEcdsaToP1363, hexDecode, hexEncode, sha256,
-  toArrayBufferBytes, utf8Decode, utf8Encode, validP1363,
-  type CborKey, type CborValue, type WebCryptoKey,
-} from "./codec.js";
+import * as C from "./codec.js";
 import type { BaseAttestKeyRecord, BaseAttestStateStore } from "./state-do.js";
 import { verifyCertificateChain, type CertificateChainOptions } from "./x509.js";
 
-// --- Apple App Attest (9-step attestation + assertion counter) ---
-
-const PROD_AAGUID = utf8Encode("appattest" + "\0".repeat(7));
-const DEV_AAGUID = utf8Encode("appattestdevelop");
-
-const asCborMap = (v: CborValue | undefined): Map<CborKey, CborValue> => {
-  if (!(v instanceof Map)) throw new Error("Expected a CBOR map");
+const PROD_AAGUID = C.utf8Encode("appattest" + "\0".repeat(7));
+const DEV_AAGUID = C.utf8Encode("appattestdevelop");
+const asMap = (v: C.CborValue | undefined) => {
+  if (!(v instanceof Map)) throw new Error("Expected CBOR map");
+  return v as Map<C.CborKey, C.CborValue>;
+};
+const asBytes = (v: C.CborValue | undefined) => {
+  if (!(v instanceof Uint8Array)) throw new Error("Expected CBOR bytes");
   return v;
 };
-const asCborBytes = (v: CborValue | undefined): Uint8Array => {
-  if (!(v instanceof Uint8Array)) throw new Error("Expected a CBOR byte string");
-  return v;
-};
-const proofNonce = async (authData: Uint8Array, clientData: Uint8Array) =>
-  sha256(concatBytes(authData, await sha256(clientData)));
-const readSignCount = (authData: Uint8Array) =>
-  new DataView(authData.buffer, authData.byteOffset, authData.byteLength).getUint32(33, false);
-
-async function verifyRp(authData: Uint8Array, bundleId: string, teamId: string) {
-  const rpIdHash = await sha256(utf8Encode(`${teamId}.${bundleId}`));
-  if (!constantTimeEqual(authData.subarray(0, 32), rpIdHash)) throw new Error("Unexpected relying party");
+const proofNonce = async (auth: Uint8Array, cd: Uint8Array) => C.sha256(C.concatBytes(auth, await C.sha256(cd)));
+const readSignCount = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength).getUint32(33, false);
+async function verifyRp(auth: Uint8Array, bundleId: string, teamId: string) {
+  const rpIdHash = await C.sha256(C.utf8Encode(`${teamId}.${bundleId}`));
+  if (!C.constantTimeEqual(auth.subarray(0, 32), rpIdHash)) throw new Error("Unexpected RP");
   return rpIdHash;
 }
-
-function validateExtensions(authData: Uint8Array, offset: number): void {
-  const rest = authData.subarray(offset);
-  if (!rest.length) {
-    if (authData[32]! & 0x80) throw new Error("Missing authenticator extensions");
-    return;
-  }
-  asCborMap(decodeCbor(rest));
+function validateExtensions(auth: Uint8Array, off: number): void {
+  const rest = auth.subarray(off);
+  if (rest.length) asMap(C.decodeCbor(rest));
+  else if (auth[32]! & 0x80) throw new Error("Missing extensions");
 }
-
 export interface CoreAppAttestInput<E extends string, P extends string, B extends string> {
   keyId: string; env: E; platform: P; bundleId: B; attestationObject: string; clientData: Uint8Array;
 }
@@ -50,183 +34,140 @@ export interface CoreAppAssertInput<E extends string, P extends string, B extend
 export interface CoreAppAttestVerified<E extends string, P extends string, B extends string> {
   keyId: string; spkiB64Url: string; rpIdHashHex: string; env: E; platform: P; bundleId: B; aaguid: string;
 }
-
 export async function verifyCoreAppAttestAttestation<E extends "sandbox" | "production", P extends string, B extends string>(
-  input: CoreAppAttestInput<E, P, B>,
-  options: CertificateChainOptions & { teamId: string; allowSandbox?: boolean },
+  input: CoreAppAttestInput<E, P, B>, opts: CertificateChainOptions & { teamId: string; allowSandbox?: boolean },
 ): Promise<CoreAppAttestVerified<E, P, B>> {
-  const obj = asCborMap(decodeCbor(base64UrlDecode(input.attestationObject)));
-  if (obj.get("fmt") !== "apple-appattest") throw new Error("Unsupported attestation format");
-  const stmt = asCborMap(obj.get("attStmt"));
+  const obj = asMap(C.decodeCbor(C.base64UrlDecode(input.attestationObject)));
+  if (obj.get("fmt") !== "apple-appattest") throw new Error("Unsupported fmt");
+  const stmt = asMap(obj.get("attStmt"));
   const certs = stmt.get("x5c");
-  if (!Array.isArray(certs)) throw new Error("Missing App Attest certificate chain");
-  if (stmt.has("receipt")) asCborBytes(stmt.get("receipt"));
-  const authData = asCborBytes(obj.get("authData"));
-  if (authData.length <= 87 || !(authData[32]! & 0x40)) throw new Error("Missing attested credential data");
-  if (authData[53] !== 0 || authData[54] !== 32 || readSignCount(authData) !== 0) throw new Error("Invalid credential data");
-  const keyId = base64Decode(input.keyId);
-  if (!constantTimeEqual(authData.subarray(55, 87), keyId)) throw new Error("Unexpected credential ID");
-  const aaguid = authData.subarray(37, 53);
-  if (input.env === "sandbox" && options.allowSandbox !== true) throw new Error("Development attestation is disabled");
-  if (!constantTimeEqual(aaguid, input.env === "sandbox" ? DEV_AAGUID : PROD_AAGUID)) throw new Error("Unexpected AAGUID");
-  const rpIdHash = await verifyRp(authData, input.bundleId, options.teamId);
-  const { value, bytesRead } = decodeCborPrefix(authData, 87);
-  const cose = asCborMap(value);
-  if (cose.get(1) !== 2 || cose.get(3) !== -7 || cose.get(-1) !== 1) throw new Error("Expected an ES256 credential key");
-  const x = asCborBytes(cose.get(-2));
-  const y = asCborBytes(cose.get(-3));
-  if (x.length !== 32 || y.length !== 32) throw new Error("Invalid COSE coordinates");
-  validateExtensions(authData, 87 + bytesRead);
-  const leaf = await verifyCertificateChain(certs.map(asCborBytes), options);
-  if (!constantTimeEqual(x, leaf.publicKey65.subarray(1, 33)) || !constantTimeEqual(y, leaf.publicKey65.subarray(33))) {
-    throw new Error("Credential key does not match certificate");
+  if (!Array.isArray(certs)) throw new Error("Missing cert chain");
+  if (stmt.has("receipt")) asBytes(stmt.get("receipt"));
+  const auth = asBytes(obj.get("authData"));
+  if (auth.length <= 87 || !(auth[32]! & 0x40) || auth[53] !== 0 || auth[54] !== 32 || readSignCount(auth) !== 0) {
+    throw new Error("Invalid credential");
   }
-  if (!constantTimeEqual(keyId, await sha256(leaf.publicKey65))) throw new Error("Unexpected attested key identifier");
-  if (!constantTimeEqual(leaf.nonce, await proofNonce(authData, input.clientData))) {
-    throw new Error("App Attest nonce mismatch");
-  }
+  const keyId = C.base64Decode(input.keyId);
+  if (!C.constantTimeEqual(auth.subarray(55, 87), keyId)) throw new Error("Unexpected credential ID");
+  const aaguid = auth.subarray(37, 53);
+  if ((input.env === "sandbox" && opts.allowSandbox !== true)
+    || !C.constantTimeEqual(aaguid, input.env === "sandbox" ? DEV_AAGUID : PROD_AAGUID)) throw new Error("Unexpected AAGUID");
+  const rpIdHash = await verifyRp(auth, input.bundleId, opts.teamId);
+  const { value, bytesRead } = C.decodeCborPrefix(auth, 87);
+  const cose = asMap(value);
+  if (cose.get(1) !== 2 || cose.get(3) !== -7 || cose.get(-1) !== 1) throw new Error("Expected ES256");
+  const [x, y] = [asBytes(cose.get(-2)), asBytes(cose.get(-3))];
+  if (x.length !== 32 || y.length !== 32) throw new Error("Invalid COSE coords");
+  validateExtensions(auth, 87 + bytesRead);
+  const leaf = await verifyCertificateChain(certs.map(asBytes), opts);
+  if (!C.constantTimeEqual(x, leaf.publicKey65.subarray(1, 33)) || !C.constantTimeEqual(y, leaf.publicKey65.subarray(33))
+    || !C.constantTimeEqual(keyId, await C.sha256(leaf.publicKey65))
+    || !C.constantTimeEqual(leaf.nonce, await proofNonce(auth, input.clientData))) throw new Error("Attestation mismatch");
   return {
-    keyId: input.keyId, spkiB64Url: base64UrlEncode(leaf.spki), rpIdHashHex: hexEncode(rpIdHash),
-    env: input.env, platform: input.platform, bundleId: input.bundleId, aaguid: hexEncode(aaguid),
+    keyId: input.keyId, spkiB64Url: C.base64UrlEncode(leaf.spki), rpIdHashHex: C.hexEncode(rpIdHash),
+    env: input.env, platform: input.platform, bundleId: input.bundleId, aaguid: C.hexEncode(aaguid),
   };
 }
-
 export async function verifyCoreAppAttestAssertion<E extends string, P extends string, B extends string>(
   input: CoreAppAssertInput<E, P, B>,
-  record: Pick<BaseAttestKeyRecord, "keyId" | "spkiB64Url" | "rpIdHashHex" | "env" | "platform" | "bundleId" | "lastSignCount">,
-  options: { teamId: string },
+  rec: Pick<BaseAttestKeyRecord, "keyId" | "spkiB64Url" | "rpIdHashHex" | "env" | "platform" | "bundleId" | "lastSignCount">,
+  opts: { teamId: string },
 ): Promise<number> {
-  if (record.keyId !== input.keyId || record.platform !== input.platform
-    || record.bundleId !== input.bundleId || record.env !== input.env) {
-    throw new Error("Mismatched assertion scope");
+  if (rec.keyId !== input.keyId || rec.platform !== input.platform || rec.bundleId !== input.bundleId || rec.env !== input.env) {
+    throw new Error("Mismatched scope");
   }
-  const obj = asCborMap(decodeCbor(base64UrlDecode(input.assertion)));
-  const sig = asCborBytes(obj.get("signature"));
-  const authData = asCborBytes(obj.get("authenticatorData"));
-  if (authData.length < 37) throw new Error("Truncated assertion authenticator data");
-  validateExtensions(authData, 37);
-  const rpIdHash = await verifyRp(authData, input.bundleId, options.teamId);
-  if (!constantTimeEqual(hexDecode(record.rpIdHashHex), rpIdHash)) throw new Error("Mismatched attested relying party");
-  const nonce = await proofNonce(authData, input.clientData);
-  const key = await crypto.subtle.importKey(
-    "spki", base64UrlDecode(record.spkiB64Url), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"],
-  );
-  const verify = (s: Uint8Array<ArrayBuffer>) => crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, s, nonce);
-  const okRaw = validP1363(sig, 32) && await verify(toArrayBufferBytes(sig));
-  if (!okRaw && !await verify(derEcdsaToP1363(sig))) throw new Error("Invalid assertion signature");
-  const counter = readSignCount(authData);
-  if (!Number.isInteger(record.lastSignCount) || record.lastSignCount < 0 || counter <= record.lastSignCount) {
-    throw new Error("stale_assertion_counter");
+  const obj = asMap(C.decodeCbor(C.base64UrlDecode(input.assertion)));
+  const sig = asBytes(obj.get("signature"));
+  const auth = asBytes(obj.get("authenticatorData"));
+  if (auth.length < 37) throw new Error("Truncated assertion");
+  validateExtensions(auth, 37);
+  if (!C.constantTimeEqual(C.hexDecode(rec.rpIdHashHex), await verifyRp(auth, input.bundleId, opts.teamId))) throw new Error("Mismatched RP");
+  const nonce = await proofNonce(auth, input.clientData);
+  const key = await crypto.subtle.importKey("spki", C.base64UrlDecode(rec.spkiB64Url), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  const check = (s: Uint8Array<ArrayBuffer>) => crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, s, nonce);
+  if (!(C.validP1363(sig, 32) && await check(C.toArrayBufferBytes(sig))) && !await check(C.derEcdsaToP1363(sig))) {
+    throw new Error("Invalid signature");
   }
-  return counter;
+  const count = readSignCount(auth);
+  if (!Number.isInteger(rec.lastSignCount) || rec.lastSignCount < 0 || count <= rec.lastSignCount) throw new Error("stale_assertion_counter");
+  return count;
 }
-
-/** Shared strict/secret App Attest registration & assertion counter flow for edge handlers. */
+export type AttestFlowError =
+  | "invalid_attestation" | "invalid_assertion" | "key_already_attested"
+  | "unknown_key" | "key_scope_mismatch" | "stale_assertion_counter";
 export async function completeAppleAttestFlow<E extends "sandbox" | "production", P extends string, B extends string>(opts: {
-  mode: "strict" | "secret";
-  teamId: string;
-  now: number;
-  allowSandbox?: boolean;
-  trustedRoots?: readonly Uint8Array[];
-  store: BaseAttestStateStore<E, P, B>;
-  keyId: string; env: E; platform: P; bundleId: B;
-  clientData: Uint8Array;
-  attestationObject?: string;
-  assertion?: string;
-  verifyAttest?: () => Promise<CoreAppAttestVerified<E, P, B>>;
-  verifyAssert?: (record: BaseAttestKeyRecord<E, P, B>) => Promise<number>;
-  fail: (status: number, code: "invalid_attestation" | "invalid_assertion" | "key_already_attested" | "unknown_key" | "key_scope_mismatch" | "stale_assertion_counter") => Error;
+  mode: "strict" | "secret"; teamId: string; now: number; allowSandbox?: boolean;
+  trustedRoots?: readonly Uint8Array[]; store: BaseAttestStateStore<E, P, B>;
+  keyId: string; env: E; platform: P; bundleId: B; clientData: Uint8Array;
+  attestationObject?: string; assertion?: string; fail: (status: number, code: AttestFlowError) => Error;
 }): Promise<number> {
-  const rpIdHashHex = hexEncode(await sha256(utf8Encode(`${opts.teamId}.${opts.bundleId}`)));
+  const { keyId, env, platform, bundleId, clientData, teamId, mode, now, store, fail } = opts;
+  const rpIdHashHex = C.hexEncode(await C.sha256(C.utf8Encode(`${teamId}.${bundleId}`)));
   if (opts.attestationObject !== undefined) {
-    let record: BaseAttestKeyRecord<E, P, B>;
-    if (opts.mode === "secret") {
-      record = {
-        keyId: opts.keyId, spkiB64Url: "", rpIdHashHex, env: opts.env,
-        platform: opts.platform, bundleId: opts.bundleId, lastSignCount: 0, grantGeneration: 1,
-      };
-    } else {
+    let rec: BaseAttestKeyRecord<E, P, B> = { keyId, spkiB64Url: "", rpIdHashHex, env, platform, bundleId, lastSignCount: 0, grantGeneration: 1 };
+    if (mode === "strict") {
       try {
-        const verified = opts.verifyAttest
-          ? await opts.verifyAttest()
-          : await verifyCoreAppAttestAttestation({
-              keyId: opts.keyId, env: opts.env, platform: opts.platform, bundleId: opts.bundleId,
-              attestationObject: opts.attestationObject, clientData: opts.clientData,
-            }, { teamId: opts.teamId, now: opts.now, allowSandbox: opts.allowSandbox, trustedRoots: opts.trustedRoots });
-        record = { ...verified, lastSignCount: 0, grantGeneration: 1 };
-      } catch { throw opts.fail(401, "invalid_attestation"); }
+        const v = await verifyCoreAppAttestAttestation(
+          { keyId, env, platform, bundleId, attestationObject: opts.attestationObject, clientData },
+          { teamId, now, allowSandbox: opts.allowSandbox, trustedRoots: opts.trustedRoots },
+        );
+        rec = { ...v, lastSignCount: 0, grantGeneration: 1 };
+      } catch { throw fail(401, "invalid_attestation"); }
     }
-    const saved = await opts.store.saveAttestRecord(record);
-    if (!saved.ok) throw opts.fail(409, saved.code);
+    const saved = await store.saveAttestRecord(rec);
+    if (!saved.ok) throw fail(409, saved.code);
     return 1;
   }
-
-  const existing = await opts.store.getAttestRecord(opts.keyId);
-  if (!existing) throw opts.fail(401, "unknown_key");
+  const existing = await store.getAttestRecord(keyId);
+  if (!existing) throw fail(401, "unknown_key");
   let nextSignCount = existing.lastSignCount + 1;
-  if (opts.mode === "strict") {
-    if (!existing.spkiB64Url) throw opts.fail(401, "invalid_assertion");
+  if (mode === "strict") {
+    if (!existing.spkiB64Url) throw fail(401, "invalid_assertion");
     try {
-      nextSignCount = opts.verifyAssert
-        ? await opts.verifyAssert(existing)
-        : await verifyCoreAppAttestAssertion({
-            keyId: opts.keyId, env: opts.env, platform: opts.platform, bundleId: opts.bundleId,
-            assertion: opts.assertion!, clientData: opts.clientData,
-          }, existing, { teamId: opts.teamId });
+      nextSignCount = await verifyCoreAppAttestAssertion({ keyId, env, platform, bundleId, assertion: opts.assertion!, clientData }, existing, { teamId });
     } catch (err) {
-      if (err instanceof Error && err.message === "stale_assertion_counter") throw opts.fail(409, "stale_assertion_counter");
-      throw opts.fail(401, "invalid_assertion");
+      if (err instanceof Error && err.message === "stale_assertion_counter") throw fail(409, "stale_assertion_counter");
+      throw fail(401, "invalid_assertion");
     }
   }
-  const advanced = await opts.store.advanceAssertionCounter({
-    keyId: opts.keyId, nextSignCount, expectedRpIdHash: rpIdHashHex,
-    expectedEnv: opts.env, expectedBundleId: opts.bundleId, expectedPlatform: opts.platform, now: opts.now,
+  const adv = await store.advanceAssertionCounter({
+    keyId, nextSignCount, expectedRpIdHash: rpIdHashHex,
+    expectedEnv: env, expectedBundleId: bundleId, expectedPlatform: platform, now,
   });
-  if (!advanced.ok) throw opts.fail(advanced.code === "stale_assertion_counter" ? 409 : 401, advanced.code);
-  return advanced.grantGeneration;
+  if (!adv.ok) throw fail(adv.code === "stale_assertion_counter" ? 409 : 401, adv.code);
+  return adv.grantGeneration;
 }
 
 // --- AES-256-GCM Seal Key Ring & Sealed Token Codec ---
-
 export type SealKeyMaterial = string | Uint8Array;
-export interface SealKeyRing { readonly activeKid: string; getKey(kid: string): WebCryptoKey | undefined }
-
-const cachedSealKeys = new Map<string, WebCryptoKey>();
-async function importSealKey(bytes: Uint8Array<ArrayBuffer>): Promise<WebCryptoKey> {
-  const digest = hexEncode(await sha256(bytes));
-  const hit = cachedSealKeys.get(digest);
-  if (hit) return hit;
-  const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
-  if (!cachedSealKeys.has(digest)) {
-    if (cachedSealKeys.size >= 32) {
-      const oldest = cachedSealKeys.keys().next().value;
-      if (oldest !== undefined) cachedSealKeys.delete(oldest);
-    }
-    cachedSealKeys.set(digest, key);
-  }
-  return cachedSealKeys.get(digest) ?? key;
+export interface SealKeyRing { readonly activeKid: string; getKey(kid: string): C.WebCryptoKey | undefined }
+const cachedSealKeys = new Map<string, C.WebCryptoKey>();
+async function importSealKey(bytes: Uint8Array<ArrayBuffer>): Promise<C.WebCryptoKey> {
+  const digest = C.hexEncode(await C.sha256(bytes));
+  let key = cachedSealKeys.get(digest);
+  if (key) return key;
+  key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  if (cachedSealKeys.size >= 32) cachedSealKeys.delete(cachedSealKeys.keys().next().value!);
+  cachedSealKeys.set(digest, key);
+  return key;
 }
-
 async function importRing(entries: Iterable<[string, SealKeyMaterial]>, activeKid?: string): Promise<SealKeyRing> {
-  const keys = new Map<string, WebCryptoKey>();
+  const keys = new Map<string, C.WebCryptoKey>();
   let first: string | undefined;
   for (const [kid, mat] of entries) {
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(kid) || keys.has(kid)) throw new TypeError("invalid_seal_keys");
-    const bytes = typeof mat === "string" ? base64UrlDecode(mat) : toArrayBufferBytes(mat);
-    if (bytes.length !== 32) throw new TypeError("invalid_seal_keys");
-    keys.set(kid, await importSealKey(bytes));
+    const b = typeof mat === "string" ? C.base64UrlDecode(mat) : C.toArrayBufferBytes(mat);
+    if (b.length !== 32) throw new TypeError("invalid_seal_keys");
+    keys.set(kid, await importSealKey(b));
     first ??= kid;
   }
   const active = activeKid ?? first;
   if (!active || !keys.has(active)) throw new TypeError("invalid_active_seal_key");
   return Object.freeze({ activeKid: active, getKey: (k: string) => keys.get(k) });
 }
-
 export const createSealKeyRing = (
-  keys: Readonly<Record<string, SealKeyMaterial>> | ReadonlyMap<string, SealKeyMaterial>,
-  activeKid?: string,
+  keys: Readonly<Record<string, SealKeyMaterial>> | ReadonlyMap<string, SealKeyMaterial>, activeKid?: string,
 ) => importRing(keys instanceof Map ? keys : Object.entries(keys), activeKid);
-
 export async function parseSealKeyRing(setting: string, activeKid?: string): Promise<SealKeyRing> {
   const text = setting.trim();
   if (text.startsWith("{")) {
@@ -237,7 +178,10 @@ export async function parseSealKeyRing(setting: string, activeKid?: string): Pro
       const m = re.exec(text);
       if (!m) throw new TypeError("invalid_seal_keys");
       try { pairs.push([JSON.parse(m[1]!), JSON.parse(m[2]!)]); } catch { throw new TypeError("invalid_seal_keys"); }
-      if (m[3] === "}") { if (re.lastIndex !== text.length) throw new TypeError("invalid_seal_keys"); break; }
+      if (m[3] === "}") {
+        if (re.lastIndex !== text.length) throw new TypeError("invalid_seal_keys");
+        break;
+      }
     }
     return importRing(pairs, activeKid);
   }
@@ -247,43 +191,32 @@ export async function parseSealKeyRing(setting: string, activeKid?: string): Pro
     return [kid.trim(), val.trim()];
   }), activeKid);
 }
-
 export async function deriveAppleDeviceHash(domainPrefix: string, keyId: string): Promise<string> {
-  const keyBytes = base64Decode(keyId);
-  if (keyBytes.length !== 32) throw new TypeError("invalid_key_id");
-  return hexEncode(await sha256(concatBytes(utf8Encode(`${domainPrefix}\0`), keyBytes)));
+  const b = C.base64Decode(keyId);
+  if (b.length !== 32) throw new TypeError("invalid_key_id");
+  return C.hexEncode(await C.sha256(C.concatBytes(C.utf8Encode(`${domainPrefix}\0`), b)));
 }
-
-export function formatGrantRevocationKey(deviceHash: string, grantGeneration: number, onInvalid: () => Error): string {
-  if (!/^[0-9a-f]{64}$/.test(deviceHash) || !Number.isSafeInteger(grantGeneration) || grantGeneration < 1) throw onInvalid();
-  return `${deviceHash}.${grantGeneration}`;
+export function formatGrantRevocationKey(deviceHash: string, grantGen: number, onInvalid: () => Error): string {
+  if (!/^[0-9a-f]{64}$/.test(deviceHash) || !Number.isSafeInteger(grantGen) || grantGen < 1) throw onInvalid();
+  return `${deviceHash}.${grantGen}`;
 }
-
 export interface SealTokenCodec<T extends { exp: number }> {
-  prefix: string;
-  aadPrefix: string;
-  isFormat(token: string): boolean;
-  isPayload(value: unknown): value is T;
-  invalidError(): Error;
-  expiredError(): Error;
+  prefix: string; aadPrefix: string; isFormat(token: string): boolean;
+  isPayload(value: unknown): value is T; invalidError(): Error; expiredError(): Error;
 }
-
+const gcm = (aadPrefix: string, kid: string, iv: Uint8Array<ArrayBuffer>) =>
+  ({ name: "AES-GCM", iv, additionalData: C.nullJoin(aadPrefix, kid), tagLength: 128 });
 export async function sealAesGcmToken<T extends { exp: number }>(
   ring: SealKeyRing, payload: T, codec: SealTokenCodec<T>, now = Date.now(),
 ): Promise<string> {
   if (!codec.isPayload(payload)) throw codec.invalidError();
   if (payload.exp <= now) throw codec.expiredError();
-  const kid = ring.activeKid;
-  const key = ring.getKey(kid);
+  const key = ring.getKey(ring.activeKid);
   if (!key) throw new TypeError("invalid_active_seal_key");
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: utf8Encode(`${codec.aadPrefix}\0${kid}`), tagLength: 128 },
-    key, utf8Encode(JSON.stringify(payload)),
-  );
-  return `${codec.prefix}.${kid}.${base64UrlEncode(concatBytes(iv, new Uint8Array(ct)))}`;
+  const ct = await crypto.subtle.encrypt(gcm(codec.aadPrefix, ring.activeKid, iv), key, C.utf8Encode(JSON.stringify(payload)));
+  return `${codec.prefix}.${ring.activeKid}.${C.base64UrlEncode(C.concatBytes(iv, new Uint8Array(ct)))}`;
 }
-
 export async function unsealAesGcmToken<T extends { exp: number }>(
   ring: SealKeyRing, token: string, codec: SealTokenCodec<T>, now = Date.now(),
 ): Promise<T> {
@@ -293,14 +226,15 @@ export async function unsealAesGcmToken<T extends { exp: number }>(
   if (!key) throw codec.invalidError();
   let value: unknown;
   try {
-    const bytes = base64UrlDecode(body!);
-    const clear = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: utf8Encode(`${codec.aadPrefix}\0${kid!}`), tagLength: 128 },
-      key, bytes.subarray(12),
-    );
-    value = JSON.parse(utf8Decode(new Uint8Array(clear)));
+    const b = C.base64UrlDecode(body!);
+    const clear = await crypto.subtle.decrypt(gcm(codec.aadPrefix, kid!, b.subarray(0, 12)), key, b.subarray(12));
+    value = JSON.parse(C.utf8Decode(new Uint8Array(clear)));
   } catch { throw codec.invalidError(); }
   if (!codec.isPayload(value)) throw codec.invalidError();
   if (value.exp <= now) throw codec.expiredError();
   return value;
 }
+export const createTokenSealer = <T extends { exp: number }>(codec: SealTokenCodec<T>) => ({
+  seal: (ring: SealKeyRing, payload: T, now = Date.now()) => sealAesGcmToken(ring, payload, codec, now),
+  unseal: (ring: SealKeyRing, token: string, now = Date.now()) => unsealAesGcmToken(ring, token, codec, now),
+});

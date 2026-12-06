@@ -1,159 +1,169 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import type http from "node:http";
+import type net from "node:net";
 import path from "node:path";
 
-const WINDOWS_RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-const READONLY_RETRY_CODES = new Set(["EACCES", "EPERM", "ENOTEMPTY"]);
-const DEFAULT_RENAME_RETRIES = 5;
+const WIN_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const READONLY_CODES = new Set(["EACCES", "EPERM", "ENOTEMPTY"]);
 const SEP_CODE = path.sep.charCodeAt(0);
-
 const errnoCode = (err: unknown): string | undefined => (err as NodeJS.ErrnoException | undefined)?.code;
-const canRetryRename = (err: unknown, attempt: number, max: number): boolean =>
-  attempt < max && WINDOWS_RETRYABLE_RENAME_CODES.has(errnoCode(err) ?? "");
-const retryCount = (opts: { platform?: NodeJS.Platform; maxRetries?: number }): number =>
-  (opts.platform ?? process.platform) === "win32" ? (opts.maxRetries ?? DEFAULT_RENAME_RETRIES) : 0;
+const canRetryRename = (err: unknown, i: number, max: number): boolean => i < max && WIN_RENAME_CODES.has(errnoCode(err) ?? "");
+const retryCount = (opts: { platform?: NodeJS.Platform; maxRetries?: number }): number => (opts.platform ?? process.platform) === "win32" ? (opts.maxRetries ?? 5) : 0;
+const retryDelayMs = (i: number): number => Math.min(100, 10 * (i + 1));
 
-export const isWindowsPlatform = (platform: NodeJS.Platform = process.platform): boolean => platform === "win32";
-export const safeChmodSync = (filePath: string, mode: number, platform: NodeJS.Platform = process.platform): void => {
-  if (platform !== "win32") fs.chmodSync(filePath, mode);
-};
-export const safeFchmodSync = (fd: number, mode: number, platform: NodeJS.Platform = process.platform): void => {
-  if (platform !== "win32") fs.fchmodSync(fd, mode);
-};
-export async function safeHandleChmod(handle: fsp.FileHandle, mode: number, platform: NodeJS.Platform = process.platform): Promise<void> {
-  if (platform !== "win32") await handle.chmod(mode);
-}
-export const hasForbiddenPosixPermissions = (stat: Pick<fs.Stats, "mode">, mask = 0o077, platform: NodeJS.Platform = process.platform): boolean =>
-  platform !== "win32" && (stat.mode & mask) !== 0;
-export const isOwnerMismatch = (stat: Pick<fs.Stats, "uid">): boolean =>
-  typeof process.getuid === "function" && stat.uid !== process.getuid();
-
-export function isWithinCanonicalDir(candidate: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
-  if (platform !== "win32") {
-    if (candidate === root) return true;
-    if (root === "/") return candidate.startsWith("/");
-    return candidate.length > root.length && candidate.charCodeAt(root.length) === SEP_CODE && candidate.startsWith(root);
+export function trySync<T>(fn: () => T): T | undefined;
+export function trySync<T>(fn: () => T, fallback: T): T;
+export function trySync<T>(fn: () => T, fallback?: T): T | undefined {
+  try {
+    return fn();
+  } catch {
+    return fallback;
   }
-  const rel = path.relative(root, candidate);
+}
+export const tryJson = <T = unknown>(raw: string): T | undefined => trySync(() => JSON.parse(raw) as T);
+export const errMsg = (e: unknown, fb?: string): string => (e instanceof Error ? e.message : (fb ?? String(e)));
+export const isWindowsPlatform = (p: NodeJS.Platform = process.platform): boolean => p === "win32";
+export const safeChmodSync = (file: string, mode: number, p: NodeJS.Platform = process.platform): void => { if (p !== "win32") fs.chmodSync(file, mode); };
+export const safeFchmodSync = (fd: number, mode: number, p: NodeJS.Platform = process.platform): void => { if (p !== "win32") fs.fchmodSync(fd, mode); };
+export async function safeHandleChmod(h: fsp.FileHandle, mode: number, p: NodeJS.Platform = process.platform): Promise<void> { if (p !== "win32") await h.chmod(mode); }
+export const hasForbiddenPosixPermissions = (stat: Pick<fs.Stats, "mode">, mask = 0o077, p: NodeJS.Platform = process.platform): boolean => p !== "win32" && (stat.mode & mask) !== 0;
+export const isOwnerMismatch = (stat: Pick<fs.Stats, "uid">): boolean => typeof process.getuid === "function" && stat.uid !== process.getuid();
+export const isExecutableFile = (cand: string): boolean => trySync(() => fs.statSync(cand).isFile() && (fs.accessSync(cand, fs.constants.X_OK), true), false);
+export function safeTokenEqual(actual: unknown, expected: Buffer | string): boolean {
+  if (typeof actual !== "string") return false;
+  const a = Buffer.from(actual);
+  const b = Buffer.isBuffer(expected) ? expected : Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+export function listenServer(server: net.Server, opts: net.ListenOptions): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    server.once("error", reject).listen(opts, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+export const closeServer = (server: net.Server): Promise<void> =>
+  new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+export async function readBoundedBody(
+  req: http.IncomingMessage, limit: number,
+  opts?: { destroyOnLimit?: boolean; message?: string; status?: number },
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of opts?.destroyOnLimit ? req : req.iterator({ destroyOnReturn: false })) {
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += data.length;
+    if (bytes > limit) {
+      if (opts?.destroyOnLimit) req.destroy();
+      else req.resume();
+      throw Object.assign(new Error(opts?.message ?? "Payload too large"), { status: opts?.status ?? 413, code: "BODY_LIMIT" });
+    }
+    chunks.push(data);
+  }
+  return Buffer.concat(chunks, bytes);
+}
+export function isWithinCanonicalDir(cand: string, root: string, p: NodeJS.Platform = process.platform): boolean {
+  if (p !== "win32") {
+    if (cand === root) return true;
+    return root === "/" ? cand.startsWith("/") : cand.length > root.length && cand.charCodeAt(root.length) === SEP_CODE && cand.startsWith(root);
+  }
+  const rel = path.relative(root, cand);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
-
-export function atomicReplaceFileSync(
-  temporaryPath: string,
-  targetPath: string,
-  options: { platform?: NodeJS.Platform; maxRetries?: number } = {},
-): void {
-  const maxRetries = retryCount(options);
-  for (let attempt = 0; ; attempt++) {
-    try { fs.renameSync(temporaryPath, targetPath); return; }
-    catch (error) {
-      if (!canRetryRename(error, attempt, maxRetries)) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(100, 10 * (attempt + 1)));
+export function atomicReplaceFileSync(tmp: string, target: string, opts: { platform?: NodeJS.Platform; maxRetries?: number } = {}): void {
+  const max = retryCount(opts);
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(tmp, target);
+      return;
+    } catch (error) {
+      if (!canRetryRename(error, i, max)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryDelayMs(i));
     }
   }
 }
-
-export async function atomicReplaceFile(
-  temporaryPath: string,
-  targetPath: string,
-  options: { platform?: NodeJS.Platform; maxRetries?: number } = {},
-): Promise<void> {
-  const maxRetries = retryCount(options);
-  for (let attempt = 0; ; attempt++) {
-    try { await fsp.rename(temporaryPath, targetPath); return; }
-    catch (error) {
-      if (!canRetryRename(error, attempt, maxRetries)) throw error;
-      await new Promise((r) => setTimeout(r, Math.min(100, 10 * (attempt + 1))));
+export async function atomicReplaceFile(tmp: string, target: string, opts: { platform?: NodeJS.Platform; maxRetries?: number } = {}): Promise<void> {
+  const max = retryCount(opts);
+  for (let i = 0; ; i++) {
+    try {
+      await fsp.rename(tmp, target);
+      return;
+    } catch (error) {
+      if (!canRetryRename(error, i, max)) throw error;
+      await new Promise((r) => setTimeout(r, retryDelayMs(i)));
     }
   }
 }
-
-export function ensurePrivateDir(
-  dirPath: string,
-  options: { mode?: number; platform?: NodeJS.Platform; errorMessage?: string } = {},
-): string {
-  const mode = options.mode ?? 0o700;
-  fs.mkdirSync(dirPath, { recursive: true, mode });
-  const stat = fs.lstatSync(dirPath);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new Error(options.errorMessage ?? `Private directory is unavailable: ${dirPath}`);
-  }
-  safeChmodSync(dirPath, mode, options.platform);
-  return dirPath;
+export function ensurePrivateDir(dir: string, opts: { mode?: number; platform?: NodeJS.Platform; errorMessage?: string } = {}): string {
+  const mode = opts.mode ?? 0o700;
+  fs.mkdirSync(dir, { recursive: true, mode });
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(opts.errorMessage ?? `Private directory is unavailable: ${dir}`);
+  safeChmodSync(dir, mode, opts.platform);
+  return dir;
 }
-
 export function writePrivateJsonAtomic(
-  filePath: string,
-  data: unknown,
-  options: { pretty?: boolean; fsync?: boolean; platform?: NodeJS.Platform; dirErrorMessage?: string; symlinkErrorMessage?: string } = {},
+  filePath: string, data: unknown,
+  opts: { pretty?: boolean; fsync?: boolean; platform?: NodeJS.Platform; dirErrorMessage?: string; symlinkErrorMessage?: string } = {},
 ): void {
-  ensurePrivateDir(path.dirname(filePath), { platform: options.platform, errorMessage: options.dirErrorMessage });
+  ensurePrivateDir(path.dirname(filePath), { platform: opts.platform, errorMessage: opts.dirErrorMessage });
   if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
-    throw new Error(options.symlinkErrorMessage ?? `Refusing to write private JSON to symbolic link: ${filePath}`);
+    throw new Error(opts.symlinkErrorMessage ?? `Refusing to write private JSON to symbolic link: ${filePath}`);
   }
-  const temporary = `${filePath}.${randomBytes(8).toString("hex")}.tmp`;
-  const payload = options.pretty === false ? JSON.stringify(data) : `${JSON.stringify(data, null, 2)}\n`;
+  const tmp = `${filePath}.${randomBytes(8).toString("hex")}.tmp`;
+  const payload = opts.pretty === false ? JSON.stringify(data) : `${JSON.stringify(data, null, 2)}\n`;
   try {
-    const fd = fs.openSync(temporary, "wx", 0o600);
+    const fd = fs.openSync(tmp, "wx", 0o600);
     try {
       fs.writeFileSync(fd, payload, "utf8");
-      if (options.fsync !== false) fs.fsyncSync(fd);
+      if (opts.fsync !== false) fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
-    atomicReplaceFileSync(temporary, filePath, { platform: options.platform });
-    safeChmodSync(filePath, 0o600, options.platform);
-  } finally { fs.rmSync(temporary, { force: true }); }
+    atomicReplaceFileSync(tmp, filePath, { platform: opts.platform });
+    safeChmodSync(filePath, 0o600, opts.platform);
+  } finally { fs.rmSync(tmp, { force: true }); }
 }
-
 export function readPrivateJson<T = unknown>(
   filePath: string,
-  options: { platform?: NodeJS.Platform; checkPermissions?: boolean; checkOwner?: boolean; fileErrorMessage?: string; modeErrorMessage?: string } = {},
+  opts: { platform?: NodeJS.Platform; checkPermissions?: boolean; checkOwner?: boolean; fileErrorMessage?: string; modeErrorMessage?: string } = {},
 ): T | undefined {
-  let stat: fs.Stats;
-  try { stat = fs.lstatSync(filePath); }
-  catch (error) { if (errnoCode(error) === "ENOENT") return undefined; throw error; }
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new Error(options.fileErrorMessage ?? `Private JSON path must be a regular file: ${filePath}`);
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(opts.fileErrorMessage ?? `Private JSON path must be a regular file: ${filePath}`);
+  if (opts.checkPermissions !== false && hasForbiddenPosixPermissions(stat, 0o077, opts.platform)) {
+    throw new Error(opts.modeErrorMessage ?? `Private JSON file must have 0600 permissions: ${filePath}`);
   }
-  if (options.checkPermissions !== false && hasForbiddenPosixPermissions(stat, 0o077, options.platform)) {
-    throw new Error(options.modeErrorMessage ?? `Private JSON file must have 0600 permissions: ${filePath}`);
-  }
-  if (options.checkOwner && isOwnerMismatch(stat)) {
-    throw new Error(options.fileErrorMessage ?? `Private JSON file belongs to another user: ${filePath}`);
-  }
+  if (opts.checkOwner && isOwnerMismatch(stat)) throw new Error(opts.fileErrorMessage ?? `Private JSON file belongs to another user: ${filePath}`);
   return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
 }
-
-function clearReadonlyAttributesSync(targetPath: string): void {
-  let stat: fs.Stats;
-  try { stat = fs.lstatSync(targetPath); } catch { return; }
-  if (stat.isSymbolicLink()) return;
-  try { fs.chmodSync(targetPath, stat.isDirectory() ? 0o777 : 0o666); } catch { /* best-effort */ }
+function clearReadonlyAttributesSync(target: string): void {
+  const stat = trySync(() => fs.lstatSync(target));
+  if (!stat || stat.isSymbolicLink()) return;
+  trySync(() => fs.chmodSync(target, stat.isDirectory() ? 0o777 : 0o666));
   if (!stat.isDirectory()) return;
-  try {
-    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
-      clearReadonlyAttributesSync(path.join(targetPath, entry.name));
-    }
-  } catch { /* best-effort */ }
+  for (const e of trySync(() => fs.readdirSync(target, { withFileTypes: true }), [])) clearReadonlyAttributesSync(path.join(target, e.name));
 }
-
-export function removeReadonlyTreeSync(targetPath: string, platform: NodeJS.Platform = process.platform): void {
-  if (!fs.existsSync(targetPath)) return;
-  if (platform === "win32") clearReadonlyAttributesSync(targetPath);
-  try { fs.rmSync(targetPath, { recursive: true, force: true }); }
-  catch (error) {
-    if (platform === "win32" || !READONLY_RETRY_CODES.has(errnoCode(error) ?? "")) throw error;
-    clearReadonlyAttributesSync(targetPath);
-    fs.rmSync(targetPath, { recursive: true, force: true });
+const canRetryReadonly = (err: unknown, p: NodeJS.Platform) => p !== "win32" && READONLY_CODES.has(errnoCode(err) ?? "");
+export function removeReadonlyTreeSync(target: string, p: NodeJS.Platform = process.platform): void {
+  if (!fs.existsSync(target)) return;
+  if (p === "win32") clearReadonlyAttributesSync(target);
+  try {
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch (error) {
+    if (!canRetryReadonly(error, p)) throw error;
+    clearReadonlyAttributesSync(target);
+    fs.rmSync(target, { recursive: true, force: true });
   }
 }
-
-export async function removeReadonlyTree(targetPath: string, platform: NodeJS.Platform = process.platform): Promise<void> {
-  if (platform === "win32") clearReadonlyAttributesSync(targetPath);
-  try { await fsp.rm(targetPath, { recursive: true, force: true }); }
-  catch (error) {
-    if (platform === "win32" || !READONLY_RETRY_CODES.has(errnoCode(error) ?? "")) throw error;
-    clearReadonlyAttributesSync(targetPath);
-    await fsp.rm(targetPath, { recursive: true, force: true });
+export async function removeReadonlyTree(target: string, p: NodeJS.Platform = process.platform): Promise<void> {
+  if (p === "win32") clearReadonlyAttributesSync(target);
+  try {
+    await fsp.rm(target, { recursive: true, force: true });
+  } catch (error) {
+    if (!canRetryReadonly(error, p)) throw error;
+    clearReadonlyAttributesSync(target);
+    await fsp.rm(target, { recursive: true, force: true });
   }
 }

@@ -7,37 +7,43 @@ import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { Connection, localDaemon } from "@earendil-works/pi-env";
 import type { WebSocket } from "ws";
 import * as P from "@kulo/protocol";
-import { buildNodeCapabilities, createLocalEnvServices, executeLocalProjectAction, type LocalEnvServices } from "./agent-stream-spawn.js";
+import { buildNodeCapabilities, createLocalEnvServices, executeLocalProjectAction, recoverLocalEnvServices, type LocalEnvServices } from "./agent-stream-spawn.js";
 import type { FlowBrowserService } from "./browser.js";
 import {
   createBridgeExecutionEnv, createBridgeWorkerExecutionEnv, invalidateAllWorkerConnections,
-  pickBridgeDefaultWorkerEnvId, releaseBridgeWorkerEnv, retireIdleWorkerConnections,
-  scopeHostActionForTarget, type BridgeExecutionContext, type WorkerConnectionEntry,
+  pickBridgeDefaultWorkerEnvId, releaseBridgeWorkerEnv, retireIdleWorkerConnections, scopeHostActionForTarget,
 } from "./bridge-execution-env.js";
-import { BridgeRelayControl, abortPeerStreamsIfOffline, attachBridgeRelaySocket, type RemoteWsPeer } from "./bridge-relay.js";
 import {
-  attachEnvWebSocket, cancelNotifications, dispatchConnectorBatch, displayDescriptor,
-  endComputerPreview, failEnvChannels, isExclusiveCredential, teardownPeer,
-  type BridgeRpcChannels, type BridgeState, type ConnectorHandlers,
-  type EnvClusterHandlers, type NotificationClassifier, type PreviewSub, type ProjectResultValue,
+  abortPeerStreamsIfOffline, attachBridgeRelaySocket, attachEnvWebSocket, BridgeRelayControl, cancelNotifications,
+  dispatchConnectorBatch, displayDescriptor, endComputerPreview, failEnvChannels, isExclusiveCredential, teardownPeer,
+  type BridgeRpcChannels, type BridgeState, type ConnectorHandlers, type EnvClusterHandlers,
+  type NotificationClassifier, type PreviewSub, type ProjectResultValue, type RemoteWsPeer,
 } from "./bridge-ws.js";
 import { type ComputerUseService, computerUseConfiguration } from "./computer-use.js";
 import { executeComputerUseWithCompat } from "./computer-use-compat.js";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import { isExternalAgentRequest, type ExternalAgentToolHandler, type MainBrainToolHandler } from "./external-agents.js";
-import { canonicalExecutionPath, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
+import { canonicalExecutionPath as canon, type WorkerExecutionOptions, type WorkerNetworkPolicy } from "./isolation.js";
 import type { AuthorizeDirectoryInput } from "./project-directories.js";
 import {
-  AbortableTaskMap, BridgeConnectionLeases, ENV_ID_RE, PendingRpcChannel, PendingRpcRegistry,
-  abortErr, codedErr, errMsg, isDesktopPlatform, isOpenWs, sameToken, sendWsJson, type DeviceConnectionLeaseOptions,
+  AbortableTaskMap, abortErr, BridgeConnectionLeases, clearTimer, closeWs, codedErr, ENV_ID_RE, errMsg, failRpcMap,
+  isDesktopPlatform, isOpenWs, PendingRpcChannel, sameToken, sendWsJson, tryCall, type DeviceConnectionLeaseOptions,
 } from "./rpc-channel.js";
-import { primeLoginShellPath } from "./trusted-execution.js";
 import { cleanupRecordedExecutions } from "./worker-supervisor.js";
 
 const STDIO_RELAY_PATH = fileURLToPath(new URL("../bin/stdio-relay.mjs", import.meta.url));
 export const BRIDGE_EXTERNAL_AGENT_TOOL_ALLOWLIST: readonly P.ExternalAgentMcpToolName[] = P.EXTERNAL_AGENT_MCP_TOOL_NAMES;
-
 type ProjReq<A extends P.ProjectEnvRequest["action"]> = Omit<Extract<P.ProjectEnvRequest, { action: A }>, "action">;
+const hasTrusted = P.hasTrustedHostExecutionCapability;
+const RPC_NAMES = ["android", "androidControl", "externalAgent", "project", "browser", "computer", "hostAction", "connector"] as const;
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+const hasTyped = (r: object, k: string, t: string) => k in r && typeof (r as Record<string, unknown>)[k] === t;
+function moveKey<V>(m: Map<string, V>, from: string, to: string, overwrite = true) {
+  const v = m.get(from);
+  if (v === undefined) return;
+  m.delete(from);
+  if (overwrite || !m.has(to)) m.set(to, v);
+}
 
 export interface EnvManagerOptions {
   enableLocal?: boolean; localEnvId?: string; localRootDir?: string; localName?: string;
@@ -51,684 +57,658 @@ export interface EnvManagerOptions {
 }
 
 export class EnvManager {
-  readonly #options: EnvManagerOptions;
-  readonly #computerConfig: ReturnType<typeof computerUseConfiguration> | undefined;
-  readonly #bridgeSecret = randomBytes(24).toString("hex");
+  readonly #o: EnvManagerOptions;
+  readonly #compCfg: ReturnType<typeof computerUseConfiguration> | undefined;
   readonly #s: BridgeState;
-  readonly #workerConnections = new Map<string, WorkerConnectionEntry>();
-  readonly #retiredWorkerConnections = new Set<WorkerConnectionEntry>();
-  readonly #revokedProjects = new Set<string>();
-  readonly #cleanupTasks = new Set<Promise<boolean>>();
-  readonly #extraProtected = new Set<string>();
-  #bridgeServer: net.Server | null = null;
-  #bridgePort = 0;
-  #localConnection: Connection | null = null;
-  #localDescriptor: P.EnvNodeDescriptor | null = null;
-  #local: LocalEnvServices | null = null;
-  #trustModeHydrated: boolean;
-  #pingTimer: NodeJS.Timeout | null = null;
+  readonly #xp = new Set<string>();
+  #srv: net.Server | null = null;
+  #l: LocalEnvServices | null = null;
+  #hydrated: boolean;
+  #pingT?: NodeJS.Timeout;
 
   constructor(options: EnvManagerOptions = {}) {
     const tokens = Object.values(options.envTokens ?? {});
     if (tokens.some((t) => typeof t !== "string" || !t.trim()) || new Set(tokens).size !== tokens.length) {
       throw new Error("Each Env identity requires a non-empty, unique node credential");
     }
-    this.#options = options;
-    this.#trustModeHydrated = options.initialExecutionTrustMode !== undefined;
-    const id = options.localEnvId?.trim();
-    const localEnvId = id && ENV_ID_RE.test(id) ? id : "local";
-    this.#computerConfig = options.computerUseService ? undefined : computerUseConfiguration();
-    const rpc = new PendingRpcRegistry<BridgeRpcChannels>({
-      android: new PendingRpcChannel(), androidControl: new PendingRpcChannel(), externalAgent: new PendingRpcChannel(),
-      project: new PendingRpcChannel(), browser: new PendingRpcChannel(), computer: new PendingRpcChannel(),
-      hostAction: new PendingRpcChannel(), connector: new PendingRpcChannel(),
-    });
-    const peers = new Map<string, RemoteWsPeer>(), leases = new BridgeConnectionLeases(), revoked = new Set<string>();
+    this.#o = options;
+    this.#hydrated = options.initialExecutionTrustMode !== undefined;
+    const rawId = options.localEnvId?.trim();
+    const localEnvId = rawId && ENV_ID_RE.test(rawId) ? rawId : "local";
+    this.#compCfg = options.computerUseService ? undefined : computerUseConfiguration();
+    const rpc = Object.fromEntries(RPC_NAMES.map((k) => [k, new PendingRpcChannel()])) as BridgeRpcChannels;
+    const peers = new Map<string, RemoteWsPeer>();
+    const leases = new BridgeConnectionLeases();
+    const revoked = new Set<string>();
     const relay = new BridgeRelayControl(
-      (envId) => {
-        const p = peers.get(envId);
-        if (this.#s.closed || !this.#s.remoteOn || revoked.has(envId) || p?.connectionState !== "online" ||
+      (id) => {
+        const p = peers.get(id);
+        if (this.#s.closed || !this.#s.remoteOn || revoked.has(id) || p?.state !== "online" ||
             !p.descriptor.online || !isOpenWs(p.ws) || p.descriptor.executionKind !== "pi-env" ||
             !p.descriptor.capabilities.includes(P.PUBLIC_RELAY_CAPABILITY)) return;
-        if (leases.acceptsActive(envId, p.connectionLease)) return p.ws;
+        if (leases.acceptsActive(id, p.lease)) return p.ws;
       },
-      (envId, status) => this.#s.cluster?.onRelayStatus?.(envId, status),
+      (id, st) => this.#s.cluster?.onRelayStatus?.(id, st),
     );
     this.#s = {
       closed: false, remoteOn: true, hubId: options.hubId?.trim() || "kulo-hub", localEnvId,
+      localDescriptor: undefined, localConnection: null, localProjects: null, localStagedWorkspaces: null,
+      bridgePort: 0, bridgeSecret: randomBytes(24).toString("hex"), stdioRelayPath: STDIO_RELAY_PATH,
+      workerEnvIds: options.workerEnvIds, workerNetwork: options.workerNetwork,
       hubInstanceId: randomBytes(16).toString("hex"), resumeGraceMs: options.streamResumeGraceMs ?? P.STREAM_RESUME_GRACE_MS,
-      options, trustMode: options.initialExecutionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
-      trustRev: 1, connConfig: { driverId: "macos-notifications", enabled: false, mutedApps: [] },
-      peers, tokens: new Map(), names: new Map(), revoked, pendingRev: new Map(), connStatus: new Map(),
-      toolReqs: new Map(), previews: new Map(), leases, relay, rpc, notifyTasks: new AbortableTaskMap(),
-      makeRelayConn: (envId) => this.#relayConn(envId), revokeProjectDirectory: (envId, pid) => this.revokeProjectDirectory(envId, pid),
-      notifyChange: () => this.#notifyChange(),
+      options, executionTrustMode: options.initialExecutionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
+      trustRev: 1, cCfg: { driverId: "macos-notifications", enabled: false, mutedApps: [] },
+      peers, deviceTokens: new Map(), names: new Map(), revoked, revokedProjects: new Set(),
+      workerConnections: new Map(), retiredWorkerConnections: new Set(), cleanupTasks: new Set(),
+      pRev: new Map(), cStat: new Map(), tReqs: new Map(), previews: new Map(),
+      leases, relay, rpc, nTasks: new AbortableTaskMap(),
+      isLocalEnv: (id) => this.isLocalEnv(id), assertPiEnv: (id) => this.#assertPiEnv(id),
+      getEnvDescriptor: (id) => this.getEnvDescriptor(id), hasWsPeer: (id) => peers.has(id),
+      getWsPeerDescriptor: (id) => peers.get(id)?.descriptor,
+      getWsPeerConnection: (id, mode) => {
+        const p = peers.get(id);
+        if (!p) return null;
+        if (!hasTrusted(p.descriptor.capabilities)) return p.conn;
+        let c = p.modeConns.get(mode);
+        if (!c) p.modeConns.set(mode, (c = this.#relayConn(id, { executionMode: mode })));
+        return c;
+      },
+      getSandboxProtectedPaths: () => this.#protPaths(options.getProtectedPaths),
+      getCoreProtectedPaths: () => this.#protPaths(options.getCoreProtectedPaths),
+      getBlockedEnvNames: () => options.getBlockedEnvNames?.() ?? [],
+      abortRemoteStreams: (id, cwd, sDir, key) => abortPeerStreamsIfOffline(
+        peers.get(id), (m) => m.workspaceDir === cwd && (!sDir || m.scratchDir === sDir) && (!key || m.executionKey === key), "Worker stopped during disconnect",
+      ),
+      requestRemoteCleanup: async (id, cwd, sDir, key) => {
+        const p = peers.get(id);
+        const supportsKey = Boolean(p && hasTrusted(p.descriptor.capabilities));
+        const res = await this.#projReq(id, {
+          action: "cleanup", workspaceDir: cwd,
+          ...(sDir ? { scratchDir: sDir } : {}), ...(supportsKey && key ? { executionKey: key } : {}),
+        });
+        if (!hasTyped(res, "cleanupPending", "boolean")) throw new Error("Invalid Worker cleanup response");
+        return { cleanupPending: (res as { cleanupPending: boolean }).cleanupPending };
+      },
+      makeRelayConn: (id) => this.#relayConn(id),
+      revokeProjectDirectory: (id, pid) => this.revokeProjectDirectory(id, pid),
+      notifyChange: () => this.#notify(),
     };
   }
 
-  getExecutionTrustMode(): P.ExecutionTrustMode { return this.#s.trustMode; }
+  getExecutionTrustMode(): P.ExecutionTrustMode { return this.#s.executionTrustMode; }
   getExecutionTrustModeRevision(): number { return this.#s.trustRev; }
-  isTrustModeHydrated(): boolean { return this.#trustModeHydrated; }
+  isTrustModeHydrated(): boolean { return this.#hydrated; }
   get localEnvId(): string { return this.#s.localEnvId; }
   get hubInstanceId(): string { return this.#s.hubInstanceId; }
-  isLocalEnv(envId: string): boolean { return envId === this.#s.localEnvId; }
+  isLocalEnv(id: string): boolean { return id === this.#s.localEnvId; }
   handleEnvWebSocket(ws: WebSocket): void { attachEnvWebSocket(ws, this.#s); }
   setClusterHandlers(h?: EnvClusterHandlers): void { this.#s.cluster = h; }
   setConnectorHandlers(h?: ConnectorHandlers): void { this.#s.connectors = h; }
-  sendRelayConfig(envId: string, d: P.HubRelayConfigDirective): boolean { return this.#s.relay.sendConfig(envId, d); }
-  requestPublicProbe(envId: string, req: P.HubPublicProbeRequest): Promise<P.EnvPublicProbeResult> {
-    return this.#s.relay.requestProbe(envId, req);
-  }
+  sendRelayConfig(id: string, d: P.HubRelayConfigDirective): boolean { return this.#s.relay.sendConfig(id, d); }
+  requestPublicProbe(id: string, req: P.HubPublicProbeRequest): Promise<P.EnvPublicProbeResult> { return this.#s.relay.requestProbe(id, req); }
   setExternalAgentToolHandler(h: ExternalAgentToolHandler | undefined): void {
-    this.#s.extTool = h; this.#local?.externalAgents.setToolHandler(h);
+    this.#s.extTool = h;
+    this.#l?.externalAgents.setToolHandler(h);
   }
   setMainBrainToolHandler(h: MainBrainToolHandler | undefined): void {
-    this.#s.mainTool = h; this.#local?.externalAgents.setMainBrainToolHandler(h);
+    this.#s.mainTool = h;
+    this.#l?.externalAgents.setMainBrainToolHandler(h);
   }
   setAndroidNotificationClassifier(h: NotificationClassifier | undefined): void {
-    this.#s.classifier = h; if (!h) this.#s.notifyTasks.abortAll();
+    this.#s.classifier = h;
+    if (!h) this.#s.nTasks.abortAll();
   }
-  retireIdleWorkerEnvironments(): void {
-    retireIdleWorkerConnections(this.#workerConnections, this.#retiredWorkerConnections, this.#cleanupTasks);
+  retireIdleWorkerEnvironments(): void { retireIdleWorkerConnections(this.#s.workerConnections, this.#s.retiredWorkerConnections, this.#s.cleanupTasks); }
+  invalidateWorkerEnvironments(): void { invalidateAllWorkerConnections(this.#s.workerConnections, this.#s.cleanupTasks, undefined, this.#s.retiredWorkerConnections); }
+  pickDefaultWorkerEnvId(): string { return pickBridgeDefaultWorkerEnvId(this.#s); }
+  createWorkerExecutionEnv(id: string, cwd: string, opts: WorkerExecutionOptions = {}): ExecutionEnv { return createBridgeWorkerExecutionEnv(this.#s, id, cwd, opts); }
+  createExecutionEnv(id: string, cwd: string, opts?: { sandboxed?: boolean; readOnly?: boolean; offline?: boolean; executionMode?: P.ExecutionTrustMode }): ExecutionEnv {
+    return createBridgeExecutionEnv(this.#s, id, cwd, opts);
   }
-  invalidateWorkerEnvironments(): void {
-    invalidateAllWorkerConnections(this.#workerConnections, this.#cleanupTasks, undefined, this.#retiredWorkerConnections);
-  }
-  pickDefaultWorkerEnvId(): string { return pickBridgeDefaultWorkerEnvId(this.#executionContext()); }
-  createWorkerExecutionEnv(envId: string, cwd: string, options: WorkerExecutionOptions = {}): ExecutionEnv {
-    return createBridgeWorkerExecutionEnv(this.#executionContext(), envId, cwd, options);
-  }
-  createExecutionEnv(
-    envId: string, cwd: string,
-    options?: { sandboxed?: boolean; readOnly?: boolean; offline?: boolean; executionMode?: P.ExecutionTrustMode },
-  ): ExecutionEnv {
-    return createBridgeExecutionEnv(this.#executionContext(), envId, cwd, options);
-  }
-  releaseWorkerExecutionEnv(
-    envId: string, cwd: string,
-    options?: { scratchDir?: string; executionMode?: P.ExecutionTrustMode; executionKey?: string },
-  ): Promise<{ cleanupPending: boolean }> {
-    return releaseBridgeWorkerEnv(this.#executionContext(), envId, cwd, options);
+  releaseWorkerExecutionEnv(id: string, cwd: string, opts?: { scratchDir?: string; executionMode?: P.ExecutionTrustMode; executionKey?: string }): Promise<{ cleanupPending: boolean }> {
+    return releaseBridgeWorkerEnv(this.#s, id, cwd, opts);
   }
 
   setExecutionTrustMode(mode: P.ExecutionTrustMode, revision?: number): void {
-    const s = this.#s, changed = s.trustMode !== mode;
-    s.trustMode = mode;
+    const s = this.#s;
+    const changed = s.executionTrustMode !== mode;
+    s.executionTrustMode = mode;
     if (revision !== undefined && Number.isSafeInteger(revision) && revision >= 1) s.trustRev = revision;
     else if (changed) s.trustRev += 1;
-    this.#trustModeHydrated = true;
+    this.#hydrated = true;
     if (changed) this.retireIdleWorkerEnvironments();
-    this.#broadcastPiPeers((p) => P.hasTrustedHostExecutionCapability(p.descriptor.capabilities),
-      () => ({ type: "hub.execution_trust_mode", mode: s.trustMode, revision: s.trustRev }));
-    if (changed) this.#notifyChange();
+    this.#broadcastPi(
+      (p) => hasTrusted(p.descriptor.capabilities),
+      () => ({ type: "hub.execution_trust_mode", mode: s.executionTrustMode, revision: s.trustRev }),
+    );
+    if (changed) this.#notify();
   }
 
   setLocalEnvId(nextId: string): void {
-    const s = this.#s, clean = nextId.trim();
+    const s = this.#s;
+    const clean = nextId.trim();
     if (!ENV_ID_RE.test(clean) || clean === s.localEnvId) return;
-    const prev = s.localEnvId; s.localEnvId = clean;
-    if (this.#localDescriptor) this.#localDescriptor = { ...this.#localDescriptor, id: clean };
-    const prevName = s.names.get(prev);
-    if (prevName !== undefined) { s.names.delete(prev); if (!s.names.has(clean)) s.names.set(clean, prevName); }
-    const prevStatus = s.connStatus.get(`${prev}:macos-notifications`);
-    if (prevStatus) { s.connStatus.delete(`${prev}:macos-notifications`); s.connStatus.set(`${clean}:macos-notifications`, prevStatus); }
-    for (const e of this.#workerConnections.values()) if (e.envId === prev) e.envId = clean;
-    this.#notifyChange();
+    const prev = s.localEnvId;
+    s.localEnvId = clean;
+    if (s.localDescriptor) s.localDescriptor = { ...s.localDescriptor, id: clean };
+    moveKey(s.names, prev, clean, false);
+    moveKey(s.cStat, `${prev}:macos-notifications`, `${clean}:macos-notifications`);
+    for (const e of s.workerConnections.values()) if (e.envId === prev) e.envId = clean;
+    this.#notify();
   }
 
-  #assertOpen(): void { if (this.#s.closed) throw new Error("Env manager is closed"); }
-  #assertPiEnv(envId: string): void {
-    if (this.getEnvDescriptor(envId)?.executionKind === "native-device") {
-      throw new Error(`Native device '${envId}' does not support Pi Env execution`);
+  #assertOpen() { if (this.#s.closed) throw new Error("Env manager is closed"); }
+  #assertPiEnv(id: string) {
+    if (this.getEnvDescriptor(id)?.executionKind === "native-device") {
+      throw new Error(`Native device '${id}' does not support Pi Env execution`);
     }
   }
-  #isDesktop(d?: P.EnvNodeDescriptor): boolean {
-    return Boolean(d && d.executionKind !== "native-device" && isDesktopPlatform(d.platform));
+  #openPi(id: string) {
+    this.#assertOpen();
+    this.#assertPiEnv(id);
   }
-  #protectedPaths(base?: () => string[]): string[] {
-    return [...new Set([...(base?.() ?? []), ...this.#extraProtected])];
+  #isDesktop(d?: P.EnvNodeDescriptor) { return Boolean(d && d.executionKind !== "native-device" && isDesktopPlatform(d.platform)); }
+  #protPaths(base?: () => string[]) { return [...new Set([...(base?.() ?? []), ...this.#xp])]; }
+  #relayConn(id: string, scope?: Record<string, unknown>) {
+    return new Connection({ command: [process.execPath, STDIO_RELAY_PATH, String(this.#s.bridgePort), id, this.#s.bridgeSecret, ...(scope ? [JSON.stringify(scope)] : [])] });
   }
-  #relayConn(envId: string, scope?: Record<string, unknown>): Connection {
-    const args = [process.execPath, STDIO_RELAY_PATH, String(this.#bridgePort), envId, this.#bridgeSecret];
-    if (scope) args.push(JSON.stringify(scope));
-    return new Connection({ command: args });
-  }
-  #broadcastPiPeers(filter: (p: RemoteWsPeer) => boolean, build: (p: RemoteWsPeer) => P.HubToEnvControlMessage): void {
+  #broadcastPi(filter: (p: RemoteWsPeer) => boolean, build: (p: RemoteWsPeer) => P.HubToEnvControlMessage) {
     for (const p of this.#s.peers.values()) {
-      if (p.connectionState === "online" && isOpenWs(p.ws) && p.descriptor.executionKind === "pi-env" && filter(p)) {
-        sendWsJson(p.ws, build(p));
-      }
+      if (p.state === "online" && isOpenWs(p.ws) && p.descriptor.executionKind === "pi-env" && filter(p)) sendWsJson(p.ws, build(p));
     }
   }
-  #sendOnline(envId: string, msg: P.HubToEnvControlMessage): boolean {
-    const p = this.#s.peers.get(envId); return Boolean(p && p.connectionState === "online" && sendWsJson(p.ws, msg));
+  #sendOnline(id: string, msg: P.HubToEnvControlMessage) {
+    const p = this.#s.peers.get(id);
+    return Boolean(p && p.state === "online" && sendWsJson(p.ws, msg));
   }
-  #targetWs(
-    envId: string, hasLocal: boolean, connErr: string, leaseErr: string,
-    opts: { leaseFirst?: boolean; checkAuth?: boolean } = {},
-  ): WebSocket | undefined {
-    if (this.isLocalEnv(envId)) { if (!hasLocal) throw new Error(connErr); return undefined; }
-    const s = this.#s, peer = s.peers.get(envId);
-    const checkLease = () => {
-      if (peer && ((opts.checkAuth && (s.revoked.has(envId) || !s.remoteOn)) || !s.leases.acceptsActive(envId, peer.connectionLease))) {
-        throw new Error(leaseErr);
-      }
-    };
-    if (opts.leaseFirst) checkLease();
-    if (!isOpenWs(peer?.ws)) throw new Error(connErr);
-    if (!opts.leaseFirst) checkLease();
-    return peer.ws;
+  #targetWs(id: string, hasLocal: boolean, connErr: string, leaseErr: string, opts: { leaseFirst?: boolean; checkAuth?: boolean } = {}): WebSocket | undefined {
+    if (this.isLocalEnv(id)) {
+      if (!hasLocal) throw new Error(connErr);
+      return undefined;
+    }
+    const s = this.#s;
+    const p = s.peers.get(id);
+    const check = () => { if (p && ((opts.checkAuth && (s.revoked.has(id) || !s.remoteOn)) || !s.leases.acceptsActive(id, p.lease))) throw new Error(leaseErr); };
+    if (opts.leaseFirst) check();
+    if (!isOpenWs(p?.ws)) throw new Error(connErr);
+    if (!opts.leaseFirst) check();
+    return p.ws;
   }
 
   broadcastClusterTopology(topology: P.ClusterTopology): void {
-    this.#broadcastPiPeers(() => true, (p) => {
+    this.#broadcastPi(() => true, (p) => {
       const standby = this.#s.cluster?.getRegistrationPayload?.(p.descriptor.id)?.standby;
       return { type: "hub.cluster_topology", topology, ...(standby ? { standby } : {}) };
     });
   }
-  notifySyncAvailable(envId: string, notice: P.ClusterSyncAvailableNotification): boolean { return this.#sendOnline(envId, { type: "hub.sync_available", notice }); }
-  sendStandbyWipe(envId: string, reason: string): boolean { return this.#sendOnline(envId, { type: "hub.standby_wipe", reason }); }
-  broadcastClusterHandover(directive: P.ClusterHandoverDirective): void { this.#broadcastPiPeers(() => true, () => ({ type: "hub.cluster_handover", directive })); }
-
-  setHubId(hubId: string): void { const c = hubId.trim(); if (c) { this.#s.hubId = c; this.#local?.notificationSensor?.setHubIdentity(c); } }
-
-  setConnectorConfig(config: P.ConnectorSourceConfig): void {
-    const s = this.#s;
-    s.connConfig = { driverId: config.driverId, enabled: Boolean(config.enabled), mutedApps: [...new Set(config.mutedApps.map((i) => i.trim()).filter(Boolean))].slice(0, 256) };
-    this.#local?.notificationSensor?.configure(s.connConfig);
-    this.#broadcastPiPeers((p) => p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY), () => ({ type: "hub.connector_config", config: s.connConfig }));
+  notifySyncAvailable(id: string, notice: P.ClusterSyncAvailableNotification): boolean { return this.#sendOnline(id, { type: "hub.sync_available", notice }); }
+  sendStandbyWipe(id: string, reason: string): boolean { return this.#sendOnline(id, { type: "hub.standby_wipe", reason }); }
+  broadcastClusterHandover(directive: P.ClusterHandoverDirective): void { this.#broadcastPi(() => true, () => ({ type: "hub.cluster_handover", directive })); }
+  setHubId(hubId: string): void {
+    const c = hubId.trim();
+    if (!c) return;
+    this.#s.hubId = c;
+    this.#l?.notificationSensor?.setHubIdentity(c);
   }
-
+  setConnectorConfig(cfg: P.ConnectorSourceConfig): void {
+    const s = this.#s;
+    s.cCfg = { driverId: cfg.driverId, enabled: Boolean(cfg.enabled), mutedApps: [...new Set(cfg.mutedApps.map((i) => i.trim()).filter(Boolean))].slice(0, 256) };
+    this.#l?.notificationSensor?.configure(s.cCfg);
+    this.#broadcastPi((p) => p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY), () => ({ type: "hub.connector_config", config: s.cCfg }));
+  }
   getConnectorStatuses(): P.ConnectorSourceStatus[] {
-    const out: P.ConnectorSourceStatus[] = this.#local?.notificationSensor ? [this.#local.notificationSensor.status] : [];
-    for (const [envId, p] of this.#s.peers) {
-      const st = p.connectionState === "online" ? this.#s.connStatus.get(`${envId}:macos-notifications`) : undefined;
+    const out: P.ConnectorSourceStatus[] = this.#l?.notificationSensor ? [this.#l.notificationSensor.status] : [];
+    for (const [id, p] of this.#s.peers) {
+      const st = p.state === "online" ? this.#s.cStat.get(`${id}:macos-notifications`) : undefined;
       if (st) out.push(st);
     }
     return out;
   }
-
-  async callConnector(envId: string, request: P.ConnectorCallRequest, timeoutMs = 20_000): Promise<P.ConnectorCallResult> {
-    if (!P.isConnectorCallRequest(request)) return { ok: false, code: "invalid_request", error: "连接器请求格式无效" };
-    if (this.isLocalEnv(envId)) {
-      return this.#localDescriptor && this.#local ? this.#local.sparkConnector.invoke(request) : { ok: false, code: "env_unavailable", error: "本机执行环境未启用" };
-    }
-    const peer = this.#s.peers.get(envId);
-    if (!peer || peer.connectionState !== "online" || !peer.ws || peer.descriptor.executionKind !== "pi-env") {
-      return { ok: false, code: "env_offline", error: `设备 ${envId} 当前不在线` };
-    }
-    if (!peer.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY)) {
-      return { ok: false, code: "connectors_unsupported", error: `设备 ${peer.descriptor.name} 需要更新至新版 Kulo` };
-    }
-    return this.#s.rpc.channels.connector.send(peer.ws, "hub.connector_call", { request }, {
-      id: `cc-${randomBytes(8).toString("hex")}`, envId, meta: undefined, timeoutMs,
+  async callConnector(id: string, request: P.ConnectorCallRequest, timeoutMs = 20_000): Promise<P.ConnectorCallResult> {
+    const fail = (code: string, error: string) => ({ ok: false as const, code, error });
+    if (!P.isConnectorCallRequest(request)) return fail("invalid_request", "连接器请求格式无效");
+    if (this.isLocalEnv(id)) return this.#s.localDescriptor && this.#l ? this.#l.sparkConnector.invoke(request) : fail("env_unavailable", "本机执行环境未启用");
+    const p = this.#s.peers.get(id);
+    if (!p || p.state !== "online" || !p.ws || p.descriptor.executionKind !== "pi-env") return fail("env_offline", `设备 ${id} 当前不在线`);
+    if (!p.descriptor.capabilities.includes(P.CONNECTORS_CAPABILITY)) return fail("connectors_unsupported", `设备 ${p.descriptor.name} 需要更新至新版 Kulo`);
+    return this.#s.rpc.connector.send(p.ws, "hub.connector_call", { request }, {
+      id: `cc-${randomBytes(8).toString("hex")}`, envId: id, meta: undefined, timeoutMs,
       timeoutError: () => codedErr("连接器调用超时", "timeout"),
       wrapDispatchError: () => codedErr("发送连接器调用失败", "send_failed"),
-    }).catch((err: unknown) => ({
-      ok: false as const, code: (err as { code?: string })?.code ?? "env_disconnected",
-      error: errMsg(err, "发送连接器调用失败"),
-    }));
+    }).catch((err: unknown) => fail((err as { code?: string })?.code ?? "env_disconnected", errMsg(err, "发送连接器调用失败")));
   }
-
-  getConnectionState(envId: string): "online" | "reconnecting" | "offline" {
-    if (this.isLocalEnv(envId)) return this.#localDescriptor?.online ? "online" : "offline";
-    return this.#s.peers.get(envId)?.connectionState ?? "offline";
+  getConnectionState(id: string): "online" | "reconnecting" | "offline" {
+    return this.isLocalEnv(id) ? (this.#s.localDescriptor?.online ? "online" : "offline") : (this.#s.peers.get(id)?.state ?? "offline");
   }
 
   async start(): Promise<void> {
-    if (this.#bridgeServer) return;
+    if (this.#srv) return;
     const s = this.#s;
-    const server = net.createServer((socket) => attachBridgeRelaySocket(socket, this.#bridgeSecret, (id) => s.peers.get(id)));
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => { server.removeListener("error", reject); resolve(); });
-    });
-    const addr = server.address();
+    const srv = net.createServer((sock) => attachBridgeRelaySocket(sock, s.bridgeSecret, (id) => s.peers.get(id)));
+    await new Promise<void>((res, rej) => srv.once("error", rej).listen(0, "127.0.0.1", () => res(void srv.removeListener("error", rej))));
+    const addr = srv.address();
     if (!addr || typeof addr === "string") throw new Error("Failed to bind internal EnvManager loopback bridge");
-    this.#bridgeServer = server; this.#bridgePort = addr.port;
-
-    if (this.#options.enableLocal !== false) {
-      void primeLoginShellPath();
-      const rootDir = path.resolve(this.#options.localRootDir ?? process.cwd()), localName = this.#options.localName ?? (os.hostname() || "Local");
-      this.#local = createLocalEnvServices({
-        envId: s.localEnvId, envName: localName, rootDir, projectGrantFile: this.#options.projectGrantFile,
-        getProtectedPaths: () => this.#protectedPaths(this.#options.getProtectedPaths),
-        getCoreProtectedPaths: () => this.#protectedPaths(this.#options.getCoreProtectedPaths),
-        getExecutionTrustMode: () => s.trustMode, getBlockedEnvNames: () => this.#options.getBlockedEnvNames?.() ?? [],
-        browserService: this.#options.browserService, computerUseService: this.#options.computerUseService,
-        computerConfig: this.#computerConfig, toolHandler: s.extTool, mainBrainToolHandler: s.mainTool,
-        notificationsDbPath: this.#options.localNotificationsDbPath,
-        onServiceRoots: (b, c) => { this.#extraProtected.add(b); this.#extraProtected.add(c); },
-        onNotificationStatus: (st) => { s.connStatus.set(`${s.localEnvId}:${st.driverId}`, st); s.connectors?.onStatus?.(s.localEnvId, st); },
+    this.#srv = srv;
+    s.bridgePort = addr.port;
+    if (this.#o.enableLocal !== false) {
+      const rootDir = path.resolve(this.#o.localRootDir ?? process.cwd());
+      const localName = this.#o.localName ?? (os.hostname() || "Local");
+      const local = createLocalEnvServices({
+        envId: s.localEnvId, envName: localName, rootDir, projectGrantFile: this.#o.projectGrantFile,
+        getProtectedPaths: () => this.#protPaths(this.#o.getProtectedPaths),
+        getCoreProtectedPaths: () => this.#protPaths(this.#o.getCoreProtectedPaths),
+        getExecutionTrustMode: () => s.executionTrustMode, getBlockedEnvNames: () => this.#o.getBlockedEnvNames?.() ?? [],
+        browserService: this.#o.browserService, computerUseService: this.#o.computerUseService,
+        computerConfig: this.#compCfg, toolHandler: s.extTool, mainBrainToolHandler: s.mainTool,
+        notificationsDbPath: this.#o.localNotificationsDbPath,
+        onServiceRoots: (b, c) => { this.#xp.add(b).add(c); },
+        onNotificationStatus: (st) => {
+          s.cStat.set(`${s.localEnvId}:${st.driverId}`, st);
+          s.connectors?.onStatus?.(s.localEnvId, st);
+        },
         onNotificationBatch: (b, sensor) => { void dispatchConnectorBatch(s, s.localEnvId, b).then((ack) => sensor.handleAck(ack)); },
       });
-      await this.#local.externalAgents.recover();
-      await cleanupRecordedExecutions(path.join(this.#local.projects.privateDirectory, "executions"));
-      this.#localConnection = new Connection({ command: [localDaemon()] });
+      this.#l = local;
+      await recoverLocalEnvServices(local);
       const now = Date.now();
-      this.#localDescriptor = {
-        id: s.localEnvId, name: localName, kind: "local", online: true, platform: process.platform, arch: process.arch,
-        rootDir, executionKind: "pi-env", connectedAt: now, lastSeenAt: now, info: collectDeviceSystemInfo(),
-        capabilities: buildNodeCapabilities({ macosCap: "macos-local", browserAvailable: this.#local.browser.available, computerCapabilities: this.#local.computer.capabilities() }),
-      };
-      if (this.#local.notificationSensor) {
-        this.#local.notificationSensor.setHubIdentity(s.hubId);
-        s.connStatus.set(`${s.localEnvId}:macos-notifications`, this.#local.notificationSensor.status);
-        if (s.connConfig.enabled) this.#local.notificationSensor.configure(s.connConfig);
+      Object.assign(s, {
+        localProjects: local.projects, localStagedWorkspaces: local.stagedWorkspaces,
+        localConnection: new Connection({ command: [localDaemon()] }),
+        localDescriptor: {
+          id: s.localEnvId, name: localName, kind: "local", online: true, platform: process.platform, arch: process.arch,
+          rootDir, executionKind: "pi-env", connectedAt: now, lastSeenAt: now, info: collectDeviceSystemInfo(),
+          capabilities: buildNodeCapabilities({ macosCap: "macos-local", browserAvailable: local.browser.available, computerCapabilities: local.computer.capabilities() }),
+        } as P.EnvNodeDescriptor,
+      });
+      if (local.notificationSensor) {
+        local.notificationSensor.setHubIdentity(s.hubId);
+        s.cStat.set(`${s.localEnvId}:macos-notifications`, local.notificationSensor.status);
+        if (s.cCfg.enabled) local.notificationSensor.configure(s.cCfg);
       }
     }
-
-    const pingMs = this.#options.pingIntervalMs ?? 15_000, maxMissed = this.#options.maxMissedPings ?? 3;
-    this.#pingTimer = setInterval(() => {
+    const maxMissed = this.#o.maxMissedPings ?? 3;
+    this.#pingT = setInterval(() => {
       const now = Date.now();
-      for (const peer of s.peers.values()) {
-        if (!isOpenWs(peer.ws)) continue;
-        if (maxMissed > 0 && peer.missedPings >= maxMissed) { peer.ws.terminate(); continue; }
-        peer.missedPings += 1; sendWsJson(peer.ws, { type: "hub.ping", ts: now });
+      for (const p of s.peers.values()) {
+        if (!isOpenWs(p.ws)) continue;
+        if (maxMissed > 0 && p.missed >= maxMissed) {
+          p.ws.terminate();
+          continue;
+        }
+        p.missed += 1;
+        sendWsJson(p.ws, { type: "hub.ping", ts: now });
       }
-    }, pingMs).unref();
+    }, this.#o.pingIntervalMs ?? 15_000).unref();
   }
 
   setDeviceCredential(id: string, token: string): void {
     const s = this.#s;
-    if (!ENV_ID_RE.test(id) || id === "local" || this.isLocalEnv(id) || /\s/.test(token) || !isExclusiveCredential(s, id, token)) {
-      throw new Error("Invalid device credential");
-    }
-    const prev = s.tokens.get(id) ?? this.#options.envTokens?.[id];
-    s.tokens.set(id, token);
-    if (prev !== undefined && !sameToken(prev, token)) {
-      failEnvChannels(s, id, "credential");
-      const peer = s.peers.get(id);
-      if (peer) { s.relay.disconnect(peer.ws, "Device credential changed"); peer.descriptor.online = false; peer.ws?.close(4001, "Device credential changed"); }
-    }
+    if (!ENV_ID_RE.test(id) || id === "local" || this.isLocalEnv(id) || /\s/.test(token) || !isExclusiveCredential(s, id, token)) throw new Error("Invalid device credential");
+    const prev = s.deviceTokens.get(id) ?? this.#o.envTokens?.[id];
+    s.deviceTokens.set(id, token);
+    if (prev === undefined || sameToken(prev, token)) return;
+    failEnvChannels(s, id, "credential");
+    const p = s.peers.get(id);
+    if (!p) return;
+    s.relay.disconnect(p.ws, "Device credential changed");
+    p.descriptor.online = false;
+    closeWs(p.ws, 4001, "Device credential changed");
   }
-
   isNodeCredential(token: string): boolean {
-    return [...Object.values(this.#options.envTokens ?? {}), ...this.#s.tokens.values()].some((c) => sameToken(token, c));
+    return [...Object.values(this.#o.envTokens ?? {}), ...this.#s.deviceTokens.values()].some((c) => sameToken(token, c));
   }
-
-  setDeviceConnectionLease(envId: string, lease: string, options: DeviceConnectionLeaseOptions = {}): void {
+  setDeviceConnectionLease(id: string, lease: string, opts: DeviceConnectionLeaseOptions = {}): void {
     this.#assertOpen();
-    if (envId === "local" || this.isLocalEnv(envId)) throw new Error("Invalid device connection lease");
-    const s = this.#s, peer = s.peers.get(envId);
-    s.leases.issue(envId, lease, options, peer);
-    if (options.mode !== "staged" && !s.leases.acceptsActive(envId, peer?.connectionLease)) {
-      s.relay.disconnect(peer?.ws, "Device connection lease changed");
-      cancelNotifications(s, envId); failEnvChannels(s, envId, "lease"); peer?.ws?.close(4009, "Stale connection lease");
-    }
+    if (id === "local" || this.isLocalEnv(id)) throw new Error("Invalid device connection lease");
+    const s = this.#s;
+    const p = s.peers.get(id);
+    s.leases.issue(id, lease, opts, p ? { connectionLease: p.lease } : undefined);
+    if (opts.mode === "staged" || s.leases.acceptsActive(id, p?.lease)) return;
+    s.relay.disconnect(p?.ws, "Device connection lease changed");
+    cancelNotifications(s, id);
+    failEnvChannels(s, id, "lease");
+    closeWs(p?.ws, 4009, "Stale connection lease");
   }
-
   setRemoteConnectionsEnabled(enabled: boolean): void {
-    const s = this.#s; s.remoteOn = enabled;
+    const s = this.#s;
+    s.remoteOn = enabled;
     if (enabled) return;
     s.relay.close("Device interconnection disabled");
     this.invalidateWorkerEnvironments();
-    for (const peer of s.peers.values()) {
-      cancelNotifications(s, peer.descriptor.id); failEnvChannels(s, peer.descriptor.id, "disabled");
-      teardownPeer(peer, "Device interconnection disabled", true, [4003, "Device interconnection disabled"]);
+    for (const p of s.peers.values()) {
+      cancelNotifications(s, p.descriptor.id);
+      failEnvChannels(s, p.descriptor.id, "disabled");
+      teardownPeer(p, "Device interconnection disabled", true, [4003, "Device interconnection disabled"]);
     }
-    this.#notifyChange();
+    this.#notify();
   }
-
   removeDevice(id: string): void {
     const s = this.#s;
-    cancelNotifications(s, id); failEnvChannels(s, id, "removed");
-    s.tokens.delete(id); s.leases.delete(id); s.names.delete(id); s.revoked.add(id);
-    const peer = s.peers.get(id);
-    if (peer) { s.relay.disconnect(peer.ws, "Device removed"); s.peers.delete(id); teardownPeer(peer, "Device removed", true, [4001, "Device removed"]); }
-    this.invalidateWorkerEnvironments(); this.#notifyChange();
+    cancelNotifications(s, id);
+    failEnvChannels(s, id, "removed");
+    for (const m of [s.deviceTokens, s.leases, s.names] as const) m.delete(id);
+    s.revoked.add(id);
+    const p = s.peers.get(id);
+    if (p) {
+      s.relay.disconnect(p.ws, "Device removed");
+      s.peers.delete(id);
+      teardownPeer(p, "Device removed", true, [4001, "Device removed"]);
+    }
+    this.invalidateWorkerEnvironments();
+    this.#notify();
   }
 
-  #androidPeer(envId: string): RemoteWsPeer & { ws: WebSocket } {
+  #androidPeer(id: string): RemoteWsPeer & { ws: WebSocket } {
     this.#assertOpen();
     const s = this.#s;
-    if (!s.remoteOn || s.revoked.has(envId)) throw new Error("Android device authorization has been revoked");
-    const peer = s.peers.get(envId);
-    if (!peer || !P.hasAndroidNativeCapability(peer.descriptor)) throw new Error("Android operations require a native Android device");
-    if (!s.leases.acceptsActive(envId, peer.connectionLease)) throw new Error("Android device connection lease changed");
-    if (!peer.descriptor.online || !isOpenWs(peer.ws)) throw new Error("Android device is offline");
-    return peer as RemoteWsPeer & { ws: WebSocket };
+    if (!s.remoteOn || s.revoked.has(id)) throw new Error("Android device authorization has been revoked");
+    const p = s.peers.get(id);
+    if (!p || !P.hasAndroidNativeCapability(p.descriptor)) throw new Error("Android operations require a native Android device");
+    if (!s.leases.acceptsActive(id, p.lease)) throw new Error("Android device connection lease changed");
+    if (!p.descriptor.online || !isOpenWs(p.ws)) throw new Error("Android device is offline");
+    return p as RemoteWsPeer & { ws: WebSocket };
   }
-
-  async requestAndroid(envId: string, input: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult> {
-    if (!P.isAndroidRequest(input) || input.deviceId !== envId) throw new Error("Invalid Android operation request");
+  async requestAndroid(id: string, input: P.AndroidRequest, signal?: AbortSignal): Promise<P.AndroidResult> {
+    if (!P.isAndroidRequest(input) || input.deviceId !== id) throw new Error("Invalid Android operation request");
     if (signal?.aborted) throw abortErr("Android operation cancelled");
-    const request: P.AndroidRequest = JSON.parse(JSON.stringify(input)), peer = this.#androidPeer(envId);
-    if (!peer.descriptor.android?.capabilities.some((c) => c.action === request.action)) throw new Error("Android capability is not ready on this device");
-    const remaining = Math.floor(request.deadline - Date.now());
-    if (remaining <= 0 || remaining > 120_000) throw new Error("Android operation deadline is invalid or expired");
-    return this.#s.rpc.channels.android.open({
-      envId, ws: peer.ws, meta: request, timeoutMs: remaining, signal, limit: 32, limitError: "Android operation limit reached",
+    const request = clone(input);
+    const p = this.#androidPeer(id);
+    if (!p.descriptor.android?.capabilities.some((c) => c.action === request.action)) {
+      throw new Error("Android capability is not ready on this device");
+    }
+    const rem = Math.floor(request.deadline - Date.now());
+    if (rem <= 0 || rem > 120_000) throw new Error("Android operation deadline is invalid or expired");
+    return this.#s.rpc.android.open({
+      envId: id, ws: p.ws, meta: request, timeoutMs: rem, signal, limit: 32,
+      limitError: "Android operation limit reached",
       abortError: () => abortErr("Android operation cancelled; its outcome must be reconciled before retrying"),
       timeoutError: "Android operation was not confirmed before its deadline; do not repeat a modifying action",
       onCancel: (e) => {
         if (this.#s.peers.get(e.envId)?.ws !== e.ws) return;
         const hash = createHash("sha256").update(JSON.stringify([e.meta.ticketId, e.meta.runEpoch, e.meta.operationId])).digest("hex");
         void this.cancelAndroid(e.envId, {
-          version: 1, controlId: `cancel-${hash}`, ticketId: e.meta.ticketId, runEpoch: e.meta.runEpoch, reason: "Operation cancelled or deadline expired",
+          version: 1, controlId: `cancel-${hash}`, ticketId: e.meta.ticketId,
+          runEpoch: e.meta.runEpoch, reason: "Operation cancelled or deadline expired",
         }).catch(() => {});
       },
-      wrapDispatchError: (err) => (err instanceof Error && err.message.includes("deadline") ? err : new Error("Android operation could not be sent; its outcome is unconfirmed")),
+      wrapDispatchError: (err) => (
+        err instanceof Error && err.message.includes("deadline")
+          ? err
+          : new Error("Android operation could not be sent; its outcome is unconfirmed")
+      ),
       dispatch: (e) => {
         const budgetMs = Math.floor(request.deadline - Date.now());
         if (budgetMs < 1 || budgetMs > 120_000) throw new Error("Android operation deadline is invalid or expired");
-        sendWsJson(peer.ws, { type: "hub.android_request", requestId: e.id, request, budgetMs });
+        sendWsJson(p.ws, { type: "hub.android_request", requestId: e.id, request, budgetMs });
       },
     });
   }
-
-  async cancelAndroid(envId: string, input: P.AndroidCancel, timeoutMs = 5_000): Promise<P.AndroidControlResult> {
-    if (!P.isAndroidCancel(input) || !Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) throw new Error("Invalid Android stop request");
-    const request: P.AndroidCancel = JSON.parse(JSON.stringify(input)), peer = this.#androidPeer(envId);
-    return this.#s.rpc.channels.androidControl.send(peer.ws, "hub.android_cancel", { request }, {
-      envId, meta: request, timeoutMs, limit: 32, limitError: "Android stop request limit reached",
-      timeoutError: "Android stop has not confirmed that native work is quiescent", wrapDispatchError: () => new Error("Android stop could not be sent"),
+  async cancelAndroid(id: string, input: P.AndroidCancel, timeoutMs = 5_000): Promise<P.AndroidControlResult> {
+    if (!P.isAndroidCancel(input) || !Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) {
+      throw new Error("Invalid Android stop request");
+    }
+    const request = clone(input);
+    return this.#s.rpc.androidControl.send(this.#androidPeer(id).ws, "hub.android_cancel", { request }, {
+      envId: id, meta: request, timeoutMs, limit: 32, limitError: "Android stop request limit reached",
+      timeoutError: "Android stop has not confirmed that native work is quiescent",
+      wrapDispatchError: () => new Error("Android stop could not be sent"),
     });
   }
-
-  async requestExternalAgent(envId: string, request: P.ExternalAgentRequest, signal?: AbortSignal): Promise<P.ExternalAgentResponse> {
-    this.#assertOpen(); this.#assertPiEnv(envId);
-    if (!isExternalAgentRequest(request) || JSON.stringify(request).length > 300_000) throw new Error("Invalid external agent control request");
-    const boundOp = request.operation === "run" || request.operation === "probe" || request.operation === "quota";
-    if (boundOp && request.binding.envId !== envId) throw new Error("External agent binding belongs to another device");
-    if (boundOp && !this.isLocalEnv(envId) && !this.#options.workerEnvIds?.includes(envId) && !this.#s.tokens.has(envId)) {
-      throw new Error(`Env '${envId}' has not been approved for isolated Worker execution`);
+  async requestExternalAgent(id: string, request: P.ExternalAgentRequest, signal?: AbortSignal): Promise<P.ExternalAgentResponse> {
+    this.#openPi(id);
+    if (!isExternalAgentRequest(request) || JSON.stringify(request).length > 300_000) {
+      throw new Error("Invalid external agent control request");
+    }
+    const bound = request.operation === "run" || request.operation === "probe" || request.operation === "quota";
+    if (bound && request.binding.envId !== id) throw new Error("External agent binding belongs to another device");
+    if (bound && !this.isLocalEnv(id) && !this.#o.workerEnvIds?.includes(id) && !this.#s.deviceTokens.has(id)) {
+      throw new Error(`Env '${id}' has not been approved for isolated Worker execution`);
     }
     if (signal?.aborted) throw new Error("External agent request was aborted");
-    if (this.isLocalEnv(envId)) {
-      if (!this.#local?.externalAgents) throw new Error("Local external agent runtime is not enabled");
-      return this.#local.externalAgents.request(request, signal);
+    if (this.isLocalEnv(id)) {
+      if (!this.#l?.externalAgents) throw new Error("Local external agent runtime is not enabled");
+      return this.#l.externalAgents.request(request, signal);
     }
-    const peer = this.#s.peers.get(envId);
-    if (!peer?.descriptor.online || !isOpenWs(peer.ws)) throw new Error(`External agent device '${envId}' is offline`);
-    const caps = peer.descriptor.capabilities;
-    if (!caps.includes("external-agents")) throw new Error("The selected device must update its Kulo Env before connecting external agents");
-    if (request.operation === "quota" && !caps.includes(P.EXTERNAL_AGENT_QUOTA_CAPABILITY)) {
-      throw new Error("The selected device must update its Kulo Env before checking external agent quotas");
+    const p = this.#s.peers.get(id);
+    if (!p?.descriptor.online || !isOpenWs(p.ws)) throw new Error(`External agent device '${id}' is offline`);
+    const caps = p.descriptor.capabilities;
+    const needCap = (cap: string, what: string) => {
+      if (!caps.includes(cap)) throw new Error(`The selected device must update its Kulo Env before ${what}`);
+    };
+    needCap("external-agents", "connecting external agents");
+    if (request.operation === "quota") needCap(P.EXTERNAL_AGENT_QUOTA_CAPABILITY, "checking external agent quotas");
+    if (request.operation === "run" && (request.developerInstructions !== undefined || request.attachments !== undefined)) {
+      needCap(P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY, "using structured external agent dispatch");
     }
-    if (request.operation === "run" && (request.developerInstructions !== undefined || request.attachments !== undefined) &&
-        !caps.includes(P.EXTERNAL_AGENT_STRUCTURED_DISPATCH_CAPABILITY)) {
-      throw new Error("The selected device must update its Kulo Env before using structured external agent dispatch");
-    }
-    return this.#s.rpc.channels.externalAgent.send(peer.ws, "hub.external_agent_request", { request }, {
-      envId, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",
+    return this.#s.rpc.externalAgent.send(p.ws, "hub.external_agent_request", { request }, {
+      envId: id, meta: request, signal, limit: 32, limitError: "External agent control request limit reached",
       timeoutMs: request.operation === "probe" || request.operation === "detect" ? 60_000 : 15_000,
       abortError: "External agent control request aborted; inspect the existing run before retrying",
       timeoutError: "External agent control acknowledgement timed out; inspect the existing run before retrying",
     });
   }
-
-  #projectRequest(envId: string, request: P.ProjectEnvRequest): Promise<ProjectResultValue> {
-    this.#assertOpen(); this.#assertPiEnv(envId);
-    const peer = this.#s.peers.get(envId);
-    if (!peer?.descriptor.online || !isOpenWs(peer.ws)) throw new Error(`Project device '${envId}' is offline`);
-    return this.#s.rpc.channels.project.send(peer.ws, "hub.project_request", { request }, {
-      envId, meta: undefined, timeoutMs: request.action.startsWith("staged_") ? 60_000 : 15_000,
+  #projReq(id: string, request: P.ProjectEnvRequest): Promise<ProjectResultValue> {
+    this.#openPi(id);
+    const p = this.#s.peers.get(id);
+    if (!p?.descriptor.online || !isOpenWs(p.ws)) throw new Error(`Project device '${id}' is offline`);
+    return this.#s.rpc.project.send(p.ws, "hub.project_request", { request }, {
+      envId: id, meta: undefined, timeoutMs: request.action.startsWith("staged_") ? 60_000 : 15_000,
       timeoutError: "Project device did not confirm the operation in time",
     });
   }
-
-  async requestBrowser(envId: string, request: P.BrowserRequest): Promise<P.BrowserResult> {
-    this.#assertOpen(); this.#assertPiEnv(envId);
-    if (!request || typeof request.profileRef !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(request.profileRef) ||
-        JSON.stringify(request).length > 2 * 1024 * 1024) throw new Error("Invalid browser control request");
-    if ("takeover" in request && (request.action !== "check" || typeof request.takeover !== "boolean")) throw new Error("Invalid Flow browser takeover");
-    const desc = this.getEnvDescriptor(envId);
+  async requestBrowser(id: string, request: P.BrowserRequest): Promise<P.BrowserResult> {
+    this.#openPi(id);
+    if (
+      !request || typeof request.profileRef !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(request.profileRef) ||
+      JSON.stringify(request).length > 2 * 1024 * 1024
+    ) throw new Error("Invalid browser control request");
+    if ("takeover" in request && (request.action !== "check" || typeof request.takeover !== "boolean")) {
+      throw new Error("Invalid Flow browser takeover");
+    }
+    const desc = this.getEnvDescriptor(id);
     if (!desc?.online) throw new Error("Flow browser device is offline");
     if (!desc.capabilities.includes("flow-browser")) throw new Error("This device has no Flow browser capability");
-    if (this.isLocalEnv(envId)) {
-      if (!this.#local?.browser) throw new Error("Local Flow browser is unavailable");
-      return this.#local.browser.request(request, () => !this.#s.closed);
+    if (this.isLocalEnv(id)) {
+      if (!this.#l?.browser) throw new Error("Local Flow browser is unavailable");
+      return this.#l.browser.request(request, () => !this.#s.closed);
     }
-    const peer = this.#s.peers.get(envId);
-    if (!isOpenWs(peer?.ws)) throw new Error("Flow requires an authenticated browser Env connection");
-    return this.#s.rpc.channels.browser.send(peer.ws, "hub.browser_request", { request }, {
-      envId, meta: { profileRef: request.profileRef, ...("jobId" in request ? { jobId: request.jobId } : {}) },
+    const p = this.#s.peers.get(id);
+    if (!isOpenWs(p?.ws)) throw new Error("Flow requires an authenticated browser Env connection");
+    return this.#s.rpc.browser.send(p.ws, "hub.browser_request", { request }, {
+      envId: id, meta: { profileRef: request.profileRef, ...("jobId" in request ? { jobId: request.jobId } : {}) },
       timeoutMs: 60_000, timeoutError: "Flow browser did not confirm the operation; check the original job before retrying",
     });
   }
-
-  #runLocalOrRemoteRpc<TReq, TRes>(
-    channel: PendingRpcChannel<TRes, TReq>, envId: string, ws: WebSocket | undefined, request: TReq,
-    cfg: {
+  #runRpc<Q, R>(
+    ch: PendingRpcChannel<R, Q>, envId: string, ws: WebSocket | undefined, request: Q,
+    c: {
       timeoutMs: number; signal?: AbortSignal; limit: number; limitError: string; abortMsg: string; timeoutMsg: string;
       reqType: "hub.computer_request" | "hub.host_action_request"; cancelType: "hub.computer_cancel" | "hub.host_action_cancel";
-      invalidMsg: string; localRun: (active: () => boolean, signal: AbortSignal) => Promise<TRes>;
-      validate: (res: unknown, req: TReq) => res is TRes; mapLocalErr: (err: unknown) => Error;
+      invalidMsg: string; localRun: (active: () => boolean, sig: AbortSignal) => Promise<R>; validate: (r: unknown, q: Q) => r is R; mapLocalErr: (e: unknown) => Error;
     },
-  ): Promise<TRes> {
-    return channel.open({
-      envId, ws, meta: request, timeoutMs: cfg.timeoutMs, signal: cfg.signal, limit: cfg.limit,
-      limitError: cfg.limitError, abortError: () => abortErr(cfg.abortMsg), timeoutError: cfg.timeoutMsg,
-      onError: (e) => { if (e.ws) try { sendWsJson(e.ws, { type: cfg.cancelType, requestId: e.id }); } catch { /* ignore */ } },
+  ) {
+    return ch.open({
+      envId, ws, meta: request, timeoutMs: c.timeoutMs, signal: c.signal, limit: c.limit, limitError: c.limitError,
+      abortError: () => abortErr(c.abortMsg), timeoutError: c.timeoutMsg,
+      onError: (e) => { if (e.ws) tryCall(() => sendWsJson(e.ws, { type: c.cancelType, requestId: e.id })); },
       dispatch: (e, isActive) => {
-        if (e.ws) { sendWsJson(e.ws, { type: cfg.reqType, requestId: e.id, request }); return; }
+        if (e.ws) return void sendWsJson(e.ws, { type: c.reqType, requestId: e.id, request });
         const active = () => !this.#s.closed && isActive();
-        void Promise.resolve().then(() => { if (!active()) throw new Error(cfg.abortMsg); return cfg.localRun(active, e.controller.signal); })
-          .then(
-            (res) => { if (active()) { const ok = cfg.validate(res, request); channel.finish(e.id, ok ? res : undefined, ok ? undefined : new Error(cfg.invalidMsg)); } },
-            (err) => channel.finish(e.id, undefined, cfg.mapLocalErr(err)),
-          );
+        void Promise.resolve().then(() => (active() ? c.localRun(active, e.controller.signal) : Promise.reject(new Error(c.abortMsg)))).then(
+          (res) => {
+            if (!active()) return;
+            const ok = c.validate(res, request);
+            ch.finish(e.id, ok ? res : undefined, ok ? undefined : new Error(c.invalidMsg));
+          },
+          (err) => ch.finish(e.id, undefined, c.mapLocalErr(err)),
+        );
       },
     });
   }
-
-  async requestComputerUse(envId: string, request: P.ComputerUseRequest, signal?: AbortSignal): Promise<P.ComputerUseResult> {
+  async requestComputerUse(id: string, request: P.ComputerUseRequest, signal?: AbortSignal): Promise<P.ComputerUseResult> {
     return executeComputerUseWithCompat({
-      closed: this.#s.closed, descriptor: this.getEnvDescriptor(envId), request,
-      targetMode: this.#s.trustMode, isLocal: this.isLocalEnv(envId), signal,
+      closed: this.#s.closed, descriptor: this.getEnvDescriptor(id), request, targetMode: this.#s.executionTrustMode, isLocal: this.isLocalEnv(id), signal,
       sendRpc: (scoped, timeoutMs, rpcSignal) => {
         this.#assertOpen();
         if (rpcSignal?.aborted) throw abortErr("Computer-use operation cancelled");
-        const ws = this.#targetWs(envId, Boolean(this.#local?.computer),
-          "Computer use requires the target device's authenticated Env connection", "Computer-use device connection lease changed", { leaseFirst: true });
-        return this.#runLocalOrRemoteRpc(this.#s.rpc.channels.computer, envId, ws, scoped, {
+        const ws = this.#targetWs(
+          id, Boolean(this.#l?.computer),
+          "Computer use requires the target device's authenticated Env connection",
+          "Computer-use device connection lease changed", { leaseFirst: true },
+        );
+        return this.#runRpc(this.#s.rpc.computer, id, ws, scoped, {
           timeoutMs, signal: rpcSignal, limit: 32, limitError: "Computer-use request limit reached",
           abortMsg: "Computer-use operation cancelled; observe the target before retrying",
           timeoutMsg: "Computer-use operation was not confirmed in time; observe the target before retrying",
           reqType: "hub.computer_request", cancelType: "hub.computer_cancel", invalidMsg: "Invalid computer-use response",
-          localRun: (active, sig) => this.#local!.computer.request(scoped, active, sig), validate: P.isComputerUseResult,
+          localRun: (active, sig) => this.#l!.computer.request(scoped, active, sig), validate: P.isComputerUseResult,
           mapLocalErr: () => new Error("Computer-use device could not confirm the operation; observe the target before retrying"),
         });
       },
     });
   }
-
-  async requestHostAction(envId: string, request: P.HostActionRequest, signal?: AbortSignal): Promise<P.HostActionResult> {
+  async requestHostAction(id: string, request: P.HostActionRequest, signal?: AbortSignal): Promise<P.HostActionResult> {
     this.#assertOpen();
     if (!P.isHostActionRequest(request)) throw new Error("Invalid host action request");
     if (signal?.aborted) throw abortErr("Host action cancelled");
-    const desc = this.getEnvDescriptor(envId);
-    if (!desc?.online) throw new Error(`目标设备 '${envId}' 当前离线`);
+    const desc = this.getEnvDescriptor(id);
+    if (!desc?.online) throw new Error(`目标设备 '${id}' 当前离线`);
     if (!this.#isDesktop(desc)) throw new Error("当前设备不支持本机诊断或运维操作");
     if (!desc.capabilities.includes("host-actions")) throw new Error("目标设备端版本尚未支持本机诊断或运维操作，请更新该设备上的 Kulo 客户端");
-    const ws = this.#targetWs(envId, Boolean(this.#local?.hostActions), "本机操作需要目标设备的有效节点连接", "Device connection lease changed");
-    const scoped = scopeHostActionForTarget(request, this.#s.trustMode, desc.capabilities, this.isLocalEnv(envId));
-    return this.#runLocalOrRemoteRpc(this.#s.rpc.channels.hostAction, envId, ws, scoped, {
+    const ws = this.#targetWs(id, Boolean(this.#l?.hostActions), "本机操作需要目标设备的有效节点连接", "Device connection lease changed");
+    const scoped = scopeHostActionForTarget(request, this.#s.executionTrustMode, desc.capabilities, this.isLocalEnv(id));
+    return this.#runRpc(this.#s.rpc.hostAction, id, ws, scoped, {
       timeoutMs: scoped.kind === "run" ? Math.min((scoped.timeoutMs ?? 120_000) + 15_000, 620_000) : 20_000,
       signal, limit: 16, limitError: "Host action request limit reached", abortMsg: "本机操作已取消", timeoutMsg: "本机操作超时未响应",
       reqType: "hub.host_action_request", cancelType: "hub.host_action_cancel", invalidMsg: "Invalid host action response",
-      localRun: (_active, sig) => this.#local!.hostActions.execute(scoped, sig), validate: P.isHostActionResult,
-      mapLocalErr: (err) => (err instanceof Error ? err : new Error("本机操作执行失败")),
+      localRun: (_a, sig) => this.#l!.hostActions.execute(scoped, sig), validate: P.isHostActionResult,
+      mapLocalErr: (e) => (e instanceof Error ? e : new Error("本机操作执行失败")),
     });
   }
-
-  async closeComputerUseSession(envId: string, sessionId: string): Promise<void> {
-    const desc = this.getEnvDescriptor(envId);
-    if (!desc?.online || this.#s.closed) return;
-    await Promise.all((["browser", "desktop"] as const).filter((t) => desc.capabilities.includes(`agent-${t}`))
-      .map((tool) => this.requestComputerUse(envId, { tool, action: "close", sessionId })));
+  async closeComputerUseSession(id: string, sessionId: string): Promise<void> {
+    const d = this.getEnvDescriptor(id);
+    if (!d?.online || this.#s.closed) return;
+    await Promise.all((["browser", "desktop"] as const).filter((t) => d.capabilities.includes(`agent-${t}`)).map((tool) => this.requestComputerUse(id, { tool, action: "close", sessionId })));
   }
-
-  subscribeComputerPreview(envId: string, target: P.ComputerPreviewTarget, listener: (u: P.ComputerPreviewUpdate) => void): () => void {
+  subscribeComputerPreview(id: string, target: P.ComputerPreviewTarget, listener: (u: P.ComputerPreviewUpdate) => void): () => void {
     this.#assertOpen();
     if (!P.isComputerPreviewTarget(target)) throw new Error("Invalid computer preview target");
-    const desc = this.getEnvDescriptor(envId);
-    if (!desc?.online || !this.#isDesktop(desc)) throw new Error("Computer preview device is unavailable");
-    if (!desc.capabilities.includes(`agent-${target.tool}`)) throw new Error("Computer preview capability is disabled");
+    const d = this.getEnvDescriptor(id);
+    if (!d?.online || !this.#isDesktop(d)) throw new Error("Computer preview device is unavailable");
+    if (!d.capabilities.includes(`agent-${target.tool}`)) throw new Error("Computer preview capability is disabled");
     const s = this.#s;
     if (s.previews.size >= 16) throw new Error("Computer preview subscription limit reached");
-    const ws = this.#targetWs(envId, Boolean(this.#local?.computer),
-      "Computer preview requires an authenticated Env connection", "Computer preview device authorization changed", { checkAuth: true });
-    const subscriptionId = randomBytes(16).toString("hex");
-    const preview: PreviewSub = { envId, ...(ws ? { ws, lease: s.peers.get(envId)?.connectionLease } : {}), listener };
-    s.previews.set(subscriptionId, preview);
+    const ws = this.#targetWs(id, Boolean(this.#l?.computer), "Computer preview requires an authenticated Env connection", "Computer preview device authorization changed", { checkAuth: true });
+    const subId = randomBytes(16).toString("hex");
+    const preview: PreviewSub = { envId: id, ...(ws ? { ws, lease: s.peers.get(id)?.lease } : {}), listener };
+    s.previews.set(subId, preview);
     try {
-      if (ws) sendWsJson(ws, { type: "hub.computer_preview_subscribe", subscriptionId, target });
-      else preview.stop = this.#local!.computer.subscribePreview(target, (u) => {
-        if (s.previews.get(subscriptionId) === preview && P.isComputerPreviewUpdate(u)) listener(u);
-      });
-    } catch (err) { endComputerPreview(s, subscriptionId); throw err; }
-    return () => endComputerPreview(s, subscriptionId);
-  }
-
-  sendComputerPreviewInput(envId: string, target: P.ComputerPreviewTarget, event: P.ComputerPreviewInputEvent): boolean {
-    const s = this.#s;
-    if (s.closed || !P.isComputerPreviewTarget(target) || !P.isComputerPreviewInputEvent(event) || target.tool !== "browser") return false;
-    const desc = this.getEnvDescriptor(envId);
-    if (!desc?.online || !desc.capabilities.includes("agent-browser")) return false;
-    if (this.isLocalEnv(envId)) return this.#local?.computer.sendPreviewInput(target, event) ?? false;
-    const peer = s.peers.get(envId);
-    if (!isOpenWs(peer?.ws) || s.revoked.has(envId) || !s.remoteOn || !s.leases.acceptsActive(envId, peer.connectionLease)) return false;
-    try { return sendWsJson(peer.ws, { type: "hub.computer_preview_input", target, event }); } catch { return false; }
-  }
-
-  async #project<T extends ProjectResultValue>(
-    envId: string, req: Exclude<P.ProjectEnvRequest, { action: "revoke" | "cleanup" }>, ok: (r: ProjectResultValue) => boolean, label: string,
-  ): Promise<T> {
-    this.#assertPiEnv(envId);
-    if (this.isLocalEnv(envId)) {
-      if (!this.#local) {
-        if (req.action === "staged_discard") return { discarded: false } as unknown as T;
-        throw new Error(req.action.startsWith("staged_") ? "Local staged workspace service is not enabled" : "Local project environment is not enabled");
-      }
-      return executeLocalProjectAction(this.#local, req, this.#s.localEnvId) as T;
+      if (ws) sendWsJson(ws, { type: "hub.computer_preview_subscribe", subscriptionId: subId, target });
+      else preview.stop = this.#l!.computer.subscribePreview(target, (u) => s.previews.get(subId) === preview && P.isComputerPreviewUpdate(u) && listener(u));
+    } catch (err) {
+      endComputerPreview(s, subId);
+      throw err;
     }
-    const res = await this.#projectRequest(envId, req);
+    return () => endComputerPreview(s, subId);
+  }
+  sendComputerPreviewInput(id: string, target: P.ComputerPreviewTarget, event: P.ComputerPreviewInputEvent): boolean {
+    const s = this.#s;
+    const d = s.closed || !P.isComputerPreviewTarget(target) || !P.isComputerPreviewInputEvent(event) || target.tool !== "browser" ? undefined : this.getEnvDescriptor(id);
+    if (!d?.online || !d.capabilities.includes("agent-browser")) return false;
+    if (this.isLocalEnv(id)) return this.#l?.computer.sendPreviewInput(target, event) ?? false;
+    const p = s.peers.get(id);
+    if (!isOpenWs(p?.ws) || s.revoked.has(id) || !s.remoteOn || !s.leases.acceptsActive(id, p.lease)) return false;
+    return tryCall(() => sendWsJson(p.ws, { type: "hub.computer_preview_input", target, event }), () => false);
+  }
+
+  async #project<T extends ProjectResultValue>(id: string, req: Exclude<P.ProjectEnvRequest, { action: "revoke" | "cleanup" }>, ok: (r: ProjectResultValue) => boolean, label: string): Promise<T> {
+    this.#assertPiEnv(id);
+    if (this.isLocalEnv(id)) {
+      if (this.#l) return executeLocalProjectAction(this.#l, req, this.#s.localEnvId) as T;
+      if (req.action === "staged_discard") return { discarded: false } as unknown as T;
+      throw new Error(req.action.startsWith("staged_") ? "Local staged workspace service is not enabled" : "Local project environment is not enabled");
+    }
+    const res = await this.#projReq(id, req);
     if (!ok(res)) throw new Error(`Project device returned an invalid ${label}`);
     return res as T;
   }
-
-  listProjectDirectories(envId: string, directory?: string): Promise<P.ProjectDirectoryListing> {
-    return this.#project(envId, { action: "list", ...(directory ? { path: directory } : {}) },
-      (r) => "entries" in r && r.deviceId === envId && Array.isArray(r.entries), "directory list");
+  listProjectDirectories(id: string, directory?: string): Promise<P.ProjectDirectoryListing> {
+    return this.#project(id, { action: "list", ...(directory ? { path: directory } : {}) }, (r) => "entries" in r && r.deviceId === id && Array.isArray(r.entries), "directory list");
   }
-  async authorizeProjectDirectory(envId: string, input: AuthorizeDirectoryInput): Promise<P.ProjectDirectoryGrant> {
-    const grant = await this.#project<P.ProjectDirectoryGrant>(envId, { action: "authorize", ...input },
-      (r) => "directoryId" in r && r.projectId === input.projectId && Boolean(r.workspaceDir) && Number.isSafeInteger(r.revision), "directory grant");
-    this.#revokedProjects.delete(JSON.stringify([envId, input.projectId]));
+  async authorizeProjectDirectory(id: string, input: AuthorizeDirectoryInput): Promise<P.ProjectDirectoryGrant> {
+    const grant = await this.#project<P.ProjectDirectoryGrant>(
+      id, { action: "authorize", ...input },
+      (r) => "directoryId" in r && r.projectId === input.projectId && Boolean(r.workspaceDir) && Number.isSafeInteger(r.revision),
+      "directory grant",
+    );
+    this.#s.revokedProjects.delete(JSON.stringify([id, input.projectId]));
     return grant;
   }
-  prepareStagedWorkspace(envId: string, input: ProjReq<"staged_prepare">): Promise<P.StagedWorkspacePrepareResult> {
-    return this.#project(envId, { action: "staged_prepare", ...input }, (r) => "stagedCwd" in r && typeof r.stagedCwd === "string", "staged prepare result");
+  prepareStagedWorkspace(id: string, input: ProjReq<"staged_prepare">): Promise<P.StagedWorkspacePrepareResult> {
+    return this.#project(id, { action: "staged_prepare", ...input }, (r) => hasTyped(r, "stagedCwd", "string"), "staged prepare result");
   }
-  inspectStagedWorkspaceDiff(envId: string, taskId: string, filePath?: string): Promise<P.StagedWorkspaceDiffDetail> {
-    return this.#project(envId, { action: "staged_diff", taskId, ...(filePath?.trim() ? { filePath: filePath.trim() } : {}) },
-      (r) => "diff" in r && typeof r.diff === "string", "staged diff result");
+  inspectStagedWorkspaceDiff(id: string, taskId: string, filePath?: string): Promise<P.StagedWorkspaceDiffDetail> {
+    return this.#project(id, { action: "staged_diff", taskId, ...(filePath?.trim() ? { filePath: filePath.trim() } : {}) }, (r) => hasTyped(r, "diff", "string"), "staged diff result");
   }
-  applyStagedWorkspaceChanges(envId: string, input: ProjReq<"staged_apply">): Promise<P.StagedWorkspaceApplyResult> {
-    return this.#project(envId, { action: "staged_apply", ...input }, (r) => "cleanedUp" in r && typeof r.cleanedUp === "boolean", "staged apply result");
+  applyStagedWorkspaceChanges(id: string, input: ProjReq<"staged_apply">): Promise<P.StagedWorkspaceApplyResult> {
+    return this.#project(id, { action: "staged_apply", ...input }, (r) => hasTyped(r, "cleanedUp", "boolean"), "staged apply result");
   }
-  discardStagedWorkspace(envId: string, taskId: string, projectId?: string): Promise<{ discarded: boolean }> {
-    return this.#project(envId, { action: "staged_discard", taskId, ...(projectId ? { projectId } : {}) },
-      (r) => "discarded" in r && typeof r.discarded === "boolean", "staged discard result");
+  discardStagedWorkspace(id: string, taskId: string, projectId?: string): Promise<{ discarded: boolean }> {
+    return this.#project(id, { action: "staged_discard", taskId, ...(projectId ? { projectId } : {}) }, (r) => hasTyped(r, "discarded", "boolean"), "staged discard result");
   }
-
-  async revokeProjectDirectory(envId: string, projectId: string): Promise<{ cleanupPending: boolean }> {
-    this.#assertPiEnv(envId);
-    this.#revokedProjects.add(JSON.stringify([envId, projectId]));
-    if (this.isLocalEnv(envId)) {
-      this.#local?.projects.revoke(projectId); this.#local?.stagedWorkspaces.discardProject(projectId);
-      const ext = await this.#local?.externalAgents.stopProject(projectId);
-      const res = await Promise.all([...this.#workerConnections.values()]
-        .filter((e) => e.envId === envId && e.projectId === projectId).map((e) => this.releaseWorkerExecutionEnv(envId, e.cwd)));
-      const rec = this.#local ? await cleanupRecordedExecutions(path.join(this.#local.projects.privateDirectory, "executions"), { projectId }) : false;
+  async revokeProjectDirectory(id: string, projectId: string): Promise<{ cleanupPending: boolean }> {
+    this.#assertPiEnv(id);
+    const s = this.#s;
+    s.revokedProjects.add(JSON.stringify([id, projectId]));
+    if (this.isLocalEnv(id)) {
+      this.#l?.projects.revoke(projectId);
+      this.#l?.stagedWorkspaces.discardProject(projectId);
+      const ext = await this.#l?.externalAgents.stopProject(projectId);
+      const res = await Promise.all([...s.workerConnections.values()].filter((e) => e.envId === id && e.projectId === projectId).map((e) => this.releaseWorkerExecutionEnv(id, e.cwd)));
+      const rec = this.#l ? await cleanupRecordedExecutions(path.join(this.#l.projects.privateDirectory, "executions"), { projectId }) : false;
       return { cleanupPending: Boolean(ext || res.some((r) => r.cleanupPending) || rec) };
     }
-    const s = this.#s;
-    let ids = s.pendingRev.get(envId);
-    if (!ids) s.pendingRev.set(envId, ids = new Set());
+    let ids = s.pRev.get(id);
+    if (!ids) s.pRev.set(id, (ids = new Set()));
     ids.add(projectId);
-    if (abortPeerStreamsIfOffline(s.peers.get(envId), (m) => m.projectId === projectId, "Project execution revoked during disconnect")) {
-      return { cleanupPending: true };
-    }
-    const result = await this.#projectRequest(envId, { action: "revoke", projectId });
-    if (!("cleanupPending" in result) || typeof result.cleanupPending !== "boolean") throw new Error("Invalid project revocation response");
-    if (!result.cleanupPending) ids.delete(projectId);
-    return result;
-  }
-
-  #executionContext(): BridgeExecutionContext {
-    const s = this.#s;
-    return {
-      closed: s.closed, localEnvId: s.localEnvId, localDescriptor: this.#localDescriptor ?? undefined,
-      localConnection: this.#localConnection, localProjects: this.#local?.projects ?? null,
-      localStagedWorkspaces: this.#local?.stagedWorkspaces ?? null, bridgePort: this.#bridgePort,
-      bridgeSecret: this.#bridgeSecret, stdioRelayPath: STDIO_RELAY_PATH, workerEnvIds: this.#options.workerEnvIds,
-      workerNetwork: this.#options.workerNetwork, deviceTokens: s.tokens, revokedProjects: this.#revokedProjects,
-      workerConnections: this.#workerConnections, retiredWorkerConnections: this.#retiredWorkerConnections,
-      cleanupTasks: this.#cleanupTasks, executionTrustMode: s.trustMode,
-      isLocalEnv: (id) => this.isLocalEnv(id), assertPiEnv: (id) => this.#assertPiEnv(id),
-      getEnvDescriptor: (id) => this.getEnvDescriptor(id), hasWsPeer: (id) => s.peers.has(id),
-      getWsPeerDescriptor: (id) => s.peers.get(id)?.descriptor,
-      getWsPeerConnection: (id, mode) => {
-        const peer = s.peers.get(id);
-        if (!peer) return null;
-        if (!P.hasTrustedHostExecutionCapability(peer.descriptor.capabilities)) return peer.connection;
-        let conn = peer.connectionsByMode.get(mode);
-        if (!conn) peer.connectionsByMode.set(mode, conn = this.#relayConn(id, { executionMode: mode }));
-        return conn;
-      },
-      getSandboxProtectedPaths: () => this.#protectedPaths(this.#options.getProtectedPaths),
-      getCoreProtectedPaths: () => this.#protectedPaths(this.#options.getCoreProtectedPaths),
-      getBlockedEnvNames: () => this.#options.getBlockedEnvNames?.() ?? [],
-      abortRemoteStreams: (id, cwd, scratchDir, executionKey) => abortPeerStreamsIfOffline(
-        s.peers.get(id),
-        (m) => m.workspaceDir === cwd && (!scratchDir || m.scratchDir === scratchDir) && (!executionKey || m.executionKey === executionKey),
-        "Worker stopped during disconnect",
-      ),
-      requestRemoteCleanup: async (id, cwd, scratchDir, executionKey) => {
-        const peer = s.peers.get(id), supportsKey = Boolean(peer && P.hasTrustedHostExecutionCapability(peer.descriptor.capabilities));
-        const res = await this.#projectRequest(id, {
-          action: "cleanup", workspaceDir: cwd,
-          ...(scratchDir ? { scratchDir } : {}), ...(supportsKey && executionKey ? { executionKey } : {}),
-        });
-        if (!("cleanupPending" in res) || typeof res.cleanupPending !== "boolean") throw new Error("Invalid Worker cleanup response");
-        return { cleanupPending: res.cleanupPending };
-      },
-    };
+    if (abortPeerStreamsIfOffline(s.peers.get(id), (m) => m.projectId === projectId, "Project execution revoked during disconnect")) return { cleanupPending: true };
+    const result = await this.#projReq(id, { action: "revoke", projectId });
+    if (!hasTyped(result, "cleanupPending", "boolean")) throw new Error("Invalid project revocation response");
+    if (!(result as { cleanupPending: boolean }).cleanupPending) ids.delete(projectId);
+    return result as { cleanupPending: boolean };
   }
 
   listEnvs(): P.EnvNodeDescriptor[] {
-    const out = this.#localDescriptor ? [displayDescriptor(this.#s, this.#localDescriptor)] : [];
-    for (const p of this.#s.peers.values()) out.push(displayDescriptor(this.#s, p.descriptor));
-    return out;
+    return [...(this.#s.localDescriptor ? [this.#s.localDescriptor] : []), ...[...this.#s.peers.values()].map((p) => p.descriptor)].map((d) => displayDescriptor(this.#s, d));
   }
-  getEnvDescriptor(envId: string): P.EnvNodeDescriptor | undefined {
-    if (this.isLocalEnv(envId) && this.#localDescriptor) return displayDescriptor(this.#s, this.#localDescriptor);
-    const peer = this.#s.peers.get(envId);
-    return peer ? displayDescriptor(this.#s, peer.descriptor) : undefined;
+  getEnvDescriptor(id: string): P.EnvNodeDescriptor | undefined {
+    const d = this.isLocalEnv(id) ? this.#s.localDescriptor : this.#s.peers.get(id)?.descriptor;
+    return d ? displayDescriptor(this.#s, d) : undefined;
   }
   setDeviceDisplayName(id: string, name: string | undefined): void {
-    const s = this.#s, resolved = id === "local" ? s.localEnvId : id;
-    if (s.names.get(resolved) === name) return;
-    if (name === undefined) s.names.delete(resolved); else s.names.set(resolved, name);
-    this.#notifyChange();
+    const s = this.#s;
+    const key = id === "local" ? s.localEnvId : id;
+    if (s.names.get(key) === name) return;
+    if (name === undefined) s.names.delete(key);
+    else s.names.set(key, name);
+    this.#notify();
   }
   pickDefaultEnvId(): string {
-    if (this.#localDescriptor?.online) return this.#s.localEnvId;
-    for (const p of this.#s.peers.values()) if (p.descriptor.online && p.descriptor.executionKind !== "native-device") return p.descriptor.id;
-    if (this.#localDescriptor) return this.#s.localEnvId;
-    for (const p of this.#s.peers.values()) if (p.descriptor.executionKind !== "native-device") return p.descriptor.id;
-    throw new Error("No execution environment (kulo-env) is currently registered with Hub");
+    const pi = [...this.#s.peers.values()].filter((p) => p.descriptor.executionKind !== "native-device");
+    const found = (this.#s.localDescriptor?.online ? this.#s.localEnvId : undefined)
+      ?? pi.find((p) => p.descriptor.online)?.descriptor.id
+      ?? (this.#s.localDescriptor ? this.#s.localEnvId : undefined)
+      ?? pi[0]?.descriptor.id;
+    if (!found) throw new Error("No execution environment (kulo-env) is currently registered with Hub");
+    return found;
   }
   protectPaths(paths: readonly string[]): void {
-    let changed = false;
-    for (const p of paths.map(canonicalExecutionPath)) if (!this.#extraProtected.has(p)) { this.#extraProtected.add(p); changed = true; }
-    if (changed) {
-      invalidateAllWorkerConnections(this.#workerConnections, this.#cleanupTasks, (e) => e.executionMode === "sandboxed", this.#retiredWorkerConnections);
-      this.retireIdleWorkerEnvironments();
-    }
+    const prev = this.#xp.size;
+    for (const p of paths.map(canon)) this.#xp.add(p);
+    if (this.#xp.size === prev) return;
+    invalidateAllWorkerConnections(this.#s.workerConnections, this.#s.cleanupTasks, (e) => e.executionMode === "sandboxed", this.#s.retiredWorkerConnections);
+    this.retireIdleWorkerEnvironments();
   }
 
   async close(): Promise<void> {
@@ -737,26 +717,31 @@ export class EnvManager {
     s.closed = true;
     s.relay.close("Env manager closed");
     for (const id of s.previews.keys()) endComputerPreview(s, id, { state: "closed" });
-    s.leases.clear(); this.setAndroidNotificationClassifier(undefined); this.setConnectorHandlers(undefined);
-    this.#local?.notificationSensor?.close();
-    const closedBefore = (what: string) => `Env manager closed before ${what}`;
-    s.rpc.failAll({
-      android: closedBefore("Android operation completed"), androidControl: closedBefore("Android stop was confirmed"),
-      computer: closedBefore("computer-use operation completed"), hostAction: closedBefore("host action completed"),
-      browser: closedBefore("browser operation completed"), externalAgent: "Env manager closed; inspect existing external runs before retrying",
+    s.leases.clear();
+    this.setAndroidNotificationClassifier(undefined);
+    this.setConnectorHandlers(undefined);
+    this.#l?.notificationSensor?.close();
+    const before = (w: string) => `Env manager closed before ${w}`;
+    failRpcMap(s.rpc, {
+      android: before("Android operation completed"), androidControl: before("Android stop was confirmed"),
+      computer: before("computer-use operation completed"), hostAction: before("host action completed"),
+      browser: before("browser operation completed"), externalAgent: "Env manager closed; inspect existing external runs before retrying",
       connector: () => codedErr("Env manager closed", "env_manager_closed"),
     });
-    const localCleanup = Promise.allSettled([
-      this.#local?.browser.close(), this.#local?.computer.close(), this.#local?.hostActions.suspend(), this.#local?.externalAgents.close(),
-    ]);
-    this.invalidateWorkerEnvironments(); await Promise.all(this.#cleanupTasks);
-    s.rpc.channels.project.failAll(closedBefore("project operation completed"));
-    if (this.#pingTimer) { clearInterval(this.#pingTimer); this.#pingTimer = null; }
-    this.#localConnection?.close(); this.#localConnection = null;
-    for (const peer of s.peers.values()) teardownPeer(peer, "Hub shutting down", true, [1001, "Hub shutting down"]);
-    if (this.#bridgeServer) { const srv = this.#bridgeServer; this.#bridgeServer = null; await new Promise<void>((r) => srv.close(() => r())); }
+    const localCleanup = Promise.allSettled([this.#l?.browser.close(), this.#l?.computer.close(), this.#l?.hostActions.suspend(), this.#l?.externalAgents.close()]);
+    this.invalidateWorkerEnvironments();
+    await Promise.all(s.cleanupTasks);
+    s.rpc.project.fail(before("project operation completed"));
+    this.#pingT = clearTimer(this.#pingT);
+    s.localConnection?.close();
+    s.localConnection = null;
+    for (const p of s.peers.values()) teardownPeer(p, "Hub shutting down", true, [1001, "Hub shutting down"]);
+    if (this.#srv) {
+      const srv = this.#srv;
+      this.#srv = null;
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
     if ((await localCleanup).some((r) => r.status === "rejected")) throw new Error("Some owned browser or desktop sessions could not close");
   }
-
-  #notifyChange(): void { this.#options.onChange?.(this.listEnvs()); }
+  #notify() { this.#o.onChange?.(this.listEnvs()); }
 }

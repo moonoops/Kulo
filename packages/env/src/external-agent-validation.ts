@@ -1,12 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  EXTERNAL_AGENT_KINDS, EXTERNAL_AGENT_MCP_TOOL_NAMES, MAIN_BRAIN_MCP_TOOL_NAMES, validateCustomAcpArgs,
-  type ExternalAgentBinding, type ExternalAgentContextUsage, type ExternalAgentInputAttachment,
-  type ExternalAgentKind, type ExternalAgentRequest, type ExternalAgentResponse,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { isValidQuotaProbeResult } from "./external-agent-quota.js";
-import { CTRL_RE, FORBIDDEN, isObj, isSafeId, sha256, V, type Pred } from "./external-agent-rpc.js";
+import * as R from "./external-agent-rpc.js";
 import { canonicalExecutionPath } from "./isolation.js";
 import { isWithinCanonicalDir } from "./platform-fs.js";
 
@@ -15,134 +11,116 @@ export const EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS = 24_000;
 export const EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS = 8;
 
 const IMAGE_MIMES = new Set<ExternalImageMimeType>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const SHA256_RE = /^[a-f0-9]{64}$/;
 const TOKEN_RE = /^[a-zA-Z0-9:_-]{1,128}$/;
-
-const { str: S, optStr: OS, clean: C, bool: B, optBool: OB, fin: F, int: I, oneOf: E, opt: O, list: L, shape: H } = V;
+const { isObj, isSafeId, V } = R;
+const { anyStr: AS, str: S, optStr: OS, clean: C, re: Re, bool: B, optBool: OB, fin: F, int: I, oneOf: E, opt: O, list: L, shape: H } = V;
 const paths = (max = 5000, len = 4096) => L(max, S(len));
-const isKind: Pred = (v) => EXTERNAL_AGENT_KINDS.includes(v as ExternalAgentKind);
-const absClean = (max: number): Pred => (v) => C(max)(v) && path.isAbsolute(v as string);
-const shaStr: Pred = (v) => typeof v === "string" && SHA256_RE.test(v);
-const noNull = (max: number, min = 1): Pred => (v) => S(max, min)(v) && !(v as string).includes("\0");
+const PL = paths();
+const OP = O(PL);
+const OId = O(isSafeId);
+const isKind: R.Pred = E(P.EXTERNAL_AGENT_KINDS);
+const absClean = (max: number): R.Pred => (v) => C(max)(v) && path.isAbsolute(v as string);
+const shaStr = Re(/^[a-f0-9]{64}$/);
+const noNull = (max: number, min = 1): R.Pred => (v) => S(max, min)(v) && !(v as string).includes("\0");
 
-const okBinding = (v: unknown): v is ExternalAgentBinding =>
+const okBinding = (v: unknown): v is P.ExternalAgentBinding =>
   H({ kind: isKind, envId: isSafeId, executable: OS(), agentRef: OS(), cdpUrl: OS() })(v) &&
-  ((v as Record<string, unknown>).acpArgs === undefined ||
-    ((v as Record<string, unknown>).kind === "acp" && validateCustomAcpArgs((v as Record<string, unknown>).acpArgs).ok));
-
+  ((v as R.RpcValue).acpArgs === undefined || ((v as R.RpcValue).kind === "acp" && P.validateCustomAcpArgs((v as R.RpcValue).acpArgs).ok));
 const okDiff = H({
-  hasChanges: B, truncated: B, unifiedPreview: S(64_000, 0),
-  added: paths(), modified: paths(), deleted: paths(), conflictFiles: paths(),
-  emptyDirsAdded: O(paths()), emptyDirsDeleted: O(paths()), modeChanged: O(paths()),
-  sensitivePaths: O(paths()), autoExecPaths: O(paths()),
+  hasChanges: B, truncated: B, unifiedPreview: S(64_000, 0), added: PL, modified: PL, deleted: PL, conflictFiles: PL,
+  emptyDirsAdded: OP, emptyDirsDeleted: OP, modeChanged: OP, sensitivePaths: OP, autoExecPaths: OP,
 });
 const okReportFile = H({
   originalPath: S(4096), snapshotPath: S(4096), name: OS(240), mimeType: OS(120),
   caption: OS(500), size: I(0, 25 * 1024 * 1024), sha256: shaStr,
 });
 const okReport = H({
-  reportId: isSafeId, state: E(["progress", "blocked", "ready", "failed"]), summary: S(4000),
+  reportId: isSafeId, state: E("progress blocked ready failed"), summary: S(4000),
   deliverable: O(S(60_000, 0)), question: O(S(2000, 0)), files: O(L(16, okReportFile)), at: F(),
 });
 const okAttach = H({
-  id: OS(200), name: C(240), mimeType: C(120), path: absClean(4096),
-  size: O(I(0, 50 * 1024 * 1024)), sha256: O(shaStr),
+  id: OS(200), name: C(240), mimeType: C(120), path: absClean(4096), size: O(I(0, 50 * 1024 * 1024)), sha256: O(shaStr),
 }, true);
 const okMainBrain = H({
-  mode: (v) => v === "main_brain", conversationId: I(0),
-  turnToken: (v) => typeof v === "string" && TOKEN_RE.test(v) && !FORBIDDEN.has(v),
-  systemPromptAppend: O(noNull(64_000, 0)),
-  agentName: (v) => typeof v === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(v) && !FORBIDDEN.has(v),
+  mode: (v) => v === "main_brain", conversationId: I(0), turnToken: Re(TOKEN_RE, true),
+  systemPromptAppend: O(noNull(64_000, 0)), agentName: Re(/^[a-zA-Z0-9_-]{1,64}$/, true),
 }, true);
+const okToolBase = H({ requestId: Re(/^[a-f0-9]{32}$/), runId: AS, taskId: AS, runEpoch: I(), cwd: AS, allowSubagents: B, args: isObj });
 
-export function isValidExternalContextUsage(v: unknown): v is ExternalAgentContextUsage {
+export function isValidExternalContextUsage(v: unknown): v is P.ExternalAgentContextUsage {
   return H({ usedTokens: F(0), contextWindow: O(F(0, Infinity, true)), percent: O(F(0, 100)), updatedAt: F(0, Infinity, true) }, true)(v) &&
-    ((v as Record<string, unknown>).percent === undefined || (v as Record<string, unknown>).contextWindow !== undefined);
+    ((v as R.RpcValue).percent === undefined || (v as R.RpcValue).contextWindow !== undefined);
 }
-
 export function isValidExternalToolRequestMessage(msg: unknown, rawBytes?: number): boolean {
-  if (!isObj(msg) || (rawBytes !== undefined && rawBytes > 130_000)) return false;
-  if (!H({
-    requestId: (v) => typeof v === "string" && /^[a-f0-9]{32}$/.test(v),
-    runId: (v) => typeof v === "string", taskId: (v) => typeof v === "string",
-    runEpoch: (v) => typeof v === "number" && Number.isSafeInteger(v),
-    cwd: (v) => typeof v === "string", allowSubagents: B, args: isObj,
-  })(msg)) return false;
-  if (msg.scopeKind === "main") {
-    return E(MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) &&
-      typeof msg.turnToken === "string" && TOKEN_RE.test(msg.turnToken);
-  }
+  if (!isObj(msg) || (rawBytes !== undefined && rawBytes > 130_000) || !okToolBase(msg)) return false;
+  if (msg.scopeKind === "main") return E(P.MAIN_BRAIN_MCP_TOOL_NAMES)(msg.name) && I(0)(msg.conversationId) && Re(TOKEN_RE)(msg.turnToken);
   return (msg.scopeKind === undefined || msg.scopeKind === "ticket") &&
-    msg.conversationId === undefined && msg.turnToken === undefined && E(EXTERNAL_AGENT_MCP_TOOL_NAMES)(msg.name);
+    msg.conversationId === undefined && msg.turnToken === undefined && E(P.EXTERNAL_AGENT_MCP_TOOL_NAMES)(msg.name);
 }
 
-const req = (f: Record<string, Pred>) => H({ operation: S(16), ...f }, true);
-const REQ_SPECS: Record<string, Pred> = {
+const req = (f: Record<string, R.Pred>) => H({ operation: S(16), ...f }, true);
+const runReq = (f: Record<string, R.Pred> = {}) => req({ runId: isSafeId, ...f });
+const REQ_SPECS: Record<string, R.Pred> = {
   detect: req({ kind: isKind, executable: OS() }),
   probe: req({ binding: okBinding, modelId: OS(512) }),
   quota: req({ binding: okBinding }),
   diff: req({ taskId: isSafeId, filePath: OS(4096) }),
-  apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: O(isSafeId), grantRevision: O(I(1)), allowConflicts: OB, paths: O(L(2000, noNull(4096))) }),
-  inspect: req({ runId: isSafeId, afterSequence: O(I(0)), compact: OB, ackReportIds: O(L(32, isSafeId)) }),
-  cancel: req({ runId: isSafeId }),
-  close: req({ runId: isSafeId, discardStaged: OB }),
-  steer: req({ runId: isSafeId, prompt: noNull(256_000), attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)) }),
-  respond: req({ runId: isSafeId, permissionId: isSafeId, choiceId: noNull(200) }),
+  apply: req({ taskId: isSafeId, projectId: isSafeId, directoryId: OId, grantRevision: O(I(1)), allowConflicts: OB, paths: O(L(2000, noNull(4096))) }),
+  inspect: runReq({ afterSequence: O(I(0)), compact: OB, ackReportIds: O(L(32, isSafeId)) }),
+  cancel: runReq(),
+  close: runReq({ discardStaged: OB }),
+  steer: runReq({ prompt: noNull(256_000), attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)) }),
+  respond: runReq({ permissionId: isSafeId, choiceId: noNull(200) }),
   run: req({
     binding: okBinding, taskId: isSafeId, runEpoch: I(0), requestId: isSafeId, prompt: S(256_000, 0),
     developerInstructions: O(noNull(EXTERNAL_DEVELOPER_INSTRUCTIONS_MAX_CHARS, 0)),
     attachments: O(L(EXTERNAL_INPUT_ATTACHMENTS_MAX_ITEMS, okAttach)),
-    cwd: absClean(8192), workspaceMode: O(E(["staged", "direct", "read_only"])),
-    modelId: OS(512), thinkingLevel: OS(512), serviceTier: OS(128), sessionId: OS(512),
-    readOnly: B, allowSubagents: B, taskTools: OB, hasConnections: OB, memoryEnabled: OB,
-    memoryMode: O(E(["hindsight", "builtin"])), projectId: O(isSafeId), directoryId: O(isSafeId),
+    cwd: absClean(8192), workspaceMode: O(E("staged direct read_only")), modelId: OS(512), thinkingLevel: OS(512),
+    serviceTier: OS(128), sessionId: OS(512), readOnly: B, allowSubagents: B, taskTools: OB, hasConnections: OB,
+    memoryEnabled: OB, memoryMode: O(E("hindsight builtin")), projectId: OId, directoryId: OId,
     grantRevision: O(I(1)), timeoutMs: I(1000, 86_400_000),
     mcpServers: O((v) => Array.isArray(v) && v.length === 0), mainBrain: O(okMainBrain),
   }),
 };
-
-export const isExternalAgentRequest = (v: unknown): v is ExternalAgentRequest =>
+export const isExternalAgentRequest = (v: unknown): v is P.ExternalAgentRequest =>
   isObj(v) && typeof v.operation === "string" && Boolean(REQ_SPECS[v.operation]?.(v));
 
 const okModel = H({
-  id: S(4096), name: S(4096, 0), isDefault: OB, effortCapability: O(E(["unknown", "unsupported", "supported"])),
+  id: S(4096), name: S(4096, 0), isDefault: OB, effortCapability: O(E("unknown unsupported supported")),
   defaultServiceTier: O(S(128)), efforts: O(L(32, S(64))),
   serviceTiers: O(L(32, H({ id: S(64), name: O(S(128, 0)), description: O(S(512, 0)) }))),
 });
 const okDetection = H({
-  kind: isKind, installed: B, desktopAppInstalled: OB,
-  authenticated: (v) => v === null || typeof v === "boolean",
+  kind: isKind, installed: B, desktopAppInstalled: OB, authenticated: (v) => v === null || typeof v === "boolean",
   executable: OS(), version: OS(200), error: OS(4000), models: L(1000, okModel),
-  capabilities: H({ resume: B, cancel: B, models: B, permissions: B, collaboration: B, terminalEvidence: E(["native", "observed", "none"]) }),
+  capabilities: H({ resume: B, cancel: B, models: B, permissions: B, collaboration: B, terminalEvidence: E("native observed none") }),
 });
 const okRun = H({
-  id: isSafeId, taskId: isSafeId, runEpoch: I(0), kind: isKind,
-  state: E(["starting", "running", "waiting", "completed", "failed", "cancelled", "uncertain"]),
-  text: S(256_000, 0), streamingThinking: O(S(128_000, 0)),
-  events: (v) => Array.isArray(v) && v.length <= 401,
+  id: isSafeId, taskId: isSafeId, runEpoch: I(0), kind: isKind, state: E("starting running waiting completed failed cancelled uncertain"),
+  text: S(256_000, 0), streamingThinking: O(S(128_000, 0)), events: (v) => Array.isArray(v) && v.length <= 401,
   permissions: L(64, H({ id: isSafeId, title: S(4000, 0), choices: L(20, H({ id: S(200), label: S(500, 0) }), 1) })),
-  nextSequence: I(1), quiescent: OB, sessionId: OS(512), stagedCwd: OS(8192), scratchNotesDir: OS(8192),
-  stagedDiff: O(okDiff), uncertainReason: O(E(["timeout", "disconnect", "env_restart", "closed"])),
-  phase: O(E(["starting", "investigating", "editing", "verifying", "responding", "waiting_permission"])),
-  touchedFiles: O(paths(25, 1024)),
-  readOnlyViolation: O(H({ mutatedPaths: paths(50), totalCount: I(1), discardedFromClone: B })),
+  nextSequence: I(1), quiescent: OB, sessionId: OS(512), stagedCwd: OS(8192), scratchNotesDir: OS(8192), stagedDiff: O(okDiff),
+  uncertainReason: O(E("timeout disconnect env_restart closed")),
+  phase: O(E("starting investigating editing verifying responding waiting_permission")),
+  touchedFiles: O(paths(25, 1024)), readOnlyViolation: O(H({ mutatedPaths: paths(50), totalCount: I(1), discardedFromClone: B })),
   pendingReports: O(L(16, okReport)), latestQuota: O(isValidQuotaProbeResult),
   contextUsage: O(isValidExternalContextUsage), activeSessionMode: OS(128), error: OS(4000),
 });
-const okEvType = E(["message", "thought", "tool", "permission", "state", "error"]);
+const okEvType = E("message thought tool permission state error");
+const okQuotaResp = H({ type: S(16), quota: isValidQuotaProbeResult }, true);
+const okApplyResp = H({ cleanedUp: B, appliedAdded: PL, appliedModified: PL, appliedDeleted: PL });
 
-export function isExternalAgentResponse(v: unknown): v is ExternalAgentResponse {
+export function isExternalAgentResponse(v: unknown): v is P.ExternalAgentResponse {
   if (!isObj(v)) return false;
   if (v.type === "detection") return okDetection(v.detection);
-  if (v.type === "quota") return H({ type: S(16), quota: isValidQuotaProbeResult }, true)(v);
+  if (v.type === "quota") return okQuotaResp(v);
   if (v.type === "diff") return isObj(v.diff) && S(256_000, 0)(v.diff.diff) && OS(4096)(v.diff.filteredPath) && okDiff(v.diff);
-  if (v.type === "apply") return H({ cleanedUp: B, appliedAdded: paths(), appliedModified: paths(), appliedDeleted: paths() })(v.applied);
+  if (v.type === "apply") return okApplyResp(v.applied);
   if (v.type !== "run" || !okRun(v.run)) return false;
-  const r = v.run as Record<string, unknown>;
+  const r = v.run as R.RpcValue;
   let prev = 0;
   for (const ev of r.events as unknown[]) {
-    if (!isObj(ev) || !I(prev + 1, Number(r.nextSequence) - 1)(ev.sequence) || !F()(ev.at) ||
-      !okEvType(ev.type) || !S(16_000, 0)(ev.text)) return false;
+    if (!isObj(ev) || !I(prev + 1, Number(r.nextSequence) - 1)(ev.sequence) || !F()(ev.at) || !okEvType(ev.type) || !S(16_000, 0)(ev.text)) return false;
     prev = Number(ev.sequence);
   }
   return true;
@@ -153,99 +131,96 @@ export function normalizeExternalImageMimeType(raw: string): ExternalImageMimeTy
   const n = c === "image/jpg" ? "image/jpeg" : c;
   return IMAGE_MIMES.has(n as ExternalImageMimeType) ? (n as ExternalImageMimeType) : undefined;
 }
+export const prependKuloInstructions = (dev: string | undefined, prompt: string): string =>
+  dev?.trim() ? `<kulo_instructions>\n${dev.trim()}\n</kulo_instructions>\n\n${prompt}` : prompt;
 
-export function prependKuloInstructions(developerInstructions: string | undefined, prompt: string): string {
-  const t = developerInstructions?.trim();
-  return t ? `<kulo_instructions>\n${t}\n</kulo_instructions>\n\n${prompt}` : prompt;
-}
-
-export interface ResolvedExternalImage {
-  name: string; mimeType: ExternalImageMimeType; path: string; size: number; base64?: string;
-}
+export interface ResolvedExternalImage { name: string; mimeType: ExternalImageMimeType; path: string; size: number; base64?: string; }
 
 function hasSymlinkUnderRoot(rawPath: string, expectedDir: string): boolean {
-  const root = path.resolve(expectedDir), rel = path.relative(root, path.resolve(rawPath));
-  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const root = path.resolve(expectedDir);
+  const rel = R.relUnder(root, path.resolve(rawPath));
+  if (!rel) return false;
   let cur = root;
   for (const seg of rel.split(path.sep)) {
     cur = path.join(cur, seg);
-    try { if (fs.lstatSync(cur).isSymbolicLink()) return true; } catch { return true; }
+    if (R.tryOr(() => fs.lstatSync(cur).isSymbolicLink(), true)) return true;
   }
   return false;
 }
 
 /** Runtime-only attachment resolution rejecting symlinks before containment and verifying fd size/sha256. */
 export function resolveSafeExternalImages(opts: {
-  attachments?: readonly ExternalAgentInputAttachment[]; expectedInputsDir?: string;
-  overlapsProtected?: (canonicalPath: string) => boolean;
-  maxCount: number; maxFileBytes: number; maxTotalBytes: number; readBytes: boolean;
-  onSkip?: (reason: string) => void;
+  attachments?: readonly P.ExternalAgentInputAttachment[]; expectedInputsDir?: string;
+  overlapsProtected?: (canonicalPath: string) => boolean; maxCount: number; maxFileBytes: number;
+  maxTotalBytes: number; readBytes: boolean; onSkip?: (reason: string) => void;
 }): ResolvedExternalImage[] {
   const { attachments, expectedInputsDir: dir, overlapsProtected, maxCount, maxFileBytes, maxTotalBytes, readBytes, onSkip } = opts;
-  if (!attachments?.length || !dir || maxCount <= 0 || !fs.existsSync(dir)) return [];
-  let root: string;
-  try { root = canonicalExecutionPath(dir); } catch { return []; }
-
-  const out: ResolvedExternalImage[] = [], seen = new Set<string>();
+  const root = attachments?.length && dir && maxCount > 0 && fs.existsSync(dir) ? R.tryOr(() => canonicalExecutionPath(dir), "") : "";
+  if (!root) return [];
+  const out: ResolvedExternalImage[] = [];
+  const seen = new Set<string>();
   let total = 0;
-  for (const item of attachments) {
-    const mimeType = normalizeExternalImageMimeType(item.mimeType);
-    if (!mimeType) continue;
-    const skip = (m: string) => onSkip?.(`Skipped image "${item.name}": ${m}`);
-    if (out.length >= maxCount) { skip(`max ${maxCount} inline images`); continue; }
-    if (!path.isAbsolute(item.path) || CTRL_RE.test(item.path)) { skip("invalid path"); continue; }
-    let canon: string;
-    try {
+  const loadOne = (item: P.ExternalAgentInputAttachment, mimeType: ExternalImageMimeType): ResolvedExternalImage | string | undefined => {
+    if (out.length >= maxCount) return `max ${maxCount} inline images`;
+    if (!path.isAbsolute(item.path) || R.CTRL_RE.test(item.path)) return "invalid path";
+    const canon = R.tryOr(() => {
       const st0 = fs.lstatSync(item.path);
-      if (!st0.isFile() || st0.isSymbolicLink() || hasSymlinkUnderRoot(item.path, dir)) { skip("symlinks or non-files disallowed"); continue; }
-      canon = canonicalExecutionPath(item.path);
-    } catch { skip("file unavailable"); continue; }
-    if (!isWithinCanonicalDir(canon, root) || overlapsProtected?.(canon)) { skip("outside authorized task inputs"); continue; }
-    if (seen.has(canon)) continue;
+      return !st0.isFile() || st0.isSymbolicLink() || hasSymlinkUnderRoot(item.path, dir!) ? null : canonicalExecutionPath(item.path);
+    }, undefined);
+    if (canon === undefined) return "file unavailable";
+    if (canon === null) return "symlinks or non-files disallowed";
+    if (!isWithinCanonicalDir(canon, root) || overlapsProtected?.(canon)) return "outside authorized task inputs";
+    if (seen.has(canon)) return undefined;
     let fd: number | undefined;
     try {
       fd = fs.openSync(canon, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       const st = fs.fstatSync(fd);
-      if (!st.isFile() || st.size <= 0) { skip("empty or non-file"); continue; }
-      if (item.size !== undefined && st.size !== item.size) { skip("size mismatch"); continue; }
-      if (st.size > maxFileBytes || total + st.size > maxTotalBytes) { skip("exceeds byte budget"); continue; }
+      if (!st.isFile() || st.size <= 0) return "empty or non-file";
+      if (item.size !== undefined && st.size !== item.size) return "size mismatch";
+      if (st.size > maxFileBytes || total + st.size > maxTotalBytes) return "exceeds byte budget";
       let base64: string | undefined;
       if (readBytes || item.sha256) {
-        const buf = Buffer.alloc(st.size);
-        let off = 0;
-        for (let n = 1; off < st.size && n > 0; off += n) n = fs.readSync(fd, buf, off, st.size - off, off);
-        if (off !== st.size) { skip("truncated read"); continue; }
-        if (item.sha256 && sha256(buf) !== item.sha256) { skip("digest mismatch"); continue; }
+        const buf = fs.readFileSync(fd);
+        if (buf.length !== st.size) return "truncated read";
+        if (item.sha256 && R.sha256(buf) !== item.sha256) return "digest mismatch";
         if (readBytes) base64 = buf.toString("base64");
       }
-      seen.add(canon); total += st.size;
-      out.push({ name: item.name, mimeType, path: canon, size: st.size, ...(base64 !== undefined ? { base64 } : {}) });
-    } catch { skip("unreadable"); }
-    finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } } }
+      seen.add(canon);
+      total += st.size;
+      return R.defined({ name: item.name, mimeType, path: canon, size: st.size, base64 });
+    } catch {
+      return "unreadable";
+    } finally {
+      if (fd !== undefined) R.ignore(() => fs.closeSync(fd!));
+    }
+  };
+  for (const item of attachments!) {
+    const mimeType = normalizeExternalImageMimeType(item.mimeType);
+    if (!mimeType) continue;
+    const res = loadOne(item, mimeType);
+    if (typeof res === "string") onSkip?.(`Skipped image "${item.name}": ${res}`);
+    else if (res) out.push(res);
   }
   return out;
 }
 
 export const resolveDriverImages = (
-  ctx: { attachments?: readonly ExternalAgentInputAttachment[]; inputsDir?: string; overlapsProtected?: (p: string) => boolean; event: (t: "state", m: string) => void },
+  ctx: { attachments?: readonly P.ExternalAgentInputAttachment[]; inputsDir?: string; overlapsProtected?: (p: string) => boolean; event: (t: "state", m: string) => void },
   maxFileBytes: number, maxTotalBytes: number, readBytes: boolean,
-): ResolvedExternalImage[] => resolveSafeExternalImages({
-  attachments: ctx.attachments, expectedInputsDir: ctx.inputsDir, overlapsProtected: ctx.overlapsProtected,
-  maxCount: 4, maxFileBytes, maxTotalBytes, readBytes, onSkip: (r) => ctx.event("state", r),
-});
+): ResolvedExternalImage[] =>
+  resolveSafeExternalImages({
+    attachments: ctx.attachments, expectedInputsDir: ctx.inputsDir, overlapsProtected: ctx.overlapsProtected,
+    maxCount: 4, maxFileBytes, maxTotalBytes, readBytes, onSkip: (r) => ctx.event("state", r),
+  });
 
 export function buildAcpPromptBlocks(opts: {
-  promptText: string; supportsImage: boolean; attachments?: readonly ExternalAgentInputAttachment[];
+  promptText: string; supportsImage: boolean; attachments?: readonly P.ExternalAgentInputAttachment[];
   expectedInputsDir?: string; overlapsProtected?: (canonicalPath: string) => boolean; onSkip?: (reason: string) => void;
 }): Array<Record<string, unknown>> {
-  const blocks: Array<Record<string, unknown>> = [{ type: "text", text: opts.promptText }];
-  if (opts.supportsImage && opts.attachments?.length) {
-    for (const img of resolveDriverImages({
-      attachments: opts.attachments, inputsDir: opts.expectedInputsDir, overlapsProtected: opts.overlapsProtected,
-      event: (_t, r) => opts.onSkip?.(r),
-    }, 3 * 1024 * 1024, 4 * 1024 * 1024, true)) {
-      blocks.push({ type: "image", mimeType: img.mimeType, data: img.base64! });
-    }
-  }
-  return blocks;
+  const imgs = opts.supportsImage && opts.attachments?.length
+    ? resolveSafeExternalImages({
+      attachments: opts.attachments, expectedInputsDir: opts.expectedInputsDir, overlapsProtected: opts.overlapsProtected,
+      maxCount: 4, maxFileBytes: 3 * 1024 * 1024, maxTotalBytes: 4 * 1024 * 1024, readBytes: true, onSkip: opts.onSkip,
+    }) : [];
+  return [{ type: "text", text: opts.promptText }, ...imgs.map((img) => ({ type: "image", mimeType: img.mimeType, data: img.base64! }))];
 }

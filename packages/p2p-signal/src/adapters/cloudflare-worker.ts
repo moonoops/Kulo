@@ -1,50 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-import {
-  BaseCloudflareAttestStore, callDoRpc, checkStateTime, createIsolateCache,
-  executeBaseAuthDoCommand, parseDoRpcRequest, parseSealKeyRing, runTemporaryExpiryAlarm,
-  type AdvanceAssertionResult, type BaseAuthDoCommand, type CfDurableObjectNamespace,
-  type CfDurableObjectState as BaseCfDoState, type CfDurableObjectStub, type CfExecutionContext,
-  type RateLimitResult, type SaveAttestResult, type SealKeyRing, type TemporaryEntry,
-} from "@kulo/edge-core";
-import {
-  createSignalHandler, evaluatePairingSlots, parseSignalSettings,
-  type PairingSlotEntry, type ParsedSignalSettings, type SignalAttestKeyRecord,
-  type SignalAuthStateStore, type SignalEnvironment, type SignalHandlerDeps, type SignalRoomBroker,
-} from "../core/handler.js";
-import {
-  SignalRoomEngine, type ConnectPeerParams, type PairingJoinOutcome, type PersistedPairingSession,
-  type RoomRevokeCommand, type RoomRevokeResult, type SignalRoomStorageTx, type SignalWebSocket,
-} from "../core/room-engine.js";
-import { parseIceServersJson, resolveIceConfig, type SignalBundleId, type SignalEnv, type SignalPlatform } from "../core/schema.js";
+import * as E from "@kulo/edge-core";
+import * as H from "../core/handler.js";
+import * as R from "../core/room-engine.js";
+import * as S from "../core/schema.js";
 
-export type { CfDurableObjectNamespace, CfDurableObjectStub, CfExecutionContext };
-export interface CfWebSocket extends SignalWebSocket { accept(): void }
+export type { CfDurableObjectNamespace, CfDurableObjectStub, CfExecutionContext } from "@kulo/edge-core";
+export interface CfWebSocket extends R.SignalWebSocket { accept(): void }
 export interface CfWebSocketPair { 0: CfWebSocket; 1: CfWebSocket }
 export interface CfWebSocketRequestResponsePair { readonly request: string; readonly response: string }
-export interface CfDurableObjectState extends BaseCfDoState {
+export interface CfDurableObjectState extends E.CfDurableObjectState {
   acceptWebSocket?(ws: CfWebSocket, tags?: string[]): void;
   getWebSockets?(tag?: string): CfWebSocket[];
   setWebSocketAutoResponse?(pair?: CfWebSocketRequestResponsePair): void;
 }
-export interface CloudflareSignalWorkerEnv extends SignalEnvironment {
-  SIGNAL_AUTH: CfDurableObjectNamespace; SIGNAL_ROOM: CfDurableObjectNamespace;
+export interface CloudflareSignalWorkerEnv extends H.SignalEnvironment {
+  SIGNAL_AUTH: E.CfDurableObjectNamespace; SIGNAL_ROOM: E.CfDurableObjectNamespace;
 }
-
 declare const WebSocketPair: (new () => CfWebSocketPair) | undefined;
 declare const WebSocketRequestResponsePair: (new (request: string, response: string) => CfWebSocketRequestResponsePair) | undefined;
 
 type AuthCommand =
-  | BaseAuthDoCommand<SignalEnv, SignalPlatform, SignalBundleId>
+  | E.BaseAuthDoCommand<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>
   | { op: "consumeOneTimeNonce"; now: number; expiresAt: number }
-  | { op: "nextDeviceGrantGeneration"; keyId: string; env: SignalEnv; platform: SignalPlatform; bundleId: SignalBundleId; now: number }
+  | { op: "nextDeviceGrantGeneration"; keyId: string; env: S.SignalEnv; platform: S.SignalPlatform; bundleId: S.SignalBundleId; now: number }
   | { op: "acquirePairingSlot"; sessionId: string; maxConcurrent: number; expiresAt: number; now: number }
   | { op: "releasePairingSlot"; sessionId: string; now: number };
-
 type RoomCommand =
-  | { op: "initPairingSession"; session: Omit<PersistedPairingSession, "clientJoined"> }
+  | { op: "initPairingSession"; session: Omit<R.PersistedPairingSession, "clientJoined"> }
   | { op: "joinPairingSession"; inviteProof: string; deviceHash: string; now: number }
   | { op: "cancelPairingSession"; expectedHubId: string; now: number }
-  | { op: "revoke"; command: RoomRevokeCommand; now: number };
+  | { op: "revoke"; command: R.RoomRevokeCommand; now: number };
 
 const AUTH_RPC_URL = "https://signal-auth.invalid/operation";
 const ROOM_RPC_URL = "https://signal-room.invalid/operation";
@@ -52,226 +37,160 @@ const ROOM_WS_URL = "https://signal-room.invalid/ws";
 const INTERNAL_PEER_HEADER = "x-kulo-signal-peer";
 const RPC_LIMIT = 16_384;
 const UNAVAILABLE = "signal_state_unavailable";
-
-type AuthRpcResult =
-  | void | boolean | number | SignalAttestKeyRecord | SaveAttestResult | AdvanceAssertionResult | RateLimitResult;
+type AuthRpcResult = void | boolean | number | H.SignalAttestKeyRecord | E.SaveAttestResult | E.AdvanceAssertionResult | E.RateLimitResult;
 
 export class CloudflareSignalAuthStore
-  extends BaseCloudflareAttestStore<SignalEnv, SignalPlatform, SignalBundleId>
-  implements SignalAuthStateStore {
-  constructor(objects: CfDurableObjectNamespace) { super(objects, AUTH_RPC_URL, RPC_LIMIT, UNAVAILABLE); }
-  consumeOneTimeNonce(namespace: string, nonce: string, expiresAt: number, now: number): Promise<boolean> {
-    return this.callRpc(`nonce:${namespace}:${nonce}`, { op: "consumeOneTimeNonce", expiresAt, now });
+  extends E.BaseCloudflareAttestStore<S.SignalEnv, S.SignalPlatform, S.SignalBundleId>
+  implements H.SignalAuthStateStore {
+  constructor(objects: E.CfDurableObjectNamespace) { super(objects, AUTH_RPC_URL, RPC_LIMIT, UNAVAILABLE); }
+  consumeOneTimeNonce(ns: string, n: string, expiresAt: number, now: number) { return this.callRpc<boolean>(`nonce:${ns}:${n}`, { op: "consumeOneTimeNonce", expiresAt, now }); }
+  nextDeviceGrantGeneration(keyId: string, env: S.SignalEnv, platform: S.SignalPlatform, bundleId: S.SignalBundleId, now: number) {
+    return this.callRpc<number>(`key:${keyId}`, { op: "nextDeviceGrantGeneration", keyId, env, platform, bundleId, now });
   }
-  nextDeviceGrantGeneration(keyId: string, env: SignalEnv, platform: SignalPlatform, bundleId: SignalBundleId, now: number): Promise<number> {
-    return this.callRpc(`key:${keyId}`, { op: "nextDeviceGrantGeneration", keyId, env, platform, bundleId, now });
+  acquirePairingSlot(ipHash: string, sessionId: string, maxConcurrent: number, expiresAt: number, now: number) {
+    return this.callRpc<E.RateLimitResult>(`pairing-slots:${ipHash}`, { op: "acquirePairingSlot", sessionId, maxConcurrent, expiresAt, now });
   }
-  acquirePairingSlot(ipHash: string, sessionId: string, maxConcurrent: number, expiresAt: number, now: number): Promise<RateLimitResult> {
-    return this.callRpc(`pairing-slots:${ipHash}`, { op: "acquirePairingSlot", sessionId, maxConcurrent, expiresAt, now });
-  }
-  releasePairingSlot(ipHash: string, sessionId: string, now: number): Promise<void> {
-    return this.callRpc(`pairing-slots:${ipHash}`, { op: "releasePairingSlot", sessionId, now });
-  }
+  releasePairingSlot(ipHash: string, sessionId: string, now: number) { return this.callRpc<void>(`pairing-slots:${ipHash}`, { op: "releasePairingSlot", sessionId, now }); }
 }
 
-export class CloudflareSignalRoomBroker implements SignalRoomBroker {
-  constructor(private readonly objects: CfDurableObjectNamespace) {}
-  #call<T>(shard: string, command: RoomCommand): Promise<T> {
-    return callDoRpc<T>(this.objects, shard, ROOM_RPC_URL, command, { rpcLimit: RPC_LIMIT, unavailableError: UNAVAILABLE });
-  }
-  initPairingSession(sessionId: string, session: Omit<PersistedPairingSession, "clientJoined">): Promise<void> {
-    return this.#call(`pair:${sessionId}`, { op: "initPairingSession", session });
-  }
-  joinPairingSession(sessionId: string, inviteProof: string, deviceHash: string, now: number): Promise<PairingJoinOutcome> {
-    return this.#call(`pair:${sessionId}`, { op: "joinPairingSession", inviteProof, deviceHash, now });
-  }
-  cancelPairingSession(sessionId: string, expectedHubId: string, now: number): Promise<boolean> {
-    return this.#call(`pair:${sessionId}`, { op: "cancelPairingSession", expectedHubId, now });
-  }
-  revokeRoom(roomId: string, command: RoomRevokeCommand, now: number): Promise<RoomRevokeResult> {
-    return this.#call(`room:${roomId}`, { op: "revoke", command, now });
-  }
-  upgradeWebSocket(_request: Request, peer: ConnectPeerParams): Promise<Response> {
+export class CloudflareSignalRoomBroker implements H.SignalRoomBroker {
+  constructor(private readonly objects: E.CfDurableObjectNamespace) {}
+  #call<T>(shard: string, cmd: RoomCommand) { return E.callDoRpc<T>(this.objects, shard, ROOM_RPC_URL, cmd, { rpcLimit: RPC_LIMIT, unavailableError: UNAVAILABLE }); }
+  initPairingSession(sid: string, session: Omit<R.PersistedPairingSession, "clientJoined">) { return this.#call<void>(`pair:${sid}`, { op: "initPairingSession", session }); }
+  joinPairingSession(sid: string, inviteProof: string, deviceHash: string, now: number) { return this.#call<R.PairingJoinOutcome>(`pair:${sid}`, { op: "joinPairingSession", inviteProof, deviceHash, now }); }
+  cancelPairingSession(sid: string, expectedHubId: string, now: number) { return this.#call<boolean>(`pair:${sid}`, { op: "cancelPairingSession", expectedHubId, now }); }
+  revokeRoom(roomId: string, command: R.RoomRevokeCommand, now: number) { return this.#call<R.RoomRevokeResult>(`room:${roomId}`, { op: "revoke", command, now }); }
+  upgradeWebSocket(_req: Request, peer: R.ConnectPeerParams): Promise<Response> {
     const stub = this.objects.get(this.objects.idFromName(`${peer.kind === "pairing" ? "pair" : "room"}:${peer.roomId}`));
-    return stub.fetch(new Request(ROOM_WS_URL, {
-      method: "GET", headers: new Headers({ upgrade: "websocket", [INTERNAL_PEER_HEADER]: JSON.stringify(peer) }),
-    }));
+    return stub.fetch(new Request(ROOM_WS_URL, { method: "GET", headers: { upgrade: "websocket", [INTERNAL_PEER_HEADER]: JSON.stringify(peer) } }));
   }
 }
 
-interface PairingSlotStorage extends TemporaryEntry { entries: PairingSlotEntry[] }
-
+interface PairingSlotStorage extends E.TemporaryEntry { entries: H.PairingSlotEntry[] }
 /** SQLite-backed DO sharded by challenge, keyId, nonce, rate bucket, or IP pairing slot. */
 export class SignalAuthDurableObject {
   constructor(private readonly ctx: CfDurableObjectState, _env?: CloudflareSignalWorkerEnv) {}
-
-  async fetch(request: Request): Promise<Response> {
-    const parsed = await parseDoRpcRequest<AuthCommand>(request, AUTH_RPC_URL, RPC_LIMIT);
-    if (!parsed.ok) return new Response(null, { status: parsed.status });
-    return Response.json({ value: (await this.ctx.storage.transaction(tx => this.#execute(tx, parsed.command))) ?? null });
-  }
-
-  async #execute(tx: SignalRoomStorageTx, cmd: AuthCommand): Promise<AuthRpcResult> {
-    if ("now" in cmd) checkStateTime(cmd.now);
+  fetch(request: Request) { return E.handleDoRpc<AuthCommand>(request, AUTH_RPC_URL, RPC_LIMIT, cmd => this.ctx.storage.transaction(tx => this.#exec(tx, cmd))); }
+  async #exec(tx: R.SignalRoomStorageTx, cmd: AuthCommand): Promise<AuthRpcResult> {
+    if ("now" in cmd) E.checkStateTime(cmd.now);
     if (cmd.op === "consumeOneTimeNonce") {
-      checkStateTime(cmd.expiresAt);
-      if (cmd.expiresAt <= cmd.now) return false;
-      const cur = await tx.get<TemporaryEntry>("temporary");
-      if (cur && cur.expiresAt > cmd.now) return false;
-      await tx.put("temporary", { expiresAt: cmd.expiresAt });
-      await tx.setAlarm(cmd.expiresAt);
+      E.checkStateTime(cmd.expiresAt);
+      const cur = await tx.get<E.TemporaryEntry>("temporary");
+      if (cmd.expiresAt <= cmd.now || (cur && cur.expiresAt > cmd.now)) return false;
+      await E.putDoTemp(tx, { expiresAt: cmd.expiresAt });
       return true;
     }
     if (cmd.op === "nextDeviceGrantGeneration") {
-      const existing = await tx.get<SignalAttestKeyRecord>("attestation");
-      if (!existing) {
-        await tx.put("attestation", {
-          keyId: cmd.keyId, spkiB64Url: "", rpIdHashHex: "",
-          env: cmd.env, platform: cmd.platform, bundleId: cmd.bundleId, lastSignCount: 0, grantGeneration: 1,
-        });
-        return 1;
-      }
-      const nextGen = existing.grantGeneration + 1;
-      await tx.put("attestation", { ...existing, grantGeneration: nextGen });
-      return nextGen;
+      const ex = await tx.get<H.SignalAttestKeyRecord>("attestation");
+      const next = ex ? { ...ex, grantGeneration: ex.grantGeneration + 1 }
+        : { keyId: cmd.keyId, spkiB64Url: "", rpIdHashHex: "", env: cmd.env, platform: cmd.platform, bundleId: cmd.bundleId, lastSignCount: 0, grantGeneration: 1 };
+      await tx.put("attestation", next);
+      return next.grantGeneration;
     }
-    if (cmd.op === "acquirePairingSlot") {
+    if (cmd.op === "acquirePairingSlot" || cmd.op === "releasePairingSlot") {
       const cur = await tx.get<PairingSlotStorage>("temporary");
-      const { result, next } = evaluatePairingSlots(cur?.entries, cmd.sessionId, cmd.maxConcurrent, cmd.expiresAt, cmd.now);
-      if (next) {
-        const maxExp = next.reduce((m, item) => Math.max(m, item.expiresAt), cmd.expiresAt);
-        await tx.put("temporary", { expiresAt: maxExp, entries: next });
-        await tx.setAlarm(maxExp);
+      if (cmd.op === "releasePairingSlot") {
+        if (!cur) return;
+        const { rem, maxExp } = H.prunePairingSlots(cur.entries, cmd.sessionId, cmd.now);
+        return E.putDoTemp(tx, { expiresAt: rem.length ? maxExp : cmd.now, entries: rem });
       }
+      const { result, next, maxExp } = H.evaluatePairingSlots(cur?.entries, cmd.sessionId, cmd.maxConcurrent, cmd.expiresAt, cmd.now);
+      if (next) await E.putDoTemp(tx, { expiresAt: maxExp!, entries: next });
       return result;
     }
-    if (cmd.op === "releasePairingSlot") {
-      const cur = await tx.get<PairingSlotStorage>("temporary");
-      if (!cur) return;
-      const rem = cur.entries.filter(item => item.expiresAt > cmd.now && item.sessionId !== cmd.sessionId);
-      const maxExp = rem.length ? rem.reduce((m, item) => Math.max(m, item.expiresAt), cmd.now + 1) : cmd.now;
-      await tx.put("temporary", { expiresAt: maxExp, entries: rem });
-      await tx.setAlarm(maxExp);
-      return;
-    }
-    return executeBaseAuthDoCommand(tx, cmd);
+    return E.executeBaseAuthDoCommand(tx, cmd);
   }
-
-  alarm(): Promise<void> { return runTemporaryExpiryAlarm(this.ctx); }
+  alarm() { return E.runTemporaryExpiryAlarm(this.ctx); }
 }
 
 export interface HubSignalRoomDurableObjectOptions {
-  now?: () => number;
-  createWebSocketPair?: () => CfWebSocketPair;
-  createUpgradeResponse?: (client: CfWebSocket) => Response;
+  now?: () => number; createWebSocketPair?: () => CfWebSocketPair; createUpgradeResponse?: (client: CfWebSocket) => Response;
 }
-
 /** SQLite-backed Hibernatable WebSocket Durable Object for `room:<roomId>` and `pair:<sessionId>`. */
 export class HubSignalRoomDurableObject {
-  readonly #engine: SignalRoomEngine;
+  readonly #engine: R.SignalRoomEngine;
   readonly #createPair: () => CfWebSocketPair;
   readonly #createUpgrade: (client: CfWebSocket) => Response;
-
-  constructor(
-    private readonly ctx: CfDurableObjectState,
-    private readonly env?: Partial<CloudflareSignalWorkerEnv>,
-    options: HubSignalRoomDurableObjectOptions = {},
-  ) {
+  constructor(private readonly ctx: CfDurableObjectState, private readonly env?: Partial<CloudflareSignalWorkerEnv>, opts: HubSignalRoomDurableObjectOptions = {}) {
     this.ctx.setWebSocketAutoResponse?.(
-      typeof WebSocketRequestResponsePair === "function"
-        ? new WebSocketRequestResponsePair("ping", "pong")
-        : { request: "ping", response: "pong" },
+      typeof WebSocketRequestResponsePair === "function" ? new WebSocketRequestResponsePair("ping", "pong") : { request: "ping", response: "pong" },
     );
-    const iceServers = parseIceServersJson(env?.SIGNAL_ICE_SERVERS_JSON);
-    this.#createPair = options.createWebSocketPair ?? (() => {
+    const iceServers = S.parseIceServersJson(env?.SIGNAL_ICE_SERVERS_JSON);
+    this.#createPair = opts.createWebSocketPair ?? (() => {
       if (typeof WebSocketPair !== "function") throw new Error("websocket_pair_unavailable");
       return new WebSocketPair();
     });
-    this.#createUpgrade = options.createUpgradeResponse ?? (client => new Response(null, { status: 101, webSocket: client } as ResponseInit));
-    this.#engine = new SignalRoomEngine({
-      storage: this.ctx.storage,
-      acceptWebSocket: (ws, tags) => { if (!this.ctx.acceptWebSocket) throw new Error("hibernation_unavailable"); this.ctx.acceptWebSocket(ws as CfWebSocket, tags); },
+    this.#createUpgrade = opts.createUpgradeResponse ?? (c => new Response(null, { status: 101, webSocket: c } as ResponseInit));
+    this.#engine = new R.SignalRoomEngine({
+      storage: this.ctx.storage, now: opts.now ?? Date.now,
+      acceptWebSocket: (ws, tags) => {
+        if (!this.ctx.acceptWebSocket) throw new Error("hibernation_unavailable");
+        this.ctx.acceptWebSocket(ws as CfWebSocket, tags);
+      },
       getWebSockets: tag => this.ctx.getWebSockets?.(tag) ?? [],
       blockConcurrencyWhile: op => this.ctx.blockConcurrencyWhile(op),
-      now: options.now ?? Date.now,
-      getIceConfig: t => resolveIceConfig(iceServers, t),
-      onPairingClosed: async (ipHash, sessionId, t) => {
+      getIceConfig: t => S.resolveIceConfig(iceServers, t),
+      onPairingClosed: async (ip, sid, t) => {
         if (!this.env?.SIGNAL_AUTH) return;
-        try { await new CloudflareSignalAuthStore(this.env.SIGNAL_AUTH).releasePairingSlot(ipHash, sessionId, t); } catch { /* best-effort */ }
+        try { await new CloudflareSignalAuthStore(this.env.SIGNAL_AUTH).releasePairingSlot(ip, sid, t); } catch { /* best-effort */ }
       },
     });
   }
-
   async fetch(request: Request): Promise<Response> {
     if (request.method === "POST" && request.url === ROOM_RPC_URL) {
-      const parsed = await parseDoRpcRequest<RoomCommand>(request, ROOM_RPC_URL, RPC_LIMIT);
-      if (!parsed.ok) return new Response(null, { status: parsed.status });
-      const cmd = parsed.command;
-      const value = cmd.op === "initPairingSession" ? await this.#engine.initPairingSession(cmd.session)
-        : cmd.op === "joinPairingSession" ? await this.#engine.joinPairingSession(cmd.inviteProof, cmd.deviceHash, cmd.now)
-        : cmd.op === "cancelPairingSession" ? await this.#engine.cancelPairingSession(cmd.expectedHubId, cmd.now)
-        : cmd.op === "revoke" ? await this.#engine.revoke(cmd.command, cmd.now)
-        : (() => { throw new Error("unknown_room_operation"); })();
-      return Response.json({ value: value ?? null });
+      return E.handleDoRpc<RoomCommand>(request, ROOM_RPC_URL, RPC_LIMIT, async cmd => {
+        if (cmd.op === "initPairingSession") return this.#engine.initPairingSession(cmd.session);
+        if (cmd.op === "joinPairingSession") return this.#engine.joinPairingSession(cmd.inviteProof, cmd.deviceHash, cmd.now);
+        if (cmd.op === "cancelPairingSession") return this.#engine.cancelPairingSession(cmd.expectedHubId, cmd.now);
+        if (cmd.op === "revoke") return this.#engine.revoke(cmd.command, cmd.now);
+        throw new Error("unknown_room_operation");
+      });
     }
     if (request.method === "GET" && request.url === ROOM_WS_URL) {
       const peerRaw = request.headers.get(INTERNAL_PEER_HEADER);
       if (!peerRaw) return new Response(null, { status: 401 });
-      let peer: ConnectPeerParams;
-      try { peer = JSON.parse(peerRaw) as ConnectPeerParams; } catch { return new Response(null, { status: 400 }); }
+      let peer: R.ConnectPeerParams;
+      try { peer = JSON.parse(peerRaw); } catch { return new Response(null, { status: 400 }); }
       const pair = this.#createPair();
       await this.#engine.connectWebSocket(pair[1], peer);
       return this.#createUpgrade(pair[0]);
     }
     return new Response(null, { status: 404 });
   }
-
-  webSocketMessage(ws: CfWebSocket, message: string | ArrayBuffer): Promise<void> { return this.#engine.handleMessage(ws, message); }
-  webSocketClose(ws: CfWebSocket): void { this.#engine.handleClose(ws); }
-  webSocketError(ws: CfWebSocket): void { this.#engine.handleClose(ws); }
-  alarm(): Promise<void> { return this.#engine.handleAlarm(); }
+  webSocketMessage(ws: CfWebSocket, msg: string | ArrayBuffer) { return this.#engine.handleMessage(ws, msg); }
+  webSocketClose(ws: CfWebSocket) { this.#engine.handleClose(ws); }
+  webSocketError(ws: CfWebSocket) { this.#engine.handleClose(ws); }
+  alarm() { return this.#engine.handleAlarm(); }
 }
 
-const resolveIsolateConfig = createIsolateCache<SignalEnvironment, ParsedSignalSettings, { settings: ParsedSignalSettings; sealKeys: SealKeyRing }>(
-  parseSignalSettings,
-  async settings => ({ settings, sealKeys: await parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid) }),
-);
-
+const resolveIsolateConfig = E.createIsolateCache(H.parseSignalSettings, async settings => ({
+  settings, sealKeys: await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid),
+}));
 export interface CloudflareSignalWorkerOptions {
   now?: () => number; trustedRoots?: readonly Uint8Array[];
-  rateLimits?: SignalHandlerDeps["rateLimits"]; decodePlayIntegrityToken?: SignalHandlerDeps["decodePlayIntegrityToken"];
+  rateLimits?: H.SignalHandlerDeps["rateLimits"]; decodePlayIntegrityToken?: H.SignalHandlerDeps["decodePlayIntegrityToken"];
 }
-
-function buildWorkerBundle(
-  auth: CfDurableObjectNamespace, room: CfDurableObjectNamespace,
-  settings: ParsedSignalSettings, sealKeys: SealKeyRing, options: CloudflareSignalWorkerOptions = {},
-) {
-  return createSignalHandler({
-    ...settings, sealKeys, authStore: new CloudflareSignalAuthStore(auth), roomBroker: new CloudflareSignalRoomBroker(room), ...options,
-  });
+function requireBindings(env: CloudflareSignalWorkerEnv) {
+  const { SIGNAL_AUTH, SIGNAL_ROOM, ...settingsEnv } = env;
+  if (!SIGNAL_AUTH || !SIGNAL_ROOM) throw new Error("missing_signal_do_bindings");
+  return { SIGNAL_AUTH, SIGNAL_ROOM, settingsEnv };
 }
-
+const buildBundle = (
+  auth: E.CfDurableObjectNamespace, room: E.CfDurableObjectNamespace,
+  settings: H.ParsedSignalSettings, sealKeys: E.SealKeyRing, opts: CloudflareSignalWorkerOptions = {},
+) => H.createSignalHandler({
+  ...settings, sealKeys, authStore: new CloudflareSignalAuthStore(auth), roomBroker: new CloudflareSignalRoomBroker(room), ...opts,
+});
 export async function createCloudflareSignalWorkerHandler(
   env: CloudflareSignalWorkerEnv, options: CloudflareSignalWorkerOptions = {},
 ): Promise<(request: Request) => Promise<Response>> {
-  const { SIGNAL_AUTH, SIGNAL_ROOM, ...settingsEnv } = env;
-  if (!SIGNAL_AUTH || !SIGNAL_ROOM) throw new Error("missing_signal_do_bindings");
-  const settings = await parseSignalSettings(settingsEnv);
-  const sealKeys = await parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid);
-  const bundle = buildWorkerBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys, options);
-  return request => bundle.fetch(request, { clientKey: request.headers.get("cf-connecting-ip") ?? undefined });
+  const { SIGNAL_AUTH, SIGNAL_ROOM, settingsEnv } = requireBindings(env);
+  const settings = await H.parseSignalSettings(settingsEnv);
+  const bundle = buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, await E.parseSealKeyRing(settings.sealKeysRaw, settings.activeSealKid), options);
+  return req => bundle.fetch(req, { clientKey: E.cfClientKey(req) });
 }
-
-export default {
-  async fetch(request: Request, env: CloudflareSignalWorkerEnv, _ctx?: CfExecutionContext): Promise<Response> {
-    try {
-      const { SIGNAL_AUTH, SIGNAL_ROOM, ...settingsEnv } = env;
-      if (!SIGNAL_AUTH || !SIGNAL_ROOM) throw new Error("missing_signal_do_bindings");
-      const { settings, sealKeys } = await resolveIsolateConfig(settingsEnv);
-      return await buildWorkerBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys)
-        .fetch(request, { clientKey: request.headers.get("cf-connecting-ip") ?? undefined });
-    } catch {
-      return Response.json({ ok: false, code: "signal_unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
-    }
-  },
-};
+export default E.createCfWorkerEntry<CloudflareSignalWorkerEnv>("signal_unavailable", async (req, env, clientKey) => {
+  const { SIGNAL_AUTH, SIGNAL_ROOM, settingsEnv } = requireBindings(env);
+  const { settings, sealKeys } = await resolveIsolateConfig(settingsEnv);
+  return buildBundle(SIGNAL_AUTH, SIGNAL_ROOM, settings, sealKeys).fetch(req, { clientKey });
+});

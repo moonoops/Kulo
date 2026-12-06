@@ -1,62 +1,47 @@
+import { z } from "zod";
 import { ANDROID_ACTIONS, ANDROID_TOOL_CATALOG, type AndroidAction, type AndroidJsonSchema } from "./android.js";
 import { isOneTimeCodeText } from "./assistant.js";
+import { count } from "./zod-common.js";
 
-// --- Android Tool Protocol Types ---
-
-export interface AndroidRequest {
-  version: 1; hubId: string; deviceId: string; ticketId: string; conversationId: number;
-  runEpoch: number; operationId: string; action: AndroidAction; args: Record<string, unknown>; deadline: number;
+export interface AndroidOperationPolicy {
+  permissions: readonly string[]; mutating: boolean; screen: boolean; cleanup: boolean; localStatus: boolean;
 }
-export interface AndroidResult {
-  version: 1; operationId: string; ticketId: string; runEpoch: number; action: AndroidAction;
-  status: "running" | "completed" | "failed" | "cancelled" | "unknown"; data?: unknown; error?: { code: string; message: string };
-}
-export interface AndroidEnvStatus {
-  version: 1; catalogVersion: 3; enabled: boolean; paused: boolean; revision: number; grants: string[];
-  capabilities: Array<{ action: AndroidAction; available: boolean; reason?: string }>;
-  active?: { ticketId: string; runEpoch: number; operationId: string; action: AndroidAction; state: string };
-  resources?: Array<{ ticketId: string; kind: string; id: string; state: string }>;
-}
-export interface AndroidCancel { version: 1; controlId: string; ticketId: string; runEpoch: number; reason: string }
-export interface AndroidControlResult {
-  version: 1; controlId: string; ticketId: string; runEpoch: number;
-  quiescent: boolean; epochQuiescent?: boolean; resourcesRetained?: boolean; error?: string;
-}
-export interface AndroidOperationPolicy { permissions: readonly string[]; mutating: boolean; screen: boolean; cleanup: boolean; localStatus: boolean }
-
 export const ANDROID_MAX_RESULT = 1024 * 1024;
 export const ANDROID_MAX_REQUEST = 128 * 1024;
-const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const actionSet = new Set<string>(ANDROID_ACTIONS);
 const toolByAction = new Map(ANDROID_TOOL_CATALOG.map((tool) => [tool.action, tool]));
-const DATA_REF_ACTIONS = new Set(["sensor", "location", "infrared", "bluetooth", "wifi", "cellular", "network_probe", "nfc", "nfc_emulation", "device_shortcut"]);
-
-const object = (v: unknown): v is Record<string, unknown> =>
-  !!v && typeof v === "object" && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
-const only = (v: Record<string, unknown>, fields: readonly string[]) => Object.keys(v).every((k) => fields.includes(k));
-const id = (v: unknown): v is string => typeof v === "string" && identifier.test(v);
-const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
-const integer = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-const text = (v: unknown, limit: number): v is string => typeof v === "string" && v.length <= limit && !v.includes("\0");
+const DATA_REF_ACTIONS = new Set(
+  "sensor location infrared bluetooth wifi cellular network_probe nfc nfc_emulation device_shortcut".split(" "),
+);
+const isPlainObj = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
 
 function boundedJson(value: unknown, limit: number): boolean {
   const ancestors = new Set<object>();
-  let size = 0, nodes = 0;
+  let size = 0;
+  let nodes = 0;
   const walk = (item: unknown, depth: number): boolean => {
     if (++nodes > 20_000 || depth > 24 || size > limit) return false;
-    if (item === null || typeof item === "boolean") { size += 5; return true; }
-    if (typeof item === "number") { size += 24; return Number.isFinite(item); }
-    if (typeof item === "string") { size += item.length; return size <= limit; }
+    if (item === null || typeof item === "boolean") return Boolean((size += 5));
+    if (typeof item === "number") return Boolean((size += 24)) && Number.isFinite(item);
+    if (typeof item === "string") return (size += item.length) <= limit;
     if (typeof item !== "object" || !item || ancestors.has(item)) return false;
-    if (!Array.isArray(item) && !object(item)) return false;
+    if (!Array.isArray(item) && !isPlainObj(item)) return false;
     ancestors.add(item);
     const ok = Array.isArray(item)
       ? item.length <= 4096 && item.every((e) => walk(e, depth + 1))
-      : Object.entries(item).every(([k, e]) => { size += k.length; return walk(e, depth + 1); });
+      : Object.entries(item).every(([k, e]) => ((size += k.length), walk(e, depth + 1)));
     ancestors.delete(item);
     return ok;
   };
-  try { return walk(value, 0) && new TextEncoder().encode(JSON.stringify(value)).byteLength <= limit; } catch { return false; }
+  try {
+    return walk(value, 0) && new TextEncoder().encode(JSON.stringify(value)).byteLength <= limit;
+  } catch {
+    return false;
+  }
 }
 
 function matches(schema: AndroidJsonSchema, value: unknown, depth = 0): boolean {
@@ -64,20 +49,30 @@ function matches(schema: AndroidJsonSchema, value: unknown, depth = 0): boolean 
   if (!schema.type && !schema.anyOf) return boundedJson(value, ANDROID_MAX_REQUEST);
   if (schema.anyOf) return schema.anyOf.some((branch) => matches(branch, value, depth + 1));
   if (schema.enum && !schema.enum.includes(value as string | number | boolean)) return false;
-  switch (schema.type) {
-    case "null": return value === null;
-    case "string": return typeof value === "string" && value.length >= (schema.minLength ?? 0) && value.length <= (schema.maxLength ?? 32_000) && !value.includes("\0");
-    case "boolean": return typeof value === "boolean";
-    case "integer":
-    case "number": return typeof value === "number" && Number.isFinite(value) && (schema.type !== "integer" || Number.isSafeInteger(value)) && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity);
-    case "array": return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? 1000) && !!schema.items && value.every((e) => matches(schema.items!, e, depth + 1));
-    case "object": {
-      if (!object(value)) return false;
-      const props = schema.properties ?? {};
-      return Object.keys(value).length <= (schema.maxProperties ?? 256)
-        && (schema.required ?? []).every((k) => Object.hasOwn(value, k))
-        && Object.keys(value).every((k) => Object.hasOwn(props, k) ? matches(props[k]!, value[k], depth + 1) : typeof schema.additionalProperties === "object" && matches(schema.additionalProperties, value[k], depth + 1));
-    }
+  if (schema.type === "null") return value === null;
+  if (schema.type === "boolean") return typeof value === "boolean";
+  if (schema.type === "string") {
+    return typeof value === "string" && value.length >= (schema.minLength ?? 0)
+      && value.length <= (schema.maxLength ?? 32_000) && !value.includes("\0");
+  }
+  if (schema.type === "integer" || schema.type === "number") {
+    return typeof value === "number" && Number.isFinite(value)
+      && (schema.type !== "integer" || Number.isSafeInteger(value))
+      && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity);
+  }
+  if (schema.type === "array") {
+    return Array.isArray(value) && value.length >= (schema.minItems ?? 0) && value.length <= (schema.maxItems ?? 1000)
+      && !!schema.items && value.every((e) => matches(schema.items!, e, depth + 1));
+  }
+  if (schema.type === "object" && isPlainObj(value)) {
+    const props = schema.properties ?? {};
+    return Object.keys(value).length <= (schema.maxProperties ?? 256)
+      && (schema.required ?? []).every((k) => Object.hasOwn(value, k))
+      && Object.keys(value).every((k) =>
+        Object.hasOwn(props, k)
+          ? matches(props[k]!, value[k], depth + 1)
+          : typeof schema.additionalProperties === "object" && matches(schema.additionalProperties, value[k], depth + 1),
+      );
   }
   return false;
 }
@@ -91,7 +86,8 @@ export const isAndroidArgs = (action: AndroidAction, value: unknown): value is R
 export function androidOperationPolicy(action: AndroidAction, args: Record<string, unknown>): AndroidOperationPolicy {
   const tool = toolByAction.get(action);
   if (!tool || !isAndroidArgs(action, args)) throw new Error("Invalid Android operation arguments");
-  let op = typeof args[tool.permissionSelector ?? "operation"] === "string" ? String(args[tool.permissionSelector ?? "operation"]) : tool.defaultOperation ?? "";
+  const selector = tool.permissionSelector ?? "operation";
+  let op = typeof args[selector] === "string" ? String(args[selector]) : tool.defaultOperation ?? "";
   if (action === "process_memory" && op === "open") op = args.mode === "read_write" ? "open_read_write" : "open_read_only";
   const permissions = new Set(tool.operationPermissions?.[op] ?? tool.permissions);
   for (const [flag, extra] of Object.entries(tool.booleanPermissions ?? {})) {
@@ -113,109 +109,101 @@ export function androidOperationPolicy(action: AndroidAction, args: Record<strin
   };
 }
 
-export function isAndroidRequest(v: unknown): v is AndroidRequest {
-  return object(v) && only(v, ["version", "hubId", "deviceId", "ticketId", "conversationId", "runEpoch", "operationId", "action", "args", "deadline"])
-    && v.version === 1 && id(v.hubId) && id(v.deviceId) && id(v.ticketId) && integer(v.conversationId) && integer(v.runEpoch)
-    && id(v.operationId) && integer(v.deadline) && v.deadline > 0 && isAndroidAction(v.action) && isAndroidArgs(v.action, v.args) && boundedJson(v, ANDROID_MAX_REQUEST);
-}
+// --- Android Tool Protocol Schemas & Validators ---
 
-const isAndroidError = (v: unknown): v is AndroidResult["error"] => object(v) && only(v, ["code", "message"]) && id(v.code) && text(v.message, 2000);
+const idS = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/);
+const hashS = z.string().regex(/^[a-f0-9]{64}$/);
+const textS = (max: number, min = 0) => z.string().min(min).max(max).refine((s) => !s.includes("\0"));
+const actionS = z.custom<AndroidAction>(isAndroidAction);
+const v1 = z.literal(1);
+const ctrlBase = { version: v1, controlId: idS, ticketId: idS, runEpoch: count };
+const checkBounded = <T>(schema: z.ZodType<T>, limit: number) => (v: unknown): v is T =>
+  boundedJson(v, limit) && schema.safeParse(v).success;
 
+const AndroidRequestSchema = z.strictObject({
+  version: v1, hubId: idS, deviceId: idS, ticketId: idS, conversationId: count, runEpoch: count,
+  operationId: idS, action: actionS, args: z.custom<Record<string, unknown>>(isPlainObj), deadline: count.min(1),
+}).refine((v) => isAndroidArgs(v.action, v.args));
+export type AndroidRequest = z.infer<typeof AndroidRequestSchema>;
+const AndroidResultSchema = z.strictObject({
+  version: v1, operationId: idS, ticketId: idS, runEpoch: count, action: actionS,
+  status: z.enum(["running", "completed", "failed", "cancelled", "unknown"]),
+  data: z.unknown().optional(), error: z.strictObject({ code: idS, message: textS(2000) }).optional(),
+}).refine((v) => !((v.status === "running" || v.status === "completed") && v.error !== undefined) && (v.status !== "failed" || v.error !== undefined));
+export type AndroidResult = z.infer<typeof AndroidResultSchema>;
+const AndroidEnvStatusSchema = z.strictObject({
+  version: v1, catalogVersion: z.literal(3), enabled: z.boolean(), paused: z.boolean(), revision: count,
+  grants: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)).max(64).refine((g) => new Set(g).size === g.length),
+  capabilities: z.array(z.strictObject({ action: actionS, available: z.boolean(), reason: textS(2000).optional() }))
+    .max(ANDROID_ACTIONS.length).refine((cs) => new Set(cs.map((c) => c.action)).size === cs.length),
+  active: z.strictObject({ ticketId: idS, runEpoch: count, operationId: idS, action: actionS, state: textS(64, 1) }).optional(),
+  resources: z.array(z.strictObject({ ticketId: idS, kind: idS, id: idS, state: textS(64, 1) })).max(64).optional(),
+});
+export type AndroidEnvStatus = z.infer<typeof AndroidEnvStatusSchema>;
+const AndroidCancelSchema = z.strictObject({ ...ctrlBase, reason: textS(2000) });
+export type AndroidCancel = z.infer<typeof AndroidCancelSchema>;
+const AndroidControlResultSchema = z.strictObject({
+  ...ctrlBase, quiescent: z.boolean(), epochQuiescent: z.boolean().optional(),
+  resourcesRetained: z.boolean().optional(), error: textS(2000).optional(),
+}).refine((v) => v.resourcesRetained !== true || (v.epochQuiescent === true && v.quiescent === false));
+export type AndroidControlResult = z.infer<typeof AndroidControlResultSchema>;
+
+export const isAndroidRequest = checkBounded(AndroidRequestSchema, ANDROID_MAX_REQUEST);
+export const isAndroidEnvStatus = checkBounded(AndroidEnvStatusSchema, ANDROID_MAX_RESULT);
+export const isAndroidCancel = checkBounded(AndroidCancelSchema, ANDROID_MAX_REQUEST);
+export const isAndroidControlResult = checkBounded(AndroidControlResultSchema, ANDROID_MAX_REQUEST);
 export function isAndroidResult(v: unknown, req: AndroidRequest): v is AndroidResult {
-  if (!object(v) || !only(v, ["version", "operationId", "ticketId", "runEpoch", "action", "status", "data", "error"]) || !boundedJson(v, ANDROID_MAX_RESULT)) return false;
-  if (v.version !== 1 || v.operationId !== req.operationId || v.ticketId !== req.ticketId || v.runEpoch !== req.runEpoch || v.action !== req.action
-    || !["running", "completed", "failed", "cancelled", "unknown"].includes(String(v.status))) return false;
-  if (v.error !== undefined && !isAndroidError(v.error)) return false;
-  if ((v.status === "running" || v.status === "completed") && v.error !== undefined) return false;
-  return v.status !== "failed" || v.error !== undefined;
+  if (!boundedJson(v, ANDROID_MAX_RESULT)) return false;
+  const parsed = AndroidResultSchema.safeParse(v);
+  if (!parsed.success) return false;
+  const r = parsed.data;
+  return r.operationId === req.operationId && r.ticketId === req.ticketId && r.runEpoch === req.runEpoch && r.action === req.action;
 }
-
-export function isAndroidEnvStatus(v: unknown): v is AndroidEnvStatus {
-  if (!object(v) || !only(v, ["version", "catalogVersion", "enabled", "paused", "revision", "grants", "capabilities", "active", "resources"]) || !boundedJson(v, ANDROID_MAX_RESULT)) return false;
-  if (v.version !== 1 || v.catalogVersion !== 3 || typeof v.enabled !== "boolean" || typeof v.paused !== "boolean" || !integer(v.revision)
-    || !Array.isArray(v.grants) || v.grants.length > 64 || !v.grants.every((g) => typeof g === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(g))
-    || new Set(v.grants).size !== v.grants.length || !Array.isArray(v.capabilities) || v.capabilities.length > ANDROID_ACTIONS.length) return false;
-  const actions = new Set<string>();
-  for (const item of v.capabilities) {
-    if (!object(item) || !only(item, ["action", "available", "reason"]) || !isAndroidAction(item.action) || typeof item.available !== "boolean"
-      || (item.reason !== undefined && !text(item.reason, 2000)) || actions.has(item.action)) return false;
-    actions.add(item.action);
-  }
-  if (v.resources !== undefined && (!Array.isArray(v.resources) || v.resources.length > 64 || v.resources.some((r) =>
-    !object(r) || !only(r, ["ticketId", "kind", "id", "state"]) || !id(r.ticketId) || !id(r.id) || !id(r.kind) || !text(r.state, 64) || !r.state.length))) return false;
-  const a = v.active;
-  return a === undefined || (object(a) && only(a, ["ticketId", "runEpoch", "operationId", "action", "state"]) && id(a.ticketId) && integer(a.runEpoch) && id(a.operationId) && isAndroidAction(a.action) && text(a.state, 64) && a.state.length > 0);
-}
-
-export const isAndroidCancel = (v: unknown): v is AndroidCancel =>
-  object(v) && only(v, ["version", "controlId", "ticketId", "runEpoch", "reason"]) && v.version === 1
-  && id(v.controlId) && id(v.ticketId) && integer(v.runEpoch) && text(v.reason, 2000) && boundedJson(v, ANDROID_MAX_REQUEST);
-
-export const isAndroidControlResult = (v: unknown): v is AndroidControlResult =>
-  object(v) && only(v, ["version", "controlId", "ticketId", "runEpoch", "quiescent", "epochQuiescent", "resourcesRetained", "error"])
-  && v.version === 1 && id(v.controlId) && id(v.ticketId) && integer(v.runEpoch) && typeof v.quiescent === "boolean"
-  && (v.epochQuiescent === undefined || typeof v.epochQuiescent === "boolean")
-  && (v.resourcesRetained === undefined || typeof v.resourcesRetained === "boolean")
-  && (v.resourcesRetained !== true || (v.epochQuiescent === true && v.quiescent === false))
-  && (v.error === undefined || text(v.error, 2000)) && boundedJson(v, ANDROID_MAX_REQUEST);
 
 // --- Android Notification Classification ---
 
-export interface AndroidNotificationDecision {
-  action: "retain" | "clear" | "collect" | "notify"; title?: string; text?: string; groupKey?: string;
-  important?: boolean; advertisement?: boolean; repeatMinutes?: number; clearAfterHours?: number;
-}
-export interface AndroidNotificationClassification {
-  version: 1; requestId: string; bindingId: string; hubId: string; deviceId: string; ruleRevision: number;
-  notificationId: string; notificationVersion: string; ruleText: string; defaultRule: boolean;
-  notification: {
-    packageName: string; appName: string; title: string; text: string; subtext: string;
-    postedAtMs: number; channelId: string; category: string; ongoing: boolean; clearable: boolean; groupSummary: boolean;
-  };
-}
-export interface AndroidNotificationClassificationResult {
-  version: 1; requestId: string; bindingId: string; hubId: string; deviceId: string; ruleRevision: number;
-  notificationId: string; notificationVersion: string; decisionId: string; decision?: AndroidNotificationDecision; error?: string;
-}
+const notifIdentityShape = {
+  version: v1, requestId: idS, bindingId: idS, hubId: idS, deviceId: idS,
+  ruleRevision: count, notificationId: hashS, notificationVersion: hashS,
+};
+const NOTIF_IDENTITY_KEYS = Object.keys(notifIdentityShape) as Array<keyof typeof notifIdentityShape>;
+const AndroidNotificationDecisionSchema = z.strictObject({
+  action: z.enum(["retain", "clear", "collect", "notify"]),
+  title: textS(160).optional(), text: textS(1000).optional(), groupKey: textS(160).optional(),
+  important: z.boolean().optional(), advertisement: z.boolean().optional(),
+  repeatMinutes: count.max(1440).optional(), clearAfterHours: count.max(720).optional(),
+}).refine((v) => (v.important !== true || v.action === "retain") && (v.advertisement !== true || v.action === "clear"));
+export type AndroidNotificationDecision = z.infer<typeof AndroidNotificationDecisionSchema>;
+const AndroidNotificationClassificationSchema = z.strictObject({
+  ...notifIdentityShape,
+  ruleText: textS(24_000).refine((s) => s.trim().length > 0), defaultRule: z.boolean(),
+  notification: z.strictObject({
+    packageName: textS(255).regex(/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/),
+    appName: textS(255), title: textS(1000), text: textS(4000), subtext: textS(1000),
+    postedAtMs: count, channelId: textS(255), category: textS(80),
+    ongoing: z.boolean(), clearable: z.boolean(), groupSummary: z.boolean(),
+  }),
+});
+export type AndroidNotificationClassification = z.infer<typeof AndroidNotificationClassificationSchema>;
+const AndroidNotificationClassificationResultSchema = z.strictObject({
+  ...notifIdentityShape, decisionId: idS,
+  decision: AndroidNotificationDecisionSchema.optional(), error: idS.optional(),
+}).refine((v) => (v.decision === undefined) !== (v.error === undefined));
+export type AndroidNotificationClassificationResult = z.infer<typeof AndroidNotificationClassificationResultSchema>;
 
-const NOTIF_IDENTITY_KEYS = ["version", "requestId", "bindingId", "hubId", "deviceId", "ruleRevision", "notificationId", "notificationVersion"];
-const hasNotifIdentity = (v: Record<string, unknown>) =>
-  v.version === 1 && id(v.requestId) && id(v.bindingId) && id(v.hubId) && id(v.deviceId) && integer(v.ruleRevision) && hash(v.notificationId) && hash(v.notificationVersion);
-
-export function isAndroidNotificationDecision(v: unknown): v is AndroidNotificationDecision {
-  if (!object(v) || !only(v, ["action", "title", "text", "groupKey", "important", "advertisement", "repeatMinutes", "clearAfterHours"])
-    || !["retain", "clear", "collect", "notify"].includes(String(v.action))) return false;
-  for (const k of ["title", "text", "groupKey"]) if (v[k] !== undefined && !text(v[k], k === "text" ? 1000 : 160)) return false;
-  for (const k of ["important", "advertisement"]) {
-    if (v[k] !== undefined && (typeof v[k] !== "boolean" || (v[k] === true && v.action !== (k === "important" ? "retain" : "clear")))) return false;
-  }
-  return (v.repeatMinutes === undefined || (integer(v.repeatMinutes) && v.repeatMinutes <= 1440))
-    && (v.clearAfterHours === undefined || (integer(v.clearAfterHours) && v.clearAfterHours <= 720));
-}
-
-export function isAndroidNotificationClassification(v: unknown): v is AndroidNotificationClassification {
-  if (!object(v) || !only(v, [...NOTIF_IDENTITY_KEYS, "ruleText", "defaultRule", "notification"]) || !hasNotifIdentity(v)
-    || !text(v.ruleText, 24_000) || !v.ruleText.trim() || typeof v.defaultRule !== "boolean" || !object(v.notification)) return false;
-  const n = v.notification;
-  if (!only(n, ["packageName", "appName", "title", "text", "subtext", "postedAtMs", "channelId", "category", "ongoing", "clearable", "groupSummary"])
-    || !text(n.packageName, 255) || !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(n.packageName)
-    || !text(n.appName, 255) || !text(n.title, 1000) || !text(n.text, 4000) || !text(n.subtext, 1000)
-    || !integer(n.postedAtMs) || !text(n.channelId, 255) || !text(n.category, 80)
-    || typeof n.ongoing !== "boolean" || typeof n.clearable !== "boolean" || typeof n.groupSummary !== "boolean") return false;
-  try { return new TextEncoder().encode(JSON.stringify(v)).length <= 128 * 1024; } catch { return false; }
-}
-
-export function isProtectedAndroidNotification(item: AndroidNotificationClassification["notification"]): boolean {
-  return item.ongoing || !item.clearable || item.groupSummary
-    || ["call", "alarm", "service", "sys", "navigation", "transport", "emergency"].includes(item.category)
-    || /^(?:android|com\.android\.(?:systemui|phone|server\.telecom|permissioncontroller|settings)|com\.google\.android\.permissioncontroller|com\.miui\.securitycenter|io\.kulo\.app(?:\.dev)?)$/.test(item.packageName)
-    || isOneTimeCodeText(`${item.title}\n${item.text}\n${item.subtext}`);
-}
-
-export function isAndroidNotificationClassificationResult(v: unknown, req?: AndroidNotificationClassification): v is AndroidNotificationClassificationResult {
-  if (!object(v) || !only(v, [...NOTIF_IDENTITY_KEYS, "decisionId", "decision", "error"]) || !hasNotifIdentity(v) || !id(v.decisionId)
-    || (v.decision === undefined) === (v.error === undefined)
-    || (v.decision !== undefined && !isAndroidNotificationDecision(v.decision))
-    || (v.error !== undefined && !id(v.error))) return false;
-  return !req || NOTIF_IDENTITY_KEYS.every((k) => v[k] === (req as unknown as Record<string, unknown>)[k]);
+export const isAndroidNotificationDecision = (v: unknown): v is AndroidNotificationDecision =>
+  isPlainObj(v) && AndroidNotificationDecisionSchema.safeParse(v).success;
+export const isAndroidNotificationClassification = checkBounded(AndroidNotificationClassificationSchema, ANDROID_MAX_REQUEST);
+export const isProtectedAndroidNotification = (item: AndroidNotificationClassification["notification"]): boolean =>
+  item.ongoing || !item.clearable || item.groupSummary
+  || ["call", "alarm", "service", "sys", "navigation", "transport", "emergency"].includes(item.category)
+  || /^(?:android|com\.android\.(?:systemui|phone|server\.telecom|permissioncontroller|settings)|com\.google\.android\.permissioncontroller|com\.miui\.securitycenter|io\.kulo\.app(?:\.dev)?)$/.test(item.packageName)
+  || isOneTimeCodeText(`${item.title}\n${item.text}\n${item.subtext}`);
+export function isAndroidNotificationClassificationResult(
+  v: unknown,
+  req?: AndroidNotificationClassification,
+): v is AndroidNotificationClassificationResult {
+  if (!isPlainObj(v) || (v.decision !== undefined && !isPlainObj(v.decision))) return false;
+  if (!AndroidNotificationClassificationResultSchema.safeParse(v).success) return false;
+  return !req || NOTIF_IDENTITY_KEYS.every((k) => v[k] === req[k]);
 }

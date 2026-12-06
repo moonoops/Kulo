@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { ExternalAgentBinding, ExternalAgentCapabilities, ExternalAgentDetection } from "@kulo/protocol";
 import type { ExternalDriver, ExternalDriverContext } from "./external-agent-drivers.js";
-import { asObj, CTRL_RE, errMsg } from "./external-agent-rpc.js";
+import * as R from "./external-agent-rpc.js";
 
 const CAPS: ExternalAgentCapabilities = { resume: false, cancel: false, models: false, permissions: false, collaboration: false, terminalEvidence: "observed" };
 const MAX_BYTES = 1024 * 1024;
@@ -12,28 +12,25 @@ const WS_RE = /^ws:\/\/(?:127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?\/devtools\/page\
 function validateBinding(b: ExternalAgentBinding): { origin: URL; id: string } {
   if (b.kind !== "grok-bot" || b.experimental !== true) throw new Error("Grok Bot requires experimental binding");
   if (!b.cdpUrl || !ORIGIN_RE.test(b.cdpUrl)) throw new Error("Grok Bot requires loopback HTTP CDP origin");
-  const origin = new URL(b.cdpUrl), id = b.agentRef;
+  const origin = new URL(b.cdpUrl);
+  const id = b.agentRef;
   if (origin.port === "0") throw new Error("Invalid CDP port");
-  if (!id || id.trim() !== id || id.length > 256 || CTRL_RE.test(id)) throw new Error("Grok Bot requires exact Bot ID");
+  if (!id || id.trim() !== id || id.length > 256 || R.CTRL_RE.test(id)) throw new Error("Grok Bot requires exact Bot ID");
   return { origin, id };
 }
 
 async function resolveTargetWs(origin: URL): Promise<string> {
   const res = await fetch(new URL("/json/list", origin), { redirect: "error", signal: AbortSignal.timeout(5000) });
   if (!res.ok || !res.body) throw new Error("CDP metadata unavailable");
-  const reader = res.body.getReader(), chunks: Uint8Array[] = [];
+  const chunks: Uint8Array[] = [];
   let size = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if ((size += value.length) > MAX_BYTES) throw new Error("CDP metadata too large");
-      chunks.push(value);
-    }
-  } finally { await reader.cancel(); }
+  for await (const value of res.body as unknown as AsyncIterable<Uint8Array>) {
+    if ((size += value.length) > MAX_BYTES) throw new Error("CDP metadata too large");
+    chunks.push(value);
+  }
   const listing: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   if (!Array.isArray(listing)) throw new Error("Invalid CDP metadata");
-  const pages = listing.map(asObj).filter((p) =>
+  const pages = listing.map(R.asObj).filter((p) =>
     p.type === "page" && typeof p.url === "string" && /^file:\/\//.test(p.url) &&
     /app\.asar|\/renderer\/index\.html/.test(p.url) && /grok(?:[ -]|%20)*bot/i.test(`${p.url} ${typeof p.title === "string" ? p.title : ""}`));
   if (pages.length !== 1) throw new Error("Expected one Grok Bot renderer");
@@ -45,19 +42,16 @@ async function resolveTargetWs(origin: URL): Promise<string> {
 }
 
 class GrokCdp {
-  #id = 0; #closed = false;
-  #pending = new Map<number, { ok: (v: unknown) => void; err: (e: Error) => void; t: NodeJS.Timeout }>();
+  #calls = new R.PendingCalls<unknown>();
   private constructor(private ws: WebSocket) {
     ws.on("message", (d) => {
-      let msg: Record<string, unknown>;
-      try { msg = asObj(JSON.parse(d.toString())); } catch { this.#fail(new Error("Invalid CDP JSON")); return; }
-      const c = typeof msg.id === "number" ? this.#pending.get(msg.id) : undefined;
-      if (!c) return;
-      this.#pending.delete(msg.id as number); clearTimeout(c.t);
-      if (msg.error) c.err(new Error("CDP error")); else c.ok(msg.result);
+      const raw = R.parseJson(d.toString());
+      if (raw === R.BAD_JSON) return void this.#calls.failAll(new Error("Invalid CDP JSON"));
+      const msg = R.asObj(raw);
+      if (typeof msg.id === "number") this.#calls.settle(msg.id, msg.result, msg.error ? new Error("CDP error") : undefined);
     });
-    ws.on("error", () => this.#fail(new Error("CDP failed")));
-    ws.on("close", () => this.#fail(new Error("CDP closed")));
+    ws.on("error", () => this.#calls.failAll(new Error("CDP failed")));
+    ws.on("close", () => this.#calls.failAll(new Error("CDP closed")));
   }
   static async open(url: string): Promise<GrokCdp> {
     const ws = new WebSocket(url, { maxPayload: MAX_BYTES, handshakeTimeout: 5000, followRedirects: false });
@@ -70,27 +64,20 @@ class GrokCdp {
     return cdp;
   }
   call(method: string, params: Record<string, unknown> = {}, ms = 5000): Promise<unknown> {
-    if (this.#closed || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP closed"));
-    const id = ++this.#id;
-    return new Promise((ok, err) => {
-      const t = setTimeout(() => { this.#pending.delete(id); err(new Error("CDP timeout")); }, Math.max(1, ms));
-      this.#pending.set(id, { ok, err, t });
-      this.ws.send(JSON.stringify({ id, method, params }), (e) => {
-        if (e && this.#pending.delete(id)) { clearTimeout(t); err(new Error("CDP send failed")); }
-      });
-    });
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP closed"));
+    return this.#calls.open(ms, "CDP timeout", (id) => {
+      this.ws.send(JSON.stringify({ id, method, params }), (e) => { if (e) this.#calls.settle(id, undefined, new Error("CDP send failed")); });
+    }, "CDP closed");
   }
   async eval(expression: string, ms = 5000): Promise<Record<string, unknown>> {
-    const r = asObj(await this.call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: ms }, ms));
+    const r = R.asObj(await this.call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: ms }, ms));
     if (r.exceptionDetails) throw new Error("Grok Bot interface unavailable");
-    return asObj(asObj(r.result).value);
+    return R.asObj(R.asObj(r.result).value);
   }
-  #fail(e: Error): void {
-    this.#closed = true;
-    for (const c of this.#pending.values()) { clearTimeout(c.t); c.err(e); }
-    this.#pending.clear();
+  close(): void {
+    this.#calls.failAll(new Error("CDP stopped"));
+    this.ws.close();
   }
-  close(): void { this.#fail(new Error("CDP stopped")); this.ws.close(); }
 }
 
 const J = JSON.stringify;
@@ -149,29 +136,34 @@ export async function detectGrok(binding: ExternalAgentBinding): Promise<Externa
     await cdp.call("Runtime.getIsolateId");
     return { kind: "grok-bot", installed: true, authenticated: null, models: [], capabilities: { ...CAPS } };
   } catch (err) {
-    return { kind: "grok-bot", installed: false, authenticated: null, models: [], capabilities: { ...CAPS }, error: errMsg(err, "Grok Bot detection failed") };
-  } finally { cdp?.close(); }
+    return { kind: "grok-bot", installed: false, authenticated: null, models: [], capabilities: { ...CAPS }, error: R.errMsg(err, "Grok Bot detection failed") };
+  } finally {
+    cdp?.close();
+  }
 }
 
 export async function connectGrok(ctx: ExternalDriverContext): Promise<ExternalDriver> {
   const { origin, id } = validateBinding(ctx.binding);
-  if (ctx.sessionId) throw new Error("Grok Bot resume unsupported");
-  if (ctx.modelId) throw new Error("Grok Bot model selection unsupported");
-  if (ctx.thinkingLevel) throw new Error("Grok Bot thinking level unsupported");
+  if (ctx.sessionId || ctx.modelId || ctx.thinkingLevel) throw new Error(`Grok Bot ${ctx.sessionId ? "resume" : ctx.modelId ? "model selection" : "thinking level"} unsupported`);
   const prompt = [ctx.developerInstructions?.trim(), ctx.prompt.trim()].filter(Boolean).join("\n\n");
   if (!prompt || prompt.length > 65536 || !Number.isFinite(ctx.timeoutMs) || ctx.timeoutMs <= 0) throw new Error("Invalid Grok Bot prompt or timeout");
-
   const cdp = await GrokCdp.open(await resolveTargetWs(origin));
-  const key = `__kuloGrokRun_${randomUUID().replaceAll("-", "")}`, deadline = Date.now() + ctx.timeoutMs;
-  let closed = false, submitted = false, finished = false, wake: (() => void) | undefined;
+  const key = `__kuloGrokRun_${randomUUID().replaceAll("-", "")}`;
+  const deadline = Date.now() + ctx.timeoutMs;
+  const waiters = new Set<() => void>();
+  const st = { closed: false, submitted: false, finished: false };
   const rem = () => Math.max(1, Math.min(10000, deadline - Date.now()));
   const close = () => {
-    if (closed) return;
-    closed = true; wake?.();
+    if (st.closed) return;
+    st.closed = true;
+    R.wakeAll(waiters);
     void cdp.eval(expr.cleanup(key), 1000).finally(() => cdp.close()).catch(() => {});
   };
   const finish = (s: "failed" | "uncertain", err: string) => {
-    if (!closed && !finished) { finished = true; ctx.complete(s, err); close(); }
+    if (st.closed || st.finished) return;
+    st.finished = true;
+    ctx.complete(s, err);
+    close();
   };
   const driver: ExternalDriver = {
     cancel: async () => { throw new Error("Grok Bot cancel requires Kulo-owned native session"); },
@@ -181,7 +173,8 @@ export async function connectGrok(ctx: ExternalDriverContext): Promise<ExternalD
     const prep = await cdp.eval(expr.prepare(key, id, rem()), rem());
     if (prep.ok !== true) throw new Error(`Could not select exact idle Bot (${String(prep.code ?? "ui")})`);
     ctx.event("state", "Grok Bot experimental observation");
-    ctx.submitted(); submitted = true;
+    ctx.submitted();
+    st.submitted = true;
     const sent = await cdp.eval(expr.send(key, prompt), rem());
     if (sent.ok !== true || typeof sent.nonce !== "string") {
       finish(sent.attempted === false ? "failed" : "uncertain", "Grok Bot correlation failed");
@@ -190,37 +183,39 @@ export async function connectGrok(ctx: ExternalDriverContext): Promise<ExternalD
     const nonce = sent.nonce;
     void (async () => {
       const seen = new Map<string, string>();
-      let settled = Date.now(), bytes = 0;
+      const p = { settled: Date.now(), bytes: 0 };
       try {
-        while (!closed && Date.now() < deadline) {
+        while (!st.closed && Date.now() < deadline) {
           const res = await cdp.eval(expr.poll(key, nonce, prompt), rem());
-          if (closed) return;
-          if (res.ok !== true) { finish("uncertain", "Grok Bot correlation lost"); return; }
-          for (const m of Array.isArray(res.messages) ? res.messages.map(asObj) : []) {
+          if (st.closed) return;
+          if (res.ok !== true) return finish("uncertain", "Grok Bot correlation lost");
+          for (const m of R.arr(res.messages).map(R.asObj)) {
             if (typeof m.id !== "string" || typeof m.text !== "string") throw new Error("Invalid message");
             const prev = seen.get(m.id);
             if (prev !== undefined && prev !== m.text) throw new Error("Result mutated");
             if (prev !== undefined) continue;
-            if ((bytes += Buffer.byteLength(m.text)) > MAX_BYTES) throw new Error("Result too large");
-            seen.set(m.id, m.text); ctx.event("message", m.text); settled = Date.now();
+            if ((p.bytes += Buffer.byteLength(m.text)) > MAX_BYTES) throw new Error("Result too large");
+            seen.set(m.id, m.text);
+            ctx.event("message", m.text);
+            p.settled = Date.now();
           }
-          if (res.needsInput === true) { finish("uncertain", "Grok Bot requires user input"); return; }
-          if (res.busy === true || res.streaming === true || res.anchored !== true) settled = Date.now();
-          else if (seen.size && Date.now() - settled >= 2000) {
-            finish("uncertain", "Grok Bot observed without native terminal signal; main Agent acceptance required");
-            return;
-          }
-          await new Promise<void>((r) => {
-            const t = setTimeout(() => { wake = undefined; r(); }, Math.min(250, Math.max(1, deadline - Date.now())));
-            wake = () => { clearTimeout(t); wake = undefined; r(); };
-          });
+          if (res.needsInput === true) return finish("uncertain", "Grok Bot requires user input");
+          if (res.busy === true || res.streaming === true || res.anchored !== true) p.settled = Date.now();
+          else if (seen.size && Date.now() - p.settled >= 2000) return finish("uncertain", "Grok Bot observed without native terminal signal; main Agent acceptance required");
+          await R.waitUntil(waiters, Math.min(250, Math.max(1, deadline - Date.now())), () => st.closed);
         }
         finish("uncertain", "Grok Bot observation timed out");
-      } catch { finish("uncertain", "Grok Bot failed after submission"); }
+      } catch {
+        finish("uncertain", "Grok Bot failed after submission");
+      }
     })();
     return driver;
   } catch (err) {
-    if (submitted) { finish("uncertain", "Grok Bot failed after submission"); return driver; }
-    close(); throw err;
+    if (st.submitted) {
+      finish("uncertain", "Grok Bot failed after submission");
+      return driver;
+    }
+    close();
+    throw err;
   }
 }

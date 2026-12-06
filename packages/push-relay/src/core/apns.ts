@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { base64Decode, base64UrlEncode, hexEncode, sha256, utf8Encode } from "@kulo/edge-core";
+import * as E from "@kulo/edge-core";
 import type { PushRelayAttestRequest, PushRelaySendResponse } from "./schema.js";
 
 export interface ApnsJwtProvider {
@@ -11,53 +11,48 @@ export interface ApnsTransportInput {
   env: PushRelayAttestRequest["env"]; apnsToken: string; headers: Record<string, string>; payload: object; jwt: string;
 }
 export interface ApnsTransport { send(input: ApnsTransportInput): Promise<PushRelaySendResponse> }
-
-function parseApnsKeyDer(privateKeyPem: string): Uint8Array<ArrayBuffer> {
-  const pem = /^-----BEGIN PRIVATE KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PRIVATE KEY-----$/
-    .exec(privateKeyPem.replaceAll("\\n", "\n").trim());
-  if (!pem) throw new TypeError("invalid_apns_signing_key");
-  return base64Decode(pem[1]!.replace(/\s/g, ""));
+export const checkJwtTime = (nowMs: number): void => {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("invalid_jwt_time");
+};
+function parseApnsKeyDer(pem: string): Uint8Array<ArrayBuffer> {
+  const m = /^-----BEGIN PRIVATE KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PRIVATE KEY-----$/.exec(pem.replaceAll("\\n", "\n").trim());
+  if (!m) throw new TypeError("invalid_apns_signing_key");
+  return E.base64Decode(m[1]!.replace(/\s/g, ""));
 }
+export const computeApnsKeyFingerprint = async (pem: string): Promise<string> =>
+  E.hexEncode((await E.sha256(parseApnsKeyDer(pem))).subarray(0, 8));
 
-export async function computeApnsKeyFingerprint(privateKeyPem: string): Promise<string> {
-  return hexEncode((await sha256(parseApnsKeyDer(privateKeyPem))).subarray(0, 8));
-}
-
-export async function createApnsJwtSigner(opts: {
-  teamId: string; keyId: string; privateKeyPem: string;
-}): Promise<ApnsJwtSigner> {
+export async function createApnsJwtSigner(opts: { teamId: string; keyId: string; privateKeyPem: string }): Promise<ApnsJwtSigner> {
   const { teamId, keyId } = opts;
   if (![teamId, keyId].every(id => /^[A-Z0-9]{10}$/.test(id))) throw new TypeError("invalid_apns_identity");
-  const key = await crypto.subtle.importKey(
-    "pkcs8", parseApnsKeyDer(opts.privateKeyPem), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"],
-  );
-  const enc = (v: object) => base64UrlEncode(utf8Encode(JSON.stringify(v)));
+  const key = await crypto.subtle.importKey("pkcs8", parseApnsKeyDer(opts.privateKeyPem), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const enc = (v: object) => E.base64UrlEncode(E.utf8Encode(JSON.stringify(v)));
   const header = enc({ alg: "ES256", kid: keyId });
   return {
-    teamId,
-    keyId,
+    teamId, keyId,
     async sign(nowMs = Date.now()) {
-      if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("invalid_jwt_time");
+      checkJwtTime(nowMs);
       const input = `${header}.${enc({ iss: teamId, iat: Math.floor(nowMs / 1000) })}`;
-      const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, utf8Encode(input));
-      return `${input}.${base64UrlEncode(new Uint8Array(sig))}`;
+      const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, E.utf8Encode(input));
+      return `${input}.${E.base64UrlEncode(new Uint8Array(sig))}`;
     },
   };
 }
-
-export async function createApnsJwtProvider(opts: {
-  teamId: string; keyId: string; privateKeyPem: string;
-}): Promise<ApnsJwtProvider> {
+export async function createApnsJwtProvider(opts: { teamId: string; keyId: string; privateKeyPem: string }): Promise<ApnsJwtProvider> {
   const signer = await createApnsJwtSigner(opts);
   const { teamId, keyId } = signer;
   let entry: { issuedAt: number; promise: Promise<string>; token?: string } | undefined;
   return {
     getToken(nowMs = Date.now()) {
-      if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new RangeError("invalid_jwt_time");
+      checkJwtTime(nowMs);
       if (entry && nowMs >= entry.issuedAt && nowMs < entry.issuedAt + 50 * 60_000) return entry.promise;
-      const promise = signer.sign(nowMs)
-        .then(token => { if (entry?.promise === promise) entry.token = token; return token; })
-        .catch(err => { if (entry?.promise === promise) entry = undefined; throw err; });
+      const promise = signer.sign(nowMs).then(token => {
+        if (entry?.promise === promise) entry.token = token;
+        return token;
+      }).catch(err => {
+        if (entry?.promise === promise) entry = undefined;
+        throw err;
+      });
       entry = { issuedAt: nowMs, promise };
       return promise;
     },
@@ -66,7 +61,6 @@ export async function createApnsJwtProvider(opts: {
     },
   };
 }
-
 const APNS_REASONS = new Set([
   "BadCertificate", "BadCertificateEnvironment", "BadCollapseId", "BadDeviceToken", "BadEnvironmentKeyIdInToken",
   "BadExpirationDate", "BadMessageId", "BadPath", "BadPriority", "BadTopic", "DeviceTokenNotForTopic",
@@ -76,7 +70,6 @@ const APNS_REASONS = new Set([
   "TooManyRequests", "TopicDisallowed", "Unregistered", "UnrelatedKeyIdInToken",
 ]);
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
 export function parseApnsResponse(status: number, headers: Headers, body: string, nowMs = Date.now()): PushRelaySendResponse {
   const reply: PushRelaySendResponse = { ok: status === 200, status };
   const id = headers.get("apns-id");

@@ -1,110 +1,313 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { redactSensitiveText } from "@kulo/protocol";
-import { atomicReplaceFile, writePrivateJsonAtomic } from "./platform-fs.js";
+import { spawnSync } from "node:child_process";
+import * as P from "@kulo/protocol";
+import { canonicalExecutionPath as canon } from "./isolation.js";
+import { atomicReplaceFile, ensurePrivateDir as privDir, isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
+import { isValidQuotaProbeResult } from "./external-agent-quota.js";
+import { CTRL_RE, defined, ignore, isObj, isSafeId, relUnder, sha256, trim, tryOr } from "./external-agent-rpc.js";
+import { isValidExternalContextUsage } from "./external-agent-validation.js";
+import { computeStagedDiff, SAFE_HOST_GIT_ARGS, safeHostGitEnv, type WorkspaceManifest } from "./staged-workspace.js";
 
+type Report = P.ExternalAgentPendingReport;
+type Run = P.ExternalAgentRun;
 const SECRET_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTHORIZATION)/i;
+const RO_IGNORED = new Set(".git .kulo-env node_modules .DS_Store dist coverage target .next .nuxt .turbo .parcel-cache .vite .pytest_cache .mypy_cache .ruff_cache __pycache__ .venv".split(" "));
+const rp = (p: string) => tryOr(() => fs.realpathSync(p), path.resolve(p));
+export const TERMINAL_STATES = new Set<Run["state"]>(["completed", "failed", "cancelled", "uncertain"]);
+export const isTermState = (s: Run["state"]): boolean => TERMINAL_STATES.has(s);
+export const safeSeg = (id: string): string => id.replace(/[^A-Za-z0-9._-]/g, "_");
+export type RoSnap = { kind: "git" | "stat"; entries: Map<string, string> } | { kind: "skipped" };
+export interface StoredStagedTask {
+  version: 1; taskId: string; projectId?: string; sourceDir: string; stagedDir: string;
+  scratchNotesDir: string; workspaceMode: P.ExternalWorkspaceMode; baseline: WorkspaceManifest; appliedAt?: number;
+}
+export interface StoredRun {
+  version: 1; managedProcesses?: boolean; fingerprint: string; cwd: string; executionCwd?: string;
+  workspaceMode?: P.ExternalWorkspaceMode; scratchNotesDir?: string; executable: string; projectId?: string;
+  directoryId?: string; grantRevision?: number; readOnly: boolean; pendingReports?: Report[]; run: Run;
+}
 
 export class EnvSecretCache {
-  #keys: string[] = [];
-  #entries: Array<[string, string]> = [];
-  #values: string[] = [];
-  #checked = false;
-  invalidate(): void { this.#checked = false; }
+  #vals: string[] = [];
+  #ok = false;
+  invalidate(): void { this.#ok = false; }
   get(): readonly string[] {
-    if (!this.#checked) {
-      this.#checked = true;
-      queueMicrotask(() => { this.#checked = false; });
-      const keys = Object.keys(process.env);
-      const same = keys.length === this.#keys.length && keys.every((k, i) => k === this.#keys[i]) &&
-        this.#entries.every(([n, v]) => process.env[n] === v);
-      if (!same) {
-        const entries: Array<[string, string]> = [], seen = new Set<string>();
-        for (const name of keys) {
-          const val = SECRET_KEY_RE.test(name) ? process.env[name] : undefined;
-          if (val && val.length >= 4) { entries.push([name, val]); seen.add(val); }
-        }
-        this.#keys = keys; this.#entries = entries; this.#values = [...seen];
-      }
-    }
-    return this.#values;
+    if (this.#ok) return this.#vals;
+    this.#ok = true;
+    queueMicrotask(() => { this.#ok = false; });
+    const seen = new Set<string>();
+    for (const [k, v] of Object.entries(process.env)) if (v && v.length >= 4 && SECRET_KEY_RE.test(k)) seen.add(v);
+    return (this.#vals = [...seen]);
   }
 }
 
-export function redactWithKnownSecrets(value: string, ephemeral: Iterable<string>, envSecrets: readonly string[]): string {
-  let safe = redactSensitiveText(value);
-  for (const s of ephemeral) if (s && safe.includes(s)) safe = safe.replaceAll(s, "[REDACTED]");
-  for (const s of envSecrets) if (safe.includes(s)) safe = safe.replaceAll(s, "[REDACTED]");
+export function redactWithKnownSecrets(val: string, eph: Iterable<string>, envSec: readonly string[]): string {
+  let safe = P.redactSensitiveText(val);
+  for (const s of eph) if (s && safe.includes(s)) safe = safe.replaceAll(s, "[REDACTED]");
+  for (const s of envSec) if (safe.includes(s)) safe = safe.replaceAll(s, "[REDACTED]");
   return safe;
 }
-
-interface Slot<T> {
-  readonly runId: string; readonly file: string;
-  timer?: NodeJS.Timeout; pending?: T; inFlight: boolean; chain: Promise<void>;
-}
-
+interface Slot<T> { readonly id: string; timer?: NodeJS.Timeout; pending?: T; busy: boolean; chain: Promise<void>; }
 /** Per-runId serialized atomic receipt persister with debounced streaming coalescing. */
 export class RunReceiptPersister<T extends { fingerprint: string; run: { id: string } }> {
   readonly #slots = new Map<string, Slot<T>>();
-  constructor(private readonly rootDir: string, private readonly hash: (v: string) => string, private readonly onError: (e: Error) => void) {}
-
-  writeSyncIfIdle(stored: T): void {
-    if (stored.fingerprint === "probe") return;
-    const slot = this.#slots.get(stored.run.id);
-    if (slot?.inFlight) { void this.flush(stored); return; }
-    if (slot) { if (slot.timer) clearTimeout(slot.timer); this.#slots.delete(stored.run.id); }
-    writePrivateJsonAtomic(slot?.file ?? path.join(this.rootDir, `${this.hash(stored.run.id)}.json`), stored, { pretty: false, fsync: false });
+  constructor(private readonly root: string, private readonly hash: (v: string) => string, private readonly onErr: (e: Error) => void) {}
+  #file(id: string): string { return path.join(this.root, `${this.hash(id)}.json`); }
+  #clear(s: Slot<T>): void {
+    clearTimeout(s.timer);
+    s.timer = undefined;
   }
-
-  schedule(stored: T, debounceMs = 250): void { void this.#enqueue(stored, debounceMs); }
-  flush(stored: T): Promise<void> { return this.#enqueue(stored); }
-  whenIdle(runId: string): Promise<void> { return this.#slots.get(runId)?.chain ?? Promise.resolve(); }
-
+  writeSyncIfIdle(st: T): void {
+    if (st.fingerprint === "probe") return;
+    const s = this.#slots.get(st.run.id);
+    if (s?.busy) return void this.flush(st);
+    if (s) {
+      clearTimeout(s.timer);
+      this.#slots.delete(st.run.id);
+    }
+    writePrivateJsonAtomic(this.#file(st.run.id), st, { pretty: false, fsync: false });
+  }
+  schedule(st: T, ms = 250): void { void this.#enqueue(st, ms); }
+  flush(st: T): Promise<void> { return this.#enqueue(st); }
+  whenIdle(id: string): Promise<void> { return this.#slots.get(id)?.chain ?? Promise.resolve(); }
   async flushAll(): Promise<void> {
     while (this.#slots.size > 0) {
       const chains: Array<Promise<void>> = [];
       for (const s of [...this.#slots.values()]) {
-        if (s.timer) { clearTimeout(s.timer); s.timer = undefined; }
-        if (s.pending) chains.push(this.#kick(s));
-        else if (s.inFlight) chains.push(s.chain);
-        else this.#slots.delete(s.runId);
+        this.#clear(s);
+        if (s.pending || s.busy) chains.push(s.pending ? this.#kick(s) : s.chain);
+        else this.#slots.delete(s.id);
       }
-      if (!chains.length) break;
-      await Promise.allSettled(chains);
+      if (chains.length) await Promise.allSettled(chains);
     }
   }
-
-  #enqueue(stored: T, debounceMs?: number): Promise<void> {
-    if (stored.fingerprint === "probe") return Promise.resolve();
-    const id = stored.run.id;
-    let slot = this.#slots.get(id);
-    if (!slot) this.#slots.set(id, (slot = { runId: id, file: path.join(this.rootDir, `${this.hash(id)}.json`), inFlight: false, chain: Promise.resolve() }));
-    slot.pending = stored;
-    if (debounceMs !== undefined) {
-      if (!slot.timer && !slot.inFlight) {
-        slot.timer = setTimeout(() => { slot!.timer = undefined; void this.#kick(slot!); }, debounceMs);
-        slot.timer.unref();
-      }
-      return slot.chain;
+  #enqueue(st: T, ms?: number): Promise<void> {
+    if (st.fingerprint === "probe") return Promise.resolve();
+    const id = st.run.id;
+    const s = this.#slots.get(id) ?? { id, busy: false, chain: Promise.resolve() };
+    this.#slots.set(id, s);
+    s.pending = st;
+    if (ms === undefined) {
+      this.#clear(s);
+      return this.#kick(s);
     }
-    if (slot.timer) { clearTimeout(slot.timer); slot.timer = undefined; }
-    return this.#kick(slot);
+    if (!s.timer && !s.busy) {
+      s.timer = setTimeout(() => {
+        s.timer = undefined;
+        void this.#kick(s);
+      }, ms).unref();
+    }
+    return s.chain;
   }
-
-  #kick(slot: Slot<T>): Promise<void> {
-    if (slot.inFlight || !slot.pending) return slot.chain;
-    slot.inFlight = true;
-    const run = async () => {
+  #kick(s: Slot<T>): Promise<void> {
+    if (s.busy || !s.pending) return s.chain;
+    s.busy = true;
+    const file = this.#file(s.id);
+    return (s.chain = s.chain.catch(() => {}).then(async () => {
       try {
-        while (slot.pending) {
-          const target = slot.pending; slot.pending = undefined;
-          const temp = `${slot.file}.${randomUUID()}.tmp`;
-          try { await fs.promises.writeFile(temp, JSON.stringify(target), { mode: 0o600 }); await atomicReplaceFile(temp, slot.file); }
-          catch (err) { await fs.promises.unlink(temp).catch(() => {}); this.onError(err instanceof Error ? err : new Error("Receipt persistence failed")); }
+        while (s.pending) {
+          const target = s.pending;
+          s.pending = undefined;
+          const tmp = `${file}.${randomUUID()}.tmp`;
+          try {
+            await fs.promises.writeFile(tmp, JSON.stringify(target), { mode: 0o600 });
+            await atomicReplaceFile(tmp, file);
+          } catch (err) {
+            await fs.promises.unlink(tmp).catch(() => {});
+            this.onErr(err instanceof Error ? err : new Error("Receipt persistence failed"));
+          }
         }
-      } finally { slot.inFlight = false; if (!slot.timer && !slot.pending) this.#slots.delete(slot.runId); }
-    };
-    return (slot.chain = slot.chain.then(run, run));
+      } finally {
+        s.busy = false;
+        if (!s.timer && !s.pending) this.#slots.delete(s.id);
+      }
+    }));
   }
+}
+
+export function loadStoredReceipts(
+  root: string, runs: Map<string, StoredRun>, staged: Map<string, StoredStagedTask>, persister: RunReceiptPersister<StoredRun>,
+): void {
+  const rd = (n: string) => JSON.parse(fs.readFileSync(path.join(root, n), "utf8"));
+  for (const name of fs.readdirSync(root)) {
+    if (/^staged-[a-f0-9]{64}\.json$/.test(name)) {
+      const s = rd(name) as StoredStagedTask;
+      if (s.version === 1 && isSafeId(s.taskId) && path.isAbsolute(s.sourceDir) && path.isAbsolute(s.stagedDir)) staged.set(s.taskId, s);
+      continue;
+    }
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const st = rd(name) as StoredRun;
+    const { run } = st;
+    if (st.version !== 1 || !isSafeId(run?.id) || !isSafeId(run.taskId) || typeof st.fingerprint !== "string" || !path.isAbsolute(st.cwd)) throw new Error("Invalid receipt");
+    let dirty = false;
+    const fix = (c: boolean, fn: () => void) => {
+      if (!c) return;
+      fn();
+      dirty = true;
+    };
+    fix(!Array.isArray(run.permissions) || run.permissions.length > 0, () => { run.permissions = []; });
+    fix(run.latestQuota !== undefined && !isValidQuotaProbeResult(run.latestQuota), () => { delete run.latestQuota; });
+    fix(run.contextUsage !== undefined && !isValidExternalContextUsage(run.contextUsage), () => { delete run.contextUsage; });
+    fix(run.activeSessionMode !== undefined && (typeof run.activeSessionMode !== "string" || !run.activeSessionMode.trim() || run.activeSessionMode.length > 128), () => { delete run.activeSessionMode; });
+    fix(!isTermState(run.state), () => Object.assign(run, { state: "uncertain", uncertainReason: "env_restart", quiescent: false, error: "Env restarted before terminal result" }));
+    runs.set(run.id, st);
+    if (dirty) persister.writeSyncIfIdle(st);
+  }
+}
+const isIgnoredRo = (rel: string, scratch?: string) => {
+  if (scratch && (rel === scratch || rel.startsWith(`${scratch}/`))) return true;
+  const p = rel.split("/");
+  return p.some((s) => RO_IGNORED.has(s)) || [".tsbuildinfo", ".pyc", ".pyo"].some((x) => (p.at(-1) ?? "").endsWith(x));
+};
+export function captureRoSnapshot(cwd: string, scratchDir?: string): RoSnap {
+  const scratchRel = scratchDir ? tryOr(() => relUnder(rp(cwd), rp(scratchDir))?.split(path.sep).join("/"), undefined) : undefined;
+  const entries = new Map<string, string>();
+  if (fs.existsSync(path.join(cwd, ".git"))) {
+    const res = spawnSync("git", [...SAFE_HOST_GIT_ARGS, "-C", cwd, "status", "--porcelain=v1", "-uall"], {
+      encoding: "utf8", env: safeHostGitEnv(), timeout: 10_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    if (!res.error && res.status === 0) {
+      for (const line of res.stdout.split(/\r?\n/)) {
+        if (line.length < 4) continue;
+        const raw = line.slice(3).trim();
+        const ren = raw.lastIndexOf(" -> ");
+        const rel = (ren >= 0 ? raw.slice(ren + 4) : raw).replace(/^"(.*)"$/, "$1").replace(/\\/g, "/");
+        if (rel && !isIgnoredRo(rel, scratchRel)) entries.set(rel, line.slice(0, 2));
+      }
+      return { kind: "git", entries };
+    }
+  }
+  let exceeded = false;
+  const walk = (dir: string, relDir: string) => {
+    for (const name of tryOr(() => fs.readdirSync(dir), [])) {
+      if (exceeded) return;
+      const rel = relDir ? `${relDir}/${name}` : name;
+      if (isIgnoredRo(rel, scratchRel)) continue;
+      const full = path.join(dir, name);
+      const st = tryOr(() => fs.lstatSync(full), undefined);
+      if (!st) continue;
+      if (st.isDirectory() && !st.isSymbolicLink()) walk(full, rel);
+      else if (st.isFile() || st.isSymbolicLink()) {
+        if (entries.size >= 10_000) return void (exceeded = true);
+        entries.set(rel, st.isSymbolicLink() ? `symlink:${fs.readlinkSync(full)}` : `${st.size}:${Math.trunc(st.mtimeMs)}`);
+      }
+    }
+  };
+  walk(cwd, "");
+  return exceeded ? { kind: "skipped" } : { kind: "stat", entries };
+}
+export function recordFinishWorkspaceDiff(st: StoredRun, staged: StoredStagedTask | undefined, roBefore: RoSnap | undefined, redact: (v: string) => string): void {
+  const { run } = st;
+  const extraIgnoredPaths = st.scratchNotesDir ? [st.scratchNotesDir] : undefined;
+  const setRo = (m: string[], discardedFromClone: boolean) => {
+    if (m.length) run.readOnlyViolation = { mutatedPaths: m.slice(0, 50), totalCount: m.length, discardedFromClone };
+  };
+  const sDiff = (maxPreviewBytes: number) =>
+    computeStagedDiff({ sourceDir: staged!.sourceDir, stagedDir: staged!.stagedDir, baseline: staged!.baseline, maxPreviewBytes, extraIgnoredPaths });
+  ignore(() => {
+    if (st.workspaceMode === "staged" && staged && !staged.appliedAt && fs.existsSync(staged.stagedDir)) {
+      const { diff: _d, filteredPath: _f, autoExecPaths: _a, ...sum } = sDiff(24 * 1024);
+      run.stagedDiff = { ...sum, unifiedPreview: redact(sum.unifiedPreview).slice(0, 24 * 1024) };
+    } else if (st.workspaceMode === "read_only" && st.executionCwd && st.executionCwd !== st.cwd && staged && fs.existsSync(staged.stagedDir)) {
+      const d = sDiff(4096);
+      setRo([...new Set([...d.added, ...d.modified, ...d.deleted, ...(d.emptyDirsAdded ?? []), ...(d.emptyDirsDeleted ?? [])])].sort(), true);
+    } else if (st.readOnly && roBefore && roBefore.kind !== "skipped") {
+      const a = captureRoSnapshot(st.cwd, st.scratchNotesDir);
+      if (a.kind === roBefore.kind) setRo([...new Set([...roBefore.entries.keys(), ...a.entries.keys()])].filter((k) => roBefore.entries.get(k) !== a.entries.get(k)).sort(), false);
+    }
+  });
+}
+export function ackPendingReports(st: StoredRun, ackIds?: readonly string[]): boolean {
+  if (!ackIds?.length || !st.pendingReports?.length) return false;
+  const ack = new Set(ackIds);
+  const rem = st.pendingReports.filter((p) => {
+    if (!ack.has(p.reportId)) return true;
+    for (const f of p.files ?? []) ignore(() => fs.rmSync(f.snapshotPath, { force: true }));
+    return false;
+  });
+  if (rem.length === st.pendingReports.length) return false;
+  if (rem.length) st.pendingReports = rem;
+  else delete st.pendingReports;
+  return true;
+}
+export function inferPhase(type: Run["events"][number]["type"], text: string, hasPerms: boolean, cur?: P.WorkerExecutionPhase): P.WorkerExecutionPhase {
+  if (hasPerms || type === "permission") return "waiting_permission";
+  if (type === "message") return "responding";
+  if (type !== "tool") return cur ?? "starting";
+  if (/\b(test|vitest|jest|pytest|lint|eslint|build|typecheck|tsc|cargo\s+test|go\s+test|npm\s+test|pnpm\s+(?:test|build|typecheck|lint))\b/i.test(text)) return "verifying";
+  return /\b(write|edit|patch|apply_patch|replace|create_file|write_file|delete_file|write_to_file|multi_replace|sed\s+-i|mv\s+|rm\s+)\b/i.test(text) ? "editing" : "investigating";
+}
+export function recordTouchedFiles(run: Run, text: string, cwd: string): void {
+  const seen = new Set(run.touchedFiles ?? []);
+  const norm = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  for (const m of text.matchAll(/(?:^|[\s"'`(])((?:\/[^\s"'`),;:]+)|(?:[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12}))/g)) {
+    const raw = m[1]?.trim().replace(/[.,;:]+$/, "");
+    if (!raw || raw.includes("://") || raw.startsWith("//")) continue;
+    const c = norm && raw.startsWith(`${norm}/`) ? raw.slice(norm.length + 1) : raw.startsWith("/") ? "" : raw;
+    if (!c || c.length > 240 || c.startsWith("..") || c.startsWith(".git/") || seen.has(c)) continue;
+    if (seen.size >= 25) break;
+    seen.add(c);
+  }
+  if (seen.size) run.touchedFiles = [...seen];
+}
+export function detectMacApp(bundle: string): { installed: boolean; version?: string } {
+  if (process.platform !== "darwin") return { installed: false };
+  for (const b of [path.join("/Applications", bundle), path.join(os.homedir(), "Applications", bundle)]) {
+    if (!tryOr(() => fs.statSync(b).isDirectory(), false)) continue;
+    const v = tryOr(() => fs.readFileSync(path.join(b, "Contents", "Info.plist"), "utf8").match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]{1,64})<\/string>/)?.[1]?.trim(), undefined);
+    return defined({ installed: true, version: v && !CTRL_RE.test(v) ? v : undefined });
+  }
+  return { installed: false };
+}
+export function buildOfflineReport(
+  st: StoredRun, root: string, raw: Record<string, unknown>, overlapsProtected: (c: string) => boolean, redact: (v: string) => string,
+): { entry: Report; result: Record<string, unknown> } {
+  if ((st.pendingReports?.length ?? 0) >= 16) throw new Error("Outbox full");
+  const state = String(raw.state);
+  if (!["progress", "blocked", "ready", "failed"].includes(state)) throw new Error("Invalid report state");
+  const field = (v: unknown, max: number, req = false): string | undefined => {
+    if (v === undefined && !req) return undefined;
+    if (typeof v !== "string" || !v.trim() || v.length > max || v.includes("\0")) throw new Error(v === undefined ? "Missing field" : "Invalid field");
+    return v.trim();
+  };
+  const sum = field(raw.summary, 4000, true)!;
+  const deliv = field(raw.deliverable, 60_000);
+  const q = field(raw.question, 2000);
+  const reportId = `outbox-${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const files: P.ExternalAgentPendingReportFile[] = [];
+  if (raw.files !== undefined) {
+    if (!Array.isArray(raw.files) || raw.files.length > 16) throw new Error("Invalid report files");
+    const base = canon(st.executionCwd ?? st.cwd);
+    const scratch = st.scratchNotesDir ? canon(st.scratchNotesDir) : undefined;
+    const dir = privDir(path.join(root, "outbox", sha256(st.run.id)));
+    let total = 0;
+    for (const [i, item] of raw.files.entries()) {
+      if (!isObj(item)) throw new Error("Invalid file entry");
+      const rawP = field(item.path, 4096, true)!;
+      const c = canon(path.isAbsolute(rawP) ? rawP : path.resolve(base, rawP));
+      if (!(within(c, base) || Boolean(scratch && within(c, scratch))) || overlapsProtected(c)) throw new Error(`File escapes workspace: ${rawP}`);
+      const ls = fs.lstatSync(c);
+      if (!ls.isFile() || ls.isSymbolicLink() || ls.size <= 0 || ls.size > 25 * 1024 * 1024 || (total += ls.size) > 50 * 1024 * 1024) throw new Error(`Invalid snapshot file: ${rawP}`);
+      const snap = path.join(dir, `${reportId}-${i}-${safeSeg(path.basename(c)).slice(0, 80) || "file"}`);
+      const bytes = fs.readFileSync(c);
+      fs.writeFileSync(snap, bytes, { mode: 0o600 });
+      files.push(defined({
+        originalPath: rawP, snapshotPath: snap, size: bytes.byteLength, sha256: sha256(bytes),
+        name: trim(item.name, 180), mimeType: trim(item.mime_type, 120), caption: trim(item.caption, 500),
+      }));
+    }
+  }
+  return {
+    entry: defined({
+      reportId, state: state as Report["state"], summary: redact(sum), at: Date.now(),
+      deliverable: deliv ? redact(deliv) : undefined, question: q ? redact(q) : undefined, files: files.length ? files : undefined,
+    }),
+    result: defined({
+      recorded: true as const, queuedOffline: true as const, reportId, pendingNativeCompletion: true as const,
+      instruction: ["ready", "blocked", "failed"].includes(state) ? "Report recorded. End your turn immediately with one brief sentence." : undefined,
+    }),
+  };
 }
