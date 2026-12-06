@@ -1,128 +1,132 @@
 /// <reference types="vite/client" />
 import { Button, Spinner } from "@heroui/react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChatAttachment } from "@kulo/protocol";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask, TextLayer } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.mjs?worker&url";
 import { translate as tr, useI18n } from "../../kulo-i18n";
-import { KuloIcon } from "../../kulo-icon";
 import { readFileAsset } from "./file-actions";
-import { PdfBinaryDataFactory } from "./pdf-preview-assets";
-import { resetPdfPageScroll } from "./pdf-reading-position";
+import { OfficePagerToolbar, PreviewFeedback, useElementSize, useOfficeLoad, usePageScrollReset } from "./office-preview-shell";
 import "./pdf-preview.css";
 
-type PdfLibrary = typeof import("pdfjs-dist");
-let library: Promise<PdfLibrary> | undefined;
-function loadLibrary(): Promise<PdfLibrary> {
-  library ??= import("pdfjs-dist").then((pdfjs) => { pdfjs.GlobalWorkerOptions.workerSrc = workerUrl; return pdfjs; }).catch((error: unknown) => { library = undefined; throw error; });
-  return library;
+const PDF_RESOURCES = {
+  cMapUrl: import.meta.glob<string>("../../../node_modules/pdfjs-dist/cmaps/*.bcmap", { eager: true, query: "?url&no-inline", import: "default" }),
+  standardFontDataUrl: import.meta.glob<string>("../../../node_modules/pdfjs-dist/standard_fonts/*.{pfb,ttf}", { eager: true, query: "?url&no-inline", import: "default" }),
+  wasmUrl: import.meta.glob<string>("../../../node_modules/pdfjs-dist/wasm/*.wasm", { eager: true, query: "?url&no-inline", import: "default" }),
+};
+
+export class PdfBinaryDataFactory {
+  async fetch({ kind, filename }: { kind: string; filename: string }): Promise<Uint8Array> {
+    if (!Object.hasOwn(PDF_RESOURCES, kind) || !/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Invalid PDF resource");
+    const url = Object.entries(PDF_RESOURCES[kind as keyof typeof PDF_RESOURCES]).find(([k]) => k.endsWith(`/${filename}`))?.[1];
+    if (!url) throw new Error(`PDF resource unavailable: ${filename}`);
+    const res = await fetch(url, { credentials: "same-origin", redirect: "error" });
+    if (!res.ok) throw new Error(`Unable to load PDF resource (${res.status})`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
 }
 
-function dispose(task: { destroy(): Promise<void> }): void {
-  void task.destroy().catch((error: unknown) => console.warn("Unable to release PDF preview", error));
-}
+let lib: Promise<typeof import("pdfjs-dist")> | undefined;
+const loadLib = () => (lib ??= import("pdfjs-dist").then((pdfjs) => {
+  pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+  return pdfjs;
+}).catch((e: unknown) => {
+  lib = undefined;
+  throw e;
+}));
 
-/** A single page stays mounted when FileMessage moves its live preview into the full-screen dialog. */
 export default function PdfPreview({ asset }: { asset: ChatAttachment }) {
   useI18n();
-  const [document, setDocument] = useState<PDFDocumentProxy>();
-  const [error, setError] = useState("");
-  const [attempt, setAttempt] = useState(0);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
-  useEffect(() => {
-    const controller = new AbortController();
-    let task: ReturnType<PdfLibrary["getDocument"]> | undefined;
-    setDocument(undefined); setError("");
-    void (async () => {
-      const [pdfjs, response] = await Promise.all([loadLibrary(), readFileAsset(asset.id, controller.signal)]);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      controller.signal.throwIfAborted();
-      task = pdfjs.getDocument({ data: bytes, useWorkerFetch: false, BinaryDataFactory: PdfBinaryDataFactory,
-        disableWorkerRendering: true, stopAtErrors: true });
+  const { data: doc, error, retry } = useOfficeLoad<PDFDocumentProxy>(
+    [asset.id],
+    async (sig, _, onDispose) => {
+      const [pdfjs, res] = await Promise.all([loadLib(), readFileAsset(asset.id, sig)]);
+      const data = new Uint8Array(await res.arrayBuffer());
+      sig.throwIfAborted();
+      const task = pdfjs.getDocument({ data, useWorkerFetch: false, BinaryDataFactory: PdfBinaryDataFactory, disableWorkerRendering: true, stopAtErrors: true });
+      onDispose(() => void task.destroy().catch((e: unknown) => console.warn("Unable to release PDF preview", e)));
       const opened = await task.promise;
-      if (!controller.signal.aborted) { setDocument(opened); setPage((current) => Math.min(current, opened.numPages)); }
-    })().catch((reason: unknown) => {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : tr("PDF 预览失败", "Unable to preview PDF"));
-    });
-    return () => { controller.abort(); if (task) dispose(task); };
-  }, [asset.id, attempt]);
-  if (error) return <div className="kulo-artifact-feedback" role="alert"><span>{error}</span><Button size="sm" variant="secondary" onPress={() => setAttempt((value) => value + 1)}>{tr("重试", "Retry")}</Button></div>;
-  if (!document) return <div className="kulo-artifact-feedback" role="status"><Spinner size="sm" /><span>{tr("正在加载 PDF", "Loading PDF")}</span></div>;
-  return <div className="kulo-pdf-preview">
-    <div className="kulo-pdf-toolbar" aria-label={tr("PDF 阅读工具", "PDF reading controls")}>
-      <div className="kulo-pdf-controls">
-        <Button size="sm" variant="ghost" isIconOnly aria-label={tr("上一页", "Previous page")} isDisabled={page <= 1} onPress={() => setPage((current) => current - 1)}><KuloIcon name="arrow-left" size={16} /></Button>
-        <span className="kulo-pdf-page-label" aria-live="polite">{tr(`第 ${page} 页 / 共 ${document.numPages} 页`, `Page ${page} / ${document.numPages}`)}</span>
-        <Button size="sm" variant="ghost" isIconOnly aria-label={tr("下一页", "Next page")} isDisabled={page >= document.numPages} onPress={() => setPage((current) => current + 1)}><KuloIcon name="chevron-right" size={16} /></Button>
-      </div>
-      <div className="kulo-pdf-controls">
-        <Button size="sm" variant="ghost" isDisabled={zoom <= 0.5} aria-label={tr("缩小 PDF", "Zoom PDF out")} onPress={() => setZoom((current) => Math.max(0.5, current - 0.25))}>−</Button>
-        <Button size="sm" variant="ghost" aria-label={tr("PDF 适合宽度", "Fit PDF to width")} onPress={() => setZoom(1)}>{zoom === 1 ? tr("适合宽度", "Fit width") : `${Math.round(zoom * 100)}%`}</Button>
-        <Button size="sm" variant="ghost" isDisabled={zoom >= 2.5} aria-label={tr("放大 PDF", "Zoom PDF in")} onPress={() => setZoom((current) => Math.min(2.5, current + 0.25))}>+</Button>
-      </div>
+      if (!sig.aborted) setPage((cur) => Math.min(cur, opened.numPages));
+      return opened;
+    },
+    { fallbackError: tr("PDF 预览失败", "Unable to preview PDF") },
+  );
+  if (error) return <PreviewFeedback error={error.message} onRetry={retry} />;
+  if (!doc) return <PreviewFeedback loadingText={tr("正在加载 PDF", "Loading PDF")} />;
+
+  return (
+    <div className="kulo-pdf-preview">
+      <OfficePagerToolbar
+        ariaLabel={tr("PDF 阅读工具", "PDF reading controls")} className="kulo-pdf-toolbar"
+        controlsClassName="kulo-pdf-controls" labelClassName="kulo-pdf-page-label"
+        page={page} total={doc.numPages} prevLabel={tr("上一页", "Previous page")} nextLabel={tr("下一页", "Next page")}
+        pageLabel={tr(`第 ${page} 页 / 共 ${doc.numPages} 页`, `Page ${page} / ${doc.numPages}`)} onPage={setPage}
+        right={(
+          <div className="kulo-pdf-controls">
+            <Button size="sm" variant="ghost" isDisabled={zoom <= 0.5} aria-label={tr("缩小 PDF", "Zoom PDF out")} onPress={() => setZoom((z) => Math.max(0.5, z - 0.25))}>−</Button>
+            <Button size="sm" variant="ghost" aria-label={tr("PDF 适合宽度", "Fit PDF to width")} onPress={() => setZoom(1)}>{zoom === 1 ? tr("适合宽度", "Fit width") : `${Math.round(zoom * 100)}%`}</Button>
+            <Button size="sm" variant="ghost" isDisabled={zoom >= 2.5} aria-label={tr("放大 PDF", "Zoom PDF in")} onPress={() => setZoom((z) => Math.min(2.5, z + 0.25))}>+</Button>
+          </div>
+        )}
+      />
+      <PdfPage document={doc} number={page} zoom={zoom} />
     </div>
-    <PdfPage document={document} number={page} zoom={zoom} />
-  </div>;
+  );
 }
 
 function PdfPage({ document, number, zoom }: { document: PDFDocumentProxy; number: number; zoom: number }) {
-  const holder = useRef<HTMLDivElement>(null);
-  const previousPage = useRef(number);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const text = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(true);
-  const [attempt, setAttempt] = useState(0);
-  useLayoutEffect(() => {
-    resetPdfPageScroll(holder.current, previousPage.current, number);
-    previousPage.current = number;
-  }, [number]);
+  const [holder, setHolder] = useState<HTMLDivElement | null>(null);
+  const refs = useRef<{ canvas: HTMLCanvasElement | null; text: HTMLDivElement | null }>({ canvas: null, text: null });
+  const { width } = useElementSize(holder);
+  const [state, setState] = useState({ error: "", busy: true, attempt: 0 });
+  usePageScrollReset(holder, number);
+
   useEffect(() => {
-    const element = holder.current;
-    if (!element) return;
-    const resize = () => { if (element.clientWidth > 0) setWidth(element.clientWidth); };
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    if (!width || !canvas.current || !text.current) return;
-    let alive = true, page: PDFPageProxy | undefined, render: RenderTask | undefined, layer: TextLayer | undefined;
-    setError(""); setBusy(true);
-    const target = canvas.current, selection = text.current;
+    const { canvas, text } = refs.current;
+    if (!width || !canvas || !text) return;
+    let [alive, page, render, layer] = [true, undefined as PDFPageProxy | undefined, undefined as RenderTask | undefined, undefined as TextLayer | undefined];
+    setState((s) => ({ ...s, error: "", busy: true }));
     void (async () => {
       page = await document.getPage(number);
       if (!alive) return;
-      const base = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale: width / base.width * zoom });
-      const resolution = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(16_777_216 / (viewport.width * viewport.height)));
-      const context = target.getContext("2d");
-      if (!context) throw new Error(tr("此设备无法绘制 PDF", "This device cannot render PDF pages"));
-      target.width = Math.ceil(viewport.width * resolution); target.height = Math.ceil(viewport.height * resolution);
-      target.style.width = `${viewport.width}px`; target.style.height = `${viewport.height}px`;
-      selection.replaceChildren();
-      selection.style.setProperty("--total-scale-factor", String(viewport.scale));
-      render = page.render({ canvas: target, canvasContext: context, viewport, transform: resolution === 1 ? undefined : [resolution, 0, 0, resolution, 0, 0] });
+      const vp = page.getViewport({ scale: (width / page.getViewport({ scale: 1 }).width) * zoom });
+      const res = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(16_777_216 / (vp.width * vp.height)));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error(tr("此设备无法绘制 PDF", "This device cannot render PDF pages"));
+      Object.assign(canvas, { width: Math.ceil(vp.width * res), height: Math.ceil(vp.height * res) });
+      Object.assign(canvas.style, { width: `${vp.width}px`, height: `${vp.height}px` });
+      text.replaceChildren();
+      text.style.setProperty("--total-scale-factor", String(vp.scale));
+      render = page.render({ canvas, canvasContext: ctx, viewport: vp, transform: res === 1 ? undefined : [res, 0, 0, res, 0, 0] });
       await render.promise;
       if (!alive) return;
-      const pdfjs = await loadLibrary();
-      const content = await page.getTextContent();
+      const [pdfjs, content] = await Promise.all([loadLib(), page.getTextContent()]);
       if (!alive) return;
-      layer = new pdfjs.TextLayer({ textContentSource: content, container: selection, viewport });
+      layer = new pdfjs.TextLayer({ textContentSource: content, container: text, viewport: vp });
       await layer.render();
-      if (alive) setBusy(false);
-    })().catch((reason: unknown) => { if (alive) { setBusy(false); setError(reason instanceof Error ? reason.message : tr("PDF 页面无法显示", "Unable to render PDF page")); } });
-    return () => { alive = false; render?.cancel(); layer?.cancel(); page?.cleanup(); };
-  }, [document, number, width, zoom, attempt]);
-  return <div ref={holder} className="kulo-pdf-page-scroll scrollbar" role="region" aria-label={tr(`PDF 第 ${number} 页`, `PDF page ${number}`)} tabIndex={0}>
-    {error && <div className="kulo-artifact-feedback" role="alert"><span>{error}</span><Button size="sm" variant="secondary" onPress={() => setAttempt((value) => value + 1)}>{tr("重试", "Retry")}</Button></div>}
-    <div className="kulo-pdf-page" aria-busy={busy}>
-      <canvas ref={canvas} aria-label={tr(`PDF 第 ${number} 页`, `PDF page ${number}`)} />
-      <div ref={text} className="kulo-pdf-text-layer" />
-      {busy && <div className="kulo-pdf-rendering" role="status"><Spinner size="sm" /><span className="sr-only">{tr("正在绘制 PDF 页面", "Rendering PDF page")}</span></div>}
+      if (alive) setState((s) => ({ ...s, busy: false }));
+    })().catch((e: unknown) => {
+      if (alive) setState((s) => ({ ...s, busy: false, error: e instanceof Error ? e.message : tr("PDF 页面无法显示", "Unable to render PDF page") }));
+    });
+    return () => {
+      alive = false;
+      render?.cancel();
+      layer?.cancel();
+      page?.cleanup();
+    };
+  }, [document, number, width, zoom, state.attempt]);
+
+  const pageLabel = tr(`PDF 第 ${number} 页`, `PDF page ${number}`);
+  return (
+    <div ref={setHolder} className="kulo-pdf-page-scroll scrollbar" role="region" aria-label={pageLabel} tabIndex={0}>
+      {state.error && <PreviewFeedback error={state.error} onRetry={() => setState((s) => ({ ...s, attempt: s.attempt + 1 }))} />}
+      <div className="kulo-pdf-page" aria-busy={state.busy}>
+        <canvas ref={(el) => { refs.current.canvas = el; }} aria-label={pageLabel} />
+        <div ref={(el) => { refs.current.text = el; }} className="kulo-pdf-text-layer" />
+        {state.busy && <div className="kulo-pdf-rendering" role="status"><Spinner size="sm" /><span className="sr-only">{tr("正在绘制 PDF 页面", "Rendering PDF page")}</span></div>}
+      </div>
     </div>
-  </div>;
+  );
 }

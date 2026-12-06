@@ -1,4 +1,5 @@
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -6,92 +7,87 @@ import { createServer, type ViteDevServer } from "vite";
 import WebSocket, { WebSocketServer } from "ws";
 import { createHubDevProxy } from "../dev-proxy";
 
+const listen = async (s: http.Server) => {
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  return `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+};
+const closeSrv = (s?: http.Server) =>
+  (s?.listening ? new Promise<void>((res, rej) => s.close((e) => (e ? rej(e) : res()))) : Promise.resolve());
+const nextJson = (ws: WebSocket) => new Promise<unknown>((res, rej) => {
+  ws.once("message", (d) => res(JSON.parse(String(d))));
+  ws.once("error", rej);
+});
+
 describe("voice through the Web development proxy", () => {
-  const upstream = http.createServer((request, response) => {
-    const sameOrigin = request.headers.origin === `http://${request.headers.host}`;
-    response.writeHead(sameOrigin ? 200 : 403, { "content-type": "application/json" });
-    response.end(JSON.stringify({ origin: request.headers.origin, host: request.headers.host }));
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(req.headers.origin === `http://${req.headers.host}` ? 200 : 403, { "content-type": "application/json" });
+    res.end(JSON.stringify({ origin: req.headers.origin, host: req.headers.host }));
   });
   const sockets = new WebSocketServer({ noServer: true });
   const clients = new Set<WebSocket>();
-  let proxy: http.Server;
-  let vite: ViteDevServer;
-  let origin: string;
-  let upstreamOrigin: string;
+  let [proxy, vite] = [undefined as http.Server | undefined, undefined as ViteDevServer | undefined];
+  let [origin, upstreamOrigin] = ["", ""];
   let received: { path?: string; origin?: string; host?: string };
 
   beforeAll(async () => {
-    upstream.on("upgrade", (request, socket, head) => {
-      if (request.headers.origin !== `http://${request.headers.host}`) {
-        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-        return;
-      }
-      received = { path: request.url, origin: request.headers.origin, host: request.headers.host };
-      sockets.handleUpgrade(request, socket, head, (client) => {
-        clients.add(client);
-        client.once("close", () => clients.delete(client));
-        client.on("message", (data) => client.send(data));
-        client.send(JSON.stringify({ type: "state", state: "listening" }));
+    upstream.on("upgrade", (req, sock, head) => {
+      if (req.headers.origin !== `http://${req.headers.host}`) return void sock.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      received = { path: req.url, origin: req.headers.origin, host: req.headers.host };
+      sockets.handleUpgrade(req, sock, head, (ws) => {
+        clients.add(ws);
+        ws.once("close", () => clients.delete(ws));
+        ws.on("message", (d) => ws.send(d));
+        ws.send(JSON.stringify({ type: "state", state: "listening" }));
       });
     });
-    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-    upstreamOrigin = `http://127.0.0.1:${(upstream.address() as import("node:net").AddressInfo).port}`;
-    proxy = http.createServer((request, response) => vite.middlewares(request, response, () => response.writeHead(404).end()));
+    upstreamOrigin = await listen(upstream);
+    proxy = http.createServer((req, res) => vite!.middlewares(req, res, () => res.writeHead(404).end()));
     vite = await createServer({
-      configFile: false,
+      configFile: false, logLevel: "silent", appType: "custom",
       root: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
-      logLevel: "silent",
-      appType: "custom",
       server: { middlewareMode: { server: proxy }, hmr: false, proxy: { "/api": createHubDevProxy(upstreamOrigin) } },
     });
-    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-    origin = `http://127.0.0.1:${(proxy.address() as import("node:net").AddressInfo).port}`;
+    origin = await listen(proxy);
   });
-
   afterAll(async () => {
-    for (const client of clients) client.terminate();
+    for (const c of clients) c.terminate();
     await vite?.close();
     sockets.close();
-    if (proxy?.listening) await new Promise<void>((resolve, reject) => proxy.close((error) => error ? reject(error) : resolve()));
-    if (upstream.listening) await new Promise<void>((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve()));
+    await Promise.all([closeSrv(proxy), closeSrv(upstream)]);
   });
 
-  it("upgrades the voice API socket and forwards audio controls with the matching Hub origin", async () => {
-    const route = "/api/voice/calls/test-session/socket?clientId=voice-proxy-test";
-    const client = new WebSocket(`${origin.replace(/^http/, "ws")}${route}`, { origin });
+  it("upgrades voice WS with matching Hub origin and rejects foreign WS and HTTP origins", async () => {
+    const route = "/api/voice/calls/s1/socket?clientId=vp";
+    const wsUrl = (r: string) => `${origin.replace(/^http/, "ws")}${r}`;
+    const ws = new WebSocket(wsUrl(route), { origin });
     try {
-      const first = await new Promise<string>((resolve, reject) => {
-        client.once("message", (data) => resolve(String(data)));
-        client.once("error", reject);
-      });
-      expect(JSON.parse(first)).toEqual({ type: "state", state: "listening" });
-      expect(received).toEqual({ path: route, origin: upstreamOrigin, host: new URL(upstreamOrigin).host });
-      const echoed = new Promise<string>((resolve, reject) => {
-        client.once("message", (data) => resolve(String(data)));
-        client.once("error", reject);
-      });
-      client.send(JSON.stringify({ type: "mute", muted: true }));
-      expect(JSON.parse(await echoed)).toEqual({ type: "mute", muted: true });
-    } finally { client.terminate(); }
-  });
+      expect([await nextJson(ws), received]).toEqual([
+        { type: "state", state: "listening" },
+        { path: route, origin: upstreamOrigin, host: new URL(upstreamOrigin).host },
+      ]);
+      const echoed = nextJson(ws);
+      ws.send(JSON.stringify({ type: "mute", muted: true }));
+      expect(await echoed).toEqual({ type: "mute", muted: true });
+    } finally { ws.terminate(); }
 
-  it("keeps foreign WebSocket origins untrusted", async () => {
-    const client = new WebSocket(`${origin.replace(/^http/, "ws")}/api/voice/calls/test-session/socket`, { origin: "http://foreign.invalid" });
+    const foreign = new WebSocket(wsUrl("/api/voice/calls/s1/socket"), { origin: "http://foreign.invalid" });
     try {
-      const status = await new Promise<number | undefined>((resolve, reject) => {
-        client.once("unexpected-response", (_request, response) => { response.resume(); resolve(response.statusCode); });
-        client.once("open", () => reject(new Error("A foreign origin was accepted")));
-        client.once("error", reject);
+      const status = await new Promise<number | undefined>((res, rej) => {
+        foreign.once("unexpected-response", (_r, r) => {
+          r.resume();
+          res(r.statusCode);
+        });
+        foreign.once("open", () => rej(new Error("foreign accepted")));
+        foreign.once("error", rej);
       });
       expect(status).toBe(403);
-    } finally { client.on("error", () => undefined); client.terminate(); }
-  });
+    } finally {
+      foreign.on("error", () => undefined);
+      foreign.terminate();
+    }
 
-  it("preserves the same origin check for ordinary API requests", async () => {
-    const accepted = await fetch(`${origin}/api/voice`, { headers: { origin } });
-    expect(accepted.status).toBe(200);
-    expect(await accepted.json()).toEqual({ origin: upstreamOrigin, host: new URL(upstreamOrigin).host });
-    const rejected = await fetch(`${origin}/api/voice`, { headers: { origin: "http://foreign.invalid" } });
-    expect(rejected.status).toBe(403);
+    const ok = await fetch(`${origin}/api/voice`, { headers: { origin } });
+    expect([ok.status, await ok.json()]).toEqual([200, { origin: upstreamOrigin, host: new URL(upstreamOrigin).host }]);
+    expect((await fetch(`${origin}/api/voice`, { headers: { origin: "http://foreign.invalid" } })).status).toBe(403);
   });
 });

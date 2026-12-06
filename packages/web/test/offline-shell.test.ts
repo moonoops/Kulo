@@ -2,202 +2,141 @@ import fs from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { deferred } from "./helpers/react-harness";
 
 const origin = "https://kulo.test";
 const rootUrl = `${origin}/`;
-const markerUrl = `${origin}/.kulo-offline-ready`;
-const prefix = "kulo-offline-shell-v1-";
+const marker = `${origin}/.kulo-offline-ready`;
 const source = fs.readFileSync(new URL("../public/kulo-offline.js", import.meta.url), "utf8");
-const shell = (version: number) => `<!doctype html><html><head><link rel="stylesheet" href="/assets/index-v${version}.css"></head><body><div id="root"></div><script type="module" src="/assets/index-v${version}.js"></script></body></html>`;
-const response = (text: string, contentType = "text/html", status = 200) => new Response(text, { status, headers: { "Content-Type": contentType, "Content-Security-Policy": "default-src 'self'" } });
-const keyOf = (request: string | Request) => typeof request === "string" ? new URL(request, rootUrl).href : request.url;
+const shell = (v: number) =>
+  `<!doctype html><html><head><link rel="stylesheet" href="/assets/index-v${v}.css"></head>`
+  + `<body><div id="root"></div><script type="module" src="/assets/index-v${v}.js"></script></body></html>`;
+const resp = (body: string, type = "text/html", status = 200) =>
+  new Response(body, { status, headers: { "Content-Type": type, "Content-Security-Policy": "default-src 'self'" } });
+const keyOf = (r: string | Request) => (typeof r === "string" ? new URL(r, rootUrl).href : r.url);
+type Ev = { request?: { url: string; method: string; mode: string }; respondWith?: (v: Promise<Response>) => void; waitUntil?: (v: Promise<unknown>) => void };
 
-class MemoryCache {
-  readonly rows = new Map<string, Response>();
-  constructor(private readonly host: MemoryCaches) {}
-  async match(request: string | Request) { return this.rows.get(keyOf(request))?.clone(); }
-  async put(request: string | Request, value: Response) {
-    const key = keyOf(request);
-    if (this.host.rejectPut?.(key)) throw new Error("Cache storage is full");
-    this.rows.set(key, value.clone());
-  }
-}
-class MemoryCaches {
-  readonly rows = new Map<string, MemoryCache>();
-  rejectPut?: (key: string) => boolean;
-  async keys() { return [...this.rows.keys()]; }
-  async open(name: string) {
-    const existing = this.rows.get(name);
-    if (existing) return existing;
-    const cache = new MemoryCache(this); this.rows.set(name, cache); return cache;
-  }
-  async match(request: string | Request, options?: { cacheName?: string }) {
-    if (options?.cacheName) return this.rows.get(options.cacheName)?.match(request);
-    for (const cache of this.rows.values()) { const value = await cache.match(request); if (value) return value; }
-    return undefined;
-  }
-  async delete(name: string) { return this.rows.delete(name); }
-}
-
-type WorkerEvent = { request?: { url: string; method: string; mode: string }; respondWith?: (value: Promise<Response>) => void; waitUntil?: (value: Promise<unknown>) => void };
-function worker(caches = new MemoryCaches()) {
-  let version = 1;
-  let offline = false;
-  const routes = new Map<string, () => Response | Promise<Response>>();
-  const listeners = new Map<string, (event: WorkerEvent) => void>();
-  const warnings = vi.fn();
-  const fetch = vi.fn(async (request: Request) => {
-    if (offline) throw new TypeError("Network is offline");
-    const route = routes.get(request.url);
-    if (route) return route();
-    if (request.url === rootUrl) return response(shell(version));
-    if (new URL(request.url).pathname.startsWith("/assets/")) return response("public build", request.url.endsWith(".css") ? "text/css" : "text/javascript");
-    throw new Error("Unexpected intercepted URL");
+function worker() {
+  const rows = new Map<string, Map<string, Response>>();
+  const caches = {
+    rows, rejectPut: false, keys: async () => [...rows.keys()], delete: async (n: string) => rows.delete(n),
+    open: async (n: string) => {
+      const m = rows.get(n) ?? rows.set(n, new Map()).get(n)!;
+      return {
+        match: async (r: string | Request) => m.get(keyOf(r))?.clone(),
+        put: async (r: string | Request, v: Response) => {
+          if (caches.rejectPut) throw new Error("full");
+          m.set(keyOf(r), v.clone());
+        },
+      };
+    },
+    match: async (r: string | Request, o?: { cacheName?: string }) => {
+      const k = keyOf(r);
+      const list = o?.cacheName ? [rows.get(o.cacheName)] : [...rows.values()];
+      return list.find((m) => m?.has(k))?.get(k)?.clone();
+    },
+  };
+  let [ver, off] = [1, false];
+  const [routes, on] = [new Map<string, () => Response | Promise<Response>>(), new Map<string, (e: Ev) => void>()];
+  const [warn, skip, claim] = [vi.fn(), vi.fn(async () => {}), vi.fn(async () => {})];
+  const fetch = vi.fn(async (req: Request) => {
+    if (off) throw new TypeError("offline");
+    if (routes.has(req.url)) return routes.get(req.url)!();
+    if (req.url === rootUrl) return resp(shell(ver));
+    if (new URL(req.url).pathname.startsWith("/assets/")) return resp("public build", req.url.endsWith(".css") ? "text/css" : "text/javascript");
+    throw new Error("unexpected URL");
   });
-  const skipWaiting = vi.fn(async () => {});
-  const claim = vi.fn(async () => {});
   vm.runInNewContext(source, {
-    self: { location: { origin }, addEventListener: (type: string, listener: (event: WorkerEvent) => void) => listeners.set(type, listener), skipWaiting, clients: { claim } },
-    caches, fetch, Request, Response, Headers, URL, AbortController, Uint8Array, TextEncoder, crypto: webcrypto, setTimeout, clearTimeout,
-    console: { warn: warnings },
+    self: { location: { origin }, addEventListener: (t: string, fn: (e: Ev) => void) => on.set(t, fn), skipWaiting: skip, clients: { claim } },
+    caches, fetch, Request, Response, Headers, URL, AbortController, Uint8Array, TextEncoder,
+    crypto: webcrypto, setTimeout, clearTimeout, console: { warn },
   });
-  const lifecycle = async (type: string) => {
-    const pending: Promise<unknown>[] = [];
-    listeners.get(type)!({ waitUntil: (value) => pending.push(value) });
-    await Promise.all(pending);
+  const step = async (t: string) => {
+    const p: Promise<unknown>[] = [];
+    on.get(t)!({ waitUntil: (v) => p.push(v) });
+    await Promise.all(p);
   };
-  const request = (path: string, options: { mode?: string; method?: string } = {}) => {
-    let result: Promise<Response> | undefined;
-    listeners.get("fetch")!({ request: { url: new URL(path, rootUrl).href, method: options.method ?? "GET", mode: options.mode ?? "navigate" }, respondWith: (value) => { result = value; } });
-    return result;
+  const req = (path: string, o: { mode?: string; method?: string } = {}) => {
+    let out: Promise<Response> | undefined;
+    on.get("fetch")!({ request: { url: new URL(path, rootUrl).href, method: o.method ?? "GET", mode: o.mode ?? "navigate" }, respondWith: (v) => { out = v; } });
+    return out;
   };
-  return { caches, fetch, routes, warnings, skipWaiting, claim, lifecycle, request, setVersion: (value: number) => { version = value; }, setOffline: (value: boolean) => { offline = value; } };
-}
-
-async function completedNames(caches: MemoryCaches) {
-  const names: string[] = [];
-  for (const name of await caches.keys()) if (name.startsWith(prefix) && await caches.match(markerUrl, { cacheName: name })) names.push(name);
-  return names;
+  return {
+    caches, fetch, routes, warn, skip, claim, step, req,
+    text: async (p: string, o?: { mode?: string; method?: string }) => (await req(p, o)!).text(),
+    done: () => [...rows.keys()].filter((n) => n.startsWith("kulo-offline-shell-v1-") && rows.get(n)?.has(marker)),
+    setVer: (v: number) => { ver = v; }, setOff: (v: boolean) => { off = v; },
+  };
 }
 
 describe("offline application shell", () => {
-  it("installs a complete public shell before activation and retains its CSP", async () => {
+  it("installs public shell with CSP, omits credentials, and strips query tokens", async () => {
     const w = worker();
-    await w.lifecycle("install");
-    await w.lifecycle("activate");
-    expect(w.skipWaiting).toHaveBeenCalledOnce();
-    expect(w.claim).toHaveBeenCalledOnce();
-    const names = await completedNames(w.caches);
-    expect(names).toHaveLength(1);
+    await w.step("install");
+    await w.step("activate");
+    const names = w.done();
     const cached = await w.caches.match(rootUrl, { cacheName: names[0] });
-    expect(await cached!.text()).toBe(shell(1));
-    expect(cached!.headers.get("Content-Security-Policy")).toBe("default-src 'self'");
-    expect([...w.caches.rows.get(names[0]!)!.rows.keys()].sort()).toEqual([markerUrl, rootUrl, `${origin}/assets/index-v1.css`, `${origin}/assets/index-v1.js`].sort());
-    for (const [request] of w.fetch.mock.calls) {
-      expect(request.credentials).toBe("omit");
-      expect(new URL(request.url).search).toBe("");
-      expect(request.headers.has("Authorization")).toBe(false);
-    }
-  });
-
-  it("refreshes a token-bearing root URL from the canonical shell without caching the token", async () => {
-    const w = worker();
-    await w.lifecycle("install");
+    expect([w.skip.mock.calls.length, w.claim.mock.calls.length, names.length, await cached!.text(), cached!.headers.get("Content-Security-Policy")]).toEqual([1, 1, 1, shell(1), "default-src 'self'"]);
+    expect([...w.caches.rows.get(names[0]!)!.keys()].sort()).toEqual([marker, rootUrl, `${origin}/assets/index-v1.css`, `${origin}/assets/index-v1.js`].sort());
+    for (const [r] of w.fetch.mock.calls) expect([r.credentials, new URL(r.url).search, r.headers.has("Authorization")]).toEqual(["omit", "", false]);
     w.fetch.mockClear();
-    const online = await w.request("/?token=synthetic-test-value&topic=root")!;
-    expect(await online.text()).toBe(shell(1));
-    expect(w.fetch.mock.calls[0]![0].url).toBe(rootUrl);
-    w.setOffline(true);
-    const offline = await w.request("/index.html?token=synthetic-test-value")!;
-    expect(await offline.text()).toBe(shell(1));
-    expect([...w.caches.rows.values()].flatMap((cache) => [...cache.rows.keys()]).every((key) => !new URL(key).search)).toBe(true);
+    expect([await w.text("/?token=secret&topic=root"), w.fetch.mock.calls[0]![0].url]).toEqual([shell(1), rootUrl]);
+    w.setOff(true);
+    expect([await w.text("/index.html?token=secret"), [...w.caches.rows.values()].flatMap((m) => [...m.keys()]).every((k) => !new URL(k).search)]).toEqual([shell(1), true]);
   });
 
-  it.each([
-    "/api/voice", "/api/uploads/attachment-one", "/api/oauth/callback?code=test-code", "/ws/client", "/private/report.html",
-    "/assets/private.js?token=test-value", "https://other.test/assets/index.js",
-  ])("does not intercept private, authenticated or foreign request %s", (path) => {
+  it.each(["/api/voice", "/api/uploads/a", "/api/oauth/callback?code=c", "/ws/client", "/private/r.html", "/assets/p.js?token=t", "https://other.test/assets/i.js"])("ignores private/foreign %s", (path) => {
     const w = worker();
-    expect(w.request(path, { mode: path.includes(".js") ? "cors" : "navigate" })).toBeUndefined();
-    expect(w.fetch).not.toHaveBeenCalled();
-    expect(w.request(path, { method: "POST" })).toBeUndefined();
+    expect([w.req(path, { mode: path.includes(".js") ? "cors" : "navigate" }), w.req(path, { method: "POST" }), w.fetch.mock.calls.length]).toEqual([undefined, undefined, 0]);
   });
 
-  it("keeps a previous complete shell when a new entry cannot be cached", async () => {
+  it("keeps previous shell on failed/in-flight update and retains at most two completed versions", async () => {
     const w = worker();
-    await w.lifecycle("install");
-    w.setVersion(2);
-    w.routes.set(`${origin}/assets/index-v2.js`, () => response("not found", "text/html", 404));
-    const online = await w.request("/")!;
-    expect(await online.text()).toBe(shell(1));
-    expect(await completedNames(w.caches)).toHaveLength(1);
-    expect(w.warnings).toHaveBeenCalled();
-    w.setOffline(true);
-    expect(await (await w.request("/")!).text()).toBe(shell(1));
-    expect(await (await w.request("/assets/index-v1.js", { mode: "cors" })!).text()).toBe("public build");
-  });
-
-  it("does not replace a complete shell with a partial version before its entry finishes", async () => {
-    const w = worker();
-    await w.lifecycle("install");
-    w.setVersion(2);
-    let release!: () => void;
-    let entered!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const waiting = new Promise<void>((resolve) => { entered = resolve; });
-    w.routes.set(`${origin}/assets/index-v2.js`, async () => { entered(); await gate; return response("new public code", "text/javascript"); });
-    const updating = w.request("/")!;
-    await waiting;
-    w.setOffline(true);
-    expect(await (await w.request("/")!).text()).toBe(shell(1));
-    w.setOffline(false); release();
+    await w.caches.open("unrelated");
+    await w.step("install");
+    w.setVer(2);
+    w.routes.set(`${origin}/assets/index-v2.js`, () => resp("missing", "text/html", 404));
+    expect([await w.text("/"), w.done().length, w.warn.mock.calls.length > 0]).toEqual([shell(1), 1, true]);
+    w.setOff(true);
+    expect([await w.text("/"), await w.text("/assets/index-v1.js", { mode: "cors" })]).toEqual([shell(1), "public build"]);
+    w.setOff(false);
+    const [entered, gate] = [deferred<void>(), deferred<void>()];
+    w.routes.set(`${origin}/assets/index-v2.js`, async () => {
+      entered.resolve();
+      await gate.promise;
+      return resp("v2", "text/javascript");
+    });
+    const updating = w.req("/")!;
+    await entered.promise;
+    w.setOff(true);
+    expect(await w.text("/")).toBe(shell(1));
+    w.setOff(false);
+    gate.resolve();
     expect(await (await updating).text()).toBe(shell(2));
-    w.setOffline(true);
-    expect(await (await w.request("/")!).text()).toBe(shell(2));
+    w.setVer(3);
+    w.routes.clear();
+    await w.req("/");
+    w.setOff(true);
+    expect([w.done().length, w.caches.rows.has("unrelated"), await w.text("/")]).toEqual([2, true, shell(3)]);
   });
 
-  it("keeps only two completed versions and leaves other cache namespaces alone", async () => {
+  it("handles auth pages, 401 rejections, cache-put failures, and incomplete first install", async () => {
     const w = worker();
-    await w.caches.open("unrelated-app-cache");
-    await w.lifecycle("install");
-    w.setVersion(2); await w.request("/");
-    w.setVersion(3); await w.request("/");
-    expect(await completedNames(w.caches)).toHaveLength(2);
-    expect(w.caches.rows.has("unrelated-app-cache")).toBe(true);
-    w.setOffline(true);
-    expect(await (await w.request("/")!).text()).toBe(shell(3));
-  });
+    await w.step("install");
+    w.routes.set(rootUrl, () => resp("<html><form>Auth required</form></html>"));
+    expect(await w.text("/")).toContain("Auth required");
+    w.setOff(true);
+    expect(await w.text("/")).toBe(shell(1));
+    w.setOff(false);
+    w.routes.set(rootUrl, () => resp("Access denied", "text/plain", 401));
+    const rej = await w.req("/")!;
+    expect([rej.status, await rej.text()]).toEqual([401, "Access denied"]);
 
-  it("does not cache an authorization page or hide its successful network response", async () => {
-    const w = worker();
-    await w.lifecycle("install");
-    w.routes.set(rootUrl, () => response("<html><form>Authentication required</form></html>"));
-    expect(await (await w.request("/")!).text()).toContain("Authentication required");
-    w.setOffline(true);
-    expect(await (await w.request("/")!).text()).toBe(shell(1));
-  });
-
-  it("does not hide a current authorization rejection behind the old shell", async () => {
-    const w = worker();
-    await w.lifecycle("install");
-    w.routes.set(rootUrl, () => response("Access denied", "text/plain", 401));
-    const rejected = await w.request("/")!;
-    expect(rejected.status).toBe(401);
-    expect(await rejected.text()).toBe("Access denied");
-  });
-
-  it("preserves a usable network page and reports cache write failure on a first visit", async () => {
-    const w = worker(); w.caches.rejectPut = () => true;
-    expect(await (await w.request("/")!).text()).toBe(shell(1));
-    expect(await completedNames(w.caches)).toHaveLength(0);
-    expect(w.warnings).toHaveBeenCalled();
-  });
-
-  it("does not activate an incomplete first installation", async () => {
-    const w = worker();
-    w.routes.set(`${origin}/assets/index-v1.css`, () => response("missing", "text/plain", 404));
-    await expect(w.lifecycle("install")).rejects.toThrow("entry asset");
-    expect(w.skipWaiting).not.toHaveBeenCalled();
-    expect(await completedNames(w.caches)).toHaveLength(0);
+    const [w2, w3] = [worker(), worker()];
+    w2.caches.rejectPut = true;
+    expect([await w2.text("/"), w2.done().length, w2.warn.mock.calls.length > 0]).toEqual([shell(1), 0, true]);
+    w3.routes.set(`${origin}/assets/index-v1.css`, () => resp("missing", "text/plain", 404));
+    await expect(w3.step("install")).rejects.toThrow("entry asset");
+    expect([w3.skip.mock.calls.length, w3.done().length]).toEqual([0, 0]);
   });
 });

@@ -1,48 +1,35 @@
-import { getMessageParts, type ChatDisplayItem, type LiveStreamState, type MessagePart } from "@kulo/protocol";
+import { getMessageParts, type ChatDisplayItem, type LiveStreamState } from "@kulo/protocol";
 
-function hasContent(item: ChatDisplayItem): boolean {
-  return Boolean(item.text.trim() || item.parts?.length || item.attachments?.length);
-}
+const hasContent = (item: ChatDisplayItem) => Boolean(item.text.trim() || item.parts?.length || item.attachments?.length);
+const mergeBy = <T>(a: T[] | undefined, b: T[] | undefined, key: (item: T) => string): T[] | undefined =>
+  !a && !b ? undefined : [...new Map([...(a ?? []), ...(b ?? [])].map((i) => [key(i), i])).values()];
 
-function mergeBy<T>(previous: T[] | undefined, next: T[] | undefined, key: (item: T) => string): T[] | undefined {
-  if (!previous && !next) return undefined;
-  return [...new Map([...(previous ?? []), ...(next ?? [])].map((item) => [key(item), item])).values()];
-}
-
-function appendParts(previous: ChatDisplayItem, next: ChatDisplayItem): MessagePart[] {
-  const parts = getMessageParts(previous);
-  const ids = new Set(parts.map((part) => part.partId));
-  return [...parts, ...getMessageParts(next).map((part) => ids.has(part.partId) ? { ...part, partId: `${next.id}:${part.partId}` } : part)];
-}
-
-/** Keep durable entry identities intact while presenting one assistant reply, omitting inline task-dispatch cards shown in the right task rail. */
 export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly T[]): T[] {
   const merged: T[] = [];
   for (const item of items) {
     if (item.role === "dispatch") continue;
-    const previous = merged.at(-1);
-    if (item.role !== "assistant" || item.responseId === undefined || previous?.role !== "assistant" || previous.responseId !== item.responseId) {
+    const prev = merged.at(-1);
+    if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" || prev.responseId !== item.responseId) {
       merged.push(item);
       continue;
     }
-    // A hidden tool record must not replace the identity of the first visible attachment or text.
-    const anchor = hasContent(previous) || !hasContent(item) ? previous : item;
+    const prevParts = getMessageParts(prev);
+    const ids = new Set(prevParts.map((p) => p.partId));
     merged[merged.length - 1] = {
-      ...anchor,
-      text: [previous.text, item.text].filter(Boolean).join("\n\n"),
-      parts: appendParts(previous, item),
-      attachments: mergeBy(previous.attachments, item.attachments, (asset) => asset.id),
-      thinking: [previous.thinking, item.thinking].filter(Boolean).join("\n\n") || undefined,
-      toolCalls: mergeBy(previous.toolCalls, item.toolCalls, (call) => call.id),
-      sources: mergeBy(previous.sources, item.sources, (source) => source.url),
-      searchSuggestions: mergeBy(previous.searchSuggestions, item.searchSuggestions, (suggestion) => suggestion),
+      ...(hasContent(prev) || !hasContent(item) ? prev : item),
+      text: [prev.text, item.text].filter(Boolean).join("\n\n"),
+      parts: [...prevParts, ...getMessageParts(item).map((p) => (ids.has(p.partId) ? { ...p, partId: `${item.id}:${p.partId}` } : p))],
+      attachments: mergeBy(prev.attachments, item.attachments, (a) => a.id),
+      thinking: [prev.thinking, item.thinking].filter(Boolean).join("\n\n") || undefined,
+      toolCalls: mergeBy(prev.toolCalls, item.toolCalls, (c) => c.id),
+      sources: mergeBy(prev.sources, item.sources, (s) => s.url),
+      searchSuggestions: mergeBy(prev.searchSuggestions, item.searchSuggestions, (s) => s),
     };
   }
   return merged;
 }
 
-export function liveResponseMessageId(items: readonly ChatDisplayItem[], live: LiveStreamState): number | undefined {
+export const liveResponseMessageId = (items: readonly ChatDisplayItem[], live: LiveStreamState): number | undefined => {
   const last = items.at(-1);
-  return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId && hasContent(last)
-    ? last.id : undefined;
-}
+  return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId && hasContent(last) ? last.id : undefined;
+};

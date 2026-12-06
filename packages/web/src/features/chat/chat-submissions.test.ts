@@ -1,184 +1,130 @@
-import { describe, expect, it } from "vitest";
-import type { ChatDisplayItem } from "@kulo/protocol";
-import { acknowledgeSubmission, chatDeliveryLabel, mergeChatHistory, mergeChatSubmissions, reconcileSubmissions, removeSubmission, splitChatTimeline, submissionKey, trackSubmission, updateSubmission, upsertSubmission, type SubmissionBackupInput } from "./chat-submissions";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ChatDisplayItem, ClientToHubMessage } from "@kulo/protocol";
+import {
+  chatDeliveryLabel, consumedOutboxReceipts, consumePersistedDraft, mergeChatHistory,
+  mergeChatSubmissions, outboxSubmissions, reconcileSubmissions, splitChatTimeline,
+  type ChatViewItem, type PendingSubmissionBackup,
+} from "./chat-submissions";
+import {
+  nextTransientDeliveryRevealMs, TRANSIENT_DELIVERY_DELAY_MS,
+  visibleChatDeliveryLabel, visibleTaskSubmissionStatus,
+} from "./delivery-status";
+import {
+  deliveryIntentKey, newDeliveryId, sendWithAcknowledgement,
+  type PendingWsAcknowledgement, type ReliableOutboxRecord,
+} from "./reliable-outbox";
 
-function input(requestId: string, topicId = "topic-a"): SubmissionBackupInput {
-  return { topicId, draftKey: `topic:${topicId}`, envelope: { type: "chat.send", topicId, content: "补充条件", requestId, whenBusy: "steer" }, rawUserText: "补充条件", draftAttachments: [], state: "sending" };
-}
+let localId = -100;
+const send = (requestId: string, content = "存", topicId = "root") =>
+  ({ type: "chat.send" as const, topicId, content, requestId, whenBusy: "steer" as const });
+const bak = (id: string, patch: Partial<PendingSubmissionBackup> = {}): PendingSubmissionBackup => ({
+  topicId: "t1", draftKey: "topic:t1", rawUserText: "补", draftAttachments: [],
+  state: "sending", localMessageId: --localId, createdAt: 100, envelope: send(id, "补", "t1"), ...patch,
+});
+const rec = (patch: Partial<ReliableOutboxRecord> = {}): ReliableOutboxRecord => ({
+  id: "one", scope: "hub", sequence: 1, createdAt: 100, state: "queued",
+  attempt: 0, nextAttemptAt: 0, envelope: send("one"), ...patch,
+});
+const uMsg = (id: number, text: string, p?: Partial<ChatDisplayItem>): ChatDisplayItem => ({ id, role: "user", text, ...p });
 
-describe("chat submissions", () => {
-  it("shows several rapid submissions immediately and keeps each identity through ACK and retry", () => {
-    const first = trackSubmission(input("one"), 100);
-    const second = trackSubmission(input("two"), 100);
-    expect(first.localMessageId).not.toBe(second.localMessageId);
-    const sending = upsertSubmission(upsertSubmission([], first), second);
-    const acknowledged = updateSubmission(sending, "one", { state: "accepted", submissionId: 42 });
-    const unknown = updateSubmission(acknowledged, "two", { state: "unconfirmed_disconnect" });
-    expect(mergeChatSubmissions([], unknown, "topic-a").map((item) => [item.requestId, item.clientSubmission?.state]))
-      .toEqual([["one", "accepted"], ["two", "unconfirmed_disconnect"]]);
-    const retry = trackSubmission({ ...second, state: "unconfirmed_disconnect" }, 500);
-    const retried = upsertSubmission(unknown, retry);
-    expect(retried).toHaveLength(2);
-    expect(retried[1]?.createdAt).toBe(100);
-    expect(retried[1]?.localMessageId).toBe(second.localMessageId);
-    expect(submissionKey(retried[1]!)).toBe("two");
-  });
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
-  it("uses a durable queued receipt before ACK, and later the transcript entry, without a duplicate bubble", () => {
-    const pending = trackSubmission(input("one"), 100);
-    const queued: ChatDisplayItem = { id: -42, role: "user", text: pending.rawUserText, requestId: "one", submissionId: 42, delivery: "queued", createdAt: 102 };
-    expect(mergeChatSubmissions([queued], [pending], "topic-a")).toEqual([queued]);
-    expect(reconcileSubmissions([pending], [queued], "topic-a")).toEqual([]);
-    const placed: ChatDisplayItem = { ...queued, id: 99, delivery: undefined };
-    expect(mergeChatSubmissions([placed], [pending], "topic-a")).toEqual([placed]);
-    expect(splitChatTimeline([placed])).toEqual({ transcript: [placed], pending: [] });
-  });
+describe("chat submissions, delivery status & WS acknowledgements", () => {
+  it("merges, reconciles, projects outbox records, consumes receipts, and trims drafts", () => {
+    const [p1, p2] = [bak("one", { state: "accepted", submissionId: 42 }), bak("two", { state: "unconfirmed_disconnect" })];
+    const items = mergeChatSubmissions([], [p1, p2], "t1");
+    expect([items.map((i) => [i.requestId, i.clientSubmission?.state]), chatDeliveryLabel(items[0]!)]).toEqual([[["one", "accepted"], ["two", "unconfirmed_disconnect"]], undefined]);
 
-  it("does not deduplicate distinct messages that contain the same text", () => {
-    const pending = trackSubmission(input("new"));
-    const existing: ChatDisplayItem = { id: 7, role: "user", text: pending.rawUserText, requestId: "old" };
-    expect(mergeChatSubmissions([existing], [pending], "topic-a")).toHaveLength(2);
-  });
+    const echo = uMsg(99, "补", { submissionId: 42 });
+    expect([mergeChatSubmissions([echo], [p1], "t1"), reconcileSubmissions([p1], [echo], "t1"), mergeChatSubmissions([echo], [bak("new")], "t1").length]).toEqual([[echo], [], 2]);
+    for (const badId of [0, -1, NaN, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(mergeChatSubmissions([uMsg(99, "补", { submissionId: badId })], [bak("b", { submissionId: badId })], "t1")).toHaveLength(2);
+    }
 
-  it("merges ACK-before-echo by request ID and does not present an acceptance receipt", () => {
-    const pending = trackSubmission(input("one"), 100);
-    const accepted = acknowledgeSubmission([pending], "one", "topic-a", 42);
-    const waiting = mergeChatSubmissions([], accepted, "topic-a");
-    expect(waiting).toHaveLength(1);
-    expect(chatDeliveryLabel(waiting[0]!)).toBeUndefined();
-    const echo: ChatDisplayItem = { id: 99, role: "user", text: "补充条件", requestId: "one", createdAt: 102 };
-    expect(mergeChatSubmissions([echo], accepted, "topic-a")).toEqual([echo]);
-    expect(reconcileSubmissions(accepted, [echo], "topic-a")).toEqual([]);
-  });
+    const failed = bak("f1", { state: "failed", error: "断", createdAt: 100 });
+    const srv: ChatDisplayItem[] = [{ id: 20, role: "assistant", text: "答", createdAt: 300 }, uMsg(21, "后", { createdAt: 200 })];
+    const merged = mergeChatSubmissions(srv, [failed], "t1");
+    expect([merged.map((i) => i.id), chatDeliveryLabel(merged[0]!), reconcileSubmissions([p1, p2], [], "t2")]).toEqual([[failed.localMessageId, 20, 21], "发送失败：断", [p2]]);
 
-  it("does not recreate a local bubble when ACK arrives after its echo", () => {
-    const pending = trackSubmission(input("one"), 100);
-    const echo: ChatDisplayItem = { id: 99, role: "user", text: "补充条件", requestId: "one" };
-    const reconciled = reconcileSubmissions([pending], [echo], "topic-a");
-    expect(acknowledgeSubmission(reconciled, "one", "topic-a", 42)).toBe(reconciled);
-    expect(mergeChatSubmissions([echo], reconciled, "topic-a")).toEqual([echo]);
-  });
+    const tail = splitChatTimeline(mergeChatSubmissions([{ id: 4, role: "assistant", text: "中" }, uMsg(-8, "一", { delivery: "queued" }), uMsg(-9, "二", { delivery: "paused" })], [bak("3")], "t1"));
+    expect([tail.transcript.length, tail.pending.length, chatDeliveryLabel(tail.pending[1]!)]).toEqual([1, 3, "待继续"]);
+    const hist = mergeChatHistory([uMsg(1, "旧"), { id: 2, role: "assistant", text: "旧" }], [{ id: 2, role: "assistant", text: "新" }, uMsg(-8, "补", { delivery: "queued" })]);
+    expect(hist.map((i) => [i.id, i.text])).toEqual([[1, "旧"], [2, "新"], [-8, "补"]]);
 
-  it("matches a receipt by a valid submission ID when the echo has no request ID", () => {
-    const pending = trackSubmission(input("one"), 100);
-    const accepted = acknowledgeSubmission([pending], "one", "topic-a", 42);
-    const echo: ChatDisplayItem = { id: 99, role: "user", text: "补充条件", submissionId: 42 };
-    expect(mergeChatSubmissions([echo], accepted, "topic-a")).toEqual([echo]);
-    expect(reconcileSubmissions(accepted, [echo], "topic-a")).toEqual([]);
-    expect(mergeChatSubmissions([echo], [pending], "topic-a")).toHaveLength(2);
-  });
+    const att = { id: "a1", name: "a.png", mimeType: "image/png", kind: "image" as const, size: 42, url: "/api/uploads/a1" };
+    const r = outboxSubmissions(JSON.parse(JSON.stringify([rec({ envelope: { ...send("one"), attachments: [att] } })])))[0]!;
+    expect([r.draftAttachments[0]?.attachment, r.draftAttachments[0]?.previewUrl, chatDeliveryLabel(mergeChatSubmissions([], [r], "root")[0]!)]).toEqual([att, undefined, "待发送"]);
 
-  it.each([0, -1, NaN, 1.5, Number.MAX_SAFE_INTEGER + 1])("does not treat invalid submission ID %s as message identity", (submissionId) => {
-    const pending = { ...trackSubmission(input("one"), 100), submissionId };
-    const echo: ChatDisplayItem = { id: 99, role: "user", text: pending.rawUserText, submissionId };
-    expect(mergeChatSubmissions([echo], [pending], "topic-a")).toHaveLength(2);
-    expect(reconcileSubmissions([pending], [echo], "topic-a")).toEqual([pending]);
-  });
+    const ordered = mergeChatSubmissions([], outboxSubmissions([rec({ id: "two", sequence: 2, envelope: send("two", "后") }), rec({ createdAt: 200 })]), "root");
+    const [uncertain, accepted] = outboxSubmissions([rec({ attempt: 1 }), rec({ id: "acc", state: "accepted", ack: { submissionId: 42 } })]);
+    expect([ordered.map((i) => i.requestId), uncertain?.state, accepted?.submissionId]).toEqual([["one", "two"], "unconfirmed_disconnect", 42]);
 
-  it("keeps an older unconfirmed text before a later voice message through timeline splitting", () => {
-    const pending = { ...trackSubmission({ ...input("text"), rawUserText: "阿萨德" }, 100), state: "unconfirmed_disconnect" as const };
-    const assistant: ChatDisplayItem = { id: 7, role: "assistant", text: "在呢", createdAt: 110 };
-    const voice: ChatDisplayItem = { id: 8, role: "user", text: "", createdAt: 200,
-      attachments: [{ id: "voice", name: "语音消息.webm", kind: "audio", mimeType: "audio/webm", size: 42, url: "/api/uploads/voice", presentation: "voice" }] };
-    const merged = mergeChatSubmissions([assistant, voice], [pending], "topic-a");
-    expect(merged.map((item) => item.id)).toEqual([pending.localMessageId, 7, 8]);
-    expect(splitChatTimeline(merged)).toEqual({ transcript: merged, pending: [] });
-  });
-
-  it("keeps failed sends in place before later messages and preserves server order", () => {
-    const failed = { ...trackSubmission(input("failed"), 100), state: "failed" as const, error: "网络中断" };
-    const server: ChatDisplayItem[] = [
-      { id: 20, role: "assistant", text: "先显示的正式记录", createdAt: 300 },
-      { id: 21, role: "user", text: "后显示的正式记录", createdAt: 200 },
+    const recs = [
+      rec(), rec({ id: "acc", state: "accepted", envelope: send("acc", "同") }),
+      rec({ id: "off", state: "accepted", envelope: send("off", "他", "other") }),
+      rec({ id: "cmd", state: "accepted", envelope: { type: "ticket.stop", ticketId: "T1", commandId: "cmd" } }),
     ];
-    const merged = mergeChatSubmissions(server, [failed], "topic-a");
-    expect(merged.map((item) => item.id)).toEqual([failed.localMessageId, 20, 21]);
-    expect(splitChatTimeline(merged).transcript).toEqual(merged);
-    expect(chatDeliveryLabel(merged[0]!)).toBe("发送失败：网络中断");
+    expect([
+      consumedOutboxReceipts(recs, [uMsg(7, "同", { requestId: "diff" })], "root"),
+      consumedOutboxReceipts(recs, [uMsg(7, "同", { requestId: "acc" })], "root"),
+    ]).toEqual([["off", "cmd"], ["acc", "off", "cmd"]]);
+    const steer = outboxSubmissions([rec({
+      id: "s1", envelope: { type: "ticket.steer", ticketId: "T1", text: "补", commandId: "s1" },
+      metadata: { topicId: "root", draftKey: "ticket:T1", rawUserText: "补" },
+    })])[0]!;
+    expect([steer.draftKey, mergeChatSubmissions([], [steer], "root"), consumePersistedDraft({ a: "原", b: "他" }, "a", "原"), consumePersistedDraft({ a: "原\n补" }, "a", "原")])
+      .toEqual(["ticket:T1", [], { a: "", b: "他" }, { a: "\n补" }]);
   });
 
-  it("uses stable send times without moving same-time messages or sorting negative IDs", () => {
-    const late = trackSubmission(input("late"), 300);
-    const first = trackSubmission(input("first"), 200);
-    const second = trackSubmission(input("second"), 200);
-    const server: ChatDisplayItem[] = [
-      { id: 7, role: "user", text: "同一时间的正式消息", createdAt: 200 },
-      { id: 8, role: "assistant", text: "稍后的答复", createdAt: 250 },
+  it("suppresses transient labels, canonicalizes keys, and manages WS ACKs", async () => {
+    const t0 = 10_000;
+    const item = (state: NonNullable<ChatViewItem["clientSubmission"]>["state"], err?: string): ChatViewItem =>
+      ({ id: -1, role: "user", text: "hi", requestId: "r1", createdAt: t0, clientSubmission: { key: "r1", state, error: err } });
+    const labels: [ChatViewItem, boolean, number, string | undefined][] = [
+      [item("sending"), true, t0 + TRANSIENT_DELIVERY_DELAY_MS - 1, undefined],
+      [item("sending"), true, t0 + TRANSIENT_DELIVERY_DELAY_MS, "发送中"],
+      [item("queued"), false, t0, "待发送"],
+      [item("unconfirmed_disconnect"), true, t0, "待确认"],
+      [item("failed", "异"), true, t0, "发送失败：异"],
     ];
-    const merged = mergeChatSubmissions(server, [late, first, second], "topic-a");
-    expect(merged.map((item) => item.id)).toEqual([7, first.localMessageId, second.localMessageId, 8, late.localMessageId]);
-    expect(splitChatTimeline(merged).pending.map((item) => item.requestId)).toEqual(["late"]);
-  });
+    for (const [it, on, now, exp] of labels) expect(visibleChatDeliveryLabel(it, on, now)).toBe(exp);
+    const task = bak("c1", { draftKey: "ticket:T1", createdAt: t0, envelope: { type: "ticket.steer", ticketId: "T1", text: "继", commandId: "c1" } });
+    expect([
+      visibleTaskSubmissionStatus(task, true, t0 + 300),
+      visibleTaskSubmissionStatus(task, true, t0 + TRANSIENT_DELIVERY_DELAY_MS),
+      nextTransientDeliveryRevealMs([{ state: "sending", createdAt: t0 - 400 }, { state: "queued", createdAt: t0 - 1200 }], true, t0),
+      nextTransientDeliveryRevealMs([{ state: "queued", createdAt: t0 }], false, t0),
+    ]).toEqual([undefined, "发送中", TRANSIENT_DELIVERY_DELAY_MS - 1200, undefined]);
 
-  it("retains server placement for entries with no timestamp and separates only the pending tail", () => {
-    const pending = trackSubmission(input("waiting"), 100);
-    const server: ChatDisplayItem[] = [
-      { id: -10, role: "user", text: "较早补充", delivery: "queued" },
-      { id: 8, role: "assistant", text: "稍后记录" },
-      { id: -11, role: "user", text: "待继续", delivery: "paused" },
-    ];
-    const merged = mergeChatSubmissions(server, [pending], "topic-a");
-    const timeline = splitChatTimeline(merged);
-    expect(timeline.transcript).toEqual(server.slice(0, 2));
-    expect(timeline.pending.map((item) => item.id)).toEqual([-11, pending.localMessageId]);
-    expect(chatDeliveryLabel(server[0]!)).toBeUndefined();
-    expect(chatDeliveryLabel(server[2]!)).toBe("待继续");
-    expect(chatDeliveryLabel(timeline.pending[1]!)).toBe("发送中");
-  });
+    expect(deliveryIntentKey({ type: "ticket.stop", ticketId: "T1", reason: "停", commandId: "1" }))
+      .toBe(deliveryIntentKey({ reason: "停", ticketId: "T1", type: "ticket.stop", commandId: "2" }));
+    expect(deliveryIntentKey({ type: "schedule.stop", ticketId: "T1" }))
+      .not.toBe(deliveryIntentKey({ type: "schedule.delete", ticketId: "T1" }));
+    let v = 0;
+    vi.stubGlobal("crypto", { getRandomValues: (b: Uint8Array) => b.fill(++v) });
+    const id1 = newDeliveryId("web");
+    expect([/^web:[a-f0-9]{32}$/.test(id1), newDeliveryId("web") !== id1]).toEqual([true, true]);
 
-  it("retires acknowledged offscreen backups instead of replaying old messages outside the recent transcript window", () => {
-    const accepted = { ...trackSubmission(input("accepted")), state: "accepted" as const };
-    const unknown = { ...trackSubmission(input("unknown")), state: "unconfirmed_disconnect" as const };
-    const waiting = trackSubmission(input("still-sending"));
-    expect(reconcileSubmissions([accepted, unknown, waiting], [], "topic-a")).toHaveLength(3);
-    expect(reconcileSubmissions([accepted, unknown, waiting], [], "topic-b")).toEqual([unknown, waiting]);
-  });
-
-  it("keeps ACK-before-echo visible until the user switches away, then trusts durable topic history", () => {
-    const pending = trackSubmission(input("one"));
-    const accepted = acknowledgeSubmission([pending], "one", "topic-a", 42);
-    expect(mergeChatSubmissions([], accepted, "topic-a")).toHaveLength(1);
-    const switched = reconcileSubmissions(accepted, [], "topic-b");
-    expect(switched).toEqual([]);
-    expect(mergeChatSubmissions([], switched, "topic-a")).toEqual([]);
-  });
-
-  it("uses the latest topic when ACK arrives after a switch without dropping other uncertain sends", () => {
-    const first = trackSubmission(input("one"));
-    const second = { ...trackSubmission(input("two")), state: "unconfirmed_disconnect" as const };
-    const switched = reconcileSubmissions([first, second], [], "topic-b");
-    expect(switched).toEqual([first, second]);
-    expect(acknowledgeSubmission(switched, "one", "topic-b", 42)).toEqual([second]);
-  });
-
-  it("keeps unknown or rejected messages and their attachments independent from another topic", () => {
-    const attached = input("photo");
-    attached.envelope.attachments = [{ id: "asset", name: "photo.png", mimeType: "image/png", size: 12, kind: "image", url: "/api/uploads/asset" }];
-    const first = trackSubmission(attached, 100);
-    const second = trackSubmission(input("other", "topic-b"), 101);
-    const failed = updateSubmission([first, second], "photo", { state: "failed", error: "附件不可用" });
-    const view = mergeChatSubmissions([], failed, "topic-a");
-    expect(view).toHaveLength(1);
-    expect(view[0]?.attachments).toEqual(attached.envelope.attachments);
-    expect(view[0]?.clientSubmission).toEqual({ key: "photo", state: "failed", error: "附件不可用" });
-    expect(reconcileSubmissions(failed, [{ id: 9, role: "user", text: "other", requestId: "photo" }], "topic-b")).toBe(failed);
-    expect(removeSubmission(failed, "photo")).toEqual([second]);
-  });
-
-  it("renders the current live response before queued, paused and optimistic supplements", () => {
-    const assistant: ChatDisplayItem = { id: 4, role: "assistant", text: "正在处理" };
-    const queued: ChatDisplayItem = { id: -8, role: "user", text: "补充一", requestId: "one", delivery: "queued" };
-    const paused: ChatDisplayItem = { id: -9, role: "user", text: "补充二", requestId: "two", delivery: "paused" };
-    const optimistic = trackSubmission(input("three"));
-    const timeline = splitChatTimeline(mergeChatSubmissions([assistant, queued, paused], [optimistic], "topic-a"));
-    expect(timeline.transcript).toEqual([assistant]);
-    expect(timeline.pending.map((item) => item.requestId)).toEqual(["one", "two", "three"]);
-  });
-
-  it("does not sort queued negative IDs before transcript history or use them as cursors", () => {
-    const history: ChatDisplayItem[] = [{ id: 1, role: "user", text: "过去" }, { id: 2, role: "assistant", text: "答复" }];
-    const recent: ChatDisplayItem[] = [{ id: 2, role: "assistant", text: "更新" }, { id: 4, role: "user", text: "现在" }, { id: -8, role: "user", text: "补充", delivery: "queued" }];
-    expect(mergeChatHistory(history, recent).map((item) => item.id)).toEqual([1, 2, 4, -8]);
-    expect(mergeChatHistory(history, recent)[1]?.text).toBe("更新");
+    vi.useFakeTimers();
+    const [pending, onSend] = [new Map<string, PendingWsAcknowledgement<number>>(), vi.fn()];
+    const mk = (id: string, kind: ClientToHubMessage["type"], ms = 100, s: () => void = onSend) =>
+      sendWithAcknowledgement(pending, id, kind, s, () => new Error("待确认"), ms);
+    const p1 = mk("m1", "chat.send");
+    expect([mk("m1", "chat.send") === p1, onSend.mock.calls.length]).toEqual([true, 1]);
+    await expect(mk("m1", "chat.retry")).rejects.toThrow("另一项请求");
+    pending.get("m1")!.resolve(42);
+    expect(await p1).toBe(42);
+    const [p2, p3] = [mk("m2", "chat.send", 100), mk("m3", "chat.send", 500)];
+    const rej = expect(p2).rejects.toThrow("待确认");
+    await vi.advanceTimersByTimeAsync(100);
+    await rej;
+    expect([...pending.keys()]).toEqual(["m3"]);
+    pending.get("m3")!.resolve(7);
+    expect(await p3).toBe(7);
+    await expect(mk("m4", "chat.send", 100, () => { throw new Error("closed"); })).rejects.toThrow("closed");
+    expect(pending.size).toBe(0);
   });
 });

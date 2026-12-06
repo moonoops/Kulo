@@ -1,397 +1,254 @@
-import type {
-  ReliableEnvelope, ReliableOutboxAck, ReliableOutboxMetadata, ReliableOutboxRecord,
-  ReliableOutboxStorage, ReliableOutboxStorageEvent,
+import {
+  canonicalJson, legacyInvitationCode, migrateOutboxInvitation,
+  type ReliableEnvelope, type ReliableOutboxAck, type ReliableOutboxRecord,
+  type ReliableOutboxStorage, type ReliableOutboxStorageEvent,
 } from "./reliable-outbox";
-import { legacyInvitationCode, migrateOutboxInvitation } from "./device-invitation-outbox";
 
 type Lease = { scope: string; owner: string; expiresAt: number };
 type Receipt = { scope: string; id: string; sequence: number; ack: ReliableOutboxAck };
-type Claim = { record?: ReliableOutboxRecord; waitUntil?: number };
-const copy = <T>(value: T): T => structuredClone(value);
-const idOf = (envelope: ReliableEnvelope): string => "commandId" in envelope ? envelope.commandId : envelope.requestId;
+type Maybe<T> = T | Promise<T>;
+type StoreOps = {
+  list(s: string): Maybe<ReliableOutboxRecord[]>;
+  get(s: string, id: string): Maybe<ReliableOutboxRecord | undefined>;
+  add(v: Omit<ReliableOutboxRecord, "sequence">): Maybe<number>;
+  put(v: ReliableOutboxRecord): Maybe<unknown>;
+  del(seq: number): Maybe<unknown>;
+  lease(s: string, next?: Lease | null): Maybe<Lease | undefined>;
+  receipt(s: string, id: string, next?: Receipt): Maybe<Receipt | undefined>;
+};
+type RunTx = <T>(stores: string[], mode: IDBTransactionMode, fn: (ops: StoreOps) => Maybe<T>) => Promise<T>;
+type EmitRes<T> = { out: T; ev?: Omit<ReliableOutboxStorageEvent, "scope"> };
 
-function notify(listeners: Set<(event: ReliableOutboxStorageEvent) => void>, event: ReliableOutboxStorageEvent): void {
-  for (const listener of listeners) {
-    try { listener(copy(event)); }
-    catch (error) { console.error("待发消息已保存，但状态通知失败", error); }
-  }
+const copy = <T>(v: T): T => structuredClone(v);
+const idOf = (e: ReliableEnvelope) => ("commandId" in e ? e.commandId : e.requestId);
+const coded = (msg: string, code: string) => Object.assign(new Error(msg), { code });
+const editConflict = () => coded("原消息已变更，请重新选择需要编辑的失败消息", "outbox_edit_conflict");
+const then = <A, B>(v: Maybe<A>, f: (a: A) => Maybe<B>): Maybe<B> => (v instanceof Promise ? v.then(f) : f(v));
+const notify = (ls: Set<(e: ReliableOutboxStorageEvent) => void>, ev: ReliableOutboxStorageEvent) => {
+  for (const fn of ls) try { fn(copy(ev)); } catch (e) { console.error("待发消息已保存，但状态通知失败", e); }
+};
+function mapOp<V>(m: Map<string, V>, k: string, next?: V | null): V | undefined {
+  if (next === null) m.delete(k);
+  else if (next !== undefined) m.set(k, copy(next));
+  const val = next === null ? undefined : (next ?? m.get(k));
+  return val !== undefined ? copy(val) : undefined;
 }
 
-function canonical(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  const object = value as Record<string, unknown>;
-  return `{${Object.keys(object).filter((key) => object[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`).join(",")}}`;
-}
-
-function existingRecord(current: ReliableOutboxRecord, envelope: ReliableEnvelope): ReliableOutboxRecord {
-  if (canonical(current.envelope) !== canonical(envelope)) {
-    throw Object.assign(new Error("同一消息标识不能用于不同内容"), { code: "request_intent_conflict" });
-  }
-  return copy(current);
-}
-
-function newRecord(scope: string, envelope: ReliableEnvelope, metadata: ReliableOutboxMetadata | undefined, now: number): Omit<ReliableOutboxRecord, "sequence"> {
-  const { replacesFailed: _replacesFailed, ...durableMetadata } = metadata ?? {};
-  return { id: idOf(envelope), scope, envelope: copy(envelope), ...(metadata ? { metadata: copy(durableMetadata) } : {}),
-    createdAt: now, state: "queued", attempt: 0, nextAttemptAt: now };
-}
-
-function editConflict(): Error {
-  return Object.assign(new Error("原消息已变更，请重新选择需要编辑的失败消息"), { code: "outbox_edit_conflict" });
-}
-
-function validateReplacement(scope: string, envelope: ReliableEnvelope, replacement: NonNullable<ReliableOutboxMetadata["replacesFailed"]>, current: ReliableOutboxRecord | undefined): ReliableOutboxRecord {
-  if (replacement.scope !== scope || replacement.id === idOf(envelope) || !Number.isSafeInteger(replacement.sequence) || replacement.sequence <= 0 ||
-      !current || current.scope !== scope || current.id !== replacement.id || current.sequence !== replacement.sequence || current.state !== "failed") throw editConflict();
-  return current;
-}
-
-function selectClaim(rows: ReliableOutboxRecord[], lease: Lease | undefined, scope: string, owner: string, now: number, leaseMs: number): { claim: Claim; lease?: Lease } {
-  const head = rows.sort((a, b) => a.sequence - b.sequence).find((record) => record.state === "queued" || record.state === "sending");
-  if (!head) return { claim: {} };
-  const occupiedUntil = lease && lease.owner !== owner ? lease.expiresAt : 0;
-  const eligibleAt = Math.max(head.nextAttemptAt, occupiedUntil);
-  if (eligibleAt > now) return { claim: { waitUntil: eligibleAt } };
-  return { claim: { record: { ...head, state: "sending", attempt: head.attempt + 1, nextAttemptAt: now, error: undefined, errorCode: undefined } },
-    lease: { scope, owner, expiresAt: now + leaseMs } };
-}
-
-/** Shared across controllers so tests exercise the same lease and FIFO contract as IndexedDB. */
-export function createMemoryOutboxStorage(): ReliableOutboxStorage {
-  let sequence = 0;
-  const records = new Map<number, ReliableOutboxRecord>();
-  const receipts = new Map<string, Receipt>();
-  const receiptKey = (scope: string, id: string) => JSON.stringify([scope, id]);
-  const leases = new Map<string, Lease>();
-  const listeners = new Set<(event: ReliableOutboxStorageEvent) => void>();
-  const find = (scope: string, id: string) => [...records.values()].find((record) => record.scope === scope && record.id === id);
-  const emit = (event: ReliableOutboxStorageEvent) => notify(listeners, event);
+function buildStorage(
+  runTx: RunTx, ls: Set<(e: ReliableOutboxStorageEvent) => void>,
+  emit: (e: ReliableOutboxStorageEvent) => void, close?: () => void,
+): ReliableOutboxStorage {
+  const ro = <T>(s: string[], fn: (tx: StoreOps) => Maybe<T>) => runTx(s, "readonly", fn);
+  const rw = async <T>(s: string[], scope: string, fn: (tx: StoreOps) => Maybe<EmitRes<T>>): Promise<T> => {
+    const res = await runTx(s, "readwrite", fn);
+    if (res.ev) emit({ scope, ...res.ev });
+    return res.out;
+  };
+  const onRec = <T>(s: string[], scope: string, id: string, fn: (tx: StoreOps, cur?: ReliableOutboxRecord) => Maybe<EmitRes<T>>) =>
+    rw(s, scope, (tx) => then(tx.get(scope, id), (cur) => fn(tx, cur)));
   return {
-    async list(scope) { return copy([...records.values()].filter((record) => record.scope === scope).sort((a, b) => a.sequence - b.sequence)); },
-    async get(scope, id) { const record = find(scope, id); return record ? copy(record) : undefined; },
-    async lookup(scope, id) {
-      const record = find(scope, id); const receipt = receipts.get(receiptKey(scope, id));
-      return copy({ ...(record ? { record } : {}), ...(receipt ? { receipt } : {}) });
+    list: (s) => ro(["messages"], (tx) => then(tx.list(s), (rows) => rows.sort((a, b) => a.sequence - b.sequence))),
+    get: (s, id) => ro(["messages"], (tx) => tx.get(s, id)),
+    lookup: (s, id) => ro(["messages", "receipts"], (tx) =>
+      then(tx.get(s, id), (record) => then(tx.receipt(s, id), (receipt) => ({ ...(record ? { record } : {}), ...(receipt ? { receipt } : {}) })))),
+    enqueue: (s, env, meta, now) => onRec(["messages"], s, idOf(env), (tx, existing) => {
+      const rep = meta?.replacesFailed;
+      const finish = (src?: ReliableOutboxRecord): Maybe<EmitRes<ReliableOutboxRecord>> => {
+        if (rep && (rep.scope !== s || rep.id === idOf(env) || !Number.isSafeInteger(rep.sequence) || rep.sequence <= 0 || !src || src.scope !== s || src.id !== rep.id || src.sequence !== rep.sequence || src.state !== "failed")) {
+          throw editConflict();
+        }
+        if (existing) {
+          if (rep) throw editConflict();
+          if (canonicalJson(existing.envelope) !== canonicalJson(env)) throw coded("同一消息标识不能用于不同内容", "request_intent_conflict");
+          return { out: existing, ev: {} };
+        }
+        const { replacesFailed: _r, ...dm } = meta ?? {};
+        const val: Omit<ReliableOutboxRecord, "sequence"> = {
+          id: idOf(env), scope: s, envelope: copy(env), ...(meta ? { metadata: copy(dm) } : {}),
+          createdAt: now, state: "queued", attempt: 0, nextAttemptAt: now,
+        };
+        return then(tx.add(val), (sequence) => {
+          const out = { ...val, sequence };
+          return src ? then(tx.del(src.sequence), () => ({ out, ev: { removed: { id: src.id, sequence: src.sequence } } })) : { out, ev: {} };
+        });
+      };
+      return rep ? then(tx.get(s, rep.id), finish) : finish();
+    }),
+    claim: (s, owner, now, leaseMs) => rw<{ record?: ReliableOutboxRecord; waitUntil?: number }>(["messages", "leases"], s, (tx) =>
+      then(tx.list(s), (rows) => {
+        const head = rows.sort((a, b) => a.sequence - b.sequence).find((r) => r.state === "queued" || r.state === "sending");
+        if (!head) return { out: {} };
+        return then(tx.lease(s), (l) => {
+          const at = Math.max(head.nextAttemptAt, l && l.owner !== owner ? l.expiresAt : 0);
+          if (at > now) return { out: { waitUntil: at } };
+          const record: ReliableOutboxRecord = { ...head, state: "sending", attempt: head.attempt + 1, nextAttemptAt: now, error: undefined, errorCode: undefined };
+          return then(tx.put(record), () => then(tx.lease(s, { scope: s, owner, expiresAt: now + leaseMs }), () => ({ out: { record }, ev: {} })));
+        });
+      })),
+    renew: (s, owner, now, leaseMs) => runTx(["leases"], "readwrite", (tx) =>
+      then(tx.lease(s), (l) => (l?.owner === owner ? then(tx.lease(s, { scope: s, owner, expiresAt: now + leaseMs }), () => true) : false))),
+    accept: (s, id, ack, seq) => onRec<ReliableOutboxRecord | undefined>(["messages", "receipts"], s, id, (tx, cur) => {
+      const srcSeq = seq ?? cur?.sequence;
+      if (srcSeq === undefined) return { out: cur };
+      const savedAck = cur?.sequence === srcSeq && cur.state === "accepted" && cur.ack ? cur.ack : ack;
+      const ev = { accepted: { id, sequence: srcSeq, ack: savedAck } };
+      return then(tx.receipt(s, id), (r) =>
+        then((r?.sequence ?? 0) <= srcSeq ? tx.receipt(s, id, { scope: s, id, sequence: srcSeq, ack: copy(savedAck) }) : undefined, () => {
+          if (!cur || cur.sequence !== srcSeq || cur.state === "accepted") return { out: cur, ev };
+          const next: ReliableOutboxRecord = { ...cur, state: "accepted", ack: copy(ack), error: undefined, errorCode: undefined };
+          return then(tx.put(next), () => ({ out: next, ev }));
+        }));
+    }),
+    fail: (s, id, owner, error, code, retryAt, seq) => onRec<void>(["messages", "leases"], s, id, (tx, cur) => {
+      if (!cur || cur.state === "accepted" || (seq !== undefined && cur.sequence !== seq)) return { out: undefined };
+      return then(tx.lease(s), (l) =>
+        l?.owner === owner
+          ? then(tx.put({ ...cur, state: retryAt === undefined ? "failed" : "queued", error, errorCode: code, nextAttemptAt: retryAt ?? 0 }), () => ({ out: undefined, ev: {} }))
+          : { out: undefined });
+    }),
+    retry: (s, id, now) => onRec(["messages"], s, id, (tx, cur) => {
+      if (!cur) throw coded("待发请求不存在", "outbox_request_missing");
+      if (cur.errorCode === legacyInvitationCode) throw coded(cur.error ?? "", legacyInvitationCode);
+      if (cur.state === "accepted" || cur.state === "sending") return { out: cur, ev: {} };
+      const next: ReliableOutboxRecord = { ...cur, state: "queued", nextAttemptAt: now, error: undefined, errorCode: undefined };
+      return then(tx.put(next), () => ({ out: next, ev: {} }));
+    }),
+    release: (s, owner) => rw<void>(["leases"], s, (tx) =>
+      then(tx.lease(s), (l) => (l?.owner === owner ? then(tx.lease(s, null), () => ({ out: undefined, ev: {} })) : { out: undefined }))),
+    removeAccepted: (s, ids) => rw<void>(["messages"], s, (tx) =>
+      then(ids.reduce<Maybe<unknown>>((ch, id) => then(ch, () => then(tx.get(s, id), (r) => (r?.state === "accepted" ? tx.del(r.sequence) : undefined))), undefined), () => ({ out: undefined, ev: {} }))),
+    remove: (s, id) => onRec<void>(["messages"], s, id, (tx, rec) => {
+      if (!rec) return { out: undefined };
+      if (rec.state !== "failed") throw coded("只能移除发送失败的请求", "outbox_remove_conflict");
+      return then(tx.del(rec.sequence), () => ({ out: undefined, ev: { removed: { id, sequence: rec.sequence } } }));
+    }),
+    subscribe(fn) {
+      ls.add(fn);
+      return () => ls.delete(fn);
     },
-    async enqueue(scope, envelope, metadata, now) {
-      const existing = find(scope, idOf(envelope));
-      const replacement = metadata?.replacesFailed;
-      const replaced = replacement ? validateReplacement(scope, envelope, replacement, find(scope, replacement.id)) : undefined;
-      if (existing) {
-        if (replacement) throw editConflict();
-        return existingRecord(existing, envelope);
-      }
-      const record = { ...newRecord(scope, envelope, metadata, now), sequence: ++sequence };
-      records.set(record.sequence, record);
-      if (replaced) records.delete(replaced.sequence);
-      emit({ scope, ...(replaced ? { removed: { id: replaced.id, sequence: replaced.sequence } } : {}) }); return copy(record);
-    },
-    async claim(scope, owner, now, leaseMs) {
-      const selected = selectClaim([...records.values()].filter((record) => record.scope === scope), leases.get(scope), scope, owner, now, leaseMs);
-      if (selected.claim.record && selected.lease) {
-        records.set(selected.claim.record.sequence, selected.claim.record); leases.set(scope, selected.lease); emit({ scope });
-      }
-      return copy(selected.claim);
-    },
-    async renew(scope, owner, now, leaseMs) {
-      const lease = leases.get(scope);
-      if (!lease || lease.owner !== owner) return false;
-      leases.set(scope, { scope, owner, expiresAt: now + leaseMs }); return true;
-    },
-    async accept(scope, id, ack, sequence) {
-      const record = find(scope, id);
-      const sourceSequence = sequence ?? record?.sequence;
-      if (sourceSequence === undefined) return undefined;
-      const savedAck = record?.sequence === sourceSequence && record.state === "accepted" && record.ack ? record.ack : ack;
-      if ((receipts.get(receiptKey(scope, id))?.sequence ?? 0) <= sourceSequence) receipts.set(receiptKey(scope, id), { scope, id, sequence: sourceSequence, ack: copy(savedAck) });
-      if (!record || record.sequence !== sourceSequence || record.state === "accepted") {
-        emit({ scope, accepted: { id, sequence: sourceSequence, ack: savedAck } });
-        return record ? copy(record) : undefined;
-      }
-      const accepted: ReliableOutboxRecord = { ...record, state: "accepted", ack: copy(ack), error: undefined, errorCode: undefined };
-      records.set(record.sequence, accepted); emit({ scope, accepted: { id, sequence: sourceSequence, ack } }); return copy(accepted);
-    },
-    async fail(scope, id, owner, error, code, retryAt, sequence) {
-      const record = find(scope, id);
-      if (!record || record.state === "accepted" || sequence !== undefined && record.sequence !== sequence || leases.get(scope)?.owner !== owner) return;
-      records.set(record.sequence, { ...record, state: retryAt === undefined ? "failed" : "queued", error, errorCode: code, nextAttemptAt: retryAt ?? 0 });
-      emit({ scope });
-    },
-    async retry(scope, id, now) {
-      const record = find(scope, id);
-      if (!record) throw Object.assign(new Error("待发请求不存在"), { code: "outbox_request_missing" });
-      if (record.errorCode === legacyInvitationCode) throw Object.assign(new Error(record.error), { code: legacyInvitationCode });
-      if (record.state === "accepted" || record.state === "sending") return copy(record);
-      const next: ReliableOutboxRecord = { ...record, state: "queued", nextAttemptAt: now, error: undefined, errorCode: undefined };
-      records.set(record.sequence, next); emit({ scope }); return copy(next);
-    },
-    async release(scope, owner) {
-      if (leases.get(scope)?.owner !== owner) return;
-      leases.delete(scope); emit({ scope });
-    },
-    async removeAccepted(scope, ids) {
-      const wanted = new Set(ids);
-      for (const [key, record] of records) if (record.scope === scope && record.state === "accepted" && wanted.has(record.id)) records.delete(key);
-      emit({ scope });
-    },
-    async remove(scope, id) {
-      const record = find(scope, id);
-      if (!record) return;
-      if (record.state !== "failed") throw Object.assign(new Error("只能移除发送失败的请求"), { code: "outbox_remove_conflict" });
-      records.delete(record.sequence); emit({ scope, removed: { id, sequence: record.sequence } });
-    },
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    ...(close ? { close } : {}),
   };
 }
 
-export interface IndexedDbOutboxStorageOptions { databaseName?: string; indexedDB?: IDBFactory }
+export function createMemoryOutboxStorage(): ReliableOutboxStorage {
+  let seq = 0;
+  const [recs, receipts, leases] = [new Map<number, ReliableOutboxRecord>(), new Map<string, Receipt>(), new Map<string, Lease>()];
+  const ls = new Set<(e: ReliableOutboxStorageEvent) => void>();
+  const ops: StoreOps = {
+    list: (s) => copy([...recs.values()].filter((r) => r.scope === s)),
+    get: (s, id) => {
+      const r = [...recs.values()].find((i) => i.scope === s && i.id === id);
+      return r ? copy(r) : undefined;
+    },
+    add: (v) => {
+      const n = ++seq;
+      recs.set(n, copy({ ...v, sequence: n }));
+      return n;
+    },
+    put: (v) => { recs.set(v.sequence, copy(v)); },
+    del: (n) => { recs.delete(n); },
+    lease: (s, next) => mapOp(leases, s, next),
+    receipt: (s, id, next) => mapOp(receipts, JSON.stringify([s, id]), next),
+  };
+  return buildStorage(async (_s, _m, fn) => copy(await fn(ops)), ls, (e) => notify(ls, e));
+}
 
-export function createIndexedDbOutboxStorage(options: IndexedDbOutboxStorageOptions = {}): ReliableOutboxStorage {
+const idbReq = <T>(req: IDBRequest<T>): Promise<T> => new Promise((res, rej) => {
+  req.onsuccess = () => res(req.result);
+  req.onerror = () => rej(req.error);
+});
+
+export function createIndexedDbOutboxStorage(options: { databaseName?: string; indexedDB?: IDBFactory } = {}): ReliableOutboxStorage {
   const name = options.databaseName ?? "kulo-reliable-outbox-v1";
-  const listeners = new Set<(event: ReliableOutboxStorageEvent) => void>();
-  const channel = typeof window !== "undefined" && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : undefined;
-  let databaseFlight: Promise<IDBDatabase> | undefined;
-  let closed = false;
-  const emit = (event: ReliableOutboxStorageEvent) => {
+  const ls = new Set<(e: ReliableOutboxStorageEvent) => void>();
+  const ch = typeof window !== "undefined" && typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : undefined;
+  let [dbFlight, closed] = [undefined as Promise<IDBDatabase> | undefined, false];
+  const emit = (ev: ReliableOutboxStorageEvent) => {
     if (closed) return;
-    notify(listeners, event);
-    if (closed) return;
-    try { channel?.postMessage(event); }
-    catch (error) { console.error("待发消息已保存，但跨页面通知失败", error); }
+    notify(ls, ev);
+    if (!closed) try { ch?.postMessage(ev); } catch (e) { console.error("待发消息已保存，但跨页面通知失败", e); }
   };
-  if (channel) channel.onmessage = (message: MessageEvent<ReliableOutboxStorageEvent>) => {
-    if (closed || !message.data || typeof message.data.scope !== "string") return;
-    notify(listeners, message.data);
-  };
-  const database = (): Promise<IDBDatabase> => {
+  if (ch) ch.onmessage = (m: MessageEvent<ReliableOutboxStorageEvent>) => { if (!closed && typeof m.data?.scope === "string") notify(ls, m.data); };
+
+  const openDb = (): Promise<IDBDatabase> => {
     if (closed) return Promise.reject(new Error("待发消息存储已关闭"));
-    if (databaseFlight) return databaseFlight;
-    databaseFlight = new Promise<IDBDatabase>((resolve, reject) => {
+    return (dbFlight ??= new Promise<IDBDatabase>((resolve, reject) => {
       const factory = options.indexedDB ?? globalThis.indexedDB;
-      if (!factory) { reject(new Error("当前浏览器无法保存待发消息，请检查存储设置")); return; }
-      const request = factory.open(name, 3);
+      if (!factory) return reject(new Error("当前浏览器无法保存待发消息，请检查存储设置"));
+      const req = factory.open(name, 3);
       let rejected = false;
-      request.onupgradeneeded = (event) => {
-        const db = request.result;
+      const failOpen = (err: Error) => {
+        rejected = true;
+        reject(err);
+      };
+      req.onupgradeneeded = (ev) => {
+        const db = req.result;
         if (!db.objectStoreNames.contains("messages")) {
-          const records = db.createObjectStore("messages", { keyPath: "sequence", autoIncrement: true });
-          records.createIndex("scope", "scope");
-          records.createIndex("scope-id", ["scope", "id"], { unique: true });
+          const store = db.createObjectStore("messages", { keyPath: "sequence", autoIncrement: true });
+          store.createIndex("scope", "scope");
+          store.createIndex("scope-id", ["scope", "id"], { unique: true });
         }
         if (!db.objectStoreNames.contains("leases")) db.createObjectStore("leases", { keyPath: "scope" });
-        const receipts = event.oldVersion < 2 ? db.createObjectStore("receipts", { keyPath: ["scope", "id"] }) : undefined;
-        const cursor = request.transaction!.objectStore("messages").openCursor();
-        cursor.onsuccess = () => {
-          const row = cursor.result;
+        const receipts = ev.oldVersion < 2 ? db.createObjectStore("receipts", { keyPath: ["scope", "id"] }) : undefined;
+        const cur = req.transaction!.objectStore("messages").openCursor();
+        cur.onsuccess = () => {
+          const row = cur.result;
           if (!row) return;
-          const record = row.value as ReliableOutboxRecord;
-          if (record.state === "accepted" && record.ack) receipts?.put({ scope: record.scope, id: record.id, sequence: record.sequence, ack: record.ack });
-          const safe = migrateOutboxInvitation(record);
-          if (safe !== record) row.update(safe);
+          const rec = row.value as ReliableOutboxRecord;
+          if (rec.state === "accepted" && rec.ack) receipts?.put({ scope: rec.scope, id: rec.id, sequence: rec.sequence, ack: rec.ack });
+          const safe = migrateOutboxInvitation(rec);
+          if (safe !== rec) row.update(safe);
           row.continue();
         };
       };
-      request.onerror = () => { rejected = true; reject(request.error ?? new Error("无法打开待发消息存储")); };
-      request.onblocked = () => { rejected = true; reject(new Error("待发消息存储正在升级，请关闭其他 Kulo 页面后重试")); };
-      request.onsuccess = () => {
-        const db = request.result;
-        if (rejected) { db.close(); return; }
-        db.onversionchange = () => { db.close(); databaseFlight = undefined; };
+      req.onerror = () => failOpen(req.error ?? new Error("无法打开待发消息存储"));
+      req.onblocked = () => failOpen(new Error("待发消息存储正在升级，请关闭其他 Kulo 页面后重试"));
+      req.onsuccess = () => {
+        const db = req.result;
+        if (rejected) return db.close();
+        db.onversionchange = () => {
+          db.close();
+          dbFlight = undefined;
+        };
         resolve(db);
       };
-    }).catch((error: unknown) => { databaseFlight = undefined; throw error; });
-    return databaseFlight;
+    }).catch((err: unknown) => {
+      dbFlight = undefined;
+      throw err;
+    }));
   };
-  const transaction = async <T>(stores: string[], mode: IDBTransactionMode, run: (tx: IDBTransaction, done: (result: T) => void, fail: (error: unknown) => void) => void): Promise<T> => {
-    const db = await database();
-    return new Promise<T>((resolve, reject) => {
+
+  const runTx: RunTx = async (stores, mode, fn) => {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
       const tx = db.transaction(stores, mode);
-      let result: T;
-      let error: unknown;
-      tx.oncomplete = () => resolve(result);
-      tx.onabort = () => reject(error ?? tx.error ?? new Error("待发消息保存失败"));
-      const fail = (cause: unknown) => { error = cause; tx.abort(); };
-      try { run(tx, (value) => { result = value; }, fail); }
-      catch (cause) { fail(cause); }
+      const os = (n: string) => tx.objectStore(n);
+      let [result, err] = [undefined as unknown, undefined as unknown];
+      tx.oncomplete = () => resolve(result as never);
+      tx.onabort = () => reject(err ?? tx.error ?? new Error("待发消息保存失败"));
+      const ops: StoreOps = {
+        list: (s) => idbReq(os("messages").index("scope").getAll(s)) as Promise<ReliableOutboxRecord[]>,
+        get: (s, id) => idbReq(os("messages").index("scope-id").get([s, id])) as Promise<ReliableOutboxRecord | undefined>,
+        add: (v) => idbReq(os("messages").add(v)).then(Number),
+        put: (v) => idbReq(os("messages").put(v)),
+        del: (n) => idbReq(os("messages").delete(n)),
+        lease: (s, next) => idbReq(next === null ? os("leases").delete(s) : next ? os("leases").put(next) : os("leases").get(s)) as Promise<Lease | undefined>,
+        receipt: (s, id, next) => idbReq(next ? os("receipts").put(next) : os("receipts").get([s, id])) as Promise<Receipt | undefined>,
+      };
+      const onErr = (cause: unknown) => {
+        err = cause;
+        try { tx.abort(); } catch { /* aborted */ }
+      };
+      try { Promise.resolve(fn(ops)).then((val) => { result = val; }, onErr); } catch (cause) { onErr(cause); }
     });
   };
-  const get = (scope: string, id: string): Promise<ReliableOutboxRecord | undefined> => transaction(["messages"], "readonly", (tx, done) => {
-    const request = tx.objectStore("messages").index("scope-id").get([scope, id]);
-    request.onsuccess = () => done(request.result as ReliableOutboxRecord | undefined);
+
+  return buildStorage(runTx, ls, emit, () => {
+    if (closed) return;
+    closed = true;
+    ch?.close();
+    ls.clear();
+    if (dbFlight) void dbFlight.then((db) => db.close(), () => {});
+    dbFlight = undefined;
   });
-  const storage: ReliableOutboxStorage = {
-    list: (scope) => transaction(["messages"], "readonly", (tx, done) => {
-      const request = tx.objectStore("messages").index("scope").getAll(scope);
-      request.onsuccess = () => done((request.result as ReliableOutboxRecord[]).sort((a, b) => a.sequence - b.sequence));
-    }),
-    get,
-    lookup: (scope, id) => transaction(["messages", "receipts"], "readonly", (tx, done) => {
-      const message = tx.objectStore("messages").index("scope-id").get([scope, id]);
-      message.onsuccess = () => {
-        const receipt = tx.objectStore("receipts").get([scope, id]);
-        receipt.onsuccess = () => done({ record: message.result as ReliableOutboxRecord | undefined, receipt: receipt.result as Receipt | undefined });
-      };
-    }),
-    async enqueue(scope, envelope, metadata, now) {
-      let removed: { id: string; sequence: number } | undefined;
-      const record = await transaction<ReliableOutboxRecord>(["messages"], "readwrite", (tx, done, fail) => {
-        const store = tx.objectStore("messages");
-        const request = store.index("scope-id").get([scope, idOf(envelope)]);
-        request.onsuccess = () => {
-          const replacement = metadata?.replacesFailed;
-          const insert = (replaced?: ReliableOutboxRecord) => {
-            try {
-              if (request.result) {
-                if (replacement) throw editConflict();
-                done(existingRecord(request.result as ReliableOutboxRecord, envelope)); return;
-              }
-              const value = newRecord(scope, envelope, metadata, now);
-              const add = store.add(value);
-              add.onsuccess = () => {
-                if (replaced) { store.delete(replaced.sequence); removed = { id: replaced.id, sequence: replaced.sequence }; }
-                done({ ...value, sequence: Number(add.result) });
-              };
-            } catch (error) { fail(error); }
-          };
-          if (!replacement) { insert(); return; }
-          const source = store.index("scope-id").get([scope, replacement.id]);
-          source.onsuccess = () => {
-            try { insert(validateReplacement(scope, envelope, replacement, source.result as ReliableOutboxRecord | undefined)); }
-            catch (error) { fail(error); }
-          };
-        };
-      });
-      emit({ scope, ...(removed ? { removed } : {}) }); return record;
-    },
-    async claim(scope, owner, now, leaseMs) {
-      const claim = await transaction<Claim>(["messages", "leases"], "readwrite", (tx, done) => {
-        const store = tx.objectStore("messages");
-        const leaseStore = tx.objectStore("leases");
-        const rows = store.index("scope").getAll(scope);
-        rows.onsuccess = () => {
-          const lease = leaseStore.get(scope);
-          lease.onsuccess = () => {
-            const selected = selectClaim(rows.result as ReliableOutboxRecord[], lease.result as Lease | undefined, scope, owner, now, leaseMs);
-            if (selected.claim.record && selected.lease) { store.put(selected.claim.record); leaseStore.put(selected.lease); }
-            done(selected.claim);
-          };
-        };
-      });
-      if (claim.record) emit({ scope });
-      return claim;
-    },
-    renew: (scope, owner, now, leaseMs) => transaction(["leases"], "readwrite", (tx, done) => {
-      const store = tx.objectStore("leases");
-      const request = store.get(scope);
-      request.onsuccess = () => {
-        if (!request.result || (request.result as Lease).owner !== owner) { done(false); return; }
-        store.put({ scope, owner, expiresAt: now + leaseMs }); done(true);
-      };
-    }),
-    async accept(scope, id, ack, sequence) {
-      let savedAck = ack;
-      let sourceSequence = sequence;
-      const record = await transaction<ReliableOutboxRecord | undefined>(["messages", "receipts"], "readwrite", (tx, done) => {
-        const store = tx.objectStore("messages");
-        const request = store.index("scope-id").get([scope, id]);
-        request.onsuccess = () => {
-          const current = request.result as ReliableOutboxRecord | undefined;
-          sourceSequence ??= current?.sequence;
-          if (sourceSequence === undefined) { done(current); return; }
-          savedAck = current?.sequence === sourceSequence && current.state === "accepted" && current.ack ? current.ack : ack;
-          const receiptStore = tx.objectStore("receipts");
-          const receipt = receiptStore.get([scope, id]);
-          receipt.onsuccess = () => {
-            if (((receipt.result as Receipt | undefined)?.sequence ?? 0) <= sourceSequence!) receiptStore.put({ scope, id, sequence: sourceSequence, ack: copy(savedAck) });
-            if (!current || current.sequence !== sourceSequence || current.state === "accepted") { done(current); return; }
-            const accepted: ReliableOutboxRecord = { ...current, state: "accepted", ack: copy(ack), error: undefined, errorCode: undefined };
-            store.put(accepted); done(accepted);
-          };
-        };
-      });
-      if (sourceSequence !== undefined) emit({ scope, accepted: { id, sequence: sourceSequence, ack: savedAck } });
-      return record;
-    },
-    async fail(scope, id, owner, error, code, retryAt, sequence) {
-      let changed = false;
-      await transaction<void>(["messages", "leases"], "readwrite", (tx, done) => {
-        const store = tx.objectStore("messages");
-        const request = store.index("scope-id").get([scope, id]);
-        request.onsuccess = () => {
-          const current = request.result as ReliableOutboxRecord | undefined;
-          if (!current || current.state === "accepted" || sequence !== undefined && current.sequence !== sequence) { done(); return; }
-          const lease = tx.objectStore("leases").get(scope);
-          lease.onsuccess = () => {
-            if ((lease.result as Lease | undefined)?.owner === owner) {
-              store.put({ ...current, state: retryAt === undefined ? "failed" : "queued", error, errorCode: code, nextAttemptAt: retryAt ?? 0 }); changed = true;
-            }
-            done();
-          };
-        };
-      });
-      if (changed) emit({ scope });
-    },
-    async retry(scope, id, now) {
-      const record = await transaction<ReliableOutboxRecord>(["messages"], "readwrite", (tx, done, fail) => {
-        const store = tx.objectStore("messages");
-        const request = store.index("scope-id").get([scope, id]);
-        request.onsuccess = () => {
-          const current = request.result as ReliableOutboxRecord | undefined;
-          if (!current) { fail(Object.assign(new Error("待发请求不存在"), { code: "outbox_request_missing" })); return; }
-          if (current.errorCode === legacyInvitationCode) { fail(Object.assign(new Error(current.error), { code: legacyInvitationCode })); return; }
-          if (current.state === "accepted" || current.state === "sending") { done(current); return; }
-          const next: ReliableOutboxRecord = { ...current, state: "queued", nextAttemptAt: now, error: undefined, errorCode: undefined };
-          store.put(next); done(next);
-        };
-      });
-      emit({ scope }); return record;
-    },
-    async release(scope, owner) {
-      let changed = false;
-      await transaction<void>(["leases"], "readwrite", (tx, done) => {
-        const store = tx.objectStore("leases");
-        const request = store.get(scope);
-        request.onsuccess = () => {
-          if ((request.result as Lease | undefined)?.owner === owner) { store.delete(scope); changed = true; }
-          done();
-        };
-      });
-      if (changed) emit({ scope });
-    },
-    async removeAccepted(scope, ids) {
-      await transaction<void>(["messages"], "readwrite", (tx, done) => {
-        const store = tx.objectStore("messages");
-        for (const id of ids) {
-          const request = store.index("scope-id").get([scope, id]);
-          request.onsuccess = () => { const record = request.result as ReliableOutboxRecord | undefined; if (record?.state === "accepted") store.delete(record.sequence); };
-        }
-        done();
-      });
-      emit({ scope });
-    },
-    async remove(scope, id) {
-      let removedSequence: number | undefined;
-      await transaction<void>(["messages"], "readwrite", (tx, done, fail) => {
-        const store = tx.objectStore("messages");
-        const request = store.index("scope-id").get([scope, id]);
-        request.onsuccess = () => {
-          const record = request.result as ReliableOutboxRecord | undefined;
-          if (!record) { done(); return; }
-          if (record.state !== "failed") { fail(Object.assign(new Error("只能移除发送失败的请求"), { code: "outbox_remove_conflict" })); return; }
-          removedSequence = record.sequence;
-          store.delete(record.sequence); done();
-        };
-      });
-      if (removedSequence !== undefined) emit({ scope, removed: { id, sequence: removedSequence } });
-    },
-    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    close() {
-      if (closed) return;
-      closed = true; channel?.close(); listeners.clear();
-      if (databaseFlight) void databaseFlight.then((db) => db.close(), () => {});
-      databaseFlight = undefined;
-    },
-  };
-  return storage;
 }

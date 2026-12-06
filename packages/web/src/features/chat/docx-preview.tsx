@@ -1,224 +1,67 @@
-import { Button, Spinner } from "@heroui/react";
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import type { ChatAttachment } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
-import type { ImagePreviewSource, PreviewableImage } from "./asset-preview";
-import { parseDocxArchive, type DocxDocumentData, type DocxInlineRun, type DocxParagraphBlock } from "./docx-parser";
-import { BlobUrlRegistry, fetchOfficeArchive, normalizeOfficeError, type OfficePreviewError, type ResolvedOfficeImage } from "./office-archive";
+import type { PreviewableImage } from "./asset-preview";
+import { parseDocxArchive, type DocxInlineRun, type DocxParagraphBlock } from "./docx-parser";
+import { fetchOfficeArchive, type ResolvedOfficeImage } from "./office-archive";
+import { OfficeImage, OfficeNotice, OfficeTable, PreviewFeedback, useOfficeLightbox, useOfficeLoad } from "./office-preview-shell";
 import "./office-preview.css";
 
-function toImageSource(image: ResolvedOfficeImage): ImagePreviewSource {
-  return { src: image.url, name: image.name, size: image.size };
-}
-
-function renderRun(
-  run: DocxInlineRun,
-  key: number,
-  openLightbox?: (image: ResolvedOfficeImage) => void,
-): ReactNode {
+function renderRun(run: DocxInlineRun, key: number, openLightbox?: (i: ResolvedOfficeImage) => void): ReactNode {
   if (run.kind === "break") return <br key={key} />;
-  if (run.kind === "image") {
-    return openLightbox ? (
-      <button
-        key={key}
-        type="button"
-        className="kulo-office-image-button"
-        aria-label={tr(`查看大图：${run.alt}`, `Inspect image: ${run.alt}`)}
-        onClick={() => openLightbox(run.image)}
-      >
-        <img className="kulo-office-image" src={run.image.url} alt={run.alt} />
-      </button>
-    ) : (
-      <img key={key} className="kulo-office-image" src={run.image.url} alt={run.alt} />
-    );
-  }
-
+  if (run.kind === "image") return <OfficeImage key={key} image={run.image} alt={run.alt} onOpen={openLightbox} />;
   let node: ReactNode = run.text;
-  if (run.code) node = <code className="kulo-docx-code">{node}</code>;
+  if (run.code) node = <code className="rounded bg-surface-secondary px-1 font-mono">{node}</code>;
   if (run.bold) node = <strong>{node}</strong>;
   if (run.italic) node = <em>{node}</em>;
   if (run.underline) node = <u>{node}</u>;
   if (run.strike) node = <del>{node}</del>;
   if (run.vertAlign === "superscript") node = <sup>{node}</sup>;
   else if (run.vertAlign === "subscript") node = <sub>{node}</sub>;
-  if (run.highlight) node = <mark className="kulo-docx-highlight">{node}</mark>;
-  if (run.href) {
-    node = (
-      <a className="kulo-chat-prose-link" href={run.href} target="_blank" rel="noopener noreferrer">
-        {node}
-      </a>
-    );
-  }
+  if (run.highlight) node = <mark className="rounded bg-surface-secondary px-0.5">{node}</mark>;
+  if (run.href) node = <a className="kulo-chat-prose-link" href={run.href} target="_blank" rel="noopener noreferrer">{node}</a>;
   return <Fragment key={key}>{node}</Fragment>;
 }
 
-function renderParagraph(
-  block: DocxParagraphBlock,
-  key: number,
-  openLightbox?: (image: ResolvedOfficeImage) => void,
-): ReactNode {
-  const content = block.runs.map((run, index) => renderRun(run, index, openLightbox));
-  const className = block.shaded ? "kulo-docx-p kulo-docx-p--shaded" : "kulo-docx-p";
-
-  if (block.list) {
-    const marker = block.list.ordered ? `${block.list.ordinal ?? 1}.` : "•";
-    return (
-      <div key={key} className="kulo-docx-list-row" data-level={block.list.level}>
-        <span className="kulo-docx-list-marker" aria-hidden="true">
-          {marker}
-        </span>
-        <p className={`${className} kulo-docx-list-content`} data-role={block.role} data-align={block.align}>
-          {content}
-        </p>
-      </div>
-    );
-  }
-
+function renderParagraph(b: DocxParagraphBlock, key: number, openLightbox?: (i: ResolvedOfficeImage) => void): ReactNode {
+  const cls = [
+    "kulo-docx-p",
+    b.shaded && "rounded-lg border-s-[3px] border-border bg-surface-secondary px-3 py-2",
+    b.list && "min-w-0 flex-1",
+  ].filter(Boolean).join(" ");
+  const p = <p className={cls} data-role={b.role} data-align={b.align}>{b.runs.map((r, i) => renderRun(r, i, openLightbox))}</p>;
+  if (!b.list) return <Fragment key={key}>{p}</Fragment>;
   return (
-    <p key={key} className={className} data-role={block.role} data-align={block.align}>
-      {content}
-    </p>
+    <div key={key} className="kulo-docx-list-row flex items-start gap-2" data-level={b.list.level} style={b.list.level ? { paddingInlineStart: b.list.level * 16 } : undefined}>
+      <span className="min-w-4 shrink-0 select-none text-muted tabular-nums" aria-hidden="true">{b.list.ordered ? `${b.list.ordinal ?? 1}.` : "•"}</span>
+      {p}
+    </div>
   );
 }
 
-export default function DocxPreview({
-  asset,
-  onPreviewImage,
-}: {
-  asset: ChatAttachment;
-  onPreviewImage?: (image: PreviewableImage) => void;
-}) {
+export default function DocxPreview({ asset, onPreviewImage }: { asset: ChatAttachment; onPreviewImage?: (image: PreviewableImage) => void }) {
   useI18n();
-  const [doc, setDoc] = useState<DocxDocumentData>();
-  const [error, setError] = useState<OfficePreviewError>();
-  const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const registry = new BlobUrlRegistry();
-    setDoc(undefined);
-    setError(undefined);
-    void (async () => {
-      const archive = await fetchOfficeArchive(asset.id, controller.signal);
-      const parsed = await parseDocxArchive(archive, registry, undefined, controller.signal);
-      if (controller.signal.aborted) {
-        registry.dispose(0);
-        return;
-      }
-      setDoc(parsed);
-    })().catch((reason: unknown) => {
-      registry.dispose(0);
-      if (!controller.signal.aborted) {
-        setError(normalizeOfficeError(reason, tr("文档预览失败", "Unable to preview document")));
-      }
-    });
-    return () => {
-      controller.abort();
-      registry.dispose();
-    };
-  }, [asset.id, attempt]);
-
-  if (error) {
-    return (
-      <div className="kulo-artifact-feedback" role="alert">
-        <span>{error.message}</span>
-        {error.retryable && (
-          <Button size="sm" variant="secondary" onPress={() => setAttempt((value) => value + 1)}>
-            {tr("重试", "Retry")}
-          </Button>
-        )}
-      </div>
-    );
-  }
-
-  if (!doc) {
-    return (
-      <div className="kulo-artifact-feedback" role="status">
-        <Spinner size="sm" />
-        <span>{tr("正在加载文档", "Loading document")}</span>
-      </div>
-    );
-  }
-
-  const gallery = doc.images.map(toImageSource);
-  const openLightbox = onPreviewImage
-    ? (image: ResolvedOfficeImage) => {
-        const index = gallery.findIndex((item) => item.src === image.url);
-        onPreviewImage({ ...toImageSource(image), gallery, index: index >= 0 ? index : 0 });
-      }
-    : undefined;
+  const { data: doc, error, retry } = useOfficeLoad(
+    [asset.id],
+    async (sig, reg) => parseDocxArchive(await fetchOfficeArchive(asset.id, sig), reg, undefined, sig),
+    { fallbackError: tr("文档预览失败", "Unable to preview document"), withMedia: true },
+  );
+  const openLightbox = useOfficeLightbox(doc?.images, onPreviewImage);
+  if (error) return <PreviewFeedback error={error.message} retryable={error.retryable} onRetry={retry} />;
+  if (!doc) return <PreviewFeedback loadingText={tr("正在加载文档", "Loading document")} />;
 
   return (
-    <div className="kulo-docx-preview">
-      <article className="kulo-docx-paper" aria-label={asset.name}>
-        {doc.headerText && (
-          <p className="kulo-docx-running-text kulo-docx-running-text--header">{doc.headerText}</p>
-        )}
-
-        {doc.blocks.length === 0 ? (
-          <p className="kulo-office-empty">{tr("空文档", "Empty document")}</p>
-        ) : (
-          doc.blocks.map((block, index) => {
-            if (block.kind === "page-break") {
-              return <hr key={index} className="kulo-docx-page-break" />;
-            }
-            if (block.kind === "paragraph") {
-              return renderParagraph(block, index, openLightbox);
-            }
-            return (
-              <div key={index} className="kulo-office-table-scroll">
-                <table className="kulo-office-table">
-                  <tbody>
-                    {block.rows.map((row, rowIndex) => (
-                      <tr key={rowIndex}>
-                        {row.map((cell, colIndex) => {
-                          if (!cell) return null;
-                          const Tag = cell.isHeader ? "th" : "td";
-                          const cellClass = [
-                            cell.isHeader ? "kulo-table-header" : "",
-                            cell.isHeader || cell.shaded ? "kulo-office-table-cell--shaded" : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" ");
-                          return (
-                            <Tag
-                              key={colIndex}
-                              scope={cell.isHeader ? "col" : undefined}
-                              className={cellClass || undefined}
-                              rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
-                              colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
-                            >
-                              {cell.paragraphs.length > 0
-                                ? cell.paragraphs.map((p, pIdx) => renderParagraph(p, pIdx, openLightbox))
-                                : null}
-                            </Tag>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            );
-          })
-        )}
-
-        {doc.omittedImages > 0 && (
-          <p className="kulo-office-notice">
-            {tr("部分图片超出预览体积预算已省略。", "Some images were omitted to stay within preview limits.")}
-          </p>
-        )}
-        {doc.truncatedBlocks && (
-          <p className="kulo-office-notice">
-            {tr(
-              `仅预览前 ${doc.blocks.length} 个内容块，完整文档请下载或在默认应用打开。`,
-              `Showing first ${doc.blocks.length} blocks. Download or open in default app for the full document.`,
-            )}
-          </p>
-        )}
-        {doc.footerText && (
-          <p className="kulo-docx-running-text kulo-docx-running-text--footer">{doc.footerText}</p>
-        )}
+    <div className="kulo-docx-preview bg-surface-secondary p-4">
+      <article className="kulo-docx-paper kulo-office-card mx-auto flex flex-col gap-3 rounded-xl border border-border bg-surface" aria-label={asset.name}>
+        {doc.headerText && <p className="m-0 break-words border-b border-separator pb-2 text-xs text-muted">{doc.headerText}</p>}
+        {!doc.blocks.length ? <p className="m-0 px-4 py-6 text-center text-sm text-muted">{tr("空文档", "Empty document")}</p> : doc.blocks.map((block, i) => (
+          block.kind === "page-break" ? <hr key={i} className="my-3 h-px border-0 border-t border-dashed border-border" />
+            : block.kind === "paragraph" ? renderParagraph(block, i, openLightbox)
+            : <OfficeTable key={i} rows={block.rows} isHeader={(c) => c.isHeader} isShaded={(c) => Boolean(c.shaded)} renderCell={(c) => c.paragraphs.map((p, j) => renderParagraph(p, j, openLightbox))} />
+        ))}
+        {doc.omittedImages > 0 && <OfficeNotice>{tr("部分图片超出预览体积预算已省略。", "Some images were omitted to stay within preview limits.")}</OfficeNotice>}
+        {doc.truncatedBlocks && <OfficeNotice>{tr(`仅预览前 ${doc.blocks.length} 个内容块，完整文档请下载或在默认应用打开。`, `Showing first ${doc.blocks.length} blocks. Download or open in default app for the full document.`)}</OfficeNotice>}
+        {doc.footerText && <p className="m-0 break-words border-t border-separator pt-2 text-xs text-muted">{doc.footerText}</p>}
       </article>
     </div>
   );
