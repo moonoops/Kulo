@@ -40,14 +40,25 @@ import { registerCleanup, stubEnv, useTempDir, withSqliteDb } from "./helpers/te
 
 const ctx = BACKGROUND_CONTEXT;
 const secret = "sensitive-history-value-98451";
-const redact = (text: string) => text.replaceAll(secret, "[已隐藏]");
+const MASK = "[已隐藏]";
+const ERR_STORE = "凭据不能写入普通状态记录";
+const ERR_UNAVAIL = "credential_history_unavailable";
+const redact = (text: string) => text.replaceAll(secret, MASK);
 const testKeyStore = { getOrCreateKey: async () => Buffer.alloc(32, 7) };
+const j = path.join;
+const str = JSON.stringify;
+const eq = <T>(a: T, b: T, msg?: string) => expect(a, msg).toEqual(b);
+const mo = (a: unknown, b: Record<string, unknown>) => expect(a).toMatchObject(b);
+const has = (a: unknown, ...sub: string[]) => sub.forEach((s) => expect(a).toContain(s));
+const no = (a: unknown, ...sub: string[]) => sub.forEach((s) => expect(a).not.toContain(s));
+const rej = (p: Promise<unknown>, err: string | Record<string, unknown>) =>
+  typeof err === "string" ? expect(p).rejects.toThrow(err) : expect(p).rejects.toMatchObject(err);
 const hasBytes = (file: string, needle: string) => fs.readFileSync(file).includes(Buffer.from(needle));
 const img = (data: string, mimeType = "image/png") => ({ type: "image", mimeType, data });
+const rDoc = <T extends JsonObject>(h: Harness, d: Parameters<Harness["snapshot"]>[0], c?: number) =>
+  c === undefined ? h.snapshot(d, ctx) : h.snapshot(d as never, c, ctx);
 
-afterEach(() => {
-  vi.restoreAllMocks();
-});
+afterEach(() => vi.restoreAllMocks());
 
 const NotesDoc = defineDoc<{ notes: string; password?: string } & JsonObject>({
   kind: "redaction-test-notes", version: 1, scope: "session",
@@ -68,31 +79,36 @@ const SecretSettingsDoc = defineDoc<{
 });
 
 function makeSealing() {
-  const values = new Map<string, Record<string, string>>();
-  const known = new Set<string>();
+  const [values, known] = [new Map<string, Record<string, string>>(), new Set<string>()];
   return {
     values,
-    redact: (text: string) => [...known].reduce((v, item) => v.replaceAll(item, "[已隐藏]"), text),
+    redact: (text: string) => [...known].reduce((v, item) => v.replaceAll(item, MASK), text),
     options: {
       vault: {
         get: async (ref: string) => values.get(ref),
-        set: async (ref: string, fields: Record<string, string>) => {
-          values.set(ref, structuredClone(fields));
-        },
+        set: async (ref: string, fields: Record<string, string>) => void values.set(ref, structuredClone(fields)),
       },
-      rememberSecrets: (secrets: readonly string[]) => {
-        for (const value of secrets) known.add(value);
-      },
+      rememberSecrets: (secrets: readonly string[]) => secrets.forEach((v) => known.add(v)),
     },
   };
 }
 
 async function openHarness(storage: Storage) {
-  const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, ctx);
-  registerCleanup(() => harness.close(ctx));
-  await harness.root(ctx);
-  return harness;
+  const h = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, ctx);
+  registerCleanup(() => h.close(ctx));
+  await h.root(ctx);
+  return h;
 }
+const openRedSql = async (
+  file: string, r = redact, opts?: Parameters<typeof wrapRedactedStorage>[2], wrap = true,
+) => openHarness(wrap ? wrapRedactedStorage(await openNodeSqliteStorage(file), r, opts) : await openNodeSqliteStorage(file));
+const scrub = (root: string, r = redact, opts?: Parameters<typeof scrubStoredConversationSecrets>[2]) =>
+  scrubStoredConversationSecrets(root, r, opts);
+const uMsg = (text: string, kind: "pi.user" | "kulo.user" = "pi.user", extra?: Record<string, unknown>) => ({
+  id: 2, conversationId: 1, kind,
+  ...(kind === "kulo.user" ? { data: { text, kuloContentVersion: 1, attachments: [] } } : {}),
+  model: [{ role: "user", content: text }], ...extra,
+});
 
 async function openConnections(stateDir: string, keyStore: { getOrCreateKey: () => Promise<Buffer> } = testKeyStore) {
   const vault = new LocalConnectionVault({ stateDir, keyStore });
@@ -105,71 +121,56 @@ function seedRawSqlite(filename: string, rows: Array<[number, Record<string, unk
   withSqliteDb(filename, (db) => {
     db.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, record TEXT NOT NULL)");
     const insert = db.prepare("INSERT INTO entries VALUES (?, ?)");
-    for (const [id, rec] of rows) insert.run(id, JSON.stringify(rec));
+    rows.forEach(([id, rec]) => insert.run(id, str(rec)));
   });
 }
 
 function copyBackup(root: string, src: string, name = "kulo-before-state-v2.sqlite"): string {
-  const dir = path.join(root, "backups");
+  const dir = j(root, "backups");
   fs.mkdirSync(dir, { recursive: true });
-  const target = path.join(dir, name);
+  const target = j(dir, name);
   fs.copyFileSync(src, target);
   return target;
 }
 
 function assertCleanFiles(files: readonly string[], needles: readonly string[]) {
-  for (const file of files) {
-    if (!fs.existsSync(file)) continue;
-    for (const needle of needles) expect(hasBytes(file, needle), `${file} contains ${needle}`).toBe(false);
-  }
+  files.filter((f) => fs.existsSync(f)).forEach((file) =>
+    needles.forEach((needle) => eq(hasBytes(file, needle), false, `${file} contains ${needle}`)),
+  );
 }
 
-function extractHooks(
-  redactFn: (text: string) => string,
-  options?: Parameters<typeof createCredentialRedactionExtension>[1],
-) {
+function extractHooks(redactFn: (text: string) => string, options?: Parameters<typeof createCredentialRedactionExtension>[1]) {
   const extension = createCredentialRedactionExtension(redactFn, options);
+  const [g, t, c] = extension.hooks!;
   return {
     extension,
-    generation: extension.hooks![0]!.handlers as {
-      beforeRequest: (r: unknown) => { messages: unknown };
-      beforeProviderRequest: (r: unknown) => { payload: unknown };
-    },
-    tools: extension.hooks![1]!.handlers as {
-      beforeTool: (c: unknown) => { arguments: unknown };
-      afterTool: (c: unknown, r: unknown) => Record<string, unknown>;
-    },
-    compaction: extension.hooks![2]!.handlers as {
-      beforeCompact: (i: unknown, a?: unknown, c?: unknown) => unknown;
-    },
+    generation: g!.handlers as { beforeRequest: (r: unknown) => { messages: unknown }; beforeProviderRequest: (r: unknown) => { payload: unknown } },
+    tools: t!.handlers as { beforeTool: (c: unknown) => { arguments: unknown }; afterTool: (c: unknown, r: unknown) => Record<string, unknown> },
+    compaction: c!.handlers as { beforeCompact: (i: unknown, a?: unknown, c?: unknown) => unknown },
   };
 }
 
 function makePngB64(opts: { payloadBytes?: Buffer; minTotalBytes?: number } = {}): string {
-  const sig = Buffer.from("89504e470d0a1a0a", "hex");
-  const ihdr = Buffer.from("0000000d494844520000001000000010080200000000000000", "hex");
-  const iend = Buffer.from("0000000049454e44ae426082", "hex");
+  const [sig, ihdr, iend] = [
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    Buffer.from("0000000d494844520000001000000010080200000000000000", "hex"),
+    Buffer.from("0000000049454e44ae426082", "hex"),
+  ];
   const extra = Math.max(0, (opts.minTotalBytes ?? 0) - (sig.length + ihdr.length + iend.length + 12 + (opts.payloadBytes?.length ?? 0)));
-  const idatBody = Buffer.concat([
-    Buffer.from([0x78]),
-    opts.payloadBytes ?? Buffer.from([1, 2, 3]),
-    extra > 0 ? Buffer.alloc(extra, 0x5a) : Buffer.alloc(0),
-  ]);
+  const idatBody = Buffer.concat([Buffer.from([0x78]), opts.payloadBytes ?? Buffer.from([1, 2, 3]), extra > 0 ? Buffer.alloc(extra, 0x5a) : Buffer.alloc(0)]);
   const idatLen = Buffer.alloc(4);
   idatLen.writeUInt32BE(idatBody.length, 0);
   return Buffer.concat([sig, ihdr, idatLen, Buffer.from("IDAT"), idatBody, Buffer.alloc(4), iend]).toString("base64");
 }
 
-const makeJpegB64 = () =>
-  Buffer.concat([Buffer.from("ffd8ffe000104a4649460001", "hex"), Buffer.alloc(50, 0x33), Buffer.from("ffd9", "hex")]).toString("base64");
-const makeGifB64 = () =>
-  Buffer.concat([Buffer.from("47494638396110001000000000", "hex"), Buffer.alloc(50, 0x22), Buffer.from([0x3b])]).toString("base64");
+const [makeJpegB64, makeGifB64] = [
+  () => Buffer.concat([Buffer.from("ffd8ffe000104a4649460001", "hex"), Buffer.alloc(50, 0x33), Buffer.from("ffd9", "hex")]).toString("base64"),
+  () => Buffer.concat([Buffer.from("47494638396110001000000000", "hex"), Buffer.alloc(50, 0x22), Buffer.from([0x3b])]).toString("base64"),
+];
 const makeWebpB64 = () => {
-  const vp8l = Buffer.concat([Buffer.from("2f00000000", "hex"), Buffer.alloc(39, 0x44)]);
-  const subLen = Buffer.alloc(4);
+  const [vp8l, subLen, riffLen] = [Buffer.concat([Buffer.from("2f00000000", "hex"), Buffer.alloc(39, 0x44)]), Buffer.alloc(4), Buffer.alloc(4)];
   subLen.writeUInt32LE(vp8l.length, 0);
   const payload = Buffer.concat([Buffer.from("WEBPVP8L"), subLen, vp8l]);
-  const riffLen = Buffer.alloc(4);
   riffLen.writeUInt32LE(payload.length, 0);
   return Buffer.concat([Buffer.from("RIFF"), riffLen, payload]).toString("base64");
 };
@@ -184,13 +185,13 @@ describe("credential-safe durable history", () => {
       bytes: new Uint8Array([1, 2]), secretFields: ["password", "apiKey"],
     };
     const next = redactCredentialData(data, redact);
-    expect(next).toMatchObject({
-      text: "saved [已隐藏]", type: "api_key", connectionId: secret, secretFields: data.secretFields,
-      details: { password: "[已隐藏]", refresh_token: "[已隐藏]", username: "admin" },
-      credentialRefs: { routerApiKey: "memory-service:connect-standard:routerApiKey", workerApiKey: "[已隐藏]" },
+    mo(next, {
+      text: `saved ${MASK}`, type: "api_key", connectionId: secret, secretFields: data.secretFields,
+      details: { password: MASK, refresh_token: MASK, username: "admin" },
+      credentialRefs: { routerApiKey: "memory-service:connect-standard:routerApiKey", workerApiKey: MASK },
     });
     expect(next.bytes).toBe(data.bytes);
-    expect(data.details.password).toBe("opaque-unlabelled-value");
+    eq(data.details.password, "opaque-unlabelled-value");
 
     const arbitrary = Object.fromEntries(
       ["id", "type", "kind", "role", "status", "state", "api", "provider", "modelId", "connectionId"].map((k) => [k, secret]),
@@ -201,10 +202,8 @@ describe("credential-safe durable history", () => {
       data: arbitrary, structuredOutput: arbitrary, details: arbitrary,
       credentialRefs: { routerApiKey: "memory-service:existing-job:routerApiKey" },
     }, redact);
-    for (const ch of ["payload", "data", "structuredOutput", "details"] as const) {
-      expect(JSON.stringify(wrapped[ch])).not.toContain(secret);
-    }
-    expect(wrapped).toMatchObject({
+    (["payload", "data", "structuredOutput", "details"] as const).forEach((ch) => no(str(wrapped[ch]), secret));
+    mo(wrapped, {
       id: "entry-identity", type: "text", kind: "message", role: "user", status: "running",
       credentialRefs: { routerApiKey: "memory-service:existing-job:routerApiKey" },
     });
@@ -212,12 +211,12 @@ describe("credential-safe durable history", () => {
     const dyn = redactCredentialData({
       data: { text: "ordinary history text" },
       payload: { [secret]: { nested: true } },
-      structuredOutput: { [secret]: "one", "[已隐藏]": "two" },
+      structuredOutput: { [secret]: "one", [MASK]: "two" },
       details: { nested: [{ [secret]: "three" }] },
     }, redact);
-    expect(dyn.data).toEqual({ text: "ordinary history text" });
-    expect(JSON.stringify(dyn)).not.toContain(secret);
-    expect(Object.values(dyn.structuredOutput)).toEqual(["one", "two"]);
+    eq(dyn.data, { text: "ordinary history text" });
+    no(str(dyn), secret);
+    eq(Object.values(dyn.structuredOutput), ["one", "two"]);
   });
 
   it("filters committed entries, custom echoes, hooks, and refuses secret-bearing documents or split deltas", async () => {
@@ -234,88 +233,80 @@ describe("credential-safe durable history", () => {
         data: { id: secret, status: secret, details: { [secret]: "dynamic-key-echo" } },
       });
     }, ctx);
-    const stored = JSON.stringify(await backend.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 100, undefined, ctx));
-    expect(stored).not.toContain(secret);
-    expect(stored).toContain("[已隐藏]");
-
-    await expect(harness.commit(async (tx) => { (await tx.doc(NotesDoc)).notes = secret; }, ctx))
-      .rejects.toThrow("凭据不能写入普通状态记录");
+    const stored = str(await backend.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 100, undefined, ctx));
+    no(stored, secret);
+    has(stored, MASK);
+    await rej(harness.commit(async (tx) => void ((await tx.doc(NotesDoc)).notes = secret), ctx), ERR_STORE);
 
     const deltaH = await openHarness(wrapRedactedStorage(new MemoryStorage(), redact));
-    await deltaH.commit(async (tx) => { (await tx.doc(NotesDoc)).notes = secret.slice(0, 10); }, ctx);
-    await expect(deltaH.commit(async (tx) => { (await tx.doc(NotesDoc)).notes += secret.slice(10); }, ctx))
-      .rejects.toThrow("凭据不能写入普通状态记录");
+    await deltaH.commit(async (tx) => void ((await tx.doc(NotesDoc)).notes = secret.slice(0, 10)), ctx);
+    await rej(deltaH.commit(async (tx) => void ((await tx.doc(NotesDoc)).notes += secret.slice(10)), ctx), ERR_STORE);
 
     const { generation, tools, compaction } = extractHooks(redact);
-    expect(JSON.stringify(generation.beforeRequest({ messages: [{ role: "user", content: secret }] }))).not.toContain(secret);
-    expect(JSON.stringify(generation.beforeProviderRequest({
-      payload: { messages: [{ content: secret }], data: { id: secret, type: secret } },
-    }))).not.toContain(secret);
-    expect(tools.beforeTool({ arguments: { command: `echo ${secret}`, id: "stable-id" } })).toEqual({
-      arguments: { command: "echo [已隐藏]", id: "stable-id" },
-    });
-    const afterRes = JSON.stringify(tools.afterTool({}, {
+    no(str(generation.beforeRequest({ messages: [{ role: "user", content: secret }] })), secret);
+    no(str(generation.beforeProviderRequest({ payload: { messages: [{ content: secret }], data: { id: secret, type: secret } } })), secret);
+    eq(tools.beforeTool({ arguments: { command: `echo ${secret}`, id: "stable-id" } }), { arguments: { command: `echo ${MASK}`, id: "stable-id" } });
+    const afterRes = str(tools.afterTool({}, {
       output: [{ type: "text", text: secret }],
       structuredOutput: { token: "opaque-token-value", id: secret },
-      details: { error: secret, status: secret },
-      diagnostics: [{ code: "known", message: secret }],
-      isError: true,
+      details: { error: secret, status: secret }, diagnostics: [{ code: "known", message: secret }], isError: true,
     }));
-    expect(afterRes).not.toContain(secret);
-    expect(afterRes).not.toContain("opaque-token-value");
-    expect(compaction.beforeCompact({ messages: [{ role: "user", content: secret }] })).toEqual({ decline: true });
-    expect(compaction.beforeCompact({ messages: [{ role: "user", content: "safe history" }] })).toBeUndefined();
+    no(afterRes, secret, "opaque-token-value");
+    eq(compaction.beforeCompact({ messages: [{ role: "user", content: secret }] }), { decline: true });
+    eq(compaction.beforeCompact({ messages: [{ role: "user", content: "safe history" }] }), undefined);
 
     const failBackend = { commit: vi.fn(), document: vi.fn() } as unknown as Storage;
-    const wrappedFail = wrapRedactedStorage(failBackend, () => { throw new Error("redactor unavailable"); });
-    await expect(
-      wrappedFail.commit([[{ type: "entry", value: { id: 2, conversationId: 1, kind: "test", data: { text: secret } } }]] as never, () => {}, ctx),
-    ).rejects.toThrow("redactor unavailable");
+    const wrappedFail = wrapRedactedStorage(failBackend, () => {
+      throw new Error("redactor unavailable");
+    });
+    await rej(wrappedFail.commit([[{ type: "entry", value: { id: 2, conversationId: 1, kind: "test", data: { text: secret } } }]] as never, () => {}, ctx), "redactor unavailable");
     expect(failBackend.commit).not.toHaveBeenCalled();
   });
 
   it("scrubs legacy SQLite, WAL, migration backups and split document revisions without changing snapshots", async () => {
     const root = useTempDir("kulo-hist-redact-");
-    const dbPath = path.join(root, "kulo.sqlite");
-    const h = await openHarness(await openNodeSqliteStorage(dbPath));
+    const dbPath = j(root, "kulo.sqlite");
+    const h = await openRedSql(dbPath, redact, undefined, false);
     await h.commit(async (tx) => {
       (await tx.doc(NotesDoc)).notes = `before ${secret.slice(0, 10)}`;
       await tx.appendEntry(UserEntry, ROOT_CONVERSATION_ID, { data: { text: `remember ${secret}` } });
     }, ctx);
-    await h.commit(async (tx) => { (await tx.doc(NotesDoc)).notes += secret.slice(10); }, ctx);
-    await h.commit(async (tx) => { (await tx.doc(NotesDoc)).notes += " preserved suffix"; }, ctx);
+    await h.commit(async (tx) => void ((await tx.doc(NotesDoc)).notes += secret.slice(10)), ctx);
+    await h.commit(async (tx) => void ((await tx.doc(NotesDoc)).notes += " preserved suffix"), ctx);
     await h.close(ctx);
 
-    fs.mkdirSync(path.join(root, "backups"));
-    const backupPath = path.join(root, "backups/kulo-before-state-v2.sqlite");
+    fs.mkdirSync(j(root, "backups"));
+    const backupPath = j(root, "backups/kulo-before-state-v2.sqlite");
     const writer = new DatabaseSync(dbPath);
     registerCleanup(() => writer.close());
     writer.exec("PRAGMA journal_mode=WAL");
     writer.prepare("UPDATE entries SET record = ? WHERE id = (SELECT MIN(id) FROM entries)").run(
-      JSON.stringify({ id: 2, conversationId: 1, kind: "redaction-test-user", data: { text: `WAL ${secret}` } }),
+      str({ id: 2, conversationId: 1, kind: "redaction-test-user", data: { text: `WAL ${secret}` } }),
     );
     await backup(writer, backupPath);
     const revCount = () => (writer.prepare("SELECT COUNT(*) AS count FROM document_revisions").get() as { count: number }).count;
     const beforeCount = revCount();
 
-    const result = await scrubStoredConversationSecrets(root, redact);
-    expect(result.databases).toBe(2);
+    const result = await scrub(root);
+    eq(result.databases, 2);
     expect(result.rows).toBeGreaterThan(2);
     assertCleanFiles([dbPath, `${dbPath}-wal`, backupPath, `${backupPath}-wal`], [secret]);
-    expect(revCount()).toBe(beforeCount);
-    const reopened = await openHarness(await openNodeSqliteStorage(dbPath));
-    expect((await reopened.snapshot(NotesDoc, ctx))?.notes).toBe("before [已隐藏] preserved suffix");
-    expect((writer.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check).toBe("ok");
-    expect(await scrubStoredConversationSecrets(root, redact)).toEqual({ databases: 2, rows: 0 });
+    eq(revCount(), beforeCount);
+    const reopened = await openRedSql(dbPath, redact, undefined, false);
+    eq((await rDoc(reopened, NotesDoc))?.notes, `before ${MASK} preserved suffix`);
+    eq((writer.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check, "ok");
+    eq(await scrub(root), { databases: 2, rows: 0 });
   });
 
   it("removes legacy and quoted invites from an existing chat, backups and search, then handles the next model turn", async () => {
     const stateDir = useTempDir("kulo-hist-invites-");
-    const filename = path.join(stateDir, "kulo.sqlite");
+    const filename = j(stateDir, "kulo.sqlite");
     const hubUrl = "https://brain.example.test";
-    const legacy = "Old-Device-Invitation-Fixture-00000000001";
-    const quoted = "New-Device-Invitation-Fixture-00000000002";
-    const streamed = "Streamed-Invitation-Fixture-00000000003";
+    const [legacy, quoted, streamed] = [
+      "Old-Device-Invitation-Fixture-00000000001",
+      "New-Device-Invitation-Fixture-00000000002",
+      "Streamed-Invitation-Fixture-00000000003",
+    ];
     const encodedEcho = Buffer.from(legacy).toString("base64");
     const command = formatDeviceInstallerInstructions({ hubUrl, inviteToken: legacy }).agentInstructions;
     const invitation = formatDeviceChatInvitation({ hubUrl, inviteToken: quoted, hubId: "unit-hub", hubName: "测试主机" });
@@ -335,12 +326,10 @@ describe("credential-safe durable history", () => {
       const backend = await openNodeSqliteStorage(filename);
       const harness = await Harness.open(
         clean ? wrapRedactedStorage(backend, redactText, options) : backend,
-        { models, registry: createRegistry(), settings: { compaction: { enabled: false } } },
-        ctx,
+        { models, registry: createRegistry(), settings: { compaction: { enabled: false } } }, ctx,
       );
       registerCleanup(() => harness.close(ctx));
-      const chat = await harness.root(ctx, { agent: { model: { provider: "history-fixture", modelId: "test" } } });
-      return { harness, chat };
+      return { harness, chat: await harness.root(ctx, { agent: { model: { provider: "history-fixture", modelId: "test" } } }) };
     };
 
     const orig = await openChat(false);
@@ -364,25 +353,25 @@ describe("credential-safe durable history", () => {
     const oldIdx = new KuloConversationHistory({ harness: orig.harness, stateDir });
     expect((await oldIdx.search(Number(orig.chat.id), { query: legacy })).matches).toHaveLength(1);
     await oldIdx.close();
-    const indexFile = path.join(stateDir, "conversation-history.sqlite");
-    const db = new DatabaseSync(indexFile);
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
-    db.exec("DROP TABLE history_maintenance");
-    db.close();
+    const indexFile = j(stateDir, "conversation-history.sqlite");
+    withSqliteDb(indexFile, (db) => {
+      eq(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+      db.exec("DROP TABLE history_maintenance");
+    });
     await orig.harness.close(ctx);
     const backupFile = copyBackup(stateDir, filename);
 
-    expect((await scrubStoredConversationSecrets(stateDir, redactText, options)).rows).toBeGreaterThan(0);
+    expect((await scrub(stateDir, redactText, options)).rows).toBeGreaterThan(0);
     expect(options.processUserText).not.toHaveBeenCalled();
-    expect((await manager.snapshot()).connections).toEqual([]);
-    expect(await vault.refs()).toEqual([]);
+    eq((await manager.snapshot()).connections, []);
+    eq(await vault.refs(), []);
     assertCleanFiles([filename, backupFile], [legacy, quoted, streamed, encodedEcho]);
-    expect((await scrubStoredConversationSecrets(stateDir, redactText, options)).rows).toBe(0);
+    eq((await scrub(stateDir, redactText, options)).rows, 0);
 
     const { harness, chat } = await openChat(true);
-    expect((await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, ctx))?.tools?.[0]?.output).toBe("echo [已隐藏] / [已隐藏]");
-    expect((await harness.snapshot(NotesDoc, ctx))?.notes).toBe(`KULO-JOIN/9 ${hubUrl} [已隐藏]`);
-    expect((await harness.snapshot(SecretSettingsDoc, ctx))?.model.apiKey).toBe("");
+    eq((await rDoc(harness, LiveDoc, ROOT_CONVERSATION_ID))?.tools?.[0]?.output, `echo ${MASK} / ${MASK}`);
+    eq((await rDoc(harness, NotesDoc))?.notes, `KULO-JOIN/9 ${hubUrl} ${MASK}`);
+    eq((await rDoc(harness, SecretSettingsDoc))?.model.apiKey, "");
     const history = new KuloConversationHistory({ harness, stateDir });
     registerCleanup(() => history.close());
     expect((await history.search(Number(chat.id), { query: quoted })).matches).toHaveLength(0);
@@ -390,38 +379,37 @@ describe("credential-safe durable history", () => {
     assertCleanFiles([indexFile, `${indexFile}-wal`], [legacy.toLowerCase(), quoted.toLowerCase()]);
 
     const response = vi.fn((input: TranscriptContext) => {
-      const modelInput = JSON.stringify(input.messages);
-      expect(modelInput).toContain("分析这条邀请");
-      expect(modelInput).toContain("[已隐藏]");
-      for (const tok of [legacy, quoted, streamed]) expect(modelInput).not.toContain(tok);
+      const modelInput = str(input.messages);
+      has(modelInput, "分析这条邀请", MASK);
+      no(modelInput, legacy, quoted, streamed);
       return fauxAssistantMessage([fauxText("可以继续对话。")]);
     });
     provider.setResponses([response]);
     await (await chat.submit({ type: "input", content: "继续聊天。" }, ctx)).wait(ctx);
     await chat.waitForIdle(ctx);
     expect(response).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify((await chat.entries({}, 10, undefined, ctx)).items)).toContain("可以继续对话。");
+    has(str((await chat.entries({}, 10, undefined, ctx)).items), "可以继续对话。");
   });
 
   it("invalidates cleaned v1 search index after rollback invite and handles corrupt DB, VACUUM crash, temp/symlink backups, and writer locks", async () => {
     const v1Dir = useTempDir("kulo-hist-v1-");
     const harness = await openHarness(new MemoryStorage());
     await new KuloConversationHistory({ stateDir: v1Dir, harness }).close();
-    const idxFile = path.join(v1Dir, "conversation-history.sqlite");
+    const idxFile = j(v1Dir, "conversation-history.sqlite");
     const token = "Rollback-Invitation-Fixture-00000000007";
     const invite = formatDeviceChatInvitation({
       hubUrl: "https://rollback.example.test", inviteToken: token, hubId: "unit", hubName: "测试主机",
     });
-    const oldW = new DatabaseSync(idxFile);
-    expect(oldW.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
-    expect(oldW.prepare("SELECT name FROM history_maintenance").get()).toBeTruthy();
-    oldW.prepare("INSERT INTO history_entries(conversation_id, entry_id, created_at, normalized) VALUES (1, 2, 0, ?)").run(invite.toLowerCase());
-    oldW.exec("INSERT INTO history_cursors(conversation_id,entry_id) VALUES (1,2)");
-    oldW.close();
-    seedRawSqlite(path.join(v1Dir, "kulo.sqlite"), [[2, { conversationId: 1, kind: "pi.user", model: [{ role: "user", content: invite }] }]]);
+    withSqliteDb(idxFile, (oldW) => {
+      eq(oldW.prepare("PRAGMA user_version").get()?.user_version, 1);
+      expect(oldW.prepare("SELECT name FROM history_maintenance").get()).toBeTruthy();
+      oldW.prepare("INSERT INTO history_entries(conversation_id, entry_id, created_at, normalized) VALUES (1, 2, 0, ?)").run(invite.toLowerCase());
+      oldW.exec("INSERT INTO history_cursors(conversation_id,entry_id) VALUES (1,2)");
+    });
+    seedRawSqlite(j(v1Dir, "kulo.sqlite"), [[2, { conversationId: 1, kind: "pi.user", model: [{ role: "user", content: invite }] }]]);
 
-    expect((await scrubStoredConversationSecrets(v1Dir, (t) => t)).rows).toBe(1);
-    expect((await scrubStoredConversationSecrets(v1Dir, (t) => t)).rows).toBe(0);
+    eq((await scrub(v1Dir, (t) => t)).rows, 1);
+    eq((await scrub(v1Dir, (t) => t)).rows, 0);
     const origPrep = DatabaseSync.prototype.prepare;
     const stopWal = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql: string) {
       if (sql === "PRAGMA wal_checkpoint(TRUNCATE)") throw new Error("interrupted WAL cleanup");
@@ -432,115 +420,110 @@ describe("credential-safe durable history", () => {
     } finally {
       stopWal.mockRestore();
     }
-    withSqliteDb(idxFile, (pending) => {
-      expect(pending.prepare("SELECT name FROM history_maintenance").get()).toBeUndefined();
-    });
+    withSqliteDb(idxFile, (p) => eq(p.prepare("SELECT name FROM history_maintenance").get(), undefined));
 
     await new KuloConversationHistory({ stateDir: v1Dir, harness }).close();
-    withSqliteDb(idxFile, (cleaned) => {
-      expect(cleaned.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
-      expect(cleaned.prepare("SELECT name FROM history_maintenance").get()).toBeTruthy();
-      expect(cleaned.prepare("SELECT 1 FROM history_entries").get()).toBeUndefined();
-      expect(cleaned.prepare("SELECT 1 FROM history_cursors").get()).toBeUndefined();
+    withSqliteDb(idxFile, (cl) => {
+      eq(cl.prepare("PRAGMA user_version").get()?.user_version, 1);
+      expect(cl.prepare("SELECT name FROM history_maintenance").get()).toBeTruthy();
+      eq(cl.prepare("SELECT 1 FROM history_entries").get(), undefined);
+      eq(cl.prepare("SELECT 1 FROM history_cursors").get(), undefined);
     });
     assertCleanFiles([idxFile], [token.toLowerCase()]);
 
     const corruptRoot = useTempDir("kulo-hist-corrupt-");
-    fs.writeFileSync(path.join(corruptRoot, "kulo.sqlite"), secret);
-    const failure = await scrubStoredConversationSecrets(corruptRoot, redact).catch((e: unknown) => e) as Error & { code: string };
-    expect(failure.code).toBe("credential_history_unavailable");
-    expect(failure.message).not.toContain(secret);
+    fs.writeFileSync(j(corruptRoot, "kulo.sqlite"), secret);
+    const failure = await scrub(corruptRoot).catch((e: unknown) => e) as Error & { code: string };
+    eq(failure.code, ERR_UNAVAIL);
+    no(failure.message, secret);
 
-    const vacRoot = useTempDir("kulo-hist-vac-");
-    const vacFile = path.join(vacRoot, "kulo.sqlite");
+    const [vacRoot, origExec] = [useTempDir("kulo-hist-vac-"), DatabaseSync.prototype.exec];
+    const vacFile = j(vacRoot, "kulo.sqlite");
     seedRawSqlite(vacFile, [[1, { text: secret }]]);
-    const origExec = DatabaseSync.prototype.exec;
     const failVac = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (this: DatabaseSync, sql: string) {
       if (sql === "VACUUM") throw new Error("interrupted compaction");
       return origExec.call(this, sql);
     });
     try {
-      await expect(scrubStoredConversationSecrets(vacRoot, redact)).rejects.toMatchObject({ code: "credential_history_unavailable" });
+      await rej(scrub(vacRoot), { code: ERR_UNAVAIL });
     } finally {
       failVac.mockRestore();
     }
-    expect(fs.existsSync(`${vacFile}.redaction-pending`)).toBe(true);
+    eq(fs.existsSync(`${vacFile}.redaction-pending`), true);
     const retrySpy = vi.spyOn(DatabaseSync.prototype, "exec");
     try {
-      expect(await scrubStoredConversationSecrets(vacRoot, redact)).toEqual({ databases: 1, rows: 0 });
-      expect(retrySpy.mock.calls.some(([sql]) => sql === "VACUUM")).toBe(true);
+      eq(await scrub(vacRoot), { databases: 1, rows: 0 });
+      eq(retrySpy.mock.calls.some(([sql]) => sql === "VACUUM"), true);
     } finally {
       retrySpy.mockRestore();
     }
-    expect(fs.existsSync(`${vacFile}.redaction-pending`)).toBe(false);
+    eq(fs.existsSync(`${vacFile}.redaction-pending`), false);
 
     const tmpRoot = useTempDir("kulo-hist-tmp-");
-    const tmpFile = path.join(tmpRoot, "kulo.sqlite");
+    const tmpFile = j(tmpRoot, "kulo.sqlite");
     seedRawSqlite(tmpFile, [[1, { text: secret }]]);
     const leftV2 = copyBackup(tmpRoot, tmpFile, "kulo-before-state-v2.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea40.tmp");
     const leftV3 = copyBackup(tmpRoot, tmpFile, "kulo-before-state-v3.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea41.tmp");
-    expect(await scrubStoredConversationSecrets(tmpRoot, redact)).toEqual({ databases: 3, rows: 3 });
+    eq(await scrub(tmpRoot), { databases: 3, rows: 3 });
     assertCleanFiles([leftV2, leftV3], [secret]);
-    withSqliteDb(leftV2, (verified) => {
-      expect((verified.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check).toBe("ok");
-    }, true);
+    withSqliteDb(leftV2, (v) => eq((v.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check, "ok"), true);
 
-    const symRoot = useTempDir("kulo-hist-sym-");
-    const extFile = path.join(useTempDir("kulo-hist-ext-"), "external.sqlite");
+    const [symRoot, extFile] = [useTempDir("kulo-hist-sym-"), j(useTempDir("kulo-hist-ext-"), "external.sqlite")];
     seedRawSqlite(extFile, [[1, { text: secret }]]);
-    fs.mkdirSync(path.join(symRoot, "backups"));
-    fs.symlinkSync(extFile, path.join(symRoot, "backups/kulo-before-state-v2.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea40.tmp"));
-    await expect(scrubStoredConversationSecrets(symRoot, redact)).rejects.toMatchObject({ code: "credential_history_unavailable" });
-    expect(hasBytes(extFile, secret)).toBe(true);
+    fs.mkdirSync(j(symRoot, "backups"));
+    fs.symlinkSync(extFile, j(symRoot, "backups/kulo-before-state-v2.sqlite.91fdc9cd-501b-4c63-9d26-5c128c99ea40.tmp"));
+    await rej(scrub(symRoot), { code: ERR_UNAVAIL });
+    eq(hasBytes(extFile, secret), true);
 
     const lockRoot = useTempDir("kulo-hist-lock-");
-    const lockDb = new DatabaseSync(path.join(lockRoot, "kulo.sqlite"));
+    const lockDb = new DatabaseSync(j(lockRoot, "kulo.sqlite"));
     registerCleanup(() => lockDb.close());
     lockDb.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, record TEXT NOT NULL)");
-    lockDb.prepare("INSERT INTO entries VALUES (1, ?)").run(JSON.stringify({ text: secret }));
+    lockDb.prepare("INSERT INTO entries VALUES (1, ?)").run(str({ text: secret }));
     lockDb.exec("BEGIN EXCLUSIVE");
-    await expect(scrubStoredConversationSecrets(lockRoot, redact)).rejects.toMatchObject({ code: "credential_history_unavailable" });
+    await rej(scrub(lockRoot), { code: ERR_UNAVAIL });
     lockDb.exec("ROLLBACK");
-    expect(JSON.stringify(lockDb.prepare("SELECT record FROM entries").get())).toContain(secret);
+    has(str(lockDb.prepare("SELECT record FROM entries").get()), secret);
   });
 
   it("seals runtime credentials, migrates legacy settings into vault, fails closed when missing, and redacts pi.live deltas", async () => {
-    const root = useTempDir("kulo-hist-seal-");
-    const filename = path.join(root, "kulo.sqlite");
-    const sealed = makeSealing();
-    const h = await openHarness(wrapRedactedStorage(await openNodeSqliteStorage(filename), sealed.redact, sealed.options));
+    const [root, sealed] = [useTempDir("kulo-hist-seal-"), makeSealing()];
+    const filename = j(root, "kulo.sqlite");
+    const h = await openRedSql(filename, sealed.redact, sealed.options);
     await h.commit(async (tx) => {
       const doc = await tx.doc(SecretSettingsDoc);
-      doc.model.apiKey = "model-credential-value-92531";
-      doc.memory.routerApiKey = "router-credential-value-92531";
-      doc.memory.workerApiKey = "worker-credential-value-92531";
-      doc.memory.sharedReadApiKey = "shared-credential-value-92531";
+      Object.assign(doc.model, { apiKey: "model-credential-value-92531" });
+      Object.assign(doc.memory, {
+        routerApiKey: "router-credential-value-92531",
+        workerApiKey: "worker-credential-value-92531",
+        sharedReadApiKey: "shared-credential-value-92531",
+      });
       doc.snapshots.push({ model: { apiKey: doc.model.apiKey } });
     }, ctx);
-    await h.commit(async (tx) => { (await tx.doc(SecretSettingsDoc)).model.apiKey += "-rotated"; }, ctx);
-    expect(new Set([...sealed.values.values()].map((f) => f.value)).size).toBe(sealed.values.size);
+    await h.commit(async (tx) => void ((await tx.doc(SecretSettingsDoc)).model.apiKey += "-rotated"), ctx);
+    eq(new Set([...sealed.values.values()].map((f) => f.value)).size, sealed.values.size);
     const credCount = sealed.values.size;
-    await h.commit(async (tx) => { (await tx.doc(SecretSettingsDoc)).model.defaultProvider = "openrouter"; }, ctx);
-    expect(sealed.values.size).toBe(credCount);
-    const runtime = (await h.snapshot(SecretSettingsDoc, ctx))!;
-    expect(runtime.model.apiKey).toBe("model-credential-value-92531-rotated");
-    expect(runtime.snapshots[0]?.model.apiKey).toBe("model-credential-value-92531");
+    await h.commit(async (tx) => void ((await tx.doc(SecretSettingsDoc)).model.defaultProvider = "openrouter"), ctx);
+    eq(sealed.values.size, credCount);
+    const runtime = (await rDoc(h, SecretSettingsDoc))!;
+    eq(runtime.model.apiKey, "model-credential-value-92531-rotated");
+    eq(runtime.snapshots[0]?.model.apiKey, "model-credential-value-92531");
     await h.close(ctx);
     assertCleanFiles([filename], ["model-credential-value-92531", ...Object.values(runtime.memory)]);
-    expect(hasBytes(filename, "kulo-secret:durable-secret:")).toBe(true);
-    const reopened = await openHarness(wrapRedactedStorage(await openNodeSqliteStorage(filename), sealed.redact, sealed.options));
-    expect(await reopened.snapshot(SecretSettingsDoc, ctx)).toEqual(runtime);
-    await reopened.commit(async (tx) => { (await tx.doc(SecretSettingsDoc)).memory.workerApiKey += "-after-restart"; }, ctx);
-    expect((await reopened.snapshot(SecretSettingsDoc, ctx))?.memory.workerApiKey).toBe("worker-credential-value-92531-after-restart");
+    eq(hasBytes(filename, "kulo-secret:durable-secret:"), true);
+    const reopened = await openRedSql(filename, sealed.redact, sealed.options);
+    eq(await rDoc(reopened, SecretSettingsDoc), runtime);
+    await reopened.commit(async (tx) => void ((await tx.doc(SecretSettingsDoc)).memory.workerApiKey += "-after-restart"), ctx);
+    eq((await rDoc(reopened, SecretSettingsDoc))?.memory.workerApiKey, "worker-credential-value-92531-after-restart");
     await reopened.close(ctx);
 
     sealed.values.clear();
-    await expect(scrubStoredConversationSecrets(root, sealed.redact, sealed.options)).rejects.toMatchObject({ code: "credential_history_unavailable" });
+    await rej(scrub(root, sealed.redact, sealed.options), { code: ERR_UNAVAIL });
     assertCleanFiles([filename], ["model-credential-value-92531"]);
 
     const migRoot = useTempDir("kulo-hist-mig-");
-    const migFile = path.join(migRoot, "kulo.sqlite");
-    const migH = await openHarness(await openNodeSqliteStorage(migFile));
+    const migFile = j(migRoot, "kulo.sqlite");
+    const migH = await openRedSql(migFile, redact, undefined, false);
     const legVal = "legacy-config-value-unique-46982";
     await migH.commit(async (tx) => {
       const doc = await tx.doc(SecretSettingsDoc);
@@ -549,46 +532,44 @@ describe("credential-safe durable history", () => {
       doc.snapshots.push({ model: { apiKey: legVal } });
       await tx.appendEntry(UserEntry, ROOT_CONVERSATION_ID, { data: { text: `An unlabelled previous echo: ${legVal}` } });
     }, ctx);
-    await migH.commit(async (tx) => { (await tx.doc(SecretSettingsDoc)).model.apiKey += "-rotated"; }, ctx);
-    const expected = await migH.snapshot(SecretSettingsDoc, ctx);
+    await migH.commit(async (tx) => void ((await tx.doc(SecretSettingsDoc)).model.apiKey += "-rotated"), ctx);
+    const expected = await rDoc(migH, SecretSettingsDoc);
     await migH.close(ctx);
     const migBackup = copyBackup(migRoot, migFile);
     const migSealed = makeSealing();
-    await scrubStoredConversationSecrets(migRoot, migSealed.redact, migSealed.options);
+    await scrub(migRoot, migSealed.redact, migSealed.options);
     expect(migSealed.values.size).toBeGreaterThan(1);
     assertCleanFiles([migFile, migBackup], [legVal]);
-    const migRe = await openHarness(wrapRedactedStorage(await openNodeSqliteStorage(migFile), migSealed.redact, migSealed.options));
-    expect(await migRe.snapshot(SecretSettingsDoc, ctx)).toEqual(expected);
-    expect(JSON.stringify((await (await migRe.root(ctx)).watch(ctx, { min: 1, max: 20 })).value)).not.toContain(legVal);
+    const migRe = await openRedSql(migFile, migSealed.redact, migSealed.options);
+    eq(await rDoc(migRe, SecretSettingsDoc), expected);
+    no(str((await (await migRe.root(ctx)).watch(ctx, { min: 1, max: 20 })).value), legVal);
 
-    const liveFile = path.join(useTempDir("kulo-hist-live-"), "kulo.sqlite");
-    const liveH = await openHarness(wrapRedactedStorage(await openNodeSqliteStorage(liveFile), redact));
-    await liveH.commit(async (tx) => {
-      (await tx.doc(LiveDoc, ROOT_CONVERSATION_ID)).tools = [{ callId: "call-1", name: "bash", status: "running", output: `first chunk ${secret}` }];
-    }, ctx);
-    await liveH.commit(async (tx) => { (await tx.doc(LiveDoc, ROOT_CONVERSATION_ID)).tools![0]!.output! += " and second chunk"; }, ctx);
-    await liveH.commit(async (tx) => {
-      (await tx.doc(LiveDoc, ROOT_CONVERSATION_ID)).tools = [{ callId: "call-1", name: "bash", status: "done", output: "cleared clean state" }];
-    }, ctx);
-    await liveH.commit(async (tx) => { (await tx.doc(LiveDoc, ROOT_CONVERSATION_ID)).tools![0]!.output! += " after clear"; }, ctx);
-    expect((await liveH.snapshot(LiveDoc, ROOT_CONVERSATION_ID, ctx))?.tools).toEqual([
-      { callId: "call-1", name: "bash", status: "done", output: "cleared clean state after clear" },
-    ]);
+    const liveFile = j(useTempDir("kulo-hist-live-"), "kulo.sqlite");
+    const liveH = await openRedSql(liveFile);
+    const setTools = (tools: NonNullable<Awaited<ReturnType<typeof rDoc<typeof LiveDoc.prototype>>>["tools"]>) =>
+      liveH.commit(async (tx) => void ((await tx.doc(LiveDoc, ROOT_CONVERSATION_ID)).tools = tools), ctx);
+    const appendOut = (s: string) =>
+      liveH.commit(async (tx) => void ((await tx.doc(LiveDoc, ROOT_CONVERSATION_ID)).tools![0]!.output! += s), ctx);
+    await setTools([{ callId: "call-1", name: "bash", status: "running", output: `first chunk ${secret}` }]);
+    await appendOut(" and second chunk");
+    await setTools([{ callId: "call-1", name: "bash", status: "done", output: "cleared clean state" }]);
+    await appendOut(" after clear");
+    eq((await rDoc(liveH, LiveDoc, ROOT_CONVERSATION_ID))?.tools, [{ callId: "call-1", name: "bash", status: "done", output: "cleared clean state after clear" }]);
     await liveH.close(ctx);
     assertCleanFiles([liveFile], [secret]);
   });
 
   it("archives unknown requested credentials before scrubbing backups and keeps history intact on vault lock", async () => {
     const root = useTempDir("kulo-hist-arch-");
-    const filename = path.join(root, "kulo.sqlite");
+    const filename = j(root, "kulo.sqlite");
     const values = ["legacy-tenant-72594", "legacy-sign-seed-72915", "legacy-exchange-ticket-20185"];
     const oneTime = "unit-ephemeral-device-invitation-0007";
     const invite = formatDeviceChatInvitation({ hubUrl: "https://node.example.test", inviteToken: oneTime, hubId: "unit", hubName: "测试主机" });
     const content = `请保存这组「星云网关」凭据：\n凭据类型：自定义签名\n租户代号=${values[0]}\n签名种子=${values[1]}\n交换票据=${values[2]}\n\n另有一条设备邀请：\n${invite}`;
-    const archived = content.replace(oneTime, "[已隐藏]");
+    const archived = content.replace(oneTime, MASK);
     seedRawSqlite(filename, [
-      [2, { id: 2, conversationId: 1, kind: "kulo.user", data: { text: content, kuloContentVersion: 1, attachments: [] }, model: [{ role: "user", content }] }],
-      [3, { id: 3, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: `不要保存，凭据：${values[0]}` }] }],
+      [2, uMsg(content, "kulo.user", { id: 2 })],
+      [3, uMsg(`不要保存，凭据：${values[0]}`, "pi.user", { id: 3 })],
       [4, { id: 4, conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", content }] }],
     ]);
     const backupPath = copyBackup(root, filename);
@@ -596,49 +577,51 @@ describe("credential-safe durable history", () => {
     const { vault, manager } = await openConnections(root);
 
     const processUserText = vi.fn(async (text: string, requestId: string) => {
-      for (const file of [filename, backupPath]) expect(hasBytes(file, values[0]!)).toBe(true);
+      [filename, backupPath].forEach((file) => eq(hasBytes(file, values[0]!), true));
       withSqliteDb(filename, (independent) => independent.exec("BEGIN EXCLUSIVE; COMMIT"));
       return manager.processText(text, { requestId });
     });
-    await scrubStoredConversationSecrets(root, (t) => manager.redact(t), { processUserText });
+    await scrub(root, (t) => manager.redact(t), { processUserText });
     expect(processUserText).toHaveBeenCalledTimes(1);
     expect(processUserText).toHaveBeenCalledWith(archived, "history:1:2");
     const cards = (await manager.snapshot()).connections;
     expect(cards).toHaveLength(1);
-    expect(cards[0]).toMatchObject({ kind: "custom", status: "saved", hasCredential: true });
+    mo(cards[0], { kind: "custom", status: "saved", hasCredential: true });
     const stored = await vault.get(`connection:${cards[0]!.id}`);
-    expect(JSON.stringify(stored)).not.toContain(oneTime);
-    for (const val of values) expect(Object.values(stored!)).toContain(val);
+    no(str(stored), oneTime);
+    values.forEach((val) => expect(Object.values(stored!)).toContain(val));
     assertCleanFiles([filename, backupPath], values);
 
     processUserText.mockClear();
-    await scrubStoredConversationSecrets(root, (t) => manager.redact(t), { processUserText });
+    await scrub(root, (t) => manager.redact(t), { processUserText });
     expect(processUserText).not.toHaveBeenCalled();
     expect((await manager.snapshot()).connections).toHaveLength(1);
 
     fs.writeFileSync(backupPath, originalBackup);
     const { manager: restored } = await openConnections(root);
     const retry = vi.fn((text: string, requestId: string) => restored.processText(text, { requestId }));
-    await scrubStoredConversationSecrets(root, (t) => restored.redact(t), { processUserText: retry });
+    await scrub(root, (t) => restored.redact(t), { processUserText: retry });
     expect(retry).toHaveBeenCalledWith(archived, "history:1:2");
     expect((await restored.snapshot()).connections).toHaveLength(1);
     assertCleanFiles([backupPath], values);
 
     const failRoot = useTempDir("kulo-hist-arch-fail-");
-    const failDb = path.join(failRoot, "kulo.sqlite");
+    const failDb = j(failRoot, "kulo.sqlite");
     const failContent = `请保存星云会话凭据：\n会话票据=${secret}\n校验材料=legacy-validation-value-93518`;
-    seedRawSqlite(failDb, [[2, { id: 2, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: failContent }] }]]);
+    seedRawSqlite(failDb, [[2, uMsg(failContent)]]);
     const failBackup = copyBackup(failRoot, failDb);
     const originals = [failDb, failBackup].map((f) => fs.readFileSync(f));
     const { manager: lockedMgr } = await openConnections(failRoot, {
-      getOrCreateKey: async () => { throw new ConnectionVaultError("connection_vault_locked"); },
+      getOrCreateKey: async () => {
+        throw new ConnectionVaultError("connection_vault_locked");
+      },
     });
-    await expect(scrubStoredConversationSecrets(failRoot, (t) => lockedMgr.redact(t), {
+    await rej(scrub(failRoot, (t) => lockedMgr.redact(t), {
       processUserText: (text, requestId) => lockedMgr.processText(text, { requestId }),
-    })).rejects.toMatchObject({ code: "credential_history_unavailable" });
-    for (const [idx, file] of [failDb, failBackup].entries()) expect(fs.readFileSync(file)).toEqual(originals[idx]);
-    expect((await lockedMgr.snapshot()).connections).toEqual([]);
-    expect(fs.existsSync(`${failDb}.redaction-pending`)).toBe(false);
+    }), { code: ERR_UNAVAIL });
+    [failDb, failBackup].forEach((file, idx) => eq(fs.readFileSync(file), originals[idx]));
+    eq((await lockedMgr.snapshot()).connections, []);
+    eq(fs.existsSync(`${failDb}.redaction-pending`), false);
   });
 
   it("preserves Google thought signatures and verified raster images across all channels while blocking forged/smuggled bypasses", async () => {
@@ -653,18 +636,18 @@ describe("credential-safe durable history", () => {
       ],
     };
     const isKnownV = (v: string) => v.includes(known);
-    const redactV = (v: string) => v.replaceAll(known, "[已隐藏]").replace(/\bBSA[A-Za-z0-9_-]{16,}/g, "[已隐藏]");
+    const redactV = (v: string) => v.replaceAll(known, MASK).replace(/\bBSA[A-Za-z0-9_-]{16,}/g, MASK);
     expect(redactV(bsaCollision)).not.toBe(bsaCollision);
-    expect(redactCredentialData([googleMsg], redactV, { nativeContent: "messages", isKnownSecret: isKnownV })[0]!.content).toEqual([
-      { type: "thinking", thinking: "plan mentioning [已隐藏]", thinkingSignature: bsaCollision },
+    eq(redactCredentialData([googleMsg], redactV, { nativeContent: "messages", isKnownSecret: isKnownV })[0]!.content, [
+      { type: "thinking", thinking: `plan mentioning ${MASK}`, thinkingSignature: bsaCollision },
       { type: "text", text: "safe answer", textSignature: bsaCollision },
-      { type: "toolCall", id: "c1", name: "bash", arguments: { cmd: "echo [已隐藏]" }, thoughtSignature: bsaCollision },
+      { type: "toolCall", id: "c1", name: "bash", arguments: { cmd: `echo ${MASK}` }, thoughtSignature: bsaCollision },
     ]);
     const wireG = redactCredentialData(
       { contents: [{ role: "model", parts: [{ text: `reply ${known}`, thoughtSignature: bsaCollision }] }] },
       redactV, { nativeContent: "wire", isKnownSecret: isKnownV },
     );
-    expect(wireG.contents[0]!.parts[0]).toEqual({ text: "reply [已隐藏]", thoughtSignature: bsaCollision });
+    eq(wireG.contents[0]!.parts[0], { text: `reply ${MASK}`, thoughtSignature: bsaCollision });
     const leakedSig = Buffer.from(known).toString("base64");
     expect(() => redactCredentialData(
       [{ ...googleMsg, content: [{ type: "text", text: "ok", textSignature: leakedSig }] }],
@@ -675,21 +658,18 @@ describe("credential-safe durable history", () => {
     expect(largePng.length).toBeGreaterThan(1_048_576);
     const collisionPng = makePngB64({ payloadBytes: Buffer.from("1234+BSAAAAAAAAAAAAAAAAAAAAAA/AIzaBBBBBBBBBBBBBBBBBBBBBBAAAA", "base64") });
     expect(collisionPng.length).toBeLessThan(1_048_576);
-    for (const frag of ["1234", "+BSAAAAAAAAAAAAAAAAAAAAAA", "/AIzaBBBBBBBBBBBBBBBBBBBBBB"]) {
-      expect(collisionPng).toContain(frag);
-    }
+    has(collisionPng, "1234", "+BSAAAAAAAAAAAAAAAAAAAAAA", "/AIzaBBBBBBBBBBBBBBBBBBBBBB");
     const [validJpeg, validWebp, validGif] = [makeJpegB64(), makeWebpB64(), makeGifB64()];
     const knownSecrets = ["1234", secret];
     const redactAll = (text: string) => redactSensitiveText(text, knownSecrets, { definiteOnly: true });
     const isKnownSecret = (text: string) => knownSecrets.some((item) => text.includes(item));
-    expect(redactAll(largePng)).toBe("[消息过长，敏感内容已隐藏]");
-    expect(redactAll(collisionPng)).toContain("[已隐藏]");
-    expect(isKnownSecret(collisionPng)).toBe(true);
+    eq(redactAll(largePng), "[消息过长，敏感内容已隐藏]");
+    has(redactAll(collisionPng), MASK);
+    eq(isKnownSecret(collisionPng), true);
 
     const onCompactionDeclined = vi.fn();
     const { generation, tools, compaction } = extractHooks(redactAll, { isKnownSecret, onCompactionDeclined });
-    const readLarge = img(largePng);
-    const readCollision = img(collisionPng, "image/jpeg");
+    const [readLarge, readCollision] = [img(largePng), img(collisionPng, "image/jpeg")];
 
     const afterRead = tools.afterTool({}, {
       output: [
@@ -699,10 +679,10 @@ describe("credential-safe durable history", () => {
       structuredOutput: readLarge, details: { secretNote: secret },
     });
     const afterOut = afterRead.output as Array<Record<string, unknown>>;
-    expect(afterOut[0]).toEqual({ type: "text", text: "caption [已隐藏]" });
-    expect(afterOut.slice(1).map((b) => b.data)).toEqual([largePng, collisionPng, validJpeg, validWebp, validGif]);
-    expect((afterRead.structuredOutput as Record<string, unknown>).data).toBe(largePng);
-    expect(afterRead.details).toEqual({ secretNote: "[已隐藏]" });
+    eq(afterOut[0], { type: "text", text: `caption ${MASK}` });
+    eq(afterOut.slice(1).map((b) => b.data), [largePng, collisionPng, validJpeg, validWebp, validGif]);
+    eq((afterRead.structuredOutput as Record<string, unknown>).data, largePng);
+    eq(afterRead.details, { secretNote: MASK });
 
     const reqOut = generation.beforeRequest({
       messages: [
@@ -710,14 +690,12 @@ describe("credential-safe durable history", () => {
         { role: "toolResult", toolCallId: "c1", toolName: "read", content: [readLarge, img(collisionPng)], isError: false, timestamp: 2 },
       ],
     }).messages as Array<{ content: Array<Record<string, unknown>> }>;
-    expect(reqOut[0]!.content[0]).toEqual({ type: "text", text: "inspect [已隐藏]" });
-    expect([
-      reqOut[0]!.content[1]!.data, reqOut[0]!.content[2]!.data,
-      reqOut[1]!.content[0]!.data, reqOut[1]!.content[1]!.data,
-    ]).toEqual([largePng, collisionPng, largePng, collisionPng]);
+    eq(reqOut[0]!.content[0], { type: "text", text: `inspect ${MASK}` });
+    eq([reqOut[0]!.content[1]!.data, reqOut[0]!.content[2]!.data, reqOut[1]!.content[0]!.data, reqOut[1]!.content[1]!.data],
+      [largePng, collisionPng, largePng, collisionPng]);
 
-    const largeUrl = `data:image/png;base64,${largePng}`;
-    const colUrl = `data:image/png;base64,${collisionPng}`;
+    const [largeUrl, colUrl] = [`data:image/png;base64,${largePng}`, `data:image/png;base64,${collisionPng}`];
+    const iu = (url: string) => ({ type: "image_url", image_url: { url } });
     const wireCases: Array<[string, Record<string, unknown>, string[]]> = [
       ["openaiResponses", {
         input: [
@@ -725,14 +703,9 @@ describe("credential-safe durable history", () => {
           { type: "function_call_output", call_id: "c1", output: [{ type: "input_image", detail: "auto", image_url: colUrl }] },
         ],
       }, [largeUrl, colUrl]],
-      ["openaiCompletions", {
-        messages: [{ role: "user", content: [{ type: "text", text: secret }, { type: "image_url", image_url: { url: largeUrl } }] }],
-      }, [largeUrl]],
+      ["openaiCompletions", { messages: [{ role: "user", content: [{ type: "text", text: secret }, iu(largeUrl)] }] }, [largeUrl]],
       ["anthropic", {
-        messages: [{ role: "user", content: [
-          { type: "image", source: { type: "base64", media_type: "image/png", data: largePng } },
-          { type: "image", source: { type: "base64", media_type: "image/png", data: collisionPng } },
-        ] }],
+        messages: [{ role: "user", content: [largePng, collisionPng].map((data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } })) }],
       }, [largePng, collisionPng]],
       ["google", {
         contents: [{ role: "user", parts: [
@@ -747,53 +720,46 @@ describe("credential-safe durable history", () => {
         ],
       }, [largeUrl, colUrl]],
       ["systemOneImages", {
-        images: [largeUrl, colUrl],
-        state: [{ type: "image_url", image_url: { url: `data:image/webp;base64,${validWebp}` } }, `prompt ${secret}`],
+        images: [largeUrl, colUrl], state: [iu(`data:image/webp;base64,${validWebp}`), `prompt ${secret}`],
       }, [largeUrl, colUrl]],
       ["systemOneAssets", {
         assets: { "<image-1>": { type: "image", format: "png", data_base64: largePng }, "<image-2>": { type: "image", format: "jpeg", data_base64: collisionPng } },
         state: ["<image-1>", "<image-2>", secret],
       }, [largePng, collisionPng]],
-      ["mediaAdapter", {
-        input: [{ type: "text", text: secret }, { type: "image", mime_type: "image/png", data: collisionPng }],
-      }, [collisionPng]],
+      ["mediaAdapter", { input: [{ type: "text", text: secret }, { type: "image", mime_type: "image/png", data: collisionPng }] }, [collisionPng]],
     ];
-    for (const [name, payload, tokens] of wireCases) {
-      const ser = JSON.stringify(generation.beforeProviderRequest({ payload }).payload);
-      expect(ser, name).not.toContain(secret);
-      expect(ser, name).not.toContain("[消息过长，敏感内容已隐藏]");
-      for (const tok of tokens) expect(ser, name).toContain(tok);
-    }
-    expect(compaction.beforeCompact({
+    wireCases.forEach(([name, payload, tokens]) => {
+      const ser = str(generation.beforeProviderRequest({ payload }).payload);
+      no(ser, secret, "[消息过长，敏感内容已隐藏]");
+      tokens.forEach((tok) => expect(ser, name).toContain(tok));
+    });
+    eq(compaction.beforeCompact({
       messages: [{ role: "user", content: [{ type: "text", text: "safe text" }, readLarge, readCollision], timestamp: 1 }],
-    }, { conversationId: 1 })).toBeUndefined();
+    }, { conversationId: 1 }), undefined);
     expect(onCompactionDeclined).not.toHaveBeenCalled();
 
     const stateDir = useTempDir("kulo-hist-img-");
-    const dbFile = path.join(stateDir, "kulo.sqlite");
-    const imgH = await openHarness(wrapRedactedStorage(await openNodeSqliteStorage(dbFile), redactAll, { isKnownSecret }));
-    await imgH.commit(async (tx) => {
-      await tx.appendEntry(UserEntry, ROOT_CONVERSATION_ID, {
-        data: { text: `note ${secret}` },
-        model: [{ role: "user", content: [{ type: "text", text: `caption ${secret}` }, readLarge, readCollision], timestamp: 1 }],
-      });
-    }, ctx);
+    const dbFile = j(stateDir, "kulo.sqlite");
+    const imgH = await openRedSql(dbFile, redactAll, { isKnownSecret });
+    await imgH.commit(async (tx) => void await tx.appendEntry(UserEntry, ROOT_CONVERSATION_ID, {
+      data: { text: `note ${secret}` },
+      model: [{ role: "user", content: [{ type: "text", text: `caption ${secret}` }, readLarge, readCollision], timestamp: 1 }],
+    }), ctx);
     const storedMsg = (await (await imgH.root(ctx)).entries({}, 20, undefined, ctx))
       .items.find((e) => e.kind === UserEntry.kind)?.model?.[0] as { content: Array<Record<string, unknown>> };
-    expect(storedMsg.content[0]).toEqual({ type: "text", text: "caption [已隐藏]" });
-    expect([storedMsg.content[1]!.data, storedMsg.content[2]!.data]).toEqual([largePng, collisionPng]);
+    eq(storedMsg.content[0], { type: "text", text: `caption ${MASK}` });
+    eq([storedMsg.content[1]!.data, storedMsg.content[2]!.data], [largePng, collisionPng]);
     await imgH.close(ctx);
-    expect((await scrubStoredConversationSecrets(stateDir, redactAll, { isKnownSecret })).rows).toBe(0);
-    const allStored = withSqliteDb(dbFile, (verifyDb) =>
-      (verifyDb.prepare("SELECT record FROM entries").all() as Array<{ record: string }>).map((r) => r.record).join("\n"), true);
-    expect(allStored).toContain(largePng);
-    expect(allStored).toContain(collisionPng);
-    expect(allStored).not.toContain(secret);
+    eq((await scrub(stateDir, redactAll, { isKnownSecret })).rows, 0);
+    const allStored = withSqliteDb(dbFile, (d) =>
+      (d.prepare("SELECT record FROM entries").all() as Array<{ record: string }>).map((r) => r.record).join("\n"), true);
+    has(allStored, largePng, collisionPng);
+    no(allStored, secret);
 
     const placeholder = { type: "text", text: "[图片数据不可用或已损坏，请重新读取]" };
     const forgedB64 = Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"), Buffer.from(` ${secret} `)]).toString("base64");
     const forgedPlain = `iVBORw0KGgoAAAANSUhEUg==${secret}`;
-    expect(JSON.stringify(tools.afterTool({}, { output: [img(forgedPlain)], structuredOutput: img(forgedPlain) }))).not.toContain(secret);
+    no(str(tools.afterTool({}, { output: [img(forgedPlain)], structuredOutput: img(forgedPlain) })), secret);
     const pngTrailing = Buffer.concat([Buffer.from(collisionPng, "base64"), Buffer.from(secret)]).toString("base64");
     const svgContent = `<svg xmlns="http://www.w3.org/2000/svg"><text>${secret}</text></svg>`;
     const svgB64 = Buffer.from(svgContent).toString("base64");
@@ -805,61 +771,55 @@ describe("credential-safe durable history", () => {
         { role: "user", content: [img(svgB64, "image/svg+xml")] },
       ],
     }).messages as Array<{ content: Array<Record<string, unknown>> }>;
-    for (const msg of badReq) expect(msg.content[0]).toEqual(placeholder);
+    badReq.forEach((msg) => eq(msg.content[0], placeholder));
 
-    const beforeToolOut = JSON.stringify(tools.beforeTool({ arguments: { img: img(collisionPng), url: colUrl } }).arguments);
-    expect(beforeToolOut).not.toContain("+BSAAAAAAAAAAAAAAAAAAAAAA");
-    expect(beforeToolOut).toContain("[已隐藏]");
+    const beforeToolOut = str(tools.beforeTool({ arguments: { img: img(collisionPng), url: colUrl } }).arguments);
+    no(beforeToolOut, "+BSAAAAAAAAAAAAAAAAAAAAAA");
+    has(beforeToolOut, MASK);
     const afterSmuggled = tools.afterTool({}, {
       output: [{ type: "text", text: "ok" }], details: { img: img(collisionPng) },
       structuredOutput: { nested: img(collisionPng), [secret]: "dynamic-key" },
     });
-    expect(JSON.stringify(afterSmuggled.details)).toContain("[已隐藏]");
-    expect(JSON.stringify(afterSmuggled.structuredOutput)).not.toContain(secret);
-    expect(JSON.stringify(afterSmuggled.structuredOutput)).toContain("[已隐藏]");
+    has(str(afterSmuggled.details), MASK);
+    no(str(afterSmuggled.structuredOutput), secret);
+    has(str(afterSmuggled.structuredOutput), MASK);
     const wireSmuggled = generation.beforeProviderRequest({
       payload: { messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "bash", input: img(collisionPng) }] }] },
     }).payload;
-    expect(JSON.stringify(wireSmuggled)).toContain("[已隐藏]");
+    has(str(wireSmuggled), MASK);
 
     const docH = await openHarness(wrapRedactedStorage(new MemoryStorage(), redactAll, { isKnownSecret }));
-    await docH.commit(async (tx) => { await tx.doc(NotesDoc); }, ctx);
-    await expect(docH.commit(async (tx) => { (await tx.doc(NotesDoc)).notes = colUrl; }, ctx)).rejects.toThrow("凭据不能写入普通状态记录");
+    await docH.commit(async (tx) => void await tx.doc(NotesDoc), ctx);
+    await rej(docH.commit(async (tx) => void ((await tx.doc(NotesDoc)).notes = colUrl), ctx), ERR_STORE);
 
     const svgPlain = redactCredentialData([{ role: "user", content: [img(svgContent, "image/svg+xml")] }], redactAll, { nativeContent: "messages", isKnownSecret });
-    expect(JSON.stringify(svgPlain)).not.toContain(secret);
+    no(str(svgPlain), secret);
     const svgWire = generation.beforeProviderRequest({
-      payload: { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/svg+xml;base64,${svgB64}${secret}` } }] }] },
+      payload: { messages: [{ role: "user", content: [iu(`data:image/svg+xml;base64,${svgB64}${secret}`)] }] },
     }).payload;
-    expect(JSON.stringify(svgWire)).not.toContain(secret);
+    no(str(svgWire), secret);
   });
 
   it("heals already-poisoned SQLite conversations in beforeRequest and redacts compaction prompts cleanly", async () => {
-    const dbFile = path.join(useTempDir("kulo-hist-heal-"), "kulo.sqlite");
+    const dbFile = j(useTempDir("kulo-hist-heal-"), "kulo.sqlite");
     const provider = fauxProvider({ provider: "heal-fixture", models: [{ id: "vision-test", input: ["text", "image"] }] });
     const models = createModels();
     models.setProvider(provider.provider);
 
-    const seedH = await Harness.open(
-      await openNodeSqliteStorage(dbFile),
-      { models, registry: createRegistry(), settings: { compaction: { enabled: false } } },
-      ctx,
-    );
+    const seedH = await Harness.open(await openNodeSqliteStorage(dbFile), { models, registry: createRegistry(), settings: { compaction: { enabled: false } } }, ctx);
     const seedChat = await seedH.root(ctx, { agent: { model: { provider: "heal-fixture", modelId: "vision-test" } } });
-    await seedH.commit(async (tx) => {
-      await tx.appendEntry(UserEntry, ROOT_CONVERSATION_ID, {
-        data: { text: "old image turn" },
-        model: [
-          { role: "user", content: [{ type: "text", text: "请看这张截图" }, img("[消息过长，敏感内容已隐藏]")], timestamp: 1 },
-          {
-            role: "assistant", api: "openai-responses", provider: "heal-fixture", model: "vision-test",
-            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-            stopReason: "toolUse", content: [{ type: "toolCall", id: "read-poisoned-1", name: "read", arguments: { path: "shot.png" } }], timestamp: 2,
-          },
-          { role: "toolResult", toolCallId: "read-poisoned-1", toolName: "read", content: [{ type: "text", text: "Read image file [image/png]." }, img("[消息过长，敏感内容已隐藏]")], isError: false, timestamp: 3 },
-        ],
-      });
-    }, ctx);
+    await seedH.commit(async (tx) => void await tx.appendEntry(UserEntry, ROOT_CONVERSATION_ID, {
+      data: { text: "old image turn" },
+      model: [
+        { role: "user", content: [{ type: "text", text: "请看这张截图" }, img("[消息过长，敏感内容已隐藏]")], timestamp: 1 },
+        {
+          role: "assistant", api: "openai-responses", provider: "heal-fixture", model: "vision-test",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: "toolUse", content: [{ type: "toolCall", id: "read-poisoned-1", name: "read", arguments: { path: "shot.png" } }], timestamp: 2,
+        },
+        { role: "toolResult", toolCallId: "read-poisoned-1", toolName: "read", content: [{ type: "text", text: "Read image file [image/png]." }, img("[消息过长，敏感内容已隐藏]")], isError: false, timestamp: 3 },
+      ],
+    }), ctx);
     await seedH.close(ctx);
 
     const redactAll = (text: string) => redactSensitiveText(text, [secret], { definiteOnly: true });
@@ -868,33 +828,28 @@ describe("credential-safe durable history", () => {
     registry.install(extension);
     const harness = await Harness.open(
       wrapRedactedStorage(await openNodeSqliteStorage(dbFile), redactAll),
-      { models, registry, settings: { compaction: { enabled: false } } },
-      ctx,
+      { models, registry, settings: { compaction: { enabled: false } } }, ctx,
     );
     registerCleanup(() => harness.close(ctx));
     const chat = await harness.root(ctx);
     await chat.configure({ model: { provider: "heal-fixture", modelId: "vision-test" }, extensions: [extension] }, ctx);
 
     const seen: unknown[] = [];
-    provider.setResponses([(input: TranscriptContext) => {
-      seen.push(input.messages);
-      return fauxAssistantMessage([fauxText("已恢复正常处理。")]);
-    }]);
+    provider.setResponses([(input: TranscriptContext) => (seen.push(input.messages), fauxAssistantMessage([fauxText("已恢复正常处理。")]))]);
     const settled = await (await chat.submit({ type: "input", content: "继续分析" }, ctx)).wait(ctx);
     await chat.waitForIdle(ctx);
-    expect(settled.status).toBe("done");
+    eq(settled.status, "done");
     expect(seen).toHaveLength(1);
-    const outJson = JSON.stringify(seen[0]);
-    for (const forbidden of ['"type":"image"', "image_url", "[消息过长，敏感内容已隐藏]"]) expect(outJson).not.toContain(forbidden);
-    for (const kept of ["[图片数据不可用或已损坏，请重新读取]", "请看这张截图", "Read image file [image/png]."]) expect(outJson).toContain(kept);
-    expect(seedChat.id).toBe(chat.id);
+    const outJson = str(seen[0]);
+    no(outJson, '"type":"image"', "image_url", "[消息过长，敏感内容已隐藏]");
+    has(outJson, "[图片数据不可用或已损坏，请重新读取]", "请看这张截图", "Read image file [image/png].");
+    eq(seedChat.id, chat.id);
 
     const onCompactionDeclined = vi.fn();
     const summarizeRedacted = vi.fn(async (safeInput: { messages: unknown; instructions?: string }) => {
-      const ser = JSON.stringify(safeInput);
-      expect(ser).not.toContain(secret);
-      expect(ser).not.toContain("opaque-tool-token-value");
-      expect(ser).toContain("[已隐藏]");
+      const ser = str(safeInput);
+      no(ser, secret, "opaque-tool-token-value");
+      has(ser, MASK);
       return { summary: "redacted summary" };
     });
     const { compaction } = extractHooks(redactAll, { onCompactionDeclined, summarizeRedacted: summarizeRedacted as never });
@@ -905,7 +860,7 @@ describe("credential-safe durable history", () => {
         kuloNativeContent: { blocks: [{ type: "web_search_tool_result", content: [{ type: "web_search_result", url: "https://cdn.example.test/a?sig=raw_sig_value" }] }] },
       },
     ];
-    expect(compaction.beforeCompact({ entries: [], messages: metadataOnly, firstKept: 1 }, { conversationId: 1 }, ctx)).toBeUndefined();
+    eq(compaction.beforeCompact({ entries: [], messages: metadataOnly, firstKept: 1 }, { conversationId: 1 }, ctx), undefined);
     expect(summarizeRedacted).not.toHaveBeenCalled();
     expect(onCompactionDeclined).not.toHaveBeenCalled();
 
@@ -916,21 +871,17 @@ describe("credential-safe durable history", () => {
         { type: "toolCall", id: "tc-1", name: "api_call", arguments: { token: "opaque-tool-token-value", id: "keep-id" } },
       ],
     }];
-    expect(await compaction.beforeCompact(
+    eq(await compaction.beforeCompact(
       { entries: [], messages: secretMsgs, firstKept: 1, instructions: `focus ${secret}` },
-      { conversationId: 1, taskId: 9 },
-      ctx,
-    )).toEqual({ summary: "redacted summary" });
+      { conversationId: 1, taskId: 9 }, ctx,
+    ), { summary: "redacted summary" });
     expect(summarizeRedacted).toHaveBeenCalledTimes(1);
     expect(onCompactionDeclined).not.toHaveBeenCalled();
 
     const seenCompact: unknown[] = [];
     const { models: baseModels } = createScriptedModels({
       provider: "compact-proxy", modelId: "m1",
-      respond: (input) => {
-        seenCompact.push(input.messages);
-        return textTurn("ok");
-      },
+      respond: (input) => (seenCompact.push(input.messages), textTurn("ok")),
     });
     const wrapped = withKuloCompactionModels(baseModels, redactAll);
     await wrapped.completeSimple(wrapped.getModel("compact-proxy", "m1")!, {
@@ -940,33 +891,25 @@ describe("credential-safe durable history", () => {
       ],
     });
     expect(seenCompact).toHaveLength(1);
-    const promptJson = JSON.stringify(seenCompact[0]);
-    expect(promptJson).not.toContain(secret);
-    expect(promptJson).toContain("[已隐藏]");
-    expect(promptJson).toContain("Additional focus:");
+    const promptJson = str(seenCompact[0]);
+    no(promptJson, secret);
+    has(promptJson, MASK, "Additional focus:");
   });
 });
 
 describe("Provider API keys remain bound to their saved origin", () => {
-  const providerId = "api-origin-test";
-  const gatewayId = "kulo-gateway";
-  const dummyKey = "dummy-origin-key";
+  const [providerId, gatewayId, dummyKey] = ["api-origin-test", "kulo-gateway", "dummy-origin-key"];
 
-  beforeEach(() => {
-    stubEnv({
-      HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", NO_PROXY: "",
-      http_proxy: "", https_proxy: "", all_proxy: "", no_proxy: "",
-      KULO_API_KEY: "", OPENAI_API_KEY: "",
-    });
-  });
+  beforeEach(() => stubEnv({
+    HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", NO_PROXY: "",
+    http_proxy: "", https_proxy: "", all_proxy: "", no_proxy: "", KULO_API_KEY: "", OPENAI_API_KEY: "",
+  }));
 
   async function mockEndpoint() {
     const requests: Array<{ url: string; authorization?: string }> = [];
-    const sse = [
-      `data: ${JSON.stringify({ id: "local-completion", object: "chat.completion.chunk", created: 0, model: "local-model", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] })}`,
-      `data: ${JSON.stringify({ id: "local-completion", object: "chat.completion.chunk", created: 0, model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
-      "data: [DONE]", "",
-    ].join("\n\n");
+    const chunk = (delta: Record<string, string>, finish_reason: string | null) =>
+      `data: ${str({ id: "local-completion", object: "chat.completion.chunk", created: 0, model: "local-model", choices: [{ index: 0, delta, finish_reason }] })}`;
+    const sse = [chunk({ role: "assistant", content: "ok" }, null), chunk({}, "stop"), "data: [DONE]", ""].join("\n\n");
     const server = await createMockHttpServer((req) => {
       requests.push({ url: req.url.pathname + req.url.search, authorization: req.headers.authorization });
       return req.pathname.endsWith("/chat/completions")
@@ -985,21 +928,24 @@ describe("Provider API keys remain bound to their saved origin", () => {
     };
   }
 
-  async function assertBlockedAtOrigin(
-    mgr: KuloProviderManager,
-    id: string,
-    target: { requests: Array<{ authorization?: string }> },
-  ) {
-    expect(await mgr.models.getAuth(id)).toBeUndefined();
-    await expect(mgr.refreshProvider(id)).rejects.toThrow("授权状态");
+  async function assertBlockedAtOrigin(mgr: KuloProviderManager, id: string, target: { requests: Array<{ authorization?: string }> }) {
+    eq(await mgr.models.getAuth(id), undefined);
+    await rej(mgr.refreshProvider(id), "授权状态");
     target.requests.length = 0;
     await mgr.discoverModels({ providerId: id, api: "openai-completions" });
-    expect(target.requests.every((r) => r.authorization === undefined)).toBe(true);
+    eq(target.requests.every((r) => r.authorization === undefined), true);
   }
+  const rebindMgr = async (stateDir: string, cfg: KuloModelConfig, id: string, preCfg?: KuloModelConfig) => {
+    const m = new KuloProviderManager({ stateDir });
+    preCfg && m.syncProviders(preCfg, {});
+    await m.bindLegacyApiKeyOrigins(cfg);
+    m.syncProviders(cfg, {});
+    eq(await m.models.getAuth(id), undefined);
+    return m;
+  };
 
   it.each([providerId, gatewayId])("binds request destination with auth when using a stale %s model", async (id) => {
-    const a = await mockEndpoint();
-    const b = await mockEndpoint();
+    const [a, b] = [await mockEndpoint(), await mockEndpoint()];
     const mgr = new KuloProviderManager({ stateDir: useTempDir("kulo-prov-origin-") });
     mgr.syncProviders({ ...modelCfg(a.origin), defaultProvider: id, gatewayDisabled: id !== gatewayId }, {});
     await mgr.setApiKey(id, dummyKey);
@@ -1011,63 +957,51 @@ describe("Provider API keys remain bound to their saved origin", () => {
       { messages: [{ role: "user", content: "test", timestamp: Date.now() }] },
       { signal: AbortSignal.timeout(2_000) },
     );
-    expect(completion.stopReason).toBe("stop");
-    expect(oldModel.baseUrl).toBe(`${a.origin}/v1`);
-    expect(a.requests.some((r) => r.url.endsWith("/chat/completions"))).toBe(false);
-    expect(b.requests.at(-1)).toEqual({ url: "/v1/chat/completions", authorization: "Bearer dummy-new-request-origin-key" });
+    eq([completion.stopReason, oldModel.baseUrl, a.requests.some((r) => r.url.endsWith("/chat/completions"))], ["stop", `${a.origin}/v1`, false]);
+    eq(b.requests.at(-1), { url: "/v1/chat/completions", authorization: "Bearer dummy-new-request-origin-key" });
   });
 
   it("blocks custom/legacy/gateway/env/inline keys on origin changes and binds explicit replacements", async () => {
-    const a = await mockEndpoint();
-    const b = await mockEndpoint();
+    const [a, b] = [await mockEndpoint(), await mockEndpoint()];
     const stateDir = useTempDir("kulo-prov-custom-");
     const mgr = new KuloProviderManager({ stateDir });
     const orig = modelCfg(a.origin);
     mgr.syncProviders(orig, {});
     await mgr.setApiKey(providerId, dummyKey);
-    expect(a.requests.at(-1)?.authorization).toBe(`Bearer ${dummyKey}`);
-    expect((await mgr.models.getAuth(providerId))?.auth.apiKey).toBe(dummyKey);
+    eq([a.requests.at(-1)?.authorization, (await mgr.models.getAuth(providerId))?.auth.apiKey], [`Bearer ${dummyKey}`, dummyKey]);
 
     mgr.syncProviders({ ...orig, customProviders: [{ ...orig.customProviders[0]!, baseUrl: `${a.origin}/other/v1` }] }, {});
     await mgr.refreshProvider(providerId);
-    expect(a.requests.at(-1)).toEqual({ url: "/other/v1/models", authorization: `Bearer ${dummyKey}` });
+    eq(a.requests.at(-1), { url: "/other/v1/models", authorization: `Bearer ${dummyKey}` });
 
     const changed = modelCfg(b.origin);
     mgr.syncProviders(changed, {});
-    expect((await mgr.getProviderCatalogItem(providerId)).authenticated).toBe(false);
-    expect(b.requests).toHaveLength(0);
+    eq([(await mgr.getProviderCatalogItem(providerId)).authenticated, b.requests.length], [false, 0]);
     await assertBlockedAtOrigin(mgr, providerId, b);
 
-    const re = new KuloProviderManager({ stateDir });
-    await re.bindLegacyApiKeyOrigins(changed);
-    re.syncProviders(changed, {});
-    expect(await re.models.getAuth(providerId)).toBeUndefined();
+    const re = await rebindMgr(stateDir, changed, providerId);
     await re.setApiKey(providerId, "dummy-new-origin-key");
-    expect(b.requests.at(-1)?.authorization).toBe("Bearer dummy-new-origin-key");
-    expect(b.requests.some((r) => r.authorization === `Bearer ${dummyKey}`)).toBe(false);
+    eq([b.requests.at(-1)?.authorization, b.requests.some((r) => r.authorization === `Bearer ${dummyKey}`)], ["Bearer dummy-new-origin-key", false]);
     re.syncProviders(orig, {});
-    expect(await re.models.getAuth(providerId)).toBeUndefined();
+    eq(await re.models.getAuth(providerId), undefined);
 
     const legDir = useTempDir("kulo-prov-legacy-");
-    fs.writeFileSync(path.join(legDir, "credentials.json"), JSON.stringify({
-      [providerId]: { type: "api_key", key: dummyKey },
-      [gatewayId]: { type: "api_key", key: "dummy-legacy-gateway" },
+    fs.writeFileSync(j(legDir, "credentials.json"), str({
+      [providerId]: { type: "api_key", key: dummyKey }, [gatewayId]: { type: "api_key", key: "dummy-legacy-gateway" },
     }));
     const legMgr = new KuloProviderManager({ stateDir: legDir });
     legMgr.syncProviders(orig, {});
-    expect(await legMgr.models.getAuth(providerId)).toBeUndefined();
+    eq(await legMgr.models.getAuth(providerId), undefined);
     const restored = { ...changed, gatewayDisabled: false };
     await legMgr.bindLegacyApiKeyOrigins(restored);
     legMgr.syncProviders(restored, {});
-    expect((await legMgr.models.getAuth(providerId))?.auth.apiKey).toBe(dummyKey);
-    expect((await legMgr.models.getAuth(gatewayId))?.auth.apiKey).toBe("dummy-legacy-gateway");
+    eq([(await legMgr.models.getAuth(providerId))?.auth.apiKey, (await legMgr.models.getAuth(gatewayId))?.auth.apiKey], [dummyKey, "dummy-legacy-gateway"]);
     await legMgr.refreshProvider(providerId);
-    expect(b.requests.at(-1)?.authorization).toBe(`Bearer ${dummyKey}`);
+    eq(b.requests.at(-1)?.authorization, `Bearer ${dummyKey}`);
     const changedA = { ...orig, gatewayDisabled: false };
     await legMgr.bindLegacyApiKeyOrigins(changedA);
     legMgr.syncProviders(changedA, {});
-    expect(await legMgr.models.getAuth(providerId)).toBeUndefined();
-    expect(await legMgr.models.getAuth(gatewayId)).toBeUndefined();
+    eq([await legMgr.models.getAuth(providerId), await legMgr.models.getAuth(gatewayId)], [undefined, undefined]);
 
     stubEnv({ KULO_API_KEY: "dummy-environment-key" });
     const envDir = useTempDir("kulo-prov-env-");
@@ -1075,18 +1009,14 @@ describe("Provider API keys remain bound to their saved origin", () => {
     const origGw = { ...orig, defaultProvider: gatewayId, gatewayDisabled: false };
     envMgr.syncProviders(origGw, {});
     await envMgr.refreshProvider(gatewayId);
-    expect(a.requests.at(-1)?.authorization).toBe("Bearer dummy-environment-key");
+    eq(a.requests.at(-1)?.authorization, "Bearer dummy-environment-key");
     await envMgr.setApiKey(gatewayId, dummyKey);
     const changedGw = { ...origGw, baseUrl: `${b.origin}/v1` };
     envMgr.syncProviders(changedGw, {});
     await assertBlockedAtOrigin(envMgr, gatewayId, b);
-    const reGw = new KuloProviderManager({ stateDir: envDir });
-    reGw.syncProviders(origGw, {});
-    await reGw.bindLegacyApiKeyOrigins(changedGw);
-    reGw.syncProviders(changedGw, {});
-    expect(await reGw.models.getAuth(gatewayId)).toBeUndefined();
+    const reGw = await rebindMgr(envDir, changedGw, gatewayId, origGw);
     await reGw.setApiKey(gatewayId, "dummy-new-gateway-key");
-    expect(b.requests.at(-1)?.authorization).toBe("Bearer dummy-new-gateway-key");
+    eq(b.requests.at(-1)?.authorization, "Bearer dummy-new-gateway-key");
 
     stubEnv({ KULO_API_KEY: "" });
     const inlineInit = { ...origGw, apiKey: dummyKey };
@@ -1096,61 +1026,55 @@ describe("Provider API keys remain bound to their saved origin", () => {
       revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1, memory: 1 },
       presentation: { agentName: "Kulo", workbenchName: "Table" },
       executor: { maxConcurrentWorkers: 1, maxSubagentsPerTicket: 1, paused: false, watchdogMinutes: 0 },
-      roles: {}, model: { ...inlineInit }, identity: { directory: "", directoryRevision: 1 },
-      memory: hubDefaults.memory, expression: null, snapshots: [],
+      roles: {}, model: { ...inlineInit }, identity: { directory: "", directoryRevision: 1 }, memory: hubDefaults.memory, expression: null, snapshots: [],
     };
     const inMgr = new KuloProviderManager({ stateDir: useTempDir("kulo-prov-inline-") });
     inMgr.syncProviders(inlineInit, {});
     const { apiKey: _k, ...pubDraft } = doc.model;
     applySettingsBlockUpdate(doc, "model", 1, { ...pubDraft, baseUrl: `${a.origin}/other/v1` });
-    expect(doc.model.apiKey).toBe(dummyKey);
+    eq(doc.model.apiKey, dummyKey);
     applySettingsBlockUpdate(doc, "model", 2, { ...pubDraft, baseUrl: `${b.origin}/v1` });
-    expect(doc.model.apiKey).toBeUndefined();
+    eq(doc.model.apiKey, undefined);
     inMgr.syncProviders(doc.model as KuloModelConfig, {});
-    expect(await inMgr.models.getAuth(gatewayId)).toBeUndefined();
-    b.requests.length = 0;
-    await inMgr.discoverModels({ providerId: gatewayId, api: "openai-completions" });
-    expect(b.requests.every((r) => r.authorization === undefined)).toBe(true);
+    await assertBlockedAtOrigin(inMgr, gatewayId, b);
     hydrateSettingsFromConfig(doc, hubDefaults);
-    expect(doc.model.apiKey).toBeUndefined();
+    eq(doc.model.apiKey, undefined);
     applySettingsBlockUpdate(doc, "model", 3, { ...pubDraft, baseUrl: `${b.origin}/v1`, apiKey: "dummy-new-inline-key" });
     inMgr.syncProviders(doc.model as KuloModelConfig, {});
     await inMgr.refreshProvider(gatewayId);
-    expect(b.requests.at(-1)?.authorization).toBe("Bearer dummy-new-inline-key");
+    eq(b.requests.at(-1)?.authorization, "Bearer dummy-new-inline-key");
   });
 });
 
 describe.skipIf(process.platform !== "darwin")("packaged macOS credential helper", () => {
   async function bundleFixture() {
     const root = useTempDir("kulo-vault-bundle-");
-    const [dist, native, stateDir] = ["dist", "native", "state"].map((d) => path.join(root, d)) as [string, string, string];
+    const [dist, native, stateDir] = ["dist", "native", "state"].map((d) => j(root, d)) as [string, string, string];
     await Promise.all([dist, native, stateDir].map((d) => fsp.mkdir(d)));
     for (const mod of ["connection-vault-errors", "linux-keystore", "connection-vault"]) {
       const src = await fsp.readFile(new URL(`../packages/hub/src/${mod}.ts`, import.meta.url), "utf8");
       const out = await transform(src, { loader: "ts", format: "esm", target: "node22" });
-      await fsp.writeFile(path.join(dist, `${mod}.${mod === "connection-vault" ? "mjs" : "js"}`), out.code);
+      await fsp.writeFile(j(dist, `${mod}.${mod === "connection-vault" ? "mjs" : "js"}`), out.code);
     }
-    await fsp.writeFile(path.join(native, "kulo-vault-keychain.c"), "compiler must not run");
-    const bundled = path.join(dist, "kulo-vault-keychain");
-    const body = '#!/bin/sh\n[ "$1" = "--status" ]\n';
+    await fsp.writeFile(j(native, "kulo-vault-keychain.c"), "compiler must not run");
+    const [bundled, body] = [j(dist, "kulo-vault-keychain"), '#!/bin/sh\n[ "$1" = "--status" ]\n'];
     await fsp.writeFile(bundled, body, { mode: 0o500 });
-    const { LocalConnectionVault: BundledVault } = await import(/* @vite-ignore */ pathToFileURL(path.join(dist, "connection-vault.mjs")).href);
+    const { LocalConnectionVault: BundledVault } = await import(/* @vite-ignore */ pathToFileURL(j(dist, "connection-vault.mjs")).href);
     return { bundled, body, stateDir, vault: new BundledVault({ stateDir }) };
   }
 
   it("probes bundled helper without compiling and reuses private copy", async () => {
     const { bundled, body, stateDir, vault } = await bundleFixture();
-    expect(await vault.ready()).toEqual({ available: true });
-    const secure = path.join(stateDir, ".secure");
+    eq(await vault.ready(), { available: true });
+    const secure = j(stateDir, ".secure");
     const files = await fsp.readdir(secure);
     expect(files).toHaveLength(1);
-    const helper = path.join(secure, files[0]!);
-    expect(await fsp.readFile(helper, "utf8")).toBe(body);
-    expect((await fsp.stat(helper)).mode & 0o777).toBe(0o500);
-    expect((await fsp.stat(secure)).mode & 0o777).toBe(0o700);
+    const helper = j(secure, files[0]!);
+    eq(await fsp.readFile(helper, "utf8"), body);
+    eq([(await fsp.stat(helper)).mode & 0o777, (await fsp.stat(secure)).mode & 0o777], [0o500, 0o700]);
     await fsp.rm(bundled);
-    expect(await vault.ready()).toEqual({ available: true });
-    expect(await fsp.readdir(secure)).toEqual(files);
+    eq(await vault.ready(), { available: true });
+    eq(await fsp.readdir(secure), files);
   });
 
   it.each(["directory", "symlink"])("rejects bundled %s instead of executing or compiling it", async (kind) => {
@@ -1158,42 +1082,29 @@ describe.skipIf(process.platform !== "darwin")("packaged macOS credential helper
     await fsp.rm(bundled);
     if (kind === "directory") await fsp.mkdir(bundled);
     else await fsp.symlink("/usr/bin/true", bundled);
-    expect(await vault.ready()).toEqual({ available: false, error: "本机安全凭证存储不可用。" });
-    expect(await fsp.readdir(path.join(stateDir, ".secure"))).toEqual([]);
+    eq(await vault.ready(), { available: false, error: "本机安全凭证存储不可用。" });
+    eq(await fsp.readdir(j(stateDir, ".secure")), []);
   });
 });
 
 describe("P0 foundation hardening", () => {
   it("serves strict CSP on Hub HTML, refuses unsandboxed fallback, and bounds worker shell timeout", async () => {
     const webDist = useTempDir("kulo-p0-csp-web-");
-    fs.writeFileSync(
-      path.join(webDist, "index.html"),
-      '<!doctype html><html><head><script>window.__kuloBoot = 1;</script></head><body><div id="root"></div></body></html>',
-    );
-    const { server } = await createHubFixture({
-      prefix: "kulo-p0-csp-", authToken: "kulo-test-admin-token-0123456789abcdef", http: { webDistDir: webDist },
-    });
+    fs.writeFileSync(j(webDist, "index.html"), '<!doctype html><html><head><script>window.__kuloBoot = 1;</script></head><body><div id="root"></div></body></html>');
+    const tok = "kulo-test-admin-token-0123456789abcdef";
+    const { server } = await createHubFixture({ prefix: "kulo-p0-csp-", authToken: tok, http: { webDistDir: webDist } });
     const res = await fetch(`${server!.localUrl}/`);
-    expect(res.status).toBe(200);
-    const csp = res.headers.get("content-security-policy") ?? "";
-    for (const token of ["default-src 'self'", "frame-src 'self' about:", "object-src 'none'", "'sha256-"]) {
-      expect(csp).toContain(token);
-    }
-    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    eq([res.status, res.headers.get("referrer-policy")], [200, "no-referrer"]);
+    has(res.headers.get("content-security-policy") ?? "", "default-src 'self'", "frame-src 'self' about:", "object-src 'none'", "'sha256-");
 
     const rootDir = useTempDir("kulo-p0-nosandbox-");
-    const envManager = new EnvManager({
-      enableLocal: true, localRootDir: rootDir, authToken: "kulo-test-admin-token-0123456789abcdef",
-    });
+    const envManager = new EnvManager({ enableLocal: true, localRootDir: rootDir, authToken: tok });
     await envManager.start();
     registerCleanup(() => envManager.close());
-    const localDesc = envManager.getEnvDescriptor("local");
-    expect(localDesc).toBeDefined();
-    const caps = localDesc!.capabilities as string[];
+    const caps = envManager.getEnvDescriptor("local")!.capabilities as string[];
     const idx = caps.indexOf("worker-isolation");
     if (idx >= 0) caps.splice(idx, 1);
-    expect(() => envManager.createExecutionEnv("local", rootDir, { sandboxed: true, offline: true }))
-      .toThrow(/refusing unsandboxed fallback/i);
-    expect(MAX_WORKER_SHELL_TIMEOUT_SECONDS).toBe(1800);
+    expect(() => envManager.createExecutionEnv("local", rootDir, { sandboxed: true, offline: true })).toThrow(/refusing unsandboxed fallback/i);
+    eq(MAX_WORKER_SHELL_TIMEOUT_SECONDS, 1800);
   });
 });

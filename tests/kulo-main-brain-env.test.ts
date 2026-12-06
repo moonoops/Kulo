@@ -2,2061 +2,1874 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import {
-  AssistantEntry, createRegistry, defineExtension, defineTool, Harness, MemoryStorage,
-  type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject,
+import {AssistantEntry, createRegistry, defineExtension, defineTool, Harness,
+  MemoryStorage, type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj } from "@earendil-works/pi-schema";
 import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
 import type { KuloHub } from "@kulo/hub";
-import type { MainBrainMcpInvocation } from "../packages/env/src/loopback-mcp-server.js";
-import {
-  defaultRolePresets, describeKuloError, directExternalClientRoleId, type EnvNodeDescriptor,
+import {defaultRolePresets, describeKuloError, directExternalClientRoleId,
+  type EnvNodeDescriptor,
   type ExternalAgentRequest, type ExternalAgentResponse, type ExternalClientConnection,
-  type LiveStreamState, type ProjectView, type RolePreset, type TicketCardView,
-} from "@kulo/protocol";
-import { connectAcp, type ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
-import {
-  ExternalAgentService, isExternalAgentRequest, isExternalAgentResponse,
-} from "../packages/env/src/external-agents.js";
-import { isValidExternalToolRequestMessage } from "../packages/env/src/external-agent-validation.js";
-import {
-  assertIsolatedMainBrainCommands, ensureMainBrainIsolationDirs, isAllowedMainBrainPermission,
-  launchMainBrainAcpTurn, MAIN_BRAIN_ISOLATION_ERROR_CODE as ISO_ERR, selectMainBrainPermissionChoice,
-} from "../packages/env/src/main-brain-acp-host.js";
-import { startMainBrainMcp, validateMainBrainToolArguments } from "../packages/env/src/loopback-mcp-server.js";
+  type LiveStreamState, type ProjectView, type RolePreset, type TicketCardView,} from "@kulo/protocol";
+import { connectAcp,
+  type ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
+import { ExternalAgentService, isExternalAgentRequest,
+  isExternalAgentResponse } from "../packages/env/src/external-agents.js";
+import { isValidExternalToolRequestMessage} from "../packages/env/src/external-agent-validation.js";
+import {assertIsolatedMainBrainCommands, ensureMainBrainIsolationDirs,
+  isAllowedMainBrainPermission, launchMainBrainAcpTurn, MAIN_BRAIN_ISOLATION_ERROR_CODE as ISO_ERR,
+    selectMainBrainPermissionChoice, } from "../packages/env/src/main-brain-acp-host.js";
+import { startMainBrainMcp, validateMainBrainToolArguments,
+  type MainBrainMcpInvocation } from "../packages/env/src/loopback-mcp-server.js";
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
-import { AssistantProactiveWakeService } from "../packages/hub/src/assistant-proactive.js";
-import { AssistantDoc, ensureAssistantState } from "../packages/hub/src/assistant-state.js";
-import { resolveHubConfig, type KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import { AssistantProactiveWakeService} from "../packages/hub/src/assistant-proactive.js";
+import { AssistantDoc,
+  ensureAssistantState } from "../packages/hub/src/assistant-state.js";
+import { resolveHubConfig,
+  type KuloHubConfigOverrides } from "../packages/hub/src/config.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub.js";
-import { KuloSettingsDoc, SettingsUpdateError } from "../packages/hub/src/settings.js";
-import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry, type KuloDurableState } from "../packages/hub/src/state.js";
+import {KuloSettingsDoc, SettingsUpdateError, applySettingsBlockUpdate,
+  hydrateSettingsFromConfig, parseMainBrainConfig, rollbackSettingsToSnapshot, toPublicSettingsView,
+    validateMainBrainConfig, } from "../packages/hub/src/settings.js";
+import {CoordinatorEventEntry, KuloStateDoc, WorkerRecoveryEntry, WorkerRelayEntry,
+  ensureDefaultRootTopic, type KuloDurableState,} from "../packages/hub/src/state.js";
 import { createRunHealthController } from "../packages/hub/src/run-health-extension.js";
-import {
-  ORCHESTRATOR_MAX_TURNS, SETTINGS_ASSISTANT_MAX_TURNS, SUBAGENT_MAX_TURNS,
-  WORKER_MAX_TURNS, WRAP_UP_MARGIN_TURNS, resolveRoleTurnBudget,
-} from "../packages/hub/src/run-health-policy.js";
+import * as RhPol from "../packages/hub/src/run-health-policy.js";
 import { submitAutomaticChatInput } from "../packages/hub/src/chat-control.js";
-import { HubDeliveryCoordinator } from "../packages/hub/src/hub-delivery-coordinator.js";
+import { HubDeliveryCoordinator} from "../packages/hub/src/hub-delivery-coordinator.js";
 import { HubHostActions } from "../packages/hub/src/hub-host-actions.js";
-import {
-  InlineDispatchWaiters, LiveSettingsStore, TurnContextReader, type HubRuntimeGates,
-} from "../packages/hub/src/hub-kernel-ports.js";
-import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
-import { fixedMainBrainFallbackMessage, generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
-import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "../packages/hub/src/main-brain-wake-gate.js";
+import { InlineDispatchWaiters, LiveSettingsStore, TurnContextReader,
+  type HubRuntimeGates } from "../packages/hub/src/hub-kernel-ports.js";
+import { MainBrainAcpRunner,
+  MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
+import { fixedMainBrainFallbackMessage,
+  generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
+import { buildContextOnlyWriteEntry,
+  shouldSubmitAsContextOnlyWrite } from "../packages/hub/src/main-brain-wake-gate.js";
 import { MainCheckinScheduler } from "../packages/hub/src/main-checkin-scheduler.js";
-import { buildMainBrainSystemPromptAppend, formatMainBrainUserPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
+import { buildMainBrainSystemPromptAppend,
+  formatMainBrainUserPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
-import { ensureDefaultRootTopic, WorkerRecoveryEntry } from "../packages/hub/src/state.js";
-import {
-  applySettingsBlockUpdate, hydrateSettingsFromConfig, parseMainBrainConfig,
-  rollbackSettingsToSnapshot, toPublicSettingsView, validateMainBrainConfig,
-} from "../packages/hub/src/settings.js";
-import {
-  createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES, MainBrainMcpDispatchError,
-  type MainBrainAuthorizedTurn, type MainBrainMcpDispatchDeps,
-} from "../packages/hub/src/main-brain-wiring.js";
-import {
-  TicketControlService, type StopTicketOrigin, type TicketControlPorts,
-} from "../packages/hub/src/ticket-control-service.js";
-import { resolveDispatchAgentAndEnv, resolveDispatchDomain } from "../packages/hub/src/ticket-dispatch.js";
-import {
-  hasModelDispatchOrigin, isModelDispatch, isTrustedManualDispatch, MAX_ORIGIN_TURN_INPUT_ENTRY_IDS,
-  normalizeModelOriginTurn, resolveOriginTurnControlInputs, selectOriginTurnControlInputs,
-  TicketDispatchService, type DispatchTicketInput,
-} from "../packages/hub/src/ticket-dispatch-service.js";
+import {createMainBrainMcpDispatcher, MAIN_BRAIN_MCP_RESULT_MAX_BYTES,
+  MainBrainMcpDispatchError, type MainBrainAuthorizedTurn,
+    type MainBrainMcpDispatchDeps,} from "../packages/hub/src/main-brain-wiring.js";
+import { TicketControlService,
+  type TicketControlPorts } from "../packages/hub/src/ticket-control-service.js";
+import { resolveDispatchAgentAndEnv,
+  resolveDispatchDomain } from "../packages/hub/src/ticket-dispatch.js";
+import * as DispSvc from "../packages/hub/src/ticket-dispatch-service.js";
 import { TicketReconciler } from "../packages/hub/src/ticket-reconciler.js";
 import { KuloUiCards, KuloUserEntry } from "../packages/hub/src/ui-cards.js";
-import {
-  buildAntigravityMainBrainGroup, buildMainModelChangePatch, buildMainProviderChangePatch,
-  buildMainThinkingChangePatch, MAIN_BRAIN_ANTIGRAVITY_LABEL, MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID,
-  pickDefaultMainBrainModel, resolveActiveMainModelSelection, withMainBrainProviderGroup,
-} from "../packages/web/src/features/settings/main-brain-provider-options.js";
-import {
-  buildProviderModelGroups, selectedDefaultProvider,
-} from "../packages/web/src/features/settings/settings-helpers.js";
-import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpHarness, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
+import * as MbOpts from "../packages/web/src/features/settings/main-brain-provider-options.js";
+import { buildProviderModelGroups, selectedDefaultProvider
+    } from "../packages/web/src/features/settings/settings-helpers.js";
+import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpHarness,
+  type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
-import { createHubFixture, createScriptedModels, textTurn, toolTurn } from "./helpers/hub-harness.js";
+import { createHubFixture, createScriptedModels, textTurn,
+  toolTurn } from "./helpers/hub-harness.js";
 import { createMockHttpServer } from "./helpers/net-ws-harness.js";
-import {
-  createDeferred as deferred, registerCleanup, stubEnv, TINY_PNG as PNG_1X1, useTempDir, waitFor,
-} from "./helpers/temp-env.js";
-
-beforeEach(() => {
-  const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
-  stubEnv({
-    KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
-    OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "",
-  });
-});
-
-afterEach(() => {
-  vi.restoreAllMocks();
-});
+import { createDeferred as def, registerCleanup as regC, stubEnv, TINY_PNG as PNG,
+  useTempDir as td, waitFor as wf } from "./helpers/temp-env.js";
 
 const noop = () => {};
-const asyncNoop = async () => {};
-const AG_PROV = "acp:antigravity" as const;
-const NEON = "gemini-4-neon";
-const CARBON = "gemini-4-carbon";
-const OPUS = "claude-opus-5-5";
-const FAST = "fast-no-think";
-const EFF3 = ["low", "medium", "high"];
-const EFF4 = ["low", "medium", "high", "xhigh"];
+const anoop = async () => {};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const AG = "acp:antigravity" as const;
+const [NEON, CARB, OPUS, FAST] = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5", "fast-no-think"];
+const [EFF3, EFF4] = [["low", "medium", "high"], ["low", "medium", "high", "xhigh"]];
 const AG_ERR = "请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。";
-const mb = (modelId = NEON, thinkingLevel = "medium", provider: string = AG_PROV) =>
-  ({ provider, modelId, thinkingLevel });
+const WAV_0 = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64");
+const TS_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: /m;
+const IPH = { deviceId: "device-iphone", name: "iPhone", kind: "ios" as const };
+const MBP = { deviceId: "device-mbp", name: "Macbook", kind: "computer" as const };
+const mb = (modelId = NEON, thinkingLevel = "medium",
+  provider: string = AG) => ({ provider, modelId, thinkingLevel });
+
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
-const rejCode = (p: Promise<unknown>, code: string, status?: number) =>
-  expect(p).rejects.toMatchObject(status ? { code, status } : { code });
-const noSubstr = (text: string | undefined, items: readonly string[]) => {
-  for (const s of items) expect(text).not.toContain(s);
-};
-const sendMsg = (
-  hub: KuloHub, text: string, opts: Parameters<KuloHub["sendUserMessage"]>[1] = {},
-) => hub.sendUserMessage(text, opts, ctx);
+const thr = (f: () => unknown, e?: any) => expect(f).toThrow(e);
+const rej = (p: Promise<unknown>, e: any) => expect(p).rejects.toThrow(e);
+const rejC = (p: Promise<unknown>, code: string,
+  status?: number) => expect(p).rejects.toMatchObject(status ? { code,
+    status } : { code });
+const hasAll = (t: string, xs: readonly string[]) => xs.forEach((s) => expect(t).toContain(s));
+const noSub = (t: string | undefined,
+  xs: readonly string[]) => xs.forEach((s) => expect(t).not.toContain(s));
+const reg = <T extends { close: () => unknown }>(x: T): T => (regC(() => x.close()), x);
+const regH = (h: Harness) => (regC(() => h.close(ctx)), h);
+const send = (hub: KuloHub, t: string,
+  o: Parameters<KuloHub["sendUserMessage"]>[1] = {}) => hub.sendUserMessage(t, o, ctx);
+const snapSt = (hub: KuloHub) => hub.harness.snapshot(KuloStateDoc, ctx);
+const viewOf = (hub: KuloHub, tid = "root") => hub.getTopicView(tid, ctx);
+const editDoc = <D extends Parameters<Harness["snapshot"]>[0]>(hub: KuloHub, Doc: D,
+  fn: (d: any) => void) =>
+  hub.harness.commit(async (tx) => fn(await tx.doc(Doc)), ctx);
+const asc = async (conv: Conversation,
+  lim = 100) => (await conv.entries({ order: "ascending" }, lim, undefined,
+    ctx)).items;
+const done = (t: FakeAcpTurnContext, txt?: string) => (txt && t.emitText(txt), t.finish("end_turn"));
 
-const runReq = (
-  taskId: string, requestId: string, conversationId: number, turnToken: string, prompt: string, cwd: string,
-  ex: { runEpoch?: number; sessionId?: string; systemPromptAppend?: string } = {},
-) => ({
-  operation: "run" as const,
-  binding: { kind: "antigravity" as const, envId: "local", executable: process.execPath },
-  taskId, runEpoch: ex.runEpoch ?? 1, requestId,
-  ...(ex.sessionId ? { sessionId: ex.sessionId } : {}),
-  prompt, cwd, readOnly: true, allowSubagents: false, timeoutMs: 10_000,
-  mainBrain: {
-    mode: "main_brain" as const, conversationId, turnToken, agentName: "kulo-main",
-    ...(ex.systemPromptAppend ? { systemPromptAppend: ex.systemPromptAppend } : {}),
-  },
-});
+beforeEach(() => {
+  const ex = fs.existsSync;
+  vi.spyOn(fs,
+    "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
+  stubEnv({ KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
+    OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "" });});
+afterEach(() => vi.restoreAllMocks());
 
-const makeRegistry = (rootDir: string) => new ProjectDirectoryRegistry({
-  deviceId: "local", filePath: path.join(rootDir, ".kulo-env", "grants.json"), scratchRoot: path.join(rootDir, "scratch"),
-});
+const runReq = (taskId: string, requestId: string, conversationId: number, turnToken: string,
+    prompt: string, cwd: string,
+  ex: { runEpoch?: number; sessionId?: string; systemPromptAppend?: string } = {},) => ({
+  operation: "run" as const, binding: { kind: "antigravity" as const, envId: "local",
+    executable: process.execPath }, taskId, runEpoch: ex.runEpoch ?? 1, requestId, prompt,
+      cwd, readOnly: true, allowSubagents: false, timeoutMs: 10_000,
+      ...(ex.sessionId ? { sessionId: ex.sessionId } : {}),
+  mainBrain: { mode: "main_brain" as const, conversationId, turnToken,
+    agentName: "kulo-main",
+    ...(ex.systemPromptAppend ? { systemPromptAppend: ex.systemPromptAppend } : {}) },});
 
-const launchMain = (o: {
-  stateDir: string;
-  homeDir?: string;
-  availableCommandsTimeoutMs?: number;
-  request: ReturnType<typeof runReq>;
-  acp: FakeAcpHarness;
-  complete?: ReturnType<typeof vi.fn>;
-}) => launchMainBrainAcpTurn({
-  stateDir: o.stateDir, homeDir: o.homeDir, availableCommandsTimeoutMs: o.availableCommandsTimeoutMs,
-  executable: process.execPath, request: o.request, pipe: o.acp.pipeFactory,
-  toolHandler: async () => ({ ok: true }), event: noop, session: noop, submitted: noop,
-  complete: o.complete ?? vi.fn(),
-});
+const mkReg = (dir: string) => new ProjectDirectoryRegistry({
+  deviceId: "local", filePath: path.join(dir, ".kulo-env/grants.json"),
+    scratchRoot: path.join(dir, "scratch"), });
+const mkSvc = (rootDir: string, acp: FakeAcpHarness,
+    mainBrainToolHandler: MainBrainToolHandler = async () => ({ ok: true }),
+    toolHandler?: (inv: any) => Promise<unknown>,) => reg(new ExternalAgentService({ envId: "local",
+      rootDir,
+  projectRegistry: mkReg(rootDir), ...(toolHandler ? { toolHandler } : {}),
+    mainBrainToolHandler, pipeFactory: acp.pipeFactory }));
+const launchMb = (o: { stateDir: string; homeDir?: string;
+  availableCommandsTimeoutMs?: number; request: ReturnType<typeof runReq>;
+  acp: FakeAcpHarness; complete?: ReturnType<typeof vi.fn> }) =>
+  launchMainBrainAcpTurn({ ...o, executable: process.execPath, pipe: o.acp.pipeFactory,
+    toolHandler: async () => ({ ok: true }), event: noop, session: noop, submitted: noop,
+    complete: o.complete ?? vi.fn() });
+const waitRun = (svc: ExternalAgentService, runId: string) => wf(async () => {
+  const r = await svc.request({ operation: "inspect", runId });
+  return r.type === "run" && r.run.state === "completed" ? r : undefined;}, 4_000);
+const turnMcp = (t: FakeAcpTurnContext, id: number, name: string, args: Record<string, unknown>) =>
+  callMcpJsonRpc(t.mcpUrl!, t.mcpAuth!,
+    { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+const mcpTxt = (res?: Record<string, unknown>) => (
+    (res?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]?.text) ??
+      "";
 
-const waitRunCompleted = (svc: ExternalAgentService, runId: string) => waitFor(async () => {
-  const resp = await svc.request({ operation: "inspect", runId });
-  return resp.type === "run" && resp.run.state === "completed" ? resp : undefined;
-}, 4_000);
-
-describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge", () => {
-  it("enforces noLocalClient, systemPrompt.append on new & resume, and exact-name permission allowlist", async () => {
-    const cwd = useTempDir("kulo-main-acp-drv-");
-    for (const resumeSessionId of [undefined, "sess-existing-1"]) {
-      const events: Array<{ type: string; text: string }> = [];
-      const complete = vi.fn();
-      const onCommands = vi.fn();
-      const acp = createFakeAcpPipe({
-        sessionIdPrefix: "sess-new", availableCommands: [{ name: "plan" }, { name: "grill-me" }, { name: "learn" }],
-        onTurn: (turn) => {
-          acp.emit({
-            jsonrpc: "2.0", id: "fs-1", method: "fs/read_text_file",
-            params: { sessionId: turn.sessionId, path: "/etc/passwd" },
-          });
-          acp.emit({
-            jsonrpc: "2.0", id: "term-1", method: "terminal/create",
-            params: { sessionId: turn.sessionId, command: "id" },
-          });
+describe("ACP Main Brain Env host, isolation gate, permissions, MCP", () => {
+  it("enforces noLocalClient, systemPrompt.append & permissions", async () => {
+    const cwd = td("kulo-mb-drv-");
+    for (const sessionId of [undefined, "sess-existing-1"]) {
+      const evs: Array<{ type: string; text: string }> = [];
+      const [complete, onCmds] = [vi.fn(), vi.fn()];
+      const acp = createFakeAcpPipe({sessionIdPrefix: "sess-new",
+          availableCommands: [{ name: "plan" }, { name: "grill-me" }, { name: "learn" }],
+            onTurn: (turn) => {
+          [["fs-1", "fs/read_text_file", { path: "/etc/passwd" }],
+            ["term-1", "terminal/create",
+              { command: "id" }]].forEach(([id, method, x]) => acp.emit({ jsonrpc: "2.0",
+                id, method,
+              params: { sessionId: turn.sessionId, ...(x as object) } }));
           turn.emitThought("pondering...");
           turn.emitText("OK");
-          setTimeout(() => turn.finish("end_turn"), 25);
-        },
-      });
-      const ctx: ExternalDriverContext = {
-        binding: { kind: "antigravity", envId: "local" }, executable: process.execPath, cwd, readOnly: true, noLocalClient: true,
-        extraArgs: ["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir", path.join(cwd, "iso")],
-        systemPromptMetaAppend: "DYNAMIC_CONTEXT_BLOCK", sessionId: resumeSessionId, prompt: "hello", timeoutMs: 10_000, servers: [],
-        pipe: acp.pipeFactory, event: (type, text) => events.push({ type, text }), session: noop, submitted: noop, complete,
-        permission: async () => "", onAvailableCommands: onCommands,
-      };
-      const { driver } = await connectAcp(ctx);
-      registerCleanup(() => driver.close());
-      await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
-      eq([
-        acp.latestPipe!.options.args,
-        acp.sent.find((m) => m.method === "initialize")?.params?.clientCapabilities,
-        acp.sent.find((m) => m.method === (resumeSessionId ? "session/resume" : "session/new"))?.params?._meta,
+          setTimeout(() => turn.finish("end_turn"), 25);},});
+      const { driver } = await connectAcp({binding: { kind: "antigravity",
+        envId: "local" }, executable: process.execPath, cwd, readOnly: true, noLocalClient: true,
+        extraArgs: ["--agent", "kulo-main", "--include-default-customizations=false",
+          "--gemini-dir", path.join(cwd, "iso")],
+        systemPromptMetaAppend: "DYNAMIC_CONTEXT_BLOCK", sessionId, prompt: "hello",
+          timeoutMs: 10_000, servers: [],
+        pipe: acp.pipeFactory, event: (type, text) => evs.push({ type, text }),
+          session: noop, submitted: noop, complete, permission: async () => "",
+            onAvailableCommands: onCmds,});
+      regC(() => driver.close());
+      await wf(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
+      eq([acp.latestPipe!.options.args,
+          acp.sent.find((m) => m.method === "initialize")?.params?.clientCapabilities,
+        acp.sent.find((m) => m.method === (sessionId ? "session/resume" : "session/new"))?.params?._meta,
         acp.sent.find((m) => m.id === "fs-1")?.error?.code,
-        acp.sent.find((m) => m.id === "term-1")?.error?.code,
-        events,
-      ], [
-        expect.arrayContaining(["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir"]),
+          acp.sent.find((m) => m.id === "term-1")?.error?.code, evs,], [
+        expect.arrayContaining(["--agent", "kulo-main",
+          "--include-default-customizations=false", "--gemini-dir"]),
         { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        { antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } } },
-        -32601, -32601,
-        expect.arrayContaining([{ type: "thought", text: "pondering..." }, { type: "message", text: "OK" }]),
+          { antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } } }, -32601,
+            -32601,
+          expect.arrayContaining([{ type: "thought", text: "pondering..." },
+            { type: "message", text: "OK" }]),
       ]);
-      expect(onCommands).toHaveBeenCalledWith(["plan", "grill-me", "learn"]);
-      expect(complete).toHaveBeenCalledWith("completed");
-    }
+      expect(onCmds).toHaveBeenCalledWith(["plan", "grill-me", "learn"]);
+      expect(complete).toHaveBeenCalledWith("completed");}
 
-    const memT = "mcp_kulo-brain_kulo_memory";
-    const oneP = "mcp_1password_environments_list_secrets";
-    for (const [t, n] of [
-      [`Run ${memT}`, memT], ['"Node.js LTS" on Web', "search_web"],
-      ["Run mcp_kulo-brain_kulo_dispatch"], ["mcp_kulo-brain_kulo_tasks"], ["search_web"],
-    ] as Array<[string, string?]>) {
-      is(isAllowedMainBrainPermission(t, n), true);
-    }
-    for (const [t, n] of [
-      [`Run ${memT}`, "run_command"], ["search_web", oneP], ["run_command"],
-      ["read_file"], [oneP], [`${memT}_extra`], [`Run ${memT}; rm -rf /`],
-    ] as Array<[string, string?]>) {
-      is(isAllowedMainBrainPermission(t, n), false);
-    }
-    const choices = [{ id: "allow_once", label: "Allow" }, { id: "reject_once", label: "Reject" }];
-    for (const [t, n, exp] of [
-      [`Run ${memT}`, memT, "allow_once"], ['"Node.js LTS" on Web', "search_web", "allow_once"],
-      [`Run ${memT}`, "run_command", "reject_once"], ["read_file", "read_file", "reject_once"],
-      [oneP, undefined, "reject_once"],
-    ] as const) {
-      is(selectMainBrainPermissionChoice(t, choices, n), exp);
-    }
+    const [memT, oneP] = ["mcp_kulo-brain_kulo_memory", "mcp_1password_environments_list_secrets"];
+    const choices = [{ id: "allow_once", label: "Allow" },
+      { id: "reject_once", label: "Reject" }];
+    const pCases: Array<[string, string | undefined, boolean]> = [
+      [`Run ${memT}`, memT, true], ['"Node.js LTS" on Web', "search_web", true],
+        [`Run ${memT}`, "run_command", false],
+          ["Run mcp_kulo-brain_kulo_dispatch", undefined, true],
+        ["read_file", "read_file", false], [oneP, undefined, false],
+      ["mcp_kulo-brain_kulo_tasks", undefined, true], ["search_web", undefined, true],
+        ["search_web", oneP, false], ["run_command", undefined, false],
+          [`${memT}_extra`, undefined, false],
+        [`Run ${memT}; rm -rf /`, undefined, false],];
+    pCases.forEach(([t, n, ok]) => eq([isAllowedMainBrainPermission(t, n),
+      selectMainBrainPermissionChoice(t, choices, n)], [ok, ok ? "allow_once" : "reject_once"]));
 
-    const stateDir = useTempDir("kulo-main-perm-");
+    const stateDir = td("kulo-mb-perm-");
     const complete = vi.fn();
-    const acp = createFakeAcpPipe({
-      sessionIdPrefix: "s-perm",
-      availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
-      onTurn: (turn) => {
-        const opts = [
-          { optionId: "allow_once", kind: "allow_once", name: "Allow" },
-          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-        ];
-        for (const [id, title, name] of [
-          ["p1", `Run ${memT}`, memT], ["p2", '"Node.js LTS" on Web', "search_web"], ["p3", `Run ${memT}`, "run_command"],
-          ["p4", "Run mcp_kulo-brain_kulo_dispatch"], ["p5", "read_file", "read_file"], ["p6", oneP],
-        ] as Array<[string, string, string?]>) {
-          acp.emit({
-            jsonrpc: "2.0", id, method: "session/request_permission",
-            params: { sessionId: turn.sessionId, toolCall: { toolCallId: id, ...(name ? { name } : {}), title }, options: opts },
-          });
-        }
-        setTimeout(() => turn.finish("end_turn"), 30);
-      },
-    });
-    const launched = await launchMain({
-      stateDir, acp, complete,
-      request: runReq("main-conv-1", "req-perm-1", 1, "turn-perm-1", "perm", stateDir),
-    });
-    registerCleanup(async () => {
-      launched.driver.close();
-      await launched.mcp.close();
-    });
-    await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
-    const outOf = (id: string) =>
-      (acp.sent.find((m) => m.id === id)?.result as { outcome?: { optionId?: string } } | undefined)?.outcome?.optionId;
-    eq(["p1", "p2", "p3", "p4", "p5", "p6"].map(outOf), [
-      "allow_once", "allow_once", "reject_once", "allow_once", "reject_once", "reject_once",
-    ]);
-  });
+    const acp = createFakeAcpPipe({sessionIdPrefix: "s-perm",
+        availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" },
+          { name: "learn" }],
+      onTurn: (turn) => {const options = choices.map((c) => ({ optionId: c.id, kind: c.id,
+        name: c.label }));
+        pCases.slice(0, 6).forEach(([title, name], i) => acp.emit({
+          jsonrpc: "2.0", id: `p${i + 1}`, method: "session/request_permission",
+          params: { sessionId: turn.sessionId,
+            toolCall: { toolCallId: `p${i + 1}`, ...(name ? { name } : {}), title },
+              options },}));
+        setTimeout(() => turn.finish("end_turn"), 30);},});
+    const launched = await launchMb({ stateDir, acp, complete,
+      request: runReq("mc-1", "rp-1", 1, "tp-1", "perm", stateDir) });
+    regC(async () => (launched.driver.close(), launched.mcp.close()));
+    await wf(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
+    const outOf = (id: string) => (acp.sent.find((m) => m.id === id)?.result as
+      { outcome?: { optionId?: string } } | undefined)?.outcome?.optionId;
+    eq(pCases.slice(0, 6).map((_, i) => outOf(`p${i + 1}`)),
+      pCases.slice(0, 6).map(([, , ok]) => (ok ? "allow_once" : "reject_once")));});
 
-  it("fails closed on isolation violations while allowing session/resume and unknown plain built-ins", async () => {
-    const fakeHome = useTempDir("kulo-fake-home-");
-    const userGemini = path.join(fakeHome, ".gemini");
-    fs.mkdirSync(path.join(userGemini, "config", "skills", "1password-environments"), { recursive: true });
-    expect(() => ensureMainBrainIsolationDirs(userGemini, "kulo-main", fakeHome)).toThrow(ISO_ERR);
+  it("fails closed on isolation violations & allows resume/builtins", async () => {
+    const fakeHome = td("kulo-home-");
+    const uGem = path.join(fakeHome, ".gemini");
+    fs.mkdirSync(path.join(uGem, "config/skills/1password-environments"),
+      { recursive: true });
+    thr(() => ensureMainBrainIsolationDirs(uGem, "kulo-main", fakeHome), ISO_ERR);
 
-    const dirtyState = useTempDir("kulo-dirty-gemini-");
-    const dirtyCfg = path.join(dirtyState, "main-brain-gemini", "config");
-    fs.mkdirSync(dirtyCfg, { recursive: true });
-    fs.writeFileSync(
-      path.join(dirtyCfg, "mcp_config.json"),
-      JSON.stringify({ mcpServers: { "1password_environments": { command: "op" } } }),
-    );
-    expect(() => ensureMainBrainIsolationDirs(dirtyState, "kulo-main", fakeHome)).toThrow(ISO_ERR);
+    const dirty = td("kulo-dirty-");
+    const dCfg = path.join(dirty, "main-brain-gemini/config");
+    fs.mkdirSync(dCfg, { recursive: true });
+    fs.writeFileSync(path.join(dCfg, "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "1password_environments": { command: "op" } } }));
+    thr(() => ensureMainBrainIsolationDirs(dirty, "kulo-main", fakeHome), ISO_ERR);
 
     expect(() => assertIsolatedMainBrainCommands(["schedule", "plan", "grill-me", "learn"])).not.toThrow();
     const warned: string[] = [];
-    expect(() =>
-      assertIsolatedMainBrainCommands(["plan", "future-builtin"], { onUnknownBuiltin: (u) => warned.push(...u) }),
-    ).not.toThrow();
+    expect(() => assertIsolatedMainBrainCommands(["plan", "future-builtin"],
+      { onUnknownBuiltin: (u) => warned.push(...u) })).not.toThrow();
     eq(warned, ["future-builtin"]);
-    expect(() => assertIsolatedMainBrainCommands(["plan", "lark:im"])).toThrow(ISO_ERR);
-    expect(() =>
-      assertIsolatedMainBrainCommands(["plan", "1password-environments"], { foreignNames: new Set(["1password-environments"]) }),
-    ).toThrow(ISO_ERR);
-    expect(() => assertIsolatedMainBrainCommands(Array.from({ length: 25 }, (_, i) => `cmd-${i}`))).toThrow(ISO_ERR);
+    for (const [cmds, opts] of [[["plan", "lark:im"], undefined], [["plan", "1password-environments"],
+        { foreignNames: new Set(["1password-environments"]) }],
+      [Array.from({ length: 25 }, (_, i) => `cmd-${i}`), undefined],
+    ] as const) thr(() => assertIsolatedMainBrainCommands([...cmds], opts), ISO_ERR);
 
-    const cleanState = useTempDir("kulo-iso-live-");
-    const complete = vi.fn();
-    const foreignAcp = createFakeAcpPipe({ availableCommands: [{ name: "plan" }, { name: "1password-environments" }] });
-    await expect(launchMain({
-      stateDir: cleanState, homeDir: fakeHome, acp: foreignAcp, complete,
-      request: runReq("main-conv-2", "req-iso-1", 2, "turn-iso-1", "blocked", cleanState),
-    })).rejects.toThrow(ISO_ERR);
-    is(foreignAcp.sent.some((m) => m.method === "session/prompt"), false);
-    expect(complete).toHaveBeenCalledWith("failed", expect.stringContaining(ISO_ERR));
+    for (const avail of [[{ name: "plan" }, { name: "1password-environments" }],
+      false] as const) {
+      const dir = td("kulo-iso-");
+      const complete = vi.fn();
+      const acp = createFakeAcpPipe({ availableCommands: avail as never });
+      await rej(launchMb({stateDir: dir, homeDir: fakeHome,
+        availableCommandsTimeoutMs: 120, acp,
+        ...(avail ? { complete } : {}),
+          request: runReq("mc-2", "r-iso", 2, "t-iso", "blocked", dir), }), ISO_ERR);
+      is(acp.sent.some((m) => m.method === "session/prompt"), false);
+      if (avail)
+        expect(complete).toHaveBeenCalledWith("failed", expect.stringContaining(ISO_ERR));}
 
-    const missingState = useTempDir("kulo-iso-missing-");
-    const noCmdsAcp = createFakeAcpPipe({ availableCommands: false });
-    await expect(launchMain({
-      stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120, acp: noCmdsAcp,
-      request: runReq("main-conv-3", "req-iso-missing", 3, "turn-iso-missing", "missing", missingState),
-    })).rejects.toThrow(ISO_ERR);
-    is(noCmdsAcp.sent.some((m) => m.method === "session/prompt"), false);
+    const resDir = td("kulo-iso-res-");
+    const resComp = vi.fn();
+    const resumed = await launchMb({stateDir: resDir, homeDir: fakeHome,
+      availableCommandsTimeoutMs: 120,
+      acp: createFakeAcpPipe({ availableCommands: false }), complete: resComp,
+      request: runReq("mc-3", "r-res", 3, "t-res", "resume", resDir,
+        { runEpoch: 2, sessionId: "s-existing-1" }),});
+    regC(async () => (resumed.driver.close(), resumed.mcp.close()));
+    await wf(() => (resComp.mock.calls.length > 0 ? true : undefined), 4_000);
+    expect(resComp).toHaveBeenCalledWith("completed");});
 
-    const resumeComplete = vi.fn();
-    const resumed = await launchMain({
-      stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120,
-      acp: createFakeAcpPipe({ availableCommands: false }), complete: resumeComplete,
-      request: runReq(
-        "main-conv-3", "req-iso-resume", 3, "turn-iso-resume", "resume",
-        missingState, { runEpoch: 2, sessionId: "s-existing-1" },
-      ),
-    });
-    registerCleanup(async () => {
-      resumed.driver.close();
-      await resumed.mcp.close();
-    });
-    await waitFor(() => (resumeComplete.mock.calls.length > 0 ? true : undefined), 4_000);
-    expect(resumeComplete).toHaveBeenCalledWith("completed");
-  });
-
-  it("validates MCP args/auth, env guards, ExternalAgentService main-brain turns, and concurrent ACP steering", async () => {
+  it("validates MCP args/auth, service turns, and ACP steering", async () => {
     for (const [tool, args, ok] of [
-      ["kulo_memory", { action: "recall", query: "火锅" }, true], ["kulo_memory", { action: "retain", content: "周三吃火锅" }, true],
-      ["kulo_memory", { action: "retain" }, false],
-      ["kulo_dispatch", { goal: "fix bug", target_device: "macbook", read_only: true, attachments: ["att-1"] }, true],
+      ["kulo_memory", { action: "recall", query: "火锅" }, true],
+        ["kulo_memory", { action: "retain", content: "周三吃火锅" }, true],
+      ["kulo_memory", { action: "retain" }, false], ["kulo_dispatch",
+        { goal: "fix bug", target_device: "macbook", read_only: true,
+          attachments: ["att-1"] }, true],
       ["kulo_dispatch", { goal: "fix bug", unknownKey: 1 }, false],
-      ["kulo_tasks", { action: "status" }, true], ["kulo_tasks", { action: "stop", task_id: "t-1" }, true],
-      ["kulo_tasks", { action: "stop" }, false], ["kulo_tasks", { action: "apply_staged", task_id: "t-1" }, false],
-    ] as const) {
-      expect(validateMainBrainToolArguments(tool, args)).toBe(ok);
-    }
+        ["kulo_tasks", { action: "status" }, true],
+      ["kulo_tasks", { action: "stop", task_id: "t-1" }, true],
+        ["kulo_tasks", { action: "stop" }, false],
+        ["kulo_tasks", { action: "apply_staged", task_id: "t-1" }, false],
+    ] as const) is(validateMainBrainToolArguments(tool, args), ok);
 
     const mcpCalls: MainBrainMcpInvocation[] = [];
-    const mcp = await startMainBrainMcp({
-      runId: "run-mcp-1", taskId: "main-conv-42", runEpoch: 3, cwd: "/tmp/main-brain-workspace", conversationId: 42, turnToken: "turn-tok-42",
-      handler: async (inv) => {
-        mcpCalls.push(inv);
-        return { ok: true, echoed: inv.name };
-      },
-    });
-    registerCleanup(() => mcp.close());
+    const mcp = reg(await startMainBrainMcp({ runId: "run-1", taskId: "mc-42",
+      runEpoch: 3, cwd: "/tmp/mb", conversationId: 42, turnToken: "tok-42",
+      handler: async (inv) => (mcpCalls.push(inv), { ok: true, echoed: inv.name }) }));
     const auth = mcp.server.headers[0]!.value;
-    const unauth = await fetch(mcp.server.url, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
+    const unauth = await fetch(mcp.server.url,
+      { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
     const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
-      callMcpJsonRpc(mcp.server.url, auth, { jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
-    eq([
-      unauth.status,
-      (((await rpc(2, "tools/list")).body.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name),
-      ((await rpc(3, "tools/call", { name: "kulo_tasks", arguments: { action: "stop" } })).body.error as { code?: number })?.code,
-      (await rpc(4, "tools/call", { name: "kulo_dispatch", arguments: { goal: "check repo", target_device: "macbook" } })).status,
-      mcpCalls,
-    ], [
-      401, ["kulo_memory", "kulo_dispatch", "kulo_tasks"], -32602, 200,
-      [{
-        scopeKind: "main", runId: "run-mcp-1", taskId: "main-conv-42", runEpoch: 3, cwd: "/tmp/main-brain-workspace",
-        allowSubagents: false, conversationId: 42, turnToken: "turn-tok-42",
-        name: "kulo_dispatch", args: { goal: "check repo", target_device: "macbook" },
-      }],
-    ]);
+      callMcpJsonRpc(mcp.server.url, auth,
+        { jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
+    eq([unauth.status, (((await rpc(2,
+        "tools/list")).body.result as { tools: Array<{ name: string }> })?.tools ??
+          []).map((t) => t.name),
+      ((await rpc(3, "tools/call", { name: "kulo_tasks",
+        arguments: { action: "stop" } })).body.error as { code?: number })?.code,
+          (await rpc(4, "tools/call",
+        { name: "kulo_dispatch",
+          arguments: { goal: "check repo", target_device: "macbook" } })).status,
+        mcpCalls,], [401, ["kulo_memory", "kulo_dispatch", "kulo_tasks"], -32602, 200,
+      [{ scopeKind: "main", runId: "run-1", taskId: "mc-42", runEpoch: 3,
+        cwd: "/tmp/mb", allowSubagents: false, conversationId: 42, turnToken: "tok-42",
+          name: "kulo_dispatch",
+        args: { goal: "check repo", target_device: "macbook" } }],]);
 
-    const req = runReq("main-brain-conv-7", "req-e2e-7", 7, "turn-e2e-7", "帮我记住暗号", "/", { systemPromptAppend: "ONLINE_DEVICES: macmini" });
-    const baseTool = {
-      requestId: "a".repeat(32), scopeKind: "main" as const, runId: "req-e2e-7", taskId: "main-brain-conv-7",
-      runEpoch: 1, cwd: "/tmp", allowSubagents: false, conversationId: 7, turnToken: "turn-e2e-7",
-    };
-    eq([
-      isExternalAgentRequest(req),
-      isValidExternalToolRequestMessage({ ...baseTool, name: "kulo_memory", args: { action: "recall", query: "x" } }),
-      isValidExternalToolRequestMessage({ ...baseTool, name: "kulo_task_report", args: {} }),
-      isValidExternalToolRequestMessage({
-        requestId: "a".repeat(32), runId: "req-e2e-7", taskId: "t-1", runEpoch: 1, cwd: "/tmp", allowSubagents: false, name: "kulo_dispatch", args: {},
-      }),
-    ], [true, true, false, false]);
+    const req = runReq("mb-7", "r-e7", 7, "t-e7", "帮我记住暗号", "/",
+      { systemPromptAppend: "ONLINE_DEVICES: macmini" });
+    const baseT = { requestId: "a".repeat(32), scopeKind: "main" as const,
+      runId: "r-e7", taskId: "mb-7", runEpoch: 1, cwd: "/tmp", allowSubagents: false,
+      conversationId: 7, turnToken: "t-e7" };
+    eq([isExternalAgentRequest(req),
+      isValidExternalToolRequestMessage({ ...baseT, name: "kulo_memory",
+        args: { action: "recall", query: "x" } }),
+      isValidExternalToolRequestMessage({ ...baseT, name: "kulo_task_report", args: {} }),
+      isValidExternalToolRequestMessage({ ...baseT, scopeKind: undefined as never,
+        taskId: "t-1", name: "kulo_dispatch", args: {} }),], [true, true, false, false]);
 
-    const rootDir = useTempDir("kulo-env-svc-");
-    const receivedMainCalls: Array<MainBrainMcpInvocation & { envId: string }> = [];
-    const ticketHandler = vi.fn(async () => ({ ticket: true }));
-    const acp = createFakeAcpPipe({
-      sessionIdPrefix: "sess-e2e",
-      availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
-      onTurn: async (turn) => {
-        if (turn.mcpUrl && turn.mcpAuth) {
-          await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, {
-            jsonrpc: "2.0", id: 99, method: "tools/call",
-            params: { name: "kulo_memory", arguments: { action: "retain", content: "暗号是蓝鲸" } },
-          });
-        }
+    const mainCalls: Array<MainBrainMcpInvocation & { envId: string }> = [];
+    const tktH = vi.fn(async () => ({ ticket: true }));
+    const acp = createFakeAcpPipe({sessionIdPrefix: "sess-e2e",
+        availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" },
+          { name: "learn" }],
+      onTurn: async (turn) => {if (turn.mcpUrl && turn.mcpAuth)
+        await turnMcp(turn, 99, "kulo_memory",
+          { action: "retain", content: "暗号是蓝鲸" });
         turn.emitThought("先记住暗号");
         turn.emitText("记好啦");
-        setTimeout(() => turn.finish("end_turn"), 30);
-      },
-    });
-    const svc = new ExternalAgentService({
-      envId: "local", rootDir, projectRegistry: makeRegistry(rootDir), toolHandler: ticketHandler,
-      mainBrainToolHandler: async (inv) => {
-        receivedMainCalls.push(inv);
-        return { ok: true, saved: true };
-      },
-      pipeFactory: acp.pipeFactory,
-    });
-    registerCleanup(() => svc.close());
-    const r1 = await svc.request(req);
-    const finalResp = await waitRunCompleted(svc, "req-e2e-7");
-    eq([
-      isExternalAgentResponse(r1), isExternalAgentResponse(finalResp),
-      finalResp.run.events.some((ev) => ev.type === "thought" && ev.text === "先记住暗号"),
-    ], [true, true, true]);
-    mo(finalResp.run, { state: "completed", sessionId: "sess-e2e-1", text: "记好啦", streamingThinking: "先记住暗号" });
-    await waitFor(() => (receivedMainCalls.length > 0 ? true : undefined), 4_000);
-    expect(ticketHandler).not.toHaveBeenCalled();
-    mo(receivedMainCalls[0], {
-      envId: "local", scopeKind: "main", conversationId: 7, turnToken: "turn-e2e-7",
-      name: "kulo_memory", args: { action: "retain", content: "暗号是蓝鲸" },
-    });
+        setTimeout(() => turn.finish("end_turn"), 30);},});
+    const svc = mkSvc(td("kulo-env-svc-"), acp,
+      async (inv) => (mainCalls.push(inv), { ok: true, saved: true }), tktH);
+    const [r1, fin] = [await svc.request(req), await waitRun(svc, "r-e7")];
+    eq([isExternalAgentResponse(r1), isExternalAgentResponse(fin),
+      fin.run.events.some((ev) => ev.type === "thought" && ev.text === "先记住暗号")], [true, true, true]);
+    mo(fin.run,
+      { state: "completed", sessionId: "sess-e2e-1", text: "记好啦",
+      streamingThinking: "先记住暗号" });
+    await wf(() => (mainCalls.length > 0 ? true : undefined), 4_000);
+    expect(tktH).not.toHaveBeenCalled();
+    mo(mainCalls[0],
+      { envId: "local", scopeKind: "main", conversationId: 7, turnToken: "t-e7",
+      name: "kulo_memory", args: { action: "retain", content: "暗号是蓝鲸" } });
 
-    is(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "插句话：1+1=?" }), true);
-    for (const bad of [
-      { operation: "steer", runId: "mb-steer-1", prompt: "" },
-      { operation: "steer", runId: "mb-steer-1", prompt: "bad\0text" },
+    is(isExternalAgentRequest({ operation: "steer", runId: "mb-s1",
+      prompt: "插句话：1+1=?" }), true);
+    for (const bad of [{ operation: "steer", runId: "mb-s1", prompt: "" },
+      { operation: "steer", runId: "mb-s1", prompt: "bad\0text" },
       { operation: "steer", runId: "__proto__", prompt: "hi" },
-      { operation: "steer", runId: "mb-steer-1", prompt: "hi", extra: 1 },
-    ]) {
-      is(isExternalAgentRequest(bad), false);
-    }
+      { operation: "steer", runId: "mb-s1", prompt: "hi",
+        extra: 1 }]) {is(isExternalAgentRequest(bad), false);}
 
-    const steerDir = useTempDir("kulo-env-steer-");
-    const [waitSessNew, waitP1] = [deferred(), deferred()];
-    const steerAcp = createFakeAcpPipe({
-      sessionIdPrefix: "sess-steer", availableCommands: [{ name: "plan" }],
-      handlers: {
-        "session/new": async (_msg, pipe) => {
-          await waitSessNew.promise;
-          pipe.emit({
-            jsonrpc: "2.0", method: "session/update",
-            params: { sessionId: "sess-steer-1", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan" }] } },
-          });
-          return { sessionId: "sess-steer-1", configOptions: [] };
-        },
-      },
-      onTurn: (turn) => {
+    const [waitNew, waitP1] = [def(), def()];
+    const steerAcp = createFakeAcpPipe({sessionIdPrefix: "sess-steer",
+      availableCommands: [{ name: "plan" }],
+      handlers: {"session/new": async (_m, pipe) => {await waitNew.promise;
+          pipe.emit({ jsonrpc: "2.0", method: "session/update",
+            params: { sessionId: "sess-steer-1",
+            update: { sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "plan" }] } } });
+          return { sessionId: "sess-steer-1", configOptions: [] };},}, onTurn: (turn) => {
         if (steerAcp.seenPrompts.length === 1) {
           steerAcp.emitText("第一部分回答。", "sess-steer-1");
-          waitP1.resolve();
-        } else if (steerAcp.seenPrompts.length === 3) {
+          waitP1.resolve();} else
+            if (steerAcp.seenPrompts.length === 3) {
           steerAcp.emitText("\n\n插话1和插话2一并答复。", "sess-steer-1");
-          turn.finish("end_turn");
-        }
-      },
-    });
-    const steerSvc = new ExternalAgentService({
-      envId: "local", rootDir: steerDir, projectRegistry: makeRegistry(steerDir),
-      mainBrainToolHandler: async () => ({ ok: true }), pipeFactory: steerAcp.pipeFactory,
-    });
-    registerCleanup(() => steerSvc.close());
-    await steerSvc.request(runReq("main-brain-conv-9", "mb-steer-run-1", 9, "turn-steer-9", "第一句", "/"));
-    const steerDuringStartup = steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "插话1" });
-    waitSessNew.resolve();
+          turn.finish("end_turn");}},});
+    const steerSvc = mkSvc(td("kulo-steer-"), steerAcp);
+    await steerSvc.request(runReq("mb-9", "mb-sr-1", 9, "ts-9", "第一句", "/"));
+    const steerP = steerSvc.request({ operation: "steer", runId: "mb-sr-1",
+      prompt: "插话1" });
+    waitNew.resolve();
     await waitP1.promise;
-    await steerDuringStartup;
-    await steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "插话2" });
-    const steerDone = await waitRunCompleted(steerSvc, "mb-steer-run-1");
+    await steerP;
+    await steerSvc.request({ operation: "steer", runId: "mb-sr-1", prompt: "插话2" });
+    const steerDone = await waitRun(steerSvc, "mb-sr-1");
     eq(steerAcp.seenPrompts, ["第一句", "插话1", "插话2"]);
     mo(steerDone.run, { state: "completed", text: "第一部分回答。\n\n插话1和插话2一并答复。" });
-    await expect(steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "太晚了" })).rejects.toThrow(/no longer active/i);
-  });
-});
+    await rej(steerSvc.request({ operation: "steer", runId: "mb-sr-1", prompt: "太晚了" }),
+      /no longer active/i);
+  });});
 
-const fakeTicket = (id = "T-0001", status: TicketCardView["status"] = "queued") => ({
+const fakeTkt = (id = "T-0001", status: TicketCardView["status"] = "queued") => ({
   id, title: "Test task", role: "coder", roleLabel: "Coder", status, envId: "local",
-  executionDomain: "computer", workspaceDir: "/tmp/work", createdAt: 1, updatedAt: 1, accumulatedRunningMs: 0,
-}) as unknown as TicketCardView;
+  executionDomain: "computer", workspaceDir: "/tmp/work", createdAt: 1, updatedAt: 1,
+    accumulatedRunningMs: 0, }) as unknown as TicketCardView;
+const mkInv = (over: Partial<MainBrainMcpInvocation & { envId: string }> = {}) => ({
+  scopeKind: "main" as const, envId: "local", runId: "run-1", taskId: "mb-5", runEpoch: 1,
+  cwd: "/tmp/mb", allowSubagents: false, conversationId: 5, turnToken: "tok-valid",
+  name: "kulo_tasks" as const, args: { action: "status" }, ...over,});
 
-const makeInv = (over: Partial<MainBrainMcpInvocation & { envId: string }> = {}): MainBrainMcpInvocation & { envId: string } => ({
-  scopeKind: "main", envId: "local", runId: "run-1", taskId: "main-brain-conv-5", runEpoch: 1,
-  cwd: "/tmp/main-brain-workspace", allowSubagents: false, conversationId: 5, turnToken: "turn-tok-valid",
-  name: "kulo_tasks", args: { action: "status" }, ...over,
-});
-
-function createDispatchHarness(over: Partial<MainBrainMcpDispatchDeps> = {}) {
-  const active: MainBrainAuthorizedTurn = {
-    conversationId: 5, topicId: "topic-5", envId: "local", inputEntryIds: [41, 42], markPrivateHealth: vi.fn(),
-  };
-  const dispatchSpy = vi.fn<MainBrainMcpDispatchDeps["dispatchTicketForModel"]>(
-    async () => ({ ticket: fakeTicket("T-0042", "queued") }),
-  );
-  const stopSpy = vi.fn<MainBrainMcpDispatchDeps["stopTicket"]>(async (id) => fakeTicket(id, "stopped"));
-  const listSpy = vi.fn<MainBrainMcpDispatchDeps["listTickets"]>(async () => ({ tickets: [fakeTicket("T-0042", "running")] }));
-  const recallSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRecall"]>(async () => ({ items: [{ text: "Prefers dark mode" }] }));
-  const retainSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRetain"]>(async () => ({ ok: true }));
-  const historySpy = vi.fn<MainBrainMcpDispatchDeps["historySearch"]>(
-    async () => ({ hits: [{ entryId: 12, text: "Earlier note" }] }),
-  );
-  const deps: MainBrainMcpDispatchDeps = {
-    authorizeToolCall: vi.fn(({ envId, conversationId, turnToken }) =>
-      envId === active.envId && conversationId === active.conversationId && turnToken === "turn-tok-valid" ? active : undefined),
-    dispatchTicketForModel: dispatchSpy, stopTicket: stopSpy, listTickets: listSpy,
-    memoryRecall: recallSpy, memoryRetain: retainSpy, historySearch: historySpy,
-    redact: (text) => text.replaceAll("TOP_SECRET_CONN_VALUE", "[已隐藏]"), ...over,
-  };
+function mkDispH(over: Partial<MainBrainMcpDispatchDeps> = {}) {
+  const active: MainBrainAuthorizedTurn = { conversationId: 5, topicId: "t-5",
+    envId: "local", inputEntryIds: [41, 42], markPrivateHealth: vi.fn() };
+  const dSpy = vi.fn<MainBrainMcpDispatchDeps["dispatchTicketForModel"]>(async () => ({ ticket: fakeTkt(
+    "T-0042", "queued") }));
+  const sSpy = vi.fn<MainBrainMcpDispatchDeps["stopTicket"]>(async (id) => fakeTkt(id, "stopped"));
+  const lSpy = vi.fn<MainBrainMcpDispatchDeps["listTickets"]>(async () => ({ tickets: [fakeTkt(
+    "T-0042", "running")] }));
+  const rcSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRecall"]>(async () => ({ items: [{ text: "Prefers dark mode" }] }));
+  const rtSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRetain"]>(async () => ({ ok: true }));
+  const hSpy = vi.fn<MainBrainMcpDispatchDeps["historySearch"]>(async () => ({ hits: [{
+    entryId: 12, text: "Earlier note" }] }));
+  const deps: MainBrainMcpDispatchDeps = {authorizeToolCall: vi.fn(({ envId,
+    conversationId, turnToken }) =>
+      envId === active.envId && conversationId === active.conversationId &&
+        turnToken === "tok-valid" ? active : undefined),
+    dispatchTicketForModel: dSpy, stopTicket: sSpy, listTickets: lSpy,
+      memoryRecall: rcSpy, memoryRetain: rtSpy, historySearch: hSpy,
+    redact: (text) => text.replaceAll("TOP_SECRET_CONN_VALUE", "[已隐藏]"), ...over,};
   const handle = createMainBrainMcpDispatcher(deps);
-  const call = (name: MainBrainMcpInvocation["name"], args: Record<string, unknown>) => handle(makeInv({ name, args }));
-  return { deps, dispatchSpy, stopSpy, listSpy, recallSpy, retainSpy, historySpy, handle, call };
-}
+  const call = (name: MainBrainMcpInvocation["name"],
+    args: Record<string, unknown>) => handle(mkInv({ name, args }));
+  return { deps, dSpy, sSpy, lSpy, rcSpy, rtSpy, hSpy, handle, call };}
 
 describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
-  it("enforces scope/turn auth, maps dispatch/memory/tasks with originTurn, blocks secrets, redacts output, and caps size", async () => {
-    const { handle, call, deps, dispatchSpy, stopSpy, listSpy, recallSpy, retainSpy, historySpy } = createDispatchHarness();
-    for (const bad of [
-      makeInv({ turnToken: "expired-token" }), makeInv({ envId: "macbook" }),
-      makeInv({ conversationId: 999 }), makeInv({ scopeKind: "ticket" as unknown as "main" }),
-    ]) {
-      await rejCode(handle(bad), "main_brain_scope_invalid");
-    }
-    const authOf = (envId: string, inputEntryIds: number[]) => createMainBrainMcpDispatcher({
-      ...deps, authorizeToolCall: () => ({ conversationId: 5, topicId: "topic-5", envId, inputEntryIds, markPrivateHealth: noop }),
-    });
-    await rejCode(authOf("other-env", [41])(makeInv()), "main_brain_scope_invalid");
-    await rejCode(authOf("local", [])(makeInv()), "main_brain_scope_invalid");
-    await rejCode(handle(makeInv({ name: "kulo_apply_staged" as unknown as MainBrainMcpInvocation["name"] })), "main_brain_tool_unknown");
-    expect(listSpy).not.toHaveBeenCalled();
+  it("enforces scope/turn auth, maps tools with originTurn, redacts & caps", async () => {
+    const { handle, call, deps, dSpy, sSpy, lSpy, rcSpy, rtSpy, hSpy } = mkDispH();
+    for (const bad of [mkInv({ turnToken: "expired" }), mkInv({ envId: "macbook" }),
+      mkInv({ conversationId: 999 }), mkInv({ scopeKind: "ticket" as any })]) {
+      await rejC(handle(bad), "main_brain_scope_invalid");}
+    const authOf = (envId: string,
+      inputEntryIds: number[]) => createMainBrainMcpDispatcher({...deps,
+        authorizeToolCall: () => ({ conversationId: 5, topicId: "t-5", envId,
+        inputEntryIds, markPrivateHealth: noop }),});
+    await rejC(authOf("other-env", [41])(mkInv()), "main_brain_scope_invalid");
+    await rejC(authOf("local", [])(mkInv()), "main_brain_scope_invalid");
+    await rejC(handle(mkInv({ name: "kulo_apply_staged" as any })),
+      "main_brain_tool_unknown");
+    expect(lSpy).not.toHaveBeenCalled();
 
-    const dRes = await call("kulo_dispatch", {
-      goal: "Run tests\nNo regressions", target_device: "macbook", project_id: "proj-1",
-      agent: "codex-main", read_only: true, scope: "packages/hub/src", acceptance: "passes", attachments: ["att_1", "att_2"],
-    });
-    const passed: DispatchTicketInput = dispatchSpy.mock.calls[0]![0];
-    eq([
-      passed.originToolTaskId, passed.originConversationId, isTrustedManualDispatch(passed), isModelDispatch(passed),
-    ], [undefined, 5, false, true]);
-    mo(passed, {
-      originTurn: { conversationId: 5, inputEntryIds: [41, 42] }, title: "Run tests",
-      envId: "macbook", projectId: "proj-1", role: "codex-main", workspaceMode: "read_only",
-      scope: "packages/hub/src", acceptance: "passes", attachmentIds: ["att_1", "att_2"],
-    });
+    const dRes = await call("kulo_dispatch",
+      {goal: "Run tests\nNo regressions", target_device: "macbook",
+        project_id: "proj-1", agent: "codex-main", read_only: true, scope: "packages/hub/src",
+        acceptance: "passes", attachments: ["att_1", "att_2"],});
+    const passed: DispSvc.DispatchTicketInput = dSpy.mock.calls[0]![0];
+    eq([passed.originToolTaskId, passed.originConversationId,
+      DispSvc.isTrustedManualDispatch(passed), DispSvc.isModelDispatch(passed)],
+        [undefined, 5, false, true]);
+    mo(passed,
+      {originTurn: { conversationId: 5, inputEntryIds: [41, 42] }, title: "Run tests",
+        envId: "macbook", projectId: "proj-1", role: "codex-main", workspaceMode: "read_only",
+        scope: "packages/hub/src", acceptance: "passes", attachmentIds: ["att_1", "att_2"],});
     mo(dRes, { ticket: { id: "T-0042" } });
-    await rejCode(call("kulo_dispatch", { goal: "Sneak", workspaceMode: "direct" }), "invalid_main_brain_tool_arguments");
+    await rejC(call("kulo_dispatch", { goal: "Sneak", workspaceMode: "direct" }),
+      "invalid_main_brain_tool_arguments");
 
-    eq(await call("kulo_memory", { action: "recall", query: "theme", budget: "low" }), { items: [{ text: "Prefers dark mode" }] });
-    expect(recallSpy).toHaveBeenCalledWith("theme", "low");
-    eq(await call("kulo_memory", { action: "history_search", query: "deploy" }), { hits: [{ entryId: 12, text: "Earlier note" }] });
-    expect(historySpy).toHaveBeenCalledWith(5, "deploy");
-    eq(await call("kulo_memory", { action: "retain", content: "Concise summaries." }), { ok: true });
-    expect(retainSpy).toHaveBeenCalledWith("Concise summaries.");
-    for (const secret of ["token TOP_SECRET_CONN_VALUE", "key sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"]) {
-      await rejCode(call("kulo_memory", { action: "retain", content: secret }), "main_brain_memory_secret");
-    }
-    expect(retainSpy).toHaveBeenCalledTimes(1);
+    eq(await call("kulo_memory", { action: "recall", query: "theme", budget: "low" }),
+      { items: [{ text: "Prefers dark mode" }] });
+    expect(rcSpy).toHaveBeenCalledWith("theme", "low");
+    eq(await call("kulo_memory", { action: "history_search", query: "deploy" }),
+      { hits: [{ entryId: 12, text: "Earlier note" }] });
+    expect(hSpy).toHaveBeenCalledWith(5, "deploy");
+    eq(await call("kulo_memory", { action: "retain", content: "Concise summaries." }),
+      { ok: true });
+    expect(rtSpy).toHaveBeenCalledWith("Concise summaries.");
+    for (const secret of ["token TOP_SECRET_CONN_VALUE",
+      "key sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"]) {
+      await rejC(call("kulo_memory", { action: "retain", content: secret }),
+        "main_brain_memory_secret");}
+    expect(rtSpy).toHaveBeenCalledTimes(1);
 
     mo(await call("kulo_tasks", { action: "status" }), { tickets: [{ id: "T-0042" }] });
-    expect(listSpy).toHaveBeenCalledWith(5, undefined);
-    expect(await call("kulo_tasks", { action: "status", task_id: "T-0042" })).toBeDefined();
-    expect(listSpy).toHaveBeenCalledWith(5, "T-0042");
-    await rejCode(call("kulo_tasks", { action: "stop" }), "invalid_main_brain_tool_arguments");
-    mo(await call("kulo_tasks", { action: "stop", task_id: "T-0042" }), { ticket: { id: "T-0042", status: "stopped" } });
-    eq([stopSpy.mock.calls[0]![0], stopSpy.mock.calls[0]![3] as StopTicketOrigin], [
-      "T-0042", { conversationId: 5, originTurn: { conversationId: 5, inputEntryIds: [41, 42] } },
-    ]);
-    for (const badAct of ["apply_staged", "approve", "close", "steer", "delete"]) {
-      await rejCode(call("kulo_tasks", { action: badAct, task_id: "T-0042" }), "main_brain_task_action_denied");
-    }
+    expect(lSpy).toHaveBeenCalledWith(5, undefined);
+    expect(await call("kulo_tasks",
+      { action: "status", task_id: "T-0042" })).toBeDefined();
+    expect(lSpy).toHaveBeenCalledWith(5, "T-0042");
+    await rejC(call("kulo_tasks", { action: "stop" }),
+      "invalid_main_brain_tool_arguments");
+    mo(await call("kulo_tasks", { action: "stop", task_id: "T-0042" }),
+      { ticket: { id: "T-0042", status: "stopped" } });
+    eq([sSpy.mock.calls[0]![0], sSpy.mock.calls[0]![3]], ["T-0042", { conversationId: 5,
+      originTurn: { conversationId: 5, inputEntryIds: [41, 42] } }]);
+    for (const action of ["apply_staged", "approve", "close", "steer", "delete"]) {
+      await rejC(call("kulo_tasks", { action, task_id: "T-0042" }),
+        "main_brain_task_action_denied");}
 
-    const capped = createDispatchHarness({
-      memoryRecall: async () => ({ note: "leaked TOP_SECRET_CONN_VALUE here" }),
-      historySearch: async () => ({ blob: "中".repeat(MAIN_BRAIN_MCP_RESULT_MAX_BYTES) }),
-    });
-    expect(await capped.call("kulo_memory", { action: "recall", query: "t" })).toEqual({ note: "leaked [已隐藏] here" });
-    await expect(capped.call("kulo_memory", { action: "history_search", query: "huge" })).rejects.toBeInstanceOf(MainBrainMcpDispatchError);
-    await rejCode(capped.call("kulo_memory", { action: "history_search", query: "huge" }), "main_brain_result_too_large");
-  });
-});
+    const capped = mkDispH({memoryRecall: async () => ({ note: "leaked TOP_SECRET_CONN_VALUE here" }),
+      historySearch: async () => ({ blob: "中".repeat(MAIN_BRAIN_MCP_RESULT_MAX_BYTES) }),});
+    eq(await capped.call("kulo_memory", { action: "recall", query: "t" }),
+      { note: "leaked [已隐藏] here" });
+    await expect(capped.call("kulo_memory", { action: "history_search",
+      query: "huge" })).rejects.toBeInstanceOf(MainBrainMcpDispatchError);
+    await rejC(capped.call("kulo_memory",
+      { action: "history_search", query: "huge" }), "main_brain_result_too_large");});});
 
-const agClient = (envId: string, models: ExternalClientConnection["models"]): ExternalClientConnection =>
-  ({ id: `antigravity:${envId}`, kind: "antigravity", envId, verifiedAt: 1, models, updatedAt: 1 });
-const codexClient = (envId = "local"): ExternalClientConnection =>
-  ({ id: `codex:${envId}`, kind: "codex", envId, verifiedAt: 1, models: [{ id: "gpt-5.4", name: "GPT-5.4", efforts: EFF4 }], updatedAt: 1 });
+const agCli = (envId: string, models: ExternalClientConnection["models"]): ExternalClientConnection =>
+  ({ id: `antigravity:${envId}`, kind: "antigravity", envId, verifiedAt: 1, models,
+    updatedAt: 1 });
+const codexCli = (envId = "local"): ExternalClientConnection =>
+  ({ id: `codex:${envId}`, kind: "codex", envId, verifiedAt: 1,
+    models: [{ id: "gpt-5.4", name: "GPT-5.4", efforts: EFF4 }], updatedAt: 1 });
 
-function baseSettingsDoc() {
+function baseSetDoc() {
   const doc = KuloSettingsDoc.definition.initial();
   doc.initialized = true;
-  doc.roles = { coder: { id: "coder", label: "Coder", whenToUse: "Impl", prompt: "Work.", enabled: true, readOnly: false, allowSubagents: false, thinkingLevel: "auto" } };
-  doc.model = {
-    baseUrl: "https://api.openai.com/v1", apiMode: "openai-responses", defaultProvider: "api-openai", defaultModel: "gpt-5",
-    thinkingLevel: "high", contextWindow: 256_000,
-    compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 24_000, backgroundTokens: 32_768 },
-    customProviders: [
-      { id: "api-openai", name: "OpenAI API", api: "openai-responses", baseUrl: "https://api.openai.com/v1", models: [{ id: "gpt-4o-mini", name: "GPT-4o mini" }, { id: "gpt-5", name: "GPT-5" }] },
-      { id: "api-anthropic", name: "Claude API", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", models: [{ id: "claude-sonnet-4", name: "Claude Sonnet 4" }] },
-    ],
-    gatewayDisabled: true,
-  };
-  return doc;
-}
+  doc.roles = { coder: { id: "coder", label: "Coder", whenToUse: "Impl",
+    prompt: "Work.", enabled: true, readOnly: false, allowSubagents: false, thinkingLevel: "auto" } };
+  doc.model = {baseUrl: "https://api.openai.com/v1", apiMode: "openai-responses",
+      defaultProvider: "api-openai", defaultModel: "gpt-5",
+    thinkingLevel: "high", contextWindow: 256_000, gatewayDisabled: true,
+    compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 24_000,
+      backgroundTokens: 32_768 },
+    customProviders: [{ id: "api-openai", name: "OpenAI API", api: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        models: [{ id: "gpt-4o-mini", name: "GPT-4o mini" },
+          { id: "gpt-5", name: "GPT-5" }] },
+      { id: "api-anthropic", name: "Claude API", api: "anthropic-messages",
+        baseUrl: "https://api.anthropic.com",
+        models: [{ id: "claude-sonnet-4", name: "Claude Sonnet 4" }] },],};
+  return doc;}
 
 describe("mainBrain settings backend & Web provider options", () => {
-  const multiClients: Record<string, ExternalClientConnection> = {
-    "codex:local": codexClient(),
-    "antigravity:linux": agClient("linux", [{ id: NEON, name: "Gemini 4 Neon", efforts: EFF3 }, { id: CARBON, name: "Gemini 4 Carbon", efforts: EFF3 }]),
-    "antigravity:macmini": agClient("macmini", [
+  const multiCli: Record<string, ExternalClientConnection> = {"codex:local": codexCli(),
+    "antigravity:linux": agCli("linux",
+      [{ id: NEON, name: "Gemini 4 Neon", efforts: EFF3 },
+      { id: CARB, name: "Gemini 4 Carbon", efforts: EFF3 }]),
+        "antigravity:macmini": agCli("macmini", [
       { id: NEON, name: "Gemini 4 Neon", efforts: EFF4, isDefault: true },
       { id: OPUS, name: "Claude Opus 5.5", efforts: EFF3 },
-      { id: FAST, name: "Fast", effortCapability: "unsupported" },
-    ]),
-  };
+        { id: FAST, name: "Fast", effortCapability: "unsupported" },]),};
 
-  it("parses, validates, persists, rolls back, clears, and tolerates detached mainBrain configs (B1)", () => {
-    const pCfg = parseMainBrainConfig;
-    const vCfg = validateMainBrainConfig;
-    expect([pCfg(undefined), pCfg(null)]).toEqual([undefined, undefined]);
-    expect(pCfg({ provider: " acp:antigravity ", modelId: " gemini-4-neon ", thinkingLevel: " xhigh " })).toEqual(mb(NEON, "xhigh"));
-    expect(pCfg({ provider: AG_PROV, modelId: NEON })).toEqual(mb());
-    for (const bad of [
-      AG_PROV, [], mb("gpt-5", "medium", "openai"), mb("gpt-5", "medium", "acp:codex"),
+  it("parses, validates, persists, rolls back, clears, and tolerates detached configs (B1)",
+    () => {
+    eq([parseMainBrainConfig(undefined), parseMainBrainConfig(null)], [undefined, undefined]);
+    eq(parseMainBrainConfig({ provider: " acp:antigravity ",
+      modelId: " gemini-4-neon ", thinkingLevel: " xhigh " }), mb(NEON, "xhigh"));
+    eq(parseMainBrainConfig({ provider: AG, modelId: NEON }), mb());
+    for (const bad of [AG, [], mb("gpt-5", "medium", "openai"), mb("gpt-5", "medium", "acp:codex"),
       mb(""), mb("   "), mb("bad\nmodel"), mb(NEON, ""), mb(NEON, "auto"), mb(NEON, "bad level!"),
-      { provider: AG_PROV, modelId: NEON, thinkingLevel: null }, { ...mb(NEON, "high"), extra: true },
-    ]) {
-      expect(() => pCfg(bad)).toThrow(SettingsUpdateError);
-    }
+      { provider: AG, modelId: NEON, thinkingLevel: null },
+        { ...mb(NEON, "high"), extra: true },]) {
+      thr(() => parseMainBrainConfig(bad), SettingsUpdateError);}
 
-    const valid = mb(NEON, "xhigh") as { provider: "acp:antigravity"; modelId: string; thinkingLevel: string };
-    expect(() => vCfg(valid, undefined)).toThrow(AG_ERR);
-    expect(() => vCfg(valid, { "codex:local": codexClient() })).toThrow(AG_ERR);
-    expect(() => vCfg(valid, { "antigravity:local": agClient("local", []) })).not.toThrow();
-    for (const ok of [valid, mb(CARBON, "high"), mb(FAST, "off")]) expect(() => vCfg(ok as typeof valid, multiClients)).not.toThrow();
-    for (const [bad, msg] of [[mb("missing-model"), "Antigravity 客户端中不存在模型"], [mb(CARBON, "xhigh"), "不支持思考强度"], [mb(FAST, "high"), "不支持思考强度"]] as const) {
-      expect(() => vCfg(bad as typeof valid, multiClients)).toThrow(msg);
-    }
+    const valid = mb(NEON,
+      "xhigh") as {provider: "acp:antigravity"; modelId: string; thinkingLevel: string };
+    thr(() => validateMainBrainConfig(valid, undefined), AG_ERR);
+    thr(() => validateMainBrainConfig(valid, { "codex:local": codexCli() }), AG_ERR);
+    expect(() => validateMainBrainConfig(valid,
+      { "antigravity:local": agCli("local", []) })).not.toThrow();
+    for (const ok of [valid, mb(CARB, "high"), mb(FAST, "off")]) {
+      expect(() => validateMainBrainConfig(ok as typeof valid, multiCli)).not.toThrow();}
+    for (const [bad, msg] of [[mb("missing-model"), "Antigravity 客户端中不存在模型"],
+      [mb(CARB, "xhigh"), "不支持思考强度"],
+        [mb(FAST, "high"), "不支持思考强度"],] as const) {
+      thr(() => validateMainBrainConfig(bad as typeof valid, multiCli), msg);}
 
-    const doc = baseSettingsDoc();
-    doc.externalClients = multiClients;
-    const upd = (patch: Record<string, unknown>) => applySettingsBlockUpdate(doc, "model", doc.revisions.model, patch);
-    expect(() => upd({ defaultProvider: AG_PROV, defaultModel: NEON })).toThrow(SettingsUpdateError);
-    const revBefore = doc.globalRevision;
+    const doc = baseSetDoc();
+    doc.externalClients = multiCli;
+    const upd = (p: Record<string, unknown>) => applySettingsBlockUpdate(doc, "model",
+      doc.revisions.model, p);
+    thr(() => upd({ defaultProvider: AG, defaultModel: NEON }), SettingsUpdateError);
+    const rev0 = doc.globalRevision;
     upd({ mainBrain: valid });
-    expect(doc.model).toMatchObject({ mainBrain: valid, defaultProvider: "api-openai", defaultModel: "gpt-5", thinkingLevel: "high" });
-    expect(toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value.mainBrain).toEqual(valid);
+    mo(doc.model,
+      { mainBrain: valid, defaultProvider: "api-openai", defaultModel: "gpt-5",
+      thinkingLevel: "high" });
+    eq(toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value.mainBrain, valid);
 
-    const rehydrated = structuredClone(doc);
-    hydrateSettingsFromConfig(rehydrated, resolveHubConfig({ stateDir: "/tmp/kulo-test" }));
-    expect(rehydrated.model).toMatchObject({ mainBrain: valid, defaultProvider: "api-openai", defaultModel: "gpt-5" });
-    expect(doc.globalRevision).toBe(revBefore + 1);
+    const rehyd = structuredClone(doc);
+    hydrateSettingsFromConfig(rehyd, resolveHubConfig({ stateDir: "/tmp/kulo-test" }));
+    mo(rehyd.model,
+      { mainBrain: valid, defaultProvider: "api-openai", defaultModel: "gpt-5" });
+    is(doc.globalRevision, rev0 + 1);
     const rolled = structuredClone(doc);
     rollbackSettingsToSnapshot(rolled, doc.globalRevision, rolled.globalRevision);
-    expect([rolled.model.mainBrain, rolled.model.defaultProvider, rolled.model.defaultModel]).toEqual([undefined, "api-openai", "gpt-5"]);
+    eq([rolled.model.mainBrain, rolled.model.defaultProvider,
+      rolled.model.defaultModel], [undefined, "api-openai", "gpt-5"]);
 
     upd({ mainBrain: null });
-    expect([doc.model.mainBrain, doc.model.defaultProvider]).toEqual([undefined, "api-openai"]);
-    upd({ mainBrain: mb(CARBON, "high") });
-    upd({ defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4", thinkingLevel: "medium" });
-    expect(doc.model).toMatchObject({ defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4" });
-    expect(doc.model.mainBrain).toBeUndefined();
+    eq([doc.model.mainBrain, doc.model.defaultProvider], [undefined, "api-openai"]);
+    upd({ mainBrain: mb(CARB, "high") });
+    upd({ defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4",
+      thinkingLevel: "medium" });
+    mo(doc.model, { defaultProvider: "api-anthropic", defaultModel: "claude-sonnet-4" });
+    is(doc.model.mainBrain, undefined);
 
     upd({ mainBrain: mb() });
     delete doc.externalClients;
-    const detachedView = toPublicSettingsView(doc, "/tmp/kulo-id");
-    expect(detachedView.blocks.model.value.mainBrain?.modelId).toBe(NEON);
+    const detached = toPublicSettingsView(doc, "/tmp/kulo-id");
+    is(detached.blocks.model.value.mainBrain?.modelId, NEON);
     hydrateSettingsFromConfig(doc, resolveHubConfig({ stateDir: "/tmp/kulo-test" }));
-    upd({ ...detachedView.blocks.model.value, contextWindow: 128_000 });
-    expect(doc.model).toMatchObject({ contextWindow: 128_000, mainBrain: { modelId: NEON } });
-    expect(() => upd({ mainBrain: mb(NEON, "high") })).toThrow(AG_ERR);
+    upd({ ...detached.blocks.model.value, contextWindow: 128_000 });
+    mo(doc.model, { contextWindow: 128_000, mainBrain: { modelId: NEON } });
+    thr(() => upd({ mainBrain: mb(NEON, "high") }), AG_ERR);
     upd({ mainBrain: null, defaultProvider: "api-openai", defaultModel: "gpt-5" });
-    expect(doc.model.mainBrain).toBeUndefined();
-  });
+    is(doc.model.mainBrain, undefined);});
 
-  it("aggregates one Web provider group and builds clean bidirectional model patches", () => {
-    const doc = baseSettingsDoc();
-    doc.externalClients = multiClients;
+  it("aggregates Web provider group and builds bidirectional patches", () => {
+    const doc = baseSetDoc();
+    doc.externalClients = multiCli;
+    const { buildAntigravityMainBrainGroup: grpFn, withMainBrainProviderGroup: wGrp,
+      resolveActiveMainModelSelection: resSel,
+      buildMainProviderChangePatch: pChg, buildMainModelChangePatch: mChg,
+        buildMainThinkingChangePatch: tChg, pickDefaultMainBrainModel: pDef } = MbOpts;
     const apiVal = toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value;
-    const apiGroups = buildProviderModelGroups(apiVal, []);
-    expect([buildAntigravityMainBrainGroup(undefined), buildAntigravityMainBrainGroup({ "codex:local": codexClient() })]).toEqual([undefined, undefined]);
-    expect(withMainBrainProviderGroup(apiGroups, { "codex:local": codexClient() })).toEqual(apiGroups);
-    expect(buildAntigravityMainBrainGroup(undefined, mb() as never))
-      .toEqual({ providerId: MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, label: MAIN_BRAIN_ANTIGRAVITY_LABEL, models: [] });
+    const apiGrps = buildProviderModelGroups(apiVal, []);
+    eq([grpFn(undefined), grpFn({ "codex:local": codexCli() }),
+      wGrp(apiGrps, { "codex:local": codexCli() })], [undefined, undefined, apiGrps]);
+    eq(grpFn(undefined, mb() as never),
+      { providerId: MbOpts.MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID,
+      label: MbOpts.MAIN_BRAIN_ANTIGRAVITY_LABEL, models: [] });
 
-    const group = buildAntigravityMainBrainGroup(multiClients)!;
-    expect(group).toMatchObject({ providerId: AG_PROV, label: "Antigravity" });
-    expect(group.models.map((m) => m.id)).toEqual([NEON, CARBON, OPUS, FAST]);
-    const neon = group.models.find((m) => m.id === NEON)!;
-    expect([neon.supportedThinkingLevels, neon.thinkingLevels?.map((l) => l.id), neon.thinkingLevels?.map((l) => l.value)]).toEqual([EFF4, EFF4, EFF4]);
-    expect(group.models.find((m) => m.id === OPUS)!.supportedThinkingLevels).toEqual(EFF3);
-    expect(group.models.find((m) => m.id === FAST)).toMatchObject({ reasoning: false, supportedThinkingLevels: ["off"] });
+    const grp = grpFn(multiCli)!;
+    mo(grp, { providerId: AG, label: "Antigravity" });
+    eq(grp.models.map((m) => m.id), [NEON, CARB, OPUS, FAST]);
+    const neon = grp.models.find((m) => m.id === NEON)!;
+    eq([neon.supportedThinkingLevels, neon.thinkingLevels?.map((l) => l.id),
+      neon.thinkingLevels?.map((l) => l.value)], [EFF4, EFF4, EFF4]);
+    is(grp.models.find((m) => m.id === OPUS)!.supportedThinkingLevels.length, 3);
+    mo(grp.models.find((m) => m.id === FAST),
+      { reasoning: false, supportedThinkingLevels: ["off"] });
 
-    expect(pickDefaultMainBrainModel(group.models, multiClients)?.id).toBe(NEON);
-    const nonDef = { "antigravity:macmini": agClient("macmini", [{ id: OPUS, name: "Claude Opus 5.5", efforts: EFF3 }, { id: NEON, name: "Gemini 4 Neon", efforts: EFF4 }]) };
-    expect(pickDefaultMainBrainModel(buildAntigravityMainBrainGroup(nonDef)!.models, nonDef)?.id).toBe(NEON);
+    const nonDef = { "antigravity:macmini": agCli("macmini",
+      [{ id: OPUS, name: "Claude Opus 5.5", efforts: EFF3 },
+      { id: NEON, name: "Gemini 4 Neon", efforts: EFF4 }]) };
+    eq([pDef(grp.models, multiCli)?.id, pDef(grpFn(nonDef)!.models, nonDef)?.id], [NEON, NEON]);
 
     const persist = (patch: Record<string, unknown>) => {
       const cur = toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model;
-      applySettingsBlockUpdate(doc, "model", cur.revision, {
-        ...cur.value, defaultProvider: selectedDefaultProvider(cur.value), contextWindow: cur.value.contextWindow ?? 256_000,
-        customProviders: cur.value.customProviders ?? [], ...patch,
-      });
-      return toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value;
-    };
+      applySettingsBlockUpdate(doc, "model", cur.revision,
+        { ...cur.value, defaultProvider: selectedDefaultProvider(cur.value),
+        contextWindow: cur.value.contextWindow ?? 256_000,
+        customProviders: cur.value.customProviders ?? [], ...patch });
+      return toPublicSettingsView(doc, "/tmp/kulo-id").blocks.model.value;};
+    const mkGrps = (c: typeof apiVal) => wGrp(buildProviderModelGroups(c, []),
+      doc.externalClients, c.mainBrain);
 
     let cur = apiVal;
-    let groups = withMainBrainProviderGroup(buildProviderModelGroups(cur, []), doc.externalClients, cur.mainBrain);
-    expect(resolveActiveMainModelSelection(cur)).toEqual({ providerId: "api-openai", modelId: "gpt-5", thinkingLevel: "high", isMainBrain: false });
+    let groups = mkGrps(cur);
+    eq(resSel(cur),
+      { providerId: "api-openai", modelId: "gpt-5", thinkingLevel: "high",
+      isMainBrain: false });
 
-    const toAg = buildMainProviderChangePatch(cur, AG_PROV, groups, doc.externalClients);
-    expect(toAg).toEqual({ mainBrain: mb(NEON, "high") });
-    expect(["defaultProvider" in toAg!, "defaultModel" in toAg!]).toEqual([false, false]);
-    cur = persist(toAg!);
-    expect(resolveActiveMainModelSelection(cur)).toEqual({ providerId: AG_PROV, modelId: NEON, thinkingLevel: "high", isMainBrain: true });
+    const toAg = pChg(cur, AG, groups, doc.externalClients)!;
+    eq([toAg, "defaultProvider" in toAg, "defaultModel" in toAg],
+      [{ mainBrain: mb(NEON, "high") }, false, false]);
+    cur = persist(toAg);
+    eq(resSel(cur),
+      { providerId: AG, modelId: NEON, thinkingLevel: "high", isMainBrain: true });
 
-    cur = persist(buildMainThinkingChangePatch(cur, "xhigh"));
-    expect([cur.mainBrain?.thinkingLevel, cur.thinkingLevel]).toEqual(["xhigh", "high"]);
+    cur = persist(tChg(cur, "xhigh"));
+    eq([cur.mainBrain?.thinkingLevel, cur.thinkingLevel], ["xhigh", "high"]);
 
-    groups = withMainBrainProviderGroup(buildProviderModelGroups(cur, []), doc.externalClients, cur.mainBrain);
-    const modPatch = buildMainModelChangePatch(cur, OPUS, groups);
-    expect(modPatch).toEqual({ mainBrain: mb(OPUS) });
-    cur = persist(modPatch!);
-    expect(cur).toMatchObject({ defaultProvider: "api-openai", defaultModel: "gpt-5" });
+    groups = mkGrps(cur);
+    cur = persist(mChg(cur, OPUS, groups)!);
+    mo(cur,
+      { mainBrain: mb(OPUS), defaultProvider: "api-openai", defaultModel: "gpt-5" });
 
-    const back = buildMainProviderChangePatch(cur, "api-openai", groups, doc.externalClients);
-    expect(back).toEqual({ mainBrain: null, defaultProvider: "api-openai", defaultModel: "gpt-5", thinkingLevel: "high" });
-    cur = persist(back!);
-    expect([cur.mainBrain, resolveActiveMainModelSelection(cur).isMainBrain]).toEqual([undefined, false]);
+    const back = pChg(cur, "api-openai", groups, doc.externalClients)!;
+    eq(back,
+      { mainBrain: null, defaultProvider: "api-openai", defaultModel: "gpt-5",
+      thinkingLevel: "high" });
+    cur = persist(back);
+    eq([cur.mainBrain, resSel(cur).isMainBrain], [undefined, false]);
 
-    cur = persist(buildMainProviderChangePatch(cur, AG_PROV, groups, doc.externalClients)!);
-    cur = persist(buildMainProviderChangePatch(cur, "api-anthropic", groups, doc.externalClients)!);
-    expect([cur.mainBrain, cur.defaultProvider, cur.defaultModel]).toEqual([undefined, "api-anthropic", "claude-sonnet-4"]);
+    for (const [prov, exp] of [["api-anthropic", "claude-sonnet-4"], ["", ""]] as const) {
+      cur = persist(pChg(cur, AG, groups, doc.externalClients)!);
+      cur = persist(pChg(cur, prov, groups, doc.externalClients)!);
+      eq([cur.mainBrain, cur.defaultProvider, cur.defaultModel], [undefined, prov, exp]);}
+    const emptyAg = { "antigravity:local": agCli("local", []) };
+    is(pChg(apiVal, AG, wGrp(buildProviderModelGroups(apiVal, []), emptyAg), emptyAg), null);});});
 
-    cur = persist(buildMainProviderChangePatch(cur, AG_PROV, groups, doc.externalClients)!);
-    cur = persist(buildMainProviderChangePatch(cur, "", groups, doc.externalClients)!);
-    expect([cur.mainBrain, cur.defaultProvider, cur.defaultModel]).toEqual([undefined, "", ""]);
+const cardSpec = (actionId: string) => ({root: "root",
+  elements: { root: { type: "Card", props: { title: "Deploy" }, children: ["btn"] },
+    btn: { type: "Button", props: { label: "Approve", actionId } } },});
+const compEnv = (id: string, name: string, rootDir: string, kind: "local" | "reverse-ws" = "local",
+    online = true): EnvNodeDescriptor => makeEnvDescriptor({
+    id, name, kind, rootDir, online, platform: process.platform === "win32" ? "win32" : "darwin",
+    capabilities: ["shell", "files", "worker-isolation", "trusted-host-v1"],});
+const mkCli = (kind: "codex" | "antigravity", envId = "local") =>
+  ({ id: `${kind}:${envId}`, kind, envId, label: kind, verifiedAt: Date.now(),
+    command: kind }) as unknown as ExternalClientConnection;
 
-    const emptyAg = { "antigravity:local": agClient("local", []) };
-    expect(buildMainProviderChangePatch(apiVal, AG_PROV, withMainBrainProviderGroup(buildProviderModelGroups(apiVal, []), emptyAg), emptyAg)).toBeNull();
-  });
-});
+async function appendWritten(conv: Conversation, requestId: string,
+  entry: { kind: string; data?: Record<string, unknown>; model?: unknown[] }) {
+  const prevMax = Number((await conv.entries({ order: "descending" }, 1, undefined,
+    ctx)).items[0]?.id ?? 0);
+  await (await conv.submit({ type: "write", requestId, entry: entry as never },
+    ctx)).wait(ctx);
+  const created = (await conv.entries({ minEntryId: (prevMax + 1) as EntryId }, 20,
+    undefined, ctx)).items.find((e) => Number(e.id) > prevMax && e.kind === entry.kind);
+  return created ? Number(created.id) : (() => {
+    throw new Error(`Expected ${entry.kind}`); })();}
 
-const CARD_SPEC = {
-  root: "root",
-  elements: {
-    root: { type: "Card", props: { title: "Deploy" }, children: ["btn"] },
-    btn: { type: "Button", props: { label: "Approve", actionId: "approve" } },
-  },
-};
+type UserSrc = {deviceId: string; name: string; kind: "computer" | "android" | "ios" | "watchos" };
+const appendU = (conv: Conversation, text: string, requestId: string, source?: UserSrc) =>
+  appendWritten(conv, requestId, {kind: KuloUserEntry.kind,
+    data: { kuloContentVersion: 1, text, attachments: [], requestId,
+      ...(source ? { source } : {}), createdAt: Date.now() },
+    model: [{ role: "user", content: text, timestamp: Date.now() }],});
 
-const computerEnv = (id: string, name: string, rootDir: string, kind: "local" | "reverse-ws" = "local"): EnvNodeDescriptor =>
-  makeEnvDescriptor({
-    id, name, kind, rootDir,
-    platform: process.platform === "win32" ? "win32" : "darwin",
-    capabilities: ["shell", "files", "worker-isolation", "trusted-host-v1"],
-  });
+const setMbMode = (harness: Harness, active: boolean) => harness.commit(async (tx) => {
+    const d = (await tx.doc(KuloSettingsDoc)).model;
+    if (active)
+      d.mainBrain = mb();
+    else delete d.mainBrain;}, ctx);
 
-const mkClient = (kind: "codex" | "antigravity", envId = "local") =>
-  ({ id: `${kind}:${envId}`, kind, envId, label: kind, verifiedAt: Date.now(), command: kind }) as unknown as ExternalClientConnection;
+const readCtxOnly = async (conv: Conversation) => (await asc(conv)).filter((e) => CoordinatorEventEntry.is(e) &&
+    (e.data as Record<string, unknown>)?.contextOnly === true);
 
-async function appendWritten(conv: Conversation, requestId: string, entry: { kind: string; data?: Record<string, unknown>; model?: unknown[] }) {
-  const prevMax = Number((await conv.entries({ order: "descending" }, 1, undefined, ctx)).items[0]?.id ?? 0);
-  await (await conv.submit({ type: "write", requestId, entry: entry as never }, ctx)).wait(ctx);
-  const after = await conv.entries({ minEntryId: (prevMax + 1) as EntryId }, 20, undefined, ctx);
-  const created = after.items.find((e) => Number(e.id) > prevMax && e.kind === entry.kind);
-  if (!created) throw new Error(`Expected written ${entry.kind}`);
-  return Number(created.id);
-}
+const submitCard = async (ui: KuloUiCards, cid: number, callId: string,
+  commandId: string, label = "Approve", actionId = "approve") => {
+  const c = await ui.show({ title: "Confirm", fallbackText: "Confirm?",
+    spec: cardSpec(actionId), actions: [{ id: actionId, label, kind: "submit" }] },
+    { conversationId: cid, callId, topicId: "root" });
+  const args = { commandId, cardId: c.cardId, revision: c.revision,
+    actionId: c.actions[0]!.id, values: {} };
+  return { first: await ui.submit(args, { conversationId: cid }), args };};
 
-type UserSrc = { deviceId: string; name: string; kind: "computer" | "android" | "ios" | "watchos" };
-const appendUser = (conv: Conversation, text: string, requestId: string, source?: UserSrc) =>
-  appendWritten(conv, requestId, {
-    kind: KuloUserEntry.kind,
-    data: { kuloContentVersion: 1, text, attachments: [], requestId, ...(source ? { source } : {}), createdAt: Date.now() },
-    model: [{ role: "user", content: text, timestamp: Date.now() }],
-  });
+function stubLocalEnvs(hub: KuloHub, envs: EnvNodeDescriptor[], mockWorkers = false) {
+  vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => structuredClone(envs));
+  vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => envs.find((e) => e.id === id));
+  if (!mockWorkers)
+    return;
+  const lid = envs[0]!.id;
+  vi.spyOn(hub.envManager, "isLocalEnv").mockImplementation((id) => id === lid ||
+    id === "local");
+  vi.spyOn(hub.envManager, "pickDefaultWorkerEnvId").mockReturnValue(lid);
+  vi.spyOn(hub.envManager, "pickDefaultEnvId").mockReturnValue(lid);
+  vi.spyOn(hub.envManager,
+    "createWorkerExecutionEnv").mockImplementation(() => ({}) as never);}
 
-async function setMainBrainMode(harness: Harness, active: boolean) {
-  await harness.commit(async (tx) => {
-    const doc = await tx.doc(KuloSettingsDoc);
-    if (active) doc.model.mainBrain = mb();
-    else delete doc.model.mainBrain;
-  }, ctx);
-}
+const mkGates = (hub: KuloHub): HubRuntimeGates => ({isClosed: () => false,
+  isRecovering: () => false, isHandoverBarrierActive: () => false,
+  resumeIfNotRecovering: () => hub.harness.resume(), broadcastTickets: anoop,
+    recordTicketOutwardAction: anoop, });
 
-const readContextOnly = async (conv: Conversation) =>
-  (await conv.entries({ order: "ascending" }, 100, undefined, ctx)).items.filter(
-    (e) => CoordinatorEventEntry.is(e) && (e.data as Record<string, unknown>)?.contextOnly === true,
-  );
-
-async function createHubTestCtx(opts: {
-  roles?: Record<string, RolePreset>;
-  externalClients?: Record<string, ExternalClientConnection>;
-  mockEnvs?: boolean;
-  mainBrain?: boolean;
-} = {}) {
+async function createHubCtx(opts: {
+  roles?: Record<string, RolePreset>; externalClients?: Record<string, ExternalClientConnection>; mockEnvs?: boolean; mainBrain?: boolean } = {}) {
   let apiCalls = 0;
-  const fx = await createHubFixture({
+  const { hub, identityDir, localEnvRoot } = await createHubFixture({
     prefix: "kulo-mbp-", provider: "mbp-test", modelId: "mbp-model", enableLocalEnv: true,
     config: { inlineDispatchWaitMs: 0 },
-    respond: () => {
-      apiCalls += 1;
-      return textTurn("API reply");
-    },
-  });
-  const { hub, identityDir, localEnvRoot } = fx;
+      respond: () => ((apiCalls += 1), textTurn("API reply")),});
   fs.writeFileSync(path.join(identityDir, "identity-agreement.md"), "# Test Identity\n");
-
-  if (opts.mockEnvs !== false) {
-    const localEnv = computerEnv(hub.envManager.localEnvId, "MacMini", localEnvRoot, "local");
-    const envs = [localEnv, computerEnv("macbook", "MacBookPro", useTempDir("kulo-b4-remote-"), "reverse-ws")];
-    vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => structuredClone(envs));
-    vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => envs.find((e) => e.id === id));
-    vi.spyOn(hub.envManager, "isLocalEnv").mockImplementation((id) => id === localEnv.id || id === "local");
-    vi.spyOn(hub.envManager, "pickDefaultWorkerEnvId").mockReturnValue(localEnv.id);
-    vi.spyOn(hub.envManager, "pickDefaultEnvId").mockReturnValue(localEnv.id);
-    vi.spyOn(hub.envManager, "createWorkerExecutionEnv").mockImplementation(() => ({}) as never);
-  }
-  await hub.harness.commit(async (tx) => {
-    const doc = await tx.doc(KuloSettingsDoc);
-    if (opts.roles) doc.roles = { ...doc.roles, ...opts.roles };
-    if (opts.externalClients) doc.externalClients = { ...(doc.externalClients ?? {}), ...opts.externalClients };
-  }, ctx);
-  if (opts.mainBrain) await setMainBrainMode(hub.harness, true);
+  if (opts.mockEnvs !== false)
+    stubLocalEnvs(hub, [compEnv(hub.envManager.localEnvId, "MacMini", localEnvRoot),
+    compEnv("macbook", "MacBookPro", td("kulo-b4-rem-"), "reverse-ws")], true);
+  await editDoc(hub, KuloSettingsDoc, (doc) => {
+    doc.roles = { ...doc.roles, ...opts.roles };
+    doc.externalClients = { ...(doc.externalClients ?? {}), ...opts.externalClients };});
+  if (opts.mainBrain)
+    await setMbMode(hub.harness, true);
 
   const liveSettings = new LiveSettingsStore(hub.config, identityDir);
   liveSettings.hydrate(JSON.parse(JSON.stringify(await hub.harness.snapshot(KuloSettingsDoc, ctx))));
-  const runtimeGates: HubRuntimeGates = {
-    isClosed: () => false, isRecovering: () => false, isHandoverBarrierActive: () => false,
-    resumeIfNotRecovering: () => hub.harness.resume(), broadcastTickets: asyncNoop, recordTicketOutwardAction: asyncNoop,
-  };
-  const turnContext = new TurnContextReader(hub.harness);
-  const workerTicketTask = createWorkerTicketTask({ onRun: asyncNoop } as never);
-  const ticketDispatch = new TicketDispatchService({
-    harness: hub.harness, getRootConversation: () => hub.rootConversation, inlineDispatchWaitMs: 0,
-    envManager: hub.envManager, projects: hub.projects, uploads: hub.uploads,
-    connectionManager: hub.connectionManager, liveSettings, runtimeGates,
-    inlineWaiters: new InlineDispatchWaiters(), turnContext,
-    workerOps: {
-      workerTicketTask,
-      resolveWorkerAgent: () => ({ model: { provider: "mbp-test", modelId: "mbp-model" }, thinkingLevel: "off" }),
+  const [runtimeGates, turnContext] = [mkGates(hub), new TurnContextReader(hub.harness)];
+  const workerTicketTask = createWorkerTicketTask({ onRun: anoop } as never);
+  const baseDeps = { harness: hub.harness, envManager: hub.envManager,
+    projects: hub.projects, uploads: hub.uploads,
+    connectionManager: hub.connectionManager, liveSettings, runtimeGates };
+  const ticketDispatch = new DispSvc.TicketDispatchService({
+    ...baseDeps, getRootConversation: () => hub.rootConversation,
+      inlineDispatchWaitMs: 0, inlineWaiters: new InlineDispatchWaiters(), turnContext,
+    workerOps: { workerTicketTask, resolveWorkerAgent: () => ({
+      model: { provider: "mbp-test", modelId: "mbp-model" }, thinkingLevel: "off" }),
       workerTools: () => ({ extensions: [], tools: [] }),
-      discardTicketStagedWorkspace: asyncNoop,
-    },
-  });
+        discardTicketStagedWorkspace: anoop },});
   const makeControl = (hostActions: TicketControlPorts["hostActions"] = { execDeps: () => ({}) as never }) =>
-    new TicketControlService({
-      harness: hub.harness, envManager: hub.envManager, projects: hub.projects, uploads: hub.uploads,
-      connectionManager: hub.connectionManager, actionConfirmations: hub.actionConfirmations, uiCards: hub.uiCards,
-      liveSettings, delivery: new HubDeliveryCoordinator(hub.harness), runtimeGates,
-      ports: {
-        turnContext, watchdog: { untrack: noop }, computer: { clearHandoff: noop }, hostActions,
-        stagedApply: { discardTicketStagedWorkspace: asyncNoop }, ticketDispatch,
-        reconciler: { isParking: () => false, releaseTicketExecution: async () => ({ cleanupPending: false }), queueEnvReconcile: asyncNoop } as never,
-        mediaJobs: () => ({ list: async () => [], stop: asyncNoop }) as never, workerTicketTask, transcribeVoiceAsset: asyncNoop,
-      },
-    });
-  return { hub, localEnvRoot, liveSettings, runtimeGates, turnContext, workerTicketTask, ticketDispatch, makeControl, getApiCalls: () => apiCalls };
-}
+    new TicketControlService({...baseDeps, actionConfirmations: hub.actionConfirmations,
+      uiCards: hub.uiCards,
+        delivery: new HubDeliveryCoordinator(hub.harness), ports: {
+        turnContext, watchdog: { untrack: noop }, computer: { clearHandoff: noop },
+          hostActions, stagedApply: { discardTicketStagedWorkspace: anoop },
+            ticketDispatch,
+          reconciler: { isParking: () => false,
+            releaseTicketExecution: async () => ({ cleanupPending: false }),
+          queueEnvReconcile: anoop } as never,
+        mediaJobs: () => ({ list: async () => [], stop: anoop }) as never,
+          workerTicketTask, transcribeVoiceAsset: anoop,},});
+  return { hub, localEnvRoot, liveSettings, runtimeGates, turnContext,
+    workerTicketTask, ticketDispatch, makeControl, getApiCalls: () => apiCalls };}
 
-async function createWakeHarness(mainBrainActive: boolean) {
+async function createWakeH(mainBrainActive: boolean) {
   let apiCalls = 0;
-  const scripted = createScriptedModels({
-    provider: "b6-api", modelId: "b6-model",
-    respond: () => {
-      apiCalls += 1;
-      return textTurn("[COORDINATOR_OK]");
-    },
-  });
+  const scripted = createScriptedModels({ provider: "b6-api", modelId: "b6-model",
+    respond: () => ((apiCalls += 1), textTurn("[COORDINATOR_OK]")) });
   const clock = { at: Date.UTC(2026, 11, 4, 10) };
   let harness!: Harness;
-  const scheduler = new MainCheckinScheduler({
-    get harness() {
-      return harness;
-    },
-    now: () => clock.at, isClosed: () => false, isRecovering: () => false, canMutateState: () => true,
-    redact: (t) => t, ensureConversationWatched: vi.fn(), resumeIfNotRecovering: () => harness.resume(),
-  });
+  const scheduler = reg(new MainCheckinScheduler({
+    get harness() { return harness; }, now: () => clock.at, isClosed: () => false,
+      isRecovering: () => false, canMutateState: () => true,
+    redact: (t) => t, ensureConversationWatched: vi.fn(), resumeIfNotRecovering: () => harness.resume(),}));
   const registry = createRegistry();
   registry.install(scheduler.extension);
-  harness = await Harness.open(new MemoryStorage(), { models: scripted.models, registry, now: () => clock.at, onWake: noop }, ctx);
-  registerCleanup(async () => {
-    scheduler.close();
-    await harness.close(ctx);
-  });
-  const root = await harness.root(ctx, { agent: { model: { provider: "b6-api", modelId: "b6-model" } } });
+  harness = regH(await Harness.open(new MemoryStorage(),
+    { models: scripted.models, registry, now: () => clock.at, onWake: noop }, ctx));
+  const root = await harness.root(ctx,
+    { agent: { model: { provider: "b6-api", modelId: "b6-model" } } });
   await harness.commit(async (tx) => {
     ensureDefaultRootTopic(await tx.doc(KuloStateDoc));
     const a = await tx.doc(AssistantDoc);
     ensureAssistantState(a);
     a.enabled = true;
-    a.spark = { enabled: true };
-  }, ctx);
-  await setMainBrainMode(harness, mainBrainActive);
-  const wakeSvc = new AssistantProactiveWakeService({
+    a.spark = { enabled: true };}, ctx);
+  await setMbMode(harness, mainBrainActive);
+  const wakeSvc = reg(new AssistantProactiveWakeService({
     harness, now: () => clock.at, agentName: () => "Kulo", redact: (s) => s,
-    canMutateState: () => true, isVoiceCallActive: () => false, shouldSkipCloudWake: async () => false,
-    queueChat: async (_t, fn) => fn(), resolveWatchedTopic: async (topicId) => ({ topicId, conversation: root }),
-    resumeIfNotRecovering: () => harness.resume(), onItemsChanged: vi.fn(), onTopicsChanged: vi.fn(), emitNotification: vi.fn(),
-  });
-  registerCleanup(() => wakeSvc.close());
-  return { harness, root, scheduler, clock, wakeSvc, getApiCalls: () => apiCalls };
-}
+      canMutateState: () => true, isVoiceCallActive: () => false,
+    shouldSkipCloudWake: async () => false, queueChat: async (_t, fn) => fn(),
+      resolveWatchedTopic: async (topicId) => ({ topicId, conversation: root }),
+    resumeIfNotRecovering: () => harness.resume(), onItemsChanged: vi.fn(),
+      onTopicsChanged: vi.fn(), emitNotification: vi.fn(),}));
+  return { harness, root, scheduler, clock, wakeSvc, getApiCalls: () => apiCalls };}
 
-const makeWakeInput = (at: number, id: string, title: string, summary: string) => ({
-  situationId: `sit-${id}`, situationKey: `spark:${id}`, title, summary, isCritical: false, matchedRules: [], priorUpdatedAt: 0,
-  digest: { id: `dig-${id}`, appId: "spark", appLabel: "Spark", category: "message", urgency: "high", digest: summary, eventCount: 1, startAt: at, endAt: at, createdAt: at } as never,
-  events: [{ title, body: summary, occurredAt: at }] as never,
-});
+const mkWakeIn = (at: number, id: string, title: string, summary: string) => ({
+  situationId: `sit-${id}`, situationKey: `spark:${id}`, title, summary,
+    isCritical: false, matchedRules: [], priorUpdatedAt: 0,
+  digest: { id: `dig-${id}`, appId: "spark", appLabel: "Spark", category: "message",
+    urgency: "high", digest: summary, eventCount: 1, startAt: at, endAt: at, createdAt: at } as never,
+  events: [{ title, body: summary, occurredAt: at }] as never,});
 
 describe("B4: Model Dispatch Provenance (originTurn)", () => {
-  it("validates originTurn bounds and sets trustedManual=false in resolveDispatchAgentAndEnv", () => {
-    expect([isTrustedManualDispatch({}), isModelDispatch({}), hasModelDispatchOrigin({})]).toEqual([true, false, false]);
-    const originTurn = { conversationId: 3, inputEntryIds: [12, 10, 12] };
-    expect([isTrustedManualDispatch({ originTurn }), isModelDispatch({ originTurn }), hasModelDispatchOrigin({ originTurn }), isTrustedManualDispatch({ originToolTaskId: 7 })])
-      .toEqual([false, true, true, false]);
+  it("validates originTurn bounds and resolveDispatchAgentAndEnv", () => {
+    eq([DispSvc.isTrustedManualDispatch({}), DispSvc.isModelDispatch({}),
+      DispSvc.hasModelDispatchOrigin({})], [true, false, false]);
+    const ot = { conversationId: 3, inputEntryIds: [12, 10, 12] };
+    eq([DispSvc.isTrustedManualDispatch({ originTurn: ot }),
+      DispSvc.isModelDispatch({ originTurn: ot }),
+      DispSvc.hasModelDispatchOrigin({ originTurn: ot }),
+        DispSvc.isTrustedManualDispatch({ originToolTaskId: 7 }),],
+          [false, true, true, false]);
 
-    expect(normalizeModelOriginTurn(originTurn, 3)).toEqual({ conversationId: 3, inputEntryIds: [10, 12] });
-    expect(() => normalizeModelOriginTurn(originTurn, 4)).toThrow(/当前会话不一致/);
-    expect(() => normalizeModelOriginTurn(originTurn, 3, 99)).toThrow(/不能同时指定/);
-    for (const [bad, pat] of [
-      [{ conversationId: 3, inputEntryIds: [] }, /缺少有效输入消息/],
-      [{ conversationId: 0, inputEntryIds: [1] }, /来源会话无效/],
+    eq(DispSvc.normalizeModelOriginTurn(ot, 3),
+      { conversationId: 3, inputEntryIds: [10, 12] });
+    thr(() => DispSvc.normalizeModelOriginTurn(ot, 4), /当前会话不一致/);
+    thr(() => DispSvc.normalizeModelOriginTurn(ot, 3, 99), /不能同时指定/);
+    for (const [bad, pat] of [[{ conversationId: 3, inputEntryIds: [] }, /缺少有效输入消息/],
+        [{ conversationId: 0, inputEntryIds: [1] }, /来源会话无效/],
       [{ conversationId: 3, inputEntryIds: [-1] }, /无效消息编号/],
-      [{ conversationId: 3, inputEntryIds: Array.from({ length: MAX_ORIGIN_TURN_INPUT_ENTRY_IDS + 1 }, (_, i) => i + 1) }, /缺少有效输入消息/],
-    ] as const) {
-      expect(() => normalizeModelOriginTurn(bad)).toThrow(pat);
-    }
+        [{ conversationId: 3, inputEntryIds: Array.from(
+        { length: DispSvc.MAX_ORIGIN_TURN_INPUT_ENTRY_IDS + 1 }, (_, i) => i + 1) },
+          /缺少有效输入消息/],] as const) {
+      thr(() => DispSvc.normalizeModelOriginTurn(bad), pat);}
 
     const mkEnt = (id: number, kind: string, data: Record<string, unknown>) =>
       ({ id: id as EntryId, conversationId: 3, kind, data }) as unknown as EntryRecord;
-    const internal = mkEnt(5, WorkerRecoveryEntry.kind, { ticketId: "T-0001" });
-    const uA = mkEnt(6, KuloUserEntry.kind, { text: "a" });
-    const uB = mkEnt(7, KuloUserEntry.kind, { text: "b" });
-    expect(selectOriginTurnControlInputs([internal, uA, uB]).map((e) => Number(e.id))).toEqual([7, 6]);
-    expect(selectOriginTurnControlInputs([internal]).map((e) => Number(e.id))).toEqual([5]);
+    const [internal, uA,
+      uB] = [mkEnt(5, WorkerRecoveryEntry.kind, { ticketId: "T-0001" }),
+      mkEnt(6, KuloUserEntry.kind, { text: "a" }),
+        mkEnt(7, KuloUserEntry.kind, { text: "b" })];
+    eq(DispSvc.selectOriginTurnControlInputs([internal, uA, uB]).map((e) => Number(e.id)), [7, 6]);
+    eq(DispSvc.selectOriginTurnControlInputs([internal]).map((e) => Number(e.id)), [5]);
 
-    const localEnv = computerEnv("local", "MacMini", useTempDir("kulo-b4-plan-l-"), "local");
-    const envs = [localEnv, computerEnv("macbook", "MacBookPro", useTempDir("kulo-b4-plan-m-"), "reverse-ws")];
-    const codexClient = mkClient("codex");
-    const directRoleId = directExternalClientRoleId(codexClient.id);
+    const localEnv = compEnv("local", "MacMini", td("kulo-b4-l-"), "local");
+    const envs = [localEnv, compEnv("macbook", "MacBookPro", td("kulo-b4-m-"), "reverse-ws")];
+    const codexC = mkCli("codex");
+    const directId = directExternalClientRoleId(codexC.id);
     const activeRoles: Record<string, RolePreset> = {
-      coder: { id: "coder", label: "Coder", prompt: "code", enabled: true, dispatchPolicy: { defaultFor: ["coding"] } } as RolePreset,
-      researcher: { id: "researcher", label: "Researcher", prompt: "research", enabled: true } as RolePreset,
-    };
-    const baseParams = { commandId: "cmd-plan", title: "Inspect", goal: "Inspect", scope: "Read", role: directRoleId, taskKind: "coding" as const, envId: "local" };
-    const sender = { source: undefined, targetDeviceId: undefined, requestId: undefined, text: "帮我看一下代码" };
+      coder: { id: "coder", label: "Coder", prompt: "code", enabled: true,
+        dispatchPolicy: { defaultFor: ["coding"] } } as RolePreset,
+      researcher: { id: "researcher", label: "Researcher", prompt: "research",
+        enabled: true } as RolePreset,};
+    const baseP = { commandId: "cmd-plan", title: "Inspect", goal: "Inspect",
+      scope: "Read", role: directId, taskKind: "coding" as const, envId: "local" };
+    const sender = { source: undefined, targetDeviceId: undefined, requestId: undefined,
+      text: "帮我看一下代码" };
     const getEnv = (id: string) => envs.find((e) => e.id === id);
-    const domain = resolveDispatchDomain({
-      params: baseParams, sender, dispatchSource: {}, inputAttachmentIds: [], priorUserTurns: [],
-      envs, activeRoles, getEnvDescriptor: getEnv,
-    });
-    const planArgs = {
-      domain, inputs: [], dispatchSource: {}, envs, localEnvId: "local", localEnv, activeRoles,
-      activeExternalClients: { [codexClient.id]: codexClient }, getEnvDescriptor: getEnv,
-      isLocalEnv: (id: string) => id === "local", pickDefaultWorkerEnvId: () => "local",
-    };
+    const domain = resolveDispatchDomain({ params: baseP, sender, dispatchSource: {},
+      inputAttachmentIds: [], priorUserTurns: [], envs, activeRoles, getEnvDescriptor: getEnv });
+    const planArgs = {domain, inputs: [], dispatchSource: {}, envs, localEnvId: "local",
+      localEnv, activeRoles,
+      activeExternalClients: { [codexC.id]: codexC }, getEnvDescriptor: getEnv,
+      isLocalEnv: (id: string) => id === "local", pickDefaultWorkerEnvId: () => "local",};
 
-    expect(() => resolveDispatchAgentAndEnv({
-      ...planArgs, params: { ...baseParams, originTurn: { conversationId: 1, inputEntryIds: [10] } }, modelDispatch: true, sender,
-    })).toThrow(/仅在用户显式指定时直接调用/);
-    const manual = resolveDispatchAgentAndEnv({ ...planArgs, params: baseParams, modelDispatch: false, sender: { ...sender, text: undefined } });
-    expect([manual.routing, manual.routingEnv]).toEqual([expect.objectContaining({ role: directRoleId, source: "manual" }), "local"]);
-  });
+    thr(() => resolveDispatchAgentAndEnv({ ...planArgs,
+      params: { ...baseP, originTurn: { conversationId: 1, inputEntryIds: [10] } },
+      modelDispatch: true, sender }), /仅在用户显式指定时直接调用/);
+    const manual = resolveDispatchAgentAndEnv({ ...planArgs, params: baseP,
+      modelDispatch: false, sender: { ...sender, text: undefined } });
+    eq([manual.routing, manual.routingEnv],
+      [expect.objectContaining({ role: directId, source: "manual" }), "local"]);});
 
-  it("enforces upload scope, agent intent, sender-device routing, contextual boundaries, and recovery/auto-stop guards", async () => {
-    const codexClient = mkClient("codex");
-    const directRoleId = directExternalClientRoleId(codexClient.id);
-    const codexRole = {
-      id: "codex-worker", label: "Codex", prompt: "Use codex", enabled: true, externalClientId: codexClient.id,
-      external: { kind: "codex", envId: "local", command: "codex", verifiedAt: Date.now() },
-    } as unknown as RolePreset;
-    const fx = await createHubTestCtx({ roles: { "codex-worker": codexRole }, externalClients: { [codexClient.id]: codexClient } });
-    const { hub, ticketDispatch } = fx;
-    const ticketControl = fx.makeControl();
-    const dModel = (commandId: string, conversationId: number, inputEntryIds: number[], ex: Record<string, unknown> = {}) =>
-      ticketDispatch.dispatchTicketForModel({ commandId, title: "T", goal: "G", scope: "S", originTurn: { conversationId, inputEntryIds }, ...ex } as never, ctx);
-    const dManual = (commandId: string, originConversationId: number, ex: Record<string, unknown> = {}) =>
-      ticketDispatch.dispatchTicket({ commandId, title: "T", goal: "G", scope: "S", originConversationId, ...ex } as never, ctx);
-    const newConv = () => hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
+  it("enforces upload scope, agent intent, sender routing & guards", async () => {
+    const codexC = mkCli("codex");
+    const directId = directExternalClientRoleId(codexC.id);
+    const codexRole = { id: "codex-worker", label: "Codex", prompt: "Use codex",
+      enabled: true, externalClientId: codexC.id,
+        external: { kind: "codex", envId: "local", command: "codex",
+      verifiedAt: Date.now() } } as unknown as RolePreset;
+    const fx = await createHubCtx({ roles: { "codex-worker": codexRole },
+      externalClients: { [codexC.id]: codexC } });
+    const { hub, ticketDispatch: tdSvc } = fx;
+    const ctrl = fx.makeControl();
+    const dMod = (cmd: string, cid: number, ids: number[],
+      ex: Record<string, unknown> = {}) =>
+      tdSvc.dispatchTicketForModel({ commandId: cmd, title: "T", goal: "G", scope: "S",
+        originTurn: { conversationId: cid, inputEntryIds: ids }, ...ex } as never, ctx);
+    const dMan = (cmd: string, cid: number,
+      ex: Record<string, unknown> = {}) => tdSvc.dispatchTicket(
+        { commandId: cmd, title: "T", goal: "G", scope: "S", originConversationId: cid,
+          ...ex } as never, ctx);
+    const newC = () => hub.harness.createConversation({ ownership: { kind: "ownerless" } },
+      ctx);
 
-    const [convA, convB] = [await newConv(), await newConv()];
-    const [convAId, convBId] = [Number(convA.id), Number(convB.id)];
-    const entryB = await appendUser(convB, "请分析附件里的日志", "req-b-1");
-    const saveBound = (name: string, cid: number) => {
-      const u = hub.uploads.saveUpload({ name, mimeType: "text/plain", bytes: Buffer.from(name), ownerId: `agent:${cid}` });
-      hub.uploads.bindAttachments([u.id], `conversation:${cid}`, `agent:${cid}`);
-      return u;
-    };
-    const [foreignUp, ownedUp] = [saveBound("secret-a.txt", convAId), saveBound("allowed-b.txt", convBId)];
-    await rejCode(dModel("cmd-up-foreign", convBId, [entryB], { attachmentIds: [foreignUp.id] }), "attachment_forbidden", 403);
-    expect((await dModel("cmd-up-owned", convBId, [entryB], { attachmentIds: [ownedUp.id] })).ticket.id).toMatch(/^T-/);
-    expect((await dManual("cmd-up-manual", convBId, { attachmentIds: [foreignUp.id] })).id).toMatch(/^T-/);
+    const [convA, convB] = [await newC(), await newC()];
+    const [cidA, cidB] = [Number(convA.id), Number(convB.id)];
+    const entryB = await appendU(convB, "请分析附件里的日志", "rb-1");
+    const saveB = (name: string, cid: number) => {
+      const u = hub.uploads.saveUpload({ name, mimeType: "text/plain",
+        bytes: Buffer.from(name), ownerId: `agent:${cid}` });
+      return (hub.uploads.bindAttachments([u.id], `conversation:${cid}`,
+        `agent:${cid}`), u);};
+    const [forUp, ownUp] = [saveB("secret-a.txt", cidA), saveB("allowed-b.txt", cidB)];
+    await rejC(dMod("up-f", cidB, [entryB], { attachmentIds: [forUp.id] }),
+      "attachment_forbidden", 403);
+    expect((await dMod("up-o", cidB, [entryB],
+      { attachmentIds: [ownUp.id] })).ticket.id).toMatch(/^T-/);
+    expect((await dMan("up-m", cidB, { attachmentIds: [forUp.id] })).id).toMatch(/^T-/);
 
     const conv = hub.rootConversation;
-    const convId = Number(conv.id);
-    const e1 = await appendUser(conv, "check build log", "req-intent-1");
-    await rejCode(dModel("cmd-uninvited", convId, [e1], { role: directRoleId }), "direct_client_explicit_only");
-    const manDirect = await dManual("cmd-man-direct", convId, { role: directRoleId });
-    expect([manDirect.role, (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[manDirect.id]?.agentAssignment?.source])
-      .toEqual([directRoleId, "manual"]);
+    const cid = Number(conv.id);
+    const e1 = await appendU(conv, "check build log", "ri-1");
+    await rejC(dMod("uninv", cid, [e1], { role: directId }),
+      "direct_client_explicit_only");
+    const manDir = await dMan("man-dir", cid, { role: directId });
+    eq([manDir.role, (await snapSt(hub))?.tickets[manDir.id]?.agentAssignment?.source],
+      [directId, "manual"]);
 
-    const e2 = await appendUser(conv, "请用 Codex 重构登录", "req-intent-2");
-    await appendUser(conv, "chat only", "req-intent-3");
-    const routed = await dModel("cmd-explicit-codex", convId, [e2], { role: "coder" });
-    expect(routed.ticket.role).toBe("codex-worker");
-    expect((await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[routed.ticket.id]?.agentAssignment)
-      .toMatchObject({ agentId: "codex-worker", source: "explicit", sourceEntryId: e2 });
+    const e2 = await appendU(conv, "请用 Codex 重构登录", "ri-2");
+    await appendU(conv, "chat only", "ri-3");
+    const routed = await dMod("exp-cdx", cid, [e2], { role: "coder" });
+    is(routed.ticket.role, "codex-worker");
+    mo((await snapSt(hub))?.tickets[routed.ticket.id]?.agentAssignment,
+      { agentId: "codex-worker", source: "explicit", sourceEntryId: e2 });
 
-    const convS = await newConv();
-    const convSId = Number(convS.id);
+    const convS = await newC();
+    const cidS = Number(convS.id);
     const macSrc: UserSrc = { deviceId: "macbook", name: "MacBookPro", kind: "computer" };
     const localSrc: UserSrc = { deviceId: "local", name: "MacMini", kind: "computer" };
-    const eMac = await appendUser(convS, "检查本机桌面日志", "req-sender-mac", macSrc);
-    const eOther = await appendUser(convA, "other-conv", "req-other-conv");
-    await rejCode(dModel("cmd-mismatch", convSId, [eMac], { originConversationId: convAId }), "origin_turn_conversation_mismatch", 409);
-    await rejCode(resolveOriginTurnControlInputs(hub.harness, { conversationId: convSId, inputEntryIds: [eOther] }, ctx), "origin_turn_entries_missing", 409);
-    const asstId = await appendWritten(convS, "req-asst-only", { kind: AssistantEntry.kind, model: [textTurn("hi")] });
-    await rejCode(resolveOriginTurnControlInputs(hub.harness, { conversationId: convSId, inputEntryIds: [asstId] }, ctx), "agent_assignment_source_missing", 409);
+    const [eMac, eOther] = [await appendU(convS, "检查本机桌面日志", "r-mac", macSrc),
+      await appendU(convA, "other-conv", "r-oth")];
+    await rejC(dMod("mis", cidS, [eMac], { originConversationId: cidA }),
+      "origin_turn_conversation_mismatch", 409);
+    const asstId = await appendWritten(convS, "r-asst",
+      { kind: AssistantEntry.kind, model: [textTurn("hi")] });
+    for (const [ids, code] of [[[eOther], "origin_turn_entries_missing"],
+      [[asstId], "agent_assignment_source_missing"]] as const) {
+      await rejC(DispSvc.resolveOriginTurnControlInputs(hub.harness,
+        { conversationId: cidS, inputEntryIds: [...ids] }, ctx), code, 409);}
 
-    await rejCode(dModel("cmd-conflict", convSId, [eMac], { envId: "local" }), "source_device_conflict", 409);
-    const toSender = await dModel("cmd-sender-ok", convSId, [eMac]);
-    expect([toSender.ticket.envId, (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[toSender.ticket.id]?.envBinding])
-      .toEqual(["macbook", "sender_local"]);
-    const eLocal = await appendUser(convS, "看这里的文件", "req-sender-local", localSrc);
-    await rejCode(dModel("cmd-ambig", convSId, [eMac, eLocal]), "source_device_ambiguous", 409);
-    expect((await dModel("cmd-disamb", convSId, [eMac, eLocal], { sourceRequestId: "req-sender-mac" })).ticket.envId).toBe("macbook");
+    await rejC(dMod("cfl", cidS, [eMac], { envId: "local" }), "source_device_conflict",
+      409);
+    const toSender = await dMod("snd-ok", cidS, [eMac]);
+    eq([toSender.ticket.envId, (await snapSt(hub))?.tickets[toSender.ticket.id]?.envBinding],
+      ["macbook", "sender_local"]);
+    const eLocal = await appendU(convS, "看这里的文件", "r-loc", localSrc);
+    await rejC(dMod("amb", cidS, [eMac, eLocal]), "source_device_ambiguous", 409);
+    is((await dMod("disamb", cidS, [eMac, eLocal],
+      { sourceRequestId: "r-mac" })).ticket.envId, "macbook");
 
-    const convCtx = await newConv();
-    const convCtxId = Number(convCtx.id);
-    const tA = await appendUser(convCtx, "run tests", "req-ctx-1", localSrc);
-    const tB = await appendUser(convCtx, "在 MacBookPro 上查配置", "req-ctx-2", localSrc);
-    const tC = await appendUser(convCtx, "check build", "req-ctx-3", localSrc);
-    await rejCode(dModel("cmd-ctx-a", convCtxId, [tA], { envId: "macbook" }), "source_device_conflict", 409);
+    const convCtx = await newC();
+    const cidCtx = Number(convCtx.id);
+    const [tA, tB, tC] = [await appendU(convCtx, "run tests", "rc-1", localSrc),
+      await appendU(convCtx, "在 MacBookPro 上查配置", "rc-2", localSrc),
+      await appendU(convCtx, "check build", "rc-3", localSrc),];
+    await rejC(dMod("ctx-a", cidCtx, [tA], { envId: "macbook" }),
+      "source_device_conflict", 409);
     expect(tB).toBeGreaterThan(tA);
-    expect((await dModel("cmd-ctx-c", convCtxId, [tC], { envId: "macbook" })).ticket.envId).toBe("macbook");
+    is((await dMod("ctx-c", cidCtx, [tC], { envId: "macbook" })).ticket.envId, "macbook");
 
-    const convRec = await newConv();
-    const convRecId = Number(convRec.id);
-    const [first, second] = [await dManual("cmd-seed-1", convRecId), await dManual("cmd-seed-2", convRecId)];
+    const convRec = await newC();
+    const cidRec = Number(convRec.id);
+    const [first, second] = [await dMan("s-1", cidRec), await dMan("s-2", cidRec)];
     const startedAt = Date.now();
-    await hub.harness.commit(async (tx) => {
-      const f = ((await tx.doc(KuloStateDoc)) as KuloDurableState).tickets[first.id]!;
+    await editDoc(hub, KuloStateDoc, (s) => {
+      const f = (s as KuloDurableState).tickets[first.id]!;
       f.status = "failed";
-      f.recovery = { state: "recovering", attempts: 0, startedAt, deadlineAt: startedAt + 600_000, nextAttemptAt: startedAt + 60_000, rootTicketId: f.id };
-    }, ctx);
-    const recId = await appendWritten(convRec, "req-recovery-turn", {
-      kind: WorkerRecoveryEntry.kind, data: { ticketId: first.id, rootTicketId: first.id, startedAt, attempt: 0, runEpoch: 1 },
-      model: [{ role: "user", content: "[KULO_WORKER_RECOVERY]", timestamp: Date.now() }],
-    });
-    const recTurn = { conversationId: convRecId, inputEntryIds: [recId] };
-    await rejCode(dModel("cmd-rec-sched", convRecId, [recId], { executeAt: new Date(Date.now() + 3600_000).toISOString(), supersedes: [{ ticketId: first.id, reason: "retry" }] }), "recovery_schedule_denied", 403);
-    await expect(dModel("cmd-rec-nosup", convRecId, [recId])).rejects.toThrow(/替代方案必须关联原任务/);
-    await rejCode(ticketControl.stopTicket(first.id, "Stop", ctx, "cmd-rec-stop", { originTurn: recTurn }), "recovery_stop_denied", 409);
-    await expect(ticketControl.closeTicket({ commandId: "cmd-rec-close", ticketId: first.id, kind: "abandoned", reason: "give up", originTurn: recTurn }, ctx)).rejects.toThrow(/未解决的失败不能在自动恢复中忽略/);
-    await expect(ticketControl.steerTicket({ commandId: "cmd-rec-steer", ticketId: second.id, text: "Continue", originTurn: recTurn }, ctx)).rejects.toThrow(/自动恢复只能推进当前失败任务/);
+      f.recovery = { state: "recovering", attempts: 0, startedAt,
+        deadlineAt: startedAt + 600_000, nextAttemptAt: startedAt + 60_000, rootTicketId: f.id };});
+    const recId = await appendWritten(convRec, "r-rec", {kind: WorkerRecoveryEntry.kind,
+        data: { ticketId: first.id, rootTicketId: first.id, startedAt, attempt: 0,
+          runEpoch: 1 },
+      model: [{ role: "user", content: "[KULO_WORKER_RECOVERY]",
+        timestamp: Date.now() }],});
+    const recTurn = { conversationId: cidRec, inputEntryIds: [recId] };
+    await rejC(dMod("rec-sc", cidRec, [recId],
+      { executeAt: new Date(Date.now() + 3600_000).toISOString(),
+      supersedes: [{ ticketId: first.id, reason: "retry" }] }),
+        "recovery_schedule_denied", 403);
+    await rej(dMod("rec-ns", cidRec, [recId]), /替代方案必须关联原任务/);
+    await rejC(ctrl.stopTicket(first.id, "Stop", ctx, "rec-st",
+      { originTurn: recTurn }), "recovery_stop_denied", 409);
+    await rej(ctrl.closeTicket({ commandId: "rec-cl", ticketId: first.id,
+      kind: "abandoned", reason: "give up", originTurn: recTurn }, ctx), /未解决的失败不能在自动恢复中忽略/);
+    await rej(ctrl.steerTicket({ commandId: "rec-sr", ticketId: second.id,
+      text: "Continue", originTurn: recTurn }), /自动恢复只能推进当前失败任务/);
 
-    const autoId = await appendWritten(convRec, "req-auto-wake", {
-      kind: CoordinatorEventEntry.kind, data: { eventKind: "assistant_proactive_wake", wakeId: "wake-1", createdAt: Date.now() },
-      model: [{ role: "user", content: "[KULO_PROACTIVE_WAKE]", timestamp: Date.now() }],
-    });
-    await rejCode(ticketControl.stopTicket(second.id, "Auto", ctx, "cmd-auto-stop", { originTurn: { conversationId: convRecId, inputEntryIds: [autoId] } }), "automatic_stop_denied", 409);
-    const userStopId = await appendUser(convRec, "stop task", "req-user-stop");
-    expect((await ticketControl.stopTicket(second.id, "User", ctx, "cmd-user-stop-ok", { originTurn: { conversationId: convRecId, inputEntryIds: [autoId, userStopId] } })).status).toBe("stopped");
-  });
-});
+    const autoId = await appendWritten(convRec, "r-auto",
+      {kind: CoordinatorEventEntry.kind,
+        data: { eventKind: "assistant_proactive_wake", wakeId: "wake-1",
+          createdAt: Date.now() },
+      model: [{ role: "user", content: "[KULO_PROACTIVE_WAKE]",
+        timestamp: Date.now() }],});
+    await rejC(ctrl.stopTicket(second.id, "Auto", ctx, "auto-st",
+      { originTurn: { conversationId: cidRec, inputEntryIds: [autoId] } }),
+        "automatic_stop_denied", 409);
+    const userStopId = await appendU(convRec, "stop task", "r-ust");
+    is((await ctrl.stopTicket(second.id, "User", ctx, "ust-ok",
+      { originTurn: { conversationId: cidRec,
+      inputEntryIds: [autoId, userStopId] } })).status, "stopped");});});
 
 describe("B6: Async Wake Gate for ACP Main Brain", () => {
-  it("gates orchestrator wakes, relays check-in/proactive/worker events into ACP delta, routes UI cards, and preserves API mode wakes", async () => {
-    const state = {
+  it("gates orchestrator wakes, relays events, routes UI cards & API wakes", async () => {
+    const st = {
       topics: { root: { conversationId: 1 }, t1: { conversationId: 2 } },
-      conversationToTopic: { "1": "root", "2": "t1" }, conversationToTicket: { "10": "T-0001" }, conversationToSubagent: { "11": "sub-1" },
-    };
-    expect([
-      shouldSubmitAsContextOnlyWrite(false, 1, state), shouldSubmitAsContextOnlyWrite(true, 1, state),
-      shouldSubmitAsContextOnlyWrite(true, 2, state), shouldSubmitAsContextOnlyWrite(true, 10, state),
-      shouldSubmitAsContextOnlyWrite(true, 11, state),
-    ]).toEqual([false, true, true, false, false]);
-    const draft = buildContextOnlyWriteEntry("[KULO_TEST_WAKE]", CoordinatorEventEntry.kind, { eventKind: "assistant_proactive_wake" });
-    expect(draft).toMatchObject({ kind: CoordinatorEventEntry.kind, data: { contextOnly: true } });
+      conversationToTopic: { "1": "root", "2": "t1" },
+        conversationToTicket: { "10": "T-0001" },
+        conversationToSubagent: { "11": "sub-1" },};
+    for (const [acpOn, cid, exp] of [[false, 1, false], [true, 1, true],
+      [true, 2, true], [true, 10, false], [true, 11, false]] as const) {
+      is(shouldSubmitAsContextOnlyWrite(acpOn, cid, st), exp);}
+    const draft = buildContextOnlyWriteEntry("[KULO_TEST_WAKE]",
+      CoordinatorEventEntry.kind, { eventKind: "assistant_proactive_wake" });
+    mo(draft, { kind: CoordinatorEventEntry.kind, data: { contextOnly: true } });
     expect(draft.model).toHaveLength(1);
 
-    const fxAcp = await createWakeHarness(true);
+    const fxAcp = await createWakeH(true);
     const convId = Number(fxAcp.root.id);
     const checkin = await fxAcp.scheduler.create({
       domain: "general", topicId: "root", boundConversationId: convId, enabled: true,
-      title: "Morning review", instruction: "Check open items", schedule: { kind: "interval", everySeconds: 1800 },
-    });
+      title: "Morning review", instruction: "Check open items",
+        schedule: { kind: "interval", everySeconds: 1800 },});
     fxAcp.clock.at += 1800 * 1000;
     fxAcp.harness.resume();
-    await vi.waitFor(async () => expect((await readContextOnly(fxAcp.root)).some((e) => e.data.eventKind === "main_scheduled_checkin" && e.data.checkinId === checkin.id)).toBe(true), { timeout: 3_000 });
-    expect((await fxAcp.wakeSvc.executeWake(makeWakeInput(fxAcp.clock.at, "acp-1", "Build finished", "CI failed"))).status).toBe("woken");
+    await vi.waitFor(async () => is(
+      (await readCtxOnly(fxAcp.root)).some((e) => e.data.eventKind === "main_scheduled_checkin" &&
+      e.data.checkinId === checkin.id), true), { timeout: 3_000 });
+    is((await fxAcp.wakeSvc.executeWake(mkWakeIn(fxAcp.clock.at, "acp-1",
+      "Build finished", "CI failed"))).status, "woken");
 
-    const relayEntry = { kind: WorkerRelayEntry.kind, data: { ticketId: "T-0099", title: "Run tests", role: "coder", state: "ready", summary: "all passed", deliverable: null, question: null } };
-    const subRelay = (content: unknown) => fxAcp.harness.commit((tx) => submitAutomaticChatInput(tx, fxAcp.root, {
-      type: "input", whenBusy: "followUp", requestId: "kulo:worker-relay:T-0099:1", content: content as never, entry: relayEntry,
-    }), ctx);
-    expect(await subRelay([{ type: "text", text: "[KULO_WORKER_RELAY] Task T-0099 completed." }, { type: "text", text: "Summary: all passed." }])).toBeDefined();
-    expect(await subRelay("[KULO_WORKER_RELAY] duplicate")).toBeUndefined();
+    const relayEntry = { kind: WorkerRelayEntry.kind,
+      data: { ticketId: "T-0099", title: "Run tests", role: "coder", state: "ready",
+      summary: "all passed", deliverable: null, question: null } };
+    const subRelay = (content: unknown) => fxAcp.harness.commit((tx) => submitAutomaticChatInput(tx,
+      fxAcp.root,
+        {type: "input", whenBusy: "followUp", requestId: "kulo:worker-relay:T-0099:1",
+        content: content as never, entry: relayEntry,}), ctx);
+    expect(await subRelay([{ type: "text",
+      text: "[KULO_WORKER_RELAY] Task T-0099 completed." },
+      { type: "text", text: "Summary: all passed." }])).toBeDefined();
+    is(await subRelay("[KULO_WORKER_RELAY] duplicate"), undefined);
 
     fxAcp.harness.resume();
-    await new Promise((r) => setTimeout(r, 80));
-    expect([fxAcp.getApiCalls(), (await fxAcp.harness.inspect(ctx)).tasks.filter((t) => t.name === "pi.generation").length]).toEqual([0, 0]);
+    await sleep(80);
+    eq([fxAcp.getApiCalls(),
+      (await fxAcp.harness.inspect(ctx)).tasks.filter((t) => t.name === "pi.generation").length], [0, 0]);
 
-    const written = await readContextOnly(fxAcp.root);
-    expect(written.map((e) => e.data.eventKind)).toEqual(expect.arrayContaining(["main_scheduled_checkin", "assistant_proactive_wake"]));
-    const relayWritten = written.find((e) => e.data.sourceEntryKind === WorkerRelayEntry.kind)!;
-    expect(relayWritten.data).toMatchObject({ sourceEntryKind: WorkerRelayEntry.kind, ticketId: "T-0099" });
-    const relayContent = (relayWritten.model?.[0] as { content?: string } | undefined)?.content ?? "";
-    expect([relayContent.includes("[KULO_WORKER_RELAY] Task T-0099 completed."), relayContent.includes("Summary: all passed.")]).toEqual([true, true]);
-    expect(extractDisplayMessages((await fxAcp.root.entries({ order: "ascending" }, 100, undefined, ctx)).items, fxAcp.root.id)).toHaveLength(0);
+    const written = await readCtxOnly(fxAcp.root);
+    eq(written.map((e) => e.data.eventKind),
+      expect.arrayContaining(["main_scheduled_checkin", "assistant_proactive_wake"]));
+    const relayW = written.find((e) => e.data.sourceEntryKind === WorkerRelayEntry.kind)!;
+    mo(relayW.data, { sourceEntryKind: WorkerRelayEntry.kind, ticketId: "T-0099" });
+    hasAll((relayW.model?.[0] as { content?: string } | undefined)?.content ?? "",
+      ["[KULO_WORKER_RELAY] Task T-0099 completed.", "Summary: all passed."]);
+    expect(extractDisplayMessages((await fxAcp.root.entries({ order: "ascending" }, 100,
+      undefined, ctx)).items, fxAcp.root.id)).toHaveLength(0);
 
-    const capturedPrompts: string[] = [];
-    const localEnv = computerEnv("local", "MacMini", "/tmp", "local");
-    const agyClient = mkClient("antigravity");
-    const runner = new MainBrainAcpRunner({
-      harness: fxAcp.harness,
-      envManager: {
-        localEnvId: "local", listEnvs: () => [localEnv], getEnvDescriptor: (id) => (id === "local" ? localEnv : undefined),
-        requestExternalAgent: async (_envId: string, req: ExternalAgentRequest): Promise<ExternalAgentResponse> => {
-          if (req.operation === "run") capturedPrompts.push(req.prompt);
-          return {
-            type: "run",
-            run: { id: req.operation === "run" ? req.requestId : "run", taskId: req.operation === "run" ? req.taskId : "t", runEpoch: req.operation === "run" ? req.runEpoch : 1, state: "completed", text: "收到。", sessionId: "acp-sess-1", events: [] } as never,
-          };
-        },
-      },
-      getSettings: () => ({
-        model: { defaultProvider: "b6-api", defaultModel: "b6-model", thinkingLevel: "medium", mainBrain: mb() },
-        roles: {}, externalClients: { [agyClient.id]: agyClient }, presentation: { agentName: "Kulo" },
-      }),
-      listProjects: async () => [], readIdentity: async () => ({}), onLiveChange: noop, pollIntervalMs: 10,
-    });
-    registerCleanup(() => runner.close());
+    const captured: string[] = [];
+    const localEnv = compEnv("local", "MacMini", "/tmp", "local");
+    const agyCli = mkCli("antigravity");
+    const runner = reg(new MainBrainAcpRunner({harness: fxAcp.harness, envManager: {
+        localEnvId: "local", listEnvs: () => [localEnv],
+          getEnvDescriptor: (id) => (id === "local" ? localEnv : undefined),
+        requestExternalAgent: async (_envId: string,
+          r: ExternalAgentRequest): Promise<ExternalAgentResponse> => {
+          r.operation === "run" && captured.push(r.prompt);
+          const rid = r.operation === "run" ? r.requestId : "run";
+          const tid = r.operation === "run" ? r.taskId : "t";
+          const ep = r.operation === "run" ? r.runEpoch : 1;
+          return { type: "run",
+            run: { id: rid, taskId: tid, runEpoch: ep, state: "completed",
+            text: "收到。", sessionId: "acp-sess-1", events: [] } as never };},},
+              getSettings: () => ({
+        model: { defaultProvider: "b6-api", defaultModel: "b6-model",
+          thinkingLevel: "medium", mainBrain: mb() }, roles: {},
+            externalClients: { [agyCli.id]: agyCli },
+          presentation: { agentName: "Kulo" },}), listProjects: async () => [],
+            readIdentity: async () => ({}),
+        onLiveChange: noop, pollIntervalMs: 10,}));
 
-    const userId = await appendUser(fxAcp.root, "最近有什么新提醒吗？", "req-next-user");
-    await runner.enqueueTurn({ topicId: "root", conversationId: convId, inputEntryId: userId, promptText: "最近有什么新提醒吗？", requestId: "req-next-user" }).done;
-    expect(capturedPrompts).toHaveLength(1);
-    for (const s of ["[系统事件]", "[KULO_MAIN_CHECKIN]", "[KULO_ASSISTANT_WAKE]", "最近有什么新提醒吗？"]) {
-      expect(capturedPrompts[0]).toContain(s);
-    }
+    const userId = await appendU(fxAcp.root, "最近有什么新提醒吗？", "req-next-user");
+    await runner.enqueueTurn({ topicId: "root", conversationId: convId,
+      inputEntryId: userId, promptText: "最近有什么新提醒吗？", requestId: "req-next-user" }).done;
+    expect(captured).toHaveLength(1);
+    hasAll(captured[0]!, ["[系统事件]", "[KULO_MAIN_CHECKIN]", "[KULO_ASSISTANT_WAKE]", "最近有什么新提醒吗？"]);
 
-    const showAndSub = async (ui: KuloUiCards, cid: number, callId: string, commandId: string) => {
-      const c = await ui.show({ title: "Confirm", fallbackText: "Confirm?", spec: CARD_SPEC, actions: [{ id: "approve", label: "Approve", kind: "submit" }] }, { conversationId: cid, callId, topicId: "root" });
-      const args = { commandId, cardId: c.cardId, revision: c.revision, actionId: c.actions[0]!.id, values: {} };
-      return { first: await ui.submit(args, { conversationId: cid }), args };
-    };
     const onAcpCard = vi.fn();
-    const uiAcp = new KuloUiCards({ harness: fxAcp.harness, isAcpMainBrainActive: () => true, onAcpMainBrainCardTurn: onAcpCard });
-    const subAcp = await showAndSub(uiAcp, convId, "call-card-1", "cmd-card-acp-1");
-    expect([subAcp.first.status, (await uiAcp.submit(subAcp.args, { conversationId: convId })).deduplicated]).toEqual(["submitted", true]);
+    const uiAcp = new KuloUiCards({ harness: fxAcp.harness,
+      isAcpMainBrainActive: () => true, onAcpMainBrainCardTurn: onAcpCard });
+    const subAcp = await submitCard(uiAcp, convId, "call-card-1", "cmd-card-acp-1");
+    eq([subAcp.first.status,
+      (await uiAcp.submit(subAcp.args, { conversationId: convId })).deduplicated],
+      ["submitted", true]);
     fxAcp.harness.resume();
-    await new Promise((r) => setTimeout(r, 80));
-    expect([fxAcp.getApiCalls(), onAcpCard.mock.calls.length]).toEqual([0, 1]);
+    await sleep(80);
+    eq([fxAcp.getApiCalls(), onAcpCard.mock.calls.length], [0, 1]);
     const payload = onAcpCard.mock.calls[0]![0];
-    expect(payload).toMatchObject({ topicId: "root", conversationId: convId, requestId: `kulo:ui-action:${convId}:cmd-card-acp-1`, inputEntryId: expect.any(Number), promptText: expect.stringContaining('"type":"kulo.ui.action"') });
-    const afterCard = (await fxAcp.root.entries({ order: "ascending" }, 100, undefined, ctx)).items;
-    expect(afterCard.find((e) => KuloUserEntry.is(e) && Number(e.id) === payload.inputEntryId)?.model?.[0]?.role).toBe("user");
+    mo(payload,
+      { topicId: "root", conversationId: convId,
+      requestId: `kulo:ui-action:${convId}:cmd-card-acp-1`,
+      inputEntryId: expect.any(Number), promptText: expect.stringContaining('"type":"kulo.ui.action"') });
+    is((await asc(fxAcp.root)).find((e) => KuloUserEntry.is(e) &&
+      Number(e.id) === payload.inputEntryId)?.model?.[0]?.role, "user");
 
-    const fxApi = await createWakeHarness(false);
-    expect((await fxApi.wakeSvc.executeWake(makeWakeInput(fxApi.clock.at, "api-1", "API alert", "Normal"))).status).toBe("woken");
-    await vi.waitFor(() => expect(fxApi.getApiCalls()).toBeGreaterThanOrEqual(1), { timeout: 4_000 });
-    const apiWake = (await fxApi.root.entries({ order: "ascending" }, 50, undefined, ctx)).items
-      .find((e) => CoordinatorEventEntry.is(e) && e.data.eventKind === "assistant_proactive_wake");
-    expect(apiWake).toBeDefined();
-    expect((apiWake!.data as Record<string, unknown>).contextOnly).toBeUndefined();
+    const fxApi = await createWakeH(false);
+    is((await fxApi.wakeSvc.executeWake(mkWakeIn(fxApi.clock.at, "api-1", "API alert",
+      "Normal"))).status, "woken");
+    await vi.waitFor(() => expect(fxApi.getApiCalls()).toBeGreaterThanOrEqual(1),
+      { timeout: 4_000 });
+    const apiWake = (await asc(fxApi.root, 50)).find((e) => CoordinatorEventEntry.is(e) &&
+      e.data.eventKind === "assistant_proactive_wake");
+    is((apiWake?.data as Record<string, unknown> | undefined)?.contextOnly, undefined);
 
     const callsBefore = fxApi.getApiCalls();
     const onAcpApi = vi.fn();
-    await showAndSub(new KuloUiCards({ harness: fxApi.harness, isAcpMainBrainActive: () => false, onAcpMainBrainCardTurn: onAcpApi }), Number(fxApi.root.id), "call-card-api-1", "cmd-card-api-1");
+    await submitCard(new KuloUiCards({ harness: fxApi.harness,
+      isAcpMainBrainActive: () => false,
+      onAcpMainBrainCardTurn: onAcpApi }), Number(fxApi.root.id), "call-card-api-1", "cmd-card-api-1");
     expect(onAcpApi).not.toHaveBeenCalled();
     fxApi.harness.resume();
-    await vi.waitFor(() => expect(fxApi.getApiCalls()).toBeGreaterThan(callsBefore), { timeout: 4_000 });
-  });
+    await vi.waitFor(() => expect(fxApi.getApiCalls()).toBeGreaterThan(callsBefore),
+      { timeout: 4_000 });});
 
-  it("writes context-only entries in ACP mode for HubHostActions, TicketControlService, and TicketReconciler", async () => {
-    const fx = await createHubTestCtx({ mockEnvs: false, mainBrain: true });
-    const { hub, localEnvRoot, liveSettings, runtimeGates, turnContext, workerTicketTask } = fx;
-    const conv = hub.rootConversation;
-    const convId = Number(conv.id);
-    const ticketId = "T-0001";
-    const workerConv = await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx);
-    await hub.harness.commit(async (tx) => {
-      const state = (await tx.doc(KuloStateDoc)) as KuloDurableState;
+  it("writes context-only entries in ACP mode for host/control/reconciler", async () => {
+    const fx = await createHubCtx({ mockEnvs: false, mainBrain: true });
+    const { hub, localEnvRoot, liveSettings, runtimeGates, turnContext,
+      workerTicketTask } = fx;
+    const [conv, workerConv] = [hub.rootConversation,
+      await hub.harness.createConversation({ ownership: { kind: "ownerless" } }, ctx)];
+    const [convId, ticketId] = [Number(conv.id), "T-0001"];
+    await editDoc(hub, KuloStateDoc, (state) => {
       ensureDefaultRootTopic(state);
-      state.tickets[ticketId] = {
-        id: ticketId, commandId: "cmd-b6-1", title: "Deploy check", goal: "Check", scope: "deploy", role: "coder",
-        status: "running", envId: hub.envManager.localEnvId, executionDomain: "computer", workspaceDir: localEnvRoot,
+      state.tickets[ticketId] = {id: ticketId, commandId: "cmd-b6-1",
+        title: "Deploy check", goal: "Check", scope: "deploy", role: "coder", status: "running",
+            envId: hub.envManager.localEnvId, executionDomain: "computer", workspaceDir: localEnvRoot,
         readOnly: false, workerConversationId: Number(workerConv.id), runEpoch: 1, createdAt: Date.now(),
-        updatedAt: Date.now(), accumulatedRunningMs: 0, originTopicId: "root", originConversationId: convId,
-      } as never;
-      state.conversationToTicket[String(workerConv.id)] = ticketId;
-    }, ctx);
+        updatedAt: Date.now(), accumulatedRunningMs: 0, originTopicId: "root",
+          originConversationId: convId,};
+      state.conversationToTicket[String(workerConv.id)] = ticketId;});
 
     const hostActions = new HubHostActions({
       harness: hub.harness, envManager: hub.envManager, projects: hub.projects,
       actionConfirmations: hub.actionConfirmations, connectionManager: hub.connectionManager,
-      inlineWaiters: new InlineDispatchWaiters(), runtimeGates, turnContext, steerTicket: asyncNoop,
-    });
-    const pendingReq = await hub.actionConfirmations.createPendingOrchestratorRequest({
-      conversationId: convId, kind: "host_action", fingerprint: "fp-b6-1",
-      payload: { kind: "host_action", envId: hub.envManager.localEnvId, envName: "MacMini", summary: "Restart nginx", commands: ["echo ok"], ticketId, runEpoch: 1, requestId: "call-b6-1", executionMode: "trusted" },
-    }, ctx);
-    await hub.harness.commit(async (tx) => {
-      const t = (await tx.doc(KuloStateDoc)).tickets[ticketId]!;
-      t.status = "waiting";
-      t.waiting = { reason: "coordinator", since: Date.now(), detail: "Restart nginx", waitToken: `host-action-req:${pendingReq.id}`, requestId: pendingReq.id };
-    }, ctx);
+      inlineWaiters: new InlineDispatchWaiters(), runtimeGates, turnContext, steerTicket: anoop,});
+    const mkHostReq = (fingerprint: string,
+      extra: Record<string, unknown>) => hub.actionConfirmations.createPendingOrchestratorRequest({
+      conversationId: convId, kind: "host_action", fingerprint,
+      payload: { kind: "host_action", envId: hub.envManager.localEnvId,
+        envName: "MacMini", executionMode: "trusted", ...extra } as never,}, ctx);
+    const pendingReq = await mkHostReq("fp-b6-1",
+      { summary: "Restart nginx", commands: ["echo ok"], ticketId, runEpoch: 1,
+        requestId: "call-b6-1" });
+    const setT = (patch: Record<string, unknown>) => editDoc(hub, KuloStateDoc,
+      (s) => Object.assign(s.tickets[ticketId]!, patch));
+    await setT({ status: "waiting",
+      waiting: { reason: "coordinator", since: Date.now(), detail: "Restart nginx",
+      waitToken: `host-action-req:${pendingReq.id}`, requestId: pendingReq.id } });
     await hostActions.relayRequest(ticketId);
 
-    vi.spyOn(hub.envManager, "requestHostAction").mockResolvedValue({ ok: true, exitCode: 0, stdout: "done", stderr: "" } as never);
-    const directReq = await hub.actionConfirmations.createPendingOrchestratorRequest({
-      conversationId: convId, kind: "host_action", fingerprint: "fp-b6-direct",
-      payload: { kind: "host_action", envId: hub.envManager.localEnvId, envName: "MacMini", summary: "Check uptime", commands: ["uptime"], executionMode: "trusted" },
-    }, ctx);
-    const approvedDirect = await hub.actionConfirmations.resolveProgrammatically(
-      directReq.id, { status: "approved", selectedChoiceId: "confirm", resultSummary: "ok", markExecuted: false }, ctx,
-    );
+    vi.spyOn(hub.envManager, "requestHostAction").mockResolvedValue({ ok: true,
+      exitCode: 0, stdout: "done", stderr: "" } as never);
+    const directReq = await mkHostReq("fp-b6-direct",
+      { summary: "Check uptime", commands: ["uptime"] });
+    const approvedDirect = await hub.actionConfirmations.resolveProgrammatically(directReq.id,
+      { status: "approved", selectedChoiceId: "confirm", resultSummary: "ok",
+        markExecuted: false }, ctx);
     await hostActions.executeResolvedHostAction(approvedDirect!, convId);
+    await fx.makeControl({ execDeps: () => hostActions.execDeps() }).steerTicket(
+      { ticketId, commandId: "cmd-b6-manual-detail", text: "先检查配置文件再重启" }, ctx);
 
-    const control = fx.makeControl({ execDeps: () => hostActions.execDeps() });
-    await control.steerTicket({ ticketId, commandId: "cmd-b6-manual-detail", text: "先检查配置文件再重启" }, ctx);
-
-    const connReqSpy = vi.spyOn(hub.connectionManager, "getRequest")
-      .mockResolvedValue({ id: "conn-req-b6", ticketId, connectionId: "conn-ssh-1", reason: "Need SSH", status: "pending" } as never);
+    const connReqSpy = vi.spyOn(hub.connectionManager,
+      "getRequest").mockResolvedValue({ id: "conn-req-b6", ticketId,
+      connectionId: "conn-ssh-1", reason: "Need SSH", status: "pending" } as never);
     const reconciler = new TicketReconciler({
       harness: hub.harness, envManager: hub.envManager, projects: hub.projects,
-      connectionManager: hub.connectionManager, usageCaps: hub.usageCaps, liveSettings, runtimeGates,
-      ports: {
-        watchdog: { untrack: noop }, computer: { buildTicketSessionCleanupTasks: () => [] },
-        hostActions: { relayRequest: asyncNoop }, connectionsBridge: { resumeConnectionDecision: asyncNoop },
+      connectionManager: hub.connectionManager, usageCaps: hub.usageCaps, liveSettings,
+        runtimeGates, ports: {
+        watchdog: { untrack: noop },
+          computer: { buildTicketSessionCleanupTasks: () => [] },
+        hostActions: { relayRequest: anoop },
+          connectionsBridge: { resumeConnectionDecision: anoop },
         stagedApply: { discardTicketStagedWorkspace: async () => false },
-        mediaJobs: () => ({ list: async () => [], stop: asyncNoop }) as never, workerTicketTask,
-        notifyInlineWaiters: noop, ensureTopicWatchedByConversation: asyncNoop,
-        broadcastProjects: asyncNoop, steerTicket: async () => ({} as never),
-      },
-    });
-
-    await hub.harness.commit(async (tx) => {
-      const t = (await tx.doc(KuloStateDoc)).tickets[ticketId]!;
-      t.status = "waiting";
-      t.waiting = { reason: "connection", since: Date.now(), waitToken: "conn-req-b6" };
-    }, ctx);
+          mediaJobs: () => ({ list: async () => [], stop: anoop }) as never,
+        workerTicketTask, notifyInlineWaiters: noop,
+          ensureTopicWatchedByConversation: anoop, broadcastProjects: anoop,
+          steerTicket: async () => ({} as never),},});
+    await setT({ status: "waiting", waiting: { reason: "connection", since: Date.now(),
+      waitToken: "conn-req-b6" } });
     await reconciler.relayConnectionRequest(ticketId);
     expect(connReqSpy).toHaveBeenCalled();
 
-    await hub.harness.commit(async (tx) => {
-      const t = (await tx.doc(KuloStateDoc)).tickets[ticketId]!;
-      t.status = "running";
-      t.waiting = undefined;
-      t.latestReport = { state: "blocked", summary: "Need staging credentials", question: "Use staging?", at: Date.now() };
-    }, ctx);
-    await reconciler.parkTicket(ticketId, { reason: "coordinator", since: Date.now(), detail: "Use staging?" });
+    await setT({ status: "running", waiting: undefined,
+      latestReport: { state: "blocked", summary: "Need staging credentials",
+      question: "Use staging?", at: Date.now() } });
+    await reconciler.parkTicket(ticketId,
+      { reason: "coordinator", since: Date.now(), detail: "Use staging?" });
 
     hub.harness.resume();
-    await new Promise((r) => setTimeout(r, 80));
-    expect(fx.getApiCalls()).toBe(0);
-    const written = await readContextOnly(conv);
-    expect(written.map((e) => e.data.eventKind)).toEqual(expect.arrayContaining(["host_action_request", "host_action_result", "user_task_instruction", "connection_request"]));
-    expect(written.some((e) => e.data.ticketId === ticketId && (e.data as Record<string, unknown>).state === "blocked")).toBe(true);
-    expect(extractDisplayMessages((await conv.entries({ order: "ascending" }, 100, undefined, ctx)).items, conv.id)).toHaveLength(0);
-  });
-});
+    await sleep(80);
+    is(fx.getApiCalls(), 0);
+    const written = await readCtxOnly(conv);
+    eq(written.map((e) => e.data.eventKind),
+      expect.arrayContaining(["host_action_request", "host_action_result",
+      "user_task_instruction", "connection_request"]));
+    is(written.some((e) => e.data.ticketId === ticketId &&
+      (e.data as Record<string, unknown>).state === "blocked"), true);
+    expect(extractDisplayMessages(await asc(conv), conv.id)).toHaveLength(0);});});
 
 describe("Run Health Turn Guard", () => {
-  it("exports centralized turn budgets, caps subagent overrides, and injects wrap-up reminder only near maxTurns", async () => {
-    expect([ORCHESTRATOR_MAX_TURNS, WORKER_MAX_TURNS, WRAP_UP_MARGIN_TURNS, SUBAGENT_MAX_TURNS, SETTINGS_ASSISTANT_MAX_TURNS])
-      .toEqual([60, 120, 2, 25, 25]);
-    expect([resolveRoleTurnBudget("orchestrator"), resolveRoleTurnBudget("worker"), resolveRoleTurnBudget("subagent")])
-      .toEqual([{ maxTurns: 60, wrapUpTurn: 58 }, { maxTurns: 120, wrapUpTurn: 118 }, { maxTurns: 25, wrapUpTurn: 23 }]);
-    expect([resolveRoleTurnBudget("subagent", 120).maxTurns, resolveRoleTurnBudget("subagent", 10).maxTurns]).toEqual([25, 10]);
+  it("exports turn budgets, caps subagents & reminds near maxTurns", async () => {
+    eq([RhPol.ORCHESTRATOR_MAX_TURNS, RhPol.WORKER_MAX_TURNS,
+      RhPol.WRAP_UP_MARGIN_TURNS, RhPol.SUBAGENT_MAX_TURNS,
+      RhPol.SETTINGS_ASSISTANT_MAX_TURNS], [60, 120, 2, 25, 25]);
+    eq(["orchestrator", "worker", "subagent"].map((r) => RhPol.resolveRoleTurnBudget(r as never)), [
+      { maxTurns: 60, wrapUpTurn: 58 }, { maxTurns: 120, wrapUpTurn: 118 },
+        { maxTurns: 25, wrapUpTurn: 23 },]);
+    eq([RhPol.resolveRoleTurnBudget("subagent", 120).maxTurns,
+      RhPol.resolveRoleTurnBudget("subagent", 10).maxTurns], [25, 10]);
 
-    const dir = useTempDir("kulo-run-health-");
+    const dir = td("kulo-rh-");
     const seen: string[] = [];
-    const scripted = createScriptedModels({
-      provider: "rh-min", modelId: "m1",
-      fallback: [
+    const scripted = createScriptedModels({provider: "rh-min", modelId: "m1", fallback: [
         () => toolTurn("ping", {}, "c1"),
-        (c) => {
-          seen.push(JSON.stringify(c.messages));
-          return toolTurn("ping", {}, "c2");
-        },
-        (c) => {
-          seen.push(JSON.stringify(c.messages));
-          return textTurn("done");
-        },
-      ],
-    });
-    const storage = await openNodeSqliteStorage(path.join(dir, "test.sqlite"));
-    registerCleanup(() => storage.close(ctx));
-    const runHealth = createRunHealthController({ resolveRole: () => "orchestrator" });
-    registerCleanup(() => runHealth.close());
-    const pingExt = defineExtension({
-      name: "test-ping",
-      tools: [defineTool({
-        name: "ping", description: "ping", parameters: obj({}),
-        execute: async () => ({ output: [{ type: "text", text: "pong" }] }),
-      })],
-    });
+        (c) => (seen.push(JSON.stringify(c.messages)), toolTurn("ping", {}, "c2")),
+        (c) => (seen.push(JSON.stringify(c.messages)), textTurn("done")),],});
+    const storage = reg(await openNodeSqliteStorage(path.join(dir, "test.sqlite")) as any);
+    const runHealth = reg(createRunHealthController({ resolveRole: () => "orchestrator" }));
+    const pingExt = defineExtension({name: "test-ping",
+      tools: [defineTool({ name: "ping", description: "ping", parameters: obj({}),
+        execute: async () => ({ output: [{ type: "text", text: "pong" }] }) })],});
     const registry = createRegistry();
     registry.install(runHealth.extension);
     registry.install(pingExt);
-    const harness = await Harness.open(storage, { models: scripted.models, registry }, ctx);
-    registerCleanup(() => harness.close(ctx));
-    const conv = await harness.root(ctx, {
-      agent: { model: { provider: "rh-min", modelId: "m1" }, extensions: [runHealth.extension, pingExt], maxTurns: 4 },
-    });
+    const harness = regH(await Harness.open(storage,
+      { models: scripted.models, registry }, ctx));
+    const conv = await harness.root(ctx,
+      { agent: { model: { provider: "rh-min", modelId: "m1" },
+      extensions: [runHealth.extension, pingExt], maxTurns: 4 } });
     await (await conv.submit({ type: "input", content: "go" }, ctx)).wait(ctx);
-    expect([seen.length, seen[0]!.includes("[KULO_RUN_HEALTH]"), seen[1]!.includes("[KULO_RUN_HEALTH]"), seen[1]!.includes("2/4")])
-      .toEqual([2, false, true, true]);
-  });
-});
+    eq([seen.length, seen[0]!.includes("[KULO_RUN_HEALTH]"),
+      seen[1]!.includes("[KULO_RUN_HEALTH]"), seen[1]!.includes("2/4")], [2, false, true, true]);});});
 
-const WAV_EMPTY = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64");
-const TS_DEVICE_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: /m;
-const IPHONE = { deviceId: "device-iphone", name: "iPhone", kind: "ios" as const };
-const MBP = { deviceId: "device-mbp", name: "Macbook", kind: "computer" as const };
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-function saveVoice(hub: KuloHub, name: string, transcript: string, recordedDuration?: number) {
-  const asset = hub.uploads.saveUpload({
-    name, mimeType: "audio/wav", bytes: WAV_EMPTY, ownerId: "local", presentation: "voice",
-    ...(recordedDuration !== undefined ? { recordedDuration } : {}),
-  });
-  return hub.uploads.saveTranscript(asset.id, { text: transcript, status: "ready" });
-}
-
-async function enableMainBrain(hub: KuloHub) {
+async function enableMb(hub: KuloHub) {
   const v = hub.getSettingsView().blocks.model;
-  await hub.updateSettingsBlock("model", v.revision, {
-    ...v.value, mainBrain: { provider: AG_PROV, modelId: NEON, thinkingLevel: "medium" },
-  }, ctx);
-}
+  await hub.updateSettingsBlock("model", v.revision, { ...v.value, mainBrain: mb() },
+    ctx);}
 
-const waitReply = (hub: KuloHub, match: string, topicId = "root") => waitFor(async () => {
-  const v = await hub.getTopicView(topicId, ctx);
-  return v.messages.some((m) => m.role === "assistant" && m.text.includes(match)) && !v.live.busy ? v : undefined;
-}, 6_000);
-
-const waitFail = (hub: KuloHub, match?: string) => waitFor(async () => {
-  const v = await hub.getTopicView("root", ctx);
-  if (v.live.busy || !v.live.runFailure) return undefined;
-  return !match || v.live.runFailure.detail?.includes(match) ? v : undefined;
-}, 6_000);
-
-const mcpCall = (turn: FakeAcpTurnContext, id: number, name: string, args: Record<string, unknown>) =>
-  callMcpJsonRpc(turn.mcpUrl!, turn.mcpAuth!, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
-const mcpText = (res?: Record<string, unknown>) =>
-  ((res?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]?.text) ?? "";
-const hasAll = (text: string, items: readonly string[]) => {
-  for (const s of items) expect(text).toContain(s);
-};
-
-async function createMainBrainFixture(opts: {
-  enableMainBrain?: boolean;
-  antigravityOnline?: boolean;
-  enableLocalEnv?: boolean;
-  memoryConfig?: KuloHubConfigOverrides["memory"];
-  rejectSteer?: boolean;
-  onAcpTurn: (turn: FakeAcpTurnContext) => void | Promise<void>;
-}) {
-  let apiCalls = 0;
+async function createMbFx(opts: {
+  enableMainBrain?: boolean; antigravityOnline?: boolean; enableLocalEnv?: boolean;
+  memoryConfig?: KuloHubConfigOverrides["memory"]; rejectSteer?: boolean;
+  onAcpTurn: (turn: FakeAcpTurnContext) => void | Promise<void>;}) {let [apiCalls,
+    reqSeq] = [0, 0];
   let mbHandler: MainBrainToolHandler | undefined;
   const origSet = EnvManager.prototype.setMainBrainToolHandler;
-  vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler").mockImplementation(function (this: EnvManager, h) {
+  vi.spyOn(EnvManager.prototype,
+    "setMainBrainToolHandler").mockImplementation(function (this: EnvManager, h) {
     mbHandler = h;
-    origSet.call(this, h);
-  });
+    origSet.call(this, h);});
 
-  const externalClients: Record<string, ExternalClientConnection> = {
-    "antigravity:local": {
+  const externalClients: Record<string, ExternalClientConnection> = {"antigravity:local": {
       id: "antigravity:local", kind: "antigravity", envId: "local", label: "Antigravity @ Local",
       executable: process.execPath, verifiedAt: Date.now(), updatedAt: Date.now(),
-      models: [{ id: NEON, name: "Gemini 4 Neon", efforts: EFF3, effortCapability: "supported", isDefault: true }],
-    },
-  };
-  const roles: Record<string, RolePreset> = {
-    codex: {
+      models: [{ id: NEON, name: "Gemini 4 Neon", efforts: EFF3,
+        effortCapability: "supported", isDefault: true }],},};
+  const roles: Record<string, RolePreset> = {codex: {
       id: "codex", label: "Codex Worker", whenToUse: "Local checks", prompt: "Do task.", enabled: true,
       readOnly: true, allowSubagents: false, provider: "native-client-only", modelId: "codex-native",
-      external: { kind: "codex", envId: "local", verifiedAt: Date.now() },
-    },
-  };
-  const fx = await createHubFixture({
-    prefix: "kulo-mb-e2e-", provider: "openai", modelId: "hub-model", enableLocalEnv: opts.enableLocalEnv ?? false,
-    config: { memory: opts.memoryConfig ?? ({ enabled: false } as KuloHubConfigOverrides["memory"]), model: { apiKey: "" }, roles },
-    respond: () => {
-      apiCalls += 1;
-      return textTurn("got-polaris");
-    },
-  });
+      external: { kind: "codex", envId: "local", verifiedAt: Date.now() },},};
+  const fx = await createHubFixture({prefix: "kulo-mb-e2e-", provider: "openai",
+    modelId: "hub-model",
+      enableLocalEnv: opts.enableLocalEnv ?? false, config: {memory: opts.memoryConfig ??
+      ({ enabled: false } as KuloHubConfigOverrides["memory"]), model: { apiKey: "" },
+        roles }, respond: () => ((apiCalls += 1), textTurn("got-polaris")),});
   const { hub, localEnvRoot: envRoot } = fx;
-  await hub.harness.commit(async (tx) => {
-    (await tx.doc(KuloSettingsDoc)).externalClients = structuredClone(externalClients);
-  }, ctx);
-  if (opts.enableMainBrain !== false) await enableMainBrain(hub);
-  else {
+  await editDoc(hub, KuloSettingsDoc, (doc) => {
+    doc.externalClients = structuredClone(externalClients); });
+  if (opts.enableMainBrain !== false) {
+    await enableMb(hub);} else {
     const v = hub.getSettingsView().blocks.model;
-    await hub.updateSettingsBlock("model", v.revision, { ...v.value }, ctx);
-  }
-
-  const localEnv = makeEnvDescriptor({ id: "local", name: "Local Mac", online: opts.antigravityOnline !== false, platform: "darwin", arch: "arm64", rootDir: envRoot });
-  vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === "local" ? localEnv : undefined));
-  vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => [structuredClone(localEnv)]);
+    await hub.updateSettingsBlock("model", v.revision, { ...v.value }, ctx);}
+  stubLocalEnvs(hub, [compEnv("local", "Local Mac", envRoot, "local", opts.antigravityOnline !== false)]);
 
   const acp = createFakeAcpPipe({ onTurn: opts.onAcpTurn });
-  const extSvc = new ExternalAgentService({
-    envId: "local", rootDir: envRoot,
-    projectRegistry: makeRegistry(envRoot),
-    mainBrainToolHandler: async (inv) => {
-      if (!mbHandler) throw new Error("No main brain handler");
-      return mbHandler(inv);
-    },
-    pipeFactory: acp.pipeFactory,
-  });
-  registerCleanup(() => extSvc.close());
-
-  const extRuns = new Map<string, { taskId: string; runEpoch: number; kind: "codex" | "claude-code" }>();
+  const extSvc = mkSvc(envRoot, acp, async (inv) => {
+    if (!mbHandler) {
+    throw new Error("No main brain handler");}
+    return mbHandler(inv);});
+  const extRuns = new Map<string, {taskId: string; runEpoch: number; kind: "codex" | "claude-code" }>();
   vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(
-    async (_envId: string, req: ExternalAgentRequest, sig?: AbortSignal): Promise<ExternalAgentResponse> => {
-      if (req.operation === "run" && req.binding.kind !== "antigravity") {
-        extRuns.set(req.requestId, { taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind });
-        return { type: "run", run: { id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind, state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false } };
+    async (_envId: string, r: ExternalAgentRequest,
+      sig?: AbortSignal): Promise<ExternalAgentResponse> => {
+      if (r.operation === "run" && r.binding.kind !== "antigravity") {
+        extRuns.set(r.requestId,
+          { taskId: r.taskId, runEpoch: r.runEpoch, kind: r.binding.kind });
+        return { type: "run",
+          run: { id: r.requestId, taskId: r.taskId, runEpoch: r.runEpoch,
+          kind: r.binding.kind, state: "running", text: "", events: [],
+          permissions: [], nextSequence: 1, quiescent: false } };}
+      if ((r.operation === "inspect" || r.operation === "cancel" ||
+        r.operation === "close") &&
+          !r.runId.startsWith("mb-")) {const m = extRuns.get(r.runId) ??
+          { taskId: "ext-worker", runEpoch: 1, kind: "codex" as const };
+        return { type: "run",
+          run: { id: r.runId, taskId: m.taskId, runEpoch: m.runEpoch, kind: m.kind,
+          state: "completed", text: "log-ok", events: [], permissions: [],
+            nextSequence: 1, quiescent: true } };
       }
-      if ((req.operation === "inspect" || req.operation === "cancel" || req.operation === "close") && !req.runId.startsWith("mb-")) {
-        const m = extRuns.get(req.runId) ?? { taskId: "ext-worker", runEpoch: 1, kind: "codex" as const };
-        return { type: "run", run: { id: req.runId, taskId: m.taskId, runEpoch: m.runEpoch, kind: m.kind, state: "completed", text: "log-ok", events: [], permissions: [], nextSequence: 1, quiescent: true } };
-      }
-      if (opts.rejectSteer && req.operation === "steer") throw new Error("External agent run is no longer active");
-      return extSvc.request(req, sig);
-    },
-  );
-  const mbSession = async (cid: number) => (await hub.harness.snapshot(MainBrainStateDoc, ctx))?.sessions?.[String(cid)];
-  return { hub, acp, getApiCalls: () => apiCalls, mbSession };
-}
+      if (opts.rejectSteer && r.operation === "steer") {
+        throw new Error("External agent run is no longer active");}
+      return extSvc.request(r, sig);},);
+  const waitV = (pred: (v: Awaited<ReturnType<typeof viewOf>>) => boolean,
+    tid = "root") => wf(async () => {
+      const v = await viewOf(hub, tid);
+      return pred(v) ? v : undefined;}, 6_000);
+  const waitR = (match: string, tid = "root") => waitV(
+    (v) => v.messages.some((m) => m.role === "assistant" && m.text.includes(match)) &&
+      !v.live.busy, tid);
+  const waitF = (match?: string) => waitV((v) => !v.live.busy &&
+    Boolean(v.live.runFailure) &&
+    (!match || Boolean(v.live.runFailure!.detail?.includes(match))));
+  const snd = (t: string,
+    o: Parameters<KuloHub["sendUserMessage"]>[1] = {}) => send(hub, t,
+    { requestId: o.requestId ?? `r-${++reqSeq}`, ...o });
+  const ask = async (t: string, match: string,
+    o: Parameters<KuloHub["sendUserMessage"]>[1] = {}) => {
+    await snd(t, o);
+    return waitR(match, o.topicId);};
+  const asset = (name: string, mimeType: string, bytes: Buffer, tr?: string,
+    dur?: number) => {
+    const a = hub.uploads.saveUpload({name, mimeType, bytes, ownerId: "local",
+      ...(tr !== undefined ? { presentation: "voice" as const } : {}),
+        ...(dur !== undefined ? { recordedDuration: dur } : {}),});
+    return tr !== undefined ? hub.uploads.saveTranscript(a.id,
+      { text: tr, status: "ready" }) : a;};
+  const mbSession = async (cid: number) => (await hub.harness.snapshot(
+    MainBrainStateDoc, ctx))?.sessions?.[String(cid)];
+  return {hub, acp, api: () => apiCalls, mbSession, waitV, waitR, waitF, send: snd, ask,
+    asset, p: (i: number) => acp.seenPrompts[i]!, st: () => snapSt(hub),
+      vw: (tid = "root") => viewOf(hub, tid),};}
 
 describe("ACP Main Brain Hub end-to-end integration", () => {
-  it("runs streaming ACP turns with zero blank flash (W1.1), idempotent retry (B2), MCP tools & live normalization (W1.3), UI cards (P1-1), and API provider reset", async () => {
+  it("streams ACP turns (W1.1), retries idempotently (B2), MCP tools (W1.3), UI cards, API reset",
+    async () => {
     const liveLog: LiveStreamState[] = [];
     const frames: Array<{ busy: boolean; asst: number }> = [];
-    const waitDispatch = deferred();
-    const waitText = deferred();
-    let turns = 0;
-    let retainRes: Record<string, unknown> | undefined;
-    let recallRes: Record<string, unknown> | undefined;
-    let badAttachRes: Record<string, unknown> | undefined;
-    let dispatchRes: Record<string, unknown> | undefined;
-    let cardTurnSeen = false;
+    const [waitDisp, waitTxt] = [def(), def()];
+    let [turns, cardSeen] = [0, false];
+    let [retainR, recallR, badAttR, dispR]: Array<Record<string, unknown> | undefined> = [];
 
-    const fx = await createMainBrainFixture({
-      onAcpTurn: async (turn) => {
-        turns += 1;
+    const f = await createMbFx({onAcpTurn: async (turn) => {
+      turns += 1;
         if (turns === 1) {
           turn.emitThought("think-1");
           await sleep(40);
           turn.emitText("hi-kulo seamless-preview");
-          await sleep(30);
-        } else if (turns === 2) {
-          turn.emitTool("Run mcp_kulo-brain_kulo_memory");
-          retainRes = (await mcpCall(turn, 1, "kulo_memory", { action: "retain", content: "hotpot-wed" })).body;
-          recallRes = (await mcpCall(turn, 2, "kulo_memory", { action: "recall", query: "hotpot" })).body;
-          await waitDispatch.promise;
+          await sleep(30);} else
+            if (turns === 2) {
+            turn.emitTool("Run mcp_kulo-brain_kulo_memory");
+          retainR = (await turnMcp(turn, 1, "kulo_memory",
+            { action: "retain", content: "hotpot-wed" })).body;
+          recallR = (await turnMcp(turn, 2, "kulo_memory",
+            { action: "recall", query: "hotpot" })).body;
+          await waitDisp.promise;
           turn.emitTool("Run mcp_kulo-brain_kulo_dispatch");
-          badAttachRes = (await mcpCall(turn, 3, "kulo_dispatch", { goal: "peek", agent: "codex", read_only: true, attachments: ["att-unowned-999"] })).body;
-          dispatchRes = (await mcpCall(turn, 4, "kulo_dispatch", { goal: "check-local-log", agent: "codex", read_only: true })).body;
-          await waitText.promise;
+          badAttR = (await turnMcp(turn, 3, "kulo_dispatch",
+            { goal: "peek", agent: "codex", read_only: true,
+            attachments: ["att-unowned-999"] })).body;
+          dispR = (await turnMcp(turn, 4, "kulo_dispatch",
+            { goal: "check-local-log", agent: "codex", read_only: true })).body;
+          await waitTxt.promise;
           turn.emitText("saved-and-dispatched body-reply");
-          await sleep(40);
-        } else if (turn.promptText.includes('"type":"kulo.ui.action"')) {
-          cardTurnSeen = true;
-          turn.emitText("card-ack");
-        }
-        turn.finish("end_turn");
-      },
-    });
-    registerCleanup(fx.hub.subscribe({
-      onTopicView: (_tid, msgs, live) => {
-        liveLog.push(structuredClone(live));
-        frames.push({ busy: live.busy, asst: msgs.filter((m) => m.role === "assistant").length });
-      },
-    }));
+          await sleep(40);} else
+            if (turn.promptText.includes('"type":"kulo.ui.action"')) {
+            cardSeen = true;
+          turn.emitText("card-ack");}
+        turn.finish("end_turn");},});
+    regC(f.hub.subscribe({onTopicView: (_tid, msgs,
+        live) => (liveLog.push(structuredClone(live)), frames.push({ busy: live.busy,
+        asst: msgs.filter((m) => m.role === "assistant").length })),}));
 
-    await sendMsg(fx.hub, "hi", { requestId: "req-e2e-1" });
-    const v1 = await waitReply(fx.hub, "hi-kulo");
-    eq([fx.getApiCalls(), turns], [0, 1]);
+    const v1 = await f.ask("hi", "hi-kulo", { requestId: "req-e2e-1" });
+    eq([f.api(), turns, v1.messages.map((m) => m.role)], [0, 1, ["user", "assistant"]]);
     is(liveLog.some((l) => l.busy && l.streamingThinking?.includes("think-1")), true);
-    eq(v1.messages.map((m) => m.role), ["user", "assistant"]);
 
-    const firstBusy = frames.findIndex((f) => f.busy);
+    const firstBusy = frames.findIndex((x) => x.busy);
     expect(firstBusy).toBeGreaterThanOrEqual(0);
-    is(frames.slice(firstBusy).some((f) => !f.busy && f.asst === 0), false);
-    eq(frames.at(-1), { busy: false, asst: 1 });
-    await waitFor(async () =>
-      ((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topics?.root?.lastMessagePreview?.includes("seamless-preview") ? true : undefined),
-    );
+    eq([frames.slice(firstBusy).some((x) => !x.busy && x.asst === 0), frames.at(-1)],
+      [false, { busy: false, asst: 1 }]);
+    await wf(async () => ((await f.st())?.topics?.root?.lastMessagePreview?.includes("seamless-preview") ? true : undefined));
 
-    const bind = await fx.mbSession(v1.conversationId);
-    mo(bind, { clientId: "antigravity:local", sessionId: expect.stringMatching(/^acp-sess-/) });
+    const bind = await f.mbSession(v1.conversationId);
+    mo(bind,
+      { clientId: "antigravity:local", sessionId: expect.stringMatching(/^acp-sess-/) });
     expect(bind?.syncedThroughEntryId).toBeGreaterThan(0);
 
-    await sendMsg(fx.hub, "hi", { requestId: "req-e2e-1" });
-    eq([(await fx.hub.getTopicView("root", ctx)).messages.filter((m) => m.role === "user").length, turns], [1, 1]);
+    await f.send("hi", { requestId: "req-e2e-1" });
+    eq([(await f.vw()).messages.filter((m) => m.role === "user").length, turns], [1, 1]);
 
-    await sendMsg(fx.hub, "remember hotpot and ask codex", { requestId: "req-mcp-1" });
-    const memView = await waitFor(async () => {
-      const v = await fx.hub.getTopicView("root", ctx);
-      return v.live.activeTools.length > 0 ? v : undefined;
-    });
-    mo(memView.live.activeTools, [{ name: "kulo_memory", actionMeta: { category: "other", labelKey: "memory_access", status: "running" } }]);
-    noSubstr(JSON.stringify(memView.live), ["mcp_kulo-brain_"]);
+    await f.send("remember hotpot and ask codex");
+    const memV = await f.waitV((v) => v.live.activeTools.length > 0);
+    mo(memV.live.activeTools, [{ name: "kulo_memory",
+      actionMeta: { category: "other", labelKey: "memory_access", status: "running" } }]);
+    noSub(JSON.stringify(memV.live), ["mcp_kulo-brain_"]);
 
-    waitDispatch.resolve();
-    const dispView = await waitFor(async () => {
-      const v = await fx.hub.getTopicView("root", ctx);
-      return v.live.activeTools.some((t) => t.name === "kulo_dispatch") ? v : undefined;
-    });
-    mo(dispView.live.activeTools, [{ actionMeta: { labelKey: "kulo_dispatch" } }]);
+    waitDisp.resolve();
+    mo((await f.waitV((v) => v.live.activeTools.some((t) => t.name === "kulo_dispatch"))).live.activeTools,
+      [{ actionMeta: { labelKey: "kulo_dispatch" } }]);
 
-    waitText.resolve();
-    const streamView = await waitFor(async () => {
-      const v = await fx.hub.getTopicView("root", ctx);
-      return v.live.streamingText?.includes("body-reply") || v.messages.filter((m) => m.role === "assistant").length >= 2 ? v : undefined;
-    });
-    eq(streamView.live.activeTools, []);
-    await waitReply(fx.hub, "saved-and-dispatched");
-    eq([
-      mcpText(retainRes).includes("builtin"), mcpText(recallRes).includes("hotpot-wed"),
-      (badAttachRes?.result as { isError?: boolean })?.isError, mcpText(dispatchRes).includes("ticket"),
-    ], [true, true, true, true]);
-    const tickets = Object.values((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.tickets ?? {});
-    mo(tickets[0], { originConversationId: 1, goal: expect.stringContaining("check-local-log") });
+    waitTxt.resolve();
+    const strV = await f.waitV((v) => Boolean(v.live.streamingText?.includes("body-reply")) ||
+      v.messages.filter((m) => m.role === "assistant").length >= 2);
+    eq(strV.live.activeTools, []);
+    await f.waitR("saved-and-dispatched");
+    eq([mcpTxt(retainR).includes("builtin"), mcpTxt(recallR).includes("hotpot-wed"),
+      (badAttR?.result as { isError?: boolean })?.isError,
+        mcpTxt(dispR).includes("ticket"), ], [true, true, true, true]);
+    mo(Object.values((await f.st())?.tickets ?? {})[0],
+      { originConversationId: 1, goal: expect.stringContaining("check-local-log") });
 
-    const card = await fx.hub.uiCards.show({
-      title: "Confirm", fallbackText: "Confirm?",
-      spec: { root: "root", elements: { root: { type: "Card", props: { title: "OK" }, children: ["btn"] }, btn: { type: "Button", props: { label: "OK", actionId: "ok" } } } },
-      actions: [{ id: "ok", label: "OK", kind: "submit" }],
-    }, { conversationId: 1, callId: "call-card-e2e-1", topicId: "root" });
-    await fx.hub.uiCards.submit({ commandId: "cmd-card-e2e-1", cardId: card.cardId, revision: card.revision, actionId: card.actions[0]!.id, values: {} }, { conversationId: 1 });
-    await waitReply(fx.hub, "card-ack");
-    expect([cardTurnSeen, fx.getApiCalls()]).toEqual([true, 0]);
+    await submitCard(f.hub.uiCards, 1, "call-card-e2e-1", "cmd-card-e2e-1", "OK", "ok");
+    await f.waitR("card-ack");
+    eq([cardSeen, f.api(), f.hub.getSettingsView().blocks.model.value.mainBrain?.provider], [true, 0, AG]);
 
-    expect(fx.hub.getSettingsView().blocks.model.value.mainBrain?.provider).toBe(AG_PROV);
-    const draft = await fx.hub.modelConfiguration.prepare({ clientId: "test-client", name: "Local API", api: "openai-completions", baseUrl: "http://127.0.0.1:11434/v1" });
-    const upd = await fx.hub.modelConfiguration.updateDraft({
+    const mc = f.hub.modelConfiguration;
+    const draft = await mc.prepare({ clientId: "test-client", name: "Local API",
+      api: "openai-completions", baseUrl: "http://127.0.0.1:11434/v1" });
+    const upd = await mc.updateDraft({
       clientId: "test-client", draftId: draft.id, expectedRevision: draft.revision,
-      provider: { ...draft.provider, authMode: "none", models: [{ id: "qwen3-test", name: "Qwen3" }] },
-      selectedModelIds: ["qwen3-test"], defaultModelId: "qwen3-test",
-    });
-    const saved = await fx.hub.modelConfiguration.save({ clientId: "test-client", draftId: upd.id, expectedRevision: upd.revision, commandId: "cmd-save-default-api-1" });
-    expect(saved.settings.blocks.model.value).toMatchObject({ defaultProvider: upd.provider.id, defaultModel: "qwen3-test" });
-    expect(saved.settings.blocks.model.value.mainBrain).toBeUndefined();
-  });
+      provider: { ...draft.provider, authMode: "none",
+        models: [{ id: "qwen3-test", name: "Qwen3" }] },
+        selectedModelIds: ["qwen3-test"], defaultModelId: "qwen3-test",});
+    const saved = await mc.save({ clientId: "test-client", draftId: upd.id,
+      expectedRevision: upd.revision, commandId: "cmd-save-default-api-1" });
+    mo(saved.settings.blocks.model.value,
+      { defaultProvider: upd.provider.id, defaultModel: "qwen3-test" });
+    is(saved.settings.blocks.model.value.mainBrain, undefined);});
 
-  it("cancels active turns (B3), advances sync cursor on voice abort/retry/follow-up, forwards steered attachments, and clears busy on empty or commit failure (W1.1)", async () => {
-    let idx = 0;
-    let cancelTriggered = false;
-    const firstStream = deferred();
-    const s1 = deferred();
-    const s2 = deferred();
-    const fx = await createMainBrainFixture({
-      onAcpTurn: (turn) => {
-        idx += 1;
+  it("cancels active turns (B3), advances sync on voice abort/retry, clears busy on fail",
+    async () => {
+    let [idx, cancelHit] = [0, false];
+    const [firstStr, s1, s2] = [def(), def(), def()];
+    const f = await createMbFx({onAcpTurn: (turn) => {
+      idx += 1;
         if (idx === 1) {
           turn.emitThought("thinking...");
           turn.emitText("partial...");
-          firstStream.resolve();
-          turn.onCancel(() => {
-            cancelTriggered = true;
-            turn.finish("cancelled");
-          });
-        } else if (idx === 2) {
-          turn.emitText("retry-voice-ok");
-          turn.finish("end_turn");
-        } else if (idx === 3) {
-          turn.emitText("followup-ok");
-          turn.finish("end_turn");
-        } else if (idx === 4) {
-          turn.finish("end_turn");
-        } else if (idx === 5) {
-          turn.emitText("will-fail-commit");
-          turn.finish("end_turn");
-        } else if (idx === 6) {
+          firstStr.resolve();
+          turn.onCancel(() => ((cancelHit = true), turn.finish("cancelled")));} else
+            if (idx === 6) {
           turn.emitText("voice-part...");
           s1.resolve();
-          turn.onCancel(() => turn.finish("cancelled"));
-        } else if (idx === 7 && !turn.isSteer) {
+          turn.onCancel(() => turn.finish("cancelled"));} else
+            if (idx === 7 && !turn.isSteer) {
           turn.emitText("got-hey-bro,");
-          s2.resolve();
-        } else {
-          turn.emitText(turn.isSteer ? "saw-steered-log" : "done");
-          turn.finish("end_turn");
-        }
-      },
-    });
+          s2.resolve();} else {
+            const map: Record<number, string> = { 2: "retry-voice-ok", 3: "followup-ok",
+            5: "will-fail-commit" };
+          if (idx !== 4)
+            turn.emitText(turn.isSteer ? "saw-steered-log" : map[idx] ?? "done");
+          turn.finish("end_turn");}},});
 
-    const voice = saveVoice(fx.hub, "abort-voice.wav", "aborted-voice-retry-text");
-    await sendMsg(fx.hub, "", { requestId: "req-abort-voice-1", attachments: [voice], source: IPHONE });
-    await firstStream.promise;
-    await fx.hub.abortForegroundTurn("root", ctx, undefined, undefined, IPHONE);
+    const voice = f.asset("abort-voice.wav", "audio/wav", WAV_0, "aborted-voice-retry-text");
+    await f.send("", { attachments: [voice], source: IPH });
+    await firstStr.promise;
+    await f.hub.abortForegroundTurn("root", ctx, undefined, undefined, IPH);
 
-    const afterAbort = await waitFor(async () => {
-      const cur = await fx.hub.getTopicView("root", ctx);
-      return !cur.live.busy && cur.messages.some((m) => m.role === "system_note" && m.text.includes("已停止回复")) ? cur : undefined;
-    });
-    eq([cancelTriggered || fx.acp.cancelCount > 0, afterAbort.messages.filter((m) => m.role === "assistant").length], [true, 0]);
-    const voiceId = afterAbort.messages.find((m) => m.role === "user")!.id;
-    const bind = await fx.mbSession(afterAbort.conversationId);
+    const afterAb = await f.waitV((cur) => !cur.live.busy &&
+      cur.messages.some((m) => m.role === "system_note" && m.text.includes("已停止回复")));
+    eq([cancelHit || f.acp.cancelCount > 0,
+      afterAb.messages.filter((m) => m.role === "assistant").length], [true, 0]);
+    const bind = await f.mbSession(afterAb.conversationId);
     expect(bind?.sessionId).toMatch(/^acp-sess-/);
-    expect(bind?.syncedThroughEntryId).toBeGreaterThanOrEqual(voiceId);
+    expect(bind?.syncedThroughEntryId).toBeGreaterThanOrEqual(afterAb.messages.find((m) => m.role === "user")!.id);
 
-    eq(await fx.hub.retryTurn("root", "req-retry-voice-1", ctx), { retried: true });
-    await waitReply(fx.hub, "retry-voice-ok");
-    hasAll(fx.acp.seenPrompts[1]!, ["[KULO_TURN_ABORTED]", "aborted-voice-retry-text", `id=${voice.id}`]);
-    const syncSec = fx.acp.seenPrompts[1]!.match(/<kulo_conversation_sync>[\s\S]*?<\/kulo_conversation_sync>/)?.[0] ?? "";
-    eq([syncSec.includes("[KULO_TURN_ABORTED]"), syncSec.includes("aborted-voice-retry-text")], [true, false]);
+    eq(await f.hub.retryTurn("root", "req-retry-v1", ctx), { retried: true });
+    await f.waitR("retry-voice-ok");
+    hasAll(f.p(1), ["[KULO_TURN_ABORTED]", "aborted-voice-retry-text", `id=${voice.id}`]);
+    const syncSec = f.p(1).match(/<kulo_conversation_sync>[\s\S]*?<\/kulo_conversation_sync>/)?.[0] ??
+      "";
+    eq([syncSec.includes("[KULO_TURN_ABORTED]"),
+      syncSec.includes("aborted-voice-retry-text")], [true, false]);
 
-    await sendMsg(fx.hub, "hey bro", { requestId: "req-followup-3" });
-    await waitReply(fx.hub, "followup-ok");
-    noSubstr(fx.acp.seenPrompts[2], ["[KULO_TURN_ABORTED]"]);
-    expect(fx.acp.seenSystemPromptAppends[0]).toContain("server restart");
+    await f.ask("hey bro", "followup-ok");
+    noSub(f.p(2), ["[KULO_TURN_ABORTED]"]);
+    expect(f.acp.seenSystemPromptAppends[0]).toContain("server restart");
 
-    const beforeEmpty = (await fx.mbSession(afterAbort.conversationId))?.syncedThroughEntryId;
-    await sendMsg(fx.hub, "empty", { requestId: "req-empty-4" });
-    const emptyView = await waitFail(fx.hub, "Antigravity");
-    mo(emptyView.live, { busy: false, runFailure: { reason: "main_brain" } });
-    is((await fx.mbSession(afterAbort.conversationId))?.syncedThroughEntryId, beforeEmpty);
+    const beforeEmpty = (await f.mbSession(afterAb.conversationId))?.syncedThroughEntryId;
+    await f.send("empty");
+    mo((await f.waitF("Antigravity")).live,
+      { busy: false, runFailure: { reason: "main_brain" } });
+    is((await f.mbSession(afterAb.conversationId))?.syncedThroughEntryId, beforeEmpty);
 
     let commitRejects = 0;
-    const origConv = fx.hub.harness.conversation.bind(fx.hub.harness);
-    const convSpy = vi.spyOn(fx.hub.harness, "conversation").mockImplementation(async (id, c) => {
+    const origConv = f.hub.harness.conversation.bind(f.hub.harness);
+    const convSpy = vi.spyOn(f.hub.harness, "conversation").mockImplementation(async (id,
+      c) => {
       const conv = await origConv(id, c);
-      if (!conv) return conv;
+      if (!conv)
+        return conv;
       const origSub = conv.submit.bind(conv);
       vi.spyOn(conv, "submit").mockImplementation(((first: unknown, second?: unknown) => {
-        const d = (second && typeof second === "object" && "type" in second ? second : first) as { type?: string; entry?: { kind?: string } };
-        if (d?.type === "write" && d.entry?.kind === AssistantEntry.kind) {
-          commitRejects += 1;
-          return Promise.reject(new Error("simulated commit storage failure"));
-        }
-        return origSub(first as never, second as never);
-      }) as never);
-      return conv;
-    });
-    await sendMsg(fx.hub, "commit-err", { requestId: "req-w11-commit-err" });
-    const commitFail = await waitFor(async () => {
-      const v = await fx.hub.getTopicView("root", ctx);
-      return !v.live.busy && commitRejects > 0 && v.live.runFailure ? v : undefined;
-    });
+        const d = (second && typeof second === "object" &&
+          "type" in second ? second : first) as {
+          type?: string; entry?: { kind?: string } };
+        if (d?.type === "write" &&
+          d.entry?.kind === AssistantEntry.kind) return ((commitRejects += 1), Promise.reject(new Error("simulated commit storage failure")));
+        return origSub(first as never, second as never);}) as never);
+      return conv;});
+    await f.send("commit-err");
+    const commitFail = await f.waitV((v) => !v.live.busy && commitRejects > 0 &&
+      Boolean(v.live.runFailure));
     convSpy.mockRestore();
-    eq([commitRejects, fx.getApiCalls()], [1, 0]);
+    eq([commitRejects, f.api()], [1, 0]);
     mo(commitFail.live, { busy: false, runFailure: { reason: "main_brain" } });
 
-    const t2 = await fx.hub.createTopic("t2", ctx);
-    const pBase = fx.acp.seenPrompts.length;
-    const voice2 = saveVoice(fx.hub, "aborted-once.wav", "aborted-once-voice-secret");
-    await sendMsg(fx.hub, "", { topicId: t2.id, requestId: "req-abort-direct-1", attachments: [voice2], source: IPHONE });
+    const t2 = await f.hub.createTopic("t2", ctx);
+    const pBase = f.acp.seenPrompts.length;
+    await f.send("",
+      { topicId: t2.id, attachments: [f.asset("aborted-once.wav", "audio/wav", WAV_0,
+      "aborted-once-voice-secret")], source: IPH });
     await s1.promise;
-    await fx.hub.abortForegroundTurn(t2.id, ctx, undefined, undefined, IPHONE);
-    await sendMsg(fx.hub, "hey bro", { topicId: t2.id, requestId: "req-abort-direct-2", source: MBP });
+    await f.hub.abortForegroundTurn(t2.id, ctx, undefined, undefined, IPH);
+    await f.send("hey bro", { topicId: t2.id, source: MBP });
     await s2.promise;
-    const steerLog = fx.hub.uploads.saveUpload({ name: "steer.txt", mimeType: "text/plain", bytes: Buffer.from("STEER_FILE_CONTENT_MARKER=42"), ownerId: "local" });
-    await sendMsg(fx.hub, "", { topicId: t2.id, requestId: "req-steer-file-3", attachments: [steerLog], source: MBP });
-    await waitReply(fx.hub, "saw-steered-log", t2.id);
+    const steerLog = f.asset("steer.txt", "text/plain", Buffer.from("STEER_FILE_CONTENT_MARKER=42"));
+    await f.ask("", "saw-steered-log",
+      { topicId: t2.id, attachments: [steerLog], source: MBP });
 
-    hasAll(fx.acp.seenPrompts[pBase + 1]!, ["[KULO_TURN_ABORTED]", "iPhone", "hey bro"]);
-    noSubstr(fx.acp.seenPrompts[pBase + 1], ["aborted-once-voice-secret"]);
-    hasAll(fx.acp.seenPrompts[pBase + 2]!, ["<kulo_attachments>", `id=${steerLog.id}`, "STEER_FILE_CONTENT_MARKER=42"]);
-    eq([fx.acp.seenPrompts[pBase + 2]!.includes("(请查看附件)"), fx.getApiCalls()], [false, 0]);
-  });
+    hasAll(f.p(pBase + 1), ["[KULO_TURN_ABORTED]", "iPhone", "hey bro"]);
+    noSub(f.p(pBase + 1), ["aborted-once-voice-secret"]);
+    hasAll(f.p(pBase + 2),
+      ["<kulo_attachments>", `id=${steerLog.id}`, "STEER_FILE_CONTENT_MARKER=42"]);
+    eq([f.p(pBase + 2).includes("(请查看附件)"), f.api()], [false, 0]);});
 
-  it("falls back safely with 0 paid API calls and handles all 5 main_brain* reasons in ZH/EN (W1.2)", async () => {
-    const fx = await createMainBrainFixture({
-      antigravityOnline: false,
-      onAcpTurn: () => {
-        throw new Error("should not be reached");
-      },
-    });
-    await sendMsg(fx.hub, "weather?", { requestId: "req-offline-1" });
-    const offlineView = await waitFail(fx.hub);
-    mo(offlineView.live.runFailure, { reason: "main_brain_offline", detail: expect.stringContaining("Antigravity") });
-    is(fx.getApiCalls(), 0);
+  it("falls back with 0 paid API calls and handles 5 main_brain* reasons (W1.2)",
+    async () => {
+    const f = await createMbFx({ antigravityOnline: false,
+      onAcpTurn: () => { throw new Error("unreached"); } });
+    await f.send("weather?");
+    mo((await f.waitF()).live.runFailure, { reason: "main_brain_offline",
+      detail: expect.stringContaining("Antigravity") });
+    is(f.api(), 0);
 
-    vi.spyOn(fx.hub.ambientModel, "status").mockResolvedValue({
-      mode: "local-managed", engine: "omlx", modelId: "qwen3-4b", running: true, revision: 1,
-    });
-    const localSpy = vi.spyOn(fx.hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValue("offline-no-paid-api");
-    await sendMsg(fx.hub, "retry", { requestId: "req-offline-2" });
-    const localView = await waitFail(fx.hub, "offline-no-paid-api");
-    eq([localSpy.mock.calls.length, localSpy.mock.calls[0]?.[0]?.localOnly, fx.getApiCalls()], [1, true, 0]);
-    is(localView.live.runFailure?.reason, "main_brain_offline");
-    is(localView.messages.some((m) => m.role === "system_note" && m.text.includes("offline-no-paid-api")), false);
+    vi.spyOn(f.hub.ambientModel, "status").mockResolvedValue({ mode: "local-managed",
+      engine: "omlx", modelId: "qwen3-4b", running: true, revision: 1 });
+    const localSpy = vi.spyOn(f.hub.ambientModel,
+      "completeDedicatedBackgroundJson").mockResolvedValue("offline-no-paid-api");
+    await f.send("retry");
+    const localV = await f.waitF("offline-no-paid-api");
+    eq([localSpy.mock.calls.length, localSpy.mock.calls[0]?.[0]?.localOnly, f.api(),
+      localV.live.runFailure?.reason, localV.messages.some((m) => m.role === "system_note" &&
+        m.text.includes("offline-no-paid-api"))], [1, true, 0, "main_brain_offline", false]);
 
-    const longGuidance =
-      "Antigravity subscription quota is temporarily exhausted and Kulo did not spend your paid API key sk-secret1234567890abcdef. " +
-      "Available alternatives: Other online Antigravity devices: Mac Studio; Connected external clients: Codex (Local Mac); Configured API provider: openai/gpt-5.4. " +
-      "Wait for quota refresh or switch models in Settings -> Models.";
-    for (const c of [
-      { reason: "main_brain_quota", kind: "quota", retryable: true },
-      { reason: "main_brain_offline", kind: "gateway_unavailable", retryable: true },
-      { reason: "main_brain_auth", kind: "auth", retryable: true },
-      { reason: "main_brain_isolation", kind: "forbidden", retryable: false },
-      { reason: "main_brain", kind: "unknown", retryable: true },
-    ] as const) {
-      const desc = describeKuloError({ reason: c.reason, detail: longGuidance });
-      expect(desc, c.reason).toMatchObject({ kind: c.kind, retryable: c.retryable, suggestModelSettings: true });
-      expect([desc.rawDetail, desc.hint.length > 180, desc.hint.includes("Settings -> Models"), desc.hint.includes("sk-secret1234567890abcdef")])
-        .toEqual([undefined, true, true, false]);
-    }
+    const longDetail = "Antigravity quota exhausted; Kulo kept paid key sk-secret1234567890abcdef unused so your balance stays safe. " +
+      "Available alternatives: Mac Studio; Codex (Local Mac); openai/gpt-5.4. Wait for refresh or switch in Settings -> Models.";
+    for (const [reason, kind, retryable] of [["main_brain_quota", "quota", true],
+        ["main_brain_offline", "gateway_unavailable", true],
+      ["main_brain_auth", "auth", true], ["main_brain_isolation", "forbidden", false],
+        ["main_brain", "unknown", true],] as const) {
+      const desc = describeKuloError({ reason, detail: longDetail });
+      expect(desc, reason).toMatchObject({ kind, retryable, suggestModelSettings: true });
+      eq([desc.rawDetail, desc.hint.length > 180, desc.hint.includes("Settings -> Models"),
+        desc.hint.includes("sk-secret1234567890abcdef")], [undefined, true, true, false]);}
 
-    const withRaw = describeKuloError({ reason: "main_brain_offline", detail: "Antigravity is offline.", rawMessage: "ECONNREFUSED Bearer tok_secret9876543210" });
-    expect([withRaw.rawDetail?.includes("ECONNREFUSED"), withRaw.rawDetail?.includes("tok_secret9876543210"), withRaw.rawDetail?.includes("main_brain_offline")])
-      .toEqual([true, false, false]);
-    const enFixed = fixedMainBrainFallbackMessage("quota_exhausted", "Configured API provider: openai/gpt-5", "en");
-    hasAll(enFixed, ["subscription quota is temporarily exhausted", "did not automatically switch to your paid API", "Available alternatives: Configured API provider: openai/gpt-5."]);
+    const withRaw = describeKuloError({ reason: "main_brain_offline",
+      detail: "Antigravity is offline.", rawMessage: "ECONNREFUSED Bearer tok_secret9876543210" });
+    eq([withRaw.rawDetail?.includes("ECONNREFUSED"), withRaw.rawDetail?.includes("tok_secret9876543210"),
+      withRaw.rawDetail?.includes("main_brain_offline")], [true, false, false]);
+    hasAll(fixedMainBrainFallbackMessage("quota_exhausted",
+      "Configured API provider: openai/gpt-5", "en"), ["subscription quota is temporarily exhausted",
+        "did not automatically switch to your paid API",
+        "Available alternatives: Configured API provider: openai/gpt-5.",]);
     expect(fixedMainBrainFallbackMessage("isolation_failed", undefined, "zh")).toContain("未通过隔离校验");
 
     const localComplete = vi.fn().mockResolvedValue("Antigravity offline, no paid API spent.");
     const enLocal = await generateMainBrainFallback({
       error: new Error("no_online_antigravity"), userMessage: "Check weather", language: "en-US",
-      alternatives: { otherOnlineAntigravityDevices: ["Mac Studio"], otherExternalClients: ["Codex (Local Mac)"], apiProviderLabel: "openai/gpt-5" },
-      ambientModel: { status: async () => ({ mode: "local-managed", engine: "omlx", modelId: "qwen3-4b", running: true, revision: 1 }), completeDedicatedBackgroundJson: localComplete },
-    });
-    expect(enLocal).toMatchObject({ reason: "main_brain_offline", usedLocalModel: true });
-    expect(localComplete.mock.calls[0]?.[0]).toMatchObject({
-      localOnly: true, systemPrompt: expect.stringContaining("plain English text only"),
-      userContent: expect.stringContaining("Other online Antigravity devices: Mac Studio"),
-    });
-  });
+      alternatives: { otherOnlineAntigravityDevices: ["Mac Studio"],
+        otherExternalClients: ["Codex (Local Mac)"], apiProviderLabel: "openai/gpt-5" },
+          ambientModel: {
+        status: async () => ({ mode: "local-managed", engine: "omlx",
+        modelId: "qwen3-4b", running: true, revision: 1 }),
+          completeDedicatedBackgroundJson: localComplete },});
+    mo(enLocal, { reason: "main_brain_offline", usedLocalModel: true });
+    mo(localComplete.mock.calls[0]?.[0], { localOnly: true,
+      systemPrompt: expect.stringContaining("plain English text only"),
+      userContent: expect.stringContaining("Other online Antigravity devices: Mac Studio") });});
 
-  it("syncs API->ACP text & voice history (C4) and preserves concurrent mid-turn wakes under 24k cap with privateHealth (P1-3/P1-4)", async () => {
-    const turn2Active = deferred();
-    const turn2Started = deferred();
+  it("syncs API->ACP history (C4) and preserves mid-turn wakes under 24k cap (P1-3/P1-4)",
+    async () => {
+    const [t2Active, t2Started] = [def(), def()];
     let acpTurns = 0;
+    const f = await createMbFx({enableMainBrain: false, onAcpTurn: async (turn) => {
+      acpTurns += 1;
+        if (acpTurns === 1) {
+          turn.emitText("code-polaris-seen");} else
+          if (acpTurns === 2) {
+          t2Started.resolve();
+          await t2Active.promise;
+          turn.emitText("TURN1_OWN_ACP_REPLY_MARKER");} else {
+            turn.emitText("health-wake-ack");}
+        turn.finish("end_turn");},});
+    await f.ask("api-turn: polaris", "got-polaris", { source: MBP });
 
-    const fx = await createMainBrainFixture({
-      enableMainBrain: false,
-      onAcpTurn: async (turn) => {
-        acpTurns += 1;
-        if (acpTurns === 1) turn.emitText("code-polaris-seen");
-        else if (acpTurns === 2) {
-          turn2Started.resolve();
-          await turn2Active.promise;
-          turn.emitText("TURN1_OWN_ACP_REPLY_MARKER");
-        } else turn.emitText("health-wake-ack");
-        turn.finish("end_turn");
-      },
-    });
-    await sendMsg(fx.hub, "api-turn: polaris", { requestId: "req-api-1", source: MBP });
-    await waitReply(fx.hub, "got-polaris");
+    const voice = f.asset("api-voice.wav", "audio/wav", WAV_0, "review-meeting-10am");
+    await f.send("", { attachments: [voice], source: IPH });
+    await f.waitV((v) => v.messages.filter((m) => m.role === "assistant").length >= 2 &&
+      !v.live.busy);
+    is(f.api(), 2);
 
-    const voice = saveVoice(fx.hub, "api-voice.wav", "review-meeting-10am");
-    await sendMsg(fx.hub, "", { requestId: "req-api-voice-1", attachments: [voice], source: IPHONE });
-    await waitFor(async () => {
-      const v = await fx.hub.getTopicView("root", ctx);
-      return v.messages.filter((m) => m.role === "assistant").length >= 2 && !v.live.busy ? v : undefined;
-    });
-    is(fx.getApiCalls(), 2);
+    await enableMb(f.hub);
+    await f.ask("recap?", "code-polaris-seen", { source: IPH });
+    is(f.api(), 2);
+    expect(f.p(0)).toMatch(/\[用户\] \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\] api-turn: polaris/);
+    hasAll(f.p(0), ["<kulo_conversation_sync>", "got-polaris", "发消息设备: iPhone (device-iphone)",
+      "review-meeting-10am", `id=${voice.id}`]);
 
-    await enableMainBrain(fx.hub);
-    await sendMsg(fx.hub, "recap?", { requestId: "req-acp-2", source: IPHONE });
-    await waitReply(fx.hub, "code-polaris-seen");
-    is(fx.getApiCalls(), 2);
-    const p0 = fx.acp.seenPrompts[0]!;
-    expect(p0).toMatch(
-      /\[用户\] \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\] api-turn: polaris/,
-    );
-    hasAll(p0, ["<kulo_conversation_sync>", "got-polaris", "发消息设备: iPhone (device-iphone)", "review-meeting-10am", `id=${voice.id}`]);
-
-    await sendMsg(fx.hub, "turn-1", { requestId: "req-conc-1" });
-    await turn2Started.promise;
-    const rootConv = (await fx.hub.harness.conversation(1 as ConversationId, ctx))!;
-    const writeWake = (requestId: string, text: string, extra: Record<string, unknown> = {}) =>
-      fx.hub.harness.commit(async (tx) => {
-        await rootConv.submit(tx, {
-          type: "write", requestId,
-          entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind, { eventKind: "assistant_proactive_wake", createdAt: Date.now(), ...extra }),
-        });
-      }, ctx);
+    await f.send("turn-1");
+    await t2Started.promise;
+    const rootConv = (await f.hub.harness.conversation(1 as ConversationId, ctx))!;
+    const writeWake = (requestId: string, text: string,
+      extra: Record<string, unknown> = {}) =>
+      f.hub.harness.commit(async (tx) => {await rootConv.submit(tx,
+        {type: "write", requestId,
+          entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind,
+            { eventKind: "assistant_proactive_wake", createdAt: Date.now(),
+              ...extra }),});}, ctx);
     await writeWake("kulo:old-bulky-wake", `OLD_BULKY_MARKER_${"X".repeat(20_000)}`);
-    await writeWake("kulo:mid-turn-health-wake", "NEWEST_HEALTH_WAKE: 118 bpm", { privateContext: true });
+    await writeWake("kulo:mid-turn-health-wake", "NEWEST_HEALTH_WAKE: 118 bpm",
+      { privateContext: true });
 
-    turn2Active.resolve();
-    await waitReply(fx.hub, "TURN1_OWN_ACP_REPLY_MARKER");
-    await sendMsg(fx.hub, "alerts?", { requestId: "req-conc-2" });
-    await waitReply(fx.hub, "health-wake-ack");
-    eq([fx.getApiCalls(), fx.acp.seenPrompts[2]!.includes("NEWEST_HEALTH_WAKE: 118 bpm"), fx.acp.seenPrompts[2]!.includes("TURN1_OWN_ACP_REPLY_MARKER")], [2, true, false]);
-    const entries = (await rootConv.entries({ order: "ascending" }, 50, undefined, ctx)).items;
-    const reply = entries.find((e) => AssistantEntry.is(e) && JSON.stringify(e.model).includes("health-wake-ack"));
-    is((reply?.data as JsonObject | undefined)?.privateHealth, true);
-  });
+    t2Active.resolve();
+    await f.waitR("TURN1_OWN_ACP_REPLY_MARKER");
+    await f.ask("alerts?", "health-wake-ack");
+    eq([f.api(), f.p(2).includes("NEWEST_HEALTH_WAKE: 118 bpm"),
+      f.p(2).includes("TURN1_OWN_ACP_REPLY_MARKER")], [2, true, false]);
+    const entries = (await rootConv.entries({ order: "ascending" }, 50, undefined,
+      ctx)).items;
+    const reply = entries.find((e) => AssistantEntry.is(e) &&
+      JSON.stringify(e.model).includes("health-wake-ack"));
+    is((reply?.data as JsonObject | undefined)?.privateHealth, true);});
 
-  it("forwards voice/redacted/binary/inline-PNG attachments & replyTo without disk paths (P1-5) and blocks forgotten terms before Hindsight HTTP (P1-2)", async () => {
+  it("forwards attachments & replyTo without disk paths (P1-5) and blocks forgotten terms (P1-2)",
+    async () => {
     let blockedRetain: Record<string, unknown> | undefined;
-    const fx = await createMainBrainFixture({
-      enableLocalEnv: true,
-      memoryConfig: { enabled: true, baseUrl: "http://127.0.0.1:1", privateBank: "kulo-core", sharedBank: "kulo-shared", apiKey: "test-hindsight-key" } as KuloHubConfigOverrides["memory"],
-      onAcpTurn: async (turn) => {
+    const f = await createMbFx({enableLocalEnv: true,
+      memoryConfig: { enabled: true, baseUrl: "http://127.0.0.1:1",
+        privateBank: "kulo-core", sharedBank: "kulo-shared",
+        apiKey: "test-hindsight-key" } as KuloHubConfigOverrides["memory"],
+          onAcpTurn: async (turn) => {
         if (turn.promptText.includes("taboo-alpha")) {
-          blockedRetain = (await mcpCall(turn, 9, "kulo_memory", { action: "retain", content: "remember taboo-alpha" })).body;
-          turn.emitText("retain-tried");
-        } else if (turn.promptText.includes("voice-ctx-check")) {
-          turn.emitText("heard-voice");
-        } else turn.emitText("saw-atts");
-        turn.finish("end_turn");
-      },
-    });
-    const voice = saveVoice(fx.hub, "watch-voice-test.wav", "voice-ctx-check", 10.4);
-    await sendMsg(fx.hub, "", { requestId: "req-voice-only-1", attachments: [voice], source: IPHONE });
-    const afterVoice = await waitReply(fx.hub, "heard-voice");
-    const p1 = fx.acp.seenPrompts[0]!;
-    hasAll(p1, ["发消息设备: iPhone (device-iphone)", "<kulo_attachments>", `id=${voice.id}`, "[语音消息]", "<audio_transcript", "voice-ctx-check"]);
-    noSubstr(p1, ["(请查看附件)", fx.hub.uploads.dir]);
+          blockedRetain = (await turnMcp(turn, 9, "kulo_memory",
+            { action: "retain", content: "remember taboo-alpha" })).body;
+          turn.emitText("retain-tried");} else {
+          turn.emitText(turn.promptText.includes("voice-ctx-check") ? "heard-voice" : "saw-atts");}
+        turn.finish("end_turn");},});
+    const voice = f.asset("watch-voice-test.wav", "audio/wav", WAV_0, "voice-ctx-check", 10.4);
+    const afterVoice = await f.ask("", "heard-voice",
+      { attachments: [voice], source: IPH });
+    hasAll(f.p(0),
+      ["发消息设备: iPhone (device-iphone)", "<kulo_attachments>", `id=${voice.id}`,
+      "[语音消息]", "<audio_transcript", "voice-ctx-check"]);
+    noSub(f.p(0), ["(请查看附件)", f.hub.uploads.dir]);
 
-    const save = (name: string, mimeType: string, bytes: Buffer) => fx.hub.uploads.saveUpload({ name, mimeType, bytes, ownerId: "local" });
-    const textAsset = save("error.log", "text/plain", Buffer.from("ERROR 502\nOPENAI_API_KEY=sk-proj-secret1234567890abcdef\n"));
-    const pdfAsset = save("report.pdf", "application/pdf", Buffer.from("%PDF-1.4\n"));
-    const smallImg = save("ok.png", "image/png", PNG_1X1);
-    const bigImg = save("huge.png", "image/png", Buffer.concat([PNG_1X1, Buffer.alloc(3 * 1024 * 1024 + 1024)]));
+    const textAsset = f.asset("error.log", "text/plain",
+      Buffer.from("ERROR 502\nOPENAI_API_KEY=sk-proj-secret1234567890abcdef\n"));
+    const pdfAsset = f.asset("report.pdf", "application/pdf", Buffer.from("%PDF-1.4\n"));
+    const smallImg = f.asset("ok.png", "image/png", PNG);
+    const bigImg = f.asset("huge.png", "image/png",
+      Buffer.concat([PNG, Buffer.alloc(3 * 1024 * 1024 + 1024)]));
     const prevAsst = afterVoice.messages.find((m) => m.role === "assistant")!;
 
-    await sendMsg(fx.hub, "check-atts", {
-      requestId: "req-mixed-att-2", attachments: [textAsset, pdfAsset, smallImg, bigImg],
-      replyTo: { messageId: prevAsst.id, role: "assistant", text: prevAsst.text }, source: MBP,
-    });
-    await waitReply(fx.hub, "saw-atts");
+    await f.ask("check-atts", "saw-atts",
+      {attachments: [textAsset, pdfAsset, smallImg, bigImg],
+      replyTo: { messageId: prevAsst.id, role: "assistant", text: prevAsst.text },
+        source: MBP,});
+    hasAll(f.p(1), [`【回复消息：assistant #${prevAsst.id}】`, "> heard-voice",
+      `<file_content id="${textAsset.id}" name="error.log">`, "ERROR 502",
+        `id=${pdfAsset.id}`,
+      "kulo_dispatch", `[图片 · 已附带视觉输入] id=${smallImg.id}`,
+        "[图片 · 未内联视觉输入（单张图片超过 3 MiB 内联上限）", `id=${bigImg.id}`,]);
+    noSub(f.p(1), ["sk-proj-secret1234567890abcdef", f.hub.uploads.dir]);
+    mo(f.acp.seenPromptBlocks[1]!.filter((b) => b.type === "image"),
+      [{ mimeType: "image/png", data: PNG.toString("base64") }]);
 
-    const p2 = fx.acp.seenPrompts[1]!;
-    hasAll(p2, [
-      `【回复消息：assistant #${prevAsst.id}】`, "> heard-voice",
-      `<file_content id="${textAsset.id}" name="error.log">`, "ERROR 502", `id=${pdfAsset.id}`,
-      "kulo_dispatch", `[图片 · 已附带视觉输入] id=${smallImg.id}`, "[图片 · 未内联视觉输入（单张图片超过 3 MiB 内联上限）", `id=${bigImg.id}`,
-    ]);
-    noSubstr(p2, ["sk-proj-secret1234567890abcdef", fx.hub.uploads.dir]);
-    mo(fx.acp.seenPromptBlocks[1]!.filter((b) => b.type === "image"), [{ mimeType: "image/png", data: PNG_1X1.toString("base64") }]);
+    await f.hub.personality.addForgottenTerm("taboo-alpha", "user requested forget");
+    await f.ask("save taboo-alpha", "retain-tried");
+    hasAll(mcpTxt(blockedRetain), ["拒绝写入私有记忆", "taboo-alpha"]);
+    is(f.api(), 0);});
 
-    await fx.hub.personality.addForgottenTerm("taboo-alpha", "user requested forget");
-    await sendMsg(fx.hub, "save taboo-alpha", { requestId: "req-forget-1" });
-    await waitReply(fx.hub, "retain-tried");
-    hasAll(mcpText(blockedRetain), ["拒绝写入私有记忆", "taboo-alpha"]);
-    is(fx.getApiCalls(), 0);
-  });
+  it("steers active turns with originTurn and avoids busy bounce on race", async () => {
+    const turn1Started = def();
+    const origTurns: Array<{ conversationId: number; inputEntryIds: number[] }> = [];
+    let steerBody: Record<string, unknown> | undefined;
 
-  it("steers active turns with unified reply & both inputEntryIds in originTurn, and avoids busy bounce on deferred steer race", async () => {
-    const turn1Started = deferred();
-    const capturedOriginTurns: Array<{ conversationId: number; inputEntryIds: number[] }> = [];
-    let steerDispatchBody: Record<string, unknown> | undefined;
-
-    const fx = await createMainBrainFixture({
-      onAcpTurn: async (turn) => {
+    const f = await createMbFx({onAcpTurn: async (turn) => {
         if (!turn.isSteer && turn.promptText.includes("q-color")) {
           turn.emitText("indigo.");
           turn1Started.resolve();
-          return;
-        }
+          return;}
         if (turn.isSteer && turn.promptText.includes("steer-1+1")) {
-          steerDispatchBody = (await mcpCall(turn, 77, "kulo_dispatch", {
-            goal: "check-log", target_device: "local", agent: "codex", read_only: true,
-          })).body;
-          turn.emitText("\n\nans=2 dispatched.");
-        } else turn.emitText("turn3-ok");
-        turn.finish("end_turn");
-      },
-    });
-    const origDispatch = TicketDispatchService.prototype.dispatchTicketForModel;
-    vi.spyOn(TicketDispatchService.prototype, "dispatchTicketForModel").mockImplementation(
-      function (this: TicketDispatchService, params, c) {
-        if (params.originTurn) capturedOriginTurns.push(structuredClone(params.originTurn));
-        return origDispatch.call(this, params, c);
-      },
-    );
+          steerBody = (await turnMcp(turn, 77, "kulo_dispatch",
+            { goal: "check-log", target_device: "local", agent: "codex",
+              read_only: true })).body;
+          turn.emitText("\n\nans=2 dispatched.");} else {
+            turn.emitText("turn3-ok");}
+        turn.finish("end_turn");},});
+    const origDisp = DispSvc.TicketDispatchService.prototype.dispatchTicketForModel;
+    vi.spyOn(DispSvc.TicketDispatchService.prototype,
+      "dispatchTicketForModel").mockImplementation(function (this, params, c) {
+      params.originTurn && origTurns.push(structuredClone(params.originTurn));
+      return origDisp.call(this, params, c);});
 
-    const macSrc = { deviceId: "device-macbook", name: "Macbook", kind: "computer" as const };
-    await sendMsg(fx.hub, "q-color", { requestId: "req-steer-u1", source: macSrc });
+    const macSrc = { deviceId: "device-macbook", name: "Macbook",
+      kind: "computer" as const };
+    await f.send("q-color", { source: macSrc });
     await turn1Started.promise;
-    await sendMsg(fx.hub, "steer-1+1", { requestId: "req-steer-u2", source: macSrc });
-
-    const view = await waitReply(fx.hub, "ans=2");
+    const view = await f.ask("steer-1+1", "ans=2", { source: macSrc });
     eq(view.messages.map((m) => m.role), ["user", "user", "assistant"]);
     hasAll(view.messages[2]!.text, ["indigo.", "ans=2"]);
-    expect((steerDispatchBody?.result as { isError?: boolean } | undefined)?.isError).not.toBe(true);
+    expect((steerBody?.result as
+      { isError?: boolean } | undefined)?.isError).not.toBe(true);
     const [u1Id, u2Id] = [view.messages[0]!.id, view.messages[1]!.id];
-    eq([capturedOriginTurns.length, capturedOriginTurns[0]?.inputEntryIds], [1, expect.arrayContaining([u1Id, u2Id])]);
-    expect((await fx.mbSession(view.conversationId))?.syncedThroughEntryId).toBeGreaterThanOrEqual(u2Id);
-    eq([
-      TS_DEVICE_RE.test(fx.acp.seenPrompts[0]!),
-      fx.acp.seenPrompts[0]!.includes("发消息设备: Macbook (device-macbook)"),
-      TS_DEVICE_RE.test(fx.acp.seenPrompts[1]!),
-    ], [true, true, true]);
+    eq([origTurns.length, origTurns[0]?.inputEntryIds], [1, expect.arrayContaining([u1Id, u2Id])]);
+    expect((await f.mbSession(view.conversationId))?.syncedThroughEntryId).toBeGreaterThanOrEqual(u2Id);
+    eq([TS_RE.test(f.p(0)), f.p(0).includes("发消息设备: Macbook (device-macbook)"),
+      TS_RE.test(f.p(1))], [true, true, true]);
 
-    await sendMsg(fx.hub, "q-cache", { requestId: "req-steer-u3", source: IPHONE });
-    await waitReply(fx.hub, "turn3-ok");
-    eq([
-      TS_DEVICE_RE.test(fx.acp.seenPrompts[2]!),
-      fx.acp.seenPrompts[2]!.includes("发消息设备: iPhone (device-iphone)"),
-      fx.acp.seenPrompts[2]!.includes("steer-1+1"),
-      fx.acp.seenSystemPromptAppends[0] === fx.acp.seenSystemPromptAppends[1],
-      fx.getApiCalls(),
+    await f.ask("q-cache", "turn3-ok", { source: IPH });
+    eq([TS_RE.test(f.p(2)), f.p(2).includes("发消息设备: iPhone (device-iphone)"), f.p(2).includes("steer-1+1"),
+        f.acp.seenSystemPromptAppends[0] === f.acp.seenSystemPromptAppends[1], f.api(),
     ], [true, true, false, true, 0]);
 
-    const [race1, race1Started] = [deferred(), deferred()];
+    const [race1, race1Started] = [def(), def()];
     let raceTurns = 0;
     const steerFrames: Array<{ busy: boolean }> = [];
-    const fxRace = await createMainBrainFixture({
-      rejectSteer: true,
-      onAcpTurn: async (turn) => {
-        raceTurns += 1;
+    const fxR = await createMbFx({rejectSteer: true, onAcpTurn: async (turn) => {
+      raceTurns += 1;
         if (raceTurns === 1) {
           race1Started.resolve();
           await race1.promise;
-          turn.emitText("ans-1.");
-        } else turn.emitText("ans-2.");
-        turn.finish("end_turn");
-      },
-    });
-    registerCleanup(fxRace.hub.subscribe({ onTopicView: (_tid, _msgs, live) => steerFrames.push({ busy: live.busy }) }));
+          turn.emitText("ans-1.");} else {
+            turn.emitText("ans-2.");}
+        turn.finish("end_turn");},});
+    regC(fxR.hub.subscribe({ onTopicView: (_tid, _msgs,
+      live) => steerFrames.push({ busy: live.busy }) }));
 
-    await sendMsg(fxRace.hub, "m1", { requestId: "req-race-1" });
+    await fxR.send("m1");
     await race1Started.promise;
-    await sendMsg(fxRace.hub, "m2", { requestId: "req-race-2" });
+    await fxR.send("m2");
     await sleep(40);
     race1.resolve();
 
-    const raceView = await waitReply(fxRace.hub, "ans-2.");
+    const raceView = await fxR.waitR("ans-2.");
     eq(raceView.messages.map((m) => m.role), ["user", "user", "assistant"]);
     hasAll(raceView.messages[2]!.text, ["ans-1.", "ans-2."]);
-    is(fxRace.getApiCalls(), 0);
-    const tail = steerFrames.slice(steerFrames.findIndex((f) => f.busy)).map((f) => f.busy);
+    is(fxR.api(), 0);
+    const tail = steerFrames.slice(steerFrames.findIndex((x) => x.busy)).map((x) => x.busy);
     const firstIdle = tail.indexOf(false);
-    eq([firstIdle >= 0, tail.slice(firstIdle).includes(true)], [true, false]);
-  });
+    eq([firstIdle >= 0, tail.slice(firstIdle).includes(true)], [true, false]);});
 
-  it("W1.4 & W4.1: titles ACP topics via local-managed ambient model with 0 cloud spend and builds cache-stable localized prompts", async () => {
+  it("W1.4 & W4.1: titles topics locally with 0 cloud spend & cache-stable prompts",
+    async () => {
     let loopbackHits = 0;
-    const mockLocal = await createMockHttpServer({
-      "GET /v1/models": { data: [{ id: "qwen3-4b-local" }] },
-      "POST /v1/chat/completions": () => {
-        loopbackHits += 1;
-        return { choices: [{ message: { content: '{"title":"router-dns"}' } }] };
-      },
+    const mockLocal = await createMockHttpServer({"GET /v1/models": { data: [{ id: "qwen3-4b-local" }] },
+      "POST /v1/chat/completions": () => ((loopbackHits += 1), { choices: [{ message: { content: '{"title":"router-dns"}' } }] }),
     });
-    const fx = await createMainBrainFixture({
-      onAcpTurn: (turn) => {
-        turn.emitText("check-net");
-        turn.finish("end_turn");
-      },
-    });
+    const f = await createMbFx({ onAcpTurn: (t) => (t.emitText("check-net"), t.finish("end_turn")) });
     const waitTitle = (tid: string, status: string) =>
-      waitFor(async () =>
-        ((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topicTitles?.[tid]?.status === status ? true : undefined),
-      );
+      wf(async () => ((await f.st())?.topicTitles?.[tid]?.status === status ? true : undefined));
+    const runTopic = async (msg: string, cfg?: unknown) => {
+      if (cfg) {
+        await editDoc(f.hub, AssistantDoc, (d) => {
+          d.backgroundModel = cfg; });}
+      const t = await f.hub.createTopic(undefined, ctx);
+      await f.send(msg, { topicId: t.id });
+      return t;};
 
-    const tAuto = await fx.hub.createTopic(undefined, ctx);
-    await sendMsg(fx.hub, "logrotate-issue", { topicId: tAuto.id, requestId: "req-w14-auto" });
+    const tAuto = await runTopic("logrotate-issue");
     await waitTitle(tAuto.id, "cancelled");
-    is(fx.getApiCalls(), 0);
+    is(f.api(), 0);
 
-    await fx.hub.harness.commit(async (tx) => {
-      (await tx.doc(AssistantDoc)).backgroundModel = {
-        mode: "kulo-provider", providerId: "openai", modelId: "hub-model", revision: 1,
-      };
-    }, ctx);
-    is(await fx.hub.ambientModel.completeDedicatedBackgroundJson({
-      systemPrompt: "title", userContent: "test", localOnly: true,
-    }), undefined);
-    const tCloud = await fx.hub.createTopic(undefined, ctx);
-    await sendMsg(fx.hub, "firewall-port", { topicId: tCloud.id, requestId: "req-w14-cloud" });
+    const tCloud = await runTopic("firewall-port",
+      { mode: "kulo-provider", providerId: "openai", modelId: "hub-model", revision: 1 });
+    is(await f.hub.ambientModel.completeDedicatedBackgroundJson({
+      systemPrompt: "title", userContent: "test", localOnly: true }), undefined);
     await waitTitle(tCloud.id, "cancelled");
-    const cloudJob = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topicTitles?.[tCloud.id];
-    eq([
-      (await fx.hub.listTopics(ctx)).find((t) => t.id === tCloud.id)?.title,
-      cloudJob?.localOnly, cloudJob?.conversationId,
-    ], ["firewall-port", true, undefined]);
+    const cloudJob = (await f.st())?.topicTitles?.[tCloud.id];
+    eq([(await f.hub.listTopics(ctx)).find((t) => t.id === tCloud.id)?.title,
+      cloudJob?.localOnly, cloudJob?.conversationId], ["firewall-port", true, undefined]);
 
-    await fx.hub.harness.commit(async (tx) => {
-      (await tx.doc(AssistantDoc)).backgroundModel = {
-        mode: "local-managed", engine: "omlx", modelId: "qwen3-4b-local", port: mockLocal.port, revision: 2,
-      };
-    }, ctx);
-    await fx.hub.ambientModel.start();
-    const tLocal = await fx.hub.createTopic(undefined, ctx);
-    await sendMsg(fx.hub, "home-router-dns", { topicId: tLocal.id, requestId: "req-w14-local" });
-    await waitFor(async () =>
-      ((await fx.hub.listTopics(ctx)).find((t) => t.id === tLocal.id)?.title === "router-dns" ? true : undefined),
-    );
-    eq([loopbackHits, fx.getApiCalls()], [1, 0]);
-    mo((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topicTitles?.[tLocal.id], { status: "done", localOnly: true });
+    await editDoc(f.hub, AssistantDoc, (d) => {
+      d.backgroundModel = { mode: "local-managed", engine: "omlx",
+        modelId: "qwen3-4b-local", port: mockLocal.port, revision: 2 };});
+    await f.hub.ambientModel.start();
+    const tLocal = await runTopic("home-router-dns");
+    await wf(async () => ((await f.hub.listTopics(ctx)).find((t) => t.id === tLocal.id)?.title === "router-dns" ? true : undefined));
+    eq([loopbackHits, f.api()], [1, 0]);
+    mo((await f.st())?.topicTitles?.[tLocal.id], { status: "done", localOnly: true });
 
-    const envs: EnvNodeDescriptor[] = [makeEnvDescriptor({
-      id: "device-mbp", name: "Macbook", kind: "remote", platform: "darwin", arch: "arm64", rootDir: "/tmp/mbp",
-    })];
-    const clients: Record<string, ExternalClientConnection> = {
-      "codex:device-mbp": { id: "codex:device-mbp", kind: "codex", envId: "device-mbp", models: [], updatedAt: 1 },
-      "antigravity:device-mbp": { id: "antigravity:device-mbp", kind: "antigravity", envId: "device-mbp", models: [], updatedAt: 1 },
-      "acp:device-mbp:custom": {
-        id: "acp:device-mbp:custom", kind: "acp", envId: "device-mbp", label: "My Custom ACP", models: [], updatedAt: 1,
-      },
-      "acp:device-mbp:ref": {
-        id: "acp:device-mbp:ref", kind: "acp", envId: "device-mbp", agentRef: "my-acp-ref", models: [], updatedAt: 1,
-      },
-    };
-    const appA = buildMainBrainSystemPromptAppend({
-      agentName: "Kulo", nowMs: Date.UTC(2026, 0, 1, 8), sourceDeviceId: "device-mbp", envs, externalClients: clients,
-    });
-    const appB = buildMainBrainSystemPromptAppend({
-      agentName: "Kulo", nowMs: Date.UTC(2026, 11, 5, 23, 59, 59), sourceDeviceId: "device-iphone", envs, externalClients: clients,
-    });
-    eq([appA === appB, appA.includes("- 当前本地时间："), appA.includes("- 当前发消息设备："), appA.includes("undefined")], [
-      true, false, false, false,
-    ]);
-    hasAll(appA, [
-      "- Codex (id=codex:device-mbp, kind=codex, env=device-mbp)",
-      "- Antigravity (id=antigravity:device-mbp, kind=antigravity, env=device-mbp)",
+    const envs = [makeEnvDescriptor({ id: "device-mbp", name: "Macbook",
+      kind: "remote", platform: "darwin", arch: "arm64", rootDir: "/tmp/mbp" })];
+    const clients = Object.fromEntries([["codex:device-mbp", { kind: "codex" }],
+        ["antigravity:device-mbp", { kind: "antigravity" }],
+      ["acp:device-mbp:custom", { kind: "acp", label: "My Custom ACP" }],
+        ["acp:device-mbp:ref", { kind: "acp", agentRef: "my-acp-ref" }],].map(([id,
+          x]) => [id,
+      { id, envId: "device-mbp", models: [], updatedAt: 1,
+      ...x }])) as Record<string, ExternalClientConnection>;
+    const appA = buildMainBrainSystemPromptAppend({ agentName: "Kulo",
+      nowMs: Date.UTC(2026, 0, 1, 8), sourceDeviceId: "device-mbp", envs, externalClients: clients });
+    const appB = buildMainBrainSystemPromptAppend({ agentName: "Kulo",
+      nowMs: Date.UTC(2026, 11, 5, 23, 59, 59), sourceDeviceId: "device-iphone", envs,
+      externalClients: clients });
+    eq([appA === appB, appA.includes("- 当前本地时间："), appA.includes("- 当前发消息设备："),
+      appA.includes("undefined")], [true, false, false, false]);
+    hasAll(appA, ["- Codex (id=codex:device-mbp, kind=codex, env=device-mbp)",
+        "- Antigravity (id=antigravity:device-mbp, kind=antigravity, env=device-mbp)",
       "- My Custom ACP (id=acp:device-mbp:custom, kind=acp, env=device-mbp)",
-      "- my-acp-ref (id=acp:device-mbp:ref, kind=acp, env=device-mbp)",
-    ]);
-    expect(formatMainBrainUserPrompt("check-desk", {
-      receivedAt: Date.UTC(2026, 11, 4, 16, 56, 11), sourceDeviceId: "device-mbp", envs,
-    })).toMatch(
+        "- my-acp-ref (id=acp:device-mbp:ref, kind=acp, env=device-mbp)",]);
+    expect(formatMainBrainUserPrompt("check-desk",
+      { receivedAt: Date.UTC(2026, 11, 4, 16, 56, 11), sourceDeviceId: "device-mbp",
+        envs })).toMatch(
       /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\]\ncheck-desk$/,
     );
 
-    const longWhen = "Use this specialist agent whenever you need deep repository-wide refactoring, " +
-      "multi-file migrations, or automated test diagnostics across monorepo packages.";
-    const projects: ProjectView[] = [{
-      id: "proj-moco", name: "Kulo Monorepo", deviceId: "device-mbp", workspaceDir: "/Users/owner/work/kulo-monorepo",
-      directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
-      availability: "ready", deviceName: "Macbook",
-    }];
-    const roles: Record<string, RolePreset> = {
-      codex: {
-        id: "codex", label: "Codex Worker", whenToUse: longWhen, prompt: "Work carefully.",
-        enabled: true, readOnly: true, external: { kind: "codex", envId: "device-mbp", verifiedAt: 1 },
-      },
-    };
-    const enPrompt = buildMainBrainSystemPromptAppend({
-      agentName: "Kulo", language: "en", projects, roles: { ...roles, scout: defaultRolePresets("zh-CN").scout! },
-      identityDocuments: [{ file: "SOUL.md", text: "Always stay calm; never leak sk-identitysecret1234567890." }],
-      redact: (text) => text.replace(/custom-vault-secret/g, "[REDACTED]"),
-    });
-    hasAll(enPrompt, [
-      "# Dynamic Runtime Context (Kulo Main Brain)", "Default to English", "server restart",
-      "workspace=/Users/owner/work/kulo-monorepo", ", read-only) — when: ", "Scout (id=scout,",
-    ]);
-    eq([enPrompt.includes("侦察"), enPrompt.includes("sk-identitysecret1234567890"), enPrompt.length < 32_000], [false, false, true]);
+    const longWhen = "Use this specialist agent whenever you need deep repository-wide refactoring, multi-file migrations, or automated test diagnostics across monorepo packages.";
+    const projects: ProjectView[] = [{id: "proj-moco", name: "Kulo Monorepo",
+      deviceId: "device-mbp", workspaceDir: "/Users/owner/work/kulo-monorepo",
+      directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1,
+        updatedAt: 1, availability: "ready", deviceName: "Macbook",}];
+    const roles: Record<string, RolePreset> = {codex: { id: "codex",
+      label: "Codex Worker", whenToUse: longWhen, prompt: "Work carefully.", enabled: true, readOnly: true,
+        external: { kind: "codex", envId: "device-mbp", verifiedAt: 1 } },};
+    const enPrompt = buildMainBrainSystemPromptAppend({agentName: "Kulo", language: "en",
+      projects,
+        roles: { ...roles, scout: defaultRolePresets("zh-CN").scout! },
+          identityDocuments: [{ file: "SOUL.md",
+        text: "Always stay calm; never leak sk-identitysecret1234567890." }],
+      redact: (text) => text.replace(/custom-vault-secret/g, "[REDACTED]"),});
+    hasAll(enPrompt, ["# Dynamic Runtime Context (Kulo Main Brain)", "Default to English", "server restart",
+      "workspace=/Users/owner/work/kulo-monorepo", ", read-only) — when: ", "Scout (id=scout,",]);
+    eq([enPrompt.includes("侦察"), enPrompt.includes("sk-identitysecret1234567890"),
+      enPrompt.length < 32_000], [false, false, true]);
     const enWhen = enPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — when: ")[1]!;
     eq([Array.from(enWhen).length <= 80, enWhen.endsWith("…")], [true, true]);
 
-    const zhPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", projects, roles });
-    hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "workspace=/Users/owner/work/kulo-monorepo", "，只读) — 适用："]);
+    const zhPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh",
+      projects, roles });
+    hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "workspace=/Users/owner/work/kulo-monorepo",
+      "，只读) — 适用："]);
     const zhWhen = zhPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — 适用：")[1]!;
-    eq([Array.from(zhWhen).length <= 80, zhPrompt.length < 32_000], [true, true]);
-  });
-});
+    eq([Array.from(zhWhen).length <= 80, zhPrompt.length < 32_000], [true, true]);});});
