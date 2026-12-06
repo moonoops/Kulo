@@ -1,26 +1,19 @@
-import { ROOT_CONVERSATION_ID, UserEntry, defineDoc, defineEntry, type EntryRecord, type InputSubmissionDraft, type JsonObject } from "@earendil-works/pi-durable";
 import path from "node:path";
-import {
-  isAutonomousCoordinatorPromptText,
-  isInternalCoordinatorPromptText,
-  type SlotSummary,
-  type SubagentRecord,
-  type TaskBoardRecord,
-  type TicketRecord,
-  type TicketStatus,
-  type TopicSummary,
-  type WorkerReportState,
-} from "@kulo/protocol";
-import { hasPendingWorkspaceApply } from "./ticket-card-view.js";
+import * as D from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { kset, safeInt, vals } from "./capability-helpers.js";
+import { compact, isRecord } from "./core/validation.js";
+import { cloneDurable as clone, hasPendingWorkspaceApply as hasApply } from "./ticket-card-view.js";
 
 export { hasPendingWorkspaceApply, listSortedTicketCards, toTicketCardView } from "./ticket-card-view.js";
 
-export type ProcessedCommandEntry = {
-  ticketId: string;
-  action: string;
-  at: number;
-};
-
+type Rec<V = string> = Record<string, V>;
+type T = P.TicketRecord;
+type S = KuloDurableState;
+type RS = Readonly<S>;
+type RT = Readonly<T>;
+type E = D.EntryRecord;
+export type ProcessedCommandEntry = { ticketId: string; action: string; at: number };
 export type TopicTitleJob = {
   status: "pending" | "done" | "failed" | "cancelled";
   fallbackTitle: string;
@@ -32,815 +25,362 @@ export type TopicTitleJob = {
   retryCount?: number;
   failure?: { code: "thinking_configuration" | "provider_error" | "invalid_response" | "generation_error"; message: string };
 };
-
 export type KuloDurableState = {
   nextTicketNumber: number;
-  tickets: Record<string, TicketRecord>;
-  commandIndex: Record<string, string>;
-  processedCommands?: Record<string, ProcessedCommandEntry>;
-  /** Pi retains request deduplication after the short command cache is retired. */
-  chatRequestTargets?: Record<string, string>;
-  /** A present key pauses automatic Router wakeups; reports wait here until the user resumes. */
-  pausedChats?: Record<string, InputSubmissionDraft[]>;
-  conversationToTicket: Record<string, string>;
-  subagents?: Record<string, SubagentRecord>;
-  conversationToSubagent?: Record<string, string>;
+  tickets: Rec<T>;
+  commandIndex: Rec;
+  processedCommands?: Rec<ProcessedCommandEntry>;
+  chatRequestTargets?: Rec;
+  pausedChats?: Rec<D.InputSubmissionDraft[]>;
+  conversationToTicket: Rec;
+  subagents?: Rec<P.SubagentRecord>;
+  conversationToSubagent?: Rec;
   nextBoardNumber?: number;
-  boards?: Record<string, TaskBoardRecord>;
-  topics?: Record<string, TopicSummary>;
-  conversationToTopic?: Record<string, string>;
-  topicTitles?: Record<string, TopicTitleJob>;
-  fileDeliveryFailures?: Record<string, { runEpoch: number; errors: Record<string, string> }>;
-  /** Frozen negotiated execution trust mode bound to each ticket's runEpoch. */
-  ticketExecutionModes?: Record<string, { runEpoch: number; mode: import("@kulo/protocol").ExecutionTrustMode }>;
-  workerArtifacts?: Record<string, import("@kulo/protocol").ChatAttachment[]>;
-  /** Durable recovery slot for post-commit main conversation archive finalization. */
-  pendingMainArchiveFinalize?: import("@kulo/protocol").MainArchiveFinalizeRecord;
-  slots: {
-    holders: string[];
-    writeHolders?: string[];
-  };
+  boards?: Rec<P.TaskBoardRecord>;
+  topics?: Rec<P.TopicSummary>;
+  conversationToTopic?: Rec;
+  topicTitles?: Rec<TopicTitleJob>;
+  fileDeliveryFailures?: Rec<{ runEpoch: number; errors: Rec }>;
+  ticketExecutionModes?: Rec<{ runEpoch: number; mode: P.ExecutionTrustMode }>;
+  workerArtifacts?: Rec<P.ChatAttachment[]>;
+  pendingMainArchiveFinalize?: P.MainArchiveFinalizeRecord;
+  slots: { holders: string[]; writeHolders?: string[] };
+};
+export interface TicketExecutionScope { ticket: T; subagent?: P.SubagentRecord; isSubagent: boolean; role: string; readOnly: boolean }
+export type WorkerRelayEntryData = {
+  ticketId: string; title: string; role: string; state: P.WorkerReportState; summary: string;
+  deliverable: string | null; pendingAssets?: string[]; question: string | null; sources?: P.WebSource[]; searchSuggestions?: string[];
+};
+export type WorkerWatchdogEntryData = { ticketId: string; title: string; role: string; reason: "stalled" | "long_running"; idleSec: number; runningSec: number; runEpoch: number };
+export type WorkerRecoveryEntryData = { ticketId: string; rootTicketId: string; startedAt: number; attempt: number; runEpoch: number };
+export type MediaRelayJobSummary = {
+  jobId: string; operationId: string; capabilityId: string; capabilityName?: string; modelId: string;
+  kind: "image" | "video"; status: "completed" | "failed" | "needs_user" | "needs_reconciliation"; assetIds: string[]; error?: string;
+};
+export type MediaRelayEntryData = { batchKey: string; jobs: MediaRelayJobSummary[]; createdAt: number };
+export type CoordinatorEventKind =
+  | "host_action_request" | "host_action_result" | "connection_request"
+  | "user_task_instruction" | "assistant_proactive_wake" | "main_scheduled_checkin";
+export type CoordinatorEventEntryData = {
+  eventKind: CoordinatorEventKind; requestId?: string; ticketId?: string; connectionId?: string; envId?: string; envName?: string; manualText?: string;
+  wakeId?: string; situationId?: string; wakeUrgency?: "normal" | "high" | "critical"; checkinId?: string; checkinDomain?: "health" | "general";
+  privateContext?: boolean; suppressReplyNotification?: boolean; triggerChatId?: string; triggerSourceApp?: string; createdAt: number;
 };
 
-const MAX_PROCESSED_COMMANDS = 256;
 export const KULO_STATE_VERSION = 3;
+export const WorkerRelayEntry = D.defineEntry<WorkerRelayEntryData>("kulo.worker_relay");
+export const WorkerWatchdogEntry = D.defineEntry<WorkerWatchdogEntryData>("kulo.worker_watchdog");
+export const WorkerRecoveryEntry = D.defineEntry<WorkerRecoveryEntryData>("kulo.worker_recovery");
+export const MediaRelayEntry = D.defineEntry<MediaRelayEntryData>("kulo.media_relay");
+export const CoordinatorEventEntry = D.defineEntry<CoordinatorEventEntryData>("kulo.coordinator_event");
+const ROOT = +D.ROOT_CONVERSATION_ID;
+const UNF = kset("queued running pausing waiting blocked");
+const INT_K = new Set([WorkerRelayEntry.kind, WorkerRecoveryEntry.kind, WorkerWatchdogEntry.kind, MediaRelayEntry.kind, CoordinatorEventEntry.kind]);
+const REC_K = new Set([...INT_K, D.UserEntry.kind, "kulo.user", "kulo.voice.delegation"]);
 
-export function recordProcessedCommand(
-  state: KuloDurableState,
-  commandId: string | undefined,
-  ticketId: string,
-  action: string,
-): void {
-  const clean = commandId?.trim();
-  if (!clean) return;
-  if (!state.processedCommands) {
-    state.processedCommands = {};
-  }
-  state.processedCommands[clean] = { ticketId, action, at: Date.now() };
-  const keys = Object.keys(state.processedCommands);
-  if (keys.length > MAX_PROCESSED_COMMANDS) {
-    keys
-      .sort(
-        (a, b) =>
-          (state.processedCommands![a]?.at ?? 0) -
-          (state.processedCommands![b]?.at ?? 0),
-      )
-      .slice(0, keys.length - MAX_PROCESSED_COMMANDS)
-      .forEach((k) => {
-        delete state.processedCommands![k];
-      });
-  }
+export function recordProcessedCommand(s: S, cmdId: string | undefined, ticketId: string, action: string) {
+  const c = cmdId?.trim();
+  if (!c) return;
+  s.processedCommands ??= {};
+  const pc = s.processedCommands;
+  pc[c] = { ticketId, action, at: Date.now() };
+  const ks = Object.keys(pc);
+  if (ks.length > 256) for (const k of ks.sort((a, b) => (pc[a]?.at ?? 0) - (pc[b]?.at ?? 0)).slice(0, -256)) delete pc[k];
 }
-
-export const KuloStateDoc = defineDoc<KuloDurableState & JsonObject>({
-  kind: "kulo.state",
-  version: KULO_STATE_VERSION,
-  scope: "session",
-  initial: () =>
-    ({
-      nextTicketNumber: 1,
-      tickets: {},
-      commandIndex: {},
-      processedCommands: {},
-      conversationToTicket: {},
-      subagents: {},
-      conversationToSubagent: {},
-      topics: {},
-      conversationToTopic: {},
-      slots: {
-        holders: [],
-      },
-    }) as KuloDurableState & JsonObject,
-  migrate: (value, fromVersion) => {
-    if (fromVersion !== 1 && fromVersion !== 2) {
-      throw new Error(`Unsupported Kulo state migration from version ${fromVersion}`);
-    }
-    const state = structuredClone(value) as KuloDurableState & JsonObject;
-    if (fromVersion === 1) {
-      ensureHolders(state);
-      for (const ticket of Object.values(state.tickets)) {
-        if (ticket.status !== "blocked") continue;
-        ticket.waiting ??= {
-          reason: "user",
-          since: ticket.updatedAt,
-          detail: ticket.latestReport?.question ?? ticket.latestReport?.summary ?? "等待用户确认",
-        };
-        const unconfirmedChildren = Object.values(state.subagents ?? {}).some((child) =>
-          child.ticketId === ticket.id && (child.state === "running" || child.state === undefined),
-        );
-        if (unconfirmedChildren) {
-          ticket.status = "pausing";
-          // A legacy summary may belong to an earlier run; only explicit child states prove quiescence.
-          const holders = ensureHolders(state);
-          if (!holders.includes(ticket.id)) holders.push(ticket.id);
+export const KuloStateDoc = D.defineDoc<S & D.JsonObject>({
+  kind: "kulo.state", version: KULO_STATE_VERSION, scope: "session", checkpointWhen: (_v, _o, i) => i.deltasSinceBase >= 32,
+  initial: () => ({
+    nextTicketNumber: 1, tickets: {}, commandIndex: {}, processedCommands: {}, conversationToTicket: {},
+    subagents: {}, conversationToSubagent: {}, topics: {}, conversationToTopic: {}, slots: { holders: [] },
+  }) as never,
+  migrate: (val, v) => {
+    if (v !== 1 && v !== 2) throw new Error(`Unsupported Kulo state migration from version ${v}`);
+    const s = structuredClone(val) as S & D.JsonObject;
+    if (v === 1) {
+      eH(s);
+      for (const t of vals(s.tickets)) {
+        if (t.status !== "blocked") continue;
+        t.waiting ??= { reason: "user", since: t.updatedAt, detail: t.latestReport?.question ?? t.latestReport?.summary ?? "等待用户确认" };
+        if (vals(s.subagents).some((c) => c.ticketId === t.id && (c.state === "running" || c.state == null))) {
+          t.status = "pausing";
+          const h = eH(s);
+          if (!h.includes(t.id)) h.push(t.id);
         } else {
-          ticket.status = "waiting";
-          releaseSlot(state, ticket.id);
+          t.status = "waiting";
+          rSl(s, t.id);
         }
       }
-      ensureWriteHolders(state);
+      eW(s);
     }
-    if (state.topics?.root) {
-      state.conversationToTopic ??= {};
-      state.conversationToTopic[String(state.topics.root.conversationId)] = "root";
+    const rt = s.topics?.root;
+    if (rt) {
+      s.conversationToTopic ??= {};
+      s.conversationToTopic[`${rt.conversationId}`] = "root";
     }
-    return state;
+    return s;
   },
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
-
-export function resolveActiveRootConversationId(
-  state: Readonly<KuloDurableState> | undefined,
-): number {
-  const root = state?.topics?.root;
-  if (root && root.deletedAt === undefined && Number.isSafeInteger(root.conversationId) && root.conversationId > 0) {
-    return root.conversationId;
-  }
-  return Number(ROOT_CONVERSATION_ID);
+export function resolveActiveRootConversationId(s?: RS) {
+  const r = s?.topics?.root;
+  return r && r.deletedAt == null && safeInt(r.conversationId, 1) ? r.conversationId : ROOT;
 }
-
-export function isActiveRootConversation(
-  conversationId: unknown,
-  state: Readonly<KuloDurableState> | undefined,
-): boolean {
-  const num = Number(conversationId);
-  if (!Number.isSafeInteger(num) || num <= 0) return false;
-  const root = state?.topics?.root;
-  if (!root) return num === Number(ROOT_CONVERSATION_ID);
-  return (
-    root.deletedAt === undefined &&
-    root.conversationId === num &&
-    state?.conversationToTopic?.[String(num)] === "root"
-  );
+export function isActiveRootConversation(cid: unknown, s?: RS) {
+  const n = Number(cid);
+  if (!safeInt(n, 1)) return false;
+  const r = s?.topics?.root;
+  return !r ? n === ROOT : r.deletedAt == null && r.conversationId === n && s?.conversationToTopic?.[`${n}`] === "root";
 }
-
-export function ensureDefaultRootTopic(
-  state: KuloDurableState,
-  agentName = "Kulo",
-): TopicSummary {
-  state.topics ??= {};
-  state.conversationToTopic ??= {};
-  const rootConvNum = Number(ROOT_CONVERSATION_ID);
-  let root = state.topics.root;
-  if (!root) {
+export function ensureDefaultRootTopic(s: S, agentName = "Kulo") {
+  s.topics ??= {};
+  s.conversationToTopic ??= {};
+  if (!s.topics.root) {
     const now = Date.now();
-    root = {
-      id: "root",
-      conversationId: rootConvNum,
-      title: `与 ${agentName} 对话`,
-      master: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    state.topics.root = root;
+    s.topics.root = { id: "root", conversationId: ROOT, title: `与 ${agentName} 对话`, master: true, createdAt: now, updatedAt: now };
   }
-  state.conversationToTopic[String(root.conversationId)] = "root";
-  return root;
+  s.conversationToTopic[`${s.topics.root.conversationId}`] = "root";
+  return s.topics.root;
 }
-
-export function isOrchestratorConversation(
-  conversationId: unknown,
-  state: Readonly<KuloDurableState> | undefined,
-): boolean {
-  const key = String(conversationId);
-  if (state?.conversationToTicket[key]) return false;
-  if (state?.conversationToSubagent?.[key]) return false;
-  if (state?.conversationToTopic?.[key]) return true;
-  if (conversationId === ROOT_CONVERSATION_ID && !state?.topics?.root) return true;
-  return false;
+export function isOrchestratorConversation(cid: unknown, s?: RS) {
+  const k = `${cid}`;
+  if (s?.conversationToTicket[k] || s?.conversationToSubagent?.[k]) return false;
+  return s?.conversationToTopic?.[k] ? true : cid === D.ROOT_CONVERSATION_ID && !s?.topics?.root;
 }
-
-export interface TicketExecutionScope {
-  ticket: TicketRecord;
-  subagent?: SubagentRecord;
-  isSubagent: boolean;
-  role: string;
-  readOnly: boolean;
+export function resolveTicketExecutionScope(s: RS | undefined, cid: unknown): TicketExecutionScope | undefined {
+  if (!s) return;
+  const k = `${cid}`;
+  const tk = s.conversationToTicket[k];
+  const dr = tk ? s.tickets[tk] : undefined;
+  if (dr) return { ticket: dr, isSubagent: false, role: dr.role, readOnly: !!dr.readOnly };
+  const sk = s.conversationToSubagent?.[k];
+  const sub = sk ? s.subagents?.[sk] : undefined;
+  const t = sub ? s.tickets[sub.ticketId] : undefined;
+  return sub && t ? { ticket: t, subagent: sub, isSubagent: true, role: sub.role, readOnly: !!(t.readOnly || sub.readOnly) } : undefined;
 }
-
-export function resolveTicketExecutionScope(
-  state: Readonly<KuloDurableState> | undefined,
-  conversationId: unknown,
-): TicketExecutionScope | undefined {
-  if (!state) return undefined;
-  const key = String(conversationId);
-  const directTicketId = state.conversationToTicket[key];
-  if (directTicketId) {
-    const ticket = state.tickets[directTicketId];
-    if (!ticket) return undefined;
-    return {
-      ticket,
-      isSubagent: false,
-      role: ticket.role,
-      readOnly: Boolean(ticket.readOnly),
-    };
-  }
-  const subagentId = state.conversationToSubagent?.[key];
-  if (subagentId) {
-    const subagent = state.subagents?.[subagentId];
-    if (!subagent) return undefined;
-    const ticket = state.tickets[subagent.ticketId];
-    if (!ticket) return undefined;
-    return {
-      ticket,
-      subagent,
-      isSubagent: true,
-      role: subagent.role,
-      readOnly: Boolean(ticket.readOnly || subagent.readOnly),
-    };
-  }
-  return undefined;
+export const isInternalCoordinatorInputEntry = (e: E) => INT_K.has(e.kind);
+export const isRecoveryInputBoundary = (e: E) => REC_K.has(e.kind);
+export const isAutomaticSystemInputEntry = (e: E) => CoordinatorEventEntry.is(e) ? e.data.eventKind !== "user_task_instruction" : INT_K.has(e.kind);
+function bTxt(e: E) {
+  const c = D.UserEntry.is(e) && e.model?.[0]?.role === "user" ? e.model[0].content : undefined;
+  if (typeof c === "string") return c;
+  return Array.isArray(c) ? c.flatMap((p) => (isRecord(p) && p.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n") : "";
 }
+export { bTxt as bareUserEntryText };
+export const isLegacyInternalUserEntry = (e: E) => D.UserEntry.is(e) && P.isInternalCoordinatorPromptText(bTxt(e));
+export const isLegacyAutonomousUserEntry = (e: E) => D.UserEntry.is(e) && P.isAutonomousCoordinatorPromptText(bTxt(e));
 
-export type WorkerRelayEntryData = {
-  ticketId: string;
-  title: string;
-  role: string;
-  state: WorkerReportState;
-  summary: string;
-  deliverable: string | null;
-  pendingAssets?: string[];
-  question: string | null;
-  sources?: import("@kulo/protocol").WebSource[];
-  searchSuggestions?: string[];
-};
-
-export const WorkerRelayEntry = defineEntry<WorkerRelayEntryData>("kulo.worker_relay");
-
-export type WorkerWatchdogEntryData = {
-  ticketId: string;
-  title: string;
-  role: string;
-  reason: "stalled" | "long_running";
-  idleSec: number;
-  runningSec: number;
-  runEpoch: number;
-};
-
-export const WorkerWatchdogEntry = defineEntry<WorkerWatchdogEntryData>("kulo.worker_watchdog");
-
-export type WorkerRecoveryEntryData = {
-  ticketId: string;
-  rootTicketId: string;
-  startedAt: number;
-  attempt: number;
-  runEpoch: number;
-};
-export const WorkerRecoveryEntry = defineEntry<WorkerRecoveryEntryData>("kulo.worker_recovery");
-
-export type MediaRelayJobSummary = {
-  jobId: string;
-  operationId: string;
-  capabilityId: string;
-  capabilityName?: string;
-  modelId: string;
-  kind: "image" | "video";
-  status: "completed" | "failed" | "needs_user" | "needs_reconciliation";
-  assetIds: string[];
-  error?: string;
-};
-
-export type MediaRelayEntryData = {
-  batchKey: string;
-  jobs: MediaRelayJobSummary[];
-  createdAt: number;
-};
-
-export const MediaRelayEntry = defineEntry<MediaRelayEntryData>("kulo.media_relay");
-
-export type CoordinatorEventKind =
-  | "host_action_request"
-  | "host_action_result"
-  | "connection_request"
-  | "user_task_instruction"
-  | "assistant_proactive_wake"
-  | "main_scheduled_checkin";
-
-export type CoordinatorEventEntryData = {
-  eventKind: CoordinatorEventKind;
-  requestId?: string;
-  ticketId?: string;
-  connectionId?: string;
-  envId?: string;
-  envName?: string;
-  /** Clean user-authored text when `eventKind === "user_task_instruction"` (never includes internal envelope tags). */
-  manualText?: string;
-  /** Correlates autonomous wakes and scheduled check-ins with their reply notifications. */
-  wakeId?: string;
-  situationId?: string;
-  wakeUrgency?: "normal" | "high" | "critical";
-  checkinId?: string;
-  checkinDomain?: "health" | "general";
-  privateContext?: boolean;
-  suppressReplyNotification?: boolean;
-  triggerChatId?: string;
-  triggerSourceApp?: string;
-  createdAt: number;
-};
-
-export const CoordinatorEventEntry = defineEntry<CoordinatorEventEntryData>("kulo.coordinator_event");
-
-export function isRecoveryInputBoundary(entry: EntryRecord): boolean {
-  return WorkerRecoveryEntry.is(entry) || WorkerRelayEntry.is(entry) || WorkerWatchdogEntry.is(entry) ||
-    MediaRelayEntry.is(entry) || CoordinatorEventEntry.is(entry) ||
-    UserEntry.is(entry) || entry.kind === "kulo.user" || entry.kind === "kulo.voice.delegation";
+type LegS = { holders?: string[]; normalHolders?: string[]; urgentHolders?: string[] };
+type StgT = Pick<T, "workspaceStaging" | "externalExecution">;
+const legH = (r: LegS) => Array.isArray(r.holders)
+  ? r.holders
+  : [...new Set([...(Array.isArray(r.normalHolders) ? r.normalHolders : []), ...(Array.isArray(r.urgentHolders) ? r.urgentHolders : [])])];
+function eH(s: S) {
+  const r = s.slots as LegS;
+  if (!Array.isArray(r.holders)) s.slots = { ...s.slots, holders: legH(r) };
+  return s.slots.holders;
 }
-
-export function isInternalCoordinatorInputEntry(entry: EntryRecord): boolean {
-  return (
-    WorkerRelayEntry.is(entry) ||
-    WorkerRecoveryEntry.is(entry) ||
-    WorkerWatchdogEntry.is(entry) ||
-    MediaRelayEntry.is(entry) ||
-    CoordinatorEventEntry.is(entry)
-  );
+const isUnf = (t: Pick<T, "status">) => UNF.has(t.status);
+function sCwd(t: StgT) {
+  const ws = t.workspaceStaging;
+  const ex = t.externalExecution;
+  if (ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt && ws.stagedCwd) return ws.stagedCwd;
+  return ex?.workspaceMode === "staged" && !ex.stagedAppliedAt && ex.stagedCwd ? ex.stagedCwd : undefined;
 }
-
-/** True for autonomous system/background wakeups (excluding explicit user Task Detail instructions). */
-export function isAutomaticSystemInputEntry(entry: EntryRecord): boolean {
-  if (CoordinatorEventEntry.is(entry)) {
-    return entry.data.eventKind !== "user_task_instruction";
-  }
-  return (
-    WorkerRelayEntry.is(entry) ||
-    WorkerRecoveryEntry.is(entry) ||
-    WorkerWatchdogEntry.is(entry) ||
-    MediaRelayEntry.is(entry)
-  );
-}
-
-export function bareUserEntryText(entry: EntryRecord): string {
-  if (!UserEntry.is(entry)) return "";
-  const msg = entry.model?.[0];
-  if (!msg || msg.role !== "user") return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .flatMap((part) => (part && typeof part === "object" && "type" in part && part.type === "text" && typeof part.text === "string" ? [part.text] : []))
-      .join("\n");
-  }
-  return "";
-}
-
-/** Matches historical bare `pi.user` entries written before internal coordinator inputs carried `CoordinatorEventEntry`. */
-export function isLegacyInternalUserEntry(entry: EntryRecord): boolean {
-  return UserEntry.is(entry) && isInternalCoordinatorPromptText(bareUserEntryText(entry));
-}
-
-/** Matches historical autonomous bare `pi.user` entries (excluding `[KULO_USER_TASK_INSTRUCTION]`). */
-export function isLegacyAutonomousUserEntry(entry: EntryRecord): boolean {
-  return UserEntry.is(entry) && isAutonomousCoordinatorPromptText(bareUserEntryText(entry));
-}
-
-function ensureHolders(state: KuloDurableState): string[] {
-  const rawSlots = state.slots as {
-    holders?: string[];
-    normalHolders?: string[];
-    urgentHolders?: string[];
-  };
-  if (!Array.isArray(rawSlots.holders)) {
-    const merged = [
-      ...(Array.isArray(rawSlots.normalHolders) ? rawSlots.normalHolders : []),
-      ...(Array.isArray(rawSlots.urgentHolders) ? rawSlots.urgentHolders : []),
-    ];
-    state.slots = { ...state.slots, holders: Array.from(new Set(merged)) };
-  }
-  return state.slots.holders;
-}
-
-export function isTicketUnfinished(ticket: Pick<TicketRecord, "status">): boolean {
-  return ["queued", "running", "pausing", "waiting", "blocked"].includes(ticket.status);
-}
-
-export function getActiveStagedCwd(
-  ticket: Pick<TicketRecord, "workspaceStaging" | "externalExecution">,
-): string | undefined {
-  if (
-    ticket.workspaceStaging?.mode === "staged" &&
-    !ticket.workspaceStaging.appliedAt &&
-    !ticket.workspaceStaging.discardedAt &&
-    ticket.workspaceStaging.stagedCwd
-  ) {
-    return ticket.workspaceStaging.stagedCwd;
-  }
-  if (
-    ticket.externalExecution?.workspaceMode === "staged" &&
-    !ticket.externalExecution.stagedAppliedAt &&
-    ticket.externalExecution.stagedCwd
-  ) {
-    return ticket.externalExecution.stagedCwd;
-  }
-  return undefined;
-}
-
-export function getEffectiveWorkspaceDir(
-  ticket: Pick<TicketRecord, "workspaceDir" | "workspaceStaging" | "externalExecution">,
-): string {
-  return getActiveStagedCwd(ticket) ?? ticket.workspaceDir;
-}
-
-/** Keep execution time independent of progress updates and time spent queued or parked. */
-export function transitionTicketStatus(ticket: TicketRecord, status: TicketStatus, at: number): void {
-  const previous = ticket.status;
-  const wasExecuting = previous === "running" || previous === "pausing";
-  const executing = status === "running" || status === "pausing";
-  if (wasExecuting && !executing) {
-    const startedAt = ticket.startedRunningAt;
-    if (startedAt !== undefined || ticket.accumulatedRunningMs !== undefined) {
-      ticket.accumulatedRunningMs = (ticket.accumulatedRunningMs ?? 0) +
-        (startedAt === undefined ? 0 : Math.max(0, at - startedAt));
+export { isUnf as isTicketUnfinished, sCwd as getActiveStagedCwd };
+export const getEffectiveWorkspaceDir = (t: StgT & Pick<T, "workspaceDir">) => sCwd(t) ?? t.workspaceDir;
+function setSt(t: T, st: P.TicketStatus, at: number) {
+  const prev = t.status;
+  const was = t.status === "running" || t.status === "pausing";
+  const now = st === "running" || st === "pausing";
+  if (was && !now) {
+    if (t.startedRunningAt != null || t.accumulatedRunningMs != null) {
+      t.accumulatedRunningMs = (t.accumulatedRunningMs ?? 0) + (t.startedRunningAt == null ? 0 : Math.max(0, at - t.startedRunningAt));
     }
-    ticket.startedRunningAt = undefined;
-  } else if (status === "running" && (!wasExecuting || ticket.startedRunningAt === undefined)) {
-    ticket.accumulatedRunningMs ??= 0;
-    ticket.startedRunningAt = at;
+    t.startedRunningAt = undefined;
+  } else if (st === "running" && (!was || t.startedRunningAt == null)) {
+    t.accumulatedRunningMs ??= 0;
+    t.startedRunningAt = at;
   }
-  if (status === "queued" && previous !== "queued") ticket.queuedAt = at;
-  if (status === "ready" && previous !== "ready") ticket.completedAt = at;
-  else if (status !== "ready" && status !== "closed") ticket.completedAt = undefined;
-  ticket.status = status;
-  if (status !== previous) ticket.updatedAt = at;
+  if (st === "queued" && prev !== "queued") t.queuedAt = at;
+  if (st === "ready" && prev !== "ready") t.completedAt = at;
+  else if (st !== "ready" && st !== "closed") t.completedAt = undefined;
+  t.status = st;
+  if (st !== prev) t.updatedAt = at;
 }
-
-export function hasActiveSubagents(state: Readonly<KuloDurableState>, ticketId: string): boolean {
-  return Object.values(state.subagents ?? {}).some((subagent) =>
-    subagent.ticketId === ticketId && (
-      subagent.state === "running" ||
-      // Older records without a result have not established that their execution stopped.
-      (subagent.state === undefined && subagent.lastSummary === undefined)
-    ),
-  );
+const hasSub = (s: RS, id: string) => vals(s.subagents).some((x) => x.ticketId === id && (x.state === "running" || (x.state == null && x.lastSummary == null)));
+export { setSt as transitionTicketStatus, hasSub as hasActiveSubagents };
+function shW(a: RT, b: RT) {
+  const ph = (t: RT) => t.androidDeviceIds ?? (t.executionDomain === "android" ? [t.envId] : []);
+  if (ph(a).some((id) => ph(b).includes(id))) return true;
+  if (a.executionDomain === "android" || b.executionDomain === "android" || a.envId !== b.envId) return false;
+  if (a.directoryId && a.directoryId === b.directoryId) return true;
+  const isW = (v: string) => /^[a-z]:[\\/]|^\\\\/i.test(v);
+  const w = isW(a.workspaceDir);
+  if (w !== isW(b.workspaceDir)) return false;
+  const p = w ? path.win32 : path.posix;
+  const norm = (v: string) => ((n) => (w ? n.toLowerCase() : n))(p.normalize(v).replace(/[\\/]+$/, "") || p.parse(v).root);
+  const l = norm(a.workspaceDir);
+  const r = norm(b.workspaceDir);
+  const has = (x: string, y: string) => ((d) => !d || (!d.startsWith(`..${p.sep}`) && d !== ".." && !p.isAbsolute(d)))(p.relative(x, y));
+  return has(l, r) || has(r, l);
 }
+export { shW as ticketsShareWriteScope };
+const wEx = (t: RT) => !!(t.readOnly || (t.externalExecution && t.projectId && t.externalExecution.workspaceMode === "read_only"));
+const nLk = (t: RT) => !!(t.cleanupPending || hasApply(t) || (t.status === "waiting" && t.waiting?.reason === "quota"));
+export const isTicketHoldingWriteLock = (t: RT) => !wEx(t) && (t.status === "running" || t.status === "pausing" || nLk(t));
 
-function normalizedWorkspace(value: string): { value: string; windows: boolean } {
-  const windows = /^[a-z]:[\\/]/i.test(value) || /^\\\\/.test(value);
-  const implementation = windows ? path.win32 : path.posix;
-  const normalized = implementation.normalize(value).replace(/[\\/]+$/, "") || implementation.parse(value).root;
-  return { value: windows ? normalized.toLowerCase() : normalized, windows };
-}
-
-export function ticketsShareWriteScope(a: Readonly<TicketRecord>, b: Readonly<TicketRecord>): boolean {
-  const aPhones = a.androidDeviceIds ?? (a.executionDomain === "android" ? [a.envId] : []);
-  const bPhones = b.androidDeviceIds ?? (b.executionDomain === "android" ? [b.envId] : []);
-  if (aPhones.some((id) => bPhones.includes(id))) return true;
-  if (a.executionDomain === "android" || b.executionDomain === "android") return false;
-  if (a.envId !== b.envId) return false;
-  if (a.directoryId && b.directoryId && a.directoryId === b.directoryId) return true;
-  const left = normalizedWorkspace(a.workspaceDir);
-  const right = normalizedWorkspace(b.workspaceDir);
-  if (left.windows !== right.windows) return false;
-  const implementation = left.windows ? path.win32 : path.posix;
-  const contains = (parent: string, child: string) => {
-    const relative = implementation.relative(parent, child);
-    return relative === "" || (!relative.startsWith(`..${implementation.sep}`) && relative !== ".." && !implementation.isAbsolute(relative));
-  };
-  return contains(left.value, right.value) || contains(right.value, left.value);
-}
-
-function isTicketWriteExempt(ticket: Readonly<TicketRecord>): boolean {
-  return Boolean(
-    ticket.readOnly ||
-      (ticket.externalExecution && ticket.projectId && ticket.externalExecution.workspaceMode === "read_only"),
-  );
-}
-
-/** True whenever a ticket holds an active or pending-cleanup/merge write lock over its workspace scope. */
-export function isTicketHoldingWriteLock(ticket: Readonly<TicketRecord>): boolean {
-  if (isTicketWriteExempt(ticket)) return false;
-  return Boolean(
-    ticket.status === "running" ||
-    ticket.status === "pausing" ||
-    (ticket.status === "waiting" && ticket.waiting?.reason === "quota") ||
-    ticket.cleanupPending ||
-    hasPendingWorkspaceApply(ticket),
-  );
-}
-
-const slotWaiters = new Set<() => void>();
-let slotWakePending = false;
-
-export function notifySlotWaiters(): void {
-  if (slotWaiters.size === 0 || slotWakePending) return;
-  slotWakePending = true;
-  const timer = setTimeout(() => {
-    slotWakePending = false;
-    for (const wake of [...slotWaiters]) wake();
+const ws = new Set<() => void>();
+let wP = false;
+function wAll() {
+  if (!ws.size || wP) return;
+  wP = true;
+  const t = setTimeout(() => {
+    wP = false;
+    for (const w of [...ws]) w();
   }, 0);
-  timer.unref?.();
+  t.unref?.();
 }
-
-export function waitForSlotWake(
-  setTimer: (callback: () => void, delayMs: number) => () => void,
-  signal: AbortSignal | undefined,
-  fallbackMs = 2_000,
-): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(true);
-  return new Promise<boolean>((resolve) => {
-    let done = false;
-    const finish = (aborted: boolean) => {
-      if (done) return;
-      done = true;
-      slotWaiters.delete(onWake);
-      disarm();
-      signal?.removeEventListener("abort", onAbort);
-      resolve(aborted);
+export { wAll as notifySlotWaiters };
+export function waitForSlotWake(setTimer: (cb: () => void, ms: number) => () => void, sig?: AbortSignal, fbMs = 2_000): Promise<boolean> {
+  if (sig?.aborted) return Promise.resolve(true);
+  return new Promise((res) => {
+    let d = false;
+    const end = (ab: boolean) => {
+      if (d) return;
+      d = true;
+      ws.delete(wake);
+      off();
+      sig?.removeEventListener("abort", abort);
+      res(ab);
     };
-    const onWake = () => finish(false);
-    const onAbort = () => finish(true);
-    slotWaiters.add(onWake);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const disarm = setTimer(() => finish(false), fallbackMs);
+    const wake = () => end(false);
+    const abort = () => end(true);
+    ws.add(wake);
+    sig?.addEventListener("abort", abort, { once: true });
+    const off = setTimer(wake, fbMs);
   });
 }
-
-function ensureWriteHolders(state: KuloDurableState): string[] {
-  const holders = ensureHolders(state);
-  const set = new Set((state.slots.writeHolders ?? []).filter((id) => Boolean(state.tickets[id])));
-  for (const id of holders) {
-    const ticket = state.tickets[id];
-    if (ticket && !isTicketWriteExempt(ticket)) set.add(id);
-  }
-  for (const ticket of Object.values(state.tickets)) {
-    if (
-      (ticket.cleanupPending ||
-        hasPendingWorkspaceApply(ticket) ||
-        (ticket.status === "waiting" && ticket.waiting?.reason === "quota")) &&
-      !isTicketWriteExempt(ticket)
-    ) {
-      set.add(ticket.id);
+function dropH(list: string[], id: string) {
+  const nx = list.filter((x) => x !== id);
+  if (nx.length !== list.length) wAll();
+  return nx;
+}
+function eW(s: S) {
+  const h = eH(s);
+  const set = new Set((s.slots.writeHolders ?? []).filter((id) => !!s.tickets[id]));
+  for (const id of h) if (s.tickets[id] && !wEx(s.tickets[id]!)) set.add(id);
+  for (const t of vals(s.tickets)) if (nLk(t) && !wEx(t)) set.add(t.id);
+  s.slots.writeHolders = [...set];
+  return s.slots.writeHolders;
+}
+const canW = (s: S, t: RT, wh: readonly string[]) => wEx(t) || !wh.some((id) => id !== t.id && shW(t, s.tickets[id]!));
+const qCand = (t: RT) => t.status === "queued" && !t.cleanupPending && (!t.waiting || t.waiting.reason === "project");
+const qOrd = (a: RT, b: RT) => (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt) || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+export function tryClaimSlot(s: S, id: string, max: number, o: { isRunnable?: (t: RT) => boolean } = {}) {
+  const h = eH(s);
+  const wh = eW(s);
+  const hs = new Set(h);
+  if (hs.has(id) || h.length >= max) return hs.has(id);
+  const me = s.tickets[id];
+  if (me) {
+    if (!qCand(me) || o.isRunnable?.(me) === false || !canW(s, me, wh)) return false;
+    let older = 0;
+    for (const t of vals(s.tickets)) {
+      if (t.id === id || !qCand(t) || hs.has(t.id) || qOrd(t, me) >= 0 || o.isRunnable?.(t) === false || !canW(s, t, wh)) continue;
+      if (!wEx(t) && !wEx(me) && shW(t, me)) return false;
+      older++;
     }
+    if (h.length + older >= max) return false;
   }
-  state.slots.writeHolders = [...set];
-  return state.slots.writeHolders;
+  h.push(id);
+  if (me && !wEx(me) && !wh.includes(id)) wh.push(id);
+  return true;
 }
-
-function canClaimWrite(
-  state: KuloDurableState,
-  ticket: Readonly<TicketRecord>,
-  writeHolders: readonly string[],
-): boolean {
-  if (isTicketWriteExempt(ticket)) return true;
-  return !writeHolders.some((id) =>
-    id !== ticket.id && ticketsShareWriteScope(ticket, state.tickets[id]!),
-  );
+function rWr(s: S, id: string, o: { force?: boolean } = {}) {
+  const t = s.tickets[id];
+  if (!o.force && (t?.cleanupPending || (t && hasApply(t)))) return false;
+  s.slots.writeHolders = dropH(eW(s), id);
+  return true;
 }
-
-function isQueueCandidate(ticket: Readonly<TicketRecord>): boolean {
-  return ticket.status === "queued" && !ticket.cleanupPending &&
-    (!ticket.waiting || ticket.waiting.reason === "project");
+function rSl(s: S, id: string, o: { force?: boolean; releaseWrite?: boolean } = {}) {
+  if (!o.force && hasSub(s, id)) return false;
+  eW(s);
+  s.slots.holders = dropH(eH(s), id);
+  if (o.releaseWrite !== false) rWr(s, id);
+  return true;
 }
-
-function compareQueueOrder(a: Readonly<TicketRecord>, b: Readonly<TicketRecord>): number {
-  return (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt) ||
-    a.createdAt - b.createdAt || a.id.localeCompare(b.id);
-}
-
-export function tryClaimSlot(
-  state: KuloDurableState,
-  ticketId: string,
-  maxConcurrentWorkers: number,
-  options: { isRunnable?: (ticket: Readonly<TicketRecord>) => boolean } = {},
-): boolean {
-  const holders = ensureHolders(state);
-  const writeHolders = ensureWriteHolders(state);
-  const holderSet = new Set(holders);
-  if (holderSet.has(ticketId)) {
-    return true;
+export { rWr as releaseProjectWrite, rSl as releaseSlot };
+export const computeSlotSummary = (s: RS, max: number, qc = vals(s.tickets).reduce((n, t) => n + +(t.status === "queued"), 0)): P.SlotSummary =>
+  ({ used: legH(s.slots as LegS).length, max, queuedCount: qc });
+export const listSortedTopics = (s: RS) => vals(s.topics).filter((t) => t.deletedAt == null).map((t) => ({ ...t }))
+  .sort((a, b) => +!!b.pinned - +!!a.pinned || b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+export function summarizeTopicPreview(ms: readonly { role?: string; text?: string; createdAt?: number }[], max = 140) {
+  for (let i = ms.length - 1; i >= 0; i--) {
+    const m = ms[i];
+    if (!m || (m.role !== "assistant" && m.role !== "user")) continue;
+    const c = (m.text ?? "").replace(/```[\s\S]*?```/g, " [code] ").replace(/[#>*_`~]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!c) continue;
+    const preview = c.length > max ? `${c.slice(0, max - 1).trimEnd()}…` : c;
+    return compact({ preview, at: typeof m.createdAt === "number" && m.createdAt > 0 ? m.createdAt : undefined });
   }
-  if (holders.length >= maxConcurrentWorkers) {
-    return false;
+  return;
+}
+export function applyTopicPreview(t: P.TopicSummary, lt: { preview: string; at?: number } | undefined, fbAt: number) {
+  if (!lt) return false;
+  const at = lt.at ?? fbAt;
+  if (t.lastMessagePreview === lt.preview && (t.lastMessageAt ?? 0) >= at) return false;
+  t.lastMessagePreview = lt.preview;
+  t.lastMessageAt = Math.max(t.lastMessageAt ?? 0, at);
+  return true;
+}
+const STG_K = ["stagedCwd", "stagedDiff"] as const;
+function clrS(t: T, now: number) {
+  const st = t.workspaceStaging;
+  const ex = t.externalExecution;
+  if (st && !st.appliedAt) {
+    st.discardedAt = now;
+    for (const k of STG_K) delete st[k];
   }
-
-  const self = state.tickets[ticketId];
-  if (self) {
-    if (!isQueueCandidate(self) || options.isRunnable?.(self) === false || !canClaimWrite(state, self, writeHolders)) {
-      return false;
+  if (ex && !ex.stagedAppliedAt) for (const k of STG_K) delete ex[k];
+}
+export function discardPendingTopicStagedTickets(s: S, tid: string, now: number) {
+  const out: T[] = [];
+  for (const t of vals(s.tickets)) {
+    if ((t.originTopicId ?? "root") !== tid || !hasApply(t)) continue;
+    out.push(clone(t));
+    clrS(t, now);
+    rWr(s, t.id, { force: true });
+    t.updatedAt = now;
+  }
+  return out;
+}
+const mT = (t: T, tid: string, cid?: number) => t.originTopicId === tid || (cid != null && t.originConversationId === cid);
+export { mT as matchesTopicTicket };
+export const findBlockingTopicTickets = (s: RS, tid: string, cid?: number) => vals(s.tickets).filter((t) => mT(t, tid, cid) && (isUnf(t) || hasApply(t)));
+export function closeSettledTicketsForDeletedTopic(s: S, tid: string, now: number, cid?: number) {
+  let n = 0;
+  const st: T[] = [];
+  for (const t of vals(s.tickets)) {
+    if (!mT(t, tid, cid) || t.status === "closed" || isUnf(t) || t.cleanupPending || hasApply(t)) continue;
+    if (sCwd(t)) {
+      st.push(clone(t));
+      clrS(t, now);
     }
-    let olderQueued = 0;
-    for (const t of Object.values(state.tickets)) {
-      if (
-        t.id !== ticketId &&
-        isQueueCandidate(t) &&
-        !holderSet.has(t.id) &&
-        compareQueueOrder(t, self) < 0 &&
-        options.isRunnable?.(t) !== false &&
-        canClaimWrite(state, t, writeHolders)
-      ) {
-        if (!isTicketWriteExempt(t) && !isTicketWriteExempt(self) && ticketsShareWriteScope(t, self)) return false;
-        olderQueued++;
+    setSt(t, "closed", now);
+    for (const k of ["quotaPause", "runHealthStuck", "modelEscalation"] as const) delete t[k];
+    for (const k of ["waiting", "activeTaskId", "resumePrompt", "resumeAttachmentIds", "wakePending"] as const) t[k] = undefined;
+    if (t.schedule) t.schedule.nextRunAt = null;
+    rWr(s, t.id);
+    const pr = t.recovery;
+    t.recovery = undefined;
+    if (pr) for (const r of vals(s.tickets)) {
+      if (r.id !== t.id && (r.recovery?.rootTicketId ?? r.id) === (pr.rootTicketId ?? t.id) && r.recovery?.startedAt === pr.startedAt) {
+        r.recovery = undefined;
+        r.autoRecoverySuppressed = true;
       }
     }
-    if (holders.length + olderQueued >= maxConcurrentWorkers) {
-      return false;
-    }
+    t.closure = { kind: "obsolete", reason: "会话已删除", at: now };
+    t.updatedAt = now;
+    n++;
   }
-
-  holders.push(ticketId);
-  if (self && !isTicketWriteExempt(self) && !writeHolders.includes(ticketId)) {
-    writeHolders.push(ticketId);
-  }
-  return true;
-}
-
-export function releaseProjectWrite(
-  state: KuloDurableState,
-  ticketId: string,
-  options: { force?: boolean } = {},
-): boolean {
-  const ticket = state.tickets[ticketId];
-  if (!options.force && (ticket?.cleanupPending || (ticket && hasPendingWorkspaceApply(ticket)))) return false;
-  const holders = ensureWriteHolders(state);
-  const next = holders.filter((id) => id !== ticketId);
-  if (next.length !== holders.length) notifySlotWaiters();
-  state.slots.writeHolders = next;
-  return true;
-}
-
-export function releaseSlot(
-  state: KuloDurableState,
-  ticketId: string,
-  options: { force?: boolean; releaseWrite?: boolean } = {},
-): boolean {
-  if (!options.force && hasActiveSubagents(state, ticketId)) return false;
-  ensureWriteHolders(state);
-  const holders = ensureHolders(state);
-  const next = holders.filter((id) => id !== ticketId);
-  if (next.length !== holders.length) notifySlotWaiters();
-  state.slots.holders = next;
-  if (options.releaseWrite !== false) releaseProjectWrite(state, ticketId);
-  return true;
-}
-
-export function computeSlotSummary(
-  state: Readonly<KuloDurableState>,
-  maxConcurrentWorkers: number,
-  queuedCount = Object.values(state.tickets).reduce((count, ticket) => count + Number(ticket.status === "queued"), 0),
-): SlotSummary {
-  const rawSlots = state.slots as {
-    holders?: string[];
-    normalHolders?: string[];
-    urgentHolders?: string[];
-  };
-  const used = Array.isArray(rawSlots.holders)
-    ? rawSlots.holders.length
-    : Array.from(
-        new Set([
-          ...(Array.isArray(rawSlots.normalHolders) ? rawSlots.normalHolders : []),
-          ...(Array.isArray(rawSlots.urgentHolders) ? rawSlots.urgentHolders : []),
-        ]),
-      ).length;
-
-  return {
-    used,
-    max: maxConcurrentWorkers,
-    queuedCount,
-  };
-}
-
-export function listSortedTopics(state: Readonly<KuloDurableState>): TopicSummary[] {
-  const map = state.topics ?? {};
-  return Object.values(map)
-    .filter((topic) => topic.deletedAt === undefined)
-    .map((t) => ({ ...t }))
-    .sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt;
-    });
-}
-
-export function summarizeTopicPreview(
-  messages: ReadonlyArray<{ role?: string; text?: string; createdAt?: number }>,
-  maxLength = 140,
-): { preview: string; at?: number } | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const item = messages[i];
-    if (!item || (item.role !== "assistant" && item.role !== "user")) continue;
-    const cleaned = (item.text ?? "")
-      .replace(/```[\s\S]*?```/g, " [code] ")
-      .replace(/[#>*_`~]+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!cleaned) continue;
-    const preview = cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1).trimEnd()}…` : cleaned;
-    return {
-      preview,
-      ...(typeof item.createdAt === "number" && item.createdAt > 0 ? { at: item.createdAt } : {}),
-    };
-  }
-  return undefined;
-}
-
-export function applyTopicPreview(
-  topic: TopicSummary,
-  latestPreview: { preview: string; at?: number } | undefined,
-  fallbackAt: number,
-): boolean {
-  if (!latestPreview) return false;
-  const previewAt = latestPreview.at ?? fallbackAt;
-  if (topic.lastMessagePreview === latestPreview.preview && (topic.lastMessageAt ?? 0) >= previewAt) return false;
-  topic.lastMessagePreview = latestPreview.preview;
-  topic.lastMessageAt = Math.max(topic.lastMessageAt ?? 0, previewAt);
-  return true;
-}
-
-function clearTicketStagedPointers(ticket: TicketRecord, now: number): void {
-  if (ticket.workspaceStaging && !ticket.workspaceStaging.appliedAt) {
-    ticket.workspaceStaging.discardedAt = now;
-    delete ticket.workspaceStaging.stagedCwd;
-    delete ticket.workspaceStaging.stagedDiff;
-  }
-  if (ticket.externalExecution && !ticket.externalExecution.stagedAppliedAt) {
-    delete ticket.externalExecution.stagedCwd;
-    delete ticket.externalExecution.stagedDiff;
-  }
-}
-
-function cloneTicketRecord(ticket: TicketRecord): TicketRecord {
-  return JSON.parse(JSON.stringify(ticket)) as TicketRecord;
-}
-
-export function discardPendingTopicStagedTickets(
-  state: KuloDurableState,
-  topicId: string,
-  now: number,
-): TicketRecord[] {
-  const stagedToDiscard: TicketRecord[] = [];
-  for (const ticket of Object.values(state.tickets)) {
-    if ((ticket.originTopicId ?? "root") !== topicId) continue;
-    if (!hasPendingWorkspaceApply(ticket)) continue;
-    stagedToDiscard.push(cloneTicketRecord(ticket));
-    clearTicketStagedPointers(ticket, now);
-    releaseProjectWrite(state, ticket.id, { force: true });
-    ticket.updatedAt = now;
-  }
-  return stagedToDiscard;
-}
-
-export function matchesTopicTicket(ticket: TicketRecord, topicId: string, conversationId?: number): boolean {
-  return ticket.originTopicId === topicId || (conversationId !== undefined && ticket.originConversationId === conversationId);
-}
-
-export function findBlockingTopicTickets(
-  state: Readonly<KuloDurableState>,
-  topicId: string,
-  conversationId?: number,
-): TicketRecord[] {
-  return Object.values(state.tickets).filter(
-    (ticket) => matchesTopicTicket(ticket, topicId, conversationId) && (isTicketUnfinished(ticket) || hasPendingWorkspaceApply(ticket)),
-  );
-}
-
-export function closeSettledTicketsForDeletedTopic(
-  state: KuloDurableState,
-  topicId: string,
-  now: number,
-  conversationId?: number,
-): { closedCount: number; stagedToDiscard: TicketRecord[] } {
-  let closedCount = 0;
-  const stagedToDiscard: TicketRecord[] = [];
-  for (const ticket of Object.values(state.tickets)) {
-    if (!matchesTopicTicket(ticket, topicId, conversationId)) continue;
-    if (
-      ticket.status === "closed" ||
-      isTicketUnfinished(ticket) ||
-      ticket.cleanupPending ||
-      hasPendingWorkspaceApply(ticket)
-    ) {
-      continue;
-    }
-    if (getActiveStagedCwd(ticket)) {
-      stagedToDiscard.push(cloneTicketRecord(ticket));
-      clearTicketStagedPointers(ticket, now);
-    }
-    transitionTicketStatus(ticket, "closed", now);
-    ticket.waiting = undefined;
-    delete ticket.quotaPause;
-    delete ticket.runHealthStuck;
-    delete ticket.modelEscalation;
-    ticket.activeTaskId = undefined;
-    ticket.resumePrompt = undefined;
-    ticket.resumeAttachmentIds = undefined;
-    ticket.wakePending = undefined;
-    if (ticket.schedule) ticket.schedule.nextRunAt = null;
-    releaseProjectWrite(state, ticket.id);
-    const prior = ticket.recovery;
-    ticket.recovery = undefined;
-    if (prior) {
-      const rootId = prior.rootTicketId ?? ticket.id;
-      for (const related of Object.values(state.tickets)) {
-        if (related.id !== ticket.id && (related.recovery?.rootTicketId ?? related.id) === rootId && related.recovery?.startedAt === prior.startedAt) {
-          related.recovery = undefined;
-          related.autoRecoverySuppressed = true;
-        }
-      }
-    }
-    ticket.closure = {
-      kind: "obsolete",
-      reason: "会话已删除",
-      at: now,
-    };
-    ticket.updatedAt = now;
-    closedCount += 1;
-  }
-  return { closedCount, stagedToDiscard };
+  return { closedCount: n, stagedToDiscard: st };
 }

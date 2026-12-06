@@ -1,479 +1,346 @@
-import { createHash, randomUUID } from "node:crypto";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, defineEntry, type ConversationId, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
+import { randomUUID } from "node:crypto";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
+import { defineDoc, defineEntry, type ConversationId as ConvId, type Harness, type JsonObject, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { kset, safeInt, sha256, vals } from "./capability-helpers.js";
+import { compact } from "./core/validation.js";
 import { shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import { KuloStateDoc } from "./state.js";
-import {
-  UiActionInputSchema, getUiSpecFields, messagePartFallback, validateUiActionValues, validateUiCardInput, validateUiValues,
-  type ChatAttachment, type ChatReplyReference, type DiagramMotionMode, type MessagePart, type UiActionDefinition, type UiActionInput, type UiActionReceipt,
-  type UiCardInput, type UiCardSnapshot, type UiFieldDefinition, type UiSpec,
-} from "@kulo/protocol";
+import { cloneDurable as clone } from "./ticket-card-view.js";
 
-export interface UiCardSource {
-  conversationId: number;
-  callId: string;
-  toolCallId?: string;
-  topicId?: string;
-  ticketId?: string;
-}
+type Card = P.UiCardSnapshot;
+type Att = P.ChatAttachment;
+type Src = UiCardSource;
+type ImpFn = () => Promise<Att>;
+type FinFn = (tx: Tx, a: Att) => Promise<void>;
+const MEDIA = kset("image audio video file");
+
+export interface UiCardSource { conversationId: number; callId: string; toolCallId?: string; topicId?: string; ticketId?: string }
 export interface UiAssetPublicationInput { path: string; assetId?: string; name?: string; mimeType?: string; caption?: string; ticketId?: string }
 export interface UiDiagramPublicationInput {
-  title: string;
-  svg: string;
-  fallbackText: string;
-  caption?: string;
-  motion?: DiagramMotionMode;
-  allowGeometryWarnings?: boolean;
+  title: string; svg: string; fallbackText: string; caption?: string; motion?: P.DiagramMotionMode; allowGeometryWarnings?: boolean;
 }
-export interface ContentPublicationData {
-  parts: MessagePart[];
-  fallbackText: string;
-  createdAt?: number;
-  source?: { conversationId: number; callId: string };
-}
+export interface ContentPublicationData { parts: P.MessagePart[]; fallbackText: string; createdAt?: number; source?: { conversationId: number; callId: string } }
 export const ContentPublicationEntry = defineEntry<ContentPublicationData & JsonObject>("kulo.content_publication");
 export const UiActionEntry = defineEntry<JsonObject>("kulo.ui_action");
-export const KuloUserEntry = defineEntry<{ kuloContentVersion: 1; text: string; attachments: ChatAttachment[]; replyTo?: ChatReplyReference; agentDispatchIntent?: import("@kulo/protocol").AgentDispatchIntent } & JsonObject>("kulo.user");
-
-type Operation = { fingerprint: string; result: { kind: "card"; card: UiCardSnapshot } | { kind: "asset"; asset: ChatAttachment } | { kind: "device-invitation" } };
-type ActionOutcome = { ok: true; receipt: UiActionReceipt } | { ok: false; error: { code: string; message: string; status: number; card: UiCardSnapshot } };
-type StoredReceipt = { fingerprint: string; outcome: ActionOutcome };
+export const KuloUserEntry = defineEntry<{
+  kuloContentVersion: 1; text: string; attachments: Att[]; replyTo?: P.ChatReplyReference; agentDispatchIntent?: P.AgentDispatchIntent;
+} & JsonObject>("kulo.user");
+type Op = { fingerprint: string; result: { kind: "card"; card: Card } | { kind: "asset"; asset: Att } | { kind: "device-invitation" } };
+type Outcome = { ok: true; receipt: P.UiActionReceipt } | { ok: false; error: { code: string; message: string; status: number; card: Card } };
 export interface UiCardsState {
-  namespace?: string;
-  cards: Record<string, UiCardSnapshot>;
-  operations: Record<string, Operation>;
-  receipts: Record<string, StoredReceipt>;
-  publicationFailures?: Record<string, string>;
+  namespace?: string; cards: Record<string, Card>; operations: Record<string, Op>;
+  receipts: Record<string, { fingerprint: string; outcome: Outcome }>; publicationFailures?: Record<string, string>;
 }
 export const UiCardsDoc = defineDoc<UiCardsState & JsonObject>({
   kind: "kulo.ui-cards", version: 1, scope: "session",
   initial: () => ({ namespace: randomUUID(), cards: {}, operations: {}, receipts: {} }) as UiCardsState & JsonObject,
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
+  checkpointWhen: (_v, _o, i) => i.deltasSinceBase >= 32,
 });
-
 export class UiCardError extends Error {
   readonly code: string;
   readonly status: number;
-  readonly card?: UiCardSnapshot;
-  constructor(code: string, message: string, status = 400, card?: UiCardSnapshot) {
-    super(message); this.name = "UiCardError"; this.code = code; this.status = status;
+  readonly card?: Card;
+  constructor(code: string, message: string, status = 400, card?: Card) {
+    super(message);
+    this.name = "UiCardError";
+    this.code = code;
+    this.status = status;
     if (card) this.card = clone(card);
   }
 }
-
-function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") return `{${Object.keys(value).sort().filter((key) => (value as Record<string, unknown>)[key] !== undefined).map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
-  return JSON.stringify(value);
+function fail(code: string, msg: string, status = 400, card?: Card): never { throw new UiCardError(code, msg, status, card); }
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (!v || typeof v !== "object") return JSON.stringify(v);
+  const r = v as Record<string, unknown>;
+  return `{${Object.keys(r).sort().filter((k) => r[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonical(r[k])}`).join(",")}}`;
 }
-function hash(value: unknown): string { return createHash("sha256").update(canonical(value)).digest("hex"); }
-function sourceKey(source: UiCardSource): string { return `call_${hash([source.conversationId, source.callId])}`; }
-function publicationSource(source: UiCardSource): Pick<ContentPublicationData, "source"> {
-  return source.toolCallId ? { source: { conversationId: source.conversationId, callId: source.toolCallId } } : {};
+const hash = (v: unknown) => sha256(canonical(v));
+const srcKey = (s: Src) => `call_${hash([s.conversationId, s.callId])}`;
+const appendPub = (tx: Tx, s: Src, parts: P.MessagePart[], fallbackText: string) => {
+  const src = s.toolCallId ? { source: { conversationId: s.conversationId, callId: s.toolCallId } } : {};
+  return tx.appendEntry(ContentPublicationEntry, s.conversationId as ConvId, {
+    data: { parts, fallbackText, createdAt: Date.now(), ...src } as ContentPublicationData & JsonObject,
+  });
+};
+function checkSource(s: Src) {
+  if (!safeInt(s.conversationId, 0) || typeof s.callId !== "string" || !s.callId || s.callId.length > 240) fail("invalid_ui_source", "卡片来源无效。");
 }
-function checkSource(source: UiCardSource): void {
-  if (!Number.isSafeInteger(source.conversationId) || source.conversationId < 0 || typeof source.callId !== "string" || !source.callId || source.callId.length > 240) throw new UiCardError("invalid_ui_source", "卡片来源无效。");
+function parseCard(raw: unknown): P.UiCardInput {
+  try { return P.validateUiCardInput(raw); } catch (e) { fail("invalid_ui_spec", e instanceof Error ? e.message : "卡片格式无效。"); }
 }
-function validatedInput(raw: unknown): UiCardInput {
-  try { return validateUiCardInput(raw); }
-  catch (error) { throw new UiCardError("invalid_ui_spec", error instanceof Error ? error.message : "卡片格式无效。"); }
-}
-function actionFields(base: UiFieldDefinition[], action: UiActionDefinition): UiFieldDefinition[] {
-  return base.map((field) => {
-    const declared = action.fields?.find((item) => item.name === field.name);
-    if (!declared) return clone(field);
-    const options = field.options && declared.options ? field.options.filter((value) => declared.options!.includes(value)) : field.options;
-    if (options && !options.length) throw new UiCardError("invalid_ui_spec", "选项约束没有可用值。");
-    const min = field.min === undefined ? declared.min : declared.min === undefined ? field.min : Math.max(field.min, declared.min);
-    const max = field.max === undefined ? declared.max : declared.max === undefined ? field.max : Math.min(field.max, declared.max);
-    if (min !== undefined && max !== undefined && min > max) throw new UiCardError("invalid_ui_spec", "字段范围没有可用值。");
-    return { ...field, ...(declared.label ? { label: declared.label } : {}), required: !!(field.required || declared.required),
-      ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }),
-      ...(field.maxLength === undefined && declared.maxLength === undefined ? {} : { maxLength: Math.min(field.maxLength ?? 32_000, declared.maxLength ?? 32_000) }),
-      ...(options ? { options } : {}),
-    };
+const bound = (fn: (a: number, b: number) => number, a?: number, b?: number) => (a == null ? b : b == null ? a : fn(a, b));
+function actionFields(base: P.UiFieldDefinition[], act: P.UiActionDefinition): P.UiFieldDefinition[] {
+  return base.map((f) => {
+    const d = act.fields?.find((i) => i.name === f.name);
+    if (!d) return clone(f);
+    const options = f.options && d.options ? f.options.filter((v) => d.options!.includes(v)) : f.options;
+    if (options && !options.length) fail("invalid_ui_spec", "选项约束没有可用值。");
+    const min = bound(Math.max, f.min, d.min);
+    const max = bound(Math.min, f.max, d.max);
+    if (min != null && max != null && min > max) fail("invalid_ui_spec", "字段范围没有可用值。");
+    const maxLength = f.maxLength == null && d.maxLength == null ? undefined : Math.min(f.maxLength ?? 32_000, d.maxLength ?? 32_000);
+    return compact({ ...f, label: d.label || f.label, required: Boolean(f.required || d.required), min, max, maxLength, options });
   });
 }
-function normalize(input: UiCardInput, cardId: string): Pick<UiCardSnapshot, "title" | "spec" | "actions" | "committedState"> {
-  const spec = clone(input.spec);
-  const fields = getUiSpecFields(spec);
-  const aliases = new Map(input.actions.map((action) => [action.id, `uia_${hash([cardId, action.id]).slice(0, 32)}`]));
-  const actions = input.actions.map((action) => ({ ...clone(action), id: aliases.get(action.id)!, fields: action.kind === "submit" ? actionFields(fields, action) : [] }));
-  for (const element of Object.values(spec.elements)) if (element.type === "Button") element.props.actionId = aliases.get(String(element.props.actionId))!;
-  let committedState;
-  try { committedState = validateUiValues(fields, spec.state?.values ?? {}, false); }
-  catch (error) { throw new UiCardError("invalid_ui_spec", error instanceof Error ? error.message : "初始输入无效。"); }
-  return { title: input.title, spec, actions, committedState };
+function normalize(i: P.UiCardInput, id: string): Pick<Card, "title" | "spec" | "actions" | "committedState"> {
+  const spec = clone(i.spec);
+  const fs = P.getUiSpecFields(spec);
+  const als = new Map(i.actions.map((a) => [a.id, `uia_${hash([id, a.id]).slice(0, 32)}`]));
+  const actions = i.actions.map((a) => ({ ...clone(a), id: als.get(a.id)!, fields: a.kind === "submit" ? actionFields(fs, a) : [] }));
+  for (const el of vals(spec.elements)) if (el.type === "Button") el.props.actionId = als.get(String(el.props.actionId))!;
+  try { return { title: i.title, spec, actions, committedState: P.validateUiValues(fs, spec.state?.values ?? {}, false) }; }
+  catch (e) { fail("invalid_ui_spec", e instanceof Error ? e.message : "初始输入无效。"); }
 }
-
 export interface UiSubmitOptions {
-  /** Runs inside the same durable tx right before conversation.submit, only on non-deduplicated accepted submits. */
-  beforeConversationSubmit?: (tx: Tx, ctx: {
-    card: UiCardSnapshot;
-    action: UiActionDefinition;
-    values: import("@kulo/protocol").UiValues;
-  }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject } | void>;
+  beforeConversationSubmit?: (tx: Tx, c: { card: Card; action: P.UiActionDefinition; values: P.UiValues }) => Promise<{ resultSummary?: string; systemEffect?: JsonObject } | void>;
 }
-
 export interface AcpMainBrainCardTurnInput {
-  topicId: string;
-  conversationId: number;
-  inputEntryId?: number;
-  promptText: string;
-  requestId?: string;
-  whenBusy?: "steer" | "followUp";
-  receivedAt?: number;
+  topicId: string; conversationId: number; inputEntryId?: number; promptText: string; requestId?: string; whenBusy?: "steer" | "followUp"; receivedAt?: number;
 }
-
 export interface KuloUiCardsOptions {
-  harness: Harness;
-  onChange?: (card: UiCardSnapshot) => void | Promise<void>;
-  validateAssetReferences?: (spec: UiSpec, source: UiCardSource) => void;
-  isAcpMainBrainActive?: () => boolean;
-  onAcpMainBrainCardTurn?: (input: AcpMainBrainCardTurnInput) => void;
+  harness: Harness; onChange?: (c: Card) => void | Promise<void>; validateAssetReferences?: (spec: P.UiSpec, s: Src) => void;
+  isAcpMainBrainActive?: () => boolean; onAcpMainBrainCardTurn?: (i: AcpMainBrainCardTurnInput) => void;
 }
-
 export class KuloUiCards {
-  readonly #host: KuloUiCardsOptions;
-  readonly #imports = new Map<string, { fingerprint: string; promise: Promise<ChatAttachment> }>();
-  constructor(host: KuloUiCardsOptions) {
-    this.#host = host;
+  readonly #h: KuloUiCardsOptions;
+  readonly #imps = new Map<string, { fp: string; p: Promise<Att> }>();
+  constructor(host: KuloUiCardsOptions) { this.#h = host; }
+  #snap = () => this.#h.harness.snapshot(UiCardsDoc, BG);
+  #tx = <T>(fn: (tx: Tx) => Promise<T>) => this.#h.harness.commit(fn, BG);
+  async snapshot(cid: number): Promise<Card[]> { return clone(vals((await this.#snap())?.cards).filter((c) => c.originConversationId === cid)); }
+  async get(id: string): Promise<Card | undefined> {
+    const c = (await this.#snap())?.cards[id];
+    return c ? clone(c) : undefined;
   }
-
-  async snapshot(conversationId: number): Promise<UiCardSnapshot[]> {
-    const doc = await this.#host.harness.snapshot(UiCardsDoc, BACKGROUND_CONTEXT);
-    return clone(Object.values(doc?.cards ?? {}).filter((card) => card.originConversationId === conversationId));
-  }
-
-  async get(cardId: string): Promise<UiCardSnapshot | undefined> {
-    const doc = await this.#host.harness.snapshot(UiCardsDoc, BACKGROUND_CONTEXT);
-    return doc?.cards[cardId] ? clone(doc.cards[cardId]) : undefined;
-  }
-
-  async showDeviceInvitation(hubId: string, hubName: string, source: UiCardSource): Promise<void> {
-    checkSource(source);
-    const key = sourceKey(source);
-    const fingerprint = hash({ type: "device-invitation", hubId });
-    await this.#host.harness.commit(async (tx) => {
+  async showDeviceInvitation(hubId: string, hubName: string, s: Src) {
+    checkSource(s);
+    const k = srcKey(s);
+    const fp = hash({ type: "device-invitation", hubId });
+    await this.#tx(async (tx) => {
       const doc = await tx.doc(UiCardsDoc);
-      const prior = doc.operations[key];
-      if (prior) {
-        if (prior.fingerprint !== fingerprint || prior.result.kind !== "device-invitation") throw new UiCardError("ui_call_conflict", "同一工具调用不能发布不同内容。", 409);
-        return;
-      }
-      const part: MessagePart = { partId: `invite:${key}`, type: "device-invitation", hubId, hubName };
-      await tx.appendEntry(ContentPublicationEntry, source.conversationId as ConversationId, {
-        data: { parts: [part], fallbackText: messagePartFallback(part), createdAt: Date.now(), ...publicationSource(source) } as ContentPublicationData & JsonObject,
-      });
-      doc.operations[key] = { fingerprint, result: { kind: "device-invitation" } };
-    }, BACKGROUND_CONTEXT);
+      if (doc.operations[k]) return void this.#prior(doc.operations[k], fp, "device-invitation");
+      const part: P.MessagePart = { partId: `invite:${k}`, type: "device-invitation", hubId, hubName };
+      await appendPub(tx, s, [part], P.messagePartFallback(part));
+      doc.operations[k] = { fingerprint: fp, result: { kind: "device-invitation" } };
+    });
   }
-
-  async show(raw: UiCardInput, source: UiCardSource): Promise<UiCardSnapshot> {
-    checkSource(source);
-    const input = validatedInput(raw);
-    const key = sourceKey(source);
-    const fingerprint = hash({ type: "show", input });
-    let changed = false;
-    const result = await this.#host.harness.commit(async (tx) => {
-      const doc = await tx.doc(UiCardsDoc);
-      const existing = doc.operations[key];
-      if (existing) return this.#priorCard(existing, fingerprint);
+  async #commitCard<T extends Card | undefined>(work: (tx: Tx, doc: UiCardsState, mark: () => void) => Promise<T>): Promise<T> {
+    let chg = false;
+    const res = await this.#tx(async (tx) => work(tx, await tx.doc(UiCardsDoc), () => { chg = true; }));
+    if (chg && res) await this.#h.onChange?.(clone(res));
+    return (res ? clone(res) : res) as T;
+  }
+  #saveCard(doc: UiCardsState, k: string, fp: string, card: Card, mark: () => void) {
+    doc.cards[card.cardId] = clone(card);
+    doc.operations[k] = { fingerprint: fp, result: { kind: "card", card: clone(card) } };
+    mark();
+    return card;
+  }
+  async show(raw: P.UiCardInput, s: Src): Promise<Card> {
+    checkSource(s);
+    const i = parseCard(raw);
+    const k = srcKey(s);
+    const fp = hash({ type: "show", input: i });
+    return this.#commitCard(async (tx, doc, mark) => {
+      if (doc.operations[k]) return this.#prior(doc.operations[k], fp, "card");
       doc.namespace ??= randomUUID();
-      const cardId = `uic_${hash([doc.namespace, source.conversationId, source.callId]).slice(0, 32)}`;
-      const values = normalize(input, cardId);
-      this.#host.validateAssetReferences?.(values.spec, source);
-      const card: UiCardSnapshot = { cardId, schemaVersion: 1, catalogVersion: 1, revision: 1, ...values, status: "ready", originConversationId: source.conversationId,
-        ...(source.topicId ? { topicId: source.topicId } : {}), ...(source.ticketId ? { ticketId: source.ticketId } : {}) };
-      const fallbackText = input.fallbackText?.trim() || input.title;
-      const entry = await tx.appendEntry(ContentPublicationEntry, source.conversationId as ConversationId, {
-        data: { parts: [{ partId: `${cardId}:ui`, type: "ui", cardId, fallbackText }], fallbackText, createdAt: Date.now(), ...publicationSource(source) } as ContentPublicationData & JsonObject,
+      const cardId = `uic_${hash([doc.namespace, s.conversationId, s.callId]).slice(0, 32)}`;
+      const vs = normalize(i, cardId);
+      this.#h.validateAssetReferences?.(vs.spec, s);
+      const card: Card = compact({
+        cardId, schemaVersion: 1 as const, catalogVersion: 1 as const, revision: 1, ...vs,
+        status: "ready" as const, originConversationId: s.conversationId, topicId: s.topicId, ticketId: s.ticketId,
       });
-      card.sourceEntryId = Number(entry.id);
-      doc.cards[cardId] = clone(card);
-      doc.operations[key] = { fingerprint, result: { kind: "card", card: clone(card) } };
-      changed = true;
-      return card;
-    }, BACKGROUND_CONTEXT);
-    if (changed) await this.#host.onChange?.(clone(result));
-    return clone(result);
+      const fb = i.fallbackText?.trim() || i.title;
+      card.sourceEntryId = Number((await appendPub(tx, s, [{ partId: `${cardId}:ui`, type: "ui", cardId, fallbackText: fb }], fb)).id);
+      return this.#saveCard(doc, k, fp, card, mark);
+    });
   }
-
-  async update(raw: UiCardInput & { cardId: string; revision: number }, source: UiCardSource): Promise<UiCardSnapshot> {
-    checkSource(source);
-    const { cardId, revision, ...definition } = raw;
-    if (typeof cardId !== "string" || !Number.isSafeInteger(revision) || revision < 1) throw new UiCardError("invalid_ui_revision", "卡片版本无效。");
-    const input = validatedInput(definition);
-    const key = sourceKey(source);
-    const fingerprint = hash({ type: "update", cardId, revision, input });
-    let changed = false;
-    const result = await this.#host.harness.commit(async (tx) => {
-      const doc = await tx.doc(UiCardsDoc);
-      const existing = doc.operations[key];
-      if (existing) return this.#priorCard(existing, fingerprint);
-      const current = doc.cards[cardId];
-      this.#scope(current, source.conversationId);
-      if (current!.revision !== revision || current!.status !== "ready") throw new UiCardError("ui_revision_conflict", "卡片已更新，请查看最新内容。", 409, current);
-      const card: UiCardSnapshot = { ...clone(current!), ...normalize(input, cardId), revision: revision + 1 };
-      this.#host.validateAssetReferences?.(card.spec, source);
-      doc.cards[cardId] = clone(card);
-      doc.operations[key] = { fingerprint, result: { kind: "card", card: clone(card) } };
-      changed = true;
-      return card;
-    }, BACKGROUND_CONTEXT);
-    if (changed) await this.#host.onChange?.(clone(result));
-    return clone(result);
+  async update(raw: P.UiCardInput & { cardId: string; revision: number }, s: Src): Promise<Card> {
+    checkSource(s);
+    const { cardId, revision, ...def } = raw;
+    if (typeof cardId !== "string" || !safeInt(revision, 1)) fail("invalid_ui_revision", "卡片版本无效。");
+    const i = parseCard(def);
+    const k = srcKey(s);
+    const fp = hash({ type: "update", cardId, revision, input: i });
+    return this.#commitCard(async (_tx, doc, mark) => {
+      if (doc.operations[k]) return this.#prior(doc.operations[k], fp, "card");
+      const cur = this.#scope(doc.cards[cardId], s.conversationId);
+      if (cur.revision !== revision || cur.status !== "ready") fail("ui_revision_conflict", "卡片已更新，请查看最新内容。", 409, cur);
+      const card: Card = { ...clone(cur), ...normalize(i, cardId), revision: revision + 1 };
+      this.#h.validateAssetReferences?.(card.spec, s);
+      return this.#saveCard(doc, k, fp, card, mark);
+    });
   }
-
-  async submit(raw: UiActionInput, actor: { conversationId: number }, options?: UiSubmitOptions): Promise<UiActionReceipt> {
-    const parsed = UiActionInputSchema.safeParse(raw);
-    if (!parsed.success) throw new UiCardError("invalid_ui_action", "卡片操作格式无效。");
-    const input = parsed.data;
-    const conversation = await this.#host.harness.conversation(actor.conversationId as ConversationId, BACKGROUND_CONTEXT);
-    if (!conversation) throw new UiCardError("ui_card_not_found", "卡片所在对话不存在。", 404);
-    const fingerprint = hash(input);
-    const commandKey = `command_${hash([actor.conversationId, input.commandId])}`;
-    let changed = false;
-    let acpTurn: { topicId: string; conversationId: number; submissionId: SubmissionId; promptText: string; requestId: string; receivedAt: number } | undefined;
-    const outcome = await this.#host.harness.commit<ActionOutcome>(async (tx) => {
-      const [doc, state] = await Promise.all([tx.doc(UiCardsDoc), tx.doc(KuloStateDoc)]);
-      const current = doc.cards[input.cardId];
-      this.#scope(current, actor.conversationId);
-      const prior = doc.receipts[commandKey];
-      if (prior) {
-        if (prior.fingerprint !== fingerprint) throw new UiCardError("ui_command_conflict", "同一操作编号不能提交不同内容。", 409, current);
-        return prior.outcome.ok ? { ok: true, receipt: { ...clone(prior.outcome.receipt), deduplicated: true } } : clone(prior.outcome);
+  async submit(raw: P.UiActionInput, actor: { conversationId: number }, opts?: UiSubmitOptions): Promise<P.UiActionReceipt> {
+    const p = P.UiActionInputSchema.safeParse(raw);
+    if (!p.success) fail("invalid_ui_action", "卡片操作格式无效。");
+    const { cardId, commandId, revision, actionId, values } = p.data;
+    const cid = actor.conversationId;
+    const { harness: h, onChange, isAcpMainBrainActive, onAcpMainBrainCardTurn } = this.#h;
+    const conv = await h.conversation(cid as ConvId, BG);
+    if (!conv) fail("ui_card_not_found", "卡片所在对话不存在。", 404);
+    const fp = hash(p.data);
+    const cmdKey = `command_${hash([cid, commandId])}`;
+    let chg = false;
+    let acp: { topicId: string; subId: SubmissionId; promptText: string; requestId: string; receivedAt: number } | undefined;
+    const out = await this.#tx<Outcome>(async (tx) => {
+      const [doc, st] = await Promise.all([tx.doc(UiCardsDoc), tx.doc(KuloStateDoc)]);
+      const cur = this.#scope(doc.cards[cardId], cid);
+      const pr = doc.receipts[cmdKey];
+      if (pr) {
+        if (pr.fingerprint !== fp) fail("ui_command_conflict", "同一操作编号不能提交不同内容。", 409, cur);
+        return pr.outcome.ok ? { ok: true, receipt: { ...clone(pr.outcome.receipt), deduplicated: true } } : clone(pr.outcome);
       }
-      const topicId = state.conversationToTopic?.[String(actor.conversationId)];
-      const topic = topicId ? state.topics?.[topicId] : undefined;
-      if (topic?.deletedAt !== undefined) throw new UiCardError("topic_deleted", "会话已删除。", 404, current);
-      if (topic?.archived) throw new UiCardError("topic_archived", "会话已归档，请还原后再操作卡片。", 409, current);
-      const reject = (code: string, message: string, status: number): ActionOutcome => {
-        const outcome: ActionOutcome = { ok: false, error: { code, message, status, card: clone(current!) } };
-        doc.receipts[commandKey] = { fingerprint, outcome: clone(outcome) };
-        return outcome;
+      const tid = st.conversationToTopic?.[String(cid)];
+      const t = tid ? st.topics?.[tid] : undefined;
+      if (t?.deletedAt != null) fail("topic_deleted", "会话已删除。", 404, cur);
+      if (t?.archived) fail("topic_archived", "会话已归档，请还原后再操作卡片。", 409, cur);
+      const rej = (code: string, message: string, status: number): Outcome => {
+        const err: Outcome = { ok: false, error: { code, message, status, card: clone(cur) } };
+        doc.receipts[cmdKey] = { fingerprint: fp, outcome: clone(err) };
+        return err;
       };
-      if (current!.revision !== input.revision || current!.status !== "ready") return reject("ui_revision_conflict", "卡片已更新，请查看最新内容。", 409);
-      const action = current!.actions.find((item) => item.id === input.actionId);
-      if (!action) return reject("invalid_ui_action", "卡片操作不存在。", 400);
-      const values = validateUiActionValues(action, input.values);
-      if (!values.success) return reject("invalid_ui_values", Object.values(values.errors).join("；"), 400);
-      const card: UiCardSnapshot = { ...clone(current!), revision: current!.revision + 1,
-        status: action.kind === "cancel" ? "cancelled" : "submitted", committedState: action.kind === "cancel" ? clone(current!.committedState) : clone(values.data),
-        resultSummary: action.kind === "cancel" ? "已取消" : "已提交给 Agent" };
-      const hookResult = await options?.beforeConversationSubmit?.(tx, { card: clone(card), action: clone(action), values: clone(values.data) });
-      if (hookResult?.resultSummary) card.resultSummary = hookResult.resultSummary;
-      // Keep `type: "kulo.ui.action"` as the first key to preserve chat transcript prefix matching.
-      const structured = {
-        type: "kulo.ui.action",
-        schemaVersion: 1,
-        cardId: card.cardId,
-        revision: input.revision,
-        title: card.title,
-        action: { id: action.id, label: action.label, kind: action.kind },
-        values: values.data,
-        commandId: input.commandId,
-        ...(hookResult?.systemEffect ? { systemEffect: hookResult.systemEffect } : {}),
+      if (cur.revision !== revision || cur.status !== "ready") return rej("ui_revision_conflict", "卡片已更新，请查看最新内容。", 409);
+      const act = cur.actions.find((i) => i.id === actionId);
+      if (!act) return rej("invalid_ui_action", "卡片操作不存在。", 400);
+      const vr = P.validateUiActionValues(act, values);
+      if (!vr.success) return rej("invalid_ui_values", vals(vr.errors).join("；"), 400);
+      const cancel = act.kind === "cancel";
+      const card: Card = {
+        ...clone(cur), revision: cur.revision + 1, status: cancel ? "cancelled" : "submitted",
+        committedState: clone(cancel ? cur.committedState : vr.data), resultSummary: cancel ? "已取消" : "已提交给 Agent",
       };
-      // Admission must precede appendEntry; Pi makes the input, lock and receipt one durable commit.
-      const text = JSON.stringify(structured);
-      const isAcpTurn = shouldSubmitAsContextOnlyWrite(
-        Boolean(this.#host.isAcpMainBrainActive?.()),
-        Number(conversation.id),
-        state,
-      );
-      const requestId = `kulo:ui-action:${actor.conversationId}:${input.commandId}`;
-      const submittedAt = Date.now();
-      const submissionId = isAcpTurn
-        ? await conversation.submit(tx, {
-            type: "write",
-            requestId,
-            entry: {
-              kind: KuloUserEntry.kind,
-              data: { kuloContentVersion: 1, text, attachments: [], requestId, createdAt: submittedAt },
-              model: [{ role: "user", content: text, timestamp: submittedAt }],
-            },
-          })
-        : await conversation.submit(tx, {
-            type: "input",
-            content: text,
-            whenBusy: "followUp",
-            entry: { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [] } },
-          });
-      const receipt: UiActionReceipt = { commandId: input.commandId, cardId: card.cardId, revision: card.revision, status: card.status, card: clone(card) };
-      doc.cards[input.cardId] = clone(card);
-      doc.receipts[commandKey] = { fingerprint, outcome: { ok: true, receipt: clone(receipt) } };
-      await tx.appendEntry(UiActionEntry, actor.conversationId as ConversationId, { data: { ...structured, submissionId: Number(submissionId), receipt: clone(receipt) } as unknown as JsonObject });
-      changed = true;
-      if (isAcpTurn) {
-        acpTurn = { topicId: topicId ?? "root", conversationId: Number(conversation.id), submissionId, promptText: text, requestId, receivedAt: submittedAt };
-      }
+      const hk = await opts?.beforeConversationSubmit?.(tx, { card: clone(card), action: clone(act), values: clone(vr.data) });
+      if (hk?.resultSummary) card.resultSummary = hk.resultSummary;
+      const body = compact({
+        type: "kulo.ui.action", schemaVersion: 1, cardId, revision, title: card.title,
+        action: { id: act.id, label: act.label, kind: act.kind }, values: vr.data, commandId, systemEffect: hk?.systemEffect,
+      });
+      const text = JSON.stringify(body);
+      const isAcp = shouldSubmitAsContextOnlyWrite(Boolean(isAcpMainBrainActive?.()), cid, st);
+      const reqId = `kulo:ui-action:${cid}:${commandId}`;
+      const at = Date.now();
+      const entry = { kind: KuloUserEntry.kind, data: { kuloContentVersion: 1, text, attachments: [], ...(isAcp ? { requestId: reqId, createdAt: at } : {}) } };
+      const subId = await conv.submit(tx, isAcp
+        ? { type: "write", requestId: reqId, entry: { ...entry, model: [{ role: "user", content: text, timestamp: at }] } }
+        : { type: "input", content: text, whenBusy: "followUp", entry });
+      const receipt: P.UiActionReceipt = { commandId, cardId, revision: card.revision, status: card.status, card: clone(card) };
+      doc.cards[cardId] = clone(card);
+      doc.receipts[cmdKey] = { fingerprint: fp, outcome: { ok: true, receipt: clone(receipt) } };
+      await tx.appendEntry(UiActionEntry, cid as ConvId, { data: { ...body, submissionId: Number(subId), receipt: clone(receipt) } as unknown as JsonObject });
+      chg = true;
+      if (isAcp) acp = { topicId: tid ?? "root", subId, promptText: text, requestId: reqId, receivedAt: at };
       return { ok: true, receipt };
-    }, BACKGROUND_CONTEXT);
-    if (!outcome.ok) throw new UiCardError(outcome.error.code, outcome.error.message, outcome.error.status, outcome.error.card);
-    if (changed && outcome.receipt.card) await this.#host.onChange?.(clone(outcome.receipt.card));
-    if (acpTurn) {
-      const sub = await this.#host.harness.submission(acpTurn.submissionId, BACKGROUND_CONTEXT);
-      const subRecord = sub ? await sub.status(BACKGROUND_CONTEXT) : undefined;
-      const inputEntryId = subRecord?.status === "done" && subRecord.entry !== undefined ? Number(subRecord.entry) : undefined;
-      this.#host.onAcpMainBrainCardTurn?.({
-        topicId: acpTurn.topicId,
-        conversationId: acpTurn.conversationId,
-        ...(inputEntryId !== undefined ? { inputEntryId } : {}),
-        promptText: acpTurn.promptText,
-        requestId: acpTurn.requestId,
-        whenBusy: "followUp",
-        receivedAt: acpTurn.receivedAt,
-      });
+    });
+    if (!out.ok) fail(out.error.code, out.error.message, out.error.status, out.error.card);
+    if (chg && out.receipt.card) await onChange?.(clone(out.receipt.card));
+    if (acp) {
+      const sub = await h.submission(acp.subId, BG);
+      const rec = sub ? await sub.status(BG) : undefined;
+      const inputEntryId = rec?.status === "done" && rec.entry != null ? Number(rec.entry) : undefined;
+      onAcpMainBrainCardTurn?.(compact({
+        topicId: acp.topicId, conversationId: cid, inputEntryId,
+        promptText: acp.promptText, requestId: acp.requestId, whenBusy: "followUp" as const, receivedAt: acp.receivedAt,
+      }));
     }
-    return clone(outcome.receipt);
+    return clone(out.receipt);
   }
-
-  async settle(
-    cardId: string,
-    resolution: {
-      status: "submitted" | "cancelled";
-      resultSummary: string;
-      committedState?: import("@kulo/protocol").UiValues;
-    },
-  ): Promise<UiCardSnapshot | undefined> {
-    let changed = false;
-    const updated = await this.#host.harness.commit(async (tx) => {
-      const doc = await tx.doc(UiCardsDoc);
-      const current = doc.cards[cardId];
-      if (!current) return undefined;
-      if (current.status !== "ready" && current.status !== "failed") return clone(current);
-      const nextCommitted = resolution.committedState
-        ? validateUiValues(getUiSpecFields(current.spec), resolution.committedState, false)
-        : clone(current.committedState);
-      const card: UiCardSnapshot = {
-        ...clone(current),
-        revision: current.revision + 1,
-        status: resolution.status,
-        committedState: nextCommitted,
-        resultSummary: resolution.resultSummary,
-      };
-      doc.cards[cardId] = clone(card);
-      changed = true;
+  async settle(id: string, r: { status: "submitted" | "cancelled"; resultSummary: string; committedState?: P.UiValues }): Promise<Card | undefined> {
+    return this.#commitCard(async (_tx, doc, mark) => {
+      const cur = doc.cards[id];
+      if (!cur) return;
+      if (cur.status !== "ready" && cur.status !== "failed") return clone(cur);
+      const cs = r.committedState ? P.validateUiValues(P.getUiSpecFields(cur.spec), r.committedState, false) : clone(cur.committedState);
+      const card: Card = { ...clone(cur), revision: cur.revision + 1, status: r.status, committedState: cs, resultSummary: r.resultSummary };
+      doc.cards[id] = clone(card);
+      mark();
       return card;
-    }, BACKGROUND_CONTEXT);
-    if (changed && updated) await this.#host.onChange?.(clone(updated));
-    return updated ? clone(updated) : undefined;
+    });
   }
-
-  async hasPublishedOperation(source: UiCardSource, visibility: "chat" | "review" = "chat"): Promise<boolean> {
-    checkSource(source);
-    const key = visibility === "review" ? `review:${sourceKey(source)}` : sourceKey(source);
-    const doc = await this.#host.harness.snapshot(UiCardsDoc, BACKGROUND_CONTEXT);
-    return Boolean(doc?.operations[key]);
+  async hasPublishedOperation(s: Src, vis: "chat" | "review" = "chat") {
+    checkSource(s);
+    return Boolean((await this.#snap())?.operations[vis === "review" ? `review:${srcKey(s)}` : srcKey(s)]);
   }
-
-  async stageAsset(input: UiAssetPublicationInput, source: UiCardSource, importAsset: () => Promise<ChatAttachment>, finalize?: (tx: Tx, asset: ChatAttachment) => Promise<void>): Promise<ChatAttachment> {
-    return this.publishAsset(input, source, importAsset, finalize, "review");
-  }
-
-  async publishAsset(input: UiAssetPublicationInput, source: UiCardSource, importAsset: () => Promise<ChatAttachment>, finalize?: (tx: Tx, asset: ChatAttachment) => Promise<void>, visibility: "chat" | "review" = "chat"): Promise<ChatAttachment> {
-    checkSource(source);
-    if (typeof input.path !== "string" || !input.path.trim() || input.path.length > 4096 || input.name && input.name.length > 240 || input.mimeType && input.mimeType.length > 120 || input.caption && input.caption.length > 2000) throw new UiCardError("invalid_asset_publication", "资源参数无效。");
-    const key = visibility === "review" ? `review:${sourceKey(source)}` : sourceKey(source);
-    const fingerprint = hash({ type: visibility === "review" ? "stage" : "publish", input });
-    const doc = await this.#host.harness.snapshot(UiCardsDoc, BACKGROUND_CONTEXT);
-    if (doc?.operations[key]) return this.#priorAsset(doc.operations[key], fingerprint);
-    const active = this.#imports.get(key);
-    if (active) {
-      if (active.fingerprint !== fingerprint) throw new UiCardError("ui_call_conflict", "同一工具调用不能发布不同内容。", 409);
-      return clone(await active.promise);
+  stageAsset(i: UiAssetPublicationInput, s: Src, imp: ImpFn, fin?: FinFn) { return this.publishAsset(i, s, imp, fin, "review"); }
+  async #publishManaged(
+    k: string, fp: string, s: Src, imp: ImpFn, ok: (a: Att) => boolean, errMsg: string,
+    pub: ((a: Att, partId: string) => { part: P.MessagePart; fb: string }) | undefined, fin?: FinFn, pfx = "asset",
+  ): Promise<Att> {
+    checkSource(s);
+    const doc = await this.#snap();
+    if (doc?.operations[k]) return this.#prior(doc.operations[k], fp, "asset");
+    const act = this.#imps.get(k);
+    if (act) {
+      if (act.fp !== fp) fail("ui_call_conflict", "同一工具调用不能发布不同内容。", 409);
+      return clone(await act.p);
     }
-    const promise = this.#publishImported(input, source, fingerprint, importAsset, finalize, visibility);
-    this.#imports.set(key, { fingerprint, promise });
-    try { return clone(await promise); } finally { this.#imports.delete(key); }
-  }
-
-  async publishDiagram(
-    input: { title: string; svg: string; fallbackText: string; caption?: string; motion: DiagramMotionMode },
-    source: UiCardSource,
-    importAsset: () => Promise<ChatAttachment>,
-    finalize?: (tx: Tx, asset: ChatAttachment) => Promise<void>,
-  ): Promise<ChatAttachment> {
-    checkSource(source);
-    const key = `diagram:${sourceKey(source)}`;
-    const fingerprint = hash({ type: "diagram", ...input });
-    const doc = await this.#host.harness.snapshot(UiCardsDoc, BACKGROUND_CONTEXT);
-    if (doc?.operations[key]) return this.#priorAsset(doc.operations[key], fingerprint);
-    const active = this.#imports.get(key);
-    if (active) {
-      if (active.fingerprint !== fingerprint) throw new UiCardError("ui_call_conflict", "同一工具调用不能发布不同内容。", 409);
-      return clone(await active.promise);
-    }
-    const promise = (async () => {
-      const asset = await importAsset();
-      if (!asset || !asset.id || asset.kind !== "file" || asset.presentation !== "diagram" || !asset.url.startsWith("/api/uploads/")) {
-        throw new UiCardError("invalid_published_asset", "图示资源导入无效。");
-      }
-      return this.#host.harness.commit(async (tx) => {
-        const currentDoc = await tx.doc(UiCardsDoc);
-        if (currentDoc.operations[key]) return this.#priorAsset(currentDoc.operations[key], fingerprint);
-        await finalize?.(tx, asset);
-        const topFallback = `${input.title}\n${input.fallbackText}`;
-        const parts: MessagePart[] = [{
-          partId: `diagram_${hash([source.conversationId, source.callId]).slice(0, 32)}`,
-          type: "file",
-          assetId: asset.id,
-          asset: clone(asset),
-          fallbackText: input.fallbackText,
-          ...(input.caption ? { caption: input.caption } : {}),
-        }];
-        await tx.appendEntry(ContentPublicationEntry, source.conversationId as ConversationId, {
-          data: { parts, fallbackText: topFallback, createdAt: Date.now(), ...publicationSource(source) } as ContentPublicationData & JsonObject,
-        });
-        currentDoc.operations[key] = { fingerprint, result: { kind: "asset", asset: clone(asset) } };
-        return clone(asset);
-      }, BACKGROUND_CONTEXT);
-    })();
-    this.#imports.set(key, { fingerprint, promise });
-    try { return clone(await promise); } finally { this.#imports.delete(key); }
-  }
-
-  async publishAssetFailure(source: UiCardSource, message: string, markdown = message): Promise<void> {
-    checkSource(source);
-    await this.#host.harness.commit(async (tx) => {
-      const doc = await tx.doc(UiCardsDoc);
-      const key = sourceKey(source);
-      if (doc.publicationFailures?.[key]) return;
-      doc.publicationFailures ??= {};
-      doc.publicationFailures[key] = message;
-      await tx.appendEntry(ContentPublicationEntry, source.conversationId as ConversationId, {
-        data: { parts: [{ partId: `asset-failure:${key}`, type: "markdown", text: markdown }], fallbackText: message, createdAt: Date.now(), ...publicationSource(source) } as ContentPublicationData & JsonObject,
+    const partId = `${pfx}_${hash([s.conversationId, s.callId]).slice(0, 32)}`;
+    const p = (async () => {
+      const a = await imp();
+      if (!a?.id || !a.url.startsWith("/api/uploads/") || !ok(a)) fail("invalid_published_asset", errMsg);
+      return this.#tx(async (tx) => {
+        const d = await tx.doc(UiCardsDoc);
+        if (d.operations[k]) return this.#prior(d.operations[k], fp, "asset");
+        await fin?.(tx, a);
+        if (pub) {
+          const x = pub(a, partId);
+          await appendPub(tx, s, [x.part], x.fb);
+        }
+        d.operations[k] = { fingerprint: fp, result: { kind: "asset", asset: clone(a) } };
+        return clone(a);
       });
-    }, BACKGROUND_CONTEXT);
+    })();
+    this.#imps.set(k, { fp, p });
+    try { return clone(await p); } finally { this.#imps.delete(k); }
   }
-
-  async #publishImported(input: UiAssetPublicationInput, source: UiCardSource, fingerprint: string, importAsset: () => Promise<ChatAttachment>, finalize?: (tx: Tx, asset: ChatAttachment) => Promise<void>, visibility: "chat" | "review" = "chat"): Promise<ChatAttachment> {
-    const asset = await importAsset();
-    if (!asset || !asset.id || !["image", "audio", "video", "file"].includes(asset.kind) || !asset.url.startsWith("/api/uploads/")) throw new UiCardError("invalid_published_asset", "资源导入没有返回受管附件。");
-    return this.#host.harness.commit(async (tx) => {
+  async publishAsset(i: UiAssetPublicationInput, s: Src, imp: ImpFn, fin?: FinFn, vis: "chat" | "review" = "chat"): Promise<Att> {
+    checkSource(s);
+    if (typeof i.path !== "string" || !i.path.trim() || i.path.length > 4096) fail("invalid_asset_publication", "资源参数无效。");
+    if ((i.name?.length ?? 0) > 240 || (i.mimeType?.length ?? 0) > 120 || (i.caption?.length ?? 0) > 2000) fail("invalid_asset_publication", "资源参数无效。");
+    const k = vis === "review" ? `review:${srcKey(s)}` : srcKey(s);
+    const fp = hash({ type: vis === "review" ? "stage" : "publish", input: i });
+    const pub = vis === "chat" ? (a: Att, partId: string) => ({
+      part: compact({ partId, type: a.kind, assetId: a.id, asset: clone(a), caption: i.caption }), fb: i.caption || a.name,
+    }) : undefined;
+    return this.#publishManaged(k, fp, s, imp, (a) => MEDIA.has(a.kind), "资源导入没有返回受管附件。", pub, fin);
+  }
+  async publishDiagram(
+    i: { title: string; svg: string; fallbackText: string; caption?: string; motion: P.DiagramMotionMode },
+    s: Src, imp: ImpFn, fin?: FinFn,
+  ): Promise<Att> {
+    const pub = (a: Att, partId: string) => ({
+      part: compact({ partId, type: "file" as const, assetId: a.id, asset: clone(a), fallbackText: i.fallbackText, caption: i.caption }),
+      fb: `${i.title}\n${i.fallbackText}`,
+    });
+    const k = `diagram:${srcKey(s)}`;
+    const fp = hash({ type: "diagram", ...i });
+    return this.#publishManaged(k, fp, s, imp, (a) => a.kind === "file" && a.presentation === "diagram", "图示资源导入无效。", pub, fin, "diagram");
+  }
+  async publishAssetFailure(s: Src, msg: string, md = msg) {
+    checkSource(s);
+    await this.#tx(async (tx) => {
       const doc = await tx.doc(UiCardsDoc);
-      const key = visibility === "review" ? `review:${sourceKey(source)}` : sourceKey(source);
-      if (doc.operations[key]) return this.#priorAsset(doc.operations[key], fingerprint);
-      await finalize?.(tx, asset);
-      const fallbackText = input.caption || asset.name;
-      const parts: MessagePart[] = [{ partId: `asset_${hash([source.conversationId, source.callId]).slice(0, 32)}`, type: asset.kind, assetId: asset.id, asset: clone(asset), ...(input.caption ? { caption: input.caption } : {}) }];
-      if (visibility === "chat") await tx.appendEntry(ContentPublicationEntry, source.conversationId as ConversationId, { data: { parts, fallbackText, createdAt: Date.now(), ...publicationSource(source) } as ContentPublicationData & JsonObject });
-      doc.operations[key] = { fingerprint, result: { kind: "asset", asset: clone(asset) } };
-      return clone(asset);
-    }, BACKGROUND_CONTEXT);
+      const k = srcKey(s);
+      if (doc.publicationFailures?.[k]) return;
+      doc.publicationFailures ??= {};
+      doc.publicationFailures[k] = msg;
+      await appendPub(tx, s, [{ partId: `asset-failure:${k}`, type: "markdown", text: md }], msg);
+    });
   }
-
-  #scope(card: UiCardSnapshot | undefined, conversationId: number): void {
-    if (!card || card.originConversationId !== conversationId) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
+  #scope(card: Card | undefined, cid: number): Card {
+    if (!card || card.originConversationId !== cid) fail("ui_card_not_found", "卡片不存在。", 404);
+    return card;
   }
-  #priorCard(operation: Operation, fingerprint: string): UiCardSnapshot {
-    if (operation.fingerprint !== fingerprint || operation.result.kind !== "card") throw new UiCardError("ui_call_conflict", "同一工具调用不能提交不同内容。", 409);
-    return clone(operation.result.card);
-  }
-  #priorAsset(operation: Operation, fingerprint: string): ChatAttachment {
-    if (operation.fingerprint !== fingerprint || operation.result.kind !== "asset") throw new UiCardError("ui_call_conflict", "同一工具调用不能发布不同内容。", 409);
-    return clone(operation.result.asset);
+  #prior(op: Op, fp: string, kind: "card"): Card;
+  #prior(op: Op, fp: string, kind: "asset"): Att;
+  #prior(op: Op, fp: string, kind: "device-invitation"): void;
+  #prior(op: Op, fp: string, kind: Op["result"]["kind"]) {
+    const msg = kind === "card" ? "同一工具调用不能提交不同内容。" : "同一工具调用不能发布不同内容。";
+    if (op.fingerprint !== fp || op.result.kind !== kind) fail("ui_call_conflict", msg, 409);
+    if (op.result.kind === "card") return clone(op.result.card);
+    if (op.result.kind === "asset") return clone(op.result.asset);
   }
 }

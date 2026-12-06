@@ -1,10 +1,7 @@
-import type { ChatDisplayItem, LiveStreamState, TopicActivity } from "@kulo/protocol";
+import type * as P from "@kulo/protocol";
 
-export function topicActivity(messages: readonly ChatDisplayItem[], live: LiveStreamState): TopicActivity {
-  const assistantIds = messages.filter((message) => message.role === "assistant").map((message) => message.id);
-  return {
-    busy: live.busy,
-    queuedCount: live.queuedCount,
-    ...(assistantIds.length ? { lastAssistantMessageId: Math.max(...assistantIds) } : {}),
-  };
+export function topicActivity(messages: readonly P.ChatDisplayItem[], live: P.LiveStreamState): P.TopicActivity {
+  const ids = messages.filter((m) => m.role === "assistant").map((m) => m.id);
+  const { busy, queuedCount } = live;
+  return ids.length ? { busy, queuedCount, lastAssistantMessageId: Math.max(...ids) } : { busy, queuedCount };
 }

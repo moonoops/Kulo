@@ -1,129 +1,77 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { DatabaseSync, backup } from "node:sqlite";
-import { KULO_STATE_VERSION } from "./state.js";
+import { errCode, kset, safeInt } from "./capability-helpers.js";
+import { isRecord } from "./core/validation.js";
+import { KULO_STATE_VERSION as VER } from "./state.js";
 
-interface StateStorageVersion {
-  version: number;
-  preparedAt: number;
-  backupFile?: string;
-}
-
-const VERSION_FILE = "state-version.json";
-const BACKUP_FILE = `backups/kulo-before-state-v${KULO_STATE_VERSION}.sqlite`;
-const VALID_BACKUP_FILES = new Set(["backups/kulo-before-state-v2.sqlite", BACKUP_FILE]);
-const WINDOWS_RETRYABLE_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-
-function renameSyncWithWindowsRetry(tempPath: string, targetPath: string): void {
-  const maxAttempts = process.platform === "win32" ? 5 : 1;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      fs.renameSync(tempPath, targetPath);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (attempt < maxAttempts && code && WINDOWS_RETRYABLE_CODES.has(code)) {
-        const deadline = Date.now() + 20 * attempt;
-        while (Date.now() < deadline) {
-          // Brief spin wait for transient Windows AV / indexer file lock release.
-        }
-        continue;
-      }
-      throw error;
+type VerDoc = { version: number; preparedAt: number; backupFile?: string };
+const BAK = `backups/kulo-before-state-v${VER}.sqlite`;
+const OK_BAK = new Set(["backups/kulo-before-state-v2.sqlite", BAK]);
+const WIN_RETRY = kset("EPERM EBUSY EACCES");
+const mkDb = (f: string) => new DatabaseSync(f, { readOnly: true });
+function badMarker(): never { throw new Error("Invalid Kulo state storage version marker"); }
+function renW(tmp: string, dst: string) {
+  const max = process.platform === "win32" ? 5 : 1;
+  for (let i = 1; i <= max; i++) {
+    try { return fs.renameSync(tmp, dst); } catch (e) {
+      if (i >= max || !WIN_RETRY.has(errCode(e))) throw e;
+      const end = Date.now() + 20 * i;
+      while (Date.now() < end) {}
     }
   }
 }
-
-function readVersion(filename: string): StateStorageVersion | undefined {
-  if (!fs.existsSync(filename)) return undefined;
-  const value: unknown = JSON.parse(fs.readFileSync(filename, "utf8"));
-  if (!value || typeof value !== "object" || !("version" in value) ||
-      typeof value.version !== "number" || !Number.isSafeInteger(value.version) || value.version < 1) {
-    throw new Error("Invalid Kulo state storage version marker");
-  }
-  if (value.version > KULO_STATE_VERSION) {
-    throw new Error(`Kulo state storage has newer version ${value.version} than ${KULO_STATE_VERSION}`);
-  }
-  if (!("preparedAt" in value) || typeof value.preparedAt !== "number" || !Number.isSafeInteger(value.preparedAt) || value.preparedAt < 0 ||
-      ("backupFile" in value && (typeof value.backupFile !== "string" || !VALID_BACKUP_FILES.has(value.backupFile)))) {
-    throw new Error("Invalid Kulo state storage version marker");
-  }
-  return value as StateStorageVersion;
-}
-
-function checkDatabaseVersion(database: DatabaseSync): number {
-  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'documents'").get()) return 0;
-  // Durable stores indexed string columns as JSON strings, including their quotes.
-  const row = database.prepare(`
-    SELECT MAX(revision.version) AS version
-    FROM document_revisions AS revision JOIN documents AS document ON document.id = revision.document_id
-    WHERE document.kind = ?
-  `).get(JSON.stringify("kulo.state")) as { version: number | null };
-  const version = row.version ?? 0;
-  if (version > KULO_STATE_VERSION) {
-    throw new Error(`Kulo state document has newer version ${version} than ${KULO_STATE_VERSION}`);
-  }
-  return version;
-}
-
-function checkBackup(filename: string): void {
-  const database = new DatabaseSync(filename, { readOnly: true });
+async function wrW(dst: string, write: (tmp: string) => void | Promise<void>) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
+  const tmp = `${dst}.${randomUUID()}.tmp`;
   try {
-    const result = database.prepare("PRAGMA quick_check").get() as { quick_check: string };
-    if (result.quick_check !== "ok") throw new Error("Kulo state migration backup failed its integrity check");
-    checkDatabaseVersion(database);
-  } finally {
-    database.close();
-  }
+    await write(tmp);
+    renW(tmp, dst);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
+function rdV(f: string): VerDoc | undefined {
+  if (!fs.existsSync(f)) return;
+  const v: unknown = JSON.parse(fs.readFileSync(f, "utf8"));
+  if (!isRecord(v) || !safeInt(v.version, 1)) badMarker();
+  if (v.version > VER) throw new Error(`Kulo state storage has newer version ${v.version} than ${VER}`);
+  if (!safeInt(v.preparedAt, 0) || ("backupFile" in v && (typeof v.backupFile !== "string" || !OK_BAK.has(v.backupFile)))) badMarker();
+  return v as unknown as VerDoc;
+}
+function chkDb(db: DatabaseSync) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='documents'").get()) return 0;
+  const sql = "SELECT MAX(r.version) AS version FROM document_revisions r JOIN documents d ON d.id=r.document_id WHERE d.kind=?";
+  const ver = (db.prepare(sql).get(JSON.stringify("kulo.state")) as { version: number | null }).version ?? 0;
+  if (ver > VER) throw new Error(`Kulo state document has newer version ${ver} than ${VER}`);
+  return ver;
+}
+function chkBak(f: string) {
+  const db = mkDb(f);
+  try {
+    if ((db.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check !== "ok") throw new Error("Kulo state migration backup failed its integrity check");
+    chkDb(db);
+  } finally { db.close(); }
 }
 
-/** Prepare the on-disk format before Durable can persist its document migration. */
-export async function prepareStateStorage(stateDir: string): Promise<void> {
-  const markerPath = path.join(stateDir, VERSION_FILE);
-  const marker = readVersion(markerPath);
-  const databasePath = path.join(stateDir, "kulo.sqlite");
-  let source: DatabaseSync | undefined;
-  let databaseVersion = 0;
+export async function prepareStateStorage(dir: string) {
+  const mp = path.join(dir, "state-version.json");
+  const dp = path.join(dir, "kulo.sqlite");
+  const marker = rdV(mp);
+  const src = fs.existsSync(dp) && fs.statSync(dp).size > 0 ? mkDb(dp) : undefined;
   try {
-    if (fs.existsSync(databasePath) && fs.statSync(databasePath).size > 0) {
-      source = new DatabaseSync(databasePath, { readOnly: true });
-      databaseVersion = checkDatabaseVersion(source);
+    const dbVer = src ? chkDb(src) : 0;
+    if (marker?.version === VER && (!src || marker.backupFile || dbVer >= VER)) return;
+    const backupFile = src ? BAK : undefined;
+    if (src && backupFile) {
+      const bp = path.join(dir, backupFile);
+      if (fs.existsSync(bp)) chkBak(bp);
+      else await wrW(bp, async (tmp) => {
+        fs.writeFileSync(tmp, "", { flag: "wx", mode: 0o600 });
+        await backup(src, tmp);
+        chkBak(tmp);
+      });
     }
-    if (marker?.version === KULO_STATE_VERSION && (!source || marker.backupFile || databaseVersion >= KULO_STATE_VERSION)) return;
-
-    let backupFile: string | undefined;
-    if (source) {
-      backupFile = BACKUP_FILE;
-      const backupPath = path.join(stateDir, backupFile);
-      fs.mkdirSync(path.dirname(backupPath), { recursive: true, mode: 0o700 });
-      if (fs.existsSync(backupPath)) {
-        // A process may have stopped after the backup rename but before its marker commit.
-        checkBackup(backupPath);
-      } else {
-        const temporary = `${backupPath}.${randomUUID()}.tmp`;
-        fs.writeFileSync(temporary, "", { flag: "wx", mode: 0o600 });
-        try {
-          // The SQLite backup API includes committed WAL pages; copying the main file does not.
-          await backup(source, temporary);
-          checkBackup(temporary);
-          renameSyncWithWindowsRetry(temporary, backupPath);
-        } finally {
-          fs.rmSync(temporary, { force: true });
-        }
-      }
-    }
-
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const temporary = `${markerPath}.${randomUUID()}.tmp`;
-    const value: StateStorageVersion = { version: KULO_STATE_VERSION, preparedAt: Date.now(), ...(backupFile ? { backupFile } : {}) };
-    try {
-      fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-      renameSyncWithWindowsRetry(temporary, markerPath);
-    } finally {
-      fs.rmSync(temporary, { force: true });
-    }
-  } finally {
-    source?.close();
-  }
+    const payload: VerDoc = { version: VER, preparedAt: Date.now(), ...(backupFile ? { backupFile } : {}) };
+    await wrW(mp, (tmp) => fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx", mode: 0o600 }));
+  } finally { src?.close(); }
 }

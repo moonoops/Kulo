@@ -1,814 +1,453 @@
-import {
-  AssistantEntry,
-  CompactionEntry,
-  ToolResultEntry,
-  UserEntry,
-  type ConversationView,
-  type EntryRecord,
-  type LiveState,
-} from "@earendil-works/pi-durable";
-import {
-  getUiSpecFields,
-  isInternalCoordinatorPromptText,
-  isSilentCoordinatorReplyText,
-  isValidMcpAppResourceUri,
-  redactSensitiveText,
-  sanitizeMarkdownTrackingLinks,
-  type ChatAttachment,
-  type ChatDisplayItem,
-  type ChatReplyReference,
-  type LiveStreamState,
-  type McpAppInlineMeta,
-  type MessagePart,
-  type UiActionReceipt,
-  type VoiceCallTranscriptTurn,
-  type WebSource,
-  type WorkerInspectEntrySummary,
-} from "@kulo/protocol";
-import { chatReceiptData, chatRoutingData } from "./chat-submissions.js";
-import { redactCredentialData } from "./credential-redaction.js";
-import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
+import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/chord/context";
+import * as D from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import type { KuloActionConfirmations } from "./action-confirmations.js";
+import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS as RED_TOOLS, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
+import { kset, safeInt, vals } from "./capability-helpers.js";
+import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js";
+import { chatReceiptData, chatRoutingData, queuedChatEntries } from "./chat-submissions.js";
+import type { KuloConnections } from "./connections.js";
+import type { HubContextGuard } from "./context-guard.js";
+import { asRecord, compact, isRecord, readNonEmptyString as nonBlank } from "./core/validation.js";
+import { redactCredentialData as redactData } from "./credential-redaction.js";
+import { mergeMainBrainLiveOverlay, type MainBrainLiveOverlay } from "./main-brain-acp-runner.js";
+import { containsToolOverflowMarker } from "./orchestrator-tool-overflow.js";
 import { isContextSyncEntry } from "./recent-work.js";
 import { resolveResponseContext } from "./response-context.js";
 import { RunHealthEscalationEntry } from "./run-health-policy.js";
-import { nativeSearchEvidence, sanitizeSearchSources, selectCitedSources } from "./search-sources.js";
-import {
-  CoordinatorEventEntry,
-  MediaRelayEntry,
-  WorkerRecoveryEntry,
-  WorkerRelayEntry,
-  WorkerWatchdogEntry,
-  isRecoveryInputBoundary,
-} from "./state.js";
-import { ContentPublicationEntry, KuloUserEntry, UiActionEntry } from "./ui-cards.js";
+import { SearchEvidenceHistory, loadSearchEvidencePrefix } from "./search-history.js";
+import { nativeSearchEvidence, sanitizeSearchSources as cleanSrcs, selectCitedSources } from "./search-sources.js";
+import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
+import * as S from "./state.js";
+import { cloneDurable as clone } from "./ticket-card-view.js";
 import { buildLiveToolActionMeta, classifyToolAction, finalizeToolActionMeta } from "./tool-step-summary.js";
+import { pruneIdleDeferredToolsInTx, resolveSettingsPreloadedTools, type ToolSurfaceRuntimeState } from "./tool-surface.js";
 import { TurnAbortedEntry, formatTurnAbortedDisplayText } from "./turn-aborted.js";
-import { parseUserEntryContent } from "./uploads.js";
+import { ContentPublicationEntry, KuloUserEntry, UiActionEntry, type KuloUiCards } from "./ui-cards.js";
+import { parseUserEntryContent, type KuloUploadStore } from "./uploads.js";
 import { VoiceCallSummaryEntry, formatVoiceCallSummaryText } from "./voice-call-summary.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
-function cloneJson<T>(val: T): T {
-  return JSON.parse(JSON.stringify(val)) as T;
-}
-
-const DISPATCH_TOOL_LABELS: Readonly<Record<string, string>> = {
-  kulo_dispatch: "派发任务",
-  kulo_steer: "推进任务",
-  kulo_stop: "停止任务",
-  kulo_close: "收口任务",
+type Entry = D.EntryRecord;
+type View = D.ConversationView;
+type Msg = P.ChatDisplayItem;
+type Live = P.LiveStreamState;
+type ToolMsg = {
+  role?: string; toolCallId?: string; toolName?: string; isError?: boolean;
+  details?: { sources?: unknown; searchSuggestions?: unknown; mcpApp?: unknown }; content?: Array<{ type?: string; text?: string }>;
 };
+const DISPATCH: Readonly<Record<string, string>> = { kulo_dispatch: "派发任务", kulo_steer: "推进任务", kulo_stop: "停止任务", kulo_close: "收口任务" };
+const SILENT = kset("kulo_dispatch kulo_steer kulo_stop kulo_close kulo_task_board kulo_status kulo_inspect kulo_expression");
+const SUM_KEYS = "command path file_path target_path query url action summary title".split(" ");
+const ACKS = "[WATCHDOG_OK] [COORDINATOR_OK] [RECOVERY_OK]".split(" ");
+const CONF_TOOLS: Readonly<Record<string, string>> = { host_action: "kulo_host_action_decide", external_permission: "kulo_external_permission", ticket_decision: "kulo_ticket_ask_user" };
+const isStr = (v: unknown): v is string => typeof v === "string";
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const nonNeg = (v: unknown) => Math.max(0, Math.floor(num(v) ?? 0));
+const trunc = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}...` : s);
+const nonEmpty = (v: unknown) => (isStr(v) && v ? v : undefined);
+const joinText = (bs: unknown, reqType = false) =>
+  Array.isArray(bs) ? bs.map((b) => (isRecord(b) && (!reqType || b.type === "text") && isStr(b.text) ? b.text : "")).filter(Boolean).join(" ").replace(/\s+/g, " ").trim() : "";
 
-const SILENT_UI_TOOLS = new Set([
-  "kulo_dispatch",
-  "kulo_steer",
-  "kulo_stop",
-  "kulo_close",
-  "kulo_task_board",
-  "kulo_status",
-  "kulo_inspect",
-  "kulo_expression",
-]);
-
-export function entryTimestamp(entry: EntryRecord): number | undefined {
-  const rec = entry as unknown as { createdAt?: unknown; at?: unknown };
-  if (typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)) return rec.createdAt;
-  if (typeof rec.at === "number" && Number.isFinite(rec.at)) return rec.at;
-  const message = entry.model?.[0] as { timestamp?: unknown } | undefined;
-  if (typeof message?.timestamp === "number" && Number.isFinite(message.timestamp)) return message.timestamp;
-  if (ContentPublicationEntry.is(entry) && typeof entry.data.createdAt === "number" && Number.isFinite(entry.data.createdAt)) {
-    return entry.data.createdAt;
-  }
-  if (VoiceCallSummaryEntry.is(entry) && typeof entry.data.endedAt === "number" && Number.isFinite(entry.data.endedAt)) {
-    return entry.data.endedAt;
-  }
-  if (RunHealthEscalationEntry.is(entry) && typeof entry.data.at === "number" && Number.isFinite(entry.data.at)) {
-    return entry.data.at;
-  }
-  if (TurnAbortedEntry.is(entry) && typeof entry.data.abortedAt === "number" && Number.isFinite(entry.data.abortedAt)) {
-    return entry.data.abortedAt;
-  }
-  return undefined;
+export function entryTimestamp(e: Entry): number | undefined {
+  const r = e as unknown as { createdAt?: unknown; at?: unknown };
+  const d = num(r.createdAt) ?? num(r.at) ?? num((e.model?.[0] as { timestamp?: unknown } | undefined)?.timestamp);
+  if (d != null) return d;
+  if (ContentPublicationEntry.is(e)) return num(e.data.createdAt);
+  if (VoiceCallSummaryEntry.is(e)) return num(e.data.endedAt);
+  if (RunHealthEscalationEntry.is(e)) return num(e.data.at);
+  return TurnAbortedEntry.is(e) ? num(e.data.abortedAt) : undefined;
 }
-
-export function summarizeEntryForInspect(entry: EntryRecord): WorkerInspectEntrySummary {
-  const id = Number(entry.id);
-  const createdAt = entryTimestamp(entry);
-
-  if (UserEntry.is(entry) || KuloUserEntry.is(entry)) {
-    const raw = entry.model?.[0] as { content?: unknown } | undefined;
-    const text =
-      typeof raw?.content === "string"
-        ? raw.content
-        : Array.isArray(raw?.content)
-          ? raw.content
-              .map((b) =>
-                b && typeof b === "object" && "text" in b && typeof b.text === "string"
-                  ? b.text
-                  : "",
-              )
-              .filter(Boolean)
-              .join(" ")
-          : "";
-    const trimmed = text.replace(/\s+/g, " ").trim();
-    return {
-      id,
-      kind: "user",
-      summary: trimmed.length > 200 ? `${trimmed.slice(0, 200)}...` : trimmed || "(用户消息)",
-      ...(createdAt ? { createdAt } : {}),
-    };
+export function summarizeEntryForInspect(e: Entry): P.WorkerInspectEntrySummary {
+  const out = (kind: P.WorkerInspectEntrySummary["kind"], summary: string) => compact({ id: Number(e.id), kind, summary, createdAt: entryTimestamp(e) });
+  if (D.UserEntry.is(e) || KuloUserEntry.is(e)) {
+    const raw = (e.model?.[0] as { content?: unknown } | undefined)?.content;
+    return out("user", trunc((isStr(raw) ? raw.replace(/\s+/g, " ").trim() : joinText(raw)) || "(用户消息)", 200));
   }
-
-  if (AssistantEntry.is(entry)) {
-    const raw = entry.model?.[0] as
-      | { content?: Array<{ type?: string; text?: string; name?: string }> }
-      | undefined;
-    const texts: string[] = [];
-    const calls: string[] = [];
-    for (const block of raw?.content ?? []) {
-      if (!block || typeof block !== "object") continue;
-      if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-        texts.push(block.text.trim());
-      } else if (block.type === "toolCall" && typeof block.name === "string") {
-        calls.push(block.name);
-      }
-    }
-    const parts: string[] = [];
-    if (calls.length > 0) parts.push(`[调用: ${calls.join(", ")}]`);
-    if (texts.length > 0) parts.push(texts.join(" ").replace(/\s+/g, " "));
-    const summary = parts.join(" ").trim() || "(助手响应)";
-    return {
-      id,
-      kind: "assistant",
-      summary: summary.length > 240 ? `${summary.slice(0, 240)}...` : summary,
-      ...(createdAt ? { createdAt } : {}),
-    };
+  if (D.AssistantEntry.is(e)) {
+    const bs = (e.model?.[0] as { content?: Array<{ type?: string; text?: string; name?: string }> } | undefined)?.content ?? [];
+    const tx = bs.filter((b) => isRecord(b) && b.type === "text" && isStr(b.text) && b.text.trim()).map((b) => b.text!.trim());
+    const cs = bs.filter((b) => isRecord(b) && b.type === "toolCall" && isStr(b.name)).map((b) => b.name!);
+    const ps = [...(cs.length ? [`[调用: ${cs.join(", ")}]`] : []), ...(tx.length ? [tx.join(" ").replace(/\s+/g, " ")] : [])];
+    return out("assistant", trunc(ps.join(" ").trim() || "(助手响应)", 240));
   }
-
-  if (ToolResultEntry.is(entry)) {
-    const raw = entry.model?.[0] as
-      | { toolName?: string; isError?: boolean; content?: Array<{ type?: string; text?: string }> }
-      | undefined;
+  if (D.ToolResultEntry.is(e)) {
+    const raw = e.model?.[0] as ToolMsg | undefined;
     const name = raw?.toolName ?? "tool";
-    if (BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS.has(name)) {
-      return {
-        id,
-        kind: "tool_result",
-        summary: raw?.isError ? `${name}: error` : `${name}: ok`,
-        ...(createdAt ? { createdAt } : {}),
-      };
-    }
-    const errTag = raw?.isError ? " (ERROR)" : "";
-    const snippet = Array.isArray(raw?.content)
-      ? raw.content
-          .map((c) => (c?.type === "text" && typeof c.text === "string" ? c.text : ""))
-          .join(" ")
-          .replace(/\s+/g, " ")
-          .trim()
-      : "";
-    const combined = snippet ? `${name}${errTag}: ${snippet}` : `${name}${errTag}`;
-    return {
-      id,
-      kind: "tool_result",
-      summary: combined.length > 220 ? `${combined.slice(0, 220)}...` : combined,
-      ...(createdAt ? { createdAt } : {}),
-    };
+    if (RED_TOOLS.has(name)) return out("tool_result", `${name}: ${raw?.isError ? "error" : "ok"}`);
+    const snip = joinText(raw?.content, true);
+    return out("tool_result", trunc(`${name}${raw?.isError ? " (ERROR)" : ""}${snip ? `: ${snip}` : ""}`, 220));
   }
-
-  if (CompactionEntry.is(entry)) {
-    return {
-      id,
-      kind: "compaction",
-      summary: "已压缩早期上下文",
-      ...(createdAt ? { createdAt } : {}),
-    };
-  }
-
-  if (RunHealthEscalationEntry.is(entry)) {
-    const text = typeof entry.data.text === "string" && entry.data.text.trim() ? entry.data.text.trim() : "已自动升级模型";
-    return {
-      id,
-      kind: "other",
-      summary: text,
-      ...(createdAt ? { createdAt } : {}),
-    };
-  }
-
-  if (TurnAbortedEntry.is(entry)) {
-    return {
-      id,
-      kind: "other",
-      summary: formatTurnAbortedDisplayText(entry.data),
-      ...(createdAt ? { createdAt } : {}),
-    };
-  }
-
-  const kindTag = (entry as { kind?: unknown }).kind;
-  return {
-    id,
-    kind: "other",
-    summary: typeof kindTag === "string" ? kindTag : "entry",
-    ...(createdAt ? { createdAt } : {}),
-  };
+  if (D.CompactionEntry.is(e)) return out("compaction", "已压缩早期上下文");
+  if (RunHealthEscalationEntry.is(e)) return out("other", nonBlank(e.data.text) ?? "已自动升级模型");
+  if (TurnAbortedEntry.is(e)) return out("other", formatTurnAbortedDisplayText(e.data));
+  return out("other", isStr((e as { kind?: unknown }).kind) ? (e as { kind: string }).kind : "entry");
 }
-
 export interface DisplayMessageOptions {
-  includeToolResults?: boolean;
-  redactToolText?: (text: string) => string;
-  resolveConnectionLabel?: (connectionId: string) => string | undefined;
+  includeToolResults?: boolean; redactToolText?: (t: string) => string; resolveConnectionLabel?: (id: string) => string | undefined;
 }
-
-function parseMcpAppInlineMeta(
-  raw: unknown,
-  redact: (text: string) => string,
-): McpAppInlineMeta | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const rec = raw as Record<string, unknown>;
-  if (
-    typeof rec.connectionId !== "string" ||
-    !rec.connectionId ||
-    typeof rec.connectionName !== "string" ||
-    !rec.connectionName ||
-    typeof rec.connectionRevision !== "number" ||
-    !Number.isSafeInteger(rec.connectionRevision) ||
-    typeof rec.toolName !== "string" ||
-    !rec.toolName ||
-    !isValidMcpAppResourceUri(rec.resourceUri) ||
-    rec.readOnly !== true
-  ) {
-    return undefined;
-  }
-  const safeName = redact(rec.connectionName).slice(0, 120);
-  const safeTitle = typeof rec.title === "string" && rec.title.trim() ? redact(rec.title.trim()).slice(0, 120) : undefined;
-  const safeUri = redact(rec.resourceUri).slice(0, 512);
-  const resultRef = typeof rec.resultRef === "string" && rec.resultRef.trim() ? rec.resultRef.trim().slice(0, 128) : undefined;
-  return {
-    connectionId: rec.connectionId,
-    connectionName: safeName,
-    connectionRevision: rec.connectionRevision,
-    toolName: rec.toolName,
-    resourceUri: safeUri,
-    ...(safeTitle ? { title: safeTitle } : {}),
-    ...(resultRef ? { resultRef } : {}),
-    readOnly: true,
-  };
-}
-
-export function extractDisplayMessages(
-  entries: readonly EntryRecord[],
-  options: DisplayMessageOptions = {},
-): ChatDisplayItem[] {
-  const items: ChatDisplayItem[] = [];
-  const pendingToolCalls = new Map<string, NonNullable<ChatDisplayItem["toolCalls"]>[number]>();
-  const redactToolText = options.redactToolText ?? redactSensitiveText;
-  let toolOutputRemaining = 32_768;
-  let pendingSources: WebSource[] = [];
-  let pendingSearchSuggestions: string[] = [];
-  let pendingMcpApps: McpAppInlineMeta[] = [];
-  let recoveryTurn = false;
-  const uiCommands = new Map(
-    entries.filter(UiActionEntry.is).map((entry) => [
-      String(entry.data.commandId),
-      entry.data.receipt as unknown as UiActionReceipt,
-    ]),
-  );
-  const voiceTurnsByCall = new Map<string, VoiceCallTranscriptTurn[]>();
-
-  for (const entry of entries) {
-    if (WorkerRecoveryEntry.is(entry)) {
-      recoveryTurn = true;
-      continue;
-    }
-    if (isRecoveryInputBoundary(entry)) recoveryTurn = false;
-    if (recoveryTurn && (AssistantEntry.is(entry) || ToolResultEntry.is(entry))) continue;
-    if (entry.kind === "kulo.memory-context" || entry.kind === MemoryContextRevocationEntry.kind || isContextSyncEntry(entry)) continue;
-    const createdAt = entryTimestamp(entry);
-
-    if (VoiceTranscriptEntry.is(entry)) {
-      const safeText = redactToolText(String(entry.data.text ?? "")).trim();
-      if (safeText && typeof entry.data.callId === "string" && entry.data.callId) {
-        let list = voiceTurnsByCall.get(entry.data.callId);
-        if (!list) {
-          list = [];
-          voiceTurnsByCall.set(entry.data.callId, list);
-        }
-        list.push({
-          ...(typeof entry.data.itemId === "string" && entry.data.itemId ? { id: entry.data.itemId } : {}),
-          role: entry.data.role === "assistant" ? "assistant" : "user",
-          text: safeText,
-          ...(typeof entry.data.createdAt === "number" && Number.isFinite(entry.data.createdAt)
-            ? { createdAt: entry.data.createdAt }
-            : {}),
-          ...(entry.data.incomplete === true ? { incomplete: true } : {}),
-        });
-      }
-      continue;
-    }
-
-    if (VoiceCallSummaryEntry.is(entry)) {
-      const data = entry.data;
-      const callId = typeof data.callId === "string" ? data.callId : "";
-      const durationMs = typeof data.durationMs === "number" && Number.isFinite(data.durationMs) ? Math.max(0, Math.floor(data.durationMs)) : 0;
-      const turnCount = typeof data.turnCount === "number" && Number.isFinite(data.turnCount) ? Math.max(0, Math.floor(data.turnCount)) : 0;
-      const delegatedTicketIds = Array.isArray(data.delegatedTicketIds)
-        ? data.delegatedTicketIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-        : [];
-      const matchedTurns = callId ? voiceTurnsByCall.get(callId) : undefined;
-      const inlineTurns =
-        matchedTurns && matchedTurns.length > 0 && matchedTurns.length >= turnCount && matchedTurns.length <= 32
-          ? matchedTurns
-          : undefined;
-      const summaryCreatedAt = createdAt ?? (typeof data.endedAt === "number" ? data.endedAt : undefined);
-      items.push({
-        id: Number(entry.id),
-        role: "system_note",
-        ...(callId ? { voiceCallId: callId } : {}),
-        text: formatVoiceCallSummaryText({ durationMs, turnCount, delegatedTicketIds }),
-        voiceSummary: {
-          callId,
-          durationMs,
-          turnCount,
-          delegatedTicketIds,
-          ...(typeof data.startedAt === "number" && Number.isFinite(data.startedAt) ? { startedAt: data.startedAt } : {}),
-          ...(typeof data.endedAt === "number" && Number.isFinite(data.endedAt) ? { endedAt: data.endedAt } : {}),
-          ...(inlineTurns ? { turns: inlineTurns } : {}),
-        },
-        ...(summaryCreatedAt !== undefined ? { createdAt: summaryCreatedAt } : {}),
-      });
-      continue;
-    }
-
-    if (ContentPublicationEntry.is(entry)) {
-      const sources = selectCitedSources(
-        entry.data.parts.filter((part) => part.type === "markdown").map((part) => part.text).join("\n") ||
-          entry.data.fallbackText,
-        pendingSources,
-      );
-      items.push({
-        id: Number(entry.id),
-        role: "assistant",
-        text: entry.data.fallbackText,
-        parts: entry.data.parts,
-        ...(sources.length
-          ? {
-              sources,
-              ...(pendingSearchSuggestions.length ? { searchSuggestions: pendingSearchSuggestions } : {}),
-            }
-          : {}),
-        ...(createdAt ? { createdAt } : {}),
-      });
-      continue;
-    }
-
-    if (WorkerWatchdogEntry.is(entry) || MediaRelayEntry.is(entry) || CoordinatorEventEntry.is(entry)) {
-      continue;
-    }
-
-    if (WorkerRelayEntry.is(entry)) {
-      const d = entry.data;
-      pendingSources = sanitizeSearchSources([...pendingSources, ...sanitizeSearchSources(d.sources)]);
-      if (d.searchSuggestions) {
-        pendingSearchSuggestions = [
-          ...new Set([
-            ...pendingSearchSuggestions,
-            ...d.searchSuggestions.filter((value) => typeof value === "string" && value.length <= 24_000),
-          ]),
-        ].slice(-4);
-      }
-      continue;
-    }
-
-    if (CompactionEntry.is(entry)) {
-      items.push({
-        id: entry.id as number,
-        role: "system_note",
-        text: "已压缩早期上下文",
-        ...(createdAt ? { createdAt } : {}),
-      });
-      continue;
-    }
-
-    if (RunHealthEscalationEntry.is(entry)) {
-      const text = redactToolText(String(entry.data.text ?? "")).trim();
-      if (text) {
-        items.push({
-          id: Number(entry.id),
-          role: "system_note",
-          text,
-          ...(createdAt !== undefined ? { createdAt } : {}),
-        });
-      }
-      continue;
-    }
-
-    if (TurnAbortedEntry.is(entry)) {
-      items.push({
-        id: Number(entry.id),
-        role: "system_note",
-        text: formatTurnAbortedDisplayText(entry.data, redactToolText),
-        ...(createdAt !== undefined ? { createdAt } : {}),
-      });
-      continue;
-    }
-
-    if (ToolResultEntry.is(entry)) {
-      const msg = entry.model?.[0] as
-        | {
-            role?: string;
-            toolCallId?: string;
-            toolName?: string;
-            isError?: boolean;
-            details?: { sources?: unknown; searchSuggestions?: unknown; mcpApp?: unknown };
-            content?: Array<{ type?: string; text?: string }>;
-          }
-        | undefined;
-      if (msg?.role === "toolResult" && typeof msg.toolCallId === "string") {
-        const call = pendingToolCalls.get(msg.toolCallId);
-        if (call && call.name === msg.toolName) {
-          if (call.actionMeta) {
-            call.actionMeta = finalizeToolActionMeta(call.actionMeta, {
-              name: call.name,
-              isError: Boolean(msg.isError),
-              content: msg.content,
-              details: msg.details,
-              redactText: redactToolText,
-            });
-          }
-          if (options.includeToolResults) {
-            if (BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS.has(call.name)) {
-              call.result = {
-                text: msg.isError ? "error" : "ok",
-                isError: Boolean(msg.isError),
-                ...(createdAt ? { createdAt } : {}),
-              };
-            } else {
-              const output = Array.isArray(msg.content)
-                ? msg.content.filter((part) => part.type === "text" && typeof part.text === "string")
-                : [];
-              const limit = Math.min(4096, toolOutputRemaining);
-              let text = "";
-              let truncated = false;
-              for (const [index, part] of output.entries()) {
-                // Redact before truncation so cutting through a credential cannot defeat exact-value filtering.
-                const safe = redactToolText(`${index ? "\n" : ""}${part.text!}`);
-                const remaining = limit - text.length;
-                text += safe.slice(0, remaining);
-                if (safe.length > remaining) {
-                  truncated = true;
-                  break;
-                }
-              }
-              toolOutputRemaining -= text.length;
-              call.result = {
-                text,
-                isError: Boolean(msg.isError),
-                ...(createdAt ? { createdAt } : {}),
-                ...(truncated ? { truncated: true } : {}),
-              };
-            }
-          }
-          pendingToolCalls.delete(msg.toolCallId);
-        }
-      }
-      if (msg && msg.role === "toolResult" && !msg.isError && msg.toolName) {
-        if (msg.toolName === "web_search" || msg.toolName === "web_fetch") {
-          pendingSources = sanitizeSearchSources([...pendingSources, ...sanitizeSearchSources(msg.details?.sources)]);
-          if (typeof msg.details?.searchSuggestions === "string" && msg.details.searchSuggestions.length <= 64_000) {
-            pendingSearchSuggestions = [...new Set([...pendingSearchSuggestions, msg.details.searchSuggestions])].slice(-4);
-          }
-        }
-        if (msg.toolName === "kulo_connection_use" && msg.details?.mcpApp) {
-          const parsedMcpApp = parseMcpAppInlineMeta(msg.details.mcpApp, redactToolText);
-          if (parsedMcpApp) pendingMcpApps.push(parsedMcpApp);
-        }
-        const actionLabel = DISPATCH_TOOL_LABELS[msg.toolName];
-        if (actionLabel && Array.isArray(msg.content)) {
-          const textPart = msg.content.find((c) => c.type === "text" && typeof c.text === "string");
-          if (textPart?.text) {
-            try {
-              const parsed = JSON.parse(textPart.text) as {
-                ticket?: { id?: string; title?: string; userSummary?: string };
-                inline_delivery?: { sources?: WebSource[] };
-              };
-              if (parsed.inline_delivery) {
-                if (parsed.inline_delivery.sources?.length) {
-                  pendingSources = sanitizeSearchSources([
-                    ...pendingSources,
-                    ...sanitizeSearchSources(parsed.inline_delivery.sources),
-                  ]);
-                }
-              } else if (parsed.ticket?.id && parsed.ticket.title) {
-                items.push({
-                  id: entry.id as number,
-                  role: "dispatch",
-                  text: parsed.ticket.title,
-                  ...(createdAt ? { createdAt } : {}),
-                  dispatch: {
-                    actionLabel,
-                    ticketId: parsed.ticket.id,
-                    title: parsed.ticket.title,
-                    ...(parsed.ticket.userSummary ? { userSummary: parsed.ticket.userSummary } : {}),
-                  },
-                });
-              }
-            } catch {
-              // ignore non-JSON diagnostics block
-            }
-          }
-        }
-      }
-      continue;
-    }
-
-    if (UserEntry.is(entry) || KuloUserEntry.is(entry)) {
-      const msg = entry.model?.[0];
-      const data = (entry.data ?? {}) as unknown as {
-        kuloContentVersion?: unknown;
-        text?: unknown;
-        attachments?: unknown;
-        replyTo?: ChatReplyReference;
-      };
-      if (
-        msg?.role === "user" ||
-        (KuloUserEntry.is(entry) &&
-          data.kuloContentVersion === 1 &&
-          typeof data.text === "string" &&
-          Array.isArray(data.attachments))
-      ) {
-        const parsed =
-          data.kuloContentVersion === 1 && typeof data.text === "string" && Array.isArray(data.attachments)
-            ? { text: data.text, attachments: data.attachments as ChatAttachment[] }
-            : parseUserEntryContent(msg?.role === "user" ? msg.content : "");
-        if (
-          (UserEntry.is(entry) && isInternalCoordinatorPromptText(parsed.text)) ||
-          (KuloUserEntry.is(entry) && !chatReceiptData(entry.data).requestId && parsed.text.trimStart().startsWith("[KULO_WORKER_WATCHDOG]"))
-        ) {
-          continue;
-        }
-        pendingSources = [];
-        pendingSearchSuggestions = [];
-        pendingMcpApps = [];
-        let displayText = parsed.text;
-        if (displayText.startsWith('{"type":"kulo.ui.action"')) {
-          try {
-            const action = JSON.parse(displayText) as {
-              commandId: string;
-              title: string;
-              action: { label: string };
-              values: Record<string, unknown>;
-            };
-            const card = uiCommands.get(action.commandId)?.card;
-            if (card) {
-              const fields = getUiSpecFields(card.spec);
-              const lines = Object.entries(action.values).map(([key, value]) => {
-                const element = Object.values(card.spec.elements).find((item) => item.props.field === key);
-                const options =
-                  element && Array.isArray(element.props.options)
-                    ? (element.props.options as Array<{ value: string; label: string }>)
-                    : [];
-                const format = (item: unknown) =>
-                  typeof item === "boolean"
-                    ? item
-                      ? "开启"
-                      : "关闭"
-                    : (options.find((option) => option.value === item)?.label ?? String(item));
-                return `${fields.find((field) => field.name === key)?.label ?? key}：${Array.isArray(value) ? value.map(format).join("、") : format(value)}`;
-              });
-              displayText = `${action.title} · ${action.action.label}${lines.length ? `\n${lines.join("\n")}` : ""}`;
-            }
-          } catch {
-            /* Ordinary user text retains its original display. */
-          }
-        }
-        const source = chatRoutingData(entry).source;
-        items.push({
-          id: entry.id as number,
-          role: "user",
-          text: displayText,
-          ...(source ? { sourceDeviceKind: source.kind } : {}),
-          ...(data.replyTo ? { replyTo: cloneJson(data.replyTo) } : {}),
-          ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
-          ...(createdAt ? { createdAt } : {}),
-          ...chatReceiptData(entry.data),
-        });
-      }
-      continue;
-    }
-
-    if (AssistantEntry.is(entry)) {
-      const msg = entry.model?.[0];
-      if (msg && msg.role === "assistant") {
-        const native = nativeSearchEvidence(msg);
-        pendingSources = sanitizeSearchSources([...pendingSources, ...native.sources]);
-        pendingSearchSuggestions = [...new Set([...pendingSearchSuggestions, ...native.searchSuggestions])].slice(-4);
-        const textBlocks: string[] = [];
-        const thinkingBlocks: string[] = [];
-        const toolCalls: NonNullable<ChatDisplayItem["toolCalls"]> = [];
-
-        for (const block of msg.content) {
-          if (block.type === "text" && block.text.trim()) {
-            textBlocks.push(block.text);
-          } else if (block.type === "thinking" && block.thinking.trim()) {
-            thinkingBlocks.push(block.thinking);
-          } else if (block.type === "toolCall") {
-            if (SILENT_UI_TOOLS.has(block.name)) continue;
-            const actionMeta = classifyToolAction({
-              name: block.name,
-              args: block.arguments,
-              redactText: redactToolText,
-              resolveConnectionLabel: options.resolveConnectionLabel,
-            });
-            if (BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS.has(block.name)) {
-              const call: NonNullable<ChatDisplayItem["toolCalls"]>[number] = {
-                id: block.id,
-                name: block.name,
-                argsSummary: "",
-                actionMeta,
-              };
-              toolCalls.push(call);
-              pendingToolCalls.set(call.id, call);
-              continue;
-            }
-            const rawArgs = JSON.stringify(
-              options.includeToolResults ? redactCredentialData(block.arguments ?? {}, redactToolText) : (block.arguments ?? {}),
-            );
-            const summaryValue = options.includeToolResults
-              ? ["command", "path", "file_path", "target_path", "query", "url", "action", "summary", "title"]
-                  .map((key) => block.arguments?.[key])
-                  .find((value): value is string => typeof value === "string" && value.trim().length > 0)
-              : undefined;
-            const actionSummary =
-              summaryValue === undefined
-                ? undefined
-                : redactToolText(summaryValue).trim().split(/[\r\n]/, 1)[0]!.slice(0, 140);
-            const call: NonNullable<ChatDisplayItem["toolCalls"]>[number] = {
-              id: block.id,
-              name: block.name,
-              argsSummary: rawArgs.length > 140 ? `${rawArgs.slice(0, 140)}...` : rawArgs,
-              ...(actionSummary ? { actionSummary } : {}),
-              actionMeta,
-            };
-            toolCalls.push(call);
-            pendingToolCalls.set(call.id, call);
-          }
-        }
-
-        const joinedText = textBlocks.join("\n").trim();
-        const isSilentAck = isSilentCoordinatorReplyText(joinedText);
-        if (isSilentAck && toolCalls.length === 0) {
-          continue;
-        }
-        const visibleText = isSilentAck ? "" : sanitizeMarkdownTrackingLinks(textBlocks.join("\n"));
-        const sources = visibleText.trim()
-          ? sanitizeSearchSources([...native.sources, ...selectCitedSources(visibleText, pendingSources)])
-          : [];
-
-        const attachedMcpApps = visibleText.trim().length > 0 && pendingMcpApps.length > 0 ? pendingMcpApps.splice(0) : [];
-        const parts: MessagePart[] | undefined = attachedMcpApps.length > 0
-          ? [
-              { partId: `${entry.id as number}:text`, type: "markdown", text: visibleText },
-              ...attachedMcpApps.map((mcpApp, idx): MessagePart => ({
-                partId: `${entry.id as number}:mcp-app:${idx}:${mcpApp.resultRef ?? mcpApp.toolName}`,
-                type: "mcp-app",
-                mcpApp,
-                fallbackText: `${mcpApp.connectionName} · ${mcpApp.title ?? mcpApp.toolName}`,
-              })),
-            ]
-          : undefined;
-
-        if (visibleText.trim().length > 0 || toolCalls.length > 0 || thinkingBlocks.length > 0 || (parts && parts.length > 0)) {
-          items.push({
-            id: entry.id as number,
-            role: "assistant",
-            text: visibleText,
-            ...(parts ? { parts } : {}),
-            ...(sources.length
-              ? {
-                  sources,
-                  ...(pendingSearchSuggestions.length ? { searchSuggestions: pendingSearchSuggestions } : {}),
-                }
-              : {}),
-            ...(createdAt ? { createdAt } : {}),
-            ...(thinkingBlocks.length > 0 ? { thinking: thinkingBlocks.join("\n") } : {}),
-            ...(toolCalls.length > 0 ? { toolCalls } : {}),
-          });
-        }
-      }
-    }
-  }
-
-  const { responseIds } = resolveResponseContext(entries);
-  return items.map((item) => {
-    const responseId = responseIds.get(item.id);
-    return responseId === undefined ? item : { ...item, responseId };
+type Opts = DisplayMessageOptions;
+function parseMcpApp(raw: unknown, red: (t: string) => string): P.McpAppInlineMeta | undefined {
+  const r = asRecord(raw);
+  const cid = nonEmpty(r?.connectionId);
+  const name = nonEmpty(r?.connectionName);
+  const tool = nonEmpty(r?.toolName);
+  if (!r || !cid || !name || !tool || !safeInt(r.connectionRevision, -Infinity) || !P.isValidMcpAppResourceUri(r.resourceUri) || r.readOnly !== true) return;
+  const t = nonBlank(r.title);
+  return compact({
+    connectionId: cid, connectionName: red(name).slice(0, 120), connectionRevision: r.connectionRevision, toolName: tool,
+    resourceUri: red(r.resourceUri).slice(0, 512), title: t ? red(t).slice(0, 120) : undefined,
+    resultRef: nonBlank(r.resultRef)?.slice(0, 128), readOnly: true as const,
   });
 }
+function formatUiAction(raw: string, cmds: ReadonlyMap<string, P.UiActionReceipt>) {
+  if (!raw.startsWith('{"type":"kulo.ui.action"')) return raw;
+  try {
+    const a = JSON.parse(raw) as { commandId: string; title: string; action: { label: string }; values: Record<string, unknown> };
+    const card = cmds.get(a.commandId)?.card;
+    if (!card) return raw;
+    const fs = P.getUiSpecFields(card.spec);
+    const els = vals(card.spec.elements);
+    const lines = Object.entries(a.values).map(([k, v]) => {
+      const el = els.find((i) => i.props.field === k);
+      const os = el && Array.isArray(el.props.options) ? (el.props.options as Array<{ value: string; label: string }>) : [];
+      const fmt = (x: unknown) => (typeof x === "boolean" ? (x ? "开启" : "关闭") : (os.find((o) => o.value === x)?.label ?? String(x)));
+      return `${fs.find((f) => f.name === k)?.label ?? k}：${Array.isArray(v) ? v.map(fmt).join("、") : fmt(v)}`;
+    });
+    return `${a.title} · ${a.action.label}${lines.length ? `\n${lines.join("\n")}` : ""}`;
+  } catch { return raw; }
+}
+export function extractDisplayMessages(es: readonly Entry[], opts: Opts = {}): Msg[] {
+  const items: Msg[] = [];
+  const pend = new Map<string, NonNullable<Msg["toolCalls"]>[number]>();
+  const red = opts.redactToolText ?? P.redactSensitiveText;
+  let budget = 32_768;
+  let srcs: P.WebSource[] = [];
+  let sugs: string[] = [];
+  let mcps: P.McpAppInlineMeta[] = [];
+  let recov = false;
+  const cmds = new Map(es.filter(UiActionEntry.is).map((e) => [String(e.data.commandId), e.data.receipt as unknown as P.UiActionReceipt]));
+  const vTurns = new Map<string, P.VoiceCallTranscriptTurn[]>();
+  const addSrc = (s: unknown) => { srcs = cleanSrcs([...srcs, ...cleanSrcs(s)]); };
+  const addSug = (s: readonly string[]) => { sugs = [...new Set([...sugs, ...s])].slice(-4); };
+  const cite = (c: P.WebSource[]) => ({ sources: c.length ? c : undefined, searchSuggestions: c.length && sugs.length ? sugs : undefined });
 
-function resolveCurrentResponseId(entries: readonly EntryRecord[], lastBoundaryIdx: number): number | undefined {
-  let currentResponseId = lastBoundaryIdx >= 0 ? Number(entries[lastBoundaryIdx]!.id) : undefined;
-  for (let i = lastBoundaryIdx + 1; i < entries.length; i++) {
-    const entry = entries[i]!;
-    if (TurnAbortedEntry.is(entry)) {
-      currentResponseId = undefined;
+  for (const e of es) {
+    if (S.WorkerRecoveryEntry.is(e)) {
+      recov = true;
       continue;
     }
-    if (!AssistantEntry.is(entry)) continue;
-    const message = entry.model?.[0];
-    if (message?.role !== "assistant") continue;
-    currentResponseId ??= Number(entry.id);
-    if (message.stopReason !== "toolUse" && !message.content.some((part) => part.type === "toolCall")) {
-      currentResponseId = undefined;
+    if (S.isRecoveryInputBoundary(e)) recov = false;
+    if (recov && (D.AssistantEntry.is(e) || D.ToolResultEntry.is(e))) continue;
+    if (e.kind === "kulo.memory-context" || e.kind === MemoryContextRevocationEntry.kind || isContextSyncEntry(e)) continue;
+    if (S.WorkerWatchdogEntry.is(e) || S.MediaRelayEntry.is(e) || S.CoordinatorEventEntry.is(e)) continue;
+    const at = entryTimestamp(e);
+    const id = Number(e.id);
+    const push = (role: Msg["role"], data: Record<string, unknown>) => items.push(compact({ id, role, createdAt: at, ...data }) as Msg);
+    const note = (text: string, extra?: Record<string, unknown>) => { if (text) push("system_note", { text, ...extra }); };
+
+    if (VoiceTranscriptEntry.is(e)) {
+      const text = red(String(e.data.text ?? "")).trim();
+      const cid = nonEmpty(e.data.callId);
+      if (text && cid) {
+        if (!vTurns.has(cid)) vTurns.set(cid, []);
+        const role = e.data.role === "assistant" ? ("assistant" as const) : ("user" as const);
+        vTurns.get(cid)!.push(compact({ id: nonBlank(e.data.itemId), role, text, createdAt: num(e.data.createdAt), incomplete: e.data.incomplete === true ? true : undefined }));
+      }
+    } else if (VoiceCallSummaryEntry.is(e)) {
+      const d = e.data;
+      const callId = isStr(d.callId) ? d.callId : "";
+      const durationMs = nonNeg(d.durationMs);
+      const turnCount = nonNeg(d.turnCount);
+      const delegatedTicketIds = Array.isArray(d.delegatedTicketIds) ? d.delegatedTicketIds.filter((x): x is string => isStr(x) && x.trim().length > 0) : [];
+      const m = callId ? vTurns.get(callId) : undefined;
+      const turns = m && m.length > 0 && m.length >= turnCount && m.length <= 32 ? m : undefined;
+      note(formatVoiceCallSummaryText({ durationMs, turnCount, delegatedTicketIds }), {
+        voiceCallId: callId || undefined, createdAt: at ?? num(d.endedAt),
+        voiceSummary: compact({ callId, durationMs, turnCount, delegatedTicketIds, startedAt: num(d.startedAt), endedAt: num(d.endedAt), turns }),
+      });
+    } else if (ContentPublicationEntry.is(e)) {
+      const md = e.data.parts.filter((p) => p.type === "markdown").map((p) => p.text).join("\n");
+      push("assistant", { text: e.data.fallbackText, parts: e.data.parts, ...cite(selectCitedSources(md || e.data.fallbackText, srcs)) });
+    } else if (S.WorkerRelayEntry.is(e)) {
+      addSrc(e.data.sources);
+      if (e.data.searchSuggestions) addSug(e.data.searchSuggestions.filter((v) => isStr(v) && v.length <= 24_000));
+    } else if (D.CompactionEntry.is(e)) note("已压缩早期上下文");
+    else if (RunHealthEscalationEntry.is(e)) note(red(String(e.data.text ?? "")).trim());
+    else if (TurnAbortedEntry.is(e)) note(formatTurnAbortedDisplayText(e.data, red));
+    else if (D.ToolResultEntry.is(e)) {
+      const m = e.model?.[0] as ToolMsg | undefined;
+      if (m?.role !== "toolResult") continue;
+      const c = isStr(m.toolCallId) ? pend.get(m.toolCallId) : undefined;
+      if (c && c.name === m.toolName) {
+        const isError = Boolean(m.isError);
+        if (c.actionMeta) c.actionMeta = finalizeToolActionMeta(c.actionMeta, { name: c.name, isError, content: m.content, details: m.details, redactText: red });
+        if (opts.includeToolResults) {
+          if (RED_TOOLS.has(c.name)) c.result = compact({ text: isError ? "error" : "ok", isError, createdAt: at });
+          else {
+            const out = Array.isArray(m.content) ? m.content.filter((p) => p.type === "text" && isStr(p.text)) : [];
+            const lim = Math.min(4096, budget);
+            let text = "";
+            let truncated = false;
+            for (const [i, p] of out.entries()) {
+              const safe = red(`${i ? "\n" : ""}${p.text!}`);
+              const rem = lim - text.length;
+              text += safe.slice(0, rem);
+              if (safe.length > rem) {
+                truncated = true;
+                break;
+              }
+            }
+            budget -= text.length;
+            c.result = compact({ text, isError, createdAt: at, truncated: truncated || undefined });
+          }
+        }
+        pend.delete(m.toolCallId!);
+      }
+      if (!m.isError && m.toolName) {
+        if (m.toolName === "web_search" || m.toolName === "web_fetch") {
+          addSrc(m.details?.sources);
+          if (isStr(m.details?.searchSuggestions) && m.details.searchSuggestions.length <= 64_000) addSug([m.details.searchSuggestions]);
+        }
+        if (m.toolName === "kulo_connection_use" && m.details?.mcpApp) {
+          const mcp = parseMcpApp(m.details.mcpApp, red);
+          if (mcp) mcps.push(mcp);
+        }
+        const label = DISPATCH[m.toolName];
+        const tp = label && Array.isArray(m.content) ? m.content.find((x) => x.type === "text" && isStr(x.text)) : undefined;
+        if (label && tp?.text) {
+          try {
+            const p = JSON.parse(tp.text) as { ticket?: { id?: string; title?: string; userSummary?: string }; inline_delivery?: { sources?: P.WebSource[] } };
+            if (p.inline_delivery?.sources?.length) addSrc(p.inline_delivery.sources);
+            else if (!p.inline_delivery && p.ticket?.id && p.ticket.title) {
+              push("dispatch", { text: p.ticket.title, dispatch: compact({ actionLabel: label, ticketId: p.ticket.id, title: p.ticket.title, userSummary: p.ticket.userSummary }) });
+            }
+          } catch { /* ignore */ }
+        }
+      }
+    } else if (D.UserEntry.is(e) || KuloUserEntry.is(e)) {
+      const isKu = KuloUserEntry.is(e);
+      const m = e.model?.[0];
+      const d = (e.data ?? {}) as unknown as { kuloContentVersion?: unknown; text?: unknown; attachments?: unknown; replyTo?: P.ChatReplyReference };
+      const v1 = d.kuloContentVersion === 1 && isStr(d.text) && Array.isArray(d.attachments);
+      if (m?.role !== "user" && !(isKu && v1)) continue;
+      const p = v1 ? { text: d.text as string, attachments: d.attachments as P.ChatAttachment[] } : parseUserEntryContent(m?.role === "user" ? m.content : "");
+      const rc = chatReceiptData(e.data);
+      if ((!isKu && P.isInternalCoordinatorPromptText(p.text)) || (isKu && !rc.requestId && p.text.trimStart().startsWith("[KULO_WORKER_WATCHDOG]"))) continue;
+      srcs.length = sugs.length = mcps.length = 0;
+      push("user", {
+        text: formatUiAction(p.text, cmds), sourceDeviceKind: chatRoutingData(e).source?.kind,
+        replyTo: d.replyTo ? clone(d.replyTo) : undefined, attachments: p.attachments.length ? p.attachments : undefined, ...rc,
+      });
+    } else if (D.AssistantEntry.is(e)) {
+      const m = e.model?.[0];
+      if (!m || m.role !== "assistant") continue;
+      const nat = nativeSearchEvidence(m);
+      addSrc(nat.sources);
+      addSug(nat.searchSuggestions);
+      const txts: string[] = [];
+      const thk: string[] = [];
+      const calls: NonNullable<Msg["toolCalls"]> = [];
+      for (const b of m.content) {
+        if (b.type === "text" && b.text.trim()) txts.push(b.text);
+        else if (b.type === "thinking" && b.thinking.trim()) thk.push(b.thinking);
+        else if (b.type === "toolCall" && !SILENT.has(b.name)) {
+          const actionMeta = classifyToolAction({ name: b.name, args: b.arguments, redactText: red, resolveConnectionLabel: opts.resolveConnectionLabel });
+          const r = RED_TOOLS.has(b.name);
+          const args = r ? "" : JSON.stringify(opts.includeToolResults ? redactData(b.arguments ?? {}, red) : (b.arguments ?? {}));
+          const sv = !r && opts.includeToolResults ? SUM_KEYS.map((k) => b.arguments?.[k]).find((v): v is string => isStr(v) && v.trim().length > 0) : undefined;
+          const actionSummary = sv == null ? undefined : red(sv).trim().split(/[\r\n]/, 1)[0]!.slice(0, 140);
+          const call = r ? { id: b.id, name: b.name, argsSummary: "", actionMeta } : compact({ id: b.id, name: b.name, argsSummary: trunc(args, 140), actionSummary, actionMeta });
+          calls.push(call);
+          pend.set(call.id, call);
+        }
+      }
+      const silent = P.isSilentCoordinatorReplyText(txts.join("\n").trim());
+      if (silent && !calls.length) continue;
+      const text = silent ? "" : P.sanitizeMarkdownTrackingLinks(txts.join("\n"));
+      const hasText = text.trim().length > 0;
+      const cited = hasText ? cleanSrcs([...nat.sources, ...selectCitedSources(text, srcs)]) : [];
+      const att = hasText && mcps.length ? mcps.splice(0) : [];
+      const parts: P.MessagePart[] | undefined = att.length ? [
+        { partId: `${id}:text`, type: "markdown", text },
+        ...att.map((mp, i): P.MessagePart => ({
+          partId: `${id}:mcp-app:${i}:${mp.resultRef ?? mp.toolName}`, type: "mcp-app", mcpApp: mp, fallbackText: `${mp.connectionName} · ${mp.title ?? mp.toolName}`,
+        })),
+      ] : undefined;
+      if (hasText || calls.length || thk.length || parts?.length) {
+        push("assistant", {
+          text, parts, ...cite(cited), thinking: thk.length ? thk.join("\n") : undefined, toolCalls: calls.length ? calls : undefined,
+        });
+      }
     }
   }
-  return currentResponseId;
+  const { responseIds } = resolveResponseContext(es);
+  return items.map((it) => (responseIds.has(it.id) ? { ...it, responseId: responseIds.get(it.id) } : it));
 }
-
-export function extractLiveState(
-  view: ConversationView,
-  responseEntries: readonly EntryRecord[] = view.entries,
-): LiveStreamState {
-  const live = view.docs["pi.live"] as LiveState | undefined;
-  const inbox = view.docs["pi.inbox"] as { items?: unknown[] } | undefined;
-  let lastBoundaryIdx = -1;
-  for (let i = responseEntries.length - 1; i >= 0; i--) {
-    if (isRecoveryInputBoundary(responseEntries[i]!)) {
-      lastBoundaryIdx = i;
-      break;
+function resolveCurrentResponseId(es: readonly Entry[], lastIdx: number) {
+  let cur = lastIdx >= 0 ? Number(es[lastIdx]!.id) : undefined;
+  for (let i = lastIdx + 1; i < es.length; i++) {
+    const e = es[i]!;
+    if (TurnAbortedEntry.is(e)) cur = undefined;
+    else if (D.AssistantEntry.is(e)) {
+      const m = e.model?.[0];
+      if (m?.role === "assistant") {
+        cur ??= Number(e.id);
+        if (m.stopReason !== "toolUse" && !m.content.some((p) => p.type === "toolCall")) cur = undefined;
+      }
     }
   }
-  if (lastBoundaryIdx >= 0 && WorkerRecoveryEntry.is(responseEntries[lastBoundaryIdx]!)) {
-    return {
-      busy: Boolean(live?.run),
-      activeTools: [],
-      queuedCount: Array.isArray(inbox?.items) ? inbox.items.length : 0,
-    };
+  return cur;
+}
+export function extractLiveState(v: View, respEs: readonly Entry[] = v.entries): Live {
+  const live = v.docs["pi.live"] as D.LiveState | undefined;
+  const inbox = v.docs["pi.inbox"] as { items?: unknown[] } | undefined;
+  const queuedCount = Array.isArray(inbox?.items) ? inbox.items.length : 0;
+  let lastIdx = respEs.length - 1;
+  while (lastIdx >= 0 && !S.isRecoveryInputBoundary(respEs[lastIdx]!)) lastIdx--;
+  if (lastIdx >= 0 && S.WorkerRecoveryEntry.is(respEs[lastIdx]!)) return { busy: Boolean(live?.run), activeTools: [], queuedCount };
+  const tx: string[] = [];
+  const th: string[] = [];
+  for (const b of Array.isArray(live?.generation?.message?.content) ? live.generation.message.content : []) {
+    if (isRecord(b) && b.type === "text" && isStr(b.text)) tx.push(b.text);
+    else if (isRecord(b) && b.type === "thinking" && isStr(b.thinking)) th.push(b.thinking);
   }
-
-  let rawStreamingText: string | undefined;
-  let streamingText: string | undefined;
-  let streamingThinking: string | undefined;
-
-  const partialContent = live?.generation?.message?.content;
-  if (Array.isArray(partialContent)) {
-    const texts: string[] = [];
-    const thoughts: string[] = [];
-    for (const block of partialContent) {
-      if (block && typeof block === "object") {
-        if ("type" in block && block.type === "text" && typeof block.text === "string") {
-          texts.push(block.text);
-        } else if ("type" in block && block.type === "thinking" && typeof block.thinking === "string") {
-          thoughts.push(block.thinking);
+  const raw = tx.length ? tx.join("") : undefined;
+  const trim = raw?.trim() ?? "";
+  const isAck = trim.length >= 2 && ACKS.some((a) => a.startsWith(trim));
+  const activeTools = (live?.tools ?? []).filter((t) => t.status !== "done" && !SILENT.has(t.name)).map((t) => compact({
+    callId: t.callId, name: t.name, actionMeta: buildLiveToolActionMeta(t.name), outputTail: t.output && !RED_TOOLS.has(t.name) ? t.output.slice(-400) : undefined,
+  }));
+  const busy = Boolean(live?.run);
+  const rf = live?.runFailure;
+  return compact({
+    busy, responseId: busy ? resolveCurrentResponseId(respEs, lastIdx) : undefined,
+    streamingText: raw && !isAck ? P.sanitizeMarkdownTrackingLinks(raw) : undefined,
+    streamingThinking: th.length ? th.join("") : undefined, activeTools, queuedCount,
+    retrying: busy && live?.generation?.retry ? { attempt: live.generation.attempt, at: live.generation.retry.at } : undefined,
+    runFailure: rf ? compact({ taskId: typeof rf.taskId === "number" ? Number(rf.taskId) : undefined, reason: rf.reason, detail: rf.detail }) : undefined,
+  });
+}
+export interface HubMessageProjectionDeps {
+  harness: D.Harness; uploads: KuloUploadStore; uiCards: Pick<KuloUiCards, "snapshot">;
+  connectionManager: Pick<KuloConnections, "redact" | "snapshot"> & Partial<Pick<KuloConnections, "getConnectionRecord">>;
+  actionConfirmations: Pick<KuloActionConfirmations, "listPendingForConversation">;
+  getContextGuard: () => Pick<HubContextGuard, "projectLiveContext">;
+  hasPendingMediaRelay: (cid: number) => boolean; getMainBrainLiveOverlay?: (cid: number) => MainBrainLiveOverlay | undefined;
+  getSettingsSurfaceState: (c?: P.SettingsAssistantContext | null) => ToolSurfaceRuntimeState;
+}
+export class HubMessageProjection {
+  readonly #d: HubMessageProjectionDeps;
+  readonly #cards = new Map<string, P.UiCardSnapshot>();
+  readonly #hist = new Map<number, SearchEvidenceHistory>();
+  readonly #cache = new Map<number, { ref: readonly Entry[]; res: readonly Entry[] }>();
+  constructor(deps: HubMessageProjectionDeps) { this.#d = deps; }
+  #red = (t: string) => this.#d.connectionManager.redact(t);
+  rememberCard(c: P.UiCardSnapshot) { this.#cards.set(c.cardId, c); }
+  async hydrateCards(cid: number) {
+    for (const c of await this.#d.uiCards.snapshot(cid)) if ((this.#cards.get(c.cardId)?.revision ?? 0) <= c.revision) this.#cards.set(c.cardId, c);
+  }
+  async hydrateMessages(es: readonly Entry[], cid: number, opts?: Opts, ctx: Ctx = BG): Promise<Msg[]> {
+    await repairHistoricalChatAttachments(this.#d.harness, this.#d.uploads, es, cid, ctx);
+    if (es[0]) {
+      const conv = await this.#d.harness.conversation(cid as D.ConversationId, ctx);
+      if (conv) {
+        this.#histOf(cid).remember(await loadSearchEvidencePrefix(conv, es[0], ctx));
+        this.#cache.delete(cid);
+      }
+    }
+    await this.hydrateCards(cid);
+    return this.projectMessages(es, cid, opts);
+  }
+  projectMessages(es: readonly Entry[], cid: number, opts?: Opts): Msg[] {
+    const vis = new Set(es.map((e) => Number(e.id)));
+    return this.decorateChatMessages(extractDisplayMessages(this.#proj(cid, es), this.#opts(opts)).filter((it) => vis.has(it.id)), cid);
+  }
+  decorateChatMessages(msgs: Msg[], cid: number): Msg[] {
+    const scope = `conversation:${cid}`;
+    const up = this.#d.uploads;
+    return redactData(msgs.map((it) => {
+      const parts = P.getMessageParts(it).map((p) => {
+        if (p.type === "ui") return { ...p, card: this.#cards.get(p.cardId) };
+        if (!("assetId" in p)) return p;
+        const r = up.getUpload(p.assetId)?.record;
+        if (!r) return p;
+        if (r.ownerId != null && !r.referenceScopes?.includes(scope)) return { partId: p.partId, type: "markdown" as const, text: "附件不可用" };
+        return { ...p, asset: compact({ ...up.toChatAttachment(r), transcript: p.asset?.transcript, captions: p.asset?.captions }) };
+      });
+      return compact({ ...it, parts, attachments: it.attachments ? parts.flatMap((p) => ("asset" in p && p.asset ? [p.asset] : [])) : undefined });
+    }), this.#red);
+  }
+  projectSettingsDisplay(v: View, cid?: number) {
+    const messages = cid != null ? this.projectMessages(v.entries, cid) : redactData(extractDisplayMessages(v.entries, this.#opts()), this.#red);
+    return { messages, live: redactData(extractLiveState(v), this.#red) };
+  }
+  projectTopicMessages(v: View, cid: number): Msg[] {
+    const q = queuedChatEntries(v);
+    const base = this.projectMessages(v.entries, cid);
+    if (!q.entries.length) return base;
+    return [...base, ...this.decorateChatMessages(extractDisplayMessages(q.entries, this.#opts()), cid).map((it) => ({ ...it, ...q.deliveries.get(it.id) }))];
+  }
+  projectTopicLiveState(v: View, cid: number, conv?: D.Conversation): Live {
+    const live = extractLiveState(v, this.#proj(cid, v.entries));
+    return mergeMainBrainLiveOverlay({ ...live, context: this.#d.getContextGuard().projectLiveContext(v, cid, conv) }, this.#d.getMainBrainLiveOverlay?.(cid));
+  }
+  async pruneCompactedConversationTools(cid: D.ConversationId, minId: number, ctx: Ctx) {
+    const d = this.#d;
+    const conv = await d.harness.conversation(cid, ctx);
+    if (!conv) return;
+    const [view, st, cfg, cs] = await Promise.all([
+      conv.context(ctx), d.harness.snapshot(S.KuloStateDoc, ctx), d.harness.snapshot(SettingsAssistantDoc, ctx), d.connectionManager.snapshot(),
+    ]);
+    const ret = new Set<string>();
+    const keep = (...ns: string[]) => ns.forEach((n) => ret.add(n));
+    for (const [idx, e] of view.entries.entries()) {
+      if (Number(e.id) < minId) continue;
+      for (const m of view.contributions[idx] ?? []) {
+        if (m.role === "assistant") {
+          for (const p of m.content) if (p.type === "toolCall") ret.add(p.name);
+        } else if (m.role === "toolResult") {
+          ret.add(m.toolName);
+          if (m.content.some((p) => p.type === "text" && containsToolOverflowMarker(p.text))) ret.add("kulo_inspect_asset");
         }
       }
     }
-    if (texts.length > 0) rawStreamingText = texts.join("");
-    if (thoughts.length > 0) streamingThinking = thoughts.join("");
-  }
-
-  const activeTools = (live?.tools ?? [])
-    .filter((t) => t.status !== "done" && !SILENT_UI_TOOLS.has(t.name))
-    .map((t) => ({
-      callId: t.callId,
-      name: t.name,
-      actionMeta: buildLiveToolActionMeta(t.name),
-      ...(t.output && !BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS.has(t.name) ? { outputTail: t.output.slice(-400) } : {}),
-    }));
-
-  const trimmedStreaming = rawStreamingText?.trim() ?? "";
-  if (
-    rawStreamingText &&
-    !(
-      (trimmedStreaming.startsWith("[W") && "[WATCHDOG_OK]".startsWith(trimmedStreaming)) ||
-      (trimmedStreaming.startsWith("[C") && "[COORDINATOR_OK]".startsWith(trimmedStreaming)) ||
-      (trimmedStreaming.startsWith("[R") && "[RECOVERY_OK]".startsWith(trimmedStreaming))
-    )
-  ) {
-    streamingText = sanitizeMarkdownTrackingLinks(rawStreamingText);
-  }
-
-  const currentResponseId = live?.run ? resolveCurrentResponseId(responseEntries, lastBoundaryIdx) : undefined;
-  return {
-    busy: Boolean(live?.run),
-    ...(currentResponseId !== undefined ? { responseId: currentResponseId } : {}),
-    ...(streamingText ? { streamingText } : {}),
-    ...(streamingThinking ? { streamingThinking } : {}),
-    activeTools,
-    queuedCount: Array.isArray(inbox?.items) ? inbox.items.length : 0,
-    ...(Boolean(live?.run) && live?.generation?.retry
-      ? {
-          retrying: {
-            attempt: live.generation.attempt,
-            at: live.generation.retry.at,
-          },
+    const cNum = Number(cid);
+    const isCfg = isActiveSettingsConversation(cNum, cfg);
+    if (isCfg) keep(...resolveSettingsPreloadedTools(d.getSettingsSurfaceState(cfg?.conversationId === cNum ? cfg.turnContext : cfg?.conversations?.[String(cNum)]?.turnContext)));
+    if (S.isOrchestratorConversation(cid, st) || isCfg) {
+      const root = Number(D.ROOT_CONVERSATION_ID);
+      for (const t of vals(st?.tickets)) {
+        if ((t.originConversationId ?? root) !== cNum) continue;
+        if (t.boardId && (S.isTicketUnfinished(t) || t.status === "ready")) ret.add("kulo_task_board");
+        if (st?.workerArtifacts?.[t.id]?.length) keep("kulo_inspect_asset", "kulo_publish_asset");
+        if ([t.externalExecution, t.workspaceStaging].some((x) => x?.stagedDiff || x?.stagedCwd)) keep("kulo_inspect_staged_diff", "kulo_apply_staged_changes");
+        if (t.externalExecution?.pendingPermissions?.length) keep("kulo_inspect", "kulo_external_permission");
+        const w = t.waiting;
+        if (t.status === "waiting" && (w?.reason === "coordinator" || w?.reason === "user")) {
+          if (w.waitToken?.startsWith("host-action")) ret.add("kulo_host_action_decide");
+          else if (t.latestReport?.state === "blocked" || w.reason === "coordinator") ret.add("kulo_ticket_ask_user");
         }
-      : {}),
-    ...(live?.runFailure
-      ? {
-          runFailure: {
-            ...(typeof live.runFailure.taskId === "number" ? { taskId: Number(live.runFailure.taskId) } : {}),
-            reason: live.runFailure.reason,
-            ...(live.runFailure.detail !== undefined ? { detail: live.runFailure.detail } : {}),
-          },
-        }
-      : {}),
-  };
+      }
+      for (const p of await d.actionConfirmations.listPendingForConversation(cNum, ctx)) if (CONF_TOOLS[p.kind]) ret.add(CONF_TOOLS[p.kind]!);
+      if (d.hasPendingMediaRelay(cNum)) keep("kulo_media_job", "kulo_inspect_asset");
+      if (cs.requests.some((r) => r.status === "pending" && (st?.tickets[r.ticketId]?.originConversationId ?? root) === cNum)) ret.add("kulo_connection_decide");
+    }
+    await d.harness.commit((tx) => pruneIdleDeferredToolsInTx(tx, cid, ret), ctx);
+  }
+  #opts(o?: Opts): Opts {
+    const cm = this.#d.connectionManager;
+    return { ...o, redactToolText: o?.redactToolText ?? this.#red, resolveConnectionLabel: o?.resolveConnectionLabel ?? ((id) => cm.getConnectionRecord?.(id)?.name) };
+  }
+  #proj(cid: number, es: readonly Entry[]) {
+    const c = this.#cache.get(cid);
+    if (c?.ref === es) return c.res;
+    const res = this.#histOf(cid).projectionEntries(es);
+    this.#cache.set(cid, { ref: es, res });
+    return res;
+  }
+  #histOf(cid: number) {
+    if (!this.#hist.has(cid)) this.#hist.set(cid, new SearchEvidenceHistory());
+    return this.#hist.get(cid)!;
+  }
 }

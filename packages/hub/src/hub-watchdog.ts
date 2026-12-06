@@ -1,505 +1,204 @@
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import {
-  ROOT_CONVERSATION_ID,
-  type Conversation,
-  type ConversationId,
-  type Harness,
-} from "@earendil-works/pi-durable";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/chord/context";
+import * as D from "@earendil-works/pi-durable";
+import { kset, vals } from "./capability-helpers.js";
+import { submitAutomaticChatInput, type AutomaticChatEntryKind } from "./chat-control.js";
+import { compact } from "./core/validation.js";
 import { canSwitchEnvDuringRecovery } from "./env-routing-policy.js";
-import {
-  formatRecoveryExhaustedRelayMessage,
-  formatWorkerRecoveryMessage,
-  formatWorkerWatchdogMessage,
-} from "./prompts.js";
-import { SettingsAssistantDoc, isSettingsTopicDeleted } from "./settings-assistant.js";
-import {
-  KuloStateDoc,
-  WorkerRecoveryEntry,
-  WorkerRelayEntry,
-  WorkerWatchdogEntry,
-  type WorkerRecoveryEntryData,
-} from "./state.js";
-import {
-  MAX_RECOVERY_ATTEMPTS,
-  RECOVERY_REVIEW_INTERVAL_MS,
-  planLegacyFailureRecovery,
-  recoveryLeaf,
-  recoveryWaitSummary,
-  resolveSupersededTickets,
-  type createFailureRecoveryTask,
-} from "./task-recovery.js";
-import { injectEventToolsInTx } from "./tool-surface.js";
+import * as PR from "./prompts.js";
+import { SettingsAssistantDoc as SetDoc, isSettingsTopicDeleted as isSetDel } from "./settings-assistant.js";
+import * as S from "./state.js";
+import * as TR from "./task-recovery.js";
+import { injectEventToolsInTx as injTools } from "./tool-surface.js";
 
-export interface TrackedWorkerRuntime {
-  ticketId: string;
-  workerConversationId: number;
-  runEpoch: number;
-  lastActivityAt: number;
-  detachObserver?: () => void;
-}
+const { max, min, round } = Math;
+type Conv = D.Conversation;
+type Cid = D.ConversationId;
+const ROOT = +D.ROOT_CONVERSATION_ID;
+const DONE = kset("closed stopped ready");
+const SD = S.KuloStateDoc;
+const MAX_A = TR.MAX_RECOVERY_ATTEMPTS;
+const nowMs = () => Date.now();
+const orgC = async (d: { harness: D.Harness; getRootConversation: () => Conv }, id: number | undefined, x: Ctx) =>
+  (await d.harness.conversation((id ?? ROOT) as Cid, x)) ?? d.getRootConversation();
+const sub = (tx: D.Tx, c: Conv, requestId: string, content: string, kind: AutomaticChatEntryKind, data: D.JsonObject) =>
+  submitAutomaticChatInput(tx, c, { type: "input", whenBusy: "followUp", requestId, content, entry: { kind, data } });
 
+export interface TrackedWorkerRuntime { ticketId: string; workerConversationId: number; runEpoch: number; lastActivityAt: number; detachObserver?: () => void }
 export interface HubWatchdogDeps {
-  harness: Harness;
-  getRootConversation: () => Conversation;
-  revokeTicketConnections: (ticketId: string) => void;
-  isClosed: () => boolean;
-  isHandoverBarrierActive: () => boolean;
-  getWatchdogMinutes: () => number;
-  checkIntervalMs: number;
-  stallMsOverride?: number;
+  harness: D.Harness; getRootConversation: () => Conv; revokeTicketConnections: (ticketId: string) => void;
+  isClosed: () => boolean; isHandoverBarrierActive: () => boolean; getWatchdogMinutes: () => number; checkIntervalMs: number; stallMsOverride?: number;
 }
-
 export class HubWatchdog {
-  readonly #deps: HubWatchdogDeps;
-  readonly #trackedWorkers = new Map<string, TrackedWorkerRuntime>();
-  readonly #lastWatchdogAlertAt = new Map<string, number>();
-  #watchdogTimer: ReturnType<typeof setInterval> | null = null;
-  #watchdogTickInFlight = false;
-
-  constructor(deps: HubWatchdogDeps) {
-    this.#deps = deps;
+  #tr = new Map<string, TrackedWorkerRuntime>();
+  #al = new Map<string, number>();
+  #tm: ReturnType<typeof setInterval> | null = null;
+  #busy = false;
+  constructor(private d: HubWatchdogDeps) {}
+  get #h() { return this.d.harness; }
+  start() {
+    if (this.#tm || this.d.isClosed()) return;
+    this.#tm = setInterval(() => { if (!this.d.isHandoverBarrierActive()) void this.checkNow(); }, this.d.checkIntervalMs);
+    this.#tm.unref?.();
   }
-
-  start(): void {
-    if (this.#watchdogTimer || this.#deps.isClosed()) return;
-    this.#watchdogTimer = setInterval(() => {
-      if (this.#deps.isHandoverBarrierActive()) return;
-      void this.checkNow();
-    }, this.#deps.checkIntervalMs);
-    this.#watchdogTimer.unref?.();
+  stopTimer() {
+    if (this.#tm) clearInterval(this.#tm);
+    this.#tm = null;
   }
-
-  stopTimer(): void {
-    if (this.#watchdogTimer) {
-      clearInterval(this.#watchdogTimer);
-      this.#watchdogTimer = null;
-    }
+  drainDetachers() {
+    const out = [...this.#tr.values()].flatMap((r) => (r.detachObserver ? [r.detachObserver] : []));
+    this.#tr.clear();
+    this.#al.clear();
+    return out;
   }
-
-  drainDetachers(): Array<() => void> {
-    const detachers: Array<() => void> = [];
-    for (const rec of this.#trackedWorkers.values()) {
-      if (rec.detachObserver) detachers.push(rec.detachObserver);
-    }
-    this.#trackedWorkers.clear();
-    this.#lastWatchdogAlertAt.clear();
-    return detachers;
-  }
-
-  touchActivity(ticketId: string): void {
-    const tracked = this.#trackedWorkers.get(ticketId);
-    if (tracked) tracked.lastActivityAt = Date.now();
-  }
-
-  getLastActivityAt(ticketId: string): number | undefined {
-    return this.#trackedWorkers.get(ticketId)?.lastActivityAt;
-  }
-
-  async trackRunning(
-    ticketId: string,
-    workerConversationId: number,
-    runEpoch: number,
-  ): Promise<void> {
-    if (this.#deps.isClosed()) return;
-    const ticket = (
-      await this.#deps.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT)
-    )?.tickets[ticketId];
-    if (
-      this.#deps.isClosed() ||
-      !ticket ||
-      ticket.runEpoch !== runEpoch ||
-      ticket.status !== "running"
-    ) {
+  touchActivity(id: string) { if (this.#tr.has(id)) this.#tr.get(id)!.lastActivityAt = nowMs(); }
+  getLastActivityAt(id: string) { return this.#tr.get(id)?.lastActivityAt; }
+  async trackRunning(id: string, w: number, ep: number) {
+    const d = this.d;
+    const tr = this.#tr;
+    if (d.isClosed()) return;
+    const t = (await this.#h.snapshot(SD, BG))?.tickets[id];
+    if (d.isClosed() || !t || t.runEpoch !== ep || t.status !== "running") return;
+    const p = tr.get(id);
+    const ext = t.externalExecution;
+    if (!ext && p?.runEpoch === ep && p.workerConversationId === w) {
+      p.lastActivityAt = nowMs();
       return;
     }
-    if (ticket.externalExecution) {
-      this.#trackedWorkers.get(ticketId)?.detachObserver?.();
-      this.#trackedWorkers.delete(ticketId);
-      return;
-    }
-    const prev = this.#trackedWorkers.get(ticketId);
-    if (
-      prev &&
-      prev.runEpoch === runEpoch &&
-      prev.workerConversationId === workerConversationId
-    ) {
-      prev.lastActivityAt = Date.now();
-      return;
-    }
-    if (prev) {
-      prev.detachObserver?.();
-      this.#trackedWorkers.delete(ticketId);
-    }
-
-    const rec: TrackedWorkerRuntime = {
-      ticketId,
-      workerConversationId,
-      runEpoch,
-      lastActivityAt: Date.now(),
-    };
-    this.#trackedWorkers.set(ticketId, rec);
-
-    void this.#deps.harness
-      .observeConversation(
-        workerConversationId as ConversationId,
-        {
-          advance: () => {
-            rec.lastActivityAt = Date.now();
-          },
-          end: () => {},
-        },
-        BACKGROUND_CONTEXT,
-        { min: 1, max: 1 },
-      )
-      .then((obs) => {
-        if (this.#deps.isClosed() || this.#trackedWorkers.get(ticketId) !== rec) {
-          obs.detach();
-          return;
-        }
-        rec.detachObserver = () => obs.detach();
-      })
-      .catch(() => {
-        // Conversation might already be gone or harness closing
-      });
+    p?.detachObserver?.();
+    tr.delete(id);
+    if (ext) return;
+    const r: TrackedWorkerRuntime = { ticketId: id, workerConversationId: w, runEpoch: ep, lastActivityAt: nowMs() };
+    tr.set(id, r);
+    void this.#h.observeConversation(w as Cid, { advance: () => { r.lastActivityAt = nowMs(); }, end: () => {} }, BG, { min: 1, max: 1 })
+      .then((o) => (d.isClosed() || tr.get(id) !== r ? o.detach() : (r.detachObserver = () => o.detach()))).catch(() => {});
   }
-
-  untrack(ticketId: string, throughEpoch?: number): void {
-    const prev = this.#trackedWorkers.get(ticketId);
-    if (prev && throughEpoch !== undefined && prev.runEpoch > throughEpoch) return;
-    this.#deps.revokeTicketConnections(ticketId);
-    if (prev) {
-      prev.detachObserver?.();
-      this.#trackedWorkers.delete(ticketId);
-    }
+  untrack(id: string, ep?: number) {
+    const p = this.#tr.get(id);
+    if (p && ep != null && p.runEpoch > ep) return;
+    this.d.revokeTicketConnections(id);
+    p?.detachObserver?.();
+    this.#tr.delete(id);
   }
-
-  async checkNow(): Promise<void> {
-    if (this.#deps.isClosed() || this.#watchdogTickInFlight) return;
-    const watchdogMinutes = this.#deps.getWatchdogMinutes();
-    if (watchdogMinutes <= 0 && this.#deps.stallMsOverride === undefined) {
-      return;
-    }
-
-    this.#watchdogTickInFlight = true;
+  async checkNow() {
+    const d = this.d;
+    const tr = this.#tr;
+    const m = d.getWatchdogMinutes();
+    if (d.isClosed() || this.#busy || (m <= 0 && d.stallMsOverride == null)) return;
+    this.#busy = true;
     try {
-      const stallMs =
-        this.#deps.stallMsOverride ?? Math.max(1, watchdogMinutes) * 60_000;
-      const longRunMs = Math.max(stallMs * 3, 15 * 60_000);
-      const state = await this.#deps.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      if (!state || this.#deps.isClosed()) return;
-
-      const now = Date.now();
-      for (const id of [...this.#trackedWorkers.keys()]) {
-        const ticket = state.tickets[id];
-        if (!ticket || ticket.status !== "running") {
-          this.untrack(id);
-        }
+      const sm = d.stallMsOverride ?? max(1, m) * 60_000;
+      const st = await this.#h.snapshot(SD, BG);
+      if (!st || d.isClosed()) return;
+      const lm = max(sm * 3, 15 * 60_000);
+      const now = nowMs();
+      for (const id of [...tr.keys()]) if (st.tickets[id]?.status !== "running") this.untrack(id);
+      for (const t of vals(st.tickets)) {
+        const ext = t.externalExecution;
+        const ep = t.runEpoch;
+        if (t.status !== "running" || (ext?.pendingPermissions?.length ?? 0) > 0) continue;
+        if (!ext && tr.get(t.id)?.runEpoch !== ep) await this.trackRunning(t.id, t.workerConversationId, ep);
+        const start = t.startedRunningAt ?? t.updatedAt ?? t.createdAt;
+        const last = max(ext ? (ext.lastActivityAt ?? 0) : (tr.get(t.id)?.lastActivityAt ?? 0), start, t.latestReport?.at ?? 0);
+        const idle = max(0, now - last);
+        const run = max(0, now - start);
+        const why = idle >= sm ? "stalled" : run >= lm ? "long_running" : null;
+        const k = `${t.id}:${ep}:${why}`;
+        if (!why || now - (this.#al.get(k) ?? 0) < (why === "stalled" ? sm : lm)) continue;
+        this.#al.set(k, now);
+        const org = await orgC(d, t.originConversationId, BG);
+        const base = { ticketId: t.id, title: t.title, role: t.role, reason: why, idleSec: round(idle / 1000), runningSec: round(run / 1000) } as const;
+        await this.#h.commit(async (tx) => {
+          await injTools(tx, org.id, ["kulo_inspect"]);
+          const msg = PR.formatWorkerWatchdogMessage(compact({ ...base, externalKind: ext?.binding.kind }));
+          await sub(tx, org, `kulo:watchdog:${t.id}:${ep}:${why}:${now}`, msg, S.WorkerWatchdogEntry.kind, { ...base, runEpoch: ep });
+        }, BG);
       }
-
-      for (const ticket of Object.values(state.tickets)) {
-        if (ticket.status !== "running") continue;
-        if (
-          ticket.externalExecution &&
-          (ticket.externalExecution.pendingPermissions?.length ?? 0) > 0
-        ) {
-          continue;
-        }
-
-        let tracked: TrackedWorkerRuntime | undefined;
-        if (!ticket.externalExecution) {
-          tracked = this.#trackedWorkers.get(ticket.id);
-          if (!tracked || tracked.runEpoch !== ticket.runEpoch) {
-            await this.trackRunning(
-              ticket.id,
-              ticket.workerConversationId,
-              ticket.runEpoch,
-            );
-            tracked = this.#trackedWorkers.get(ticket.id);
-          }
-        }
-
-        const startedAt =
-          ticket.startedRunningAt ?? ticket.updatedAt ?? ticket.createdAt;
-        const lastActivityAt = Math.max(
-          ticket.externalExecution
-            ? (ticket.externalExecution.lastActivityAt ?? 0)
-            : (tracked?.lastActivityAt ?? 0),
-          startedAt,
-          ticket.latestReport?.at ?? 0,
-        );
-        const idleMs = Math.max(0, now - lastActivityAt);
-        const runningMs = Math.max(0, now - startedAt);
-
-        let reason: "stalled" | "long_running" | null = null;
-        let cooldownMs = stallMs;
-        if (idleMs >= stallMs) {
-          reason = "stalled";
-          cooldownMs = stallMs;
-        } else if (runningMs >= longRunMs) {
-          reason = "long_running";
-          cooldownMs = longRunMs;
-        }
-        if (!reason) continue;
-
-        const dedupKey = `${ticket.id}:${ticket.runEpoch}:${reason}`;
-        const lastAlert = this.#lastWatchdogAlertAt.get(dedupKey) ?? 0;
-        if (now - lastAlert < cooldownMs) continue;
-
-        this.#lastWatchdogAlertAt.set(dedupKey, now);
-
-        const idleSec = Math.round(idleMs / 1000);
-        const runningSec = Math.round(runningMs / 1000);
-        const originConvId = (ticket.originConversationId ??
-          Number(ROOT_CONVERSATION_ID)) as ConversationId;
-        const originConv =
-          (await this.#deps.harness.conversation(originConvId, BACKGROUND_CONTEXT)) ??
-          this.#deps.getRootConversation();
-
-        const watchdogPrompt = formatWorkerWatchdogMessage({
-          ticketId: ticket.id,
-          title: ticket.title,
-          role: ticket.role,
-          ...(ticket.externalExecution
-            ? { externalKind: ticket.externalExecution.binding.kind }
-            : {}),
-          reason,
-          idleSec,
-          runningSec,
-        });
-
-        await this.#deps.harness.commit(async (tx) => {
-          await injectEventToolsInTx(tx, originConv.id, ["kulo_inspect"]);
-          await submitAutomaticChatInput(tx, originConv, {
-            type: "input",
-            content: watchdogPrompt,
-            whenBusy: "followUp",
-            requestId: `kulo:watchdog:${ticket.id}:${ticket.runEpoch}:${reason}:${now}`,
-            entry: {
-              kind: WorkerWatchdogEntry.kind,
-              data: {
-                ticketId: ticket.id,
-                title: ticket.title,
-                role: ticket.role,
-                reason,
-                idleSec,
-                runningSec,
-                runEpoch: ticket.runEpoch,
-              },
-            },
-          });
-        }, BACKGROUND_CONTEXT);
-      }
-    } catch {
-      // Best-effort periodic watchdog check
-    } finally {
-      this.#watchdogTickInFlight = false;
-    }
+    } catch {} finally { this.#busy = false; }
   }
 }
 
 export interface HubFailureRecoveryDeps {
-  harness: Harness;
-  getRootConversation: () => Conversation;
-  failureRecoveryTask: ReturnType<typeof createFailureRecoveryTask>;
-  isClosed: () => boolean;
-  isRecovering: () => boolean;
-  isExecutorPaused: () => boolean;
-  broadcastTickets: (context: Context) => Promise<void>;
+  harness: D.Harness; getRootConversation: () => Conv; failureRecoveryTask: ReturnType<typeof TR.createFailureRecoveryTask>;
+  isClosed: () => boolean; isRecovering: () => boolean; isExecutorPaused: () => boolean; broadcastTickets: (context: Ctx) => Promise<void>;
 }
-
+const done = (t: { status: string; recovery?: { startedAt: number } } | undefined, at: number) => !t?.recovery || t.recovery.startedAt !== at || DONE.has(t.status);
+async function reviewTx(tx: D.Tx, org: Conv, id: string, at: number) {
+  const st = await tx.doc(SD);
+  const cur = st.tickets[id];
+  if (done(cur, at)) return null;
+  const rec = cur!.recovery!;
+  const tg = TR.recoveryLeaf(st, cur!);
+  const now = nowMs();
+  const ts = tg.status;
+  const dl = rec.deadlineAt;
+  const lr = tg.latestReport;
+  if (ts === "ready") {
+    TR.resolveSupersededTickets(st, tg, now);
+    return null;
+  }
+  if (ts === "running" || ts === "pausing") return now + 30_000;
+  const blk = ts === "blocked" || (ts === "waiting" && (tg.waiting?.reason === "user" || tg.waiting?.reason === "coordinator"));
+  let nx: number | null = null;
+  if (blk || now >= dl) {
+    rec.state = "exhausted";
+    rec.nextAttemptAt = undefined;
+    if (blk) rec.notifiedAt ??= lr?.at ?? now;
+    else if (rec.notifiedAt) return null;
+    else {
+      const fl = ts === "failed";
+      const rep = fl ? tg : cur!;
+      const sum = fl ? (lr?.summary ?? "自动恢复未能完成任务。") : TR.recoveryWaitSummary(tg);
+      const msg = PR.formatRecoveryExhaustedRelayMessage(compact({ title: rep.title, summary: sum, replacementStatus: fl ? undefined : ts }));
+      const data = { ticketId: rep.id, title: rep.title, role: rep.role, state: "failed", summary: sum, deliverable: null, question: null };
+      await sub(tx, org, `kulo:recovery-exhausted:${id}:${at}`, msg, S.WorkerRelayEntry.kind, data);
+      rec.notifiedAt = now;
+    }
+  } else {
+    const w = ts !== "failed" ? min(now + 30_000, dl) : rec.attempts >= MAX_A ? dl : rec.nextAttemptAt != null && now < rec.nextAttemptAt ? min(rec.nextAttemptAt, dl) : undefined;
+    if (w != null) return w;
+    rec.attempts++;
+    rec.nextAttemptAt = min(now + TR.RECOVERY_REVIEW_INTERVAL_MS, dl);
+    await injTools(tx, org.id, ["kulo_inspect"]);
+    const deviceLocked = !canSwitchEnvDuringRecovery(tg, st.topics?.[tg.originTopicId ?? "root"]?.targetDeviceId);
+    const msg = PR.formatWorkerRecoveryMessage({
+      ticketId: tg.id, title: tg.title, summary: lr?.summary ?? "execution incomplete",
+      attempt: rec.attempts, maxAttempts: MAX_A, deviceLocked, envId: tg.envId,
+    });
+    const data = { ticketId: tg.id, rootTicketId: id, startedAt: at, attempt: rec.attempts, runEpoch: tg.runEpoch };
+    await sub(tx, org, `kulo:recovery:${id}:${at}:${rec.attempts}`, msg, S.WorkerRecoveryEntry.kind, data);
+    nx = rec.nextAttemptAt;
+  }
+  cur!.updatedAt = now;
+  for (const r of vals(st.tickets)) if (r.id !== cur!.id && r.recovery?.rootTicketId === id && r.recovery.startedAt === at) {
+    r.recovery = { ...rec };
+    r.updatedAt = now;
+  }
+  return nx;
+}
 export class HubFailureRecovery {
-  readonly #deps: HubFailureRecoveryDeps;
-
-  constructor(deps: HubFailureRecoveryDeps) {
-    this.#deps = deps;
-  }
-
-  async startLegacyRecovery(context: Context): Promise<void> {
-    await this.#deps.harness.commit(async (tx) => {
-      const state = await tx.doc(KuloStateDoc);
-      const settingsDoc = await tx.doc(SettingsAssistantDoc);
-      const now = Date.now();
-      const tasks = planLegacyFailureRecovery(
-        state,
-        (topicId) => isSettingsTopicDeleted(topicId, settingsDoc),
-        now,
-      );
-      for (const item of tasks) {
-        await tx.createTask(
-          this.#deps.failureRecoveryTask,
-          { ticketId: item.ticketId, startedAt: item.startedAt },
-          {
-            ownership: { kind: "conversation" },
-            conversationId: (item.originConversationId ??
-              Number(ROOT_CONVERSATION_ID)) as ConversationId,
-            background: true,
-          },
-        );
-      }
-    }, context);
-  }
-
-  async review(
-    ticketId: string,
-    startedAt: number,
-    context: Context,
-  ): Promise<number | null> {
-    if (this.#deps.isClosed()) return null;
-    if (this.#deps.isRecovering() || this.#deps.isExecutorPaused()) {
-      return Date.now() + 30_000;
-    }
-    const snapshot = await this.#deps.harness.snapshot(KuloStateDoc, context);
-    const settingsSnapshot = await this.#deps.harness.snapshot(
-      SettingsAssistantDoc,
-      context,
-    );
-    const root = snapshot?.tickets[ticketId];
-    if (
-      !root?.recovery ||
-      root.recovery.startedAt !== startedAt ||
-      ["closed", "stopped", "ready"].includes(root.status) ||
-      isSettingsTopicDeleted(root.originTopicId, settingsSnapshot) ||
-      snapshot?.topics?.[root.originTopicId ?? "root"]?.deletedAt
-    ) {
-      return null;
-    }
-    const origin =
-      (await this.#deps.harness.conversation(
-        (root.originConversationId ??
-          Number(ROOT_CONVERSATION_ID)) as ConversationId,
-        context,
-      )) ?? this.#deps.getRootConversation();
-    let nextAt: number | null = Date.now() + 30_000;
-    await origin.commit(async (tx) => {
-      const state = await tx.doc(KuloStateDoc);
-      const current = state.tickets[ticketId];
-      const recovery = current?.recovery;
-      if (
-        !current ||
-        !recovery ||
-        recovery.startedAt !== startedAt ||
-        ["closed", "stopped", "ready"].includes(current.status)
-      ) {
-        nextAt = null;
-        return;
-      }
-      const target = recoveryLeaf(state, current);
-      const now = Date.now();
-      if (target.status === "ready") {
-        resolveSupersededTickets(state, target, now);
-        nextAt = null;
-        return;
-      }
-      if (
-        target.status === "blocked" ||
-        (target.status === "waiting" &&
-          (target.waiting?.reason === "user" ||
-            target.waiting?.reason === "coordinator"))
-      ) {
-        // The Worker's blocker relay already handed this decision to the coordinator/user.
-        recovery.state = "exhausted";
-        recovery.notifiedAt ??= target.latestReport?.at ?? now;
-        recovery.nextAttemptAt = undefined;
-        nextAt = null;
-      } else if (target.status === "running" || target.status === "pausing") {
-        return;
-      } else if (now >= recovery.deadlineAt) {
-        recovery.state = "exhausted";
-        recovery.nextAttemptAt = undefined;
-        nextAt = null;
-        if (recovery.notifiedAt) return;
-        const failed = target.status === "failed";
-        const reportTicket = failed ? target : current;
-        const summary = failed
-          ? (target.latestReport?.summary ?? "自动恢复未能完成任务。")
-          : recoveryWaitSummary(target);
-        await submitAutomaticChatInput(tx, origin, {
-          type: "input",
-          whenBusy: "followUp",
-          requestId: `kulo:recovery-exhausted:${ticketId}:${startedAt}`,
-          content: formatRecoveryExhaustedRelayMessage({
-            title: reportTicket.title,
-            summary,
-            ...(!failed ? { replacementStatus: target.status } : {}),
-          }),
-          entry: {
-            kind: WorkerRelayEntry.kind,
-            data: {
-              ticketId: reportTicket.id,
-              title: reportTicket.title,
-              role: reportTicket.role,
-              state: "failed",
-              summary,
-              deliverable: null,
-              question: null,
-            },
-          },
+  constructor(private d: HubFailureRecoveryDeps) {}
+  get #h() { return this.d.harness; }
+  async startLegacyRecovery(x: Ctx) {
+    await this.#h.commit(async (tx) => {
+      const st = await tx.doc(SD);
+      const ss = await tx.doc(SetDoc);
+      for (const i of TR.planLegacyFailureRecovery(st, (id) => isSetDel(id, ss), nowMs())) {
+        await tx.createTask(this.d.failureRecoveryTask, { ticketId: i.ticketId, startedAt: i.startedAt }, {
+          ownership: { kind: "conversation" }, conversationId: (i.originConversationId ?? ROOT) as Cid, background: true,
         });
-        recovery.notifiedAt = now;
-      } else if (target.status !== "failed") {
-        nextAt = Math.min(now + 30_000, recovery.deadlineAt);
-        return;
-      } else {
-        if (recovery.attempts >= MAX_RECOVERY_ATTEMPTS) {
-          nextAt = recovery.deadlineAt;
-          return;
-        }
-        if (
-          recovery.nextAttemptAt !== undefined &&
-          now < recovery.nextAttemptAt
-        ) {
-          nextAt = Math.min(recovery.nextAttemptAt, recovery.deadlineAt);
-          return;
-        }
-        recovery.attempts++;
-        recovery.nextAttemptAt = Math.min(
-          now + RECOVERY_REVIEW_INTERVAL_MS,
-          recovery.deadlineAt,
-        );
-        const guard: WorkerRecoveryEntryData = {
-          ticketId: target.id,
-          rootTicketId: ticketId,
-          startedAt,
-          attempt: recovery.attempts,
-          runEpoch: target.runEpoch,
-        };
-        const topicTargetDeviceId =
-          state.topics?.[target.originTopicId ?? "root"]?.targetDeviceId;
-        await injectEventToolsInTx(tx, origin.id, ["kulo_inspect"]);
-        await submitAutomaticChatInput(tx, origin, {
-          type: "input",
-          whenBusy: "followUp",
-          requestId: `kulo:recovery:${ticketId}:${startedAt}:${recovery.attempts}`,
-          content: formatWorkerRecoveryMessage({
-            ticketId: target.id,
-            title: target.title,
-            summary: target.latestReport?.summary ?? "execution incomplete",
-            attempt: recovery.attempts,
-            maxAttempts: MAX_RECOVERY_ATTEMPTS,
-            deviceLocked: !canSwitchEnvDuringRecovery(
-              target,
-              topicTargetDeviceId,
-            ),
-            envId: target.envId,
-          }),
-          entry: { kind: WorkerRecoveryEntry.kind, data: guard },
-        });
-        nextAt = recovery.nextAttemptAt;
       }
-      current.updatedAt = now;
-      for (const related of Object.values(state.tickets)) {
-        if (
-          related.id !== current.id &&
-          related.recovery?.rootTicketId === ticketId &&
-          related.recovery.startedAt === startedAt
-        ) {
-          related.recovery = { ...recovery };
-          related.updatedAt = now;
-        }
-      }
-    }, context);
-    await this.#deps.broadcastTickets(context);
-    return nextAt;
+    }, x);
+  }
+  async review(id: string, at: number, x: Ctx) {
+    const d = this.d;
+    if (d.isClosed()) return null;
+    if (d.isRecovering() || d.isExecutorPaused()) return nowMs() + 30_000;
+    const [sn, ss] = await Promise.all([this.#h.snapshot(SD, x), this.#h.snapshot(SetDoc, x)]);
+    const root = sn?.tickets[id];
+    if (done(root, at) || isSetDel(root!.originTopicId, ss) || sn?.topics?.[root!.originTopicId ?? "root"]?.deletedAt) return null;
+    const org = await orgC(d, root!.originConversationId, x);
+    const nx = await org.commit((tx) => reviewTx(tx, org, id, at), x);
+    await d.broadcastTickets(x);
+    return nx;
   }
 }
