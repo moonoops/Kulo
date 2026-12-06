@@ -14,12 +14,9 @@ import { isLoopbackHost } from "./net-policy.js";
 import { proxyBasicAuth, raceAbort, stripBrackets } from "./push-vault-store.js";
 
 export interface ApnsRelaySendOptions {
-  now?: () => number;
-  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
-  tlsOptions?: Pick<tls.ConnectionOptions, "ca">;
-  ioTimeoutMs?: number;
-  endpointOverride?: string;
-  allowInsecureEndpointForTest?: boolean;
+  now?: () => number; sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  tlsOptions?: Pick<tls.ConnectionOptions, "ca">; ioTimeoutMs?: number;
+  endpointOverride?: string; allowInsecureEndpointForTest?: boolean;
 }
 export interface ApnsRelaySendInput {
   relayOrigin: string; request: PushRelaySendRequest; createdAt: number;
@@ -30,66 +27,53 @@ export interface ApnsRelaySendResult {
   timestamp?: number; retryAfterMs?: number; uncertain?: true;
 }
 
-const EVENT_TTL = 300_000;
-const MAX_RESPONSE_BYTES = 16 * 1024;
-const RETRY_STATUSES = new Set([429, 500, 503]);
-const GATEWAY_STATUSES = new Set([502, 504]);
-const APNS_REJECTIONS = new Set([
-  "BadCertificate", "BadCertificateEnvironment", "BadCollapseId", "BadDeviceToken", "BadEnvironmentKeyIdInToken",
-  "BadExpirationDate", "BadMessageId", "BadPath", "BadPriority", "BadTopic", "DeviceTokenNotForTopic",
-  "DuplicateHeaders", "ExpiredProviderToken", "ExpiredToken", "Forbidden", "IdleTimeout", "InternalServerError",
-  "InvalidProviderToken", "InvalidPushType", "MethodNotAllowed", "MissingDeviceToken", "MissingProviderToken",
-  "MissingTopic", "PayloadEmpty", "PayloadTooLarge", "ServiceUnavailable", "Shutdown", "TooManyProviderTokenUpdates",
-  "TooManyRequests", "TopicDisallowed", "Unregistered", "UnrelatedKeyIdInToken",
-]);
-const CIRCUIT_REASONS = new Set(["provider_circuit_open", "ProviderCircuitOpen", "apns_circuit_open"]);
+const TTL = 300_000, MAX_RES = 16 * 1024;
+const RETRY_ST = new Set([429, 500, 503]), GW_ST = new Set([502, 504]);
+const APNS_REJ = new Set("BadCertificate BadCertificateEnvironment BadCollapseId BadDeviceToken BadEnvironmentKeyIdInToken BadExpirationDate BadMessageId BadPath BadPriority BadTopic DeviceTokenNotForTopic DuplicateHeaders ExpiredProviderToken ExpiredToken Forbidden IdleTimeout InternalServerError InvalidProviderToken InvalidPushType MethodNotAllowed MissingDeviceToken MissingProviderToken MissingTopic PayloadEmpty PayloadTooLarge ServiceUnavailable Shutdown TooManyProviderTokenUpdates TooManyRequests TopicDisallowed Unregistered UnrelatedKeyIdInToken".split(" "));
+const CIRCUIT = new Set(["provider_circuit_open", "ProviderCircuitOpen", "apns_circuit_open"]);
 const TEMP_NET = new Set(["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN"]);
 const CLOSED_NET = new Set(["ECONNRESET", "ECONNABORTED", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE"]);
 
-class RelayFailure extends Error {
+class RelayErr extends Error {
   constructor(readonly reason: string, readonly retryable = false, readonly retryAfterMs?: number) { super(reason); }
 }
 
-function classifyError(error: unknown): RelayFailure {
-  if (error instanceof RelayFailure) return error;
-  const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
-  if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code)) return new RelayFailure("TlsVerificationFailed");
-  if (code === "EPROTO" || /^ERR_(SSL|TLS)_/.test(code)) return new RelayFailure("TlsHandshakeFailed");
-  if (code === "ETIMEDOUT") return new RelayFailure("RelayRequestTimeout", true);
-  if (CLOSED_NET.has(code)) return new RelayFailure("RelayConnectionClosed", true);
-  return new RelayFailure("RelayConnectionFailed", TEMP_NET.has(code));
+function classifyErr(err: unknown): RelayErr {
+  if (err instanceof RelayErr) return err;
+  const code = (err as NodeJS.ErrnoException | null)?.code ?? "";
+  if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code)) return new RelayErr("TlsVerificationFailed");
+  if (code === "EPROTO" || /^ERR_(SSL|TLS)_/.test(code)) return new RelayErr("TlsHandshakeFailed");
+  if (code === "ETIMEDOUT") return new RelayErr("RelayRequestTimeout", true);
+  if (CLOSED_NET.has(code)) return new RelayErr("RelayConnectionClosed", true);
+  return new RelayErr("RelayConnectionFailed", TEMP_NET.has(code));
 }
 
-function parseEndpoint(value: string, insecure: boolean): URL {
-  if (PushRelayOriginSchema.safeParse(value).success) return new URL(value);
-  if (insecure && URL.canParse(value)) {
-    const u = new URL(value);
-    if (u.protocol === "http:" && u.origin === value && u.port !== "0" && isLoopbackHost(u.hostname)) return u;
+function parseUrl(val: string, insecure: boolean): URL {
+  if (PushRelayOriginSchema.safeParse(val).success) return new URL(val);
+  if (insecure && URL.canParse(val)) {
+    const u = new URL(val);
+    if (u.protocol === "http:" && u.origin === val && u.port !== "0" && isLoopbackHost(u.hostname)) return u;
   }
-  throw new RelayFailure("InvalidRelayEndpoint");
+  throw new RelayErr("InvalidRelayEndpoint");
 }
 
 function resolveTarget(input: ApnsRelaySendInput, opts: ApnsRelaySendOptions) {
-  if (process.env.NODE_ENV === "production" &&
-      (opts.endpointOverride !== undefined || opts.allowInsecureEndpointForTest || opts.tlsOptions?.ca !== undefined)) {
-    throw new RelayFailure("InvalidRelayEndpoint");
+  if (process.env.NODE_ENV === "production" && (opts.endpointOverride !== undefined || opts.allowInsecureEndpointForTest || opts.tlsOptions?.ca !== undefined)) {
+    throw new RelayErr("InvalidRelayEndpoint");
   }
   const insecure = opts.allowInsecureEndpointForTest === true;
-  const origin = parseEndpoint(input.relayOrigin, insecure);
-  const url = opts.endpointOverride === undefined ? origin : parseEndpoint(opts.endpointOverride, insecure);
+  const origin = parseUrl(input.relayOrigin, insecure);
+  const url = opts.endpointOverride === undefined ? origin : parseUrl(opts.endpointOverride, insecure);
   let proxy: URL | undefined;
   try { proxy = input.proxyUrl === undefined ? resolveHttpProxyUrlForTarget(url) : new URL(input.proxyUrl); }
-  catch (err) {
-    throw new RelayFailure(err instanceof Error && err.message.startsWith("Unsupported proxy protocol")
-      ? "UnsupportedProxyProtocol" : "InvalidProxyUrl");
-  }
-  if (proxy && !["http:", "https:"].includes(proxy.protocol)) throw new RelayFailure("UnsupportedProxyProtocol");
-  if (proxy && (proxy.pathname !== "/" || proxy.search || proxy.hash || proxy.port === "0")) throw new RelayFailure("InvalidProxyUrl");
-  if (url.protocol === "http:" && proxy && !isLoopbackHost(proxy.hostname)) throw new RelayFailure("InvalidRelayEndpoint");
+  catch (e) { throw new RelayErr(e instanceof Error && e.message.startsWith("Unsupported proxy protocol") ? "UnsupportedProxyProtocol" : "InvalidProxyUrl"); }
+  if (proxy && proxy.protocol !== "http:" && proxy.protocol !== "https:") throw new RelayErr("UnsupportedProxyProtocol");
+  if (proxy && (proxy.pathname !== "/" || proxy.search || proxy.hash || proxy.port === "0")) throw new RelayErr("InvalidProxyUrl");
+  if (url.protocol === "http:" && proxy && !isLoopbackHost(proxy.hostname)) throw new RelayErr("InvalidRelayEndpoint");
   return { url, proxy };
 }
 
-function parseRetryAfter(val: string | undefined, now: number): number | undefined {
+function retryAfter(val: string | undefined, now: number) {
   if (!val) return;
   const ms = /^\d+(?:\.\d+)?$/.test(val) ? Number(val) * 1000 : Date.parse(val) - now;
   if (!Number.isNaN(ms)) return Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(ms)));
@@ -97,182 +81,147 @@ function parseRetryAfter(val: string | undefined, now: number): number | undefin
 
 function readReply(raw: Buffer, res: http.IncomingMessage, now: number): ApnsRelaySendResult {
   let json: unknown;
-  try { json = JSON.parse(raw.toString("utf8")); } catch { /* Plain text intermediary response. */ }
-  const receipt = PushRelaySendResponseSchema.safeParse(json);
-  let result: ApnsRelaySendResult;
-  if (receipt.success) {
-    result = receipt.data;
-    if (!result.ok && (result.reason === "ApnsDeliveryUnknown" ||
-        (GATEWAY_STATUSES.has(result.status!) && !APNS_REJECTIONS.has(result.reason ?? "")))) result.uncertain = true;
+  try { json = JSON.parse(raw.toString("utf8")); } catch { /* Non-JSON intermediary body. */ }
+  const rec = PushRelaySendResponseSchema.safeParse(json);
+  let out: ApnsRelaySendResult;
+  if (rec.success) {
+    out = rec.data;
+    if (!out.ok && (out.reason === "ApnsDeliveryUnknown" || (GW_ST.has(out.status!) && !APNS_REJ.has(out.reason ?? "")))) out.uncertain = true;
   } else {
     const status = res.statusCode!, err = PushRelayErrorResponseSchema.safeParse(json);
-    result = err.success
-      ? { ok: false, status, reason: err.data.code, retryAfterMs: err.data.retryAfterMs }
+    out = err.success ? { ok: false, status, reason: err.data.code, retryAfterMs: err.data.retryAfterMs }
       : compact({ ok: false as const, status, reason: "RelayRejected", uncertain: status >= 200 && status < 300 ? (true as const) : undefined });
-    if (GATEWAY_STATUSES.has(status) && err.success && err.data.code === "apns_transport_error") result.uncertain = true;
+    if (GW_ST.has(status) && err.success && err.data.code === "apns_transport_error") out.uncertain = true;
   }
-  const hdr = parseRetryAfter(res.headers["retry-after"], now);
-  if (hdr !== undefined) result.retryAfterMs = Math.max(result.retryAfterMs ?? 0, hdr);
-  return result;
+  const hdr = retryAfter(res.headers["retry-after"], now);
+  if (hdr !== undefined) out.retryAfterMs = Math.max(out.retryAfterMs ?? 0, hdr);
+  return out;
 }
 
-const socketAddr = (u: URL) => {
+const addrOf = (u: URL) => {
   const host = stripBrackets(u.hostname);
   return { host, port: Number(u.port || (u.protocol === "https:" ? 443 : 80)), servername: net.isIP(host) ? "" : host };
 };
 
-function connectTunnel(
-  proxy: URL, url: URL, ca: tls.ConnectionOptions["ca"], now: () => number,
-  ready: (s: net.Socket) => void, fail: (e: unknown) => void,
-): http.ClientRequest {
-  const authority = `${url.hostname}:${socketAddr(url).port}`;
-  const headers: Record<string, string> = { host: authority };
-  try { const auth = proxyBasicAuth(proxy); if (auth) headers["proxy-authorization"] = auth; }
-  catch { throw new RelayFailure("InvalidProxyUrl"); }
-  const req = (proxy.protocol === "https:" ? https : http).request({
-    ...socketAddr(proxy), method: "CONNECT", path: authority, headers, agent: false,
-    ca, rejectUnauthorized: true, maxHeaderSize: MAX_RESPONSE_BYTES,
-  });
-  req.on("error", fail).once("connect", (res, sock, head) => {
-    if (res.statusCode !== 200) {
-      sock.destroy();
-      fail(new RelayFailure(res.statusCode === 407 ? "ProxyAuthenticationRequired" : "ProxyConnectFailed",
-        [502, 503, 504].includes(res.statusCode!), parseRetryAfter(res.headers["retry-after"], now())));
-      return;
-    }
-    if (head.length) sock.unshift(head);
-    ready(sock);
-  });
-  req.end();
-  return req;
-}
-
 function postRelay(
-  target: ReturnType<typeof resolveTarget>, body: Buffer, opts: ApnsRelaySendOptions,
+  { url, proxy }: { url: URL; proxy?: URL }, body: Buffer, opts: ApnsRelaySendOptions,
   signal: AbortSignal, gate: () => string | undefined, now: () => number, deadline: number,
 ): Promise<{ result: ApnsRelaySendResult; retryable: boolean }> {
   return new Promise((resolve) => {
-    let tunnel: net.Socket | undefined, socket: net.Socket | undefined, req: http.ClientRequest | undefined;
-    let received: http.IncomingMessage | undefined, baseline: number | undefined, wrote = false, settled = false;
-    const { url, proxy } = target, secure = url.protocol === "https:", ca = opts.tlsOptions?.ca;
+    let tunnel: net.Socket | undefined, sock: net.Socket | undefined, req: http.ClientRequest | undefined;
+    let received: http.IncomingMessage | undefined, baseBytes: number | undefined, wrote = false, settled = false;
+    const secure = url.protocol === "https:", ca = opts.tlsOptions?.ca;
     const finish = (result: ApnsRelaySendResult, retryable = false) => {
       if (settled) return;
       settled = true; clearTimeout(timer); signal.removeEventListener("abort", onAbort);
-      req?.destroy(); socket?.destroy(); tunnel?.destroy();
-      resolve({ result, retryable });
+      req?.destroy(); sock?.destroy(); tunnel?.destroy(); resolve({ result, retryable });
     };
     const fail = (err: unknown) => {
-      const f = classifyError(err);
-      const uncertain = wrote || (baseline !== undefined && socket !== undefined && socket.bytesWritten > baseline);
-      finish(compact({ ok: false as const, reason: f.reason, uncertain: uncertain ? (true as const) : undefined, retryAfterMs: f.retryAfterMs }), !uncertain && f.retryable);
+      const f = classifyErr(err), unc = wrote || (baseBytes !== undefined && sock !== undefined && sock.bytesWritten > baseBytes);
+      finish(compact({ ok: false as const, reason: f.reason, uncertain: unc ? (true as const) : undefined, retryAfterMs: f.retryAfterMs }), !unc && f.retryable);
     };
-    const closed = () => fail(new RelayFailure("RelayConnectionClosed", true));
-    const onAbort = () => fail(new RelayFailure("DispatchSuppressed"));
-    const timer = setTimeout(() => fail(new RelayFailure(now() > deadline ? "EventExpired" : "RelayRequestTimeout", now() <= deadline)), opts.ioTimeoutMs ?? 10_000);
-    timer.unref();
+    const closed = () => fail(new RelayErr("RelayConnectionClosed", true));
+    const onAbort = () => fail(new RelayErr("DispatchSuppressed"));
+    const timer = setTimeout(() => fail(new RelayErr(now() > deadline ? "EventExpired" : "RelayRequestTimeout", now() <= deadline)), opts.ioTimeoutMs ?? 10_000).unref();
 
-    const onResponse = (res: http.IncomingMessage) => {
-      received = res; const chunks: Buffer[] = []; let size = 0;
+    const onRes = (res: http.IncomingMessage) => {
+      received = res; const chunks: Buffer[] = []; let n = 0;
       res.on("error", fail).once("aborted", closed);
-      if (Number(res.headers["content-length"]) > MAX_RESPONSE_BYTES) return fail(new RelayFailure("RelayRejected"));
-      res.on("data", (chunk: Buffer) => {
-        if ((size += chunk.length) > MAX_RESPONSE_BYTES) fail(new RelayFailure("RelayRejected"));
-        else chunks.push(chunk);
-      }).once("end", () => {
-        if (!res.complete) return closed();
-        const result = readReply(Buffer.concat(chunks), res, now());
-        finish(result, !result.ok && !result.uncertain && RETRY_STATUSES.has(result.status!));
-      });
+      if (Number(res.headers["content-length"]) > MAX_RES) return fail(new RelayErr("RelayRejected"));
+      res.on("data", (c: Buffer) => { if ((n += c.length) > MAX_RES) fail(new RelayErr("RelayRejected")); else chunks.push(c); })
+        .once("end", () => {
+          if (!res.complete) return closed();
+          const result = readReply(Buffer.concat(chunks), res, now());
+          finish(result, !result.ok && !result.uncertain && RETRY_ST.has(result.status!));
+        });
     };
 
     const sendPost = () => {
       if (settled) return;
-      const dst = socket!;
+      const dst = sock!;
       try {
-        const msg = (secure ? https : http).request(new URL("/v1/push", url), {
-          method: "POST", maxHeaderSize: MAX_RESPONSE_BYTES, createConnection: () => dst,
+        req = (secure ? https : http).request(new URL("/v1/push", url), {
+          method: "POST", maxHeaderSize: MAX_RES, createConnection: () => dst,
           headers: { host: url.host, accept: "application/json", "content-type": "application/json; charset=utf-8", "content-length": body.length },
-        }, onResponse);
-        req = msg;
-        msg.on("error", fail).once("close", () => { if (!received?.complete) closed(); }).once("finish", () => { wrote = true; });
-        msg.once("socket", () => {
+        }, onRes).on("error", fail).once("close", () => { if (!received?.complete) closed(); }).once("finish", () => { wrote = true; });
+        req.once("socket", () => {
           if (settled) return;
           try {
-            const stopped = gate();
-            if (stopped) return fail(new RelayFailure(stopped));
+            const stop = gate();
+            if (stop) return fail(new RelayErr(stop));
             if (dst.destroyed || !dst.writable) return closed();
-            if (!secure && dst.remoteAddress && !isLoopbackHost(dst.remoteAddress)) return fail(new RelayFailure("InvalidRelayEndpoint"));
-            baseline = dst.bytesWritten;
-            msg.end(body);
-            wrote ||= dst.bytesWritten > baseline;
-          } catch (err) { fail(err); }
+            if (!secure && dst.remoteAddress && !isLoopbackHost(dst.remoteAddress)) return fail(new RelayErr("InvalidRelayEndpoint"));
+            baseBytes = dst.bytesWritten; req!.end(body); wrote ||= dst.bytesWritten > baseBytes;
+          } catch (e) { fail(e); }
         });
-      } catch (err) { fail(err); }
+      } catch (e) { fail(e); }
     };
 
-    const connectTarget = (upstream?: net.Socket) => {
-      if (settled) { upstream?.destroy(); return; }
-      tunnel = upstream;
+    const connectTarget = (up?: net.Socket) => {
+      if (settled) { up?.destroy(); return; }
+      tunnel = up;
       try {
-        const addr = socketAddr(url);
-        socket = secure ? tls.connect({ ...addr, socket: upstream, ca, rejectUnauthorized: true, ALPNProtocols: ["http/1.1"] }) : (upstream ?? net.connect(addr));
-        socket.on("error", fail);
-        if (!secure && upstream) return sendPost();
-        socket.once("close", closed).once(secure ? "secureConnect" : "connect", () => { socket!.off("close", closed); sendPost(); });
-      } catch (err) { fail(err); }
+        const a = addrOf(url);
+        sock = secure ? tls.connect({ ...a, socket: up, ca, rejectUnauthorized: true, ALPNProtocols: ["http/1.1"] }) : (up ?? net.connect(a));
+        sock.on("error", fail);
+        if (!secure && up) return sendPost();
+        sock.once("close", closed).once(secure ? "secureConnect" : "connect", () => { sock!.off("close", closed); sendPost(); });
+      } catch (e) { fail(e); }
     };
 
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) return onAbort();
-    try { if (proxy) req = connectTunnel(proxy, url, ca, now, connectTarget, fail); else connectTarget(); }
-    catch (err) { fail(err); }
+    try {
+      if (!proxy) return connectTarget();
+      const authority = `${url.hostname}:${addrOf(url).port}`, headers: Record<string, string> = { host: authority };
+      try { const auth = proxyBasicAuth(proxy); if (auth) headers["proxy-authorization"] = auth; } catch { throw new RelayErr("InvalidProxyUrl"); }
+      req = (proxy.protocol === "https:" ? https : http).request({
+        ...addrOf(proxy), method: "CONNECT", path: authority, headers, agent: false, ca, rejectUnauthorized: true, maxHeaderSize: MAX_RES,
+      }).on("error", fail).once("connect", (res, s, head) => {
+        if (res.statusCode !== 200) {
+          s.destroy();
+          return fail(new RelayErr(res.statusCode === 407 ? "ProxyAuthenticationRequired" : "ProxyConnectFailed", [502, 503, 504].includes(res.statusCode!), retryAfter(res.headers["retry-after"], now())));
+        }
+        if (head.length) s.unshift(head);
+        connectTarget(s);
+      });
+      req.end();
+    } catch (e) { fail(e); }
   });
 }
 
-const sleepAbortable = (ms: number, signal: AbortSignal, sleep?: ApnsRelaySendOptions["sleep"]): Promise<void> =>
-  sleep ? raceAbort(() => sleep(ms, signal), signal, () => undefined) : delay(ms, undefined, { signal, ref: false });
-
 export class ApnsRelaySender {
-  readonly #options: ApnsRelaySendOptions;
+  readonly #opts: ApnsRelaySendOptions;
   readonly #now: () => number;
   #active = new AbortController();
-  #generation = 0;
-  #breakerUntil = 0;
-  #closed = false;
+  #gen = 0; #breakerUntil = 0; #closed = false;
 
-  constructor(options: ApnsRelaySendOptions = {}) { this.#options = options; this.#now = options.now ?? Date.now; }
-
-  rotate(generation: number): void {
-    if (this.#closed || generation <= this.#generation) return;
-    this.#generation = generation; this.#breakerUntil = 0;
+  constructor(options: ApnsRelaySendOptions = {}) { this.#opts = options; this.#now = options.now ?? Date.now; }
+  rotate(gen: number): void {
+    if (this.#closed || gen <= this.#gen) return;
+    this.#gen = gen; this.#breakerUntil = 0;
     const prev = this.#active; this.#active = new AbortController(); prev.abort();
   }
-
   close(): void { this.#closed = true; this.#active.abort(); }
 
   async send(input: ApnsRelaySendInput): Promise<ApnsRelaySendResult> {
-    const generation = input.generation ?? this.#generation;
-    this.rotate(generation);
-    const signal = this.#active.signal, deadline = Math.min(this.#now(), input.createdAt) + EVENT_TTL;
-    const gate = () => {
-      if (this.#closed || signal.aborted || generation !== this.#generation || input.shouldSend?.() === false) return "DispatchSuppressed";
-      if (this.#now() > deadline) return "EventExpired";
-      if (this.#now() < this.#breakerUntil) return "RelayCircuitOpen";
-    };
+    const gen = input.generation ?? this.#gen;
+    this.rotate(gen);
+    const sig = this.#active.signal, deadline = Math.min(this.#now(), input.createdAt) + TTL;
+    const gate = () => this.#closed || sig.aborted || gen !== this.#gen || input.shouldSend?.() === false ? "DispatchSuppressed"
+      : this.#now() > deadline ? "EventExpired" : this.#now() < this.#breakerUntil ? "RelayCircuitOpen" : undefined;
     try {
-      const stopped = gate();
-      if (stopped) return { ok: false, reason: stopped };
-      const target = resolveTarget(input, this.#options);
-      const parsed = PushRelaySendRequestSchema.safeParse(input.request);
-      if (!parsed.success || !Number.isFinite(input.createdAt)) return { ok: false, reason: "InvalidRelayRequest" };
-      if (estimateRelayApnsBytes(parsed.data, parsed.data.enc) > APNS_MAX_PAYLOAD_BYTES) return { ok: false, reason: "PayloadTooLarge" };
-      const body = Buffer.from(JSON.stringify(parsed.data));
+      const stop = gate();
+      if (stop) return { ok: false, reason: stop };
+      const target = resolveTarget(input, this.#opts), p = PushRelaySendRequestSchema.safeParse(input.request);
+      if (!p.success || !Number.isFinite(input.createdAt)) return { ok: false, reason: "InvalidRelayRequest" };
+      if (estimateRelayApnsBytes(p.data, p.data.enc) > APNS_MAX_PAYLOAD_BYTES) return { ok: false, reason: "PayloadTooLarge" };
+      const body = Buffer.from(JSON.stringify(p.data));
       for (let retry = 0; ; retry++) {
-        const { result, retryable } = await postRelay(target, body, this.#options, signal, gate, this.#now, deadline);
-        const opensCircuit = (result.status === 403 && (result.reason === "InvalidProviderToken" || result.reason === "MissingProviderToken")) ||
-          (result.status === 503 && CIRCUIT_REASONS.has(result.reason ?? ""));
-        if (opensCircuit) {
-          if (!signal.aborted && generation === this.#generation) this.#breakerUntil = this.#now() + 60_000;
+        const { result, retryable } = await postRelay(target, body, this.#opts, sig, gate, this.#now, deadline);
+        if ((result.status === 403 && (result.reason === "InvalidProviderToken" || result.reason === "MissingProviderToken")) ||
+            (result.status === 503 && CIRCUIT.has(result.reason ?? ""))) {
+          if (!sig.aborted && gen === this.#gen) this.#breakerUntil = this.#now() + 60_000;
           return result;
         }
         if (!retryable || retry >= 2) return result;
@@ -280,12 +229,11 @@ export class ApnsRelaySender {
         const canceled = gate();
         if (canceled) return { ok: false, reason: canceled };
         if (this.#now() + wait > deadline) return { ok: false, reason: "EventExpired" };
-        await sleepAbortable(wait, signal, this.#options.sleep);
+        const sleep = this.#opts.sleep;
+        await (sleep ? raceAbort(() => sleep(wait, sig), sig, () => undefined) : delay(wait, undefined, { signal: sig, ref: false }));
         const next = gate();
         if (next) return { ok: false, reason: next };
       }
-    } catch (err) {
-      return { ok: false, reason: signal.aborted ? "DispatchSuppressed" : err instanceof RelayFailure ? err.reason : "RelaySendFailed" };
-    }
+    } catch (e) { return { ok: false, reason: sig.aborted ? "DispatchSuppressed" : e instanceof RelayErr ? e.reason : "RelaySendFailed" }; }
   }
 }

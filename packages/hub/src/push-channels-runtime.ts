@@ -11,18 +11,15 @@ import { buildBarkRequest, interpretBarkResponse, type PushChannelOutboundReques
 import { buildNtfyRequest } from "./push-channel-adapters/ntfy.js";
 import { buildWebhookBody, buildWebhookRequest, type WebhookAdapterPayload } from "./push-channel-adapters/webhook.js";
 import { PushChannelStoreError, type PushChannelsStore, type ResolvedPushChannel } from "./push-channels-store.js";
+import type { PushOutboundHttpResult, PushOutboundRequester } from "./push-outbound-guard.js";
+import type { PushPrivacyPort } from "./push-privacy.js";
 import { RecentDedupeCache, raceAbort } from "./push-vault-store.js";
 
 export type { PushChannelOutboundRequest } from "./push-channel-adapters/bark.js";
-export type PushChannelOutboundResult =
-  | { ok: true; status: number; bodyText: string }
-  | { ok: false; code: "invalid_target" | "outbound_blocked" | "transport_error" | "timeout" | "http_error"; status?: number; detail?: string };
-export type PushChannelOutboundRequester = (req: PushChannelOutboundRequest, signal?: AbortSignal) => Promise<PushChannelOutboundResult>;
-export interface PushChannelPrivacyPort {
-  isTopicPrivate(id: string): boolean; isTicketPrivate(id: string): boolean; mentionsHealth(...values: (string | undefined)[]): boolean;
-}
+export type { PushOutboundHttpResult as PushChannelOutboundResult, PushOutboundRequester as PushChannelOutboundRequester } from "./push-outbound-guard.js";
+export type { PushPrivacyPort as PushChannelPrivacyPort } from "./push-privacy.js";
 export interface PushChannelsRuntimeOptions {
-  store: PushChannelsStore; requester: PushChannelOutboundRequester; privacy: PushChannelPrivacyPort;
+  store: PushChannelsStore; requester: PushOutboundRequester; privacy: PushPrivacyPort;
   getGlobalContentPreview: () => ApnsContentPreviewMode; getHubName: () => string; redact: (text: string) => string;
   isHandoverBarrierActive: () => boolean; now?: () => number; timeoutMs?: number; maxResponseBytes?: number; retryDelayMs?: number;
 }
@@ -34,137 +31,119 @@ export interface PushChannelAlert {
 export type PushChannelDeliveryOutcome = { channelId: string } & PushChannelTestResponse;
 
 type Delivery = (signal: AbortSignal) => Promise<PushChannelTestResponse>;
-interface QueuedDelivery { keys: string[]; run: Delivery; finish(r: PushChannelTestResponse): void; reject(e: unknown): void }
-interface ChannelQueue { active: Map<AbortController, QueuedDelivery>; waiting: QueuedDelivery[] }
+type QueuedJob = { keys: string[]; run: Delivery; finish(r: PushChannelTestResponse): void; reject(e: unknown): void };
+type Queue = { active: Map<AbortController, QueuedJob>; waiting: QueuedJob[] };
 type Projection = WebhookAdapterPayload & { urgent: boolean };
 
-const TTL_MS = 5 * 60_000;
+const TTL = 5 * 60_000;
 const INTERRUPTED = { ok: false, code: "transport_error" } as const;
-const RETRY_STATUSES = new Set([429, 502, 503, 504]);
-
+const RETRY_ST = new Set([429, 502, 503, 504]);
 const isRetryable = (r: PushChannelTestResponse) =>
-  !r.ok && (r.code === "transport_error" || r.code === "timeout" || (r.code === "http_error" && r.status !== undefined && RETRY_STATUSES.has(r.status)));
-const isSubscribed = ({ meta }: ResolvedPushChannel, cat: ApnsPushCategory, modes: readonly PushChannelTriggerMode[]) =>
+  !r.ok && (r.code === "transport_error" || r.code === "timeout" || (r.code === "http_error" && r.status !== undefined && RETRY_ST.has(r.status)));
+const subscribed = ({ meta }: ResolvedPushChannel, cat: ApnsPushCategory, modes: readonly PushChannelTriggerMode[]) =>
   meta.enabled && modes.includes(meta.triggerMode) && (meta.categories === null || meta.categories.includes(cat));
-const deliveryTarget = (c: PushChannelConfig) =>
+const targetKey = (c: PushChannelConfig) =>
   c.type === "bark" ? [c.type, c.serverOrigin, c.deviceKey, c.barkEncryptKey]
-    : c.type === "ntfy" ? [c.type, c.serverOrigin, c.topic, c.auth]
-      : [c.type, c.url, c.signingSecret, c.authHeader];
-const prepareRequest = (c: PushChannelConfig, p: Projection, now: number): PushChannelOutboundRequest =>
-  c.type === "bark" ? buildBarkRequest(c, p)
-    : c.type === "ntfy" ? buildNtfyRequest(c, p)
-      : buildWebhookRequest(c, { category: p.category, deliveryId: randomUUID(), rawBody: buildWebhookBody(p), timestampSeconds: Math.floor(now / 1_000) });
+    : c.type === "ntfy" ? [c.type, c.serverOrigin, c.topic, c.auth] : [c.type, c.url, c.signingSecret, c.authHeader];
+const makeReq = (c: PushChannelConfig, p: Projection, now: number): PushChannelOutboundRequest =>
+  c.type === "bark" ? buildBarkRequest(c, p) : c.type === "ntfy" ? buildNtfyRequest(c, p)
+    : buildWebhookRequest(c, { category: p.category, deliveryId: randomUUID(), rawBody: buildWebhookBody(p), timestampSeconds: Math.floor(now / 1_000) });
 
 export class PushChannelsRuntime {
   readonly store: PushChannelsStore;
   readonly #opts: PushChannelsRuntimeOptions;
   readonly #now: () => number;
-  readonly #recent = new RecentDedupeCache(TTL_MS, 2_000, false);
-  readonly #queues = new Map<string, ChannelQueue>();
+  readonly #recent = new RecentDedupeCache(TTL, 2_000, false);
+  readonly #queues = new Map<string, Queue>();
   readonly #previews = new Set<AbortController>();
   #closed = false;
 
-  constructor(options: PushChannelsRuntimeOptions) {
-    this.store = options.store; this.#opts = options; this.#now = options.now ?? Date.now;
-  }
-  get ready(): Promise<void> { return this.store.ready; }
-  reloadFromDisk(): Promise<void> { return this.store.reloadFromDisk(); }
+  constructor(options: PushChannelsRuntimeOptions) { this.store = options.store; this.#opts = options; this.#now = options.now ?? Date.now; }
+  get ready() { return this.store.ready; }
+  reloadFromDisk() { return this.store.reloadFromDisk(); }
 
-  close(): void {
+  close() {
     this.#closed = true;
-    for (const id of this.#queues.keys()) this.#cancelQueue(id);
+    for (const id of this.#queues.keys()) this.#cancel(id);
     for (const c of this.#previews) c.abort();
     this.#recent.clear();
   }
+  onChannelDeleted(id: string) { this.#cancel(id); this.#recent.deleteByPrefix(id + "\0"); }
 
-  onChannelDeleted(channelId: string): void {
-    this.#cancelQueue(channelId);
-    this.#recent.deleteByPrefix(channelId + "\0");
-  }
-
-  #cancelQueue(id: string): void {
+  #cancel(id: string) {
     const q = this.#queues.get(id);
     if (!q) return;
     this.#queues.delete(id);
-    for (const job of q.waiting.splice(0)) job.finish(INTERRUPTED);
+    for (const j of q.waiting.splice(0)) j.finish(INTERRUPTED);
     for (const c of q.active.keys()) c.abort();
   }
 
-  #canDispatch(alert: PushChannelAlert): boolean {
-    return !this.#closed && !this.#opts.isHandoverBarrierActive() && this.#now() - alert.createdAt <= TTL_MS;
-  }
+  #canDispatch(a: PushChannelAlert) { return !this.#closed && !this.#opts.isHandoverBarrierActive() && this.#now() - a.createdAt <= TTL; }
 
-  #project(config: PushChannelConfig, alert: PushChannelAlert): Projection {
-    const { privacy, redact } = this.#opts, { destination: dst } = alert;
-    const sensitive = alert.privateContext || (dst?.kind === "topic" && privacy.isTopicPrivate(dst.topicId)) ||
-      (dst?.kind === "task" && privacy.isTicketPrivate(dst.ticketId)) || privacy.mentionsHealth(alert.title, alert.subtitle, alert.summary);
-    const contentPreview = sensitive ? "none" : resolvePushChannelContentPreview(config, this.#opts.getGlobalContentPreview());
-    const genericBody = alert.locale === "en" ? "You have a new notification." : "你有一条新通知。";
-    const payload: Projection = { category: alert.category, timestamp: alert.createdAt, urgent: Boolean(alert.urgent), contentPreview, genericBody, title: "Kulo", body: genericBody };
-    if (contentPreview === "none") return payload;
-    payload.title = redact(alert.title || "Kulo");
-    payload.body = redact(contentPreview === "full" && alert.summary ? alert.summary : genericBody);
-    if (contentPreview === "full" && alert.subtitle) payload.subtitle = redact(alert.subtitle);
-    if (config.type === "webhook") {
-      const hubName = this.#opts.getHubName();
-      if (hubName && !privacy.mentionsHealth(hubName)) payload.hubName = redact(hubName);
-      if (dst) payload.destination = { ...dst };
+  #project(cfg: PushChannelConfig, a: PushChannelAlert): Projection {
+    const { privacy, redact } = this.#opts, dst = a.destination;
+    const priv = a.privateContext || (dst?.kind === "topic" && privacy.isTopicPrivate(dst.topicId)) ||
+      (dst?.kind === "task" && privacy.isTicketPrivate(dst.ticketId)) || privacy.mentionsHealth(a.title, a.subtitle, a.summary);
+    const cp = priv ? "none" : resolvePushChannelContentPreview(cfg, this.#opts.getGlobalContentPreview());
+    const genericBody = a.locale === "en" ? "You have a new notification." : "你有一条新通知。";
+    const out: Projection = { category: a.category, timestamp: a.createdAt, urgent: Boolean(a.urgent), contentPreview: cp, genericBody, title: "Kulo", body: genericBody };
+    if (cp === "none") return out;
+    out.title = redact(a.title || "Kulo");
+    out.body = redact(cp === "full" && a.summary ? a.summary : genericBody);
+    if (cp === "full" && a.subtitle) out.subtitle = redact(a.subtitle);
+    if (cfg.type === "webhook") {
+      const hub = this.#opts.getHubName();
+      if (hub && !privacy.mentionsHealth(hub)) out.hubName = redact(hub);
+      if (dst) out.destination = { ...dst };
     }
-    return payload;
+    return out;
   }
 
-  async #attempt(config: PushChannelConfig, req: PushChannelOutboundRequest, parent: AbortSignal): Promise<PushChannelTestResponse> {
+  async #attempt(cfg: PushChannelConfig, req: PushChannelOutboundRequest, parent: AbortSignal): Promise<PushChannelTestResponse> {
     if (parent.aborted) return INTERRUPTED;
-    const timeoutMs = this.#opts.timeoutMs ?? 8_000, maxResponseBytes = this.#opts.maxResponseBytes ?? 64 * 1024;
-    const timeout = new AbortController(), signal = AbortSignal.any([parent, timeout.signal]);
-    const timer = setTimeout(() => timeout.abort(), timeoutMs);
-    const failure = () => ({ ok: false, code: timeout.signal.aborted ? "timeout" : "transport_error" } as const);
-    let result: PushChannelOutboundResult;
-    try { result = await raceAbort(() => this.#opts.requester({ ...req, timeoutMs, maxResponseBytes }, signal), signal, failure); }
-    catch { return failure(); }
+    const timeoutMs = this.#opts.timeoutMs ?? 8_000, maxResponseBytes = this.#opts.maxResponseBytes ?? 65_536;
+    const to = new AbortController(), sig = AbortSignal.any([parent, to.signal]);
+    const timer = setTimeout(() => to.abort(), timeoutMs);
+    const fail = () => ({ ok: false, code: to.signal.aborted ? "timeout" : "transport_error" } as const);
+    let res: PushOutboundHttpResult;
+    try { res = await raceAbort(() => this.#opts.requester({ ...req, timeoutMs, maxResponseBytes }, sig), sig, fail); }
+    catch { return fail(); }
     finally { clearTimeout(timer); }
-    if (!result.ok) return compact({ ok: false as const, code: result.code, status: result.status });
-    if (result.status < 200 || result.status >= 300) return { ok: false, code: "http_error", status: result.status };
-    return config.type === "bark" ? interpretBarkResponse(result) : { ok: true, status: result.status };
+    if (!res.ok) return compact({ ok: false as const, code: res.code, status: res.status });
+    if (res.status < 200 || res.status >= 300) return { ok: false, code: "http_error", status: res.status };
+    return cfg.type === "bark" ? interpretBarkResponse(res) : { ok: true, status: res.status };
   }
 
-  #record(id: string, res: PushChannelTestResponse): PushChannelTestResponse {
-    this.store.updateChannelState(id, res.ok
-      ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
-      : { lastErrorAt: this.#now(), lastErrorCode: res.code });
+  #record(id: string, res: PushChannelTestResponse) {
+    this.store.updateChannelState(id, res.ok ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined } : { lastErrorAt: this.#now(), lastErrorCode: res.code });
     return res;
   }
 
-  #enqueue(channel: ResolvedPushChannel, keys: string[], run: Delivery): Promise<PushChannelTestResponse> {
+  #enqueue(ch: ResolvedPushChannel, keys: string[], run: Delivery): Promise<PushChannelTestResponse> {
     if (this.#closed) return Promise.resolve(INTERRUPTED);
-    const id = channel.meta.id;
-    if (!channel.config) return Promise.resolve(this.#record(id, { ok: false, code: channel.unavailableCode ?? "invalid_target" }));
-    const q: ChannelQueue = this.#queues.get(id) ?? { active: new Map(), waiting: [] };
+    const id = ch.meta.id;
+    if (!ch.config) return Promise.resolve(this.#record(id, { ok: false, code: ch.unavailableCode ?? "invalid_target" }));
+    const q: Queue = this.#queues.get(id) ?? { active: new Map(), waiting: [] };
     this.#queues.set(id, q);
     return new Promise((resolve, reject) => {
-      const finish = (res: PushChannelTestResponse) => {
-        try { if (this.#queues.get(id) === q) this.#record(id, res); resolve(res); } catch (err) { reject(err); }
-      };
-      if (q.waiting.length >= 32) {
-        if (!keys.length) { finish(INTERRUPTED); return; }
-        q.waiting.shift()!.finish(INTERRUPTED);
-      }
+      const finish = (r: PushChannelTestResponse) => { try { if (this.#queues.get(id) === q) this.#record(id, r); resolve(r); } catch (e) { reject(e); } };
+      if (q.waiting.length >= 32) { if (!keys.length) return finish(INTERRUPTED); q.waiting.shift()!.finish(INTERRUPTED); }
       q.waiting.push({ keys, run, finish, reject });
       this.#drain(id, q);
     });
   }
 
-  #drain(id: string, q: ChannelQueue): void {
+  #drain(id: string, q: Queue) {
     if (this.#queues.get(id) !== q) return;
     while (q.active.size < 2 && q.waiting.length) {
-      const job = q.waiting.shift()!, controller = new AbortController();
-      q.active.set(controller, job);
-      void job.run(controller.signal).then(job.finish, job.reject).finally(() => { q.active.delete(controller); this.#drain(id, q); });
+      const job = q.waiting.shift()!, c = new AbortController();
+      q.active.set(c, job);
+      void job.run(c.signal).then(job.finish, job.reject).finally(() => { q.active.delete(c); this.#drain(id, q); });
     }
     if (!q.active.size) this.#queues.delete(id);
   }
 
-  #reserve(id: string, keys: string[]): boolean {
+  #reserve(id: string, keys: string[]) {
     const q = this.#queues.get(id);
     if (q && [...q.active.values(), ...q.waiting].some((j) => j.keys.some((k) => keys.includes(k)))) return false;
     const now = this.#now();
@@ -173,66 +152,58 @@ export class PushChannelsRuntime {
     return true;
   }
 
-  async #deliver(id: string, alert: PushChannelAlert, modes: readonly PushChannelTriggerMode[], signal: AbortSignal): Promise<PushChannelTestResponse> {
+  async #deliver(id: string, a: PushChannelAlert, modes: readonly PushChannelTriggerMode[], sig: AbortSignal): Promise<PushChannelTestResponse> {
     const ch = this.store.getResolvedChannel(id);
-    if (!ch || signal.aborted || !this.#canDispatch(alert) || !isSubscribed(ch, alert.category, modes)) return INTERRUPTED;
+    if (!ch || sig.aborted || !this.#canDispatch(a) || !subscribed(ch, a.category, modes)) return INTERRUPTED;
     if (!ch.config) return { ok: false, code: ch.unavailableCode ?? "invalid_target" };
-    const projection = this.#project(ch.config, alert), req = prepareRequest(ch.config, projection, this.#now());
-    const first = await this.#attempt(ch.config, req, signal);
-    if (!isRetryable(first) || signal.aborted || !this.#canDispatch(alert)) return first;
-    const retryMs = this.#opts.retryDelayMs ?? 1_000;
-    if (retryMs > 0) {
-      try { await delay(retryMs, undefined, { signal }); }
-      catch (err) { if (signal.aborted) return first; throw err; }
-    }
-    if (signal.aborted || !this.#canDispatch(alert)) return first;
-    const latest = this.store.getResolvedChannel(id);
-    if (!latest?.config || !isSubscribed(latest, alert.category, modes) ||
-        !isDeepStrictEqual(deliveryTarget(latest.config), deliveryTarget(ch.config)) ||
-        !isDeepStrictEqual(this.#project(latest.config, alert), projection)) return first;
-    return this.#attempt(latest.config, req, signal);
+    const proj = this.#project(ch.config, a), req = makeReq(ch.config, proj, this.#now());
+    const first = await this.#attempt(ch.config, req, sig);
+    if (!isRetryable(first) || sig.aborted || !this.#canDispatch(a)) return first;
+    const ms = this.#opts.retryDelayMs ?? 1_000;
+    if (ms > 0) { try { await delay(ms, undefined, { signal: sig }); } catch (e) { if (sig.aborted) return first; throw e; } }
+    if (sig.aborted || !this.#canDispatch(a)) return first;
+    const cur = this.store.getResolvedChannel(id);
+    if (!cur?.config || !subscribed(cur, a.category, modes) || !isDeepStrictEqual(targetKey(cur.config), targetKey(ch.config)) ||
+        !isDeepStrictEqual(this.#project(cur.config, a), proj)) return first;
+    return this.#attempt(cur.config, req, sig);
   }
 
-  async dispatchAlert(alert: PushChannelAlert, options: { triggerModes: readonly PushChannelTriggerMode[] }): Promise<PushChannelDeliveryOutcome[]> {
-    if (!this.#canDispatch(alert) || !ApnsPushCategorySchema.safeParse(alert.category).success) return [];
+  async dispatchAlert(a: PushChannelAlert, opts: { triggerModes: readonly PushChannelTriggerMode[] }): Promise<PushChannelDeliveryOutcome[]> {
+    if (!this.#canDispatch(a) || !ApnsPushCategorySchema.safeParse(a.category).success) return [];
     await this.ready;
-    if (!this.#canDispatch(alert)) return [];
-    const deliveries: Promise<PushChannelDeliveryOutcome>[] = [];
+    if (!this.#canDispatch(a)) return [];
+    const jobs: Promise<PushChannelDeliveryOutcome>[] = [];
     for (const ch of this.store.listResolvedEnabledChannels()) {
-      if (!isSubscribed(ch, alert.category, options.triggerModes)) continue;
-      const id = ch.meta.id, keys = [`${id}\0${alert.eventId}`];
-      if (alert.dedupeKey && alert.dedupeKey !== alert.eventId) keys.push(`${id}\0${alert.dedupeKey}`);
+      if (!subscribed(ch, a.category, opts.triggerModes)) continue;
+      const id = ch.meta.id, keys = a.dedupeKey && a.dedupeKey !== a.eventId ? [`${id}\0${a.eventId}`, `${id}\0${a.dedupeKey}`] : [`${id}\0${a.eventId}`];
       if (!this.#reserve(id, keys)) continue;
-      deliveries.push(this.#enqueue(ch, keys, (s) => this.#deliver(id, alert, options.triggerModes, s)).then((r) => ({ channelId: id, ...r })));
+      jobs.push(this.#enqueue(ch, keys, (s) => this.#deliver(id, a, opts.triggerModes, s)).then((r) => ({ channelId: id, ...r })));
     }
-    return Promise.all(deliveries);
+    return Promise.all(jobs);
   }
 
-  #test(config: PushChannelConfig, signal: AbortSignal): Promise<PushChannelTestResponse> {
+  #test(cfg: PushChannelConfig, sig: AbortSignal) {
     const now = this.#now();
-    const payload = this.#project(config, { eventId: randomUUID(), category: "assistant_alert", createdAt: now, title: "Kulo 测试通知", summary: "这是一条推送通道测试消息。" });
-    return this.#attempt(config, prepareRequest(config, payload, now), signal);
+    return this.#attempt(cfg, makeReq(cfg, this.#project(cfg, { eventId: randomUUID(), category: "assistant_alert", createdAt: now, title: "Kulo 测试通知", summary: "这是一条推送通道测试消息。" }), now), sig);
   }
 
-  async sendTest(channelId: string): Promise<PushChannelTestResponse> {
+  async sendTest(id: string): Promise<PushChannelTestResponse> {
     await this.ready;
-    const ch = this.store.getResolvedChannel(channelId);
+    const ch = this.store.getResolvedChannel(id);
     if (!ch) throw new PushChannelStoreError(404, "push_channel_not_found", "推送通道不存在。");
-    const res = await this.#enqueue(ch, [], async (signal) => {
-      const latest = this.store.getResolvedChannel(channelId);
-      return latest?.config ? this.#test(latest.config, signal) : { ok: false, code: latest?.unavailableCode ?? "invalid_target" };
-    });
-    return PushChannelTestResponseSchema.parse(res);
+    return PushChannelTestResponseSchema.parse(await this.#enqueue(ch, [], async (sig) => {
+      const cur = this.store.getResolvedChannel(id);
+      return cur?.config ? this.#test(cur.config, sig) : { ok: false, code: cur?.unavailableCode ?? "invalid_target" };
+    }));
   }
 
   async sendTestPreview(input: PushChannelCreateRequest): Promise<PushChannelTestResponse> {
-    const parsed = PushChannelCreateRequestSchema.safeParse(input);
-    if (!parsed.success) throw new PushChannelStoreError(400, "invalid_push_channel", "推送通道参数无效。");
+    const p = PushChannelCreateRequestSchema.safeParse(input);
+    if (!p.success) throw new PushChannelStoreError(400, "invalid_push_channel", "推送通道参数无效。");
     if (this.#closed) return PushChannelTestResponseSchema.parse(INTERRUPTED);
-    const config = parsed.data.type === "webhook" ? { ...parsed.data, signingSecret: randomBytes(32).toString("base64url") } : parsed.data;
-    const controller = new AbortController();
-    this.#previews.add(controller);
-    try { return PushChannelTestResponseSchema.parse(await this.#test(config, controller.signal)); }
-    finally { this.#previews.delete(controller); }
+    const cfg = p.data.type === "webhook" ? { ...p.data, signingSecret: randomBytes(32).toString("base64url") } : p.data;
+    const c = new AbortController(); this.#previews.add(c);
+    try { return PushChannelTestResponseSchema.parse(await this.#test(cfg, c.signal)); }
+    finally { this.#previews.delete(c); }
   }
 }

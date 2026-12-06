@@ -20,41 +20,30 @@ import type { MobilePresenceRegistry } from "./mobile-presence.js";
 import { isPrivateTopicView, mentionsHealth, type PushPrivacyPort } from "./push-privacy.js";
 import { RecentDedupeCache } from "./push-vault-store.js";
 
-type StoreOptions = ConstructorParameters<typeof ApnsStore>[0];
-type Delta = Pick<TicketBoardDelta, "upsert" | "removed">;
+type StoreOpts = ConstructorParameters<typeof ApnsStore>[0];
 export interface ApnsEventListener {
   onNotification(event: MainSessionNotificationEvent): void;
-  onTicketDelta(delta: Delta): void;
+  onTicketDelta(delta: Pick<TicketBoardDelta, "upsert" | "removed">): void;
   onTopics(topics: TopicSummary[]): void;
   onTopicView(topicId: string, messages: ChatDisplayItem[], live: LiveStreamState): void;
 }
 export interface ApnsRuntimeOptions {
-  stateDir: string;
-  hubId: string;
-  devices: StoreOptions["devices"] & {
-    readonly enabled: boolean;
-    listMobileDeviceIds?(): Iterable<string>;
-    readonly mobilePresence?: Pick<MobilePresenceRegistry,
-      "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesCompanionGroup">;
+  stateDir: string; hubId: string;
+  devices: StoreOpts["devices"] & {
+    readonly enabled: boolean; listMobileDeviceIds?(): Iterable<string>;
+    readonly mobilePresence?: Pick<MobilePresenceRegistry, "isOnline" | "isActivelyForeground" | "isWatchConfirmedDetached" | "topicReadAt" | "sharesCompanionGroup">;
   };
-  connectionManager: StoreOptions["connectionManager"] & { redact(text: string): string };
+  connectionManager: StoreOpts["connectionManager"] & { redact(text: string): string };
   subscribe?(listener: ApnsEventListener): () => void;
   getCurrentTicketBoard(): { tickets: TicketCardView[] };
   listTopics(): Promise<TopicSummary[]>;
   getSettings(): { blocks: { presentation: { value: { agentName: string } } } };
   isHandoverBarrierActive(): boolean;
-  sharesBadgeOwner?(sourceDeviceId: string, targetDeviceId: string): boolean;
-  onPersist?: StoreOptions["onPersist"];
-  now?: () => number;
+  sharesBadgeOwner?(sourceId: string, targetId: string): boolean;
+  onPersist?: StoreOpts["onPersist"]; now?: () => number;
   relaySender?: Pick<ApnsRelaySender, "send" | "rotate" | "close">;
-  relayStore?: ApnsRelayStore;
-  privacy?: PushPrivacyPort;
+  relayStore?: ApnsRelayStore; privacy?: PushPrivacyPort;
 }
-
-type MobileSocket = { readonly readyState: number };
-type SocketState = { deviceId: string; presence: ClientPresenceState; lastActivityAt: number; seq?: number; activeTopicId?: string };
-type Binding = { token: string; generation: number; environment: ApnsEnvironment };
-type Attempt = ApnsRelaySendResult & { environment?: ApnsEnvironment };
 export type ResolvedPushRoute = {
   kind: "pushRelay"; generation: number; expiresAt: number; relayOrigin: string; relayToken: string; e2ee?: DevicePushE2eeMaterial;
 };
@@ -69,25 +58,30 @@ export interface NativeDispatchSummary {
   status: NativeDispatchStatus; reason?: Suppression | Exclude<NativeDispatchStatus, "suppressed">;
   attemptedCount: number; deliveredCount: number; unknownCount: number; failedCount: number;
 }
-type Publish = (alert: PushAlertInput) => void;
-type RelayJobPayload =
-  | { kind: "alert"; category: ApnsPushCategory; notificationCategory: "KULO_HUB_NOTIFICATION" | "KULO_TICKET_ATTENTION" | "KULO_PROACTIVE_PUSH";
-      title: string; subtitle?: string; body: string; destination: ApnsPushDestination; threadId: string; badge: number; urgent: boolean; collapseRawId: string }
-  | { kind: "sync_hint"; badge?: number; clearedTopicId?: string; renewRelayToken?: true; collapseRawId: string };
-type SendJob = { permitted(): boolean; build(current: StoredApnsDevice): RelayJobPayload | undefined; expiration?: number };
-type Localized = readonly [en: string, zh: string];
+export interface ApnsDispatchQueueOptions { maxConcurrentPerDevice?: number; maxPendingPerDevice?: number }
+export interface ApnsDispatchFailure { ok: false; reason: "Superseded" | "QueueFull" | "DispatchSuppressed" | "ApnsDispatchFailed" }
 
-const EVENT_TTL = 5 * 60_000;
-const DAY_MS = 86_400_000;
+type Sock = { readonly readyState: number };
+type SockState = { deviceId: string; presence: ClientPresenceState; lastActivityAt: number; seq?: number; activeTopicId?: string };
+type Attempt = ApnsRelaySendResult & { environment?: ApnsEnvironment };
+type Publish = (alert: PushAlertInput) => void;
+type BuiltRelay = {
+  kind: "hub" | "blocked"; collapseRawId: string; inner: PushE2eeInnerPayload;
+  outer: Omit<PushRelaySendRequest, "relayToken" | "collapseIdHash" | "notificationId" | "expiration" | "enc">;
+};
+type SendJob = { permitted(): boolean; build(d: StoredApnsDevice): BuiltRelay | undefined; expiration?: number };
+type Job<T> = { collapseId: string; run(): Promise<T> | T; settle(r: T | ApnsDispatchFailure): void };
+
+const TTL = 5 * 60_000, DAY = 86_400_000;
 const SUPPRESSED: Attempt = { ok: false, reason: "DispatchSuppressed" };
-const INVALID_GRANT_REASONS = new Set(["invalid_relay_token", "relay_token_expired", "relay_token_revoked", "sandbox_disabled"]);
-const SUPPRESSION_MAP = new Map<string, Suppression>([
-  ["Foreground", "foreground"], ["AlreadyRead", "read"], ["Muted", "muted"], ["Duplicate", "duplicate"],
-  ["EventExpired", "expired"], ["Superseded", "superseded"], ["DispatchSuppressed", "superseded"], ["Handover", "handover"],
-]);
-const GENERIC_NOTICE: Localized = ["You have a new notification.", "你有一条新通知。"];
-const HEALTH_PRIVATE_NOTICE: Localized = ["New health & training update", "你有一条新的健康与训练更新"];
-const CATEGORY_NOTICES: Record<ApnsPushCategory, Localized> = {
+const BAD_GRANT = new Set(["invalid_relay_token", "relay_token_expired", "relay_token_revoked", "sandbox_disabled"]);
+const SUPPRESS_MAP: Record<string, Suppression> = {
+  Foreground: "foreground", AlreadyRead: "read", Muted: "muted", Duplicate: "duplicate",
+  EventExpired: "expired", Superseded: "superseded", DispatchSuppressed: "superseded", Handover: "handover",
+};
+const GENERIC: readonly [string, string] = ["You have a new notification.", "你有一条新通知。"];
+const HEALTH_PRIV: readonly [string, string] = ["New health & training update", "你有一条新的健康与训练更新"];
+const NOTICES: Record<ApnsPushCategory, readonly [string, string]> = {
   reply_completed: ["Your reply is ready.", "你收到了新回复。"],
   attention_required: ["Open Kulo to review a request.", "请打开 Kulo 确认请求。"],
   run_failed: ["Open Kulo to review the failed run.", "请打开 Kulo 查看运行失败的详情。"],
@@ -96,87 +90,65 @@ const CATEGORY_NOTICES: Record<ApnsPushCategory, Localized> = {
   ticket_failed: ["A task failed. Open Kulo for details.", "任务执行失败，请打开 Kulo 查看。"],
   proactive_topic: ["Your assistant started a topic.", "你的助手发起了新话题。"],
 };
-
-const loc = (d: StoredApnsDevice, text: Localized) => text[d.locale === "en" ? 0 : 1];
-const needsAttention = (c?: TicketCardView) => c?.status === "blocked" || (c?.status === "waiting" && c.waiting?.reason === "user");
-const isFailedCard = (c?: TicketCardView) => c?.status === "failed" && c.recovery?.state !== "recovering";
-const ticketSummary = (c: TicketCardView) => c.latestReport?.question || c.waiting?.detail || c.latestReport?.summary || c.userSummary;
-const devBinding = (d: StoredApnsDevice): Binding => ({ token: d.apnsToken, generation: d.tokenGeneration, environment: d.environment });
-const sameRelayGrant = (a: ResolvedPushRoute | undefined, b: ResolvedPushRoute): a is ResolvedPushRoute =>
+const loc = (d: StoredApnsDevice, t: readonly [string, string]) => t[d.locale === "en" ? 0 : 1];
+const needsAttn = (c?: TicketCardView) => c?.status === "blocked" || (c?.status === "waiting" && c.waiting?.reason === "user");
+const isFailed = (c?: TicketCardView) => c?.status === "failed" && c.recovery?.state !== "recovering";
+const sameGrant = (a: ResolvedPushRoute | undefined, b: ResolvedPushRoute): a is ResolvedPushRoute =>
   Boolean(a && a.relayToken === b.relayToken && a.generation === b.generation && a.expiresAt === b.expiresAt);
-const isInvalidRelayGrant = (r: ApnsRelaySendResult) =>
-  !r.ok && !r.uncertain && Boolean(r.reason) && INVALID_GRANT_REASONS.has(r.reason!) &&
-  (r.status === 401 || (r.status === 403 && r.reason === "sandbox_disabled"));
-
-export interface ApnsDispatchQueueOptions { maxConcurrentPerDevice?: number; maxPendingPerDevice?: number }
-export interface ApnsDispatchFailure {
-  ok: false; reason: "Superseded" | "QueueFull" | "DispatchSuppressed" | "ApnsDispatchFailed";
-}
-interface DispatchJob<T> { collapseId: string; run(): Promise<T> | T; settle(result: T | ApnsDispatchFailure): void }
-interface DeviceQueue<T> { active: Set<string>; pending: DispatchJob<T>[] }
 
 export class ApnsDispatchQueue<TResult extends { ok: boolean; reason?: string } = { ok: boolean; reason?: string }> {
-  readonly #devices = new Map<string, DeviceQueue<TResult>>();
-  readonly #maxConcurrent: number;
-  readonly #maxPending: number;
+  readonly #devs = new Map<string, { active: Set<string>; pending: Job<TResult>[] }>();
+  readonly #maxC: number;
+  readonly #maxP: number;
   #closed = false;
 
   constructor({ maxConcurrentPerDevice = 2, maxPendingPerDevice = 64 }: ApnsDispatchQueueOptions = {}) {
-    if (!Number.isSafeInteger(maxConcurrentPerDevice) || maxConcurrentPerDevice < 1 ||
-        !Number.isSafeInteger(maxPendingPerDevice) || maxPendingPerDevice < 0) {
+    if (!Number.isSafeInteger(maxConcurrentPerDevice) || maxConcurrentPerDevice < 1 || !Number.isSafeInteger(maxPendingPerDevice) || maxPendingPerDevice < 0) {
       throw new RangeError("Invalid APNs dispatch queue limits.");
     }
-    this.#maxConcurrent = maxConcurrentPerDevice;
-    this.#maxPending = maxPendingPerDevice;
+    this.#maxC = maxConcurrentPerDevice; this.#maxP = maxPendingPerDevice;
   }
+  get deviceCount() { return this.#devs.size; }
+  activeCount(id: string) { return this.#devs.get(id)?.active.size ?? 0; }
+  pendingCount(id: string) { return this.#devs.get(id)?.pending.length ?? 0; }
 
-  get deviceCount(): number { return this.#devices.size; }
-  activeCount(id: string): number { return this.#devices.get(id)?.active.size ?? 0; }
-  pendingCount(id: string): number { return this.#devices.get(id)?.pending.length ?? 0; }
-
-  enqueue(id: string, collapseId: string, run: DispatchJob<TResult>["run"]): Promise<TResult | ApnsDispatchFailure> {
+  enqueue(id: string, collapseId: string, run: Job<TResult>["run"]): Promise<TResult | ApnsDispatchFailure> {
     if (this.#closed) return Promise.resolve({ ok: false, reason: "DispatchSuppressed" });
-    let q = this.#devices.get(id);
-    if (!q) { q = { active: new Set(), pending: [] }; this.#devices.set(id, q); }
-    if (!this.#maxPending && (q.active.has(collapseId) || q.active.size >= this.#maxConcurrent)) {
-      return Promise.resolve({ ok: false, reason: "QueueFull" });
-    }
-    return new Promise((resolve) => {
-      const job: DispatchJob<TResult> = { collapseId, run, settle: resolve };
-      const idx = q.pending.findIndex((e) => e.collapseId === collapseId);
-      if (idx >= 0) { q.pending[idx]!.settle({ ok: false, reason: "Superseded" }); q.pending[idx] = job; }
-      else {
-        if (q.pending.length >= this.#maxPending) q.pending.shift()?.settle({ ok: false, reason: "QueueFull" });
-        q.pending.push(job);
-      }
+    let q = this.#devs.get(id);
+    if (!q) { q = { active: new Set(), pending: [] }; this.#devs.set(id, q); }
+    if (!this.#maxP && (q.active.has(collapseId) || q.active.size >= this.#maxC)) return Promise.resolve({ ok: false, reason: "QueueFull" });
+    return new Promise((settle) => {
+      const job: Job<TResult> = { collapseId, run, settle }, i = q.pending.findIndex((e) => e.collapseId === collapseId);
+      if (i >= 0) { q.pending[i]!.settle({ ok: false, reason: "Superseded" }); q.pending[i] = job; }
+      else { if (q.pending.length >= this.#maxP) q.pending.shift()?.settle({ ok: false, reason: "QueueFull" }); q.pending.push(job); }
       this.#pump(id, q);
     });
   }
 
-  #pump(id: string, q: DeviceQueue<TResult>): void {
-    while (q.active.size < this.#maxConcurrent) {
-      const idx = q.pending.findIndex((job) => !q.active.has(job.collapseId));
-      if (idx < 0) break;
-      const job = q.pending.splice(idx, 1)[0]!;
+  #pump(id: string, q: { active: Set<string>; pending: Job<TResult>[] }) {
+    while (q.active.size < this.#maxC) {
+      const i = q.pending.findIndex((j) => !q.active.has(j.collapseId));
+      if (i < 0) break;
+      const job = q.pending.splice(i, 1)[0]!;
       q.active.add(job.collapseId);
-      void this.#run(job).then((result) => { q.active.delete(job.collapseId); job.settle(result); this.#pump(id, q); });
+      void this.#run(job).then((r) => { q.active.delete(job.collapseId); job.settle(r); this.#pump(id, q); });
     }
-    if (!q.active.size && !q.pending.length && this.#devices.get(id) === q) this.#devices.delete(id);
+    if (!q.active.size && !q.pending.length && this.#devs.get(id) === q) this.#devs.delete(id);
   }
 
-  async #run(job: DispatchJob<TResult>): Promise<TResult | ApnsDispatchFailure> {
+  async #run(job: Job<TResult>): Promise<TResult | ApnsDispatchFailure> {
     try { return await job.run(); }
     catch { console.warn("APNs dispatch failed while preparing or recording a delivery."); return { ok: false, reason: "ApnsDispatchFailed" }; }
   }
 
-  discardDevice(id: string): void {
-    const q = this.#devices.get(id);
+  discardDevice(id: string) {
+    const q = this.#devs.get(id);
     if (!q) return;
-    for (const job of q.pending.splice(0)) job.settle({ ok: false, reason: "DispatchSuppressed" });
-    if (!q.active.size) this.#devices.delete(id);
+    for (const j of q.pending.splice(0)) j.settle({ ok: false, reason: "DispatchSuppressed" });
+    if (!q.active.size) this.#devs.delete(id);
   }
-  discardAll(): void { for (const id of this.#devices.keys()) this.discardDevice(id); }
-  close(): void { this.#closed = true; this.discardAll(); }
+  discardAll() { for (const id of this.#devs.keys()) this.discardDevice(id); }
+  close() { this.#closed = true; this.discardAll(); }
 }
 
 export class ApnsPushRuntime {
@@ -184,292 +156,247 @@ export class ApnsPushRuntime {
   #ready: Promise<void>;
   readonly #ports: ApnsRuntimeOptions;
   readonly #now: () => number;
-  readonly #relaySender: NonNullable<ApnsRuntimeOptions["relaySender"]>;
-  readonly #unsubscribe?: () => void;
-  readonly #sockets = new Map<MobileSocket, SocketState>();
-  readonly #dispatchQueue = new ApnsDispatchQueue<Attempt>();
-  readonly #recipients = new WeakMap<PushAlertInput, string[]>();
+  readonly #relay: NonNullable<ApnsRuntimeOptions["relaySender"]>;
+  readonly #unsub?: () => void;
+  readonly #socks = new Map<Sock, SockState>();
+  readonly #q = new ApnsDispatchQueue<Attempt>();
+  readonly #recips = new WeakMap<PushAlertInput, string[]>();
   readonly #tickets = new Map<string, TicketCardView>();
   readonly #topics = new Map<string, TopicSummary>();
-  readonly #privateTopics = new Set<string>();
-  readonly #privateTickets = new Set<string>();
-  readonly #recent = new RecentDedupeCache(EVENT_TTL, 500, true);
-  readonly #hintTimes = new Map<string, number>();
+  readonly #privTopics = new Set<string>();
+  readonly #privTickets = new Set<string>();
+  readonly #recent = new RecentDedupeCache(TTL, 500, true);
+  readonly #hints = new Map<string, number>();
   readonly #renewals = new Map<string, { at: number; delivery: Promise<Attempt> }>();
-  readonly #renewalTimer: NodeJS.Timeout;
-  readonly #pendingClears = new Set<string>();
-  #rootLatestTurnPrivate = false;
-  #loading = true;
-  #closed = false;
-  #baseline = 0;
+  readonly #timer: NodeJS.Timeout;
+  readonly #clears = new Set<string>();
+  #rootPriv = false; #loading = true; #closed = false; #base = 0;
   #pendingTopics?: { topics: TopicSummary[]; publish?: Publish };
 
   constructor(ports: ApnsRuntimeOptions) {
-    this.#ports = ports;
-    this.#now = ports.now ?? Date.now;
-    this.#relaySender = ports.relaySender ?? new ApnsRelaySender({ now: this.#now });
+    this.#ports = ports; this.#now = ports.now ?? Date.now;
+    this.#relay = ports.relaySender ?? new ApnsRelaySender({ now: this.#now });
     this.store = new ApnsStore({
       stateDir: ports.stateDir, devices: ports.devices, connectionManager: ports.connectionManager,
       relayStore: ports.relayStore, now: this.#now, onPersist: ports.onPersist,
-      onCredentialsChanged: (gen) => { this.#relaySender.rotate(gen); },
+      onCredentialsChanged: (gen) => { this.#relay.rotate(gen); },
     });
     this.#ready = this.#load(this.store.ready);
-    this.#renewalTimer = setInterval(() => { void this.renewExpiringDevices(); }, DAY_MS).unref();
-    this.#unsubscribe = ports.subscribe?.({
-      onNotification: (e) => this.handleNotification(e),
-      onTicketDelta: (d) => this.handleTicketDelta(d),
-      onTopics: (t) => this.handleTopics(t),
-      onTopicView: (id, m, l) => this.handleTopicView(id, m, l),
+    this.#timer = setInterval(() => { void this.renewExpiringDevices(); }, DAY).unref();
+    this.#unsub = ports.subscribe?.({
+      onNotification: (e) => this.handleNotification(e), onTicketDelta: (d) => this.handleTicketDelta(d),
+      onTopics: (t) => this.handleTopics(t), onTopicView: (id, m, l) => this.handleTopicView(id, m, l),
     });
   }
 
-  get ready(): Promise<void> { return this.#ready; }
-  reloadFromDisk(): Promise<void> { return (this.#ready = this.#load(this.store.reloadFromDisk())); }
+  get ready() { return this.#ready; }
+  reloadFromDisk() { return (this.#ready = this.#load(this.store.reloadFromDisk())); }
 
-  #load(loaded: Promise<void>): Promise<void> {
+  #load(loaded: Promise<void>) {
     const ready = (async () => {
-      const baseline = ++this.#baseline;
-      this.#loading = true; this.#pendingTopics = undefined;
+      const b = ++this.#base; this.#loading = true; this.#pendingTopics = undefined;
       const [topics] = await Promise.all([(async () => {
         this.#tickets.clear();
         for (const t of this.#ports.getCurrentTicketBoard().tickets) this.#rememberTicket(t, true);
         return this.#ports.listTopics();
       })(), loaded]);
-      if (this.#closed || baseline !== this.#baseline) return;
-      this.#topics.clear();
-      this.#onTopics(topics, true);
-      this.#loading = false;
-      for (const id of this.#pendingClears) this.#clearBadge(id);
-      this.#pendingClears.clear();
-      this.#flushPendingTopics();
+      if (this.#closed || b !== this.#base) return;
+      this.#topics.clear(); this.#onTopics(topics, true); this.#loading = false;
+      for (const id of this.#clears) this.#clearBadge(id);
+      this.#clears.clear(); this.#flushTopics();
       void this.renewExpiringDevices();
     })();
     void ready.catch(() => { if (!this.#closed) console.warn("APNs state could not be loaded."); });
     return ready;
   }
 
-  #flushPendingTopics(): void {
-    const pending = this.#pendingTopics; this.#pendingTopics = undefined;
-    if (pending) this.handleTopics(pending.topics, pending.publish);
-  }
+  #flushTopics() { const p = this.#pendingTopics; this.#pendingTopics = undefined; if (p) this.handleTopics(p.topics, p.publish); }
 
-  onSocketOpen(ws: MobileSocket, deviceId: string, initial: ClientPresenceState = "background"): void {
+  onSocketOpen(ws: Sock, deviceId: string, initial: ClientPresenceState = "background") {
     if (!this.#closed && this.#ports.devices.isMobilePrincipal(deviceId)) {
-      this.#sockets.set(ws, { deviceId, presence: initial, lastActivityAt: this.#now() });
+      this.#socks.set(ws, { deviceId, presence: initial, lastActivityAt: this.#now() });
     }
   }
-  onSocketActivity(ws: MobileSocket): void { const s = this.#sockets.get(ws); if (s) s.lastActivityAt = this.#now(); }
-  onSocketClose(ws: MobileSocket): void { this.#sockets.delete(ws); }
+  onSocketActivity(ws: Sock) { const s = this.#socks.get(ws); if (s) s.lastActivityAt = this.#now(); }
+  onSocketClose(ws: Sock) { this.#socks.delete(ws); }
 
-  onClientPresence(ws: MobileSocket, state: unknown, activeTopicId?: unknown, seq?: unknown): void {
+  onClientPresence(ws: Sock, state: unknown, activeTopicId?: unknown, seq?: unknown) {
     if ((state !== "foreground" && state !== "background") ||
         (activeTopicId !== undefined && (typeof activeTopicId !== "string" || !/^[^\x00-\x20\x7f/\\]+$/u.test(activeTopicId))) ||
         (seq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0))) {
       throw new DeviceConnectionError("Invalid client presence.", 400, "invalid_presence");
     }
-    const s = this.#sockets.get(ws);
+    const s = this.#socks.get(ws);
     if (!s || (seq !== undefined && s.seq !== undefined && seq <= s.seq)) return;
     if (seq !== undefined) s.seq = seq;
     s.presence = state; s.activeTopicId = activeTopicId; s.lastActivityAt = this.#now();
     if (state === "foreground") this.onDeviceForeground(s.deviceId);
   }
 
-  onDeviceForeground(id: string): void {
+  onDeviceForeground(id: string) {
     if (this.#closed || !this.#ports.devices.isMobilePrincipal(id)) return;
-    if (this.#loading) this.#pendingClears.add(id); else this.#clearBadge(id);
+    if (this.#loading) this.#clears.add(id); else this.#clearBadge(id);
   }
 
-  #clearBadge(id: string): void {
+  #clearBadge(id: string) {
     if (!this.store.getDeviceState(id).pendingBadgeCount) return;
     this.store.updateDeviceState(id, { pendingBadgeCount: 0 });
-    this.#hintOtherDevices(id);
+    this.#hintOthers(id);
   }
 
-  isDeviceOnline(id: string): boolean {
-    for (const [ws, s] of this.#sockets) if (s.deviceId === id && ws.readyState === 1) return true;
-    return this.#ports.devices.mobilePresence?.isOnline(id) === true;
+  #hasSock(id: string, fn: (s: SockState) => boolean) {
+    for (const [ws, s] of this.#socks) if (s.deviceId === id && ws.readyState === 1 && fn(s)) return true;
+    return false;
+  }
+  isDeviceOnline(id: string) { return this.#hasSock(id, () => true) || this.#ports.devices.mobilePresence?.isOnline(id) === true; }
+  isDeviceActivelyForeground(id: string, now = this.#now()) {
+    return this.#hasSock(id, (s) => s.presence === "foreground" && now - s.lastActivityAt < 15_000) ||
+      this.#ports.devices.mobilePresence?.isActivelyForeground(id, now) === true;
   }
 
-  isDeviceActivelyForeground(id: string, now = this.#now()): boolean {
-    for (const [ws, s] of this.#sockets) {
-      if (s.deviceId === id && ws.readyState === 1 && s.presence === "foreground" && now - s.lastActivityAt < 15_000) return true;
-    }
-    return this.#ports.devices.mobilePresence?.isActivelyForeground(id, now) === true;
-  }
-
-  onPushRegistrationRemoved(id: string): void {
-    this.#dispatchQueue.discardDevice(id);
-    this.#hintTimes.delete(id); this.#renewals.delete(id); this.#pendingClears.delete(id);
+  onPushRegistrationRemoved(id: string) {
+    this.#q.discardDevice(id); this.#hints.delete(id); this.#renewals.delete(id); this.#clears.delete(id);
     this.#recent.deleteByPrefix(id + "\0");
   }
-
   onDeviceRemoved(id: string): Promise<void> {
     this.onPushRegistrationRemoved(id);
-    for (const [ws, s] of this.#sockets) if (s.deviceId === id) this.#sockets.delete(ws);
+    for (const [ws, s] of this.#socks) if (s.deviceId === id) this.#socks.delete(ws);
     return this.store.removeDevice(id, { allowDeferredVaultCleanup: true });
   }
-
-  close(): void {
+  close() {
     if (this.#closed) return;
-    this.#closed = true; clearInterval(this.#renewalTimer); this.#unsubscribe?.();
-    this.#dispatchQueue.close(); this.#sockets.clear(); this.#relaySender.close();
+    this.#closed = true; clearInterval(this.#timer); this.#unsub?.();
+    this.#q.close(); this.#socks.clear(); this.#relay.close();
   }
 
-  #canDispatch(): boolean {
-    return !this.#closed && !this.#loading && this.#ports.devices.enabled && !this.#ports.isHandoverBarrierActive();
-  }
-
-  #mobileIds(): string[] {
+  #canDispatch() { return !this.#closed && !this.#loading && this.#ports.devices.enabled && !this.#ports.isHandoverBarrierActive(); }
+  #mobileIds() {
     const devs = this.#ports.devices, ids = new Set(devs.listMobileDeviceIds?.());
     for (const { deviceId } of this.store.listDevices()) ids.add(deviceId);
-    for (const { deviceId } of this.#sockets.values()) ids.add(deviceId);
+    for (const { deviceId } of this.#socks.values()) ids.add(deviceId);
     return [...ids].filter((id) => devs.isMobilePrincipal(id));
   }
-
-  isAnyMobileForeground(now = this.#now()): boolean {
-    return this.#ports.devices.enabled && this.#mobileIds().some((id) => this.isDeviceActivelyForeground(id, now));
-  }
+  isAnyMobileForeground(now = this.#now()) { return this.#ports.devices.enabled && this.#mobileIds().some((id) => this.isDeviceActivelyForeground(id, now)); }
 
   hasUnreadEligibleDevice(alert: PushAlertInput): boolean {
-    const { destination } = alert;
-    const unread = (id: string) => alert.breakthrough || destination.kind !== "topic" ||
-      (this.#ports.devices.mobilePresence?.topicReadAt(id, destination.topicId) ?? -Infinity) < alert.createdAt;
-    let ids = this.#recipients.get(alert);
+    const { destination: dst } = alert;
+    const unread = (id: string) => alert.breakthrough || dst.kind !== "topic" ||
+      (this.#ports.devices.mobilePresence?.topicReadAt(id, dst.topicId) ?? -Infinity) < alert.createdAt;
+    let ids = this.#recips.get(alert);
     if (!ids?.length) {
       const paired = this.store.listDevices().filter((d) => this.#ports.devices.isMobilePrincipal(d.deviceId));
-      const routed = paired.filter((d) => this.#resolveRoute(d));
+      const routed = paired.filter((d) => this.#route(d));
       ids = paired.length ? (routed.length ? routed : paired).map((d) => d.deviceId) : this.#mobileIds();
     }
     return !ids.length || ids.some((id) => {
       const d = this.store.getDevice(id);
-      return unread(id) && (!d || (!d.mutedCategories?.includes(alert.category) && !this.#companionHandlesAlert(d, alert.breakthrough)));
+      return unread(id) && (!d || (!d.mutedCategories?.includes(alert.category) && !this.#companionHandles(d, alert.breakthrough)));
     });
   }
 
-  #mentionsHealth = (...values: (string | undefined)[]): boolean =>
-    mentionsHealth(...values) || this.#ports.privacy?.mentionsHealth(...values) === true;
+  #mentionsHealth = (...vals: (string | undefined)[]) => mentionsHealth(...vals) || this.#ports.privacy?.mentionsHealth(...vals) === true;
 
-  #rememberTicket(card: TicketCardView, baseline = false): void {
-    const origin = card.originTopicId ?? "root";
-    const newPriv = !baseline && !this.#tickets.has(card.id) && (origin === "root" ? this.#rootLatestTurnPrivate : this.#privateTopics.has(origin));
-    this.#tickets.set(card.id, card);
-    if (newPriv || this.#mentionsHealth(card.title, card.userSummary, card.latestReport?.summary, card.latestReport?.question, card.waiting?.detail)) {
-      this.#privateTickets.add(card.id);
-    }
+  #rememberTicket(c: TicketCardView, base = false) {
+    const o = c.originTopicId ?? "root";
+    const priv = !base && !this.#tickets.has(c.id) && (o === "root" ? this.#rootPriv : this.#privTopics.has(o));
+    this.#tickets.set(c.id, c);
+    if (priv || this.#mentionsHealth(c.title, c.userSummary, c.latestReport?.summary, c.latestReport?.question, c.waiting?.detail)) this.#privTickets.add(c.id);
   }
 
-  isTopicPrivate(id: string): boolean {
-    return (id === "root" ? this.#rootLatestTurnPrivate : this.#privateTopics.has(id)) || this.#ports.privacy?.isTopicPrivate(id) === true;
-  }
-  hasPrivateTicketProvenance(id: string): boolean { return this.#privateTickets.has(id); }
-  isTicketPrivate(id: string): boolean {
-    return this.#privateTickets.has(id) || this.#ports.privacy?.isTicketPrivate(id) === true ||
-      this.isTopicPrivate(this.#tickets.get(id)?.originTopicId ?? "root");
-  }
-  #dstPrivate(dst: ApnsPushDestination): boolean {
-    return dst.kind === "topic" ? this.isTopicPrivate(dst.topicId) : this.isTicketPrivate(dst.ticketId);
-  }
+  isTopicPrivate(id: string) { return (id === "root" ? this.#rootPriv : this.#privTopics.has(id)) || this.#ports.privacy?.isTopicPrivate(id) === true; }
+  hasPrivateTicketProvenance(id: string) { return this.#privTickets.has(id); }
+  isTicketPrivate(id: string) { return this.#privTickets.has(id) || this.#ports.privacy?.isTicketPrivate(id) === true || this.isTopicPrivate(this.#tickets.get(id)?.originTopicId ?? "root"); }
+  #dstPriv(d: ApnsPushDestination) { return d.kind === "topic" ? this.isTopicPrivate(d.topicId) : this.isTicketPrivate(d.ticketId); }
 
-  #publish(alert: PushAlertInput, publish?: Publish): void {
-    alert.privateContext ||= alert.explicitPrivateContext || this.#dstPrivate(alert.destination) ||
+  #publish(alert: PushAlertInput, pub?: Publish) {
+    alert.privateContext ||= alert.explicitPrivateContext || this.#dstPriv(alert.destination) ||
       this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, this.#ports.getSettings().blocks.presentation.value.agentName);
-    if (publish) publish(alert); else void this.dispatchAlert(alert);
+    if (pub) pub(alert); else void this.dispatchAlert(alert);
+  }
+  #topicAlert(topicId: string, rawId: string, f: Omit<PushAlertInput, "destination" | "collapseId" | "collapseRawId">): PushAlertInput {
+    return { ...f, destination: { kind: "topic", hubId: this.#ports.hubId, topicId }, collapseId: notificationCollapseId("hub", rawId), collapseRawId: rawId };
   }
 
-  #topicAlert(topicId: string, rawId: string, fields: Omit<PushAlertInput, "destination" | "collapseId" | "collapseRawId">): PushAlertInput {
-    return {
-      ...fields, destination: { kind: "topic", hubId: this.#ports.hubId, topicId },
-      collapseId: notificationCollapseId("hub", rawId), collapseRawId: rawId,
-    };
-  }
-
-  handleTopicView(id: string, messages: ChatDisplayItem[], live: LiveStreamState): boolean {
-    if (id !== "root" && this.#privateTopics.has(id)) return true;
-    const priv = isPrivateTopicView(messages, live, id === "root", this.#mentionsHealth);
-    if (id === "root") this.#rootLatestTurnPrivate = priv; else if (priv) this.#privateTopics.add(id);
+  handleTopicView(id: string, msgs: ChatDisplayItem[], live: LiveStreamState) {
+    if (id !== "root" && this.#privTopics.has(id)) return true;
+    const priv = isPrivateTopicView(msgs, live, id === "root", this.#mentionsHealth);
+    if (id === "root") this.#rootPriv = priv; else if (priv) this.#privTopics.add(id);
     return this.isTopicPrivate(id);
   }
 
-  handleNotification(event: MainSessionNotificationEvent, publish?: Publish): void {
-    const topic = this.#topics.get(event.topicId);
-    this.#publish(this.#topicAlert(event.topicId, event.dedupeKey || event.id, {
-      eventId: event.id, category: event.kind, createdAt: event.createdAt, summary: event.summary,
-      subtitle: event.topicTitle || (event.topicId === "root" ? undefined : topic?.title), dedupeKey: event.dedupeKey,
-      urgent: event.kind === "attention_required" || event.urgency === "critical" || event.urgency === "high",
-      breakthrough: event.breakthroughForeground, privateContext: event.privateContext === true, explicitPrivateContext: event.privateContext === true,
-    }), publish);
+  handleNotification(e: MainSessionNotificationEvent, pub?: Publish) {
+    this.#publish(this.#topicAlert(e.topicId, e.dedupeKey || e.id, {
+      eventId: e.id, category: e.kind, createdAt: e.createdAt, summary: e.summary, dedupeKey: e.dedupeKey,
+      subtitle: e.topicTitle || (e.topicId === "root" ? undefined : this.#topics.get(e.topicId)?.title),
+      urgent: e.kind === "attention_required" || e.urgency === "critical" || e.urgency === "high",
+      breakthrough: e.breakthroughForeground, privateContext: e.privateContext === true, explicitPrivateContext: e.privateContext === true,
+    }), pub);
   }
 
-  handleTopics(topics: TopicSummary[], publish?: Publish): void { this.#onTopics(topics, false, publish); }
-
-  #onTopics(topics: TopicSummary[], baseline: boolean, publish?: Publish): void {
-    const loading = this.#loading && !baseline;
-    if (loading) this.#pendingTopics = { topics, publish };
+  handleTopics(topics: TopicSummary[], pub?: Publish) { this.#onTopics(topics, false, pub); }
+  #onTopics(topics: TopicSummary[], base: boolean, pub?: Publish) {
+    const loading = this.#loading && !base;
+    if (loading) this.#pendingTopics = { topics, publish: pub };
     for (const t of topics) {
-      if (t.id !== "root" && this.#mentionsHealth(t.title, t.lastMessagePreview)) this.#privateTopics.add(t.id);
+      if (t.id !== "root" && this.#mentionsHealth(t.title, t.lastMessagePreview)) this.#privTopics.add(t.id);
       if (loading) continue;
-      const known = this.#topics.has(t.id);
-      this.#topics.set(t.id, t);
-      if (baseline || known || t.origin !== "proactive" || t.deletedAt !== undefined) continue;
+      const known = this.#topics.has(t.id); this.#topics.set(t.id, t);
+      if (base || known || t.origin !== "proactive" || t.deletedAt !== undefined) continue;
       const id = "proactive." + t.id;
       this.#publish(this.#topicAlert(t.id, id, {
-        eventId: id, category: "proactive_topic", createdAt: t.createdAt,
-        subtitle: t.title, summary: t.lastMessagePreview, dedupeKey: t.situationId ? "situation:" + t.situationId : undefined,
-      }), publish);
+        eventId: id, category: "proactive_topic", createdAt: t.createdAt, subtitle: t.title,
+        summary: t.lastMessagePreview, dedupeKey: t.situationId ? "situation:" + t.situationId : undefined,
+      }), pub);
     }
   }
 
-  handleTicketDelta(delta: Delta, publish?: Publish): void {
-    for (const card of delta.upsert) {
-      const prev = this.#tickets.get(card.id);
-      this.#rememberTicket(card);
-      const attn = needsAttention(card) && !needsAttention(prev), fail = isFailedCard(card) && !isFailedCard(prev);
-      if (attn || fail) {
-        const id = (attn ? "blocked." : "failed.") + card.id + "." + card.updatedAt;
-        this.#publish({
-          eventId: id, category: attn ? "ticket_attention" : "ticket_failed",
-          destination: { kind: "task", hubId: this.#ports.hubId, ticketId: card.id },
-          collapseId: attn ? notificationCollapseId("blocked", card.id) : notificationCollapseId("hub", id),
-          collapseRawId: attn ? card.id : id, createdAt: card.updatedAt, title: card.title,
-          summary: ticketSummary(card), urgent: attn, privateContext: this.isTicketPrivate(card.id),
-        }, publish);
-      }
+  handleTicketDelta(delta: Pick<TicketBoardDelta, "upsert" | "removed">, pub?: Publish) {
+    for (const c of delta.upsert) {
+      const prev = this.#tickets.get(c.id); this.#rememberTicket(c);
+      const attn = needsAttn(c) && !needsAttn(prev), fail = isFailed(c) && !isFailed(prev);
+      if (!attn && !fail) continue;
+      const id = (attn ? "blocked." : "failed.") + c.id + "." + c.updatedAt;
+      this.#publish({
+        eventId: id, category: attn ? "ticket_attention" : "ticket_failed",
+        destination: { kind: "task", hubId: this.#ports.hubId, ticketId: c.id },
+        collapseId: notificationCollapseId(attn ? "blocked" : "hub", attn ? c.id : id), collapseRawId: attn ? c.id : id,
+        createdAt: c.updatedAt, title: c.title, urgent: attn, privateContext: this.isTicketPrivate(c.id),
+        summary: c.latestReport?.question || c.waiting?.detail || c.latestReport?.summary || c.userSummary,
+      }, pub);
     }
-    for (const id of delta.removed) { this.#tickets.delete(id); this.#privateTickets.delete(id); }
+    for (const id of delta.removed) { this.#tickets.delete(id); this.#privTickets.delete(id); }
   }
 
-  #resolveRoute(device?: StoredApnsDevice, validAt = this.#now()): ResolvedPushRoute | undefined {
-    if (!device || !this.#ports.devices.enabled || !this.#ports.devices.isMobilePrincipal(device.deviceId)) return;
-    const relay = this.store.relayStore, grant = device.pushRelay;
-    if (!relay.enabled || !grant || grant.origin !== relay.relayOrigin || grant.expiresAt <= validAt) return;
-    const key = relay.getDevicePushKey(device.deviceId);
-    const e2ee = key?.kid === device.e2ee?.kid && key?.keyVersion === device.e2ee?.keyVersion ? key : undefined;
-    return { kind: "pushRelay", generation: grant.grantGeneration, expiresAt: grant.expiresAt, relayOrigin: grant.origin, relayToken: grant.relayToken, e2ee };
+  #route(d?: StoredApnsDevice, at = this.#now()): ResolvedPushRoute | undefined {
+    if (!d || !this.#ports.devices.enabled || !this.#ports.devices.isMobilePrincipal(d.deviceId)) return;
+    const r = this.store.relayStore, g = d.pushRelay;
+    if (!r.enabled || !g || g.origin !== r.relayOrigin || g.expiresAt <= at) return;
+    const k = r.getDevicePushKey(d.deviceId);
+    const e2ee = k?.kid === d.e2ee?.kid && k?.keyVersion === d.e2ee?.keyVersion ? k : undefined;
+    return { kind: "pushRelay", generation: g.grantGeneration, expiresAt: g.expiresAt, relayOrigin: g.origin, relayToken: g.relayToken, e2ee };
   }
 
   getDeviceRouteLabel(id: string): "pushRelay" | "pending" | "unavailable" {
-    if (this.#resolveRoute(this.store.getDevice(id))) return "pushRelay";
+    if (this.#route(this.store.getDevice(id))) return "pushRelay";
     return this.#ports.devices.enabled && this.#ports.devices.isMobilePrincipal(id) && this.store.relayStore.enabled ? "pending" : "unavailable";
   }
 
-  async dispatchAlert(alert: PushAlertInput, onProgress?: (result: NativeDispatchSummary) => void): Promise<NativeDispatchSummary> {
+  async dispatchAlert(alert: PushAlertInput, onProgress?: (r: NativeDispatchSummary) => void): Promise<NativeDispatchSummary> {
     const counts = { attemptedCount: 0, deliveredCount: 0, unknownCount: 0, failedCount: 0 };
-    const privPub = alert.privateContext || alert.explicitPrivateContext || this.#dstPrivate(alert.destination);
-    while (this.#loading && !this.#closed && !this.#ports.isHandoverBarrierActive()) {
-      try { await this.ready; } catch { break; }
-    }
+    const privPub = alert.privateContext || alert.explicitPrivateContext || this.#dstPriv(alert.destination);
+    while (this.#loading && !this.#closed && !this.#ports.isHandoverBarrierActive()) { try { await this.ready; } catch { break; } }
     if (this.#closed || this.#loading || this.#ports.isHandoverBarrierActive()) return { ...counts, status: "suppressed", reason: "handover" };
-    if (this.#now() - alert.createdAt > EVENT_TTL) return { ...counts, status: "suppressed", reason: "expired" };
-    const devices = this.store.listDevices().filter((d) => this.#resolveRoute(d));
-    this.#recipients.set(alert, devices.map((d) => d.deviceId));
+    if (this.#now() - alert.createdAt > TTL) return { ...counts, status: "suppressed", reason: "expired" };
+    const devs = this.store.listDevices().filter((d) => this.#route(d));
+    this.#recips.set(alert, devs.map((d) => d.deviceId));
     let reason: Suppression | undefined;
-    await Promise.all(devices.map(async (device) => {
-      const res = await this.#alert(device, privPub ? { ...alert, privateContext: true } : alert);
-      const sup = SUPPRESSION_MAP.get(res.reason ?? "");
-      if (res.ok) counts.deliveredCount++;
-      else if (res.uncertain) counts.unknownCount++;
+    await Promise.all(devs.map(async (d) => {
+      const r = await this.#alert(d, privPub ? { ...alert, privateContext: true } : alert);
+      const sup = SUPPRESS_MAP[r.reason ?? ""];
+      if (r.ok) counts.deliveredCount++;
+      else if (r.uncertain) counts.unknownCount++;
       else if (sup) { reason ??= sup; return; }
-      else if (res.reason === "DeviceNotReady" || res.reason === "CompanionMirrors") return;
+      else if (r.reason === "DeviceNotReady" || r.reason === "CompanionMirrors") return;
       else counts.failedCount++;
       counts.attemptedCount++;
       const status = counts.deliveredCount ? "delivered" : counts.unknownCount ? "unknown" : undefined;
@@ -480,117 +407,115 @@ export class ApnsPushRuntime {
     return { ...counts, status, reason: status === "suppressed" ? reason : status };
   }
 
-  #companionHandlesAlert(device: StoredApnsDevice, breakthrough = false): boolean {
-    const phoneId = device.platform === "watchos" ? device.companionDeviceId : undefined;
-    if (!phoneId || this.#ports.devices.mobileIdentity?.(phoneId)?.platform !== "ios") return false;
-    if (!breakthrough && this.isDeviceActivelyForeground(phoneId)) return true;
-    return Boolean(this.#resolveRoute(this.store.getDevice(phoneId))) &&
-      !this.#ports.devices.mobilePresence?.isWatchConfirmedDetached(device.deviceId, phoneId, this.#now());
+  #companionHandles(d: StoredApnsDevice, breakthrough = false) {
+    const phone = d.platform === "watchos" ? d.companionDeviceId : undefined;
+    if (!phone || this.#ports.devices.mobileIdentity?.(phone)?.platform !== "ios") return false;
+    if (!breakthrough && this.isDeviceActivelyForeground(phone)) return true;
+    return Boolean(this.#route(this.store.getDevice(phone))) && !this.#ports.devices.mobilePresence?.isWatchConfirmedDetached(d.deviceId, phone, this.#now());
   }
 
-  #alert(device: StoredApnsDevice, alert: PushAlertInput): Promise<Attempt> {
-    const { destination } = alert;
+  #alert(d: StoredApnsDevice, alert: PushAlertInput): Promise<Attempt> {
+    const { destination: dst } = alert;
     const skipped = () => {
-      const cur = this.store.getDevice(device.deviceId);
+      const cur = this.store.getDevice(d.deviceId);
       if (!cur) return "DeviceNotReady";
       if (alert.test) return;
       if (cur.mutedCategories?.includes(alert.category)) return "Muted";
       if (!alert.breakthrough && this.isDeviceActivelyForeground(cur.deviceId)) return "Foreground";
-      if (this.#companionHandlesAlert(cur, alert.breakthrough)) {
-        return !alert.breakthrough && this.isDeviceActivelyForeground(cur.companionDeviceId!) ? "Foreground" : "CompanionMirrors";
-      }
-      const readAt = destination.kind === "topic" ? this.#ports.devices.mobilePresence?.topicReadAt(cur.deviceId, destination.topicId) : undefined;
+      if (this.#companionHandles(cur, alert.breakthrough)) return !alert.breakthrough && this.isDeviceActivelyForeground(cur.companionDeviceId!) ? "Foreground" : "CompanionMirrors";
+      const readAt = dst.kind === "topic" ? this.#ports.devices.mobilePresence?.topicReadAt(cur.deviceId, dst.topicId) : undefined;
       if (!alert.breakthrough && readAt !== undefined && readAt >= alert.createdAt) return "AlreadyRead";
     };
     const skip = skipped();
     if (skip) return Promise.resolve({ ok: false, reason: skip });
-    const privPub = alert.privateContext || alert.explicitPrivateContext || this.#dstPrivate(destination);
-    const prefix = (alert.category === "ticket_attention" ? "blocked" : "hub") + ".";
-    const collapseRawId = alert.collapseRawId || (alert.collapseId.startsWith(prefix) ? alert.collapseId.slice(prefix.length) : undefined) || alert.eventId;
-    return this.#dispatchDevice(device, devBinding(device), alert.collapseId, alert.createdAt, {
-      permitted: () => !skipped(),
+    const privPub = alert.privateContext || alert.explicitPrivateContext || this.#dstPriv(dst);
+    const kind = alert.category === "ticket_attention" ? "blocked" : "hub";
+    const collapseRawId = alert.collapseRawId || (alert.collapseId.startsWith(kind + ".") ? alert.collapseId.slice(kind.length + 1) : undefined) || alert.eventId;
+    return this.#dispatchDevice(d, alert.collapseId, alert.createdAt, {
+      permitted: () => !skipped(), expiration: alert.test ? 0 : undefined,
       build: (cur) => {
-        const now = this.#now();
-        const keys = [alert.eventId, ...(alert.dedupeKey ? [alert.dedupeKey] : [])].map((k) => `${cur.deviceId}\0${k}`);
+        const now = this.#now(), keys = [alert.eventId, ...(alert.dedupeKey ? [alert.dedupeKey] : [])].map((k) => `${cur.deviceId}\0${k}`);
         if (this.#recent.hasAny(keys, now)) return;
-        const agent = this.#ports.getSettings().blocks.presentation.value.agentName;
-        const globalPreview = this.store.getContentPreview();
-        const preview = privPub || this.#dstPrivate(destination) || this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, agent) ? "none" : globalPreview;
-        const privNotice = alert.explicitPrivateContext && globalPreview !== "none" ? HEALTH_PRIVATE_NOTICE : GENERIC_NOTICE;
+        const agent = this.#ports.getSettings().blocks.presentation.value.agentName, globalP = this.store.getContentPreview();
+        const preview = privPub || this.#dstPriv(dst) || this.#mentionsHealth(alert.title, alert.subtitle, alert.summary, agent) ? "none" : globalP;
         const redact = (s: string) => this.#ports.connectionManager.redact(s);
         const badge = Math.min(99, this.store.getDeviceState(cur.deviceId).pendingBadgeCount + 1);
-        const payload: RelayJobPayload = {
-          kind: "alert", category: alert.category,
-          notificationCategory: alert.category === "ticket_attention" ? "KULO_TICKET_ATTENTION"
-            : alert.category === "proactive_topic" ? "KULO_PROACTIVE_PUSH" : "KULO_HUB_NOTIFICATION",
-          title: redact(preview === "none" ? "Kulo" : alert.title || agent || "Kulo"),
-          ...(preview !== "none" && alert.subtitle ? { subtitle: redact(alert.subtitle) } : {}),
-          body: redact(preview === "full" && alert.summary ? alert.summary : loc(cur,
-            preview === "none" ? privNotice : alert.test ? ["Test notification received.", "已收到测试推送。"] : CATEGORY_NOTICES[alert.category])),
-          destination, threadId: destination.kind === "task" ? "task:" + destination.ticketId : "topic:" + destination.topicId,
-          badge, urgent: Boolean(alert.urgent || alert.breakthrough), collapseRawId,
-        };
+        const privNotice = alert.explicitPrivateContext && globalP !== "none" ? HEALTH_PRIV : GENERIC;
         this.store.updateDeviceState(cur.deviceId, { pendingBadgeCount: badge });
         this.#recent.record(keys, now);
-        return payload;
+        return {
+          kind, collapseRawId,
+          inner: compact({
+            kind: alert.category, hubId: this.#ports.hubId,
+            t: redact(preview === "none" ? "Kulo" : alert.title || agent || "Kulo"),
+            st: preview !== "none" && alert.subtitle ? redact(alert.subtitle) : undefined,
+            b: redact(preview === "full" && alert.summary ? alert.summary
+              : loc(cur, preview === "none" ? privNotice : alert.test ? ["Test notification received.", "已收到测试推送。"] : NOTICES[alert.category])),
+            dst, th: dst.kind === "task" ? "task:" + dst.ticketId : "topic:" + dst.topicId,
+          }),
+          outer: {
+            pushType: "e2ee_alert" as const, locale: cur.locale, badge, urgent: Boolean(alert.urgent || alert.breakthrough),
+            category: alert.category === "ticket_attention" ? "KULO_TICKET_ATTENTION" : alert.category === "proactive_topic" ? "KULO_PROACTIVE_PUSH" : "KULO_HUB_NOTIFICATION",
+          },
+        };
       },
-      expiration: alert.test ? 0 : undefined,
     }).then((res) => {
-      if (!alert.test && res.ok) this.#maybeRenew(device);
+      if (!alert.test && res.ok) this.#maybeRenew(d);
       const sup = res.reason === "DispatchSuppressed" && !res.uncertain ? skipped() : undefined;
       return sup ? { ...res, reason: sup } : res;
     });
   }
 
-  #hintOtherDevices(sourceId: string): void {
+  #hintOthers(srcId: string) {
     const shares = this.#ports.sharesBadgeOwner;
     if (!shares || !this.#canDispatch()) return;
     const now = this.#now();
     for (const d of this.store.listDevices()) {
-      const permitted = () => this.#ports.devices.isMobilePrincipal(sourceId) && shares(sourceId, d.deviceId) && !this.isDeviceActivelyForeground(d.deviceId);
-      if (d.deviceId === sourceId || !this.#resolveRoute(d) || !permitted() ||
-          !this.store.getDeviceState(d.deviceId).pendingBadgeCount || now - (this.#hintTimes.get(d.deviceId) ?? -Infinity) < 60_000) continue;
-      this.#hintTimes.set(d.deviceId, now);
-      void this.#background(d, "badge-sync", now, { badge: 0 }, permitted);
+      const ok = () => this.#ports.devices.isMobilePrincipal(srcId) && shares(srcId, d.deviceId) && !this.isDeviceActivelyForeground(d.deviceId);
+      if (d.deviceId === srcId || !this.#route(d) || !ok() || !this.store.getDeviceState(d.deviceId).pendingBadgeCount || now - (this.#hints.get(d.deviceId) ?? -Infinity) < 60_000) continue;
+      this.#hints.set(d.deviceId, now);
+      void this.#bg(d, "badge-sync", now, { badge: 0 }, ok);
     }
   }
 
-  async onTopicsRead(sourceDeviceId: string, advancedTopicIds: readonly string[]): Promise<void> {
-    if (this.#closed || !advancedTopicIds.length) return;
-    if (this.#loading) return this.ready.then(() => this.onTopicsRead(sourceDeviceId, advancedTopicIds), () => undefined);
+  async onTopicsRead(srcId: string, topicIds: readonly string[]): Promise<void> {
+    if (this.#closed || !topicIds.length) return;
+    if (this.#loading) return this.ready.then(() => this.onTopicsRead(srcId, topicIds), () => undefined);
     if (!this.#canDispatch()) return;
     const now = this.#now();
     await Promise.all(this.store.listDevices().map(async (d) => {
-      const permitted = () => this.#ports.devices.mobilePresence?.sharesCompanionGroup(sourceDeviceId, d.deviceId) === true;
-      for (const clearedTopicId of advancedTopicIds) {
-        if (!permitted()) return;
-        const r = await this.#background(d, "topic-read." + clearedTopicId, now, { clearedTopicId }, permitted);
+      const ok = () => this.#ports.devices.mobilePresence?.sharesCompanionGroup(srcId, d.deviceId) === true;
+      for (const clearedTopicId of topicIds) {
+        if (!ok()) return;
+        const r = await this.#bg(d, "topic-read." + clearedTopicId, now, { clearedTopicId }, ok);
         if (r.reason === "DeviceNotReady" || r.reason === "DispatchSuppressed") return;
       }
     }));
   }
 
-  #background(d: StoredApnsDevice, key: string, now: number, fields: { badge?: number; clearedTopicId?: string },
-    permitted: () => boolean, renew = false): Promise<Attempt> {
-    const collapseRawId = fields.clearedTopicId ? "topic-read\0" + fields.clearedTopicId : renew ? "relay-renewal\0" : "badge-sync\0";
-    return this.#dispatchDevice(d, devBinding(d), notificationCollapseId("hub", key), now, {
+  #bg(d: StoredApnsDevice, key: string, now: number, f: { badge?: number; clearedTopicId?: string }, permitted: () => boolean, renew = false) {
+    const collapseRawId = f.clearedTopicId ? "topic-read\0" + f.clearedTopicId : renew ? "relay-renewal\0" : "badge-sync\0";
+    return this.#dispatchDevice(d, notificationCollapseId("hub", key), now, {
       permitted,
-      build: () => compact({ kind: "sync_hint" as const, badge: fields.badge, clearedTopicId: fields.clearedTopicId, renewRelayToken: renew ? (true as const) : undefined, collapseRawId }),
+      build: () => ({
+        kind: "hub", collapseRawId, outer: { pushType: "e2ee_background" as const },
+        inner: compact({ kind: "sync_hint" as const, badge: f.badge, clearedTopicId: f.clearedTopicId, renewRelayToken: renew ? (true as const) : undefined }),
+      }),
     });
   }
 
-  async renewExpiringDevices(): Promise<void> {
+  async renewExpiringDevices() {
     if (this.#canDispatch() && this.store.relayStore.enabled) await Promise.all(this.store.listDevices().map((d) => this.#maybeRenew(d)));
   }
 
-  #maybeRenew(d: StoredApnsDevice): Promise<Attempt> | undefined {
-    const now = this.#now(), grant = d.pushRelay;
-    if (!grant || grant.expiresAt - now > PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS * DAY_MS) return;
+  #maybeRenew(d: StoredApnsDevice) {
+    const now = this.#now(), g = d.pushRelay;
+    if (!g || g.expiresAt - now > PUSH_RELAY_TOKEN_RENEWAL_WINDOW_DAYS * DAY) return;
     const prior = this.#renewals.get(d.deviceId);
-    if (prior && now - prior.at < DAY_MS) return prior.delivery;
-    const permitted = () => { const r = this.#resolveRoute(this.store.getDevice(d.deviceId)); return Boolean(r?.e2ee && r.relayToken === grant.relayToken); };
-    if (!permitted()) return;
-    const delivery = this.#background(d, "relay-renewal", now, {}, permitted, true);
+    if (prior && now - prior.at < DAY) return prior.delivery;
+    const ok = () => { const r = this.#route(this.store.getDevice(d.deviceId)); return Boolean(r?.e2ee && r.relayToken === g.relayToken); };
+    if (!ok()) return;
+    const delivery = this.#bg(d, "relay-renewal", now, {}, ok, true);
     this.#renewals.set(d.deviceId, { at: now, delivery });
     void delivery.then((res) => { if (res.reason === "DispatchSuppressed" && this.#renewals.get(d.deviceId)?.delivery === delivery) this.#renewals.delete(d.deviceId); });
     return delivery;
@@ -598,91 +523,76 @@ export class ApnsPushRuntime {
 
   async sendTestPush(input: ApnsTestPushRequest): Promise<ApnsTestPushResponse> {
     await this.ready;
-    const devices = this.store.listDevices().filter((d) => !input.deviceId || d.deviceId === input.deviceId);
-    if (!devices.some((d) => this.#resolveRoute(d))) throw new DeviceConnectionError("APNs is not configured.", 409, "apns_not_configured");
+    const devs = this.store.listDevices().filter((d) => !input.deviceId || d.deviceId === input.deviceId);
+    if (!devs.some((d) => this.#route(d))) throw new DeviceConnectionError("APNs is not configured.", 409, "apns_not_configured");
     const id = "test." + randomUUID();
-    const alert = this.#topicAlert("root", id, {
-      eventId: id, category: "assistant_alert", createdAt: this.#now(), title: input.title, summary: input.body, test: true,
-    });
-    const results = await Promise.all(devices.map(async (d) => {
-      const r = await this.#alert(d, alert);
-      return {
-        deviceId: d.deviceId, deviceName: this.#ports.devices.chatMessageSource?.(d.deviceId)?.name ?? d.deviceId,
-        environment: r.environment ?? d.environment, ok: r.ok, status: r.status, apnsId: r.apnsId, reason: r.reason,
-      };
-    }));
-    return { results };
+    const alert = this.#topicAlert("root", id, { eventId: id, category: "assistant_alert", createdAt: this.#now(), title: input.title, summary: input.body, test: true });
+    return {
+      results: await Promise.all(devs.map(async (d) => {
+        const r = await this.#alert(d, alert);
+        return {
+          deviceId: d.deviceId, deviceName: this.#ports.devices.chatMessageSource?.(d.deviceId)?.name ?? d.deviceId,
+          environment: r.environment ?? d.environment, ok: r.ok, status: r.status, apnsId: r.apnsId, reason: r.reason,
+        };
+      })),
+    };
   }
 
-  #dispatchDevice(device: StoredApnsDevice, binding: Binding, collapseId: string, createdAt: number, job: SendJob): Promise<Attempt> {
-    const id = device.deviceId, initial = this.#resolveRoute(device), gen = this.store.credentialGeneration;
-    if (!this.#canDispatch() || !initial) return Promise.resolve({ ok: false, reason: "DeviceNotReady" });
+  #dispatchDevice(d: StoredApnsDevice, collapseId: string, createdAt: number, job: SendJob): Promise<Attempt> {
+    const id = d.deviceId, init = this.#route(d), gen = this.store.credentialGeneration;
+    if (!this.#canDispatch() || !init) return Promise.resolve({ ok: false, reason: "DeviceNotReady" });
     const current = () => {
       const cur = this.store.getDevice(id);
       return this.#canDispatch() && this.store.credentialGeneration === gen && this.#ports.devices.isMobilePrincipal(id) &&
-        Boolean(cur && cur.apnsToken === binding.token && cur.tokenGeneration === binding.generation);
+        Boolean(cur && cur.apnsToken === d.apnsToken && cur.tokenGeneration === d.tokenGeneration);
     };
-    const permitted = () => current() && job.permitted() && this.#now() - createdAt <= EVENT_TTL;
-    return this.#dispatchQueue.enqueue(id, collapseId, async () => {
-      if (!permitted()) return this.#now() - createdAt > EVENT_TTL ? { ok: false, reason: "EventExpired" } : SUPPRESSED;
-      const devNow = this.store.getDevice(id)!, route = this.#resolveRoute(devNow);
-      if (!sameRelayGrant(route, initial)) return SUPPRESSED;
-      const payload = job.build(devNow);
-      if (!payload) return { ok: false, reason: "Duplicate" };
-      return this.#sendRelay(this.store.getDevice(id)!, route, payload, createdAt, job.expiration, current, permitted);
+    const permitted = () => current() && job.permitted() && this.#now() - createdAt <= TTL;
+    return this.#q.enqueue(id, collapseId, async () => {
+      if (!permitted()) return this.#now() - createdAt > TTL ? { ok: false, reason: "EventExpired" } : SUPPRESSED;
+      const devNow = this.store.getDevice(id)!, route = this.#route(devNow);
+      if (!sameGrant(route, init)) return SUPPRESSED;
+      const built = job.build(devNow);
+      if (!built) return { ok: false, reason: "Duplicate" };
+      return this.#sendRelay(this.store.getDevice(id)!, route, built, createdAt, job.expiration, current, permitted);
     });
   }
 
   async #sendRelay(
-    device: StoredApnsDevice, route: ResolvedPushRoute, payload: RelayJobPayload,
-    createdAt: number, expiration: number | undefined, current: () => boolean, permitted: () => boolean,
+    d: StoredApnsDevice, route: ResolvedPushRoute, built: BuiltRelay, createdAt: number,
+    expiration: number | undefined, current: () => boolean, permitted: () => boolean,
   ): Promise<Attempt> {
-    const key = route.e2ee, deviceId = device.deviceId;
-    const kind = payload.kind === "alert" && payload.category === "ticket_attention" ? "blocked" : "hub";
-    const inner: PushE2eeInnerPayload = payload.kind === "sync_hint"
-      ? compact({ kind: "sync_hint" as const, badge: payload.badge, clearedTopicId: payload.clearedTopicId, renewRelayToken: payload.renewRelayToken })
-      : compact({ kind: payload.category, hubId: this.#ports.hubId, t: payload.title, st: payload.subtitle, b: payload.body, dst: payload.destination, th: payload.threadId });
-    const cid = key ? await blindCollapseId(kind, payload.collapseRawId, key.pushKey) : randomBlindCollapseId(kind);
-    const id = randomUUID();
-    const base = { relayToken: route.relayToken, collapseIdHash: cid, notificationId: id, expiration };
-    const request: PushRelaySendRequest = payload.kind === "alert"
-      ? { ...base, pushType: "e2ee_alert", locale: device.locale, category: payload.notificationCategory, urgent: payload.urgent, badge: payload.badge }
-      : { ...base, pushType: "e2ee_background" };
+    const key = route.e2ee, id = randomUUID();
+    const cid = key ? await blindCollapseId(built.kind, built.collapseRawId, key.pushKey) : randomBlindCollapseId(built.kind);
+    const request: PushRelaySendRequest = { ...built.outer, relayToken: route.relayToken, collapseIdHash: cid, notificationId: id, expiration } as PushRelaySendRequest;
     if (key) {
       const aad = { kid: key.kid, kv: key.keyVersion, id, cid };
-      request.enc = encryptPushInnerPayload(fitEncryptedInnerPayload(inner, { ...request, ...aad }), key.pushKey, aad);
+      request.enc = encryptPushInnerPayload(fitEncryptedInnerPayload(built.inner, { ...request, ...aad }), key.pushKey, aad);
     }
     if (estimateRelayApnsBytes(request, request.enc) > APNS_MAX_PAYLOAD_BYTES) return { ok: false, reason: "PayloadTooLarge" };
-    const boundRoute = (at?: number) => {
-      const t = this.#resolveRoute(this.store.getDevice(deviceId), at);
-      return current() && sameRelayGrant(t, route) ? t : undefined;
-    };
-    const active = () => {
-      const t = boundRoute();
-      return Boolean(t && t.e2ee?.kid === key?.kid && t.e2ee?.keyVersion === key?.keyVersion && t.e2ee?.pushKeyB64Url === key?.pushKeyB64Url);
-    };
-    const shouldSend = () => permitted() && active();
-    const sentAt = this.#now();
+    const bound = (at?: number) => { const t = this.#route(this.store.getDevice(d.deviceId), at); return current() && sameGrant(t, route) ? t : undefined; };
+    const active = () => { const t = bound(); return Boolean(t && t.e2ee?.kid === key?.kid && t.e2ee?.keyVersion === key?.keyVersion && t.e2ee?.pushKeyB64Url === key?.pushKeyB64Url); };
+    const shouldSend = () => permitted() && active(), sentAt = this.#now();
     if (!shouldSend()) return SUPPRESSED;
-    const result = await this.#relaySender.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration, request, createdAt, shouldSend });
-    const bad = !result.ok && !result.uncertain && result.status === 400 && result.reason === "BadDeviceToken";
-    const grantRejected = !result.ok && !result.uncertain && (result.status === 410 || isInvalidRelayGrant(result) || bad);
-    if (!(grantRejected ? Boolean(boundRoute(sentAt)) : active()) || result.reason === "DispatchSuppressed") return result;
+    const res = await this.#relay.send({ relayOrigin: route.relayOrigin, generation: this.store.credentialGeneration, request, createdAt, shouldSend });
+    const bad = !res.ok && !res.uncertain && res.status === 400 && res.reason === "BadDeviceToken";
+    const badGrant = !res.ok && !res.uncertain && Boolean(res.reason) && BAD_GRANT.has(res.reason!) && (res.status === 401 || (res.status === 403 && res.reason === "sandbox_disabled"));
+    const rejected = !res.ok && !res.uncertain && (res.status === 410 || badGrant || bad);
+    if (!(rejected ? Boolean(bound(sentAt)) : active()) || res.reason === "DispatchSuppressed") return res;
     try {
-      const st = this.store.getDeviceState(deviceId);
-      const errors = bad ? (st.badTokenRoute === "pushRelay" ? st.consecutiveBadTokenErrors + 1 : 1) : 0;
+      const st = this.store.getDeviceState(d.deviceId);
+      const errs = bad ? (st.badTokenRoute === "pushRelay" ? st.consecutiveBadTokenErrors + 1 : 1) : 0;
       const receiptState: Partial<ApnsDeviceState> = {
-        consecutiveBadTokenErrors: errors, badTokenRoute: bad ? "pushRelay" : undefined,
-        ...(result.ok
-          ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
-          : { lastErrorAt: this.#now(), lastErrorCode: result.reason ?? "RelayDeliveryFailed" }),
+        consecutiveBadTokenErrors: errs, badTokenRoute: bad ? "pushRelay" : undefined,
+        ...(res.ok ? { lastSuccessAt: this.#now(), lastErrorAt: undefined, lastErrorCode: undefined }
+          : { lastErrorAt: this.#now(), lastErrorCode: res.reason ?? "RelayDeliveryFailed" }),
       };
-      if (grantRejected && (!bad || errors >= 2)) {
-        const ts = result.status === 410 ? (result.timestamp ?? device.updatedAt) : undefined;
-        await this.store.clearDevicePushRelay(deviceId, route.relayToken, ts, { expectedGrant: { grantGeneration: route.generation, expiresAt: route.expiresAt }, receiptState });
-      } else this.store.updateDeviceState(deviceId, receiptState);
+      if (rejected && (!bad || errs >= 2)) {
+        await this.store.clearDevicePushRelay(d.deviceId, route.relayToken, res.status === 410 ? (res.timestamp ?? d.updatedAt) : undefined, {
+          expectedGrant: { grantGeneration: route.generation, expiresAt: route.expiresAt }, receiptState,
+        });
+      } else this.store.updateDeviceState(d.deviceId, receiptState);
     } catch { console.warn("APNs delivery state could not be updated."); }
-    return result;
+    return res;
   }
 }
 

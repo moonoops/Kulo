@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import { request as httpRequest, type IncomingMessage } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { request as httpReq, type IncomingMessage } from "node:http";
+import { request as httpsReq } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { networkInterfaces } from "node:os";
 import { checkServerIdentity, type ConnectionOptions } from "node:tls";
@@ -10,187 +10,147 @@ import { isCloudMetadataHostOrIp, isFakeIpAddress, isLoopbackHost, isPrivateOrLo
 import { proxyBasicAuth, raceAbort, stripBrackets } from "./push-vault-store.js";
 
 export interface PushOutboundHttpRequest {
-  url: string; method: "POST"; headers: Record<string, string>; body: string;
-  timeoutMs?: number; maxResponseBytes?: number;
+  url: string; method: "POST"; headers: Record<string, string>; body: string; timeoutMs?: number; maxResponseBytes?: number;
 }
-interface PushOutboundFailure {
-  ok: false; code: "invalid_target" | "outbound_blocked" | "transport_error" | "timeout" | "http_error";
-  status?: number; detail?: string;
-}
-export type PushOutboundHttpResult = { ok: true; status: number; bodyText: string } | PushOutboundFailure;
+type OutboundFail = { ok: false; code: "invalid_target" | "outbound_blocked" | "transport_error" | "timeout" | "http_error"; status?: number; detail?: string };
+export type PushOutboundHttpResult = { ok: true; status: number; bodyText: string } | OutboundFail;
 export type PushOutboundRequester = (req: PushOutboundHttpRequest, signal?: AbortSignal) => Promise<PushOutboundHttpResult>;
 export interface PushOutboundGuardOptions {
-  getForbiddenSelfPorts: () => ReadonlySet<number>;
-  getSelfIps?: () => ReadonlySet<string>;
+  getForbiddenSelfPorts: () => ReadonlySet<number>; getSelfIps?: () => ReadonlySet<string>;
   lookup?: (host: string, opts: { all: true; verbatim: true }) => Promise<readonly { address: string; family: number }[]>;
-  tlsOptions?: Pick<ConnectionOptions, "ca">;
-  resolveProxy?: (url: URL) => URL | undefined;
+  tlsOptions?: Pick<ConnectionOptions, "ca">; resolveProxy?: (url: URL) => URL | undefined;
 }
-interface AddressPolicy { forbiddenSelfPorts: ReadonlySet<number>; selfIps: ReadonlySet<string> }
-type AddressDecision = { ok: true; direct: boolean } | PushOutboundFailure;
-interface CheckedTarget { ok: true; url: URL; address: string; family: 4 | 6; direct: boolean }
+type CheckedTarget = { ok: true; url: URL; address: string; family: 4 | 6; direct: boolean };
 
-const DEFAULT_TIMEOUT_MS = 10_000;
-const MAX_RESPONSE_BYTES = 65_536;
-const OWNED_HEADERS = new Set([
-  "host", "connection", "content-length", "transfer-encoding", "expect",
-  "upgrade", "proxy-authorization", "proxy-connection", "accept-encoding",
-]);
+const DEF_TIMEOUT = 10_000, MAX_RES = 65_536;
+const OWNED_HDRS = new Set("host connection content-length transfer-encoding expect upgrade proxy-authorization proxy-connection accept-encoding".split(" "));
+const fail = (code: OutboundFail["code"], status?: number): OutboundFail => (status === undefined ? { ok: false, code } : { ok: false, code, status });
+const netFail = (sig: AbortSignal, err: unknown): OutboundFail =>
+  fail((sig.aborted ? sig.reason?.name === "TimeoutError" : err instanceof Error && (err as NodeJS.ErrnoException).code === "ETIMEDOUT") ? "timeout" : "transport_error");
 
-const fail = (code: PushOutboundFailure["code"], status?: number): PushOutboundFailure =>
-  status === undefined ? { ok: false, code } : { ok: false, code, status };
-
-const transportFailure = (signal: AbortSignal, err: unknown): PushOutboundFailure => {
-  const timedOut = signal.aborted ? signal.reason?.name === "TimeoutError"
-    : err instanceof Error && (err as NodeJS.ErrnoException).code === "ETIMEDOUT";
-  return fail(timedOut ? "timeout" : "transport_error");
-};
-
-function parseTarget(value: string): URL | undefined {
-  if (typeof value !== "string" || /[\\\s\u0000-\u001f\u007f-\u009f]/u.test(value)) return;
-  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
-  if (!authority || authority.includes("@")) return;
-  try {
-    const u = new URL(value);
-    return u.hostname && u.port !== "0" && !u.username && !u.password ? u : undefined;
-  } catch { return; }
+function parseTarget(val: string) {
+  if (typeof val !== "string" || /[\\\s\u0000-\u001f\u007f-\u009f]/u.test(val)) return;
+  const auth = /^https?:\/\/([^/?#]+)/i.exec(val)?.[1];
+  if (!auth || auth.includes("@")) return;
+  try { const u = new URL(val); return u.hostname && u.port !== "0" && !u.username && !u.password ? u : undefined; } catch { return; }
 }
 
-function addressForms(raw: string): string[] {
-  const addr = stripBrackets(raw);
-  if (isIP(addr) === 4) return [addr];
-  if (addr.includes("%") || isIP(addr) !== 6) return [];
-  const ip = new URL(`http://[${addr}]`).hostname.slice(1, -1);
+function addrForms(raw: string): string[] {
+  const a = stripBrackets(raw);
+  if (isIP(a) === 4) return [a];
+  if (a.includes("%") || isIP(a) !== 6) return [];
+  const ip = new URL(`http://[${a}]`).hostname.slice(1, -1);
   if (ip === "::1" || !(ip.startsWith("::") || ip.startsWith("64:ff9b:"))) return [ip];
-  const [head = "", tail = ""] = ip.split("::");
-  const left = head ? head.split(":") : [], right = tail ? tail.split(":") : [];
-  const words = [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right];
-  const bytes = Buffer.from(words.map((w) => w.padStart(4, "0")).join(""), "hex");
-  const isZero = (start: number, end: number) => bytes.subarray(start, end).every((b) => b === 0);
-  const lowV4 = bytes.subarray(12).join("."), nat64 = bytes.readUInt32BE(0) === 0x0064ff9b;
-  if ((isZero(0, 10) && [0, 0xffff].includes(bytes.readUInt16BE(10))) || (nat64 && isZero(4, 12))) return [ip, lowV4];
+  const [h = "", t = ""] = ip.split("::"), l = h ? h.split(":") : [], r = t ? t.split(":") : [];
+  const bytes = Buffer.from([...l, ...Array<string>(8 - l.length - r.length).fill("0"), ...r].map((w) => w.padStart(4, "0")).join(""), "hex");
+  const zero = (s: number, e: number) => bytes.subarray(s, e).every((b) => b === 0);
+  const low4 = bytes.subarray(12).join("."), nat64 = bytes.readUInt32BE(0) === 0x0064ff9b;
+  if ((zero(0, 10) && [0, 0xffff].includes(bytes.readUInt16BE(10))) || (nat64 && zero(4, 12))) return [ip, low4];
   if (nat64 && bytes.readUInt16BE(4) === 1) {
-    if (isZero(6, 12)) return [ip, lowV4];
-    const rfcV4 = [bytes[6], bytes[7], bytes[9], bytes[10]].join(".");
-    return bytes.readUInt32BE(12) === 0 ? [ip, rfcV4] : [ip, rfcV4, lowV4];
+    if (zero(6, 12)) return [ip, low4];
+    const rfc4 = [bytes[6], bytes[7], bytes[9], bytes[10]].join(".");
+    return bytes.readUInt32BE(12) === 0 ? [ip, rfc4] : [ip, rfc4, low4];
   }
   return [ip];
 }
 
-const systemIps = () => new Set(Object.values(networkInterfaces()).flatMap((e) => (e ?? []).map((x) => x.address)));
-const normSelfIps = (ips: ReadonlySet<string>) => new Set([...ips].flatMap((ip) => addressForms(ip.split("%", 1)[0]!)));
+const sysIps = () => new Set(Object.values(networkInterfaces()).flatMap((e) => (e ?? []).map((x) => x.address)));
+const normIps = (ips: ReadonlySet<string>) => new Set([...ips].flatMap((ip) => addrForms(ip.split("%", 1)[0]!)));
 
-function checkAddress(address: string, port: number, policy: AddressPolicy): AddressDecision {
+function checkAddr(addr: string, port: number, pol: { forbiddenSelfPorts: ReadonlySet<number>; selfIps: ReadonlySet<string> }): { ok: true; direct: boolean } | OutboundFail {
   if (!Number.isInteger(port) || port <= 0 || port > 65_535) return fail("invalid_target");
-  const forms = addressForms(address);
+  const forms = addrForms(addr);
   if (!forms.length || forms.some((ip) => isCloudMetadataHostOrIp(ip) || isFakeIpAddress(ip) ||
       (isIP(ip) === 4 && Number(ip.split(".", 1)[0]) >= 224) || /^ff[\da-f]{2}:/.test(ip))) return fail("outbound_blocked");
-  const self = forms.some((ip) => isLoopbackHost(ip) || policy.selfIps.has(ip));
-  if (self && policy.forbiddenSelfPorts.has(port)) return fail("outbound_blocked");
+  const self = forms.some((ip) => isLoopbackHost(ip) || pol.selfIps.has(ip));
+  if (self && pol.forbiddenSelfPorts.has(port)) return fail("outbound_blocked");
   return { ok: true, direct: self || forms.some(isPrivateOrLoopbackHost) };
 }
 
-export const evaluatePushOutboundAddress = (address: string, port: number, policy: AddressPolicy): AddressDecision =>
-  checkAddress(address, port, { ...policy, selfIps: normSelfIps(policy.selfIps) });
-
-async function resolveAddresses(host: string, opts: PushOutboundGuardOptions, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const family = isIP(host);
-  if (family) return [{ address: host, family }];
-  const lookup: NonNullable<PushOutboundGuardOptions["lookup"]> = opts.lookup ?? dnsLookup;
-  return raceAbort(() => lookup(host, { all: true, verbatim: true }), signal);
-}
+export const evaluatePushOutboundAddress = (addr: string, port: number, pol: { forbiddenSelfPorts: ReadonlySet<number>; selfIps: ReadonlySet<string> }) =>
+  checkAddr(addr, port, { ...pol, selfIps: normIps(pol.selfIps) });
 
 export async function validatePushOutboundTarget(
-  value: string, options: PushOutboundGuardOptions, signal = AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-): Promise<CheckedTarget | PushOutboundFailure> {
-  const url = parseTarget(value);
+  val: string, opts: PushOutboundGuardOptions, sig = AbortSignal.timeout(DEF_TIMEOUT),
+): Promise<CheckedTarget | OutboundFail> {
+  const url = parseTarget(val);
   if (!url) return fail("invalid_target");
   const host = stripBrackets(url.hostname);
   if (isCloudMetadataHostOrIp(host.replace(/\.+$/, ""))) return fail("outbound_blocked");
   const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
   try {
-    const addresses = await resolveAddresses(host, options, signal);
-    signal.throwIfAborted();
-    const policy = { forbiddenSelfPorts: options.getForbiddenSelfPorts(), selfIps: normSelfIps((options.getSelfIps ?? systemIps)()) };
-    if (isLoopbackHost(host) && policy.forbiddenSelfPorts.has(port)) return fail("outbound_blocked");
-    let selected: CheckedTarget | undefined;
-    for (const { address, family } of addresses) {
+    sig.throwIfAborted();
+    const lookup: NonNullable<PushOutboundGuardOptions["lookup"]> = opts.lookup ?? dnsLookup;
+    const addrs = isIP(host) ? [{ address: host, family: isIP(host) }] : await raceAbort(() => lookup(host, { all: true, verbatim: true }), sig);
+    sig.throwIfAborted();
+    const pol = { forbiddenSelfPorts: opts.getForbiddenSelfPorts(), selfIps: normIps((opts.getSelfIps ?? sysIps)()) };
+    if (isLoopbackHost(host) && pol.forbiddenSelfPorts.has(port)) return fail("outbound_blocked");
+    let sel: CheckedTarget | undefined;
+    for (const { address, family } of addrs) {
       if ((family !== 4 && family !== 6) || isIP(address) !== family) return fail("outbound_blocked");
-      const dec = checkAddress(address, port, policy);
+      const dec = checkAddr(address, port, pol);
       if (!dec.ok) return dec;
-      if (selected) selected.direct ||= dec.direct;
-      else selected = { ok: true, url, address, family, direct: dec.direct || isPrivateOrLoopbackHost(host) };
+      if (sel) sel.direct ||= dec.direct;
+      else sel = { ok: true, url, address, family, direct: dec.direct || isPrivateOrLoopbackHost(host) };
     }
-    return selected ?? fail("transport_error");
-  } catch (err) { return transportFailure(signal, err); }
+    return sel ?? fail("transport_error");
+  } catch (e) { return netFail(sig, e); }
 }
 
-function readResponse(incoming: IncomingMessage, limit: number, resolve: (r: PushOutboundHttpResult) => void, reject: (e: Error) => void): void {
-  const status = incoming.statusCode ?? 0, ok = status >= 200 && status < 300;
-  incoming.once("error", reject);
-  const stop = (r: PushOutboundFailure) => { resolve(r); incoming.destroy(); };
-  if (status >= 300 && status < 400) return stop(fail("outbound_blocked", status));
-  const overflow = () => stop(ok ? fail("transport_error") : fail("http_error", status));
-  if (Number(incoming.headers["content-length"]) > limit) return overflow();
-  const chunks: Buffer[] = []; let length = 0;
-  incoming.on("data", (chunk: Buffer) => {
-    if ((length += chunk.length) > limit) return overflow();
-    if (ok) chunks.push(chunk);
-  }).once("end", () => {
-    if (length <= limit) resolve(ok ? { ok: true, status, bodyText: Buffer.concat(chunks, length).toString("utf8") } : fail("http_error", status));
-  });
+function readRes(inc: IncomingMessage, limit: number, resolve: (r: PushOutboundHttpResult) => void, reject: (e: Error) => void) {
+  const st = inc.statusCode ?? 0, ok = st >= 200 && st < 300;
+  inc.once("error", reject);
+  const stop = (r: OutboundFail) => { resolve(r); inc.destroy(); };
+  if (st >= 300 && st < 400) return stop(fail("outbound_blocked", st));
+  const over = () => stop(ok ? fail("transport_error") : fail("http_error", st));
+  if (Number(inc.headers["content-length"]) > limit) return over();
+  const chunks: Buffer[] = []; let len = 0;
+  inc.on("data", (c: Buffer) => { if ((len += c.length) > limit) return over(); if (ok) chunks.push(c); })
+    .once("end", () => { if (len <= limit) resolve(ok ? { ok: true, status: st, bodyText: Buffer.concat(chunks, len).toString("utf8") } : fail("http_error", st)); });
 }
 
-async function sendPinned(
-  req: PushOutboundHttpRequest, target: CheckedTarget, opts: PushOutboundGuardOptions, signal: AbortSignal,
-): Promise<PushOutboundHttpResult> {
-  const { url } = target, host = stripBrackets(url.hostname);
-  const proxy = target.direct ? undefined : (opts.resolveProxy ?? resolveHttpProxyUrlForTarget)(new URL(url.href));
+async function sendPinned(req: PushOutboundHttpRequest, t: CheckedTarget, opts: PushOutboundGuardOptions, sig: AbortSignal): Promise<PushOutboundHttpResult> {
+  const { url } = t, host = stripBrackets(url.hostname), ca = opts.tlsOptions?.ca;
+  const proxy = t.direct ? undefined : (opts.resolveProxy ?? resolveHttpProxyUrlForTarget)(new URL(url.href));
   if (proxy && proxy.protocol !== "http:" && proxy.protocol !== "https:") return fail("transport_error");
-  const ca = opts.tlsOptions?.ca, auth = proxy ? proxyBasicAuth(proxy) : undefined;
-  const agent = proxy ? new HttpsProxyAgent(proxy.origin, {
-    ca, signal, rejectUnauthorized: true, headers: auth ? { "Proxy-Authorization": auth } : undefined,
-  }) : undefined;
+  const auth = proxy ? proxyBasicAuth(proxy) : undefined;
+  const agent = proxy
+    ? new HttpsProxyAgent(proxy.origin, { ca, signal: sig, rejectUnauthorized: true, headers: auth ? { "Proxy-Authorization": auth } : undefined })
+    : undefined;
   const servername = isIP(host) ? "" : host.replace(/\.$/, "");
   if (agent) {
     const connect = agent.connect.bind(agent);
     agent.connect = (r, o) => {
-      const pinned = { ...o, host: target.address, signal, ...(o.secureEndpoint && { servername }) };
+      const pinned = { ...o, host: t.address, signal: sig, ...(o.secureEndpoint && { servername }) };
       return connect(r, pinned);
     };
   }
   const lookup: LookupFunction = (_h, o, cb) =>
-    o.all ? cb(null, [{ address: target.address, family: target.family }]) : cb(null, target.address, target.family);
+    (o.all ? cb(null, [{ address: t.address, family: t.family }]) : cb(null, t.address, t.family));
   try {
-    const limit = Number.isFinite(req.maxResponseBytes) ? Math.min(MAX_RESPONSE_BYTES, Math.max(0, Math.floor(req.maxResponseBytes!))) : MAX_RESPONSE_BYTES;
+    const limit = Number.isFinite(req.maxResponseBytes) ? Math.min(MAX_RES, Math.max(0, Math.floor(req.maxResponseBytes!))) : MAX_RES;
     const headers: Record<string, string> = {
-      ...Object.fromEntries(Object.entries(req.headers).filter(([k]) => !OWNED_HEADERS.has(k.toLowerCase()))),
+      ...Object.fromEntries(Object.entries(req.headers).filter(([k]) => !OWNED_HDRS.has(k.toLowerCase()))),
       host: url.host, "content-length": String(Buffer.byteLength(req.body)), "accept-encoding": "identity",
     };
-    const transport = url.protocol === "https:" ? httpsRequest : httpRequest;
     return await new Promise<PushOutboundHttpResult>((resolve, reject) => {
-      signal.throwIfAborted();
-      const request = transport(url, {
-        method: "POST", headers, agent: agent ?? false, lookup, signal, ca, rejectUnauthorized: true, servername,
-        checkServerIdentity: (_name, cert) => checkServerIdentity(host, cert),
-      }, (incoming) => readResponse(incoming, limit, resolve, reject));
-      request.once("error", reject).once("upgrade", (res, sock) => { sock.destroy(); resolve(fail("http_error", res.statusCode)); });
-      request.end(req.body);
+      sig.throwIfAborted();
+      const r = (url.protocol === "https:" ? httpsReq : httpReq)(url, {
+        method: "POST", headers, agent: agent ?? false, lookup, signal: sig, ca, rejectUnauthorized: true, servername,
+        checkServerIdentity: (_n, cert) => checkServerIdentity(host, cert),
+      }, (inc) => readRes(inc, limit, resolve, reject));
+      r.once("error", reject).once("upgrade", (res, sock) => { sock.destroy(); resolve(fail("http_error", res.statusCode)); }).end(req.body);
     });
   } finally { agent?.destroy(); }
 }
 
-export function createPushOutboundRequester(options: PushOutboundGuardOptions): PushOutboundRequester {
-  return async (req, externalSignal) => {
+export function createPushOutboundRequester(opts: PushOutboundGuardOptions): PushOutboundRequester {
+  return async (req, extSig) => {
     if (req.method !== "POST" || typeof req.body !== "string") return fail("invalid_target");
-    const timeoutMs = Number.isFinite(req.timeoutMs) ? Math.min(2_147_483_647, Math.floor(req.timeoutMs!)) : DEFAULT_TIMEOUT_MS;
-    if (timeoutMs <= 0) return fail("timeout");
-    const deadline = AbortSignal.timeout(timeoutMs);
-    const signal = externalSignal ? AbortSignal.any([externalSignal, deadline]) : deadline;
-    try {
-      const target = await validatePushOutboundTarget(req.url, options, signal);
-      return target.ok ? await sendPinned(req, target, options, signal) : target;
-    } catch (err) { return transportFailure(signal, err); }
+    const ms = Number.isFinite(req.timeoutMs) ? Math.min(2_147_483_647, Math.floor(req.timeoutMs!)) : DEF_TIMEOUT;
+    if (ms <= 0) return fail("timeout");
+    const dl = AbortSignal.timeout(ms), sig = extSig ? AbortSignal.any([extSig, dl]) : dl;
+    try { const t = await validatePushOutboundTarget(req.url, opts, sig); return t.ok ? await sendPinned(req, t, opts, sig) : t; }
+    catch (e) { return netFail(sig, e); }
   };
 }

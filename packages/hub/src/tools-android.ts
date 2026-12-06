@@ -10,40 +10,32 @@ import {
 import { compact, isRecord } from "./core/validation.js";
 
 export interface AndroidToolScope {
-  ticketId: string; conversationId: number; runEpoch: number;
-  deviceIds: readonly string[]; readOnly: boolean; assertActive(): Promise<void>;
+  ticketId: string; conversationId: number; runEpoch: number; deviceIds: readonly string[]; readOnly: boolean; assertActive(): Promise<void>;
 }
 export interface StagedAndroidAssetSummary { id: string; name: string; mimeType: string }
-export interface AndroidResolvedAssets {
-  images: NonNullable<ToolExecutionResult["output"]>; stagedAssets: StagedAndroidAssetSummary[];
-}
+export interface AndroidResolvedAssets { images: NonNullable<ToolExecutionResult["output"]>; stagedAssets: StagedAndroidAssetSummary[] }
 export interface AndroidToolsOptions {
-  hubId(): string;
-  scope(api: ToolExecutionApi): Promise<AndroidToolScope>;
+  hubId(): string; scope(api: ToolExecutionApi): Promise<AndroidToolScope>;
   execute(envId: string, request: AndroidRequest, signal?: AbortSignal): Promise<AndroidResult>;
   resolveInput?(scope: AndroidToolScope & { deviceId: string }, action: AndroidAction, args: Record<string, unknown>): Promise<Record<string, unknown>>;
-  resolveAssets?(
-    scope: AndroidToolScope & { deviceId: string; supportsImages: boolean; stageForUser?: boolean },
-    result: AndroidResult,
-  ): Promise<NonNullable<ToolExecutionResult["output"]> | AndroidResolvedAssets>;
+  resolveAssets?(scope: AndroidToolScope & { deviceId: string; supportsImages: boolean; stageForUser?: boolean }, result: AndroidResult): Promise<NonNullable<ToolExecutionResult["output"]> | AndroidResolvedAssets>;
 }
 
-type AndroidArguments = Record<string, unknown> & { device_id?: string; stage_for_user?: boolean };
+type AndroidArgs = Record<string, unknown> & { device_id?: string; stage_for_user?: boolean };
 
 export function androidOperationId(
-  scope: Pick<AndroidToolScope, "ticketId" | "conversationId" | "runEpoch">,
+  s: Pick<AndroidToolScope, "ticketId" | "conversationId" | "runEpoch">,
   api: Pick<ToolExecutionApi, "taskId" | "callId" | "conversationId">,
-  action: AndroidAction, deviceId: string, options?: { stageForUser?: boolean },
+  action: AndroidAction, deviceId: string, opts?: { stageForUser?: boolean },
 ): string {
-  if (api.taskId === undefined || typeof api.callId !== "string" || !api.callId || Number(api.conversationId) !== scope.conversationId) {
+  if (api.taskId === undefined || typeof api.callId !== "string" || !api.callId || Number(api.conversationId) !== s.conversationId) {
     throw new Error("Android operation has no stable Pi tool identity");
   }
-  const parts: unknown[] = [scope.ticketId, scope.conversationId, scope.runEpoch, String(api.taskId), api.callId, action, deviceId];
-  if (options?.stageForUser) parts.push("stage_for_user");
+  const parts: unknown[] = [s.ticketId, s.conversationId, s.runEpoch, String(api.taskId), api.callId, action, deviceId, ...(opts?.stageForUser ? ["stage_for_user"] : [])];
   return "android-" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-const parametersFor = (def: AndroidToolDefinition): Schema<AndroidArguments> => unsafe<AndroidArguments>({
+const paramsFor = (def: AndroidToolDefinition): Schema<AndroidArgs> => unsafe<AndroidArgs>({
   ...def.parameters,
   properties: {
     ...def.parameters.properties,
@@ -55,91 +47,73 @@ const parametersFor = (def: AndroidToolDefinition): Schema<AndroidArguments> => 
   additionalProperties: false,
 });
 
-const PRESERVED_TRUNCATED_FIELDS = [
-  "screen", "packageName", "appLabel", "foregroundVerified", "attachment", "attachments",
-  "writeProtectedCategory", "afterScreenError", "secureScreenDetected", "possibleSecureScreen",
-] as const;
+const KEEP_FIELDS = "screen packageName appLabel foregroundVerified attachment attachments writeProtectedCategory afterScreenError secureScreenDetected possibleSecureScreen".split(" ");
+const SCREEN_TOOLS = new Set("android_screen android_tap android_type android_scroll android_key android_tap_xy android_open android_collect android_wait_for android_gesture".split(" "));
 
-function formatOutput(result: AndroidResult, deviceId: string): NonNullable<ToolExecutionResult["output"]> {
-  const encoded = JSON.stringify({ deviceId, ...result });
-  if (encoded.length <= 64_000) return [{ type: "text", text: encoded }];
-  const preserved: Record<string, unknown> = {};
-  if (isRecord(result.data)) {
-    for (const key of PRESERVED_TRUNCATED_FIELDS) if (result.data[key] !== undefined) preserved[key] = result.data[key];
-    if (typeof result.data.text === "string") preserved.text = result.data.text.slice(0, 48_000);
+function formatOut(r: AndroidResult, deviceId: string): NonNullable<ToolExecutionResult["output"]> {
+  const enc = JSON.stringify({ deviceId, ...r });
+  if (enc.length <= 64_000) return [{ type: "text", text: enc }];
+  const keep: Record<string, unknown> = {};
+  if (isRecord(r.data)) {
+    for (const k of KEEP_FIELDS) if (r.data[k] !== undefined) keep[k] = r.data[k];
+    if (typeof r.data.text === "string") keep.text = r.data.text.slice(0, 48_000);
   }
   return [{ type: "text", text: JSON.stringify(compact({
-    deviceId, version: result.version, operationId: result.operationId, ticketId: result.ticketId,
-    runEpoch: result.runEpoch, action: result.action, status: result.status, error: result.error, truncated: true,
-    data: Object.keys(preserved).length ? preserved : JSON.stringify(result.data ?? null).slice(0, 56_000),
+    deviceId, version: r.version, operationId: r.operationId, ticketId: r.ticketId, runEpoch: r.runEpoch,
+    action: r.action, status: r.status, error: r.error, truncated: true,
+    data: Object.keys(keep).length ? keep : JSON.stringify(r.data ?? null).slice(0, 56_000),
   })) }];
 }
 
-const SCREEN_BEARING_TOOLS = new Set([
-  "android_screen", "android_tap", "android_type", "android_scroll", "android_key",
-  "android_tap_xy", "android_open", "android_collect", "android_wait_for", "android_gesture",
-]);
-
-function foldScreenObj(target: Record<string, unknown>): boolean {
-  let changed = false;
-  const screenId = typeof target.screen === "string" ? target.screen : "?";
-  if (typeof target.text === "string" && target.text.length > 160) {
-    const pkg = typeof target.packageName === "string" && target.packageName ? ` (${target.packageName})` : "";
-    const verdict = typeof target.verdict === "string" && target.verdict ? ` | ${target.verdict}` : "";
-    target.text = `[folded screen ${screenId}${pkg}${verdict}; ${target.text.length} chars omitted]`;
-    changed = true;
+function foldScreen(t: Record<string, unknown>) {
+  let ch = false;
+  const sid = typeof t.screen === "string" ? t.screen : "?";
+  if (typeof t.text === "string" && t.text.length > 160) {
+    const pkg = typeof t.packageName === "string" && t.packageName ? ` (${t.packageName})` : "";
+    const v = typeof t.verdict === "string" && t.verdict ? ` | ${t.verdict}` : "";
+    t.text = `[folded screen ${sid}${pkg}${v}; ${t.text.length} chars omitted]`; ch = true;
   }
-  if (typeof target.currentScreen === "string" && target.currentScreen.length > 160) {
-    target.currentScreen = `[folded recovery screen ${screenId}; ${target.currentScreen.length} chars omitted]`;
-    changed = true;
+  if (typeof t.currentScreen === "string" && t.currentScreen.length > 160) {
+    t.currentScreen = `[folded recovery screen ${sid}; ${t.currentScreen.length} chars omitted]`; ch = true;
   }
-  return changed;
+  return ch;
 }
 
-export function foldAndroidScreenMessages(messages: readonly Message[]): readonly Message[] | undefined {
-  const indices: number[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i] as { role?: string; toolName?: string };
-    if (m.role === "toolResult" && typeof m.toolName === "string" && SCREEN_BEARING_TOOLS.has(m.toolName)) indices.push(i);
-  }
-  if (indices.length <= 2) return undefined;
-  const foldSet = new Set(indices.slice(0, -2));
-  let anyChanged = false;
-  const next = messages.map((message, idx) => {
-    if (!foldSet.has(idx)) return message;
-    const rawMsg = message as unknown as Record<string, unknown>;
-    if (!Array.isArray(rawMsg.content)) return message;
-    let msgChanged = false;
-    const nextContent: Array<Record<string, unknown>> = [];
-    for (const entry of rawMsg.content) {
-      if (!isRecord(entry)) { nextContent.push(entry as Record<string, unknown>); continue; }
-      if (entry.type === "image") { msgChanged = true; continue; }
-      if (entry.type === "text" && typeof entry.text === "string") {
+export function foldAndroidScreenMessages(msgs: readonly Message[]): readonly Message[] | undefined {
+  const idxs = msgs.flatMap((m, i) => ((m as { role?: string; toolName?: string }).role === "toolResult" && SCREEN_TOOLS.has((m as { toolName?: string }).toolName ?? "") ? [i] : []));
+  if (idxs.length <= 2) return undefined;
+  const foldSet = new Set(idxs.slice(0, -2));
+  let any = false;
+  const next = msgs.map((msg, i) => {
+    const raw = msg as unknown as Record<string, unknown>;
+    if (!foldSet.has(i) || !Array.isArray(raw.content)) return msg;
+    let ch = false;
+    const content: Record<string, unknown>[] = [];
+    for (const e of raw.content) {
+      if (!isRecord(e)) { content.push(e as Record<string, unknown>); continue; }
+      if (e.type === "image") { ch = true; continue; }
+      if (e.type === "text" && typeof e.text === "string") {
         try {
-          const parsed = JSON.parse(entry.text) as Record<string, unknown>;
-          if (isRecord(parsed) && isRecord(parsed.data)) {
-            const data = { ...parsed.data };
-            let dataChanged = foldScreenObj(data);
+          const p = JSON.parse(e.text) as Record<string, unknown>;
+          if (isRecord(p) && isRecord(p.data)) {
+            const d = { ...p.data }; let dc = foldScreen(d);
             for (const sub of ["afterScreen", "screen"] as const) {
-              if (isRecord(data[sub])) {
-                const copy = { ...(data[sub] as Record<string, unknown>) };
-                if (foldScreenObj(copy)) { data[sub] = copy; dataChanged = true; }
-              }
+              if (isRecord(d[sub])) { const c = { ...(d[sub] as Record<string, unknown>) }; if (foldScreen(c)) { d[sub] = c; dc = true; } }
             }
-            if (dataChanged) { msgChanged = true; nextContent.push({ ...entry, text: JSON.stringify({ ...parsed, data }) }); continue; }
+            if (dc) { ch = true; content.push({ ...e, text: JSON.stringify({ ...p, data: d }) }); continue; }
           }
-        } catch { /* Non-JSON block; keep verbatim. */ }
+        } catch { /* Non-JSON block. */ }
       }
-      nextContent.push(entry);
+      content.push(e);
     }
-    if (!msgChanged) return message;
-    anyChanged = true;
-    return { ...rawMsg, content: nextContent.length ? nextContent : [{ type: "text", text: "[folded android screen]" }] } as unknown as Message;
+    if (!ch) return msg;
+    any = true;
+    return { ...raw, content: content.length ? content : [{ type: "text", text: "[folded android screen]" }] } as unknown as Message;
   });
-  return anyChanged ? next : undefined;
+  return any ? next : undefined;
 }
 
-const ANDROID_SEARCH_KEYWORDS: Partial<Record<AndroidAction, string>> = {
+const KEYWORDS: Partial<Record<AndroidAction, string>> = {
   screen: "read screen observe screenshot image ui 读取屏幕 观察界面 截屏 截图",
   tap: "click press button element long press 点击 按钮 长按 轻触",
   type: "input text keyboard search submit 输入文字 打字 填表 搜索 提交",
@@ -206,83 +180,74 @@ const ANDROID_SEARCH_KEYWORDS: Partial<Record<AndroidAction, string>> = {
   notify: "send local phone alert 发送手机本地提醒通知",
 };
 
-export function createAndroidTools(options: AndroidToolsOptions) {
+export function createAndroidTools(opts: AndroidToolsOptions) {
   return ANDROID_TOOL_CATALOG.map((def) => {
-    const parameters = parametersFor(def), valid = compile(parameters), kw = ANDROID_SEARCH_KEYWORDS[def.action];
+    const parameters = paramsFor(def), valid = compile(parameters), kw = KEYWORDS[def.action];
     return defineTool({
-      name: def.name,
-      description: kw ? `${def.description} (${kw})` : def.description,
-      parameters,
-      ...(def.deferred ? { deferred: true as const } : {}),
-      replay: def.mutating ? "unsafe" : "safe",
-      execute: async (input, api, context) => {
+      name: def.name, description: kw ? `${def.description} (${kw})` : def.description, parameters,
+      ...(def.deferred ? { deferred: true as const } : {}), replay: def.mutating ? "unsafe" : "safe",
+      execute: async (input, api, ctx) => {
         if (!valid.check(input)) throw new Error("Android 工具参数无效；请使用当前工具定义及最新观察。");
-        const { device_id: selectedDevice, stage_for_user: rawStage, ...rawArgs } = input;
-        const stageForUser = def.action === "screen" && rawStage === true;
-        let args: Record<string, unknown> = stageForUser ? { ...rawArgs, image: true, ...(rawArgs.marks === undefined ? { marks: false } : {}) } : rawArgs;
+        const { device_id: selDev, stage_for_user: rawStage, ...rawArgs } = input;
+        const stage = def.action === "screen" && rawStage === true;
+        let args: Record<string, unknown> = stage ? { ...rawArgs, image: true, ...(rawArgs.marks === undefined ? { marks: false } : {}) } : rawArgs;
         if (!isAndroidArgs(def.action, args)) throw new Error("Android 工具参数无效。");
-        const scope = await options.scope(api), deviceIds = [...new Set(scope.deviceIds)];
-        const deviceId = selectedDevice ?? (deviceIds.length === 1 ? deviceIds[0] : undefined);
-        if (!deviceId || !deviceIds.includes(deviceId)) throw new Error("只能操作本任务已获准的手机；多目标任务请填写 device_id。");
+        const scope = await opts.scope(api), devIds = [...new Set(scope.deviceIds)];
+        const deviceId = selDev ?? (devIds.length === 1 ? devIds[0] : undefined);
+        if (!deviceId || !devIds.includes(deviceId)) throw new Error("只能操作本任务已获准的手机；多目标任务请填写 device_id。");
         if (scope.readOnly && androidOperationPolicy(def.action, args).mutating) throw new Error("当前角色只读，不能执行此手机操作。");
-        const assertReady = async () => { await scope.assertActive(); context.abortSignal?.throwIfAborted(); };
-        await assertReady();
+        const check = async () => { await scope.assertActive(); ctx.abortSignal?.throwIfAborted(); };
+        await check();
         if (def.action === "audio_transcribe" && (args.audioRef !== undefined || args.filePath !== undefined)) {
-          if (!options.resolveInput) throw new Error("音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
-          args = await options.resolveInput({ ...scope, deviceId }, def.action, args);
+          if (!opts.resolveInput) throw new Error("音频附件需要当前Hub验证资源归属，不能直接访问文件路径。");
+          args = await opts.resolveInput({ ...scope, deviceId }, def.action, args);
           if (!isAndroidArgs(def.action, args)) throw new Error("音频附件引用无效。");
-          await assertReady();
+          await check();
         }
-        let supportsImages: boolean | undefined;
-        const canSeeImages = async () => {
-          if (supportsImages !== undefined) return supportsImages;
-          const agent = await api.agent(context);
-          return (supportsImages = Boolean(agent.model && api.models.getModel(agent.model.provider, agent.model.modelId)?.input.includes("image")));
+        let imgOk: boolean | undefined;
+        const canSeeImg = async () => {
+          if (imgOk !== undefined) return imgOk;
+          const m = (await api.agent(ctx)).model;
+          return (imgOk = Boolean(m && api.models.getModel(m.provider, m.modelId)?.input.includes("image")));
         };
-        if (def.action === "screen" && args.image === true && !stageForUser && !await canSeeImages()) {
+        if (def.action === "screen" && args.image === true && !stage && !await canSeeImg()) {
           throw new Error("当前模型不支持图片，请省略 image 或传 image=false 使用紧凑语义文本观察屏幕；如需截取手机画面直接交付给用户，请传 stage_for_user=true。");
         }
-        const candidate: AndroidRequest = {
-          version: 1, hubId: options.hubId(), deviceId, ticketId: scope.ticketId, conversationId: scope.conversationId, runEpoch: scope.runEpoch,
-          operationId: androidOperationId(scope, api, def.action, deviceId, stageForUser ? { stageForUser: true } : undefined),
+        const cand: AndroidRequest = {
+          version: 1, hubId: opts.hubId(), deviceId, ticketId: scope.ticketId, conversationId: scope.conversationId, runEpoch: scope.runEpoch,
+          operationId: androidOperationId(scope, api, def.action, deviceId, stage ? { stageForUser: true } : undefined),
           action: def.action, args, deadline: api.now() + 120_000,
         };
-        const req = await api.memo("kulo.android.intent", candidate as unknown as JsonObject, context) as unknown as AndroidRequest;
-        if (!isAndroidRequest(req) || req.operationId !== candidate.operationId || req.hubId !== candidate.hubId || req.deviceId !== deviceId ||
+        const req = await api.memo("kulo.android.intent", cand as unknown as JsonObject, ctx) as unknown as AndroidRequest;
+        if (!isAndroidRequest(req) || req.operationId !== cand.operationId || req.hubId !== cand.hubId || req.deviceId !== deviceId ||
             req.ticketId !== scope.ticketId || req.runEpoch !== scope.runEpoch || req.conversationId !== scope.conversationId ||
-            req.action !== def.action || !equal(req.args, args)) {
-          throw new Error("Android 操作意图已改变，旧调用不能扩大授权或重新执行。");
-        }
+            req.action !== def.action || !equal(req.args, args)) throw new Error("Android 操作意图已改变，旧调用不能扩大授权或重新执行。");
         if (req.deadline <= api.now()) throw new Error("Android 操作已超过原始期限；先重新观察，不能延长期限重放动作。");
-        await assertReady();
-        const result = await options.execute(deviceId, req, context.abortSignal);
-        if (!isAndroidResult(result, req)) throw new Error("Android 操作回执与当前任务不匹配。");
-        await assertReady();
-        const content = formatOutput(result, deviceId);
-        if (result.status === "completed" && options.resolveAssets) {
-          const images = await canSeeImages();
-          const resolved = await options.resolveAssets({ ...scope, deviceId, supportsImages: images, ...(stageForUser ? { stageForUser: true } : {}) }, result);
-          const mediaItems = Array.isArray(resolved) ? resolved : resolved.images;
-          const stagedAssets = Array.isArray(resolved) ? [] : resolved.stagedAssets;
-          content.push(...mediaItems.filter((item) => item.type !== "image" || images));
-          if (stagedAssets.length) content.push({ type: "text", text: JSON.stringify({ stagedForUser: true, stagedAssets }) });
+        await check();
+        const res = await opts.execute(deviceId, req, ctx.abortSignal);
+        if (!isAndroidResult(res, req)) throw new Error("Android 操作回执与当前任务不匹配。");
+        await check();
+        const out = formatOut(res, deviceId);
+        if (res.status === "completed" && opts.resolveAssets) {
+          const images = await canSeeImg();
+          const resolved = await opts.resolveAssets({ ...scope, deviceId, supportsImages: images, ...(stage ? { stageForUser: true } : {}) }, res);
+          const media = Array.isArray(resolved) ? resolved : resolved.images, staged = Array.isArray(resolved) ? [] : resolved.stagedAssets;
+          out.push(...media.filter((i) => i.type !== "image" || images));
+          if (staged.length) out.push({ type: "text", text: JSON.stringify({ stagedForUser: true, stagedAssets: staged }) });
         }
-        await assertReady();
-        return { output: content, ...(result.status === "completed" ? {} : { isError: true }) };
+        await check();
+        return { output: out, ...(res.status === "completed" ? {} : { isError: true }) };
       },
     });
   });
 }
 
-export function createAndroidToolsExtension(options: AndroidToolsOptions) {
-  return defineExtension({
-    name: "kulo-android",
-    tools: createAndroidTools(options),
-    hooks: [hook(GenerationTask, { beforeRequest: (req) => { const m = foldAndroidScreenMessages(req.messages); return m ? { messages: m } : undefined; } })],
-  });
-}
+export const createAndroidToolsExtension = (opts: AndroidToolsOptions) => defineExtension({
+  name: "kulo-android", tools: createAndroidTools(opts),
+  hooks: [hook(GenerationTask, { beforeRequest: (req) => { const m = foldAndroidScreenMessages(req.messages); return m ? { messages: m } : undefined; } })],
+});
 
-const deferredTierExtension = (name: string, tools: readonly string[]) =>
-  defineExtension({ name, wraps: tools.map((tool) => ({ tool, wrap: (reg: ToolRegistration): ToolRegistration => ({ ...reg, deferred: true }) })) });
-export const createComputerMixedAndroidTierExtension = () => deferredTierExtension("kulo-computer-mixed-android-tier", ANDROID_INITIAL_TOOLS);
-export const createReadOnlyAndroidTierExtension = () => deferredTierExtension("kulo-readonly-android-tier", ANDROID_INITIAL_ACTION_TOOLS);
+const deferredTier = (name: string, tools: readonly string[]) =>
+  defineExtension({ name, wraps: tools.map((tool) => ({ tool, wrap: (r: ToolRegistration): ToolRegistration => ({ ...r, deferred: true }) })) });
+export const createComputerMixedAndroidTierExtension = () => deferredTier("kulo-computer-mixed-android-tier", ANDROID_INITIAL_TOOLS);
+export const createReadOnlyAndroidTierExtension = () => deferredTier("kulo-readonly-android-tier", ANDROID_INITIAL_ACTION_TOOLS);

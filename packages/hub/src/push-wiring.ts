@@ -13,241 +13,195 @@ import { createPushOutboundRequester, validatePushOutboundTarget, type PushOutbo
 import { PushPrivacyTracker } from "./push-privacy.js";
 import { RecentDedupeCache } from "./push-vault-store.js";
 
-const EVENT_TTL_MS = 5 * 60_000;
-type PushListener = Parameters<NonNullable<ApnsRuntimeOptions["subscribe"]>>[0];
+const TTL = 5 * 60_000;
 type Listener = number | Pick<Server, "address"> | (() => number | undefined) | undefined;
 type TargetEdit = Extract<PushChannelUpdateRequest, { type: string }>;
 
 export interface PushConfigUpdate { updatedAt: number; pushRelayEnabled: boolean; directReady: boolean }
 export interface PushCoordinatorOptions {
   apnsRuntime: ApnsPushRuntime; channelsRuntime: PushChannelsRuntime; privacyTracker: PushPrivacyTracker;
-  subscribe(listener: PushListener): () => void;
-  isHandoverBarrierActive(): boolean;
-  broadcastPushConfigUpdated(update: PushConfigUpdate): void;
-  now?: () => number; fallbackSoftTimeoutMs?: number;
+  subscribe: NonNullable<ApnsRuntimeOptions["subscribe"]>; isHandoverBarrierActive(): boolean;
+  broadcastPushConfigUpdated(update: PushConfigUpdate): void; now?: () => number; fallbackSoftTimeoutMs?: number;
 }
 interface PushWiringOptions extends Pick<ApnsRuntimeOptions,
   "stateDir" | "hubId" | "devices" | "getCurrentTicketBoard" | "listTopics" | "getSettings" | "isHandoverBarrierActive"> {
   connectionManager: ApnsRuntimeOptions["connectionManager"] & ApnsRelayStoreOptions["connectionManager"];
-  subscribe: PushCoordinatorOptions["subscribe"];
-  broadcastPushConfigUpdated: PushCoordinatorOptions["broadcastPushConfigUpdated"];
+  subscribe: PushCoordinatorOptions["subscribe"]; broadcastPushConfigUpdated: PushCoordinatorOptions["broadcastPushConfigUpdated"];
   broadcastCloudP2pUpdated?: CloudP2pCoordinatorOptions["broadcastCloudP2pUpdated"];
-  mobileConnector?: CloudP2pCoordinatorOptions["mobileConnector"];
-  ensureMobileConnector?: CloudP2pCoordinatorOptions["ensureMobileConnector"];
-  getClusterEpoch?: CloudP2pCoordinatorOptions["getClusterEpoch"];
-  requireMobileConnector(req: IncomingMessage): void;
-  getInternalListeners(): readonly Listener[];
-  getHubName(): string;
-  onPersist(info?: { vaultChanged?: boolean }): void;
+  mobileConnector?: CloudP2pCoordinatorOptions["mobileConnector"]; ensureMobileConnector?: CloudP2pCoordinatorOptions["ensureMobileConnector"];
+  getClusterEpoch?: CloudP2pCoordinatorOptions["getClusterEpoch"]; requireMobileConnector(req: IncomingMessage): void;
+  getInternalListeners(): readonly Listener[]; getHubName(): string; onPersist(info?: { vaultChanged?: boolean }): void;
 }
 
 const suppressed = (reason: NativeDispatchSummary["reason"]): NativeDispatchSummary =>
   ({ status: "suppressed", reason, attemptedCount: 0, deliveredCount: 0, unknownCount: 0, failedCount: 0 });
-const reportDispatchError = () => { console.warn("Push dispatch could not complete."); };
+const logErr = () => { console.warn("Push dispatch could not complete."); };
 
 export class PushCoordinator {
   readonly #opts: PushCoordinatorOptions;
   readonly #now: () => number;
-  readonly #unsubscribe: () => void;
-  readonly #recent = new RecentDedupeCache(EVENT_TTL_MS);
-  readonly #pendingByCollapse = new Map<string, PushAlertInput>();
+  readonly #unsub: () => void;
+  readonly #recent = new RecentDedupeCache(TTL);
+  readonly #pending = new Map<string, PushAlertInput>();
   readonly #timers = new Set<ReturnType<typeof setTimeout>>();
   #closed = false;
 
   constructor(options: PushCoordinatorOptions) {
     this.#opts = options; this.#now = options.now ?? Date.now;
-    const { apnsRuntime, privacyTracker } = options;
-    const publish = (alert: PushAlertInput) => { void this.dispatchAlert(alert).catch(reportDispatchError); };
-    this.#unsubscribe = options.subscribe({
-      onNotification: (event) => apnsRuntime.handleNotification(event, publish),
-      onTicketDelta: (delta) => {
-        for (const t of delta.upsert) privacyTracker.observeTicket(t);
-        apnsRuntime.handleTicketDelta(delta, publish);
-        for (const { id } of delta.upsert) {
-          if (!privacyTracker.isTicketPrivate(id) && apnsRuntime.hasPrivateTicketProvenance(id)) privacyTracker.markTicketPrivate(id);
-        }
+    const { apnsRuntime: apns, privacyTracker: priv } = options;
+    const pub = (a: PushAlertInput) => { void this.dispatchAlert(a).catch(logErr); };
+    this.#unsub = options.subscribe({
+      onNotification: (e) => apns.handleNotification(e, pub),
+      onTicketDelta: (d) => {
+        for (const t of d.upsert) priv.observeTicket(t);
+        apns.handleTicketDelta(d, pub);
+        for (const { id } of d.upsert) if (!priv.isTicketPrivate(id) && apns.hasPrivateTicketProvenance(id)) priv.markTicketPrivate(id);
       },
       onTopics: (topics) => {
         const named = topics.filter((t) => t.id !== "root");
-        privacyTracker.observeTopics(named);
-        apnsRuntime.handleTopics(topics, publish);
-        for (const { id } of named) {
-          if (!privacyTracker.isTopicPrivate(id) && apnsRuntime.isTopicPrivate(id)) privacyTracker.markTopicPrivate(id);
-        }
+        priv.observeTopics(named); apns.handleTopics(topics, pub);
+        for (const { id } of named) if (!priv.isTopicPrivate(id) && apns.isTopicPrivate(id)) priv.markTopicPrivate(id);
       },
-      onTopicView: (id, messages, live) => {
-        if (id !== "root") privacyTracker.observeTopicView(id, messages, live);
-        if (apnsRuntime.handleTopicView(id, messages, live) && id !== "root" && !privacyTracker.isTopicPrivate(id)) {
-          privacyTracker.markTopicPrivate(id);
-        }
+      onTopicView: (id, msgs, live) => {
+        if (id !== "root") priv.observeTopicView(id, msgs, live);
+        if (apns.handleTopicView(id, msgs, live) && id !== "root" && !priv.isTopicPrivate(id)) priv.markTopicPrivate(id);
       },
     });
   }
 
-  notifyPushConfigUpdated(): void {
-    if (this.#closed) return;
-    this.#opts.broadcastPushConfigUpdated({
-      updatedAt: this.#now(), pushRelayEnabled: this.#opts.apnsRuntime.store.relayStore.enabled, directReady: false,
-    });
+  notifyPushConfigUpdated() {
+    if (!this.#closed) this.#opts.broadcastPushConfigUpdated({ updatedAt: this.#now(), pushRelayEnabled: this.#opts.apnsRuntime.store.relayStore.enabled, directReady: false });
   }
 
-  #active(alert: PushAlertInput): boolean {
-    return !this.#closed && !this.#opts.isHandoverBarrierActive() && this.#now() - alert.createdAt <= EVENT_TTL_MS;
+  #active(a: PushAlertInput) { return !this.#closed && !this.#opts.isHandoverBarrierActive() && this.#now() - a.createdAt <= TTL; }
+
+  #capturePrivacy(a: PushAlertInput): PushChannelAlert {
+    const p = this.#opts.privacyTracker, dst = a.destination;
+    const dstPriv = dst.kind === "task" ? p.isTicketPrivate(dst.ticketId) : p.isTopicPrivate(dst.topicId);
+    const contentPriv = a.explicitPrivateContext || p.mentionsHealth(a.title, a.subtitle, a.summary);
+    if (dst.kind === "task" && contentPriv && !dstPriv) p.markTicketPrivate(dst.ticketId);
+    return { ...a, privateContext: Boolean(a.privateContext || contentPriv || dstPriv) };
   }
 
-  #capturePrivacy(alert: PushAlertInput): PushChannelAlert {
-    const { privacyTracker } = this.#opts, dst = alert.destination;
-    const dstPriv = dst.kind === "task" ? privacyTracker.isTicketPrivate(dst.ticketId) : privacyTracker.isTopicPrivate(dst.topicId);
-    const contentPriv = alert.explicitPrivateContext || privacyTracker.mentionsHealth(alert.title, alert.subtitle, alert.summary);
-    if (dst.kind === "task" && contentPriv && !dstPriv) privacyTracker.markTicketPrivate(dst.ticketId);
-    return { ...alert, privateContext: Boolean(alert.privateContext || contentPriv || dstPriv) };
-  }
-
-  async dispatchAlert(alert: PushAlertInput): Promise<NativeDispatchSummary> {
+  async dispatchAlert(a: PushAlertInput): Promise<NativeDispatchSummary> {
     if (this.#closed || this.#opts.isHandoverBarrierActive()) return suppressed("handover");
     const now = this.#now();
-    if (now - alert.createdAt > EVENT_TTL_MS) return suppressed("expired");
+    if (now - a.createdAt > TTL) return suppressed("expired");
     this.#recent.pruneExpired(now);
-    const keys = alert.dedupeKey ? [alert.eventId, alert.dedupeKey] : [alert.eventId];
-    const duplicate = this.#recent.hasAny(keys, now);
+    const keys = a.dedupeKey ? [a.eventId, a.dedupeKey] : [a.eventId], dup = this.#recent.hasAny(keys, now);
     this.#recent.record(keys, now, true);
-    if (duplicate) return suppressed("duplicate");
-
-    const { apnsRuntime, channelsRuntime } = this.#opts;
-    const foreground = apnsRuntime.isAnyMobileForeground();
-    if (foreground && !alert.breakthrough) return suppressed("foreground");
-
-    const channelAlert = this.#capturePrivacy(alert);
-    const sendCh = (mode: "always_offline" | "fallback_when_no_apns") =>
-      channelsRuntime.dispatchAlert(channelAlert, { triggerModes: [mode] }).catch(reportDispatchError);
-    const parallel = !foreground && !alert.test ? sendCh("always_offline") : undefined;
-    let fallback: ReturnType<typeof sendCh> | undefined, nativeSettled = false, vetoed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    this.#pendingByCollapse.set(alert.collapseId, alert);
-
-    const clearTimer = () => { if (timer !== undefined) { clearTimeout(timer); this.#timers.delete(timer); timer = undefined; } };
-    const sendFallback = (checkRead: boolean) => {
-      if (fallback || vetoed || alert.test || !this.#active(alert) ||
-          this.#pendingByCollapse.get(alert.collapseId) !== alert || apnsRuntime.isAnyMobileForeground()) return;
-      if (checkRead && !apnsRuntime.hasUnreadEligibleDevice(alert)) return;
+    if (dup) return suppressed("duplicate");
+    const { apnsRuntime: apns, channelsRuntime: ch } = this.#opts, fg = apns.isAnyMobileForeground();
+    if (fg && !a.breakthrough) return suppressed("foreground");
+    const chAlert = this.#capturePrivacy(a);
+    const sendCh = (m: "always_offline" | "fallback_when_no_apns") => ch.dispatchAlert(chAlert, { triggerModes: [m] }).catch(logErr);
+    const parallel = !fg && !a.test ? sendCh("always_offline") : undefined;
+    let fallback: ReturnType<typeof sendCh> | undefined, settled = false, vetoed = false, timer: ReturnType<typeof setTimeout> | undefined;
+    this.#pending.set(a.collapseId, a);
+    const clearT = () => { if (timer !== undefined) { clearTimeout(timer); this.#timers.delete(timer); timer = undefined; } };
+    const sendFb = (checkRead: boolean) => {
+      if (fallback || vetoed || a.test || !this.#active(a) || this.#pending.get(a.collapseId) !== a || apns.isAnyMobileForeground()) return;
+      if (checkRead && !apns.hasUnreadEligibleDevice(a)) return;
       fallback = sendCh("fallback_when_no_apns");
     };
-    const progress = (r: NativeDispatchSummary) => {
-      if (r.deliveredCount || r.unknownCount || r.status === "suppressed") { vetoed = true; clearTimer(); }
-    };
-    if (!alert.test) void channelsRuntime.ready.then(() => {
-      if (nativeSettled || vetoed || !this.#active(alert)) return;
-      const hasFallback = channelsRuntime.store.listViews().some((c) => c.enabled &&
-        c.triggerMode === "fallback_when_no_apns" && (c.categories === null || c.categories.includes(alert.category)));
-      if (!hasFallback) return;
-      timer = setTimeout(() => { clearTimer(); sendFallback(true); }, Math.max(0, now + (this.#opts.fallbackSoftTimeoutMs ?? 12_000) - this.#now()));
+    if (!a.test) void ch.ready.then(() => {
+      if (settled || vetoed || !this.#active(a) || !ch.store.listViews().some((c) => c.enabled && c.triggerMode === "fallback_when_no_apns" && (c.categories === null || c.categories.includes(a.category)))) return;
+      timer = setTimeout(() => { clearT(); sendFb(true); }, Math.max(0, now + (this.#opts.fallbackSoftTimeoutMs ?? 12_000) - this.#now()));
       timer.unref?.(); this.#timers.add(timer);
-    }).catch(reportDispatchError);
-
+    }).catch(logErr);
     let summary: NativeDispatchSummary;
     try {
-      summary = await apnsRuntime.dispatchAlert(alert, progress);
-      if (summary.status === "no_ready_device") sendFallback(false);
-      else if (summary.status === "all_failed") sendFallback(true);
-    } finally {
-      nativeSettled = true; clearTimer();
-      if (this.#pendingByCollapse.get(alert.collapseId) === alert) this.#pendingByCollapse.delete(alert.collapseId);
-    }
+      summary = await apns.dispatchAlert(a, (r) => { if (r.deliveredCount || r.unknownCount || r.status === "suppressed") { vetoed = true; clearT(); } });
+      if (summary.status === "no_ready_device") sendFb(false); else if (summary.status === "all_failed") sendFb(true);
+    } finally { settled = true; clearT(); if (this.#pending.get(a.collapseId) === a) this.#pending.delete(a.collapseId); }
     await Promise.all([parallel, fallback]);
     return summary;
   }
 
-  close(): void {
+  close() {
     if (this.#closed) return;
-    this.#closed = true; this.#unsubscribe();
+    this.#closed = true; this.#unsub();
     for (const t of this.#timers) clearTimeout(t);
-    this.#timers.clear(); this.#recent.clear(); this.#pendingByCollapse.clear();
+    this.#timers.clear(); this.#recent.clear(); this.#pending.clear();
   }
 }
 
-function listenerPorts(listeners: readonly Listener[]): Set<number> {
+function listenerPorts(listeners: readonly Listener[]) {
   const ports = new Set<number>();
   for (const entry of listeners) {
-    let listener: number | Pick<Server, "address"> | undefined;
+    let l: number | Pick<Server, "address"> | undefined;
     if (typeof entry === "function") {
-      try { listener = entry(); }
-      catch (err) {
-        if (err instanceof DeviceConnectionError && err.code === "connector_listener_state_invalid") continue;
-        throw err;
-      }
-    } else listener = entry;
-    if (typeof listener === "number") ports.add(listener);
-    else { const addr = listener?.address(); if (addr && typeof addr === "object") ports.add(addr.port); }
+      try { l = entry(); } catch (e) { if (e instanceof DeviceConnectionError && e.code === "connector_listener_state_invalid") continue; throw e; }
+    } else l = entry;
+    if (typeof l === "number") ports.add(l); else { const a = l?.address(); if (a && typeof a === "object") ports.add(a.port); }
   }
   return ports;
 }
 
-function changedOutboundUrl(edit: TargetEdit, savedOrigin?: string): string | undefined {
-  if (edit.type === "webhook") return edit.url;
-  const origin = edit.serverOrigin ?? savedOrigin;
-  if (edit.type === "bark") return origin && (edit.serverOrigin || edit.deviceKey) ? new URL("/push", origin).href : undefined;
-  return edit.serverOrigin || edit.topic ? origin : undefined;
-}
+const changedUrl = (e: TargetEdit, saved?: string) => e.type === "webhook" ? e.url
+  : e.type === "bark" ? ((e.serverOrigin ?? saved) && (e.serverOrigin || e.deviceKey) ? new URL("/push", e.serverOrigin ?? saved).href : undefined)
+    : (e.serverOrigin || e.topic ? (e.serverOrigin ?? saved) : undefined);
 
 class GuardedPushChannelsStore extends PushChannelsStore {
-  constructor(options: PushChannelsStoreOptions, private readonly guard: PushOutboundGuardOptions) { super(options); }
-  async #check(url: string | undefined): Promise<void> {
+  constructor(opts: PushChannelsStoreOptions, private readonly guard: PushOutboundGuardOptions) { super(opts); }
+  async #check(url?: string) {
     if (url === undefined) return;
-    const target = await validatePushOutboundTarget(url, this.guard);
-    if (!target.ok) {
-      throw new PushChannelStoreError(400, target.code === "outbound_blocked" ? target.code : "invalid_target", "推送目标无法通过出站地址校验。");
-    }
+    const t = await validatePushOutboundTarget(url, this.guard);
+    if (!t.ok) throw new PushChannelStoreError(400, t.code === "outbound_blocked" ? t.code : "invalid_target", "推送目标无法通过出站地址校验。");
   }
-  override async createChannel(input: PushChannelCreateRequest) { await this.#check(changedOutboundUrl(input)); return super.createChannel(input); }
+  override async createChannel(input: PushChannelCreateRequest) { await this.#check(changedUrl(input)); return super.createChannel(input); }
   override async updateChannel(id: string, patch: PushChannelUpdateRequest) {
-    if ("type" in patch) {
-      await this.ready;
-      const cur = this.getView(id);
-      if (cur?.type === patch.type) await this.#check(changedOutboundUrl(patch, cur.endpointSummary));
-    }
+    if ("type" in patch) { await this.ready; const cur = this.getView(id); if (cur?.type === patch.type) await this.#check(changedUrl(patch, cur.endpointSummary)); }
     return super.updateChannel(id, patch);
   }
 }
 
-export function createPushWiring(options: PushWiringOptions) {
-  const { stateDir, connectionManager, onPersist, isHandoverBarrierActive, subscribe, broadcastPushConfigUpdated } = options;
-  const shared = { stateDir, connectionManager, onPersist };
-  const privacyTracker = new PushPrivacyTracker({ stateDir, onPersist: () => onPersist({ vaultChanged: false }) });
+export function createPushWiring(o: PushWiringOptions) {
+  const shared = { stateDir: o.stateDir, connectionManager: o.connectionManager, onPersist: o.onPersist };
+  const privacyTracker = new PushPrivacyTracker({ stateDir: o.stateDir, onPersist: () => o.onPersist({ vaultChanged: false }) });
   const apnsRuntime = new ApnsPushRuntime({
-    ...shared, relayStore: new ApnsRelayStore(shared), privacy: privacyTracker, hubId: options.hubId,
-    devices: options.devices, getCurrentTicketBoard: options.getCurrentTicketBoard,
-    listTopics: options.listTopics, getSettings: options.getSettings, isHandoverBarrierActive,
+    ...shared, relayStore: new ApnsRelayStore(shared), privacy: privacyTracker, hubId: o.hubId, devices: o.devices,
+    getCurrentTicketBoard: o.getCurrentTicketBoard, listTopics: o.listTopics, getSettings: o.getSettings, isHandoverBarrierActive: o.isHandoverBarrierActive,
   });
-  const outboundGuard = { getForbiddenSelfPorts: () => listenerPorts(options.getInternalListeners()) };
+  const guard = { getForbiddenSelfPorts: () => listenerPorts(o.getInternalListeners()) };
   const channelsRuntime = new PushChannelsRuntime({
-    store: new GuardedPushChannelsStore(shared, outboundGuard), requester: createPushOutboundRequester(outboundGuard),
-    privacy: privacyTracker, getGlobalContentPreview: () => apnsRuntime.store.getContentPreview(),
-    getHubName: options.getHubName, redact: (t) => connectionManager.redact(t), isHandoverBarrierActive,
+    store: new GuardedPushChannelsStore(shared, guard), requester: createPushOutboundRequester(guard), privacy: privacyTracker,
+    getGlobalContentPreview: () => apnsRuntime.store.getContentPreview(), getHubName: o.getHubName,
+    redact: (t) => o.connectionManager.redact(t), isHandoverBarrierActive: o.isHandoverBarrierActive,
   });
-  const coordinator = new PushCoordinator({ apnsRuntime, channelsRuntime, privacyTracker, subscribe, isHandoverBarrierActive, broadcastPushConfigUpdated });
+  const coordinator = new PushCoordinator({
+    apnsRuntime, channelsRuntime, privacyTracker, subscribe: o.subscribe,
+    isHandoverBarrierActive: o.isHandoverBarrierActive, broadcastPushConfigUpdated: o.broadcastPushConfigUpdated,
+  });
   const cloudP2p = new CloudP2pCoordinator({
-    ...shared, hubId: options.hubId, mobileConnector: options.mobileConnector, ensureMobileConnector: options.ensureMobileConnector,
-    getClusterEpoch: options.getClusterEpoch, isHandoverBarrierActive, broadcastCloudP2pUpdated: options.broadcastCloudP2pUpdated,
+    ...shared, hubId: o.hubId, mobileConnector: o.mobileConnector, ensureMobileConnector: o.ensureMobileConnector,
+    getClusterEpoch: o.getClusterEpoch, isHandoverBarrierActive: o.isHandoverBarrierActive,
+    broadcastCloudP2pUpdated: o.broadcastCloudP2pUpdated,
   });
   const mobileTestRequests = new Map<string, number>();
-  const apnsDeps = { runtime: apnsRuntime, requireMobileConnector: options.requireMobileConnector, mobileTestRequests, onConfigUpdated: () => coordinator.notifyPushConfigUpdated() };
-  const cloudP2pDeps = { coordinator: cloudP2p, requireMobileConnector: options.requireMobileConnector };
-  const channelDeps = { runtime: channelsRuntime, assertOwnerAccess: assertDesktopOrHostOwner, canManagePushCredentials: (ctx: PushChannelRouteContext) => ctx.authority.hasSecureOwnerTransport };
-
+  const apnsDeps = {
+    runtime: apnsRuntime, requireMobileConnector: o.requireMobileConnector,
+    mobileTestRequests, onConfigUpdated: () => coordinator.notifyPushConfigUpdated(),
+  };
+  const p2pDeps = { coordinator: cloudP2p, requireMobileConnector: o.requireMobileConnector };
+  const chDeps = {
+    runtime: channelsRuntime, assertOwnerAccess: assertDesktopOrHostOwner,
+    canManagePushCredentials: (ctx: PushChannelRouteContext) => ctx.authority.hasSecureOwnerTransport,
+  };
   return {
     apnsRuntime, channelsRuntime, coordinator, privacyTracker, cloudP2p,
-    async handlePushRoutes(ctx: PushChannelRouteContext): Promise<boolean> {
-      return await handleApnsRoutes(ctx, apnsDeps) || await handleCloudP2pRoutes(ctx, cloudP2pDeps) || handlePushChannelRoutes(ctx, channelDeps);
+    async handlePushRoutes(ctx: PushChannelRouteContext) {
+      return await handleApnsRoutes(ctx, apnsDeps) || await handleCloudP2pRoutes(ctx, p2pDeps) || handlePushChannelRoutes(ctx, chDeps);
     },
-    async reloadFromDisk(): Promise<void> {
+    async reloadFromDisk() {
       privacyTracker.reloadFromDisk();
       await Promise.all([apnsRuntime.reloadFromDisk(), channelsRuntime.reloadFromDisk(), cloudP2p.reloadFromDisk()]);
     },
-    async onDeviceRemoved(id: string): Promise<void> {
+    async onDeviceRemoved(id: string) {
       mobileTestRequests.delete(id);
       await Promise.all([apnsRuntime.onDeviceRemoved(id), cloudP2p.onDeviceRemoved(id)]);
     },
-    close(): void {
+    close() {
       coordinator.close(); cloudP2p.close(); apnsRuntime.close(); channelsRuntime.close(); mobileTestRequests.clear();
     },
   };
