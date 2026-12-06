@@ -6,27 +6,21 @@
   gap: var(--kulo-space-6);
 }
 
-.kulo-connection-group {
+.kulo-connection-group,
+.kulo-connection-copy {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: var(--kulo-space-4);
 }
+
+.kulo-connection-group { gap: var(--kulo-space-4); }
+.kulo-connection-copy { flex: 1; align-items: flex-start; gap: var(--kulo-space-1); }
 
 .kulo-connection-name {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: var(--kulo-control-gap);
-}
-
-.kulo-connection-copy {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--kulo-space-1);
 }
 
 .kulo-connection-icon {
@@ -41,18 +35,3 @@
   background: var(--surface-secondary);
   color: var(--foreground);
 }
-
-.kulo-connection-icon--messages { background: #32bc52; color: white; }
-.kulo-connection-icon--mail { background: #1888ef; color: white; }
-.kulo-connection-icon--github { background: var(--foreground); color: var(--background); }
-.kulo-connection-icon--figma { background: var(--surface-secondary); }
-.kulo-connection-icon--linear { background: #5e6ad2; color: white; }
-.kulo-connection-icon--notion { background: var(--surface-secondary); color: var(--foreground); }
-.kulo-connection-icon--atlassian { background: #0052cc; color: white; }
-.kulo-connection-icon--sentry { background: #362d59; color: white; }
-.kulo-connection-icon--supabase { background: #1c1c1c; color: #3fcf8e; }
-.kulo-connection-icon--vercel { background: var(--foreground); color: var(--background); }
-.kulo-connection-icon--cloudflare { background: var(--surface-secondary); }
-.kulo-connection-icon--stripe { background: #635bff; color: white; }
-.kulo-connection-icon--context7 { background: #059669; color: white; }
-.kulo-connection-icon--slack { background: var(--surface-secondary); }

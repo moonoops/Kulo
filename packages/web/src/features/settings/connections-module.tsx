@@ -1,620 +1,361 @@
-import { translate as t, useI18n } from "../../kulo-i18n";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Alert, Button, Chip, Dropdown, Label, Spinner, Table, Tabs } from "@heroui/react";
-import { redactSensitiveText, type ConnectionApplicationView, type ConnectionCategory, type ConnectionPrepareRequest, type ConnectionRecordView, type ConnectionWorkspaceSnapshot } from "@kulo/protocol";
+import { Button, Chip, Dropdown, Label, Spinner, Table, Tabs, type ChipProps } from "@heroui/react";
+import { redactSensitiveText as redact } from "@kulo/protocol";
+import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { KuloIcon } from "../../kulo-icon";
+import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest, type AssistantWorkspaceView } from "../../kulo-api";
-import { AssistantAwarenessSection } from "./assistant-awareness-section";
+import { translate as t, useI18n } from "../../kulo-i18n";
+import { KuloIcon } from "../../kulo-icon";
+import { formatRedactedError } from "../../lib/async-hooks";
 import { AppleHealthConfigModal } from "./apple-health-modal";
+import { AssistantAwarenessSection, HomeAssistantConfigModal } from "./assistant-awareness-section";
+import { ComposioAppsModal, ComposioConfigModal, McpOAuthModal } from "./composio-config-modal";
+import { CredentialConfigModal, SshFollowupModal, type CredentialModalKind } from "./connection-followup";
 import { ConnectionIcon } from "./connection-icon";
-import { CredentialConfigModal, type CredentialModalKind } from "./credential-config-modal";
 import { AddAppModal } from "./mcp-add-modal";
-import { McpOAuthModal } from "./mcp-oauth-modal";
-import { ComposioConfigModal } from "./composio-config-modal";
-import { ComposioAppsModal } from "./composio-apps-modal";
-import { HomeAssistantConfigModal } from "./home-assistant-config-modal";
-import { SshFollowupModal } from "./ssh-followup-modal";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import "./connections-module.css";
 
-export type ConnectionPrepare = (fields?: Omit<ConnectionPrepareRequest, "clientId">) => Promise<void>;
+export type ConnectionPrepare = (fields?: Omit<P.ConnectionPrepareRequest, "clientId">) => Promise<void>;
+type ActiveModal =
+  | { kind: "add" | "ha" | "health" }
+  | { kind: "oauth"; c: P.ConnectionRecordView; force: boolean }
+  | { kind: "comp-cfg"; c: P.ConnectionRecordView | null }
+  | { kind: "comp-apps" | "ssh"; c: P.ConnectionRecordView }
+  | { kind: "cred"; mode: "create"; init: CredentialModalKind }
+  | { kind: "cred"; mode: "edit"; c: P.ConnectionRecordView }
+  | { kind: "remove"; id: string; name: string; cat: P.ConnectionCategory; comp?: boolean };
 
-export function connectionStatusLabel(connection: ConnectionRecordView): string {
-  switch (connection.status) {
-    case "verified": return t("可用", "Available");
-    case "incomplete": return t("待补全", "Incomplete");
-    case "error": return t("需要处理", "Needs attention");
-    case "saved": return t("已保存", "Saved");
-  }
-}
+const TABS: ReadonlyArray<readonly [P.ConnectionCategory, string, string]> = [
+  ["app", "应用", "Apps"], ["credential", "凭据", "Credentials"], ["information", "其他", "Other"],
+];
+const PANEL_CLS = "data-[inert=true]:hidden";
+const colCls = (c: string) => `kulo-settings-table-column kulo-settings-table-${c}`;
+const cellCls = (c: string) => `kulo-settings-table-cell kulo-settings-table-${c}`;
+const HA_GUIDE = () => t(
+  "请引导我一步步将米家无损接入 Home Assistant，并说明如何在 Home Assistant 生成长期访问令牌。",
+  "Guide me step-by-step to connect Mi Home to Home Assistant and generate a long-lived access token.",
+);
 
-export function mcpConnectionStatus(connection: ConnectionRecordView): { color: "success" | "warning" | "danger" | "default"; label: string } {
-  if (connection.mcpDisabled) {
-    return { color: "default", label: t("已禁用", "Disabled") };
+export const connectionStatusLabel = (c: P.ConnectionRecordView): string => ({
+  verified: t("可用", "Available"), incomplete: t("待补全", "Incomplete"),
+  error: t("需要处理", "Needs attention"), saved: t("已保存", "Saved"),
+})[c.status];
+
+export function mcpConnectionStatus(c: P.ConnectionRecordView): { color: "success" | "warning" | "danger" | "default"; label: string } {
+  if (c.mcpDisabled) return { color: "default", label: t("已禁用", "Disabled") };
+  if (c.status === "verified") {
+    const n = c.mcpTools?.length;
+    return { color: "success", label: n ? t(`已连接 · ${n} 项工具`, `Connected · ${n} tools`) : t("已连接", "Connected") };
   }
-  if (connection.status === "verified") {
-    return {
-      color: "success",
-      label: connection.mcpTools?.length
-        ? t(`已连接 · ${connection.mcpTools.length} 项工具`, `Connected · ${connection.mcpTools.length} tools`)
-        : t("已连接", "Connected"),
-    };
-  }
-  if (connection.mcpTransport === "http" && connection.mcpAuthMode === "oauth" && !connection.mcpOAuthAuthorized) {
-    return connection.status === "error"
+  if (c.mcpTransport === "http" && c.mcpAuthMode === "oauth" && !c.mcpOAuthAuthorized) {
+    return c.status === "error"
       ? { color: "danger", label: t("需要重新授权", "Re-authorization required") }
       : { color: "warning", label: t("待授权", "Sign in required") };
   }
-  if (connection.status === "error") {
-    return { color: "danger", label: t("需要处理", "Needs attention") };
-  }
-  return { color: "default", label: t("已保存", "Saved") };
+  return c.status === "error" ? { color: "danger", label: t("需要处理", "Needs attention") } : { color: "default", label: t("已保存", "Saved") };
 }
 
-export function connectionAddress(connection: ConnectionRecordView): string {
-  if (connection.kind === "ssh") return connection.host ? `${connection.host}${connection.port && connection.port !== 22 ? `:${connection.port}` : ""}` : "";
-  if (connection.kind === "mcp") {
-    if (connection.mcpTransport === "stdio") return connection.mcpCommand ?? "";
-    let site = connection.url ?? "";
-    if (site) { try { site = new URL(site).host; } catch { /* Preserve incomplete metadata for editing. */ } }
-    return site;
-  }
-  if (connection.kind === "custom" || connection.category === "information") return "";
-  let site = connection.url ?? "";
-  if (site) { try { site = new URL(site).host; } catch { /* Preserve incomplete metadata for editing. */ } }
-  return connection.username || site;
+const urlHost = (url?: string) => (url ? URL.parse(url)?.host ?? url : "");
+
+export function connectionAddress(c: P.ConnectionRecordView): string {
+  if (c.kind === "ssh") return c.host ? `${c.host}${c.port && c.port !== 22 ? `:${c.port}` : ""}` : "";
+  if (c.kind === "mcp") return c.mcpTransport === "stdio" ? (c.mcpCommand ?? "") : urlHost(c.url);
+  if (c.kind === "custom" || c.category === "information") return "";
+  return c.username || urlHost(c.url);
 }
 
-export function connectionCategory(connection: ConnectionRecordView): ConnectionCategory {
-  return connection.category ?? (connection.kind === "app" || connection.kind === "mcp" ? "app" : "credential");
+export const connectionCategory = (c: P.ConnectionRecordView): P.ConnectionCategory =>
+  c.category ?? (c.kind === "app" || c.kind === "mcp" ? "app" : "credential");
+
+export const applicationStatusLabel = (app: P.ConnectionApplicationView): string => ({
+  connected: t("已连接", "Connected"), needs_attention: t("需要处理", "Needs attention"),
+  unavailable: t("暂不可用", "Unavailable"), disconnected: t("未连接", "Disconnected"),
+})[app.status];
+
+const cols = (primary: string) => (
+  <>
+    <Table.Column id="name" isRowHeader className={colCls("primary")}>{primary}</Table.Column>
+    <Table.Column id="status" className={colCls("meta")}>{t("状态", "Status")}</Table.Column>
+    <Table.Column id="actions" className={colCls("actions")}>{t("操作", "Actions")}</Table.Column>
+  </>
+);
+const chip = (color: ChipProps["color"], label: string) => <Chip size="sm" variant="soft" color={color}>{label}</Chip>;
+
+function connRow(id: string, name: string, icon: ReactNode, sub: string | undefined, badges: ReactNode, err: string | undefined, actions: ReactNode) {
+  return (
+    <Table.Row key={id} id={id} textValue={name}>
+      <Table.Cell className={cellCls("primary")}>
+        <div className="kulo-connection-name">
+          {icon}
+          <div className="kulo-connection-copy">
+            <span className="kulo-item-title">{name}</span>
+            {sub && <span className="kulo-item-description">{sub}</span>}
+          </div>
+        </div>
+      </Table.Cell>
+      <Table.Cell className={cellCls("meta")}>
+        <div className="flex flex-col items-start gap-1">
+          {badges}
+          {err && <span className="whitespace-normal break-words text-xs text-danger">{redact(err)}</span>}
+        </div>
+      </Table.Cell>
+      <Table.Cell className={cellCls("actions")}><div className="kulo-settings-table-action-group">{actions}</div></Table.Cell>
+    </Table.Row>
+  );
 }
 
-export function applicationStatusLabel(application: ConnectionApplicationView): string {
-  switch (application.status) {
-    case "connected": return t("已连接", "Connected");
-    case "needs_attention": return t("需要处理", "Needs attention");
-    case "unavailable": return t("暂不可用", "Unavailable");
-    case "disconnected": return t("未连接", "Disconnected");
-  }
-}
+const actBtn = (
+  zh: string, en: string, name: string, onPress: () => void,
+  o?: { v?: "ghost" | "secondary"; off?: boolean; pending?: boolean; aria?: string },
+) => (
+  <Button size="sm" variant={o?.v ?? "ghost"} aria-label={o?.aria ?? t(`${zh}${name}`, `${en} ${name}`)} isPending={o?.pending} isDisabled={o?.off} onPress={onPress}>
+    {t(zh, en)}
+  </Button>
+);
 
-function ConnectionGroup({ title, action, children }: { title: string; action: ReactNode; children: ReactNode }) {
-  useI18n();
-  return <section className="kulo-connection-group" aria-label={title}>
-    <div className="kulo-settings-section-head"><h2 className="kulo-section-title">{title}</h2>{action}</div>
-    {children}
-  </section>;
-}
-
-type AppTableRow =
-  | { id: string; rowKind: "application"; application: ConnectionApplicationView }
-  | { id: string; rowKind: "mcp"; connection: ConnectionRecordView };
-
-export function ConnectionsModule({ clientId, snapshot, loading, error, connected, localEnvId, preparing = false, onPrepare, onRefresh, entryIntent, onIntentHandled, assistant, onAssistantUpdated, onRequestAssistantPrompt }: {
-  clientId?: string;
-  snapshot: ConnectionWorkspaceSnapshot | null;
-  loading: boolean;
-  error: string | null;
-  connected: boolean;
-  localEnvId?: string;
-  preparing?: boolean;
-  onPrepare: ConnectionPrepare;
-  onRefresh: () => void;
-  entryIntent?: SettingsAssistantEntryIntent | null;
-  onIntentHandled?: (id: string) => void;
-  assistant?: AssistantWorkspaceView | null;
-  onAssistantUpdated?: (next: AssistantWorkspaceView) => void;
+export function ConnectionsModule(p: {
+  clientId?: string; snapshot: P.ConnectionWorkspaceSnapshot | null; loading: boolean;
+  error: string | null; connected: boolean; localEnvId?: string; preparing?: boolean;
+  onPrepare: ConnectionPrepare; onRefresh: () => void;
+  entryIntent?: SettingsAssistantEntryIntent | null; onIntentHandled?: (id: string) => void;
+  assistant?: AssistantWorkspaceView | null; onAssistantUpdated?: (next: AssistantWorkspaceView) => void;
   onRequestAssistantPrompt?: (prompt: string) => void;
 }) {
   useI18n();
-  const [view, setView] = useState<ConnectionCategory>("app");
+  const { snapshot: snap, connected, loading, onRefresh, assistant } = p;
+  const [view, setView] = useState<P.ConnectionCategory>("app");
   const [busy, setBusy] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [addOpen, setAddOpen] = useState(false);
-  const [haModalOpen, setHaModalOpen] = useState(false);
-  const [healthModalOpen, setHealthModalOpen] = useState(false);
-  const [healthRevision, setHealthRevision] = useState(0);
-  const [oauthTarget, setOauthTarget] = useState<{ connection: ConnectionRecordView; forceReauth: boolean } | null>(null);
-  const [composioConfigTarget, setComposioConfigTarget] = useState<{ mode: "create" } | { mode: "edit"; connection: ConnectionRecordView } | null>(null);
-  const [composioAppsTarget, setComposioAppsTarget] = useState<ConnectionRecordView | null>(null);
-  const [sshFollowupTarget, setSshFollowupTarget] = useState<ConnectionRecordView | null>(null);
-  const [credentialModal, setCredentialModal] = useState<
-    | { mode: "create"; initialKind: CredentialModalKind }
-    | { mode: "edit"; connection: ConnectionRecordView }
-    | null
-  >(null);
-  const [remove, setRemove] = useState<{ id: string; name: string; category: ConnectionCategory; isComposio?: boolean } | null>(null);
-  const rootRef = useRef<HTMLElement>(null);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
-  const sshSupported = snapshot?.sshSupported !== false;
-  const canManageHealth = Boolean(assistant?.canManageHub ?? snapshot?.canManageHub ?? assistant?.localHost ?? snapshot?.localHost);
+  const [actionErr, setActionErr] = useState<string | null>(null);
+  const [healthRev, setHealthRev] = useState(0);
+  const [modal, setModal] = useState<ActiveModal | null>(null);
+  const rootRef = useRef<HTMLElement>(null), retFocus = useRef<HTMLElement | null>(null);
+  const sshOk = snap?.sshSupported !== false;
+  const canManage = Boolean(assistant?.canManageHub ?? snap?.canManageHub ?? assistant?.localHost ?? snap?.localHost);
+
   useEffect(() => {
-    if (!entryIntent || entryIntent.module !== "connections") return;
-    if (entryIntent.tab) setView(entryIntent.tab);
-    if (entryIntent.intent === "add-ssh-credential") {
-      setView("credential");
-      setActionError(null);
-      setCredentialModal({ mode: "create", initialKind: sshSupported ? "ssh" : "account" });
-      onIntentHandled?.(entryIntent.id);
-      return;
-    }
-    if (entryIntent.intent === "add-connection") {
-      setView("credential");
-      setActionError(null);
-      setCredentialModal({ mode: "create", initialKind: "account" });
-      onIntentHandled?.(entryIntent.id);
-      return;
-    }
-    if (entryIntent.tab) onIntentHandled?.(entryIntent.id);
-  }, [entryIntent?.id, entryIntent?.module, entryIntent?.intent, entryIntent?.tab, onIntentHandled]);
+    const it = p.entryIntent;
+    if (!it || it.module !== "connections") return;
+    if (it.tab) setView(it.tab);
+    if (it.intent === "add-ssh-credential" || it.intent === "add-connection") {
+      setView("credential"); setActionErr(null);
+      setModal({ kind: "cred", mode: "create", init: it.intent === "add-ssh-credential" && sshOk ? "ssh" : "account" });
+      p.onIntentHandled?.(it.id);
+    } else if (it.tab) p.onIntentHandled?.(it.id);
+  }, [p.entryIntent?.id, p.entryIntent?.module, p.entryIntent?.intent, p.entryIntent?.tab, p.onIntentHandled]);
 
   const prepare: ConnectionPrepare = async (fields) => {
-    setActionError(null);
-    try { await onPrepare(fields); }
-    catch (cause) { setActionError(redactSensitiveText(cause instanceof Error ? cause.message : t("打开连接表单失败", "Failed to open connection form"))); }
-  };
-  const captureFocus = () => {
-    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  };
-  const openRemove = (item: { id: string; name: string; category: ConnectionCategory; isComposio?: boolean }) => {
-    setActionError(null);
-    captureFocus();
-    setRemove(item);
-  };
-  const openAddModal = () => {
-    setActionError(null);
-    captureFocus();
-    setAddOpen(true);
-  };
-  const openOAuthModal = (connection: ConnectionRecordView, forceReauth = false) => {
-    setActionError(null);
-    captureFocus();
-    setOauthTarget({ connection, forceReauth });
-  };
-  const restoreFocus = (removed = false) => requestAnimationFrame(() => {
-    if (!removed && returnFocusRef.current?.isConnected) returnFocusRef.current.focus();
-    else (rootRef.current?.querySelector<HTMLElement>('[role="tabpanel"]:not([inert]) button:not(:disabled)') ?? rootRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'))?.focus();
-  });
-  const disconnect = async () => {
-    if (!remove || busy || !connected) return;
-    setBusy(remove.id); setActionError(null);
-    try { await kuloRest.deleteConnection(remove.id); setRemove(null); onRefresh(); restoreFocus(true); }
-    catch (cause) { setActionError(redactSensitiveText(cause instanceof Error ? cause.message : remove.category === "app" ? t("取消连接失败", "Failed to disconnect") : t("移除失败", "Failed to remove"))); }
-    finally { setBusy(null); }
-  };
-  const runMcpTest = async (connection: ConnectionRecordView) => {
-    if (!connected || busy || testingId) return;
-    setTestingId(connection.id);
-    setActionError(null);
-    try {
-      await kuloRest.testConnection(connection.id);
-      onRefresh();
-    } catch (cause) {
-      setActionError(redactSensitiveText(cause instanceof Error ? cause.message : t("连接测试失败", "Connection test failed")));
-      onRefresh();
-    } finally {
-      setTestingId(null);
-    }
-  };
-  const unavailable = Boolean(snapshot && !snapshot.vault.available);
-  const disabled = !connected || preparing || busy !== null;
-  const applications = snapshot?.applications ?? [];
-  const mcpConnections = snapshot?.connections.filter((connection) => connection.kind === "mcp") ?? [];
-  const appRows: AppTableRow[] = [
-    ...applications.map((application) => ({ id: application.id, rowKind: "application" as const, application })),
-    ...mcpConnections.map((connection) => ({ id: `mcp:${connection.id}`, rowKind: "mcp" as const, connection })),
-  ];
-  const renderRecords = (category: "credential" | "information") => {
-    const records = snapshot?.connections.filter((connection) => connectionCategory(connection) === category) ?? [];
-    return <Table variant="secondary" className="kulo-settings-table">
-      <Table.ScrollContainer className="kulo-settings-table-scroll">
-        <Table.Content aria-label={category === "credential" ? t("凭据列表", "Credentials") : t("其他信息列表", "Other information")} selectionMode="none" keyboardNavigationBehavior="tab" className="kulo-settings-table-content">
-          <Table.Header>
-            <Table.Column id="name" isRowHeader className="kulo-settings-table-column kulo-settings-table-primary">{t("名称", "Name")}</Table.Column>
-            <Table.Column id="status" className="kulo-settings-table-column kulo-settings-table-meta">{t("状态", "Status")}</Table.Column>
-            <Table.Column id="actions" className="kulo-settings-table-column kulo-settings-table-actions">{t("操作", "Actions")}</Table.Column>
-          </Table.Header>
-          <Table.Body items={records} renderEmptyState={() => <div className="kulo-table-empty-state">{category === "credential" ? t("尚未添加凭据", "No credentials added") : t("尚未保存其他信息", "No other information saved")}</div>}>
-            {(connection) => <Table.Row id={connection.id} textValue={connection.name}>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-primary">
-                <div className="kulo-connection-name">
-                  <ConnectionIcon kind={connection.kind} category={category} />
-                  <div className="kulo-connection-copy"><span className="kulo-item-title">{connection.name}</span>{connectionAddress(connection) && <span className="kulo-item-description">{connectionAddress(connection)}</span>}</div>
-                </div>
-              </Table.Cell>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-meta">
-                <div className="flex flex-col items-start gap-1">
-                  <Chip size="sm" variant="soft" color={connection.status === "verified" ? "success" : connection.status === "error" ? "danger" : "default"}>{connectionStatusLabel(connection)}</Chip>
-                  {connection.error && <span className="whitespace-normal break-words text-xs text-danger">{redactSensitiveText(connection.error)}</span>}
-                </div>
-              </Table.Cell>
-              <Table.Cell className="kulo-settings-table-cell kulo-settings-table-actions">
-                <div className="kulo-settings-table-action-group">
-                  {connection.kind === "ssh" && connection.hasCredential && Boolean(connection.host && connection.username) && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={connection.status === "verified" ? t(`测试${connection.name}`, `Test ${connection.name}`) : t(`连接${connection.name}`, `Connect ${connection.name}`)}
-                      isDisabled={disabled || unavailable || Boolean(clientId && snapshot?.inputs.some((input) => input.clientId === clientId && input.status === "pending" && input.connectionId === connection.id))}
-                      onPress={() => { setActionError(null); captureFocus(); setSshFollowupTarget(connection); }}
-                    >
-                      {connection.status === "verified" ? t("测试", "Test") : t("连接", "Connect")}
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={t(`编辑${connection.name}`, `Edit ${connection.name}`)}
-                    isDisabled={disabled || Boolean(clientId && snapshot?.inputs.some((input) => input.clientId === clientId && input.status === "pending" && input.connectionId === connection.id))}
-                    onPress={() => {
-                      if (category === "credential") {
-                        setActionError(null);
-                        captureFocus();
-                        setCredentialModal({ mode: "edit", connection });
-                      } else {
-                        void prepare({ connectionId: connection.id });
-                      }
-                    }}
-                  >
-                    {t("编辑", "Edit")}
-                  </Button>
-                  <Button size="sm" variant="ghost" aria-label={t(`移除${connection.name}`, `Remove ${connection.name}`)} isDisabled={!connected || busy !== null} onPress={() => openRemove({ id: connection.id, name: connection.name, category })}>{t("移除", "Remove")}</Button>
-                </div>
-              </Table.Cell>
-            </Table.Row>}
-          </Table.Body>
-        </Table.Content>
-      </Table.ScrollContainer>
-    </Table>;
+    setActionErr(null);
+    try { await p.onPrepare(fields); }
+    catch (c) { setActionErr(formatRedactedError(c, t("打开表单失败", "Failed to open form"))); }
   };
 
-  return <section ref={rootRef} className="kulo-connections" aria-label={t("授权凭据", "Credentials & access")}>
-    {(error || actionError) && <Alert status="danger"><Alert.Content><Alert.Description>{redactSensitiveText(actionError || error || "")}</Alert.Description></Alert.Content><Button size="sm" variant="secondary" isDisabled={!connected || loading} onPress={onRefresh}>{t("重试", "Retry")}</Button></Alert>}
-    {unavailable && <Alert status="warning"><Alert.Content><Alert.Title>{t("本地凭据库不可用", "Local credential vault unavailable")}</Alert.Title>{snapshot?.vault.error && <Alert.Description>{redactSensitiveText(snapshot.vault.error)}</Alert.Description>}</Alert.Content><Button size="sm" variant="secondary" isDisabled={!connected || loading} onPress={onRefresh}>{t("重试", "Retry")}</Button></Alert>}
-    {!connected && <Alert status="warning"><Alert.Content>{t("与中枢连接已断开", "Disconnected from the hub")}</Alert.Content></Alert>}
-    {loading && !snapshot && <div className="flex items-center gap-2 text-sm text-muted" role="status"><Spinner size="sm" />{t("加载中…", "Loading…")}</div>}
-    {snapshot && <Tabs selectedKey={view} onSelectionChange={(key) => { if (key === "app" || key === "credential" || key === "information") setView(key); }} className="flex min-w-0 flex-col gap-6">
-      <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
-        <Tabs.List aria-label={t("授权凭据视图", "Credentials & access views")} className="w-max">
-          <Tabs.Tab id="app" className="w-auto shrink-0 whitespace-nowrap">{t("应用", "Apps")}<Tabs.Indicator /></Tabs.Tab>
-          <Tabs.Tab id="credential" className="w-auto shrink-0 whitespace-nowrap">{t("凭据", "Credentials")}<Tabs.Indicator /></Tabs.Tab>
-          <Tabs.Tab id="information" className="w-auto shrink-0 whitespace-nowrap">{t("其他", "Other")}<Tabs.Indicator /></Tabs.Tab>
-        </Tabs.List>
-      </Tabs.ListContainer>
-      <Tabs.Panel id="app" shouldForceMount className="data-[inert=true]:hidden">
-        <div className="flex min-w-0 flex-col gap-6">
-        <ConnectionGroup
-          title={t("应用", "Apps")}
-          action={(
-            <Button size="sm" variant="secondary" aria-label={t("添加应用", "Add app")} isDisabled={disabled} onPress={openAddModal}>
-              <KuloIcon name="add" size={16} />{t("添加", "Add")}
-            </Button>
-          )}
-        >
-          <Table variant="secondary" className="kulo-settings-table">
-            <Table.ScrollContainer className="kulo-settings-table-scroll">
-              <Table.Content aria-label={t("应用列表", "Apps")} selectionMode="none" keyboardNavigationBehavior="tab" className="kulo-settings-table-content">
-                <Table.Header>
-                  <Table.Column id="name" isRowHeader className="kulo-settings-table-column kulo-settings-table-primary">{t("应用", "Apps")}</Table.Column>
-                  <Table.Column id="status" className="kulo-settings-table-column kulo-settings-table-meta">{t("状态", "Status")}</Table.Column>
-                  <Table.Column id="actions" className="kulo-settings-table-column kulo-settings-table-actions">{t("操作", "Actions")}</Table.Column>
-                </Table.Header>
-                <Table.Body items={appRows} renderEmptyState={() => <div className="kulo-table-empty-state">{t("暂无可连接应用", "No apps available")}</div>}>
-                  {(row) => {
-                    if (row.rowKind === "application") {
-                      const { application } = row;
-                      const isConnected = application.status === "connected";
-                      const actionLabel = isConnected ? t("取消连接", "Disconnect") : application.status === "needs_attention" ? t("重新连接", "Reconnect") : t("连接", "Connect");
-                      return <Table.Row id={row.id} textValue={application.name}>
-                        <Table.Cell className="kulo-settings-table-cell kulo-settings-table-primary">
-                          <div className="kulo-connection-name">
-                            <ConnectionIcon appId={application.id} />
-                            <div className="kulo-connection-copy"><span className="kulo-item-title">{application.name}</span><span className="kulo-item-description">{application.description}</span></div>
-                          </div>
-                        </Table.Cell>
-                        <Table.Cell className="kulo-settings-table-cell kulo-settings-table-meta">
-                          <div className="flex flex-col items-start gap-1">
-                            <Chip size="sm" variant="soft" color={isConnected ? "success" : application.status === "needs_attention" ? "danger" : "default"}>{applicationStatusLabel(application)}</Chip>
-                            {application.error && <p className="whitespace-normal break-words text-xs text-danger">{redactSensitiveText(application.error)}</p>}
-                          </div>
-                        </Table.Cell>
-                        <Table.Cell className="kulo-settings-table-cell kulo-settings-table-actions">
-                          <div className="kulo-settings-table-action-group">
-                            <Button size="sm" variant="ghost" aria-label={`${actionLabel}${application.name}`} isPending={busy === application.connectionId}
-                              isDisabled={disabled || (isConnected ? !application.connectionId : unavailable && application.authentication !== "macos" || application.status === "unavailable")}
-                              onPress={() => {
-                                if (isConnected) {
-                                  if (application.connectionId) openRemove({ id: application.connectionId, name: application.name, category: "app" });
-                                } else void prepare({ category: "app", appId: application.id, ...(application.connectionId ? { connectionId: application.connectionId } : {}) });
-                              }}>{actionLabel}</Button>
-                          </div>
-                        </Table.Cell>
-                      </Table.Row>;
-                    }
-                    const { connection } = row;
-                    const isComposio = connection.mcpPresetId === "composio";
-                    const status = mcpConnectionStatus(connection);
-                    const needsOAuth = connection.mcpTransport === "http" && connection.mcpAuthMode === "oauth" && (!connection.mcpOAuthAuthorized || connection.status === "error");
-                    const subtitle = isComposio
-                      ? (connection.mcpAllowedToolkits?.length ? connection.mcpAllowedToolkits.join(", ") : "composio.dev")
-                      : connection.mcpServerName && connection.mcpServerName !== connection.name
-                        ? connection.mcpServerName
-                        : connectionAddress(connection);
-                    return <Table.Row id={row.id} textValue={connection.name}>
-                      <Table.Cell className="kulo-settings-table-cell kulo-settings-table-primary">
-                        <div className="kulo-connection-name">
-                          <ConnectionIcon kind="mcp" mcpPresetId={connection.mcpPresetId} mcpTransport={connection.mcpTransport} />
-                          <div className="kulo-connection-copy">
-                            <span className="kulo-item-title">{connection.name}</span>
-                            {subtitle && <span className="kulo-item-description">{subtitle}</span>}
-                          </div>
-                        </div>
-                      </Table.Cell>
-                      <Table.Cell className="kulo-settings-table-cell kulo-settings-table-meta">
-                        <div className="flex flex-col items-start gap-1">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <Chip size="sm" variant="soft" color={status.color}>{status.label}</Chip>
-                            {connection.mcpAppsEnabled && !isComposio && (
-                              <Chip size="sm" variant="soft">MCP App</Chip>
-                            )}
-                          </div>
-                          {connection.error && <p className="whitespace-normal break-words text-xs text-danger">{redactSensitiveText(connection.error)}</p>}
-                        </div>
-                      </Table.Cell>
-                      <Table.Cell className="kulo-settings-table-cell kulo-settings-table-actions">
-                        <div className="kulo-settings-table-action-group">
-                          {isComposio && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              aria-label={t(`管理${connection.name}应用`, `Manage ${connection.name} apps`)}
-                              isDisabled={disabled || unavailable}
-                              onPress={() => {
-                                setActionError(null);
-                                captureFocus();
-                                setComposioAppsTarget(connection);
-                              }}
-                            >
-                              {t("管理应用", "Apps")}
-                            </Button>
-                          )}
-                          {needsOAuth && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              aria-label={connection.status === "error" ? t(`重新授权${connection.name}`, `Re-authorize ${connection.name}`) : t(`授权登录${connection.name}`, `Sign in to ${connection.name}`)}
-                              isDisabled={disabled || unavailable}
-                              onPress={() => openOAuthModal(connection, connection.status === "error")}
-                            >
-                              {connection.status === "error" ? t("重新授权", "Re-authorize") : t("授权登录", "Sign in")}
-                            </Button>
-                          )}
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={t(`测试${connection.name}`, `Test ${connection.name}`)}
-                            isPending={testingId === connection.id}
-                            isDisabled={disabled || unavailable || testingId !== null || (connection.mcpTransport === "http" && connection.mcpAuthMode === "oauth" && !connection.mcpOAuthAuthorized)}
-                            onPress={() => void runMcpTest(connection)}
-                          >
-                            {t("测试", "Test")}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={t(`编辑${connection.name}`, `Edit ${connection.name}`)}
-                            isDisabled={disabled || (connection.mcpTransport === "stdio" && !(snapshot.canManageHub ?? snapshot.localHost))}
-                            onPress={() => {
-                              if (isComposio) {
-                                setActionError(null);
-                                captureFocus();
-                                setComposioConfigTarget({ mode: "edit", connection });
-                              } else {
-                                void prepare({ connectionId: connection.id });
-                              }
-                            }}
-                          >
-                            {t("编辑", "Edit")}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            aria-label={t(`取消连接${connection.name}`, `Disconnect ${connection.name}`)}
-                            isDisabled={!connected || busy !== null}
-                            onPress={() => openRemove({ id: connection.id, name: connection.name, category: "app", isComposio })}
-                          >
-                            {t("取消连接", "Disconnect")}
-                          </Button>
-                        </div>
-                      </Table.Cell>
-                    </Table.Row>;
-                  }}
-                </Table.Body>
-              </Table.Content>
-            </Table.ScrollContainer>
-          </Table>
-        </ConnectionGroup>
-        {assistant && (
-          <AssistantAwarenessSection
-            assistant={assistant}
-            connected={connected}
-            localEnvId={localEnvId}
-            onUpdated={onAssistantUpdated}
-            appleHealthRevision={healthRevision}
-            onOpenAppleHealth={canManageHealth ? () => {
-              captureFocus();
-              setHealthModalOpen(true);
-            } : undefined}
-            onOpenHomeAssistant={() => {
-              captureFocus();
-              setHaModalOpen(true);
-            }}
-          />
-        )}
-        </div>
-      </Tabs.Panel>
-      <Tabs.Panel id="credential" shouldForceMount className="data-[inert=true]:hidden">
-        <ConnectionGroup
-          title={t("凭据", "Credentials")}
-          action={(
-            <Dropdown>
-              <Button size="sm" variant="secondary" aria-label={t("添加凭据", "Add credentials")} isPending={preparing} isDisabled={disabled}>
-                <KuloIcon name="add" size={16} />
-                {t("添加", "Add")}
-              </Button>
-              <Dropdown.Popover placement="bottom end">
-                <Dropdown.Menu
-                  aria-label={t("选择凭据类型", "Select credential type")}
-                  onAction={(key) => {
-                    const kind = String(key);
-                    if (kind === "ssh" || kind === "account" || kind === "api-key" || kind === "custom") {
-                      setActionError(null);
-                      captureFocus();
-                      setCredentialModal({ mode: "create", initialKind: kind });
-                    }
-                  }}
-                >
-                  {sshSupported && <Dropdown.Item id="ssh" textValue={t("SSH 服务器", "SSH server")}><Label>{t("SSH 服务器", "SSH server")}</Label></Dropdown.Item>}
-                  <Dropdown.Item id="account" textValue={t("账号", "Account")}><Label>{t("账号", "Account")}</Label></Dropdown.Item>
-                  <Dropdown.Item id="api-key" textValue="API Key"><Label>API Key</Label></Dropdown.Item>
-                  <Dropdown.Item id="custom" textValue={t("自定义凭据", "Custom credentials")}><Label>{t("自定义凭据", "Custom credentials")}</Label></Dropdown.Item>
-                </Dropdown.Menu>
-              </Dropdown.Popover>
-            </Dropdown>
-          )}
-        >
-          {renderRecords("credential")}
-        </ConnectionGroup>
-      </Tabs.Panel>
-      <Tabs.Panel id="information" shouldForceMount className="data-[inert=true]:hidden">
-        <ConnectionGroup title={t("其他", "Other")} action={<Button size="sm" variant="secondary" aria-label={t("记住其他信息", "Save other information")} isDisabled={disabled} onPress={() => void prepare({ category: "information", kind: "custom" })}><KuloIcon name="add" size={16} />{t("添加", "Add")}</Button>}>{renderRecords("information")}</ConnectionGroup>
-      </Tabs.Panel>
-    </Tabs>}
-    {addOpen && snapshot && (
-      <AddAppModal
-        open={addOpen}
-        applications={applications}
-        presets={snapshot.mcpPresets ?? []}
-        existingConnections={snapshot.connections}
-        connected={connected}
-        vaultAvailable={snapshot.vault.available}
-        localHost={Boolean(snapshot.canManageHub ?? snapshot.localHost)}
-        onSelectApplication={(application) => {
-          void prepare({ category: "app", appId: application.id, ...(application.connectionId ? { connectionId: application.connectionId } : {}) });
-        }}
-        onSavedMcp={() => onRefresh()}
-        onStartOAuth={(connection) => {
-          setOauthTarget({ connection, forceReauth: false });
-        }}
-        onSelectComposio={() => {
-          setComposioConfigTarget({ mode: "create" });
-        }}
-        onClose={() => {
-          setAddOpen(false);
-          restoreFocus();
-        }}
+  const open = (next: ActiveModal) => {
+    setActionErr(null);
+    retFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setModal(next);
+  };
+
+  const close = (o?: { refresh?: boolean; removed?: boolean; health?: boolean }) => {
+    setModal(null);
+    if (o?.health) setHealthRev((n) => n + 1);
+    if (o?.refresh) onRefresh();
+    requestAnimationFrame(() => {
+      if (!o?.removed && retFocus.current?.isConnected) retFocus.current.focus();
+      else (rootRef.current?.querySelector<HTMLElement>('[role="tabpanel"]:not([inert]) button:not(:disabled)')
+        ?? rootRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'))?.focus();
+    });
+  };
+
+  const disconnect = async () => {
+    if (modal?.kind !== "remove" || busy || !connected) return;
+    setBusy(modal.id); setActionErr(null);
+    try { await kuloRest.deleteConnection(modal.id); close({ refresh: true, removed: true }); }
+    catch (c) { setActionErr(formatRedactedError(c, modal.cat === "app" ? t("取消连接失败", "Failed to disconnect") : t("移除失败", "Failed to remove"))); }
+    finally { setBusy(null); }
+  };
+
+  const runTest = async (c: P.ConnectionRecordView) => {
+    if (!connected || busy || testingId) return;
+    setTestingId(c.id); setActionErr(null);
+    try { await kuloRest.testConnection(c.id); }
+    catch (c2) { setActionErr(formatRedactedError(c2, t("连接测试失败", "Connection test failed"))); }
+    finally { setTestingId(null); onRefresh(); }
+  };
+
+  const unavail = Boolean(snap && !snap.vault.available), off = !connected || Boolean(p.preparing) || busy !== null;
+  const apps = snap?.applications ?? [], mcps = snap?.connections.filter((c) => c.kind === "mcp") ?? [];
+  const isPending = (id: string) => Boolean(p.clientId && snap?.inputs.some((i) => i.clientId === p.clientId && i.status === "pending" && i.connectionId === id));
+  const retryBtn = <Button size="sm" variant="secondary" isDisabled={!connected || loading} onPress={onRefresh}>{t("重试", "Retry")}</Button>;
+  const addBtn = (aria: string, onPress?: () => void, pending?: boolean) => (
+    <Button size="sm" variant="secondary" aria-label={aria} isPending={pending} isDisabled={off} onPress={onPress}>
+      <KuloIcon name="add" size={16} />{t("添加", "Add")}
+    </Button>
+  );
+  const group = (title: string, action: ReactNode, body: ReactNode) => (
+    <section className="kulo-connection-group" aria-label={title}>
+      <div className="kulo-settings-section-head"><h2 className="kulo-section-title">{title}</h2>{action}</div>
+      {body}
+    </section>
+  );
+
+  const appRows = () => [
+    ...apps.map((app) => {
+      const on = app.status === "connected";
+      const [zh, en] = on ? ["取消连接", "Disconnect"] : app.status === "needs_attention" ? ["重新连接", "Reconnect"] : ["连接", "Connect"];
+      const prep = () => void prepare({ category: "app", appId: app.id, ...(app.connectionId ? { connectionId: app.connectionId } : {}) });
+      return connRow(
+        app.id, app.name, <ConnectionIcon appId={app.id} />, app.description,
+        chip(on ? "success" : app.status === "needs_attention" ? "danger" : "default", applicationStatusLabel(app)),
+        app.error,
+        actBtn(zh, en, app.name, () => on ? (app.connectionId && open({ kind: "remove", id: app.connectionId, name: app.name, cat: "app" })) : prep(), {
+          pending: busy === app.connectionId, off: off || (on ? !app.connectionId : (unavail && app.authentication !== "macos") || app.status === "unavailable"),
+        }),
+      );
+    }),
+    ...mcps.map((c) => {
+      const comp = c.mcpPresetId === "composio", st = mcpConnectionStatus(c), reauth = c.status === "error";
+      const needAuth = c.mcpTransport === "http" && c.mcpAuthMode === "oauth" && (!c.mcpOAuthAuthorized || reauth);
+      const sub = comp ? (c.mcpAllowedToolkits?.length ? c.mcpAllowedToolkits.join(", ") : "composio.dev")
+        : c.mcpServerName && c.mcpServerName !== c.name ? c.mcpServerName : connectionAddress(c);
+      return connRow(
+        `mcp:${c.id}`, c.name, <ConnectionIcon kind="mcp" mcpPresetId={c.mcpPresetId} mcpTransport={c.mcpTransport} />, sub,
+        <div className="flex flex-wrap items-center gap-1">{chip(st.color, st.label)}{c.mcpAppsEnabled && !comp && chip(undefined, "MCP App")}</div>,
+        c.error,
+        <>
+          {comp && actBtn("管理应用", "Apps", c.name, () => open({ kind: "comp-apps", c }), { v: "secondary", off: off || unavail, aria: t(`管理${c.name}应用`, `Manage ${c.name} apps`) })}
+          {needAuth && actBtn(reauth ? "重新授权" : "授权登录", reauth ? "Re-authorize" : "Sign in", c.name, () => open({ kind: "oauth", c, force: reauth }), { v: "secondary", off: off || unavail, aria: reauth ? undefined : t(`授权登录${c.name}`, `Sign in to ${c.name}`) })}
+          {actBtn("测试", "Test", c.name, () => void runTest(c), { pending: testingId === c.id, off: off || unavail || testingId !== null || (c.mcpTransport === "http" && c.mcpAuthMode === "oauth" && !c.mcpOAuthAuthorized) })}
+          {actBtn("编辑", "Edit", c.name, () => comp ? open({ kind: "comp-cfg", c }) : void prepare({ connectionId: c.id }), { off: off || (c.mcpTransport === "stdio" && !(snap?.canManageHub ?? snap?.localHost)) })}
+          {actBtn("取消连接", "Disconnect", c.name, () => open({ kind: "remove", id: c.id, name: c.name, cat: "app", comp }), { off: !connected || busy !== null })}
+        </>,
+      );
+    }),
+  ];
+
+  const renderRecords = (cat: "credential" | "information") => (
+    <SettingsTable
+      ariaLabel={cat === "credential" ? t("凭据列表", "Credentials") : t("其他信息列表", "Other information")}
+      columns={cols(t("名称", "Name"))}
+      emptyState={<div className="kulo-table-empty-state">{cat === "credential" ? t("尚未添加凭据", "No credentials added") : t("尚未保存其他信息", "No other information saved")}</div>}
+    >
+      {(snap?.connections.filter((c) => connectionCategory(c) === cat) ?? []).map((c) => {
+        const locked = off || isPending(c.id), ok = c.status === "verified";
+        return connRow(
+          c.id, c.name, <ConnectionIcon kind={c.kind} category={cat} />, connectionAddress(c),
+          chip(ok ? "success" : c.status === "error" ? "danger" : "default", connectionStatusLabel(c)),
+          c.error,
+          <>
+            {c.kind === "ssh" && c.hasCredential && Boolean(c.host && c.username) && actBtn(ok ? "测试" : "连接", ok ? "Test" : "Connect", c.name, () => open({ kind: "ssh", c }), { off: locked || unavail })}
+            {actBtn("编辑", "Edit", c.name, () => cat === "credential" ? open({ kind: "cred", mode: "edit", c }) : void prepare({ connectionId: c.id }), { off: locked })}
+            {actBtn("移除", "Remove", c.name, () => open({ kind: "remove", id: c.id, name: c.name, cat }), { off: !connected || busy !== null })}
+          </>,
+        );
+      })}
+    </SettingsTable>
+  );
+
+  const renderModal = () => {
+    if (!modal) return null;
+    const base = { open: true, connected, onClose: () => close() }, closeRef = () => close({ refresh: true });
+    if (modal.kind === "add" && snap) {
+      return (
+        <AddAppModal
+          {...base} applications={apps} presets={snap.mcpPresets ?? []} existingConnections={snap.connections}
+          vaultAvailable={snap.vault.available} localHost={Boolean(snap.canManageHub ?? snap.localHost)}
+          onSelectApplication={(app) => void prepare({ category: "app", appId: app.id, ...(app.connectionId ? { connectionId: app.connectionId } : {}) })}
+          onSavedMcp={onRefresh} onStartOAuth={(c) => setModal({ kind: "oauth", c, force: false })}
+          onSelectComposio={() => setModal({ kind: "comp-cfg", c: null })}
+        />
+      );
+    }
+    if (modal.kind === "comp-cfg" && snap) {
+      return <ComposioConfigModal {...base} existing={modal.c} vaultAvailable={snap.vault.available} onSaved={(saved, isNew) => { onRefresh(); if (isNew) setModal({ kind: "comp-apps", c: saved }); else close(); }} />;
+    }
+    if (modal.kind === "comp-apps") return <ComposioAppsModal {...base} connection={modal.c} onClose={closeRef} />;
+    if (modal.kind === "oauth") {
+      return <McpOAuthModal open connection={modal.c} clientId={p.clientId} forceReauth={modal.force} hostedAggregator={Boolean(snap?.mcpPresets?.find((x) => x.id === modal.c.mcpPresetId)?.hostedAggregator)} onCompleted={onRefresh} onClose={base.onClose} />;
+    }
+    if (modal.kind === "health" && canManage) return <AppleHealthConfigModal {...base} onClose={() => close({ health: true })} />;
+    if (modal.kind === "ha" && assistant?.homeAssistant) {
+      return <HomeAssistantConfigModal {...base} snapshot={assistant.homeAssistant} localHost={canManage} onUpdated={p.onAssistantUpdated} onRequestGuide={p.onRequestAssistantPrompt ? () => p.onRequestAssistantPrompt!(HA_GUIDE()) : undefined} />;
+    }
+    if (modal.kind === "ssh" && snap) return <SshFollowupModal {...base} connection={modal.c} available={snap.vault.available} localHost={snap.localHost} onChanged={onRefresh} onClose={closeRef} />;
+    if (modal.kind === "cred" && snap) {
+      return <CredentialConfigModal {...base} mode={modal.mode} initialKind={modal.mode === "create" ? modal.init : undefined} existing={modal.mode === "edit" ? modal.c : undefined} available={snap.vault.available} localHost={snap.localHost} sshSupported={sshOk} onSaved={onRefresh} onClose={closeRef} />;
+    }
+    if (modal.kind !== "remove") return null;
+    const desc = modal.cat === "information" ? t("将移除本地保存的信息。", "Locally saved information will be removed.")
+      : modal.comp ? t("将清除本地授权与 API Key 并撤销任务权限；云端第三方应用请在「管理应用」中断开。", "Local records and API Key will be deleted. Disconnect cloud apps in Manage apps if needed.")
+        : t("将清除本地授权记录和凭据，并撤销任务使用权限。", "Local access records and credentials will be deleted.");
+    return (
+      <ConfirmDialog
+        open isPending={busy !== null} confirmLabel={modal.cat === "app" ? t("取消连接", "Disconnect") : t("移除", "Remove")}
+        title={modal.cat === "app" ? t(`取消与「${modal.name}」的连接？`, `Disconnect from “${modal.name}”?`) : t(`移除「${modal.name}」？`, `Remove “${modal.name}”?`)}
+        description={<div className="space-y-2"><p>{desc}</p>{actionErr && <p role="alert" className="text-danger">{actionErr}</p>}</div>}
+        onConfirm={() => void disconnect()} onCancel={base.onClose}
       />
-    )}
-    {composioConfigTarget && snapshot && (
-      <ComposioConfigModal
-        open={composioConfigTarget !== null}
-        existing={composioConfigTarget.mode === "edit" ? composioConfigTarget.connection : null}
-        connected={connected}
-        vaultAvailable={snapshot.vault.available}
-        onSaved={(saved, isNew) => {
-          setComposioConfigTarget(null);
-          onRefresh();
-          if (isNew) setComposioAppsTarget(saved);
-          else restoreFocus();
-        }}
-        onClose={() => {
-          setComposioConfigTarget(null);
-          restoreFocus();
-        }}
-      />
-    )}
-    {composioAppsTarget && (
-      <ComposioAppsModal
-        open={composioAppsTarget !== null}
-        connection={composioAppsTarget}
-        connected={connected}
-        onClose={() => {
-          setComposioAppsTarget(null);
-          onRefresh();
-          restoreFocus();
-        }}
-      />
-    )}
-    {oauthTarget && (
-      <McpOAuthModal
-        open={oauthTarget !== null}
-        connection={oauthTarget.connection}
-        clientId={clientId}
-        forceReauth={oauthTarget.forceReauth}
-        hostedAggregator={Boolean(snapshot?.mcpPresets?.find((preset) => preset.id === oauthTarget.connection.mcpPresetId)?.hostedAggregator)}
-        onCompleted={() => onRefresh()}
-        onClose={() => {
-          setOauthTarget(null);
-          restoreFocus();
-        }}
-      />
-    )}
-    {healthModalOpen && canManageHealth && <AppleHealthConfigModal open connected={connected} onClose={() => {
-      setHealthModalOpen(false);
-      setHealthRevision((current) => current + 1);
-      restoreFocus();
-    }} />}
-    {haModalOpen && assistant?.homeAssistant && (
-      <HomeAssistantConfigModal
-        open={haModalOpen}
-        snapshot={assistant.homeAssistant}
-        connected={connected}
-        localHost={Boolean(assistant.canManageHub ?? assistant.localHost ?? snapshot?.canManageHub ?? snapshot?.localHost)}
-        onUpdated={onAssistantUpdated}
-        onRequestGuide={
-          onRequestAssistantPrompt
-            ? () =>
-                onRequestAssistantPrompt(
-                  t(
-                    "请引导我一步步将米家无损接入 Home Assistant，并说明如何在 Home Assistant 生成长期访问令牌。",
-                    "Guide me step-by-step to connect Mi Home to Home Assistant and generate a long-lived access token.",
-                  ),
-                )
-            : undefined
-        }
-        onClose={() => {
-          setHaModalOpen(false);
-          restoreFocus();
-        }}
-      />
-    )}
-    {sshFollowupTarget && snapshot && (
-      <SshFollowupModal
-        open
-        connection={sshFollowupTarget}
-        connected={connected}
-        available={snapshot.vault.available}
-        localHost={snapshot.localHost}
-        onChanged={onRefresh}
-        onClose={() => { setSshFollowupTarget(null); onRefresh(); restoreFocus(); }}
-      />
-    )}
-    {credentialModal && snapshot && (
-      <CredentialConfigModal
-        open
-        mode={credentialModal.mode}
-        initialKind={credentialModal.mode === "create" ? credentialModal.initialKind : undefined}
-        existing={credentialModal.mode === "edit" ? credentialModal.connection : undefined}
-        connected={connected}
-        available={snapshot.vault.available}
-        localHost={snapshot.localHost}
-        sshSupported={sshSupported}
-        onSaved={() => onRefresh()}
-        onClose={() => { setCredentialModal(null); onRefresh(); restoreFocus(); }}
-      />
-    )}
-    {remove && <ConfirmDialog open title={remove.category === "app" ? t(`取消与「${remove.name}」的连接？`, `Disconnect from “${remove.name}”?`) : t(`移除「${remove.name}」？`, `Remove “${remove.name}”?`)} description={<div className="space-y-2"><p>{remove.category === "information" ? t("将移除本地保存的信息。", "Locally saved information will be removed.") : remove.isComposio ? t("将清除本地授权记录与 API Key，并撤销任务使用权限；已在 Composio 云端授权的第三方应用请先在「管理应用」中断开。", "Local records and API Key will be deleted, and task access will be revoked. Disconnect cloud app authorizations in Manage apps if no longer needed.") : t("将清除本地授权记录和凭据，并撤销任务使用权限。", "Local access records and credentials will be deleted, and task access will be revoked.")}</p>{actionError && <p role="alert" className="text-danger">{actionError}</p>}</div>} confirmLabel={remove.category === "app" ? t("取消连接", "Disconnect") : t("移除", "Remove")} isPending={busy !== null} onConfirm={() => void disconnect()} onCancel={() => { setRemove(null); restoreFocus(); }} />}
-  </section>;
+    );
+  };
+
+  const credMenu: ReadonlyArray<readonly [CredentialModalKind, string]> = [
+    ...(sshOk ? [["ssh", t("SSH 服务器", "SSH server")] as const] : []),
+    ["account", t("账号", "Account")], ["api-key", "API Key"], ["custom", t("自定义凭据", "Custom credentials")],
+  ];
+
+  return (
+    <section ref={rootRef} className="kulo-connections" aria-label={t("授权凭据", "Credentials & access")}>
+      {(p.error || actionErr) && <StatusAlert status="danger" action={retryBtn}>{redact(actionErr || p.error || "")}</StatusAlert>}
+      {unavail && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} action={retryBtn}>{snap?.vault.error ? redact(snap.vault.error) : undefined}</StatusAlert>}
+      {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from the hub")}</StatusAlert>}
+      {loading && !snap && <div className="flex items-center gap-2 text-sm text-muted" role="status"><Spinner size="sm" />{t("加载中…", "Loading…")}</div>}
+      {snap && (
+        <Tabs selectedKey={view} onSelectionChange={(k) => { if (k === "app" || k === "credential" || k === "information") setView(k); }} className="flex min-w-0 flex-col gap-6">
+          <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
+            <Tabs.List aria-label={t("授权凭据视图", "Credentials & access views")} className="w-max">
+              {TABS.map(([id, zh, en]) => <Tabs.Tab key={id} id={id} className="w-auto shrink-0 whitespace-nowrap">{t(zh, en)}<Tabs.Indicator /></Tabs.Tab>)}
+            </Tabs.List>
+          </Tabs.ListContainer>
+          <Tabs.Panel id="app" shouldForceMount className={PANEL_CLS}>
+            <div className="flex min-w-0 flex-col gap-6">
+              {group(
+                t("应用", "Apps"), addBtn(t("添加应用", "Add app"), () => open({ kind: "add" })),
+                <SettingsTable ariaLabel={t("应用列表", "Apps")} columns={cols(t("应用", "Apps"))} emptyState={<div className="kulo-table-empty-state">{t("暂无可连接应用", "No apps available")}</div>}>{appRows()}</SettingsTable>,
+              )}
+              {assistant && (
+                <AssistantAwarenessSection
+                  assistant={assistant} connected={connected} localEnvId={p.localEnvId} onUpdated={p.onAssistantUpdated}
+                  appleHealthRevision={healthRev} onOpenHomeAssistant={() => open({ kind: "ha" })}
+                  onOpenAppleHealth={canManage ? () => open({ kind: "health" }) : undefined}
+                />
+              )}
+            </div>
+          </Tabs.Panel>
+          <Tabs.Panel id="credential" shouldForceMount className={PANEL_CLS}>
+            {group(
+              t("凭据", "Credentials"),
+              <Dropdown>
+                {addBtn(t("添加凭据", "Add credentials"), undefined, Boolean(p.preparing))}
+                <Dropdown.Popover placement="bottom end">
+                  <Dropdown.Menu aria-label={t("选择凭据类型", "Select credential type")} onAction={(k) => { const s = String(k); if (s === "ssh" || s === "account" || s === "api-key" || s === "custom") open({ kind: "cred", mode: "create", init: s }); }}>
+                    {credMenu.map(([id, lbl]) => <Dropdown.Item key={id} id={id} textValue={lbl}><Label>{lbl}</Label></Dropdown.Item>)}
+                  </Dropdown.Menu>
+                </Dropdown.Popover>
+              </Dropdown>,
+              renderRecords("credential"),
+            )}
+          </Tabs.Panel>
+          <Tabs.Panel id="information" shouldForceMount className={PANEL_CLS}>
+            {group(
+              t("其他", "Other"), addBtn(t("记住其他信息", "Save other information"), () => void prepare({ category: "information", kind: "custom" })),
+              renderRecords("information"),
+            )}
+          </Tabs.Panel>
+        </Tabs>
+      )}
+      {renderModal()}
+    </section>
+  );
 }

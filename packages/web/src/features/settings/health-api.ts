@@ -1,248 +1,122 @@
-import {
-  AppleHealthExtConfigSchema, AppleHealthExtConfigUpdateSchema, AppleHealthImportJobStatusSchema,
-  AppleHealthMetricCoverageItemSchema, AppleHealthProfileConflictSchema, AppleHealthProfilePatchRequestSchema,
-  AppleHealthProfileRollbackRequestSchema, AppleHealthProfileSchema, MainCheckinListResponseSchema,
-  MainCheckinSchema, MainCheckinUpdateInputSchema, HealthTrainingLogCreateSchema, HealthTrainingLogUpdateSchema,
-  HealthTrainingLogsQuerySchema, HealthTrainingLogsResponseSchema, HealthTrainingSessionSchema, HealthWorkoutFusionRequestSchema,
-  TrainingFileImportResponseSchema, TrainingFusionMethodSchema, XunjiConfigInputSchema, XunjiSyncStatusSchema,
-  type AppleHealthClearResponse,
-  type AppleHealthDailyMetricInput,
-  type AppleHealthExtConfig, type AppleHealthExtConfigUpdate,
-  type AppleHealthImportJobStatus,
-  type AppleHealthOwnerConfig,
-  type AppleHealthOwnerConfigUpdate,
-  type AppleHealthOwnerStatus,
-  type AppleHealthProfile, type AppleHealthProfileConflict, type AppleHealthProfilePatchRequest,
-  type AppleHealthProfileRollbackRequest, type HealthTrainingLogCreate, type HealthTrainingLogUpdate,
-  type HealthTrainingLogsQuery, type HealthWorkoutFusionRequest, type MainCheckin, type MainCheckinUpdateInput,
-  type TrainingFileImportResponse, type XunjiConfigInput, type XunjiSyncStatus,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { z } from "zod";
-import { apiRequest, getAuthTokenFromUrl, KuloApiError } from "../../kulo-api";
+import { apiRequest, getAuthTokenFromUrl, KuloApiError, rest } from "../../kulo-api";
 import { translate as t } from "../../kulo-i18n";
 
-const base = "/api/assistant/health";
+const BASE = "/api/assistant/health", XP = "/training-sources/xunji", enc = encodeURIComponent;
+const api = (p: string) => `${BASE}${p}`;
+const xOpt = (signal?: AbortSignal) => ({ redirect: "error" as const, signal });
+const asXunji = (req: Promise<unknown>) => req.then(P.XunjiSyncStatusSchema.parse);
 
 export interface AppleHealthSummaryPreview {
-  dailyMetrics: Pick<AppleHealthDailyMetricInput, "localDate" | "metric" | "sum" | "avg" | "latest">[];
+  dailyMetrics: Pick<P.AppleHealthDailyMetricInput, "localDate" | "metric" | "sum" | "avg" | "latest">[];
   sleepNights: { localWakeDate: string; totalAsleepSec: number }[];
   workouts: { localDate: string; activityType: string; startMs: number }[];
 }
 
-export interface AppleHealthOwnerStatusView extends AppleHealthOwnerStatus {
-  ext?: AppleHealthExtConfig;
-  degraded?: boolean;
-  degradedReason?: string;
-  syncing?: boolean;
+export interface AppleHealthOwnerStatusView extends P.AppleHealthOwnerStatus {
+  ext?: P.AppleHealthExtConfig; degraded?: boolean; degradedReason?: string; syncing?: boolean;
 }
 
-export const fetchAppleHealthConfig = (signal?: AbortSignal) =>
-  apiRequest<AppleHealthOwnerConfig>(`${base}/config`, { signal });
-export const updateAppleHealthConfig = (body: AppleHealthOwnerConfigUpdate) =>
-  apiRequest<AppleHealthOwnerConfig>(`${base}/config`, { method: "PUT", body });
-export const fetchAppleHealthStatus = (signal?: AbortSignal) =>
-  apiRequest<AppleHealthOwnerStatusView>(`${base}/status`, { signal });
-export const fetchAppleHealthSummary = (date: string, signal?: AbortSignal) =>
-  apiRequest<AppleHealthSummaryPreview>(`${base}/summary?${new URLSearchParams({ date, days: "1" })}`, { signal });
-export const clearAppleHealthData = (expectedClearEpoch: number) =>
-  apiRequest<AppleHealthClearResponse>(`${base}/clear`, { method: "POST", body: { confirm: true, expectedClearEpoch } });
-export const deleteAppleHealthSource = (sourceDeviceId: string) =>
-  apiRequest<{ ok: true }>(`${base}/sources/${encodeURIComponent(sourceDeviceId)}`, { method: "DELETE" });
-export const fetchAppleHealthImportJob = (jobId: string, signal?: AbortSignal) =>
-  apiRequest<AppleHealthImportJobStatus>(`${base}/import/${encodeURIComponent(jobId)}`, { signal });
-
-async function uploadHealthFile<T>(path: string, file: File, contentType: string, parse: (data: unknown) => T): Promise<T> {
-  const token = getAuthTokenFromUrl();
-  const response = await fetch(`${base}${path}`, {
-    method: "POST",
-    credentials: "same-origin",
-    redirect: "error",
-    headers: {
-      Accept: "application/json",
-      "content-type": contentType,
-      "x-health-import-filename": encodeURIComponent(file.name),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: file,
-  });
-  if (!response.ok) {
-    const error = await response.json().catch(() => null) as { error?: string; message?: string } | null;
-    throw new KuloApiError(response.status,
-      error?.message ?? error?.error ?? t(`上传失败 (HTTP ${response.status})`, `Upload failed (HTTP ${response.status})`), error?.error);
-  }
-  return parse(await response.json());
-}
-
-export const uploadAppleHealthExport = (file: File): Promise<AppleHealthImportJobStatus> =>
-  uploadHealthFile("/import", file, "application/octet-stream", AppleHealthImportJobStatusSchema.parse);
-
-async function optionalRoute<T>(
-  path: string, options: Parameters<typeof apiRequest>[1], parse: (data: unknown) => T,
-): Promise<T | null> {
-  try {
-    return parse(await apiRequest<unknown>(`${base}${path}`, options));
-  } catch (cause) {
-    if (cause instanceof KuloApiError && cause.status === 404) return null;
-    throw cause;
-  }
-}
-
-export const fetchAppleHealthExtConfig = (signal?: AbortSignal): Promise<AppleHealthExtConfig | null> =>
-  optionalRoute("/config/ext", { signal }, AppleHealthExtConfigSchema.parse);
-
-export const updateAppleHealthExtConfig = async (body: AppleHealthExtConfigUpdate): Promise<AppleHealthExtConfig | null> =>
-  optionalRoute("/config/ext", { method: "PUT", body: AppleHealthExtConfigUpdateSchema.parse(body) }, AppleHealthExtConfigSchema.parse);
-
-const coverageResponseSchema = z.object({
-  items: z.array(AppleHealthMetricCoverageItemSchema),
-  updatedAt: z.number().optional(),
-  sourceDeviceId: z.string().optional(),
+const covSchema = z.object({
+  items: z.array(P.AppleHealthMetricCoverageItemSchema),
+  updatedAt: z.number().optional(), sourceDeviceId: z.string().optional(),
 });
-export type AppleHealthCoverageResponse = z.infer<typeof coverageResponseSchema>;
+export type AppleHealthCoverageResponse = z.infer<typeof covSchema>;
 
-export const fetchAppleHealthCoverage = (signal?: AbortSignal): Promise<AppleHealthCoverageResponse | null> =>
-  optionalRoute("/coverage", { signal }, (data) => coverageResponseSchema.parse(Array.isArray(data) ? { items: data } : data));
-
-export const fetchAppleHealthProfile = (signal?: AbortSignal): Promise<AppleHealthProfile | null> =>
-  optionalRoute("/profile", { signal }, AppleHealthProfileSchema.parse);
+const errBody = z.object({ error: z.string().optional(), message: z.string().optional() });
+const xunjiSyncSchema = z.object({
+  ok: z.boolean(), skipped: z.boolean().optional(), reason: z.string().optional(),
+  sessionCount: z.int().nonnegative().optional(), status: P.XunjiSyncStatusSchema,
+});
 
 export class AppleHealthProfileConflictError extends KuloApiError {
-  constructor(status: number, message: string, readonly conflict?: AppleHealthProfileConflict) {
+  constructor(status: number, message: string, readonly conflict?: P.AppleHealthProfileConflict) {
     super(status, message, conflict?.error);
     this.name = "AppleHealthProfileConflictError";
   }
 }
 
-const errorDetailsSchema = z.object({ error: z.string().optional(), message: z.string().optional() });
+export const isHealthOwnerError = (c: unknown): boolean =>
+  c instanceof KuloApiError && (c.status === 401 || c.status === 403);
+export const healthOwnerErrorMessage = (): string =>
+  t("请使用受信任的桌面端或主机管理 Apple 健康。", "Open Apple Health settings on a trusted desktop or the Hub host.");
+export const formatHealthTime = (ms: number, locale: string, dateStyle: "short" | "medium" = "medium"): string =>
+  new Intl.DateTimeFormat(locale, { dateStyle, timeStyle: "short" }).format(ms);
 
-// Profile writes need the conflict snapshot that the general REST client discards.
-async function healthJsonRequest<T>(
-  path: string, method: "PUT" | "POST", body: unknown, parse: (data: unknown) => T,
-): Promise<T> {
+async function opt<T>(path: string, opts: Parameters<typeof apiRequest>[1], parse: (d: unknown) => T): Promise<T | null> {
+  try { return parse(await apiRequest<unknown>(api(path), opts)); }
+  catch (c) { if (c instanceof KuloApiError && c.status === 404) return null; throw c; }
+}
+
+async function pWrite<T>(path: string, method: "PUT" | "POST", body: unknown, parse: (d: unknown) => T): Promise<T> {
+  try { return parse(await apiRequest<unknown>(api(path), { method, body, redirect: "error" })); }
+  catch (c) {
+    if (c instanceof KuloApiError) {
+      const d = errBody.safeParse(c.body).data, msg = d?.message ?? d?.error ?? c.message;
+      if (c.status === 409) throw new AppleHealthProfileConflictError(409, msg, P.AppleHealthProfileConflictSchema.safeParse(c.body).data);
+      if (msg !== c.message) throw new KuloApiError(c.status, msg, d?.error ?? c.code, undefined, undefined, undefined, c.body);
+    }
+    throw c;
+  }
+}
+
+async function upload<T>(path: string, file: File, ct: string, parse: (d: unknown) => T): Promise<T> {
   const token = getAuthTokenFromUrl();
-  const response = await fetch(`${base}${path}`, {
-    method, credentials: "same-origin", redirect: "error",
+  const res = await fetch(api(path), {
+    method: "POST", credentials: "same-origin", redirect: "error", body: file,
     headers: {
-      Accept: "application/json", "Content-Type": "application/json",
+      Accept: "application/json", "content-type": ct, "x-health-import-filename": enc(file.name),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify(body),
   });
-  if (response.ok) return parse(await response.json());
-
-  const data: unknown = await response.json().catch(() => null);
-  const details = errorDetailsSchema.safeParse(data).data;
-  const message = details?.message ?? details?.error ?? t(`请求失败 (HTTP ${response.status})`, `Request failed (HTTP ${response.status})`);
-  if (response.status === 409) {
-    const conflict = AppleHealthProfileConflictSchema.safeParse(data);
-    throw new AppleHealthProfileConflictError(409, message, conflict.data);
+  if (!res.ok) {
+    const e = await res.json().catch(() => null) as { error?: string; message?: string } | null;
+    throw new KuloApiError(res.status, e?.message ?? e?.error ?? t(`上传失败 (HTTP ${res.status})`, `Upload failed (HTTP ${res.status})`), e?.error);
   }
-  throw new KuloApiError(response.status, message, details?.error);
+  return parse(await res.json());
 }
 
-export const updateAppleHealthProfile = async (body: AppleHealthProfilePatchRequest): Promise<AppleHealthProfile> =>
-  healthJsonRequest("/profile", "PUT", AppleHealthProfilePatchRequestSchema.parse(body), AppleHealthProfileSchema.parse);
+export const updateAppleHealthConfig = (b: P.AppleHealthOwnerConfigUpdate) => rest.put<P.AppleHealthOwnerConfig>(api("/config"), b);
+export const fetchAppleHealthStatus = (signal?: AbortSignal) => rest.get<AppleHealthOwnerStatusView>(api("/status"), { signal });
+export const fetchAppleHealthSummary = (date: string, signal?: AbortSignal) =>
+  rest.get<AppleHealthSummaryPreview>(api(`/summary?${new URLSearchParams({ date, days: "1" })}`), { signal });
+export const clearAppleHealthData = (expectedClearEpoch: number) =>
+  rest.post<P.AppleHealthClearResponse>(api("/clear"), { confirm: true, expectedClearEpoch });
+export const deleteAppleHealthSource = (id: string) => rest.del<{ ok: true }>(api(`/sources/${enc(id)}`));
+export const fetchAppleHealthImportJob = (id: string, signal?: AbortSignal) =>
+  rest.get<P.AppleHealthImportJobStatus>(api(`/import/${enc(id)}`), { signal });
+export const uploadAppleHealthExport = (file: File) =>
+  upload("/import", file, "application/octet-stream", P.AppleHealthImportJobStatusSchema.parse);
 
-export const rollbackAppleHealthProfile = async (body: AppleHealthProfileRollbackRequest): Promise<AppleHealthProfile> =>
-  healthJsonRequest("/profile/rollback", "POST", AppleHealthProfileRollbackRequestSchema.parse(body), AppleHealthProfileSchema.parse);
+export const fetchAppleHealthExtConfig = (signal?: AbortSignal) => opt("/config/ext", { signal }, P.AppleHealthExtConfigSchema.parse);
+export const updateAppleHealthExtConfig = (b: P.AppleHealthExtConfigUpdate) =>
+  opt("/config/ext", { method: "PUT", body: P.AppleHealthExtConfigUpdateSchema.parse(b) }, P.AppleHealthExtConfigSchema.parse);
+export const fetchAppleHealthCoverage = (signal?: AbortSignal) =>
+  opt("/coverage", { signal }, (d) => covSchema.parse(Array.isArray(d) ? { items: d } : d));
 
-export const fetchAppleHealthCheckins = (signal?: AbortSignal): Promise<MainCheckin[] | null> =>
-  optionalRoute("/checkins", { signal }, (data) => MainCheckinListResponseSchema.parse(data).checkins);
+export const fetchAppleHealthProfile = (signal?: AbortSignal) => opt("/profile", { signal }, P.AppleHealthProfileSchema.parse);
+export const updateAppleHealthProfile = (b: P.AppleHealthProfilePatchRequest) =>
+  pWrite("/profile", "PUT", P.AppleHealthProfilePatchRequestSchema.parse(b), P.AppleHealthProfileSchema.parse);
+export const rollbackAppleHealthProfile = (b: P.AppleHealthProfileRollbackRequest) =>
+  pWrite("/profile/rollback", "POST", P.AppleHealthProfileRollbackRequestSchema.parse(b), P.AppleHealthProfileSchema.parse);
 
-export async function updateAppleHealthCheckin(id: string, body: MainCheckinUpdateInput): Promise<MainCheckin> {
-  const data = await apiRequest<unknown>(`${base}/checkins/${encodeURIComponent(id)}`, {
-    method: "PATCH", body: MainCheckinUpdateInputSchema.parse(body),
-  });
-  return MainCheckinSchema.parse(data);
-}
+export const fetchAppleHealthCheckins = (signal?: AbortSignal) =>
+  opt("/checkins", { signal }, (d) => P.MainCheckinListResponseSchema.parse(d).checkins);
+export const updateAppleHealthCheckin = async (id: string, b: P.MainCheckinUpdateInput) =>
+  P.MainCheckinSchema.parse(await rest.patch<unknown>(api(`/checkins/${enc(id)}`), P.MainCheckinUpdateInputSchema.parse(b)));
+export const deleteAppleHealthCheckin = (id: string) => rest.del<{ ok: true }>(api(`/checkins/${enc(id)}`));
 
-export const deleteAppleHealthCheckin = (id: string): Promise<{ ok: true }> =>
-  apiRequest(`${base}/checkins/${encodeURIComponent(id)}`, { method: "DELETE" });
+export const fetchXunjiSyncStatus = (signal?: AbortSignal) => opt(`${XP}?v=2`, xOpt(signal), P.XunjiSyncStatusSchema.parse);
+export const configureXunjiSource = (b: P.XunjiConfigInput, signal?: AbortSignal) =>
+  asXunji(rest.put<unknown>(api(`${XP}?v=2`), P.XunjiConfigInputSchema.parse(b), xOpt(signal)));
+export const disconnectXunjiSource = (signal?: AbortSignal) =>
+  asXunji(rest.del<unknown>(api(`${XP}?v=2`), undefined, xOpt(signal)));
+export const syncXunjiSource = (b?: { localDate?: string; force?: boolean }, signal?: AbortSignal) =>
+  rest.post<unknown>(api(`${XP}/sync?v=2`), b, xOpt(signal)).then(xunjiSyncSchema.parse);
 
-const xunjiPath = "/training-sources/xunji";
-const sessionsPath = `${base}/training/sessions`;
-
-export const fetchXunjiSyncStatus = (signal?: AbortSignal): Promise<XunjiSyncStatus | null> =>
-  optionalRoute(`${xunjiPath}?v=2`, { signal, redirect: "error" }, XunjiSyncStatusSchema.parse);
-
-export async function configureXunjiSource(input: XunjiConfigInput, signal?: AbortSignal): Promise<XunjiSyncStatus> {
-  const data = await apiRequest<unknown>(`${base}${xunjiPath}?v=2`, {
-    method: "PUT", body: XunjiConfigInputSchema.parse(input), redirect: "error", signal,
-  });
-  return XunjiSyncStatusSchema.parse(data);
-}
-
-export async function disconnectXunjiSource(signal?: AbortSignal): Promise<XunjiSyncStatus> {
-  const data = await apiRequest<unknown>(`${base}${xunjiPath}?v=2`, { method: "DELETE", redirect: "error", signal });
-  return XunjiSyncStatusSchema.parse(data);
-}
-
-const xunjiSyncResult = z.object({
-  ok: z.boolean(), skipped: z.boolean().optional(), reason: z.string().optional(),
-  sessionCount: z.int().nonnegative().optional(), status: XunjiSyncStatusSchema,
-});
-
-export async function syncXunjiSource(input?: { localDate?: string; force?: boolean }, signal?: AbortSignal) {
-  const data = await apiRequest<unknown>(`${base}${xunjiPath}/sync?v=2`, {
-    method: "POST", body: input, redirect: "error", signal,
-  });
-  return xunjiSyncResult.parse(data);
-}
-
-export async function fetchHealthTrainingSessions(query: HealthTrainingLogsQuery = {}, signal?: AbortSignal) {
-  const params = new URLSearchParams({ v: "2" });
-  for (const [key, value] of Object.entries(HealthTrainingLogsQuerySchema.parse(query))) {
-    if (value !== undefined) params.set(key, String(value));
-  }
-  return HealthTrainingLogsResponseSchema.parse(await apiRequest<unknown>(`${sessionsPath}?${params}`, { signal, redirect: "error" }));
-}
-
-const trainingReceipt = z.object({
-  ok: z.literal(true), action: z.string(), sessionId: z.string(), canonicalSessionId: z.string(),
-  contentRevision: z.int().nonnegative(), updatedAt: z.int().nonnegative(),
-});
-const workoutFusion = z.object({
-  sessionId: z.string(), canonicalSessionId: z.string(), fusedWorkoutHkUuid: z.string().nullable(),
-  fusionMethod: TrainingFusionMethodSchema.nullable(), fusionConfidence: z.number().nullable(), linkedWorkoutUuids: z.array(z.string()),
-});
-const trainingUpdate = z.object({
-  session: HealthTrainingSessionSchema, fusion: workoutFusion.nullable(), replayed: z.boolean(), receipt: trainingReceipt,
-});
-
-export async function createHealthTrainingSession(input: HealthTrainingLogCreate) {
-  const data = await apiRequest<unknown>(`${sessionsPath}?v=2`, {
-    method: "POST", body: HealthTrainingLogCreateSchema.parse(input), redirect: "error",
-  });
-  return trainingUpdate.extend({ created: z.boolean() }).parse(data);
-}
-
-export async function updateHealthTrainingSession(id: string, patch: HealthTrainingLogUpdate) {
-  const data = await apiRequest<unknown>(`${sessionsPath}/${encodeURIComponent(id)}?v=2`, {
-    method: "PATCH", body: HealthTrainingLogUpdateSchema.parse(patch), redirect: "error",
-  });
-  return trainingUpdate.parse(data);
-}
-
-export async function deleteHealthTrainingSession(id: string, idempotencyKey?: string) {
-  const params = new URLSearchParams({ v: "2" });
-  if (idempotencyKey !== undefined) params.set("idempotencyKey", idempotencyKey);
-  const data = await apiRequest<unknown>(`${sessionsPath}/${encodeURIComponent(id)}?${params}`, { method: "DELETE", redirect: "error" });
-  return z.object({ ok: z.literal(true), sessionId: z.string(), deleted: z.boolean(), replayed: z.boolean(), receipt: trainingReceipt }).parse(data);
-}
-
-export async function fuseHealthWorkout(input: HealthWorkoutFusionRequest) {
-  const data = await apiRequest<unknown>(`${base}/training/fuse?v=2`, {
-    method: "POST", body: HealthWorkoutFusionRequestSchema.parse(input), redirect: "error",
-  });
-  return workoutFusion.extend({
-    ok: z.literal(true), action: HealthWorkoutFusionRequestSchema.shape.action, workoutHkUuid: z.string(), replayed: z.boolean(), receipt: trainingReceipt,
-  }).parse(data);
-}
-
-export type TrainingFileImportUpload = (file: File, options?: { format?: "csv" | "json" }) => Promise<TrainingFileImportResponse>;
-
-export const uploadTrainingImportFile: TrainingFileImportUpload = (file, options) => {
-  const format = options?.format ?? (file.name.toLowerCase().endsWith(".json") || file.type === "application/json" ? "json" : "csv");
-  return uploadHealthFile(`/training/import?v=2&format=${format}`, file,
-    format === "json" ? "application/json" : "text/csv", TrainingFileImportResponseSchema.parse);
+export type TrainingFileImportUpload = (file: File, options?: { format?: "csv" | "json" }) => Promise<P.TrainingFileImportResponse>;
+export const uploadTrainingImportFile: TrainingFileImportUpload = (file, o) => {
+  const fmt = o?.format ?? (file.name.toLowerCase().endsWith(".json") || file.type === "application/json" ? "json" : "csv");
+  return upload(`/training/import?v=2&format=${fmt}`, file, fmt === "json" ? "application/json" : "text/csv", P.TrainingFileImportResponseSchema.parse);
 };
