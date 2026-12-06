@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import type http from "node:http";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { type Api, type AssistantMessage, type Context, type ImageContent, type Message, type Model, type Models, type TextContent } from "@earendil-works/pi-ai";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import type { Api, AssistantMessage, Context, ImageContent, Message, Model, Models, TextContent } from "@earendil-works/pi-ai";
+import { writeJsonFileAtomic } from "./core/json-store.js";
+import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
 import {
-  ZERO_TOOL_THINKING_HEADROOM_TOKENS,
-  isGoogleThinkingApi,
-  resolveZeroToolThinkingLevel,
-  suppressGoogleThoughtSummaries,
+  ZERO_TOOL_THINKING_HEADROOM_TOKENS, isGoogleThinkingApi,
+  resolveZeroToolThinkingLevel, suppressGoogleThoughtSummaries,
 } from "./zero-tool-thinking.js";
 
 export const MEMORY_LLM_BRIDGE_OWNER = "kulo-memory-llm-bridge-v1";
@@ -15,348 +15,153 @@ export const MEMORY_LLM_BRIDGE_FILENAME = "memory-llm-bridge.json";
 export const MEMORY_LLM_BRIDGE_PATH = "/api/internal/memory-llm/call";
 
 const LOOPBACK_ADDRS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-const ANTHROPIC_UNSUPPORTED_SCHEMA_KEYWORDS = new Set(["maxItems", "minLength", "maxLength"]);
+const ANTHROPIC_STRIP_KEYS = new Set(["maxItems", "minLength", "maxLength"]);
 const SCHEMA_MAP_KEYS = new Set(["$defs", "definitions", "properties", "patternProperties"]);
+const ALLOWED_REQ_KEYS = new Set(["providerId", "modelId", "messages", "responseSchema", "maxCompletionTokens", "temperature", "scope"]);
+const NATIVE_SCHEMA_APIS = new Set<Api>([
+  "google-vertex", "google-generative-ai", "openai-completions",
+  "openai-responses", "openai-codex-responses", "azure-openai-responses", "anthropic-messages",
+]);
+const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
 export interface MemoryLlmBridgeErrorBody {
   code:
-    | "bridge_unauthorized"
-    | "invalid_request"
-    | "model_not_found"
-    | "auth"
-    | "content_policy"
-    | "output_too_long"
-    | "rate_limit"
-    | "upstream_error";
-  message: string;
-  retryable: boolean;
-  retryAfterSeconds?: number;
+    | "bridge_unauthorized" | "invalid_request" | "model_not_found" | "auth"
+    | "content_policy" | "output_too_long" | "rate_limit" | "upstream_error";
+  message: string; retryable: boolean; retryAfterSeconds?: number;
 }
-
 export class MemoryLlmBridgeError extends Error {
-  constructor(
-    readonly status: number,
-    readonly body: MemoryLlmBridgeErrorBody,
-  ) {
-    super(body.message);
-    this.name = "MemoryLlmBridgeError";
-  }
+  constructor(readonly status: number, readonly body: MemoryLlmBridgeErrorBody) { super(body.message); this.name = "MemoryLlmBridgeError"; }
 }
-
 export interface MemoryLlmBridgeResponse {
-  text: string;
-  stopReason: string;
-  usage: {
-    inputTokens: number;
-    outputTokens: number;
-    cachedTokens: number;
-    thoughtsTokens: number;
-    totalTokens: number;
-  };
-  provider: string;
-  model: string;
+  text: string; stopReason: string;
+  usage: { inputTokens: number; outputTokens: number; cachedTokens: number; thoughtsTokens: number; totalTokens: number };
+  provider: string; model: string;
 }
-
-interface NormalizedBridgeMessage {
-  role: "system" | "user" | "assistant";
-  content: string | Array<TextContent | ImageContent>;
-}
-
-interface NormalizedBridgeRequest {
-  providerId: string;
-  modelId: string;
-  messages: NormalizedBridgeMessage[];
+interface BridgeMessage { role: "system" | "user" | "assistant"; content: string | Array<TextContent | ImageContent> }
+interface BridgeRequest {
+  providerId: string; modelId: string; messages: BridgeMessage[];
   responseSchema?: { name: string; schema: Record<string, unknown>; strict: boolean };
-  maxCompletionTokens?: number;
-  temperature?: number;
-  scope?: string;
+  maxCompletionTokens?: number; temperature?: number; scope?: string;
 }
 
-function stripUnsupportedAnthropicKeywords(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(stripUnsupportedAnthropicKeywords);
-  if (!node || typeof node !== "object") return node;
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
-    if (ANTHROPIC_UNSUPPORTED_SCHEMA_KEYWORDS.has(key)) continue;
-    if (key === "minItems" && value !== 0 && value !== 1) continue;
-    if (SCHEMA_MAP_KEYS.has(key) && value && typeof value === "object" && !Array.isArray(value)) {
-      const mapped: Record<string, unknown> = {};
-      for (const [subKey, subVal] of Object.entries(value as Record<string, unknown>)) {
-        mapped[subKey] = stripUnsupportedAnthropicKeywords(subVal);
-      }
-      result[key] = mapped;
-    } else {
-      result[key] = stripUnsupportedAnthropicKeywords(value);
-    }
+function badRequest(message: string): never {
+  throw new MemoryLlmBridgeError(400, { code: "invalid_request", message, retryable: false });
+}
+
+function stripAnthropicKeywords(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(stripAnthropicKeywords);
+  if (!isRecord(node)) return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (ANTHROPIC_STRIP_KEYS.has(k) || (k === "minItems" && v !== 0 && v !== 1)) continue;
+    out[k] = SCHEMA_MAP_KEYS.has(k) && isRecord(v)
+      ? Object.fromEntries(Object.entries(v).map(([ck, cv]) => [ck, stripAnthropicKeywords(cv)]))
+      : stripAnthropicKeywords(v);
   }
-  return result;
+  return out;
 }
 
-function parseDataUrlImage(url: string): ImageContent | undefined {
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(url.trim());
-  if (!match) return undefined;
-  return { type: "image", mimeType: match[1]!, data: match[2]! };
-}
-
-function normalizeMessageContent(raw: unknown): string | Array<TextContent | ImageContent> {
+function normalizeContent(raw: unknown): string | Array<TextContent | ImageContent> {
   if (typeof raw === "string") return raw;
   if (!Array.isArray(raw)) return String(raw ?? "");
   const parts: Array<TextContent | ImageContent> = [];
   for (const item of raw) {
-    if (!item || typeof item !== "object") {
-      parts.push({ type: "text", text: String(item ?? "") });
-      continue;
-    }
-    const part = item as Record<string, unknown>;
-    if (part.type === "text" && typeof part.text === "string") {
-      parts.push({ type: "text", text: part.text });
-    } else if (part.type === "image_url") {
-      const imageUrl = part.image_url;
-      const url = typeof imageUrl === "string"
-        ? imageUrl
-        : imageUrl && typeof imageUrl === "object" && typeof (imageUrl as Record<string, unknown>).url === "string"
-          ? String((imageUrl as Record<string, unknown>).url)
-          : "";
-      const parsed = parseDataUrlImage(url);
-      if (parsed) parts.push(parsed);
-    } else if (part.type === "image" && typeof part.mimeType === "string" && typeof part.data === "string") {
-      parts.push({ type: "image", mimeType: part.mimeType, data: part.data });
+    if (!isRecord(item)) { parts.push({ type: "text", text: String(item ?? "") }); continue; }
+    if (item.type === "text" && typeof item.text === "string") parts.push({ type: "text", text: item.text });
+    else if (item.type === "image_url") {
+      const url = typeof item.image_url === "string" ? item.image_url : isRecord(item.image_url) && typeof item.image_url.url === "string" ? item.image_url.url : "";
+      const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(url.trim());
+      if (m) parts.push({ type: "image", mimeType: m[1]!, data: m[2]! });
+    } else if (item.type === "image" && typeof item.mimeType === "string" && typeof item.data === "string") {
+      parts.push({ type: "image", mimeType: item.mimeType, data: item.data });
     }
   }
   return parts.length ? parts : "";
 }
 
-function contentAsPlainText(content: string | Array<TextContent | ImageContent>): string {
-  if (typeof content === "string") return content;
-  return content
-    .filter((part): part is TextContent => part.type === "text")
-    .map((part) => part.text)
-    .join("\n");
-}
+const asPlainText = (c: string | Array<TextContent | ImageContent>): string =>
+  typeof c === "string" ? c : c.filter((p): p is TextContent => p.type === "text").map((p) => p.text).join("\n");
 
-function validateRequest(raw: unknown): NormalizedBridgeRequest {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "请求体格式无效。", retryable: false });
-  }
-  const obj = raw as Record<string, unknown>;
-  const allowedKeys = new Set(["providerId", "modelId", "messages", "responseSchema", "maxCompletionTokens", "temperature", "scope"]);
-  if (Object.keys(obj).some((key) => !allowedKeys.has(key))) {
-    throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "请求包含不支持的字段。", retryable: false });
-  }
-  const providerId = typeof obj.providerId === "string" ? obj.providerId.trim() : "";
-  const modelId = typeof obj.modelId === "string" ? obj.modelId.trim() : "";
-  if (!providerId || providerId.length > 160 || /[\x00-\x1f\x7f]/.test(providerId) ||
-    !modelId || modelId.length > 240 || /[\x00-\x1f\x7f]/.test(modelId)) {
-    throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "模型标识无效。", retryable: false });
-  }
-  if (!Array.isArray(obj.messages) || obj.messages.length === 0 || obj.messages.length > 200) {
-    throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "消息列表无效。", retryable: false });
-  }
-  const messages: NormalizedBridgeMessage[] = obj.messages.map((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "消息条目无效。", retryable: false });
-    }
-    const item = entry as Record<string, unknown>;
-    const rawRole = typeof item.role === "string" ? item.role : "user";
-    const role: NormalizedBridgeMessage["role"] = rawRole === "system" || rawRole === "developer"
-      ? "system"
-      : rawRole === "assistant"
-        ? "assistant"
-        : "user";
-    return { role, content: normalizeMessageContent(item.content) };
+function validateRequest(raw: unknown): BridgeRequest {
+  if (!isRecord(raw) || Object.keys(raw).some((k) => !ALLOWED_REQ_KEYS.has(k))) badRequest("请求体格式无效或包含不支持的字段。");
+  const providerId = readNonEmptyString(raw.providerId, 160), modelId = readNonEmptyString(raw.modelId, 240);
+  if (!providerId || /[\x00-\x1f\x7f]/.test(providerId) || !modelId || /[\x00-\x1f\x7f]/.test(modelId)) badRequest("模型标识无效。");
+  if (!Array.isArray(raw.messages) || !raw.messages.length || raw.messages.length > 200) badRequest("消息列表无效。");
+  const messages: BridgeMessage[] = raw.messages.map((e) => {
+    if (!isRecord(e)) badRequest("消息条目无效。");
+    return {
+      role: e.role === "system" || e.role === "developer" ? "system" : e.role === "assistant" ? "assistant" : "user",
+      content: normalizeContent(e.content),
+    };
   });
-
-  let responseSchema: NormalizedBridgeRequest["responseSchema"];
-  if (obj.responseSchema !== undefined && obj.responseSchema !== null) {
-    if (typeof obj.responseSchema !== "object" || Array.isArray(obj.responseSchema)) {
-      throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "responseSchema 无效。", retryable: false });
-    }
-    const rs = obj.responseSchema as Record<string, unknown>;
-    if (!rs.schema || typeof rs.schema !== "object" || Array.isArray(rs.schema)) {
-      throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "responseSchema.schema 无效。", retryable: false });
-    }
-    const rawName = typeof rs.name === "string" && rs.name.trim() ? rs.name.trim() : "response";
-    const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "response";
-    responseSchema = {
-      name: safeName,
-      schema: rs.schema as Record<string, unknown>,
-      strict: Boolean(rs.strict),
-    };
+  let responseSchema: BridgeRequest["responseSchema"];
+  if (raw.responseSchema !== undefined && raw.responseSchema !== null) {
+    if (!isRecord(raw.responseSchema) || !isRecord(raw.responseSchema.schema)) badRequest("responseSchema 无效。");
+    const name = (readNonEmptyString(raw.responseSchema.name) ?? "response").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "response";
+    responseSchema = { name, schema: raw.responseSchema.schema, strict: Boolean(raw.responseSchema.strict) };
   }
-
-  let maxCompletionTokens: number | undefined;
-  if (obj.maxCompletionTokens !== undefined && obj.maxCompletionTokens !== null) {
-    if (typeof obj.maxCompletionTokens !== "number" || !Number.isFinite(obj.maxCompletionTokens) || obj.maxCompletionTokens < 1 || obj.maxCompletionTokens > 131_072) {
-      throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "maxCompletionTokens 无效。", retryable: false });
-    }
-    maxCompletionTokens = Math.trunc(obj.maxCompletionTokens);
-  }
-
-  let temperature: number | undefined;
-  if (obj.temperature !== undefined && obj.temperature !== null) {
-    if (typeof obj.temperature !== "number" || !Number.isFinite(obj.temperature) || obj.temperature < 0 || obj.temperature > 2) {
-      throw new MemoryLlmBridgeError(400, { code: "invalid_request", message: "temperature 无效。", retryable: false });
-    }
-    temperature = obj.temperature;
-  }
-
-  const scope = typeof obj.scope === "string" ? obj.scope.slice(0, 64) : undefined;
-  return { providerId, modelId, messages, responseSchema, maxCompletionTokens, temperature, scope };
-}
-
-function buildContext(
-  model: Model<Api>,
-  messages: NormalizedBridgeMessage[],
-  schemaPromptSuffix?: string,
-): Context {
-  const systemParts: string[] = [];
-  const conversation: Message[] = [];
-  const now = Date.now();
-
-  for (const item of messages) {
-    if (item.role === "system") {
-      const text = contentAsPlainText(item.content).trim();
-      if (text) systemParts.push(text);
-    } else if (item.role === "assistant") {
-      const text = contentAsPlainText(item.content);
-      const assistant: AssistantMessage = {
-        role: "assistant",
-        content: [{ type: "text", text }],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        stopReason: "stop",
-        timestamp: now,
-      };
-      conversation.push(assistant);
-    } else {
-      conversation.push({
-        role: "user",
-        content: item.content,
-        timestamp: now,
-      });
-    }
-  }
-
-  if (schemaPromptSuffix) {
-    systemParts.push(schemaPromptSuffix);
-  }
-  if (!conversation.length) {
-    conversation.push({ role: "user", content: "Respond according to the instructions.", timestamp: now });
-  }
-
-  const systemPrompt = systemParts.join("\n\n").trim();
-  return {
-    ...(systemPrompt ? { systemPrompt } : {}),
-    messages: conversation,
+  const num = (v: unknown, min: number, max: number, label: string, trunc = false): number | undefined => {
+    if (v === undefined || v === null) return undefined;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) badRequest(`${label} 无效。`);
+    return trunc ? Math.trunc(v) : v;
   };
+  return compact({
+    providerId, modelId, messages, responseSchema,
+    maxCompletionTokens: num(raw.maxCompletionTokens, 1, 131_072, "maxCompletionTokens", true),
+    temperature: num(raw.temperature, 0, 2, "temperature"),
+    scope: typeof raw.scope === "string" ? raw.scope.slice(0, 64) : undefined,
+  });
 }
 
-function supportsNativeSchema(api: Api): boolean {
-  return api === "google-vertex"
-    || api === "google-generative-ai"
-    || api === "openai-completions"
-    || api === "openai-responses"
-    || api === "openai-codex-responses"
-    || api === "azure-openai-responses"
-    || api === "anthropic-messages";
+function buildContext(model: Model<Api>, messages: BridgeMessage[], schemaSuffix?: string): Context {
+  const sys: string[] = [], conv: Message[] = [], now = Date.now();
+  for (const m of messages) {
+    if (m.role === "system") { const t = asPlainText(m.content).trim(); if (t) sys.push(t); }
+    else if (m.role === "assistant") {
+      conv.push({
+        role: "assistant", content: [{ type: "text", text: asPlainText(m.content) }],
+        api: model.api, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: "stop", timestamp: now,
+      });
+    } else conv.push({ role: "user", content: m.content, timestamp: now });
+  }
+  if (schemaSuffix) sys.push(schemaSuffix);
+  if (!conv.length) conv.push({ role: "user", content: "Respond according to the instructions.", timestamp: now });
+  return compact({ systemPrompt: sys.join("\n\n").trim() || undefined, messages: conv });
 }
 
-function injectNativeSchema(
-  api: Api,
-  payload: unknown,
-  schema: { name: string; schema: Record<string, unknown>; strict: boolean },
-): unknown {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
-  const copy = { ...(payload as Record<string, unknown>) };
-  if (api === "google-vertex" || api === "google-generative-ai") {
-    const config = copy.config && typeof copy.config === "object" && !Array.isArray(copy.config)
-      ? { ...(copy.config as Record<string, unknown>) }
-      : {};
-    config.responseMimeType = "application/json";
-    config.responseJsonSchema = schema.schema;
-    copy.config = config;
-    return copy;
-  }
-  if (api === "openai-completions") {
-    copy.response_format = {
-      type: "json_schema",
-      json_schema: {
-        name: schema.name,
-        strict: schema.strict,
-        schema: schema.schema,
-      },
-    };
-    return copy;
-  }
-  if (api === "openai-responses" || api === "openai-codex-responses" || api === "azure-openai-responses") {
-    const text = copy.text && typeof copy.text === "object" && !Array.isArray(copy.text)
-      ? { ...(copy.text as Record<string, unknown>) }
-      : {};
-    text.format = {
-      type: "json_schema",
-      name: schema.name,
-      strict: schema.strict,
-      schema: schema.schema,
-    };
-    copy.text = text;
-    return copy;
-  }
-  if (api === "anthropic-messages") {
-    const outputConfig = copy.output_config && typeof copy.output_config === "object" && !Array.isArray(copy.output_config)
-      ? { ...(copy.output_config as Record<string, unknown>) }
-      : {};
-    outputConfig.format = {
-      type: "json_schema",
-      schema: stripUnsupportedAnthropicKeywords(schema.schema),
-    };
-    copy.output_config = outputConfig;
-    return copy;
-  }
-  return copy;
+function injectNativeSchema(api: Api, payload: unknown, schema: { name: string; schema: Record<string, unknown>; strict: boolean }): unknown {
+  if (!isRecord(payload)) return payload;
+  const merge = (k: string, extra: Record<string, unknown>) => ({ ...payload, [k]: { ...(isRecord(payload[k]) ? payload[k] : {}), ...extra } });
+  if (api === "google-vertex" || api === "google-generative-ai") return merge("config", { responseMimeType: "application/json", responseJsonSchema: schema.schema });
+  if (api === "openai-completions") return { ...payload, response_format: { type: "json_schema", json_schema: schema } };
+  if (api === "anthropic-messages") return merge("output_config", { format: { type: "json_schema", schema: stripAnthropicKeywords(schema.schema) } });
+  return merge("text", { format: { type: "json_schema", ...schema } });
 }
+
+const ERROR_RULES: ReadonlyArray<readonly [RegExp, number, MemoryLlmBridgeErrorBody["code"], boolean]> = [
+  [/(?:\b401\b|\b403\b|unauthorized|invalid[_\s-]*api[_\s-]*key|authentication|permission[_\s-]*denied|api key not valid|unauthenticated)/i, 403, "auth", false],
+  [/(?:content[_\s-]*filter|content[_\s-]*policy|safety|blocked|refusal|prohibited)/i, 400, "content_policy", false],
+  [/(?:\b429\b|rate[_\s-]*limit|quota|resource[_\s-]*exhausted|too many requests)/i, 429, "rate_limit", true],
+];
 
 function classifyProviderError(message: string): MemoryLlmBridgeError {
-  const lower = message.toLowerCase();
-  if (/(?:\b401\b|\b403\b|unauthorized|invalid[_\s-]*api[_\s-]*key|authentication|permission[_\s-]*denied|api key not valid|unauthenticated)/.test(lower)) {
-    return new MemoryLlmBridgeError(403, { code: "auth", message, retryable: false });
+  for (const [re, status, code, retryable] of ERROR_RULES) {
+    if (!re.test(message)) continue;
+    const retryAfter = code === "rate_limit" ? /retry[^\d]{0,16}(\d+(?:\.\d+)?)\s*s/i.exec(message)?.[1] : undefined;
+    return new MemoryLlmBridgeError(status, compact({
+      code, message, retryable, retryAfterSeconds: retryAfter && Number.isFinite(Number(retryAfter)) ? Number(retryAfter) : undefined,
+    }));
   }
-  if (/(?:content[_\s-]*filter|content[_\s-]*policy|safety|blocked|refusal|prohibited)/.test(lower)) {
-    return new MemoryLlmBridgeError(400, { code: "content_policy", message, retryable: false });
-  }
-  if (/(?:\b429\b|rate[_\s-]*limit|quota|resource[_\s-]*exhausted|too many requests)/.test(lower)) {
-    const retryMatch = /retry[^\d]{0,16}(\d+(?:\.\d+)?)\s*s/i.exec(message);
-    const retryAfterSeconds = retryMatch ? Number(retryMatch[1]) : undefined;
-    return new MemoryLlmBridgeError(429, {
-      code: "rate_limit",
-      message,
-      retryable: true,
-      ...(retryAfterSeconds && Number.isFinite(retryAfterSeconds) ? { retryAfterSeconds } : {}),
-    });
-  }
-  const retryable = /(?:\b5\d\d\b|timeout|timed out|overloaded|temporar|unavailable|econnreset|socket|fetch failed|network)/.test(lower);
+  const retryable = /(?:\b5\d\d\b|timeout|timed out|overloaded|temporar|unavailable|econnreset|socket|fetch failed|network)/i.test(message);
   return new MemoryLlmBridgeError(retryable ? 502 : 400, { code: "upstream_error", message, retryable });
 }
 
-function looksLikeSchemaRejection(message: string): boolean {
-  const lower = message.toLowerCase();
-  return !/(?:\b401\b|\b403\b|\b429\b|unauthorized|authentication|rate[_\s-]*limit|quota|content[_\s-]*policy)/.test(lower)
-    && /(?:\b400\b|bad request|schema|response_format|responsejsonschema|response_json_schema|output_config|text\.format|structured|additionalproperties|unsupported|invalid argument|invalid_request_error)/.test(lower);
-}
+const looksLikeSchemaRejection = (msg: string): boolean =>
+  !/(?:\b401\b|\b403\b|\b429\b|unauthorized|authentication|rate[_\s-]*limit|quota|content[_\s-]*policy)/i.test(msg)
+  && /(?:\b400\b|bad request|schema|response_format|responsejsonschema|response_json_schema|output_config|text\.format|structured|additionalproperties|unsupported|invalid argument|invalid_request_error)/i.test(msg);
 
-function extractTextFromAssistant(message: AssistantMessage): string {
-  return message.content
-    .filter((block): block is TextContent => block.type === "text")
-    .map((block) => block.text)
-    .join("");
-}
-
-export interface MemoryLlmBridgeOptions {
-  stateDir: string;
-  models: Models;
-  redact?: (value: string) => string;
-}
+export interface MemoryLlmBridgeOptions { stateDir: string; models: Models; redact?: (value: string) => string }
 
 export class MemoryLlmBridge {
   readonly descriptorPath: string;
@@ -368,28 +173,19 @@ export class MemoryLlmBridge {
   constructor(options: MemoryLlmBridgeOptions) {
     this.descriptorPath = path.join(path.resolve(options.stateDir), MEMORY_LLM_BRIDGE_FILENAME);
     this.#models = options.models;
-    this.#redact = options.redact ?? ((value) => value);
+    this.#redact = options.redact ?? ((v) => v);
   }
-
-  get published(): boolean {
-    return this.#published;
-  }
+  get published(): boolean { return this.#published; }
 
   publish(port: number): () => void {
     const token = randomBytes(32).toString("hex");
     this.#token = token;
-    const url = `http://127.0.0.1:${port}${MEMORY_LLM_BRIDGE_PATH}`;
-    const dir = path.dirname(this.descriptorPath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      const info = fs.lstatSync(this.descriptorPath);
-      if (info.isSymbolicLink()) throw new Error("Memory LLM bridge descriptor cannot be a symlink.");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (fs.lstatSync(this.descriptorPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error("Memory LLM bridge descriptor cannot be a symlink.");
     }
-    const tmp = `${this.descriptorPath}.${randomUUID()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ owner: MEMORY_LLM_BRIDGE_OWNER, url, token, pid: process.pid }), { mode: 0o600, flag: "wx" });
-    fs.renameSync(tmp, this.descriptorPath);
+    writeJsonFileAtomic(this.descriptorPath, {
+      owner: MEMORY_LLM_BRIDGE_OWNER, url: `http://127.0.0.1:${port}${MEMORY_LLM_BRIDGE_PATH}`, token, pid: process.pid,
+    }, { mode: 0o600, fsync: false });
     fs.chmodSync(this.descriptorPath, 0o600);
     this.#published = true;
 
@@ -399,115 +195,72 @@ export class MemoryLlmBridge {
       disposed = true;
       if (this.#token === token) this.#published = false;
       try {
-        const info = fs.lstatSync(this.descriptorPath);
-        if (!info.isFile() || info.isSymbolicLink()) return;
-        const current = JSON.parse(fs.readFileSync(this.descriptorPath, "utf8")) as { token?: string };
-        if (current.token === token) fs.unlinkSync(this.descriptorPath);
-      } catch {
-        // Already removed or replaced by a newer listener.
-      }
+        const st = fs.lstatSync(this.descriptorPath);
+        if (st.isFile() && !st.isSymbolicLink() && (JSON.parse(fs.readFileSync(this.descriptorPath, "utf8")) as { token?: string }).token === token) {
+          fs.unlinkSync(this.descriptorPath);
+        }
+      } catch { /* already removed */ }
     };
   }
 
   authenticate(req: http.IncomingMessage): boolean {
-    if (!this.#published) return false;
-    const remote = req.socket.remoteAddress ?? "";
-    if (!LOOPBACK_ADDRS.has(remote)) return false;
+    if (!this.#published || !LOOPBACK_ADDRS.has(req.socket.remoteAddress ?? "")) return false;
     if (req.headers["x-kulo-connector"] !== undefined || req.headers["x-moco-connector"] !== undefined) return false;
-    const headerToken = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
-    if (!headerToken || headerToken.length > 512) return false;
-    const supplied = Buffer.from(headerToken);
-    const expected = Buffer.from(this.#token);
+    const tok = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
+    if (!tok || tok.length > 512) return false;
+    const supplied = Buffer.from(tok), expected = Buffer.from(this.#token);
     return supplied.length === expected.length && timingSafeEqual(supplied, expected);
   }
 
   async handleCall(rawBody: unknown, signal?: AbortSignal): Promise<MemoryLlmBridgeResponse> {
-    const request = validateRequest(rawBody);
-    const model = this.#models.getModel(request.providerId, request.modelId);
+    const req = validateRequest(rawBody), model = this.#models.getModel(req.providerId, req.modelId);
     if (!model) {
-      throw new MemoryLlmBridgeError(404, {
-        code: "model_not_found",
-        message: `模型 ${request.providerId}/${request.modelId} 未在 Kulo 中配置或不可用。`,
-        retryable: false,
-      });
+      throw new MemoryLlmBridgeError(404, { code: "model_not_found", message: `模型 ${req.providerId}/${req.modelId} 未在 Kulo 中配置或不可用。`, retryable: false });
     }
-
-    const minThinkingLevel = resolveZeroToolThinkingLevel(model, this.#models);
-    const thinkingHeadroom = minThinkingLevel !== "off" ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
-    const isGoogleApi = isGoogleThinkingApi(model.api);
-
-    const invoke = async (useNativeSchema: boolean): Promise<AssistantMessage> => {
-      const schemaPromptSuffix = request.responseSchema && !useNativeSchema
-        ? `You must respond ONLY with valid JSON matching this schema (no markdown code fences or extra text):\n${JSON.stringify(request.responseSchema.schema, null, 2)}`
+    const minThinking = resolveZeroToolThinkingLevel(model, this.#models);
+    const headroom = minThinking !== "off" ? ZERO_TOOL_THINKING_HEADROOM_TOKENS : 0;
+    const isGoogle = isGoogleThinkingApi(model.api);
+    const invoke = (useNative: boolean): Promise<AssistantMessage> => {
+      const suffix = req.responseSchema && !useNative
+        ? `You must respond ONLY with valid JSON matching this schema (no markdown code fences or extra text):\n${JSON.stringify(req.responseSchema.schema, null, 2)}`
         : undefined;
-      const context = buildContext(model, request.messages, schemaPromptSuffix);
-      const maxTokens = request.maxCompletionTokens !== undefined
-        ? Math.min(request.maxCompletionTokens + thinkingHeadroom, model.maxTokens || (request.maxCompletionTokens + thinkingHeadroom))
-        : undefined;
-      const needsPayloadTransform = Boolean((request.responseSchema && useNativeSchema) || isGoogleApi);
-      return this.#models.completeSimple(model, context, {
-        ...(maxTokens !== undefined ? { maxTokens } : {}),
-        ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
-        ...(minThinkingLevel !== "off" ? { reasoning: minThinkingLevel } : {}),
-        ...(signal ? { signal } : {}),
-        cacheRetention: "none",
-        ...(needsPayloadTransform
-          ? {
-              onPayload: (payload: unknown) => {
-                let next = request.responseSchema && useNativeSchema
-                  ? injectNativeSchema(model.api, payload, request.responseSchema)
-                  : payload;
-                if (isGoogleApi) next = suppressGoogleThoughtSummaries(model.api, next);
-                return next;
-              },
+      const maxTokens = req.maxCompletionTokens !== undefined
+        ? Math.min(req.maxCompletionTokens + headroom, model.maxTokens || (req.maxCompletionTokens + headroom)) : undefined;
+      return this.#models.completeSimple(model, buildContext(model, req.messages, suffix), compact({
+        maxTokens, temperature: req.temperature, reasoning: minThinking !== "off" ? minThinking : undefined,
+        signal, cacheRetention: "none" as const,
+        onPayload: (req.responseSchema && useNative) || isGoogle
+          ? (p: unknown) => {
+              const next = req.responseSchema && useNative ? injectNativeSchema(model.api, p, req.responseSchema) : p;
+              return isGoogle ? suppressGoogleThoughtSummaries(model.api, next) : next;
             }
-          : {}),
-      });
+          : undefined,
+      }));
     };
 
-    const tryNative = Boolean(request.responseSchema && supportsNativeSchema(model.api));
+    const tryNative = Boolean(req.responseSchema && NATIVE_SCHEMA_APIS.has(model.api));
     let assistant: AssistantMessage;
     try {
       assistant = await invoke(tryNative);
-      if (assistant.stopReason === "error" && tryNative && looksLikeSchemaRejection(assistant.errorMessage ?? "")) {
-        assistant = await invoke(false);
-      }
-    } catch (error) {
-      const message = this.#redact(error instanceof Error ? error.message : String(error));
-      if (tryNative && looksLikeSchemaRejection(message)) {
-        try {
-          assistant = await invoke(false);
-        } catch (fallbackError) {
-          throw classifyProviderError(this.#redact(fallbackError instanceof Error ? fallbackError.message : String(fallbackError)));
-        }
-      } else {
-        throw classifyProviderError(message);
-      }
+      if (assistant.stopReason === "error" && tryNative && looksLikeSchemaRejection(assistant.errorMessage ?? "")) assistant = await invoke(false);
+    } catch (err) {
+      const msg = this.#redact(err instanceof Error ? err.message : String(err));
+      if (!tryNative || !looksLikeSchemaRejection(msg)) throw classifyProviderError(msg);
+      try { assistant = await invoke(false); }
+      catch (e2) { throw classifyProviderError(this.#redact(e2 instanceof Error ? e2.message : String(e2))); }
     }
-
     if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
-      const message = this.#redact(assistant.errorMessage || `Model call failed (${assistant.stopReason})`);
-      throw classifyProviderError(message);
+      throw classifyProviderError(this.#redact(assistant.errorMessage || `Model call failed (${assistant.stopReason})`));
     }
-
-    const text = extractTextFromAssistant(assistant);
-    const inputTokens = assistant.usage?.input ?? 0;
-    const outputTokens = assistant.usage?.output ?? 0;
-    const cachedTokens = assistant.usage?.cacheRead ?? 0;
-    const totalTokens = assistant.usage?.totalTokens ?? (inputTokens + outputTokens);
-
+    const inputTokens = assistant.usage?.input ?? 0, outputTokens = assistant.usage?.output ?? 0;
     return {
-      text,
+      text: assistant.content.filter((b): b is TextContent => b.type === "text").map((b) => b.text).join(""),
       stopReason: assistant.stopReason,
       usage: {
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        thoughtsTokens: assistant.usage?.reasoning ?? 0,
-        totalTokens,
+        inputTokens, outputTokens, cachedTokens: assistant.usage?.cacheRead ?? 0,
+        thoughtsTokens: assistant.usage?.reasoning ?? 0, totalTokens: assistant.usage?.totalTokens ?? (inputTokens + outputTokens),
       },
-      provider: request.providerId,
-      model: request.modelId,
+      provider: req.providerId, model: req.modelId,
     };
   }
 }

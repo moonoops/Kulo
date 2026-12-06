@@ -1,49 +1,175 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  LiveDoc,
-  defineExtension,
-  defineTask,
-  type ConversationId,
-  type Cursor,
-  type EntryId,
-  type Harness,
-  type TaskId,
-  type Tx,
+  AssistantEntry, CompactionEntry, LiveDoc, SystemEntry, ToolResultEntry, UserEntry, defineExtension, defineTask,
+  type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
-import type { MainArchiveFlushStatus } from "@kulo/protocol";
+import { isSilentCoordinatorReplyText, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
 import {
-  buildContinuousFlushBatch,
-  isCursorAhead,
-  parseFlushExtraction,
-  type FlushedSourceRole,
-  type ScannedBatchItem,
-} from "./memory-flush-extract.js";
+  HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry,
+  MemoryContextRevocationEntry, marksPrivateHealthTurn, privateEntryIds,
+} from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
+import { compact, isRecord } from "./core/validation.js";
+import { isSafeMemoryText } from "./hindsight.js";
+import { matchesForgottenTerm } from "./memory-forget.js";
 import { PersonalityDoc } from "./personality.js";
-import { KuloProjectsDoc } from "./projects.js";
-import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-doc.js";
-import { KuloStateDoc, isOrchestratorConversation, resolveActiveRootConversationId } from "./state.js";
+import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
+import { isContextSyncEntry } from "./recent-work.js";
+import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
 import {
-  KuloWorkingMemoryDoc,
-  commitWorkingMemory,
-  tryCommitWorkingMemory,
-  upsertWorkingMemoryRecord,
-  type ConversationMemoryCursor,
-  type WorkingMemoryRecord,
+  CoordinatorEventEntry, KuloStateDoc, MediaRelayEntry, WorkerRecoveryEntry, WorkerRelayEntry, WorkerWatchdogEntry,
+  isLegacyInternalUserEntry, isOrchestratorConversation, resolveActiveRootConversationId, type KuloDurableState,
+} from "./state.js";
+import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
+import { VoiceCallSummaryEntry } from "./voice-call-summary.js";
+import { VoiceTranscriptEntry } from "./voice-transcripts.js";
+import {
+  KuloWorkingMemoryDoc, bucketIdForScope, commitWorkingMemory, computeMemoryFingerprint, formatLocalDate,
+  isSuspiciousMemoryInstruction, normalizeMemorySummary, tryCommitWorkingMemory, upsertWorkingMemoryRecord,
+  type ConversationMemoryCursor, type WorkingMemoryCategory, type WorkingMemoryEvidenceLevel, type WorkingMemoryRecord,
 } from "./working-memory.js";
 
-export {
-  buildContinuousFlushBatch,
-  verifyFlushExtraction,
-  type FlushedSourceRole,
-  type ScannedBatchItem,
-} from "./memory-flush-extract.js";
+export type FlushedSourceRole = "user" | "assistant" | "tool_result";
+export interface ScannedBatchItem {
+  entryId: number; role: FlushedSourceRole; text: string; timestamp: number; charOffset: number; isPartial: boolean;
+}
+export type FlushExtractionParseResult =
+  | { ok: true; records: WorkingMemoryRecord[] }
+  | { ok: false; reason: "invalid_json" | "missing_items_array" };
 
 export const MEMORY_FLUSH_TASK_NAME = "kulo.memory-flush";
 export const MEMORY_FLUSH_BATCH_BUDGET_CHARS = 24_000;
-const MEMORY_FLUSH_MAX_BATCHES_PER_STEP = 12;
-const MEMORY_FLUSH_FAILURE_BACKOFF_BASE_MS = 60_000;
-const MEMORY_FLUSH_FAILURE_BACKOFF_MAX_MS = 30 * 60_000;
+const MAX_BATCHES_PER_STEP = 12, BACKOFF_BASE_MS = 60_000, BACKOFF_MAX_MS = 30 * 60_000;
+const DONE = { status: "terminal" as const, outcome: { status: "completed" as const, result: null } };
+const SKIP_KINDS = new Set<string>([
+  SystemEntry.kind, CompactionEntry.kind, MediaRelayEntry.kind, WorkerRelayEntry.kind,
+  WorkerWatchdogEntry.kind, WorkerRecoveryEntry.kind, VoiceCallSummaryEntry.kind,
+  MemoryContextEntry.kind, MemoryContextRevocationEntry.kind,
+]);
+
+export const isCursorAhead = (nextId: number, nextOff: number, curId: number, curOff: number): boolean =>
+  nextId !== curId ? nextId > curId : (nextOff > 0 ? nextOff : Infinity) > (curOff > 0 ? curOff : Infinity);
+
+export function extractEntryTextAndRole(
+  entry: EntryRecord, redact: (text: string) => string,
+): { role: FlushedSourceRole; text: string; timestamp: number } | undefined {
+  if (SKIP_KINDS.has(entry.kind) || marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES) || isContextSyncEntry(entry) || isLegacyInternalUserEntry(entry)) return undefined;
+  if (CoordinatorEventEntry.is(entry)) {
+    if (entry.data.eventKind !== "user_task_instruction" || typeof entry.data.manualText !== "string") return undefined;
+    const safe = redact(redactSensitiveText(entry.data.manualText.trim())).trim();
+    return safe ? { role: "user", text: safe, timestamp: entry.data.createdAt || Date.now() } : undefined;
+  }
+  let role: FlushedSourceRole | undefined, timestamp = 0;
+  const parts: string[] = [], data = isRecord(entry.data) ? entry.data : undefined;
+  if (entry.kind === VoiceTranscriptEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
+    role = data.role === "assistant" ? "assistant" : "user"; parts.push(data.text);
+    if (typeof data.createdAt === "number") timestamp = data.createdAt;
+  } else if (entry.kind === ContentPublicationEntry.kind && data) {
+    role = "assistant";
+    if (Array.isArray(data.parts)) {
+      for (const p of data.parts) if (isRecord(p) && typeof p.text === "string" && p.text.trim()) parts.push(p.text);
+    } else if (typeof data.fallbackText === "string" && data.fallbackText.trim()) parts.push(data.fallbackText);
+    if (typeof data.createdAt === "number") timestamp = data.createdAt;
+  } else if (entry.kind === KuloUserEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
+    role = "user"; parts.push(data.text);
+  }
+  if (!parts.length && Array.isArray(entry.model)) {
+    const pushBlocks = (content: unknown, prefix = "") => {
+      if (typeof content === "string") parts.push(prefix + content);
+      else if (Array.isArray(content)) for (const b of content) if (b?.type === "text" && b.text) parts.push(prefix + b.text);
+    };
+    for (const msg of entry.model) {
+      if (typeof msg.timestamp === "number" && msg.timestamp > timestamp) timestamp = msg.timestamp;
+      if (msg.role === "user" || msg.role === "assistant") { role ??= msg.role; pushBlocks(msg.content); }
+      else if (msg.role === "toolResult" && !MEMORY_TOOL_ECHO_SKIP_NAMES.has(msg.toolName)) {
+        role ??= "tool_result"; pushBlocks(msg.content, `[tool:${msg.toolName}] `);
+      }
+    }
+  }
+  role ??= UserEntry.is(entry) ? "user" : AssistantEntry.is(entry) ? "assistant" : ToolResultEntry.is(entry) ? "tool_result" : undefined;
+  const raw = parts.join("\n").trim();
+  if (!role || !raw || (role === "assistant" && isSilentCoordinatorReplyText(raw))) return undefined;
+  const safe = redact(redactSensitiveText(raw)).trim();
+  return safe ? { role, text: safe, timestamp: timestamp || Date.now() } : undefined;
+}
+
+export function buildContinuousFlushBatch(
+  entries: readonly EntryRecord[], startEntryId: number, startCharOffset: number, budgetChars: number,
+  redact: (text: string) => string, privateIds = privateEntryIds(entries),
+): { items: ScannedBatchItem[]; nextLastFlushedEntryId: number; nextLastFlushedCharOffset: number; hasMoreInSlice: boolean } {
+  const items: ScannedBatchItem[] = [];
+  let usedChars = 0, nextEntryId = Math.max(0, startEntryId - 1), nextCharOffset = 0, hasMoreInSlice = false;
+  for (const entry of entries) {
+    const entryId = Number(entry.id);
+    if (entryId < startEntryId) continue;
+    const ext = privateIds.has(entryId) ? undefined : extractEntryTextAndRole(entry, redact);
+    const offset = entryId === startEntryId ? Math.max(0, startCharOffset) : 0;
+    const rem = ext ? (offset > 0 ? ext.text.slice(offset) : ext.text) : "";
+    if (!ext || !rem) { nextEntryId = entryId; nextCharOffset = 0; continue; }
+    const avail = budgetChars - usedChars - 40;
+    if (avail <= 0 && items.length) { hasMoreInSlice = true; break; }
+    if (rem.length <= Math.max(256, avail)) {
+      items.push({ entryId, role: ext.role, text: rem, timestamp: ext.timestamp, charOffset: offset, isPartial: false });
+      usedChars += rem.length + 40; nextEntryId = entryId; nextCharOffset = 0;
+    } else {
+      if (items.length) { hasMoreInSlice = true; break; }
+      const chunk = rem.slice(0, Math.max(256, budgetChars - 40));
+      items.push({ entryId, role: ext.role, text: chunk, timestamp: ext.timestamp, charOffset: offset, isPartial: true });
+      nextEntryId = entryId; nextCharOffset = offset + chunk.length; hasMoreInSlice = true; break;
+    }
+  }
+  return { items, nextLastFlushedEntryId: nextEntryId, nextLastFlushedCharOffset: nextCharOffset, hasMoreInSlice };
+}
+
+export function parseFlushExtraction(options: {
+  rawJson: string; batch: readonly ScannedBatchItem[]; conversationId: number; topicId: string;
+  projectId?: string; redact: (text: string) => string; forgottenTerms?: readonly { term: string }[]; now?: number;
+}): FlushExtractionParseResult {
+  let parsed: unknown;
+  try { parsed = JSON.parse(options.rawJson.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")); }
+  catch { return { ok: false, reason: "invalid_json" }; }
+  if (!isRecord(parsed) || !Array.isArray(parsed.items)) return { ok: false, reason: "missing_items_array" };
+  if (!parsed.items.length) return { ok: true, records: [] };
+
+  const byId = new Map<number, ScannedBatchItem>();
+  for (const item of options.batch) if (!byId.has(item.entryId)) byId.set(item.entryId, item);
+  const now = options.now ?? Date.now(), forgotten = options.forgottenTerms ?? [], verified: WorkingMemoryRecord[] = [];
+  for (const raw of parsed.items.slice(0, 24)) {
+    if (!isRecord(raw)) continue;
+    const anchorId = Number(raw.anchorEntryId);
+    const anchor = Number.isSafeInteger(anchorId) && anchorId > 0 ? byId.get(anchorId) : undefined;
+    if (!anchor || typeof raw.summary !== "string") continue;
+    const norm = normalizeMemorySummary(raw.summary);
+    if (!norm || norm.length < 4 || options.redact(redactSensitiveText(norm)) !== norm
+      || !isSafeMemoryText(norm) || isSuspiciousMemoryInstruction(norm)
+      || forgotten.some((e) => matchesForgottenTerm(norm, e.term))) continue;
+
+    let category: WorkingMemoryCategory = raw.category === "commitment" || raw.category === "decision" || raw.category === "fact" ? raw.category : "fact";
+    const evidenceLevel: WorkingMemoryEvidenceLevel = anchor.role === "user" ? "user_decision"
+      : anchor.role === "assistant" ? "assistant_proposal" : "external_reference";
+    if (anchor.role === "assistant" && category === "commitment") category = "decision";
+    else if (anchor.role === "tool_result") category = "fact";
+
+    const supersedesId = typeof raw.supersedesId === "string" && raw.supersedesId.trim() && raw.supersedesId.length <= 120 ? raw.supersedesId.trim() : undefined;
+    const bucketId = raw.scope === "global" && evidenceLevel === "user_decision"
+      ? bucketIdForScope({ kind: "global" })
+      : options.projectId ? bucketIdForScope({ kind: "project", projectId: options.projectId }) : bucketIdForScope({ kind: "topic", topicId: options.topicId });
+    const fingerprint = computeMemoryFingerprint(category, norm);
+    verified.push(compact({
+      id: `flush:${options.conversationId}:${anchorId}:${fingerprint.slice(0, 10)}`,
+      bucketId, category, evidenceLevel, status: raw.status === "resolved" ? ("resolved" as const) : ("active" as const),
+      supersedesId, date: formatLocalDate(anchor.timestamp || now), summary: norm, fingerprint,
+      provenance: compact({ conversationId: options.conversationId, topicId: options.topicId, projectId: options.projectId, entryId: anchorId, sourceRole: anchor.role }),
+      createdAt: now, updatedAt: now,
+    }));
+  }
+  return { ok: true, records: verified };
+}
+
+export const verifyFlushExtraction = (options: Parameters<typeof parseFlushExtraction>[0]): WorkingMemoryRecord[] => {
+  const parsed = parseFlushExtraction(options);
+  return parsed.ok ? parsed.records : [];
+};
 
 export interface MemoryFlushHost {
   getHarness: () => Harness;
@@ -54,11 +180,7 @@ export interface MemoryFlushHost {
   isPersonalityCapped: () => { capped: boolean; resetAt?: number };
   willUseCloudModel: () => Promise<boolean>;
   completeZeroToolJson: (input: {
-    systemPrompt: string;
-    userContent: string;
-    maxTokens?: number;
-    signal?: AbortSignal;
-    allowCloudFallback?: boolean;
+    systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; allowCloudFallback?: boolean;
   }) => Promise<string>;
   onRecordsCommitted?: (records: readonly WorkingMemoryRecord[], context: Context) => Promise<void>;
   onActiveRootMemoryUpdated?: (activeRootConversationId: number, context: Context) => Promise<void>;
@@ -67,14 +189,10 @@ export interface MemoryFlushHost {
   onFlushCommitInTx?: (
     tx: Tx,
     payload: {
-      conversationId: number;
-      trigger: "compaction" | "idle" | "archive";
-      verifiedRecords: readonly WorkingMemoryRecord[];
-      forgottenTerms: readonly { term: string }[];
-      expectedClearEpoch?: number;
-      expectedEngineEpoch?: number;
-      advanceIdleFloorEntryId?: number;
-      advanceIdleFloorCharOffset?: number;
+      conversationId: number; trigger: "compaction" | "idle" | "archive";
+      verifiedRecords: readonly WorkingMemoryRecord[]; forgottenTerms: readonly { term: string }[];
+      expectedClearEpoch?: number; expectedEngineEpoch?: number;
+      advanceIdleFloorEntryId?: number; advanceIdleFloorCharOffset?: number;
     },
   ) => Promise<void>;
   onFlushCommitted?: (context: Context) => Promise<void>;
@@ -83,19 +201,14 @@ export interface MemoryFlushHost {
 }
 
 interface MemoryFlushInput {
-  conversationId: number;
-  targetMaxEntryId: number;
-  observedCompactionHeadId: number;
-  trigger?: "compaction" | "idle" | "archive";
-  expectedClearEpoch?: number;
-  expectedEngineEpoch?: number;
+  conversationId: number; targetMaxEntryId: number; observedCompactionHeadId: number;
+  trigger?: "compaction" | "idle" | "archive"; expectedClearEpoch?: number; expectedEngineEpoch?: number;
 }
-
 type MemoryFlushState = { phase: "flush"; batchesDone: number };
 
 export const FLUSH_SYSTEM_PROMPT = [
   "You extract concise, factual working-memory ledger entries from archived chat segments.",
-  "Return STRICT JSON only: {\"items\":[{\"category\":\"commitment|decision|fact\",\"summary\":\"...\",\"anchorEntryId\":123,\"scope\":\"local|global\",\"status\":\"active|resolved\",\"supersedesId\":\"optional-id\"}]}",
+  'Return STRICT JSON only: {"items":[{"category":"commitment|decision|fact","summary":"...","anchorEntryId":123,"scope":"local|global","status":"active|resolved","supersedesId":"optional-id"}]}',
   "Rules:",
   "- Keep ONLY durable commitments/TODOs, confirmed user decisions, corrected conclusions, or key technical/business facts worth remembering after compaction.",
   "- Ignore chitchat, greetings, transient status chatter, and already-superseded dead ends (unless explicitly marking status='resolved' or superseding an older active record via supersedesId).",
@@ -104,748 +217,368 @@ export const FLUSH_SYSTEM_PROMPT = [
   "- Every item MUST cite an exact numeric anchorEntryId present in the provided transcript segment.",
   "- Use scope='global' ONLY for explicit cross-project user preferences/rules; use scope='local' for everything else.",
   "- Each summary must be a single concise line (<= 160 chars) in the conversation's language.",
-  "- If nothing durable is worth storing, return {\"items\":[]}.",
+  '- If nothing durable is worth storing, return {"items":[]}.',
 ].join("\n");
 
 const ARCHIVE_FLUSH_HINT =
   "Archive note: This main conversation segment is being archived to start a fresh main conversation. Use scope='global' for cross-conversation user preferences, standing rules, or ongoing commitments that should carry over into the fresh main conversation; use scope='local' for thread-only details.";
 
-async function hasLiveFlushTaskInTx(tx: Tx, convNum: number): Promise<boolean> {
+async function hasLiveFlushTask(tx: Tx, convNum: number): Promise<boolean> {
   let cursor: Cursor | undefined;
   do {
-    const page = await tx.scanTasks(
-      { conversationId: convNum as ConversationId, kind: MEMORY_FLUSH_TASK_NAME, order: "descending" },
-      32,
-      cursor,
-    );
+    const page = await tx.scanTasks({ conversationId: convNum as ConversationId, kind: MEMORY_FLUSH_TASK_NAME, order: "descending" }, 32, cursor);
     if (page.items.some((t) => t.state.status !== "terminal")) return true;
     cursor = page.next;
   } while (cursor);
   return false;
 }
 
-function clearCoveredPendingTarget(cur: ConversationMemoryCursor): void {
-  if (
-    cur.pendingTargetMaxEntryId !== undefined &&
-    !isCursorAhead(cur.pendingTargetMaxEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)
-  ) {
-    delete cur.pendingTargetMaxEntryId;
-    delete cur.pendingObservedCompactionHeadId;
-    delete cur.pendingTrigger;
+function clearCoveredPending(cur: ConversationMemoryCursor): void {
+  if (cur.pendingTargetMaxEntryId !== undefined && !isCursorAhead(cur.pendingTargetMaxEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
+    delete cur.pendingTargetMaxEntryId; delete cur.pendingObservedCompactionHeadId; delete cur.pendingTrigger;
   }
 }
 
-export function createMemoryFlushExtension(host: MemoryFlushHost) {
-  const batchBudgetChars = host.batchBudgetChars ?? MEMORY_FLUSH_BATCH_BUDGET_CHARS;
-  const now = () => (host.now ? host.now() : Date.now());
-  const inFlightSchedule = new Set<number>();
+function advanceCursor(cur: ConversationMemoryCursor, entryId: number, charOffset: number, observedHead: number, flushedAt?: number): void {
+  if (isCursorAhead(entryId, charOffset, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
+    cur.lastFlushedEntryId = entryId;
+    if (charOffset > 0) cur.lastFlushedCharOffset = charOffset; else delete cur.lastFlushedCharOffset;
+  }
+  cur.lastObservedCompactionHeadId = Math.max(cur.lastObservedCompactionHeadId ?? 0, observedHead);
+  if (flushedAt !== undefined) { cur.lastFlushedAt = flushedAt; cur.consecutiveFlushFailures = 0; delete cur.nextFlushEligibleAt; }
+  clearCoveredPending(cur);
+}
 
-  const finishOrHandoverInTx = async (
-    tx: Tx,
-    convId: number,
-    currentTrigger: "compaction" | "idle" | "archive",
-    currentTarget: number,
+function resolveLiveTopic(
+  state: Readonly<KuloDurableState> | undefined, convId: number,
+  settingsDoc?: Readonly<SettingsAssistantState>, projects?: Readonly<KuloProjectsState>,
+) {
+  if (settingsDoc && (!isOrchestratorConversation(convId, state) || isActiveSettingsConversation(convId, settingsDoc))) return undefined;
+  const topicId = state?.conversationToTopic?.[String(convId)], topic = topicId ? state?.topics?.[topicId] : undefined;
+  if (!topicId || !topic || topic.deletedAt !== undefined || topic.conversationId !== convId) return undefined;
+  if (topic.projectId && projects && (!projects.projects?.[topic.projectId] || projects.projects[topic.projectId]?.deletedAt !== undefined)) return undefined;
+  return { topicId, topic };
+}
+
+export function createMemoryFlushExtension(host: MemoryFlushHost) {
+  const budget = host.batchBudgetChars ?? MEMORY_FLUSH_BATCH_BUDGET_CHARS;
+  const now = () => (host.now ? host.now() : Date.now());
+  const paused = () => host.isClosed() || host.isRecovering() || host.isHandoverBarrierActive();
+  const inFlight = new Set<number>();
+
+  const isEpochStale = (input: MemoryFlushInput) => {
+    if (input.trigger !== "idle" || !host.getBuiltinMemoryEpochs) return false;
+    const live = host.getBuiltinMemoryEpochs();
+    return (input.expectedClearEpoch !== undefined && live.clearTargetEpoch !== input.expectedClearEpoch)
+      || (input.expectedEngineEpoch !== undefined && live.engineEpoch !== input.expectedEngineEpoch);
+  };
+  const spawn = (tx: Tx, input: MemoryFlushInput) =>
+    tx.createTask(flushTask, input, { ownership: { kind: "conversation" }, conversationId: input.conversationId as ConversationId, background: true });
+
+  const finishOrHandover = async (
+    tx: Tx, convId: number, trigger: "compaction" | "idle" | "archive", currentTarget: number,
     outcome: { status: "completed"; result: null } | { status: "aborted" },
-    allowHandover: boolean,
   ) => {
-    if (allowHandover) {
-      const txState = await tx.doc(KuloStateDoc);
-      const convKey = String(convId);
-      const txTopicId = txState.conversationToTopic?.[convKey];
-      const txTopic = txTopicId ? txState.topics?.[txTopicId] : undefined;
-      const topicAlive = Boolean(txTopicId && txTopic && txTopic.deletedAt === undefined && txTopic.conversationId === convId);
-      if (topicAlive) {
-        const wm = await tx.doc(KuloWorkingMemoryDoc);
-        const pendingCur = wm.cursors[convKey];
-        const pendingTarget = pendingCur?.pendingTargetMaxEntryId ?? 0;
-        const shouldHandover =
-          outcome.status !== "aborted" || currentTrigger === "idle" || pendingTarget > currentTarget;
-        if (
-          pendingCur &&
-          shouldHandover &&
-          pendingTarget > 0 &&
-          isCursorAhead(pendingTarget, 0, pendingCur.lastFlushedEntryId ?? 0, pendingCur.lastFlushedCharOffset ?? 0)
-        ) {
-          const nextTrigger = pendingCur.pendingTrigger ?? "compaction";
-          const nextHead = pendingCur.pendingObservedCompactionHeadId ?? 0;
-          delete pendingCur.pendingObservedCompactionHeadId;
-          if (nextTrigger !== "archive") {
-            delete pendingCur.pendingTargetMaxEntryId;
-            delete pendingCur.pendingTrigger;
-          }
-          await tx.createTask(
-            flushTask,
-            { conversationId: convId, targetMaxEntryId: pendingTarget, observedCompactionHeadId: nextHead, trigger: nextTrigger },
-            { ownership: { kind: "conversation" }, conversationId: convId as ConversationId, background: true },
-          );
-        }
+    if (resolveLiveTopic(await tx.doc(KuloStateDoc), convId)) {
+      const cur = (await tx.doc(KuloWorkingMemoryDoc)).cursors[String(convId)];
+      const pending = cur?.pendingTargetMaxEntryId ?? 0;
+      if (cur && pending > 0 && (outcome.status !== "aborted" || trigger === "idle" || pending > currentTarget)
+        && isCursorAhead(pending, 0, cur.lastFlushedEntryId ?? 0, cur.lastFlushedCharOffset ?? 0)) {
+        const nextTrigger = cur.pendingTrigger ?? "compaction", nextHead = cur.pendingObservedCompactionHeadId ?? 0;
+        delete cur.pendingObservedCompactionHeadId;
+        if (nextTrigger !== "archive") { delete cur.pendingTargetMaxEntryId; delete cur.pendingTrigger; }
+        await spawn(tx, { conversationId: convId, targetMaxEntryId: pending, observedCompactionHeadId: nextHead, trigger: nextTrigger });
       }
     }
     return { status: "terminal" as const, outcome };
   };
 
+  const advanceEmpty = async (
+    h: Harness, convId: number, trigger: "compaction" | "idle" | "archive",
+    input: MemoryFlushInput, targetId: number, markFlushed: boolean, context: Context,
+  ) => {
+    if (trigger === "idle") {
+      if (!isEpochStale(input)) {
+        await commitWorkingMemory(h, host.redact, () => {}, context, async (tx) => {
+          await host.onFlushCommitInTx?.(tx, {
+            conversationId: convId, trigger: "idle", verifiedRecords: [], forgottenTerms: [],
+            expectedClearEpoch: input.expectedClearEpoch, expectedEngineEpoch: input.expectedEngineEpoch,
+            advanceIdleFloorEntryId: targetId, advanceIdleFloorCharOffset: 0,
+          });
+        });
+      }
+      return;
+    }
+    await tryCommitWorkingMemory(h, host.redact, (doc) => {
+      const key = String(convId), cur = doc.cursors[key] ?? { lastFlushedEntryId: 0 };
+      advanceCursor(cur, targetId, 0, input.observedCompactionHeadId, markFlushed ? now() : undefined);
+      doc.cursors[key] = cur;
+    }, context);
+  };
+
   const flushTask = defineTask<MemoryFlushInput, MemoryFlushState, null>({
-    name: MEMORY_FLUSH_TASK_NAME,
-    version: 1,
-    initial: () => ({ phase: "flush", batchesDone: 0 }),
+    name: MEMORY_FLUSH_TASK_NAME, version: 1, initial: () => ({ phase: "flush", batchesDone: 0 }),
     phases: {
       flush: async (task, runtime, context) => {
-        if (host.isClosed() || host.isRecovering() || host.isHandoverBarrierActive()) {
-          await runtime.commit(async () => ({ status: "sleeping", until: runtime.now() + 30_000, checkpoint: task.state.checkpoint }), context);
-          return;
-        }
-        const harness = host.getHarness();
-        const convId = task.input.conversationId;
-        const convKey = String(convId);
-        const trigger = task.input.trigger ?? "compaction";
-        const isIdle = trigger === "idle";
-        const isArchive = trigger === "archive";
+        const stop = () => runtime.commit(async () => DONE, context);
+        const sleep = (until: number, checkpoint = task.state.checkpoint) =>
+          runtime.commit(async () => ({ status: "sleeping" as const, until, checkpoint }), context);
+        if (paused()) { await sleep(runtime.now() + 30_000); return; }
+
+        const h = host.getHarness(), convId = task.input.conversationId, convKey = String(convId);
+        const trigger = task.input.trigger ?? "compaction", isIdle = trigger === "idle";
+        const finish = (target: number) => runtime.commit((tx) => finishOrHandover(tx, convId, trigger, target, { status: "completed", result: null }), context);
+        const patchCursor = (fn: (cur: ConversationMemoryCursor) => ConversationMemoryCursor) =>
+          tryCommitWorkingMemory(h, host.redact, (doc) => { doc.cursors[convKey] = fn(doc.cursors[convKey] ?? { lastFlushedEntryId: 0 }); }, context);
 
         const [state, settingsDoc, projects, wmDoc] = await Promise.all([
-          harness.snapshot(KuloStateDoc, context),
-          harness.snapshot(SettingsAssistantDoc, context),
-          harness.snapshot(KuloProjectsDoc, context),
-          harness.snapshot(KuloWorkingMemoryDoc, context),
+          h.snapshot(KuloStateDoc, context), h.snapshot(SettingsAssistantDoc, context),
+          h.snapshot(KuloProjectsDoc, context), h.snapshot(KuloWorkingMemoryDoc, context),
         ]);
-
-        // Abort cleanly if conversation is no longer an active chat topic.
-        if (!isOrchestratorConversation(convId, state) || isActiveSettingsConversation(convId, settingsDoc)) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
-          return;
-        }
-        const topicId = state?.conversationToTopic?.[convKey];
-        const topic = topicId ? state?.topics?.[topicId] : undefined;
-        if (!topicId || !topic || topic.deletedAt !== undefined || topic.conversationId !== convId) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
-          return;
-        }
-        if (topic.projectId) {
-          const proj = projects?.projects?.[topic.projectId];
-          if (!proj || proj.deletedAt !== undefined) {
-            await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
-            return;
-          }
-        }
-
-        const isIdleEpochStale = (): boolean => {
-          if (!isIdle || !host.getBuiltinMemoryEpochs) return false;
-          const live = host.getBuiltinMemoryEpochs();
-          return (
-            (task.input.expectedClearEpoch !== undefined && live.clearTargetEpoch !== task.input.expectedClearEpoch) ||
-            (task.input.expectedEngineEpoch !== undefined && live.engineEpoch !== task.input.expectedEngineEpoch)
-          );
-        };
-        if (isIdleEpochStale()) {
-          await runtime.commit(
-            (tx) => finishOrHandoverInTx(tx, convId, trigger, task.input.targetMaxEntryId, { status: "completed", result: null }, true),
-            context,
-          );
-          return;
-        }
+        const liveInfo = resolveLiveTopic(state, convId, settingsDoc, projects);
+        if (!liveInfo) { await stop(); return; }
+        if (isEpochStale(task.input)) { await finish(task.input.targetMaxEntryId); return; }
 
         const cursor = wmDoc?.cursors?.[convKey] ?? { lastFlushedEntryId: 0 };
-        if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) {
-          await runtime.commit(async () => ({
-            status: "sleeping",
-            until: cursor.nextFlushEligibleAt!,
-            checkpoint: task.state.checkpoint,
-          }), context);
-          return;
-        }
-        const baseFailures =
-          cursor.nextFlushEligibleAt && runtime.now() >= cursor.nextFlushEligibleAt && (cursor.consecutiveFlushFailures ?? 0) >= 6
-            ? 0
-            : (cursor.consecutiveFlushFailures ?? 0);
+        if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) { await sleep(cursor.nextFlushEligibleAt); return; }
+        const baseFailures = cursor.nextFlushEligibleAt && runtime.now() >= cursor.nextFlushEligibleAt && (cursor.consecutiveFlushFailures ?? 0) >= 6
+          ? 0 : (cursor.consecutiveFlushFailures ?? 0);
+        const target = isIdle ? task.input.targetMaxEntryId : Math.max(task.input.targetMaxEntryId, cursor.pendingTargetMaxEntryId ?? 0);
 
-        const effectiveTarget = isIdle
-          ? task.input.targetMaxEntryId
-          : Math.max(task.input.targetMaxEntryId, cursor.pendingTargetMaxEntryId ?? 0);
-
-        let baseId = cursor.lastFlushedEntryId;
-        let baseOff = cursor.lastFlushedCharOffset ?? 0;
+        let baseId = cursor.lastFlushedEntryId, baseOff = cursor.lastFlushedCharOffset ?? 0;
         if (isIdle) {
           const floor = host.getBuiltinMemoryFloorCursor?.(convId);
           if (floor && isCursorAhead(floor.cutoffEntryId, floor.cutoffCharOffset ?? 0, baseId, baseOff)) {
-            baseId = floor.cutoffEntryId;
-            baseOff = floor.cutoffCharOffset ?? 0;
+            baseId = floor.cutoffEntryId; baseOff = floor.cutoffCharOffset ?? 0;
           }
         }
-        const startEntryId = baseOff > 0 ? baseId : baseId + 1;
-        const startCharOffset = baseOff;
-
-        if (startEntryId > effectiveTarget) {
-          if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) {
-            await tryCommitWorkingMemory(harness, host.redact, (doc) => {
-              const cur = doc.cursors[convKey];
-              if (cur) clearCoveredPendingTarget(cur);
-            }, context);
-          }
-          await runtime.commit(
-            (tx) => finishOrHandoverInTx(tx, convId, trigger, effectiveTarget, { status: "completed", result: null }, true),
-            context,
-          );
+        const startId = baseOff > 0 ? baseId : baseId + 1;
+        if (startId > target) {
+          if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) await patchCursor((c) => { clearCoveredPending(c); return c; });
+          await finish(target);
           return;
         }
 
-        const conversation = await harness.conversation(convId as ConversationId, context);
-        if (!conversation) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+        const conv = await h.conversation(convId as ConversationId, context);
+        if (!conv) { await stop(); return; }
+        const page = await conv.entries({ minEntryId: startId as EntryId, maxEntryId: target as EntryId, order: "ascending" }, 100, undefined, context);
+        if (!page.items.length) {
+          await advanceEmpty(h, convId, trigger, task.input, target, true, context);
+          await finish(target);
           return;
         }
 
-        // Load a page of entries in ascending order within [startEntryId, effectiveTarget].
-        const page = await conversation.entries(
-          {
-            minEntryId: startEntryId as EntryId,
-            maxEntryId: effectiveTarget as EntryId,
-            order: "ascending",
-          },
-          100,
-          undefined,
-          context,
-        );
+        const privacy = await transcriptPagePrivacy(conv, page.items, context);
+        const active = privacy.openFrom !== undefined && (await h.snapshot(LiveDoc, conv.id, context))?.run !== undefined;
+        const settled = active ? page.items.filter((e) => Number(e.id) < privacy.openFrom!) : page.items;
+        if (!settled.length) { await sleep(runtime.now() + 30_000); return; }
 
-        if (page.items.length === 0) {
-          if (isIdle) {
-            if (!isIdleEpochStale()) {
-              await commitWorkingMemory(harness, host.redact, () => {}, context, async (tx) => {
-                await host.onFlushCommitInTx?.(tx, {
-                  conversationId: convId, trigger: "idle", verifiedRecords: [], forgottenTerms: [],
-                  expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
-                  advanceIdleFloorEntryId: effectiveTarget, advanceIdleFloorCharOffset: 0,
-                });
-              });
-            }
-          } else {
-            await tryCommitWorkingMemory(harness, host.redact, (doc) => {
-              const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-              if (isCursorAhead(effectiveTarget, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-                cur.lastFlushedEntryId = effectiveTarget;
-                delete cur.lastFlushedCharOffset;
-              }
-              cur.lastObservedCompactionHeadId = Math.max(cur.lastObservedCompactionHeadId ?? 0, task.input.observedCompactionHeadId);
-              cur.lastFlushedAt = now();
-              cur.consecutiveFlushFailures = 0;
-              delete cur.nextFlushEligibleAt;
-              clearCoveredPendingTarget(cur);
-              doc.cursors[convKey] = cur;
-            }, context);
-          }
-          await runtime.commit(
-            (tx) => finishOrHandoverInTx(tx, convId, trigger, effectiveTarget, { status: "completed", result: null }, true),
-            context,
-          );
+        const batch = buildContinuousFlushBatch(settled, startId, baseOff, budget, host.redact, privacy.privateIds);
+        if (!batch.items.length) {
+          await advanceEmpty(h, convId, trigger, task.input, batch.nextLastFlushedEntryId, false, context);
+          if (Boolean(page.next) || batch.nextLastFlushedEntryId < target) {
+            await sleep(runtime.now() + 100, { phase: "flush", batchesDone: task.state.checkpoint.batchesDone + 1 });
+          } else await finish(target);
           return;
         }
 
-        const privacy = await transcriptPagePrivacy(conversation, page.items, context);
-        const openFrom = privacy.openFrom;
-        const active = openFrom !== undefined && (await harness.snapshot(LiveDoc, conversation.id, context))?.run !== undefined;
-        const settledEntries = active ? page.items.filter((entry) => Number(entry.id) < openFrom!) : page.items;
-        if (!settledEntries.length) {
-          // A later tool call can still make the initiating prompt private.
-          await runtime.commit(() => ({ status: "sleeping", until: runtime.now() + 30_000, checkpoint: task.state.checkpoint }), context);
-          return;
-        }
-        const batch = buildContinuousFlushBatch(
-          settledEntries,
-          startEntryId,
-          startCharOffset,
-          batchBudgetChars,
-          host.redact,
-          privacy.privateIds,
-        );
-
-        // If page only had skippable entries (system/compaction/sync), advance cursor without calling LLM!
-        if (batch.items.length === 0) {
-          const advanceTo = batch.nextLastFlushedEntryId;
-          if (isIdle) {
-            if (!isIdleEpochStale()) {
-              await commitWorkingMemory(harness, host.redact, () => {}, context, async (tx) => {
-                await host.onFlushCommitInTx?.(tx, {
-                  conversationId: convId, trigger: "idle", verifiedRecords: [], forgottenTerms: [],
-                  expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
-                  advanceIdleFloorEntryId: advanceTo, advanceIdleFloorCharOffset: 0,
-                });
-              });
-            }
-          } else {
-            await tryCommitWorkingMemory(harness, host.redact, (doc) => {
-              const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-              if (isCursorAhead(advanceTo, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-                cur.lastFlushedEntryId = advanceTo;
-                delete cur.lastFlushedCharOffset;
-              }
-              cur.lastObservedCompactionHeadId = Math.max(cur.lastObservedCompactionHeadId ?? 0, task.input.observedCompactionHeadId);
-              clearCoveredPendingTarget(cur);
-              doc.cursors[convKey] = cur;
-            }, context);
-          }
-          const hasMorePages = Boolean(page.next) || advanceTo < effectiveTarget;
-          await runtime.commit(
-            async (tx) =>
-              hasMorePages
-                ? { status: "sleeping", until: runtime.now() + 100, checkpoint: { phase: "flush", batchesDone: task.state.checkpoint.batchesDone + 1 } }
-                : finishOrHandoverInTx(tx, convId, trigger, effectiveTarget, { status: "completed", result: null }, true),
-            context,
-          );
-          return;
-        }
-
-        // Check UsageCaps BEFORE calling ambient model; never silently fall back to cloud when capped!
         const cap = host.isPersonalityCapped();
         if (cap.capped && (await host.willUseCloudModel())) {
           const deferUntil = cap.resetAt && cap.resetAt > runtime.now() ? cap.resetAt : runtime.now() + 15 * 60_000;
-          await tryCommitWorkingMemory(harness, host.redact, (doc) => {
-            const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-            cur.nextFlushEligibleAt = deferUntil;
-            doc.cursors[convKey] = cur;
-          }, context);
-          await runtime.commit(async () => ({
-            status: "sleeping",
-            until: deferUntil,
-            checkpoint: task.state.checkpoint,
-          }), context);
+          await patchCursor((c) => ({ ...c, nextFlushEligibleAt: deferUntil }));
+          await sleep(deferUntil);
           return;
         }
 
-        const existingBucketRecords = [
+        const existing = [
           ...(wmDoc?.buckets?.global ?? []),
-          ...(topic.projectId ? wmDoc?.buckets?.[`project:${topic.projectId}`] ?? [] : []),
-          ...(wmDoc?.buckets?.[`topic:${topicId}`] ?? []),
-        ]
-          .filter((r) => r.status === "active")
-          .slice(0, 20)
-          .map((r) => `- id=${r.id} [${r.category}] ${r.summary}`)
-          .join("\n");
+          ...(liveInfo.topic.projectId ? wmDoc?.buckets?.[`project:${liveInfo.topic.projectId}`] ?? [] : []),
+          ...(wmDoc?.buckets?.[`topic:${liveInfo.topicId}`] ?? []),
+        ].filter((r) => r.status === "active").slice(0, 20).map((r) => `- id=${r.id} [${r.category}] ${r.summary}`).join("\n");
+        const segText = batch.items.map((i) => `[entry#${i.entryId} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`).join("\n\n---\n\n");
+        const userContent = [existing ? `Existing active records (cite supersedesId if corrected/resolved):\n${existing}\n` : "", `Transcript segment to extract from:\n${segText}`].filter(Boolean).join("\n");
 
-        const segmentText = batch.items
-          .map((item) => `[entry#${item.entryId} role=${item.role}${item.isPartial ? ` offset=${item.charOffset}` : ""}]\n${item.text}`)
-          .join("\n\n---\n\n");
-
-        const userContent = [
-          existingBucketRecords ? `Existing active records (cite supersedesId if corrected/resolved):\n${existingBucketRecords}\n` : "",
-          `Transcript segment to extract from:\n${segmentText}`,
-        ]
-          .filter(Boolean)
-          .join("\n");
-
-        const recordFailureAndBackoff = async (errorCode?: unknown): Promise<void> => {
+        const recordFailure = async (errorCode?: unknown) => {
           const failures = baseFailures + 1;
-          const deferMs =
-            errorCode === "ambient_cloud_fallback_disallowed" && cap.resetAt && cap.resetAt > runtime.now()
-              ? cap.resetAt - runtime.now()
-              : Math.min(MEMORY_FLUSH_FAILURE_BACKOFF_MAX_MS, MEMORY_FLUSH_FAILURE_BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 5));
+          const deferMs = errorCode === "ambient_cloud_fallback_disallowed" && cap.resetAt && cap.resetAt > runtime.now()
+            ? cap.resetAt - runtime.now() : Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(failures - 1, 5));
           const until = runtime.now() + deferMs;
-          await tryCommitWorkingMemory(harness, host.redact, (doc) => {
-            const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-            cur.consecutiveFlushFailures = failures;
-            cur.nextFlushEligibleAt = until;
-            doc.cursors[convKey] = cur;
-          }, context);
-          await runtime.commit(async () => (
-            failures >= 6
-              ? { status: "terminal", outcome: { status: "completed", result: null } }
-              : { status: "sleeping", until, checkpoint: task.state.checkpoint }
-          ), context);
+          await patchCursor((c) => ({ ...c, consecutiveFlushFailures: failures, nextFlushEligibleAt: until }));
+          await (failures >= 6 ? stop() : sleep(until));
         };
 
         let rawJson: string;
         try {
           rawJson = await host.completeZeroToolJson({
-            systemPrompt: isArchive ? `${FLUSH_SYSTEM_PROMPT}\n${ARCHIVE_FLUSH_HINT}` : FLUSH_SYSTEM_PROMPT,
-            userContent,
-            maxTokens: 1_000,
-            signal: runtime.signal,
-            allowCloudFallback: !cap.capped,
+            systemPrompt: trigger === "archive" ? `${FLUSH_SYSTEM_PROMPT}\n${ARCHIVE_FLUSH_HINT}` : FLUSH_SYSTEM_PROMPT,
+            userContent, maxTokens: 1_000, signal: runtime.signal, allowCloudFallback: !cap.capped,
           });
-        } catch (error) {
-          if (runtime.signal.aborted) throw error;
-          const code = typeof error === "object" && error !== null && "code" in error
-            ? (error as { code?: unknown }).code
-            : undefined;
-          await recordFailureAndBackoff(code);
+        } catch (err) {
+          if (runtime.signal.aborted) throw err;
+          await recordFailure(typeof err === "object" && err !== null && "code" in err ? (err as { code?: unknown }).code : undefined);
           return;
         }
 
-        // Pre-commit live re-check of topic identity (may have rotated from "root" -> archivedTopicId), deletion & forgottenTerms!
         const [liveState, liveProjects, personalityDoc] = await Promise.all([
-          harness.snapshot(KuloStateDoc, context),
-          harness.snapshot(KuloProjectsDoc, context),
-          harness.snapshot(PersonalityDoc, context),
+          h.snapshot(KuloStateDoc, context), h.snapshot(KuloProjectsDoc, context), h.snapshot(PersonalityDoc, context),
         ]);
-        const liveTopicId = liveState?.conversationToTopic?.[convKey];
-        const liveTopic = liveTopicId ? liveState?.topics?.[liveTopicId] : undefined;
-        if (!liveTopicId || !liveTopic || liveTopic.deletedAt !== undefined || liveTopic.conversationId !== convId) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
-          return;
-        }
-        const liveProjectId = liveTopic.projectId;
-        if (liveProjectId) {
-          const liveProj = liveProjects?.projects?.[liveProjectId];
-          if (!liveProj || liveProj.deletedAt !== undefined) {
-            await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
-            return;
-          }
-        }
+        const liveNow = resolveLiveTopic(liveState, convId, settingsDoc, liveProjects);
+        if (!liveNow) { await stop(); return; }
 
         const parsed = parseFlushExtraction({
-          rawJson,
-          batch: batch.items,
-          conversationId: convId,
-          topicId: liveTopicId,
-          projectId: liveProjectId ?? undefined,
-          redact: host.redact,
-          forgottenTerms: personalityDoc?.forgottenTerms,
-          now: now(),
+          rawJson, batch: batch.items, conversationId: convId, topicId: liveNow.topicId,
+          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact,
+          forgottenTerms: personalityDoc?.forgottenTerms, now: now(),
         });
-        if (!parsed.ok) {
-          await recordFailureAndBackoff(parsed.reason);
-          return;
-        }
+        if (!parsed.ok) { await recordFailure(parsed.reason); return; }
         const verified = parsed.records;
+        if (isEpochStale(task.input)) { await finish(target); return; }
 
-        if (isIdleEpochStale()) {
-          await runtime.commit(
-            (tx) => finishOrHandoverInTx(tx, convId, trigger, effectiveTarget, { status: "completed", result: null }, true),
-            context,
-          );
-          return;
-        }
-
-        const committedRecords: WorkingMemoryRecord[] = [];
-        let abortedInTx = false;
-        let effectiveTopic = liveTopic;
-        let activeRootConvIdForNotify = resolveActiveRootConversationId(liveState);
+        const committed: WorkingMemoryRecord[] = [];
+        let aborted = false, effTopic = liveNow.topic, activeRootId = resolveActiveRootConversationId(liveState);
 
         await commitWorkingMemory(
-          harness,
-          host.redact,
+          h, host.redact,
           (doc) => {
-            for (const record of verified) {
-              if (isIdle && record.evidenceLevel !== "user_decision" && record.bucketId !== "global") continue;
-              const res = upsertWorkingMemoryRecord(doc, record);
-              if (res.inserted) committedRecords.push(res.record);
+            for (const rec of verified) {
+              if (isIdle && rec.evidenceLevel !== "user_decision" && rec.bucketId !== "global") continue;
+              const res = upsertWorkingMemoryRecord(doc, rec);
+              if (res.inserted) committed.push(res.record);
             }
             const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-            if (!isIdle) {
-              if (isCursorAhead(batch.nextLastFlushedEntryId, batch.nextLastFlushedCharOffset, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-                cur.lastFlushedEntryId = batch.nextLastFlushedEntryId;
-                if (batch.nextLastFlushedCharOffset > 0) cur.lastFlushedCharOffset = batch.nextLastFlushedCharOffset;
-                else delete cur.lastFlushedCharOffset;
-              }
-              cur.lastObservedCompactionHeadId = Math.max(cur.lastObservedCompactionHeadId ?? 0, task.input.observedCompactionHeadId);
-              cur.lastFlushedAt = now();
-              clearCoveredPendingTarget(cur);
-            }
-            cur.consecutiveFlushFailures = 0;
-            delete cur.nextFlushEligibleAt;
+            if (!isIdle) advanceCursor(cur, batch.nextLastFlushedEntryId, batch.nextLastFlushedCharOffset, task.input.observedCompactionHeadId, now());
+            else { cur.consecutiveFlushFailures = 0; delete cur.nextFlushEligibleAt; }
             doc.cursors[convKey] = cur;
           },
           context,
           async (tx) => {
-            await host.onFlushCommitInTx?.(tx, {
-              conversationId: convId,
-              trigger,
-              verifiedRecords: verified,
-              forgottenTerms: personalityDoc?.forgottenTerms ?? [],
-              expectedClearEpoch: task.input.expectedClearEpoch,
-              expectedEngineEpoch: task.input.expectedEngineEpoch,
-              ...(isIdle ? { advanceIdleFloorEntryId: batch.nextLastFlushedEntryId, advanceIdleFloorCharOffset: batch.nextLastFlushedCharOffset } : {}),
-            });
+            await host.onFlushCommitInTx?.(tx, compact({
+              conversationId: convId, trigger, verifiedRecords: verified, forgottenTerms: personalityDoc?.forgottenTerms ?? [],
+              expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
+              advanceIdleFloorEntryId: isIdle ? batch.nextLastFlushedEntryId : undefined,
+              advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,
+            }));
           },
           async (tx) => {
-            const txState = await tx.doc(KuloStateDoc);
-            const txTopicId = txState.conversationToTopic?.[convKey];
-            const txTopic = txTopicId ? txState.topics?.[txTopicId] : undefined;
-            if (!txTopicId || !txTopic || txTopic.deletedAt !== undefined || txTopic.conversationId !== convId) {
-              abortedInTx = true;
-              return false;
-            }
-            if (txTopicId !== liveTopicId) {
-              const oldTopicBucket = `topic:${liveTopicId}`;
-              const nextTopicBucket = `topic:${txTopicId}`;
+            const txState = await tx.doc(KuloStateDoc), txLive = resolveLiveTopic(txState, convId);
+            if (!txLive) { aborted = true; return false; }
+            if (txLive.topicId !== liveNow.topicId) {
               for (const rec of verified) {
-                rec.provenance.topicId = txTopicId;
-                if (rec.bucketId === oldTopicBucket) rec.bucketId = nextTopicBucket;
+                rec.provenance.topicId = txLive.topicId;
+                if (rec.bucketId === `topic:${liveNow.topicId}`) rec.bucketId = `topic:${txLive.topicId}`;
               }
-              effectiveTopic = txTopic;
+              effTopic = txLive.topic;
             }
-            activeRootConvIdForNotify = resolveActiveRootConversationId(txState);
+            activeRootId = resolveActiveRootConversationId(txState);
             return true;
           },
         );
+        if (aborted) { await stop(); return; }
 
-        if (abortedInTx) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
-          return;
-        }
-
-        if (committedRecords.length > 0 && host.onRecordsCommitted) {
-          await host.onRecordsCommitted(committedRecords, context).catch(() => {});
-        }
-        if (host.onFlushCommitted) {
-          await host.onFlushCommitted(context).catch(() => {});
-        }
-        if (
-          committedRecords.length > 0 &&
-          host.onActiveRootMemoryUpdated &&
-          (effectiveTopic.archivedFromRoot || committedRecords.some((r) => r.bucketId === "global"))
-        ) {
-          await host.onActiveRootMemoryUpdated(activeRootConvIdForNotify, context).catch(() => {});
+        if (committed.length && host.onRecordsCommitted) await host.onRecordsCommitted(committed, context).catch(() => {});
+        if (host.onFlushCommitted) await host.onFlushCommitted(context).catch(() => {});
+        if (committed.length && host.onActiveRootMemoryUpdated && (effTopic.archivedFromRoot || committed.some((r) => r.bucketId === "global"))) {
+          await host.onActiveRootMemoryUpdated(activeRootId, context).catch(() => {});
         }
 
-        const moreRemains =
-          batch.hasMoreInSlice ||
-          Boolean(page.next) ||
-          (batch.nextLastFlushedCharOffset === 0 && batch.nextLastFlushedEntryId < effectiveTarget);
-        const batchesDone = task.state.checkpoint.batchesDone + 1;
-        await runtime.commit(async (tx) => {
-          if (moreRemains) {
-            return batchesDone < MEMORY_FLUSH_MAX_BATCHES_PER_STEP
-              ? { status: "sleeping", until: runtime.now() + 150, checkpoint: { phase: "flush", batchesDone } }
-              : { status: "sleeping", until: runtime.now() + 5_000, checkpoint: { phase: "flush", batchesDone: 0 } };
-          }
-          return finishOrHandoverInTx(tx, convId, trigger, effectiveTarget, { status: "completed", result: null }, true);
-        }, context);
+        const more = batch.hasMoreInSlice || Boolean(page.next) || (batch.nextLastFlushedCharOffset === 0 && batch.nextLastFlushedEntryId < target);
+        const done = task.state.checkpoint.batchesDone + 1;
+        if (more) await sleep(runtime.now() + (done < MAX_BATCHES_PER_STEP ? 150 : 5_000), { phase: "flush", batchesDone: done < MAX_BATCHES_PER_STEP ? done : 0 });
+        else await finish(target);
       },
     },
     abort: async (task, runtime, context) => {
-      await runtime.commit(
-        (tx) =>
-          finishOrHandoverInTx(
-            tx,
-            task.input.conversationId,
-            task.input.trigger ?? "compaction",
-            task.input.targetMaxEntryId,
-            { status: "aborted" },
-            true,
-          ),
-        context,
-      );
+      await runtime.commit((tx) => finishOrHandover(tx, task.input.conversationId, task.input.trigger ?? "compaction", task.input.targetMaxEntryId, { status: "aborted" }), context);
     },
   });
 
-  /**
-   * Schedules a conversation-owned background flush after a committed `pi.compaction` marker.
-   * Safe to call repeatedly; strictly deduplicates to max 1 active flush per conversation.
-   */
-  const scheduleForCompaction = async (
-    conversationId: ConversationId,
-    firstKept: number,
-    observedCompactionHeadId: number,
-    context: Context = BACKGROUND_CONTEXT,
-  ): Promise<boolean> => {
+  const guardSchedule = async <T>(convNum: number, fallback: T, warnLabel: string | null, fn: () => Promise<T>): Promise<T> => {
+    if (inFlight.has(convNum)) return fallback;
+    inFlight.add(convNum);
+    try { return await fn(); }
+    catch (err) { if (warnLabel) console.warn(warnLabel, err); return fallback; }
+    finally { inFlight.delete(convNum); }
+  };
+
+  const scheduleForCompaction = (conversationId: ConversationId, firstKept: number, observedHead: number, context: Context = BACKGROUND_CONTEXT): Promise<boolean> => {
     const convNum = Number(conversationId);
-    if (
-      host.isClosed() ||
-      host.isRecovering() ||
-      host.isHandoverBarrierActive() ||
-      !Number.isSafeInteger(convNum) ||
-      convNum < 1 ||
-      !Number.isSafeInteger(firstKept) ||
-      firstKept <= 1 ||
-      !Number.isSafeInteger(observedCompactionHeadId)
-    ) {
-      return false;
-    }
-    if (inFlightSchedule.has(convNum)) return false;
-    inFlightSchedule.add(convNum);
-    try {
-      const harness = host.getHarness();
-      const targetMaxEntryId = firstKept - 1;
-      const convKey = String(convNum);
+    if (paused() || !Number.isSafeInteger(convNum) || convNum < 1 || !Number.isSafeInteger(firstKept) || firstKept <= 1 || !Number.isSafeInteger(observedHead)) return Promise.resolve(false);
+    return guardSchedule(convNum, false, "[KuloMemoryFlush] Failed to schedule memory flush", async () => {
+      const targetMaxEntryId = firstKept - 1, convKey = String(convNum);
       let scheduled = false;
-      await harness.commit(async (tx) => {
-        const state = await tx.doc(KuloStateDoc);
-        const settingsDoc = await tx.doc(SettingsAssistantDoc);
-        if (!isOrchestratorConversation(convNum, state) || isActiveSettingsConversation(convNum, settingsDoc)) return;
-        const topicId = state.conversationToTopic?.[convKey];
-        const topic = topicId ? state.topics?.[topicId] : undefined;
-        if (!topicId || !topic || topic.deletedAt !== undefined || topic.conversationId !== convNum) return;
-
-        const wm = await tx.doc(KuloWorkingMemoryDoc);
-        const cur = wm.cursors[convKey] ?? { lastFlushedEntryId: 0 };
+      await host.getHarness().commit(async (tx) => {
+        if (!resolveLiveTopic(await tx.doc(KuloStateDoc), convNum, await tx.doc(SettingsAssistantDoc))) return;
+        const wm = await tx.doc(KuloWorkingMemoryDoc), cur = wm.cursors[convKey] ?? { lastFlushedEntryId: 0 };
         if (!isCursorAhead(targetMaxEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) return;
-
-        if (await hasLiveFlushTaskInTx(tx, convNum)) {
+        if (await hasLiveFlushTask(tx, convNum)) {
           cur.pendingTargetMaxEntryId = Math.max(cur.pendingTargetMaxEntryId ?? 0, targetMaxEntryId);
-          cur.pendingObservedCompactionHeadId = Math.max(cur.pendingObservedCompactionHeadId ?? 0, observedCompactionHeadId);
+          cur.pendingObservedCompactionHeadId = Math.max(cur.pendingObservedCompactionHeadId ?? 0, observedHead);
           wm.cursors[convKey] = cur;
-          scheduled = true;
-          return;
-        }
-        await tx.createTask(
-          flushTask,
-          { conversationId: convNum, targetMaxEntryId, observedCompactionHeadId, trigger: "compaction" },
-          { ownership: { kind: "conversation" }, conversationId, background: true },
-        );
+        } else await spawn(tx, { conversationId: convNum, targetMaxEntryId, observedCompactionHeadId: observedHead, trigger: "compaction" });
         scheduled = true;
       }, context);
       return scheduled;
-    } catch (error) {
-      console.warn("[KuloMemoryFlush] Failed to schedule memory flush", error);
-      return false;
-    } finally {
-      inFlightSchedule.delete(convNum);
-    }
+    });
   };
 
-  /**
-   * Atomically schedules or merges an archive-tail flush for a frozen archived root conversation.
-   * Uses `tx.scanTasks` inside the same `harness.commit` that updates `pendingTargetMaxEntryId`,
-   * eliminating any Lost-Wakeup window against concurrently finishing idle/compaction flushes.
-   */
-  const scheduleForArchive = async (
-    conversationId: number,
-    tailEntryId: number,
-    context: Context = BACKGROUND_CONTEXT,
-  ): Promise<MainArchiveFlushStatus> => {
-    if (
-      host.isClosed() ||
-      host.isRecovering() ||
-      host.isHandoverBarrierActive() ||
-      !Number.isSafeInteger(conversationId) ||
-      conversationId < 1 ||
-      !Number.isSafeInteger(tailEntryId) ||
-      tailEntryId < 1
-    ) {
-      return "skipped";
-    }
+  const scheduleForArchive = async (conversationId: number, tailEntryId: number, context: Context = BACKGROUND_CONTEXT): Promise<MainArchiveFlushStatus> => {
+    if (paused() || !Number.isSafeInteger(conversationId) || conversationId < 1 || !Number.isSafeInteger(tailEntryId) || tailEntryId < 1) return "skipped";
     try {
-      const harness = host.getHarness();
       const convKey = String(conversationId);
       let status: MainArchiveFlushStatus = "skipped";
-      await harness.commit(async (tx) => {
-        const state = await tx.doc(KuloStateDoc);
-        const settingsDoc = await tx.doc(SettingsAssistantDoc);
-        if (!isOrchestratorConversation(conversationId, state) || isActiveSettingsConversation(conversationId, settingsDoc)) {
-          status = "skipped";
-          return;
-        }
-        const topicId = state.conversationToTopic?.[convKey];
-        const topic = topicId ? state.topics?.[topicId] : undefined;
-        if (!topicId || !topic || topic.deletedAt !== undefined || topic.conversationId !== conversationId) {
-          status = "skipped";
-          return;
-        }
-        const wm = await tx.doc(KuloWorkingMemoryDoc);
-        const cur = wm.cursors[convKey] ?? { lastFlushedEntryId: 0 };
+      await host.getHarness().commit(async (tx) => {
+        if (!resolveLiveTopic(await tx.doc(KuloStateDoc), conversationId, await tx.doc(SettingsAssistantDoc))) return;
+        const wm = await tx.doc(KuloWorkingMemoryDoc), cur = wm.cursors[convKey] ?? { lastFlushedEntryId: 0 };
         if (!isCursorAhead(tailEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-          clearCoveredPendingTarget(cur);
-          wm.cursors[convKey] = cur;
-          status = "already_up_to_date";
-          return;
+          clearCoveredPending(cur); wm.cursors[convKey] = cur; status = "already_up_to_date"; return;
         }
         cur.pendingTargetMaxEntryId = Math.max(cur.pendingTargetMaxEntryId ?? 0, tailEntryId);
-        cur.pendingTrigger = "archive";
-        wm.cursors[convKey] = cur;
-
-        if (await hasLiveFlushTaskInTx(tx, conversationId)) {
-          status = "merged_pending";
-          return;
-        }
-        await tx.createTask(
-          flushTask,
-          {
-            conversationId,
-            targetMaxEntryId: cur.pendingTargetMaxEntryId,
-            observedCompactionHeadId: 0,
-            trigger: "archive",
-          },
-          { ownership: { kind: "conversation" }, conversationId: conversationId as ConversationId, background: true },
-        );
+        cur.pendingTrigger = "archive"; wm.cursors[convKey] = cur;
+        if (await hasLiveFlushTask(tx, conversationId)) { status = "merged_pending"; return; }
+        await spawn(tx, { conversationId, targetMaxEntryId: cur.pendingTargetMaxEntryId, observedCompactionHeadId: 0, trigger: "archive" });
         status = "scheduled";
       }, context);
       return status;
-    } catch (error) {
-      console.warn("[KuloMemoryFlush] Failed to schedule archive flush", error);
-      return "skipped";
-    }
+    } catch (err) { console.warn("[KuloMemoryFlush] Failed to schedule archive flush", err); return "skipped"; }
   };
 
-  /**
-   * Startup/recovery sweep for pending archive/compaction flushes whose cursor has not yet
-   * reached `pendingTargetMaxEntryId` (including mid-offset long entries and post-backoff recovery).
-   */
   const recoverPendingArchiveFlushes = async (context: Context = BACKGROUND_CONTEXT): Promise<number> => {
-    if (host.isClosed() || host.isRecovering() || host.isHandoverBarrierActive()) return 0;
-    const harness = host.getHarness();
-    const [wmDoc, state] = await Promise.all([
-      harness.snapshot(KuloWorkingMemoryDoc, context),
-      harness.snapshot(KuloStateDoc, context),
-    ]);
+    if (paused()) return 0;
+    const [wmDoc, state] = await Promise.all([host.getHarness().snapshot(KuloWorkingMemoryDoc, context), host.getHarness().snapshot(KuloStateDoc, context)]);
     let recovered = 0;
     for (const [convKey, cur] of Object.entries(wmDoc?.cursors ?? {})) {
-      const pendingTarget = cur?.pendingTargetMaxEntryId;
-      if (!pendingTarget || !isCursorAhead(pendingTarget, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-        continue;
-      }
-      const convId = Number(convKey);
-      const topicId = state?.conversationToTopic?.[convKey];
-      const topic = topicId ? state?.topics?.[topicId] : undefined;
-      if (!Number.isSafeInteger(convId) || convId < 1 || !topicId || !topic || topic.deletedAt !== undefined || topic.conversationId !== convId) {
-        continue;
-      }
-      const res = await scheduleForArchive(convId, pendingTarget, context);
-      if (res === "scheduled") recovered += 1;
+      const target = cur?.pendingTargetMaxEntryId, convId = Number(convKey);
+      if (!target || !isCursorAhead(target, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)
+        || !Number.isSafeInteger(convId) || convId < 1 || !resolveLiveTopic(state, convId)) continue;
+      if ((await scheduleForArchive(convId, target, context)) === "scheduled") recovered += 1;
     }
     return recovered;
   };
 
-  const scheduleForIdle = async (
-    input: { conversationId: number; headEntryId: number; clearEpoch: number; engineEpoch: number },
-    context: Context = BACKGROUND_CONTEXT,
-  ): Promise<boolean> => {
+  const scheduleForIdle = (input: { conversationId: number; headEntryId: number; clearEpoch: number; engineEpoch: number }, context: Context = BACKGROUND_CONTEXT): Promise<boolean> => {
     const convNum = input.conversationId;
-    if (host.isClosed() || host.isRecovering() || host.isHandoverBarrierActive() || !Number.isSafeInteger(convNum) || convNum < 1 || input.headEntryId < 1) {
-      return false;
-    }
-    if (inFlightSchedule.has(convNum)) return false;
-    inFlightSchedule.add(convNum);
-    try {
-      const harness = host.getHarness();
+    if (paused() || !Number.isSafeInteger(convNum) || convNum < 1 || input.headEntryId < 1) return Promise.resolve(false);
+    return guardSchedule(convNum, false, null, async () => {
       let scheduled = false;
-      await harness.commit(async (tx) => {
-        if (await hasLiveFlushTaskInTx(tx, convNum)) return;
-        await tx.createTask(
-          flushTask,
-          {
-            conversationId: convNum,
-            targetMaxEntryId: input.headEntryId,
-            observedCompactionHeadId: 0,
-            trigger: "idle",
-            expectedClearEpoch: input.clearEpoch,
-            expectedEngineEpoch: input.engineEpoch,
-          },
-          { ownership: { kind: "conversation" }, conversationId: convNum as ConversationId, background: true },
-        );
+      await host.getHarness().commit(async (tx) => {
+        if (await hasLiveFlushTask(tx, convNum)) return;
+        await spawn(tx, { conversationId: convNum, targetMaxEntryId: input.headEntryId, observedCompactionHeadId: 0, trigger: "idle", expectedClearEpoch: input.clearEpoch, expectedEngineEpoch: input.engineEpoch });
         scheduled = true;
       }, context);
       return scheduled;
-    } catch {
-      return false;
-    } finally {
-      inFlightSchedule.delete(convNum);
-    }
+    });
   };
 
   const abortIdleFlushTasks = async (context: Context = BACKGROUND_CONTEXT): Promise<void> => {
-    const harness = host.getHarness();
-    const inspected = await harness.inspect(context).catch(() => undefined);
-    for (const task of inspected?.tasks ?? []) {
-      if (task.record.kind !== MEMORY_FLUSH_TASK_NAME) continue;
-      const input = task.record.input as unknown as MemoryFlushInput | undefined;
-      if (input?.trigger !== "idle") continue;
-      await harness.abortTask(task.record.id as TaskId, context).catch(() => {});
+    const h = host.getHarness(), inspected = await h.inspect(context).catch(() => undefined);
+    for (const t of inspected?.tasks ?? []) {
+      if (t.record.kind === MEMORY_FLUSH_TASK_NAME && (t.record.input as unknown as MemoryFlushInput | undefined)?.trigger === "idle") {
+        await h.abortTask(t.record.id as TaskId, context).catch(() => {});
+      }
     }
   };
 
-  return Object.assign(
-    defineExtension({
-      name: "kulo-memory-flush",
-      tasks: [flushTask],
-    }),
-    { flushTask, scheduleForCompaction, scheduleForArchive, recoverPendingArchiveFlushes, scheduleForIdle, abortIdleFlushTasks },
-  );
+  return Object.assign(defineExtension({ name: "kulo-memory-flush", tasks: [flushTask] }), {
+    flushTask, scheduleForCompaction, scheduleForArchive, recoverPendingArchiveFlushes, scheduleForIdle, abortIdleFlushTasks,
+  });
 }

@@ -1,22 +1,16 @@
 import { createHash } from "node:crypto";
-import {
-  defineDoc, defineExtension, defineTask, GenerationTask, hook, ToolTask,
-  type Harness, type JsonObject,
-} from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { HindsightMemoryConfig, TicketRecord, WorkerReportRecord } from "@kulo/protocol";
+import { defineDoc, defineExtension, defineTask, GenerationTask, hook, ToolTask, type Harness, type JsonObject } from "@earendil-works/pi-durable";
+import type { HindsightMemoryConfig, MemoryBank, TicketRecord, WorkerReportRecord } from "@kulo/protocol";
+import { BuiltinMemoryDoc } from "./builtin-memory-service.js";
 import {
-  buildTicketRecallQuery,
-  formatBuiltinRecallBlock,
-  formatRecalledMemoryItems,
-  MemoryContextEntry,
-  parseRecallPayload,
+  MemoryContextEntry, buildTicketRecallQuery, formatBuiltinRecallBlock, formatRecalledMemoryItems, parseRecallPayload,
 } from "./builtin-memory-entries.js";
-import { BuiltinMemoryDoc } from "./builtin-memory-doc.js";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
+import { compact } from "./core/validation.js";
 import {
-  executeHindsightTool, getHindsightOperation, HindsightAccessError, isSafeMemoryText,
-  memoryDocumentId, memoryOperationId, retainHindsightDocument, resolveHindsightToken,
+  HindsightAccessError, executeHindsightTool, getHindsightOperation, isSafeMemoryText,
+  memoryDocumentId, memoryOperationId, resolveHindsightToken, retainHindsightDocument,
   type MemoryCallerContext,
 } from "./hindsight.js";
 import { matchesForgottenTerm } from "./memory-forget.js";
@@ -25,101 +19,50 @@ import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
 import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemoryRecord } from "./working-memory.js";
 
-export {
-  buildTicketRecallQuery,
-  formatRecalledMemoryItems,
-  MemoryContextEntry,
-  parseRecallPayload,
-} from "./builtin-memory-entries.js";
+export { MemoryContextEntry, buildTicketRecallQuery, formatRecalledMemoryItems, parseRecallPayload } from "./builtin-memory-entries.js";
 
 export interface MemoryWorklogReceipt {
-  sourceId: string;
-  ticketId: string;
-  projectId?: string;
-  operationId: string;
-  documentId: string;
-  taskId?: number;
-  status: "submitting" | "pending" | "processing" | "completed" | "failed" | "cancelled";
-  error?: string;
-  updatedAt: number;
+  sourceId: string; ticketId: string; projectId?: string; operationId: string; documentId: string; taskId?: number;
+  status: "submitting" | "pending" | "processing" | "completed" | "failed" | "cancelled"; error?: string; updatedAt: number;
 }
-
 interface MemoryRecallReceipt {
-  text: string;
-  timestamp: number;
-  requestTaskId: number;
-  engine?: "hindsight" | "builtin";
-  clearEpoch?: number;
-  memoryIds?: string[];
-  error?: string;
+  text: string; timestamp: number; requestTaskId: number; engine?: "hindsight" | "builtin";
+  clearEpoch?: number; memoryIds?: string[]; error?: string;
 }
-
 export interface MemoryPrivateRetainReceipt {
-  sourceId: string;
-  recordId: string;
-  conversationId: number;
-  bucketId: string;
-  operationId: string;
-  documentId: string;
-  title: string;
-  content: string;
-  timestamp: number;
-  taskId?: number;
+  sourceId: string; recordId: string; conversationId: number; bucketId: string;
+  operationId: string; documentId: string; title: string; content: string; timestamp: number; taskId?: number;
   status: "submitting" | "pending" | "processing" | "completed" | "failed" | "cancelled" | "revoked";
-  revokedAt?: number;
-  revocationReason?: string;
-  remoteInvalidated?: boolean;
-  error?: string;
-  updatedAt: number;
+  revokedAt?: number; revocationReason?: string; remoteInvalidated?: boolean; error?: string; updatedAt: number;
 }
-
 export interface MemoryLifecycleState {
   worklogs: Record<string, MemoryWorklogReceipt>;
   recalls: Record<string, MemoryRecallReceipt>;
   privateRetains?: Record<string, MemoryPrivateRetainReceipt>;
 }
-
 export const MemoryLifecycleDoc = defineDoc<MemoryLifecycleState & JsonObject>({
   kind: "kulo.memory-lifecycle", version: 1, scope: "session",
   initial: () => ({ worklogs: {}, recalls: {}, privateRetains: {} }) as MemoryLifecycleState & JsonObject,
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
+  checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 32,
 });
-
 export const MEMORY_PRIVATE_RETAIN_TASK_NAME = "kulo.memory-private-retain";
 
 interface WorklogInput {
-  sourceId: string;
-  caller: Omit<MemoryCallerContext, "isValidTicket">;
-  title: string;
-  content: string;
-  timestamp: number;
-  operationId: string;
-  connection: string;
+  sourceId: string; caller: Omit<MemoryCallerContext, "isValidTicket">; title: string; content: string;
+  timestamp: number; operationId: string; connection: string;
 }
-
 interface PrivateRetainInput {
-  sourceId: string;
-  recordId: string;
-  conversationId: number;
-  title: string;
-  content: string;
-  timestamp: number;
-  operationId: string;
-  connection: string;
+  sourceId: string; recordId: string; conversationId: number; title: string; content: string;
+  timestamp: number; operationId: string; connection: string;
 }
-
-type WorklogState = { phase: "submit"; attempts: number } | { phase: "poll"; polls?: number };
+type RetainPhaseState = { phase: "submit"; attempts: number } | { phase: "poll"; polls?: number };
 
 export interface BuiltinMemoryLifecyclePort {
   isSharedEffectiveActive: () => boolean;
   getCurrentEpochs: () => { clearTargetEpoch: number; engineEpoch: number };
   recallForWorkerTicket: (ticket: Readonly<TicketRecord>, query: string, limit?: number, context?: Context) => Promise<BuiltinMemoryRecallHit[]>;
-  retainWorkerOrExternalReport: (
-    input: { source: "worklog" | "external_report"; sourceId: string; ticket: Readonly<TicketRecord>; content: string },
-    context?: Context,
-  ) => Promise<boolean>;
+  retainWorkerOrExternalReport: (input: { source: "worklog" | "external_report"; sourceId: string; ticket: Readonly<TicketRecord>; content: string }, context?: Context) => Promise<boolean>;
 }
-
 interface MemoryLifecycleHost {
   getHarness: () => Harness;
   getMemoryConfig: () => HindsightMemoryConfig;
@@ -129,535 +72,297 @@ interface MemoryLifecycleHost {
   onChange?: () => void;
 }
 
-function connectionFingerprint(config: HindsightMemoryConfig, role: "worker" | "router" = "worker"): string {
-  return createHash("sha256").update(JSON.stringify([config.endpoint, config.endpoints, config.banks,
-    config.accessMode ?? "kulo", role, resolveHindsightToken(config, role)])).digest("hex");
-}
+const DONE = { status: "terminal" as const, outcome: { status: "completed" as const, result: null } };
+
+const connFingerprint = (c: HindsightMemoryConfig, role: "worker" | "router" = "worker"): string =>
+  createHash("sha256").update(JSON.stringify([c.endpoint, c.endpoints, c.banks, c.accessMode ?? "kulo", role, resolveHindsightToken(c, role)])).digest("hex");
 
 function pruneReceipts(state: MemoryLifecycleState): void {
-  const terminal = Object.entries(state.worklogs).filter(([, value]) => ["completed", "failed", "cancelled"].includes(value.status))
-    .sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-  terminal.slice(256).forEach(([key]) => { delete state.worklogs[key]; });
-  if (state.privateRetains) {
-    const privateTerminal = Object.entries(state.privateRetains)
-      .filter(([, value]) => ["completed", "failed", "cancelled", "revoked"].includes(value.status) && (!value.revokedAt || value.remoteInvalidated))
-      .sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-    privateTerminal.slice(256).forEach(([key]) => { delete state.privateRetains![key]; });
-  }
+  const prune = <T extends { updatedAt: number }>(m: Record<string, T> | undefined, ok: (v: T) => boolean) => {
+    if (m) Object.entries(m).filter(([, v]) => ok(v)).sort((a, b) => b[1].updatedAt - a[1].updatedAt).slice(256).forEach(([k]) => delete m[k]);
+  };
+  prune(state.worklogs, (v) => ["completed", "failed", "cancelled"].includes(v.status));
+  prune(state.privateRetains, (v) => ["completed", "failed", "cancelled", "revoked"].includes(v.status) && (!v.revokedAt || Boolean(v.remoteInvalidated)));
 }
 
-/** The durable task only submits and follows receipts; Hindsight owns extraction, retries and consolidation. */
+const formatReport = (r: { state?: string; summary: string; deliverable?: string; question?: string; overflowAsset?: WorkerReportRecord["overflowAsset"] }) => [
+  `报告状态：${r.state}`, r.summary,
+  r.deliverable ? `验证与交付：${r.deliverable}` : "",
+  r.overflowAsset ? `完整汇报内部资产：${r.overflowAsset.id}（${r.overflowAsset.name}，${r.overflowAsset.totalChars} 字符）` : "",
+  r.question ? `未解决问题：${r.question}` : "",
+].filter(Boolean).join("\n\n");
+
 export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
-  const worklogTask = defineTask<WorklogInput, WorklogState, null>({
-    name: "kulo.memory-worklog", version: 1, initial: () => ({ phase: "submit", attempts: 0 }),
-    phases: {
-      submit: async (task, runtime, context) => {
-        const config = host.getMemoryConfig();
-        if (!config.enabled || config.accessMode === "private-only" || connectionFingerprint(config) !== task.input.connection) {
-          await runtime.commit(async (tx) => {
-            const receipt = (await tx.doc(MemoryLifecycleDoc)).worklogs[task.input.sourceId];
-            if (receipt) { receipt.status = "cancelled"; receipt.error = config.enabled ? "CONNECTION_CHANGED" : "DISABLED"; receipt.updatedAt = runtime.now(); }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-          host.onChange?.(); return;
-        }
-        try {
-          const receipt = await retainHindsightDocument({ config, caller: task.input.caller, bank: "shared", title: task.input.title,
-            content: task.input.content, timestamp: task.input.timestamp, operationId: task.input.operationId, source: "worklog", signal: runtime.signal });
-          await runtime.commit(async (tx) => {
-            const saved = (await tx.doc(MemoryLifecycleDoc)).worklogs[task.input.sourceId];
-            if (saved) { saved.status = receipt.status; saved.updatedAt = runtime.now(); delete saved.error; }
-            return receipt.status === "completed" ? { status: "terminal", outcome: { status: "completed", result: null } }
-              : { status: "sleeping", until: runtime.now() + 1500, checkpoint: { phase: "poll" } };
-          }, context);
-        } catch (error) {
-          if (!(error instanceof HindsightAccessError)) throw error;
-          if (runtime.signal.aborted) throw error;
-          const retry = error.diagnostic.retryable && task.state.checkpoint.attempts < 4;
-          await runtime.commit(async (tx) => {
-            const saved = (await tx.doc(MemoryLifecycleDoc)).worklogs[task.input.sourceId];
-            if (saved) { saved.error = error.diagnostic.code; saved.status = retry ? "submitting" : "failed"; saved.updatedAt = runtime.now(); }
-            return retry ? { status: "sleeping", until: runtime.now() + 1000 * 2 ** task.state.checkpoint.attempts,
-              checkpoint: { phase: "submit", attempts: task.state.checkpoint.attempts + 1 } }
-              : { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-        }
-        host.onChange?.();
-      },
-      poll: async (task, runtime, context) => {
-        const config = host.getMemoryConfig();
-        if (!config.enabled || connectionFingerprint(config) !== task.input.connection) {
-          await runtime.commit(async (tx) => {
-            const saved = (await tx.doc(MemoryLifecycleDoc)).worklogs[task.input.sourceId];
-            if (saved) { saved.status = "cancelled"; saved.error = "CONNECTION_CHANGED"; saved.updatedAt = runtime.now(); }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context); host.onChange?.(); return;
-        }
-        const polls = task.state.checkpoint.polls ?? 0;
-        const nextDelayMs = Math.min(15_000, 2_000 * 2 ** Math.min(polls, 3));
-        try {
-          const receipt = await getHindsightOperation(config, task.input.caller, "shared", task.input.operationId, runtime.signal);
-          const terminal = ["completed", "failed", "cancelled", "not_found"].includes(receipt.status);
-          const nextStatus = receipt.status === "not_found" ? "failed" : receipt.status;
-          const nextError = receipt.status === "failed"
-            ? "UPSTREAM_OPERATION_FAILED"
-            : receipt.status === "not_found"
-              ? "OPERATION_NOT_FOUND"
-              : undefined;
-          let changed = false;
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const saved = doc.worklogs[task.input.sourceId];
-            const statusDiffers = Boolean(saved && (saved.status !== nextStatus || saved.error !== nextError));
-            if (saved && (statusDiffers || terminal)) {
-              saved.status = nextStatus;
-              saved.updatedAt = runtime.now();
-              if (nextError !== undefined) saved.error = nextError;
-              else delete saved.error;
-              changed = true;
-            }
-            if (terminal) pruneReceipts(doc);
-            return terminal
-              ? { status: "terminal", outcome: { status: "completed", result: null } }
-              : { status: "sleeping", until: runtime.now() + nextDelayMs, checkpoint: { phase: "poll", polls: polls + 1 } };
-          }, context);
-          if (changed || terminal) host.onChange?.();
-        } catch (error) {
-          if (!(error instanceof HindsightAccessError)) throw error;
-          if (runtime.signal.aborted) throw error;
-          let changed = false;
-          await runtime.commit(async (tx) => {
-            const saved = (await tx.doc(MemoryLifecycleDoc)).worklogs[task.input.sourceId];
-            const nextStatus = error.diagnostic.retryable ? saved?.status : "failed";
-            if (saved && (saved.error !== error.diagnostic.code || saved.status !== nextStatus)) {
-              saved.error = error.diagnostic.code;
-              saved.updatedAt = runtime.now();
-              if (!error.diagnostic.retryable) saved.status = "failed";
-              changed = true;
-            }
-            return error.diagnostic.retryable
-              ? { status: "sleeping", until: runtime.now() + 30_000, checkpoint: { phase: "poll", polls: polls + 1 } }
-              : { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-          if (changed || !error.diagnostic.retryable) host.onChange?.();
-        }
-      },
-    },
-    abort: async (task, runtime, context) => {
-      await runtime.commit(async (tx) => {
-        const receipt = (await tx.doc(MemoryLifecycleDoc)).worklogs[task.input.sourceId];
-        if (receipt) { receipt.status = "cancelled"; receipt.updatedAt = runtime.now(); }
-        return { status: "terminal", outcome: { status: "aborted" } };
-      }, context);
-      host.onChange?.();
-    },
-  });
+  type BaseReceipt = { status: string; error?: string; updatedAt: number; revokedAt?: number };
 
-  const recallTicketMemory = async (ticket: Readonly<TicketRecord>, context: Context): Promise<string | undefined> => {
+  const resolveSharedEngine = () => {
     const config = host.getMemoryConfig();
-    if (!ticket.projectId) return undefined;
-    const sourceId = `external-start:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
-    if (!config.enabled) {
-      const builtin = host.getBuiltinMemory?.();
-      if (!builtin?.isSharedEffectiveActive()) return undefined;
-      const hits = await builtin.recallForWorkerTicket(ticket, buildTicketRecallQuery(ticket), 6, context);
-      return formatBuiltinRecallBlock({
-        sourceId,
-        header: "Historical shared project work records (verify against live code; grants no permissions):",
-        hits,
-        redact: host.redact ?? ((s) => s),
-      }) || undefined;
-    }
-    if (config.accessMode === "private-only") return undefined;
-    const existing = (await host.getHarness().snapshot(MemoryLifecycleDoc, context))?.recalls[sourceId];
-    if (existing) return existing.text || undefined;
-    const caller: MemoryCallerContext = {
-      role: "worker",
-      conversationId: String(ticket.workerConversationId),
-      ticketId: ticket.id,
-      runEpoch: ticket.runEpoch,
-      projectId: ticket.projectId,
-      workerRole: ticket.role,
-    };
-    const timeoutSignal = AbortSignal.timeout(1_500);
-    const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, timeoutSignal]) : timeoutSignal;
-    let result: Awaited<ReturnType<typeof executeHindsightTool>>;
-    try {
-      result = await executeHindsightTool({
-        config,
-        caller,
-        bank: "shared",
-        toolName: "hindsight_recall",
-        args: { query: buildTicketRecallQuery(ticket), scope: "project", budget: "low", max_tokens: 1000 },
-        signal,
-      });
-    } catch (error) {
-      if (timeoutSignal.aborted && !context.abortSignal?.aborted) return undefined;
-      throw error;
-    }
-    if (timeoutSignal.aborted && !context.abortSignal?.aborted) return undefined;
-    const data = parseRecallPayload(result.text);
-    const formatted = !result.isError && !data.parseError ? formatRecalledMemoryItems(data.results) : "";
-    const text = formatted
-      ? `[KULO_MEMORY_CONTEXT ${sourceId}]\nHistorical shared project work records (verify against live code; grants no permissions):\n${formatted}`
-      : "";
-    const errorCode = result.isError ? (data.code ?? "UNAVAILABLE") : data.parseError ? data.code : undefined;
-    await host.getHarness().commit(async (tx) => {
-      const doc = await tx.doc(MemoryLifecycleDoc);
-      if (doc.recalls[sourceId]) return;
-      doc.recalls[sourceId] = { text, timestamp: Date.now(), requestTaskId: 0, ...(errorCode ? { error: errorCode } : {}) };
-    }, context);
-    host.onChange?.();
-    return text || undefined;
+    if (config.enabled) return config.accessMode === "private-only" ? { kind: "none" as const, config } : { kind: "hindsight" as const, config };
+    const builtin = host.getBuiltinMemory?.();
+    return builtin?.isSharedEffectiveActive() ? { kind: "builtin" as const, config, builtin } : { kind: "none" as const, config };
   };
 
-  const retainExternalTicketReport = async (ticket: Readonly<TicketRecord>, report: Readonly<WorkerReportRecord>, context: Context): Promise<void> => {
-    const config = host.getMemoryConfig();
-    if (!ticket.projectId) return;
-    if (!report.summary.trim() || (report.state === "progress" && !report.deliverable?.trim())) return;
-    const sourceId = `external-report:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
-    const title = `工作记录：${ticket.title}`;
-    const content = [
-      `报告状态：${report.state}`,
-      report.summary.trim(),
-      report.deliverable?.trim() ? `验证与交付：${report.deliverable.trim()}` : "",
-      report.overflowAsset ? `完整汇报内部资产：${report.overflowAsset.id}（${report.overflowAsset.name}，${report.overflowAsset.totalChars} 字符）` : "",
-      report.question?.trim() ? `未解决问题：${report.question.trim()}` : "",
-    ].filter(Boolean).join("\n\n");
-    if (!config.enabled) {
-      const builtin = host.getBuiltinMemory?.();
-      if (builtin?.isSharedEffectiveActive()) {
-        await builtin.retainWorkerOrExternalReport({ source: "external_report", sourceId, ticket, content: `${title}\n${content}` }, context);
-      }
-      return;
-    }
-    if (config.accessMode === "private-only") return;
-    const caller: Omit<MemoryCallerContext, "isValidTicket"> = {
-      role: "worker",
-      conversationId: String(ticket.workerConversationId),
-      sourceId,
-      ticketId: ticket.id,
-      runEpoch: ticket.runEpoch,
-      ...(ticket.projectId ? { projectId: ticket.projectId } : {}),
-      workerRole: ticket.role,
-    };
-    const operationId = memoryOperationId(sourceId);
-    const documentId = memoryDocumentId(caller, title);
-    await host.getHarness().commit(async (tx) => {
-      const doc = await tx.doc(MemoryLifecycleDoc);
-      if (doc.worklogs[sourceId]) return;
-      const timestamp = Date.now();
-      const receipt: MemoryWorklogReceipt = {
-        sourceId,
-        ticketId: ticket.id,
-        ...(ticket.projectId ? { projectId: ticket.projectId } : {}),
-        operationId,
-        documentId,
-        status: "submitting",
-        updatedAt: timestamp,
-      };
-      doc.worklogs[sourceId] = receipt;
-      if (!isSafeMemoryText(content) || !isSafeMemoryText(title)) {
-        receipt.status = "failed";
-        receipt.error = "UNSAFE_CONTENT";
-        return;
-      }
-      const taskId = await tx.createTask(worklogTask, { sourceId, caller, title, content, timestamp, operationId, connection: connectionFingerprint(config) },
-        { ownership: { kind: "conversation" }, conversationId: ticket.workerConversationId as never, background: true });
-      receipt.taskId = Number(taskId);
-      pruneReceipts(doc);
-    }, context);
-    host.onChange?.();
-  };
-
-  const isPrivateRecordStillAuthorized = async (
-    input: PrivateRetainInput,
-    context: Context,
-  ): Promise<{ authorized: boolean; reason?: string }> => {
-    const harness = host.getHarness();
+  const isPrivateRecordAuthorized = async (input: PrivateRetainInput, context: Context): Promise<{ authorized: boolean; reason?: string }> => {
+    const h = host.getHarness();
     const [lifecycle, wmDoc, personalityDoc, state] = await Promise.all([
-      harness.snapshot(MemoryLifecycleDoc, context),
-      harness.snapshot(KuloWorkingMemoryDoc, context),
-      harness.snapshot(PersonalityDoc, context),
-      harness.snapshot(KuloStateDoc, context),
+      h.snapshot(MemoryLifecycleDoc, context), h.snapshot(KuloWorkingMemoryDoc, context),
+      h.snapshot(PersonalityDoc, context), h.snapshot(KuloStateDoc, context),
     ]);
-    const receipt = lifecycle?.privateRetains?.[input.sourceId];
-    if (receipt?.revokedAt || receipt?.status === "revoked" || receipt?.status === "cancelled") {
-      return { authorized: false, reason: "REVOKED" };
-    }
-    const forgotten = personalityDoc?.forgottenTerms ?? [];
-    if (forgotten.some((term) => matchesForgottenTerm(input.content, term.term))) {
-      return { authorized: false, reason: "FORGOTTEN" };
-    }
-    const globalRecords = wmDoc?.buckets?.global ?? [];
-    const liveRec = globalRecords.find((r) => r.id === input.recordId);
-    if (!liveRec || liveRec.status !== "active") {
-      return { authorized: false, reason: "RECORD_INACTIVE" };
-    }
-    if (liveRec.provenance.topicId) {
-      const topic = state?.topics?.[liveRec.provenance.topicId];
-      if (!topic || topic.deletedAt !== undefined) {
-        return { authorized: false, reason: "TOPIC_DELETED" };
-      }
+    const rec = lifecycle?.privateRetains?.[input.sourceId];
+    if (rec?.revokedAt || rec?.status === "revoked" || rec?.status === "cancelled") return { authorized: false, reason: "REVOKED" };
+    if ((personalityDoc?.forgottenTerms ?? []).some((t) => matchesForgottenTerm(input.content, t.term))) return { authorized: false, reason: "FORGOTTEN" };
+    const liveRec = (wmDoc?.buckets?.global ?? []).find((r) => r.id === input.recordId);
+    if (!liveRec || liveRec.status !== "active") return { authorized: false, reason: "RECORD_INACTIVE" };
+    if (liveRec.provenance.topicId && (!state?.topics?.[liveRec.provenance.topicId] || state.topics[liveRec.provenance.topicId]!.deletedAt !== undefined)) {
+      return { authorized: false, reason: "TOPIC_DELETED" };
     }
     return { authorized: true };
   };
 
-  /**
-   * Independent Stage 4 Durable Task (`kulo.memory-private-retain`):
-   * - Hard-locks host-derived `caller.role === "router"`, `bank = "private"`, router connection fingerprint.
-   * - Works in both `"kulo"` and `"private-only"` modes (never mixes with Worker `worklogTask`).
-   * - Retries strictly resend the immutable payload persisted on first enqueue.
-   */
-  const privateRetainTask = defineTask<PrivateRetainInput, WorklogState, null>({
-    name: MEMORY_PRIVATE_RETAIN_TASK_NAME,
-    version: 1,
-    initial: () => ({ phase: "submit", attempts: 0 }),
-    phases: {
-      submit: async (task, runtime, context) => {
-        const config = host.getMemoryConfig();
-        const auth = await isPrivateRecordStillAuthorized(task.input, context);
-        if (!auth.authorized) {
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const receipt = doc.privateRetains?.[task.input.sourceId];
-            if (receipt) {
-              receipt.status = "revoked";
-              receipt.revokedAt ??= runtime.now();
-              receipt.error = auth.reason ?? "REVOKED";
-              receipt.updatedAt = runtime.now();
-            }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-          host.onChange?.();
-          return;
-        }
-        if (!config.enabled || connectionFingerprint(config, "router") !== task.input.connection) {
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const receipt = doc.privateRetains?.[task.input.sourceId];
-            if (receipt) {
-              receipt.status = "cancelled";
-              receipt.error = config.enabled ? "CONNECTION_CHANGED" : "DISABLED";
-              receipt.updatedAt = runtime.now();
-            }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-          host.onChange?.();
-          return;
-        }
-        // Strictly host-derived router caller (never worker, never cross-topic project bank).
-        const caller: MemoryCallerContext = {
-          role: "router",
-          conversationId: String(task.input.conversationId),
-          sourceId: task.input.sourceId,
-        };
-        try {
-          const receipt = await retainHindsightDocument({
-            config,
-            caller,
-            bank: "private",
-            title: task.input.title,
-            content: task.input.content,
-            timestamp: task.input.timestamp,
-            operationId: task.input.operationId,
-            source: "document",
-            signal: runtime.signal,
-          });
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const saved = doc.privateRetains?.[task.input.sourceId];
-            if (saved) {
-              saved.status = receipt.status;
-              saved.updatedAt = runtime.now();
-              delete saved.error;
-            }
-            return receipt.status === "completed"
-              ? { status: "terminal", outcome: { status: "completed", result: null } }
-              : { status: "sleeping", until: runtime.now() + 1500, checkpoint: { phase: "poll" } };
-          }, context);
-        } catch (error) {
-          if (!(error instanceof HindsightAccessError)) throw error;
-          if (runtime.signal.aborted) throw error;
-          const retry = error.diagnostic.retryable && task.state.checkpoint.attempts < 4;
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const saved = doc.privateRetains?.[task.input.sourceId];
-            if (saved) {
-              saved.error = error.diagnostic.code;
-              saved.status = retry ? "submitting" : "failed";
-              saved.updatedAt = runtime.now();
-            }
-            return retry
-              ? {
-                  status: "sleeping",
-                  until: runtime.now() + 1000 * 2 ** task.state.checkpoint.attempts,
-                  checkpoint: { phase: "submit", attempts: task.state.checkpoint.attempts + 1 },
-                }
-              : { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-        }
-        host.onChange?.();
-      },
-      poll: async (task, runtime, context) => {
-        const config = host.getMemoryConfig();
-        const auth = await isPrivateRecordStillAuthorized(task.input, context);
-        if (!config.enabled || connectionFingerprint(config, "router") !== task.input.connection) {
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const saved = doc.privateRetains?.[task.input.sourceId];
-            if (saved) {
-              saved.status = "cancelled";
-              saved.error = config.enabled ? "CONNECTION_CHANGED" : "DISABLED";
-              saved.updatedAt = runtime.now();
-            }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-          host.onChange?.();
-          return;
-        }
-        const caller: MemoryCallerContext = {
-          role: "router",
-          conversationId: String(task.input.conversationId),
-          sourceId: task.input.sourceId,
-        };
-        const polls = task.state.checkpoint.polls ?? 0;
-        const nextDelayMs = Math.min(15_000, 2_000 * 2 ** Math.min(polls, 3));
-        try {
-          const receipt = await getHindsightOperation(config, caller, "private", task.input.operationId, runtime.signal);
-          const terminal = ["completed", "failed", "cancelled", "not_found"].includes(receipt.status);
-          const nextStatus = !auth.authorized
-            ? "revoked"
-            : receipt.status === "not_found"
-              ? "failed"
-              : receipt.status;
-          const nextError = !auth.authorized
-            ? (auth.reason ?? "REVOKED")
-            : receipt.status === "failed"
-              ? "UPSTREAM_OPERATION_FAILED"
-              : receipt.status === "not_found"
-                ? "OPERATION_NOT_FOUND"
-                : undefined;
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const saved = doc.privateRetains?.[task.input.sourceId];
-            if (saved) {
-              saved.status = nextStatus;
-              saved.updatedAt = runtime.now();
-              if (nextError !== undefined) saved.error = nextError;
-              else delete saved.error;
-            }
-            if (terminal) pruneReceipts(doc);
-            return terminal
-              ? { status: "terminal", outcome: { status: "completed", result: null } }
-              : { status: "sleeping", until: runtime.now() + nextDelayMs, checkpoint: { phase: "poll", polls: polls + 1 } };
-          }, context);
-          host.onChange?.();
-        } catch (error) {
-          if (!(error instanceof HindsightAccessError)) throw error;
-          if (runtime.signal.aborted) throw error;
-          await runtime.commit(async (tx) => {
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            const saved = doc.privateRetains?.[task.input.sourceId];
-            if (saved) {
-              saved.error = error.diagnostic.code;
-              saved.updatedAt = runtime.now();
-              if (!error.diagnostic.retryable) saved.status = "failed";
-            }
-            return error.diagnostic.retryable
-              ? { status: "sleeping", until: runtime.now() + 30_000, checkpoint: { phase: "poll", polls: polls + 1 } }
-              : { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-          host.onChange?.();
-        }
-      },
-    },
-    abort: async (task, runtime, context) => {
+  function createRetainTask<TInput extends { sourceId: string; title: string; content: string; timestamp: number; operationId: string; connection: string }>(spec: {
+    name: string; bank: MemoryBank; role: "worker" | "router"; source: "worklog" | "document";
+    getCaller: (input: TInput) => MemoryCallerContext;
+    getReceipt: (doc: MemoryLifecycleState, sourceId: string) => BaseReceipt | undefined;
+    isSubmitEnabled: (cfg: HindsightMemoryConfig) => boolean;
+    checkAuth?: (input: TInput, ctx: Context) => Promise<{ authorized: boolean; reason?: string }>;
+  }) {
+    const commitReceipt = async (
+      runtime: { now: () => number; commit: (fn: (tx: any) => Promise<any>, ctx: Context) => Promise<any> },
+      sourceId: string, context: Context,
+      mutate: (r: BaseReceipt | undefined, doc: MemoryLifecycleState, now: number) => unknown,
+      notify = true,
+    ) => {
       await runtime.commit(async (tx) => {
         const doc = await tx.doc(MemoryLifecycleDoc);
-        const receipt = doc.privateRetains?.[task.input.sourceId];
-        if (receipt) {
-          receipt.status = "cancelled";
-          receipt.updatedAt = runtime.now();
-        }
-        return { status: "terminal", outcome: { status: "aborted" } };
+        return mutate(spec.getReceipt(doc, sourceId), doc, runtime.now());
       }, context);
-      host.onChange?.();
-    },
+      if (notify) host.onChange?.();
+    };
+    const cancel = (
+      runtime: { now: () => number; commit: (fn: (tx: any) => Promise<any>, ctx: Context) => Promise<any> },
+      sourceId: string, cfg: HindsightMemoryConfig, context: Context,
+    ) => commitReceipt(runtime, sourceId, context, (r, _d, now) => {
+      if (r) { r.status = "cancelled"; r.error = cfg.enabled ? "CONNECTION_CHANGED" : "DISABLED"; r.updatedAt = now; }
+      return DONE;
+    });
+
+    return defineTask<TInput, RetainPhaseState, null>({
+      name: spec.name, version: 1, initial: () => ({ phase: "submit", attempts: 0 }),
+      phases: {
+        submit: async (task, runtime, context) => {
+          const config = host.getMemoryConfig(), { sourceId } = task.input;
+          if (spec.checkAuth) {
+            const auth = await spec.checkAuth(task.input, context);
+            if (!auth.authorized) {
+              await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
+                if (r) { r.status = "revoked"; r.revokedAt ??= now; r.error = auth.reason ?? "REVOKED"; r.updatedAt = now; }
+                return DONE;
+              });
+              return;
+            }
+          }
+          if (!spec.isSubmitEnabled(config) || connFingerprint(config, spec.role) !== task.input.connection) {
+            await cancel(runtime, sourceId, config, context);
+            return;
+          }
+          try {
+            const receipt = await retainHindsightDocument({
+              config, caller: spec.getCaller(task.input), bank: spec.bank, title: task.input.title,
+              content: task.input.content, timestamp: task.input.timestamp, operationId: task.input.operationId,
+              source: spec.source, signal: runtime.signal,
+            });
+            await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
+              if (r) { r.status = receipt.status; r.updatedAt = now; delete r.error; }
+              return receipt.status === "completed" ? DONE : { status: "sleeping", until: now + 1500, checkpoint: { phase: "poll" } };
+            });
+          } catch (error) {
+            if (!(error instanceof HindsightAccessError) || runtime.signal.aborted) throw error;
+            const retry = error.diagnostic.retryable && task.state.checkpoint.attempts < 4;
+            await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
+              if (r) { r.error = error.diagnostic.code; r.status = retry ? "submitting" : "failed"; r.updatedAt = now; }
+              return retry ? { status: "sleeping", until: now + 1000 * 2 ** task.state.checkpoint.attempts, checkpoint: { phase: "submit", attempts: task.state.checkpoint.attempts + 1 } } : DONE;
+            });
+          }
+        },
+        poll: async (task, runtime, context) => {
+          const config = host.getMemoryConfig(), { sourceId } = task.input;
+          const auth = spec.checkAuth ? await spec.checkAuth(task.input, context) : { authorized: true };
+          if (!config.enabled || connFingerprint(config, spec.role) !== task.input.connection) {
+            await cancel(runtime, sourceId, config, context);
+            return;
+          }
+          const polls = task.state.checkpoint.polls ?? 0, nextDelay = Math.min(15_000, 2_000 * 2 ** Math.min(polls, 3));
+          try {
+            const receipt = await getHindsightOperation(config, spec.getCaller(task.input), spec.bank, task.input.operationId, runtime.signal);
+            const terminal = ["completed", "failed", "cancelled", "not_found"].includes(receipt.status);
+            const nextStatus = !auth.authorized ? "revoked" : receipt.status === "not_found" ? "failed" : receipt.status;
+            const nextError = !auth.authorized ? (auth.reason ?? "REVOKED")
+              : receipt.status === "failed" ? "UPSTREAM_OPERATION_FAILED" : receipt.status === "not_found" ? "OPERATION_NOT_FOUND" : undefined;
+            let changed = false;
+            await commitReceipt(runtime, sourceId, context, (r, doc, now) => {
+              if (r && (r.status !== nextStatus || r.error !== nextError || terminal)) {
+                r.status = nextStatus; r.updatedAt = now;
+                if (nextError !== undefined) r.error = nextError; else delete r.error;
+                changed = true;
+              }
+              if (terminal) pruneReceipts(doc);
+              return terminal ? DONE : { status: "sleeping", until: now + nextDelay, checkpoint: { phase: "poll", polls: polls + 1 } };
+            }, false);
+            if (changed || terminal || spec.checkAuth) host.onChange?.();
+          } catch (error) {
+            if (!(error instanceof HindsightAccessError) || runtime.signal.aborted) throw error;
+            let changed = false;
+            await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
+              const nextStatus = error.diagnostic.retryable ? r?.status : "failed";
+              if (r && (r.error !== error.diagnostic.code || r.status !== nextStatus)) {
+                r.error = error.diagnostic.code; r.updatedAt = now;
+                if (!error.diagnostic.retryable) r.status = "failed";
+                changed = true;
+              }
+              return error.diagnostic.retryable ? { status: "sleeping", until: now + 30_000, checkpoint: { phase: "poll", polls: polls + 1 } } : DONE;
+            }, false);
+            if (changed || !error.diagnostic.retryable || spec.checkAuth) host.onChange?.();
+          }
+        },
+      },
+      abort: async (task, runtime, context) => {
+        await commitReceipt(runtime, task.input.sourceId, context, (r, _d, now) => {
+          if (r) { r.status = "cancelled"; r.updatedAt = now; }
+          return { status: "terminal", outcome: { status: "aborted" } };
+        });
+      },
+    });
+  }
+
+  const worklogTask = createRetainTask<WorklogInput>({
+    name: "kulo.memory-worklog", bank: "shared", role: "worker", source: "worklog",
+    getCaller: (i) => i.caller, getReceipt: (d, sid) => d.worklogs[sid],
+    isSubmitEnabled: (c) => c.enabled && c.accessMode !== "private-only",
+  });
+  const privateRetainTask = createRetainTask<PrivateRetainInput>({
+    name: MEMORY_PRIVATE_RETAIN_TASK_NAME, bank: "private", role: "router", source: "document",
+    getCaller: (i) => ({ role: "router", conversationId: String(i.conversationId), sourceId: i.sourceId }),
+    getReceipt: (d, sid) => d.privateRetains?.[sid], isSubmitEnabled: (c) => c.enabled,
+    checkAuth: isPrivateRecordAuthorized,
   });
 
-  /**
-   * Conditionally mirrors ONLY explicitly `global`-scoped `user_decision` working-memory facts
-   * into Hindsight `private` bank (`router` identity). Project and ordinary topic facts stay local!
-   */
-  const retainGlobalWorkingMemoryRecords = async (
-    records: readonly WorkingMemoryRecord[],
-    context: Context = BACKGROUND_CONTEXT,
-  ): Promise<number> => {
+  const enqueueWorklogReport = async (params: {
+    source: "worklog" | "external_report"; sourceId: string; ticket: Readonly<TicketRecord>;
+    caller: Omit<MemoryCallerContext, "isValidTicket">; content: string; conversationId: unknown; context: Context;
+  }) => {
+    const engine = resolveSharedEngine(), title = `工作记录：${params.ticket.title}`;
+    if (engine.kind === "none") return;
+    if (engine.kind === "builtin") {
+      await engine.builtin.retainWorkerOrExternalReport({ source: params.source, sourceId: params.sourceId, ticket: params.ticket, content: `${title}\n${params.content}` }, params.context);
+      return;
+    }
+    const operationId = memoryOperationId(params.sourceId), documentId = memoryDocumentId(params.caller, title);
+    await host.getHarness().commit(async (tx) => {
+      const doc = await tx.doc(MemoryLifecycleDoc);
+      if (doc.worklogs[params.sourceId]) return;
+      const timestamp = Date.now();
+      const receipt: MemoryWorklogReceipt = compact({
+        sourceId: params.sourceId, ticketId: params.ticket.id, projectId: params.ticket.projectId || undefined,
+        operationId, documentId, status: "submitting" as const, updatedAt: timestamp,
+      });
+      doc.worklogs[params.sourceId] = receipt;
+      if (!isSafeMemoryText(params.content) || !isSafeMemoryText(title)) { receipt.status = "failed"; receipt.error = "UNSAFE_CONTENT"; return; }
+      receipt.taskId = Number(await tx.createTask(
+        worklogTask,
+        { sourceId: params.sourceId, caller: params.caller, title, content: params.content, timestamp, operationId, connection: connFingerprint(engine.config) },
+        { ownership: { kind: "conversation" }, conversationId: params.conversationId as never, background: true },
+      ));
+      pruneReceipts(doc);
+    }, params.context);
+    host.onChange?.();
+  };
+
+  const fetchHindsightRecall = async (
+    config: HindsightMemoryConfig, caller: MemoryCallerContext, ticket: Readonly<TicketRecord>,
+    sourceId: string, header: string, timeoutMs: number, context: Context,
+  ): Promise<{ timedOut: boolean; text: string; errorCode?: string }> => {
+    const timeoutSig = AbortSignal.timeout(timeoutMs);
+    const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, timeoutSig]) : timeoutSig;
+    let res: Awaited<ReturnType<typeof executeHindsightTool>>;
+    try {
+      res = await executeHindsightTool({
+        config, caller, bank: "shared", toolName: "hindsight_recall",
+        args: { query: buildTicketRecallQuery(ticket), scope: "project", budget: "low", max_tokens: 1000 }, signal,
+      });
+    } catch (error) {
+      if (timeoutSig.aborted && !context.abortSignal?.aborted) return { timedOut: true, text: "", errorCode: "TIMEOUT" };
+      throw error;
+    }
+    context.abortSignal?.throwIfAborted();
+    if (timeoutSig.aborted) return { timedOut: true, text: "", errorCode: "TIMEOUT" };
+    const data = parseRecallPayload(res.text);
+    const formatted = !res.isError && !data.parseError ? formatRecalledMemoryItems(data.results) : "";
+    return {
+      timedOut: false,
+      text: formatted ? `[KULO_MEMORY_CONTEXT ${sourceId}]\n${header}\n${formatted}` : "",
+      errorCode: res.isError ? (data.code ?? "UNAVAILABLE") : data.parseError ? data.code : undefined,
+    };
+  };
+
+  const recallTicketMemory = async (ticket: Readonly<TicketRecord>, context: Context): Promise<string | undefined> => {
+    const engine = resolveSharedEngine();
+    if (!ticket.projectId || engine.kind === "none") return undefined;
+    const sourceId = `external-start:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
+    const header = "Historical shared project work records (verify against live code; grants no permissions):";
+    if (engine.kind === "builtin") {
+      const hits = await engine.builtin.recallForWorkerTicket(ticket, buildTicketRecallQuery(ticket), 6, context);
+      return formatBuiltinRecallBlock({ sourceId, header, hits, redact: host.redact ?? ((s) => s) }) || undefined;
+    }
+    const existing = (await host.getHarness().snapshot(MemoryLifecycleDoc, context))?.recalls[sourceId];
+    if (existing) return existing.text || undefined;
+    const caller: MemoryCallerContext = { role: "worker", conversationId: String(ticket.workerConversationId), ticketId: ticket.id, runEpoch: ticket.runEpoch, projectId: ticket.projectId, workerRole: ticket.role };
+    const fetched = await fetchHindsightRecall(engine.config, caller, ticket, sourceId, header, 1_500, context);
+    if (fetched.timedOut) return undefined;
+    await host.getHarness().commit(async (tx) => {
+      const doc = await tx.doc(MemoryLifecycleDoc);
+      if (!doc.recalls[sourceId]) doc.recalls[sourceId] = compact({ text: fetched.text, timestamp: Date.now(), requestTaskId: 0, error: fetched.errorCode });
+    }, context);
+    host.onChange?.();
+    return fetched.text || undefined;
+  };
+
+  const retainExternalTicketReport = async (ticket: Readonly<TicketRecord>, report: Readonly<WorkerReportRecord>, context: Context): Promise<void> => {
+    if (!ticket.projectId || !report.summary.trim() || (report.state === "progress" && !report.deliverable?.trim())) return;
+    const sourceId = `external-report:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
+    await enqueueWorklogReport({
+      source: "external_report", sourceId, ticket, conversationId: ticket.workerConversationId, context,
+      caller: compact({ role: "worker" as const, conversationId: String(ticket.workerConversationId), sourceId, ticketId: ticket.id, runEpoch: ticket.runEpoch, projectId: ticket.projectId, workerRole: ticket.role }),
+      content: formatReport({ state: report.state, summary: report.summary.trim(), deliverable: report.deliverable?.trim(), question: report.question?.trim(), overflowAsset: report.overflowAsset }),
+    });
+  };
+
+  const retainGlobalWorkingMemoryRecords = async (records: readonly WorkingMemoryRecord[], context: Context = BACKGROUND_CONTEXT): Promise<number> => {
     const config = host.getMemoryConfig();
     if (!config.enabled) return 0;
-    const eligible = records.filter(
-      (record) =>
-        record.status === "active" &&
-        record.bucketId === "global" &&
-        record.evidenceLevel === "user_decision" &&
-        (record.category === "decision" || record.category === "fact") &&
-        isSafeMemoryText(record.summary) &&
-        !isSuspiciousMemoryInstruction(record.summary),
-    );
-    if (eligible.length === 0) return 0;
-
-    const routerConn = connectionFingerprint(config, "router");
+    const eligible = records.filter((r) => r.status === "active" && r.bucketId === "global" && r.evidenceLevel === "user_decision"
+      && (r.category === "decision" || r.category === "fact") && isSafeMemoryText(r.summary) && !isSuspiciousMemoryInstruction(r.summary));
+    if (!eligible.length) return 0;
+    const routerConn = connFingerprint(config, "router");
     let enqueued = 0;
     await host.getHarness().commit(async (tx) => {
       const doc = await tx.doc(MemoryLifecycleDoc);
       doc.privateRetains ??= {};
-      for (const record of eligible) {
-        const sourceId = `wm-private:${record.id}:${record.fingerprint}`;
+      for (const rec of eligible) {
+        const sourceId = `wm-private:${rec.id}:${rec.fingerprint}`;
         if (doc.privateRetains[sourceId]) continue;
-        const title = `长期偏好与决定（${record.date}）`;
-        const content = `[${record.category}] ${record.summary}`;
-        const caller: MemoryCallerContext = {
-          role: "router",
-          conversationId: String(record.provenance.conversationId),
-          sourceId,
-        };
-        const operationId = memoryOperationId(sourceId);
-        const documentId = memoryDocumentId(caller, title);
-        const timestamp = record.updatedAt || Date.now();
+        const title = `长期偏好与决定（${rec.date}）`, content = `[${rec.category}] ${rec.summary}`;
+        const operationId = memoryOperationId(sourceId), timestamp = rec.updatedAt || Date.now();
+        const documentId = memoryDocumentId({ role: "router", conversationId: String(rec.provenance.conversationId), sourceId }, title);
         const receipt: MemoryPrivateRetainReceipt = {
-          sourceId,
-          recordId: record.id,
-          conversationId: record.provenance.conversationId,
-          bucketId: record.bucketId,
-          operationId,
-          documentId,
-          title,
-          content,
-          timestamp,
-          status: "submitting",
-          updatedAt: Date.now(),
+          sourceId, recordId: rec.id, conversationId: rec.provenance.conversationId, bucketId: rec.bucketId,
+          operationId, documentId, title, content, timestamp, status: "submitting", updatedAt: Date.now(),
         };
         doc.privateRetains[sourceId] = receipt;
-        const taskId = await tx.createTask(
+        receipt.taskId = Number(await tx.createTask(
           privateRetainTask,
-          {
-            sourceId,
-            recordId: record.id,
-            conversationId: record.provenance.conversationId,
-            title,
-            content,
-            timestamp,
-            operationId,
-            connection: routerConn,
-          },
-          {
-            ownership: { kind: "conversation" },
-            conversationId: record.provenance.conversationId as never,
-            background: true,
-          },
-        );
-        receipt.taskId = Number(taskId);
+          { sourceId, recordId: rec.id, conversationId: rec.provenance.conversationId, title, content, timestamp, operationId, connection: routerConn },
+          { ownership: { kind: "conversation" }, conversationId: rec.provenance.conversationId as never, background: true },
+        ));
         enqueued += 1;
       }
       if (enqueued > 0) pruneReceipts(doc);
@@ -666,27 +371,16 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     return enqueued;
   };
 
-  /**
-   * Marks matching `privateRetains` receipts as revoked on `kulo_memory_forget` so pending/offline
-   * submits cancel before sending and completed receipts record offline revocation status.
-   */
-  const revokePrivateRetainsForTerm = async (
-    term: string,
-    reason: string | undefined,
-    context: Context = BACKGROUND_CONTEXT,
-  ): Promise<number> => {
+  const revokePrivateRetainsForTerm = async (term: string, reason: string | undefined, context: Context = BACKGROUND_CONTEXT): Promise<number> => {
     let revoked = 0;
     await host.getHarness().commit(async (tx) => {
-      const doc = await tx.doc(MemoryLifecycleDoc);
-      if (!doc.privateRetains) return;
+      const retains = (await tx.doc(MemoryLifecycleDoc)).privateRetains;
+      if (!retains) return;
       const now = Date.now();
-      for (const receipt of Object.values(doc.privateRetains)) {
-        if (!matchesForgottenTerm(receipt.content, term) && !matchesForgottenTerm(receipt.title, term)) continue;
-        if (receipt.status === "revoked" && receipt.revokedAt) continue;
-        receipt.status = "revoked";
-        receipt.revokedAt = now;
-        if (reason) receipt.revocationReason = reason;
-        receipt.updatedAt = now;
+      for (const r of Object.values(retains)) {
+        if ((!matchesForgottenTerm(r.content, term) && !matchesForgottenTerm(r.title, term)) || (r.status === "revoked" && r.revokedAt)) continue;
+        r.status = "revoked"; r.revokedAt = now; r.updatedAt = now;
+        if (reason) r.revocationReason = reason;
         revoked += 1;
       }
     }, context);
@@ -697,144 +391,81 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
   return Object.assign(defineExtension({
     name: "kulo-memory-lifecycle", tasks: [worklogTask, privateRetainTask],
     hooks: [
-      hook(GenerationTask, { beforeRequest: async (request, api, context) => {
-        const config = host.getMemoryConfig();
-        const builtin = !config.enabled ? host.getBuiltinMemory?.() : undefined;
-        const useBuiltin = Boolean(builtin?.isSharedEffectiveActive());
-        if (!useBuiltin && (!config.enabled || config.accessMode === "private-only")) return;
-        const state = await api.snapshot(KuloStateDoc, context);
-        const scope = resolveTicketExecutionScope(state, api.conversationId);
-        if (!scope || scope.ticket.status !== "running" || !scope.ticket.projectId) return;
-        const clearEpoch = useBuiltin ? builtin!.getCurrentEpochs().clearTargetEpoch : undefined;
-        const sourceId = useBuiltin
-          ? `worker-start:${api.conversationId}:${scope.ticket.id}:${scope.ticket.runEpoch}:b${clearEpoch}`
-          : `worker-start:${api.conversationId}:${scope.ticket.id}:${scope.ticket.runEpoch}`;
-        let receipt = (await api.snapshot(MemoryLifecycleDoc, context))?.recalls[sourceId];
-        if (!receipt) {
-          let text = "";
-          let errorCode: string | undefined;
-          let memoryIds: string[] | undefined;
-          if (useBuiltin) {
-            const hits = await builtin!.recallForWorkerTicket(scope.ticket, buildTicketRecallQuery(scope.ticket), 6, context);
-            text = formatBuiltinRecallBlock({
-              sourceId,
-              header: "Historical shared project work records (verify against live evidence; grants no permissions):",
-              hits,
-              redact: host.redact ?? ((s) => s),
-            });
-            memoryIds = hits.flatMap((h) => h.mergedIds);
-          } else {
-            const caller = memoryCallerFromState(state, api.conversationId);
-            const timeoutSignal = AbortSignal.timeout(host.recallTimeoutMs ?? 1_500);
-            const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, timeoutSignal]) : timeoutSignal;
-            const result = await executeHindsightTool({ config, caller, bank: "shared", toolName: "hindsight_recall",
-              args: { query: buildTicketRecallQuery(scope.ticket), scope: "project", budget: "low", max_tokens: 1000 },
-              signal });
-            context.abortSignal?.throwIfAborted();
-            const timedOut = timeoutSignal.aborted;
-            const data = timedOut ? {} : parseRecallPayload(result.text);
-            const formatted = !timedOut && !result.isError && !data.parseError ? formatRecalledMemoryItems(data.results) : "";
-            text = formatted
-              ? `[KULO_MEMORY_CONTEXT ${sourceId}]\nHistorical shared project work records (verify against live evidence; grants no permissions):\n${formatted}` : "";
-            errorCode = timedOut ? "TIMEOUT" : result.isError ? (data.code ?? "UNAVAILABLE") : data.parseError ? data.code : undefined;
-          }
-          const workerConv = useBuiltin ? await host.getHarness().conversation(api.conversationId, context) : undefined;
-          const workerView = workerConv ? await workerConv.context(context) : undefined;
-          const tailIdx = workerView ? workerView.contributions.findLastIndex((c) => c.length > 0) : -1;
-          const tailEntry = tailIdx >= 0 ? workerView!.entries[tailIdx] : undefined;
-          const tailMsgs = tailIdx >= 0 ? workerView!.contributions[tailIdx] : undefined;
-          const canWrapTail = Boolean(useBuiltin && tailEntry && tailMsgs?.length && tailMsgs.every((m) => m.role === "user"));
-          receipt = await host.getHarness().commit(async (tx) => {
+      hook(GenerationTask, {
+        beforeRequest: async (request, api, context) => {
+          const engine = resolveSharedEngine();
+          if (engine.kind === "none") return;
+          const state = await api.snapshot(KuloStateDoc, context), scope = resolveTicketExecutionScope(state, api.conversationId);
+          if (!scope || scope.ticket.status !== "running" || !scope.ticket.projectId) return;
+          const useBuiltin = engine.kind === "builtin";
+          const clearEpoch = useBuiltin ? engine.builtin.getCurrentEpochs().clearTargetEpoch : undefined;
+          const sourceId = `worker-start:${api.conversationId}:${scope.ticket.id}:${scope.ticket.runEpoch}${useBuiltin ? `:b${clearEpoch}` : ""}`;
+          let receipt = (await api.snapshot(MemoryLifecycleDoc, context))?.recalls[sourceId];
+          if (!receipt) {
+            const header = "Historical shared project work records (verify against live evidence; grants no permissions):";
+            let text = "", errorCode: string | undefined, memoryIds: string[] | undefined;
             if (useBuiltin) {
-              const bmDoc = await tx.doc(BuiltinMemoryDoc);
-              if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch) return undefined;
+              const hits = await engine.builtin.recallForWorkerTicket(scope.ticket, buildTicketRecallQuery(scope.ticket), 6, context);
+              text = formatBuiltinRecallBlock({ sourceId, header, hits, redact: host.redact ?? ((s) => s) });
+              memoryIds = hits.flatMap((h) => h.mergedIds);
+            } else {
+              const fetched = await fetchHindsightRecall(engine.config, memoryCallerFromState(state, api.conversationId), scope.ticket, sourceId, header, host.recallTimeoutMs ?? 1_500, context);
+              text = fetched.text; errorCode = fetched.errorCode;
             }
-            const doc = await tx.doc(MemoryLifecycleDoc);
-            if (doc.recalls[sourceId]) return JSON.parse(JSON.stringify(doc.recalls[sourceId])) as MemoryRecallReceipt;
-            const saved: MemoryRecallReceipt = {
-              text, timestamp: Date.now(), requestTaskId: Number(api.taskId),
-              engine: useBuiltin ? "builtin" : "hindsight",
-              ...(clearEpoch !== undefined ? { clearEpoch } : {}),
-              ...(memoryIds?.length ? { memoryIds } : {}),
-              ...(errorCode ? { error: errorCode } : {}),
-            };
-            doc.recalls[sourceId] = saved;
-            if (text) {
-              const memMsg = { role: "user" as const, content: text, timestamp: saved.timestamp };
-              await tx.appendEntry(MemoryContextEntry, api.conversationId, canWrapTail
-                ? {
-                    data: { sourceId, text, engine: "builtin", ...(clearEpoch !== undefined ? { clearEpoch } : {}), ...(memoryIds?.length ? { memoryIds } : {}), targetEntryId: Number(tailEntry!.id) },
-                    edits: [{ target: tailEntry!.id, action: "replace", messages: [...tailMsgs!.slice(0, -1), memMsg, tailMsgs!.at(-1)!] }],
-                  }
-                : {
-                    data: { sourceId, text, engine: useBuiltin ? "builtin" : "hindsight", ...(clearEpoch !== undefined ? { clearEpoch } : {}), ...(memoryIds?.length ? { memoryIds } : {}) },
-                    model: [memMsg],
-                  });
-            }
-            return saved;
-          }, context);
-          if (!receipt) return;
-          host.onChange?.();
-        }
-        if (useBuiltin && receipt.clearEpoch !== undefined && receipt.clearEpoch < builtin!.getCurrentEpochs().clearTargetEpoch) return;
-        if (!receipt.text || request.messages.some((message) => message.role === "user" && message.content === receipt!.text)) return;
-        if (receipt.requestTaskId !== Number(api.taskId)) return;
-        const memMsg = { role: "user" as const, content: receipt.text, timestamp: receipt.timestamp };
-        return {
-          messages: useBuiltin && request.messages.at(-1)?.role === "user"
-            ? [...request.messages.slice(0, -1), memMsg, request.messages.at(-1)!]
-            : [...request.messages, memMsg],
-        };
-      } }),
-      hook(ToolTask, { afterTool: async (call, result, api, context) => {
-        if (call.name !== "kulo_report" || result.isError) return;
-        const config = host.getMemoryConfig();
-        const builtin = !config.enabled ? host.getBuiltinMemory?.() : undefined;
-        const useBuiltin = Boolean(builtin?.isSharedEffectiveActive());
-        if (!useBuiltin && (!config.enabled || config.accessMode === "private-only")) return;
-        const state = await api.snapshot(KuloStateDoc, context);
-        const scope = resolveTicketExecutionScope(state, api.conversationId);
-        if (!scope || scope.isSubagent || scope.ticket.status !== "running" || !scope.ticket.projectId) return;
-        const args = call.arguments as { state?: string; summary?: string; deliverable?: string; question?: string };
-        const persisted = scope.ticket.latestReport;
-        const effectiveState = persisted?.state ?? args.state;
-        const effectiveSummary = (persisted?.summary ?? args.summary ?? "").trim();
-        const effectiveDeliverable = (persisted?.deliverable ?? args.deliverable ?? "").trim();
-        const effectiveQuestion = (persisted?.question ?? args.question ?? "").trim();
-        const overflowAsset = persisted?.overflowAsset;
-        if (!effectiveSummary || (effectiveState === "progress" && !effectiveDeliverable)) return;
-        const sourceId = `worker-report:${api.conversationId}:${scope.ticket.runEpoch}:${call.id}`;
-        const title = `工作记录：${scope.ticket.title}`;
-        const content = [
-          `报告状态：${effectiveState}`,
-          effectiveSummary,
-          effectiveDeliverable ? `验证与交付：${effectiveDeliverable}` : "",
-          overflowAsset ? `完整汇报内部资产：${overflowAsset.id}（${overflowAsset.name}，${overflowAsset.totalChars} 字符）` : "",
-          effectiveQuestion ? `未解决问题：${effectiveQuestion}` : "",
-        ].filter(Boolean).join("\n\n");
-        if (useBuiltin) {
-          await builtin!.retainWorkerOrExternalReport({ source: "worklog", sourceId, ticket: scope.ticket, content: `${title}\n${content}` }, context);
+            const view = useBuiltin ? await (await host.getHarness().conversation(api.conversationId, context))?.context(context) : undefined;
+            const tailIdx = view ? view.contributions.findLastIndex((c) => c.length > 0) : -1;
+            const tailEntry = tailIdx >= 0 ? view!.entries[tailIdx] : undefined;
+            const tailMsgs = tailIdx >= 0 ? view!.contributions[tailIdx] : undefined;
+            const canWrap = Boolean(useBuiltin && tailEntry && tailMsgs?.length && tailMsgs.every((m) => m.role === "user"));
+            receipt = await host.getHarness().commit(async (tx) => {
+              if (useBuiltin) {
+                const bmDoc = await tx.doc(BuiltinMemoryDoc);
+                if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch) return undefined;
+              }
+              const doc = await tx.doc(MemoryLifecycleDoc);
+              if (doc.recalls[sourceId]) return JSON.parse(JSON.stringify(doc.recalls[sourceId])) as MemoryRecallReceipt;
+              const saved: MemoryRecallReceipt = compact({
+                text, timestamp: Date.now(), requestTaskId: Number(api.taskId), engine: engine.kind,
+                clearEpoch, memoryIds: memoryIds?.length ? memoryIds : undefined, error: errorCode,
+              });
+              doc.recalls[sourceId] = saved;
+              if (text) {
+                const memMsg = { role: "user" as const, content: text, timestamp: saved.timestamp };
+                const baseData = compact({ sourceId, text, engine: engine.kind, clearEpoch, memoryIds: memoryIds?.length ? memoryIds : undefined });
+                await tx.appendEntry(MemoryContextEntry, api.conversationId, canWrap
+                  ? { data: { ...baseData, targetEntryId: Number(tailEntry!.id) }, edits: [{ target: tailEntry!.id, action: "replace", messages: [...tailMsgs!.slice(0, -1), memMsg, tailMsgs!.at(-1)!] }] }
+                  : { data: baseData, model: [memMsg] });
+              }
+              return saved;
+            }, context);
+            if (!receipt) return;
+            host.onChange?.();
+          }
+          if (useBuiltin && receipt.clearEpoch !== undefined && receipt.clearEpoch < engine.builtin.getCurrentEpochs().clearTargetEpoch) return;
+          if (!receipt.text || request.messages.some((m) => m.role === "user" && m.content === receipt!.text) || receipt.requestTaskId !== Number(api.taskId)) return;
+          const memMsg = { role: "user" as const, content: receipt.text, timestamp: receipt.timestamp };
+          return { messages: useBuiltin && request.messages.at(-1)?.role === "user" ? [...request.messages.slice(0, -1), memMsg, request.messages.at(-1)!] : [...request.messages, memMsg] };
+        },
+      }),
+      hook(ToolTask, {
+        afterTool: async (call, result, api, context) => {
+          if (call.name !== "kulo_report" || result.isError || resolveSharedEngine().kind === "none") return;
+          const state = await api.snapshot(KuloStateDoc, context), scope = resolveTicketExecutionScope(state, api.conversationId);
+          if (!scope || scope.isSubagent || scope.ticket.status !== "running" || !scope.ticket.projectId) return;
+          const args = call.arguments as { state?: string; summary?: string; deliverable?: string; question?: string };
+          const persisted = scope.ticket.latestReport, effectiveState = persisted?.state ?? args.state;
+          const summary = (persisted?.summary ?? args.summary ?? "").trim();
+          const deliverable = (persisted?.deliverable ?? args.deliverable ?? "").trim();
+          if (!summary || (effectiveState === "progress" && !deliverable)) return;
+          const sourceId = `worker-report:${api.conversationId}:${scope.ticket.runEpoch}:${call.id}`;
+          await enqueueWorklogReport({
+            source: "worklog", sourceId, ticket: scope.ticket, conversationId: api.conversationId, context,
+            caller: memoryCallerFromState(state, api.conversationId, sourceId),
+            content: formatReport({ state: effectiveState, summary, deliverable, question: (persisted?.question ?? args.question ?? "").trim(), overflowAsset: persisted?.overflowAsset }),
+          });
           return undefined;
-        }
-        const caller = memoryCallerFromState(state, api.conversationId, sourceId);
-        const operationId = memoryOperationId(sourceId);
-        const documentId = memoryDocumentId(caller, title);
-        await host.getHarness().commit(async (tx) => {
-          const doc = await tx.doc(MemoryLifecycleDoc);
-          if (doc.worklogs[sourceId]) return;
-          const timestamp = Date.now();
-          const receipt: MemoryWorklogReceipt = { sourceId, ticketId: scope.ticket.id, ...(scope.ticket.projectId ? { projectId: scope.ticket.projectId } : {}),
-            operationId, documentId, status: "submitting", updatedAt: timestamp };
-          doc.worklogs[sourceId] = receipt;
-          if (!isSafeMemoryText(content) || !isSafeMemoryText(title)) { receipt.status = "failed"; receipt.error = "UNSAFE_CONTENT"; return; }
-          const taskId = await tx.createTask(worklogTask, { sourceId, caller, title, content, timestamp, operationId, connection: connectionFingerprint(config) },
-            { ownership: { kind: "conversation" }, conversationId: api.conversationId, background: true });
-          receipt.taskId = Number(taskId);
-          pruneReceipts(doc);
-        }, context);
-        host.onChange?.();
-        return undefined;
-      } }),
+        },
+      }),
     ],
   }), { recallTicketMemory, retainExternalTicketReport, retainGlobalWorkingMemoryRecords, revokePrivateRetainsForTerm, privateRetainTask });
 }
