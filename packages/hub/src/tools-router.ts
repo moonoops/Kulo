@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineExtension, defineTool, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import { arr, int, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, int, num, obj, opt, str, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import * as P from "@kulo/protocol";
 import * as H from "./core/tool-helpers.js";
 import { compact } from "./core/validation.js";
@@ -142,6 +142,8 @@ const pretty = (v: unknown, opts?: Parameters<typeof H.textToolResult>[1]) =>
   H.textToolResult(JSON.stringify(v, null, 2), opts);
 const cardRes = (card: P.TicketCardView) =>
   H.jsonToolResult({ ticket: card }, { details: { ticket: card } as never });
+const originIds = (api: ToolExecutionApi) =>
+  ({ originConversationId: Number(api.conversationId), originToolTaskId: Number(api.taskId) });
 const srcOf = (api: ToolExecutionApi): ToolSource =>
   ({ conversationId: Number(api.conversationId), callId: api.callId });
 
@@ -158,6 +160,14 @@ export function createOrchestratorToolsExtension(
     fn: (a: A, api: ToolExecutionApi, ctx: Context) => Promise<ReturnType<typeof H.textToolResult>>,
   ) => async (a: A, api: ToolExecutionApi, ctx: Context) =>
     (await isMainOrchestratorApi(api, ctx)).allowed && ok ? fn(a, api, ctx) : H.toolErrorResult(msg);
+  const defMain = <Pr extends Properties>(
+    name: string, description: string, props: Pr, ok: unknown, msg: string,
+    fn: (a: StaticObject<Pr>, api: ToolExecutionApi, ctx: Context) => Promise<ReturnType<typeof H.textToolResult>>,
+    replay?: "safe",
+  ) => defineTool({
+    name, deferred: true, ...(replay ? { replay } : {}), description,
+    parameters: toolObj(props), execute: mainExec(ok, msg, fn),
+  });
 
   const deviceInviteTool = defineTool({
     name: "kulo_device_invite", deferred: true, replay: "safe", parameters: toolObj({}),
@@ -211,8 +221,7 @@ export function createOrchestratorToolsExtension(
         thinkingLevel: a.thinking_level as P.ThinkingEffort | undefined, envId: a.env_id, targetScope: a.target_scope,
         executionDomain: a.execution_domain, androidDeviceIds: a.android_device_ids, projectId: a.project_id,
         connectionIds: a.connection_ids, workspaceDir: a.workspace_dir, inlineWaitMs: a.inline_wait_ms,
-        supersedes: a.supersedes?.map((s) => ({ ticketId: s.ticket_id, reason: s.reason })),
-        originConversationId: Number(api.conversationId), originToolTaskId: Number(api.taskId),
+        supersedes: a.supersedes?.map((s) => ({ ticketId: s.ticket_id, reason: s.reason })), ...originIds(api),
         sourceRequestId: a.source_request_id, boardId: a.board_id?.trim() || undefined,
         boardTitle: a.board_title?.trim() || undefined, reviewTicketId: a.review_ticket_id?.trim() || undefined,
         inheritBrowserSession: a.inherit_browser_session,
@@ -248,10 +257,9 @@ export function createOrchestratorToolsExtension(
       text: reqStr("Follow-up direction or blocker answer."),
       interrupt: optBool("Interrupt running external Agent turn."),
     }),
-    execute: async (a, api, ctx) => cardRes(await ctl.steerTicket({
-      commandId: a.command_id, ticketId: a.ticket_id, text: a.text, interrupt: a.interrupt,
-      originConversationId: Number(api.conversationId), originToolTaskId: Number(api.taskId),
-    }, ctx)),
+    execute: async (a, api, ctx) => cardRes(await ctl.steerTicket(
+      { commandId: a.command_id, ticketId: a.ticket_id, text: a.text, interrupt: a.interrupt, ...originIds(api) }, ctx,
+    )),
   });
 
   const stopTool = defineTool({
@@ -275,8 +283,7 @@ export function createOrchestratorToolsExtension(
       reason: reqStr(), replacement_ticket_id: optStr(),
     }),
     execute: async (a, api, ctx) => cardRes(await ctl.closeTicket({
-      commandId: a.command_id, originConversationId: Number(api.conversationId),
-      originToolTaskId: Number(api.taskId), ticketId: a.ticket_id,
+      commandId: a.command_id, ...originIds(api), ticketId: a.ticket_id,
       kind: a.kind as P.TicketClosureKind, reason: a.reason, replacementTicketId: a.replacement_ticket_id,
     }, ctx)),
   });
@@ -318,48 +325,44 @@ export function createOrchestratorToolsExtension(
     execute: async (a, _api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx)),
   });
 
-  const externalPermissionTool = defineTool({
-    name: "kulo_external_permission", deferred: true,
-    description:
-      "Handle a local external Agent's native permission request (main Agent only). Evaluate against the "
-      + "user's goal: `mode='decide'` (default) with exact `choice_id` approves/rejects directly (prefer "
-      + "single-use allow over permanent grants), or `mode='ask_user'` presents an interactive confirmation "
-      + "card when risky or needing user choice. 关键词：外部智能体权限审批 授权决定 允许拒绝",
-    parameters: toolObj({
+  const externalPermissionTool = defMain(
+    "kulo_external_permission",
+    "Handle a local external Agent's native permission request (main Agent only). Evaluate against the "
+    + "user's goal: `mode='decide'` (default) with exact `choice_id` approves/rejects directly (prefer "
+    + "single-use allow over permanent grants), or `mode='ask_user'` presents an interactive confirmation "
+    + "card when risky or needing user choice. 关键词：外部智能体权限审批 授权决定 允许拒绝",
+    {
       ticket_id: reqStr(), run_epoch: num(), permission_id: reqStr(),
       mode: optEnum(["decide", "ask_user"] as const),
       choice_id: optStr("Native choice ID for mode='decide'."),
       reason: optStr("Risk summary for mode='ask_user'."),
-    }),
-    execute: mainExec(
-      ctl.handleExternalAgentPermission || ctl.respondExternalAgentPermission,
-      "Only the Kulo Orchestrator may handle native Agent permission decisions.",
-      async (a, api, ctx) => {
-        const mode = a.mode ?? "decide";
-        if (mode === "decide" && !a.choice_id?.trim()) {
-          return H.toolErrorResult("mode='decide' 时必须提供有效的 choice_id。");
-        }
-        return H.jsonToolResult(ctl.handleExternalAgentPermission
-          ? await ctl.handleExternalAgentPermission(compact({
-            ticketId: a.ticket_id, permissionId: a.permission_id,
-            choiceId: a.choice_id?.trim() || undefined, runEpoch: a.run_epoch as number,
-            mode, reason: a.reason?.trim() || undefined,
-          }), srcOf(api), ctx)
-          : await ctl.respondExternalAgentPermission!(
-            a.ticket_id, a.permission_id, a.choice_id!.trim(), a.run_epoch as number, ctx,
-          ));
-      },
-    ),
-  });
+    },
+    ctl.handleExternalAgentPermission || ctl.respondExternalAgentPermission,
+    "Only the Kulo Orchestrator may handle native Agent permission decisions.",
+    async (a, api, ctx) => {
+      const mode = a.mode ?? "decide";
+      if (mode === "decide" && !a.choice_id?.trim()) {
+        return H.toolErrorResult("mode='decide' 时必须提供有效的 choice_id。");
+      }
+      return H.jsonToolResult(ctl.handleExternalAgentPermission
+        ? await ctl.handleExternalAgentPermission(compact({
+          ticketId: a.ticket_id, permissionId: a.permission_id,
+          choiceId: a.choice_id?.trim() || undefined, runEpoch: a.run_epoch as number,
+          mode, reason: a.reason?.trim() || undefined,
+        }), srcOf(api), ctx)
+        : await ctl.respondExternalAgentPermission!(
+          a.ticket_id, a.permission_id, a.choice_id!.trim(), a.run_epoch as number, ctx,
+        ));
+    },
+  );
 
-  const ticketAskUserTool = defineTool({
-    name: "kulo_ticket_ask_user", deferred: true,
-    description:
-      "Escalate a waiting/blocked Worker Ticket to the user ONLY when human judgment or risk consent is needed. "
-      + "Provide a concise question in the conversation language (no internal IDs/logs) and clickable options "
-      + "(set action='stop' on any option that cancels/declines/ends the ticket); shows an interactive card "
-      + "without blocking chat. 关键词：向用户确认 任务决策卡片 升级用户确认",
-    parameters: toolObj({
+  const ticketAskUserTool = defMain(
+    "kulo_ticket_ask_user",
+    "Escalate a waiting/blocked Worker Ticket to the user ONLY when human judgment or risk consent is needed. "
+    + "Provide a concise question in the conversation language (no internal IDs/logs) and clickable options "
+    + "(set action='stop' on any option that cancels/declines/ends the ticket); shows an interactive card "
+    + "without blocking chat. 关键词：向用户确认 任务决策卡片 升级用户确认",
+    {
       ticket_id: reqStr("Ticket ID."), question: reqStr("User-facing question."),
       options: opt(arr(obj({
         id: str({ minLength: 1, maxLength: 64 }), label: str({ minLength: 1, maxLength: 120 }),
@@ -367,125 +370,107 @@ export function createOrchestratorToolsExtension(
         action: optEnum(["reply", "stop"] as const, { description: "'reply' (default) or 'stop'." }),
       }), { maxItems: 11, description: "Quick-action buttons." })),
       show_card: optBool("Show interactive card (default true)."),
-    }),
-    execute: mainExec(
-      ctl.askUserForTicket, "Only the Kulo Orchestrator may escalate a ticket to the user.",
-      async (a, api, ctx) => H.jsonToolResult(await ctl.askUserForTicket!(compact({
-        ticketId: a.ticket_id, question: a.question,
-        options: a.options?.length ? (a.options as P.TicketWaitOption[]) : undefined,
-        showCard: a.show_card,
-      }), srcOf(api), ctx)),
-    ),
-  });
+    },
+    ctl.askUserForTicket, "Only the Kulo Orchestrator may escalate a ticket to the user.",
+    async (a, api, ctx) => H.jsonToolResult(await ctl.askUserForTicket!(compact({
+      ticketId: a.ticket_id, question: a.question,
+      options: a.options?.length ? (a.options as P.TicketWaitOption[]) : undefined,
+      showCard: a.show_card,
+    }), srcOf(api), ctx)),
+  );
 
-  const inspectStagedDiffTool = defineTool({
-    name: "kulo_inspect_staged_diff", deferred: true, replay: "safe",
-    description:
-      "Inspect the isolated staged workspace diff produced by a Worker or external Agent Ticket before merging "
-      + "back into the project directory. Omit file_path for summary, or specify file_path for full unified diff. "
-      + "关键词：查看暂存改动 代码差异 diff 审查补丁",
-    parameters: toolObj({ ticket_id: reqStr("Staged Ticket ID."), file_path: optStr("Optional relative file path.") }),
-    execute: mainExec(
-      ctl.inspectStagedDiff, "Only the Kulo Orchestrator may inspect staged workspace diffs.",
-      async (a, _api, ctx) => pretty(await ctl.inspectStagedDiff!(a.ticket_id, a.file_path, ctx)),
-    ),
-  });
+  const inspectStagedDiffTool = defMain(
+    "kulo_inspect_staged_diff",
+    "Inspect the isolated staged workspace diff produced by a Worker or external Agent Ticket before merging "
+    + "back into the project directory. Omit file_path for summary, or specify file_path for full unified diff. "
+    + "关键词：查看暂存改动 代码差异 diff 审查补丁",
+    { ticket_id: reqStr("Staged Ticket ID."), file_path: optStr("Optional relative file path.") },
+    ctl.inspectStagedDiff, "Only the Kulo Orchestrator may inspect staged workspace diffs.",
+    async (a, _api, ctx) => pretty(await ctl.inspectStagedDiff!(a.ticket_id, a.file_path, ctx)),
+    "safe",
+  );
 
-  const applyStagedChangesTool = defineTool({
-    name: "kulo_apply_staged_changes", deferred: true,
-    description:
-      "Merge reviewed Worker or external Agent staged workspace changes back into the authorized project directory "
-      + "and clean up the staged clone. Executes with main-Agent authority once diff is verified; set `ask_user=true` "
-      + "only for risky changes or concurrent conflicts. 关键词：合并暂存改动 应用代码补丁 落地工作区修改",
-    parameters: toolObj({
+  const applyStagedChangesTool = defMain(
+    "kulo_apply_staged_changes",
+    "Merge reviewed Worker or external Agent staged workspace changes back into the authorized project directory "
+    + "and clean up the staged clone. Executes with main-Agent authority once diff is verified; set `ask_user=true` "
+    + "only for risky changes or concurrent conflicts. 关键词：合并暂存改动 应用代码补丁 落地工作区修改",
+    {
       command_id: reqStr("Idempotency key."), ticket_id: reqStr("Settled Ticket ID."),
       paths: optStrArr("Subset of relative paths."), allow_conflicts: optBool("Override conflicts."),
       ask_user: optBool("Request confirmation card first."),
-    }),
-    execute: mainExec(
-      ctl.applyStagedChangesFromTool || ctl.applyStagedChanges,
-      "Only the Kulo Orchestrator may apply staged workspace changes.",
-      async (a, api, ctx) => {
-        const input: ApplyStagedChangesParams = {
-          commandId: a.command_id, ticketId: a.ticket_id, paths: a.paths,
-          allowConflicts: a.allow_conflicts, askUser: a.ask_user,
-          originConversationId: Number(api.conversationId),
-        };
-        return pretty(ctl.applyStagedChangesFromTool
-          ? await ctl.applyStagedChangesFromTool(input, srcOf(api), ctx)
-          : await ctl.applyStagedChanges!(input, ctx));
-      },
-    ),
-  });
+    },
+    ctl.applyStagedChangesFromTool || ctl.applyStagedChanges,
+    "Only the Kulo Orchestrator may apply staged workspace changes.",
+    async (a, api, ctx) => {
+      const input: ApplyStagedChangesParams = {
+        commandId: a.command_id, ticketId: a.ticket_id, paths: a.paths,
+        allowConflicts: a.allow_conflicts, askUser: a.ask_user,
+        originConversationId: Number(api.conversationId),
+      };
+      return pretty(ctl.applyStagedChangesFromTool
+        ? await ctl.applyStagedChangesFromTool(input, srcOf(api), ctx)
+        : await ctl.applyStagedChanges!(input, ctx));
+    },
+  );
 
-  const identityReadTool = defineTool({
-    name: "kulo_identity_read", deferred: true, replay: "safe",
-    description:
-      "Read Kulo's Identity Agreement ('identity-agreement.md') or Working Relationship ('relationship.md') "
-      + "(Orchestrator only). Identity changes require `kulo_identity_propose`; explicit relationship edits use "
-      + "`kulo_relationship_update`. 关键词：读取身份协议 协作关系 身份文档 人设",
-    parameters: toolObj({ file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) }),
-    execute: mainExec(
-      true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
-      async (a, api, ctx) => {
-        const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
-        const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_relationship_update"]);
-        return pretty(data, addTools.length ? { control: { addTools } } : undefined);
-      },
-    ),
-  });
+  const identityReadTool = defMain(
+    "kulo_identity_read",
+    "Read Kulo's Identity Agreement ('identity-agreement.md') or Working Relationship ('relationship.md') "
+    + "(Orchestrator only). Identity changes require `kulo_identity_propose`; explicit relationship edits use "
+    + "`kulo_relationship_update`. 关键词：读取身份协议 协作关系 身份文档 人设",
+    { file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) },
+    true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
+    async (a, api, ctx) => {
+      const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
+      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_relationship_update"]);
+      return pretty(data, addTools.length ? { control: { addTools } } : undefined);
+    },
+    "safe",
+  );
 
-  const identityProposalTool = defineTool({
-    name: "kulo_identity_propose", deferred: true,
-    description:
-      "Propose a complete revised Identity Agreement as a reviewable diff without overwriting the active file; "
-      + "ask the user to review and confirm in Identity & Memory. 关键词：修改身份协议 人设提案 自我介绍 语气性格",
-    parameters: toolObj({ content: reqStr(), summary: reqStr() }),
-    execute: mainExec(
-      true, "Forbidden: only the Kulo Orchestrator may propose identity changes.",
-      async (a) => H.jsonToolResult({ proposal: await ctl.proposeIdentity(a.content, a.summary), requiresUserConfirmation: true }),
-    ),
-  });
+  const identityProposalTool = defMain(
+    "kulo_identity_propose",
+    "Propose a complete revised Identity Agreement as a reviewable diff without overwriting the active file; "
+    + "ask the user to review and confirm in Identity & Memory. 关键词：修改身份协议 人设提案 自我介绍 语气性格",
+    { content: reqStr(), summary: reqStr() },
+    true, "Forbidden: only the Kulo Orchestrator may propose identity changes.",
+    async (a) => H.jsonToolResult({ proposal: await ctl.proposeIdentity(a.content, a.summary), requiresUserConfirmation: true }),
+  );
 
-  const relationshipUpdateTool = defineTool({
-    name: "kulo_relationship_update", deferred: true,
-    description:
-      "Save relationship.md when the user explicitly asks to remember or correct their preferences or background. "
-      + "Read relationship.md first for its current version. Cannot change identity or principles. "
-      + "关键词：更新协作关系 记住偏好 相处习惯 称呼背景",
-    parameters: toolObj({
+  const relationshipUpdateTool = defMain(
+    "kulo_relationship_update",
+    "Save relationship.md when the user explicitly asks to remember or correct their preferences or background. "
+    + "Read relationship.md first for its current version. Cannot change identity or principles. "
+    + "关键词：更新协作关系 记住偏好 相处习惯 称呼背景",
+    {
       content: reqStr(), summary: reqStr(), expected_directory_revision: num(),
       expected_sha256: reqStr("Last read SHA-256, or 'missing'."),
-    }),
-    execute: mainExec(
-      true, "Forbidden: only the Kulo Orchestrator may edit working relationship.",
-      async (a) => H.jsonToolResult(await ctl.updateRelationship({
-        content: a.content, summary: a.summary,
-        expected: {
-          directoryRevision: a.expected_directory_revision as number,
-          sha256: a.expected_sha256 === "missing" ? null : a.expected_sha256,
-        },
-      })),
-    ),
-  });
+    },
+    true, "Forbidden: only the Kulo Orchestrator may edit working relationship.",
+    async (a) => H.jsonToolResult(await ctl.updateRelationship({
+      content: a.content, summary: a.summary,
+      expected: {
+        directoryRevision: a.expected_directory_revision as number,
+        sha256: a.expected_sha256 === "missing" ? null : a.expected_sha256,
+      },
+    })),
+  );
 
-  const expressionTool = defineTool({
-    name: "kulo_expression", deferred: true,
-    description:
-      "Update Kulo's live LED matrix avatar expression in the sidebar ('idle' | 'thinking' | 'working' | "
-      + "'happy' | 'waiting' | 'error' | 'auto') with an optional short mood cue (<= 24 chars). "
-      + "关键词：头像表情 猫咪表情 情绪心情 状态提示",
-    parameters: toolObj({
+  const expressionTool = defMain(
+    "kulo_expression",
+    "Update Kulo's live LED matrix avatar expression in the sidebar ('idle' | 'thinking' | 'working' | "
+    + "'happy' | 'waiting' | 'error' | 'auto') with an optional short mood cue (<= 24 chars). "
+    + "关键词：头像表情 猫咪表情 情绪心情 状态提示",
+    {
       face: strEnum(["idle", "thinking", "working", "happy", "waiting", "error", "auto"] as const),
       cue: optStr("Short mood cue (<= 24 chars)."),
+    },
+    true, "Forbidden: Only Kulo Orchestrator may update avatar expression.",
+    async (a, _api, ctx) => H.jsonToolResult({
+      expression: (await ctl.setAgentExpression(a.face as P.AgentFace | "auto", a.cue, ctx)) ?? { face: "auto" },
     }),
-    execute: mainExec(
-      true, "Forbidden: Only Kulo Orchestrator may update avatar expression.",
-      async (a, _api, ctx) => H.jsonToolResult({
-        expression: (await ctl.setAgentExpression(a.face as P.AgentFace | "auto", a.cue, ctx)) ?? { face: "auto" },
-      }),
-    ),
-  });
+  );
 
   const boardTool = defineTool({
     name: "kulo_task_board", deferred: true,
@@ -518,11 +503,8 @@ export function createOrchestratorToolsExtension(
 
   const hindsightTools = createHindsightTools(compact({
     getMemoryConfig, defaultBank: "private" as const,
-    getForgottenTerms: ctl.getForgottenTerms ? () => ctl.getForgottenTerms!() : undefined,
-    forgetMemory: ctl.forgetMemory
-      ? (term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal) =>
-        ctl.forgetMemory!(term, reason, caller, signal)
-      : undefined,
+    getForgottenTerms: ctl.getForgottenTerms?.bind(ctl),
+    forgetMemory: ctl.forgetMemory?.bind(ctl),
   }));
 
   return defineExtension({

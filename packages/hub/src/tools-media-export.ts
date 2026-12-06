@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDoc, defineExtension, defineTool, type Harness, type JsonObject, type ToolExecutionApi } from "@earendil-works/pi-durable";
-import { int, opt } from "@earendil-works/pi-schema";
+import { int, opt, type Properties, type StaticObject } from "@earendil-works/pi-schema";
 import type { CapabilitySnapshot, MediaJob, MediaJobRequest, MediaJobSource } from "@kulo/protocol";
 import { InFlightDedupe } from "./capability-helpers.js";
 import { jsonToolResult, optBool, optEnum, optStr, optStrArr, reqStr, strEnum, toolObj } from "./core/tool-helpers.js";
@@ -36,8 +36,13 @@ export interface MediaExportInput { asset_id: string; path: string; overwrite?: 
 export interface MediaExportResult { path: string; assetId: string; reused: boolean }
 
 const digest = (input: string | Uint8Array) => createHash("sha256").update(input).digest("hex");
-function check(cond: unknown, status: number, code: string, message: string): asserts cond {
-  if (!cond) throw new ExecutionFileError(status, code, message);
+function check(
+  cond: unknown, status: number, code: string, message: string,
+  Ctor: new (s: number, c: string, m: string) => Error = ExecutionFileError,
+): asserts cond {
+  if (!cond) {
+    throw new Ctor(status, code, message);
+  }
 }
 
 export function createMediaExporter(options: MediaExportOptions) {
@@ -94,7 +99,7 @@ export function createMediaExporter(options: MediaExportOptions) {
             ops[key] = next;
             return next;
           }
-          if (ops[key]!.fingerprint !== fp) conflict();
+          check(ops[key]!.fingerprint === fp, 409, "media_export_command_conflict", "同一工具调用不能转存不同的素材或路径。");
           return JSON.parse(JSON.stringify(ops[key])) as ExportReceipt;
         }, BACKGROUND_CONTEXT);
         await assertActive();
@@ -133,10 +138,7 @@ export function createMediaExportExtension(options: MediaExportOptions) {
       name: "kulo_media_export", deferred: true, replay: "safe",
       description: "Export a managed asset authorized for this task into the bound project workspace on its execution node and return the node file path (does not overwrite existing files unless overwrite=true). 关键词：导出素材 转存附件 保存生成图片到工作目录",
       parameters: toolObj({ asset_id: reqStr(), path: reqStr(), overwrite: optBool() }),
-      execute: async (args, api, context) => {
-        const v = await execute(args, api, context);
-        return jsonToolResult(v, { details: { path: v.path, assetId: v.assetId, reused: v.reused } });
-      },
+      execute: async (args, api, context) => toMediaResult(await execute(args, api, context)),
     })],
   });
 }
@@ -173,7 +175,7 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
     const source = await options.scope(api);
     let parameters: MediaJobRequest["parameters"];
     if (args.parameters !== undefined) {
-      if (args.parameters.length > 16_000) throw new MediaJobError(400, "invalid_media_parameters", "图像参数过长。");
+      check(args.parameters.length <= 16_000, 400, "invalid_media_parameters", "图像参数过长。", MediaJobError);
       try {
         parameters = JSON.parse(args.parameters) as MediaJobRequest["parameters"];
       } catch {
@@ -196,14 +198,17 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
         : undefined;
     return toMediaResult(compact({ job, nextStep }), await resolveDeferredAddTools(api, context, ["kulo_media_job", "kulo_media_export"]));
   };
+  const mediaTool = <Pr extends Properties>(
+    name: string, description: string, props: Pr,
+    execute: (args: StaticObject<Pr>, api: ToolExecutionApi, ctx: Context) => Promise<ReturnType<typeof toMediaResult>>,
+  ) => defineTool({ name, deferred: true, replay: "safe", description, parameters: toolObj(props), execute });
 
   return defineExtension({
     name: "kulo-media",
     tools: [
-      defineTool({
-        name: "kulo_media_capabilities", parameters: toolObj({}), deferred: true, replay: "safe",
-        description: "Read enabled image/video capability IDs, models, formats, `imageProfile` parameter options, and routing rules (without credentials). Direct unconfigured capabilities to Capabilities & Skills. 关键词：生图能力 视频生成配置 查看画图模型参数",
-        execute: async (_args, api, context) => {
+      mediaTool("kulo_media_capabilities",
+        "Read enabled image/video capability IDs, models, formats, `imageProfile` parameter options, and routing rules (without credentials). Direct unconfigured capabilities to Capabilities & Skills. 关键词：生图能力 视频生成配置 查看画图模型参数",
+        {}, async (_args, api, context) => {
           await options.scope(api);
           const snap = await options.capabilities();
           return toMediaResult({
@@ -218,44 +223,37 @@ export function createMediaToolsExtension(options: MediaToolsOptions) {
             })),
             imageRouting: snap.imageRouting,
           }, await resolveDeferredAddTools(api, context, ["kulo_generate_image", "kulo_generate_video", "kulo_media_job"]));
-        },
-      }),
-      defineTool({
-        name: "kulo_generate_image", deferred: true, replay: "safe",
-        description: "Create or resume a durable image generation/edit job. Claim completion only after a job completes and returns real assets; check existing `job_id` via `kulo_media_job` before retrying. 关键词：生成图片 画图 生图 AI绘画 海报 插画 修图",
-        parameters: toolObj({
+        }),
+      mediaTool("kulo_generate_image",
+        "Create or resume a durable image generation/edit job. Claim completion only after a job completes and returns real assets; check existing `job_id` via `kulo_media_job` before retrying. 关键词：生成图片 画图 生图 AI绘画 海报 插画 修图",
+        {
           ...BASE_MEDIA_PARAMS,
           format: optEnum(["png", "jpeg", "webp", "gif", "svg", "mp4"] as const),
           aspect_ratio: optStr(), quality: optStr(),
           parameters: optStr("Optional JSON object matching capability imageProfile (size, quality, background, complexity, outputCompression, frameCount, frameDurationMs, thinkingLevel, grounding, svgModel, svgReasoning, custom)."),
           intent: optEnum(["generate", "edit", "animate", "vector"] as const),
           preference: optEnum(["balanced", "speed", "quality", "cost"] as const),
-        }),
-        execute: genExec("image"),
-      }),
-      defineTool({
-        name: "kulo_generate_video", deferred: true, replay: "safe",
-        description: "Create or resume a durable video job via the configured Flow Chrome subscription connection (never silently switches to paid APIs). Claim completion only after real assets are returned. 关键词：生成视频 AI视频 制作短片 动画视频",
-        parameters: toolObj({ ...BASE_MEDIA_PARAMS, format: optEnum(["mp4"] as const) }),
-        execute: genExec("video"),
-      }),
-      defineTool({
-        name: "kulo_media_job", deferred: true, replay: "safe",
-        description: "List, inspect, resume, or stop media jobs in the current conversation/ticket (`resume` retrieves/verifies the original job without re-billing). 关键词：查询生图进度 视频任务状态 恢复停止媒体作业",
-        parameters: toolObj({ action: strEnum(["list", "get", "resume", "stop"] as const), job_id: optStr() }),
-        execute: async (args, api) => {
+        }, genExec("image")),
+      mediaTool("kulo_generate_video",
+        "Create or resume a durable video job via the configured Flow Chrome subscription connection (never silently switches to paid APIs). Claim completion only after real assets are returned. 关键词：生成视频 AI视频 制作短片 动画视频",
+        { ...BASE_MEDIA_PARAMS, format: optEnum(["mp4"] as const) }, genExec("video")),
+      mediaTool("kulo_media_job",
+        "List, inspect, resume, or stop media jobs in the current conversation/ticket (`resume` retrieves/verifies the original job without re-billing). 关键词：查询生图进度 视频任务状态 恢复停止媒体作业",
+        { action: strEnum(["list", "get", "resume", "stop"] as const), job_id: optStr() },
+        async (args, api) => {
           const source = await options.scope(api);
-          if (args.action === "list") return toMediaResult((await options.get().list()).filter((j) => canAccessMedia(j, source)));
-          if (!args.job_id) throw new MediaJobError(400, "media_job_required", "请指定媒体作业ID。");
+          if (args.action === "list") {
+            return toMediaResult((await options.get().list()).filter((j) => canAccessMedia(j, source)));
+          }
+          check(args.job_id, 400, "media_job_required", "请指定媒体作业ID。", MediaJobError);
           const job = await options.get().get(args.job_id);
-          if (!canAccessMedia(job, source)) throw new MediaJobError(403, "media_job_forbidden", "不能操作其他会话或工单的媒体作业。");
+          check(canAccessMedia(job, source), 403, "media_job_forbidden", "不能操作其他会话或工单的媒体作业。", MediaJobError);
           return toMediaResult(
             args.action === "get" ? job
               : args.action === "resume" ? await options.get().resume(job.id, source)
                 : await options.get().stop(job.id),
           );
-        },
-      }),
+        }),
     ],
   });
 }
