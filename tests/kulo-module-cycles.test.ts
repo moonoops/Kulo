@@ -27,20 +27,7 @@ const HUB_TYPE_ONLY_IMPORT_ALLOWLIST = new Set<string>([
 const FROZEN_LEGACY_RUNTIME_SCCS: ReadonlyArray<{
   members: readonly string[];
   edges: readonly string[];
-}> = [
-  {
-    members: [
-      "packages/hub/src/composio-bridge.ts",
-      "packages/hub/src/mcp-fetch.ts",
-      "packages/hub/src/mcp-presets.ts",
-    ],
-    edges: [
-      "packages/hub/src/composio-bridge.ts -> packages/hub/src/mcp-fetch.ts",
-      "packages/hub/src/mcp-fetch.ts -> packages/hub/src/mcp-presets.ts",
-      "packages/hub/src/mcp-presets.ts -> packages/hub/src/composio-bridge.ts",
-    ],
-  },
-];
+}> = [];
 
 export interface ModuleEdge {
   from: string;
