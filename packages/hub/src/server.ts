@@ -16,8 +16,9 @@ import { startMcpAppSandboxProxyServer, type McpAppSandboxProxyServer } from "./
 import type { MobileConnectorOptions } from "./mobile-connector.js";
 import { createPushWiring } from "./push-wiring.js";
 import { handleAppRoutes } from "./http/app-routes.js";
+import { handleWatchClientRoutes } from "./http/client-commands.js";
 import { createClusterServerRuntime, type HubServerState } from "./http/cluster-server.js";
-import { closeHttpServer, isJsonSyntaxError, sendHubHttpError, writeResponse, type HubHttpRouteContext } from "./http/context.js";
+import { closeHttpServer, errMsg, isJsonSyntaxError, sendHubHttpError, writeResponse, type HubHttpRouteContext } from "./http/context.js";
 import { createDeviceSshRuntime } from "./http/device-ssh-routes.js";
 import {
   handleConnectionEntryRoutes, handleDevicesAndClusterRoutes,
@@ -28,7 +29,6 @@ import { handlePublicAccessRoutes } from "./http/public-access-routes.js";
 import { handleSettingsProvidersRoutes } from "./http/settings-providers-routes.js";
 import { createStaticAssetHandler, sendJson, streamStaticFile } from "./http/static-assets.js";
 import { handleVoiceAssistantConnectionsRoutes } from "./http/voice-assistant-connections-routes.js";
-import { handleWatchClientRoutes } from "./http/watch-client-routes.js";
 import { createHubWsHub } from "./http/ws-hub.js";
 
 export interface KuloHubServer {
@@ -51,7 +51,6 @@ export interface KuloHubServerOptions {
 }
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOptions = {}): Promise<KuloHubServer> {
   const roleTransitions = options.roleTransitions ?? new DeviceRoleTransitions({
@@ -269,7 +268,7 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
     if (!options.publicIngress) await publicIngress.stop();
   };
 
-  async function listenOn(address: string, port: number): Promise<void> {
+  async function listenOn(address: string, port: number) {
     await new Promise<void>((resolve, reject) => {
       httpServer.once("error", reject).listen(port, address, () => {
         httpServer.removeListener("error", reject);
@@ -277,30 +276,25 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
       });
     });
     const bound = httpServer.address();
-    if (bound && typeof bound !== "string") {
-      const lanReachable = address === "0.0.0.0" || address === "::" || !["127.0.0.1", "::1", "localhost"].includes(address);
-      hub.setLanHttpEndpoint(() => ({ lanReachable, port: bound.port }));
-      try {
-        httpServer.once("close", () => hub.setLanHttpEndpoint(undefined));
-        httpServer.once("close", hub.localInstance.publish(bound));
-        httpServer.once("close", hub.memoryLlmBridge.publish(bound.port));
-        if (options.runtimeOwner) httpServer.once("close", options.runtimeOwner.publish(bound));
-      } catch (error) {
-        await closeHttpServer(httpServer);
-        throw error;
-      }
+    if (!bound || typeof bound === "string") throw new Error("Failed to resolve KuloHubServer listening port");
+    const lanReachable = address === "0.0.0.0" || address === "::" || !["127.0.0.1", "::1", "localhost"].includes(address);
+    hub.setLanHttpEndpoint(() => ({ lanReachable, port: bound.port }));
+    try {
+      httpServer.once("close", () => hub.setLanHttpEndpoint(undefined));
+      httpServer.once("close", hub.localInstance.publish(bound));
+      httpServer.once("close", hub.memoryLlmBridge.publish(bound.port));
+      if (options.runtimeOwner) httpServer.once("close", options.runtimeOwner.publish(bound));
+    } catch (error) {
+      await closeHttpServer(httpServer);
+      throw error;
     }
+    return bound;
   }
 
-  await listenOn(state.host, requestedPort).catch(async (error) => {
+  const addr = await listenOn(state.host, requestedPort).catch(async (error) => {
     await closeStreams();
     throw error;
   });
-  const addr = httpServer.address();
-  if (!addr || typeof addr === "string") {
-    await closeStreams();
-    throw new Error("Failed to resolve KuloHubServer listening port");
-  }
   state.port = addr.port;
   const advertised = new URL(localListenerOrigin({ address: state.host, port: state.port }));
 
@@ -330,15 +324,11 @@ export async function startKuloHubServer(hub: KuloHub, options: KuloHubServerOpt
   }
 
   return {
-    get host() {
-      return state.host;
-    },
+    get host() { return state.host; },
     port: state.port, url: advertised.origin, localUrl: localListenerOrigin(addr),
     clientWsUrl: `ws://${advertised.host}/ws/client`, envWsUrl: `ws://${advertised.host}/ws/env`,
     ...(mcpAppSandboxProxy ? { mcpAppSandboxOrigin: mcpAppSandboxProxy.origin, mcpAppSandboxUrl: mcpAppSandboxProxy.url } : {}),
-    probeConnection: () => {
-      if (!state.closing) void cluster.fenceMonitor.checkNow();
-    },
+    probeConnection: () => { if (!state.closing) void cluster.fenceMonitor.checkNow(); },
     reloadPushFromDisk: pushWiring.reloadFromDisk, reloadApnsFromDisk: pushWiring.reloadFromDisk,
     close: async () => {
       await closeStreams();

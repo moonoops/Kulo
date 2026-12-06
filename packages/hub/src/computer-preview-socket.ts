@@ -8,11 +8,11 @@ import { asRecord } from "./core/validation.js";
 
 export interface ComputerPreviewSource {
   listComputerPreviews(topicId: string): Promise<ComputerPreviewSessionView[]>;
-  subscribeComputerPreview(id: string, topicId: string, onUpdate: (update: ComputerPreviewUpdate) => void): Promise<() => void>;
+  subscribeComputerPreview(id: string, topicId: string, onUpdate: (u: ComputerPreviewUpdate) => void): Promise<() => void>;
   sendComputerPreviewInput?(id: string, topicId: string, event: ComputerPreviewInputEvent): Promise<boolean>;
 }
 
-const hasOnlyKeys = (obj: Record<string, unknown>, allowed: readonly string[]) => Object.keys(obj).every((k) => allowed.includes(k));
+const hasKeys = (o: Record<string, unknown>, keys: readonly string[]) => Object.keys(o).every((k) => keys.includes(k));
 
 /** A separate transport keeps image backpressure out of the conversation socket. */
 export function attachComputerPreviewSocket(
@@ -30,14 +30,10 @@ export function attachComputerPreviewSocket(
   let closed = false;
   let polling = false;
 
-  const stopFrames = () => {
-    if (frameTimer) clearInterval(frameTimer);
-    frameTimer = undefined;
-  };
   const syncFrames = () => {
-    if (!closed && visible && sessions.size && frames.size) {
-      if (!frameTimer) (frameTimer = setInterval(flushFrames, 100)).unref();
-    } else stopFrames();
+    const need = !closed && visible && sessions.size > 0 && frames.size > 0;
+    if (need && !frameTimer) (frameTimer = setInterval(flushFrames, 100)).unref();
+    else if (!need && frameTimer) frameTimer = (clearInterval(frameTimer), undefined);
   };
   const dropSub = (id: string) => {
     const sub = subs.get(id);
@@ -46,76 +42,65 @@ export function attachComputerPreviewSocket(
     sub?.dispose?.();
     syncFrames();
   };
-  const clearSubs = () => { for (const id of subs.keys()) dropSub(id); };
+  const dropAll = () => [...subs.keys()].forEach(dropSub);
   const cleanup = () => {
     if (closed) return;
     closed = true;
     clearInterval(pollTimer);
-    stopFrames();
-    clearSubs();
+    dropAll();
     frames.clear();
     retryAfter.clear();
+    syncFrames();
     ws.off("message", onMessage).off("close", cleanup).off("error", cleanup);
   };
   const close = (code: number, reason: string) => {
     cleanup();
     if (ws.readyState === ws.OPEN) ws.close(code, reason);
   };
-  const checkAuth = () => !options.isPrincipalActive || options.isPrincipalActive() || (close(4001, "Preview authorization revoked"), false);
-  const send = (message: ComputerPreviewServerMessage): boolean => {
+  const checkAuth = () =>
+    !options.isPrincipalActive || options.isPrincipalActive() || (close(4001, "Preview authorization revoked"), false);
+  const send = (msg: ComputerPreviewServerMessage): boolean => {
     if (closed || ws.readyState !== ws.OPEN || !checkAuth()) return false;
     if (ws.bufferedAmount > 8 * 1024 * 1024) return (close(1013, "Preview consumer too slow"), false);
-    try { ws.send(JSON.stringify(message)); return true; }
-    catch { return (close(1011, "Preview transport failed"), false); }
+    try {
+      ws.send(JSON.stringify(msg));
+      return true;
+    } catch { return (close(1011, "Preview transport failed"), false); }
   };
-  const sendUpdate = (id: string, update: ComputerPreviewUpdate) => send({ type: "preview.update", id, update });
-
+  const emit = (id: string, update: ComputerPreviewUpdate, dropFrame = false) => {
+    if (dropFrame && frames.delete(id)) syncFrames();
+    send({ type: "preview.update", id, update });
+  };
   const flushFrames = () => {
-    if (closed || !visible || ws.readyState !== ws.OPEN) return stopFrames();
+    if (closed || !visible || ws.readyState !== ws.OPEN) return syncFrames();
     for (const [id, update] of frames) {
       if (ws.bufferedAmount > 512 * 1024) break;
       frames.delete(id);
-      if (sessions.has(id) && subs.has(id)) sendUpdate(id, update);
+      if (sessions.has(id) && subs.has(id)) emit(id, update);
     }
     syncFrames();
   };
-
   const subscribe = (id: string) => {
     const sub: { dispose?: () => void } = {};
     subs.set(id, sub);
-    void source.subscribeComputerPreview(id, topicId, (update) => {
-      if (closed || !visible || subs.get(id) !== sub || !sessions.has(id)) return;
-      if (!isComputerPreviewUpdate(update)) {
-        frames.delete(id);
-        syncFrames();
-        sendUpdate(id, { state: "unavailable", message: "画面格式无效。" });
-        return;
-      }
-      if (update.state === "closed") {
-        dropSub(id);
-        retryAfter.set(id, Date.now() + 500);
-        sendUpdate(id, update);
-        return;
-      }
-      if (update.frame) {
-        frames.set(id, update);
-        flushFrames();
-      } else {
-        frames.delete(id);
-        syncFrames();
-        sendUpdate(id, update);
-      }
+    const live = () => !closed && visible && subs.get(id) === sub && sessions.has(id);
+    const retry = (ms: number, update: ComputerPreviewUpdate) => {
+      dropSub(id);
+      retryAfter.set(id, Date.now() + ms);
+      emit(id, update);
+    };
+    void source.subscribeComputerPreview(id, topicId, (u) => {
+      if (!live()) return;
+      if (!isComputerPreviewUpdate(u)) return emit(id, { state: "unavailable", message: "画面格式无效。" }, true);
+      if (u.state === "closed") return retry(500, u);
+      if (!u.frame) return emit(id, u, true);
+      frames.set(id, u);
+      flushFrames();
     }).then(
-      (dispose) => (closed || !visible || subs.get(id) !== sub || !sessions.has(id) ? dispose() : (sub.dispose = dispose)),
-      () => {
-        if (closed || subs.get(id) !== sub) return;
-        dropSub(id);
-        retryAfter.set(id, Date.now() + 2000);
-        sendUpdate(id, { state: "unavailable", message: "暂时无法连接操作画面。" });
-      },
+      (dispose) => (live() ? (sub.dispose = dispose) : dispose()),
+      () => (!closed && subs.get(id) === sub ? retry(2000, { state: "unavailable", message: "暂时无法连接操作画面。" }) : undefined),
     );
   };
-
   const poll = async () => {
     if (closed || polling || !checkAuth()) return;
     polling = true;
@@ -127,50 +112,45 @@ export function attachComputerPreviewSocket(
       for (const id of retryAfter.keys()) if (!next.has(id)) retryAfter.delete(id);
       sessions = next;
       syncFrames();
-      const nextSig = JSON.stringify(available);
-      if (signature !== nextSig) {
-        signature = nextSig;
-        send({ type: "preview.sessions", sessions: available });
-      }
+      const sig = JSON.stringify(available);
+      if (signature !== sig) send({ type: "preview.sessions", sessions: available });
+      signature = sig;
       lastError = undefined;
-      if (visible) {
-        for (const id of sessions.keys()) if (!subs.has(id) && (retryAfter.get(id) ?? 0) <= Date.now()) subscribe(id);
-      }
+      const now = Date.now();
+      if (visible) for (const id of sessions.keys()) if (!subs.has(id) && (retryAfter.get(id) ?? 0) <= now) subscribe(id);
     } catch {
-      if (!closed) {
-        clearSubs();
-        sessions.clear();
-        stopFrames();
-        signature = undefined;
-        const message = "暂时无法获取操作画面。";
-        if (lastError !== message) send({ type: "preview.error", message });
-        lastError = message;
-      }
+      if (closed) return;
+      dropAll();
+      sessions.clear();
+      syncFrames();
+      signature = undefined;
+      const message = "暂时无法获取操作画面。";
+      if (lastError !== message) send({ type: "preview.error", message });
+      lastError = message;
     } finally { polling = false; }
   };
-
-  const invalid = () => close(1008, "Invalid preview command");
   const onMessage = (raw: RawData, binary: boolean) => {
     if (closed) return;
     const bytes = Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
-    if (binary || bytes.byteLength > 2048) return invalid();
+    if (binary || bytes.byteLength > 2048) return close(1008, "Invalid preview command");
     let msg: Record<string, unknown> | undefined;
-    try { msg = asRecord(JSON.parse(bytes.toString("utf8"))); } catch { return invalid(); }
-    if (!msg) return invalid();
-    if (msg.type === "preview.visibility") {
-      if (!hasOnlyKeys(msg, ["type", "visible"]) || typeof msg.visible !== "boolean") return invalid();
+    try {
+      msg = asRecord(JSON.parse(bytes.toString("utf8")));
+    } catch { return close(1008, "Invalid preview command"); }
+    if (msg?.type === "preview.visibility" && hasKeys(msg, ["type", "visible"]) && typeof msg.visible === "boolean") {
       visible = msg.visible;
-      if (!visible) { clearSubs(); stopFrames(); } else void poll();
+      if (visible) return void poll();
+      dropAll();
+      return syncFrames();
+    }
+    if (msg?.type === "preview.input") {
+      if (hasKeys(msg, ["type", "id", "event"]) && typeof msg.id === "string" && sessions.has(msg.id) && isComputerPreviewInputEvent(msg.event) && checkAuth()) {
+        void source.sendComputerPreviewInput?.(msg.id, topicId, msg.event).catch(() => {});
+      }
       return;
     }
-    if (msg.type === "preview.input") {
-      if (!hasOnlyKeys(msg, ["type", "id", "event"]) || typeof msg.id !== "string" || !sessions.has(msg.id) || !isComputerPreviewInputEvent(msg.event)) return;
-      if (checkAuth()) void source.sendComputerPreviewInput?.(msg.id, topicId, msg.event).catch(() => {});
-      return;
-    }
-    invalid();
+    close(1008, "Invalid preview command");
   };
-
   const pollTimer = setInterval(() => void poll(), options.pollMs ?? 500);
   pollTimer.unref();
   ws.on("message", onMessage).once("close", cleanup).once("error", cleanup);

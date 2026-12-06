@@ -1,18 +1,343 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
-import type { ActionConfirmationKind, ActionEffectState, ExecutionTrustMode, TicketWaitOption, UiCardInput, UiCardSnapshot, UiValues } from "@kulo/protocol";
-import { hashConfirmationValue as hashValue } from "./action-confirmation-cards.js";
-import { compact } from "./core/validation.js";
+import type {
+  ActionConfirmationKind, ActionEffectState, ComputerUseTool, ExecutionTrustMode,
+  InheritedBrowserSession, TicketWaitOption, UiCardInput, UiCardSnapshot, UiValues,
+} from "@kulo/protocol";
+import { cloneDoc as clone, sha256 } from "./capability-helpers.js";
+import { compact, isRecord } from "./core/validation.js";
 import { UiCardsDoc, type KuloUiCards } from "./ui-cards.js";
 
-export {
-  buildCustomizationConfirmCard, buildExternalPermissionCard, buildHostActionConfirmCard,
-  buildMemoryServiceConfirmCard, buildStagedApplyConfirmCard, buildTicketDecisionCard,
-  customizationValidateFingerprint, externalPermissionFingerprint, hostActionFingerprint,
-  memoryServiceOperationFingerprint, stagedApplyFingerprint, ticketDecisionFingerprint,
-} from "./action-confirmation-cards.js";
-
 export type { ActionConfirmationKind };
+export const COMPUTER_HANDOFF_TTL_MS = 10 * 60_000;
+export const BROWSER_SESSION_TOMBSTONE_TTL_MS = 5 * 60_000;
+export const BROWSER_SESSION_TRANSFERRED_ERROR = "浏览器会话已移交后台任务，请勿继续操作旧页面。";
+export const hashConfirmationValue = (value: unknown): string => sha256(JSON.stringify(value));
+
+const clip = (text: string, max: number) => {
+  const s = text.trim();
+  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+};
+const textEl = (text: string) => ({ type: "Text" as const, props: { text } });
+const codeEl = (fileName: string, code: string) => ({ type: "Code" as const, props: { fileName, code } });
+
+export type BrowserProfileMode = "persistent" | "ephemeral" | "auto_connect";
+export type BrowserSessionInheritRejectReason =
+  | "not_orchestrator" | "unsupported_domain" | "external_agent" | "scheduled_ticket"
+  | "not_trusted_mode" | "read_only_worker" | "no_active_session" | "env_mismatch"
+  | "auto_connect_session" | "active_handoff" | "concurrent_browser_call" | "worker_queued"
+  | "transfer_commit_race";
+export interface OrchestratorBrowserTransferCandidate {
+  topicId: string; envId: string; sessionId: string;
+  profileMode?: BrowserProfileMode; hasActiveHandoff: boolean; hasInFlightCall: boolean;
+}
+export interface ComputerBrowserTransferPort {
+  activeOrchestratorBrowserEnvId(topicId: string): string | undefined;
+  inspectOrchestratorBrowserForTransfer(topicId: string, targetEnvId?: string): OrchestratorBrowserTransferCandidate | undefined;
+  commitOrchestratorBrowserTransferToTicket(input: {
+    topicId: string; expectedSessionId: string; envId: string;
+    ticketId: string; workerConversationId?: number; runEpoch: number;
+  }): boolean;
+}
+export interface BrowserSessionTransferEligibilityInput {
+  requested: boolean; isOrchestratorCaller: boolean; executionDomain: "computer" | "android";
+  isExternalAgent: boolean; isScheduled: boolean; workerEffectiveMode: ExecutionTrustMode;
+  isReadOnly: boolean; targetEnvId: string; candidate?: OrchestratorBrowserTransferCandidate;
+  hasSameTurnBrowserCall: boolean; hasImmediateWorkerSlot: boolean;
+}
+export type BrowserSessionTransferDecision =
+  | { eligible: true; candidate: InheritedBrowserSession }
+  | { eligible: false; reason: BrowserSessionInheritRejectReason };
+
+/** Evaluates all security & liveness gates for Orchestrator -> Worker browser session transfer. */
+export function evaluateBrowserSessionTransferEligibility(i: BrowserSessionTransferEligibilityInput): BrowserSessionTransferDecision {
+  const c = i.candidate;
+  const rules: Array<[boolean, BrowserSessionInheritRejectReason]> = [
+    [!i.isOrchestratorCaller, "not_orchestrator"], [i.executionDomain !== "computer", "unsupported_domain"],
+    [i.isExternalAgent, "external_agent"], [i.isScheduled, "scheduled_ticket"],
+    [i.isReadOnly, "read_only_worker"], [i.workerEffectiveMode !== "trusted", "not_trusted_mode"],
+    [!c, "no_active_session"], [Boolean(c && c.envId !== i.targetEnvId), "env_mismatch"],
+    [c?.profileMode === "auto_connect", "auto_connect_session"], [Boolean(c?.hasActiveHandoff), "active_handoff"],
+    [Boolean(c?.hasInFlightCall || i.hasSameTurnBrowserCall), "concurrent_browser_call"], [!i.hasImmediateWorkerSlot, "worker_queued"],
+  ];
+  const fail = rules.find(([cond]) => cond);
+  return fail ? { eligible: false, reason: fail[1] } : { eligible: true, candidate: { envId: c!.envId, sessionId: c!.sessionId } };
+}
+export const hasImmediateWorkerSlotForNewTicket = (i: {
+  paused: boolean; maxConcurrentWorkers: number; activeHolders: readonly string[];
+  queuedRunnableAheadCount: number; writeConflictExists: boolean; targetDevicesOnline: boolean;
+}): boolean => !i.paused && i.targetDevicesOnline && !i.writeConflictExists && i.activeHolders.length + i.queuedRunnableAheadCount < i.maxConcurrentWorkers;
+
+export class TransferredBrowserSessionTombstones {
+  readonly #ttlMs: number;
+  readonly #entries = new Map<string, number>();
+  constructor(ttlMs = BROWSER_SESSION_TOMBSTONE_TTL_MS) { this.#ttlMs = ttlMs; }
+  mark(sessionId: string, now = Date.now()): void {
+    for (const [k, exp] of this.#entries) if (exp <= now) this.#entries.delete(k);
+    this.#entries.set(sessionId, now + this.#ttlMs);
+  }
+  has(sessionId: string, now = Date.now()): boolean {
+    const exp = this.#entries.get(sessionId);
+    if (exp === undefined) return false;
+    if (exp > now) return true;
+    this.#entries.delete(sessionId);
+    return false;
+  }
+  clear(): void { this.#entries.clear(); }
+}
+export const extractBrowserProfileModeFromResult = (data: unknown): BrowserProfileMode | undefined => {
+  const m = isRecord(data) ? data.profileMode : undefined;
+  return m === "persistent" || m === "ephemeral" || m === "auto_connect" ? m : undefined;
+};
+export const assistantEntryHasBrowserCall = (entry: { model?: ReadonlyArray<{ role?: string; content?: unknown }> } | undefined): boolean => {
+  const msg = entry?.model?.[0];
+  return Boolean(msg?.role === "assistant" && Array.isArray(msg.content) && msg.content.some((b) => isRecord(b) && b.type === "toolCall" && b.name === "kulo_browser"));
+};
+export const formatInheritedBrowserSessionNote = (inh: Readonly<InheritedBrowserSession> | undefined): string | undefined =>
+  inh
+    ? [
+        "<inherited_browser_session>",
+        `已从主对话继承设备 ${inh.envId} 上已打开的浏览器会话（保留当前页面与登录状态）。`,
+        "请先调用 `kulo_browser(action='get-url')` 或 `kulo_browser(action='snapshot')` 确认当前页面状态后再继续操作，无需重新登录或重新打开已登录的页面。",
+        "</inherited_browser_session>",
+      ].join("\n")
+    : undefined;
+
+export interface ConfirmButtonSpec {
+  id: string; elementId?: string; logicalId?: string; label: string;
+  kind: "submit" | "cancel"; variant: "primary" | "secondary" | "danger";
+}
+export interface ConfirmCardSpec {
+  title: string; description?: string; fallbackText: string;
+  body: Record<string, UiCardInput["spec"]["elements"][string]>;
+  bodyOrder?: string[]; buttons: ConfirmButtonSpec[];
+  actionsLayout?: "grid1" | "grid2" | "stack"; manual?: false | string;
+}
+
+export function buildConfirmCard(spec: ConfirmCardSpec): { input: UiCardInput; logicalIds: string[] } {
+  const bodyChildren = [...(spec.bodyOrder ?? Object.keys(spec.body))];
+  const elements: UiCardInput["spec"]["elements"] = {
+    root: { type: "Card", props: compact({ title: spec.title, description: spec.description }), children: ["body"] },
+    body: { type: "Stack", props: { gap: "sm" }, children: bodyChildren },
+    ...spec.body,
+  };
+  const actions: UiCardInput["actions"] = [];
+  const logicalIds: string[] = [];
+
+  if (spec.buttons.length) {
+    const layout = spec.actionsLayout ?? "grid2";
+    const buttonIds = spec.buttons.map((b) => {
+      const elId = b.elementId ?? b.id;
+      elements[elId] = { type: "Button", props: { actionId: b.id, label: b.label, variant: b.variant } };
+      actions.push({ id: b.id, label: b.label, kind: b.kind });
+      logicalIds.push(b.logicalId ?? b.id);
+      return elId;
+    });
+    bodyChildren.push("actions");
+    elements.actions = layout === "stack"
+      ? { type: "Stack", props: { gap: "sm" }, children: buttonIds }
+      : { type: "Grid", props: { columns: layout === "grid1" ? 1 : 2 }, children: buttonIds };
+  }
+  if (spec.manual !== false) {
+    const label = spec.manual ?? "按说明处理";
+    bodyChildren.push("manual_input", "btn_manual");
+    elements.manual_input = {
+      type: "TextField",
+      props: { field: "instruction", label: "手动输入", placeholder: "输入补充说明或替代要求…", multiline: false, maxLength: 2000 },
+    };
+    elements.btn_manual = { type: "Button", props: { actionId: "manual", label, variant: "secondary" } };
+    actions.push({
+      id: "manual", label, kind: "submit",
+      fields: [{ name: "instruction", type: "string", label: "手动输入", required: true, maxLength: 2000 }],
+    });
+    logicalIds.push("manual");
+  }
+  return { input: { title: spec.title, fallbackText: spec.fallbackText, spec: { root: "root", elements }, actions }, logicalIds };
+}
+
+const BINARY_BUTTONS = (confirmLabel = "允许", cancelLabel = "拒绝"): ConfirmButtonSpec[] => [
+  { id: "confirm", elementId: "btn_confirm", label: confirmLabel, kind: "submit", variant: "primary" },
+  { id: "cancel", elementId: "btn_cancel", label: cancelLabel, kind: "cancel", variant: "secondary" },
+];
+const mapChoiceButtons = (
+  items: ReadonlyArray<{ id: string; label?: string; action?: string; tone?: ConfirmButtonSpec["variant"] }>,
+): ConfirmButtonSpec[] => items.slice(0, 11).map((c, idx) => ({
+  id: `choice_${idx}`, logicalId: c.id, label: clip(c.label || c.id, 200),
+  kind: c.action === "stop" ? "cancel" : "submit", variant: c.tone ?? (idx === 0 ? "primary" : "secondary"),
+}));
+
+export const customizationValidateFingerprint = (sessionId: string, revision: number, changedFiles: readonly string[]): string =>
+  hashConfirmationValue(["customization_validate", sessionId, revision, [...changedFiles].sort()]);
+export const externalPermissionFingerprint = (ticketId: string, runEpoch: number, permissionId: string): string =>
+  hashConfirmationValue(["external_permission", ticketId, runEpoch, permissionId]);
+export const stagedApplyFingerprint = (i: {
+  ticketId: string; runEpoch: number; paths?: readonly string[];
+  allowConflicts: boolean; sensitivePaths: readonly string[]; conflictFiles: readonly string[];
+}): string => hashConfirmationValue([
+  "staged_apply", i.ticketId, i.runEpoch, i.paths ? [...i.paths].sort() : null,
+  i.allowConflicts, [...i.sensitivePaths].sort(), [...i.conflictFiles].sort(),
+]);
+export const hostActionFingerprint = (i: {
+  envId: string; commands: readonly string[]; cwd?: string; ticketId?: string; runEpoch?: number; requestId?: string;
+}): string => hashConfirmationValue([
+  "host_action", i.envId, [...i.commands], i.cwd ?? null, i.ticketId ?? null, i.runEpoch ?? null, i.requestId ?? null,
+]);
+export const ticketDecisionFingerprint = (i: {
+  ticketId: string; runEpoch: number; question: string; options: readonly TicketWaitOption[];
+}): string => hashConfirmationValue([
+  "ticket_decision", i.ticketId, i.runEpoch, i.question, i.options.map((o) => [o.id, o.label, o.value ?? null, o.action ?? "reply"]),
+]);
+export const memoryServiceOperationFingerprint = (i: {
+  jobId: string; clientId: string; operation: "deploy" | "configure" | "uninstall";
+}): string => hashConfirmationValue(["memory_service_operation", i.jobId, i.clientId, i.operation]);
+export const computerHandoffFingerprint = (i: {
+  ticketId: string; runEpoch: number; target: ComputerUseTool; sessionId: string; reason: string;
+}): string => hashConfirmationValue(["computer_handoff", i.ticketId, i.runEpoch, i.target, i.sessionId, i.reason.trim()]);
+
+export function buildHostActionConfirmCard(i: {
+  envName: string; summary: string; commands: readonly string[]; cwd?: string; reason?: string;
+}) {
+  const title = clip(`在 ${i.envName} 执行本机操作`, 120);
+  const description = clip(i.reason?.trim() ? `${i.summary}（${i.reason.trim()}）` : i.summary, 240);
+  return buildConfirmCard({
+    title, description, fallbackText: clip(`${title}：${description}`, 400), buttons: BINARY_BUTTONS(),
+    body: { commands: codeEl(clip(i.cwd ? `${i.envName} · ${i.cwd}` : i.envName, 120), i.commands.join("\n")) },
+  });
+}
+export function buildCustomizationConfirmCard(summary: string, changedFiles: readonly string[]) {
+  const preview = changedFiles.slice(0, 20).join("\n") + (changedFiles.length > 20 ? `\n… +${changedFiles.length - 20}` : "");
+  return buildConfirmCard({
+    title: "确认界面源码定制",
+    description: clip(summary || "构建并准备在下次启动时替换桌面 Web 界面。", 240),
+    fallbackText: `确认构建并应用界面定制：${summary}`,
+    body: { files: codeEl(`变更文件（${changedFiles.length}）`, preview || "(无文件列表)") },
+    buttons: BINARY_BUTTONS(),
+  });
+}
+export function buildExternalPermissionCard(
+  permissionTitle: string, choices: ReadonlyArray<{ id: string; label: string }>, reason?: string,
+) {
+  return buildConfirmCard({
+    title: "外部智能体权限请求", description: reason?.trim() ? clip(reason, 240) : undefined,
+    fallbackText: clip(permissionTitle, 400), body: { prompt: textEl(clip(permissionTitle, 4000)) },
+    buttons: mapChoiceButtons(choices), actionsLayout: "stack",
+  });
+}
+export function buildTicketDecisionCard(i: { title: string; question: string; options: readonly TicketWaitOption[] }) {
+  const buttons = mapChoiceButtons(i.options);
+  return buildConfirmCard({
+    title: clip(i.title || "任务需要你的决定", 120), fallbackText: clip(i.question, 400),
+    body: { prompt: textEl(clip(i.question, 4000)) }, buttons,
+    actionsLayout: buttons.length <= 1 ? "grid1" : buttons.length === 2 ? "grid2" : "stack",
+    manual: buttons.length ? "按说明处理" : "提交回复",
+  });
+}
+export function buildStagedApplyConfirmCard(i: {
+  ticketId: string; sensitivePaths: readonly string[]; conflictFiles: readonly string[]; allowConflicts: boolean;
+}) {
+  const lines = [
+    ...i.sensitivePaths.slice(0, 15).map((f) => `[敏感] ${f}`),
+    ...i.conflictFiles.slice(0, 15).map((f) => `[冲突] ${f}`),
+  ];
+  if (!lines.length && i.allowConflicts) lines.push("[强制合并冲突]");
+  const chips: string[] = [];
+  const body: ConfirmCardSpec["body"] = {
+    tags: { type: "Grid", props: { columns: 2 }, children: chips },
+    files: codeEl(`${i.ticketId} 需确认路径`, lines.join("\n")),
+  };
+  if (i.sensitivePaths.length) {
+    chips.push("chip_sensitive");
+    body.chip_sensitive = { type: "Chip", props: { text: `敏感路径 (${i.sensitivePaths.length})`, tone: "warning" } };
+  }
+  if (i.conflictFiles.length || i.allowConflicts) {
+    chips.push("chip_conflict");
+    body.chip_conflict = { type: "Chip", props: { text: `并发冲突 (${i.conflictFiles.length})`, tone: "danger" } };
+  }
+  return buildConfirmCard({
+    title: "确认合并高风险改动", fallbackText: `确认合并 ${i.ticketId} 的敏感路径或冲突变更`,
+    body, bodyOrder: ["tags", "files"], buttons: BINARY_BUTTONS(),
+  });
+}
+export function buildMemoryServiceConfirmCard(i: {
+  operation: "deploy" | "configure" | "uninstall"; title: string; deviceName: string; changes: readonly string[];
+}) {
+  const label = i.operation === "uninstall" ? "允许卸载" : i.operation === "deploy" ? "允许部署" : "允许保存";
+  const text = i.changes.length ? i.changes.map((l) => `- ${l}`).join("\n") : `- ${i.deviceName}`;
+  return buildConfirmCard({
+    title: clip(i.title, 120), description: clip(`目标主机：${i.deviceName}`, 240),
+    fallbackText: `${i.title}（${i.deviceName}）`, body: { details: textEl(clip(text, 2000)) },
+    buttons: BINARY_BUTTONS(label),
+  });
+}
+
+export interface ActiveComputerHandoff {
+  requestId: string; cardId?: string; ticketId: string; runEpoch: number; envId: string;
+  tool: ComputerUseTool; sessionId: string; conversationId: number; originConversationId: number;
+  reason: string; url?: string; app?: string; expiresAt: number;
+}
+export function buildComputerHandoffCard(i: {
+  target: ComputerUseTool; deviceName: string; reason: string; url?: string; app?: string;
+}): { input: UiCardInput; logicalIds: string[] } {
+  const browser = i.target === "browser";
+  const title = browser ? "需要你接管浏览器操作" : "需要你协助操作桌面应用";
+  const lines = [
+    `设备：${i.deviceName}`, ...(i.url ? [`页面：${i.url}`] : []), ...(i.app ? [`应用：${i.app}`] : []), `原因：${i.reason}`,
+    browser
+      ? "请点击任务卡中的「接管操作」或放大预览窗口直接完成登录/验证，再点击「已完成，请继续」。"
+      : `请在「${i.deviceName}」桌面完成操作后，点击「已完成，请继续」。`,
+  ];
+  return buildConfirmCard({
+    title, fallbackText: `${title}：${i.reason}`, manual: false,
+    body: { summary: textEl(lines.join("\n")) }, buttons: BINARY_BUTTONS("已完成，请继续", "跳过并停止"),
+  });
+}
+export function formatComputerHandoffResumePrompt(p: {
+  action: "done" | "cancel" | "expired"; target: ComputerUseTool; reason: string; manualInstruction?: string;
+}): string {
+  if (p.action === "done") {
+    const verify = p.target === "browser"
+      ? "你必须先调用 `kulo_browser(action='get-url')` 与 `kulo_browser(action='snapshot')` 重新读取当前真实页面和登录状态，再基于最新快照元素引用继续执行；严禁沿用接管前的旧 `@eN` 引用或未经核实直接宣称成功。"
+      : "你必须先调用 `kulo_desktop(action='snapshot')` 重新读取当前真实窗口状态，再基于最新快照继续执行；严禁沿用接管前的旧元素引用或未经核实直接宣称成功。";
+    const note = p.manualInstruction?.trim() ? `\n用户补充说明：${p.manualInstruction.trim()}` : "";
+    return `用户已完成人工接管操作（「${p.reason}」）。${note}\n${verify}`;
+  }
+  return p.action === "expired"
+    ? `人工接管等待已超过 10 分钟并自动结束（原原因：「${p.reason}」），浏览器/设备会话已释放。请不要继续等待，直接向主智能体汇报当前受阻情况。`
+    : `用户选择了跳过人工接管操作（「${p.reason}」），相关浏览器会话已关闭。请勿重复请求接管，直接按现状向主智能体汇报。`;
+}
+
+export class ActiveComputerHandoffTracker {
+  readonly #byTicket = new Map<string, ActiveComputerHandoff & { timer: ReturnType<typeof setTimeout> }>();
+  register(entry: ActiveComputerHandoff, onExpire: (expired: ActiveComputerHandoff) => void | Promise<void>): void {
+    this.clear(entry.ticketId);
+    const timer = setTimeout(() => {
+      if (this.#byTicket.get(entry.ticketId)?.requestId !== entry.requestId) return;
+      this.#byTicket.delete(entry.ticketId);
+      void Promise.resolve(onExpire(entry)).catch(() => {});
+    }, Math.max(1_000, entry.expiresAt - Date.now()));
+    timer.unref();
+    this.#byTicket.set(entry.ticketId, { ...entry, timer });
+  }
+  get(ticketId: string): ActiveComputerHandoff | undefined {
+    const e = this.#byTicket.get(ticketId);
+    return e && Date.now() < e.expiresAt ? e : undefined;
+  }
+  hasActiveHandoff(ticketId: string, sessionId?: string): boolean {
+    const e = this.get(ticketId);
+    return Boolean(e && (sessionId === undefined || e.sessionId === sessionId));
+  }
+  clear(ticketId: string): ActiveComputerHandoff | undefined {
+    const e = this.#byTicket.get(ticketId);
+    if (!e) return undefined;
+    clearTimeout(e.timer);
+    this.#byTicket.delete(ticketId);
+    return e;
+  }
+  closeAll(): void {
+    for (const e of this.#byTicket.values()) clearTimeout(e.timer);
+    this.#byTicket.clear();
+  }
+}
 
 export type ActionConfirmationPayload =
   | { kind: "customization_validate"; sessionId: string; revision: number; summary: string; changedFiles: string[] }
@@ -21,168 +346,140 @@ export type ActionConfirmationPayload =
   | { kind: "memory_service_operation"; jobId: string; clientId: string; operation: "deploy" | "configure" | "uninstall"; deviceName: string; title: string; changes: string[] }
   | { kind: "host_action"; envId: string; envName: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number; ticketId?: string; runEpoch?: number; requestId?: string; executionMode?: ExecutionTrustMode }
   | { kind: "ticket_decision"; ticketId: string; runEpoch: number; question: string; options: TicketWaitOption[] }
-  | { kind: "computer_handoff"; ticketId: string; runEpoch: number; envId: string; target: "browser" | "desktop"; sessionId: string; reason: string; url?: string; app?: string; expiresAt: number };
+  | { kind: "computer_handoff"; ticketId: string; runEpoch: number; envId: string; target: ComputerUseTool; sessionId: string; reason: string; url?: string; app?: string; expiresAt: number };
 
 export interface PendingActionConfirmation {
-  id: string;
-  cardId?: string;
-  conversationId: number;
-  kind: ActionConfirmationKind;
-  fingerprint: string;
-  status: "pending_orchestrator" | "pending" | "approved" | "denied";
-  actionMap: Record<string, string>;
-  createdAt: number;
-  resolvedAt?: number;
-  selectedChoiceId?: string;
-  manualInstruction?: string;
-  executed?: boolean;
-  effect?: ActionEffectState;
-  dispatchedAt?: number;
-  lastError?: string;
+  id: string; cardId?: string; conversationId: number; kind: ActionConfirmationKind; fingerprint: string;
+  status: "pending_orchestrator" | "pending" | "approved" | "denied"; actionMap: Record<string, string>;
+  createdAt: number; resolvedAt?: number; selectedChoiceId?: string; manualInstruction?: string;
+  executed?: boolean; effect?: ActionEffectState; dispatchedAt?: number; lastError?: string;
   payload: ActionConfirmationPayload;
 }
-
 export interface ActionConfirmationsState {
   byCardId: Record<string, PendingActionConfirmation>;
   byScopeFingerprint: Record<string, string>;
   byId?: Record<string, PendingActionConfirmation>;
 }
-
 export const ActionConfirmationsDoc = defineDoc<ActionConfirmationsState & JsonObject>({
-  kind: "kulo.action-confirmations",
-  version: 1,
-  scope: "session",
+  kind: "kulo.action-confirmations", version: 1, scope: "session",
   initial: () => ({ byCardId: {}, byScopeFingerprint: {}, byId: {} }) as ActionConfirmationsState & JsonObject,
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
+  checkpointWhen: (_v, _o, info) => info.deltasSinceBase >= 32,
 });
 
-const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-const scopeKey = (conversationId: number, kind: ActionConfirmationKind, fingerprint: string) => `${conversationId}:${kind}:${fingerprint}`;
-const isPendingStatus = (status: PendingActionConfirmation["status"]) => status === "pending_orchestrator" || status === "pending";
-const makeId = (conversationId: number, kind: ActionConfirmationKind, fingerprint: string, existing?: PendingActionConfirmation) =>
-  `cfm_${hashValue([conversationId, kind, fingerprint, existing ? existing.resolvedAt ?? Date.now() : 0]).slice(0, 24)}`;
+const cloneOpt = <T>(v: T | undefined) => (v ? clone(v) : undefined);
+const scopeKey = (cid: number, kind: ActionConfirmationKind, fp: string) => `${cid}:${kind}:${fp}`;
+const isPending = (s: PendingActionConfirmation["status"]) => s === "pending_orchestrator" || s === "pending";
+const makeId = (cid: number, kind: ActionConfirmationKind, fp: string, prev?: PendingActionConfirmation) =>
+  `cfm_${hashConfirmationValue([cid, kind, fp, prev ? (prev.resolvedAt ?? Date.now()) : 0]).slice(0, 24)}`;
+export const effectiveConfirmationEffect = (r: Readonly<PendingActionConfirmation>): ActionEffectState =>
+  r.effect ?? (r.executed ? "confirmed" : "none");
 
-export const effectiveConfirmationEffect = (record: Readonly<PendingActionConfirmation>): ActionEffectState =>
-  record.effect ?? (record.executed ? "confirmed" : "none");
-
-function findRecord(doc: ActionConfirmationsState | undefined, idOrCardId: string): PendingActionConfirmation | undefined {
-  if (!doc) return undefined;
-  return doc.byId?.[idOrCardId] ?? doc.byCardId?.[idOrCardId] ?? Object.values(doc.byCardId ?? {}).find((r) => r.id === idOrCardId);
-}
-
-function writeRecord(doc: ActionConfirmationsState, record: PendingActionConfirmation): void {
-  doc.byId ??= {};
-  doc.byId[record.id] = record;
-  if (record.cardId) doc.byCardId[record.cardId] = record;
-}
-
-function* iterRecords(doc: ActionConfirmationsState | undefined): Generator<PendingActionConfirmation> {
+const findRecord = (doc: ActionConfirmationsState | undefined, idOrCardId: string) =>
+  doc ? (doc.byId?.[idOrCardId] ?? doc.byCardId?.[idOrCardId] ?? Object.values(doc.byCardId ?? {}).find((r) => r.id === idOrCardId)) : undefined;
+const writeRecord = (doc: ActionConfirmationsState, record: PendingActionConfirmation) => {
+  const stored = record as PendingActionConfirmation & JsonObject;
+  if (!doc.byId) doc.byId = {};
+  doc.byId[record.id] = stored;
+  if (record.cardId) doc.byCardId[record.cardId] = stored;
+};
+const pendingCardAction = (doc: ActionConfirmationsState, cardId: string, actionId: string) => {
+  const record = doc.byCardId[cardId];
+  const logical = record?.status === "pending" ? record.actionMap[actionId] : undefined;
+  return record && logical ? { record, logical } : undefined;
+};
+function* iterRecords(doc: ActionConfirmationsState | undefined) {
   if (!doc) return;
   const seen = new Set<string>();
   for (const map of [doc.byId, doc.byCardId]) {
-    for (const record of Object.values(map ?? {})) {
-      if (!record || seen.has(record.id)) continue;
-      seen.add(record.id);
-      yield record;
+    for (const r of Object.values(map ?? {})) {
+      if (!r || seen.has(r.id)) continue;
+      seen.add(r.id);
+      yield r;
     }
   }
 }
 
 /** Atomically marks a card-bound confirmation as denied + executed inside an existing durable tx. */
-export async function resolveCardConfirmationDeniedInTx(
-  tx: Tx, cardId: string, actionId: string,
-): Promise<PendingActionConfirmation | undefined> {
+export async function resolveCardConfirmationDeniedInTx(tx: Tx, cardId: string, actionId: string): Promise<PendingActionConfirmation | undefined> {
   const doc = await tx.doc(ActionConfirmationsDoc);
-  const record = doc.byCardId[cardId];
-  const logical = record?.status === "pending" ? record.actionMap[actionId] : undefined;
-  if (!record || !logical) return undefined;
-  Object.assign(record, { status: "denied", selectedChoiceId: logical, resolvedAt: Date.now(), executed: true, effect: "confirmed" });
-  writeRecord(doc, record as PendingActionConfirmation & JsonObject);
-  return clone(record);
+  const hit = pendingCardAction(doc, cardId, actionId);
+  if (!hit) return undefined;
+  Object.assign(hit.record, { status: "denied", selectedChoiceId: hit.logical, resolvedAt: Date.now(), executed: true, effect: "confirmed" });
+  writeRecord(doc, hit.record);
+  return clone(hit.record);
 }
 
 export class KuloActionConfirmations {
   readonly #harness: Harness;
   readonly #uiCards: KuloUiCards;
-
   constructor(options: { harness: Harness; uiCards: KuloUiCards }) {
     this.#harness = options.harness;
     this.#uiCards = options.uiCards;
   }
 
-  #snap(context: Context) { return this.#harness.snapshot(ActionConfirmationsDoc, context); }
-  #commit<T>(fn: (doc: ActionConfirmationsState, tx: Tx) => T | Promise<T>, context: Context) {
-    return this.#harness.commit(async (tx) => fn(await tx.doc(ActionConfirmationsDoc), tx), context);
+  #snap(ctx: Context) { return this.#harness.snapshot(ActionConfirmationsDoc, ctx); }
+  #commit<T>(fn: (doc: ActionConfirmationsState, tx: Tx) => T | Promise<T>, ctx: Context) {
+    return this.#harness.commit(async (tx) => fn(await tx.doc(ActionConfirmationsDoc), tx), ctx);
   }
-  #mutateRecord<T>(idOrCardId: string, fn: (record: PendingActionConfirmation, doc: ActionConfirmationsState) => T, fallback: T, context: Context) {
+  #mutate<T>(idOrCardId: string, fn: (record: PendingActionConfirmation, doc: ActionConfirmationsState) => T, fallback: T, ctx: Context) {
     return this.#commit((doc) => {
       const record = findRecord(doc, idOrCardId);
       if (!record) return fallback;
       const out = fn(record, doc);
-      writeRecord(doc, record as PendingActionConfirmation & JsonObject);
+      writeRecord(doc, record);
       return out;
-    }, context);
+    }, ctx);
   }
-  async #saveNewRecord(record: PendingActionConfirmation, context: Context): Promise<void> {
+  async #saveNew(record: PendingActionConfirmation, ctx: Context) {
     await this.#commit((doc) => {
-      writeRecord(doc, record as PendingActionConfirmation & JsonObject);
+      writeRecord(doc, record);
       doc.byScopeFingerprint[scopeKey(record.conversationId, record.kind, record.fingerprint)] = record.id;
-    }, context);
+    }, ctx);
   }
-
-  async lookup(conversationId: number, kind: ActionConfirmationKind, fingerprint: string, context: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
-    const doc = await this.#snap(context);
-    const ref = doc?.byScopeFingerprint?.[scopeKey(conversationId, kind, fingerprint)];
-    const record = ref ? findRecord(doc, ref) : undefined;
-    return record ? clone(record) : undefined;
-  }
-
-  async getById(idOrCardId: string, context: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
-    const record = findRecord(await this.#snap(context), idOrCardId);
-    return record ? clone(record) : undefined;
-  }
-
-  async getByCardId(cardId: string, context: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
-    const record = (await this.#snap(context))?.byCardId?.[cardId];
-    return record ? clone(record) : undefined;
-  }
-
-  async listPendingForConversation(conversationId: number, context: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation[]> {
-    return [...iterRecords(await this.#snap(context))]
-      .filter((r) => r.conversationId === conversationId && isPendingStatus(r.status))
-      .map(clone);
-  }
-
   async #showMappedCard(
     cardInput: UiCardInput, logicalIds: readonly string[],
     source: { conversationId: number; callId: string; toolCallId: string; topicId?: string; ticketId?: string },
   ) {
     const card = await this.#uiCards.show(cardInput, compact(source));
-    const actionMap: Record<string, string> = {};
-    card.actions.forEach((a, i) => { if (logicalIds[i] !== undefined) actionMap[a.id] = logicalIds[i]!; });
+    const actionMap = Object.fromEntries(card.actions.flatMap((a, i) => (logicalIds[i] !== undefined ? [[a.id, logicalIds[i]!]] : [])));
     return { card, actionMap };
+  }
+
+  async lookup(cid: number, kind: ActionConfirmationKind, fp: string, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
+    const doc = await this.#snap(ctx);
+    const ref = doc?.byScopeFingerprint?.[scopeKey(cid, kind, fp)];
+    return cloneOpt(ref ? findRecord(doc, ref) : undefined);
+  }
+  async getById(idOrCardId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
+    return cloneOpt(findRecord(await this.#snap(ctx), idOrCardId));
+  }
+  async getByCardId(cardId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
+    return cloneOpt((await this.#snap(ctx))?.byCardId?.[cardId]);
+  }
+  async listPendingForConversation(cid: number, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation[]> {
+    return [...iterRecords(await this.#snap(ctx))].filter((r) => r.conversationId === cid && isPending(r.status)).map(clone);
   }
 
   async createPendingOrchestratorRequest(params: {
     conversationId: number; kind: ActionConfirmationKind; fingerprint: string; payload: ActionConfirmationPayload;
-  }, context: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation> {
-    const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, context);
-    if (existing && isPendingStatus(existing.status)) return existing;
+  }, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation> {
+    const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, ctx);
+    if (existing && isPending(existing.status)) return existing;
     const record: PendingActionConfirmation = {
       id: makeId(params.conversationId, params.kind, params.fingerprint, existing),
       conversationId: params.conversationId, kind: params.kind, fingerprint: params.fingerprint,
       status: "pending_orchestrator", actionMap: {}, createdAt: Date.now(), payload: clone(params.payload),
     };
-    await this.#saveNewRecord(record, context);
+    await this.#saveNew(record, ctx);
     return clone(record);
   }
 
   async attachCardToRequest(
     idOrCardId: string,
     params: { topicId?: string; ticketId?: string; callId: string; cardInput: UiCardInput; logicalIds: readonly string[] },
-    context: Context = BACKGROUND_CONTEXT,
+    ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
-    const existing = await this.getById(idOrCardId, context);
+    const existing = await this.getById(idOrCardId, ctx);
     if (!existing) throw new Error("未找到对应的待处理请求。");
     if (existing.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
     if (existing.status !== "pending_orchestrator") throw new Error("该权限请求已经处理完成。");
@@ -190,26 +487,24 @@ export class KuloActionConfirmations {
       conversationId: existing.conversationId, callId: `confirm:${existing.id}:${params.callId}`,
       toolCallId: params.callId, topicId: params.topicId, ticketId: params.ticketId,
     });
-    const updated = await this.#mutateRecord<PendingActionConfirmation | undefined>(existing.id, (live, doc) => {
+    const updated = await this.#mutate<PendingActionConfirmation | undefined>(existing.id, (live, doc) => {
       if (live.status !== "pending_orchestrator") return undefined;
       Object.assign(live, { cardId: card.cardId, actionMap, status: "pending", manualInstruction: undefined });
       doc.byScopeFingerprint[scopeKey(live.conversationId, live.kind, live.fingerprint)] = live.id;
       return clone(live);
-    }, undefined, context);
-    if (!updated) {
-      await this.#uiCards.settle(card.cardId, { status: "cancelled", resultSummary: "请求已被其他操作处理" });
-      return { confirmation: (await this.getById(existing.id, context)) ?? existing, card: await this.#uiCards.get(card.cardId) };
-    }
-    return { confirmation: updated, card };
+    }, undefined, ctx);
+    if (updated) return { confirmation: updated, card };
+    await this.#uiCards.settle(card.cardId, { status: "cancelled", resultSummary: "请求已被其他操作处理" });
+    return { confirmation: (await this.getById(existing.id, ctx)) ?? existing, card: await this.#uiCards.get(card.cardId) };
   }
 
   async ensurePendingCard(params: {
     conversationId: number; topicId?: string; ticketId?: string; callId: string; kind: ActionConfirmationKind;
     fingerprint: string; cardInput: UiCardInput; logicalIds: readonly string[]; payload: ActionConfirmationPayload;
-  }, context: Context = BACKGROUND_CONTEXT): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
-    const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, context);
+  }, ctx: Context = BACKGROUND_CONTEXT): Promise<{ confirmation: PendingActionConfirmation; card: UiCardSnapshot | undefined }> {
+    const existing = await this.lookup(params.conversationId, params.kind, params.fingerprint, ctx);
     if (existing?.status === "pending" && existing.cardId) return { confirmation: existing, card: await this.#uiCards.get(existing.cardId) };
-    if (existing?.status === "pending_orchestrator") return this.attachCardToRequest(existing.id, params, context);
+    if (existing?.status === "pending_orchestrator") return this.attachCardToRequest(existing.id, params, ctx);
     const id = makeId(params.conversationId, params.kind, params.fingerprint, existing);
     const { card, actionMap } = await this.#showMappedCard(params.cardInput, params.logicalIds, {
       conversationId: params.conversationId, callId: `confirm:${id}`,
@@ -219,135 +514,115 @@ export class KuloActionConfirmations {
       id, cardId: card.cardId, conversationId: params.conversationId, kind: params.kind,
       fingerprint: params.fingerprint, status: "pending", actionMap, createdAt: Date.now(), payload: clone(params.payload),
     };
-    await this.#saveNewRecord(record, context);
+    await this.#saveNew(record, ctx);
     return { confirmation: record, card };
   }
 
-  async resolveFromUiSubmit(
-    cardId: string, actionId: string, values?: UiValues, context: Context = BACKGROUND_CONTEXT,
-  ): Promise<PendingActionConfirmation | undefined> {
+  resolveFromUiSubmit(cardId: string, actionId: string, values?: UiValues, ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation | undefined> {
     return this.#commit((doc) => {
-      const record = doc.byCardId[cardId];
-      const logical = record?.status === "pending" ? record.actionMap[actionId] : undefined;
-      if (!record || !logical) return undefined;
+      const hit = pendingCardAction(doc, cardId, actionId);
+      if (!hit) return undefined;
+      const { record, logical } = hit;
       const now = Date.now();
       if (logical === "manual") {
-        const instruction = typeof values?.instruction === "string" ? values.instruction.trim() : "";
+        const manualInstruction = typeof values?.instruction === "string" ? values.instruction.trim() : "";
         const base = clone(record);
-        doc.byCardId[cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction: instruction, executed: true } as PendingActionConfirmation & JsonObject;
-        const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction: instruction, executed: false };
+        doc.byCardId[cardId] = { ...base, status: "approved", resolvedAt: now, selectedChoiceId: "manual", manualInstruction, executed: true } as PendingActionConfirmation & JsonObject;
+        const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction, executed: false };
         delete live.cardId;
         delete live.resolvedAt;
-        doc.byId ??= {};
+        if (!doc.byId) doc.byId = {};
         doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
         return clone(live);
       }
-      record.resolvedAt = now;
-      record.selectedChoiceId = logical;
-      record.status = record.kind === "external_permission" ? "approved"
-        : record.kind === "ticket_decision"
-          ? (record.payload.kind === "ticket_decision" && record.payload.options.find((o) => o.id === logical)?.action === "stop" ? "denied" : "approved")
-          : (logical === "confirm" ? "approved" : "denied");
-      writeRecord(doc, record as PendingActionConfirmation & JsonObject);
+      const stopDecision = record.payload.kind === "ticket_decision" && record.payload.options.find((o) => o.id === logical)?.action === "stop";
+      const status = record.kind === "external_permission" ? "approved"
+        : record.kind === "ticket_decision" ? (stopDecision ? "denied" : "approved") : (logical === "confirm" ? "approved" : "denied");
+      Object.assign(record, { resolvedAt: now, selectedChoiceId: logical, status });
+      writeRecord(doc, record);
       return clone(record);
-    }, context);
+    }, ctx);
   }
 
   async resolveProgrammatically(
     idOrCardId: string,
     resolution: { status: "approved" | "denied"; selectedChoiceId?: string; resultSummary: string; markExecuted?: boolean },
-    context: Context = BACKGROUND_CONTEXT,
+    ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<PendingActionConfirmation | undefined> {
     let openCardId: string | undefined;
-    const resolved = await this.#mutateRecord<PendingActionConfirmation | undefined>(idOrCardId, (record) => {
-      if (record.executed || !isPendingStatus(record.status)) return undefined;
-      openCardId = record.cardId;
-      record.status = resolution.status;
-      record.resolvedAt = Date.now();
-      if (resolution.selectedChoiceId !== undefined) record.selectedChoiceId = resolution.selectedChoiceId;
-      record.executed = resolution.markExecuted ?? true;
-      return clone(record);
-    }, undefined, context);
+    const resolved = await this.#mutate<PendingActionConfirmation | undefined>(idOrCardId, (r) => {
+      if (r.executed || !isPending(r.status)) return undefined;
+      openCardId = r.cardId;
+      Object.assign(r, { status: resolution.status, resolvedAt: Date.now(), executed: resolution.markExecuted ?? true });
+      if (resolution.selectedChoiceId !== undefined) r.selectedChoiceId = resolution.selectedChoiceId;
+      return clone(r);
+    }, undefined, ctx);
     if (resolved && openCardId) {
-      await this.#uiCards.settle(openCardId, {
-        status: resolution.status === "approved" ? "submitted" : "cancelled",
-        resultSummary: resolution.resultSummary,
-      });
+      await this.#uiCards.settle(openCardId, { status: resolution.status === "approved" ? "submitted" : "cancelled", resultSummary: resolution.resultSummary });
     }
     return resolved;
   }
 
-  markDispatched(idOrCardId: string, context: Context = BACKGROUND_CONTEXT): Promise<boolean> {
-    return this.#mutateRecord(idOrCardId, (record) => {
-      if (["dispatched", "confirmed", "unknown"].includes(effectiveConfirmationEffect(record))) return false;
-      record.effect = "dispatched";
-      record.dispatchedAt = Date.now();
-      delete record.lastError;
+  markDispatched(idOrCardId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {
+    return this.#mutate(idOrCardId, (r) => {
+      if (["dispatched", "confirmed", "unknown"].includes(effectiveConfirmationEffect(r))) return false;
+      r.effect = "dispatched";
+      r.dispatchedAt = Date.now();
+      delete r.lastError;
       return true;
-    }, false, context);
+    }, false, ctx);
   }
 
-  async markOutcome(
-    idOrCardId: string,
-    effect: Exclude<ActionEffectState, "none" | "dispatched">,
-    lastError?: string,
-    context: Context = BACKGROUND_CONTEXT,
-  ): Promise<void> {
-    await this.#mutateRecord<void>(idOrCardId, (record) => {
-      record.effect = effect;
-      if (effect === "confirmed" || effect === "unknown") record.executed = true;
-      if (lastError) record.lastError = lastError.slice(0, 400);
-      else delete record.lastError;
-    }, undefined, context);
+  async markOutcome(idOrCardId: string, effect: Exclude<ActionEffectState, "none" | "dispatched">, lastError?: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    await this.#mutate<void>(idOrCardId, (r) => {
+      r.effect = effect;
+      if (effect === "confirmed" || effect === "unknown") r.executed = true;
+      if (lastError) r.lastError = lastError.slice(0, 400);
+      else delete r.lastError;
+    }, undefined, ctx);
   }
 
-  /** Startup/failover recovery: transitions crashed `dispatched` confirmations into `unknown` without auto-replaying. */
-  reconcileDispatchedOnStartup(context: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation[]> {
+  reconcileDispatchedOnStartup(ctx: Context = BACKGROUND_CONTEXT): Promise<PendingActionConfirmation[]> {
     return this.#commit((doc) => {
       const recovered: PendingActionConfirmation[] = [];
-      for (const record of iterRecords(doc)) {
-        if (record.effect !== "dispatched") continue;
-        record.effect = "unknown";
-        record.executed = true;
-        record.lastError = "服务重启或切换期间操作状态未决，未自动重放，请先只读核验实际结果。";
-        writeRecord(doc, record as PendingActionConfirmation & JsonObject);
-        recovered.push(clone(record));
+      for (const r of iterRecords(doc)) {
+        if (r.effect !== "dispatched") continue;
+        Object.assign(r, { effect: "unknown", executed: true, lastError: "服务重启或切换期间操作状态未决，未自动重放，请先只读核验实际结果。" });
+        writeRecord(doc, r);
+        recovered.push(clone(r));
       }
       return recovered;
-    }, context);
+    }, ctx);
   }
 
   async settlePendingForTicket(
-    ticketId: string, resultSummary: string,
-    options: { excludeKinds?: readonly ActionConfirmationKind[] } = {},
-    context: Context = BACKGROUND_CONTEXT,
+    ticketId: string, resultSummary: string, options: { excludeKinds?: readonly ActionConfirmationKind[] } = {}, ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<number> {
     const excluded = new Set(options.excludeKinds ?? []);
-    const openCardIds = new Set<string>();
-    const settledIds = new Set<string>();
+    const openCards = new Set<string>();
+    const settled = new Set<string>();
     await this.#commit(async (doc, tx) => {
       const uiDoc = await tx.doc(UiCardsDoc);
       const now = Date.now();
-      for (const record of iterRecords(doc)) {
-        const recTicket = "ticketId" in record.payload ? record.payload.ticketId : undefined;
-        if (recTicket !== ticketId || excluded.has(record.kind)) continue;
-        if (record.status === "denied" && record.executed && record.cardId) {
-          const card = uiDoc.cards?.[record.cardId];
-          if (card && (card.status === "ready" || card.status === "failed")) openCardIds.add(record.cardId);
+      for (const r of iterRecords(doc)) {
+        if ((!("ticketId" in r.payload) || r.payload.ticketId !== ticketId) || excluded.has(r.kind)) continue;
+        if (r.status === "denied" && r.executed && r.cardId) {
+          const card = uiDoc.cards?.[r.cardId];
+          if (card && (card.status === "ready" || card.status === "failed")) openCards.add(r.cardId);
           continue;
         }
-        if (!isPendingStatus(record.status) || record.executed || effectiveConfirmationEffect(record) !== "none") continue;
-        Object.assign(record, { status: "denied", resolvedAt: now, executed: true, effect: "confirmed" });
-        if (record.cardId) openCardIds.add(record.cardId);
-        settledIds.add(record.id);
-        writeRecord(doc, record as PendingActionConfirmation & JsonObject);
+        if (!isPending(r.status) || r.executed || effectiveConfirmationEffect(r) !== "none") continue;
+        Object.assign(r, { status: "denied", resolvedAt: now, executed: true, effect: "confirmed" });
+        if (r.cardId) openCards.add(r.cardId);
+        settled.add(r.id);
+        writeRecord(doc, r);
       }
-    }, context);
-    for (const cardId of openCardIds) await this.#uiCards.settle(cardId, { status: "cancelled", resultSummary });
-    return settledIds.size;
+    }, ctx);
+    for (const cardId of openCards) await this.#uiCards.settle(cardId, { status: "cancelled", resultSummary });
+    return settled.size;
   }
 
-  markExecuted(idOrCardId: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    return this.markOutcome(idOrCardId, "confirmed", undefined, context);
+  markExecuted(idOrCardId: string, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    return this.markOutcome(idOrCardId, "confirmed", undefined, ctx);
   }
 }

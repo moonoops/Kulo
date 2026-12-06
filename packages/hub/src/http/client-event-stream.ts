@@ -4,6 +4,7 @@ import { compact } from "../core/validation.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
 import { topicActivity } from "../topic-activity.js";
+import { SSE_HEADERS } from "./context.js";
 
 const REPLAY_FRAMES = 128;
 const REPLAY_BYTES = 2 * 1024 * 1024;
@@ -11,7 +12,6 @@ const IDLE_STREAMS = 32;
 const MAX_QUEUED = 8 * 1024 * 1024;
 const UNAVAILABLE = new Set(["topic_not_found", "topic_deleted", "project_not_found", "project_binding_pending"]);
 const GLOBAL = new Set<string>(["hub.topics", "hub.notification", "hub.voice", "hub.push_config_updated", "hub.cloud_p2p_updated"]);
-const SSE_HEADERS = { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-store, must-revalidate", "x-accel-buffering": "no", connection: "keep-alive" };
 
 type EventName =
   | "hub.topics" | "hub.notification" | "hub.voice" | "hub.push_config_updated" | "hub.cloud_p2p_updated"
@@ -29,11 +29,15 @@ export type PublishClientSnapshot = (
   options?: { fallbackToRoot?: boolean; isCurrent?: () => boolean },
 ) => Promise<void>;
 export const unavailableClientTopic = (error: unknown): boolean => error instanceof ProjectError && UNAVAILABLE.has(error.code);
+const sseEvent = (id: number, event: string, data: string): string => `id: ${id}\nevent: ${event}\ndata: ${data}\n\n`;
+const clearEntries = (c: Channel) => {
+  c.entries = [];
+  c.bytes = 0;
+};
 
 export function createClientSnapshotPublisher(
   hub: Pick<KuloHub, "getFullClientSnapshot" | "publishCurrentTopicView" | "getCurrentTicketBoard">,
-  getHubId: () => string,
-  getCluster: () => ClusterClientSummary | undefined,
+  getHubId: () => string, getCluster: () => ClusterClientSummary | undefined,
   getReadCursors: (principalId: string) => Record<string, number> | undefined,
 ): PublishClientSnapshot {
   return async (topicId, principalId, selectionVersion, emit, { fallbackToRoot, isCurrent = () => true } = {}) => {
@@ -62,8 +66,6 @@ export function createClientSnapshotPublisher(
   };
 }
 
-const sseEvent = (id: number, event: string, data: string): string => `id: ${id}\nevent: ${event}\ndata: ${data}\n\n`;
-
 export class ClientEventStream {
   readonly #channels = new Set<Channel>();
   readonly #clients = new Set<Client>();
@@ -84,16 +86,15 @@ export class ClientEventStream {
     if (this.#rev === rev) return;
     this.#rev = rev;
     for (const c of this.#channels) {
-      c.entries = [];
-      c.bytes = 0;
+      clearEntries(c);
       if (!c.clients.size) this.#channels.delete(c);
     }
   }
   #append(ch: Channel, value?: Payload): number {
     const id = ++this.#seq;
     if (value && value.bytes > REPLAY_BYTES) {
-      ch.entries = [{ id }];
-      ch.bytes = 0;
+      clearEntries(ch);
+      ch.entries.push({ id });
       return id;
     }
     ch.entries.push({ id, payload: value });
@@ -133,10 +134,13 @@ export class ClientEventStream {
       this.#publish(c, value);
     }
   }
-
-  get hasChannels(): boolean {
-    return this.#channels.size > 0;
+  #start(client: Client): void {
+    client.res.writeHead(200, SSE_HEADERS);
+    client.res.flushHeaders();
+    client.heartbeat = setInterval(() => this.#write(client, ": keepalive\n\n"), 20_000).unref();
   }
+
+  get hasChannels(): boolean { return this.#channels.size > 0; }
   hasTopicChannel = (topicId: string): boolean => [...this.#channels].some((c) => c.ready && c.topicId === topicId);
   broadcast(message: HubToClientMessage, data: string): void {
     const { type } = message;
@@ -149,12 +153,6 @@ export class ClientEventStream {
   }
   publishReadCursors(principalId: string, topicReadAt: Record<string, number>): void {
     this.#publishMatching("hub.read_cursors", () => JSON.stringify({ type: "hub.read_cursors", topicReadAt }), (c) => c.principalId === principalId);
-  }
-
-  #start(client: Client): void {
-    client.res.writeHead(200, SSE_HEADERS);
-    client.res.flushHeaders();
-    client.heartbeat = setInterval(() => this.#write(client, ": keepalive\n\n"), 20_000).unref();
   }
 
   async open(req: IncomingMessage, res: ServerResponse, url: URL, principalId: string, registerPresence?: () => () => void): Promise<void> {
@@ -211,11 +209,8 @@ export class ClientEventStream {
       await this.publishSnapshot(topicId, principalId, 0, (snapshot) => {
         this.#checkPrivacy();
         const pending = ch.entries;
-        ch.entries = [];
-        ch.bytes = 0;
-        ch.topicId = snapshot.activeTopicId;
-        ch.conversationId = snapshot.activeConversationId;
-        ch.ready = true;
+        clearEntries(ch);
+        Object.assign(ch, { topicId: snapshot.activeTopicId, conversationId: snapshot.activeConversationId, ready: true });
         this.#start(client);
         this.#write(client, sseEvent(this.#append(ch), "hub.snapshot", JSON.stringify(snapshot)));
         for (const e of pending) if (e.payload) this.#publish(ch, e.payload);

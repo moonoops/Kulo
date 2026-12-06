@@ -53,10 +53,7 @@ const compressSync = (raw: Buffer, enc: ResponseEncoding): Buffer =>
   enc === "br" ? zlib.brotliCompressSync(raw, brotliOpts(raw.byteLength)) : zlib.gzipSync(raw, { level: 6 });
 
 export function sendJson(res: http.ServerResponse, status: number, payload: unknown, extraHeaders?: Record<string, string>): void {
-  if (res.headersSent || res.writableEnded || res.destroyed) {
-    if (!res.writableEnded && !res.destroyed) res.end();
-    return;
-  }
+  if (res.headersSent || res.writableEnded || res.destroyed) return void (!res.writableEnded && !res.destroyed && res.end());
   const serialized = JSON.stringify(payload);
   const raw = serialized === undefined ? Buffer.alloc(0) : Buffer.from(serialized, "utf8");
   const headers: http.OutgoingHttpHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SEC_HEADERS, ...extraHeaders };
@@ -112,10 +109,7 @@ function pipeFile(filePath: string, res: http.ServerResponse, headers: http.Outg
 
 export const streamStaticFile = (filePath: string, res: http.ServerResponse, headers: http.OutgoingHttpHeaders): void => pipeFile(filePath, res, headers);
 const sameStat = (a: StatStamp, b: StatStamp) => a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
-const inside = (root: string, target: string) => {
-  const rel = path.relative(root, target);
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
-};
+const inside = (root: string, target: string) => !path.relative(root, target).startsWith("..") && !path.isAbsolute(path.relative(root, target));
 const safeRealpath = (p: string): string | null => {
   try {
     return fs.realpathSync(p);

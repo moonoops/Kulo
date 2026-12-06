@@ -1,14 +1,16 @@
+import type { IncomingMessage } from "node:http";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as P from "@kulo/protocol";
+import type { ApnsPushRuntime } from "../apns-runtime.js";
 import type { ChatMessageSource } from "../chat-submissions.js";
-import { compact, readNonEmptyString } from "../core/validation.js";
+import { compact, isRecord, readNonEmptyString } from "../core/validation.js";
 import type { DeliveryAck } from "../delivery-receipts.js";
 import { DeviceConnectionError } from "../device-helpers.js";
 import type { DeviceInterconnectionManager } from "../devices.js";
 import type { KuloHub } from "../hub.js";
 import { ProjectError } from "../projects.js";
-import type { PublishClientSnapshot } from "./client-event-stream.js";
-import { isJsonSyntaxError, type HubHttpRouteContext } from "./context.js";
+import type { ClientEventStream, PublishClientSnapshot } from "./client-event-stream.js";
+import { errMsg, isJsonSyntaxError, type HubHttpRouteContext } from "./context.js";
 
 const WATCH_FRAME_LIMIT = 8 * 1024 * 1024;
 const TOPIC_ACTIONS = new Set(["state.sync", "chat.send", "chat.abort", "chat.retry"]);
@@ -17,6 +19,9 @@ const HANDOVER_OK = new Set([
   "settings.assistant.subscribe", "settings.assistant.context", "chat.abort",
 ]);
 const TRANSIENT = new Set(["SQLITE_BUSY", "SQLITE_LOCKED", "EIO", "ENOSPC", "ECONNRESET", "EPIPE", "ETIMEDOUT", "EAI_AGAIN"]);
+const WATCH_METHODS: Record<string, string> = {
+  "/api/client/commands": "POST", "/api/client/events": "GET", "/api/tickets": "GET", "/api/mobile/presence": "POST",
+};
 
 type AckFrame = Extract<P.HubToClientMessage, { type: "hub.ack" }>;
 type ErrorFrame = Extract<P.HubToClientMessage, { type: "hub.error" }>;
@@ -59,7 +64,7 @@ export const clientCommandAck = (ref: CommandRef, receipt?: ClientCommandReceipt
 });
 
 export function clientCommandError(error: unknown, redact: (m: string) => string, ref?: CommandRef): ErrorFrame & { status: number; retryable: boolean } {
-  const rec = error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
+  const rec = isRecord(error) ? error : undefined;
   const code = typeof rec?.code === "string" ? rec.code : undefined;
   const declared = typeof rec?.status === "number" ? rec.status : undefined;
   const sqlite = typeof rec?.errcode === "number" ? rec.errcode & 0xff : undefined;
@@ -68,11 +73,10 @@ export function clientCommandError(error: unknown, redact: (m: string) => string
     sessionFailed || Boolean(code && TRANSIENT.has(code)) ||
     (code === "ERR_SQLITE_ERROR" && sqlite !== undefined && [5, 6, 10, 13].includes(sqlite))
   );
-  const status = declared !== undefined && Number.isInteger(declared) && declared >= 400 && declared <= 599
-    ? declared : transient ? 503 : 400;
+  const status = declared !== undefined && Number.isInteger(declared) && declared >= 400 && declared <= 599 ? declared : transient ? 503 : 400;
   return compact({
     type: "hub.error" as const, ...ref, code: code ?? (sessionFailed ? "session_failed" : undefined),
-    message: sessionFailed ? "本地会话存储连接异常，请重启 Kulo 后重试。" : redact(error instanceof Error ? error.message : String(error)),
+    message: sessionFailed ? "本地会话存储连接异常，请重启 Kulo 后重试。" : redact(errMsg(error)),
     status, retryable: status === 408 || status === 429 || status >= 500,
   });
 }
@@ -82,8 +86,7 @@ export function assertClientCommandAvailable(hub: CommandHub, action: P.ClientTo
 }
 
 export async function dispatchClientCommand(
-  hub: CommandHub,
-  devices: CommandDevices,
+  hub: CommandHub, devices: CommandDevices,
   session: {
     principalId: string; sourceDeviceKnown: boolean; selectedTopic: string;
     selectTopic: (s: Extract<P.ClientHttpCommand, { type: "topic.select" }>) => Promise<void>;
@@ -97,10 +100,7 @@ export async function dispatchClientCommand(
   if (!isLocal && !devices.isActivePairedPrincipal(principalId)) throw new DeviceConnectionError("设备互联已关闭或配对已失效。", 403);
   assertClientCommandAvailable(hub, msg.type);
   if (msg.type === "state.sync") return { topicId: (await session.syncState()) ?? selectedTopic };
-  if (msg.type === "client.presence") {
-    session.onPresence(msg);
-    return;
-  }
+  if (msg.type === "client.presence") return void session.onPresence(msg);
   if (msg.type === "topic.select") {
     const badVer = msg.selectionVersion !== undefined && (!Number.isSafeInteger(msg.selectionVersion) || msg.selectionVersion < 0);
     if (typeof msg.topicId !== "string" || !msg.topicId.trim() || badVer) throw new ProjectError(400, "invalid_topic_selection", "会话选择无效。");
@@ -124,49 +124,91 @@ export async function dispatchClientCommand(
   return { ...receipt, deduplicated: receipt.deduplicated || submitted };
 }
 
-export async function handleClientCommandRoute(
+export async function handleWatchClientRoutes(
   ctx: HubHttpRouteContext,
-  deps: { devices: CommandDevices; publishClientSnapshot: PublishClientSnapshot; onPresence: (p: string, m: P.ClientPresenceMessage) => void },
-  principalId: string,
+  deps: {
+    devices: DeviceInterconnectionManager;
+    clientEvents: Pick<ClientEventStream, "open" | "publishReadCursors">;
+    apnsRuntime: Pick<ApnsPushRuntime, "onTopicsRead" | "onDeviceForeground">;
+    publishClientSnapshot: PublishClientSnapshot;
+    transportRoute(req: IncomingMessage): P.ConnectionRoute | undefined;
+  },
 ): Promise<boolean> {
-  if (ctx.pathname !== "/api/client/commands" || ctx.req.method !== "POST") return false;
+  const expected = WATCH_METHODS[ctx.pathname];
+  if (!expected) return false;
+  let inCmd = false;
   let ref: CommandRef | undefined;
   try {
-    const body = await ctx.readJsonBody(ctx.req, WATCH_FRAME_LIMIT).catch((error) => {
-      throw isJsonSyntaxError(error) ? new ProjectError(400, "malformed_json", "Malformed JSON message") : error;
-    });
-    if (!body || typeof body !== "object" || Array.isArray(body) || typeof (body as { type?: unknown }).type !== "string") {
-      throw new ProjectError(400, "invalid_message", "Invalid client command envelope");
+    const { authority: a, parsedUrl, req, res } = ctx;
+    const principal = a.principalId;
+    if (!principal) throw new DeviceConnectionError("Unauthorized", 401, "unauthorized");
+    if (!a.isMobilePrincipal || a.authSource !== "bearer" || parsedUrl.searchParams.has("token") || !(a.isTrustedMobilePeer || a.isDirectLoopback)) {
+      throw new DeviceConnectionError("请使用已配对移动设备的客户端凭据。", 403, "mobile_client_required");
     }
-    const topic = ctx.parsedUrl.searchParams.get("topic")?.trim() || "root";
-    const command = body as P.ClientToHubMessage;
-    ref = clientCommandReference(command, topic);
-    if (!isSharedClientCommand(command)) throw new ProjectError(400, "unsupported_action", "当前中枢不支持此操作，请更新并重新启动中枢。");
-    const snapshots: SnapshotFrame[] = [];
-    const publish = async (topicId: string, version: number, fallbackToRoot = false) => {
-      await deps.publishClientSnapshot(topicId, principalId, version, (frame) => snapshots.push(frame), { fallbackToRoot });
-      return snapshots[0]?.activeTopicId;
-    };
-    const receipt = await dispatchClientCommand(ctx.hub, deps.devices, {
-      principalId, sourceDeviceKnown: true, selectedTopic: topic,
-      selectTopic: async (msg) => {
-        await publish(msg.topicId, msg.selectionVersion ?? 1);
-      },
-      syncState: () => publish(topic, 0, true),
-      onPresence: (msg) => deps.onPresence(principalId, msg),
-    }, command);
-    const ack = clientCommandAck(ref, receipt);
-    const snapshot = snapshots[0];
-    const response: P.ClientHttpCommandSuccess = { ok: true, ack, events: [...snapshots, ack] };
-    if (snapshot) {
-      const bytes = Buffer.byteLength(JSON.stringify(response));
-      if (bytes > WATCH_FRAME_LIMIT) response.events = [ack];
-      else if (bytes + Buffer.byteLength(JSON.stringify(snapshot)) + ',"snapshot":'.length <= WATCH_FRAME_LIMIT) response.snapshot = snapshot;
+    if (req.method !== expected) {
+      res.setHeader("Allow", expected);
+      throw new DeviceConnectionError("不支持此请求方法。", 405, "method_not_allowed");
     }
-    ctx.sendJson(ctx.res, 200, response);
+    const { devices, clientEvents, apnsRuntime, publishClientSnapshot } = deps;
+    const route = deps.transportRoute(req);
+    if (ctx.pathname === "/api/client/commands") {
+      inCmd = true;
+      const body = await ctx.readJsonBody(req, WATCH_FRAME_LIMIT).catch((error) => {
+        throw isJsonSyntaxError(error) ? new ProjectError(400, "malformed_json", "Malformed JSON message") : error;
+      });
+      if (!isRecord(body) || typeof body.type !== "string") throw new ProjectError(400, "invalid_message", "Invalid client command envelope");
+      const topic = parsedUrl.searchParams.get("topic")?.trim() || "root";
+      const command = body as unknown as P.ClientToHubMessage;
+      ref = clientCommandReference(command, topic);
+      if (!isSharedClientCommand(command)) throw new ProjectError(400, "unsupported_action", "当前中枢不支持此操作，请更新并重新启动中枢。");
+      const snapshots: SnapshotFrame[] = [];
+      const publish = async (topicId: string, version: number, fallbackToRoot = false) => {
+        await publishClientSnapshot(topicId, principal, version, (frame) => snapshots.push(frame), { fallbackToRoot });
+        return snapshots[0]?.activeTopicId;
+      };
+      const receipt = await dispatchClientCommand(ctx.hub, devices, {
+        principalId: principal, sourceDeviceKnown: true, selectedTopic: topic,
+        selectTopic: async (msg) => { await publish(msg.topicId, msg.selectionVersion ?? 1); },
+        syncState: () => publish(topic, 0, true),
+        onPresence: (msg) => {
+          if (devices.mobilePresence.setPresence(principal, msg.state, msg.activeTopicId, msg.seq, route) && msg.state === "foreground") {
+            apnsRuntime.onDeviceForeground(principal);
+          }
+        },
+      }, command);
+      const ack = clientCommandAck(ref, receipt);
+      const snapshot = snapshots[0];
+      const response: P.ClientHttpCommandSuccess = { ok: true, ack, events: [...snapshots, ack] };
+      if (snapshot) {
+        const bytes = Buffer.byteLength(JSON.stringify(response));
+        if (bytes > WATCH_FRAME_LIMIT) response.events = [ack];
+        else if (bytes + Buffer.byteLength(JSON.stringify(snapshot)) + ',"snapshot":'.length <= WATCH_FRAME_LIMIT) response.snapshot = snapshot;
+      }
+      ctx.sendJson(res, 200, response);
+    } else if (ctx.pathname === "/api/client/events") {
+      await clientEvents.open(req, res, parsedUrl, principal, () => {
+        const init = parsedUrl.searchParams.get("presence") === "foreground" ? "foreground" : "background";
+        const conn = devices.mobilePresence.openConnection(principal, init, parsedUrl.searchParams.get("topic") ?? undefined, route);
+        return () => conn.close();
+      });
+    } else if (ctx.pathname === "/api/tickets") {
+      ctx.sendJson(res, 200, ctx.hub.getCurrentTicketBoard() satisfies P.ClientTicketBoardResponse);
+    } else {
+      const body = await ctx.readJsonObject(req);
+      const { topicReadAt, advancedTopicIds, readCursorDeviceIds } = devices.mobilePresence.report(principal, body, route);
+      if (body.presence === "foreground") apnsRuntime.onDeviceForeground(principal);
+      if (advancedTopicIds.length) {
+        for (const peerId of readCursorDeviceIds) clientEvents.publishReadCursors(peerId, devices.mobilePresence.readCursors(peerId));
+        apnsRuntime.onTopicsRead(principal, advancedTopicIds);
+      }
+      ctx.sendJson(res, 200, { ok: true, topicReadAt } satisfies P.MobilePresenceResponse);
+    }
   } catch (error) {
-    const frame = clientCommandError(error, (t) => ctx.hub.connectionManager.redact(t), ref);
-    ctx.sendJson(ctx.res, frame.status, { ...frame, error: frame.message, code: frame.code ?? "command_failed" } satisfies P.ClientHttpError);
+    const frame = clientCommandError(error, (m) => ctx.hub.connectionManager.redact(m), inCmd ? ref : undefined);
+    const body = inCmd
+      ? { ...frame, error: frame.message, code: frame.code ?? "command_failed" }
+      : { error: frame.message, code: frame.code ?? "invalid_request", message: frame.message, retryable: frame.retryable };
+    ctx.sendJson(ctx.res, frame.status, body satisfies P.ClientHttpError);
   }
   return true;
 }

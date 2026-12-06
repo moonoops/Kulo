@@ -1,4 +1,3 @@
-import { timingSafeEqual } from "node:crypto";
 import type http from "node:http";
 import { URL } from "node:url";
 import * as E from "@kulo/env";
@@ -15,14 +14,16 @@ import { PublicEndpointsService } from "../public-endpoints.js";
 import { RelayHubBridge } from "../relay-bridge.js";
 import type { KuloHubServerOptions } from "../server.js";
 import { isTicketUnfinished } from "../state.js";
-import { hasProxyForwardingHeaders, isDirectLocalHttpRequest, resolveHttpRequestOrigin, resolveHubRequestAuthority } from "./authority.js";
-import { onResponseClosed } from "./context.js";
+import {
+  hasProxyForwardingHeaders, isDirectLocalHttpRequest, isLoopbackSocketAddress,
+  matchSecret, resolveHttpRequestOrigin, resolveHubRequestAuthority,
+} from "./authority.js";
+import { errMsg, onResponseClosed } from "./context.js";
 import * as clusterRoutes from "./devices-cluster-routes.js";
 import type { DeviceSshRuntime } from "./device-ssh-routes.js";
 
 const NON_RETRYABLE = new Set(["connector_closed", "connector_not_built", "connector_listener_state_invalid", "connector_listener_changed"]);
 const REMOTE_ACTIVE = new Set(["running", "queued", "blocked", "pausing", "waiting"]);
-const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface HubServerState {
   host: string; port: number; closing: boolean; sshRuntime?: DeviceSshRuntime;
@@ -50,21 +51,20 @@ export function createClusterServerRuntime(
   const buildTopology = (origin = localOrigin()) => devices.buildClusterTopology(state.port, origin);
   const reportPublicError = (e: unknown) => console.error("[PublicAccess]", hub.connectionManager.redact(String(e)));
 
-  const ensurePrimaryClusterKeys = async (): Promise<E.ClusterNodeKeyMaterial> => (clusterKeys ??= await ensureLocalClusterKeys({
+  const ensurePrimaryClusterKeys = async () => (clusterKeys ??= await ensureLocalClusterKeys({
     dataDir: clusterPaths.dataDir, hubStateDir: clusterPaths.hubStateDir,
     standbyDir: clusterPaths.standbyDir, keyStore: serverOptions.clusterKeyStore,
   }));
 
   const persistPrimaryClusterMembership = (origin = localOrigin(), topology?: P.ClusterTopology) => {
     if (!isClusterActive() || devices.localNodeId === "local") return;
-    const hubs = topology?.hubs ?? buildTopology(origin).hubs;
     const selfRec = devices.getSelfDeviceRecord();
     try {
       E.saveClusterMembership(clusterPaths.clusterMembershipPath, compact({
         version: 1 as const, hubId: devices.hubId, nodeId: devices.localNodeId, myRole: "primary" as const,
         epoch: devices.clusterEpoch, primaryNodeId: devices.primaryNodeId, preferredPrimaryNodeId: devices.preferredPrimaryNodeId,
         selfTokens: selfRec?.syncToken ? { envToken: selfRec.envToken, clientToken: selfRec.clientToken, syncToken: selfRec.syncToken } : undefined,
-        hubs, updatedAt: Date.now(),
+        hubs: topology?.hubs ?? buildTopology(origin).hubs, updatedAt: Date.now(),
       }));
     } catch (error) {
       console.error("[Cluster] persist cluster-membership failed:", errMsg(error));
@@ -72,9 +72,9 @@ export function createClusterServerRuntime(
   };
 
   const clusterSync = new ClusterSyncService({
-    stateDir: hub.config.stateDir, getHubId: () => devices.hubId, getPrimaryNodeId: () => devices.primaryNodeId,
-    getClusterEpoch: () => devices.clusterEpoch, hasRemoteStandbys: () => devices.hasRemoteStandbys(),
-    getEffectiveIdentityDir: () => hub.getEffectiveIdentityDir(),
+    stateDir: hub.config.stateDir, getHubId: () => devices.hubId,
+    getPrimaryNodeId: () => devices.primaryNodeId, getClusterEpoch: () => devices.clusterEpoch,
+    hasRemoteStandbys: () => devices.hasRemoteStandbys(), getEffectiveIdentityDir: () => hub.getEffectiveIdentityDir(),
     backupSqliteDb: (name, dest) => hub.backupSyncSqlite(name, dest),
     getBuiltinMemoryMeta: () => hub.memoryRuntime.builtinMemory.getClusterMeta(),
     getHealthMeta: () => hub.appleHealth.getClusterMeta(),
@@ -83,18 +83,14 @@ export function createClusterServerRuntime(
       if (!clusterKeys) throw new ClusterSyncHttpError(503, "cluster_keys_unavailable", "主机同步密钥尚未就绪。");
       return clusterKeys;
     },
-    resolveStandbyPublicKey: (nodeId) => devices.getStandbyRecord(nodeId)?.standbyPublicKey,
+    resolveStandbyPublicKey: (id) => devices.getStandbyRecord(id)?.standbyPublicKey,
     notifySyncAvailable: (generation, vaultRevision) => {
-      for (const s of devices.listRemoteStandbys()) {
-        hub.envManager.notifySyncAvailable(s.id, {
-          epoch: devices.clusterEpoch, generation, dbRevision: generation, ledgerRevision: generation,
-          vaultRevision, filesRevision: generation, uploadsRevision: generation,
-        });
-      }
+      const p = { epoch: devices.clusterEpoch, generation, dbRevision: generation, ledgerRevision: generation, vaultRevision, filesRevision: generation, uploadsRevision: generation };
+      for (const s of devices.listRemoteStandbys()) hub.envManager.notifySyncAvailable(s.id, p);
     },
     ...compact({ debounceMs: serverOptions.clusterSyncDebounceMs, maxDelayMs: serverOptions.clusterSyncMaxDelayMs }),
   });
-  hub.setOnClusterDirty((kind, dirtyOpts) => clusterSync.markDirty(kind, dirtyOpts), () => devices.hasRemoteStandbys());
+  hub.setOnClusterDirty((kind, opts) => clusterSync.markDirty(kind, opts), () => devices.hasRemoteStandbys());
   devices.setOnWrite(() => clusterSync.markDirty("files"));
   hub.setClusterCloseHook(() => clusterSync.close());
 
@@ -122,9 +118,7 @@ export function createClusterServerRuntime(
     clearTimeout(restoreTimer);
     restoreTimer = undefined;
     return mobileConnector.ensure()
-      .then(() => {
-        restoreAttempt = 0;
-      })
+      .then(() => { restoreAttempt = 0; })
       .catch((error: unknown) => {
         if (!shouldRunMobileConnector()) return;
         const code = error instanceof DeviceConnectionError ? error.code : undefined;
@@ -192,12 +186,12 @@ export function createClusterServerRuntime(
     },
     onSyncStatus: (envId, status) => {
       devices.updateStandbySyncStatus(envId, status);
-      const clearTarget = hub.memoryRuntime.builtinMemory.getClusterMeta().clearTargetEpoch;
-      const confirmed = devices.hasRemoteStandbys() && devices.listRemoteStandbys().every((s) => {
+      const target = hub.memoryRuntime.builtinMemory.getClusterMeta().clearTargetEpoch;
+      const ok = devices.hasRemoteStandbys() && devices.listRemoteStandbys().every((s) => {
         const st = devices.getStandbySyncStatus(s.id);
-        return st?.state === "synced" && st.syncedGeneration !== undefined && clusterSync.getClearEpochForGeneration(st.syncedGeneration) >= clearTarget;
+        return st?.state === "synced" && st.syncedGeneration !== undefined && clusterSync.getClearEpochForGeneration(st.syncedGeneration) >= target;
       });
-      if (confirmed) hub.memoryRuntime.builtinMemory.setReplicaClearConfirmed(true);
+      if (ok) hub.memoryRuntime.builtinMemory.setReplicaClearConfirmed(true);
     },
     onPeerRegistered: (envId, descriptor) => {
       devices.observeRegisteredEnv(descriptor);
@@ -211,13 +205,12 @@ export function createClusterServerRuntime(
     onRelayStatus: (id, report) => publicEndpoints.onRelayStatus(id, report),
   });
 
-  const buildClusterClientSummary = (): P.ClusterClientSummary | undefined =>
-    !isClusterActive() ? undefined : {
-      hubId: devices.hubId, epoch: devices.clusterEpoch, primaryNodeId: devices.primaryNodeId,
-      preferredPrimaryNodeId: devices.preferredPrimaryNodeId,
-      isPreferredPrimary: devices.primaryNodeId === devices.preferredPrimaryNodeId,
-      standbyCount: devices.listRemoteStandbys().length,
-    };
+  const buildClusterClientSummary = (): P.ClusterClientSummary | undefined => !isClusterActive() ? undefined : {
+    hubId: devices.hubId, epoch: devices.clusterEpoch, primaryNodeId: devices.primaryNodeId,
+    preferredPrimaryNodeId: devices.preferredPrimaryNodeId,
+    isPreferredPrimary: devices.primaryNodeId === devices.preferredPrimaryNodeId,
+    standbyCount: devices.listRemoteStandbys().length,
+  };
 
   const fenceMonitor = new ClusterFenceMonitor(compact({
     getHubId: () => devices.hubId, getLocalNodeId: () => devices.localNodeId, getLocalEpoch: () => devices.clusterEpoch,
@@ -228,8 +221,8 @@ export function createClusterServerRuntime(
       if (state.closing || !roleTransitions.canJoin) return;
       const primaryNodeId = status.primaryNodeId ?? status.nodeId;
       const demotion = clusterRoutes.preparePrimaryDemotion({
-        devices, hub, roleTransitions, clusterPaths, topology: buildTopology(),
-        epoch: status.epoch, primaryNodeId, preferredPrimaryNodeId: status.preferredPrimaryNodeId ?? devices.preferredPrimaryNodeId,
+        devices, hub, roleTransitions, clusterPaths, topology: buildTopology(), epoch: status.epoch, primaryNodeId,
+        preferredPrimaryNodeId: status.preferredPrimaryNodeId ?? devices.preferredPrimaryNodeId,
         primaryUrl: activePrimaryUrl, peerRootDir: serverOptions.peerRootDir,
       });
       if (!demotion) return;
@@ -249,10 +242,7 @@ export function createClusterServerRuntime(
 
   const isMobileConnector = (req: http.IncomingMessage): boolean => {
     const supplied = req.headers["x-kulo-connector"] ?? req.headers["x-moco-connector"];
-    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") || typeof supplied !== "string") return false;
-    const actual = Buffer.from(supplied);
-    const expected = Buffer.from(mobileConnector.token);
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
+    return isLoopbackSocketAddress(req.socket.remoteAddress) && typeof supplied === "string" && matchSecret(supplied, mobileConnector.token);
   };
   const requireMobileConnector = (req: http.IncomingMessage) => {
     if (!isMobileConnector(req)) throw new DeviceConnectionError("请通过手机安全连接入口访问。", 403, "mobile_tls_required");
@@ -282,27 +272,35 @@ export function createClusterServerRuntime(
     return auth;
   };
 
-  const publicDeviceView = (id: string, manage: boolean, origin?: string) => {
-    const view = rawDeviceView(origin, id);
+  const buildView = (id: string, p: { manage: boolean; known: boolean; canManageHub: boolean; canManageStandby: boolean; origin?: string }) => {
+    const view = rawDeviceView(p.origin, id);
     const cards = view.devices.map((device) => {
       const status = publicEndpoints.getNodeStatus(device.id, view);
-      if (!manage) {
+      if (!p.manage) {
         delete status.detectedPublicIps;
         if (status.state === "disabled") delete status.effectiveOrigin;
       }
       return { ...device, publicAccessStatus: status };
     });
-    return compact({ ...view, devices: cards, discoverableRelays: manage ? publicEndpoints.discoverableRelays(view) : undefined });
+    return {
+      ...compact({ ...view, devices: cards, discoverableRelays: p.manage ? publicEndpoints.discoverableRelays(view) : undefined }),
+      currentDeviceKnown: p.known, canSwitchRole: roleTransitions.canJoin && devices.isLocalPrincipal(id) && p.known,
+      canManageHub: p.canManageHub, canManageStandby: p.canManageStandby, canManagePublicAccess: p.manage,
+    };
   };
   const deviceView = (req: http.IncomingMessage, url: URL) => {
-    const auth = requestAuthority(req, url);
-    const id = auth.principalId ?? devices.localNodeId;
-    const currentDeviceKnown = !devices.isLocalPrincipal(id) || isDirectLocalHttpRequest(req);
-    return {
-      ...publicDeviceView(id, auth.canManagePublicAccess, requestOrigin(req)),
-      currentDeviceKnown, canSwitchRole: roleTransitions.canJoin && devices.isLocalPrincipal(id) && currentDeviceKnown,
-      canManageHub: auth.canManageDevices, canManageStandby: auth.canManageStandby, canManagePublicAccess: auth.canManagePublicAccess,
-    };
+    const a = requestAuthority(req, url);
+    const id = a.principalId ?? devices.localNodeId;
+    return buildView(id, {
+      manage: a.canManagePublicAccess, known: !devices.isLocalPrincipal(id) || isDirectLocalHttpRequest(req),
+      canManageHub: a.canManageDevices, canManageStandby: a.canManageStandby, origin: requestOrigin(req),
+    });
+  };
+  const controllerView = (clientId?: string) => {
+    const id = state.resolvePrincipalForClient(clientId);
+    const hasControl = devices.isLocalPrincipal(id) || devices.isActivePairedPrincipal(id);
+    const desktop = hasControl && !devices.isSshPrincipal(id) && !devices.isMobilePrincipal(id);
+    return buildView(id, { manage: desktop, known: true, canManageHub: hasControl, canManageStandby: desktop });
   };
 
   type BoardTicket = Awaited<ReturnType<KuloHub["getBoardSnapshot"]>>["tickets"][number];
@@ -380,16 +378,6 @@ export function createClusterServerRuntime(
     return roleTransitions.join(input, () => guardJoin(force), id, rootDir);
   };
 
-  const controllerView = (clientId?: string) => {
-    const principal = state.resolvePrincipalForClient(clientId);
-    const isLocal = devices.isLocalPrincipal(principal);
-    const hasControl = isLocal || devices.isActivePairedPrincipal(principal);
-    const desktop = hasControl && !devices.isSshPrincipal(principal) && !devices.isMobilePrincipal(principal);
-    return {
-      ...publicDeviceView(principal, desktop), currentDeviceKnown: true,
-      canSwitchRole: roleTransitions.canJoin && isLocal, canManageHub: hasControl, canManageStandby: desktop, canManagePublicAccess: desktop,
-    };
-  };
   hub.bindDeviceController({
     view: controllerView,
     setEnabled: async (enabled, force = false, cid) => {
@@ -404,8 +392,8 @@ export function createClusterServerRuntime(
       if (!devices.enabled) await applyInterconnectionEnabled(true, false, false);
       const targetUrl = hubUrl?.trim() || rawDeviceView().hubUrls[0];
       if (!targetUrl) throw new DeviceConnectionError("未找到其他设备可访问的本机网络地址。");
-      const { invitation } = devices.createInvitation({ hubUrl: targetUrl, name });
-      return { id: invitation.id, deviceId: invitation.deviceId, hubUrl: targetUrl, expiresAt: invitation.expiresAt };
+      const { id, deviceId, expiresAt } = devices.createInvitation({ hubUrl: targetUrl, name }).invitation;
+      return { id, deviceId, hubUrl: targetUrl, expiresAt };
     },
     inspectSshCredential: (id) => state.sshRuntime!.inspectSshCredential(id),
     addSsh: (req) => state.sshRuntime!.addSshFromController(req),
