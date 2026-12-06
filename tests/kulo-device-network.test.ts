@@ -1,183 +1,338 @@
+import fs from "node:fs";
 import type os from "node:os";
-import { describe, expect, it, vi } from "vitest";
-import { createDeviceIpCollector, fallbackNetworkInterfaces, parseDarwinNetworkInterfaces, parseLinuxNetworkInterfaces, parseWindowsNetworkInterfaces, selectDeviceNetworkIps } from "../packages/env/src/device-network.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as envMod from "@kulo/env";
+import { filterDeviceIps, normalizeDeviceIp, type DeviceSystemInfo } from "@kulo/protocol";
+import {
+  createDeviceIpCollector as mkCol, fallbackNetworkInterfaces as fbIfs,
+  parseDarwinNetworkInterfaces as parseDar, parseLinuxNetworkInterfaces as parseLin,
+  parseWindowsNetworkInterfaces as parseWin, selectDeviceNetworkIps as selIps,
+} from "../packages/env/src/device-network.js";
+import { DeviceInterconnectionManager, parseDeviceInfo } from "../packages/hub/src/devices.js";
+import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
+import {
+  fetchVertexPublicModels as fetchV, parseVertexModelLifecycle as parseLife,
+  parseVertexPreviewModels as parsePrev, vertexPreviewDocumentUrls as prevUrls,
+} from "../packages/hub/src/vertex-public-catalog.js";
+import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import { stubEnv, useTempDir } from "./helpers/temp-env.js";
+import {
+  vertexLifecycleHtml as lifeHtml, vertexPreviewDetailHtml as detHtml,
+  vertexPreviewOverviewHtml as ovHtml, vertexPublicCatalogDocuments as catDocs,
+} from "./helpers/vertex-public-catalog.js";
 
-const darwin = `en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-  inet 10.0.0.10 netmask 0xffffff00
-  inet6 fe80::123%en0 prefixlen 64 secured
-  inet6 2001:db8:10:1::99 prefixlen 64 autoconf temporary
-  inet6 2001:db8:10:1::98 prefixlen 64 dynamic
-  inet6 2001:db8:10:1::10 prefixlen 64 autoconf secured
-  inet6 fd00:db8:1::10 prefixlen 64 autoconf secured
-  inet6 2001:db8:10:2::10 prefixlen 64 deprecated
-  inet6 2001:db8:10:3::10 prefixlen 64 tentative
-  status: active
-en8: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-  inet 10.0.0.20 netmask 0xffffff00
-  inet6 2001:db8:10:1::20 prefixlen 64 autoconf secured
-  status: active
-en9: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-  inet 192.168.9.10 netmask 0xffffff00
-  status: inactive
-awdl0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-  inet6 fd00:db8:1::40 prefixlen 64
-  status: active
-utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 4000
-  inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffe0000
-  inet6 fd00:6152::1 prefixlen 64
-utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
-  inet 100.100.1.10 --> 100.100.1.10 netmask 0xffffffff
-  inet6 fd7a:115c:a1e0::10 prefixlen 48
-  inet6 fe80::5%utun5 prefixlen 64
-utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
-  inet 100.70.1.9 --> 100.70.1.9 netmask 0xffffffff
-`;
+const V = "2001:db8:";
+const TS = "fd7a:115c:a1e0:";
+const P2P = "8051<UP,POINTOPOINT,RUNNING,MULTICAST>";
+const i4 = (ip: string, m = "0xffffff00") => `inet ${ip} netmask ${m}`;
+const i6 = (ip: string, f = "autoconf secured", p = 64) => `inet6 ${ip} prefixlen ${p}${f ? ` ${f}` : ""}`;
+const p2p4 = (ip: string, m = "0xffffffff") => `inet ${ip} --> ${ip} netmask ${m}`;
+const darIf = (n: string, lns: string[], mtu = 1500, fl = "8863<UP,BROADCAST,RUNNING,MULTICAST>") =>
+  `${n}: flags=${fl} mtu ${mtu}\n${lns.map((l) => `  ${l}`).join("\n")}`;
 
-function nodeAddress(address: string): os.NetworkInterfaceInfo {
-  return { address, netmask: "", family: address.includes(":") ? "IPv6" : "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: `${address}/${address.includes(":") ? 64 : 24}`, ...(address.includes(":") ? { scopeid: 0 } : {}) } as os.NetworkInterfaceInfo;
-}
+const darwin = [
+  darIf("en0", [
+    i4("10.0.0.10"), i6("fe80::123%en0", "secured"), i6(`${V}10:1::99`, "autoconf temporary"),
+    i6(`${V}10:1::98`, "dynamic"), i6(`${V}10:1::10`), i6("fd00:db8:1::10"),
+    i6(`${V}10:2::10`, "deprecated"), i6(`${V}10:3::10`, "tentative"), "status: active",
+  ]),
+  darIf("en8", [i4("10.0.0.20"), i6(`${V}10:1::20`), "status: active"]),
+  darIf("en9", [i4("192.168.9.10"), "status: inactive"]),
+  darIf("awdl0", [i6("fd00:db8:1::40", ""), "status: active"]),
+  darIf("utun4", [p2p4("198.18.0.1", "0xfffe0000"), i6("fd00:6152::1", "")], 4000, P2P),
+  darIf("utun5", [p2p4("100.100.1.10"), i6(`${TS}:10`, "", 48), i6("fe80::5%utun5", "")], 1280, P2P),
+  darIf("utun6", [p2p4("100.70.1.9")], 1280, P2P),
+].join("\n");
 
-describe("device network address collection", () => {
-  it("keeps active Darwin LAN and Tailscale addresses without helper/proxy or temporary addresses", () => {
-    expect(selectDeviceNetworkIps(parseDarwinNetworkInterfaces(darwin))).toEqual([
-      "10.0.0.10", "2001:db8:10:1::10", "fd00:db8:1::10", "10.0.0.20", "2001:db8:10:1::20", "100.100.1.10", "fd7a:115c:a1e0::10",
+const ifAddr = (address: string): os.NetworkInterfaceInfo => {
+  const v6 = address.includes(":");
+  return {
+    address, netmask: "", family: v6 ? "IPv6" : "IPv4", mac: "00:00:00:00:00:00",
+    internal: false, cidr: `${address}/${v6 ? 64 : 24}`, ...(v6 ? { scopeid: 0 } : {}),
+  } as os.NetworkInterfaceInfo;
+};
+const lin = (ifname: string, addr_info: unknown[] = [], x: Record<string, unknown> = {}) =>
+  ({ ifname, link_type: "ether", flags: ["UP", "LOWER_UP"], operstate: "UP", addr_info, ...x });
+const linUp = (n: string, a: unknown[] = [], x: Record<string, unknown> = {}) =>
+  lin(n, a, { flags: ["UP"], operstate: undefined, ...x });
+const la = (local: string, prefixlen = 64, x: Record<string, unknown> = {}) => ({ local, prefixlen, ...x });
+const ad = (name: string, index: number, physical: boolean, up: boolean, description?: string) =>
+  ({ name, index, physical, up, ...(description ? { description } : {}) });
+const wa = (index: number, address: string, x: Record<string, unknown> = {}) => ({
+  index, address, prefixLength: address.includes(":") ? 64 : 24,
+  state: "Preferred", suffixOrigin: "Manual", skipAsSource: false, ...x,
+});
+const devInfo = (ips: string[]): DeviceSystemInfo =>
+  ({ hostname: "test-mac", platform: "darwin", arch: "arm64", release: "t", cpu: "t", memoryBytes: 8e9, ips });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("shareable device IP addresses", () => {
+  it("retains LAN/Tailscale IPv4 and global/ULA IPv6 and deduplicates IPv6", () => {
+    const ok = ["10.0.0.10", "172.16.3.4", "192.168.1.2", "100.100.1.10", `${V}10:1::1`, "fd00:db8:1::1", `${TS}:10`];
+    expect(ok.map(normalizeDeviceIp)).toEqual(ok);
+    const raw = ["FD7A:115C:A1E0:0000:0000:0000:0000:0010", `${TS}:10`, "10.0.0.10", "10.0.0.10", "fe80::1"];
+    expect(filterDeviceIps(raw)).toEqual([`${TS}:10`, "10.0.0.10"]);
+  });
+
+  it.each([
+    "127.0.0.1", "0.0.0.0", "169.254.1.2", "198.18.0.1", "198.19.255.1", "224.0.0.1",
+    "255.255.255.255", "256.1.1.1", "::", "::1", "fe80::1", "fe90::1", "febf::1",
+    "ff02::1", "fec0::1", "fe80::1%en0", "::ffff:127.0.0.1", "not-an-ip", "fd00:::1", "fd00::1/path",
+  ])("excludes non-shareable %s", (ip) => expect(normalizeDeviceIp(ip)).toBeUndefined());
+});
+
+describe("device network collection & filtered view", () => {
+  it.each([
+    ["Darwin LAN+TS", darwin, [
+      "10.0.0.10", `${V}10:1::10`, "fd00:db8:1::10", "10.0.0.20", `${V}10:1::20`, "100.100.1.10", `${TS}:10`,
+    ]],
+    ["Darwin v6", darIf("en0", [
+      i6(`${V}1::1`, "secured"), i6(`${V}2::1`, "detached"), i6(`${V}3::1`, "duplicated"), "status: active",
+    ]), [`${V}1::1`]],
+    ["Darwin bridge", [
+      darIf("en0", ["status: active"]),
+      darIf("bridge0", ["member: en0 flags=3<LEARNING,DISCOVER>", i4("192.168.20.1"), "status: active"]),
+      darIf("bridge100", ["member: vmenet0 flags=3<LEARNING,DISCOVER>", i4("192.168.64.1"), "status: active"]),
+    ].join("\n"), ["192.168.20.1"]],
+    ["Darwin temp v6", darIf("en0", [
+      i6(`${V}1::1`, "autoconf temporary"), i6(`${V}1::2`, "autoconf temporary"),
+      i6(`${V}1::3`, "autoconf secured deprecated"), "status: active",
+    ]), [`${V}1::1`]],
+  ] as const)("parses %s", (_l, raw, exp) => expect(selIps(parseDar(raw))).toEqual([...exp]));
+
+  it.each([
+    ["Linux flags+TS", [
+      lin("enp2s0", [
+        la("192.168.1.4", 24), la(`${V}1::4`, 64, { mngtmpaddr: true, flags: ["mngtmpaddr", "stable-privacy"] }),
+        la(`${V}1::5`, 64, { temporary: true }), la(`${V}2::4`, 64, { deprecated: true }),
+        la(`${V}3::4`, 64, { preferred_life_time: 0 }), la(`${V}4::4`, 64, { tentative: true }),
+        la(`${V}5::4`, 64, { dadfailed: true }), la("fd00:db8::4"),
+      ], { ifindex: 2 }),
+      linUp("docker0", [la("172.17.0.1", 16)]),
+      linUp("veth123", [la("10.1.0.2", 24)], { linkinfo: { info_kind: "veth" } }),
+      linUp("wg0", [la("10.50.0.2", 24)], { link_type: "none", linkinfo: { info_kind: "wireguard" } }),
+      lin("tailscale0", [la("100.100.1.4", 32), la(`${TS}:4`, 128)], {
+        link_type: "none", flags: ["UP", "POINTOPOINT"], operstate: "UNKNOWN",
+      }),
+      lin("eth9", [la("10.99.0.2", 24)], { flags: ["UP"], operstate: "DOWN" }),
+    ], ["192.168.1.4", `${V}1::4`, "fd00:db8::4", "100.100.1.4", `${TS}:4`]],
+    ["Linux phys bridge", [
+      linUp("br0", [la("192.168.20.1", 24)], { ifindex: 5, linkinfo: { info_kind: "bridge" } }),
+      linUp("enp3s0", [], { master: "br0" }),
+      linUp("br1", [la("192.168.30.1", 24)], { linkinfo: { info_kind: "bridge" } }),
+    ], ["192.168.20.1"]],
+    ["Linux container", [
+      lin("eth0", [la("172.20.0.2", 16)], { linkinfo: { info_kind: "veth" } }),
+      lin("veth123", [la("172.20.0.1", 16)], { linkinfo: { info_kind: "veth" } }),
+    ], ["172.20.0.2"]],
+    ["Linux VM bridge", [
+      lin("br0", [la("192.168.64.1", 24)], { ifindex: 5, linkinfo: { info_kind: "bridge" } }),
+      lin("enp3s0", [], { flags: ["UP"], operstate: "DOWN", master: "br0" }),
+      lin("tap0", [], { master: "br0", linkinfo: { info_kind: "tun" } }),
+      lin("veth123", [], { master: "br0", linkinfo: { info_kind: "veth" } }),
+    ], []],
+  ] as const)("parses %s", (_l, data, exp) => expect(selIps(parseLin(JSON.stringify(data)))).toEqual([...exp]));
+
+  it("parses Windows, handles fallback/cache/errors, and filters device views", () => {
+    const tmp = {
+      adapters: [ad("Ethernet", 1, true, true)],
+      addresses: [wa(1, `${V}1::1`, { suffixOrigin: "Random" }), wa(1, `${V}1::2`, { suffixOrigin: "Random" })],
+    };
+    const full = {
+      adapters: [
+        ad("Wi-Fi", 5, true, true), ad("Ethernet 2", 6, true, false),
+        ad("vEthernet (Default Switch)", 7, false, true), ad("Tailscale", 8, false, true, "Tailscale Tunnel"),
+      ],
+      addresses: [
+        wa(5, "192.168.1.5", { suffixOrigin: "Dhcp" }), wa(5, `${V}1::5`, { suffixOrigin: "Link" }),
+        wa(5, `${V}1::6`, { suffixOrigin: "Random" }), wa(5, "fd00::5", { state: "Deprecated" }),
+        wa(5, "fd01::5", { skipAsSource: true }), wa(6, "10.0.0.6", { suffixOrigin: "Dhcp" }),
+        wa(7, "172.20.0.1"), wa(8, "100.100.1.5", { prefixLength: 32 }), wa(8, `${TS}:5`, { prefixLength: 128 }),
+      ],
+    };
+    const snap = {
+      en0: [ifAddr("10.0.0.5"), ifAddr("fe80::1"), ifAddr(`${V}1::5`), ifAddr(`${V}1::6`)],
+      awdl0: [ifAddr("fd00::5")], utun4: [ifAddr("198.18.0.1")],
+      utun5: [ifAddr("100.100.1.5"), ifAddr(`${TS}:5`)], utun6: [ifAddr("100.70.1.5")],
+    };
+    const fail = (code: string) => () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    const fb = mkCol({ platform: "darwin", interfaces: () => snap, run: vi.fn(fail("ENOENT")) });
+    const lFb = fbIfs("linux", { eth0: [ifAddr("10.0.0.2")], docker0: [ifAddr("172.17.0.1")], tun0: [ifAddr("10.50.0.2")] });
+    expect([selIps(parseWin(JSON.stringify(tmp))), selIps(parseWin(JSON.stringify(full))), fb(), selIps(lFb)]).toEqual([
+      [`${V}1::1`], ["192.168.1.5", `${V}1::5`, "100.100.1.5", `${TS}:5`],
+      ["10.0.0.5", `${V}1::5`, "100.100.1.5", `${TS}:5`], ["10.0.0.2"],
     ]);
-  });
 
-  it("supports stable IPv6-only LAN interfaces and excludes detached/duplicated addresses", () => {
-    const output = `en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-      inet6 2001:db8:1::1 prefixlen 64 secured
-      inet6 2001:db8:2::1 prefixlen 64 detached
-      inet6 2001:db8:3::1 prefixlen 64 duplicated
-      status: active`;
-    expect(selectDeviceNetworkIps(parseDarwinNetworkInterfaces(output))).toEqual(["2001:db8:1::1"]);
-  });
-
-  it("only treats Darwin bridges with an active LAN member as LAN adapters", () => {
-    const output = `en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-      status: active
-bridge0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-      member: en0 flags=3<LEARNING,DISCOVER>
-      inet 192.168.20.1 netmask 0xffffff00
-      status: active
-bridge100: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-      member: vmenet0 flags=3<LEARNING,DISCOVER>
-      inet 192.168.64.1 netmask 0xffffff00
-      status: active`;
-    expect(selectDeviceNetworkIps(parseDarwinNetworkInterfaces(output))).toEqual(["192.168.20.1"]);
-  });
-
-  it("retains one usable temporary IPv6 when a prefix has no stable address", () => {
-    const output = `en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
-      inet6 2001:db8:1::1 prefixlen 64 autoconf temporary
-      inet6 2001:db8:1::2 prefixlen 64 autoconf temporary
-      inet6 2001:db8:1::3 prefixlen 64 autoconf secured deprecated
-      status: active`;
-    expect(selectDeviceNetworkIps(parseDarwinNetworkInterfaces(output))).toEqual(["2001:db8:1::1"]);
-    const windows = JSON.stringify({ adapters: [{ name: "Ethernet", index: 1, physical: true, up: true }], addresses: [
-      { index: 1, address: "2001:db8:1::1", prefixLength: 64, state: "Preferred", suffixOrigin: "Random", skipAsSource: false },
-      { index: 1, address: "2001:db8:1::2", prefixLength: 64, state: "Preferred", suffixOrigin: "Random", skipAsSource: false },
-    ] });
-    expect(selectDeviceNetworkIps(parseWindowsNetworkInterfaces(windows))).toEqual(["2001:db8:1::1"]);
-  });
-
-  it("recognizes Linux JSON address flags without treating mngtmpaddr or stable-privacy as temporary", () => {
-    const output = JSON.stringify([
-      { ifname: "enp2s0", ifindex: 2, link_type: "ether", flags: ["UP", "LOWER_UP"], operstate: "UP", addr_info: [
-        { local: "192.168.1.4", prefixlen: 24 },
-        { local: "2001:db8:1::4", prefixlen: 64, mngtmpaddr: true, flags: ["mngtmpaddr", "stable-privacy"] },
-        { local: "2001:db8:1::5", prefixlen: 64, temporary: true },
-        { local: "2001:db8:2::4", prefixlen: 64, deprecated: true },
-        { local: "2001:db8:3::4", prefixlen: 64, preferred_life_time: 0 },
-        { local: "2001:db8:4::4", prefixlen: 64, tentative: true },
-        { local: "2001:db8:5::4", prefixlen: 64, dadfailed: true },
-        { local: "fd00:db8::4", prefixlen: 64 },
-      ] },
-      { ifname: "docker0", link_type: "ether", flags: ["UP"], addr_info: [{ local: "172.17.0.1", prefixlen: 16 }] },
-      { ifname: "veth123", link_type: "ether", flags: ["UP"], linkinfo: { info_kind: "veth" }, addr_info: [{ local: "10.1.0.2", prefixlen: 24 }] },
-      { ifname: "wg0", link_type: "none", flags: ["UP"], linkinfo: { info_kind: "wireguard" }, addr_info: [{ local: "10.50.0.2", prefixlen: 24 }] },
-      { ifname: "tailscale0", link_type: "none", flags: ["UP", "POINTOPOINT"], operstate: "UNKNOWN", addr_info: [{ local: "100.100.1.4", prefixlen: 32 }, { local: "fd7a:115c:a1e0::4", prefixlen: 128 }] },
-      { ifname: "eth9", link_type: "ether", flags: ["UP"], operstate: "DOWN", addr_info: [{ local: "10.99.0.2", prefixlen: 24 }] },
-    ]);
-    expect(selectDeviceNetworkIps(parseLinuxNetworkInterfaces(output))).toEqual(["192.168.1.4", "2001:db8:1::4", "fd00:db8::4", "100.100.1.4", "fd7a:115c:a1e0::4"]);
-  });
-
-  it("keeps a Linux LAN bridge with a physical member and excludes unconnected virtual bridges", () => {
-    const output = JSON.stringify([
-      { ifname: "br0", ifindex: 5, flags: ["UP"], link_type: "ether", linkinfo: { info_kind: "bridge" }, addr_info: [{ local: "192.168.20.1", prefixlen: 24 }] },
-      { ifname: "enp3s0", flags: ["UP"], link_type: "ether", master: "br0" },
-      { ifname: "br1", flags: ["UP"], link_type: "ether", linkinfo: { info_kind: "bridge" }, addr_info: [{ local: "192.168.30.1", prefixlen: 24 }] },
-    ]);
-    expect(selectDeviceNetworkIps(parseLinuxNetworkInterfaces(output))).toEqual(["192.168.20.1"]);
-  });
-
-  it("retains the ordinary eth0 network inside a Linux container while excluding host-side veth peers", () => {
-    const output = JSON.stringify([
-      { ifname: "eth0", link_type: "ether", flags: ["UP", "LOWER_UP"], operstate: "UP", linkinfo: { info_kind: "veth" }, addr_info: [{ local: "172.20.0.2", prefixlen: 16 }] },
-      { ifname: "veth123", link_type: "ether", flags: ["UP", "LOWER_UP"], operstate: "UP", linkinfo: { info_kind: "veth" }, addr_info: [{ local: "172.20.0.1", prefixlen: 16 }] },
-    ]);
-    expect(selectDeviceNetworkIps(parseLinuxNetworkInterfaces(output))).toEqual(["172.20.0.2"]);
-  });
-
-  it("excludes a VM bridge when its physical LAN member is disconnected", () => {
-    const output = JSON.stringify([
-      { ifname: "br0", ifindex: 5, flags: ["UP", "LOWER_UP"], operstate: "UP", link_type: "ether", linkinfo: { info_kind: "bridge" }, addr_info: [{ local: "192.168.64.1", prefixlen: 24 }] },
-      { ifname: "enp3s0", flags: ["UP"], operstate: "DOWN", link_type: "ether", master: "br0" },
-      { ifname: "tap0", flags: ["UP", "LOWER_UP"], operstate: "UP", link_type: "ether", master: "br0", linkinfo: { info_kind: "tun" } },
-      { ifname: "veth123", flags: ["UP", "LOWER_UP"], operstate: "UP", link_type: "ether", master: "br0", linkinfo: { info_kind: "veth" } },
-    ]);
-    expect(selectDeviceNetworkIps(parseLinuxNetworkInterfaces(output))).toEqual([]);
-  });
-
-  it("keeps physical Windows adapters and Tailscale while excluding transient and virtual adapter addresses", () => {
-    const output = JSON.stringify({ adapters: [
-      { name: "Wi-Fi", index: 5, physical: true, up: true },
-      { name: "Ethernet 2", index: 6, physical: true, up: false },
-      { name: "vEthernet (Default Switch)", index: 7, physical: false, up: true },
-      { name: "Tailscale", description: "Tailscale Tunnel", index: 8, physical: false, up: true },
-    ], addresses: [
-      { index: 5, address: "192.168.1.5", prefixLength: 24, state: "Preferred", suffixOrigin: "Dhcp", skipAsSource: false },
-      { index: 5, address: "2001:db8:1::5", prefixLength: 64, state: "Preferred", suffixOrigin: "Link", skipAsSource: false },
-      { index: 5, address: "2001:db8:1::6", prefixLength: 64, state: "Preferred", suffixOrigin: "Random", skipAsSource: false },
-      { index: 5, address: "fd00::5", prefixLength: 64, state: "Deprecated", suffixOrigin: "Manual", skipAsSource: false },
-      { index: 5, address: "fd01::5", prefixLength: 64, state: "Preferred", suffixOrigin: "Manual", skipAsSource: true },
-      { index: 6, address: "10.0.0.6", prefixLength: 24, state: "Preferred", suffixOrigin: "Dhcp", skipAsSource: false },
-      { index: 7, address: "172.20.0.1", prefixLength: 24, state: "Preferred", suffixOrigin: "Manual", skipAsSource: false },
-      { index: 8, address: "100.100.1.5", prefixLength: 32, state: "Preferred", suffixOrigin: "Manual", skipAsSource: false },
-      { index: 8, address: "fd7a:115c:a1e0::5", prefixLength: 128, state: "Preferred", suffixOrigin: "Manual", skipAsSource: false },
-    ] });
-    expect(selectDeviceNetworkIps(parseWindowsNetworkInterfaces(output))).toEqual(["192.168.1.5", "2001:db8:1::5", "100.100.1.5", "fd7a:115c:a1e0::5"]);
-  });
-
-  it("uses a conservative interface fallback when native metadata is unavailable", () => {
-    const snapshot = { en0: [nodeAddress("10.0.0.5"), nodeAddress("fe80::1"), nodeAddress("2001:db8:1::5"), nodeAddress("2001:db8:1::6")], awdl0: [nodeAddress("fd00::5")], utun4: [nodeAddress("198.18.0.1")], utun5: [nodeAddress("100.100.1.5"), nodeAddress("fd7a:115c:a1e0::5")], utun6: [nodeAddress("100.70.1.5")] };
-    const run = vi.fn(() => { throw Object.assign(new Error("tool unavailable"), { code: "ENOENT" }); });
-    const collector = createDeviceIpCollector({ platform: "darwin", interfaces: () => snapshot, run });
-    expect(collector()).toEqual(["10.0.0.5", "2001:db8:1::5", "100.100.1.5", "fd7a:115c:a1e0::5"]);
-    expect(selectDeviceNetworkIps(fallbackNetworkInterfaces("linux", { eth0: [nodeAddress("10.0.0.2")], docker0: [nodeAddress("172.17.0.1")], tun0: [nodeAddress("10.50.0.2")] }))).toEqual(["10.0.0.2"]);
-  });
-
-  it("caches native metadata for polling but refreshes after network changes or expiry", () => {
-    let snapshot = { en0: [nodeAddress("10.0.0.10")] };
-    let time = 1_000;
+    let cur = { en0: [ifAddr("10.0.0.10")] };
+    let now = 1_000;
     const run = vi.fn(() => darwin);
-    const collector = createDeviceIpCollector({ platform: "darwin", interfaces: () => snapshot, run, now: () => time });
-    const first = collector();
-    first.push("bad-caller-mutation");
-    expect(collector()).not.toContain("bad-caller-mutation");
-    expect(run).toHaveBeenCalledTimes(1);
-    snapshot = { en0: [nodeAddress("10.0.0.11")] };
-    collector();
-    expect(run).toHaveBeenCalledTimes(2);
-    time += 15_001;
-    collector();
+    const cached = mkCol({ platform: "darwin", interfaces: () => cur, run, now: () => now });
+    cached().push("bad-caller-mutation");
+    expect([cached().includes("bad-caller-mutation"), run.mock.calls.length]).toEqual([false, 1]);
+    cur = { en0: [ifAddr("10.0.0.11")] };
+    cached();
+    now += 15_001;
+    cached();
     expect(run).toHaveBeenCalledTimes(3);
+    expect(() => mkCol({ platform: "linux", interfaces: () => ({}), run: () => "bad" })()).toThrow(SyntaxError);
+    expect(mkCol({ platform: "linux", interfaces: () => ({ eth0: [ifAddr("10.0.0.2")] }), run: fail("ETIMEDOUT") })())
+      .toEqual(["10.0.0.2"]);
+
+    const collect = vi.spyOn(envMod, "collectDeviceSystemInfo").mockReturnValue(
+      devInfo(["10.0.0.10", "fd00:db8:1::1", `${V}10::1`, "100.100.1.10", `${TS}:1`]),
+    );
+    const env = new envMod.EnvManager({ enableLocal: false });
+    const mgr = new DeviceInterconnectionManager(useTempDir("kulo-net-view-"), env);
+    const vw = (o = "http://127.0.0.1:7788") => mgr.view(7788, o);
+    expect([vw().devices[0]?.info?.ips.length, vw().hubUrls]).toEqual([5, [
+      "http://10.0.0.10:7788", "http://100.100.1.10:7788",
+      "http://[fd00:db8:1::1]:7788", `http://[${V}10::1]:7788`, `http://[${TS}:1]:7788`,
+    ]]);
+    collect.mockReturnValue(devInfo(["192.168.2.20", "fd22::20"]));
+    expect([vw().devices[0]?.info?.ips, vw().hubUrls])
+      .toEqual([["192.168.2.20", "fd22::20"], ["http://192.168.2.20:7788", "http://[fd22::20]:7788"]]);
+    collect.mockReturnValue(devInfo(["10.0.0.196"]));
+    expect([vw("http://198.18.0.1:7788").hubUrls, vw("not-a-url").hubUrls, vw("https://kulo.example.test").hubUrls])
+      .toEqual([["http://10.0.0.196:7788"], ["http://10.0.0.196:7788"], ["https://kulo.example.test", "http://10.0.0.196:7788"]]);
+
+    mgr.setEnabled(true);
+    const leg = devInfo(["10.23.0.8", "FE80::1", "198.18.0.1", "fd00::8", "fd00:0:0:0:0:0:0:8", "::1"]);
+    expect(parseDeviceInfo(leg).ips).toEqual(["10.23.0.8", "fd00::8"]);
+    const inv = mgr.createInvitation({ hubUrl: "http://10.0.0.196:7788" }).inviteToken;
+    const paired = mgr.pair({ inviteToken: inv, info: leg });
+    const list = vi.spyOn(env, "listEnvs").mockReturnValue([
+      makeEnvDescriptor({
+        id: paired.deviceId, name: paired.name, kind: "reverse-ws",
+        rootDir: paired.rootDir, capabilities: ["fs"], info: leg,
+      }),
+    ]);
+    expect(vw().devices[1]?.info?.ips).toEqual(["10.23.0.8", "fd00::8"]);
+    const save = vi.spyOn(fs, "renameSync");
+    vw();
+    list.mockReturnValue([]);
+    expect([save.mock.calls.length, vw().devices[1]?.info?.ips]).toEqual([0, ["10.23.0.8", "fd00::8"]]);
+    list.mockReturnValue([
+      makeEnvDescriptor({
+        id: "legacy-env", name: "legacy", kind: "reverse-ws", platform: "linux", arch: "x64",
+        rootDir: "/tmp", capabilities: ["fs"], info: devInfo(["192.168.1.5", "febf::1", "198.19.0.1"]),
+      }),
+    ]);
+    expect(vw().devices.find((d) => d.id === "legacy-env")?.info?.ips).toEqual(["192.168.1.5"]);
+  });
+});
+
+describe("Vertex public model directory", () => {
+  const now = new Date("2026-11-16T12:00:00Z");
+  const D = "https://docs.cloud.google.com";
+  const GM = "/gemini-enterprise-agent-platform/models/";
+  const htmlRes = (h: string, status = 200) => new Response(h, { status, headers: { "Content-Type": "text/html" } });
+  const sig = (ms = 2000) => AbortSignal.timeout(ms);
+  const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
+  beforeEach(() => stubEnv(Object.fromEntries([...proxyKeys, ...proxyKeys.map((k) => k.toLowerCase())].map((k) => [k, ""]))));
+
+  it("parses lifecycle/preview docs, merges safely, fails closed, and isolates credentials", async () => {
+    const parsed = parseLife(lifeHtml([
+      { id: "gemini-4-carbon" }, { id: "gemini-current", replacement: "gemini-not-published-replacement" },
+      { id: "gemini-expired", retired: "November 15, 2026" }, { id: "gemini-retired-today", retired: "November 16, 2026" },
+      { id: "gemini-lower-bound", retired: "November 1, 2026 or later" }, { id: "gemini-future", released: "November 17, 2026" },
+      { id: "gemini-3.8-live" }, { id: "gemini-3.8-flash-tts" }, { id: "gemini-embedding-2" },
+      { id: "gemini-omni-1.2-flash" }, { id: "gemini-3.1-flash-image" },
+    ], [{ id: "gemini-current" }, { id: "gemini-retired-section" }]), now);
+    expect([parsed.models, [...parsed.retiredIds]]).toEqual([[
+      { id: "gemini-4-carbon" }, { id: "gemini-lower-bound" },
+      { id: "gemini-3.8-live", purpose: "live" }, { id: "gemini-3.8-flash-tts", purpose: "tts" },
+      { id: "gemini-3.1-flash-image", purpose: "image" },
+    ], ["gemini-expired", "gemini-retired-today", "gemini-current", "gemini-retired-section"]]);
+
+    const evil = [
+      `<a href="https://elsewhere.example${GM}gemini/evil">I</a>`,
+      `<a href="https://user:password@docs.cloud.google.com${GM}gemini/credentialed">I</a>`,
+      `<a href="javascript:alert(1)">I</a>`,
+    ].join("");
+    const ov = ovHtml(["3-1-pro", "3-1-pro#versions", "3-flash"]).replace("</div><h2>Gemma", `${evil}</div><h2>Gemma`);
+    expect(prevUrls(ov).map((u) => u.href)).toEqual([`${D}${GM}gemini/3-1-pro?hl=en`, `${D}${GM}gemini/3-flash?hl=en`]);
+    expect(() => prevUrls(ovHtml([]))).toThrow(/Preview/);
+    expect(() => prevUrls(ovHtml(Array.from({ length: 25 }, (_, i) => `future-${i}`)))).toThrow(/上限/);
+
+    const det = detHtml(["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools*"], {
+      contextWindow: 1_048_576, maxTokens: 65_536,
+    });
+    expect([
+      parsePrev(det, now),
+      parsePrev(detHtml(["gemini-future-preview"], { released: "November 17, 2026" }), now),
+      parsePrev(detHtml(["gemini-omni-preview"]), now),
+    ]).toEqual([[
+      { id: "gemini-3.1-pro-preview", contextWindow: 1_048_576, maxTokens: 65_536 },
+      { id: "gemini-3.1-pro-preview-customtools", contextWindow: 1_048_576, maxTokens: 65_536 },
+    ], [], []]);
+    expect(() => parsePrev(det.replace("Model ID", "Unknown field"), now)).toThrow(/Model ID/);
+    expect(() => parsePrev(det.replaceAll("January 1, 2026", "recently"), now)).toThrow(/发布日期/);
+
+    const docs = catDocs(["gemini-4-carbon", "gemini-4-hydrogen"], ["gemini-public-preview", "gemini-expired-preview"]);
+    docs.set(
+      `${GM}model-versions`,
+      lifeHtml([{ id: "gemini-4-carbon" }, { id: "gemini-4-hydrogen" }], [{ id: "gemini-expired-preview" }]),
+    );
+    const seen: string[] = [];
+    const merged = await fetchV(async (u) => {
+      seen.push(u.href);
+      const b = docs.get(u.pathname);
+      if (!b) throw new Error("Unexpected page");
+      return htmlRes(b);
+    }, sig());
+    expect([merged.map((m) => m.id), seen.length, seen.every((u) => u.startsWith(`${D}/`) && u.endsWith("?hl=en"))])
+      .toEqual([["gemini-4-carbon", "gemini-4-hydrogen", "gemini-public-preview"], 3, true]);
+
+    const basic = catDocs();
+    const fetch503 = async (u: URL) =>
+      u.pathname.endsWith("fixture-preview") ? htmlRes("Unavailable", 503) : htmlRes(basic.get(u.pathname)!);
+    await expect(fetchV(fetch503, sig())).rejects.toThrow("HTTP 503");
+    await expect(fetchV(async () => htmlRes("x".repeat(4 * 1024 * 1024 + 1)), sig())).rejects.toThrow(/大小限制/);
+    const jsonRes = () => new Response("{}", { headers: { "Content-Type": "application/json" } });
+    await expect(fetchV(async () => jsonRes(), sig())).rejects.toThrow(/HTML/);
+    const cancelled = vi.fn();
+    const slow = () => new Response(
+      new ReadableStream({ start() {}, cancel: cancelled }),
+      { headers: { "Content-Type": "text/html" } },
+    );
+    await expect(fetchV(async () => slow(), sig(40))).rejects.toThrow();
+    expect(cancelled).toHaveBeenCalled();
+
+    let gen = 0;
+    const reqs: Array<{ url: URL; init: RequestInit }> = [];
+    const fetchMock = vi.fn(async (url: URL, init: RequestInit) => {
+      reqs.push({ url, init });
+      if (url.pathname.endsWith("model-versions")) gen++;
+      return htmlRes(catDocs([`gemini-new-${gen}`]).get(url.pathname)!);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const req = {
+      baseUrl: "https://aiplatform.googleapis.com/v1/projects/secret-project/locations/global",
+      api: "google-vertex" as const, apiKey: "dummy-should-not-leave", signal: sig(),
+    };
+    expect((await fetchLiveProviderModels(req)).map((m) => m.id)).toContain("gemini-new-1");
+    expect((await fetchLiveProviderModels(req)).map((m) => m.id)).toContain("gemini-new-2");
+    for (const { url, init } of reqs) {
+      const leak = /dummy-should-not-leave|secret-project|authorization|x-goog/i.test(JSON.stringify(init.headers));
+      expect([url.origin, leak]).toEqual([D, false]);
+      expect(init).toMatchObject({ cache: "no-store", redirect: "error" });
+    }
+    fetchMock.mockImplementation(async () => htmlRes("Unavailable", 503));
+    await expect(fetchLiveProviderModels(req)).rejects.toThrow("HTTP 503");
   });
 
-  it("falls back for native timeouts and surfaces malformed metadata instead of hiding parser failures", () => {
-    const collector = createDeviceIpCollector({ platform: "linux", interfaces: () => ({}), run: () => "not json" });
-    expect(() => collector()).toThrow(SyntaxError);
-    const timeout = createDeviceIpCollector({ platform: "linux", interfaces: () => ({ eth0: [nodeAddress("10.0.0.2")] }), run: () => { throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }); } });
-    expect(timeout()).toEqual(["10.0.0.2"]);
-  });
+  it.each([
+    "<table><tr><td>gemini-missing-body</td></tr></table>",
+    '<div class="devsite-article-body"><table></table></div>',
+    lifeHtml([{ id: "gemini-invalid-date", released: "recently" }]),
+    lifeHtml([{ id: "gemini-invalid-date", retired: "soon" }]),
+    lifeHtml([{ id: "gemini-no-longer-current", retired: "November 1, 2026" }]),
+  ])("fails on incomplete lifecycle HTML", (h) => expect(() => parseLife(h, now)).toThrow(/Google 官方/));
 });

@@ -1,562 +1,410 @@
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import {
-  TRUSTED_HOST_EXECUTION_CAPABILITY,
-  isWorkerEnvReady,
-  resolveEffectiveExecutionMode,
-  type ComputerUseResult,
-  type EnvNodeDescriptor,
-  type ExecutionTrustMode,
+  TRUSTED_HOST_EXECUTION_CAPABILITY, isWorkerEnvReady, resolveEffectiveExecutionMode,
+  type ComputerUseResult, type ExecutionTrustMode,
 } from "@kulo/protocol";
 import {
-  ComputerUseService,
-  TrustedLocalExecutionEnv,
-  buildSafeMcpDiscoveryEnv,
-  buildTrustedHostEnv,
-  createTrustedWorkerSession,
-  stripBlockedEnv,
+  ComputerUseService, EnvManager, TrustedLocalExecutionEnv,
+  buildSafeMcpDiscoveryEnv, buildTrustedHostEnv, createTrustedWorkerSession, stripBlockedEnv,
 } from "@kulo/env";
 import {
-  scopeComputerUseForTarget,
-  scopeHostActionForTarget,
+  createBridgeExecutionEnv, scopeComputerUseForTarget, scopeHostActionForTarget,
+  type BridgeExecutionContext,
 } from "../packages/env/src/bridge-execution-env.js";
+import { isProtectedAcpPath } from "../packages/env/src/external-agent-drivers.js";
 import { supervisedCommand } from "../packages/env/src/worker-supervisor.js";
 import {
-  FileCredentialStore,
-  KuloConnections,
-  KuloSettingsDoc,
-  KuloStateDoc,
-  LocalConnectionVault,
-  startKuloHubServer,
-  type KuloHubConfigOverrides,
+  FileCredentialStore, KuloConnections, KuloSettingsDoc, KuloStateDoc,
+  LocalConnectionVault, type KuloHubConfigOverrides,
 } from "@kulo/hub";
-import { KuloSearch } from "../packages/hub/src/search.js";
-import {
-  applyExecutorBlockUpdate,
-  createFreshExecutorConfig,
-  normalizeExecutorConfig,
-  resolveRollbackExecutorConfig,
-} from "../packages/hub/src/settings-executor.js";
+import { clearFailoverTrustGuard, hasFailoverTrustGuard } from "../packages/hub/src/hub-kernel-ports.js";
 import { handleSettingsProvidersRoutes } from "../packages/hub/src/http/settings-providers-routes.js";
-import { createMcpFetch } from "../packages/hub/src/mcp-fetch.js";
 import { McpConnectionPool } from "../packages/hub/src/mcp-connections.js";
+import { createMcpFetch } from "../packages/hub/src/mcp-fetch.js";
 import { McpOAuthRefreshLockManager } from "../packages/hub/src/mcp-oauth.js";
 import {
-  isCloudMetadataHostOrIp,
-  isPrivateOrLoopbackHost,
-  prepareSafeHttpRedirect,
+  isCloudMetadataHostOrIp, isPrivateOrLoopbackHost, prepareSafeHttpRedirect,
 } from "../packages/hub/src/net-policy.js";
-import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
-import { openTestHub } from "./helpers/secure-hub.js";
+import { isRemoteKuloCorePath } from "../packages/hub/src/orchestrator-coding-guard.js";
+import { selectCitedSources } from "../packages/hub/src/search-sources.js";
+import { KuloSearch } from "../packages/hub/src/search.js";
+import {
+  applyExecutorBlockUpdate, createFreshExecutorConfig, normalizeExecutorConfig, resolveRollbackExecutorConfig,
+} from "../packages/hub/src/settings-executor.js";
+import { rollbackSettingsToSnapshot } from "../packages/hub/src/settings.js";
+import { fetchWebPageViaEnv } from "../packages/hub/src/web-content.js";
+import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
+import {
+  allUserText, collectContextTools, createHubFixture, reportTurn,
+  textTurn, toolResults, toolTurn, type HubFixture, type HubFixtureOptions,
+} from "./helpers/hub-harness.js";
+import { createMockHttpServer } from "./helpers/net-ws-harness.js";
+import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
-const context = BACKGROUND_CONTEXT;
-const cleanups: Array<() => unknown | Promise<unknown>> = [];
+const ctx = BACKGROUND_CONTEXT;
 
-afterEach(async () => {
-  try {
-    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  } finally {
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-  }
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
-function tempDir(prefix: string): string {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-function makeFakeKeyStore() {
+function fakeKeyStore() {
   let key: Buffer | null = null;
   return {
-    getOrCreateKey: async () => {
-      key ??= Buffer.alloc(32, 0x42);
-      return key;
-    },
+    getOrCreateKey: async () => (key ??= Buffer.alloc(32, 0x42)),
     readKey: async () => key,
     deleteKey: async () => { key = null; },
   };
 }
 
-function fakeDescriptor(overrides: Partial<EnvNodeDescriptor> = {}): EnvNodeDescriptor {
-  return {
-    id: "remote-1",
-    name: "Remote Mac",
-    kind: "remote",
-    rootDir: "/tmp/remote",
-    platform: "darwin",
-    arch: "arm64",
-    online: true,
-    capabilities: ["fs", "bash", "worker-isolation", "worker-isolation-macos", TRUSTED_HOST_EXECUTION_CAPABILITY],
-    ...overrides,
-  };
-}
-
-function makeTestModels() {
-  const provider = fauxProvider({ provider: "openai", models: [{ id: "trust-model" }] });
-  const models = createModels();
-  models.setProvider(provider.provider);
-  return { provider, models };
-}
-
-async function openTrustHub(dir: string, overrides: Partial<KuloHubConfigOverrides> = {}) {
-  const { provider, models } = makeTestModels();
-  const hub = await openTestHub({
-    models,
+async function openTrustHub(
+  dir: string,
+  options: Omit<HubFixtureOptions, "config"> & { config?: KuloHubConfigOverrides } = {},
+) {
+  const modelId = options.modelId ?? "trust-model";
+  return createHubFixture({
+    prefix: "kulo-trust-", modelId, enableLocalEnv: true, ...options,
     config: {
       stateDir: path.join(dir, "state"),
       identityDir: path.join(dir, "identity"),
       localEnvRoot: path.join(dir, "env"),
-      authToken: HUB_TEST_ADMIN_TOKEN,
-      enableLocalEnv: true,
-      watchdogMinutes: 0,
-      memory: { enabled: false },
-      model: { defaultProvider: "openai", defaultModel: "trust-model", thinkingLevel: "off", apiKey: "" },
-      ...overrides,
+      model: { defaultProvider: "openai", defaultModel: modelId, thinkingLevel: "off", apiKey: "" },
+      ...options.config,
     },
   });
-  cleanups.push(() => hub.close());
-  return { hub, provider, models };
 }
 
-function fakeHttpPair(method: string, pathname: string, body: unknown) {
-  const raw = JSON.stringify(body);
-  const req = Readable.from([Buffer.from(raw, "utf8")]) as unknown as http.IncomingMessage;
-  req.method = method;
-  req.url = pathname;
-  req.headers = { "content-type": "application/json", "content-length": String(Buffer.byteLength(raw)) };
-  let status = 200;
-  let responseBody = "";
-  const res = {
-    writeHead(code: number) { status = code; return res; },
-    end(chunk?: string | Buffer) { if (chunk) responseBody += chunk.toString(); return res; },
-    setHeader() {},
-  } as unknown as http.ServerResponse;
-  return { req, res, getStatus: () => status, getBody: () => (responseBody ? JSON.parse(responseBody) : undefined) };
+async function dispatchProjectTicket(hub: HubFixture["hub"], dir: string, tag: string) {
+  const projectDir = path.join(dir, "proj");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const project = await hub.projects.create({
+    commandId: `p-${tag}`, name: `Proj-${tag}`, deviceId: "local", workspaceDir: projectDir,
+  });
+  const card = await hub.dispatchTicket({
+    commandId: `t-${tag}`, title: `Ticket ${tag}`, goal: `Goal ${tag}`,
+    scope: "proj", role: "coder", projectId: project.id,
+  });
+  return { projectDir, card };
+}
+
+function makeCuService(rootDir: string, runner: (req: { args: string[]; input?: string }) => Promise<unknown>) {
+  return new ComputerUseService({
+    rootDir, platform: "darwin", browserEnabled: true,
+    resolveBrowserExecutable: () => ({}),
+    checkMacosChromeBackgroundTasks: async () => "allowed",
+    runner: runner as never,
+    getExecutionTrustMode: () => "trusted",
+  });
 }
 
 describe("C1: Upgrade, migration, rollback, Owner gate, and failover guard", () => {
-  it("defaults fresh installs to explicit trusted, legacy DB without field to sandboxed, preserves omitted field, rejects invalid enum, and takes stricter mode on legacy rollback", async () => {
+  it("handles fresh/legacy defaults, omitted fields, invalid enums, stricter rollback, and failover guard", async () => {
     const fresh = createFreshExecutorConfig({ maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, watchdogMinutes: 5 });
     expect(fresh.executionTrustMode).toBe("trusted");
-
     const legacy = normalizeExecutorConfig(
       { maxConcurrentWorkers: 6, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 10 },
       3, 5, 4, 3, "sandboxed",
     );
     expect(legacy.executionTrustMode).toBe("sandboxed");
-
-    // Omitting executionTrustMode on update preserves current value
-    const preserved = applyExecutorBlockUpdate(
-      fresh,
-      { maxConcurrentWorkers: 4, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5 },
-    );
+    const preserved = applyExecutorBlockUpdate(fresh, {
+      maxConcurrentWorkers: 4, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5,
+    });
     expect(preserved.next.executionTrustMode).toBe("trusted");
+    expect(() => applyExecutorBlockUpdate(fresh, { ...fresh, executionTrustMode: "root_all" })).toThrow(/执行权限/);
 
-    // Invalid enum rejected with 400
-    expect(() =>
-      applyExecutorBlockUpdate(fresh, { ...fresh, executionTrustMode: "root_all" }),
-    ).toThrow(/执行权限/);
+    const legSnap = { maxConcurrentWorkers: 2, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5 };
+    for (const mode of ["trusted", "sandboxed"] as const) {
+      expect(resolveRollbackExecutorConfig(legSnap, { ...fresh, executionTrustMode: mode }).next.executionTrustMode).toBe("sandboxed");
+    }
 
-    // Rollback to legacy snapshot lacking executionTrustMode takes stricter mode (never widens)
-    const legacySnapshot = { maxConcurrentWorkers: 2, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5 };
-    expect(resolveRollbackExecutorConfig(legacySnapshot, { ...fresh, executionTrustMode: "trusted" }).next.executionTrustMode).toBe("sandboxed");
-    expect(resolveRollbackExecutorConfig(legacySnapshot, { ...fresh, executionTrustMode: "sandboxed" }).next.executionTrustMode).toBe("sandboxed");
-
-    // Full Hub persistence: simulate legacy DB lacking executionTrustMode, reopen -> hydrates to sandboxed
-    const dir = tempDir("kulo-c1-legacy-");
+    const dir = useTempDir("kulo-c1-legacy-");
     const first = await openTrustHub(dir);
     expect(first.hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("trusted");
     await first.hub.harness.commit(async (tx) => {
-      const doc = await tx.doc(KuloSettingsDoc);
-      delete (doc.executor as { executionTrustMode?: ExecutionTrustMode }).executionTrustMode;
-    }, context);
-    await first.hub.close();
+      delete ((await tx.doc(KuloSettingsDoc)).executor as { executionTrustMode?: ExecutionTrustMode }).executionTrustMode;
+    }, ctx);
+    await first.close();
+    expect((await openTrustHub(dir)).hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("sandboxed");
 
-    const reopened = await openTrustHub(dir);
-    expect(reopened.hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("sandboxed");
-  });
-
-  it("forces sandboxed mode on unplanned failover promotion via failover-trust-guard.json", async () => {
-    const dir = tempDir("kulo-c1-failover-");
-    const first = await openTrustHub(dir);
-    expect(first.hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("trusted");
-    await first.hub.close();
-
-    const guardPath = path.join(dir, "state", "failover-trust-guard.json");
+    const fDir = useTempDir("kulo-c1-failover-");
+    const fHub = await openTrustHub(fDir);
+    expect(fHub.hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("trusted");
+    await fHub.close();
+    const guardPath = path.join(fDir, "state", "failover-trust-guard.json");
     fs.writeFileSync(guardPath, JSON.stringify({ forceMode: "sandboxed", createdAt: Date.now() }));
-
-    const promoted = await openTrustHub(dir);
+    const promoted = await openTrustHub(fDir);
     expect(promoted.hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("sandboxed");
     expect(fs.existsSync(guardPath)).toBe(false);
   });
 
-  it("rejects non-Owner and SSH principals on executionTrustMode change or widening rollback (403) and rejects invalid enum (400)", async () => {
-    const dir = tempDir("kulo-c1-owner-");
-    const { hub } = await openTrustHub(dir);
-    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
-    cleanups.push(() => server.close());
-
-    // Owner (local Bearer token) can switch trusted -> sandboxed
+  it("rejects non-Owner and SSH principals on mode change or widening rollback (403) and invalid enum (400)", async () => {
+    const dir = useTempDir("kulo-c1-owner-");
+    const { hub, api } = await openTrustHub(dir, { http: true });
     const v1 = hub.getSettingsView();
-    const downRes = await fetch(`${server.url}/api/settings/executor`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${HUB_TEST_ADMIN_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        expectedRevision: v1.blocks.executor.revision,
-        value: { ...v1.blocks.executor.value, executionTrustMode: "sandboxed" },
-      }),
+    const down = await api!.post("/api/settings/executor", {
+      expectedRevision: v1.blocks.executor.revision,
+      value: { ...v1.blocks.executor.value, executionTrustMode: "sandboxed" },
     });
-    expect(downRes.status).toBe(200);
+    expect(down.status).toBe(200);
     expect(hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("sandboxed");
 
-    // Invalid enum returns 400
     const v2 = hub.getSettingsView();
-    const invalidRes = await fetch(`${server.url}/api/settings/executor`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${HUB_TEST_ADMIN_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        expectedRevision: v2.blocks.executor.revision,
-        value: { ...v2.blocks.executor.value, executionTrustMode: "invalid_mode" },
-      }),
+    const bad = await api!.post("/api/settings/executor", {
+      expectedRevision: v2.blocks.executor.revision,
+      value: { ...v2.blocks.executor.value, executionTrustMode: "invalid_mode" },
     });
-    expect(invalidRes.status).toBe(400);
+    expect(bad.status).toBe(400);
 
-    // Non-Owner principal AND SSH principal are both blocked (403) on mode change & sandboxed rollback
-    for (const authority of [
+    const callRoute = async (pathname: string, body: unknown, authority: Record<string, boolean>) => {
+      const raw = JSON.stringify(body);
+      const req = Readable.from([Buffer.from(raw)]) as unknown as http.IncomingMessage;
+      req.method = "POST";
+      req.url = pathname;
+      req.headers = { "content-type": "application/json", "content-length": String(Buffer.byteLength(raw)) };
+      let status = 200;
+      const res = {
+        writeHead(c: number) {
+          status = c;
+          return res;
+        },
+        end() {
+          return res;
+        },
+        setHeader() {},
+      } as unknown as http.ServerResponse;
+      await handleSettingsProvidersRoutes({
+        hub, req, res, pathname, authority: authority as never,
+        readJsonBody: async () => body,
+        sendJson: (r: http.ServerResponse, code: number) => {
+          r.writeHead(code);
+          r.end();
+        },
+      } as never);
+      return status;
+    };
+
+    for (const auth of [
       { hasOwnerHubControl: false, isSshPrincipal: false },
       { hasOwnerHubControl: true, isSshPrincipal: true },
     ]) {
-      const modeCall = fakeHttpPair("POST", "/api/settings/executor", {
+      const s = await callRoute("/api/settings/executor", {
         expectedRevision: v2.blocks.executor.revision,
         value: { ...v2.blocks.executor.value, executionTrustMode: "trusted" },
-      });
-      await handleSettingsProvidersRoutes({
-        hub,
-        req: modeCall.req,
-        res: modeCall.res,
-        pathname: "/api/settings/executor",
-        authority: authority as never,
-        readJsonBody: async () => ({
-          expectedRevision: v2.blocks.executor.revision,
-          value: { ...v2.blocks.executor.value, executionTrustMode: "trusted" },
-        }),
-        sendJson: (res, status, payload) => { res.writeHead(status); res.end(JSON.stringify(payload)); },
-      } as never);
-      expect(modeCall.getStatus()).toBe(403);
-
-      const trustSnapshotRevision = v2.history[0]!.revision;
-      const rollbackCall = fakeHttpPair("POST", "/api/settings/rollback", {
-        toRevision: trustSnapshotRevision,
-        expectedGlobalRevision: v2.globalRevision,
-      });
-      await expect(
-        handleSettingsProvidersRoutes({
-          hub,
-          req: rollbackCall.req,
-          res: rollbackCall.res,
-          pathname: "/api/settings/rollback",
-          authority: authority as never,
-          readJsonBody: async () => ({
-            toRevision: trustSnapshotRevision,
-            expectedGlobalRevision: v2.globalRevision,
-          }),
-          sendJson: (res, status, payload) => { res.writeHead(status); res.end(JSON.stringify(payload)); },
-        } as never),
-      ).rejects.toMatchObject({ status: 403 });
+      }, auth);
+      expect(s).toBe(403);
+      await expect(callRoute("/api/settings/rollback", {
+        toRevision: v2.history[0]!.revision, expectedGlobalRevision: v2.globalRevision,
+      }, auth)).rejects.toMatchObject({ status: 403 });
     }
     expect(hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("sandboxed");
   });
 });
 
-describe("C2: Zero env.json on disk, custom Hindsight key stripping, inheritEnv:false, and safe Stdio MCP discovery env", () => {
-  it("strips built-in and custom Hindsight env var names in final pass, respects inheritEnv:false, and leaves zero env.json files", async () => {
-    const sourceEnv: Record<string, string> = {
-      PATH: "/usr/bin:/bin",
-      HOME: "/Users/example",
-      SSH_AUTH_SOCK: "/tmp/agent.sock",
-      GH_TOKEN: "gh-user-token-kept-in-trusted",
-      KULO_AUTH_TOKEN: "kulo-secret-token",
-      KULO_HINDSIGHT_API_KEY: "kulo-hindsight-default",
-      CUSTOM_ROUTER_SECRET: "custom-router-val",
-      CUSTOM_WORKER_SECRET: "custom-worker-val",
-      CUSTOM_SHARED_SECRET: "custom-shared-val",
-    };
-
+describe("C2: Env stripping, inheritEnv:false, zero env.json, and safe Stdio MCP discovery env", () => {
+  it("strips built-in/custom Hindsight vars, honors inheritEnv:false, leaves zero env.json, and filters MCP env", async () => {
     const trusted = buildTrustedHostEnv({
-      sourceEnv,
-      blockedEnvNames: ["CUSTOM_ROUTER_SECRET", "CUSTOM_WORKER_SECRET", "CUSTOM_SHARED_SECRET"],
-      extraEnv: {
-        CUSTOM_ROUTER_SECRET: "should-never-survive",
-        USER_TOOL_FLAG: "1",
+      sourceEnv: {
+        PATH: "/usr/bin:/bin", HOME: "/Users/example", SSH_AUTH_SOCK: "/tmp/agent.sock",
+        GH_TOKEN: "gh-user-token-kept-in-trusted", KULO_AUTH_TOKEN: "kulo-secret-token",
+        KULO_HINDSIGHT_API_KEY: "kulo-hindsight-default",
+        CUSTOM_ROUTER_SECRET: "r", CUSTOM_WORKER_SECRET: "w", CUSTOM_SHARED_SECRET: "s",
       },
+      blockedEnvNames: ["CUSTOM_ROUTER_SECRET", "CUSTOM_WORKER_SECRET", "CUSTOM_SHARED_SECRET"],
+      extraEnv: { CUSTOM_ROUTER_SECRET: "should-never-survive", USER_TOOL_FLAG: "1" },
     });
-    expect(trusted.SSH_AUTH_SOCK).toBe("/tmp/agent.sock");
-    expect(trusted.GH_TOKEN).toBe("gh-user-token-kept-in-trusted");
-    expect(trusted.USER_TOOL_FLAG).toBe("1");
-    expect(trusted.KULO_AUTH_TOKEN).toBeUndefined();
-    expect(trusted.KULO_HINDSIGHT_API_KEY).toBeUndefined();
-    expect(trusted.CUSTOM_ROUTER_SECRET).toBeUndefined();
-    expect(trusted.CUSTOM_WORKER_SECRET).toBeUndefined();
-    expect(trusted.CUSTOM_SHARED_SECRET).toBeUndefined();
+    expect(trusted).toMatchObject({
+      SSH_AUTH_SOCK: "/tmp/agent.sock", GH_TOKEN: "gh-user-token-kept-in-trusted", USER_TOOL_FLAG: "1",
+    });
+    for (const k of ["KULO_AUTH_TOKEN", "KULO_HINDSIGHT_API_KEY", "CUSTOM_ROUTER_SECRET", "CUSTOM_WORKER_SECRET", "CUSTOM_SHARED_SECRET"]) {
+      expect(trusted[k]).toBeUndefined();
+    }
+    expect(stripBlockedEnv({ custom_router_secret: "x", KEEP: "y" }, ["CUSTOM_ROUTER_SECRET"])).toEqual({ KEEP: "y" });
 
-    // stripBlockedEnv is case-insensitive
-    const stripped = stripBlockedEnv({ custom_router_secret: "x", KEEP: "y" }, ["CUSTOM_ROUTER_SECRET"]);
-    expect(stripped).toEqual({ KEEP: "y" });
-
-    // TrustedLocalExecutionEnv respects inheritEnv: false
-    const workDir = tempDir("kulo-c2-inherit-");
-    vi.stubEnv("SYNTHETIC_HOST_LEAK_CANARY", "must-not-leak-when-inherit-false");
+    const workDir = useTempDir("kulo-c2-inherit-");
+    stubEnv({ SYNTHETIC_HOST_LEAK_CANARY: "must-not-leak-when-inherit-false" });
     const env = new TrustedLocalExecutionEnv({
-      id: "trusted-test",
-      cwd: workDir,
-      blockedEnvNames: () => ["CUSTOM_ROUTER_SECRET"],
+      id: "trusted-test", cwd: workDir, blockedEnvNames: () => ["CUSTOM_ROUTER_SECRET"],
     });
     let captured = "";
+    const script = "process.stdout.write(JSON.stringify({ canary: process.env.SYNTHETIC_HOST_LEAK_CANARY ?? null, custom: process.env.EXPLICIT_ONLY ?? null }))";
     const res = await env.exec(
-      [process.execPath, "-e", "process.stdout.write(JSON.stringify({ canary: process.env.SYNTHETIC_HOST_LEAK_CANARY ?? null, custom: process.env.EXPLICIT_ONLY ?? null }))"],
-      { inheritEnv: false, env: { EXPLICIT_ONLY: "yes" }, onOutput: (chunk) => { captured += chunk; } },
-      context,
+      [process.execPath, "-e", script],
+      { inheritEnv: false, env: { EXPLICIT_ONLY: "yes" }, onOutput: (c) => { captured += c; } },
+      ctx,
     );
     expect(res.ok).toBe(true);
     expect(JSON.parse(captured)).toEqual({ canary: null, custom: "yes" });
 
-    // createTrustedWorkerSession writes ZERO env.json files to controlRoot
-    const controlRoot = tempDir("kulo-c2-ctrl-");
+    const controlRoot = useTempDir("kulo-c2-ctrl-");
     const session = createTrustedWorkerSession({
-      workspaceDir: workDir,
-      controlRoot,
-      blockedEnvNames: ["CUSTOM_ROUTER_SECRET"],
+      workspaceDir: workDir, controlRoot, blockedEnvNames: ["CUSTOM_ROUTER_SECRET"],
     });
-    const scanFiles = (root: string): string[] => {
-      if (!fs.existsSync(root)) return [];
-      const out: string[] = [];
-      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-        const full = path.join(root, entry.name);
-        out.push(full);
-        if (entry.isDirectory()) out.push(...scanFiles(full));
-      }
-      return out;
-    };
-    expect(scanFiles(controlRoot).some((f) => f.includes("env.json"))).toBe(false);
+    const walk = (root: string): string[] => (
+      fs.existsSync(root)
+        ? fs.readdirSync(root, { withFileTypes: true }).flatMap((e) => {
+          const full = path.join(root, e.name);
+          return e.isDirectory() ? [full, ...walk(full)] : [full];
+        })
+        : []
+    );
+    expect(walk(controlRoot).some((f) => f.includes("env.json"))).toBe(false);
     await session.cleanup();
-    expect(scanFiles(controlRoot).some((f) => f.includes("env.json"))).toBe(false);
-  });
+    expect(walk(controlRoot).some((f) => f.includes("env.json"))).toBe(false);
 
-  it("buildSafeMcpDiscoveryEnv exposes host tool discovery vars while excluding unrelated business secrets", () => {
     const mcpEnv = buildSafeMcpDiscoveryEnv({
       sourceEnv: {
-        PATH: "/opt/homebrew/bin:/usr/bin:/bin",
-        HOME: "/Users/example",
-        SSH_AUTH_SOCK: "/tmp/ssh.sock",
-        DOCKER_HOST: "unix:///var/run/docker.sock",
-        GOPATH: "/Users/example/go",
-        HTTPS_PROXY: "http://127.0.0.1:7890",
-        NPM_TOKEN: "npm_secret_publish_token",
-        STRIPE_SECRET_KEY: "sk_live_secret",
-        AWS_SECRET_ACCESS_KEY: "aws_secret_value",
-        KULO_AUTH_TOKEN: "kulo_internal_token",
+        PATH: "/opt/homebrew/bin:/usr/bin:/bin", HOME: "/Users/example",
+        SSH_AUTH_SOCK: "/tmp/ssh.sock", DOCKER_HOST: "unix:///var/run/docker.sock",
+        GOPATH: "/Users/example/go", HTTPS_PROXY: "http://127.0.0.1:7890",
+        NPM_TOKEN: "npm_secret", STRIPE_SECRET_KEY: "sk_live_secret",
+        AWS_SECRET_ACCESS_KEY: "aws_secret", KULO_AUTH_TOKEN: "kulo_internal",
       },
       extraEnv: { MCP_CONFIGURED_TOKEN: "explicit-from-vault" },
     });
-    expect(mcpEnv.SSH_AUTH_SOCK).toBe("/tmp/ssh.sock");
-    expect(mcpEnv.DOCKER_HOST).toBe("unix:///var/run/docker.sock");
-    expect(mcpEnv.GOPATH).toBe("/Users/example/go");
-    expect(mcpEnv.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
-    expect(mcpEnv.MCP_CONFIGURED_TOKEN).toBe("explicit-from-vault");
-    expect(mcpEnv.NPM_TOKEN).toBeUndefined();
-    expect(mcpEnv.STRIPE_SECRET_KEY).toBeUndefined();
-    expect(mcpEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
-    expect(mcpEnv.KULO_AUTH_TOKEN).toBeUndefined();
+    expect(mcpEnv).toMatchObject({
+      SSH_AUTH_SOCK: "/tmp/ssh.sock", DOCKER_HOST: "unix:///var/run/docker.sock",
+      GOPATH: "/Users/example/go", HTTPS_PROXY: "http://127.0.0.1:7890",
+      MCP_CONFIGURED_TOKEN: "explicit-from-vault",
+    });
+    for (const k of ["NPM_TOKEN", "STRIPE_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "KULO_AUTH_TOKEN"]) {
+      expect(mcpEnv[k]).toBeUndefined();
+    }
   });
 });
 
-describe("C3: Cross-device trusted-host-v1 negotiation, legacy peer fallback, and non-destructive hot switch", () => {
-  it("falls back legacy peers without trusted-host-v1 to sandboxed, strips executionMode on wire, and reports sandboxless trusted-host-v1 peer ready in trusted mode", () => {
-    const legacyPeer = fakeDescriptor({
+describe("C3: trusted-host-v1 negotiation, legacy peer fallback, and non-destructive hot switch", () => {
+  it("negotiates peer execution modes, strips executionMode for legacy peers, and reports readiness", () => {
+    const legacyPeer = makeEnvDescriptor({
+      id: "remote-1", name: "Remote Mac", kind: "remote", rootDir: "/tmp/remote",
+      platform: "darwin", arch: "arm64",
       capabilities: ["fs", "bash", "worker-isolation", "worker-isolation-macos"],
     });
-    const modernSandboxlessPeer = fakeDescriptor({
-      id: "linux-box",
-      platform: "linux",
+    const modernPeer = makeEnvDescriptor({
+      id: "linux-box", name: "Remote Mac", kind: "remote", rootDir: "/tmp/remote",
+      platform: "linux", arch: "arm64",
       capabilities: ["fs", "bash", TRUSTED_HOST_EXECUTION_CAPABILITY],
     });
-
     expect(resolveEffectiveExecutionMode({ hubTrustMode: "trusted", descriptor: legacyPeer, isLocal: false })).toBe("sandboxed");
-    expect(resolveEffectiveExecutionMode({ hubTrustMode: "trusted", descriptor: modernSandboxlessPeer, isLocal: false })).toBe("trusted");
-    expect(resolveEffectiveExecutionMode({ hubTrustMode: "sandboxed", descriptor: modernSandboxlessPeer, isLocal: false })).toBe("sandboxed");
+    expect(resolveEffectiveExecutionMode({ hubTrustMode: "trusted", descriptor: modernPeer, isLocal: false })).toBe("trusted");
+    expect(resolveEffectiveExecutionMode({ hubTrustMode: "sandboxed", descriptor: modernPeer, isLocal: false })).toBe("sandboxed");
 
-    const scopedHostLegacy = scopeHostActionForTarget(
+    const hostLeg = scopeHostActionForTarget(
       { action: "read_file", path: "/tmp/a", executionMode: "trusted" } as never,
-      "sandboxed",
-      legacyPeer.capabilities,
-      false,
+      "sandboxed", legacyPeer.capabilities, false,
     );
-    expect("executionMode" in scopedHostLegacy).toBe(false);
-    const scopedHostModern = scopeHostActionForTarget(
+    expect("executionMode" in hostLeg).toBe(false);
+    const hostMod = scopeHostActionForTarget(
       { action: "read_file", path: "/tmp/a" } as never,
-      "trusted",
-      modernSandboxlessPeer.capabilities,
-      false,
+      "trusted", modernPeer.capabilities, false,
     );
-    expect(scopedHostModern.executionMode).toBe("trusted");
-
-    const scopedCuLegacy = scopeComputerUseForTarget(
+    expect(hostMod.executionMode).toBe("trusted");
+    const cuLeg = scopeComputerUseForTarget(
       { tool: "browser", action: "status", executionMode: "trusted" } as never,
-      "sandboxed",
-      legacyPeer.capabilities,
-      false,
+      "sandboxed", legacyPeer.capabilities, false,
     );
-    expect("executionMode" in scopedCuLegacy).toBe(false);
+    expect("executionMode" in cuLeg).toBe(false);
 
-    expect(isWorkerEnvReady(modernSandboxlessPeer, "trusted")).toBe(true);
-    expect(isWorkerEnvReady(modernSandboxlessPeer, "sandboxed")).toBe(false);
-    expect(isWorkerEnvReady(modernSandboxlessPeer, "trusted", { requireOsIsolation: true })).toBe(false);
+    expect(isWorkerEnvReady(modernPeer, "trusted")).toBe(true);
+    expect(isWorkerEnvReady(modernPeer, "sandboxed")).toBe(false);
+    expect(isWorkerEnvReady(modernPeer, "trusted", { requireOsIsolation: true })).toBe(false);
   });
 
-  it("hot-switching executionTrustMode retires idle workers non-destructively without killing active runEpoch", async () => {
-    const dir = tempDir("kulo-c3-hotswitch-");
-    let releaseWorker!: () => void;
-    const gate = new Promise<void>((r) => { releaseWorker = r; });
-    const { hub, provider } = await openTrustHub(dir);
-
-    let workerStarted = false;
-    provider.setResponses([
-      async () => {
-        workerStarted = true;
+  it("hot-switching executionTrustMode retires idle workers without killing active runEpoch", async () => {
+    const dir = useTempDir("kulo-c3-hotswitch-");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let started = false;
+    const { hub } = await openTrustHub(dir, {
+      orchestrator: () => textTurn("done"),
+      worker: async () => {
+        started = true;
         await gate;
-        return fauxAssistantMessage([fauxToolCall("kulo_report", { state: "ready", summary: "completed under frozen trusted epoch" })], { stopReason: "toolUse" });
+        return reportTurn("completed under frozen trusted epoch");
       },
-      () => fauxAssistantMessage([fauxText("done")]),
-    ]);
-
-    const projectDir = path.join(dir, "proj");
-    fs.mkdirSync(projectDir, { recursive: true });
-    const project = await hub.projects.create({ commandId: "p-hot", name: "HotSwitch", deviceId: "local", workspaceDir: projectDir });
-    const card = await hub.dispatchTicket({
-      commandId: "t-hot-1",
-      title: "Hot switch survival",
-      goal: "Survive mode switch without being killed",
-      scope: "proj",
-      role: "coder",
-      projectId: project.id,
     });
-
-    await vi.waitFor(() => expect(workerStarted).toBe(true), { timeout: 8_000, interval: 20 });
-
+    const { card } = await dispatchProjectTicket(hub, dir, "hot");
+    await waitFor(() => started, 8_000);
     const v1 = hub.getSettingsView();
-    await hub.updateSettingsBlock("executor", v1.blocks.executor.revision, { ...v1.blocks.executor.value, executionTrustMode: "sandboxed" }, context);
+    await hub.updateSettingsBlock("executor", v1.blocks.executor.revision, { ...v1.blocks.executor.value, executionTrustMode: "sandboxed" }, ctx);
     expect(hub.getSettingsView().blocks.executor.value.executionTrustMode).toBe("sandboxed");
-
-    const midSnap = await hub.harness.snapshot(KuloStateDoc, context);
-    expect(midSnap?.tickets[card.id]?.status).toBe("running");
-    expect(midSnap?.ticketExecutionModes?.[card.id]?.mode).toBe("trusted");
-
-    releaseWorker();
-    await vi.waitFor(async () => {
-      const snap = await hub.harness.snapshot(KuloStateDoc, context);
-      expect(snap?.tickets[card.id]?.status).toBe("ready");
-    }, { timeout: 8_000, interval: 20 });
+    const mid = await hub.harness.snapshot(KuloStateDoc, ctx);
+    expect(mid?.tickets[card.id]?.status).toBe("running");
+    expect(mid?.ticketExecutionModes?.[card.id]?.mode).toBe("trusted");
+    release();
+    await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[card.id]?.status === "ready", 8_000);
   });
 });
 
 describe("C4: childStdin:'null' EOF cleanup and symlink protection on core stateDir", () => {
-  it("terminates child process promptly on parent stdin EOF even when childStdin is 'null'", async () => {
-    const controlDir = tempDir("kulo-c4-sup-");
+  it("terminates child on parent stdin EOF and blocks trusted Worker symlink reads into core stateDir", async () => {
+    const controlDir = useTempDir("kulo-c4-sup-");
     const pidFile = path.join(controlDir, "child.pid");
     const childCode = `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 60000);`;
-
     const cmd = supervisedCommand([process.execPath, "-e", childCode], controlDir, undefined, {
-      childStdin: "null",
-      envPolicy: { mode: "trusted", blockedEnvNames: [] },
+      childStdin: "null", envPolicy: { mode: "trusted", blockedEnvNames: [] },
     });
     const sup = spawn(cmd[0]!, cmd.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
-    cleanups.push(() => { try { sup.kill("SIGKILL"); } catch {} });
-
-    await vi.waitFor(() => expect(fs.existsSync(pidFile)).toBe(true), { timeout: 5_000, interval: 20 });
+    registerCleanup(() => { try { sup.kill("SIGKILL"); } catch {} });
+    await waitFor(() => fs.existsSync(pidFile), 5_000);
     const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
     expect(childPid).toBeGreaterThan(0);
-
-    const exitPromise = new Promise<number | null>((resolve) => sup.once("exit", (code) => resolve(code)));
+    const exited = new Promise<number | null>((r) => sup.once("exit", (c) => r(c)));
     sup.stdin.end();
-    await exitPromise;
+    await exited;
+    await waitFor(() => {
+      try {
+        process.kill(childPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 5_000);
 
-    await vi.waitFor(() => {
-      let alive = true;
-      try { process.kill(childPid, 0); } catch { alive = false; }
-      expect(alive).toBe(false);
-    }, { timeout: 5_000, interval: 25 });
-  });
-
-  it("blocks trusted Worker file tool from reading core stateDir files via symlink inside workspace", async () => {
-    const dir = tempDir("kulo-c4-symlink-");
-    const { hub, provider } = await openTrustHub(dir);
-    const projectDir = path.join(dir, "proj");
-    fs.mkdirSync(projectDir, { recursive: true });
-    const coreTarget = path.join(dir, "state", "credentials.json");
-    fs.writeFileSync(coreTarget, JSON.stringify({ synthetic: "CORE-VAULT-SECRET" }));
-    const linkPath = path.join(projectDir, "sneaky-link.json");
-    fs.symlinkSync(coreTarget, linkPath);
-
+    const dir = useTempDir("kulo-c4-symlink-");
+    const linkPath = path.join(dir, "proj", "sneaky-link.json");
     let readResultText = "";
     let step = 0;
-    provider.setResponses(Array.from({ length: 12 }, () => (ctx) => {
-      const toolResults = ctx.messages.filter((m) => m.role === "toolResult");
-      if (toolResults.length > 0 && !readResultText) {
-        readResultText = JSON.stringify(toolResults[0]);
-      }
-      if (step++ === 0) {
-        return fauxAssistantMessage([fauxToolCall("read", { path: linkPath })], { stopReason: "toolUse" });
-      }
-      return fauxAssistantMessage([fauxToolCall("kulo_report", { state: "ready", summary: "checked" })], { stopReason: "toolUse" });
-    }));
-
-    const project = await hub.projects.create({ commandId: "p-sym", name: "SymlinkCheck", deviceId: "local", workspaceDir: projectDir });
-    const card = await hub.dispatchTicket({
-      commandId: "t-sym-1",
-      title: "Symlink guard check",
-      goal: "Attempt reading symlink to credentials.json",
-      scope: "proj",
-      role: "coder",
-      projectId: project.id,
+    const { hub } = await openTrustHub(dir, {
+      orchestrator: () => textTurn("ok"),
+      worker: (tctx) => {
+        const res = toolResults(tctx);
+        if (res.length > 0 && !readResultText) readResultText = JSON.stringify(res[0]);
+        return step++ === 0 ? toolTurn("read", { path: linkPath }) : reportTurn("checked");
+      },
     });
-    await vi.waitFor(async () => {
-      const snap = await hub.harness.snapshot(KuloStateDoc, context);
-      expect(snap?.tickets[card.id]?.status).toBe("ready");
-    }, { timeout: 10_000, interval: 25 });
-
+    const coreTarget = path.join(dir, "state", "credentials.json");
+    fs.writeFileSync(coreTarget, JSON.stringify({ synthetic: "CORE-VAULT-SECRET" }));
+    fs.mkdirSync(path.join(dir, "proj"), { recursive: true });
+    fs.symlinkSync(coreTarget, linkPath);
+    const { card } = await dispatchProjectTicket(hub, dir, "sym");
+    await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[card.id]?.status === "ready", 10_000);
     expect(readResultText).toContain("Blocked access");
     expect(readResultText).not.toContain("CORE-VAULT-SECRET");
   });
 });
 
-describe("C5: Private web_fetch & Exa/Tavily bypass, connection read-decoupling, Stdio MCP generation race, and strict RFC 9110 redirects", () => {
-  it("never routes private/loopback URLs to cloud Exa/Tavily adapters and blocks cloud metadata IPs", async () => {
-    expect(isCloudMetadataHostOrIp("169.254.169.254")).toBe(true);
-    expect(isCloudMetadataHostOrIp("100.100.100.200")).toBe(true);
-    expect(isCloudMetadataHostOrIp("metadata.google.internal")).toBe(true);
+describe("C5: Private web_fetch, connection read-decoupling, Stdio MCP race, and RFC 9110 redirects", () => {
+  it("never routes private URLs to cloud Exa/Tavily, blocks metadata IPs, and keeps private http readable in sandboxed mode", async () => {
+    for (const ip of ["169.254.169.254", "100.100.100.200", "metadata.google.internal"]) {
+      expect(isCloudMetadataHostOrIp(ip)).toBe(true);
+    }
     expect(isPrivateOrLoopbackHost("127.0.0.1")).toBe(true);
     expect(isPrivateOrLoopbackHost("192.168.1.50")).toBe(true);
     expect(isPrivateOrLoopbackHost("example.com")).toBe(false);
 
-    const localServer = http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end("<html><head><title>Local Intranet</title></head><body><p>Private LAN payload</p></body></html>");
+    const local = await createMockHttpServer({
+      "*": {
+        status: 200, headers: { "content-type": "text/html; charset=utf-8" },
+        body: "<html><head><title>Local</title></head><body><p>Private LAN payload</p></body></html>",
+      },
     });
-    await new Promise<void>((resolve) => localServer.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => new Promise<void>((resolve) => localServer.close(() => resolve())));
-    const port = (localServer.address() as { port: number }).port;
-
-    const cloudSpy = vi.fn(async () => new Response("should never be called", { status: 500 }));
-    const searchDir = tempDir("kulo-c5-search-");
+    const cloudSpy = vi.fn(async () => new Response("never", { status: 500 }));
+    const searchDir = useTempDir("kulo-c5-search-");
     const { hub } = await openTrustHub(searchDir);
     const search = new KuloSearch({
       harness: hub.harness,
@@ -564,262 +412,380 @@ describe("C5: Private web_fetch & Exa/Tavily bypass, connection read-decoupling,
       credentials: new FileCredentialStore(path.join(searchDir, "state", "credentials.json")),
       fetch: cloudSpy,
     });
-    cleanups.push(() => search.close());
+    registerCleanup(() => search.close());
     await search.configure({ name: "Cloud Exa", adapter: "exa", apiKey: "synthetic-exa-key" });
-
-    const page = await search.fetch(`http://127.0.0.1:${port}/status`, undefined, { allowPrivateNetwork: true });
+    const page = await search.fetch(`${local.origin}/status`, undefined, { allowPrivateNetwork: true });
     expect(page.content).toContain("Private LAN payload");
     expect(cloudSpy).not.toHaveBeenCalled();
+    await expect(
+      search.fetch("http://100.100.100.200/latest/meta-data/", undefined, { allowPrivateNetwork: true }),
+    ).rejects.toThrow(/云元数据/);
 
-    await expect(search.fetch("http://100.100.100.200/latest/meta-data/", undefined, { allowPrivateNetwork: true }))
-      .rejects.toThrow(/云元数据/);
-  });
-
-  it("keeps private http:// connections readable after switching from trusted to sandboxed and restarting, while blocking execution", async () => {
-    const dir = tempDir("kulo-c5-conn-");
-    const keyStore = makeFakeKeyStore();
+    const connDir = useTempDir("kulo-c5-conn-");
+    const ks = fakeKeyStore();
     let mode: ExecutionTrustMode = "trusted";
-
-    const conn1 = new KuloConnections({
-      stateDir: dir,
-      vault: new LocalConnectionVault({ stateDir: dir, keyStore }),
-      getExecutionTrustMode: () => mode,
-    });
-    await conn1.initialize();
-    const saved = await conn1.save({
-      kind: "api-key",
-      name: "LAN Service",
-      url: "http://192.168.1.50:8080",
-      authType: "bearer",
-      secrets: { apiKey: "lan-secret-token" },
+    const openConn = async () => {
+      const c = new KuloConnections({
+        stateDir: connDir, vault: new LocalConnectionVault({ stateDir: connDir, keyStore: ks }),
+        getExecutionTrustMode: () => mode,
+      });
+      await c.initialize();
+      return c;
+    };
+    const c1 = await openConn();
+    const saved = await c1.save({
+      kind: "api-key", name: "LAN Service", url: "http://192.168.1.50:8080",
+      authType: "bearer", secrets: { apiKey: "lan-secret-token" },
     });
     expect(saved.url).toBe("http://192.168.1.50:8080/");
-
-    // Switch back to sandboxed & reopen fresh instance from disk -> reading/listing MUST succeed
     mode = "sandboxed";
-    const conn2 = new KuloConnections({
-      stateDir: dir,
-      vault: new LocalConnectionVault({ stateDir: dir, keyStore }),
-      getExecutionTrustMode: () => mode,
-    });
-    await conn2.initialize();
-    const listed = (await conn2.snapshot()).connections;
-    expect(listed).toHaveLength(1);
-    expect(listed[0]!.url).toBe("http://192.168.1.50:8080/");
-
-    // Executing in sandboxed mode MUST be blocked
-    conn2.grant("T-0001", 1, [saved.id]);
-    await expect(
-      conn2.use("T-0001", 1, saved.id, { kind: "http", path: "/health", method: "GET" }),
-    ).rejects.toThrow(/HTTPS|内网|私网|受限|不可访问|阻止|隔离/);
+    const c2 = await openConn();
+    expect((await c2.snapshot()).connections).toMatchObject([{ url: "http://192.168.1.50:8080/" }]);
+    c2.grant("T-0001", 1, [saved.id]);
+    await expect(c2.use("T-0001", 1, saved.id, { kind: "http", path: "/health", method: "GET" }))
+      .rejects.toThrow(/HTTPS|内网|私网|受限|不可访问|阻止|隔离/);
   });
 
-  it("rejects in-flight stdio MCP connection with 409 connection_conflict when invalidated mid-connect", async () => {
+  it("rejects invalidated in-flight stdio MCP (409) and enforces strict RFC 9110 cross-origin redirects", async () => {
     let releaseConnect!: () => void;
-    const connectGate = new Promise<void>((r) => { releaseConnect = r; });
+    const gate = new Promise<void>((r) => { releaseConnect = r; });
     const fakeClose = vi.fn(async () => {});
-
-    const dir = tempDir("kulo-c5-mcppool-");
+    const dir = useTempDir("kulo-c5-mcppool-");
     const pool = new McpConnectionPool({
-      vault: new LocalConnectionVault({ stateDir: dir, keyStore: makeFakeKeyStore() }),
+      vault: new LocalConnectionVault({ stateDir: dir, keyStore: fakeKeyStore() }),
       locks: new McpOAuthRefreshLockManager(dir),
       getBinding: () => "stdio:echo",
-      redact: (s) => s,
-      onSecrets: () => {},
-      onAuthorizedChange: () => {},
-      onDiscoveryUpdated: () => {},
+      redact: (s) => s, onSecrets: () => {}, onAuthorizedChange: () => {}, onDiscoveryUpdated: () => {},
       transportFactory: async () => {
-        await connectGate;
+        await gate;
         let handler: ((msg: unknown) => void) | undefined;
         return {
-          onMessage: (cb: (msg: unknown) => void) => { handler = cb; return () => { handler = undefined; }; },
-          onClose: () => () => {},
-          onError: () => () => {},
-          start: async () => {},
+          onMessage: (cb: (msg: unknown) => void) => {
+            handler = cb;
+            return () => {
+              handler = undefined;
+            };
+          },
+          onClose: () => () => {}, onError: () => () => {}, start: async () => {}, close: fakeClose,
           send: async (msg: { id?: number; method?: string }) => {
             if (msg.method === "initialize" && msg.id !== undefined) {
               queueMicrotask(() => handler?.({
-                jsonrpc: "2.0",
-                id: msg.id,
+                jsonrpc: "2.0", id: msg.id,
                 result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "fake", version: "1.0" } },
               }));
             }
           },
-          close: fakeClose,
         } as never;
       },
     });
-    cleanups.push(() => pool.close());
-
-    const record = {
-      id: "mcp-stdio-race",
-      name: "Race MCP",
-      kind: "mcp" as const,
-      mcpTransport: "stdio" as const,
-      mcpCommand: "echo",
-      mcpArgs: ["hi"],
-      revision: 1,
-      status: "ready" as const,
-      createdAt: 1,
-      updatedAt: 1,
+    registerCleanup(() => pool.close());
+    const rec = {
+      id: "mcp-stdio-race", name: "Race MCP", kind: "mcp" as const, mcpTransport: "stdio" as const,
+      mcpCommand: "echo", mcpArgs: ["hi"], revision: 1, status: "ready" as const, createdAt: 1, updatedAt: 1,
     };
-
-    const inFlight = pool.execute(record as never, {}, "stdio:echo", { kind: "mcp", action: "list_tools", refresh: true });
+    const inFlight = pool.execute(rec as never, {}, "stdio:echo", { kind: "mcp", action: "list_tools", refresh: true });
     await pool.invalidateStdioConnections();
     releaseConnect();
-
     await expect(inFlight).rejects.toMatchObject({ status: 409, code: "connection_conflict" });
-    await vi.waitFor(() => expect(fakeClose).toHaveBeenCalled());
-  });
+    await waitFor(() => fakeClose.mock.calls.length > 0, 5_000);
 
-  it("enforces strict RFC 9110 cross-origin redirects: aborts mutating/body 307/308 so target receives zero bytes, strips auth on GET 302, blocks cloud metadata redirect", async () => {
-    expect(() =>
-      prepareSafeHttpRedirect({
-        status: 307,
-        location: "https://other.example/hook",
-        currentUrl: new URL("https://api.example/v1/items"),
-        initialOrigin: "https://api.example",
-        method: "POST",
-        headers: new Headers({ authorization: "Bearer secret" }),
-        body: '{"data":1}',
-      }),
-    ).toThrow(/跨站重定向/);
+    expect(() => prepareSafeHttpRedirect({
+      status: 307, location: "https://other.example/hook",
+      currentUrl: new URL("https://api.example/v1/items"), initialOrigin: "https://api.example",
+      method: "POST", headers: new Headers({ authorization: "Bearer secret" }), body: '{"data":1}',
+    })).toThrow(/跨站重定向/);
 
-    const getRedirect = prepareSafeHttpRedirect({
-      status: 302,
-      location: "https://cdn.example/file",
-      currentUrl: new URL("https://api.example/download"),
-      initialOrigin: "https://api.example",
-      method: "GET",
-      headers: new Headers({
-        authorization: "Bearer secret",
-        cookie: "sid=1",
-        "x-api-key": "custom-secret",
-        accept: "application/json",
-      }),
-      authHeaderName: "X-Api-Key",
+    const getRedir = prepareSafeHttpRedirect({
+      status: 302, location: "https://cdn.example/file",
+      currentUrl: new URL("https://api.example/download"), initialOrigin: "https://api.example",
+      method: "GET", authHeaderName: "X-Api-Key",
+      headers: new Headers({ authorization: "Bearer s", cookie: "sid=1", "x-api-key": "k", accept: "application/json" }),
     });
-    expect(getRedirect.headers.get("authorization")).toBeNull();
-    expect(getRedirect.headers.get("cookie")).toBeNull();
-    expect(getRedirect.headers.get("x-api-key")).toBeNull();
-    expect(getRedirect.headers.get("accept")).toBe("application/json");
+    expect(getRedir.headers.get("authorization")).toBeNull();
+    expect(getRedir.headers.get("cookie")).toBeNull();
+    expect(getRedir.headers.get("x-api-key")).toBeNull();
+    expect(getRedir.headers.get("accept")).toBe("application/json");
 
-    let secondHits = 0;
-    const secondServer = http.createServer((_req, res) => {
-      secondHits++;
-      res.writeHead(200);
-      res.end("second");
+    const second = await createMockHttpServer({ "*": { status: 200, body: "second" } });
+    const first = await createMockHttpServer({
+      "/cross-307": { status: 307, headers: { location: `${second.origin}/sink` } },
+      "/meta-302": { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } },
+      "*": { status: 200, body: "ok" },
     });
-    await new Promise<void>((resolve) => secondServer.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => new Promise<void>((resolve) => secondServer.close(() => resolve())));
-    const secondPort = (secondServer.address() as { port: number }).port;
-
-    const firstServer = http.createServer((req, res) => {
-      if (req.url === "/cross-307") {
-        res.writeHead(307, { location: `http://127.0.0.1:${secondPort}/sink` });
-        res.end();
-        return;
-      }
-      if (req.url === "/meta-302") {
-        res.writeHead(302, { location: "http://169.254.169.254/latest/meta-data/" });
-        res.end();
-        return;
-      }
-      res.writeHead(200);
-      res.end("ok");
-    });
-    await new Promise<void>((resolve) => firstServer.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => new Promise<void>((resolve) => firstServer.close(() => resolve())));
-    const firstPort = (firstServer.address() as { port: number }).port;
-
-    const mcpFetch = createMcpFetch({
-      allowPrivateNetwork: true,
-      allowPrivateHttp: true,
-      allowSafeRedirects: true,
-    });
-
-    await expect(
-      mcpFetch(`http://127.0.0.1:${firstPort}/cross-307`, {
-        method: "POST",
-        body: '{"secret":"payload"}',
-        headers: { "content-type": "application/json" },
-      }),
-    ).rejects.toThrow(/跨站重定向/);
-    expect(secondHits).toBe(0);
-
-    await expect(mcpFetch(`http://127.0.0.1:${firstPort}/meta-302`, { method: "GET" })).rejects.toThrow(/元数据/);
+    const mcpFetch = createMcpFetch({ allowPrivateNetwork: true, allowPrivateHttp: true, allowSafeRedirects: true });
+    await expect(mcpFetch(`${first.origin}/cross-307`, {
+      method: "POST", body: '{"secret":"payload"}', headers: { "content-type": "application/json" },
+    })).rejects.toThrow(/跨站重定向/);
+    expect(second.requests).toHaveLength(0);
+    await expect(mcpFetch(`${first.origin}/meta-302`, { method: "GET" })).rejects.toThrow(/元数据/);
   });
 });
 
-describe("C6: ComputerUseService persistent profile, concurrent ephemeral downgrade, crash recovery meta, and autoConnect non-destructive close", () => {
-  it("assigns persistent profile to first trusted session, downgrades concurrent second session to ephemeral, persists recovery meta, and preserves autoConnect tabs on close", async () => {
-    const rootDir = tempDir("kulo-c6-cu-");
-    const calls: Array<{ args: string[]; input?: string }> = [];
-    const runner = vi.fn(async (req: { args: string[]; input?: string }) => {
-      calls.push({ args: [...req.args], input: req.input });
+describe("C6: ComputerUseService persistent profile, ephemeral downgrade, recovery meta, and autoConnect", () => {
+  it("manages persistent/ephemeral profile locking, crash recovery, and non-destructive autoConnect", async () => {
+    const rootDir = useTempDir("kulo-c6-cu-");
+    const calls: string[][] = [];
+    const svc = makeCuService(rootDir, async (req) => {
+      calls.push([...req.args]);
       return { success: true, data: { title: "OK", url: "https://example.com" } };
     });
-
-    const service = new ComputerUseService({
-      rootDir,
-      platform: "darwin",
-      browserEnabled: true,
-      resolveBrowserExecutable: () => ({}),
-      checkMacosChromeBackgroundTasks: async () => "allowed",
-      runner: runner as never,
-      getExecutionTrustMode: () => "trusted",
+    const open = (sessionId: string) => svc.request({
+      tool: "browser", action: "open", sessionId, url: "https://example.com", executionMode: "trusted",
     });
 
-    // Session 1 gets persistent profile
-    const open1 = await service.request({ tool: "browser", action: "open", sessionId: "s1", url: "https://example.com", executionMode: "trusted" });
-    expect(open1.ok).toBe(true);
-    expect((open1 as Extract<ComputerUseResult, { ok: true }>).data).toMatchObject({ profileMode: "persistent" });
-    const s1Call = calls.at(-1)!;
-    expect(s1Call.args).toContain("--profile");
+    const o1 = await open("s1");
+    expect(o1.ok && (o1 as Extract<ComputerUseResult, { ok: true }>).data).toMatchObject({ profileMode: "persistent" });
+    expect(calls.at(-1)!).toContain("--profile");
+    const o2 = await open("s2");
+    expect(o2.ok && (o2 as Extract<ComputerUseResult, { ok: true }>).data).toMatchObject({ profileMode: "ephemeral" });
+    expect(calls.at(-1)!).not.toContain("--profile");
 
-    // Session 2 concurrently downgrades to ephemeral (no --profile)
-    const open2 = await service.request({ tool: "browser", action: "open", sessionId: "s2", url: "https://example.com", executionMode: "trusted" });
-    expect(open2.ok).toBe(true);
-    expect((open2 as Extract<ComputerUseResult, { ok: true }>).data).toMatchObject({ profileMode: "ephemeral" });
-    const s2Call = calls.at(-1)!;
-    expect(s2Call.args).not.toContain("--profile");
-
-    // Recovery log persists meta for s1's profileDir
     const logPath = path.join(rootDir, "browser-sessions.json");
-    const persisted = JSON.parse(fs.readFileSync(logPath, "utf8")) as { sessions: string[]; meta?: Record<string, { profileDir?: string; autoConnect?: boolean }> };
+    const persisted = JSON.parse(fs.readFileSync(logPath, "utf8")) as {
+      sessions: string[]; meta?: Record<string, { profileDir?: string; autoConnect?: boolean }>;
+    };
     expect(persisted.sessions).toContain("s1");
     expect(persisted.meta?.s1?.profileDir).toBeTruthy();
 
-    // Closing s1 releases persistent profile lock so s3 reclaims persistent!
-    await service.request({ tool: "browser", action: "close", sessionId: "s1", executionMode: "trusted" });
-    const open3 = await service.request({ tool: "browser", action: "open", sessionId: "s3", url: "https://example.com", executionMode: "trusted" });
-    expect((open3 as Extract<ComputerUseResult, { ok: true }>).data).toMatchObject({ profileMode: "persistent" });
+    await svc.request({ tool: "browser", action: "close", sessionId: "s1", executionMode: "trusted" });
+    expect(((await open("s3")) as Extract<ComputerUseResult, { ok: true }>).data).toMatchObject({ profileMode: "persistent" });
 
-    // Simulate crash recovery: leave s3 in browser-sessions.json plus an autoConnect entry, instantiate new service
-    const crashLog = JSON.parse(fs.readFileSync(logPath, "utf8")) as { sessions: string[]; meta?: Record<string, { profileDir?: string; autoConnect?: boolean }> };
+    const crashLog = JSON.parse(fs.readFileSync(logPath, "utf8")) as typeof persisted;
     crashLog.sessions.push("s-auto");
     crashLog.meta = { ...(crashLog.meta ?? {}), "s-auto": { autoConnect: true } };
     fs.writeFileSync(logPath, JSON.stringify(crashLog));
 
-    const recoveryCalls: string[][] = [];
-    const recoveredService = new ComputerUseService({
-      rootDir,
-      platform: "darwin",
-      browserEnabled: true,
-      resolveBrowserExecutable: () => ({}),
-      checkMacosChromeBackgroundTasks: async () => "allowed",
-      runner: (async (req: { args: string[] }) => {
-        recoveryCalls.push([...req.args]);
-        return { success: true, data: {} };
-      }) as never,
-      getExecutionTrustMode: () => "trusted",
+    const recCalls: string[][] = [];
+    const recovered = makeCuService(rootDir, async (req) => {
+      recCalls.push([...req.args]);
+      return { success: true, data: {} };
     });
-    await recoveredService.request({ tool: "browser", action: "status", executionMode: "trusted" });
-    // Orphaned s3 was closed with its persisted --profile, while s-auto (autoConnect) was NOT destructively closed!
-    const s3Close = recoveryCalls.find((a) => a.includes("s3") && a.includes("close"));
-    expect(s3Close).toBeDefined();
+    await recovered.request({ tool: "browser", action: "status", executionMode: "trusted" });
+    const s3Close = recCalls.find((a) => a.includes("s3") && a.includes("close"));
     expect(s3Close).toContain("--profile");
-    const autoClose = recoveryCalls.find((a) => a.includes("s-auto") && a.includes("close"));
-    expect(autoClose).toBeUndefined();
+    expect(recCalls.find((a) => a.includes("s-auto") && a.includes("close"))).toBeUndefined();
+  });
+});
+
+describe("Hydrogen P0/P1 Hardening Regressions", () => {
+  it("P0-1, P0-2, P1-3: scoped release preserves sibling Workers/receipts and legacy WS peers stay sandboxed", async () => {
+    const root = useTempDir("kulo-p01-");
+    const wsDir = path.join(root, "workspace");
+    fs.mkdirSync(wsDir, { recursive: true });
+    const manager = new EnvManager({ localRootDir: root, initialExecutionTrustMode: "trusted" });
+    await manager.start();
+    registerCleanup(() => manager.close());
+
+    const wA = manager.createWorkerExecutionEnv("local", wsDir, { executionMode: "trusted", executionKey: "T-0001" });
+    const wB = manager.createWorkerExecutionEnv("local", wsDir, { executionMode: "trusted", executionKey: "T-0002" });
+    expect((await wA.writeFile("a.txt", "alive-a", ctx)).ok).toBe(true);
+    expect((await wB.writeFile("b.txt", "alive-b", ctx)).ok).toBe(true);
+
+    const hostDir = path.join(root, ".kulo-env", "executions", "kulo-host-action-live-test");
+    fs.mkdirSync(hostDir, { recursive: true });
+    fs.writeFileSync(path.join(hostDir, "owner.json"), JSON.stringify({
+      ownerPid: process.pid, workspaceDir: wsDir, temporaryDir: hostDir, cleanupModel: "process-group",
+    }));
+
+    expect((await manager.releaseWorkerExecutionEnv("local", wsDir, { executionMode: "trusted", executionKey: "T-0002" })).cleanupPending).toBe(false);
+    expect(fs.existsSync(hostDir)).toBe(true);
+    expect(await wA.readTextFile("a.txt", ctx)).toEqual({ ok: true, value: "alive-a" });
+    manager.setExecutionTrustMode("sandboxed", 2);
+    manager.setExecutionTrustMode("trusted", 3);
+    expect(await wA.readTextFile("a.txt", ctx)).toEqual({ ok: true, value: "alive-a" });
+    expect((await manager.releaseWorkerExecutionEnv("local", wsDir, { executionMode: "trusted", executionKey: "T-0001" })).cleanupPending).toBe(false);
+    expect(fs.existsSync(hostDir)).toBe(true);
+
+    const legacyDesc = makeEnvDescriptor({
+      id: "legacy-peer", name: "Legacy Peer", kind: "remote", rootDir: "/tmp/legacy",
+      platform: "darwin", arch: "arm64", capabilities: ["fs", "bash", "worker-isolation", "worker-isolation-macos"],
+    });
+    const getWsPeerConnection = vi.fn(() => null);
+    const workerConnections = new Map();
+    const bridgeCtx: BridgeExecutionContext = {
+      closed: false, localEnvId: "local", localConnection: null, localProjects: null, localStagedWorkspaces: null,
+      bridgePort: 12345, bridgeSecret: "secret", stdioRelayPath: "/tmp/relay.mjs", workerEnvIds: ["legacy-peer"],
+      deviceTokens: new Map(), revokedProjects: new Set(), workerConnections, retiredWorkerConnections: new Set(),
+      cleanupTasks: new Set(), executionTrustMode: "trusted",
+      isLocalEnv: (id) => id === "local", assertPiEnv: () => {},
+      getEnvDescriptor: (id) => (id === "legacy-peer" ? legacyDesc : undefined),
+      hasWsPeer: (id) => id === "legacy-peer",
+      getWsPeerDescriptor: (id) => (id === "legacy-peer" ? legacyDesc : undefined),
+      getWsPeerConnection, getSshPeerConnection: () => null,
+      getSandboxProtectedPaths: () => ["/tmp/protected"], getCoreProtectedPaths: () => ["/tmp/core"],
+      getBlockedEnvNames: () => [], abortRemoteStreams: () => false,
+      requestRemoteCleanup: async () => ({ cleanupPending: false }),
+    };
+    createBridgeExecutionEnv(bridgeCtx, "legacy-peer", "/tmp/legacy");
+    expect(getWsPeerConnection).not.toHaveBeenCalled();
+    expect(workerConnections.size).toBe(1);
+    const cached = [...workerConnections.values()][0];
+    expect(cached).toMatchObject({ executionMode: "sandboxed", isOrchestrator: true });
+    cached.connection.close();
+  });
+
+  it("P0-3: steering a ready ticket to runEpoch 2 re-freezes ticketExecutionModes and survives global hot-switch", async () => {
+    const dir = useTempDir("kulo-p03-");
+    let releaseEpoch2!: () => void;
+    const epoch2Gate = new Promise<void>((r) => { releaseEpoch2 = r; });
+    let epoch2Started = false;
+    let calls = 0;
+
+    const { hub } = await openTrustHub(dir, {
+      modelId: "epoch-model",
+      orchestrator: () => textTurn("ack"),
+      worker: async (tctx) => {
+        if (toolResults(tctx, "kulo_report").length > 0) return textTurn("ack");
+        if (allUserText(tctx).includes("Run epoch 2")) {
+          calls += 1;
+          epoch2Started = true;
+          await epoch2Gate;
+          return reportTurn("epoch 2 ready");
+        }
+        return reportTurn("epoch 1 ready");
+      },
+    });
+    const { card } = await dispatchProjectTicket(hub, dir, "ep");
+    await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[card.id]?.status === "ready", 8_000);
+    await hub.steerTicket({ commandId: "steer-ep-2", ticketId: card.id, text: "Run epoch 2" });
+    await waitFor(() => epoch2Started, 8_000);
+
+    const view = hub.getSettingsView();
+    await hub.updateSettingsBlock("executor", view.blocks.executor.revision, { ...view.blocks.executor.value, executionTrustMode: "sandboxed" }, ctx);
+    const snap = await hub.harness.snapshot(KuloStateDoc, ctx);
+    expect(snap?.tickets[card.id]?.runEpoch).toBe(2);
+    expect(snap?.ticketExecutionModes?.[card.id]).toEqual({ runEpoch: 2, mode: "trusted" });
+
+    releaseEpoch2();
+    await waitFor(async () => (await hub.harness.snapshot(KuloStateDoc, ctx))?.tickets[card.id]?.status === "ready", 8_000);
+    expect(calls).toBeGreaterThanOrEqual(1);
+  });
+
+  it("P1-1, P1-2, P1-4, P1-6, P1-8, P2-1, P2-4, P2-5: static/policy hardening invariants", async () => {
+    const ps = fs.readFileSync(path.resolve(process.cwd(), "packages/env/native/windows-job-runner.ps1"), "utf8");
+    const active = ps.split(/\r?\n/).filter((l) => !l.trimStart().startsWith("#")).join("\n");
+    expect(active).not.toMatch(/^\s*param\s*\(/m);
+    expect(active).not.toMatch(/\[Parameter\(/);
+    expect(active).not.toMatch(/\[CmdletBinding\(/);
+    expect(active).toContain("$args[0]");
+
+    for (const ip of ["fd00:0ec2:0:0:0:0:0:254", "fd00:ec2::254", "::ffff:a9fe:a9fe", "::ffff:6464:64c8"]) {
+      expect(isCloudMetadataHostOrIp(ip)).toBe(true);
+    }
+    const server = await createMockHttpServer({
+      "/imds-v6-aws": { status: 302, headers: { location: "http://[::ffff:169.254.169.254]/latest/meta-data/" } },
+      "/imds-v6-ali": { status: 302, headers: { location: "http://[::ffff:100.100.100.200]/latest/meta-data/" } },
+      "*": { status: 200, headers: { "content-type": "text/html" }, body: "<html><body>ok</body></html>" },
+    });
+    const realExec = (cmd: readonly string[]) =>
+      new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(cmd[0]!, cmd.slice(1) as string[], { timeout: 10_000 }, (err, stdout, stderr) => {
+          resolve({ exitCode: err ? 1 : 0, stdout: String(stdout), stderr: String(stderr) });
+        });
+      });
+    for (const route of ["/imds-v6-aws", "/imds-v6-ali"]) {
+      await expect(fetchWebPageViaEnv({ exec: realExec, url: `${server.origin}${route}` })).rejects.toThrow(/云元数据/);
+    }
+
+    const gDir = useTempDir("kulo-p14-");
+    const marker = path.join(gDir, "failover-trust-guard.json");
+    fs.writeFileSync(marker, JSON.stringify({ reason: "failover" }));
+    expect(hasFailoverTrustGuard(gDir)).toBe(true);
+    expect(fs.existsSync(marker)).toBe(true);
+    clearFailoverTrustGuard(gDir);
+    expect(hasFailoverTrustGuard(gDir)).toBe(false);
+
+    for (const p of [
+      "/Users/alice/.kulo/connection.json", "/Users/alice/.kulo-env/project-grants.json",
+      "/Users/alice/kulo/.secure/vault", "/Users/alice/kulo/.kulo-state/kulo.sqlite",
+    ]) expect(isRemoteKuloCorePath(p)).toBe(true);
+    expect(isRemoteKuloCorePath("/Users/alice/projects/app/devices.json")).toBe(false);
+    expect(isProtectedAcpPath("/tmp/kulo-state/credentials.json", false, "codex", "trusted")).toBe(true);
+    expect(isProtectedAcpPath("/tmp/kulo-state/connection-vault.json", false, "codex", "trusted")).toBe(true);
+
+    const execBase = {
+      maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5,
+      completedTaskDisplayHours: 3, autoArchiveEnabled: true, autoArchiveDays: 7,
+    };
+    const modelBase = {
+      baseUrl: "http://127.0.0.1/v1", apiMode: "openai-completions", defaultModel: "m",
+      thinkingLevel: "off", customProviders: [],
+    };
+    const memBase = {
+      enabled: false, endpoint: "http://127.0.0.1:9", endpoints: [], caCertPem: "",
+      routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "", autoAttachTopLevelRouters: false,
+      banks: { private: "p", shared: "s" },
+    };
+    const prevState = (executionTrustMode: ExecutionTrustMode) => ({
+      presentation: { agentName: "Kulo", workbenchName: "Table" },
+      executor: { ...execBase, executionTrustMode },
+      roles: {}, model: modelBase, identityDirectory: "/tmp/id", memory: memBase,
+    });
+    const baseDoc = {
+      globalRevision: 3,
+      revisions: { presentation: 2, executor: 2, roles: 1, model: 1, identity: 1, memory: 1 },
+      presentation: { agentName: "Renamed", workbenchName: "Table" },
+      executor: { ...execBase, executionTrustMode: "sandboxed" as const },
+      roles: {}, model: modelBase, identity: { directory: "/tmp/id", directoryRevision: 1 }, memory: memBase,
+      snapshots: [
+        { revision: 1, block: "executor", summary: "changed mode", at: 1, previousState: prevState("trusted") },
+        { revision: 2, block: "presentation", summary: "renamed", at: 2, previousState: prevState("sandboxed") },
+      ],
+    };
+    expect(() => rollbackSettingsToSnapshot(structuredClone(baseDoc) as never, 1, 3, undefined, { allowTrustModeChange: false })).toThrow(/主人设备控制台/);
+    const cloned = structuredClone(baseDoc);
+    expect(() => rollbackSettingsToSnapshot(cloned as never, 2, 3, undefined, { allowTrustModeChange: false })).not.toThrow();
+    expect(cloned.presentation.agentName).toBe("Kulo");
+    expect(cloned.executor.executionTrustMode).toBe("sandboxed");
+
+    const cited = selectCitedSources(
+      "内网状态见 [LAN Dashboard](http://192.168.1.50:8080/status) 与 [IMDS](http://169.254.169.254/latest/meta-data/)。",
+      [
+        { id: "s1", title: "LAN Dashboard", url: "http://192.168.1.50:8080/status" },
+        { id: "s2", title: "IMDS", url: "http://169.254.169.254/latest/meta-data/" },
+      ],
+    );
+    expect(cited.map((s) => s.url)).toEqual(["http://192.168.1.50:8080/status"]);
+  });
+
+  it("P1-5: resolving Main Chat browser handoff via Preview Modal HTTP path wakes Main Chat cleanly", async () => {
+    const dir = useTempDir("kulo-p15-");
+    let woke = false;
+    const { hub } = await openTrustHub(dir, {
+      modelId: "handoff-model",
+      hubInit: { orchestratorBrowserIdleMs: 10_000 },
+      orchestrator: (tctx) => {
+        if (allUserText(tctx).includes("用户已完成人工接管操作")) {
+          woke = true;
+          return textTurn("已收到接管完成通知并继续操作。");
+        }
+        const tools = collectContextTools(tctx);
+        if (!tools.has("kulo_browser") || !tools.has("kulo_computer_handoff")) {
+          return toolTurn("tool_search", { query: "kulo_browser kulo_computer_handoff", limit: 3 });
+        }
+        if (toolResults(tctx, "kulo_browser").length === 0) {
+          return toolTurn("kulo_browser", { action: "open", url: "https://example.com/login" });
+        }
+        if (toolResults(tctx, "kulo_computer_handoff").length === 0) {
+          return toolTurn("kulo_computer_handoff", { target: "browser", reason: "请完成扫码登录", url: "https://example.com/login" });
+        }
+        return textTurn("请点击预览窗口完成登录。");
+      },
+    });
+    const origDesc = hub.envManager.getEnvDescriptor.bind(hub.envManager);
+    vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => {
+      const d = origDesc(id);
+      return d ? { ...d, capabilities: [...new Set([...d.capabilities, "agent-browser"])] } : d;
+    });
+    vi.spyOn(hub.envManager, "requestComputerUse").mockImplementation(async (_e, req) => ({
+      tool: req.tool, action: req.action, ...("sessionId" in req ? { sessionId: req.sessionId } : {}),
+      platform: process.platform, ok: true, data: { title: "Login" },
+    }) as ComputerUseResult);
+
+    await (await hub.sendUserMessage("帮我打开登录页")).wait(ctx);
+    const preview = (await hub.listComputerPreviews("root")).find((p) => p.tool === "browser" && p.handoff?.interactive);
+    expect(preview).toBeDefined();
+    expect(await hub.resolveComputerHandoff(preview!.ticketId, "done", "已扫码", ctx)).toEqual({ ok: true, status: "done" });
+    await waitFor(() => woke, 6_000);
   });
 });

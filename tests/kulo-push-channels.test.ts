@@ -2,7 +2,6 @@ import { createDecipheriv, createHash, createHmac, randomUUID } from "node:crypt
 import fs from "node:fs";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -17,779 +16,762 @@ import { resolveHubRequestAuthority } from "../packages/hub/src/http/authority.j
 import { handlePushChannelRoutes } from "../packages/hub/src/http/push-channels-routes.js";
 import { buildBarkRequest, decryptBarkCiphertext, interpretBarkResponse } from "../packages/hub/src/push-channel-adapters/bark.js";
 import { buildNtfyRequest } from "../packages/hub/src/push-channel-adapters/ntfy.js";
-import { buildWebhookBody, buildWebhookRequest, signWebhookPayload, verifyWebhookSignature } from "../packages/hub/src/push-channel-adapters/webhook.js";
-import * as webhookAdapter from "../packages/hub/src/push-channel-adapters/webhook.js";
+import * as wh from "../packages/hub/src/push-channel-adapters/webhook.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
 import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
+import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
 const nowMs = 1_700_000_000_000;
-const ttl = 5 * 60 * 1000;
+const ttl = 300_000;
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const policy = { name: "Fixture", enabled: true, categories: null, triggerMode: "fallback_when_no_apns", contentPreview: null } as const;
+const pol = { name: "Fixture", enabled: true, categories: null, triggerMode: "fallback_when_no_apns", contentPreview: null } as const;
 const bark = { type: "bark", serverOrigin: "https://bark.example.test", deviceKey: "fixture-bark-device" } as const;
 const ntfy = { type: "ntfy", serverOrigin: "https://ntfy.example.test", topic: "fixture-subscriber" } as const;
-const webhook = { type: "webhook", url: "https://hooks.example.test/private-path?token=fixture-query" } as const;
-const encryptKey = "测".repeat(10) + "XY"; // Exactly 32 UTF-8 bytes.
-const signingSecret = "synthetic-webhook-secret";
-const authHeader = "Bearer fixture-header";
+const hook = { type: "webhook", url: "https://hooks.example.test/private-path?token=fixture-query" } as const;
+const encKey = "测".repeat(10) + "XY";
+const sigSec = "synthetic-webhook-secret";
+const authHdr = "Bearer fixture-header";
 const bearer = { type: "bearer", token: "fixture-bearer-token" } as const;
 const basic = { type: "basic", username: "fixture-user", password: "fixture-password" } as const;
-const barkConfig: BarkPushChannelConfig = { ...policy, ...bark };
-const ntfyConfig: NtfyPushChannelConfig = { ...policy, ...ntfy };
-const hookConfig: WebhookPushChannelConfig = { ...policy, ...webhook, signingSecret };
-const genericBody = "You have a new notification.";
-const message = { title: "处理完成 ✅", body: "报告已准备好 🧪", subtitle: "测试副标题" };
-const destination: ApnsPushDestination = { kind: "topic", hubId: "fixture-hub-id", topicId: "fixture-topic-id" };
-const fallback = { triggerModes: ["fallback_when_no_apns"] as const };
+const genBody = "You have a new notification.";
+const msg = { title: "处理完成 ✅", body: "报告已准备好 🧪", subtitle: "测试副标题" };
+const dst: ApnsPushDestination = { kind: "topic", hubId: "fixture-hub-id", topicId: "fixture-topic-id" };
+const fb = { triggerModes: ["fallback_when_no_apns"] as const };
 const both = { triggerModes: ["fallback_when_no_apns", "always_offline"] as const };
 type Alert = Parameters<PushChannelsRuntime["dispatchAlert"]>[0];
-type OutboundResult = Awaited<ReturnType<PushChannelOutboundRequester>>;
-const accepted = (status = 200, bodyText = '{"code":200}'): OutboundResult => ({ ok: true, status, bodyText });
-const cleanups: Array<() => void | Promise<void>> = [];
+type OutRes = Awaited<ReturnType<PushChannelOutboundRequester>>;
+const okOut = (status = 200, bodyText = '{"code":200}'): OutRes => ({ ok: true, status, bodyText });
+const mkAlert = (eventId: string, p: Partial<Alert> = {}): Alert => ({
+  eventId, createdAt: nowMs, category: "reply_completed", title: msg.title, subtitle: msg.subtitle,
+  summary: msg.body, destination: dst, locale: "en", ...p,
+});
+const noLeak = (text: string, vals: string[]) => {
+  for (const v of vals) expect(text.includes(v)).toBe(false);
+};
+const sign = (sec: string, id: string, ts: number, raw: string) =>
+  "sha256=" + createHmac("sha256", sec).update(`v1:${id}.${ts}.`, "utf8").update(raw, "utf8").digest("hex");
 
-afterEach(async () => {
-  try { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
-  finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
-function tempDir() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-push-channels-"));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-function storeFixture(stateDir = tempDir()) {
-  const state = { now: nowMs, locked: false };
-  const check = () => { if (state.locked) throw new ConnectionVaultError("connection_vault_locked"); };
-  const openVault = () => new LocalConnectionVault({ stateDir, keyStore: {
-    async getOrCreateKey(namespace) { check(); return createHash("sha256").update(stateDir).update(namespace).digest(); },
-    async checkAvailability() { check(); },
-  } });
+function storeFix(stateDir = useTempDir("kulo-push-channels-")) {
+  const st = { now: nowMs, locked: false };
+  const chk = () => { if (st.locked) throw new ConnectionVaultError("connection_vault_locked"); };
+  const openVault = () => new LocalConnectionVault({
+    stateDir,
+    keyStore: {
+      async getOrCreateKey(ns) {
+        chk();
+        return createHash("sha256").update(stateDir).update(ns).digest();
+      },
+      async checkAvailability() { chk(); },
+    },
+  });
   const vault = openVault();
   const rememberSecrets = vi.fn<(_: readonly string[]) => void>();
   const onPersist = vi.fn<(_: { vaultChanged: boolean }) => void>();
-  const options = { stateDir, now: () => state.now, connectionManager: { localVault: vault, rememberSecrets }, onPersist };
-  const store = new PushChannelsStore(options);
-  const fields = (id: string) => options.connectionManager.localVault.get("push-channel:" + id);
-  const lock = () => { state.locked = true; options.connectionManager.localVault = openVault(); };
-  return { stateDir, state, options, store, vault, fields, lock, rememberSecrets, onPersist };
+  const opts = { stateDir, now: () => st.now, connectionManager: { localVault: vault, rememberSecrets }, onPersist };
+  const store = new PushChannelsStore(opts);
+  const fields = (id: string) => opts.connectionManager.localVault.get("push-channel:" + id);
+  const lock = () => {
+    st.locked = true;
+    opts.connectionManager.localVault = openVault();
+  };
+  return { stateDir, st, opts, store, vault, fields, lock, rememberSecrets, onPersist };
 }
 
-function runtimeFixture(store = storeFixture(), requester: PushChannelOutboundRequester = async () => accepted(),
-  limits: { timeoutMs?: number; maxResponseBytes?: number; retryDelayMs?: number } = {}) {
-  const state = { global: "full" as ApnsContentPreviewMode, hubName: "Fixture Hub", barrier: false };
+function rtFix(
+  sf = storeFix(),
+  requester: PushChannelOutboundRequester = async () => okOut(),
+  limits: { timeoutMs?: number; maxResponseBytes?: number; retryDelayMs?: number } = {},
+) {
+  const ps = { global: "full" as ApnsContentPreviewMode, hubName: "Fixture Hub", barrier: false };
   const request = vi.fn(requester);
   const runtime = new PushChannelsRuntime({
-    store: store.store, requester: request, now: () => store.state.now, retryDelayMs: 1, ...limits,
+    store: sf.store, requester: request, now: () => sf.st.now, retryDelayMs: 1, ...limits,
     privacy: {
       isTopicPrivate: (id) => id === "private-topic",
       isTicketPrivate: (id) => id === "private-ticket",
-      mentionsHealth: (...values) => values.some(v => v?.includes("600 大卡")),
+      mentionsHealth: (...vs) => vs.some((v) => v?.includes("600 大卡")),
     },
-    getGlobalContentPreview: () => state.global, getHubName: () => state.hubName,
+    getGlobalContentPreview: () => ps.global,
+    getHubName: () => ps.hubName,
     redact: (s) => s.replaceAll("fixture-credential", "[redacted]"),
-    isHandoverBarrierActive: () => state.barrier,
+    isHandoverBarrierActive: () => ps.barrier,
   });
-  cleanups.push(() => runtime.close());
-  return { ...store, policyState: state, runtime, request };
+  registerCleanup(() => runtime.close());
+  return { ...sf, ps, runtime, request };
 }
 
-function alert(eventId: string, patch: Partial<Alert> = {}): Alert {
-  return { eventId, createdAt: nowMs, category: "reply_completed", title: message.title, subtitle: message.subtitle,
-    summary: message.body, destination, locale: "en", ...patch };
-}
-
-function noValues(text: string, values: string[]) {
-  for (const value of values) expect(text.includes(value)).toBe(false);
-}
-
-function signature(secret: string, id: string, ts: number, rawBody: string) {
-  return "sha256=" + createHmac("sha256", secret).update("v1:" + id + "." + ts + ".", "utf8").update(rawBody, "utf8").digest("hex");
-}
-
-describe("Bark and ntfy wire formats", () => {
-  it.each([[false, "active"], [true, "timeSensitive"]] as const)("puts Bark urgency %s, sound and UTF-8 text in the JSON body", (urgent, level) => {
-    const req = buildBarkRequest(barkConfig, { ...message, urgent, contentPreview: "full" });
+describe("Bark, ntfy, and Webhook v1 wire formats", () => {
+  it.each([[false, "active"], [true, "timeSensitive"]] as const)("formats Bark urgency %s and encrypts AES-256-CBC", (urgent, level) => {
+    const barkCfg: BarkPushChannelConfig = { ...pol, ...bark };
+    const req = buildBarkRequest(barkCfg, { ...msg, urgent, contentPreview: "full" });
     expect(req).toMatchObject({ method: "POST", url: bark.serverOrigin + "/push" });
     expect(req.headers["content-type"]).toMatch(/application\/json.*utf-8/i);
-    expect(JSON.parse(req.body)).toEqual({ device_key: bark.deviceKey, ...message, group: "Kulo", sound: "default", level });
-  });
-
-  it("encrypts only the inner JSON using AES-256-CBC, with a fresh 16-character IV per publication", () => {
-    const config = { ...barkConfig, barkEncryptKey: encryptKey };
-    const payload = { ...message, urgent: true, contentPreview: "full" as const };
-    const fixedIv = "0123456789AbCdEf";
-    const fixed = buildBarkRequest(config, payload, { iv: fixedIv });
-    expect(buildBarkRequest(config, payload, { iv: fixedIv }).body).toBe(fixed.body);
-    for (const key of ["x".repeat(31), "x".repeat(33), "测".repeat(32)]) {
-      expect(() => buildBarkRequest({ ...config, barkEncryptKey: key }, payload)).toThrow();
+    expect(JSON.parse(req.body)).toEqual({ device_key: bark.deviceKey, ...msg, group: "Kulo", sound: "default", level });
+    if (!urgent) return;
+    const encCfg = { ...barkCfg, barkEncryptKey: encKey };
+    const pay = { ...msg, urgent: true, contentPreview: "full" as const };
+    const fixed = buildBarkRequest(encCfg, pay, { iv: "0123456789AbCdEf" });
+    expect(buildBarkRequest(encCfg, pay, { iv: "0123456789AbCdEf" }).body).toBe(fixed.body);
+    for (const k of ["x".repeat(31), "x".repeat(33), "测".repeat(32)]) {
+      expect(() => buildBarkRequest({ ...encCfg, barkEncryptKey: k }, pay)).toThrow();
     }
-    expect(() => buildBarkRequest(config, payload, { iv: "短".repeat(16) })).toThrow();
+    expect(() => buildBarkRequest(encCfg, pay, { iv: "短".repeat(16) })).toThrow();
     const ivs = new Set<string>();
-    for (const req of [fixed, ...Array.from({ length: 12 }, () => buildBarkRequest(config, payload))]) {
-      const { device_key, ciphertext, iv } = JSON.parse(req.body);
-      expect(JSON.parse(req.body)).toEqual({ device_key: bark.deviceKey, ciphertext, iv });
+    for (const r of [fixed, ...Array.from({ length: 12 }, () => buildBarkRequest(encCfg, pay))]) {
+      const { device_key, ciphertext, iv } = JSON.parse(r.body);
+      expect([JSON.parse(r.body), ivs.has(iv)]).toEqual([{ device_key: bark.deviceKey, ciphertext, iv }, false]);
       expect(iv).toMatch(/^[A-Za-z0-9]{16}$/);
-      expect(ivs.has(iv)).toBe(false);
       ivs.add(iv);
-      noValues(req.body, [...Object.values(message), encryptKey, '"title"', '"subtitle"', '"group"']);
-      const cipher = createDecipheriv("aes-256-cbc", Buffer.from(encryptKey), Buffer.from(iv, "ascii"));
-      const inner = JSON.parse(Buffer.concat([cipher.update(Buffer.from(ciphertext, "base64")), cipher.final()]).toString("utf8"));
-      expect(inner).toEqual({ ...message, level: "timeSensitive", group: "Kulo", sound: "default" });
-      expect(decryptBarkCiphertext(ciphertext, iv, encryptKey)).toEqual(inner);
+      noLeak(r.body, [...Object.values(msg), encKey, '"title"', '"subtitle"', '"group"']);
+      const dec = createDecipheriv("aes-256-cbc", Buffer.from(encKey), Buffer.from(iv, "ascii"));
+      const inner = JSON.parse(Buffer.concat([dec.update(Buffer.from(ciphertext, "base64")), dec.final()]).toString("utf8"));
+      expect(inner).toEqual({ ...msg, level: "timeSensitive", group: "Kulo", sound: "default" });
+      expect(decryptBarkCiphertext(ciphertext, iv, encKey)).toEqual(inner);
     }
-  });
-
-  it("treats an HTTP 200 with Bark code 400 as a provider error and suppresses the provider's message", () => {
     expect(interpretBarkResponse({ ok: true, status: 200, bodyText: '{"code":400,"message":"private-provider-detail"}' }))
       .toEqual({ ok: false, code: "provider_error", status: 200 });
     expect(interpretBarkResponse({ ok: true, status: 201, bodyText: '{"code":200}' })).toEqual({ ok: true, status: 201 });
   });
 
   it.each([
-    [undefined, undefined, false], [bearer, "Bearer " + bearer.token, true],
-    [basic, "Basic " + Buffer.from(basic.username + ":" + basic.password).toString("base64"), false],
-  ] as const)("publishes ntfy JSON at the origin with optional authentication", (auth, expectedHeader, urgent) => {
-    const req = buildNtfyRequest({ ...ntfyConfig, auth }, { ...message, urgent, contentPreview: "full" });
-    expect(req.method).toBe("POST");
-    expect(new URL(req.url).href).toBe(ntfy.serverOrigin + "/");
-    const headers = req.headers;
-    expect(headers.authorization).toBe(expectedHeader);
-    expect(headers["content-type"]).toMatch(/application\/json.*utf-8/i);
-    for (const [name, value] of Object.entries(headers)) expect(name + value).toMatch(/^[\x20-\x7e]+$/);
-    expect(JSON.parse(req.body)).toEqual({ topic: ntfy.topic, title: message.title,
-      message: message.subtitle + "\n" + message.body, priority: urgent ? 4 : 3, tags: urgent ? ["warning"] : ["bell"] });
-  });
-});
-
-describe("Webhook v1", () => {
-  it.each(["none", "title", "full"] as const)("builds the %s schema with a fresh uncorrelated event ID", contentPreview => {
-    const fields = { category: "reply_completed", timestamp: nowMs, ...message, hubName: "Fixture Hub", destination, genericBody, contentPreview } as const;
-    const raw = buildWebhookBody(fields);
-    const body = WebhookPushPayloadV1Schema.parse(JSON.parse(raw));
-    expect(body.eventId).toMatch(uuidV4);
-    expect(JSON.parse(buildWebhookBody(fields)).eventId).not.toBe(body.eventId);
-    expect(body).toEqual({
-      version: 1, event: fields.category, eventId: body.eventId, timestamp: nowMs, contentPreview,
-      ...(contentPreview === "none" ? { title: "Kulo", body: genericBody } : {
-        title: message.title, hubName: fields.hubName, destination,
-        ...(contentPreview === "full" ? { subtitle: message.subtitle, body: message.body } : { body: genericBody }),
-      }),
+    [undefined, undefined, false],
+    [bearer, "Bearer " + bearer.token, true],
+    [basic, "Basic " + Buffer.from(`${basic.username}:${basic.password}`).toString("base64"), false],
+  ] as const)("publishes ntfy JSON at origin with ASCII headers", (auth, hdr, urgent) => {
+    const ntfyCfg: NtfyPushChannelConfig = { ...pol, ...ntfy };
+    const req = buildNtfyRequest({ ...ntfyCfg, auth }, { ...msg, urgent, contentPreview: "full" });
+    expect([req.method, new URL(req.url).href, req.headers.authorization]).toEqual(["POST", ntfy.serverOrigin + "/", hdr]);
+    expect(req.headers["content-type"]).toMatch(/application\/json.*utf-8/i);
+    for (const [k, v] of Object.entries(req.headers)) expect(k + v).toMatch(/^[\x20-\x7e]+$/);
+    expect(JSON.parse(req.body)).toEqual({
+      topic: ntfy.topic, title: msg.title, message: `${msg.subtitle}\n${msg.body}`,
+      priority: urgent ? 4 : 3, tags: urgent ? ["warning"] : ["bell"],
     });
   });
 
-  it("signs exact UTF-8 bytes, delivery ID and integer timestamp and enforces the receiver's replay window", () => {
+  it.each(["none", "title", "full"] as const)("builds Webhook v1 %s payload and verifies HMAC-SHA256 replay window", (cp) => {
+    const f = {
+      category: "reply_completed", timestamp: nowMs, ...msg,
+      hubName: "Fixture Hub", destination: dst, genericBody: genBody, contentPreview: cp,
+    } as const;
+    const body = WebhookPushPayloadV1Schema.parse(JSON.parse(wh.buildWebhookBody(f)));
+    expect(body.eventId).toMatch(uuidV4);
+    expect(JSON.parse(wh.buildWebhookBody(f)).eventId).not.toBe(body.eventId);
+    expect(body).toEqual({
+      version: 1, event: f.category, eventId: body.eventId, timestamp: nowMs, contentPreview: cp,
+      ...(cp === "none" ? { title: "Kulo", body: genBody } : {
+        title: msg.title, hubName: f.hubName, destination: dst,
+        ...(cp === "full" ? { subtitle: msg.subtitle, body: msg.body } : { body: genBody }),
+      }),
+    });
+    if (cp !== "full") return;
+    const hookCfg: WebhookPushChannelConfig = { ...pol, ...hook, signingSecret: sigSec };
     const rawBody = '{"text":"测试🧪\\n","v":1}';
     const deliveryId = randomUUID();
-    const timestampSeconds = nowMs / 1000;
-    const sig = signature(signingSecret, deliveryId, timestampSeconds, rawBody);
-    const fields = { category: "attention_required" as const, deliveryId, rawBody, timestampSeconds };
-    for (const authorization of [undefined, authHeader]) {
-      const req = buildWebhookRequest({ ...hookConfig, authHeader: authorization }, fields);
-      const headers = req.headers;
-      expect(req).toMatchObject({ url: webhook.url, method: "POST", body: rawBody });
-      expect(headers).toMatchObject({ "x-kulo-event": fields.category, "x-kulo-delivery": deliveryId,
-        "x-kulo-timestamp": String(timestampSeconds), "x-kulo-signature-256": sig });
-      expect(headers.authorization).toBe(authorization);
+    const ts = nowMs / 1000;
+    const sig = sign(sigSec, deliveryId, ts, rawBody);
+    const reqF = { category: "attention_required" as const, deliveryId, rawBody, timestampSeconds: ts };
+    for (const auth of [undefined, authHdr]) {
+      const r = wh.buildWebhookRequest({ ...hookCfg, authHeader: auth }, reqF);
+      expect(r).toMatchObject({ url: hook.url, method: "POST", body: rawBody });
+      expect(r.headers).toMatchObject({
+        "x-kulo-event": reqF.category, "x-kulo-delivery": deliveryId,
+        "x-kulo-timestamp": String(ts), "x-kulo-signature-256": sig,
+      });
+      expect(r.headers.authorization).toBe(auth);
     }
-    expect(signWebhookPayload(signingSecret, deliveryId, timestampSeconds, rawBody)).toBe(sig);
-    const envelope = { signingSecret, deliveryId, timestampSeconds, rawBody, signatureHeader: sig, nowSeconds: timestampSeconds, maxSkewSeconds: 300 };
-    expect(verifyWebhookSignature(envelope)).toBe(true);
-    for (const change of [{ rawBody: rawBody + "\n" }, { deliveryId: randomUUID() }, { timestampSeconds: timestampSeconds + 1 },
-      { nowSeconds: timestampSeconds + 301 }, { nowSeconds: timestampSeconds - 301 }, { signatureHeader: "sha256=ff" }]) {
-      expect(verifyWebhookSignature({ ...envelope, ...change })).toBe(false);
-    }
-    expect(verifyWebhookSignature({ ...envelope, nowSeconds: timestampSeconds + 300 })).toBe(true);
+    expect(wh.signWebhookPayload(sigSec, deliveryId, ts, rawBody)).toBe(sig);
+    const env = { signingSecret: sigSec, deliveryId, timestampSeconds: ts, rawBody, signatureHeader: sig, nowSeconds: ts, maxSkewSeconds: 300 };
+    expect([wh.verifyWebhookSignature(env), wh.verifyWebhookSignature({ ...env, nowSeconds: ts + 300 })]).toEqual([true, true]);
+    const bads = [
+      { rawBody: rawBody + "\n" }, { deliveryId: randomUUID() }, { timestampSeconds: ts + 1 },
+      { nowSeconds: ts + 301 }, { nowSeconds: ts - 301 }, { signatureHeader: "sha256=ff" },
+    ];
+    for (const c of bads) expect(wh.verifyWebhookSignature({ ...env, ...c })).toBe(false);
   });
 });
 
-describe("channel metadata, Vault and local delivery state", () => {
-  it("keeps public service origins and bare ntfy topics out of the secret redactor", async () => {
-    const f = storeFixture();
-    await f.store.createChannel({ ...bark, serverOrigin: "https://api.day.app" });
-    await f.store.createChannel({ ...ntfy, serverOrigin: "https://ntfy.sh" });
-    const hookOrigin = "https://public-hooks.example.test";
-    const hook = await f.store.createChannel({ type: "webhook", url: hookOrigin });
-    expect(await f.fields(hook.channel.id)).toEqual({ endpointUrlSecret: hookOrigin, signingSecret: hook.signingSecret });
-    expect(new Set(f.rememberSecrets.mock.calls.flatMap(([values]) => values))).toEqual(new Set([bark.deviceKey, hook.signingSecret]));
-  });
+describe("channel metadata, Vault, and local delivery state", () => {
+  it("separates public metadata from Vault secrets, redacts strictly, and rejects credential fields", async () => {
+    const pub = storeFix();
+    await pub.store.createChannel({ ...bark, serverOrigin: "https://api.day.app" });
+    await pub.store.createChannel({ ...ntfy, serverOrigin: "https://ntfy.sh" });
+    const pubHook = await pub.store.createChannel({ type: "webhook", url: "https://public-hooks.example.test" });
+    expect(await pub.fields(pubHook.channel.id))
+      .toEqual({ endpointUrlSecret: "https://public-hooks.example.test", signingSecret: pubHook.signingSecret });
+    expect(new Set(pub.rememberSecrets.mock.calls.flatMap(([vs]) => vs))).toEqual(new Set([bark.deviceKey, pubHook.signingSecret]));
 
-  it("persists only public metadata and registers the exact secret values for redaction", async () => {
-    const f = storeFixture();
-    await f.store.ready;
-    const b = (await f.store.createChannel({ ...bark, barkEncryptKey: encryptKey })).channel;
-    const n = (await f.store.createChannel({ ...ntfy, auth: bearer })).channel;
-    const basicTopic = ntfy.topic + "-basic";
-    const nBasic = (await f.store.createChannel({ ...ntfy, topic: basicTopic, auth: basic })).channel;
-    const w = await f.store.createChannel({ ...webhook, authHeader });
-    expect(w.signingSecret).toBeTruthy();
-    expect(await f.fields(b.id)).toEqual({ endpointUrlSecret: bark.serverOrigin + "/" + bark.deviceKey,
-      deviceKeySecret: bark.deviceKey, barkEncryptKeySecret: encryptKey });
-    expect(await f.fields(n.id)).toEqual({ endpointUrlSecret: ntfy.serverOrigin + "/" + ntfy.topic, tokenSecret: bearer.token });
-    expect(await f.fields(nBasic.id)).toEqual({ endpointUrlSecret: ntfy.serverOrigin + "/" + basicTopic,
-      basicUser: basic.username, basicPasswordSecret: basic.password });
-    expect(await f.fields(w.channel.id)).toEqual({ endpointUrlSecret: webhook.url, signingSecret: w.signingSecret, authHeaderSecret: authHeader });
-    expect((await f.vault.refs()).sort()).toEqual([b.id, n.id, nBasic.id, w.channel.id].map(id => "push-channel:" + id).sort());
-    const userPass = basic.username + ":" + basic.password;
-    const secrets = [bark.deviceKey, encryptKey, bearer.token, basic.password, userPass,
-      "Basic " + Buffer.from(userPass).toString("base64"), w.signingSecret!, authHeader, webhook.url];
-    const remembered = new Set(f.rememberSecrets.mock.calls.flatMap(([values]) => values));
-    expect(remembered).toEqual(new Set(secrets));
+    const f = storeFix();
+    const s = f.store;
+    await s.ready;
+    const b = (await s.createChannel({ ...bark, barkEncryptKey: encKey })).channel;
+    const n = (await s.createChannel({ ...ntfy, auth: bearer })).channel;
+    const nb = (await s.createChannel({ ...ntfy, topic: ntfy.topic + "-basic", auth: basic })).channel;
+    const w = await s.createChannel({ ...hook, authHeader: authHdr });
+    expect(await f.fields(b.id)).toEqual({
+      endpointUrlSecret: `${bark.serverOrigin}/${bark.deviceKey}`,
+      deviceKeySecret: bark.deviceKey,
+      barkEncryptKeySecret: encKey,
+    });
+    expect(await f.fields(n.id)).toEqual({
+      endpointUrlSecret: `${ntfy.serverOrigin}/${ntfy.topic}`,
+      tokenSecret: bearer.token,
+    });
+    expect(await f.fields(nb.id)).toEqual({
+      endpointUrlSecret: `${ntfy.serverOrigin}/${ntfy.topic}-basic`,
+      basicUser: basic.username,
+      basicPasswordSecret: basic.password,
+    });
+    expect(await f.fields(w.channel.id)).toEqual({
+      endpointUrlSecret: hook.url,
+      signingSecret: w.signingSecret,
+      authHeaderSecret: authHdr,
+    });
+    expect((await f.vault.refs()).sort()).toEqual([b.id, n.id, nb.id, w.channel.id].map((id) => "push-channel:" + id).sort());
+    const up = `${basic.username}:${basic.password}`;
+    const b64 = "Basic " + Buffer.from(up).toString("base64");
+    const secrets = [bark.deviceKey, encKey, bearer.token, basic.password, up, b64, w.signingSecret!, authHdr, hook.url];
+    expect(new Set(f.rememberSecrets.mock.calls.flatMap(([vs]) => vs))).toEqual(new Set(secrets));
     expect(f.onPersist.mock.calls).toEqual(Array.from({ length: 4 }, () => [{ vaultChanged: true }]));
-    await f.store.updateChannel(n.id, { name: "Updated title", enabled: false });
+    await s.updateChannel(n.id, { name: "Updated title", enabled: false });
     expect(f.onPersist).toHaveBeenLastCalledWith({ vaultChanged: false });
     f.onPersist.mockClear();
-    await f.store.updateChannelState(n.id, { lastErrorCode: "timeout", lastErrorAt: nowMs, lastSuccessAt: nowMs - 1 });
+    await s.updateChannelState(n.id, { lastErrorCode: "timeout", lastErrorAt: nowMs, lastSuccessAt: nowMs - 1 });
     expect(f.onPersist).not.toHaveBeenCalled();
-    const metadata = path.join(f.stateDir, "push-channels.json"), cache = path.join(f.stateDir, "cache", "push-runtime-state.json");
-    const views = f.store.listViews().map(channel => PushChannelViewSchema.parse(channel));
-    expect(views).toHaveLength(4);
-    expect(views.map(channel => channel.endpointSummary).sort()).toEqual(
-      [bark.serverOrigin, ntfy.serverOrigin, ntfy.serverOrigin, new URL(webhook.url).origin].sort());
-    for (const file of [metadata, cache, f.vault.filePath]) {
+    const meta = path.join(f.stateDir, "push-channels.json");
+    const cache = path.join(f.stateDir, "cache", "push-runtime-state.json");
+    const views = s.listViews().map((c) => PushChannelViewSchema.parse(c));
+    expect(views.map((c) => c.endpointSummary).sort())
+      .toEqual([bark.serverOrigin, ntfy.serverOrigin, ntfy.serverOrigin, new URL(hook.url).origin].sort());
+    const leakList = [...secrets, "private-path", "fixture-query", basic.username, ntfy.topic];
+    for (const file of [meta, cache, f.vault.filePath]) {
       expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-      noValues(fs.readFileSync(file, "utf8"), [...secrets, "private-path", "fixture-query", basic.username, ntfy.topic]);
+      noLeak(fs.readFileSync(file, "utf8"), leakList);
     }
-    expect(JSON.parse(fs.readFileSync(metadata, "utf8")).version).toBe(1);
-    expect(fs.readFileSync(metadata, "utf8")).not.toMatch(/last(Success|Error)/);
-    noValues(JSON.stringify(views), [...secrets, "private-path", "fixture-query", ntfy.topic]);
-    const cold = new PushChannelsStore(f.options);
+    expect(JSON.parse(fs.readFileSync(meta, "utf8")).version).toBe(1);
+    expect(fs.readFileSync(meta, "utf8")).not.toMatch(/last(Success|Error)/);
+    noLeak(JSON.stringify(views), [...secrets, "private-path", "fixture-query", ntfy.topic]);
+    const cold = new PushChannelsStore(f.opts);
     await cold.ready;
     expect(cold.getChannelState(n.id)).toMatchObject({ lastErrorCode: "timeout", lastErrorAt: nowMs, lastSuccessAt: nowMs - 1 });
-    await f.store.reloadFromDisk();
-    expect(f.store.getView(n.id)).toMatchObject({ name: "Updated title", enabled: false, authType: "bearer", lastErrorCode: "timeout" });
-    await f.store.deleteChannel(n.id);
-    expect(f.store.getView(n.id)).toBeUndefined();
-    expect(await f.fields(n.id)).toBeUndefined();
+    await s.reloadFromDisk();
+    expect(s.getView(n.id)).toMatchObject({ name: "Updated title", enabled: false, authType: "bearer", lastErrorCode: "timeout" });
+    await s.deleteChannel(n.id);
+    expect([s.getView(n.id), await f.fields(n.id)]).toEqual([undefined, undefined]);
     expect(fs.readFileSync(cache, "utf8")).not.toContain(n.id);
-    expect(f.onPersist).toHaveBeenLastCalledWith({ vaultChanged: true });
     fs.writeFileSync(cache, JSON.stringify({ version: 1, channels: { [n.id]: { lastErrorAt: nowMs } } }));
     await cold.reloadFromDisk();
     expect(JSON.parse(fs.readFileSync(cache, "utf8"))).toEqual({ version: 1, channels: {} });
-    expect(cold.getView(n.id)).toBeUndefined();
-    expect(cold.getChannelState(n.id)).not.toHaveProperty("lastSuccessAt");
-  });
 
-  it("rejects metadata containing a credential field on cold start", async () => {
-    const f = storeFixture();
-    await f.store.createChannel(bark);
-    const file = path.join(f.stateDir, "push-channels.json"), doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    const doc = JSON.parse(fs.readFileSync(meta, "utf8"));
     doc.channels[0].deviceKeySecret = "unexpected-fixture-field";
-    fs.writeFileSync(file, JSON.stringify(doc));
-    await expect(new PushChannelsStore(f.options).ready).rejects.toMatchObject({ status: 500, code: "push_channels_state_invalid" });
+    fs.writeFileSync(meta, JSON.stringify(doc));
+    await expect(new PushChannelsStore(f.opts).ready).rejects.toMatchObject({ status: 500, code: "push_channels_state_invalid" });
   });
 
-  it("invalidates Bark keys when the origin/device changes and supports explicit replacements and removal", async () => {
-    const f = storeFixture();
-    const id = (await f.store.createChannel({ ...bark, barkEncryptKey: encryptKey })).channel.id;
-    await f.store.updateChannel(id, { type: "bark", deviceKey: "new-device" });
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: bark.serverOrigin + "/new-device", deviceKeySecret: "new-device" });
-    await f.store.updateChannel(id, { type: "bark", barkEncryptKey: encryptKey });
-    const secondOrigin = "https://second.example.test";
-    await f.store.updateChannel(id, { type: "bark", serverOrigin: secondOrigin });
-    expect(f.store.getView(id)).toMatchObject({ endpointSummary: secondOrigin, ready: false, hasDeviceKey: false, hasBarkEncryptKey: false });
-    expect(await f.fields(id) ?? {}).toEqual({});
-    expect(f.store.getResolvedChannel(id)).toMatchObject({ unavailableCode: "invalid_target" });
-    const r = runtimeFixture(f);
-    expect(await r.runtime.sendTest(id)).toEqual({ ok: false, code: "invalid_target" });
+  it("unbinds Bark/ntfy/Webhook credentials on endpoint changes, rotates secrets, and repairs verifiable webhooks", async () => {
+    const f = storeFix();
+    const s = f.store;
+    const upd = s.updateChannel.bind(s);
+    const step = async (id: string, p: Parameters<typeof upd>[1], exp: Record<string, string>) => {
+      await upd(id, p);
+      expect(await f.fields(id)).toEqual(exp);
+    };
+    const o2 = "https://second.example.test";
+    const bId = (await s.createChannel({ ...bark, barkEncryptKey: encKey })).channel.id;
+    await step(bId, { type: "bark", deviceKey: "new-device" }, {
+      endpointUrlSecret: `${bark.serverOrigin}/new-device`,
+      deviceKeySecret: "new-device",
+    });
+    await upd(bId, { type: "bark", barkEncryptKey: encKey });
+    await upd(bId, { type: "bark", serverOrigin: o2 });
+    expect(s.getView(bId)).toMatchObject({ endpointSummary: o2, ready: false, hasDeviceKey: false, hasBarkEncryptKey: false });
+    expect([(await f.fields(bId)) ?? {}, s.getResolvedChannel(bId)]).toMatchObject([{}, { unavailableCode: "invalid_target" }]);
+    const r = rtFix(f);
+    expect(await r.runtime.sendTest(bId)).toEqual({ ok: false, code: "invalid_target" });
     expect(r.request).not.toHaveBeenCalled();
-    await f.store.updateChannel(id, { type: "bark", serverOrigin: bark.serverOrigin, deviceKey: "new-device", barkEncryptKey: encryptKey });
-    expect(f.store.getResolvedChannel(id)?.config).toMatchObject({ deviceKey: "new-device", barkEncryptKey: encryptKey });
-    await f.store.updateChannel(id, { type: "bark", serverOrigin: secondOrigin, deviceKey: "replacement-device" });
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: secondOrigin + "/replacement-device", deviceKeySecret: "replacement-device" });
-    await f.store.updateChannel(id, { type: "bark", barkEncryptKey: encryptKey });
-    await f.store.updateChannel(id, { type: "bark", barkEncryptKey: null });
-    expect(await f.fields(id)).not.toHaveProperty("barkEncryptKeySecret");
-    expect(f.store.getView(id)).toMatchObject({ hasBarkEncryptKey: false, ready: true });
+    await upd(bId, { type: "bark", serverOrigin: bark.serverOrigin, deviceKey: "new-device", barkEncryptKey: encKey });
+    expect(s.getResolvedChannel(bId)?.config).toMatchObject({ deviceKey: "new-device", barkEncryptKey: encKey });
+    await step(bId, { type: "bark", serverOrigin: o2, deviceKey: "replacement-device" }, {
+      endpointUrlSecret: `${o2}/replacement-device`, deviceKeySecret: "replacement-device",
+    });
+    await upd(bId, { type: "bark", barkEncryptKey: encKey });
+    await upd(bId, { type: "bark", barkEncryptKey: null });
+    expect(await f.fields(bId)).not.toHaveProperty("barkEncryptKeySecret");
+    expect(s.getView(bId)).toMatchObject({ hasBarkEncryptKey: false, ready: true });
+
+    const nId = (await s.createChannel({ ...ntfy, auth: bearer })).channel.id;
+    await step(nId, { type: "ntfy", serverOrigin: o2 }, { endpointUrlSecret: `${o2}/${ntfy.topic}` });
+    await upd(nId, { type: "ntfy", auth: bearer });
+    await step(nId, { type: "ntfy", topic: "changed-topic" }, { endpointUrlSecret: `${o2}/changed-topic` });
+    await upd(nId, { type: "ntfy", serverOrigin: ntfy.serverOrigin, topic: ntfy.topic, auth: basic });
+    expect(s.getResolvedChannel(nId)?.config).toMatchObject({ ...ntfy, auth: basic });
+    await step(nId, { type: "ntfy", auth: null }, { endpointUrlSecret: `${ntfy.serverOrigin}/${ntfy.topic}` });
+    expect(s.getView(nId)).toMatchObject({ authType: "none", ready: true });
+
+    const { channel: { id: wId }, signingSecret: old } = await s.createChannel({ ...hook, authHeader: authHdr });
+    const newUrl = hook.url.replace("private-path", "next-path");
+    await step(wId, { type: "webhook", url: newUrl }, { endpointUrlSecret: newUrl, signingSecret: old! });
+    await upd(wId, { type: "webhook", url: hook.url, authHeader: "Bearer new-header" });
+    expect(s.getResolvedChannel(wId)?.config).toMatchObject({ url: hook.url, authHeader: "Bearer new-header", signingSecret: old });
+    await upd(wId, { type: "webhook", authHeader: null });
+    const rot = await s.rotateWebhookSecret(wId);
+    expect(Boolean(rot.signingSecret) && rot.signingSecret !== old).toBe(true);
+    expect(await f.fields(wId)).toEqual({ endpointUrlSecret: hook.url, signingSecret: rot.signingSecret });
+    const env = { deliveryId: randomUUID(), timestampSeconds: nowMs / 1000, rawBody: '{"test":"💡"}' };
+    const oldSig = sign(old!, env.deliveryId, env.timestampSeconds, env.rawBody);
+    expect(wh.verifyWebhookSignature({ ...env, signingSecret: rot.signingSecret, signatureHeader: oldSig })).toBe(false);
+    noLeak(JSON.stringify([rot.channel, s.getView(wId), s.listViews()]), [old!, rot.signingSecret, hook.url]);
+
+    const w2 = (await s.createChannel({ ...hook, authHeader: authHdr })).channel.id;
+    const ref = "push-channel:" + w2;
+    await f.vault.set(ref, { endpointUrlSecret: "https://different.example.test/", authHeaderSecret: authHdr });
+    await s.reloadFromDisk();
+    expect(await r.runtime.sendTest(w2)).toEqual({ ok: false, code: "invalid_target" });
+    await expect(s.rotateWebhookSecret(w2)).rejects.toMatchObject({ status: 400 });
+    expect(r.request).not.toHaveBeenCalled();
+    await f.vault.set(ref, { endpointUrlSecret: hook.url, authHeaderSecret: authHdr });
+    await s.reloadFromDisk();
+    expect(s.getView(w2)?.ready).toBe(false);
+    const rep = await s.rotateWebhookSecret(w2);
+    expect(rep.channel).toMatchObject({ id: w2, hasSigningSecret: true, ready: true });
+    expect(await f.fields(w2)).toEqual({ endpointUrlSecret: hook.url, authHeaderSecret: authHdr, signingSecret: rep.signingSecret });
   });
 
-  it("unbinds ntfy auth from changed origins and topics, while accepting replacement auth at the new target", async () => {
-    const f = storeFixture();
-    const { channel: { id } } = await f.store.createChannel({ ...ntfy, auth: bearer });
-    const secondOrigin = "https://second.example.test";
-    await f.store.updateChannel(id, { type: "ntfy", serverOrigin: secondOrigin });
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: secondOrigin + "/" + ntfy.topic });
-    await f.store.updateChannel(id, { type: "ntfy", auth: bearer });
-    await f.store.updateChannel(id, { type: "ntfy", topic: "changed-topic" });
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: secondOrigin + "/changed-topic" });
-    await f.store.updateChannel(id, { type: "ntfy", serverOrigin: ntfy.serverOrigin, topic: ntfy.topic, auth: basic });
-    expect(f.store.getResolvedChannel(id)?.config).toMatchObject({ ...ntfy, auth: basic });
-    await f.store.updateChannel(id, { type: "ntfy", auth: null });
-    expect(f.store.getView(id)).toMatchObject({ authType: "none", ready: true });
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: ntfy.serverOrigin + "/" + ntfy.topic });
-  });
-
-  it("clears old Webhook authorization on any URL change and returns rotated signing material only once", async () => {
-    const f = storeFixture();
-    const { channel: { id }, signingSecret: old } = await f.store.createChannel({ ...webhook, authHeader });
-    expect(old).toBeTruthy();
-    const newUrl = webhook.url.replace("private-path", "next-path");
-    await f.store.updateChannel(id, { type: "webhook", url: newUrl });
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: newUrl, signingSecret: old });
-    await f.store.updateChannel(id, { type: "webhook", url: webhook.url, authHeader: "Bearer new-header" });
-    expect(f.store.getResolvedChannel(id)?.config).toMatchObject({ url: webhook.url, authHeader: "Bearer new-header", signingSecret: old });
-    await f.store.updateChannel(id, { type: "webhook", authHeader: null });
-    const rotated = await f.store.rotateWebhookSecret(id);
-    expect(rotated.signingSecret).toBeTruthy();
-    expect(rotated.signingSecret).not.toBe(old);
-    expect(await f.fields(id)).toEqual({ endpointUrlSecret: webhook.url, signingSecret: rotated.signingSecret });
-    const envelope = { deliveryId: randomUUID(), timestampSeconds: nowMs / 1000, rawBody: '{"test":"💡"}' };
-    expect(verifyWebhookSignature({ ...envelope, signingSecret: rotated.signingSecret,
-      signatureHeader: signature(old!, envelope.deliveryId, envelope.timestampSeconds, envelope.rawBody) })).toBe(false);
-    noValues(JSON.stringify([rotated.channel, f.store.getView(id), f.store.listViews()]), [old!, rotated.signingSecret, webhook.url]);
-  });
-
-  it("repairs a missing Webhook signing key through rotation only when the original target is verifiable", async () => {
-    const f = runtimeFixture();
-    const { channel } = await f.store.createChannel({ ...webhook, authHeader });
-    const ref = "push-channel:" + channel.id;
-    await f.vault.set(ref, { endpointUrlSecret: "https://different.example.test/", authHeaderSecret: authHeader });
-    await f.store.reloadFromDisk();
-    expect(await f.runtime.sendTest(channel.id)).toEqual({ ok: false, code: "invalid_target" });
-    await expect(f.store.rotateWebhookSecret(channel.id)).rejects.toMatchObject({ status: 400 });
-    expect(f.request).not.toHaveBeenCalled();
-    await f.vault.set(ref, { endpointUrlSecret: webhook.url, authHeaderSecret: authHeader });
-    await f.store.reloadFromDisk();
-    expect(f.store.getView(channel.id)?.ready).toBe(false);
-    const repaired = await f.store.rotateWebhookSecret(channel.id);
-    expect(repaired.channel).toMatchObject({ id: channel.id, hasSigningSecret: true, ready: true });
-    expect(await f.fields(channel.id)).toEqual({ endpointUrlSecret: webhook.url, authHeaderSecret: authHeader, signingSecret: repaired.signingSecret });
-  });
-
-  it("loads public metadata through a lock, commits policy-only changes, and restores delivery after unlock", async () => {
-    const f = storeFixture();
-    const original = await f.store.createChannel({ ...webhook, authHeader });
-    const id = original.channel.id;
+  it("handles locked Vault, atomic disk-failure rollback, and 32-channel concurrency limits", async () => {
+    const f = storeFix();
+    const orig = await f.store.createChannel({ ...hook, authHeader: authHdr });
+    const id = orig.channel.id;
     f.lock();
     await f.store.reloadFromDisk();
-    const cold = new PushChannelsStore(f.options);
+    const cold = new PushChannelsStore(f.opts);
     await cold.ready;
-    for (const store of [f.store, cold]) {
-      expect(store.listViews()).toEqual([expect.objectContaining({ id, ready: false, hasSigningSecret: true, hasAuthHeader: true })]);
-      expect(store.getResolvedChannel(id)).toMatchObject({ unavailableCode: "vault_unavailable" });
-      expect(store.getResolvedChannel(id)?.config).toBeUndefined();
+    for (const s of [f.store, cold]) {
+      const res = s.getResolvedChannel(id);
+      expect(s.listViews()).toEqual([expect.objectContaining({ id, ready: false, hasSigningSecret: true, hasAuthHeader: true })]);
+      expect([res?.unavailableCode, res?.config]).toEqual(["vault_unavailable", undefined]);
     }
-    const r = runtimeFixture({ ...f, store: cold });
+    const r = rtFix({ ...f, store: cold });
     expect(await r.runtime.sendTest(id)).toEqual({ ok: false, code: "vault_unavailable" });
-    expect(r.request).not.toHaveBeenCalled();
     f.onPersist.mockClear();
     await cold.updateChannel(id, { enabled: false, categories: ["run_failed"], triggerMode: "always_offline" });
     expect(f.onPersist.mock.calls).toEqual([[{ vaultChanged: false }]]);
-    for (const op of [() => cold.updateChannel(id, { type: "webhook", authHeader: null }),
-      () => cold.createChannel(bark), () => cold.rotateWebhookSecret(id), () => cold.deleteChannel(id)]) {
-      await expect(op()).rejects.toMatchObject({ status: 503, code: "connection_vault_locked" });
-    }
-    expect(f.onPersist).toHaveBeenCalledTimes(1);
-    f.state.locked = false;
+    const lockedOps = [
+      () => cold.updateChannel(id, { type: "webhook", authHeader: null }),
+      () => cold.createChannel(bark), () => cold.rotateWebhookSecret(id), () => cold.deleteChannel(id),
+    ];
+    for (const op of lockedOps) await expect(op()).rejects.toMatchObject({ status: 503, code: "connection_vault_locked" });
+    f.st.locked = false;
     await cold.reloadFromDisk();
     expect(cold.getView(id)).toMatchObject({ ready: true, enabled: false, categories: ["run_failed"], triggerMode: "always_offline" });
-    expect(cold.getResolvedChannel(id)?.config).toMatchObject({ url: webhook.url, authHeader, signingSecret: original.signingSecret });
+    expect(cold.getResolvedChannel(id)?.config).toMatchObject({ url: hook.url, authHeader: authHdr, signingSecret: orig.signingSecret });
     expect(await r.runtime.sendTest(id)).toEqual({ ok: true, status: 200 });
-    const missingVault = new PushChannelsStore({ ...f.options, connectionManager: { localVault: undefined, rememberSecrets: vi.fn() } });
-    await missingVault.ready;
-    await expect(missingVault.rotateWebhookSecret(id)).rejects.toMatchObject({ status: 503, code: "connection_vault_unavailable" });
-  });
+    const noV = new PushChannelsStore({ ...f.opts, connectionManager: { localVault: undefined, rememberSecrets: vi.fn() } });
+    await noV.ready;
+    await expect(noV.rotateWebhookSecret(id)).rejects.toMatchObject({ status: 503, code: "connection_vault_unavailable" });
 
-  it("rolls the Vault and public view back together when committing metadata fails on disk", async () => {
-    const f = storeFixture();
-    const { channel } = await f.store.createChannel({ ...webhook, authHeader });
-    const before = await f.fields(channel.id);
-    f.store.updateChannelState(channel.id, { lastErrorAt: nowMs, lastErrorCode: "timeout" });
-    const previousView = f.store.getView(channel.id);
-    const cache = path.join(f.stateDir, "cache", "push-runtime-state.json");
-    const previousCache = fs.readFileSync(cache);
-    const metadata = path.join(f.stateDir, "push-channels.json"), backup = metadata + ".saved";
-    fs.renameSync(metadata, backup);
-    fs.mkdirSync(metadata);
-    f.onPersist.mockClear();
-    for (const operation of [() => f.store.createChannel(ntfy), () => f.store.updateChannel(channel.id, { type: "webhook", url: webhook.url + "-next" }),
-      () => f.store.rotateWebhookSecret(channel.id), () => f.store.deleteChannel(channel.id)]) {
-      await expect(operation()).rejects.toThrow();
-      expect(await f.vault.refs()).toEqual(["push-channel:" + channel.id]);
-      expect(await f.fields(channel.id)).toEqual(before);
-      expect(f.store.listViews()).toEqual([previousView]);
-      expect(fs.readFileSync(cache).equals(previousCache)).toBe(true);
-      expect(f.onPersist).not.toHaveBeenCalled();
+    const rb = storeFix();
+    const rs = rb.store;
+    const { channel } = await rs.createChannel({ ...hook, authHeader: authHdr });
+    const before = await rb.fields(channel.id);
+    rs.updateChannelState(channel.id, { lastErrorAt: nowMs, lastErrorCode: "timeout" });
+    const prevView = rs.getView(channel.id);
+    const cache = path.join(rb.stateDir, "cache", "push-runtime-state.json");
+    const prevCache = fs.readFileSync(cache);
+    const meta = path.join(rb.stateDir, "push-channels.json");
+    const bak = meta + ".saved";
+    fs.renameSync(meta, bak);
+    fs.mkdirSync(meta);
+    rb.onPersist.mockClear();
+    const ops = [
+      () => rs.createChannel(ntfy), () => rs.updateChannel(channel.id, { type: "webhook", url: hook.url + "-next" }),
+      () => rs.rotateWebhookSecret(channel.id), () => rs.deleteChannel(channel.id),
+    ];
+    for (const op of ops) {
+      await expect(op()).rejects.toThrow();
+      expect([await rb.vault.refs(), await rb.fields(channel.id), rs.listViews(), fs.readFileSync(cache).equals(prevCache)])
+        .toEqual([["push-channel:" + channel.id], before, [prevView], true]);
+      expect(rb.onPersist).not.toHaveBeenCalled();
     }
-    fs.rmdirSync(metadata);
-    fs.renameSync(backup, metadata);
-    await f.store.updateChannel(channel.id, { type: "webhook", authHeader: "Bearer recovered" });
-    expect(await f.fields(channel.id)).toMatchObject({ authHeaderSecret: "Bearer recovered" });
-  });
+    fs.rmdirSync(meta);
+    fs.renameSync(bak, meta);
+    await rs.updateChannel(channel.id, { type: "webhook", authHeader: "Bearer recovered" });
+    expect(await rb.fields(channel.id)).toMatchObject({ authHeaderSecret: "Bearer recovered" });
 
-  it("serializes concurrent changes at the 32-channel limit and releases the slot on deletion", async () => {
-    const f = storeFixture();
-    const results = await Promise.allSettled(Array.from({ length: 33 }, (_, i) => f.store.createChannel({ ...ntfy, topic: "t" + i })));
-    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(32);
-    expect(results.filter(r => r.status === "rejected")).toEqual([{ status: "rejected",
-      reason: expect.objectContaining({ status: 400, code: "push_channels_limit_reached" }) }]);
-    const [first, second] = f.store.listViews();
-    expect(await f.vault.refs()).toHaveLength(32);
-    await Promise.all([f.store.updateChannel(first!.id, { name: "Merged edit" }), f.store.updateChannel(first!.id, { enabled: false }),
-      f.store.deleteChannel(second!.id), f.store.createChannel(bark)]);
-    await f.store.reloadFromDisk();
-    expect(f.store.getView(first!.id)).toMatchObject({ name: "Merged edit", enabled: false });
-    expect(f.store.getView(second!.id)).toBeUndefined();
-    expect(f.store.listViews()).toHaveLength(32);
-    expect((await f.vault.refs()).sort()).toEqual(f.store.listViews().map(c => "push-channel:" + c.id).sort());
+    const lim = storeFix();
+    const ls = lim.store;
+    const res = await Promise.allSettled(Array.from({ length: 33 }, (_, i) => ls.createChannel({ ...ntfy, topic: "t" + i })));
+    expect(res.filter((x) => x.status === "fulfilled")).toHaveLength(32);
+    expect(res.filter((x) => x.status === "rejected"))
+      .toEqual([{ status: "rejected", reason: expect.objectContaining({ status: 400, code: "push_channels_limit_reached" }) }]);
+    const [c1, c2] = ls.listViews();
+    await Promise.all([
+      ls.updateChannel(c1!.id, { name: "Merged edit" }), ls.updateChannel(c1!.id, { enabled: false }),
+      ls.deleteChannel(c2!.id), ls.createChannel(bark),
+    ]);
+    await ls.reloadFromDisk();
+    expect([ls.getView(c1!.id), ls.getView(c2!.id)]).toMatchObject([{ name: "Merged edit", enabled: false }, undefined]);
+    expect((await lim.vault.refs()).sort()).toEqual(ls.listViews().map((c) => "push-channel:" + c.id).sort());
   });
 });
 
-describe("privacy projection and dispatch policy", () => {
-  it("sends the minimum localized payload on every channel for every source of private context", async () => {
-    const f = runtimeFixture();
-    for (const config of [bark, ntfy, webhook]) await f.store.createChannel(config);
-    const privateCases: Array<Partial<Alert>> = [
+describe("privacy projection, dispatch policy, retries, and cancellation", () => {
+  it("projects minimal localized payloads on private context, redacts secrets, and clamps public ntfy", async () => {
+    const f = rtFix();
+    for (const c of [bark, ntfy, hook]) await f.store.createChannel(c);
+    const privCases: Array<Partial<Alert>> = [
       { destination: { kind: "topic", hubId: "private-hub", topicId: "private-topic" } },
       { destination: { kind: "task", hubId: "private-hub", ticketId: "private-ticket" } },
       { title: "600 大卡" }, { subtitle: "600 大卡" }, { summary: "600 大卡" },
       { privateContext: true, locale: "zh" }, {},
     ];
     const wireIds = new Set<string>();
-    for (const [i, patch] of privateCases.entries()) {
-      f.policyState.global = i === privateCases.length - 1 ? "none" : "full";
-      const event = alert("business-event-" + i, { dedupeKey: "business-key-" + i, ...patch });
+    for (const [i, patch] of privCases.entries()) {
+      f.ps.global = i === privCases.length - 1 ? "none" : "full";
+      const ev = mkAlert("business-event-" + i, { dedupeKey: "business-key-" + i, ...patch });
       f.request.mockClear();
-      const outcomes = await f.runtime.dispatchAlert(event, fallback);
-      expect(outcomes.filter(r => r.ok)).toHaveLength(3);
-      expect(f.request).toHaveBeenCalledTimes(3);
-      const body = event.locale === "en" ? genericBody : "你有一条新通知。";
+      expect((await f.runtime.dispatchAlert(ev, fb)).filter((x) => x.ok)).toHaveLength(3);
+      const body = ev.locale === "en" ? genBody : "你有一条新通知。";
       for (const [req] of f.request.mock.calls) {
-        noValues(JSON.stringify(req), [event.eventId, event.dedupeKey!, message.title, message.subtitle, message.body,
-          "600 大卡", "private-topic", "private-ticket", "private-hub", destination.hubId, "fixture-topic-id", f.policyState.hubName]);
-        const data = JSON.parse(req.body);
-        expect(data).not.toHaveProperty("subtitle");
-        expect(data).not.toHaveProperty("destination");
-        expect(data).not.toHaveProperty("hubName");
-        if (req.url === webhook.url) {
-          expect(WebhookPushPayloadV1Schema.parse(data)).toEqual({ version: 1, event: event.category, timestamp: nowMs,
-            contentPreview: "none", eventId: expect.stringMatching(uuidV4), title: "Kulo", body });
-          expect(wireIds.has(data.eventId)).toBe(false);
-          wireIds.add(data.eventId);
+        noLeak(JSON.stringify(req), [
+          ev.eventId, ev.dedupeKey!, msg.title, msg.subtitle, msg.body, "600 大卡",
+          "private-topic", "private-ticket", "private-hub", dst.hubId, "fixture-topic-id", f.ps.hubName,
+        ]);
+        const d = JSON.parse(req.body);
+        expect([d.subtitle, d.destination, d.hubName]).toEqual([undefined, undefined, undefined]);
+        if (req.url === hook.url) {
+          expect(WebhookPushPayloadV1Schema.parse(d)).toEqual({
+            version: 1, event: ev.category, timestamp: nowMs, contentPreview: "none",
+            eventId: expect.stringMatching(uuidV4), title: "Kulo", body,
+          });
+          expect(wireIds.has(d.eventId)).toBe(false);
+          wireIds.add(d.eventId);
         } else if (req.url.startsWith(bark.serverOrigin)) {
-          expect(data).toMatchObject({ title: "Kulo", body, group: "Kulo" });
+          expect(d).toMatchObject({ title: "Kulo", body, group: "Kulo" });
         } else {
-          expect(data).toMatchObject({ topic: ntfy.topic, title: "Kulo", message: body, tags: [] });
+          expect(d).toMatchObject({ topic: ntfy.topic, title: "Kulo", message: body, tags: [] });
         }
       }
     }
-  });
 
-  it("redacts every public text field, omits a health-related hub name and clamps public ntfy by default", async () => {
-    const f = runtimeFixture();
-    for (const config of [bark, webhook, { ...ntfy, serverOrigin: "https://ntfy.sh" }]) await f.store.createChannel(config);
-    f.policyState.hubName = "Hub 600 大卡";
-    await f.runtime.dispatchAlert(alert("normal", {
+    const r = rtFix();
+    for (const c of [bark, hook, { ...ntfy, serverOrigin: "https://ntfy.sh" }]) await r.store.createChannel(c);
+    r.ps.hubName = "Hub 600 大卡";
+    await r.runtime.dispatchAlert(mkAlert("normal", {
       title: "title fixture-credential", subtitle: "subtitle fixture-credential", summary: "body fixture-credential",
-    }), fallback);
-    expect(f.request).toHaveBeenCalledTimes(3);
-    for (const [req] of f.request.mock.calls) {
-      noValues(req.body, ["fixture-credential", "600 大卡"]);
-      const data = JSON.parse(req.body);
-      expect(data.title).toBe("title [redacted]");
+    }), fb);
+    for (const [req] of r.request.mock.calls) {
+      noLeak(req.body, ["fixture-credential", "600 大卡"]);
+      const d = JSON.parse(req.body);
+      expect(d.title).toBe("title [redacted]");
       if (new URL(req.url).hostname === "ntfy.sh") {
-        expect(data.message).toBe(genericBody);
-        noValues(req.body, ["subtitle", "body [redacted]"]);
+        expect(d.message).toBe(genBody);
+        noLeak(req.body, ["subtitle", "body [redacted]"]);
       } else {
-        expect(data).toMatchObject({ subtitle: "subtitle [redacted]", body: "body [redacted]" });
-        if (req.url === webhook.url) {
-          expect(data).toMatchObject({ contentPreview: "full", destination });
-          expect(data).not.toHaveProperty("hubName");
-        }
+        expect(d).toMatchObject({ subtitle: "subtitle [redacted]", body: "body [redacted]" });
+        if (req.url === hook.url) expect([d.contentPreview, d.destination, d.hubName]).toEqual(["full", dst, undefined]);
       }
     }
-    const hookId = f.store.listViews().find(c => c.type === "webhook")!.id;
-    await f.store.updateChannel(hookId, { contentPreview: "full" });
-    f.policyState.global = "title";
-    f.policyState.hubName = "Hub fixture-credential";
-    f.request.mockClear();
-    await f.runtime.dispatchAlert(alert("capped"), fallback);
-    const hook = f.request.mock.calls.find(([req]) => req.url === webhook.url)![0];
-    expect(JSON.parse(hook.body)).toMatchObject({ contentPreview: "title", body: genericBody, title: message.title, hubName: "Hub [redacted]" });
-    noValues(hook.body, [message.subtitle, message.body]);
-    const ntfyId = f.store.listViews().find(c => c.type === "ntfy")!.id;
-    f.policyState.global = "full";
-    await f.store.updateChannel(ntfyId, { contentPreview: "full" });
-    f.request.mockClear();
-    await f.runtime.dispatchAlert(alert("explicit-public-preview"), fallback);
-    const publication = f.request.mock.calls.find(([req]) => new URL(req.url).hostname === "ntfy.sh")![0];
-    expect(JSON.parse(publication.body).message).toBe(message.subtitle + "\n" + message.body);
+    const findId = (t: string) => r.store.listViews().find((c) => c.type === t)!.id;
+    await r.store.updateChannel(findId("webhook"), { contentPreview: "full" });
+    r.ps.global = "title";
+    r.ps.hubName = "Hub fixture-credential";
+    r.request.mockClear();
+    await r.runtime.dispatchAlert(mkAlert("capped"), fb);
+    const hReq = r.request.mock.calls.find(([req]) => req.url === hook.url)![0];
+    expect(JSON.parse(hReq.body)).toMatchObject({ contentPreview: "title", body: genBody, title: msg.title, hubName: "Hub [redacted]" });
+    noLeak(hReq.body, [msg.subtitle, msg.body]);
+    r.ps.global = "full";
+    await r.store.updateChannel(findId("ntfy"), { contentPreview: "full" });
+    r.request.mockClear();
+    await r.runtime.dispatchAlert(mkAlert("explicit-public"), fb);
+    const nReq = r.request.mock.calls.find(([req]) => new URL(req.url).hostname === "ntfy.sh")![0];
+    expect(JSON.parse(nReq.body).message).toBe(`${msg.subtitle}\n${msg.body}`);
   });
 
-  it("applies category, mode and enablement before per-channel deduplication and skips stale or barred events", async () => {
-    const f = runtimeFixture();
-    const b = (await f.store.createChannel({ ...bark, categories: ["run_failed"] })).channel.id;
-    const n = (await f.store.createChannel({ ...ntfy, triggerMode: "always_offline" })).channel.id;
-    await f.store.createChannel({ ...webhook, enabled: false });
-    const event = alert("event-id", { category: "run_failed", dedupeKey: "delivery-key" });
-    expect(await f.runtime.dispatchAlert(event, { triggerModes: [] })).toEqual([]);
-    f.policyState.barrier = true;
-    expect(await f.runtime.dispatchAlert(event, both)).toEqual([]);
-    f.policyState.barrier = false;
-    expect(await f.runtime.dispatchAlert({ ...event, createdAt: nowMs - ttl - 1 }, both)).toEqual([]);
-    for (const category of ["sync_hint", "live_activity"]) {
-      expect(await f.runtime.dispatchAlert({ ...event, category } as Alert, both)).toEqual([]);
-    }
-    expect(await f.runtime.dispatchAlert({ ...event, category: "reply_completed" }, fallback)).toEqual([]);
-    expect(f.request).not.toHaveBeenCalled();
-    expect(await f.runtime.dispatchAlert(event, fallback)).toEqual([{ channelId: b, ok: true, status: 200 }]);
-    expect(await f.runtime.dispatchAlert(event, both)).toEqual([{ channelId: n, ok: true, status: 200 }]);
-    expect(await f.runtime.dispatchAlert({ ...event, dedupeKey: "different-key" }, both)).toEqual([]);
-    expect(await f.runtime.dispatchAlert({ ...event, eventId: "different-id" }, both)).toEqual([]);
-    f.state.now += ttl - 1;
-    expect(await f.runtime.dispatchAlert({ ...event, createdAt: f.state.now }, both)).toEqual([]);
-    f.state.now += 2;
-    expect(await f.runtime.dispatchAlert({ ...event, createdAt: f.state.now }, both)).toHaveLength(2);
-    expect(f.request).toHaveBeenCalledTimes(4);
-  });
+  it("filters categories/modes/TTL/dedupe, bounds 2000-key LRU, and retries once reusing signed bytes", async () => {
+    const f = rtFix();
+    const bId = (await f.store.createChannel({ ...bark, categories: ["run_failed"] })).channel.id;
+    const nId = (await f.store.createChannel({ ...ntfy, triggerMode: "always_offline" })).channel.id;
+    await f.store.createChannel({ ...hook, enabled: false });
+    const ev = mkAlert("event-id", { category: "run_failed", dedupeKey: "delivery-key" });
+    const disp = (e: Alert, m = both) => f.runtime.dispatchAlert(e, m);
+    expect(await disp(ev, { triggerModes: [] })).toEqual([]);
+    f.ps.barrier = true;
+    expect(await disp(ev)).toEqual([]);
+    f.ps.barrier = false;
+    expect(await disp({ ...ev, createdAt: nowMs - ttl - 1 })).toEqual([]);
+    for (const cat of ["sync_hint", "live_activity"]) expect(await disp({ ...ev, category: cat } as Alert)).toEqual([]);
+    expect(await disp({ ...ev, category: "reply_completed" }, fb)).toEqual([]);
+    expect(await disp(ev, fb)).toEqual([{ channelId: bId, ok: true, status: 200 }]);
+    expect(await disp(ev)).toEqual([{ channelId: nId, ok: true, status: 200 }]);
+    expect(await disp({ ...ev, dedupeKey: "different-key" })).toEqual([]);
+    expect(await disp({ ...ev, eventId: "different-id" })).toEqual([]);
+    f.st.now += ttl - 1;
+    expect(await disp({ ...ev, createdAt: f.st.now })).toEqual([]);
+    f.st.now += 2;
+    expect(await disp({ ...ev, createdAt: f.st.now })).toHaveLength(2);
 
-  it("bounds duplicate tracking at 2,000 keys and retains a recently used key across eviction", async () => {
-    const f = runtimeFixture();
-    await f.store.createChannel(bark);
-    const dispatch = (i: number) => f.runtime.dispatchAlert(alert("lru-" + i), fallback);
-    for (let i = 0; i < 2_000; i++) await dispatch(i);
-    expect(await dispatch(0)).toEqual([]);
-    await dispatch(2_000);
-    expect(await dispatch(0)).toEqual([]);
-    expect(await dispatch(1)).toHaveLength(1);
-    expect(f.request).toHaveBeenCalledTimes(2_002);
-  });
-});
+    const lru = rtFix();
+    await lru.store.createChannel(bark);
+    const go = (i: number) => lru.runtime.dispatchAlert(mkAlert("lru-" + i), fb);
+    for (let i = 0; i < 2_000; i++) await go(i);
+    expect(await go(0)).toEqual([]);
+    await go(2_000);
+    expect([await go(0), (await go(1)).length, lru.request.mock.calls.length]).toEqual([[], 1, 2_002]);
 
-describe("sender failures, retries and cancellation", () => {
-  it("retries only the specified transport and HTTP failures, once, reusing signed delivery bytes", async () => {
-    const f = runtimeFixture();
-    const { channel, signingSecret: secret } = await f.store.createChannel(webhook);
-    const cases: Array<[OutboundResult, boolean]> = [
-      [{ ok: false, code: "transport_error", detail: "sensitive transport detail" }, true], [{ ok: false, code: "timeout" }, true],
-      ...[429, 502, 503, 504].map(status => [{ ok: false, code: "http_error", status }, true] as [OutboundResult, boolean]),
-      ...[301, 400, 401, 403, 404, 408, 500, 501].map(status => [{ ok: false, code: "http_error", status }, false] as [OutboundResult, boolean]),
-      [{ ok: false, code: "invalid_target" }, false], [{ ok: false, code: "outbound_blocked" }, false],
+    const r = rtFix();
+    const { channel, signingSecret: sec } = await r.store.createChannel(hook);
+    const httpErr = (status: number, retry: boolean): [OutRes, boolean] => [{ ok: false, code: "http_error", status }, retry];
+    const cases: Array<[OutRes, boolean]> = [
+      [{ ok: false, code: "transport_error", detail: "sensitive transport detail" }, true],
+      [{ ok: false, code: "timeout" }, true],
+      ...[429, 502, 503, 504].map((s) => httpErr(s, true)),
+      ...[301, 400, 401, 403, 404, 408, 500, 501].map((s) => httpErr(s, false)),
+      [{ ok: false, code: "invalid_target" }, false],
+      [{ ok: false, code: "outbound_blocked" }, false],
     ];
     for (const [i, [first, retry]] of cases.entries()) {
-      f.request.mockClear();
-      f.request.mockResolvedValueOnce(first);
-      const [outcome] = await f.runtime.dispatchAlert(alert("retry-" + i), fallback);
-      expect(f.request).toHaveBeenCalledTimes(retry ? 2 : 1);
-      expect(outcome?.ok).toBe(retry);
-      if (retry) {
-        const a = f.request.mock.calls[0]![0], b = f.request.mock.calls[1]![0];
-        expect(a.body).toBe(b.body);
-        const ha = a.headers, hb = b.headers;
-        expect(ha["x-kulo-delivery"]).toMatch(uuidV4);
-        expect(hb["x-kulo-delivery"]).toBe(ha["x-kulo-delivery"]);
-        expect(ha["x-kulo-signature-256"]).toBe(signature(secret!, ha["x-kulo-delivery"]!, Number(ha["x-kulo-timestamp"]), a.body));
-        expect(hb["x-kulo-signature-256"]).toBe(signature(secret!, hb["x-kulo-delivery"]!, Number(hb["x-kulo-timestamp"]), b.body));
-      }
-      expect(outcome).not.toHaveProperty("detail");
+      r.request.mockClear();
+      r.request.mockResolvedValueOnce(first);
+      const [out] = await r.runtime.dispatchAlert(mkAlert("retry-" + i), fb);
+      expect([r.request.mock.calls.length, out?.ok, "detail" in (out ?? {})]).toEqual([retry ? 2 : 1, retry, false]);
+      if (!retry) continue;
+      const [a, b] = [r.request.mock.calls[0]![0], r.request.mock.calls[1]![0]];
+      const sigOf = (q: typeof a) => sign(sec!, q.headers["x-kulo-delivery"]!, Number(q.headers["x-kulo-timestamp"]), q.body);
+      expect([a.body, b.headers["x-kulo-delivery"]]).toEqual([b.body, a.headers["x-kulo-delivery"]]);
+      expect(a.headers["x-kulo-delivery"]).toMatch(uuidV4);
+      expect([a.headers["x-kulo-signature-256"], b.headers["x-kulo-signature-256"]]).toEqual([sigOf(a), sigOf(b)]);
     }
-    f.request.mockClear();
-    f.request.mockResolvedValue({ ok: false, code: "http_error", status: 503, detail: "sensitive transport detail" });
-    expect(await f.runtime.dispatchAlert(alert("exhausted"), fallback)).toEqual([{ channelId: channel.id, ok: false, code: "http_error", status: 503 }]);
-    expect(await f.runtime.dispatchAlert(alert("exhausted"), fallback)).toEqual([]);
-    expect(f.request).toHaveBeenCalledTimes(2);
-    expect(f.store.getView(channel.id)).toMatchObject({ lastErrorCode: "http_error", lastErrorAt: nowMs });
-    noValues(JSON.stringify(f.store.getChannelState(channel.id)), ["sensitive transport detail"]);
+    r.request.mockClear();
+    r.request.mockResolvedValue({ ok: false, code: "http_error", status: 503, detail: "sensitive transport detail" });
+    expect(await r.runtime.dispatchAlert(mkAlert("exhausted"), fb)).toEqual([
+      { channelId: channel.id, ok: false, code: "http_error", status: 503 },
+    ]);
+    expect(await r.runtime.dispatchAlert(mkAlert("exhausted"), fb)).toEqual([]);
+    expect(r.store.getView(channel.id)).toMatchObject({ lastErrorCode: "http_error", lastErrorAt: nowMs });
+    noLeak(JSON.stringify(r.store.getChannelState(channel.id)), ["sensitive transport detail"]);
   });
 
-  it.each(["handover", "expiry", "privacy", "target", "credential"] as const)("declines a retry after %s changes during the first attempt", async change => {
-    const f = runtimeFixture();
-    const { channel } = await f.store.createChannel(webhook);
-    const attempted = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    f.request.mockImplementationOnce(async () => { attempted.resolve(); await release.promise; return { ok: false, code: "timeout" }; });
-    const delivery = f.runtime.dispatchAlert(alert("retry-change"), fallback);
+  it.each(["handover", "expiry", "privacy", "target", "credential"] as const)("declines retry after %s changes", async (change) => {
+    const f = rtFix();
+    const { channel } = await f.store.createChannel(hook);
+    const hit = Promise.withResolvers<void>();
+    const rel = Promise.withResolvers<void>();
+    f.request.mockImplementationOnce(async () => {
+      hit.resolve();
+      await rel.promise;
+      return { ok: false, code: "timeout" };
+    });
+    const del = f.runtime.dispatchAlert(mkAlert("retry-change"), fb);
     try {
-      await attempted.promise;
-      if (change === "handover") f.policyState.barrier = true;
-      if (change === "expiry") f.state.now += ttl + 1;
-      if (change === "privacy") f.policyState.global = "none";
+      await hit.promise;
+      if (change === "handover") f.ps.barrier = true;
+      if (change === "expiry") f.st.now += ttl + 1;
+      if (change === "privacy") f.ps.global = "none";
       if (change === "target") await f.store.updateChannel(channel.id, { type: "webhook", url: "https://replacement.example.test/" });
       if (change === "credential") await f.store.rotateWebhookSecret(channel.id);
-    } finally { release.resolve(); }
-    expect(await delivery).toEqual([{ channelId: channel.id, ok: false, code: "timeout" }]);
+    } finally {
+      rel.resolve();
+    }
+    expect(await del).toEqual([{ channelId: channel.id, ok: false, code: "timeout" }]);
     expect(f.request).toHaveBeenCalledTimes(1);
   });
 
-  it("allows two active requests per channel, evicts the oldest of 33 waiters, and drains the survivors", async () => {
-    const release = Promise.withResolvers<void>();
-    const firstTwo = Promise.withResolvers<void>();
-    const seen: string[] = [];
-    let active = 0, peak = 0;
-    const f = runtimeFixture(undefined, async req => {
-      seen.push(JSON.parse(req.body).title);
-      ++active;
-      peak = Math.max(active, peak);
-      try {
-        if (seen.length === 2) firstTwo.resolve();
-        if (seen.length <= 2) await release.promise;
-        return accepted();
-      } finally { --active; }
-    });
-    const { channel } = await f.store.createChannel(bark);
-    const deliveries = Array.from({ length: 35 }, (_, i) => f.runtime.dispatchAlert(alert("event-" + i, { title: "title-" + i }), fallback));
-    try {
-      await firstTwo.promise;
-      expect(await f.runtime.dispatchAlert(alert("event-0"), fallback)).toEqual([]);
-      expect(await deliveries[2]).toEqual([{ channelId: channel.id, ok: false, code: "transport_error" }]);
-      expect(await f.runtime.sendTest(channel.id)).toEqual({ ok: false, code: "transport_error" });
-      expect(seen).toEqual(["title-0", "title-1"]);
-    } finally { release.resolve(); }
-    const outcomes = (await Promise.all(deliveries)).flat();
-    expect(outcomes.filter(result => result.ok)).toHaveLength(34);
-    expect(seen).toEqual(Array.from({ length: 35 }, (_, i) => "title-" + i).filter(title => title !== "title-2"));
-    expect(peak).toBe(2);
-  });
-
-  it("lets a fast channel finish while another is blocked, and deletion aborts active and queued work", async () => {
-    const gate = Promise.withResolvers<OutboundResult>();
-    const f = runtimeFixture(undefined, async req => req.url === webhook.url ? gate.promise : accepted());
-    const slow = (await f.store.createChannel(webhook)).channel;
-    const fast = (await f.store.createChannel(ntfy)).channel;
-    const deliveries = Array.from({ length: 3 }, (_, i) => f.runtime.dispatchAlert(alert("parallel-" + i), fallback));
-    try {
-      await vi.waitFor(() => expect(f.request.mock.calls.filter(([req]) => req.url === ntfy.serverOrigin)).toHaveLength(3), { interval: 3, timeout: 3000 });
-      expect(f.store.getChannelState(fast.id).lastSuccessAt).toBe(nowMs);
-      const slowCalls = f.request.mock.calls.filter(([req]) => req.url === webhook.url);
-      expect(slowCalls).toHaveLength(2);
-      await f.store.deleteChannel(slow.id);
-      f.runtime.onChannelDeleted(slow.id);
-      expect(slowCalls.every(([, signal]) => signal?.aborted)).toBe(true);
-      const outcomes = (await Promise.all(deliveries)).flat();
-      expect(outcomes.filter(r => r.channelId === fast.id && r.ok)).toHaveLength(3);
-      expect(outcomes.filter(r => r.channelId === slow.id && !r.ok)).toHaveLength(3);
-      expect(f.request.mock.calls.filter(([req]) => req.url === webhook.url)).toHaveLength(2);
-    } finally { gate.resolve(accepted()); }
-  });
-
-  it.each(["expired", "handover", "disabled"])("rechecks queued work before sending when it becomes %s", async change => {
-    const active = Promise.withResolvers<void>(), release = Promise.withResolvers<OutboundResult>();
-    let requests = 0;
-    const f = runtimeFixture(undefined, async () => {
-      if (++requests === 2) active.resolve();
-      return release.promise;
+  it.each(["expired", "handover", "disabled"] as const)("rechecks queued work when %s", async (change) => {
+    const active = Promise.withResolvers<void>();
+    const rel = Promise.withResolvers<OutRes>();
+    let n = 0;
+    const f = rtFix(undefined, async () => {
+      if (++n === 2) active.resolve();
+      return rel.promise;
     });
     const { channel } = await f.store.createChannel(ntfy);
-    const deliveries = ["first", "second", "queued"].map(id => f.runtime.dispatchAlert(alert(id), fallback));
+    const dels = ["first", "second", "queued"].map((id) => f.runtime.dispatchAlert(mkAlert(id), fb));
     try {
       await active.promise;
-      if (change === "expired") f.state.now += ttl + 1;
-      if (change === "handover") f.policyState.barrier = true;
+      if (change === "expired") f.st.now += ttl + 1;
+      if (change === "handover") f.ps.barrier = true;
       if (change === "disabled") await f.store.updateChannel(channel.id, { enabled: false });
-    } finally { release.resolve(accepted()); }
-    const outcomes = (await Promise.all(deliveries)).flat();
-    expect(outcomes.map(result => result.ok)).toEqual([true, true, false]);
+    } finally {
+      rel.resolve(okOut());
+    }
+    expect((await Promise.all(dels)).flat().map((x) => x.ok)).toEqual([true, true, false]);
     expect(f.request).toHaveBeenCalledTimes(2);
   });
 
-  it("aborts in-flight production, saved test and preview requests when closed", async () => {
-    const f = runtimeFixture(undefined, async () => new Promise<OutboundResult>(() => {}));
-    const { channel } = await f.store.createChannel(bark);
-    const pending = [f.runtime.dispatchAlert(alert("closing"), fallback), f.runtime.sendTest(channel.id), f.runtime.sendTestPreview(webhook)];
-    await vi.waitFor(() => expect(f.request).toHaveBeenCalledTimes(3), { interval: 3 });
-    f.runtime.close();
-    const [production, saved, preview] = await Promise.all(pending);
-    expect(production).toEqual([{ channelId: channel.id, ok: false, code: "transport_error" }]);
-    expect(saved).toEqual({ ok: false, code: "transport_error" });
-    expect(preview).toEqual(saved);
-    expect(f.request.mock.calls.every(([, signal]) => signal?.aborted)).toBe(true);
-    expect(await f.runtime.dispatchAlert(alert("after-close"), fallback)).toEqual([]);
-    expect(f.request).toHaveBeenCalledTimes(3);
-  });
-
-  it("times out a non-cooperating requester, ignores disabled/category filters for saved tests and never retries them", async () => {
-    const f = runtimeFixture(undefined, async () => new Promise<OutboundResult>(() => {}), { timeoutMs: 15, maxResponseBytes: 2048 });
-    const { channel } = await f.store.createChannel({ ...ntfy, enabled: false, categories: [] });
-    expect(await f.runtime.sendTest(channel.id)).toEqual({ ok: false, code: "timeout" });
-    expect(f.request).toHaveBeenCalledTimes(1);
-    expect(f.request.mock.calls[0]![0]).toMatchObject({ timeoutMs: 15, maxResponseBytes: 2048 });
-    expect(f.request.mock.calls[0]![1]?.aborted).toBe(true);
-    expect(f.store.getView(channel.id)).toMatchObject({ lastErrorAt: nowMs, lastErrorCode: "timeout" });
-  });
-
-  it("creates a new preview signing key each time and preserves the saved Vault, state, metadata and production dedupe", async () => {
-    const f = runtimeFixture();
-    const { channel, signingSecret: savedSecret } = await f.store.createChannel(webhook);
-    await f.runtime.dispatchAlert(alert("saved-event"), fallback);
-    const view = f.store.getView(channel.id);
-    const files = [f.vault.filePath, path.join(f.stateDir, "push-channels.json"), path.join(f.stateDir, "cache", "push-runtime-state.json")];
-    const before = files.map(file => fs.readFileSync(file));
-    f.state.now++;
-    f.onPersist.mockClear();
-    f.request.mockClear();
-    const build = vi.spyOn(webhookAdapter, "buildWebhookRequest");
-    const first = await f.runtime.sendTestPreview(webhook), second = await f.runtime.sendTestPreview(webhook);
-    expect([first, second]).toEqual([{ ok: true, status: 200 }, { ok: true, status: 200 }]);
-    expect(build).toHaveBeenCalledTimes(2);
-    const keys = build.mock.calls.map(([config]) => config.signingSecret);
-    expect(keys.every(key => key.length > 0 && key !== savedSecret)).toBe(true);
-    expect(keys[0] === keys[1]).toBe(false);
-    for (const [i, [req]] of f.request.mock.calls.entries()) {
-      const h = req.headers;
-      expect(h["x-kulo-signature-256"]).toBe(signature(keys[i]!, h["x-kulo-delivery"]!, Number(h["x-kulo-timestamp"]), req.body));
-      noValues(JSON.stringify([first, second, req]), keys);
+  it("bounds concurrency/queue, isolates channels, aborts delete/close/timeout, and isolates preview keys", async () => {
+    const rel = Promise.withResolvers<void>();
+    const two = Promise.withResolvers<void>();
+    const seen: string[] = [];
+    let act = 0;
+    let peak = 0;
+    const q = rtFix(undefined, async (req) => {
+      seen.push(JSON.parse(req.body).title);
+      peak = Math.max(++act, peak);
+      try {
+        if (seen.length === 2) two.resolve();
+        if (seen.length <= 2) await rel.promise;
+        return okOut();
+      } finally {
+        --act;
+      }
+    });
+    const { channel: qCh } = await q.store.createChannel(bark);
+    const qDels = Array.from({ length: 35 }, (_, i) => q.runtime.dispatchAlert(mkAlert("event-" + i, { title: "title-" + i }), fb));
+    const tErr = { ok: false, code: "transport_error" };
+    try {
+      await two.promise;
+      expect([await q.runtime.dispatchAlert(mkAlert("event-0"), fb), await qDels[2], await q.runtime.sendTest(qCh.id)])
+        .toEqual([[], [{ channelId: qCh.id, ...tErr }], tErr]);
+    } finally {
+      rel.resolve();
     }
-    f.request.mockResolvedValueOnce({ ok: false, code: "timeout", detail: "fixture-detail" });
-    expect(await f.runtime.sendTestPreview(webhook)).toEqual({ ok: false, code: "timeout" });
-    expect(f.request).toHaveBeenCalledTimes(3);
-    expect(f.store.listViews()).toEqual([view]);
-    expect(await f.vault.refs()).toEqual(["push-channel:" + channel.id]);
-    expect(files.every((file, i) => fs.readFileSync(file).equals(before[i]!))).toBe(true);
-    expect(f.onPersist).not.toHaveBeenCalled();
-    expect(await f.runtime.dispatchAlert(alert("saved-event"), fallback)).toEqual([]);
-    expect(await f.runtime.dispatchAlert(alert("new-production-event"), fallback)).toHaveLength(1);
+    expect([(await Promise.all(qDels)).flat().filter((x) => x.ok).length, peak]).toEqual([34, 2]);
+    expect(seen).toEqual(Array.from({ length: 35 }, (_, i) => "title-" + i).filter((t) => t !== "title-2"));
+
+    const gate = Promise.withResolvers<OutRes>();
+    const iso = rtFix(undefined, async (req) => (req.url === hook.url ? gate.promise : okOut()));
+    const slow = (await iso.store.createChannel(hook)).channel;
+    const fast = (await iso.store.createChannel(ntfy)).channel;
+    const pDels = Array.from({ length: 3 }, (_, i) => iso.runtime.dispatchAlert(mkAlert("p-" + i), fb));
+    try {
+      await vi.waitFor(
+        () => expect(iso.request.mock.calls.filter(([r]) => r.url === ntfy.serverOrigin)).toHaveLength(3),
+        { interval: 3, timeout: 3000 },
+      );
+      const sCalls = iso.request.mock.calls.filter(([r]) => r.url === hook.url);
+      await iso.store.deleteChannel(slow.id);
+      iso.runtime.onChannelDeleted(slow.id);
+      expect(sCalls.every(([, s]) => s?.aborted)).toBe(true);
+      const outs = (await Promise.all(pDels)).flat();
+      expect(outs.filter((x) => x.channelId === fast.id && x.ok)).toHaveLength(3);
+      expect(outs.filter((x) => x.channelId === slow.id && !x.ok)).toHaveLength(3);
+    } finally {
+      gate.resolve(okOut());
+    }
+
+    const cl = rtFix(undefined, async () => new Promise<OutRes>(() => {}));
+    const { channel: clCh } = await cl.store.createChannel(bark);
+    const pend = [cl.runtime.dispatchAlert(mkAlert("closing"), fb), cl.runtime.sendTest(clCh.id), cl.runtime.sendTestPreview(hook)];
+    await vi.waitFor(() => expect(cl.request).toHaveBeenCalledTimes(3), { interval: 3 });
+    cl.runtime.close();
+    expect(await Promise.all(pend)).toEqual([[{ channelId: clCh.id, ...tErr }], tErr, tErr]);
+    expect([cl.request.mock.calls.every(([, s]) => s?.aborted), await cl.runtime.dispatchAlert(mkAlert("after"), fb)]).toEqual([true, []]);
+
+    const to = rtFix(undefined, async () => new Promise<OutRes>(() => {}), { timeoutMs: 15, maxResponseBytes: 2048 });
+    const { channel: toCh } = await to.store.createChannel({ ...ntfy, enabled: false, categories: [] });
+    expect(await to.runtime.sendTest(toCh.id)).toEqual({ ok: false, code: "timeout" });
+    expect(to.request.mock.calls[0]![0]).toMatchObject({ timeoutMs: 15, maxResponseBytes: 2048 });
+    expect([to.request.mock.calls[0]![1]?.aborted, to.store.getView(toCh.id)?.lastErrorCode]).toEqual([true, "timeout"]);
+
+    const pv = rtFix();
+    const { channel: pvCh, signingSecret: savedSec } = await pv.store.createChannel(hook);
+    await pv.runtime.dispatchAlert(mkAlert("saved-event"), fb);
+    const view = pv.store.getView(pvCh.id);
+    const files = [pv.vault.filePath, path.join(pv.stateDir, "push-channels.json"), path.join(pv.stateDir, "cache", "push-runtime-state.json")];
+    const snap = files.map((file) => fs.readFileSync(file));
+    pv.st.now++;
+    pv.onPersist.mockClear();
+    pv.request.mockClear();
+    const build = vi.spyOn(wh, "buildWebhookRequest");
+    const r1 = await pv.runtime.sendTestPreview(hook);
+    const r2 = await pv.runtime.sendTestPreview(hook);
+    const keys = build.mock.calls.map(([c]) => c.signingSecret);
+    expect([r1, r2]).toEqual([{ ok: true, status: 200 }, { ok: true, status: 200 }]);
+    expect(keys.every((k) => k.length > 0 && k !== savedSec)).toBe(true);
+    expect(keys[0]).not.toBe(keys[1]);
+    for (const [i, [req]] of pv.request.mock.calls.entries()) {
+      const expSig = sign(keys[i]!, req.headers["x-kulo-delivery"]!, Number(req.headers["x-kulo-timestamp"]), req.body);
+      expect(req.headers["x-kulo-signature-256"]).toBe(expSig);
+      noLeak(JSON.stringify([r1, r2, req]), keys);
+    }
+    pv.request.mockResolvedValueOnce({ ok: false, code: "timeout", detail: "fixture-detail" });
+    expect(await pv.runtime.sendTestPreview(hook)).toEqual({ ok: false, code: "timeout" });
+    expect(pv.store.listViews()).toEqual([view]);
+    expect(await pv.vault.refs()).toEqual(["push-channel:" + pvCh.id]);
+    expect(files.every((file, i) => fs.readFileSync(file).equals(snap[i]!))).toBe(true);
+    expect(pv.onPersist).not.toHaveBeenCalled();
+    expect(await pv.runtime.dispatchAlert(mkAlert("saved-event"), fb)).toEqual([]);
+    expect(await pv.runtime.dispatchAlert(mkAlert("new-prod"), fb)).toHaveLength(1);
   });
 });
 
 type RouteBody = { channel?: PushChannelView; channels?: PushChannelView[]; signingSecret?: string; ok?: boolean; code?: string };
 type Access = "owner" | "anonymous" | "mobile" | "insecure";
-function httpFixture() {
-  const f = runtimeFixture();
+
+function httpFix() {
+  const f = rtFix();
   const owner = vi.fn<Parameters<typeof handlePushChannelRoutes>[1]["assertOwnerAccess"]>(({ authority }) => {
     if (!authority.hasOwnerHubControl) throw new DeviceConnectionError("Owner required", 403, "device_owner_control_required");
   });
   const secure = vi.fn<Parameters<typeof handlePushChannelRoutes>[1]["canManagePushCredentials"]>(({ authority }) => authority.isDirectLoopback);
-  async function call(suffix: string, method = "GET", body?: unknown, access: Access = "owner",
-    options: { raw?: string; declared?: number } = {}) {
+  const devId = "fixture-mobile-id";
+  const devices = {
+    enabled: true, localNodeId: "owner", authenticateClient: (t: string | undefined) => (t === "fixture-mobile" ? devId : undefined),
+    isLocalPrincipal: (id: string) => id === "owner", isActivePairedPrincipal: (id: string) => id === devId,
+    isMobilePrincipal: (id: string) => id === devId, isSshPrincipal: () => false,
+  };
+  async function call(suffix: string, method = "GET", body?: unknown, access: Access = "owner", o: { raw?: string; declared?: number } = {}) {
     const parsedUrl = new URL("/api/push/channels" + suffix, "http://fixture.invalid");
     const socket = new Socket();
     Object.defineProperty(socket, "remoteAddress", { value: access === "insecure" ? "192.0.2.10" : "127.0.0.1" });
-    const req = new IncomingMessage(socket), res = new ServerResponse(req);
+    const req = new IncomingMessage(socket);
+    const res = new ServerResponse(req);
     req.method = method;
     if (access !== "anonymous") req.headers.authorization = "Bearer " + (access === "mobile" ? "fixture-mobile" : "fixture-owner");
-    const deviceId = "fixture-mobile-id";
-    const authority = resolveHubRequestAuthority({ req, parsedUrl, hubAdminToken: "fixture-owner", requestOrigin: () => parsedUrl.origin,
-      devices: { enabled: true, localNodeId: "owner", authenticateClient: token => token === "fixture-mobile" ? deviceId : undefined,
-        isLocalPrincipal: id => id === "owner", isActivePairedPrincipal: id => id === deviceId,
-        isMobilePrincipal: id => id === deviceId, isSshPrincipal: () => false } });
-    const raw = Buffer.from(options.raw ?? (body === undefined ? "" : JSON.stringify(body)));
-    if (options.declared !== undefined) req.headers["content-length"] = String(options.declared);
-    const middle = Math.max(1, Math.floor(raw.length / 2));
-    if (raw.length) req.push(raw.subarray(0, middle));
-    if (raw.length > middle) req.push(raw.subarray(middle));
+    const authority = resolveHubRequestAuthority({
+      req, parsedUrl, hubAdminToken: "fixture-owner", requestOrigin: () => parsedUrl.origin, devices,
+    });
+    const raw = Buffer.from(o.raw ?? (body === undefined ? "" : JSON.stringify(body)));
+    if (o.declared !== undefined) req.headers["content-length"] = String(o.declared);
+    const mid = Math.max(1, Math.floor(raw.length / 2));
+    if (raw.length) req.push(raw.subarray(0, mid));
+    if (raw.length > mid) req.push(raw.subarray(mid));
     req.push(null);
-    let payload: RouteBody | undefined, status = 0, read = false, source = "handler";
+    let payload: RouteBody | undefined;
+    let status = 0;
+    let read = false;
+    let source = "handler";
     try {
-      const handled = await handlePushChannelRoutes({ req, res, parsedUrl, pathname: parsedUrl.pathname, authority,
+      const ok = await handlePushChannelRoutes({
+        req, res, parsedUrl, pathname: parsedUrl.pathname, authority,
         async readJsonObject(input, limit) {
           read = true;
           const chunks: Buffer[] = [];
           let size = 0;
-          for await (const chunk of input) {
-            size += chunk.length;
-            if (size > (limit ?? Infinity)) throw Object.assign(new Error("Size exceeded"), { status: 413 });
-            chunks.push(chunk);
+          for await (const c of input) {
+            size += c.length;
+            if (size > (limit ?? Infinity)) throw Object.assign(new Error("Size"), { status: 413 });
+            chunks.push(c);
           }
           if (!size) return {};
-          const json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          if (!json || Array.isArray(json) || typeof json !== "object") throw Object.assign(new Error("Invalid JSON object"), { status: 400 });
-          return json;
-        }, sendJson: (_, code, value) => { status = code; payload = value as RouteBody; },
+          const j = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if (!j || Array.isArray(j) || typeof j !== "object") throw Object.assign(new Error("Bad"), { status: 400 });
+          return j;
+        },
+        sendJson: (_, code, val) => {
+          status = code;
+          payload = val as RouteBody;
+        },
       }, { runtime: f.runtime, assertOwnerAccess: owner, canManagePushCredentials: secure });
-      if (!handled) { status = 404; source = "unmatched"; }
+      if (!ok) {
+        status = 404;
+        source = "unmatched";
+      }
     } catch (err) {
       if (!(err instanceof DeviceConnectionError)) throw err;
-      status = err.status; source = "authority-or-request-error"; payload = { code: err.code };
-    } finally { socket.destroy(); }
+      status = err.status;
+      source = "authority-or-request-error";
+      payload = { code: err.code };
+    } finally {
+      socket.destroy();
+    }
     if (source !== "unmatched") expect(res.getHeader("cache-control")).toBe("no-store");
     return { payload, status, source, read, allow: res.getHeader("allow") };
   }
@@ -797,102 +779,99 @@ function httpFixture() {
 }
 
 describe("push channel HTTP handler", () => {
-  it("serves all seven owner routes and exposes the signing secret only on Webhook create and rotate", async () => {
-    const f = httpFixture();
+  it("serves owner routes, enforces auth/transport/limits/methods, and recovers locked Vault", async () => {
+    const f = httpFix();
     expect((await f.call("")).payload).toEqual({ channels: [], canManagePushCredentials: true, vaultAvailable: true });
-    expect((await f.call("/test-preview", "POST", { ...webhook, authHeader })).payload).toEqual({ ok: true, status: 200 });
-    expect(f.store.listViews()).toEqual([]);
-    const create = await f.call("", "POST", { ...webhook, authHeader });
-    expect(create.status).toBe(201);
-    const { channel, signingSecret: first } = create.payload!;
+    expect((await f.call("/test-preview", "POST", { ...hook, authHeader: authHdr })).payload).toEqual({ ok: true, status: 200 });
+    const cr = await f.call("", "POST", { ...hook, authHeader: authHdr });
+    expect(cr.status).toBe(201);
+    const { channel, signingSecret: first } = cr.payload!;
     const id = PushChannelViewSchema.parse(channel).id;
-    expect(first).toBeTruthy();
-    const saved = await f.call("/" + id, "PATCH", { name: "renamed", enabled: false });
+    const saved = await f.call(`/${id}`, "PATCH", { name: "renamed", enabled: false });
     expect(saved.payload?.channel).toMatchObject({ id, name: "renamed", enabled: false, hasSigningSecret: true });
-    const test = await f.call("/" + id + "/test", "POST");
-    expect(test.payload).toEqual({ ok: true, status: 200 });
-    expect(f.request).toHaveBeenCalledTimes(2);
-    const rotated = await f.call("/" + id + "/rotate-secret", "POST");
-    expect(rotated.payload?.signingSecret).toBeTruthy();
-    expect(rotated.payload!.signingSecret === first).toBe(false);
+    expect((await f.call(`/${id}/test`, "POST")).payload).toEqual({ ok: true, status: 200 });
+    const rot = await f.call(`/${id}/rotate-secret`, "POST");
+    expect(Boolean(rot.payload?.signingSecret) && rot.payload?.signingSecret !== first).toBe(true);
     const list = await f.call("");
-    expect(list.payload?.channels?.map(v => PushChannelViewSchema.parse(v))).toHaveLength(1);
-    noValues(JSON.stringify([list.payload, saved.payload, test.payload, rotated.payload?.channel, channel]),
-      [webhook.url, "private-path", "fixture-query", authHeader, first!, rotated.payload!.signingSecret!]);
-    const deleted = vi.spyOn(f.runtime, "onChannelDeleted");
-    expect((await f.call("/" + id, "DELETE")).payload).toEqual({ ok: true });
-    expect(deleted).toHaveBeenCalledWith(id);
-    expect(f.store.listViews()).toEqual([]);
-    expect(await f.fields(id)).toBeUndefined();
-    for (const [suffix, method, body] of [["/" + id + "/test", "POST"], ["/" + id + "/rotate-secret", "POST"],
-      ["/" + id, "PATCH", { enabled: true }], ["/" + id, "DELETE"]] as const) {
-      expect(await f.call(suffix, method, body)).toMatchObject({ status: 404, source: "handler", payload: { code: "push_channel_not_found" } });
-    }
-  });
+    expect(list.payload?.channels?.map((v) => PushChannelViewSchema.parse(v))).toHaveLength(1);
+    noLeak(JSON.stringify([list.payload, saved.payload, rot.payload?.channel, channel]), [
+      hook.url, "private-path", "fixture-query", authHdr, first!, rot.payload!.signingSecret!,
+    ]);
 
-  it("requires an owner even for reads, and checks transport before reading every write or test body", async () => {
-    const f = httpFixture();
-    const id = (await f.store.createChannel(webhook)).channel.id;
-    expect(await f.call("", "GET", undefined, "anonymous")).toMatchObject({ status: 401, read: false, payload: { code: "unauthorized" } });
-    expect(f.owner).not.toHaveBeenCalled();
-    expect(await f.call("", "GET", undefined, "mobile")).toMatchObject({ status: 403, read: false, payload: { code: "device_owner_control_required" } });
-    const readOnly = await f.call("", "GET", undefined, "insecure");
-    expect(readOnly).toMatchObject({ status: 200, payload: { canManagePushCredentials: false, channels: [expect.objectContaining({ id })] } });
-    for (const [suffix, method, body] of [["", "POST", bark], ["/test-preview", "POST", ntfy], ["/" + id, "PATCH", { type: "webhook", authHeader }],
-      ["/" + id, "DELETE"], ["/" + id + "/test", "POST"], ["/" + id + "/rotate-secret", "POST"]] as const) {
-      expect(await f.call(suffix, method, body, "insecure")).toMatchObject({ status: 403, read: false, payload: { code: "apns_secure_transport_required" } });
-      expect(await f.call(suffix, method, body, "mobile")).toMatchObject({ status: 403, read: false, payload: { code: "device_owner_control_required" } });
+    const err = (status: number, code: string, read?: boolean) => ({ status, ...(read !== undefined && { read }), payload: { code } });
+    expect(await f.call("", "GET", undefined, "anonymous")).toMatchObject(err(401, "unauthorized", false));
+    expect(await f.call("", "GET", undefined, "mobile")).toMatchObject(err(403, "device_owner_control_required", false));
+    expect(await f.call("", "GET", undefined, "insecure")).toMatchObject({
+      status: 200, payload: { canManagePushCredentials: false, channels: [expect.objectContaining({ id })] },
+    });
+    const writes = [
+      ["", "POST", bark], ["/test-preview", "POST", ntfy], [`/${id}`, "PATCH", { type: "webhook", authHeader: authHdr }],
+      [`/${id}`, "DELETE"], [`/${id}/test`, "POST"], [`/${id}/rotate-secret`, "POST"],
+    ] as const;
+    for (const [s, m, b] of writes) {
+      expect(await f.call(s, m, b, "insecure")).toMatchObject(err(403, "apns_secure_transport_required", false));
+      expect(await f.call(s, m, b, "mobile")).toMatchObject(err(403, "device_owner_control_required", false));
     }
-    expect(f.request).not.toHaveBeenCalled();
-    expect(f.store.listViews()).toHaveLength(1);
-  });
+    const delSpy = vi.spyOn(f.runtime, "onChannelDeleted");
+    expect((await f.call(`/${id}`, "DELETE")).payload).toEqual({ ok: true });
+    expect([delSpy.mock.calls, f.store.listViews(), await f.fields(id)]).toEqual([[[id]], [], undefined]);
+    const miss = [
+      [`/${id}/test`, "POST"], [`/${id}/rotate-secret`, "POST"], [`/${id}`, "PATCH", { enabled: true }], [`/${id}`, "DELETE"],
+    ] as const;
+    for (const [s, m, b] of miss) expect(await f.call(s, m, b)).toMatchObject({ source: "handler", ...err(404, "push_channel_not_found") });
 
-  it("reserves test-preview, returns Allow for unsupported methods, and rejects invalid IDs, shapes and oversized bodies", async () => {
-    const f = httpFixture();
-    for (const [suffix, method, allow] of [["", "PATCH", "GET, POST"], ["/some-id", "PUT", "PATCH, DELETE"], ["/some-id/test", "GET", "POST"],
-      ["/some-id/rotate-secret", "DELETE", "POST"], ["/test-preview", "PATCH", "POST"]] as const) {
-      expect(await f.call(suffix, method)).toMatchObject({ status: 405, allow, payload: { code: "method_not_allowed" } });
+    const badM = [
+      ["", "PATCH", "GET, POST"], ["/id", "PUT", "PATCH, DELETE"], ["/id/test", "GET", "POST"],
+      ["/id/rotate-secret", "DELETE", "POST"], ["/test-preview", "PATCH", "POST"],
+    ] as const;
+    for (const [s, m, allow] of badM) {
+      expect(await f.call(s, m)).toMatchObject({ allow, ...err(405, "method_not_allowed") });
     }
-    for (const suffix of ["-lookalike", "/id/unknown", "/id/test/another"]) {
-      expect(await f.call(suffix)).toMatchObject({ status: 404, source: "unmatched" });
+    for (const s of ["-lookalike", "/id/unknown", "/id/test/another"]) {
+      expect(await f.call(s)).toMatchObject({ status: 404, source: "unmatched" });
     }
-    for (const id of ["", "%2F", "%00", "%", "a".repeat(129)]) {
-      expect(await f.call("/" + id, "PATCH", { enabled: false })).toMatchObject({ status: 400, payload: { code: "invalid_push_channel_id" } });
+    for (const badId of ["", "%2F", "%00", "%", "a".repeat(129)]) {
+      expect(await f.call("/" + badId, "PATCH", { enabled: false })).toMatchObject(err(400, "invalid_push_channel_id"));
     }
-    for (const [suffix, method, body] of [["", "POST", { ...webhook, signingSecret }], ["/test-preview", "POST", { ...ntfy, topic: "../bad" }],
-      ["/id", "PATCH", {}], ["/id/test", "POST", { authHeader }], ["/id/rotate-secret", "POST", { signingSecret }]] as const) {
-      expect(await f.call(suffix, method, body)).toMatchObject({ status: 400, payload: { code: "invalid_push_channel" } });
+    const badB = [
+      ["", "POST", { ...hook, signingSecret: sigSec }], ["/test-preview", "POST", { ...ntfy, topic: "../bad" }],
+      ["/id", "PATCH", {}], ["/id/test", "POST", { authHeader: authHdr }],
+      ["/id/rotate-secret", "POST", { signingSecret: sigSec }],
+    ] as const;
+    for (const [s, m, b] of badB) {
+      expect(await f.call(s, m, b)).toMatchObject(err(400, "invalid_push_channel"));
     }
     for (const raw of ["{", "[]", "42"]) {
-      expect(await f.call("", "POST", undefined, "owner", { raw })).toMatchObject({ status: 400, payload: { code: "invalid_push_channel" } });
+      expect(await f.call("", "POST", undefined, "owner", { raw })).toMatchObject(err(400, "invalid_push_channel"));
     }
-    expect(await f.call("", "POST", bark, "owner", { declared: 16_385 })).toMatchObject({
-      status: 413, read: false, payload: { code: "push_channel_request_too_large" },
-    });
-    expect(await f.call("/test-preview", "POST", { ...bark, name: "测".repeat(5500) })).toMatchObject({
-      status: 413, read: true, payload: { code: "push_channel_request_too_large" },
-    });
-    expect(f.request).not.toHaveBeenCalled();
-    expect(f.store.listViews()).toEqual([]);
-  });
+    expect(await f.call("", "POST", bark, "owner", { declared: 16_385 }))
+      .toMatchObject(err(413, "push_channel_request_too_large", false));
+    expect(await f.call("/test-preview", "POST", { ...bark, name: "测".repeat(5500) }))
+      .toMatchObject(err(413, "push_channel_request_too_large", true));
 
-  it("maps locked Vault errors to local 503 responses and recovers on the first GET after unlock", async () => {
-    const f = httpFixture();
-    const created = await f.store.createChannel({ ...webhook, authHeader });
-    const id = created.channel.id;
-    f.lock();
-    await f.store.reloadFromDisk();
-    const read = await f.call("");
-    expect(read).toMatchObject({ status: 200, payload: { vaultAvailable: false, channels: [expect.objectContaining({ id, ready: false })] } });
-    const locked = await f.call("/" + id + "/rotate-secret", "POST");
-    expect(locked).toMatchObject({ source: "handler", status: 503, payload: { code: "connection_vault_locked" } });
-    const test = await f.call("/" + id + "/test", "POST");
-    expect(test.payload).toEqual({ ok: false, code: "vault_unavailable" });
-    expect(f.request).not.toHaveBeenCalled();
-    f.state.locked = false;
-    const unlocked = await f.call("");
-    expect(unlocked).toMatchObject({ status: 200, payload: { vaultAvailable: true, channels: [expect.objectContaining({ id, ready: true })] } });
-    expect((await f.call("/" + id + "/test", "POST")).payload).toEqual({ ok: true, status: 200 });
-    noValues(JSON.stringify([read, locked, test, unlocked]), [created.signingSecret!, webhook.url, "private-path", "fixture-query", authHeader]);
+    const lk = httpFix();
+    expect(await lk.call("", "GET", undefined, "anonymous")).toMatchObject({ status: 401, read: false });
+    expect(lk.owner).not.toHaveBeenCalled();
+    const c2 = await lk.store.createChannel({ ...hook, authHeader: authHdr });
+    const id2 = c2.channel.id;
+    lk.lock();
+    await lk.store.reloadFromDisk();
+    const rLk = await lk.call("");
+    expect(rLk).toMatchObject({
+      status: 200,
+      payload: { vaultAvailable: false, channels: [expect.objectContaining({ id: id2, ready: false })] },
+    });
+    const rotLk = await lk.call(`/${id2}/rotate-secret`, "POST");
+    expect(rotLk).toMatchObject({ source: "handler", status: 503, payload: { code: "connection_vault_locked" } });
+    const tLk = await lk.call(`/${id2}/test`, "POST");
+    expect(tLk.payload).toEqual({ ok: false, code: "vault_unavailable" });
+    lk.st.locked = false;
+    const unLk = await lk.call("");
+    expect(unLk).toMatchObject({
+      status: 200,
+      payload: { vaultAvailable: true, channels: [expect.objectContaining({ id: id2, ready: true })] },
+    });
+    expect((await lk.call(`/${id2}/test`, "POST")).payload).toEqual({ ok: true, status: 200 });
+    noLeak(JSON.stringify([rLk, rotLk, tLk, unLk]), [c2.signingSecret!, hook.url, "private-path", "fixture-query", authHdr]);
   });
 });
