@@ -1,9 +1,6 @@
 import type { Socket } from "node:net";
 import { isDeepStrictEqual } from "node:util";
-import {
-  KULO_RELAY_SUBPROTOCOL, isValidSpkiSha256,
-  type EnvRelayStatusReport, type HubRelayConfigDirective, type RelayDirectTarget,
-} from "@kulo/protocol";
+import { KULO_RELAY_SUBPROTOCOL, isValidSpkiSha256, type EnvRelayStatusReport, type HubRelayConfigDirective as RelayDir, type RelayDirectTarget } from "@kulo/protocol";
 import type WebSocket from "ws";
 import { hasSystemTailscaleInterface } from "./device-network.js";
 import { verifyPinnedTarget } from "./pinned-tls.js";
@@ -12,408 +9,217 @@ import { openRelayTunnel, RelayMux, type WsRelayTarget } from "./relay-mux.js";
 export type { WsRelayTarget } from "./relay-mux.js";
 
 export interface RelayServerOptions {
-  publicIngress: PublicIngressManager;
-  getWsRelayTarget(): WsRelayTarget | null;
-  onStatusChange(report: EnvRelayStatusReport): void;
+  publicIngress: PublicIngressManager; getWsRelayTarget(): WsRelayTarget | null; onStatusChange(report: EnvRelayStatusReport): void;
 }
+interface Binding { cfg: RelayDir; bh: RelayBackhaul; handle: PublicIngressHandler; ready: Promise<void>; leaseT?: NodeJS.Timeout }
 
-const CONNECT_TIMEOUT = 5_000;
-const DIRECT_RECHECK = 30_000;
-
-function sameBackhaul(a: HubRelayConfigDirective, b: HubRelayConfigDirective): boolean {
-  return a.hubId === b.hubId && a.expectedSpkiSHA256 === b.expectedSpkiSHA256 &&
-    isDeepStrictEqual(a.directTargets, b.directTargets);
-}
-
-function sameSettings(a: HubRelayConfigDirective, b: HubRelayConfigDirective): boolean {
-  return a.listenPort === b.listenPort && a.maxConnections === b.maxConnections &&
-    a.maxPerIpConnections === b.maxPerIpConnections && sameBackhaul(a, b);
-}
-
-interface RelayBinding {
-  config: HubRelayConfigDirective;
-  backhaul: RelayBackhaul;
-  handle: PublicIngressHandler;
-  ready: Promise<void>;
-  leaseTimer?: NodeJS.Timeout;
-}
+const posInt = (n: number) => Number.isSafeInteger(n) && n > 0;
+const portOk = (p: number, min = 1) => Number.isInteger(p) && p >= min && p <= 65535;
+const sameBh = (a: RelayDir, b: RelayDir) => a.hubId === b.hubId && a.expectedSpkiSHA256 === b.expectedSpkiSHA256 && isDeepStrictEqual(a.directTargets, b.directTargets);
+const sameCfg = (a: RelayDir, b: RelayDir) => a.listenPort === b.listenPort && a.maxConnections === b.maxConnections && a.maxPerIpConnections === b.maxPerIpConnections && sameBh(a, b);
+const validDir = (d: RelayDir) =>
+  typeof d.hubId === "string" && d.hubId.length > 0 && isValidSpkiSha256(d.expectedSpkiSHA256) && d.wsRelayPath === "/ws/relay" &&
+  posInt(d.maxConnections) && posInt(d.maxPerIpConnections) && portOk(d.listenPort, 0) &&
+  Array.isArray(d.directTargets) && d.directTargets.every((t) => t && (t.transport === "lan" || t.transport === "tailscale") && typeof t.host === "string" && t.host.length > 0 && portOk(t.port));
 
 class RelayBackhaul {
-  readonly #abort = new AbortController();
-  readonly #sockets = new Set<Socket>();
-  readonly #waiting = new Map<PublicIngressConnection, NodeJS.Timeout>();
-  #direct?: RelayDirectTarget;
-  #dialFailures = 0;
-  #probeTimer?: NodeJS.Timeout;
-  #ws?: WebSocket;
-  #target?: WsRelayTarget;
-  #mux?: RelayMux;
-  #retryTimer?: NodeJS.Timeout;
-  #retryDelay = 1_000;
-  #wsFailed = false;
+  readonly #ac = new AbortController();
+  readonly #socks = new Set<Socket>();
+  readonly #wait = new Map<PublicIngressConnection, NodeJS.Timeout>();
+  #direct?: RelayDirectTarget; #fails = 0; #probeT?: NodeJS.Timeout;
+  #ws?: WebSocket; #target?: WsRelayTarget; #mux?: RelayMux;
+  #retryT?: NodeJS.Timeout; #delay = 1_000; #wsFail = false;
 
-  constructor(private readonly config: HubRelayConfigDirective, private readonly options: RelayServerOptions,
-    private readonly authorized: (backhaul: RelayBackhaul) => boolean, private readonly changed: () => void) {}
+  constructor(private readonly cfg: RelayDir, private readonly opts: RelayServerOptions, private readonly auth: (b: RelayBackhaul) => boolean, private readonly onChange: () => void) {}
+  get activeConnections() { return this.#socks.size; }
+  get mode(): EnvRelayStatusReport["backhaulMode"] { return this.#direct ? "direct-tcp" : this.#mux ? "ws-relay" : undefined; }
+  get unavailable() { return !this.mode && this.#wsFail; }
+  #live = () => !this.#ac.signal.aborted && this.auth(this);
 
-  get activeConnections(): number { return this.#sockets.size; }
-  get mode(): EnvRelayStatusReport["backhaulMode"] {
-    if (this.#direct) return "direct-tcp";
-    if (this.#mux) return "ws-relay";
-  }
-  get unavailable(): boolean { return !this.mode && this.#wsFailed; }
-
-  #live(): boolean { return !this.#abort.signal.aborted && this.authorized(this); }
-
-  async probe(): Promise<void> {
-    let tailscale: boolean | undefined;
-    for (const target of this.config.directTargets) {
+  async probe() {
+    let ts: boolean | undefined;
+    for (const t of this.cfg.directTargets) {
       if (!this.#live()) return;
-      if (target.transport === "tailscale" && !(tailscale ??= hasSystemTailscaleInterface())) continue;
-      try {
-        await verifyPinnedTarget(target, this.config.expectedSpkiSHA256, this.#abort.signal);
-      } catch {
-        continue;
-      }
+      if (t.transport === "tailscale" && !(ts ??= hasSystemTailscaleInterface())) continue;
+      try { await verifyPinnedTarget(t, this.cfg.expectedSpkiSHA256, this.#ac.signal); } catch { continue; }
       if (!this.#live()) return;
-      this.#direct = target;
-      this.#dialFailures = 0;
-      this.changed();
-      return;
+      this.#direct = t; this.#fails = 0; this.onChange(); return;
     }
-    if (!this.#live()) return;
-    this.#ensureTunnel();
-    this.#scheduleProbe();
+    if (this.#live()) { this.#openWs(); this.#schedProbe(); }
   }
+  #schedProbe() { if (!this.#probeT && this.cfg.directTargets.length) this.#probeT = setTimeout(() => { this.#probeT = undefined; void this.probe(); }, 30_000).unref(); }
 
-  #scheduleProbe(): void {
-    if (this.#probeTimer || !this.config.directTargets.length) return;
-    this.#probeTimer = setTimeout(() => {
-      this.#probeTimer = undefined;
-      void this.probe();
-    }, DIRECT_RECHECK).unref();
-  }
-
-  async accept(incoming: PublicIngressConnection): Promise<void> {
-    const { clientSocket } = incoming;
-    if (!this.#live() || clientSocket.destroyed) { clientSocket.destroy(); return; }
-    this.#sockets.add(clientSocket);
-    clientSocket.once("close", () => {
-      clearTimeout(this.#waiting.get(incoming));
-      this.#waiting.delete(incoming);
-      if (this.#sockets.delete(clientSocket)) this.changed();
-    });
-    this.changed();
-    const target = this.#direct;
-    if (target) {
-      try {
-        await connectPublicIngress(incoming, target);
-        if (this.#direct === target) this.#dialFailures = 0;
-        return;
-      } catch {
-        if (!this.#live() || clientSocket.destroyed) { clientSocket.destroy(); return; }
-        if (this.#direct === target && ++this.#dialFailures >= 2) {
-          this.#direct = undefined;
-          this.#scheduleProbe();
-          this.changed();
-        }
+  async accept(inc: PublicIngressConnection) {
+    const s = inc.clientSocket;
+    if (!this.#live() || s.destroyed) { s.destroy(); return; }
+    this.#socks.add(s);
+    s.once("close", () => { clearTimeout(this.#wait.get(inc)); this.#wait.delete(inc); if (this.#socks.delete(s)) this.onChange(); });
+    this.onChange();
+    const t = this.#direct;
+    if (t) {
+      try { await connectPublicIngress(inc, t); if (this.#direct === t) this.#fails = 0; return; }
+      catch {
+        if (!this.#live() || s.destroyed) { s.destroy(); return; }
+        if (this.#direct === t && ++this.#fails >= 2) { this.#direct = undefined; this.#schedProbe(); this.onChange(); }
       }
     }
-    if (this.#mux) { this.#mux.accept(incoming); return; }
-    // A failed TCP dial has emitted no client bytes. Keep the ClientHello paused until the tunnel opens.
-    this.#waiting.set(incoming, setTimeout(() => clientSocket.destroy(), CONNECT_TIMEOUT).unref());
-    this.#ensureTunnel();
+    if (this.#mux) { this.#mux.accept(inc); return; }
+    this.#wait.set(inc, setTimeout(() => s.destroy(), 5_000).unref()); this.#openWs();
   }
 
-  refreshTunnel(): void {
-    if (!this.#ws && !this.#retryTimer) return;
-    if (this.#ws && isDeepStrictEqual(this.#target, this.options.getWsRelayTarget())) return;
-    this.#dropTunnel();
-    clearTimeout(this.#retryTimer);
-    this.#retryTimer = undefined;
-    if (!this.#direct || this.#waiting.size) this.#ensureTunnel();
+  refreshTunnel() {
+    if ((!this.#ws && !this.#retryT) || (this.#ws && isDeepStrictEqual(this.#target, this.opts.getWsRelayTarget()))) return;
+    this.#dropWs(); clearTimeout(this.#retryT); this.#retryT = undefined;
+    if (!this.#direct || this.#wait.size) this.#openWs();
   }
-
-  #ensureTunnel(): void {
-    if (!this.#live() || this.#ws || this.#retryTimer) return;
+  #openWs() {
+    if (!this.#live() || this.#ws || this.#retryT) return;
     let ws: WebSocket;
     try {
-      const target = this.options.getWsRelayTarget();
-      if (!target) throw new Error("Relay control route unavailable");
-      ws = openRelayTunnel(target);
-      this.#target = { ...target };
-    } catch {
-      this.#retry();
-      return;
-    }
+      const target = this.opts.getWsRelayTarget();
+      if (!target) throw new Error("No relay control route");
+      ws = openRelayTunnel(target); this.#target = { ...target };
+    } catch { this.#retry(); return; }
     this.#ws = ws;
     ws.once("open", () => {
       if (this.#ws !== ws || !this.#live() || ws.protocol !== KULO_RELAY_SUBPROTOCOL) return ws.terminate();
-      this.#retryDelay = 1_000;
-      this.#wsFailed = false;
-      this.#mux = new RelayMux(ws);
-      for (const [incoming, timer] of this.#waiting) {
-        clearTimeout(timer);
-        if (!incoming.clientSocket.destroyed) this.#mux.accept(incoming);
-      }
-      this.#waiting.clear();
-      this.changed();
-    });
-    ws.on("error", () => ws.terminate());
-    ws.once("close", () => {
-      if (this.#ws !== ws) return;
-      this.#dropTunnel();
-      this.#retry();
-    });
+      this.#delay = 1_000; this.#wsFail = false; this.#mux = new RelayMux(ws);
+      for (const [inc, t] of this.#wait) { clearTimeout(t); if (!inc.clientSocket.destroyed) this.#mux.accept(inc); }
+      this.#wait.clear(); this.onChange();
+    }).on("error", () => ws.terminate()).once("close", () => { if (this.#ws === ws) { this.#dropWs(); this.#retry(); } });
   }
-
-  #retry(): void {
+  #retry() {
     if (!this.#live()) return;
-    this.#wsFailed = true;
-    this.changed();
-    if (this.#direct && !this.#waiting.size) return;
-    this.#retryTimer = setTimeout(() => {
-      this.#retryTimer = undefined;
-      if (!this.#direct || this.#waiting.size) this.#ensureTunnel();
-    }, this.#retryDelay).unref();
-    this.#retryDelay = Math.min(30_000, this.#retryDelay * 2);
+    this.#wsFail = true; this.onChange();
+    if (this.#direct && !this.#wait.size) return;
+    this.#retryT = setTimeout(() => { this.#retryT = undefined; if (!this.#direct || this.#wait.size) this.#openWs(); }, this.#delay).unref();
+    this.#delay = Math.min(30_000, this.#delay * 2);
   }
-
-  #dropTunnel(): void {
-    const ws = this.#ws;
-    this.#ws = undefined;
-    this.#target = undefined;
-    this.#mux?.close();
-    this.#mux = undefined;
-    ws?.terminate();
+  #dropWs() { const ws = this.#ws; this.#ws = this.#target = undefined; this.#mux?.close(); this.#mux = undefined; ws?.terminate(); }
+  stopNew() {
+    this.#ac.abort(); clearTimeout(this.#probeT); clearTimeout(this.#retryT);
+    for (const [inc, t] of this.#wait) { clearTimeout(t); inc.clientSocket.destroy(); }
+    this.#wait.clear();
   }
-
-  stopNewStreams(): void {
-    this.#abort.abort();
-    clearTimeout(this.#probeTimer);
-    clearTimeout(this.#retryTimer);
-    for (const [incoming, timer] of this.#waiting) {
-      clearTimeout(timer);
-      incoming.clientSocket.destroy();
-    }
-    this.#waiting.clear();
-  }
-
-  close(): void {
-    this.stopNewStreams();
-    this.#dropTunnel();
-    for (const socket of this.#sockets) socket.destroy();
-    this.#sockets.clear();
-  }
+  close() { this.stopNew(); this.#dropWs(); for (const s of this.#socks) s.destroy(); this.#socks.clear(); }
 }
 
 export class RelayServer {
-  readonly #options: RelayServerOptions;
-  #latest?: HubRelayConfigDirective;
-  #active?: RelayBinding;
-  #pending?: RelayBinding;
+  readonly #ing: PublicIngressManager;
+  #latest?: RelayDir; #active?: Binding; #pending?: Binding;
   readonly #draining = new Map<RelayBackhaul, NodeJS.Timeout>();
-  #closed = false;
-  #bindError?: Pick<EnvRelayStatusReport, "errorCode" | "error">;
-  #lastReport?: string;
+  #closed = false; #bindErr?: Pick<EnvRelayStatusReport, "errorCode" | "error">; #lastJson?: string;
 
-  constructor(options: RelayServerOptions) { this.#options = options; }
+  constructor(private readonly opts: RelayServerOptions) { this.#ing = opts.publicIngress; }
+  refreshControlTarget(): void { this.#active?.bh.refreshTunnel(); }
 
-  refreshControlTarget(): void { this.#active?.backhaul.refreshTunnel(); }
-
-  async applyConfig(directive: HubRelayConfigDirective | null): Promise<void> {
+  async applyConfig(dir: RelayDir | null): Promise<void> {
     if (this.#closed) return;
     const last = this.#latest;
-    if (directive) {
-      if (!Number.isSafeInteger(directive.configRevision) || directive.configRevision < 0) return;
-      if (last && (directive.configRevision < last.configRevision ||
-        (directive.configRevision === last.configRevision && directive.enabled &&
-          (!last.enabled || directive.leaseExpiresAt < last.leaseExpiresAt)))) return;
-      this.#latest = directive;
-    } else if (last) {
-      this.#latest = { ...last, enabled: false };
-    }
-    this.#bindError = undefined;
-    if (directive?.enabled !== true || !Number.isSafeInteger(directive.leaseExpiresAt) ||
-      directive.leaseExpiresAt <= Date.now()) return this.#stop(false);
-    const valid = typeof directive.hubId === "string" && directive.hubId.length > 0 &&
-      isValidSpkiSha256(directive.expectedSpkiSHA256) && directive.wsRelayPath === "/ws/relay" &&
-      [directive.maxConnections, directive.maxPerIpConnections].every(n => Number.isSafeInteger(n) && n > 0) &&
-      Number.isInteger(directive.listenPort) && directive.listenPort >= 0 && directive.listenPort <= 65535 &&
-      Array.isArray(directive.directTargets) && directive.directTargets.every(t => t &&
-        (t.transport === "lan" || t.transport === "tailscale") && typeof t.host === "string" && t.host.length > 0 &&
-        Number.isInteger(t.port) && t.port > 0 && t.port <= 65535);
-    const pending = this.#pending;
-    if (pending && valid && sameSettings(pending.config, directive)) {
-      this.#renew(pending, directive);
-      return pending.ready;
-    }
-    if (pending) {
-      this.#pending = undefined;
-      this.#release(pending);
-      this.#options.publicIngress.clearTarget(pending.handle);
-    }
-    if (!valid) {
-      this.#bindError = { errorCode: "relay_error", error: "Invalid relay configuration" };
-      this.#report(true);
-      return;
-    }
-    const active = this.#active;
-    const reusable = active && this.#authorized(active.backhaul) && sameBackhaul(active.config, directive) ? active : undefined;
-    if (reusable && sameSettings(reusable.config, directive)) {
-      this.#renew(reusable, directive);
-      reusable.backhaul.refreshTunnel();
-      this.#report(true);
-      return reusable.ready;
-    }
-    const backhaul = reusable?.backhaul ?? new RelayBackhaul(directive, this.#options, this.#authorized, () => this.#report());
-    // A distinct handler lets a failed or cancelled prebind leave the old binding and its lease intact.
-    const next = { config: directive, backhaul, handle: incoming => backhaul.accept(incoming), ready: Promise.resolve() } satisfies RelayBinding;
-    this.#pending = next;
-    this.#renew(next, directive);
-    next.ready = this.#bind(next);
-    return next.ready;
+    if (dir) {
+      const { configRevision: rev, leaseExpiresAt: exp } = dir;
+      if (!Number.isSafeInteger(rev) || rev < 0) return;
+      if (last && (rev < last.configRevision || (rev === last.configRevision && dir.enabled && (!last.enabled || exp < last.leaseExpiresAt)))) return;
+      this.#latest = dir;
+    } else if (last) this.#latest = { ...last, enabled: false };
+    this.#bindErr = undefined;
+    if (dir?.enabled !== true || !Number.isSafeInteger(dir.leaseExpiresAt) || dir.leaseExpiresAt <= Date.now()) return this.#stop(false);
+    const ok = validDir(dir), pend = this.#pending;
+    if (pend && ok && sameCfg(pend.cfg, dir)) { this.#renew(pend, dir); return pend.ready; }
+    this.#clearPending();
+    if (!ok) { this.#bindErr = { errorCode: "relay_error", error: "Invalid relay config" }; this.#report(true); return; }
+    const act = this.#active, reuse = act && this.#auth(act.bh) && sameBh(act.cfg, dir) ? act : undefined;
+    if (reuse && sameCfg(reuse.cfg, dir)) { this.#renew(reuse, dir); reuse.bh.refreshTunnel(); this.#report(true); return reuse.ready; }
+    const bh = reuse?.bh ?? new RelayBackhaul(dir, this.opts, this.#auth, () => this.#report());
+    const next: Binding = { cfg: dir, bh, handle: (inc) => bh.accept(inc), ready: Promise.resolve() };
+    this.#pending = next; this.#renew(next, dir);
+    return (next.ready = this.#bind(next));
   }
 
-  readonly #authorized = (backhaul: RelayBackhaul): boolean => {
-    const active = this.#active;
-    return active?.backhaul === backhaul && active.config.leaseExpiresAt > Date.now() &&
-      this.#options.publicIngress.ownsRelayHandler(active.handle);
-  };
-
-  #release(binding: RelayBinding, drain = false): void {
-    clearTimeout(binding.leaseTimer);
-    const backhaul = binding.backhaul;
-    if (backhaul === this.#active?.backhaul || backhaul === this.#pending?.backhaul) return;
-    backhaul.stopNewStreams();
-    if (drain && backhaul.activeConnections) {
-      this.#draining.set(backhaul, setTimeout(() => {
-        this.#finishDrain(backhaul);
-        this.#report();
-      }, 15_000).unref());
-    } else this.#finishDrain(backhaul);
+  readonly #auth = (b: RelayBackhaul) => this.#active?.bh === b && this.#active.cfg.leaseExpiresAt > Date.now() && this.#ing.ownsRelayHandler(this.#active.handle);
+  #clearPending() {
+    const p = this.#pending;
+    if (!p) return;
+    this.#pending = undefined; this.#release(p); this.#ing.clearTarget(p.handle);
   }
-
-  #finishDrain(backhaul: RelayBackhaul): void {
-    clearTimeout(this.#draining.get(backhaul));
-    this.#draining.delete(backhaul);
-    backhaul.close();
+  #release(b: Binding, drain = false) {
+    clearTimeout(b.leaseT);
+    if (b.bh === this.#active?.bh || b.bh === this.#pending?.bh) return;
+    b.bh.stopNew();
+    if (drain && b.bh.activeConnections) this.#draining.set(b.bh, setTimeout(() => { this.#endDrain(b.bh); this.#report(); }, 15_000).unref());
+    else this.#endDrain(b.bh);
   }
+  #endDrain(b: RelayBackhaul) { clearTimeout(this.#draining.get(b)); this.#draining.delete(b); b.close(); }
 
-  async #bind(next: RelayBinding): Promise<void> {
-    const { listenPort, maxConnections, maxPerIpConnections } = next.config;
-    try {
-      await this.#options.publicIngress.setRelayHandler(next.handle, { listenPort, maxConnections, maxPerIpConnections });
-    } catch (error) {
+  async #bind(next: Binding) {
+    const { listenPort, maxConnections, maxPerIpConnections } = next.cfg;
+    try { await this.#ing.setRelayHandler(next.handle, { listenPort, maxConnections, maxPerIpConnections }); }
+    catch (e) {
       if (this.#pending !== next) return;
-      this.#pending = undefined;
-      this.#release(next);
-      const code = (error as NodeJS.ErrnoException)?.code;
-      this.#bindError = code === "EADDRINUSE" || code === "public_port_in_use"
-        ? { errorCode: "public_port_in_use", error: "Public port is in use" }
-        : { errorCode: "relay_error", error: "Unable to install public relay listener" };
-      this.#report(true);
-      return;
+      this.#pending = undefined; this.#release(next);
+      const code = (e as NodeJS.ErrnoException)?.code;
+      this.#bindErr = code === "EADDRINUSE" || code === "public_port_in_use"
+        ? { errorCode: "public_port_in_use", error: "Public port in use" } : { errorCode: "relay_error", error: "Relay listener failed" };
+      this.#report(true); return;
     }
     if (this.#pending !== next) return;
-    if (next.config.leaseExpiresAt <= Date.now()) { await this.#expire(next); return; }
+    if (next.cfg.leaseExpiresAt <= Date.now()) { await this.#expire(next); return; }
     this.#pending = undefined;
-    const previous = this.#active;
-    this.#active = next;
-    if (previous) {
-      this.#release(previous);
-      if (previous.backhaul !== next.backhaul) this.#options.publicIngress.clearTarget(previous.handle);
-    }
+    const prev = this.#active; this.#active = next;
+    if (prev) { this.#release(prev); if (prev.bh !== next.bh) this.#ing.clearTarget(prev.handle); }
     this.#report(true);
-    if (previous?.backhaul === next.backhaul) next.backhaul.refreshTunnel();
-    else await next.backhaul.probe();
+    if (prev?.bh === next.bh) next.bh.refreshTunnel(); else await next.bh.probe();
+  }
+  #renew(b: Binding, cfg: RelayDir) {
+    b.cfg = cfg; clearTimeout(b.leaseT);
+    b.leaseT = setTimeout(() => { if (Date.now() >= b.cfg.leaseExpiresAt) void this.#expire(b); else this.#renew(b, b.cfg); }, Math.min(0x7fff_ffff, Math.max(0, cfg.leaseExpiresAt - Date.now()))).unref();
+  }
+  async #expire(b: Binding) {
+    if (this.#active !== b && this.#pending !== b) return;
+    if (this.#active === b) this.#active = undefined;
+    if (this.#pending === b) this.#pending = undefined;
+    this.#bindErr = undefined; this.#release(b, true);
+    const stopped = this.#ing.stopAccepting(b.handle);
+    this.#report(); await stopped;
   }
 
-  #renew(binding: RelayBinding, config: HubRelayConfigDirective): void {
-    binding.config = config;
-    clearTimeout(binding.leaseTimer);
-    const delay = Math.min(0x7fff_ffff, Math.max(0, config.leaseExpiresAt - Date.now()));
-    binding.leaseTimer = setTimeout(() => {
-      if (Date.now() >= binding.config.leaseExpiresAt) void this.#expire(binding);
-      else this.#renew(binding, binding.config);
-    }, delay).unref();
-  }
-
-  async #expire(binding: RelayBinding): Promise<void> {
-    if (this.#active !== binding && this.#pending !== binding) return;
-    if (this.#active === binding) this.#active = undefined;
-    if (this.#pending === binding) this.#pending = undefined;
-    this.#bindError = undefined;
-    this.#release(binding, true);
-    const stopped = this.#options.publicIngress.stopAccepting(binding.handle);
-    this.#report();
-    await stopped;
-  }
-
-  /** Leave the authorized backhaul serving P until its lease expires or the new Hub verifies its connector. */
   handOffToHub(): Promise<void> {
     this.#closed = true;
-    const ingress = this.#options.publicIngress;
-    const pending = this.#pending;
-    if (pending && !ingress.ownsRelayHandler(pending.handle)) {
-      this.#pending = undefined;
-      this.#release(pending);
-      ingress.clearTarget(pending.handle);
-    }
-    const binding = this.#pending ?? this.#active;
-    if (!binding) return this.#stop(true);
-    ingress.retainRelayForPromotion(binding.handle, () => {
-      // An expired lease has already started its bounded drain.
-      if (this.#active === binding || this.#pending === binding) void this.#stop(true);
-    });
+    if (this.#pending && !this.#ing.ownsRelayHandler(this.#pending.handle)) this.#clearPending();
+    const b = this.#pending ?? this.#active;
+    if (!b) return this.#stop(true);
+    this.#ing.retainRelayForPromotion(b.handle, () => { if (this.#active === b || this.#pending === b) void this.#stop(true); });
     return Promise.resolve();
   }
+  close({ keepListening = false }: { keepListening?: boolean } = {}): Promise<void> { this.#closed = true; return this.#stop(keepListening); }
 
-  close({ keepListening = false }: { keepListening?: boolean } = {}): Promise<void> {
-    this.#closed = true;
-    return this.#stop(keepListening);
-  }
-
-  async #stop(keepListening: boolean): Promise<void> {
-    const bindings = [this.#pending, this.#active];
-    this.#pending = this.#active = undefined;
-    this.#bindError = undefined;
-    for (const backhaul of this.#draining.keys()) this.#finishDrain(backhaul);
-    const stops = [];
-    for (const binding of bindings) {
-      if (!binding) continue;
-      this.#release(binding);
-      if (keepListening) this.#options.publicIngress.clearTarget(binding.handle);
-      else stops.push(this.#options.publicIngress.stop(binding.handle));
+  async #stop(keep: boolean) {
+    const list = [this.#pending, this.#active];
+    this.#pending = this.#active = this.#bindErr = undefined;
+    for (const b of this.#draining.keys()) this.#endDrain(b);
+    const stops: Array<Promise<void>> = [];
+    for (const b of list) {
+      if (!b) continue;
+      this.#release(b);
+      if (keep) this.#ing.clearTarget(b.handle); else stops.push(this.#ing.stop(b.handle));
     }
-    this.#report(true);
-    await Promise.all(stops);
+    this.#report(true); await Promise.all(stops);
   }
-
-  #report(force = false): void {
+  #report(force = false) {
     let draining = 0;
-    for (const backhaul of this.#draining.keys()) {
-      if (!backhaul.activeConnections) this.#finishDrain(backhaul);
-      else draining += backhaul.activeConnections;
-    }
-    const binding = this.#active;
-    const active = binding && this.#options.publicIngress.ownsRelayHandler(binding.handle) ? binding : undefined;
-    if (!this.#bindError && !active && this.#pending) return;
-    const firewall = active ? this.#options.publicIngress.firewallStatus : undefined;
-    const report: EnvRelayStatusReport = {
-      configRevision: (!this.#bindError && active ? active.config : this.#latest)?.configRevision ?? 0,
-      activeConnections: (active?.backhaul.activeConnections ?? 0) + draining,
-      state: active ? "listening" : "stopped",
-      ...(active && { listenPort: this.#options.publicIngress.listenPort }),
-      ...(active?.backhaul.mode && { backhaulMode: active.backhaul.mode }),
-      ...(firewall && { firewall }),
+    for (const b of this.#draining.keys()) if (!b.activeConnections) this.#endDrain(b); else draining += b.activeConnections;
+    const act = this.#active && this.#ing.ownsRelayHandler(this.#active.handle) ? this.#active : undefined;
+    if (!this.#bindErr && !act && this.#pending) return;
+    const fw = act ? this.#ing.firewallStatus : undefined;
+    const rep: EnvRelayStatusReport = {
+      configRevision: (!this.#bindErr && act ? act.cfg : this.#latest)?.configRevision ?? 0,
+      activeConnections: (act?.bh.activeConnections ?? 0) + draining, state: act ? "listening" : "stopped",
+      ...(act && { listenPort: this.#ing.listenPort }), ...(act?.bh.mode && { backhaulMode: act.bh.mode }), ...(fw && { firewall: fw }),
     };
-    if (this.#bindError) Object.assign(report, { state: "error", ...this.#bindError });
-    else if (active?.backhaul.unavailable) Object.assign(report, {
-      state: "error", errorCode: "backhaul_unavailable", error: "Relay backhaul is unavailable",
-    });
-    const encoded = JSON.stringify(report);
-    if (!force && this.#lastReport === encoded) return;
-    this.#lastReport = encoded;
-    this.#options.onStatusChange(report);
+    if (this.#bindErr) Object.assign(rep, { state: "error", ...this.#bindErr });
+    else if (act?.bh.unavailable) Object.assign(rep, { state: "error", errorCode: "backhaul_unavailable", error: "Relay backhaul unavailable" });
+    const raw = JSON.stringify(rep);
+    if (!force && this.#lastJson === raw) return;
+    this.#lastJson = raw; this.opts.onStatusChange(rep);
   }
 }

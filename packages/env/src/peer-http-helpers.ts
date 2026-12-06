@@ -1,346 +1,238 @@
+import fs from "node:fs";
 import type http from "node:http";
 import type https from "node:https";
+import path from "node:path";
 import type { Duplex } from "node:stream";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import WebSocket, { WebSocketServer } from "ws";
 import {
-  parseDeviceJoinInput,
-  type ClusterConflictBackupNotice,
-  type ClusterFailoverOffer,
-  type ClusterLocalStatusView,
-  type ClusterNodeStatus,
-  type ClusterSyncStatus,
-  type DeviceChatInvitation,
-  type DeviceInterconnectionView,
-  type DevicePeerConfig,
-  type InterconnectedDevice,
+  parseDeviceJoinInput, type ClusterConflictBackupNotice, type ClusterFailoverOffer,
+  type ClusterLocalStatusView, type ClusterNodeStatus, type ClusterSyncStatus,
+  type DeviceChatInvitation, type DeviceInterconnectionView, type DevicePeerConfig, type InterconnectedDevice,
 } from "@kulo/protocol";
 import { collectDeviceSystemInfo } from "./device-info.js";
 import type { PreparedDeviceRoleChange } from "./device-role-transitions.js";
 import { isLoopbackSocket } from "./cluster-security.js";
 import { invalidDeviceInvitation } from "./peer-config.js";
+import { isWithinCanonicalDir } from "./platform-fs.js";
 
-export function peerWsUrl(origin: string, pathname: "/ws/env" | "/ws/relay"): string {
-  const url = new URL(pathname, origin);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  return url.href;
+const PROXY_HDRS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"];
+const STRIP_HDRS = ["authorization", "cookie", "proxy-authorization", "proxy-connection", "x-forwarded-host", "x-forwarded-proto"];
+const UTF = "; charset=utf-8", MIME: Record<string, string> = {
+  ".html": `text/html${UTF}`, ".js": `application/javascript${UTF}`, ".mjs": `application/javascript${UTF}`,
+  ".css": `text/css${UTF}`, ".json": `application/json${UTF}`, ".svg": "image/svg+xml", ".png": "image/png",
+  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon",
+  ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".wasm": "application/wasm",
+};
+export const NO_MANAGE = { canManageHub: false, canManageStandby: false, canManagePublicAccess: false } as const;
+
+export const errMsg = (e: unknown, fb?: string) => (e instanceof Error ? e.message : fb ?? String(e));
+export const httpErr = (msg: string, status: number, code?: string) => Object.assign(new Error(msg), { status, ...(code && { code }) });
+export function jsonReply(res: http.ServerResponse, status: number, body: unknown, close = false) {
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...(close && { connection: "close" }) }).end(JSON.stringify(body));
 }
-
-/** Let outstanding responses finish on their original pin and discard each socket as it becomes idle. */
-export function drainPeerAgent(agent: http.Agent): void {
-  agent.keepSocketAlive = () => false;
-  for (const sockets of Object.values(agent.freeSockets)) {
-    for (const socket of sockets ?? []) socket.destroy();
-  }
+export function errorReplyFields(err: unknown, fb: string, defaultCode?: string, onlyClient = false) {
+  const o = err && typeof err === "object" ? (err as { status?: unknown; code?: unknown }) : undefined;
+  const status = typeof o?.status === "number" ? o.status : 500, code = typeof o?.code === "string" ? o.code : defaultCode;
+  const msg = (!onlyClient || status < 500) && err instanceof Error ? err.message : fb;
+  return { status, body: code !== undefined ? { error: msg, code } : { error: msg } };
+}
+export function peerWsUrl(origin: string, p: "/ws/env" | "/ws/relay") {
+  const u = new URL(p, origin); u.protocol = u.protocol === "https:" ? "wss:" : "ws:"; return u.href;
+}
+export function drainAgent(a: http.Agent) {
+  a.keepSocketAlive = () => false;
+  for (const list of Object.values(a.freeSockets)) for (const s of list ?? []) s.destroy();
 }
 
 export class PeerBrowserSockets {
-  readonly #server = new WebSocketServer({ noServer: true });
-  readonly #sockets = new Set<WebSocket>();
-  readonly #interactive = new Set<WebSocket>();
-
-  get hasInteractiveConnections(): boolean { return this.#interactive.size > 0; }
-
-  forward(request: http.IncomingMessage, socket: Duplex, head: Buffer, target: URL, token: string, agent?: https.Agent): void {
+  readonly #srv = new WebSocketServer({ noServer: true });
+  readonly #all = new Set<WebSocket>();
+  readonly #active = new Set<WebSocket>();
+  get hasInteractiveConnections() { return this.#active.size > 0; }
+  forward(req: http.IncomingMessage, sock: Duplex, head: Buffer, target: URL, tok: string, agent?: https.Agent) {
     const origin = target.origin;
-    target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
-    target.searchParams.delete("token");
-    const upstream = new WebSocket(target, { headers: { authorization: `Bearer ${token}`, origin }, agent });
-    this.#sockets.add(upstream);
-    if (target.pathname !== "/ws/client") this.#interactive.add(upstream);
-    const timeout = setTimeout(() => { upstream.terminate(); socket.destroy(); }, 10_000);
-    upstream.once("open", () => {
-      clearTimeout(timeout);
-      this.#server.handleUpgrade(request, socket, head, (client) => {
-        this.#sockets.add(client);
-        client.on("message", (data, binary) => {
-          if (upstream.readyState === WebSocket.OPEN) upstream.send(data, { binary });
-        });
-        upstream.on("message", (data, binary) => {
-          if (client.readyState === WebSocket.OPEN) client.send(data, { binary });
-        });
-        client.once("close", () => { this.#sockets.delete(client); upstream.close(); });
-        upstream.once("close", () => client.close(1001));
-        client.on("error", () => upstream.terminate());
+    target.protocol = target.protocol === "https:" ? "wss:" : "ws:"; target.searchParams.delete("token");
+    const up = new WebSocket(target, { headers: { authorization: `Bearer ${tok}`, origin }, agent });
+    this.#all.add(up);
+    if (target.pathname !== "/ws/client") this.#active.add(up);
+    const t = setTimeout(() => { up.terminate(); sock.destroy(); }, 10_000), die = () => { clearTimeout(t); sock.destroy(); };
+    up.once("open", () => {
+      clearTimeout(t);
+      this.#srv.handleUpgrade(req, sock, head, (c) => {
+        this.#all.add(c);
+        const pipe = (a: WebSocket, b: WebSocket) => a.on("message", (d, binary) => { if (b.readyState === WebSocket.OPEN) b.send(d, { binary }); });
+        pipe(c, up); pipe(up, c);
+        c.once("close", () => { this.#all.delete(c); up.close(); }).on("error", () => up.terminate());
+        up.once("close", () => c.close(1001));
       });
-    });
-    upstream.on("error", () => { clearTimeout(timeout); socket.destroy(); });
-    upstream.once("close", () => {
-      clearTimeout(timeout);
-      this.#sockets.delete(upstream);
-      this.#interactive.delete(upstream);
-      socket.destroy();
-    });
-    socket.once("close", () => upstream.terminate());
+    }).on("error", die).once("close", () => { this.#all.delete(up); this.#active.delete(up); die(); });
+    sock.once("close", () => up.terminate());
   }
-
-  disconnect(reason?: string): void {
-    for (const ws of this.#sockets) {
-      if (reason && ws.readyState === WebSocket.OPEN) ws.close(1001, reason);
-      else ws.terminate();
-    }
+  disconnect(reason?: string) {
+    for (const ws of this.#all) if (reason && ws.readyState === WebSocket.OPEN) ws.close(1001, reason); else ws.terminate();
   }
-
-  close(): void { this.disconnect(); this.#server.close(); }
+  close() { this.disconnect(); this.#srv.close(); }
 }
 
-/** Share a periodic probe with wake requests and fence late results after close or another wake. */
-export function startPeerUpgradeChecks(check: (signal: AbortSignal) => Promise<void>, intervalMs = 60_000) {
-  let pending: { controller: AbortController; done: Promise<void> } | undefined;
-  let closed = false;
-  const probe = (wake = false): Promise<void> => {
+export function upgradeChecks(check: (s: AbortSignal) => Promise<void>, ms = 60_000) {
+  let cur: { ac: AbortController; done: Promise<void> } | undefined, closed = false;
+  const probe = (wake = false) => {
     if (closed) return Promise.resolve();
-    if (pending && !wake) return pending.done;
-    pending?.controller.abort();
-    const controller = new AbortController();
-    const done = check(controller.signal).finally(() => {
-      if (pending?.controller === controller) pending = undefined;
-    });
-    pending = { controller, done };
-    return done;
+    if (cur && !wake) return cur.done;
+    cur?.ac.abort();
+    const ac = new AbortController(), done = check(ac.signal).finally(() => { if (cur?.ac === ac) cur = undefined; });
+    return (cur = { ac, done }).done;
   };
-  const timer = setInterval(() => { void probe(); }, intervalMs).unref();
-  return { probe, close() { closed = true; clearInterval(timer); pending?.controller.abort(); } };
+  const t = setInterval(() => { void probe(); }, ms).unref();
+  return { probe, close() { closed = true; clearInterval(t); cur?.ac.abort(); } };
 }
 
-const UNTRUSTED_PROXY_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"];
-export const hasPeerProxyHeaders = (request: http.IncomingMessage): boolean =>
-  UNTRUSTED_PROXY_HEADERS.some((header) => request.headers[header] !== undefined);
-
-export function isLocalPeerControl(request: http.IncomingMessage): boolean {
-  return isLoopbackSocket(request.socket.remoteAddress) && !hasPeerProxyHeaders(request);
-}
-
-export function localPeerRequestTarget(request: http.IncomingMessage, port: number, hub: URL): URL | null {
-  if (!isLocalPeerControl(request) || !request.url?.startsWith("/") || request.url.startsWith("//") || request.url.includes("\\")) return null;
+export const hasProxyHdrs = (req: http.IncomingMessage) => PROXY_HDRS.some((h) => req.headers[h] !== undefined);
+export const isLocalCtrl = (req: http.IncomingMessage) => isLoopbackSocket(req.socket.remoteAddress) && !hasProxyHdrs(req);
+export function localTarget(req: http.IncomingMessage, port: number, hub: URL): URL | null {
+  const u = req.url, h = req.headers;
+  if (!isLocalCtrl(req) || !u?.startsWith("/") || u.startsWith("//") || u.includes("\\")) return null;
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-  if (!hosts.includes(request.headers.host ?? "") || request.headers["sec-fetch-site"] === "cross-site") return null;
-  if (request.headers.origin && !hosts.some(host => request.headers.origin === `http://${host}`)) return null;
-  try {
-    const target = new URL(request.url, hub);
-    return target.origin === hub.origin ? target : null;
-  } catch {
-    return null;
-  }
+  if (!hosts.includes(h.host ?? "") || h["sec-fetch-site"] === "cross-site") return null;
+  if (h.origin && !hosts.some((x) => h.origin === `http://${x}`)) return null;
+  try { const t = new URL(u, hub); return t.origin === hub.origin ? t : null; } catch { return null; }
 }
 
 export async function verifyPeerSharedUi(port: number, token: string): Promise<void> {
-  const response = await fetch(`http://127.0.0.1:${port}/api/topics`, {
-    redirect: "error",
-    headers: { authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => { throw new Error("执行端已连接，但无法访问主脑对话，请检查主脑及网络连接。"); });
-  if (!response.ok) throw new Error(`执行端已连接，但主脑拒绝了界面访问（HTTP ${response.status}）。`);
-  const data: unknown = await response.json().catch(() => { throw new Error("主脑对话接口未返回有效数据。"); });
-  if (!data || typeof data !== "object" || !Array.isArray((data as { items?: unknown }).items)) {
-    throw new Error("主脑对话接口未返回有效数据。");
-  }
+  const res = await fetch(`http://127.0.0.1:${port}/api/topics`, {
+    redirect: "error", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000),
+  }).catch(() => { throw new Error("执行端已连接，但无法访问主脑对话。"); });
+  if (!res.ok) throw new Error(`执行端已连接，但主脑拒绝了界面访问（HTTP ${res.status}）。`);
+  const d: unknown = await res.json().catch(() => { throw new Error("主脑对话数据无效。"); });
+  if (!d || typeof d !== "object" || !Array.isArray((d as { items?: unknown }).items)) throw new Error("主脑对话数据无效。");
 }
 
-export function equalPeerToken(actual: string | undefined, expected: string): boolean {
+export function eqToken(actual: string | undefined, expected: string) {
   if (!actual) return false;
-  const left = Buffer.from(actual);
-  const right = Buffer.from(expected);
-  return left.length === right.length && timingSafeEqual(left, right);
+  const a = Buffer.from(actual), b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export async function readPeerBoundedBody(request: http.IncomingMessage, maxBytes = 256 * 1024): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let length = 0;
-  for await (const chunk of request) {
-    const data = Buffer.from(chunk);
-    length += data.length;
-    if (length > maxBytes) throw Object.assign(new Error("请求体过长。"), { status: 413 });
-    chunks.push(data);
+export async function readBody(req: http.IncomingMessage, max = 256 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = []; let len = 0;
+  for await (const c of req) {
+    const b = Buffer.from(c);
+    if ((len += b.length) > max) { req.destroy(); throw httpErr("请求体过长。", 413); }
+    chunks.push(b);
   }
   return Buffer.concat(chunks);
 }
 
-export async function readPeerJoinRequest(request: http.IncomingMessage) {
-  const raw = await readPeerBoundedBody(request, 256 * 1024);
-  let body: Record<string, unknown>;
-  try { body = JSON.parse(raw.toString("utf8")); }
-  catch { throw Object.assign(new Error("接入请求格式无效。"), { status: 400 }); }
-  if (!body || typeof body.input !== "string") throw Object.assign(invalidDeviceInvitation(), { status: 400 });
-  if (body.rootDir !== undefined && (typeof body.rootDir !== "string" || !body.rootDir.trim() || body.rootDir.length > 4096 || /[\x00-\x1f]/.test(body.rootDir))) {
-    throw Object.assign(new Error("设备工作目录无效。"), { status: 400 });
-  }
+export async function readJoinReq(req: http.IncomingMessage) {
+  const raw = await readBody(req), inv = () => Object.assign(invalidDeviceInvitation(), { status: 400 });
+  let b: Record<string, unknown>;
+  try { b = JSON.parse(raw.toString("utf8")); } catch { throw httpErr("接入请求格式无效。", 400); }
+  if (!b || typeof b.input !== "string") throw inv();
+  const rd = b.rootDir;
+  if (rd !== undefined && (typeof rd !== "string" || !rd.trim() || rd.length > 4096 || /[\x00-\x1f]/.test(rd))) throw httpErr("工作目录无效。", 400);
   let input: DeviceChatInvitation;
-  try { input = parseDeviceJoinInput(body.input, typeof body.token === "string" ? body.token : undefined); }
-  catch { throw Object.assign(invalidDeviceInvitation(), { status: 400 }); }
-  return { input, force: body.force === true, rootDir: body.rootDir as string | undefined };
+  try { input = parseDeviceJoinInput(b.input, typeof b.token === "string" ? b.token : undefined); } catch { throw inv(); }
+  return { input, force: b.force === true, rootDir: rd };
 }
 
-export function schedulePeerAfterResponse(response: http.ServerResponse, start: () => unknown): void {
-  let scheduled = false;
-  const trigger = () => {
-    if (scheduled) return;
-    scheduled = true;
-    response.off("finish", trigger);
-    response.off("close", trigger);
-    setTimeout(() => { void start(); }, 25);
-  };
-  response.shouldKeepAlive = false;
-  response.once("finish", trigger);
-  response.once("close", trigger);
-  if (response.destroyed) trigger();
+export function afterRes(res: http.ServerResponse, start: () => unknown) {
+  let done = false;
+  const run = () => { if (done) return; done = true; res.off("finish", run).off("close", run); setTimeout(() => { void start(); }, 25); };
+  res.shouldKeepAlive = false; res.once("finish", run).once("close", run);
+  if (res.destroyed) run();
+}
+export function startAfterRes(res: http.ServerResponse, ch: PreparedDeviceRoleChange) {
+  afterRes(res, ch.start); jsonReply(res, 202, ch.receipt, true);
 }
 
-export function startPeerAfterResponse(response: http.ServerResponse, change: PreparedDeviceRoleChange): void {
-  schedulePeerAfterResponse(response, change.start);
-  if (response.destroyed) return;
-  response.writeHead(202, { "content-type": "application/json", "cache-control": "no-store", connection: "close" });
-  response.end(JSON.stringify(change.receipt));
+export function fwdHeaders(hdrs: http.IncomingHttpHeaders, hub: URL, tok: string): http.OutgoingHttpHeaders {
+  const out = { ...hdrs };
+  for (const n of STRIP_HDRS) delete out[n];
+  if (PROXY_HDRS.some((h) => Boolean(hdrs[h])) && !out["x-forwarded-for"]) out["x-forwarded-for"] = "127.0.0.1";
+  out.host = hub.host; out.authorization = `Bearer ${tok}`;
+  if (out.origin) out.origin = hub.origin;
+  return out;
 }
 
-export function forwardPeerRequestHeaders(headers: http.IncomingHttpHeaders, hub: URL, token: string): http.OutgoingHttpHeaders {
-  const hadProxyHeaders = Boolean(
-    headers.forwarded ||
-    headers["x-forwarded-for"] ||
-    headers["x-real-ip"] ||
-    headers["x-forwarded-host"] ||
-    headers["x-forwarded-proto"],
-  );
-  const forwarded = { ...headers };
-  for (const name of ["authorization", "cookie", "proxy-authorization", "proxy-connection", "x-forwarded-host", "x-forwarded-proto"]) {
-    delete forwarded[name];
-  }
-  if (hadProxyHeaders && !forwarded["x-forwarded-for"]) {
-    forwarded["x-forwarded-for"] = "127.0.0.1";
-  }
-  forwarded.host = hub.host;
-  forwarded.authorization = `Bearer ${token}`;
-  if (forwarded.origin) forwarded.origin = hub.origin;
-  return forwarded;
-}
+const priName = (cfg: DevicePeerConfig, hub: URL) => cfg.cluster?.hubs.find((e) => e.nodeId === cfg.cluster?.primaryNodeId)?.name ?? hub.host;
 
-export function buildPeerLocalClusterStatus(input: {
-  currentConfig: DevicePeerConfig;
-  activeHub: URL;
-  standbyEnabled: boolean;
-  primaryOnline: boolean;
-  failoverOffer?: ClusterFailoverOffer;
-  syncStatus?: ClusterSyncStatus;
-  conflictBackupNotice?: ClusterConflictBackupNotice | null;
-}): ClusterLocalStatusView {
-  const { currentConfig, activeHub, standbyEnabled, primaryOnline, failoverOffer, syncStatus, conflictBackupNotice } = input;
-  const cluster = currentConfig.cluster;
-  const clusterActive = Boolean(cluster || standbyEnabled);
-  const primaryHub = cluster?.hubs.find((entry) => entry.nodeId === cluster.primaryNodeId);
-  const primaryName = primaryHub?.name ?? (clusterActive ? activeHub.host : undefined);
+export function localClusterView(
+  cfg: DevicePeerConfig, hub: URL, standby: boolean, online: boolean,
+  failover?: ClusterFailoverOffer, sync?: ClusterSyncStatus, conflict?: ClusterConflictBackupNotice | null,
+): ClusterLocalStatusView {
+  const cl = cfg.cluster, enabled = Boolean(cl || standby);
   return {
-    enabled: clusterActive,
-    ...(cluster?.hubId ? { hubId: cluster.hubId } : {}),
-    nodeId: currentConfig.deviceId,
-    role: standbyEnabled ? "standby" : "peer",
-    epoch: cluster?.epoch ?? 1,
-    primaryNodeId: cluster?.primaryNodeId,
-    preferredPrimaryNodeId: cluster?.preferredPrimaryNodeId,
-    primaryOnline,
-    ...(primaryName ? { primaryName } : {}),
-    ...(!primaryOnline && failoverOffer ? { failoverOffer } : {}),
-    ...(standbyEnabled && syncStatus ? { syncStatus } : {}),
-    ...(conflictBackupNotice ? { conflictBackupNotice } : {}),
+    enabled, ...(cl?.hubId && { hubId: cl.hubId }), nodeId: cfg.deviceId, role: standby ? "standby" : "peer",
+    epoch: cl?.epoch ?? 1, primaryNodeId: cl?.primaryNodeId, preferredPrimaryNodeId: cl?.preferredPrimaryNodeId, primaryOnline: online,
+    ...(enabled && { primaryName: priName(cfg, hub) }), ...(!online && failover && { failoverOffer: failover }),
+    ...(standby && sync && { syncStatus: sync }), ...(conflict && { conflictBackupNotice: conflict }),
   };
 }
 
-export function buildOfflineJoinedDeviceView(input: {
-  currentConfig: DevicePeerConfig;
-  activeHub: URL;
-  standbyEnabled: boolean;
-  hasStandbyHost: boolean;
-  syncStatus?: ClusterSyncStatus;
-  observedClusterNodes: ReadonlyMap<string, { status: ClusterNodeStatus; url: string; observedAt: number }>;
-  reason: string;
-  local: boolean;
-  canSwitchRole: boolean;
-  primaryUrls: string[];
-  failoverOffer?: ClusterFailoverOffer;
-}): DeviceInterconnectionView {
-  const {
-    currentConfig, activeHub, standbyEnabled, hasStandbyHost, syncStatus,
-    observedClusterNodes, reason, local, canSwitchRole, primaryUrls, failoverOffer,
-  } = input;
-  const cluster = currentConfig.cluster;
-  const devices: InterconnectedDevice[] = [];
-  if (cluster) {
-    for (const hubEntry of cluster.hubs) {
-      const isSelf = hubEntry.nodeId === currentConfig.deviceId;
-      const observed = observedClusterNodes.get(hubEntry.nodeId);
-      const selfSync = isSelf && standbyEnabled ? syncStatus : undefined;
-      const status: InterconnectedDevice["status"] = isSelf
-        ? "online"
-        : observed && Date.now() - observed.observedAt < 30_000
-          ? "online"
-          : "offline";
-      devices.push({
-        id: hubEntry.nodeId,
-        name: hubEntry.name,
-        kind: hubEntry.role === "primary" ? "local" : "reverse-ws",
-        status,
-        rootDir: isSelf ? currentConfig.rootDir : "",
-        ...(isSelf ? { info: collectDeviceSystemInfo() } : {}),
-        clusterRole: hubEntry.role,
-        isPreferredPrimary: hubEntry.nodeId === cluster.preferredPrimaryNodeId,
-        warmStandbyCapable: true,
-        ...(selfSync
-          ? { syncStatus: selfSync }
-          : observed?.status.syncState
-            ? {
-                syncStatus: {
-                  state: observed.status.syncState,
-                  syncedAt: observed.status.syncedAt,
-                  syncedGeneration: observed.status.syncedGeneration,
-                },
-              }
-            : hubEntry.syncState
-              ? {
-                  syncStatus: {
-                    state: hubEntry.syncState,
-                    syncedAt: hubEntry.lastSyncedAt,
-                    syncedGeneration: hubEntry.syncedGeneration,
-                    ...(hubEntry.syncError ? { error: hubEntry.syncError } : {}),
-                  },
-                }
-              : {}),
-      });
-    }
-    if (!devices.some((entry) => entry.id === currentConfig.deviceId)) {
-      devices.push({
-        id: currentConfig.deviceId,
-        name: currentConfig.name,
-        kind: "reverse-ws",
-        status: "online",
-        rootDir: currentConfig.rootDir,
-        info: collectDeviceSystemInfo(),
-        clusterRole: "peer",
-        warmStandbyCapable: hasStandbyHost,
-      });
-    }
-  } else {
-    devices.push(
-      { id: "hub", name: activeHub.host, kind: "local", status: "offline", rootDir: "", clusterRole: "primary" },
-      { id: currentConfig.deviceId, name: currentConfig.name, kind: "reverse-ws", status: "offline", rootDir: currentConfig.rootDir, info: collectDeviceSystemInfo(), clusterRole: "peer" },
-    );
-  }
-  const primaryHub = cluster?.hubs.find((entry) => entry.nodeId === cluster.primaryNodeId);
+export function offlineDeviceView(
+  cfg: DevicePeerConfig, hub: URL, reason: string, local: boolean,
+  o: {
+    standby: boolean; hasStandby: boolean; sync?: ClusterSyncStatus; canSwitch: boolean; urls: string[];
+    obs: ReadonlyMap<string, { status: ClusterNodeStatus; url: string; observedAt: number }>; failover?: ClusterFailoverOffer;
+  },
+): DeviceInterconnectionView {
+  const cl = cfg.cluster, info = collectDeviceSystemInfo(), devId = cfg.deviceId;
+  const selfDev = (status: "online" | "offline", cap?: boolean): InterconnectedDevice => ({
+    id: devId, name: cfg.name, kind: "reverse-ws", status, rootDir: cfg.rootDir,
+    info, clusterRole: "peer", ...(cap !== undefined && { warmStandbyCapable: cap }),
+  });
+  const mkSync = (state: ClusterSyncStatus["state"], syncedAt?: number, syncedGeneration?: number, error?: string): ClusterSyncStatus =>
+    ({ state, syncedAt, syncedGeneration, ...(error && { error }) });
+  const devices: InterconnectedDevice[] = cl ? cl.hubs.map((h) => {
+    const self = h.nodeId === devId, seen = o.obs.get(h.nodeId), ss = seen?.status;
+    const ds = self && o.standby ? o.sync
+      : ss?.syncState ? mkSync(ss.syncState, ss.syncedAt, ss.syncedGeneration)
+      : h.syncState ? mkSync(h.syncState, h.lastSyncedAt, h.syncedGeneration, h.syncError) : undefined;
+    return {
+      id: h.nodeId, name: h.name, kind: h.role === "primary" ? "local" : "reverse-ws",
+      status: self || (seen && Date.now() - seen.observedAt < 30_000) ? "online" : "offline",
+      rootDir: self ? cfg.rootDir : "", ...(self && { info }),
+      clusterRole: h.role, isPreferredPrimary: h.nodeId === cl.preferredPrimaryNodeId, warmStandbyCapable: true, ...(ds && { syncStatus: ds }),
+    };
+  }) : [{ id: "hub", name: hub.host, kind: "local", status: "offline", rootDir: "", clusterRole: "primary" }, selfDev("offline")];
+  if (cl && !devices.some((e) => e.id === devId)) devices.push(selfDev("online", o.hasStandby));
   return {
-    enabled: true,
-    role: "joined",
-    hubId: currentConfig.hubId ?? cluster?.hubId ?? activeHub.origin,
-    hubName: primaryHub?.name ?? activeHub.host,
-    currentDeviceId: currentConfig.deviceId,
-    currentDeviceKnown: local,
-    canSwitchRole: canSwitchRole && local,
-    canManageHub: false,
-    canManageStandby: false,
-    canManagePublicAccess: false,
-    primaryNodeId: cluster?.primaryNodeId,
-    preferredPrimaryNodeId: cluster?.preferredPrimaryNodeId,
-    clusterEpoch: cluster?.epoch,
-    hubError: reason,
-    hubUrls: primaryUrls,
-    devices,
-    ...(failoverOffer ? { failoverOffer } : {}),
+    enabled: true, role: "joined", hubId: cfg.hubId ?? cl?.hubId ?? hub.origin, hubName: priName(cfg, hub),
+    currentDeviceId: devId, currentDeviceKnown: local, canSwitchRole: o.canSwitch && local, ...NO_MANAGE,
+    primaryNodeId: cl?.primaryNodeId, preferredPrimaryNodeId: cl?.preferredPrimaryNodeId,
+    clusterEpoch: cl?.epoch, hubError: reason, hubUrls: o.urls, devices, ...(o.failover && { failoverOffer: o.failover }),
   };
+}
+
+export function tryServeLocalWebAsset(dir: string | undefined, p: string, method: string | undefined, res: http.ServerResponse): boolean {
+  const exists = fs.existsSync, realp = fs.realpathSync;
+  if (!dir || (method !== "GET" && method !== "HEAD") || !exists(dir)) return false;
+  const root = realp(dir), idx = path.join(root, "index.html");
+  if (!exists(idx)) return false;
+  const rel = p === "/" ? "index.html" : p === "/favicon.ico" && !exists(path.join(root, "favicon.ico")) ? "favicon-32.png" : p.replace(/^\/+/, "");
+  let file = path.resolve(root, rel);
+  if (!isWithinCanonicalDir(file, root)) return false;
+  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) { if (!path.extname(p)) file = idx; else return false; }
+  const real = realp(file);
+  if (!isWithinCanonicalDir(real, root)) return false;
+  const ext = path.extname(real).toLowerCase();
+  const hdrs = (ct: string, len: number, cc: string, extra?: Record<string, string>) =>
+    ({ "referrer-policy": "no-referrer", "x-content-type-options": "nosniff", "content-type": ct, "content-length": String(len), "cache-control": cc, ...extra });
+  if (ext === ".html") {
+    const html = fs.readFileSync(real, "utf8"), s = "'self'";
+    const hashes = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+      .filter((m) => !/\bsrc\s*=/.test(m[1]!) && m[2]!.trim()).map((m) => ` 'sha256-${createHash("sha256").update(m[2]!).digest("base64")}'`).join("");
+    const csp = `default-src ${s}; script-src ${s} 'wasm-unsafe-eval'${hashes}; script-src-attr 'none'; style-src ${s} 'unsafe-inline'; ` +
+      `font-src ${s} data:; img-src ${s} data: blob: https: http:; media-src ${s} data: blob: https: http:; ` +
+      `connect-src ${s} ws: wss:; worker-src ${s} blob:; frame-src ${s} about:; object-src 'none'; base-uri 'none'; form-action ${s}`;
+    res.writeHead(200, hdrs(MIME[ext]!, Buffer.byteLength(html), "no-cache", { "content-security-policy": csp })).end(method === "HEAD" ? undefined : html);
+    return true;
+  }
+  res.writeHead(200, hdrs(MIME[ext] ?? "application/octet-stream", fs.statSync(real).size, "public, max-age=31536000, immutable"));
+  if (method === "HEAD") { res.end(); return true; }
+  const s = fs.createReadStream(real).on("error", () => { if (!res.headersSent) res.writeHead(500).end(); else res.destroy(); });
+  res.on("close", () => s.destroy()); s.pipe(res);
+  return true;
 }

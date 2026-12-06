@@ -1,155 +1,114 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHmac } from "node:crypto";
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { DevicePeerConfig } from "@kulo/protocol";
 import { discoverLocalInstance, LocalInstanceInUseError, LocalInstanceOwner, type LocalInstanceStatus } from "./local-instance.js";
-import { getPeerConfigPath, localPeerProof, localPeerProxyToken, localPeerScopes, peerScopeHubId } from "./peer-config.js";
-import { equalPeerToken } from "./peer-http-helpers.js";
-
-function peerInstances(config: DevicePeerConfig, configPath: string) {
-  const filename = path.resolve(configPath);
-  return localPeerScopes(config).map((scope) => {
-    // Both generations of the CLI use the original, unprefixed tuple in their lock filenames.
-    const id = createHash("sha256").update(JSON.stringify([path.basename(filename), ...scope.slice(1)])).digest("hex").slice(0, 32);
-    const files = { directory: path.dirname(filename), name: "peer-" + id, identity: localPeerProof(config, "instance-owner", scope) };
-    return { files, token: localPeerProxyToken(config, scope) };
-  });
-}
+import { getPeerConfigPath, localPeerProof, localPeerProxyToken, localPeerScopes, peerScopeHubId, sha256Json } from "./peer-config.js";
+import { eqToken } from "./peer-http-helpers.js";
 
 export class DevicePeerInUseError extends LocalInstanceInUseError {}
+type Lease = { owner: LocalInstanceOwner; token: string; hint: string };
+type Pub = { address: AddressInfo; rels: Array<() => void> };
 
-type PeerLease = { owner: LocalInstanceOwner; token: string; credentialHint: string };
-type Publication = { address: AddressInfo; releases: Array<() => void> };
-
-// A client can ask for proof of a still-valid legacy token without transmitting that bearer to the listener.
-function credentialHint(clientToken: string, token: string): string {
-  return createHmac("sha256", clientToken).update(JSON.stringify(["kulo-local-peer-discovery", token])).digest("hex");
+const hintOf = (tok: string, val: string) => createHmac("sha256", tok).update(JSON.stringify(["kulo-local-peer-discovery", val])).digest("hex");
+function peerInstances(cfg: DevicePeerConfig, cfgPath: string) {
+  const f = path.resolve(cfgPath);
+  return localPeerScopes(cfg).map((scope) => ({
+    files: {
+      directory: path.dirname(f),
+      name: `peer-${sha256Json([path.basename(f), ...scope.slice(1)]).slice(0, 32)}`,
+      identity: localPeerProof(cfg, "instance-owner", scope),
+    },
+    token: localPeerProxyToken(cfg, scope),
+  }));
 }
-
-function releaseAll(releases: Array<() => void>): void {
-  const failures: unknown[] = [];
-  for (const release of releases) {
-    try { release(); } catch (error) { failures.push(error); }
-  }
-  if (failures.length) throw new AggregateError(failures, "无法完整清理本机设备运行信息。");
+function runAll(fns: Array<() => void>) {
+  const errs: unknown[] = [];
+  for (const fn of fns) try { fn(); } catch (e) { errs.push(e); }
+  if (errs.length) throw new AggregateError(errs, "无法完整清理本机设备运行信息。");
 }
 
 export class DevicePeerOwner {
-  readonly #leases = new Map<string, PeerLease>();
-  readonly #publications = new Set<Publication>();
-  readonly #explicitToken?: string;
-  readonly #pairing: Pick<DevicePeerConfig, "deviceId" | "clientToken" | "envToken" | "rootDir">;
-  #hubId?: string;
-  #hubUrl?: string;
-  #preferredToken: string;
-  #stableName?: string;
-  #closed = false;
+  readonly #leases = new Map<string, Lease>();
+  readonly #pubs = new Set<Pub>();
+  readonly #explicit?: string;
+  readonly #pair: Pick<DevicePeerConfig, "deviceId" | "clientToken" | "envToken" | "rootDir">;
+  #hubId?: string; #hubUrl?: string; #prefTok: string; #stable?: string; #closed = false;
 
-  constructor(config: DevicePeerConfig, private readonly configPath: string, authToken?: string) {
-    this.#pairing = { deviceId: config.deviceId, clientToken: config.clientToken, envToken: config.envToken, rootDir: path.resolve(config.rootDir) };
-    this.#explicitToken = authToken?.trim() || undefined;
-    this.#preferredToken = this.#explicitToken ?? localPeerProxyToken(config);
-    this.updateConfig(config);
+  constructor(cfg: DevicePeerConfig, private readonly cfgPath: string, authToken?: string) {
+    this.#pair = { deviceId: cfg.deviceId, clientToken: cfg.clientToken, envToken: cfg.envToken, rootDir: path.resolve(cfg.rootDir) };
+    this.#explicit = authToken?.trim() || undefined;
+    this.#prefTok = this.#explicit ?? localPeerProxyToken(cfg);
+    this.updateConfig(cfg);
   }
 
-  get authToken(): string { return this.#preferredToken; }
-
-  acceptsToken(value: string | undefined): boolean {
-    for (const { token } of this.#leases.values()) {
-      if (equalPeerToken(value, token)) return true;
-    }
-    return false;
-  }
+  get authToken(): string { return this.#prefTok; }
+  acceptsToken(v?: string): boolean { return [...this.#leases.values()].some((l) => eqToken(v, l.token)); }
 
   updateConfig(next: DevicePeerConfig): void {
     if (this.#closed) throw new Error("设备客户端已关闭。");
     const hubId = peerScopeHubId(next);
-    if (next.deviceId !== this.#pairing.deviceId || next.clientToken !== this.#pairing.clientToken || next.envToken !== this.#pairing.envToken ||
-        path.resolve(next.rootDir) !== this.#pairing.rootDir || (this.#hubId !== undefined && this.#hubId !== hubId) ||
-        (next.cluster !== undefined && next.cluster.hubId !== hubId)) {
+    if (next.deviceId !== this.#pair.deviceId || next.clientToken !== this.#pair.clientToken || next.envToken !== this.#pair.envToken ||
+        path.resolve(next.rootDir) !== this.#pair.rootDir || (this.#hubId !== undefined && this.#hubId !== hubId) || (next.cluster && next.cluster.hubId !== hubId)) {
       throw new Error("设备连接身份已改变，请重新接入主脑。");
     }
     if (this.#hubId === hubId && this.#hubUrl === next.hubUrl) return;
-
-    const instances = peerInstances(next, this.configPath);
-    const added = new Map<string, PeerLease>();
-    const published: Array<{ publication: Publication; release: () => void }> = [];
+    const insts = peerInstances(next, this.cfgPath), added = new Map<string, Lease>();
+    const pubd: Array<{ pub: Pub; rel: () => void }> = [];
     try {
-      for (const { files, token } of instances) {
+      for (const { files, token } of insts) {
         if (this.#leases.has(files.name)) continue;
-        const owner = LocalInstanceOwner.acquire(files, "这台 Kulo 设备客户端已在运行。");
-        const accepted = this.#explicitToken ?? token;
-        added.set(files.name, { owner, token: accepted, credentialHint: credentialHint(next.clientToken, accepted) });
-        for (const publication of this.#publications) {
-          published.push({ publication, release: owner.publish(publication.address) });
-        }
+        const owner = LocalInstanceOwner.acquire(files, "这台 Kulo 设备客户端已在运行。"), tok = this.#explicit ?? token;
+        added.set(files.name, { owner, token: tok, hint: hintOf(next.clientToken, tok) });
+        for (const pub of this.#pubs) pubd.push({ pub, rel: owner.publish(pub.address) });
       }
-    } catch (error) {
-      releaseAll(Array.from(added.values(), ({ owner }) => () => owner.close()));
-      if (error instanceof LocalInstanceInUseError) throw new DevicePeerInUseError(error.directory, error.message);
-      throw error;
+    } catch (e) {
+      runAll([...added.values()].map(({ owner }) => () => owner.close()));
+      if (e instanceof LocalInstanceInUseError) throw new DevicePeerInUseError(e.directory, e.message);
+      throw e;
     }
-    // Retain earlier URL leases: a legacy launcher may already be holding that configuration.
-    for (const [name, lease] of added) this.#leases.set(name, lease);
-    for (const { publication, release } of published) publication.releases.push(release);
-    this.#hubId = hubId;
-    this.#hubUrl = next.hubUrl;
-    this.#preferredToken = this.#explicitToken ?? instances[0]!.token;
-    this.#stableName = hubId === undefined ? undefined : instances[0]!.files.name;
+    for (const [n, l] of added) this.#leases.set(n, l);
+    for (const { pub, rel } of pubd) pub.rels.push(rel);
+    this.#hubId = hubId; this.#hubUrl = next.hubUrl;
+    this.#prefTok = this.#explicit ?? insts[0]!.token;
+    this.#stable = hubId === undefined ? undefined : insts[0]!.files.name;
   }
 
   publish(address: AddressInfo): () => void {
     if (this.#closed) throw new Error("设备客户端已关闭。");
-    const publication: Publication = { address, releases: [] };
-    try {
-      for (const { owner } of this.#leases.values()) publication.releases.push(owner.publish(address));
-    } catch (error) {
-      releaseAll(publication.releases);
-      throw error;
-    }
-    this.#publications.add(publication);
-    return () => {
-      if (this.#publications.delete(publication)) releaseAll(publication.releases);
-    };
+    const pub: Pub = { address, rels: [] };
+    try { for (const { owner } of this.#leases.values()) pub.rels.push(owner.publish(address)); }
+    catch (e) { runAll(pub.rels); throw e; }
+    this.#pubs.add(pub);
+    return () => { if (this.#pubs.delete(pub)) runAll(pub.rels); };
   }
 
   proveLocalIdentity(req: http.IncomingMessage, res: http.ServerResponse, status: Omit<LocalInstanceStatus, "pid">): boolean {
-    const details = this.#stableName ? { ...status, peerScope: this.#stableName } : status;
+    const details = this.#stable ? { ...status, peerScope: this.#stable } : status;
     const hint = new URL(req.url ?? "/", "http://localhost").searchParams.get("peerCredential");
-    const requested = hint && Array.from(this.#leases.values()).find((lease) => equalPeerToken(hint, lease.credentialHint));
-    for (const { owner, token } of this.#leases.values()) {
-      if (owner.proveLocalIdentity(req, res, requested ? requested.token : token, details)) return true;
-    }
-    return false;
+    const reqL = hint && [...this.#leases.values()].find((l) => eqToken(hint, l.hint));
+    return [...this.#leases.values()].some(({ owner, token }) => owner.proveLocalIdentity(req, res, reqL ? reqL.token : token, details));
   }
 
   close(): void {
     if (this.#closed) return;
-    this.#closed = true;
-    this.#publications.clear();
-    const releases = Array.from(this.#leases.values(), ({ owner }) => () => owner.close());
-    this.#leases.clear();
-    releaseAll(releases);
+    this.#closed = true; this.#pubs.clear();
+    const fns = [...this.#leases.values()].map(({ owner }) => () => owner.close());
+    this.#leases.clear(); runAll(fns);
   }
 }
 
-export function claimDevicePeer(config: DevicePeerConfig, configPath: string, authToken?: string): DevicePeerOwner {
-  return new DevicePeerOwner(config, configPath, authToken);
-}
+export const claimDevicePeer = (cfg: DevicePeerConfig, cfgPath: string, authToken?: string) => new DevicePeerOwner(cfg, cfgPath, authToken);
 
-export async function discoverDevicePeer(config: DevicePeerConfig, localToken?: string, configPath = getPeerConfigPath()) {
-  const instances = peerInstances(config, configPath);
-  const token = localToken?.trim() || undefined;
-  const stableName = instances.length > 1 ? instances[0]!.files.name : undefined;
-  const route = token ? "/_kulo/instance?peerCredential=" + credentialHint(config.clientToken, token) : "/_kulo/instance";
-  for (const instance of instances) {
-    const found = await discoverLocalInstance(instance.files, route, token ?? instance.token);
+export async function discoverDevicePeer(cfg: DevicePeerConfig, localToken?: string, cfgPath = getPeerConfigPath()) {
+  const insts = peerInstances(cfg, cfgPath), tok = localToken?.trim() || undefined;
+  const stable = insts.length > 1 ? insts[0]!.files.name : undefined;
+  const route = tok ? `/_kulo/instance?peerCredential=${hintOf(cfg.clientToken, tok)}` : "/_kulo/instance";
+  for (const inst of insts) {
+    const found = await discoverLocalInstance(inst.files, route, tok ?? inst.token);
     if (!found) continue;
-    // The signed status lets a current owner distinguish another known Hub even on the shared v1 filename.
-    if (stableName && "peerScope" in found.status && found.status.peerScope !== stableName) {
-      throw new Error("本机设备客户端正在使用其他主脑或工作目录。");
-    }
+    if (stable && "peerScope" in found.status && found.status.peerScope !== stable) throw new Error("本机设备客户端正在使用其他主脑或工作目录。");
     return found;
   }
 }

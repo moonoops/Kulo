@@ -1,248 +1,150 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { ExecutionTrustMode, ProjectDirectoryGrant, ProjectDirectoryListing } from "@kulo/protocol";
-import { canonicalDefaultProtectedPaths, canonicalExecutionPath, isApplicationPrivatePath } from "./isolation.js";
+import { canonicalDefaultProtectedPaths, canonicalExecutionPath as canon, isApplicationPrivatePath as isPriv } from "./isolation.js";
+import { isWithinCanonicalDir as within, writePrivateJsonAtomic } from "./platform-fs.js";
 
-interface StoredGrant extends ProjectDirectoryGrant {
-  operationId: string;
-  revoked?: boolean;
+interface StoredGrant extends ProjectDirectoryGrant { operationId: string; revoked?: boolean }
+interface GrantState { version: 1; grants: Record<string, StoredGrant>; operations: Record<string, ProjectDirectoryGrant> }
+export interface AuthorizeDirectoryInput { projectId: string; path: string; create?: boolean; operationId: string; revision?: number }
+
+const UNAVAIL = new Set(["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"]);
+const RESERVED = new Set(["__proto__", "constructor", "prototype"]);
+class ProtectedDirError extends Error {}
+export class ProjectDirectoryUnavailableError extends Error { readonly code = "project_directory_unavailable"; }
+
+const checkId = (v: string, k: string) => { if (typeof v !== "string" || !/^[a-zA-Z0-9:_.-]{1,200}$/.test(v) || RESERVED.has(v)) throw new Error(`Invalid ${k}`); };
+const isUnavail = (e: unknown) => UNAVAIL.has((e as NodeJS.ErrnoException).code ?? "");
+const dirOp = <T>(fn: () => T): T => {
+  try { return fn(); }
+  catch (e) { if (isUnavail(e)) throw new ProjectDirectoryUnavailableError(e instanceof Error ? e.message : "Project directory unavailable"); throw e; }
+};
+function absDir(v: string) {
+  if (typeof v !== "string" || v.length > 8192 || /[\x00-\x1f\x7f]/.test(v) || !path.isAbsolute(v)) throw new Error("Project directory must be absolute");
+  return dirOp(() => canon(v));
+}
+function dirId(dir: string) {
+  const st = dirOp(() => fs.statSync(dir, { bigint: true }));
+  if (!st.isDirectory()) throw new ProjectDirectoryUnavailableError("Path is not a directory");
+  return createHash("sha256").update(`${process.platform}:${st.dev}:${st.ino}:${process.platform === "win32" ? dir.toLowerCase() : dir}`).digest("hex");
 }
 
-interface GrantState {
-  version: 1;
-  grants: Record<string, StoredGrant>;
-  operations: Record<string, ProjectDirectoryGrant>;
-}
-
-export interface AuthorizeDirectoryInput {
-  projectId: string;
-  path: string;
-  create?: boolean;
-  operationId: string;
-  revision?: number;
-}
-
-function within(candidate: string, root: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-}
-
-function validIdentifier(value: string, label: string): void {
-  if (typeof value !== "string" || !/^[a-zA-Z0-9:_.-]{1,200}$/.test(value) || ["__proto__", "constructor", "prototype"].includes(value)) throw new Error(`Invalid ${label}`);
-}
-
-class ProtectedDirectoryError extends Error {}
-
-export class ProjectDirectoryUnavailableError extends Error {
-  readonly code = "project_directory_unavailable";
-}
-
-function directoryOperation<T>(operation: () => T): T {
-  try { return operation(); }
-  catch (error) {
-    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) {
-      throw new ProjectDirectoryUnavailableError(error instanceof Error ? error.message : "Project directory is unavailable on the selected device");
-    }
-    throw error;
-  }
-}
-
-function absoluteDirectory(value: string): string {
-  if (typeof value !== "string" || value.length > 8192 || /[\x00-\x1f\x7f]/.test(value) || !path.isAbsolute(value)) {
-    throw new Error("Project directory must be an absolute path on the selected device");
-  }
-  return directoryOperation(() => canonicalExecutionPath(value));
-}
-
-function directoryIdentity(directory: string): string {
-  const stat = directoryOperation(() => fs.statSync(directory, { bigint: true }));
-  if (!stat.isDirectory()) throw new ProjectDirectoryUnavailableError("Project path is not a directory");
-  return createHash("sha256").update(`${process.platform}:${stat.dev}:${stat.ino}:${process.platform === "win32" ? directory.toLowerCase() : directory}`).digest("hex");
-}
-
-/** Only the authenticated Env control plane can create grants; Worker RPC never writes this registry. */
 export class ProjectDirectoryRegistry {
-  readonly filePath: string;
-  readonly #deviceId: string;
-  readonly #getProtectedPaths: () => readonly string[];
-  readonly #getCoreProtectedPaths?: () => readonly string[];
-  readonly #getExecutionTrustMode?: () => ExecutionTrustMode;
-  readonly scratchRoot: string;
-  readonly privateDirectory: string;
-  #state: GrantState;
+  readonly filePath: string; readonly scratchRoot: string; readonly privateDirectory: string;
+  readonly #deviceId: string; readonly #getProt: () => readonly string[];
+  readonly #getCore?: () => readonly string[]; readonly #getTrust?: () => ExecutionTrustMode;
+  #state: GrantState = { version: 1, grants: {}, operations: {} };
 
-  constructor(options: {
-    deviceId: string;
-    filePath: string;
-    scratchRoot: string;
-    getProtectedPaths?: () => readonly string[];
-    getCoreProtectedPaths?: () => readonly string[];
-    getExecutionTrustMode?: () => ExecutionTrustMode;
+  constructor(o: {
+    deviceId: string; filePath: string; scratchRoot: string; getProtectedPaths?: () => readonly string[];
+    getCoreProtectedPaths?: () => readonly string[]; getExecutionTrustMode?: () => ExecutionTrustMode;
   }) {
-    this.filePath = path.resolve(options.filePath);
-    this.privateDirectory = path.dirname(this.filePath);
-    this.#deviceId = options.deviceId;
-    this.scratchRoot = canonicalExecutionPath(options.scratchRoot);
-    if (isApplicationPrivatePath(this.privateDirectory) || isApplicationPrivatePath(this.scratchRoot)) {
-      throw new ProtectedDirectoryError("Env control and scratch directories overlap protected application data");
+    this.filePath = path.resolve(o.filePath); this.privateDirectory = path.dirname(this.filePath);
+    this.#deviceId = o.deviceId; this.scratchRoot = canon(o.scratchRoot);
+    if (isPriv(this.privateDirectory) || isPriv(this.scratchRoot)) throw new ProtectedDirError("Overlaps protected application data");
+    this.#getProt = o.getProtectedPaths ?? (() => []); this.#getCore = o.getCoreProtectedPaths; this.#getTrust = o.getExecutionTrustMode;
+    if (!fs.existsSync(this.filePath)) return;
+    const st = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as GrantState;
+    if (st.version !== 1 || !st.grants || !st.operations || Array.isArray(st.grants) || Array.isArray(st.operations)) throw new Error("Invalid grant registry");
+    for (const g of Object.values(st.grants)) {
+      checkId(g.projectId, "project ID");
+      if (typeof g.workspaceDir !== "string" || !path.isAbsolute(g.workspaceDir) || !Number.isSafeInteger(g.revision) || g.revision < 1) throw new Error("Invalid persisted grant");
     }
-    this.#getProtectedPaths = options.getProtectedPaths ?? (() => []);
-    this.#getCoreProtectedPaths = options.getCoreProtectedPaths;
-    this.#getExecutionTrustMode = options.getExecutionTrustMode;
-    this.#state = { version: 1, grants: {}, operations: {} };
-    if (fs.existsSync(this.filePath)) {
-      const state = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as GrantState;
-      if (state.version !== 1 || !state.grants || !state.operations || Array.isArray(state.grants) || Array.isArray(state.operations)) {
-        throw new Error("Invalid project directory grant registry");
-      }
-      for (const grant of Object.values(state.grants)) {
-        validIdentifier(grant.projectId, "project ID");
-        if (typeof grant.workspaceDir !== "string" || !path.isAbsolute(grant.workspaceDir) || !Number.isSafeInteger(grant.revision) || grant.revision < 1) {
-          throw new Error("Invalid persisted project directory grant");
-        }
-      }
-      this.#state = state;
-    }
+    this.#state = st;
   }
 
   protectedPaths(): string[] {
-    if (this.#getExecutionTrustMode?.() === "trusted") {
-      const core = this.#getCoreProtectedPaths ? this.#getCoreProtectedPaths() : [];
-      return [this.privateDirectory, ...core].map(canonicalExecutionPath);
-    }
-    return [...canonicalDefaultProtectedPaths(), ...[this.privateDirectory, ...this.#getProtectedPaths()].map(canonicalExecutionPath)];
+    return this.#getTrust?.() === "trusted"
+      ? [this.privateDirectory, ...(this.#getCore?.() ?? [])].map(canon)
+      : [...canonicalDefaultProtectedPaths(), ...[this.privateDirectory, ...this.#getProt()].map(canon)];
   }
-
-  #assertAllowed(directory: string, granting: boolean, protectedPaths?: readonly string[]): void {
-    const trusted = this.#getExecutionTrustMode?.() === "trusted";
-    if (granting && (directory === path.parse(directory).root || directory === canonicalExecutionPath(os.homedir()))) {
-      throw new Error("Select a project directory, not the filesystem or home root");
+  #activeGrants = () => Object.values(this.#state.grants).filter((g) => !g.revoked);
+  #checkAllowed(dir: string, granting: boolean, prot = this.protectedPaths()) {
+    if (granting && (dir === path.parse(dir).root || dir === canon(os.homedir()))) throw new Error("Cannot select filesystem or home root");
+    if (this.#getTrust?.() !== "trusted" && isPriv(dir)) throw new ProtectedDirError("Overlaps protected application data");
+    const root = path.dirname(this.scratchRoot);
+    if (prot.some((e) => within(dir, e) && !(e !== root && within(root, e) && within(dir, root)))) {
+      throw new ProtectedDirError("Overlaps protected device data");
     }
-    if (!trusted && isApplicationPrivatePath(directory)) throw new ProtectedDirectoryError("Project directory overlaps protected application data");
-    const managedRoot = path.dirname(this.scratchRoot);
-    const activeProtected = protectedPaths ?? this.protectedPaths();
-    if (activeProtected.some((entry) => within(directory, entry) && !(entry !== managedRoot && within(managedRoot, entry) && within(directory, managedRoot)))) {
-      throw new ProtectedDirectoryError("Project directory overlaps protected device data");
-    }
+  }
+  #grant = (projectId: string, workspaceDir: string, directoryId: string, revision: number): ProjectDirectoryGrant =>
+    ({ projectId, workspaceDir, directoryId, revision, scratchRoot: this.scratchRoot, platform: process.platform });
+  #commit(fn: () => void) {
+    const prev = structuredClone(this.#state); fn();
+    try { writePrivateJsonAtomic(this.filePath, this.#state, { pretty: false, fsync: false }); }
+    catch (e) { this.#state = prev; throw e; }
   }
 
   list(directory?: string): ProjectDirectoryListing {
-    const current = absoluteDirectory(directory ?? os.homedir());
-    const activeProtected = this.protectedPaths();
-    this.#assertAllowed(current, false, activeProtected);
-    if (!fs.statSync(current).isDirectory()) throw new Error("Selected path is not a directory");
+    const cur = absDir(directory ?? os.homedir()), prot = this.protectedPaths();
+    this.#checkAllowed(cur, false, prot);
+    if (!fs.statSync(cur).isDirectory()) throw new Error("Path is not a directory");
     const entries: ProjectDirectoryListing["entries"] = [];
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      const candidate = path.join(current, entry.name);
+    for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (!e.isDirectory() && !e.isSymbolicLink()) continue;
+      const cand = path.join(cur, e.name);
       try {
-        const actual = absoluteDirectory(candidate);
-        this.#assertAllowed(actual, false, activeProtected);
-        if (fs.statSync(actual).isDirectory()) entries.push({ name: entry.name, path: candidate });
-      } catch (error) {
-        if (error instanceof ProtectedDirectoryError || error instanceof ProjectDirectoryUnavailableError) continue;
-        const code = (error as NodeJS.ErrnoException).code;
-        if (!code || !["EACCES", "EPERM", "ENOENT", "ELOOP"].includes(code)) throw error;
-      }
+        const real = absDir(cand); this.#checkAllowed(real, false, prot);
+        if (fs.statSync(real).isDirectory()) entries.push({ name: e.name, path: cand });
+      } catch (err) { if (!(err instanceof ProtectedDirError || err instanceof ProjectDirectoryUnavailableError || isUnavail(err))) throw err; }
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
-    const parent = path.dirname(current);
-    return { deviceId: this.#deviceId, path: current, parentPath: parent === current ? null : parent, entries };
+    const parent = path.dirname(cur);
+    return { deviceId: this.#deviceId, path: cur, parentPath: parent === cur ? null : parent, entries };
   }
 
-  authorize(input: AuthorizeDirectoryInput): ProjectDirectoryGrant {
-    validIdentifier(input.projectId, "project ID");
-    validIdentifier(input.operationId, "operation ID");
-    const directory = absoluteDirectory(input.path);
-    this.#assertAllowed(directory, true);
-    const receipt = this.#state.operations[input.operationId];
-    if (receipt) {
-      const current = this.#state.grants[input.projectId];
-      if (receipt.projectId !== input.projectId || receipt.workspaceDir !== directory || current?.revoked || current?.revision !== receipt.revision) {
-        throw new Error("Project authorization operation is stale or belongs to another directory");
-      }
-      this.validate(input.projectId, directory, receipt.revision);
-      return { ...receipt };
+  authorize(i: AuthorizeDirectoryInput): ProjectDirectoryGrant {
+    checkId(i.projectId, "project ID"); checkId(i.operationId, "operation ID");
+    const dir = absDir(i.path), { grants, operations } = this.#state;
+    this.#checkAllowed(dir, true);
+    const rec = operations[i.operationId];
+    if (rec) {
+      const cur = grants[i.projectId];
+      if (rec.projectId !== i.projectId || rec.workspaceDir !== dir || cur?.revoked || cur?.revision !== rec.revision) throw new Error("Operation is stale");
+      this.validate(i.projectId, dir, rec.revision);
+      return { ...rec };
     }
-    if (!fs.existsSync(directory)) {
-      if (!input.create) throw new ProjectDirectoryUnavailableError("Project directory does not exist on the selected device");
-      directoryOperation(() => fs.mkdirSync(directory, { recursive: true }));
+    if (!fs.existsSync(dir)) {
+      if (!i.create) throw new ProjectDirectoryUnavailableError("Directory does not exist");
+      dirOp(() => fs.mkdirSync(dir, { recursive: true }));
     }
-    const actual = directoryOperation(() => fs.realpathSync(directory));
-    this.#assertAllowed(actual, true);
-    const directoryId = directoryIdentity(actual);
-    for (const grant of Object.values(this.#state.grants)) {
-      if (!grant.revoked && grant.projectId !== input.projectId && (grant.directoryId === directoryId || grant.workspaceDir === actual)) {
-        throw new Error("This directory is already associated with another project");
-      }
-    }
-    const previous = this.#state.grants[input.projectId];
-    const revision = input.revision ?? (previous?.revision ?? 0) + 1;
-    if (previous && !previous.revoked && revision === previous.revision && previous.workspaceDir === actual && previous.directoryId !== directoryId) {
-      throw new ProjectDirectoryUnavailableError("Project directory identity changed; authorize it again");
-    }
-    if (previous && !previous.revoked && revision === previous.revision && previous.workspaceDir === actual && previous.directoryId === directoryId) {
-      const grant: ProjectDirectoryGrant = { projectId: input.projectId, workspaceDir: actual, directoryId, revision, scratchRoot: this.scratchRoot, platform: process.platform };
-      const previousState = structuredClone(this.#state);
-      this.#state.operations[input.operationId] = grant;
-      try { this.#save(); } catch (error) { this.#state = previousState; throw error; }
-      return grant;
-    }
-    if (!Number.isSafeInteger(revision) || revision < 1 || (previous && revision <= previous.revision)) {
-      throw new Error("Project directory grant revision must increase");
-    }
-    const grant: ProjectDirectoryGrant = { projectId: input.projectId, workspaceDir: actual, directoryId, revision, scratchRoot: this.scratchRoot, platform: process.platform };
-    const previousState = structuredClone(this.#state);
-    this.#state.grants[input.projectId] = { ...grant, operationId: input.operationId };
-    this.#state.operations[input.operationId] = grant;
-    try { this.#save(); } catch (error) { this.#state = previousState; throw error; }
+    const real = dirOp(() => fs.realpathSync(dir)); this.#checkAllowed(real, true);
+    const directoryId = dirId(real);
+    if (this.#activeGrants().some((g) => g.projectId !== i.projectId && (g.directoryId === directoryId || g.workspaceDir === real))) throw new Error("Directory already associated");
+    const prev = grants[i.projectId], rev = i.revision ?? (prev?.revision ?? 0) + 1;
+    const sameRev = Boolean(prev && !prev.revoked && rev === prev.revision && prev.workspaceDir === real);
+    if (sameRev && prev!.directoryId !== directoryId) throw new ProjectDirectoryUnavailableError("Directory identity changed");
+    if (!sameRev && (!Number.isSafeInteger(rev) || rev < 1 || (prev && rev <= prev.revision))) throw new Error("Grant revision must increase");
+    const grant = this.#grant(i.projectId, real, directoryId, rev);
+    this.#commit(() => { if (!sameRev) this.#state.grants[i.projectId] = { ...grant, operationId: i.operationId }; this.#state.operations[i.operationId] = grant; });
     return { ...grant };
   }
 
   validate(projectId: string, cwd: string, revision?: number): ProjectDirectoryGrant {
-    const grant = this.#state.grants[projectId];
-    if (!grant || grant.revoked) throw new Error("Project directory has not been authorized or was revoked");
-    if (revision !== undefined && grant.revision !== revision) throw new Error("Project directory grant is stale");
-    const actual = absoluteDirectory(cwd);
-    this.#assertAllowed(actual, true);
-    if (!within(actual, grant.workspaceDir)) throw new Error("Project execution scope changed; authorize it again");
-    if (directoryIdentity(grant.workspaceDir) !== grant.directoryId) throw new ProjectDirectoryUnavailableError("Project directory identity changed; authorize it again");
-    return { projectId, workspaceDir: grant.workspaceDir, directoryId: grant.directoryId, revision: grant.revision, scratchRoot: this.scratchRoot, platform: process.platform };
+    const g = this.#state.grants[projectId];
+    if (!g || g.revoked) throw new Error("Project directory unauthorized or revoked");
+    if (revision !== undefined && g.revision !== revision) throw new Error("Grant is stale");
+    const real = absDir(cwd); this.#checkAllowed(real, true);
+    if (!within(real, g.workspaceDir)) throw new Error("Execution scope changed");
+    if (dirId(g.workspaceDir) !== g.directoryId) throw new ProjectDirectoryUnavailableError("Directory identity changed");
+    return this.#grant(projectId, g.workspaceDir, g.directoryId, g.revision);
   }
-
-  validateScratch(directory: string): void {
-    const actual = absoluteDirectory(directory);
-    if (isApplicationPrivatePath(actual)) throw new ProtectedDirectoryError("Worker scratch overlaps protected application data");
-    if (!within(actual, this.scratchRoot)) throw new Error("Worker scratch path is outside this Env's managed scratch directory");
+  validateScratch(dir: string) {
+    const real = absDir(dir);
+    if (isPriv(real)) throw new ProtectedDirError("Scratch overlaps protected data");
+    if (!within(real, this.scratchRoot)) throw new Error("Path outside managed scratch directory");
   }
-
-  assertUnregistered(directory: string): void {
-    const actual = absoluteDirectory(directory);
-    if (Object.values(this.#state.grants).some((grant) => !grant.revoked && (within(actual, grant.workspaceDir) || within(grant.workspaceDir, actual)))) {
-      throw new Error("A registered project directory requires its explicit project authorization");
+  assertUnregistered(dir: string) {
+    const real = absDir(dir);
+    if (this.#activeGrants().some((g) => within(real, g.workspaceDir) || within(g.workspaceDir, real))) {
+      throw new Error("Requires explicit project authorization");
     }
   }
-
-  revoke(projectId: string): void {
-    validIdentifier(projectId, "project ID");
-    const grant = this.#state.grants[projectId];
-    if (grant && !grant.revoked) {
-      const previousState = structuredClone(this.#state);
-      grant.revoked = true;
-      try { this.#save(); } catch (error) { this.#state = previousState; throw error; }
-    }
-  }
-
-  #save(): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const temporary = `${this.filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    try {
-      fs.writeFileSync(temporary, JSON.stringify(this.#state), { mode: 0o600, flag: "wx" });
-      fs.renameSync(temporary, this.filePath);
-    } finally {
-      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
-    }
+  revoke(projectId: string) {
+    checkId(projectId, "project ID");
+    const g = this.#state.grants[projectId];
+    if (g && !g.revoked) this.#commit(() => { g.revoked = true; });
   }
 }

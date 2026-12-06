@@ -3,181 +3,117 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
-import {
-  getPeerConfigPath,
-  readPeerConfig,
-  startDevicePeer,
-} from "./peer.js";
+import { isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
+import { getPeerConfigPath, readPeerConfig, startDevicePeer } from "./peer.js";
 import { activateStagedPeer, pairingFingerprint, stageDevicePeer } from "./peer-config.js";
 import { discoverDevicePeer } from "./peer-runtime-owner.js";
-import { isValidSpkiSha256, type DevicePeerConfig } from "@kulo/protocol";
 
-function flag(args: string[], name: string): string | undefined {
-  const index = args.indexOf(name);
-  return index >= 0 ? args[index + 1] : args.find((argument) => argument.startsWith(`${name}=`))?.slice(name.length + 1);
+const flag = (a: string[], k: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : a.find((x) => x.startsWith(`${k}=`))?.slice(k.length + 1); };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const win = process.platform === "win32";
+
+async function existingPeer(cfg: DevicePeerConfig, ignoreErr = false) {
+  const inst = await discoverDevicePeer(cfg);
+  if (!inst) return null;
+  if (inst.status.error && !ignoreErr) throw new Error(inst.status.error);
+  return { url: inst.url.toString(), origin: inst.url.origin, ready: inst.status.ready === true, pid: inst.status.pid };
 }
 
-async function existingPeer(config: DevicePeerConfig, options: { ignoreReadinessError?: boolean } = {}): Promise<{ url: string; origin: string; ready: boolean; pid: number } | null> {
-  const instance = await discoverDevicePeer(config);
-  if (!instance) return null;
-  const { status } = instance;
-  if (status.error && !options.ignoreReadinessError) throw new Error(status.error);
-  return { url: instance.url.toString(), origin: instance.url.origin, ready: status.ready === true, pid: status.pid };
-}
-
-function openBrowser(url: string): void {
-  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd.exe" : "xdg-open";
-  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-  const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
-  child.on("error", () => { /* Headless devices use the printed URL. */ });
-  child.unref();
-}
-
-function installLauncher(entry: string, configPath: string): string {
-  const directory = process.platform === "win32" ? path.join(os.homedir(), ".kulo", "bin") : path.join(os.homedir(), ".local", "bin");
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const target = path.join(directory, process.platform === "win32" ? "kulo.cmd" : "kulo");
-  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  if (process.platform === "win32") {
-    if ([process.execPath, entry, configPath].some((value) => /["%\r\n]/.test(value))) throw new Error("Kulo 安装路径包含不支持的字符。");
-    fs.writeFileSync(target, `@echo off\r\n"${process.execPath}" "${entry}" open --config "${configPath}" %*\r\n`, { mode: 0o700 });
+function installLauncher(entry: string, cfgPath: string) {
+  const dir = path.join(os.homedir(), win ? ".kulo" : ".local", "bin"), target = path.join(dir, win ? "kulo.cmd" : "kulo");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (win) {
+    if ([process.execPath, entry, cfgPath].some((v) => /["%\r\n]/.test(v))) throw new Error("Kulo 安装路径包含不支持的字符。");
+    fs.writeFileSync(target, `@echo off\r\n"${process.execPath}" "${entry}" open --config "${cfgPath}" %*\r\n`, { mode: 0o700 });
   } else {
-    fs.writeFileSync(target, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(entry)} open --config ${quote(configPath)} "$@"\n`, { mode: 0o700 });
+    const q = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
+    fs.writeFileSync(target, `#!/bin/sh\nexec ${q(process.execPath)} ${q(entry)} open --config ${q(cfgPath)} "$@"\n`, { mode: 0o700 });
     fs.chmodSync(target, 0o700);
   }
   return target;
 }
 
-async function ensureRunning(config: DevicePeerConfig, configPath: string, options: {
-  staged?: string; allowOffline?: boolean; onSpawn?: (child: ChildProcess) => void;
-} = {}): Promise<{ url: string; origin: string }> {
-  const statusOptions = { ignoreReadinessError: options.allowOffline };
-  const existing = await existingPeer(config, statusOptions);
-  if (existing && (existing.ready || options.allowOffline)) return { url: existing.url, origin: existing.origin };
+async function ensureRunning(cfg: DevicePeerConfig, cfgPath: string, o: { staged?: string; allowOffline?: boolean; onSpawn?: (c: ChildProcess) => void } = {}) {
+  const cur = await existingPeer(cfg, o.allowOffline);
+  if (cur && (cur.ready || o.allowOffline)) return cur;
   let started: ChildProcess | undefined;
-  if (!existing) {
-    const logPath = path.join(path.dirname(configPath), "peer.log");
-    const log = fs.openSync(logPath, "a", 0o600);
-    let child;
+  if (!cur) {
+    const log = fs.openSync(path.join(path.dirname(cfgPath), "peer.log"), "a", 0o600);
     try {
-      child = spawn(process.execPath, [fileURLToPath(import.meta.url), "start", "--config", configPath, ...(options.staged ? ["--staged", options.staged] : [])], {
-        detached: true,
-        stdio: options.staged ? ["ignore", log, log, "ipc"] : ["ignore", log, log],
-        windowsHide: true,
-        env: { ...process.env, KULO_PEER_CONFIG: configPath },
+      const c = spawn(process.execPath, [fileURLToPath(import.meta.url), "start", "--config", cfgPath, ...(o.staged ? ["--staged", o.staged] : [])], {
+        detached: true, stdio: o.staged ? ["ignore", log, log, "ipc"] : ["ignore", log, log], windowsHide: true, env: { ...process.env, KULO_PEER_CONFIG: cfgPath },
       });
-      started = child;
-      await new Promise<void>((resolve, reject) => {
-        child!.once("spawn", resolve);
-        child!.once("error", reject);
-      });
-      options.onSpawn?.(child);
-      child.unref();
-    } finally {
-      fs.closeSync(log);
-    }
+      started = c;
+      await new Promise<void>((res, rej) => { c.once("spawn", res).once("error", rej); });
+      o.onSpawn?.(c); c.unref();
+    } finally { fs.closeSync(log); }
   }
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
+  for (const end = Date.now() + 30_000; Date.now() < end;) {
     if (started && (started.exitCode !== null || started.signalCode !== null)) throw new Error("本机设备入口未能启动，请检查端口后用原命令重试。");
-    const peer = await existingPeer(config, statusOptions);
-    if (peer && (peer.ready || options.allowOffline)) return { url: peer.url, origin: peer.origin };
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    const peer = await existingPeer(cfg, o.allowOffline);
+    if (peer && (peer.ready || o.allowOffline)) return peer;
+    await sleep(200);
   }
   throw new Error("尚未连接至主脑，请检查连接后重试。");
 }
 
-async function stopPeer(pid: number): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  try {
-    process.kill(pid, "SIGTERM");
-    while (Date.now() < deadline) {
-      process.kill(pid, 0);
-      await new Promise((resolve) => setTimeout(resolve, 80));
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
-    throw error;
-  }
+async function stopPeer(pid: number) {
+  try { process.kill(pid, "SIGTERM"); for (const end = Date.now() + 5_000; Date.now() < end;) { process.kill(pid, 0); await sleep(80); } }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return; throw e; }
   throw new Error("已有 Kulo 尚未关闭，请关闭后重试。");
 }
 
-async function main(): Promise<void> {
-  const [command = "open", ...args] = process.argv.slice(2);
-  const configPath = path.resolve(flag(args, "--config") ?? getPeerConfigPath());
-  process.env.KULO_PEER_CONFIG = configPath;
-  if (command === "install") {
-    const hubUrl = flag(args, "--hub");
-    const spkiSHA256 = flag(args, "--spki");
-    const inviteToken = flag(args, "--invite") || process.env.KULO_PEER_INVITE;
+async function main() {
+  const [cmd = "open", ...args] = process.argv.slice(2);
+  const cfgPath = path.resolve(flag(args, "--config") ?? getPeerConfigPath()), pidFile = path.join(path.dirname(cfgPath), "peer.pid");
+  process.env.KULO_PEER_CONFIG = cfgPath;
+  if (cmd === "install") {
+    const hubUrl = flag(args, "--hub"), spkiSHA256 = flag(args, "--spki"), inviteToken = flag(args, "--invite") || process.env.KULO_PEER_INVITE;
     delete process.env.KULO_PEER_INVITE;
     if (!hubUrl || !inviteToken) throw new Error("设备接入需要主脑地址和配对凭证。");
-    if ((spkiSHA256 !== undefined || args.includes("--spki")) && !isValidSpkiSha256(spkiSHA256)) {
-      throw new Error("--spki 需要 64 位小写十六进制主脑公钥指纹。");
-    }
-    const oldConfig = readPeerConfig(configPath);
-    const previous = oldConfig ? await existingPeer(oldConfig, { ignoreReadinessError: true }) : null;
-    if (previous) {
-      const pidFile = path.join(path.dirname(configPath), "peer.pid");
-      if (!fs.existsSync(pidFile) || Number(fs.readFileSync(pidFile, "utf8")) !== previous.pid) {
-        throw new Error("该设备客户端由其他 Kulo 入口管理，请先在原客户端断开连接。");
-      }
-    }
-    const input = { hubUrl, inviteToken, spkiSHA256, configPath, rootDir: flag(args, "--root") };
-    const config = await stageDevicePeer(input);
-    const launcher = installLauncher(fileURLToPath(import.meta.url), configPath);
-    if (previous) await stopPeer(previous.pid);
+    if ((spkiSHA256 !== undefined || args.includes("--spki")) && !isValidSpkiSha256(spkiSHA256)) throw new Error("--spki 需要 64 位小写十六进制主脑公钥指纹。");
+    const oldCfg = readPeerConfig(cfgPath), prev = oldCfg ? await existingPeer(oldCfg, true) : null;
+    if (prev && (!fs.existsSync(pidFile) || Number(fs.readFileSync(pidFile, "utf8")) !== prev.pid)) throw new Error("该设备客户端由其他 Kulo 入口管理，请先在原客户端断开连接。");
+    const input = { hubUrl, inviteToken, spkiSHA256, configPath: cfgPath, rootDir: flag(args, "--root") };
+    const cfg = await stageDevicePeer(input), launcher = installLauncher(fileURLToPath(import.meta.url), cfgPath);
+    if (prev) await stopPeer(prev.pid);
     let child: ChildProcess | undefined;
-    let launched: { url: string; origin: string };
     try {
-      launched = await ensureRunning(config, configPath, {
-        staged: pairingFingerprint(input), onSpawn: (started) => { child = started; },
-      });
-      activateStagedPeer(config, configPath);
+      const launched = await ensureRunning(cfg, cfgPath, { staged: pairingFingerprint(input), onSpawn: (s) => { child = s; } });
+      activateStagedPeer(cfg, cfgPath);
       if (child?.connected) child.disconnect();
-    } catch (error) {
+      console.log(`设备已加入主脑。\nKulo: ${launched.origin}\n启动命令: ${launcher}`);
+    } catch (e) {
       if (child?.pid && child.exitCode === null && child.signalCode === null) await stopPeer(child.pid);
-      if (previous && oldConfig) await ensureRunning(oldConfig, configPath, { allowOffline: true });
-      throw error;
+      if (prev && oldCfg) await ensureRunning(oldCfg, cfgPath, { allowOffline: true });
+      throw e;
     }
-    console.log(`设备已加入主脑。\nKulo: ${launched.origin}\n启动命令: ${launcher}`);
     return;
   }
-  const staged = command === "start" ? flag(args, "--staged") : undefined;
+  const staged = cmd === "start" ? flag(args, "--staged") : undefined;
   if (staged && !/^[a-f0-9]{64}$/.test(staged)) throw new Error("无效的暂存配对记录。");
-  const config = readPeerConfig(staged ? path.join(`${configPath}.pending`, staged) : configPath);
-  if (!config) throw new Error("尚未加入主脑，请先运行设备接入命令。");
-  if (command === "start" || command === "run") {
-    let stagingParentExited = false;
-    let stopIfUncommitted: (() => void) | undefined;
-    if (staged && process.connected) process.once("disconnect", () => { stagingParentExited = true; stopIfUncommitted?.(); });
-    const runtime = await startDevicePeer(config, { onLog: (message) => console.log(message) });
-    const pidFile = path.join(path.dirname(configPath), "peer.pid");
+  const cfg = readPeerConfig(staged ? path.join(`${cfgPath}.pending`, staged) : cfgPath);
+  if (!cfg) throw new Error("尚未加入主脑，请先运行设备接入命令。");
+  if (cmd === "start" || cmd === "run") {
+    let gone = false, checkCommit: (() => void) | undefined, closing = false;
+    if (staged && process.connected) process.once("disconnect", () => { gone = true; checkCommit?.(); });
+    const rt = await startDevicePeer(cfg, { onLog: (m) => console.log(m) });
     fs.writeFileSync(pidFile, String(process.pid), { mode: 0o600 });
-    let closing = false;
     const close = async () => {
-      if (closing) return;
-      closing = true;
-      await runtime.close();
-      if (fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8") === String(process.pid)) fs.rmSync(pidFile);
+      if (closing) return; closing = true;
+      await rt.close();
+      try { if (fs.readFileSync(pidFile, "utf8") === String(process.pid)) fs.rmSync(pidFile); } catch {}
     };
-    process.once("SIGINT", () => { void close().then(() => process.exit(0)); });
-    process.once("SIGTERM", () => { void close().then(() => process.exit(0)); });
-    stopIfUncommitted = () => {
-      const active = readPeerConfig(configPath);
-      if (active?.deviceId !== config.deviceId || active.clientToken !== config.clientToken) void close().then(() => process.exit(1));
-    };
-    if (stagingParentExited) stopIfUncommitted();
-    console.log(`Kulo: ${runtime.url}`);
+    for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => { void close().then(() => process.exit(0)); });
+    checkCommit = () => { const c = readPeerConfig(cfgPath); if (c?.deviceId !== cfg.deviceId || c.clientToken !== cfg.clientToken) void close().then(() => process.exit(1)); };
+    if (gone) checkCommit();
+    console.log(`Kulo: ${rt.url}`);
     return;
   }
-  if (command !== "open") throw new Error(`未知的设备命令: ${command}`);
-  const launched = await ensureRunning(config, configPath, { allowOffline: true });
+  if (cmd !== "open") throw new Error(`未知的设备命令: ${cmd}`);
+  const launched = await ensureRunning(cfg, cfgPath, { allowOffline: true });
   console.log(`Kulo: ${launched.origin}`);
-  openBrowser(launched.url);
+  spawn(process.platform === "darwin" ? "open" : win ? "cmd.exe" : "xdg-open", win ? ["/c", "start", "", launched.url] : [launched.url], { detached: true, stdio: "ignore", windowsHide: true }).on("error", () => {}).unref();
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : "设备接入失败。");
-  process.exitCode = 1;
-});
+main().catch((e: unknown) => { console.error(e instanceof Error ? e.message : "设备接入失败。"); process.exitCode = 1; });
