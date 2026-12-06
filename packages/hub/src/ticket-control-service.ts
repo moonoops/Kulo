@@ -116,7 +116,7 @@ export class TicketControlService {
     return this.#card(t);
   }
 
-  retryTicket(ticketId: string, ctx: Context = BG, commandId?: string, supplied?: DR.DeliveryIntent) {
+  async retryTicket(ticketId: string, ctx: Context = BG, commandId?: string, supplied?: DR.DeliveryIntent) {
     const intent = supplied ?? DR.clientDeliveryIntent({ type: "ticket.retry", ticketId, commandId });
     return this.#deliver(ticketId, intent, ctx, () => this.#steerTicket({
       commandId: commandId?.trim() || `retry-${ticketId}-${Date.now()}`, ticketId, resetRecovery: true, internalResume: true,
@@ -124,7 +124,7 @@ export class TicketControlService {
     }, ctx, intent), (r) => this.receiptTicket(r, ctx));
   }
 
-  steerTicket(p: SteerTicketInput, ctx: Context = BG, supplied?: DR.DeliveryIntent) {
+  async steerTicket(p: SteerTicketInput, ctx: Context = BG, supplied?: DR.DeliveryIntent) {
     DR.assertValidReplyReference(p.replyTo);
     const intent = supplied ?? DR.clientDeliveryIntent(compact({
       type: "ticket.steer" as const, ticketId: p.ticketId, commandId: p.commandId, text: p.text,
@@ -355,7 +355,7 @@ export class TicketControlService {
     return res.card;
   }
 
-  stopTicket(ticketId: string, reason: string | undefined, ctx: Context = BG, cmdOrOrigin?: string | StopTicketOrigin, originArg?: StopTicketOrigin, supplied?: DR.DeliveryIntent) {
+  async stopTicket(ticketId: string, reason: string | undefined, ctx: Context = BG, cmdOrOrigin?: string | StopTicketOrigin, originArg?: StopTicketOrigin, supplied?: DR.DeliveryIntent) {
     const commandId = typeof cmdOrOrigin === "string" ? cmdOrOrigin : undefined;
     const origin = cmdOrOrigin && typeof cmdOrOrigin === "object" ? cmdOrOrigin : originArg;
     const intent = supplied ?? DR.clientDeliveryIntent({ type: "ticket.stop", ticketId, commandId, reason });
@@ -568,7 +568,7 @@ export class TicketControlService {
     return card;
   }
 
-  stopScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
+  async stopScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
     return this.#deliver(ticketId, intent, ctx, async (r) => {
       const t = (await this.#snap(ctx))?.tickets[ticketId];
       if (!t?.schedule || (t.schedule.deletedAt !== undefined && r?.phase !== "admitted")) fail(404, "schedule_not_found", "定时任务不存在。");
@@ -580,7 +580,7 @@ export class TicketControlService {
     }, (r) => this.#replayStop(r, ctx));
   }
 
-  deleteScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
+  async deleteScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
     return this.#deliver(ticketId, intent, ctx, async (r) => {
       const t = (await this.#snap(ctx))?.tickets[ticketId];
       if (!t?.schedule) fail(404, "schedule_not_found", "定时任务不存在。");

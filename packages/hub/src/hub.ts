@@ -237,11 +237,11 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     if (!this._rt.acceptingNewWork || this._rt.closed) throw new ProjectError(503, "hub_unavailable", "中枢当前不可执行主对话归档，请稍后重试。");
     return this._rt.mainArchive.archiveMainConversation(inp, c);
   }
-  retryTicket(id: string, c = BG, cmdId?: string, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.retryTicket(id, c, cmdId, intent); }
-  resumeTicketWithOverride(id: string, inp: P.TicketResumeOverrideRequest, c = BG, pid = "local") { return this._rt.ticketQuotaResume.resumeWithOverride(id, inp, c, pid); }
+  async retryTicket(id: string, c = BG, cmdId?: string, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.retryTicket(id, c, cmdId, intent); }
+  async resumeTicketWithOverride(id: string, inp: P.TicketResumeOverrideRequest, c = BG, pid = "local") { return this._rt.ticketQuotaResume.resumeWithOverride(id, inp, c, pid); }
   async listScheduledTasks(c = BG) { return (await this.getBoardSnapshot(c)).tickets.filter((t) => t.schedule && t.schedule.deletedAt === undefined); }
-  stopScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.stopScheduledTask(id, c, intent); }
-  deleteScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.deleteScheduledTask(id, c, intent); }
+  async stopScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.stopScheduledTask(id, c, intent); }
+  async deleteScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.deleteScheduledTask(id, c, intent); }
   getCurrentTicketBoard() {
     if (this._rt.closed) throw new Error("Hub is closed");
     this._refreshTicketState();

@@ -99,12 +99,12 @@ export class HubRuntime {
   #redact(t: string) { return this.connectionManager.redact(t); }
 
   getSettingsView() { return Settings.toPublicSettingsView(this._liveSettings, this._rt.defaultIdentityDir); }
-  mediaSource(cid: number) { return this._rt.mediaDelivery.mediaSource(cid); }
+  async mediaSource(cid: number) { return this._rt.mediaDelivery.mediaSource(cid); }
   async skillAudience(cid: number): Promise<P.SkillAudience> {
     if (isActiveSettingsConversation(cid, await this.harness.snapshot(SettingsAssistantDoc, BG))) return "settings";
     return (await this.mediaSource(cid)).ticketId ? "worker" : "chat";
   }
-  patchTopic(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null }, c = BG) {
+  async patchTopic(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null }, c = BG) {
     return this._rt.topics.patchTopic(id, patch, c);
   }
   async sendUserMessage(content: string, opts: MessageSubmissionOptions = {}, c = BG) {
@@ -113,24 +113,24 @@ export class HubRuntime {
     }
     return this._rt.chat.sendUserMessage(content, opts, c);
   }
-  dispatchTicket(p: DispatchTicketParams, c = BG) { return this._rt.ticketDispatch.dispatchTicket(p, c); }
-  dispatchTicketForModel(p: DispatchTicketParams, c = BG) { return this._rt.ticketDispatch.dispatchTicketForModel(p, c); }
-  steerTicket(p: SteerTicketParams, c = BG, i?: DeliveryIntent) { return this._rt.ticketControl.steerTicket(p, c, i); }
-  stopTicket(
+  async dispatchTicket(p: DispatchTicketParams, c = BG) { return this._rt.ticketDispatch.dispatchTicket(p, c); }
+  async dispatchTicketForModel(p: DispatchTicketParams, c = BG) { return this._rt.ticketDispatch.dispatchTicketForModel(p, c); }
+  async steerTicket(p: SteerTicketParams, c = BG, i?: DeliveryIntent) { return this._rt.ticketControl.steerTicket(p, c, i); }
+  async stopTicket(
     id: string, reason: string | undefined, c = BG,
     cmdOrOrigin?: string | { conversationId: number; toolTaskId: number },
     origin?: { conversationId: number; toolTaskId: number }, i?: DeliveryIntent,
   ) {
     return this._rt.ticketControl.stopTicket(id, reason, c, cmdOrOrigin, origin, i);
   }
-  closeTicket(p: CloseTicketParams, c = BG, i?: DeliveryIntent) { return this._rt.ticketControl.closeTicket(p, c, i); }
-  inspectWorker(id: string, c = BG) { return this._rt.ticketInspection.inspectWorker(id, c); }
-  respondExternalAgentPermission(tid: string, pid: string, cid: string, ep: number, c = BG) {
+  async closeTicket(p: CloseTicketParams, c = BG, i?: DeliveryIntent) { return this._rt.ticketControl.closeTicket(p, c, i); }
+  async inspectWorker(id: string, c = BG) { return this._rt.ticketInspection.inspectWorker(id, c); }
+  async respondExternalAgentPermission(tid: string, pid: string, cid: string, ep: number, c = BG) {
     return this._rt.externalRuntime.respondPermission(tid, pid, cid, ep, c);
   }
-  inspectStagedDiff(tid: string, fp?: string, c = BG) { return this._rt.stagedApply.inspectStagedDiff(tid, fp, c); }
-  applyStagedChanges(p: ApplyStagedChangesParams, c = BG) { return this._rt.stagedApply.applyStagedChanges(p, c); }
-  resolveComputerHandoff(tid: string, act: "done" | "cancel" | "expired", man?: string, c = BG) {
+  async inspectStagedDiff(tid: string, fp?: string, c = BG) { return this._rt.stagedApply.inspectStagedDiff(tid, fp, c); }
+  async applyStagedChanges(p: ApplyStagedChangesParams, c = BG) { return this._rt.stagedApply.applyStagedChanges(p, c); }
+  async resolveComputerHandoff(tid: string, act: "done" | "cancel" | "expired", man?: string, c = BG) {
     return this._rt.computer.resolveComputerHandoff(tid, act, man, c);
   }
   async getBoardSnapshot(c = BG) {
@@ -700,13 +700,13 @@ export class HubRuntime {
     if (!this._rt.providerManager) throw new Error(msg);
     return this._rt.providerManager;
   }
-  discoverProviderModels(req: P.DiscoverModelsRequest) {
+  async discoverProviderModels(req: P.DiscoverModelsRequest) {
     return this._requireProviderManager("Current Models instance does not manage providers").discoverModels(req);
   }
-  resolveModelMetadata(req: P.ResolveModelMetadataRequest) {
+  async resolveModelMetadata(req: P.ResolveModelMetadataRequest) {
     return this._requireProviderManager("Current Models instance does not manage providers").resolveModelMetadata(req);
   }
-  probeModel(draft?: P.ModelProbeRequest, signal?: AbortSignal): Promise<P.ModelProbeResult> { return probeHubModel(this, draft, signal); }
+  async probeModel(draft?: P.ModelProbeRequest, signal?: AbortSignal): Promise<P.ModelProbeResult> { return probeHubModel(this, draft, signal); }
   _emitAssistantItems(rev: number, items: P.AssistantItemView[]) {
     const active = selectActiveAssistantItems(items, Date.now());
     this.#emit((l) => l.onAssistantItems?.(rev, active));

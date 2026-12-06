@@ -156,8 +156,8 @@ describe("Hub push routing", () => {
     h.store.updateDeviceState("phone", { pendingBadgeCount: 97 });
     for (const kind of ["reply_completed", "attention_required", "run_failed", "assistant_alert"] as const) {
       h.notify({ kind, id: "notice-" + kind, urgency: kind === "assistant_alert" ? "high" : "normal" });
+      await h.flush();
     }
-    await h.flush();
     const sent = h.alerts();
     expect([sent.map((p) => p.wire.badge), sent.map((p) => p.wire.urgent)]).toEqual([[98, 99, 99, 99], [false, true, false, true]]);
     const key = e2eeKey("phone");
