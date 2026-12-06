@@ -1,225 +1,90 @@
 import readline from "node:readline";
 import WebSocket from "ws";
 import { createPinnedWebSocket } from "@kulo/env";
-import type {
-  ChatDisplayItem,
-  ClientToHubMessage,
-  EnvNodeDescriptor,
-  HubToClientMessage,
-  SlotSummary,
-  TicketCardView,
-} from "@kulo/protocol";
+import type { ChatDisplayItem, ClientToHubMessage, EnvNodeDescriptor, HubToClientMessage, SlotSummary, TicketCardView } from "@kulo/protocol";
 
-export interface TuiChatOptions {
-  wsUrl: string;
-  authToken?: string;
-  spkiSHA256?: string;
-  onExit?: () => Promise<void> | void;
-}
+export interface TuiChatOptions { wsUrl: string; authToken?: string; spkiSHA256?: string; onExit?: () => Promise<void> | void }
 
-export async function runTuiChatClient(options: TuiChatOptions): Promise<void> {
-  const headers = options.authToken ? { Authorization: `Bearer ${options.authToken}` } : undefined;
-  const ws = options.spkiSHA256 !== undefined && new URL(options.wsUrl).protocol === "wss:"
-    ? createPinnedWebSocket(options.wsUrl, { expectedSpkiSHA256: options.spkiSHA256, headers })
-    : new WebSocket(options.wsUrl, { headers, followRedirects: false });
-  let printedUpToId = 0;
-  let rootConversationId: number | undefined;
-  let latestTickets: TicketCardView[] = [];
-  let latestSlots: SlotSummary | null = null;
-  let latestEnvs: EnvNodeDescriptor[] = [];
+export async function runTuiChatClient(opts: TuiChatOptions): Promise<void> {
+  const headers = opts.authToken ? { Authorization: `Bearer ${opts.authToken}` } : undefined;
+  const ws = opts.spkiSHA256 !== undefined && new URL(opts.wsUrl).protocol === "wss:"
+    ? createPinnedWebSocket(opts.wsUrl, { expectedSpkiSHA256: opts.spkiSHA256, headers })
+    : new WebSocket(opts.wsUrl, { headers, followRedirects: false });
+  let lastId = 0, rootId: number | undefined, slots: SlotSummary | null = null;
+  let tickets: TicketCardView[] = [], envs: EnvNodeDescriptor[] = [];
 
-  await new Promise<void>((resolve, reject) => {
-    ws.once("open", () => resolve());
-    ws.once("error", reject);
-  });
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    prompt: "\x1b[36mkulo>\x1b[0m ",
-  });
-
-  const printLineAbovePrompt = (line: string) => {
-    readline.clearLine(process.stdout, 0);
-    readline.cursorTo(process.stdout, 0);
-    process.stdout.write(`${line}\n`);
-    rl.prompt(true);
+  await new Promise<void>((res, rej) => { ws.once("open", () => res()); ws.once("error", rej); });
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: "\x1b[36mkulo>\x1b[0m " });
+  const print = (line: string) => {
+    readline.clearLine(process.stdout, 0); readline.cursorTo(process.stdout, 0);
+    process.stdout.write(`${line}\n`); rl.prompt(true);
   };
-
-  const renderNewMessages = (messages: ChatDisplayItem[], initial = false) => {
-    for (const msg of messages) {
-      if (msg.id <= printedUpToId) continue;
-      printedUpToId = msg.id;
-      if (initial && msg.role === "user") {
-        printLineAbovePrompt(`\x1b[90m[你] ${msg.text}\x1b[0m`);
-      } else if (msg.role === "assistant") {
-        if (msg.toolCalls?.length) {
-          const names = msg.toolCalls.map((t) => t.name).join(", ");
-          printLineAbovePrompt(`\x1b[90m  ↳ 调用工具: ${names}\x1b[0m`);
-        }
-        if (msg.text) {
-          printLineAbovePrompt(`\x1b[32mKulo:\x1b[0m ${msg.text}`);
-        }
-      } else if (msg.role === "relay") {
-        printLineAbovePrompt(`\x1b[33m⚡ 后台回执: ${msg.text}\x1b[0m`);
-      }
+  const syncRoot = (next: number | undefined, announce: boolean): boolean => {
+    if (next === undefined) return true;
+    if (rootId !== undefined && next !== rootId) {
+      if (!announce && next < rootId) return false;
+      lastId = 0;
+      if (announce) print("\x1b[36m[系统] 主对话已归档并开启新对话。\x1b[0m");
+    }
+    rootId = next;
+    return true;
+  };
+  const render = (items: ChatDisplayItem[], init = false) => {
+    for (const m of items) {
+      if (m.id <= lastId) continue;
+      lastId = m.id;
+      if (init && m.role === "user") print(`\x1b[90m[你] ${m.text}\x1b[0m`);
+      else if (m.role === "assistant") {
+        if (m.toolCalls?.length) print(`\x1b[90m  ↳ 调用工具: ${m.toolCalls.map((t) => t.name).join(", ")}\x1b[0m`);
+        if (m.text) print(`\x1b[32mKulo:\x1b[0m ${m.text}`);
+      } else if (m.role === "relay") print(`\x1b[33m⚡ 后台回执: ${m.text}\x1b[0m`);
     }
   };
+  const rootOf = (ts: ReadonlyArray<{ id: string; conversationId?: number }>) => ts.find((t) => t.id === "root")?.conversationId;
 
   ws.on("message", (raw) => {
     let msg: HubToClientMessage;
-    try {
-      msg = JSON.parse(raw.toString("utf8")) as HubToClientMessage;
-    } catch {
-      return;
-    }
-
+    try { msg = JSON.parse(raw.toString("utf8")) as HubToClientMessage; } catch { return; }
     if (msg.type === "hub.snapshot") {
-      const nextRootConvId =
-        msg.activeConversationId ?? msg.topics.find((t) => t.id === "root")?.conversationId;
-      if (nextRootConvId !== undefined && rootConversationId !== undefined && nextRootConvId !== rootConversationId) {
-        printedUpToId = 0;
-        printLineAbovePrompt("\x1b[36m[系统] 主对话已归档并开启新对话。\x1b[0m");
-      }
-      if (nextRootConvId !== undefined) rootConversationId = nextRootConvId;
-      latestTickets = msg.tickets;
-      latestSlots = msg.slots;
-      latestEnvs = msg.envs;
-      renderNewMessages(msg.messages, true);
-    } else if (msg.type === "hub.topics") {
-      const nextRootConvId = msg.topics.find((t) => t.id === "root")?.conversationId;
-      if (nextRootConvId !== undefined && rootConversationId !== undefined && nextRootConvId !== rootConversationId) {
-        rootConversationId = nextRootConvId;
-        printedUpToId = 0;
-        printLineAbovePrompt("\x1b[36m[系统] 主对话已归档并开启新对话。\x1b[0m");
-      } else if (nextRootConvId !== undefined) {
-        rootConversationId = nextRootConvId;
-      }
-    } else if (msg.type === "hub.messages") {
-      if (msg.conversationId !== undefined && rootConversationId !== undefined && msg.conversationId !== rootConversationId) {
-        if (msg.conversationId < rootConversationId) return;
-        rootConversationId = msg.conversationId;
-        printedUpToId = 0;
-      }
-      renderNewMessages(msg.messages, false);
-    } else if (msg.type === "hub.tickets") {
-      latestTickets = msg.tickets;
-      latestSlots = msg.slots;
-    } else if (msg.type === "hub.envs") {
-      latestEnvs = msg.envs;
-    } else if (msg.type === "hub.error") {
-      printLineAbovePrompt(`\x1b[31m[错误] ${msg.message}\x1b[0m`);
-    }
+      syncRoot(msg.activeConversationId ?? rootOf(msg.topics), true);
+      ({ tickets, slots, envs } = msg); render(msg.messages, true);
+    } else if (msg.type === "hub.topics") syncRoot(rootOf(msg.topics), true);
+    else if (msg.type === "hub.messages") { if (syncRoot(msg.conversationId, false)) render(msg.messages); }
+    else if (msg.type === "hub.tickets") ({ tickets, slots } = msg);
+    else if (msg.type === "hub.envs") envs = msg.envs;
+    else if (msg.type === "hub.error") print(`\x1b[31m[错误] ${msg.message}\x1b[0m`);
   });
 
-  const send = (payload: ClientToHubMessage) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
-  };
-
-  process.stdout.write(
-    "\n\x1b[1m已连接 Kulo 准全双工终端\x1b[0m（输入内容直接对话；命令: /tickets, /envs, /steer <ID> <内容>, /stop <ID>, /quit）\n\n",
-  );
+  const send = (p: ClientToHubMessage) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(p)); };
+  const ref = () => (rootId !== undefined ? { expectedConversationId: rootId } : {});
+  process.stdout.write("\n\x1b[1m已连接 Kulo 准全双工终端\x1b[0m（命令: /tickets, /envs, /steer <ID> <内容>, /stop <ID>, /quit）\n\n");
   rl.prompt();
 
-  rl.on("line", async (rawLine) => {
-    const line = rawLine.trim();
-    if (!line) {
-      rl.prompt();
-      return;
-    }
-
-    if (line === "/quit" || line === "/exit") {
-      rl.close();
-      ws.close();
-      await options.onExit?.();
-      process.exit(0);
-    }
-
+  rl.on("line", async (raw) => {
+    const line = raw.trim();
+    if (!line) return rl.prompt();
+    if (line === "/quit" || line === "/exit") { rl.close(); ws.close(); await opts.onExit?.(); process.exit(0); }
     if (line === "/tickets") {
-      if (latestSlots) {
-        console.log(
-          `\nWorker 并发占用: ${latestSlots.used}/${latestSlots.max} | 排队 ${latestSlots.queuedCount}`,
-        );
-      }
-      if (latestTickets.length === 0) {
-        console.log("当前 Kulo's table 暂无工单。\n");
-      } else {
-        for (const t of latestTickets) {
-          const note =
-            t.latestReport?.question
-              ? `⚠️ 待确认: ${t.latestReport.question}`
-              : t.latestReport?.summary ?? t.userSummary ?? "";
-          console.log(
-            `  • [${t.id}] (${t.status}) ${t.title} — ${t.roleLabel} @ ${t.envId} ${note ? `| ${note}` : ""}`,
-          );
-        }
-        console.log("");
-      }
-      rl.prompt();
-      return;
-    }
-
-    if (line === "/envs") {
-      console.log("\n已注册 kulo-env 执行节点:");
-      for (const e of latestEnvs) {
-        console.log(
-          `  • ${e.id} (${e.online ? "online" : "offline"}) — ${e.name} [${e.platform}/${e.arch}] root=${e.rootDir}`,
-        );
-      }
-      console.log("");
-      rl.prompt();
-      return;
-    }
-
-    if (line.startsWith("/steer ")) {
-      const rest = line.slice("/steer ".length).trim();
-      const sp = rest.indexOf(" ");
-      if (sp <= 0) {
-        console.log("用法: /steer <ticketId> <补充引导内容>");
-      } else {
+      if (slots) console.log(`\nWorker 并发: ${slots.used}/${slots.max} | 排队 ${slots.queuedCount}`);
+      console.log(!tickets.length ? "暂无工单。\n" : tickets.map((t) => {
+        const note = t.latestReport?.question ? `⚠️ 待确认: ${t.latestReport.question}` : t.latestReport?.summary ?? t.userSummary ?? "";
+        return `  • [${t.id}] (${t.status}) ${t.title} — ${t.roleLabel} @ ${t.envId}${note ? ` | ${note}` : ""}`;
+      }).join("\n") + "\n");
+    } else if (line === "/envs") {
+      console.log("\n已注册节点:\n" + envs.map((e) => `  • ${e.id} (${e.online ? "online" : "offline"}) — ${e.name} [${e.platform}/${e.arch}] root=${e.rootDir}`).join("\n") + "\n");
+    } else if (line.startsWith("/steer ")) {
+      const rest = line.slice(7).trim(), sp = rest.indexOf(" ");
+      if (sp <= 0) console.log("用法: /steer <ticketId> <补充引导内容>");
+      else {
         const ticketId = rest.slice(0, sp).trim();
-        const text = rest.slice(sp + 1).trim();
-        send({
-          type: "ticket.steer",
-          ticketId,
-          text,
-          commandId: `cli-steer-${Date.now()}`,
-        });
+        send({ type: "ticket.steer", ticketId, text: rest.slice(sp + 1).trim(), commandId: `cli-steer-${Date.now()}` });
         console.log(`已向 ${ticketId} 发送步间引导。`);
       }
-      rl.prompt();
-      return;
-    }
-
-    if (line.startsWith("/stop ")) {
-      const ticketId = line.slice("/stop ".length).trim();
-      if (ticketId) {
-        send({ type: "ticket.stop", ticketId, reason: "Stopped from CLI" });
-        console.log(`已发送急停指令: ${ticketId}`);
-      }
-      rl.prompt();
-      return;
-    }
-
-    if (line === "/abort") {
-      send({
-        type: "chat.abort",
-        topicId: "root",
-        ...(rootConversationId !== undefined ? { expectedConversationId: rootConversationId } : {}),
-      });
-      rl.prompt();
-      return;
-    }
-
-    send({
-      type: "chat.send",
-      topicId: "root",
-      content: line,
-      requestId: `cli-${Date.now()}`,
-      ...(rootConversationId !== undefined ? { expectedConversationId: rootConversationId } : {}),
-    });
+    } else if (line.startsWith("/stop ")) {
+      const ticketId = line.slice(6).trim();
+      if (ticketId) { send({ type: "ticket.stop", ticketId, reason: "Stopped from CLI" }); console.log(`已发送急停指令: ${ticketId}`); }
+    } else if (line === "/abort") send({ type: "chat.abort", topicId: "root", ...ref() });
+    else send({ type: "chat.send", topicId: "root", content: line, requestId: `cli-${Date.now()}`, ...ref() });
     rl.prompt();
   });
 }

@@ -1,74 +1,106 @@
 #!/usr/bin/env node
-import path from "node:path";
+import fs from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
+import { parseArgs, promisify } from "node:util";
 import { RecoveryManager } from "./manager.js";
-import { RecoveryError, redact } from "./files.js";
-import { recoverCustomizationExecutions } from "./customization-executions.js";
-import { bundledCustomizationCleanup } from "./cleanup-runtime.js";
+import {
+  fail, HASH_RE, isPlainFile, isStr, readJson, recoverCustomizationExecutions,
+  RecoveryError, redact, sha256, withReadFd,
+} from "./manifest.js";
 
-const HELP = "kulo-rescue <inspect|versions|rollback|export|gc|safe-mode|cleanup> --data-dir <absolute-directory> [--json]\n";
+const runExec = promisify(execFile), BIN = "macos-worker-cleanup";
+const HELP = "kulo-rescue <inspect|versions|rollback|export|gc|safe-mode|cleanup> --data-dir <dir> [--json]\n";
+const META_KEYS = new Set(["formatVersion", "file", "sha256"]), SCOPE_RE = /^[a-z0-9.-]{24,160}$/;
+const STR_OPTS = ["data-dir", "release", "output", "shell-version"] as const;
+const CLI_OPTS = {
+  help: { type: "boolean" as const, short: "h" }, json: { type: "boolean" as const }, apply: { type: "boolean" as const },
+  ...Object.fromEntries(STR_OPTS.map((k) => [k, { type: "string" as const }])),
+};
+
+function bundledCleanup(): (scope: { marker: string; negative: string }) => Promise<void> {
+  if (process.platform !== "darwin") fail("cleanup_runtime_unavailable", "无独立清理组件。");
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const metaFile = join(dir, "kulo-cleanup-runtime.json"), bin = join(dir, BIN);
+  if (!fs.existsSync(metaFile) || !fs.existsSync(bin)) fail("cleanup_runtime_unavailable", "缺少清理组件。");
+  function invalid(msg = "清理清单无效。"): never { fail("cleanup_runtime_invalid", msg); }
+  let raw: unknown;
+  try { raw = readJson(metaFile, 4096); } catch { invalid(); }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid();
+  const meta = raw as Record<string, unknown>;
+  if (Object.keys(meta).some((k) => !META_KEYS.has(k)) || meta.formatVersion !== 1 || meta.file !== BIN || !isStr(meta.sha256, HASH_RE)) invalid();
+  const st = fs.lstatSync(bin);
+  if (!isPlainFile(st) || st.size <= 0 || st.size > 4 * 1024 * 1024 || !(st.mode & 0o111)) invalid("清理组件无效。");
+  withReadFd(bin, (fd, op) => {
+    if (!op.isFile() || op.ino !== st.ino || op.dev !== st.dev || op.size !== st.size || sha256(fs.readFileSync(fd)) !== meta.sha256) invalid("摘要不一致。");
+  });
+  return async ({ marker, negative }) => {
+    if (!SCOPE_RE.test(marker) || !SCOPE_RE.test(negative) || marker === negative) fail("invalid_cleanup_scope", "清理范围无效。");
+    try {
+      await runExec(bin, ["--cleanup", marker, negative], {
+        cwd: dir, env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, encoding: "utf8", timeout: 10_000, maxBuffer: 4096, windowsHide: true,
+      });
+    } catch { fail("customization_cleanup_failed", "清理失败。"); }
+  };
+}
 
 export async function runRecoveryCli(args: readonly string[]): Promise<{ exitCode: number; output: string }> {
   try {
-    const flags = new Map<string, string>();
-    const positional: string[] = [];
-    let json = false;
-    let apply = false;
-    let exitCode = 0;
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i]!;
-      if (arg === "--help" || arg === "-h") return { exitCode: 0, output: HELP };
-      if (arg === "--json") json = true;
-      else if (arg === "--apply") apply = true;
-      else if (["--data-dir", "--release", "--output", "--shell-version"].includes(arg)) {
-        const value = args[++i];
-        if (!value || value.startsWith("--")) throw new RecoveryError("invalid_arguments", "命令参数不完整。");
-        flags.set(arg, value);
-      } else if (arg.startsWith("--data-dir=")) flags.set("--data-dir", arg.slice("--data-dir=".length));
-      else if (arg.startsWith("-")) throw new RecoveryError("invalid_arguments", "不支持此命令参数。");
-      else positional.push(arg);
-    }
-    const command = positional[0] ?? "inspect";
-    if (!["inspect", "versions", "rollback", "export", "gc", "safe-mode", "cleanup", "help"].includes(command) || positional.length > 1) throw new RecoveryError("invalid_arguments", "恢复命令无效。");
-    if (command === "help") return { exitCode: 0, output: HELP };
-    const dataDir = flags.get("--data-dir") ?? process.env.KULO_DESKTOP_DATA_DIR;
-    if (!dataDir) throw new RecoveryError("missing_data_directory", "请指定此 Kulo 实例的数据目录。");
-    let manager = new RecoveryManager(dataDir);
-    const initial = await manager.inspect();
-    const baseline = initial.baseline?.manifest ?? initial.current?.manifest;
-    manager = new RecoveryManager(dataDir, {
-      shellVersion: flags.get("--shell-version") ?? baseline?.shellVersion ?? "1",
-      protocolVersion: baseline?.protocolVersion ?? 1,
-      dataVersion: baseline?.dataVersion ?? 3,
+    let parsed: ReturnType<typeof parseArgs>;
+    try { parsed = parseArgs({ args: [...args], strict: true, allowPositionals: true, options: CLI_OPTS }); }
+    catch { return fail("invalid_arguments", "参数无效。"); }
+    const v = parsed.values;
+    if (v.help) return { exitCode: 0, output: HELP };
+    const [dataDirOpt, releaseOpt, outputOpt, shellVer] = STR_OPTS.map((k) => {
+      const val = v[k];
+      if (typeof val === "string" && (!val || val.startsWith("--"))) fail("invalid_arguments", "参数不完整。");
+      return typeof val === "string" ? val : undefined;
     });
-    const inspection = await manager.inspect();
-    let result: unknown;
-    if (command === "inspect") result = inspection;
-    else if (command === "versions") result = { current: inspection.current?.id ?? null, pending: inspection.pending?.id ?? null, history: inspection.history.map((record) => record.id), releases: inspection.releases, warnings: inspection.warnings };
-    else if (command === "rollback") result = { restored: (await manager.rollback(flags.get("--release"))).id, restartRequired: true };
-    else if (command === "safe-mode") {
-      if (!inspection.baseline) throw new RecoveryError("no_baseline", "没有已登记的基础恢复版本。");
-      result = { restored: (await manager.rollback(inspection.baseline.id)).id, restartRequired: true, mode: "baseline" };
-    } else if (command === "cleanup") {
-      const cleaned = await manager.withOfflineMaintenance(async () => {
-        const cleanup = bundledCustomizationCleanup();
-        return recoverCustomizationExecutions({ dataDir: manager.dataDir, cleanup });
-      });
-      result = cleaned;
-      if (cleaned.pending.length) exitCode = 1;
-    } else if (command === "gc") result = await manager.gc({ dryRun: !apply });
-    else result = await manager.exportDiagnostics(flags.get("--output"));
-    if (json) return { exitCode, output: JSON.stringify(result) + "\n" };
-    return { exitCode, output: JSON.stringify(result, null, 2) + "\n" };
-  } catch (error) {
-    const code = error instanceof RecoveryError ? error.code : "recovery_failed";
-    const message = redact(error instanceof Error ? error.message : "恢复操作未完成。");
-    return { exitCode: 1, output: JSON.stringify({ error: { code, message } }) + "\n" };
+    const cmd = parsed.positionals[0] ?? "inspect";
+    if (cmd === "help" && parsed.positionals.length <= 1) return { exitCode: 0, output: HELP };
+    if (parsed.positionals.length > 1) fail("invalid_arguments", "命令无效。");
+    const dataDir = dataDirOpt ?? process.env.KULO_DESKTOP_DATA_DIR;
+    if (!dataDir) fail("missing_data_directory", "请指定数据目录。");
+    const init = await new RecoveryManager(dataDir).inspect(), base = init.baseline?.manifest ?? init.current?.manifest;
+    const mgr = new RecoveryManager(dataDir, {
+      shellVersion: shellVer ?? base?.shellVersion,
+      protocolVersion: base?.protocolVersion,
+      dataVersion: base?.dataVersion,
+    });
+    const insp = await mgr.inspect();
+    let exitCode = 0;
+    const cmds: Record<string, () => Promise<unknown>> = {
+      inspect: async () => insp,
+      versions: async () => ({
+        current: insp.current?.id ?? null, pending: insp.pending?.id ?? null,
+        history: insp.history.map((r) => r.id), releases: insp.releases, warnings: insp.warnings,
+      }),
+      rollback: async () => ({ restored: (await mgr.rollback(releaseOpt)).id, restartRequired: true }),
+      "safe-mode": async () => {
+        if (!insp.baseline) fail("no_baseline", "无基础版本。");
+        return { restored: (await mgr.rollback(insp.baseline.id)).id, restartRequired: true, mode: "baseline" };
+      },
+      cleanup: async () => {
+        const cleaned = await mgr.withOfflineMaintenance(() => recoverCustomizationExecutions({ dataDir: mgr.dataDir, cleanup: bundledCleanup() }));
+        if (cleaned.pending.length) exitCode = 1;
+        return cleaned;
+      },
+      gc: () => mgr.gc({ dryRun: !v.apply }),
+      export: () => mgr.exportDiagnostics(outputOpt),
+    };
+    const handler = cmds[cmd];
+    if (!handler) fail("invalid_arguments", "命令无效。");
+    const result = await handler();
+    return { exitCode, output: JSON.stringify(result, null, v.json ? undefined : 2) + "\n" };
+  } catch (e) {
+    const code = e instanceof RecoveryError ? e.code : "recovery_failed";
+    return { exitCode: 1, output: JSON.stringify({ error: { code, message: redact(e instanceof Error ? e.message : "恢复失败。") } }) + "\n" };
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = await runRecoveryCli(process.argv.slice(2));
-  (result.exitCode ? process.stderr : process.stdout).write(result.output);
-  process.exitCode = result.exitCode;
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const res = await runRecoveryCli(process.argv.slice(2));
+  (res.exitCode ? process.stderr : process.stdout).write(res.output);
+  process.exitCode = res.exitCode;
 }
