@@ -31,6 +31,7 @@ import { KuloUploadStore } from "../packages/hub/src/uploads.js";
 import { makePeerConfig } from "./helpers/domain-fixtures.js";
 import { createHubApiClient } from "./helpers/hub-harness.js";
 import { connectWsClient, createMockHttpServer, listenServer, waitWsClosed } from "./helpers/net-ws-harness.js";
+import { getFreePort as freePort, startHttpWsPair as startHttpWs } from "./helpers/push-harness.js";
 import { createGate, registerCleanup, stubEnv, TINY_PNG, useTempDir, writeFile } from "./helpers/temp-env.js";
 
 const tmp = () => useTempDir("kulo-peer-");
@@ -64,40 +65,6 @@ async function bootPeer(cfg: DevicePeerConfig, opts?: Parameters<typeof startDev
   registerCleanup(() => peer.close());
   if (waitReady) await peer.ready;
   return { peer, api: createHubApiClient(peer.url, peer.authToken) };
-}
-
-async function startHttpWs(
-  onHttp: http.RequestListener,
-  onWs?: (ws: WebSocket, req: http.IncomingMessage) => void,
-  wsPath?: string,
-) {
-  const srv = http.createServer(onHttp);
-  const wss = onWs ? new WebSocketServer({ noServer: true }) : undefined;
-  if (wss && onWs) {
-    srv.on("upgrade", (req, sock, head) => {
-      if (wsPath && req.url !== wsPath) return void sock.destroy();
-      wss.handleUpgrade(req, sock, head, (ws) => onWs(ws, req));
-    });
-  }
-  const port = await listenServer(srv, 0, "127.0.0.1", false);
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    wss?.clients.forEach((s) => s.terminate());
-    wss?.close();
-    srv.closeAllConnections();
-    await new Promise<void>((r) => srv.close(() => r()));
-  };
-  registerCleanup(close);
-  return { srv, url: `http://127.0.0.1:${port}`, port, close };
-}
-
-async function freePort() {
-  const s = await createMockHttpServer({});
-  const p = s.port;
-  await s.close();
-  return p;
 }
 
 async function fakeHub(opts: { clientHttpStatus?: number; onRequest?: (req: http.IncomingMessage, res: http.ServerResponse) => boolean | void } = {}) {

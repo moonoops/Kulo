@@ -34,6 +34,7 @@ import {
   connectHubWs, connectWsClient, createMockHttpServer, startEnvAgent,
   waitWsClosed, wsUpgradeStatus,
 } from "./helpers/net-ws-harness.js";
+import { stubCleanHubEnv as stubCleanEnv } from "./helpers/push-harness.js";
 import {
   createDeferred, createGate, readJson, registerCleanup, stubEnv,
   TINY_PNG, TINY_PNG_B64, useTempDir, waitFor, writeFile, writeJson,
@@ -65,15 +66,6 @@ function lanOrigin(port: number): string {
     .find((e) => e && !e.internal && e.family === "IPv4")?.address;
   if (!ip) throw new Error("Requires non-loopback IPv4 interface");
   return `http://${ip}:${port}`;
-}
-
-function stubCleanEnv() {
-  const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((f) => path.basename(String(f)) === ".env" ? false : exists(f));
-  stubEnv({
-    KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
-  });
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -288,6 +280,7 @@ describe("device interconnection onboarding, runtime & lifecycle", () => {
     const peer = await startDevicePeer(config, { port: 0 });
     registerCleanup(() => peer.close());
     await peer.ready;
+    await waitFor(() => f.hasEnv(config.deviceId, true), 15_000);
     const pApi = createHubApiClient(peer.url, peer.authToken);
 
     const exec = f.hub.envManager.createExecutionEnv(config.deviceId, config.rootDir);

@@ -21,6 +21,7 @@ import { fetchAndDecryptEnvelope } from "../packages/hub/src/cluster-sync-extras
 import { buildDemotedPeerConfig, storedNodeTransport } from "../packages/hub/src/cluster-tls-identity.js";
 import { makePeerConfig } from "./helpers/domain-fixtures.js";
 import { connectWsClient, listenServer, waitWsClosed, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
+import { writeClusterTlsIdentity } from "./helpers/push-harness.js";
 import { createDeferred, registerCleanup, useTempDir, writeFile, writeJson } from "./helpers/temp-env.js";
 
 vi.mock("@kulo/env", async (orig) => ({ ...(await orig<typeof import("@kulo/env")>()), pinnedFetch: vi.fn() }));
@@ -376,22 +377,13 @@ describe("cluster pinned transport, CLI pinning & TLS vault", () => {
     is(calls(pinned), 0);
   });
 
-  function writeIdentity(dir: string, scratch: string): string {
-    const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    const privPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    const kf = j(scratch, "fixture.pem");
-    writeFile(kf, privPem, 0o600);
-    writeJson(j(dir, "fixture-identity.json"), { certificate: issueCert(kf).toString("utf8"), privateKey: privPem }, 0o600);
-    return createHash("sha256").update(pair.publicKey.export({ type: "spki", format: "der" })).digest("hex");
-  }
-
   it("archives, restores & protects cluster TLS identity", async () => {
     const data = useTempDir("kulo-cluster-identity-", { realpath: false });
     const [hub, mobile] = [j(data, "custom-hub"), j(data, "custom-hub", "mobile-connect")];
     const idFile = (d: string) => j(d, "fixture-identity.json");
     const syncTo = (g: string) => syncTlsIdentityToVault(hub, data, g);
     const resolveId = (g: string) => resolveClusterTlsIdentityFile(data, g);
-    const first = writeIdentity(mobile, data);
+    const first = writeClusterTlsIdentity(idFile(mobile));
     writeFile(j(mobile, "listener.json"), '{"port":7777}');
     fs.mkdirSync(j(mobile, "tsnet"));
     is(syncTo("group"), first);
@@ -403,7 +395,7 @@ describe("cluster pinned transport, CLI pinning & TLS vault", () => {
       is(fs.statSync(vault).mode & 0o777, 0o600);
     }
 
-    const second = writeIdentity(mobile, data);
+    const second = writeClusterTlsIdentity(idFile(mobile));
     expect(() => syncTlsIdentityFromVaultToHub(data, "group", hub, second)).toThrow("已公布的指纹");
     eq([readTlsIdentitySpki(idFile(mobile)), syncTo("group"), readTlsIdentitySpki(vault)], [second, second, second]);
     const restored = j(data, "restored-hub");

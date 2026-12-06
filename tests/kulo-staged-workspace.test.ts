@@ -43,8 +43,9 @@ import {
   textTurn, toolTurn, waitForTicketStatus, waitForTopicSettled,
 } from "./helpers/hub-harness.js";
 import { listenServer, startEnvAgent } from "./helpers/net-ws-harness.js";
+import { stubCleanHubEnv } from "./helpers/push-harness.js";
 import {
-  TINY_PNG, makeExecutable, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree,
+  TINY_PNG, makeExecutable, registerCleanup, useTempDir, waitFor, writeFile, writeTree,
 } from "./helpers/temp-env.js";
 
 afterEach(() => vi.restoreAllMocks());
@@ -943,10 +944,7 @@ describe("Worker Artifacts Review Gate & Deliverables", () => {
   beforeEach(() => {
     const ex = fs.existsSync;
     vi.spyOn(fs, "existsSync").mockImplementation((file) => (path.basename(String(file)) === ".env" ? false : ex(file)));
-    stubEnv({
-      KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-      KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
-    });
+    stubCleanHubEnv();
   });
 
   it.skipIf(!hasSandbox)("stages HTML/PNG, persists across restart, blocks self-approval", async () => {

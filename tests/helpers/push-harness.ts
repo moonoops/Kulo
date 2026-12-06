@@ -1,10 +1,16 @@
-import { createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { X509Certificate, createDecipheriv, createHash, createHmac, generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
-import { Socket } from "node:net";
+import net, { Socket } from "node:net";
+import os from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { TLSSocket } from "node:tls";
+import { fileURLToPath } from "node:url";
 import { expect, vi } from "vitest";
+import WebSocket, { WebSocketServer } from "ws";
 import { CLUSTER_AUTH_HEADER, ClusterNonceGuard } from "@kulo/env";
 import {
   ApnsPushConfigViewSchema, KULO_OFFICIAL_PUSH_RELAY_ORIGIN, PushE2eeInnerPayloadSchema,
@@ -23,11 +29,15 @@ import {
 import { createStandbyVaultNamespace, LocalConnectionVault } from "../../packages/hub/src/connection-vault.js";
 import { handleApnsRoutes } from "../../packages/hub/src/http/push-routes.js";
 import { resolveHubRequestAuthority } from "../../packages/hub/src/http/authority.js";
+import { MobileConnector, type MobileConnectorStatus } from "../../packages/hub/src/mobile-connector.js";
 import { MobilePresenceRegistry } from "../../packages/hub/src/mobile-presence.js";
+import { PushChannelsRuntime, PushChannelsStore, type PushChannelOutboundRequester } from "../../packages/hub/src/push-channels-runtime.js";
 import { PushPrivacyTracker } from "../../packages/hub/src/push-privacy.js";
+import { PushCoordinator, type PushCoordinatorOptions } from "../../packages/hub/src/push-wiring.js";
 import { createTestVault, MemoryKeyStore } from "./domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./hub-auth.js";
-import { registerCleanup, useTempDir } from "./temp-env.js";
+import { listenServer } from "./net-ws-harness.js";
+import { registerCleanup, stubEnv, useTempDir, writeJson } from "./temp-env.js";
 
 export const PUSH_EPOCH = 1_800_000_000_000;
 export const PUSH_DAY_MS = 86_400_000;
@@ -383,4 +393,155 @@ export async function createClusterSyncFixture(opts: {
     root, primary, pKeys, pVault, standby, sKeys, sKs, cHubId, syncTok,
     service, createService, peer, requests, repVault,
   };
+}
+
+export function stubClearedApnsEnv(overrides: Record<string, string | undefined> = {}) {
+  stubEnv({
+    KULO_APNS_KEY_ID: "", KULO_APNS_TEAM_ID: "", KULO_APNS_BUNDLE_ID: "",
+    KULO_APNS_PRIVATE_KEY_PEM: "", KULO_APNS_PRIVATE_KEY_PATH: "", KULO_APNS_PROXY_URL: "",
+    ...overrides,
+  });
+}
+
+export function stubCleanHubEnv() {
+  stubEnv({
+    KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
+    KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
+  });
+}
+
+export function assertNoSecretLeaks(target: unknown, secrets: readonly string[]) {
+  const serialized = typeof target === "string" ? target : JSON.stringify(target);
+  for (const s of secrets) expect(serialized, s).not.toContain(s);
+}
+
+export function createSelfSignedTlsMaterial(opts: { cn?: string; san?: string } = {}) {
+  const dir = useTempDir("kulo-tls-mat-");
+  const [kf, cf] = [path.join(dir, "k.pem"), path.join(dir, "c.pem")];
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  fs.writeFileSync(kf, pem, { mode: 0o600 });
+  const cn = opts.cn ?? "127.0.0.1";
+  const san = opts.san ?? (net.isIP(cn) ? `IP:${cn}` : `DNS:${cn}`);
+  execFileSync("openssl", ["req", "-x509", "-key", kf, "-out", cf, "-days", "2", "-subj", `/CN=${cn}`, "-addext", `subjectAltName=${san}`], { stdio: "ignore" });
+  const certPem = fs.readFileSync(cf, "utf8");
+  const spkiSHA256 = createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex");
+  return { key: Buffer.from(pem), cert: Buffer.from(certPem), pem, certPem, x509: new X509Certificate(certPem), spkiSHA256 };
+}
+
+export function writeClusterTlsIdentity(file: string, cn = "k.test"): string {
+  const mat = createSelfSignedTlsMaterial({ cn });
+  writeJson(file, { certificate: mat.certPem, privateKey: mat.pem });
+  return mat.spkiSHA256;
+}
+
+export function fwdConnectTunnel(sock: Duplex, head: Buffer, port: number) {
+  const up = net.connect(port, "127.0.0.1", () => {
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) up.write(head);
+    up.pipe(sock);
+    sock.pipe(up);
+  });
+  up.on("error", () => sock.destroy());
+  sock.on("error", () => up.destroy());
+}
+
+export function clusterJsonInit(method: string, body?: unknown, token?: string): RequestInit {
+  return {
+    method,
+    headers: {
+      ...(token && { authorization: `Bearer ${token}` }),
+      ...(body !== undefined && { "content-type": "application/json" }),
+    },
+    ...(body !== undefined && { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(8_000),
+  };
+}
+
+export async function createPushCoordinatorFixture(opts: {
+  softTimeoutMs?: number;
+  hubId?: string;
+  channels?: ReadonlyArray<{ type: "webhook"; url: string; triggerMode: "always_offline" | "fallback_when_no_apns" }>;
+} & Partial<Parameters<typeof createNativePushFixture>[0]> = {}) {
+  const hubId = opts.hubId ?? "integration-private-hub";
+  const f = await createNativePushFixture({
+    hubId, epoch: opts.epoch ?? 1_796_000_000_000,
+    initialMobs: opts.initialMobs ?? ["phone", "watch", "tablet"],
+    relayOrigin: opts.relayOrigin ?? "https://relay.example.test", ...opts,
+  });
+  const now = () => f.clock.now;
+  let handover = false;
+  const chStore = new PushChannelsStore({ stateDir: f.stateDir, connectionManager: f.cm, now });
+  const request = vi.fn<PushChannelOutboundRequester>(async () => ({ ok: true, status: 200, bodyText: "" }));
+  const chRt = new PushChannelsRuntime({
+    store: chStore, requester: request, privacy: f.privacy, now,
+    getGlobalContentPreview: () => f.runtime.store.getContentPreview(), getHubName: () => "Studio",
+    redact: f.cm.redact, isHandoverBarrierActive: () => handover,
+  });
+  registerCleanup(() => chRt.close());
+  await chRt.ready;
+  for (const ch of opts.channels ?? [
+    { type: "webhook", url: "https://receiver.test/always_offline", triggerMode: "always_offline" },
+    { type: "webhook", url: "https://receiver.test/fallback_when_no_apns", triggerMode: "fallback_when_no_apns" },
+  ]) await chStore.createChannel(ch);
+  const unsubscribe = vi.fn();
+  let events!: Parameters<PushCoordinatorOptions["subscribe"]>[0];
+  const coord = new PushCoordinator({
+    apnsRuntime: f.runtime, channelsRuntime: chRt, privacyTracker: f.privacy, now, fallbackSoftTimeoutMs: opts.softTimeoutMs,
+    subscribe: (fn) => {
+      events = fn;
+      return unsubscribe;
+    },
+    isHandoverBarrierActive: () => handover, broadcastPushConfigUpdated: vi.fn(),
+  });
+  registerCleanup(() => coord.close());
+  const fire = (eventId: string, extra: Partial<PushAlertInput> = {}) => coord.dispatchAlert({
+    eventId, collapseId: notificationCollapseId("hub", eventId), createdAt: now(), category: "reply_completed",
+    destination: { kind: "topic", hubId, topicId: "build" }, title: "Build", summary: "Build is ready", ...extra,
+  });
+  const modes = () => request.mock.calls.map(([r]) => new URL(r.url).pathname.slice(1));
+  return { ...f, chStore, chRt, coord, events, request, unsubscribe, fire, setHandover: (next = true) => { handover = next; }, modes };
+}
+
+export function stubMockMobileConnector(status: MobileConnectorStatus) {
+  let connToken: string | undefined;
+  const ensure = vi.spyOn(MobileConnector.prototype, "ensure").mockImplementation(async function (this: MobileConnector) {
+    connToken = this.token;
+    return structuredClone(status);
+  });
+  const spies: Array<{ mockRestore(): void }> = [
+    ensure,
+    vi.spyOn(MobileConnector.prototype, "activeStatus", "get").mockImplementation(() => (connToken ? structuredClone(status) : undefined)),
+    vi.spyOn(MobileConnector.prototype, "status").mockImplementation(function (this: MobileConnector) { return this.ensure(); }),
+  ];
+  return { ensure, spies, getToken: () => connToken! };
+}
+
+export async function startHttpWsPair(
+  onHttp: http.RequestListener,
+  onWs?: (ws: WebSocket, req: http.IncomingMessage) => void,
+) {
+  const srv = http.createServer(onHttp);
+  const wss = new WebSocketServer({ server: srv });
+  if (onWs) wss.on("connection", onWs);
+  const port = await listenServer(srv, 0, "127.0.0.1", false);
+  const close = async () => {
+    for (const c of wss.clients) c.terminate();
+    await new Promise<void>((r) => wss.close(() => srv.close(() => r())));
+  };
+  registerCleanup(close);
+  return { srv, wss, port, url: `http://127.0.0.1:${port}`, close };
+}
+
+export async function getFreePort(host = "127.0.0.1"): Promise<number> {
+  const srv = net.createServer();
+  const port = await listenServer(srv, 0, host, false);
+  await new Promise<void>((r) => (srv.listening ? srv.close(() => r()) : r()));
+  return port;
+}
+
+export function resolveMobileConnectorBinary(): string {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const rel = `../../packages/hub/native/kulo-connector-${process.platform}-${process.arch}${ext}`;
+  return process.env.KULO_CONNECTOR_PATH ?? fileURLToPath(new URL(rel, import.meta.url));
 }

@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { createCipheriv, createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
+import { createCipheriv, createHash, randomUUID, X509Certificate } from "node:crypto";
 import dns from "node:dns";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -7,9 +6,8 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
-import { duplexPair, type Duplex } from "node:stream";
+import { duplexPair } from "node:stream";
 import tls from "node:tls";
-import { fileURLToPath } from "node:url";
 import type WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { openProcess, RemoteExecutionEnv } from "@earendil-works/pi-env";
@@ -42,14 +40,15 @@ import { buildDemotedPeerConfig, ensureStandbyTlsIdentity, resolveClusterTlsIden
 import type { DeviceState, StoredDevice } from "../packages/hub/src/device-cluster-state.js";
 import { DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
 import { orderedCandidates } from "../packages/hub/src/public-endpoint-candidates.js";
-import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
-import { PushChannelsStore } from "../packages/hub/src/push-channels-runtime.js";
-import { PushCoordinator } from "../packages/hub/src/push-wiring.js";
 import { makePeerConfig, MemoryKeyStore } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
-import { createNativePushFixture } from "./helpers/push-harness.js";
+import {
+  clusterJsonInit as jsonReq, createPushCoordinatorFixture, createSelfSignedTlsMaterial,
+  fwdConnectTunnel as fwdTunnel, resolveMobileConnectorBinary, stubClearedApnsEnv,
+  writeClusterTlsIdentity as mkDiskId,
+} from "./helpers/push-harness.js";
 import {
   createDeferred as gate, readJson, registerCleanup, TINY_PNG, useTempDir, withSqliteDb, writeJson as wrJson,
 } from "./helpers/temp-env.js";
@@ -72,9 +71,7 @@ const fail = (reason: string, extra: Record<string, unknown> = {}) => ({ ok: fal
 const tick = () => new Promise<void>((r) => setImmediate(r));
 const ok200 = { ok: true, status: 200, apnsId: "4dde8670-07f4-4a37-b27e-042804a73f65" };
 const rTok = "kpr1.fixture." + Buffer.alloc(48, 1).toString("base64url");
-const connFile = process.env.KULO_CONNECTOR_PATH?.trim() ?? fileURLToPath(
-  new URL(`../packages/hub/native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url),
-);
+const connFile = resolveMobileConnectorBinary();
 const withConn = it.skipIf(!fs.existsSync(connFile));
 const j = path.join;
 const sha = (d: string | Buffer) => createHash("sha256").update(d).digest("hex");
@@ -142,15 +139,6 @@ const reqFor = (rec: Vec): PushRelaySendRequest => {
 const rIn = (relayOrigin: string, ch: Partial<ApnsRelaySendInput> = {}): ApnsRelaySendInput => ({
   relayOrigin, request: reqFor(vecs.cases[0]!), createdAt: Date.now(), generation: 1, ...ch,
 });
-function fwdTunnel(sock: Duplex, head: Buffer, port: number) {
-  const up = net.connect({ host: "127.0.0.1", port }, () => {
-    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    if (head.length) up.write(head);
-    up.pipe(sock).pipe(up);
-  });
-  up.on("error", () => sock.destroy());
-  sock.on("error", () => up.destroy()).once("close", () => up.destroy());
-}
 
 describe("blind APNs envelopes & dispatch queue", () => {
   it("verifies collapse vectors, keys, projection, tamper/AAD, trimming, 4097 fit", async () => {
@@ -573,18 +561,7 @@ describe("blind APNs envelopes & dispatch queue", () => {
 
 describe("blind HTTPS relay sender", () => {
   beforeAll(() => {
-    const dir = useTempDir("kulo-relay-", { autoCleanup: false });
-    try {
-      const kf = j(dir, "t.key");
-      const cert = execFileSync("openssl", [
-        "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-x509", "-nodes", "-keyout", kf, "-days", "1", "-subj", "/CN=localhost",
-        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-      ], { stdio: ["ignore", "pipe", "ignore"] });
-      tlsMat = { cert, key: fs.readFileSync(kf) };
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+    tlsMat = createSelfSignedTlsMaterial({ cn: "localhost", san: "DNS:localhost,IP:127.0.0.1" });
   });
   beforeEach(() => {
     vi.stubEnv("no_proxy", "*");
@@ -866,32 +843,20 @@ describe("blind HTTPS relay sender", () => {
       cSock.once("close", () => peer.destroy());
       return origConn({ ...opts, socket: cSock });
     });
-    for (const k of ["KEY_ID", "TEAM_ID", "PRIVATE_KEY_PEM", "PRIVATE_KEY_PATH"]) vi.stubEnv("KULO_APNS_" + k, undefined);
+    stubClearedApnsEnv({ KULO_APNS_BUNDLE_ID: undefined, KULO_APNS_PROXY_URL: undefined });
     const sleep = vi.fn(async () => {});
     const relaySender = relayCli({ endpointOverride: "https://localhost", sleep });
     const send = vi.spyOn(relaySender, "send");
-    const fx = await createNativePushFixture({
+    const fx = await createPushCoordinatorFixture({
       hubId: "hub", epoch: Date.now(), initialMobs: ["p"], relayOrigin: P.KULO_OFFICIAL_PUSH_RELAY_ORIGIN, relaySender, on: true,
+      channels: [{ type: "webhook", url: "https://fb.test/n", triggerMode: "fallback_when_no_apns" }],
     });
-    const { stateDir, cm: connectionManager, runtime: apnsRuntime, privacy } = fx;
+    const { runtime: apnsRuntime, coord, request: fallback } = fx;
     await apnsRuntime.store.registerDevice("p", {
       apnsToken: "ab".repeat(32), bundleId: "io.kulo.app", environment: "sandbox",
       pushRelay: { origin: apnsRuntime.store.relayStore.relayOrigin, relayToken: rTok, expiresAt: Date.now() + 30 * 86_400_000, grantGeneration: 1 },
       e2ee: { kid: "k", keyVersion: 1, pushKeyB64Url: vecs.pushKeyB64Url },
     }, { protocolVersion: 2 });
-
-    const store = new PushChannelsStore({ stateDir, connectionManager });
-    const fallback = vi.fn<PushChannelOutboundRequester>(async () => ({ ok: true, status: 200, bodyText: "" }));
-    const channelsRuntime = new PushChannelsRuntime({
-      store, requester: fallback, privacy, getGlobalContentPreview: () => "full",
-      getHubName: () => "Kulo", redact: (t) => t, isHandoverBarrierActive: () => false,
-    });
-    await store.createChannel({ type: "webhook", triggerMode: "fallback_when_no_apns", url: "https://fb.test/n" });
-    const coord = new PushCoordinator({
-      apnsRuntime, channelsRuntime, privacyTracker: privacy, subscribe: () => () => {},
-      broadcastPushConfigUpdated: vi.fn(), isHandoverBarrierActive: () => false,
-    });
-    registerCleanup(() => coord.close());
     const alert: PushAlertInput = {
       eventId: "r", category: "reply_completed", collapseId: "hub.r",
       createdAt: Date.now(), destination: { kind: "topic", hubId: "hub", topicId: "t" },
@@ -910,12 +875,6 @@ describe("blind HTTPS relay sender", () => {
 });
 
 const keyStore = (dir: string) => new MemoryKeyStore(`${dir}\0`);
-const jsonReq = (method: string, body?: unknown, token?: string): RequestInit => ({
-  method,
-  headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body !== undefined && { "content-type": "application/json" }) },
-  ...(body !== undefined && { body: JSON.stringify(body) }),
-  signal: AbortSignal.timeout(8_000),
-});
 const readDev = (p: HPaths): DeviceState => readJson<DeviceState>(p.hubStateDir, "devices.json");
 const cDev = (id: string): StoredDevice => ({
   kind: "reverse-ws", id, name: id, rootDir: "/work", pairedAt: 1,
@@ -937,15 +896,6 @@ function writeRep(paths: HPaths, state: DeviceState) {
   withSqliteDb(j(rep, "kulo.sqlite"), (db) => {
     db.exec("CREATE TABLE replica_marker (id INTEGER PRIMARY KEY)");
   });
-}
-function mkDiskId(file: string) {
-  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const pem = privateKey.export({ format: "pem", type: "pkcs8" });
-  const scr = j(useTempDir("kulo-key-"), "k.pem");
-  fs.writeFileSync(scr, pem, { mode: 0o600 });
-  const cert = execFileSync("openssl", ["req", "-new", "-x509", "-key", scr, "-days", "2", "-subj", "/CN=k.test"]);
-  wrJson(file, { certificate: cert.toString("utf8"), privateKey: pem });
-  return sha(publicKey.export({ format: "der", type: "spki" }));
 }
 const diskPin = (file: string) =>
   sha(new X509Certificate(JSON.parse(fs.readFileSync(file, "utf8")).certificate).publicKey.export({ format: "der", type: "spki" }));

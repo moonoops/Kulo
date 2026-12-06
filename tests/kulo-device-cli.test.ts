@@ -38,6 +38,7 @@ import {
 import { makeEnvDescriptor, makePeerConfig } from "./helpers/domain-fixtures.js";
 import { createHubApiClient } from "./helpers/hub-harness.js";
 import { connectWsClient, createMockHttpServer, waitWsClosed } from "./helpers/net-ws-harness.js";
+import { startHttpWsPair } from "./helpers/push-harness.js";
 import { readJson, registerCleanup, stubEnv, useTempDir, writeJson } from "./helpers/temp-env.js";
 import {
   vertexLifecycleHtml as lifeHtml, vertexPreviewDetailHtml as detHtml,
@@ -98,15 +99,9 @@ function nameFix(opts: EnvManagerOptions = {}) {
 
 async function startWsEnv(env: envMod.EnvManager) {
   await env.start();
-  const srv = await createMockHttpServer({});
-  const wss = new WebSocketServer({ server: srv.server });
-  wss.on("connection", (s) => env.handleEnvWebSocket(s));
-  registerCleanup(() => new Promise<void>((r) => {
-    for (const c of wss.clients) c.terminate();
-    wss.close(() => r());
-  }));
+  const { url } = await startHttpWsPair(() => {}, (s) => env.handleEnvWebSocket(s));
   return async (envId: string, token: string, name: string) => {
-    const cli = await connectWsClient(`ws://127.0.0.1:${srv.port}`);
+    const cli = await connectWsClient(url);
     cli.send({ type: "env.register", envId, token, name, platform: "darwin", arch: "arm64", rootDir: "/tmp", capabilities: ["fs", "bash"] });
     await cli.nextJson();
     return cli.ws;

@@ -18,6 +18,7 @@ import * as wh from "../packages/hub/src/push-channel-adapters/bark.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
 import { PushChannelsStore } from "../packages/hub/src/push-channels-runtime.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
+import { assertNoSecretLeaks as noLeak } from "./helpers/push-harness.js";
 import { createDeferred, readJson, registerCleanup, useTempDir, writeJson } from "./helpers/temp-env.js";
 
 const nowMs = 1_700_000_000_000;
@@ -44,9 +45,6 @@ const mkAlert = (eventId: string, p: Partial<Alert> = {}): Alert => ({
   eventId, createdAt: nowMs, category: "reply_completed", title: msg.title, subtitle: msg.subtitle,
   summary: msg.body, destination: dst, locale: "en", ...p,
 });
-const noLeak = (text: string, vals: string[]) => {
-  for (const v of vals) expect(text.includes(v)).toBe(false);
-};
 const sign = (sec: string, id: string, ts: number, raw: string) =>
   "sha256=" + createHmac("sha256", sec).update(`v1:${id}.${ts}.`, "utf8").update(raw, "utf8").digest("hex");
 

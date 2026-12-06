@@ -26,19 +26,14 @@ import {
   ConnectionVaultError, isOptionalPushVaultRef, LocalConnectionVault,
 } from "../packages/hub/src/connection-vault.js";
 import { KuloConnections } from "../packages/hub/src/connections.js";
-import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
-import { PushChannelsStore } from "../packages/hub/src/push-channels-runtime.js";
-import { PushCoordinator, type PushCoordinatorOptions } from "../packages/hub/src/push-wiring.js";
 import { PushPrivacyTracker } from "../packages/hub/src/push-privacy.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
+import { createTestVault, makeApiKeyCred, makeTicketCard } from "./helpers/domain-fixtures.js";
 import {
-  createTestVault, makeApiKeyCred, makeTicketCard,
-} from "./helpers/domain-fixtures.js";
-import {
-  blindPushId as blindId, createClusterSyncFixture as replFix, createNativePushFixture, makeApnsE2eeKey,
-  makeApnsGrant, makeApnsToken as apnsTok, makeNativePushReg, makeRandomE2eeKey as randKey,
-  openPushPayload as openPayload, PUSH_BAD_TOKEN as badTok, PUSH_DAY_MS as dayMs, PUSH_EPOCH as epoch,
-  PUSH_OK_SEND as okSend, storedE2eeKey as storedKey,
+  assertNoSecretLeaks, blindPushId as blindId, createClusterSyncFixture as replFix, createNativePushFixture,
+  createPushCoordinatorFixture, makeApnsE2eeKey, makeApnsGrant, makeApnsToken as apnsTok, makeNativePushReg,
+  makeRandomE2eeKey as randKey, openPushPayload as openPayload, PUSH_BAD_TOKEN as badTok, PUSH_DAY_MS as dayMs,
+  PUSH_EPOCH as epoch, PUSH_OK_SEND as okSend, storedE2eeKey as storedKey, stubClearedApnsEnv,
 } from "./helpers/push-harness.js";
 import {
   createDeferred, readJson as readJsonFile, registerCleanup, stubEnv, useTempDir, withSqliteDb, writeJson as writeJsonFile,
@@ -70,20 +65,14 @@ const mkTk = (id: string, status: "running" | "blocked" | "failed", t: number) =
   makeTicketCard(id, status, { createdAt: t, updatedAt: t });
 
 beforeEach(() => {
-  stubEnv({
-    KULO_APNS_KEY_ID: undefined, KULO_APNS_TEAM_ID: undefined, KULO_APNS_BUNDLE_ID: undefined,
-    KULO_APNS_PRIVATE_KEY_PEM: undefined, KULO_APNS_PRIVATE_KEY_PATH: undefined, KULO_APNS_PROXY_URL: undefined,
-  });
+  stubClearedApnsEnv({ KULO_APNS_BUNDLE_ID: undefined, KULO_APNS_PROXY_URL: undefined });
 });
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
-function vaultFix(stateDir?: string) {
-  const vf = createTestVault({ stateDir, prefix: "kulo-push-vault-" });
-  return { ...vf, ks: vf.keyStore, lv: vf.liveVault };
-}
+const vaultFix = (stateDir?: string) => createTestVault({ stateDir, prefix: "kulo-push-vault-" });
 
 function relayFix(
   vault: LocalConnectionVault,
@@ -102,14 +91,7 @@ function relayFix(
 }
 
 type NativeOpts = Omit<Parameters<typeof createNativePushFixture>[0], "hubId" | "relayOrigin" | "makeReg">;
-
-async function nativeFix(opts: NativeOpts = {}) {
-  const base = await createNativePushFixture({
-    ...opts,
-    hubId,
-    relayOrigin: relayOrig,
-    makeReg: (d) => relReg(d),
-  });
+const wrapNative = <T extends Awaited<ReturnType<typeof createNativePushFixture>>>(base: T) => {
   const hold = () => {
     const sent = createDeferred<void>();
     const res = createDeferred<ApnsRelaySendResult>();
@@ -124,7 +106,10 @@ async function nativeFix(opts: NativeOpts = {}) {
     return base.wires();
   };
   return { ...base, store: base.runtime.store, hold, wires };
-}
+};
+
+const nativeFix = async (opts: NativeOpts = {}) =>
+  wrapNative(await createNativePushFixture({ ...opts, hubId, relayOrigin: relayOrig, makeReg: (d) => relReg(d) }));
 
 describe("native push registration, policy, and ApnsRelayStore", () => {
   it("negotiates v1/v2 wire shapes, Watch alias, independent relay phones, owner delete, and strict store versions", async () => {
@@ -180,7 +165,7 @@ describe("native push registration, policy, and ApnsRelayStore", () => {
         tokenPrefix: apnsTok(mobIdx(d)).slice(0, 8) + "…",
         route: "pushRelay", e2eeStatus: "ready", e2eeKeyId: mkKey(d).kid,
       });
-      expect(JSON.stringify(view).includes(mkGrant(d).relayToken) || JSON.stringify(view).includes(mkKey(d).pushKeyB64Url)).toBe(false);
+      assertNoSecretLeaks(view, [mkGrant(d).relayToken, mkKey(d).pushKeyB64Url]);
     }
     expect((await p2.req("tablet", "devices/phone", "DELETE")).status).toBe(403);
     expect(await p2.req("host", "devices/%2F", "DELETE")).toMatchObject({ status: 400, body: { code: "invalid_apns_request" } });
@@ -307,7 +292,7 @@ describe("native push registration, policy, and ApnsRelayStore", () => {
     const af = vaultFix();
     const k1 = randKey();
     await af.vault.set(devRef, storedKey(k1));
-    af.ks.locked = true;
+    af.keyStore.locked = true;
     const ar = relayFix(af.reopen(), { now: () => 100 });
     const as = ar.store;
     await as.ready;
@@ -330,7 +315,7 @@ describe("native push registration, policy, and ApnsRelayStore", () => {
     expect(readJson(af.stateDir, relFile).updatedAt).toBeGreaterThan(origDoc.updatedAt);
     expect(fs.statSync(pPath).mode & 0o777).toBe(0o600);
     expect(ar.onPersist.mock.calls).toEqual([[{ vaultChanged: false }], [{ vaultChanged: false }]]);
-    af.ks.locked = false;
+    af.keyStore.locked = false;
     await as.reloadFromDisk();
     expect([as.vaultAvailable, as.getDeviceE2eeStatus(devId)]).toEqual([true, "ready"]);
     expect(as.getDevicePushKey(devId)?.pushKeyB64Url === k1.pushKeyB64Url).toBe(true);
@@ -448,8 +433,7 @@ describe("per-device E2EE delivery, lock degradation, and receipt fencing", () =
         const outer = buildRelayOuterApnsPayload(w, w.enc);
         expect(outer.aps).toMatchObject({ "mutable-content": 1 });
         expect(Buffer.byteLength(JSON.stringify(outer))).toBeLessThanOrEqual(4096);
-        const hidden = [ticketId, hubId, "private-notice-", al.collapseId, ...Object.values(sens), natReg(d).apnsToken, k.pushKeyB64Url];
-        for (const raw of hidden) expect(JSON.stringify(w).includes(raw)).toBe(false);
+        assertNoSecretLeaks(w, [ticketId, hubId, "private-notice-", al.collapseId, ...Object.values(sens), natReg(d).apnsToken, k.pushKeyB64Url]);
         expect(openPayload(w, k)).toMatchObject({ kind: "ticket_attention", hubId, t: sens.title, st: sens.subtitle, b: sens.summary, dst });
         expect(() => openPayload(w, mkKey(d === "watch" ? "phone" : "watch"))).toThrow();
         expect(() => openPayload({ ...w, notificationId: randomUUID() }, k)).toThrow();
@@ -724,40 +708,8 @@ describe("per-device E2EE delivery, lock degradation, and receipt fencing", () =
   });
 });
 
-async function arbFix(softMs?: number, opts: NativeOpts = {}) {
-  const f = await nativeFix(opts);
-  const now = () => f.clock.now;
-  let handover = false;
-  const chStore = new PushChannelsStore({ stateDir: f.stateDir, connectionManager: f.cm, now });
-  const request = vi.fn<PushChannelOutboundRequester>(async () => ({ ok: true, status: 200, bodyText: "" }));
-  const chRt = new PushChannelsRuntime({
-    store: chStore, requester: request, privacy: f.privacy, now,
-    getGlobalContentPreview: () => f.store.getContentPreview(), getHubName: () => "Studio",
-    redact: f.cm.redact, isHandoverBarrierActive: () => handover,
-  });
-  registerCleanup(() => chRt.close());
-  await chRt.ready;
-  for (const triggerMode of ["always_offline", "fallback_when_no_apns"] as const) {
-    await chStore.createChannel({ type: "webhook", url: "https://receiver.test/" + triggerMode, triggerMode });
-  }
-  const unsubscribe = vi.fn();
-  let events!: Parameters<PushCoordinatorOptions["subscribe"]>[0];
-  const coord = new PushCoordinator({
-    apnsRuntime: f.runtime, channelsRuntime: chRt, privacyTracker: f.privacy, now, fallbackSoftTimeoutMs: softMs,
-    subscribe: (fn) => {
-      events = fn;
-      return unsubscribe;
-    },
-    isHandoverBarrierActive: () => handover, broadcastPushConfigUpdated: vi.fn(),
-  });
-  registerCleanup(() => coord.close());
-  const fire = (eventId: string, extra: Partial<PushAlertInput> = {}) => coord.dispatchAlert({
-    eventId, collapseId: notificationCollapseId("hub", eventId), createdAt: now(), category: "reply_completed",
-    destination: { kind: "topic", hubId, topicId: "build" }, title: "Build", summary: "Build is ready", ...extra,
-  });
-  const modes = () => request.mock.calls.map(([r]) => new URL(r.url).pathname.slice(1));
-  return { ...f, coord, events, request, unsubscribe, fire, setHandover: () => { handover = true; }, modes };
-}
+const arbFix = async (softTimeoutMs?: number, opts: NativeOpts = {}) =>
+  wrapNative(await createPushCoordinatorFixture({ ...opts, softTimeoutMs, hubId, relayOrigin: relayOrig, makeReg: (d) => relReg(d) }));
 
 describe("Hub alert arbitration", () => {
   const par = "always_offline";
@@ -959,7 +911,7 @@ async function provThrows(p: SecureCredentialStore, err: { code: string }, key =
 
 describe("vault transitions, optional push startup, and secret redaction", () => {
   it.each([false, true])("collects orphaned key from deferred locked unpair (reRegister=%s)", async (reReg) => {
-    const { stateDir, vault, lv, lock, unlock } = vaultFix();
+    const { stateDir, vault, liveVault: lv, lock, unlock } = vaultFix();
     const { runtime, store, device } = await pairedRt(stateDir, lv);
     await store.saveConfig({ pushRelayEnabled: true });
     const k = randKey();
@@ -1031,7 +983,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
   });
 
   it.each(["shared", "injected"])("reloads %s relay keys on owner GET after vault error and handles explicit reset/legacy config", async (mode) => {
-    const { stateDir, lv, lock, unlock } = vaultFix();
+    const { stateDir, liveVault: lv, lock, unlock } = vaultFix();
     const inj = mode === "injected";
     const dv = vaultFix(path.join(stateDir, "direct")).vault;
     const direct = inj ? { ready: dv.ready.bind(dv), get: dv.get.bind(dv), set: dv.set.bind(dv), delete: dv.delete.bind(dv) } : lv;
@@ -1054,7 +1006,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
     if (inj) return;
 
     const r2 = vaultFix();
-    const pr = await pairedRt(r2.stateDir, r2.lv);
+    const pr = await pairedRt(r2.stateDir, r2.liveVault);
     await pr.store.registerDevice(devId, { ...pr.device, e2ee: randKey() }, v2);
     r2.lock();
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1096,7 +1048,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
       const vf = vaultFix();
       for (const r of refs) await vf.vault.set(r, r === devRef ? storedKey(randKey()) : { tokenSecret: randomUUID() });
       const before = fs.readFileSync(vf.vault.filePath);
-      vf.ks.locked = true;
+      vf.keyStore.locked = true;
       const { connections, providers } = connStores(vf.reopen());
       await connections.initialize();
       await providers.initialize();
@@ -1106,7 +1058,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
       await expect(providers.modify("p", upd)).rejects.toMatchObject({ code: "connection_vault_locked" });
       await expect(providers.delete("p")).rejects.toMatchObject({ code: "connection_vault_locked" });
       expect([upd.mock.calls.length, fs.readFileSync(vf.vault.filePath).equals(before)]).toEqual([0, true]);
-      vf.ks.locked = false;
+      vf.keyStore.locked = false;
       await providers.modify("p", upd);
       expect(await providers.read("p")).toEqual(cred);
       expect(await providers.secrets()).toContain(cred.key);
@@ -1117,23 +1069,23 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
     for (const code of ["connection_vault_locked", "connection_vault_unavailable", "connection_vault_key_missing"] as const) {
       const vf = vaultFix();
       await vf.vault.set("apns:auth-key", { privateKey: randomUUID() });
-      vf.ks.errorCode = code;
+      vf.keyStore.errorCode = code;
       const { providers } = connStores(vf.reopen());
       expect([await providers.read("kulo-gateway"), await providers.list(), await providers.secrets()]).toEqual([undefined, [], []]);
       await expect(providers.modify("kulo-gateway", async () => apiCred())).rejects.toMatchObject({ code });
       await expect(providers.delete("kulo-gateway")).rejects.toMatchObject({ code });
-      vf.ks.errorCode = undefined;
+      vf.keyStore.errorCode = undefined;
       await connStores(vf.reopen()).providers.modify("fix-prov", async () => apiCred());
-      vf.ks.errorCode = code;
+      vf.keyStore.errorCode = code;
       await provThrows(providers, { code });
-      vf.ks.errorCode = undefined;
+      vf.keyStore.errorCode = undefined;
       expect((await providers.read("fix-prov"))?.type).toBe("api_key");
     }
 
     for (const code of ["connection_vault_corrupt", "connection_vault_io", "connection_vault_busy"] as const) {
       const vf = vaultFix();
       await vf.vault.set("apns:auth-key", { privateKey: randomUUID() });
-      vf.ks.errorCode = code;
+      vf.keyStore.errorCode = code;
       await provThrows(connStores(vf.reopen()).providers, { code });
     }
 
@@ -1161,7 +1113,7 @@ describe("vault transitions, optional push startup, and secret redaction", () =>
         fs.writeFileSync(vf.vault.filePath, JSON.stringify(doc));
       }
       const bytes = fs.readFileSync(vf.vault.filePath);
-      vf.ks.locked = true;
+      vf.keyStore.locked = true;
       const { connections, providers } = connStores(vf.reopen());
       await expect(connections.initialize()).rejects.toMatchObject({ code: "connection_vault_unavailable", status: 503 });
       await provThrows(providers, { code: kind === "malformed" ? "connection_vault_corrupt" : "connection_vault_locked" }, "tp", true);

@@ -30,6 +30,7 @@ import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { createMockHttpServer, listenServer, wsUpgradeStatus } from "./helpers/net-ws-harness.js";
+import { fwdConnectTunnel, getFreePort } from "./helpers/push-harness.js";
 import { createDeferred, createGate, readJson, registerCleanup, stubEnv, useTempDir, writeJson } from "./helpers/temp-env.js";
 
 afterEach(() => {
@@ -796,12 +797,7 @@ describe("UFW/firewalld, PublicIngressManager & BridgeRelay", () => {
   const mkUfw = (runCommand: FirewallCommandRunner, extra: Partial<ConstructorParameters<typeof PublicFirewallManager>[0]> = {}) =>
     new PublicFirewallManager({ platform: "linux", getuid: () => 0, existsSync: (p) => p === "/usr/sbin/ufw", runCommand, ...extra });
 
-  async function freePort() {
-    const srv = net.createServer();
-    const port = await listenServer(srv, 0, "0.0.0.0", false);
-    await new Promise<void>((r) => srv.close(() => r()));
-    return port;
-  }
+  const freePort = () => getFreePort("0.0.0.0");
 
   function mockUfw(initial: Rule[], active = true) {
     const rules: Rule[] = [...initial];
@@ -1038,14 +1034,7 @@ describe("HTTP proxy transport & Hub management auth", () => {
     });
     proxy.on("connect", (req, sock, head) => {
       proxyReqs++;
-      const t = new URL(`http://${req.url}`);
-      const up = net.connect(Number(t.port), t.hostname, () => {
-        sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        if (head.length) up.write(head);
-        sock.pipe(up).pipe(sock);
-      });
-      up.on("error", () => sock.destroy());
-      sock.on("error", () => up.destroy()).on("close", () => up.destroy());
+      fwdConnectTunnel(sock, head, Number(new URL(`http://${req.url}`).port));
     });
     const relSse = useProxy(await listenUrl(proxy));
     const dec = new TextDecoder();

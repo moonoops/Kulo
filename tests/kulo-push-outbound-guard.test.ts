@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -18,7 +17,7 @@ import {
 import { mentionsHealth, PushPrivacyTracker, type PushPrivacyPort } from "../packages/hub/src/push-privacy.js";
 import { makeTicketCard, makeTopicSummary } from "./helpers/domain-fixtures.js";
 import { createMockHttpServer, listenServer } from "./helpers/net-ws-harness.js";
-import { PUSH_EPOCH as epoch } from "./helpers/push-harness.js";
+import { createSelfSignedTlsMaterial, PUSH_EPOCH as epoch } from "./helpers/push-harness.js";
 import { createDeferred, readJson, stubEnv, useTempDir } from "./helpers/temp-env.js";
 
 afterEach(() => vi.restoreAllMocks());
@@ -46,20 +45,7 @@ const setProxy = (port: number) => stubEnv({
   no_proxy: "unrelated.example.test", NO_PROXY: "unrelated.example.test",
 });
 
-function makeCert() {
-  const dir = useTempDir("kulo-push-outbound-", { autoCleanup: false });
-  const key = path.join(dir, "k.pem");
-  const cert = path.join(dir, "c.pem");
-  try {
-    execFileSync("openssl", [
-      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-      "-keyout", key, "-out", cert, "-days", "1", "-subj", `/CN=${host}`, "-addext", `subjectAltName=DNS:${host}`,
-    ], { stdio: "ignore" });
-    return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
+const makeCert = () => createSelfSignedTlsMaterial({ cn: host, san: `DNS:${host}` });
 
 describe("push outbound address policy and target validation", () => {
   it.each([

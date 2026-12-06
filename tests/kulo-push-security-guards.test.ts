@@ -1,4 +1,4 @@
-import { createHash, X509Certificate } from "node:crypto";
+import { createHash } from "node:crypto";
 import { EventEmitter, on, once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -29,9 +29,10 @@ import { MobileConnector, type MobileConnectorStatus } from "../packages/hub/src
 import { MobilePresenceRegistry } from "../packages/hub/src/mobile-presence.js";
 import { createPushOutboundRequester } from "../packages/hub/src/push-outbound-guard.js";
 import { startKuloHubServer } from "../packages/hub/src/server.js";
-import { NativeTestNetwork, createLocalTlsIdentity } from "../packages/push-relay/test/native-network.js";
+import { NativeTestNetwork } from "../packages/push-relay/test/native-network.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
+import { createSelfSignedTlsMaterial, stubMockMobileConnector } from "./helpers/push-harness.js";
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
@@ -170,8 +171,8 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
     const plain = http.createServer(observe);
     plain.on("connection", (s) => s.on("data", (c) => { wireBytes += c.length; }));
     const plainPort = await net.listen(plain);
-    const id = createLocalTlsIdentity();
-    const pin = createHash("sha256").update(new X509Certificate(id.cert).publicKey.export({ type: "spki", format: "der" })).digest("hex");
+    const id = createSelfSignedTlsMaterial();
+    const pin = id.spkiSHA256;
     const tlsPort = await net.listen(https.createServer(id, observe));
     const realTls = tls.connect.bind(tls);
     const tlsSpy = vi.spyOn(tls, "connect").mockImplementation(((o: tls.ConnectionOptions) => realTls({ ...o, socket: net.dial(o.port) })) as typeof tls.connect);
@@ -309,16 +310,8 @@ async function bootSharedHub(devices: StoredDevice[], opts: { observeEndpoints?:
     hubId: pushHubId, spkiSHA256: "a".repeat(64), candidates: [defaultCand],
     tailscale: { mode: "unavailable", state: "unavailable", loginAvailable: false },
   };
-  let connToken: string | undefined;
-  const ensure = vi.spyOn(MobileConnector.prototype, "ensure").mockImplementation(async function (this: MobileConnector) {
-    connToken = this.token;
-    return structuredClone(connStatus);
-  });
-  const spies: Array<{ mockRestore(): void }> = [
-    ensure,
-    vi.spyOn(MobileConnector.prototype, "activeStatus", "get").mockImplementation(() => (connToken ? structuredClone(connStatus) : undefined)),
-    vi.spyOn(MobileConnector.prototype, "status").mockImplementation(function (this: MobileConnector) { return this.ensure(); }),
-  ];
+  const conn = stubMockMobileConnector(connStatus);
+  const spies = [...conn.spies];
   let onChanged: ((s: MobileConnectorStatus) => void) | undefined;
   if (opts.observeEndpoints) {
     const Orig = MobileConnector;
@@ -348,7 +341,7 @@ async function bootSharedHub(devices: StoredDevice[], opts: { observeEndpoints?:
   const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0, enableMcpAppSandboxProxy: false, onJoinPeer: () => {} });
   const request = <T = Record<string, unknown>>(route: string, m = "GET", b?: unknown, h: http.OutgoingHttpHeaders = ownerHdrs, sig?: AbortSignal) =>
     net.request<T>(server.url + route, m, b, h, sig);
-  const mobileHdrs = (phone: StoredDevice) => ({ authorization: "Bearer " + phone.clientToken, "x-kulo-connector": connToken! });
+  const mobileHdrs = (phone: StoredDevice) => ({ authorization: "Bearer " + phone.clientToken, "x-kulo-connector": conn.getToken() });
   const ws = (url: string, headers: http.OutgoingHttpHeaders) => {
     const s = new WebSocket(url, { headers, createConnection: (o: { port?: number | string }) => net.dial(o.port) });
     registerCleanup(() => s.terminate());
@@ -374,7 +367,7 @@ async function bootSharedHub(devices: StoredDevice[], opts: { observeEndpoints?:
       fs.rmSync(dir, { recursive: true, force: true });
     }
   };
-  return { dir, hub, server, request, connStatus, defaultCand, ensure, mobileHdrs, ws, publish, nextWait, listen: net.listen, close };
+  return { dir, hub, server, request, connStatus, defaultCand, ensure: conn.ensure, mobileHdrs, ws, publish, nextWait, listen: net.listen, close };
 }
 type SharedHub = Awaited<ReturnType<typeof bootSharedHub>>;
 

@@ -16,7 +16,7 @@ import { ApnsRelaySender, type ApnsRelaySendResult } from "../packages/hub/src/a
 import type { ApnsRuntimeOptions } from "../packages/hub/src/apns-runtime.js";
 import { ApnsStore } from "../packages/hub/src/apns-store.js";
 import type { ConnectionVaultError } from "../packages/hub/src/connection-vault-errors.js";
-import { MobileConnector, type MobileConnectorStatus } from "../packages/hub/src/mobile-connector.js";
+import type { MobileConnectorStatus } from "../packages/hub/src/mobile-connector.js";
 import {
   createTestVault, makePairedPeer, makeTicketCard, makeTopicSummary, writeDevicesJson,
 } from "./helpers/domain-fixtures.js";
@@ -24,8 +24,9 @@ import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture, type HubFixture } from "./helpers/hub-harness.js";
 import { connectWsClient } from "./helpers/net-ws-harness.js";
 import {
-  blindPushId as blindId, createNativePushFixture, invokeApnsRoute, makeApnsE2eeKey as e2eeKey,
-  makeApnsGrant, openPushPayload as openInner, PUSH_DAY_MS as dayMs,
+  blindPushId as blindId, clusterJsonInit, createNativePushFixture, invokeApnsRoute,
+  makeApnsE2eeKey as e2eeKey, makeApnsGrant, openPushPayload as openInner,
+  PUSH_DAY_MS as dayMs, stubMockMobileConnector,
 } from "./helpers/push-harness.js";
 import { createDeferred, readJson, useTempDir, writeJson } from "./helpers/temp-env.js";
 
@@ -567,18 +568,16 @@ async function jsonRes<T = Record<string, unknown>>(pending: Promise<Response>, 
 
 describe("APNs HTTP routes", () => {
   let fx: HubFixture;
-  let connTok = "";
+  let mockConn: ReturnType<typeof stubMockMobileConnector>;
   let cToks: { desktop: string; ssh: string };
   let delivered: ReturnType<typeof vi.spyOn>;
   const pairedIds: string[] = [];
 
-  const req = (r: string, m = "GET", b?: unknown, t = HUB_TEST_ADMIN_TOKEN, h: Record<string, string> = {}) =>
-    fetch(fx.server!.url + r, {
-      method: m,
-      headers: { ...(t ? { authorization: "Bearer " + t } : {}), ...(b !== undefined ? { "content-type": "application/json" } : {}), ...h },
-      ...(b === undefined ? {} : { body: JSON.stringify(b) }),
-    });
-  const connH = () => ({ "x-kulo-connector": connTok, "x-forwarded-proto": "https" });
+  const req = (r: string, m = "GET", b?: unknown, t = HUB_TEST_ADMIN_TOKEN, h: Record<string, string> = {}) => {
+    const init = clusterJsonInit(m, b, t);
+    return fetch(fx.server!.url + r, { ...init, headers: { ...init.headers, ...h } });
+  };
+  const connH = () => ({ "x-kulo-connector": mockConn.getToken(), "x-forwarded-proto": "https" });
   const push = (r: string, m = "GET", b?: unknown, t = HUB_TEST_ADMIN_TOKEN, h?: Record<string, string>) => req("/api/mobile/push/" + r, m, b, t, h);
   const mob = (p: MobilePairingProfile, r: string, m = "GET", b?: unknown, h: Record<string, string> = {}) => push(r, m, b, p.clientToken, { ...connH(), ...h });
   async function pair(name: string, comp?: MobilePairingProfile) {
@@ -604,11 +603,7 @@ describe("APNs HTTP routes", () => {
       hubId, spkiSHA256: "a".repeat(64), candidates: [{ route: "lan", origin: "https://192.0.2.10:7789" }],
       tailscale: { mode: "unavailable", state: "unavailable", loginAvailable: false },
     };
-    vi.spyOn(MobileConnector.prototype, "ensure").mockResolvedValue(status);
-    vi.spyOn(MobileConnector.prototype, "status").mockImplementation(async function (this: MobileConnector) {
-      connTok = this.token;
-      return status;
-    });
+    mockConn = stubMockMobileConnector(status);
     delivered = vi.spyOn(ApnsRelaySender.prototype, "send").mockImplementation(async () => ({ ok: true, status: 200, apnsId: randomUUID() }));
     const stateDir = useTempDir("kulo-apns-routes-", { autoCleanup: false });
     const desktop = makePairedPeer("desktop", "desktop", { clientToken: cToks.desktop });

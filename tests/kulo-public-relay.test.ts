@@ -8,7 +8,6 @@ import net from "node:net";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import tls from "node:tls";
-import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import * as E from "@kulo/env";
 import type { EnvManagerOptions } from "../packages/env/src/bridge.js";
@@ -25,6 +24,7 @@ import { makeHealthBatch } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import { createHubFixture } from "./helpers/hub-harness.js";
 import { connectWsClient, createMockHttpServer, listenServer, waitWsClosed } from "./helpers/net-ws-harness.js";
+import { getFreePort as freePort, resolveMobileConnectorBinary } from "./helpers/push-harness.js";
 import { readJson, registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 import { hasWatchTestConnector, openWatchTestHub } from "./helpers/watch-hub.js";
 
@@ -515,9 +515,7 @@ describe("EnvManager connection leases & stream resumption", () => {
 });
 
 // 4. Shared native mobile TLS connector harness (public relay + mobile HTTP)
-const binary = process.env.KULO_CONNECTOR_PATH?.trim() || fileURLToPath(
-  new URL(`../packages/hub/native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url),
-);
+const binary = resolveMobileConnectorBinary();
 const localInfo = { hostname: "primary", platform: "linux", arch: "arm64", release: "t", cpu: "t", memoryBytes: 1024, ips: ["192.168.42.10"] };
 const protoHdr = { "x-kulo-mobile-protocol": "2" };
 const [pairP, connP, invP] = ["/api/mobile/pair", "/api/mobile/connection", "/api/mobile/invitations"];
@@ -531,12 +529,6 @@ const pairPayload = (d: P.MobileInvitationData, platform: string, deviceName: st
   installationId: randomUUID(), attemptId: randomUUID(), deviceName,
   info: { hostname: `test-${platform}`, platform, arch: platform === "watchos" ? "arm64_32" : "arm64", release: "16", cpu: "", memoryBytes: 0, ips: [], ...extra },
 });
-async function freePort() {
-  const srv = net.createServer();
-  const port = await listenServer(srv, 0, "127.0.0.1", false);
-  await new Promise<void>((r) => srv.close(() => r()));
-  return port;
-}
 const tlsFetch = (
   orig: string, spki: string, p: string,
   o: { m?: string; b?: unknown; t?: string; h?: Record<string, string>; lo?: boolean } = {},

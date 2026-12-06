@@ -31,7 +31,8 @@ import { consumedOutboxReceipts } from "../packages/web/src/features/chat/reliab
 import {
   createHubFixture, sendAndWait, textTurn, toolResults, toolTurn, type HubFixture,
 } from "./helpers/hub-harness.js";
-import { stubEnv, waitFor } from "./helpers/temp-env.js";
+import { stubCleanHubEnv } from "./helpers/push-harness.js";
+import { waitFor } from "./helpers/temp-env.js";
 
 const ctx = BACKGROUND_CONTEXT;
 const HAR = "[KULO_HOST_ACTION_REQUEST]";
@@ -53,10 +54,7 @@ const submitC = (hub: HubFixture["hub"], content: string, data?: Record<string, 
 const hasText = (view: Awaited<ReturnType<HubFixture["hub"]["getTopicView"]>>, s: string) =>
   view.messages.some((m) => m.text.includes(s));
 
-beforeEach(() => stubEnv({
-  KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
-  KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
-}));
+beforeEach(() => stubCleanHubEnv());
 
 describe("CoordinatorEventEntry isolation", () => {
   it("classifies internal markers", () => {
