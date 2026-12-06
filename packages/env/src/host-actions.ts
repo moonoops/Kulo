@@ -1,860 +1,337 @@
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  HOST_ACTION_MAX_RESULT,
-  classifyShellSafetyFloor,
-  isHostActionRequest,
-  redactSecrets,
-  redactSensitiveText,
-  type ExecutionTrustMode,
-  type HostActionRequest,
-  type HostActionResult,
-  type HostActionStepResult,
-  type HostPathCheck,
-  type HostPortEntry,
-  type HostProcessEntry,
+  HOST_ACTION_MAX_RESULT, classifyShellSafetyFloor, isHostActionRequest, redactSecrets, redactSensitiveText,
+  type ExecutionTrustMode, type HostActionRequest, type HostActionResult, type HostActionStepResult,
+  type HostPathCheck, type HostPortEntry, type HostProcessEntry,
 } from "@kulo/protocol";
+import { check, defined, hex, isSafePort, runCancellable } from "./computer-browser-host.js";
 import {
-  buildHostMaintenanceSandboxProfile,
-  canonicalExecutionPath,
-  defaultProtectedPaths,
-  hasWorkerBasicOrFullIsolation,
-  isApplicationPrivatePath,
-  nativeProtectedPaths,
-  workerExecutionPath,
-  workerIsolationCapabilities,
-  workerProxyEnvironment,
+  buildHostMaintenanceSandboxProfile, canonicalDefaultProtectedPaths, canonicalExecutionPath,
+  createMacSandboxCleanupCommand, defaultProtectedPaths, hasWorkerBasicOrFullIsolation, isApplicationPrivatePath,
+  macSandboxCleanupAvailable, nativeProtectedPaths, workerExecutionPath, workerIsolationCapabilities, workerProxyEnvironment,
 } from "./isolation.js";
-import { createMacSandboxCleanupCommand, macSandboxCleanupAvailable } from "./isolation-macos.js";
 import { createLinuxHostMaintenanceCommand, linuxSandboxAvailable } from "./isolation-linux.js";
 import { cleanupWindowsSandboxCommand, createWindowsSandboxCommand } from "./isolation-windows.js";
-import { removeReadonlyTreeSync, safeChmodSync } from "./platform-fs.js";
+import { ensurePrivateDir, isWithinCanonicalDir, removeReadonlyTreeSync, safeChmodSync } from "./platform-fs.js";
 import { buildTrustedHostEnv } from "./trusted-execution.js";
 import { cleanSupervisedExecution, processFingerprint, supervisedCommand } from "./worker-supervisor.js";
 
 const execFileAsync = promisify(execFile);
-
-const MAX_OUTPUT_BYTES = 64 * 1024;
-const DEFAULT_RUN_TIMEOUT_MS = 120_000;
-const INSPECT_TIMEOUT_MS = 10_000;
-
-const PRIVILEGE_ESCALATION_PATTERNS: readonly RegExp[] = [
-  /(?:^|[;&|`(]\s*)(?:\/usr\/bin\/)?sudo(?:\s|$)/,
-  /(?:^|[;&|`(]\s*)(?:\/usr\/bin\/)?doas(?:\s|$)/,
-  /(?:^|[;&|`(]\s*)(?:\/usr\/bin\/)?pkexec(?:\s|$)/,
-  /(?:^|[;&|`(]\s*)(?:\/usr\/bin\/)?su(?:\s+|$)/,
-  /with\s+administrator\s+privileges/i,
-];
-
-function sanitizeOutput(text: string): string {
-  return redactSensitiveText(redactSecrets(text));
-}
-
-function inside(candidate: string, directory: string): boolean {
-  const relative = path.relative(directory, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
+const MAX_OUTPUT = 64 * 1024;
+const PRIV_RE = [/(?:^|[;&|`(]\s*)(?:\/usr\/bin\/)?(?:sudo|doas|pkexec|su)(?:\s|$)/, /with\s+administrator\s+privileges/i] as const;
+const sanitize = (s: string) => redactSensitiveText(redactSecrets(s));
+const safe = (fn: () => void) => { try { fn(); } catch { /* best-effort */ } };
 
 export function expandHostPath(raw: string, homeDir = os.homedir()): string {
-  const trimmed = raw.trim();
-  if (trimmed === "~") return homeDir;
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return path.join(homeDir, trimmed.slice(2));
-  }
-  return trimmed;
+  const t = raw.trim();
+  return t === "~" ? homeDir : t.startsWith("~/") || t.startsWith("~\\") ? path.join(homeDir, t.slice(2)) : t;
 }
 
-export function validateHostMaintenanceCommands(
-  commands: readonly string[],
-  options?: { executionMode?: ExecutionTrustMode },
-): void {
+export function validateHostMaintenanceCommands(commands: readonly string[], options?: { executionMode?: ExecutionTrustMode }): void {
   const trusted = options?.executionMode === "trusted";
-  for (const command of commands) {
-    const floor = classifyShellSafetyFloor(command);
-    if (floor.verdict === "block") {
-      throw new Error(`已拦截高危系统命令："${command.slice(0, 120)}"`);
-    }
-    if (!trusted) {
-      for (const pattern of PRIVILEGE_ESCALATION_PATTERNS) {
-        if (pattern.test(command)) {
-          throw new Error("本机运维操作以当前登录用户权限运行，不支持 sudo / 管理员提权；如需管理员权限，请由用户在终端手动执行。");
-        }
-      }
-    }
+  for (const cmd of commands) {
+    check(classifyShellSafetyFloor(cmd).verdict !== "block", `已拦截高危系统命令："${cmd.slice(0, 120)}"`);
+    check(trusted || !PRIV_RE.some((re) => re.test(cmd)), "本机运维不支持 sudo / 管理员提权，请在终端手动执行。");
   }
 }
 
-function resolveProtectedCanonical(extraProtected: readonly string[], trusted = false): string[] {
-  const raw = nativeProtectedPaths(trusted ? [...extraProtected] : [...defaultProtectedPaths(), ...extraProtected]);
-  const out = new Set<string>();
-  for (const entry of raw) {
-    try {
-      out.add(canonicalExecutionPath(entry));
-    } catch {
-      // Skip unresolvable paths
-    }
-  }
+function resolveProtectedCanonical(extra: readonly string[], trusted = false): string[] {
+  const out = new Set<string>(trusted ? [] : canonicalDefaultProtectedPaths());
+  for (const e of nativeProtectedPaths(extra)) { try { out.add(canonicalExecutionPath(e)); } catch { /* unresolvable */ } }
   return [...out];
 }
 
-function isProtectedPath(candidate: string, canonicalProtected: readonly string[], trusted = false): boolean {
+function isProtectedPath(candidate: string, protectedSet: readonly string[], trusted = false): boolean {
   let actual: string;
-  try {
-    actual = canonicalExecutionPath(candidate);
-  } catch {
-    return true;
-  }
-  if (!trusted) {
-    if (process.platform === "darwin" && (actual === "/System/Volumes/Data" || actual.startsWith("/System/Volumes/Data/"))) {
-      return true;
-    }
-    if (isApplicationPrivatePath(actual)) return true;
-  }
-  return canonicalProtected.some((blocked) => inside(actual, blocked));
+  try { actual = canonicalExecutionPath(candidate); } catch { return true; }
+  const macData = process.platform === "darwin" && (actual === "/System/Volumes/Data" || actual.startsWith("/System/Volumes/Data/"));
+  if (!trusted && (macData || isApplicationPrivatePath(actual))) return true;
+  return protectedSet.some((b) => isWithinCanonicalDir(actual, b));
 }
 
-function parsePosixProcesses(stdout: string, filter: string | undefined, limit: number): HostProcessEntry[] {
-  const needle = filter?.trim().toLowerCase();
-  const entries: HostProcessEntry[] = [];
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const match = /^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(line);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    const ppid = Number(match[2]);
-    const cpu = match[3]!;
-    const mem = match[4]!;
-    const rawArgs = match[5]!.trim();
-    const firstToken = rawArgs.split(/\s+/, 1)[0] ?? rawArgs;
-    const name = path.basename(firstToken).slice(0, 120);
-    const command = sanitizeOutput(rawArgs).slice(0, 300);
-    if (needle && !name.toLowerCase().includes(needle) && !command.toLowerCase().includes(needle) && String(pid) !== needle) {
-      continue;
-    }
-    entries.push({ pid, ppid, cpu, mem, name, command });
-    if (entries.length >= limit) break;
-  }
-  return entries;
-}
-
-function parseLsofListeningPorts(stdout: string, filter: string | undefined, limit: number): HostPortEntry[] {
-  const needle = filter?.trim().toLowerCase();
-  const entries: HostPortEntry[] = [];
-  const seen = new Set<string>();
-  let currentPid: number | undefined;
-  let currentCommand: string | undefined;
-  for (const line of stdout.split(/\r?\n/)) {
-    if (!line) continue;
-    const tag = line[0];
-    const value = line.slice(1);
-    if (tag === "p") {
-      const parsed = Number(value);
-      currentPid = Number.isInteger(parsed) ? parsed : undefined;
-      currentCommand = undefined;
-    } else if (tag === "c") {
-      currentCommand = value.slice(0, 120);
-    } else if (tag === "n") {
-      const colonIdx = value.lastIndexOf(":");
-      if (colonIdx <= 0) continue;
-      const localAddress = value.slice(0, colonIdx);
-      const port = Number(value.slice(colonIdx + 1));
-      if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-      const key = `tcp|${localAddress}|${port}|${currentPid ?? ""}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (
-        needle &&
-        !String(port).includes(needle) &&
-        !localAddress.toLowerCase().includes(needle) &&
-        !(currentCommand ?? "").toLowerCase().includes(needle) &&
-        String(currentPid ?? "") !== needle
-      ) {
-        continue;
-      }
-      entries.push({
-        protocol: "tcp",
-        localAddress,
-        port,
-        ...(currentPid !== undefined ? { pid: currentPid } : {}),
-        ...(currentCommand ? { processName: currentCommand } : {}),
-      });
-      if (entries.length >= limit) break;
-    }
-  }
-  return entries;
-}
-
-function parseSsListeningPorts(stdout: string, filter: string | undefined, limit: number): HostPortEntry[] {
-  const needle = filter?.trim().toLowerCase();
-  const entries: HostPortEntry[] = [];
-  const seen = new Set<string>();
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("Netid") || line.startsWith("State")) continue;
-    const parts = line.split(/\s+/);
-    if (parts.length < 5) continue;
-    const proto = parts[0]!.toLowerCase().startsWith("udp") ? "udp" : "tcp";
-    const localCol = parts[0]!.toLowerCase().startsWith("tcp") || parts[0]!.toLowerCase().startsWith("udp") ? parts[4]! : parts[3]!;
-    const colonIdx = localCol.lastIndexOf(":");
-    if (colonIdx <= 0) continue;
-    const localAddress = localCol.slice(0, colonIdx);
-    const port = Number(localCol.slice(colonIdx + 1));
-    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-    const procMatch = /users:\(\("([^"]+)",pid=(\d+)/.exec(line);
-    const processName = procMatch?.[1]?.slice(0, 120);
-    const pid = procMatch?.[2] ? Number(procMatch[2]) : undefined;
-    const key = `${proto}|${localAddress}|${port}|${pid ?? ""}`;
-    if (seen.has(key)) continue;
+function collectPorts(plat: NodeJS.Platform, stdout: string, filter: string | undefined, limit: number): HostPortEntry[] {
+  const needle = filter?.trim().toLowerCase(), out: HostPortEntry[] = [], seen = new Set<string>();
+  const emit = (protocol: "tcp" | "udp", addr: string, rawPid?: number, rawProc?: string) => {
+    const colon = addr.lastIndexOf(":");
+    if (colon <= 0 || out.length >= limit) return;
+    const localAddress = addr.slice(0, colon), port = Number(addr.slice(colon + 1));
+    if (!isSafePort(port)) return;
+    const pid = rawPid !== undefined && Number.isInteger(rawPid) ? rawPid : undefined;
+    const key = `${protocol}|${localAddress}|${port}|${pid ?? ""}`;
+    if (seen.has(key)) return;
     seen.add(key);
-    if (
-      needle &&
-      !String(port).includes(needle) &&
-      !localAddress.toLowerCase().includes(needle) &&
-      !(processName ?? "").toLowerCase().includes(needle) &&
-      String(pid ?? "") !== needle
-    ) {
+    const processName = rawProc?.slice(0, 120);
+    if (needle && !String(port).includes(needle) && !localAddress.toLowerCase().includes(needle)
+      && !(processName ?? "").toLowerCase().includes(needle) && String(pid ?? "") !== needle) return;
+    out.push({ protocol, localAddress, port, ...defined({ pid, processName }) });
+  };
+  let lPid: number | undefined, lProc: string | undefined;
+  for (const raw of stdout.split(/\r?\n/)) {
+    if (out.length >= limit) break;
+    if (plat === "darwin") {
+      if (!raw) continue;
+      const t = raw[0], v = raw.slice(1);
+      if (t === "p") { lPid = Number.isInteger(Number(v)) ? Number(v) : undefined; lProc = undefined; }
+      else if (t === "c") lProc = v;
+      else if (t === "n") emit("tcp", v, lPid, lProc);
       continue;
     }
-    entries.push({
-      protocol: proto,
-      localAddress,
-      port,
-      ...(pid !== undefined ? { pid } : {}),
-      ...(processName ? { processName } : {}),
-    });
-    if (entries.length >= limit) break;
+    const line = raw.trim(), p = line.split(/\s+/);
+    if (plat === "linux" && line && !line.startsWith("Netid") && !line.startsWith("State") && p.length >= 5) {
+      const p0 = p[0]!.toLowerCase(), m = /users:\(\("([^"]+)",pid=(\d+)/.exec(line);
+      emit(p0.startsWith("udp") ? "udp" : "tcp", p0.startsWith("tcp") || p0.startsWith("udp") ? p[4]! : p[3]!, m?.[2] ? Number(m[2]) : undefined, m?.[1]);
+    } else if (plat === "win32" && p.length >= 5 && p[0] === "TCP" && p[3] === "LISTENING") emit("tcp", p[1]!, Number(p[4]));
   }
-  return entries;
+  return out;
 }
 
-function parseWindowsNetstatPorts(stdout: string, filter: string | undefined, limit: number): HostPortEntry[] {
-  const needle = filter?.trim().toLowerCase();
-  const entries: HostPortEntry[] = [];
-  const seen = new Set<string>();
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith("TCP")) continue;
-    const parts = line.split(/\s+/);
-    if (parts.length < 5 || parts[3] !== "LISTENING") continue;
-    const localCol = parts[1]!;
-    const colonIdx = localCol.lastIndexOf(":");
-    if (colonIdx <= 0) continue;
-    const localAddress = localCol.slice(0, colonIdx);
-    const port = Number(localCol.slice(colonIdx + 1));
-    const pid = Number(parts[4]);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-    const key = `tcp|${localAddress}|${port}|${Number.isInteger(pid) ? pid : ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (needle && !String(port).includes(needle) && !localAddress.toLowerCase().includes(needle) && String(pid) !== needle) {
-      continue;
-    }
-    entries.push({
-      protocol: "tcp",
-      localAddress,
-      port,
-      ...(Number.isInteger(pid) ? { pid } : {}),
-    });
-    if (entries.length >= limit) break;
-  }
-  return entries;
+const collector = (limit: number) => {
+  const buf: Buffer[] = []; let n = 0, trunc = false;
+  return {
+    push(c: Buffer) {
+      if (n >= limit) { trunc = true; return; }
+      const s = c.subarray(0, limit - n); buf.push(s); n += s.byteLength;
+      if (s.byteLength < c.byteLength) trunc = true;
+    },
+    text: () => Buffer.concat(buf).toString("utf8"), get truncated() { return trunc; },
+  };
+};
+
+interface HostActionServiceOptions {
+  controlRoot: string; getProtectedPaths: () => readonly string[]; getCoreProtectedPaths?: () => readonly string[];
+  getExecutionTrustMode?: () => ExecutionTrustMode; getBlockedEnvNames?: () => Iterable<string>;
 }
 
 export class HostActionService {
-  readonly #controlRoot: string;
-  readonly #getProtectedPaths: () => readonly string[];
-  readonly #getCoreProtectedPaths?: () => readonly string[];
-  readonly #getExecutionTrustMode?: () => ExecutionTrustMode;
-  readonly #getBlockedEnvNames?: () => Iterable<string>;
-  readonly #activeControllers = new Set<AbortController>();
+  readonly #root: string;
+  readonly #opts: HostActionServiceOptions;
+  readonly #active = new Set<AbortController>();
+  constructor(options: HostActionServiceOptions) { this.#root = path.resolve(options.controlRoot); this.#opts = options; }
 
-  constructor(options: {
-    controlRoot: string;
-    getProtectedPaths: () => readonly string[];
-    getCoreProtectedPaths?: () => readonly string[];
-    getExecutionTrustMode?: () => ExecutionTrustMode;
-    getBlockedEnvNames?: () => Iterable<string>;
-  }) {
-    this.#controlRoot = path.resolve(options.controlRoot);
-    this.#getProtectedPaths = options.getProtectedPaths;
-    this.#getCoreProtectedPaths = options.getCoreProtectedPaths;
-    this.#getExecutionTrustMode = options.getExecutionTrustMode;
-    this.#getBlockedEnvNames = options.getBlockedEnvNames;
+  #mode(req: HostActionRequest): ExecutionTrustMode { return req.executionMode ?? this.#opts.getExecutionTrustMode?.() ?? "sandboxed"; }
+  #protectedFor(mode: ExecutionTrustMode): readonly string[] {
+    return [...(mode === "trusted" ? (this.#opts.getCoreProtectedPaths?.() ?? []) : this.#opts.getProtectedPaths()), this.#root];
   }
-
-  #resolveMode(request: HostActionRequest): ExecutionTrustMode {
-    return request.executionMode ?? this.#getExecutionTrustMode?.() ?? "sandboxed";
-  }
-
-  #protectedPathsForMode(mode: ExecutionTrustMode): readonly string[] {
-    if (mode === "trusted") {
-      return [...(this.#getCoreProtectedPaths?.() ?? []), this.#controlRoot];
-    }
-    return [...this.#getProtectedPaths(), this.#controlRoot];
-  }
-
-  async suspend(): Promise<void> {
-    for (const controller of this.#activeControllers) {
-      controller.abort();
-    }
-    this.#activeControllers.clear();
-  }
+  async suspend(): Promise<void> { for (const c of this.#active) c.abort(); this.#active.clear(); }
 
   async execute(request: HostActionRequest, signal?: AbortSignal): Promise<HostActionResult> {
-    if (!isHostActionRequest(request)) {
-      throw new Error("Invalid host action request");
-    }
-    const controller = new AbortController();
-    const onAbort = () => controller.abort();
+    check(isHostActionRequest(request), "Invalid host action request");
+    const ctrl = new AbortController(), onAbort = () => ctrl.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) controller.abort();
-    this.#activeControllers.add(controller);
-    try {
-      if (request.kind === "inspect") {
-        return await this.#inspect(request, controller.signal);
-      }
-      return await this.#run(request, controller.signal);
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      this.#activeControllers.delete(controller);
-    }
+    if (signal?.aborted) ctrl.abort();
+    this.#active.add(ctrl);
+    try { return request.kind === "inspect" ? await this.#inspect(request, ctrl.signal) : await this.#run(request, ctrl.signal); }
+    finally { signal?.removeEventListener("abort", onAbort); this.#active.delete(ctrl); }
   }
 
   async #inspectProcesses(filter: string | undefined, limit: number, signal: AbortSignal): Promise<HostProcessEntry[]> {
+    const needle = filter?.trim().toLowerCase(), entries: HostProcessEntry[] = [];
+    const add = (pid: number, name: string, rawCmd: string, extra?: { ppid?: number; cpu?: string; mem?: string }) => {
+      const n = name.slice(0, 120), command = sanitize(rawCmd).slice(0, 300);
+      if (needle && !n.toLowerCase().includes(needle) && !command.toLowerCase().includes(needle) && String(pid) !== needle) return;
+      entries.push({ pid, ...defined(extra ?? {}), name: n, command });
+    };
     if (process.platform === "win32") {
-      const psScript = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress";
-      const { stdout } = await execFileAsync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psScript], {
-        timeout: INSPECT_TIMEOUT_MS,
-        maxBuffer: 4 * 1024 * 1024,
-        signal,
-        windowsHide: true,
+      const psCmd = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+      const { stdout } = await execFileAsync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCmd], {
+        timeout: 10_000, maxBuffer: 4 * 1024 * 1024, signal, windowsHide: true,
       });
-      const parsed = JSON.parse(stdout || "[]") as Array<{ ProcessId?: number; ParentProcessId?: number; Name?: string; CommandLine?: string }> | { ProcessId?: number; ParentProcessId?: number; Name?: string; CommandLine?: string };
-      const list = Array.isArray(parsed) ? parsed : [parsed];
-      const needle = filter?.trim().toLowerCase();
-      const entries: HostProcessEntry[] = [];
-      for (const item of list) {
-        if (!item || typeof item.ProcessId !== "number") continue;
-        const name = String(item.Name ?? "").slice(0, 120);
-        const command = sanitizeOutput(String(item.CommandLine ?? name)).slice(0, 300);
-        if (needle && !name.toLowerCase().includes(needle) && !command.toLowerCase().includes(needle) && String(item.ProcessId) !== needle) continue;
-        entries.push({
-          pid: item.ProcessId,
-          ...(typeof item.ParentProcessId === "number" ? { ppid: item.ParentProcessId } : {}),
-          name,
-          command,
-        });
+      const parsed = JSON.parse(stdout || "[]") as unknown;
+      for (const i of (Array.isArray(parsed) ? parsed : [parsed]) as Array<Record<string, unknown>>) {
+        if (!i || typeof i.ProcessId !== "number") continue;
+        add(i.ProcessId, String(i.Name ?? ""), String(i.CommandLine ?? i.Name ?? ""), { ppid: typeof i.ParentProcessId === "number" ? i.ParentProcessId : undefined });
         if (entries.length >= limit) break;
       }
       return entries;
     }
-    const psBin = fs.existsSync("/bin/ps") ? "/bin/ps" : "ps";
-    const { stdout } = await execFileAsync(psBin, ["-axo", "pid=,ppid=,pcpu=,pmem=,args="], {
-      timeout: INSPECT_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
-      signal,
-    });
-    return parsePosixProcesses(stdout, filter, limit);
+    const { stdout } = await execFileAsync(fs.existsSync("/bin/ps") ? "/bin/ps" : "ps", ["-axo", "pid=,ppid=,pcpu=,pmem=,args="], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024, signal });
+    for (const raw of stdout.split(/\r?\n/)) {
+      const m = /^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(raw.trim());
+      if (!m) continue;
+      const cmd = m[5]!.trim();
+      add(Number(m[1]), path.basename(cmd.split(/\s+/, 1)[0] ?? cmd), cmd, { ppid: Number(m[2]), cpu: m[3]!, mem: m[4]! });
+      if (entries.length >= limit) break;
+    }
+    return entries;
   }
 
   async #inspectPorts(filter: string | undefined, limit: number, signal: AbortSignal): Promise<HostPortEntry[]> {
-    if (process.platform === "darwin") {
-      try {
-        const { stdout } = await execFileAsync("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"], {
-          timeout: INSPECT_TIMEOUT_MS,
-          maxBuffer: 2 * 1024 * 1024,
-          signal,
-        });
-        return parseLsofListeningPorts(stdout, filter, limit);
-      } catch (error) {
-        const stdout = (error as { stdout?: string })?.stdout;
-        if (typeof stdout === "string" && stdout.trim()) {
-          return parseLsofListeningPorts(stdout, filter, limit);
-        }
-        return [];
-      }
+    const plat = process.platform;
+    const spec = plat === "darwin" ? ["/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]] as const
+      : plat === "linux" ? ["ss", ["-tlnp"]] as const
+      : plat === "win32" ? ["netstat.exe", ["-ano"]] as const : undefined;
+    if (!spec) return [];
+    try {
+      const { stdout } = await execFileAsync(spec[0], spec[1], {
+        timeout: 10_000, maxBuffer: 2 * 1024 * 1024, signal, ...(plat === "win32" ? { windowsHide: true } : {}),
+      });
+      return collectPorts(plat, stdout, filter, limit);
+    } catch (err) {
+      const out = plat === "darwin" ? (err as { stdout?: string })?.stdout : undefined;
+      return typeof out === "string" && out.trim() ? collectPorts(plat, out, filter, limit) : [];
     }
-    if (process.platform === "linux") {
-      try {
-        const { stdout } = await execFileAsync("ss", ["-tlnp"], {
-          timeout: INSPECT_TIMEOUT_MS,
-          maxBuffer: 2 * 1024 * 1024,
-          signal,
-        });
-        return parseSsListeningPorts(stdout, filter, limit);
-      } catch {
-        return [];
-      }
-    }
-    if (process.platform === "win32") {
-      try {
-        const { stdout } = await execFileAsync("netstat.exe", ["-ano"], {
-          timeout: INSPECT_TIMEOUT_MS,
-          maxBuffer: 2 * 1024 * 1024,
-          signal,
-          windowsHide: true,
-        });
-        return parseWindowsNetstatPorts(stdout, filter, limit);
-      } catch {
-        return [];
-      }
-    }
-    return [];
   }
 
-  #inspectPaths(rawPaths: readonly string[], canonicalProtected: readonly string[], trusted: boolean): HostPathCheck[] {
-    const homeDir = os.homedir();
-    const results: HostPathCheck[] = [];
-    for (const raw of rawPaths) {
-      const expanded = expandHostPath(raw, homeDir);
-      if (!path.isAbsolute(expanded)) {
-        results.push({ path: raw, status: "error" });
-        continue;
-      }
-      if (isProtectedPath(expanded, canonicalProtected, trusted)) {
-        results.push({ path: raw, status: "denied" });
-        continue;
-      }
+  #inspectPaths(rawPaths: readonly string[], protectedSet: readonly string[], trusted: boolean): HostPathCheck[] {
+    const home = os.homedir();
+    return rawPaths.map((raw): HostPathCheck => {
+      const exp = expandHostPath(raw, home);
+      if (!path.isAbsolute(exp)) return { path: raw, status: "error" };
+      if (isProtectedPath(exp, protectedSet, trusted)) return { path: raw, status: "denied" };
       try {
-        const lstat = fs.lstatSync(expanded);
-        const resolved = canonicalExecutionPath(expanded);
-        if (isProtectedPath(resolved, canonicalProtected, trusted)) {
-          results.push({ path: raw, status: "denied" });
-          continue;
-        }
-        if (lstat.isSymbolicLink()) {
-          results.push({ path: raw, resolvedPath: resolved, status: "symlink" });
-        } else if (lstat.isDirectory()) {
-          const rawEntries = fs.readdirSync(resolved);
-          const allEntries = rawEntries
-            .filter((name) => !isProtectedPath(path.join(resolved, name), canonicalProtected, trusted))
-            .sort((a, b) => a.localeCompare(b));
-          const protectedEntriesOmitted = allEntries.length < rawEntries.length;
-          const maxEntries = 40;
-          results.push({
-            path: raw,
-            resolvedPath: resolved,
-            status: "directory",
-            entries: allEntries.slice(0, maxEntries),
-            ...(allEntries.length > maxEntries ? { truncated: true } : {}),
-            ...(protectedEntriesOmitted ? { protectedEntriesOmitted: true } : {}),
-          });
-        } else {
-          results.push({ path: raw, resolvedPath: resolved, status: "file" });
-        }
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") {
-          results.push({ path: raw, status: "missing" });
-        } else if (code === "EACCES" || code === "EPERM") {
-          results.push({ path: raw, status: "denied" });
-        } else {
-          results.push({ path: raw, status: "error" });
-        }
+        const st = fs.lstatSync(exp), resolved = canonicalExecutionPath(exp);
+        if (isProtectedPath(resolved, protectedSet, trusted)) return { path: raw, status: "denied" };
+        if (st.isSymbolicLink()) return { path: raw, resolvedPath: resolved, status: "symlink" };
+        if (!st.isDirectory()) return { path: raw, resolvedPath: resolved, status: "file" };
+        const rawEntries = fs.readdirSync(resolved);
+        const visible = rawEntries.filter((n) => !isProtectedPath(path.join(resolved, n), protectedSet, trusted)).sort((a, b) => a.localeCompare(b));
+        return {
+          path: raw, resolvedPath: resolved, status: "directory", entries: visible.slice(0, 40),
+          ...defined({ truncated: visible.length > 40 ? true : undefined, protectedEntriesOmitted: visible.length < rawEntries.length ? true : undefined }),
+        };
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        return { path: raw, status: code === "ENOENT" || code === "ENOTDIR" ? "missing" : code === "EACCES" || code === "EPERM" ? "denied" : "error" };
       }
-    }
-    return results;
+    });
   }
 
-  async #inspect(
-    request: Extract<HostActionRequest, { kind: "inspect" }>,
-    signal: AbortSignal,
-  ): Promise<HostActionResult> {
-    const mode = this.#resolveMode(request);
-    const trusted = mode === "trusted";
-    const canonicalProtected = resolveProtectedCanonical(this.#protectedPathsForMode(mode), trusted);
-    const limit = request.limit ?? (request.scope === "summary" ? 40 : 80);
-    const includeProcesses = request.scope === "processes" || request.scope === "summary";
-    const includePorts = request.scope === "ports" || request.scope === "summary";
+  async #inspect(req: Extract<HostActionRequest, { kind: "inspect" }>, signal: AbortSignal): Promise<HostActionResult> {
+    const mode = this.#mode(req), trusted = mode === "trusted", limit = req.limit ?? (req.scope === "summary" ? 40 : 80);
+    const protectedSet = resolveProtectedCanonical(this.#protectedFor(mode), trusted);
     const [processes, ports] = await Promise.all([
-      includeProcesses ? this.#inspectProcesses(request.filter, limit, signal) : Promise.resolve(undefined),
-      includePorts ? this.#inspectPorts(request.filter, limit, signal) : Promise.resolve(undefined),
+      req.scope === "processes" || req.scope === "summary" ? this.#inspectProcesses(req.filter, limit, signal) : Promise.resolve(undefined),
+      req.scope === "ports" || req.scope === "summary" ? this.#inspectPorts(req.filter, limit, signal) : Promise.resolve(undefined),
     ]);
-    const paths = request.paths?.length ? this.#inspectPaths(request.paths, canonicalProtected, trusted) : undefined;
+    const paths = req.paths?.length ? this.#inspectPaths(req.paths, protectedSet, trusted) : undefined;
     return {
-      kind: "inspect",
-      platform: process.platform,
-      ok: true,
-      homeDir: os.homedir(),
-      hostname: os.hostname(),
-      arch: process.arch,
-      ...(processes ? { processes } : {}),
-      ...(ports ? { ports } : {}),
-      ...(paths ? { paths } : {}),
+      kind: "inspect", platform: process.platform, ok: true, homeDir: os.homedir(),
+      hostname: os.hostname(), arch: process.arch, ...defined({ processes, ports, paths }),
     };
   }
 
-  async #run(
-    request: Extract<HostActionRequest, { kind: "run" }>,
-    signal: AbortSignal,
-  ): Promise<HostActionResult> {
-    const mode = this.#resolveMode(request);
-    const trusted = mode === "trusted";
-    validateHostMaintenanceCommands(request.commands, { executionMode: mode });
-    const protectedPaths = nativeProtectedPaths(
-      trusted ? [...this.#protectedPathsForMode(mode)] : [...defaultProtectedPaths(), ...this.#protectedPathsForMode(mode)],
-    );
-    const canonicalProtected = resolveProtectedCanonical(protectedPaths, trusted);
-    const homeDir = os.homedir();
-    const rawCwd = request.cwd ? expandHostPath(request.cwd, homeDir) : homeDir;
-    if (!path.isAbsolute(rawCwd)) {
-      throw new Error("工作目录必须为绝对路径。");
-    }
-    if (isProtectedPath(rawCwd, canonicalProtected, trusted)) {
-      throw new Error("工作目录位于受保护的凭据或系统私有路径内，已拒绝执行。");
-    }
+  async #run(req: Extract<HostActionRequest, { kind: "run" }>, signal: AbortSignal): Promise<HostActionResult> {
+    const mode = this.#mode(req), trusted = mode === "trusted", plat = process.platform;
+    validateHostMaintenanceCommands(req.commands, { executionMode: mode });
+    const modeProt = this.#protectedFor(mode);
+    const protectedPaths = nativeProtectedPaths(trusted ? [...modeProt] : [...defaultProtectedPaths(), ...modeProt]);
+    const home = os.homedir(), rawCwd = req.cwd ? expandHostPath(req.cwd, home) : home;
+    check(path.isAbsolute(rawCwd), "工作目录必须为绝对路径。");
+    check(!isProtectedPath(rawCwd, resolveProtectedCanonical(modeProt, trusted), trusted), "工作目录位于受保护路径内，已拒绝执行。");
     const cwd = canonicalExecutionPath(rawCwd);
-    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-      throw new Error(`工作目录不存在：${rawCwd}`);
-    }
-
+    check(fs.existsSync(cwd) && fs.statSync(cwd).isDirectory(), `工作目录不存在：${rawCwd}`);
     if (!trusted) {
-      if (process.platform === "darwin" && (!fs.existsSync("/usr/bin/sandbox-exec") || !macSandboxCleanupAvailable())) {
-        throw new Error("当前 macOS 设备缺少原生沙箱隔离后端，拒绝无隔离执行本机运维命令。");
-      }
-      if (process.platform === "linux" && !linuxSandboxAvailable()) {
-        throw new Error("当前 Linux 设备缺少 bubblewrap 原生沙箱后端，拒绝无隔离执行本机运维命令。");
-      }
-      if (process.platform === "win32" && !hasWorkerBasicOrFullIsolation(workerIsolationCapabilities())) {
-        throw new Error("当前 Windows 设备缺少原生沙箱隔离后端，拒绝无隔离执行本机运维命令。");
-      }
+      const isolated = plat === "darwin" ? fs.existsSync("/usr/bin/sandbox-exec") && macSandboxCleanupAvailable()
+        : plat === "linux" ? linuxSandboxAvailable()
+        : plat === "win32" ? hasWorkerBasicOrFullIsolation(workerIsolationCapabilities()) : true;
+      check(isolated, `当前 ${plat} 设备缺少原生沙箱隔离后端，拒绝无隔离执行。`);
     }
-
-    const totalTimeoutMs = request.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-    const deadline = Date.now() + totalTimeoutMs;
-    const steps: HostActionStepResult[] = [];
-    let stdout = "";
-    let stderr = "";
-    let truncated = false;
-    let lastExitCode = 0;
-
-    for (const command of request.commands) {
-      if (signal.aborted) {
-        throw new Error("本机运维操作已取消。");
-      }
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        throw new Error(`本机运维操作超时（>${Math.round(totalTimeoutMs / 1000)}s）。`);
-      }
-      const step = await this.#runSingleStep({
-        command,
-        cwd,
-        protectedPaths,
-        trusted,
-        timeoutMs: remainingMs,
-        signal,
-      });
-      steps.push({ command, exitCode: step.exitCode });
-      lastExitCode = step.exitCode;
-      if (step.stdout) {
-        const prefix = request.commands.length > 1 ? `$ ${command}\n` : "";
-        const next = `${stdout}${stdout ? "\n" : ""}${prefix}${step.stdout}`;
-        if (Buffer.byteLength(next, "utf8") > MAX_OUTPUT_BYTES) {
-          stdout = next.slice(0, MAX_OUTPUT_BYTES);
-          truncated = true;
-        } else {
-          stdout = next;
-        }
-      }
-      if (step.stderr) {
-        const next = `${stderr}${stderr ? "\n" : ""}${step.stderr}`;
-        if (Buffer.byteLength(next, "utf8") > MAX_OUTPUT_BYTES) {
-          stderr = next.slice(0, MAX_OUTPUT_BYTES);
-          truncated = true;
-        } else {
-          stderr = next;
-        }
-      }
+    const totalMs = req.timeoutMs ?? 120_000, deadline = Date.now() + totalMs, steps: HostActionStepResult[] = [];
+    let stdout = "", stderr = "", truncated = false, exitCode = 0;
+    const append = (cur: string, add: string) => {
+      const next = `${cur}${cur ? "\n" : ""}${add}`;
+      return Buffer.byteLength(next, "utf8") <= MAX_OUTPUT ? next : ((truncated = true), next.slice(0, MAX_OUTPUT));
+    };
+    for (const command of req.commands) {
+      check(!signal.aborted, "本机运维操作已取消。");
+      const rem = deadline - Date.now(); check(rem > 0, `本机运维超时（>${Math.round(totalMs / 1000)}s）。`);
+      const step = await this.#runStep({ command, cwd, protectedPaths, trusted, timeoutMs: rem, signal });
+      steps.push({ command, exitCode: step.exitCode }); exitCode = step.exitCode;
+      if (step.stdout) stdout = append(stdout, `${req.commands.length > 1 ? `$ ${command}\n` : ""}${step.stdout}`);
+      if (step.stderr) stderr = append(stderr, step.stderr);
       if (step.truncated) truncated = true;
       if (step.exitCode !== 0) break;
     }
-
-    const redactedStdout = sanitizeOutput(stdout);
-    const redactedStderr = sanitizeOutput(stderr);
-    let result: HostActionResult = {
-      kind: "run",
-      platform: process.platform,
-      ok: lastExitCode === 0,
-      exitCode: lastExitCode,
-      stdout: redactedStdout,
-      stderr: redactedStderr,
-      ...(truncated ? { truncated: true } : {}),
-      steps,
-      ...(lastExitCode !== 0 ? { error: `命令退出码 ${lastExitCode}` } : {}),
+    const rOut = sanitize(stdout), rErr = sanitize(stderr);
+    const res: HostActionResult = {
+      kind: "run", platform: plat, ok: exitCode === 0, exitCode, stdout: rOut, stderr: rErr, steps,
+      ...defined({ truncated: truncated || undefined, error: exitCode !== 0 ? `命令退出码 ${exitCode}` : undefined }),
     };
-    if (JSON.stringify(result).length > HOST_ACTION_MAX_RESULT) {
-      result = {
-        ...result,
-        stdout: redactedStdout.slice(0, 48_000),
-        stderr: redactedStderr.slice(0, 24_000),
-        truncated: true,
-      };
-    }
-    return result;
+    return JSON.stringify(res).length > HOST_ACTION_MAX_RESULT ? { ...res, stdout: rOut.slice(0, 48_000), stderr: rErr.slice(0, 24_000), truncated: true } : res;
   }
 
-  async #runSingleStep(params: {
-    command: string;
-    cwd: string;
-    protectedPaths: readonly string[];
-    trusted: boolean;
-    timeoutMs: number;
-    signal: AbortSignal;
-  }): Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }> {
-    fs.mkdirSync(this.#controlRoot, { recursive: true, mode: 0o700 });
-    const controlDir = fs.realpathSync(fs.mkdtempSync(path.join(this.#controlRoot, "kulo-host-action-")));
+  #buildStep(p: { command: string; cwd: string; allProtected: readonly string[]; trusted: boolean; controlDir: string; sandboxTempDir?: string }) {
+    const home = os.homedir(), tmp = os.tmpdir(), isWin = process.platform === "win32", sysRoot = process.env.SystemRoot ?? "C:\\Windows";
+    const ps = path.win32.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const psArgs = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", p.command];
+    if (p.trusted) {
+      return {
+        wrapped: supervisedCommand(isWin ? [ps, ...psArgs] : ["/bin/bash", "-c", p.command], p.controlDir, undefined, { childStdin: "null", windowsJobObject: isWin }),
+        env: buildTrustedHostEnv({ sourceEnv: process.env, nonInteractiveSudo: true, blockedEnvNames: this.#opts.getBlockedEnvNames?.() }),
+      };
+    }
+    const pathEnv = workerExecutionPath(p.allProtected), proxyEnv = workerProxyEnvironment();
+    let wrapped: readonly string[], winCmd: readonly string[] | undefined;
+    if (process.platform === "darwin") {
+      const id = { marker: `kulo.worker.${hex(24)}`, negative: `kulo.unowned.${hex(24)}` };
+      const profile = buildHostMaintenanceSandboxProfile({ protectedPaths: p.allProtected, sandboxIdentity: id });
+      const inner = [
+        "/usr/bin/env", "-i", `PATH=${pathEnv}`, `HOME=${home}`, `KULO_HOST_HOME=${home}`, `TMPDIR=${tmp}`,
+        `USER=${os.userInfo().username}`, "LANG=en_US.UTF-8", "SHELL=/bin/bash", ...proxyEnv,
+        "/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", "-c", p.command,
+      ];
+      wrapped = supervisedCommand(inner, p.controlDir, createMacSandboxCleanupCommand(p.controlDir, id.marker, id.negative));
+    } else if (process.platform === "linux") {
+      wrapped = supervisedCommand(createLinuxHostMaintenanceCommand({
+        cwd: p.cwd, controlDir: p.controlDir, protectedPaths: p.allProtected, pathEnv, proxyEnv, command: p.command,
+      }), p.controlDir);
+    } else {
+      const iso = p.sandboxTempDir!;
+      winCmd = createWindowsSandboxCommand({
+        workspaceDir: p.cwd.toLowerCase() === home.toLowerCase() ? iso : p.cwd,
+        temporaryDir: iso, executable: ps, protectedPaths: p.allProtected, port: 1, networkBackend: "basic",
+      });
+      wrapped = supervisedCommand([...winCmd, ...psArgs], p.controlDir);
+    }
+    const env: NodeJS.ProcessEnv = isWin ? {
+      PATH: `${path.dirname(process.execPath)};${sysRoot}\\System32;${sysRoot}\\System32\\WindowsPowerShell\\v1.0`,
+      USERPROFILE: home, HOME: home, KULO_HOST_HOME: home, SystemRoot: sysRoot,
+      WINDIR: process.env.WINDIR ?? sysRoot, TEMP: tmp, TMP: tmp, ComSpec: process.env.ComSpec ?? "C:\\Windows\\System32\\cmd.exe",
+    } : { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, TMPDIR: tmp, LANG: "en_US.UTF-8" };
+    return { wrapped, env, winCmd };
+  }
+
+  async #runStep(p: { command: string; cwd: string; protectedPaths: readonly string[]; trusted: boolean; timeoutMs: number; signal: AbortSignal }): Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }> {
+    ensurePrivateDir(this.#root);
+    const controlDir = fs.realpathSync(fs.mkdtempSync(path.join(this.#root, "kulo-host-action-")));
     safeChmodSync(controlDir, 0o700);
-    let sandboxTempDir: string | undefined;
-    let windowsSandboxCmd: readonly string[] | undefined;
-
+    let sandboxTempDir: string | undefined, winCmd: readonly string[] | undefined;
     try {
-      if (!params.trusted && process.platform === "win32") {
-        sandboxTempDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kulo-host-action-tmp-")));
-      }
-      fs.writeFileSync(
-        path.join(controlDir, "owner.json"),
-        JSON.stringify({
-          ownerPid: process.pid,
-          ownerIdentity: processFingerprint(process.pid),
-          workspaceDir: params.cwd,
-          temporaryDir: sandboxTempDir ?? controlDir,
-          cleanupModel: params.trusted
-            ? process.platform === "win32" ? "windows-job" : "process-group"
-            : process.platform === "darwin" ? "macos-seatbelt" : "os-container",
-        }),
-        { mode: 0o600 },
-      );
-
-      const allProtected = [...params.protectedPaths, controlDir];
-      const homeDir = os.homedir();
-      let wrappedCommand: readonly string[];
-      let spawnEnv: NodeJS.ProcessEnv;
-
-      if (params.trusted) {
-        const innerCommand: readonly string[] =
-          process.platform === "win32"
-            ? [
-                path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", params.command,
-              ]
-            : ["/bin/bash", "-c", params.command];
-        wrappedCommand = supervisedCommand(innerCommand, controlDir, undefined, {
-          childStdin: "null",
-          windowsJobObject: process.platform === "win32",
-        });
-        spawnEnv = buildTrustedHostEnv({
-          sourceEnv: process.env,
-          nonInteractiveSudo: true,
-          blockedEnvNames: this.#getBlockedEnvNames?.(),
-        });
-      } else {
-        const pathEnv = workerExecutionPath(allProtected);
-        const proxyEnv = workerProxyEnvironment();
-        if (process.platform === "darwin") {
-          const sandboxIdentity = {
-            marker: `kulo.worker.${randomBytes(24).toString("hex")}`,
-            negative: `kulo.unowned.${randomBytes(24).toString("hex")}`,
-          };
-          const sandboxCleanup = createMacSandboxCleanupCommand(controlDir, sandboxIdentity.marker, sandboxIdentity.negative);
-          const profile = buildHostMaintenanceSandboxProfile({
-            protectedPaths: allProtected,
-            sandboxIdentity,
-          });
-          const innerCommand: readonly string[] = [
-            "/usr/bin/env",
-            "-i",
-            `PATH=${pathEnv}`,
-            `HOME=${homeDir}`,
-            `KULO_HOST_HOME=${homeDir}`,
-            `TMPDIR=${os.tmpdir()}`,
-            `USER=${os.userInfo().username}`,
-            "LANG=en_US.UTF-8",
-            "SHELL=/bin/bash",
-            ...proxyEnv,
-            "/usr/bin/sandbox-exec",
-            "-p",
-            profile,
-            "/bin/bash",
-            "-c",
-            params.command,
-          ];
-          wrappedCommand = supervisedCommand(innerCommand, controlDir, sandboxCleanup);
-        } else if (process.platform === "linux") {
-          const innerCommand = createLinuxHostMaintenanceCommand({
-            cwd: params.cwd,
-            controlDir,
-            protectedPaths: allProtected,
-            pathEnv,
-            proxyEnv,
-            command: params.command,
-          });
-          wrappedCommand = supervisedCommand(innerCommand, controlDir);
-        } else {
-          const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-          const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-          const isolatedTemp = sandboxTempDir!;
-          const sandboxWorkspace = params.cwd.toLowerCase() === homeDir.toLowerCase() ? isolatedTemp : params.cwd;
-          windowsSandboxCmd = createWindowsSandboxCommand({
-            workspaceDir: sandboxWorkspace,
-            temporaryDir: isolatedTemp,
-            executable: powershell,
-            protectedPaths: allProtected,
-            port: 1,
-            networkBackend: "basic",
-          });
-          const innerCommand = [...windowsSandboxCmd, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", params.command];
-          wrappedCommand = supervisedCommand(innerCommand, controlDir);
-        }
-        spawnEnv =
-          process.platform === "win32"
-            ? {
-                PATH: `${path.dirname(process.execPath)};${process.env.SystemRoot ?? "C:\\Windows"}\\System32;${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0`,
-                USERPROFILE: homeDir,
-                HOME: homeDir,
-                KULO_HOST_HOME: homeDir,
-                SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
-                WINDIR: process.env.WINDIR ?? "C:\\Windows",
-                TEMP: os.tmpdir(),
-                TMP: os.tmpdir(),
-                ComSpec: process.env.ComSpec ?? "C:\\Windows\\System32\\cmd.exe",
-              }
-            : {
-                PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                HOME: homeDir,
-                TMPDIR: os.tmpdir(),
-                LANG: "en_US.UTF-8",
-              };
-      }
-
-      return await new Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }>((resolve, reject) => {
-        const [exe, ...args] = wrappedCommand;
-        const child = spawn(exe!, args, {
-          cwd: params.cwd,
-          // Keep stdin piped open until completion/termination: worker-supervisor watches stdin EOF
-          // as a parent-death signal and kills the supervised child group immediately on /dev/null EOF.
-          stdio: ["pipe", "pipe", "pipe"],
-          env: spawnEnv,
-          windowsHide: true,
-        });
-
-        const outChunks: Buffer[] = [];
-        const errChunks: Buffer[] = [];
-        let outBytes = 0;
-        let errBytes = 0;
-        let truncated = false;
-        let settled = false;
+      if (!p.trusted && process.platform === "win32") sandboxTempDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kulo-host-action-tmp-")));
+      fs.writeFileSync(path.join(controlDir, "owner.json"), JSON.stringify({
+        ownerPid: process.pid, ownerIdentity: processFingerprint(process.pid), workspaceDir: p.cwd, temporaryDir: sandboxTempDir ?? controlDir,
+        cleanupModel: p.trusted ? (process.platform === "win32" ? "windows-job" : "process-group") : (process.platform === "darwin" ? "macos-seatbelt" : "os-container"),
+      }), { mode: 0o600 });
+      const spec = this.#buildStep({ command: p.command, cwd: p.cwd, allProtected: [...p.protectedPaths, controlDir], trusted: p.trusted, controlDir, sandboxTempDir });
+      winCmd = spec.winCmd;
+      return await runCancellable(p.timeoutMs, p.signal, (finish) => {
+        const [exe, ...args] = spec.wrapped;
+        const child = spawn(exe!, args, { cwd: p.cwd, stdio: ["pipe", "pipe", "pipe"], env: spec.env, windowsHide: true });
+        const out = collector(MAX_OUTPUT), err = collector(MAX_OUTPUT);
         let timedOut = false;
-
-        child.stdin?.on("error", () => {
-          // Ignore EPIPE when the supervised command exits quickly.
-        });
-
+        child.stdin?.on("error", () => {});
         const terminate = () => {
-          try {
-            child.stdin?.end();
-          } catch {
-            // ignore
-          }
-          try {
-            child.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
-          setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-          }, 500).unref();
+          safe(() => child.stdin?.end()); safe(() => child.kill("SIGTERM"));
+          setTimeout(() => safe(() => child.kill("SIGKILL")), 500).unref();
         };
-
-        const timer = setTimeout(() => {
-          timedOut = true;
-          terminate();
-        }, params.timeoutMs);
-        timer.unref();
-
-        const onAbort = () => terminate();
-        params.signal.addEventListener("abort", onAbort, { once: true });
-
-        child.stdout.on("data", (chunk: Buffer) => {
-          if (outBytes >= MAX_OUTPUT_BYTES) {
-            truncated = true;
-            return;
-          }
-          const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - outBytes);
-          outChunks.push(slice);
-          outBytes += slice.byteLength;
-          if (slice.byteLength < chunk.byteLength) truncated = true;
-        });
-
-        child.stderr.on("data", (chunk: Buffer) => {
-          if (errBytes >= MAX_OUTPUT_BYTES) {
-            truncated = true;
-            return;
-          }
-          const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - errBytes);
-          errChunks.push(slice);
-          errBytes += slice.byteLength;
-          if (slice.byteLength < chunk.byteLength) truncated = true;
-        });
-
-        child.once("error", (error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          params.signal.removeEventListener("abort", onAbort);
-          try {
-            child.stdin?.destroy();
-          } catch {
-            // ignore
-          }
-          reject(error);
-        });
-
+        child.stdout.on("data", (c: Buffer) => out.push(c));
+        child.stderr.on("data", (c: Buffer) => err.push(c));
+        child.once("error", (e) => finish(e));
         child.once("close", (code) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          params.signal.removeEventListener("abort", onAbort);
-          try {
-            child.stdin?.destroy();
-          } catch {
-            // ignore
-          }
-          if (timedOut) {
-            reject(new Error("本机运维命令执行超时。"));
-            return;
-          }
-          if (params.signal.aborted) {
-            reject(new Error("本机运维操作已取消。"));
-            return;
-          }
-          resolve({
-            exitCode: code ?? 1,
-            stdout: Buffer.concat(outChunks).toString("utf8"),
-            stderr: Buffer.concat(errChunks).toString("utf8"),
-            truncated,
-          });
+          if (timedOut) finish(new Error("本机运维命令执行超时。"));
+          else if (p.signal.aborted) finish(new Error("本机运维操作已取消。"));
+          else finish(undefined, { exitCode: code ?? 1, stdout: out.text(), stderr: err.text(), truncated: out.truncated || err.truncated });
         });
+        return { onAbort: terminate, onTimeout: () => { timedOut = true; terminate(); }, cleanup: () => safe(() => child.stdin?.destroy()) };
       });
     } finally {
       const pending = await cleanSupervisedExecution(controlDir).catch(() => true);
-      if (windowsSandboxCmd) {
-        try { cleanupWindowsSandboxCommand(windowsSandboxCmd); } catch { /* retain native cleanup helper for retry */ }
-      }
-      if (!pending) {
-        if (sandboxTempDir) {
-          try { removeReadonlyTreeSync(sandboxTempDir); } catch { /* best-effort */ }
-        }
-        removeReadonlyTreeSync(controlDir);
-      }
+      if (winCmd) safe(() => cleanupWindowsSandboxCommand(winCmd!));
+      if (!pending) { if (sandboxTempDir) safe(() => removeReadonlyTreeSync(sandboxTempDir!)); removeReadonlyTreeSync(controlDir); }
     }
   }
 }

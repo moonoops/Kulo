@@ -1,255 +1,189 @@
 import fs from "node:fs";
 import path from "node:path";
 import WebSocket from "ws";
-import { COMPUTER_PREVIEW_MAX_DATA, isComputerPreviewInputEvent, isComputerPreviewTarget, isComputerPreviewUpdate, type ComputerPreviewInputEvent, type ComputerPreviewTarget, type ComputerPreviewUpdate } from "@kulo/protocol";
+import {
+  COMPUTER_PREVIEW_MAX_DATA, isComputerPreviewInputEvent, isComputerPreviewTarget, isComputerPreviewUpdate,
+  type ComputerPreviewInputEvent, type ComputerPreviewTarget, type ComputerPreviewUpdate,
+} from "@kulo/protocol";
 import type { AgentCliInvocation, AgentCliRunner } from "./agent-cli.js";
+import { asRecord, check, defined, isSafePort, rmTree, withNoFollowFd } from "./computer-browser-host.js";
 
-interface PreviewEntry {
-  target: ComputerPreviewTarget;
-  listeners: Set<(update: ComputerPreviewUpdate) => void>;
-  update: ComputerPreviewUpdate;
-  controller: AbortController;
-  socket?: WebSocket;
-  starting?: boolean;
-  capturing?: boolean;
-  captureAgain?: boolean;
-  desktopBinding?: string;
-  reconnectTimer?: NodeJS.Timeout;
-  reconnectAttempt?: number;
+interface Entry {
+  target: ComputerPreviewTarget; listeners: Set<(u: ComputerPreviewUpdate) => void>; update: ComputerPreviewUpdate;
+  ctrl: AbortController; socket?: WebSocket; starting?: boolean; capturing?: boolean; again?: boolean;
+  binding?: string; timer?: NodeJS.Timeout; attempt?: number;
 }
-
-interface PreviewOptions {
-  rootDir: string;
-  runner: AgentCliRunner;
-  browserInvocation(sessionId: string): Omit<AgentCliInvocation, "tool" | "timeoutMs" | "signal"> | undefined;
-  browserDisconnectMessage?(sessionId: string): string | undefined;
-  desktopTarget(sessionId: string): { app: string; windowId?: string } | undefined;
+interface Options {
+  rootDir: string; runner: AgentCliRunner;
+  browserInvocation(id: string): Omit<AgentCliInvocation, "tool" | "timeoutMs" | "signal"> | undefined;
+  browserDisconnectMessage?(id: string): string | undefined;
+  desktopTarget(id: string): { app: string; windowId?: string } | undefined;
   desktopEnvironment(): NodeJS.ProcessEnv;
   queueDesktop(work: () => Promise<void>): void;
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-}
+const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const dim = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 16384 ? Math.trunc(v) : undefined);
+const keyOf = (t: ComputerPreviewTarget) => `${t.tool}:${t.sessionId}`;
+const readPng = (file: string) => withNoFollowFd(file, fs.constants.O_RDONLY, (fd) => {
+  const st = fs.fstatSync(fd);
+  check(st.isFile() && st.size >= 8 && st.size <= (COMPUTER_PREVIEW_MAX_DATA * 3) / 4, "Invalid preview");
+  const bytes = fs.readFileSync(fd);
+  check(bytes.subarray(0, 8).equals(PNG), "Invalid PNG");
+  return bytes.toString("base64");
+});
 
 export class ComputerPreviewService {
-  readonly #options: PreviewOptions;
-  readonly #entries = new Map<string, PreviewEntry>();
+  readonly #opts: Options;
+  readonly #map = new Map<string, Entry>();
+  constructor(options: Options) { this.#opts = options; }
 
-  constructor(options: PreviewOptions) { this.#options = options; }
-
-  subscribe(target: ComputerPreviewTarget, listener: (update: ComputerPreviewUpdate) => void): () => void {
-    if (!isComputerPreviewTarget(target)) throw new Error("Invalid computer preview target");
-    const key = `${target.tool}:${target.sessionId}`;
-    let entry = this.#entries.get(key);
-    if (!entry) {
-      if (this.#entries.size >= 16) throw new Error("Computer preview subscription limit reached");
-      entry = { target: { ...target }, listeners: new Set(), update: { state: "connecting" }, controller: new AbortController() };
-      this.#entries.set(key, entry);
+  subscribe(target: ComputerPreviewTarget, listener: (u: ComputerPreviewUpdate) => void): () => void {
+    check(isComputerPreviewTarget(target), "Invalid preview target");
+    const key = keyOf(target);
+    let e = this.#map.get(key);
+    if (!e) {
+      check(this.#map.size < 16, "Preview subscription limit reached");
+      e = { target: { ...target }, listeners: new Set(), update: { state: "connecting" }, ctrl: new AbortController() };
+      this.#map.set(key, e);
     }
-    entry.listeners.add(listener);
-    listener(entry.update);
+    e.listeners.add(listener);
+    listener(e.update);
     this.changed(target);
-    return () => {
-      entry!.listeners.delete(listener);
-      if (!entry!.listeners.size && this.#entries.get(key) === entry) this.#dispose(key, entry!);
-    };
+    return () => { e!.listeners.delete(listener); if (!e!.listeners.size && this.#map.get(key) === e) this.#dispose(key, e!); };
   }
 
-  changed(target: ComputerPreviewTarget): void {
-    const entry = this.#entries.get(`${target.tool}:${target.sessionId}`);
-    if (!entry) return;
-    if (target.tool === "browser") void this.#browser(entry);
-    else this.#desktop(entry);
+  changed(t: ComputerPreviewTarget): void {
+    const e = this.#map.get(keyOf(t));
+    if (e) t.tool === "browser" ? void this.#browser(e) : this.#desktop(e);
   }
 
-  clearDesktop(
-    sessionId: string,
-    state: "connecting" | "unavailable",
-    detail?: { message?: string; permissionRequired?: "accessibility" | "screen" },
-  ): void {
-    const entry = this.#entries.get(`desktop:${sessionId}`);
-    if (!entry) return;
-    entry.desktopBinding = undefined;
-    this.#publish(entry, {
-      state,
-      ...(state === "unavailable"
-        ? {
-            message: detail?.message ?? "无法确认当前目标窗口",
-            ...(detail?.permissionRequired ? { permissionRequired: detail.permissionRequired } : {}),
-          }
-        : {}),
-    });
+  clearDesktop(id: string, state: "connecting" | "unavailable", detail?: { message?: string; permissionRequired?: "accessibility" | "screen" }): void {
+    const e = this.#map.get(`desktop:${id}`);
+    if (!e) return;
+    e.binding = undefined;
+    if (state === "unavailable") this.#unavail(e, detail?.message ?? "无法确认当前目标窗口", detail?.permissionRequired);
+    else this.#pub(e, { state });
   }
 
-  close(target: ComputerPreviewTarget): void {
-    const key = `${target.tool}:${target.sessionId}`;
-    const entry = this.#entries.get(key);
-    if (!entry) return;
-    this.#publish(entry, { state: "closed" });
-    this.#dispose(key, entry);
+  close(t: ComputerPreviewTarget): void {
+    const key = keyOf(t), e = this.#map.get(key);
+    if (!e) return;
+    this.#pub(e, { state: "closed" });
+    this.#dispose(key, e);
   }
+  suspend(): void { for (const e of [...this.#map.values()]) this.close(e.target); }
 
-  suspend(): void {
-    for (const entry of [...this.#entries.values()]) this.close(entry.target);
-  }
-
-  /** Forwards interactive input frames over `agent-browser`'s native stream WebSocket (only during authorized handoffs). */
-  sendInput(target: ComputerPreviewTarget, event: ComputerPreviewInputEvent): boolean {
-    if (target.tool !== "browser" || !isComputerPreviewTarget(target) || !isComputerPreviewInputEvent(event)) return false;
-    const entry = this.#entries.get(`browser:${target.sessionId}`);
-    if (!entry?.socket || entry.socket.readyState !== WebSocket.OPEN) return false;
+  sendInput(t: ComputerPreviewTarget, ev: ComputerPreviewInputEvent): boolean {
+    if (t.tool !== "browser" || !isComputerPreviewTarget(t) || !isComputerPreviewInputEvent(ev)) return false;
+    const ws = this.#map.get(keyOf(t))?.socket;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
-      if (event.type === "input_text") {
-        for (const ch of [...event.text]) {
-          if (entry.socket.readyState !== WebSocket.OPEN) return false;
-          entry.socket.send(JSON.stringify({ type: "input_keyboard", eventType: "char", text: ch }));
-        }
-        return true;
-      }
-      entry.socket.send(JSON.stringify(event));
+      const msgs = ev.type === "input_text" ? [...ev.text].map((text) => ({ type: "input_keyboard", eventType: "char", text })) : [ev];
+      for (const m of msgs) { if (ws.readyState !== WebSocket.OPEN) return false; ws.send(JSON.stringify(m)); }
       return true;
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   }
 
-  #dispose(key: string, entry: PreviewEntry): void {
-    this.#entries.delete(key);
-    entry.controller.abort();
-    if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
-    entry.socket?.terminate();
-    entry.listeners.clear();
+  #dispose(key: string, e: Entry): void {
+    this.#map.delete(key);
+    e.ctrl.abort();
+    if (e.timer) clearTimeout(e.timer);
+    e.socket?.terminate();
+    e.listeners.clear();
+  }
+  #pub(e: Entry, u: ComputerPreviewUpdate): void {
+    if (e.ctrl.signal.aborted || !isComputerPreviewUpdate(u)) return;
+    e.update = u;
+    for (const l of e.listeners) l(u);
+  }
+  #unavail(e: Entry, message: string, permissionRequired?: "accessibility" | "screen"): void {
+    this.#pub(e, { state: "unavailable", message, ...defined({ permissionRequired }) });
   }
 
-  #publish(entry: PreviewEntry, update: ComputerPreviewUpdate): void {
-    if (entry.controller.signal.aborted || !isComputerPreviewUpdate(update)) return;
-    entry.update = update;
-    for (const listener of entry.listeners) listener(update);
-  }
-
-  async #browser(entry: PreviewEntry): Promise<void> {
-    if (entry.starting || entry.socket || entry.reconnectTimer || entry.controller.signal.aborted) return;
-    const invocation = this.#options.browserInvocation(entry.target.sessionId);
-    if (!invocation) return;
-    entry.starting = true;
+  async #browser(e: Entry): Promise<void> {
+    if (e.starting || e.socket || e.timer || e.ctrl.signal.aborted) return;
+    const inv = this.#opts.browserInvocation(e.target.sessionId);
+    if (!inv) return;
+    e.starting = true;
+    const disc = () => this.#opts.browserDisconnectMessage?.(e.target.sessionId) ?? "浏览器画面已断开";
     try {
-      const raw = record(await this.#options.runner({ ...invocation, tool: "agent-browser", args: [...invocation.args, "stream", "status"], signal: entry.controller.signal, timeoutMs: 5000 }));
-      if (entry.controller.signal.aborted) return;
-      const status = record(raw?.data);
-      const port = status?.port;
-      if (raw?.success !== true || status?.enabled !== true || !Number.isSafeInteger(port) || (port as number) < 1 || (port as number) > 65535) {
-        this.#publish(entry, { state: "unavailable", message: "浏览器画面流不可用" });
-        this.#reconnect(entry);
-        return;
+      const raw = asRecord(await this.#opts.runner({
+        ...inv, tool: "agent-browser", args: [...inv.args, "stream", "status"], signal: e.ctrl.signal, timeoutMs: 5000,
+      }));
+      if (e.ctrl.signal.aborted) return;
+      const st = asRecord(raw?.data);
+      if (raw?.success !== true || st?.enabled !== true || !isSafePort(st?.port)) {
+        this.#unavail(e, "画面流不可用");
+        return this.#reconnect(e);
       }
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/?pacing=ack&maxFps=5`, { maxPayload: COMPUTER_PREVIEW_MAX_DATA + 16_384, handshakeTimeout: 5000, perMessageDeflate: false });
-      entry.socket = socket;
-      socket.on("open", () => { entry.reconnectAttempt = 0; });
-      socket.on("message", (bytes, binary) => {
-        if (binary || entry.controller.signal.aborted) return;
-        let message: Record<string, unknown> | undefined;
-        try { message = record(JSON.parse(bytes.toString())); }
-        catch { this.#publish(entry, { state: "unavailable", message: "浏览器画面格式无效" }); socket.terminate(); return; }
-        if (message?.type === "frame") {
-          const data = message.data;
-          const meta = record(message.metadata);
-          const timestamp = meta?.timestamp;
-          const deviceWidth = typeof meta?.deviceWidth === "number" && Number.isFinite(meta.deviceWidth) && meta.deviceWidth > 0 && meta.deviceWidth <= 16384 ? Math.trunc(meta.deviceWidth) : undefined;
-          const deviceHeight = typeof meta?.deviceHeight === "number" && Number.isFinite(meta.deviceHeight) && meta.deviceHeight > 0 && meta.deviceHeight <= 16384 ? Math.trunc(meta.deviceHeight) : undefined;
-          const update: ComputerPreviewUpdate = {
+      const ws = new WebSocket(`ws://127.0.0.1:${st.port}/?pacing=ack&maxFps=5`, {
+        maxPayload: COMPUTER_PREVIEW_MAX_DATA + 16_384, handshakeTimeout: 5000, perMessageDeflate: false,
+      });
+      e.socket = ws;
+      ws.on("open", () => { e.attempt = 0; });
+      ws.on("message", (bytes, bin) => {
+        if (bin || e.ctrl.signal.aborted) return;
+        let msg: Record<string, unknown> | undefined;
+        try { msg = asRecord(JSON.parse(bytes.toString())); } catch { this.#unavail(e, "画面格式无效"); ws.terminate(); return; }
+        if (msg?.type === "frame") {
+          const meta = asRecord(msg.metadata), ts = meta?.timestamp;
+          const u: ComputerPreviewUpdate = {
             state: "live",
             frame: {
-              mimeType: "image/jpeg",
-              data: typeof data === "string" ? data : "",
-              capturedAt: typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0 ? Math.trunc(timestamp) : Date.now(),
-              ...(deviceWidth !== undefined ? { deviceWidth } : {}),
-              ...(deviceHeight !== undefined ? { deviceHeight } : {}),
+              mimeType: "image/jpeg", data: typeof msg.data === "string" ? msg.data : "",
+              capturedAt: typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? Math.trunc(ts) : Date.now(),
+              ...defined({ deviceWidth: dim(meta?.deviceWidth), deviceHeight: dim(meta?.deviceHeight) }),
             },
           };
-          if (!isComputerPreviewUpdate(update)) {
-            this.#publish(entry, { state: "unavailable", message: "浏览器画面格式无效" });
-            socket.terminate();
-            return;
-          }
-          this.#publish(entry, update);
-          if (Number.isSafeInteger(message.seq) && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ack", seq: message.seq }));
-        } else if (message?.type === "status" && message.connected === false) {
-          this.#publish(entry, { state: "unavailable", message: this.#options.browserDisconnectMessage?.(entry.target.sessionId) ?? "浏览器画面连接已断开" });
-        } else if (message?.type === "status" && message.connected === true && entry.update.state === "unavailable") {
-          this.#publish(entry, { state: "connecting" });
-        }
+          if (!isComputerPreviewUpdate(u)) { this.#unavail(e, "画面格式无效"); ws.terminate(); return; }
+          this.#pub(e, u);
+          if (Number.isSafeInteger(msg.seq) && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ack", seq: msg.seq }));
+        } else if (msg?.type === "status" && msg.connected === false) this.#unavail(e, disc());
+        else if (msg?.type === "status" && msg.connected === true && e.update.state === "unavailable") this.#pub(e, { state: "connecting" });
       });
-      socket.on("error", () => this.#publish(entry, { state: "unavailable", message: "浏览器画面连接失败" }));
-      socket.on("close", () => {
-        if (entry.socket === socket) entry.socket = undefined;
-        this.#publish(entry, { state: "unavailable", message: this.#options.browserDisconnectMessage?.(entry.target.sessionId) ?? "浏览器画面连接已断开" });
-        this.#reconnect(entry);
-      });
-    } catch {
-      this.#publish(entry, { state: "unavailable", message: "无法读取浏览器画面" });
-      this.#reconnect(entry);
-    } finally { entry.starting = false; }
+      ws.on("error", () => this.#unavail(e, "画面连接失败"));
+      ws.on("close", () => { if (e.socket === ws) e.socket = undefined; this.#unavail(e, disc()); this.#reconnect(e); });
+    } catch { this.#unavail(e, "无法读取画面"); this.#reconnect(e); }
+    finally { e.starting = false; }
   }
 
-  #reconnect(entry: PreviewEntry): void {
-    if (entry.controller.signal.aborted || entry.reconnectTimer || !this.#options.browserInvocation(entry.target.sessionId)) return;
-    entry.reconnectTimer = setTimeout(() => {
-      entry.reconnectTimer = undefined;
-      void this.#browser(entry);
-    }, Math.min(5000, 500 * 2 ** Math.min(entry.reconnectAttempt ?? 0, 4)));
-    entry.reconnectAttempt = (entry.reconnectAttempt ?? 0) + 1;
-    entry.reconnectTimer.unref();
+  #reconnect(e: Entry): void {
+    if (e.ctrl.signal.aborted || e.timer || !this.#opts.browserInvocation(e.target.sessionId)) return;
+    const ms = Math.min(5000, 500 * 2 ** Math.min(e.attempt ?? 0, 4));
+    e.attempt = (e.attempt ?? 0) + 1;
+    (e.timer = setTimeout(() => { e.timer = undefined; void this.#browser(e); }, ms)).unref();
   }
 
-  #desktop(entry: PreviewEntry): void {
-    if (entry.controller.signal.aborted) return;
-    const target = this.#options.desktopTarget(entry.target.sessionId);
-    if (!target) return;
-    const binding = `${target.app}\0${target.windowId ?? ""}`;
-    if (entry.desktopBinding !== binding) {
-      entry.desktopBinding = binding;
-      this.#publish(entry, { state: "connecting" });
-    }
-    if (entry.capturing) { entry.captureAgain = true; return; }
-    if (!target.windowId) {
-      this.#publish(entry, { state: "unavailable", message: "当前应用没有可预览的目标窗口" });
-      return;
-    }
-    entry.capturing = true;
-    this.#options.queueDesktop(async () => {
-      let temporary: string | undefined;
+  #desktop(e: Entry): void {
+    if (e.ctrl.signal.aborted) return;
+    const t = this.#opts.desktopTarget(e.target.sessionId);
+    if (!t) return;
+    const b = `${t.app}\0${t.windowId ?? ""}`;
+    if (e.binding !== b) { e.binding = b; this.#pub(e, { state: "connecting" }); }
+    if (e.capturing) { e.again = true; return; }
+    if (!t.windowId) { this.#unavail(e, "当前应用没有可预览的目标窗口"); return; }
+    e.capturing = true;
+    const same = () => { const c = this.#opts.desktopTarget(e.target.sessionId); return c?.app === t.app && c.windowId === t.windowId; };
+    this.#opts.queueDesktop(async () => {
+      let tmp: string | undefined;
       try {
-        if (entry.controller.signal.aborted) return;
-        const current = this.#options.desktopTarget(entry.target.sessionId);
-        if (current?.app !== target.app || current.windowId !== target.windowId) return;
-        temporary = fs.mkdtempSync(path.join(this.#options.rootDir, "preview-"));
-        const filename = path.join(temporary, "window.png");
-        const native = record(await this.#options.runner({ tool: "agent-desktop", args: ["--session", entry.target.sessionId, "screenshot", "--app", target.app, "--window-id", target.windowId!, filename], cwd: this.#options.rootDir, env: this.#options.desktopEnvironment(), signal: entry.controller.signal, timeoutMs: 5000 }));
-        if (entry.controller.signal.aborted) return;
-        if (native?.ok !== true) {
-          const code = record(native?.error)?.code;
-          this.#publish(entry, { state: "unavailable", message: code === "PERM_DENIED" ? "需要录屏权限才能预览窗口" : "当前窗口无法截图", ...(code === "PERM_DENIED" ? { permissionRequired: "screen" as const } : {}) });
-          return;
+        if (e.ctrl.signal.aborted || !same()) return;
+        tmp = fs.mkdtempSync(path.join(this.#opts.rootDir, "preview-"));
+        const file = path.join(tmp, "window.png");
+        const raw = asRecord(await this.#opts.runner({
+          tool: "agent-desktop", args: ["--session", e.target.sessionId, "screenshot", "--app", t.app, "--window-id", t.windowId!, file],
+          cwd: this.#opts.rootDir, env: this.#opts.desktopEnvironment(), signal: e.ctrl.signal, timeoutMs: 5000,
+        }));
+        if (e.ctrl.signal.aborted) return;
+        if (raw?.ok !== true) {
+          const denied = asRecord(raw?.error)?.code === "PERM_DENIED";
+          return this.#unavail(e, denied ? "需要录屏权限才能预览窗口" : "窗口无法截图", denied ? "screen" : undefined);
         }
-        const descriptor = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-        let data: string;
-        try {
-          const stat = fs.fstatSync(descriptor);
-          if (!stat.isFile() || stat.size < 8 || stat.size > COMPUTER_PREVIEW_MAX_DATA * 3 / 4) throw new Error("Invalid preview image");
-          const bytes = fs.readFileSync(descriptor);
-          if (!bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error("Invalid PNG preview");
-          data = bytes.toString("base64");
-        } finally { fs.closeSync(descriptor); }
-        const after = this.#options.desktopTarget(entry.target.sessionId);
-        if (after?.app === target.app && after.windowId === target.windowId) this.#publish(entry, { state: "live", frame: { mimeType: "image/png", data, capturedAt: Date.now() } });
-      } catch {
-        this.#publish(entry, { state: "unavailable", message: "无法读取目标窗口截图" });
-      } finally {
-        if (temporary) fs.rmSync(temporary, { recursive: true, force: true });
-        entry.capturing = false;
-        if (entry.captureAgain) { entry.captureAgain = false; this.#desktop(entry); }
-      }
+        const data = readPng(file);
+        if (same()) this.#pub(e, { state: "live", frame: { mimeType: "image/png", data, capturedAt: Date.now() } });
+      } catch { this.#unavail(e, "无法读取窗口截图"); }
+      finally { if (tmp) rmTree(tmp); e.capturing = false; if (e.again) { e.again = false; this.#desktop(e); } }
     });
   }
 }

@@ -1,467 +1,272 @@
 import {
-  BROWSER_BATCH_DEFAULT_WAIT_MS,
-  browserRequestWantsAutoSnapshot,
-  computerUseEnvDeadlineMs,
-  type BrowserBatchStep,
-  type BrowserSnapshotMode,
-  type ComputerUseRequest,
-  type ComputerUseResult,
+  BROWSER_BATCH_DEFAULT_WAIT_MS, browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs, computerUseRpcTimeoutMs,
+  hasBrowserV2Capability, isComputerUseRequest, type BrowserBatchStep, type BrowserSnapshotMode,
+  type ComputerUseRequest, type ComputerUseResult, type EnvNodeDescriptor, type ExecutionTrustMode,
 } from "@kulo/protocol";
 import { AgentCliError } from "./agent-cli.js";
+import { scopeComputerUseForTarget } from "./bridge-execution-env.js";
+import { asRecord, check, defined, extractNativeError, SUPPORTED_PLATFORMS } from "./computer-browser-host.js";
 
 export const AUTO_SNAPSHOT_MAX_CHARS = 14_000;
 export const AUTO_SNAPSHOT_MIN_REMAINING_MS = 8_000;
 export const AUTO_SNAPSHOT_MAX_TIMEOUT_MS = 10_000;
 
-export type BrowserBatchRequest = Extract<ComputerUseRequest, { tool: "browser"; action: "batch" }>;
-export type BrowserSessionRequest = Extract<ComputerUseRequest, { tool: "browser"; sessionId: string }>;
+type BatchReq = Extract<ComputerUseRequest, { tool: "browser"; action: "batch" }>;
+type SessionReq = Extract<ComputerUseRequest, { tool: "browser"; sessionId: string }>;
+const LEGACY_SNAP = new Set(["open", "click", "scroll", "back", "forward", "fill", "type"]);
+const isRead = (a: string) => a === "get-url" || a === "get-text";
 
-interface NativeBatchRow {
-  index?: unknown;
-  success?: unknown;
-  result?: unknown;
-  error?: unknown;
-  code?: unknown;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-export function normalizeBrowserRef(ref: string): string {
-  return ref.replace(/^@/, "");
-}
+export const normalizeBrowserRef = (ref: string): string => ref.replace(/^@/, "");
+export const browserSnapshotCliArgs = (mode?: BrowserSnapshotMode): string[] =>
+  mode === "compact" ? ["snapshot", "-c"] : ["snapshot", "-i", "-c"];
 
 export function extractBrowserRefs(value: unknown): Set<string> {
-  const refs = new Set<string>();
-  const data = asRecord(value);
-  const mapped = asRecord(data?.refs);
-  if (mapped) {
-    for (const key of Object.keys(mapped)) {
-      if (/^@?e[0-9]+$/.test(key)) refs.add(key.replace(/^@/, ""));
-    }
-  }
+  const refs = new Set<string>(), map = asRecord(asRecord(value)?.refs);
+  if (map) for (const k of Object.keys(map)) if (/^@?e[0-9]+$/.test(k)) refs.add(normalizeBrowserRef(k));
   return refs;
 }
 
-export function browserSnapshotCliArgs(mode?: BrowserSnapshotMode): string[] {
-  return mode === "compact" ? ["snapshot", "-c"] : ["snapshot", "-i", "-c"];
-}
+const trunc = (text: string, max: number): [string, boolean] => {
+  if (text.length <= max) return [text, false];
+  const s = text.slice(0, max), nl = s.lastIndexOf("\n");
+  return [nl >= max - 500 && nl > 0 ? s.slice(0, nl) : s, true];
+};
 
-function truncateText(text: string, maxChars: number): { text: string; truncated: boolean } {
-  if (text.length <= maxChars) return { text, truncated: false };
-  const slice = text.slice(0, maxChars);
-  const lastNewline = slice.lastIndexOf("\n");
-  const cut = lastNewline >= maxChars - 500 && lastNewline > 0 ? slice.slice(0, lastNewline) : slice;
-  return { text: cut, truncated: true };
-}
+const truncField = (rec: Record<string, unknown>, key: string, max: number) => {
+  if (typeof rec[key] !== "string") return rec;
+  const [text, truncated] = trunc(rec[key], max);
+  return { ...rec, [key]: text, ...(truncated ? { truncated: true } : {}) };
+};
 
-/**
- * Strip the redundant `refs` object map after Env has cached `session.refs`,
- * and optionally bound `snapshot` text length with `truncated: true`.
- */
-export function compactBrowserSnapshotData(
-  rawData: unknown,
-  options?: { maxSnapshotChars?: number; stripLifecycle?: boolean },
-): unknown {
-  const data = asRecord(rawData);
-  if (!data) return rawData;
-  const { refs: _strippedRefs, ...rest } = data;
-  if (options?.stripLifecycle) delete rest.lifecycle;
-  if (options?.maxSnapshotChars !== undefined && typeof rest.snapshot === "string") {
-    const bounded = truncateText(rest.snapshot, options.maxSnapshotChars);
-    rest.snapshot = bounded.text;
-    if (bounded.truncated) rest.truncated = true;
-  }
-  return rest;
+export function compactBrowserSnapshotData(raw: unknown, opts?: { maxSnapshotChars?: number; stripLifecycle?: boolean }): unknown {
+  const d = asRecord(raw);
+  if (!d) return raw;
+  const { refs: _r, ...rest } = d;
+  if (opts?.stripLifecycle) delete rest.lifecycle;
+  return opts?.maxSnapshotChars !== undefined ? truncField(rest, "snapshot", opts.maxSnapshotChars) : rest;
 }
 
 export function collectInputSecrets(texts: readonly (string | undefined)[]): string[] {
   const seen = new Set<string>();
-  for (const raw of texts) {
-    if (!raw) continue;
-    seen.add(raw);
-    const escaped = JSON.stringify(raw).slice(1, -1);
-    if (escaped) seen.add(escaped);
-    const trimmed = raw.replace(/[\r\n]+$/g, "");
-    if (trimmed && trimmed !== raw) {
-      seen.add(trimmed);
-      const trimmedEscaped = JSON.stringify(trimmed).slice(1, -1);
-      if (trimmedEscaped) seen.add(trimmedEscaped);
-    }
-  }
+  const add = (v: string) => { if (v) { seen.add(v); const e = JSON.stringify(v).slice(1, -1); if (e) seen.add(e); } };
+  for (const raw of texts) if (raw) { add(raw); const t = raw.replace(/[\r\n]+$/g, ""); if (t !== raw) add(t); }
   return [...seen].sort((a, b) => b.length - a.length);
 }
 
-export function scrubSecretsInString(text: string, secrets: readonly string[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (secret && out.includes(secret)) {
-      out = out.split(secret).join("[input omitted]");
-    }
-  }
-  return out;
-}
+export const scrubSecretsInString = (text: string, secrets: readonly string[]): string =>
+  secrets.reduce((out, s) => (s && out.includes(s) ? out.split(s).join("[input omitted]") : out), text);
 
 export function scrubSecretsDeep(value: unknown, secrets: readonly string[]): unknown {
-  if (secrets.length === 0) return value;
+  if (!secrets.length) return value;
   if (typeof value === "string") return scrubSecretsInString(value, secrets);
-  if (Array.isArray(value)) return value.map((item) => scrubSecretsDeep(item, secrets));
-  const record = asRecord(value);
-  if (!record) return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(record)) {
-    out[key] = scrubSecretsDeep(entry, secrets);
-  }
-  return out;
+  if (Array.isArray(value)) return value.map((v) => scrubSecretsDeep(v, secrets));
+  const rec = asRecord(value);
+  return rec ? Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, scrubSecretsDeep(v, secrets)])) : value;
 }
 
-export function isBatchStepRefEpochBarrier(step: BrowserBatchStep): boolean {
-  if (step.action === "click" || step.action === "scroll" || step.action === "back" || step.action === "forward") {
-    return true;
-  }
-  if (step.action === "type" && /[\r\n]/.test(step.text)) {
-    return true;
-  }
-  return false;
-}
+const isBarrier = (s: BrowserBatchStep) =>
+  s.action === "click" || s.action === "scroll" || s.action === "back" || s.action === "forward"
+  || (s.action === "type" && /[\r\n]/.test(s.text));
 
-/**
- * Validate batch ref authorization across ref-epoch barriers before touching the browser:
- * - Pre-barrier `@eN` refs must all exist in `sessionRefs`.
- * - After any ref-epoch barrier (`click`, `scroll`, `back`, `forward`, or `type` containing `\n`/`\r`),
- *   no subsequent step may reference any pre-barrier `@eN` ref.
- */
 export function validateBrowserBatchRefs(
-  steps: readonly BrowserBatchStep[],
-  sessionRefs: ReadonlySet<string>,
+  steps: readonly BrowserBatchStep[], refs: ReadonlySet<string>,
 ): { ok: true } | { ok: false; code: "REF_NOT_AUTHORIZED"; message: string } {
-  let barrierCrossed = false;
+  let barrier = false;
   for (let i = 0; i < steps.length; i++) {
-    const step = steps[i]!;
-    if ("ref" in step && step.ref !== undefined) {
-      if (barrierCrossed) {
-        return {
-          ok: false,
-          code: "REF_NOT_AUTHORIZED",
-          message: `Batch step ${i} (${step.action}) cannot use ref ${step.ref} after a navigation/DOM barrier; take a fresh snapshot before acting on new elements`,
-        };
-      }
-      if (!sessionRefs.has(normalizeBrowserRef(step.ref))) {
-        return {
-          ok: false,
-          code: "REF_NOT_AUTHORIZED",
-          message: "Take a fresh snapshot in this browser session before acting on a ref",
-        };
-      }
+    const s = steps[i]!;
+    if ("ref" in s && s.ref !== undefined) {
+      if (barrier) return { ok: false, code: "REF_NOT_AUTHORIZED", message: `Step ${i} (${s.action}) cannot use ${s.ref} after barrier` };
+      if (!refs.has(normalizeBrowserRef(s.ref))) return { ok: false, code: "REF_NOT_AUTHORIZED", message: "Take a fresh snapshot first" };
     }
-    if (isBatchStepRefEpochBarrier(step)) {
-      barrierCrossed = true;
-    }
+    if (isBarrier(s)) barrier = true;
   }
   return { ok: true };
 }
 
 export function browserBatchStepToCliCommand(step: BrowserBatchStep): string[] {
+  const ref = () => `@${normalizeBrowserRef((step as { ref: string }).ref)}`;
   switch (step.action) {
-    case "click":
-      return ["click", `@${normalizeBrowserRef(step.ref)}`];
-    case "fill":
-    case "type":
-      return [step.action, `@${normalizeBrowserRef(step.ref)}`, "--", step.text];
-    case "scroll":
-      return ["scroll", step.direction, String(step.amount ?? 500)];
-    case "wait":
-      return [
-        "wait",
-        ...(step.ref !== undefined ? [`@${normalizeBrowserRef(step.ref)}`] : ["--text", step.text!]),
-        "--timeout",
-        String(step.timeoutMs ?? BROWSER_BATCH_DEFAULT_WAIT_MS),
-      ];
-    case "back":
-    case "forward":
-      return [step.action];
-    case "snapshot":
-      return browserSnapshotCliArgs(step.mode);
-    case "get-url":
-      return ["get", "url"];
-    case "get-text":
-      return ["get", "text", "body"];
+    case "click": return ["click", ref()];
+    case "fill": case "type": return [step.action, ref(), "--", step.text];
+    case "scroll": return ["scroll", step.direction, String(step.amount ?? 500)];
+    case "wait": return ["wait", ...(step.ref !== undefined ? [ref()] : ["--text", step.text!]), "--timeout", String(step.timeoutMs ?? BROWSER_BATCH_DEFAULT_WAIT_MS)];
+    case "back": case "forward": return [step.action];
+    case "snapshot": return browserSnapshotCliArgs(step.mode);
+    case "get-url": return ["get", "url"];
+    case "get-text": return ["get", "text", "body"];
   }
 }
 
-export function mergeAutoSnapshotPayload(
-  mainData: unknown,
-  rawSnapshotData: unknown,
-  secrets: readonly string[] = [],
-): Record<string, unknown> {
-  const base = asRecord(mainData) ? { ...asRecord(mainData)! } : {};
+const cleanSnap = (raw: unknown, secrets: readonly string[]) =>
+  scrubSecretsDeep(compactBrowserSnapshotData(raw, { maxSnapshotChars: AUTO_SNAPSHOT_MAX_CHARS, stripLifecycle: true }), secrets);
+
+const mergeSnap = (mainData: unknown, rawSnap: unknown, secrets: readonly string[]): Record<string, unknown> => {
+  const base = { ...(asRecord(mainData) ?? {}) };
   delete base.observationRequired;
-  const compacted = compactBrowserSnapshotData(rawSnapshotData, {
-    maxSnapshotChars: AUTO_SNAPSHOT_MAX_CHARS,
-    stripLifecycle: true,
-  });
-  const snapObj = asRecord(scrubSecretsDeep(compacted, secrets));
-  if (!snapObj) return base;
+  const snap = asRecord(cleanSnap(rawSnap, secrets));
+  if (!snap) return base;
   return {
-    ...snapObj,
-    ...base,
-    ...(typeof snapObj.snapshot === "string" ? { snapshot: snapObj.snapshot } : {}),
-    ...(snapObj.truncated === true ? { truncated: true } : {}),
-    ...(typeof snapObj.origin === "string" ? { origin: snapObj.origin } : {}),
+    ...snap, ...base,
+    ...defined({
+      snapshot: typeof snap.snapshot === "string" ? snap.snapshot : undefined,
+      truncated: snap.truncated === true ? true : undefined,
+      origin: typeof snap.origin === "string" ? snap.origin : undefined,
+    }),
   };
+};
+
+const snapErr = (mainData: unknown, err: string, secrets: readonly string[]): Record<string, unknown> =>
+  ({ ...(asRecord(mainData) ?? {}), observationRequired: true, snapshotError: scrubSecretsInString(err, secrets).slice(0, 500) });
+
+async function guardedAutoSnap(
+  mainData: unknown, deadlineAt: number, secrets: readonly string[], cancelled: () => boolean,
+  run: (ms: number) => Promise<{ data?: unknown; failure?: ComputerUseResult }>, onOk?: (d: unknown) => void,
+): Promise<Record<string, unknown>> {
+  if (cancelled()) return snapErr(mainData, "Auto-snapshot skipped: cancelled", secrets);
+  const rem = deadlineAt - Date.now();
+  if (rem < AUTO_SNAPSHOT_MIN_REMAINING_MS) return snapErr(mainData, "Auto-snapshot skipped: timeout budget", secrets);
+  try {
+    const s = await run(Math.min(AUTO_SNAPSHOT_MAX_TIMEOUT_MS, rem));
+    if (s.failure) return snapErr(mainData, s.failure.error?.message ?? "Auto-snapshot failed", secrets);
+    onOk?.(s.data);
+    return mergeSnap(mainData, s.data, secrets);
+  } catch (e) { return snapErr(mainData, e instanceof Error ? e.message : "Auto-snapshot failed", secrets); }
 }
 
-export function attachAutoSnapshotFailure(
-  mainData: unknown,
-  snapshotError: string,
-  secrets: readonly string[] = [],
-): Record<string, unknown> {
-  const base = asRecord(mainData) ? { ...asRecord(mainData)! } : {};
-  const message = scrubSecretsInString(snapshotError, secrets).slice(0, 500);
-  return {
-    ...base,
-    observationRequired: true,
-    snapshotError: message,
-  };
-}
-
-export interface SecondarySnapshotContext {
-  request: BrowserSessionRequest;
-  mainData: unknown;
-  deadlineAt: number;
-  active: () => boolean;
-  signal: AbortSignal;
-  runSnapshot: (mode: BrowserSnapshotMode | undefined, timeoutMs: number) => Promise<{ data?: unknown; failure?: ComputerUseResult }>;
+export async function runSecondaryAutoSnapshot(ctx: {
+  request: SessionReq; mainData: unknown; deadlineAt: number; active: () => boolean; signal: AbortSignal;
+  runSnapshot: (mode: BrowserSnapshotMode | undefined, ms: number) => Promise<{ data?: unknown; failure?: ComputerUseResult }>;
   onRefs: (refs: Set<string>) => void;
-}
-
-/**
- * Execute secondary auto-snapshot inside a local try/catch so snapshot timeouts or errors
- * NEVER propagate `AgentCliError` to `ComputerUseService.request()` (which would set
- * `cleanupRequired = true` and destroy active browser sessions / login state).
- */
-export async function runSecondaryAutoSnapshot(ctx: SecondarySnapshotContext): Promise<unknown> {
+}): Promise<unknown> {
   if (!browserRequestWantsAutoSnapshot(ctx.request)) return ctx.mainData;
-  const secrets =
-    (ctx.request.action === "fill" || ctx.request.action === "type")
-      ? collectInputSecrets([ctx.request.text])
-      : [];
-  if (!ctx.active() || ctx.signal.aborted) {
-    return attachAutoSnapshotFailure(ctx.mainData, "Skipped automatic snapshot because operation was cancelled", secrets);
-  }
-  const remainingMs = ctx.deadlineAt - Date.now();
-  if (remainingMs < AUTO_SNAPSHOT_MIN_REMAINING_MS) {
-    return attachAutoSnapshotFailure(ctx.mainData, "Skipped automatic snapshot due to remaining timeout budget", secrets);
-  }
-  const timeoutMs = Math.min(AUTO_SNAPSHOT_MAX_TIMEOUT_MS, remainingMs);
+  const secrets = ctx.request.action === "fill" || ctx.request.action === "type" ? collectInputSecrets([ctx.request.text]) : [];
   const mode = "snapshotMode" in ctx.request ? ctx.request.snapshotMode : undefined;
-  try {
-    const snap = await ctx.runSnapshot(mode, timeoutMs);
-    if (snap.failure) {
-      return attachAutoSnapshotFailure(
-        ctx.mainData,
-        snap.failure.error?.message ?? "Automatic snapshot failed",
-        secrets,
-      );
-    }
-    ctx.onRefs(extractBrowserRefs(snap.data));
-    return mergeAutoSnapshotPayload(ctx.mainData, snap.data, secrets);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Automatic snapshot failed";
-    return attachAutoSnapshotFailure(ctx.mainData, message, secrets);
-  }
-}
-
-export interface BrowserBatchExecutionContext {
-  request: BrowserBatchRequest;
-  sessionRefs: Set<string>;
-  platform: string;
-  runBatchCli: (commands: string[][], timeoutMs: number) => Promise<unknown>;
-  onLifecycle?: (lifecycle: Record<string, unknown> | undefined) => Promise<Record<string, unknown> | undefined>;
-}
-
-function extractRowError(row: NativeBatchRow, secrets: readonly string[]): { code: string; message: string } {
-  const detail = asRecord(row.error);
-  const code = typeof detail?.code === "string"
-    ? detail.code
-    : typeof row.code === "string"
-      ? row.code
-      : "NATIVE_OPERATION_FAILED";
-  const rawMessage = typeof detail?.message === "string"
-    ? detail.message
-    : typeof row.error === "string"
-      ? row.error
-      : "The native tool did not complete the operation";
-  return {
-    code: code.slice(0, 128),
-    message: scrubSecretsInString(rawMessage, secrets),
-  };
-}
-
-function sanitizeGetTextResult(result: unknown, secrets: readonly string[]): unknown {
-  if (typeof result === "string") {
-    const bounded = truncateText(scrubSecretsInString(result, secrets), AUTO_SNAPSHOT_MAX_CHARS);
-    return bounded.truncated ? { text: bounded.text, truncated: true } : bounded.text;
-  }
-  const record = asRecord(scrubSecretsDeep(result, secrets));
-  if (!record) return scrubSecretsDeep(result, secrets);
-  if (typeof record.text === "string") {
-    const bounded = truncateText(record.text, AUTO_SNAPSHOT_MAX_CHARS);
-    record.text = bounded.text;
-    if (bounded.truncated) record.truncated = true;
-  }
-  return record;
-}
-
-/**
- * Execute a bounded browser `batch` (1..5 steps) with:
- * - Pre-execution ref-epoch barrier validation
- * - `agent-browser batch --omit-command --bail`
- * - Zero `row.result` passthrough for `fill`/`type` steps + full secret scrubbing on all strings & errors
- * - Automatic trailing snapshot when `returnSnapshot !== false` and last step is not `snapshot`
- */
-export async function executeBrowserBatch(ctx: BrowserBatchExecutionContext): Promise<ComputerUseResult> {
-  const { request, sessionRefs, platform } = ctx;
-  const refCheck = validateBrowserBatchRefs(request.steps, sessionRefs);
-  if (!refCheck.ok) {
-    return {
-      tool: "browser",
-      action: "batch",
-      sessionId: request.sessionId,
-      platform,
-      ok: false,
-      error: { code: refCheck.code, message: refCheck.message },
-    };
-  }
-
-  const secrets = collectInputSecrets(
-    request.steps.map((step) => (step.action === "fill" || step.action === "type" ? step.text : undefined)),
+  return guardedAutoSnap(
+    ctx.mainData, ctx.deadlineAt, secrets, () => !ctx.active() || ctx.signal.aborted,
+    (ms) => ctx.runSnapshot(mode, ms), (d) => ctx.onRefs(extractBrowserRefs(d)),
   );
-  const appendTrailingSnapshot = browserRequestWantsAutoSnapshot(request);
-  const executedSteps: BrowserBatchStep[] = appendTrailingSnapshot
-    ? [...request.steps, { action: "snapshot", ...(request.snapshotMode ? { mode: request.snapshotMode } : {}) }]
-    : [...request.steps];
-  const commands = executedSteps.map(browserBatchStepToCliCommand);
-  const mutatesRefs = executedSteps.some((step) => step.action !== "get-url" && step.action !== "get-text");
-  if (mutatesRefs) sessionRefs.clear();
+}
 
-  const timeoutMs = computerUseEnvDeadlineMs(request);
-  let rawRows: unknown;
-  try {
-    rawRows = await ctx.runBatchCli(commands, timeoutMs);
-  } catch (error) {
-    if (error instanceof AgentCliError) {
-      throw new AgentCliError(error.code, scrubSecretsInString(error.message, secrets));
-    }
-    throw error;
-  }
+export async function executeBrowserBatch(ctx: {
+  request: BatchReq; sessionRefs: Set<string>; platform: string;
+  runBatchCli: (commands: string[][], ms: number) => Promise<unknown>;
+  onLifecycle?: (lc: Record<string, unknown> | undefined) => Promise<Record<string, unknown> | undefined>;
+}): Promise<ComputerUseResult> {
+  const { request: req, sessionRefs: refs, platform } = ctx;
+  const base = { tool: "browser" as const, action: "batch" as const, sessionId: req.sessionId, platform };
+  const chk = validateBrowserBatchRefs(req.steps, refs);
+  if (!chk.ok) return { ...base, ok: false, error: { code: chk.code, message: chk.message } };
 
-  if (!Array.isArray(rawRows) || rawRows.length < 1 || rawRows.length > executedSteps.length) {
-    throw new AgentCliError("CLI_INVALID_OUTPUT", "The browser returned an invalid batch response");
-  }
+  const secrets = collectInputSecrets(req.steps.map((s) => (s.action === "fill" || s.action === "type" ? s.text : undefined)));
+  const appendSnap = browserRequestWantsAutoSnapshot(req);
+  const steps: BrowserBatchStep[] = appendSnap
+    ? [...req.steps, { action: "snapshot", ...defined({ mode: req.snapshotMode }) }] : [...req.steps];
+  const mutates = steps.some((s) => !isRead(s.action));
+  if (mutates) refs.clear();
 
-  const completedSteps: Array<Record<string, unknown>> = [];
-  let latestRefs: Set<string> | undefined;
-  let sessionReset: Record<string, unknown> | undefined;
-  let trailingSnapshot: Record<string, unknown> | undefined;
-  let trailingSnapshotError: string | undefined;
+  let rows: unknown;
+  try { rows = await ctx.runBatchCli(steps.map(browserBatchStepToCliCommand), computerUseEnvDeadlineMs(req)); }
+  catch (e) { throw e instanceof AgentCliError ? new AgentCliError(e.code, scrubSecretsInString(e.message, secrets)) : e; }
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > steps.length) throw new AgentCliError("CLI_INVALID_OUTPUT", "Invalid batch response");
 
-  for (let i = 0; i < rawRows.length; i++) {
-    const row = asRecord(rawRows[i]) as NativeBatchRow | undefined;
+  const done: Array<Record<string, unknown>> = [];
+  let latestRefs: Set<string> | undefined, reset: Record<string, unknown> | undefined;
+  let trailSnap: Record<string, unknown> | undefined, trailErr: string | undefined;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = asRecord(rows[i]), step = steps[i]!, trailing = appendSnap && i === req.steps.length;
     if (!row || typeof row.success !== "boolean" || (row.index !== undefined && row.index !== i)) {
-      throw new AgentCliError("CLI_INVALID_OUTPUT", "The browser returned an invalid batch row");
+      throw new AgentCliError("CLI_INVALID_OUTPUT", "Invalid batch row");
     }
-    const step = executedSteps[i]!;
-    const isTrailingAutoSnapshot = appendTrailingSnapshot && i === request.steps.length;
-
     if (!row.success) {
-      const err = extractRowError(row, secrets);
-      if (isTrailingAutoSnapshot) {
-        trailingSnapshotError = err.message.slice(0, 500);
-        break;
-      }
-      sessionRefs.clear();
+      const err = extractNativeError(row), msg = scrubSecretsInString(err.message, secrets);
+      if (trailing) { trailErr = msg.slice(0, 500); break; }
+      refs.clear();
       return {
-        tool: "browser",
-        action: "batch",
-        sessionId: request.sessionId,
-        platform,
-        ok: false,
-        data: {
-          steps: completedSteps,
-          failedStepIndex: i,
-          failedAction: step.action,
-        },
-        error: {
-          code: err.code,
-          message: `Batch step ${i} (${step.action}) failed: ${err.message}`.slice(0, 2000),
-        },
+        ...base, ok: false, data: { steps: done, failedStepIndex: i, failedAction: step.action },
+        error: { code: err.code, message: `Step ${i} (${step.action}) failed: ${msg}`.slice(0, 2000) },
       };
     }
-
-    if (!sessionReset && ctx.onLifecycle) {
-      const lifecycle = asRecord(asRecord(row.result)?.lifecycle);
-      if (lifecycle) sessionReset = await ctx.onLifecycle(lifecycle);
-    }
-
+    if (!reset && ctx.onLifecycle) { const lc = asRecord(asRecord(row.result)?.lifecycle); if (lc) reset = await ctx.onLifecycle(lc); }
     if (step.action === "snapshot") {
       latestRefs = extractBrowserRefs(row.result);
-      const compacted = compactBrowserSnapshotData(row.result, {
-        maxSnapshotChars: AUTO_SNAPSHOT_MAX_CHARS,
-        stripLifecycle: true,
-      });
-      const scrubbed = scrubSecretsDeep(compacted, secrets);
-      if (isTrailingAutoSnapshot) {
-        trailingSnapshot = asRecord(scrubbed) ?? {};
-      } else {
-        completedSteps.push({ index: i, action: step.action, ok: true, data: scrubbed });
-      }
+      const scrubbed = cleanSnap(row.result, secrets);
+      if (trailing) trailSnap = asRecord(scrubbed) ?? {};
+      else done.push({ index: i, action: step.action, ok: true, data: scrubbed });
       continue;
     }
-
-    if (step.action !== "get-url" && step.action !== "get-text") {
-      latestRefs = undefined;
+    if (!isRead(step.action)) latestRefs = undefined;
+    let data: unknown;
+    if (step.action === "get-url") data = scrubSecretsDeep(row.result, secrets);
+    else if (step.action === "get-text") {
+      const s = scrubSecretsDeep(row.result, secrets);
+      if (typeof s === "string") { const [text, t] = trunc(s, AUTO_SNAPSHOT_MAX_CHARS); data = t ? { text, truncated: true } : text; }
+      else data = asRecord(s) ? truncField(asRecord(s)!, "text", AUTO_SNAPSHOT_MAX_CHARS) : s;
     }
-
-    if (step.action === "fill" || step.action === "type") {
-      // NEVER return raw `row.result` for fill/type (`agent-browser@0.43.0` echoes typed text in `type`).
-      completedSteps.push({ index: i, action: step.action, ok: true });
-    } else if (step.action === "get-url") {
-      completedSteps.push({ index: i, action: step.action, ok: true, data: scrubSecretsDeep(row.result, secrets) });
-    } else if (step.action === "get-text") {
-      completedSteps.push({ index: i, action: step.action, ok: true, data: sanitizeGetTextResult(row.result, secrets) });
-    } else {
-      completedSteps.push({ index: i, action: step.action, ok: true });
-    }
+    done.push({ index: i, action: step.action, ok: true, ...defined({ data }) });
   }
+  if (!trailErr && rows.length !== steps.length) throw new AgentCliError("CLI_INVALID_OUTPUT", "Incomplete batch response");
+  if (reset || mutates) refs.clear();
+  if (!reset && latestRefs) for (const r of latestRefs) refs.add(r);
+  const tail = defined({ observationRequired: trailErr ? true : undefined, snapshotError: trailErr, sessionReset: reset });
+  return { ...base, ok: true, data: { steps: done, ...(trailSnap ?? {}), ...tail } };
+}
 
-  if (!trailingSnapshotError && rawRows.length !== executedSteps.length) {
-    throw new AgentCliError("CLI_INVALID_OUTPUT", "The browser returned an incomplete batch response");
+/** Strip browser-v2 fields for older remote Envs lacking `agent-browser-v2`. */
+export function prepareComputerUseForTarget(
+  request: ComputerUseRequest, mode: ExecutionTrustMode, caps: readonly string[], isLocal: boolean, platform: string,
+) {
+  const s = scopeComputerUseForTarget(request, mode, caps, isLocal);
+  if (s.tool !== "browser" || isLocal || hasBrowserV2Capability(caps)) return { kind: "direct" as const, request: s, timeoutMs: computerUseRpcTimeoutMs(s) };
+  if (s.action === "batch") {
+    return {
+      kind: "unsupported" as const,
+      result: { tool: "browser" as const, action: "batch" as const, sessionId: s.sessionId, platform, ok: false as const, error: { code: "CAPABILITY_UNSUPPORTED", message: "Target Env lacks agent-browser-v2" } },
+    };
   }
-
-  if (sessionReset) {
-    sessionRefs.clear();
-  } else if (latestRefs) {
-    sessionRefs.clear();
-    for (const ref of latestRefs) sessionRefs.add(ref);
-  } else if (mutatesRefs) {
-    sessionRefs.clear();
+  if (s.action === "snapshot") {
+    const { mode: _m, ...rest } = s;
+    return { kind: "direct" as const, request: rest as ComputerUseRequest, timeoutMs: computerUseRpcTimeoutMs(rest as ComputerUseRequest) };
   }
-
-  const data: Record<string, unknown> = {
-    steps: completedSteps,
-    ...(trailingSnapshot ?? {}),
-    ...(trailingSnapshotError ? { observationRequired: true, snapshotError: trailingSnapshotError } : {}),
-    ...(sessionReset ? { sessionReset } : {}),
-  };
-
+  if (!LEGACY_SNAP.has(s.action)) return { kind: "direct" as const, request: s, timeoutMs: 45_000 };
+  const wantsAuto = browserRequestWantsAutoSnapshot(s);
+  const { returnSnapshot: _r, snapshotMode: _m, ...rest } = s as Record<string, unknown>;
+  const primary = rest as ComputerUseRequest;
+  if (!wantsAuto) return { kind: "direct" as const, request: primary, timeoutMs: 45_000 };
   return {
-    tool: "browser",
-    action: "batch",
-    sessionId: request.sessionId,
-    platform,
-    ok: true,
-    data,
+    kind: "emulate-auto-snapshot" as const, primary, primaryTimeoutMs: 45_000, envDeadlineMs: computerUseEnvDeadlineMs(s),
+    followUpSnapshot: { tool: "browser" as const, action: "snapshot" as const, sessionId: (s as SessionReq).sessionId, ...defined({ executionMode: s.executionMode }) },
+    inputSecrets: s.action === "fill" || s.action === "type" ? collectInputSecrets([s.text]) : [],
   };
+}
+
+export async function executeComputerUseWithCompat(opts: {
+  closed?: boolean; descriptor?: Pick<EnvNodeDescriptor, "online" | "executionKind" | "platform" | "capabilities">;
+  request: ComputerUseRequest; targetMode: ExecutionTrustMode; targetCapabilities?: readonly string[];
+  isLocal: boolean; targetPlatform?: string; signal?: AbortSignal;
+  sendRpc: (request: ComputerUseRequest, timeoutMs: number, signal?: AbortSignal) => Promise<ComputerUseResult>;
+}): Promise<ComputerUseResult> {
+  check(!opts.closed, "Env manager is closed");
+  check(isComputerUseRequest(opts.request), "Invalid computer-use request");
+  if (opts.signal?.aborted) throw Object.assign(new Error("Operation cancelled"), { name: "AbortError" });
+  if (opts.descriptor !== undefined || (opts.targetCapabilities === undefined && opts.targetPlatform === undefined)) {
+    const d = opts.descriptor;
+    check(d?.online, "Computer-use device is offline");
+    check(d.executionKind !== "native-device" && SUPPORTED_PLATFORMS.has(d.platform as NodeJS.Platform), "No supported computer-use driver");
+    check(d.capabilities.includes(opts.request.tool === "browser" ? "agent-browser" : "agent-desktop"), `Computer-use ${opts.request.tool} not enabled`);
+  }
+  const prep = prepareComputerUseForTarget(
+    opts.request, opts.targetMode, opts.targetCapabilities ?? opts.descriptor!.capabilities,
+    opts.isLocal, opts.targetPlatform ?? opts.descriptor!.platform,
+  );
+  if (prep.kind === "unsupported") return prep.result;
+  if (prep.kind === "direct") return opts.sendRpc(prep.request, prep.timeoutMs, opts.signal);
+  const startedAt = Date.now(), primary = await opts.sendRpc(prep.primary, prep.primaryTimeoutMs, opts.signal);
+  const restarted = prep.primary.action !== "open" && asRecord(asRecord(primary.data)?.sessionReset)?.unexpectedRestart === true;
+  if (!primary.ok || restarted) return primary;
+  const data = await guardedAutoSnap(
+    primary.data, startedAt + prep.envDeadlineMs, prep.inputSecrets, () => Boolean(opts.signal?.aborted),
+    async (ms) => { const s = await opts.sendRpc(prep.followUpSnapshot, ms, opts.signal); return s.ok ? { data: s.data } : { failure: s }; },
+  );
+  return { ...primary, data };
 }
