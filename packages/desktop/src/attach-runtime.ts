@@ -1,1 +1,1 @@
-export { tryAttachExternalHostRuntime, type AttachedHostRuntime, type AttachExternalHostDeps } from "./shell-lifecycle.js";
+export { tryAttachExternalHostRuntime } from "./shell-lifecycle.js";

@@ -12,9 +12,7 @@ const COMMAND_SET = new Set<string>(DESKTOP_APP_COMMANDS);
 const REVEAL_SET = new Set<DesktopAppCommand>([
   "new-topic", "open-settings", "search-conversations", "find-in-conversation", "open-main-chat",
 ]);
-
-export const isDesktopAppCommand = (v: unknown): v is DesktopAppCommand =>
-  typeof v === "string" && COMMAND_SET.has(v);
+export const isDesktopAppCommand = (v: unknown): v is DesktopAppCommand => typeof v === "string" && COMMAND_SET.has(v);
 export const shouldRevealWindowForCommand = (cmd: DesktopAppCommand): boolean => REVEAL_SET.has(cmd);
 
 const SHELL_TEXT = {
@@ -22,16 +20,16 @@ const SHELL_TEXT = {
   openDataDir: ["打开数据目录", "Open Data Directory"], openLog: ["打开日志", "Open Log"],
   hide: ["隐藏", "Hide"], hideOthers: ["隐藏其他应用", "Hide Others"], unhide: ["显示全部", "Show All"],
   quit: ["退出", "Quit"], file: ["文件", "File"], newTopic: ["新建话题", "New Topic"],
-  saveActive: ["保存更改", "Save Changes"], closeWindow: ["关闭窗口", "Close Window"],
+  saveActive: ["保存更改", "Save Changes"], close: ["关闭窗口", "Close Window"],
   edit: ["编辑", "Edit"], undo: ["撤销", "Undo"], redo: ["重做", "Redo"],
   cut: ["剪切", "Cut"], copy: ["复制", "Copy"], paste: ["粘贴", "Paste"],
-  pasteMatch: ["粘贴并匹配样式", "Paste and Match Style"], delete: ["删除", "Delete"],
+  pasteAndMatchStyle: ["粘贴并匹配样式", "Paste and Match Style"], delete: ["删除", "Delete"],
   selectAll: ["全选", "Select All"], findInConv: ["在当前对话中查找", "Find in Conversation"],
   searchAll: ["搜索全部对话", "Search All Conversations"], view: ["显示", "View"],
   toggleLeft: ["切换左侧导航栏", "Toggle Left Sidebar"], toggleRight: ["切换右侧面板", "Toggle Right Panel"],
   resetZoom: ["实际大小", "Actual Size"], zoomIn: ["放大", "Zoom In"], zoomOut: ["缩小", "Zoom Out"],
-  fullscreen: ["切换全屏", "Toggle Full Screen"], reload: ["重新加载", "Reload"],
-  devTools: ["开发者工具", "Developer Tools"], conversation: ["对话", "Conversation"],
+  togglefullscreen: ["切换全屏", "Toggle Full Screen"], reload: ["重新加载", "Reload"],
+  toggleDevTools: ["开发者工具", "Developer Tools"], conversation: ["对话", "Conversation"],
   mainChat: ["回到主对话", "Back to Main Chat"], stopGen: ["停止生成", "Stop Generation"],
   copyLast: ["复制最新回复", "Copy Last Reply"], develop: ["开发", "Develop"],
   restartServices: ["重启后台服务", "Restart Background Services"],
@@ -47,160 +45,128 @@ const SHELL_TEXT = {
 } as const;
 
 export type DesktopShellTextKey = keyof typeof SHELL_TEXT;
-export const desktopShellText = (key: DesktopShellTextKey, locale?: DesktopLocale, appName?: string): string => {
-  const label = SHELL_TEXT[key][locale === "en" ? 1 : 0];
-  return appName ? `${label} ${appName}` : label;
-};
-export const desktopTrayUnreadTooltip = (appName: string, badge: string, locale?: DesktopLocale): string =>
+type Key = DesktopShellTextKey;
+type Item = MenuItemConstructorOptions;
+type RoleKey = Item["role"] & Key;
+type ReloadTarget = { webContents?: { reload(): void } };
+
+export const desktopShellText = (key: Key, locale?: DesktopLocale, appName?: string) =>
+  `${SHELL_TEXT[key][locale === "en" ? 1 : 0]}${appName ? ` ${appName}` : ""}`;
+export const desktopTrayUnreadTooltip = (appName: string, badge: string, locale?: DesktopLocale) =>
   locale === "en" ? `${appName} · ${badge} unread` : `${appName} · ${badge} 条未读`;
 
-export interface DesktopReloadTarget { webContents?: { reload(): void } }
-export interface DesktopMenuOptions {
+const SEP: Item = { type: "separator" };
+
+export function createDesktopMenuTemplate(o: {
   appName: string; platform: NodeJS.Platform; showUseInstalled: boolean; locale?: DesktopLocale;
   onFocusWindow(): void; onOpenDataDir(): void; onOpenLog(): void; onRestartServices(): void;
-  onUseInstalled(): void; onCopyRepair(): void; onReload(w?: DesktopReloadTarget): void; onCommand(c: DesktopAppCommand): void;
-}
-
-const SEP: MenuItemConstructorOptions = { type: "separator" };
-
-export function createDesktopMenuTemplate(o: DesktopMenuOptions): MenuItemConstructorOptions[] {
+  onUseInstalled(): void; onCopyRepair(): void; onReload(w?: ReloadTarget): void; onCommand(c: DesktopAppCommand): void;
+}): Item[] {
   const isMac = o.platform === "darwin";
-  const t = (k: DesktopShellTextKey, withApp = false) => desktopShellText(k, o.locale, withApp ? o.appName : undefined);
-  const cmd = (k: DesktopShellTextKey, accelerator: string, c: DesktopAppCommand): MenuItemConstructorOptions =>
-    ({ label: t(k), accelerator, click: () => o.onCommand(c) });
-  const role = (r: MenuItemConstructorOptions["role"], k: DesktopShellTextKey, withApp = false, accelerator?: string): MenuItemConstructorOptions =>
-    ({ role: r, label: t(k, withApp), ...(accelerator ? { accelerator } : {}) });
-  const act = (k: DesktopShellTextKey, click: () => void, withApp = false): MenuItemConstructorOptions =>
-    ({ label: t(k, withApp), click });
-  const common = [cmd("settings", "CmdOrCtrl+,", "open-settings"), act("openDataDir", o.onOpenDataDir), act("openLog", o.onOpenLog)];
+  const t = (k: Key, app = false) => desktopShellText(k, o.locale, app ? o.appName : undefined);
+  const cmd = (k: Key, key: string, c: DesktopAppCommand): Item => ({ label: t(k), accelerator: `CmdOrCtrl+${key}`, click: () => o.onCommand(c) });
+  const role = (r: RoleKey, app = false, key?: string): Item => ({ role: r, label: t(r, app), ...(key ? { accelerator: `CmdOrCtrl+${key}` } : {}) });
+  const roles = (...xs: Array<RoleKey | "-">): Item[] => xs.map((x) => (x === "-" ? SEP : role(x)));
+  const act = (k: Key, click: () => void, app = false): Item => ({ label: t(k, app), click });
+  const common = [cmd("settings", ",", "open-settings"), act("openDataDir", o.onOpenDataDir), act("openLog", o.onOpenLog)];
   return [
     ...(isMac ? [{
       label: o.appName,
       submenu: [
-        role("about", "about", true), SEP, common[0]!, SEP, act("show", o.onFocusWindow, true), common[1]!, common[2]!,
-        SEP, role("hide", "hide", true), role("hideOthers", "hideOthers"), role("unhide", "unhide"), SEP, role("quit", "quit", true),
+        role("about", true), SEP, common[0]!, SEP, act("show", o.onFocusWindow, true), common[1]!, common[2]!,
+        SEP, role("hide", true), ...roles("hideOthers", "unhide", "-"), role("quit", true),
       ],
     }] : []),
     { label: t("file"), submenu: [
-      cmd("newTopic", "CmdOrCtrl+N", "new-topic"), cmd("saveActive", "CmdOrCtrl+S", "save-active"),
-      ...(!isMac ? [SEP, ...common] : []), SEP, role("close", "closeWindow"), ...(!isMac ? [role("quit", "quit", true)] : []),
+      cmd("newTopic", "N", "new-topic"), cmd("saveActive", "S", "save-active"),
+      ...(!isMac ? [SEP, ...common] : []), SEP, role("close"), ...(!isMac ? [role("quit", true)] : []),
     ] },
     { label: t("edit"), submenu: [
-      role("undo", "undo"), role("redo", "redo"), SEP, role("cut", "cut"), role("copy", "copy"), role("paste", "paste"),
-      role("pasteAndMatchStyle", "pasteMatch"), role("delete", "delete"), role("selectAll", "selectAll"), SEP,
-      cmd("findInConv", "CmdOrCtrl+F", "find-in-conversation"), cmd("searchAll", "CmdOrCtrl+K", "search-conversations"),
+      ...roles("undo", "redo", "-", "cut", "copy", "paste", "pasteAndMatchStyle", "delete", "selectAll", "-"),
+      cmd("findInConv", "F", "find-in-conversation"), cmd("searchAll", "K", "search-conversations"),
     ] },
     { label: t("view"), submenu: [
-      cmd("toggleLeft", "CmdOrCtrl+\\", "toggle-left-panel"), cmd("toggleRight", "CmdOrCtrl+Shift+\\", "toggle-right-panel"), SEP,
-      role("resetZoom", "resetZoom"), role("zoomIn", "zoomIn", false, "CmdOrCtrl+="), role("zoomOut", "zoomOut"), SEP,
-      role("togglefullscreen", "fullscreen"), SEP,
-      { label: t("reload"), accelerator: "CmdOrCtrl+R", click: (_i, w) => o.onReload(w as DesktopReloadTarget | undefined) },
-      role("toggleDevTools", "devTools"),
+      cmd("toggleLeft", "\\", "toggle-left-panel"), cmd("toggleRight", "Shift+\\", "toggle-right-panel"), SEP,
+      role("resetZoom"), role("zoomIn", false, "="), ...roles("zoomOut", "-", "togglefullscreen", "-"),
+      { label: t("reload"), accelerator: "CmdOrCtrl+R", click: (_i, w) => o.onReload(w as ReloadTarget | undefined) },
+      role("toggleDevTools"),
     ] },
     { label: t("conversation"), submenu: [
-      cmd("mainChat", "CmdOrCtrl+1", "open-main-chat"), cmd("stopGen", "CmdOrCtrl+.", "stop-generation"),
-      cmd("copyLast", "CmdOrCtrl+Shift+C", "copy-last-reply"),
+      cmd("mainChat", "1", "open-main-chat"), cmd("stopGen", ".", "stop-generation"), cmd("copyLast", "Shift+C", "copy-last-reply"),
     ] },
     { label: t("develop"), submenu: [
       act("restartServices", o.onRestartServices),
       ...(o.showUseInstalled ? [act("useInstalled", o.onUseInstalled)] : []),
     ] },
-    { role: "windowMenu", label: t("window"), submenu: [role("minimize", "minimize"), role("zoom", "zoom"), SEP, role("front", "front")] },
+    { role: "windowMenu", label: t("window"), submenu: roles("minimize", "zoom", "-", "front") },
     { role: "help", label: t("help"), submenu: [act("copyRepair", o.onCopyRepair)] },
   ];
 }
 
-export interface DesktopContextMenuEditFlags {
-  canUndo?: boolean; canRedo?: boolean; canCut?: boolean; canCopy?: boolean;
-  canPaste?: boolean; canDelete?: boolean; canSelectAll?: boolean; canEditRichly?: boolean;
-}
-export interface DesktopContextMenuParams {
-  isEditable: boolean; selectionText: string; editFlags?: DesktopContextMenuEditFlags;
-  misspelledWord?: string; dictionarySuggestions?: readonly string[];
-}
-export interface DesktopContextMenuOptions {
-  locale?: DesktopLocale; hasClipboardContent?: boolean; copyLinkUrl?: string;
-  onPaste?: () => void; onReplaceMisspelling?: (s: string) => void; onCopyLink?: (url: string) => void;
-}
-
 export function createDesktopContextMenuTemplate(
-  params: DesktopContextMenuParams, options: DesktopContextMenuOptions = {},
-): MenuItemConstructorOptions[] {
-  const f = params.editFlags ?? {};
-  const t = (k: DesktopShellTextKey) => desktopShellText(k, options.locale);
-  const editRole = (role: MenuItemConstructorOptions["role"], k: DesktopShellTextKey, enabled?: boolean): MenuItemConstructorOptions =>
-    ({ role, label: t(k), enabled: Boolean(enabled) });
-  if (params.isEditable) {
-    const items: MenuItemConstructorOptions[] = [];
-    if (params.misspelledWord && params.dictionarySuggestions?.length && options.onReplaceMisspelling) {
-      for (const s of params.dictionarySuggestions.slice(0, 5)) items.push({ label: s, click: () => options.onReplaceMisspelling!(s) });
-      items.push(SEP);
-    }
-    const paste: MenuItemConstructorOptions = f.canPaste
-      ? { role: "paste", label: t("paste"), enabled: true }
-      : options.hasClipboardContent && options.onPaste
-        ? { label: t("paste"), enabled: true, click: options.onPaste }
-        : { role: "paste", label: t("paste"), enabled: false };
-    items.push(
-      editRole("undo", "undo", f.canUndo), editRole("redo", "redo", f.canRedo), SEP,
-      editRole("cut", "cut", f.canCut), editRole("copy", "copy", f.canCopy), paste,
-      ...(f.canEditRichly ? [editRole("pasteAndMatchStyle", "pasteMatch", f.canPaste)] : []),
-      editRole("delete", "delete", f.canDelete), SEP, editRole("selectAll", "selectAll", f.canSelectAll),
-    );
-    return items;
+  p: {
+    isEditable: boolean; selectionText: string; misspelledWord?: string; dictionarySuggestions?: readonly string[];
+    editFlags?: Partial<Record<"canUndo" | "canRedo" | "canCut" | "canCopy" | "canPaste" | "canDelete" | "canSelectAll" | "canEditRichly", boolean>>;
+  },
+  o: {
+    locale?: DesktopLocale; hasClipboardContent?: boolean; copyLinkUrl?: string;
+    onPaste?: () => void; onReplaceMisspelling?: (s: string) => void; onCopyLink?: (url: string) => void;
+  } = {},
+): Item[] {
+  const f = p.editFlags ?? {}, t = (k: Key) => desktopShellText(k, o.locale);
+  const edit = (role: RoleKey, enabled?: boolean): Item => ({ role, label: t(role), enabled: Boolean(enabled) });
+  if (!p.isEditable) {
+    return [
+      ...(p.selectionText.trim() ? [{ role: "copy" as const, label: t("copy"), enabled: f.canCopy !== false }] : []),
+      ...(o.copyLinkUrl && o.onCopyLink ? [{ label: t("copyLink"), click: () => o.onCopyLink!(o.copyLinkUrl!) }] : []),
+    ];
   }
-  const items: MenuItemConstructorOptions[] = [];
-  if (params.selectionText.trim()) items.push({ role: "copy", label: t("copy"), enabled: f.canCopy !== false });
-  if (options.copyLinkUrl && options.onCopyLink) items.push({ label: t("copyLink"), click: () => options.onCopyLink!(options.copyLinkUrl!) });
-  return items;
+  const items: Item[] = [];
+  if (p.misspelledWord && p.dictionarySuggestions?.length && o.onReplaceMisspelling) {
+    for (const s of p.dictionarySuggestions.slice(0, 5)) items.push({ label: s, click: () => o.onReplaceMisspelling!(s) });
+    items.push(SEP);
+  }
+  const paste: Item = !f.canPaste && o.hasClipboardContent && o.onPaste
+    ? { label: t("paste"), enabled: true, click: o.onPaste }
+    : edit("paste", f.canPaste);
+  return [
+    ...items, edit("undo", f.canUndo), edit("redo", f.canRedo), SEP,
+    edit("cut", f.canCut), edit("copy", f.canCopy), paste,
+    ...(f.canEditRichly ? [edit("pasteAndMatchStyle", f.canPaste)] : []),
+    edit("delete", f.canDelete), SEP, edit("selectAll", f.canSelectAll),
+  ];
 }
 
-export interface ManagedDesktopWindow {
-  isDestroyed(): boolean; isFullScreen(): boolean; setFullScreen(flag: boolean): void; hide(): void; webContents: { reload(): void };
-}
-export interface MainWindowCloseController {
-  handleClose(e: { preventDefault(): void }, win: ManagedDesktopWindow, isQuitting: boolean, keepBg?: boolean): void;
-  handleLeaveFullScreen(win: ManagedDesktopWindow, isQuitting: boolean): void;
-  handleFocusOrActivate(): void;
-  requestReload(win: ManagedDesktopWindow): void;
-  clearPendingReload(): void;
-  handleWillPreventUnload(e: { preventDefault(): void }, isQuitting: boolean, confirmReload: () => boolean, keepBg?: boolean, confirmClose?: () => boolean): void;
-}
+type CloseWin = { isDestroyed(): boolean; isFullScreen(): boolean; setFullScreen(f: boolean): void; hide(): void; webContents: { reload(): void } };
 
-export function createMainWindowCloseController(reloadWindowMs = 2_000): MainWindowCloseController {
-  let hideAfterFullScreen = false, pendingReload = false;
-  let reloadTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearPendingReload = () => {
-    pendingReload = false;
-    if (reloadTimer) { clearTimeout(reloadTimer); reloadTimer = undefined; }
-  };
+export function createMainWindowCloseController(reloadWindowMs = 2_000) {
+  let hideAfterFs = false, pendingReload = false, timer: ReturnType<typeof setTimeout> | undefined;
+  const clearPendingReload = () => { pendingReload = false; if (timer) { clearTimeout(timer); timer = undefined; } };
   return {
-    handleClose(e, win, isQuitting, keepBg = true) {
+    handleClose(e: { preventDefault(): void }, win: CloseWin, isQuitting: boolean, keepBg = true) {
       if (isQuitting) return;
-      if (!keepBg) { hideAfterFullScreen = false; return; }
+      if (!keepBg) { hideAfterFs = false; return; }
       e.preventDefault();
       if (win.isDestroyed()) return;
-      if (win.isFullScreen()) { hideAfterFullScreen = true; win.setFullScreen(false); }
-      else { hideAfterFullScreen = false; win.hide(); }
+      if (win.isFullScreen()) { hideAfterFs = true; win.setFullScreen(false); } else { hideAfterFs = false; win.hide(); }
     },
-    handleLeaveFullScreen(win, isQuitting) {
-      if (!hideAfterFullScreen) return;
-      hideAfterFullScreen = false;
+    handleLeaveFullScreen(win: CloseWin, isQuitting: boolean) {
+      if (!hideAfterFs) return;
+      hideAfterFs = false;
       if (!isQuitting && !win.isDestroyed()) win.hide();
     },
-    handleFocusOrActivate() { hideAfterFullScreen = false; },
-    requestReload(win) {
+    handleFocusOrActivate() { hideAfterFs = false; },
+    requestReload(win: CloseWin) {
       if (win.isDestroyed()) return;
       clearPendingReload(); pendingReload = true;
-      reloadTimer = setTimeout(clearPendingReload, reloadWindowMs); reloadTimer.unref?.();
+      timer = setTimeout(clearPendingReload, reloadWindowMs); timer.unref?.();
       win.webContents.reload();
     },
     clearPendingReload,
-    handleWillPreventUnload(e, isQuitting, confirmReload, keepBg = true, confirmClose = confirmReload) {
-      if (isQuitting) { clearPendingReload(); e.preventDefault(); return; }
-      if (pendingReload) { clearPendingReload(); if (confirmReload()) e.preventDefault(); return; }
-      if (!keepBg) { if (confirmClose()) e.preventDefault(); return; }
-      e.preventDefault();
+    handleWillPreventUnload(e: { preventDefault(): void }, isQuitting: boolean, confirmReload: () => boolean, keepBg = true, confirmClose = confirmReload) {
+      if (isQuitting || (!pendingReload && keepBg)) { if (isQuitting) clearPendingReload(); e.preventDefault(); return; }
+      const confirm = pendingReload ? (clearPendingReload(), confirmReload) : confirmClose;
+      if (confirm()) e.preventDefault();
     },
   };
 }

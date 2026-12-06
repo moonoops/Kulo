@@ -2,28 +2,21 @@
 export interface DesktopUiFailureContents {
   readonly mainFrame: { readonly origin: string };
   isDestroyed(): boolean;
-  on(event: "console-message", listener: (details: { level: string; sourceId: string; frame: { readonly origin: string } }) => void): unknown;
-  on(event: "did-start-navigation", listener: (details: { isMainFrame: boolean; isSameDocument: boolean }) => void): unknown;
+  on(event: "console-message", listener: (d: { level: string; sourceId: string; frame: { readonly origin: string } }) => void): unknown;
+  on(event: "did-start-navigation", listener: (d: { isMainFrame: boolean; isSameDocument: boolean }) => void): unknown;
   executeJavaScriptInIsolatedWorld(worldId: number, scripts: { code: string }[]): Promise<unknown>;
 }
 
 export function configureDesktopUiFailureHandler(opts: {
-  contents: DesktopUiFailureContents;
-  rendererOrigin(): string | undefined;
-  isBooting(): boolean;
-  isQuitting(): boolean;
-  failStartup(error: Error): void;
-  recover(message: string): Promise<void>;
-  checkFailed(): void;
+  contents: DesktopUiFailureContents; rendererOrigin(): string | undefined;
+  isBooting(): boolean; isQuitting(): boolean;
+  failStartup(error: Error): void; recover(message: string): Promise<void>; checkFailed(): void;
 }): void {
   const { contents } = opts;
   let epoch = 0, pending: number | undefined, reported: number | undefined;
-  contents.on("did-start-navigation", (d) => {
-    if (d.isMainFrame && !d.isSameDocument) { epoch++; pending = undefined; reported = undefined; }
-  });
+  contents.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument) { epoch++; pending = undefined; reported = undefined; } });
   contents.on("console-message", (d) => {
-    if (opts.isQuitting() || contents.isDestroyed() || pending === epoch || reported === epoch ||
-        d.level !== "error" || d.frame !== contents.mainFrame) return;
+    if (opts.isQuitting() || contents.isDestroyed() || pending === epoch || reported === epoch || d.level !== "error" || d.frame !== contents.mainFrame) return;
     const origin = opts.rendererOrigin();
     if (!origin || d.frame.origin !== origin) return;
     try {
@@ -43,10 +36,7 @@ export function configureDesktopUiFailureHandler(opts: {
       if (blank !== true || !isCurrent()) return;
       reported = observed;
       const msg = "界面脚本错误后未能继续显示。";
-      if (opts.isBooting()) opts.failStartup(new Error(msg));
-      else void opts.recover(msg);
-    }, () => { if (isCurrent()) opts.checkFailed(); }).finally(() => {
-      if (pending === observed) pending = undefined;
-    });
+      if (opts.isBooting()) opts.failStartup(new Error(msg)); else void opts.recover(msg);
+    }, () => { if (isCurrent()) opts.checkFailed(); }).finally(() => { if (pending === observed) pending = undefined; });
   });
 }

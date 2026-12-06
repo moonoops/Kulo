@@ -1,69 +1,50 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
-import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { APP_ID, APP_NAME, contained, readMacBundleId, run } from "./payload.mjs";
+import { basename, dirname, join } from "node:path";
+import { APP_ID, APP_NAME, check, contained, listRunningMacApps, readMacBundleId, rmForce, verifyCodesign, writeAtomic } from "./payload.mjs";
 
 const SUFFIX = ".kulo-backup.json";
-const isOwnedDir = (stat) =>
-  stat.isDirectory() && !stat.isSymbolicLink() && (typeof process.getuid !== "function" || stat.uid === process.getuid());
+const sameUid = (s) => typeof process.getuid !== "function" || s.uid === process.getuid();
+const isOwnedDir = (s) => s.isDirectory() && !s.isSymbolicLink() && sameUid(s);
 
 export async function recordInstallerBackup(bundle) {
-  const stat = await fs.lstat(bundle);
-  if (!isOwnedDir(stat)) throw new Error("旧应用备份归属无效。");
-  const marker = bundle + SUFFIX, tmp = `${marker}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify({
-      formatVersion: 1, appId: APP_ID, basename: path.basename(bundle),
-      createdAt: Date.now(), dev: stat.dev, ino: stat.ino,
-    }), { flag: "wx", mode: 0o600 });
-    await fs.rename(tmp, marker);
-  } finally { await fs.rm(tmp, { force: true }); }
+  const s = await fs.lstat(bundle);
+  check(isOwnedDir(s), "旧应用备份归属无效。");
+  await writeAtomic(bundle + SUFFIX, JSON.stringify({ formatVersion: 1, appId: APP_ID, basename: basename(bundle), createdAt: Date.now(), dev: s.dev, ino: s.ino }), { mode: 0o600 });
 }
-
 async function ownedBackup(bundle) {
-  let handle;
-  try { handle = await fs.open(bundle + SUFFIX, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  let h;
+  try { h = await fs.open(bundle + SUFFIX, constants.O_RDONLY | constants.O_NOFOLLOW); }
   catch (e) { if (e.code === "ENOENT" || e.code === "ELOOP") return undefined; throw e; }
-  let value;
+  let v;
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > 4096 || (typeof process.getuid === "function" && stat.uid !== process.getuid())) return undefined;
-    try { value = JSON.parse(await handle.readFile("utf8")); }
-    catch (e) { if (e instanceof SyntaxError) return undefined; throw e; }
-  } finally { await handle.close(); }
-  if (!value || value.formatVersion !== 1 || value.appId !== APP_ID || value.basename !== path.basename(bundle) ||
-      !Number.isSafeInteger(value.createdAt) || value.createdAt < 0) return undefined;
-  const stat = await fs.lstat(bundle);
-  return isOwnedDir(stat) && stat.dev === value.dev && stat.ino === value.ino ? value : undefined;
+    const s = await h.stat();
+    if (!s.isFile() || s.size > 4096 || !sameUid(s)) return undefined;
+    try { v = JSON.parse(await h.readFile("utf8")); } catch (e) { if (e instanceof SyntaxError) return undefined; throw e; }
+  } finally { await h.close(); }
+  if (!v || v.formatVersion !== 1 || v.appId !== APP_ID || v.basename !== basename(bundle) || !Number.isSafeInteger(v.createdAt) || v.createdAt < 0) return undefined;
+  const s = await fs.lstat(bundle);
+  return isOwnedDir(s) && s.dev === v.dev && s.ino === v.ino ? v : undefined;
 }
-
 export async function pruneInstallerBackups(destination, protectedRoots = [], keep = 2) {
-  const parent = await fs.realpath(path.dirname(destination));
-  const protectedCanonical = await Promise.all(protectedRoots.map((r) => fs.realpath(r)));
-  const candidates = [];
-  for (const entry of await fs.readdir(parent, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith(`.${APP_NAME}.backup-`) || !entry.name.endsWith(".app")) continue;
-    const bundle = path.join(parent, entry.name), ownership = await ownedBackup(bundle);
-    if (ownership) candidates.push({ bundle, createdAt: ownership.createdAt });
+  const parent = await fs.realpath(dirname(destination)), keepRoots = await Promise.all(protectedRoots.map((r) => fs.realpath(r)));
+  const cands = [];
+  for (const e of await fs.readdir(parent, { withFileTypes: true })) {
+    if (!e.isDirectory() || !e.name.startsWith(`.${APP_NAME}.backup-`) || !e.name.endsWith(".app")) continue;
+    const bundle = join(parent, e.name), own = await ownedBackup(bundle);
+    if (own) cands.push({ bundle, createdAt: own.createdAt });
   }
-  candidates.sort((a, b) => b.createdAt - a.createdAt || b.bundle.localeCompare(a.bundle));
-  const preserved = new Set(candidates.slice(0, keep).map((c) => c.bundle));
-  const running = (await run("/bin/ps", ["-axo", "comm="])).stdout.split("\n")
-    .map((l) => l.trim()).filter((f) => f.endsWith(`/Contents/MacOS/${APP_NAME}`));
-  const executables = new Set(await Promise.all(
-    running.map((f) => fs.realpath(f).catch((e) => (e.code === "ENOENT" ? undefined : Promise.reject(e)))),
-  ));
+  cands.sort((a, b) => b.createdAt - a.createdAt || b.bundle.localeCompare(a.bundle));
+  const kept = new Set(cands.slice(0, keep).map((c) => c.bundle)), running = await listRunningMacApps();
+  const exes = new Set(await Promise.all(running.map((f) => fs.realpath(f).catch((e) => (e.code === "ENOENT" ? undefined : Promise.reject(e))))));
   const removed = [];
-  for (const { bundle } of candidates) {
-    if (preserved.has(bundle) || executables.has(path.join(bundle, "Contents/MacOS", APP_NAME)) ||
-        protectedCanonical.some((r) => contained(bundle, r))) continue;
+  for (const { bundle } of cands) {
+    if (kept.has(bundle) || exes.has(join(bundle, "Contents/MacOS", APP_NAME)) || keepRoots.some((r) => contained(bundle, r))) continue;
     if (await readMacBundleId(bundle) !== APP_ID) continue;
-    try { await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle]); }
-    catch (e) { if (typeof e.code === "number") continue; throw e; }
+    try { await verifyCodesign(bundle); } catch (e) { if (typeof e.code === "number") continue; throw e; }
     if (!await ownedBackup(bundle)) continue;
     await fs.rm(bundle, { recursive: true });
-    await fs.rm(bundle + SUFFIX, { force: true });
+    await rmForce(bundle + SUFFIX);
     removed.push(bundle);
   }
   return removed;

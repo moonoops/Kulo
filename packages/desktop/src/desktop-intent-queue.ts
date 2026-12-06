@@ -1,1 +1,1 @@
-export { createDesktopIntentQueue, type DesktopBootIntent, type DesktopIntentQueue } from "./shell-lifecycle.js";
+export { createDesktopIntentQueue, type DesktopBootIntent } from "./shell-lifecycle.js";
