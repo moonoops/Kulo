@@ -1,15 +1,11 @@
+import type { Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
-import { defineExtension, defineTool, GenerationTask, hook, ToolTask, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { defineExtension, GenerationTask, hook, ToolTask, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { compile, int, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
-import {
-  APPLE_HEALTH_BASELINE_METRICS, APPLE_HEALTH_BODY_METRICS_V2, APPLE_HEALTH_DAILY_METRIC_KEYS_V2,
-  APPLE_HEALTH_TIMESERIES_METRICS, TRAINING_CATEGORIES, TRAINING_MUSCLE_GROUPS, TRAINING_SOURCE_APPS,
-  type AppleHealthBaselineMetric, type AppleHealthOwnerConfig, type HealthTrainingLogsQuery,
-  type HealthTrainingLogsResponse, type HealthTrainingSession,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import type { AppleHealthProfileReadOptions } from "./connectors/apple-health-profile.js";
 import type { AppleHealthQueryAction, AppleHealthQueryOptions } from "./connectors/apple-health-store.js";
-import { optBool, optEnum, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool, optBool, optEnum, rawToolResult, toolObj } from "./core/tool-helpers.js";
 import { isRecord } from "./core/validation.js";
 import { isMainOrchestratorApi } from "./settings-doc.js";
 
@@ -25,15 +21,13 @@ const READ_ACTIONS = [
 const READ_ACTIONS_SET: ReadonlySet<string> = new Set(READ_ACTIONS);
 const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" });
 const parameters = toolObj({
-  action: oneOf(READ_ACTIONS),
-  date: opt(str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "YYYY-MM-DD" })),
+  action: oneOf(READ_ACTIONS), date: opt(str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "YYYY-MM-DD" })),
   from_date: opt(localDate), to_date: opt(localDate),
-  source: optEnum(TRAINING_SOURCE_APPS), category: optEnum(TRAINING_CATEGORIES), muscle_group: optEnum(TRAINING_MUSCLE_GROUPS),
-  exercise: opt(str({ minLength: 1, maxLength: 120 })), include_sets: optBool(),
-  days: opt(int({ minimum: 1, maximum: 365 })),
+  source: optEnum(P.TRAINING_SOURCE_APPS), category: optEnum(P.TRAINING_CATEGORIES), muscle_group: optEnum(P.TRAINING_MUSCLE_GROUPS),
+  exercise: opt(str({ minLength: 1, maxLength: 120 })), include_sets: optBool(), days: opt(int({ minimum: 1, maximum: 365 })),
   metric: optEnum([...new Set([
-    ...APPLE_HEALTH_DAILY_METRIC_KEYS_V2, ...APPLE_HEALTH_BODY_METRICS_V2,
-    ...APPLE_HEALTH_TIMESERIES_METRICS, ...APPLE_HEALTH_BASELINE_METRICS, "sleep_hours",
+    ...P.APPLE_HEALTH_DAILY_METRIC_KEYS_V2, ...P.APPLE_HEALTH_BODY_METRICS_V2,
+    ...P.APPLE_HEALTH_TIMESERIES_METRICS, ...P.APPLE_HEALTH_BASELINE_METRICS, "sleep_hours",
   ] as const)]),
   activity_type: opt(str({ minLength: 1, maxLength: 128 })), workout_id: opt(str({ minLength: 1 })),
   include_segments: optBool(), max_points: opt(int({ minimum: 10, maximum: 1000 })), limit: opt(int({ minimum: 1, maximum: 50 })),
@@ -41,37 +35,42 @@ const parameters = toolObj({
 const validArguments = compile(parameters).check;
 
 export interface HealthToolAccessPort {
-  getConfig(): Pick<AppleHealthOwnerConfig, "enabled" | "aiAccessEnabled">;
+  getConfig(): Pick<P.AppleHealthOwnerConfig, "enabled" | "aiAccessEnabled">;
   isDegraded?(): boolean;
   getClearState(): { clearEpoch: number };
 }
 interface HealthReadPort extends HealthToolAccessPort {
   getCoverage(): unknown;
   getProfile(options: AppleHealthProfileReadOptions): unknown;
-  getBaselines(options: { asOfDate?: string; days?: number; metrics?: readonly AppleHealthBaselineMetric[] }): unknown;
+  getBaselines(options: { asOfDate?: string; days?: number; metrics?: readonly P.AppleHealthBaselineMetric[] }): unknown;
   getDigest(date?: string): unknown;
-  queryTrainingLogs(query?: HealthTrainingLogsQuery): HealthTrainingLogsResponse;
-  getTrainingSessionsForWorkout?(workoutHkUuid: string): HealthTrainingSession[];
+  queryTrainingLogs(query?: P.HealthTrainingLogsQuery): P.HealthTrainingLogsResponse;
+  getTrainingSessionsForWorkout?(workoutHkUuid: string): P.HealthTrainingSession[];
   query(action: AppleHealthQueryAction, options: AppleHealthQueryOptions): { coverage: unknown };
 }
 
 const envelope = (payload: Record<string, unknown>) => ({ ...HEALTH_TOOL_PRIVACY, disclaimer: DISCLAIMER, coverage: null, ...payload });
-const textOut = (text: string) => [{ type: "text" as const, text }];
+export const healthTextOut = (text: string) => [{ type: "text" as const, text }];
 export const healthToolResult = (payload: Record<string, unknown>, isError = false) =>
-  ({ output: textOut(JSON.stringify(envelope(payload))), ...(isError ? { isError: true } : {}) });
+  ({ output: healthTextOut(JSON.stringify(envelope(payload))), ...(isError ? { isError: true } : {}) });
 export const healthErr = (reason: string, message?: string) => healthToolResult(message ? { reason, message } : { reason }, true);
-
 export function healthToolUnavailable(host: HealthToolAccessPort) {
   if (host.isDegraded?.()) return healthErr("health_subsystem_degraded", "The health subsystem is currently unavailable.");
   const { enabled, aiAccessEnabled } = host.getConfig();
   if (!enabled || !aiAccessEnabled) {
-    return healthToolResult({ enabled, aiAccessEnabled, reason: enabled ? "ai_access_disabled" : "health_source_disabled", setupHint: SETUP_HINT });
+    return healthToolResult({
+      enabled, aiAccessEnabled, reason: enabled ? "ai_access_disabled" : "health_source_disabled", setupHint: SETUP_HINT,
+    });
   }
 }
 export const healthDataCleared = () =>
   healthToolResult({ reason: "health_data_cleared", message: "Health data was cleared and is no longer available." });
 export const healthToolTurnStart = (messages: readonly Message[]): number =>
   messages.findLastIndex((m) => m.role === "user" || (m.role === "assistant" && !m.content.some((b) => b.type === "toolCall"))) + 1;
+export const isMainHealthChat = async (api: Parameters<typeof isMainOrchestratorApi>[0], context: Context) => {
+  const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
+  return allowed && !isSettings;
+};
 const mainChatOnly = () => healthErr("main_chat_required", "Apple Health is available in the main chat.");
 
 function boundedRead<T extends { coverage: unknown }>(data: T) {
@@ -86,58 +85,47 @@ function boundedRead<T extends { coverage: unknown }>(data: T) {
         ? Array.from({ length: limit }, (_, i) => val[Math.round(i * (val.length - 1) / (limit - 1))])
         : val.slice(0, limit);
     });
-    if (Buffer.byteLength(json) <= HEALTH_TOOL_LIMITS.maxBytes) return { output: textOut(json) };
+    if (Buffer.byteLength(json) <= HEALTH_TOOL_LIMITS.maxBytes) return { output: healthTextOut(json) };
     if (!longest || limit === 0) return healthToolResult({ reason: "result_too_large", truncated: true, message: "Try a smaller date window." }, true);
     limit = Math.floor(Math.min(limit, longest) / 2);
   }
 }
 
-const isBaselineMetric = (m: string): m is AppleHealthBaselineMetric => APPLE_HEALTH_BASELINE_METRICS.some((v) => v === m);
+const isBaselineMetric = (m: string): m is P.AppleHealthBaselineMetric => P.APPLE_HEALTH_BASELINE_METRICS.some((v) => v === m);
 
-function read(host: HealthReadPort, args: Static<typeof parameters>) {
-  switch (args.action) {
-    case "status": {
-      const { enabled, aiAccessEnabled } = host.getConfig();
-      return boundedRead({ coverage: host.getCoverage(), enabled, aiAccessEnabled });
-    }
-    case "profile_get":
-      return boundedRead({
-        coverage: host.getCoverage(),
-        profile: host.getProfile({ includeRevisions: true, includeRevisionSnapshots: false }),
-      });
-    case "baselines": return boundedRead({
-      coverage: host.getCoverage(),
+function read(host: HealthReadPort, a: Static<typeof parameters>) {
+  const withCov = (extra: Record<string, unknown>) => boundedRead({ coverage: host.getCoverage(), ...extra });
+  if (a.action === "status") return withCov(host.getConfig());
+  if (a.action === "profile_get") return withCov({ profile: host.getProfile({ includeRevisions: true, includeRevisionSnapshots: false }) });
+  if (a.action === "digest") return withCov({ digest: host.getDigest(a.date) });
+  if (a.action === "baselines") {
+    return withCov({
       baselines: host.getBaselines({
-        asOfDate: args.date,
-        days: args.days,
-        ...(args.metric && isBaselineMetric(args.metric) ? { metrics: [args.metric] } : {}),
+        asOfDate: a.date, days: a.days, ...(a.metric && isBaselineMetric(a.metric) ? { metrics: [a.metric] } : {}),
       }),
     });
-    case "digest": return boundedRead({ coverage: host.getCoverage(), digest: host.getDigest(args.date) });
-    case "training_logs": return boundedRead({
-      coverage: host.getCoverage(),
-      training: host.queryTrainingLogs({
-        fromDate: args.from_date, toDate: args.to_date ?? args.date, days: args.days, source: args.source,
-        category: args.category, muscleGroup: args.muscle_group, exercise: args.exercise, includeSets: args.include_sets, limit: args.limit,
-      }),
-    });
-    default: {
-      const data = host.query(args.action, {
-        date: args.date, days: args.days, metric: args.metric, activityType: args.activity_type,
-        workoutId: args.workout_id, includeSegments: args.include_segments, maxPoints: args.max_points, limit: args.limit,
-      });
-      if (args.action === "workout_detail" && args.workout_id && "workout" in data && data.workout && host.getTrainingSessionsForWorkout) {
-        const s = "trainingSessions" in data ? data.trainingSessions : undefined;
-        if (
-          !Array.isArray(s)
-          || s.some((x) => !Array.isArray(x.workoutLinks) || !Array.isArray(x.exercises) || x.exercises.some((e: { sets?: unknown }) => !Array.isArray(e.sets)))
-        ) {
-          return boundedRead({ ...data, trainingSessions: host.getTrainingSessionsForWorkout(args.workout_id) });
-        }
-      }
-      return boundedRead(data);
-    }
   }
+  if (a.action === "training_logs") {
+    return withCov({
+      training: host.queryTrainingLogs({
+        fromDate: a.from_date, toDate: a.to_date ?? a.date, days: a.days, source: a.source, category: a.category,
+        muscleGroup: a.muscle_group, exercise: a.exercise, includeSets: a.include_sets, limit: a.limit,
+      }),
+    });
+  }
+  const data = host.query(a.action, {
+    date: a.date, days: a.days, metric: a.metric, activityType: a.activity_type, workoutId: a.workout_id,
+    includeSegments: a.include_segments, maxPoints: a.max_points, limit: a.limit,
+  });
+  if (a.action === "workout_detail" && a.workout_id && "workout" in data && data.workout && host.getTrainingSessionsForWorkout) {
+    const s = "trainingSessions" in data ? data.trainingSessions : undefined;
+    const incomplete = !Array.isArray(s) || s.some((x) =>
+      !Array.isArray(x.workoutLinks) || !Array.isArray(x.exercises)
+      || x.exercises.some((e: { sets?: unknown }) => !Array.isArray(e.sets)),
+    );
+    if (incomplete) return boundedRead({ ...data, trainingSessions: host.getTrainingSessionsForWorkout(a.workout_id) });
+  }
+  return boundedRead(data);
 }
 
 function executeQuery(host: HealthReadPort, args: Static<typeof parameters>, receiptEpoch?: number | null): ToolExecutionResult {
@@ -148,19 +136,20 @@ function executeQuery(host: HealthReadPort, args: Static<typeof parameters>, rec
     const { clearEpoch } = host.getClearState();
     if (receiptEpoch !== undefined && clearEpoch !== receiptEpoch) return healthDataCleared();
     return { ...read(host, args), details: { ...HEALTH_TOOL_PRIVACY, mode: "read", clearEpoch } };
-  } catch { return healthErr("health_query_failed", "The Hub could not read the requested health data."); }
+  } catch {
+    return healthErr("health_query_failed", "The Hub could not read the requested health data.");
+  }
 }
 
 export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
   return defineExtension({
     name: "kulo-apple-health",
-    tools: [defineTool({
+    tools: [defineJsonTool({
       name: TOOL_NAME, parameters, replay: "safe", outputLimits: HEALTH_TOOL_LIMITS,
       description: "Query private synced Apple Health data (summary, sleep, heart/HRV, workouts, training logs, baselines, digest) and coverage gaps.",
       execute: async (args, api, context) => {
-        const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
-        if (!allowed || isSettings) return mainChatOnly();
-        return validArguments(args) ? executeQuery(getHealth(), args) : healthErr("invalid_health_query");
+        if (!(await isMainHealthChat(api, context))) return rawToolResult(mainChatOnly());
+        return rawToolResult(validArguments(args) ? executeQuery(getHealth(), args) : healthErr("invalid_health_query"));
       },
     })],
     hooks: [
@@ -173,9 +162,7 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
           return {
             output: [],
             details: {
-              ...HEALTH_TOOL_PRIVACY,
-              mode: "read",
-              conversationId: Number(api.conversationId),
+              ...HEALTH_TOOL_PRIVACY, mode: "read", conversationId: Number(api.conversationId),
               ...(typeof r.clearEpoch === "number" ? { clearEpoch: r.clearEpoch } : {}),
             },
           };
@@ -184,7 +171,8 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
       hook(GenerationTask, {
         beforeRequest: async ({ messages }, api, context) => {
           const start = healthToolTurnStart(messages), queries = new Map<string, Static<typeof parameters>>();
-          for (const msg of messages.slice(start)) if (msg.role === "assistant") {
+          for (const msg of messages.slice(start)) {
+            if (msg.role !== "assistant") continue;
             for (const b of msg.content) {
               if (b.type === "toolCall" && b.name === TOOL_NAME && validArguments(b.arguments) && READ_ACTIONS_SET.has(b.arguments.action)) {
                 queries.set(b.id, b.arguments);
@@ -192,7 +180,7 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
             }
           }
           if (!queries.size) return;
-          const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
+          const ok = await isMainHealthChat(api, context);
           return {
             messages: messages.map((msg, i) => {
               if (i < start || msg.role !== "toolResult" || msg.toolName !== TOOL_NAME || msg.isError) return msg;
@@ -202,7 +190,7 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
               }
               const args = queries.get(msg.toolCallId);
               if (!args || (r.clearEpoch !== undefined && typeof r.clearEpoch !== "number")) return msg;
-              const res = allowed && !isSettings
+              const res = ok
                 ? executeQuery(getHealth(), args, (r.clearEpoch as number | undefined) ?? (r.mode === "read" ? null : 0))
                 : mainChatOnly();
               return { ...msg, content: res.output ?? [], isError: res.isError ?? false };

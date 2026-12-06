@@ -21,9 +21,14 @@ export class SparkMailService {
   #cachedAt = 0;
 
   constructor(host: SparkMailServiceHost) { this.#host = host; }
-  invalidateCache(): void { this.#cachedStatus = null; this.#cachedAt = 0; }
+  invalidateCache(): void {
+    this.#cachedStatus = null;
+    this.#cachedAt = 0;
+  }
   #cache(snap: SparkConnectorSnapshot): SparkConnectorSnapshot {
-    this.#cachedStatus = snap; this.#cachedAt = Date.now(); return snap;
+    this.#cachedStatus = snap;
+    this.#cachedAt = Date.now();
+    return snap;
   }
 
   #candidateDesktopEnvs(preferredEnvId?: string): EnvNodeDescriptor[] {
@@ -31,8 +36,9 @@ export class SparkMailService {
       (e) => e.online && (e.platform === "darwin" || e.platform === "win32") && e.executionKind !== "native-device",
     );
     const exact = preferredEnvId ? envs.find((e) => e.id === preferredEnvId) : undefined;
-    if (exact) return [exact, ...envs.filter((e) => e.id !== preferredEnvId)];
-    return [...envs].sort((a, b) => (a.kind === "local" ? -1 : b.kind === "local" ? 1 : a.name.localeCompare(b.name)));
+    return exact
+      ? [exact, ...envs.filter((e) => e.id !== preferredEnvId)]
+      : [...envs].sort((a, b) => (a.kind === "local" ? -1 : b.kind === "local" ? 1 : a.name.localeCompare(b.name)));
   }
 
   async status(options: { force?: boolean; envId?: string } = {}): Promise<SparkConnectorSnapshot> {
@@ -65,10 +71,7 @@ export class SparkMailService {
   ): Promise<ConnectorCallResult & { envId?: string; envName?: string; preDispatch?: boolean }> {
     const snap = await this.status({ force: opts.force, envId: opts.preferredEnvId });
     if (!snap.available || !snap.envId) {
-      return {
-        ok: false, code: "spark_unavailable", error: snap.error || opts.unavailableError,
-        ...(opts.trackPreDispatch ? { preDispatch: true } : {}),
-      };
+      return { ok: false, code: "spark_unavailable", error: snap.error || opts.unavailableError, ...(opts.trackPreDispatch ? { preDispatch: true } : {}) };
     }
     const res = await this.#host.callConnector(snap.envId, { driverId: "spark-mail", action, params }, 18_000);
     return {
@@ -83,19 +86,16 @@ export class SparkMailService {
     params: Record<string, unknown> = {}, preferredEnvId?: string,
   ): Promise<ConnectorCallResult & { envId?: string; envName?: string }> {
     return this.#invoke(action, params, {
-      preferredEnvId,
-      unavailableError: "Spark CLI 未就绪，请打开 Spark Desktop 并在「设置 → AI Agents → Setup CLI」启用。",
+      preferredEnvId, unavailableError: "Spark CLI 未就绪，请在 Spark Desktop「设置 → AI Agents → Setup CLI」启用。",
     });
   }
 
   /** Strictly executed ONLY after explicit L2 user confirmation (`confirm_action`). Never auto-sends. */
   executeConfirmedDraft(
-    params: { replyToThreadId?: string; to?: string; subject?: string; body: string },
-    preferredEnvId?: string,
+    params: { replyToThreadId?: string; to?: string; subject?: string; body: string }, preferredEnvId?: string,
   ): Promise<ConnectorCallResult & { envId?: string; preDispatch?: boolean }> {
     return this.#invoke("create_draft", params, {
-      force: true, preferredEnvId, trackPreDispatch: true,
-      unavailableError: "Spark CLI 当前不可用，未能创建草稿。",
+      force: true, preferredEnvId, trackPreDispatch: true, unavailableError: "Spark CLI 当前不可用，未能创建草稿。",
     });
   }
 }

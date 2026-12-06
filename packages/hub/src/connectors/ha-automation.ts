@@ -4,8 +4,6 @@ import { asRecord, compact, isRecord, readNonEmptyString } from "../core/validat
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const JINJA_RE = /\{\{|\{%|\{#/;
-const DOMAIN_RE = /^[a-z0-9_]{1,40}$/;
-const SERVICE_RE = /^[a-z0-9_]{1,64}$/;
 const ENTITY_ID_RE = /^[a-z0-9_]{1,40}\.[a-z0-9_]{1,120}$/;
 const AUTOMATION_MODES = new Set(["single", "restart", "queued", "parallel"]);
 const SAFE_FLOW_KEYS = ["delay", "wait_template", "wait_for_trigger", "condition", "stop", "variables"];
@@ -14,18 +12,30 @@ export const BLOCKED_PHYSICAL_DOMAINS = new Set<string>([
   "lock", "alarm_control_panel", "siren", "valve", "hassio", "shell_command", "rest_command", "command_line",
 ]);
 export const BLOCKED_SERVICES = new Set<string>([
-  "homeassistant.stop", "homeassistant.restart", "homeassistant.reload_all",
-  "lock.unlock", "lock.open", "alarm_control_panel.alarm_disarm", "alarm_control_panel.alarm_arm_away",
-  "siren.turn_off", "valve.open_valve", "valve.close_valve", "automation.turn_off",
+  "homeassistant.stop", "homeassistant.restart", "homeassistant.reload_all", "lock.unlock", "lock.open",
+  "alarm_control_panel.alarm_disarm", "alarm_control_panel.alarm_arm_away", "siren.turn_off",
+  "valve.open_valve", "valve.close_valve", "automation.turn_off",
 ]);
 export const GARAGE_GATE_PATTERN = /(?:garage|gate|door_lock|smart_lock|deadbolt|security_alarm|车库|门锁|大门)/i;
+export const SPEAKER_TEXT_PATTERN = /(?:play_text|execute_text_directive|intelligent_speaker|xiaoai|小爱.*播报|播放文本|语音播报)/i;
 
 const haErr = (status: number, code: string, msg: string) => new KuloHttpError(status, code, msg);
 const secErr = (msg: string, code = "ha_physical_security_blocked") => haErr(403, code, msg);
 const autoErr = (msg: string, code = "ha_invalid_automation") => haErr(400, code, msg);
+const dataErr = (msg: string) => haErr(400, "ha_invalid_service_data", msg);
+const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : isRecord(v) ? [v] : []);
+const normList = (v: unknown): string[] =>
+  (typeof v === "string" ? [v] : Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [])
+    .flatMap((s) => s.split(",").map((p) => p.trim())).filter(Boolean);
+
+export function isSomeoneHome(entities: Iterable<HomeAssistantEntityView>): boolean {
+  const people = [...entities].filter((e) => e.domain === "person");
+  return !people.length || people.some((p) => p.state.toLowerCase() === "home");
+}
 
 export function isBlockedPhysicalEntity(entityId: string, deviceClass?: string): boolean {
-  const norm = entityId.trim().toLowerCase(), domain = norm.split(".")[0] ?? "";
+  const norm = entityId.trim().toLowerCase();
+  const domain = norm.split(".")[0] ?? "";
   if (BLOCKED_PHYSICAL_DOMAINS.has(domain)) return true;
   if (domain !== "cover") return false;
   const dc = (deviceClass ?? "").toLowerCase();
@@ -33,60 +43,56 @@ export function isBlockedPhysicalEntity(entityId: string, deviceClass?: string):
 }
 
 function checkPlainDepth(value: unknown, depth: number): void {
-  const bad = (msg: string) => haErr(400, "ha_invalid_service_data", msg);
-  if (depth > 4) throw bad("Home Assistant 服务参数嵌套层级过深。");
+  if (depth > 4) throw dataErr("服务参数嵌套层级过深。");
   if (value === null || typeof value === "string" || typeof value === "boolean") return;
-  if (typeof value === "number") { if (!Number.isFinite(value)) throw bad("Home Assistant 服务参数包含非法数值。"); return; }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw dataErr("服务参数包含非法数值。");
+    return;
+  }
   if (Array.isArray(value)) {
-    if (value.length > 64) throw bad("Home Assistant 服务参数数组长度超出限制。");
+    if (value.length > 64) throw dataErr("服务参数数组长度超出限制。");
     for (const item of value) checkPlainDepth(item, depth + 1);
     return;
   }
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>);
-    if (entries.length > 48) throw bad("Home Assistant 服务参数字段数量超出限制。");
-    for (const [k, v] of entries) {
-      if (FORBIDDEN_KEYS.has(k) || /[\x00-\x1f\x7f]/.test(k)) throw bad(`Home Assistant 服务参数包含非法键名「${k}」。`);
-      checkPlainDepth(v, depth + 1);
-    }
-    return;
+  if (typeof value !== "object") throw dataErr("服务参数包含不支持的值类型。");
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 48) throw dataErr("服务参数字段数量超出限制。");
+  for (const [k, v] of entries) {
+    if (FORBIDDEN_KEYS.has(k) || /[\x00-\x1f\x7f]/.test(k)) throw dataErr(`服务参数包含非法键名「${k}」。`);
+    checkPlainDepth(v, depth + 1);
   }
-  throw bad("Home Assistant 服务参数包含不支持的值类型。");
 }
 
 export function sanitizeServiceData(raw: unknown): Record<string, unknown> | undefined {
-  if (raw === undefined || raw === null) return undefined;
+  if (raw == null) return undefined;
   let parsed = raw;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (!trimmed) return undefined;
-    try { parsed = JSON.parse(trimmed); }
-    catch { throw haErr(400, "ha_invalid_service_data", "service_data 必须是合法的 JSON 对象。"); }
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw dataErr("service_data 必须是合法的 JSON 对象。");
+    }
   }
-  if (!isRecord(parsed)) throw haErr(400, "ha_invalid_service_data", "service_data 必须为键值对象。");
+  if (!isRecord(parsed)) throw dataErr("service_data 必须为键值对象。");
   checkPlainDepth(parsed, 0);
   const json = JSON.stringify(parsed);
-  if (Buffer.byteLength(json, "utf8") > 8 * 1024) throw haErr(400, "ha_invalid_service_data", "service_data 体积超过 8KB 上限。");
+  if (Buffer.byteLength(json, "utf8") > 8 * 1024) throw dataErr("service_data 体积超过 8KB 上限。");
   return JSON.parse(json) as Record<string, unknown>;
 }
-
-const normalizeStringList = (v: unknown): string[] =>
-  (typeof v === "string" ? [v] : Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [])
-    .flatMap((s) => s.split(",").map((p) => p.trim())).filter(Boolean);
 
 export interface ExtractedHaTargets {
   entityIds: string[]; areaIds: string[]; deviceIds: string[]; labelIds: string[]; floorIds: string[];
 }
-
 export function extractHaTargets(
   entityId?: string, data?: Record<string, unknown>, targetObj?: Record<string, unknown>,
 ): ExtractedHaTargets {
-  const bags = [data, targetObj].filter(Boolean) as Record<string, unknown>[];
-  const collect = (key: string, initial?: string) =>
-    [...new Set([...normalizeStringList(initial), ...bags.flatMap((b) => normalizeStringList(b[key]))])];
+  const bags = [data, targetObj].filter((b): b is Record<string, unknown> => Boolean(b));
+  const col = (key: string, init?: string) => [...new Set([...normList(init), ...bags.flatMap((b) => normList(b[key]))])];
   return {
-    entityIds: collect("entity_id", entityId), areaIds: collect("area_id"),
-    deviceIds: collect("device_id"), labelIds: collect("label_id"), floorIds: collect("floor_id"),
+    entityIds: col("entity_id", entityId), areaIds: col("area_id"),
+    deviceIds: col("device_id"), labelIds: col("label_id"), floorIds: col("floor_id"),
   };
 }
 
@@ -103,7 +109,7 @@ export interface HaServiceCallCheckInput {
 }
 
 function assertGroupSafe(label: string, id: string, matched: readonly HomeAssistantEntityView[]): void {
-  if (!matched.length) throw secErr(`安全校验失败：未在已同步目录中找到${label}「${id}」对应的设备。`);
+  if (!matched.length) throw secErr(`未在已同步目录中找到${label}「${id}」对应的设备。`);
   for (const e of matched) {
     if (isBlockedPhysicalEntity(e.entityId, e.deviceClass)) {
       throw secErr(`物理安防红线：${label}「${id}」包含高危安防实体「${e.entityId}」，不允许批量控制。`);
@@ -113,46 +119,49 @@ function assertGroupSafe(label: string, id: string, matched: readonly HomeAssist
 
 export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
   if (input.triggerSource === "external_untrusted") {
-    throw secErr("安全红线：来自外部不可信消息源的事件严禁直接触发智能家居物理动作，仅允许推送只读提醒或待确认卡片。", "ha_untrusted_trigger_blocked");
+    throw secErr("安全红线：外部不可信消息源严禁直接触发智能家居物理动作。", "ha_untrusted_trigger_blocked");
   }
-  const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase(), key = `${domain}.${service}`;
-  if (JINJA_RE.test(domain) || JINJA_RE.test(service)) throw secErr("物理安防红线：禁止使用动态模板拼接服务名称。");
+  const domain = input.domain.trim().toLowerCase();
+  const service = input.service.trim().toLowerCase();
+  const key = `${domain}.${service}`;
+  if (JINJA_RE.test(domain) || JINJA_RE.test(service)) throw secErr("物理安防红线：禁止动态模板拼接服务名。");
   if (BLOCKED_PHYSICAL_DOMAINS.has(domain) || BLOCKED_SERVICES.has(key)) {
-    throw secErr(`物理安防红线：禁止 AI 执行高危服务「${key}」（门锁、安防撤防、阀门、系统启停永久锁死只读告警）。`);
+    throw secErr(`物理安防红线：禁止执行高危服务「${key}」。`);
   }
-
-  const targets = extractHaTargets(input.entityId, input.serviceData, input.target);
-  const allTargetIds = [...targets.entityIds, ...targets.areaIds, ...targets.deviceIds, ...targets.labelIds, ...targets.floorIds];
-  if (allTargetIds.some((raw) => JINJA_RE.test(raw))) throw secErr("物理安防红线：目标实体或区域禁止使用动态模板表达式。");
-  if (domain === "homeassistant" && (!targets.entityIds.length || targets.entityIds.some((id) => id.toLowerCase() === "all"))) {
-    throw secErr(`物理安防红线：通用服务「${key}」必须显式指定具体实体列表，禁止全量或模糊调用。`);
+  const t = extractHaTargets(input.entityId, input.serviceData, input.target);
+  if ([...t.entityIds, ...t.areaIds, ...t.deviceIds, ...t.labelIds, ...t.floorIds].some((r) => JINJA_RE.test(r))) {
+    throw secErr("物理安防红线：目标实体或区域禁止模板表达式。");
   }
-
-  for (const id of targets.entityIds) {
+  if (domain === "homeassistant" && (!t.entityIds.length || t.entityIds.some((id) => id.toLowerCase() === "all"))) {
+    throw secErr(`物理安防红线：通用服务「${key}」必须显式指定具体实体。`);
+  }
+  for (const id of t.entityIds) {
     const dc = input.context?.entities.get(id)?.deviceClass ?? (id === input.entityId ? input.deviceClass : undefined);
-    if (isBlockedPhysicalEntity(id, dc)) throw secErr(`物理安防红线：实体「${id}」属于高危安防设备，永久锁死为只读告警，不允许控制。`);
+    if (isBlockedPhysicalEntity(id, dc)) throw secErr(`物理安防红线：实体「${id}」属于高危安防设备，不允许控制。`);
   }
-
-  if (targets.areaIds.length + targets.deviceIds.length + targets.labelIds.length + targets.floorIds.length > 0) {
-    if (!input.context || input.context.stale) throw secErr("物理安防红线：当前设备拓扑未同步或已过期，禁止按区域/设备组批量执行控制。");
-    if (targets.floorIds.length) throw secErr("物理安防红线：禁止按楼层全量下发控制，请指定具体房间或实体。");
+  if (t.areaIds.length + t.deviceIds.length + t.labelIds.length + t.floorIds.length > 0) {
+    if (!input.context || input.context.stale) throw secErr("物理安防红线：设备拓扑未同步或已过期，禁止批量控制。");
+    if (t.floorIds.length) throw secErr("物理安防红线：禁止按楼层全量下发控制。");
     const all = [...input.context.entities.values()];
-    for (const areaId of targets.areaIds) {
-      const norm = areaId.trim().toLowerCase();
-      if (GARAGE_GATE_PATTERN.test(norm)) throw secErr(`物理安防红线：禁止对高危区域「${areaId}」执行批量控制。`);
-      assertGroupSafe("区域", areaId, all.filter((e) => e.areaId?.toLowerCase() === norm || e.area?.toLowerCase() === norm));
+    const groups: Array<[string, string[], (e: HomeAssistantEntityView, id: string) => boolean]> = [
+      ["区域", t.areaIds, (e, id) => e.areaId?.toLowerCase() === id.toLowerCase() || e.area?.toLowerCase() === id.toLowerCase()],
+      ["设备", t.deviceIds, (e, id) => e.deviceId === id],
+      ["标签", t.labelIds, (e, id) => Boolean(e.labels?.includes(id))],
+    ];
+    for (const [label, ids, pred] of groups) {
+      for (const id of ids) {
+        if (label === "区域" && GARAGE_GATE_PATTERN.test(id.trim())) throw secErr(`物理安防红线：禁止对高危区域「${id}」批量控制。`);
+        assertGroupSafe(label, id, all.filter((e) => pred(e, id.trim())));
+      }
     }
-    for (const id of targets.deviceIds) assertGroupSafe("设备", id, all.filter((e) => e.deviceId === id));
-    for (const id of targets.labelIds) assertGroupSafe("标签", id, all.filter((e) => e.labels?.includes(id)));
   }
-
   if (domain === "scene" && service === "turn_on") {
-    for (const sceneId of targets.entityIds) {
-      const members = input.context?.entities.get(sceneId)?.attributes?.entity_id;
+    for (const sid of t.entityIds) {
+      const members = input.context?.entities.get(sid)?.attributes?.entity_id;
       if (!Array.isArray(members)) continue;
       for (const m of members) {
         if (isBlockedPhysicalEntity(m, input.context?.entities.get(m)?.deviceClass)) {
-          throw secErr(`物理安防红线：场景「${sceneId}」包含高危安防设备「${m}」，禁止执行。`);
+          throw secErr(`物理安防红线：场景「${sid}」包含高危安防设备「${m}」，禁止执行。`);
         }
       }
     }
@@ -163,7 +172,8 @@ export async function assertSafeHaServiceCallDeep(
   input: HaServiceCallCheckInput & { visitedScripts?: Set<string> },
 ): Promise<void> {
   assertSafeHaServiceCall(input);
-  const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
+  const domain = input.domain.trim().toLowerCase();
+  const service = input.service.trim().toLowerCase();
   if (domain !== "script") return;
   const visited = input.visitedScripts ?? new Set<string>();
   const targets = extractHaTargets(input.entityId, input.serviceData, input.target);
@@ -171,63 +181,56 @@ export async function assertSafeHaServiceCallDeep(
     ? targets.entityIds.filter((id) => id.startsWith("script.")).map((id) => id.slice(7))
     : service !== "turn_off" && service !== "reload" ? [service] : [];
   if (!slugs.length) return;
-  if (!input.context?.fetchScriptConfig) throw secErr("物理安防红线：无法验证脚本内部动作安全性，拒绝间接执行 Home Assistant 脚本。");
+  if (!input.context?.fetchScriptConfig) throw secErr("物理安防红线：无法验证脚本内部动作安全性，拒绝执行。");
   for (const slug of slugs) {
     if (visited.has(slug)) continue;
     visited.add(slug);
     const cfg = await input.context.fetchScriptConfig(slug);
-    if (!cfg) throw secErr(`物理安防红线：无法读取脚本「script.${slug}」配置以确认安全性，已拒绝执行。`);
-    const seq = cfg.sequence ?? cfg.actions ?? cfg.action;
-    if (!seq) throw secErr(`物理安防红线：脚本「script.${slug}」缺少可审计的动作序列，已拒绝执行。`);
+    const seq = cfg?.sequence ?? cfg?.actions ?? cfg?.action;
+    if (!seq) throw secErr(`物理安防红线：无法读取或审计脚本「script.${slug}」，已拒绝执行。`);
     await validateActionSequence(seq, { context: input.context, requireKnownEntities: false, visitedScripts: visited });
   }
 }
-
-const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : isRecord(v) ? [v] : []);
 
 interface ActionValOpts {
   context: HaSecurityLookupContext; requireKnownEntities: boolean; visitedScripts: Set<string>;
   depth?: number; summarizedActions?: string[];
 }
 
+function childSequences(obj: Record<string, unknown>): unknown[] | undefined {
+  if (obj.choose !== undefined) {
+    const seqs = asArray(obj.choose).map((br) => asRecord(br)?.sequence ?? (() => { throw autoErr("choose 分支格式无效。"); })());
+    return obj.default !== undefined ? [...seqs, obj.default] : seqs;
+  }
+  if (obj.if !== undefined) return obj.else !== undefined ? [obj.then, obj.else] : [obj.then];
+  if (obj.repeat !== undefined) return [asRecord(obj.repeat)?.sequence ?? (() => { throw autoErr("repeat 动作格式无效。"); })()];
+  if (obj.parallel !== undefined || obj.sequence !== undefined) return [obj.parallel ?? obj.sequence];
+  return undefined;
+}
+
 async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: number }): Promise<void> {
   if (opts.depth > 8) throw autoErr("自动化动作嵌套层级过深（最多 8 层）。");
   const obj = asRecord(node);
   if (!obj) throw autoErr("自动化动作项格式无效。");
-  if (obj.event !== undefined) throw secErr("安全红线：自动化禁止通过 event 总线间接触发未知规则。");
+  if (obj.event !== undefined) throw secErr("安全红线：自动化禁止通过 event 总线间接触发规则。");
   if (typeof obj.type === "string" && typeof obj.device_id === "string" && !obj.action && !obj.service) {
-    throw secErr("安全红线：自动化请使用显式服务调用（action/service），不支持不透明的 Device Action。");
+    throw secErr("安全红线：不支持不透明的 Device Action，请使用显式服务调用。");
   }
-  const next = { ...opts, depth: opts.depth + 1 };
-  if (obj.choose !== undefined) {
-    for (const branch of asArray(obj.choose)) {
-      const b = asRecord(branch);
-      if (!b) throw autoErr("choose 分支格式无效。");
-      await validateActionSequence(b.sequence, next);
-    }
-    if (obj.default !== undefined) await validateActionSequence(obj.default, next);
+  const nested = childSequences(obj);
+  if (nested) {
+    for (const seq of nested) await validateActionSequence(seq, { ...opts, depth: opts.depth + 1 });
     return;
   }
-  if (obj.if !== undefined) {
-    await validateActionSequence(obj.then, next);
-    if (obj.else !== undefined) await validateActionSequence(obj.else, next);
-    return;
-  }
-  if (obj.repeat !== undefined) {
-    const rep = asRecord(obj.repeat);
-    if (!rep) throw autoErr("repeat 动作格式无效。");
-    return validateActionSequence(rep.sequence, next);
-  }
-  if (obj.parallel !== undefined || obj.sequence !== undefined) return validateActionSequence(obj.parallel ?? obj.sequence, next);
   if (SAFE_FLOW_KEYS.some((k) => obj[k] !== undefined)) return;
 
   const rawCall = typeof obj.action === "string" ? obj.action : typeof obj.service === "string" ? obj.service : undefined;
-  if (!rawCall) throw autoErr("自动化包含不支持或不可审计的动作类型，请改用标准服务调用。");
-  if (JINJA_RE.test(rawCall)) throw secErr("物理安防红线：自动化服务名禁止包含 Jinja 模板表达式。");
-  const parts = rawCall.trim().toLowerCase().split(".");
-  if (parts.length !== 2 || !DOMAIN_RE.test(parts[0]!) || !SERVICE_RE.test(parts[1]!)) throw autoErr(`自动化服务名「${rawCall}」格式无效。`);
-  const [domain, service] = parts as [string, string];
-  const targetObj = asRecord(obj.target), dataObj = asRecord(obj.data) ?? asRecord(obj.service_data);
+  if (!rawCall) throw autoErr("自动化包含不可审计的动作类型。");
+  if (JINJA_RE.test(rawCall)) throw secErr("物理安防红线：自动化服务名禁止包含 Jinja 模板。");
+  const m = /^([a-z0-9_]{1,40})\.([a-z0-9_]{1,64})$/.exec(rawCall.trim().toLowerCase());
+  if (!m) throw autoErr(`自动化服务名「${rawCall}」格式无效。`);
+  const [, domain, service] = m as unknown as [string, string, string];
+  const targetObj = asRecord(obj.target);
+  const dataObj = asRecord(obj.data) ?? asRecord(obj.service_data);
   const topEntity = typeof obj.entity_id === "string" ? obj.entity_id : undefined;
   if (dataObj) sanitizeServiceData(dataObj);
   if (targetObj) sanitizeServiceData(targetObj);
@@ -235,12 +238,11 @@ async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: 
     domain, service, entityId: topEntity, serviceData: dataObj, target: targetObj,
     triggerSource: "user_confirmed_l2", context: opts.context, visitedScripts: opts.visitedScripts,
   });
-
   const targets = extractHaTargets(topEntity, dataObj, targetObj);
   if (opts.requireKnownEntities) {
     for (const eid of targets.entityIds) {
       if (!ENTITY_ID_RE.test(eid) || !opts.context.entities.has(eid)) {
-        throw autoErr(`自动化引用的设备「${eid}」不在当前已同步的 Home Assistant 目录中，请先核实实体名称。`, "ha_unknown_entity");
+        throw autoErr(`自动化引用的设备「${eid}」不在当前已同步目录中。`, "ha_unknown_entity");
       }
     }
   }
@@ -253,18 +255,17 @@ async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: 
 
 async function validateActionSequence(seq: unknown, opts: ActionValOpts): Promise<void> {
   const list = asArray(seq);
-  if (!list.length) throw autoErr("自动化动作列表不能为空。");
-  if (list.length > 32) throw autoErr("单个自动化动作数量超出上限（最多 32 步）。");
+  if (!list.length || list.length > 32) throw autoErr("自动化动作列表需包含 1–32 步。");
   for (const item of list) await validateActionNode(item, { ...opts, depth: opts.depth ?? 0 });
 }
 
-function humanServiceLabel(domain: string, service: string, data?: Record<string, unknown>): string {
-  if (service === "turn_on") return typeof data?.brightness_pct === "number" ? `打开并调至 ${data.brightness_pct}% 亮度` : "打开";
+function humanServiceLabel(domain: string, service: string, d?: Record<string, unknown>): string {
+  if (service === "turn_on") return typeof d?.brightness_pct === "number" ? `打开并调至 ${d.brightness_pct}% 亮度` : "打开";
   if (service === "turn_off") return "关闭";
   if (service === "toggle") return "切换开关";
-  if (domain === "climate" && service === "set_temperature" && typeof data?.temperature === "number") return `调温至 ${data.temperature}℃`;
-  if (domain === "climate" && service === "set_hvac_mode" && typeof data?.hvac_mode === "string") return `切换为 ${data.hvac_mode} 模式`;
-  if (domain === "cover" && service === "set_cover_position" && typeof data?.position === "number") return `开合至 ${data.position}%`;
+  if (domain === "climate" && service === "set_temperature" && typeof d?.temperature === "number") return `调温至 ${d.temperature}℃`;
+  if (domain === "climate" && service === "set_hvac_mode" && typeof d?.hvac_mode === "string") return `切换为 ${d.hvac_mode} 模式`;
+  if (domain === "cover" && service === "set_cover_position" && typeof d?.position === "number") return `开合至 ${d.position}%`;
   if (domain === "cover" && (service === "open_cover" || service === "close_cover")) return service === "open_cover" ? "打开窗帘" : "关闭窗帘";
   return domain === "scene" ? "启用场景" : `${domain}.${service}`;
 }
@@ -272,16 +273,15 @@ function humanServiceLabel(domain: string, service: string, data?: Record<string
 export interface ValidatedAutomationDraft {
   normalized: Record<string, unknown>; alias: string; humanSummary: string; targetSummary: string;
 }
-
 export async function validateHaAutomationDraft(
   rawDraft: Record<string, unknown>, context: HaSecurityLookupContext,
 ): Promise<ValidatedAutomationDraft> {
   if (!isRecord(rawDraft)) throw autoErr("自动化配置必须是 JSON 对象。");
-  if (context.stale) throw haErr(503, "ha_stale_state", "Home Assistant 当前未同步最新设备状态，请等待重连后再配置自动化。");
+  if (context.stale) throw haErr(503, "ha_stale_state", "Home Assistant 未同步最新状态，请等待重连。");
   const alias = readNonEmptyString(rawDraft.alias, 120);
-  if (!alias) throw autoErr("自动化必须提供 1–120 字的中文名称（alias）。");
+  if (!alias) throw autoErr("自动化必须提供 1–120 字名称（alias）。");
   const mode = typeof rawDraft.mode === "string" ? rawDraft.mode.trim().toLowerCase() : "single";
-  if (!AUTOMATION_MODES.has(mode)) throw autoErr("自动化运行模式 mode 仅支持 single / restart / queued / parallel。");
+  if (!AUTOMATION_MODES.has(mode)) throw autoErr("mode 仅支持 single / restart / queued / parallel。");
   const triggers = asArray(rawDraft.triggers ?? rawDraft.trigger);
   if (!triggers.length || triggers.length > 16) throw autoErr("自动化必须包含 1–16 个触发条件。");
 
@@ -289,21 +289,17 @@ export async function validateHaAutomationDraft(
   for (const item of triggers) {
     const trig = asRecord(item);
     if (!trig) throw autoErr("触发条件格式无效。");
-    const trigEntities = normalizeStringList(trig.entity_id);
+    const trigEntities = normList(trig.entity_id);
     for (const eid of trigEntities) {
       const view = ENTITY_ID_RE.test(eid) ? context.entities.get(eid) : undefined;
-      if (!view) throw autoErr(`触发条件引用的设备「${eid}」不在当前 Home Assistant 目录中。`, "ha_unknown_entity");
+      if (!view) throw autoErr(`触发条件引用的设备「${eid}」不在目录中。`, "ha_unknown_entity");
       if (view.domain === "event" && typeof trig.to === "string" && trig.to.trim()) {
         const types = Array.isArray(view.attributes?.event_types) ? view.attributes.event_types : [];
         if (!trig.attribute) {
-          const hint = types.length ? `（支持按键类型：${types.join(" / ")}）` : "";
-          throw autoErr(
-            `无线开关/事件实体「${view.name}」的主状态是时间戳，不能写 to: "${trig.to}"；请监听该实体状态变化并匹配 attribute: "event_type"${hint}。`,
-            "ha_invalid_event_trigger",
-          );
+          throw autoErr(`事件实体「${view.name}」的主状态是时间戳，请匹配 attribute: "event_type"${types.length ? `（${types.join(" / ")}）` : ""}。`, "ha_invalid_event_trigger");
         }
         if (trig.attribute === "event_type" && types.length && !types.includes(trig.to)) {
-          throw autoErr(`实体「${view.name}」不支持按键事件「${trig.to}」，仅支持：${types.join("、")}。`, "ha_invalid_event_trigger");
+          throw autoErr(`实体「${view.name}」不支持按键事件「${trig.to}」。`, "ha_invalid_event_trigger");
         }
       }
       triggerLabels.push(view.name);
@@ -314,7 +310,8 @@ export async function validateHaAutomationDraft(
     }
   }
 
-  const rawActions = rawDraft.actions ?? rawDraft.action, summarizedActions: string[] = [];
+  const rawActions = rawDraft.actions ?? rawDraft.action;
+  const summarizedActions: string[] = [];
   await validateActionSequence(rawActions, { context, requireKnownEntities: true, visitedScripts: new Set<string>(), summarizedActions });
   const conditions = rawDraft.conditions ?? rawDraft.condition;
   const baseDesc = typeof rawDraft.description === "string" ? rawDraft.description.trim().slice(0, 300) : "";
@@ -342,11 +339,9 @@ const ACTIONABLE = new Set([
 ]);
 const READONLY_CTX = new Set(["person", "zone", "camera", "automation"]);
 const EVENT_CLASSES = new Set(["button", "doorbell", "motion"]);
-export const SPEAKER_TEXT_PATTERN = /(?:play_text|execute_text_directive|intelligent_speaker|xiaoai|小爱.*播报|播放文本|语音播报)/i;
 const SENSOR_CLASSES = new Set([
-  "temperature", "humidity", "illuminance", "pm25", "pm10", "co2", "aqi", "power",
-  "energy", "battery", "door", "window", "garage_door", "motion", "occupancy",
-  "presence", "moisture", "smoke", "gas", "problem", "safety", "opening",
+  "temperature", "humidity", "illuminance", "pm25", "pm10", "co2", "aqi", "power", "energy", "battery",
+  "door", "window", "garage_door", "motion", "occupancy", "presence", "moisture", "smoke", "gas", "problem", "safety", "opening",
 ]);
 const NOISE_RE = [
   /_(?:rssi|signal_strength|linkquality|lqi|firmware|sw_version|hw_version|ip_address|mac_address|ssid|bssid|uptime|restart|reboot|identify)$/i,
@@ -385,30 +380,31 @@ export function curateHomeAssistantEntities(
   const entities: HomeAssistantEntityView[] = [];
   for (const row of rawStates) {
     if (!row || typeof row.entity_id !== "string" || !row.entity_id.includes(".")) continue;
-    const entityId = row.entity_id.trim(), domain = entityId.split(".")[0]!.toLowerCase();
-    const attrs = row.attributes ?? {}, reg = registry?.entities.get(entityId);
-    if (reg?.disabledBy) continue;
+    const entityId = row.entity_id.trim();
+    const domain = entityId.split(".")[0]!.toLowerCase();
+    const attrs = row.attributes ?? {};
+    const reg = registry?.entities.get(entityId);
     const cat = typeof attrs.entity_category === "string" ? attrs.entity_category.toLowerCase() : "";
-    if (cat === "diagnostic" || cat === "config" || domain === "update" || domain === "button" || domain === "sun") continue;
+    if (reg?.disabledBy || cat === "diagnostic" || cat === "config" || domain === "update" || domain === "button" || domain === "sun") continue;
     if (NOISE_RE.some((p) => p.test(entityId))) continue;
 
     const deviceClass = typeof attrs.device_class === "string" ? attrs.device_class.toLowerCase() : undefined;
     const name = readNonEmptyString(attrs.friendly_name)?.slice(0, 120) ?? entityId;
-    if (domain === "sensor" || domain === "binary_sensor") {
-      if (!deviceClass || !SENSOR_CLASSES.has(deviceClass)) continue;
-    } else if (domain === "event") {
-      if (!(Array.isArray(attrs.event_types) && attrs.event_types.length) && (!deviceClass || !EVENT_CLASSES.has(deviceClass))) continue;
-    } else if (domain === "text") {
-      if (!SPEAKER_TEXT_PATTERN.test(entityId) && !SPEAKER_TEXT_PATTERN.test(name)) continue;
-    } else if (!ACTIONABLE.has(domain) && !READONLY_CTX.has(domain)) continue;
+    const keep = domain === "sensor" || domain === "binary_sensor"
+      ? Boolean(deviceClass && SENSOR_CLASSES.has(deviceClass))
+      : domain === "event"
+        ? (Array.isArray(attrs.event_types) && attrs.event_types.length > 0) || Boolean(deviceClass && EVENT_CLASSES.has(deviceClass))
+        : domain === "text"
+          ? SPEAKER_TEXT_PATTERN.test(entityId) || SPEAKER_TEXT_PATTERN.test(name)
+          : ACTIONABLE.has(domain) || READONLY_CTX.has(domain);
+    if (!keep) continue;
 
     const deviceId = reg?.deviceId;
     const areaId = reg?.areaId ?? (deviceId ? registry?.devices.get(deviceId)?.areaId : undefined);
     const area = (areaId ? registry?.areas.get(areaId) : undefined)?.trim().slice(0, 80) || readNonEmptyString(attrs.area_name)?.slice(0, 80);
     const configId = domain === "automation" ? readNonEmptyString(attrs.id)?.slice(0, 120) : undefined;
     entities.push(compact({
-      entityId, domain, name, state: String(row.state ?? "unknown").slice(0, 80),
-      area, areaId, deviceId, deviceClass, configId,
+      entityId, domain, name, state: String(row.state ?? "unknown").slice(0, 80), area, areaId, deviceId, deviceClass, configId,
       labels: reg?.labels?.length ? reg.labels.slice(0, 8) : undefined,
       unit: readNonEmptyString(attrs.unit_of_measurement)?.slice(0, 24),
       readOnlySecurity: isBlockedPhysicalEntity(entityId, deviceClass) ? true : undefined,

@@ -1,19 +1,21 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 
+export const isVaultRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 export type ConnectionVaultErrorCode =
   | "connection_vault_unavailable" | "connection_vault_locked" | "connection_vault_key_missing"
   | "connection_vault_corrupt" | "connection_vault_io" | "connection_vault_invalid_input" | "connection_vault_busy";
-
 export interface ConnectionVaultKeyStore {
-  /** `create=false` must never replace a missing master key for an existing vault. */
   getOrCreateKey(namespace: string, create?: boolean): Promise<Buffer>;
   checkAvailability?(): Promise<void>;
-  /** Optional mutex wrapper for multi-step key initialization (e.g., cluster sync keypair creation). */
   runExclusive?<T>(operation: () => Promise<T>): Promise<T>;
 }
+export const VE = {
+  unavail: "connection_vault_unavailable", locked: "connection_vault_locked", missing: "connection_vault_key_missing",
+  corrupt: "connection_vault_corrupt", io: "connection_vault_io", input: "connection_vault_invalid_input", busy: "connection_vault_busy",
+} as const satisfies Record<string, ConnectionVaultErrorCode>;
 
 const ERROR_MESSAGES: Record<ConnectionVaultErrorCode, string> = {
   connection_vault_unavailable: "本机安全凭证存储不可用。",
@@ -26,12 +28,44 @@ const ERROR_MESSAGES: Record<ConnectionVaultErrorCode, string> = {
 };
 
 export class ConnectionVaultError extends Error {
-  constructor(readonly code: ConnectionVaultErrorCode) { super(ERROR_MESSAGES[code]); this.name = "ConnectionVaultError"; }
+  constructor(readonly code: ConnectionVaultErrorCode) {
+    super(ERROR_MESSAGES[code]);
+    this.name = "ConnectionVaultError";
+  }
 }
+export function vaultErr(code: ConnectionVaultErrorCode): never { throw new ConnectionVaultError(code); }
+export function checkVault(cond: unknown, code: ConnectionVaultErrorCode = VE.corrupt): asserts cond { if (!cond) vaultErr(code); }
+export function rethrowVault(err: unknown, fallback: ConnectionVaultErrorCode): never {
+  throw err instanceof ConnectionVaultError ? err : new ConnectionVaultError(fallback);
+}
+export const sha256Hex = (...parts: Array<string | Buffer>): string =>
+  parts.reduce((h, p) => h.update(p), createHash("sha256")).digest("hex");
 
-export const isVaultRecord = (v: unknown): v is Record<string, unknown> =>
-  Boolean(v) && typeof v === "object" && !Array.isArray(v);
-
+export function withZeroed<T>(buf: Buffer | readonly Buffer[], fn: () => T): T {
+  try { return fn(); }
+  finally {
+    if (Array.isArray(buf)) for (const b of buf) b.fill(0);
+    else (buf as Buffer).fill(0);
+  }
+}
+export function decodeBase64Strict(value: unknown, maxLen: number, size?: number, code: ConnectionVaultErrorCode = VE.corrupt): Buffer {
+  checkVault(typeof value === "string" && value.length <= maxLen && value.length % 4 === 0 && /^[a-zA-Z0-9+/]*={0,2}$/.test(value), code);
+  const decoded = Buffer.from(value, "base64");
+  checkVault(decoded.toString("base64") === value && (size === undefined || decoded.length === size), code);
+  return decoded;
+}
+export function aesGcmSeal(key: Buffer, aad: Buffer, plaintext: Buffer): { iv: Buffer; tag: Buffer; data: Buffer } {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", key, iv).setAAD(aad);
+  const data = plaintext.length ? Buffer.concat([c.update(plaintext), c.final()]) : (c.final(), Buffer.alloc(0));
+  return { iv, tag: c.getAuthTag(), data };
+}
+export function aesGcmOpen(key: Buffer, aad: Buffer, iv: Buffer, tag: Buffer, data: Buffer): Buffer {
+  try {
+    const d = createDecipheriv("aes-256-gcm", key, iv).setAAD(aad).setAuthTag(tag);
+    return data.length ? Buffer.concat([d.update(data), d.final()]) : (d.final(), Buffer.alloc(0));
+  } catch { vaultErr(VE.corrupt); }
+}
 export function buildVaultProcessEnv(source: NodeJS.ProcessEnv, keys: readonly string[], allowWinPath = false): NodeJS.ProcessEnv {
   const res: NodeJS.ProcessEnv = { PATH: allowWinPath && process.platform === "win32" ? source.PATH : "/usr/bin:/bin", LANG: "C.UTF-8" };
   for (const name of keys) if (source[name]) res[name] = source[name];
@@ -40,24 +74,31 @@ export function buildVaultProcessEnv(source: NodeJS.ProcessEnv, keys: readonly s
 
 /** Output stays inside the trusted Hub; failures never include process output or input. */
 export function runPrivateVaultProcess(
-  command: string, args: string[],
-  opts: { env: NodeJS.ProcessEnv; input?: string | Buffer; timeoutMs?: number; maxBytes?: number },
+  command: string, args: string[], opts: { env: NodeJS.ProcessEnv; input?: string | Buffer; timeoutMs?: number; maxBytes?: number },
 ): Promise<{ status: number | null; output: Buffer }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ["pipe", "pipe", "ignore"], env: opts.env, windowsHide: true });
-    const chunks: Buffer[] = [], max = opts.maxBytes ?? 16_384;
-    let size = 0, failed = false;
-    const timer = setTimeout(() => { failed = true; child.kill(); }, opts.timeoutMs ?? 15_000);
-    child.stdin.on("error", () => { failed = true; });
+    const chunks: Buffer[] = [];
+    const max = opts.maxBytes ?? 16_384;
+    let size = 0;
+    let failed = false;
+    const abort = () => {
+      failed = true;
+      child.kill();
+    };
+    const timer = setTimeout(abort, opts.timeoutMs ?? 15_000);
+    child.stdin.on("error", () => void (failed = true));
     child.stdout.on("data", (chunk: Buffer) => {
-      if ((size += chunk.length) > max) { failed = true; child.kill(); } else chunks.push(chunk);
+      if ((size += chunk.length) > max) abort();
+      else chunks.push(chunk);
     });
-    child.once("error", () => { clearTimeout(timer); reject(new ConnectionVaultError("connection_vault_unavailable")); });
-    child.once("close", (status) => {
+    const finish = (status: number | null, err: boolean) => {
       clearTimeout(timer);
-      if (failed) reject(new ConnectionVaultError("connection_vault_unavailable"));
+      if (err || failed) reject(new ConnectionVaultError(VE.unavail));
       else resolve({ status, output: Buffer.concat(chunks) });
-    });
+    };
+    child.once("error", () => finish(null, true));
+    child.once("close", (status) => finish(status, false));
     child.stdin.end(opts.input);
   });
 }
@@ -65,65 +106,82 @@ export function runPrivateVaultProcess(
 export function assertPrivateVaultDir(dir: string, tightenMode = false): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stat = fs.lstatSync(dir);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || (typeof process.getuid === "function" && stat.uid !== process.getuid())) {
-    throw new ConnectionVaultError("connection_vault_io");
-  }
+  checkVault(stat.isDirectory() && !stat.isSymbolicLink() && (typeof process.getuid !== "function" || stat.uid === process.getuid()), VE.io);
   if (tightenMode && process.platform !== "win32" && (stat.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
 }
-
 export function writePrivateVaultFile(filePath: string, content: Buffer | string, ensureDir = false): void {
   if (ensureDir) assertPrivateVaultDir(path.dirname(filePath), true);
-  const tmp = `${filePath}.${randomBytes(10).toString("hex")}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const fd = fs.openSync(tmp, "wx", 0o600);
+  let closed = false;
   try {
-    const fd = fs.openSync(tmp, "wx", 0o600);
-    try { fs.writeFileSync(fd, content); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    closed = true;
     fs.renameSync(tmp, filePath);
     if (process.platform !== "win32") fs.chmodSync(filePath, 0o600);
-  } finally { if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true }); }
+  } catch (err) {
+    if (!closed) {
+      try {
+        fs.closeSync(fd);
+      } catch { /* ignore */ }
+    }
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch { /* ignore */ }
+    throw err;
+  }
 }
+const isPidGone = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+};
 
 export async function acquireVaultLockFile(lockPath: string, strictRelease: boolean): Promise<() => void> {
   const owner = JSON.stringify({ pid: process.pid, nonce: randomBytes(16).toString("hex") });
   const deadline = Date.now() + 10_000;
+  const pause = () => new Promise((r) => setTimeout(r, 25));
   for (;;) {
-    if (Date.now() >= deadline) throw new ConnectionVaultError("connection_vault_busy");
+    checkVault(Date.now() < deadline, VE.busy);
     try {
       const fd = fs.openSync(lockPath, "wx", 0o600);
-      try { fs.writeFileSync(fd, owner); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      try {
+        fs.writeFileSync(fd, owner);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
       return () => {
-        if (strictRelease) {
-          if (fs.readFileSync(lockPath, "utf8") !== owner) throw new ConnectionVaultError("connection_vault_io");
-          fs.unlinkSync(lockPath);
-        } else {
-          try { if (fs.readFileSync(lockPath, "utf8") === owner) fs.unlinkSync(lockPath); } catch {}
-        }
+        try {
+          if (fs.readFileSync(lockPath, "utf8") === owner) fs.unlinkSync(lockPath);
+          else if (strictRelease) vaultErr(VE.io);
+        } catch (err) { if (strictRelease) throw err; }
       };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new ConnectionVaultError("connection_vault_io");
-      let stat: fs.Stats, prev: unknown;
+      checkVault((error as NodeJS.ErrnoException).code === "EEXIST", VE.io);
+      let stat: fs.Stats;
+      let prev: unknown;
       try {
         stat = fs.lstatSync(lockPath);
-        if (!stat.isFile() || stat.isSymbolicLink()) throw new ConnectionVaultError("connection_vault_io");
-        try { prev = JSON.parse(fs.readFileSync(lockPath, "utf8")); } catch { prev = undefined; }
+        checkVault(stat.isFile() && !stat.isSymbolicLink(), VE.io);
+        try { prev = JSON.parse(fs.readFileSync(lockPath, "utf8")); }
+        catch { prev = undefined; }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-        if (err instanceof ConnectionVaultError) throw err;
-        if (strictRelease) throw err;
-        await new Promise((r) => setTimeout(r, 25));
+        if (err instanceof ConnectionVaultError || strictRelease) throw err;
+        await pause();
         continue;
       }
-      if (isVaultRecord(prev) && typeof prev.pid === "number" && Number.isInteger(prev.pid) && prev.pid > 0 && (!strictRelease || typeof prev.nonce === "string")) {
-        let gone = false;
-        try { process.kill(prev.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") gone = true; }
-        if (gone) {
-          try {
-            const cur = fs.lstatSync(lockPath);
-            if (cur.ino === stat.ino && cur.dev === stat.dev && cur.mtimeMs === stat.mtimeMs) fs.unlinkSync(lockPath);
-          } catch (e) { if (strictRelease && (e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-          continue;
-        }
+      if (isVaultRecord(prev) && typeof prev.pid === "number" && Number.isInteger(prev.pid) && prev.pid > 0
+        && (!strictRelease || typeof prev.nonce === "string") && isPidGone(prev.pid)) {
+        try {
+          const cur = fs.lstatSync(lockPath);
+          if (cur.ino === stat.ino && cur.dev === stat.dev && cur.mtimeMs === stat.mtimeMs) fs.unlinkSync(lockPath);
+        } catch (e) { if (strictRelease && (e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+        continue;
       }
-      await new Promise((r) => setTimeout(r, 25));
+      await pause();
     }
   }
 }

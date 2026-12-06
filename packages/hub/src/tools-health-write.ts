@@ -3,104 +3,65 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import {
-  AssistantEntry, defineExtension, defineTool, GenerationTask, hook, SystemEntry, ToolResultEntry, ToolTask, UserEntry,
-  type EntryRecord, type HookApi, type ToolExecutionApi, type ToolExecutionResult,
+  AssistantEntry, defineExtension, GenerationTask, hook, SystemEntry, ToolResultEntry, ToolTask, UserEntry,
+  type EntryRecord, type HookApi, type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
-import { arr, compile, int, map, nullable, num, obj, oneOf, opt, str, unknown as anyValue, type Schema, type Static } from "@earendil-works/pi-schema";
-import {
-  AppleHealthProfilePatchRequestSchema, AppleHealthProfileRollbackRequestSchema, HealthTrainingLogCreateSchema,
-  HealthTrainingLogUpdateSchema, HealthWorkoutFusionRequestSchema, TRAINING_CATEGORIES, TRAINING_EQUIPMENTS,
-  TRAINING_INPUT_UNITS, TRAINING_LATERALITIES, TRAINING_MUSCLE_GROUPS, TRAINING_SET_TYPES, TRAINING_SOURCE_APPS,
-  TRAINING_WORKOUT_LINK_ROLES, redactSensitiveText,
-  type AppleHealthProfilePatchRequest, type AppleHealthProfileRollbackRequest, type HealthTrainingLogCreate,
-  type HealthTrainingLogUpdate, type HealthTrainingSession, type HealthWorkoutFusionRequest,
-} from "@kulo/protocol";
+import { compile, int, nullable, num, oneOf, opt, str, unknown as anyValue, type Schema, type Static } from "@earendil-works/pi-schema";
+import * as P from "@kulo/protocol";
 import { isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import { MemoryContextEntry, MemoryContextRevocationEntry } from "./builtin-memory-entries.js";
-import { redactCredentialData } from "./credential-redaction.js";
 import { AppleHealthProfileError, type AppleHealthProfileMutationResult } from "./connectors/apple-health-profile.js";
 import { DAY_MS, HealthBodyError, IN_JSON, dayStr, formatWallClock } from "./connectors/apple-health-schema.js";
 import { AppleHealthStoreError, type AppleHealthStore } from "./connectors/apple-health-store.js";
 import { HealthTrainingStoreError, type TrainingWriteReceipt } from "./connectors/health-training-store.js";
 import type { ManualWorkoutFusionResult } from "./connectors/health-workout-fusion.js";
 import { XunjiConnectorError } from "./connectors/xunji-connector.js";
-import { optBool, optEnum, toolObj } from "./core/tool-helpers.js";
+import { defineJsonTool, optBool, optEnum, rawToolResult, toolObj } from "./core/tool-helpers.js";
 import { isRecord } from "./core/validation.js";
+import { redactCredentialData } from "./credential-redaction.js";
 import { isContextSyncEntry } from "./recent-work.js";
-import { isMainOrchestratorApi } from "./settings-doc.js";
 import { CoordinatorEventEntry } from "./state.js";
 import {
-  HEALTH_TOOL_LIMITS, HEALTH_TOOL_PRIVACY, healthDataCleared, healthErr, healthToolResult, healthToolTurnStart,
-  healthToolUnavailable, type HealthToolAccessPort,
+  HEALTH_TOOL_LIMITS, HEALTH_TOOL_PRIVACY, healthDataCleared, healthErr, healthTextOut, healthToolResult,
+  healthToolTurnStart, healthToolUnavailable, isMainHealthChat, type HealthToolAccessPort,
 } from "./tools-health.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 const TOOL_NAME = "kulo_health_write";
 const WRITE_ACTIONS = ["profile_update", "profile_rollback", "log_training", "update_training", "fuse_workout", "sync_training"] as const;
-const nonempty = str({ minLength: 1 }), version = int({ minimum: 0 }), identifier = str({ minLength: 1, maxLength: 128 });
-const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }), localTime = str({ pattern: "^(?:[01]\\d|2[0-3]):[0-5]\\d$" });
-const goalCat = oneOf(["fat_loss", "muscle_gain", "endurance", "sleep", "general_health", "rehab"]);
-const goalStatus = oneOf(["active", "achieved", "paused"]), injuryStatus = oneOf(["active", "recovering", "resolved"]);
-const goalSummary = str({ maxLength: 160 }), nonneg = num({ minimum: 0 }), effort = num({ minimum: 0, maximum: 10 });
-const optNull = <T>(s: Schema<T>) => opt(nullable(s));
-const goalTargets = { target_metric: opt(nonempty), target_value: opt(num()), target_date: opt(localDate), updated_at: opt(version) };
-const changes = <I, P>(item: Schema<I>, patch: Schema<P>) =>
-  opt(obj({ add: opt(arr(item)), update: opt(arr(obj({ id: nonempty, patch }))), remove_ids: opt(arr(nonempty)) }));
-const goal = obj({ id: nonempty, category: goalCat, summary: goalSummary, status: goalStatus, ...goalTargets });
-const goalPatch = obj({ category: opt(goalCat), summary: opt(goalSummary), status: opt(goalStatus), ...goalTargets });
-const injury = obj({
-  id: nonempty, body_part: nonempty, description: str(),
-  contraindications: arr(nonempty), status: injuryStatus, noted_at: opt(localDate),
-});
-const injuryPatch = obj({
-  body_part: opt(nonempty), description: opt(str()),
-  contraindications: opt(arr(nonempty)), status: opt(injuryStatus), noted_at: opt(localDate),
-});
-const note = obj({ id: nonempty, text: str(), updated_at: opt(version) }), notePatch = obj({ text: opt(str()), updated_at: opt(version) });
-const trainingSet = obj({
-  id: opt(identifier), set_index: opt(version), set_type: optEnum(TRAINING_SET_TYPES), completed: optBool(),
-  weight_kg: optNull(nonneg), input_weight: optNull(nonneg), input_unit: optEnum(TRAINING_INPUT_UNITS),
-  reps: optNull(version), duration_sec: optNull(version), distance_m: optNull(nonneg), rpe: optNull(effort), rir: optNull(effort),
-});
-const trainingExercise = obj({
-  id: opt(identifier), order_index: opt(version), raw_name: str({ minLength: 1, maxLength: 200 }),
-  canonical_name: optNull(str({ minLength: 1, maxLength: 120 })), muscle_group: optNull(oneOf(TRAINING_MUSCLE_GROUPS)),
-  equipment: optNull(oneOf(TRAINING_EQUIPMENTS)), laterality: optNull(oneOf(TRAINING_LATERALITIES)),
-  superset_group: optNull(str({ minLength: 1, maxLength: 32 })), notes: optNull(str({ maxLength: 1000 })),
-  sets: opt(arr(trainingSet, { maxItems: 200 })),
-});
-const syncFields = { local_date: opt(localDate), force: optBool() }, validSyncFields = compile(obj(syncFields)).check;
-
+const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" });
+const version = int({ minimum: 0 }), identifier = str({ minLength: 1, maxLength: 128 }), effort = num({ minimum: 0, maximum: 10 });
+const optNull = <T>(s: Schema<T>) => opt(nullable(s)), anyOpt = () => opt(anyValue());
 const parameters = toolObj({
   action: oneOf(WRITE_ACTIONS), expected_subjective_version: opt(version), target_version: opt(version),
   idempotency_key: opt(str({
     minLength: 1, maxLength: 128,
     description: "Optional key shared across calls. Supply local_date for log_training, or updated_at/noted_at for added profile items.",
   })),
-  goals: changes(goal, goalPatch), injuries: changes(injury, injuryPatch), custom_notes: changes(note, notePatch),
-  training_split: optNull(str()), preferred_activities: optNull(arr(nonempty)),
-  sleep_preference: optNull(obj({ target_bedtime: opt(localTime), target_wake_time: opt(localTime), target_duration_min: opt(nonneg) })),
-  diet_notes: optNull(str()), ...syncFields,
-  id: opt(identifier), session_id: opt(identifier), source: optEnum(TRAINING_SOURCE_APPS),
-  external_id: optNull(str({ minLength: 1, maxLength: 256 })), timezone: opt(identifier), category: optEnum(TRAINING_CATEGORIES),
+  goals: anyOpt(), injuries: anyOpt(), custom_notes: anyOpt(),
+  training_split: optNull(str()), preferred_activities: anyOpt(), sleep_preference: anyOpt(), diet_notes: optNull(str()),
+  local_date: opt(localDate), force: optBool(),
+  id: opt(identifier), session_id: opt(identifier), source: optEnum(P.TRAINING_SOURCE_APPS),
+  external_id: optNull(str({ minLength: 1, maxLength: 256 })), timezone: opt(identifier), category: optEnum(P.TRAINING_CATEGORIES),
   start_ms: optNull(version), end_ms: optNull(version), duration_sec: optNull(version),
   title: optNull(str({ maxLength: 200 })), rpe: optNull(effort), notes: optNull(str({ maxLength: 4000 })),
-  raw_meta: optNull(map(anyValue())), exercises: opt(arr(trainingExercise, { maxItems: 100 })),
+  raw_meta: anyOpt(), exercises: anyOpt(),
   auto_fuse: optBool(), recompute_fusion: optBool(), workout_hk_uuid: opt(identifier),
-  fusion_action: optEnum(["link", "unlink"] as const), role: optEnum(TRAINING_WORKOUT_LINK_ROLES),
+  fusion_action: optEnum(["link", "unlink"] as const), role: optEnum(P.TRAINING_WORKOUT_LINK_ROLES),
 });
 type WriteArgs = Static<typeof parameters>;
 const validArguments = compile(parameters).check;
 type MutationOptions = { actor: "agent"; expectedClearEpoch: number; idempotencyKey?: string };
-type TrainingMutation = { session: HealthTrainingSession; receipt: TrainingWriteReceipt & { linkedWorkoutCount?: number }; replayed: boolean };
-
+type TrainingMutation = {
+  session: P.HealthTrainingSession; receipt: TrainingWriteReceipt & { linkedWorkoutCount?: number }; replayed: boolean;
+};
 interface HealthWritePort extends HealthToolAccessPort {
-  updateProfile(request: AppleHealthProfilePatchRequest, options: MutationOptions): Promise<AppleHealthProfileMutationResult>;
-  rollbackProfile(request: AppleHealthProfileRollbackRequest, options: MutationOptions): Promise<AppleHealthProfileMutationResult>;
-  createTrainingSession(request: HealthTrainingLogCreate, options: MutationOptions): Promise<TrainingMutation>;
-  updateTrainingSession(sessionId: string, patch: HealthTrainingLogUpdate, options: MutationOptions): Promise<TrainingMutation>;
-  fuseWorkout(request: HealthWorkoutFusionRequest, options: MutationOptions): Promise<ManualWorkoutFusionResult>;
+  updateProfile(request: P.AppleHealthProfilePatchRequest, options: MutationOptions): Promise<AppleHealthProfileMutationResult>;
+  rollbackProfile(request: P.AppleHealthProfileRollbackRequest, options: MutationOptions): Promise<AppleHealthProfileMutationResult>;
+  createTrainingSession(request: P.HealthTrainingLogCreate, options: MutationOptions): Promise<TrainingMutation>;
+  updateTrainingSession(sessionId: string, patch: P.HealthTrainingLogUpdate, options: MutationOptions): Promise<TrainingMutation>;
+  fuseWorkout(request: P.HealthWorkoutFusionRequest, options: MutationOptions): Promise<ManualWorkoutFusionResult>;
   syncXunji(options: { localDate?: string; force?: boolean; actor: "agent"; expectedClearEpoch: number }): Promise<{
     ok: boolean; skipped?: boolean; reason?: string; sessionCount?: number;
   }>;
@@ -124,9 +85,14 @@ async function isPureUserTurn(api: Pick<HookApi, "entries">, context: Context): 
     for (const entry of page.items) {
       if (isNonToolCallAssistantEntry(entry)) return hasUser;
       if (CoordinatorEventEntry.is(entry)) return false;
-      if (UserEntry.is(entry) || KuloUserEntry.is(entry) || (VoiceTranscriptEntry.is(entry) && entry.data?.role === "user")) { hasUser = true; continue; }
-      if (AssistantEntry.is(entry) || ToolResultEntry.is(entry) || MemoryContextEntry.is(entry)
-        || MemoryContextRevocationEntry.is(entry) || isContextSyncEntry(entry) || passiveSystemEntry(entry)) continue;
+      if (UserEntry.is(entry) || KuloUserEntry.is(entry) || (VoiceTranscriptEntry.is(entry) && entry.data?.role === "user")) {
+        hasUser = true;
+        continue;
+      }
+      if (
+        AssistantEntry.is(entry) || ToolResultEntry.is(entry) || MemoryContextEntry.is(entry)
+        || MemoryContextRevocationEntry.is(entry) || isContextSyncEntry(entry) || passiveSystemEntry(entry)
+      ) continue;
       return false;
     }
     if (!page.next) return hasUser;
@@ -134,14 +100,19 @@ async function isPureUserTurn(api: Pick<HookApi, "entries">, context: Context): 
   }
 }
 
-const hasEntryReader = (api: ToolExecutionApi): api is ToolExecutionApi & Pick<HookApi, "entries"> => "entries" in api && typeof api.entries === "function";
+const hasEntryReader = (api: ToolExecutionApi): api is ToolExecutionApi & Pick<HookApi, "entries"> =>
+  "entries" in api && typeof api.entries === "function";
 const wireValue = (v: unknown): unknown => (Array.isArray(v) ? v.map(wireValue) : v && typeof v === "object" ? wireFields(v) : v);
 const wireFields = (fields: object): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/_([a-z])/g, (_, l: string) => l.toUpperCase()), k === "raw_meta" ? v : wireValue(v)]));
+  Object.fromEntries(
+    Object.entries(fields).map(([k, v]) => [k.replace(/_([a-z])/g, (_, l: string) => l.toUpperCase()), k === "raw_meta" ? v : wireValue(v)]),
+  );
 
-const SUMMARY_PART = /^(?:(?:added|updated|removed)_(?:goals|injuries|custom_notes)_\d+|updated_(?:profile|multiple_profile_fields|preferred_activities|training_split|sleep_preference|diet_notes)|rolled_back_to_v\d+)$/;
+const SUMMARY_PART =
+  /^(?:(?:added|updated|removed)_(?:goals|injuries|custom_notes)_\d+|updated_(?:profile|multiple_profile_fields|preferred_activities|training_split|sleep_preference|diet_notes)|rolled_back_to_v\d+)$/;
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-const isReceiptId = (id: unknown): id is string => typeof id === "string" && id.length > 0 && id.length <= 128 && redactSensitiveText(id) === id;
+const isReceiptId = (id: unknown): id is string =>
+  typeof id === "string" && id.length > 0 && id.length <= 128 && P.redactSensitiveText(id) === id;
 const SYNC_REASONS = new Set([
   "read_only", "disabled", "workouts_disallowed", "unconfigured",
   "reauth_required", "origin_mismatch", "throttled", "sync_unconfirmed",
@@ -150,23 +121,38 @@ const neutralReason = (r: unknown) => (typeof r === "string" && SYNC_REASONS.has
 const isWriteDetails = (d: unknown, convId?: number): d is Record<string, unknown> & { clearEpoch: number } =>
   isRecord(d) && d.mode === "write" && d.dataSource === HEALTH_TOOL_PRIVACY.dataSource
   && isCount(d.clearEpoch) && (convId === undefined || d.conversationId === convId);
+const stripNative = (o: object) => {
+  Reflect.deleteProperty(o, "nativeContent");
+  Reflect.deleteProperty(o, "kuloNativeContent");
+};
 
 type ArgumentApi = Pick<ToolExecutionApi, "callId" | "conversationId" | "memo"> & Partial<Pick<ToolExecutionApi, "now">>;
 const parseReq = <A extends string, T>(
   action: A, schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } }, data: unknown,
-) => { const p = schema.safeParse(data); return p.success ? { action, request: p.data } : undefined; };
+) => {
+  const p = schema.safeParse(data);
+  return p.success ? { action, request: p.data } : undefined;
+};
+const SYNC_KEYS = new Set(["local_date", "force"]);
+const needsStamp = (val: unknown, field: "updated_at" | "noted_at") =>
+  isRecord(val) && Array.isArray(val.add) && val.add.some((i) => isRecord(i) && i[field] === undefined);
+const fillStamp = (val: unknown, field: "updated_at" | "noted_at", stamp: number | string) =>
+  isRecord(val) && Array.isArray(val.add)
+    ? { ...val, add: val.add.map((i) => (isRecord(i) ? { ...i, [field]: i[field] ?? stamp } : i)) } : val;
 
 async function mutationInput(args: WriteArgs, api: ArgumentApi, context: Context, validating = false) {
   const { action, idempotency_key, ...fields } = args, explicitKey = idempotency_key?.trim();
-  if ((idempotency_key !== undefined && !explicitKey && action !== "profile_update" && action !== "profile_rollback")
+  if (
+    (idempotency_key !== undefined && !explicitKey && action !== "profile_update" && action !== "profile_rollback")
     || [fields.id, fields.session_id, fields.workout_hk_uuid].some((id) => id !== undefined && !isReceiptId(id))
-    || (!explicitKey && !api.callId)) return;
+    || (!explicitKey && !api.callId)
+  ) return;
   const idempotencyKey = explicitKey || `toolcall:${Number(api.conversationId)}:${api.callId}`;
-  if (action === "profile_rollback") return parseReq(action, AppleHealthProfileRollbackRequestSchema, { ...wireFields(fields), idempotencyKey });
+  if (action === "profile_rollback") return parseReq(action, P.AppleHealthProfileRollbackRequestSchema, { ...wireFields(fields), idempotencyKey });
   if (action === "sync_training") {
     if (
-      !validSyncFields(fields)
-      || (fields.local_date !== undefined && !HealthTrainingLogCreateSchema.shape.localDate.safeParse(fields.local_date).success)
+      Object.keys(fields).some((k) => !SYNC_KEYS.has(k)) || (fields.force !== undefined && typeof fields.force !== "boolean")
+      || (fields.local_date !== undefined && !P.HealthTrainingLogCreateSchema.shape.localDate.safeParse(fields.local_date).success)
     ) return;
     return { action, request: { localDate: fields.local_date, force: fields.force ?? false }, idempotencyKey };
   }
@@ -175,65 +161,61 @@ async function mutationInput(args: WriteArgs, api: ArgumentApi, context: Context
     if (!fields.local_date && !explicitKey) {
       if (!validating && typeof api.memo !== "function") return;
       let today: string;
-      try { today = formatWallClock(api.now?.() ?? Date.now(), timezone).slice(0, 10); }
-      catch (err) { if (err instanceof RangeError) return; throw err; }
+      try {
+        today = formatWallClock(api.now?.() ?? Date.now(), timezone).slice(0, 10);
+      } catch (err) {
+        if (err instanceof RangeError) return;
+        throw err;
+      }
       fields.local_date = validating ? today : await api.memo("health_training_local_date", today, context);
     }
-    return parseReq(action, HealthTrainingLogCreateSchema, { ...wireFields(fields), source: fields.source ?? "manual", timezone, idempotencyKey });
+    return parseReq(action, P.HealthTrainingLogCreateSchema, { ...wireFields(fields), source: fields.source ?? "manual", timezone, idempotencyKey });
   }
   if (action === "update_training") {
-    const p = HealthTrainingLogUpdateSchema.safeParse({ ...wireFields(fields), idempotencyKey });
+    const p = P.HealthTrainingLogUpdateSchema.safeParse({ ...wireFields(fields), idempotencyKey });
     return p.success && p.data.sessionId ? { action, request: p.data, sessionId: p.data.sessionId } : undefined;
   }
   if (action === "fuse_workout") {
     const { fusion_action, ...rest } = fields;
-    return parseReq(action, HealthWorkoutFusionRequestSchema, { ...wireFields(rest), action: fusion_action, idempotencyKey });
+    return parseReq(action, P.HealthWorkoutFusionRequestSchema, { ...wireFields(rest), action: fusion_action, idempotencyKey });
   }
-  const { goals, custom_notes, injuries } = fields;
-  if (
-    goals?.add?.some((i) => i.updated_at === undefined)
-    || custom_notes?.add?.some((i) => i.updated_at === undefined)
-    || injuries?.add?.some((i) => i.noted_at === undefined)
-  ) {
+  if (needsStamp(fields.goals, "updated_at") || needsStamp(fields.custom_notes, "updated_at") || needsStamp(fields.injuries, "noted_at")) {
     if (explicitKey) return;
     const now = api.now?.() ?? Date.now();
     const ts = typeof api.memo === "function" ? await api.memo("health_profile_field_timestamp", now, context) : now;
-    const today = dayStr(ts);
-    if (goals?.add) fields.goals = { ...goals, add: goals.add.map((i) => ({ ...i, updated_at: i.updated_at ?? ts })) };
-    if (custom_notes?.add) fields.custom_notes = { ...custom_notes, add: custom_notes.add.map((i) => ({ ...i, updated_at: i.updated_at ?? ts })) };
-    if (injuries?.add) fields.injuries = { ...injuries, add: injuries.add.map((i) => ({ ...i, noted_at: i.noted_at ?? today })) };
+    fields.goals = fillStamp(fields.goals, "updated_at", ts);
+    fields.custom_notes = fillStamp(fields.custom_notes, "updated_at", ts);
+    fields.injuries = fillStamp(fields.injuries, "noted_at", dayStr(ts));
   }
-  return parseReq(action, AppleHealthProfilePatchRequestSchema, { ...wireFields(fields), idempotencyKey });
+  return parseReq(action, P.AppleHealthProfilePatchRequestSchema, { ...wireFields(fields), idempotencyKey });
 }
 
 function neutralReceipt(v: unknown) {
   if (!isRecord(v) || v.ok !== true || !isCount(v.updatedAt) || typeof v.replayed !== "boolean") return;
+  const base = { ok: true as const, updatedAt: v.updatedAt, replayed: v.replayed };
   if (v.action === "sync_training") {
     if (typeof v.synced !== "boolean" || typeof v.skipped !== "boolean" || !isCount(v.sessionCount)) return;
     const reason = neutralReason(v.reason);
-    return {
-      ok: true, action: v.action, synced: v.synced, skipped: v.skipped,
-      sessionCount: v.sessionCount, updatedAt: v.updatedAt, replayed: v.replayed, ...(reason && { reason }),
-    };
+    return { ...base, action: v.action, synced: v.synced, skipped: v.skipped, sessionCount: v.sessionCount, ...(reason && { reason }) };
   }
   if (v.action === "log_training" || v.action === "update_training" || v.action === "fuse_workout") {
     if (!isReceiptId(v.sessionId) || !isReceiptId(v.canonicalSessionId)
       || !isCount(v.contentRevision) || v.contentRevision < 1 || !isCount(v.linkedWorkoutCount)) return;
-    const base = {
-      ok: true, action: v.action, sessionId: v.sessionId, canonicalSessionId: v.canonicalSessionId,
-      contentRevision: v.contentRevision, updatedAt: v.updatedAt, replayed: v.replayed, linkedWorkoutCount: v.linkedWorkoutCount,
+    const tr = {
+      ...base, action: v.action, sessionId: v.sessionId, canonicalSessionId: v.canonicalSessionId,
+      contentRevision: v.contentRevision, linkedWorkoutCount: v.linkedWorkoutCount,
     };
     return v.action === "fuse_workout"
-      ? (v.fusionAction === "link" || v.fusionAction === "unlink" ? { ...base, fusionAction: v.fusionAction } : undefined)
-      : { ...base, fused: v.linkedWorkoutCount > 0 };
+      ? (v.fusionAction === "link" || v.fusionAction === "unlink" ? { ...tr, fusionAction: v.fusionAction } : undefined)
+      : { ...tr, fused: v.linkedWorkoutCount > 0 };
   }
   if ((v.action !== "profile_update" && v.action !== "profile_rollback") || v.updatedBy !== "agent"
     || !isCount(v.subjectiveVersion) || (v.targetVersion !== undefined && !isCount(v.targetVersion))) return;
   const s = v.changeSummary;
   const changeSummary = typeof s === "string" && s.length <= 160 && s.split(",").every((p) => SUMMARY_PART.test(p)) ? s : "updated_profile";
   return {
-    ok: true, action: v.action, subjectiveVersion: v.subjectiveVersion, updatedAt: v.updatedAt,
-    updatedBy: "agent", changeSummary, replayed: v.replayed, ...(v.targetVersion !== undefined && { targetVersion: v.targetVersion }),
+    ...base, action: v.action, subjectiveVersion: v.subjectiveVersion, updatedBy: "agent" as const, changeSummary,
+    ...(v.targetVersion !== undefined && { targetVersion: v.targetVersion }),
   };
 }
 
@@ -261,8 +243,12 @@ async function syncTrainingOnce(host: HealthWritePort, input: Extract<WriteInput
       .run(JSON.stringify(outcome), idempotencyKey, action);
   }, { expectedClearEpoch: opts.expectedClearEpoch });
   let res: Awaited<ReturnType<HealthWritePort["syncXunji"]>>;
-  try { res = await host.syncXunji({ ...request, actor: opts.actor, expectedClearEpoch: opts.expectedClearEpoch }); }
-  catch (err) { if (err instanceof XunjiConnectorError) await finish({ error: err.code }); throw err; }
+  try {
+    res = await host.syncXunji({ ...request, actor: opts.actor, expectedClearEpoch: opts.expectedClearEpoch });
+  } catch (err) {
+    if (err instanceof XunjiConnectorError) await finish({ error: err.code });
+    throw err;
+  }
   const reason = neutralReason(res.reason);
   const receipt: SyncOutcome = {
     ok: true, action, synced: res.ok, skipped: res.skipped ?? false,
@@ -282,12 +268,10 @@ async function executeMutation(host: HealthWritePort, input: WriteInput, opts: M
       const r = input.action === "log_training"
         ? await host.createTrainingSession(input.request, opts)
         : await host.updateTrainingSession(input.sessionId, input.request, opts);
-      return {
-        ...r.receipt, action: input.action, replayed: r.replayed,
-        linkedWorkoutCount: r.receipt.linkedWorkoutCount ?? r.session.workoutLinks.length,
-      };
+      return { ...r.receipt, action: input.action, replayed: r.replayed, linkedWorkoutCount: r.receipt.linkedWorkoutCount ?? r.session.workoutLinks.length };
     } catch (err) {
-      if (err instanceof HealthTrainingStoreError && err.body.error === "training_session_not_found" && err.body.replayed === true
+      if (
+        err instanceof HealthTrainingStoreError && err.body.error === "training_session_not_found" && err.body.replayed === true
         && isRecord(err.body.receipt) && isCount(err.body.receipt.linkedWorkoutCount)
       ) return { ...err.body.receipt, action: input.action, replayed: true };
       throw err;
@@ -295,10 +279,7 @@ async function executeMutation(host: HealthWritePort, input: WriteInput, opts: M
   }
   if (input.action === "fuse_workout") {
     const r = await host.fuseWorkout(input.request, opts), rec: TrainingWriteReceipt & { linkedWorkoutCount?: number } = r.receipt;
-    return {
-      ...rec, action: input.action, replayed: r.replayed,
-      fusionAction: r.action, linkedWorkoutCount: rec.linkedWorkoutCount ?? r.linkedWorkoutUuids.length,
-    };
+    return { ...rec, action: input.action, replayed: r.replayed, fusionAction: r.action, linkedWorkoutCount: rec.linkedWorkoutCount ?? r.linkedWorkoutUuids.length };
   }
   return syncTrainingOnce(host, input, opts);
 }
@@ -309,14 +290,18 @@ const BAD_WRITE_CODES = new Set([
   "training_session_id_mismatch", "invalid_workout_fusion_request", "invalid_fusion_timestamp",
 ]);
 const WRITE_ERROR_MESSAGES: Record<string, string> = {
-  duplicate_profile_item_id: "The profile already contains this item.", profile_item_not_found: "The profile item to update no longer exists.",
-  revision_expired: "The requested profile revision is no longer retained.", revision_not_found: "The requested profile revision does not exist.",
+  duplicate_profile_item_id: "The profile already contains this item.",
+  profile_item_not_found: "The profile item to update no longer exists.",
+  revision_expired: "The requested profile revision is no longer retained.",
+  revision_not_found: "The requested profile revision does not exist.",
   idempotency_payload_mismatch: "This idempotency key was already used for a different request.",
-  training_session_not_found: "The training session no longer exists.", workout_not_found: "The workout no longer exists.",
-  duplicate_training_id: "A training record already uses that ID.", health_agent_access_disabled: "AI access to health data is disabled.",
-  health_unavailable: "The Hub cannot currently modify health data.", health_clear_in_progress: "Health data is being cleared.",
+  training_session_not_found: "The training session no longer exists.",
+  workout_not_found: "The workout no longer exists.",
+  duplicate_training_id: "A training record already uses that ID.",
+  health_agent_access_disabled: "AI access to health data is disabled.",
+  health_unavailable: "The Hub cannot currently modify health data.",
+  health_clear_in_progress: "Health data is being cleared.",
 };
-
 function writeError(error: unknown) {
   if (error instanceof AppleHealthProfileError && error.body.error === "profile_version_conflict") {
     return healthToolResult({
@@ -346,11 +331,7 @@ const trainingRef = (args: Record<string, unknown>) =>
   && typeof args.idempotency_key === "string" && PRIVATE_INPUT_REF.test(args.idempotency_key) ? args.idempotency_key : undefined;
 
 async function stageTrainingInputs(
-  message: AssistantMessage,
-  api: HookApi,
-  context: Context,
-  getHealth: () => HealthWritePort,
-  redact: (text: string) => string,
+  message: AssistantMessage, api: HookApi, context: Context, getHealth: () => HealthWritePort, redact: (text: string) => string,
 ) {
   let hasPrivateCall = false;
   const candidates = message.content.flatMap((block) => {
@@ -360,17 +341,19 @@ async function stageTrainingInputs(
     hasPrivateCall = true;
     const ref = `training-input:${randomUUID()}`;
     block.arguments = isTrainingAction(action) ? { action, idempotency_key: ref } : {};
-    Reflect.deleteProperty(block, "nativeContent"); Reflect.deleteProperty(block, "kuloNativeContent");
-    if (block.argumentsError !== undefined) { block.argumentsError = BAD_WRITE; return []; }
+    stripNative(block);
+    if (block.argumentsError !== undefined) {
+      block.argumentsError = BAD_WRITE;
+      return [];
+    }
     return isTrainingAction(action) ? [{ original, action, ref, callId: block.id }] : [];
   });
   if (!hasPrivateCall) return;
-  Reflect.deleteProperty(message, "nativeContent"); Reflect.deleteProperty(message, "kuloNativeContent");
+  stripNative(message);
   delete message.diagnostics;
   if (message.errorMessage) message.errorMessage = BAD_WRITE;
   if (!candidates.length || message.stopReason !== "toolUse") return;
-  const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
-  if (!allowed || isSettings || !(await isPureUserTurn(api, context))) return;
+  if (!(await isMainHealthChat(api, context)) || !(await isPureUserTurn(api, context))) return;
   const clearEpoch = await api.memo<number>(OFFERED_EPOCH_MEMO, context);
   if (!isCount(clearEpoch)) return;
   const host = getHealth();
@@ -388,21 +371,20 @@ async function stageTrainingInputs(
       host.assertTrainingWrite("agent");
       db.exec(`CREATE TABLE IF NOT EXISTS health_training_tool_inputs (
         ref TEXT PRIMARY KEY REFERENCES health_write_receipts(idempotency_key) ON DELETE CASCADE,
-        conversation_id INTEGER NOT NULL, call_id TEXT NOT NULL, action TEXT NOT NULL, clear_epoch INTEGER NOT NULL, payload_json TEXT NOT NULL
+        conversation_id INTEGER NOT NULL, call_id TEXT NOT NULL, action TEXT NOT NULL,
+        clear_epoch INTEGER NOT NULL, payload_json TEXT NOT NULL
       ) WITHOUT ROWID`);
       db.prepare("DELETE FROM health_write_receipts WHERE action=? AND created_at<?").run(PRIVATE_INPUT_ACTION, now - DAY_MS);
-      const parent = db.prepare(
-        "INSERT INTO health_write_receipts(idempotency_key,action,payload_hash,result_json,created_at) VALUES(?,?,?,'{}',?)",
-      );
-      const save = db.prepare(
-        "INSERT INTO health_training_tool_inputs(ref,conversation_id,call_id,action,clear_epoch,payload_json) VALUES(?,?,?,?,?,?)",
-      );
+      const parent = db.prepare("INSERT INTO health_write_receipts(idempotency_key,action,payload_hash,result_json,created_at) VALUES(?,?,?,'{}',?)");
+      const save = db.prepare("INSERT INTO health_training_tool_inputs(ref,conversation_id,call_id,action,clear_epoch,payload_json) VALUES(?,?,?,?,?,?)");
       for (const { ref, action, callId, json } of inputs) {
         parent.run(ref, PRIVATE_INPUT_ACTION, createHash("sha256").update(json).digest("hex"), now);
         save.run(ref, Number(api.conversationId), callId, action, clearEpoch, json);
       }
     }, { expectedClearEpoch: clearEpoch });
-  } catch (err) { if (!(err instanceof AppleHealthStoreError)) console.warn("[AppleHealth] Private training tool input could not be saved."); }
+  } catch (err) {
+    if (!(err instanceof AppleHealthStoreError)) console.warn("[AppleHealth] Private training tool input could not be saved.");
+  }
 }
 
 function resolveTrainingInput(host: HealthWritePort, args: WriteArgs, api: ToolExecutionApi, clearEpoch: number) {
@@ -411,7 +393,8 @@ function resolveTrainingInput(host: HealthWritePort, args: WriteArgs, api: ToolE
   host.assertTrainingWrite("agent");
   return host.store.withReadDb((db) => {
     if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='health_training_tool_inputs'").get()) return;
-    const row = db.prepare(`SELECT i.payload_json FROM health_training_tool_inputs i JOIN health_write_receipts r ON r.idempotency_key=i.ref
+    const row = db.prepare(`SELECT i.payload_json FROM health_training_tool_inputs i
+      JOIN health_write_receipts r ON r.idempotency_key=i.ref
       WHERE i.ref=? AND i.conversation_id=? AND i.call_id=? AND i.action=? AND i.clear_epoch=? AND r.created_at>=?`)
       .get(ref, Number(api.conversationId), api.callId, args.action, clearEpoch, Date.now() - DAY_MS);
     if (!row) return;
@@ -424,54 +407,48 @@ async function discardTrainingInputs(host: HealthWritePort, refs: string[]) {
   try {
     const keys = JSON.stringify(refs);
     const hasPending = host.store.withReadDb((db, v) =>
-      v >= 2 && db
-        ?.prepare(`SELECT 1 FROM health_write_receipts WHERE action=? AND idempotency_key IN ${IN_JSON} LIMIT 1`)
-        .get(PRIVATE_INPUT_ACTION, keys));
+      v >= 2 && db?.prepare(`SELECT 1 FROM health_write_receipts WHERE action=? AND idempotency_key IN ${IN_JSON} LIMIT 1`).get(PRIVATE_INPUT_ACTION, keys));
     if (!hasPending) return;
     host.assertTrainingWrite();
     await host.store.withWriteTransaction((db) => {
       host.assertTrainingWrite();
       db.prepare(`DELETE FROM health_write_receipts WHERE action=? AND idempotency_key IN ${IN_JSON}`).run(PRIVATE_INPUT_ACTION, keys);
     });
-  } catch (err) { if (!(err instanceof AppleHealthStoreError)) console.warn("[AppleHealth] Private training tool input cleanup deferred."); }
+  } catch (err) {
+    if (!(err instanceof AppleHealthStoreError)) console.warn("[AppleHealth] Private training tool input cleanup deferred.");
+  }
 }
 
-export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort, redact: (text: string) => string = redactSensitiveText) {
+export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort, redact: (text: string) => string = P.redactSensitiveText) {
   return defineExtension({
     name: "kulo-health-write",
-    tools: [defineTool({
-      name: TOOL_NAME, parameters, replay: "unsafe", deferred: true, outputLimits: HEALTH_TOOL_LIMITS,
+    tools: [defineJsonTool({
+      name: TOOL_NAME, parameters, replay: "unsafe", deferred: true, outputLimits: HEALTH_TOOL_LIMITS, catchError: writeError,
       description: [
         "Maintain the user's private health profile and training logs in a user-initiated chat.",
         "Use expected_subjective_version from profile_get for profile updates, target_version for rollbacks.",
         "Log exercises and sets, edit a session, link or unlink a workout, or sync Xunji. 健康档案 目标 伤病 禁忌 习惯 训练记录 动作 组数 重量 训记",
       ].join(" "),
-      execute: async (args, api, context): Promise<ToolExecutionResult> => {
-        const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
-        if (!allowed || isSettings) return healthErr("main_chat_required", MAIN_CHAT_REQUIRED);
-        if (hasEntryReader(api) && !(await isPureUserTurn(api, context))) return healthErr("user_turn_required", USER_TURN_REQUIRED);
-        if (!validArguments(args)) return healthErr("invalid_health_write", BAD_WRITE);
-        try {
-          const host = getHealth(), unavailable = healthToolUnavailable(host);
-          if (unavailable) return { ...unavailable, isError: true };
-          const { clearEpoch } = host.getClearState(), original = resolveTrainingInput(host, args, api, clearEpoch);
-          const input = original && (await mutationInput(original, api, context));
-          if (!input) return healthErr("invalid_health_write", BAD_WRITE);
-          const idempotencyKey = input.action === "sync_training" ? input.idempotencyKey : input.request.idempotencyKey;
-          const writeReceipt = neutralReceipt(
-            await executeMutation(host, input, { actor: "agent", expectedClearEpoch: clearEpoch, idempotencyKey }),
-          );
-          if (!writeReceipt) throw new Error("Invalid health write receipt");
-          return { ...healthToolResult(writeReceipt), details: { ...HEALTH_TOOL_PRIVACY, mode: "write", clearEpoch, writeReceipt } };
-        } catch (err) { return writeError(err); }
+      execute: async (args, api, context) => {
+        if (!(await isMainHealthChat(api, context))) return rawToolResult(healthErr("main_chat_required", MAIN_CHAT_REQUIRED));
+        if (hasEntryReader(api) && !(await isPureUserTurn(api, context))) return rawToolResult(healthErr("user_turn_required", USER_TURN_REQUIRED));
+        if (!validArguments(args)) return rawToolResult(healthErr("invalid_health_write", BAD_WRITE));
+        const host = getHealth(), unavailable = healthToolUnavailable(host);
+        if (unavailable) return rawToolResult({ ...unavailable, isError: true });
+        const { clearEpoch } = host.getClearState(), original = resolveTrainingInput(host, args, api, clearEpoch);
+        const input = original && (await mutationInput(original, api, context));
+        if (!input) return rawToolResult(healthErr("invalid_health_write", BAD_WRITE));
+        const idempotencyKey = input.action === "sync_training" ? input.idempotencyKey : input.request.idempotencyKey;
+        const writeReceipt = neutralReceipt(await executeMutation(host, input, { actor: "agent", expectedClearEpoch: clearEpoch, idempotencyKey }));
+        if (!writeReceipt) throw new Error("Invalid health write receipt");
+        return rawToolResult({ ...healthToolResult(writeReceipt), details: { ...HEALTH_TOOL_PRIVACY, mode: "write", clearEpoch, writeReceipt } });
       },
     })],
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api, context) => {
           if (call.name !== TOOL_NAME) return;
-          const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
-          if (!allowed || isSettings) return { block: MAIN_CHAT_REQUIRED };
+          if (!(await isMainHealthChat(api, context))) return { block: MAIN_CHAT_REQUIRED };
           if (!(await isPureUserTurn(api, context))) return { block: USER_TURN_REQUIRED };
         },
         afterTool: (call, reply, api) => {
@@ -483,8 +460,7 @@ export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort
                 diagnostics: reply.diagnostics.map(({ code, severity }) => ({
                   code, severity, message: code === "blocked" ? USER_TURN_REQUIRED : BAD_WRITE,
                 })),
-              }
-              : undefined;
+              } : undefined;
           }
           const d = reply.details;
           if (!isWriteDetails(d)) return;
@@ -515,7 +491,7 @@ export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort
           }
           const start = healthToolTurnStart(messages);
           if (!messages.slice(start).some((m) => m.role === "toolResult" && m.toolName === TOOL_NAME && !m.isError)) return;
-          const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
+          const ok = await isMainHealthChat(api, context);
           return {
             messages: messages.map((msg, i) => {
               if (i < start || msg.role !== "toolResult" || msg.toolName !== TOOL_NAME || msg.isError) return msg;
@@ -524,12 +500,14 @@ export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort
               const saved = neutralReceipt(r.writeReceipt);
               if (!saved) return msg;
               try {
-                if (!allowed || isSettings) return { ...msg, content: [] };
+                if (!ok) return { ...msg, content: [] };
                 const host = getHealth(), unavailable = healthToolUnavailable(host);
                 if (unavailable) return { ...msg, content: unavailable.output };
                 if (host.getClearState().clearEpoch !== r.clearEpoch) return { ...msg, content: healthDataCleared().output };
-                return { ...msg, content: [{ type: "text" as const, text: JSON.stringify(saved) }] };
-              } catch { return { ...msg, content: healthToolResult({ reason: "health_subsystem_degraded" }).output }; }
+                return { ...msg, content: healthTextOut(JSON.stringify(saved)) };
+              } catch {
+                return { ...msg, content: healthToolResult({ reason: "health_subsystem_degraded" }).output };
+              }
             }),
           };
         },

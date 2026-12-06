@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
-  AssistantMessageDirection, AssistantMessageMeta, LarkProfileView, RawConnectorEvent,
+  AssistantMessageDirection, AssistantMessageMeta, LarkChannelDiagnostics, LarkProfileView, RawConnectorEvent,
 } from "@kulo/protocol";
 import { isSensitiveNotificationPayload } from "@kulo/protocol";
 import { asRecord, compact, readNonEmptyString } from "../core/validation.js";
@@ -40,6 +40,7 @@ export interface ParsedImMessagesPage {
 
 const optStr = (v: unknown) => (typeof v === "string" ? v : undefined);
 const strOrNum = (v: unknown) => (typeof v === "string" || typeof v === "number" ? v : undefined);
+const strArr = (v: unknown) => (Array.isArray(v) ? v.filter((s): s is string => Boolean(readNonEmptyString(s))) : []);
 const asChatMode = (v: unknown): "p2p" | "group" | "topic" | undefined => {
   const s = String(v ?? "").trim().toLowerCase();
   return s === "p2p" || s === "topic" || s === "group" ? s : undefined;
@@ -50,17 +51,34 @@ const extractList = (data: unknown, ...keys: string[]): unknown[] => {
   for (const k of keys) if (Array.isArray(rec?.[k])) return rec[k] as unknown[];
   return [];
 };
-const tryParseJson = (raw: string): unknown => {
+function tryParseJson(raw: string): unknown {
   const t = raw.trim();
   if (!t || (t[0] !== "{" && t[0] !== "[")) return undefined;
-  try { return JSON.parse(t); } catch { return undefined; }
-};
+  try {
+    return JSON.parse(t);
+  } catch {
+    return undefined;
+  }
+}
+
+export const larkProfileArgs = (profile: string, ...subArgs: string[]): string[] =>
+  profile === "default" ? subArgs : ["--profile", profile, ...subArgs];
+export const larkImArgs = (profile: string, cmd: string, extra: string[] = [], noReactions = true): string[] =>
+  larkProfileArgs(profile, "im", cmd, "--as", "user", ...extra, ...(noReactions ? ["--no-reactions"] : []), "--format", "json");
+export const larkScopeMessage = (err: LarkCliParsedError, label = "飞书"): string =>
+  err.missingScopes.length ? `缺少${label}权限：${err.missingScopes.join(", ")}` : err.message;
+export const larkErrorDiag = (
+  err: LarkCliParsedError, extra: Partial<LarkChannelDiagnostics> = {}, label = "飞书",
+): LarkChannelDiagnostics => compact({
+  status: err.kind === "missing_scope" ? ("missing_scope" as const) : ("error" as const),
+  missingScopes: err.missingScopes.length ? err.missingScopes : undefined,
+  error: larkScopeMessage(err, label), ...extra,
+});
 
 export function classifyOrganizationKind(name: string, brand?: string): "personal" | "enterprise" | "unknown" {
   const lower = `${name} ${brand ?? ""}`.toLowerCase();
   if (/(?:personal|home|private|个人|私有)/i.test(lower)) return "personal";
-  if (/(?:corp|work|ent|company|org|team|企业|公司|工作)/i.test(lower)) return "enterprise";
-  return "unknown";
+  return /(?:corp|work|ent|company|org|team|企业|公司|工作)/i.test(lower) ? "enterprise" : "unknown";
 }
 
 export function parseLarkProfileList(raw: string): string[] {
@@ -68,54 +86,44 @@ export function parseLarkProfileList(raw: string): string[] {
   if (!trimmed) return ["default"];
   const parsed = tryParseJson(trimmed);
   const names = parsed !== undefined
-    ? extractList(parsed, "profiles", "data")
-        .map((i) => (typeof i === "string" ? i : optStr(asRecord(i)?.name) ?? "").trim())
-        .filter((n) => SAFE_PROFILE_RE.test(n))
-    : trimmed.split(/\r?\n/)
-        .map((l) => l.replace(/^[*•\-\s]+/, "").split(/\s+/)[0]?.trim() ?? "")
-        .filter((n) => n && SAFE_PROFILE_RE.test(n) && !["name", "profile", "profiles"].includes(n.toLowerCase()));
-  return names.length ? [...new Set(names)] : ["default"];
-}
-
-function classifyError(
-  text: string, subtype?: string, type?: string, code?: number | string, missingScopes: readonly string[] = [],
-): LarkCliErrorKind {
-  const lower = `${type ?? ""} ${subtype ?? ""} ${text}`.toLowerCase();
-  if (missingScopes.length || subtype === "missing_scope" || code === 99991679 || code === 99991672
-    || /missing required scope|missing_scope|permission denied|insufficient scope/i.test(lower)) return "missing_scope";
-  if (/keychain|dpop|seckey|secitem|user interaction is not allowed|errsec/i.test(lower)) return "keychain_unavailable";
-  if (type === "authentication" || code === 99991677 || code === 99991668
-    || /token.*expired|not logged in|unauthorized|auth login|invalid.*token|no refresh token/i.test(lower)) return "auth_expired";
-  if (code === 99991400 || code === 429 || /rate.?limit|too many requests|frequency limit/i.test(lower)) return "rate_limited";
-  return "cli_error";
+    ? extractList(parsed, "profiles", "data").map((i) => (typeof i === "string" ? i : optStr(asRecord(i)?.name) ?? "").trim())
+    : trimmed.split(/\r?\n/).map((l) => l.replace(/^[*•\-\s]+/, "").split(/\s+/)[0]?.trim() ?? "")
+        .filter((n) => !["name", "profile", "profiles"].includes(n.toLowerCase()));
+  const valid = [...new Set(names.filter((n) => SAFE_PROFILE_RE.test(n)))];
+  return valid.length ? valid : ["default"];
 }
 
 function extractStructuredError(
   parsed: unknown, fallback: string, redact: (s: string) => string, exitCode?: number,
 ): LarkCliParsedError {
-  const obj = asRecord(parsed), errObj = asRecord(obj?.error);
+  const obj = asRecord(parsed);
+  const errObj = asRecord(obj?.error);
   const rawMsg = optStr(errObj?.message) ?? optStr(obj?.message) ?? optStr(obj?.error) ?? fallback.trim();
   const code = strOrNum(errObj?.code) ?? strOrNum(obj?.code) ?? exitCode;
-  const missingScopes = Array.isArray(errObj?.missing_scopes)
-    ? errObj.missing_scopes.filter((s): s is string => Boolean(readNonEmptyString(s))) : [];
+  const missingScopes = strArr(errObj?.missing_scopes);
   const hint = typeof errObj?.hint === "string" ? redact(errObj.hint).slice(0, 240) : undefined;
-  const message = redact(rawMsg || "lark-cli 调用失败").slice(0, 260);
-  return compact({
-    kind: classifyError(`${rawMsg} ${hint ?? ""}`, optStr(errObj?.subtype), optStr(errObj?.type), code, missingScopes),
-    code, missingScopes, message, hint,
-  });
+  const sub = optStr(errObj?.subtype);
+  const type = optStr(errObj?.type);
+  const lo = `${type ?? ""} ${sub ?? ""} ${rawMsg} ${hint ?? ""}`.toLowerCase();
+  const kind: LarkCliErrorKind = missingScopes.length || sub === "missing_scope" || code === 99991679 || code === 99991672
+    || /missing required scope|missing_scope|permission denied|insufficient scope/i.test(lo) ? "missing_scope"
+    : /keychain|dpop|seckey|secitem|user interaction is not allowed|errsec/i.test(lo) ? "keychain_unavailable"
+    : type === "authentication" || code === 99991677 || code === 99991668
+      || /token.*expired|not logged in|unauthorized|auth login|invalid.*token|no refresh token/i.test(lo) ? "auth_expired"
+    : code === 99991400 || code === 429 || /rate.?limit|too many requests|frequency limit/i.test(lo) ? "rate_limited" : "cli_error";
+  return compact({ kind, code, missingScopes, message: redact(rawMsg || "lark-cli 调用失败").slice(0, 260), hint });
 }
 
 export function parseLarkCliEnvelope<T = unknown>(res: LarkExecResult, redact: (s: string) => string): LarkCliEnvelopeResult<T> {
   if (!res.ok) {
-    const fallback = res.stderr.trim() || res.stdout.trim() || (res.code ? `执行失败 (${res.code})` : "lark-cli 执行失败");
-    return { ok: false, error: extractStructuredError(tryParseJson(res.stderr) ?? tryParseJson(res.stdout), fallback, redact, res.exitCode) };
+    const fb = res.stderr.trim() || res.stdout.trim() || (res.code ? `执行失败 (${res.code})` : "lark-cli 执行失败");
+    return { ok: false, error: extractStructuredError(tryParseJson(res.stderr) ?? tryParseJson(res.stdout), fb, redact, res.exitCode) };
   }
   const trimmed = res.stdout.trim();
-  if (!trimmed) return { ok: false, error: { kind: "invalid_json", missingScopes: [], message: "lark-cli 返回空输出" } };
-  const parsed = tryParseJson(trimmed);
+  const parsed = trimmed ? tryParseJson(trimmed) : undefined;
   if (parsed === undefined) {
-    return { ok: false, error: { kind: "invalid_json", missingScopes: [], message: redact(`lark-cli 返回非 JSON 输出：${trimmed.slice(0, 120)}`).slice(0, 200) } };
+    const msg = trimmed ? redact(`lark-cli 返回非 JSON 输出：${trimmed.slice(0, 120)}`).slice(0, 200) : "lark-cli 返回空输出";
+    return { ok: false, error: { kind: "invalid_json", missingScopes: [], message: msg } };
   }
   const obj = asRecord(parsed);
   if (obj?.ok === false) return { ok: false, error: extractStructuredError(obj, trimmed, redact, res.exitCode) };
@@ -132,40 +140,41 @@ export function parseLarkAuthStatus(res: LarkExecResult, profileName: string, re
   });
   const env = parseLarkCliEnvelope(res, redact);
   if (!env.ok) {
-    const state = env.error.kind === "keychain_unavailable" || env.error.kind === "auth_expired" ? "keychain_or_token_error" : "cli_error";
-    return fail(state, env.error.kind === "invalid_json" ? "auth status 输出格式无效，无法确认登录状态" : env.error.message.slice(0, 200));
+    const st = env.error.kind === "keychain_unavailable" || env.error.kind === "auth_expired" ? "keychain_or_token_error" : "cli_error";
+    return fail(st, env.error.kind === "invalid_json" ? "auth status 输出格式无效" : env.error.message.slice(0, 200));
   }
   const root = asRecord(env.data);
-  if (!root) return fail("cli_error", "auth status 输出格式无效，无法确认登录状态");
-
-  const brand = optStr(root.brand), appId = optStr(root.appId), dpopKeyStatus = optStr(root.dpopKeyStatus);
-  const identities = asRecord(root.identities);
-  const userObj = asRecord(identities?.user), botObj = asRecord(identities?.bot);
-  const userAvail = Boolean(userObj?.available), botAvail = Boolean(botObj?.available);
-  const userName = optStr(userObj?.userName), openId = optStr(userObj?.openId);
-  const tokenStatus = optStr(userObj?.tokenStatus), grantedAt = optStr(userObj?.grantedAt);
-  const scopes = (optStr(userObj?.scope) ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-  const tokenBad = tokenStatus !== undefined && /^(?:expired|invalid|missing|revoked|error|unavailable)$/i.test(tokenStatus.trim());
-  const dpopBad = dpopKeyStatus !== undefined && /^(?:unavailable|locked|error|missing)$/i.test(dpopKeyStatus.trim());
-
-  let ready = false, authState: LarkProfileView["authState"] = "keychain_or_token_error", error: string | undefined;
-  if (userAvail && !tokenBad && !dpopBad) { ready = true; authState = "user_ready"; }
-  else if (userAvail) error = dpopBad ? `钥匙串 DPoP 凭据不可用（${dpopKeyStatus}）` : `飞书用户登录凭据状态异常（${tokenStatus}），需重新登录授权`;
-  else if (botAvail) { authState = "bot_only"; error = "当前仅机器人身份可用，缺少个人用户登录授权"; }
-  else error = (typeof userObj?.message === "string" ? redact(userObj.message).slice(0, 180) : undefined) || "尚未完成飞书个人用户登录授权";
-
+  if (!root) return fail("cli_error", "auth status 输出格式无效");
+  const ids = asRecord(root.identities);
+  const u = asRecord(ids?.user);
+  const userAvail = Boolean(u?.available);
+  const tokenStatus = optStr(u?.tokenStatus);
+  const dpopKeyStatus = optStr(root.dpopKeyStatus);
+  const tokenBad = Boolean(tokenStatus && /^(?:expired|invalid|missing|revoked|error|unavailable)$/i.test(tokenStatus.trim()));
+  const dpopBad = Boolean(dpopKeyStatus && /^(?:unavailable|locked|error|missing)$/i.test(dpopKeyStatus.trim()));
+  const ready = userAvail && !tokenBad && !dpopBad;
+  const authState: LarkProfileView["authState"] = ready ? "user_ready" : !userAvail && Boolean(asRecord(ids?.bot)?.available) ? "bot_only" : "keychain_or_token_error";
+  const error = ready ? undefined
+    : userAvail ? (dpopBad ? `钥匙串 DPoP 不可用（${dpopKeyStatus}）` : `用户凭据状态异常（${tokenStatus}）`)
+    : authState === "bot_only" ? "仅机器人身份可用，缺少个人用户授权"
+    : (typeof u?.message === "string" ? redact(u.message).slice(0, 180) : undefined) || "尚未完成飞书个人用户授权";
+  const brand = optStr(root.brand);
+  const appId = optStr(root.appId);
+  const userName = optStr(u?.userName);
+  const openId = optStr(u?.openId);
   return compact({
     view: compact({ name: profileName, appId, brand, userName, openId, ready, authState, organizationKind: classifyOrganizationKind(profileName, brand), error }),
-    appId, openId, userName, scopes, grantedAt, tokenStatus, dpopKeyStatus,
+    appId, openId, userName, grantedAt: optStr(u?.grantedAt), tokenStatus, dpopKeyStatus,
+    scopes: (optStr(u?.scope) ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean),
   });
 }
 
 export function formatLarkLocalIso(ms: number): string {
-  const d = new Date(ms), pad = (n: number) => String(n).padStart(2, "0");
-  const tz = -d.getTimezoneOffset(), sign = tz >= 0 ? "+" : "-", abs = Math.abs(tz);
-  const datePart = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const timePart = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  return `${datePart}T${timePart}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  const tz = -d.getTimezoneOffset();
+  const abs = Math.abs(tz);
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${tz >= 0 ? "+" : "-"}${p(Math.floor(abs / 60))}:${p(abs % 60)}`;
 }
 
 export function parseLarkTimestampMs(raw: unknown): number | undefined {
@@ -175,14 +184,15 @@ export function parseLarkTimestampMs(raw: unknown): number | undefined {
   if (rec) return parseLarkTimestampMs(rec.datetime ?? rec.date ?? rec.timestamp ?? rec.time);
   const t = readNonEmptyString(raw);
   if (!t) return undefined;
-  if (/^\d{10,13}$/.test(t)) { const n = Number(t); return Number.isFinite(n) ? Math.floor(n < 1e12 ? n * 1000 : n) : undefined; }
-  const local = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(t);
-  if (local) {
-    const ms = new Date(+local[1]!, +local[2]! - 1, +local[3]!, +(local[4] ?? 0), +(local[5] ?? 0), +(local[6] ?? 0)).getTime();
+  if (/^\d{10,13}$/.test(t)) return parseLarkTimestampMs(Number(t));
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(t);
+  if (m) {
+    const ms = new Date(+m[1]!, +m[2]! - 1, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)).getTime();
     return Number.isFinite(ms) ? ms : undefined;
   }
-  if (/[Zz]|[+-]\d{2}:?\d{2}$/.test(t)) { const ms = Date.parse(t); return Number.isNaN(ms) ? undefined : Math.floor(ms); }
-  return undefined;
+  if (!/[Zz]|[+-]\d{2}:?\d{2}$/.test(t)) return undefined;
+  const ms = Date.parse(t);
+  return Number.isNaN(ms) ? undefined : Math.floor(ms);
 }
 
 export function extractCalendarEventsFromData(
@@ -193,9 +203,13 @@ export function extractCalendarEventsFromData(
   let skippedUnparseable = 0;
   for (const entry of items.slice(0, 50)) {
     const obj = asRecord(entry);
-    const id = String(obj?.event_id ?? obj?.id ?? "").trim(), title = String(obj?.summary ?? obj?.title ?? "").trim();
+    const id = String(obj?.event_id ?? obj?.id ?? "").trim();
+    const title = String(obj?.summary ?? obj?.title ?? "").trim();
     const occurredAt = obj ? parseLarkTimestampMs(obj.start_time ?? obj.start ?? obj.startTime) : undefined;
-    if (!obj || !id || !title || occurredAt === undefined) { skippedUnparseable++; continue; }
+    if (!obj || !id || !title || occurredAt === undefined) {
+      skippedUnparseable++;
+      continue;
+    }
     events.push({
       nativeEventId: `lark:cal:${id}`,
       eventVersion: String(obj.updated_at ?? obj.update_time ?? `${occurredAt}:${title}`).slice(0, 80),
@@ -209,14 +223,16 @@ export function extractCalendarEventsFromData(
 }
 
 export function extractChatDirectoryFromData(data: unknown): { chats: LarkChatSummary[]; hasMore: boolean; pageToken?: string } {
-  const obj = asRecord(data), chats: LarkChatSummary[] = [];
+  const obj = asRecord(data);
+  const chats: LarkChatSummary[] = [];
   for (const entry of extractList(data, "chats", "items")) {
-    const rec = asRecord(entry), chatId = String(rec?.chat_id ?? rec?.id ?? "").trim();
+    const rec = asRecord(entry);
+    const chatId = String(rec?.chat_id ?? rec?.id ?? "").trim();
     if (!rec || !SAFE_CHAT_ID_RE.test(chatId)) continue;
     const chatMode = asChatMode(rec.chat_mode ?? rec.chat_type) ?? "group";
-    const name = String(rec.name ?? rec.chat_name ?? "").trim() || (chatMode === "p2p" ? "私聊" : chatId);
     chats.push(compact({
-      chatId, name, chatMode,
+      chatId, chatMode,
+      name: String(rec.name ?? rec.chat_name ?? "").trim() || (chatMode === "p2p" ? "私聊" : chatId),
       p2pTargetId: readNonEmptyString(rec.p2p_target_id), p2pTargetType: readNonEmptyString(rec.p2p_target_type),
       external: typeof rec.external === "boolean" ? rec.external : undefined,
     }));
@@ -231,9 +247,10 @@ function parseSingleImMessage(
   const messageId = String(rec?.message_id ?? rec?.id ?? "").trim();
   const chatId = String(rec?.chat_id ?? defaults?.chatId ?? "").trim();
   if (!rec || !messageId || !chatId) return { replies: [] };
-
-  const sender = asRecord(rec.sender), partner = asRecord(rec.chat_partner);
-  const createTimeRaw = strOrNum(rec.create_time), threadId = readNonEmptyString(rec.thread_id) ?? defaults?.threadId;
+  const sender = asRecord(rec.sender);
+  const partner = asRecord(rec.chat_partner);
+  const createTimeRaw = strOrNum(rec.create_time);
+  const threadId = readNonEmptyString(rec.thread_id) ?? defaults?.threadId;
   const mentions = Array.isArray(rec.mentions)
     ? rec.mentions.map(asRecord).filter((m): m is Record<string, unknown> => Boolean(m))
         .map((m) => compact({ id: optStr(m.id), key: optStr(m.key), name: optStr(m.name) }))
@@ -264,22 +281,41 @@ function parseSingleImMessage(
 export function extractImMessagesFromData(
   data: unknown, defaults?: { chatId?: string; chatName?: string; chatType?: "p2p" | "group" | "topic" },
 ): ParsedImMessagesPage {
-  const obj = asRecord(data), messages: LarkImMessage[] = [], seenIds = new Set<string>(), pendingThreadIds: string[] = [];
+  const obj = asRecord(data);
+  const messages: LarkImMessage[] = [];
+  const seen = new Set<string>();
+  const pendingThreadIds: string[] = [];
   for (const entry of extractList(data, "messages", "items")) {
     const parsed = parseSingleImMessage(entry, defaults);
     for (const msg of [...(parsed.message ? [parsed.message] : []), ...parsed.replies]) {
-      if (!seenIds.has(msg.messageId)) { seenIds.add(msg.messageId); messages.push(msg); }
+      if (seen.has(msg.messageId)) continue;
+      seen.add(msg.messageId);
+      messages.push(msg);
     }
     if (parsed.pendingThreadId && !pendingThreadIds.includes(parsed.pendingThreadId)) pendingThreadIds.push(parsed.pendingThreadId);
   }
-  const rawIds = Array.isArray(obj?.message_ids) ? obj.message_ids.filter((id): id is string => Boolean(readNonEmptyString(id))) : [];
-  const pendingMessageIds = !messages.length && rawIds.length ? rawIds : [];
-  const note = readNonEmptyString(obj?.note), notice = readNonEmptyString(obj?.notice);
+  const pendingMessageIds = !messages.length ? strArr(obj?.message_ids) : [];
+  const note = readNonEmptyString(obj?.note);
+  const notice = readNonEmptyString(obj?.notice);
   return compact({
     messages, hasMore: Boolean(obj?.has_more), pageToken: readNonEmptyString(obj?.page_token),
     pendingMessageIds, pendingThreadIds, note, notice,
     partial: pendingMessageIds.length > 0 || pendingThreadIds.length > 0 || Boolean(note) || Boolean(notice),
   });
+}
+
+export function resolveImMessageDisplay(input: {
+  message: LarkImMessage; selfOpenId?: string; selfUserName?: string;
+  dirEntry?: LarkChatSummary; redact: (s: string) => string; maxBody: number;
+}) {
+  const { message, selfOpenId, selfUserName, dirEntry, redact, maxBody } = input;
+  const chatType = message.chatType ?? dirEntry?.chatMode;
+  const direction: AssistantMessageDirection = selfOpenId && message.senderId
+    ? (message.senderId === selfOpenId ? "outgoing" : "incoming") : "unknown";
+  const rawChatName = message.chatName || dirEntry?.name || message.chatPartnerName;
+  const sender = direction === "outgoing" ? `我 (${selfUserName || message.senderName || "本人"})` : message.senderName || message.senderId;
+  const cleanBody = message.deleted ? "" : redact(message.content).trim().slice(0, maxBody);
+  return { chatType, direction, rawChatName, sender, cleanBody };
 }
 
 export function buildImConnectorEvent(input: {
@@ -289,42 +325,33 @@ export function buildImConnectorEvent(input: {
 }): RawConnectorEvent | null {
   const { profile, message, selfOpenId, selfUserName, chatDirectory, mutedChatIds, backfill, redact } = input;
   if (message.msgType === "system" || message.occurredAt === undefined) return null;
-  const dirEntry = chatDirectory?.get(message.chatId), chatType = message.chatType ?? dirEntry?.chatMode;
-  const direction: AssistantMessageDirection = selfOpenId && message.senderId
-    ? (message.senderId === selfOpenId ? "outgoing" : "incoming") : "unknown";
+  const dirEntry = chatDirectory?.get(message.chatId);
+  const { chatType, direction, rawChatName, sender, cleanBody } = resolveImMessageDisplay({
+    message, selfOpenId, selfUserName, dirEntry, redact, maxBody: 1_500,
+  });
   const isBot = message.senderType === "app" || message.senderType === "bot";
   const mentionsMe = Boolean(selfOpenId && message.mentions.some((m) => m.id === selfOpenId));
   const mentionsAll = message.mentions.some((m) => m.id === "all" || m.key === "@_all" || m.name === "所有人" || m.name?.toLowerCase() === "all");
   const mutedChat = Boolean(mutedChatIds?.has(message.chatId) || dirEntry?.muted);
-
-  const chatName = message.chatName || dirEntry?.name || message.chatPartnerName
-    || (chatType === "p2p" && direction === "incoming" && message.senderName ? message.senderName : undefined)
+  const chatName = rawChatName || (chatType === "p2p" && direction === "incoming" && message.senderName ? message.senderName : undefined)
     || (chatType === "p2p" ? "飞书私聊" : message.chatId);
-  const senderLabel = direction === "outgoing" ? `我 (${selfUserName || message.senderName || "本人"})` : message.senderName || message.senderId || chatName;
   const subtitle = direction === "outgoing" ? "本人已回复" : isBot ? "机器人通知" : chatType === "p2p" ? "私聊"
     : mentionsMe ? "群聊 · @你" : mentionsAll ? "群聊 · @所有人" : "群聊";
-
-  const cleanBody = message.deleted ? "" : redact(message.content).trim().slice(0, 1_500);
   const contentHash = createHash("sha256").update(cleanBody.replace(/\s+/g, " ").toLowerCase()).digest("hex").slice(0, 12);
   const messageMeta: AssistantMessageMeta = compact({
-    chatId: message.chatId, chatType, messageId: message.messageId,
-    threadId: message.threadId, replyToMessageId: message.replyTo, messagePosition: message.messagePosition,
+    chatId: message.chatId, chatType, messageId: message.messageId, threadId: message.threadId,
+    replyToMessageId: message.replyTo, messagePosition: message.messagePosition,
     deleted: message.deleted ? true : undefined, mentionsMe: mentionsMe ? true : undefined,
-    mentionsAll: mentionsAll ? true : undefined, mutedChat: mutedChat ? true : undefined,
-    backfill: backfill ? true : undefined,
+    mentionsAll: mentionsAll ? true : undefined, mutedChat: mutedChat ? true : undefined, backfill: backfill ? true : undefined,
   });
-
   const event: RawConnectorEvent = {
     nativeEventId: `lark:im:${message.messageId}`, eventVersion: `v:${message.deleted ? 1 : 0}:${contentHash}`,
     appId: `lark:${profile}`, appLabel: profile === "default" ? "飞书" : `飞书 (${profile})`,
-    threadHint: message.chatId, sender: redact(senderLabel).slice(0, 200), title: redact(chatName).slice(0, 200),
+    threadHint: message.chatId, sender: redact(sender || chatName).slice(0, 200), title: redact(chatName).slice(0, 200),
     subtitle, body: message.deleted ? "[消息已撤回]" : cleanBody || `[${message.msgType}]`,
     occurredAt: Math.max(0, Math.floor(message.occurredAt)), fidelity: "structured", direction, messageMeta,
   };
   return !message.deleted && isSensitiveNotificationPayload(event) ? null : event;
 }
 
-export const extractSentMessageId = (data: unknown): string | undefined => {
-  const obj = asRecord(data);
-  return readNonEmptyString(obj?.message_id ?? obj?.id);
-};
+export const extractSentMessageId = (data: unknown): string | undefined => readNonEmptyString(asRecord(data)?.message_id ?? asRecord(data)?.id);
