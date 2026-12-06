@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Description, Label, ListBox, Modal, SearchField } from "@heroui/react";
+import { Button, Description, Label, ListBox, SearchField } from "@heroui/react";
 import type { ConversationSearchMatch, ConversationSearchPage } from "@kulo/protocol";
+import { AppModal } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { formatMessageTime } from "./message-actions";
@@ -46,64 +47,58 @@ export function ConversationSearchDialog({ isOpen, onOpenChange, topicId, scopeK
   };
 
   return (
-    <Modal.Backdrop isOpen={isOpen} onOpenChange={onOpenChange}>
-      <Modal.Container size="lg" scroll="inside">
-        <Modal.Dialog data-kulo-overlay="conversation-search">
-          <Modal.Header>
-            <Modal.Heading>{t("搜索对话", "Search conversations")}</Modal.Heading>
-            <Modal.CloseTrigger aria-label={t("关闭对话搜索", "Close conversation search")} />
-          </Modal.Header>
-          <Modal.Body className="kulo-conversation-library-body">
-            <SearchField variant="secondary" className="kulo-context-field" aria-label={t("搜索标题或正文", "Search titles or messages")} value={query} onChange={setQuery} fullWidth>
-              <SearchField.Group>
-                <SearchField.SearchIcon />
-                <SearchField.Input
-                  ref={input} autoFocus maxLength={256} placeholder={t("搜索标题或正文…", "Search titles or messages…")}
-                  onCompositionStart={() => void (composingRef.current = true)} onCompositionEnd={() => void (composingRef.current = false)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
-                    if (e.key === "Enter" && !state.loading && state.page.items.length) {
-                      e.preventDefault();
-                      selectMatch(state.page.items[0]!);
-                    } else if (e.key === "ArrowDown") {
-                      const first = listRef.current?.querySelector<HTMLElement>('[role="option"]');
-                      if (first) {
-                        e.preventDefault();
-                        first.focus();
-                      }
-                    }
-                  }}
-                />
-                <SearchField.ClearButton aria-label={t("清空对话搜索", "Clear conversation search")} />
-              </SearchField.Group>
-            </SearchField>
-            <div className="kulo-conversation-library-scope">
-              <Button size="sm" variant={!currentOnly ? "secondary" : "ghost"} aria-pressed={!currentOnly} onPress={() => setCurrentOnly(false)}>{t("全部对话", "All conversations")}</Button>
-              <Button size="sm" variant={currentOnly ? "secondary" : "ghost"} aria-pressed={currentOnly} onPress={() => setCurrentOnly(true)}>{t("当前对话", "This conversation")}</Button>
-            </div>
-            {state.page.items.length > 0 && (
-              <ListBox ref={listRef} aria-label={t("对话搜索结果", "Conversation search results")} selectionMode="none" onAction={(selected) => {
-                const match = state.page.items.find((item) => matchKey(item) === String(selected));
-                if (match) selectMatch(match);
-              }}>
-                {state.page.items.map((match) => (
-                  <ListBox.Item key={matchKey(match)} id={matchKey(match)} textValue={`${match.topicTitle} ${match.excerpt}`}>
-                    <div className="kulo-conversation-library-item">
-                      <Label>
-                        <SearchExcerpt text={match.topicTitle || t("新对话", "New conversation")} query={needle} />
-                        {match.archived && <span className="kulo-item-description"> · {t("已归档", "Archived")}</span>}
-                      </Label>
-                      <Description className="kulo-conversation-search-excerpt"><SearchExcerpt text={match.excerpt} query={needle} /></Description>
-                      {match.role && <span className="kulo-item-description">{match.role === "user" ? t("你", "You") : "Kulo"}{match.createdAt ? ` · ${formatMessageTime(match.createdAt)?.label ?? ""}` : ""}</span>}
-                    </div>
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            )}
-            <LibraryStatusFooter loading={state.loading} loadingText={t("搜索中…", "Searching…")} empty={Boolean(needle) && !state.page.items.length} emptyText={t("未找到匹配的对话", "No matching conversations")} error={state.error} onRetry={state.retry} hasMore={Boolean(state.page.nextCursor)} moreText={t("更多结果", "More results")} onLoadMore={state.loadMore} />
-          </Modal.Body>
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
+    <AppModal
+      open={isOpen} onClose={() => onOpenChange(false)}
+      title={t("搜索对话", "Search conversations")} closeLabel={t("关闭对话搜索", "Close conversation search")}
+      size="lg" dialogOverlay="conversation-search" bodyClassName="kulo-conversation-library-body"
+    >
+      <SearchField variant="secondary" className="kulo-context-field" aria-label={t("搜索标题或正文", "Search titles or messages")} value={query} onChange={setQuery} fullWidth>
+        <SearchField.Group>
+          <SearchField.SearchIcon />
+          <SearchField.Input
+            ref={input} autoFocus maxLength={256} placeholder={t("搜索标题或正文…", "Search titles or messages…")}
+            onCompositionStart={() => void (composingRef.current = true)} onCompositionEnd={() => void (composingRef.current = false)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+              if (e.key === "Enter" && !state.loading && state.page.items.length) {
+                e.preventDefault();
+                selectMatch(state.page.items[0]!);
+              } else if (e.key === "ArrowDown") {
+                const first = listRef.current?.querySelector<HTMLElement>('[role="option"]');
+                if (first) {
+                  e.preventDefault();
+                  first.focus();
+                }
+              }
+            }}
+          />
+          <SearchField.ClearButton aria-label={t("清空对话搜索", "Clear conversation search")} />
+        </SearchField.Group>
+      </SearchField>
+      <div className="kulo-conversation-library-scope">
+        <Button size="sm" variant={!currentOnly ? "secondary" : "ghost"} aria-pressed={!currentOnly} onPress={() => setCurrentOnly(false)}>{t("全部对话", "All conversations")}</Button>
+        <Button size="sm" variant={currentOnly ? "secondary" : "ghost"} aria-pressed={currentOnly} onPress={() => setCurrentOnly(true)}>{t("当前对话", "This conversation")}</Button>
+      </div>
+      {state.page.items.length > 0 && (
+        <ListBox ref={listRef} aria-label={t("对话搜索结果", "Conversation search results")} selectionMode="none" onAction={(selected) => {
+          const match = state.page.items.find((item) => matchKey(item) === String(selected));
+          if (match) selectMatch(match);
+        }}>
+          {state.page.items.map((match) => (
+            <ListBox.Item key={matchKey(match)} id={matchKey(match)} textValue={`${match.topicTitle} ${match.excerpt}`}>
+              <div className="kulo-conversation-library-item">
+                <Label>
+                  <SearchExcerpt text={match.topicTitle || t("新对话", "New conversation")} query={needle} />
+                  {match.archived && <span className="kulo-item-description"> · {t("已归档", "Archived")}</span>}
+                </Label>
+                <Description className="kulo-conversation-search-excerpt"><SearchExcerpt text={match.excerpt} query={needle} /></Description>
+                {match.role && <span className="kulo-item-description">{match.role === "user" ? t("你", "You") : "Kulo"}{match.createdAt ? ` · ${formatMessageTime(match.createdAt)?.label ?? ""}` : ""}</span>}
+              </div>
+            </ListBox.Item>
+          ))}
+        </ListBox>
+      )}
+      <LibraryStatusFooter loading={state.loading} loadingText={t("搜索中…", "Searching…")} empty={Boolean(needle) && !state.page.items.length} emptyText={t("未找到匹配的对话", "No matching conversations")} error={state.error} onRetry={state.retry} hasMore={Boolean(state.page.nextCursor)} moreText={t("更多结果", "More results")} onLoadMore={state.loadMore} />
+    </AppModal>
   );
 }

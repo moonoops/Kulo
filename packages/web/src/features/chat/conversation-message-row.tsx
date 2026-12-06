@@ -6,9 +6,9 @@ import {
   type VoiceCallSummaryView, type VoiceCallTranscriptTurn,
 } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
+import { KuloIcon } from "../../kulo-icon";
 import { useAbortableResource } from "../../lib/async-hooks";
 import { voiceApi } from "../voice/voice-api";
-import { VoiceIcon } from "../voice/voice-icons";
 import type { PreviewableImage } from "./asset-preview";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { conversationTurnId, isConversationTurn } from "./conversation-scene";
@@ -97,7 +97,7 @@ export function VoiceCallSummaryCard({ summary, topicId, agentName = "Kulo", def
     <Disclosure className="kulo-voice-summary-card" data-voice-call-id={summary.callId} isExpanded={expanded} onExpandedChange={setExpanded}>
       <Disclosure.Heading>
         <Disclosure.Trigger className="kulo-voice-summary-trigger">
-          <span className="kulo-voice-summary-heading"><VoiceIcon name="phone" size={14} /><span className="kulo-voice-summary-label">{formatVoiceCallSummaryHeadline(summary)}</span></span>
+          <span className="kulo-voice-summary-heading"><KuloIcon name="phone" size={14} /><span className="kulo-voice-summary-label">{formatVoiceCallSummaryHeadline(summary)}</span></span>
           <Disclosure.Indicator />
         </Disclosure.Trigger>
       </Disclosure.Heading>

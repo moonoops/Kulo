@@ -1,33 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Chip, Spinner, Table } from "@heroui/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Chip, ProgressBar, Spinner, Table } from "@heroui/react";
 import {
   isConversationModel, supportsKeylessLocalModel,
   type AssistantBackgroundModelStatus, type CustomModelConfig, type CustomProviderApi,
   type CustomProviderConfig, type KuloSettingsView, type OAuthSessionView,
-  type ProviderModelItem, type ThinkingEffort,
+  type ProviderModelItem, type ThinkingEffort, type UsageCapsConfig, type UsageCapsScope, type UsageCapsSnapshot,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
+import { SelectField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest, providerCatalog } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { formatRedactedError, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
+import { formatRedactedError, useAbortableResource, useAsyncAction, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { ApiProviderModal, type ApiProviderModalState, type ApiProviderSavePayload } from "./api-provider-modal";
 import { backgroundModelApi, BackgroundModelSection } from "./background-model-section";
 import {
   buildMainModelChangePatch, buildMainProviderChangePatch, buildMainThinkingChangePatch,
   resolveActiveMainModelSelection, withMainBrainProviderGroup,
 } from "./main-brain-provider-options";
-import { ActionMenu, ModelSelectionFields } from "./model-selection-fields";
+import { ActionMenu, HelpTip, ModelSelectionFields } from "./model-selection-fields";
 import { OAuthSubscriptionModal } from "./oauth-modal";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import {
   MAINSTREAM_PRESETS, SUBSCRIPTION_PROVIDERS, allocateCustomProviderId, buildProviderModelGroups,
   clampModelEffort, countConfiguredModelsForProvider, selectedDefaultProvider, shortApiLabel,
 } from "./settings-helpers";
-import { SettingsList, SettingsSection } from "./settings-layout";
-import { actionBtn, TableCols, td } from "./settings-shared-utils";
-import { UsageCapsSection } from "./usage-caps-section";
+import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
+import { actionBtn, is409, TableCols, td } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
 
 export interface ProviderConnectionItem {
@@ -398,5 +397,120 @@ export function ModelsModule({
         onCancel={() => setDeleteConfirm(null)} onConfirm={() => void confirmDelete()}
       />
     </div>
+  );
+}
+
+const fmtTokens = (n: number) =>
+  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
+const fmtUsd = (v: number) => `$${v.toFixed(2)}`;
+function primaryProgress({ config: c, today, week }: UsageCapsSnapshot) {
+  if (!c.enabled) return null;
+  const rows: Array<[number, number | null, (v: number) => string]> = [
+    [today.totalTokens, c.dailyTokenLimit, fmtTokens], [today.costUsd, c.dailyCostUsdLimit, fmtUsd],
+    [week.totalTokens, c.weeklyTokenLimit, fmtTokens], [week.costUsd, c.weeklyCostUsdLimit, fmtUsd],
+  ];
+  return rows
+    .filter((r): r is [number, number, (v: number) => string] => Boolean(r[1]))
+    .map(([used, limit, fmt]) => ({ pct: Math.min(100, Math.round((used / limit) * 100)), label: `${fmt(used)} / ${fmt(limit)}` }))
+    .sort((a, b) => b.pct - a.pct)[0] ?? null;
+}
+function UsageCapsSection() {
+  const { t } = useI18n();
+  const [drafts, setDrafts] = useState({ dailyK: 1000, weeklyK: 0, dailyCost: 0 });
+  const syncDrafts = useCallback(({ config: c }: UsageCapsSnapshot) => setDrafts({
+    dailyK: c.dailyTokenLimit ? Math.round(c.dailyTokenLimit / 1000) : 0,
+    weeklyK: c.weeklyTokenLimit ? Math.round(c.weeklyTokenLimit / 1000) : 0,
+    dailyCost: c.dailyCostUsdLimit ?? 0,
+  }), []);
+  const { data: snapshot, setData: setSnapshot, loading, error: loadError, reload } = useAbortableResource(
+    (signal) => kuloRest.getUsageCaps(signal), [],
+    { fallbackError: t("加载后台额度配置失败", "Failed to load background usage caps"), onSuccess: syncDrafts },
+  );
+  const saveAction = useAsyncAction(
+    async (patch: Partial<UsageCapsConfig>) => {
+      if (!snapshot) return;
+      const cfg: UsageCapsConfig = { ...snapshot.config, ...patch };
+      if (cfg.enabled && !cfg.dailyTokenLimit && !cfg.weeklyTokenLimit && !cfg.dailyCostUsdLimit && !cfg.weeklyCostUsdLimit) cfg.dailyTokenLimit = 1_000_000;
+      try {
+        const updated = await kuloRest.saveUsageCaps({ expectedRevision: snapshot.revision, config: cfg });
+        setSnapshot(updated);
+        syncDrafts(updated);
+      } catch (err) {
+        if (is409(err)) await reload();
+        throw err;
+      }
+    },
+    { fallbackError: t("保存失败", "Save failed") },
+  );
+  const scopeOptions: ReadonlyArray<{ value: UsageCapsScope; label: string }> = [
+    { value: "all_background", label: t("全部无人值守后台", "All unattended background") },
+    { value: "schedules_only", label: t("仅定时任务", "Scheduled tasks only") },
+    { value: "assistant_only", label: t("仅个人助理云端分拣", "Assistant cloud sorting only") },
+  ];
+  const progress = snapshot ? primaryProgress(snapshot) : null;
+  const statusText = snapshot
+    ? snapshot.capped ? t("已触发后台暂停", "Background paused")
+      : progress?.label ?? (snapshot.today.calls > 0 ? `${fmtTokens(snapshot.today.totalTokens)} Tokens` : undefined)
+    : undefined;
+  const error = saveAction.error ?? loadError;
+  const limitFields = [
+    ["dailyK", t("每日云端 Token 上限", "Daily token limit"), 1_000_000, 50, "k", (v: number) => ({ dailyTokenLimit: v > 0 ? Math.round(v) * 1000 : null })],
+    ["weeklyK", t("每周云端 Token 上限", "Weekly token limit"), 1_000_000, 100, "k", (v: number) => ({ weeklyTokenLimit: v > 0 ? Math.round(v) * 1000 : null })],
+    ["dailyCost", t("每日费用上限", "Daily cost limit"), 100_000, 0.5, "USD", (v: number) => ({ dailyCostUsdLimit: v > 0 ? v : null })],
+  ] as const;
+  return (
+    <SettingsSection
+      title={t("后台用量保护", "Background usage caps")}
+      status={loading ? <Spinner size="sm" aria-label={t("加载后台用量保护", "Loading usage caps")} /> : undefined}
+      action={statusText ? <span className="text-sm tabular-nums text-muted" role="status">{statusText}</span> : undefined}
+    >
+      {progress && snapshot && (
+        <ProgressBar
+          aria-label={t("后台用量进度", "Background usage progress")} value={progress.pct} size="sm"
+          color={snapshot.capped ? "danger" : progress.pct >= 80 ? "warning" : "accent"} className="w-full"
+        >
+          <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+        </ProgressBar>
+      )}
+      {snapshot && (
+        <SettingsList label={t("后台用量保护", "Background usage caps")}>
+          <SwitchRow
+            label={t("启用后台额度上限", "Enable background usage caps")}
+            labelAction={(
+              <HelpTip
+                inSwitch label={t("后台用量保护说明", "About background usage caps")}
+                text={t(
+                  "仅限制云端模型的无人值守后台消耗；本机免费模型、前台手动对话与安防告警始终不受影响。设为 0 表示不限制该项。",
+                  "Caps unattended cloud model usage only. Local models, foreground chats, and Home Assistant security alerts are never blocked. Set 0 for no limit.",
+                )}
+              />
+            )}
+            isSelected={snapshot.config.enabled} isReadOnly={saveAction.busy}
+            onChange={(enabled) => void saveAction.run({ enabled })}
+          />
+          {snapshot.config.enabled && (
+            <>
+              <SelectField
+                label={t("达上限后暂停范围", "Pause scope")} layout="settings" choice variant="secondary"
+                value={snapshot.config.scope} options={scopeOptions} isDisabled={saveAction.busy}
+                onChange={(scope) => void saveAction.run({ scope })}
+              />
+              {limitFields.map(([key, label, max, step, unit, toPatch]) => (
+                <SettingsNumberField
+                  key={key} label={label} value={drafts[key]} minValue={0} maxValue={max} step={step} unit={unit}
+                  isPending={saveAction.busy} onChange={(v) => setDrafts((p) => ({ ...p, [key]: v }))}
+                  onCommit={(v) => saveAction.run(toPatch(v))}
+                />
+              ))}
+            </>
+          )}
+        </SettingsList>
+      )}
+      {error && (
+        <StatusAlert status="danger" className="rounded-2xl p-3" action={actionBtn(t("重试", "Retry"), () => void reload())}>
+          {error}
+        </StatusAlert>
+      )}
+    </SettingsSection>
   );
 }

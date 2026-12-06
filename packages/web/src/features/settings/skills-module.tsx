@@ -83,47 +83,37 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
   });
 
   const ed = useSettingsBlockDraft<SkillDraft | null, SkillSnapshot>({
-    serverRevision: snapshot?.revision ?? 0,
-    serverValue: null,
-    onDirtyChange,
-    equals: (a) => !skillDraftDirty(a ?? undefined),
-    extract: (next) => ({ revision: next.revision, value: null }),
+    serverRevision: snapshot?.revision ?? 0, serverValue: null, onDirtyChange,
+    equals: (a) => !skillDraftDirty(a ?? undefined), extract: (next) => ({ revision: next.revision, value: null }),
     reload: () => kuloRest.getSkills(),
-    save: async (_rev, d) => ({
-      settings: await kuloRest.updateSkill(d!.record.id, { enabled: d!.enabled, audiences: d!.audiences, expectedRevision: d!.expectedRevision, commandId: cmdId() }),
-    }),
+    save: async (_rev, d) => ({ settings: await kuloRest.updateSkill(d!.record.id, { enabled: d!.enabled, audiences: d!.audiences, expectedRevision: d!.expectedRevision, commandId: cmdId() }) }),
     onSettingsUpdated: (next) => {
       accept(next);
       onRefresh();
     },
     fallbackError: t("技能操作失败，请重试。", "Skill action failed. Please retry."),
   });
-
-  const draft = ed.draft;
-  const draftDirty = skillDraftDirty(draft ?? undefined);
-  const anyBusy = Boolean(act.busy) || ed.busy;
-  const blocked = !connected || disabled || anyBusy;
+  const draft = ed.draft, draftDirty = skillDraftDirty(draft ?? undefined);
+  const anyBusy = Boolean(act.busy) || ed.busy, blocked = !connected || disabled || anyBusy;
   useSettingsPending(ed.saving || act.busy === "import" || Boolean(act.busy?.startsWith("toggle:")));
-
   const setImpErr = (msg?: string, conflict = false) => setImp((c) => c && { ...c, err: msg ? { msg, conflict } : undefined });
+  const resetEd = (next: SkillDraft | null) => {
+    ed.setDraft(next);
+    ed.setError(null);
+    ed.setConflict(false);
+  };
   const mutate = (op: string, work: () => Promise<SkillSnapshot>, o?: Parameters<typeof runSnap<SkillSnapshot>>[5]) => {
     if (connected && !disabled) runSnap(act, accept, onRefresh, op, work, o);
   };
   const closeDraft = () => {
     const id = draft?.record.id;
-    ed.setDraft(null);
-    ed.setError(null);
-    ed.setConflict(false);
+    resetEd(null);
     if (id) focusKey(`e:${id}`);
   };
   const save = async () => {
-    if (!draft || !draft.audiences.length) {
-      ed.setError(t("请至少选择一个使用范围。", "Select at least one audience."));
-      return;
-    }
+    if (!draft || !draft.audiences.length) return ed.setError(t("请至少选择一个使用范围。", "Select at least one audience."));
     const id = draft.record.id;
-    const saved = await ed.saveDraft(draft);
-    if (saved) focusKey(`e:${id}`);
+    if (await ed.saveDraft(draft)) focusKey(`e:${id}`);
   };
   const reloadCatalog = async (forDraft: boolean) => {
     if (!connected || disabled) return;
@@ -144,8 +134,7 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
   };
   const deleteSkill = () => {
     if (!snapshot || !remove || remove.record.source === "builtin") return;
-    const { record, expectedRevision } = remove;
-    const idx = snapshot.skills.findIndex((s) => s.id === record.id);
+    const { record, expectedRevision } = remove, idx = snapshot.skills.findIndex((s) => s.id === record.id);
     mutate(`delete:${record.id}`, () => kuloRest.deleteSkill(record.id, { expectedRevision, commandId: cmdId() }), {
       onDone: (next) => {
         setRemove(undefined);
@@ -226,9 +215,7 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
           <div className="kulo-settings-table-action-group">
             {actionBtn(t("编辑", "Edit"), () => {
               if (!snapshot || blocked) return;
-              ed.setError(null);
-              ed.setConflict(false);
-              ed.setDraft({ record: skill, enabled: skill.enabled, audiences: [...skill.audiences], expectedRevision: snapshot.revision });
+              resetEd({ record: skill, enabled: skill.enabled, audiences: [...skill.audiences], expectedRevision: snapshot.revision });
             }, { btnRef: bindMapRef(refs, `e:${skill.id}`), ariaLabel: t(`编辑${skill.name}`, `Edit ${skill.name}`), isDisabled: blocked })}
             {actionBtn(t("删除", "Delete"), () => { if (snapshot) setRemove({ record: skill, expectedRevision: snapshot.revision }); }, {
               btnRef: bindMapRef(refs, `d:${skill.id}`), ariaLabel: t(`删除${skill.name}`, `Delete ${skill.name}`),

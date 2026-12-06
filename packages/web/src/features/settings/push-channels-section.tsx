@@ -10,7 +10,7 @@ import { isReadOnlyPushError, roNotice } from "./apns-push-section";
 import { copyDeviceText } from "./device-clipboard";
 import { formatPushTestMessage, PushChannelModal, pushChannelManagementError, pushChannelsApi } from "./push-channel-modal";
 import { SettingsSection } from "./settings-layout";
-import { actionBtn, bindMapRef, cellCls, focusLater, loadingRow, statusChip, TableCols } from "./settings-shared-utils";
+import { actionBtn, bindMapRef, cellCls, focusLater, loadingRow, statusChip, TableCols, td } from "./settings-shared-utils";
 import { useKeyedAction } from "../../lib/async-hooks";
 
 type ChannelList = Awaited<ReturnType<typeof pushChannelsApi.list>>;
@@ -123,7 +123,6 @@ export function PushChannelsSection() {
     upd({ secret: undefined });
     focusAfter(() => modal?.querySelector<HTMLElement>("input:not(:disabled)") ?? addBtn.current);
   };
-
   if (list === null) return null;
   const title = t("外部通知", "External notifications");
   if (!list) {
@@ -134,8 +133,7 @@ export function PushChannelsSection() {
       </SettingsSection>
     );
   }
-  const canManage = list.canManagePushCredentials;
-  const busy = Boolean(act.busy);
+  const canManage = list.canManagePushCredentials, busy = Boolean(act.busy);
   const copySec = () => void copyDeviceText(secret!.value).then(
     () => toast.success(t("签名密钥已复制", "Signing secret copied")),
     () => toast.danger(t("复制失败，请选中密钥后复制。", "Could not copy. Select the signing secret and copy it.")),
@@ -157,7 +155,6 @@ export function PushChannelsSection() {
     ["name", t("名称", "Name"), "primary", true], ["type", t("类型", "Type"), "meta"],
     ["status", t("状态", "Status"), "meta"], ["actions", t("操作", "Actions"), "actions"],
   ] as const;
-
   return (
     <SettingsSection
       title={title}
@@ -181,15 +178,15 @@ export function PushChannelsSection() {
             const [stLabel, stColor] = channelStatus(ch, res);
             return (
               <Table.Row key={id} id={id} textValue={name}>
-                <Table.Cell className={cellCls("primary")}>
+                {td("primary", (
                   <div className="kulo-settings-table-stack">
                     <strong className="kulo-item-title">{name}</strong>
                     <span className="kulo-item-description">{ch.endpointSummary}</span>
                     {res && <span role={res.ok ? "status" : "alert"} className="kulo-item-description">{formatPushTestMessage(res, false, "", " · ")}</span>}
                   </div>
-                </Table.Cell>
-                <Table.Cell className={cellCls("meta")}>{TYPES[ch.type]}</Table.Cell>
-                <Table.Cell className={cellCls("meta")}>{statusChip(stLabel, stColor)}</Table.Cell>
+                ))}
+                {td("meta", TYPES[ch.type])}
+                {td("meta", statusChip(stLabel, stColor))}
                 <Table.Cell focusMode={canManage ? "child" : "cell"} className={cellCls("actions")}>
                   {({ id: cellId }) => (canManage ? (
                     <ActionGroup cellId={cellId}>

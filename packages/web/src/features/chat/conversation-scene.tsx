@@ -161,11 +161,9 @@ export function ConversationOutline({ turns, topicId, scrollRef, onNavigate }: {
     () => ({ active: turns.at(-1)?.id, scrollable: false, scrolling: false }),
   );
   const patch = (p: Partial<typeof st>) => setSt((c) => ({ ...c, ...p }));
-  const listRef = useRef<HTMLDivElement>(null);
-  const buttons = useRef(new Map<number, HTMLButtonElement>());
+  const listRef = useRef<HTMLDivElement>(null), buttons = useRef(new Map<number, HTMLButtonElement>());
   const reducedMotion = useReducedContentMotion();
   const { isFocusVisible } = useFocusVisible();
-
   useEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll || turns.length < 2) return patch({ scrollable: false, scrolling: false });
@@ -240,36 +238,26 @@ export function ConversationOutline({ turns, topicId, scrollRef, onNavigate }: {
       unbind();
     };
   }, [scrollRef, topicId, turns]);
-
   const has = (id?: number) => (id !== undefined && turns.some((x) => x.id === id) ? id : undefined);
-  const currentId = has(st.active) ?? turns.at(-1)?.id;
-  const hoveredId = has(st.hovered);
-  const focusedId = has(st.focused);
+  const currentId = has(st.active) ?? turns.at(-1)?.id, hoveredId = has(st.hovered), focusedId = has(st.focused);
   const visible = st.scrollable && (st.scrolling || hoveredId !== undefined || (focusedId !== undefined && isFocusVisible) || has(st.preview) !== undefined);
   const emphasized = turns.findIndex((x) => x.id === (hoveredId ?? focusedId ?? currentId));
-
   useLayoutEffect(() => {
-    const list = listRef.current;
-    const id = focusedId ?? currentId;
-    const btn = id === undefined ? undefined : buttons.current.get(id);
+    const list = listRef.current, id = focusedId ?? currentId, btn = id === undefined ? undefined : buttons.current.get(id);
     if (!visible || !list || !btn || hoveredId !== undefined) return;
-    const row = btn.getBoundingClientRect();
-    const vp = list.getBoundingClientRect();
+    const row = btn.getBoundingClientRect(), vp = list.getBoundingClientRect();
     if (row.top < vp.top || row.bottom > vp.bottom) {
       list.scrollTo({ top: list.scrollTop + row.top - vp.top - (list.clientHeight - row.height) / 2, behavior: reducedMotion ? "instant" : "smooth" });
     }
   }, [currentId, focusedId, hoveredId, reducedMotion, turns.length, visible]);
-
   const navigate = (turn: ConversationTurn) => {
-    const scroll = scrollRef.current;
-    const node = document.getElementById(conversationTurnId(topicId, turn.id));
+    const scroll = scrollRef.current, node = document.getElementById(conversationTurnId(topicId, turn.id));
     if (!scroll || !node || !scroll.contains(node)) return;
     const top = Math.max(0, Math.min(scroll.scrollHeight - scroll.clientHeight, nodeTop(node, scroll) - TURN_SCROLL_PADDING));
     if (Math.abs(top - scroll.scrollTop) < 1) return;
     onNavigate();
     scroll.scrollTo({ top, behavior: reducedMotion || getReducedContentMotion() ? "instant" : "smooth" });
   };
-
   if (turns.length < 2) return null;
   return (
     <nav className="kulo-chat-outline" aria-label={t("对话分段", "Conversation sections")} data-visible={visible || undefined} aria-hidden={!visible} inert={!visible}>
@@ -329,29 +317,21 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
   recommendations?: readonly RecommendedTask[]; onChooseRecommendation: (task: RecommendedTask) => void;
 }) {
   useI18n();
-  const reduced = useReducedContentMotion();
-  const sceneRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLDivElement>(null);
-  const transcriptRef = useRef<HTMLDivElement>(null);
-  const headingRef = useRef<HTMLDivElement>(null);
+  const reduced = useReducedContentMotion(), sceneRef = useRef<HTMLDivElement>(null), composerRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLDivElement>(null), headingRef = useRef<HTMLDivElement>(null);
   const prevRef = useRef<{ key: string; centered: boolean; top: number } | undefined>(undefined);
-  const [departure, setDeparture] = useState<string>();
-  const [loadingKey, setLoadingKey] = useState<string>();
-
+  const [departure, setDeparture] = useState<string>(), [loadingKey, setLoadingKey] = useState<string>();
   useEffect(() => {
     setLoadingKey(undefined);
     if (ready) return;
     const timer = setTimeout(() => setLoadingKey(conversationKey), 180);
     return () => clearTimeout(timer);
   }, [conversationKey, ready]);
-
   const sameConversation = prevRef.current?.key === conversationKey;
   const centered = shouldCenterConversation({ empty, ready, sameConversation, wasCentered: Boolean(prevRef.current?.centered) });
   const departing = departure === conversationKey || Boolean(sameConversation && prevRef.current?.centered && !centered && !empty);
-
   useLayoutEffect(() => {
-    const scene = sceneRef.current;
-    const capsule = composerRef.current;
+    const scene = sceneRef.current, capsule = composerRef.current;
     if (!scene || !capsule) return;
     const before = prevRef.current;
     const measure = () => {

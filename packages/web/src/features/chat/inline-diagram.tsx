@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { Button, Modal } from "@heroui/react";
+import { Button } from "@heroui/react";
 import {
   DIAGRAM_DEFAULT_DARK_VARS, DIAGRAM_DEFAULT_LIGHT_VARS, diagramTitleFromName,
   extractInlineSvgsFromHtml, type ChatAttachment, type DiagramSemanticTokenName,
 } from "@kulo/protocol";
 import { createPortal } from "react-dom";
+import { AppModal } from "../../components/ui-primitives";
 import { useKuloAppearance } from "../../kulo-appearance";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -19,11 +20,8 @@ function getColorContext(): CanvasRenderingContext2D | null {
   if (typeof document === "undefined") return (colorCtx = null);
   try {
     return (colorCtx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true }));
-  } catch {
-    return (colorCtx = null);
-  }
+  } catch { return (colorCtx = null); }
 }
-
 export function resolveCssColorToSrgb(rawValue: string | undefined | null, fallback: string): string {
   const trimmed = rawValue?.trim() ?? "";
   if (!trimmed) return fallback;
@@ -40,27 +38,20 @@ export function resolveCssColorToSrgb(rawValue: string | undefined | null, fallb
     return a / 255 >= 0.996
       ? `#${[r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("")}`
       : `rgba(${r}, ${g}, ${b}, ${Number((a / 255).toFixed(3))})`;
-  } catch {
-    return fallback;
-  }
+  } catch { return fallback; }
 }
-
 function withAlpha(srgb: string, alpha: number, fallback: string): string {
   const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(srgb);
   if (hex) return `rgba(${parseInt(hex[1]!, 16)}, ${parseInt(hex[2]!, 16)}, ${parseInt(hex[3]!, 16)}, ${alpha})`;
   const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(srgb);
   return rgb ? `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, ${alpha})` : fallback;
 }
-
 export function readHostDiagramThemeVars(mode: "light" | "dark"): Record<DiagramSemanticTokenName, string> {
   const defs = mode === "dark" ? DIAGRAM_DEFAULT_DARK_VARS : DIAGRAM_DEFAULT_LIGHT_VARS;
   if (typeof window === "undefined" || typeof document === "undefined" || !window.getComputedStyle) return { ...defs };
   const style = window.getComputedStyle(document.documentElement);
   const read = (prop: string, key: DiagramSemanticTokenName) => resolveCssColorToSrgb(style.getPropertyValue(prop), defs[key]);
-  const ink = read("--foreground", "--d-ink");
-  const muted = read("--muted", "--d-muted");
-  const accent = read("--accent", "--d-accent");
-  const dark = mode === "dark";
+  const ink = read("--foreground", "--d-ink"), muted = read("--muted", "--d-muted"), accent = read("--accent", "--d-accent"), dark = mode === "dark";
   return {
     "--d-paper": read("--surface-secondary", "--d-paper"), "--d-paper-2": read("--surface", "--d-paper-2"),
     "--d-ink": ink, "--d-muted": muted, "--d-soft": withAlpha(muted, dark ? 0.84 : 0.78, defs["--d-soft"]),
@@ -69,10 +60,8 @@ export function readHostDiagramThemeVars(mode: "light" | "dark"): Record<Diagram
     "--d-success": read("--success", "--d-success"), "--d-warning": read("--warning", "--d-warning"), "--d-danger": read("--danger", "--d-danger"),
   };
 }
-
 const safeBaseName = (title: string) =>
   Array.from(title.replace(/[/\\\x00-\x1f\x7f<>:"|?*]/g, "_").replace(/\s+/g, " ").trim()).slice(0, 100).join("").trim() || "diagram";
-
 export function materializeStandaloneDiagramSvg(
   htmlDocument: string, vars: Record<DiagramSemanticTokenName, string>, options: { pixelScale?: number; maxDimension?: number } = {},
 ): { svg: string; width: number; height: number } {
@@ -82,8 +71,7 @@ export function materializeStandaloneDiagramSvg(
   const nums = (m?.[1] ?? m?.[2])?.trim().split(/[\s,]+/).map(Number);
   const [minX, minY, vbW, vbH] = nums && nums.length === 4 && nums.every(Number.isFinite) && nums[2]! > 0 && nums[3]! > 0 ? nums : [0, 0, 960, 540];
   const scale = options.maxDimension ? Math.min(options.pixelScale ?? 2, options.maxDimension / Math.max(vbW!, vbH!, 1)) : (options.pixelScale ?? 1);
-  const width = Math.max(1, Math.round(vbW! * scale));
-  const height = Math.max(1, Math.round(vbH! * scale));
+  const width = Math.max(1, Math.round(vbW! * scale)), height = Math.max(1, Math.round(vbH! * scale));
   const resolved = extracted
     .replace(/var\(\s*(--d-[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)/gi, (_m, name: string, fb?: string) => {
       const key = name.toLowerCase() as DiagramSemanticTokenName;
@@ -98,7 +86,6 @@ export function materializeStandaloneDiagramSvg(
   const lead = /^(<svg\b[^>]*>(?:\s*<title\b[^>]*>[\s\S]*?<\/title>)?(?:\s*<desc\b[^>]*>[\s\S]*?<\/desc>)?)/i;
   return { svg: lead.test(resolved) ? resolved.replace(lead, `$1${bg}`) : resolved.replace(/<svg\b[^>]*>/i, (o) => `${o}${bg}`), width, height };
 }
-
 export function exportDiagramAsSvg(html: string, title: string, vars: Record<DiagramSemanticTokenName, string>): void {
   downloadBlob(new Blob([materializeStandaloneDiagramSvg(html, vars).svg], { type: "image/svg+xml;charset=utf-8" }), `${safeBaseName(title)}.svg`);
 }
@@ -254,24 +241,24 @@ export function InlineDiagram({ asset, fallbackText }: { asset: ChatAttachment; 
         </>,
         mount,
       )}
-      <Modal.Backdrop isOpen={st.large} onOpenChange={(open) => {
-        if (open) return;
-        movePreview(mount, inlineStage);
-        patch({ large: false, exportError: "" });
-        requestAnimationFrame(() => expandBtnRef.current?.focus({ preventScroll: true }));
-      }}>
-        <Modal.Container size="cover" scroll="inside">
-          <Modal.Dialog className="kulo-inline-diagram-dialog">
-            <Modal.Header><Modal.Heading>{title}</Modal.Heading><Modal.CloseTrigger aria-label={tr("关闭图示预览", "Close diagram preview")} /></Modal.Header>
-            <Modal.Body className="kulo-inline-diagram-modal-body"><div className="kulo-inline-diagram-large-stage" ref={setLargeStage} /></Modal.Body>
-            <Modal.Footer className="kulo-inline-diagram-modal-footer">
-              {st.exportError && <p className="kulo-inline-diagram-export-error" role="alert">{st.exportError}</p>}
-              <Button size="sm" variant="secondary" isDisabled={Boolean(st.exporting)} isPending={st.exporting === "png"} onPress={() => void runExport("png")}>{tr("存为图片", "Save image")}</Button>
-              <Button size="sm" variant="secondary" isDisabled={Boolean(st.exporting)} isPending={st.exporting === "svg"} onPress={() => void runExport("svg")}>{tr("存为矢量图", "Save SVG")}</Button>
-            </Modal.Footer>
-          </Modal.Dialog>
-        </Modal.Container>
-      </Modal.Backdrop>
+      <AppModal
+        open={st.large} title={title} closeLabel={tr("关闭图示预览", "Close diagram preview")} size="cover"
+        returnFocusTo={expandBtnRef} dialogClassName="kulo-inline-diagram-dialog"
+        bodyClassName="kulo-inline-diagram-modal-body" footerClassName="kulo-inline-diagram-modal-footer"
+        onClose={() => {
+          movePreview(mount, inlineStage);
+          patch({ large: false, exportError: "" });
+        }}
+        footer={(
+          <>
+            {st.exportError && <p className="kulo-inline-diagram-export-error" role="alert">{st.exportError}</p>}
+            <Button size="sm" variant="secondary" isDisabled={Boolean(st.exporting)} isPending={st.exporting === "png"} onPress={() => void runExport("png")}>{tr("存为图片", "Save image")}</Button>
+            <Button size="sm" variant="secondary" isDisabled={Boolean(st.exporting)} isPending={st.exporting === "svg"} onPress={() => void runExport("svg")}>{tr("存为矢量图", "Save SVG")}</Button>
+          </>
+        )}
+      >
+        <div className="kulo-inline-diagram-large-stage" ref={setLargeStage} />
+      </AppModal>
     </>
   );
 }

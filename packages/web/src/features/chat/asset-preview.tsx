@@ -5,6 +5,7 @@ import {
   lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState,
   type ComponentType, type KeyboardEvent, type PointerEvent, type ReactNode,
 } from "react";
+import { AppModal } from "../../components/ui-primitives";
 import { ensureMediaSession, resolveAssetUrl } from "../../kulo-api";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -434,17 +435,6 @@ export function FileMessage({
     </Dropdown>
   );
   const LazyPreview = kind ? LAZY_PREVIEWS[kind] : undefined;
-  const modal = (o: { open: boolean; size: "cover" | "lg"; closeLabel: string; onClose: () => void; body: ReactNode; footer?: ReactNode; lockEsc?: boolean; cls?: [string, string] }) => (
-    <Modal.Backdrop isOpen={o.open} isKeyboardDismissDisabled={o.lockEsc} onOpenChange={(next) => void (!next && o.onClose())}>
-      <Modal.Container size={o.size} scroll="inside">
-        <Modal.Dialog className={o.cls?.[0]}>
-          <Modal.Header><Modal.Heading>{asset.name}</Modal.Heading><Modal.CloseTrigger aria-label={o.closeLabel} /></Modal.Header>
-          <Modal.Body className={o.cls?.[1]}>{o.body}</Modal.Body>
-          {o.footer}
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
-  );
 
   return (
     <>
@@ -508,28 +498,31 @@ export function FileMessage({
           ),
         mount,
       )}
-      {modal({
-        open: ui.large, size: "cover", closeLabel: tr("关闭文件预览", "Close file preview"), onClose: closeLarge,
-        lockEsc: ui.composing, cls: ["flex h-full min-h-0 flex-col", "flex min-h-0 flex-1"],
-        body: <div className="kulo-artifact-large-stage" ref={setLargeStage} />,
-        footer: (
-          <Modal.Footer className="flex flex-wrap items-end justify-between gap-2">
+      <AppModal
+        open={ui.large} title={asset.name} size="cover" closeLabel={tr("关闭文件预览", "Close file preview")} onClose={closeLarge}
+        dismissable={!ui.composing} dialogClassName="flex h-full min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1"
+        footerClassName="flex flex-wrap items-end justify-between gap-2"
+        footer={(
+          <>
             {ui.target && effOnSend && <ModalFooterComposer target={ui.target} connected={effConnected} unavailableReason={effGetUnavailable?.(ui.target)} onExpandChange={(c) => setUi((u) => ({ ...u, composing: c }))} onSendToTopic={effOnSend} />}
             {errEl}
             <div className="kulo-artifact-actions ms-auto flex flex-wrap items-center gap-2">{openBtn}{dlBtn}</div>
-          </Modal.Footer>
-        ),
-      })}
-      {modal({
-        open: ui.source, size: "lg", closeLabel: tr("关闭源码", "Close source"),
-        onClose: () => {
+          </>
+        )}
+      >
+        <div className="kulo-artifact-large-stage" ref={setLargeStage} />
+      </AppModal>
+      <AppModal
+        open={ui.source} title={asset.name} size="lg" closeLabel={tr("关闭源码", "Close source")}
+        onClose={() => {
           setUi((u) => ({ ...u, source: false }));
           requestAnimationFrame(() => refs.current.source?.focus({ preventScroll: true }));
-        },
-        body: sourceRes.error ? <PreviewFeedback error={sourceRes.error} onRetry={() => void sourceRes.reload()} />
+        }}
+      >
+        {sourceRes.error ? <PreviewFeedback error={sourceRes.error} onRetry={() => void sourceRes.reload()} />
           : sourceRes.data === null ? <PreviewFeedback loadingText={tr("正在读取源码", "Loading source")} />
-          : <CodeBlock code={sourceRes.data} language="html" fileName={asset.name} />,
-      })}
+          : <CodeBlock code={sourceRes.data} language="html" fileName={asset.name} />}
+      </AppModal>
     </>
   );
 }

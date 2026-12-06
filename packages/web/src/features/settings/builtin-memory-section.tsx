@@ -1,13 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BuiltinMemoryStateView as State } from "@kulo/protocol";
+import type { BuiltinMemoryClearRequest as ClearReq, BuiltinMemoryEnabledRequest as EnabledReq, BuiltinMemoryStateView as State } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
-import { KuloApiError } from "../../kulo-api";
+import { KuloApiError, rest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
-import { builtinMemoryApi, publishBuiltinMemoryState, subscribeBuiltinMemoryState } from "./builtin-memory-api";
+import { createMiniEventBus, formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { actionBtn, is409, statusChip } from "./settings-shared-utils";
+
+export const BUILTIN_MEMORY_CHANGED_EVENT = "kulo:builtin-memory-changed";
+const bmBus = createMiniEventBus<{ changed: State }>();
+export const publishBuiltinMemoryState = (s: State) => bmBus.emit("changed", s);
+export function subscribeBuiltinMemoryState(fn: (s: State) => void): () => void {
+  const off = bmBus.on("changed", fn);
+  if (typeof window === "undefined") return off;
+  const onWin = ({ detail }: CustomEvent<State>) => {
+    if (detail && typeof detail.revision === "number") fn(detail);
+  };
+  window.addEventListener(BUILTIN_MEMORY_CHANGED_EVENT, onWin as EventListener);
+  return () => {
+    off();
+    window.removeEventListener(BUILTIN_MEMORY_CHANGED_EVENT, onWin as EventListener);
+  };
+}
+const BM_BASE = "/api/builtin-memory";
+export const builtinMemoryApi = {
+  getState: (signal?: AbortSignal) => rest.get<State>(BM_BASE, signal ? { signal } : undefined),
+  setEnabled: (b: EnabledReq) => rest.post<State>(`${BM_BASE}/enabled`, b),
+  clear: (b: ClearReq) => rest.post<State>(`${BM_BASE}/clear`, b),
+};
 
 const DEF: State = {
   enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null, supersededByHindsight: false,

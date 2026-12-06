@@ -1,11 +1,30 @@
 import type { ReactNode, Ref } from "react";
-import { Button, Card, ComboBox, Disclosure, Dropdown, Input, Label, ListBox, Popover, Select, Separator, Tabs } from "@heroui/react";
+import { Avatar, Button, Card, ComboBox, Disclosure, Dropdown, Input, Label, ListBox, Popover, Select, Separator, Tabs } from "@heroui/react";
 import type { ProviderModelItem, ThinkingEffort } from "@kulo/protocol";
-import { RoleAvatar } from "../../components/role-avatar";
 import { SelectField } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
+import type { KuloIconName } from "../../kulo-icons";
 import { modelEffortOptions, type ProviderModelGroup } from "./settings-helpers";
+
+const ROLE_ICONS: Readonly<Record<string, KuloIconName>> = {
+  scout: "search", architect: "psychology", coder: "task-alt", checker: "shield", designer: "palette", writer: "edit",
+};
+
+function RoleAvatar({ roleId, label, size = "md", quiet = false }: {
+  roleId?: string; label: string; size?: "sm" | "md" | "lg"; quiet?: boolean;
+}) {
+  const iconName = roleId ? ROLE_ICONS[roleId] : undefined;
+  if (quiet && iconName) return <span className="flex size-8 shrink-0 items-center justify-center text-foreground" aria-label={label}><KuloIcon name={iconName} size={22} /></span>;
+  const fallbackChar = [...(label.trim() || roleId || "W")][0]?.toUpperCase() ?? "W";
+  return (
+    <Avatar size={size} variant="soft" color={quiet ? "default" : "accent"} className="shrink-0">
+      <Avatar.Fallback aria-label={label}>
+        {iconName ? <KuloIcon name={iconName} size={size === "sm" ? 15 : size === "lg" ? 22 : 18} /> : <span className="text-xs font-semibold">{fallbackChar}</span>}
+      </Avatar.Fallback>
+    </Avatar>
+  );
+}
 
 const UNSELECTED = "__unselected__";
 type FieldLayout3 = "settings" | "form" | "compact";

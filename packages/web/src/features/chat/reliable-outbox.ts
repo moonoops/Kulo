@@ -41,11 +41,8 @@ const asErr = (v: unknown, fb: string) => (v instanceof Error ? v : new Error(fb
 const failErr = (r: ReliableOutboxRecord) => coded(r.error || "请求被中枢拒绝", r.errorCode);
 const isSemantic = (e: unknown) => Boolean(e && typeof e === "object" && "code" in e && SEMANTIC.has(String(e.code)));
 const safeCall = (fn: () => void, msg: string) => {
-  try {
-    fn();
-  } catch (e) {
-    console.error(msg, e);
-  }
+  try { fn(); }
+  catch (e) { console.error(msg, e); }
 };
 
 export const isReliableEnvelope = (m: ClientToHubMessage): m is ReliableEnvelopeInput => ACTIONS.has(m.type);
@@ -118,11 +115,8 @@ export function sendWithAcknowledgement<Result>(
     timer: setTimeout(() => req.reject(timeoutError()), timeoutMs),
   };
   pending.set(key, req);
-  try {
-    send();
-  } catch (e) {
-    req.reject(asErr(e, "发送 WebSocket 消息失败"));
-  }
+  try { send(); }
+  catch (e) { req.reject(asErr(e, "发送 WebSocket 消息失败")); }
   return promise;
 }
 
@@ -354,17 +348,10 @@ export function createIndexedDbOutboxStorage(options: { databaseName?: string; i
       };
       const onErr = (cause: unknown) => {
         err = cause;
-        try {
-          tx.abort();
-        } catch {
-          // already aborted
-        }
+        try { tx.abort(); } catch {}
       };
-      try {
-        Promise.resolve(fn(ops)).then((val) => void (result = val), onErr);
-      } catch (cause) {
-        onErr(cause);
-      }
+      try { Promise.resolve(fn(ops)).then((val) => void (result = val), onErr); }
+      catch (cause) { onErr(cause); }
     });
   };
   return buildStorage(runTx, ls, emit, () => {
@@ -432,9 +419,8 @@ export class ReliableOutbox {
     this.alive();
     await this.ready;
     let res: T;
-    try {
-      res = await op();
-    } catch (e) {
+    try { res = await op(); }
+    catch (e) {
       if (!cfg.sem || !isSemantic(e)) this.fail(e);
       throw e;
     }
@@ -442,9 +428,7 @@ export class ReliableOutbox {
       cfg.after?.(res);
       await this.refresh();
       if (cfg.kick) this.kick();
-    } catch (e) {
-      this.fail(e);
-    }
+    } catch (e) { this.fail(e); }
     return res;
   }
   enqueue(envelope: ReliableEnvelopeInput, metadata?: ReliableOutboxMetadata): Promise<ReliableOutboxRecord> {

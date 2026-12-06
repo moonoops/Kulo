@@ -120,7 +120,6 @@ export function AddDeviceModal({
     });
     return () => ctrl.abort();
   }, [open]);
-
   usePolling(() => setNow(Date.now()), 1_000, { enabled: open && (Boolean(s.inv && !connected) || jobRunning), pauseWhenHidden: false });
   usePolling(async () => {
     if (!s.job) return;
@@ -132,7 +131,6 @@ export function AddDeviceModal({
       }
     }
   }, 1_200, { enabled: open && jobRunning, pauseWhenHidden: false });
-
   const revokeInvite = async (quiet = false) => {
     const cur = r.inv;
     if (!cur) return;
@@ -149,7 +147,6 @@ export function AddDeviceModal({
     r.req?.abort();
     void revokeInvite(true);
   }, []);
-
   const close = async () => {
     if (s.busy) return;
     patch({ busy: "close" });
@@ -212,13 +209,11 @@ export function AddDeviceModal({
     void copyDeviceText(value).then(() => toast.success(t("已复制", "Copied")), (e) => patch({ error: errText(e, t("复制失败", "Failed to copy")) }));
   };
 
-  const busy = Boolean(s.busy);
-  const offerPin = s.inv ? Boolean(s.inv.joinInstruction) : Boolean(selectedAddr?.requirePinned);
+  const busy = Boolean(s.busy), offerPin = s.inv ? Boolean(s.inv.joinInstruction) : Boolean(selectedAddr?.requirePinned);
   const format = s.platform === "kulo" && !offerPin ? "posix" : s.platform;
   const command = format === "kulo" ? s.inv?.joinInstruction : format === "windows" ? s.inv?.windowsCommand : s.inv?.command;
   const waiting = Boolean(targetId) && !connected && !expired && !target?.error;
-  const fieldsDis = Boolean(s.busy || s.inv || s.sshDevId);
-  const sshLocked = busy || jobRunning || Boolean(s.sshDevId);
+  const fieldsDis = Boolean(s.busy || s.inv || s.sshDevId), sshLocked = busy || jobRunning || Boolean(s.sshDevId);
   const sshCancelling = s.cancelling || s.job?.status === "cancelling";
   const formatOpts = [
     { value: "posix", label: "macOS / Linux" },

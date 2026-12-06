@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Button, Card, Chip, Popover, Skeleton, Switch, toast } from "@heroui/react";
+import { Button, Card, Chip, Popover, Skeleton, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { DeviceTypeIcon, WatchConnectionBadge, deviceDisplayKind } from "../../components/device-identity";
@@ -17,7 +17,7 @@ import { PublicAccessModal, publicAccessBadge } from "./public-access-modal";
 import { PushChannelsSection } from "./push-channels-section";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { SettingsSection } from "./settings-layout";
-import { actionBtn, focusLater, modalFooter, onSubmitForm, statusChip } from "./settings-shared-utils";
+import { actionBtn, focusLater, modalFooter, onSubmitForm, srSwitch, statusChip } from "./settings-shared-utils";
 import "./device-interconnection.css";
 
 const OS_NAMES: Record<string, string> = {
@@ -417,11 +417,8 @@ export function MachinesModule({
             </div>
             <div className="flex shrink-0 items-center gap-3">
               {view.role === "hub" && view.canSwitchRole && roleBtn(t("接入现有主机", "Join host"), "join")}
-              {view.role === "joined" && view.canSwitchRole ? roleBtn(t("断开连接", "Disconnect"), "leave") : (
-                <Switch aria-label={t("启用设备互联", "Enable device connections")} isSelected={view.enabled} isDisabled={busy || view.role === "joined"} onChange={(v) => void setEnabled(v)}>
-                  <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-                </Switch>
-              )}
+              {view.role === "joined" && view.canSwitchRole ? roleBtn(t("断开连接", "Disconnect"), "leave")
+                : srSwitch({ label: t("启用设备互联", "Enable device connections"), isSelected: view.enabled, isDisabled: busy || view.role === "joined", onChange: (v) => void setEnabled(v) })}
             </div>
           </div>
           {gridSec(t("主机", "Host"), t("主机列表", "Hosts"), hosts.map(renderCard))}

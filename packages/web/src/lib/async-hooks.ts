@@ -43,8 +43,16 @@ export function generateClientId(prefix = "web"): string {
 
 const isDocVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
 const LOAD_ERR = () => t("加载失败，请重试。", "Failed to load. Try again.");
-const is409Error = (cause: unknown) => cause instanceof KuloApiError && cause.status === 409;
+export const is409 = (cause: unknown) => cause instanceof KuloApiError && cause.status === 409;
 const jsonEqual = <T,>(a: T, b: T) => JSON.stringify(a) === JSON.stringify(b);
+const applyState = <T,>(next: T | ((prev: T) => T), cur: T): T =>
+  (typeof next === "function" ? (next as (p: T) => T)(cur) : next);
+
+function onDocVisible(handler: () => void) {
+  if (typeof document === "undefined") return () => {};
+  document.addEventListener("visibilitychange", handler);
+  return () => document.removeEventListener("visibilitychange", handler);
+}
 
 function useAbortSlot() {
   const slot = useRef({ gen: 0, ctrl: null as AbortController | null }).current;
@@ -58,7 +66,22 @@ function useAbortSlot() {
     slot.ctrl?.abort();
     return { gen, ctrl: (slot.ctrl = new AbortController()) };
   }, [slot]);
-  return { slot, abort, start };
+  const runGuarded = useCallback(async <T,>(
+    load: (signal: AbortSignal) => Promise<T>, onOk: (data: T) => void,
+    setErr: (msg: string) => void, fallbackError?: string, stopLoad?: () => void,
+  ): Promise<T | undefined> => {
+    const { gen, ctrl } = start();
+    try {
+      const next = await load(ctrl.signal);
+      if (gen !== slot.gen || ctrl.signal.aborted) return undefined;
+      onOk(next);
+      return next;
+    } catch (cause) {
+      if (gen === slot.gen && !ctrl.signal.aborted) setErr(formatRedactedError(cause, fallbackError ?? LOAD_ERR()));
+      return undefined;
+    } finally { if (gen === slot.gen) stopLoad?.(); }
+  }, [slot, start]);
+  return { abort, runGuarded };
 }
 
 export function useMountedRef(): RefObject<boolean> {
@@ -89,7 +112,6 @@ export function useRemoteSnapshot<T>(
   const [st, setSt] = useState<{ snapshot?: T; loading: boolean; error?: string }>({ snapshot: incoming, loading: !incoming });
   const mounted = useMountedRef(), seqRef = useRef(0), latest = useRef({ load, acceptFn, fallbackError });
   latest.current = { load, acceptFn, fallbackError };
-
   const accept = useCallback((next: T) => setSt((c) => ({ ...c, snapshot: latest.current.acceptFn(c.snapshot, next) })), []);
   const setError = useCallback((error?: string) => setSt((c) => ({ ...c, error })), []);
   useEffect(() => {
@@ -97,7 +119,6 @@ export function useRemoteSnapshot<T>(
     ++seqRef.current;
     setSt((c) => ({ snapshot: latest.current.acceptFn(c.snapshot, incoming), loading: false, error: undefined }));
   }, [incoming]);
-
   const refresh = useCallback(async (clearError = true) => {
     const seq = ++seqRef.current;
     setSt((c) => ({ ...c, loading: true, ...(clearError ? { error: undefined } : {}) }));
@@ -108,17 +129,14 @@ export function useRemoteSnapshot<T>(
       if (mounted.current && seq === seqRef.current) setSt((c) => ({ ...c, loading: false, error: formatRedactedError(cause, latest.current.fallbackError) }));
     }
   }, [mounted]);
-
   useEffect(() => { if (incoming === undefined && connected) void refresh(); }, [incoming, connected, refresh]);
   return { snapshot: st.snapshot, accept, loading: st.loading, error: st.error, setError, refresh };
 }
 
 export function useKeyedAction(fallbackError?: string) {
-  const [busy, setBusy] = useState<string>();
-  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState<string>(), [error, setError] = useState<string>();
   const lockRef = useRef(false), mounted = useMountedRef(), fbRef = useRef(fallbackError);
   fbRef.current = fallbackError;
-
   const run = useCallback(async <R,>(
     op: string, work: () => Promise<R>,
     opts?: { onError?: (msg: string, cause: unknown) => void; keepError?: boolean; onFinally?: () => void },
@@ -141,7 +159,6 @@ export function useKeyedAction(fallbackError?: string) {
       opts?.onFinally?.();
     }
   }, [mounted]);
-
   return { busy, setBusy, error, setError, lockRef, mounted, run };
 }
 
@@ -155,40 +172,32 @@ export function useAbortableResource<T>(
 ) {
   const { enabled = true, initialData = null, keepPreviousOnReload = true } = options;
   const [st, setSt] = useState<{ data: T | null; loading: boolean; error: string | null }>({ data: initialData, loading: false, error: null });
-  const { slot, abort, start } = useAbortSlot(), latest = useRef({ loader, options });
+  const { abort, runGuarded } = useAbortSlot(), latest = useRef({ loader, options });
   latest.current = { loader, options };
-
-  const setData = useCallback((next: T | null | ((prev: T | null) => T | null)) =>
-    setSt((c) => ({ ...c, data: typeof next === "function" ? (next as (p: T | null) => T | null)(c.data) : next })), []);
+  const setData = useCallback((next: T | null | ((prev: T | null) => T | null)) => setSt((c) => ({ ...c, data: applyState(next, c.data) })), []);
   const setError = useCallback((error: string | null) => setSt((c) => ({ ...c, error })), []);
-  const reload = useCallback(async (): Promise<T | undefined> => {
-    const { gen, ctrl } = start();
+  const reload = useCallback(() => {
     setSt((c) => ({ data: keepPreviousOnReload ? c.data : null, loading: true, error: null }));
-    try {
-      const next = await latest.current.loader(ctrl.signal);
-      if (gen !== slot.gen || ctrl.signal.aborted) return undefined;
-      setSt({ data: next, loading: false, error: null });
-      latest.current.options.onSuccess?.(next);
-      return next;
-    } catch (cause) {
-      if (gen === slot.gen && !ctrl.signal.aborted) {
-        setSt((c) => ({ ...c, loading: false, error: formatRedactedError(cause, latest.current.options.fallbackError ?? LOAD_ERR()) }));
-      }
-      return undefined;
-    } finally { if (gen === slot.gen) setSt((c) => (c.loading ? { ...c, loading: false } : c)); }
-  }, [slot, keepPreviousOnReload, start]);
-
+    return runGuarded(
+      (s) => latest.current.loader(s),
+      (next) => {
+        setSt({ data: next, loading: false, error: null });
+        latest.current.options.onSuccess?.(next);
+      },
+      (error) => setSt((c) => ({ ...c, loading: false, error })),
+      latest.current.options.fallbackError,
+      () => setSt((c) => (c.loading ? { ...c, loading: false } : c)),
+    );
+  }, [keepPreviousOnReload, runGuarded]);
   useEffect(() => {
     if (!enabled) {
       abort();
-      setSt((c) => (c.loading ? { ...c, loading: false } : c));
-      return;
+      return setSt((c) => (c.loading ? { ...c, loading: false } : c));
     }
     void reload();
     return abort;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, abort, reload, ...deps]);
-
   return { data: st.data, setData, loading: st.loading, error: st.error, setError, reload };
 }
 
@@ -199,7 +208,6 @@ export function usePolling(
   const { enabled = true, runImmediately = false, pauseWhenHidden = true } = options;
   const cbRef = useRef(callback);
   cbRef.current = callback;
-
   useEffect(() => {
     if (!enabled || intervalMs <= 0) return;
     let inFlight = false;
@@ -211,11 +219,10 @@ export function usePolling(
     };
     if (runImmediately) tick();
     const timer = setInterval(tick, intervalMs);
-    const onVis = () => { if (canRun()) tick(); };
-    if (pauseWhenHidden && typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    const unlisten = pauseWhenHidden ? onDocVisible(() => { if (canRun()) tick(); }) : undefined;
     return () => {
       clearInterval(timer);
-      if (pauseWhenHidden && typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+      unlisten?.();
     };
   }, [enabled, intervalMs, runImmediately, pauseWhenHidden]);
 }
@@ -279,7 +286,6 @@ export function useCopyText(resetMs = 2_000) {
     }
     return ok;
   }, [resetMs]);
-
   return { copied: copiedKey !== null, copiedKey, copy, reset };
 }
 
@@ -318,35 +324,30 @@ export interface WorkspaceSnapshotOptions<T> {
 export function useWorkspaceSnapshot<T>(options: WorkspaceSnapshotOptions<T>) {
   const { enabled, connected, pollMs = 0, poll = pollMs > 0, assistantBusy = false, deps = [] } = options;
   const [st, setSt] = useState<{ snapshot: T | null; loading: boolean; error: string | null }>({ snapshot: null, loading: false, error: null });
-  const { slot, abort, start } = useAbortSlot();
+  const { abort, runGuarded } = useAbortSlot();
   const refs = useRef({ json: null as string | null, wasBusy: assistantBusy, options });
   refs.current.options = options;
-
   const setSnapshot = useCallback((next: T | null) => {
     refs.current.json = next !== null ? JSON.stringify(next) : null;
     setSt((c) => ({ ...c, snapshot: next }));
   }, []);
   const setError = useCallback((error: string | null) => setSt((c) => ({ ...c, error })), []);
-
-  const fetchSnapshot = useCallback(async (background: boolean) => {
+  const fetchSnapshot = useCallback((background: boolean) => {
     const opts = refs.current.options;
-    if (!opts.enabled || !opts.connected) return;
-    const { gen, ctrl } = start();
+    if (!opts.enabled || !opts.connected) return Promise.resolve(undefined);
     if (!background || refs.current.json === null) setSt((c) => ({ ...c, loading: true }));
-    try {
-      const next = await opts.load(ctrl.signal);
-      if (gen !== slot.gen || ctrl.signal.aborted) return;
-      const serialized = JSON.stringify(next);
-      const changed = serialized !== refs.current.json;
-      if (changed) refs.current.json = serialized;
-      setSt((c) => ({ snapshot: changed ? next : c.snapshot, loading: false, error: null }));
-    } catch (cause) {
-      if (gen === slot.gen && !ctrl.signal.aborted) {
-        setSt((c) => ({ ...c, loading: false, error: formatRedactedError(cause, opts.fallbackError ?? LOAD_ERR()) }));
-      }
-    } finally { if (gen === slot.gen) setSt((c) => (c.loading ? { ...c, loading: false } : c)); }
-  }, [slot, start]);
-
+    return runGuarded(
+      opts.load,
+      (next) => {
+        const serialized = JSON.stringify(next), changed = serialized !== refs.current.json;
+        if (changed) refs.current.json = serialized;
+        setSt((c) => ({ snapshot: changed ? next : c.snapshot, loading: false, error: null }));
+      },
+      (error) => setSt((c) => ({ ...c, loading: false, error })),
+      opts.fallbackError,
+      () => setSt((c) => (c.loading ? { ...c, loading: false } : c)),
+    );
+  }, [runGuarded]);
   useEffect(() => {
     if (!enabled || !connected) {
       abort();
@@ -358,22 +359,19 @@ export function useWorkspaceSnapshot<T>(options: WorkspaceSnapshotOptions<T>) {
       return;
     }
     if (isDocVisible()) void fetchSnapshot(refs.current.json !== null);
-    const onVis = () => { if (isDocVisible()) void fetchSnapshot(true); };
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    const unlisten = onDocVisible(() => { if (isDocVisible()) void fetchSnapshot(true); });
     return () => {
       abort();
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+      unlisten();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, connected, abort, fetchSnapshot, ...deps]);
-
   usePolling(() => fetchSnapshot(true), pollMs, { enabled: enabled && connected && poll && pollMs > 0 });
   useEffect(() => {
     const finished = refs.current.wasBusy && !assistantBusy;
     refs.current.wasBusy = assistantBusy;
     if (finished && enabled && connected && isDocVisible()) void fetchSnapshot(true);
   }, [assistantBusy, enabled, connected, fetchSnapshot]);
-
   return { snapshot: st.snapshot, setSnapshot, loading: st.loading, error: st.error, setError, refresh: useCallback(() => fetchSnapshot(false), [fetchSnapshot]) };
 }
 
@@ -404,77 +402,71 @@ export function useSettingsBlockDraft<T, S = KuloSettingsView>(options: Settings
     return found ? { revision: found.revision, value: found.value as T } : undefined;
   }, [block]);
 
-  const setDraft = useCallback((next: T | ((prev: T) => T)) =>
-    setSt((c) => ({ ...c, draft: typeof next === "function" ? (next as (p: T) => T)(c.draft) : next })), []);
+  const setDraft = useCallback((next: T | ((prev: T) => T)) => setSt((c) => ({ ...c, draft: applyState(next, c.draft) })), []);
   const setConflict = useCallback((conflict: boolean) => setSt((c) => (c.conflict === conflict ? c : { ...c, conflict })), []);
   const syncBase = useCallback((rev: number, base: T, draft: T = base) => setSt({ rev, base, draft, conflict: false }), []);
   const setError = useCallback((next: string | null) => act.setError(next ?? undefined), [act.setError]);
-
   useEffect(() => {
     if (serverRevision <= st.rev) return;
     if (equals(serverValue, st.base)) return setSt((c) => ({ ...c, rev: serverRevision }));
     if (!dirty) syncBase(serverRevision, serverValue);
     else if (markConflictOnExternalChange) setConflict(true);
   }, [dirty, serverRevision, serverValue, st.rev, st.base, equals, markConflictOnExternalChange, syncBase, setConflict]);
-
-  const saveDraft = useCallback(async (overrideValue?: T, expectedRev?: number): Promise<S | undefined> => {
-    const { st: cur, options: opts } = latest.current;
+  const runDraft = useCallback(async <R,>(
+    kind: "save" | "reload", fn: () => Promise<R>, onOk: (res: R) => void, onErr: (cause: unknown) => void, clearConflict?: boolean,
+  ): Promise<R | undefined> => {
     if (act.lockRef.current) return undefined;
-    const targetRev = expectedRev ?? cur.rev;
-    const value = overrideValue !== undefined ? overrideValue : cur.draft;
     act.lockRef.current = true;
-    act.setBusy("save");
+    act.setBusy(kind);
     act.setError(undefined);
-    setConflict(false);
+    if (clearConflict) setConflict(false);
     try {
-      const res = await (opts.save ? opts.save(targetRev, value)
-        : kuloRest.saveSettingsBlock(block!, targetRev, value) as unknown as Promise<{ settings: S }>);
-      if (!act.mounted.current) return res.settings;
-      const nb = extractBlock(res.settings);
-      syncBase(nb ? nb.revision : targetRev + 1, nb ? nb.value : value);
-      onSettingsUpdated?.(res.settings);
-      return res.settings;
+      const res = await fn();
+      if (act.mounted.current) onOk(res);
+      return res;
     } catch (cause) {
-      if (act.mounted.current) {
-        if ((opts.isConflict ?? is409Error)(cause)) {
-          setConflict(true);
-          act.setError(opts.conflictMessage ?? t("配置已被其他会话修改，本地输入已保留。", "Settings changed in another session. Your input has been kept."));
-        } else act.setError(formatRedactedError(cause, opts.fallbackError ?? t("保存失败", "Failed to save")));
-      }
+      if (act.mounted.current) onErr(cause);
       return undefined;
     } finally {
       act.lockRef.current = false;
       if (act.mounted.current) act.setBusy(undefined);
     }
-  }, [act.lockRef, act.mounted, act.setBusy, act.setError, block, extractBlock, onSettingsUpdated, setConflict, syncBase]);
-
+  }, [act.lockRef, act.mounted, act.setBusy, act.setError, setConflict]);
+  const saveDraft = useCallback((overrideValue?: T, expectedRev?: number): Promise<S | undefined> => {
+    const { st: cur, options: opts } = latest.current;
+    const rev = expectedRev ?? cur.rev, value = overrideValue !== undefined ? overrideValue : cur.draft;
+    return runDraft(
+      "save",
+      () => opts.save ? opts.save(rev, value) : kuloRest.saveSettingsBlock(block!, rev, value) as unknown as Promise<{ settings: S }>,
+      (r) => {
+        const nb = extractBlock(r.settings);
+        syncBase(nb ? nb.revision : rev + 1, nb ? nb.value : value);
+        onSettingsUpdated?.(r.settings);
+      },
+      (cause) => {
+        if ((opts.isConflict ?? is409)(cause)) {
+          setConflict(true);
+          act.setError(opts.conflictMessage ?? t("配置已被其他会话修改，本地输入已保留。", "Settings changed in another session. Your input has been kept."));
+        } else act.setError(formatRedactedError(cause, opts.fallbackError ?? t("保存失败", "Failed to save")));
+      },
+      true,
+    ).then((r) => r?.settings);
+  }, [act.setError, block, extractBlock, onSettingsUpdated, runDraft, setConflict, syncBase]);
   const discard = useCallback(() => {
     syncBase(latest.current.serverRevision, latest.current.serverValue);
     act.setError(undefined);
   }, [act.setError, syncBase]);
-
-  const reloadLatest = useCallback(async (): Promise<S | undefined> => {
-    if (act.lockRef.current) return undefined;
-    act.lockRef.current = true;
-    act.setBusy("reload");
-    act.setError(undefined);
-    try {
-      const res = await (latest.current.options.reload ? latest.current.options.reload() : kuloRest.getSettings() as unknown as Promise<S>);
-      if (!act.mounted.current) return res;
+  const reloadLatest = useCallback((): Promise<S | undefined> => runDraft(
+    "reload",
+    () => latest.current.options.reload ? latest.current.options.reload() : kuloRest.getSettings() as unknown as Promise<S>,
+    (res) => {
       const nb = extractBlock(res);
       if (nb) syncBase(nb.revision, nb.value);
       else setConflict(false);
       onSettingsUpdated?.(res);
-      return res;
-    } catch (cause) {
-      if (act.mounted.current) act.setError(formatRedactedError(cause, t("重新加载配置失败", "Failed to reload settings")));
-      return undefined;
-    } finally {
-      act.lockRef.current = false;
-      if (act.mounted.current) act.setBusy(undefined);
-    }
-  }, [act.lockRef, act.mounted, act.setBusy, act.setError, extractBlock, onSettingsUpdated, setConflict, syncBase]);
-
+    },
+    (cause) => act.setError(formatRedactedError(cause, t("重新加载配置失败", "Failed to reload settings"))),
+  ), [act.setError, extractBlock, onSettingsUpdated, runDraft, setConflict, syncBase]);
   return {
     draft: st.draft, setDraft, baseRevision: st.rev, baseValue: st.base, dirty,
     saving: act.busy === "save", reloading: act.busy === "reload", busy: Boolean(act.busy),

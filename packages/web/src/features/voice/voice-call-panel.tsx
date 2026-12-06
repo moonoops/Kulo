@@ -6,7 +6,6 @@ import { requestSystemPermissionHelp } from "../system-permissions/system-permis
 import { CallStatusIcon } from "./call-status-icon";
 import type { ActiveVoiceCall } from "./use-voice-call";
 import { isFailedVoiceCall } from "./voice-call-error-banner";
-import { VoiceIcon } from "./voice-icons";
 import "./voice.css";
 
 export const hasSidebarVoiceCall = (call: ActiveVoiceCall | null | undefined): call is ActiveVoiceCall => Boolean(call && !isFailedVoiceCall(call));
@@ -67,8 +66,8 @@ export function VoiceCallPanel({ call, agentName = "Kulo", onHangup, onToggleMut
           </>
         ) : (
           <>
-            <CallButton buttonRef={muteRef} className="kulo-voice-call-mute" label={call.muted ? tr("取消静音", "Unmute") : tr("静音麦克风", "Mute microphone")} pressed={call.muted} onPress={onToggleMute}><VoiceIcon name={call.muted ? "muted" : "microphone"} size={22} /></CallButton>
-            <CallButton label={tr("挂断通话", "Hang up")} variant="danger" onPress={onHangup}><VoiceIcon name="hangup" size={22} /></CallButton>
+            <CallButton buttonRef={muteRef} className="kulo-voice-call-mute" label={call.muted ? tr("取消静音", "Unmute") : tr("静音麦克风", "Mute microphone")} pressed={call.muted} onPress={onToggleMute}><KuloIcon name={call.muted ? "muted" : "microphone"} size={22} /></CallButton>
+            <CallButton label={tr("挂断通话", "Hang up")} variant="danger" onPress={onHangup}><KuloIcon name="hangup" size={22} /></CallButton>
           </>
         )}
       </div>

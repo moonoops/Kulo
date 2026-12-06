@@ -273,11 +273,11 @@ function OwnedModelConfigurationCard({
 
     return (
       <Table.Row key={m.id} id={m.id}>
-        <Table.Cell className="kulo-settings-table-cell">
+        {td("", (
           <Checkbox variant="primary" aria-label={t(`添加 ${m.id}`, `Add ${m.id}`)} isSelected={selectedIds.has(m.id)} isDisabled={blocked} onChange={(c) => selectModel(m.id, c)}>
             <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
           </Checkbox>
-        </Table.Cell>
+        ))}
         {td("primary", (
           <div className="kulo-settings-table-stack">
             <span className="kulo-item-title">{m.name ?? m.id}</span>
@@ -293,7 +293,7 @@ function OwnedModelConfigurationCard({
             </NumberField>
           </Table.Cell>
         ))}
-        <Table.Cell className="kulo-settings-table-cell">
+        {td("", (
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap gap-1">
               {MODALITIES.map(({ value: mod }) => (
@@ -315,7 +315,7 @@ function OwnedModelConfigurationCard({
             {statusChip(ver ? (ver.ok ? t("文本调用通过", "Text call passed") : t("文本调用失败", "Text call failed")) : t("文本尚未测试", "Text not tested"), ver?.ok ? "success" : ver ? "danger" : "default")}
             {ver?.error && <Note tone="danger">{ver.error}</Note>}
           </div>
-        </Table.Cell>
+        ))}
         {td("actions", (
           <div className="flex flex-col items-start gap-2">
             {actionBtn(t("测试文本（1 次）", "Test text (1 call)"), () => run(`test:${m.id}`, async () => {

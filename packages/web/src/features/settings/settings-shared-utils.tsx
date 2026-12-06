@@ -1,13 +1,12 @@
 import type { ChangeEvent, Dispatch, FormEvent, ReactNode, Ref, RefObject, SetStateAction } from "react";
 import { Button, Checkbox, CheckboxGroup, Chip, Label, Skeleton, Spinner, Switch, Table, type ChipProps } from "@heroui/react";
-import { KuloApiError } from "../../kulo-api";
 import { translate } from "../../kulo-i18n";
 import type { useKeyedAction } from "../../lib/async-hooks";
 
+export { is409 } from "../../lib/async-hooks";
 export const colCls = (kind: string) => `kulo-settings-table-column kulo-settings-table-${kind}`;
 export const cellCls = (kind: string) => `kulo-settings-table-cell kulo-settings-table-${kind}`;
 export const td = (kind: string, c: ReactNode) => <Table.Cell className={cellCls(kind)}>{c}</Table.Cell>;
-export const is409 = (c: unknown) => c instanceof KuloApiError && c.status === 409;
 
 export const parseI18nMap = (raw: string): Record<string, readonly [string, string]> =>
   Object.fromEntries(raw.trim().split(/;;\s*|\n/).filter(Boolean).map((e) => e.trim().split("|")).map(([k, zh, en]) => [k!, [zh!, en!] as const]));

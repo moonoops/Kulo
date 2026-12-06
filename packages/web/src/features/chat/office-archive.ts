@@ -31,23 +31,20 @@ const normPath = (raw: string): string | undefined => {
   const parts = cleanSlash(raw).split("/");
   return parts.some((s) => s === "..") ? undefined : parts.filter((s) => s && s !== ".").join("/") || undefined;
 };
-
 export const normalizeOfficeError = (reason: unknown, fallback: string): OfficePreviewError =>
   reason instanceof OfficePreviewError ? reason
     : reason instanceof BinaryPreviewLimitError ? new OfficePreviewError("too_large", reason.message, false)
     : new OfficePreviewError("network", reason instanceof Error && reason.message ? reason.message : fallback, true);
-
 export async function fetchOfficeArchive(assetId: string, sig?: AbortSignal): Promise<OfficeArchive> {
   const bytes = await readBinaryPreview(await readFileAsset(assetId, sig), MAX_OFFICE_PREVIEW_BYTES, sig);
   sig?.throwIfAborted();
   return OfficeArchive.open(bytes);
 }
-
 async function inflateRawBounded(comp: Uint8Array, maxEntry: number, rem: number, sig?: AbortSignal): Promise<Uint8Array> {
   ok(typeof DecompressionStream !== "undefined", "runtime_unavailable", "当前运行环境不支持流式解压预览");
   const limit = Math.min(maxEntry, rem);
   ok(limit >= 0, "zip_limit", MSG.lim);
-  let off = 0;
+  let off = 0, total = 0;
   const src = new ReadableStream<Uint8Array>({
     pull(ctrl) {
       if (off >= comp.byteLength) return ctrl.close();
@@ -56,7 +53,6 @@ async function inflateRawBounded(comp: Uint8Array, maxEntry: number, rem: number
     },
   });
   const chunks: Uint8Array[] = [];
-  let total = 0;
   try {
     const stream = src.pipeThrough(new DecompressionStream("deflate-raw") as unknown as TransformStream<Uint8Array, Uint8Array>);
     const hit = await readBounded(stream.getReader(), sig, (c) => {
@@ -72,17 +68,14 @@ async function inflateRawBounded(comp: Uint8Array, maxEntry: number, rem: number
   }
   return concatBytes(chunks, total);
 }
-
 export class OfficeArchive {
   private totalBytes = 0;
   private constructor(private readonly bytes: Uint8Array, private readonly entries: Map<string, ZipEntry>, private readonly lower: Map<string, ZipEntry>) {}
-
   static open(bytes: Uint8Array): OfficeArchive {
     ok(!hasSig(bytes, 0, [0xd0, 0xcf, 0x11, 0xe0]), "encrypted_or_legacy", MSG.enc);
     ok(bytes.byteLength >= 22 && (hasSig(bytes, 0, [0x50, 0x4b, 0x03, 0x04]) || hasSig(bytes, 0, [0x50, 0x4b, 0x05, 0x06])), "invalid_format", MSG.corrupt);
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const u16 = (o: number) => dv.getUint16(o, true);
-    const u32 = (o: number) => dv.getUint32(o, true);
+    const u16 = (o: number) => dv.getUint16(o, true), u32 = (o: number) => dv.getUint32(o, true);
     let eocd = -1;
     for (let o = bytes.byteLength - 22; o >= Math.max(0, bytes.byteLength - 65_557); o--) {
       if (u32(o) === 0x06054b50 && o + 22 + u16(o + 20) === bytes.byteLength) {
@@ -95,10 +88,7 @@ export class OfficeArchive {
     ok(total !== 0xffff && diskCount !== 0xffff && cdSize !== 0xffffffff && cdOff !== 0xffffffff, "zip_limit", MSG.zip64);
     ok(disk === 0 && cdDisk === 0 && diskCount === total && cdOff + cdSize <= eocd, "invalid_format", MSG.corrupt);
     ok(total <= LIM.entries, "zip_limit", MSG.lim);
-    const dec = new TextDecoder("utf-8", { fatal: false });
-    const entries = new Map<string, ZipEntry>();
-    const lower = new Map<string, ZipEntry>();
-    const spans: [number, number][] = [];
+    const dec = new TextDecoder("utf-8", { fatal: false }), entries = new Map<string, ZipEntry>(), lower = new Map<string, ZipEntry>(), spans: [number, number][] = [];
     let cur = cdOff;
     const cdEnd = cdOff + cdSize;
     for (let i = 0; i < total; i++) {
@@ -114,8 +104,7 @@ export class OfficeArchive {
       if (rawName.endsWith("/") && cSz === 0) continue;
       const path = normPath(rawName);
       ok(path && !entries.has(path) && lOff + 30 <= cdOff && u32(lOff) === 0x04034b50, "invalid_format", MSG.corrupt);
-      const start = lOff + 30 + u16(lOff + 26) + u16(lOff + 28);
-      const end = start + cSz;
+      const start = lOff + 30 + u16(lOff + 26) + u16(lOff + 28), end = start + cSz;
       ok(start >= lOff + 30 && end <= cdOff, "invalid_format", MSG.corrupt);
       const meta: ZipEntry = { path, method: m, start, end };
       entries.set(path, meta);

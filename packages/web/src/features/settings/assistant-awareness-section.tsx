@@ -239,7 +239,6 @@ export function HomeAssistantConfigModal(p: {
   useAbortableResource((sig) => rest.getHomeAssistantMigration(sig), [p.open, s.connected, p.localHost], {
     enabled: Boolean(p.open && p.localHost && !s.connected), onSuccess: setMigration,
   });
-
   useEffect(() => {
     if (!p.open) return;
     setForm({ enabled: true, baseUrl: initUrl, token: "", clearToken: false });
@@ -247,12 +246,10 @@ export function HomeAssistantConfigModal(p: {
     setMigration(s.migration ?? null);
     act.setError(s.enabled && !s.connected && s.error ? redact(s.error) : undefined);
   }, [p.open, initUrl, s.connected, s.enabled, s.error, s.migration]);
-
   const canDeploy = Boolean(
     p.localHost && !s.connected && migration && (migration.dockerAvailable || migration.orbStackAvailable)
     && !migration.containerRunning && !migration.port8123Reachable,
   );
-
   const save = () => {
     if (!p.connected) return;
     void act.run("save", async () => {
@@ -276,7 +273,6 @@ export function HomeAssistantConfigModal(p: {
       },
     });
   };
-
   const deployLocal = () => {
     if (!p.connected) return;
     void act.run("deploy", async () => {
@@ -295,7 +291,6 @@ export function HomeAssistantConfigModal(p: {
       },
     });
   };
-
   const chip = haStatusBadge(s), locked = Boolean(act.busy);
   const editForm = (patch: Partial<typeof form>, clearErr = true) => {
     setForm((c) => ({ ...c, ...patch }));

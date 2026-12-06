@@ -156,13 +156,11 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
       if (net.mounted.current) setNotice(nativePermissionPromptMessage("local-network", out, p.connection.name));
     }, { onError: (_, c) => setNotice(nativePermissionPromptMessage("local-network", "manual", p.connection.name, c instanceof Error ? redactSensitiveText(c.message) : undefined)) });
   };
-
   useEffect(() => {
     void check();
     return () => { gen.current++; };
   }, [p.connection.id, p.connection.revision, p.connected, p.available]);
   useEffect(() => { if (state.phase !== "checking" || notice) statusRef.current?.focus(); }, [state.phase, notice]);
-
   const body = <ConnectionFollowupBody state={state} permissionNotice={notice} statusRef={statusRef} />;
   const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={p.available} localHost={p.localHost} openingSettings={Boolean(net.busy)} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={openNet} />;
   if (p.mode === "modal") {
@@ -180,16 +178,13 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
     </Card>
   );
 }
-
 export const ConnectionFollowup = (props: FollowupProps) => <FollowupView {...props} mode="card" />;
 export const SshFollowupModal = (props: FollowupProps & { open: boolean }) => <FollowupView {...props} mode="modal" />;
-
 const makeCredInput = (kind: CredentialModalKind, ex?: P.ConnectionRecordView): P.ConnectionSetupInput => ({
   id: ex ? `credential-modal-edit-${ex.id}` : "credential-modal-create",
   clientId: "credential-modal", kind: ex?.kind ?? kind, category: "credential",
   ...(ex ? { connectionId: ex.id, expectedRevision: ex.revision } : {}), status: "pending", createdAt: 0,
 });
-
 export function CredentialConfigModal(p: {
   open: boolean; mode: "create" | "edit"; initialKind?: CredentialModalKind;
   existing?: P.ConnectionRecordView; connected: boolean; available: boolean;
@@ -197,8 +192,7 @@ export function CredentialConfigModal(p: {
   onSaved: (saved: P.ConnectionRecordView) => void; onClose: () => void;
 }) {
   useI18n();
-  const sshOk = p.sshSupported !== false;
-  const kinds = sshOk ? MODAL_KINDS : MODAL_KINDS.filter((k) => k !== "ssh");
+  const sshOk = p.sshSupported !== false, kinds = sshOk ? MODAL_KINDS : MODAL_KINDS.filter((k) => k !== "ssh");
   const initKind: CredentialModalKind = !sshOk && (p.initialKind ?? "ssh") === "ssh" ? "account" : (p.initialKind ?? "ssh");
   const effKind: CredentialModalKind = p.existing && MODAL_KINDS.includes(p.existing.kind as CredentialModalKind) ? (p.existing.kind as CredentialModalKind) : initKind;
   const input = makeCredInput(effKind, p.existing);
@@ -207,7 +201,6 @@ export function CredentialConfigModal(p: {
   const [followup, setFollowup] = useState<P.ConnectionRecordView | null>(null);
   const act = useKeyedAction();
   const ops = useDraftFields(setDraft, draft, () => act.setError(undefined));
-
   useEffect(() => {
     if (!p.open) return;
     const next = createConnectionDraft(makeCredInput(effKind, p.existing), p.existing);
@@ -217,7 +210,6 @@ export function CredentialConfigModal(p: {
     setFollowup(null);
   }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision]);
   useEffect(() => { if (!p.connected || !p.available) setDraft(clearConnectionDraftSecrets); }, [p.connected, p.available]);
-
   if (followup) {
     return (
       <SshFollowupModal
@@ -227,9 +219,7 @@ export function CredentialConfigModal(p: {
       />
     );
   }
-
-  const busy = Boolean(act.busy);
-  const off = !p.connected || !p.available || busy;
+  const busy = Boolean(act.busy), off = !p.connected || !p.available || busy;
   const submit = () => {
     if (off) return;
     void act.run("save", async () => {
@@ -241,7 +231,6 @@ export function CredentialConfigModal(p: {
       else p.onClose();
     }, { onError: (_, c) => act.setError(safeConnectionInputError(c, draft)) });
   };
-
   const title = p.mode === "edit"
     ? t(`编辑${p.existing?.name ? `「${p.existing.name}」` : "凭据"}`, p.existing?.name ? `Edit “${p.existing.name}”` : "Edit credentials")
     : draft.kind === "ssh" ? t("添加 SSH 凭据", "Add SSH credentials") : t("添加凭据", "Add credentials");

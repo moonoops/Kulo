@@ -113,36 +113,25 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
   const [testError, setTestError] = useState<{ planId: string; revision?: number; message: string }>();
   const [remove, setRemove] = useState<SearchPlanView>();
   const ed = useSettingsBlockDraft<SearchPlanDraft | null, SearchSnapshot>({
-    serverRevision: snapshot?.revision ?? 0,
-    serverValue: null,
-    onDirtyChange,
-    equals: (a) => !searchPlanDraftDirty(a ?? undefined),
-    extract: (next) => ({ revision: next.revision, value: null }),
-    reload: () => kuloRest.getSearch(),
-    save: async (_rev, d) => ({ settings: await kuloRest.saveSearchPlan(searchPlanInput(d!)) }),
+    serverRevision: snapshot?.revision ?? 0, serverValue: null, onDirtyChange,
+    equals: (a) => !searchPlanDraftDirty(a ?? undefined), extract: (next) => ({ revision: next.revision, value: null }),
+    reload: () => kuloRest.getSearch(), save: async (_rev, d) => ({ settings: await kuloRest.saveSearchPlan(searchPlanInput(d!)) }),
     onSettingsUpdated: (next) => {
       accept(next);
       setTestError(undefined);
       onRefresh();
     },
   });
-
-  const draft = ed.draft;
-  const draftDirty = searchPlanDraftDirty(draft ?? undefined);
-  const anyBusy = Boolean(act.busy) || ed.busy;
-  const blocked = !connected || disabled || anyBusy;
+  const draft = ed.draft, draftDirty = searchPlanDraftDirty(draft ?? undefined);
+  const anyBusy = Boolean(act.busy) || ed.busy, blocked = !connected || disabled || anyBusy;
   useSettingsPending(ed.saving || Boolean(act.busy?.startsWith("toggle:")));
-
-  const closeEd = () => {
-    ed.setDraft(null);
+  const resetEd = (next: SearchPlanDraft | null) => {
+    ed.setDraft(next);
     ed.setError(null);
     ed.setConflict(false);
   };
-  const openEd = (plan?: SearchPlanView) => {
-    ed.setDraft(searchPlanDraft(plan));
-    ed.setError(null);
-    ed.setConflict(false);
-  };
+  const closeEd = () => resetEd(null);
+  const openEd = (plan?: SearchPlanView) => resetEd(searchPlanDraft(plan));
   const mutate = (op: string, work: () => Promise<SearchSnapshot>, onDone?: () => void, onErr?: (m: string, c: unknown) => void) => {
     if (blocked) return;
     runSnap(act, accept, onRefresh, op, work, {
@@ -160,10 +149,7 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
   };
   const save = () => {
     if (!draft || blocked) return;
-    if (!draft.name.trim()) {
-      ed.setError(t("请输入方案名称。", "Enter a plan name."));
-      return;
-    }
+    if (!draft.name.trim()) return ed.setError(t("请输入方案名称。", "Enter a plan name."));
     void ed.saveDraft(draft);
   };
   const reloadDraft = async () => {

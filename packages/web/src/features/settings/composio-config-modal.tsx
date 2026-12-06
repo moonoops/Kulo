@@ -118,13 +118,11 @@ export function ComposioAppsModal(p: {
     (sig) => composioApi.listAccounts(p.connection!.id, sig), [p.connection?.id],
     { enabled: Boolean(p.open && p.connection), keepPreviousOnReload: false, fallbackError: t("加载已授权应用失败", "Failed to load connected apps") },
   );
-
   useEffect(() => {
     if (p.open && p.connection) return;
     setSt({ slug: "", link: null });
     act.setError(undefined);
   }, [p.open, p.connection?.id]);
-
   const accounts = data?.accounts ?? [];
   const quick = useMemo(() => {
     const scope = data?.allowedToolkits?.length ? data.allowedToolkits : p.connection?.mcpAllowedToolkits ?? [];
@@ -132,7 +130,6 @@ export function ComposioAppsModal(p: {
     const allow = new Set(scope);
     return QUICK.filter(([slug]) => allow.has(slug));
   }, [data?.allowedToolkits, p.connection?.mcpAllowedToolkits]);
-
   const busy = Boolean(act.busy), err = act.error ?? loadErr, trimmedSlug = st.slug.trim().toLowerCase();
   const connect = (raw: string) => {
     const slug = raw.trim().toLowerCase();
@@ -233,7 +230,6 @@ export function McpOAuthModal(p: {
       if (next.status === "pending" && next.authorizationUrl) safeOpen(next.authorizationUrl);
     });
   };
-
   useEffect(() => {
     if (!p.open || !p.connection) {
       refs.started = null;
@@ -247,13 +243,11 @@ export function McpOAuthModal(p: {
     refs.completed = null;
     start(p.connection);
   }, [p.open, p.connection?.id, force]);
-
   useEffect(() => {
     if (!p.open || session?.status !== "completed" || refs.completed === session.sessionId) return;
     refs.completed = session.sessionId;
     p.onCompleted(session.connection);
   }, [p.open, session?.sessionId, session?.status, session?.connection, p.onCompleted]);
-
   const active = session?.status === "pending" || session?.status === "authorized";
   usePolling(async () => {
     if (!session) return;
@@ -262,7 +256,6 @@ export function McpOAuthModal(p: {
       setSt((c) => ({ ...c, session: next }));
     } catch { /* transient */ }
   }, 900, { enabled: Boolean(p.open && active), pauseWhenHidden: false });
-
   const close = async () => {
     if (starting) return;
     if (session && active) {
@@ -270,7 +263,6 @@ export function McpOAuthModal(p: {
     }
     p.onClose();
   };
-
   const completeManual = () => {
     const pasted = redirect.trim();
     if (!session || !pasted) return;

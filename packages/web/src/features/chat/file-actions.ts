@@ -100,11 +100,7 @@ export async function readBounded(
     await reader.cancel().catch(() => {});
     throw e;
   } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // released
-    }
+    try { reader.releaseLock(); } catch {}
   }
 }
 
@@ -157,26 +153,17 @@ export async function fetchAuthFile(url: string, opts?: { signal?: AbortSignal; 
   });
   if (res.ok) return res;
   let msg = tr(`文件读取失败（${res.status}）`, `Unable to read file (${res.status})`);
-  if (!opts?.head) {
-    try {
-      msg = (JSON.parse(await res.text()) as { error?: string }).error || msg;
-    } catch {
-      // non-JSON
-    }
-  }
+  if (!opts?.head) try { msg = (JSON.parse(await res.text()) as { error?: string }).error || msg; } catch {}
   throw new Error(msg);
 }
-
 export const readFileAsset = (assetId: string, sig?: AbortSignal, preview = false) =>
   fetchAuthFile(`${fileAssetUrl(assetId)}${preview ? "/preview" : ""}`, { signal: sig, head: preview });
-
 export async function prepareHtmlPreview(assetId: string, sig?: AbortSignal): Promise<string> {
   await ensureMediaSession();
   sig?.throwIfAborted();
   await readFileAsset(assetId, sig, true);
   return `${fileAssetUrl(assetId)}/preview`;
 }
-
 export async function downloadFileAsset(asset: ChatAttachment, sig?: AbortSignal): Promise<void> {
   const desktop = desktopFileBridge();
   if (desktop) return void (await desktop.saveFile(asset.id));
@@ -184,7 +171,6 @@ export async function downloadFileAsset(asset: ChatAttachment, sig?: AbortSignal
   sig?.throwIfAborted();
   downloadBlob(blob, asset.name);
 }
-
 export async function openFileInDefaultApp(assetId: string, sig?: AbortSignal): Promise<void> {
   fileAssetUrl(assetId);
   sig?.throwIfAborted();
@@ -192,7 +178,6 @@ export async function openFileInDefaultApp(assetId: string, sig?: AbortSignal): 
   if (!desktop) throw new Error(tr("请下载文件后用默认应用打开", "Download the file to open it in your default app"));
   await desktop.openFile(assetId, "default");
 }
-
 export async function openHtmlInBrowser(assetId: string, sig?: AbortSignal): Promise<void> {
   const desktop = desktopFileBridge();
   if (desktop) return void (await desktop.openFile(assetId, "browser"));

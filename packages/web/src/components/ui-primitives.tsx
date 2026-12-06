@@ -15,11 +15,11 @@ export type FieldVariant = "primary" | "secondary";
 export interface AppModalProps {
   open: boolean; onClose: () => void; title: ReactNode; ariaLabel?: string; titleAddon?: ReactNode;
   headerAction?: ReactNode; hideCloseButton?: boolean; closeLabel?: string;
-  size?: "xs" | "sm" | "md" | "lg" | "full"; placement?: "auto" | "top" | "center" | "bottom";
+  size?: "xs" | "sm" | "md" | "lg" | "full" | "cover"; placement?: "auto" | "top" | "center" | "bottom";
   scroll?: "inside" | "outside"; busy?: boolean; dismissable?: boolean; isDirty?: boolean;
   confirmDiscardWhenDirty?: boolean; discardTitle?: string; discardDescription?: ReactNode;
   discardConfirmLabel?: string; discardCancelLabel?: string; returnFocusTo?: RefObject<HTMLElement | null>;
-  dialogClassName?: string; bodyClassName?: string; footerClassName?: string; footer?: ReactNode; children: ReactNode;
+  dialogClassName?: string; dialogOverlay?: string; bodyClassName?: string; footerClassName?: string; footer?: ReactNode; children: ReactNode;
 }
 
 export function AppModal(p: AppModalProps) {
@@ -27,7 +27,7 @@ export function AppModal(p: AppModalProps) {
     open, onClose, title, ariaLabel, titleAddon, headerAction, hideCloseButton = false, closeLabel,
     size = "md", placement = "center", scroll = "inside", busy = false, dismissable = true,
     isDirty = false, confirmDiscardWhenDirty = false, discardTitle, discardDescription,
-    discardConfirmLabel, discardCancelLabel, returnFocusTo, dialogClassName, bodyClassName, footerClassName, footer, children,
+    discardConfirmLabel, discardCancelLabel, returnFocusTo, dialogClassName, dialogOverlay, bodyClassName, footerClassName, footer, children,
   } = p;
   const { t } = useI18n();
   const [discardOpen, setDiscardOpen] = useState(false);
@@ -49,27 +49,23 @@ export function AppModal(p: AppModalProps) {
     if (!target || typeof document === "undefined") return;
     const restore = () => {
       const active = document.activeElement;
-      if ((active === null || active === document.body) && target.isConnected && !("disabled" in target && target.disabled)) {
-        target.focus({ preventScroll: true });
-      }
+      if ((active === null || active === document.body) && target.isConnected && !("disabled" in target && target.disabled)) target.focus({ preventScroll: true });
     };
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
     else restore();
   }, [open, returnFocusTo]);
-
   const requestClose = useCallback(() => {
     if (busy) return;
     if (confirmDiscardWhenDirty && isDirty) return setDiscardOpen(true);
     onClose();
   }, [busy, confirmDiscardWhenDirty, isDirty, onClose]);
-
   const canDismiss = !busy && dismissable;
   return (
     <>
       <Modal isOpen={open} onOpenChange={(next) => { if (!next) requestClose(); }}>
         <Modal.Backdrop isDismissable={canDismiss} isKeyboardDismissDisabled={!canDismiss}>
           <Modal.Container placement={placement} size={size} scroll={scroll}>
-            <Modal.Dialog aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)} className={dialogClassName}>
+            <Modal.Dialog aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)} className={dialogClassName} data-kulo-overlay={dialogOverlay}>
               <Modal.Header className="flex flex-row items-center justify-between gap-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2"><Modal.Heading>{title}</Modal.Heading>{titleAddon}</div>
                 {(headerAction || !hideCloseButton) && (
@@ -289,8 +285,7 @@ export interface SecretFieldProps {
 export function SecretField(p: SecretFieldProps) {
   const { hasSaved = false, cleared = false, onClear, onUndoClear, multiline = false, isDisabled = false, isReadOnly = false } = p;
   const { t } = useI18n();
-  const placeholder = cleared
-    ? (p.clearedPlaceholder ?? t("将在保存后清除", "Will clear on save"))
+  const placeholder = cleared ? (p.clearedPlaceholder ?? t("将在保存后清除", "Will clear on save"))
     : hasSaved ? (p.savedPlaceholder ?? t("已保存，留空保留", "Saved; leave blank to keep")) : p.placeholder;
   const field = (
     <FormField
@@ -312,12 +307,10 @@ export function SecretField(p: SecretFieldProps) {
     </div>
   );
 }
-
 export interface StatusAlertProps {
   status?: "default" | "accent" | "success" | "warning" | "danger";
   title?: ReactNode; children?: ReactNode; action?: ReactNode; role?: "alert" | "status"; className?: string;
 }
-
 export function StatusAlert({ status = "default", title, children, action, role, className }: StatusAlertProps) {
   return (
     <Alert status={status} role={role ?? (status === "danger" || status === "warning" ? "alert" : undefined)} className={className}>
@@ -327,13 +320,11 @@ export function StatusAlert({ status = "default", title, children, action, role,
     </Alert>
   );
 }
-
 export interface SettingsTableProps {
   ariaLabel: string; columns: ComponentProps<typeof Table.Header>["children"];
   children: ComponentProps<typeof Table.Body>["children"];
   variant?: FieldVariant; wide?: boolean; busy?: boolean; emptyState?: ReactNode; className?: string; contentClassName?: string;
 }
-
 export function SettingsTable({ ariaLabel, columns, children, variant = "secondary", wide = false, busy, emptyState, className, contentClassName }: SettingsTableProps) {
   return (
     <Table variant={variant === "primary" ? "primary" : "secondary"} aria-busy={busy} className={className ? `kulo-settings-table ${className}` : "kulo-settings-table"}>

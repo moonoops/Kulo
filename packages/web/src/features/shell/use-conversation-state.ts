@@ -220,24 +220,19 @@ export function useConversationState(
       if (sel) hub.selectTopic(topic.id);
     },
   }), [scope, hub.selectTopic, setTopics]);
-
   const localTopics = useSyncExternalStore(topicDrafts.subscribe, topicDrafts.getSnapshot, topicDrafts.getSnapshot);
   const activeId = localTopics.selected?.id ?? hub.activeTopicId;
   const topics = useMemo(() => [...localTopics.topics, ...persistedTopics], [localTopics.topics, persistedTopics]);
   rt.current.topics = topics;
-
   const activeTopic = localTopics.selected ?? topics.find((i) => i.id === activeId) ?? topics.find((i) => i.master) ?? topics[0];
-  const convId = topics.find((i) => i.id === activeId)?.conversationId;
-  const rootConvId = topics.find((i) => i.id === "root")?.conversationId;
+  const convId = topics.find((i) => i.id === activeId)?.conversationId, rootConvId = topics.find((i) => i.id === "root")?.conversationId;
   const mainTitle = t(`${sh.agentName} · 主会话`, `${sh.agentName} · Main chat`);
   const activeTitle = activeTopic?.master ? mainTitle : activeTopic?.title || t(`与 ${sh.agentName} 对话`, `Chat with ${sh.agentName}`);
-
   const historyWin = !localTopics.selected && nav.win?.topicId === activeId && (nav.win.conversationId === undefined || convId === undefined || nav.win.conversationId === convId) ? nav.win : undefined;
   const viewingHistory = Boolean(historyWin);
   const serverMsgs = localTopics.selected ? [] : historyWin ? historyWin.messages : hub.messages;
   const live: LiveStreamState = localTopics.selected ? { busy: false, activeTools: [], queuedCount: 0 } : hub.live;
   const canLoadHistory = !localTopics.selected && (historyWin ? historyWin.hasMore : hub.canLoadHistory);
-
   const selectTopic = useCallback((id: string) => {
     clearNav();
     if (topicDrafts.isLocal(id)) topicDrafts.select(id);
@@ -250,7 +245,6 @@ export function useConversationState(
     const resolved = key.startsWith("topic:") && sc === scope ? composerDraftKey(topicDrafts.draftTopicId(key.slice(6))) : key;
     return sc && sc !== rt.current.firstScope ? `scope:${sc}:${resolved}` : resolved;
   }, [scope, topicDrafts]);
-
   const pendingSubs = useMemo(() => outboxSubmissions(outbox), [outbox]);
   const messages = useMemo(() => mergeChatSubmissions(serverMsgs, viewingHistory ? [] : pendingSubs, activeId, convId), [serverMsgs, pendingSubs, activeId, convId, viewingHistory]);
   const timeline = useMemo(() => splitChatTimeline(messages), [messages]);
@@ -258,7 +252,6 @@ export function useConversationState(
   const lastPausedId = timeline.pending.findLast((i) => i.delivery === "paused")?.id;
   const turns = useMemo(() => buildConversationTurns(messages), [messages, sh.language]);
   const statusNow = useDeliveryStatusClock(pendingSubs, connected);
-
   useEffect(() => {
     const ids = consumedOutboxReceipts(outbox, serverMsgs, activeId, convId);
     if (ids.length) void hub.removeAcceptedWs(ids, outbox[0]!.scope).catch(toastErr("无法保存消息确认", "Could not save the message receipt"));
@@ -269,12 +262,9 @@ export function useConversationState(
     if (topics.length && topicDrafts.pruneMissingProjects(projIds)) selectTopic("root");
     if (!topicDrafts.isLocal(activeId) && topics.length && !topics.some((i) => i.id === activeId && !i.deletedAt)) selectTopic("root");
   }, [activeId, projects, topics, selectTopic, topicDrafts]);
-
-  const convDraftKey = composerDraftKey(activeId, pid);
-  const draftKey = scopedKey(convDraftKey);
+  const convDraftKey = composerDraftKey(activeId, pid), draftKey = scopedKey(convDraftKey);
   rt.current.draftKey = draftKey;
-  const draft = rt.current.drafts[draftKey] ?? "";
-  const reply = replyDrafts[draftKey];
+  const draft = rt.current.drafts[draftKey] ?? "", reply = replyDrafts[draftKey];
   const setReply = useCallback((r: ChatReplyReference | undefined) => {
     editRevRef.current++;
     setReplyDrafts((c) => ({ ...c, [rt.current.draftKey]: r }));
@@ -569,15 +559,12 @@ export function useConversationState(
     try {
       await targetDevice.waitForPendingTargetDevice(activeId);
       await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...rootPayload });
-    } catch (e) {
-      setActionError(errMsg(e, "重试请求失败", "Could not retry the request"));
-    } finally {
-      setRetryingTurn(false);
     }
+    catch (e) { setActionError(errMsg(e, "重试请求失败", "Could not retry the request")); }
+    finally { setRetryingTurn(false); }
   };
   const abort = () => {
-    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...rootPayload })
-      .catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
+    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...rootPayload }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
     focusComposerIfUnblocked(composerRef);
   };
   const adjustCard = useCallback((card: UiCardSnapshot, values: UiValues) => {

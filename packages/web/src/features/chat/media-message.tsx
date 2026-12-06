@@ -19,22 +19,19 @@ const RATES = ["0.5", "0.75", "1", "1.25", "1.5", "2"];
 export function pauseOtherMedia(current?: HTMLMediaElement): void {
   for (const m of active) if (m !== current && !m.paused) m.pause();
 }
-
 export function registerMedia(m: HTMLMediaElement, key?: string): () => void {
   active.add(m);
   const save = () => {
     if (!key || (m.readyState < 1 && !m.ended)) return;
     positions.delete(key);
-    const t = m.currentTime;
-    const d = m.duration;
+    const t = m.currentTime, d = m.duration;
     if (m.ended || !Number.isFinite(t) || t <= 0 || (Number.isFinite(d) && t >= d)) return;
     positions.set(key, t);
     if (positions.size > 128) positions.delete(positions.keys().next().value!);
   };
   const restore = () => {
     if (!key || m.readyState < 1) return;
-    const pos = positions.get(key) ?? 0;
-    const d = m.duration;
+    const pos = positions.get(key) ?? 0, d = m.duration;
     m.currentTime = Number.isFinite(d) && d > 0 ? Math.min(pos, Math.max(0, d - 0.05)) : pos;
   };
   const unbind = key ? listenAll([[m, "loadedmetadata", restore, true], [m, "timeupdate", save], [m, "pause", save], [m, "ended", save]]) : undefined;
@@ -51,23 +48,17 @@ export function registerMedia(m: HTMLMediaElement, key?: string): () => void {
     }
   };
 }
-
 export function formatMediaTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "0:00";
-  const t = Math.floor(sec);
-  const h = Math.floor(t / 3600);
-  const m = Math.floor(t / 60);
-  const s = String(t % 60).padStart(2, "0");
+  const t = Math.floor(sec), h = Math.floor(t / 3600), m = Math.floor(t / 60), s = String(t % 60).padStart(2, "0");
   return h ? `${h}:${String(m % 60).padStart(2, "0")}:${s}` : `${m}:${s}`;
 }
-
 export function handleArrowSeek(e: { key: string; preventDefault(): void }, time: number, seek: (next: number) => void): boolean {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return false;
   e.preventDefault();
   seek(time + (e.key === "ArrowRight" ? 5 : -5));
   return true;
 }
-
 export const MediaSlider = ({ label, max = 1, step, value, onChange, disabled, className }: {
   label: string; max?: number; step: number; value: number; onChange: (v: number | number[]) => void; disabled?: boolean; className?: string;
 }) => (
@@ -75,30 +66,24 @@ export const MediaSlider = ({ label, max = 1, step, value, onChange, disabled, c
     <Slider.Track><Slider.Fill /><Slider.Thumb /></Slider.Track>
   </Slider>
 );
-
 export const DownloadLink = ({ href, download, className, label }: { href: string; download?: string; className: string; label: string }) => (
   <Link href={href} download={download} target="_blank" rel="noopener noreferrer" className={className}>{label}</Link>
 );
-
 export interface MediaPlaybackState {
   loaded: boolean; playing: boolean; buffering: boolean; time: number;
   nativeDuration?: number; width: number; height: number; error?: string; errorKind: "media" | "action";
 }
-
 export function useMediaPlayback<T extends HTMLMediaElement>(
-  asset: Pick<ChatAttachment, "id" | "url" | "width" | "height">,
-  convKey: string | undefined,
+  asset: Pick<ChatAttachment, "id" | "url" | "width" | "height">, convKey: string | undefined,
   opts: { localPreview?: boolean; notAllowedMsg: string; loadErrorMsg: string },
 ) {
   const source = safeContentUrl(resolveAssetUrl(asset.url), opts.localPreview ?? false);
   const key = JSON.stringify([convKey ?? "", asset.id, source]);
-  const mediaRef = useRef<T>(null);
-  const req = useRef(0);
+  const mediaRef = useRef<T>(null), req = useRef(0);
   const init = (): MediaPlaybackState => ({ loaded: false, playing: false, buffering: false, time: 0, width: asset.width ?? 0, height: asset.height ?? 0, errorKind: "media" });
   const [pb, setPb] = useState(init);
   const patchPb = (p: Partial<MediaPlaybackState>) => setPb((c) => ({ ...c, ...p }));
   const stop = () => patchPb({ playing: false, buffering: false });
-
   useLayoutEffect(() => {
     req.current++;
     setPb(init());
@@ -112,16 +97,14 @@ export function useMediaPlayback<T extends HTMLMediaElement>(
       release();
     };
   }, [key]);
-
   const play = async () => {
     const m = mediaRef.current;
     if (!m || !source) return;
     const ticket = ++req.current;
     patchPb({ error: undefined, buffering: m.readyState < 3 });
     pauseOtherMedia(m);
-    try {
-      await m.play();
-    } catch (e) {
+    try { await m.play(); }
+    catch (e) {
       if (ticket !== req.current || (e instanceof DOMException && e.name === "AbortError" && m.paused)) return;
       patchPb({ playing: false, buffering: false, errorKind: "media", error: e instanceof DOMException && e.name === "NotAllowedError" ? opts.notAllowedMsg : opts.loadErrorMsg });
     }
@@ -135,8 +118,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>(
     stop();
   };
   const seek = (v: number | number[], fallbackEnd = 0) => {
-    const m = mediaRef.current;
-    const end = m && Number.isFinite(m.duration) && m.duration > 0 ? m.duration : fallbackEnd;
+    const m = mediaRef.current, end = m && Number.isFinite(m.duration) && m.duration > 0 ? m.duration : fallbackEnd;
     if (!m || !pb.loaded || end <= 0) return;
     const next = Math.min(end, Math.max(0, Array.isArray(v) ? v[0]! : v));
     m.currentTime = next;

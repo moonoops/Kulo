@@ -9,7 +9,7 @@ import { formatRedactedError, usePolling } from "../../lib/async-hooks";
 import { AppleHealthProfileSection, AppleHealthTrainingSection } from "./apple-health-profile-section";
 import * as api from "./health-api";
 import { SettingsList } from "./settings-layout";
-import { cellCls, colCls, focusLater, is409, onFilePick, parseI18nMap, trMap } from "./settings-shared-utils";
+import { focusLater, is409, onFilePick, parseI18nMap, TableCols, td, trMap } from "./settings-shared-utils";
 
 type HealthTab = "overview" | "profile" | "training";
 type Confirm = { kind: "clear"; epoch: number } | { kind: "remove"; src: P.AppleHealthSourceSummary } | { kind: "checkin"; item: P.MainCheckin };
@@ -58,7 +58,6 @@ function syncBadge(s: api.AppleHealthOwnerStatusView, ext: P.AppleHealthExtConfi
   if (!s.sources.length && s.lastSyncedAt === undefined) return { color: "default" as const, label: t("未配对", "Unpaired") };
   return { color: "success" as const, label: t("已同步", "Synced") };
 }
-
 function scheduleLabel(s: P.MainCheckinScheduleSpec): string {
   if (s.kind === "interval") {
     const n = s.everySeconds;
@@ -70,7 +69,6 @@ function scheduleLabel(s: P.MainCheckinScheduleSpec): string {
   const days = s.daysOfWeek.map((d) => t(zh[d]!, en[d]!)).join(t("、", ", "));
   return t(`每周 ${days} ${tm}`, `Weekly ${days} ${tm}`);
 }
-
 function errText(c: unknown): string {
   if (api.isHealthOwnerError(c)) return api.healthOwnerErrorMessage();
   if (c instanceof KuloApiError) {
@@ -81,11 +79,9 @@ function errText(c: unknown): string {
   }
   return formatRedactedError(c, t("无法访问 Apple 健康", "Apple Health is unavailable"));
 }
-
 function summaryLine(s: api.AppleHealthSummaryPreview, date: string, locale: string): string | null {
   const fmt = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
-  const steps = s.dailyMetrics.find((r) => r.metric === "steps")?.sum;
-  const hr = s.dailyMetrics.find((r) => r.metric === "resting_heart_rate_bpm");
+  const steps = s.dailyMetrics.find((r) => r.metric === "steps")?.sum, hr = s.dailyMetrics.find((r) => r.metric === "resting_heart_rate_bpm");
   const rhr = hr?.avg ?? hr?.latest, sleep = s.sleepNights[0]?.totalAsleepSec;
   const parts = [
     steps != null && t(`${fmt.format(steps)} 步`, `${fmt.format(steps)} steps`),
@@ -95,7 +91,6 @@ function summaryLine(s: api.AppleHealthSummaryPreview, date: string, locale: str
   ].filter(Boolean);
   return parts.length ? `${date} · ${parts.join(" · ")}` : null;
 }
-
 function HealthRow(p: { title: string; titleCls?: string; chip: string; color?: ChipProps["color"]; sub?: ReactNode; actions: ReactNode }) {
   return (
     <div className="kulo-settings-list-row flex-wrap justify-between">
@@ -110,23 +105,14 @@ function HealthRow(p: { title: string; titleCls?: string; chip: string; color?: 
     </div>
   );
 }
-
 const toggleIn = <T,>(all: readonly T[], cur: readonly T[], item: T, on: boolean) => all.filter((c) => (c === item ? on : cur.includes(c)));
-
 export function AppleHealthConfigModal({ open, connected, onClose }: { open: boolean; connected: boolean; onClose: () => void }) {
   const { locale } = useI18n();
-  const [tab, setTab] = useState<HealthTab>("overview");
-  const [data, setData] = useState<Loaded>(EMPTY);
-  const [reload, setReload] = useState(0);
-  const [readErr, setReadErr] = useState<string>();
-  const [actErr, setActErr] = useState<string>();
-  const [confirm, setConfirm] = useState<Confirm>();
+  const [tab, setTab] = useState<HealthTab>("overview"), [data, setData] = useState<Loaded>(EMPTY), [reload, setReload] = useState(0);
+  const [readErr, setReadErr] = useState<string>(), [actErr, setActErr] = useState<string>(), [confirm, setConfirm] = useState<Confirm>();
   const [pending, setPending] = useState<"config" | "upload" | "delete">();
-  const activeRead = useRef<AbortController | null>(null);
-  const refresh = useRef(false), mutating = useRef(false);
-  const fileRef = useRef<HTMLInputElement>(null);
-  const retFocus = useRef<HTMLElement>(null), closeRef = useRef<HTMLButtonElement>(null);
-
+  const activeRead = useRef<AbortController | null>(null), refresh = useRef(false), mutating = useRef(false);
+  const fileRef = useRef<HTMLInputElement>(null), retFocus = useRef<HTMLElement>(null), closeRef = useRef<HTMLButtonElement>(null);
   const { status, ext, coverage, checkins, summary, job, reading } = data;
   const liveJob = job?.status === "running" || job?.status === "queued" ? job.jobId : undefined;
   const patch = (p: Partial<Loaded> | ((c: Loaded) => Loaded)) => setData((c) => (typeof p === "function" ? p(c) : { ...c, ...p }));
@@ -316,14 +302,14 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
       <FoldSection title={t("指标覆盖诊断", "Metrics coverage")}>
         <SettingsTable
           ariaLabel={t("指标覆盖诊断", "Metrics coverage")}
-          columns={
-            <>
-              <Table.Column id="metric" isRowHeader className={colCls("primary")}>{t("指标", "Metric")}</Table.Column>
-              <Table.Column id="status" className={colCls("status")}>{t("状态", "Status")}</Table.Column>
-              <Table.Column id="recent30d" className={colCls("meta")}>{t("近 30 天覆盖", "30-day coverage")}</Table.Column>
-              <Table.Column id="lastDate" className={colCls("meta")}>{t("最近数据日", "Latest date")}</Table.Column>
-            </>
-          }
+          columns={(
+            <TableCols cols={[
+              ["metric", t("指标", "Metric"), "primary", true],
+              ["status", t("状态", "Status"), "status"],
+              ["recent30d", t("近 30 天覆盖", "30-day coverage"), "meta"],
+              ["lastDate", t("最近数据日", "Latest date"), "meta"],
+            ]} />
+          )}
           emptyState={
             <div className="kulo-table-empty-state" role="status">
               {reading ? <Spinner size="sm" aria-label={t("读取指标覆盖", "Loading coverage")} /> : coverage ? t("暂无覆盖数据", "No coverage data yet") : t("指标覆盖不可用", "Coverage unavailable")}
@@ -334,10 +320,10 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
             const name = trMap(METRICS, item.metric), [zh, en, color] = COV_STATE[item.status];
             return (
               <Table.Row key={item.metric} id={item.metric} textValue={name}>
-                <Table.Cell className={cellCls("primary")}>{name}</Table.Cell>
-                <Table.Cell className={cellCls("status")}><Chip size="sm" variant="soft" color={color}>{t(zh, en)}</Chip></Table.Cell>
-                <Table.Cell className={`${cellCls("meta")} tabular-nums`}>{item.recent30dDays === undefined ? "—" : t(`${item.recent30dDays} 天`, `${item.recent30dDays} d`)}</Table.Cell>
-                <Table.Cell className={`${cellCls("meta")} tabular-nums`}>{item.lastSampleDate ?? "—"}</Table.Cell>
+                {td("primary", name)}
+                {td("status", <Chip size="sm" variant="soft" color={color}>{t(zh, en)}</Chip>)}
+                {td("meta tabular-nums", item.recent30dDays === undefined ? "—" : t(`${item.recent30dDays} 天`, `${item.recent30dDays} d`))}
+                {td("meta tabular-nums", item.lastSampleDate ?? "—")}
               </Table.Row>
             );
           })}

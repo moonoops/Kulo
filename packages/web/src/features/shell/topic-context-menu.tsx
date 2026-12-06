@@ -7,7 +7,7 @@ import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useAbortableResource, useAsyncAction } from "../../lib/async-hooks";
-import { builtinMemoryApi } from "../settings/builtin-memory-api";
+import { builtinMemoryApi } from "../settings/builtin-memory-section";
 
 export function formatContextTokens(tokens: number | undefined): string {
   if (tokens === undefined || !Number.isFinite(tokens) || tokens < 0) return "";

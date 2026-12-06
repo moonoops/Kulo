@@ -421,14 +421,12 @@ export function useKuloHubConnection() {
       lc.gotSettings = true;
       clearTimeout(settingsFallback);
     };
-
     const connect = async () => {
       if (lc.closed || lc.connecting || r.ws) return;
       if (!navigator.onLine) return scheduleReconnect();
       lc.connecting = true;
-      try {
-        await ensureMediaSession(true);
-      } catch (e) {
+      try { await ensureMediaSession(true); }
+      catch (e) {
         lc.connecting = false;
         if (!lc.closed) {
           ops.patch({ globalError: errMsg(e, "媒体连接未就绪", "The media connection is not ready") });
@@ -438,12 +436,9 @@ export function useKuloHubConnection() {
       }
       lc.connecting = false;
       if (lc.closed) return;
-      const proto = window.location.protocol === "https:" ? "wss" : "ws";
-      const token = getAuthTokenFromUrl();
-      const initVer = r.selVer;
+      const proto = window.location.protocol === "https:" ? "wss" : "ws", token = getAuthTokenFromUrl(), initVer = r.selVer;
       const params = new URLSearchParams({ ticketDeltas: "1", selectionVersion: String(initVer), ...(token ? { token } : {}), ...(r.topic ? { topic: r.topic } : {}) });
-      const ws = new WebSocket(`${proto}://${window.location.host}/ws/client?${params}`);
-      const sock: SockState = { versioned: false, ping: false, tickets: [], resyncing: false };
+      const ws = new WebSocket(`${proto}://${window.location.host}/ws/client?${params}`), sock: SockState = { versioned: false, ping: false, tickets: [], resyncing: false };
       r.ws = ws;
       lc.sock = sock;
       lc.opening = setTimeout(() => void (r.ws === ws && disconnect(t("连接中枢超时，正在重试", "The Hub connection timed out. Retrying"))), 10_000);
@@ -471,15 +466,11 @@ export function useKuloHubConnection() {
       ws.onmessage = (ev) => {
         if (lc.closed || r.ws !== ws) return;
         lc.lastReceivedAt = Date.now();
-        try {
-          dispatchHubWsMessage(JSON.parse(String(ev.data)) as IncomingHubMsg, ctx);
-        } catch (e) {
-          ops.patch({ globalError: errMsg(e, "中枢消息无效", "Invalid Hub message") });
-        }
+        try { dispatchHubWsMessage(JSON.parse(String(ev.data)) as IncomingHubMsg, ctx); }
+        catch (e) { ops.patch({ globalError: errMsg(e, "中枢消息无效", "Invalid Hub message") }); }
       };
       ws.onclose = () => void (!lc.closed && r.ws === ws && disconnect(t("发送过程中连接中断", "The connection was interrupted while sending")));
     };
-
     void connect();
     listen(window, "online", () => {
       clearTimeout(lc.retry);
@@ -488,8 +479,7 @@ export function useKuloHubConnection() {
     });
     listen(window, "offline", () => disconnect(t("网络已断开，待发内容已保留", "The network disconnected. Pending content has been kept")));
     every(20_000, () => {
-      const ws = r.ws;
-      const idle = Date.now() - lc.lastReceivedAt;
+      const ws = r.ws, idle = Date.now() - lc.lastReceivedAt;
       if (ws?.readyState !== WebSocket.OPEN || idle < 20_000) return;
       if (r.ready !== ws) {
         if (idle >= 30_000) disconnect(t("等待中枢会话超时，正在重新连接", "Timed out waiting for the Hub session. Reconnecting"));
@@ -499,7 +489,6 @@ export function useKuloHubConnection() {
         .catch(() => void (!lc.closed && r.ws === ws && disconnect(t("中枢连接无响应，正在重新连接", "The Hub connection is unresponsive. Reconnecting"))));
     });
     every(60_000, () => void ensureMediaSession().catch((e: unknown) => void (!lc.closed && ops.patch({ globalError: errMsg(e, "媒体连接已过期", "The media connection has expired") }))));
-
     return () => {
       lc.closed = true;
       ops.cancelLive();

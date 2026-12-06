@@ -1,18 +1,19 @@
 /** Workbench settings, ticket projection, overlays, and keyboard shortcuts. */
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { toast } from "@heroui/react";
 import {
-  redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type KuloSettingsView,
-  type LiveStreamState, type SettingsAssistantContext, type TicketCardView, type TopicSummary,
+  redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type ConnectionWorkspaceSnapshot,
+  type KuloSettingsView, type LiveStreamState, type SettingsAssistantContext, type TicketCardView, type TopicSummary,
 } from "@kulo/protocol";
-import { errMsg, kuloRest, readStored, writeStored, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
+import { errMsg, getAuthTokenFromUrl, kuloRest, readStored, writeStored, type AssistantWorkspaceView, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
 import type { PreviewableImage } from "../../kulo-composer";
 import { getLanguage, hasStoredLanguage, setLanguage, translate as t } from "../../kulo-i18n";
+import { useWorkspaceSnapshot } from "../../lib/async-hooks";
 import { messageQuote } from "../chat/message-actions";
 import { listenAll } from "../chat/message-motion";
 import { getFrozenTargetUnavailableReason, type ModalFooterComposerTarget, type PreviewCommandContextValue } from "../chat/modal-footer-composer";
 import { blockerDraftKey, newDeliveryId, type ChatViewItem, type PendingSubmissionBackup } from "../chat/reliable-outbox";
-import { useComputerPreview } from "../computer-preview/use-computer-preview";
+import { ComputerPreviewClient, EMPTY_PREVIEW_STATE, type PreviewSocket } from "../computer-preview/preview-client";
 import { unfinishedTicket, type ProjectNavigationRequest } from "../projects/project-model";
 import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
 import type { ConnectionPrepare } from "../settings/connections-module";
@@ -20,9 +21,7 @@ import { syncPresentationLanguage } from "../settings/language-sync";
 import type { SettingsAssistantEntryIntent } from "../settings/settings-assistant-actions";
 import { acceptSettingsSnapshot, SETTINGS_MODULES, type SettingsModuleId } from "../settings/settings-helpers";
 import { settingsSaveActivity } from "../settings/settings-save-activity";
-import { useAssistantWorkspace } from "../settings/use-assistant-workspace";
 import { useCapabilitiesWorkspace } from "../settings/use-capabilities-workspace";
-import { useConnectionsWorkspace } from "../settings/use-connections-workspace";
 import { useSettingsAssistant } from "../settings/use-settings-assistant";
 import { useSettingsNavigation } from "../settings/use-settings-navigation";
 import { hasBlockingOverlay, hasNonEmptyTextSelection, isEditableKeyboardTarget, resolveKeyboardShortcut, type AppShortcutCommand } from "../shortcuts/shortcuts";
@@ -148,8 +147,25 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     connected: subscriptionsReady, snapshot: sa, sendWs, sendWsWithAck, setError: hub.setSettingsAssistantError, onNavigate: onNavAsst,
   });
   const caps = useCapabilitiesWorkspace({ enabled: mode, active: mode && nav.module === "capabilities", connected, clientId: asstCtrl.clientId, updateVersion: hub.capabilitiesUpdateVersion ?? 0, assistantBusy: sa.live.busy });
-  const conns = useConnectionsWorkspace({ enabled: mode && (nav.module === "connections" || nav.module === "machines" || nav.module === "capabilities"), poll: mode && nav.module === "connections", connected, clientId: asstCtrl.clientId, assistantBusy: sa.live.busy });
-  const asstWs = useAssistantWorkspace({ enabled: mode && nav.module === "connections", connected, assistantBusy: sa.live.busy });
+  const conns = useWorkspaceSnapshot<ConnectionWorkspaceSnapshot>({
+    enabled: mode && (nav.module === "connections" || nav.module === "machines" || nav.module === "capabilities"),
+    connected,
+    poll: mode && nav.module === "connections",
+    pollMs: 2500,
+    assistantBusy: sa.live.busy,
+    deps: [asstCtrl.clientId],
+    load: (signal) => kuloRest.getConnectionsWorkspace(asstCtrl.clientId, signal),
+    fallbackError: t("加载连接失败", "Failed to load connections"),
+    onInactive: (cur) => (cur && cur.inputs.length > 0 ? { ...cur, inputs: [] } : cur),
+  });
+  const asstWs = useWorkspaceSnapshot<AssistantWorkspaceView>({
+    enabled: mode && nav.module === "connections",
+    connected,
+    pollMs: 3000,
+    assistantBusy: sa.live.busy,
+    load: (signal) => kuloRest.getAssistantWorkspace(signal),
+    fallbackError: t("加载实时感知状态失败", "Failed to load ambient awareness status"),
+  });
 
   const prepareConn: ConnectionPrepare = async (fields) => {
     if (!connected) throw new Error(t("与中枢连接已断开。", "Disconnected from the hub."));
@@ -358,6 +374,33 @@ export function useTicketProjection(
       snapshotVersion: hub.ticketSnapshotVersion, onProject: project, onIgnore: ignore, onArchive: archive,
     },
   };
+}
+
+export function computerPreviewSocketUrl(topicId: string) {
+  const u = new URL("/ws/computer-preview", window.location.href);
+  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+  u.searchParams.set("topicId", topicId);
+  const tok = getAuthTokenFromUrl();
+  if (tok) u.searchParams.set("token", tok);
+  return u.toString();
+}
+
+function useComputerPreview(topicId: string, enabled: boolean, surfaceVisible = true) {
+  const client = useMemo(() => new ComputerPreviewClient({ connect: () => new WebSocket(computerPreviewSocketUrl(topicId)) as unknown as PreviewSocket }), [topicId]);
+  const state = useSyncExternalStore(client.subscribe, client.getSnapshot, () => EMPTY_PREVIEW_STATE);
+  useEffect(() => client.setSurfaceVisible(surfaceVisible), [client, surfaceVisible]);
+  useEffect(() => {
+    if (!enabled) return;
+    client.start();
+    const onVis = () => client.setPageVisible(document.visibilityState !== "hidden");
+    onVis();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      client.close();
+    };
+  }, [client, enabled]);
+  return { client, state };
 }
 
 export function useWorkbenchOverlays(p: { connected: boolean; deliveryScope?: string; settingsMode: boolean; rightExpanded: boolean; sendWsWithAck: HubConnection["sendWsWithAck"] }) {

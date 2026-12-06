@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { Button, Card, Spinner } from "@heroui/react";
+import { Button, Card, Chip, Spinner } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { translate, useI18n } from "../../kulo-i18n";
+import { getLanguage, translate, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { ContentPresence, useReducedContentMotion } from "../chat/message-motion";
 import * as Pv from "../computer-preview/computer-preview-card";
@@ -177,25 +177,18 @@ export function KuloTaskRail(p: RailProps) {
   const railId = useId();
   const now = useTaskClock();
   const asst = Asst.useAssistantRailState(p.assistantItems ?? EMPTY, now);
-  const [hov, setHov] = useState<string>();
-  const [foc, setFoc] = useState<string>();
+  const [hov, setHov] = useState<string>(), [foc, setFoc] = useState<string>();
   const [dlg, setDlg] = useState<{ kind: "discard" | "archiveActive"; ticket: Tk } | null>(null);
   const [rmMap, setRm] = useState<Record<string, "archive" | "discard">>({});
-  const [err, setErr] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
-
+  const [err, setErr] = useState<string | null>(null), [tick, setTick] = useState(0);
   const topic = p.activeTopicId === undefined ? undefined : norm(p.activeTopicId);
   const vis = useMemo(() => M.visibleTaskCards(tickets, now, hrs, M.idSet([hov, foc, p.projectedTicketId])), [tickets, now, hrs, hov, foc, p.projectedTicketId]);
   const grp = topic === undefined ? undefined : M.groupVisibleTaskCards(vis, topic);
   const [rows, setRows] = useState<M.TaskRow[]>(() => (grp ? [...grp.current, ...grp.other] : vis).map((ticket) => ({ ticket, present: true, enter: false })));
   const isCur = (r: M.TaskRow) => norm(r.ticket.originTopicId) === topic;
   const [curRows, othRows] = topic === undefined ? [rows, []] : [rows.filter(isCur), rows.filter((r) => !isCur(r))];
-  const multi = topic !== undefined && othRows.length > 0;
-  const view = multi ? [...curRows, ...othRows] : rows;
-
-  const ownSc = useRef<HTMLDivElement>(null);
-  const scRef = p.scrollContainerRef ?? ownSc;
-  const listRef = useRef<HTMLDivElement>(null);
+  const multi = topic !== undefined && othRows.length > 0, view = multi ? [...curRows, ...othRows] : rows;
+  const ownSc = useRef<HTMLDivElement>(null), scRef = p.scrollContainerRef ?? ownSc, listRef = useRef<HTMLDivElement>(null);
   const flip = useRef({
     rows: view, pos: new Map<string, number>(), anims: new Map<string, Animation>(), known: new Set(tickets.map((tk) => tk.id)),
     base: ver, topic, snap: null as string | null, status: new Map(tickets.map((tk) => [tk.id, tk.status])),
@@ -203,25 +196,20 @@ export function KuloTaskRail(p: RailProps) {
   });
   flip.current.rows = view;
   const reduced = useReducedContentMotion();
-
   const els = () => [...(listRef.current?.querySelectorAll<HTMLElement>(".kulo-task-row[data-ticket-id]") ?? [])];
   const snapPos = (ns = els()) => (flip.current.pos = new Map(ns.map((n) => [tid(n), n.offsetTop])));
   const scTop = () => (scRef.current && scRef.current.scrollTop >= 4 ? rect(scRef.current).top : null);
   const mark = (ns = els()) => {
-    const top = scTop();
-    const first = top !== null ? ns.find((n) => rect(n).bottom > top) : undefined;
+    const top = scTop(), first = top !== null ? ns.find((n) => rect(n).bottom > top) : undefined;
     flip.current.anchor = first ? { id: tid(first), top: rect(first).top - top! } : null;
   };
-
   useLayoutEffect(() => {
-    const st = flip.current;
-    const ch = st.topic !== topic;
+    const st = flip.current, ch = st.topic !== topic;
     st.topic = topic;
     const reset = st.base !== ver || ch || !loaded || !conn || document.hidden;
     st.base = ver;
     if (ch) st.anchor = null;
-    const fresh = new Set<string>();
-    const bs = new Map<string, P.TicketStatus>();
+    const fresh = new Set<string>(), bs = new Map<string, P.TicketStatus>();
     for (const { id, status } of tickets) {
       if (!reset && !st.known.has(id)) fresh.add(id);
       st.known.add(id);
@@ -246,19 +234,16 @@ export function KuloTaskRail(p: RailProps) {
       ? (ch ? [...grp.current, ...grp.other] : [grp.current, grp.other].flatMap((g, k) => pinOrder(st.rows.filter((r) => isCur(r) === !k), g, pin)))
       : pinOrder(st.rows, vis, pin);
     if (reset || st.snap !== null) st.snap = idKey(ordered);
-    const vTop = scTop();
-    const off = new Set(vTop === null ? [] : els().filter((n) => rect(n).bottom <= vTop).map(tid));
+    const vTop = scTop(), off = new Set(vTop === null ? [] : els().filter((n) => rect(n).bottom <= vTop).map(tid));
     setRows((prev) => {
       const next = M.reconcileTaskRows(ch ? prev.filter((r) => r.present) : prev, ordered, fresh)
         .map((r) => ({ ...r, instantExit: !r.present && (reset || off.has(r.ticket.id)) }));
       return next.length === prev.length && next.every((r, i) => sameRow(r, prev[i])) ? prev : next;
     });
   }, [tickets, vis, topic, loaded, conn, ver, reduced, hov, foc, tick]);
-
   const lKey = (multi ? `${curRows.length}|${othRows.length}|` : "") + view.map((r) => `${r.ticket.id}:${r.present}`).join("|");
   useLayoutEffect(() => {
-    const st = flip.current;
-    const sc = scRef.current;
+    const st = flip.current, sc = scRef.current;
     if (!listRef.current || !sc) return;
     const ns = els();
     if (sc.scrollTop > 4 && st.anchor) {
@@ -267,9 +252,7 @@ export function KuloTaskRail(p: RailProps) {
     }
     const canMove = st.snap === null && !reduced && !document.hidden && conn && loaded && sc.scrollTop < 4;
     for (const n of ns) {
-      const id = tid(n);
-      const pTop = canMove ? st.pos.get(id) : undefined;
-      const tf = pTop !== undefined ? getComputedStyle(n).transform : "none";
+      const id = tid(n), pTop = canMove ? st.pos.get(id) : undefined, tf = pTop !== undefined ? getComputedStyle(n).transform : "none";
       st.anims.get(id)?.cancel();
       st.anims.delete(id);
       if (pTop === undefined || !n.animate) continue;
@@ -283,7 +266,6 @@ export function KuloTaskRail(p: RailProps) {
     mark(ns);
     if (view.every((r) => r.present) && idKey(view.map((r) => r.ticket)) === st.snap) st.snap = null;
   }, [lKey, topic, reduced, loaded, conn, ver]);
-
   const cTk = dlg ? vis.find((tk) => tk.id === dlg.ticket.id) ?? null : null;
   const onErr = (m: string | null) => {
     setErr(m);
@@ -441,5 +423,58 @@ export function KuloTaskRail(p: RailProps) {
         }}
       />
     </div>
+  );
+}
+
+const TONE_COLOR: Record<M.TaskTone, "accent" | "warning" | "danger" | "success" | "default"> = { run: "accent", ask: "warning", fail: "danger", done: "success", wait: "default" };
+const TONE_ICON = { ask: "help", fail: "error", done: "check-circle", wait: "schedule" } as const;
+
+export function relativeTime(ts: number): string {
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 30) return translate("刚刚", "Just now");
+  const mins = Math.floor(sec / 60);
+  if (mins < 60) return translate(`${mins} 分钟前`, `${mins} min ago`);
+  const hrs = Math.floor(mins / 60);
+  return hrs < 24 ? translate(`${hrs} 小时前`, `${hrs} hr ago`) : new Date(ts).toLocaleDateString(getLanguage(), { month: "numeric", day: "numeric" });
+}
+
+type TaskStatusProps = Pick<Tk, "status" | "waiting" | "cleanupPending" | "recovery" | "externalAgentKind" | "pendingWorkspaceApply">;
+
+export function TaskStatus(props: TaskStatusProps) {
+  const { t } = useI18n();
+  const { status, waiting, cleanupPending, recovery, pendingWorkspaceApply } = props;
+  const recovering = M.taskIsRecovering({ status, recovery });
+  const waitingUser = status === "waiting" && (waiting?.reason === "user" || waiting?.reason === "quota");
+  const tone: M.TaskTone = cleanupPending || pendingWorkspaceApply || waitingUser ? "ask" : recovering ? "run" : M.ticketTone(status);
+  const runLabel = recovering ? t("正在恢复", "Recovering") : status === "pausing" ? t("正在暂停", "Pausing") : t("运行中", "Running");
+  return (
+    <Chip size="sm" variant="soft" color={TONE_COLOR[tone]} className="inline-flex shrink-0 items-center gap-1.5 font-medium">
+      {tone === "run" ? <Spinner size="sm" color="current" aria-label={runLabel} className="h-3.5 w-3.5" /> : <KuloIcon size={14} filled name={TONE_ICON[tone]} />}
+      <span>{M.taskStatusLabel(props)}</span>
+    </Chip>
+  );
+}
+
+export function TaskDispatchCard({ dispatch, liveTicket, onProject }: {
+  dispatch: P.DispatchCardMeta; liveTicket?: Tk; onProject: (ticketId: string, title?: string) => void;
+}) {
+  const { t } = useI18n();
+  const title = liveTicket?.title ?? dispatch.title;
+  const summary = liveTicket?.userSummary ?? dispatch.userSummary;
+  return (
+    <Card variant="secondary" className="kulo-dispatch-card">
+      <Card.Content className="flex flex-row items-center gap-3">
+        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent"><KuloIcon name="task-alt" filled size={20} /></span>
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-xs text-muted">{dispatch.actionLabel}</span>
+          <strong className="truncate text-sm font-semibold text-foreground">{title}</strong>
+          {summary && <span className="line-clamp-2 text-xs text-muted">{summary}</span>}
+        </span>
+        <span className="flex shrink-0 flex-col items-end gap-2">
+          {liveTicket && <TaskStatus {...liveTicket} />}
+          <Button size="sm" variant="secondary" onPress={() => onProject(dispatch.ticketId, title)} aria-label={t(`查看任务：${title}`, `View task: ${title}`)}>{t("查看", "View")}<KuloIcon name="chevron-right" size={16} /></Button>
+        </span>
+      </Card.Content>
+    </Card>
   );
 }

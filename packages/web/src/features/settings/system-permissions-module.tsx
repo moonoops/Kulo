@@ -12,7 +12,7 @@ import {
 import { PermissionStatusLoader } from "../system-permissions/permission-status-loader";
 import { deviceApi } from "./device-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
-import { cellCls, checkItem, focusLater, statusChip, TableCols } from "./settings-shared-utils";
+import { cellCls, checkItem, focusLater, statusChip, TableCols, td } from "./settings-shared-utils";
 
 const CLIENT_ID = "__kulo_current_client__";
 type DeskKind = "accessibility" | "screen";
@@ -36,7 +36,6 @@ const TITLES: Record<Step, readonly [string, string]> = {
 const deskOf = (ks: readonly Kind[]) => ks.filter((k): k is DeskKind => k !== "microphone");
 const stepOf = (ks: readonly Kind[]): Step => (ks.includes("microphone") ? "microphone" : "desktop");
 const kName = (k: Kind) => t(KINDS[k][0], KINDS[k][1]);
-const td = (k: string, c: ReactNode) => <Table.Cell className={cellCls(k)}>{c}</Table.Cell>;
 const chip = (s?: State) => {
   const [zh, en, color] = STATES[s ?? "unknown"];
   return statusChip(t(zh, en), color);

@@ -24,7 +24,7 @@ import { KuloMarkdown } from "./kulo-markdown";
 import { useAbortableResource as useRes, useAsyncAction } from "./lib/async-hooks";
 import "./features/tasks/task-detail.css";
 
-export { relativeTime, TaskDispatchCard, TaskStatus } from "./components/task-badges";
+export { relativeTime, TaskDispatchCard, TaskStatus } from "./features/tasks/task-rail";
 export { scopeTickets, ticketStatusLabel, ticketTone, ticketWaitLabel, type TaskTone } from "./features/tasks/task-model";
 export { KuloTaskRail, TaskRailClearAllAction, useTaskRailClearAllHost } from "./features/tasks/task-rail";
 

@@ -35,7 +35,6 @@ import { useTopicActivity } from "./features/topics/use-topic-activity";
 import { VoiceCallErrorBanner } from "./features/voice/voice-call-error-banner";
 import { hasSidebarVoiceCall } from "./features/voice/voice-call-panel";
 import { useVoiceWorkspace, VoiceProvider } from "./features/voice/voice-context";
-import { VoiceIcon } from "./features/voice/voice-icons";
 
 const KuloSettingsBoard = lazy(() => import("./kulo-settings").then((m) => ({ default: m.KuloSettingsBoard })));
 const KuloSettingsRail = lazy(() => import("./features/settings/settings-rail").then((m) => ({ default: m.KuloSettingsRail })));
@@ -59,7 +58,7 @@ function NavToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => 
     <Button size="sm" isIconOnly variant="ghost" className="kulo-window-control" aria-label={label} aria-expanded={expanded} onPress={() => {
       if (toCall) voice?.call.expand();
       onToggle();
-    }}>{toCall ? <VoiceIcon name="phone" size={20} /> : <KuloIcon name="panel-left" size={20} />}</Button>
+    }}>{toCall ? <KuloIcon name="phone" size={20} /> : <KuloIcon name="panel-left" size={20} />}</Button>
   );
 }
 

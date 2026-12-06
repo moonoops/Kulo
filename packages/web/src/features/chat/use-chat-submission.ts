@@ -249,7 +249,6 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
   const refs = useRef({ flight: false, intent: undefined as string | undefined, resuming: new Set<string>() });
   const [resumingQueuedTopic, setResumingQueuedTopic] = useState<string>();
   const { setActionError, enqueueWs, waitForQueuedAck } = p;
-
   const projectedTicket = () => (p.projectedTicketId ? (p.ticketById.get(p.projectedTicketId) ?? (p.inspectedTicket?.ticket.id === p.projectedTicketId ? p.inspectedTicket.ticket : undefined)) : undefined);
   const ensureTopic = async (topicId: string, rawText: string, files: string[] = []) => {
     if (!p.topicDrafts.isLocal(topicId)) return topicId;
@@ -261,11 +260,9 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     p.setReplyDrafts((cur) => consumeReplyDraft(cur, key, reply));
     atts.forEach((a) => p.removeAttachment(key, a.localId));
   };
-
   const dispatchSubmissionWithAck = async (input: SubmissionBackupInput | PendingSubmissionBackup) => {
     await p.waitForPendingTargetDevice?.(input.topicId);
-    const key = submissionKey(input);
-    const backup = "localMessageId" in input ? input : undefined;
+    const key = submissionKey(input), backup = "localMessageId" in input ? input : undefined;
     const repl = backup ? resolveFailedChatRetryEnvelope({
       backup, activeTopicId: p.activeTopicId, isProjectTopic: Boolean(p.activeTopic?.projectId),
       selectedTargetDeviceId: p.selectedTargetDeviceId, persistedTargetDeviceId: p.persistedTargetDeviceId,
@@ -284,7 +281,6 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     });
     return record;
   };
-
   const resumeQueuedMessages = (topicId: string) => {
     if (!p.outboxReady || refs.current.resuming.has(topicId)) return;
     refs.current.resuming.add(topicId);
@@ -299,7 +295,6 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
         setResumingQueuedTopic((cur) => (cur === topicId ? undefined : cur));
       });
   };
-
   const submitMessage = async (overrideText?: string) => {
     const isDraft = overrideText === undefined;
     if (isDraft && p.deviceJoin) return p.deviceJoin.submit();
@@ -307,8 +302,7 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     setActionError(null);
     p.clearError();
     const srcReply = isDraft ? p.currentReply : undefined;
-    const { content, replyTo } = redactChatInvitation(overrideText ?? p.currentDraft, srcReply);
-    const raw = content.trim();
+    const { content, replyTo } = redactChatInvitation(overrideText ?? p.currentDraft, srcReply), raw = content.trim();
     const readyDrafts = isDraft ? p.currentAttachments.filter((a) => a.status === "ready" && Boolean(a.attachment)) : [];
     const attachments = readyDrafts.map((a) => a.attachment!);
     if ((isDraft && p.currentAttachments.some((a) => a.status === "uploading")) || (!raw && !attachments.length)) return;
@@ -317,11 +311,8 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       if (attachments.length) return setActionError(t("支线提问暂不支持附件，请移除附件后再试", "Side questions do not support attachments yet."));
       refs.current.flight = true;
       const [key, draft] = [p.currentDraftKey, p.currentDraft];
-      try {
-        if (await p.onSideQuestionSubmit!(btw.question)) clearDraft(key, draft, srcReply);
-      } finally {
-        refs.current.flight = false;
-      }
+      try { if (await p.onSideQuestionSubmit!(btw.question)) clearDraft(key, draft, srcReply); }
+      finally { refs.current.flight = false; }
       return;
     }
     const intent = JSON.stringify([p.currentDraftKey, p.draftEditRevisionRef.current, isDraft ? null : raw, readyDrafts.map((i) => i.localId), replyTo ?? null, p.selectedTargetDeviceId]);
@@ -366,19 +357,14 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
         });
       }
       consume();
-    } catch (e) {
-      setActionError(errMsg(e, t("无法保存待发消息，草稿已保留", "Could not save the pending message. Your draft is saved.")));
-    } finally {
-      requestAnimationFrame(() => void (refs.current.flight = false));
-    }
+    } catch (e) { setActionError(errMsg(e, t("无法保存待发消息，草稿已保留", "Could not save the pending message. Your draft is saved."))); }
+    finally { requestAnimationFrame(() => void (refs.current.flight = false)); }
   };
-
   const transcribeVoice: TranscribeVoice = async (recording, options) => {
     if (!p.connected) throw new KuloWsDisconnectedError(t("当前与中枢连接已断开，录音已保留", "Disconnected from the hub. Your recording is saved."));
     const topicId = p.projectedTicketId ? (projectedTicket()?.originTopicId ?? "root") : p.topicDrafts.isLocal(p.activeTopicId) ? undefined : p.activeTopicId;
     return transcribeVoiceRecording(recording, { topicId, clientId: p.clientId }, options);
   };
-
   const sendFrozen = async (
     target: ModalFooterComposerTarget, rawText: string, check: { topics?: readonly TopicSummary[]; tickets?: readonly TicketCardView[] },
     build: (raw: string) => Promise<{ envelope: ClientToHubMessage; metadata: ReliableOutboxMetadata }>,
@@ -390,14 +376,12 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
     if (!raw) return;
     const { envelope, metadata } = await build(raw);
     const record = await enqueueWs(envelope, metadata, p.deliveryScope);
-    try {
-      await waitForQueuedAck(record);
-    } catch (err) {
+    try { await waitForQueuedAck(record); }
+    catch (err) {
       void p.discardFailedWs?.(record.id, record.scope).catch(() => {});
       throw err;
     }
   };
-
   const sendToFrozenTopic = (target: ModalFooterComposerTarget, rawText: string) =>
     sendFrozen(target, rawText, { topics: p.topics }, async (raw) => {
       const topicId = await ensureTopic(target.topicId, raw);
@@ -406,7 +390,6 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       const text = label ? t(`[关于文件「${label}」]\n${raw}`, `[About file "${label}"]\n${raw}`) : raw;
       return { envelope: chatEnv(topicId, text, { expectedConversationId: target.conversationId }), metadata: draftMeta(topicId, text) };
     });
-
   const steerFrozenTicket = async (target: ModalFooterComposerTarget, rawText: string) => {
     if (resolveModalComposerRoute(target, "message") === "send_to_topic") return sendToFrozenTopic(target, rawText);
     if (!target.ticketId) throw new Error(t("原任务已不存在，输入草稿已保留", "The original task is no longer available. Your draft is saved."));
@@ -415,6 +398,5 @@ export function useChatSubmission(p: UseChatSubmissionParams) {
       return { envelope: steerEnv(target.ticketId!, raw), metadata: draftMeta(topicId, raw, composerDraftKey(topicId, target.ticketId)) };
     });
   };
-
   return { resumingQueuedTopic, dispatchSubmissionWithAck, resumeQueuedMessages, submitMessage, sendToFrozenTopic, steerFrozenTicket, transcribeVoice };
 }

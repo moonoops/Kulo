@@ -23,17 +23,13 @@ function sameJsonValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
   if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJsonValue(v, b[i]));
-  const ka = Object.keys(a);
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
+  const ka = Object.keys(a), ra = a as Record<string, unknown>, rb = b as Record<string, unknown>;
   return ka.length === Object.keys(b).length && ka.every((k) => Object.hasOwn(rb, k) && sameJsonValue(ra[k], rb[k]));
 }
-
 function reuseUnchangedMessages(prev: P.ChatDisplayItem[], next: P.ChatDisplayItem[]): P.ChatDisplayItem[] {
   if (!prev.length || !next.length) return !prev.length && !next.length ? prev : next;
   const byId = new Map(prev.map((x) => [x.id, x]));
-  let same = prev.length === next.length;
-  let reused = false;
+  let same = prev.length === next.length, reused = false;
   const merged = next.map((item, i) => {
     const old = byId.get(item.id);
     if (old && old.role === item.role && old.text === item.text && sameJsonValue(old, item)) {
@@ -46,11 +42,9 @@ function reuseUnchangedMessages(prev: P.ChatDisplayItem[], next: P.ChatDisplayIt
   });
   return same ? prev : reused ? merged : next;
 }
-
 const patchUiCard = (items: P.ChatDisplayItem[], card: P.UiCardSnapshot) =>
   items.map((x) => (x.parts?.some((p) => p.type === "ui" && p.cardId === card.cardId)
     ? { ...x, parts: x.parts.map((p) => (p.type === "ui" && p.cardId === card.cardId ? { ...p, card } : p)) } : x));
-
 function takeAck(r: HubRuntime, key?: string, match?: (p: PendingWsAcknowledgement<KuloWsAckResult>) => boolean) {
   const item = key ? r.acks.get(key) : undefined;
   if (!item || (match && !match(item))) return undefined;
@@ -94,25 +88,21 @@ const WS_HANDLERS: WsHandlers = {
   "hub.snapshot": (m, ctx) => {
     const { ws, r, ops, sock } = ctx;
     ops.cancelLive();
-    const first = r.ready !== ws;
-    const selVer = r.selVer;
-    const selTopic = r.topic;
+    const first = r.ready !== ws, selVer = r.selVer, selTopic = r.topic;
     const useTopic = m.selectionVersion !== undefined
       ? m.selectionVersion === selVer
       : m.activeTopicId === selTopic || (first ? ctx.initVer === selVer : !m.topics.some((x) => x.id === selTopic && !x.deletedAt));
     sock.ping = m.supportsPing === true;
     sock.versioned = m.selectionVersion !== undefined;
     r.ready = ws;
-    const cluster = m.cluster ?? null;
-    const nextKey = cluster ? `${cluster.hubId}:${cluster.primaryNodeId}:${cluster.epoch}` : null;
+    const cluster = m.cluster ?? null, nextKey = cluster ? `${cluster.hubId}:${cluster.primaryNodeId}:${cluster.epoch}` : null;
     if (nextKey && r.clusterKey && r.clusterKey !== nextKey) {
       resetMediaSession();
       void ensureMediaSession(true).catch(() => {});
     }
     r.clusterKey = nextKey;
     ops.applyDeliveryIdentity(m.deliveryIdentity, ws, ctx.isClosed);
-    const nextRoot = findRootConversationId(m.topics);
-    const rootRotated = nextRoot !== undefined && r.rootConv !== undefined && nextRoot !== r.rootConv;
+    const nextRoot = findRootConversationId(m.topics), rootRotated = nextRoot !== undefined && r.rootConv !== undefined && nextRoot !== r.rootConv;
     if (nextRoot !== undefined) r.rootConv = nextRoot;
     let convChanged = false;
     if (useTopic) {

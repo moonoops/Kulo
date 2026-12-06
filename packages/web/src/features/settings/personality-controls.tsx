@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Spinner, Switch, TextArea } from "@heroui/react";
+import { Button, Spinner, TextArea } from "@heroui/react";
 import type { PersonalitySnapshot, RecentWorkSnapshot, RelationshipUpdateSettings } from "@kulo/protocol";
 import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { useSettingsBlockDraft } from "../../lib/async-hooks";
 import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
-import { actionBtn, is409 } from "./settings-shared-utils";
+import { actionBtn, is409, srSwitch } from "./settings-shared-utils";
 
 type Change = { field: "enabled"; value: boolean } | { field: "intervalDays"; value: number } | { field: "recentWorkEnabled"; value: boolean };
 type Scope = { topicId?: string; enabled?: boolean };
@@ -254,11 +254,7 @@ export function RecentWorkPanel({ controls: c }: { controls: PersonalityControls
       <SettingsSection
         title={t("近期工作", "Recent work")}
         status={c.savingField === "recentWorkEnabled" ? <Spinner size="sm" aria-label={t("正在保存", "Saving")} /> : undefined}
-        action={
-          <Switch aria-label={t("启用近期工作", "Enable recent work")} isSelected={snapshot?.settings.recentWorkEnabled ?? true} isDisabled={loading || !snapshot} isReadOnly={saving} onChange={(e) => void c.setRecentEnabled(e)}>
-            <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-          </Switch>
-        }
+        action={srSwitch({ label: t("启用近期工作", "Enable recent work"), isSelected: snapshot?.settings.recentWorkEnabled ?? true, isDisabled: loading || !snapshot, isReadOnly: saving, onChange: (e) => void c.setRecentEnabled(e) })}
       >
         <div className="mt-3 flex min-h-0 flex-1 flex-col gap-4">
           {recentLoading && !recent ? (

@@ -81,29 +81,24 @@ function parseStyles(doc?: Document): Map<string, Style> {
   for (const id of raw.keys()) resolve(id, 0, new Set());
   return out;
 }
-
 function parseNumbering(doc?: Document): Map<string, Map<number, boolean>> {
-  const out = new Map<string, Map<number, boolean>>();
-  const abs = new Map<string, Map<number, boolean>>();
+  const out = new Map<string, Map<number, boolean>>(), abs = new Map<string, Map<number, boolean>>();
   for (const el of kids(doc?.documentElement, "abstractNum")) {
     const id = xmlAttr(el, "abstractNumId");
     if (!id) continue;
     const lvls = new Map<number, boolean>();
     for (const lvl of kids(el, "lvl")) {
-      const i = clampInt(xmlAttr(lvl, "ilvl"), -1, 0);
-      const fmt = (xAttrAt(lvl, "val", "numFmt") ?? "").toLowerCase();
+      const i = clampInt(xmlAttr(lvl, "ilvl"), -1, 0), fmt = (xAttrAt(lvl, "val", "numFmt") ?? "").toLowerCase();
       if (i >= 0) lvls.set(i, fmt !== "" && fmt !== "bullet" && fmt !== "none");
     }
     abs.set(id, lvls);
   }
   for (const num of kids(doc?.documentElement, "num")) {
-    const id = xmlAttr(num, "numId");
-    const lvls = abs.get(xAttrAt(num, "val", "abstractNumId") ?? "");
+    const id = xmlAttr(num, "numId"), lvls = abs.get(xAttrAt(num, "val", "abstractNumId") ?? "");
     if (id && lvls) out.set(id, lvls);
   }
   return out;
 }
-
 export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry, dp?: DOMParser, sig?: AbortSignal) {
   const docXml = await ar.requireXml("word/document.xml", "未找到 Word 文档正文内容，无法预览", dp, sig);
   const body = xChild(docXml.documentElement, "body");
@@ -111,18 +106,11 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
   const [rels, stylesDoc, numDoc] = await Promise.all([
     parseRelationships(ar, "word/document.xml", dp, sig), ar.readXml("word/styles.xml", dp, sig), ar.readXml("word/numbering.xml", dp, sig),
   ]);
-  const styles = parseStyles(stylesDoc);
-  const numbering = parseNumbering(numDoc);
-  const images: ResolvedOfficeImage[] = [];
-  const counters = new Map<string, number>();
-  const omittedBefore = media.omittedCount;
-
+  const styles = parseStyles(stylesDoc), numbering = parseNumbering(numDoc), images: ResolvedOfficeImage[] = [];
+  const counters = new Map<string, number>(), omittedBefore = media.omittedCount;
   const parseRun = async (runEl: Element, inh: { bold?: boolean; italic?: boolean; href?: string }) => {
-    const rPr = xChild(runEl, "rPr");
-    const hl = xAttrAt(rPr, "val", "highlight")?.toLowerCase();
-    const va = xAttrAt(rPr, "val", "vertAlign")?.toLowerCase();
-    const f = xPath(rPr, "rFonts");
-    const font = xmlAttr(f, "ascii") || xmlAttr(f, "hAnsi") || xmlAttr(f, "cs") || "";
+    const rPr = xChild(runEl, "rPr"), hl = xAttrAt(rPr, "val", "highlight")?.toLowerCase(), va = xAttrAt(rPr, "val", "vertAlign")?.toLowerCase();
+    const f = xPath(rPr, "rFonts"), font = xmlAttr(f, "ascii") || xmlAttr(f, "hAnsi") || xmlAttr(f, "cs") || "";
     const props: Omit<Extract<DocxInlineRun, { kind: "text" }>, "kind" | "text"> = {
       ...(toggleOn(xPath(rPr, "b")) ?? inh.bold ? { bold: true } : {}),
       ...(toggleOn(xPath(rPr, "i")) ?? inh.italic ? { italic: true } : {}),
@@ -134,8 +122,7 @@ export async function parseDocxArchive(ar: OfficeArchive, media: BlobUrlRegistry
       ...(inh.href ? { href: inh.href } : {}),
     };
     const runs: DocxInlineRun[] = [];
-    let canMerge = false;
-    let hasPageBreak = false;
+    let canMerge = false, hasPageBreak = false;
     const pushText = (text: string) => {
       if (!text) return;
       const last = runs.at(-1);

@@ -4,7 +4,7 @@ import type {
   ComputerPreviewSessionView, EnvNodeDescriptor, FriendlyErrorDescriptor, KuloLanguage,
   LiveContextState, TicketCardView, TopicSummary,
 } from "@kulo/protocol";
-import { TaskStatus } from "../../components/task-badges";
+import { TaskStatus } from "../tasks/task-rail";
 import { StatusAlert } from "../../components/ui-primitives";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";

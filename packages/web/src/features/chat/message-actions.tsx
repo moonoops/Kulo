@@ -8,7 +8,6 @@ import { createPortal } from "react-dom";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useVoiceWorkspace } from "../voice/voice-context";
-import { VoiceIcon } from "../voice/voice-icons";
 import { listenAll, useClipboardCopy } from "./message-motion";
 import "./chat-ui.css";
 
@@ -260,7 +259,7 @@ export function MessageActions({ item, children, onReply, onSideQuestion, showFo
                       void voice.speak(quote.text, speechKey).catch((f: unknown) => setError(f instanceof Error ? f.message : tr("朗读失败，请重试", "Unable to read aloud. Please retry.")));
                     }}
                   >
-                    {phase === "loading" ? <Spinner size="sm" className="kulo-message-action-icon" /> : <VoiceIcon name="speaker" size={12} className="kulo-message-action-icon" />}
+                    {phase === "loading" ? <Spinner size="sm" className="kulo-message-action-icon" /> : <KuloIcon name="speaker" size={12} className="kulo-message-action-icon" />}
                     {phase === "loading" ? tr("取消", "Cancel") : phase === "playing" ? tr("停止", "Stop") : phase === "error" ? tr("重试朗读", "Retry reading") : tr("朗读", "Read aloud")}
                   </Button>
                 )}

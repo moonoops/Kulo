@@ -13,8 +13,8 @@ import { MediaMessage } from "../chat/media-message";
 import { capabilityStatusColor as statusColor, capabilityStatusLabel as statusLabel, getAddImagePrompt, getImageRoutingPrompt } from "./capability-views";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import {
-  actionBtn as btn, bindMapRef, cellCls, emptyTableState as emptyState, focusLater,
-  modalFooter as mFooter, Note, onSubmitForm as onForm, statusChip as chip, TableCols,
+  actionBtn as btn, bindMapRef, emptyTableState as emptyState, focusLater,
+  modalFooter as mFooter, Note, onSubmitForm as onForm, statusChip as chip, TableCols, td,
 } from "./settings-shared-utils";
 import { formatRedactedError, generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
 
@@ -36,22 +36,22 @@ export function CapRow(p: {
   const selected = p.target?.kind === "capability" && p.target.id === cap.id;
   return (
     <Table.Row id={cap.id} textValue={cap.name}>
-      <Table.Cell className={cellCls("primary")}>
+      {td("primary", (
         <div className="kulo-settings-table-stack">
           <span className="kulo-item-title">{cap.name}</span>
           <span className="kulo-item-description">{p.sub}</span>
           {p.err && <Note tone="danger">{p.err}</Note>}
         </div>
-      </Table.Cell>
-      <Table.Cell className={cellCls("detail")}><span className="break-words text-sm">{p.detail}</span></Table.Cell>
+      ))}
+      {td("detail", <span className="break-words text-sm">{p.detail}</span>)}
       {p.extra}
-      <Table.Cell className={cellCls("status")}>
+      {td("status", (
         <div className="kulo-settings-table-stack">
           {chip(statusLabel(cap), statusColor(cap))}
           {cap.isDefault && <span className="kulo-item-description kulo-settings-table-status-note">{t("默认", "Default")}</span>}
         </div>
-      </Table.Cell>
-      <Table.Cell className={cellCls("actions")}>
+      ))}
+      {td("actions", (
         <div className="kulo-settings-table-action-group">
           {btn(t("管理", "Manage"), () => p.onRequest({ kind: "capability", id: cap.id }), {
             btnRef: p.btnRef, variant: selected ? "secondary" : "ghost",
@@ -59,7 +59,7 @@ export function CapRow(p: {
           })}
           {p.more}
         </div>
-      </Table.Cell>
+      ))}
     </Table.Row>
   );
 }
@@ -182,14 +182,12 @@ export function ImageCapabilitiesPanel(p: {
                 key={cap.id} cap={cap} sub={cap.modelId} detail={detail} target={target}
                 err={cap.error ? formatRedactedError(new Error(cap.error), t("操作失败，请重试。", "Action failed. Please retry.")) : undefined}
                 disabled={blocked} btnRef={bindMapRef(rowRefs, cap.id)} onRequest={onRequest}
-                extra={(
-                  <Table.Cell className={cellCls("capabilities")}>
-                    <div className="kulo-settings-table-stack">
-                      <span className="text-sm">{cap.supportsEdit ? t("生图 · 编辑", "Generate · Edit") : t("生图", "Generate")}</span>
-                      {fmts && <span className="kulo-item-description">{fmts}</span>}
-                    </div>
-                  </Table.Cell>
-                )}
+                extra={td("capabilities", (
+                  <div className="kulo-settings-table-stack">
+                    <span className="text-sm">{cap.supportsEdit ? t("生图 · 编辑", "Generate · Edit") : t("生图", "Generate")}</span>
+                    {fmts && <span className="kulo-item-description">{fmts}</span>}
+                  </div>
+                ))}
                 more={(
                   <Dropdown>
                     <Button variant="ghost" size="sm" aria-label={t(`${cap.name}的更多操作`, `More actions for ${cap.name}`)} isDisabled={blocked}>{t("更多", "More")}</Button>
