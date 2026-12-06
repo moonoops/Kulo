@@ -3,7 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT as BG, type Context } from "@earendil-works/chord/context";
 import * as D from "@earendil-works/pi-durable";
-import { isInternalCoordinatorPromptText, isSilentCoordinatorReplyText, type TopicSummary } from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import { isNonToolCallAssistantEntry as isFinalAssistant } from "./assistant-proactive-guard.js";
 import * as ME from "./builtin-memory-entries.js";
 import { kset, own, safeInt, sha256, vals } from "./capability-helpers.js";
@@ -14,6 +14,7 @@ import { KuloProjectsDoc } from "./projects.js";
 import * as SD from "./settings-doc.js";
 import * as ST from "./state.js";
 import { ContentPublicationEntry, KuloUserEntry } from "./ui-cards.js";
+import { parseUserEntryContent } from "./uploads.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 const LEGACY_POLICY = "device-invitation-redaction-v1";
@@ -21,7 +22,6 @@ const INDEX_POLICY = "invitation-and-private-health-turns-v2";
 const STOPS = kset("aborted error deferred");
 const HT = ME.HEALTH_PRIVATE_TOOL_NAMES;
 const TSKIP = new Set([...ME.MEMORY_TOOL_ECHO_SKIP_NAMES, "kulo_history_search", "kulo_history_read"]);
-
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS history_entries (
   rowid INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, entry_id INTEGER NOT NULL,
@@ -50,20 +50,15 @@ type Conv = D.Conversation;
 export type HistoryRole = "user" | "assistant" | "tool_result";
 export type HistoryScope = "conversation" | "project";
 export interface HistorySearchInput {
-  query: string; scope?: HistoryScope; mode?: "phrase" | "keywords";
-  after?: number; before?: number; limit?: number; cursor?: string; maxChars?: number;
+  query: string; scope?: HistoryScope; mode?: "phrase" | "keywords"; after?: number; before?: number; limit?: number; cursor?: string; maxChars?: number;
 }
 export interface HistoryReadInput { conversationId?: number; entryId: number; offset?: number; limit?: number }
 export interface HistorySource {
-  conversationId: number; entryId: number; topicId: string; topicTitle: string;
-  kind: string; role: HistoryRole; createdAt: number; historical: true;
+  conversationId: number; entryId: number; topicId: string; topicTitle: string; kind: string; role: HistoryRole; createdAt: number; historical: true;
 }
 export interface HistorySearchMatch extends HistorySource { excerpt: string; totalLength: number }
 export interface HistorySearchResult { matches: HistorySearchMatch[]; nextCursor?: string }
-export interface HistoryReadResult extends HistorySource {
-  text: string; offset: number; totalLength: number; nextOffset?: number;
-  attachments?: { id: string; name: string }[];
-}
+export interface HistoryReadResult extends HistorySource { text: string; offset: number; totalLength: number; nextOffset?: number; attachments?: { id: string; name: string }[] }
 export class HistoryError extends Error {
   override readonly name = "HistoryError";
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -71,29 +66,34 @@ export class HistoryError extends Error {
 
 type SrcText = { text: string; searchable: string; role: HistoryRole; createdAt: number; attachments?: { id: string; name: string }[] };
 type Cur = { version: 1; signature: string; entryId: number; conversationId: number };
-function err(s: number, c: string, m: string): never { throw new HistoryError(s, c, m); }
-function bad(m: string): never { err(400, "invalid_history_input", m); }
-function forb(m: string): never { err(403, "history_forbidden", m); }
-function noProj(): never { err(403, "history_project_required", "当前会话没有关联项目。"); }
-function badCur(): never { err(400, "invalid_history_cursor", "历史分页位置无效。"); }
+function err(s: number, c: string, m: string): never {
+  throw new HistoryError(s, c, m);
+}
+const bad: (m: string) => never = (m) => err(400, "invalid_history_input", m);
+const forb: (m: string) => never = (m) => err(403, "history_forbidden", m);
 const isStr = (v: unknown): v is string => typeof v === "string";
 const norm = (t: string) => t.normalize("NFKC").toLocaleLowerCase();
 const digest = (v: unknown) => sha256(JSON.stringify(v));
+const eCur = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+function parseB64(raw: string, onBad: () => never): unknown {
+  try {
+    return JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+  } catch {
+    onBad();
+  }
+}
 const eId = (n: number) => n as D.EntryId;
 const cId = (n: number) => n as D.ConversationId;
-const reqInt = (v: unknown, label: string, min: number, max?: number) => safeInt(v, min, max) ? v : bad(`${label}无效。`);
-const optInt = (v: unknown, fb: number, label: string, min: number, max?: number) => v == null ? fb : reqInt(v, label, min, max);
+const reqInt = (v: unknown, label: string, min: number, max?: number) => (safeInt(v, min, max) ? v : bad(`${label}无效。`));
+const optInt = (v: unknown, fb: number, label: string, min: number, max?: number) => (v == null ? fb : reqInt(v, label, min, max));
 const clearPolicies = (db: DatabaseSync) => db.prepare("DELETE FROM history_maintenance WHERE name IN (?, ?)").run(INDEX_POLICY, LEGACY_POLICY);
 const modelText = (e: Rec) => (e.model ?? []).flatMap((m) =>
   isStr(m.content) ? [m.content] : m.content.flatMap((p) => (p.type === "text" ? [p.text] : [])),
 ).join("\n");
-
 function entryTs(e: Rec) {
-  const d = asRecord(e.data);
-  const c = typeof d?.createdAt === "number" ? d.createdAt : e.model?.[0]?.timestamp;
+  const c = typeof asRecord(e.data)?.createdAt === "number" ? (e.data as { createdAt: number }).createdAt : e.model?.[0]?.timestamp;
   return typeof c === "number" && Number.isFinite(c) && c >= 0 ? c : 0;
 }
-
 export function historyEntryText(e: Rec): SrcText | undefined {
   if (ME.marksPrivateHealthTurn(e, HT)) return;
   const mk = (role: HistoryRole, text: string, att?: SrcText["attachments"]): SrcText | undefined => {
@@ -101,25 +101,20 @@ export function historyEntryText(e: Rec): SrcText | undefined {
     return searchable ? { text, searchable, role, createdAt: entryTs(e), ...(att?.length ? { attachments: att } : {}) } : undefined;
   };
   if (KuloUserEntry.is(e)) return mk("user", e.data.text, e.data.attachments.map(({ id, name }) => ({ id, name })));
-  if (ST.CoordinatorEventEntry.is(e)) {
-    return e.data.eventKind === "user_task_instruction" && e.data.manualText?.trim() ? mk("user", e.data.manualText.trim()) : undefined;
-  }
+  if (ST.CoordinatorEventEntry.is(e)) return e.data.eventKind === "user_task_instruction" && e.data.manualText?.trim() ? mk("user", e.data.manualText.trim()) : undefined;
   if (VoiceTranscriptEntry.is(e)) return mk(e.data.role, e.data.text);
   if (ContentPublicationEntry.is(e)) {
     const md = e.data.parts.flatMap((p) => (p.type === "markdown" ? [p.text] : []));
     return mk("assistant", md.length ? md.join("\n\n") : e.data.fallbackText);
   }
   const t = modelText(e);
-  if (D.UserEntry.is(e)) return isInternalCoordinatorPromptText(t) ? undefined : mk("user", t);
-  if (D.AssistantEntry.is(e)) {
-    return e.model?.some((m) => m.role === "assistant" && STOPS.has(m.stopReason)) || isSilentCoordinatorReplyText(t) ? undefined : mk("assistant", t);
-  }
+  if (D.UserEntry.is(e)) return P.isInternalCoordinatorPromptText(t) ? undefined : mk("user", t);
+  if (D.AssistantEntry.is(e)) return e.model?.some((m) => m.role === "assistant" && STOPS.has(m.stopReason)) || P.isSilentCoordinatorReplyText(t) ? undefined : mk("assistant", t);
   if (D.ToolResultEntry.is(e)) return e.model?.[0]?.role === "toolResult" && !TSKIP.has(e.model[0].toolName) ? mk("tool_result", t) : undefined;
   if (e.kind !== "kulo.worker_relay") return;
   const d = asRecord(e.data);
   return mk("assistant", t || [d?.summary, d?.deliverable, d?.question].filter((v): v is string => isStr(v) && Boolean(v)).join("\n\n"));
 }
-
 async function scanAdjacent(cv: Pick<Conv, "entries">, edge: Rec, dir: "ascending" | "descending", x: Context, max?: number) {
   const back = dir === "descending";
   const id = +edge.id;
@@ -140,7 +135,6 @@ async function scanAdjacent(cv: Pick<Conv, "entries">, edge: Rec, dir: "ascendin
     if (!(cur = pg.next)) return { firstId, priv, closed: false };
   }
 }
-
 export async function transcriptPagePrivacy(cv: Pick<Conv, "entries">, es: readonly Rec[], x: Context, max?: number) {
   const first = es[0];
   if (!first) return { privateIds: new Set<number>(), openFrom: undefined, eraseFrom: undefined };
@@ -155,19 +149,16 @@ export async function transcriptPagePrivacy(cv: Pick<Conv, "entries">, es: reado
     eraseFrom: turns[0]!.private && bef.firstId < +first.id ? bef.firstId : undefined,
   };
 }
-
 function indexFile(dir: string) {
   const f = path.join(dir, "conversation-history.sqlite");
   if (fs.existsSync(f) && !fs.lstatSync(f).isFile()) err(409, "history_index_invalid", "历史索引路径不是普通文件。");
   return f;
 }
-
 function checkVersion(db: DatabaseSync) {
   const v = Number(db.prepare("PRAGMA user_version").get()?.user_version);
   if (v > 1) err(409, "history_index_version", "历史索引来自较新版本的 Kulo。");
   return v;
 }
-
 export function invalidateDeviceInvitationSearchIndex(dir: string) {
   const f = indexFile(dir);
   if (!fs.existsSync(f)) return;
@@ -207,13 +198,11 @@ export class KuloConversationHistory {
     });
     this.#db.open();
   }
-
   #p(sql: string) { return this.#db.prepare(sql); }
   #del(where = "") { return this.#p(`DELETE FROM history_entries WHERE conversation_id=?${where}`); }
   #ser<T>(run: () => Promise<T>) {
     return this.#closing ? Promise.reject(new HistoryError(409, "history_closed", "历史服务已关闭。")) : this.#q.run(run);
   }
-
   async #scope(cid: number, req: HistoryScope, x: Context) {
     reqInt(cid, "主会话编号", 1);
     const st = await this.#h.snapshot(ST.KuloStateDoc, x);
@@ -221,36 +210,29 @@ export class KuloConversationHistory {
     if (!ST.isOrchestratorConversation(cId(cid), st)) {
       const ss = await this.#h.snapshot(SD.SettingsAssistantDoc, x);
       if (!SD.isActiveSettingsConversation(cid, ss)) forb("只有主脑可以检索对话历史。");
-      if (req === "project") noProj();
+      if (req === "project") err(403, "history_project_required", "当前会话没有关联项目。");
       const v = ss?.conversations?.[k]?.view;
-      const summary: TopicSummary = {
-        id: SD.settingsTopicId(cid), conversationId: cid, title: v?.title || "设置对话",
-        createdAt: v?.createdAt ?? 0, updatedAt: v?.updatedAt ?? 0,
-      };
-      return { ts: new Map<number, TopicSummary>([[cid, summary]]), sig: digest([cid, req, null, [cid]]) };
+      const summary: P.TopicSummary = { id: SD.settingsTopicId(cid), conversationId: cid, title: v?.title || "设置对话", createdAt: v?.createdAt ?? 0, updatedAt: v?.updatedAt ?? 0 };
+      return { ts: new Map<number, P.TopicSummary>([[cid, summary]]), sig: digest([cid, req, null, [cid]]) };
     }
     const tid = st?.conversationToTopic?.[k] ?? (ST.isActiveRootConversation(cid, st) ? "root" : undefined);
     const cur = tid ? own(st?.topics, tid) : undefined;
     if (!cur || cur.deletedAt != null || cur.conversationId !== cid) forb("当前会话不可用。");
     const ps = await this.#h.snapshot(KuloProjectsDoc, x);
     if (cur.projectId && (!ps?.projects[cur.projectId] || ps.projects[cur.projectId]!.deletedAt != null)) forb("当前会话所属项目不可用。");
-    const ts = new Map<number, TopicSummary>();
+    const ts = new Map<number, P.TopicSummary>();
     if (req === "project") {
-      if (!cur.projectId) noProj();
+      if (!cur.projectId) err(403, "history_project_required", "当前会话没有关联项目。");
       for (const t of vals(st?.topics)) {
-        if (t.projectId === cur.projectId && t.deletedAt == null && ST.isOrchestratorConversation(cId(t.conversationId), st)) {
-          ts.set(t.conversationId, t);
-        }
+        if (t.projectId === cur.projectId && t.deletedAt == null && ST.isOrchestratorConversation(cId(t.conversationId), st)) ts.set(t.conversationId, t);
       }
     } else ts.set(cid, cur);
     return { ts, sig: digest([cid, req, cur.projectId ?? null, [...ts.keys()].sort((a, b) => a - b)]) };
   }
-
   async #sameScope(cid: number, sc: HistoryScope, sig: string, verb: string, x: Context) {
     if ((await this.#scope(cid, sc, x)).sig !== sig) err(409, "history_scope_changed", `会话范围已变化，请重新${verb}。`);
   }
   async #conv(id: number, x: Context) { return (await this.#h.conversation(cId(id), x)) ?? err(404, "history_not_found", "历史会话不存在。"); }
-
   #put(cid: number, e: Rec) {
     const s = historyEntryText(e);
     if (!s) return;
@@ -259,7 +241,6 @@ export class KuloConversationHistory {
       + "WHERE history_entries.normalized<>excluded.normalized OR history_entries.created_at<>excluded.created_at")
       .run(cid, +e.id, s.createdAt, norm(s.searchable));
   }
-
   async #sync(id: number, cv: Conv, x: Context) {
     const cut = +((await cv.entries({}, 1, undefined, x)).items[0]?.id ?? 0);
     let aft = (this.#p("SELECT entry_id e FROM history_cursors WHERE conversation_id=?").get(id) as { e: number } | undefined)?.e ?? 0;
@@ -285,13 +266,11 @@ export class KuloConversationHistory {
       if (open != null) break;
     }
   }
-
   async #entry(c: Conv, id: number, x: Context) {
     return (await c.entries({ minEntryId: eId(id), maxEntryId: eId(id) }, 1, undefined, x)).items.find((e) => +e.id === id);
   }
-  #src = (cid: number, e: Rec, s: SrcText, t: TopicSummary): HistorySource =>
+  #src = (cid: number, e: Rec, s: SrcText, t: P.TopicSummary): HistorySource =>
     ({ conversationId: cid, entryId: +e.id, topicId: t.id, topicTitle: t.title, kind: e.kind, role: s.role, createdAt: s.createdAt, historical: true });
-
   async search(me: number, i: HistorySearchInput, x: Context = BG) {
     if (!i || !isStr(i.query) || !i.query.trim() || i.query.length > 256 || i.query.includes("\0")
       || (i.scope != null && i.scope !== "conversation" && i.scope !== "project")
@@ -305,7 +284,6 @@ export class KuloConversationHistory {
     if (i.after != null && i.before != null && i.after >= i.before) bad("检索时间范围无效。");
     return this.#ser(() => this.#runSearch(me, i, q, terms, lim, mc, x));
   }
-
   async #runSearch(me: number, i: HistorySearchInput, q: string, terms: string[], lim: number, mc: number, x: Context) {
     const sc: HistoryScope = i.scope ?? "conversation";
     const convs = new Map<number, Conv>();
@@ -355,7 +333,7 @@ export class KuloConversationHistory {
         out.push({ ...this.#src(cid, e, s, vw.ts.get(cid)!), excerpt: ex, totalLength: s.text.length });
         rem -= ex.length;
         if (out.length >= lim || rem <= 0) {
-          nextCursor = Buffer.from(JSON.stringify({ version: 1, signature: sig, entryId: pos.e, conversationId: pos.c })).toString("base64url");
+          nextCursor = eCur({ version: 1, signature: sig, entryId: pos.e, conversationId: pos.c });
           break;
         }
       }
@@ -364,19 +342,16 @@ export class KuloConversationHistory {
     await this.#sameScope(me, sc, vw.sig, "检索", x);
     return { matches: out, ...(nextCursor ? { nextCursor } : {}) };
   }
-
-  #parseCur(raw: string | undefined, sig: string, ts: Map<number, TopicSummary>) {
+  #parseCur(raw: string | undefined, sig: string, ts: Map<number, P.TopicSummary>) {
     if (raw == null) return;
-    if (!isStr(raw) || raw.length > 1024) badCur();
-    let cand: unknown;
-    try { cand = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")); } catch { badCur(); }
-    const c = cand as Partial<Cur> | null;
+    const badC = (): never => err(400, "invalid_history_cursor", "历史分页位置无效。");
+    if (!isStr(raw) || raw.length > 1024) badC();
+    const c = parseB64(raw, badC) as Partial<Cur> | null;
     if (!c || c.version !== 1 || c.signature !== sig || !safeInt(c.entryId, 1) || !safeInt(c.conversationId) || !ts.has(c.conversationId)) {
       err(409, "history_cursor_changed", "检索范围已变化，请重新检索。");
     }
     return { e: c.entryId, c: c.conversationId };
   }
-
   async read(me: number, i: HistoryReadInput, x: Context = BG) {
     if (!i) bad("历史原文位置无效。");
     const eid = reqInt(i.entryId, "历史记录编号", 1);
@@ -405,4 +380,249 @@ export class KuloConversationHistory {
     });
   }
   close() { return (this.#closing ??= this.#q.drain().then(() => this.#db.close())); }
+}
+
+type Topic = P.TopicSummary;
+type Match = P.ConversationSearchMatch;
+type CFile = P.ConversationFile;
+export class ConversationQueryError extends Error {
+  override readonly name = "ConversationQueryError";
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+export interface ConversationQuerySource {
+  topics(context: Context): Promise<Topic[]>; conversation(id: number, context: Context): Promise<Conv | undefined>;
+  project(entries: readonly Rec[], conversationId: number, context: Context): Promise<P.ChatDisplayItem[]>;
+  attachment(assetId: string, conversationId: number): P.ChatAttachment | undefined; redactionRevision(): number;
+}
+type Vis = P.ChatDisplayItem & { role: "user" | "assistant" };
+type SM = Pick<Match, "kind" | "messageId" | "topicId">;
+type QCur = { version: 1; signature: string; topicId: string; kind?: "topic" | "message"; messageId: number; assetId?: string };
+type IdxPg = { f: number; l: number; n: number; r0: boolean; r1: boolean; fl: boolean; b: Uint32Array };
+type PgQ = { fp?: number[]; within(f: number, l: number): boolean; collect(t: Topic, ms: Vis[]): void };
+
+function qErr(s: number, c: string, m: string): never {
+  throw new ConversationQueryError(s, c, m);
+}
+const badQ: (m: string) => never = (m) => qErr(400, "invalid_conversation_query", m);
+const bCur: () => never = () => qErr(400, "invalid_conversation_cursor", "分页位置无效。");
+const chg: (m: string) => never = (m) => qErr(409, "conversation_query_changed", m);
+const noFnd: (m: string) => never = (m) => qErr(404, "conversation_not_found", m);
+const ab = (x: Context) => x.abortSignal?.throwIfAborted();
+const asc = (c: Conv, min: number, max: number, n: number, x: Context) => c.entries({ order: "ascending", minEntryId: eId(min), maxEntryId: eId(max) }, n, undefined, x);
+const isVis = (i: P.ChatDisplayItem): i is Vis =>
+  i.role === "user" ? !(!i.requestId && P.isLegacyRelayDisplayText(i.text)) : i.role === "assistant" && !!(i.text || i.parts?.length || i.attachments?.length);
+const mTxt = (i: Vis) => [...new Set([i.text, ...P.getMessageParts(i).map((p) =>
+  p.type === "code" ? p.code : "assetId" in p ? [p.fallbackText, p.caption, p.asset?.name].filter(Boolean).join("\n") : P.messagePartFallback(p),
+)].filter(Boolean))].join("\n");
+function grams(t: string, min: number, fn: (b: number) => void) {
+  for (let s = 0; s < t.length; s++) {
+    let h = 2166136261;
+    for (let o = 0; o < 3 && s + o < t.length; o++) {
+      h = Math.imul(h ^ t.charCodeAt(s + o), 16777619);
+      if (o + 1 >= min) fn((h ^ (h >>> 16)) & 32767);
+    }
+  }
+}
+function qFp(f: string) {
+  const b = new Set<number>();
+  grams(f, Math.min(3, f.length), (x) => b.add(x));
+  return [...b];
+}
+function pFp(ms: Vis[]) {
+  const b = new Uint32Array(1024);
+  for (const m of ms) grams(norm(mTxt(m)), 1, (x) => void (b[x >>> 5] = b[x >>> 5]! | (1 << (x & 31))));
+  return b;
+}
+function hasF(e: Rec) {
+  if (ContentPublicationEntry.is(e)) return e.data.parts.some((p) => "assetId" in p);
+  if (!KuloUserEntry.is(e) && !D.UserEntry.is(e)) return false;
+  const d = asRecord(e.data);
+  if (Array.isArray(d?.attachments) && d.attachments.length) return true;
+  return e.model?.[0]?.role === "user" && parseUserEntryContent(e.model[0].content).attachments.length > 0;
+}
+const hitP = (p: IdxPg, fp: number[]) => p.fl || fp.every((b) => (p.b[b >>> 5]! & (1 << (b & 31))) !== 0);
+const rI = (v: unknown, l: string, max?: number) => (safeInt(v, 1, max) ? v : badQ(`${l}无效。`));
+const rTop = (v: unknown) => (isStr(v) && v && v.length <= 160 && !/[\x00-\x20\x7f/]/.test(v) ? v : badQ("会话编号无效。"));
+export function decodeConversationTopicId(value: string) {
+  try {
+    return rTop(decodeURIComponent(value));
+  } catch (e) {
+    if (e instanceof ConversationQueryError) throw e;
+    badQ("会话编号无效。");
+  }
+}
+const pSz = (v: unknown, fb: number) => (v == null ? fb : rI(v, "结果数量", 100));
+const sSig = (ts: Topic[]) => digest(ts.map((t) => [t.id, t.conversationId, t.title, !!t.archived, t.projectId ?? null]).sort((a, b) => `${a[0]}`.localeCompare(`${b[0]}`)));
+function dCur(v: string | undefined, sig: string): QCur | undefined {
+  if (v == null) return;
+  if (!isStr(v) || v.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(v)) bCur();
+  const c = parseB64(v, bCur) as Partial<QCur> | null;
+  if (!c || c.version !== 1 || !isStr(c.signature) || !isStr(c.topicId) || !safeInt(c.messageId, 0)
+    || (c.kind != null && c.kind !== "topic" && c.kind !== "message") || (c.assetId != null && (!isStr(c.assetId) || c.assetId.length > 160))) bCur();
+  if (c.signature !== sig) chg("查询范围已变化，请重新搜索。");
+  return c as QCur;
+}
+const sOrd = (a: SM, b: SM) => +(a.kind === "message") - +(b.kind === "message") || (b.messageId ?? 0) - (a.messageId ?? 0) || a.topicId.localeCompare(b.topicId);
+const fOrd = (a: CFile, b: CFile) => b.messageId - a.messageId || a.asset.id.localeCompare(b.asset.id);
+function exc(t: string, q: string) {
+  const d = t.normalize("NFKC");
+  const f = Math.max(0, norm(d).indexOf(q) - 90);
+  const to = Math.min(d.length, f + 360);
+  return `${f ? "…" : ""}${d.slice(f, to)}${to < d.length ? "…" : ""}`;
+}
+export class ConversationQueries {
+  #p = new Map<number, IdxPg[]>();
+  #rev = -1;
+  constructor(readonly source: ConversationQuerySource) {}
+  async #conv(id: number, x: Context) { return (await this.source.conversation(id, x)) ?? noFnd("会话记录不存在。"); }
+  async #proj(t: Topic, es: readonly Rec[], rec: boolean, x: Context) {
+    const kept = es.filter((e) => {
+      if (ST.WorkerRecoveryEntry.is(e)) rec = true;
+      else if (ST.isRecoveryInputBoundary(e)) rec = false;
+      return !rec || (!D.AssistantEntry.is(e) && !D.ToolResultEntry.is(e));
+    });
+    return { ms: (await this.source.project(kept, t.conversationId, x)).filter(isVis), rec };
+  }
+  async #visit(ts: Topic[], rev: number, q: PgQ, x: Context) {
+    if (this.#rev !== rev) this.#p.clear();
+    this.#rev = rev;
+    const idx = this.#p;
+    const cs: { c: Conv; t: Topic; pg: IdxPg }[] = [];
+    const want = (p: IdxPg) => q.within(p.f, p.l) && (q.fp ? hitP(p, q.fp) : p.fl);
+    for (const t of ts) {
+      ab(x);
+      const cid = t.conversationId;
+      const c = await this.#conv(cid, x);
+      const head = +((await c.entries({}, 1, undefined, x)).items[0]?.id ?? 0);
+      const prev = idx.get(cid) ?? [];
+      const tl = prev.at(-1);
+      if (tl && head < tl.l) idx.delete(cid);
+      const ca = tl && head < tl.l ? [] : tl && head > tl.l && tl.n < 200 ? prev.slice(0, -1) : prev;
+      for (const pg of ca) if (want(pg)) cs.push({ c, t, pg });
+      let la = ca.at(-1)?.l ?? 0;
+      let rec = ca.at(-1)?.r1 ?? false;
+      if (la === head) continue;
+      const ps = [...ca];
+      try {
+        while (la < head) {
+          ab(x);
+          const { items: it } = await asc(c, la + 1, head, 200, x);
+          if (!it.length) throw new Error("会话记录在检索期间发生了变化。");
+          const pr = await this.#proj(t, it, rec, x);
+          const pg: IdxPg = { f: +it[0]!.id, l: +it.at(-1)!.id, n: it.length, r0: rec, r1: pr.rec, b: pFp(pr.ms), fl: it.some(hasF) };
+          ps.push(pg);
+          la = pg.l;
+          rec = pg.r1;
+          if (want(pg)) q.collect(t, pr.ms);
+        }
+      } finally {
+        if (ps.length > ca.length && (idx.get(cid)?.at(-1)?.l ?? 0) <= la) idx.set(cid, ps);
+      }
+    }
+    for (const { t, c, pg } of cs.sort((a, b) => b.pg.l - a.pg.l)) {
+      ab(x);
+      if (q.within(pg.f, pg.l)) q.collect(t, (await this.#proj(t, (await asc(c, pg.f, pg.l, pg.n, x)).items, pg.r0, x)).ms);
+    }
+  }
+  async #topics(tid: string | undefined, x: Context) {
+    const ts = await this.source.topics(x);
+    const live = new Set(ts.map((t) => t.conversationId));
+    for (const id of this.#p.keys()) if (!live.has(id)) this.#p.delete(id);
+    if (tid == null) return ts;
+    rTop(tid);
+    return [ts.find((i) => i.id === tid) ?? noFnd("会话不存在或已删除。")];
+  }
+  async #same(ts: Topic[], tid: string | undefined, x: Context) { if (sSig(await this.#topics(tid, x)) !== sSig(ts)) chg("会话范围已变化，请重新查询。"); }
+  async #withRev<T>(x: Context, fn: (rev: number) => Promise<T>) {
+    for (;;) {
+      ab(x);
+      const rev = this.source.redactionRevision();
+      const res = await fn(rev);
+      if (this.source.redactionRevision() === rev) return res;
+    }
+  }
+  search(i: P.ConversationSearchInput, x: Context = BG) {
+    if (!i || !isStr(i.query) || !i.query.trim() || i.query.length > 256 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(i.query)) badQ("请输入有效的搜索内容。");
+    return this.#withRev(x, (rev) => this.#search(i, rev, x));
+  }
+  async #search(i: P.ConversationSearchInput, rev: number, x: Context) {
+    const q = norm(i.query.trim());
+    const lim = pSz(i.limit, 30);
+    const ts = await this.#topics(i.topicId, x);
+    const sig = digest(["search", sSig(ts), q, i.topicId ?? null]);
+    const cur = dCur(i.cursor, sig);
+    if (cur && (cur.kind == null || cur.assetId != null || !ts.some((t) => t.id === cur.topicId))) bCur();
+    const ms: Match[] = [];
+    const add = (m: Match) => {
+      if (cur && sOrd(m, { ...cur, kind: cur.kind! }) <= 0) return;
+      ms.push(m);
+      ms.sort(sOrd);
+      if (ms.length > lim + 1) ms.pop();
+    };
+    const meta = (t: Topic) => ({ topicId: t.id, topicTitle: t.title, ...(t.archived ? { archived: true } : {}), ...(t.projectId ? { projectId: t.projectId } : {}) });
+    for (const t of ts) if (norm(t.title).includes(q)) add({ ...meta(t), kind: "topic", excerpt: t.title });
+    if (ms.length <= lim) await this.#visit(ts, rev, {
+      fp: qFp(q),
+      within: (f, l) => !(cur?.kind === "message" && f > cur.messageId) && (!ms[lim] || (ms[lim]!.messageId != null && l >= ms[lim]!.messageId!)),
+      collect: (t, list) => {
+        for (const m of list) {
+          const text = mTxt(m);
+          if (norm(text).includes(q)) add({ ...meta(t), kind: "message", messageId: m.id, role: m.role, ...(m.createdAt != null ? { createdAt: m.createdAt } : {}), excerpt: exc(text, q) });
+        }
+      },
+    }, x);
+    await this.#same(ts, i.topicId, x);
+    const more = ms.length > lim;
+    if (more) ms.pop();
+    const la = ms.at(-1);
+    return { items: ms, ...(more && la ? { nextCursor: eCur({ version: 1, signature: sig, topicId: la.topicId, kind: la.kind, messageId: la.messageId ?? 0 }) } : {}) };
+  }
+  async messageWindow(tid: string, mid: number, x: Context = BG): Promise<P.ConversationMessageWindow> {
+    rI(mid, "消息位置");
+    const ts = await this.#topics(rTop(tid), x);
+    const t = ts[0]!;
+    const c = await this.#conv(t.conversationId, x);
+    const [old, nw] = await Promise.all([c.entries({ maxEntryId: eId(mid) }, 61, undefined, x), c.entries({ minEntryId: eId(mid + 1), order: "ascending" }, 30, undefined, x)]);
+    const es = [...old.items].reverse().concat(nw.items);
+    const ids = new Set(es.map((e) => +e.id));
+    let pre: Rec | undefined;
+    if (!es.some((e) => +e.id <= mid && ST.isRecoveryInputBoundary(e)) && es[0] && +es[0].id > 1) {
+      const q = { maxEntryId: eId(+es[0].id - 1) };
+      for (let pg = await c.entries(q, 200, undefined, x); ; pg = await c.entries(q, 200, pg.next, x)) {
+        ab(x);
+        if ((pre = pg.items.find(ST.isRecoveryInputBoundary)) || !pg.next) break;
+      }
+    }
+    const ms = (await this.source.project(pre ? [pre, ...es] : es, t.conversationId, x)).filter((i) => ids.has(i.id) && isVis(i));
+    if (!ms.some((i) => i.id === mid)) qErr(404, "conversation_message_not_found", "原消息不存在或已不可用。");
+    await this.#same(ts, tid, x);
+    return { topicId: tid, conversationId: t.conversationId, messageId: mid, messages: ms, ...(old.next && old.items.at(-1) ? { beforeEntryId: +old.items.at(-1)!.id } : {}), hasMore: !!old.next };
+  }
+  files(tid: string, i: { cursor?: string; limit?: number } = {}, x: Context = BG) { return this.#withRev(x, (rev) => this.#files(tid, i, rev, x)); }
+  async #files(tid: string, i: { cursor?: string; limit?: number }, rev: number, x: Context) {
+    const ts = await this.#topics(rTop(tid), x);
+    const t = ts[0]!;
+    const lim = pSz(i.limit, 50);
+    const sig = digest(["files", sSig(ts)]);
+    const cur = dCur(i.cursor, sig);
+    if (cur && (cur.topicId !== tid || !isStr(cur.assetId) || cur.kind != null)) bCur();
+    const as = new Map<string, CFile>();
+    await this.#visit(ts, rev, {
+      within: () => true,
+      collect: (_t, list) => {
+        for (const m of list) for (const p of P.getMessageParts(m)) {
+          if (!("assetId" in p)) continue;
+          const a = this.source.attachment(p.assetId, t.conversationId);
+          if (!a || a.presentation === "diagram" || a.presentation === "voice" || (a.kind === "audio" && /^watch-voice-/i.test(a.name)) || (as.get(a.id)?.messageId ?? -1) >= m.id) continue;
+          as.set(a.id, { asset: a, messageId: m.id, role: m.role, ...(m.createdAt != null ? { createdAt: m.createdAt } : {}) });
+        }
+      },
+    }, x);
+    await this.#same(ts, tid, x);
+    const all = [...as.values()].sort(fOrd);
+    const rem = cur ? all.filter((z) => fOrd(z, { messageId: cur.messageId, asset: { id: cur.assetId! } } as CFile) > 0) : all;
+    const it = rem.slice(0, lim);
+    const la = it.at(-1);
+    return { items: it, total: all.length, ...(rem.length > lim && la ? { nextCursor: eCur({ version: 1, signature: sig, topicId: tid, messageId: la.messageId, assetId: la.asset.id }) } : {}) };
+  }
 }

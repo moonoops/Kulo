@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { AssistantEntry, ToolResultEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import { isRecoveryInputBoundary, WorkerRecoveryEntry } from "./state.js";
+import { sha256Hex } from "./ticket-card-view.js";
 import { TurnAbortedEntry } from "./turn-aborted.js";
 import { ContentPublicationEntry } from "./ui-cards.js";
 
-const hash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const hash = (v: unknown) => sha256Hex(JSON.stringify(v));
 
 export function resolveResponseContext(entries: readonly EntryRecord[]): { responseIds: Map<number, number>; currentResponseId?: number } {
   const responseIds = new Map<number, number>(), calls = new Map<string, number>(), legacyAssets = new Map<string, number>();
@@ -20,14 +20,11 @@ export function resolveResponseContext(entries: readonly EntryRecord[]): { respo
     if (isRecoveryInputBoundary(entry)) {
       resetTurn(id);
       recovering = WorkerRecoveryEntry.is(entry);
-      continue;
-    }
-    if (TurnAbortedEntry.is(entry)) {
+    } else if (TurnAbortedEntry.is(entry)) {
       resetTurn(undefined);
+    } else if (recovering) {
       continue;
-    }
-    if (recovering) continue;
-    if (AssistantEntry.is(entry)) {
+    } else if (AssistantEntry.is(entry)) {
       const msg = entry.model?.[0];
       if (msg?.role !== "assistant") continue;
       currentResponseId ??= id;
@@ -36,19 +33,17 @@ export function resolveResponseContext(entries: readonly EntryRecord[]): { respo
       for (const call of toolCalls) {
         calls.set(call.id, currentResponseId);
         if (call.name === "kulo_publish_asset") {
-          const srcCall = `asset:${hash([Number(entry.conversationId), call.id])}`;
-          legacyAssets.set(`asset_${hash([Number(entry.conversationId), srcCall]).slice(0, 32)}`, currentResponseId);
+          const cid = Number(entry.conversationId);
+          legacyAssets.set(`asset_${hash([cid, `asset:${hash([cid, call.id])}`]).slice(0, 32)}`, currentResponseId);
         }
       }
       if (msg.stopReason !== "toolUse" && !toolCalls.length) resetTurn(undefined);
     } else if (ToolResultEntry.is(entry)) {
-      const msg = entry.model?.[0];
-      const rid = msg?.role === "toolResult" ? calls.get(msg.toolCallId) : undefined;
+      const msg = entry.model?.[0], rid = msg?.role === "toolResult" ? calls.get(msg.toolCallId) : undefined;
       if (rid !== undefined) responseIds.set(id, rid);
     } else if (ContentPublicationEntry.is(entry)) {
       const src = entry.data.source;
-      const rid = src
-        ? (src.conversationId === Number(entry.conversationId) ? calls.get(src.callId) : undefined)
+      const rid = src ? (src.conversationId === Number(entry.conversationId) ? calls.get(src.callId) : undefined)
         : (() => {
             const owners = entry.data.parts.map((p) => legacyAssets.get(p.partId));
             return owners.length && owners.every((o) => o !== undefined && o === owners[0]) ? owners[0] : undefined;

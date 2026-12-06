@@ -1,22 +1,42 @@
-import { ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord } from "@earendil-works/pi-durable";
+import { defineEntry, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { ProjectError, type KuloProjectsState } from "./projects.js";
-import { isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
+import { isActiveSettingsConversation, isSettingsTopicDeleted, type SettingsAssistantState } from "./settings-doc.js";
 import * as S from "./state.js";
-import { cloneDurable } from "./ticket-card-view.js";
+import { cloneDurable, sha256Hex } from "./ticket-card-view.js";
 
 export const MAX_TASK_BOARDS = 64;
 export const MAX_TASK_BOARD_ENTRIES = 16;
 export const MAX_TASK_BOARD_WORKER_CONTEXT_CHARS = 3_000;
 export const RECENT_WORK_BOARD_BUDGET_CHARS = 400;
-const ACTIVE_STATES = new Set(["queued", "running", "pausing", "waiting", "blocked"]);
+export const RECENT_WORK_LIMIT = 1600;
+export const RECENT_WORK_TICKET_LIMIT = 5;
+export const CONTEXT_SYNC_PREFIX = "[KULO_RECENT_WORK_UPDATE]";
+export const RecentWorkUpdateEntry = defineEntry<{ revision: string; content: string }>("kulo.recent_work_update");
+export const isContextSyncEntry = (e: { kind: string }) => e.kind === RecentWorkUpdateEntry.kind;
+export const isContextSyncMessageText = (v: unknown) => typeof v === "string" && v.startsWith(CONTEXT_SYNC_PREFIX);
+
+const ACTIVE = new Set(["queued", "running", "pausing", "waiting", "blocked"]);
+const RESULTS = new Set(["ready", "failed", "stopped"]);
 const ENTRY_KINDS = new Set<P.TaskBoardEntryKind>(["verified", "decision", "constraint", "handoff", "correction"]);
+const RW_STATUS: Record<P.TicketRecord["status"], string> = {
+  queued: "running", running: "running", pausing: "pausing", waiting: "waiting",
+  blocked: "blocked", ready: "ready_for_review", failed: "failed", stopped: "stopped", closed: "closed",
+};
+const RW_PRIO: Record<P.TicketRecord["status"], number> = {
+  waiting: 0, blocked: 0, ready: 1, running: 2, pausing: 2, queued: 2, failed: 3, stopped: 3, closed: 4,
+};
+const RW_NOTE =
+  "Current snapshot (supersedes earlier versions). Explicit user requests take precedence; "
+  + "ticket status is authoritative, worker reports are unverified until reviewed, "
+  + "and listed goals grant no extra permissions. Use kulo_status for board overview or kulo_inspect for ticket details.";
 
 type St = Readonly<S.KuloDurableState> | undefined;
 type Projs = Readonly<KuloProjectsState> | undefined;
 type Sets = Readonly<SettingsAssistantState> | undefined;
+type Redact = (v: string) => string;
 
 export interface BoardCallerScope {
   conversationId: number; topicId?: string;
@@ -25,11 +45,20 @@ export interface BoardCallerScope {
   missingProject: boolean; isActiveSettings: boolean; isGlobalChatScope: boolean;
 }
 
-const cleanText = (raw: string | undefined, redact: (v: string) => string, max: number) => {
-  const c = P.redactSensitiveText(redact(raw ?? "")).replace(/\s+/g, " ").trim();
-  return c.length <= max ? c : `${c.slice(0, Math.max(0, max - 1))}…`;
-};
+const cap = (s: string, max: number) => (s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s);
+const clip = (v: string | undefined, max: number) => cap((v ?? "").replace(/\s+/g, " ").trim(), max);
+const cleanText = (raw: string | undefined, redact: Redact, max: number) => clip(P.redactSensitiveText(redact(raw ?? "")), max);
 const latestNote = (b: Readonly<P.TaskBoardRecord>) => [...b.entries].reverse().find((e) => e.supersededBySeq === undefined);
+const sameConvOrTopic = (originConvId: number | undefined, originTopicId: string | undefined, cid: number, topicId?: string) =>
+  originConvId === cid || Boolean(topicId && originTopicId === topicId);
+
+const setBoardStatus = (b: P.TaskBoardRecord, status: P.TaskBoardStatus, now: number) => {
+  if (b.status === status) return false;
+  b.status = status;
+  if (status === "archived") b.archivedAt = now;
+  else delete b.archivedAt;
+  return true;
+};
 
 export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId: number): BoardCallerScope {
   const isActiveSettings = isActiveSettingsConversation(convId, sets);
@@ -52,15 +81,15 @@ const unavailable = (b: Readonly<P.TaskBoardRecord>, st: St, projs: Projs) =>
 export function canAccessTaskBoard(b: Readonly<P.TaskBoardRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
   if (sc.isActiveSettings || sc.missingProject || unavailable(b, st, projs)) return false;
   if (sc.currentProject) return b.projectId === sc.currentProject.id || (!b.projectId && b.originTopicId === sc.currentTopic?.id);
-  return sc.isGlobalChatScope || (!b.projectId && (b.originTopicId === sc.currentTopic?.id || b.originConversationId === sc.conversationId));
+  return sc.isGlobalChatScope || (!b.projectId && sameConvOrTopic(b.originConversationId, b.originTopicId, sc.conversationId, sc.currentTopic?.id));
 }
 
 export function canAccessTicketInScope(t: Readonly<P.TicketRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
   if (sc.isActiveSettings || sc.missingProject) return false;
   if (t.projectId && projs?.projects?.[t.projectId]?.deletedAt !== undefined) return false;
   if (t.originTopicId && st?.topics?.[t.originTopicId]?.deletedAt !== undefined) return false;
-  if (sc.currentProject) return t.projectId === sc.currentProject.id || t.originTopicId === sc.currentTopic?.id || t.originConversationId === sc.conversationId;
-  return sc.isGlobalChatScope || (Boolean(sc.currentTopic) && t.originTopicId === sc.currentTopic!.id) || (t.originConversationId ?? Number(ROOT_CONVERSATION_ID)) === sc.conversationId;
+  if (sc.currentProject) return t.projectId === sc.currentProject.id || sameConvOrTopic(t.originConversationId, t.originTopicId, sc.conversationId, sc.currentTopic?.id);
+  return sc.isGlobalChatScope || sameConvOrTopic(t.originConversationId ?? Number(ROOT_CONVERSATION_ID), t.originTopicId, sc.conversationId, sc.currentTopic?.id);
 }
 
 function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, originConvId: number, st: Readonly<S.KuloDurableState>) {
@@ -97,7 +126,7 @@ function extractKeywords(texts: readonly (string | undefined)[]) {
 
 const mergeKw = (cur: readonly string[], extra: readonly (string | undefined)[]) => [...new Set([...cur, ...extractKeywords(extra)])].slice(0, 24);
 const hasActiveTicket = (st: St, b: Readonly<P.TaskBoardRecord>) =>
-  b.ticketIds.some((id) => Boolean(st?.tickets?.[id] && ACTIVE_STATES.has(st.tickets[id]!.status)));
+  b.ticketIds.some((id) => Boolean(st?.tickets?.[id] && ACTIVE.has(st.tickets[id]!.status)));
 const linkTicket = (b: P.TaskBoardRecord, tid: string, kw: readonly (string | undefined)[], t?: P.TicketRecord) => {
   b.ticketIds = [...b.ticketIds.filter((i) => i !== tid), tid].slice(-32);
   if (t) t.boardId = b.id;
@@ -112,13 +141,14 @@ function requireBoard<T extends Readonly<P.TaskBoardRecord>>(b: T | undefined, i
 export function createTaskBoardInTx(
   st: S.KuloDurableState,
   p: { title: string; goal?: string; projectId?: string; originTopicId: string; originConversationId: number; now: number },
-  redact: (v: string) => string,
+  redact: Redact,
 ): P.TaskBoardRecord {
   st.boards ??= {};
   const num = st.nextBoardNumber ?? 1;
   st.nextBoardNumber = num + 1;
   const id = `B-${String(num).padStart(4, "0")}`;
-  const title = cleanText(p.title, redact, 60) || `协作板 ${id}`, goal = cleanText(p.goal ?? p.title, redact, 240);
+  const title = cleanText(p.title, redact, 60) || `协作板 ${id}`;
+  const goal = cleanText(p.goal ?? p.title, redact, 240);
   st.boards[id] = compact({
     id, title, goal, status: "active" as const, projectId: p.projectId, originTopicId: p.originTopicId,
     originConversationId: p.originConversationId, keywords: extractKeywords([title, goal]),
@@ -127,7 +157,11 @@ export function createTaskBoardInTx(
   });
   const all = Object.values(st.boards);
   if (all.length > MAX_TASK_BOARDS) {
-    all.sort((a, b) => (Number(hasActiveTicket(st, a)) - Number(hasActiveTicket(st, b))) || (Number(a.status !== "archived") - Number(b.status !== "archived")) || ((a.archivedAt ?? a.lastEntryAt) - (b.archivedAt ?? b.lastEntryAt)));
+    all.sort((a, b) =>
+      (Number(hasActiveTicket(st, a)) - Number(hasActiveTicket(st, b)))
+      || (Number(a.status !== "archived") - Number(b.status !== "archived"))
+      || ((a.archivedAt ?? a.lastEntryAt) - (b.archivedAt ?? b.lastEntryAt)),
+    );
     for (const drop of all.slice(0, all.length - MAX_TASK_BOARDS)) delete st.boards[drop.id];
   }
   return st.boards[id]!;
@@ -135,19 +169,19 @@ export function createTaskBoardInTx(
 
 export function attachDispatchedTicketToBoardInTx(
   st: S.KuloDurableState, projs: Projs, sets: Sets,
-  p: { ticketId: string; ticketTitle: string; ticketGoal: string; ticketProjectId?: string; originConversationId: number; originTopicId: string; requestedBoardId?: string; requestedBoardTitle?: string; reviewTicket?: P.TicketRecord; now: number },
-  redact: (v: string) => string,
+  p: {
+    ticketId: string; ticketTitle: string; ticketGoal: string; ticketProjectId?: string; originConversationId: number;
+    originTopicId: string; requestedBoardId?: string; requestedBoardTitle?: string; reviewTicket?: P.TicketRecord; now: number;
+  },
+  redact: Redact,
 ) {
   const sc = resolveBoardCallerScope(st, projs, sets, p.originConversationId);
-  const bid = p.requestedBoardId?.trim() || p.reviewTicket?.boardId?.trim(), btitle = p.requestedBoardTitle?.trim();
+  const bid = p.requestedBoardId?.trim() || p.reviewTicket?.boardId?.trim();
+  const btitle = p.requestedBoardTitle?.trim();
   if (bid) {
     const b = requireBoard(st.boards?.[bid], bid, sc, st, projs);
     lockBoardProject(b, p.ticketProjectId, p.originConversationId, st);
-    if (b.status === "archived") {
-      b.status = "active";
-      delete b.archivedAt;
-      b.lastEntryAt = p.now;
-    }
+    if (setBoardStatus(b, "active", p.now)) b.lastEntryAt = p.now;
     linkTicket(b, p.ticketId, [p.ticketTitle, p.ticketGoal]);
     b.updatedAt = p.now;
     return b.id;
@@ -171,13 +205,20 @@ function ticketEvidence(t: Readonly<P.TicketRecord>) {
     ...(t.latestReport?.attachments ?? []).map((a) => `${a.id} (${a.name})`),
     ...(t.latestReport?.overflowAsset ? [`${t.latestReport.overflowAsset.id} (${t.latestReport.overflowAsset.name})`] : []),
   ].slice(0, 4);
-  return compact({ mergedPaths: paths.length && applied ? paths : undefined, stagedPaths: paths.length && !applied ? paths : undefined, artifactRefs: refs.length ? refs : undefined });
+  return compact({
+    mergedPaths: paths.length && applied ? paths : undefined,
+    stagedPaths: paths.length && !applied ? paths : undefined,
+    artifactRefs: refs.length ? refs : undefined,
+  });
 }
 
 export function writeTaskBoardInTx(
   st: S.KuloDurableState, projs: Projs, sets: Sets,
-  p: { commandId: string; conversationId: number; boardId?: string; boardTitle?: string; goal?: string; ticketId?: string; kind?: P.TaskBoardEntryKind; note?: string; supersedesSeq?: number; status?: P.TaskBoardStatus; now: number },
-  redact: (v: string) => string,
+  p: {
+    commandId: string; conversationId: number; boardId?: string; boardTitle?: string; goal?: string;
+    ticketId?: string; kind?: P.TaskBoardEntryKind; note?: string; supersedesSeq?: number; status?: P.TaskBoardStatus; now: number;
+  },
+  redact: Redact,
 ) {
   const cmd = p.commandId.trim();
   if (!cmd) throw new ProjectError(400, "invalid_command_id", "写入交接板需要有效的 command_id。");
@@ -216,22 +257,17 @@ export function writeTaskBoardInTx(
   let sub = false;
   const note = p.note?.trim() ? cleanText(p.note, redact, 320) : "";
   if (note) {
-    const seq = b.nextEntrySeq++, kind: P.TaskBoardEntryKind = p.kind && ENTRY_KINDS.has(p.kind) ? p.kind : "verified";
-    const next = b.entries.map((e) => (p.supersedesSeq !== undefined && e.seq === p.supersedesSeq && e.supersededBySeq === undefined ? { ...e, supersededBySeq: seq } : e));
+    const seq = b.nextEntrySeq++;
+    const kind: P.TaskBoardEntryKind = p.kind && ENTRY_KINDS.has(p.kind) ? p.kind : "verified";
+    const next = b.entries.map((e) =>
+      p.supersedesSeq !== undefined && e.seq === p.supersedesSeq && e.supersededBySeq === undefined ? { ...e, supersededBySeq: seq } : e,
+    );
     next.push(compact({ seq, kind, note, ticketId: linked?.id, role: linked?.role, ...(linked ? ticketEvidence(linked) : {}), at: p.now }));
     b.entries = next.slice(-MAX_TASK_BOARD_ENTRIES);
     b.keywords = mergeKw(b.keywords, [b.title, b.goal, note]);
     sub = true;
   }
-  if (p.status === "archived" && b.status !== "archived") {
-    b.status = "archived";
-    b.archivedAt = p.now;
-    sub = true;
-  } else if (p.status === "active" && b.status !== "active") {
-    b.status = "active";
-    delete b.archivedAt;
-    sub = true;
-  }
+  if (p.status && setBoardStatus(b, p.status, p.now)) sub = true;
   b.updatedAt = p.now;
   if (sub) b.lastEntryAt = p.now;
   S.recordProcessedCommand(st, cmd, b.id, "board.write");
@@ -239,11 +275,12 @@ export function writeTaskBoardInTx(
 }
 
 export function searchTaskBoards(
-  st: St, projs: Projs, sets: Sets, convId: number, query: string, includeArchived = true, redact: (v: string) => string = (v) => v,
+  st: St, projs: Projs, sets: Sets, convId: number, query: string, includeArchived = true, redact: Redact = (v) => v,
 ): P.TaskBoardSearchMatch[] {
   const sc = resolveBoardCallerScope(st, projs, sets, convId);
   if (sc.isActiveSettings || sc.missingProject) return [];
   const q = query.trim().toLowerCase(), terms = extractKeywords([query]);
+  const hitPts = (s: string, qp: number, tp: number) => (s.includes(q) ? qp : terms.some((t) => s.includes(t)) ? tp : 0);
   const scored: Array<{ board: P.TaskBoardRecord; score: number }> = [];
   for (const b of Object.values(st?.boards ?? {})) {
     if (!canAccessTaskBoard(b, sc, st, projs) || (!includeArchived && b.status === "archived")) continue;
@@ -256,15 +293,9 @@ export function searchTaskBoards(
       }
       for (const tid of b.ticketIds) {
         const tk = st?.tickets?.[tid];
-        if (!tk) continue;
-        const low = tk.title.toLowerCase();
-        score += (tid.toLowerCase() === q ? 50 : 0) + (low.includes(q) ? 18 : terms.some((t) => low.includes(t)) ? 5 : 0);
+        if (tk) score += (tid.toLowerCase() === q ? 50 : 0) + hitPts(tk.title.toLowerCase(), 18, 5);
       }
-      for (const e of b.entries) {
-        if (e.supersededBySeq !== undefined) continue;
-        const low = e.note.toLowerCase();
-        score += low.includes(q) ? 15 : terms.some((t) => low.includes(t)) ? 4 : 0;
-      }
+      for (const e of b.entries) if (e.supersededBySeq === undefined) score += hitPts(e.note.toLowerCase(), 15, 4);
     }
     if (score > 0) scored.push({ board: b, score: score + (b.status === "active" ? 3 : 0) + (b.originConversationId === convId ? 2 : 0) });
   }
@@ -275,8 +306,9 @@ export function searchTaskBoards(
   }) as P.TaskBoardSearchMatch, redact));
 }
 
-export function readTaskBoard(st: St, projs: Projs, sets: Sets, convId: number, boardId: string, redact: (v: string) => string): Record<string, unknown> {
-  const sc = resolveBoardCallerScope(st, projs, sets, convId), b = requireBoard(st?.boards?.[boardId.trim()], boardId, sc, st, projs);
+export function readTaskBoard(st: St, projs: Projs, sets: Sets, convId: number, boardId: string, redact: Redact): Record<string, unknown> {
+  const sc = resolveBoardCallerScope(st, projs, sets, convId);
+  const b = requireBoard(st?.boards?.[boardId.trim()], boardId, sc, st, projs);
   const tickets = b.ticketIds.map((id) => st?.tickets?.[id]).filter((t): t is P.TicketRecord => Boolean(t)).slice(-12).map((t) => compact({
     id: t.id, title: t.title, role: t.role, status: t.status,
     pendingWorkspaceApply: S.hasPendingWorkspaceApply(t) ? true : undefined, reviewTicketId: t.reviewTicketId,
@@ -288,7 +320,7 @@ export function readTaskBoard(st: St, projs: Projs, sets: Sets, convId: number, 
   return JSON.stringify(payload).length <= 6_000 ? payload : { ...payload, entries: payload.entries.slice(-8), truncated: true };
 }
 
-function entryLine(e: Readonly<P.TaskBoardEntry>, redact: (v: string) => string) {
+function entryLine(e: Readonly<P.TaskBoardEntry>, redact: Redact) {
   const parts = [`- [#${e.seq} ${e.kind}${e.ticketId ? ` · ${e.ticketId}` : ""}] ${cleanText(e.note, redact, 320)}`];
   if (e.mergedPaths?.length) parts.push(`(merged: ${e.mergedPaths.slice(0, 6).join(", ")})`);
   else if (e.stagedPaths?.length) parts.push(`(unmerged staged: ${e.stagedPaths.slice(0, 6).join(", ")})`);
@@ -296,7 +328,7 @@ function entryLine(e: Readonly<P.TaskBoardEntry>, redact: (v: string) => string)
   return parts.join(" ");
 }
 
-export function formatTaskBoardWorkerContext(b: Readonly<P.TaskBoardRecord> | undefined, redact: (v: string) => string = (v) => v): string | undefined {
+export function formatTaskBoardWorkerContext(b: Readonly<P.TaskBoardRecord> | undefined, redact: Redact = (v) => v): string | undefined {
   if (!b) return undefined;
   const active = b.entries.filter((e) => e.supersededBySeq === undefined);
   const header = [
@@ -315,9 +347,10 @@ export function formatTaskBoardWorkerContext(b: Readonly<P.TaskBoardRecord> | un
       used += line.length + 1;
     }
   }
-  const sel = active.filter((e) => chosen.has(e.seq)), omitted = active.length - sel.length;
+  const sel = active.filter((e) => chosen.has(e.seq));
+  const omitted = active.length - sel.length;
   const text = [...header, ...(omitted > 0 ? [`(${omitted} older verified board entries omitted)`] : []), ...sel.map((e) => entryLine(e, redact))].join("\n");
-  return text.length > MAX_TASK_BOARD_WORKER_CONTEXT_CHARS ? `${text.slice(0, MAX_TASK_BOARD_WORKER_CONTEXT_CHARS - 1)}…` : text;
+  return cap(text, MAX_TASK_BOARD_WORKER_CONTEXT_CHARS);
 }
 
 export function formatRecentWorkTaskBoardsSection(st: St, projs: Projs, sets: Sets, convId: number, maxChars = RECENT_WORK_BOARD_BUDGET_CHARS): string | undefined {
@@ -329,14 +362,13 @@ export function formatRecentWorkTaskBoardsSection(st: St, projs: Projs, sets: Se
     return !(origin?.archived && origin.id !== sc.currentTopic?.id && !hasActiveTicket(st, b));
   });
   if (!eligible.length) return undefined;
-  const rank = (b: P.TaskBoardRecord) => (b.originConversationId === convId || (sc.currentTopic && b.originTopicId === sc.currentTopic.id) ? 0 : 1);
+  const rank = (b: P.TaskBoardRecord) => (sameConvOrTopic(b.originConversationId, b.originTopicId, convId, sc.currentTopic?.id) ? 0 : 1);
   eligible.sort((a, b) => rank(a) - rank(b) || b.lastEntryAt - a.lastEntryAt || a.id.localeCompare(b.id));
   const lines = ["### Active Task Boards"];
   let used = lines[0]!.length;
   for (const b of eligible.slice(0, 4)) {
     const note = latestNote(b)?.note.replace(/\s+/g, " ").trim().slice(0, 48);
-    const raw = `* ${b.id} · ${b.title.replace(/\s+/g, " ").trim().slice(0, 36)} · ${b.ticketIds.length}t${note ? ` · ${note}` : ""}`;
-    const line = raw.length > 96 ? `${raw.slice(0, 95)}…` : raw;
+    const line = cap(`* ${b.id} · ${b.title.replace(/\s+/g, " ").trim().slice(0, 36)} · ${b.ticketIds.length}t${note ? ` · ${note}` : ""}`, 96);
     if (used + line.length + 1 > maxChars) break;
     lines.push(line);
     used += line.length + 1;
@@ -358,7 +390,10 @@ export function resolveReplyTaskAnchor(entries: readonly EntryRecord[], replyId:
     if (!tb) continue;
     try {
       const parsed = JSON.parse(tb.text) as { ticket?: { id?: unknown } };
-      if (typeof parsed?.ticket?.id === "string" && parsed.ticket.id.trim()) { tid = parsed.ticket.id.trim(); break; }
+      if (typeof parsed?.ticket?.id === "string" && parsed.ticket.id.trim()) {
+        tid = parsed.ticket.id.trim();
+        break;
+      }
     } catch { /* ignore */ }
   }
   const t = tid ? st?.tickets?.[tid] : undefined;
@@ -367,4 +402,49 @@ export function resolveReplyTaskAnchor(entries: readonly EntryRecord[], replyId:
   if (!canAccessTicketInScope(t, sc, st, projs)) return undefined;
   const b = t.boardId ? st?.boards?.[t.boardId] : undefined;
   return b && canAccessTaskBoard(b, sc, st, projs) ? `[Linked Task: ${t.id} | Board: ${b.id} "${b.title}"]` : `[Linked Task: ${t.id}]`;
+}
+
+function recentTicketLines(t: P.TicketRecord) {
+  const lines = [`- ${clip(t.id, 48)} · ${clip(t.title, 48)} · ${RW_STATUS[t.status]}`];
+  const wait = t.waiting?.detail ?? t.latestReport?.question ?? (t.latestReport?.state === "blocked" ? t.latestReport.summary : undefined);
+  if (wait && (t.status === "waiting" || t.status === "blocked" || t.status === "pausing")) lines.push(`  Waiting: ${clip(wait, 80)}`);
+  else if (t.status === "stopped" && t.stoppedReason) lines.push(`  Stopped: ${clip(t.stoppedReason, 80)}`);
+  else if (RESULTS.has(t.status) && t.latestReport?.summary) lines.push(`  Report: ${clip(t.latestReport.summary, 80)}`);
+  if (t.goal && t.goal.trim() !== t.title.trim()) lines.push(`  Goal: ${clip(t.goal, 60)}`);
+  return cap(lines.join("\n"), 200);
+}
+
+export function buildRecentWorkSnapshot(input: {
+  state: St; projects: Projs; settings?: Sets; conversationId: number; enabled?: boolean;
+}): P.RecentWorkSnapshot {
+  const { state: st, projects: projs, settings: sets, conversationId: cid } = input;
+  const caller = resolveBoardCallerScope(st, projs, sets, cid);
+  const rawTopic = st?.conversationToTopic?.[String(cid)] ? st?.topics?.[st.conversationToTopic[String(cid)]!] : undefined;
+  const scope = compact({ topicId: caller.topicId, projectId: caller.currentProject?.id });
+  if (input.enabled === false || (!S.isOrchestratorConversation(cid, st) && !caller.isActiveSettings) || rawTopic?.deletedAt !== undefined) {
+    return { enabled: false, content: "", revision: "disabled", ...scope };
+  }
+  const isGlobal = caller.isActiveSettings || caller.isGlobalChatScope;
+  const curTid = caller.currentTopic?.id, curPid = caller.currentProject?.id;
+  const tickets = Object.values(st?.tickets ?? {}).filter((t) => {
+    if (t.status === "closed" || caller.missingProject || isSettingsTopicDeleted(t.originTopicId, sets)) return false;
+    const origin = t.originTopicId ? st?.topics?.[t.originTopicId] : undefined;
+    if (origin?.deletedAt !== undefined || (origin?.archived && !ACTIVE.has(t.status) && origin.id !== curTid)) return false;
+    if (t.projectId && projs?.projects[t.projectId]?.deletedAt !== undefined) return false;
+    if (curPid) return t.projectId ? t.projectId === curPid : (sameConvOrTopic(t.originConversationId, t.originTopicId, cid, curTid) || origin?.projectId === curPid);
+    return isGlobal || sameConvOrTopic(t.originConversationId, t.originTopicId, cid, curTid);
+  });
+  const rank = (t: P.TicketRecord) => (sameConvOrTopic(t.originConversationId, t.originTopicId, cid, curTid) ? 0 : 1);
+  const at = (t: P.TicketRecord) => (RESULTS.has(t.status) ? t.latestReport?.at ?? t.completedAt ?? t.createdAt : t.createdAt);
+  const sel = [...tickets].sort((a, b) => RW_PRIO[a.status] - RW_PRIO[b.status] || rank(a) - rank(b) || at(b) - at(a) || a.id.localeCompare(b.id)).slice(0, RECENT_WORK_TICKET_LIMIT);
+  const lines = [
+    "## Recent Work", RW_NOTE,
+    ...(caller.missingProject ? ["The project linked to this conversation is unavailable; confirm the target project with the user before continuing project work."] : []),
+    ...(sel.length ? sel.map(recentTicketLines) : ["No active or recent tickets in scope."]),
+    ...(tickets.length > sel.length ? [`${tickets.length - sel.length} additional ticket(s) in scope; inspect via kulo_status.`] : []),
+  ];
+  const ticketContent = cap(lines.join("\n\n"), 1150);
+  const boards = formatRecentWorkTaskBoardsSection(st, projs, sets, cid, RECENT_WORK_BOARD_BUDGET_CHARS);
+  const content = cap(boards ? `${ticketContent}\n\n${boards}` : ticketContent, RECENT_WORK_LIMIT);
+  return { enabled: true, content, revision: sha256Hex(content), ...scope };
 }

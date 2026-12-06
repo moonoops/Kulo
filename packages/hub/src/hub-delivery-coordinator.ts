@@ -8,13 +8,11 @@ export class KeyedSerialQueue {
   enqueue<T>(k: string, op: () => Promise<T>): Promise<T> {
     const cur = (this.#q.get(k) ?? Promise.resolve()).catch(() => {}).then(op);
     this.#q.set(k, cur);
-    const done = () => { if (this.#q.get(k) === cur) this.#q.delete(k); };
+    const done = () => void (this.#q.get(k) === cur && this.#q.delete(k));
     void cur.then(done, done);
     return cur;
   }
-  async drain() {
-    while (this.#q.size) await Promise.allSettled([...this.#q.values()]);
-  }
+  async drain() { while (this.#q.size) await Promise.allSettled([...this.#q.values()]); }
 }
 
 export class HubDeliveryCoordinator {
@@ -51,9 +49,7 @@ export class HubDeliveryCoordinator {
         const st = await this.#h.snapshot(KuloStateDoc, ctx);
         if (st?.processedCommands?.[i.id] || st?.commandIndex[i.id]) DR.legacyDeliveryConflict();
         for (const [k, c] of Object.entries(st?.processedCommands ?? {})) {
-          if (c.action === "chat.send" && k === `req:${c.ticketId}:${i.id}` && (i.action !== "chat.send" || i.topicId !== c.ticketId)) {
-            DR.legacyDeliveryConflict();
-          }
+          if (c.action === "chat.send" && k === `req:${c.ticketId}:${i.id}` && (i.action !== "chat.send" || i.topicId !== c.ticketId)) DR.legacyDeliveryConflict();
         }
       }
       return op(r);

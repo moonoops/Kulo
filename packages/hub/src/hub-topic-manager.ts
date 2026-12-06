@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { BACKGROUND_CONTEXT as BG, type Context as Ctx } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as BG, withCancel, type Context as Ctx } from "@earendil-works/chord/context";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import * as D from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
@@ -11,19 +12,19 @@ import { repairHistoricalChatAttachments } from "./chat-attachment-deliveries.js
 import { chatReceiptData, queuedChatEntries } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
 import { abortConversationSafely } from "./conversation-abort.js";
-import { ConversationQueries } from "./conversation-query.js";
-import { compact } from "./core/validation.js";
+import { ConversationQueries } from "./conversation-history.js";
+import { compact, isRecord } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { entryTimestamp } from "./hub-display-projection.js";
 import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import { KuloProjects, KuloProjectsDoc, ProjectError, assertProjectBinding } from "./projects.js";
+import { TITLE_INSTRUCTIONS } from "./prompts.js";
 import { ORCHESTRATOR_MAX_TURNS } from "./run-health-policy.js";
 import { createTopicNotificationBaseline, detectMainSessionNotification, type TopicNotificationBaseline } from "./session-notifications.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { abortSideQuestionConversations, offlineSideQuestionsInTx } from "./side-questions.js";
 import * as S from "./state.js";
 import { cloneDurable as clone } from "./ticket-card-view.js";
-import { KuloTopicTitles } from "./topic-titles.js";
 import type { KuloUploadStore } from "./uploads.js";
 import type { KuloVoiceCalls } from "./voice-calls.js";
 
@@ -32,8 +33,9 @@ type Msg = P.ChatDisplayItem;
 type Live = P.LiveStreamState;
 type State = S.KuloDurableState;
 type Preview = { preview: string; at?: number };
-type Cache = WatchedTopicCache;
-function fail(s: number, c: string, m: string, d?: { activeTickets?: string[] }): never { throw new ProjectError(s, c, m, d); }
+function fail(s: number, c: string, m: string, d?: { activeTickets?: string[] }): never {
+  throw new ProjectError(s, c, m, d);
+}
 function isHealthTurn(es: readonly D.EntryRecord[]) {
   let saw = false;
   for (let i = es.length - 1; i >= 0; i--) {
@@ -62,11 +64,16 @@ export interface WatchedTopicCache {
   notificationBaseline: TopicNotificationBaseline; lastEntriesRef?: readonly D.EntryRecord[]; lastInboxRef?: unknown;
   lastRedactionRevision?: number; lastUploadRevision?: number; lastPreview?: Preview;
 }
-export type TopicView = Pick<Cache, "topicId" | "messages" | "live"> & { conversationId: number; historyBefore?: number };
+export type TopicView = Pick<WatchedTopicCache, "topicId" | "messages" | "live"> & { conversationId: number; historyBefore?: number };
 export function requireTopic(st: Readonly<State> | undefined, id: string) {
   const t = own(st?.topics, id);
   if (t?.deletedAt) fail(404, "topic_deleted", "会话已删除。");
   if (!t) fail(404, "topic_not_found", "会话不存在。");
+  return t;
+}
+function liveTopic(st: Readonly<State> | undefined, id: string) {
+  const t = st?.topics?.[id];
+  if (!t || t.deletedAt) fail(404, "topic_not_found", "会话不存在或已删除。");
   return t;
 }
 export interface TopicEventListener {
@@ -104,7 +111,7 @@ const cutoff = (days?: number) => Date.now() - (days ?? 7) * 86_400_000;
 
 export class HubTopicManager {
   readonly #d: HubTopicManagerDeps;
-  readonly #c = new Map<string, Cache>();
+  readonly #c = new Map<string, WatchedTopicCache>();
   readonly #tc = new Map<string, string>();
   readonly #pc = new Map<string, Preview>();
   readonly #act = new Map<string, Promise<void>>();
@@ -114,16 +121,7 @@ export class HubTopicManager {
   #ar: Promise<Topic[]> | null = null;
 
   constructor(deps: HubTopicManagerDeps) {
-    const p = deps.projection;
-    const redactTools = (l: Live) => ({ ...l, activeTools: l.activeTools.map((t) => HEALTH_TOOLS.has(t.name) ? { callId: t.callId, name: t.name, actionMeta: t.actionMeta } : t) });
-    this.#d = {
-      ...deps,
-      projection: {
-        hydrateMessages: async (...a) => redactHealth(await p.hydrateMessages(...a)),
-        projectTopicMessages: (...a) => redactHealth(p.projectTopicMessages(...a)),
-        projectTopicLiveState: (...a) => redactTools(p.projectTopicLiveState(...a)),
-      },
-    };
+    this.#d = deps;
     this.#tt = new KuloTopicTitles({
       harness: deps.harness, agent: () => deps.orchestrator.resolveAgent(), publish: (t) => this.emitTopics(t),
       extensions: () => [deps.orchestrator.redactionExt], redact: this.#red,
@@ -135,16 +133,16 @@ export class HubTopicManager {
   #tx = <T>(fn: (tx: D.Tx) => Promise<T>, ctx: Ctx) => this.#d.harness.commit(fn, ctx);
   #snap = (ctx: Ctx) => this.#d.harness.snapshot(S.KuloStateDoc, ctx);
   #conv = (cid: number, ctx: Ctx) => this.#d.harness.conversation(cid as D.ConversationId, ctx);
-  #live = (v: D.ConversationView, cid: number, c: D.Conversation) => redactCredentialData(this.#d.projection.projectTopicLiveState(v, cid, c), this.#red);
+  #hyd = async (es: readonly D.EntryRecord[], cid: number, ctx?: Ctx) => redactHealth(await this.#d.projection.hydrateMessages(es, cid, ctx));
+  #pMsg = (v: D.ConversationView, cid: number) => redactHealth(this.#d.projection.projectTopicMessages(v, cid));
+  #live(v: D.ConversationView, cid: number, c: D.Conversation) {
+    const l = this.#d.projection.projectTopicLiveState(v, cid, c);
+    return redactCredentialData({ ...l, activeTools: l.activeTools.map((t) => HEALTH_TOOLS.has(t.name) ? { callId: t.callId, name: t.name, actionMeta: t.actionMeta } : t) }, this.#red);
+  }
   #offSq = (tx: D.Tx, id: string, cid: number, r: string, now = Date.now()) => offlineSideQuestionsInTx(tx, { topicId: id, conversationId: cid, reason: r, now, redact: this.#red });
-  #abortSq = (ids: number[], ctx: Ctx) => ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve();
-  #discard = (tks: P.TicketRecord[]) => Promise.allSettled(tks.map((t) => this.#d.cleanup.discardTicketStagedWorkspace(t)));
-  #closeBrowser = (id: string) => this.#d.cleanup.closeOrchestratorBrowserSession(id);
-  #spec = (r: boolean, cwd: string) => {
-    const o = this.#d.orchestrator;
-    return { ...o.resolveAgent(), extensions: o.extensions(r), tools: o.tools(r), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS };
-  };
-  async #drop(id: string, c: Cache, abortCtx?: Ctx) {
+  #abortSq = (ids: number[], ctx: Ctx) => (ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve());
+  #spec = (r: boolean, cwd: string) => ({ ...this.#d.orchestrator.resolveAgent(), extensions: this.#d.orchestrator.extensions(r), tools: this.#d.orchestrator.tools(r), cwd, maxTurns: ORCHESTRATOR_MAX_TURNS });
+  async #drop(id: string, c: WatchedTopicCache, abortCtx?: Ctx) {
     if (abortCtx) {
       await abortConversationSafely(this.#d.harness, c.conversation, abortCtx);
       await c.watch.stop();
@@ -153,15 +151,16 @@ export class HubTopicManager {
     this.#c.delete(id);
     await c.watch.stop().catch(() => {});
   }
+  async #matchOrDrop(id: string, cid: number) {
+    const cur = this.#c.get(id);
+    if (cur && Number(cur.conversation.id) === cid) return cur;
+    if (cur) await this.#drop(id, cur);
+  }
   async #busy(tx: D.Tx, cid: number, st?: State) {
     const [live, inbox] = await Promise.all([tx.doc(D.LiveDoc, cid as D.ConversationId), tx.doc(D.InboxDoc, cid as D.ConversationId)]);
     return Boolean(live.run || inbox.items.length || st?.pausedChats?.[String(cid)]?.length || this.#d.isMainBrainBusy?.(cid));
   }
   #canArch = (t: Topic, cut: number) => t.id !== "root" && !t.master && !t.deletedAt && !t.archived && t.updatedAt < cut && !this.#act.has(t.id) && !this.#c.get(t.id)?.live.busy;
-  #withC(id: string, fn: (c: Cache) => void) {
-    const c = this.#c.get(id);
-    if (c) fn(c);
-  }
   getCache(id: string) { return this.#c.get(id); }
   hasCache(id: string) { return this.#c.has(id); }
   listWatchedCaches() { return [...this.#c.values()]; }
@@ -196,20 +195,19 @@ export class HubTopicManager {
     this.#c.clear();
   }
   inspectBusyTopics() { return [...this.#c.entries()].filter(([, c]) => c.live.busy).map(([id]) => id); }
-  refreshTopic(id: string) { this.#withC(id, (c) => this.refreshContent(c)); }
-  refreshTopicLive(id: string) { this.#withC(id, (c) => this.refreshContent(c, c.watch.value, { allowMemoize: true })); }
+  refreshTopic(id: string) { if (this.#c.has(id)) this.refreshContent(this.#c.get(id)!); }
+  refreshTopicLive(id: string) { if (this.#c.has(id)) this.refreshContent(this.#c.get(id)!, this.#c.get(id)!.watch.value, { allowMemoize: true }); }
   refreshByConversation(cid: number) { for (const c of this.#c.values()) if (Number(c.conversation.id) === cid) this.refreshContent(c); }
   refreshAll() { for (const c of this.#c.values()) this.refreshContent(c); }
   async unwatchTopic(id: string, ctx: Ctx = BG) { if (this.#c.has(id)) await this.#drop(id, this.#c.get(id)!, ctx); }
   async unwatchDeletedTopics(st: Readonly<State> | undefined, ctx: Ctx = BG) {
     for (const [id, c] of this.#c) if (st?.topics?.[id]?.deletedAt) {
-      await this.#closeBrowser(id);
+      await this.#d.cleanup.closeOrchestratorBrowserSession(id);
       await this.#drop(id, c, ctx);
     }
   }
-  async replaceWatchedTopic(id: string, conv: D.Conversation, ctx: Ctx = BG): Promise<Cache> {
-    const prev = this.#c.get(id);
-    if (prev && Number(prev.conversation.id) !== Number(conv.id)) await this.#drop(id, prev);
+  async replaceWatchedTopic(id: string, conv: D.Conversation, ctx: Ctx = BG): Promise<WatchedTopicCache> {
+    await this.#matchOrDrop(id, Number(conv.id));
     this.#pc.delete(id);
     const cache = await this.ensureTopicWatched(id, conv, ctx);
     this.emitTopics(await this.listTopics(ctx));
@@ -222,7 +220,11 @@ export class HubTopicManager {
     if (this.#ar) return this.#ar;
     const run = this.#archiveRun(ctx);
     this.#ar = run;
-    try { return await run; } finally { if (this.#ar === run) this.#ar = null; }
+    try {
+      return await run;
+    } finally {
+      if (this.#ar === run) this.#ar = null;
+    }
   }
   async #archiveRun(ctx: Ctx): Promise<Topic[]> {
     const [cfgSnap, stSnap] = await Promise.all([this.#d.harness.snapshot(KuloSettingsDoc, ctx), this.#snap(ctx)]);
@@ -255,7 +257,7 @@ export class HubTopicManager {
     }, ctx);
     await this.#abortSq(sqIds, ctx);
     if (archived.length) {
-      for (const t of archived) await this.#closeBrowser(t.id);
+      for (const t of archived) await this.#d.cleanup.closeOrchestratorBrowserSession(t.id);
       this.emitTopics(allTopics);
     }
     return archived;
@@ -290,8 +292,7 @@ export class HubTopicManager {
     const { updated, allTopics, staged, sqIds } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
       S.ensureDefaultRootTopic(st, this.#d.settingsStore.getAgentName());
-      const t = st.topics?.[id];
-      if (!t || t.deletedAt) fail(404, "topic_not_found", "会话不存在或已删除。");
+      const t = liveTopic(st, id);
       if (patch.title?.trim()) {
         t.title = patch.title.trim().slice(0, 120);
         delete t.draft;
@@ -324,7 +325,7 @@ export class HubTopicManager {
     }, ctx);
     await this.#abortSq(sqIds, ctx);
     if (staged.length) {
-      await this.#discard(staged);
+      await Promise.allSettled(staged.map((t) => this.#d.cleanup.discardTicketStagedWorkspace(t)));
       this.#d.runtimeGates.resumeIfNotRecovering();
       await this.#d.runtimeGates.broadcastTickets(ctx);
     }
@@ -336,8 +337,7 @@ export class HubTopicManager {
     const reason = "会话已删除";
     const { cid, sqIds, staged, hadUnf, changed: initChanged } = await this.#tx(async (tx) => {
       const st = await tx.doc(S.KuloStateDoc);
-      const t = st.topics?.[id];
-      if (!t || t.deletedAt) fail(404, "topic_not_found", "会话不存在或已删除。");
+      const t = liveTopic(st, id);
       if (t.master) fail(400, "default_topic", "默认主对话不可删除。");
       const unf = S.findBlockingTopicTickets(st, id, t.conversationId);
       if (unf.length && !opts.stopTasks) fail(409, "topic_tasks_running", "会话仍有进行中或待合入的任务，请停止或合并相关任务后删除。", { activeTickets: unf.map((x) => x.id) });
@@ -363,8 +363,8 @@ export class HubTopicManager {
       staged.push(...s.stagedToDiscard);
       changed ||= s.closedCount > 0;
     }
-    if (staged.length) await this.#discard(staged);
-    await this.#closeBrowser(id);
+    if (staged.length) await Promise.allSettled(staged.map((t) => this.#d.cleanup.discardTicketStagedWorkspace(t)));
+    await this.#d.cleanup.closeOrchestratorBrowserSession(id);
     const wasWatched = this.#c.has(id);
     await this.unwatchTopic(id, ctx);
     const conv = !wasWatched ? await this.#conv(cid, ctx).catch(() => undefined) : undefined;
@@ -385,9 +385,9 @@ export class HubTopicManager {
     if (!c || Number(c.conversation.id) !== t.conversationId) fail(404, "topic_not_found", "会话不存在。");
     publish(this.#view(c));
   }
-  #view(c: Cache): TopicView {
-    return { topicId: c.topicId, conversationId: Number(c.conversation.id), messages: c.messages, historyBefore: this.getTopicHistoryBefore(c.topicId), live: c.live };
-  }
+  #view = (c: WatchedTopicCache): TopicView => ({
+    topicId: c.topicId, conversationId: Number(c.conversation.id), messages: c.messages, historyBefore: this.getTopicHistoryBefore(c.topicId), live: c.live,
+  });
   getTopicHistoryBefore(id: string) {
     const v = this.#c.get(id)?.watch.value;
     return v?.before != null && v.entries[0] ? Number(v.entries[0].id) : undefined;
@@ -398,7 +398,7 @@ export class HubTopicManager {
     const page = await c.conversation.entries({ maxEntryId: (before - 1) as D.EntryId }, 120, undefined, ctx);
     const es = [...page.items].reverse();
     const cid = Number(c.conversation.id);
-    return compact({ conversationId: cid, messages: await this.#d.projection.hydrateMessages(es, cid), beforeEntryId: page.next && es[0] ? Number(es[0].id) : undefined, hasMore: Boolean(page.next) });
+    return compact({ conversationId: cid, messages: await this.#hyd(es, cid), beforeEntryId: page.next && es[0] ? Number(es[0].id) : undefined, hasMore: Boolean(page.next) });
   }
   #qsvc() {
     return (this.#qs ??= new ConversationQueries({
@@ -412,25 +412,23 @@ export class HubTopicManager {
         }).map((t) => ({ ...t, title: this.#red(t.title) }));
       },
       conversation: (id, ctx) => this.#conv(id, ctx),
-      project: (es, id, ctx) => this.#d.projection.hydrateMessages(es, id, ctx),
+      project: (es, id, ctx) => this.#hyd(es, id, ctx),
       attachment: (assetId, cid) => {
         const r = this.#d.uploads.getUpload(assetId)?.record;
-        if (!r || (r.ownerId != null && !r.referenceScopes?.includes(`conversation:${cid}`))) return;
-        return redactCredentialData(this.#d.uploads.toChatAttachment(r), this.#red);
+        return !r || (r.ownerId != null && !r.referenceScopes?.includes(`conversation:${cid}`)) ? undefined : redactCredentialData(this.#d.uploads.toChatAttachment(r), this.#red);
       },
     }));
   }
   searchConversations(i: P.ConversationSearchInput, ctx: Ctx = BG) { return this.#qsvc().search(i, ctx); }
   getTopicMessageWindow(id: string, msgId: number, ctx: Ctx = BG) { return this.#qsvc().messageWindow(id, msgId, ctx); }
   listTopicFiles(id: string, i: { cursor?: string; limit?: number } = {}, ctx: Ctx = BG) { return this.#qsvc().files(id, i, ctx); }
-  async resolveWatchedTopic(id: string, ctx: Ctx): Promise<Cache> {
+  async resolveWatchedTopic(id: string, ctx: Ctx): Promise<WatchedTopicCache> {
     const t = requireTopic(await this.#snap(ctx), id);
-    const cur = this.#c.get(id);
-    if (cur && Number(cur.conversation.id) === t.conversationId) {
+    const cur = await this.#matchOrDrop(id, t.conversationId);
+    if (cur) {
       await this.#d.contextCompaction.align(cur.conversation.id, ctx);
       return cur;
     }
-    if (cur) await this.#drop(id, cur);
     const conv = await this.#conv(t.conversationId, ctx);
     if (!conv) fail(500, "conversation_missing", "会话引用的对话记录不存在。");
     const cwd = t.projectId ? (await this.#d.projects.get(t.projectId, ctx)).workspaceDir : this.#d.orchestrator.mainWorkspaceDir;
@@ -438,35 +436,33 @@ export class HubTopicManager {
     await this.#d.contextCompaction.align(conv.id, ctx);
     return this.ensureTopicWatched(id, conv, ctx);
   }
-  async ensureTopicWatched(id: string, conv: D.Conversation, ctx: Ctx): Promise<Cache> {
+  async ensureTopicWatched(id: string, conv: D.Conversation, ctx: Ctx): Promise<WatchedTopicCache> {
     const cid = Number(conv.id);
-    const cur = this.#c.get(id);
-    if (cur && Number(cur.conversation.id) === cid) return cur;
-    if (cur) await this.#drop(id, cur);
+    const cur = await this.#matchOrDrop(id, cid);
+    if (cur) return cur;
     const watch = await conv.watch(ctx, { min: 80, max: 160 });
     try {
       await repairHistoricalChatAttachments(this.#d.harness, this.#d.uploads, queuedChatEntries(watch.value).entries, cid, ctx);
-      await this.#d.projection.hydrateMessages(watch.value.entries, cid);
+      await this.#hyd(watch.value.entries, cid);
       if (this.#closed()) throw new Error("Hub is closed");
     } catch (e) {
       await watch.stop();
       throw e;
     }
-    const att = this.#c.get(id);
-    if (att && Number(att.conversation.id) === cid) {
+    const att = await this.#matchOrDrop(id, cid);
+    if (att) {
       await watch.stop();
       return att;
     }
-    if (att) await this.#drop(id, att);
-    const messages = this.#d.projection.projectTopicMessages(watch.value, cid);
+    const messages = this.#pMsg(watch.value, cid);
     const live = this.#live(watch.value, cid, conv);
-    const cache: Cache = {
+    const cache: WatchedTopicCache = {
       topicId: id, conversation: conv, watch, messages, live, notificationBaseline: createTopicNotificationBaseline(messages, live),
       lastEntriesRef: watch.value.entries, lastInboxRef: watch.value.docs["pi.inbox"],
       lastRedactionRevision: this.#d.connectionManager.redactionRevision, lastUploadRevision: this.#d.uploads.revision,
     };
     this.#c.set(id, cache);
-    watch.start(async (call) => { if (call.kind === "value") this.refreshContent(cache, call.value, { allowMemoize: true }); });
+    watch.start(async (call) => void (call.kind === "value" && this.refreshContent(cache, call.value, { allowMemoize: true })));
     return cache;
   }
   async ensureTopicWatchedByConversation(cid: number, ctx: Ctx) {
@@ -480,9 +476,9 @@ export class HubTopicManager {
     const conv = await this.#conv(cid, ctx);
     if (conv) await this.ensureTopicWatched(id, conv, ctx);
   }
-  refreshContent(c: Cache, v = c.watch.value, opts?: { allowMemoize?: boolean }) {
+  refreshContent(c: WatchedTopicCache, v = c.watch.value, opts?: { allowMemoize?: boolean }) {
     if (this.#closed() || this.#c.get(c.topicId) !== c) return;
-    const { connectionManager: cm, uploads: up, projection: proj, runtimeGates: g } = this.#d;
+    const { connectionManager: cm, uploads: up, runtimeGates: g } = this.#d;
     const cid = Number(c.conversation.id);
     const preRev = cm.redactionRevision;
     const inbox = v.docs["pi.inbox"];
@@ -491,7 +487,7 @@ export class HubTopicManager {
     const reuse = Boolean(opts?.allowMemoize) && c.lastEntriesRef === v.entries && c.lastInboxRef === inbox
       && c.lastRedactionRevision === preRev && cm.redactionRevision === preRev && c.lastUploadRevision === up.revision;
     const messagesChanged = !reuse;
-    const messages = reuse ? c.messages : proj.projectTopicMessages(v, cid);
+    const messages = reuse ? c.messages : this.#pMsg(v, cid);
     if (messagesChanged) Object.assign(c, { messages, lastEntriesRef: v.entries, lastInboxRef: inbox, lastRedactionRevision: cm.redactionRevision, lastUploadRevision: up.revision });
     if ((messagesChanged || wasBusy) && !c.live.busy && v.entries.some(D.CompactionEntry.is)) {
       void this.#d.contextCompaction.pruneCommittedBaseline(c.conversation.id, BG, false).catch(() => {});
@@ -556,5 +552,161 @@ export class HubTopicManager {
     this.#tc.clear();
     for (const t of enriched) if (!t.deletedAt && t.title) this.#tc.set(t.id, t.title);
     for (const l of this.#d.listeners) l.onTopics?.(enriched);
+  }
+}
+
+export { TITLE_INSTRUCTIONS };
+const GREET = /^(?:你好|您好|嗨|哈{1,4}|在吗|测试|hello|hi|hey)[\s\p{P}\p{S}]*$/iu;
+const BAD_TITLE = "Invalid title response";
+type TitleFail = NonNullable<S.TopicTitleJob["failure"]>;
+class TitleError extends Error {
+  constructor(readonly failure: TitleFail) { super(failure.message); }
+}
+export function createTopicTitleJob(raw: string, atts: string[], fb: string, o?: { localOnly?: boolean }): S.TopicTitleJob | undefined {
+  const t = raw.trim();
+  if (!(/\p{L}/u.test(t) && Array.from(t).length >= 3 && !GREET.test(t)) && !atts.length) return;
+  return compact({ status: "pending" as const, fallbackTitle: fb, userText: t.slice(0, 4000), attachmentNames: atts.slice(0, 20).map((n) => n.slice(0, 240)), localOnly: o?.localOnly ? (true as const) : undefined });
+}
+export function parseTopicTitle(raw: string): string | null {
+  const r: unknown = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, ""));
+  if (!isRecord(r) || !("title" in r) || (r.title !== null && typeof r.title !== "string")) throw new Error(BAD_TITLE);
+  if (r.title === null) return null;
+  const t = r.title.trim();
+  if (!t || Array.from(t).length > 48 || /[\r\n\u0000-\u001f\u007f]/.test(t)) throw new Error(BAD_TITLE);
+  return t;
+}
+export function titleGenerationFailure(e: unknown): TitleFail {
+  if (e instanceof TitleError) return e.failure;
+  return e instanceof SyntaxError || (e instanceof Error && e.message === BAD_TITLE)
+    ? { code: "invalid_response", message: "Title response was not valid bounded JSON." }
+    : { code: "generation_error", message: "Title generation did not complete." };
+}
+export function completedTopicTitle(status: string, m: AssistantMessage | undefined): string | null {
+  if (m?.stopReason === "error") {
+    throw new TitleError(/thinking (?:budget|level)|thinkingBudget|thinkingLevel/i.test(m.errorMessage ?? "")
+      ? { code: "thinking_configuration", message: "Provider rejected the model thinking configuration." }
+      : { code: "provider_error", message: "Provider rejected the title request." });
+  }
+  if (status !== "done" || m?.stopReason !== "stop") throw new Error("Title generation did not complete");
+  return parseTopicTitle(m.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
+}
+export function retryFailedTopicTitle(j: Pick<S.TopicTitleJob, "retryCount" | "failure" | "conversationId"> & { status: string }) {
+  if (j.status !== "failed" || (j.retryCount ?? 0) >= 1 || j.failure?.code === "invalid_response") return;
+  Object.assign(j, { status: "pending", retryCount: (j.retryCount ?? 0) + 1 });
+  delete j.conversationId;
+  delete j.failure;
+}
+const titleEligible = (st: Readonly<State> | undefined, id: string, reqP = true) => {
+  const t = st?.topics?.[id];
+  const j = st?.topicTitles?.[id];
+  return Boolean(t && !t.deletedAt && !t.master && j && t.title === j.fallbackTitle && (!reqP || j.status === "pending"));
+};
+interface TopicTitleHost {
+  harness: D.Harness; agent: () => { model: { provider: string; modelId: string }; thinkingLevel: P.BuiltinThinkingEffort };
+  publish: (ts: Topic[]) => void; extensions?: () => D.Extension[]; redact?: (t: string) => string;
+  completeBackgroundTitle?: (i: { systemPrompt: string; userContent: string; signal?: AbortSignal; localOnly?: boolean }) => Promise<string | undefined>;
+}
+export class KuloTopicTitles {
+  readonly #h: TopicTitleHost;
+  readonly #pend = new Set<string>();
+  readonly #act = new Map<string, Promise<void>>();
+  readonly #life = withCancel(BG);
+  #closed = false;
+  constructor(h: TopicTitleHost) { this.#h = h; }
+  track(id: string) { this.#pend.add(id); }
+  #tx = <T>(fn: (st: State) => T) => this.#h.harness.commit(async (tx) => fn(await tx.doc(S.KuloStateDoc)), this.#life.context);
+  async start(): Promise<string[]> {
+    await this.#tx((st) => {
+      for (const [id, j] of Object.entries(st.topicTitles ?? {})) if (titleEligible(st, id, false)) retryFailedTopicTitle(j);
+    });
+    const st = await this.#h.harness.snapshot(S.KuloStateDoc, this.#life.context);
+    const ids = Object.keys(st?.topicTitles ?? {}).filter((id) => titleEligible(st, id));
+    for (const id of ids) {
+      this.track(id);
+      if (st?.topicTitles?.[id]?.assistantText != null) this.#queue(id);
+    }
+    return ids.filter((id) => st?.topicTitles?.[id]?.assistantText == null);
+  }
+  observe(id: string, msgs: readonly Msg[], busy: boolean) {
+    if (this.#closed || busy || !this.#pend.has(id)) return;
+    const reply = msgs.find((m) => m.role === "assistant" && m.text.trim());
+    if (reply) this.#queue(id, reply.text);
+  }
+  #queue(id: string, reply?: string) {
+    if (this.#closed || this.#act.has(id)) return;
+    const run = this.#gen(id, reply).catch(async (e: unknown) => {
+      if (this.#closed) return;
+      const f = titleGenerationFailure(e);
+      await this.#finish(id, "failed", undefined, f);
+      console.warn("[KuloTopicTitle]", id, f.code, f.message);
+    }).catch((e: unknown) => {
+      if (!this.#closed) console.error("[KuloTopicTitle] Could not persist generation outcome", id, e instanceof Error ? e.name : "error");
+    }).finally(() => this.#act.delete(id));
+    this.#act.set(id, run);
+  }
+  async #gen(id: string, reply?: string) {
+    const { harness: h, agent, completeBackgroundTitle: bg } = this.#h;
+    const ctx = this.#life.context;
+    const job = await this.#tx((st) => {
+      if (!titleEligible(st, id)) return;
+      const cur = st.topicTitles![id]!;
+      if (cur.assistantText == null && reply == null) return;
+      cur.assistantText ??= reply!.slice(0, 4000);
+      return clone(cur);
+    });
+    if (!job) return void this.#pend.delete(id);
+    const uc = JSON.stringify({ user: job.userText, attachments: job.attachmentNames, assistant: job.assistantText });
+    if (job.conversationId == null && bg) {
+      try {
+        const raw = await bg(compact({ systemPrompt: TITLE_INSTRUCTIONS, userContent: uc, signal: ctx.abortSignal, localOnly: job.localOnly }));
+        if (raw) return this.#finish(id, "done", parseTopicTitle(raw));
+      } catch {
+        // fallback to durable title conversation
+      }
+    }
+    if (job.localOnly) return this.#closed ? undefined : this.#finish(id, "cancelled");
+    let conv = job.conversationId == null ? undefined : await h.conversation(job.conversationId as D.ConversationId, ctx);
+    if (!conv) {
+      conv = await h.createConversation({
+        ownership: { kind: "ownerless" },
+        agent: { ...agent(), extensions: this.#h.extensions?.() ?? [], tools: [], modelTools: [], maxTurns: 1, instructions: TITLE_INSTRUCTIONS },
+      }, ctx);
+      const cid = Number(conv.id);
+      if (!(await this.#tx((st) => {
+        if (!titleEligible(st, id)) return false;
+        st.topicTitles![id]!.conversationId = cid;
+        return true;
+      }))) return void this.#pend.delete(id);
+    }
+    const sub = await conv.submit({ type: "input", whenBusy: "reject", requestId: `kulo:topic-title:${id}`, content: uc }, ctx);
+    const settled = await sub.wait(ctx);
+    const entry = (await conv.entries({}, 8, undefined, ctx)).items.find(D.AssistantEntry.is);
+    if (!entry || !D.AssistantEntry.is(entry)) throw new Error("Title generation returned no response");
+    const m = entry.model?.[0];
+    await this.#finish(id, "done", completedTopicTitle(settled.status, m?.role === "assistant" ? m : undefined));
+  }
+  async #finish(id: string, status: "done" | "failed" | "cancelled", title?: string | null, failure?: TitleFail) {
+    const ts = await this.#tx((st) => {
+      const j = st.topicTitles?.[id];
+      if (!j || j.status !== "pending") return;
+      if (!titleEligible(st, id)) {
+        j.status = "cancelled";
+        return;
+      }
+      j.status = status;
+      if (failure) j.failure = failure;
+      const safe = title ? (this.#h.redact ? this.#h.redact(title).trim() : title) : undefined;
+      if (!safe) return;
+      st.topics![id]!.title = safe;
+      return S.listSortedTopics(st);
+    });
+    this.#pend.delete(id);
+    if (ts) this.#h.publish(ts);
+  }
+  async close() {
+    this.#closed = true;
+    this.#life.cancel();
+    await Promise.allSettled(this.#act.values());
+    this.#pend.clear();
   }
 }

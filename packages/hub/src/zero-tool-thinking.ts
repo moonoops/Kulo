@@ -12,13 +12,8 @@ export const isGoogleThinkingApi = (api: Api): boolean => api === "google-vertex
 
 export function resolveZeroToolThinkingLevel(model: Model<Api>, models: Models): ModelThinkingLevel {
   if (!model.reasoning) return "off";
-  let map = model.thinkingLevelMap;
-  if (!map) {
-    for (const provider of BUILTIN_PROVIDERS) {
-      const candidate = models.getModel(provider, model.id)?.thinkingLevelMap;
-      if (candidate) { map = candidate; break; }
-    }
-  }
+  let map = model.thinkingLevelMap
+    ?? BUILTIN_PROVIDERS.map((p) => models.getModel(p, model.id)?.thinkingLevelMap).find(Boolean);
   if (!map) {
     const id = model.id.toLowerCase();
     if (isGoogleThinkingApi(model.api)) {
@@ -34,6 +29,8 @@ export function resolveZeroToolThinkingLevel(model: Model<Api>, models: Models):
 
 export function suppressGoogleThoughtSummaries(api: Api, payload: unknown): unknown {
   if (!isGoogleThinkingApi(api)) return payload;
-  const rec = asRecord(payload), config = asRecord(rec?.config), thinking = asRecord(config?.thinkingConfig);
+  const rec = asRecord(payload);
+  const config = asRecord(rec?.config);
+  const thinking = asRecord(config?.thinkingConfig);
   return rec && config && thinking ? { ...rec, config: { ...config, thinkingConfig: { ...thinking, includeThoughts: false } } } : payload;
 }

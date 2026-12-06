@@ -5,9 +5,6 @@ import type { KuloUploadStore } from "./uploads.js";
 
 export const REPORT_DELIVERABLE_OVERFLOW_CHARS = 8_000;
 export const REPORT_DELIVERABLE_PREVIEW_CHARS = 2_000;
-export const REPORT_SUMMARY_MAX_CHARS = 4_000;
-export const REPORT_QUESTION_MAX_CHARS = 2_000;
-export const CARD_DELIVERABLE_MAX_CHARS = 2_000;
 export const SUBAGENT_INLINE_MAX_CHARS = 8_000;
 export const INSPECT_RESULT_MAX_UTF8_BYTES = 8_192;
 export const ORCHESTRATOR_TOOL_OVERFLOW_ALLOWLIST = new Set<string>(["read", "bash", "web_fetch"]);
@@ -19,6 +16,9 @@ export const ORCHESTRATOR_TOOL_OVERFLOW_MAX_LINES = 1_600;
 export const TOOL_OVERFLOW_MARKER_PREFIX = "[KULO_TOOL_OVERFLOW ";
 export const TOOL_OVERFLOW_MARKER_RE = /\[KULO_TOOL_OVERFLOW\s+asset_id="([^"]+)"/i;
 
+const SUMMARY_MAX = 4_000;
+const QUESTION_MAX = 2_000;
+const CARD_DELIV_MAX = 2_000;
 const TRUNC = " ...[truncated]";
 const MD_LINK = /\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)/g;
 const EDIT_TOOL = /\b(write|edit|patch|apply_patch|multi_replace|create_file|write_file|delete_file)\b/i;
@@ -61,12 +61,10 @@ export function persistOverflowSpill(i: {
   return { id: saved.id, name: saved.name, size: saved.size, persistedText: loaded ? i.uploads.readUploadBytes(loaded).toString("utf8") : i.text };
 }
 
-export function extractMarkdownSourceLinks(text: string) {
-  const seen = new Set<string>();
-  const links: Array<{ title: string; url: string }> = [];
+function extractMarkdownSourceLinks(text: string) {
+  const seen = new Set<string>(), links: Array<{ title: string; url: string }> = [];
   for (const m of text.matchAll(MD_LINK)) {
-    const title = m[1]?.trim();
-    const url = m[2]?.trim();
+    const title = m[1]?.trim(), url = m[2]?.trim();
     if (!title || !url || seen.has(url)) continue;
     seen.add(url);
     links.push({ title, url });
@@ -76,42 +74,40 @@ export function extractMarkdownSourceLinks(text: string) {
 }
 
 export const clampReportBounds = (r: WorkerReportRecord): WorkerReportRecord => ({
-  ...r, summary: clampText(r.summary, REPORT_SUMMARY_MAX_CHARS),
-  ...(r.question !== undefined ? { question: clampText(r.question, REPORT_QUESTION_MAX_CHARS) } : {}),
+  ...r, summary: clampText(r.summary, SUMMARY_MAX),
+  ...(r.question !== undefined ? { question: clampText(r.question, QUESTION_MAX) } : {}),
 });
 
 export function spillOversizedReport(o: {
   uploads?: KuloUploadStore; ticketId: string; runEpoch: number; version: number | string;
   ownerConversationId: number; originConversationId?: number; report: WorkerReportRecord;
 }): WorkerReportRecord {
-  const bounded = clampReportBounds(o.report);
-  const full = bounded.deliverable;
+  const bounded = clampReportBounds(o.report), full = bounded.deliverable;
   if (!full || full.length <= REPORT_DELIVERABLE_OVERFLOW_CHARS) return bounded;
   let head = full.slice(0, REPORT_DELIVERABLE_PREVIEW_CHARS);
   const nl = head.lastIndexOf("\n");
   if (nl > REPORT_DELIVERABLE_PREVIEW_CHARS - 200) head = head.slice(0, nl);
   const missing = extractMarkdownSourceLinks(full).filter((l) => !head.includes(l.url));
   const sources = missing.length ? `\n\nPreserved Sources:\n${missing.slice(0, 15).map((l) => `- [${l.title}](${l.url})`).join("\n")}` : "";
-  if (!o.uploads) return { ...bounded, deliverable: `${head}\n\n[Deliverable truncated to ${head.length} of ${full.length} chars]${sources}` };
+  if (!o.uploads) {
+    return { ...bounded, deliverable: `${head}\n\n[Deliverable truncated to ${head.length} of ${full.length} chars]${sources}` };
+  }
   const safeT = o.ticketId.replace(/[^A-Za-z0-9._-]/g, "_");
   const safeV = String(o.version).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 40);
-  const bindScopes = [`ticket:${o.ticketId}`, `conversation:${o.ownerConversationId}`];
-  if (o.originConversationId !== undefined) bindScopes.push(`conversation:${o.originConversationId}`);
+  const bindScopes = [`ticket:${o.ticketId}`, `conversation:${o.ownerConversationId}`, ...(o.originConversationId !== undefined ? [`conversation:${o.originConversationId}`] : [])];
   const saved = persistOverflowSpill({
     uploads: o.uploads, name: `overflow-report-${safeT}-e${o.runEpoch}-v${safeV}.md`, mimeType: "text/markdown", text: full,
     ownerId: `agent:${o.ownerConversationId}`, idempotencyKey: `spillover:${o.ticketId}:${o.runEpoch}:${o.version}`, bindScopes,
   });
   const overflowAsset: OverflowReportAsset = { id: saved.id, name: saved.name, size: saved.size, totalChars: full.length };
-  return {
-    ...bounded, overflowAsset,
-    deliverable: `${head}\n\n[Deliverable truncated to ${head.length} of ${full.length} chars; full text stored in internal overflowAsset "${saved.id}" (${saved.name}). Inspect via kulo_inspect_asset(asset_id="${saved.id}", offset=..., limit=...).]${sources}`,
-  };
+  const note = `[Deliverable truncated to ${head.length} of ${full.length} chars; full text stored in internal overflowAsset "${saved.id}" (${saved.name}). Inspect via kulo_inspect_asset(asset_id="${saved.id}", offset=..., limit=...).]`;
+  return { ...bounded, overflowAsset, deliverable: `${head}\n\n${note}${sources}` };
 }
 
 export function clampTicketCardReport(r: WorkerReportRecord | undefined) {
   if (!r) return undefined;
   const b = clampReportBounds(r);
-  return !b.deliverable || b.deliverable.length <= CARD_DELIVERABLE_MAX_CHARS ? b : { ...b, deliverable: clampText(b.deliverable, CARD_DELIVERABLE_MAX_CHARS) };
+  return !b.deliverable || b.deliverable.length <= CARD_DELIV_MAX ? b : { ...b, deliverable: clampText(b.deliverable, CARD_DELIV_MAX) };
 }
 
 export function inferBuiltInWorkerPhaseAndFiles(o: {
@@ -128,8 +124,7 @@ export function inferBuiltInWorkerPhaseAndFiles(o: {
     const last = o.recentEntries.at(-1)!;
     phase = last.kind === "assistant" ? "responding"
       : (last.kind === "tool_call" || last.kind === "tool_result")
-        ? (VERIFY_TEXT.test(last.summary) ? "verifying" : isEdit("", last.summary) ? "editing" : "investigating")
-        : "investigating";
+        ? (VERIFY_TEXT.test(last.summary) ? "verifying" : isEdit("", last.summary) ? "editing" : "investigating") : "investigating";
   }
   const touched = new Set<string>();
   const ws = o.workspaceDir?.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -141,10 +136,8 @@ export function inferBuiltInWorkerPhaseAndFiles(o: {
       if (ws && c.startsWith(`${ws}/`)) c = c.slice(ws.length + 1);
       else if (c.startsWith("/")) continue;
       if (!c || c.length > 240 || c.startsWith("..") || c.startsWith(".git/")) continue;
-      if (!touched.has(c)) {
-        touched.add(c);
-        if (touched.size >= 25) return;
-      }
+      touched.add(c);
+      if (touched.size >= 25) return;
     }
   };
   for (const e of o.recentEntries) if (e.kind === "tool_call" || e.kind === "tool_result") scan(e.summary);
@@ -192,7 +185,9 @@ export function boundInspectResult(result: WorkerInspectResult, maxBytes = INSPE
       for (const t of out.activeTools) t.name = clip(t.name, 80);
       shrink(180, 160, 0, 5, 180);
       if (out.touchedFiles) out.touchedFiles = out.touchedFiles.map((p) => clip(p, 80));
-      if (out.external?.permissions && out.external.permissions.length > 3) out.external.permissions = out.external.permissions.slice(0, 3);
+      if (out.external?.permissions && out.external.permissions.length > 3) {
+        out.external.permissions = out.external.permissions.slice(0, 3);
+      }
     },
   ]) {
     step();

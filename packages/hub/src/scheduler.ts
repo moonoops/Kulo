@@ -12,14 +12,13 @@ import {
 } from "./prompts.js";
 import * as ES from "./scheduler-external-settle.js";
 import { selectCitedSources } from "./search-sources.js";
-import { SettingsAssistantDoc } from "./settings-doc.js";
 import * as S from "./state.js";
 import { settlePendingSubagentsInTx } from "./subagent-runner.js";
 import {
   beginTicketRecovery, epochOutwardActions, formatOutwardActionsSummary, resolveSupersededTickets,
   type createFailureRecoveryTask,
 } from "./task-recovery.js";
-import { cloneDurable, isTicketClosed, type WorkerModelSelection } from "./ticket-card-view.js";
+import { applyQuotaPauseInTx, cloneDurable, discardStagedMetadataInTx, isTicketClosed, stagedInfoOf, type WorkerModelSelection } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import { classifyQuotaPauseFromUnanswered, isQuotaPauseCheckpoint } from "./ticket-quota-pause.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
@@ -68,31 +67,29 @@ export interface WorkerTicketTaskDependencies {
   };
 }
 
-export type WorkerTicketTaskInit =
+type WorkerTicketTaskInit =
   | WorkerTicketTaskDependencies
   | (Omit<WorkerTicketTaskDependencies, "envManager" | "uploads" | "getMaxConcurrentWorkers"> & {
-      services: Pick<HubServices, "envManager" | "uploads" | "settings" | "redact">;
-      getMaxConcurrentWorkers?: () => number;
+      services: Pick<HubServices, "envManager" | "uploads" | "settings" | "redact">; getMaxConcurrentWorkers?: () => number;
     });
 
-const BG = BACKGROUND_CONTEXT;
-const ABORTED = { status: "terminal", outcome: { status: "aborted" } } as const;
-const COMPLETED = { status: "terminal", outcome: { status: "completed", result: null } } as const;
-const runPhase = (checkpoint: WorkerTicketTaskState) => ({ status: "running" as const, checkpoint });
-const sleepPhase = (until: number, checkpoint: WorkerTicketTaskState) => ({ status: "sleeping" as const, until, checkpoint });
+const BG = BACKGROUND_CONTEXT, { ABORTED, COMPLETED, runPhase, sleepPhase } = ES;
 const isStale = (t: P.TicketRecord | undefined, epoch: number) => !t || isTicketClosed(t) || t.runEpoch !== epoch;
 const isBlockedWait = (w: P.TicketWait | undefined, r: P.WorkerReportRecord | undefined) =>
   Boolean(w && (w.reason === "user" || w.reason === "coordinator") && r?.state === "blocked");
-
 const commitVal = (rt: RT, ctx: Context, val: Awaited<ReturnType<TxFn>>) => rt.commit(async () => val, ctx);
-
 const commitT = (
-  rt: RT, ctx: Context, id: string,
-  fn: (t: P.TicketRecord | undefined, st: S.KuloDurableState, tx: Parameters<TxFn>[0]) => ReturnType<TxFn>,
+  rt: RT, ctx: Context, id: string, fn: (t: P.TicketRecord | undefined, st: S.KuloDurableState, tx: Parameters<TxFn>[0]) => ReturnType<TxFn>,
 ) => rt.commit(async (tx) => {
   const st = await tx.doc(S.KuloStateDoc);
   return fn(st.tickets[id], st, tx);
 }, ctx);
+const validDeadline = (until: number | undefined): number => {
+  if (until === undefined || !Number.isFinite(until) || until < 0) {
+    throw new Error("Timed Worker wait requires a valid deadline");
+  }
+  return until;
+};
 
 function normalizeDeps(init: WorkerTicketTaskInit): WorkerTicketTaskDependencies {
   if (!("services" in init)) return init;
@@ -124,9 +121,23 @@ function attachBuiltInDiff(t: P.TicketRecord, diff: P.StagedWorkspaceDiffSummary
 export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
   const deps = normalizeDeps(init);
   const redact = (v: string) => deps.redact?.(v) ?? v;
-  const online = (t: RO) => TD.areTicketDevicesOnline(t, (id) => deps.envManager.getEnvDescriptor(id));
-  const deferOf = (t: RO | undefined, now: number) =>
-    t?.schedule && !t.wakePending ? deps.scheduledWakeDeferUntil?.(t, now) ?? null : null;
+  const online = (t: RO) => TD.isOnlineTicket(deps.envManager, t);
+  const deferOf = (t: RO | undefined, now: number) => (t?.schedule && !t.wakePending ? deps.scheduledWakeDeferUntil?.(t, now) ?? null : null);
+  const releaseAndAbort = async (rt: RT, ctx: Context, ticketId: string, runEpoch: number, taskId?: number) => {
+    let released = false;
+    await commitT(rt, ctx, ticketId, async (cur, st) => {
+      if (cur?.runEpoch === runEpoch) {
+        S.releaseSlot(st, ticketId);
+        if (taskId !== undefined && cur.activeTaskId === taskId) cur.activeTaskId = undefined;
+        released = true;
+      }
+      return ABORTED;
+    });
+    if (released) {
+      await deps.onTicketSettled?.(ticketId);
+      deps.onTicketsChanged?.();
+    }
+  };
 
   return defineTask<WorkerTicketTaskInput, WorkerTicketTaskState, null>({
     name: "kulo.worker_ticket", version: 1, initial: () => ({ phase: "acquire_slot" }),
@@ -134,9 +145,10 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
       acquire_slot: async (task, rt, ctx) => {
         const { ticketId, runEpoch } = task.input;
         for (;;) {
-          let notified = false, waitForSlot = false;
-          let started: { ticketId: string; workerConvId: number; runEpoch: number } | undefined;
+          let notified = false;
+          let waitForSlot = false;
           let waitingReason: P.TicketWait["reason"] | undefined;
+          let started: { ticketId: string; workerConvId: number; runEpoch: number } | undefined;
           await commitT(rt, ctx, ticketId, async (t, st) => {
             if (isStale(t, runEpoch)) {
               if (t?.runEpoch === runEpoch) S.releaseSlot(st, ticketId);
@@ -153,11 +165,13 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               t!.activeTaskId = undefined;
               return COMPLETED;
             };
+            const pauseSubs = (touch = false) => {
+              S.transitionTicketStatus(t!, "pausing", now);
+              if (touch) t!.updatedAt = now;
+              return sleepPhase(now + 300, { phase: "acquire_slot" });
+            };
             if (t!.waiting && t!.waiting.reason !== "project") {
-              if (S.hasActiveSubagents(st, t!.id)) {
-                S.transitionTicketStatus(t!, "pausing", now);
-                return sleepPhase(now + 300, { phase: "acquire_slot" });
-              }
+              if (S.hasActiveSubagents(st, t!.id)) return pauseSubs();
               return park(t!.waiting.reason, t!.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t!));
             }
             const capDefer = deferOf(t, now);
@@ -169,12 +183,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             if (agentBlock) return applyAgentBlock(t!, agentBlock, now);
             if (!online(t!)) {
               t!.waiting = { reason: "env", since: now, detail: `执行设备 ${t!.envId} 离线` };
-              if (S.hasActiveSubagents(st, t!.id)) {
-                S.transitionTicketStatus(t!, "pausing", now);
-                t!.updatedAt = now;
-                return sleepPhase(now + 300, { phase: "acquire_slot" });
-              }
-              return park("env");
+              return S.hasActiveSubagents(st, t!.id) ? pauseSubs(true) : park("env");
             }
             const runnable = (c: RO) => online(c) && deps.isTicketRunnable?.(c, st) !== false;
             if (!S.tryClaimSlot(st, t!.id, deps.getMaxConcurrentWorkers(), { isRunnable: runnable })) {
@@ -208,10 +217,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             const cur = snap?.tickets[ticketId];
             const capDefer = deferOf(cur, rt.now());
             if (
-              !cur || cur.status !== "queued" || cur.runEpoch !== runEpoch || cur.waiting
-              || (capDefer != null && capDefer > rt.now()) || deps.ticketAgentBlock?.(cur)
-              || !online(cur) || snap.slots.holders.includes(cur.id)
-              || snap.slots.holders.length < deps.getMaxConcurrentWorkers()
+              !cur || cur.status !== "queued" || cur.runEpoch !== runEpoch || cur.waiting || (capDefer != null && capDefer > rt.now())
+              || deps.ticketAgentBlock?.(cur) || !online(cur) || snap.slots.holders.includes(cur.id) || snap.slots.holders.length < deps.getMaxConcurrentWorkers()
             ) break;
           }
         }
@@ -221,36 +228,19 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         const { ticketId, runEpoch } = task.input;
         const snap = await rt.snapshot(S.KuloStateDoc, ctx);
         const t = snap?.tickets[ticketId];
-        if (isStale(t, runEpoch)) {
-          let curRun = false;
-          await commitT(rt, ctx, ticketId, async (cur, st) => {
-            if (cur?.runEpoch === runEpoch) {
-              S.releaseSlot(st, ticketId);
-              curRun = true;
-            }
-            return ABORTED;
-          });
-          if (curRun) {
-            await deps.onTicketSettled?.(ticketId);
-            deps.onTicketsChanged?.();
-          }
-          return;
-        }
+        if (isStale(t, runEpoch)) return releaseAndAbort(rt, ctx, ticketId, runEpoch);
         const agentBlock = deps.ticketAgentBlock?.(t!);
         if (agentBlock) {
           await commitT(rt, ctx, t!.id, async (cur) => (!cur || cur.runEpoch !== runEpoch ? ABORTED : applyAgentBlock(cur, agentBlock, rt.now())));
           return;
         }
-        try { TD.bindDispatchedAttachments(deps.uploads, t!); }
-        catch (err) {
-          const unansweredDetail = redact(err instanceof Error ? err.message : String(err));
-          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: "无法准备工单输入附件", unansweredDetail }));
+        try {
+          TD.bindDispatchedAttachments(deps.uploads, t!);
+        } catch (err) {
+          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: "无法准备工单输入附件", unansweredDetail: redact(err instanceof Error ? err.message : String(err)) }));
           return;
         }
-        if (t!.externalExecution) {
-          await ES.startExternalWorkerRun(deps, t!, task.input, rt, ctx);
-          return;
-        }
+        if (t!.externalExecution) return ES.startExternalWorkerRun(deps, t!, task.input, rt, ctx);
 
         try {
           if (t!.executionDomain !== "android") {
@@ -267,11 +257,10 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             }
             const effDir = activeStaged ?? t!.workspaceDir;
             const modeRec = snap?.ticketExecutionModes?.[t!.id];
-            const execEnv = deps.envManager.createWorkerExecutionEnv(t!.envId, effDir, compact({
-              scratchDir: t!.scratchDir, projectId: t!.projectId, grantRevision: t!.grantRevision,
-              readOnly: t!.readOnly, executionKey: t!.id, stagedTaskId: activeStaged ? t!.id : undefined,
+            const execEnv = TD.createTicketWorkerEnv(deps.envManager, t!, {
+              dir: effDir, executionKey: t!.id, stagedTaskId: activeStaged ? t!.id : undefined,
               executionMode: modeRec?.runEpoch === t!.runEpoch ? modeRec.mode : undefined,
-            }));
+            });
             for (const dir of [effDir, ...(t!.scratchDir ? [t!.scratchDir] : [])]) {
               const r = await execEnv.createDir(dir, { recursive: true }, ctx);
               if (!r.ok) throw new Error(r.error.message);
@@ -330,23 +319,24 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         }
         const settled = await sub.wait(ctx);
         await workerConv.waitForIdle(ctx);
-        let fallbackSummary: string | undefined, unansweredReason: string | undefined, unansweredDetail: string | undefined;
+        let fallbackSummary: string | undefined;
+        let unansweredReason: string | undefined;
+        let unansweredDetail: string | undefined;
         if (settled.status === "done" && settled.type === "input") {
           fallbackSummary = ES.extractFallbackAssistantText((await rt.context(t!.workerConversationId as never, ctx)).entries);
         } else if (settled.status === "unanswered") {
           unansweredReason = settled.reason;
-          if (settled.detail !== undefined) unansweredDetail = typeof settled.detail === "string" ? settled.detail : JSON.stringify(settled.detail);
+          if (settled.detail !== undefined) {
+            unansweredDetail = typeof settled.detail === "string" ? settled.detail : JSON.stringify(settled.detail);
+          }
         }
         await commitVal(rt, ctx, runPhase(compact({ phase: "deliver_report" as const, fallbackSummary, unansweredReason, unansweredDetail })));
       },
 
-      external_wait: async (task, rt, ctx) => {
-        await ES.pollExternalWorkerRun(deps, task.input, task.state.checkpoint.failures ?? 0, rt, ctx);
-      },
+      external_wait: (task, rt, ctx) => ES.pollExternalWorkerRun(deps, task.input, task.state.checkpoint.failures ?? 0, rt, ctx),
 
       deliver_report: async (task, rt, ctx) => {
-        const { ticketId, runEpoch } = task.input;
-        const cp = task.state.checkpoint;
+        const { ticketId, runEpoch } = task.input, cp = task.state.checkpoint;
         const snap = await rt.snapshot(S.KuloStateDoc, ctx);
         const pending = snap?.tickets[ticketId];
         if (!pending || pending.runEpoch !== runEpoch) {
@@ -356,7 +346,9 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         const quotaCp = isQuotaPauseCheckpoint(cp);
         if (S.hasActiveSubagents(snap!, pending.id)) {
           await commitT(rt, ctx, pending.id, async (cur) => {
-            if (cur?.runEpoch === runEpoch && (cur.waiting || quotaCp)) S.transitionTicketStatus(cur, "pausing", rt.now());
+            if (cur?.runEpoch === runEpoch && (cur.waiting || quotaCp)) {
+              S.transitionTicketStatus(cur, "pausing", rt.now());
+            }
             return sleepPhase(rt.now() + 300, cp);
           });
           return;
@@ -364,21 +356,22 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } } : pending;
         const cleanup = await deps.prepareTicketRelease?.(relTarget, ctx);
         let builtInDiff: P.StagedWorkspaceDiffSummary | undefined;
-        let builtInZeroDiscarded = false, extZeroDiscarded = false;
-        let parked = false, interruptedContinue = false, settledRun = false;
+        let builtInZeroDiscarded = false;
+        let extZeroDiscarded = false;
+        let parked = false;
+        let interruptedContinue = false;
+        let settledRun = false;
         let waitingReason: P.TicketWait["reason"] | undefined;
         let relay: {
           ticketId: string; title: string; role: string; boardId?: string; reviewTicketId?: string; originConvId?: number;
           report: P.WorkerReportRecord; stagedDiff?: P.StagedWorkspaceDiffSummary;
           uncertainReason?: P.ExternalAgentUncertainReason; hasNativeSession?: boolean;
         } | undefined;
-        const willReady = !pending.waiting && !cp.unansweredReason
-          && (!pending.latestReport || pending.latestReport.state === "ready" || pending.latestReport.state === "progress");
-        const ws = pending.workspaceStaging, ext = pending.externalExecution;
+        const willReady = !pending.waiting && !cp.unansweredReason && (!pending.latestReport || pending.latestReport.state === "ready" || pending.latestReport.state === "progress");
+        const stg = stagedInfoOf(pending);
         if (
-          !ext && ws?.mode === "staged" && ws.stagedCwd && !ws.appliedAt && !ws.discardedAt && !isTicketClosed(pending)
+          stg.kind === "builtin" && stg.active && !isTicketClosed(pending) && deps.inspectBuiltInStagedDiff
           && !(pending.waiting && pending.waiting.reason !== "quota" && !isBlockedWait(pending.waiting, pending.latestReport))
-          && deps.inspectBuiltInStagedDiff
         ) {
           builtInDiff = await deps.inspectBuiltInStagedDiff(pending, ctx).catch(() => undefined);
           if (builtInDiff && !builtInDiff.hasChanges && willReady && !cleanup?.cleanupPending && deps.discardBuiltInStagedWorkspace) {
@@ -386,11 +379,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             builtInZeroDiscarded = true;
           }
         }
-        if (
-          ext?.workspaceMode === "staged" && ext.stagedCwd && !ext.stagedAppliedAt && ext.stagedDiff?.hasChanges === false
-          && ext.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending)
-        ) {
-          await deps.envManager.requestExternalAgent(pending.envId, { operation: "close", runId: ext.runId, discardStaged: true }).catch(() => {});
+        if (stg.kind === "external" && stg.active && stg.diff?.hasChanges === false && pending.externalExecution?.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending)) {
+          await deps.envManager.requestExternalAgent(pending.envId, { operation: "close", runId: pending.externalExecution.runId, discardStaged: true }).catch(() => {});
           extZeroDiscarded = true;
         }
         const { evidence, availableSources } = ES.collectSearchEvidence(
@@ -427,8 +417,7 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             if (t.waiting.reason === "quota") attachBuiltInDiff(t, builtInDiff);
             parkWait(t.waiting.reason, t.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t));
             if (t.waiting.reason === "time") {
-              const until = t.waiting.until;
-              if (until === undefined || !Number.isFinite(until) || until < 0) throw new Error("Timed Worker wait requires a valid deadline");
+              const until = validDeadline(t.waiting.until);
               t.activeTaskId = task.id as number;
               return sleepPhase(Math.max(now, until), { phase: "wait_until" });
             }
@@ -441,14 +430,10 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             ? classifyQuotaPauseFromUnanswered({
                 ticket: t, unansweredReason: cp.unansweredReason, unansweredDetail: cp.unansweredDetail,
                 ...deps.getWorkerModelContext?.(t), redact: deps.redact, now,
-              })
-            : undefined;
+              }) : undefined;
           if (quotaPause) {
             attachBuiltInDiff(t, builtInDiff);
-            t.quotaPause = quotaPause;
-            t.waiting = { reason: "quota", since: now, detail: quotaPause.errorMessage };
-            t.latestReport = { state: "progress", summary: `额度已暂停：${quotaPause.errorMessage}`, at: now };
-            t.recovery = undefined;
+            applyQuotaPauseInTx(t, quotaPause, now);
             delete t.finalRelayPending;
             parkWait("quota", false);
             return COMPLETED;
@@ -474,13 +459,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             };
           }
           t.latestReport = finalReport;
-          if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt) {
-            if (builtInZeroDiscarded && finalReport.state === "ready") {
-              t.workspaceStaging.discardedAt = now;
-              delete t.workspaceStaging.stagedCwd;
-              delete t.workspaceStaging.stagedDiff;
-            } else attachBuiltInDiff(t, builtInDiff);
-          }
+          if (builtInZeroDiscarded && finalReport.state === "ready") discardStagedMetadataInTx(t, now, { includeExternal: false });
+          else attachBuiltInDiff(t, builtInDiff);
           if (extZeroDiscarded && finalReport.state === "ready" && t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt) {
             delete t.externalExecution.stagedCwd;
           }
@@ -491,7 +471,9 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
               ? { ...t.waiting, detail: t.waiting.detail ?? finalReport.question ?? finalReport.summary }
               : { reason: "coordinator", since: now, detail: finalReport.question ?? finalReport.summary };
             waitingReason = t.waiting.reason;
-          } else t.waiting = undefined;
+          } else {
+            t.waiting = undefined;
+          }
           S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
           if (finalReport.state === "ready") resolveSupersededTickets(st, t, now);
           if (finalReport.state === "failed" && deps.recoveryTask) {
@@ -523,9 +505,8 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           t.finalRelayPending = true;
           const activeDiff = S.hasPendingWorkspaceApply(t) ? (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff) : undefined;
           relay = compact({
-            ticketId: String(t.id), title: String(t.title), role: String(t.role),
-            boardId: t.boardId, reviewTicketId: t.reviewTicketId, originConvId: t.originConversationId,
-            stagedDiff: activeDiff ? cloneDurable(activeDiff) : undefined,
+            ticketId: String(t.id), title: String(t.title), role: String(t.role), boardId: t.boardId, reviewTicketId: t.reviewTicketId,
+            originConvId: t.originConversationId, stagedDiff: activeDiff ? cloneDurable(activeDiff) : undefined,
             uncertainReason: t.externalExecution?.uncertainReason, hasNativeSession: t.externalExecution?.sessionId ? true : undefined,
             report: cloneDurable(finalReport),
           });
@@ -553,14 +534,15 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
             const { title, role, boardId, reviewTicketId, report, stagedDiff, uncertainReason, hasNativeSession } = relay;
             const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
             const searchSuggestions = sources.length
-              ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3)
-              : [];
+              ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3) : [];
             const relayText = formatWorkerRelayMessage(compact({
               ticketId, title, role, boardId, reviewTicketId, report,
               stagedLines: stagedDiff ? formatStagedDiffRelayLines(stagedDiff) : [], sources, uncertainReason, hasNativeSession,
             }));
             const eventTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
-            if (deps.onOriginConversationRelayed) await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
+            if (deps.onOriginConversationRelayed) {
+              await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
+            }
             let notifyInline = false;
             await commitT(rt, ctx, ticketId, async (cur, st, tx) => {
               if (cur?.deliveryClaim === "claimed_inline") return undefined;
@@ -597,24 +579,18 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
         let repeated = false, continueExternal = false;
         await commitT(rt, ctx, ticketId, async (t, st, tx) => {
           if (t?.runEpoch === runEpoch) delete t.finalRelayPending;
-          const originAlive = Boolean(t && TD.isTicketOriginTopicAlive(st, await tx.doc(SettingsAssistantDoc), t.originTopicId, true));
           if (t?.runEpoch === runEpoch && t.status === "ready" && t.externalExecution && t.wakePending && t.resumePrompt && !t.cleanupPending) {
             S.transitionTicketStatus(t, "waiting", rt.now());
             t.waiting = { reason: "time", since: rt.now(), until: rt.now(), detail: "继续已收到的补充要求" };
             continueExternal = true;
             return COMPLETED;
           }
-          if (t?.runEpoch === runEpoch && t.status === "ready" && t.schedule?.repeatEverySeconds && t.schedule.deletedAt === undefined && originAlive) {
-            const now = rt.now();
-            const nextRunAt = TD.computeNextRepeatRunAt({ ...t.schedule, nextRunAt: null }, now);
-            t.schedule.nextRunAt = nextRunAt;
-            t.updatedAt = now;
-            repeated = true;
-            if (S.hasPendingWorkspaceApply(t)) return COMPLETED;
-            t.waiting = { reason: "time", since: now, until: nextRunAt, detail: "等待下次定时执行" };
-            S.transitionTicketStatus(t, "waiting", now);
-            t.activeTaskId = Number(task.id);
-            return sleepPhase(nextRunAt, { phase: "wait_until" });
+          if (t?.runEpoch === runEpoch) {
+            const rep = await TD.scheduleNextRepeatInTx(tx, st, t, rt.now(), { requireUnarchived: true, resetNextRun: true, taskId: Number(task.id) });
+            if (rep.scheduled) {
+              repeated = true;
+              return rep.waiting ? sleepPhase(rep.nextRunAt!, { phase: "wait_until" }) : COMPLETED;
+            }
           }
           return COMPLETED;
         });
@@ -629,53 +605,42 @@ export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
           await commitVal(rt, ctx, ABORTED);
           return;
         }
-        const until = t.waiting.until;
-        if (until === undefined || !Number.isFinite(until) || until < 0) throw new Error("Timed Worker wait requires a valid deadline");
-        if (until > rt.now()) {
-          await rt.sleepUntil(until, { phase: "wait_until" }, ctx);
-          return;
-        }
+        const until = validDeadline(t.waiting.until);
+        if (until > rt.now()) return rt.sleepUntil(until, { phase: "wait_until" }, ctx);
         if (S.hasPendingWorkspaceApply(t)) {
-          await rt.sleepUntil(rt.now() + 5_000, { phase: "wait_until" }, ctx);
-          return;
+          return rt.sleepUntil(rt.now() + 5_000, { phase: "wait_until" }, ctx);
         }
         const capDefer = deferOf(t, rt.now());
         if (capDefer != null && capDefer > rt.now()) {
           await commitT(rt, ctx, t.id, async (live) => {
-            if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || !live.schedule) return ABORTED;
+            if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || !live.schedule) {
+              return ABORTED;
+            }
             applyCapDefer(live, capDefer, rt.now());
             return sleepPhase(capDefer, { phase: "wait_until" });
           });
           deps.onTicketsChanged?.();
           return;
         }
-        if (!deps.resumeWaitingTicket) throw new Error("Timed Worker waits require a host resumeWaitingTicket handler");
+        if (!deps.resumeWaitingTicket) {
+          throw new Error("Timed Worker waits require a host resumeWaitingTicket handler");
+        }
         let shouldResume = false;
         await commitT(rt, ctx, t.id, async (live) => {
-          if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time") return ABORTED;
+          if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time") {
+            return ABORTED;
+          }
           live.wakePending = true;
           if (live.activeTaskId === Number(task.id)) live.activeTaskId = undefined;
           shouldResume = true;
           return COMPLETED;
         });
-        if (shouldResume) void deps.resumeWaitingTicket(t.id, BG).catch((err) => console.error("[KuloScheduleWake]", err));
+        if (shouldResume) {
+          void deps.resumeWaitingTicket(t.id, BG).catch((err) => console.error("[KuloScheduleWake]", err));
+        }
       },
     },
 
-    abort: async (task, rt, ctx) => {
-      let settled = false;
-      await commitT(rt, ctx, task.input.ticketId, async (t, st) => {
-        if (t?.runEpoch === task.input.runEpoch) {
-          S.releaseSlot(st, task.input.ticketId);
-          settled = true;
-          if (t.activeTaskId === (task.id as number)) t.activeTaskId = undefined;
-        }
-        return ABORTED;
-      });
-      if (settled) {
-        await deps.onTicketSettled?.(task.input.ticketId);
-        deps.onTicketsChanged?.();
-      }
-    },
+    abort: (task, rt, ctx) => releaseAndAbort(rt, ctx, task.input.ticketId, task.input.runEpoch, task.id as number),
   });
 }

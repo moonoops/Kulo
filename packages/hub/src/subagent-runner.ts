@@ -9,38 +9,34 @@ import { ProjectError } from "./projects.js";
 import { SUBAGENT_MAX_TURNS } from "./run-health-policy.js";
 import * as S from "./state.js";
 import { cloneDurable } from "./ticket-card-view.js";
+import { createTicketWorkerEnv } from "./ticket-dispatch.js";
 import type { RunSubagentsRequest, SubagentTaskOutcome } from "./tools-worker.js";
 
 const BG = BACKGROUND_CONTEXT;
 const PARTIAL_WARN = "[PARTIAL WRITE WARNING] This writable teammate did not finish cleanly; the ticket staged workspace may contain partial edits. Inspect actual files / git diff before continuing or reporting ready.";
-const STATE_RANK: Record<NonNullable<P.SubagentRecord["state"]>, number> = { running: 0, queued: 1, waiting: 2, failed: 3, ready: 4, stopped: 5 };
+const STATE_RANK: Record<NonNullable<P.SubagentRecord["state"]>, number> = {
+  running: 0, queued: 1, waiting: 2, failed: 3, ready: 4, stopped: 5,
+};
 
 export const clampSubagentTimeoutSeconds = (req: number | undefined, ro: boolean) =>
   typeof req !== "number" || !Number.isFinite(req) ? (ro ? 180 : 300) : Math.max(30, Math.min(900, Math.floor(req)));
 
 function fnv1a32(s: string) {
   let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
   return h >>> 0;
 }
 
 export function aggregateTicketSubagentSummaries(st: Readonly<S.KuloDurableState> | undefined): Map<string, P.TicketSubagentSummary> {
   const grouped = new Map<string, P.SubagentRecord[]>();
   for (const sub of Object.values(st?.subagents ?? {})) {
-    let list = grouped.get(sub.ticketId);
-    if (!list) {
-      list = [];
-      grouped.set(sub.ticketId, list);
-    }
-    list.push(sub);
+    const list = grouped.get(sub.ticketId);
+    if (list) list.push(sub);
+    else grouped.set(sub.ticketId, [sub]);
   }
   const out = new Map<string, P.TicketSubagentSummary>();
   for (const [tid, list] of grouped) {
-    const p = st?.tickets?.[tid];
-    const active = Boolean(p && (p.status === "running" || p.status === "pausing"));
+    const p = st?.tickets?.[tid], active = Boolean(p && (p.status === "running" || p.status === "pausing"));
     list.sort((a, b) => a.id.localeCompare(b.id));
     let running = 0;
     const parts = list.map((s) => {
@@ -58,8 +54,7 @@ export function buildTicketSubagentViews(st: Readonly<S.KuloDurableState> | unde
     .filter((s) => s.ticketId === tid)
     .sort((a, b) => STATE_RANK[a.state ?? "ready"] - STATE_RANK[b.state ?? "ready"] || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
     .map((s) => {
-      const raw = s.lastSummary?.trim();
-      const lastSummary = raw && raw.length > 400 ? `${raw.slice(0, 399)}…` : raw || undefined;
+      const raw = s.lastSummary?.trim(), lastSummary = raw && raw.length > 400 ? `${raw.slice(0, 399)}…` : raw || undefined;
       return redactCredentialData(compact({
         id: s.id, name: s.name, role: s.role, roleLabel: s.roleLabel, readOnly: s.readOnly,
         runs: s.runs, state: s.state ?? "ready", lastSummary, updatedAt: s.updatedAt,
@@ -101,20 +96,21 @@ export function pruneClosedSubagentsInTx(st: S.KuloDurableState, maxClosed = 512
   }
 }
 
-export function extractCurrentTurnAssistantText(entries: readonly unknown[]): string {
-  for (const e of entries) {
-    if (UserEntry.is(e as never)) break;
+export function extractAssistantText(entries: readonly unknown[], opts: { stopAtUser?: boolean; reverse?: boolean } = {}): string {
+  const seq = opts.reverse ? [...entries].reverse() : entries;
+  for (const e of seq) {
+    if (opts.stopAtUser && UserEntry.is(e as never)) break;
     if (!AssistantEntry.is(e as never)) continue;
     const msg = (e as { model?: ReadonlyArray<{ role?: string; content?: unknown[] }> }).model?.[0];
     if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
     const texts = msg.content
-      .filter((b): b is { type: "text"; text: string } =>
-        Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"))
+      .filter((b): b is { type: "text"; text: string } => Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"))
       .map((b) => b.text.trim()).filter(Boolean);
     if (texts.length) return texts.join("\n");
   }
   return "";
 }
+export const extractCurrentTurnAssistantText = (entries: readonly unknown[]): string => extractAssistantText(entries, { stopAtUser: true });
 
 export interface SubagentRunnerHost {
   harness: Harness; envManager: EnvManager; isClosed: () => boolean;
@@ -142,11 +138,10 @@ function assertParentRunning(st: Readonly<S.KuloDurableState>, t: Readonly<P.Tic
 }
 
 export class KuloSubagentRunner {
-  readonly #h: SubagentRunnerHost;
   readonly #queues = new Map<number, SerialQueue>();
   readonly #draining = new Set<string>();
 
-  constructor(host: SubagentRunnerHost) { this.#h = host; }
+  constructor(private readonly h: SubagentRunnerHost) {}
   isDraining(id: string) { return this.#draining.has(id); }
 
   async runSubagents(req: RunSubagentsRequest, ctx: Context = BG): Promise<SubagentTaskOutcome[]> {
@@ -155,14 +150,16 @@ export class KuloSubagentRunner {
       q = new SerialQueue();
       this.#queues.set(req.callerConversationId, q);
     }
-    try { return await q.run(() => this.#runBatch(req, ctx)); }
-    finally { if (!q.pending && this.#queues.get(req.callerConversationId) === q) this.#queues.delete(req.callerConversationId); }
+    try {
+      return await q.run(() => this.#runBatch(req, ctx));
+    } finally {
+      if (!q.pending && this.#queues.get(req.callerConversationId) === q) this.#queues.delete(req.callerConversationId);
+    }
   }
 
   async #patchSub(t: Readonly<P.TicketRecord>, subId: string, fn: (cur: P.SubagentRecord) => void, ctx: Context) {
-    await this.#h.harness.commit(async (tx) => {
-      const st = await tx.doc(S.KuloStateDoc);
-      const cur = st.subagents?.[subId];
+    await this.h.harness.commit(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc), cur = st.subagents?.[subId];
       if (cur && st.tickets[t.id]?.runEpoch === t.runEpoch) {
         fn(cur);
         cur.updatedAt = Date.now();
@@ -170,7 +167,10 @@ export class KuloSubagentRunner {
     }, ctx);
   }
 
-  async #finishJob(j: Job, t: Readonly<P.TicketRecord>, req: RunSubagentsRequest, status: SubagentTaskOutcome["status"], summary: string, progress: string, ctx: Context) {
+  async #finishJob(
+    j: Job, t: Readonly<P.TicketRecord>, req: RunSubagentsRequest,
+    status: SubagentTaskOutcome["status"], summary: string, progress: string, ctx: Context,
+  ) {
     await this.#patchSub(t, j.record.id, (cur) => {
       cur.state = status === "done" ? "ready" : "failed";
       cur.lastSummary = summary.slice(0, 1000);
@@ -180,22 +180,20 @@ export class KuloSubagentRunner {
   }
 
   async #runBatch(req: RunSubagentsRequest, ctx: Context) {
-    const snap = await this.#h.harness.snapshot(S.KuloStateDoc, ctx);
-    const key = String(req.callerConversationId);
+    const snap = await this.h.harness.snapshot(S.KuloStateDoc, ctx), key = String(req.callerConversationId);
     if (snap?.conversationToSubagent?.[key]) throw new Error("Forbidden: Subagents cannot spawn nested subagents (max depth = 1).");
     const t = snap?.conversationToTicket[key] ? snap.tickets[snap.conversationToTicket[key]!] : undefined;
     if (!t) throw new Error("kulo_subagent can only be called inside an active Worker Ticket conversation.");
     if (t.status !== "running") throw new ProjectError(409, "worker_not_running", "所属工单尚未取得执行资格。");
-    const roles = this.#h.getRoles();
+    const roles = this.h.getRoles();
     if (!P.resolveRolePresetFromPool(roles, t.role).preset?.allowSubagents) {
       throw new Error(`Role '${t.role}' is not authorized to spawn subagents (allowSubagents=false).`);
     }
-    const maxBatch = Math.max(1, Math.min(8, this.#h.getMaxSubagentsPerTicket()));
+    const maxBatch = Math.max(1, Math.min(8, this.h.getMaxSubagentsPerTicket()));
     if (req.tasks.length > maxBatch) {
       throw new Error(`Subagent batch size (${req.tasks.length}) exceeds maxSubagentsPerTicket (${maxBatch}). Split into batches of at most ${maxBatch}.`);
     }
-    const existing = Object.values(snap?.subagents ?? {}).filter((s) => s.ticketId === t.id);
-    const maxRuns = Math.max(16, maxBatch * 4);
+    const existing = Object.values(snap?.subagents ?? {}).filter((s) => s.ticketId === t.id), maxRuns = Math.max(16, maxBatch * 4);
     const newRuns = req.tasks.filter((_, i) => !req.invocationId || !existing.some((s) => s.invocationId === `${req.invocationId}:${i}`)).length;
     if (existing.reduce((s, x) => s + x.runs, 0) + newRuns > maxRuns) {
       throw new Error(`Ticket '${t.id}' reached its subagent invocation limit (${maxRuns} runs). Please synthesize existing findings and report.`);
@@ -203,18 +201,17 @@ export class KuloSubagentRunner {
 
     const jobs = await this.#prepareJobs(req, t, roles, existing, ctx);
     if (t.executionDomain !== "android" && t.scratchDir) {
-      const staged = S.getActiveStagedCwd(t);
-      const frozen = (await this.#h.harness.snapshot(S.KuloStateDoc, ctx))?.ticketExecutionModes?.[t.id];
-      const env = this.#h.envManager.createWorkerExecutionEnv(t.envId, staged ?? t.workspaceDir, compact({
-        scratchDir: t.scratchDir, projectId: t.projectId, grantRevision: t.grantRevision, readOnly: t.readOnly, executionKey: t.id,
+      const staged = S.getActiveStagedCwd(t), frozen = (await this.h.harness.snapshot(S.KuloStateDoc, ctx))?.ticketExecutionModes?.[t.id];
+      const env = createTicketWorkerEnv(this.h.envManager, t, {
+        dir: staged ?? t.workspaceDir, executionKey: t.id,
         executionMode: frozen?.runEpoch === t.runEpoch ? frozen.mode : undefined, stagedTaskId: staged && !t.externalExecution ? t.id : undefined,
-      }));
+      });
       const r = await env.createDir(t.scratchDir, { recursive: true }, ctx);
       if (!r.ok) throw new Error(r.error.message);
     }
-    const touch = () => this.#h.touchParentActivity(t.id);
+    const touch = () => this.h.touchParentActivity(t.id);
     const onAbort = () => {
-      if (this.#h.isClosed()) return;
+      if (this.h.isClosed()) return;
       for (const j of jobs) void j.conv.abort(BG, { background: true }).catch((e) => console.error(`[KuloSubagent:abort:${j.record.id}]`, e));
     };
     ctx.abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -238,30 +235,32 @@ export class KuloSubagentRunner {
           return res;
         }),
       ));
-    } finally { ctx.abortSignal?.removeEventListener("abort", onAbort); }
+    } finally {
+      ctx.abortSignal?.removeEventListener("abort", onAbort);
+    }
   }
 
   async #prepareJobs(req: RunSubagentsRequest, t: Readonly<P.TicketRecord>, roles: Record<string, P.RolePreset>, existing: P.SubagentRecord[], ctx: Context) {
-    const jobs: Job[] = [];
-    const seen = new Set<string>();
+    const jobs: Job[] = [], seen = new Set<string>();
     let nextSeq = existing.length + 1;
     const timeoutFor = (sec: number | undefined, ro: boolean) => {
-      const ov = this.#h.getDefaultTimeoutOverrideMs?.();
+      const ov = this.h.getDefaultTimeoutOverrideMs?.();
       return ov !== undefined && sec === undefined ? ov : clampSubagentTimeoutSeconds(sec, ro) * 1000;
     };
     for (const [idx, tr] of req.tasks.entries()) {
       const invId = req.invocationId ? `${req.invocationId}:${idx}` : undefined;
       if (!tr.goal) throw new Error("Each subagent task must include a non-empty `goal`.");
       const hit = existing.find((s) =>
-        (invId && s.invocationId === invId) || (tr.agentId && s.id === tr.agentId) || (!tr.agentId && tr.name && s.name.toLowerCase() === tr.name.toLowerCase()),
+        (invId && s.invocationId === invId) || (tr.agentId && s.id === tr.agentId)
+        || (!tr.agentId && tr.name && s.name.toLowerCase() === tr.name.toLowerCase()),
       );
       if (hit) {
         if (this.#draining.has(hit.id)) throw new Error(`Teammate '${hit.name}' (${hit.id}) is still draining after an earlier timeout. Wait briefly or spawn a new teammate instead of reusing its agent_id.`);
         if (seen.has(hit.id)) throw new Error(`Cannot invoke the same teammate '${hit.name}' (${hit.id}) twice in one parallel batch. Combine the instructions or invoke sequentially.`);
         seen.add(hit.id);
-        const conv = await this.#h.harness.conversation(hit.conversationId as ConversationId, ctx);
+        const conv = await this.h.harness.conversation(hit.conversationId as ConversationId, ctx);
         if (!conv) throw new Error(`Subagent conversation for '${hit.id}' was not found.`);
-        const updated = await this.#h.harness.commit(async (tx) => {
+        const updated = await this.h.harness.commit(async (tx) => {
           const st = await tx.doc(S.KuloStateDoc);
           assertParentRunning(st, t);
           st.subagents ??= {};
@@ -274,7 +273,7 @@ export class KuloSubagentRunner {
           cur.updatedAt = Date.now();
           return cloneDurable(cur);
         }, ctx);
-        await this.#h.syncSubagentConversation(conv, t, updated, ctx);
+        await this.h.syncSubagentConversation(conv, t, updated, ctx);
         jobs.push({
           record: updated, conv, reused: true, runNumber: updated.runs,
           promptText: [`[Parent Worker Follow-Up — Round ${updated.runs}]`, tr.goal, ...(tr.scope ? ["", `[Updated Narrowed Scope]\n${tr.scope}`] : [])].join("\n"),
@@ -286,27 +285,24 @@ export class KuloSubagentRunner {
       const { roleId, preset } = P.resolveRolePresetFromPool(roles, tr.role, "scout");
       if (preset?.enabled === false) throw new Error(`子智能体角色 '${preset.label} (${roleId})' 当前已被停用，请改选其他启用中的角色。`);
       if (preset?.external) throw new Error("外部 Agent 通过 Hub 独立工单执行，请把协作需求交回主 Agent 使用 kulo_dispatch。");
-      const seq = nextSeq++;
-      const subId = `${t.id}:S-${String(seq).padStart(2, "0")}`;
-      const name = tr.name || `${roleId}-${seq}`;
+      const seq = nextSeq++, name = tr.name || `${roleId}-${seq}`;
       if (seen.has(`name:${name.toLowerCase()}`)) throw new Error(`Duplicate teammate name '${name}' in the same parallel batch. Use distinct names.`);
       seen.add(`name:${name.toLowerCase()}`);
-      const readOnly = Boolean(t.readOnly || preset?.readOnly);
-      const subAgent = this.#h.resolveSubagentAgent(preset, tr.thinkingLevel);
-      const subConv = await this.#h.harness.createConversation({
+      const readOnly = Boolean(t.readOnly || preset?.readOnly), subAgent = this.h.resolveSubagentAgent(preset, tr.thinkingLevel);
+      const subConv = await this.h.harness.createConversation({
         ownership: { kind: "ownerless" },
         agent: compact({
-          model: subAgent.model, thinkingLevel: subAgent.thinkingLevel, ...this.#h.buildSubagentTools(t, readOnly),
+          model: subAgent.model, thinkingLevel: subAgent.thinkingLevel, ...this.h.buildSubagentTools(t, readOnly),
           cwd: t.executionDomain !== "android" ? S.getEffectiveWorkspaceDir(t) : undefined, maxTurns: SUBAGENT_MAX_TURNS,
         }),
       }, ctx);
       const now = Date.now();
       const record: P.SubagentRecord = compact({
-        id: subId, state: "queued" as const, invocationId: invId, name, role: roleId, roleLabel: preset?.label ?? roleId,
-        narrowedScope: tr.scope?.trim() || undefined, ticketId: t.id, parentConversationId: req.callerConversationId,
-        conversationId: subConv.id as number, readOnly, runs: 1, createdAt: now, updatedAt: now,
+        id: `${t.id}:S-${String(seq).padStart(2, "0")}`, state: "queued" as const, invocationId: invId, name, role: roleId,
+        roleLabel: preset?.label ?? roleId, narrowedScope: tr.scope?.trim() || undefined, ticketId: t.id,
+        parentConversationId: req.callerConversationId, conversationId: subConv.id as number, readOnly, runs: 1, createdAt: now, updatedAt: now,
       });
-      await this.#h.harness.commit(async (tx) => {
+      await this.h.harness.commit(async (tx) => {
         const st = await tx.doc(S.KuloStateDoc);
         assertParentRunning(st, t);
         st.subagents ??= {};
@@ -317,8 +313,7 @@ export class KuloSubagentRunner {
       jobs.push({
         record, conv: subConv, reused: false, runNumber: 1,
         promptText: [
-          `Execute sub-task (${name}):`, "", `[Sub-task Goal]\n${tr.goal}`,
-          ...(tr.scope ? ["", `[Narrowed Scope]\n${tr.scope}`] : []), "",
+          `Execute sub-task (${name}):`, "", `[Sub-task Goal]\n${tr.goal}`, ...(tr.scope ? ["", `[Narrowed Scope]\n${tr.scope}`] : []), "",
           "Return concise findings, exact file/line references, and real command verification results directly in your response.",
         ].join("\n"),
         timeoutMs: timeoutFor(tr.timeoutSeconds, readOnly),
@@ -329,10 +324,9 @@ export class KuloSubagentRunner {
 
   async #runJob(j: Job, t: Readonly<P.TicketRecord>, req: RunSubagentsRequest, touch: () => void, ctx: Context) {
     req.onProgress?.(`[子智能体启动] ${j.record.name} (${j.record.roleLabel}/${j.record.role}${j.reused ? " · 续接" : ""})`);
-    let obs: { detach(): void } | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let obs: { detach(): void } | undefined, timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.#h.harness.commit(async (tx) => {
+      await this.h.harness.commit(async (tx) => {
         const st = await tx.doc(S.KuloStateDoc);
         assertParentRunning(st, t, true);
         const sub = st.subagents?.[j.record.id];
@@ -341,7 +335,7 @@ export class KuloSubagentRunner {
           sub.updatedAt = Date.now();
         }
       }, ctx);
-      obs = await this.#h.harness.observeConversation(j.conv.id, { advance: () => touch(), end: () => {} }, ctx, { min: 1, max: 1 }).catch(() => undefined);
+      obs = await this.h.harness.observeConversation(j.conv.id, { advance: () => touch(), end: () => {} }, ctx, { min: 1, max: 1 }).catch(() => undefined);
       const sub = await j.conv.submit({ type: "input", content: j.promptText, requestId: `kulo:subagent:${j.record.id}:${j.runNumber}` }, ctx);
       const sentinel = Symbol("timeout");
       const raced = await Promise.race([
@@ -374,13 +368,13 @@ export class KuloSubagentRunner {
   }
 
   async #handleTimeout(j: Job, t: Readonly<P.TicketRecord>, req: RunSubagentsRequest, touch: () => void, ctx: Context) {
-    const ac = new AbortController();
-    const onOuter = () => ac.abort();
+    const ac = new AbortController(), onOuter = () => ac.abort();
     ctx.abortSignal?.addEventListener("abort", onOuter, { once: true });
     const dt = setTimeout(() => ac.abort(), 5_000);
     let drained = false;
-    try { drained = await j.conv.abort(withAbortSignal(ac.signal, ctx), { background: true }).then(() => true, () => false); }
-    finally {
+    try {
+      drained = await j.conv.abort(withAbortSignal(ac.signal, ctx), { background: true }).then(() => true, () => false);
+    } finally {
       clearTimeout(dt);
       ctx.abortSignal?.removeEventListener("abort", onOuter);
     }

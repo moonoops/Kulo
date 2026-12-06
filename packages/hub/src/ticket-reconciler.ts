@@ -2,15 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { ConversationId, Harness } from "@earendil-works/pi-durable";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
-import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { resolveRoleOrDirectClient } from "./agent-routing.js";
 import type { BuiltinMemoryService } from "./builtin-memory-service.js";
-import type { KuloConnections } from "./connections.js";
 import { publishExecutionAsset } from "./content-assets.js";
-import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
 import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
 import {
@@ -20,12 +17,10 @@ import {
 import { executeHindsightTool } from "./hindsight.js";
 import type { HubComputerController } from "./hub-computer-controller.js";
 import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
-import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubHostActions } from "./hub-host-actions.js";
-import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import type { HubWatchdog } from "./hub-watchdog.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
-import { KuloProjects, ProjectError } from "./projects.js";
+import { ProjectError } from "./projects.js";
 import { formatConnectionRequestMessage, formatWorkerInitialPrompt, formatWorkerRelayMessage } from "./prompts.js";
 import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
@@ -33,82 +28,77 @@ import type { createWorkerTicketTask } from "./scheduler.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
-import { bumpModelEscalationEpoch, cloneDurable, isTicketClosed } from "./ticket-card-view.js";
+import { bumpModelEscalationEpoch, cloneDurable, discardStagedMetadataInTx, isTicketClosed, sha256Hex, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
 import type { TicketStagedApplyService } from "./ticket-quota-pause.js";
 import { abortTicketConversations } from "./ticket-stop.js";
 import type { DispatchTicketParams, SteerTicketParams } from "./tools-router.js";
-import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
+import { sanitizeDiskFilename } from "./uploads.js";
 import { computeCapDeferredDueAt, type KuloUsageCaps } from "./usage-caps.js";
 
 const BG = BACKGROUND_CONTEXT;
-const sha256 = (v: string | Uint8Array) => createHash("sha256").update(v).digest("hex");
-const pathApi = (platform: string | undefined) => (platform === "win32" ? path.win32 : path.posix);
+const SETTLED_MEDIA = new Set(["completed", "failed", "stopped", "needs_user", "needs_reconciliation"]);
+const DONE_SUB = new Set(["ready", "failed", "stopped"]);
+const usesEnv = (t: Readonly<P.TicketRecord>, envId: string) => t.envId === envId || TD.androidTargetsOf(t).includes(envId);
+const canPark = (t: Readonly<P.TicketRecord> | undefined): t is Readonly<P.TicketRecord> =>
+  Boolean(t && S.isTicketUnfinished(t) && t.status !== "waiting" && t.status !== "blocked");
 
-interface TicketReconcilerPorts {
-  watchdog: Pick<HubWatchdog, "untrack">;
-  computer: Pick<HubComputerController, "buildTicketSessionCleanupTasks">;
-  hostActions: Pick<HubHostActions, "relayRequest">;
-  connectionsBridge: Pick<HubConnectionsBridge, "resumeConnectionDecision">;
-  stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
-  mediaJobs: () => KuloMediaJobs;
-  workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
-  notifyInlineWaiters: (ticketId: string) => void;
-  ensureTopicWatchedByConversation: (conversationId: number, ctx: Context) => Promise<void>;
-  broadcastProjects: () => Promise<void>;
-  steerTicket: (params: SteerTicketParams, ctx: Context) => Promise<P.TicketCardView>;
-}
-interface TicketReconcilerDeps {
-  harness: Harness; envManager: EnvManager; projects: KuloProjects; connectionManager: KuloConnections;
-  usageCaps: KuloUsageCaps; runtimeGates: HubRuntimeGates; ports: TicketReconcilerPorts;
-}
+type ReconcilerDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "connectionManager" | "runtimeGates"> & {
+  usageCaps: KuloUsageCaps;
+  ports: {
+    watchdog: Pick<HubWatchdog, "untrack">;
+    computer: Pick<HubComputerController, "buildTicketSessionCleanupTasks">;
+    hostActions: Pick<HubHostActions, "relayRequest">;
+    connectionsBridge: Pick<HubConnectionsBridge, "resumeConnectionDecision">;
+    stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
+    mediaJobs: () => KuloMediaJobs;
+    workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
+    notifyInlineWaiters: (ticketId: string) => void;
+    ensureTopicWatchedByConversation: (conversationId: number, ctx: Context) => Promise<void>;
+    broadcastProjects: () => Promise<void>;
+    steerTicket: (params: SteerTicketParams, ctx: Context) => Promise<P.TicketCardView>;
+  };
+};
 
 export class TicketReconciler {
-  readonly #d: TicketReconcilerDeps;
   #envTransition = Promise.resolve();
   #waitTransition = Promise.resolve();
   readonly #parking = new Map<string, Promise<void>>();
 
-  constructor(
-    init: TicketReconcilerDeps | {
-      services: Pick<HubServices, "harness" | "envManager" | "projects" | "connectionManager" | "usageCaps" | "runtimeGates">;
-      ports: TicketReconcilerPorts;
-    },
-  ) {
-    this.#d = TD.unpackServices<TicketReconcilerDeps>(init);
-  }
+  constructor(private readonly d: ReconcilerDeps) {}
 
   isParking(id: string) { return this.#parking.has(id); }
-  #online = (t: Readonly<P.TicketRecord>) => TD.areTicketDevicesOnline(t, (id) => this.#d.envManager.getEnvDescriptor(id));
-  #tickets = async () => Object.values((await this.#d.harness.snapshot(S.KuloStateDoc, BG))?.tickets ?? {});
+  #online = (t: Readonly<P.TicketRecord>) => TD.isOnlineTicket(this.d.envManager, t);
+  #tickets = async () => Object.values((await this.d.harness.snapshot(S.KuloStateDoc, BG))?.tickets ?? {});
 
   #editTicket(id: string, ctx: Context, fn: (live: P.TicketRecord, st: S.KuloDurableState) => void) {
-    return this.#d.harness.commit(async (tx) => {
-      const st = await tx.doc(S.KuloStateDoc);
-      const live = st.tickets[id];
+    return this.d.harness.commit(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc), live = st.tickets[id];
       if (live) fn(live, st);
     }, ctx);
   }
 
   scheduledWakeDeferUntil(t: Readonly<P.TicketRecord>, now: number) {
     if (!t.schedule) return null;
-    const status = this.#d.usageCaps.isCappedFor("schedule");
-    return status.capped && status.resetAt != null ? computeCapDeferredDueAt(t, status.resetAt, now) : null;
+    const s = this.d.usageCaps.isCappedFor("schedule");
+    return s.capped && s.resetAt != null ? computeCapDeferredDueAt(t, s.resetAt, now) : null;
   }
 
   queueWaitReconcile() {
     this.#waitTransition = this.#waitTransition.then(async () => {
-      const { runtimeGates, ports } = this.#d;
+      const { runtimeGates, ports } = this.d;
       if (runtimeGates.isClosed()) return;
       for (const t of await this.#tickets()) {
         const wr = t.waiting?.reason;
         if ((wr !== "external" && wr !== "user") || !S.isTicketUnfinished(t)) continue;
         for (const id of t.waiting?.externalJobIds ?? []) {
           const job = await ports.mediaJobs().get(id);
-          if (!["completed", "failed", "stopped", "needs_user", "needs_reconciliation"].includes(job.status)) continue;
+          if (!SETTLED_MEDIA.has(job.status)) continue;
           await this.#editTicket(t.id, BG, (cur) => {
             const cwr = cur.waiting?.reason;
-            if (!S.isTicketUnfinished(cur) || (cwr !== "external" && cwr !== "user") || !cur.waiting?.externalJobIds?.includes(id)) return;
+            if (!S.isTicketUnfinished(cur) || (cwr !== "external" && cwr !== "user") || !cur.waiting?.externalJobIds?.includes(id)) {
+              return;
+            }
             if (job.status === "needs_user" || job.status === "needs_reconciliation") {
               cur.waiting.reason = "user";
               cur.waiting.detail = job.error ?? "媒体作业需要处理。";
@@ -123,28 +113,27 @@ export class TicketReconciler {
         }
       }
       for (const t of await this.#tickets()) {
-        if ((t.status !== "running" && t.status !== "pausing") || (t.waiting?.reason === "quota" && t.activeTaskId !== undefined)) continue;
+        if ((t.status !== "running" && t.status !== "pausing") || (t.waiting?.reason === "quota" && t.activeTaskId !== undefined)) {
+          continue;
+        }
         const w = t.waiting ?? (t.latestReport?.state === "blocked"
           ? { reason: "coordinator" as const, since: Date.now(), detail: t.latestReport.question ?? t.latestReport.summary } : undefined);
         if (w) await this.parkTicket(t.id, w);
       }
-      if (!runtimeGates.isRecovering()) {
-        for (const t of await this.#tickets()) {
-          if (t.status === "waiting" && t.wakePending && t.waiting?.reason !== "quota") await this.resumeWaitingTicket(t.id, BG);
-        }
-      }
+      const recovering = runtimeGates.isRecovering();
       for (const t of await this.#tickets()) {
         if (t.status !== "waiting") continue;
-        if (t.waiting?.reason === "connection") await this.relayConnectionRequest(t.id);
-        if (t.waiting?.reason === "coordinator" && t.waiting.waitToken?.startsWith("host-action-req:")) await ports.hostActions.relayRequest(t.id);
+        if (!recovering && t.wakePending && t.waiting?.reason !== "quota") await this.resumeWaitingTicket(t.id, BG);
+        else if (t.waiting?.reason === "connection") await this.relayConnectionRequest(t.id);
+        else if (t.waiting?.reason === "coordinator" && t.waiting.waitToken?.startsWith("host-action-req:")) await ports.hostActions.relayRequest(t.id);
       }
-    }).catch((e) => { console.error("[KuloWaitReconcile]", e); });
+    }).catch((e) => console.error("[KuloWaitReconcile]", e));
     return this.#waitTransition;
   }
 
   queueEnvReconcile() {
     this.#envTransition = this.#envTransition.then(async () => {
-      const { harness, envManager, projects, runtimeGates, ports } = this.#d;
+      const { harness, envManager, projects, runtimeGates, ports } = this.d;
       if (runtimeGates.isClosed()) return;
       for (const t of await this.#tickets()) {
         if (!S.isTicketUnfinished(t) || (t.externalExecution && t.status === "running")) continue;
@@ -154,37 +143,43 @@ export class TicketReconciler {
       }
       for (const env of envManager.listEnvs()) {
         if (!env.online) continue;
-        try { if (env.executionKind !== "native-device") await projects.reconcileDevice(env.id); }
-        catch (e) { console.error(`[KuloProjects:reconcile:${env.id}]`, e); }
+        if (env.executionKind !== "native-device") {
+          try {
+            await projects.reconcileDevice(env.id);
+          } catch (e) {
+            console.error(`[KuloProjects:reconcile:${env.id}]`, e);
+          }
+        }
         const cur = await harness.snapshot(S.KuloStateDoc, BG);
         for (const t of Object.values(cur?.tickets ?? {})) {
-          if ((t.envId !== env.id && !TD.androidTargetsOf(t).includes(env.id)) || !t.cleanupPending || cur?.slots.holders.includes(t.id)) continue;
+          if (!usesEnv(t, env.id) || !t.cleanupPending || cur?.slots.holders.includes(t.id)) continue;
           const cleanup = await this.releaseTicketExecution(t, { park: Boolean(t.waiting) && S.isTicketUnfinished(t) });
           await this.#editTicket(t.id, BG, (live, st) => {
             if (live.runEpoch !== t.runEpoch) return;
             live.cleanupPending = cleanup.cleanupPending;
             if (!cleanup.cleanupPending && (isTicketClosed(live) || (live.status === "ready" && !S.hasPendingWorkspaceApply(live)))) {
-              TD.discardStagedMetadataInTx(live, Date.now(), { includeExternal: isTicketClosed(live) });
+              discardStagedMetadataInTx(live, Date.now(), { includeExternal: isTicketClosed(live) });
             }
-            if (!cleanup.cleanupPending && live.status !== "running" && live.status !== "pausing") S.releaseSlot(st, live.id);
+            if (!cleanup.cleanupPending && live.status !== "running" && live.status !== "pausing") {
+              S.releaseSlot(st, live.id);
+            }
           });
         }
         for (const t of await this.#tickets()) {
-          const matchesEnv = t.envId === env.id || TD.androidTargetsOf(t).includes(env.id);
           const readyToWake = t.wakePending || t.waiting?.reason === "env" || (t.waiting?.reason === "time" && (t.waiting.until ?? 0) <= Date.now());
-          if (matchesEnv && this.#online(t) && t.status === "waiting" && !t.cleanupPending && t.waiting?.reason !== "quota" && readyToWake) {
+          if (usesEnv(t, env.id) && this.#online(t) && t.status === "waiting" && !t.cleanupPending && t.waiting?.reason !== "quota" && readyToWake) {
             await this.resumeWaitingTicket(t.id, BG);
           }
         }
       }
       await ports.broadcastProjects();
       await runtimeGates.broadcastTickets(BG);
-    }).catch((e) => { console.error("[KuloEnvReconcile]", e); });
+    }).catch((e) => console.error("[KuloEnvReconcile]", e));
     return this.#envTransition;
   }
 
   async relayConnectionRequest(ticketId: string) {
-    const { harness, connectionManager, runtimeGates, ports } = this.#d;
+    const { harness, connectionManager, runtimeGates, ports } = this.d;
     const t = (await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId];
     if (!t || t.status !== "waiting" || t.waiting?.reason !== "connection" || !t.waiting.waitToken) return;
     const req = await connectionManager.getRequest(t.waiting.waitToken);
@@ -206,14 +201,13 @@ export class TicketReconciler {
   }
 
   async releaseTicketExecution(t: Readonly<P.TicketRecord>, opts: { park?: boolean } = {}): Promise<{ cleanupPending: boolean }> {
-    const { harness, envManager, connectionManager, ports } = this.#d;
+    const { harness, envManager, connectionManager, ports } = this.d;
     try {
       let extPending = false;
-      const ext = t.externalExecution;
-      const runId = ext?.runId;
+      const ext = t.externalExecution, runId = ext?.runId, staged = stagedInfoOf(t);
       if (runId) {
         await Promise.allSettled([envManager.requestExternalAgent(t.envId, { operation: "cancel", runId })]);
-        const discard = Boolean(isTicketClosed(t) && ext?.stagedCwd && !ext.stagedAppliedAt);
+        const discard = isTicketClosed(t) && staged.active;
         const [closed] = await Promise.allSettled([
           envManager.requestExternalAgent(t.envId, { operation: "close", runId, ...(discard ? { discardStaged: true } : {}) }),
         ]);
@@ -225,26 +219,24 @@ export class TicketReconciler {
         const retiring = isTicketClosed(t) || t.status === "pausing";
         extPending ||= Object.values(st?.tickets ?? {}).some((c) => c.parentTicketId === t.id && (c.cleanupPending || (retiring && S.isTicketUnfinished(c))));
       }
-      const ws = t.workspaceStaging;
-      const discardBuiltIn = Boolean(
-        !ext && (isTicketClosed(t) || (t.status === "ready" && !S.hasPendingWorkspaceApply(t)))
-        && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt && ws.stagedCwd,
-      );
+      const discardBuiltIn = staged.kind === "builtin" && staged.active && (isTicketClosed(t) || (t.status === "ready" && !S.hasPendingWorkspaceApply(t)));
       const [conn, worker, ...computer] = await Promise.allSettled([
         connectionManager.revoke(t.id),
         ext || t.executionDomain === "android"
           ? Promise.resolve({ cleanupPending: extPending })
           : (async () => {
               const rel = await envManager.releaseWorkerExecutionEnv(t.envId, S.getEffectiveWorkspaceDir(t), { scratchDir: t.scratchDir, executionKey: t.id });
-              const staged = !rel.cleanupPending && discardBuiltIn ? await ports.stagedApply.discardTicketStagedWorkspace(t) : false;
-              return { cleanupPending: rel.cleanupPending || staged };
+              const stg = !rel.cleanupPending && discardBuiltIn ? await ports.stagedApply.discardTicketStagedWorkspace(t) : false;
+              return { cleanupPending: rel.cleanupPending || stg };
             })(),
         ...TD.androidTargetsOf(t).map(async (deviceId) => {
           const res = await envManager.cancelAndroid(deviceId, {
-            version: 1, controlId: `retire-${sha256(`${t.id}:${t.runEpoch}:${deviceId}:${opts.park ? "park" : "stop"}`)}`,
+            version: 1, controlId: `retire-${sha256Hex(`${t.id}:${t.runEpoch}:${deviceId}:${opts.park ? "park" : "stop"}`)}`,
             ticketId: t.id, runEpoch: t.runEpoch, reason: opts.park ? "task_epoch_parked" : "task_epoch_retired",
           });
-          if (!res.quiescent && !(opts.park && res.epochQuiescent === true && res.resourcesRetained === true)) throw new Error("手机任务尚未确认静止。");
+          if (!res.quiescent && !(opts.park && res.epochQuiescent === true && res.resourcesRetained === true)) {
+            throw new Error("手机任务尚未确认静止。");
+          }
         }),
         ...ports.computer.buildTicketSessionCleanupTasks(t.id, compact({ ...opts, inheritedBrowserSession: t.inheritedBrowserSession })),
       ]);
@@ -261,30 +253,32 @@ export class TicketReconciler {
     if (existing) return existing;
     const p = this.#parkNow(ticketId, waiting);
     this.#parking.set(ticketId, p);
-    void p.finally(() => { if (this.#parking.get(ticketId) === p) this.#parking.delete(ticketId); })
+    void p
+      .finally(() => { if (this.#parking.get(ticketId) === p) this.#parking.delete(ticketId); })
       .catch((e) => console.error(`[KuloPause:${ticketId}]`, e));
     return p;
   }
 
   async #parkNow(ticketId: string, waiting: NonNullable<P.TicketRecord["waiting"]>) {
-    const { harness, runtimeGates, ports } = this.#d;
+    const { harness, runtimeGates, ports } = this.d;
     const snap = await harness.snapshot(S.KuloStateDoc, BG);
     const t = snap?.tickets[ticketId];
-    if (!t || !S.isTicketUnfinished(t) || t.status === "waiting" || t.status === "blocked") return;
+    if (!canPark(t)) return;
     const epoch = t.runEpoch + 1;
-    const preserved = t.waiting && t.waiting.reason !== "project" ? t.waiting : waiting;
+    const keepWait = (cur: Readonly<P.TicketRecord>, fb: NonNullable<P.TicketRecord["waiting"]>) =>
+      cur.waiting && cur.waiting.reason !== "project" ? cur.waiting : fb;
+    const preserved = keepWait(t, waiting);
     const started = await harness.commit(async (tx) => {
-      const st = await tx.doc(S.KuloStateDoc);
-      const live = st.tickets[ticketId];
-      if (!live || live.runEpoch !== t.runEpoch || !S.isTicketUnfinished(live) || live.status === "waiting" || live.status === "blocked") return false;
+      const st = await tx.doc(S.KuloStateDoc), live = st.tickets[ticketId];
+      if (!canPark(live) || live.runEpoch !== t.runEpoch) return false;
       live.runEpoch = epoch;
       bumpModelEscalationEpoch(live, t.runEpoch, epoch);
       if (st.ticketExecutionModes?.[ticketId]) {
-        st.ticketExecutionModes[ticketId] = { runEpoch: epoch, mode: st.ticketExecutionModes[ticketId]!.mode };
+        TD.setTicketExecModeInTx(st, ticketId, epoch, st.ticketExecutionModes[ticketId]!.mode);
       }
       const now = Date.now();
       S.transitionTicketStatus(live, "pausing", now);
-      live.waiting = live.waiting && live.waiting.reason !== "project" ? live.waiting : preserved;
+      live.waiting = keepWait(live, preserved);
       live.updatedAt = now;
       return true;
     }, BG);
@@ -292,11 +286,10 @@ export class TicketReconciler {
     await abortTicketConversations(harness, t, snap, t.activeTaskId, BG);
     const cleanup = await this.releaseTicketExecution(t, { park: true });
     await harness.commit(async (tx) => {
-      const st = await tx.doc(S.KuloStateDoc);
-      const live = st.tickets[ticketId];
+      const st = await tx.doc(S.KuloStateDoc), live = st.tickets[ticketId];
       if (!live || live.runEpoch !== epoch || live.status !== "pausing") return;
       for (const sub of Object.values(st.subagents ?? {})) {
-        if (sub.ticketId === ticketId && !["ready", "failed", "stopped"].includes(sub.state ?? "")) sub.state = "waiting";
+        if (sub.ticketId === ticketId && !DONE_SUB.has(sub.state ?? "")) sub.state = "waiting";
       }
       const now = Date.now();
       S.transitionTicketStatus(live, "waiting", now);
@@ -311,14 +304,16 @@ export class TicketReconciler {
     }, BG);
     this.#parking.delete(ticketId);
     ports.watchdog.untrack(ticketId, t.runEpoch);
-    if ((await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId]?.wakePending) await this.resumeWaitingTicket(ticketId, BG);
-    const isBlockedCoord = preserved.reason === "coordinator" && !preserved.waitToken?.startsWith("host-action-req:");
+    if ((await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId]?.wakePending) {
+      await this.resumeWaitingTicket(ticketId, BG);
+    }
+    const isHostReq = Boolean(preserved.waitToken?.startsWith("host-action-req:"));
+    const isBlockedCoord = preserved.reason === "coordinator" && !isHostReq;
     const suppressUser = preserved.waitToken?.startsWith("host-action:") || preserved.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX);
     if ((preserved.reason === "user" && !suppressUser) || isBlockedCoord) {
       const latest = await harness.snapshot(S.KuloStateDoc, BG);
-      const settingsLatest = await harness.snapshot(SettingsAssistantDoc, BG);
       const cur = latest?.tickets[ticketId];
-      if (cur?.runEpoch === epoch && !cur.wakePending && latest && TD.isTicketOriginTopicAlive(latest, settingsLatest, t.originTopicId)) {
+      if (cur?.runEpoch === epoch && !cur.wakePending && latest && TD.isTicketOriginTopicAlive(latest, await harness.snapshot(SettingsAssistantDoc, BG), t.originTopicId)) {
         const report = cur.latestReport?.state === "blocked" ? cur.latestReport : undefined;
         const question = report?.question ?? preserved.detail ?? "请确认下一步";
         const origin = await harness.conversation(TD.originConvIdOf(t), BG);
@@ -338,23 +333,24 @@ export class TicketReconciler {
       }
     }
     if (preserved.reason === "connection") await this.relayConnectionRequest(ticketId);
-    if (preserved.reason === "coordinator" && preserved.waitToken?.startsWith("host-action-req:")) await ports.hostActions.relayRequest(ticketId);
+    if (preserved.reason === "coordinator" && isHostReq) await ports.hostActions.relayRequest(ticketId);
     ports.notifyInlineWaiters(ticketId);
     await runtimeGates.broadcastTickets(BG);
   }
 
   async resumeWaitingTicket(ticketId: string, ctx: Context) {
-    const { harness, runtimeGates, ports } = this.#d;
+    const { harness, runtimeGates, ports } = this.d;
     const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     const wr = t?.waiting?.reason;
     if (!t || t.status !== "waiting" || wr === "quota" || t.cleanupPending) return;
     if ((wr === "user" || wr === "connection" || wr === "coordinator") && !t.wakePending) return;
     if (!t.wakePending && t.schedule?.nextRunAt != null && S.hasPendingWorkspaceApply(t)) return;
-    if (t.schedule?.nextRunAt != null && t.schedule.nextRunAt > Date.now()) return;
-    if (!t.wakePending && t.waiting?.until !== undefined && t.waiting.until > Date.now()) return;
+    const now = Date.now();
+    if (t.schedule?.nextRunAt != null && t.schedule.nextRunAt > now) return;
+    if (!t.wakePending && t.waiting?.until !== undefined && t.waiting.until > now) return;
     if (!t.wakePending && t.schedule) {
-      const defer = this.scheduledWakeDeferUntil(t, Date.now());
-      if (defer != null && defer > Date.now()) {
+      const defer = this.scheduledWakeDeferUntil(t, now);
+      if (defer != null && defer > now) {
         await this.#editTicket(ticketId, ctx, (live) => {
           if (live.runEpoch !== t.runEpoch || live.status !== "waiting" || !live.schedule) return;
           live.schedule.nextRunAt = defer;
@@ -395,24 +391,21 @@ export class TicketReconciler {
   }
 }
 
-interface TicketExternalRuntimePorts {
-  connectionsBridge: Pick<HubConnectionsBridge, "list" | "use">;
-  stageWorkerArtifact: (
-    asset: P.ChatAttachment,
-    meta: { conversationId: number; topicId: string; ticketId: string; runEpoch: number; envId: string },
-    callId: string,
-  ) => Promise<void>;
-  dispatchTicket: (params: DispatchTicketParams, ctx: Context) => Promise<P.TicketCardView>;
-  inspectWorker: (ticketId: string, ctx: Context) => Promise<P.WorkerInspectResult>;
-}
-interface TicketExternalRuntimeDeps {
-  harness: Harness; envManager: EnvManager; uploads: KuloUploadStore; connectionManager: KuloConnections;
-  liveSettings: LiveSettingsStore; delivery: HubDeliveryCoordinator; runtimeGates: HubRuntimeGates;
+type ExternalRuntimeDeps = Omit<TD.TicketCoreDeps, "projects"> & {
   stateDir: string; defaultIdentityDir: string;
   getEffectiveMemoryConfig?: () => P.HindsightMemoryConfig;
   getBuiltinMemory?: () => Pick<BuiltinMemoryService, "isSharedEffectiveActive" | "recallForWorkerTicket" | "retainExternalMcpMemory"> | undefined;
-  ports: TicketExternalRuntimePorts;
-}
+  ports: {
+    connectionsBridge: Pick<HubConnectionsBridge, "list" | "use">;
+    stageWorkerArtifact: (
+      asset: P.ChatAttachment,
+      meta: { conversationId: number; topicId: string; ticketId: string; runEpoch: number; envId: string },
+      callId: string,
+    ) => Promise<void>;
+    dispatchTicket: (params: DispatchTicketParams, ctx: Context) => Promise<P.TicketCardView>;
+    inspectWorker: (ticketId: string, ctx: Context) => Promise<P.WorkerInspectResult>;
+  };
+};
 
 function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRecord, nextVer: number) {
   const ext = t.externalExecution!;
@@ -425,20 +418,9 @@ function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRec
 }
 
 export class TicketExternalRuntime {
-  readonly #d: TicketExternalRuntimeDeps;
+  constructor(private readonly d: ExternalRuntimeDeps) {}
 
-  constructor(
-    init: TicketExternalRuntimeDeps | {
-      services: Pick<HubServices, "harness" | "envManager" | "uploads" | "connectionManager" | "settings" | "runtimeGates">;
-      delivery: HubDeliveryCoordinator; stateDir: string; defaultIdentityDir: string;
-      getEffectiveMemoryConfig?: TicketExternalRuntimeDeps["getEffectiveMemoryConfig"];
-      getBuiltinMemory?: TicketExternalRuntimeDeps["getBuiltinMemory"]; ports: TicketExternalRuntimePorts;
-    },
-  ) {
-    this.#d = TD.unpackServices<TicketExternalRuntimeDeps>(init);
-  }
-
-  #redact = (v: string) => this.#d.connectionManager.redact(v);
+  #redact = (v: string) => this.d.connectionManager.redact(v);
   #connCaller = (t: Readonly<P.TicketRecord>) => ({
     kind: "worker" as const, conversationId: t.workerConversationId, ticketId: t.id,
     runEpoch: t.runEpoch, readOnly: P.isEffectiveExternalReadOnly(t), isSubagent: false,
@@ -447,32 +429,35 @@ export class TicketExternalRuntime {
   #finalizeReport(t: Readonly<P.TicketRecord>, report: P.WorkerReportRecord, stagedAtts?: P.ChatAttachment[]) {
     const nextVer = (t.externalExecution!.explicitReportVersion ?? 0) + 1;
     const spilled = spillOversizedReport({
-      uploads: this.#d.uploads, ticketId: t.id, runEpoch: t.runEpoch, version: nextVer,
+      uploads: this.d.uploads, ticketId: t.id, runEpoch: t.runEpoch, version: nextVer,
       ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
     });
     return { finalized: compact({ ...spilled, attachments: stagedAtts?.length ? stagedAtts : undefined }), nextVer };
   }
 
   createToolHandler() {
-    const d = this.#d;
-    const snapT = async (scope: ExternalAgentToolScope) => assertExternalAgentScope(scope, (await d.harness.snapshot(S.KuloStateDoc, BG))?.tickets);
+    const d = this.d;
+    const snapT = async (scope: ExternalAgentToolScope) =>
+      assertExternalAgentScope(scope, (await d.harness.snapshot(S.KuloStateDoc, BG))?.tickets);
     return createExternalAgentToolHandler({
       read: async (scope) => {
-        const t = await snapT(scope);
-        const cfg = d.liveSettings.get();
+        const t = await snapT(scope), cfg = d.liveSettings.get();
         const role = resolveRoleOrDirectClient(t.role, cfg.roles, cfg.externalClients, cfg.presentation.language);
         return {
           ticket: cloneDurable(t),
           role: role ? { ...cloneDurable(role), allowSubagents: Boolean(role.allowSubagents && t.externalExecution?.allowSubagents) } : undefined,
-          maxSubagents: cfg.executor.maxSubagentsPerTicket, children: cloneDurable(t.externalExecution!.children ?? {}),
+          maxSubagents: cfg.executor.maxSubagentsPerTicket,
+          children: cloneDurable(t.externalExecution!.children ?? {}),
         };
       },
       agents: async (scope) => {
         const t = await snapT(scope);
-        return Object.values(d.liveSettings.get().roles).filter((r) => r.enabled !== false && r.id !== t.role).map((r) => compact({
-          id: r.id, label: r.label, whenToUse: r.whenToUse, readOnly: Boolean(r.readOnly), envId: r.external?.envId,
-          available: !r.external || Boolean(r.external.verifiedAt && P.isSupportedExternalAgentKind(r.external.kind)),
-        }));
+        return Object.values(d.liveSettings.get().roles)
+          .filter((r) => r.enabled !== false && r.id !== t.role)
+          .map((r) => compact({
+            id: r.id, label: r.label, whenToUse: r.whenToUse, readOnly: Boolean(r.readOnly), envId: r.external?.envId,
+            available: !r.external || Boolean(r.external.verifiedAt && P.isSupportedExternalAgentKind(r.external.kind)),
+          }));
       },
       report: async (scope, report, files) => {
         const t = await snapT(scope);
@@ -496,7 +481,7 @@ export class TicketExternalRuntime {
         const mem = d.getEffectiveMemoryConfig ? d.getEffectiveMemoryConfig() : d.liveSettings.get().memory;
         if (mem.enabled) {
           if (mem.accessMode === "private-only") throw new Error("Hindsight 共享记忆库当前未开启。");
-          const hash = sha256(JSON.stringify({ runId: scope.runId, toolName, args })).slice(0, 24);
+          const hash = sha256Hex(JSON.stringify({ runId: scope.runId, toolName, args })).slice(0, 24);
           const res = await executeHindsightTool({
             config: mem, bank: "shared", toolName, args,
             caller: {
@@ -505,7 +490,11 @@ export class TicketExternalRuntime {
             },
           });
           if (res.isError) throw new Error(res.text);
-          try { return JSON.parse(res.text); } catch { return { text: res.text }; }
+          try {
+            return JSON.parse(res.text);
+          } catch {
+            return { text: res.text };
+          }
         }
         const builtin = d.getBuiltinMemory?.();
         if (!builtin?.isSharedEffectiveActive()) throw new Error("共享项目记忆当前未开启。");
@@ -522,9 +511,11 @@ export class TicketExternalRuntime {
       connectionsList: async (scope) => {
         const list = await d.ports.connectionsBridge.list(this.#connCaller(await snapT(scope)), BG);
         const granted = new Set(list.grantedConnectionIds);
-        const entries = list.connections.filter((e) => granted.has(e.id)).map(({ mcpArgs: _a, mcpCwd: _c, instructions, ...rest }) =>
-          compact({ ...rest, instructions: instructions ? instructions.slice(0, 1_000) : undefined }),
-        );
+        const entries = list.connections
+          .filter((e) => granted.has(e.id))
+          .map(({ mcpArgs: _a, mcpCwd: _c, instructions, ...rest }) =>
+            compact({ ...rest, instructions: instructions ? instructions.slice(0, 1_000) : undefined }),
+          );
         const apps = new Set(entries.filter((e) => e.kind === "app" && e.appId).map((e) => e.appId!));
         return { ...list, connections: entries, applications: (list.applications ?? []).filter((a) => apps.has(a.id)), requests: [] };
       },
@@ -532,16 +523,17 @@ export class TicketExternalRuntime {
       delegate: (scope, req) => d.delivery.queueTicket(scope.taskId, async () => {
         const st = await d.harness.snapshot(S.KuloStateDoc, BG);
         const parent = assertExternalAgentScope(scope, st?.tickets);
-        const cfg = d.liveSettings.get();
-        const role = cfg.roles[parent.role];
-        if (!parent.externalExecution!.allowSubagents || !role?.allowSubagents || role.enabled === false) throw new Error("该智能体未开启 Hub 协作。");
+        const cfg = d.liveSettings.get(), role = cfg.roles[parent.role];
+        if (!parent.externalExecution!.allowSubagents || !role?.allowSubagents || role.enabled === false) {
+          throw new Error("该智能体未开启 Hub 协作。");
+        }
         let depth = 0;
         for (let cur: Readonly<P.TicketRecord> | undefined = parent; cur?.parentTicketId; cur = st?.tickets[cur.parentTicketId]) {
           if (++depth >= 3) throw new Error("协作层级已达到上限，请交回主 Agent 调度。");
         }
-        const commandId = `external-child:${sha256(`${parent.id}:${scope.runEpoch}:${req.requestId}`)}`;
         const child = await d.ports.dispatchTicket({
-          commandId, title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
+          commandId: `external-child:${sha256Hex(`${parent.id}:${scope.runEpoch}:${req.requestId}`)}`,
+          title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
           role: req.agentId, envId: parent.envId, projectId: parent.projectId, workspaceDir: parent.workspaceDir,
           connectionIds: parent.connectionIds, originConversationId: parent.originConversationId, parentTicketId: parent.id,
           parentExternalRequest: { runId: scope.runId, runEpoch: scope.runEpoch, requestId: req.requestId, fingerprint: req.fingerprint },
@@ -568,7 +560,7 @@ export class TicketExternalRuntime {
   }
 
   async respondPermission(ticketId: string, permissionId: string, choiceId: string, runEpoch: number, ctx: Context = BG) {
-    const d = this.#d;
+    const d = this.d;
     await d.delivery.queueTicket(ticketId, async () => {
       const t = (await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
       const ext = t?.externalExecution;
@@ -579,12 +571,10 @@ export class TicketExternalRuntime {
         throw new Error("待授权操作或选项已失效，请重新查看。");
       }
       const res = await d.envManager.requestExternalAgent(t.envId, { operation: "respond", runId: ext.runId, permissionId, choiceId });
-      if (res.type !== "run" || res.run.id !== ext.runId || res.run.taskId !== ticketId || res.run.runEpoch !== runEpoch || res.run.kind !== ext.binding.kind) {
-        throw new Error("客户端返回了不匹配的授权回执。");
-      }
+      const run = TD.assertExternalRunMatch(res, ext.runId, t, runEpoch, "客户端返回了不匹配的授权回执。");
       await d.harness.commit(async (tx) => {
         const live = assertExternalAgentScope({ envId: t.envId, taskId: ticketId, runEpoch, runId: ext.runId! }, (await tx.doc(S.KuloStateDoc)).tickets);
-        live.externalExecution!.pendingPermissions = cloneDurable(res.run.permissions);
+        live.externalExecution!.pendingPermissions = cloneDurable(run.permissions);
       }, ctx);
     });
     await d.runtimeGates.broadcastTickets(ctx);
@@ -592,11 +582,11 @@ export class TicketExternalRuntime {
   }
 
   async materializeAttachments(t: Readonly<P.TicketRecord>, attIds: readonly string[], ctx: Context, opts?: { subdir?: string }) {
-    const { harness, envManager, uploads } = this.#d;
+    const { harness, envManager, uploads } = this.d;
     if (!attIds.length || !t.scratchDir) return [];
     const envDesc = envManager.getEnvDescriptor(t.envId);
     if (!envDesc?.online) return [];
-    const api = pathApi(envDesc.platform);
+    const api = TD.pathApiForPlatform(envDesc.platform);
     const inputsDir = opts?.subdir ? api.join(t.scratchDir, "inputs", sanitizeDiskFilename(opts.subdir)) : api.join(t.scratchDir, "inputs");
     const env = envManager.createExecutionEnv(t.envId, t.scratchDir);
     getOrThrow(await env.createDir(inputsDir, { recursive: true }, ctx));
@@ -613,30 +603,24 @@ export class TicketExternalRuntime {
       const handle = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       try {
         const stat = await handle.stat();
-        async function* chunks(): AsyncGenerator<Uint8Array> {
-          for (let pos = 0; pos < stat.size;) {
-            const buf = Buffer.alloc(Math.min(EXECUTION_FILE_CHUNK_BYTES, stat.size - pos));
-            const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
-            if (bytesRead <= 0) break;
-            pos += bytesRead;
-            yield bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
-          }
-        }
+        const stream = () => handle.createReadStream({ start: 0, autoClose: false, highWaterMark: EXECUTION_FILE_CHUNK_BYTES });
         let sha = loaded.record.sha256;
         if (!sha) {
           const h = createHash("sha256");
-          for await (const c of chunks()) h.update(c);
+          for await (const c of stream()) h.update(c as Uint8Array);
           sha = h.digest("hex");
         }
-        const written = await writeExecutionFile({ env, root: t.scratchDir, target, size: stat.size, hash: sha, chunks: chunks(), overwrite: true, assertActive, context: ctx });
+        const written = await writeExecutionFile({ env, root: t.scratchDir, target, size: stat.size, hash: sha, chunks: stream(), overwrite: true, assertActive, context: ctx });
         results.push({ id: loaded.record.id, name: loaded.record.name, mimeType: loaded.record.mimeType, path: written.path, size: stat.size, sha256: sha });
-      } finally { await handle.close(); }
+      } finally {
+        await handle.close();
+      }
     }
     return results;
   }
 
   async consumePendingReports(t: Readonly<P.TicketRecord>, reports: readonly P.ExternalAgentPendingReport[], ctx: Context) {
-    const { harness, envManager, uploads, runtimeGates } = this.#d;
+    const { harness, envManager, uploads, runtimeGates } = this.d;
     const ackIds: string[] = [];
     let anyCommitted = false;
     for (const pending of reports) {
@@ -652,14 +636,14 @@ export class TicketExternalRuntime {
         const readRes = await envManager.createExecutionEnv(cur.envId, path.dirname(file.snapshotPath)).readBinaryFile(file.snapshotPath, ctx);
         if (!readRes.ok) throw new Error(`无法读取离线交卷文件快照：${file.originalPath}`);
         const bytes = Buffer.from(readRes.value);
-        if (bytes.byteLength !== file.size || sha256(bytes) !== file.sha256) throw new Error(`离线交卷文件快照校验失败：${file.originalPath}`);
+        if (bytes.byteLength !== file.size || sha256Hex(bytes) !== file.sha256) {
+          throw new Error(`离线交卷文件快照校验失败：${file.originalPath}`);
+        }
         const saved = uploads.saveUpload({
           name: file.name ?? path.basename(file.originalPath), mimeType: file.mimeType, bytes, ownerId,
           idempotencyKey: `ext-outbox:${cur.id}:${cur.runEpoch}:${pending.reportId}:${index}`,
         });
-        const scopes = [`ticket:${cur.id}`, `conversation:${cur.workerConversationId}`];
-        if (cur.originConversationId !== undefined) scopes.push(`conversation:${cur.originConversationId}`);
-        for (const s of scopes) uploads.bindAttachments([saved], s, ownerId);
+        TD.bindTicketUpload(uploads, saved, cur, ownerId);
         stagedAtts.push(saved);
       }
       const { finalized, nextVer } = this.#finalizeReport(cur, compact({
@@ -683,13 +667,13 @@ export class TicketExternalRuntime {
   }
 
   async #stageReportFiles(scope: ExternalAgentToolScope, files: ExternalAgentReportFile[]) {
-    const d = this.#d;
+    const d = this.d;
     const t = assertExternalAgentScope(scope, (await d.harness.snapshot(S.KuloStateDoc, BG))?.tickets);
     const envDesc = d.envManager.getEnvDescriptor(t.envId);
     if (!envDesc?.online) throw new Error("执行设备离线，无法读取待审产物文件。");
-    const api = pathApi(envDesc.platform);
-    const ext = t.externalExecution;
-    const stagedCwd = ext?.stagedCwd && !ext.stagedAppliedAt ? ext.stagedCwd : undefined;
+    const api = TD.pathApiForPlatform(envDesc.platform);
+    const stagedInfo = stagedInfoOf(t);
+    const stagedCwd = stagedInfo.kind === "external" && stagedInfo.active ? stagedInfo.stagedCwd : undefined;
     const protectedPaths = [d.stateDir, resolveEffectiveIdentityDir(d.liveSettings.get(), d.defaultIdentityDir)];
     const staged: P.ChatAttachment[] = [];
     for (const [index, item] of files.entries()) {
@@ -697,7 +681,7 @@ export class TicketExternalRuntime {
         ? stagedCwd
         : t.scratchDir && api.isAbsolute(item.path) && TD.isInsideDir(api, t.scratchDir, item.path) ? t.scratchDir : t.workspaceDir;
       const resolvedPath = api.isAbsolute(item.path) ? item.path : api.resolve(allowedRoot, item.path);
-      const callId = `external-report-file:${scope.runId}:${index}:${sha256(resolvedPath).slice(0, 16)}`;
+      const callId = `external-report-file:${scope.runId}:${index}:${sha256Hex(resolvedPath).slice(0, 16)}`;
       const asset = await publishExecutionAsset(
         compact({ path: resolvedPath, name: item.name, mimeType: item.mimeType, caption: item.caption }),
         { env: d.envManager.createExecutionEnv(t.envId, allowedRoot), conversationId: t.workerConversationId as ConversationId, callId },
@@ -705,9 +689,7 @@ export class TicketExternalRuntime {
         { allowedRoot, protectedPaths: protectedPaths.filter((p) => !TD.isInsideDir(api, p, allowedRoot)), trustedSandbox: true, ownerId: `agent:${t.workerConversationId}` },
       );
       await d.ports.stageWorkerArtifact(
-        asset,
-        { conversationId: t.workerConversationId, topicId: t.originTopicId ?? "root", ticketId: t.id, runEpoch: t.runEpoch, envId: t.envId },
-        callId,
+        asset, { conversationId: t.workerConversationId, topicId: t.originTopicId ?? "root", ticketId: t.id, runEpoch: t.runEpoch, envId: t.envId }, callId,
       );
       staged.push(asset);
     }

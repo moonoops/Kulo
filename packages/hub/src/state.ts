@@ -15,35 +15,17 @@ type RT = Readonly<T>;
 type E = D.EntryRecord;
 export type ProcessedCommandEntry = { ticketId: string; action: string; at: number };
 export type TopicTitleJob = {
-  status: "pending" | "done" | "failed" | "cancelled";
-  fallbackTitle: string;
-  userText: string;
-  attachmentNames: string[];
-  localOnly?: true;
-  assistantText?: string;
-  conversationId?: number;
-  retryCount?: number;
+  status: "pending" | "done" | "failed" | "cancelled"; fallbackTitle: string; userText: string; attachmentNames: string[];
+  localOnly?: true; assistantText?: string; conversationId?: number; retryCount?: number;
   failure?: { code: "thinking_configuration" | "provider_error" | "invalid_response" | "generation_error"; message: string };
 };
 export type KuloDurableState = {
-  nextTicketNumber: number;
-  tickets: Rec<T>;
-  commandIndex: Rec;
-  processedCommands?: Rec<ProcessedCommandEntry>;
-  chatRequestTargets?: Rec;
-  pausedChats?: Rec<D.InputSubmissionDraft[]>;
-  conversationToTicket: Rec;
-  subagents?: Rec<P.SubagentRecord>;
-  conversationToSubagent?: Rec;
-  nextBoardNumber?: number;
-  boards?: Rec<P.TaskBoardRecord>;
-  topics?: Rec<P.TopicSummary>;
-  conversationToTopic?: Rec;
-  topicTitles?: Rec<TopicTitleJob>;
-  fileDeliveryFailures?: Rec<{ runEpoch: number; errors: Rec }>;
-  ticketExecutionModes?: Rec<{ runEpoch: number; mode: P.ExecutionTrustMode }>;
-  workerArtifacts?: Rec<P.ChatAttachment[]>;
-  pendingMainArchiveFinalize?: P.MainArchiveFinalizeRecord;
+  nextTicketNumber: number; tickets: Rec<T>; commandIndex: Rec; processedCommands?: Rec<ProcessedCommandEntry>;
+  chatRequestTargets?: Rec; pausedChats?: Rec<D.InputSubmissionDraft[]>; conversationToTicket: Rec;
+  subagents?: Rec<P.SubagentRecord>; conversationToSubagent?: Rec; nextBoardNumber?: number; boards?: Rec<P.TaskBoardRecord>;
+  topics?: Rec<P.TopicSummary>; conversationToTopic?: Rec; topicTitles?: Rec<TopicTitleJob>;
+  fileDeliveryFailures?: Rec<{ runEpoch: number; errors: Rec }>; ticketExecutionModes?: Rec<{ runEpoch: number; mode: P.ExecutionTrustMode }>;
+  workerArtifacts?: Rec<P.ChatAttachment[]>; pendingMainArchiveFinalize?: P.MainArchiveFinalizeRecord;
   slots: { holders: string[]; writeHolders?: string[] };
 };
 export interface TicketExecutionScope { ticket: T; subagent?: P.SubagentRecord; isSubagent: boolean; role: string; readOnly: boolean }
@@ -58,9 +40,7 @@ export type MediaRelayJobSummary = {
   kind: "image" | "video"; status: "completed" | "failed" | "needs_user" | "needs_reconciliation"; assetIds: string[]; error?: string;
 };
 export type MediaRelayEntryData = { batchKey: string; jobs: MediaRelayJobSummary[]; createdAt: number };
-export type CoordinatorEventKind =
-  | "host_action_request" | "host_action_result" | "connection_request"
-  | "user_task_instruction" | "assistant_proactive_wake" | "main_scheduled_checkin";
+export type CoordinatorEventKind = "host_action_request" | "host_action_result" | "connection_request" | "user_task_instruction" | "assistant_proactive_wake" | "main_scheduled_checkin";
 export type CoordinatorEventEntryData = {
   eventKind: CoordinatorEventKind; requestId?: string; ticketId?: string; connectionId?: string; envId?: string; envName?: string; manualText?: string;
   wakeId?: string; situationId?: string; wakeUrgency?: "normal" | "high" | "critical"; checkinId?: string; checkinDomain?: "health" | "general";
@@ -112,10 +92,9 @@ export const KuloStateDoc = D.defineDoc<S & D.JsonObject>({
       }
       eW(s);
     }
-    const rt = s.topics?.root;
-    if (rt) {
+    if (s.topics?.root) {
       s.conversationToTopic ??= {};
-      s.conversationToTopic[`${rt.conversationId}`] = "root";
+      s.conversationToTopic[`${s.topics.root.conversationId}`] = "root";
     }
     return s;
   },
@@ -148,11 +127,9 @@ export function isOrchestratorConversation(cid: unknown, s?: RS) {
 export function resolveTicketExecutionScope(s: RS | undefined, cid: unknown): TicketExecutionScope | undefined {
   if (!s) return;
   const k = `${cid}`;
-  const tk = s.conversationToTicket[k];
-  const dr = tk ? s.tickets[tk] : undefined;
+  const dr = s.conversationToTicket[k] ? s.tickets[s.conversationToTicket[k]!] : undefined;
   if (dr) return { ticket: dr, isSubagent: false, role: dr.role, readOnly: !!dr.readOnly };
-  const sk = s.conversationToSubagent?.[k];
-  const sub = sk ? s.subagents?.[sk] : undefined;
+  const sub = s.conversationToSubagent?.[k] ? s.subagents?.[s.conversationToSubagent[k]!] : undefined;
   const t = sub ? s.tickets[sub.ticketId] : undefined;
   return sub && t ? { ticket: t, subagent: sub, isSubagent: true, role: sub.role, readOnly: !!(t.readOnly || sub.readOnly) } : undefined;
 }
@@ -161,8 +138,7 @@ export const isRecoveryInputBoundary = (e: E) => REC_K.has(e.kind);
 export const isAutomaticSystemInputEntry = (e: E) => CoordinatorEventEntry.is(e) ? e.data.eventKind !== "user_task_instruction" : INT_K.has(e.kind);
 function bTxt(e: E) {
   const c = D.UserEntry.is(e) && e.model?.[0]?.role === "user" ? e.model[0].content : undefined;
-  if (typeof c === "string") return c;
-  return Array.isArray(c) ? c.flatMap((p) => (isRecord(p) && p.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n") : "";
+  return typeof c === "string" ? c : Array.isArray(c) ? c.flatMap((p) => (isRecord(p) && p.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n") : "";
 }
 export { bTxt as bareUserEntryText };
 export const isLegacyInternalUserEntry = (e: E) => D.UserEntry.is(e) && P.isInternalCoordinatorPromptText(bTxt(e));
@@ -171,8 +147,7 @@ export const isLegacyAutonomousUserEntry = (e: E) => D.UserEntry.is(e) && P.isAu
 type LegS = { holders?: string[]; normalHolders?: string[]; urgentHolders?: string[] };
 type StgT = Pick<T, "workspaceStaging" | "externalExecution">;
 const legH = (r: LegS) => Array.isArray(r.holders)
-  ? r.holders
-  : [...new Set([...(Array.isArray(r.normalHolders) ? r.normalHolders : []), ...(Array.isArray(r.urgentHolders) ? r.urgentHolders : [])])];
+  ? r.holders : [...new Set([...(Array.isArray(r.normalHolders) ? r.normalHolders : []), ...(Array.isArray(r.urgentHolders) ? r.urgentHolders : [])])];
 function eH(s: S) {
   const r = s.slots as LegS;
   if (!Array.isArray(r.holders)) s.slots = { ...s.slots, holders: legH(r) };
@@ -189,7 +164,7 @@ export { isUnf as isTicketUnfinished, sCwd as getActiveStagedCwd };
 export const getEffectiveWorkspaceDir = (t: StgT & Pick<T, "workspaceDir">) => sCwd(t) ?? t.workspaceDir;
 function setSt(t: T, st: P.TicketStatus, at: number) {
   const prev = t.status;
-  const was = t.status === "running" || t.status === "pausing";
+  const was = prev === "running" || prev === "pausing";
   const now = st === "running" || st === "pausing";
   if (was && !now) {
     if (t.startedRunningAt != null || t.accumulatedRunningMs != null) {
@@ -233,11 +208,10 @@ let wP = false;
 function wAll() {
   if (!ws.size || wP) return;
   wP = true;
-  const t = setTimeout(() => {
+  setTimeout(() => {
     wP = false;
     for (const w of [...ws]) w();
-  }, 0);
-  t.unref?.();
+  }, 0).unref?.();
 }
 export { wAll as notifySlotWaiters };
 export function waitForSlotWake(setTimer: (cb: () => void, ms: number) => () => void, sig?: AbortSignal, fbMs = 2_000): Promise<boolean> {
@@ -322,7 +296,6 @@ export function summarizeTopicPreview(ms: readonly { role?: string; text?: strin
     const preview = c.length > max ? `${c.slice(0, max - 1).trimEnd()}…` : c;
     return compact({ preview, at: typeof m.createdAt === "number" && m.createdAt > 0 ? m.createdAt : undefined });
   }
-  return;
 }
 export function applyTopicPreview(t: P.TopicSummary, lt: { preview: string; at?: number } | undefined, fbAt: number) {
   if (!lt) return false;
@@ -334,13 +307,11 @@ export function applyTopicPreview(t: P.TopicSummary, lt: { preview: string; at?:
 }
 const STG_K = ["stagedCwd", "stagedDiff"] as const;
 function clrS(t: T, now: number) {
-  const st = t.workspaceStaging;
-  const ex = t.externalExecution;
-  if (st && !st.appliedAt) {
-    st.discardedAt = now;
-    for (const k of STG_K) delete st[k];
+  if (t.workspaceStaging && !t.workspaceStaging.appliedAt) {
+    t.workspaceStaging.discardedAt = now;
+    for (const k of STG_K) delete t.workspaceStaging[k];
   }
-  if (ex && !ex.stagedAppliedAt) for (const k of STG_K) delete ex[k];
+  if (t.externalExecution && !t.externalExecution.stagedAppliedAt) for (const k of STG_K) delete t.externalExecution[k];
 }
 export function discardPendingTopicStagedTickets(s: S, tid: string, now: number) {
   const out: T[] = [];
@@ -357,12 +328,12 @@ const mT = (t: T, tid: string, cid?: number) => t.originTopicId === tid || (cid 
 export { mT as matchesTopicTicket };
 export const findBlockingTopicTickets = (s: RS, tid: string, cid?: number) => vals(s.tickets).filter((t) => mT(t, tid, cid) && (isUnf(t) || hasApply(t)));
 export function closeSettledTicketsForDeletedTopic(s: S, tid: string, now: number, cid?: number) {
-  let n = 0;
-  const st: T[] = [];
+  let closedCount = 0;
+  const stagedToDiscard: T[] = [];
   for (const t of vals(s.tickets)) {
     if (!mT(t, tid, cid) || t.status === "closed" || isUnf(t) || t.cleanupPending || hasApply(t)) continue;
     if (sCwd(t)) {
-      st.push(clone(t));
+      stagedToDiscard.push(clone(t));
       clrS(t, now);
     }
     setSt(t, "closed", now);
@@ -372,15 +343,17 @@ export function closeSettledTicketsForDeletedTopic(s: S, tid: string, now: numbe
     rWr(s, t.id);
     const pr = t.recovery;
     t.recovery = undefined;
-    if (pr) for (const r of vals(s.tickets)) {
-      if (r.id !== t.id && (r.recovery?.rootTicketId ?? r.id) === (pr.rootTicketId ?? t.id) && r.recovery?.startedAt === pr.startedAt) {
-        r.recovery = undefined;
-        r.autoRecoverySuppressed = true;
+    if (pr) {
+      for (const r of vals(s.tickets)) {
+        if (r.id !== t.id && (r.recovery?.rootTicketId ?? r.id) === (pr.rootTicketId ?? t.id) && r.recovery?.startedAt === pr.startedAt) {
+          r.recovery = undefined;
+          r.autoRecoverySuppressed = true;
+        }
       }
     }
     t.closure = { kind: "obsolete", reason: "会话已删除", at: now };
     t.updatedAt = now;
-    n++;
+    closedCount++;
   }
-  return { closedCount: n, stagedToDiscard: st };
+  return { closedCount, stagedToDiscard };
 }

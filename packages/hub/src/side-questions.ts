@@ -36,19 +36,25 @@ export const SideQuestionsDoc = D.defineDoc<Doc & D.JsonObject>({
   checkpointWhen: (_v, _o, i) => i.deltasSinceBase >= 16,
 });
 export class SideQuestionError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
-    super(message);
-    this.name = "SideQuestionError";
-  }
+  override readonly name = "SideQuestionError";
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
-function fail(s: number, c: string, m: string): never { throw new SideQuestionError(s, c, m); }
-const checkInt = (v: number | undefined, c: string, m: string) => { if (v != null && !safeInt(v, 1)) fail(400, c, m); };
+function fail(s: number, c: string, m: string): never {
+  throw new SideQuestionError(s, c, m);
+}
+const checkInt = (v: number | undefined, c: string, m: string) => void (v != null && !safeInt(v, 1) && fail(400, c, m));
 const reqTrim = (raw: string, c: string, m: string) => raw.trim() || fail(400, c, m);
+const activeOf = (doc: Readonly<Doc> | undefined, tid: string) => (doc?.activeByTopic?.[tid] ? doc.records?.[doc.activeByTopic[tid]!] : undefined);
+function parseQuestion(raw: unknown, required: boolean) {
+  const q = typeof raw === "string" ? raw.trim() : "";
+  if (required && !q) fail(400, "empty_question", "请输入支线提问内容。");
+  if (q.length > P.SIDE_QUESTION_QUESTION_MAX_CHARS) fail(400, "question_too_long", "支线提问内容过长，请精简后再试。");
+  return q;
+}
 const isParentUsable = (st: Readonly<KuloDurableState> | undefined, tid: string, cid: number) => {
   const t = st?.topics?.[tid];
   return Boolean(t && t.deletedAt == null && (!t.archived || t.master) && t.conversationId === cid);
 };
-
 export function sanitizeSideQuestionText(raw: string | undefined, red: (t: string) => string, max: number, opts: { preserveNewlines?: boolean } = {}): string {
   const apply = (v: string) => redactCredentialData({ text: P.redactSensitiveText(P.redactDeviceInvitationText(P.redactSecrets(red(P.redactSecrets(v))))) }, red).text;
   const s = apply(raw ?? "");
@@ -56,9 +62,7 @@ export function sanitizeSideQuestionText(raw: string | undefined, red: (t: strin
   const ver = apply(clean.slice(0, max).trimEnd());
   return ver.length <= max ? ver : apply(ver.slice(0, max)).slice(0, max);
 }
-export function buildSideQuestionSystemPrompt(q?: string): string {
-  return q ? `${PROMPT}\n\nQuoted snippet from the parent conversation:\n${q}` : PROMPT;
-}
+export const buildSideQuestionSystemPrompt = (q?: string): string => (q ? `${PROMPT}\n\nQuoted snippet from the parent conversation:\n${q}` : PROMPT);
 export interface SafeForkScanState { pendingToolResultIds: Set<string>; trailingToolResultBoundaryId?: D.EntryId }
 export function selectSafeForkBoundaryFromDescending(es: readonly D.EntryRecord[], st: SafeForkScanState = { pendingToolResultIds: new Set() }): D.EntryId | undefined {
   const reset = () => {
@@ -93,17 +97,19 @@ export function selectSafeForkBoundaryFromDescending(es: readonly D.EntryRecord[
     }
   }
 }
-export async function findSafeForkBoundary(parent: Pick<Conv, "entries">, ctx: Ctx = BG): Promise<D.EntryId | undefined> {
-  const st: SafeForkScanState = { pendingToolResultIds: new Set() };
+async function scanDesc<T>(conv: Pick<Conv, "entries">, maxPages: number, ctx: Ctx, visit: (items: readonly D.EntryRecord[]) => T | undefined) {
   let cursor: D.Cursor | undefined;
-  for (let i = 0; i < 32; i++) {
-    const page = await parent.entries({ order: "descending" }, 64, cursor, ctx);
+  for (let i = 0; i < maxPages; i++) {
+    const page = await conv.entries({ order: "descending" }, 64, cursor, ctx);
     if (!page.items.length) return;
-    const found = selectSafeForkBoundaryFromDescending(page.items, st);
-    if (found != null) return found;
-    if (!page.next) return;
+    const hit = visit(page.items);
+    if (hit !== undefined || !page.next) return hit;
     cursor = page.next;
   }
+}
+export async function findSafeForkBoundary(parent: Pick<Conv, "entries">, ctx: Ctx = BG): Promise<D.EntryId | undefined> {
+  const st: SafeForkScanState = { pendingToolResultIds: new Set() };
+  return scanDesc(parent, 32, ctx, (items) => selectSafeForkBoundaryFromDescending(items, st));
 }
 async function ensureDoc(tx: D.Tx): Promise<Doc> {
   const doc = await tx.doc(SideQuestionsDoc);
@@ -148,7 +154,7 @@ export async function offlineSideQuestionsInTx(
     closeRec(doc, r, p.now, reason, p.status ?? "closed");
     toAbort.push(r.conversationId);
   }
-  if (p.topicId != null && doc.activeByTopic[p.topicId] && doc.records[doc.activeByTopic[p.topicId]!]?.status !== "active") delete doc.activeByTopic[p.topicId];
+  if (p.topicId != null && activeOf(doc, p.topicId)?.status !== "active") delete doc.activeByTopic[p.topicId];
   pruneClosed(doc);
   return toAbort;
 }
@@ -186,8 +192,7 @@ export class SideQuestionService {
   #clean = (s: string | undefined, max: number, nl = false) => sanitizeSideQuestionText(s, this.#d.redact, max, nl ? { preserveNewlines: true } : {});
   #tx = <T>(fn: (tx: D.Tx) => Promise<T>, ctx: Ctx) => this.#d.harness.commit(fn, ctx);
   #snap = (ctx: Ctx) => this.#d.harness.snapshot(SideQuestionsDoc, ctx);
-  #conv = (cid: number, ctx: Ctx) => this.#d.harness.conversation(cid as ConvId, ctx);
-  #abort = (ids: readonly number[], ctx: Ctx) => ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve();
+  #abort = (ids: readonly number[], ctx: Ctx) => (ids.length ? abortSideQuestionConversations(this.#d.harness, ids, ctx) : Promise.resolve());
   async #reqRec(raw: string, ctx: Ctx) {
     const id = reqTrim(raw, "invalid_side_question_id", "支线标识无效。");
     const rec = (await this.#snap(ctx))?.records?.[id];
@@ -195,7 +200,7 @@ export class SideQuestionService {
     return { id, rec };
   }
   async #reqConv(cid: number, ctx: Ctx) {
-    const c = await this.#conv(cid, ctx);
+    const c = await this.#d.harness.conversation(cid as ConvId, ctx);
     if (!c) fail(404, "side_question_conversation_missing", "支线对话记录不存在。");
     return c;
   }
@@ -235,12 +240,11 @@ export class SideQuestionService {
   async pruneExpired(ctx: Ctx = BG) {
     const now = this.#now();
     const snap = await this.#snap(ctx);
-    if (!snap) return { expiredCount: 0, abortedConversationIds: [] as number[] };
     const stale = (id: string) => {
-      const r = snap.records?.[id];
+      const r = snap?.records?.[id];
       return !r || r.status !== "active" || now >= r.expiresAt;
     };
-    if (!vals(snap.records).some((r) => r && now >= r.expiresAt) && !vals(snap.activeByTopic).some(stale)) {
+    if (!snap || (!vals(snap.records).some((r) => r && now >= r.expiresAt) && !vals(snap.activeByTopic).some(stale))) {
       return { expiredCount: 0, abortedConversationIds: [] as number[] };
     }
     const ids = await this.#tx(async (tx) => pruneExpiredDoc(await tx.doc(SideQuestionsDoc), now), ctx);
@@ -251,14 +255,13 @@ export class SideQuestionService {
     this.#assertReady();
     const tid = reqTrim(tidRaw, "invalid_topic_id", "请提供有效的父话题 ID。");
     if (tid === "root" && this.#d.isArchivingRoot()) fail(409, "main_archive_in_progress", "主对话正在归档，请稍后再发起支线提问。");
-    const q = typeof i.question === "string" ? i.question.trim() : "";
-    if (q.length > P.SIDE_QUESTION_QUESTION_MAX_CHARS) fail(400, "question_too_long", "支线提问内容过长，请精简后再试。");
+    const q = parseQuestion(i.question, false);
     checkInt(i.sourceMessageId, "invalid_source_message", "引用的消息编号无效。");
     checkInt(i.expectedParentConversationId, "invalid_parent_conversation", "父会话编号无效。");
     return this.#q.enqueue(tid, async () => {
       this.#assertReady();
       const topic = assertParent(await this.#d.harness.snapshot(KuloStateDoc, ctx), tid, this.#d.isArchivingRoot(), i.expectedParentConversationId);
-      const parent = await this.#conv(topic.conversationId, ctx);
+      const parent = await this.#d.harness.conversation(topic.conversationId as ConvId, ctx);
       if (!parent) fail(404, "parent_conversation_missing", "父会话记录不存在。");
       const pa = await parent.agent(ctx);
       const fb = this.#d.resolveOrchestratorAgent();
@@ -279,7 +282,7 @@ export class SideQuestionService {
         assertParent(await tx.doc(KuloStateDoc), tid, this.#d.isArchivingRoot(), topic.conversationId);
         const doc = await ensureDoc(tx);
         toAbort = pruneExpiredDoc(doc, now);
-        const prev = doc.activeByTopic[tid] ? doc.records[doc.activeByTopic[tid]!] : undefined;
+        const prev = activeOf(doc, tid);
         if (prev?.status === "active") {
           closeRec(doc, prev, now, this.#clean("已开启新支线", 120));
           toAbort.push(prev.conversationId);
@@ -304,14 +307,14 @@ export class SideQuestionService {
     const tid = reqTrim(tidRaw, "invalid_topic_id", "请提供有效的父话题 ID。");
     await this.pruneExpired(ctx);
     const [doc, st] = await Promise.all([this.#snap(ctx), this.#d.harness.snapshot(KuloStateDoc, ctx)]);
-    const rec = doc?.activeByTopic?.[tid] ? doc.records?.[doc.activeByTopic[tid]!] : undefined;
+    const rec = activeOf(doc, tid);
     if (!rec || rec.status !== "active") return null;
     if (!isParentUsable(st, tid, rec.parentConversationId)) {
       const p = { topicId: tid, conversationId: rec.parentConversationId, reason: "父话题不可用", now: this.#now(), redact: this.#d.redact };
       await this.#abort(await this.#tx((tx) => offlineSideQuestionsInTx(tx, p), ctx), ctx);
       return null;
     }
-    const conv = await this.#conv(rec.conversationId, ctx);
+    const conv = await this.#d.harness.conversation(rec.conversationId as ConvId, ctx);
     return conv ? this.#buildView(clone(rec), conv, ctx) : null;
   }
   async getSideQuestion(idRaw: string, ctx: Ctx = BG): Promise<View> {
@@ -321,9 +324,7 @@ export class SideQuestionService {
   }
   async sendMessage(idRaw: string, i: P.SideQuestionMessageRequest, ctx: Ctx = BG): Promise<View> {
     this.#assertReady();
-    const q = typeof i?.question === "string" ? i.question.trim() : "";
-    if (!q) fail(400, "empty_question", "请输入支线提问内容。");
-    if (q.length > P.SIDE_QUESTION_QUESTION_MAX_CHARS) fail(400, "question_too_long", "支线提问内容过长，请精简后再试。");
+    const q = parseQuestion(i?.question, true);
     const { id, rec } = await this.#reqRec(idRaw, ctx);
     return this.#q.enqueue(rec.parentTopicId, async () => {
       this.#assertReady();
@@ -389,23 +390,18 @@ export class SideQuestionService {
     this.#d.runtimeGates.resumeIfNotRecovering();
     return this.#buildView(committed!, conv, ctx);
   }
-  async #readOwn(rec: Readonly<Rec>, conv: Conv, ctx: Ctx) {
-    const out: D.EntryRecord[] = [];
-    let cursor: D.Cursor | undefined;
-    for (let i = 0; i < 16; i++) {
-      const page = await conv.entries({ order: "descending" }, 64, cursor, ctx);
-      if (!page.items.length) break;
-      const idx = page.items.findIndex((e) => Number(e.conversationId) !== rec.conversationId);
-      out.push(...(idx < 0 ? page.items : page.items.slice(0, idx)));
-      if (idx >= 0 || !page.next) break;
-      cursor = page.next;
-    }
-    return out.reverse();
-  }
   async #buildView(rec: Rec, conv: Conv, ctx: Ctx): Promise<View> {
-    const [liveDoc, inboxDoc, own] = await Promise.all([
-      this.#d.harness.snapshot(D.LiveDoc, conv.id, ctx), this.#d.harness.snapshot(D.InboxDoc, conv.id, ctx), this.#readOwn(rec, conv, ctx),
+    const ownEntries: D.EntryRecord[] = [];
+    const [liveDoc, inboxDoc] = await Promise.all([
+      this.#d.harness.snapshot(D.LiveDoc, conv.id, ctx),
+      this.#d.harness.snapshot(D.InboxDoc, conv.id, ctx),
+      scanDesc(conv, 16, ctx, (items) => {
+        const idx = items.findIndex((e) => Number(e.conversationId) !== rec.conversationId);
+        ownEntries.push(...(idx < 0 ? items : items.slice(0, idx)));
+        return idx >= 0 ? true : undefined;
+      }),
     ]);
+    const own = ownEntries.reverse();
     const syn = { conversation: { id: conv.id }, conversationId: conv.id, entries: own, docs: compact({ "pi.live": liveDoc, "pi.inbox": inboxDoc }) } as unknown as D.ConversationView;
     const q = queuedChatEntries(syn);
     const opts = { redactToolText: this.#d.redact };

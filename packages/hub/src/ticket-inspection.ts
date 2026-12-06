@@ -5,27 +5,22 @@ import { LiveDoc, type ConversationId, type EntryRecord, type Harness } from "@e
 import type { EnvManager } from "@kulo/env";
 import * as P from "@kulo/protocol";
 import { BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS } from "./builtin-memory-entries.js";
-import type { KuloConnections } from "./connections.js";
-import type { HubServices } from "./core/hub-kernel.js";
 import { compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
+import {
+  listTaskDeliverables, readTaskDeliverable, reportFileReferences, taskDeliverableError,
+  TaskDeliverableError, type TaskDeliverableOptions,
+} from "./task-deliverables.js";
 import { extractLiveState, summarizeEntryForInspect, type DisplayMessageOptions } from "./hub-display-projection.js";
-import type { LiveSettingsStore } from "./hub-kernel-ports.js";
 import type { HubWatchdog } from "./hub-watchdog.js";
-import type { KuloProjects } from "./projects.js";
 import { boundInspectResult, inferBuiltInWorkerPhaseAndFiles } from "./report-overflow.js";
 import { sanitizeExternalSessionMode } from "./scheduler-external-settle.js";
 import { SettingsAssistantDoc } from "./settings-assistant.js";
 import { resolveEffectiveIdentityDir } from "./settings.js";
 import * as S from "./state.js";
 import { aggregateTicketSubagentSummaries, buildTicketSubagentViews } from "./subagent-runner.js";
-import {
-  listTaskDeliverables, readTaskDeliverable, reportFileReferences, taskDeliverableError,
-  TaskDeliverableError, type TaskDeliverableOptions,
-} from "./task-deliverables.js";
-import { cloneDurable } from "./ticket-card-view.js";
+import { cloneDurable, stagedInfoOf } from "./ticket-card-view.js";
 import * as TD from "./ticket-dispatch.js";
-import type { KuloUploadStore } from "./uploads.js";
 
 export { validateReviewTargetTicket } from "./ticket-dispatch.js";
 
@@ -33,24 +28,23 @@ const BG = BACKGROUND_CONTEXT;
 const MAX_REVIEW_FILES = 40;
 const MAX_REVIEW_BYTES = 4 * 1024 * 1024;
 interface ReviewAsset { name: string; mimeType: string; bytes: Buffer; }
-function delivErr(status: number, code: string, msg: string): never { throw new TaskDeliverableError(status, code, msg); }
+function delivErr(status: number, code: string, msg: string): never {
+  throw new TaskDeliverableError(status, code, msg);
+}
 const isExtBusy = (t: Readonly<P.TicketRecord>, run?: P.ExternalAgentRun) =>
   t.status === "running" && (!run || run.state === "starting" || run.state === "running" || run.state === "waiting");
 
 export async function collectReviewPackAssets(options: {
-  target: Readonly<P.TicketRecord>;
-  inspectStagedDiff?: (ticketId: string, filePath?: string) => Promise<P.StagedWorkspaceDiffDetail>;
-  redact: (text: string) => string;
+  target: Readonly<P.TicketRecord>; inspectStagedDiff?: (ticketId: string, filePath?: string) => Promise<P.StagedWorkspaceDiffDetail>; redact: (text: string) => string;
 }) {
   const { target: t, inspectStagedDiff, redact } = options;
-  const { diff: staged, appliedAt } = TD.stagedInfoOf(t);
+  const { diff: staged, appliedAt } = stagedInfoOf(t);
   const changedPaths = staged ? [...new Set([...staged.added, ...staged.modified, ...staged.deleted])] : [];
   const lines = [
     `# Review Pack for Ticket ${t.id}: ${t.title}`,
     `- Role: \`${t.role}\` | Status: \`${t.status}\` | Env: \`${t.envId}\``,
     ...(t.projectId ? [`- Project: \`${t.projectId}\``] : []),
-    `- Goal: ${t.goal}`, `- Scope: ${t.scope}`,
-    ...(t.acceptance ? [`- Acceptance: ${t.acceptance}`] : []),
+    `- Goal: ${t.goal}`, `- Scope: ${t.scope}`, ...(t.acceptance ? [`- Acceptance: ${t.acceptance}`] : []),
     "", "## Upstream Report Summary", t.latestReport?.summary ?? "(No report summary)",
     ...(t.latestReport?.deliverable ? ["", "## Upstream Deliverable Preview", t.latestReport.deliverable.slice(0, 4000)] : []),
     ...(staged ? [
@@ -68,8 +62,7 @@ export async function collectReviewPackAssets(options: {
   ];
   const clean = (s: string) => P.redactSensitiveText(redact(s));
   const assets: ReviewAsset[] = [{ name: "summary.md", mimeType: "text/markdown", bytes: Buffer.from(clean(lines.join("\n")), "utf8") }];
-  let totalBytes = assets[0]!.bytes.length;
-  let hasFullPatch = false;
+  let totalBytes = assets[0]!.bytes.length, hasFullPatch = false;
   let snapshotNote = appliedAt
     ? "Upstream changes are already merged into the live project directory."
     : "No active unmerged staged clone available; review is based on persisted report and diff summary.";
@@ -80,8 +73,7 @@ export async function collectReviewPackAssets(options: {
       try {
         const diff = (await inspectStagedDiff(t.id, rel)).diff;
         if (!diff) continue;
-        const chunk = clean(diff);
-        const len = Buffer.byteLength(chunk, "utf8");
+        const chunk = clean(diff), len = Buffer.byteLength(chunk, "utf8");
         if (totalBytes + len <= MAX_REVIEW_BYTES) {
           chunks.push(chunk);
           totalBytes += len;
@@ -116,16 +108,16 @@ export async function writeReviewPackToScratchEnv(options: {
   const reviewDirRelative = `review-${target.id.replace(/[^A-Za-z0-9._-]/g, "_")}`;
   let filesWritten = 0;
   if (rt.scratchDir && rt.executionDomain !== "android") {
-    const execEnv = envManager.createWorkerExecutionEnv(rt.envId, rt.workspaceDir, {
-      scratchDir: rt.scratchDir, projectId: rt.projectId, grantRevision: rt.grantRevision, readOnly: true,
-    });
+    const execEnv = TD.createTicketWorkerEnv(envManager, rt, { readOnly: true });
     for (const asset of assets) {
       const segs = [rt.scratchDir, reviewDirRelative, ...asset.name.split("/").filter(Boolean)];
       const joined = await execEnv.joinPath(segs, context);
       if (!joined.ok) continue;
       const parent = await execEnv.joinPath(segs.slice(0, -1), context);
       if (parent.ok) await execEnv.createDir(parent.value, { recursive: true }, context);
-      if ((await execEnv.writeFile(joined.value, asset.bytes.toString("utf8"), context)).ok) filesWritten += 1;
+      if ((await execEnv.writeFile(joined.value, asset.bytes.toString("utf8"), context)).ok) {
+        filesWritten += 1;
+      }
     }
   }
   const locationHint = rt.scratchDir ? `${rt.scratchDir}/${reviewDirRelative}` : reviewDirRelative;
@@ -170,9 +162,7 @@ export class TicketBoardProjection {
           });
         }
       },
-      end: (end) => {
-        this.#failure = end.kind === "failed" && end.error instanceof Error ? end.error : new Error("Ticket board observation ended");
-      },
+      end: (end) => { this.#failure = end.kind === "failed" && end.error instanceof Error ? end.error : new Error("Ticket board observation ended"); },
     }, ctx);
     if (!obs) throw new Error("Ticket board state is missing");
     this.#observation = obs;
@@ -206,9 +196,8 @@ export class TicketBoardProjection {
   replacementsOf(id: string) { return Array.from(this.#replacements.get(id) ?? [], (c) => this.#lastProjected!.tickets[c]!); }
 
   refresh(
-    roles: Record<string, P.RolePreset>, maxWorkers: number,
-    currentRedactionRev: () => number, redact: (text: string) => string,
-    clients?: Record<string, P.ExternalClientConnection>,
+    roles: Record<string, P.RolePreset>, maxWorkers: number, currentRedactionRev: () => number,
+    redact: (text: string) => string, clients?: Record<string, P.ExternalClientConnection>,
   ) {
     if (this.#failure) throw this.#failure;
     const st = this.#state;
@@ -234,14 +223,14 @@ export class TicketBoardProjection {
       if (now === rev) break;
       rev = now;
       ids = allIds();
-      upsert.length = 0;
-      removed.length = 0;
+      upsert.length = removed.length = 0;
     }
+    const toggle = (set: Set<string>, id: string, on: boolean) => (on ? set.add(id) : set.delete(id));
     for (const id of ids) {
       const t = Object.hasOwn(st.tickets, id) ? st.tickets[id] : undefined;
-      if (t?.status === "queued") this.#queued.add(id); else this.#queued.delete(id);
-      if (t?.cleanupPending) this.cleanupCandidates.add(id); else this.cleanupCandidates.delete(id);
       const parents = t?.supersedes ?? [];
+      toggle(this.#queued, id, t?.status === "queued");
+      toggle(this.cleanupCandidates, id, Boolean(t?.cleanupPending));
       for (const p of this.#lastProjected?.tickets[id]?.supersedes ?? []) {
         voiceChanges.add(p);
         if (parents.includes(p)) continue;
@@ -286,40 +275,25 @@ export class TicketBoardProjection {
     this.#ordered ??= [...this.#cards.values()].sort(P.compareTicketCards);
     return structuredClone({ tickets: this.#ordered, slots: this.#slots, ticketRevision: this.#revision });
   }
-
   close(): void {
     this.#observation?.detach();
     if (this.#wake) clearImmediate(this.#wake);
   }
 }
 
-interface TicketInspectionServiceDeps {
-  harness: Harness; envManager: EnvManager; projects: KuloProjects; uploads: KuloUploadStore;
-  connectionManager: KuloConnections; liveSettings: LiveSettingsStore; watchdog: Pick<HubWatchdog, "getLastActivityAt">;
-  stateDir: string; defaultIdentityDir: string;
+type InspectionDeps = Pick<TD.TicketCoreDeps, "harness" | "envManager" | "projects" | "uploads" | "connectionManager" | "liveSettings"> & {
+  watchdog: Pick<HubWatchdog, "getLastActivityAt">; stateDir: string; defaultIdentityDir: string;
   hydrateMessages: (entries: readonly EntryRecord[], conversationId: number, options?: DisplayMessageOptions) => Promise<P.ChatDisplayItem[]>;
   getExternalTelemetry?: (ticket: Readonly<P.TicketRecord>) => { contextUsage?: P.ExternalAgentContextUsage; activeSessionMode?: string } | undefined;
-}
+};
 
 export class TicketInspectionService {
-  readonly #d: TicketInspectionServiceDeps;
+  constructor(private readonly d: InspectionDeps) {}
 
-  constructor(
-    init: TicketInspectionServiceDeps | {
-      services: Pick<HubServices, "harness" | "envManager" | "projects" | "uploads" | "connectionManager" | "settings">;
-      watchdog: Pick<HubWatchdog, "getLastActivityAt">; stateDir: string; defaultIdentityDir: string;
-      hydrateMessages: TicketInspectionServiceDeps["hydrateMessages"];
-      getExternalTelemetry?: TicketInspectionServiceDeps["getExternalTelemetry"];
-    },
-  ) {
-    this.#d = TD.unpackServices<TicketInspectionServiceDeps>(init);
-  }
-
-  #redact = (v: string) => this.#d.connectionManager.redact(v);
+  #redact = (v: string) => this.d.connectionManager.redact(v);
 
   #extTelemetry(t: Readonly<P.TicketRecord>, run?: P.ExternalAgentRun) {
-    const cached = this.#d.getExternalTelemetry?.(t);
-    const ext = t.externalExecution!;
+    const cached = this.d.getExternalTelemetry?.(t), ext = t.externalExecution!;
     return {
       liveUsage: P.normalizeExternalContextUsage(run?.contextUsage ?? cached?.contextUsage ?? ext.contextUsage ?? {}),
       liveMode: sanitizeExternalSessionMode(run?.activeSessionMode ?? cached?.activeSessionMode ?? ext.activeSessionMode, this.#redact),
@@ -327,11 +301,13 @@ export class TicketInspectionService {
   }
 
   async #deliverableOptions(ticketId: string, ctx: Context): Promise<TaskDeliverableOptions> {
-    const { harness, envManager, projects, liveSettings, stateDir, defaultIdentityDir } = this.#d;
+    const { harness, envManager, projects, liveSettings, stateDir, defaultIdentityDir } = this.d;
     const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     if (!t) delivErr(404, "ticket_not_found", "任务不存在。");
     if (t.executionDomain === "android") delivErr(409, "task_deliverable_unavailable", "手机任务没有可读取的工作区文件。");
-    if (!envManager.getEnvDescriptor(t.envId)?.online) delivErr(503, "task_deliverable_device_offline", "任务设备离线，连接后可查看交付文件。");
+    if (!envManager.getEnvDescriptor(t.envId)?.online) {
+      delivErr(503, "task_deliverable_device_offline", "任务设备离线，连接后可查看交付文件。");
+    }
     const assertAuthorized = async () => {
       if (ctx.abortSignal?.aborted) delivErr(499, "task_deliverable_aborted", "文件读取已取消。");
       const st = await harness.snapshot(S.KuloStateDoc, ctx);
@@ -351,10 +327,7 @@ export class TicketInspectionService {
     await assertAuthorized();
     const activeStaged = S.getActiveStagedCwd(t);
     const effDir = activeStaged ?? t.workspaceDir;
-    const env = envManager.createWorkerExecutionEnv(t.envId, effDir, compact({
-      scratchDir: t.scratchDir, projectId: t.projectId, grantRevision: t.grantRevision, readOnly: true,
-      stagedTaskId: activeStaged && !t.externalExecution ? t.id : undefined,
-    }));
+    const env = TD.createTicketWorkerEnv(envManager, t, { dir: effDir, readOnly: true, stagedTaskId: activeStaged && !t.externalExecution ? t.id : undefined });
     const norm = (v: string) => v.replace(/\\/g, "/").replace(/\/+$/, "");
     const roots = [effDir, t.workspaceDir, t.scratchDir].filter((v): v is string => Boolean(v));
     const protectedPaths = [
@@ -364,19 +337,28 @@ export class TicketInspectionService {
     return { env, ticket: { ...t, workspaceDir: effDir }, protectedPaths, assertAuthorized, context: ctx };
   }
 
+  async #runDeliverables<T>(ticketId: string, ctx: Context, fn: (opts: TaskDeliverableOptions) => Promise<T>): Promise<T> {
+    try {
+      return await fn(await this.#deliverableOptions(ticketId, ctx));
+    } catch (e) {
+      return taskDeliverableError(e);
+    }
+  }
+
   async listTicketDeliverables(ticketId: string, ctx: Context = BG) {
-    const t = (await this.#d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     if (!t) delivErr(404, "ticket_not_found", "任务不存在。");
     if (t.latestReport?.attachments?.length) {
-      const files = [];
-      const missing = [];
-      const overflowId = t.latestReport.overflowAsset?.id;
+      const files = [], missing = [], overflowId = t.latestReport.overflowAsset?.id;
       for (const att of t.latestReport.attachments) {
         if (overflowId && att.id === overflowId) continue;
-        const loaded = this.#d.uploads.getUpload(att.id);
-        if (!loaded) { missing.push(att.name); continue; }
+        const loaded = this.d.uploads.getUpload(att.id);
+        if (!loaded) {
+          missing.push(att.name);
+          continue;
+        }
         if (loaded.record.internalOnly) continue;
-        const pub = this.#d.uploads.toChatAttachment(loaded.record);
+        const pub = this.d.uploads.toChatAttachment(loaded.record);
         files.push({
           id: pub.id, name: pub.name, size: pub.size, mimeType: pub.mimeType, url: pub.url,
           previewable: pub.mimeType === "text/html" && /\.html?$/i.test(pub.name),
@@ -384,19 +366,17 @@ export class TicketInspectionService {
       }
       return compact({ files, missing: missing.length ? missing : undefined });
     }
-    if (!reportFileReferences(t.latestReport).length) return { files: [] };
-    try { return await listTaskDeliverables(await this.#deliverableOptions(ticketId, ctx)); } catch (e) { return taskDeliverableError(e); }
+    return reportFileReferences(t.latestReport).length ? this.#runDeliverables(ticketId, ctx, listTaskDeliverables) : { files: [] };
   }
 
-  async readTicketDeliverable(ticketId: string, fileId: string, ctx: Context = BG) {
-    try { return await readTaskDeliverable(await this.#deliverableOptions(ticketId, ctx), fileId); } catch (e) { return taskDeliverableError(e); }
+  readTicketDeliverable(ticketId: string, fileId: string, ctx: Context = BG) {
+    return this.#runDeliverables(ticketId, ctx, (o) => readTaskDeliverable(o, fileId));
   }
 
   async inspectTicketDetail(
     ticketId: string, ctx: Context = BG,
   ): Promise<{ ticket: P.TicketRecord; transcript: P.ChatDisplayItem[]; live: P.LiveStreamState; subagents?: P.SubagentCardView[] }> {
-    const { harness, hydrateMessages } = this.#d;
-    const redact = this.#redact;
+    const { harness, hydrateMessages } = this.d, redact = this.#redact;
     const state = await harness.snapshot(S.KuloStateDoc, ctx);
     const t = state?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
@@ -416,7 +396,9 @@ export class TicketInspectionService {
         const pfx = ev.type === "tool" ? "[工具] " : ev.type === "error" ? "[错误] " : ev.type === "permission" ? "[授权] " : "";
         transcript.push({ id: nextId--, role: "system_note", text: `${pfx}${redact(ev.text).slice(0, 500)}`, createdAt: ev.at });
       }
-      if (text) transcript.push({ id: -2, role: "assistant", text, createdAt: t.latestReport?.at ?? t.updatedAt });
+      if (text) {
+        transcript.push({ id: -2, role: "assistant", text, createdAt: t.latestReport?.at ?? t.updatedAt });
+      }
       const perms = run?.permissions ?? ext.pendingPermissions ?? [];
       for (const p of perms) transcript.push({ id: nextId--, role: "system_note", text: `[待授权] ${redact(p.title)}` });
       const busy = isExtBusy(t, run);
@@ -438,13 +420,13 @@ export class TicketInspectionService {
       };
     }
     const conv = await harness.conversation(t.workerConversationId as ConversationId, ctx);
-    if (!conv) return { ticket: { ...t }, transcript: [], ...subField, live: { busy: false, activeTools: [], queuedCount: 0 } };
-    const watch = await conv.watch(ctx, { min: 80, max: 160 });
-    const view = watch.value;
+    if (!conv) {
+      return { ticket: { ...t }, transcript: [], ...subField, live: { busy: false, activeTools: [], queuedCount: 0 } };
+    }
+    const watch = await conv.watch(ctx, { min: 80, max: 160 }), view = watch.value;
     await watch.stop();
     return {
-      ticket: { ...t },
-      transcript: await hydrateMessages(view.entries, Number(conv.id), { includeToolResults: true, redactToolText: redact }),
+      ticket: { ...t }, transcript: await hydrateMessages(view.entries, Number(conv.id), { includeToolResults: true, redactToolText: redact }),
       ...subField, live: extractLiveState(view),
     };
   }
@@ -452,18 +434,17 @@ export class TicketInspectionService {
   async #externalRunView(t: Readonly<P.TicketRecord>, opts?: { compact?: boolean }): Promise<{ run?: P.ExternalAgentRun; error?: string }> {
     const ext = t.externalExecution;
     if (!ext?.runId) return {};
-    if (!this.#d.envManager.getEnvDescriptor(t.envId)?.online) return { error: "等待执行设备上线后核对原会话。" };
+    if (!this.d.envManager.getEnvDescriptor(t.envId)?.online) return { error: "等待执行设备上线后核对原会话。" };
     try {
-      const res = await this.#d.envManager.requestExternalAgent(t.envId, compact({ operation: "inspect" as const, runId: ext.runId, compact: opts?.compact || undefined }));
-      if (res.type !== "run" || res.run.taskId !== t.id || res.run.id !== ext.runId || res.run.kind !== ext.binding.kind) throw new Error("客户端返回了不匹配的执行回执。");
-      return { run: redactCredentialData(res.run, this.#redact) };
+      const res = await this.d.envManager.requestExternalAgent(t.envId, compact({ operation: "inspect" as const, runId: ext.runId, compact: opts?.compact || undefined }));
+      return { run: redactCredentialData(TD.assertExternalRunMatch(res, ext.runId, t), this.#redact) };
     } catch (e) {
       return { error: this.#redact(e instanceof Error ? e.message : "客户端状态暂时无法读取。") };
     }
   }
 
   async inspectWorker(ticketId: string, ctx: Context = BG): Promise<P.WorkerInspectResult> {
-    const t = (await this.#d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    const t = (await this.d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
     if (!t) throw new Error(`Ticket '${ticketId}' not found`);
     const secSince = (ts: number) => Math.max(0, Math.round((Date.now() - ts) / 1000));
     const base = { ticketId: t.id, title: t.title, role: t.role, status: t.status, runEpoch: t.runEpoch, startedRunningAt: t.startedRunningAt };
@@ -495,15 +476,16 @@ export class TicketInspectionService {
     }
 
     const convId = t.workerConversationId as ConversationId;
-    const [live, conv] = await Promise.all([this.#d.harness.snapshot(LiveDoc, convId, ctx), this.#d.harness.conversation(convId, ctx)]);
+    const [live, conv] = await Promise.all([this.d.harness.snapshot(LiveDoc, convId, ctx), this.d.harness.conversation(convId, ctx)]);
     const recentEntries = conv ? [...(await conv.entries({}, 10, undefined, ctx)).items].reverse().map(summarizeEntryForInspect) : [];
     const partial = Array.isArray(live?.generation?.message?.content) ? live.generation.message.content : [];
     const joinKind = (k: "text" | "thinking", max: number) => {
       const s = partial.map((b) => (b && typeof b === "object" && (b as { type?: unknown }).type === k && typeof (b as Record<string, unknown>)[k] === "string" ? String((b as Record<string, unknown>)[k]) : "")).join("").trim();
       return !s ? undefined : s.length > max ? `...${s.slice(-max)}` : s;
     };
-    const streamingPreview = joinKind("text", 300), thinkingPreview = joinKind("thinking", 200);
-    const lastAct = Math.max(this.#d.watchdog.getLastActivityAt(ticketId) ?? 0, t.startedRunningAt ?? 0, t.latestReport?.at ?? 0);
+    const streamingPreview = joinKind("text", 300);
+    const thinkingPreview = joinKind("thinking", 200);
+    const lastAct = Math.max(this.d.watchdog.getLastActivityAt(ticketId) ?? 0, t.startedRunningAt ?? 0, t.latestReport?.at ?? 0);
     const activeTools = (live?.tools ?? []).filter((tool) => tool.status !== "done").map((tool) => compact({
       callId: tool.callId, name: tool.name, status: tool.status,
       outputTail: tool.output && !BUILTIN_MEMORY_DISPLAY_REDACTED_TOOLS.has(tool.name) ? tool.output.slice(-300) : undefined,
