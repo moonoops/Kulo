@@ -1,215 +1,189 @@
-import { createHash } from "node:crypto";
-import type {
-  CapabilityRecord, CustomImageAdapter, CustomModelConfig, CustomProviderApi,
-  ImageModelProfile, MediaAdapterId,
-} from "@kulo/protocol";
-import {
-  cleanGoogleImageModelId, defaultProtocolAdapterForModel, getImageModelPreset, inferModelPurpose,
-  isOfficialVertexBaseUrl, normalizeImageGenerationParameters, resolveVertexImageBaseUrl,
-  validateCustomImageAdapter, validateImageModelProfile,
-} from "@kulo/protocol";
+import { createHash, randomUUID } from "node:crypto";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { isRecord } from "./core/validation.js";
 
-export interface SyncedProviderImageSource {
-  id: string;
-  name: string;
-  baseUrl: string;
-  api: CustomProviderApi;
-  preset?: string;
-  vertexProject?: string;
-  vertexLocation?: string;
-  models: readonly CustomModelConfig[];
-}
+export const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+export const ORIGIN_ENV = "KULO_API_KEY_ORIGIN";
+export const SAFE_ENV_KEYS = [
+  "PATH", "SystemRoot", "SYSTEMROOT", "WINDIR", "windir", "TEMP", "TMP", "TMPDIR", "LANG", "LC_CTYPE",
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+] as const;
 
-export interface DesiredSyncedImageModel {
-  capabilityId: string;
-  connectionId: string;
-  providerId: string;
-  providerName: string;
-  capabilityName: string;
-  adapter: "openai-image" | "gemini-image" | "vertex-image" | "custom-image";
-  baseUrl: string;
-  modelId: string;
-  profile: ImageModelProfile;
-  defaults: NonNullable<CapabilityRecord["defaults"]>;
-  customAdapter?: CustomImageAdapter;
-  syncSignature: string;
-}
-
-export function isGoogleImageAdapter(adapter: string | undefined): adapter is "gemini-image" | "vertex-image" {
-  return adapter === "gemini-image" || adapter === "vertex-image";
-}
+export const kset = (words: string) => new Set(words.split(" "));
+export const isGoogleImageAdapter = (a: string | undefined): a is "gemini-image" | "vertex-image" =>
+  a === "gemini-image" || a === "vertex-image";
 
 export function isOfficialGoogleImageHost(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
   try {
-    const parsed = new URL(rawUrl);
-    return parsed.hostname === "generativelanguage.googleapis.com" || isOfficialVertexBaseUrl(parsed.toString());
-  } catch {
-    return false;
-  }
+    const u = new URL(rawUrl);
+    if (u.hostname === "generativelanguage.googleapis.com") return true;
+    return u.protocol === "https:" && !u.port && !u.username && !u.password && !u.search && !u.hash && (
+      u.hostname === "aiplatform.googleapis.com"
+      || /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-aiplatform\.googleapis\.com$/.test(u.hostname)
+      || /^aiplatform\.(?:us|eu)\.rep\.googleapis\.com$/.test(u.hostname)
+    );
+  } catch { return false; }
 }
 
-export function capabilityFingerprint(value: unknown): string {
-  function ordered(item: unknown): unknown {
-    if (Array.isArray(item)) return item.map(ordered);
-    if (item && typeof item === "object") {
-      return Object.fromEntries(
-        Object.entries(item)
-          .filter(([, entry]) => entry !== undefined)
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([key, entry]) => [key, ordered(entry)]),
-      );
-    }
-    return item;
-  }
-  return createHash("sha256").update(JSON.stringify(ordered(value))).digest("hex");
+/** Chord-proxy-safe deep clone (structuredClone throws on Chord tx.doc proxies). */
+export const cloneDoc = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+export const own = <T>(rec: Readonly<Record<string, T>> | undefined, k: string): T | undefined =>
+  rec && Object.hasOwn(rec, k) ? rec[k] : undefined;
+export const vals = <T>(rec: Readonly<Record<string, T>> | undefined): T[] => Object.values(rec ?? {});
+export const sha256 = (v: string | Uint8Array) => createHash("sha256").update(v).digest("hex");
+export const safeInt = (v: unknown, min = 0, max = Infinity): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max;
+export const isHex64 = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+export const isCommitHex = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{40,64}$/i.test(v);
+export const isSlug = (v: unknown, max = 80): v is string =>
+  typeof v === "string" && v.length <= max && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v);
+export const isIdent = (v: unknown, max = 160): v is string =>
+  typeof v === "string" && v.length <= max && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(v);
+export const isRegularDir = (st: { isDirectory(): boolean; isSymbolicLink(): boolean }) => st.isDirectory() && !st.isSymbolicLink();
+export const isRegularFile = (st: { isFile(): boolean; isSymbolicLink(): boolean }) => st.isFile() && !st.isSymbolicLink();
+export const isOwnedByCurrentUser = (st: { uid: number }) => typeof process.getuid !== "function" || st.uid === process.getuid();
+export const errCode = (e: unknown): string => (e as NodeJS.ErrnoException)?.code ?? "";
+export const isErrCode = (e: unknown, ...codes: string[]): boolean => codes.includes(errCode(e));
+export const ignoreEnoent = <T>(p: Promise<T>): Promise<T | undefined> =>
+  p.catch((e) => isErrCode(e, "ENOENT") ? undefined : Promise.reject(e));
+export const mkdirPrivate = (dir: string) => fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+export const rmSafe = (target: string) => fsp.rm(target, { recursive: true, force: true });
+export const writePrivateFile = (file: string, data: string | Uint8Array, excl = false) =>
+  fsp.writeFile(file, data, excl ? { mode: 0o600, flag: "wx" } : { mode: 0o600 });
+export async function createTempDir(parent: string, prefix: string): Promise<string> {
+  const dir = await fsp.mkdtemp(path.join(parent, prefix));
+  await fsp.chmod(dir, 0o700);
+  return dir;
+}
+export function decodeUtf8(bytes: Uint8Array, onFail: () => never): string {
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { onFail(); }
 }
 
-export function normalizeCapabilityUrl(
-  value: unknown,
-  adapter: MediaAdapterId,
-  fail: (status: number, code: string, message: string) => never,
-  readText: (raw: unknown, label: string, max?: number) => string,
-): string {
-  if (adapter === "custom-image" && value === undefined) fail(400, "invalid_capability_url", "请填写自定义服务地址。");
-  const defaultUrl = adapter === "openai-image"
-    ? "https://api.openai.com/v1"
-    : adapter === "vertex-image"
-      ? "https://aiplatform.googleapis.com/v1"
-      : "https://generativelanguage.googleapis.com/v1beta";
-  const raw = value === undefined ? defaultUrl : readText(value, "服务地址", 2048);
-  let url: URL;
-  try { url = new URL(raw); } catch { return fail(400, "invalid_capability_url", "服务地址必须是有效的 HTTP 或 HTTPS 地址。"); }
-  if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) {
-    fail(400, "invalid_capability_url", "服务地址不能包含凭证、查询参数或片段。");
-  }
-  const cleanPath = url.pathname.replace(/\/+$/, "");
-  const officialVertex = isOfficialVertexBaseUrl(url.toString());
-  if (adapter === "vertex-image") {
-    if (!cleanPath) url.pathname = "/v1";
-    else if (officialVertex && /\/v1beta$/i.test(cleanPath)) url.pathname = cleanPath.replace(/\/v1beta$/i, "/v1");
-    else if (!cleanPath.split("/").some((part) => /^v\d+(?:beta\d*)?$/.test(part))) url.pathname = `${cleanPath}/v1`;
-  } else if (!cleanPath) {
-    url.pathname = adapter === "openai-image" || officialVertex ? "/v1" : "/v1beta";
-  } else if (adapter === "gemini-image" && url.hostname !== "generativelanguage.googleapis.com" && !officialVertex && /\/v1$/i.test(cleanPath)) {
-    url.pathname = cleanPath.replace(/\/v1$/i, "/v1beta");
-  } else if (adapter === "openai-image" && url.hostname !== "api.openai.com" && /\/v1beta$/i.test(cleanPath)) {
-    url.pathname = cleanPath.replace(/\/v1beta$/i, "/v1");
-  }
-  return url.toString().replace(/\/+$/, "");
+export function canonicalJson(value: unknown, skipUndefined = true): string {
+  const order = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(order);
+    if (!v || typeof v !== "object") return v;
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>).filter(([, x]) => !skipUndefined || x !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, order(x)]),
+    );
+  };
+  return JSON.stringify(order(value));
+}
+export const canonicalFingerprint = (v: unknown) => sha256(canonicalJson(v, true));
+
+export function assertAllowedKeys(v: unknown, allowed: ReadonlySet<string>, onFail: () => never): Record<string, unknown> {
+  if (!isRecord(v) || Object.keys(v).some((k) => !allowed.has(k))) onFail();
+  return v;
+}
+export function readSafeText(v: unknown, max: number, onFail: () => never): string {
+  if (typeof v !== "string" || !v.trim() || v.length > max || /[\x00-\x1f\x7f]/.test(v)) onFail();
+  return v.trim();
+}
+export function readSafeId(v: unknown, max: number, onFail: () => never, re?: RegExp): string {
+  const s = readSafeText(v, max, onFail);
+  if (PROTO_KEYS.has(s) || (re && !re.test(s))) onFail();
+  return s;
 }
 
-export async function capabilityMetadataMatches(
-  response: Response,
-  adapter: MediaAdapterId,
-  modelId: string,
-  failTooLarge: () => never,
-): Promise<boolean> {
-  if (!response.body) return false;
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
+export function parseUrlNoAuth(
+  raw: string, onFail: () => never,
+  opts: { httpsOnly?: boolean; allowLocalHttp?: boolean; allowPort?: boolean } = {},
+): URL {
+  let u: URL;
+  try { u = new URL(raw); } catch { onFail(); }
+  const local = opts.allowLocalHttp && u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "[::1]");
+  const ok = opts.httpsOnly ? (u.protocol === "https:" || local) : (u.protocol === "http:" || u.protocol === "https:");
+  if (!ok || !u.hostname || u.username || u.password || u.search || u.hash || (opts.allowPort === false && u.port)) onFail();
+  return u;
+}
+
+export function isContained(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+export function makePathPolicy(win: boolean) {
+  const paths = win ? path.win32 : path.posix;
+  const norm = (v: string) => { const r = paths.normalize(v).replace(/[\\/]+$/, ""); return win ? r.toLowerCase() : r; };
+  const eq = (a: string, b: string) => norm(a) === norm(b);
+  const within = (t: string, r: string) => {
+    const rel = paths.relative(norm(r), norm(t));
+    return !paths.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${paths.sep}`);
+  };
+  return { paths, norm, eq, within };
+}
+
+export async function ensurePrivateDir(dir: string, onInvalid: () => never): Promise<string> {
+  await mkdirPrivate(dir);
+  const st = await fsp.lstat(dir);
+  if (!isRegularDir(st) || !isOwnedByCurrentUser(st)) onInvalid();
+  return fsp.realpath(dir);
+}
+export async function assertRegularDir(dir: string, onInvalid: () => never, optional = false): Promise<boolean> {
+  const st = optional ? await ignoreEnoent(fsp.lstat(dir)) : await fsp.lstat(dir);
+  if (!st) return false;
+  if (!isRegularDir(st)) onInvalid();
+  return true;
+}
+export async function readCheckedJson(file: string, maxBytes: number, onInvalid: () => never, optional = true): Promise<unknown | undefined> {
+  const st = optional ? await ignoreEnoent(fsp.lstat(file)) : await fsp.lstat(file);
+  if (!st) return undefined;
+  if (!isRegularFile(st) || st.size > maxBytes) onInvalid();
+  return JSON.parse(await fsp.readFile(file, "utf8"));
+}
+export async function writePrivateJsonAtomic(file: string, value: unknown, onInvalidDir: () => never): Promise<void> {
+  await ensurePrivateDir(path.dirname(file), onInvalidDir);
+  const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) break;
-      length += next.value.byteLength;
-      if (length > 64 * 1024) failTooLarge();
-      chunks.push(next.value);
-    }
-    const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const object = value as Record<string, unknown>;
-    return adapter === "gemini-image"
-      ? object.name === `models/${cleanGoogleImageModelId(modelId)}`
-      : object.id === modelId;
-  } finally {
-    await reader.cancel();
-    reader.releaseLock();
+    const h = await fsp.open(tmp, "wx", 0o600);
+    try { await h.writeFile(JSON.stringify(value)); await h.sync(); } finally { await h.close(); }
+    await fsp.rename(tmp, file);
+  } finally { await fsp.rm(tmp, { force: true }); }
+}
+
+export async function readBoundApiKey(
+  read: (ref: string) => Promise<{ type?: string; key?: string; env?: Record<string, string> } | undefined>,
+  ref: string | undefined, origin: string | undefined, baseUrl: string | undefined,
+): Promise<string | undefined> {
+  if (!ref || !origin || !baseUrl || new URL(baseUrl).origin !== origin) return undefined;
+  const cred = await read(ref);
+  return cred?.type === "api_key" && cred.env?.[ORIGIN_ENV] === origin && cred.key?.trim() ? cred.key : undefined;
+}
+
+export function buildCleanEnv(
+  parent: NodeJS.ProcessEnv, extra: Record<string, string | undefined> = {}, keys: readonly string[] = SAFE_ENV_KEYS,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of keys) if (parent[k] !== undefined) env[k] = parent[k];
+  for (const [k, v] of Object.entries(extra)) if (v !== undefined) env[k] = v;
+  return env;
+}
+
+export function isPidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (e) {
+    if (isErrCode(e, "ESRCH")) return false;
+    if (isErrCode(e, "EPERM")) return true;
+    throw e;
   }
 }
 
-export function planSyncedProviderImageModels(
-  providers: readonly SyncedProviderImageSource[],
-  normalizeUrl: (value: unknown, adapter: MediaAdapterId) => string,
-): Map<string, DesiredSyncedImageModel> {
-  const desired = new Map<string, DesiredSyncedImageModel>();
-  for (const p of providers) {
-    if (!p.id?.trim() || !p.baseUrl?.trim()) continue;
-    for (const m of p.models ?? []) {
-      if (inferModelPurpose(m) !== "image") continue;
-      const inferredAdapter: DesiredSyncedImageModel["adapter"] = m.protocolAdapter === "custom-image" && m.customImageAdapter
-        ? "custom-image"
-        : p.api === "google-vertex" && (!m.protocolAdapter || m.protocolAdapter === "gemini-image" || m.protocolAdapter === "vertex-image")
-          ? "vertex-image"
-          : m.protocolAdapter === "vertex-image"
-            ? "vertex-image"
-            : m.protocolAdapter === "gemini-image"
-              ? "gemini-image"
-              : m.protocolAdapter === "openai-image"
-                ? "openai-image"
-                : (() => {
-                    const fallback = defaultProtocolAdapterForModel("image", m.id, p.api, p.preset);
-                    return fallback === "vertex-image" ? "vertex-image" : fallback === "gemini-image" ? "gemini-image" : "openai-image";
-                  })();
-      const cleanId = isGoogleImageAdapter(inferredAdapter) ? cleanGoogleImageModelId(m.id) : m.id.trim();
-      if (!cleanId || !/^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$/.test(cleanId)) continue;
-      if (inferredAdapter === "openai-image" && /^dall-e-/i.test(cleanId)) continue;
-      let baseUrl: string;
-      try {
-        const candidateUrl = p.api === "google-vertex" && inferredAdapter === "vertex-image"
-          ? resolveVertexImageBaseUrl(p.baseUrl, { vertexProject: p.vertexProject, vertexLocation: p.vertexLocation })
-          : p.baseUrl;
-        baseUrl = normalizeUrl(candidateUrl, inferredAdapter);
-      } catch {
-        continue;
-      }
-      const preset = getImageModelPreset(inferredAdapter, cleanId);
-      let profile: ImageModelProfile;
-      try {
-        if (preset) {
-          const userFormats = m.imageProfile?.formats?.filter((f) => preset.profile.formats.includes(f));
-          profile = validateImageModelProfile({
-            ...preset.profile,
-            ...(userFormats?.length ? { formats: userFormats } : {}),
-            ...(m.imageProfile?.supportsEdit !== undefined ? {
-              supportsEdit: m.imageProfile.supportsEdit && preset.profile.supportsEdit,
-              maxReferences: m.imageProfile.supportsEdit && preset.profile.supportsEdit ? preset.profile.maxReferences : 0,
-            } : {}),
-          });
-        } else {
-          profile = validateImageModelProfile(m.imageProfile ?? {
-            formats: isGoogleImageAdapter(inferredAdapter) ? ["jpeg", "png"] : ["png", "jpeg", "webp"],
-            supportsEdit: true,
-            maxReferences: 4,
-          });
-        }
-      } catch {
-        continue;
-      }
-      let defaults: NonNullable<CapabilityRecord["defaults"]>;
-      try {
-        defaults = normalizeImageGenerationParameters(
-          m.imageDefaults ?? preset?.defaults ?? { format: profile.formats[0] ?? "png", count: 1 },
-          profile,
-          inferredAdapter,
-        );
-      } catch {
-        defaults = { format: profile.formats[0] ?? "png", count: 1 };
-      }
-      const customAdapter = inferredAdapter === "custom-image"
-        ? (() => { try { return validateCustomImageAdapter(m.customImageAdapter!); } catch { return undefined; } })()
-        : undefined;
-      if (inferredAdapter === "custom-image" && (!customAdapter || profile.supportsEdit && !customAdapter.edit)) continue;
-      const capabilityId = `cap-model-${capabilityFingerprint({ providerId: p.id, modelId: cleanId }).slice(0, 20)}`;
-      const connectionId = `media-model-${capabilityFingerprint({ providerId: p.id, adapter: inferredAdapter, baseUrl, customAdapter: customAdapter ?? null }).slice(0, 20)}`;
-      const capabilityName = (m.name?.trim() || cleanId).slice(0, 100);
-      const syncSignature = capabilityFingerprint({ connectionId, modelId: cleanId, capabilityName, profile, defaults });
-      desired.set(capabilityId, {
-        capabilityId, connectionId, providerId: p.id, providerName: (p.name?.trim() || p.id).slice(0, 100),
-        capabilityName, adapter: inferredAdapter, baseUrl, modelId: cleanId, profile, defaults, customAdapter, syncSignature,
-      });
-    }
+export async function killProcessTree(
+  pid: number, opts: { platform?: NodeJS.Platform; systemRoot?: string; launch?: typeof spawn; onFail?: () => Error } = {},
+): Promise<void> {
+  if ((opts.platform ?? process.platform) !== "win32") {
+    try { process.kill(-pid, "SIGKILL"); } catch (e) { if (!isErrCode(e, "ESRCH")) throw e; }
+    return;
   }
-  return desired;
+  const root = opts.systemRoot ?? process.env.SystemRoot ?? process.env.WINDIR ?? process.env.windir;
+  const bin = root ? path.win32.join(root, "System32", "taskkill.exe") : "taskkill.exe";
+  const killer = (opts.launch ?? spawn)(bin, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", shell: false, windowsHide: true });
+  await new Promise<void>((res, rej) => {
+    killer.once("error", rej);
+    killer.once("close", (code) => code === 0 ? res() : rej(opts.onFail ? opts.onFail() : new Error(`taskkill exited ${code}`)));
+  });
 }
