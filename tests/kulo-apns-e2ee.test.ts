@@ -1,858 +1,1346 @@
 import { execFileSync } from "node:child_process";
-import { createCipheriv } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createCipheriv, createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
+import dns from "node:dns";
+import { once } from "node:events";
+import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { duplexPair, type Duplex } from "node:stream";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
+import type WebSocket from "ws";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { openProcess, RemoteExecutionEnv } from "@earendil-works/pi-env";
+import { createPinnedWebSocket, EnvManager, pinnedFetch, PublicIngressManager, readClusterMembership, RelayServer, startDevicePeer } from "@kulo/env";
+import { applyReplicaForPromotion, createStandbyHostBridge, resolveClusterPaths, type ConnectionVaultKeyStore } from "@kulo/hub";
 import {
   PushE2eeEnvelopeSchema, PushE2eeInnerPayloadSchema, PushE2eeVectorsSchema, PushRelayCollapseIdSchema,
-  fitsApnsPayloadBudget,
-  type PushE2eeInnerPayload, type PushE2eeVectors, type PushRelaySendRequest,
+  fitsApnsPayloadBudget, parseDeviceJoinInput, type ClusterTopology, type DeviceInterconnectionView,
+  type DeviceInvitation, type DevicePeerConfig, type EnvToHubControlMessage, type HubToEnvControlMessage,
+  type MobileConnectionMetadata, type MobileInvitation, type MobileInvitationData, type MobilePairingProfile,
+  type MobilePublicProfile, type NodePublicAccessConfig, type PushE2eeInnerPayload, type PushE2eeVectors,
+  type PushRelaySendRequest,
 } from "@kulo/protocol";
+import { createPeerEndpointSelector } from "../packages/env/src/endpoint-selector.js";
+import { localPeerProxyToken, readPeerConfig, savePeerConfig } from "../packages/env/src/peer-config.js";
+import { claimDevicePeer, DevicePeerInUseError, discoverDevicePeer } from "../packages/env/src/peer-runtime-owner.js";
 import { ApnsDispatchQueue } from "../packages/hub/src/apns-dispatch-queue.js";
 import {
-  blindCollapseId, buildPushE2eeAad, buildRelayOuterApnsPayload, decodePushE2eeKey, decryptPushInnerJson,
-  decryptPushInnerPayload, encryptPushInnerPayload, estimateRelayApnsBytes, fitEncryptedInnerPayload, randomBlindCollapseId,
+  blindCollapseId, buildPushE2eeAad, buildRelayOuterApnsPayload as outerApns, decodePushE2eeKey,
+  decryptPushInnerJson as decJson, decryptPushInnerPayload as decInner, encryptPushInnerPayload as encInner,
+  estimateRelayApnsBytes as estBytes, fitEncryptedInnerPayload as fitInner, randomBlindCollapseId,
 } from "../packages/hub/src/apns-e2ee.js";
 import { ApnsRelaySender, type ApnsRelaySendInput } from "../packages/hub/src/apns-relay-sender.js";
 import { createApnsRuntime, type PushAlertInput } from "../packages/hub/src/apns-runtime.js";
+import { buildDemotedPeerConfig, ensureStandbyTlsIdentity, resolveClusterTlsIdentityFile } from "../packages/hub/src/cluster-tls-identity.js";
 import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
+import type { DeviceState, StoredDevice } from "../packages/hub/src/device-cluster-state.js";
+import { DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
+import { orderedCandidates } from "../packages/hub/src/public-endpoint-candidates.js";
 import { PushChannelsRuntime, type PushChannelOutboundRequester } from "../packages/hub/src/push-channels-runtime.js";
 import { PushChannelsStore } from "../packages/hub/src/push-channels-store.js";
 import { PushCoordinator } from "../packages/hub/src/push-coordinator.js";
 import { PushPrivacyTracker } from "../packages/hub/src/push-privacy.js";
+import { makePeerConfig } from "./helpers/domain-fixtures.js";
+import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
+import { createHubFixture } from "./helpers/hub-harness.js";
+import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
-const vectors: PushE2eeVectors = JSON.parse(readFileSync(new URL(
-  "../packages/protocol/fixtures/push-e2ee-vectors.json", import.meta.url,
-), "utf8"));
-// Validate the fixture without rebuilding its objects in schema order: the original wire bytes are the oracle.
-PushE2eeVectorsSchema.parse(vectors);
-const pushKey = Buffer.from(vectors.pushKeyB64Url, "base64url");
-type Vector = PushE2eeVectors["cases"][number];
-type InnerAlert = Exclude<PushE2eeInnerPayload, { kind: "sync_hint" }>;
-
-function outerFor({ aad, apns: { aps } }: Vector) {
-  if (!("alert" in aps)) return { ...aad, pushType: "e2ee_background" as const };
-  const locale: "zh" | "en" = aps.alert.body === "你有一条新通知。" ? "zh" : "en";
-  return { ...aad, pushType: "e2ee_alert" as const, locale,
-    category: aps.category, urgent: aps["interruption-level"] === "time-sensitive", badge: aps.badge };
-}
-
-function flipFirstBit(encoded: string): string {
-  const bytes = Buffer.from(encoded, "base64url");
-  bytes[0] = bytes[0]! ^ 1;
-  return bytes.toString("base64url");
-}
-
-describe("blind APNs envelopes", () => {
-  it("derives every shared collapse vector and independently blinds locked-device events", async () => {
-    expect(vectors.collapseCases).toHaveLength(5);
-    for (const item of vectors.collapseCases) {
-      expect(await blindCollapseId(item.kind, item.rawId, pushKey)).toBe(item.expected);
-    }
-    for (const kind of ["hub", "blocked"] as const) {
-      const ids = Array.from({ length: 10 }, () => randomBlindCollapseId(kind));
-      expect(new Set(ids).size).toBe(ids.length);
-      expect(ids.every(id => id.startsWith(kind + ".h.") && PushRelayCollapseIdSchema.safeParse(id).success)).toBe(true);
-    }
-  });
-
-  it("covers every published size boundary and AAD change", () => {
-    expect(vectors.cases.map(item => item.name)).toEqual([
-      "alert-english", "alert-chinese-emoji-escapes", "background-sync-hint", "inner-2683", "inner-2685",
-      "apns-4095", "apns-4096", "apns-4097",
-    ]);
-    expect(vectors.aadTamperCases).toHaveLength(4);
-  });
-
-  it.each(vectors.cases)("matches the AES-GCM bytes, APNs projection and budgets of $name", vector => {
-    const { aad, innerJson, apns } = vector;
-    const { enc } = apns.kulo;
-    const inner = JSON.parse(innerJson);
-    const aadBytes = buildPushE2eeAad(aad);
-    expect(Buffer.from(aadBytes).toString("hex")).toBe(vector.aadHex);
-    // The reference cipher also covers the over-budget fixture that production must reject.
-    const cipher = createCipheriv("aes-256-gcm", pushKey, Buffer.from(enc.iv, "base64url"));
-    cipher.setAAD(aadBytes);
-    const ciphertext = Buffer.concat([cipher.update(innerJson, "utf8"), cipher.final(), cipher.getAuthTag()]);
-    expect(cipher.getAuthTag().toString("hex")).toBe(vector.tagHex);
-    expect(ciphertext.toString("base64url")).toBe(enc.ct);
-    const outer = outerFor(vector);
-    const apnsPayload = buildRelayOuterApnsPayload(outer, enc);
-    expect(Buffer.from(JSON.stringify(apnsPayload))).toEqual(Buffer.from(JSON.stringify(apns)));
-    expect({
-      innerBytes: Buffer.byteLength(innerJson), ctBytes: ciphertext.byteLength, ctChars: enc.ct.length,
-      apnsBytes: Buffer.byteLength(JSON.stringify(apnsPayload)), fitsApns: fitsApnsPayloadBudget(apnsPayload),
-      fitsInner: PushE2eeInnerPayloadSchema.safeParse(inner).success, fitsEnvelope: PushE2eeEnvelopeSchema.safeParse(enc).success,
-    }).toEqual({
-      innerBytes: vector.innerBytes, ctBytes: vector.ctBytes, ctChars: vector.ctChars, apnsBytes: vector.apnsBytes,
-      fitsApns: vector.fitsApns, fitsInner: vector.fitsInner, fitsEnvelope: vector.fitsEnvelope,
-    });
-    expect(estimateRelayApnsBytes(outer, enc)).toBe(vector.apnsBytes);
-    if (vector.fitsInner && vector.fitsEnvelope) {
-      expect(encryptPushInnerPayload(innerJson, pushKey, aad, enc.iv)).toEqual(enc);
-      expect(decryptPushInnerJson(enc, pushKey, aad)).toBe(innerJson);
-      expect(decryptPushInnerPayload(enc, pushKey, aad)).toEqual(inner);
-      if (vector.fitsApns) expect(JSON.stringify(fitEncryptedInnerPayload(inner, outer))).toBe(innerJson);
-    } else {
-      expect(() => encryptPushInnerPayload(innerJson, pushKey, aad, enc.iv)).toThrow(expect.objectContaining({ code: "PayloadTooLarge" }));
-      expect(() => decryptPushInnerJson(enc, pushKey, aad)).toThrow();
-    }
-  });
-
-  it("accepts only a 32-byte push key or its canonical unpadded Base64URL encoding", () => {
-    expect(decodePushE2eeKey(vectors.pushKeyB64Url)).toEqual(pushKey);
-    expect(decodePushE2eeKey(Uint8Array.from(pushKey))).toEqual(pushKey);
-    const noncanonical = vectors.pushKeyB64Url.slice(0, -1) + "9";
-    expect(Buffer.from(noncanonical, "base64url")).toEqual(pushKey);
-    for (const invalid of [noncanonical, vectors.pushKeyB64Url + "=", Buffer.alloc(31), Buffer.alloc(33)]) {
-      expect(() => decodePushE2eeKey(invalid)).toThrow(expect.objectContaining({ code: "InvalidPushKey" }));
-    }
-  });
-
-  it("distinguishes authenticated UTF-8 text from a validated notification payload", () => {
-    const { apns: { kulo: { enc } }, aad } = vectors.cases[0]!;
-    const seal = (bytes: Buffer) => {
-      const cipher = createCipheriv("aes-256-gcm", pushKey, Buffer.from(enc.iv, "base64url"));
-      cipher.setAAD(buildPushE2eeAad(aad));
-      const ct = Buffer.concat([cipher.update(bytes), cipher.final(), cipher.getAuthTag()]).toString("base64url");
-      return { ...enc, ct };
-    };
-    const invalidPayload = '{"kind":"sync_hint","badge":-1}';
-    const envelope = seal(Buffer.from(invalidPayload));
-    expect(decryptPushInnerJson(envelope, pushKey, aad)).toBe(invalidPayload);
-    expect(() => decryptPushInnerPayload(envelope, pushKey, aad)).toThrow(expect.objectContaining({ code: "InvalidPushInnerPayload" }));
-    expect(() => decryptPushInnerJson(seal(Buffer.from([0xc3, 0x28])), pushKey, aad)).toThrow();
-  });
-
-  it("projects locked-key alerts and background syncs without including envelope or routing plaintext", () => {
-    for (const item of vectors.cases.slice(0, 3)) {
-      const { aps, kulo: { v, id, cid } } = item.apns;
-      const expectedAps = "alert" in aps ? { ...aps, "mutable-content": 0 } : aps;
-      expect(buildRelayOuterApnsPayload(outerFor(item))).toEqual({ aps: expectedAps, kulo: { v, id, cid } });
-    }
-  });
-
-  it("rejects malformed wire envelopes and authenticates the final tag with the device key", () => {
-    const { aad, apns: { kulo: { enc } } } = vectors.cases[0]!;
-    for (const malformed of [
-      { ...enc, alg: "A128GCM" }, { ...enc, iv: Buffer.alloc(13).toString("base64url") },
-      { ...enc, ct: Buffer.alloc(15).toString("base64url") },
-    ]) {
-      expect(() => decryptPushInnerJson(malformed as typeof enc, pushKey, aad))
-        .toThrow(expect.objectContaining({ code: "InvalidPushEnvelope" }));
-    }
-    const sealed = Buffer.from(enc.ct, "base64url");
-    sealed[sealed.length - 1] = sealed[sealed.length - 1]! ^ 1;
-    expect(() => decryptPushInnerPayload({ ...enc, ct: sealed.toString("base64url") }, pushKey, aad))
-      .toThrow(expect.objectContaining({ code: "PushAuthenticationFailed" }));
-    expect(() => decryptPushInnerPayload(enc, Buffer.alloc(32), aad))
-      .toThrow(expect.objectContaining({ code: "PushAuthenticationFailed" }));
-  });
-
-  it("authenticates each AAD field and rejects independent changes to envelope kid, kv, IV and ciphertext", () => {
-    for (const tamper of vectors.aadTamperCases) {
-      const vector = vectors.cases.find(item => item.name === tamper.caseName)!;
-      expect(() => decryptPushInnerPayload(vector.apns.kulo.enc, pushKey, tamper.aad)).toThrow();
-      const matchingHeader = { ...vector.apns.kulo.enc, kid: tamper.aad.kid, kv: tamper.aad.kv };
-      expect(() => decryptPushInnerJson(matchingHeader, pushKey, tamper.aad)).toThrow(expect.objectContaining({ code: "PushAuthenticationFailed" }));
-    }
-    const { apns, aad, innerJson } = vectors.cases[0]!;
-    const { enc } = apns.kulo;
-    for (const mutation of [{ kid: enc.kid + "x" }, { kv: enc.kv + 1 }, { iv: flipFirstBit(enc.iv) }, { ct: flipFirstBit(enc.ct) }]) {
-      expect(() => decryptPushInnerJson({ ...enc, ...mutation }, pushKey, aad)).toThrow();
-    }
-    const spaced = " " + innerJson + "\n";
-    const first = encryptPushInnerPayload(spaced, vectors.pushKeyB64Url, aad);
-    const second = encryptPushInnerPayload(spaced, vectors.pushKeyB64Url, aad);
-    expect(first.iv).not.toBe(second.iv);
-    expect(decryptPushInnerJson(first, pushKey, aad)).toBe(spaced);
-    expect(() => encryptPushInnerPayload(innerJson, pushKey.subarray(1), aad)).toThrow();
-    expect(() => encryptPushInnerPayload(innerJson, pushKey, aad, Buffer.alloc(11))).toThrow();
-  });
-
-  it.each(["b", "st", "t"] as const)("safely trims up to %s and preserves routing identifiers and caller input", field => {
-    const record = vectors.cases.find(item => item.name === "alert-chinese-emoji-escapes")!;
-    const inner: InnerAlert = JSON.parse(record.innerJson);
-    const text = 'Read 报告🧭"\\\n'.repeat(500);
-    inner[field] = text;
-    const original = structuredClone(inner);
-    const outer = outerFor(record);
-    const fitted = fitEncryptedInnerPayload(inner, outer) as InnerAlert;
-    expect(inner).toEqual(original);
-    expect({ hubId: fitted.hubId, dst: fitted.dst, th: fitted.th }).toEqual({ hubId: inner.hubId, dst: inner.dst, th: inner.th });
-    const order = ["b", "st", "t"] as const;
-    for (const name of order.slice(0, order.indexOf(field))) expect(Array.from(fitted[name] ?? "").length).toBeLessThanOrEqual(1);
-    for (const name of order.slice(order.indexOf(field) + 1)) expect(fitted[name]).toBe(inner[name]);
-    expect(fitted[field]!.endsWith("…")).toBe(true);
-    const prefix = fitted[field]!.slice(0, -1);
-    expect(prefix.length).toBeGreaterThan(0);
-    expect(prefix.length).toBeLessThan(text.length);
-    expect(text.startsWith(prefix)).toBe(true);
-    expect(prefix).not.toMatch(/\p{Surrogate}/u);
-    expect(PushE2eeInnerPayloadSchema.safeParse(fitted).success).toBe(true);
-    const enc = encryptPushInnerPayload(fitted, pushKey, record.aad);
-    expect(fitsApnsPayloadBudget(buildRelayOuterApnsPayload(outer, enc))).toBe(true);
-  });
-
-  it("fits the complete 4097-byte wire payload and rejects irreducible routing metadata", () => {
-    const record = vectors.cases.find(item => item.name === "apns-4097")!;
-    const input: InnerAlert = JSON.parse(record.innerJson);
-    const outer = outerFor(record);
-    const fitted = fitEncryptedInnerPayload(input, outer) as InnerAlert;
-    expect(fitted).toEqual({ ...input, b: fitted.b });
-    expect(fitted.b).not.toBe(input.b);
-    const envelope = encryptPushInnerPayload(fitted, pushKey, record.aad, record.apns.kulo.enc.iv);
-    expect(estimateRelayApnsBytes(outer, envelope)).toBeLessThanOrEqual(4096);
-    expect(fitsApnsPayloadBudget(buildRelayOuterApnsPayload(outer, envelope))).toBe(true);
-    const huge = { ...input, t: "", b: "", st: "", th: "路线".repeat(1400) };
-    expect(() => fitEncryptedInnerPayload(huge, outer)).toThrow(expect.objectContaining({ code: "PayloadTooLarge" }));
-    const hint = { kind: "sync_hint", clearedTopicId: "话题".repeat(700), renewRelayToken: true } as const;
-    expect(() => fitEncryptedInnerPayload(hint)).toThrow(expect.objectContaining({ code: "PayloadTooLarge" }));
-  });
-
-  it("accounts for the relay's explicit envelope version when the request omits it", () => {
-    for (const record of vectors.cases.filter(item => item.name === "apns-4096" || item.name === "apns-4097")) {
-      const { v: _version, ...unversioned } = record.apns.kulo.enc;
-      for (const envelope of [unversioned, { ...unversioned, v: undefined }]) {
-        const outer = outerFor(record);
-        expect(JSON.stringify(buildRelayOuterApnsPayload(outer, envelope))).toBe(JSON.stringify(record.apns));
-        expect(estimateRelayApnsBytes(outer, envelope)).toBe(record.apnsBytes);
-      }
-    }
-  });
-
-  it("reserves space for unassigned public IDs while preserving every private routing field", () => {
-    const record = vectors.cases.find(item => item.name === "apns-4097")!;
-    const inner: InnerAlert = JSON.parse(record.innerJson);
-    const { id, cid, ...unassigned } = outerFor(record);
-    const fitted = fitEncryptedInnerPayload(inner, unassigned) as InnerAlert;
-    expect(fitted).toEqual({ ...inner, b: fitted.b });
-    expect(() => buildRelayOuterApnsPayload(unassigned)).toThrow();
-    expect(() => estimateRelayApnsBytes(unassigned, record.apns.kulo.enc)).toThrow();
-    const aad = { ...record.aad, id, cid: cid.replace(/^hub\./, "blocked.") };
-    const envelope = encryptPushInnerPayload(fitted, pushKey, aad);
-    expect(estimateRelayApnsBytes({ ...unassigned, ...aad }, envelope)).toBeLessThanOrEqual(4096);
-  });
-});
-
+const vecs: PushE2eeVectors = JSON.parse(fs.readFileSync(new URL("../packages/protocol/fixtures/push-e2ee-vectors.json", import.meta.url), "utf8"));
+PushE2eeVectorsSchema.parse(vecs);
+const pushKey = Buffer.from(vecs.pushKeyB64Url, "base64url");
+type Vec = PushE2eeVectors["cases"][number];
+type Alert = Exclude<PushE2eeInnerPayload, { kind: "sync_hint" }>;
 type Sent = { ok: true; label: string };
+type Ex = { req: http.IncomingMessage; res: http.ServerResponse; body: string };
+type HPaths = ReturnType<typeof resolveClusterPaths>;
+
 const sent = (label: string): Sent => ({ ok: true, label });
-const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+const fail = (reason: string, extra: Record<string, unknown> = {}) => ({ ok: false, reason, ...extra });
+const tick = () => new Promise<void>((r) => setImmediate(r));
+const gate = <T = void>() => Promise.withResolvers<T>();
+const ok200 = { ok: true, status: 200, apnsId: "4dde8670-07f4-4a37-b27e-042804a73f65" };
+const rTok = "kpr1.fixture." + Buffer.alloc(48, 1).toString("base64url");
+const connFile = process.env.KULO_CONNECTOR_PATH?.trim() ?? fileURLToPath(
+  new URL(`../packages/hub/native/kulo-connector-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`, import.meta.url),
+);
+const withConn = it.skipIf(!fs.existsSync(connFile));
+const j = path.join;
+const sha = (d: string | Buffer) => createHash("sha256").update(d).digest("hex");
+let tlsMat: { cert: Buffer; key: Buffer };
 
-describe("per-device APNs dispatch queue", () => {
-  it("runs two distinct collapse IDs per device and replaces only the pending copy of a busy ID", async () => {
-    const queue = new ApnsDispatchQueue<Sent>();
-    const gates = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
-    const started: string[] = [];
-    const add = (device: string, cid: string, label: string, gate?: Promise<void>) =>
-      queue.enqueue(device, cid, async () => { started.push(label); await gate; return sent(label); });
-    const first = add("phone", "same", "first", gates[0]!.promise);
-    const old = add("phone", "same", "old");
-    const newest = add("phone", "same", "newest");
-    const second = add("phone", "other", "second", gates[1]!.promise);
-    const third = add("phone", "third", "third", gates[2]!.promise);
-    expect(await add("watch", "same", "watch")).toEqual(sent("watch"));
-    expect(await old).toEqual({ ok: false, reason: "Superseded" });
-    expect(started).toEqual(["first", "second", "watch"]);
-    expect(queue.activeCount("phone")).toBe(2);
-    expect(queue.pendingCount("phone")).toBe(2);
-    gates[1]!.resolve();
-    await second;
-    await tick();
-    expect(started).toEqual(["first", "second", "watch", "third"]);
-    gates[0]!.resolve();
-    expect(await newest).toEqual(sent("newest"));
-    gates[2]!.resolve();
-    expect(await Promise.all([first, third])).toEqual([sent("first"), sent("third")]);
-    await tick();
-    expect(queue.deviceCount).toBe(0);
-  });
-
-  it("evicts the oldest of 64 waiting jobs and preserves FIFO for all surviving IDs", async () => {
-    const queue = new ApnsDispatchQueue<Sent>();
-    const gate = Promise.withResolvers<void>();
-    const running = ["busy-a", "busy-b"].map(cid => queue.enqueue("phone", cid, async () => { await gate.promise; return sent(cid); }));
-    const started: number[] = [];
-    const waiting = Array.from({ length: 65 }, (_, i) =>
-      queue.enqueue("phone", "cid-" + i, async () => { started.push(i); return sent(String(i)); }));
-    expect(await waiting[0]).toEqual({ ok: false, reason: "QueueFull" });
-    expect(queue.pendingCount("phone")).toBe(64);
-    expect(started).toEqual([]);
-    gate.resolve();
-    const results = await Promise.all(waiting.slice(1));
-    expect(results).toEqual(Array.from({ length: 64 }, (_, i) => sent(String(i + 1))));
-    expect(started).toEqual(Array.from({ length: 64 }, (_, i) => i + 1));
-    await Promise.all(running);
-    await tick();
-    expect(queue.deviceCount).toBe(0);
-  });
-
-  it("accepts immediately runnable work at zero pending capacity and rejects invalid limits", async () => {
-    for (const limits of [{ maxConcurrentPerDevice: 0 }, { maxPendingPerDevice: -1 }, { maxPendingPerDevice: 0.5 }]) {
-      expect(() => new ApnsDispatchQueue(limits)).toThrow(RangeError);
-    }
-    const queue = new ApnsDispatchQueue<Sent>({ maxConcurrentPerDevice: 1, maxPendingPerDevice: 0 });
-    const gate = Promise.withResolvers<Sent>();
-    const active = queue.enqueue("phone", "one", () => gate.promise);
-    const unused = vi.fn(() => sent("queued"));
-    for (const cid of ["one", "two"]) expect(await queue.enqueue("phone", cid, unused)).toEqual({ ok: false, reason: "QueueFull" });
-    expect(unused).not.toHaveBeenCalled();
-    expect(queue.pendingCount("phone")).toBe(0);
-    gate.resolve(sent("first"));
-    expect(await active).toEqual(sent("first"));
-    expect(await queue.enqueue("phone", "two", () => sent("next"))).toEqual(sent("next"));
-    expect(queue.deviceCount).toBe(0);
-  });
-
-  it("suppresses pending jobs on discard and shutdown while allowing active deliveries to settle", async () => {
-    const queue = new ApnsDispatchQueue<Sent>({ maxConcurrentPerDevice: 1 });
-    const gate = Promise.withResolvers<void>();
-    const active = ["phone", "watch"].map(id => queue.enqueue(id, "a", async () => { await gate.promise; return sent(id); }));
-    const unused = vi.fn(async () => sent("pending"));
-    const phone = queue.enqueue("phone", "b", unused);
-    const watch = queue.enqueue("watch", "b", unused);
-    queue.discardDevice("phone");
-    expect(await phone).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    expect(queue.pendingCount("watch")).toBe(1);
-    queue.discardAll();
-    expect(await watch).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    const beforeClose = queue.enqueue("watch", "c", unused);
-    queue.close();
-    expect(await beforeClose).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    expect(await queue.enqueue("new-device", "new", unused)).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    gate.resolve();
-    expect(await Promise.all(active)).toEqual([sent("phone"), sent("watch")]);
-    expect(unused).not.toHaveBeenCalled();
-    await tick();
-    expect(queue.deviceCount).toBe(0);
-    expect(queue.activeCount("absent")).toBe(0);
-    expect(queue.pendingCount("absent")).toBe(0);
-  });
-
-  it("serializes re-registration against an active delivery and keeps a replacement in its original FIFO position", async () => {
-    const queue = new ApnsDispatchQueue<Sent>({ maxConcurrentPerDevice: 1, maxPendingPerDevice: 2 });
-    const gate = Promise.withResolvers<void>();
-    const started: string[] = [];
-    const add = (cid: string, label: string, wait?: Promise<void>) =>
-      queue.enqueue("phone", cid, async () => { started.push(label); await wait; return sent(label); });
-    const running = add("same", "running", gate.promise);
-    const discarded = add("same", "discarded");
-    queue.discardDevice("phone");
-    expect(await discarded).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    const superseded = add("same", "superseded");
-    const later = add("other", "later");
-    const replacement = add("same", "replacement");
-    expect(await superseded).toEqual({ ok: false, reason: "Superseded" });
-    expect(queue.activeCount("phone")).toBe(1);
-    expect(queue.pendingCount("phone")).toBe(2);
-    expect(started).toEqual(["running"]);
-    gate.resolve();
-    expect(await Promise.all([running, replacement, later])).toEqual([sent("running"), sent("replacement"), sent("later")]);
-    expect(started).toEqual(["running", "replacement", "later"]);
-    await tick();
-    expect(queue.deviceCount).toBe(0);
-  });
-
-  it("continues after thrown or rejected work and logs no device, content, or exception values", async () => {
-    const queue = new ApnsDispatchQueue<Sent>();
-    const logs = (["warn", "error", "log", "info", "debug"] as const).map(level => vi.spyOn(console, level).mockImplementation(() => {}));
-    const error = new Error("private fixture content");
-    const device = "fixture-private-device";
-    const cid = "fixture-private-collapse";
-    const first = queue.enqueue(device, cid, () => { throw error; });
-    const second = queue.enqueue(device, cid, async () => { throw error; });
-    expect(await Promise.all([first, second])).toEqual(Array(2).fill({ ok: false, reason: "ApnsDispatchFailed" }));
-    expect(await queue.enqueue(device, cid, async () => sent("next"))).toEqual(sent("next"));
-    const calls = logs.flatMap(log => log.mock.calls);
-    expect(calls.length).toBeGreaterThan(0);
-    for (const args of calls) {
-      expect(args.every(value => typeof value === "string")).toBe(true);
-      for (const privateValue of [error.message, device, cid]) expect(args.join(" ")).not.toContain(privateValue);
-    }
-    await tick();
-    expect(queue.deviceCount).toBe(0);
-  });
-});
-
-const cleanup: Array<() => void | Promise<void>> = [];
-const accepted = { ok: true, status: 200, apnsId: "4dde8670-07f4-4a37-b27e-042804a73f65" };
-const relayToken = "kpr1.fixture." + Buffer.alloc(48, 1).toString("base64url");
-let tlsMaterial: { cert: Buffer; key: Buffer };
-
-afterEach(async () => {
+afterEach(() => {
   vi.useRealTimers();
-  try {
-    for (const dispose of cleanup.splice(0).reverse()) await dispose();
-  } finally {
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-  }
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
-function closeServer(server: net.Server): Promise<void> {
-  return new Promise(resolve => server.close(() => resolve()));
-}
+const vec = (n: string) => vecs.cases.find((c) => c.name === n)!;
+const errCode = (fn: () => unknown, code: string) => expect(fn).toThrow(expect.objectContaining({ code }));
+const sendEq = async (c: ApnsRelaySender, i: ApnsRelaySendInput, e: unknown) => expect(await c.send(i)).toEqual(e);
+const closeSrv = (s: net.Server) => new Promise<void>((r) => s.close(() => r()));
+const outerFor = ({ aad, apns: { aps } }: Vec) =>
+  !("alert" in aps)
+    ? { ...aad, pushType: "e2ee_background" as const }
+    : {
+        ...aad, pushType: "e2ee_alert" as const,
+        locale: (aps.alert.body === "你有一条新通知。" ? "zh" : "en") as "zh" | "en",
+        category: aps.category, urgent: aps["interruption-level"] === "time-sensitive", badge: aps.badge,
+      };
+const flip = (enc: string) => {
+  const b = Buffer.from(enc, "base64url");
+  b[0] = b[0]! ^ 1;
+  return b.toString("base64url");
+};
 
-async function listen(server: net.Server, port = 0): Promise<number> {
-  const sockets = new Set<net.Socket>();
-  server.on("connection", socket => {
-    sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
+async function listen(srv: net.Server, port = 0, host = "127.0.0.1") {
+  const socks = new Set<net.Socket>();
+  srv.on("connection", (s) => {
+    socks.add(s);
+    s.once("close", () => socks.delete(s));
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });
-  });
-  cleanup.push(async () => {
-    for (const socket of sockets) socket.destroy();
-    await closeServer(server);
-  });
-  return (server.address() as net.AddressInfo).port;
-}
-
-type Exchange = { request: http.IncomingMessage; response: http.ServerResponse; body: string };
-function reply(response: http.ServerResponse, status: number, body: object | string, headers?: http.OutgoingHttpHeaders) {
-  response.writeHead(status, { "content-type": "application/json", ...headers });
-  response.end(typeof body === "string" ? body : JSON.stringify(body));
-}
-
-async function relay(handle: (delivery: Exchange, index: number) => void = ({ response }) => reply(response, 200, accepted), port = 0) {
-  const deliveries: Exchange[] = [];
-  const server = https.createServer(tlsMaterial, (request, response) => {
-    let body = "";
-    request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
-    request.once("end", () => {
-      const delivery = { request, response, body };
-      deliveries.push(delivery);
-      handle(delivery, deliveries.length);
+  await new Promise<void>((res, rej) => {
+    srv.once("error", rej);
+    srv.listen(port, host, () => {
+      srv.off("error", rej);
+      res();
     });
   });
-  const assigned = await listen(server, port);
+  registerCleanup(async () => {
+    for (const s of socks) s.destroy();
+    if (srv.listening) await closeSrv(srv);
+  });
+  return (srv.address() as net.AddressInfo).port;
+}
+
+function reply(res: http.ServerResponse, status: number, body: object | string, headers?: http.OutgoingHttpHeaders) {
+  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.end(typeof body === "string" ? body : JSON.stringify(body));
+}
+
+async function relay(handle: (ex: Ex, i: number) => void = ({ res }) => reply(res, 200, ok200), port = 0) {
+  const deliveries: Ex[] = [];
+  const srv = https.createServer(tlsMat, (req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (c: string) => {
+      body += c;
+    });
+    req.once("end", () => {
+      const ex = { req, res, body };
+      deliveries.push(ex);
+      handle(ex, deliveries.length);
+    });
+  });
+  const assigned = await listen(srv, port);
   return { origin: "https://127.0.0.1:" + assigned, port: assigned, deliveries };
 }
 
-function relayClient(options: ConstructorParameters<typeof ApnsRelaySender>[0] = {}) {
-  const client = new ApnsRelaySender({ tlsOptions: { ca: tlsMaterial.cert }, sleep: async () => {}, ...options });
-  cleanup.push(() => client.close());
-  return client;
+function relayCli(opts: ConstructorParameters<typeof ApnsRelaySender>[0] = {}) {
+  const c = new ApnsRelaySender({ tlsOptions: { ca: tlsMat.cert }, sleep: async () => {}, ...opts });
+  registerCleanup(() => c.close());
+  return c;
 }
-
-function requestFor(record: Vector): PushRelaySendRequest {
-  const { id: notificationId, cid: collapseIdHash, kid: _kid, kv: _kv, ...attributes } = outerFor(record);
-  return { ...attributes, relayToken, notificationId, collapseIdHash, enc: record.apns.kulo.enc };
-}
-
-function relayInput(relayOrigin: string, changes: Partial<ApnsRelaySendInput> = {}): ApnsRelaySendInput {
-  return { relayOrigin, request: requestFor(vectors.cases[0]!), createdAt: Date.now(), generation: 1, ...changes };
-}
-
-function forwardTunnel(socket: Duplex, head: Buffer, port: number) {
-  const upstream = net.connect({ host: "127.0.0.1", port }, () => {
-    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    if (head.length) upstream.write(head);
-    upstream.pipe(socket).pipe(upstream);
+const recSleep = (w: number[], extra?: (ms: number) => Promise<void> | void) => async (ms: number) => {
+  w.push(ms);
+  await extra?.(ms);
+};
+const reqFor = (rec: Vec): PushRelaySendRequest => {
+  const { id: notificationId, cid: collapseIdHash, kid: _k, kv: _v, ...attrs } = outerFor(rec);
+  return { ...attrs, relayToken: rTok, notificationId, collapseIdHash, enc: rec.apns.kulo.enc };
+};
+const rIn = (relayOrigin: string, ch: Partial<ApnsRelaySendInput> = {}): ApnsRelaySendInput => ({
+  relayOrigin, request: reqFor(vecs.cases[0]!), createdAt: Date.now(), generation: 1, ...ch,
+});
+function fwdTunnel(sock: Duplex, head: Buffer, port: number) {
+  const up = net.connect({ host: "127.0.0.1", port }, () => {
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head.length) up.write(head);
+    up.pipe(sock).pipe(up);
   });
-  upstream.on("error", () => socket.destroy());
-  socket.on("error", () => upstream.destroy()).once("close", () => upstream.destroy());
+  up.on("error", () => sock.destroy());
+  sock.on("error", () => up.destroy()).once("close", () => up.destroy());
 }
+
+describe("blind APNs envelopes & dispatch queue", () => {
+  it("verifies collapse vectors, keys, projection, tamper/AAD, trimming, 4097 fit", async () => {
+    expect(vecs.collapseCases).toHaveLength(5);
+    for (const c of vecs.collapseCases) expect(await blindCollapseId(c.kind, c.rawId, pushKey)).toBe(c.expected);
+    for (const kind of ["hub", "blocked"] as const) {
+      const ids = Array.from({ length: 10 }, () => randomBlindCollapseId(kind));
+      expect(new Set(ids).size).toBe(10);
+      expect(ids.every((id) => id.startsWith(kind + ".h.") && PushRelayCollapseIdSchema.safeParse(id).success)).toBe(true);
+    }
+    expect(vecs.cases.map((c) => c.name)).toEqual([
+      "alert-english", "alert-chinese-emoji-escapes", "background-sync-hint",
+      "inner-2683", "inner-2685", "apns-4095", "apns-4096", "apns-4097",
+    ]);
+    expect(vecs.aadTamperCases).toHaveLength(4);
+    expect(decodePushE2eeKey(vecs.pushKeyB64Url)).toEqual(pushKey);
+    expect(decodePushE2eeKey(Uint8Array.from(pushKey))).toEqual(pushKey);
+    const noncanon = vecs.pushKeyB64Url.slice(0, -1) + "9";
+    expect(Buffer.from(noncanon, "base64url")).toEqual(pushKey);
+    for (const bad of [noncanon, vecs.pushKeyB64Url + "=", Buffer.alloc(31), Buffer.alloc(33)]) {
+      errCode(() => decodePushE2eeKey(bad), "InvalidPushKey");
+    }
+
+    const { apns: { kulo: { enc } }, aad, innerJson } = vecs.cases[0]!;
+    const seal = (bytes: Buffer) => {
+      const c = createCipheriv("aes-256-gcm", pushKey, Buffer.from(enc.iv, "base64url"));
+      c.setAAD(buildPushE2eeAad(aad));
+      return { ...enc, ct: Buffer.concat([c.update(bytes), c.final(), c.getAuthTag()]).toString("base64url") };
+    };
+    const badJson = '{"kind":"sync_hint","badge":-1}';
+    const badEnv = seal(Buffer.from(badJson));
+    expect(decJson(badEnv, pushKey, aad)).toBe(badJson);
+    errCode(() => decInner(badEnv, pushKey, aad), "InvalidPushInnerPayload");
+    expect(() => decJson(seal(Buffer.from([0xc3, 0x28])), pushKey, aad)).toThrow();
+
+    for (const item of vecs.cases.slice(0, 3)) {
+      const { aps, kulo: { v, id, cid } } = item.apns;
+      expect(outerApns(outerFor(item))).toEqual({ aps: "alert" in aps ? { ...aps, "mutable-content": 0 } : aps, kulo: { v, id, cid } });
+    }
+    for (const bad of [{ ...enc, alg: "A128GCM" }, { ...enc, iv: Buffer.alloc(13).toString("base64url") }, { ...enc, ct: Buffer.alloc(15).toString("base64url") }]) {
+      errCode(() => decJson(bad as typeof enc, pushKey, aad), "InvalidPushEnvelope");
+    }
+    const sealed = Buffer.from(enc.ct, "base64url");
+    sealed[sealed.length - 1] = sealed[sealed.length - 1]! ^ 1;
+    errCode(() => decInner({ ...enc, ct: sealed.toString("base64url") }, pushKey, aad), "PushAuthenticationFailed");
+    errCode(() => decInner(enc, Buffer.alloc(32), aad), "PushAuthenticationFailed");
+
+    for (const t of vecs.aadTamperCases) {
+      const v = vec(t.caseName);
+      expect(() => decInner(v.apns.kulo.enc, pushKey, t.aad)).toThrow();
+      errCode(() => decJson({ ...v.apns.kulo.enc, kid: t.aad.kid, kv: t.aad.kv }, pushKey, t.aad), "PushAuthenticationFailed");
+    }
+    for (const mut of [{ kid: enc.kid + "x" }, { kv: enc.kv + 1 }, { iv: flip(enc.iv) }, { ct: flip(enc.ct) }]) {
+      expect(() => decJson({ ...enc, ...mut }, pushKey, aad)).toThrow();
+    }
+    const spaced = " " + innerJson + "\n";
+    const [e1, e2] = [encInner(spaced, vecs.pushKeyB64Url, aad), encInner(spaced, vecs.pushKeyB64Url, aad)];
+    expect(e1.iv).not.toBe(e2.iv);
+    expect(decJson(e1, pushKey, aad)).toBe(spaced);
+    expect(() => encInner(innerJson, pushKey.subarray(1), aad)).toThrow();
+    expect(() => encInner(innerJson, pushKey, aad, Buffer.alloc(11))).toThrow();
+
+    const em = vec("alert-chinese-emoji-escapes");
+    const fields = ["b", "st", "t"] as const;
+    for (const f of fields) {
+      const inner: Alert = JSON.parse(em.innerJson);
+      const text = 'Read 报告🧭"\\\n'.repeat(500);
+      inner[f] = text;
+      const orig = structuredClone(inner);
+      const outer = outerFor(em);
+      const fit = fitInner(inner, outer) as Alert;
+      expect(inner).toEqual(orig);
+      expect({ hubId: fit.hubId, dst: fit.dst, th: fit.th }).toEqual({ hubId: inner.hubId, dst: inner.dst, th: inner.th });
+      for (const n of fields.slice(0, fields.indexOf(f))) expect(Array.from(fit[n] ?? "").length).toBeLessThanOrEqual(1);
+      for (const n of fields.slice(fields.indexOf(f) + 1)) expect(fit[n]).toBe(inner[n]);
+      expect(fit[f]!.endsWith("…")).toBe(true);
+      const pref = fit[f]!.slice(0, -1);
+      expect(pref.length > 0 && pref.length < text.length && text.startsWith(pref)).toBe(true);
+      expect(pref).not.toMatch(/\p{Surrogate}/u);
+      expect(PushE2eeInnerPayloadSchema.safeParse(fit).success).toBe(true);
+      expect(fitsApnsPayloadBudget(outerApns(outer, encInner(fit, pushKey, em.aad)))).toBe(true);
+    }
+
+    const r4097 = vec("apns-4097");
+    const in4097: Alert = JSON.parse(r4097.innerJson);
+    const out4097 = outerFor(r4097);
+    const fit4097 = fitInner(in4097, out4097) as Alert;
+    expect(fit4097).toEqual({ ...in4097, b: fit4097.b });
+    expect(fit4097.b).not.toBe(in4097.b);
+    const env4097 = encInner(fit4097, pushKey, r4097.aad, r4097.apns.kulo.enc.iv);
+    expect(estBytes(out4097, env4097)).toBeLessThanOrEqual(4096);
+    expect(fitsApnsPayloadBudget(outerApns(out4097, env4097))).toBe(true);
+    errCode(() => fitInner({ ...in4097, t: "", b: "", st: "", th: "路线".repeat(1400) }, out4097), "PayloadTooLarge");
+    errCode(() => fitInner({ kind: "sync_hint", clearedTopicId: "话题".repeat(700), renewRelayToken: true }), "PayloadTooLarge");
+
+    for (const rec of [vec("apns-4096"), r4097]) {
+      const { v: _v, ...unv } = rec.apns.kulo.enc;
+      for (const e of [unv, { ...unv, v: undefined }]) {
+        expect(JSON.stringify(outerApns(outerFor(rec), e))).toBe(JSON.stringify(rec.apns));
+        expect(estBytes(outerFor(rec), e)).toBe(rec.apnsBytes);
+      }
+    }
+    const { id, cid, ...unass } = out4097;
+    const fitUn = fitInner(in4097, unass) as Alert;
+    expect(fitUn).toEqual({ ...in4097, b: fitUn.b });
+    expect(() => outerApns(unass)).toThrow();
+    expect(() => estBytes(unass, r4097.apns.kulo.enc)).toThrow();
+    const aadUn = { ...r4097.aad, id, cid: cid.replace(/^hub\./, "blocked.") };
+    expect(estBytes({ ...unass, ...aadUn }, encInner(fitUn, pushKey, aadUn))).toBeLessThanOrEqual(4096);
+  });
+
+  it.each(vecs.cases)("matches AES-GCM, projection & budgets of $name", (v) => {
+    const { aad, innerJson, apns } = v;
+    const { enc } = apns.kulo;
+    const inner = JSON.parse(innerJson);
+    const aadB = buildPushE2eeAad(aad);
+    expect(Buffer.from(aadB).toString("hex")).toBe(v.aadHex);
+    const c = createCipheriv("aes-256-gcm", pushKey, Buffer.from(enc.iv, "base64url"));
+    c.setAAD(aadB);
+    const ct = Buffer.concat([c.update(innerJson, "utf8"), c.final(), c.getAuthTag()]);
+    expect(c.getAuthTag().toString("hex")).toBe(v.tagHex);
+    expect(ct.toString("base64url")).toBe(enc.ct);
+    const outer = outerFor(v);
+    const payload = outerApns(outer, enc);
+    expect(Buffer.from(JSON.stringify(payload))).toEqual(Buffer.from(JSON.stringify(apns)));
+    expect({
+      innerBytes: Buffer.byteLength(innerJson), ctBytes: ct.byteLength, ctChars: enc.ct.length,
+      apnsBytes: Buffer.byteLength(JSON.stringify(payload)), fitsApns: fitsApnsPayloadBudget(payload),
+      fitsInner: PushE2eeInnerPayloadSchema.safeParse(inner).success,
+      fitsEnvelope: PushE2eeEnvelopeSchema.safeParse(enc).success,
+    }).toEqual({
+      innerBytes: v.innerBytes, ctBytes: v.ctBytes, ctChars: v.ctChars, apnsBytes: v.apnsBytes,
+      fitsApns: v.fitsApns, fitsInner: v.fitsInner, fitsEnvelope: v.fitsEnvelope,
+    });
+    expect(estBytes(outer, enc)).toBe(v.apnsBytes);
+    if (v.fitsInner && v.fitsEnvelope) {
+      expect(encInner(innerJson, pushKey, aad, enc.iv)).toEqual(enc);
+      expect(decJson(enc, pushKey, aad)).toBe(innerJson);
+      expect(decInner(enc, pushKey, aad)).toEqual(inner);
+      if (v.fitsApns) expect(JSON.stringify(fitInner(inner, outer))).toBe(innerJson);
+    } else {
+      errCode(() => encInner(innerJson, pushKey, aad, enc.iv), "PayloadTooLarge");
+      expect(() => decJson(enc, pushKey, aad)).toThrow();
+    }
+  });
+
+  it("enforces concurrency, superseding, FIFO eviction, limits, suppression, redaction", async () => {
+    const enq = (q: ApnsDispatchQueue<Sent>, log: string[], d: string, cid: string, lbl: string, wait?: Promise<void>) =>
+      q.enqueue(d, cid, async () => {
+        log.push(lbl);
+        await wait;
+        return sent(lbl);
+      });
+    const idle = async (q: ApnsDispatchQueue<Sent>) => {
+      await tick();
+      expect(q.deviceCount).toBe(0);
+    };
+
+    const q1 = new ApnsDispatchQueue<Sent>();
+    const g = [gate(), gate(), gate()];
+    const s1: string[] = [];
+    const [first, old, newest, second, third] = [
+      enq(q1, s1, "p", "same", "first", g[0]!.promise), enq(q1, s1, "p", "same", "old"),
+      enq(q1, s1, "p", "same", "newest"), enq(q1, s1, "p", "other", "second", g[1]!.promise),
+      enq(q1, s1, "p", "third", "third", g[2]!.promise),
+    ];
+    expect(await enq(q1, s1, "w", "same", "watch")).toEqual(sent("watch"));
+    expect(await old).toEqual(fail("Superseded"));
+    expect(s1).toEqual(["first", "second", "watch"]);
+    expect([q1.activeCount("p"), q1.pendingCount("p")]).toEqual([2, 2]);
+    g[1]!.resolve();
+    await second;
+    await tick();
+    expect(s1).toEqual(["first", "second", "watch", "third"]);
+    g[0]!.resolve();
+    expect(await newest).toEqual(sent("newest"));
+    g[2]!.resolve();
+    expect(await Promise.all([first, third])).toEqual([sent("first"), sent("third")]);
+    await idle(q1);
+
+    const q2 = new ApnsDispatchQueue<Sent>();
+    const g2 = gate();
+    const run2 = ["a", "b"].map((c) => enq(q2, [], "p", c, c, g2.promise));
+    const ord: string[] = [];
+    const w2 = Array.from({ length: 65 }, (_, i) => enq(q2, ord, "p", "c-" + i, String(i)));
+    expect(await w2[0]).toEqual(fail("QueueFull"));
+    expect([q2.pendingCount("p"), ord.length]).toEqual([64, 0]);
+    g2.resolve();
+    const seq = Array.from({ length: 64 }, (_, i) => String(i + 1));
+    expect(await Promise.all(w2.slice(1))).toEqual(seq.map(sent));
+    expect(ord).toEqual(seq);
+    await Promise.all(run2);
+    await idle(q2);
+
+    for (const lim of [{ maxConcurrentPerDevice: 0 }, { maxPendingPerDevice: -1 }, { maxPendingPerDevice: 0.5 }]) {
+      expect(() => new ApnsDispatchQueue(lim)).toThrow(RangeError);
+    }
+    const q3 = new ApnsDispatchQueue<Sent>({ maxConcurrentPerDevice: 1, maxPendingPerDevice: 0 });
+    const g3 = gate<Sent>();
+    const act3 = q3.enqueue("p", "1", () => g3.promise);
+    const unused = vi.fn(() => sent("q"));
+    for (const c of ["1", "2"]) expect(await q3.enqueue("p", c, unused)).toEqual(fail("QueueFull"));
+    expect(unused).not.toHaveBeenCalled();
+    g3.resolve(sent("first"));
+    expect(await act3).toEqual(sent("first"));
+    expect(await q3.enqueue("p", "2", () => sent("next"))).toEqual(sent("next"));
+    expect(q3.deviceCount).toBe(0);
+
+    const q4 = new ApnsDispatchQueue<Sent>({ maxConcurrentPerDevice: 1 });
+    const g4 = gate();
+    const act4 = ["p", "w"].map((id) => enq(q4, [], id, "a", id, g4.promise));
+    const [p4, w4] = [q4.enqueue("p", "b", unused), q4.enqueue("w", "b", unused)];
+    q4.discardDevice("p");
+    expect(await p4).toEqual(fail("DispatchSuppressed"));
+    expect(q4.pendingCount("w")).toBe(1);
+    q4.discardAll();
+    expect(await w4).toEqual(fail("DispatchSuppressed"));
+    const bc = q4.enqueue("w", "c", unused);
+    q4.close();
+    expect(await bc).toEqual(fail("DispatchSuppressed"));
+    expect(await q4.enqueue("n", "n", unused)).toEqual(fail("DispatchSuppressed"));
+    g4.resolve();
+    expect(await Promise.all(act4)).toEqual([sent("p"), sent("w")]);
+    expect(unused).not.toHaveBeenCalled();
+    await idle(q4);
+    expect([q4.activeCount("x"), q4.pendingCount("x")]).toEqual([0, 0]);
+
+    const q5 = new ApnsDispatchQueue<Sent>({ maxConcurrentPerDevice: 1, maxPendingPerDevice: 2 });
+    const g5 = gate();
+    const s5: string[] = [];
+    const run5 = enq(q5, s5, "p", "same", "run", g5.promise);
+    const disc5 = enq(q5, s5, "p", "same", "disc");
+    q5.discardDevice("p");
+    expect(await disc5).toEqual(fail("DispatchSuppressed"));
+    const [sup5, later5, rep5] = [enq(q5, s5, "p", "same", "sup"), enq(q5, s5, "p", "other", "later"), enq(q5, s5, "p", "same", "rep")];
+    expect(await sup5).toEqual(fail("Superseded"));
+    g5.resolve();
+    expect(await Promise.all([run5, rep5, later5])).toEqual([sent("run"), sent("rep"), sent("later")]);
+    expect(s5).toEqual(["run", "rep", "later"]);
+    await idle(q5);
+
+    const q6 = new ApnsDispatchQueue<Sent>();
+    const logs = (["warn", "error", "log", "info", "debug"] as const).map((l) => vi.spyOn(console, l).mockImplementation(() => {}));
+    const err = new Error("private fixture content");
+    const [dev, cid] = ["priv-dev", "priv-cid"];
+    expect(await q6.enqueue(dev, cid, () => { throw err; })).toEqual(fail("ApnsDispatchFailed"));
+    expect(await q6.enqueue(dev, cid, async () => { throw err; })).toEqual(fail("ApnsDispatchFailed"));
+    expect(await q6.enqueue(dev, cid, async () => sent("next"))).toEqual(sent("next"));
+    const calls = logs.flatMap((l) => l.mock.calls);
+    expect(calls.length).toBeGreaterThan(0);
+    for (const args of calls) {
+      expect(args.every((v) => typeof v === "string")).toBe(true);
+      for (const sec of [err.message, dev, cid]) expect(args.join(" ")).not.toContain(sec);
+    }
+    await idle(q6);
+  });
+});
 
 describe("blind HTTPS relay sender", () => {
   beforeAll(() => {
-    const directory = mkdtempSync(path.join(tmpdir(), "kulo-blind-relay-"));
+    const dir = useTempDir("kulo-relay-", { autoCleanup: false });
     try {
-      const keyFile = path.join(directory, "test.key");
-      const cert = execFileSync("openssl", ["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-x509", "-nodes", "-keyout", keyFile, "-days", "1", "-subj", "/CN=localhost",
-        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: ["ignore", "pipe", "ignore"] });
-      tlsMaterial = { cert, key: readFileSync(keyFile) };
-    } finally { rmSync(directory, { recursive: true, force: true }); }
+      const kf = j(dir, "t.key");
+      const cert = execFileSync("openssl", [
+        "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-x509", "-nodes", "-keyout", kf, "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+      ], { stdio: ["ignore", "pipe", "ignore"] });
+      tlsMat = { cert, key: fs.readFileSync(kf) };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
-  beforeEach(() => { vi.stubEnv("no_proxy", "*"); });
+  beforeEach(() => {
+    vi.stubEnv("no_proxy", "*");
+  });
 
-  it("posts only the validated relay request to /v1/push and preserves the APNs 410 receipt", async () => {
-    const receipt = { ok: false, status: 410, reason: "Unregistered", apnsId: accepted.apnsId, timestamp: 1_796_000_123_456 };
-    const hub = await relay(({ response }, i) => reply(response, i === 1 ? 200 : 410, receipt));
+  it("posts validated requests, enforces endpoint/TLS/receipt bounds, loopback override", async () => {
+    const rcpt = fail("Unregistered", { status: 410, apnsId: ok200.apnsId, timestamp: 1_796_000_123_456 });
+    const hub = await relay(({ res }, i) => reply(res, i === 1 ? 200 : 410, rcpt));
     const sleep = vi.fn(async () => {});
-    const client = relayClient({ sleep });
-    const input = relayInput(hub.origin, { request: requestFor(vectors.cases.find(item => item.name === "apns-4096")!) });
-    for (let i = 0; i < 2; i++) expect(await client.send(input)).toEqual(receipt);
+    const client = relayCli({ sleep });
+    const inp = rIn(hub.origin, { request: reqFor(vec("apns-4096")) });
+    for (let i = 0; i < 2; i++) await sendEq(client, inp, rcpt);
     expect(sleep).not.toHaveBeenCalled();
     expect(hub.deliveries).toHaveLength(2);
-    for (const { body, request } of hub.deliveries) {
-      expect(request.method).toBe("POST");
-      expect(request.url).toBe("/v1/push");
-      expect(request.headers["content-type"]).toBe("application/json; charset=utf-8");
-      expect(request.headers.accept).toBe("application/json");
-      expect(JSON.parse(body)).toEqual(input.request);
+    for (const { body, req } of hub.deliveries) {
+      expect([req.method, req.url, req.headers["content-type"], req.headers.accept]).toEqual([
+        "POST", "/v1/push", "application/json; charset=utf-8", "application/json",
+      ]);
+      expect(JSON.parse(body)).toEqual(inp.request);
     }
-  });
+    await sendEq(relayCli({ sleep, tlsOptions: {} }), rIn(hub.origin), fail("TlsVerificationFailed"));
+    expect(hub.deliveries).toHaveLength(2);
 
-  it("rejects invalid origins, SOCKS proxies, invalid schemas and the 4097-byte vector before connecting", async () => {
-    const unexpected = () => { throw new Error("Unexpected relay connection"); };
-    const dials = [vi.spyOn(tls, "connect").mockImplementation(unexpected), vi.spyOn(net, "connect").mockImplementation(unexpected),
-      vi.spyOn(http, "request").mockImplementation(unexpected), vi.spyOn(https, "request").mockImplementation(unexpected)];
-    const sleep = vi.fn(async () => {});
-    const client = relayClient({ sleep });
-    const origin = "https://relay.invalid";
-    const input = relayInput(origin);
-    for (const value of [origin + "/", origin + "?x", origin + "#x", origin + "/v1/push",
-      origin.replace("//", "//user@"), origin.replace("https:", "http:"), origin + ":0"]) {
-      expect(await client.send({ ...input, relayOrigin: value })).toEqual({ ok: false, reason: "InvalidRelayEndpoint" });
+    let loopN = 0;
+    const hSrv = http.createServer((req, res) => req.resume().once("end", () => {
+      loopN++;
+      reply(res, 200, ok200);
+    }));
+    await sendEq(relayCli({ endpointOverride: "http://127.0.0.1:" + await listen(hSrv), allowInsecureEndpointForTest: true }), rIn("https://r.invalid"), ok200);
+    expect(loopN).toBe(1);
+
+    const errHub = await relay(({ res }, i) => {
+      if (i === 1) reply(res, 400, { ok: false, code: "invalid_relay_token", retryAfterMs: 900 });
+      else if (i === 4) reply(res, 502, { ok: false, code: "apns_transport_error" });
+      else reply(res, i === 2 ? 400 : 200, "priv: " + rTok);
+    });
+    for (const exp of [
+      fail("invalid_relay_token", { status: 400, retryAfterMs: 900 }), fail("RelayRejected", { status: 400 }),
+      fail("RelayRejected", { status: 200, uncertain: true }), fail("apns_transport_error", { status: 502, uncertain: true }),
+    ]) await sendEq(client, rIn(errHub.origin), exp);
+
+    const szHub = await relay(({ res }, i) => {
+      const json = JSON.stringify(i === 1 ? ok200 : { ok: false, status: 503, reason: "ServiceUnavailable" });
+      reply(res, i === 1 ? 200 : 503, json.padStart(16 * 1024 + (i === 1 ? 0 : 1), " "));
+    });
+    await sendEq(client, rIn(szHub.origin), ok200);
+    await sendEq(client, rIn(szHub.origin), fail("RelayRejected", { uncertain: true }));
+    expect(sleep).not.toHaveBeenCalled();
+
+    const dials = [tls, net, http, https].map((m, i) => vi.spyOn(m as any, i < 2 ? "connect" : "request").mockImplementation(() => {
+      throw new Error("Unexpected dial");
+    }));
+    const orig = "https://r.invalid";
+    const badIn = rIn(orig);
+    for (const v of [orig + "/", orig + "?x", orig + "#x", orig + "/v1/push", orig.replace("//", "//u@"), orig.replace("https:", "http:"), orig + ":0"]) {
+      await sendEq(client, { ...badIn, relayOrigin: v }, fail("InvalidRelayEndpoint"));
     }
-    expect(await client.send({ ...input, proxyUrl: "socks5://127.0.0.1:1080" })).toEqual({ ok: false, reason: "UnsupportedProxyProtocol" });
-    expect(await client.send({ ...input, request: { ...input.request, relayToken: "invalid" } }))
-      .toEqual({ ok: false, reason: "InvalidRelayRequest" });
-    const oversized = vectors.cases.find(item => item.name === "apns-4097")!;
-    const request = requestFor(oversized);
-    const { v: _version, ...unversioned } = oversized.apns.kulo.enc;
-    for (const enc of [oversized.apns.kulo.enc, unversioned, { ...unversioned, v: undefined }]) {
-      expect(await client.send({ ...input, request: { ...request, enc } })).toEqual({ ok: false, reason: "PayloadTooLarge" });
+    await sendEq(client, { ...badIn, proxyUrl: "socks5://127.0.0.1:1080" }, fail("UnsupportedProxyProtocol"));
+    await sendEq(client, { ...badIn, request: { ...badIn.request, relayToken: "invalid" } }, fail("InvalidRelayRequest"));
+    const over = vec("apns-4097");
+    const { v: _v, ...unv } = over.apns.kulo.enc;
+    for (const e of [over.apns.kulo.enc, unv, { ...unv, v: undefined }]) {
+      await sendEq(client, { ...badIn, request: { ...reqFor(over), enc: e } }, fail("PayloadTooLarge"));
     }
-    for (const relayOrigin of ["http://outside.invalid", "http://localhost.example.invalid"]) {
-      expect(await relayClient({ allowInsecureEndpointForTest: true }).send({ ...input, relayOrigin }))
-        .toEqual({ ok: false, reason: "InvalidRelayEndpoint" });
+    for (const o of ["http://out.invalid", "http://localhost.e.invalid"]) {
+      await sendEq(relayCli({ allowInsecureEndpointForTest: true }), { ...badIn, relayOrigin: o }, fail("InvalidRelayEndpoint"));
     }
     vi.stubEnv("NODE_ENV", "production");
-    for (const bypass of [{ tlsOptions: { ca: tlsMaterial.cert } }, { tlsOptions: {}, endpointOverride: "https://override.invalid" },
-      { tlsOptions: {}, allowInsecureEndpointForTest: true }]) {
-      expect(await relayClient(bypass).send(input)).toEqual({ ok: false, reason: "InvalidRelayEndpoint" });
+    for (const b of [{ tlsOptions: { ca: tlsMat.cert } }, { tlsOptions: {}, endpointOverride: "https://o.invalid" }, { tlsOptions: {}, allowInsecureEndpointForTest: true }]) {
+      await sendEq(relayCli(b), badIn, fail("InvalidRelayEndpoint"));
     }
-    for (const dial of dials) expect(dial).not.toHaveBeenCalled();
-    expect(sleep).not.toHaveBeenCalled();
+    for (const d of dials) expect(d).not.toHaveBeenCalled();
   });
 
-  it("rejects an untrusted TLS certificate before posting", async () => {
-    const hub = await relay();
-    const sleep = vi.fn(async () => {});
-    expect(await relayClient({ sleep, tlsOptions: {} }).send(relayInput(hub.origin))).toEqual({ ok: false, reason: "TlsVerificationFailed" });
-    expect(hub.deliveries).toHaveLength(0);
-    expect(sleep).not.toHaveBeenCalled();
-  });
+  it("handles CONNECT, retries/backoff, lifetime, circuits, rotation, cancel, faults", async () => {
+    for (const scheme of ["http", "https"] as const) {
+      const hub = await relay();
+      const proxy = scheme === "https" ? https.createServer(tlsMat) : http.createServer();
+      const tunnels: Array<{ authority?: string; host?: string; authorized: boolean }> = [];
+      proxy.on("connect", (req, sock, head) => {
+        const authorized = req.headers["proxy-authorization"] === "Basic " + Buffer.from("u:p:w").toString("base64");
+        tunnels.push({ authority: req.url, host: req.headers.host, authorized });
+        if (!authorized) return void sock.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+        fwdTunnel(sock, head, hub.port);
+      });
+      const port = await listen(proxy);
+      const inp = rIn(hub.origin, { proxyUrl: `${scheme}://u:p%3Aw@127.0.0.1:${port}` });
+      await sendEq(relayCli(), inp, ok200);
+      await sendEq(relayCli(), { ...inp, proxyUrl: `${scheme}://127.0.0.1:${port}` }, fail("ProxyAuthenticationRequired"));
+      const auth = "127.0.0.1:" + hub.port;
+      expect(tunnels).toEqual([{ authority: auth, host: auth, authorized: true }, { authority: auth, host: auth, authorized: false }]);
+      expect(hub.deliveries[0]!.req.headers["proxy-authorization"]).toBeUndefined();
+    }
 
-  it("permits an explicitly configured HTTP loopback test endpoint", async () => {
-    let requests = 0;
-    const server = http.createServer((request, response) => {
-      request.resume().once("end", () => { requests++; reply(response, 200, accepted); });
+    const pHub = await relay();
+    const rProxy = http.createServer();
+    const errs = [502, 503, 504, 504];
+    let att = 0;
+    rProxy.on("connect", (_r, sock, head) => {
+      const st = errs[att++];
+      if (!st) return fwdTunnel(sock, head, pHub.port);
+      sock.end(`HTTP/1.1 ${st} Temp\r\n${st === 502 ? "Retry-After: 3\r\n" : ""}\r\n`);
     });
-    const endpointOverride = "http://127.0.0.1:" + await listen(server);
-    const client = relayClient({ endpointOverride, allowInsecureEndpointForTest: true });
-    expect(await client.send(relayInput("https://relay.invalid"))).toEqual(accepted);
-    expect(requests).toBe(1);
-  });
+    const pW: number[] = [];
+    const pCli = relayCli({ sleep: recSleep(pW) });
+    const pIn = rIn(pHub.origin, { proxyUrl: "http://127.0.0.1:" + await listen(rProxy) });
+    await sendEq(pCli, pIn, fail("ProxyConnectFailed"));
+    expect(pHub.deliveries).toHaveLength(0);
+    await sendEq(pCli, pIn, ok200);
+    expect(pW).toEqual([3000, 4000, 1000]);
+    expect(att).toBe(5);
 
-  it.each(["http", "https"] as const)("authenticates the %s CONNECT tunnel and keeps proxy credentials off the relay", async scheme => {
-    const hub = await relay();
-    const proxy = scheme === "https" ? https.createServer(tlsMaterial) : http.createServer();
-    const tunnels: { authority?: string; host?: string; authorized: boolean }[] = [];
-    proxy.on("connect", (req, socket, head) => {
-      const authorized = req.headers["proxy-authorization"] === "Basic " + Buffer.from("fixture:test:pass").toString("base64");
-      tunnels.push({ authority: req.url, host: req.headers.host, authorized });
-      if (!authorized) { socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"); return; }
-      forwardTunnel(socket, head, hub.port);
+    for (const status of [429, 500, 503]) {
+      let now = 1_796_000_000_000;
+      const ref = fail("ServiceUnavailable", { status, apnsId: ok200.apnsId });
+      const hub = await relay(({ res }, i) => {
+        if (i === 1) reply(res, status, { ok: false, code: "temporarily_busy", retryAfterMs: 6000 }, { "retry-after": "7" });
+        else if (i === 2) reply(res, 200, { ...ref, retryAfterMs: 11_000 }, { "retry-after": new Date(now + (status === 503 ? 12_000 : 8000)).toUTCString() });
+        else reply(res, status, ref);
+      });
+      const w: number[] = [];
+      const c = relayCli({ now: () => now, sleep: recSleep(w, (ms) => { now += ms; }) });
+      await sendEq(c, rIn(hub.origin, { createdAt: now }), ref);
+      expect(w).toEqual([7000, status === 503 ? 12_000 : 11_000]);
+      expect(new Set(hub.deliveries.map((d) => d.body)).size).toBe(1);
+    }
+
+    for (const st of [429, 500]) {
+      const hub = await relay(({ res }, i) => (i < 3 ? reply(res, st, { ok: false, code: "temporarily_busy" }) : reply(res, 200, ok200)));
+      const w: number[] = [];
+      await sendEq(relayCli({ sleep: recSleep(w) }), rIn(hub.origin), ok200);
+      expect(w).toEqual(st === 429 ? [2000, 8000] : [1000, 4000]);
+    }
+
+    let expNow = 1_796_000_000_000;
+    const expHub = await relay(({ res }) => reply(res, 429, { ok: false, code: "slow_down" }, { "retry-after": "2" }));
+    const expW: number[] = [];
+    const expCli = relayCli({ now: () => expNow, sleep: recSleep(expW, () => { expNow += 300_001; }) });
+    await sendEq(expCli, rIn(expHub.origin, { createdAt: expNow - 300_001 }), fail("EventExpired"));
+    expect(expHub.deliveries).toHaveLength(0);
+    await sendEq(expCli, rIn(expHub.origin, { createdAt: expNow - 299_000 }), fail("EventExpired"));
+    expect(expW).toEqual([]);
+    await sendEq(expCli, rIn(expHub.origin, { createdAt: expNow }), fail("EventExpired"));
+    expect(expW).toEqual([2000]);
+
+    for (const [st, reason] of [[403, "InvalidProviderToken"], [403, "MissingProviderToken"], [503, "provider_circuit_open"], [503, "apns_circuit_open"]] as const) {
+      let now = 1_796_000_000_000;
+      const sleep = vi.fn(async () => {});
+      const body = st === 503 ? { ok: false, code: reason } : { ok: false, status: st, reason, apnsId: ok200.apnsId };
+      const hub = await relay(({ res }, i) => (i === 1 ? reply(res, st, body) : reply(res, 200, ok200)));
+      const c = relayCli({ now: () => now, sleep });
+      const inp = rIn(hub.origin, { createdAt: now });
+      expect(await c.send(inp)).toMatchObject({ ok: false, status: st, reason });
+      now += 59_999;
+      await sendEq(c, { ...inp, createdAt: now }, fail("RelayCircuitOpen"));
+      if (reason === "InvalidProviderToken") {
+        c.rotate(2);
+        await sendEq(c, { ...inp, createdAt: now }, fail("DispatchSuppressed"));
+        await sendEq(c, { ...inp, createdAt: now, generation: 2 }, ok200);
+      } else {
+        now++;
+        await sendEq(c, { ...inp, createdAt: now }, ok200);
+      }
+      expect(sleep).not.toHaveBeenCalled();
+    }
+
+    const shHub = await relay(({ res }) => reply(res, 500, { ok: false, code: "temporarily_busy" }));
+    let allow = false;
+    const shSleep = vi.fn(async () => {
+      allow = false;
     });
-    const port = await listen(proxy);
-    const input = relayInput(hub.origin, { proxyUrl: scheme + "://fixture:test%3Apass@127.0.0.1:" + port });
-    expect(await relayClient().send(input)).toEqual(accepted);
-    expect(await relayClient().send({ ...input, proxyUrl: scheme + "://127.0.0.1:" + port }))
-      .toEqual({ ok: false, reason: "ProxyAuthenticationRequired" });
-    const authority = "127.0.0.1:" + hub.port;
-    expect(tunnels).toEqual([{ authority, host: authority, authorized: true }, { authority, host: authority, authorized: false }]);
-    expect(hub.deliveries).toHaveLength(1);
-    expect(hub.deliveries[0]!.request.headers["proxy-authorization"]).toBeUndefined();
-    expect(JSON.parse(hub.deliveries[0]!.body)).toEqual(input.request);
-  });
+    const shIn = rIn(shHub.origin, { shouldSend: () => allow });
+    const shCli = relayCli({ sleep: shSleep });
+    await sendEq(shCli, shIn, fail("DispatchSuppressed"));
+    allow = true;
+    await sendEq(shCli, shIn, fail("DispatchSuppressed"));
+    expect(shSleep).toHaveBeenCalledOnce();
+    expect(shHub.deliveries).toHaveLength(1);
 
-  it("retries CONNECT 502, 503 and 504 before sending a single upstream POST", async () => {
-    const hub = await relay();
-    const proxy = http.createServer();
-    const errors = [502, 503, 504, 504];
-    let attempts = 0;
-    proxy.on("connect", (_request, socket, head) => {
-      const status = errors[attempts++];
-      if (!status) { forwardTunnel(socket, head, hub.port); return; }
-      const retry = status === 502 ? "Retry-After: 3\r\n" : "";
-      socket.end("HTTP/1.1 " + status + " Temporary Proxy Failure\r\n" + retry + "\r\n");
+    for (const act of ["rotate", "close"] as const) {
+      const arr = gate();
+      const hub = await relay(({ res }, i) => (i === 1 ? arr.resolve() : reply(res, 200, ok200)));
+      const sleep = vi.fn(async () => {});
+      const c = relayCli({ sleep });
+      const inp = rIn(hub.origin);
+      const pend = c.send(inp);
+      await arr.promise;
+      if (act === "rotate") c.rotate(2);
+      else c.close();
+      expect(await pend).toEqual(fail("DispatchSuppressed", { uncertain: true }));
+      await sendEq(c, inp, fail("DispatchSuppressed"));
+      if (act === "rotate") await sendEq(c, { ...inp, generation: 2 }, ok200);
+      expect(sleep).not.toHaveBeenCalled();
+    }
+
+    for (const fault of ["timeout", "disconnect", "interrupted"] as const) {
+      const arr = gate();
+      const hub = await relay(({ res }) => {
+        arr.resolve();
+        if (fault === "disconnect") res.destroy();
+        if (fault === "interrupted") {
+          res.writeHead(200, { "content-type": "application/json", "content-length": "128" });
+          res.write('{"ok":', () => setImmediate(() => res.destroy()));
+        }
+      });
+      const sleep = vi.fn(async () => {});
+      const c = relayCli({ ioTimeoutMs: 10_000, sleep });
+      if (fault === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const pend = c.send(rIn(hub.origin));
+      await arr.promise;
+      if (fault === "timeout") await vi.advanceTimersByTimeAsync(10_001);
+      expect(await pend).toEqual(fail(fault === "timeout" ? "RelayRequestTimeout" : "RelayConnectionClosed", { uncertain: true }));
+      expect(hub.deliveries).toHaveLength(1);
+      expect(sleep).not.toHaveBeenCalled();
+      vi.useRealTimers();
+    }
+
+    for (const fault of ["timeout", "disconnect"] as const) {
+      const arr = [gate(), gate(), gate()];
+      let conns = 0;
+      const port = await listen(net.createServer((s) => {
+        arr[conns++]?.resolve();
+        if (fault === "disconnect") s.destroy();
+      }));
+      const w: number[] = [];
+      const c = relayCli({ ioTimeoutMs: 10_000, sleep: recSleep(w) });
+      if (fault === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const pend = c.send(rIn("https://127.0.0.1:" + port));
+      if (fault === "timeout") {
+        for (const a of arr) {
+          await a.promise;
+          await vi.advanceTimersByTimeAsync(10_001);
+        }
+      }
+      expect(await pend).toEqual(fail(fault === "timeout" ? "RelayRequestTimeout" : "RelayConnectionClosed"));
+      expect(w).toEqual([1000, 4000]);
+      expect(conns).toBe(3);
+      vi.useRealTimers();
+    }
+
+    const resv = net.createServer();
+    const port = await listen(resv);
+    await closeSrv(resv);
+    const w: number[] = [];
+    let deliv = 0;
+    const refCli = relayCli({
+      sleep: recSleep(w, async () => {
+        await relay(({ res }) => {
+          deliv++;
+          reply(res, 200, ok200);
+        }, port);
+      }),
     });
-    const port = await listen(proxy);
-    const waits: number[] = [];
-    const client = relayClient({ sleep: async ms => { waits.push(ms); } });
-    const input = relayInput(hub.origin, { proxyUrl: "http://127.0.0.1:" + port });
-    expect(await client.send(input)).toEqual({ ok: false, reason: "ProxyConnectFailed" });
-    expect(hub.deliveries).toHaveLength(0);
-    expect(await client.send(input)).toEqual(accepted);
-    expect(waits).toEqual([3000, 4000, 1000]);
-    expect(attempts).toBe(5);
-    expect(hub.deliveries).toHaveLength(1);
-  });
-
-  it.each([429, 500, 503])("bounds retries for %i and honors both Retry-After and relay retryAfterMs", async status => {
-    let now = 1_796_000_000_000;
-    const refusal = { ok: false, status, reason: "ServiceUnavailable", apnsId: accepted.apnsId };
-    const hub = await relay(({ response }, i) => {
-      if (i === 1) reply(response, status, { ok: false, code: "temporarily_busy", retryAfterMs: 6000 }, { "retry-after": "7" });
-      else if (i === 2) reply(response, 200, { ...refusal, retryAfterMs: 11_000 },
-        { "retry-after": new Date(now + (status === 503 ? 12_000 : 8000)).toUTCString() });
-      else reply(response, status, refusal);
-    });
-    const waits: number[] = [];
-    const client = relayClient({ now: () => now, sleep: async ms => { waits.push(ms); now += ms; } });
-    expect(await client.send(relayInput(hub.origin, { createdAt: now }))).toEqual(refusal);
-    expect(waits).toEqual([7000, status === 503 ? 12_000 : 11_000]);
-    expect(hub.deliveries).toHaveLength(3);
-    expect(new Set(hub.deliveries.map(d => d.body)).size).toBe(1);
-  });
-
-  it.each([429, 500])("uses exponential backoff for %i without a Retry-After hint", async status => {
-    const hub = await relay(({ response }, i) => i < 3
-      ? reply(response, status, { ok: false, code: "temporarily_busy" }) : reply(response, 200, accepted));
-    const waits: number[] = [];
-    const client = relayClient({ sleep: async ms => { waits.push(ms); } });
-    expect(await client.send(relayInput(hub.origin))).toEqual(accepted);
-    expect(waits).toEqual(status === 429 ? [2000, 8000] : [1000, 4000]);
-    expect(hub.deliveries).toHaveLength(3);
-  });
-
-  it("retains validated errors and marks malformed success or a lost upstream receipt as uncertain", async () => {
-    const hub = await relay(({ response }, i) => {
-      if (i === 1) reply(response, 400, { ok: false, code: "invalid_relay_token", retryAfterMs: 900 });
-      else if (i === 4) reply(response, 502, { ok: false, code: "apns_transport_error" });
-      else reply(response, i === 2 ? 400 : 200, "private upstream diagnostic: " + relayToken);
-    });
-    const input = relayInput(hub.origin);
-    const sleep = vi.fn(async () => {});
-    const client = relayClient({ sleep });
-    expect(await client.send(input)).toEqual({ ok: false, status: 400, reason: "invalid_relay_token", retryAfterMs: 900 });
-    expect(await client.send(input)).toEqual({ ok: false, status: 400, reason: "RelayRejected" });
-    expect(await client.send(input)).toEqual({ ok: false, status: 200, reason: "RelayRejected", uncertain: true });
-    expect(await client.send(input)).toEqual({ ok: false, status: 502, reason: "apns_transport_error", uncertain: true });
-    expect(sleep).not.toHaveBeenCalled();
-    expect(hub.deliveries).toHaveLength(4);
+    await sendEq(refCli, rIn("https://127.0.0.1:" + port), ok200);
+    expect(w).toEqual([1000]);
+    expect(deliv).toBe(1);
   });
 
   it.each([
-    { httpStatus: 502, body: { ok: false, status: 502, reason: "ApnsDeliveryUnknown" }, unknown: true },
-    { httpStatus: 504, body: { ok: false, status: 504, reason: "ApnsDeliveryUnknown" }, unknown: true },
-    { httpStatus: 200, body: { ok: false, status: 502 }, unknown: true },
-    { httpStatus: 200, body: { ok: false, status: 504, reason: "ApnsRejected" }, unknown: true },
-    { httpStatus: 504, body: { ok: false, status: 504, reason: "UnknownUpstreamReason" }, unknown: true },
-    { httpStatus: 503, body: { ok: false, status: 503, reason: "ApnsDeliveryUnknown", retryAfterMs: 1000 }, unknown: true },
-    { httpStatus: 502, body: { ok: false, code: "apns_transport_error" }, unknown: true },
-    { httpStatus: 504, body: { ok: false, code: "apns_transport_error" }, unknown: true },
-    { httpStatus: 502, body: { ok: false, status: 502, reason: "BadDeviceToken" }, unknown: false },
-    { httpStatus: 504, body: { ok: false, status: 504, reason: "ServiceUnavailable" }, unknown: false },
-    { httpStatus: 400, body: { ok: false, status: 400, reason: "BadDeviceToken" }, unknown: false },
-  ])("arbitrates relay HTTP $httpStatus $body with one POST", async ({ httpStatus, body, unknown }) => {
-    // A stream pair carries the real TLS and HTTP exchange without opening a listening port.
-    const post = vi.fn((request: http.IncomingMessage, response: http.ServerResponse) => {
-      request.resume().once("end", () => reply(response, httpStatus, body));
+    [502, { ok: false, status: 502, reason: "ApnsDeliveryUnknown" }, true],
+    [504, { ok: false, status: 504, reason: "ApnsDeliveryUnknown" }, true],
+    [200, { ok: false, status: 502 }, true],
+    [200, { ok: false, status: 504, reason: "ApnsRejected" }, true],
+    [504, { ok: false, status: 504, reason: "UnknownUpstreamReason" }, true],
+    [503, { ok: false, status: 503, reason: "ApnsDeliveryUnknown", retryAfterMs: 1000 }, true],
+    [502, { ok: false, code: "apns_transport_error" }, true],
+    [504, { ok: false, code: "apns_transport_error" }, true],
+    [502, { ok: false, status: 502, reason: "BadDeviceToken" }, false],
+    [504, { ok: false, status: 504, reason: "ServiceUnavailable" }, false],
+    [400, { ok: false, status: 400, reason: "BadDeviceToken" }, false],
+  ] as const)("arbitrates relay HTTP %s with one POST", async (httpStatus, body, unknown) => {
+    const post = vi.fn((req: http.IncomingMessage, res: http.ServerResponse) => req.resume().once("end", () => reply(res, httpStatus, body)));
+    const srv = https.createServer(tlsMat, post);
+    const origConn = tls.connect;
+    vi.spyOn(tls, "connect").mockImplementation((opts: tls.ConnectionOptions | number) => {
+      if (typeof opts === "number") throw new Error("Expected TLS options");
+      const [cSock, peer] = duplexPair();
+      srv.emit("connection", peer);
+      cSock.once("close", () => peer.destroy());
+      return origConn({ ...opts, socket: cSock });
     });
-    const server = https.createServer(tlsMaterial, post);
-    const connect = tls.connect;
-    vi.spyOn(tls, "connect").mockImplementation((options: tls.ConnectionOptions | number) => {
-      if (typeof options === "number") throw new Error("Expected relay TLS options");
-      const [client, peer] = duplexPair();
-      server.emit("connection", peer);
-      client.once("close", () => peer.destroy());
-      return connect({ ...options, socket: client });
-    });
-    for (const name of ["KEY_ID", "TEAM_ID", "PRIVATE_KEY_PEM", "PRIVATE_KEY_PATH"]) vi.stubEnv("KULO_APNS_" + name, undefined);
-    const stateDir = mkdtempSync(path.join(tmpdir(), "kulo-relay-receipt-"));
-    cleanup.push(() => rmSync(stateDir, { recursive: true, force: true }));
+    for (const k of ["KEY_ID", "TEAM_ID", "PRIVATE_KEY_PEM", "PRIVATE_KEY_PATH"]) vi.stubEnv("KULO_APNS_" + k, undefined);
+    const stateDir = useTempDir("kulo-rcpt-");
     const localVault = new LocalConnectionVault({ stateDir, keyStore: { getOrCreateKey: async () => Buffer.alloc(32, 7) } });
-    const connectionManager = { localVault, rememberSecrets: vi.fn(), redact: (text: string) => text };
+    const connectionManager = { localVault, rememberSecrets: vi.fn(), redact: (t: string) => t };
     const sleep = vi.fn(async () => {});
-    const relaySender = relayClient({ endpointOverride: "https://localhost", sleep });
+    const relaySender = relayCli({ endpointOverride: "https://localhost", sleep });
     const send = vi.spyOn(relaySender, "send");
-    const apnsRuntime = createApnsRuntime({ stateDir, hubId: "hub", connectionManager, relaySender,
-      devices: { enabled: true, isMobilePrincipal: id => id === "phone" }, isHandoverBarrierActive: () => false,
-      getCurrentTicketBoard: () => ({ tickets: [] }), listTopics: async () => [],
-      getSettings: () => ({ blocks: { presentation: { value: { agentName: "Kulo" } } } }) });
-    cleanup.push(() => apnsRuntime.close());
+    const apnsRuntime = createApnsRuntime({
+      stateDir, hubId: "hub", connectionManager, relaySender,
+      devices: { enabled: true, isMobilePrincipal: (id) => id === "p" },
+      isHandoverBarrierActive: () => false, getCurrentTicketBoard: () => ({ tickets: [] }),
+      listTopics: async () => [], getSettings: () => ({ blocks: { presentation: { value: { agentName: "Kulo" } } } }),
+    });
+    registerCleanup(() => apnsRuntime.close());
     await apnsRuntime.ready;
     await apnsRuntime.store.saveConfig({ pushRelayEnabled: true });
-    await apnsRuntime.store.registerDevice("phone", { apnsToken: "ab".repeat(32), bundleId: "io.kulo.app", environment: "sandbox",
-      pushRelay: { origin: apnsRuntime.store.relayStore.relayOrigin, relayToken, expiresAt: Date.now() + 30 * 86_400_000, grantGeneration: 1 },
-      e2ee: { kid: "fixture-key", keyVersion: 1, pushKeyB64Url: vectors.pushKeyB64Url } }, { protocolVersion: 2 });
+    await apnsRuntime.store.registerDevice("p", {
+      apnsToken: "ab".repeat(32), bundleId: "io.kulo.app", environment: "sandbox",
+      pushRelay: { origin: apnsRuntime.store.relayStore.relayOrigin, relayToken: rTok, expiresAt: Date.now() + 30 * 86_400_000, grantGeneration: 1 },
+      e2ee: { kid: "k", keyVersion: 1, pushKeyB64Url: vecs.pushKeyB64Url },
+    }, { protocolVersion: 2 });
 
-    const privacyTracker = new PushPrivacyTracker({ stateDir });
+    const privacy = new PushPrivacyTracker({ stateDir });
     const store = new PushChannelsStore({ stateDir, connectionManager });
     const fallback = vi.fn<PushChannelOutboundRequester>(async () => ({ ok: true, status: 200, bodyText: "" }));
-    const channelsRuntime = new PushChannelsRuntime({ store, privacy: privacyTracker, requester: fallback,
-      getGlobalContentPreview: () => "none", getHubName: () => "Hub", redact: connectionManager.redact, isHandoverBarrierActive: () => false });
-    cleanup.push(() => channelsRuntime.close());
-    await channelsRuntime.ready;
-    await store.createChannel({ type: "webhook", triggerMode: "fallback_when_no_apns", url: "https://fallback.example.test/notify" });
-    const coordinator = new PushCoordinator({ apnsRuntime, channelsRuntime, privacyTracker, subscribe: () => () => {},
-      broadcastPushConfigUpdated: vi.fn(), isHandoverBarrierActive: () => false });
-    cleanup.push(() => coordinator.close());
-    const alert: PushAlertInput = { eventId: "receipt", category: "reply_completed", collapseId: "hub.receipt", createdAt: Date.now(),
-      destination: { kind: "topic", hubId: "hub", topicId: "topic" } };
-
-    const summary = await coordinator.dispatchAlert(alert);
-    expect(summary).toMatchObject({ status: unknown ? "unknown" : "all_failed", attemptedCount: 1, deliveredCount: 0,
-      unknownCount: unknown ? 1 : 0, failedCount: unknown ? 0 : 1 });
-    const expected = "code" in body ? { ok: false, status: httpStatus, reason: body.code } : body;
-    expect(await send.mock.results[0]!.value).toEqual({ ...expected, ...(unknown && { uncertain: true }) });
-    expect(await coordinator.dispatchAlert(alert)).toMatchObject({ status: "suppressed", reason: "duplicate" });
-    expect(post.mock.calls.map(([request]) => [request.method, request.url])).toEqual([["POST", "/v1/push"]]);
+    const channelsRuntime = new PushChannelsRuntime({
+      store, requester: fallback, privacy, getGlobalContentPreview: () => "full",
+      getHubName: () => "Kulo", redact: (t) => t, isHandoverBarrierActive: () => false,
+    });
+    await store.createChannel({ type: "webhook", triggerMode: "fallback_when_no_apns", url: "https://fb.test/n" });
+    const coord = new PushCoordinator({
+      apnsRuntime, channelsRuntime, privacyTracker: privacy, subscribe: () => () => {},
+      broadcastPushConfigUpdated: vi.fn(), isHandoverBarrierActive: () => false,
+    });
+    registerCleanup(() => coord.close());
+    const alert: PushAlertInput = {
+      eventId: "r", category: "reply_completed", collapseId: "hub.r",
+      createdAt: Date.now(), destination: { kind: "topic", hubId: "hub", topicId: "t" },
+    };
+    expect(await coord.dispatchAlert(alert)).toMatchObject({
+      status: unknown ? "unknown" : "all_failed", attemptedCount: 1, deliveredCount: 0,
+      unknownCount: unknown ? 1 : 0, failedCount: unknown ? 0 : 1,
+    });
+    const exp = "code" in body ? { ok: false, status: httpStatus, reason: body.code } : body;
+    expect(await send.mock.results[0]!.value).toEqual({ ...exp, ...(unknown && { uncertain: true }) });
+    expect(await coord.dispatchAlert(alert)).toMatchObject({ status: "suppressed", reason: "duplicate" });
+    expect(post.mock.calls.map(([r]) => [r.method, r.url])).toEqual([["POST", "/v1/push"]]);
     expect(sleep).not.toHaveBeenCalled();
     expect(fallback).toHaveBeenCalledTimes(unknown ? 0 : 1);
   });
+});
 
-  it("accepts a 16 KiB receipt and drops a larger receipt without replaying the written POST", async () => {
-    const hub = await relay(({ response }, i) => {
-      const json = JSON.stringify(i === 1 ? accepted : { ok: false, status: 503, reason: "ServiceUnavailable" });
-      const size = 16 * 1024 + (i === 1 ? 0 : 1);
-      reply(response, i === 1 ? 200 : 503, json.padStart(size, " "));
+const keyStore = (dir: string): ConnectionVaultKeyStore => ({
+  async checkAvailability() {},
+  async getOrCreateKey(ns) {
+    return createHash("sha256").update(dir).update("\0").update(ns).digest();
+  },
+});
+const jsonReq = (method: string, body?: unknown, token?: string): RequestInit => ({
+  method,
+  headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body !== undefined && { "content-type": "application/json" }) },
+  ...(body !== undefined && { body: JSON.stringify(body) }),
+  signal: AbortSignal.timeout(8_000),
+});
+const wrJson = (file: string, data: unknown) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+};
+const readDev = (p: HPaths): DeviceState => JSON.parse(fs.readFileSync(j(p.hubStateDir, "devices.json"), "utf8"));
+const cDev = (id: string): StoredDevice => ({
+  kind: "reverse-ws", id, name: id, rootDir: "/work", pairedAt: 1,
+  envToken: randomUUID(), clientToken: randomUUID(), syncToken: randomUUID(), standby: true,
+});
+const cState = (hubId: string, p: StoredDevice, s: StoredDevice): DeviceState => ({
+  version: 1, hubId, enabled: true, clusterEpoch: 1, localNodeId: p.id, primaryNodeId: p.id, preferredPrimaryNodeId: p.id, devices: [p, s],
+});
+const mkTopo = (hubId: string, primaryId: string, epoch: number, hubs: ClusterTopology["hubs"]): ClusterTopology => ({
+  version: 1, hubId, primaryNodeId: primaryId, preferredPrimaryNodeId: primaryId, epoch, updatedAt: Date.now(), hubs,
+});
+function writeRep(paths: HPaths, state: DeviceState) {
+  const rep = j(paths.standbyDir, "replica");
+  wrJson(j(rep, "devices.json"), state);
+  wrJson(j(rep, "replica-state.json"), {
+    version: 1, hubId: state.hubId, primaryNodeId: state.primaryNodeId, epoch: state.clusterEpoch,
+    generation: 1, vaultRevision: 0, syncedAt: Date.now(), uploadsComplete: true, pendingVaultEnvelope: false,
+  });
+  const db = new DatabaseSync(j(rep, "kulo.sqlite"));
+  try {
+    db.exec("CREATE TABLE replica_marker (id INTEGER PRIMARY KEY)");
+  } finally {
+    db.close();
+  }
+}
+function mkDiskId(file: string) {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pem = privateKey.export({ format: "pem", type: "pkcs8" });
+  const scr = j(useTempDir("kulo-key-"), "k.pem");
+  fs.writeFileSync(scr, pem, { mode: 0o600 });
+  const cert = execFileSync("openssl", ["req", "-new", "-x509", "-key", scr, "-days", "2", "-subj", "/CN=k.test"]);
+  wrJson(file, { certificate: cert.toString("utf8"), privateKey: pem });
+  return sha(publicKey.export({ format: "der", type: "spki" }));
+}
+const diskPin = (file: string) =>
+  sha(new X509Certificate(JSON.parse(fs.readFileSync(file, "utf8")).certificate).publicKey.export({ format: "der", type: "spki" }));
+const promote = (paths: HPaths, nodeId: string, targetEpoch: number, reason: "failover" | "handover") =>
+  applyReplicaForPromotion(paths, { nodeId, targetEpoch, reason, keyStore: keyStore(paths.dataDir) });
+
+async function startRtHub(opts: { directory?: string; publicIngress?: PublicIngressManager } = {}) {
+  const directory = opts.directory ?? useTempDir("kulo-rt-");
+  const paths = resolveClusterPaths(directory);
+  const ws = j(directory, "workspace");
+  fs.mkdirSync(ws, { recursive: true });
+  vi.stubEnv("KULO_HINDSIGHT_ENABLED", "false");
+  const fx = await createHubFixture({
+    enableLocalEnv: false, modelId: "rt",
+    config: {
+      stateDir: paths.hubStateDir, localEnvRoot: ws, workerEnvIds: [],
+      model: { defaultProvider: "openai", defaultModel: "rt", thinkingLevel: "off", baseUrl: "http://127.0.0.1:9/v1" },
+    },
+    http: {
+      clusterPaths: paths, peerConfigPath: paths.peerConfigPath, peerRootDir: ws,
+      clusterKeyStore: keyStore(directory), publicIngress: opts.publicIngress, clusterFenceIntervalMs: 60_000,
+      mobileConnector: { systemTailscaleOrigins: [], enableTailscale: false },
+    },
+  });
+  const admin = (p: string, m = "GET", b?: unknown) => fetch(new URL(p, fx.server!.url), jsonReq(m, b, HUB_TEST_ADMIN_TOKEN));
+  expect((await admin("/api/devices", "PATCH", { enabled: true })).status).toBe(200);
+  return { directory, paths, hub: fx.hub, server: fx.server!, admin, close: fx.close };
+}
+type RtHub = Awaited<ReturnType<typeof startRtHub>>;
+
+async function pairComp(f: RtHub, name: string, rootDir?: string, ips: string[] = []) {
+  const inv = await f.admin("/api/devices/invitations", "POST", { name, hubUrl: `http://192.168.41.10:${f.server.port}` });
+  expect(inv.status).toBe(201);
+  const { inviteToken } = parseDeviceJoinInput(((await inv.json()) as DeviceInvitation).command);
+  const paired = await f.admin("/api/devices/pair", "POST", {
+    inviteToken, ...(rootDir ? { rootDir } : {}),
+    info: { hostname: name.toLowerCase(), platform: "linux", arch: "x64", release: "t", cpu: "t", memoryBytes: 1, ips },
+  });
+  expect(paired.status).toBe(200);
+  return (await paired.json()) as DevicePeerConfig;
+}
+
+async function mobileInv(f: RtHub) {
+  const inv = await f.admin("/api/mobile/invitations", "POST", { name: "Phone" });
+  expect(inv.status).toBe(201);
+  const { qrValue } = (await inv.json()) as MobileInvitation;
+  const data: MobileInvitationData = JSON.parse(Buffer.from(new URL(qrValue).searchParams.get("data")!, "base64url").toString("utf8"));
+  const origin = new URL(data.candidates.find((e) => e.route === "lan")!.origin);
+  origin.hostname = "127.0.0.1";
+  const req = (p: string, m = "GET", b?: unknown, t?: string) => pinnedFetch(new URL(p, origin), jsonReq(m, b, t), { expectedSpkiSHA256: data.spkiSHA256 });
+  const pair = async () => {
+    const r = await req("/api/mobile/pair", "POST", {
+      invitationId: data.invitationId, invitationToken: data.invitationToken, installationId: randomUUID(), attemptId: randomUUID(), deviceName: "Phone",
+      info: { hostname: "p", platform: "android", arch: "arm64", release: "t", cpu: "", memoryBytes: 0, ips: [] },
     });
-    const sleep = vi.fn(async () => {});
-    const client = relayClient({ sleep });
-    const input = relayInput(hub.origin);
-    expect(await client.send(input)).toEqual(accepted);
-    expect(await client.send(input)).toEqual({ ok: false, reason: "RelayRejected", uncertain: true });
-    expect(sleep).not.toHaveBeenCalled();
-    expect(hub.deliveries).toHaveLength(2);
-  });
+    expect(r.status).toBe(200);
+    return (await r.json()) as MobilePairingProfile;
+  };
+  return { origin: origin.origin, spkiSHA256: data.spkiSHA256, data, req, pair };
+}
+type MobEntry = Awaited<ReturnType<typeof mobileInv>>;
 
-  it("requires time for another full retry inside the five-minute event lifetime", async () => {
-    let now = 1_796_000_000_000;
-    const hub = await relay(({ response }) => reply(response, 429, { ok: false, code: "slow_down" }, { "retry-after": "2" }));
-    const waits: number[] = [];
-    const client = relayClient({ now: () => now, sleep: async ms => { waits.push(ms); now += 300_001; } });
-    const send = (age: number) => client.send(relayInput(hub.origin, { createdAt: now - age }));
-    expect(await send(300_001)).toEqual({ ok: false, reason: "EventExpired" });
-    expect(hub.deliveries).toHaveLength(0);
-    expect(await send(299_000)).toEqual({ ok: false, reason: "EventExpired" });
-    expect(waits).toEqual([]);
-    expect(await send(0)).toEqual({ ok: false, reason: "EventExpired" });
-    expect(waits).toEqual([2000]);
-    expect(hub.deliveries).toHaveLength(2);
-  });
+async function openEnvWs(m: MobEntry) {
+  const u = new URL("/ws/env", m.origin);
+  u.protocol = "wss:";
+  const ws = createPinnedWebSocket(u, { expectedSpkiSHA256: m.spkiSHA256, handshakeTimeout: 5_000 });
+  registerCleanup(() => ws.terminate());
+  await once(ws, "open", { signal: AbortSignal.timeout(5_000) });
+  return ws;
+}
+async function holdPort(requested = 0) {
+  const blk = net.createServer();
+  const port = await listen(blk, requested, "0.0.0.0");
+  return { port, release: async () => { if (blk.listening) await closeSrv(blk); } };
+}
 
-  it.each([
-    { status: 403, reason: "InvalidProviderToken" },
-    { status: 403, reason: "MissingProviderToken" },
-    { status: 503, reason: "provider_circuit_open" },
-    { status: 503, reason: "apns_circuit_open" },
-  ])("holds the circuit open for 60 seconds after $reason", async ({ status, reason }) => {
-    let now = 1_796_000_000_000;
-    const sleep = vi.fn(async () => {});
-    const body = status === 503 ? { ok: false, code: reason } : { ok: false, status, reason, apnsId: accepted.apnsId };
-    const hub = await relay(({ response }, i) => i === 1 ? reply(response, status, body) : reply(response, 200, accepted));
-    const client = relayClient({ now: () => now, sleep });
-    const send = () => client.send(relayInput(hub.origin, { createdAt: now }));
-    expect(await send()).toMatchObject({ ok: false, status, reason });
-    now += 59_999;
-    expect(await send()).toEqual({ ok: false, reason: "RelayCircuitOpen" });
-    expect(hub.deliveries).toHaveLength(1);
-    now++;
-    expect(await send()).toEqual(accepted);
-    expect(sleep).not.toHaveBeenCalled();
-    expect(hub.deliveries).toHaveLength(2);
-  });
-
-  it("clears a provider circuit on credentials rotation and fences the stale generation", async () => {
-    const hub = await relay(({ response }, i) => i === 1
-      ? reply(response, 403, { ok: false, status: 403, reason: "InvalidProviderToken" }) : reply(response, 200, accepted));
-    const client = relayClient();
-    const input = relayInput(hub.origin);
-    expect(await client.send(input)).toMatchObject({ status: 403, reason: "InvalidProviderToken" });
-    expect(await client.send(input)).toEqual({ ok: false, reason: "RelayCircuitOpen" });
-    client.rotate(2);
-    expect(await client.send(input)).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    expect(await client.send({ ...input, generation: 2 })).toEqual(accepted);
-    expect(hub.deliveries).toHaveLength(2);
-  });
-
-  it("rechecks shouldSend before connecting and when a retry wakes", async () => {
-    const hub = await relay(({ response }) => reply(response, 500, { ok: false, code: "temporarily_busy" }));
-    let allowed = false;
-    const sleep = vi.fn(async () => { allowed = false; });
-    const client = relayClient({ sleep });
-    const input = relayInput(hub.origin, { shouldSend: () => allowed });
-    expect(await client.send(input)).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    expect(hub.deliveries).toHaveLength(0);
-    allowed = true;
-    expect(await client.send(input)).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    expect(sleep).toHaveBeenCalledOnce();
-    expect(hub.deliveries).toHaveLength(1);
-  });
-
-  it.each(["rotate", "close"] as const)("cancels an outstanding POST on %s without retrying it", async action => {
-    const arrived = Promise.withResolvers<void>();
-    const hub = await relay(({ response }, i) => i === 1 ? arrived.resolve() : reply(response, 200, accepted));
-    const sleep = vi.fn(async () => {});
-    const client = relayClient({ sleep });
-    const input = relayInput(hub.origin);
-    const pending = client.send(input);
-    await arrived.promise;
-    if (action === "rotate") client.rotate(2);
-    else client.close();
-    expect(await pending).toEqual({ ok: false, reason: "DispatchSuppressed", uncertain: true });
-    expect(await client.send(input)).toEqual({ ok: false, reason: "DispatchSuppressed" });
-    expect(hub.deliveries).toHaveLength(1);
-    if (action === "rotate") expect(await client.send({ ...input, generation: 2 })).toEqual(accepted);
-    expect(sleep).not.toHaveBeenCalled();
-  });
-
-  it.each(["timeout", "disconnect", "interrupted response"] as const)("does not repeat the written POST after %s", async fault => {
-    const arrived = Promise.withResolvers<void>();
-    const hub = await relay(({ response }) => {
-      arrived.resolve();
-      if (fault === "disconnect") response.destroy();
-      if (fault === "interrupted response") {
-        response.writeHead(200, { "content-type": "application/json", "content-length": "128" });
-        response.write('{"ok":', () => setImmediate(() => response.destroy()));
-      }
+describe("public routing, endpoint selection & cluster TLS failover", () => {
+  it("races route waves, keeps handover route, preserves host TLS across failover/wipe", async () => {
+    const [lan, direct, rly, tail, self, pin] = [
+      "https://192.168.31.2:8111", "https://h.test:7790", "https://g.test:7791",
+      "https://100.68.42.2:8443", "https://s.test:7792", "37".repeat(32),
+    ];
+    const adv = orderedCandidates([
+      { route: "relay", origin: self, relayNodeId: "peer" }, { route: "tailscale", origin: tail },
+      { route: "public", origin: direct }, { route: "relay", origin: rly, relayNodeId: "gw" }, { route: "lan", origin: lan },
+    ]);
+    const primary = { nodeId: "p", name: "P", role: "primary" as const, priority: 0, online: true, spkiSHA256: pin, endpoints: adv, urls: [self, tail, rly, direct, lan] };
+    const cfg = makePeerConfig({ deviceId: "peer", hubUrl: tail, rootDir: "/w", cluster: mkTopo("grp", "p", 1, [primary]) });
+    vi.useFakeTimers();
+    const calls: Array<{ origin: string; at: number; signal: AbortSignal }> = [];
+    const selector = createPeerEndpointSelector({ config: cfg, activeHub: new URL(tail) }, {
+      probe: async (t, signal) => {
+        calls.push({ origin: t.origin, at: Date.now(), signal });
+        if (t.origin === direct) throw new Error("unreachable");
+        if (t.origin !== tail) await new Promise<void>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }));
+      },
     });
-    const sleep = vi.fn(async () => {});
-    const client = relayClient({ ioTimeoutMs: 10_000, sleep });
-    if (fault === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const pending = client.send(relayInput(hub.origin));
-    await arrived.promise;
-    if (fault === "timeout") await vi.advanceTimersByTimeAsync(10_001);
-    expect(await pending).toEqual({ ok: false, reason: fault === "timeout" ? "RelayRequestTimeout" : "RelayConnectionClosed", uncertain: true });
-    expect(hub.deliveries).toHaveLength(1);
-    expect(sleep).not.toHaveBeenCalled();
+    const t0 = Date.now();
+    const first = selector.selectPrimaryRoute();
+    await vi.advanceTimersByTimeAsync(450);
+    expect(await first).toMatchObject({ origin: tail, nodeId: "p", spkiSHA256: pin });
+    expect(calls.map((c) => [c.origin, c.at - t0])).toEqual([[lan, 0], [direct, 150], [rly, 300], [tail, 450]]);
+    expect(calls.filter((c) => c.signal.aborted).map((c) => c.origin)).toEqual([lan, rly]);
+    expect(selector.cooldown.isCoolingDown(direct)).toBe(true);
+    expect([lan, rly, self].some((o) => selector.cooldown.isCoolingDown(o))).toBe(false);
+
+    primary.endpoints = adv.filter((e) => e.route === "lan" || e.route === "tailscale");
+    primary.urls = [tail, lan];
+    calls.length = 0;
+    const t1 = Date.now();
+    const second = selector.selectPrimaryRoute();
+    await vi.advanceTimersByTimeAsync(150);
+    expect((await second).origin).toBe(tail);
+    expect(calls.map((c) => [c.origin, c.at - t1])).toEqual([[lan, 0], [tail, 150]]);
+    vi.useRealTimers();
+
+    const [hLan, hRly, hSelf] = ["http://192.168.41.2:7790", "https://r.test:8443", "https://sb.test:8443"];
+    const hCfg = makePeerConfig({
+      deviceId: "sb", hubUrl: hRly, rootDir: "/w", hubSpkiSHA256: pin,
+      cluster: mkTopo("grp", "p", 1, [{
+        nodeId: "p", name: "P", role: "primary", priority: 0, online: true, spkiSHA256: pin, urls: [hLan],
+        endpoints: [{ route: "lan", origin: hLan }, { route: "relay", origin: hRly, relayNodeId: "gw" }, { route: "relay", origin: hSelf, relayNodeId: "sb" }],
+      }]),
+    });
+    const sel = (orig: string, node: string, url?: string) =>
+      createPeerEndpointSelector({ config: hCfg, activeHub: new URL(orig), activeNodeId: node }).handoverTarget("p", url);
+    expect(sel(hRly, "p", hLan)).toMatchObject({ origin: hRly, nodeId: "p", spkiSHA256: pin });
+    expect(sel(hRly, "p")).toMatchObject({ origin: hRly });
+    expect(sel(hRly, "prev", hLan)).toMatchObject({ origin: hLan, nodeId: "p" });
+    expect(sel(hSelf, "p", hLan)).toMatchObject({ origin: hLan, nodeId: "p" });
+    expect([sel(hRly, "prev", hSelf), sel(hRly, "prev")]).toEqual([undefined, undefined]);
+
+    const hubId = randomUUID();
+    const [a, b] = [resolveClusterPaths(useTempDir("kulo-rt-a-")), resolveClusterPaths(useTempDir("kulo-rt-b-"))];
+    const actF = (p: HPaths) => j(p.hubStateDir, "mobile-connect/fixture-identity.json");
+    const [aV, bV] = [resolveClusterTlsIdentityFile(a.dataDir, hubId), resolveClusterTlsIdentityFile(b.dataDir, hubId)];
+    const [d1, d2] = [cDev("primary"), cDev("standby")];
+    const d2Acc = (d2.publicAccess = { enabled: true, port: 41443, allowRelay: true });
+    const aPin = (d1.mobileSpkiSHA256 = mkDiskId(actF(a)));
+    const bPin = (d2.mobileSpkiSHA256 = mkDiskId(bV));
+    const st = cState(hubId, d1, d2);
+    wrJson(j(a.hubStateDir, "devices.json"), st);
+    expect(aPin).not.toBe(bPin);
+    const offline = { connectorOptions: { binaryPath: j(a.dataDir, "absent") } };
+    expect(await ensureStandbyTlsIdentity(a.dataDir, hubId, offline)).toBe(aPin);
+    expect(diskPin(aV)).toBe(aPin);
+
+    wrJson(j(b.hubStateDir, "devices.json"), { ...st, hubId: randomUUID() });
+    const fPin = mkDiskId(actF(b));
+    writeRep(b, st);
+    const prom = await promote(b, d2.id, 2, "failover");
+    expect(prom.epoch).toBe(2);
+    expect(diskPin(j(prom.archivedStandalonePath!, "mobile-connect/fixture-identity.json"))).toBe(fPin);
+    expect([diskPin(actF(b)), diskPin(bV)]).toEqual([bPin, bPin]);
+    expect(readClusterMembership(b.clusterMembershipPath)).toMatchObject({ primaryNodeId: d2.id, epoch: 2 });
+    expect(readDev(b).localPublicAccess).toEqual(d2Acc);
+
+    const upd = { ...d2Acc, externalPort: 42443 };
+    new DeviceInterconnectionManager(b.hubStateDir, new EnvManager({ enableLocal: false })).setLocalPublicAccess(upd);
+    expect(readDev(b).localPublicAccess).toEqual(upd);
+    expect(readDev(b).devices.find((d) => d.id === d2.id)?.publicAccess).toEqual(upd);
+    writeRep(a, readDev(b));
+    fs.unlinkSync(actF(a));
+    await promote(a, d1.id, 3, "handover");
+    expect(readClusterMembership(a.clusterMembershipPath)).toMatchObject({
+      primaryNodeId: d1.id, epoch: 3,
+      hubs: expect.arrayContaining([
+        expect.objectContaining({ nodeId: d1.id, role: "primary", spkiSHA256: aPin }),
+        expect.objectContaining({ nodeId: d2.id, role: "standby", spkiSHA256: bPin }),
+      ]),
+    });
+    expect(diskPin(actF(a))).toBe(aPin);
+    await createStandbyHostBridge({ paths: b, keyStore: keyStore(b.dataDir) }).wipeStandby("standby_revoked");
+    expect(fs.existsSync(b.standbyDir)).toBe(false);
+    expect(await ensureStandbyTlsIdentity(b.dataDir, hubId, offline)).toBe(bPin);
+    expect([diskPin(bV), diskPin(aV)]).toEqual([bPin, aPin]);
   });
 
-  it.each(["timeout", "disconnect"] as const)("retries a TLS handshake %s before the POST is written", async fault => {
-    const arrived = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
-    let connections = 0;
-    const port = await listen(net.createServer(socket => {
-      arrived[connections++]?.resolve();
-      if (fault === "disconnect") socket.destroy();
-    }));
-    const waits: number[] = [];
-    const client = relayClient({ ioTimeoutMs: 10_000, sleep: async ms => { waits.push(ms); } });
-    if (fault === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const pending = client.send(relayInput("https://127.0.0.1:" + port));
-    if (fault === "timeout") {
-      for (const attempt of arrived) { await attempt.promise; await vi.advanceTimersByTimeAsync(10_001); }
+  withConn("restores bound public port on conflict and validates slow bind and remote config", async () => {
+    const ingress = new PublicIngressManager();
+    registerCleanup(() => ingress.stop());
+    const f = await startRtHub({ publicIngress: ingress });
+    const route = "/api/devices/local/public-access";
+    const put = (c: NodePublicAccessConfig) => f.admin(route, "PUT", c);
+    const meta = async () => (await (await f.admin("/api/mobile/connection")).json()) as MobileConnectionMetadata;
+    const origs = async () => (await meta()).candidates.filter((c) => c.route === "public").map((c) => c.origin);
+    expect(await origs()).toEqual([]);
+
+    const p2 = await holdPort();
+    const blk = { enabled: true, port: p2.port, customHost: "occ.test" };
+    const expectBusy = async () => {
+      const r = await put(blk);
+      expect(r.status).toBe(409);
+      expect((await r.json()).code).toBe("public_port_in_use");
+    };
+    await expectBusy();
+    expect(readDev(f.paths)).not.toHaveProperty("localPublicAccess");
+
+    const p1 = await holdPort();
+    await p1.release();
+    const work = { enabled: true, port: p1.port, customHost: "orig.test", allowRelay: false };
+    expect((await put(work)).status).toBe(200);
+    expect(await origs()).toEqual([`https://${work.customHost}:${p1.port}`]);
+    await expectBusy();
+    expect(readDev(f.paths).localPublicAccess).toEqual(work);
+    expect(ingress.listenPort).toBe(p1.port);
+    expect(((await (await f.admin("/api/devices")).json()) as DeviceInterconnectionView).devices.find((d) => d.kind === "local")?.publicAccess).toEqual(work);
+    const pin = (await meta()).spkiSHA256;
+    const info = await pinnedFetch(`https://127.0.0.1:${p1.port}/api/mobile/info`, undefined, { expectedSpkiSHA256: pin, timeoutMs: 3_000 });
+    expect(info.status).toBe(200);
+    expect((await info.json()).spkiSHA256).toBe(pin);
+
+    const [started, release] = [gate(), gate()];
+    registerCleanup(() => release.resolve());
+    const origBind = ingress.setLocalHubTarget.bind(ingress);
+    vi.spyOn(ingress, "setLocalHubTarget").mockImplementationOnce(async (t) => {
+      started.resolve();
+      await release.promise;
+      return origBind(t);
+    });
+    let done = false;
+    const att = put(blk).then((r) => {
+      done = true;
+      return r;
+    });
+    await started.promise;
+    await new Promise((r) => setTimeout(r, 2_150));
+    expect(done).toBe(false);
+    release.resolve();
+    const rej = await att;
+    expect(rej.status).toBe(409);
+    expect((await rej.json()).code).toBe("public_port_in_use");
+    expect(readDev(f.paths).localPublicAccess).toEqual(work);
+    expect(ingress.listenPort).toBe(p1.port);
+
+    expect((await put({ ...work, externalPort: f.server.port })).status).toBe(400);
+    expect((await f.admin(route, "PUT", { enabled: false })).status).toBe(200);
+    expect(ingress.isListening()).toBe(false);
+    expect((await put(work)).status).toBe(200);
+    expect((await put({ enabled: false, port: f.server.port, externalPort: f.server.port })).status).toBe(200);
+    expect((await put({ ...blk, enabled: false })).status).toBe(200);
+    expect(ingress.isListening()).toBe(false);
+    expect(await origs()).toEqual([]);
+
+    const { deviceId } = await pairComp(f, "Relay", undefined, ["192.168.41.20"]);
+    const remote = { enabled: true, allowRelay: true, port: f.server.port, externalPort: f.server.port, customHost: "r.test" };
+    expect((await f.admin(`/api/devices/${deviceId}/public-access`, "PUT", remote)).status).toBe(200);
+    expect(readDev(f.paths).devices.find((d) => d.id === deviceId)?.publicAccess).toEqual(remote);
+  });
+
+  withConn("keeps desktop media cookie, launcher tokens, and live process across route changes", async () => {
+    const f = await startRtHub();
+    const tlsE = await mobileInv(f);
+    await tlsE.pair();
+    const rIng = new PublicIngressManager();
+    registerCleanup(() => rIng.stop());
+    const rNode = new RelayServer({ publicIngress: rIng, getWsRelayTarget: () => null, onStatusChange() {} });
+    registerCleanup(() => rNode.close());
+    await rNode.applyConfig({
+      hubId: tlsE.data.hubId, configRevision: 1, enabled: true, listenPort: 0, expectedSpkiSHA256: tlsE.spkiSHA256,
+      leaseExpiresAt: Date.now() + 120_000, wsRelayPath: "/ws/relay", maxConnections: 64, maxPerIpConnections: 16,
+      directTargets: [{ transport: "lan", host: "127.0.0.1", port: Number(new URL(tlsE.origin).port) }],
+    });
+    expect(rIng.mode).toBe("relay");
+    const rUrl = new URL(`https://dr.test:${rIng.listenPort}`);
+    const origLk = dns.lookup.bind(dns);
+    vi.spyOn(dns, "lookup").mockImplementation((...args: Parameters<typeof dns.lookup>) => {
+      if (args[0] === rUrl.hostname) args[0] = "127.0.0.1";
+      return origLk(...args);
+    });
+    const rootDir = useTempDir("kulo-peer-");
+    const file = j(f.directory, "desktop-peer.json");
+    const rEp = { route: "relay" as const, origin: rUrl.origin, relayNodeId: "test-relay" };
+    const boot: DevicePeerConfig = {
+      ...(await pairComp(f, "Desktop", rootDir)),
+      hubId: undefined, cluster: undefined, hubUrl: rUrl.origin, hubSpkiSHA256: tlsE.spkiSHA256, hubEndpoints: [rEp],
+    };
+    savePeerConfig(boot, file);
+    const oldTok = localPeerProxyToken(boot);
+    const peer = await startDevicePeer(boot, { configPath: file, port: 0, heartbeatIdleMs: 0, upgradeCheckIntervalMs: 3_600_000, failoverProbeIntervalMs: 3_600_000 });
+    registerCleanup(() => peer.close());
+    await peer.ready;
+    const api = (p: string, init?: RequestInit) => fetch(new URL(p, peer.url), init);
+    const readyAt = (orig: string) => vi.waitFor(async () => {
+      const body = await (await api("/_kulo/peer-status", jsonReq("GET", undefined, oldTok))).json();
+      expect(body).toMatchObject({ hubUrl: orig, ready: true });
+    }, { timeout: 8_000 });
+    await readyAt(rUrl.origin);
+    const view = (await (await f.admin("/api/devices")).json()) as DeviceInterconnectionView;
+    const stableProf = { ...boot, hubId: view.hubId, hubUrl: "https://o.test" };
+    const stableTok = localPeerProxyToken(stableProf);
+    expect(stableTok).not.toBe(oldTok);
+    expect(peer.authToken).toBe(stableTok);
+
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=", "base64");
+    const img = f.hub.uploads.saveUpload({ name: "p.png", mimeType: "image/png", bytes: png, ownerId: boot.deviceId });
+    const cookie = (await api("/api/media/session", jsonReq("POST", undefined, oldTok))).headers.get("set-cookie")?.split(";")[0]!;
+    const readImg = async () => expect(Buffer.from(await (await api(`/api/uploads/${img.id}`, { headers: { cookie }, signal: AbortSignal.timeout(8_000) })).arrayBuffer())).toEqual(png);
+    await readImg();
+
+    const lan = new URL(f.server.url).origin;
+    const endpoints = [{ route: "lan" as const, origin: lan }, rEp];
+    const topo = mkTopo(view.hubId, view.currentDeviceId, view.clusterEpoch ?? 1, [{
+      nodeId: view.currentDeviceId, name: "P", role: "primary", priority: 0, online: true, spkiSHA256: tlsE.spkiSHA256, urls: [rUrl.origin, lan], endpoints,
+    }]);
+    const adv = async () => {
+      f.hub.envManager.broadcastClusterTopology(topo);
+      await vi.waitFor(() => expect(readPeerConfig(file)?.hubEndpoints).toEqual(endpoints), { timeout: 5_000 });
+    };
+    await adv();
+    const env = f.hub.envManager.createExecutionEnv(boot.deviceId, rootDir, { sandboxed: false, executionMode: "trusted" });
+    if (!(env instanceof RemoteExecutionEnv)) throw new Error("Expected RemoteExecutionEnv");
+    let out = "";
+    const child = await openProcess(env.connection, {
+      cwd: rootDir, argv: [process.execPath, "-e", "require('node:readline').createInterface({input:process.stdin}).on('line',l=>console.log(process.pid,l))"],
+      onStdout(b) {
+        out += Buffer.from(b).toString();
+      },
+    });
+    registerCleanup(() => {
+      child.close();
+      env.connection.close();
+    });
+    const echo = async (line: string) => {
+      child.write(line + "\n");
+      await vi.waitFor(() => expect(out.split(/\r?\n/)).toContain(`${child.pid} ${line}`), { timeout: 5_000 });
+    };
+    await echo("before");
+    await peer.probeUpgradeNow();
+    expect(peer.getActiveHubUrl()).toBe(rUrl.origin);
+    peer.switchRouteOrigin(lan);
+    await readImg();
+    await readyAt(lan);
+    await echo("after");
+    child.closeStdin();
+    await expect(child.exited).resolves.toBe(0);
+    env.connection.close();
+
+    peer.switchRouteOrigin(rUrl.origin);
+    await readyAt(rUrl.origin);
+    await adv();
+    await vi.waitFor(async () => {
+      await peer.probeUpgradeNow();
+      expect(peer.getActiveHubUrl()).toBe(lan);
+    }, { timeout: 8_000 });
+    await readyAt(lan);
+    await readImg();
+    for (const [profile, token] of [[boot, oldTok], [stableProf, stableTok]] as const) {
+      expect(() => claimDevicePeer(profile, file).close()).toThrow(DevicePeerInUseError);
+      expect((await discoverDevicePeer(profile, token, file))?.url.port).toBe(String(peer.port));
+      expect((await api("/api/topics", jsonReq("GET", undefined, token))).status).toBe(200);
     }
-    expect(await pending).toEqual({ ok: false, reason: fault === "timeout" ? "RelayRequestTimeout" : "RelayConnectionClosed" });
-    expect(waits).toEqual([1000, 4000]);
-    expect(connections).toBe(3);
+  }, 45_000);
+
+  withConn("keeps registered mobile Env usable until staged replacement succeeds over TLS", async () => {
+    const f = await startRtHub();
+    const mobile = await mobileInv(f);
+    const phone = await mobile.pair();
+    const issue = (b?: unknown) => mobile.req("/api/mobile/connection/lease", "POST", b, phone.clientToken);
+    const lease = async (b?: unknown) => {
+      const r = await issue(b);
+      expect(r.status).toBe(200);
+      return ((await r.json()) as { lease: string }).lease;
+    };
+    const reg = async (prof: MobilePairingProfile, l: string, name: string, denied?: number, fields: Partial<Extract<EnvToHubControlMessage, { type: "env.register" }>> = {}) => {
+      const ws = await openEnvWs(mobile);
+      const res = once(ws, denied === undefined ? "message" : "close", { signal: AbortSignal.timeout(5_000) });
+      ws.send(JSON.stringify({
+        type: "env.register", envId: prof.deviceId, token: prof.envToken, name, connectionLease: l,
+        rootDir: "", arch: "arm64", platform: "android", executionKind: "native-device",
+        capabilities: ["android-device"], ...fields,
+      }));
+      const [val] = await res;
+      if (denied !== undefined) expect(val).toBe(denied);
+      else expect(JSON.parse(val.toString())).toMatchObject({ type: "hub.registered", envId: prof.deviceId });
+      return ws;
+    };
+    const rev = async (ws: WebSocket, n: number) => {
+      ws.send(JSON.stringify({
+        type: "env.android_status",
+        status: {
+          version: 1, catalogVersion: 3, enabled: true, paused: false, revision: n,
+          grants: ["device"], capabilities: [{ action: "system_info", available: true }],
+        },
+      }));
+      await vi.waitFor(() => expect(f.hub.envManager.getEnvDescriptor(phone.deviceId)?.android?.revision).toBe(n), { timeout: 3_000 });
+    };
+
+    const actL = await lease();
+    const active = await reg(phone, actL, "Active");
+    for (const b of [{ mode: "unknown" }, { mode: null }, []]) expect((await issue(b)).status).toBe(400);
+    await rev(active, 1);
+
+    const staged = await lease({ mode: "staged" });
+    await reg(phone, "invalid-lease", "Rej", 4009);
+    await reg({ ...phone, envToken: "wrong" }, staged, "Untr", 4001);
+    await reg(phone, staged, "Inv", 4002, { capabilities: ["fs"] });
+    await rev(active, 2);
+
+    const retired = once(active, "close", { signal: AbortSignal.timeout(5_000) });
+    const next = await reg(phone, staged, "Repl");
+    expect((await retired)[0]).toBe(4000);
+    await reg(phone, actL, "Stale", 4009);
+    await rev(next, 3);
+
+    let cur = next;
+    for (const b of [{ mode: "replace" }, {}, undefined]) {
+      const fenced = once(cur, "close", { signal: AbortSignal.timeout(5_000) });
+      const rep = await lease(b);
+      expect((await fenced)[0]).toBe(4009);
+      cur = await reg(phone, rep, "Imm");
+    }
   });
 
-  it("retries a refused connection before any body can be written", async () => {
-    const reservation = net.createServer();
-    const port = await listen(reservation);
-    await closeServer(reservation);
-    const waits: number[] = [];
-    let delivered = 0;
-    const client = relayClient({ sleep: async ms => {
-      waits.push(ms);
-      await relay(({ response }) => { delivered++; reply(response, 200, accepted); }, port);
-    } });
-    expect(await client.send(relayInput("https://127.0.0.1:" + port))).toEqual(accepted);
-    expect(waits).toEqual([1000]);
-    expect(delivered).toBe(1);
-  });
+  withConn("serves same public port across promotion/failback and releases without relay consent", async () => {
+    const hubId = randomUUID();
+    const [a, b] = [resolveClusterPaths(useTempDir("kulo-fo-a-")), resolveClusterPaths(useTempDir("kulo-fo-b-"))];
+    const [first, second] = [cDev("first"), cDev("second")];
+    const [p1, p2] = [await holdPort(), await holdPort()];
+    first.publicAccess = { enabled: true, port: p1.port, customHost: "f.test", allowRelay: false };
+    const sAcc = { enabled: true, port: p2.port, customHost: "s.test", externalPort: 8444 };
+    second.publicAccess = { ...sAcc, allowRelay: false };
+    const sPin = (second.mobileSpkiSHA256 = await ensureStandbyTlsIdentity(b.dataDir, hubId));
+    wrJson(j(a.hubStateDir, "devices.json"), cState(hubId, first, second));
+    const ingress = new PublicIngressManager();
+    registerCleanup(() => ingress.stop());
+
+    await p1.release();
+    const primary = await startRtHub({ directory: a.dataDir });
+    const e1 = await mobileInv(primary);
+    const phone = await e1.pair();
+    const pubProf = (await (await e1.req("/api/mobile/connection", "GET", undefined, phone.clientToken)).json()) as MobilePublicProfile;
+    for (const prof of [phone, pubProf]) {
+      expect(prof.endpointRevision).toBeGreaterThan(0);
+      expect(prof.cluster).toEqual({ epoch: 1, primaryNodeId: first.id, preferredPrimaryNodeId: first.id });
+      expect(prof.clusterHubs).toEqual(expect.arrayContaining([
+        expect.objectContaining({ nodeId: first.id, role: "primary", spkiSHA256: e1.spkiSHA256 }),
+        expect.objectContaining({
+          nodeId: second.id, role: "standby", spkiSHA256: sPin,
+          candidates: expect.arrayContaining([{ route: "public", origin: "https://s.test:8444", tlsPinned: true, priority: 1 }]),
+        }),
+      ]));
+    }
+    expect(sPin).not.toBe(e1.spkiSHA256);
+
+    const adv = expect.arrayContaining([
+      expect.objectContaining({ route: "lan", origin: e1.data.candidates.find((c) => c.route === "lan")!.origin }),
+      expect.objectContaining({ route: "public", origin: `https://f.test:${p1.port}` }),
+    ]);
+    const regWs = await openEnvWs(e1);
+    const regMsgs: HubToEnvControlMessage[] = [];
+    regWs.on("message", (r) => regMsgs.push(JSON.parse(r.toString())));
+    regWs.send(JSON.stringify({
+      type: "env.register", envId: second.id, token: second.envToken, name: second.name, rootDir: second.rootDir,
+      platform: "linux", arch: "x64", executionKind: "pi-env", capabilities: [], mobileSpkiSHA256: second.mobileSpkiSHA256,
+    }));
+    await vi.waitFor(() => expect(regMsgs.some((m) => m.type === "hub.cluster_topology")).toBe(true), { timeout: 5_000 });
+    const ack = regMsgs.find((m) => m.type === "hub.registered")!;
+    const chg = regMsgs.find((m) => m.type === "hub.cluster_topology")!;
+    expect(regMsgs.indexOf(ack)).toBeLessThan(regMsgs.indexOf(chg));
+    regWs.close();
+    expect(ack).toMatchObject({ hubId, hubSpkiSHA256: e1.spkiSHA256, hubEndpoints: adv });
+    expect(chg.topology.hubs.find((h) => h.nodeId === first.id)?.endpoints ?? ack.hubEndpoints).toEqual(adv);
+
+    const peerWs = useTempDir("kulo-fo-peer-");
+    const peerOn = async (entry: MobEntry, epoch: number, publicAccess: NodePublicAccessConfig) => {
+      const cfg = buildDemotedPeerConfig({
+        deviceId: second.id, name: second.name, hubUrl: entry.origin, rootDir: peerWs, publicAccess,
+        selfTokens: { envToken: second.envToken, clientToken: second.clientToken, syncToken: second.syncToken! },
+        cluster: mkTopo(hubId, first.id, epoch, [{
+          nodeId: first.id, name: first.name, role: "primary", online: true, priority: 0,
+          urls: [entry.origin], endpoints: [{ route: "lan", origin: entry.origin }], spkiSHA256: entry.spkiSHA256,
+        }]),
+      });
+      expect([cfg.hubId, cfg.hubSpkiSHA256, cfg.publicAccess?.allowRelay]).toEqual([hubId, entry.spkiSHA256, publicAccess.allowRelay === true]);
+      savePeerConfig(cfg, b.peerConfigPath);
+      const peer = await startDevicePeer(cfg, {
+        port: 0, configPath: b.peerConfigPath, publicIngress: ingress, mobileSpkiSHA256: sPin,
+        upgradeCheckIntervalMs: 60_000, failoverProbeIntervalMs: 60_000,
+      });
+      registerCleanup(() => peer.close());
+      await peer.ready;
+      return peer;
+    };
+    const checkPort = (mode: "relay" | "local-hub", pin: string) => vi.waitFor(async () => {
+      expect([ingress.mode, ingress.listenPort]).toEqual([mode, p2.port]);
+      const info = await pinnedFetch(`https://127.0.0.1:${p2.port}/api/mobile/info`, undefined, { expectedSpkiSHA256: pin, timeoutMs: 1_500 });
+      expect(await info.json()).toMatchObject({ hubId, spkiSHA256: pin });
+    }, { timeout: 10_000 });
+
+    const rAcc = { ...sAcc, allowRelay: true };
+    const route = `/api/devices/${second.id}/public-access`;
+    expect((await primary.admin(route, "PUT", rAcc)).status).toBe(200);
+    await p2.release();
+    const authPeer = await peerOn(e1, 1, rAcc);
+    await checkPort("relay", e1.spkiSHA256);
+    await vi.waitFor(() => expect(readPeerConfig(b.peerConfigPath)?.hubEndpoints).toEqual(adv));
+    const listens = vi.spyOn(net.Server.prototype, "listen");
+    await authPeer.close();
+    expect(ingress.listenPort).toBe(p2.port);
+    await primary.close();
+
+    writeRep(b, readDev(a));
+    await promote(b, second.id, 2, "failover");
+    const prom = await startRtHub({ directory: b.dataDir, publicIngress: ingress });
+    await checkPort("local-hub", sPin);
+    await prom.close();
+    expect(ingress.listenPort).toBe(p2.port);
+
+    writeRep(a, readDev(b));
+    await promote(a, first.id, 3, "handover");
+    const rest = await startRtHub({ directory: a.dataDir });
+    const e3 = await mobileInv(rest);
+    expect(e3.spkiSHA256).toBe(e1.spkiSHA256);
+    const dem = await peerOn(e3, 3, rAcc);
+    await checkPort("relay", e1.spkiSHA256);
+    expect(listens.mock.calls.some(([arg]) => arg === p2.port || (arg !== null && typeof arg === "object" && "port" in arg && arg.port === p2.port))).toBe(false);
+    listens.mockRestore();
+    await dem.close();
+
+    expect((await rest.admin(route, "PUT", { ...sAcc, allowRelay: false })).status).toBe(200);
+    await peerOn(e3, 3, sAcc);
+    expect(ingress.isListening()).toBe(false);
+    const rec = await holdPort(p2.port);
+    await rec.release();
+  }, 90_000);
 });

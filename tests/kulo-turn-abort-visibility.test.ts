@@ -1,59 +1,27 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import {
-  createModels,
-  fauxAssistantMessage,
-  fauxProvider,
-  type FauxResponseFactory,
-  type TranscriptContext,
-} from "@earendil-works/pi-ai";
-import { startKuloHubServer } from "@kulo/hub";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { fauxAssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import { dispatchClientCommand } from "../packages/hub/src/http/client-commands.js";
 import { buildMainBrainDeltaContext } from "../packages/hub/src/main-brain-delta-sync.js";
 import { selectOriginTurnControlInputs } from "../packages/hub/src/ticket-dispatch-plan.js";
 import { TurnAbortedEntry, buildTurnAbortedEntryDraft } from "../packages/hub/src/turn-aborted.js";
 import { KuloUserEntry } from "../packages/hub/src/ui-cards.js";
-import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
-import { openTestHub } from "./helpers/secure-hub.js";
-
-const cleanup: Array<() => void | Promise<void>> = [];
+import { createHubFixture, type ScriptedFn } from "./helpers/hub-harness.js";
+import { stubEnv, waitFor } from "./helpers/temp-env.js";
 
 beforeEach(() => {
   const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((file) =>
-    path.basename(String(file)) === ".env" ? false : exists(file),
-  );
-  for (const key of [
-    "KULO_AUTH_TOKEN",
-    "KULO_ENV_TOKENS",
-    "KULO_MODEL",
-    "KULO_DEFAULT_PROVIDER",
-    "KULO_API_KEY",
-    "OPENAI_API_KEY",
-    "KULO_HINDSIGHT_API_KEY",
-  ]) {
-    vi.stubEnv(key, "");
-  }
+  vi.spyOn(fs, "existsSync").mockImplementation((file) => (path.basename(String(file)) === ".env" ? false : exists(file)));
+  stubEnv({ KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "" });
 });
 
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
+afterEach(() => {
   vi.restoreAllMocks();
-  vi.unstubAllEnvs();
 });
 
-function gate() {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
-}
-
-async function waitForRelease(promise: Promise<void>, signal?: AbortSignal) {
+async function waitGate(promise: Promise<void>, signal?: AbortSignal) {
   if (signal?.aborted) return;
   await new Promise<void>((resolve) => {
     const done = () => {
@@ -65,256 +33,114 @@ async function waitForRelease(promise: Promise<void>, signal?: AbortSignal) {
   });
 }
 
-function orchestrator(context: TranscriptContext): boolean {
-  return Boolean(
-    context.tools?.some((tool) => tool.name === "kulo_dispatch") ||
-      context.messages.some(
-        (message) =>
-          message.role === "system" &&
-          "toolsAdded" in message &&
-          Array.isArray(message.toolsAdded) &&
-          message.toolsAdded.some((tool) => tool.name === "kulo_dispatch"),
-      ),
-  );
-}
+const openAbortHub = (orchestrator: ScriptedFn) =>
+  createHubFixture({
+    prefix: "kulo-abort-", enableLocalEnv: false, http: true,
+    scripted: { provider: "openai", models: [{ id: "abort-m", input: ["text", "image"] }], orchestrator, ambient: "t" },
+    config: { workerEnvIds: [], model: { defaultProvider: "openai", defaultModel: "abort-m", thinkingLevel: "off", apiKey: "", baseUrl: "http://127.0.0.1:9/v1" } },
+  });
 
-async function fixture(response: FauxResponseFactory) {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-turn-abort-"));
-  cleanup.push(() => fs.rmSync(stateDir, { recursive: true, force: true }));
-  const provider = fauxProvider({
-    provider: "openai",
-    models: [{ id: "abort-model", input: ["text", "image"] }],
-  });
-  provider.setResponses(Array.from({ length: 30 }, () => response));
-  const models = createModels();
-  models.setProvider(provider.provider);
-  const hub = await openTestHub({
-    models,
-    config: {
-      authToken: HUB_TEST_ADMIN_TOKEN,
-      stateDir,
-      identityDir: path.join(stateDir, "identity"),
-      enableLocalEnv: false,
-      workerEnvIds: [],
-      watchdogMinutes: 0,
-      memory: { enabled: false },
-      model: {
-        defaultProvider: "openai",
-        defaultModel: "abort-model",
-        thinkingLevel: "off",
-        apiKey: "",
-        baseUrl: "http://127.0.0.1:9/v1",
-      },
-    },
-  });
-  const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
-  let closed = false;
-  const close = async () => {
-    if (!closed) {
-      closed = true;
-      await server.close();
-      await hub.close();
-    }
-  };
-  cleanup.push(close);
-  return { hub, server, stateDir, close };
-}
+const waitText = (f: Awaited<ReturnType<typeof openAbortHub>>, needle: string) =>
+  waitFor(async () => {
+    const v = await f.hub.getTopicView("root", ctx);
+    return !v.live.busy && v.messages.some((m) => m.text.includes(needle)) ? v : undefined;
+  }, 6_000);
 
 describe("foreground turn abort visibility and context boundary", () => {
-  it("records a single TurnAbortedEntry on empty abort, exposes system_note + model context, separates device inputs, and still allows retry", async () => {
-    const firstTurn = gate();
-    const firstEntered = gate();
-    const contexts: TranscriptContext[] = [];
-    let routerCalls = 0;
-
-    const f = await fixture(async (context, options) => {
-      if (!orchestrator(context)) return fauxAssistantMessage("标题");
-      routerCalls += 1;
-      contexts.push(context);
-      if (routerCalls === 1) {
-        firstEntered.release();
-        await waitForRelease(firstTurn.promise, options?.signal);
+  it("records one TurnAbortedEntry on empty abort, exposes system_note/context, separates devices, and allows retry", async () => {
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const ctxs: TranscriptContext[] = [];
+    const f = await openAbortHub(async (c, call) => {
+      ctxs.push(c);
+      if (call.index === 0) {
+        entered.resolve();
+        await waitGate(gate.promise, call.options?.signal);
         return fauxAssistantMessage("", { stopReason: "aborted" });
       }
-      return fauxAssistantMessage("已看到上一轮被 Apple Watch 停止。");
+      return fauxAssistantMessage("saw Apple Watch abort");
     });
 
-    await f.hub.sendUserMessage("查询一下今天的天气。", {
-      requestId: "watch-voice-1",
-      source: { deviceId: "device-watch-1", name: "Apple Watch", kind: "watchos" },
-    });
-    await firstEntered.promise;
+    const watch = { deviceId: "dev-w1", name: "Apple Watch", kind: "watchos" as const };
+    await f.hub.sendUserMessage("weather?", { requestId: "w-1", source: watch });
+    await entered.promise;
+    await f.hub.abortForegroundTurn("root", ctx, undefined, undefined, watch);
+    await f.hub.abortForegroundTurn("root", ctx, undefined, undefined, watch);
 
-    await f.hub.abortForegroundTurn("root", BACKGROUND_CONTEXT, undefined, undefined, {
-      deviceId: "device-watch-1",
-      name: "Apple Watch",
-      kind: "watchos",
-    });
-    // Second duplicate abort when already idle must be a complete no-op (no duplicate system_note).
-    await f.hub.abortForegroundTurn("root", BACKGROUND_CONTEXT, undefined, undefined, {
-      deviceId: "device-watch-1",
-      name: "Apple Watch",
-      kind: "watchos",
-    });
+    const view = await f.hub.getTopicView("root", ctx);
+    expect([view.live.busy, view.messages.filter((m) => m.role === "system_note").map((n) => n.text)]).toEqual([false, ["已停止回复 · Apple Watch"]]);
 
-    const viewAfterAbort = await f.hub.getTopicView("root", BACKGROUND_CONTEXT);
-    expect(viewAfterAbort.live.busy).toBe(false);
-    const notesAfterAbort = viewAfterAbort.messages.filter((m) => m.role === "system_note");
-    expect(notesAfterAbort).toHaveLength(1);
-    expect(notesAfterAbort[0]?.text).toBe("已停止回复 · Apple Watch");
+    const retryIns = selectOriginTurnControlInputs((await f.hub.rootConversation.context(ctx)).entries);
+    expect([retryIns.length, KuloUserEntry.is(retryIns[0]!)]).toEqual([1, true]);
 
-    // Verify retryTurn right after abort still selects the original input and answers it!
-    const entriesAfterAbort = (await f.hub.rootConversation.context(BACKGROUND_CONTEXT)).entries;
-    const retryInputs = selectOriginTurnControlInputs(entriesAfterAbort);
-    expect(retryInputs).toHaveLength(1);
-    expect(KuloUserEntry.is(retryInputs[0]!)).toBe(true);
+    await f.hub.sendUserMessage("why?", { requestId: "mac-1", source: { deviceId: "dev-m1", name: "Macbook", kind: "computer" } });
+    await waitText(f, "Apple Watch abort");
 
-    // Now send a follow-up from a different device (Macbook) — just like the real incident.
-    await f.hub.sendUserMessage("为什么刚刚这条语音你没处理？", {
-      requestId: "mac-followup-1",
-      source: { deviceId: "device-mac-1", name: "Macbook", kind: "computer" },
-    });
-    await vi.waitFor(
-      async () => {
-        const view = await f.hub.getTopicView("root", BACKGROUND_CONTEXT);
-        expect(view.live.busy).toBe(false);
-        expect(view.messages.some((m) => m.text.includes("Apple Watch 停止"))).toBe(true);
-      },
-      { timeout: 6000, interval: 20 },
-    );
+    const modelTxt = JSON.stringify(ctxs[1]?.messages ?? []);
+    expect([modelTxt.includes("[KULO_TURN_ABORTED]"), modelTxt.includes("Apple Watch")]).toEqual([true, true]);
 
-    // Model context for the follow-up turn explicitly includes [KULO_TURN_ABORTED] with source Apple Watch.
-    const followupModelText = JSON.stringify(contexts[1]?.messages ?? []);
-    expect(followupModelText).toContain("[KULO_TURN_ABORTED]");
-    expect(followupModelText).toContain("Apple Watch");
-
-    // Origin turn control input scan stops at TurnAbortedEntry so the aborted Watch message never triggers device ambiguity with Macbook.
-    const entriesBeforeReply = (await f.hub.rootConversation.context(BACKGROUND_CONTEXT)).entries.filter(
-      (entry) => entry.kind !== "pi.assistant",
-    );
-    const macTurnInputs = selectOriginTurnControlInputs(entriesBeforeReply);
-    expect(macTurnInputs).toHaveLength(1);
-    expect((macTurnInputs[0]?.data as { requestId?: string })?.requestId).toBe("mac-followup-1");
+    const macIns = selectOriginTurnControlInputs((await f.hub.rootConversation.context(ctx)).entries.filter((e) => e.kind !== "pi.assistant"));
+    expect([macIns.length, (macIns[0]?.data as { requestId?: string })?.requestId]).toEqual([1, "mac-1"]);
   });
 
-  it("allows explicit chat.retry immediately after TurnAbortedEntry and does not append an abort note after natural completion", async () => {
-    const firstTurn = gate();
-    const firstEntered = gate();
-    let routerCalls = 0;
-
-    const f = await fixture(async (context, options) => {
-      if (!orchestrator(context)) return fauxAssistantMessage("标题");
-      routerCalls += 1;
-      if (routerCalls === 1) {
-        firstEntered.release();
-        await waitForRelease(firstTurn.promise, options?.signal);
+  it("allows explicit chat.retry after TurnAbortedEntry and skips note after natural completion", async () => {
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const f = await openAbortHub(async (_c, call) => {
+      if (call.index === 0) {
+        entered.resolve();
+        await waitGate(gate.promise, call.options?.signal);
         return fauxAssistantMessage("", { stopReason: "aborted" });
       }
-      return fauxAssistantMessage("重试后的天气结果：晴 22°C");
+      return fauxAssistantMessage("sunny 22C");
     });
 
-    await f.hub.sendUserMessage("查天气", { requestId: "retry-origin" });
-    await firstEntered.promise;
-    await f.hub.abortForegroundTurn("root", BACKGROUND_CONTEXT);
+    await f.hub.sendUserMessage("weather", { requestId: "r-orig" });
+    await entered.promise;
+    await f.hub.abortForegroundTurn("root", ctx);
 
-    const retried = await f.hub.retryTurn("root", "retry-after-abort", BACKGROUND_CONTEXT);
-    expect(retried).toEqual({ retried: true });
-
-    await vi.waitFor(
-      async () => {
-        const view = await f.hub.getTopicView("root", BACKGROUND_CONTEXT);
-        expect(view.live.busy).toBe(false);
-        expect(view.messages.some((m) => m.text.includes("重试后的天气结果"))).toBe(true);
-      },
-      { timeout: 6000, interval: 20 },
-    );
-
-    // Late abort after natural completion must not add another system_note.
-    await f.hub.abortForegroundTurn("root", BACKGROUND_CONTEXT);
-    const finalView = await f.hub.getTopicView("root", BACKGROUND_CONTEXT);
-    expect(finalView.messages.filter((m) => m.role === "system_note")).toHaveLength(1);
+    expect(await f.hub.retryTurn("root", "r-after", ctx)).toEqual({ retried: true });
+    await waitText(f, "sunny 22C");
+    await f.hub.abortForegroundTurn("root", ctx);
+    expect((await f.hub.getTopicView("root", ctx)).messages.filter((m) => m.role === "system_note")).toHaveLength(1);
   });
 
-  it("resolves verified companion Watch originDeviceId on chat.abort and ignores spoofed origins", async () => {
+  it("verifies companion Watch originDeviceId on chat.abort, rejects spoofs, and replays in ACP delta", async () => {
     const deliverClientMessage = vi.fn(async () => ({ topicId: "root" }));
-    const hub = {
-      isHandoverBarrierActive: false,
-      hasSubmittedRequest: vi.fn(async () => false),
-      deliverClientMessage,
-    };
+    const hub = { isHandoverBarrierActive: false, hasSubmittedRequest: vi.fn(async () => false), deliverClientMessage };
     const devices = {
       isLocalPrincipal: () => false,
-      isActivePairedPrincipal: (id: string) => id === "device-phone" || id === "device-watch",
+      isActivePairedPrincipal: (id: string) => id === "dev-phone" || id === "dev-watch",
       mobileIdentity: (id: string) =>
-        id === "device-watch"
-          ? { platform: "watchos" as const, companionDeviceId: "device-phone" }
-          : id === "device-other-watch"
-            ? { platform: "watchos" as const, companionDeviceId: "device-other-phone" }
-            : { platform: "ios" as const },
+        id === "dev-watch" ? { platform: "watchos" as const, companionDeviceId: "dev-phone" }
+        : id === "dev-other-w" ? { platform: "watchos" as const, companionDeviceId: "dev-other-p" }
+        : { platform: "ios" as const },
       chatMessageSource: (id: string) =>
-        id === "device-watch"
-          ? { deviceId: id, name: "Apple Watch", kind: "watchos" as const }
-          : id === "device-phone"
-            ? { deviceId: id, name: "iPhone", kind: "ios" as const }
-            : undefined,
+        id === "dev-watch" ? { deviceId: id, name: "Apple Watch", kind: "watchos" as const }
+        : id === "dev-phone" ? { deviceId: id, name: "iPhone", kind: "ios" as const }
+        : undefined,
     };
-    const session = {
-      principalId: "device-phone",
-      sourceDeviceKnown: true,
-      selectedTopic: "root",
-      selectTopic: vi.fn(),
-      syncState: vi.fn(),
-      onPresence: vi.fn(),
-    };
+    const sess = { principalId: "dev-phone", sourceDeviceKnown: true, selectedTopic: "root", selectTopic: vi.fn(), syncState: vi.fn(), onPresence: vi.fn() };
 
-    await dispatchClientCommand(hub, devices, session, {
-      type: "chat.abort",
-      topicId: "root",
-      requestId: "abort-from-watch",
-      originDeviceId: "device-watch",
-    });
+    await dispatchClientCommand(hub, devices, sess, { type: "chat.abort", topicId: "root", requestId: "ab-w", originDeviceId: "dev-watch" });
     expect(deliverClientMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ type: "chat.abort", originDeviceId: "device-watch" }),
-      "device-phone",
-      BACKGROUND_CONTEXT,
-      { deviceId: "device-watch", name: "Apple Watch", kind: "watchos" },
+      expect.objectContaining({ type: "chat.abort", originDeviceId: "dev-watch" }),
+      "dev-phone", ctx, { deviceId: "dev-watch", name: "Apple Watch", kind: "watchos" },
+    );
+    await dispatchClientCommand(hub, devices, sess, { type: "chat.abort", topicId: "root", requestId: "ab-s", originDeviceId: "dev-other-w" });
+    expect(deliverClientMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "chat.abort", originDeviceId: "dev-other-w" }),
+      "dev-phone", ctx, { deviceId: "dev-phone", name: "iPhone", kind: "ios" },
     );
 
-    // Spoofed origin belonging to a different companion phone falls back to the authenticated iPhone principal.
-    await dispatchClientCommand(hub, devices, session, {
-      type: "chat.abort",
-      topicId: "root",
-      requestId: "abort-spoofed",
-      originDeviceId: "device-other-watch",
-    });
-    expect(deliverClientMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ type: "chat.abort", originDeviceId: "device-other-watch" }),
-      "device-phone",
-      BACKGROUND_CONTEXT,
-      { deviceId: "device-phone", name: "iPhone", kind: "ios" },
-    );
-  });
-
-  it("includes TurnAbortedEntry in ACP main-brain delta replay context", () => {
-    const abortEntry = {
-      id: 2,
-      conversationId: 1,
-      ...buildTurnAbortedEntryDraft({
-        abortedAt: 1796365516903,
-        abortedTaskId: 10312,
-        source: { deviceId: "device-watch", name: "Apple Watch", kind: "watchos" },
-      }),
+    const abEntry = {
+      id: 2, conversationId: 1,
+      ...buildTurnAbortedEntryDraft({ abortedAt: 1796365516903, abortedTaskId: 10312, source: { deviceId: "dev-watch", name: "Apple Watch", kind: "watchos" } }),
     };
-    expect(TurnAbortedEntry.is(abortEntry as never)).toBe(true);
+    expect(TurnAbortedEntry.is(abEntry as never)).toBe(true);
     const delta = buildMainBrainDeltaContext({
-      orderedEntries: [abortEntry as never],
-      excludeEntryIds: new Set(),
-      queuedInputEntryIds: new Set(),
-      resetSession: false,
-      envs: [],
-      redact: (text) => text,
+      orderedEntries: [abEntry as never], excludeEntryIds: new Set(), queuedInputEntryIds: new Set(), resetSession: false, envs: [], redact: (t) => t,
     });
-    expect(delta.deltaPrefix).toContain("[KULO_TURN_ABORTED]");
-    expect(delta.deltaPrefix).toContain("Apple Watch");
+    expect([delta.deltaPrefix.includes("[KULO_TURN_ABORTED]"), delta.deltaPrefix.includes("Apple Watch")]).toEqual([true, true]);
   });
 });

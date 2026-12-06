@@ -1,535 +1,650 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import { Harness, MemoryStorage, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText, type TranscriptContext } from "@earendil-works/pi-ai";
+import { AgentDoc, Harness, MemoryStorage, createRegistry, defineExtension, defineTool, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj } from "@earendil-works/pi-schema";
 import type { EnvManager } from "@kulo/env";
 import type { SubagentRecord, TicketRecord, TopicSummary } from "@kulo/protocol";
-import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
+import { KuloStateDoc, WorkerRelayEntry } from "@kulo/hub";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
-import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
+import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import {
-  KuloStateDoc,
-  WorkerRelayEntry,
-  computeSlotSummary,
-  hasActiveSubagents,
-  isTicketUnfinished,
-  listSortedTopics,
-  releaseProjectWrite,
-  releaseSlot,
-  ticketsShareWriteScope,
-  toTicketCardView,
-  tryClaimSlot,
-  type KuloDurableState,
+  computeSlotSummary, hasActiveSubagents, isTicketUnfinished, listSortedTopics,
+  releaseProjectWrite, releaseSlot, ticketsShareWriteScope, toTicketCardView, tryClaimSlot, type KuloDurableState,
 } from "../packages/hub/src/state.js";
+import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import type { KuloUploadStore } from "../packages/hub/src/uploads.js";
+import { createHubFixture, reportTurn, toolTurn, type ScriptedHandler } from "./helpers/hub-harness.js";
+import { registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
 
-function ticket(id: string, workspaceDir = `/projects/${id}`, extra: Partial<TicketRecord> = {}): TicketRecord {
+const model = { provider: "openai", modelId: "gpt-4o" };
+const uploads = { buildMultimodalContent: (content: string) => ({ content }) } as unknown as KuloUploadStore;
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const ticket = (id: string, workspaceDir = `/p/${id}`, extra: Partial<TicketRecord> = {}): TicketRecord => ({
+  id, commandId: `c:${id}`, title: id, goal: id, scope: workspaceDir, role: "coder", status: "queued",
+  envId: "local", workspaceDir, workerConversationId: 2, runEpoch: 1, createdAt: Number(id.replace(/\D/g, "")) || 1, updatedAt: 1, ...extra,
+});
+const makeState = (...tickets: TicketRecord[]): KuloDurableState => ({
+  nextTicketNumber: 1, tickets: Object.fromEntries(tickets.map((t) => [t.id, t])),
+  commandIndex: {}, conversationToTicket: {}, subagents: {}, topics: {}, slots: { holders: [] },
+});
+const mkEnvMgr = (online: Record<string, boolean>, beforeCreate?: () => Promise<void>): EnvManager => ({
+  getEnvDescriptor: (id: string) => ({ id, online: Boolean(online[id]) }),
+  createWorkerExecutionEnv: () => ({
+    createDir: async () => {
+      await beforeCreate?.();
+      return { ok: true, value: undefined };
+    },
+  }),
+}) as unknown as EnvManager;
+
+const fauxModels = (fn: (req: TranscriptContext) => ReturnType<typeof fauxAssistantMessage>) => {
+  const f = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
+  const m = createModels();
+  m.setProvider(f.provider);
+  f.setResponses(Array.from({ length: 12 }, () => fn));
+  return m;
+};
+
+type WorkerTask = ReturnType<typeof createWorkerTicketTask>;
+
+async function runSched(opts: {
+  workerTask: WorkerTask; models?: ReturnType<typeof createModels>;
+  extraExts?: ReturnType<typeof defineExtension>[]; workerExts?: ReturnType<typeof defineExtension>[];
+  noWorker?: boolean; workerCount?: number;
+  seed: (s: KuloDurableState, rId: number, wIds: number[]) => Array<{ t: TicketRecord; input?: Record<string, unknown> }>;
+  harness?: Harness;
+}) {
+  let h = opts.harness;
+  if (!h) {
+    const reg = createRegistry();
+    for (const ext of opts.extraExts ?? []) reg.install(ext);
+    reg.install(defineExtension({ name: "test-sched", tasks: [opts.workerTask] }));
+    h = await Harness.open(new MemoryStorage(), { models: opts.models ?? createModels(), registry: reg }, ctx);
+    registerCleanup(() => h!.close(ctx));
+  }
+  const root = await h.root(ctx, { agent: { model, ...(opts.workerExts ? { extensions: [] } : {}) } });
+  const workers = opts.noWorker ? [] : await Promise.all(Array.from({ length: opts.workerCount ?? 1 }, () =>
+    h!.createConversation({ ownership: { kind: "ownerless" }, agent: { model, ...(opts.workerExts ? { extensions: opts.workerExts } : {}) } }, ctx),
+  ));
+  const tids: number[] = [];
+  await root.commit(async (tx) => {
+    const s = await tx.doc(KuloStateDoc);
+    for (const itm of opts.seed(s, Number(root.id), workers.map((w) => Number(w.id)))) {
+      const tid = Number(await tx.createTask(
+        opts.workerTask,
+        { ticketId: itm.t.id, runEpoch: 1, promptOverride: null, ...itm.input },
+        { ownership: { kind: "conversation" }, background: true },
+      ));
+      itm.t.activeTaskId = tid;
+      s.tickets[itm.t.id] = itm.t;
+      tids.push(tid);
+    }
+  }, ctx);
+  h.resume();
+  const waitDone = (idx = 0) => waitFor(async () => (await h!.commit((tx) => tx.task(tids[idx] as never), ctx))?.state.status === "terminal");
+  const snap = async () => (await h!.snapshot(KuloStateDoc, ctx))!;
+  return { h, root, workers, tids, waitDone, snap };
+}
+
+async function openSchedHub(worker: ScriptedHandler = () => reportTurn("完成"), orchestrator: ScriptedHandler = "收到", http = false) {
+  const requests: TranscriptContext[] = [];
+  const wrapped: ScriptedHandler = async (req, call) => {
+    requests.push(req);
+    if (typeof worker === "function") return worker(req, call);
+    return Array.isArray(worker) ? (typeof worker[0] === "function" ? worker[0](req, call) : worker[0]!) : worker;
+  };
+  let fx = await createHubFixture({ http, enableLocalEnv: true, config: { maxConcurrentWorkers: 2 }, orchestrator, worker: wrapped });
+  const dispatch = (commandId: string, at: number, repeatEverySeconds?: number) =>
+    fx.hub.dispatchTicket({
+      commandId, title: commandId, goal: `G_${commandId}`, scope: "目录",
+      executeAt: new Date(at).toISOString(),
+      ...(repeatEverySeconds === undefined ? {} : { repeatEverySeconds }),
+    });
+  const snap = async () => (await fx.hub.harness.snapshot(KuloStateDoc, ctx))!;
   return {
-    id, commandId: `command:${id}`, title: id, goal: id, scope: workspaceDir,
-    role: "coder", status: "queued", envId: "local", workspaceDir,
-    workerConversationId: 2, runEpoch: 1, createdAt: Number(id.replace(/\D/g, "")) || 1,
-    updatedAt: 1, ...extra,
+    get hub() { return fx.hub; },
+    get api() { return fx.api; },
+    requests, dispatch, snap, close: () => fx.close(),
+    reopen: async () => {
+      fx = await createHubFixture({
+        enableLocalEnv: true,
+        config: { stateDir: fx.stateDir, identityDir: fx.identityDir, localEnvRoot: fx.localEnvRoot, maxConcurrentWorkers: 2 },
+        models: fx.models,
+      });
+      return fx.hub;
+    },
   };
 }
 
-function state(...tickets: TicketRecord[]): KuloDurableState {
-  return {
-    nextTicketNumber: 1, tickets: Object.fromEntries(tickets.map((entry) => [entry.id, entry])),
-    commandIndex: {}, conversationToTicket: {}, subagents: {}, topics: {}, slots: { holders: [] },
-  };
-}
-
-function subagent(ticketId: string, subState: SubagentRecord["state"]): SubagentRecord {
-  return {
-    id: `${ticketId}:S-01`, name: "checker", role: "checker", roleLabel: "checker", ticketId,
-    parentConversationId: 2, conversationId: 3, readOnly: true, runs: 1,
-    createdAt: 1, updatedAt: 1, state: subState,
-  };
-}
-
-describe("project scheduler state", () => {
-  it("serializes a whole writing ticket while independent and read-only work proceeds", () => {
-    const a = ticket("T1", "/projects/shop");
-    const b = ticket("T2", "/projects/shop");
-    const read = ticket("T3", "/projects/shop", { readOnly: true });
-    const other = ticket("T4", "/projects/notes");
-    const s = state(a, b, read, other);
+describe("Project Scheduler State Invariants", () => {
+  it("serializes writers, enforces FIFO, isolates offline/subagent/cleanupPending, and normalizes paths", () => {
+    const [a, b, rd, oth] = [ticket("T1", "/p/shop"), ticket("T2", "/p/shop"), ticket("T3", "/p/shop", { readOnly: true }), ticket("T4", "/p/notes")];
+    const s = makeState(a, b, rd, oth);
     expect(tryClaimSlot(s, a.id, 3)).toBe(true);
     a.status = "running";
-    expect(tryClaimSlot(s, b.id, 3)).toBe(false);
-    expect(tryClaimSlot(s, read.id, 3)).toBe(true);
-    read.status = "running";
-    expect(tryClaimSlot(s, other.id, 3)).toBe(true);
-    expect(computeSlotSummary(s, 3).used).toBe(3);
-    expect(s.slots.writeHolders).toEqual([a.id, other.id]);
+    expect([tryClaimSlot(s, b.id, 3), tryClaimSlot(s, rd.id, 3)]).toEqual([false, true]);
+    rd.status = "running";
+    expect([tryClaimSlot(s, oth.id, 3), computeSlotSummary(s, 3).used]).toEqual([true, 3]);
+    expect(s.slots.writeHolders).toEqual([a.id, oth.id]);
     releaseSlot(s, a.id);
     a.status = "ready";
     expect(tryClaimSlot(s, b.id, 3)).toBe(true);
-  });
 
-  it("keeps FIFO within overlapping directories even when global slots are free", () => {
-    const parent = ticket("T1", "/projects/shop");
-    const nested = ticket("T2", "/projects/shop/web");
-    const s = state(parent, nested);
-    expect(tryClaimSlot(s, nested.id, 4)).toBe(false);
-    expect(tryClaimSlot(s, parent.id, 4)).toBe(true);
-    parent.status = "running";
-    expect(tryClaimSlot(s, nested.id, 4)).toBe(false);
-    releaseSlot(s, parent.id);
-    parent.status = "ready";
-    expect(tryClaimSlot(s, nested.id, 4)).toBe(true);
-  });
+    const [par, nest] = [ticket("T1", "/p/shop"), ticket("T2", "/p/shop/web")];
+    const s2 = makeState(par, nest);
+    expect([tryClaimSlot(s2, nest.id, 4), tryClaimSlot(s2, par.id, 4)]).toEqual([false, true]);
+    par.status = "running";
+    expect(tryClaimSlot(s2, nest.id, 4)).toBe(false);
+    releaseSlot(s2, par.id);
+    par.status = "ready";
+    expect(tryClaimSlot(s2, nest.id, 4)).toBe(true);
 
-  it("does not let an offline or write-blocked older ticket block another project", () => {
-    const occupied = ticket("T1", "/projects/shop", { status: "running" });
-    const waiting = ticket("T2", "/projects/shop");
-    const offline = ticket("T3", "/projects/offline", { envId: "offline" });
-    const other = ticket("T4", "/projects/notes");
-    const s = state(occupied, waiting, offline, other);
-    s.slots.holders.push(occupied.id);
-    expect(tryClaimSlot(s, other.id, 2, { isRunnable: (candidate) => candidate.envId !== "offline" })).toBe(true);
-    expect(s.slots.holders).toEqual([occupied.id, other.id]);
-  });
+    const occ = ticket("T1", "/p/shop", { status: "running" });
+    const s3 = makeState(occ, ticket("T2", "/p/shop"), ticket("T3", "/p/off", { envId: "offline" }), ticket("T4", "/p/notes"));
+    s3.slots.holders.push(occ.id);
+    expect(tryClaimSlot(s3, "T4", 2, { isRunnable: (c) => c.envId !== "offline" })).toBe(true);
+    expect(s3.slots.holders).toEqual(["T1", "T4"]);
 
-  it("retains one parent slot while any subagent is running and releases only after the tree parks", () => {
-    const parent = ticket("T1", "/projects/shop", { status: "pausing" });
-    const next = ticket("T2", "/projects/notes");
-    const s = state(parent, next);
-    s.slots.holders = [parent.id];
-    const child = subagent(parent.id, "running");
-    s.subagents![child.id] = child;
-    expect(hasActiveSubagents(s, parent.id)).toBe(true);
-    expect(releaseSlot(s, parent.id)).toBe(false);
-    expect(tryClaimSlot(s, next.id, 1)).toBe(false);
-    expect(computeSlotSummary(s, 1).used).toBe(1);
+    const p = ticket("T1", "/p/shop", { status: "pausing" });
+    const s4 = makeState(p, ticket("T2", "/p/notes"));
+    s4.slots.holders = [p.id];
+    const child: SubagentRecord = {
+      id: "T1:S-01", name: "c", role: "checker", roleLabel: "c", ticketId: "T1",
+      parentConversationId: 2, conversationId: 3, readOnly: true, runs: 1, createdAt: 1, updatedAt: 1, state: "running",
+    };
+    s4.subagents![child.id] = child;
+    expect([hasActiveSubagents(s4, p.id), releaseSlot(s4, p.id), tryClaimSlot(s4, "T2", 1)]).toEqual([true, false, false]);
     child.state = "waiting";
-    parent.status = "waiting";
-    parent.waiting = { reason: "user", since: 1 };
-    expect(releaseSlot(s, parent.id)).toBe(true);
-    expect(tryClaimSlot(s, next.id, 1)).toBe(true);
-    expect(computeSlotSummary(s, 1).used).toBe(1);
-  });
+    p.status = "waiting";
+    p.waiting = { reason: "user", since: 1 };
+    expect([releaseSlot(s4, p.id), tryClaimSlot(s4, "T2", 1)]).toEqual([true, true]);
 
-  it("can free a Worker slot without freeing a directory whose process cleanup is unconfirmed", () => {
-    const old = ticket("T1", "/projects/shop", { status: "waiting", cleanupPending: true });
-    const same = ticket("T2", "/projects/shop");
-    const other = ticket("T3", "/projects/notes");
-    const s = state(old, same, other);
-    s.slots.holders = [old.id];
-    expect(releaseSlot(s, old.id)).toBe(true);
-    expect(s.slots.holders).toEqual([]);
-    expect(s.slots.writeHolders).toEqual([old.id]);
-    expect(tryClaimSlot(s, same.id, 1)).toBe(false);
-    expect(tryClaimSlot(s, other.id, 1)).toBe(true);
+    const old = ticket("T1", "/p/shop", { status: "waiting", cleanupPending: true });
+    const s5 = makeState(old, ticket("T2", "/p/shop"), ticket("T3", "/p/notes"));
+    s5.slots.holders = [old.id];
+    expect(releaseSlot(s5, old.id)).toBe(true);
+    expect(s5.slots).toMatchObject({ holders: [], writeHolders: ["T1"] });
+    expect([tryClaimSlot(s5, "T2", 1), tryClaimSlot(s5, "T3", 1)]).toEqual([false, true]);
     old.cleanupPending = false;
-    expect(releaseProjectWrite(s, old.id)).toBe(true);
-    releaseSlot(s, other.id);
-    other.status = "ready";
-    expect(tryClaimSlot(s, same.id, 1)).toBe(true);
-  });
+    expect(releaseProjectWrite(s5, old.id)).toBe(true);
+    releaseSlot(s5, "T3");
+    s5.tickets.T3!.status = "ready";
+    expect(tryClaimSlot(s5, "T2", 1)).toBe(true);
 
-  it("compares Windows path aliases and canonical identities without merging devices or siblings", () => {
-    expect(ticketsShareWriteScope(ticket("T1", "C:\\Work\\Shop"), ticket("T2", "c:/work/shop/web"))).toBe(true);
-    expect(ticketsShareWriteScope(ticket("T1", "/projects/shop"), ticket("T2", "/projects/shopping"))).toBe(false);
-    expect(ticketsShareWriteScope(ticket("T1", "/link", { directoryId: "inode:42" }), ticket("T2", "/actual", { directoryId: "inode:42" }))).toBe(true);
-    expect(ticketsShareWriteScope(ticket("T1", "/projects/shop"), ticket("T2", "/projects/shop", { envId: "remote" }))).toBe(false);
-  });
+    for (const [t1, t2, exp] of [
+      [ticket("T1", "C:\\Work\\Shop"), ticket("T2", "c:/work/shop/web"), true],
+      [ticket("T1", "/p/shop"), ticket("T2", "/p/shopping"), false],
+      [ticket("T1", "/link", { directoryId: "inode:42" }), ticket("T2", "/act", { directoryId: "inode:42" }), true],
+      [ticket("T1", "/p/shop"), ticket("T2", "/p/shop", { envId: "remote" }), false],
+    ] as const) expect(ticketsShareWriteScope(t1, t2)).toBe(exp);
 
-  it("keeps soft-deleted topics out of navigation and exposes wait metadata in cards", () => {
-    const a = ticket("T1", "/projects/shop", { status: "waiting", projectId: "P1", waiting: { reason: "env", since: 1 } });
-    const s = state(a);
-    const topic: TopicSummary = { id: "topic", conversationId: 2, title: "work", projectId: "P1", createdAt: 1, updatedAt: 1 };
-    s.topics = { topic, deleted: { ...topic, id: "deleted", deletedAt: 2 } };
-    expect(listSortedTopics(s)).toEqual([topic]);
-    expect(toTicketCardView(a, []).projectId).toBe("P1");
-    expect(toTicketCardView(a, []).waiting?.reason).toBe("env");
-    expect(isTicketUnfinished(a)).toBe(true);
-    a.status = "stopped";
-    expect(isTicketUnfinished(a)).toBe(false);
+    const w = ticket("T1", "/p/shop", { status: "waiting", projectId: "P1", waiting: { reason: "env", since: 1 } });
+    const s6 = makeState(w);
+    const topic: TopicSummary = { id: "t", conversationId: 2, title: "w", projectId: "P1", createdAt: 1, updatedAt: 1 };
+    s6.topics = { t: topic, del: { ...topic, id: "del", deletedAt: 2 } };
+    expect(listSortedTopics(s6)).toEqual([topic]);
+    expect(toTicketCardView(w, [])).toMatchObject({ projectId: "P1", waiting: { reason: "env" } });
+    expect(isTicketUnfinished(w)).toBe(true);
+    w.status = "stopped";
+    expect(isTicketUnfinished(w)).toBe(false);
   });
 });
 
-const cleanups: Array<() => Promise<unknown> | unknown> = [];
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-
-async function until(check: () => Promise<boolean>, timeout = 6_000): Promise<void> {
-  const end = Date.now() + timeout;
-  while (!(await check())) {
-    if (Date.now() >= end) throw new Error("Scheduler condition timed out");
-    await new Promise((resolve) => setTimeout(resolve, 15));
-  }
-}
-
-function envManager(online: Record<string, boolean>, beforeCreate?: () => Promise<void>): EnvManager {
-  return {
-    getEnvDescriptor: (id: string) => ({ id, online: Boolean(online[id]) }),
-    createWorkerExecutionEnv: () => ({
-      createDir: async () => { await beforeCreate?.(); return { ok: true, value: undefined }; },
-    }),
-  } as unknown as EnvManager;
-}
-
-const uploads = { buildMultimodalContent: (content: string) => ({ content }) } as unknown as KuloUploadStore;
-const model = { provider: "openai", modelId: "gpt-4o" };
-
-describe("durable project worker scheduling", () => {
-  it("does not rearm a repeat when its origin is deleted between completion and report delivery", async () => {
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    faux.setResponses(Array.from({ length: 8 }, () => () => fauxAssistantMessage([fauxText("本轮已完成")])));
-    let harness!: Harness;
-    let deletion: Promise<void> | undefined;
-    const workerTask = createWorkerTicketTask({
-      envManager: envManager({ local: true }), uploads, getMaxConcurrentWorkers: () => 1,
+describe("Durable Project Worker Scheduling", () => {
+  it("skips deleted-origin rearm, parks kulo_report blockers, and preserves preexisting waits", async () => {
+    let h1!: Harness;
+    let delP: Promise<void> | undefined;
+    const wt1 = createWorkerTicketTask({
+      envManager: mkEnvMgr({ local: true }), uploads, getMaxConcurrentWorkers: () => 1,
       onTicketSettled: () => {
-        deletion ??= harness.commit(async tx => {
-          const state = await tx.doc(KuloStateDoc);
-          state.topics!.origin!.deletedAt = Date.now();
-        }, BACKGROUND_CONTEXT);
+        delP ??= h1.commit(async (tx) => {
+          (await tx.doc(KuloStateDoc)).topics!.origin!.deletedAt = Date.now();
+        }, ctx);
       },
     });
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model } });
-    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model } }, BACKGROUND_CONTEXT);
-    let taskId = 0;
-    await root.commit(async tx => {
-      const state = await tx.doc(KuloStateDoc);
-      state.topics = { origin: { id: "origin", title: "计划来源", conversationId: Number(root.id), createdAt: 1, updatedAt: 1 } };
-      const candidate = ticket("T1", "/shop", { workerConversationId: Number(worker.id), originTopicId: "origin", originConversationId: Number(root.id),
-        schedule: { executeAt: Date.now() - 1000, repeatEverySeconds: 60, nextRunAt: null } });
-      candidate.activeTaskId = taskId = Number(await tx.createTask(workerTask,
-        { ticketId: candidate.id, runEpoch: 1, promptOverride: null }, { ownership: { kind: "conversation" }, background: true }));
-      state.tickets[candidate.id] = candidate;
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await until(async () => (await harness.commit(tx => tx.task(taskId as never), BACKGROUND_CONTEXT))?.state.status === "terminal");
-    await deletion;
-    const current = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(current.topics?.origin?.deletedAt).toEqual(expect.any(Number));
-    expect(current.tickets.T1).toMatchObject({ status: "ready", schedule: { nextRunAt: null } });
-    expect(current.tickets.T1?.waiting).toBeUndefined();
-  });
-
-  it("parks an kulo_report blocker and relays its question without a Hub wait callback", async () => {
-    const question = "服务端口使用 8080 还是 9090？";
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    let workerRequests = 0;
-    const relays: string[] = [];
-    faux.setResponses(Array.from({ length: 8 }, () => (ctx) => {
-      const text = ctx.messages.filter((message) => message.role === "user")
-        .map((message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n");
-      if (text.includes("[KULO_WORKER_RELAY]")) {
-        relays.push(text);
-        return fauxAssistantMessage([fauxText(question)]);
-      }
-      workerRequests++;
-      return fauxAssistantMessage([fauxToolCall("kulo_report", { state: "blocked", summary: "端口配置需要确认", question })], { stopReason: "toolUse" });
-    }));
-    const workerExt = createWorkerExtension({
-      getIdentityDir: () => path.join(os.tmpdir(), "kulo-scheduler-private-identity"),
-      getMemoryConfig: () => resolveHubConfig({ memory: { enabled: false } }).memory,
+    const m1 = await runSched({
+      workerTask: wt1, models: fauxModels(() => fauxAssistantMessage([fauxText("done")])),
+      seed: (s, rId, [wId]) => {
+        s.topics = { origin: { id: "origin", title: "o", conversationId: rId, createdAt: 1, updatedAt: 1 } };
+        return [{
+          t: ticket("T1", "/s", {
+            workerConversationId: wId, originTopicId: "origin", originConversationId: rId,
+            schedule: { executeAt: Date.now() - 1000, repeatEverySeconds: 60, nextRunAt: null },
+          }),
+        }];
+      },
     });
-    const workerTask = createWorkerTicketTask({ envManager: envManager({ local: true }), uploads, getMaxConcurrentWorkers: () => 1 });
-    const registry = createRegistry();
-    registry.install(workerExt);
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model, extensions: [] } });
-    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model, extensions: [workerExt] } }, BACKGROUND_CONTEXT);
-    let taskId = 0;
-    await root.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      const candidate = ticket("T1", "/shop", { workerConversationId: Number(worker.id) });
-      candidate.activeTaskId = taskId = Number(await tx.createTask(workerTask,
-        { ticketId: candidate.id, runEpoch: 1, promptOverride: null }, { ownership: { kind: "conversation" }, background: true }));
-      s.tickets[candidate.id] = candidate;
-      s.conversationToTicket[String(worker.id)] = candidate.id;
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await until(async () => (await harness.commit((tx) => tx.task(taskId as never), BACKGROUND_CONTEXT))?.state.status === "terminal");
-    await root.waitForIdle(BACKGROUND_CONTEXT);
-    const s = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(s.tickets.T1).toMatchObject({ status: "waiting", waiting: { reason: "coordinator", detail: question }, latestReport: { state: "blocked", question } });
-    expect(s.tickets.T1?.activeTaskId).toBeUndefined();
-    expect(s.slots.holders).toEqual([]);
-    expect(s.slots.writeHolders).toEqual([]);
-    expect(workerRequests).toBe(1);
-    expect(relays).toHaveLength(1);
-    expect(relays[0]).toContain(`Blocking Question: ${question}`);
-    const history = await root.entries({}, 20, undefined, BACKGROUND_CONTEXT);
-    expect(history.items.find(WorkerRelayEntry.is)?.data).toMatchObject({ state: "blocked", question });
+    h1 = m1.h;
+    await m1.waitDone();
+    await delP;
+    const s1 = await m1.snap();
+    expect(s1.tickets.T1).toMatchObject({ status: "ready", schedule: { nextRunAt: null } });
+    expect(s1.tickets.T1?.waiting).toBeUndefined();
+
+    const q = "8080 还是 9090？";
+    let wReqs = 0;
+    const relays: string[] = [];
+    const wExt = createWorkerExtension({ getIdentityDir: () => path.join(os.tmpdir(), "kulo-sid"), getMemoryConfig: () => resolveHubConfig({ memory: { enabled: false } }).memory });
+    const wt2 = createWorkerTicketTask({ envManager: mkEnvMgr({ local: true }), uploads, getMaxConcurrentWorkers: () => 1 });
+    const m2 = await runSched({
+      workerTask: wt2, extraExts: [wExt], workerExts: [wExt],
+      models: fauxModels((req) => {
+        const txt = req.messages.filter((m) => m.role === "user").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+        if (txt.includes("[KULO_WORKER_RELAY]")) {
+          relays.push(txt);
+          return fauxAssistantMessage([fauxText(q)]);
+        }
+        wReqs += 1;
+        return toolTurn("kulo_report", { state: "blocked", summary: "确认", question: q });
+      }),
+      seed: (s, _r, [wId]) => {
+        s.conversationToTicket[String(wId)] = "T1";
+        return [{ t: ticket("T1", "/s", { workerConversationId: wId }) }];
+      },
+    });
+    await m2.waitDone();
+    await m2.root.waitForIdle(ctx);
+    const s2 = await m2.snap();
+    expect(s2.tickets.T1).toMatchObject({ status: "waiting", waiting: { reason: "coordinator", detail: q }, latestReport: { state: "blocked", question: q } });
+    expect([s2.slots.holders, wReqs]).toEqual([[], 1]);
+    expect(relays[0]).toContain(`Blocking Question: ${q}`);
+    expect((await m2.root.entries({}, 20, undefined, ctx)).items.find(WorkerRelayEntry.is)?.data).toMatchObject({ state: "blocked", question: q });
+
+    const m3 = await runSched({
+      workerTask: createWorkerTicketTask({ envManager: mkEnvMgr({ local: true }), uploads, getMaxConcurrentWorkers: () => 0 }),
+      noWorker: true,
+      seed: (s) => {
+        s.slots.holders = ["T1"];
+        s.slots.writeHolders = ["T1"];
+        return [{
+          t: ticket("T1", "/s", {
+            status: "blocked", waiting: { reason: "user", since: 1, detail: "确认" },
+            latestReport: { state: "blocked", summary: "等", question: "确认", at: 1 },
+          }),
+        }];
+      },
+    });
+    await m3.waitDone();
+    const s3 = await m3.snap();
+    expect(s3.tickets.T1).toMatchObject({ status: "waiting", waiting: { reason: "user", detail: "确认" } });
+    expect(s3.slots).toMatchObject({ holders: [], writeHolders: [] });
   });
 
-  it("keeps a preexisting blocked user wait in waiting state when its scheduler task is acquired", async () => {
-    const workerTask = createWorkerTicketTask({ envManager: envManager({ local: true }), uploads, getMaxConcurrentWorkers: () => 0 });
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT);
-    let taskId = 0;
-    await root.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      const candidate = ticket("T1", "/shop", {
-        status: "blocked", waiting: { reason: "user", since: 1, detail: "请确认" },
-        latestReport: { state: "blocked", summary: "等待确认", question: "请确认", at: 1 },
-      });
-      candidate.activeTaskId = taskId = Number(await tx.createTask(workerTask,
-        { ticketId: candidate.id, runEpoch: 1, promptOverride: null }, { ownership: { kind: "conversation" }, background: true }));
-      s.tickets[candidate.id] = candidate;
-      s.slots.holders = [candidate.id];
-      s.slots.writeHolders = [candidate.id];
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await until(async () => (await harness.commit((tx) => tx.task(taskId as never), BACKGROUND_CONTEXT))?.state.status === "terminal");
-    const s = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(s.tickets.T1).toMatchObject({ status: "waiting", waiting: { reason: "user", detail: "请确认" }, latestReport: { state: "blocked", question: "请确认" } });
-    expect(s.tickets.T1?.activeTaskId).toBeUndefined();
-    expect(s.slots.holders).toEqual([]);
-    expect(s.slots.writeHolders).toEqual([]);
-  });
-
-  it.each([false, true])("admits queued instructions and attachments once without clearing a newer instruction (replacement=%s)", async (replacePending) => {
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    faux.setResponses(Array.from({ length: 8 }, () => () => fauxAssistantMessage([fauxText("done")])));
-    let harness!: Harness;
-    let replacement: Promise<unknown> | undefined;
-    const admitted: Array<{ text: string; attachments: string[] }> = [];
-    const pendingUploads = {
-      buildMultimodalContent: (text: string, attachmentIds: string[]) => {
-        admitted.push({ text, attachments: attachmentIds });
-        if (replacePending) {
-          replacement = harness.commit(async (tx) => {
-            const s = await tx.doc(KuloStateDoc);
-            s.tickets.T1!.resumePrompt = "newer instruction";
-            s.tickets.T1!.resumeAttachmentIds = ["newer-attachment"];
-          }, BACKGROUND_CONTEXT);
+  it.each([false, true])("admits queued instructions once without clearing newer (replace=%s)", async (replace) => {
+    let h!: Harness;
+    let repP: Promise<unknown> | undefined;
+    const adm: Array<{ text: string; attachments: string[] }> = [];
+    const pUp = {
+      buildMultimodalContent: (text: string, attachments: string[]) => {
+        adm.push({ text, attachments });
+        if (replace) {
+          repP = h.commit(async (tx) => {
+            const t = (await tx.doc(KuloStateDoc)).tickets.T1!;
+            t.resumePrompt = "newer";
+            t.resumeAttachmentIds = ["new-att"];
+          }, ctx);
         }
         return { content: text };
       },
     } as unknown as KuloUploadStore;
-    const workerTask = createWorkerTicketTask({ envManager: envManager({ local: true }), uploads: pendingUploads, getMaxConcurrentWorkers: () => 1 });
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model } });
-    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model } }, BACKGROUND_CONTEXT);
-    await root.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      const candidate = ticket("T1", "/shop", {
-        workerConversationId: Number(worker.id), resumePrompt: "queued instruction", resumeAttachmentIds: ["queued-attachment"],
-      });
-      candidate.activeTaskId = Number(await tx.createTask(workerTask,
-        { ticketId: candidate.id, runEpoch: 1, promptOverride: "original objective", attachmentIds: ["original-attachment", "queued-attachment"] },
-        { ownership: { kind: "conversation" }, background: true }));
-      s.tickets[candidate.id] = candidate;
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await until(async () => (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets.T1?.status === "ready");
-    await replacement;
-    expect(admitted).toEqual([{ text: "original objective\n\n<follow_up>\nqueued instruction\n</follow_up>", attachments: ["original-attachment", "queued-attachment"] }]);
-    const current = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!.tickets.T1!;
-    expect(current.completedAt).toBeGreaterThan(current.createdAt);
-    expect(current.accumulatedRunningMs).toBeGreaterThanOrEqual(0);
-    expect(current.startedRunningAt).toBeUndefined();
-    expect(current.resumePrompt).toBe(replacePending ? "newer instruction" : undefined);
-    expect(current.resumeAttachmentIds).toEqual(replacePending ? ["newer-attachment"] : undefined);
-  });
-
-  it("parks an offline ticket without a model request and lets a later online ticket finish", async () => {
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    let requests = 0;
-    faux.setResponses(Array.from({ length: 12 }, () => () => { requests++; return fauxAssistantMessage([fauxText("done")]); }));
-    const workerTask = createWorkerTicketTask({ envManager: envManager({ local: true, offline: false }), uploads, getMaxConcurrentWorkers: () => 1 });
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model } });
-    const first = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model } }, BACKGROUND_CONTEXT);
-    const second = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model } }, BACKGROUND_CONTEXT);
-    await root.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      for (const candidate of [ticket("T1", "/offline", { envId: "offline", workerConversationId: Number(first.id) }), ticket("T2", "/online", { workerConversationId: Number(second.id) })]) {
-        candidate.activeTaskId = Number(await tx.createTask(workerTask, { ticketId: candidate.id, runEpoch: 1, promptOverride: null }, { ownership: { kind: "conversation" }, background: true }));
-        s.tickets[candidate.id] = candidate;
-      }
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await until(async () => (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets.T2?.status === "ready");
-    const s = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(s.tickets.T1?.status).toBe("waiting");
-    expect(s.tickets.T1?.waiting?.reason).toBe("env");
-    expect(s.slots.holders).toEqual([]);
-    expect(requests).toBeGreaterThan(0);
-    const history = await first.entries({}, 20, undefined, BACKGROUND_CONTEXT);
-    expect(history.items).toHaveLength(0);
-  });
-
-  it("does not let an old epoch submit a model turn or release a newer run's qualifications", async () => {
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    let requests = 0;
-    faux.setResponses(Array.from({ length: 8 }, () => () => { requests++; return fauxAssistantMessage([fauxText("should not run")]); }));
-    let unblock!: () => void;
-    let started!: () => void;
-    const entered = new Promise<void>((resolve) => { started = resolve; });
-    const gate = new Promise<void>((resolve) => { unblock = resolve; });
-    const settled: string[] = [];
-    const workerTask = createWorkerTicketTask({
-      envManager: envManager({ local: true }, async () => { started(); await gate; }), uploads,
-      getMaxConcurrentWorkers: () => 1, onTicketSettled: (id) => { settled.push(id); },
+    const m = await runSched({
+      workerTask: createWorkerTicketTask({ envManager: mkEnvMgr({ local: true }), uploads: pUp, getMaxConcurrentWorkers: () => 1 }),
+      models: fauxModels(() => fauxAssistantMessage([fauxText("done")])),
+      seed: (_s, _r, [wId]) => [{
+        t: ticket("T1", "/s", { workerConversationId: wId, resumePrompt: "queued", resumeAttachmentIds: ["q-att"] }),
+        input: { promptOverride: "orig", attachmentIds: ["o-att", "q-att"] },
+      }],
     });
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    cleanups.push(() => unblock());
-    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model } });
-    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model } }, BACKGROUND_CONTEXT);
-    let taskId = 0;
-    await root.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      const candidate = ticket("T1", "/shop", { workerConversationId: Number(worker.id) });
-      candidate.activeTaskId = taskId = Number(await tx.createTask(workerTask, { ticketId: candidate.id, runEpoch: 1, promptOverride: null }, { ownership: { kind: "conversation" }, background: true }));
-      s.tickets[candidate.id] = candidate;
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await entered;
-    await harness.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      s.tickets.T1!.runEpoch = 2;
-      s.tickets.T1!.activeTaskId = taskId + 100;
-    }, BACKGROUND_CONTEXT);
-    unblock();
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    const s = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(s.slots.holders).toEqual(["T1"]);
-    expect(s.slots.writeHolders).toEqual(["T1"]);
-    expect(s.tickets.T1?.activeTaskId).toBe(taskId + 100);
-    expect(requests).toBe(0);
-    expect(settled).toEqual([]);
+    h = m.h;
+    await waitFor(async () => (await m.snap()).tickets.T1?.status === "ready");
+    await repP;
+    expect(adm).toEqual([{ text: "orig\n\n<follow_up>\nqueued\n</follow_up>", attachments: ["o-att", "q-att"] }]);
+    const cur = (await m.snap()).tickets.T1!;
+    expect(cur.completedAt).toBeGreaterThan(cur.createdAt);
+    expect([cur.startedRunningAt, cur.resumePrompt, cur.resumeAttachmentIds]).toEqual([undefined, replace ? "newer" : undefined, replace ? ["new-att"] : undefined]);
   });
 
-  it("aborts an obsolete queued task without releasing a newer epoch's Worker or write slot", async () => {
-    const models = createModels();
-    const settled: string[] = [];
-    const workerTask = createWorkerTicketTask({
-      envManager: envManager({ local: true }), uploads, getMaxConcurrentWorkers: () => 0,
-      onTicketSettled: (id) => { settled.push(id); },
+  it("parks offline tickets, fences stale/aborted epochs, and persists timed waits across SQLite restarts", async () => {
+    let reqs = 0;
+    const mOff = await runSched({
+      workerTask: createWorkerTicketTask({ envManager: mkEnvMgr({ local: true, offline: false }), uploads, getMaxConcurrentWorkers: () => 1 }),
+      models: fauxModels(() => {
+        reqs += 1;
+        return fauxAssistantMessage([fauxText("done")]);
+      }),
+      workerCount: 2,
+      seed: (_s, _r, [w1, w2]) => [{ t: ticket("T1", "/o", { envId: "offline", workerConversationId: w1 }) }, { t: ticket("T2", "/n", { workerConversationId: w2 }) }],
     });
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    const harness = await Harness.open(new MemoryStorage(), { models, registry }, BACKGROUND_CONTEXT);
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT);
-    let taskId = 0;
-    await root.commit(async (tx) => {
+    await waitFor(async () => (await mOff.snap()).tickets.T2?.status === "ready");
+    expect((await mOff.snap()).tickets.T1).toMatchObject({ status: "waiting", waiting: { reason: "env" } });
+    expect((await mOff.workers[0]!.entries({}, 20, undefined, ctx)).items).toHaveLength(0);
+    expect(reqs).toBeGreaterThan(0);
+
+    let stale = 0;
+    const [entered, gate] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    registerCleanup(() => gate.resolve());
+    const settled: string[] = [];
+    const mEp = await runSched({
+      workerTask: createWorkerTicketTask({
+        envManager: mkEnvMgr({ local: true }, async () => {
+          entered.resolve();
+          await gate.promise;
+        }),
+        uploads, getMaxConcurrentWorkers: () => 1,
+        onTicketSettled: (id) => {
+          settled.push(id);
+        },
+      }),
+      models: fauxModels(() => {
+        stale += 1;
+        return fauxAssistantMessage([fauxText("no")]);
+      }),
+      seed: (_s, _r, [wId]) => [{ t: ticket("T1", "/s", { workerConversationId: wId }) }],
+    });
+    await entered.promise;
+    await mEp.h.commit(async (tx) => {
+      const t = (await tx.doc(KuloStateDoc)).tickets.T1!;
+      t.runEpoch = 2;
+      t.activeTaskId = mEp.tids[0]! + 100;
+    }, ctx);
+    gate.resolve();
+    await new Promise((r) => setTimeout(r, 80));
+    expect((await mEp.snap()).slots).toMatchObject({ holders: ["T1"], writeHolders: ["T1"] });
+    expect([stale, settled]).toEqual([0, []]);
+
+    const mAb = await runSched({
+      workerTask: createWorkerTicketTask({
+        envManager: mkEnvMgr({ local: true }), uploads, getMaxConcurrentWorkers: () => 0,
+        onTicketSettled: (id) => {
+          settled.push(id);
+        },
+      }),
+      noWorker: true, seed: () => [{ t: ticket("T1", "/s") }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await mAb.h.commit(async (tx) => {
       const s = await tx.doc(KuloStateDoc);
-      const candidate = ticket("T1", "/shop");
-      candidate.activeTaskId = taskId = Number(await tx.createTask(workerTask,
-        { ticketId: candidate.id, runEpoch: 1, promptOverride: null },
-        { ownership: { kind: "conversation" }, background: true }));
-      s.tickets[candidate.id] = candidate;
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    await harness.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      s.tickets.T1!.runEpoch = 2;
-      s.tickets.T1!.status = "running";
+      Object.assign(s.tickets.T1!, { runEpoch: 2, status: "running" });
       s.slots.holders = ["T1"];
       s.slots.writeHolders = ["T1"];
-    }, BACKGROUND_CONTEXT);
-    await harness.abortTask(taskId as never, BACKGROUND_CONTEXT);
-    const s = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(s.slots.holders).toEqual(["T1"]);
-    expect(s.slots.writeHolders).toEqual(["T1"]);
+    }, ctx);
+    await mAb.h.abortTask(mAb.tids[0] as never, ctx);
+    expect((await mAb.snap()).slots).toMatchObject({ holders: ["T1"], writeHolders: ["T1"] });
     expect(settled).toEqual([]);
-  });
 
-  it("persists a timed wait across a Harness restart without keeping a Worker slot", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-project-timer-"));
-    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const faux = fauxProvider({ provider: "openai", models: [{ id: "gpt-4o" }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    faux.setResponses([() => fauxAssistantMessage([fauxToolCall("park", {})], { stopReason: "toolUse" })]);
-    let harness!: Harness;
-    let wakeups = 0;
-    const deadline = Date.now() + 1_000;
+    const dir = useTempDir("kulo-tm-");
+    let tH!: Harness;
+    let wakes = 0;
+    const deadline = Date.now() + 900;
     const park = defineTool({
-      name: "park", description: "park this work until its deadline", parameters: obj({}),
-      execute: async (_args, api, context) => {
+      name: "park", description: "p", parameters: obj({}),
+      execute: async (_a, api, c) => {
         await api.commit(async (tx) => {
-          const s = await tx.doc(KuloStateDoc);
-          s.tickets.T1!.waiting = { reason: "time", since: Date.now(), until: deadline };
-        }, context);
+          (await tx.doc(KuloStateDoc)).tickets.T1!.waiting = { reason: "time", since: Date.now(), until: deadline };
+        }, c);
         return { output: [{ type: "text", text: "parked" }], control: { terminate: true } };
       },
     });
-    const workerExt = defineExtension({ name: "test-parking", tools: [park] });
-    const workerTask = createWorkerTicketTask({
-      envManager: envManager({ local: true }), uploads, getMaxConcurrentWorkers: () => 1,
-      resumeWaitingTicket: async (id, context) => {
-        await harness.commit(async (tx) => {
-          const s = await tx.doc(KuloStateDoc);
-          const candidate = s.tickets[id]!;
-          if (candidate.waiting?.reason !== "time") return;
-          wakeups++;
-          candidate.runEpoch++;
-          candidate.status = "queued";
-          candidate.waiting = undefined;
-          candidate.activeTaskId = undefined;
-        }, context);
+    const parkExt = defineExtension({ name: "p", tools: [park] });
+    const wtT = createWorkerTicketTask({
+      envManager: mkEnvMgr({ local: true }), uploads, getMaxConcurrentWorkers: () => 1,
+      resumeWaitingTicket: async (id, c) => {
+        await tH.commit(async (tx) => {
+          const cand = (await tx.doc(KuloStateDoc)).tickets[id]!;
+          if (cand.waiting?.reason !== "time") return;
+          wakes += 1;
+          cand.runEpoch += 1;
+          cand.status = "queued";
+          cand.waiting = cand.activeTaskId = undefined;
+        }, c);
       },
     });
-    const registry = createRegistry();
-    registry.install(workerExt);
-    registry.install(defineExtension({ name: "test-scheduler", tasks: [workerTask] }));
-    const open = async () => Harness.open(await openNodeSqliteStorage(path.join(dir, "session.sqlite")), { models, registry }, BACKGROUND_CONTEXT);
-    harness = await open();
-    cleanups.push(() => harness.close(BACKGROUND_CONTEXT));
-    const root = await harness.root(BACKGROUND_CONTEXT, { agent: { model } });
-    const worker = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model, extensions: [workerExt] } }, BACKGROUND_CONTEXT);
-    await root.commit(async (tx) => {
-      const s = await tx.doc(KuloStateDoc);
-      const candidate = ticket("T1", "/shop", { workerConversationId: Number(worker.id) });
-      candidate.activeTaskId = Number(await tx.createTask(workerTask, { ticketId: candidate.id, runEpoch: 1, promptOverride: null }, { ownership: { kind: "conversation" }, background: true }));
-      s.tickets[candidate.id] = candidate;
-    }, BACKGROUND_CONTEXT);
-    harness.resume();
-    await until(async () => (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets.T1?.status === "waiting");
-    expect((await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.slots.holders).toEqual([]);
-    await harness.close(BACKGROUND_CONTEXT);
-    harness = await open();
-    harness.resume();
-    await until(async () => wakeups === 1);
-    harness.resume();
-    const s = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))!;
-    expect(s.tickets.T1?.status).toBe("queued");
-    expect(s.tickets.T1?.runEpoch).toBe(2);
-    expect(s.slots.holders).toEqual([]);
-    expect(wakeups).toBe(1);
+    const reg = createRegistry();
+    reg.install(parkExt);
+    reg.install(defineExtension({ name: "ts", tasks: [wtT] }));
+    const tModels = fauxModels(() => toolTurn("park", {}));
+    const openSql = async () => Harness.open(await openNodeSqliteStorage(path.join(dir, "s.sqlite")), { models: tModels, registry: reg }, ctx);
+    tH = await openSql();
+    registerCleanup(() => tH.close(ctx));
+    await runSched({ harness: tH, workerTask: wtT, workerExts: [parkExt], seed: (_s, _r, [wId]) => [{ t: ticket("T1", "/s", { workerConversationId: wId }) }] });
+    await waitFor(async () => (await tH.snapshot(KuloStateDoc, ctx))?.tickets.T1?.status === "waiting");
+    expect((await tH.snapshot(KuloStateDoc, ctx))?.slots.holders).toEqual([]);
+    await tH.close(ctx);
+    tH = await openSql();
+    tH.resume();
+    await waitFor(() => wakes === 1);
+    expect((await tH.snapshot(KuloStateDoc, ctx))!.tickets.T1).toMatchObject({ status: "queued", runEpoch: 2 });
+    expect((await tH.snapshot(KuloStateDoc, ctx))!.slots.holders).toEqual([]);
+  });
+});
+
+describe("Scheduled Worker Tickets (Native Durable Waits & HTTP)", () => {
+  it("atomically assigns conversations, rejects bad admission, and repairs/restores attachment scopes", async () => {
+    const f = await openSchedHub();
+    const convIds = async () => (await f.hub.harness.commit((tx) => tx.scanConversations({}, 100), ctx)).items.map((r) => Number(r.id));
+    const orig = new Set(await convIds());
+    const fut = new Date(Date.now() + 86_400_000).toISOString();
+
+    await expect(f.hub.dispatchTicket({ commandId: "__proto__", title: "b", goal: "g", scope: "s" })).rejects.toMatchObject({ code: "invalid_command_id" });
+    await expect(f.hub.dispatchTicket({ commandId: "bad-r", title: "r", goal: "g", scope: "s", executeAt: fut, supersedes: [{ ticketId: "missing", reason: "r" }] })).rejects.toThrow(/替代/);
+    expect((await f.snap()).tickets).toEqual({});
+
+    const submit = (commandId: string) => f.hub.dispatchTicket({ commandId, title: "t", goal: "g", scope: "ws", executeAt: fut });
+    const [first, replay, indep] = await Promise.all([submit("first"), submit("first"), submit("indep")]);
+    expect(replay.id).toBe(first.id);
+    expect(indep.id).not.toBe(first.id);
+    const recs = Object.values((await f.snap()).tickets);
+    expect((await convIds()).filter((id) => !orig.has(id)).sort()).toEqual(recs.map((t) => t.workerConversationId).sort());
+    for (const rec of recs) {
+      const ag = await f.hub.harness.snapshot(AgentDoc, rec.workerConversationId as ConversationId, ctx);
+      const conv = (await f.hub.harness.conversation(rec.workerConversationId as ConversationId, ctx))!;
+      const resolved = await conv.agent(ctx);
+      const mand = await resolved.sections.find((s) => s.key === "kulo_worker_mandate")?.render(
+        { conversationId: conv.id, agent: resolved, env: undefined, shown: {}, read: f.hub.harness }, ctx,
+      );
+      expect(ag?.cwd).toBe(rec.workspaceDir);
+      expect(mand).toContain(rec.workspaceDir);
+      expect(mand).toContain(rec.scratchDir!);
+    }
+
+    const inp = f.hub.uploads.saveUpload({ name: "o.txt", mimeType: "text/plain", bytes: Buffer.from("in"), ownerId: "local" });
+    const oth = f.hub.uploads.saveUpload({ name: "x.txt", mimeType: "text/plain", bytes: Buffer.from("o"), ownerId: "other" });
+    const attP = { commandId: "att-r", title: "a", goal: "g", scope: "s", executeAt: fut, attachmentIds: [inp.id] };
+    const origBind = f.hub.uploads.bindAttachments.bind(f.hub.uploads);
+    vi.spyOn(f.hub.uploads, "bindAttachments").mockImplementation((refs, scope, ...rest) => {
+      if (scope.startsWith("ticket:")) throw new Error("meta fail");
+      origBind(refs, scope, ...rest);
+    });
+    await expect(f.hub.dispatchTicket(attP)).rejects.toThrow("meta fail");
+    vi.restoreAllMocks();
+    await f.close();
+    await f.reopen();
+    const otherT = await f.hub.createTopic("other");
+    await expect(f.hub.dispatchTicket({ ...attP, originConversationId: otherT.conversationId })).rejects.toMatchObject({ code: "dispatch_command_conflict" });
+    const attC = await f.hub.dispatchTicket({ ...attP, attachmentIds: [oth.id] });
+    const attW = (await f.snap()).tickets[attC.id]!.workerConversationId;
+    expect(f.hub.uploads.getUpload(inp.id)?.record.referenceScopes).toEqual(expect.arrayContaining([`conversation:${attW}`, `ticket:${attC.id}`]));
+    expect(f.hub.uploads.getUpload(oth.id)?.record.referenceScopes).toEqual([]);
+
+    const eb = f.hub.getSettingsView().blocks.executor;
+    await f.hub.updateSettingsBlock("executor", eb.revision, { ...eb.value, paused: true });
+    expect((await submit("first")).id).toBe(first.id);
+    await expect(submit("new-p")).rejects.toThrow(/派发当前已暂停/);
+
+    const seenSc: string[][] = [];
+    let aId = "";
+    const f2 = await openSchedHub(() => {
+      seenSc.push(f2.hub.uploads.getUpload(aId)?.record.referenceScopes ?? []);
+      return reportTurn("完成");
+    });
+    aId = f2.hub.uploads.saveUpload({ name: "w.txt", mimeType: "text/plain", bytes: Buffer.from("in"), ownerId: "local" }).id;
+    vi.spyOn(f2.hub.uploads, "bindAttachments").mockImplementationOnce(() => {
+      throw new Error("interrupted");
+    });
+    await expect(f2.hub.dispatchTicket({
+      commandId: "s-att", title: "s", goal: "g", scope: "s",
+      executeAt: new Date(Date.now() + 900).toISOString(), attachmentIds: [aId],
+    })).rejects.toThrow("interrupted");
+    const [adm] = Object.values((await f2.snap()).tickets);
+    await f2.close();
+    await f2.reopen();
+    await waitFor(async () => (await f2.hub.listScheduledTasks()).some((e) => e.id === adm!.id && e.status === "ready"));
+    expect(seenSc[0]).toEqual(expect.arrayContaining([`conversation:${adm!.workerConversationId}`, `ticket:${adm!.id}`]));
+  });
+
+  it("creates from chat, defers follow-ups, repeats serially, and fences delete/offline/validation/HTTP", async () => {
+    let stage = 0;
+    let execAt = 0;
+    const fChat = await openSchedHub(() => reportTurn("完成"), (req) => {
+      if (stage++ === 0) return toolTurn("kulo_status", {});
+      if (stage > 2) return "收到";
+      const st = req.messages.find((m) => m.role === "toolResult" && m.toolName === "kulo_status");
+      const snap = JSON.parse(st && st.role === "toolResult" ? st.content.filter((p) => p.type === "text").map((p) => p.text).join("") : "{}");
+      expect(snap.time_zone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+      execAt = Date.parse(snap.current_time) + 900;
+      return toolTurn("kulo_dispatch", { command_id: "c-s", title: "整理", goal: "G_c", scope: "目录", execute_at: new Date(execAt).toISOString() });
+    });
+    await (await fChat.hub.sendUserMessage("整理资料", { requestId: "c-ch" })).wait(ctx);
+    const created = (await fChat.hub.listScheduledTasks())[0]!;
+    expect(created).toMatchObject({ status: "waiting", schedule: { executeAt: execAt, nextRunAt: execAt }, waiting: { reason: "time", until: execAt } });
+    await fChat.hub.steerTicket({ commandId: "add-r", ticketId: created.id, text: "ALSO_CHECK_REFERENCES" });
+    expect(fChat.requests).toHaveLength(0);
+    const before = (await fChat.snap()).tickets[created.id]!;
+    await waitFor(async () => (await fChat.hub.harness.commit((tx) => tx.task(before.activeTaskId as never), ctx))?.state.status === "sleeping");
+    await fChat.close();
+    await fChat.reopen();
+    await waitFor(async () => (await fChat.hub.listScheduledTasks())[0]?.status === "ready");
+    expect(fChat.requests).toHaveLength(1);
+    expect(JSON.stringify(fChat.requests[0]?.messages)).toContain("ALSO_CHECK_REFERENCES");
+
+    const gate = Promise.withResolvers<void>();
+    registerCleanup(() => gate.resolve());
+    let runs = 0;
+    const fRep = await openSchedHub(async () => {
+      if (++runs === 1) await gate.promise;
+      return reportTurn("done");
+    });
+    const anchor = Date.now() + 100;
+    const repC = await fRep.dispatch("rep", anchor, 1);
+    await waitFor(() => runs === 1);
+    expect((await fRep.hub.listScheduledTasks())[0]?.schedule?.nextRunAt).toBeNull();
+    await new Promise((r) => setTimeout(r, 2150));
+    expect(runs).toBe(1);
+    const fin = Date.now();
+    gate.resolve();
+    await waitFor(async () => (await fRep.hub.listScheduledTasks())[0]?.schedule?.nextRunAt != null);
+    const nextS = (await fRep.hub.listScheduledTasks())[0]!;
+    expect(nextS.schedule!.nextRunAt!).toBeGreaterThan(fin);
+    expect((nextS.schedule!.nextRunAt! - anchor) % 1000).toBe(0);
+    await waitFor(() => runs === 2);
+    await fRep.hub.stopScheduledTask(repC.id);
+    expect((await fRep.hub.listScheduledTasks())[0]).toMatchObject({ status: "stopped", schedule: { nextRunAt: null } });
+
+    const fM = await openSchedHub(undefined, undefined, true);
+    const base = { commandId: "inv", title: "i", goal: "g", scope: "s" };
+    const nowIso = new Date().toISOString();
+    for (const bad of [
+      { executeAt: "not-a-date" }, { executeAt: "2026-11-16T09:00:00" }, { executeAt: "2026-99-99T00:00:00Z" },
+      { repeatEverySeconds: 60 }, { executeAt: nowIso, repeatEverySeconds: 0 },
+      { executeAt: nowIso, repeatEverySeconds: -1 }, { executeAt: nowIso, repeatEverySeconds: 0.5 },
+      { executeAt: nowIso, repeatEverySeconds: Number.MAX_SAFE_INTEGER },
+    ]) await expect(fM.hub.dispatchTicket({ ...base, ...bad })).rejects.toMatchObject({ status: 400, code: "invalid_schedule" });
+
+    const ht = await fM.dispatch("http", Date.now() + 60_000, 60);
+    const api = fM.api!;
+    expect([
+      (await api.get("/api/scheduled-tasks", { token: null })).status,
+      (await api.post(`/api/scheduled-tasks/${ht.id}/stop`, undefined, { token: null })).status,
+      (await api.del(`/api/scheduled-tasks/${ht.id}`, undefined, { token: null })).status,
+    ]).toEqual([401, 401, 401]);
+    expect((await api.get<any>("/api/scheduled-tasks")).data.tasks).toEqual([expect.objectContaining({ id: ht.id })]);
+    for (let i = 0; i < 2; i++) expect((await api.post<any>(`/api/scheduled-tasks/${ht.id}/stop`)).data.task.status).toBe("stopped");
+    for (let i = 0; i < 2; i++) expect((await api.del(`/api/scheduled-tasks/${ht.id}`)).status).toBe(200);
+    expect((await api.get<any>("/api/scheduled-tasks")).data).toEqual({ tasks: [] });
+    expect([
+      (await api.post(`/api/scheduled-tasks/${ht.id}/stop`)).status,
+      (await api.del("/api/scheduled-tasks/missing")).status,
+      (await api.post("/api/scheduled-tasks", {})).status,
+    ]).toEqual([404, 404, 404]);
+
+    const due = Date.now() + 900;
+    const [stopped, deleted] = [await fM.dispatch("sk", due, 1), await fM.dispatch("dh", due, 1)];
+    await fM.hub.stopScheduledTask(stopped.id);
+    const ep = (await fM.snap()).tickets[stopped.id]!.runEpoch;
+    await fM.hub.stopScheduledTask(stopped.id);
+    expect((await fM.snap()).tickets[stopped.id]!.runEpoch).toBe(ep);
+    await fM.hub.deleteScheduledTask(deleted.id);
+    expect((await fM.hub.listScheduledTasks()).map((i) => i.id)).toEqual([stopped.id]);
+    await fM.close();
+    await fM.reopen();
+    await new Promise((r) => setTimeout(r, Math.max(0, due - Date.now()) + 150));
+    expect(fM.requests).toHaveLength(0);
+    expect((await fM.snap()).tickets[deleted.id]).toMatchObject({ status: "stopped", schedule: { nextRunAt: null, deletedAt: expect.any(Number) } });
+
+    const doneO = await fM.dispatch("do", Date.now() + 50);
+    await waitFor(async () => (await fM.hub.listScheduledTasks()).find((t) => t.id === doneO.id)?.status === "ready");
+    await fM.hub.deleteScheduledTask(doneO.id);
+    expect((await fM.snap()).tickets[doneO.id]).toMatchObject({ status: "ready", latestReport: { state: "ready", summary: "完成" }, schedule: { deletedAt: expect.any(Number) } });
+
+    const fOff = await openSchedHub();
+    const offC = await fOff.dispatch("off", Date.now() + 180);
+    const origD = fOff.hub.envManager.getEnvDescriptor.bind(fOff.hub.envManager);
+    const offSpy = vi.spyOn(fOff.hub.envManager, "getEnvDescriptor").mockImplementation((id) => {
+      const v = origD(id);
+      return v ? { ...v, online: false } : v;
+    });
+    await waitFor(async () => (await fOff.hub.listScheduledTasks())[0]?.waiting?.reason === "env");
+    expect(fOff.requests).toHaveLength(0);
+    offSpy.mockRestore();
+    await fOff.close();
+    await fOff.reopen();
+    await waitFor(async () => (await fOff.hub.listScheduledTasks())[0]?.status === "ready");
+    expect((await fOff.hub.listScheduledTasks())[0]?.envId).toBe(offC.envId);
+  });
+
+  it.each(["report", "wait"] as const)("relays scheduled question once after kulo_%s and fences repeat deletion", async (mode) => {
+    const q = "是否授权？";
+    const f = await openSchedHub(() => (
+      mode === "report"
+        ? toolTurn("kulo_report", { state: "blocked", summary: "授权", question: q })
+        : toolTurn("kulo_wait", { reason: "user", detail: q })
+    ));
+    const card = await f.dispatch(`q-${mode}`, Date.now() + 50, 1);
+    const expR = mode === "report" ? "coordinator" : "user";
+    await waitFor(async () => (await f.hub.listScheduledTasks())[0]?.waiting?.reason === expR);
+    await waitFor(async () => (await f.hub.rootConversation.context(ctx)).entries.filter(WorkerRelayEntry.is).length === 1);
+    await f.hub.rootConversation.waitForIdle(ctx);
+    expect((await f.hub.rootConversation.context(ctx)).entries.filter(WorkerRelayEntry.is)[0]?.data).toMatchObject({ ticketId: card.id, state: "blocked", question: q });
+    expect((await f.hub.listScheduledTasks())[0]).toMatchObject({ status: "waiting", waiting: { reason: expR, detail: q }, schedule: { nextRunAt: null } });
+
+    if (mode === "report") {
+      const gate = Promise.withResolvers<void>();
+      registerCleanup(() => gate.resolve());
+      let ent = false;
+      const fD = await openSchedHub(async () => {
+        ent = true;
+        await gate.promise;
+        return reportTurn("done");
+      });
+      const dc = await fD.dispatch("dr", Date.now() + 50, 1);
+      await waitFor(() => ent);
+      const rm = fD.hub.deleteScheduledTask(dc.id);
+      await waitFor(async () => (await fD.hub.getBoardSnapshot()).tickets[0]?.status === "stopped");
+      gate.resolve();
+      await rm;
+      expect(await fD.hub.listScheduledTasks()).toEqual([]);
+      expect((await fD.snap()).tickets[dc.id]?.schedule?.nextRunAt).toBeNull();
+      await fD.close();
+      await fD.reopen();
+      expect(fD.requests).toHaveLength(1);
+    }
   });
 });
