@@ -6,220 +6,86 @@ import path from "node:path";
 import type { LoadedUpload, StoredUploadRecord } from "./uploads.js";
 
 const require = createRequire(import.meta.url);
-
 export const THUMBNAIL_VERSION = 2;
 const THUMB_MAX_EDGE = 960;
-const THUMB_MIN_BYPASS_BYTES = 150 * 1024;
-const MAX_SOURCE_DIMENSION = 16_384;
-const MAX_SOURCE_PIXELS = 64_000_000;
-const MAX_THUMB_BYTES = 2 * 1024 * 1024;
-const MAX_STDERR_BYTES = 16 * 1024;
-const FFMPEG_MAX_ALLOC = "268435456";
-const FFMPEG_MAX_PIXELS = "67108864";
-const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_MAX_CONCURRENCY = 2;
-const DEFAULT_MAX_QUEUED = 16;
-const DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024;
-const DEFAULT_TARGET_CACHE_BYTES = 192 * 1024 * 1024;
-const MAX_SKIPPED_ENTRIES = 512;
-const DEFAULT_STALE_TMP_AGE_MS = 5 * 60_000;
-const DEFAULT_HOT_FILE_PROTECT_MS = 60_000;
-const PRUNE_EVERY_WRITES = 32;
-const MAX_PNG_CHUNKS_TO_SCAN = 64;
-
+const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const THUMB_FILE_RE = /^(att_[a-z0-9_]{6,48})-[a-f0-9]{16}\.v(\d+)\.webp$/;
-const SUPPORTED_DEMUXERS: Readonly<Record<string, string>> = {
-  "image/png": "png_pipe",
-  "image/jpeg": "jpeg_pipe",
-  "image/webp": "webp_pipe",
-};
-const ALLOWED_CHILD_ENV_KEYS = ["LANG", "LC_ALL", "LC_CTYPE", "PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot"] as const;
+const DEMUXERS: Readonly<Record<string, string>> = { "image/png": "png_pipe", "image/jpeg": "jpeg_pipe", "image/webp": "webp_pipe" };
+const CHILD_ENV_KEYS = ["LANG", "LC_ALL", "LC_CTYPE", "PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot"] as const;
 
-export interface ThumbnailHit {
-  filePath: string;
-  size: number;
-  etag: string;
-  mimeType: "image/webp";
-}
-
+export interface ThumbnailHit { filePath: string; size: number; etag: string; mimeType: "image/webp" }
 export interface MediaThumbnailCacheOptions {
-  dir: string;
-  uploadsDir: string;
-  ffmpegPath?: string;
-  maxConcurrency?: number;
-  maxQueued?: number;
-  maxCacheBytes?: number;
-  targetCacheBytes?: number;
-  timeoutMs?: number;
-  staleTmpAgeMs?: number;
-  hotFileProtectMs?: number;
-  now?: () => number;
+  dir: string; uploadsDir: string; ffmpegPath?: string; maxConcurrency?: number; maxQueued?: number;
+  maxCacheBytes?: number; targetCacheBytes?: number; timeoutMs?: number; staleTmpAgeMs?: number; hotFileProtectMs?: number; now?: () => number;
 }
-
-type TranscodeOutcome =
-  | { kind: "ok"; bytes: Buffer }
-  | { kind: "deterministic_fail" }
-  | { kind: "transient_fail" }
-  | { kind: "encoder_missing" };
-
-function minimalChildEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const key of ALLOWED_CHILD_ENV_KEYS) {
-    const value = process.env[key];
-    if (value) env[key] = value;
-  }
-  return env;
-}
-
-function resolveBundledFfmpeg(): string | null {
-  try {
-    const pkgPath = require.resolve("ffmpeg-static/package.json");
-    return path.join(path.dirname(pkgPath), process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
-  } catch {
-    return null;
-  }
-}
+type TranscodeOutcome = { kind: "ok"; bytes: Buffer } | { kind: "deterministic_fail" | "transient_fail" | "encoder_missing" };
 
 export function isValidWebpHeader(head: Buffer, totalFileSize: number): boolean {
-  if (head.length < 20 || !Number.isSafeInteger(totalFileSize) || totalFileSize < 20 || totalFileSize % 2 !== 0) {
-    return false;
-  }
-  if (head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WEBP") {
-    return false;
-  }
-  const riffSize = head.readUInt32LE(4);
+  if (head.length < 20 || !Number.isSafeInteger(totalFileSize) || totalFileSize < 20 || (totalFileSize & 1) !== 0) return false;
+  if (head.toString("ascii", 0, 4) !== "RIFF" || head.toString("ascii", 8, 12) !== "WEBP") return false;
+  const riffSize = head.readUInt32LE(4), fourcc = head.toString("ascii", 12, 16), chunkSize = head.readUInt32LE(16);
   if (riffSize < 12 || riffSize !== totalFileSize - 8) return false;
-  const fourcc = head.toString("ascii", 12, 16);
-  const chunkSize = head.readUInt32LE(16);
   if (fourcc === "VP8X") return chunkSize === 10 && totalFileSize >= 38;
-  if (fourcc !== "VP8 " && fourcc !== "VP8L") return false;
-  if (chunkSize <= 0) return false;
-  const paddedEnd = 20 + chunkSize + (chunkSize & 1);
-  return paddedEnd <= totalFileSize;
+  return (fourcc === "VP8 " || fourcc === "VP8L") && chunkSize > 0 && 20 + chunkSize + (chunkSize & 1) <= totalFileSize;
 }
 
 export function isValidWebp(bytes: Buffer): boolean {
   if (!isValidWebpHeader(bytes, bytes.length)) return false;
-  let offset = 12;
-  let hasBitstream = false;
-  while (offset < bytes.length) {
-    if (offset + 8 > bytes.length) return false;
-    const chunkId = bytes.toString("ascii", offset, offset + 4);
-    const chunkSize = bytes.readUInt32LE(offset + 4);
-    const next = offset + 8 + chunkSize + (chunkSize & 1);
-    if (chunkSize <= 0 || next > bytes.length || next <= offset) return false;
-    if (chunkId === "VP8 " || chunkId === "VP8L") hasBitstream = true;
-    offset = next;
+  let off = 12, hasBits = false;
+  while (off < bytes.length) {
+    if (off + 8 > bytes.length) return false;
+    const id = bytes.toString("ascii", off, off + 4), len = bytes.readUInt32LE(off + 4), next = off + 8 + len + (len & 1);
+    if (len <= 0 || next > bytes.length || next <= off) return false;
+    if (id === "VP8 " || id === "VP8L") hasBits = true;
+    off = next;
   }
-  return offset === bytes.length && hasBitstream;
+  return off === bytes.length && hasBits;
 }
 
-function digestPrefix16(record: StoredUploadRecord): string {
-  if (record.sha256) return record.sha256.slice(0, 16);
-  return crypto.createHash("sha256").update(`${record.id}:${record.size}`).digest("hex").slice(0, 16);
+const cacheKeyFor = (r: StoredUploadRecord) => `${r.id}-${(r.sha256 ?? crypto.createHash("sha256").update(`${r.id}:${r.size}`).digest("hex")).slice(0, 16)}`;
+const etagFor = (r: StoredUploadRecord) => `"thumb-v${THUMBNAIL_VERSION}-${r.sha256 ?? `${r.id}-${r.size}`}"`;
+
+function isStaticBypass(r: StoredUploadRecord): boolean {
+  if (r.kind !== "image" || !Object.hasOwn(DEMUXERS, r.mimeType)) return true;
+  if (r.width === undefined || r.height === undefined) return false;
+  return (r.size <= 150 * 1024 && r.width <= THUMB_MAX_EDGE && r.height <= THUMB_MAX_EDGE) ||
+    r.width > 16_384 || r.height > 16_384 || r.width * r.height > 64_000_000;
 }
 
-function cacheKeyFor(record: StoredUploadRecord): string {
-  return `${record.id}-${digestPrefix16(record)}`;
-}
-
-function fileNameFor(record: StoredUploadRecord): string {
-  return `${cacheKeyFor(record)}.v${THUMBNAIL_VERSION}.webp`;
-}
-
-function etagFor(record: StoredUploadRecord): string {
-  return `"thumb-v${THUMBNAIL_VERSION}-${record.sha256 ?? `${record.id}-${record.size}`}"`;
-}
-
-function isSupportedImage(record: StoredUploadRecord): boolean {
-  return record.kind === "image" && Object.hasOwn(SUPPORTED_DEMUXERS, record.mimeType);
-}
-
-function isStaticBypass(record: StoredUploadRecord): boolean {
-  if (!isSupportedImage(record)) return true;
-  if (
-    record.size <= THUMB_MIN_BYPASS_BYTES &&
-    record.width !== undefined &&
-    record.height !== undefined &&
-    record.width <= THUMB_MAX_EDGE &&
-    record.height <= THUMB_MAX_EDGE
-  ) {
-    return true;
-  }
-  if (
-    record.width !== undefined &&
-    record.height !== undefined &&
-    (record.width > MAX_SOURCE_DIMENSION ||
-      record.height > MAX_SOURCE_DIMENSION ||
-      record.width * record.height > MAX_SOURCE_PIXELS)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-async function shouldSkipSourceByHeader(handle: fs.promises.FileHandle, mimeType: string, fileSize: number): Promise<boolean> {
+async function shouldSkipHeader(handle: fs.promises.FileHandle, mimeType: string, fileSize: number): Promise<boolean> {
   if (mimeType === "image/webp") {
-    const head = Buffer.alloc(21);
-    const { bytesRead } = await handle.read(head, 0, 21, 0);
-    if (
-      bytesRead >= 21 &&
-      head.toString("ascii", 0, 4) === "RIFF" &&
-      head.toString("ascii", 8, 12) === "WEBP" &&
-      head.toString("ascii", 12, 16) === "VP8X"
-    ) {
-      const flags = head[20]!;
-      // Skip Animated WebP (0x02, unsupported by ffmpeg webp decoder) and WebP with EXIF (0x08, avoids orientation loss).
-      if ((flags & 0x02) !== 0 || (flags & 0x08) !== 0) return true;
-    }
-    return false;
+    const h = Buffer.alloc(21);
+    return (await handle.read(h, 0, 21, 0)).bytesRead >= 21 && h.toString("ascii", 0, 4) === "RIFF" &&
+      h.toString("ascii", 8, 12) === "WEBP" && h.toString("ascii", 12, 16) === "VP8X" && (h[20]! & 0x0a) !== 0;
   }
   if (mimeType === "image/png") {
-    const sig = Buffer.alloc(8);
-    const { bytesRead } = await handle.read(sig, 0, 8, 0);
-    if (bytesRead < 8 || !sig.equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return false;
-    const chunkHeader = Buffer.alloc(8);
-    let offset = 8;
-    for (let i = 0; i < MAX_PNG_CHUNKS_TO_SCAN && offset + 8 <= fileSize; i++) {
-      const read = await handle.read(chunkHeader, 0, 8, offset);
-      if (read.bytesRead < 8) break;
-      const length = chunkHeader.readUInt32BE(0);
-      const type = chunkHeader.toString("ascii", 4, 8);
-      if (type === "acTL") return true;
-      if (type === "IDAT" || type === "IEND") return false;
-      const next = offset + 8 + length + 4;
-      if (!Number.isSafeInteger(next) || next <= offset || next > fileSize) break;
-      offset = next;
+    const b = Buffer.alloc(8);
+    if ((await handle.read(b, 0, 8, 0)).bytesRead < 8 || !b.equals(PNG_SIG)) return false;
+    for (let i = 0, off = 8; i < 64 && off + 8 <= fileSize; i++) {
+      if ((await handle.read(b, 0, 8, off)).bytesRead < 8) break;
+      const t = b.toString("ascii", 4, 8);
+      if (t === "acTL") return true;
+      if (t === "IDAT" || t === "IEND") return false;
+      const next = off + 12 + b.readUInt32BE(0);
+      if (!Number.isSafeInteger(next) || next <= off || next > fileSize) break;
+      off = next;
     }
   }
   return false;
-}
-
-async function ensurePrivateDirectory(directory: string): Promise<boolean> {
-  try {
-    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-    const stat = await fs.promises.lstat(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-    await fs.promises.chmod(directory, 0o700);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export class MediaThumbnailCache {
   readonly dir: string;
   readonly #uploadsDir: string;
-  readonly #configuredFfmpegPath?: string;
-  readonly #maxConcurrency: number;
+  readonly #ffmpegPath?: string;
+  readonly #maxConc: number;
   readonly #maxQueued: number;
-  readonly #maxCacheBytes: number;
-  readonly #targetCacheBytes: number;
+  readonly #maxBytes: number;
+  readonly #targetBytes: number;
   readonly #timeoutMs: number;
-  readonly #staleTmpAgeMs: number;
-  readonly #hotFileProtectMs: number;
+  readonly #staleTmpMs: number;
+  readonly #hotMs: number;
   readonly #now: () => number;
-
   #closed = false;
   #encoderUnavailable = false;
   #resolvedFfmpeg: string | null | undefined;
@@ -227,201 +93,149 @@ export class MediaThumbnailCache {
   #pruning = false;
   #writesSincePrune = 0;
   #activeCount = 0;
-  #waiters: Array<(acquired: boolean) => void> = [];
+  #waiters: Array<(ok: boolean) => void> = [];
   #inflight = new Map<string, Promise<ThumbnailHit | null>>();
   #skipped = new Set<string>();
   #lifetime = new AbortController();
 
-  constructor(options: MediaThumbnailCacheOptions) {
-    this.dir = path.resolve(options.dir);
-    this.#uploadsDir = path.resolve(options.uploadsDir);
-    this.#configuredFfmpegPath = options.ffmpegPath;
-    this.#maxConcurrency = Math.max(1, options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
-    this.#maxQueued = Math.max(0, options.maxQueued ?? DEFAULT_MAX_QUEUED);
-    this.#maxCacheBytes = Math.max(1024, options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES);
-    this.#targetCacheBytes = Math.min(this.#maxCacheBytes, Math.max(0, options.targetCacheBytes ?? DEFAULT_TARGET_CACHE_BYTES));
-    this.#timeoutMs = Math.max(200, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    this.#staleTmpAgeMs = Math.max(0, options.staleTmpAgeMs ?? DEFAULT_STALE_TMP_AGE_MS);
-    this.#hotFileProtectMs = Math.max(0, options.hotFileProtectMs ?? DEFAULT_HOT_FILE_PROTECT_MS);
-    this.#now = options.now ?? Date.now;
+  constructor(o: MediaThumbnailCacheOptions) {
+    this.dir = path.resolve(o.dir);
+    this.#uploadsDir = path.resolve(o.uploadsDir);
+    this.#ffmpegPath = o.ffmpegPath;
+    this.#maxConc = Math.max(1, o.maxConcurrency ?? 2);
+    this.#maxQueued = Math.max(0, o.maxQueued ?? 16);
+    this.#maxBytes = Math.max(1024, o.maxCacheBytes ?? 256 * 1024 * 1024);
+    this.#targetBytes = Math.min(this.#maxBytes, Math.max(0, o.targetCacheBytes ?? 192 * 1024 * 1024));
+    this.#timeoutMs = Math.max(200, o.timeoutMs ?? 10_000);
+    this.#staleTmpMs = Math.max(0, o.staleTmpAgeMs ?? 300_000);
+    this.#hotMs = Math.max(0, o.hotFileProtectMs ?? 60_000);
+    this.#now = o.now ?? Date.now;
   }
 
-  isDeterministicBypass(record: StoredUploadRecord): boolean {
-    return isStaticBypass(record) || this.#skipped.has(cacheKeyFor(record));
-  }
-
-  fastEtag(record: StoredUploadRecord): string | undefined {
-    if (this.#closed || !record.sha256 || this.isDeterministicBypass(record)) return undefined;
-    return etagFor(record);
-  }
+  isDeterministicBypass(r: StoredUploadRecord): boolean { return isStaticBypass(r) || this.#skipped.has(cacheKeyFor(r)); }
+  fastEtag(r: StoredUploadRecord): string | undefined { return this.#closed || !r.sha256 || this.isDeterministicBypass(r) ? undefined : etagFor(r); }
 
   async getOrCreate(loaded: LoadedUpload): Promise<ThumbnailHit | null> {
     if (this.#closed || this.isDeterministicBypass(loaded.record)) return null;
     const key = cacheKeyFor(loaded.record);
     const active = this.#inflight.get(key);
     if (active) return active;
-    const work = this.#resolveOrGenerate(loaded, key).finally(() => {
-      if (this.#inflight.get(key) === work) this.#inflight.delete(key);
-    });
+    const work = this.#resolveOrGenerate(loaded, key).finally(() => { if (this.#inflight.get(key) === work) this.#inflight.delete(key); });
     this.#inflight.set(key, work);
     return work;
   }
 
   async #resolveOrGenerate(loaded: LoadedUpload, key: string): Promise<ThumbnailHit | null> {
     if (!await this.#ensureDir()) return null;
-    const thumbPath = path.join(this.dir, fileNameFor(loaded.record));
+    const thumbPath = path.join(this.dir, `${key}.v${THUMBNAIL_VERSION}.webp`);
     const etag = etagFor(loaded.record);
     const existing = await this.#statExisting(thumbPath, etag);
-    if (existing) return existing;
-    if (this.#encoderUnavailable) return null;
-    return this.#generate(loaded, key, thumbPath, etag);
+    return existing || this.#encoderUnavailable ? existing : this.#generate(loaded, key, thumbPath, etag);
   }
 
   async prune(): Promise<void> {
     if (this.#closed || this.#pruning) return;
     this.#pruning = true;
     try {
-      let entries: fs.Dirent[];
-      try { entries = await fs.promises.readdir(this.dir, { withFileTypes: true }); }
-      catch { return; }
+      const entries = await fs.promises.readdir(this.dir, { withFileTypes: true }).catch(() => null);
+      if (!entries) return;
       const now = this.#now();
       const live: Array<{ abs: string; size: number; mtimeMs: number }> = [];
-      let totalBytes = 0;
-      for (const entry of entries) {
-        const abs = path.join(this.dir, entry.name);
-        let stat: fs.Stats;
-        try { stat = await fs.promises.lstat(abs); } catch { continue; }
-        if (stat.isSymbolicLink() || !stat.isFile()) continue;
-        if (entry.name.startsWith(".") && entry.name.endsWith(".tmp")) {
-          if (stat.mtimeMs < now - this.#staleTmpAgeMs) await fs.promises.rm(abs, { force: true }).catch(() => {});
+      let total = 0;
+      for (const e of entries) {
+        const abs = path.join(this.dir, e.name);
+        const stat = await fs.promises.lstat(abs).catch(() => null);
+        if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+        if (e.name.startsWith(".") && e.name.endsWith(".tmp")) {
+          if (stat.mtimeMs < now - this.#staleTmpMs) await fs.promises.rm(abs, { force: true }).catch(() => {});
           continue;
         }
-        const match = THUMB_FILE_RE.exec(entry.name);
-        if (!match) continue;
-        const [, id, version] = match;
-        const metaPath = path.join(this.#uploadsDir, `${id}.meta.json`);
-        if (version !== String(THUMBNAIL_VERSION) || !fs.existsSync(metaPath)) {
+        const m = THUMB_FILE_RE.exec(e.name);
+        if (!m) continue;
+        if (m[2] !== String(THUMBNAIL_VERSION) || !fs.existsSync(path.join(this.#uploadsDir, `${m[1]}.meta.json`))) {
           await fs.promises.rm(abs, { force: true }).catch(() => {});
           continue;
         }
-        totalBytes += stat.size;
+        total += stat.size;
         live.push({ abs, size: stat.size, mtimeMs: stat.mtimeMs });
       }
-      if (totalBytes > this.#maxCacheBytes) {
+      if (total > this.#maxBytes) {
         live.sort((a, b) => a.mtimeMs - b.mtimeMs);
         for (const item of live) {
-          if (totalBytes <= this.#targetCacheBytes) break;
-          if (item.mtimeMs >= now - this.#hotFileProtectMs) continue;
-          try {
-            await fs.promises.rm(item.abs, { force: true });
-            totalBytes -= item.size;
-          } catch { /* Best-effort eviction. */ }
+          if (total <= this.#targetBytes) break;
+          if (item.mtimeMs < now - this.#hotMs && await fs.promises.rm(item.abs, { force: true }).then(() => true, () => false)) total -= item.size;
         }
       }
-    } finally {
-      this.#pruning = false;
-    }
+    } finally { this.#pruning = false; }
   }
 
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#lifetime.abort(new Error("Thumbnail cache closed"));
-    const pending = this.#waiters;
-    this.#waiters = [];
-    for (const resolve of pending) resolve(false);
+    for (const r of this.#waiters.splice(0)) r(false);
   }
 
   #markSkipped(key: string): void {
     this.#skipped.delete(key);
     this.#skipped.add(key);
-    if (this.#skipped.size > MAX_SKIPPED_ENTRIES) {
-      this.#skipped.delete(this.#skipped.values().next().value!);
-    }
+    if (this.#skipped.size > 512) this.#skipped.delete(this.#skipped.values().next().value!);
   }
 
   async #ensureDir(): Promise<boolean> {
     if (this.#dirReady) return true;
-    const parent = path.dirname(this.dir);
     try {
       await fs.promises.mkdir(this.dir, { recursive: true, mode: 0o700 });
-      const parentStat = await fs.promises.lstat(parent);
-      if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) return false;
-    } catch {
-      return false;
-    }
-    if (!await ensurePrivateDirectory(this.dir)) return false;
+      const [p, d] = await Promise.all([fs.promises.lstat(path.dirname(this.dir)), fs.promises.lstat(this.dir)]);
+      if (!p.isDirectory() || p.isSymbolicLink() || !d.isDirectory() || d.isSymbolicLink()) return false;
+      await fs.promises.chmod(this.dir, 0o700);
+    } catch { return false; }
     this.#dirReady = true;
     void this.prune();
     return true;
   }
 
   async #statExisting(thumbPath: string, etag: string): Promise<ThumbnailHit | null> {
-    let handle: fs.promises.FileHandle | undefined;
+    let h: fs.promises.FileHandle | undefined;
     try {
-      handle = await fs.promises.open(thumbPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      const stat = await handle.stat();
+      h = await fs.promises.open(thumbPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const stat = await h.stat();
       if (!stat.isFile()) return null;
-      if (stat.size < 20) {
-        await handle.close().catch(() => {});
-        handle = undefined;
-        await fs.promises.rm(thumbPath, { force: true }).catch(() => {});
-        return null;
-      }
       const head = Buffer.alloc(20);
-      const { bytesRead } = await handle.read(head, 0, 20, 0);
-      if (bytesRead < 20 || !isValidWebpHeader(head, stat.size)) {
-        await handle.close().catch(() => {});
-        handle = undefined;
+      if (stat.size < 20 || (await h.read(head, 0, 20, 0)).bytesRead < 20 || !isValidWebpHeader(head, stat.size)) {
+        await h.close().catch(() => {});
+        h = undefined;
         await fs.promises.rm(thumbPath, { force: true }).catch(() => {});
         return null;
       }
       return { filePath: thumbPath, size: stat.size, etag, mimeType: "image/webp" };
-    } catch {
-      return null;
-    } finally {
-      await handle?.close().catch(() => {});
-    }
+    } catch { return null; } finally { await h?.close().catch(() => {}); }
   }
 
   async #resolveEncoder(): Promise<string | null> {
     if (this.#encoderUnavailable) return null;
     if (this.#resolvedFfmpeg !== undefined) return this.#resolvedFfmpeg;
-    const candidate = this.#configuredFfmpegPath ?? resolveBundledFfmpeg();
-    if (!candidate) {
-      this.#encoderUnavailable = true;
-      this.#resolvedFfmpeg = null;
-      return null;
+    let cand = this.#ffmpegPath ?? null;
+    if (!cand) {
+      try { cand = path.join(path.dirname(require.resolve("ffmpeg-static/package.json")), process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg"); }
+      catch { cand = null; }
     }
-    try {
-      await fs.promises.access(candidate, fs.constants.X_OK);
-      this.#resolvedFfmpeg = candidate;
-      return candidate;
-    } catch {
-      this.#encoderUnavailable = true;
-      this.#resolvedFfmpeg = null;
-      return null;
-    }
+    if (cand && await fs.promises.access(cand, fs.constants.X_OK).then(() => true, () => false)) return (this.#resolvedFfmpeg = cand);
+    this.#encoderUnavailable = true;
+    return (this.#resolvedFfmpeg = null);
   }
 
   #acquireSlot(): Promise<boolean> {
     if (this.#closed) return Promise.resolve(false);
-    if (this.#activeCount < this.#maxConcurrency) {
-      this.#activeCount++;
-      return Promise.resolve(true);
-    }
-    if (this.#waiters.length >= this.#maxQueued) return Promise.resolve(false);
-    return new Promise<boolean>((resolve) => {
-      this.#waiters.push(resolve);
-    });
+    if (this.#activeCount < this.#maxConc) { this.#activeCount++; return Promise.resolve(true); }
+    return this.#waiters.length >= this.#maxQueued ? Promise.resolve(false) : new Promise((r) => this.#waiters.push(r));
   }
 
   #releaseSlot(): void {
     this.#activeCount = Math.max(0, this.#activeCount - 1);
-    if (!this.#closed && this.#waiters.length > 0 && this.#activeCount < this.#maxConcurrency) {
-      const next = this.#waiters.shift()!;
+    if (!this.#closed && this.#waiters.length && this.#activeCount < this.#maxConc) {
       this.#activeCount++;
-      next(true);
+      this.#waiters.shift()!(true);
     }
   }
 
@@ -432,147 +246,91 @@ export class MediaThumbnailCache {
       const existing = await this.#statExisting(thumbPath, etag);
       if (existing) return existing;
       const bin = await this.#resolveEncoder();
-      if (!bin) return null;
-      const demuxer = SUPPORTED_DEMUXERS[loaded.record.mimeType];
-      if (!demuxer) return null;
-
-      let handle: fs.promises.FileHandle;
-      try {
-        handle = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      } catch {
-        return null;
-      }
+      const demuxer = DEMUXERS[loaded.record.mimeType];
+      if (!bin || !demuxer) return null;
+      const h = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW).catch(() => null);
+      if (!h) return null;
       let outcome: TranscodeOutcome;
       try {
-        const stat = await handle.stat();
+        const stat = await h.stat();
         if (!stat.isFile() || stat.size !== loaded.record.size) return null;
-        if (await shouldSkipSourceByHeader(handle, loaded.record.mimeType, stat.size)) {
-          this.#markSkipped(key);
-          return null;
-        }
-        outcome = await this.#transcodePipe(bin, demuxer, handle, loaded.filePath);
-      } finally {
-        await handle.close().catch(() => {});
-      }
-
-      if (outcome.kind === "encoder_missing") {
-        this.#encoderUnavailable = true;
-        return null;
-      }
-      if (outcome.kind === "deterministic_fail") {
-        this.#markSkipped(key);
-        return null;
-      }
+        if (await shouldSkipHeader(h, loaded.record.mimeType, stat.size)) { this.#markSkipped(key); return null; }
+        outcome = await this.#transcodePipe(bin, demuxer, h, loaded.filePath);
+      } finally { await h.close().catch(() => {}); }
+      if (outcome.kind === "encoder_missing") { this.#encoderUnavailable = true; return null; }
+      if (outcome.kind === "deterministic_fail") { this.#markSkipped(key); return null; }
       if (outcome.kind !== "ok") return null;
-      const { bytes } = outcome;
-      if (!isValidWebp(bytes) || bytes.length >= loaded.record.size * 0.9) {
-        this.#markSkipped(key);
-        return null;
-      }
-      const written = await this.#writeAtomic(thumbPath, bytes);
-      if (!written) return null;
-      this.#writesSincePrune++;
-      if (this.#writesSincePrune >= PRUNE_EVERY_WRITES) {
-        this.#writesSincePrune = 0;
-        void this.prune();
-      }
-      return { filePath: thumbPath, size: bytes.length, etag, mimeType: "image/webp" };
-    } finally {
-      this.#releaseSlot();
-    }
+      if (!isValidWebp(outcome.bytes) || outcome.bytes.length >= loaded.record.size * 0.9) { this.#markSkipped(key); return null; }
+      if (!await this.#writeAtomic(thumbPath, outcome.bytes)) return null;
+      if (++this.#writesSincePrune >= 32) { this.#writesSincePrune = 0; void this.prune(); }
+      return { filePath: thumbPath, size: outcome.bytes.length, etag, mimeType: "image/webp" };
+    } finally { this.#releaseSlot(); }
   }
 
   #transcodePipe(bin: string, demuxer: string, handle: fs.promises.FileHandle, sourcePath: string): Promise<TranscodeOutcome> {
     if (this.#lifetime.signal.aborted) return Promise.resolve({ kind: "transient_fail" });
+    const env: NodeJS.ProcessEnv = {};
+    for (const k of CHILD_ENV_KEYS) if (process.env[k]) env[k] = process.env[k];
     const args = [
-      "-nostdin", "-hide_banner", "-loglevel", "error",
-      "-protocol_whitelist", "pipe",
-      "-max_alloc", FFMPEG_MAX_ALLOC,
-      "-max_pixels", FFMPEG_MAX_PIXELS,
-      "-f", demuxer, "-i", "pipe:0",
+      "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
+      "-max_alloc", "268435456", "-max_pixels", "67108864", "-f", demuxer, "-i", "pipe:0",
       "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1", "-threads", "1",
       "-vf", `scale=w=min(${THUMB_MAX_EDGE}\\,iw):h=min(${THUMB_MAX_EDGE}\\,ih):force_original_aspect_ratio=decrease`,
-      "-c:v", "libwebp", "-quality", "80", "-compression_level", "4",
-      "-f", "image2pipe", "pipe:1",
+      "-c:v", "libwebp", "-quality", "80", "-compression_level", "4", "-f", "image2pipe", "pipe:1",
     ];
-    return new Promise<TranscodeOutcome>((resolve) => {
-      const child = spawn(bin, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        shell: false,
-        windowsHide: true,
-        env: minimalChildEnv(),
-      });
+    return new Promise((resolve) => {
+      const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true, env });
       const chunks: Buffer[] = [];
-      let outBytes = 0;
-      let errBytes = 0;
-      let settled = false;
-      let killedReason: "timeout" | "abort" | "oversize" | undefined;
       const source = fs.createReadStream(sourcePath, { fd: handle.fd, start: 0, autoClose: false });
-
-      const finish = (outcome: TranscodeOutcome) => {
+      let outBytes = 0, errBytes = 0, settled = false;
+      let killed: "timeout" | "abort" | "oversize" | undefined;
+      const finish = (o: TranscodeOutcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         this.#lifetime.signal.removeEventListener("abort", onAbort);
         source.destroy();
-        resolve(outcome);
+        resolve(o);
       };
-      const killChild = (reason: "timeout" | "abort" | "oversize") => {
-        if (!killedReason) killedReason = reason;
-        source.destroy();
-        child.kill("SIGKILL");
-      };
-      const onAbort = () => killChild("abort");
-      const timer = setTimeout(() => killChild("timeout"), this.#timeoutMs);
+      const kill = (r: "timeout" | "abort" | "oversize") => { killed ??= r; source.destroy(); child.kill("SIGKILL"); };
+      const onAbort = () => kill("abort");
+      const timer = setTimeout(() => kill("timeout"), this.#timeoutMs);
       timer.unref();
       this.#lifetime.signal.addEventListener("abort", onAbort, { once: true });
-
       child.stdin.on("error", () => {});
-      source.on("error", () => killChild("abort"));
+      source.on("error", () => kill("abort"));
       source.pipe(child.stdin);
-
-      child.stdout.on("data", (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        outBytes += buf.length;
-        if (outBytes > MAX_THUMB_BYTES) {
-          killChild("oversize");
-          return;
-        }
-        chunks.push(buf);
+      child.stdout.on("data", (c: Buffer | string) => {
+        const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        if ((outBytes += b.length) > 2 * 1024 * 1024) kill("oversize");
+        else chunks.push(b);
       });
-      child.stderr.on("data", (chunk: Buffer | string) => {
-        errBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
-        if (errBytes > MAX_STDERR_BYTES) child.stderr.pause();
+      child.stderr.on("data", (c: Buffer | string) => {
+        if ((errBytes += Buffer.isBuffer(c) ? c.length : Buffer.byteLength(c)) > 16_384) child.stderr.pause();
       });
-      child.once("error", (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT" || error.code === "EACCES") finish({ kind: "encoder_missing" });
-        else finish({ kind: "transient_fail" });
-      });
-      child.once("close", (code, signal) => {
-        if (killedReason === "timeout" || killedReason === "abort") finish({ kind: "transient_fail" });
-        else if (killedReason === "oversize") finish({ kind: "deterministic_fail" });
-        else if (code === 0 && !signal) finish({ kind: "ok", bytes: Buffer.concat(chunks, outBytes) });
-        else if (code !== null && code !== 0) finish({ kind: "deterministic_fail" });
-        else finish({ kind: "transient_fail" });
-      });
+      child.once("error", (e: NodeJS.ErrnoException) => finish({ kind: e.code === "ENOENT" || e.code === "EACCES" ? "encoder_missing" : "transient_fail" }));
+      child.once("close", (code, sig) => finish(
+        killed === "timeout" || killed === "abort" ? { kind: "transient_fail" }
+          : killed === "oversize" ? { kind: "deterministic_fail" }
+          : code === 0 && !sig ? { kind: "ok", bytes: Buffer.concat(chunks, outBytes) }
+          : { kind: code !== null && code !== 0 ? "deterministic_fail" : "transient_fail" },
+      ));
     });
   }
 
   async #writeAtomic(targetPath: string, bytes: Buffer): Promise<boolean> {
-    const tmpPath = path.join(this.dir, `.${path.basename(targetPath)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
-    let handle: fs.promises.FileHandle | undefined;
+    const tmp = path.join(this.dir, `.${path.basename(targetPath)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+    let h: fs.promises.FileHandle | undefined;
     try {
-      handle = await fs.promises.open(tmpPath, "wx", 0o600);
-      await handle.writeFile(bytes);
-      await handle.close();
-      handle = undefined;
-      await fs.promises.rename(tmpPath, targetPath);
+      h = await fs.promises.open(tmp, "wx", 0o600);
+      await h.writeFile(bytes);
+      await h.close();
+      h = undefined;
+      await fs.promises.rename(tmp, targetPath);
       return true;
-    } catch {
-      return false;
-    } finally {
-      if (handle) await handle.close().catch(() => {});
-      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+    } catch { return false; } finally {
+      if (h) await h.close().catch(() => {});
+      await fs.promises.rm(tmp, { force: true }).catch(() => {});
     }
   }
 }

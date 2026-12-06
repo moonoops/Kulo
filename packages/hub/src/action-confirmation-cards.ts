@@ -1,508 +1,190 @@
 import { createHash } from "node:crypto";
 import type { TicketWaitOption, UiCardInput } from "@kulo/protocol";
+import { compact } from "./core/validation.js";
 
-export function hashConfirmationValue(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
+export const hashConfirmationValue = (value: unknown): string =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-function clip(text: string, max: number): string {
+const clip = (text: string, max: number): string => {
   const clean = text.trim();
   return clean.length <= max ? clean : `${clean.slice(0, Math.max(1, max - 1))}…`;
+};
+
+export interface ConfirmButtonSpec {
+  id: string;
+  elementId?: string;
+  logicalId?: string;
+  label: string;
+  kind: "submit" | "cancel";
+  variant: "primary" | "secondary" | "danger";
 }
 
-function manualInstructionField() {
-  return {
-    type: "TextField" as const,
-    props: {
-      field: "instruction",
-      label: "手动输入",
-      placeholder: "输入补充说明或替代要求…",
-      multiline: false,
-      maxLength: 2000,
-    },
-  };
-}
-
-function manualSubmitButton(label = "按说明处理") {
-  return {
-    type: "Button" as const,
-    props: { actionId: "manual", label, variant: "secondary" as const },
-  };
-}
-
-function manualAction(label = "按说明处理"): UiCardInput["actions"][number] {
-  return {
-    id: "manual",
-    label,
-    kind: "submit",
-    fields: [{ name: "instruction", type: "string", label: "手动输入", required: true, maxLength: 2000 }],
-  };
-}
-
-export function customizationValidateFingerprint(sessionId: string, revision: number, changedFiles: readonly string[]): string {
-  return hashConfirmationValue(["customization_validate", sessionId, revision, [...changedFiles].sort()]);
-}
-
-export function externalPermissionFingerprint(ticketId: string, runEpoch: number, permissionId: string): string {
-  return hashConfirmationValue(["external_permission", ticketId, runEpoch, permissionId]);
-}
-
-export function stagedApplyFingerprint(input: {
-  ticketId: string;
-  runEpoch: number;
-  paths?: readonly string[];
-  allowConflicts: boolean;
-  sensitivePaths: readonly string[];
-  conflictFiles: readonly string[];
-}): string {
-  return hashConfirmationValue([
-    "staged_apply",
-    input.ticketId,
-    input.runEpoch,
-    input.paths ? [...input.paths].sort() : null,
-    input.allowConflicts,
-    [...input.sensitivePaths].sort(),
-    [...input.conflictFiles].sort(),
-  ]);
-}
-
-export function hostActionFingerprint(input: {
-  envId: string;
-  commands: readonly string[];
-  cwd?: string;
-  ticketId?: string;
-  runEpoch?: number;
-  requestId?: string;
-}): string {
-  return hashConfirmationValue([
-    "host_action",
-    input.envId,
-    [...input.commands],
-    input.cwd ?? null,
-    input.ticketId ?? null,
-    input.runEpoch ?? null,
-    input.requestId ?? null,
-  ]);
-}
-
-export function ticketDecisionFingerprint(input: {
-  ticketId: string;
-  runEpoch: number;
-  question: string;
-  options: readonly TicketWaitOption[];
-}): string {
-  return hashConfirmationValue([
-    "ticket_decision",
-    input.ticketId,
-    input.runEpoch,
-    input.question,
-    input.options.map((opt) => [opt.id, opt.label, opt.value ?? null, opt.action ?? "reply"]),
-  ]);
-}
-
-export function buildHostActionConfirmCard(input: {
-  envName: string;
-  summary: string;
-  commands: readonly string[];
-  cwd?: string;
-  reason?: string;
-}): {
-  input: UiCardInput;
-  logicalIds: string[];
-} {
-  const title = clip(`在 ${input.envName} 执行本机操作`, 120);
-  const code = input.commands.join("\n");
-  const fileName = clip(input.cwd ? `${input.envName} · ${input.cwd}` : input.envName, 120);
-  const description = clip(input.reason?.trim() ? `${input.summary}（${input.reason.trim()}）` : input.summary, 240);
-  const cardInput: UiCardInput = {
-    title,
-    fallbackText: clip(`${title}：${description}`, 400),
-    spec: {
-      root: "root",
-      elements: {
-        root: {
-          type: "Card",
-          props: {
-            title,
-            description,
-          },
-          children: ["body"],
-        },
-        body: {
-          type: "Stack",
-          props: { gap: "sm" },
-          children: ["commands", "actions", "manual_input", "btn_manual"],
-        },
-        commands: {
-          type: "Code",
-          props: {
-            fileName,
-            code,
-          },
-        },
-        actions: {
-          type: "Grid",
-          props: { columns: 2 },
-          children: ["btn_confirm", "btn_cancel"],
-        },
-        btn_confirm: {
-          type: "Button",
-          props: { actionId: "confirm", label: "允许", variant: "primary" },
-        },
-        btn_cancel: {
-          type: "Button",
-          props: { actionId: "cancel", label: "拒绝", variant: "secondary" },
-        },
-        manual_input: manualInstructionField(),
-        btn_manual: manualSubmitButton(),
-      },
-    },
-    actions: [
-      { id: "confirm", label: "允许", kind: "submit" },
-      { id: "cancel", label: "拒绝", kind: "cancel" },
-      manualAction(),
-    ],
-  };
-  return { input: cardInput, logicalIds: ["confirm", "cancel", "manual"] };
-}
-
-export function memoryServiceOperationFingerprint(input: {
-  jobId: string;
-  clientId: string;
-  operation: "deploy" | "configure" | "uninstall";
-}): string {
-  return hashConfirmationValue(["memory_service_operation", input.jobId, input.clientId, input.operation]);
-}
-
-export function buildCustomizationConfirmCard(summary: string, changedFiles: readonly string[]): {
-  input: UiCardInput;
-  logicalIds: string[];
-} {
-  const preview = changedFiles.slice(0, 20).join("\n") + (changedFiles.length > 20 ? `\n… +${changedFiles.length - 20}` : "");
-  const input: UiCardInput = {
-    title: "确认界面源码定制",
-    fallbackText: `确认构建并应用界面定制：${summary}`,
-    spec: {
-      root: "root",
-      elements: {
-        root: {
-          type: "Card",
-          props: {
-            title: "确认界面源码定制",
-            description: clip(summary || "构建并准备在下次启动时替换桌面 Web 界面。", 240),
-          },
-          children: ["body"],
-        },
-        body: {
-          type: "Stack",
-          props: { gap: "sm" },
-          children: ["files", "actions", "manual_input", "btn_manual"],
-        },
-        files: {
-          type: "Code",
-          props: {
-            fileName: `变更文件（${changedFiles.length}）`,
-            code: preview || "(无文件列表)",
-          },
-        },
-        actions: {
-          type: "Grid",
-          props: { columns: 2 },
-          children: ["btn_confirm", "btn_cancel"],
-        },
-        btn_confirm: {
-          type: "Button",
-          props: { actionId: "confirm", label: "允许", variant: "primary" },
-        },
-        btn_cancel: {
-          type: "Button",
-          props: { actionId: "cancel", label: "拒绝", variant: "secondary" },
-        },
-        manual_input: manualInstructionField(),
-        btn_manual: manualSubmitButton(),
-      },
-    },
-    actions: [
-      { id: "confirm", label: "允许", kind: "submit" },
-      { id: "cancel", label: "拒绝", kind: "cancel" },
-      manualAction(),
-    ],
-  };
-  return { input, logicalIds: ["confirm", "cancel", "manual"] };
-}
-
-export function buildExternalPermissionCard(
-  permissionTitle: string,
-  choices: ReadonlyArray<{ id: string; label: string }>,
-  reason?: string,
-): {
-  input: UiCardInput;
-  logicalIds: string[];
-} {
-  const boundedChoices = choices.slice(0, 11);
-  const elements: UiCardInput["spec"]["elements"] = {
-    root: {
-      type: "Card",
-      props: {
-        title: "外部智能体权限请求",
-        ...(reason?.trim() ? { description: clip(reason, 240) } : {}),
-      },
-      children: ["body"],
-    },
-    body: {
-      type: "Stack",
-      props: { gap: "sm" },
-      children: ["prompt", "actions", "manual_input", "btn_manual"],
-    },
-    prompt: {
-      type: "Text",
-      props: { text: clip(permissionTitle, 4000) },
-    },
-    actions: {
-      type: "Stack",
-      props: { gap: "sm" },
-      children: boundedChoices.map((_choice, index) => `choice_${index}`),
-    },
-    manual_input: manualInstructionField(),
-    btn_manual: manualSubmitButton(),
-  };
-  const actions: UiCardInput["actions"] = [];
-  const logicalIds: string[] = [];
-  boundedChoices.forEach((choice, index) => {
-    const actionId = `choice_${index}`;
-    const labelText = clip(choice.label || choice.id, 200);
-    elements[actionId] = {
-      type: "Button",
-      props: {
-        actionId,
-        label: labelText,
-        variant: index === 0 ? "primary" : "secondary",
-      },
-    };
-    actions.push({ id: actionId, label: labelText, kind: "submit" });
-    logicalIds.push(choice.id);
-  });
-  actions.push(manualAction());
-  logicalIds.push("manual");
-  return {
-    input: {
-      title: "外部智能体权限请求",
-      fallbackText: clip(permissionTitle, 400),
-      spec: { root: "root", elements },
-      actions,
-    },
-    logicalIds,
-  };
-}
-
-export function buildTicketDecisionCard(input: {
+export interface ConfirmCardSpec {
   title: string;
-  question: string;
-  options: readonly TicketWaitOption[];
-}): {
-  input: UiCardInput;
-  logicalIds: string[];
-} {
-  const boundedOptions = input.options.slice(0, 11);
-  const cardTitle = clip(input.title || "任务需要你的决定", 120);
-  const bodyChildren: string[] = ["prompt"];
+  description?: string;
+  fallbackText: string;
+  body: Record<string, UiCardInput["spec"]["elements"][string]>;
+  bodyOrder?: string[];
+  buttons: ConfirmButtonSpec[];
+  actionsLayout?: "grid1" | "grid2" | "stack";
+  manual?: false | string;
+}
+
+export function buildConfirmCard(spec: ConfirmCardSpec): { input: UiCardInput; logicalIds: string[] } {
+  const bodyChildren = [...(spec.bodyOrder ?? Object.keys(spec.body))];
   const elements: UiCardInput["spec"]["elements"] = {
-    root: {
-      type: "Card",
-      props: { title: cardTitle },
-      children: ["body"],
-    },
-    body: {
-      type: "Stack",
-      props: { gap: "sm" },
-      children: bodyChildren,
-    },
-    prompt: {
-      type: "Text",
-      props: { text: clip(input.question, 4000) },
-    },
+    root: { type: "Card", props: compact({ title: spec.title, description: spec.description }), children: ["body"] },
+    body: { type: "Stack", props: { gap: "sm" }, children: bodyChildren },
+    ...spec.body,
   };
   const actions: UiCardInput["actions"] = [];
   const logicalIds: string[] = [];
-  if (boundedOptions.length > 0) {
-    bodyChildren.push("actions");
-    elements.actions = {
-      type: boundedOptions.length <= 2 ? "Grid" : "Stack",
-      props: boundedOptions.length <= 2 ? { columns: boundedOptions.length === 1 ? 1 : 2 } : { gap: "sm" },
-      children: boundedOptions.map((_option, index) => `choice_${index}`),
-    };
-    boundedOptions.forEach((option, index) => {
-      const actionId = `choice_${index}`;
-      const labelText = clip(option.label || option.id, 200);
-      elements[actionId] = {
-        type: "Button",
-        props: {
-          actionId,
-          label: labelText,
-          variant: option.tone ?? (index === 0 ? "primary" : "secondary"),
-        },
-      };
-      actions.push({ id: actionId, label: labelText, kind: option.action === "stop" ? "cancel" : "submit" });
-      logicalIds.push(option.id);
+
+  if (spec.buttons.length > 0) {
+    const layout = spec.actionsLayout ?? "grid2";
+    const buttonIds = spec.buttons.map((btn) => {
+      const elId = btn.elementId ?? btn.id;
+      elements[elId] = { type: "Button", props: { actionId: btn.id, label: btn.label, variant: btn.variant } };
+      actions.push({ id: btn.id, label: btn.label, kind: btn.kind });
+      logicalIds.push(btn.logicalId ?? btn.id);
+      return elId;
     });
+    bodyChildren.push("actions");
+    elements.actions = layout === "stack"
+      ? { type: "Stack", props: { gap: "sm" }, children: buttonIds }
+      : { type: "Grid", props: { columns: layout === "grid1" ? 1 : 2 }, children: buttonIds };
   }
-  bodyChildren.push("manual_input", "btn_manual");
-  elements.manual_input = manualInstructionField();
-  elements.btn_manual = manualSubmitButton(boundedOptions.length > 0 ? "按说明处理" : "提交回复");
-  actions.push(manualAction(boundedOptions.length > 0 ? "按说明处理" : "提交回复"));
-  logicalIds.push("manual");
-  return {
-    input: {
-      title: cardTitle,
-      fallbackText: clip(input.question, 400),
-      spec: { root: "root", elements },
-      actions,
-    },
-    logicalIds,
-  };
+
+  if (spec.manual !== false) {
+    const manualLabel = spec.manual ?? "按说明处理";
+    bodyChildren.push("manual_input", "btn_manual");
+    elements.manual_input = {
+      type: "TextField",
+      props: { field: "instruction", label: "手动输入", placeholder: "输入补充说明或替代要求…", multiline: false, maxLength: 2000 },
+    };
+    elements.btn_manual = { type: "Button", props: { actionId: "manual", label: manualLabel, variant: "secondary" } };
+    actions.push({
+      id: "manual",
+      label: manualLabel,
+      kind: "submit",
+      fields: [{ name: "instruction", type: "string", label: "手动输入", required: true, maxLength: 2000 }],
+    });
+    logicalIds.push("manual");
+  }
+
+  return { input: { title: spec.title, fallbackText: spec.fallbackText, spec: { root: "root", elements }, actions }, logicalIds };
 }
 
-export function buildStagedApplyConfirmCard(input: {
-  ticketId: string;
-  sensitivePaths: readonly string[];
-  conflictFiles: readonly string[];
-  allowConflicts: boolean;
-}): {
-  input: UiCardInput;
-  logicalIds: string[];
-} {
-  const lines: string[] = [];
-  for (const file of input.sensitivePaths.slice(0, 15)) lines.push(`[敏感] ${file}`);
-  for (const file of input.conflictFiles.slice(0, 15)) lines.push(`[冲突] ${file}`);
+const BINARY_BUTTONS = (confirmLabel = "允许", cancelLabel = "拒绝"): ConfirmButtonSpec[] => [
+  { id: "confirm", elementId: "btn_confirm", label: confirmLabel, kind: "submit", variant: "primary" },
+  { id: "cancel", elementId: "btn_cancel", label: cancelLabel, kind: "cancel", variant: "secondary" },
+];
+
+export const customizationValidateFingerprint = (sessionId: string, revision: number, changedFiles: readonly string[]): string =>
+  hashConfirmationValue(["customization_validate", sessionId, revision, [...changedFiles].sort()]);
+
+export const externalPermissionFingerprint = (ticketId: string, runEpoch: number, permissionId: string): string =>
+  hashConfirmationValue(["external_permission", ticketId, runEpoch, permissionId]);
+
+export const stagedApplyFingerprint = (i: { ticketId: string; runEpoch: number; paths?: readonly string[]; allowConflicts: boolean; sensitivePaths: readonly string[]; conflictFiles: readonly string[] }): string =>
+  hashConfirmationValue(["staged_apply", i.ticketId, i.runEpoch, i.paths ? [...i.paths].sort() : null, i.allowConflicts, [...i.sensitivePaths].sort(), [...i.conflictFiles].sort()]);
+
+export const hostActionFingerprint = (i: { envId: string; commands: readonly string[]; cwd?: string; ticketId?: string; runEpoch?: number; requestId?: string }): string =>
+  hashConfirmationValue(["host_action", i.envId, [...i.commands], i.cwd ?? null, i.ticketId ?? null, i.runEpoch ?? null, i.requestId ?? null]);
+
+export const ticketDecisionFingerprint = (i: { ticketId: string; runEpoch: number; question: string; options: readonly TicketWaitOption[] }): string =>
+  hashConfirmationValue(["ticket_decision", i.ticketId, i.runEpoch, i.question, i.options.map((o) => [o.id, o.label, o.value ?? null, o.action ?? "reply"])]);
+
+export const memoryServiceOperationFingerprint = (i: { jobId: string; clientId: string; operation: "deploy" | "configure" | "uninstall" }): string =>
+  hashConfirmationValue(["memory_service_operation", i.jobId, i.clientId, i.operation]);
+
+export function buildHostActionConfirmCard(input: { envName: string; summary: string; commands: readonly string[]; cwd?: string; reason?: string }) {
+  const title = clip(`在 ${input.envName} 执行本机操作`, 120);
+  const description = clip(input.reason?.trim() ? `${input.summary}（${input.reason.trim()}）` : input.summary, 240);
+  return buildConfirmCard({
+    title,
+    description,
+    fallbackText: clip(`${title}：${description}`, 400),
+    body: { commands: { type: "Code", props: { fileName: clip(input.cwd ? `${input.envName} · ${input.cwd}` : input.envName, 120), code: input.commands.join("\n") } } },
+    buttons: BINARY_BUTTONS(),
+  });
+}
+
+export function buildCustomizationConfirmCard(summary: string, changedFiles: readonly string[]) {
+  const preview = changedFiles.slice(0, 20).join("\n") + (changedFiles.length > 20 ? `\n… +${changedFiles.length - 20}` : "");
+  return buildConfirmCard({
+    title: "确认界面源码定制",
+    description: clip(summary || "构建并准备在下次启动时替换桌面 Web 界面。", 240),
+    fallbackText: `确认构建并应用界面定制：${summary}`,
+    body: { files: { type: "Code", props: { fileName: `变更文件（${changedFiles.length}）`, code: preview || "(无文件列表)" } } },
+    buttons: BINARY_BUTTONS(),
+  });
+}
+
+export function buildExternalPermissionCard(permissionTitle: string, choices: ReadonlyArray<{ id: string; label: string }>, reason?: string) {
+  return buildConfirmCard({
+    title: "外部智能体权限请求",
+    description: reason?.trim() ? clip(reason, 240) : undefined,
+    fallbackText: clip(permissionTitle, 400),
+    body: { prompt: { type: "Text", props: { text: clip(permissionTitle, 4000) } } },
+    buttons: choices.slice(0, 11).map((c, i) => ({
+      id: `choice_${i}`, logicalId: c.id, label: clip(c.label || c.id, 200), kind: "submit", variant: i === 0 ? "primary" : "secondary",
+    })),
+    actionsLayout: "stack",
+  });
+}
+
+export function buildTicketDecisionCard(input: { title: string; question: string; options: readonly TicketWaitOption[] }) {
+  const bounded = input.options.slice(0, 11);
+  return buildConfirmCard({
+    title: clip(input.title || "任务需要你的决定", 120),
+    fallbackText: clip(input.question, 400),
+    body: { prompt: { type: "Text", props: { text: clip(input.question, 4000) } } },
+    buttons: bounded.map((o, i) => ({
+      id: `choice_${i}`, logicalId: o.id, label: clip(o.label || o.id, 200),
+      kind: o.action === "stop" ? "cancel" : "submit", variant: o.tone ?? (i === 0 ? "primary" : "secondary"),
+    })),
+    actionsLayout: bounded.length <= 1 ? "grid1" : bounded.length === 2 ? "grid2" : "stack",
+    manual: bounded.length > 0 ? "按说明处理" : "提交回复",
+  });
+}
+
+export function buildStagedApplyConfirmCard(input: { ticketId: string; sensitivePaths: readonly string[]; conflictFiles: readonly string[]; allowConflicts: boolean }) {
+  const lines = [
+    ...input.sensitivePaths.slice(0, 15).map((f) => `[敏感] ${f}`),
+    ...input.conflictFiles.slice(0, 15).map((f) => `[冲突] ${f}`),
+  ];
   if (!lines.length && input.allowConflicts) lines.push("[强制合并冲突]");
   const chips: string[] = [];
-  const elements: UiCardInput["spec"]["elements"] = {
-    root: {
-      type: "Card",
-      props: { title: "确认合并高风险改动" },
-      children: ["body"],
-    },
-    body: {
-      type: "Stack",
-      props: { gap: "sm" },
-      children: ["tags", "files", "actions", "manual_input", "btn_manual"],
-    },
-    tags: {
-      type: "Grid",
-      props: { columns: 2 },
-      children: chips,
-    },
-    files: {
-      type: "Code",
-      props: {
-        fileName: `${input.ticketId} 需确认路径`,
-        code: lines.join("\n"),
-      },
-    },
-    actions: {
-      type: "Grid",
-      props: { columns: 2 },
-      children: ["btn_confirm", "btn_cancel"],
-    },
-    btn_confirm: {
-      type: "Button",
-      props: { actionId: "confirm", label: "允许", variant: "primary" },
-    },
-    btn_cancel: {
-      type: "Button",
-      props: { actionId: "cancel", label: "拒绝", variant: "secondary" },
-    },
-    manual_input: manualInstructionField(),
-    btn_manual: manualSubmitButton(),
+  const body: ConfirmCardSpec["body"] = {
+    tags: { type: "Grid", props: { columns: 2 }, children: chips },
+    files: { type: "Code", props: { fileName: `${input.ticketId} 需确认路径`, code: lines.join("\n") } },
   };
   if (input.sensitivePaths.length > 0) {
     chips.push("chip_sensitive");
-    elements.chip_sensitive = { type: "Chip", props: { text: `敏感路径 (${input.sensitivePaths.length})`, tone: "warning" } };
+    body.chip_sensitive = { type: "Chip", props: { text: `敏感路径 (${input.sensitivePaths.length})`, tone: "warning" } };
   }
   if (input.conflictFiles.length > 0 || input.allowConflicts) {
     chips.push("chip_conflict");
-    elements.chip_conflict = { type: "Chip", props: { text: `并发冲突 (${input.conflictFiles.length})`, tone: "danger" } };
+    body.chip_conflict = { type: "Chip", props: { text: `并发冲突 (${input.conflictFiles.length})`, tone: "danger" } };
   }
-  return {
-    input: {
-      title: "确认合并高风险改动",
-      fallbackText: `确认合并 ${input.ticketId} 的敏感路径或冲突变更`,
-      spec: { root: "root", elements },
-      actions: [
-        { id: "confirm", label: "允许", kind: "submit" },
-        { id: "cancel", label: "拒绝", kind: "cancel" },
-        manualAction(),
-      ],
-    },
-    logicalIds: ["confirm", "cancel", "manual"],
-  };
+  return buildConfirmCard({
+    title: "确认合并高风险改动",
+    fallbackText: `确认合并 ${input.ticketId} 的敏感路径或冲突变更`,
+    body,
+    bodyOrder: ["tags", "files"],
+    buttons: BINARY_BUTTONS(),
+  });
 }
 
-export function buildMemoryServiceConfirmCard(input: {
-  operation: "deploy" | "configure" | "uninstall";
-  title: string;
-  deviceName: string;
-  changes: readonly string[];
-}): {
-  input: UiCardInput;
-  logicalIds: string[];
-} {
-  const confirmLabel =
-    input.operation === "uninstall"
-      ? "允许卸载"
-      : input.operation === "deploy"
-        ? "允许部署"
-        : "允许保存";
-  const summaryLines = input.changes.length
-    ? input.changes.map((line) => `- ${line}`).join("\n")
-    : `- ${input.deviceName}`;
-  const cardInput: UiCardInput = {
+export function buildMemoryServiceConfirmCard(input: { operation: "deploy" | "configure" | "uninstall"; title: string; deviceName: string; changes: readonly string[] }) {
+  const confirmLabel = input.operation === "uninstall" ? "允许卸载" : input.operation === "deploy" ? "允许部署" : "允许保存";
+  const summaryLines = input.changes.length ? input.changes.map((l) => `- ${l}`).join("\n") : `- ${input.deviceName}`;
+  return buildConfirmCard({
     title: clip(input.title, 120),
+    description: clip(`目标主机：${input.deviceName}`, 240),
     fallbackText: `${input.title}（${input.deviceName}）`,
-    spec: {
-      root: "root",
-      elements: {
-        root: {
-          type: "Card",
-          props: {
-            title: clip(input.title, 120),
-            description: clip(`目标主机：${input.deviceName}`, 240),
-          },
-          children: ["body"],
-        },
-        body: {
-          type: "Stack",
-          props: { gap: "sm" },
-          children: ["details", "actions", "manual_input", "btn_manual"],
-        },
-        details: {
-          type: "Text",
-          props: {
-            text: clip(summaryLines, 2000),
-          },
-        },
-        actions: {
-          type: "Grid",
-          props: { columns: 2 },
-          children: ["btn_confirm", "btn_cancel"],
-        },
-        btn_confirm: {
-          type: "Button",
-          props: { actionId: "confirm", label: confirmLabel, variant: "primary" },
-        },
-        btn_cancel: {
-          type: "Button",
-          props: { actionId: "cancel", label: "拒绝", variant: "secondary" },
-        },
-        manual_input: manualInstructionField(),
-        btn_manual: manualSubmitButton(),
-      },
-    },
-    actions: [
-      { id: "confirm", label: confirmLabel, kind: "submit" },
-      { id: "cancel", label: "拒绝", kind: "cancel" },
-      manualAction(),
-    ],
-  };
-  return { input: cardInput, logicalIds: ["confirm", "cancel", "manual"] };
+    body: { details: { type: "Text", props: { text: clip(summaryLines, 2000) } } },
+    buttons: BINARY_BUTTONS(confirmLabel),
+  });
 }

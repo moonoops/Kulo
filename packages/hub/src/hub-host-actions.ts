@@ -1,98 +1,105 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import {
-  ROOT_CONVERSATION_ID,
-  type ConversationHandle,
-  type ConversationId,
-  type Harness,
-  type Tx,
-} from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type ConversationHandle, type ConversationId, type Harness, type Tx } from "@earendil-works/pi-durable";
 import { validateHostMaintenanceCommands, type EnvManager } from "@kulo/env";
-import { classifyShellSafetyFloor, isMainBrainProviderId, isWatchOsPlatform, mobileDeviceLabel, resolveEffectiveExecutionMode } from "@kulo/protocol";
 import {
-  buildHostActionConfirmCard,
-  effectiveConfirmationEffect,
-  hostActionFingerprint,
-  type KuloActionConfirmations,
-  type PendingActionConfirmation,
+  classifyShellSafetyFloor, isMainBrainProviderId, isWatchOsPlatform,
+  mobileDeviceLabel, resolveEffectiveExecutionMode, type TicketRecord,
+} from "@kulo/protocol";
+import {
+  buildHostActionConfirmCard, effectiveConfirmationEffect, hostActionFingerprint,
+  type KuloActionConfirmations, type PendingActionConfirmation,
 } from "./action-confirmations.js";
-import {
-  submitAutomaticChatInput,
-  type AutomaticChatInputDraft,
-} from "./chat-control.js";
+import { submitAutomaticChatInput, type AutomaticChatInputDraft } from "./chat-control.js";
 import { chatRoutingData } from "./chat-submissions.js";
 import type { KuloConnections } from "./connections.js";
+import { compact } from "./core/validation.js";
 import { reconcileTopicRoutingTarget, resolveHostActionTargetEnv } from "./env-routing-policy.js";
-import {
-  executeApprovedHostAction,
-  type ExecuteApprovedHostActionDeps,
-} from "./host-action-execution.js";
-import type {
-  HubRuntimeGates,
-  InlineDispatchWaiters,
-  TurnContextReader,
-} from "./hub-kernel-ports.js";
+import type { HubRuntimeGates, InlineDispatchWaiters, TurnContextReader } from "./hub-kernel-ports.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloProjects } from "./projects.js";
 import { formatHostActionRequestMessage, formatHostActionResultMessage } from "./prompts.js";
 import { KuloSettingsDoc } from "./settings.js";
 import { CoordinatorEventEntry, KuloStateDoc, isTicketUnfinished } from "./state.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
-import type {
-  HostActionCaller,
-  HostActionDecideOutcome,
-  HostActionRunOutcome,
-} from "./tools-host-action.js";
+import type { HostActionCaller, HostActionDecideOutcome, HostActionRunOutcome } from "./tools-host-action.js";
+
+export interface ExecuteApprovedHostActionDeps {
+  actionConfirmations: Pick<KuloActionConfirmations, "markDispatched" | "markOutcome">;
+  envManager: Pick<EnvManager, "requestHostAction">;
+  redact: (text: string) => string;
+  recordOutwardAction: (ticketId: string, summary: string, context?: Context) => Promise<void>;
+}
+
+export type ExecuteApprovedHostActionResult =
+  | { status: "already_dispatched" }
+  | { status: "executed"; result: Awaited<ReturnType<EnvManager["requestHostAction"]>>; summaryText: string }
+  | { status: "failed"; preDispatch: boolean; error: unknown; errorMessage: string; summaryText: string };
+
+/** Unified idempotent executor for approved `host_action` confirmations (`markDispatched -> execute -> markOutcome`). */
+export async function executeApprovedHostAction(
+  deps: ExecuteApprovedHostActionDeps,
+  resolved: PendingActionConfirmation,
+  options: { actorLabel: "用户" | "主智能体"; context?: Context },
+): Promise<ExecuteApprovedHostActionResult> {
+  if (resolved.payload.kind !== "host_action") return { status: "already_dispatched" };
+  const { payload } = resolved;
+  const { context, actorLabel } = options;
+  if (!(await deps.actionConfirmations.markDispatched(resolved.id, context))) return { status: "already_dispatched" };
+  if (payload.ticketId) await deps.recordOutwardAction(payload.ticketId, `host_action:${payload.summary}`, context);
+
+  const envLabel = `${deps.redact(payload.envName)} (${payload.envId})`;
+  const safeSummary = deps.redact(payload.summary);
+  try {
+    const result = await deps.envManager.requestHostAction(
+      payload.envId,
+      compact({ kind: "run" as const, commands: payload.commands, cwd: payload.cwd, timeoutMs: payload.timeoutMs, executionMode: payload.executionMode }),
+      context?.abortSignal,
+    );
+    await deps.actionConfirmations.markOutcome(resolved.id, "confirmed", undefined, context);
+    return {
+      status: "executed", result,
+      summaryText: `${actorLabel}已批准并在 ${envLabel} 上执行完成本机操作「${safeSummary}」。执行结果：\n${deps.redact(JSON.stringify(result))}`,
+    };
+  } catch (error) {
+    const errorMessage = deps.redact(error instanceof Error ? error.message : "本机操作执行失败");
+    const errCode = (error as { code?: unknown })?.code;
+    const preDispatch = errCode === "env_offline" || errCode === "env_unavailable";
+    await deps.actionConfirmations.markOutcome(resolved.id, preDispatch ? "failed_pre_dispatch" : "unknown", errorMessage, context);
+    const tail = preDispatch
+      ? `但目标设备当时离线未发出：${errorMessage}`
+      : `命令已发出但回执未决（未自动重放）：${errorMessage}。请先通过只读命令核验实际状态，切勿盲目重复执行。`;
+    return { status: "failed", preDispatch, error, errorMessage, summaryText: `${actorLabel}已批准在 ${envLabel} 上执行本机操作「${safeSummary}」，${tail}` };
+  }
+}
 
 export function buildHostActionResultDraft(params: {
-  requestId: string;
-  refId: string;
-  envId: string;
-  envName: string;
-  body: string;
-  instruction: string;
-  redact: (text: string) => string;
+  requestId: string; refId: string; envId: string; envName: string;
+  body: string; instruction: string; redact: (text: string) => string;
 }): AutomaticChatInputDraft {
-  const safeEnvName = params.redact(params.envName);
-  const content = params.redact(
-    formatHostActionResultMessage({ body: params.redact(params.body), instruction: params.instruction }),
-  );
   return {
-    type: "input",
-    content,
-    whenBusy: "followUp",
-    requestId: params.requestId,
+    type: "input", whenBusy: "followUp", requestId: params.requestId,
+    content: params.redact(formatHostActionResultMessage({ body: params.redact(params.body), instruction: params.instruction })),
     entry: {
       kind: CoordinatorEventEntry.kind,
-      data: {
-        eventKind: "host_action_result",
-        requestId: params.refId,
-        envId: params.envId,
-        envName: safeEnvName,
-        createdAt: Date.now(),
-      },
+      data: { eventKind: "host_action_result", requestId: params.refId, envId: params.envId, envName: params.redact(params.envName), createdAt: Date.now() },
     },
   };
 }
 
 async function submitHostActionWakeInTx(
-  tx: Tx,
-  origin: ConversationHandle,
-  draft: AutomaticChatInputDraft,
-  injectTools?: () => Promise<void>,
+  tx: Tx, origin: ConversationHandle, draft: AutomaticChatInputDraft, injectTools?: () => Promise<void>,
 ): Promise<{ contextOnly: boolean }> {
   const settings = await tx.doc(KuloSettingsDoc);
-  const stateInTx = await tx.doc(KuloStateDoc);
-  if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), stateInTx)) {
-    const topicId = stateInTx.conversationToTopic?.[String(origin.id)];
-    const topic = topicId ? stateInTx.topics?.[topicId] : undefined;
+  const state = await tx.doc(KuloStateDoc);
+  if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), state)) {
+    const topicId = state.conversationToTopic?.[String(origin.id)];
+    const topic = topicId ? state.topics?.[topicId] : undefined;
     if (topic && (topic.deletedAt !== undefined || topic.archived)) return { contextOnly: true };
     if (draft.requestId && (await tx.submissionByRequest(origin.id, draft.requestId))) return { contextOnly: true };
-    const text = typeof draft.content === "string" ? draft.content : "";
-    await origin.submit(tx, {
-      type: "write",
-      ...(draft.requestId ? { requestId: draft.requestId } : {}),
-      entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind, (draft.entry.data ?? {}) as Record<string, unknown>),
-    });
+    await origin.submit(tx, compact({
+      type: "write" as const, requestId: draft.requestId,
+      entry: buildContextOnlyWriteEntry(typeof draft.content === "string" ? draft.content : "", CoordinatorEventEntry.kind, (draft.entry.data ?? {}) as Record<string, unknown>),
+    }));
     return { contextOnly: true };
   }
   await injectTools?.();
@@ -115,527 +122,292 @@ export interface HubHostActionsDeps {
   ) => Promise<unknown>;
 }
 
-export class HubHostActions {
-  readonly #deps: HubHostActionsDeps;
+const ALREADY_RESOLVED_MSG = "该本机操作申请已被处理完成。";
+const RESUME_AFTER_EXEC = "\n请基于实际执行结果继续验证并完成当前任务。";
 
-  constructor(deps: HubHostActionsDeps) {
-    this.#deps = deps;
-  }
+export class HubHostActions {
+  readonly #d: HubHostActionsDeps;
+  constructor(deps: HubHostActionsDeps) { this.#d = deps; }
+  #redact = (text: string) => this.#d.connectionManager.redact(text);
 
   execDeps(): ExecuteApprovedHostActionDeps {
     return {
-      actionConfirmations: this.#deps.actionConfirmations,
-      envManager: this.#deps.envManager,
-      redact: (text) => this.#deps.connectionManager.redact(text),
+      actionConfirmations: this.#d.actionConfirmations,
+      envManager: this.#d.envManager,
+      redact: this.#redact,
       recordOutwardAction: (ticketId, summary, context) =>
-        this.#deps.runtimeGates.recordTicketOutwardAction(ticketId, undefined, "host_action", summary, context),
+        this.#d.runtimeGates.recordTicketOutwardAction(ticketId, undefined, "host_action", summary, context),
     };
   }
 
-  async #resolveTargetEnv(
-    caller: HostActionCaller,
-    requestedEnvId: string | undefined,
-    context: Context,
-  ): Promise<{ envId: string; envName: string; routedToHubFallback?: boolean }> {
+  async #setTicketWaiting(ticketId: string, guard: (ticket: TicketRecord) => boolean, waiting: TicketRecord["waiting"], context: Context): Promise<void> {
+    const now = Date.now();
+    await this.#d.harness.commit(async (tx) => {
+      const ticket = (await tx.doc(KuloStateDoc)).tickets[ticketId];
+      if (!ticket || !guard(ticket)) return;
+      ticket.waiting = waiting;
+      ticket.updatedAt = now;
+    }, context);
+  }
+
+  async #resolveTargetEnv(caller: HostActionCaller, requestedEnvId: string | undefined, context: Context) {
+    const { envManager, harness, projects, turnContext } = this.#d;
     if (caller.kind === "worker") {
-      const descriptor = this.#deps.envManager.getEnvDescriptor(caller.envId);
-      if (!descriptor) throw new Error(`找不到执行设备 '${caller.envId}'。`);
-      if (!descriptor.online) throw new Error(`目标设备 '${descriptor.name}' (${caller.envId}) 当前离线。`);
-      if (descriptor.executionKind === "native-device" || isWatchOsPlatform(descriptor.platform)) {
-        throw new Error(`设备 '${descriptor.name}' 是 ${mobileDeviceLabel(descriptor.platform)}，不支持电脑本机操作。`);
+      const desc = envManager.getEnvDescriptor(caller.envId);
+      if (!desc) throw new Error(`找不到执行设备 '${caller.envId}'。`);
+      if (!desc.online) throw new Error(`目标设备 '${desc.name}' (${caller.envId}) 当前离线。`);
+      if (desc.executionKind === "native-device" || isWatchOsPlatform(desc.platform)) {
+        throw new Error(`设备 '${desc.name}' 是 ${mobileDeviceLabel(desc.platform)}，不支持电脑本机操作。`);
       }
-      return { envId: descriptor.id, envName: descriptor.name || descriptor.id };
+      return { envId: desc.id, envName: desc.name || desc.id };
     }
-    const state = await this.#deps.harness.snapshot(KuloStateDoc, context);
+    const state = await harness.snapshot(KuloStateDoc, context);
     const topicId = caller.isSettings ? undefined : state?.conversationToTopic?.[String(caller.conversationId)];
     const topic = topicId ? state?.topics?.[topicId] : undefined;
-    const projectDeviceId = topic?.projectId
-      ? (await this.#deps.projects.get(topic.projectId, context).catch(() => undefined))?.deviceId
-      : undefined;
+    const projectDeviceId = topic?.projectId ? (await projects.get(topic.projectId, context).catch(() => undefined))?.deviceId : undefined;
     let messageTargetDeviceId: string | undefined;
     let sourceDeviceId: string | undefined;
     let currentText: string | undefined;
     let priorUserTurns: Awaited<ReturnType<TurnContextReader["recentPriorUserTurns"]>> | undefined;
-    if (!requestedEnvId?.trim() && this.#deps.turnContext) {
-      const inputs = await this.#deps.turnContext
-        .currentControlInputs(caller.conversationId, context, caller.toolTaskId)
-        .catch(() => []);
+    if (!requestedEnvId?.trim() && turnContext) {
+      const inputs = await turnContext.currentControlInputs(caller.conversationId, context, caller.toolTaskId).catch(() => []);
       const first = chatRoutingData(inputs[0]);
       messageTargetDeviceId = reconcileTopicRoutingTarget(first.targetDeviceId, topic?.targetDeviceId, Boolean(topic));
       sourceDeviceId = first.source?.deviceId;
       currentText = first.text;
       if (!projectDeviceId && !messageTargetDeviceId && !topic?.targetDeviceId) {
-        priorUserTurns = await this.#deps.turnContext
-          .recentPriorUserTurns(
-            caller.conversationId,
-            context,
-            caller.toolTaskId,
-            new Set(inputs.map((entry) => entry.id)),
-          )
+        priorUserTurns = await turnContext
+          .recentPriorUserTurns(caller.conversationId, context, caller.toolTaskId, new Set(inputs.map((e) => e.id)))
           .catch(() => []);
       }
     }
     const resolved = resolveHostActionTargetEnv({
-      requestedEnvId,
-      projectDeviceId,
-      messageTargetDeviceId,
-      topicTargetDeviceId: topic?.targetDeviceId,
-      sourceDeviceId,
-      currentText,
-      priorUserTurns,
-      envs: this.#deps.envManager.listEnvs(),
-      getEnvDescriptor: (id) => this.#deps.envManager.getEnvDescriptor(id),
-      localEnvId: this.#deps.envManager.localEnvId,
-      pickDefaultEnvId: () => this.#deps.envManager.pickDefaultEnvId(),
+      requestedEnvId, projectDeviceId, messageTargetDeviceId, topicTargetDeviceId: topic?.targetDeviceId,
+      sourceDeviceId, currentText, priorUserTurns, envs: envManager.listEnvs(),
+      getEnvDescriptor: (id) => envManager.getEnvDescriptor(id),
+      localEnvId: envManager.localEnvId, pickDefaultEnvId: () => envManager.pickDefaultEnvId(),
     });
     if (!resolved.ok) throw new Error(resolved.message);
-    return {
-      envId: resolved.envId,
-      envName: resolved.descriptor.name || resolved.envId,
-      ...(resolved.routedToHubFallback ? { routedToHubFallback: true } : {}),
-    };
+    return compact({ envId: resolved.envId, envName: resolved.descriptor.name || resolved.envId, routedToHubFallback: resolved.routedToHubFallback ? true : undefined });
   }
 
   async inspect(
     caller: HostActionCaller,
-    input: {
-      envId?: string;
-      scope: "summary" | "processes" | "ports";
-      filter?: string;
-      paths?: string[];
-      limit?: number;
-    },
+    input: { envId?: string; scope: "summary" | "processes" | "ports"; filter?: string; paths?: string[]; limit?: number },
     context: Context,
   ) {
     const { envId, envName, routedToHubFallback } = await this.#resolveTargetEnv(caller, input.envId, context);
-    const result = await this.#deps.envManager.requestHostAction(
+    const result = await this.#d.envManager.requestHostAction(
       envId,
-      {
-        kind: "inspect",
-        scope: input.scope,
-        ...(input.filter ? { filter: input.filter } : {}),
-        ...(input.paths?.length ? { paths: input.paths } : {}),
-        ...(input.limit !== undefined ? { limit: input.limit } : {}),
-      },
+      compact({ kind: "inspect" as const, scope: input.scope, filter: input.filter || undefined, paths: input.paths?.length ? input.paths : undefined, limit: input.limit }),
       context.abortSignal,
     );
-    return { envId, envName, ...(routedToHubFallback ? { routedToHubFallback: true } : {}), result };
+    return compact({ envId, envName, routedToHubFallback, result });
   }
 
   async run(
     caller: HostActionCaller,
-    input: {
-      envId?: string;
-      summary: string;
-      commands: string[];
-      cwd?: string;
-      timeoutMs?: number;
-    },
+    input: { envId?: string; summary: string; commands: string[]; cwd?: string; timeoutMs?: number },
     context: Context,
   ): Promise<HostActionRunOutcome> {
-    if (caller.kind === "worker" && caller.readOnly) {
-      throw new Error("当前角色为只读模式，不能执行本机变更命令。");
-    }
+    const { envManager, harness, actionConfirmations, inlineWaiters, runtimeGates } = this.#d;
+    if (caller.kind === "worker" && caller.readOnly) throw new Error("当前角色为只读模式，不能执行本机变更命令。");
     const { envId, envName, routedToHubFallback } = await this.#resolveTargetEnv(caller, input.envId, context);
-    const targetDescriptor = this.#deps.envManager.getEnvDescriptor(envId);
-    const workerState = caller.kind === "worker"
-      ? await this.#deps.harness.snapshot(KuloStateDoc, context)
-      : undefined;
-    const frozenWorkerMode = caller.kind === "worker"
-      ? workerState?.ticketExecutionModes?.[caller.ticketId]
-      : undefined;
-    const baseTrustMode =
-      caller.kind === "worker" && frozenWorkerMode?.runEpoch === caller.runEpoch
-        ? frozenWorkerMode.mode
-        : this.#deps.envManager.getExecutionTrustMode();
+    const workerState = caller.kind === "worker" ? await harness.snapshot(KuloStateDoc, context) : undefined;
+    const frozen = caller.kind === "worker" ? workerState?.ticketExecutionModes?.[caller.ticketId] : undefined;
     const executionMode = resolveEffectiveExecutionMode({
-      hubTrustMode: baseTrustMode,
-      descriptor: targetDescriptor,
-      isLocal: this.#deps.envManager.isLocalEnv(envId),
+      hubTrustMode: caller.kind === "worker" && frozen?.runEpoch === caller.runEpoch ? frozen.mode : envManager.getExecutionTrustMode(),
+      descriptor: envManager.getEnvDescriptor(envId),
+      isLocal: envManager.isLocalEnv(envId),
     });
     validateHostMaintenanceCommands(input.commands, { executionMode });
+    const runReq = (mode: typeof executionMode) =>
+      compact({ kind: "run" as const, commands: input.commands, cwd: input.cwd, timeoutMs: input.timeoutMs, executionMode: mode });
 
-    // Main Agent holds full personal-assistant authority and executes host actions directly.
     if (caller.kind === "orchestrator") {
-      const result = await this.#deps.envManager.requestHostAction(
-        envId,
-        {
-          kind: "run",
-          commands: input.commands,
-          ...(input.cwd ? { cwd: input.cwd } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-          executionMode,
-        },
-        context.abortSignal,
-      );
-      return { status: "executed", envId, envName, ...(routedToHubFallback ? { routedToHubFallback: true } : {}), result };
+      const result = await envManager.requestHostAction(envId, runReq(executionMode), context.abortSignal);
+      return compact({ status: "executed" as const, envId, envName, routedToHubFallback, result });
     }
-
     if (caller.isSubagent) {
       throw new Error("子智能体不能直接申请本机运维操作；请将待执行的命令清单返回给父级 Worker，由父级 Worker 统一提交给主智能体研判。");
     }
-
     const originConversationId = caller.originConversationId || Number(ROOT_CONVERSATION_ID);
-    const state = workerState;
-    const topicId = state?.conversationToTopic?.[String(originConversationId)];
-    const topic = topicId ? state?.topics?.[topicId] : undefined;
-    if (topic?.deletedAt) throw new Error("所属会话已删除。");
+    const topicId = workerState?.conversationToTopic?.[String(originConversationId)];
+    if (topicId && workerState?.topics?.[topicId]?.deletedAt) throw new Error("所属会话已删除。");
 
     const fingerprint = hostActionFingerprint({
-      envId,
-      commands: input.commands,
-      cwd: input.cwd,
-      ticketId: caller.ticketId,
-      runEpoch: caller.runEpoch,
-      requestId: caller.callId,
+      envId, commands: input.commands, cwd: input.cwd, ticketId: caller.ticketId, runEpoch: caller.runEpoch, requestId: caller.callId,
     });
-    const existing = await this.#deps.actionConfirmations.lookup(originConversationId, "host_action", fingerprint, context);
+    const existing = await actionConfirmations.lookup(originConversationId, "host_action", fingerprint, context);
     if (existing?.status === "approved" && !existing.executed) {
-      const approvedMode = existing.payload.kind === "host_action" && existing.payload.executionMode
-        ? existing.payload.executionMode
-        : executionMode;
-      const result = await this.#deps.envManager.requestHostAction(
-        envId,
-        {
-          kind: "run",
-          commands: input.commands,
-          ...(input.cwd ? { cwd: input.cwd } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-          executionMode: approvedMode,
-        },
-        context.abortSignal,
-      );
-      await this.#deps.actionConfirmations.markExecuted(existing.id, context);
+      const mode = existing.payload.kind === "host_action" && existing.payload.executionMode ? existing.payload.executionMode : executionMode;
+      const result = await envManager.requestHostAction(envId, runReq(mode), context.abortSignal);
+      await actionConfirmations.markExecuted(existing.id, context);
       return { status: "executed", envId, envName, result };
     }
 
-    const redactedSummary = this.#deps.connectionManager.redact(input.summary);
-    const confirmation = await this.#deps.actionConfirmations.createPendingOrchestratorRequest({
-      conversationId: originConversationId,
-      kind: "host_action",
-      fingerprint,
-      payload: {
-        kind: "host_action",
-        envId,
-        envName,
-        summary: redactedSummary,
-        commands: [...input.commands],
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ticketId: caller.ticketId,
-        runEpoch: caller.runEpoch,
-        requestId: caller.callId,
-        executionMode,
-      },
+    const summary = this.#redact(input.summary);
+    const confirmation = await actionConfirmations.createPendingOrchestratorRequest({
+      conversationId: originConversationId, kind: "host_action", fingerprint,
+      payload: compact({
+        kind: "host_action" as const, envId, envName, summary, commands: [...input.commands], cwd: input.cwd,
+        timeoutMs: input.timeoutMs, ticketId: caller.ticketId, runEpoch: caller.runEpoch, requestId: caller.callId, executionMode,
+      }),
     }, context);
-
-    const now = Date.now();
-    await this.#deps.harness.commit(async (tx) => {
-      const doc = await tx.doc(KuloStateDoc);
-      const ticket = doc.tickets[caller.ticketId];
-      if (!ticket || ticket.status !== "running" || ticket.runEpoch !== caller.runEpoch) return;
-      ticket.waiting = {
-        reason: "coordinator",
-        since: now,
-        detail: redactedSummary,
-        waitToken: `host-action-req:${confirmation.id}`,
-        requestId: confirmation.id,
-      };
-      ticket.updatedAt = now;
-    }, context);
-    this.#deps.inlineWaiters.notify(caller.ticketId);
-    await this.#deps.runtimeGates.broadcastTickets(context);
-
-    return {
-      status: "awaiting_orchestrator_decision",
-      requestId: confirmation.id,
-      envId,
-      envName,
-      message: "已将本机操作申请提交给主智能体研判，当前任务已挂起等待裁决。",
-    };
+    await this.#setTicketWaiting(
+      caller.ticketId,
+      (t) => t.status === "running" && t.runEpoch === caller.runEpoch,
+      { reason: "coordinator", since: Date.now(), detail: summary, waitToken: `host-action-req:${confirmation.id}`, requestId: confirmation.id },
+      context,
+    );
+    inlineWaiters.notify(caller.ticketId);
+    await runtimeGates.broadcastTickets(context);
+    return { status: "awaiting_orchestrator_decision", requestId: confirmation.id, envId, envName, message: "已将本机操作申请提交给主智能体研判，当前任务已挂起等待裁决。" };
   }
 
   async relayRequest(ticketId: string): Promise<void> {
-    const state = await this.#deps.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-    const ticket = state?.tickets[ticketId];
-    if (
-      !ticket ||
-      ticket.status !== "waiting" ||
-      ticket.waiting?.reason !== "coordinator" ||
-      !ticket.waiting.waitToken?.startsWith("host-action-req:")
-    ) {
-      return;
-    }
+    const { harness, actionConfirmations, runtimeGates } = this.#d;
+    const ticket = (await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ticketId];
+    if (!ticket || ticket.status !== "waiting" || ticket.waiting?.reason !== "coordinator" || !ticket.waiting.waitToken?.startsWith("host-action-req:")) return;
     const requestId = ticket.waiting.waitToken.slice("host-action-req:".length);
-    const confirmation = await this.#deps.actionConfirmations.getById(requestId, BACKGROUND_CONTEXT);
-    if (!confirmation || confirmation.status !== "pending_orchestrator" || confirmation.payload.kind !== "host_action") {
-      return;
-    }
-    const origin = await this.#deps.harness.conversation(
-      (ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) as ConversationId,
-      BACKGROUND_CONTEXT,
-    );
+    const confirmation = await actionConfirmations.getById(requestId, BACKGROUND_CONTEXT);
+    if (!confirmation || confirmation.status !== "pending_orchestrator" || confirmation.payload.kind !== "host_action") return;
+    const origin = await harness.conversation((ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) as ConversationId, BACKGROUND_CONTEXT);
     if (!origin) return;
-    const payload = confirmation.payload;
-    const safeEnvName = this.#deps.connectionManager.redact(payload.envName);
-    const redactedCommands = payload.commands.map((cmd) => this.#deps.connectionManager.redact(cmd));
+    const { payload } = confirmation;
+    const safeEnvName = this.#redact(payload.envName);
     const message = formatHostActionRequestMessage({
-      requestId: confirmation.id,
-      ticketId: ticket.id,
-      title: ticket.title,
-      envId: payload.envId,
-      envName: safeEnvName,
-      cwd: payload.cwd,
-      summary: this.#deps.connectionManager.redact(payload.summary),
-      commands: redactedCommands,
+      requestId: confirmation.id, ticketId: ticket.id, title: ticket.title, envId: payload.envId,
+      envName: safeEnvName, cwd: payload.cwd, summary: this.#redact(payload.summary), commands: payload.commands.map(this.#redact),
     });
-    const outcome = await this.#deps.harness.commit(
-      (tx) =>
-        submitHostActionWakeInTx(
-          tx,
-          origin,
-          {
-            type: "input",
-            content: this.#deps.connectionManager.redact(message),
-            whenBusy: "followUp",
-            requestId: `kulo:host-action-request:${confirmation.id}`,
-            entry: {
-              kind: CoordinatorEventEntry.kind,
-              data: {
-                eventKind: "host_action_request",
-                requestId: confirmation.id,
-                ticketId: ticket.id,
-                envId: payload.envId,
-                envName: safeEnvName,
-                createdAt: Date.now(),
-              },
-            },
-          },
-          () => injectEventToolsInTx(tx, origin.id, ["kulo_host_action_decide"]),
-        ),
-      BACKGROUND_CONTEXT,
-    );
-    if (!outcome.contextOnly) this.#deps.runtimeGates.resumeIfNotRecovering();
-    await this.#deps.runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
+    const outcome = await harness.commit((tx) => submitHostActionWakeInTx(tx, origin, {
+      type: "input", content: this.#redact(message), whenBusy: "followUp", requestId: `kulo:host-action-request:${confirmation.id}`,
+      entry: {
+        kind: CoordinatorEventEntry.kind,
+        data: { eventKind: "host_action_request", requestId: confirmation.id, ticketId: ticket.id, envId: payload.envId, envName: safeEnvName, createdAt: Date.now() },
+      },
+    }, () => injectEventToolsInTx(tx, origin.id, ["kulo_host_action_decide"])), BACKGROUND_CONTEXT);
+    if (!outcome.contextOnly) runtimeGates.resumeIfNotRecovering();
+    await runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
   }
 
   async decide(
     caller: Extract<HostActionCaller, { kind: "orchestrator" }>,
-    input: {
-      requestId: string;
-      decision: "approve" | "deny" | "ask_user";
-      reason?: string;
-    },
+    input: { requestId: string; decision: "approve" | "deny" | "ask_user"; reason?: string },
     context: Context,
   ): Promise<HostActionDecideOutcome> {
-    const pending = await this.#deps.actionConfirmations.getById(input.requestId, context);
+    const { actionConfirmations, harness, runtimeGates, steerTicket } = this.#d;
+    const pending = await actionConfirmations.getById(input.requestId, context);
     if (!pending || pending.payload.kind !== "host_action" || pending.conversationId !== caller.conversationId) {
       throw new Error(`找不到属于当前会话的本机操作申请 '${input.requestId}'。`);
     }
     if (pending.executed || (pending.status !== "pending_orchestrator" && pending.status !== "pending")) {
-      return { status: "already_resolved", requestId: pending.id, message: "该本机操作申请已被处理完成。" };
+      return { status: "already_resolved", requestId: pending.id, message: ALREADY_RESOLVED_MSG };
     }
-    const payload = pending.payload;
+    const { payload } = pending;
 
     if (input.decision === "ask_user") {
-      const state = await this.#deps.harness.snapshot(KuloStateDoc, context);
-      const topicId = state?.conversationToTopic?.[String(caller.conversationId)];
-      const redactedSummary = this.#deps.connectionManager.redact(payload.summary);
-      const redactedReason = input.reason ? this.#deps.connectionManager.redact(input.reason) : undefined;
-      const redactedCommands = payload.commands.map((cmd) => this.#deps.connectionManager.redact(cmd));
+      const topicId = (await harness.snapshot(KuloStateDoc, context))?.conversationToTopic?.[String(caller.conversationId)];
+      const summary = this.#redact(payload.summary);
+      const reason = input.reason ? this.#redact(input.reason) : undefined;
       const built = buildHostActionConfirmCard({
-        envName: payload.envName,
-        summary: redactedSummary,
-        commands: redactedCommands,
-        cwd: payload.cwd,
-        reason: redactedReason,
+        envName: payload.envName, summary, commands: payload.commands.map(this.#redact), cwd: payload.cwd, reason,
       });
-      const { confirmation } = await this.#deps.actionConfirmations.attachCardToRequest(
-        pending.id,
-        {
-          ...(topicId ? { topicId } : {}),
-          ...(payload.ticketId ? { ticketId: payload.ticketId } : {}),
-          callId: caller.callId,
-          cardInput: built.input,
-          logicalIds: built.logicalIds,
-        },
-        context,
+      const { confirmation } = await actionConfirmations.attachCardToRequest(
+        pending.id, compact({ topicId, ticketId: payload.ticketId, callId: caller.callId, cardInput: built.input, logicalIds: built.logicalIds }), context,
       );
       if (payload.ticketId) {
-        const now = Date.now();
-        await this.#deps.harness.commit(async (tx) => {
-          const doc = await tx.doc(KuloStateDoc);
-          const ticket = doc.tickets[payload.ticketId!];
-          if (!ticket || !isTicketUnfinished(ticket)) return;
-          ticket.waiting = {
-            reason: "user",
-            since: now,
-            detail: redactedReason ? `${redactedSummary}（${redactedReason}）` : redactedSummary,
-            waitToken: `host-action:${confirmation.cardId}`,
-            cardId: confirmation.cardId,
-            requestId: confirmation.id,
-            options: [
-              { id: "confirm", label: "允许", tone: "primary" },
-              { id: "cancel", label: "拒绝", tone: "secondary" },
-            ],
-          };
-          ticket.updatedAt = now;
+        await this.#setTicketWaiting(payload.ticketId, isTicketUnfinished, {
+          reason: "user", since: Date.now(), detail: reason ? `${summary}（${reason}）` : summary,
+          waitToken: `host-action:${confirmation.cardId}`, cardId: confirmation.cardId, requestId: confirmation.id,
+          options: [{ id: "confirm", label: "允许", tone: "primary" }, { id: "cancel", label: "拒绝", tone: "secondary" }],
         }, context);
-        await this.#deps.runtimeGates.broadcastTickets(context);
+        await runtimeGates.broadcastTickets(context);
       }
       return {
-        status: "awaiting_user_confirmation",
-        requestId: confirmation.id,
-        cardId: confirmation.cardId!,
-        envId: payload.envId,
-        envName: payload.envName,
+        status: "awaiting_user_confirmation", requestId: confirmation.id, cardId: confirmation.cardId!, envId: payload.envId, envName: payload.envName,
         message: "已向用户弹出本机操作确认卡片（含允许/拒绝/手动输入），对话不阻塞；若用户直接在聊天中回复，你可以再次调用 kulo_host_action_decide 直接执行并自动收口该卡片。",
       };
     }
 
     const openCardId = pending.cardId;
-    if (input.decision === "deny") {
-      const resolved = await this.#deps.actionConfirmations.resolveProgrammatically(
-        pending.id,
-        {
-          status: "denied",
-          selectedChoiceId: "cancel",
-          resultSummary: openCardId ? "已通过对话拒绝" : "主智能体已拒绝",
-          markExecuted: true,
-        },
-        context,
-      );
-      if (!resolved) {
-        return { status: "already_resolved", requestId: pending.id, message: "该本机操作申请已被处理完成。" };
+    const approve = input.decision === "approve";
+    if (approve && !openCardId) {
+      const frozenTrusted = payload.executionMode === "trusted";
+      for (const cmd of payload.commands) {
+        const floor = classifyShellSafetyFloor(cmd);
+        if (floor.verdict === "block") throw new Error(`本机操作命令触发毁灭性安全底线（${floor.reason ?? "catastrophic"}），禁止放行。`);
+        if (floor.verdict !== "safe" && !frozenTrusted) {
+          throw new Error(`本机操作命令包含无法静态完整解析的 Shell 语法（${floor.reason ?? "unreadable"}），禁止主智能体静默自动放行；请改用 decision='ask_user' 由用户亲自确认。`);
+        }
       }
+    }
+    const resolved = await actionConfirmations.resolveProgrammatically(pending.id, {
+      status: approve ? "approved" : "denied", selectedChoiceId: approve ? "confirm" : "cancel",
+      resultSummary: (openCardId ? "已通过对话" : "主智能体已") + (approve ? "允许" : "拒绝"), markExecuted: !approve,
+    }, context);
+    if (!resolved) return { status: "already_resolved", requestId: pending.id, message: ALREADY_RESOLVED_MSG };
+
+    if (!approve) {
       if (payload.ticketId) {
-        const reasonText = input.reason ? this.#deps.connectionManager.redact(input.reason) : "主智能体评估后拒绝了该本机操作。";
-        await this.#deps.steerTicket({
-          ticketId: payload.ticketId,
-          commandId: `host-action:${resolved.id}:denied`,
+        const reasonText = input.reason ? this.#redact(input.reason) : "主智能体评估后拒绝了该本机操作。";
+        await steerTicket({
+          ticketId: payload.ticketId, commandId: `host-action:${resolved.id}:denied`,
           text: `主智能体拒绝了在 ${payload.envName} (${payload.envId}) 上执行的本机操作「${payload.summary}」。原因/指引：${reasonText}\n请勿重复同一操作，按指引调整方案或向主智能体汇报。`,
           originConversationId: caller.conversationId,
         }, context);
       }
-      return {
-        status: "denied",
-        requestId: resolved.id,
-        ...(payload.ticketId ? { ticketId: payload.ticketId } : {}),
-        ...(openCardId ? { settledCardId: openCardId } : {}),
-        message: "已拒绝该本机操作并通知 Worker 调整方案。",
-      };
+      return compact({ status: "denied" as const, requestId: resolved.id, ticketId: payload.ticketId, settledCardId: openCardId, message: "已拒绝该本机操作并通知 Worker 调整方案。" });
     }
 
-    // decision === "approve"
-    if (!openCardId) {
-      const frozenTrusted = payload.executionMode === "trusted";
-      for (const cmd of payload.commands) {
-        const floor = classifyShellSafetyFloor(cmd);
-        if (floor.verdict === "block") {
-          throw new Error(
-            `本机操作命令触发毁灭性安全底线（${floor.reason ?? "catastrophic"}），禁止放行。`,
-          );
-        }
-        if (floor.verdict !== "safe" && !frozenTrusted) {
-          throw new Error(
-            `本机操作命令包含无法静态完整解析的 Shell 语法（${floor.reason ?? "unreadable"}），禁止主智能体静默自动放行；请改用 decision='ask_user' 由用户亲自确认。`,
-          );
-        }
-      }
-    }
-    const resolved = await this.#deps.actionConfirmations.resolveProgrammatically(
-      pending.id,
-      {
-        status: "approved",
-        selectedChoiceId: "confirm",
-        resultSummary: openCardId ? "已通过对话允许" : "主智能体已允许",
-        markExecuted: false,
-      },
-      context,
-    );
-    if (!resolved) {
-      return { status: "already_resolved", requestId: pending.id, message: "该本机操作申请已被处理完成。" };
-    }
     const exec = await executeApprovedHostAction(this.execDeps(), resolved, { actorLabel: "主智能体", context });
     if (exec.status === "already_dispatched") {
       return { status: "already_resolved", requestId: resolved.id, message: "该本机操作申请已发出或已处理完成，切勿重复执行。" };
     }
     if (exec.status === "failed") throw exec.error;
     if (payload.ticketId) {
-      await this.#deps.steerTicket({
-        ticketId: payload.ticketId,
-        commandId: `host-action:${resolved.id}:approved`,
-        text: `${exec.summaryText}\n请基于实际执行结果继续验证并完成当前任务。`,
-        originConversationId: caller.conversationId,
+      await steerTicket({
+        ticketId: payload.ticketId, commandId: `host-action:${resolved.id}:approved`,
+        text: exec.summaryText + RESUME_AFTER_EXEC, originConversationId: caller.conversationId,
       }, context);
     }
-    return {
-      status: "executed",
-      requestId: resolved.id,
-      envId: payload.envId,
-      envName: payload.envName,
-      result: exec.result,
-      ...(openCardId ? { settledCardId: openCardId } : {}),
-      message: "已批准并执行完成，Worker 已恢复继续推进（如无需向用户汇报，可直接回复 [COORDINATOR_OK]）。",
-    };
+    return compact({
+      status: "executed" as const, requestId: resolved.id, envId: payload.envId, envName: payload.envName, result: exec.result,
+      settledCardId: openCardId, message: "已批准并执行完成，Worker 已恢复继续推进（如无需向用户汇报，可直接回复 [COORDINATOR_OK]）。",
+    });
   }
 
-  async executeResolvedHostAction(
-    resolved: PendingActionConfirmation,
-    conversationId: number,
-  ): Promise<void> {
+  async executeResolvedHostAction(resolved: PendingActionConfirmation, conversationId: number): Promise<void> {
     if (resolved.payload.kind !== "host_action" || effectiveConfirmationEffect(resolved) !== "none") return;
-    const payload = resolved.payload;
+    const { actionConfirmations, harness, steerTicket } = this.#d;
+    const { payload } = resolved;
     const refId = resolved.cardId ?? resolved.id;
+    const resumeTicket = async (commandId: string, text: string, label: string) => {
+      if (!payload.ticketId) return;
+      try { await steerTicket({ ticketId: payload.ticketId, commandId, text, internalResume: true }); }
+      catch (err) { console.warn(`[KuloConfirmation] Failed to resume worker after host action ${label}`, err instanceof Error ? err.message : String(err)); }
+    };
     if (resolved.status !== "approved") {
-      await this.#deps.actionConfirmations.markOutcome(resolved.id, "confirmed");
-      if (payload.ticketId) {
-        const safeEnvName = this.#deps.connectionManager.redact(payload.envName);
-        const safeSummary = this.#deps.connectionManager.redact(payload.summary);
-        try {
-          await this.#deps.steerTicket({
-            ticketId: payload.ticketId,
-            commandId: `host-action:${refId}:denied`,
-            text: `用户拒绝了在 ${safeEnvName} (${payload.envId}) 上执行的本机操作「${safeSummary}」。请勿再次尝试同一操作，直接按现状向主智能体汇报。`,
-            internalResume: true,
-          });
-        } catch (error) {
-          console.warn("[KuloConfirmation] Failed to resume worker after host action denial", error instanceof Error ? error.message : String(error));
-        }
-      }
+      await actionConfirmations.markOutcome(resolved.id, "confirmed");
+      await resumeTicket(
+        `host-action:${refId}:denied`,
+        `用户拒绝了在 ${this.#redact(payload.envName)} (${payload.envId}) 上执行的本机操作「${this.#redact(payload.summary)}」。请勿再次尝试同一操作，直接按现状向主智能体汇报。`,
+        "denial",
+      );
       return;
     }
-
     const exec = await executeApprovedHostAction(this.execDeps(), resolved, { actorLabel: "用户" });
     if (exec.status === "already_dispatched") return;
-    const summaryText = exec.summaryText;
-
     if (payload.ticketId) {
-      try {
-        await this.#deps.steerTicket({
-          ticketId: payload.ticketId,
-          commandId: `host-action:${refId}:approved`,
-          text: `${summaryText}\n请基于实际执行结果继续验证并完成当前任务。`,
-          internalResume: true,
-        });
-      } catch (error) {
-        console.warn("[KuloConfirmation] Failed to resume worker after host action execution", error instanceof Error ? error.message : String(error));
-      }
+      await resumeTicket(`host-action:${refId}:approved`, exec.summaryText + RESUME_AFTER_EXEC, "execution");
       return;
     }
-
-    const origin = await this.#deps.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
-    if (origin) {
-      const draft = buildHostActionResultDraft({
-        requestId: `kulo:host-action-result:${refId}`,
-        refId,
-        envId: payload.envId,
-        envName: payload.envName,
-        body: summaryText,
-        instruction: "请用当前对话语言向用户简洁反馈实际执行结果，不要暴露内部卡片或工单编号。",
-        redact: (text) => this.#deps.connectionManager.redact(text),
-      });
-      await this.#deps.harness.commit((tx) => submitHostActionWakeInTx(tx, origin, draft), BACKGROUND_CONTEXT);
-    }
+    const origin = await harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
+    if (!origin) return;
+    const draft = buildHostActionResultDraft({
+      requestId: `kulo:host-action-result:${refId}`, refId, envId: payload.envId, envName: payload.envName,
+      body: exec.summaryText, instruction: "请用当前对话语言向用户简洁反馈实际执行结果，不要暴露内部卡片或工单编号。", redact: this.#redact,
+    });
+    await harness.commit((tx) => submitHostActionWakeInTx(tx, origin, draft), BACKGROUND_CONTEXT);
   }
 }

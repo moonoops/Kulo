@@ -4,49 +4,26 @@ import type { ConversationId, Harness, JsonObject } from "@earendil-works/pi-dur
 import type { EnvManager } from "@kulo/env";
 import {
   resolveEffectiveExecutionMode,
-  type ComputerPreviewInputEvent,
-  type ComputerPreviewSessionView,
-  type ComputerPreviewUpdate,
-  type ComputerUseConfigurationInput,
-  type ComputerUseSettings,
-  type InheritedBrowserSession,
-  type TicketRecord,
+  type ComputerPreviewInputEvent, type ComputerPreviewSessionView, type ComputerPreviewUpdate,
+  type ComputerUseConfigurationInput, type ComputerUseSettings, type ExecutionTrustMode,
+  type InheritedBrowserSession, type TicketRecord,
 } from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
 import type { KuloCapabilities } from "./capabilities.js";
 import { submitAutomaticChatInput } from "./chat-control.js";
 import {
-  ActiveComputerHandoffTracker,
-  COMPUTER_HANDOFF_TTL_MS,
-  buildComputerHandoffCard,
-  computerHandoffFingerprint,
-  formatComputerHandoffResumePrompt,
+  ActiveComputerHandoffTracker, COMPUTER_HANDOFF_TTL_MS, buildComputerHandoffCard,
+  computerHandoffFingerprint, formatComputerHandoffResumePrompt, type ActiveComputerHandoff,
 } from "./computer-handoff.js";
 import {
-  BROWSER_SESSION_TRANSFERRED_ERROR,
-  TransferredBrowserSessionTombstones,
-  buildTicketComputerSessionCleanupTasks,
-  commitOrchestratorBrowserTransfer,
-  findComputerPreviewTarget,
-  forceCloseTicketComputerSessions,
-  formatPreviewHandoff,
-  hydrateInheritedTicketSessionsForPreview,
-  inspectOrchestratorBrowserCandidate,
-  resolveOrHydrateWorkerComputerSession,
-  trackOrchestratorBrowserCallEnd,
-  type OrchestratorBrowserTransferCandidate,
-  type OrchestratorComputerSession,
-  type TrackedComputerSession,
+  BROWSER_SESSION_TRANSFERRED_ERROR, TransferredBrowserSessionTombstones, extractBrowserProfileModeFromResult,
+  type BrowserProfileMode, type OrchestratorBrowserTransferCandidate,
 } from "./computer-session-transfer.js";
 import type { KuloConnections } from "./connections.js";
+import { compact } from "./core/validation.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
 import type { HubMediaDelivery } from "./hub-media-delivery.js";
-import {
-  CoordinatorEventEntry,
-  KuloStateDoc,
-  isOrchestratorConversation,
-  resolveTicketExecutionScope,
-} from "./state.js";
+import { CoordinatorEventEntry, KuloStateDoc, isOrchestratorConversation, resolveTicketExecutionScope } from "./state.js";
 import { canDirectStopTicket } from "./ticket-stop.js";
 import { computerUseSessionId, createComputerUseExtension } from "./tools-computer-use.js";
 
@@ -66,423 +43,356 @@ export interface HubComputerRuntimeDeps {
   connectionManager: Pick<KuloConnections, "redact">;
   runtimeGates: Pick<HubRuntimeGates, "isClosed" | "broadcastTickets" | "resumeIfNotRecovering">;
   mediaDelivery: Pick<HubMediaDelivery, "mediaSource" | "validateMediaSource">;
-  resolveOrchestratorTargetEnvId: (
-    conversationId: number,
-    toolTaskId: number | undefined,
-    context: Context,
-  ) => Promise<{ topicId: string; envId: string }>;
+  resolveOrchestratorTargetEnvId: (conversationId: number, toolTaskId: number | undefined, context: Context) => Promise<{ topicId: string; envId: string }>;
   reconfigureConversations: (context: Context) => Promise<void>;
   stopTicket: (ticketId: string, reason: string, context: Context, commandId: string) => Promise<unknown>;
-  steerTicket: (
-    params: { ticketId: string; commandId: string; text: string },
-    context: Context,
-  ) => Promise<unknown>;
+  steerTicket: (params: { ticketId: string; commandId: string; text: string }, context: Context) => Promise<unknown>;
 }
 
-/**
- * Owns browser/desktop computer-use sessions, human handoff cards, live previews,
- * and idle orchestrator browser sessions via explicit two-phase binding:
- *   1. HubComputerController.createShell(...) before Harness.open()
- *   2. controller.attachRuntime(deps) once KuloHub runtime dependencies exist.
- */
+type ToolKind = "browser" | "desktop";
+
+interface TrackedSession {
+  ticketId: string; envId: string; tool: ToolKind; sessionId: string;
+  conversationId?: number; runEpoch: number; app?: string;
+}
+
+interface OrchSession {
+  topicId: string; conversationId: number; envId: string; tool: ToolKind;
+  sessionId: string; profileMode?: BrowserProfileMode; app?: string; idleTimer: ReturnType<typeof setTimeout>;
+}
+
+const previewHash = (key: string) => createHash("sha256").update(key).digest("hex");
+const isChat = (ticketId: string) => ticketId.startsWith("chat:");
+const chatTopic = (ticketId: string) => ticketId.split(":")[1] ?? "root";
+const chatHandoffKey = (topicId: string, tool: ToolKind, envId: string) => `chat:${topicId}:${tool}:${envId}`;
+const chatPreviewKey = (topicId: string, tool: ToolKind, sid: string) => `chat:${topicId}:${tool}:${sid}`;
+const sessKey = (ticketId: string, tool: ToolKind, sid: string) => `${ticketId}:${tool}:${sid}`;
+
+function formatHandoff(h: Readonly<ActiveComputerHandoff> | undefined, active: boolean, tool: ToolKind) {
+  if (!active || !h) return undefined;
+  return compact({
+    requestId: h.requestId, cardId: h.cardId, reason: h.reason, target: h.tool,
+    expiresAt: h.expiresAt, url: h.url, app: h.app, interactive: tool === "browser",
+  });
+}
+
+/** Owns browser/desktop computer-use sessions, human handoff cards, live previews, and idle orchestrator sessions. */
 export class HubComputerController {
-  readonly #envManager: HubComputerShellOptions["envManager"];
-  readonly #orchestratorBrowserIdleMs: number;
-  readonly #computerSessions = new Map<string, TrackedComputerSession>();
-  readonly #computerHandoffs = new ActiveComputerHandoffTracker();
-  readonly #orchestratorSessions = new Map<string, OrchestratorComputerSession>();
-  readonly #inFlightOrchestratorBrowser = new Map<string, number>();
-  readonly #transferTombstones = new TransferredBrowserSessionTombstones();
-  readonly #closedTicketSessions = new Set<string>();
-  #hydratedTicketsRef: Readonly<Record<string, TicketRecord>> | undefined;
-  #computerUseSettings: ComputerUseSettings = { browserEnabled: true, desktopEnabled: true };
+  readonly #env: HubComputerShellOptions["envManager"];
+  readonly #idleMs: number;
+  readonly #sessions = new Map<string, TrackedSession>();
+  readonly #handoffs = new ActiveComputerHandoffTracker();
+  readonly #orch = new Map<string, OrchSession>();
+  readonly #inFlight = new Map<string, number>();
+  readonly #tombstones = new TransferredBrowserSessionTombstones();
+  readonly #closed = new Set<string>();
+  #hydratedRef: Readonly<Record<string, TicketRecord>> | undefined;
+  #settings: ComputerUseSettings = { browserEnabled: true, desktopEnabled: true };
   #runtime: HubComputerRuntimeDeps | null = null;
 
   private constructor(options: HubComputerShellOptions) {
-    this.#envManager = options.envManager;
-    this.#orchestratorBrowserIdleMs = options.orchestratorBrowserIdleMs;
+    this.#env = options.envManager;
+    this.#idleMs = options.orchestratorBrowserIdleMs;
   }
 
-  static createShell(options: HubComputerShellOptions): {
-    controller: HubComputerController;
-    extension: ReturnType<typeof createComputerUseExtension>;
-  } {
-    const controller = new HubComputerController(options);
+  static createShell(options: HubComputerShellOptions) {
+    const c = new HubComputerController(options);
     const extension = createComputerUseExtension({
-      scope: (api, tool) => controller.#resolveExtensionScope(api, tool ?? "browser"),
-      execute: (envId, request, signal) => {
-        if (request.tool === "browser" && !controller.#computerUseSettings.browserEnabled) {
-          throw new Error("浏览器操控已关闭，请在「工具与技能 → 电脑操控」中开启。");
+      scope: (api, tool) => c.#resolveScope(api, tool ?? "browser"),
+      execute: (envId, req, signal) => {
+        if ((req.tool === "browser" && !c.#settings.browserEnabled) || (req.tool === "desktop" && !c.#settings.desktopEnabled)) {
+          throw new Error(`${req.tool === "browser" ? "浏览器" : "桌面"}操控已关闭，请在「工具与技能 → 电脑操控」中开启。`);
         }
-        if (request.tool === "desktop" && !controller.#computerUseSettings.desktopEnabled) {
-          throw new Error("桌面操控已关闭，请在「工具与技能 → 电脑操控」中开启。");
-        }
-        return controller.#envManager.requestComputerUse(envId, request, signal);
+        return c.#env.requestComputerUse(envId, req, signal);
       },
-      sessionOpened: (scope, tool, sessionId) => controller.#onSessionOpened(scope, tool, sessionId),
+      sessionOpened: (scope, tool, sid) => c.#onSessionOpened(scope, tool, sid),
       callStarted: (scope, tool) => {
-        if (tool !== "browser" || !scope.ticketId.startsWith("chat:")) return;
-        const topicId = scope.ticketId.split(":")[1] ?? "root";
-        controller.#inFlightOrchestratorBrowser.set(topicId, (controller.#inFlightOrchestratorBrowser.get(topicId) ?? 0) + 1);
+        if (tool !== "browser" || !isChat(scope.ticketId)) return;
+        const tid = chatTopic(scope.ticketId);
+        c.#inFlight.set(tid, (c.#inFlight.get(tid) ?? 0) + 1);
       },
-      callFinished: (scope, tool, sessionId, request, result) => {
-        if (tool !== "browser" || !scope.ticketId.startsWith("chat:")) return;
-        trackOrchestratorBrowserCallEnd({
-          inFlightBrowserCalls: controller.#inFlightOrchestratorBrowser,
-          orchestratorSessions: controller.#orchestratorSessions,
-          topicId: scope.ticketId.split(":")[1] ?? "root",
-          sessionId,
-          action: request.action,
-          result,
-        });
+      callFinished: (scope, tool, sid, req, res) => {
+        if (tool !== "browser" || !isChat(scope.ticketId)) return;
+        const tid = chatTopic(scope.ticketId);
+        const next = (c.#inFlight.get(tid) ?? 1) - 1;
+        if (next <= 0) c.#inFlight.delete(tid);
+        else c.#inFlight.set(tid, next);
+        if (req.action === "open" && res?.ok) {
+          const mode = extractBrowserProfileModeFromResult(res.data);
+          const entry = c.#orch.get(`${tid}:browser`);
+          if (mode && entry?.sessionId === sid) entry.profileMode = mode;
+        }
       },
-      sessionObserved: (scope, tool, sessionId, app) => {
-        if (scope.ticketId.startsWith("chat:")) {
-          const topicId = scope.ticketId.split(":")[1] ?? "root";
-          const existing = controller.#orchestratorSessions.get(`${topicId}:${tool}`);
-          if (existing && existing.sessionId === sessionId) existing.app = app;
+      sessionObserved: (scope, tool, sid, app) => {
+        const entry = isChat(scope.ticketId)
+          ? c.#orch.get(`${chatTopic(scope.ticketId)}:${tool}`)
+          : c.#sessions.get(sessKey(scope.ticketId, tool, sid));
+        if (entry?.sessionId === sid) entry.app = app;
+      },
+      sessionClosed: async (scope, tool, sid) => {
+        if (isChat(scope.ticketId)) {
+          c.#forgetOrch(chatTopic(scope.ticketId), tool, sid);
           return;
         }
-        const session = controller.#computerSessions.get(`${scope.ticketId}:${tool}:${sessionId}`);
-        if (session) session.app = app;
+        const key = sessKey(scope.ticketId, tool, sid);
+        c.#sessions.delete(key);
+        c.#closed.add(key);
+        if (tool === "browser") await c.#clearPersistedInherited(scope.ticketId, sid);
       },
-      sessionClosed: async (scope, tool, sessionId) => {
-        if (scope.ticketId.startsWith("chat:")) {
-          const topicId = scope.ticketId.split(":")[1] ?? "root";
-          controller.#forgetOrchestratorSession(topicId, tool, sessionId);
-          return;
-        }
-        const key = `${scope.ticketId}:${tool}:${sessionId}`;
-        controller.#computerSessions.delete(key);
-        controller.#closedTicketSessions.add(key);
-        if (tool === "browser") await controller.#clearPersistedInheritedSession(scope.ticketId, sessionId);
-      },
-      requestHandoff: (scope, input, api, ctx) => controller.#requestComputerHandoff(scope, input, api, ctx),
+      requestHandoff: (scope, input, api, ctx) => c.#requestHandoff(scope, input, api, ctx),
     });
-    return { controller, extension };
+    return { controller: c, extension };
   }
 
-  attachRuntime(deps: HubComputerRuntimeDeps): void {
-    this.#runtime = deps;
-  }
+  attachRuntime(deps: HubComputerRuntimeDeps): void { this.#runtime = deps; }
+  get settings(): Readonly<ComputerUseSettings> { return this.#settings; }
+  setInitialSettings(settings: ComputerUseSettings): void { this.#settings = { ...settings }; }
+  clearHandoff(ticketId: string) { return this.#handoffs.clear(ticketId); }
+  activeOrchestratorBrowserEnvId(topicId: string): string | undefined { return this.#orch.get(`${topicId}:browser`)?.envId; }
 
-  #requireRuntime(): HubComputerRuntimeDeps {
+  #rt(): HubComputerRuntimeDeps {
     if (!this.#runtime) throw new Error("HubComputerController runtime not attached.");
     return this.#runtime;
   }
 
-  get settings(): Readonly<ComputerUseSettings> {
-    return this.#computerUseSettings;
+  #envWithCap(envId: string, tool: ToolKind) {
+    const env = this.#env.getEnvDescriptor(envId);
+    return env?.online && env.capabilities.includes(`agent-${tool}`) ? env : undefined;
   }
 
-  setInitialSettings(settings: ComputerUseSettings): void {
-    this.#computerUseSettings = { ...settings };
+  #effectiveMode(envId: string, baseTrustMode?: ExecutionTrustMode) {
+    const descriptor = this.#env.getEnvDescriptor(envId);
+    return resolveEffectiveExecutionMode({
+      hubTrustMode: baseTrustMode ?? this.#env.getExecutionTrustMode(),
+      descriptor,
+      isLocal: descriptor?.kind === "local",
+    });
   }
 
-  clearHandoff(ticketId: string) {
-    return this.#computerHandoffs.clear(ticketId);
-  }
-
-  activeOrchestratorBrowserEnvId(topicId: string): string | undefined {
-    return this.#orchestratorSessions.get(`${topicId}:browser`)?.envId;
+  #trackSession(s: TrackedSession, clearClosed = true): void {
+    const key = sessKey(s.ticketId, s.tool, s.sessionId);
+    if (clearClosed) this.#closed.delete(key);
+    this.#sessions.set(key, s);
   }
 
   inspectOrchestratorBrowserForTransfer(topicId: string, _targetEnvId?: string): OrchestratorBrowserTransferCandidate | undefined {
-    return inspectOrchestratorBrowserCandidate({
-      orchestratorSessions: this.#orchestratorSessions,
-      topicId,
-      getEnvDescriptor: (envId) => this.#envManager.getEnvDescriptor(envId),
-      hasActiveHandoff: (key, sid) => this.#computerHandoffs.hasActiveHandoff(key, sid),
-      inFlightBrowserCalls: this.#inFlightOrchestratorBrowser,
+    const e = this.#orch.get(`${topicId}:browser`);
+    if (!e) return undefined;
+    const profileMode: BrowserProfileMode | undefined = e.profileMode ??
+      (this.#env.getEnvDescriptor(e.envId)?.kind === "local" && process.env.KULO_BROWSER_AUTO_CONNECT === "1" ? "auto_connect" : undefined);
+    return compact({
+      topicId, envId: e.envId, sessionId: e.sessionId, profileMode,
+      hasActiveHandoff: this.#handoffs.hasActiveHandoff(chatHandoffKey(topicId, "browser", e.envId), e.sessionId),
+      hasInFlightCall: (this.#inFlight.get(topicId) ?? 0) > 0,
     });
   }
 
   commitOrchestratorBrowserTransferToTicket(input: {
     topicId: string; expectedSessionId: string; envId: string; ticketId: string; workerConversationId?: number; runEpoch: number;
   }): boolean {
-    const swapped = commitOrchestratorBrowserTransfer({
-      orchestratorSessions: this.#orchestratorSessions, computerSessions: this.#computerSessions, tombstones: this.#transferTombstones,
-      hasActiveHandoff: (key, sid) => this.#computerHandoffs.hasActiveHandoff(key, sid), inFlightBrowserCalls: this.#inFlightOrchestratorBrowser, ...input,
-    });
-    if (swapped) this.#closedTicketSessions.delete(`${input.ticketId}:browser:${input.expectedSessionId}`);
-    return swapped;
+    const orchKey = `${input.topicId}:browser`;
+    const live = this.#orch.get(orchKey);
+    if (!live || live.sessionId !== input.expectedSessionId || live.envId !== input.envId) return false;
+    if (this.#handoffs.hasActiveHandoff(chatHandoffKey(input.topicId, "browser", input.envId), live.sessionId)) return false;
+    if ((this.#inFlight.get(input.topicId) ?? 0) > 0) return false;
+    clearTimeout(live.idleTimer);
+    this.#orch.delete(orchKey);
+    this.#trackSession(compact({
+      ticketId: input.ticketId, envId: input.envId, tool: "browser" as const, sessionId: live.sessionId,
+      conversationId: input.workerConversationId, runEpoch: input.runEpoch,
+    }));
+    this.#tombstones.mark(live.sessionId);
+    return true;
   }
 
-  async configureComputerUse(
-    input: ComputerUseConfigurationInput,
-  ): Promise<{ computerUse: ComputerUseSettings; revision: number }> {
-    const rt = this.#requireRuntime();
+  async configureComputerUse(input: ComputerUseConfigurationInput): Promise<{ computerUse: ComputerUseSettings; revision: number }> {
+    const rt = this.#rt();
     const result = await rt.capabilities.configureComputerUse(input);
-    const previous = this.#computerUseSettings;
-    this.#computerUseSettings = { ...result.computerUse };
-    if (previous.browserEnabled && !result.computerUse.browserEnabled) {
-      for (const entry of [...this.#orchestratorSessions.values()]) {
-        if (entry.tool === "browser") await this.#closeOrchestratorEntry(entry, false);
-      }
-    }
-    if (previous.desktopEnabled && !result.computerUse.desktopEnabled) {
-      for (const entry of [...this.#orchestratorSessions.values()]) {
-        if (entry.tool === "desktop") await this.#closeOrchestratorEntry(entry, false);
-      }
-    }
+    const prev = this.#settings;
+    this.#settings = { ...result.computerUse };
+    if (prev.browserEnabled && !result.computerUse.browserEnabled) await this.#closeOrch((e) => e.tool === "browser", false);
+    if (prev.desktopEnabled && !result.computerUse.desktopEnabled) await this.#closeOrch((e) => e.tool === "desktop", false);
     await rt.reconfigureConversations(BACKGROUND_CONTEXT);
     return result;
   }
 
-  async #resolveExtensionScope(
-    api: { conversationId: ConversationId; taskId: unknown },
-    tool: "browser" | "desktop" = "browser",
-  ) {
-    const rt = this.#requireRuntime();
+  async #resolveScope(api: { conversationId: ConversationId; taskId: unknown }, tool: ToolKind = "browser") {
+    const rt = this.#rt();
+    const convId = Number(api.conversationId);
     const state = await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
     if (isOrchestratorConversation(api.conversationId, state)) {
-      const resolved = await rt.resolveOrchestratorTargetEnvId(
-        Number(api.conversationId),
-        Number(api.taskId),
-        BACKGROUND_CONTEXT,
-      );
-      const orchKey = `${resolved.topicId}:${tool}`;
-      const existing = this.#orchestratorSessions.get(orchKey);
-      if (existing && existing.envId !== resolved.envId) {
-        await this.#closeOrchestratorEntry(existing, false);
-      } else if (existing) {
-        this.#touchOrchestratorSession(
-          resolved.topicId,
-          tool,
-          Number(api.conversationId),
-          resolved.envId,
-          existing.sessionId,
-          existing.app,
-        );
-      }
-      const envDescriptor = this.#envManager.getEnvDescriptor(resolved.envId);
-      const effectiveMode = resolveEffectiveExecutionMode({
-        hubTrustMode: this.#envManager.getExecutionTrustMode(),
-        descriptor: envDescriptor,
-        isLocal: envDescriptor?.kind === "local",
+      const { topicId, envId } = await rt.resolveOrchestratorTargetEnvId(convId, Number(api.taskId), BACKGROUND_CONTEXT);
+      const existing = this.#orch.get(`${topicId}:${tool}`);
+      if (existing && existing.envId !== envId) await this.#closeOrchEntry(existing, false);
+      else if (existing) this.#touchOrch(topicId, tool, convId, envId, existing.sessionId, existing.app);
+      const executionMode = this.#effectiveMode(envId);
+      const runEpoch = tool === "browser" ? (state?.topics?.[topicId]?.browserSessionEpoch ?? 1) : 1;
+      const ticketId = chatHandoffKey(topicId, tool, envId);
+      const preservedSessionId = existing?.envId === envId ? existing.sessionId : undefined;
+      const effectiveSid = preservedSessionId ?? computerUseSessionId({ ticketId, conversationId: convId, runEpoch });
+      return compact({
+        ticketId, conversationId: convId, runEpoch, envId, readOnly: executionMode === "sandboxed", executionMode, preservedSessionId,
+        assertActive: async () => {
+          if (rt.runtimeGates.isClosed()) throw new Error("Hub 已关闭。");
+          const topic = (await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.topics?.[topicId];
+          if (!topic || topic.deletedAt) throw new Error("会话已删除。");
+          if (tool === "browser" && (this.#tombstones.has(effectiveSid) || (topic.browserSessionEpoch ?? 1) !== runEpoch)) {
+            throw new Error(BROWSER_SESSION_TRANSFERRED_ERROR);
+          }
+          if (!this.#env.getEnvDescriptor(envId)?.online) throw new Error("目标电脑已离线，操作会话已停止。");
+        },
       });
-      const topicAtStart = state?.topics?.[resolved.topicId];
-      const runEpoch = tool === "browser" ? (topicAtStart?.browserSessionEpoch ?? 1) : 1;
-      const chatTicketId = `chat:${resolved.topicId}:${tool}:${resolved.envId}`;
-      const preservedSessionId = existing && existing.envId === resolved.envId ? existing.sessionId : undefined;
-      const effectiveSessionId =
-        preservedSessionId ?? computerUseSessionId({ ticketId: chatTicketId, conversationId: Number(api.conversationId), runEpoch });
-      const assertActive = async () => {
-        if (rt.runtimeGates.isClosed()) throw new Error("Hub 已关闭。");
-        const latestState = await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-        const topic = latestState?.topics?.[resolved.topicId];
-        if (!topic || topic.deletedAt) throw new Error("会话已删除。");
-        if (tool === "browser" && (this.#transferTombstones.has(effectiveSessionId) || (topic.browserSessionEpoch ?? 1) !== runEpoch)) {
-          throw new Error(BROWSER_SESSION_TRANSFERRED_ERROR);
-        }
-        const envDesc = this.#envManager.getEnvDescriptor(resolved.envId);
-        if (!envDesc?.online) throw new Error("目标电脑已离线，操作会话已停止。");
-      };
-      return {
-        ticketId: chatTicketId,
-        conversationId: Number(api.conversationId),
-        runEpoch,
-        envId: resolved.envId,
-        readOnly: effectiveMode === "sandboxed",
-        executionMode: effectiveMode,
-        ...(preservedSessionId ? { preservedSessionId } : {}),
-        assertActive,
-      };
     }
 
-    const source = await rt.mediaDelivery.mediaSource(Number(api.conversationId));
-    if (!source.ticketId || !source.envId || source.runEpoch === undefined) {
-      throw new Error("电脑操作需要有效的执行任务及目标设备。");
-    }
-    const assertActive = async () => {
-      const current = await rt.mediaDelivery.mediaSource(Number(api.conversationId));
-      if (current.ticketId !== source.ticketId || current.envId !== source.envId || current.runEpoch !== source.runEpoch) {
-        throw new Error("电脑操作的任务执行资格已失效。");
-      }
-      const currentState = await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      const scope = resolveTicketExecutionScope(currentState, api.conversationId);
-      if (scope?.subagent && scope.subagent.state !== "running") {
-        throw new Error("子任务已停止，不能继续操作设备。");
-      }
-      await rt.mediaDelivery.validateMediaSource(source);
-    };
-    const currentState = await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-    const execScope = resolveTicketExecutionScope(currentState, api.conversationId);
-    const retainedSession = resolveOrHydrateWorkerComputerSession({
-      computerSessions: this.#computerSessions,
-      closedTicketSessions: this.#closedTicketSessions,
-      ticket: currentState?.tickets?.[source.ticketId],
-      ticketId: source.ticketId,
-      conversationId: Number(api.conversationId),
-      envId: source.envId,
-      runEpoch: source.runEpoch,
-      tool,
-      isSubagent: Boolean(execScope?.isSubagent),
-    });
-    const frozenMode = currentState?.ticketExecutionModes?.[source.ticketId];
-    const baseTrustMode = frozenMode?.runEpoch === source.runEpoch
-      ? frozenMode.mode
-      : this.#envManager.getExecutionTrustMode();
-    const envDesc = this.#envManager.getEnvDescriptor(source.envId);
-    const workerEffectiveMode = resolveEffectiveExecutionMode({
-      hubTrustMode: baseTrustMode,
-      descriptor: envDesc,
-      isLocal: envDesc?.kind === "local",
-    });
-    return {
-      ticketId: source.ticketId,
-      conversationId: Number(api.conversationId),
-      runEpoch: source.runEpoch,
-      envId: source.envId,
+    const source = await rt.mediaDelivery.mediaSource(convId);
+    if (!source.ticketId || !source.envId || source.runEpoch === undefined) throw new Error("电脑操作需要有效的执行任务及目标设备。");
+    const curState = await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
+    const isSubagent = Boolean(resolveTicketExecutionScope(curState, api.conversationId)?.isSubagent);
+    const retained = this.#hydrateWorkerSession(curState?.tickets?.[source.ticketId], source.ticketId, convId, source.envId, source.runEpoch, tool, isSubagent);
+    const frozen = curState?.ticketExecutionModes?.[source.ticketId];
+    return compact({
+      ticketId: source.ticketId, conversationId: convId, runEpoch: source.runEpoch, envId: source.envId,
       readOnly: Boolean(source.readOnly),
-      executionMode: workerEffectiveMode,
-      ...(execScope?.isSubagent ? { isSubagent: true } : {}),
-      ...(retainedSession ? { preservedSessionId: retainedSession.sessionId } : {}),
-      assertActive,
-    };
+      executionMode: this.#effectiveMode(source.envId, frozen?.runEpoch === source.runEpoch ? frozen.mode : undefined),
+      isSubagent: isSubagent ? true : undefined, preservedSessionId: retained?.sessionId,
+      assertActive: async () => {
+        const cur = await rt.mediaDelivery.mediaSource(convId);
+        if (cur.ticketId !== source.ticketId || cur.envId !== source.envId || cur.runEpoch !== source.runEpoch) {
+          throw new Error("电脑操作的任务执行资格已失效。");
+        }
+        const scope = resolveTicketExecutionScope(await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT), api.conversationId);
+        if (scope?.subagent && scope.subagent.state !== "running") throw new Error("子任务已停止，不能继续操作设备。");
+        await rt.mediaDelivery.validateMediaSource(source);
+      },
+    });
   }
 
-  async #onSessionOpened(
-    scope: { ticketId: string; conversationId: number; runEpoch: number; envId: string },
-    tool: "browser" | "desktop",
-    sessionId: string,
-  ): Promise<void> {
-    const rt = this.#requireRuntime();
-    if (scope.ticketId.startsWith("chat:")) {
-      if (tool === "browser" && this.#transferTombstones.has(sessionId)) return;
-      const topicId = scope.ticketId.split(":")[1] ?? "root";
-      this.#touchOrchestratorSession(topicId, tool, scope.conversationId, scope.envId, sessionId);
+  #hydrateWorkerSession(
+    ticket: Readonly<TicketRecord> | undefined, ticketId: string, conversationId: number,
+    envId: string, runEpoch: number, tool: ToolKind, isSubagent: boolean,
+  ): TrackedSession | undefined {
+    const retained = [...this.#sessions.values()].find((e) =>
+      e.ticketId === ticketId && e.envId === envId && e.tool === tool &&
+      (e.conversationId === conversationId || (!isSubagent && e.conversationId === undefined)));
+    if (retained) {
+      if (!isSubagent && retained.conversationId === undefined) retained.conversationId = conversationId;
+      retained.runEpoch = runEpoch;
+      return retained;
+    }
+    const inh = tool === "browser" && !isSubagent ? ticket?.inheritedBrowserSession : undefined;
+    if (!inh || inh.envId !== envId || this.#closed.has(sessKey(ticketId, "browser", inh.sessionId))) return undefined;
+    const entry: TrackedSession = { ticketId, envId: inh.envId, tool: "browser", sessionId: inh.sessionId, conversationId, runEpoch };
+    this.#trackSession(entry, false);
+    return entry;
+  }
+
+  async #onSessionOpened(scope: { ticketId: string; conversationId: number; runEpoch: number; envId: string }, tool: ToolKind, sid: string): Promise<void> {
+    if (isChat(scope.ticketId)) {
+      if (tool === "browser" && this.#tombstones.has(sid)) return;
+      this.#touchOrch(chatTopic(scope.ticketId), tool, scope.conversationId, scope.envId, sid);
       return;
     }
-    if (!this.#envManager.getEnvDescriptor(scope.envId)?.capabilities.includes(`agent-${tool}`)) return;
-    const key = `${scope.ticketId}:${tool}:${sessionId}`;
-    this.#closedTicketSessions.delete(key);
-    if (!this.#computerSessions.has(key)) {
-      this.#computerSessions.set(key, {
-        ticketId: scope.ticketId,
-        envId: scope.envId,
-        tool,
-        sessionId,
-        conversationId: scope.conversationId,
-        runEpoch: scope.runEpoch,
-      });
+    if (!this.#env.getEnvDescriptor(scope.envId)?.capabilities.includes(`agent-${tool}`)) return;
+    const key = sessKey(scope.ticketId, tool, sid);
+    this.#closed.delete(key);
+    if (!this.#sessions.has(key)) {
+      this.#sessions.set(key, { ticketId: scope.ticketId, envId: scope.envId, tool, sessionId: sid, conversationId: scope.conversationId, runEpoch: scope.runEpoch });
     }
-    await rt.harness.commit(async (tx) => {
+    await this.#rt().harness.commit(async (tx) => {
       const ticket = (await tx.doc(KuloStateDoc)).tickets[scope.ticketId];
-      if (ticket && ticket.runEpoch === scope.runEpoch && !ticket.deviceStateTouched) {
-        ticket.deviceStateTouched = true;
-      }
+      if (ticket?.runEpoch === scope.runEpoch && !ticket.deviceStateTouched) ticket.deviceStateTouched = true;
     }, BACKGROUND_CONTEXT);
   }
 
   async listComputerPreviews(topicId: string): Promise<ComputerPreviewSessionView[]> {
-    const rt = this.#requireRuntime();
+    const rt = this.#rt();
     if (rt.runtimeGates.isClosed() || !topicId || topicId.length > 256) return [];
     const state = await rt.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
     const allTopics = topicId === "*";
-    if (!allTopics) {
-      const topic = state?.topics?.[topicId];
-      if (!topic || topic.deletedAt) return [];
+    if (!allTopics && (!state?.topics?.[topicId] || state.topics[topicId]!.deletedAt)) return [];
+    if (state?.tickets !== this.#hydratedRef) {
+      this.#hydratedRef = state?.tickets;
+      for (const t of Object.values(state?.tickets ?? {})) {
+        const inh = t.inheritedBrowserSession;
+        if (!inh || (t.status !== "running" && !(t.status === "waiting" && t.waiting?.reason === "user"))) continue;
+        const k = sessKey(t.id, "browser", inh.sessionId);
+        if (!this.#sessions.has(k) && !this.#closed.has(k)) {
+          this.#sessions.set(k, { ticketId: t.id, envId: inh.envId, tool: "browser", sessionId: inh.sessionId, conversationId: t.workerConversationId, runEpoch: t.runEpoch });
+        }
+      }
     }
-    const tickets = state?.tickets;
-    if (tickets !== this.#hydratedTicketsRef) {
-      this.#hydratedTicketsRef = tickets;
-      hydrateInheritedTicketSessionsForPreview(tickets, this.#computerSessions, this.#closedTicketSessions);
-    }
-    if (this.#computerSessions.size === 0 && this.#orchestratorSessions.size === 0) return [];
-    const sessions: ComputerPreviewSessionView[] = [];
-    for (const [key, session] of this.#computerSessions) {
-      const scope = session.conversationId !== undefined
-        ? resolveTicketExecutionScope(state, session.conversationId as ConversationId)
-        : undefined;
-      const ticket = scope?.ticket ?? state?.tickets[session.ticketId];
-      const env = this.#envManager.getEnvDescriptor(session.envId);
-      const originTopicId = ticket ? (ticket.originTopicId ?? "root") : undefined;
-      const originTopic = originTopicId ? state?.topics?.[originTopicId] : undefined;
-      const activeHandoff = this.#computerHandoffs.get(session.ticketId);
-      const handoffActiveForSession = Boolean(
-        activeHandoff &&
-          activeHandoff.sessionId === session.sessionId &&
-          ticket?.status === "waiting" &&
-          ticket.waiting?.reason === "user",
-      );
+    if (!this.#sessions.size && !this.#orch.size) return [];
+    const views: ComputerPreviewSessionView[] = [];
+    for (const [key, s] of this.#sessions) {
+      const scope = s.conversationId !== undefined ? resolveTicketExecutionScope(state, s.conversationId as ConversationId) : undefined;
+      const ticket = scope?.ticket ?? state?.tickets[s.ticketId];
+      const env = this.#envWithCap(s.envId, s.tool);
+      const originTid = ticket ? (ticket.originTopicId ?? "root") : undefined;
+      const originTopic = originTid ? state?.topics?.[originTid] : undefined;
+      const h = this.#handoffs.get(s.ticketId);
+      const active = Boolean(h?.sessionId === s.sessionId && ticket?.status === "waiting" && ticket.waiting?.reason === "user");
       if (
-        !ticket ||
-        ticket.id !== session.ticketId ||
-        (!handoffActiveForSession && (ticket.status !== "running" || ticket.runEpoch !== session.runEpoch)) ||
-        ticket.envId !== session.envId ||
-        !originTopic ||
-        originTopic.deletedAt ||
-        (!allTopics && originTopicId !== topicId) ||
-        (!handoffActiveForSession && scope?.subagent && scope.subagent.state !== "running") ||
-        !env?.online ||
-        !env.capabilities.includes(`agent-${session.tool}`)
-      ) {
-        continue;
-      }
-      const handoff = formatPreviewHandoff(activeHandoff, handoffActiveForSession, session.tool);
-      sessions.push({
-        id: createHash("sha256").update(key).digest("hex"),
-        ticketId: ticket.id,
-        tool: session.tool,
-        envId: env.id,
-        deviceName: env.name,
-        title: ticket.title,
-        ...(session.app ? { app: session.app } : {}),
-        ...(handoff ? { handoff } : {}),
-      });
+        !ticket || ticket.id !== s.ticketId || (!active && (ticket.status !== "running" || ticket.runEpoch !== s.runEpoch)) ||
+        ticket.envId !== s.envId || !originTopic || originTopic.deletedAt || (!allTopics && originTid !== topicId) ||
+        (!active && scope?.subagent && scope.subagent.state !== "running") || !env
+      ) continue;
+      views.push(compact({
+        id: previewHash(key), ticketId: ticket.id, tool: s.tool, envId: env.id, deviceName: env.name,
+        title: ticket.title, app: s.app, handoff: formatHandoff(h, active, s.tool),
+      }));
     }
-    for (const entry of this.#orchestratorSessions.values()) {
-      const topic = state?.topics?.[entry.topicId];
-      const env = this.#envManager.getEnvDescriptor(entry.envId);
-      if (!topic || topic.deletedAt || (!allTopics && entry.topicId !== topicId) || !env?.online || !env.capabilities.includes(`agent-${entry.tool}`)) {
-        continue;
-      }
-      const previewKey = `chat:${entry.topicId}:${entry.tool}:${entry.sessionId}`;
-      const handoffKey = `chat:${entry.topicId}:${entry.tool}:${entry.envId}`;
-      const activeHandoff = this.#computerHandoffs.get(handoffKey);
-      const handoff = formatPreviewHandoff(activeHandoff, Boolean(activeHandoff && activeHandoff.sessionId === entry.sessionId), entry.tool);
-      sessions.push({
-        id: createHash("sha256").update(previewKey).digest("hex"),
-        ticketId: handoffKey,
-        tool: entry.tool,
-        envId: env.id,
-        deviceName: env.name,
-        title: topic.title?.trim() || (entry.tool === "browser" ? "主对话浏览器" : "主对话桌面"),
-        ...(entry.app ? { app: entry.app } : {}),
-        ...(handoff ? { handoff } : {}),
-      });
+    for (const e of this.#orch.values()) {
+      const topic = state?.topics?.[e.topicId];
+      const env = this.#envWithCap(e.envId, e.tool);
+      if (!topic || topic.deletedAt || (!allTopics && e.topicId !== topicId) || !env) continue;
+      const hKey = chatHandoffKey(e.topicId, e.tool, e.envId);
+      const h = this.#handoffs.get(hKey);
+      views.push(compact({
+        id: previewHash(chatPreviewKey(e.topicId, e.tool, e.sessionId)), ticketId: hKey, tool: e.tool, envId: env.id,
+        deviceName: env.name, title: topic.title?.trim() || (e.tool === "browser" ? "主对话浏览器" : "主对话桌面"),
+        app: e.app, handoff: formatHandoff(h, h?.sessionId === e.sessionId, e.tool),
+      }));
     }
-    return sessions.slice(0, 16);
+    return views.slice(0, 16);
   }
 
   #findPreviewTarget(id: string) {
-    return findComputerPreviewTarget(id, this.#computerSessions, this.#orchestratorSessions);
+    for (const [key, s] of this.#sessions) {
+      if (previewHash(key) === id) return { handoffKey: s.ticketId, envId: s.envId, tool: s.tool, sessionId: s.sessionId };
+    }
+    for (const e of this.#orch.values()) {
+      if (previewHash(chatPreviewKey(e.topicId, e.tool, e.sessionId)) === id) {
+        return { handoffKey: chatHandoffKey(e.topicId, e.tool, e.envId), envId: e.envId, tool: e.tool, sessionId: e.sessionId };
+      }
+    }
+    return undefined;
   }
 
-  async subscribeComputerPreview(
-    id: string,
-    topicId: string,
-    listener: (update: ComputerPreviewUpdate) => void,
-  ): Promise<() => void> {
-    if (!(await this.listComputerPreviews(topicId)).some((session) => session.id === id)) {
-      throw new Error("操作预览已失效。");
-    }
-    const session = this.#findPreviewTarget(id);
+  async subscribeComputerPreview(id: string, topicId: string, listener: (update: ComputerPreviewUpdate) => void): Promise<() => void> {
+    const session = (await this.listComputerPreviews(topicId)).some((s) => s.id === id) ? this.#findPreviewTarget(id) : undefined;
     if (!session) throw new Error("操作预览已失效。");
     let closed = false;
-    let unsubscribe = () => {};
-    let latest: ComputerPreviewUpdate | undefined;
     let checking = false;
-    const dispose = () => { if (!closed) { closed = true; latest = undefined; unsubscribe(); } };
+    let latest: ComputerPreviewUpdate | undefined;
+    let unsubscribe = () => {};
+    const dispose = () => {
+      if (closed) return;
+      closed = true;
+      latest = undefined;
+      unsubscribe();
+    };
     // Authorize each delivered frame against the current epoch, including subagent and task stops.
     const flush = async () => {
       checking = true;
       try {
         while (!closed && latest) {
-          const authorized = (await this.listComputerPreviews(topicId)).some((view) => view.id === id);
+          const authorized = (await this.listComputerPreviews(topicId)).some((v) => v.id === id);
           if (closed) break;
-          if (!authorized) { listener({ state: "closed" }); dispose(); break; }
+          if (!authorized) {
+            listener({ state: "closed" });
+            dispose();
+            break;
+          }
           const update = latest;
           latest = undefined;
           listener(update);
@@ -490,254 +400,177 @@ export class HubComputerController {
       } catch {
         if (!closed) listener({ state: "unavailable", message: "操作预览暂不可用。" });
         dispose();
-      } finally { checking = false; }
+      } finally {
+        checking = false;
+      }
     };
-    unsubscribe = this.#envManager.subscribeComputerPreview(
-      session.envId,
-      { tool: session.tool, sessionId: session.sessionId },
-      (update) => {
-        if (closed) return;
-        latest = update;
-        if (!checking) void flush();
-      },
-    );
+    unsubscribe = this.#env.subscribeComputerPreview(session.envId, { tool: session.tool, sessionId: session.sessionId }, (update) => {
+      if (closed) return;
+      latest = update;
+      if (!checking) void flush();
+    });
     if (closed) unsubscribe();
     return dispose;
   }
 
-  async sendComputerPreviewInput(
-    id: string,
-    topicId: string,
-    event: ComputerPreviewInputEvent,
-  ): Promise<boolean> {
-    const rt = this.#requireRuntime();
-    if (rt.runtimeGates.isClosed()) return false;
-    const previews = await this.listComputerPreviews(topicId);
-    const view = previews.find((item) => item.id === id);
+  async sendComputerPreviewInput(id: string, topicId: string, event: ComputerPreviewInputEvent): Promise<boolean> {
+    if (this.#rt().runtimeGates.isClosed()) return false;
+    const view = (await this.listComputerPreviews(topicId)).find((i) => i.id === id);
     if (!view?.handoff?.interactive || view.tool !== "browser") return false;
     const session = this.#findPreviewTarget(id);
-    if (!session || !this.#computerHandoffs.hasActiveHandoff(session.handoffKey, session.sessionId)) return false;
-    return this.#envManager.sendComputerPreviewInput(
-      session.envId,
-      { tool: "browser", sessionId: session.sessionId },
-      event,
-    );
+    if (!session || !this.#handoffs.hasActiveHandoff(session.handoffKey, session.sessionId)) return false;
+    return this.#env.sendComputerPreviewInput(session.envId, { tool: "browser", sessionId: session.sessionId }, event);
   }
 
-  async #requestComputerHandoff(
+  async #requestHandoff(
     scope: { ticketId: string; conversationId: number; runEpoch: number; envId: string },
-    input: { target: "browser" | "desktop"; sessionId: string; reason: string; url?: string; app?: string },
+    input: { target: ToolKind; sessionId: string; reason: string; url?: string; app?: string },
     api: { callId: string },
     context: Context,
   ): Promise<{ requestId: string; cardId?: string; expiresAt: number }> {
-    const rt = this.#requireRuntime();
+    const rt = this.#rt();
     const state = await rt.harness.snapshot(KuloStateDoc, context);
-    if (scope.ticketId.startsWith("chat:")) {
-      if (input.target !== "browser") {
-        throw new Error("主对话桌面预览目前仅支持只读观看，不能发起交互式接管。");
-      }
-      const topicId = scope.ticketId.split(":")[1] ?? "root";
-      const topic = state?.topics?.[topicId];
-      if (!topic || topic.deletedAt) throw new Error("当前会话已失效，无法发起人工接管。");
-      const envDesc = this.#envManager.getEnvDescriptor(scope.envId);
-      if (!envDesc?.online || !envDesc.capabilities.includes("agent-browser")) {
-        throw new Error("目标设备离线或未开启浏览器操控能力。");
-      }
-      const now = Date.now();
-      const expiresAt = now + COMPUTER_HANDOFF_TTL_MS;
-      this.#touchOrchestratorSession(
-        topicId,
-        "browser",
-        scope.conversationId,
-        scope.envId,
-        input.sessionId,
-        undefined,
-        Math.max(this.#orchestratorBrowserIdleMs, COMPUTER_HANDOFF_TTL_MS + 30_000),
-      );
-      const safeReason = rt.connectionManager.redact(input.reason);
-      const built = buildComputerHandoffCard({
-        target: "browser", deviceName: envDesc.name, reason: safeReason, url: input.url,
-      });
-      const fingerprint = computerHandoffFingerprint({
-        ticketId: scope.ticketId, runEpoch: scope.runEpoch, target: "browser", sessionId: input.sessionId, reason: safeReason,
-      });
-      const { confirmation } = await rt.actionConfirmations.ensurePendingCard({
-        conversationId: scope.conversationId, topicId, ticketId: scope.ticketId,
-        callId: api.callId, kind: "computer_handoff", fingerprint, cardInput: built.input, logicalIds: built.logicalIds,
-        payload: {
-          kind: "computer_handoff", ticketId: scope.ticketId, runEpoch: scope.runEpoch, envId: scope.envId,
-          target: "browser", sessionId: input.sessionId, reason: safeReason,
-          ...(input.url ? { url: input.url } : {}), expiresAt,
-        },
-      }, context);
-      this.#computerHandoffs.register({
-        requestId: confirmation.id, ...(confirmation.cardId ? { cardId: confirmation.cardId } : {}),
-        ticketId: scope.ticketId, runEpoch: scope.runEpoch, envId: scope.envId, tool: "browser",
-        sessionId: input.sessionId, conversationId: scope.conversationId, originConversationId: scope.conversationId,
-        reason: safeReason, ...(input.url ? { url: input.url } : {}), expiresAt,
-      }, async () => { await this.resolveComputerHandoff(scope.ticketId, "expired"); });
-      return { requestId: confirmation.id, ...(confirmation.cardId ? { cardId: confirmation.cardId } : {}), expiresAt };
-    }
-    const ticket = state?.tickets[scope.ticketId];
-    if (!ticket || ticket.status !== "running" || ticket.runEpoch !== scope.runEpoch) {
-      throw new Error("当前任务已不在运行中，无法发起人工接管。");
-    }
-    const envDesc = this.#envManager.getEnvDescriptor(scope.envId);
-    if (!envDesc?.online || !envDesc.capabilities.includes(`agent-${input.target}`)) {
-      throw new Error("目标设备离线或未开启对应电脑操控能力。");
-    }
+    const chat = isChat(scope.ticketId);
     const now = Date.now();
     const expiresAt = now + COMPUTER_HANDOFF_TTL_MS;
-    const originConversationId = ticket.originConversationId ?? rt.getRootConversationId();
-    const key = `${scope.ticketId}:${input.target}:${input.sessionId}`;
-    if (!this.#computerSessions.has(key)) {
-      this.#computerSessions.set(key, {
-        ticketId: scope.ticketId, envId: scope.envId, tool: input.target, sessionId: input.sessionId,
-        conversationId: scope.conversationId, runEpoch: scope.runEpoch, ...(input.app ? { app: input.app } : {}),
-      });
+    let topicId: string;
+    let originConvId: number;
+
+    if (chat) {
+      if (input.target !== "browser") throw new Error("主对话桌面预览目前仅支持只读观看，不能发起交互式接管。");
+      topicId = chatTopic(scope.ticketId);
+      if (!state?.topics?.[topicId] || state.topics[topicId]!.deletedAt) throw new Error("当前会话已失效，无法发起人工接管。");
+      originConvId = scope.conversationId;
+    } else {
+      const ticket = state?.tickets[scope.ticketId];
+      if (!ticket || ticket.status !== "running" || ticket.runEpoch !== scope.runEpoch) {
+        throw new Error("当前任务已不在运行中，无法发起人工接管。");
+      }
+      topicId = ticket.originTopicId ?? "root";
+      originConvId = ticket.originConversationId ?? rt.getRootConversationId();
     }
+
+    const envDesc = this.#envWithCap(scope.envId, input.target);
+    if (!envDesc) throw new Error(chat ? "目标设备离线或未开启浏览器操控能力。" : "目标设备离线或未开启对应电脑操控能力。");
+    if (chat) {
+      this.#touchOrch(topicId, "browser", scope.conversationId, scope.envId, input.sessionId, undefined,
+        Math.max(this.#idleMs, COMPUTER_HANDOFF_TTL_MS + 30_000));
+    } else if (!this.#sessions.has(sessKey(scope.ticketId, input.target, input.sessionId))) {
+      this.#trackSession(compact({
+        ticketId: scope.ticketId, envId: scope.envId, tool: input.target, sessionId: input.sessionId,
+        conversationId: scope.conversationId, runEpoch: scope.runEpoch, app: input.app,
+      }), false);
+    }
+
     const safeReason = rt.connectionManager.redact(input.reason);
-    const built = buildComputerHandoffCard({
-      target: input.target, deviceName: envDesc.name, reason: safeReason, url: input.url, app: input.app,
-    });
+    const appOpt = chat ? undefined : input.app;
+    const built = buildComputerHandoffCard({ target: input.target, deviceName: envDesc.name, reason: safeReason, url: input.url, app: appOpt });
     const fingerprint = computerHandoffFingerprint({
       ticketId: scope.ticketId, runEpoch: scope.runEpoch, target: input.target, sessionId: input.sessionId, reason: safeReason,
     });
     const { confirmation } = await rt.actionConfirmations.ensurePendingCard({
-      conversationId: originConversationId, topicId: ticket.originTopicId ?? "root", ticketId: scope.ticketId,
-      callId: api.callId, kind: "computer_handoff", fingerprint, cardInput: built.input, logicalIds: built.logicalIds,
-      payload: {
-        kind: "computer_handoff", ticketId: scope.ticketId, runEpoch: scope.runEpoch, envId: scope.envId,
-        target: input.target, sessionId: input.sessionId, reason: safeReason,
-        ...(input.url ? { url: input.url } : {}), ...(input.app ? { app: input.app } : {}), expiresAt,
-      },
+      conversationId: originConvId, topicId, ticketId: scope.ticketId, callId: api.callId,
+      kind: "computer_handoff", fingerprint, cardInput: built.input, logicalIds: built.logicalIds,
+      payload: compact({
+        kind: "computer_handoff" as const, ticketId: scope.ticketId, runEpoch: scope.runEpoch, envId: scope.envId,
+        target: input.target, sessionId: input.sessionId, reason: safeReason, url: input.url, app: appOpt, expiresAt,
+      }),
     }, context);
-    this.#computerHandoffs.register({
-      requestId: confirmation.id, ...(confirmation.cardId ? { cardId: confirmation.cardId } : {}),
-      ticketId: scope.ticketId, runEpoch: scope.runEpoch, envId: scope.envId, tool: input.target,
-      sessionId: input.sessionId, conversationId: scope.conversationId, originConversationId,
-      reason: safeReason, ...(input.url ? { url: input.url } : {}), ...(input.app ? { app: input.app } : {}), expiresAt,
-    }, async () => { await this.resolveComputerHandoff(scope.ticketId, "expired"); });
-    // Silent park (`waiting.reason = "user"` WITHOUT `latestReport.state = "blocked"`) avoids duplicate coordinator card
-    await rt.harness.commit(async (tx) => {
-      const live = (await tx.doc(KuloStateDoc)).tickets[scope.ticketId];
-      if (!live || live.status !== "running" || live.runEpoch !== scope.runEpoch) return;
-      live.waiting = {
-        reason: "user", since: now, detail: safeReason,
-        waitToken: `computer-handoff:${confirmation.cardId ?? confirmation.id}`,
-        ...(confirmation.cardId ? { cardId: confirmation.cardId } : {}),
-        requestId: confirmation.id,
-        options: [
-          { id: "confirm", label: "已完成，请继续", tone: "primary" },
-          { id: "cancel", label: "跳过并停止", tone: "secondary", action: "stop" },
-        ],
-      };
-      live.updatedAt = now;
-    }, context);
-    await rt.runtimeGates.broadcastTickets(context);
-    return { requestId: confirmation.id, ...(confirmation.cardId ? { cardId: confirmation.cardId } : {}), expiresAt };
+    this.#handoffs.register(compact({
+      requestId: confirmation.id, cardId: confirmation.cardId, ticketId: scope.ticketId, runEpoch: scope.runEpoch,
+      envId: scope.envId, tool: input.target, sessionId: input.sessionId, conversationId: scope.conversationId,
+      originConversationId: originConvId, reason: safeReason, url: input.url, app: appOpt, expiresAt,
+    }), async () => { await this.resolveComputerHandoff(scope.ticketId, "expired"); });
+
+    if (!chat) {
+      // Silent park (`waiting.reason = "user"` WITHOUT `latestReport.state = "blocked"`) avoids duplicate coordinator card.
+      await rt.harness.commit(async (tx) => {
+        const live = (await tx.doc(KuloStateDoc)).tickets[scope.ticketId];
+        if (!live || live.status !== "running" || live.runEpoch !== scope.runEpoch) return;
+        live.waiting = compact({
+          reason: "user" as const, since: now, detail: safeReason,
+          waitToken: `computer-handoff:${confirmation.cardId ?? confirmation.id}`,
+          cardId: confirmation.cardId, requestId: confirmation.id,
+          options: [
+            { id: "confirm", label: "已完成，请继续", tone: "primary" as const },
+            { id: "cancel", label: "跳过并停止", tone: "secondary" as const, action: "stop" as const },
+          ],
+        });
+        live.updatedAt = now;
+      }, context);
+      await rt.runtimeGates.broadcastTickets(context);
+    }
+    return compact({ requestId: confirmation.id, cardId: confirmation.cardId, expiresAt });
   }
 
   async resolveComputerHandoff(
-    ticketId: string,
-    action: "done" | "cancel" | "expired",
-    manualInstruction?: string,
-    context: Context = BACKGROUND_CONTEXT,
+    ticketId: string, action: "done" | "cancel" | "expired", manualInstruction?: string, context: Context = BACKGROUND_CONTEXT,
   ): Promise<{ ok: boolean; status: string }> {
-    const rt = this.#requireRuntime();
-    const active = this.#computerHandoffs.clear(ticketId);
-    if (ticketId.startsWith("chat:")) {
-      const parts = ticketId.split(":");
-      const topicId = parts[1] ?? "root";
-      const tool: "browser" | "desktop" = parts[2] === "desktop" ? "desktop" : "browser";
-      const requestId = active?.requestId;
-      const pending = requestId ? await rt.actionConfirmations.getById(requestId, context) : undefined;
+    const rt = this.#rt();
+    const active = this.#handoffs.clear(ticketId);
+    const label = action === "done" ? "已完成人工接管" : action === "cancel" ? "已跳过人工接管" : "人工接管已超时";
+    const settlePending = async (reqId?: string) => {
+      const pending = reqId ? await rt.actionConfirmations.getById(reqId, context) : undefined;
       const wasPending = Boolean(pending && (pending.status === "pending" || pending.status === "pending_orchestrator"));
       if (wasPending && pending) {
         await rt.actionConfirmations.resolveProgrammatically(pending.id, {
           status: action === "done" ? "approved" : "denied",
           selectedChoiceId: action === "done" ? "confirm" : "cancel",
-          resultSummary: action === "done" ? "已完成人工接管" : action === "cancel" ? "已跳过人工接管" : "人工接管已超时",
-          markExecuted: true,
+          resultSummary: label, markExecuted: true,
         }, context);
       }
-      const existing = this.#orchestratorSessions.get(`${topicId}:${tool}`);
-      if (action === "done" && existing) {
-        this.#touchOrchestratorSession(topicId, tool, existing.conversationId, existing.envId, existing.sessionId, existing.app);
-      } else if (action !== "done" && existing) {
-        await this.#closeOrchestratorEntry(existing, false);
+      return { pending, wasPending };
+    };
+
+    if (isChat(ticketId)) {
+      const [, topicId = "root", rawTool] = ticketId.split(":");
+      const tool: ToolKind = rawTool === "desktop" ? "desktop" : "browser";
+      const { pending, wasPending } = await settlePending(active?.requestId);
+      const existing = this.#orch.get(`${topicId}:${tool}`);
+      if (existing) {
+        if (action === "done") this.#touchOrch(topicId, tool, existing.conversationId, existing.envId, existing.sessionId, existing.app);
+        else await this.#closeOrchEntry(existing, false);
       }
-      // Wake Main Chat when settled via Preview Modal HTTP API or timeout (chat-card path already delivers its own wakeup).
       const wakeConvId = active?.conversationId ?? pending?.conversationId ?? existing?.conversationId;
       if (wasPending && pending && wakeConvId !== undefined) {
         const conv = await rt.harness.conversation(wakeConvId as ConversationId, context);
         if (conv) {
-          const safeNote = manualInstruction?.trim() ? rt.connectionManager.redact(manualInstruction.trim()) : undefined;
-          const resumeText = formatComputerHandoffResumePrompt({
-            action,
-            target: tool,
-            reason: active?.reason ?? "人工接管操作",
-            manualInstruction: safeNote,
-          });
-          await rt.harness.commit(
-            (tx) =>
-              submitAutomaticChatInput(tx, conv, {
-                type: "input",
-                requestId: `computer-handoff:${pending.id}:${action}`,
-                content: resumeText,
-                entry: {
-                  kind: CoordinatorEventEntry.kind,
-                  data: { eventKind: "user_task_instruction", createdAt: Date.now() } as unknown as JsonObject,
-                },
-              }),
-            context,
-          );
+          const note = manualInstruction?.trim() ? rt.connectionManager.redact(manualInstruction.trim()) : undefined;
+          const content = formatComputerHandoffResumePrompt({ action, target: tool, reason: active?.reason ?? "人工接管操作", manualInstruction: note });
+          await rt.harness.commit((tx) => submitAutomaticChatInput(tx, conv, {
+            type: "input", requestId: `computer-handoff:${pending.id}:${action}`, content,
+            entry: { kind: CoordinatorEventEntry.kind, data: { eventKind: "user_task_instruction", createdAt: Date.now() } as unknown as JsonObject },
+          }), context);
           rt.runtimeGates.resumeIfNotRecovering();
         }
       }
       return { ok: true, status: action };
     }
-    const state = await rt.harness.snapshot(KuloStateDoc, context);
-    const ticket = state?.tickets[ticketId];
+
+    const ticket = (await rt.harness.snapshot(KuloStateDoc, context))?.tickets[ticketId];
     const requestId = active?.requestId ?? ticket?.waiting?.requestId;
     if (action === "cancel") {
-      const stopReason = "用户跳过人工接管并停止任务";
       if (ticket && canDirectStopTicket(ticket)) {
-        await rt.stopTicket(ticketId, stopReason, context, `computer-handoff:${requestId ?? ticketId}:cancel`);
+        await rt.stopTicket(ticketId, "用户跳过人工接管并停止任务", context, `computer-handoff:${requestId ?? ticketId}:cancel`);
       } else {
         await rt.actionConfirmations.settlePendingForTicket(ticketId, "已跳过人工接管", undefined, context);
         await this.#forceCloseTicketSessions(ticketId);
       }
       return { ok: true, status: action };
     }
-    const pending = requestId ? await rt.actionConfirmations.getById(requestId, context) : undefined;
+    const { pending } = await settlePending(requestId);
     const payload = pending?.payload.kind === "computer_handoff" ? pending.payload : undefined;
-    const target = active?.tool ?? payload?.target ?? "browser";
-    const reason = active?.reason ?? payload?.reason ?? "人工接管操作";
-    if (pending && (pending.status === "pending" || pending.status === "pending_orchestrator")) {
-      await rt.actionConfirmations.resolveProgrammatically(pending.id, {
-        status: action === "done" ? "approved" : "denied",
-        selectedChoiceId: action === "done" ? "confirm" : "cancel",
-        resultSummary: action === "done" ? "已完成人工接管" : "人工接管已超时",
-        markExecuted: true,
-      }, context);
-    }
-    if (action !== "done") {
-      // Immediately close preserved session to release MAX_BROWSER_SESSIONS slot
-      await this.#forceCloseTicketSessions(ticketId);
-    }
-    if (ticket && ticket.status === "waiting") {
-      const prompt = formatComputerHandoffResumePrompt({ action, target, reason, manualInstruction });
-      await rt.steerTicket({
-        ticketId,
-        commandId: `computer-handoff:${requestId ?? ticketId}:${action}`,
-        text: prompt,
-      }, context).catch(() => {});
+    if (action !== "done") await this.#forceCloseTicketSessions(ticketId);
+    if (ticket?.status === "waiting") {
+      const text = formatComputerHandoffResumePrompt({
+        action, target: active?.tool ?? payload?.target ?? "browser", reason: active?.reason ?? payload?.reason ?? "人工接管操作", manualInstruction,
+      });
+      await rt.steerTicket({ ticketId, commandId: `computer-handoff:${requestId ?? ticketId}:${action}`, text }, context).catch(() => {});
     }
     return { ok: true, status: action };
   }
 
-  async #clearPersistedInheritedSession(ticketId: string, sessionId: string): Promise<void> {
+  async #clearPersistedInherited(ticketId: string, sessionId: string): Promise<void> {
     const rt = this.#runtime;
     if (!rt || rt.runtimeGates.isClosed()) return;
     await rt.harness.commit(async (tx) => {
@@ -746,133 +579,114 @@ export class HubComputerController {
     }, BACKGROUND_CONTEXT).catch(() => {});
   }
 
-  #forceCloseTicketSessions(ticketId: string): Promise<void> {
-    return forceCloseTicketComputerSessions({
-      ticketId,
-      computerSessions: this.#computerSessions,
-      closedTicketSessions: this.#closedTicketSessions,
-      closeEnvSession: (envId, tool, sessionId) => this.#envManager.requestComputerUse(envId, { tool, action: "close", sessionId }),
-      getPersistedInherited: async () =>
-        this.#runtime ? (await this.#runtime.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ticketId]?.inheritedBrowserSession : undefined,
-      clearPersistedInherited: (sessionId) => this.#clearPersistedInheritedSession(ticketId, sessionId),
-    });
+  async #readPersistedInherited(ticketId: string): Promise<InheritedBrowserSession | undefined> {
+    if (!this.#runtime) return undefined;
+    return (await this.#runtime.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ticketId]?.inheritedBrowserSession;
+  }
+
+  async #closeTicketSession(ticketId: string, key: string, envId: string, tool: ToolKind, sessionId: string, strict: boolean): Promise<void> {
+    if (!strict) {
+      this.#sessions.delete(key);
+      this.#closed.add(key);
+      await this.#env.requestComputerUse(envId, { tool, action: "close", sessionId }).catch(() => {});
+    } else {
+      const res = await this.#env.requestComputerUse(envId, { tool, action: "close", sessionId });
+      if (!res.ok) throw new Error("任务的电脑操作会话尚未关闭。");
+      this.#sessions.delete(key);
+      this.#closed.add(key);
+    }
+    if (tool === "browser") await this.#clearPersistedInherited(ticketId, sessionId);
+  }
+
+  async #forceCloseTicketSessions(ticketId: string): Promise<void> {
+    const seen = new Set<string>();
+    for (const [key, s] of [...this.#sessions].filter(([, v]) => v.ticketId === ticketId)) {
+      seen.add(key);
+      await this.#closeTicketSession(ticketId, key, s.envId, s.tool, s.sessionId, false);
+    }
+    const inh = await this.#readPersistedInherited(ticketId);
+    const key = inh ? sessKey(ticketId, "browser", inh.sessionId) : "";
+    if (inh && !seen.has(key) && !this.#closed.has(key)) {
+      await this.#closeTicketSession(ticketId, key, inh.envId, "browser", inh.sessionId, false);
+    }
   }
 
   buildTicketSessionCleanupTasks(
-    ticketId: string,
-    options: { park?: boolean; inheritedBrowserSession?: InheritedBrowserSession } = {},
+    ticketId: string, options: { park?: boolean; inheritedBrowserSession?: InheritedBrowserSession } = {},
   ): Array<Promise<void>> {
-    return buildTicketComputerSessionCleanupTasks({
-      ticketId,
-      options,
-      computerSessions: this.#computerSessions,
-      closedTicketSessions: this.#closedTicketSessions,
-      hasActiveHandoff: (id, sid) => this.#computerHandoffs.hasActiveHandoff(id, sid),
-      clearHandoff: (id) => { this.#computerHandoffs.clear(id); },
-      closeEnvSession: (envId, tool, sessionId) => this.#envManager.requestComputerUse(envId, { tool, action: "close", sessionId }),
-      ...(this.#runtime
-        ? {
-            getPersistedInherited: async () =>
-              (await this.#runtime!.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ticketId]?.inheritedBrowserSession,
-          }
-        : {}),
-      clearPersistedInherited: (sessionId) => this.#clearPersistedInheritedSession(ticketId, sessionId),
-    });
+    if (!options.park) this.#handoffs.clear(ticketId);
+    const sessions = [...this.#sessions].filter(([, s]) =>
+      s.ticketId === ticketId && !(options.park && this.#handoffs.hasActiveHandoff(ticketId, s.sessionId)));
+    const matched = new Set(sessions.map(([k]) => k));
+    const closeInherited = async (inh: InheritedBrowserSession) => {
+      const key = sessKey(ticketId, "browser", inh.sessionId);
+      if (matched.has(key) || this.#closed.has(key)) return;
+      if (options.park && this.#handoffs.hasActiveHandoff(ticketId, inh.sessionId)) return;
+      await this.#closeTicketSession(ticketId, key, inh.envId, "browser", inh.sessionId, true);
+    };
+    const tasks = sessions.map(([k, s]) => this.#closeTicketSession(ticketId, k, s.envId, s.tool, s.sessionId, true));
+    if (options.inheritedBrowserSession) tasks.push(closeInherited(options.inheritedBrowserSession));
+    else if (!("inheritedBrowserSession" in options) && this.#runtime) {
+      tasks.push(this.#readPersistedInherited(ticketId).then((inh) => (inh ? closeInherited(inh) : undefined)));
+    }
+    return tasks;
   }
 
-  #touchOrchestratorSession(
-    topicId: string,
-    tool: "browser" | "desktop",
-    conversationId: number,
-    envId: string,
-    sessionId: string,
-    app?: string,
-    idleMs = this.#orchestratorBrowserIdleMs,
-  ): void {
+  #touchOrch(topicId: string, tool: ToolKind, conversationId: number, envId: string, sessionId: string, app?: string, idleMs = this.#idleMs): void {
     const key = `${topicId}:${tool}`;
-    const prev = this.#orchestratorSessions.get(key);
+    const prev = this.#orch.get(key);
     if (prev) clearTimeout(prev.idleTimer);
-    const preservedProfileMode = prev && prev.sessionId === sessionId && prev.envId === envId ? prev.profileMode : undefined;
-    const handoffKey = `chat:${topicId}:${tool}:${envId}`;
+    const profileMode = prev?.sessionId === sessionId && prev.envId === envId ? prev.profileMode : undefined;
+    const hKey = chatHandoffKey(topicId, tool, envId);
     const idleTimer = setTimeout(() => {
-      if (this.#runtime?.runtimeGates.isClosed()) return;
-      if (this.#computerHandoffs.hasActiveHandoff(handoffKey, sessionId)) return;
-      const live = this.#orchestratorSessions.get(key);
-      if (live && live.sessionId === sessionId) void this.#closeOrchestratorEntry(live, false);
+      if (this.#runtime?.runtimeGates.isClosed() || this.#handoffs.hasActiveHandoff(hKey, sessionId)) return;
+      const live = this.#orch.get(key);
+      if (live?.sessionId === sessionId) void this.#closeOrchEntry(live, false);
     }, idleMs);
     idleTimer.unref?.();
-    this.#orchestratorSessions.set(key, {
-      topicId,
-      conversationId,
-      envId,
-      tool,
-      sessionId,
-      ...(preservedProfileMode ? { profileMode: preservedProfileMode } : {}),
-      ...(app ?? prev?.app ? { app: app ?? prev?.app } : {}),
-      idleTimer,
-    });
+    this.#orch.set(key, compact({ topicId, conversationId, envId, tool, sessionId, profileMode, app: app ?? prev?.app, idleTimer }));
   }
 
-  #forgetOrchestratorSession(topicId: string, tool: "browser" | "desktop", sessionId?: string): void {
+  #forgetOrch(topicId: string, tool: ToolKind, sessionId?: string): void {
     const key = `${topicId}:${tool}`;
-    const existing = this.#orchestratorSessions.get(key);
-    if (!existing) return;
-    if (sessionId && existing.sessionId !== sessionId) return;
+    const existing = this.#orch.get(key);
+    if (!existing || (sessionId && existing.sessionId !== sessionId)) return;
     clearTimeout(existing.idleTimer);
-    this.#orchestratorSessions.delete(key);
-    this.#computerHandoffs.clear(`chat:${topicId}:${tool}:${existing.envId}`);
+    this.#orch.delete(key);
+    this.#handoffs.clear(chatHandoffKey(topicId, tool, existing.envId));
   }
 
-  async closeOrchestratorBrowserSession(topicId: string, allowDuringClose = false): Promise<void> {
-    for (const tool of ["browser", "desktop"] as const) {
-      const existing = this.#orchestratorSessions.get(`${topicId}:${tool}`);
-      if (existing) await this.#closeOrchestratorEntry(existing, allowDuringClose);
-    }
-  }
-
-  async closeOrchestratorBrowserSessionByConversation(conversationId: number, allowDuringClose = false): Promise<void> {
-    const matching = [...this.#orchestratorSessions.values()].filter((s) => s.conversationId === conversationId);
-    for (const entry of matching) await this.#closeOrchestratorEntry(entry, allowDuringClose);
-  }
-
-  async #closeOrchestratorEntry(existing: OrchestratorComputerSession, allowDuringClose: boolean): Promise<void> {
-    const key = `${existing.topicId}:${existing.tool}`;
-    if (this.#orchestratorSessions.get(key) === existing) {
-      this.#orchestratorSessions.delete(key);
-    }
-    clearTimeout(existing.idleTimer);
-    this.#computerHandoffs.clear(`chat:${existing.topicId}:${existing.tool}:${existing.envId}`);
+  async #closeOrchEntry(e: OrchSession, allowDuringClose: boolean, sendClose = true): Promise<void> {
+    const key = `${e.topicId}:${e.tool}`;
+    if (this.#orch.get(key) === e) this.#orch.delete(key);
+    clearTimeout(e.idleTimer);
+    this.#handoffs.clear(chatHandoffKey(e.topicId, e.tool, e.envId));
     const isClosed = this.#runtime?.runtimeGates.isClosed() ?? false;
-    if ((!isClosed || allowDuringClose) && this.#envManager.getEnvDescriptor(existing.envId)?.online) {
-      await this.#envManager
-        .requestComputerUse(existing.envId, { tool: existing.tool, action: "close", sessionId: existing.sessionId })
-        .catch(() => {});
+    if (sendClose && (!isClosed || allowDuringClose) && this.#env.getEnvDescriptor(e.envId)?.online) {
+      await this.#env.requestComputerUse(e.envId, { tool: e.tool, action: "close", sessionId: e.sessionId }).catch(() => {});
     }
   }
 
-  async closeOrchestratorBrowserSessionsForEnv(envId: string, sendClose = true): Promise<void> {
-    const matching = [...this.#orchestratorSessions.values()].filter((s) => s.envId === envId);
-    const isClosed = this.#runtime?.runtimeGates.isClosed() ?? false;
-    for (const entry of matching) {
-      clearTimeout(entry.idleTimer);
-      this.#orchestratorSessions.delete(`${entry.topicId}:${entry.tool}`);
-      this.#computerHandoffs.clear(`chat:${entry.topicId}:${entry.tool}:${entry.envId}`);
-      if (sendClose && !isClosed && this.#envManager.getEnvDescriptor(envId)?.online) {
-        await this.#envManager
-          .requestComputerUse(envId, { tool: entry.tool, action: "close", sessionId: entry.sessionId })
-          .catch(() => {});
-      }
+  async #closeOrch(pred: (e: OrchSession) => boolean, allowDuringClose: boolean, sendClose = true): Promise<void> {
+    for (const entry of [...this.#orch.values()].filter(pred)) {
+      await this.#closeOrchEntry(entry, allowDuringClose, sendClose);
     }
   }
 
-  async closeAllOrchestratorBrowserSessions(): Promise<void> {
-    for (const entry of [...this.#orchestratorSessions.values()]) {
-      await this.#closeOrchestratorEntry(entry, true);
-    }
+  closeOrchestratorBrowserSession(topicId: string, allowDuringClose = false): Promise<void> {
+    return this.#closeOrch((s) => s.topicId === topicId, allowDuringClose);
   }
-
+  closeOrchestratorBrowserSessionByConversation(conversationId: number, allowDuringClose = false): Promise<void> {
+    return this.#closeOrch((s) => s.conversationId === conversationId, allowDuringClose);
+  }
+  closeOrchestratorBrowserSessionsForEnv(envId: string, sendClose = true): Promise<void> {
+    return this.#closeOrch((s) => s.envId === envId, false, sendClose);
+  }
+  closeAllOrchestratorBrowserSessions(): Promise<void> {
+    return this.#closeOrch(() => true, true);
+  }
   closeAllHandoffs(): void {
-    this.#computerHandoffs.closeAll();
-    this.#transferTombstones.clear();
+    this.#handoffs.closeAll();
+    this.#tombstones.clear();
   }
 }
