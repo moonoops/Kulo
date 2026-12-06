@@ -8,6 +8,7 @@ import {
 import { SelectField, StatusAlert, type SelectOption } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
+import { useKeyedAction as useAct, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { pauseOtherMedia } from "../chat/media-message";
 import { voiceApi } from "../voice/voice-api";
 import { useVoiceWorkspace } from "../voice/voice-context";
@@ -16,7 +17,7 @@ import "../voice/voice.css";
 import { buildConfiguredModelsForPurpose as buildModels, type ConfiguredPurposeModelOption as Opt } from "./settings-helpers";
 import { SettingsSaveBar, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { actionBtn as btn, loadingRow, onSubmitForm as onForm, srSwitch, statusChip as chip, useDirtyEffect, useKeyedAction as useAct } from "./settings-shared-utils";
+import { actionBtn as btn, loadingRow, onSubmitForm as onForm, srSwitch, statusChip as chip } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
 
 export type VoiceFormScope = "tts" | "call";
@@ -168,10 +169,7 @@ export function VoiceSettingsFields(p: {
         const slot = (k: "Status" | "Action" | "Feedback" | "Footer") => p[`${sc}${k}`];
         const setDraft = (patch: Partial<TtsDraft> | Partial<CallDraft>) => onChange({ ...draft, [sc]: { ...curD, ...patch } });
         const vSel = (
-          <SelectField
-            label={vLbl} value={ch.activeVoice} options={ch.voices} placeholder={none}
-            isDisabled={disabled || !ch.activeKey || !ch.voices.length} onChange={(voice) => setDraft({ voice })}
-          />
+          <SelectField label={vLbl} value={ch.activeVoice} options={ch.voices} placeholder={none} isDisabled={disabled || !ch.activeKey || !ch.voices.length} onChange={(voice) => setDraft({ voice })} />
         );
         const headAct = (
           <div className="kulo-voice-settings-header-actions">
@@ -220,7 +218,14 @@ function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChan
     () => (["asr", "tts", "live"] as const).map((p) => (mv ? buildModels(mv, providers, p, gk) : [])),
     [mv, providers, gk],
   );
-  const [ed, setEd] = useState(() => createVoiceSettingsEditor(snapshot));
+  const edState = useSettingsBlockDraft<VoiceSettingsEditorState, Snap>({
+    serverRevision: snapshot.revision,
+    serverValue: createVoiceSettingsEditor(snapshot),
+    onDirtyChange,
+    equals: (a) => !voiceFormDirty(a.draft, a.base, "tts") && !voiceFormDirty(a.draft, a.base, "call"),
+    extract: (next) => ({ revision: next.revision, value: createVoiceSettingsEditor(next) }),
+  });
+  const ed = edState.draft;
   const edRef = useRef(ed);
   edRef.current = ed;
   const [errs, setErrs] = useState<Partial<Record<TScope, { msg: string; retry?: boolean }>>>({});
@@ -238,12 +243,11 @@ function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChan
   const isDirty = (sc: Scope, e = edRef.current) => voiceFormDirty(e.draft, e.base, sc);
   const dirty = { tts: isDirty("tts", ed), call: isDirty("call", ed) };
   useSettingsPending(bKind === "toggle" || bKind === "save" || bKind === "asr-source");
-  useDirtyEffect(dirty.tts || dirty.call, onDirtyChange);
 
   const updEd = (fn: (cur: VoiceSettingsEditorState) => VoiceSettingsEditorState) => {
     const next = fn(edRef.current);
     edRef.current = next;
-    if (m.current) setEd(next);
+    if (m.current) edState.setDraft(next);
   };
   const clrErr = (sc: TScope) => setErrs((p) => ({ ...p, [sc]: undefined }));
   const locked = (sc: TScope) => disabled || act.lockRef.current || (sc === "asr" ? recOn : callOn);
@@ -367,14 +371,9 @@ function VoiceSettingsEditor({ snapshot, settings, disabled = false, onDirtyChan
   );
 
   const cloudAsr = asr.source === "provider";
-  const asrLbl = cloudAsr
-    ? voiceStatus(asr.enabled, asr.hasCredential !== false, t("云端可用", "Cloud ready"))
-    : asr.enabled ? t(...LOCAL_ASR_LBL[asr.status]) : t("已关闭", "Off");
+  const asrLbl = cloudAsr ? voiceStatus(asr.enabled, asr.hasCredential !== false, t("云端可用", "Cloud ready")) : asr.enabled ? t(...LOCAL_ASR_LBL[asr.status]) : t("已关闭", "Off");
   const asrKey = (cloudAsr && mKey(asr.providerId, asr.modelId)) || LOCAL_ASR;
-  const asrOpts = modelOpts(
-    asrModels!, asrKey !== LOCAL_ASR ? asrKey : null, `${asr.modelId} · ${asr.providerId}`,
-    { value: LOCAL_ASR, label: t("本机离线 · SenseVoice", "Local offline · SenseVoice") },
-  );
+  const asrOpts = modelOpts(asrModels!, asrKey !== LOCAL_ASR ? asrKey : null, `${asr.modelId} · ${asr.providerId}`, { value: LOCAL_ASR, label: t("本机离线 · SenseVoice", "Local offline · SenseVoice") });
   const callLbl = voiceStatus(call.enabled, call.hasCredential, t(...CALL_LBL[call.status]));
   const asrPct = !cloudAsr && asr.enabled && asr.status === "preparing" && asr.progress !== undefined ? ` ${Math.round(asr.progress <= 1 ? asr.progress * 100 : asr.progress)}%` : "";
   const asrColor = statusColor(asr.enabled, asr.status === "ready" && (!cloudAsr || asr.hasCredential !== false));

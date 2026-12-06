@@ -2,15 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Spinner, Switch, TextArea } from "@heroui/react";
 import type { PersonalitySnapshot, RecentWorkSnapshot, RelationshipUpdateSettings } from "@kulo/protocol";
 import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
-import { KuloApiError, kuloRest } from "../../kulo-api";
+import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
+import { useSettingsBlockDraft } from "../../lib/async-hooks";
 import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
-import { actionBtn } from "./settings-shared-utils";
+import { actionBtn, is409 } from "./settings-shared-utils";
 
 type Change = { field: "enabled"; value: boolean } | { field: "intervalDays"; value: number } | { field: "recentWorkEnabled"; value: boolean };
 type Scope = { topicId?: string; enabled?: boolean };
-type RelState = { loading: boolean; error?: string; conflict: boolean; savingField: Change["field"] | null };
 type RecState = { result: { scope: Scope; snapshot: RecentWorkSnapshot } | null; loading: boolean; error?: string; saveErr?: string; failed: boolean | null };
+const DEF_SCHED: RelationshipUpdateSettings = { enabled: false, intervalDays: 1 };
 const isVis = () => document.visibilityState === "visible";
 const errMsg = (err: unknown, fb: string) => (err instanceof Error ? err.message : fb);
 const retryBtn = (fn: () => unknown, isDisabled?: boolean) => actionBtn(t("重试", "Retry"), () => void fn(), { variant: "secondary", isDisabled });
@@ -18,71 +19,70 @@ const retryBtn = (fn: () => unknown, isDisabled?: boolean) => actionBtn(t("重�
 export function usePersonalityControls(topicId?: string, recentActive = false, recentUpdateKey?: string) {
   useI18n();
   const [snapshot, setSnapshot] = useState<PersonalitySnapshot | null>(null);
-  const [schedule, setScheduleState] = useState<RelationshipUpdateSettings>({ enabled: false, intervalDays: 1 });
-  const [rel, setRel] = useState<RelState>({ loading: true, conflict: false, savingField: null });
+  const [loading, setLoading] = useState(true);
+  const [savingField, setSavingField] = useState<Change["field"] | null>(null);
   const [rec, setRec] = useState<RecState>({ result: null, loading: false, failed: null });
-  const patchRel = useCallback((p: Partial<RelState>) => setRel((s) => ({ ...s, ...p })), []);
   const patchRec = useCallback((p: Partial<RecState>) => setRec((s) => ({ ...s, ...p })), []);
-  const refs = useRef({
+  const sched = useSettingsBlockDraft<RelationshipUpdateSettings, PersonalitySnapshot>({
+    serverRevision: snapshot?.revision ?? 0, serverValue: snapshot?.settings.relationshipUpdate ?? DEF_SCHED,
+    equals: (a, b) => a.intervalDays === b.intervalDays, reload: () => kuloRest.getPersonality(),
+    extract: (s) => ({ revision: s.revision, value: s.settings.relationshipUpdate }), onSettingsUpdated: setSnapshot,
+  });
+  const schedule = sched.draft;
+  const r = useRef({
     saving: false, failedRel: null as Change | null, alive: true, scope: { topicId } as Scope,
     inFlight: null as Promise<void> | null, req: null as { controller: AbortController; scope: Scope } | null,
     recentActive, upd: { key: recentUpdateKey }, snapshot, schedule,
-  });
-  const r = refs.current;
+  }).current;
   if (r.scope.topicId !== topicId) r.scope = { ...r.scope, topicId };
   if (r.upd.key !== recentUpdateKey) r.upd = { key: recentUpdateKey };
   Object.assign(r, { recentActive, snapshot, schedule });
   const setSched = (next: RelationshipUpdateSettings) => {
-    refs.current.schedule = next;
-    setScheduleState(next);
+    r.schedule = next;
+    sched.setDraft(next);
   };
   const recent = rec.result?.scope === r.scope ? rec.result.snapshot : null;
   const dirty = Boolean(snapshot?.settings.relationshipUpdate.enabled && schedule.intervalDays !== snapshot.settings.relationshipUpdate.intervalDays);
 
   const accept = useCallback((next: PersonalitySnapshot, force = false) => {
-    const cr = refs.current;
-    const cur = cr.snapshot;
+    const cur = r.snapshot;
     if (cur && next.revision < cur.revision) return;
-    if (cr.scope.enabled !== next.settings.recentWorkEnabled) cr.scope = { ...cr.scope, enabled: next.settings.recentWorkEnabled };
-    const nextRu = next.settings.relationshipUpdate;
-    const curRu = cur?.settings.relationshipUpdate;
-    if (force || !curRu || cr.schedule.intervalDays === curRu.intervalDays) {
-      setSched(nextRu);
-      setRel((s) => (s.conflict ? { ...s, conflict: false } : s));
+    if (r.scope.enabled !== next.settings.recentWorkEnabled) r.scope = { ...r.scope, enabled: next.settings.recentWorkEnabled };
+    const nextRu = next.settings.relationshipUpdate, curRu = cur?.settings.relationshipUpdate;
+    if (force || !curRu || r.schedule.intervalDays === curRu.intervalDays) {
+      r.schedule = nextRu;
+      sched.syncBase(next.revision, nextRu);
     } else {
-      const draft = { ...cr.schedule, enabled: nextRu.enabled };
-      setSched(draft);
+      const draft = { ...r.schedule, enabled: nextRu.enabled };
+      r.schedule = draft;
+      sched.setDraft(draft);
       if (cur!.revision !== next.revision && curRu.intervalDays !== nextRu.intervalDays) {
-        cr.failedRel = { field: "intervalDays", value: draft.intervalDays };
-        patchRel({ conflict: true, error: t("更新间隔已在其他会话修改，当前输入已保留。", "The interval changed in another window. Your input is preserved.") });
+        r.failedRel = { field: "intervalDays", value: draft.intervalDays };
+        sched.setConflict(true);
+        sched.setError(t("更新间隔已在其他会话修改，当前输入已保留。", "The interval changed in another window. Your input is preserved."));
       }
     }
-    cr.snapshot = next;
+    r.snapshot = next;
     setSnapshot(next);
-  }, [patchRel]);
+  }, [r, sched.setConflict, sched.setDraft, sched.setError, sched.syncBase]);
 
   const refresh = useCallback(async (force = false) => {
-    const cr = refs.current;
     try {
       const next = await kuloRest.getPersonality();
-      if (!cr.alive) return;
+      if (!r.alive) return;
       accept(next, force);
-      if (force) cr.failedRel = null;
-      if (force || !cr.failedRel) patchRel({ error: undefined });
-    } catch (err) {
-      if (cr.alive) patchRel({ error: errMsg(err, t("读取个性设置失败", "Failed to load personality settings")) });
-    } finally {
-      if (cr.alive) setRel((s) => (s.loading ? { ...s, loading: false } : s));
-    }
-  }, [accept, patchRel]);
+      if (force) r.failedRel = null;
+      if (force || !r.failedRel) sched.setError(null);
+    } catch (err) { if (r.alive) sched.setError(errMsg(err, t("读取个性设置失败", "Failed to load personality settings"))); }
+    finally { if (r.alive) setLoading(false); }
+  }, [r, accept, sched.setError]);
 
   const loadRecent = useCallback((force = false): Promise<void> => {
-    const cr = refs.current;
-    const { scope, upd } = cr;
-    if (!cr.alive || !cr.recentActive || !scope.enabled || !isVis()) return Promise.resolve();
-    if (cr.inFlight) return cr.inFlight;
+    const { scope, upd } = r;
+    if (!r.alive || !r.recentActive || !scope.enabled || !isVis()) return Promise.resolve();
+    if (r.inFlight) return r.inFlight;
     const controller = new AbortController();
-    cr.req = { controller, scope };
+    r.req = { controller, scope };
     let timedOut = false;
     const timeoutMsg = () => t("读取近期工作超时，请重试。", "Loading recent work timed out. Try again.");
     const timer = window.setTimeout(() => {
@@ -91,8 +91,8 @@ export function usePersonalityControls(topicId?: string, recentActive = false, r
       controller.abort();
     }, 8_000);
     patchRec({ loading: true, error: undefined });
-    return (cr.inFlight = (async () => {
-      const same = () => cr.alive && cr.scope === scope && cr.upd === upd;
+    return (r.inFlight = (async () => {
+      const same = () => r.alive && r.scope === scope && r.upd === upd;
       try {
         const next = await (force ? kuloRest.refreshRecentWork(scope.topicId, controller.signal) : kuloRest.getRecentWork(scope.topicId, controller.signal));
         if (timedOut) throw new Error(timeoutMsg());
@@ -102,65 +102,64 @@ export function usePersonalityControls(topicId?: string, recentActive = false, r
         if (!aborted && same()) patchRec({ error: timedOut ? timeoutMsg() : errMsg(err, t("读取近期工作失败", "Failed to load recent work")) });
       } finally {
         window.clearTimeout(timer);
-        cr.inFlight = null;
-        cr.req = null;
-        if (cr.alive) {
+        r.inFlight = null;
+        r.req = null;
+        if (r.alive) {
           patchRec({ loading: false });
-          if ((!timedOut && controller.signal.aborted) || cr.scope !== scope || cr.upd !== upd) void loadRecent();
+          if ((!timedOut && controller.signal.aborted) || r.scope !== scope || r.upd !== upd) void loadRecent();
         }
       }
     })());
-  }, [patchRec]);
+  }, [r, patchRec]);
 
   useEffect(() => {
-    const cr = refs.current;
-    cr.alive = true;
+    r.alive = true;
     void refresh();
     const onVis = () => {
-      if (!isVis()) return cr.req?.controller.abort();
+      if (!isVis()) return r.req?.controller.abort();
       void refresh();
       void loadRecent();
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      cr.alive = false;
-      cr.req?.controller.abort();
+      r.alive = false;
+      r.req?.controller.abort();
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [refresh, loadRecent]);
-  useEffect(() => { if (recentActive && refs.current.snapshot && isVis()) void refresh(); }, [recentActive, refresh]);
+  }, [r, refresh, loadRecent]);
+  useEffect(() => { if (recentActive && r.snapshot && isVis()) void refresh(); }, [r, recentActive, refresh]);
   useEffect(() => {
-    const cr = refs.current;
     const on = Boolean(recentActive && snapshot?.settings.recentWorkEnabled);
-    if (!on || cr.req?.scope !== cr.scope) cr.req?.controller.abort();
-    patchRec({ error: undefined, loading: on && Boolean(cr.inFlight) });
+    if (!on || r.req?.scope !== r.scope) r.req?.controller.abort();
+    patchRec({ error: undefined, loading: on && Boolean(r.inFlight) });
     void loadRecent();
-  }, [topicId, recentActive, snapshot?.settings.recentWorkEnabled, loadRecent, patchRec]);
+  }, [r, topicId, recentActive, snapshot?.settings.recentWorkEnabled, loadRecent, patchRec]);
   useEffect(() => { void loadRecent(); }, [recentUpdateKey, loadRecent]);
 
   const clearOutcome = (isRecent: boolean) => {
     if (isRecent) return patchRec({ failed: null, saveErr: undefined });
     r.failedRel = null;
-    patchRel({ conflict: false, error: undefined });
+    sched.setConflict(false);
+    sched.setError(null);
   };
   const commit = async (change: Change, retry = false): Promise<boolean> => {
     const cur = r.snapshot;
-    if (!cur || r.saving || (change.field === "intervalDays" && rel.conflict && !retry)) return false;
+    if (!cur || r.saving || (change.field === "intervalDays" && sched.conflict && !retry)) return false;
     if (change.field === "intervalDays" && (!Number.isInteger(change.value) || change.value < 1 || change.value > 365)) {
       r.failedRel = change;
-      patchRel({ error: t("更新间隔须为1至365天的整数。", "The interval must be a whole number from 1 to 365 days.") });
+      sched.setError(t("更新间隔须为1至365天的整数。", "The interval must be a whole number from 1 to 365 days."));
       return false;
     }
-    const isRecent = change.field === "recentWorkEnabled";
-    const ru = cur.settings.relationshipUpdate;
+    const isRecent = change.field === "recentWorkEnabled", ru = cur.settings.relationshipUpdate;
     if ((isRecent ? cur.settings.recentWorkEnabled : ru[change.field]) === change.value) {
       if (!isRecent && (change.field === "intervalDays" || !change.value)) accept(cur, true);
       clearOutcome(isRecent);
       return true;
     }
     r.saving = true;
-    patchRel({ savingField: change.field, ...(isRecent ? {} : { error: undefined }) });
+    setSavingField(change.field);
     if (isRecent) patchRec({ saveErr: undefined });
+    else sched.setError(null);
     try {
       const next = await kuloRest.savePersonalitySettings({
         expectedRevision: cur.revision, ...cur.settings,
@@ -171,24 +170,25 @@ export function usePersonalityControls(topicId?: string, recentActive = false, r
       if (isRecent) void loadRecent();
       return true;
     } catch (err) {
-      const isConflict = err instanceof KuloApiError && err.status === 409;
-      if (isConflict) await refresh();
-      const message = errMsg(err, t("保存失败", "Failed to save"));
+      const conflict = is409(err), message = errMsg(err, t("保存失败", "Failed to save"));
+      if (conflict) await refresh();
       if (isRecent) patchRec({ failed: change.value, saveErr: message });
       else {
         r.failedRel = change;
-        patchRel({ conflict: isConflict, error: message });
+        sched.setConflict(conflict);
+        sched.setError(message);
       }
       return false;
     } finally {
       r.saving = false;
-      patchRel({ savingField: null });
+      setSavingField(null);
     }
   };
 
   return {
-    snapshot, schedule, loading: rel.loading, error: rel.error, conflict: rel.conflict, saving: rel.savingField !== null, savingField: rel.savingField,
-    dirty, recent, recentLoading: rec.loading, recentError: rec.saveErr ?? rec.error, refresh, setSchedule: setSched,
+    snapshot, schedule, loading, error: sched.error ?? undefined, conflict: sched.conflict,
+    saving: savingField !== null, savingField, dirty, recent, recentLoading: rec.loading,
+    recentError: rec.saveErr ?? rec.error, refresh, setSchedule: setSched, reload: () => refresh(true),
     loadRecent: async (force = false) => {
       if (!r.alive || !r.recentActive || !isVis()) return;
       if (force) await refresh();
@@ -197,10 +197,7 @@ export function usePersonalityControls(topicId?: string, recentActive = false, r
     saveSchedule: (value = r.schedule.intervalDays) => commit({ field: "intervalDays", value }),
     setRelationshipEnabled: (value: boolean) => commit({ field: "enabled", value }),
     setRecentEnabled: (value: boolean) => commit({ field: "recentWorkEnabled", value }),
-    retryRelationship: () => {
-      const f = r.failedRel;
-      return f ? commit(f.field === "intervalDays" ? { ...f, value: r.schedule.intervalDays } : f, true) : refresh();
-    },
+    retryRelationship: () => (r.failedRel ? commit(r.failedRel.field === "intervalDays" ? { ...r.failedRel, value: r.schedule.intervalDays } : r.failedRel, true) : refresh()),
     retryRecent: () => (rec.failed !== null ? commit({ field: "recentWorkEnabled", value: rec.failed }, true) : loadRecent(true)),
     dismissProposal: async () => {
       if (!snapshot?.identityProposal) return;
@@ -208,15 +205,11 @@ export function usePersonalityControls(topicId?: string, recentActive = false, r
       await refresh();
     },
     discard: (): void => {
-      if (rel.conflict) {
-        void refresh(true);
-        return;
-      }
+      if (sched.conflict) return void refresh(true);
       if (!snapshot) return;
       setSched(snapshot.settings.relationshipUpdate);
       clearOutcome(false);
     },
-    reload: () => refresh(true),
   };
 }
 
@@ -262,26 +255,19 @@ export function RecentWorkPanel({ controls: c }: { controls: PersonalityControls
         title={t("近期工作", "Recent work")}
         status={c.savingField === "recentWorkEnabled" ? <Spinner size="sm" aria-label={t("正在保存", "Saving")} /> : undefined}
         action={
-          <Switch
-            aria-label={t("启用近期工作", "Enable recent work")} isSelected={snapshot?.settings.recentWorkEnabled ?? true}
-            isDisabled={loading || !snapshot} isReadOnly={saving} onChange={(e) => void c.setRecentEnabled(e)}
-          ><Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content></Switch>
+          <Switch aria-label={t("启用近期工作", "Enable recent work")} isSelected={snapshot?.settings.recentWorkEnabled ?? true} isDisabled={loading || !snapshot} isReadOnly={saving} onChange={(e) => void c.setRecentEnabled(e)}>
+            <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
+          </Switch>
         }
       >
         <div className="mt-3 flex min-h-0 flex-1 flex-col gap-4">
           {recentLoading && !recent ? (
             <div className="flex min-h-48 items-center justify-center"><Spinner size="sm" aria-label={t("正在读取近期工作", "Loading recent work")} /></div>
           ) : (
-            <TextArea
-              aria-label={t("近期工作摘要", "Recent work summary")} readOnly value={recent?.content ?? ""} placeholder={t("暂无近期工作", "No recent work")}
-              rows={14} variant="secondary" fullWidth className="scrollbar min-h-72 resize-y text-sm"
-            />
+            <TextArea aria-label={t("近期工作摘要", "Recent work summary")} readOnly value={recent?.content ?? ""} placeholder={t("暂无近期工作", "No recent work")} rows={14} variant="secondary" fullWidth className="scrollbar min-h-72 resize-y text-sm" />
           )}
           <div className="flex justify-end">
-            <Button
-              variant="secondary" isPending={recentLoading}
-              isDisabled={saving || !snapshot || !snapshot.settings.recentWorkEnabled} onPress={() => void c.loadRecent(true)}
-            >
+            <Button variant="secondary" isPending={recentLoading} isDisabled={saving || !snapshot || !snapshot.settings.recentWorkEnabled} onPress={() => void c.loadRecent(true)}>
               {t("立即刷新", "Refresh now")}
             </Button>
           </div>

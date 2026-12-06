@@ -3,16 +3,17 @@ import { Button, Input, Label, Spinner, Tabs, TextField } from "@heroui/react";
 import type { KuloSettingsView } from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { IdentityDocumentEditor } from "../../identity-document-editor";
-import { KuloApiError, kuloRest } from "../../kulo-api";
+import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { memoryEvents, requestMemoryConnectionFocus } from "./memory-service-events";
+import { useDirtyEffect, useSettingsBlockDraft } from "../../lib/async-hooks";
+import { memoryEvents, requestMemoryConnectionFocus } from "./memory-service-models";
 import { MemoryServicePanel } from "./memory-service-panel";
 import { RecentWorkPanel, RelationshipUpdateControls, usePersonalityControls } from "./personality-controls";
 import { recentWorkUpdateKey, type RecentWorkSource } from "./recent-work-updates";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { SettingsList } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { actionBtn, useDirtyEffect, useKeyedAction } from "./settings-shared-utils";
+import { actionBtn } from "./settings-shared-utils";
 
 type View = "identity" | "relationship" | "memory" | "recent";
 type ChildKey = "identity" | "relationship" | "memory";
@@ -46,11 +47,15 @@ export function IdentityModule({
     onIntentHandled?.(entryIntent.id);
   }, [entryIntent?.id, onIntentHandled]);
 
-  const [pres, setPres] = useState(() => ({ rev: presBlock.revision, value: presBlock.value, name: presBlock.value.agentName, conflict: false }));
-  const [flags, setFlags] = useState<{ d: Partial<Record<ChildKey, boolean>>; b: Partial<Record<ChildKey, boolean>> }>({ d: {}, b: {} });
-  const presAct = useKeyedAction(t("保存失败", "Failed to save"));
+  const pres = useSettingsBlockDraft({
+    block: "presentation", serverRevision: presBlock.revision, serverValue: presBlock.value,
+    onSettingsUpdated, markConflictOnExternalChange: true,
+    equals: (a, b) => a.agentName === b.agentName,
+    conflictMessage: conflictMsg(), fallbackError: t("保存失败", "Failed to save"),
+  });
   const presRef = useRef(pres);
   presRef.current = pres;
+  const [flags, setFlags] = useState<{ d: Partial<Record<ChildKey, boolean>>; b: Partial<Record<ChildKey, boolean>> }>({ d: {}, b: {} });
   const handlers = useMemo(() => {
     const mk = (g: "d" | "b") => Object.fromEntries(
       (["identity", "relationship", "memory"] as const).map((k) => [
@@ -59,58 +64,39 @@ export function IdentityModule({
     ) as Record<ChildKey, (v: boolean) => void>;
     return { dirty: mk("d"), busy: mk("b") };
   }, []);
-  const busy = Boolean(presAct.busy);
   const tabBusy = Object.values(flags.b).some(Boolean);
-  useSettingsPending(p.saving || busy);
-  useDirtyEffect(pres.name !== pres.value.agentName || Object.values(flags.d).some(Boolean) || p.dirty, onDirtyChange);
-  useEffect(() => {
-    if (presBlock.revision === pres.rev) return;
-    setPres((cur) => (cur.name !== cur.value.agentName
-      ? { ...cur, conflict: true } : { rev: presBlock.revision, value: presBlock.value, name: presBlock.value.agentName, conflict: false }));
-  }, [presBlock.revision, presBlock.value, pres.rev]);
+  useSettingsPending(p.saving || pres.busy);
+  useDirtyEffect(pres.dirty || Object.values(flags.d).some(Boolean) || p.dirty, onDirtyChange);
 
-  const patchPres = (next: typeof pres) => {
-    presRef.current = next;
-    setPres(next);
-  };
-  const acceptPres = (next: KuloSettingsView, replaceName: boolean, clearConflict = false) => {
-    const b = next.blocks.presentation;
-    patchPres({ rev: b.revision, value: b.value, name: replaceName ? b.value.agentName : presRef.current.name, conflict: clearConflict ? false : presRef.current.conflict });
-    onSettingsUpdated(next);
-  };
-  const reloadLatest = () => presAct.run("reload", async () => acceptPres(await kuloRest.getSettings(), true, true), {
-    onError: (msg) => presAct.setError(msg || t("加载最新配置失败", "Failed to load the latest settings")),
-  });
   const savePres = async (retry = false) => {
-    const { lockRef, setBusy, setError, mounted } = presAct;
     const cur = presRef.current;
-    if (lockRef.current || cur.name === cur.value.agentName) return;
-    const name = cur.name.trim();
-    if (!name || name.length > 80) return setError(t("显示名称须为1至80个字符。", "The display name must contain 1 to 80 characters."));
-    const conflict = cur.conflict || cur.rev !== presBlock.revision;
-    if (conflict && !retry) return setPres((s) => ({ ...s, conflict: true }));
-    lockRef.current = true;
-    setBusy("save");
-    setError(undefined);
-    try {
-      let base = cur;
-      if (conflict) {
-        acceptPres(await kuloRest.getSettings(), false);
-        base = presRef.current;
-      }
-      if (name === base.value.agentName) patchPres({ ...base, name, conflict: false });
-      else acceptPres((await kuloRest.saveSettingsBlock("presentation", base.rev, { ...base.value, agentName: name })).settings, true, true);
-    } catch (err) {
-      if (mounted.current) {
-        if (err instanceof KuloApiError && err.status === 409) {
-          setPres((s) => ({ ...s, conflict: true }));
-          setError(conflictMsg());
-        } else setError(err instanceof Error && err.message ? err.message : t("保存失败", "Failed to save"));
-      }
-    } finally {
-      lockRef.current = false;
-      if (mounted.current) setBusy(undefined);
+    if (cur.busy || !cur.dirty) return;
+    const name = cur.draft.agentName.trim();
+    if (!name || name.length > 80) {
+      cur.setError(t("显示名称须为1至80个字符。", "The display name must contain 1 to 80 characters."));
+      return;
     }
+    const stale = cur.conflict || cur.baseRevision !== presBlock.revision;
+    if (stale && !retry) {
+      cur.setConflict(true);
+      return;
+    }
+    if (stale) {
+      const latest = await kuloRest.getSettings().catch((e) => {
+        cur.setError(e instanceof Error && e.message ? e.message : t("保存失败", "Failed to save"));
+        return undefined;
+      });
+      if (!latest) return;
+      const b = latest.blocks.presentation;
+      if (name === b.value.agentName) {
+        cur.syncBase(b.revision, b.value);
+        onSettingsUpdated(latest);
+        return;
+      }
+      await cur.saveDraft({ ...b.value, agentName: name }, b.revision);
+      return;
+    }
+    await cur.saveDraft({ ...cur.baseValue, agentName: name });
   };
 
   const onSaved = () => void p.refresh();
@@ -120,12 +106,16 @@ export function IdentityModule({
         <div className="kulo-form-stack">
           <SettingsList label={t("显示名称", "Display name")}>
             <TextField
-              isRequired maxLength={80} value={pres.name} isReadOnly={busy} fullWidth className="kulo-settings-row"
-              isInvalid={Boolean(presAct.error && !pres.conflict)} onChange={(name) => patchPres({ ...presRef.current, name })}
+              isRequired maxLength={80} value={pres.draft.agentName} isReadOnly={pres.busy} fullWidth className="kulo-settings-row"
+              isInvalid={Boolean(pres.error && !pres.conflict)}
+              onChange={(agentName) => pres.setDraft((c) => ({ ...c, agentName }))}
             >
-              <Label className="kulo-field-label">{t("显示名称", "Display name")}{busy && <Spinner size="sm" aria-label={t("正在保存", "Saving")} />}</Label>
+              <Label className="kulo-field-label">
+                {t("显示名称", "Display name")}
+                {pres.busy && <Spinner size="sm" aria-label={t("正在保存", "Saving")} />}
+              </Label>
               <Input
-                variant="secondary" onBlur={() => savePres()}
+                variant="secondary" onBlur={() => void savePres()}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
@@ -135,13 +125,18 @@ export function IdentityModule({
               />
             </TextField>
           </SettingsList>
-          {(presAct.error || pres.conflict) && (
-            <StatusAlert status={pres.conflict ? "warning" : "danger"} action={
-              <div className="flex items-center gap-2">
-                {actionBtn(t("重试", "Retry"), () => savePres(true), { variant: "secondary", isDisabled: busy })}
-                {pres.conflict && <Button size="sm" variant="tertiary" isDisabled={busy} onPress={reloadLatest}>{t("使用最新值", "Use latest")}</Button>}
-              </div>
-            }>{presAct.error ?? conflictMsg()}</StatusAlert>
+          {(pres.error || pres.conflict) && (
+            <StatusAlert
+              status={pres.conflict ? "warning" : "danger"}
+              action={
+                <div className="flex items-center gap-2">
+                  {actionBtn(t("重试", "Retry"), () => void savePres(true), { variant: "secondary", isDisabled: pres.busy })}
+                  {pres.conflict && <Button size="sm" variant="tertiary" isDisabled={pres.busy} onPress={() => void pres.reloadLatest()}>{t("使用最新值", "Use latest")}</Button>}
+                </div>
+              }
+            >
+              {pres.error ?? conflictMsg()}
+            </StatusAlert>
           )}
         </div>
         {!p.snapshot && p.error && <StatusAlert status="danger" action={actionBtn(t("重试", "Retry"), onSaved, { variant: "secondary" })}>{p.error}</StatusAlert>}

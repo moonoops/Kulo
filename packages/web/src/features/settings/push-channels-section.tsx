@@ -10,7 +10,8 @@ import { isReadOnlyPushError, roNotice } from "./apns-push-section";
 import { copyDeviceText } from "./device-clipboard";
 import { formatPushTestMessage, PushChannelModal, pushChannelManagementError, pushChannelsApi } from "./push-channel-modal";
 import { SettingsSection } from "./settings-layout";
-import { actionBtn, bindMapRef, cellCls, focusLater, loadingRow, statusChip, TableCols, useKeyedAction } from "./settings-shared-utils";
+import { actionBtn, bindMapRef, cellCls, focusLater, loadingRow, statusChip, TableCols } from "./settings-shared-utils";
+import { useKeyedAction } from "../../lib/async-hooks";
 
 type ChannelList = Awaited<ReturnType<typeof pushChannelsApi.list>>;
 type RowAction = "update" | "test" | "delete";

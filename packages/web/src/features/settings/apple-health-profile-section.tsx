@@ -2,13 +2,13 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from "rea
 import { Button, Chip, Spinner, type ChipProps } from "@heroui/react";
 import * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { SecretField, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { SecretField, SelectField, StatusAlert, SwitchRow, FormField, type FormFieldProps } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { formatRedactedError, generateClientId, usePolling } from "../../lib/async-hooks";
-import { FormField, type FormFieldProps } from "./connection-setup-inputs";
 import * as api from "./health-api";
 import { SettingsList } from "./settings-layout";
+import { actionBtn, focusLater, is409, onFilePick, parseI18nMap, trMap } from "./settings-shared-utils";
 
 type DraftInjury = Omit<P.ProfileInjuryItem, "contraindications"> & { contraindications: string };
 export interface ProfileDraft {
@@ -25,6 +25,9 @@ const kvRow = (label: string, val: string | number) => (
     <span>{label}</span><span className="min-w-0 break-all tabular-nums">{val}</span>
   </div>
 );
+const retryAlert = (msg: string, onRetry?: () => void) => (
+  <StatusAlert status="warning" action={onRetry && actionBtn(t("重试", "Retry"), onRetry, { variant: "secondary" })}>{msg}</StatusAlert>
+);
 
 const openProfile = (profile: P.AppleHealthProfile): Editor => {
   const s = profile.subjective;
@@ -39,20 +42,20 @@ const openProfile = (profile: P.AppleHealthProfile): Editor => {
     },
   };
 };
-
 const commaList = (text: string, prev: string[]) =>
   text === prev.join(", ") ? prev : text.split(/[,，]/u).map((s) => s.trim()).filter(Boolean);
 
 function diffList<T extends { id: string }, K extends Exclude<keyof T, "id">>(orig: T[], edited: T[], fields: readonly K[]) {
-  const rem = new Map(orig.map((i) => [i.id, i]));
-  const add: T[] = [], update: { id: string; patch: Partial<Pick<T, K>> }[] = [];
+  const rem = new Map(orig.map((i) => [i.id, i])), add: T[] = [], update: { id: string; patch: Partial<Pick<T, K>> }[] = [];
   for (const item of edited) {
     const prev = rem.get(item.id);
-    if (!prev) { add.push(item); continue; }
-    rem.delete(item.id);
-    const patch: Partial<Pick<T, K>> = {};
-    for (const k of fields) if (JSON.stringify(item[k]) !== JSON.stringify(prev[k])) patch[k] = item[k];
-    if (Object.keys(patch).length) update.push({ id: item.id, patch });
+    if (!prev) add.push(item);
+    else {
+      rem.delete(item.id);
+      const patch: Partial<Pick<T, K>> = {};
+      for (const k of fields) if (JSON.stringify(item[k]) !== JSON.stringify(prev[k])) patch[k] = item[k];
+      if (Object.keys(patch).length) update.push({ id: item.id, patch });
+    }
   }
   if (!add.length && !update.length && !rem.size) return undefined;
   return { ...(add.length ? { add } : {}), ...(update.length ? { update } : {}), ...(rem.size ? { removeIds: [...rem.keys()] } : {}) };
@@ -89,16 +92,13 @@ function validateDraft(d: ProfileDraft): string | undefined {
   if (d.goals.some((g) => g.summary.length > 160)) return t("目标摘要最多 160 字。", "Limit goal summaries to 160 characters.");
 }
 
-const LABELS: Record<string, readonly [string, string]> = Object.fromEntries(
-  ("female|女|Female;male|男|Male;other|其他|Other;not_set|未设置|Not set;"
-    + "fat_loss|减脂|Fat loss;muscle_gain|增肌|Muscle gain;endurance|耐力|Endurance;"
-    + "sleep|睡眠|Sleep;general_health|整体健康|General health;rehab|康复|Rehabilitation;"
-    + "active|进行中|Active;achieved|已达成|Achieved;paused|已暂停|Paused;"
-    + "recovering|恢复中|Recovering;resolved|已康复|Resolved")
-    .split(";").map((s) => { const [k, zh, en] = s.split("|"); return [k!, [zh!, en!] as const]; }),
+const LABELS = parseI18nMap(
+  "female|女|Female;;male|男|Male;;other|其他|Other;;not_set|未设置|Not set;;"
+  + "fat_loss|减脂|Fat loss;;muscle_gain|增肌|Muscle gain;;endurance|耐力|Endurance;;"
+  + "sleep|睡眠|Sleep;;general_health|整体健康|General health;;rehab|康复|Rehabilitation;;"
+  + "active|进行中|Active;;achieved|已达成|Achieved;;paused|已暂停|Paused;;recovering|恢复中|Recovering;;resolved|已康复|Resolved",
 );
-const trL = (k: string) => t(LABELS[k]![0], LABELS[k]![1]);
-const opts = <K extends string>(keys: readonly K[]) => keys.map((value) => ({ value, label: trL(value) }));
+const opts = <K extends string>(keys: readonly K[]) => keys.map((value) => ({ value, label: trMap(LABELS, value) }));
 const GOAL_CATS = P.ProfileGoalItemSchema.shape.category.options;
 const GOAL_STATS = P.ProfileGoalItemSchema.shape.status.options;
 const INJ_STATS = P.ProfileInjuryItemSchema.shape.status.options;
@@ -108,17 +108,14 @@ function EntryCard(p: { title: string; removeAria: string; busy: boolean; onRemo
     <fieldset className="kulo-form-stack">
       <legend className="kulo-item-title">{p.title}</legend>
       {p.children}
-      <Button className="self-start" size="sm" variant="ghost" isDisabled={p.busy} aria-label={p.removeAria} onPress={p.onRemove}>
-        {t("移除", "Remove")}
-      </Button>
+      <Button className="self-start" size="sm" variant="ghost" isDisabled={p.busy} aria-label={p.removeAria} onPress={p.onRemove}>{t("移除", "Remove")}</Button>
     </fieldset>
   );
 }
 
 function baselineRows(o: P.HealthProfileObjective) {
   const rows: [string, string | number | undefined, string?][] = [
-    [t("出生年份", "Birth year"), o.birthYear],
-    [t("生理性别", "Biological sex"), o.biologicalSex && trL(o.biologicalSex)],
+    [t("出生年份", "Birth year"), o.birthYear], [t("生理性别", "Biological sex"), o.biologicalSex && trMap(LABELS, o.biologicalSex)],
     [t("身高", "Height"), o.latestHeightCm, "cm"], [t("体重", "Weight"), o.latestWeightKg, "kg"],
     [t("体脂率", "Body fat"), o.latestBodyFatPct, "%"], ["BMI", o.latestBmi],
     [t("近 30 天静息心率", "30-day resting HR"), o.rhrBaseline30d, "bpm"],
@@ -127,112 +124,107 @@ function baselineRows(o: P.HealthProfileObjective) {
     [t("近 30 天睡眠中点", "30-day sleep midpoint"), o.sleepMidpointBaseline30d],
     [t("近 4 周周均有氧运动", "4-week average weekly cardio"), o.weeklyCardioMinutesAvg4w, t("分钟/周", "min/wk")],
   ];
-  return rows.flatMap(([label, val, unit]) =>
-    val === undefined ? [] : [kvRow(label, unit ? `${val}${unit === "%" ? "" : " "}${unit}` : String(val))]);
+  return rows.flatMap(([label, val, unit]) => (val === undefined ? [] : [kvRow(label, unit ? `${val}${unit === "%" ? "" : " "}${unit}` : String(val))]));
 }
+
+interface ProfileState {
+  editor?: Editor | null; error?: { message: string; retry?: boolean; validation?: boolean };
+  retry: number; pending?: "save" | "rollback" | "refresh"; selVer: string;
+}
+const INIT_PROF: ProfileState = { retry: 0, selVer: "" };
 
 export function AppleHealthProfileSection({ connected, reloadKey }: { connected: boolean; reloadKey?: number }) {
   useI18n();
-  const [editor, setEditor] = useState<Editor | null>();
-  const [error, setError] = useState<{ message: string; retry?: boolean; validation?: boolean }>();
-  const [retry, setRetry] = useState(0);
-  const [pending, setPending] = useState<"save" | "rollback" | "refresh">();
-  const [selVer, setSelVer] = useState("");
-  const read = useRef<AbortController | null>(null), op = useRef<AbortController | null>(null);
+  const [st, setSt] = useState<ProfileState>(INIT_PROF);
+  const ab = useRef<{ read: AbortController | null; op: AbortController | null }>({ read: null, op: null }).current;
+  const patch = (p: Partial<ProfileState> | ((c: ProfileState) => ProfileState)) => setSt((c) => (typeof p === "function" ? p(c) : { ...c, ...p }));
 
-  const showError = (c: unknown, canRetry = false) => {
-    if (api.isHealthOwnerError(c)) { setEditor(undefined); setError({ message: api.healthOwnerErrorMessage(), retry: true }); }
-    else setError({ message: formatRedactedError(c, t("无法访问健康档案。", "Health profile unavailable.")), retry: canRetry });
-  };
+  const showError = (c: unknown, canRetry = false) => patch(api.isHealthOwnerError(c)
+    ? { editor: undefined, error: { message: api.healthOwnerErrorMessage(), retry: true } }
+    : { error: { message: formatRedactedError(c, t("无法访问健康档案。", "Health profile unavailable.")), retry: canRetry } });
 
   useEffect(() => {
-    if (!connected) { setEditor(undefined); setError(undefined); setPending(undefined); setSelVer(""); }
-    return () => { op.current?.abort(); op.current = null; };
-  }, [connected]);
+    if (!connected) setSt(INIT_PROF);
+    return () => {
+      ab.op?.abort();
+      ab.op = null;
+    };
+  }, [connected, ab]);
 
   useEffect(() => {
     if (!connected) return;
-    const ctrl = new AbortController();
-    read.current = ctrl; setError(undefined);
+    const ctrl = (ab.read = new AbortController());
+    patch({ error: undefined });
     void api.fetchAppleHealthProfile(ctrl.signal).then((next) => {
-      if (ctrl.signal.aborted || op.current) return;
-      setEditor((cur) => {
-        if (!next) return null;
-        if (!cur || (!cur.conflict && JSON.stringify(cur.draft) === JSON.stringify(openProfile(cur.profile).draft))) return openProfile(next);
-        return next.subjectiveVersion === cur.profile.subjectiveVersion
-          ? { ...cur, profile: next } : { ...cur, conflict: { profile: next, currentSubjectiveVersion: next.subjectiveVersion } };
+      if (ctrl.signal.aborted || ab.op) return;
+      patch((cur) => {
+        if (!next) return { ...cur, editor: null };
+        const ed = cur.editor;
+        if (!ed || (!ed.conflict && JSON.stringify(ed.draft) === JSON.stringify(openProfile(ed.profile).draft))) return { ...cur, editor: openProfile(next) };
+        const updated = next.subjectiveVersion === ed.profile.subjectiveVersion
+          ? { ...ed, profile: next } : { ...ed, conflict: { profile: next, currentSubjectiveVersion: next.subjectiveVersion } };
+        return { ...cur, editor: updated };
       });
-    }).catch((c) => { if (!ctrl.signal.aborted && !op.current) showError(c, true); });
+    }).catch((c) => { if (!ctrl.signal.aborted && !ab.op) showError(c, true); });
     return () => ctrl.abort();
-  }, [connected, reloadKey, retry]);
+  }, [connected, reloadKey, st.retry]);
 
+  const { editor, error, pending, selVer } = st;
   const upgrade = t("升级中枢后可查看与编辑健康档案。", "Upgrade the Hub to view and edit your health profile.");
-  const notice = error && (
-    <StatusAlert status="warning" action={error.retry ? <Button size="sm" variant="secondary" onPress={() => setRetry((n) => n + 1)}>{t("重试", "Retry")}</Button> : undefined}>
-      {error.message}
-    </StatusAlert>
-  );
+  const notice = error && retryAlert(error.message, error.retry ? () => patch((c) => ({ ...c, retry: c.retry + 1 })) : undefined);
   if (!connected) return <p role="status">{t("中枢已离线", "Hub offline")}</p>;
   if (!editor) return notice ?? (editor === null ? <p className="text-sm text-muted">{upgrade}</p> : <Spinner size="sm" aria-label={t("读取健康档案", "Loading health profile")} />);
 
-  const { profile, draft, conflict } = editor;
-  const dirty = Object.keys(buildProfilePatch(profile, draft)).length > 1, busy = Boolean(pending);
+  const { profile, draft, conflict } = editor, dirty = Object.keys(buildProfilePatch(profile, draft)).length > 1, busy = Boolean(pending);
 
-  const execute = async (kind: NonNullable<typeof pending>, fn: (sig: AbortSignal) => Promise<P.AppleHealthProfile | null>) => {
-    if (!connected || op.current) return;
-    const ctrl = new AbortController();
-    op.current = ctrl; read.current?.abort(); setPending(kind); setError(undefined);
+  const execute = async (kind: NonNullable<ProfileState["pending"]>, fn: (sig: AbortSignal) => Promise<P.AppleHealthProfile | null>) => {
+    if (!connected || ab.op) return;
+    const ctrl = (ab.op = new AbortController());
+    ab.read?.abort();
+    patch({ pending: kind, error: undefined });
     try {
       const next = await fn(ctrl.signal);
-      if (!ctrl.signal.aborted) { setEditor(next ? openProfile(next) : null); setSelVer(""); }
+      if (!ctrl.signal.aborted) patch({ editor: next ? openProfile(next) : null, selVer: "" });
     } catch (c) {
       if (ctrl.signal.aborted) return;
-      if (c instanceof KuloApiError && c.status === 409) {
-        setEditor((cur) => cur && { ...cur, conflict: (c instanceof api.AppleHealthProfileConflictError ? c.conflict : undefined) ?? "unknown" });
-      } else showError(c);
-    } finally { if (op.current === ctrl) { read.current?.abort(); op.current = null; setPending(undefined); } }
+      if (is409(c)) patch((cur) => ({ ...cur, editor: cur.editor && { ...cur.editor, conflict: (c instanceof api.AppleHealthProfileConflictError ? c.conflict : undefined) ?? "unknown" } }));
+      else showError(c);
+    } finally {
+      if (ab.op === ctrl) {
+        ab.read?.abort();
+        ab.op = null;
+        patch({ pending: undefined });
+      }
+    }
   };
 
   const save = (overwrite = false) => {
     const invalid = validateDraft(draft);
-    if (invalid) return setError({ message: invalid, validation: true });
+    if (invalid) return patch({ error: { message: invalid, validation: true } });
     return execute("save", async (sig) => {
       if (!overwrite || !conflict) return api.updateAppleHealthProfile(buildProfilePatch(profile, draft));
       const latest = conflict === "unknown" ? await api.fetchAppleHealthProfile(sig) : conflict.profile;
       if (!latest) throw new Error(upgrade);
       sig.throwIfAborted();
-      const ver = conflict === "unknown" ? latest.subjectiveVersion : conflict.currentSubjectiveVersion;
-      return api.updateAppleHealthProfile(buildProfilePatch(latest, draft, ver));
+      return api.updateAppleHealthProfile(buildProfilePatch(latest, draft, conflict === "unknown" ? latest.subjectiveVersion : conflict.currentSubjectiveVersion));
     });
   };
 
   const edit = (fn: (d: ProfileDraft) => ProfileDraft) => {
-    if (op.current) return;
-    if (error?.validation) setError(undefined);
-    setEditor((cur) => cur && { ...cur, draft: fn(cur.draft) });
+    if (!ab.op) patch((cur) => ({ ...cur, error: cur.error?.validation ? undefined : cur.error, editor: cur.editor && { ...cur.editor, draft: fn(cur.editor.draft) } }));
   };
   const patchItem = <K extends "goals" | "injuries">(key: K, id: string, p: Partial<ProfileDraft[K][number]>) =>
-    edit((d) => ({ ...d, [key]: d[key].map((x) => x.id === id ? { ...x, ...p } : x) }));
-  const dropItem = (key: "goals" | "injuries", id: string) =>
-    edit((d) => ({ ...d, [key]: d[key].filter((x) => x.id !== id) }));
+    edit((d) => ({ ...d, [key]: d[key].map((x) => (x.id === id ? { ...x, ...p } : x)) }));
+  const dropItem = (key: "goals" | "injuries", id: string) => edit((d) => ({ ...d, [key]: d[key].filter((x) => x.id !== id) }));
   const pf = (label: string, key: StrPref, extra?: Partial<FormFieldProps>) => (
     <FormField label={label} value={draft[key]} isDisabled={busy} onChange={(v) => edit((d) => ({ ...d, [key]: v }))} {...extra} />
   );
 
-  const baselines = baselineRows(profile.objective), baseTitle = t("客观基线", "Objective baselines");
-  const commaHint = t("用逗号分隔", "Comma-separated");
-  const revs = profile.revisions?.filter((r) => r.version < profile.subjectiveVersion) ?? [];
-  const hasVer = revs.some((r) => String(r.version) === selVer);
-  const addGoal = () => edit((d) => ({
-    ...d,
-    goals: [...d.goals, { id: generateClientId("goal"), category: "general_health", status: "active", summary: "", updatedAt: Date.now() }],
-  }));
+  const baselines = baselineRows(profile.objective), baseTitle = t("客观基线", "Objective baselines"), commaHint = t("用逗号分隔", "Comma-separated");
+  const revs = profile.revisions?.filter((r) => r.version < profile.subjectiveVersion) ?? [], hasVer = revs.some((r) => String(r.version) === selVer);
+  const addGoal = () => edit((d) => ({ ...d, goals: [...d.goals, { id: generateClientId("goal"), category: "general_health", status: "active", summary: "", updatedAt: Date.now() }] }));
   const addInj = () => edit((d) => ({
-    ...d,
-    injuries: [...d.injuries, {
-      id: generateClientId("injury"), bodyPart: "", status: "active",
-      description: "", contraindications: "", notedAt: new Date().toLocaleDateString("en-CA"),
-    }],
+    ...d, injuries: [...d.injuries, { id: generateClientId("injury"), bodyPart: "", status: "active", description: "", contraindications: "", notedAt: new Date().toLocaleDateString("en-CA") }],
   }));
 
   return (
@@ -275,22 +267,19 @@ export function AppleHealthProfileSection({ connected, reloadKey }: { connected:
       {pf(t("饮食备注", "Diet notes"), "dietNotes", { multiline: true })}
       {!error?.retry && notice}
       {conflict && (
-        <StatusAlert
-          status="warning"
-          action={
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="secondary" isDisabled={busy} isPending={pending === "refresh"} onPress={() => void execute("refresh", api.fetchAppleHealthProfile)}>{t("刷新最新", "Refresh latest")}</Button>
-              <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => void save(true)}>{t("覆盖保存", "Overwrite")}</Button>
-            </div>
-          }
-        >
+        <StatusAlert status="warning" action={
+          <div className="flex flex-wrap gap-2">
+            {actionBtn(t("刷新最新", "Refresh latest"), () => void execute("refresh", api.fetchAppleHealthProfile), { variant: "secondary", isDisabled: busy, isPending: pending === "refresh" })}
+            {actionBtn(t("覆盖保存", "Overwrite"), () => void save(true), { variant: "secondary", isDisabled: busy })}
+          </div>
+        }>
           {t("健康档案已在其他位置修改。你的编辑已保留。", "The profile changed elsewhere. Your edits have been kept.")}
         </StatusAlert>
       )}
       <Button className="self-start" variant="primary" isPending={pending === "save"} isDisabled={!connected || !dirty || busy} onPress={() => void save()}>{t("保存档案", "Save profile")}</Button>
       {revs.length > 0 && (
         <div className="kulo-field-action-row">
-          <SelectField label={t("历史版本", "Previous revision")} value={hasVer ? selVer : null} isDisabled={busy} options={revs.map((r) => ({ value: String(r.version), label: `v${r.version} · ${r.changedBy} · ${r.changeSummary}` }))} onChange={setSelVer} />
+          <SelectField label={t("历史版本", "Previous revision")} value={hasVer ? selVer : null} isDisabled={busy} options={revs.map((r) => ({ value: String(r.version), label: `v${r.version} · ${r.changedBy} · ${r.changeSummary}` }))} onChange={(v) => patch({ selVer: v })} />
           <Button variant="secondary" isPending={pending === "rollback"} isDisabled={!connected || !hasVer || busy} onPress={() => void execute("rollback", () => api.rollbackAppleHealthProfile({ targetVersion: Number(selVer), expectedSubjectiveVersion: profile.subjectiveVersion }))}>
             {t("恢复所选版本", "Rollback to version")}
           </Button>
@@ -302,12 +291,12 @@ export function AppleHealthProfileSection({ connected, reloadKey }: { connected:
 
 const DEFAULT_ORIGIN = "https://trains.xunjiapp.cn";
 type XAction = "save" | "sync" | "disconnect";
+const X_ERR_URL = ["无法使用此训记地址。", "This Xunji URL is unavailable."] as const;
+const X_ERR_LIMIT = ["已达训记请求上限，请稍后重试。", "Xunji reached its request limit. Try again later."] as const;
 const X_ERR: Record<string, readonly [string, string]> = {
   xunji_auth_failed: ["训记拒绝了此 API 密钥。请重新输入。", "Xunji rejected this API key. Enter a new key."],
-  xunji_invalid_url: ["无法使用此训记地址。", "This Xunji URL is unavailable."],
-  xunji_ssrf_blocked: ["无法使用此训记地址。", "This Xunji URL is unavailable."],
-  xunji_rate_limited: ["已达训记请求上限，请稍后重试。", "Xunji reached its request limit. Try again later."],
-  xunji_daily_budget_exhausted: ["已达训记请求上限，请稍后重试。", "Xunji reached its request limit. Try again later."],
+  xunji_invalid_url: X_ERR_URL, xunji_ssrf_blocked: X_ERR_URL,
+  xunji_rate_limited: X_ERR_LIMIT, xunji_daily_budget_exhausted: X_ERR_LIMIT,
 };
 
 function xunjiBadge(s: P.XunjiSyncStatus): { label: string; color: ChipProps["color"] } {
@@ -332,101 +321,109 @@ function xunjiError(cause: unknown, key?: string): string {
   return safeXMsg(cause instanceof Error ? cause.message : t("无法连接训记。", "Xunji is unavailable."), key);
 }
 
+interface TrainState {
+  status?: P.XunjiSyncStatus | null; apiKey: string; urlDraft?: string | null;
+  error?: { message: string; retry?: boolean }; refresh: number; pending?: XAction | "import";
+  impRes?: P.TrainingFileImportResponse; impErr?: string; confirming: boolean;
+}
+const INIT_TRAIN: TrainState = { apiKey: "", refresh: 0, confirming: false };
+const AUTH_CLEAR = { status: undefined, apiKey: "", urlDraft: undefined, confirming: false };
+
 export function AppleHealthTrainingSection(p: {
   connected: boolean; healthEnabled: boolean; reloadKey?: number; fallbackFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const { locale } = useI18n();
-  const [status, setStatus] = useState<P.XunjiSyncStatus | null>();
-  const [apiKey, setApiKey] = useState("");
-  const [urlDraft, setUrlDraft] = useState<string | null>();
-  const [error, setError] = useState<{ message: string; retry?: boolean }>();
-  const [refresh, setRefresh] = useState(0);
-  const [pending, setPending] = useState<XAction | "import">();
-  const [impRes, setImpRes] = useState<P.TrainingFileImportResponse>();
-  const [impErr, setImpErr] = useState<string>();
-  const [confirming, setConfirming] = useState(false);
-  const impReq = useRef<Promise<P.TrainingFileImportResponse> | null>(null);
+  const [st, setSt] = useState<TrainState>(INIT_TRAIN);
+  const refs = useRef({
+    impReq: null as Promise<P.TrainingFileImportResponse> | null,
+    read: null as AbortController | null, write: null as AbortController | null, trigger: null as HTMLElement | null,
+  }).current;
   const fileRef = useRef<HTMLInputElement>(null), keyRef = useRef<HTMLInputElement>(null);
-  const read = useRef<AbortController | null>(null), write = useRef<AbortController | null>(null);
-  const trigger = useRef<HTMLElement | null>(null);
-
-  const resetAuth = () => { setStatus(undefined); setApiKey(""); setUrlDraft(undefined); setConfirming(false); };
-  useEffect(() => {
-    if (!p.connected) { resetAuth(); setError(undefined); setPending(undefined); setImpRes(undefined); setImpErr(undefined); }
-    return () => { write.current?.abort(); write.current = null; impReq.current = null; };
-  }, [p.connected]);
+  const patch = (u: Partial<TrainState> | ((c: TrainState) => TrainState)) => setSt((c) => (typeof u === "function" ? u(c) : { ...c, ...u }));
 
   useEffect(() => {
-    if (!p.connected || write.current) return;
-    const ctrl = new AbortController();
-    read.current = ctrl; setError(undefined);
-    void api.fetchXunjiSyncStatus(ctrl.signal).then((n) => { if (!ctrl.signal.aborted) setStatus(n); }).catch((c) => {
+    if (!p.connected) setSt(INIT_TRAIN);
+    return () => {
+      refs.write?.abort();
+      refs.write = null;
+      refs.impReq = null;
+    };
+  }, [p.connected, refs]);
+
+  useEffect(() => {
+    if (!p.connected || refs.write) return;
+    const ctrl = (refs.read = new AbortController());
+    patch({ error: undefined });
+    void api.fetchXunjiSyncStatus(ctrl.signal).then((status) => { if (!ctrl.signal.aborted) patch({ status }); }).catch((c) => {
       if (ctrl.signal.aborted) return;
-      if (api.isHealthOwnerError(c)) resetAuth();
-      setError({ message: xunjiError(c), retry: true });
+      patch({ ...(api.isHealthOwnerError(c) ? AUTH_CLEAR : {}), error: { message: xunjiError(c), retry: true } });
     });
     return () => ctrl.abort();
-  }, [p.connected, p.reloadKey, refresh]);
+  }, [p.connected, p.reloadKey, st.refresh]);
 
-  usePolling(() => setRefresh((n) => n + 1), 2500, {
+  const { status, apiKey, urlDraft, error, pending, impRes, impErr, confirming } = st;
+  usePolling(() => patch((c) => ({ ...c, refresh: c.refresh + 1 })), 2500, {
     enabled: Boolean(p.connected && status?.backfillInProgress && !pending && !error), pauseWhenHidden: false,
   });
 
   const origin = status?.boundOrigin;
   const savedOrigin = origin && origin !== DEFAULT_ORIGIN && URL.parse(origin)?.origin === origin && !/xjllm_/i.test(origin) ? origin : null;
-  useEffect(() => { setApiKey(""); }, [savedOrigin]);
-  const customUrl = urlDraft === undefined ? savedOrigin : urlDraft;
-  const parsedUrl = customUrl ? URL.parse(customUrl.trim()) : null;
+  useEffect(() => { patch({ apiKey: "" }); }, [savedOrigin]);
+  const customUrl = urlDraft === undefined ? savedOrigin : urlDraft, parsedUrl = customUrl ? URL.parse(customUrl.trim()) : null;
   const badUrl = customUrl !== null && (!parsedUrl || parsedUrl.protocol !== "https:" || Boolean(parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash));
   const busy = Boolean(pending), dis = busy || !p.healthEnabled, importing = pending === "import", importOff = dis || !p.connected;
 
   const importFile = async (file: File) => {
-    if (importOff || write.current || impReq.current) return;
-    setPending("import"); setImpRes(undefined); setImpErr(undefined);
-    const req = api.uploadTrainingImportFile(file);
-    impReq.current = req;
-    try { const res = await req; if (impReq.current === req) setImpRes(res); }
-    catch (c) { if (impReq.current === req) setImpErr(safeXMsg(c instanceof Error && c.message ? c.message : t("无法导入训练记录。", "Could not import training records."))); }
-    finally { if (impReq.current === req) { impReq.current = null; setPending(undefined); } }
+    if (importOff || refs.write || refs.impReq) return;
+    patch({ pending: "import", impRes: undefined, impErr: undefined });
+    const req = (refs.impReq = api.uploadTrainingImportFile(file));
+    try {
+      const res = await req;
+      if (refs.impReq === req) patch({ impRes: res });
+    } catch (c) {
+      if (refs.impReq === req) patch({ impErr: safeXMsg(c instanceof Error && c.message ? c.message : t("无法导入训练记录。", "Could not import training records.")) });
+    } finally {
+      if (refs.impReq === req) {
+        refs.impReq = null;
+        patch({ pending: undefined });
+      }
+    }
   };
 
   const execute = async (action: XAction) => {
-    if (!p.connected || !status || write.current || impReq.current || (action !== "disconnect" && !p.healthEnabled)) return;
+    if (!p.connected || !status || refs.write || refs.impReq || (action !== "disconnect" && !p.healthEnabled)) return;
     if (action === "save" && (!apiKey.trim() || badUrl)) return;
-    const ctrl = new AbortController();
-    write.current = ctrl; read.current?.abort(); setPending(action); setError(undefined);
+    const ctrl = (refs.write = new AbortController());
+    refs.read?.abort();
+    patch({ pending: action, error: undefined, ...(action === "save" ? { apiKey: "" } : {}) });
     try {
       let next: P.XunjiSyncStatus;
-      if (action === "save") {
-        setApiKey("");
-        next = await api.configureXunjiSource(
-          { apiKey: apiKey.trim(), baseUrl: customUrl?.trim() ?? DEFAULT_ORIGIN },
-          ctrl.signal,
-        );
-      } else if (action === "disconnect") next = await api.disconnectXunjiSource(ctrl.signal);
+      if (action === "save") next = await api.configureXunjiSource({ apiKey: apiKey.trim(), baseUrl: customUrl?.trim() ?? DEFAULT_ORIGIN }, ctrl.signal);
+      else if (action === "disconnect") next = await api.disconnectXunjiSource(ctrl.signal);
       else {
         const res = await api.syncXunjiSource(undefined, ctrl.signal);
         next = res.status;
         if (!ctrl.signal.aborted && !res.ok) {
-          setError({
-            message: res.reason === "workouts_disallowed"
-              ? t("请在同步类别中启用锻炼。", "Enable Workouts in Categories to sync.")
-              : t("未执行同步。", "Sync was skipped."),
-          });
+          patch({ error: { message: res.reason === "workouts_disallowed" ? t("请在同步类别中启用锻炼。", "Enable Workouts in Categories to sync.") : t("未执行同步。", "Sync was skipped.") } });
         }
       }
       if (ctrl.signal.aborted) return;
-      setStatus(next.lastError ? { ...next, lastError: safeXMsg(next.lastError, apiKey) } : next);
-      if (action !== "sync") {
-        setApiKey("");
-        const keepPath = action === "save" && customUrl && parsedUrl?.origin === next.boundOrigin && parsedUrl?.pathname !== "/";
-        setUrlDraft(keepPath ? customUrl.trim() : undefined);
-      }
+      const keepPath = action === "save" && customUrl && parsedUrl?.origin === next.boundOrigin && parsedUrl?.pathname !== "/";
+      patch({
+        status: next.lastError ? { ...next, lastError: safeXMsg(next.lastError, apiKey) } : next,
+        ...(action !== "sync" ? { apiKey: "", urlDraft: keepPath ? customUrl.trim() : undefined } : {}),
+      });
     } catch (c) {
       if (ctrl.signal.aborted) return;
-      if (c instanceof KuloApiError && c.status === 404) { setStatus(null); setApiKey(""); setUrlDraft(undefined); }
-      else { if (api.isHealthOwnerError(c)) resetAuth(); setError({ message: xunjiError(c, apiKey), retry: true }); }
-    } finally { if (write.current === ctrl) { write.current = null; setPending(undefined); setConfirming(false); } }
+      patch(c instanceof KuloApiError && c.status === 404
+        ? { status: null, apiKey: "", urlDraft: undefined }
+        : { ...(api.isHealthOwnerError(c) ? AUTH_CLEAR : {}), error: { message: xunjiError(c, apiKey), retry: true } });
+    } finally {
+      if (refs.write === ctrl) {
+        refs.write = null;
+        patch({ pending: undefined, confirming: false });
+      }
+    }
   };
 
   const badge = status && xunjiBadge(status), msg = error?.message ?? (status?.lastError && safeXMsg(status.lastError, apiKey));
@@ -450,24 +447,25 @@ export function AppleHealthTrainingSection(p: {
               {status.lastSyncAt !== undefined && kvRow(t("上次同步时间", "Last sync"), api.formatHealthTime(status.lastSyncAt, locale))}
               {status.schemaDriftCount > 0 && kvRow(t("未识别字段次数", "Schema drift count"), status.schemaDriftCount)}
               {savedOrigin && kvRow(t("绑定来源", "Bound origin"), savedOrigin)}
-              <SwitchRow label={urlLbl} ariaLabel={urlLbl} isSelected={customUrl !== null} isDisabled={dis} onChange={(sel) => { setUrlDraft(sel ? (savedOrigin ?? "") : null); setApiKey(""); }} />
+              <SwitchRow label={urlLbl} ariaLabel={urlLbl} isSelected={customUrl !== null} isDisabled={dis} onChange={(sel) => patch({ urlDraft: sel ? (savedOrigin ?? "") : null, apiKey: "" })} />
             </SettingsList>
             {customUrl !== null && (
-              <FormField label={t("服务地址", "Base URL")} type="url" value={customUrl} isDisabled={dis} isInvalid={Boolean(customUrl) && badUrl} errorMessage={customUrl && badUrl ? t("请输入有效的 HTTPS 地址。", "Enter a valid HTTPS URL.") : undefined} onChange={(v) => { setUrlDraft(v); setApiKey(""); }} />
+              <FormField label={t("服务地址", "Base URL")} type="url" value={customUrl} isDisabled={dis} isInvalid={Boolean(customUrl) && badUrl} errorMessage={customUrl && badUrl ? t("请输入有效的 HTTPS 地址。", "Enter a valid HTTPS URL.") : undefined} onChange={(v) => patch({ urlDraft: v, apiKey: "" })} />
             )}
-            <SecretField label={t("API 密钥", "API key")} inputRef={keyRef} autoComplete="new-password" value={apiKey} onChange={setApiKey} isDisabled={dis} />
+            <SecretField label={t("API 密钥", "API key")} inputRef={keyRef} autoComplete="new-password" value={apiKey} onChange={(v) => patch({ apiKey: v })} isDisabled={dis} />
           </>
         )}
-        {p.connected && msg && (
-          <StatusAlert status="warning" action={error?.retry ? <Button size="sm" variant="secondary" onPress={() => setRefresh((n) => n + 1)}>{t("重试", "Retry")}</Button> : undefined}>{msg}</StatusAlert>
-        )}
+        {p.connected && msg && retryAlert(msg, error?.retry ? () => patch((c) => ({ ...c, refresh: c.refresh + 1 })) : undefined)}
         {p.connected && status && (
           <div className="flex flex-wrap gap-2">
             <Button variant="primary" isDisabled={dis || !apiKey.trim() || badUrl} isPending={pending === "save"} onPress={() => void execute("save")}>{status.configured ? t("保存", "Save") : t("连接", "Connect")}</Button>
             {status.configured && (
               <>
                 <Button variant="secondary" isDisabled={dis || !status.enabled} isPending={pending === "sync"} onPress={() => void execute("sync")}>{t("立即同步", "Sync Now")}</Button>
-                <Button variant="ghost" isDisabled={busy} onPress={(e) => { trigger.current = e.target instanceof HTMLElement ? e.target : null; setConfirming(true); }}>{t("断开连接", "Disconnect")}</Button>
+                <Button variant="ghost" isDisabled={busy} onPress={(e) => {
+                  refs.trigger = e.target instanceof HTMLElement ? e.target : null;
+                  patch({ confirming: true });
+                }}>{t("断开连接", "Disconnect")}</Button>
               </>
             )}
           </div>
@@ -475,8 +473,8 @@ export function AppleHealthTrainingSection(p: {
         <ConfirmDialog
           open={confirming} title={t("断开训记连接？", "Disconnect Xunji?")} confirmLabel={t("断开连接", "Disconnect")}
           status="danger" isPending={pending === "disconnect"} isConfirmDisabled={!p.connected}
-          onCancel={() => setConfirming(false)} onConfirm={() => void execute("disconnect")}
-          onCloseComplete={() => requestAnimationFrame(() => [trigger.current, p.fallbackFocusRef?.current, keyRef.current].find((n) => n?.isConnected)?.focus())}
+          onCancel={() => patch({ confirming: false })} onConfirm={() => void execute("disconnect")}
+          onCloseComplete={() => focusLater(() => [refs.trigger, p.fallbackFocusRef?.current, keyRef.current].find((n) => n?.isConnected)?.focus())}
         />
       </section>
       <SettingsList label={impLbl}>
@@ -485,7 +483,7 @@ export function AppleHealthTrainingSection(p: {
             <h4 className="kulo-group-title">{impLbl}</h4>
             {impRes && <Chip size="sm" variant="soft" color={firstErr ? "warning" : "success"} role="status">{firstErr ? t("有错误", "Completed with errors") : t("导入完成", "Import complete")}</Chip>}
           </div>
-          <input ref={fileRef} type="file" accept=".csv,.json,text/csv,application/json" className="hidden" disabled={importOff} onChange={(e) => { const f = e.currentTarget.files?.[0]; e.currentTarget.value = ""; if (f) void importFile(f); }} />
+          <input ref={fileRef} type="file" accept=".csv,.json,text/csv,application/json" className="hidden" disabled={importOff} onChange={onFilePick((f) => void importFile(f))} />
           <Button variant="secondary" isPending={importing} isDisabled={importOff} onPress={() => fileRef.current?.click()}>{importing ? t("正在导入…", "Importing…") : t("导入 CSV / JSON", "Import CSV / JSON")}</Button>
         </div>
         {impRes && [

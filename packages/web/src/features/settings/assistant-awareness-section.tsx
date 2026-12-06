@@ -3,14 +3,14 @@ import { Button, Chip, Spinner, toast } from "@heroui/react";
 import { redactSensitiveText as redact } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SecretField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, SecretField, StatusAlert, SwitchRow, FormField } from "../../components/ui-primitives";
 import { kuloRest as rest, type AssistantWorkspaceView } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { formatRedactedError, useAbortableResource, useAsyncAction } from "../../lib/async-hooks";
-import { FormField } from "./connection-setup-inputs";
+import { formatRedactedError, useAbortableResource, useKeyedAction } from "../../lib/async-hooks";
 import { fetchAppleHealthStatus, formatHealthTime, isHealthOwnerError } from "./health-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
+import { focusLater, modalFooter, onSubmitForm } from "./settings-shared-utils";
 
 type Tone = "success" | "warning" | "danger" | "default";
 interface Badge { color: Tone; label: string }
@@ -40,7 +40,8 @@ function AppleHealthRow(p: { connected: boolean; revision: number; onOpen: () =>
   const [status, setStatus] = useState<P.AppleHealthOwnerStatus>();
   const [err, setErr] = useState<"unavailable" | "forbidden">();
   useEffect(() => {
-    setStatus(undefined); setErr(undefined);
+    setStatus(undefined);
+    setErr(undefined);
     if (!p.connected) return;
     const ctrl = new AbortController();
     void fetchAppleHealthStatus(ctrl.signal)
@@ -79,18 +80,14 @@ export function AssistantAwarenessSection(p: {
 }) {
   useI18n();
   const { assistant: a, connected } = p;
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const { run: runOp, error: sectionErr, setError: setSectionErr } = useAsyncAction(
-    async (key: string, fn: () => Promise<unknown>, fallback: string) => {
-      if (!connected) return;
-      setBusyKey(key);
-      try {
-        const res = await fn();
-        if (res && typeof res === "object" && "sources" in res) p.onUpdated?.(res as AssistantWorkspaceView);
-      } catch (c) { setSectionErr(formatRedactedError(c, fallback)); }
-      finally { setBusyKey(null); }
-    },
-  );
+  const act = useKeyedAction();
+  const runOp = (key: string, fn: () => Promise<unknown>, fallback: string) => {
+    if (!connected) return;
+    void act.run(key, async () => {
+      const res = await fn();
+      if (res && typeof res === "object" && "sources" in res) p.onUpdated?.(res as AssistantWorkspaceView);
+    }, { onError: (_m, c) => act.setError(formatRedactedError(c, fallback)) });
+  };
 
   const isLocal = (id: string) => id === "local" || Boolean(p.localEnvId && id === p.localEnvId);
   const macs = a.sources.filter((s) => s.platform === "darwin");
@@ -123,13 +120,13 @@ export function AssistantAwarenessSection(p: {
   const toggle = (key: string, label: string, aria: string, selected: boolean, b: Badge, fn: (on: boolean) => Promise<unknown>, err: string, pair?: string) => (
     <SwitchRow
       key={key} label={label} ariaLabel={aria} isSelected={selected}
-      isDisabled={!connected || busyKey === key || busyKey === pair} isPending={busyKey === key}
-      onChange={(on) => void runOp(key, () => fn(on), err)}
+      isDisabled={!connected || act.busy === key || act.busy === pair} isPending={act.busy === key}
+      onChange={(on) => runOp(key, () => fn(on), err)}
       labelAction={<Chip size="sm" variant="soft" color={b.color}>{b.label}</Chip>}
     />
   );
   const btn = (key: string, label: string, fn: () => Promise<unknown>, err: string, aria?: string, pair?: string) => (
-    <Button className="shrink-0" size="sm" variant="secondary" aria-label={aria} isDisabled={!connected || busyKey === key || busyKey === pair} isPending={busyKey === key} onPress={() => void runOp(key, fn, err)}>
+    <Button className="shrink-0" size="sm" variant="secondary" aria-label={aria} isDisabled={!connected || act.busy === key || act.busy === pair} isPending={act.busy === key} onPress={() => runOp(key, fn, err)}>
       {label}
     </Button>
   );
@@ -141,7 +138,7 @@ export function AssistantAwarenessSection(p: {
       : t(`请在「${remoteFda.join("、")}」上开启「完全磁盘访问权限」`, `Enable Full Disk Access on ${remoteFda.join(", ")}`);
 
   const alerts: Array<[string, "warning" | "danger", string?, string?, ReactNode?]> = [];
-  if (sectionErr) alerts.push(["sec", "danger", undefined, sectionErr]);
+  if (act.error) alerts.push(["sec", "danger", undefined, act.error]);
   if (a.enabled && fda.length) {
     alerts.push([
       "fda", "warning", fdaTitle, undefined,
@@ -209,8 +206,8 @@ export function AssistantAwarenessSection(p: {
             <span className="shrink-0 text-sm font-normal text-foreground">{t("已屏蔽应用", "Muted apps")}</span>
             <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
               {a.mutedApps.map((id) => (
-                <Button key={id} size="sm" variant="ghost" aria-label={t(`取消屏蔽 ${id}`, `Unmute ${id}`)} isDisabled={!connected || busyKey === `unmute:${id}`}
-                  onPress={() => void runOp(`unmute:${id}`, () => rest.configureAssistantNotifications({ unmuteApp: id }), t("取消屏蔽失败", "Failed to unmute app"))}>
+                <Button key={id} size="sm" variant="ghost" aria-label={t(`取消屏蔽 ${id}`, `Unmute ${id}`)} isDisabled={!connected || act.busy === `unmute:${id}`}
+                  onPress={() => runOp(`unmute:${id}`, () => rest.configureAssistantNotifications({ unmuteApp: id }), t("取消屏蔽失败", "Failed to unmute app"))}>
                   {shortApp(id)}<KuloIcon name="close" size={14} />
                 </Button>
               ))}
@@ -233,14 +230,10 @@ export function HomeAssistantConfigModal(p: {
 }) {
   useI18n();
   const { snapshot: s } = p, initUrl = s.baseUrl ?? "http://127.0.0.1:8123";
-  const [enabled, setEnabled] = useState(true);
-  const [baseUrl, setBaseUrl] = useState(initUrl);
-  const [token, setToken] = useState("");
-  const [clearToken, setClearToken] = useState(false);
-  const [busy, setBusy] = useState<"save" | "deploy" | null>(null);
+  const [form, setForm] = useState({ enabled: true, baseUrl: initUrl, token: "", clearToken: false });
   const [confirmDeploy, setConfirmDeploy] = useState(false);
   const [migration, setMigration] = useState<P.HomeAssistantMigrationAdvice | null>(s.migration ?? null);
-  const [error, setError] = useState<string | null>(null);
+  const act = useKeyedAction();
   const urlRef = useRef<HTMLInputElement | null>(null);
 
   useAbortableResource((sig) => rest.getHomeAssistantMigration(sig), [p.open, s.connected, p.localHost], {
@@ -249,9 +242,10 @@ export function HomeAssistantConfigModal(p: {
 
   useEffect(() => {
     if (!p.open) return;
-    setEnabled(true); setBaseUrl(initUrl); setToken(""); setClearToken(false);
-    setConfirmDeploy(false); setMigration(s.migration ?? null);
-    setError(s.enabled && !s.connected && s.error ? redact(s.error) : null);
+    setForm({ enabled: true, baseUrl: initUrl, token: "", clearToken: false });
+    setConfirmDeploy(false);
+    setMigration(s.migration ?? null);
+    act.setError(s.enabled && !s.connected && s.error ? redact(s.error) : undefined);
   }, [p.open, initUrl, s.connected, s.enabled, s.error, s.migration]);
 
   const canDeploy = Boolean(
@@ -259,96 +253,107 @@ export function HomeAssistantConfigModal(p: {
     && !migration.containerRunning && !migration.port8123Reachable,
   );
 
-  const save = async () => {
-    if (!p.connected || busy) return;
-    setBusy("save"); setError(null);
-    try {
-      const trimmed = token.trim();
+  const save = () => {
+    if (!p.connected) return;
+    void act.run("save", async () => {
+      const trimmed = form.token.trim();
       const next = await rest.configureAssistantHomeAssistant({
-        enabled, baseUrl: baseUrl.trim(),
-        ...(clearToken ? { clearToken: true } : trimmed ? { token: trimmed } : {}),
+        enabled: form.enabled, baseUrl: form.baseUrl.trim(),
+        ...(form.clearToken ? { clearToken: true } : trimmed ? { token: trimmed } : {}),
       });
       p.onUpdated?.(next);
-      if (enabled && next.homeAssistant?.error) {
-        setError(redact(next.homeAssistant.error));
-        requestAnimationFrame(() => urlRef.current?.focus());
+      if (form.enabled && next.homeAssistant?.error) {
+        act.setError(redact(next.homeAssistant.error));
+        focusLater(() => urlRef.current?.focus());
       } else {
         toast.success(next.homeAssistant?.connected ? t("Home Assistant 已连接", "Home Assistant connected") : t("Home Assistant 设置已保存", "Home Assistant settings saved"));
         p.onClose();
       }
-    } catch (c) {
-      setError(formatRedactedError(c, t("保存配置失败", "Failed to save settings")));
-      requestAnimationFrame(() => urlRef.current?.focus());
-    } finally { setBusy(null); }
+    }, {
+      onError: (_m, c) => {
+        act.setError(formatRedactedError(c, t("保存配置失败", "Failed to save settings")));
+        focusLater(() => urlRef.current?.focus());
+      },
+    });
   };
 
-  const deployLocal = async () => {
-    if (!p.connected || busy) return;
-    setBusy("deploy"); setError(null);
-    try {
+  const deployLocal = () => {
+    if (!p.connected) return;
+    void act.run("deploy", async () => {
       const res = await rest.deployLocalHomeAssistant({ confirmed: true, installXiaomiHome: true });
-      setMigration(res.advice); setConfirmDeploy(false);
-      if (res.url) setBaseUrl(res.url);
+      setMigration(res.advice);
+      setConfirmDeploy(false);
+      if (res.url) setForm((c) => ({ ...c, baseUrl: res.url! }));
       p.onUpdated?.({ ...res.snapshot, localHost: res.localHost, canManageHub: res.canManageHub });
       toast.success(res.xiaomiHomeInstalled
         ? t("主机 Home Assistant 已启动并预装小米集成", "Host Home Assistant started with Xiaomi Home")
         : t("主机 Home Assistant 已启动（http://127.0.0.1:8123）", "Host Home Assistant started (http://127.0.0.1:8123)"));
-    } catch (c) {
-      setConfirmDeploy(false);
-      setError(formatRedactedError(c, t("启动本机 Home Assistant 失败", "Failed to start local Home Assistant")));
-    } finally { setBusy(null); }
+    }, {
+      onError: (_m, c) => {
+        setConfirmDeploy(false);
+        act.setError(formatRedactedError(c, t("启动本机 Home Assistant 失败", "Failed to start local Home Assistant")));
+      },
+    });
   };
 
-  const chip = haStatusBadge(s), locked = Boolean(busy);
+  const chip = haStatusBadge(s), locked = Boolean(act.busy);
+  const editForm = (patch: Partial<typeof form>, clearErr = true) => {
+    setForm((c) => ({ ...c, ...patch }));
+    if (clearErr) act.setError(undefined);
+  };
+  const openGuide = () => {
+    p.onClose();
+    p.onRequestGuide?.();
+  };
+
   return (
     <>
       <AppModal
         open={p.open} onClose={p.onClose} busy={locked} confirmDiscardWhenDirty
-        isDirty={!enabled || baseUrl !== initUrl || Boolean(token) || clearToken}
+        isDirty={!form.enabled || form.baseUrl !== initUrl || Boolean(form.token) || form.clearToken}
         title={t("米家 / Home Assistant", "Mi Home / Home Assistant")}
         closeLabel={t("关闭 Home Assistant 配置", "Close Home Assistant settings")}
         titleAddon={<Chip size="sm" variant="soft" color={chip.color}>{chip.label}</Chip>}
         footer={
           <>
             {p.onRequestGuide && (
-              <Button variant="ghost" className="mr-auto" isDisabled={locked} onPress={() => { p.onClose(); p.onRequestGuide!(); }}>
-                {t("配网引导", "Setup guide")}
-              </Button>
+              <Button variant="ghost" className="mr-auto" isDisabled={locked} onPress={openGuide}>{t("配网引导", "Setup guide")}</Button>
             )}
-            <Button variant="tertiary" isDisabled={locked} onPress={p.onClose}>{t("取消", "Cancel")}</Button>
-            <Button type="submit" form="kulo-ha-config" variant="primary" isPending={busy === "save"} isDisabled={!p.connected || locked || (enabled && !baseUrl.trim())}>
-              {busy === "save" ? t("正在连接", "Connecting") : t("保存", "Save")}
-            </Button>
+            {modalFooter({
+              formId: "kulo-ha-config", busy: locked, pending: act.busy === "save", onCancel: p.onClose,
+              confirmLabel: act.busy === "save" ? t("正在连接", "Connecting") : t("保存", "Save"),
+              confirmDisabled: !p.connected || locked || (form.enabled && !form.baseUrl.trim()),
+            })}
           </>
         }
       >
-        <form id="kulo-ha-config" className="kulo-form-stack" onSubmit={(e) => { e.preventDefault(); void save(); }}>
-          <SwitchRow layout="form" label={t("启用连接", "Enable connection")} ariaLabel={t("启用 Home Assistant 连接", "Enable Home Assistant connection")} isSelected={enabled} isDisabled={!p.connected || locked} onChange={setEnabled} />
-          <FormField label={t("局域网地址", "LAN address")} type="url" inputRef={urlRef} spellCheck={false} placeholder="http://127.0.0.1:8123" value={baseUrl} isReadOnly={locked} onChange={(v) => { setBaseUrl(v); setError(null); }} />
+        <form id="kulo-ha-config" className="kulo-form-stack" onSubmit={onSubmitForm(save)}>
+          <SwitchRow layout="form" label={t("启用连接", "Enable connection")} ariaLabel={t("启用 Home Assistant 连接", "Enable Home Assistant connection")} isSelected={form.enabled} isDisabled={!p.connected || locked} onChange={(enabled) => editForm({ enabled }, false)} />
+          <FormField label={t("局域网地址", "LAN address")} type="url" inputRef={urlRef} spellCheck={false} placeholder="http://127.0.0.1:8123" value={form.baseUrl} isReadOnly={locked} onChange={(baseUrl) => editForm({ baseUrl })} />
           <SecretField
-            label={t("长期访问令牌", "Long-lived access token")} value={token} isReadOnly={locked}
-            onChange={(v) => { setToken(v); if (v.trim()) setClearToken(false); setError(null); }}
-            hasSaved={s.hasToken} cleared={clearToken}
-            onClear={() => { setClearToken(true); setToken(""); }} onUndoClear={() => setClearToken(false)}
+            label={t("长期访问令牌", "Long-lived access token")} value={form.token} isReadOnly={locked}
+            onChange={(token) => editForm({ token, ...(token.trim() ? { clearToken: false } : {}) })}
+            hasSaved={s.hasToken} cleared={form.clearToken}
+            onClear={() => editForm({ clearToken: true, token: "" }, false)} onUndoClear={() => editForm({ clearToken: false }, false)}
             placeholder={t("粘贴 Home Assistant 长期访问令牌", "Paste Home Assistant token")}
           />
           {canDeploy && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-sm text-muted">{t("本机容器", "Local container")}</span>
-              <Button size="sm" variant="secondary" isDisabled={!p.connected || locked} isPending={busy === "deploy"} onPress={() => setConfirmDeploy(true)}>
-                {busy === "deploy" ? <Spinner size="sm" color="current" /> : t("本机启动 Home Assistant", "Start local Home Assistant")}
+              <Button size="sm" variant="secondary" isDisabled={!p.connected || locked} isPending={act.busy === "deploy"} onPress={() => setConfirmDeploy(true)}>
+                {act.busy === "deploy" ? <Spinner size="sm" color="current" /> : t("本机启动 Home Assistant", "Start local Home Assistant")}
               </Button>
             </div>
           )}
-          {error && <StatusAlert status="danger">{error}</StatusAlert>}
+          {act.error && <StatusAlert status="danger">{act.error}</StatusAlert>}
         </form>
       </AppModal>
       <ConfirmDialog
-        open={confirmDeploy} status="accent" isPending={busy === "deploy"}
+        open={confirmDeploy} status="accent" isPending={act.busy === "deploy"}
         title={t("在主机启动 Home Assistant？", "Start Home Assistant on host?")}
         description={t("将在主机 127.0.0.1:8123 启动官方镜像并预装小米集成（~/.kulo-homeassistant）。", "Starts official Home Assistant on 127.0.0.1:8123 with Xiaomi Home (~/.kulo-homeassistant).")}
-        confirmLabel={busy === "deploy" ? t("正在启动", "Starting") : t("确认启动", "Start")}
-        cancelLabel={t("取消", "Cancel")} onCancel={() => setConfirmDeploy(false)} onConfirm={() => void deployLocal()}
+        confirmLabel={act.busy === "deploy" ? t("正在启动", "Starting") : t("确认启动", "Start")}
+        cancelLabel={t("取消", "Cancel")} onCancel={() => setConfirmDeploy(false)} onConfirm={deployLocal}
       />
     </>
   );

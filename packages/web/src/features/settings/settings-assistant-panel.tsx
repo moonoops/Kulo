@@ -32,9 +32,8 @@ import { createImageDraftConfig, imageConfigFromCapability, ImageCapabilityEdito
 import { ImageProviderPicker } from "./image-provider-picker";
 import { ImageRoutingEditor } from "./image-routing-editor";
 import { MemoryServiceDialogue } from "./memory-service-dialogue";
-import { memoryEvents, takeMemoryAssistantPrefill } from "./memory-service-events";
-import { modelConfigurationApi } from "./model-configuration-api";
-import { ModelConfigurationCard, readModelSaveEnvelope } from "./model-configuration-card";
+import { memoryEvents, takeMemoryAssistantPrefill } from "./memory-service-models";
+import { modelConfigurationApi, ModelConfigurationCard, readModelSaveEnvelope } from "./model-configuration-card";
 import { getSettingsAssistantShortcuts, settingsAssistantGreeting, type SettingsAssistantShortcut as Shortcut } from "./settings-assistant-actions";
 import "./settings-assistant-initial-state.css";
 import { settingsModuleTitle, type SettingsModuleId } from "./settings-helpers";

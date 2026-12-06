@@ -1,17 +1,15 @@
 import { useRef, useState, type ReactNode } from "react";
-import { CheckboxGroup, Label, Table } from "@heroui/react";
+import { Table } from "@heroui/react";
 import { redactSecrets, type SkillAudience, type SkillRecord, type SkillSnapshot } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, FormField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n, type KuloLanguage } from "../../kulo-i18n";
-import { generateClientId } from "../../lib/async-hooks";
-import { is409, runSnap, td } from "./computer-use-module";
+import { generateClientId, useKeyedAction, useMonotonicSnapshot, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
 import {
-  actionBtn, bindMapRef, checkItem, emptyTableState, focusLater, FormField,
-  modalFooter, onSubmitForm, srSwitch, statusChip, TableCols, useDirtyEffect, useKeyedAction, useMonotonicSnapshot,
+  actionBtn, bindMapRef, CheckGroup, emptyTableState, focusLater, is409, modalFooter, onSubmitForm, runSnap, srSwitch, statusChip, TableCols, td,
 } from "./settings-shared-utils";
 
 const BUILTIN_DESC: Readonly<Record<string, readonly [string, string]>> = {
@@ -35,7 +33,7 @@ export function localizedSkillDescription(skill: Pick<SkillRecord, "id" | "sourc
 
 type SkillSettings = Pick<SkillRecord, "enabled" | "audiences">;
 type ModalErr = { msg: string; conflict: boolean };
-type SkillDraft = SkillSettings & { record: SkillRecord; expectedRevision: number; err?: ModalErr };
+type SkillDraft = SkillSettings & { record: SkillRecord; expectedRevision: number };
 const cmdId = () => generateClientId("skill");
 
 export const skillStatusLabel = (s: SkillRecord): string =>
@@ -50,22 +48,15 @@ export function SkillSettingsFields({ value, onChange, disabled = false }: {
   value: SkillSettings; onChange: (value: SkillSettings) => void; disabled?: boolean;
 }) {
   useI18n();
-  const audiences: ReadonlyArray<readonly [SkillAudience, string]> = [
-    ["chat", t("主聊天", "Chat")], ["worker", t("后台任务", "Background tasks")], ["settings", t("设置助手", "Settings assistant")],
+  const audiences: ReadonlyArray<{ id: SkillAudience; label: string }> = [
+    { id: "chat", label: t("主聊天", "Chat") },
+    { id: "worker", label: t("后台任务", "Background tasks") },
+    { id: "settings", label: t("设置助手", "Settings assistant") },
   ];
   return (
     <div className="kulo-form-stack">
-      <SwitchRow
-        layout="form" label={t("启用技能", "Enable skill")} isSelected={value.enabled}
-        isDisabled={disabled} onChange={(enabled) => onChange({ ...value, enabled })}
-      />
-      <CheckboxGroup
-        className="kulo-form-field" value={value.audiences} isDisabled={disabled} isRequired
-        onChange={(s) => onChange({ ...value, audiences: s as SkillAudience[] })}
-      >
-        <Label>{t("使用范围", "Available in")}</Label>
-        <div className="flex flex-col gap-3">{audiences.map(([id, label]) => checkItem({ key: id, value: id, children: label }))}</div>
-      </CheckboxGroup>
+      <SwitchRow layout="form" label={t("启用技能", "Enable skill")} isSelected={value.enabled} isDisabled={disabled} onChange={(enabled) => onChange({ ...value, enabled })} />
+      <CheckGroup label={t("使用范围", "Available in")} value={value.audiences} items={audiences} disabled={disabled} vertical onChange={(audiences) => onChange({ ...value, audiences })} />
     </div>
   );
 }
@@ -82,53 +73,74 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
   const { language } = useI18n();
   const [snapshot, accept] = useMonotonicSnapshot(incoming, (prev, next) => (next ? acceptSkillSnapshot(prev, next) : prev));
   const act = useKeyedAction(t("技能操作失败，请重试。", "Skill action failed. Please retry."));
-  const [draft, setDraft] = useState<SkillDraft>();
   const [imp, setImp] = useState<{ source: string; err?: ModalErr } | null>(null);
   const [remove, setRemove] = useState<{ record: SkillRecord; expectedRevision: number }>();
   const importBtn = useRef<HTMLButtonElement>(null);
   const refs = useRef(new Map<string, HTMLElement>());
-
-  const draftDirty = skillDraftDirty(draft);
-  const blocked = !connected || disabled || Boolean(act.busy);
-  useSettingsPending(act.busy === "save" || act.busy === "import" || Boolean(act.busy?.startsWith("toggle:")));
-  useDirtyEffect(draftDirty, onDirtyChange);
-
   const focusKey = (key?: string) => focusLater(() => {
     const el = key ? refs.current.get(key) : undefined;
     ((key?.startsWith("s:") ? el?.querySelector<HTMLElement>("input") : el) ?? importBtn.current)?.focus();
   });
-  const setDraftErr = (msg: string, conflict = false) => setDraft((d) => d && { ...d, err: { msg, conflict } });
+
+  const ed = useSettingsBlockDraft<SkillDraft | null, SkillSnapshot>({
+    serverRevision: snapshot?.revision ?? 0,
+    serverValue: null,
+    onDirtyChange,
+    equals: (a) => !skillDraftDirty(a ?? undefined),
+    extract: (next) => ({ revision: next.revision, value: null }),
+    reload: () => kuloRest.getSkills(),
+    save: async (_rev, d) => ({
+      settings: await kuloRest.updateSkill(d!.record.id, { enabled: d!.enabled, audiences: d!.audiences, expectedRevision: d!.expectedRevision, commandId: cmdId() }),
+    }),
+    onSettingsUpdated: (next) => {
+      accept(next);
+      onRefresh();
+    },
+    fallbackError: t("技能操作失败，请重试。", "Skill action failed. Please retry."),
+  });
+
+  const draft = ed.draft;
+  const draftDirty = skillDraftDirty(draft ?? undefined);
+  const anyBusy = Boolean(act.busy) || ed.busy;
+  const blocked = !connected || disabled || anyBusy;
+  useSettingsPending(ed.saving || act.busy === "import" || Boolean(act.busy?.startsWith("toggle:")));
+
   const setImpErr = (msg?: string, conflict = false) => setImp((c) => c && { ...c, err: msg ? { msg, conflict } : undefined });
   const mutate = (op: string, work: () => Promise<SkillSnapshot>, o?: Parameters<typeof runSnap<SkillSnapshot>>[5]) => {
     if (connected && !disabled) runSnap(act, accept, onRefresh, op, work, o);
   };
   const closeDraft = () => {
     const id = draft?.record.id;
-    setDraft(undefined);
+    ed.setDraft(null);
+    ed.setError(null);
+    ed.setConflict(false);
     if (id) focusKey(`e:${id}`);
   };
-  const save = () => {
-    if (!draft || !draft.audiences.length) return setDraftErr(t("请至少选择一个使用范围。", "Select at least one audience."));
-    const { record, enabled, audiences, expectedRevision } = draft;
-    mutate("save", () => kuloRest.updateSkill(record.id, { enabled, audiences, expectedRevision, commandId: cmdId() }), {
-      keep: true, onErr: (msg, c) => setDraftErr(msg, is409(c)),
-      onDone: () => {
-        setDraft(undefined);
-        focusKey(`e:${record.id}`);
-      },
-    });
+  const save = async () => {
+    if (!draft || !draft.audiences.length) {
+      ed.setError(t("请至少选择一个使用范围。", "Select at least one audience."));
+      return;
+    }
+    const id = draft.record.id;
+    const saved = await ed.saveDraft(draft);
+    if (saved) focusKey(`e:${id}`);
   };
-  const reloadCatalog = (forDraft: boolean) => {
+  const reloadCatalog = async (forDraft: boolean) => {
     if (!connected || disabled) return;
+    if (forDraft) {
+      const next = await ed.reloadLatest();
+      if (!next) return;
+      const record = next.skills.find((s) => s.id === draft?.record.id);
+      if (!record) ed.setError(t("此技能已被删除。", "This skill has been deleted."));
+      else ed.setDraft({ record, enabled: record.enabled, audiences: [...record.audiences], expectedRevision: next.revision });
+      return;
+    }
     void act.run("reload", async () => {
       const next = await kuloRest.getSkills();
       if (!act.mounted.current) return;
       accept(next);
-      if (!forDraft) return setImpErr();
-      const record = next.skills.find((s) => s.id === draft?.record.id);
-      if (!record) return setDraftErr(t("此技能已被删除。", "This skill has been deleted."));
-      setDraft({ record, enabled: record.enabled, audiences: [...record.audiences], expectedRevision: next.revision });
-    }, { keepError: true, onError: (msg) => (forDraft ? setDraftErr(msg) : setImpErr(msg)) });
+      setImpErr();
+    }, { keepError: true, onError: (msg) => setImpErr(msg) });
   };
   const deleteSkill = () => {
     if (!snapshot || !remove || remove.record.source === "builtin") return;
@@ -169,18 +181,17 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
     onClose: () => void, onSubmit: () => void, body: ReactNode, err?: ModalErr,
   ) => (
     <AppModal
-      open={open} onClose={onClose} size="sm" busy={Boolean(act.busy)} title={title} bodyClassName="kulo-form-stack"
+      open={open} onClose={onClose} size="sm" busy={anyBusy} title={title} bodyClassName="kulo-form-stack"
       isDirty={kind === "edit" ? draftDirty : undefined} confirmDiscardWhenDirty={kind === "edit"} returnFocusTo={kind === "import" ? importBtn : undefined}
       footer={modalFooter({
-        formId: `kulo-skill-${kind}-form`, confirmLabel, busy: Boolean(act.busy),
-        pending: act.busy === (kind === "edit" ? "save" : "import"), confirmDisabled, onCancel: onClose,
+        formId: `kulo-skill-${kind}-form`, confirmLabel, busy: anyBusy,
+        pending: kind === "edit" ? ed.saving : act.busy === "import", confirmDisabled, onCancel: onClose,
       })}
     >
       <form id={`kulo-skill-${kind}-form`} className="kulo-form-stack" onSubmit={onSubmitForm(onSubmit)}>
         {body}
         {err && (
-          <StatusAlert status="danger"
-            action={err.conflict && actionBtn(t("载入最新设置", "Load latest settings"), () => reloadCatalog(kind === "edit"), { isDisabled: blocked })}>
+          <StatusAlert status="danger" action={err.conflict && actionBtn(t("载入最新设置", "Load latest settings"), () => void reloadCatalog(kind === "edit"), { isDisabled: blocked })}>
             {err.msg}
           </StatusAlert>
         )}
@@ -201,9 +212,7 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
           <div className="kulo-settings-table-stack">
             <span className="kulo-item-title">{skill.name}</span>
             <span className="kulo-item-description">{localizedSkillDescription(skill, language)}</span>
-            {skill.diagnostics.length > 0 && (
-              <span className="break-words text-xs text-warning">{skill.diagnostics.map((m) => redactSecrets(m)).join(" · ")}</span>
-            )}
+            {skill.diagnostics.length > 0 && <span className="break-words text-xs text-warning">{skill.diagnostics.map((m) => redactSecrets(m)).join(" · ")}</span>}
           </div>
         ))}
         {td("meta", <span title={builtin ? protectedReason : undefined}>{src}</span>)}
@@ -216,7 +225,10 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
         {td("actions", (
           <div className="kulo-settings-table-action-group">
             {actionBtn(t("编辑", "Edit"), () => {
-              if (snapshot && !blocked) setDraft({ record: skill, enabled: skill.enabled, audiences: [...skill.audiences], expectedRevision: snapshot.revision });
+              if (!snapshot || blocked) return;
+              ed.setError(null);
+              ed.setConflict(false);
+              ed.setDraft({ record: skill, enabled: skill.enabled, audiences: [...skill.audiences], expectedRevision: snapshot.revision });
             }, { btnRef: bindMapRef(refs, `e:${skill.id}`), ariaLabel: t(`编辑${skill.name}`, `Edit ${skill.name}`), isDisabled: blocked })}
             {actionBtn(t("删除", "Delete"), () => { if (snapshot) setRemove({ record: skill, expectedRevision: snapshot.revision }); }, {
               btnRef: bindMapRef(refs, `d:${skill.id}`), ariaLabel: t(`删除${skill.name}`, `Delete ${skill.name}`),
@@ -234,39 +246,30 @@ function SkillsWorkspace({ snapshot: incoming, connected, disabled = false, onRe
       action={actionBtn(t("导入技能", "Import skill"), () => setImp({ source: "" }), { btnRef: importBtn, variant: "secondary", isDisabled: blocked || !snapshot })}
     >
       {act.error && <StatusAlert status="danger" action={actionBtn(t("刷新", "Refresh"), onRefresh, { isDisabled: blocked })}>{act.error}</StatusAlert>}
-      <Table variant="secondary" className="kulo-settings-table kulo-capabilities-table" aria-busy={Boolean(act.busy) || undefined}>
-        <Table.ScrollContainer className="kulo-settings-table-scroll scrollbar">
-          <Table.Content
-            aria-label={t("技能列表", "Skills")} selectionMode="none" keyboardNavigationBehavior="tab"
-            className="kulo-settings-table-content kulo-skills-table-content"
-          >
-            <Table.Header>
-              <TableCols cols={[
-                ["name", t("技能", "Skills"), "primary", true], ["source", t("来源", "Source"), "meta"],
-                ["status", t("状态", "Status"), "meta"], ["enabled", t("启用", "Enable"), "toggle"], ["actions", t("操作", "Actions"), "actions"],
-              ]} />
-            </Table.Header>
-            <Table.Body renderEmptyState={() => emptyTableState({
-              hasData: Boolean(snapshot), connected, emptyLabel: t("尚无技能", "No skills"), loadLabel: t("加载技能", "Loading skills"),
-            })}>
-              {(snapshot?.skills ?? []).map(renderSkill)}
-            </Table.Body>
-          </Table.Content>
-        </Table.ScrollContainer>
-      </Table>
+      <SettingsTable
+        ariaLabel={t("技能列表", "Skills")} className="kulo-capabilities-table" contentClassName="kulo-skills-table-content" busy={anyBusy || undefined}
+        emptyState={emptyTableState({ hasData: Boolean(snapshot), connected, emptyLabel: t("尚无技能", "No skills"), loadLabel: t("加载技能", "Loading skills") })}
+        columns={<TableCols cols={[
+          ["name", t("技能", "Skills"), "primary", true], ["source", t("来源", "Source"), "meta"],
+          ["status", t("状态", "Status"), "meta"], ["enabled", t("启用", "Enable"), "toggle"], ["actions", t("操作", "Actions"), "actions"],
+        ]} />}
+      >
+        {(snapshot?.skills ?? []).map(renderSkill)}
+      </SettingsTable>
       {formModal(
         "edit", Boolean(draft), t(`编辑${draft?.record.name ?? "技能"}`, `Edit ${draft?.record.name ?? "skill"}`),
-        t("保存", "Save"), blocked || !draft?.audiences.length || missingDraft, closeDraft, save,
-        draft && <SkillSettingsFields value={draft} disabled={blocked} onChange={(v) => setDraft({ ...draft, ...v })} />, draft?.err,
+        t("保存", "Save"), blocked || !draft?.audiences.length || missingDraft, closeDraft, () => void save(),
+        draft && <SkillSettingsFields value={draft} disabled={blocked} onChange={(v) => ed.setDraft({ ...draft, ...v })} />,
+        ed.error ? { msg: ed.error, conflict: ed.conflict } : undefined,
       )}
       {formModal(
         "import", Boolean(imp), t("导入技能", "Import skill"), t("导入", "Import"), blocked || !(imp?.source.trim()),
-        () => setImp(null), submitImport, (
-          <FormField
-            label={t("技能来源", "Skill source")} value={imp?.source ?? ""} isRequired isDisabled={blocked} autoFocus spellCheck={false}
-            placeholder={t("Git 链接、owner/repo@skill 或本地路径", "Git URL, owner/repo@skill, or local path")} onChange={(source) => setImp({ source })}
-          />
-        ), imp?.err,
+        () => setImp(null), submitImport,
+        <FormField
+          label={t("技能来源", "Skill source")} value={imp?.source ?? ""} isRequired isDisabled={blocked} autoFocus spellCheck={false}
+          placeholder={t("Git 链接、owner/repo@skill 或本地路径", "Git URL, owner/repo@skill, or local path")} onChange={(source) => setImp({ source })}
+        />,
+        imp?.err,
       )}
       <ConfirmDialog
         open={Boolean(remove)} title={t(`删除${rmName}？`, `Delete ${rmName}?`)}

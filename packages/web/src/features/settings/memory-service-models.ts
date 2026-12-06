@@ -2,9 +2,34 @@ import {
   isConversationModel, type HindsightEmbeddingsModel as EmbModel, type HindsightEmbeddingsProvider as EmbProv,
   type HindsightModelProvider as ModelProv, type HindsightRerankerModel as RrModel,
   type HindsightRerankerProvider as RrProv, type HindsightServiceModel as SvcModel,
-  type KuloSettingsView, type ProviderCatalogItem,
+  type KuloSettingsView, type MemoryServiceOperation as MemOp, type MemoryServiceSnapshot, type ProviderCatalogItem,
 } from "@kulo/protocol";
+import { kuloRest } from "../../kulo-api";
 import { translate as t } from "../../kulo-i18n";
+import { createMiniEventBus } from "../../lib/async-hooks";
+
+export type MemoryDialogueOperation = Extract<MemOp, "deploy" | "configure" | "uninstall">;
+export const isMemoryDialogueOperation = (op: MemOp): op is MemoryDialogueOperation =>
+  op === "deploy" || op === "configure" || op === "uninstall";
+export const memoryEvents = createMiniEventBus<{ intent: MemOp; prefill: string; changed: MemoryServiceSnapshot; focus: undefined }>();
+const memSlot = { intent: null as MemOp | null, prefill: null as string | null, focus: false };
+function takeMem<K extends keyof typeof memSlot>(key: K, reset: (typeof memSlot)[K]) {
+  const val = memSlot[key];
+  memSlot[key] = reset;
+  return val;
+}
+function pushMem<K extends "intent" | "prefill" | "focus">(key: K, val: (typeof memSlot)[K], payload: K extends "focus" ? undefined : (typeof memSlot)[K]) {
+  memSlot[key] = val;
+  memoryEvents.emit(key, payload as never);
+}
+export const requestMemoryConnectionFocus = () => pushMem("focus", true, undefined);
+export const requestMemoryAssistantPrefill = (draft: string) => pushMem("prefill", draft, draft);
+export const requestMemoryService = (op: MemOp) => isMemoryDialogueOperation(op) ? pushMem("intent", op, op) : requestMemoryConnectionFocus();
+export const takeMemoryAssistantPrefill = () => takeMem("prefill", null);
+export const takePendingMemoryConnectionFocus = () => takeMem("focus", false);
+export const takeMemoryServiceIntent = () => takeMem("intent", null);
+export const publishMemoryService = (s: MemoryServiceSnapshot) => memoryEvents.emit("changed", s);
+export const fetchMemoryProviders = () => kuloRest.listProviders().then((r) => r.providers).catch(() => undefined);
 
 export const DEFAULT_ONNX_EMBEDDING_MODEL = "intfloat/multilingual-e5-small";
 export const DEFAULT_ONNX_EMBEDDING_DIMENSIONS = 384;

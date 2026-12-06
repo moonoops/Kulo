@@ -13,8 +13,7 @@ import {
   ExternalAgentConnectCard, formatMissingExternalAgentLabels,
   parseAcpArgsInput, partitionExternalAgentScan,
 } from "./external-agent-connect-card";
-import { getSettingsAssistantShortcuts } from "./settings-assistant-actions";
-import { advanceSettingsAssistantPageScope } from "./settings-assistant-page-scope";
+import { advanceSettingsAssistantPageScope, getSettingsAssistantShortcuts } from "./settings-assistant-actions";
 import { SETTINGS_MODULES, toProviderModelItem, type ProviderModelGroup } from "./settings-helpers";
 import {
   commitRoleMutation, rebaseRoleDrafts, roleMutationValue, switchRoleEngine, type RoleMutation,

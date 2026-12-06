@@ -4,8 +4,7 @@ import { makeConnection } from "../../../test/helpers/fixtures";
 import { deferred } from "../../../test/helpers/react-harness";
 import { KuloApiError } from "../../kulo-api";
 import { classifySshCredentialsForDevice } from "./add-device-modal";
-import { deviceAddresses } from "./device-addresses";
-import { buildDeviceSshAddRequest, isShareableHubUrl } from "./device-api";
+import { buildDeviceSshAddRequest, deviceAddresses, isShareableHubUrl } from "./device-api";
 import { copyDeviceTextWhenReady } from "./device-clipboard";
 import { MobileInvitationCleanupError, MobileInvitationSession, validatedTailscaleLoginURL } from "./mobile-pairing-panel";
 

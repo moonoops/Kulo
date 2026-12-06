@@ -1,113 +1,33 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type Ref, type RefObject } from "react";
-import { Button, Checkbox, Chip, Description, FieldError, Input, Label, Skeleton, Spinner, Switch, Table, TextArea, TextField, type ChipProps } from "@heroui/react";
+import type { ChangeEvent, Dispatch, FormEvent, ReactNode, Ref, RefObject, SetStateAction } from "react";
+import { Button, Checkbox, CheckboxGroup, Chip, Label, Skeleton, Spinner, Switch, Table, type ChipProps } from "@heroui/react";
+import { KuloApiError } from "../../kulo-api";
 import { translate } from "../../kulo-i18n";
-import { formatRedactedError } from "../../lib/async-hooks";
+import type { useKeyedAction } from "../../lib/async-hooks";
 
 export const colCls = (kind: string) => `kulo-settings-table-column kulo-settings-table-${kind}`;
 export const cellCls = (kind: string) => `kulo-settings-table-cell kulo-settings-table-${kind}`;
+export const td = (kind: string, c: ReactNode) => <Table.Cell className={cellCls(kind)}>{c}</Table.Cell>;
+export const is409 = (c: unknown) => c instanceof KuloApiError && c.status === 409;
+
+export const parseI18nMap = (raw: string): Record<string, readonly [string, string]> =>
+  Object.fromEntries(raw.trim().split(/;;\s*|\n/).filter(Boolean).map((e) => e.trim().split("|")).map(([k, zh, en]) => [k!, [zh!, en!] as const]));
+
+export const trMap = (map: Record<string, readonly [string, string]>, key: string) => {
+  const p = Object.hasOwn(map, key) ? map[key] : undefined;
+  return p ? translate(p[0], p[1]) : key;
+};
+
+export const onFilePick = (fn: (file: File) => void) => (e: ChangeEvent<HTMLInputElement>) => {
+  const f = e.currentTarget.files?.[0];
+  e.currentTarget.value = "";
+  if (f) fn(f);
+};
 
 export function onSubmitForm(fn: () => unknown) {
   return (e: FormEvent) => {
     e.preventDefault();
     void fn();
   };
-}
-
-export function useMountedRef(): RefObject<boolean> {
-  const ref = useRef(true);
-  useLayoutEffect(() => {
-    ref.current = true;
-    return () => { ref.current = false; };
-  }, []);
-  return ref;
-}
-
-export function useDirtyEffect(dirty: boolean, onDirtyChange?: (dirty: boolean) => void): void {
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
-}
-
-export function useMonotonicSnapshot<T>(incoming: T, accept: (prev: T, next: T) => T) {
-  const [snapshot, setSnapshot] = useState<T>(incoming);
-  const apply = useCallback((next: T) => { setSnapshot((prev) => accept(prev, next)); }, [accept]);
-  useEffect(() => { if (incoming !== null && incoming !== undefined) apply(incoming); }, [incoming, apply]);
-  return [snapshot, apply, setSnapshot] as const;
-}
-
-export function useRemoteSnapshot<T>(
-  incoming: T | undefined, connected: boolean, load: () => Promise<T>, acceptFn: (prev: T | undefined, next: T) => T, fallbackError: string,
-) {
-  const [snapshot, setSnapshot] = useState<T | undefined>(incoming);
-  const [loading, setLoading] = useState(!incoming);
-  const [error, setError] = useState<string>();
-  const mounted = useMountedRef();
-  const seqRef = useRef(0);
-  const latestRef = useRef({ load, acceptFn, fallbackError });
-  latestRef.current = { load, acceptFn, fallbackError };
-
-  const accept = useCallback((next: T) => { setSnapshot((prev) => latestRef.current.acceptFn(prev, next)); }, []);
-  useEffect(() => {
-    if (incoming === undefined) return;
-    ++seqRef.current;
-    accept(incoming);
-    setLoading(false);
-    setError(undefined);
-  }, [incoming, accept]);
-
-  const refresh = useCallback(async (clearError = true) => {
-    const seq = ++seqRef.current;
-    setLoading(true);
-    if (clearError) setError(undefined);
-    try {
-      const next = await latestRef.current.load();
-      if (mounted.current && seq === seqRef.current) {
-        accept(next);
-        setError(undefined);
-      }
-    } catch (c) {
-      if (mounted.current && seq === seqRef.current) setError(formatRedactedError(c, latestRef.current.fallbackError));
-    } finally {
-      if (mounted.current && seq === seqRef.current) setLoading(false);
-    }
-  }, [accept, mounted]);
-
-  useEffect(() => { if (incoming === undefined && connected) void refresh(); }, [incoming, connected, refresh]);
-  return { snapshot, accept, loading, error, setError, refresh };
-}
-
-export function useKeyedAction(fallbackError?: string) {
-  const [busy, setBusy] = useState<string>();
-  const [error, setError] = useState<string>();
-  const lockRef = useRef(false);
-  const mounted = useMountedRef();
-  const fallbackRef = useRef(fallbackError);
-  fallbackRef.current = fallbackError;
-
-  const run = useCallback(async <R,>(
-    op: string, work: () => Promise<R>,
-    opts?: { onError?: (msg: string, cause: unknown) => void; keepError?: boolean; onFinally?: () => void },
-  ): Promise<R | undefined> => {
-    if (lockRef.current) return undefined;
-    lockRef.current = true;
-    setBusy(op);
-    if (!opts?.keepError) setError(undefined);
-    try {
-      return await work();
-    } catch (cause) {
-      if (mounted.current) {
-        const msg = formatRedactedError(cause, fallbackRef.current ?? translate("操作失败，请重试。", "Action failed. Please retry."));
-        if (opts?.onError) opts.onError(msg, cause);
-        else setError(msg);
-      }
-      return undefined;
-    } finally {
-      lockRef.current = false;
-      if (mounted.current) setBusy(undefined);
-      opts?.onFinally?.();
-    }
-  }, [mounted]);
-
-  return { busy, setBusy, error, setError, lockRef, mounted, run };
 }
 
 export function bindMapRef<K, T>(mapRef: RefObject<Map<K, T>>, id: K) {
@@ -121,6 +41,60 @@ export function focusLater(fn: () => void): void {
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(fn);
   else fn();
 }
+
+export function runSnap<T>(
+  act: ReturnType<typeof useKeyedAction>, accept: (next: T) => void, onRefresh: () => void,
+  op: string, work: () => Promise<T>,
+  o?: { onDone?: (next: T) => void; onErr?: (msg: string, c: unknown) => void; onFinally?: () => void; keep?: boolean },
+) {
+  void act.run(op, async () => {
+    const next = await work();
+    if (!act.mounted.current) return;
+    accept(next);
+    act.setError(undefined);
+    onRefresh();
+    o?.onDone?.(next);
+  }, {
+    keepError: o?.keep,
+    onFinally: o?.onFinally,
+    onError: o?.onErr ?? ((msg) => {
+      act.setError(msg);
+      onRefresh();
+    }),
+  });
+}
+
+export const biOpts = <T extends string>(xs: ReadonlyArray<readonly [T, string, string?]>) =>
+  xs.map(([value, z, e]) => ({ value, label: e ? translate(z, e) : z }));
+
+export const withDefaultOpt = <T extends string>(defaultLabel: string, items: readonly (T | { value: T; label: string })[]) => [
+  { value: "__default" as const, label: defaultLabel },
+  ...items.map((i) => (typeof i === "string" ? { value: i, label: i } : i)),
+];
+
+export const toggleSetItem = (set: Dispatch<SetStateAction<Set<string>>>, id: string, on: boolean) => set((p) => {
+  const n = new Set(p);
+  if (on) n.add(id);
+  else n.delete(id);
+  return n;
+});
+
+const NOTE_CLS = { muted: "text-xs text-muted", warning: "break-words text-xs text-warning", danger: "break-words text-xs text-danger" } as const;
+export const Note = ({ tone = "muted", alert, children }: { tone?: keyof typeof NOTE_CLS; alert?: boolean; children: ReactNode }) => (
+  <p className={NOTE_CLS[tone]} role={alert ? "alert" : "status"}>{children}</p>
+);
+
+export const CheckGroup = <T extends string>({ label, value, items, variant, disabled, onChange, vertical }: {
+  label: string; value: T[]; items: readonly { id: T; label: string }[];
+  variant?: "primary" | "secondary"; disabled?: boolean; vertical?: boolean; onChange: (v: T[]) => void;
+}) => (
+  <CheckboxGroup className="kulo-form-field" value={value} isDisabled={disabled} isRequired={vertical} onChange={(v) => onChange(v as T[])}>
+    <Label>{label}</Label>
+    <div className={vertical ? "flex flex-col gap-3" : "flex flex-wrap gap-3"}>
+      {items.map((i) => checkItem({ key: i.id, value: i.id, variant, children: i.label }))}
+    </div>
+  </CheckboxGroup>
+);
 
 export function TableCols({ cols }: { cols: ReadonlyArray<readonly [string, string, string, boolean?]> }) {
   return <>{cols.map(([id, label, kind, rowHeader]) => <Table.Column key={id} id={id} isRowHeader={rowHeader} className={colCls(kind)}>{label}</Table.Column>)}</>;
@@ -186,66 +160,11 @@ export const modalFooter = (o: {
   <>
     <Button variant="tertiary" isDisabled={o.busy} onPress={o.onCancel}>{o.cancelLabel ?? translate("取消", "Cancel")}</Button>
     <Button
-      type={o.formId ? "submit" : "button"}
-      form={o.formId}
+      type={o.formId ? "submit" : "button"} form={o.formId}
       variant={o.confirmVariant === "secondary" ? "secondary" : "primary"}
-      isPending={o.pending}
-      isDisabled={o.confirmDisabled ?? o.busy}
-      onPress={o.formId ? undefined : o.onConfirm}
+      isPending={o.pending} isDisabled={o.confirmDisabled ?? o.busy} onPress={o.formId ? undefined : o.onConfirm}
     >
       {o.confirmLabel}
     </Button>
   </>
 );
-
-export interface FormFieldProps {
-  label?: ReactNode; ariaLabel?: string; value: string; onChange: (value: string) => void;
-  layout?: "form" | "settings" | "compact"; variant?: "primary" | "secondary";
-  placeholder?: string; description?: ReactNode; errorMessage?: string;
-  type?: "text" | "url" | "password" | "email"; inputMode?: "numeric" | "text" | "url" | "email";
-  isDisabled?: boolean; isReadOnly?: boolean; isRequired?: boolean; isInvalid?: boolean;
-  autoFocus?: boolean; autoComplete?: string; spellCheck?: boolean; maxLength?: number;
-  multiline?: boolean; rows?: number; inputClassName?: string; onBlur?: () => void;
-}
-
-export function FormField({
-  label, ariaLabel, value, onChange, layout = "form", variant = "secondary", placeholder, description, errorMessage,
-  type = "text", inputMode, isDisabled = false, isReadOnly = false, isRequired = false, isInvalid = false,
-  autoFocus, autoComplete, spellCheck, maxLength, multiline = false, rows = 3, inputClassName, onBlur,
-}: FormFieldProps) {
-  const cls = layout === "settings" ? "kulo-settings-row" : layout === "compact" ? "kulo-compact-row" : "kulo-form-field";
-  return (
-    <TextField
-      className={cls} variant={variant === "primary" ? "primary" : "secondary"} aria-label={ariaLabel}
-      value={value} onChange={onChange} onBlur={onBlur} fullWidth isDisabled={isDisabled}
-      isReadOnly={isReadOnly} isRequired={isRequired} isInvalid={isInvalid || Boolean(errorMessage)}
-    >
-      {label && <Label>{label}</Label>}
-      {multiline
-        ? (
-          <TextArea
-            rows={rows}
-            className={inputClassName ? `scrollbar ${inputClassName}` : "scrollbar"}
-            autoFocus={autoFocus}
-            autoComplete={autoComplete}
-            spellCheck={spellCheck}
-            maxLength={maxLength}
-            placeholder={placeholder}
-          />
-        ) : (
-          <Input
-            type={type}
-            inputMode={inputMode}
-            className={inputClassName}
-            autoFocus={autoFocus}
-            autoComplete={autoComplete}
-            spellCheck={spellCheck}
-            maxLength={maxLength}
-            placeholder={placeholder}
-          />
-        )}
-      {description && <Description>{description}</Description>}
-      {errorMessage && <FieldError>{errorMessage}</FieldError>}
-    </TextField>
-  );
-}

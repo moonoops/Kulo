@@ -5,18 +5,15 @@ import {
   type CapabilitiesWorkspaceSnapshot as Ws, type CapabilityRecord as Cap, type MediaJob, type SettingsAssistantContext as Ctx,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SettingsTable, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, SettingsTable, StatusAlert, FormField } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { AttachmentLightbox, type PreviewableImage } from "../../kulo-composer";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { MediaMessage } from "../chat/media-message";
 import { capabilityStatusColor as statusColor, capabilityStatusLabel as statusLabel, getAddImagePrompt, getImageRoutingPrompt } from "./capability-views";
-import { Note, imageActionError, imageCommandId } from "./image-provider-picker";
 import { SettingsList, SettingsSection } from "./settings-layout";
-import {
-  actionBtn as btn, bindMapRef, cellCls, emptyTableState as emptyState, focusLater,
-  FormField, modalFooter as mFooter, onSubmitForm as onForm, statusChip as chip, TableCols, useKeyedAction as useAct,
-} from "./settings-shared-utils";
+import { actionBtn as btn, bindMapRef, cellCls, emptyTableState as emptyState, focusLater, modalFooter as mFooter, Note, onSubmitForm as onForm, statusChip as chip, TableCols, td } from "./settings-shared-utils";
+import { formatRedactedError, generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
 
 type Target = Ctx["target"];
 type ReqFn = (target?: NonNullable<Target>, prompt?: string) => void;
@@ -135,7 +132,7 @@ export function ImageCapabilitiesPanel(p: {
     patchTest({ err: undefined });
     void exec(`test:${activeCap.id}`, async () => {
       const pr = test.prompt.trim();
-      const job = await api.testImageCapability(activeCap.id, { clientId: cid, commandId: imageCommandId("test"), ...(pr ? { prompt: pr } : {}) });
+      const job = await api.testImageCapability(activeCap.id, { clientId: cid, commandId: genId("image-test"), ...(pr ? { prompt: pr } : {}) });
       patchTest({ id: job.id, snap: job });
     }, (err) => patchTest({ err }));
   };
@@ -143,7 +140,7 @@ export function ImageCapabilitiesPanel(p: {
     if (key === "test") return setTest({ cap, prompt: t(TEST_PROMPT, "A cat eating an ice cream cone") });
     if (key === "remove") return setRmTarget(cap);
     const patch = key === "approve" ? { allowTaskGeneration: !cap.allowTaskGeneration } : key === "default" ? { isDefault: true } : { enabled: !cap.enabled };
-    void exec(`${key}:${cap.id}`, () => api.patchImageCapability(cap.id, { ...patch, expectedRevision: cap.revision, commandId: imageCommandId(key) }));
+    void exec(`${key}:${cap.id}`, () => api.patchImageCapability(cap.id, { ...patch, expectedRevision: cap.revision, commandId: genId(`image-${key}`) }));
   };
   const headAct = (
     <div className="flex items-center gap-2">
@@ -180,7 +177,7 @@ export function ImageCapabilitiesPanel(p: {
             return (
               <CapRow
                 key={cap.id} cap={cap} sub={cap.modelId} detail={detail} target={target}
-                err={cap.error ? imageActionError(new Error(cap.error)) : undefined}
+                err={cap.error ? formatRedactedError(new Error(cap.error), t("操作失败，请重试。", "Action failed. Please retry.")) : undefined}
                 disabled={blocked} btnRef={bindMapRef(rowRefs, cap.id)} onRequest={onRequest}
                 extra={(
                   <Table.Cell className={cellCls("capabilities")}>
@@ -232,7 +229,7 @@ export function ImageCapabilitiesPanel(p: {
           if (!rmTarget) return;
           const cap = rmTarget;
           void exec(`remove:${cap.id}`, async () => {
-            await api.deleteImageCapability(cap.id, cap.revision, imageCommandId("remove"));
+            await api.deleteImageCapability(cap.id, cap.revision, genId("image-remove"));
             setRmTarget(undefined);
             focusRow(cap.id);
           });

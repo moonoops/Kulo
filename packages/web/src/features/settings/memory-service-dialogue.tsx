@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Card, Input, Label, Spinner, TextField } from "@heroui/react";
+import { Button, Card, Spinner } from "@heroui/react";
 import {
   redactSecrets, type KuloSettingsView, type MemoryServiceJob as Job, type MemoryServiceOperation as Op,
   type MemoryServicePrepareRequest, type MemoryServiceSecretInput as SecretIn,
   type MemoryServiceSnapshot as Snap, type ProviderCatalogItem,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { StatusAlert } from "../../components/ui-primitives";
+import { FormField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, generateClientId, useAsyncAction, usePolling } from "../../lib/async-hooks";
+import { formatRedactedError, generateClientId, useAsyncAction, useMountedRef, usePolling } from "../../lib/async-hooks";
 import { safeSetupInputError } from "./capability-setup-inputs";
 import { MemoryModelFields } from "./memory-model-fields";
 import {
-  fetchMemoryProviders, isMemoryDialogueOperation, memoryEvents, publishMemoryService,
-  requestMemoryConnectionFocus, takeMemoryServiceIntent, type MemoryDialogueOperation,
-} from "./memory-service-events";
-import { buildMemoryModelsPayload, initialMemoryModelsDraft, kuloMemoryConnections, type MemoryModelsDraft } from "./memory-service-models";
-import { actionBtn, checkItem, onSubmitForm, statusChip, useMountedRef } from "./settings-shared-utils";
+  buildMemoryModelsPayload, fetchMemoryProviders, initialMemoryModelsDraft, isMemoryDialogueOperation,
+  kuloMemoryConnections, memoryEvents, publishMemoryService, requestMemoryConnectionFocus,
+  takeMemoryServiceIntent, type MemoryDialogueOperation, type MemoryModelsDraft,
+} from "./memory-service-models";
+import { actionBtn, checkItem, onSubmitForm, statusChip } from "./settings-shared-utils";
 
 const CARD_CLS = "min-w-0 shrink-0 gap-3 rounded-2xl p-3";
 const ACTIVE = new Set<Job["status"]>(["awaiting-input", "awaiting-confirmation", "running", "failed"]);
@@ -88,16 +88,12 @@ function MemorySecretField({ input, clientId, connected, onChanged }: {
   const locked = !connected || act.busy || st.expired;
   return (
     <form className="kulo-form-stack" onSubmit={onSubmitForm(() => { if (connected && !st.expired) void act.run(st.secret); })}>
-      <TextField
-        variant="primary" className="kulo-form-field" type="password" name={input.field} value={st.secret}
-        onChange={(secret) => setSt((s) => ({ ...s, secret }))} isRequired isDisabled={locked} fullWidth
-      >
-        <Label>{input.label}</Label>
-        <Input
-          autoComplete="new-password" spellCheck={false} placeholder={t("输入密钥", "Enter API key")}
-          onKeyDown={(e) => { if (e.key === "Enter" && e.nativeEvent.isComposing) e.preventDefault(); }}
-        />
-      </TextField>
+      <FormField
+        variant="primary" type="password" label={input.label} value={st.secret} isRequired isDisabled={locked}
+        autoComplete="new-password" spellCheck={false} placeholder={t("输入密钥", "Enter API key")}
+        onChange={(secret) => setSt((s) => ({ ...s, secret }))}
+        onKeyDown={(e) => { if (e.key === "Enter" && e.nativeEvent.isComposing) e.preventDefault(); }}
+      />
       {act.error && <p role="alert" className="break-words text-xs text-danger">{act.error}</p>}
       {st.expired && <p role="status" className="text-xs text-warning">{t("输入已过期，请重新配置", "Input expired. Start setup again.")}</p>}
       <Button type="submit" size="sm" variant="secondary" className="self-end" isPending={act.busy} isDisabled={locked || !st.secret.trim()}>
@@ -307,10 +303,7 @@ export function MemoryServiceDialogue({ clientId, settings, connected, refreshKe
       )}
       {!draft && opAct.error && (
         <StatusAlert status="danger" action={
-          <Button
-            size="sm" variant="tertiary"
-            onPress={() => void load().then(() => opAct.clearError(), (c) => opAct.setError(fmtErr(c, "加载失败", "Failed to load")))}
-          >
+          <Button size="sm" variant="tertiary" onPress={() => void load().then(() => opAct.clearError(), (c) => opAct.setError(fmtErr(c, "加载失败", "Failed to load")))}>
             {t("重试", "Retry")}
           </Button>
         }>{opAct.error}</StatusAlert>

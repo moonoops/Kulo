@@ -1,14 +1,15 @@
 import { useId, useState, type ReactNode } from "react";
-import { Button, CheckboxGroup, Disclosure, Label } from "@heroui/react";
+import { Button, CheckboxGroup, Label } from "@heroui/react";
 import * as P from "@kulo/protocol";
 import { z } from "zod";
-import { AppModal, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, FoldSection, FormField, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { rest } from "../../kulo-api-rest";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { previewOptions, vaultHandoverError } from "./apns-push-section";
 import { guardImeEnter } from "./device-api";
-import { checkItem, FormField, modalFooter, onSubmitForm, useKeyedAction } from "./settings-shared-utils";
+import { checkItem, modalFooter, onSubmitForm } from "./settings-shared-utils";
+import { useKeyedAction } from "../../lib/async-hooks";
 
 type Pair = readonly [string, string];
 type Action = "save" | "test" | "rotate";
@@ -255,52 +256,45 @@ export function PushChannelModal({ channel, onClose, onSaved, onSecretRotated, s
         {tf("address", t("推送地址", "Push URL"), { url: true, req: !channel, ph: urlPh })}
         {sel(t("类型", "Type"), type, TYPE_OPTS, (v) => chg({ type: v, secret: "" }), Boolean(channel))}
         {tf("name", t("名称", "Name"), { val: name, ph: defName || t("默认使用主机名", "Defaults to hostname") })}
-        <Disclosure isExpanded={adv} onExpandedChange={setAdv}>
-          <Disclosure.Heading>
-            <Disclosure.Trigger className="inline-flex min-h-(--kulo-control-height-compact) items-center gap-2">
-              {t("高级选项", "Advanced options")}<Disclosure.Indicator />
-            </Disclosure.Trigger>
-          </Disclosure.Heading>
-          <Disclosure.Content><Disclosure.Body className="kulo-form-stack pt-4">
-            <SwitchRow
-              layout="form" label={t("有原生推送时也发送", "Also send when native push is available")}
-              isSelected={d.always} onChange={(always) => chg({ always })} isDisabled={busy}
-            />
-            {sel(t("锁屏通知预览", "Lock screen preview"), d.preview ?? "inherit", prevOpts, (v) => chg({ preview: v === "inherit" ? null : v }))}
-            {spec && tf("secret", tr(spec[2]), { secret: true, dis: d.clear, ph: hasSaved ? savedPh : tr(spec[3]) })}
-            {type === "ntfy" && (
-              <>
-                {sel(t("认证方式", "Authentication"), d.authType, authOpts, (authType) => chg({ authType }))}
-                {d.authType === "bearer" && tf("token", "Token", { secret: true, ph: ntfyPh("bearer") })}
-                {d.authType === "basic" && (
-                  <div className="kulo-form-grid">
-                    {tf("username", t("用户名", "Username"), { ph: ntfyPh("basic") })}
-                    {tf("password", t("密码", "Password"), { secret: true, ph: ntfyPh("basic") })}
-                  </div>
-                )}
-              </>
-            )}
-            {spec && hasSaved && checkItem({
-              className: "kulo-form-field", isSelected: d.clear, isDisabled: busy,
-              onChange: (clear) => chg({ clear }), children: tr(spec[4]),
-            })}
-            {channel?.type === "webhook" && (
-              <Button
-                className="self-start" type="button" size="sm" variant="secondary"
-                isDisabled={busy} isPending={act.busy === "rotate"} onPress={() => run("rotate")}
-              >
-                {t("轮换签名密钥", "Rotate signing secret")}
-              </Button>
-            )}
-            <CheckboxGroup
-              className="kulo-form-field" variant="secondary" value={d.categories} isDisabled={busy}
-              onChange={(vals) => chg({ categories: CATS.filter((i) => vals.includes(i)) })}
+        <FoldSection title={t("高级选项", "Advanced options")} isExpanded={adv} onExpandedChange={setAdv}>
+          <SwitchRow
+            layout="form" label={t("有原生推送时也发送", "Also send when native push is available")}
+            isSelected={d.always} onChange={(always) => chg({ always })} isDisabled={busy}
+          />
+          {sel(t("锁屏通知预览", "Lock screen preview"), d.preview ?? "inherit", prevOpts, (v) => chg({ preview: v === "inherit" ? null : v }))}
+          {spec && tf("secret", tr(spec[2]), { secret: true, dis: d.clear, ph: hasSaved ? savedPh : tr(spec[3]) })}
+          {type === "ntfy" && (
+            <>
+              {sel(t("认证方式", "Authentication"), d.authType, authOpts, (authType) => chg({ authType }))}
+              {d.authType === "bearer" && tf("token", "Token", { secret: true, ph: ntfyPh("bearer") })}
+              {d.authType === "basic" && (
+                <div className="kulo-form-grid">
+                  {tf("username", t("用户名", "Username"), { ph: ntfyPh("basic") })}
+                  {tf("password", t("密码", "Password"), { secret: true, ph: ntfyPh("basic") })}
+                </div>
+              )}
+            </>
+          )}
+          {spec && hasSaved && checkItem({
+            className: "kulo-form-field", isSelected: d.clear, isDisabled: busy,
+            onChange: (clear) => chg({ clear }), children: tr(spec[4]),
+          })}
+          {channel?.type === "webhook" && (
+            <Button
+              className="self-start" type="button" size="sm" variant="secondary"
+              isDisabled={busy} isPending={act.busy === "rotate"} onPress={() => run("rotate")}
             >
-              <Label>{t("通知类型", "Notification types")}</Label>
-              {CATS.map((k) => checkItem({ key: k, value: k, children: tr(CAT_LABELS[k]) }))}
-            </CheckboxGroup>
-          </Disclosure.Body></Disclosure.Content>
-        </Disclosure>
+              {t("轮换签名密钥", "Rotate signing secret")}
+            </Button>
+          )}
+          <CheckboxGroup
+            className="kulo-form-field" variant="secondary" value={d.categories} isDisabled={busy}
+            onChange={(vals) => chg({ categories: CATS.filter((i) => vals.includes(i)) })}
+          >
+            <Label>{t("通知类型", "Notification types")}</Label>
+            {CATS.map((k) => checkItem({ key: k, value: k, children: tr(CAT_LABELS[k]) }))}
+          </CheckboxGroup>
+        </FoldSection>
         {fb && <StatusAlert role={fb.ok ? "status" : "alert"} status={fb.ok ? "success" : "danger"}>{fb.text}</StatusAlert>}
       </form>
       {signingSecretPanel}

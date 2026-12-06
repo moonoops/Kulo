@@ -2,15 +2,12 @@ import { useRef, useState, type ReactNode } from "react";
 import { Spinner, Table } from "@heroui/react";
 import { redactSecrets, type ExtensionRecord, type ExtensionStatus, type ExtensionWorkspaceSnapshot, type SettingsAssistantContext } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SettingsTable, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, SettingsTable, StatusAlert, FormField } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n, type KuloLanguage } from "../../kulo-i18n";
-import { generateClientId } from "../../lib/async-hooks";
-import { runSnap, td } from "./computer-use-module";
+import { generateClientId, useKeyedAction, useRemoteSnapshot } from "../../lib/async-hooks";
 import { SettingsSection } from "./settings-layout";
-import {
-  actionBtn, bindMapRef, focusLater, FormField, loadingRow, modalFooter, onSubmitForm, srSwitch, statusChip, TableCols, useKeyedAction, useRemoteSnapshot,
-} from "./settings-shared-utils";
+import { actionBtn, bindMapRef, focusLater, loadingRow, modalFooter, onSubmitForm, runSnap, srSwitch, statusChip, TableCols, td } from "./settings-shared-utils";
 
 const TRANSITIONAL = new Set<ExtensionStatus>(["installing", "starting", "stopping", "removing"]);
 type Target = NonNullable<SettingsAssistantContext["target"]>;

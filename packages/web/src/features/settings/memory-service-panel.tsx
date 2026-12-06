@@ -1,28 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Button, Disclosure, Input, Label, Spinner, Switch, TextField } from "@heroui/react";
+import { Button, Disclosure, Spinner, Switch } from "@heroui/react";
 import {
   redactSecrets, type HindsightAccessMode, type HindsightProbeResult, type KuloSettingsView,
   type MemoryConnectionUpdateRequest, type MemoryServiceSnapshot as Snap, type ProviderCatalogItem,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { SecretField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { FormField, SecretField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, generateClientId, usePolling } from "../../lib/async-hooks";
+import { formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, usePolling } from "../../lib/async-hooks";
 import { BuiltinMemorySection } from "./builtin-memory-section";
 import { safeSetupInputError } from "./capability-setup-inputs";
 import { MemoryModelFields } from "./memory-model-fields";
 import {
-  fetchMemoryProviders, memoryEvents, publishMemoryService,
-  requestMemoryAssistantPrefill, requestMemoryService, takePendingMemoryConnectionFocus,
-} from "./memory-service-events";
-import {
-  buildMemoryServicePrefillPrompt, formatEmbeddingsModelLabel, formatRerankerModelLabel,
-  formatUnderstandingModelLabel, initialMemoryModelsDraft, kuloMemoryConnections, type MemoryModelsDraft,
+  buildMemoryServicePrefillPrompt, fetchMemoryProviders, formatEmbeddingsModelLabel, formatRerankerModelLabel,
+  formatUnderstandingModelLabel, initialMemoryModelsDraft, kuloMemoryConnections, memoryEvents,
+  publishMemoryService, requestMemoryAssistantPrefill, requestMemoryService, takePendingMemoryConnectionFocus,
+  type MemoryModelsDraft,
 } from "./memory-service-models";
 import { SettingsList, SettingsSaveBar, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { actionBtn, checkItem, FormField, focusLater, onSubmitForm, statusChip, useDirtyEffect, useKeyedAction } from "./settings-shared-utils";
+import { actionBtn, checkItem, focusLater, onSubmitForm, statusChip } from "./settings-shared-utils";
 
 type MemoryBlock = KuloSettingsView["blocks"]["memory"];
 type MemAction = "probe" | "save" | "reload" | "enabled" | "knowledge";
@@ -131,14 +129,8 @@ export function MemoryConnectionForm(p: MemoryConnectionFormProps) {
     fn?.(v);
   };
   const retryBtn = (fn?: () => void, isDisabled = busy) => fn && actionBtn(t("重试", "Retry"), fn, { variant: "secondary", isDisabled });
-  const localBtn = (
-    show: boolean, variant: "secondary" | "danger", label: string, fn: (() => void) | undefined,
-    op: "deploy" | "configure" | "uninstall", isPending?: boolean,
-  ) => show && (
-    <Button
-      type="button" variant={variant} isPending={isPending} isDisabled={disabled || Boolean(p.modelsBusy)}
-      onPress={() => (fn ? fn() : requestMemoryService(op))}
-    >
+  const localBtn = (show: boolean, variant: "secondary" | "danger", label: string, fn: (() => void) | undefined, op: "deploy" | "configure" | "uninstall", isPending?: boolean) => show && (
+    <Button type="button" variant={variant} isPending={isPending} isDisabled={disabled || Boolean(p.modelsBusy)} onPress={() => (fn ? fn() : requestMemoryService(op))}>
       {label}
     </Button>
   );
@@ -191,13 +183,12 @@ export function MemoryConnectionForm(p: MemoryConnectionFormProps) {
                 </div>
                 {addrs.map((addr, i) => (
                   <div key={i} className="kulo-field-action-row">
-                    <TextField
-                      isRequired type="url" value={addr} isDisabled={disabled} fullWidth variant="secondary"
-                      className="kulo-form-field flex-1" onChange={(v) => setAddrs(addrs.map((a, idx) => (idx === i ? v : a)))}
-                    >
-                      <Label className="text-muted">{i === 0 ? t("主地址", "Primary URL") : t(`备用地址 ${i}`, `Backup URL ${i}`)}</Label>
-                      <Input className="kulo-field-action-input" placeholder="http://127.0.0.1:8888" spellCheck={false} />
-                    </TextField>
+                    <FormField
+                      label={i === 0 ? t("主地址", "Primary URL") : t(`备用地址 ${i}`, `Backup URL ${i}`)}
+                      mutedLabel flex actionInput type="url" isRequired isDisabled={disabled}
+                      placeholder="http://127.0.0.1:8888" spellCheck={false} value={addr}
+                      onChange={(v) => setAddrs(addrs.map((a, idx) => (idx === i ? v : a)))}
+                    />
                     {i > 0 && (
                       <Button
                         type="button" variant="tertiary" size="sm" className="kulo-field-action-button" isDisabled={disabled}
@@ -273,12 +264,9 @@ export function MemoryConnectionForm(p: MemoryConnectionFormProps) {
             />
             {p.modelsError && <StatusAlert status="danger" className="mt-4">{p.modelsError}</StatusAlert>}
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              {localBtn(!hasInstall || isFailed, "secondary",
-                isFailed ? t("重新部署", "Retry deployment") : t("在本机配置 Hindsight", "Set up Hindsight locally"), p.onLocalDeploy, "deploy")}
+              {localBtn(!hasInstall || isFailed, "secondary", isFailed ? t("重新部署", "Retry deployment") : t("在本机配置 Hindsight", "Set up Hindsight locally"), p.onLocalDeploy, "deploy")}
               {localBtn(isReady, "secondary", t("配置本机模型", "Configure local model"), p.onLocalConfigure, "configure")}
-              {localBtn(hasInstall, "danger",
-                isReady ? t("卸载本机服务", "Uninstall local service") : t("清理未完成安装", "Clean up incomplete install"),
-                p.onLocalUninstall, "uninstall", p.modelsBusy)}
+              {localBtn(hasInstall, "danger", isReady ? t("卸载本机服务", "Uninstall local service") : t("清理未完成安装", "Clean up incomplete install"), p.onLocalUninstall, "uninstall", p.modelsBusy)}
               {p.activeStage && (
                 <div className="flex items-center gap-2 text-xs text-muted" role="status">
                   <Spinner size="sm" aria-label={t("记忆服务处理中", "Memory service is processing")} /><span>{p.activeStage}</span>

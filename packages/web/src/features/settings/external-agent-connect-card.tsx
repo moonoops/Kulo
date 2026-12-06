@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Chip, Disclosure, Spinner } from "@heroui/react";
+import { useEffect, useMemo, useState } from "react";
+import { Button, Disclosure } from "@heroui/react";
 import type {
   AcpRegistryTemplate, EnvNodeDescriptor, ExternalAgentKind, ExternalAgentQuickConnectRequest,
   ExternalAgentQuickConnectResult, ExternalAgentScanCandidate, ExternalAgentScanResult,
 } from "@kulo/protocol";
 import { orderDevices } from "../../components/device-identity";
-import { AppModal, SelectField, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, generateClientId, useAbortableResource, useAsyncAction, useCurrentDeviceId } from "../../lib/async-hooks";
-import { ActionCard, FieldInput } from "./model-selection-fields";
+import { formatRedactedError, generateClientId, useAbortableResource, useAsyncAction, useCurrentDeviceId, useKeyedAction } from "../../lib/async-hooks";
+import { ActionCard } from "./model-selection-fields";
+import { actionBtn, loadingRow, Note, statusChip } from "./settings-shared-utils";
 
 export interface ExternalAgentConnectApi {
   scanExternalAgents: (body?: { envId?: string; kinds?: ExternalAgentKind[] }, options?: { signal?: AbortSignal }) => Promise<ExternalAgentScanResult>;
@@ -45,9 +46,6 @@ const EMPTY_MANUAL = { kind: "codex" as ExternalAgentKind, executable: "", agent
 type ManualField = [keyof typeof EMPTY_MANUAL, string, string, boolean?, boolean?, boolean?];
 const toGrokApp = (c?: ExternalAgentScanCandidate) => (c?.desktopAppInstalled ? { installed: true, version: c.version } : { installed: false });
 const candidateKey = (c: Pick<ExternalAgentScanCandidate, "kind" | "envId">) => `${c.kind}:${c.envId}`;
-const Tag = ({ color, children }: { color?: "success" | "warning"; children: string }) => (
-  <Chip size="sm" variant="soft" color={color} className="shrink-0 whitespace-nowrap">{children}</Chip>
-);
 
 export function partitionExternalAgentScan(scan: ExternalAgentScanResult | undefined, currentDeviceId?: string) {
   const candidates = scan?.candidates ?? [];
@@ -73,10 +71,14 @@ export function parseAcpArgsInput(raw: string): string[] {
   const out: string[] = [];
   let cur = "", quote: "'" | '"' | null = null;
   for (const ch of raw) {
-    if (quote) { if (ch === quote) quote = null; else cur += ch; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (/\s/.test(ch)) { if (cur) { out.push(cur); cur = ""; } continue; }
-    cur += ch;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') quote = ch;
+    else if (/\s/.test(ch)) {
+      if (cur) out.push(cur);
+      cur = "";
+    } else cur += ch;
   }
   if (cur) out.push(cur);
   return out;
@@ -90,13 +92,12 @@ function useEnvDevicePicker(connected: boolean, envs: readonly EnvNodeDescriptor
     envs.filter((e) => e.online && e.executionKind !== "native-device").map(({ id, name, online }) => ({ id, name, online })),
     { currentDeviceId: resolvedId, preferHub: true },
   )), [part.onlineDevices, envs, resolvedId]);
-  const [selectedId, setSelectedId] = useState(() => devices[0]?.id ?? "");
-  const [picked, setPicked] = useState(false);
+  const [pickSt, setPickSt] = useState({ id: devices[0]?.id ?? "", picked: false });
   useEffect(() => {
-    if (!devices.length) { if (selectedId) setSelectedId(""); return; }
-    if (!devices.some((d) => d.id === selectedId) || (!picked && resolvedId && devices[0]!.id !== selectedId)) setSelectedId(devices[0]!.id);
-  }, [devices, selectedId, picked, resolvedId]);
-  return { ...part, devices, selectedId: selectedId || devices[0]?.id || "", pick: (id: string) => { setPicked(true); setSelectedId(id); } };
+    if (!devices.length) return setPickSt((c) => (c.id ? { ...c, id: "" } : c));
+    if (!devices.some((d) => d.id === pickSt.id) || (!pickSt.picked && resolvedId && devices[0]!.id !== pickSt.id)) setPickSt((c) => ({ ...c, id: devices[0]!.id }));
+  }, [devices, pickSt.id, pickSt.picked, resolvedId]);
+  return { ...part, devices, selectedId: pickSt.id || devices[0]?.id || "", pick: (id: string) => setPickSt({ id, picked: true }) };
 }
 
 export function ExternalAgentConnectCard(props: ExternalAgentConnectCardProps) {
@@ -133,16 +134,15 @@ function CandidateRow({
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex flex-wrap items-center gap-1.5">
           <span className="kulo-item-title break-words">{c.label}</span>
-          {isUnauth && <Tag color="warning">{t("未登录", "Not signed in")}</Tag>}
-          {isPend && !isUnauth && <Tag>{t("待验证", "Unverified")}</Tag>}
+          {isUnauth && statusChip(t("未登录", "Not signed in"), "warning")}
+          {isPend && !isUnauth && statusChip(t("待验证", "Unverified"))}
         </span>
         {meta && <span className="kulo-item-description break-words">{meta}</span>}
-        {rowError && <span role="alert" className="break-words text-xs text-danger">{rowError}</span>}
+        {rowError && <Note tone="danger" alert>{rowError}</Note>}
       </div>
-      {isConn ? <Tag color="success">{t("已连接", "Connected")}</Tag>
+      {isConn ? statusChip(t("已连接", "Connected"), "success")
         : isUnauth ? (
-          <Button size="sm" variant="secondary" className="shrink-0" isPending={scanning} isDisabled={blocked}
-            aria-label={actAria("重新检测", "Re-check")} onPress={onScan}>{t("重试", "Retry")}</Button>
+          <Button size="sm" variant="secondary" className="shrink-0" isPending={scanning} isDisabled={blocked} aria-label={actAria("重新检测", "Re-check")} onPress={onScan}>{t("重试", "Retry")}</Button>
         ) : (
           <Button size="sm" variant={singleConnectable ? "primary" : "secondary"} className="shrink-0"
             aria-label={actAria("连接", "Connect")} isPending={connecting} isDisabled={blocked || !clientId} onPress={onConnect}>
@@ -159,55 +159,39 @@ function LocalClientConnectInner({
 }: Omit<ExternalAgentConnectCardProps, "mode"> & { surface: "card" | "overlay"; onBusyChange?: (busy: boolean) => void }) {
   const { t } = useI18n();
   const fieldVariant = surface === "overlay" ? "secondary" : "primary";
-
-  const [connectingKey, setConnectingKey] = useState<string | null>(null);
-  const [connectingAll, setConnectingAll] = useState(false);
-  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
-  const [connectedCount, setConnectedCount] = useState(0);
-  const [manualOpen, setManualOpen] = useState(false);
-  const [manual, setManual] = useState(EMPTY_MANUAL);
-  const mountedRef = useRef(true);
-  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+  const [st, setSt] = useState({ rowErrors: {} as Record<string, string>, connectedCount: 0, manualOpen: false, manual: EMPTY_MANUAL });
+  const act = useKeyedAction(failMsg());
+  const { rowErrors, connectedCount, manualOpen, manual } = st;
+  const patchSt = (p: Partial<typeof st> | ((c: typeof st) => typeof st)) => setSt((c) => (typeof p === "function" ? p(c) : { ...c, ...p }));
 
   const scanRes = useAbortableResource(
     (signal) => api.scanExternalAgents({}, { signal }), [api],
-    { enabled: !initialScan && connected && !disabled, initialData: initialScan ?? null, fallbackError: failMsg(), onSuccess: () => setRowErrors({}) },
+    { enabled: !initialScan && connected && !disabled, initialData: initialScan ?? null, fallbackError: failMsg(), onSuccess: () => patchSt({ rowErrors: {} }) },
   );
   const tplRes = useAbortableResource(
     (signal) => api.getAcpRegistryTemplates!({ signal }).then((r) => r.templates), [api],
     { enabled: manual.kind === "acp" && connected && !disabled && Boolean(api.getAcpRegistryTemplates), initialData: [] },
   );
-  const scan = scanRes.data, templates = tplRes.data ?? [];
-  const runScan = () => { if (connected && !disabled) void scanRes.reload(); };
-
+  const scan = scanRes.data, templates = tplRes.data ?? [], runScan = () => { if (connected && !disabled) void scanRes.reload(); };
   const dev = useEnvDevicePicker(connected, envs, currentDeviceId, scan);
   const { onlineDevices, multiDevice, installed, connectable, missingLabels } = dev;
-  const isCustomAcp = manual.kind === "acp";
+  const isCustomAcp = manual.kind === "acp", mutating = Boolean(act.busy), blocked = !connected || disabled || scanRes.loading || mutating;
+  useEffect(() => {
+    onBusyChange?.(mutating);
+    return () => onBusyChange?.(false);
+  }, [mutating, onBusyChange]);
 
-  const manualAction = useAsyncAction(async () => {
-    const args = isCustomAcp ? parseAcpArgsInput(manual.acpArgs) : [];
-    const res = await api.connectExternalAgent({
-      clientId, kind: manual.kind, envId: dev.selectedId, executable: manual.executable.trim(),
-      ...(isCustomAcp ? { agentRef: manual.agentRef.trim() } : {}),
-      ...(isCustomAcp && args.length ? { acpArgs: args } : {}),
-      ...(isCustomAcp && manual.label.trim() ? { label: manual.label.trim() } : {}),
-      commandId: generateClientId("agent-manual"), runTest: true,
-    });
-    setManual((p) => ({ ...EMPTY_MANUAL, kind: p.kind })); setManualOpen(false);
-    setConnectedCount((n) => n + 1); onConnected?.(res); runScan();
-  }, { fallbackError: failMsg() });
-
-  const mutating = connectingAll || connectingKey !== null || manualAction.busy;
-  const blocked = !connected || disabled || scanRes.loading || mutating;
-  useEffect(() => { onBusyChange?.(mutating); return () => onBusyChange?.(false); }, [mutating, onBusyChange]);
-
-  const connectCandidate = async (c: ExternalAgentScanCandidate) => {
+  const connectOne = async (c: ExternalAgentScanCandidate) => {
     const key = candidateKey(c);
-    setConnectingKey(key);
-    setRowErrors((p) => { if (!(key in p)) return p; const n = { ...p }; delete n[key]; return n; });
+    patchSt((cur) => {
+      if (!(key in cur.rowErrors)) return cur;
+      const next = { ...cur.rowErrors };
+      delete next[key];
+      return { ...cur, rowErrors: next };
+    });
     try {
       const res = await api.connectExternalAgent({ clientId, kind: c.kind, envId: c.envId, commandId: generateClientId("agent-connect"), runTest: true });
-      if (!mountedRef.current) return;
+      if (!act.mounted.current) return;
       scanRes.setData((p) => (p ? {
         ...p,
         candidates: p.candidates.map((i) => (candidateKey(i) === key ? {
@@ -215,27 +199,42 @@ function LocalClientConnectInner({
           connectedClientId: res.clientId, connectedVerified: res.verificationLevel === "roundtrip", ...(res.version ? { version: res.version } : {}),
         } : i)),
       } : p));
-      setConnectedCount((n) => n + 1); onConnected?.(res);
-    } catch (e) { if (mountedRef.current) setRowErrors((p) => ({ ...p, [key]: formatRedactedError(e, failMsg()) })); }
-    finally { if (mountedRef.current) setConnectingKey(null); }
+      patchSt((cur) => ({ ...cur, connectedCount: cur.connectedCount + 1 }));
+      onConnected?.(res);
+    } catch (e) { if (act.mounted.current) patchSt((cur) => ({ ...cur, rowErrors: { ...cur.rowErrors, [key]: formatRedactedError(e, failMsg()) } })); }
   };
 
   const canSubmitManual = Boolean(!blocked && clientId && dev.selectedId && manual.executable.trim() && (!isCustomAcp || manual.agentRef.trim()));
-  const patchManual = (p: Partial<typeof EMPTY_MANUAL>) => { setManual((cur) => ({ ...cur, ...p })); manualAction.clearError(); };
-  const submitManual = () => { if (canSubmitManual) void manualAction.run(); };
+  const patchManual = (p: Partial<typeof EMPTY_MANUAL>) => {
+    patchSt((cur) => ({ ...cur, manual: { ...cur.manual, ...p } }));
+    act.setError(undefined);
+  };
+  const submitManual = () => {
+    if (!canSubmitManual) return;
+    void act.run("manual", async () => {
+      const args = isCustomAcp ? parseAcpArgsInput(manual.acpArgs) : [];
+      const res = await api.connectExternalAgent({
+        clientId, kind: manual.kind, envId: dev.selectedId, executable: manual.executable.trim(),
+        ...(isCustomAcp ? { agentRef: manual.agentRef.trim() } : {}),
+        ...(isCustomAcp && args.length ? { acpArgs: args } : {}),
+        ...(isCustomAcp && manual.label.trim() ? { label: manual.label.trim() } : {}),
+        commandId: generateClientId("agent-manual"), runTest: true,
+      });
+      patchSt((cur) => ({ ...cur, manual: { ...EMPTY_MANUAL, kind: cur.manual.kind }, manualOpen: false, connectedCount: cur.connectedCount + 1 }));
+      onConnected?.(res);
+      runScan();
+    });
+  };
 
   const manualFields: ManualField[] = [
-    ...(isCustomAcp ? [
-      ["label", t("客户端名称", "Client name"), "Kimi Code"] as ManualField,
-      ["agentRef", t("客户端标识", "Client ID"), "kimi-code", true, true] as ManualField,
-    ] : []),
+    ...(isCustomAcp ? [["label", t("客户端名称", "Client name"), "Kimi Code"] as ManualField, ["agentRef", t("客户端标识", "Client ID"), "kimi-code", true, true] as ManualField] : []),
     ["executable", t("可执行文件绝对路径", "Executable path"), metaForKind(manual.kind)?.[3] ?? "/usr/local/bin/agent", false, true, true],
     ...(isCustomAcp ? [["acpArgs", t("启动参数", "Arguments"), "acp", false, true, true] as ManualField] : []),
   ];
 
   const body = (
     <>
-      {scanRes.loading && !scan && <div className="flex items-center gap-2 text-sm text-muted" role="status"><Spinner size="sm" /><span>{t("正在检测可连接的本地客户端…", "Scanning local agent clients…")}</span></div>}
+      {scanRes.loading && !scan && loadingRow(t("正在检测可连接的本地客户端…", "Scanning local agent clients…"))}
       {scanRes.error && <StatusAlert status="danger">{scanRes.error}</StatusAlert>}
       {scan && !onlineDevices.length && <p className="text-sm text-muted">{t("暂无在线电脑设备。", "No online computer devices.")}</p>}
       {scan && onlineDevices.length > 0 && !installed.length && !scanRes.loading && <p className="text-sm text-muted">{t("未检测到已安装的本地客户端。", "No installed local clients found.")}</p>}
@@ -245,8 +244,8 @@ function LocalClientConnectInner({
             const key = candidateKey(c);
             return (
               <CandidateRow key={key} c={c} multiDevice={multiDevice} rowError={rowErrors[key]} scanning={scanRes.loading}
-                connecting={connectingKey === key} blocked={blocked} singleConnectable={connectable.length === 1}
-                clientId={clientId} onScan={runScan} onConnect={() => { if (!blocked && clientId) void connectCandidate(c); }} />
+                connecting={act.busy === `one:${key}`} blocked={blocked} singleConnectable={connectable.length === 1}
+                clientId={clientId} onScan={runScan} onConnect={() => { if (!blocked && clientId) void act.run(`one:${key}`, () => connectOne(c), { keepError: true }); }} />
             );
           })}
         </div>
@@ -254,9 +253,9 @@ function LocalClientConnectInner({
       {scan && onlineDevices.length > 0 && missingLabels.length > 0 && (
         <p className="text-xs text-muted">{t("未检测到：", "Not detected: ")}{formatMissingExternalAgentLabels(missingLabels, t)}</p>
       )}
-      {connectedCount > 0 && <p role="status" className="text-xs text-muted">{t(`已连接 ${connectedCount} 个客户端`, `Connected ${connectedCount} client(s)`)}</p>}
+      {connectedCount > 0 && <Note>{t(`已连接 ${connectedCount} 个客户端`, `Connected ${connectedCount} client(s)`)}</Note>}
       {dev.devices.length > 0 && (
-        <Disclosure isExpanded={manualOpen} onExpandedChange={setManualOpen} className="min-w-0">
+        <Disclosure isExpanded={manualOpen} onExpandedChange={(open) => patchSt({ manualOpen: open })} className="min-w-0">
           <Disclosure.Heading>
             <Disclosure.Trigger className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl py-1 text-left text-xs text-muted">
               <span>{t("手动指定客户端路径", "Custom client path")}</span><Disclosure.Indicator className="shrink-0 text-muted" />
@@ -268,21 +267,28 @@ function LocalClientConnectInner({
                 options={CLIENT_META.map(([kind, name]) => ({ value: kind, label: kind === "acp" ? t("自定义 ACP", name) : name }))} onChange={(kind) => patchManual({ kind })} />
               {dev.devices.length > 1 && (
                 <SelectField label={t("所在设备", "Device")} variant={fieldVariant} value={dev.selectedId || null} isDisabled={blocked}
-                  options={dev.devices.map((d) => ({ value: d.id, label: d.name }))} onChange={(id) => { dev.pick(id); manualAction.clearError(); }} />
+                  options={dev.devices.map((d) => ({ value: d.id, label: d.name }))}
+                  onChange={(id) => {
+                    dev.pick(id);
+                    act.setError(undefined);
+                  }} />
               )}
               {isCustomAcp && templates.length > 0 && (
                 <SelectField label={t("预设模板", "Template")} variant={fieldVariant} value={manual.templateId || null} isDisabled={blocked}
                   placeholder={t("选择 ACP Registry 模板（可选）", "Select ACP Registry template (optional)")}
                   options={templates.map((tpl) => ({ value: tpl.id, label: tpl.name }))}
-                  onChange={(id) => { const tpl = templates.find((i) => i.id === id); patchManual({ templateId: id, ...(tpl ? { label: tpl.name, agentRef: tpl.id, acpArgs: tpl.suggestedArgs.join(" ") } : {}) }); }} />
+                  onChange={(id) => {
+                    const tpl = templates.find((i) => i.id === id);
+                    patchManual({ templateId: id, ...(tpl ? { label: tpl.name, agentRef: tpl.id, acpArgs: tpl.suggestedArgs.join(" ") } : {}) });
+                  }} />
               )}
               {manualFields.map(([key, label, placeholder, req, code, enter]) => (
-                <FieldInput key={key} label={label} variant={fieldVariant} value={manual[key]} disabled={blocked}
-                  required={req} code={code} placeholder={placeholder} onChange={(v) => patchManual({ [key]: v })} onEnter={enter ? submitManual : undefined} />
+                <FormField key={key} label={label} variant={fieldVariant} value={manual[key]} isDisabled={blocked}
+                  isRequired={req} code={code} placeholder={placeholder} onChange={(v) => patchManual({ [key]: v })} onEnter={enter ? submitManual : undefined} />
               ))}
-              {manualAction.error && <p role="alert" className="break-words text-xs text-danger">{manualAction.error}</p>}
+              {act.error && <Note tone="danger" alert>{act.error}</Note>}
               <div className="flex justify-end">
-                <Button size="sm" variant="secondary" isPending={manualAction.busy} isDisabled={!canSubmitManual} onPress={submitManual}>{t("检测并连接", "Detect & connect")}</Button>
+                {actionBtn(t("检测并连接", "Detect & connect"), submitManual, { variant: "secondary", isPending: act.busy === "manual", isDisabled: !canSubmitManual })}
               </div>
             </Disclosure.Body>
           </Disclosure.Content>
@@ -294,15 +300,15 @@ function LocalClientConnectInner({
   const actions = (
     <>
       {onClose && <Button size="sm" variant="tertiary" isDisabled={mutating} onPress={onClose}>{t("关闭", "Close")}</Button>}
-      <Button size="sm" variant="ghost" isPending={scanRes.loading} isDisabled={!connected || disabled || mutating} onPress={runScan}>{t("重新扫描", "Scan again")}</Button>
-      {connectable.length > 1 && (
-        <Button size="sm" variant="primary" isPending={connectingAll} isDisabled={blocked || !clientId} onPress={async () => {
-          if (blocked || !clientId) return;
-          setConnectingAll(true);
-          try { for (const c of connectable) { if (!mountedRef.current) break; await connectCandidate(c); } }
-          finally { if (mountedRef.current) setConnectingAll(false); }
-        }}>{t(`全部连接（${connectable.length}）`, `Connect all (${connectable.length})`)}</Button>
-      )}
+      {actionBtn(t("重新扫描", "Scan again"), runScan, { isPending: scanRes.loading, isDisabled: !connected || disabled || mutating })}
+      {connectable.length > 1 && actionBtn(t(`全部连接（${connectable.length}）`, `Connect all (${connectable.length})`), () => {
+        if (!blocked && clientId) void act.run("all", async () => {
+          for (const c of connectable) {
+            if (!act.mounted.current) break;
+            await connectOne(c);
+          }
+        }, { keepError: true });
+      }, { variant: "primary", isPending: act.busy === "all", isDisabled: blocked || !clientId })}
     </>
   );
 
@@ -315,9 +321,7 @@ function PersonalAgentConnectCard({
 }: ExternalAgentConnectCardProps) {
   const { t } = useI18n();
   const dev = useEnvDevicePicker(connected, envs, currentDeviceId);
-  const [cdpUrl, setCdpUrl] = useState("");
-  const [agentRef, setAgentRef] = useState("");
-  const [savedLabel, setSavedLabel] = useState<string>();
+  const [st, setSt] = useState({ cdpUrl: "", agentRef: "", savedLabel: undefined as string | undefined });
 
   const findGrok = (list?: ExternalAgentScanCandidate[]) => list?.find((i) => i.kind === "grok-bot" && i.envId === dev.selectedId);
   const initMatch = findGrok(initialScan?.candidates) ?? initialScan?.candidates.find((i) => i.kind === "grok-bot" && i.desktopAppInstalled);
@@ -329,16 +333,17 @@ function PersonalAgentConnectCard({
   const grokApp = initMatch ? toGrokApp(initMatch) : (grokRes.data ?? { installed: false });
 
   const connectAction = useAsyncAction(async () => {
-    setSavedLabel(undefined);
+    setSt((c) => ({ ...c, savedLabel: undefined }));
     const res = await api.connectExternalAgent({
       clientId, kind: "grok-bot", envId: dev.selectedId, commandId: generateClientId("agent-personal"),
-      runTest: false, experimental: true, cdpUrl: cdpUrl.trim(), agentRef: agentRef.trim(),
+      runTest: false, experimental: true, cdpUrl: st.cdpUrl.trim(), agentRef: st.agentRef.trim(),
     });
-    setSavedLabel(res.label); onConnected?.(res);
+    setSt((c) => ({ ...c, savedLabel: res.label }));
+    onConnected?.(res);
   }, { fallbackError: failMsg() });
 
   const blocked = !connected || disabled || connectAction.busy;
-  const canSave = Boolean(!blocked && clientId && dev.selectedId && cdpUrl.trim() && agentRef.trim());
+  const canSave = Boolean(!blocked && clientId && dev.selectedId && st.cdpUrl.trim() && st.agentRef.trim());
   return (
     <ActionCard
       title={t("连接 Personal Agent", "Connect personal agent")}
@@ -347,8 +352,8 @@ function PersonalAgentConnectCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="kulo-item-title">Grok Bot</span>
         <div className="flex flex-wrap items-center gap-1.5">
-          {grokApp.installed && <Tag color="success">{grokApp.version ? t(`已安装 ${grokApp.version}`, `Installed ${grokApp.version}`) : t("已安装", "Installed")}</Tag>}
-          <Tag color="warning">{t("实验", "Experimental")}</Tag>
+          {grokApp.installed && statusChip(grokApp.version ? t(`已安装 ${grokApp.version}`, `Installed ${grokApp.version}`) : t("已安装", "Installed"), "success")}
+          {statusChip(t("实验", "Experimental"), "warning")}
         </div>
       </div>
       <div className="kulo-form-stack">
@@ -356,13 +361,13 @@ function PersonalAgentConnectCard({
           <SelectField label={t("所在设备", "Device")} variant="primary" value={dev.selectedId || null} isDisabled={blocked}
             options={dev.devices.map((d) => ({ value: d.id, label: d.name }))} onChange={dev.pick} />
         )}
-        <FieldInput label={t("本机调试地址", "Local debug URL")} type="url" placeholder="http://127.0.0.1:9333/" value={cdpUrl} disabled={blocked || !dev.devices.length} onChange={setCdpUrl} />
-        <FieldInput label={t("Bot 名称", "Bot name")} code value={agentRef} disabled={blocked || !dev.devices.length} onChange={setAgentRef} />
+        <FormField variant="primary" label={t("本机调试地址", "Local debug URL")} type="url" placeholder="http://127.0.0.1:9333/" value={st.cdpUrl} isDisabled={blocked || !dev.devices.length} onChange={(cdpUrl) => setSt((c) => ({ ...c, cdpUrl }))} />
+        <FormField variant="primary" label={t("Bot 名称", "Bot name")} code value={st.agentRef} isDisabled={blocked || !dev.devices.length} onChange={(agentRef) => setSt((c) => ({ ...c, agentRef }))} />
         {!dev.devices.length && <p className="text-xs text-muted">{t("暂无在线电脑设备。", "No online computer devices.")}</p>}
-        {connectAction.error && <p role="alert" className="break-words text-xs text-danger">{connectAction.error}</p>}
-        {savedLabel && <p role="status" className="text-xs text-muted">{t(`已保存「${savedLabel}」（停用状态）`, `Saved “${savedLabel}” (disabled)`)}</p>}
+        {connectAction.error && <Note tone="danger" alert>{connectAction.error}</Note>}
+        {st.savedLabel && <Note>{t(`已保存「${st.savedLabel}」（停用状态）`, `Saved “${st.savedLabel}” (disabled)`)}</Note>}
         <div className="flex justify-end">
-          <Button size="sm" variant="secondary" isPending={connectAction.busy} isDisabled={!canSave} onPress={() => void connectAction.run()}>{t("检查并保存", "Check and save")}</Button>
+          {actionBtn(t("检查并保存", "Check and save"), () => void connectAction.run(), { variant: "secondary", isPending: connectAction.busy, isDisabled: !canSave })}
         </div>
       </div>
     </ActionCard>

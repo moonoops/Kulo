@@ -5,13 +5,12 @@ import * as P from "@kulo/protocol";
 import { makeConnection } from "../../../test/helpers/fixtures";
 import { findElements, renderWithHooks, resetReactHarness, unmountReactHarness, visibleText } from "../../../test/helpers/react-harness";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SecretField, SelectField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, SecretField, SelectField, SettingsTable, StatusAlert, SwitchRow, FoldSection, FormField } from "../../components/ui-primitives";
 import { AppleHealthConfigModal } from "./apple-health-modal";
 import { AppleHealthProfileSection, AppleHealthTrainingSection } from "./apple-health-profile-section";
 import { HomeAssistantConfigModal } from "./assistant-awareness-section";
 import { ComposioAppsModal, ComposioConfigModal, McpOAuthModal } from "./composio-config-modal";
 import { CredentialConfigModal } from "./connection-followup";
-import { FoldSection, FormField } from "./connection-setup-inputs";
 import { fetchAppleHealthCoverage, uploadTrainingImportFile, type AppleHealthCoverageResponse, type AppleHealthOwnerStatusView } from "./health-api";
 import { AddAppModal } from "./mcp-add-modal";
 import { SettingsList } from "./settings-layout";
@@ -103,11 +102,17 @@ function mockHub(overrides: Partial<StatusWire> = {}, ext?: Route) {
       return json(job);
     }
     if (p === "/clear" && init.method === "POST") {
-      if (rejectClear) { st.clearEpoch++; return json({ error: "clear_epoch_mismatch" }, { status: 409 }); }
+      if (rejectClear) {
+        st.clearEpoch++;
+        return json({ error: "clear_epoch_mismatch" }, { status: 409 });
+      }
       st = { config: st.config, clearEpoch: st.clearEpoch + 1, clearedAt: 2, totalDays: 0, totalWorkouts: 0, totalSleepNights: 0, sources: [] };
       return json({ ok: true, clearEpoch: st.clearEpoch, clearedAt: st.clearedAt });
     }
-    if (p === "/sources/paired%2Fdevice" && init.method === "DELETE") { st.sources = []; return json({ ok: true }); }
+    if (p === "/sources/paired%2Fdevice" && init.method === "DELETE") {
+      st.sources = [];
+      return json({ ok: true });
+    }
     throw new Error(`Unexpected: ${p}`);
   });
   vi.stubGlobal("fetch", fetch);
@@ -135,7 +140,10 @@ function mockV2(o: {
       checkins = checkins.map((e) => e.id === next.id ? next : e);
       return json(next);
     }
-    if (rec && init.method === "DELETE") { checkins = checkins.filter((e) => e.id !== rec.id); return json({ ok: true }); }
+    if (rec && init.method === "DELETE") {
+      checkins = checkins.filter((e) => e.id !== rec.id);
+      return json({ ok: true });
+    }
   });
 }
 
@@ -151,10 +159,17 @@ async function loadedModal() {
 beforeEach(() => {
   resetReactHarness();
   vi.stubGlobal("HTMLElement", Control);
-  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => { cb(0); return 1; });
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    cb(0);
+    return 1;
+  });
   vi.stubGlobal("window", { location: { search: "" }, sessionStorage: { getItem: () => "test-session" } });
 });
-afterEach(() => { unmountReactHarness(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+afterEach(() => {
+  unmountReactHarness();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe("Apple Health tabbed modal, consent, imports, coverage, and check-ins", () => {
   it("renders content-sized HeroUI Tabs, force-mounted panels, and persistent import banner", async () => {
@@ -252,7 +267,10 @@ describe("Apple Health tabbed modal, consent, imports, coverage, and check-ins",
     const view = await loadedModal();
     const access = findElements<ComponentProps<typeof SettingsList>>(view.tree, SettingsList).find((l) => l.props.label === "Sync and chat access");
     expect(findElements<ComponentProps<typeof Chip>>(access, Chip)[0]?.props).toMatchObject({ color, children: label });
-    if (label === "Degraded") { expect(view.text).toContain("Sync failed"); expect(view.text).not.toContain("hidden-381"); }
+    if (label === "Degraded") {
+      expect(view.text).toContain("Sync failed");
+      expect(view.text).not.toContain("hidden-381");
+    }
   });
 
   it("renders coverage states, v2 ext consent, and scheduled check-ins", async () => {
@@ -428,7 +446,10 @@ describe("Apple Health profile, Xunji training, imports, and M10 modals", () => 
   it("enforces M10 AppModal dirty-discard policy and removes redundant third-party Alerts", () => {
     const noop = () => {};
     const conn = makeConnection({ kind: "mcp", category: "app", mcpTransport: "http", mcpAuthMode: "oauth", url: "https://mcp.linear.app/mcp" });
-    const renderOne = (el: () => ReactNode) => { resetReactHarness(); return expandUi(renderWithHooks(el)); };
+    const renderOne = (el: () => ReactNode) => {
+      resetReactHarness();
+      return expandUi(renderWithHooks(el));
+    };
     const dirty = [
       renderOne(() => CredentialConfigModal({ open: true, mode: "create", initialKind: "ssh", connected: true, available: true, onSaved: noop, onClose: noop })),
       renderOne(() => HomeAssistantConfigModal({ open: true, snapshot: { enabled: true, connected: false, hasToken: false, curatedEntities: 0 }, connected: true, localHost: true, onClose: noop })),

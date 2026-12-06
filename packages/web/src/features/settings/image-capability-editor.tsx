@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Button, Card, ComboBox, Disclosure, Input, Label, ListBox, Radio, RadioGroup } from "@heroui/react";
+import { Button, Card, ComboBox, Input, Label, ListBox, NumberField, Radio, RadioGroup } from "@heroui/react";
 import {
   IMAGE_MODEL_PRESETS as PRESETS, getImageModelPreset as getPreset, normalizeImageGenerationParameters as normParams,
   validateCustomImageAdapter as valAdapter, validateImageModelProfile as valProfile,
@@ -8,16 +8,13 @@ import {
   type ImageModelProfile as Profile, type ImageParameterDefinition as ParamDef, type ImageProviderConnection as Prov,
   type MediaAdapterId as Adapter, type SetupInputRequest,
 } from "@kulo/protocol";
-import { SelectField, SwitchRow, type SelectOption } from "../../components/ui-primitives";
-import { KuloApiError, kuloRest as api } from "../../kulo-api";
+import { FoldSection, FormField, SelectField, SwitchRow, type SelectOption } from "../../components/ui-primitives";
+import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
+import { formatRedactedError, generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
 import { CapabilitySetupInputs, safeSetupInputError } from "./capability-setup-inputs";
-import {
-  biOpts, cloneJson, ConflictRow, FORMAT_ITEMS, imageActionError, ImageCheckGroup,
-  imageCommandId, ImageNumber, ImageText, Note, OptSelect, splitTags, toggleSet,
-  type ImageConfigurationCardProps as CardProps,
-} from "./image-provider-picker";
-import { actionBtn as btn, useKeyedAction as useAct } from "./settings-shared-utils";
+import { FORMAT_ITEMS, splitTags, type ImageConfigurationCardProps as CardProps } from "./image-provider-picker";
+import { actionBtn as btn, biOpts, CheckGroup, is409, Note, toggleSetItem, withDefaultOpt } from "./settings-shared-utils";
 
 const FALLBACK_PROFILE: Profile = { formats: [], supportsEdit: false, maxReferences: 0 };
 const CLEAR_MODEL = { modelId: "", imageProfile: undefined, defaults: {}, customAdapter: undefined };
@@ -31,7 +28,8 @@ const ADAPTERS: ReadonlyArray<readonly [Adapter, string, string?]> = [
   ["vertex-image", "Vertex AI Images"], ["custom-image", "自定义接口", "Custom API"],
 ];
 const SOURCES = [
-  ["existing", "使用现有连接", "Use existing connection"], ["api", "新增 API 连接", "New API connection"],
+  ["existing", "使用现有连接", "Use existing connection"],
+  ["api", "新增 API 连接", "New API connection"],
   ["subscription", "订阅授权", "Subscription authorization"],
 ] as const;
 const BG_OPTS = [["auto", "自动", "Auto"], ["opaque", "不透明", "Opaque"], ["transparent", "透明", "Transparent"]] as const;
@@ -39,19 +37,16 @@ const USAGE_SW = [
   ["enabled", "启用模型", "Enable model", true], ["isDefault", "设为默认图像模型", "Set as default image model", false],
   ["allowTaskGeneration", "允许 Kulo 在任务中调用", "Allow Kulo to use in tasks", true],
 ] as const;
-const is409 = (c: unknown) => c instanceof KuloApiError && c.status === 409;
+const actErr = (c: unknown) => formatRedactedError(c, t("操作失败，请重试。", "Action failed. Please retry."));
 const sameOrigin = (a?: string, b?: string) => {
-  try {
-    return !!(a && b) && new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
+  try { return !!(a && b) && new URL(a).origin === new URL(b).origin; }
+  catch { return false; }
 };
 const providerAdapter = (p?: Pick<Prov, "api">): Adapter =>
   p?.api === "google-vertex" ? "vertex-image" : p?.api === "google-generative-ai" ? "gemini-image" : "openai-image";
 const defaultPreset = (ad: Adapter) => getPreset(ad, ad === "openai-image" ? "gpt-image-2.6-flare" : "gemini-nano-banana-2.1")!;
 const officialOk = (ad: Adapter, url?: string) => ad === "gemini-image" || ad === "vertex-image" || sameOrigin(url, "https://api.openai.com");
-const fromPreset = (pr: (typeof PRESETS)[number]) => ({ imageProfile: cloneJson(pr.profile), defaults: cloneJson(pr.defaults) });
+const fromPreset = (pr: (typeof PRESETS)[number]) => ({ imageProfile: structuredClone(pr.profile), defaults: structuredClone(pr.defaults) });
 const presetPatch = (cfg: ImgCfg, pr: (typeof PRESETS)[number], adapter: Adapter, baseUrl?: string): Partial<ImgCfg> => ({
   adapter, baseUrl, modelId: pr.modelId, customAdapter: undefined, ...fromPreset(pr),
   name: !cfg.name || cfg.name === PRESETS.find((i) => i.modelId === cfg.modelId)?.name ? pr.name : cfg.name,
@@ -81,10 +76,10 @@ export function imageConfigFromCapability(ws: Ws, c: Cap): ImgCfg {
 }
 
 export function reloadImageDraftConfiguration(ws: Ws, d: Draft): ImgCfg {
-  if (!d.config.id) return cloneJson(d.config);
+  if (!d.config.id) return structuredClone(d.config);
   const cap = ws.capabilities.find((i) => i.id === d.config.id);
   if (!cap) throw new Error("此图像模型已被移除，请取消草稿后重新添加。");
-  return cap.revision === d.config.expectedRevision ? cloneJson(d.config) : imageConfigFromCapability(ws, cap);
+  return cap.revision === d.config.expectedRevision ? structuredClone(d.config) : imageConfigFromCapability(ws, cap);
 }
 
 export function applyImageModelPreset(cfg: ImgCfg, modelId: string, keepEndpoint = false): ImgCfg {
@@ -134,12 +129,15 @@ function ImageJsonField<T>(p: {
       ref.current.enc = JSON.stringify(parsed, null, 2);
       setOk(true);
     } catch (c) {
-      setOk(false, c instanceof SyntaxError ? t("JSON 格式无效", "Invalid JSON") : imageActionError(c));
+      setOk(false, c instanceof SyntaxError ? t("JSON 格式无效", "Invalid JSON") : actErr(c));
     }
   };
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <ImageText label={p.label} value={text} disabled={p.disabled} multiline onChange={onEdit} />
+      <FormField
+        variant="primary" label={p.label} value={text} isDisabled={p.disabled} multiline
+        spellCheck={false} autoComplete="off" inputClassName="min-h-28" onChange={onEdit}
+      />
       {err && <Note tone="danger" alert>{err}</Note>}
     </div>
   );
@@ -188,14 +186,37 @@ export function ImageCapabilityFields(p: {
   const grp = (z: string, e: string, body: ReactNode) => <div className="kulo-form-stack"><h3 className="kulo-group-title">{t(z, e)}</h3>{body}</div>;
   const sel = <T extends string>(z: string, e: string, val: T | null, options: readonly SelectOption<T>[], on: (v: T) => void) =>
     <SelectField variant="primary" label={t(z, e)} value={val} isDisabled={disabled} options={options} onChange={on} />;
-  const opt = <T extends string = string>(z: string, e: string, val: T | undefined, items: readonly (T | { value: T; label: string })[], on: (v?: T) => void, dz = "模型默认", de = "Model default") =>
-    <OptSelect label={t(z, e)} value={val} defaultLabel={t(dz, de)} items={items} disabled={disabled} onChange={on} />;
+  const opt = <T extends string = string>(
+    label: string, val: T | undefined, items: readonly (T | { value: T; label: string })[],
+    on: (v?: T) => void, defLabel = t("模型默认", "Model default"), key?: string,
+  ) => (
+    <SelectField
+      key={key} variant="primary" label={label} value={val ?? "__default"} isDisabled={disabled}
+      options={withDefaultOpt(defLabel, items)} onChange={(n) => on(n === "__default" ? undefined : (n as T))}
+    />
+  );
   const sw = (z: string, e: string, val: boolean, on: (v: boolean) => void) =>
     <SwitchRow key={e} layout="form" label={t(z, e)} isSelected={val} isDisabled={disabled} onChange={on} />;
-  const num = (label: string, val: number | undefined, on: (v: number | undefined) => void, min?: number, max?: number, step?: number, key?: string) =>
-    <ImageNumber key={key} label={label} value={val} minimum={min} maximum={max} step={step} disabled={disabled} onChange={on} />;
-  const txt = (z: string, e: string, val: string, on: (v: string) => void, extra?: { placeholder?: string; type?: "text" | "url" | "password"; multiline?: boolean; required?: boolean }) =>
-    <ImageText label={t(z, e)} value={val} disabled={disabled} onChange={on} {...extra} />;
+  const num = (label: string, val: number | undefined, on: (v: number | undefined) => void, min = 1, max = 100, step = 1, key?: string) => (
+    <NumberField
+      key={key} className="kulo-form-field" variant="primary" value={val ?? NaN} minValue={min} maxValue={max} step={step}
+      isDisabled={disabled} onChange={(n) => on(Number.isFinite(n) ? n : undefined)}
+    >
+      <Label>{label}</Label>
+      <NumberField.Group><NumberField.DecrementButton /><NumberField.Input /><NumberField.IncrementButton /></NumberField.Group>
+    </NumberField>
+  );
+  const txt = (
+    label: string, val: string, on: (v: string) => void,
+    extra?: { key?: string; placeholder?: string; type?: "text" | "url" | "password"; multiline?: boolean; required?: boolean },
+  ) => (
+    <FormField
+      key={extra?.key} variant="primary" label={label} value={val} isDisabled={disabled} multiline={extra?.multiline}
+      isRequired={extra?.required} placeholder={extra?.placeholder} type={extra?.type ?? "text"} spellCheck={false}
+      autoComplete={extra?.type === "password" ? "new-password" : "off"}
+      inputClassName={extra?.multiline ? "min-h-28" : undefined} onChange={on}
+    />
+  );
   const json = <T,>(z: string, e: string, field: string, val: T, on: (v: T) => void) =>
     <ImageJsonField label={t(z, e)} value={val} disabled={disabled} onValid={(ok) => p.onValidityChange?.(ok, field)} onChange={on} />;
   const customField = (f: ParamDef) => {
@@ -207,16 +228,12 @@ export function ImageCapabilityFields(p: {
       updP({ custom });
     };
     if (f.enum) {
-      return (
-        <OptSelect
-          key={f.key} label={f.label} value={v === undefined ? undefined : String(v)} defaultLabel={t("默认", "Default")}
-          items={f.enum.map(String)} disabled={disabled} onChange={(n) => set(n === undefined ? undefined : f.enum!.find((i) => String(i) === n))}
-        />
-      );
+      return opt(f.label, v === undefined ? undefined : String(v), f.enum.map(String),
+        (n) => set(n === undefined ? undefined : f.enum!.find((i) => String(i) === n)), t("默认", "Default"), f.key);
     }
     if (f.type === "boolean") return <SwitchRow key={f.key} layout="form" label={f.label} isSelected={v === true} isDisabled={disabled} onChange={set} />;
     if (f.type === "number") return num(f.label, typeof v === "number" ? v : undefined, set, f.minimum ?? -1e6, f.maximum ?? 1e6, 1, f.key);
-    return <ImageText key={f.key} label={f.label} value={typeof v === "string" ? v : ""} required={f.required} disabled={disabled} onChange={set} />;
+    return txt(f.label, typeof v === "string" ? v : "", set, { key: f.key, required: f.required });
   };
 
   const radio = (
@@ -257,29 +274,26 @@ export function ImageCapabilityFields(p: {
   const singleOut = cfg.adapter === "gemini-image" || cfg.adapter === "vertex-image" || fmt === "svg";
   const pickModel = (id: string) => { if (id !== cfg.modelId) onChange(applyImageModelPreset(cfg, id, src === "existing")); };
   const advBody = profile && (
-    <Disclosure>
-      <Disclosure.Heading><Button slot="trigger" variant="ghost" className="justify-start" size="sm">{t("高级设置", "Advanced settings")}<Disclosure.Indicator /></Button></Disclosure.Heading>
-      <Disclosure.Content><Disclosure.Body className="kulo-form-stack pt-3">
-        {profile.supportsComplexity && opt("规划复杂度", "Planning complexity", params.complexity, ["low", "medium", "high"], pSet("complexity"))}
-        {!!profile.thinkingLevels?.length && opt("思考强度", "Thinking level", params.thinkingLevel, profile.thinkingLevels!, pSet("thinkingLevel"))}
-        {profile.supportsGrounding && sw("搜索增强", "Search grounding", params.grounding ?? false, pSet("grounding"))}
-        {(fmt === "jpeg" || fmt === "webp") && num(t("压缩质量（%）", "Compression quality (%)"), params.outputCompression ?? 100, pSet("outputCompression"), 0)}
-        {fmt === "gif" && (
-          <div className="kulo-form-grid">
-            {num(t("帧数", "Frames"), params.frameCount ?? 9, pSet("frameCount"), 2, 16)}
-            {num(t("帧间隔（毫秒）", "Frame duration (ms)"), params.frameDurationMs ?? 200, pSet("frameDurationMs"), 20, 655350, 10)}
-          </div>
-        )}
-        {fmt === "svg" && (
-          <>
-            {txt("矢量创作模型（可选）", "SVG author model (optional)", params.svgModel ?? "", (m) => updP({ svgModel: m || undefined, ...(m ? {} : { svgReasoning: undefined }) }))}
-            {params.svgModel && opt("矢量思考强度", "SVG reasoning", params.svgReasoning, ["none", "minimal", "low", "medium", "high", "xhigh", "max"], pSet("svgReasoning"))}
-          </>
-        )}
-        {(profile.parameters ?? []).map(customField)}
-        {json("能力与参数声明（JSON）", "Capability and parameter schema (JSON)", "profile", profile, (pr) => patch({ imageProfile: valProfile(pr) }))}
-      </Disclosure.Body></Disclosure.Content>
-    </Disclosure>
+    <FoldSection title={t("高级设置", "Advanced settings")}>
+      {profile.supportsComplexity && opt(t("规划复杂度", "Planning complexity"), params.complexity, ["low", "medium", "high"], pSet("complexity"))}
+      {!!profile.thinkingLevels?.length && opt(t("思考强度", "Thinking level"), params.thinkingLevel, profile.thinkingLevels!, pSet("thinkingLevel"))}
+      {profile.supportsGrounding && sw("搜索增强", "Search grounding", params.grounding ?? false, pSet("grounding"))}
+      {(fmt === "jpeg" || fmt === "webp") && num(t("压缩质量（%）", "Compression quality (%)"), params.outputCompression ?? 100, pSet("outputCompression"), 0)}
+      {fmt === "gif" && (
+        <div className="kulo-form-grid">
+          {num(t("帧数", "Frames"), params.frameCount ?? 9, pSet("frameCount"), 2, 16)}
+          {num(t("帧间隔（毫秒）", "Frame duration (ms)"), params.frameDurationMs ?? 200, pSet("frameDurationMs"), 20, 655350, 10)}
+        </div>
+      )}
+      {fmt === "svg" && (
+        <>
+          {txt(t("矢量创作模型（可选）", "SVG author model (optional)"), params.svgModel ?? "", (m) => updP({ svgModel: m || undefined, ...(m ? {} : { svgReasoning: undefined }) }))}
+          {params.svgModel && opt(t("矢量思考强度", "SVG reasoning"), params.svgReasoning, ["none", "minimal", "low", "medium", "high", "xhigh", "max"], pSet("svgReasoning"))}
+        </>
+      )}
+      {(profile.parameters ?? []).map(customField)}
+      {json("能力与参数声明（JSON）", "Capability and parameter schema (JSON)", "profile", profile, (pr) => patch({ imageProfile: valProfile(pr) }))}
+    </FoldSection>
   );
 
   return (
@@ -312,11 +326,11 @@ export function ImageCapabilityFields(p: {
           </ListBox>
         </ComboBox.Popover>
       </ComboBox>
-      {txt("显示名称", "Display name", cfg.name, cSet("name"), { required: true })}
+      {txt(t("显示名称", "Display name"), cfg.name, cSet("name"), { required: true })}
       {src === "api" && (
         <>
-          {txt("接口地址", "API URL", cfg.baseUrl ?? "", cSet("baseUrl"), { type: "url", required: true })}
-          {cfg.customAdapter?.auth.type !== "none" && txt("API Key", "API Key", p.apiKey, p.onApiKeyChange, {
+          {txt(t("接口地址", "API URL"), cfg.baseUrl ?? "", cSet("baseUrl"), { type: "url", required: true })}
+          {cfg.customAdapter?.auth.type !== "none" && txt("API Key", p.apiKey, p.onApiKeyChange, {
             type: "password", placeholder: p.canKeepSavedKey ? t("留空保留已保存的密钥", "Leave blank to keep the saved key") : t("输入 API Key", "Enter an API key"),
           })}
         </>
@@ -325,16 +339,13 @@ export function ImageCapabilityFields(p: {
         const pr = getPreset(ad, cfg.modelId);
         patch({
           adapter: ad, defaults: pr?.defaults ?? {},
-          imageProfile: pr?.profile ?? cfg.imageProfile ?? (ad === "custom-image" ? cloneJson(FALLBACK_PROFILE) : undefined),
-          customAdapter: ad === "custom-image" ? cfg.customAdapter ?? cloneJson(CUSTOM_ADAPTER) : undefined,
+          imageProfile: pr?.profile ?? cfg.imageProfile ?? (ad === "custom-image" ? structuredClone(FALLBACK_PROFILE) : undefined),
+          customAdapter: ad === "custom-image" ? cfg.customAdapter ?? structuredClone(CUSTOM_ADAPTER) : undefined,
         });
       })}
       {(isCustom || !hit) && grp("模型能力", "Model capabilities", (
         <>
-          <ImageCheckGroup
-            label={t("输出格式", "Output formats")} value={(profile ?? FALLBACK_PROFILE).formats}
-            items={FORMAT_ITEMS} variant="primary" disabled={disabled} onChange={(formats) => updProf({ formats }, true)}
-          />
+          <CheckGroup label={t("输出格式", "Output formats")} value={(profile ?? FALLBACK_PROFILE).formats} items={FORMAT_ITEMS} variant="primary" disabled={disabled} onChange={(formats) => updProf({ formats }, true)} />
           {sw("支持图片编辑", "Supports image editing", profile?.supportsEdit ?? false, (supportsEdit) => updProf({ supportsEdit }))}
           {num(t("参考图上限", "Reference image limit"), profile?.maxReferences ?? 0, (n) => updProf({ maxReferences: n ?? 0 }), 0, 16)}
         </>
@@ -344,8 +355,8 @@ export function ImageCapabilityFields(p: {
           <div className="kulo-form-grid">
             {sel("输出格式", "Output format", fmt ?? profile.formats[0] ?? "png", profile.formats.map((f) => ({ value: f, label: f.toUpperCase() })), pSet("format"))}
             {num(t("图片数量", "Image count"), params.count ?? 1, pSet("count"), 1, singleOut ? 1 : cfg.maxOutputs ?? 1)}
-            {!!profile.aspectRatios?.length && opt("画面比例", "Aspect ratio", params.aspectRatio, profile.aspectRatios!.map(autoOpt), pSet("aspectRatio"), "跟随任务", "Follow task")}
-            {!!profile.sizes?.length && txt("图片尺寸", "Image size", params.size ?? "", (s) => updP({ size: s || undefined }), { placeholder: profile.sizes!.join(" / ") })}
+            {!!profile.aspectRatios?.length && opt(t("画面比例", "Aspect ratio"), params.aspectRatio, profile.aspectRatios!.map(autoOpt), pSet("aspectRatio"), t("跟随任务", "Follow task"))}
+            {!!profile.sizes?.length && txt(t("图片尺寸", "Image size"), params.size ?? "", (s) => updP({ size: s || undefined }), { placeholder: profile.sizes!.join(" / ") })}
             {!!profile.qualities?.length && sel("渲染质量", "Rendering quality", params.quality ?? "auto", profile.qualities!.map(autoOpt), pSet("quality"))}
             {profile.supportsTransparency && sel("背景", "Background", params.background ?? "auto", biOpts(BG_OPTS), pSet("background"))}
           </div>
@@ -357,10 +368,10 @@ export function ImageCapabilityFields(p: {
         <>
           {USAGE_SW.map(([k, z, e, def]) => sw(z, e, cfg[k] ?? def, cSet(k)))}
           {num(t("单次图片上限", "Maximum images per job"), cfg.maxOutputs ?? 1, (n) => patch({ maxOutputs: n ?? 1 }), 1, 8)}
-          {txt("适用任务", "Preferred tasks", cfg.routing?.useCases?.join("、") ?? "", (v) => routing({ useCases: splitTags(v) }), {
+          {txt(t("适用任务", "Preferred tasks"), cfg.routing?.useCases?.join("、") ?? "", (v) => routing({ useCases: splitTags(v) }), {
             placeholder: t("产品图、文字排版、快速草稿", "Product images, typography, quick drafts"),
           })}
-          {txt("调用偏好", "Model selection guidance", cfg.routing?.instructions ?? "", (instructions) => routing({ instructions }), { multiline: true })}
+          {txt(t("调用偏好", "Model selection guidance"), cfg.routing?.instructions ?? "", (instructions) => routing({ instructions }), { multiline: true })}
         </>
       ))}
     </div>
@@ -390,7 +401,7 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
   const act = useAct();
   const m = act.mounted;
   const inc = ws.imageSetup?.draft;
-  const [cfg, setCfg] = useState(() => cloneJson(initial.config));
+  const [cfg, setCfg] = useState(() => structuredClone(initial.config));
   const [apiKey, setApiKey] = useState("");
   const [sync, setSync] = useState(IDLE_SYNC);
   const [invalid, setInvalid] = useState<Set<string>>(new Set());
@@ -410,7 +421,7 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
   const putDraft = (config: ImgCfg, expectedRevision: number) => api.updateImageDraft({ clientId: cid, config, expectedRevision });
   const adoptDraft = (next: Draft) => {
     st.shared = next;
-    st.cur = cloneJson(next.config);
+    st.cur = structuredClone(next.config);
     setCfg(st.cur);
     act.setError(undefined);
   };
@@ -436,7 +447,7 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
       try {
         while (st.per < st.loc) {
           const v = st.loc;
-          st.shared = await putDraft(cloneJson(st.cur), st.shared.revision);
+          st.shared = await putDraft(structuredClone(st.cur), st.shared.revision);
           st.per = v;
         }
         if (m.current) {
@@ -446,7 +457,7 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
         return st.shared;
       } catch (c) {
         if (m.current) {
-          act.setError(imageActionError(c));
+          act.setError(actErr(c));
           if (is409(c)) patchSync({ conflict: true });
         }
         throw c;
@@ -470,14 +481,10 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
     void act.run(kind, fn, {
       keepError: kind !== "save",
       onError: (_, c) => {
-        act.setError(secret ? safeSetupInputError(c, secret) : imageActionError(c));
+        act.setError(secret ? safeSetupInputError(c, secret) : actErr(c));
         if (kind === "save" && is409(c)) patchSync({ conflict: true });
       },
     });
-  const closeInput = () => {
-    setSavedInput(undefined);
-    onClose?.();
-  };
   const save = () => {
     if (noSave) return;
     runBusy("save", async () => {
@@ -485,7 +492,7 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
       validateBeforeSave(st.cur, apiKey, keepKey);
       if (hasKey && st.cur.credentialProviderId !== null) update({ ...st.cur, credentialProviderId: null });
       const draft = await flush();
-      const res = await api.saveImageDraft({ clientId: cid, expectedRevision: draft.revision, commandId: imageCommandId("save") });
+      const res = await api.saveImageDraft({ clientId: cid, expectedRevision: draft.revision, commandId: genId("image-save") });
       if (m.current) setSavedInput(res.input);
       if (res.input && hasKey) await api.submitCapabilityInput(res.input.id, { clientId: cid, secret: apiKey });
       if (!m.current) return;
@@ -494,24 +501,18 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
       finish(false, done);
     }, apiKey);
   };
-  const cancel = () => {
-    if (blocked) return;
-    runBusy("cancel", async () => {
-      if (st.fly) await st.fly.catch(() => undefined);
-      if (hasDraft) await api.deleteImageDraft(cid, st.shared.revision);
-      if (m.current) finish(true, true);
-    });
-  };
-  const reload = () => {
-    if (blocked || !inc || !hasDraft) return;
-    runBusy("reload", async () => {
-      const next = modelChanged ? await putDraft(reloadImageDraftConfiguration(ws, inc), inc.revision) : inc;
-      st.per = ++st.loc;
-      adoptDraft(next);
-      setInvalid(new Set());
-      finish(true);
-    });
-  };
+  const cancel = () => !blocked && runBusy("cancel", async () => {
+    if (st.fly) await st.fly.catch(() => undefined);
+    if (hasDraft) await api.deleteImageDraft(cid, st.shared.revision);
+    if (m.current) finish(true, true);
+  });
+  const reload = () => !blocked && inc && hasDraft && runBusy("reload", async () => {
+    const next = modelChanged ? await putDraft(reloadImageDraftConfiguration(ws, inc), inc.revision) : inc;
+    st.per = ++st.loc;
+    adoptDraft(next);
+    setInvalid(new Set());
+    finish(true);
+  });
   if (!hasDraft && !act.busy && !sync.syncing && !savedInput && !sync.dirty && !sync.conflict) return null;
   const heading = initial.config.id ? t("编辑图像模型", "Edit image model") : t("添加图像模型", "Add image model");
 
@@ -525,20 +526,28 @@ export function SharedImageCapabilityEditor({ workspace: ws, clientId: cid, conn
         <ImageCapabilityFields
           config={cfg} apiKey={apiKey} canKeepSavedKey={keepKey} providers={ws.imageSetup?.providers ?? []}
           disabled={blocked || !!savedInput} onChange={update} onApiKeyChange={setApiKey}
-          onValidityChange={(ok, f = "source") => toggleSet(setInvalid, f, !ok)}
+          onValidityChange={(ok, f = "source") => toggleSetItem(setInvalid, f, !ok)}
         />
         {act.error && <Note tone="danger" alert>{act.error}</Note>}
         {!hasDraft && !act.busy && !savedInput && <Note tone="warning">{t("草稿已在其他位置保存或取消，当前未同步输入已保留。", "The draft was saved or cancelled elsewhere. Your unsynced input is preserved.")}</Note>}
         {sync.conflict && (
-          <ConflictRow
-            text={t("配置已在其他位置更新，当前输入已保留。", "Settings changed elsewhere. Your input is preserved.")}
-            action={hasDraft && btn(
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Note tone="warning">{t("配置已在其他位置更新，当前输入已保留。", "Settings changed elsewhere. Your input is preserved.")}</Note>
+            {hasDraft && btn(
               modelChanged ? t("载入最新模型配置", "Load latest model settings") : t("载入最新草稿", "Load latest draft"),
               reload, { variant: "secondary", isDisabled: blocked, isPending: act.busy === "reload" },
             )}
+          </div>
+        )}
+        {savedInput && (
+          <CapabilitySetupInputs
+            inputs={[savedInput]} clientId={cid} connected={connected} envs={[]} onChanged={onChanged}
+            onCompleted={() => {
+              setSavedInput(undefined);
+              onClose?.();
+            }}
           />
         )}
-        {savedInput && <CapabilitySetupInputs inputs={[savedInput]} clientId={cid} connected={connected} envs={[]} onChanged={onChanged} onCompleted={closeInput} />}
       </Card.Content>
       <Card.Footer className="justify-end gap-2">
         <Button variant="tertiary" isDisabled={blocked} onPress={() => (savedInput ? onClose?.() : cancel())}>{savedInput ? t("关闭", "Close") : t("取消", "Cancel")}</Button>

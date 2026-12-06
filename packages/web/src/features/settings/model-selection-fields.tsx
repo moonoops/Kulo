@@ -1,5 +1,5 @@
 import type { ReactNode, Ref } from "react";
-import { Button, Card, ComboBox, Disclosure, Dropdown, Input, Label, ListBox, Popover, Select, Tabs, TextField } from "@heroui/react";
+import { Button, Card, ComboBox, Disclosure, Dropdown, Input, Label, ListBox, Popover, Select, Separator, Tabs } from "@heroui/react";
 import type { ProviderModelItem, ThinkingEffort } from "@kulo/protocol";
 import { RoleAvatar } from "../../components/role-avatar";
 import { SelectField } from "../../components/ui-primitives";
@@ -33,11 +33,12 @@ export const HelpTip = ({ label, text, inSwitch = false }: { label: string; text
 
 export function TabStrip<T extends string>({
   ariaLabel, selectedKey, defaultSelectedKey, onChange, items, size = "md",
-  rootClass = "min-w-0", panelClass = "pt-3", forceMount = false,
+  rootClass = "min-w-0", panelClass = "pt-3", forceMount = false, beforePanels, children,
 }: {
   ariaLabel: string; selectedKey?: T; defaultSelectedKey?: T; onChange?: (k: T) => void;
-  items: ReadonlyArray<{ id: T; label: ReactNode; content?: ReactNode }>;
+  items: ReadonlyArray<{ id: T; label: ReactNode; content?: ReactNode; disabled?: boolean }>;
   size?: "xs" | "sm" | "md"; rootClass?: string; panelClass?: string; forceMount?: boolean;
+  beforePanels?: ReactNode; children?: ReactNode;
 }) {
   return (
     <Tabs
@@ -48,7 +49,7 @@ export function TabStrip<T extends string>({
         <Tabs.List aria-label={ariaLabel} className="w-max">
           {items.map((i) => (
             <Tabs.Tab
-              key={i.id} id={i.id}
+              key={i.id} id={i.id} isDisabled={i.disabled}
               className={size === "xs"
                 ? "w-auto shrink-0 whitespace-nowrap px-2.5 text-xs"
                 : size === "sm"
@@ -60,43 +61,31 @@ export function TabStrip<T extends string>({
           ))}
         </Tabs.List>
       </Tabs.ListContainer>
+      {beforePanels}
       {items.map((i) => i.content !== undefined && (
         <Tabs.Panel key={i.id} id={i.id} shouldForceMount={forceMount || undefined} className={panelClass}>{i.content}</Tabs.Panel>
       ))}
+      {children}
     </Tabs>
   );
 }
 
-export const FieldInput = ({
-  label, value, onChange, variant = "primary", disabled = false, required, placeholder,
-  type, code, mutedLabel, inputRef, maxLength, pattern, onEnter,
-}: {
-  label: string; value: string; onChange: (v: string) => void; variant?: "primary" | "secondary";
-  disabled?: boolean; required?: boolean; placeholder?: string; type?: "url"; code?: boolean;
-  mutedLabel?: boolean; inputRef?: Ref<HTMLInputElement>; maxLength?: number; pattern?: string; onEnter?: () => void;
-}) => (
-  <TextField
-    className="kulo-form-field" variant={variant === "primary" ? "primary" : "secondary"}
-    type={type} isRequired={required} value={value} onChange={onChange} isDisabled={disabled} fullWidth
-  >
-    <Label className={mutedLabel ? "text-sm font-medium text-muted" : "text-sm text-foreground"}>{label}</Label>
-    <Input
-      ref={inputRef} placeholder={placeholder} maxLength={maxLength} pattern={pattern}
-      autoComplete={code || type === "url" ? "off" : undefined} spellCheck={code || type === "url" ? false : undefined}
-      onKeyDown={onEnter ? (e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); onEnter(); } } : undefined}
-    />
-  </TextField>
-);
-
-export const ActionMenu = ({ ariaLabel, trigger, items, onAction }: {
-  ariaLabel: string; trigger?: ReactNode;
-  items: ReadonlyArray<{ id: string; label: string; disabled?: boolean }>; onAction: (id: string) => void;
+export const ActionMenu = ({ ariaLabel, trigger, items, onAction, disabled, icon = "more-vert" }: {
+  ariaLabel: string; trigger?: ReactNode; disabled?: boolean; icon?: "more" | "more-vert";
+  items: ReadonlyArray<{ id: string; label: string; disabled?: boolean; separatorBefore?: boolean }>; onAction: (id: string) => void;
 }) => (
   <Dropdown>
-    {trigger ?? <Button isIconOnly size="sm" variant="ghost" aria-label={ariaLabel}><KuloIcon name="more-vert" size={18} /></Button>}
+    {trigger ?? (
+      <Button isIconOnly size="sm" variant="ghost" aria-label={ariaLabel} isDisabled={disabled}>
+        <KuloIcon name={icon} size={18} />
+      </Button>
+    )}
     <Dropdown.Popover placement="bottom end">
       <Dropdown.Menu aria-label={ariaLabel} onAction={(k) => onAction(String(k))}>
-        {items.map((i) => <Dropdown.Item key={i.id} id={i.id} textValue={i.label} isDisabled={i.disabled}><Label>{i.label}</Label></Dropdown.Item>)}
+        {items.flatMap((i) => [
+          ...(i.separatorBefore ? [<Separator key={`sep-${i.id}`} />] : []),
+          <Dropdown.Item key={i.id} id={i.id} textValue={i.label} isDisabled={i.disabled}><Label>{i.label}</Label></Dropdown.Item>,
+        ])}
       </Dropdown.Menu>
     </Dropdown.Popover>
   </Dropdown>
@@ -207,20 +196,29 @@ export function ModelSelectionFields({
 
   return (
     <>
-      <ProviderSelect ariaLabel={t(`${prefix}供应商`, `${prefix}provider`)} layout={layout}
+      <ProviderSelect
+        ariaLabel={t(`${prefix}供应商`, `${prefix}provider`)} layout={layout}
         placeholder={isLoading ? t("加载中…", "Loading…") : t("未选择", "Not selected")}
         value={group ? providerId : null} fallbackText={providerId ? unavailable : undefined} isDisabled={isDisabled || isLoading}
         options={[{ value: UNSELECTED, label: t("未选择", "Not selected") }, ...groups.map((i) => ({ value: i.providerId, label: i.label }))]}
-        onChange={(k) => { const next = k === UNSELECTED || k === null ? "" : k; if (next !== providerId) onProviderChange(next); }} />
-      <ModelComboBox providerKey={providerId} ariaLabel={t(`${prefix}模型`, `${prefix}model`)}
+        onChange={(k) => {
+          const next = k === UNSELECTED || k === null ? "" : k;
+          if (next !== providerId) onProviderChange(next);
+        }}
+      />
+      <ModelComboBox
+        providerKey={providerId} ariaLabel={t(`${prefix}模型`, `${prefix}model`)}
         triggerLabel={t(`展开${prefix}模型列表`, `Open ${prefix}model list`)} models={models}
         selectedId={model?.id ?? null} activeId={modelId} placeholder={placeholder} layout={layout}
-        isDisabled={isDisabled || !group || !models.length} onSelect={(id) => { if (id !== modelId) onModelChange(id); }} />
-      <SelectField label={t("思考强度", "Thinking effort")} ariaLabel={t(`${prefix}思考强度`, `${prefix}thinking effort`)}
+        isDisabled={isDisabled || !group || !models.length} onSelect={(id) => { if (id !== modelId) onModelChange(id); }}
+      />
+      <SelectField
+        label={t("思考强度", "Thinking effort")} ariaLabel={t(`${prefix}思考强度`, `${prefix}thinking effort`)}
         placeholder={t("未选择", "Not selected")} layout={layout} choice={layout !== "form"} variant="secondary"
         value={group && model && efforts.some((i) => i.value === thinkingLevel) ? thinkingLevel : null}
         options={efforts} isDisabled={isDisabled || !group || !model || efforts.length <= 1}
-        onChange={(next) => { if (next !== thinkingLevel) onThinkingChange(next); }} />
+        onChange={(next) => { if (next !== thinkingLevel) onThinkingChange(next); }}
+      />
     </>
   );
 }

@@ -1,23 +1,23 @@
-import { useEffect, useRef, useState, type Key, type ReactNode } from "react";
-import { Button, Card, Chip, Dropdown, Label, Popover, Separator, Skeleton, Switch, TextArea, TextField, toast } from "@heroui/react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Button, Card, Chip, Popover, Skeleton, Switch, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { DeviceTypeIcon, WatchConnectionBadge, deviceDisplayKind } from "../../components/device-identity";
-import { AppModal, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FormField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { useWorkspaceSnapshot } from "../../lib/async-hooks";
+import { useKeyedAction, useWorkspaceSnapshot } from "../../lib/async-hooks";
 import { AddDeviceModal } from "./add-device-modal";
 import { ApnsPushSection } from "./apns-push-section";
-import { deviceAddresses } from "./device-addresses";
-import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
+import { deviceAddresses, deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
+import { ActionMenu } from "./model-selection-fields";
 import { PublicAccessModal, publicAccessBadge } from "./public-access-modal";
 import { PushChannelsSection } from "./push-channels-section";
 import type { SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 import { SettingsSection } from "./settings-layout";
-import { actionBtn, focusLater, FormField, modalFooter, onSubmitForm, statusChip, useKeyedAction } from "./settings-shared-utils";
+import { actionBtn, focusLater, modalFooter, onSubmitForm, statusChip } from "./settings-shared-utils";
 import "./device-interconnection.css";
 
 const OS_NAMES: Record<string, string> = {
@@ -52,10 +52,8 @@ function DeviceAddresses({ device }: { device: P.InterconnectedDevice }) {
         {preview.map((a) => <code className="break-words text-xs text-muted" key={a}>{a}</code>)}
       </div>
       <Popover>
-        <Button
-          size="sm" variant="ghost" className="ml-auto px-2 text-sm"
-          aria-label={t(`查看${device.name}的全部 ${n} 个 IP 地址`, `View all ${n} IP addresses for ${device.name}`)}
-        >
+        <Button size="sm" variant="ghost" className="ml-auto px-2 text-sm"
+          aria-label={t(`查看${device.name}的全部 ${n} 个 IP 地址`, `View all ${n} IP addresses for ${device.name}`)}>
           {n > 2 ? t(`全部 ${n} 个`, `All ${n}`) : t("查看地址", "View addresses")}
           <KuloIcon name="chevron-down" size={14} />
         </Button>
@@ -132,23 +130,21 @@ function JoinDeviceModal({ open, onClose, onJoined }: { open: boolean; onClose: 
         </>
       }
     >
-      <form id="kulo-device-join" className="kulo-form-stack" onSubmit={onSubmitForm(() => submit(force))}>
-        <TextField
-          className="kulo-form-field" variant="secondary" fullWidth isRequired isReadOnly={busy}
-          value={input} onChange={(v) => upd({ input: v, force: false, error: undefined })}
-        >
-          <Label>{t("接入命令", "Connection command")}</Label>
-          <TextArea
-            ref={areaRef} className="scrollbar resize-y" rows={4} autoFocus autoCapitalize="off" autoCorrect="off" spellCheck={false}
-            placeholder="curl -fsSL 'http://192.168.1.10:7788/connect/install.sh' | sh -s -- ..."
-            onKeyDown={(e) => {
-              if (!e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                e.preventDefault();
-                void submit(force);
-              }
-            }}
-          />
-        </TextField>
+      <form
+        id="kulo-device-join" className="kulo-form-stack" onSubmit={onSubmitForm(() => submit(force))}
+        onKeyDown={(e) => {
+          if (!e.nativeEvent.isComposing && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            void submit(force);
+          }
+        }}
+      >
+        <FormField
+          label={t("接入命令", "Connection command")} multiline rows={4} code autoFocus isRequired isReadOnly={busy}
+          textAreaRef={areaRef} inputClassName="resize-y" value={input}
+          placeholder="curl -fsSL 'http://192.168.1.10:7788/connect/install.sh' | sh -s -- ..."
+          onChange={(v) => upd({ input: v, force: false, error: undefined })}
+        />
         {error && <StatusAlert status={force ? "warning" : "danger"} title={error} />}
       </form>
     </AppModal>
@@ -173,13 +169,15 @@ function DeviceCard({ d, view, busy, onAction, onPromote }: {
   const pubSt = d.publicAccess?.enabled && (primary || online) ? d.publicAccessStatus : undefined;
   const badge = publicAccessBadge(pubSt, primary);
   const syncSt = standby && !view.hubError ? d.syncStatus?.state : undefined;
-  const items = [
-    canManage && ["rename", t("重命名", "Rename")],
-    canPublic && ["public-access", primary ? t("公网直连设置", "Public connection settings") : t("公网中继设置", "Public relay settings")],
-    !primary && !standby && canStandby && online && d.warmStandbyCapable && ["set-standby", t("设为备用主机", "Set as standby host")],
-    standby && canStandby && online && ["handover", t("切换为主机", "Switch to host")],
-    standby && canStandby && ["unset-standby", t("取消备用主机", "Remove standby role")],
-  ].filter((x): x is [string, string] => Boolean(x));
+  const baseItems: Array<{ id: string; label: string; separatorBefore?: boolean }> = [
+    ...(canManage ? [{ id: "rename", label: t("重命名", "Rename") }] : []),
+    ...(canPublic ? [{ id: "public-access", label: primary ? t("公网直连设置", "Public connection settings") : t("公网中继设置", "Public relay settings") }] : []),
+    ...(!primary && !standby && canStandby && online && d.warmStandbyCapable ? [{ id: "set-standby", label: t("设为备用主机", "Set as standby host") }] : []),
+    ...(standby && canStandby && online ? [{ id: "handover", label: t("切换为主机", "Switch to host") }] : []),
+    ...(standby && canStandby ? [{ id: "unset-standby", label: t("取消备用主机", "Remove standby role") }] : []),
+  ];
+  const menuItems = baseItems.length && !primary && canManage
+    ? [...baseItems, { id: "remove", label: t("移除设备", "Remove device"), separatorBefore: true }] : baseItems;
   const mem = deviceMemory(d);
   const specs = [
     [t("系统", "System"), deviceSystem(d)],
@@ -191,23 +189,15 @@ function DeviceCard({ d, view, busy, onAction, onPromote }: {
       "col-span-full",
     ],
   ].filter((x): x is string[] => Boolean(x));
-  const actionsLabel = t(`${d.name}操作`, `Actions for ${d.name}`);
-  const remLabel = t("移除设备", "Remove device");
 
   return (
-    <Card
-      className="kulo-device-card min-w-0 gap-4 rounded-(--kulo-card-radius) border border-(--kulo-card-edge) p-4 shadow-none"
-      variant="secondary" role="listitem" aria-label={d.name}
-    >
+    <Card className="kulo-device-card min-w-0 gap-4 rounded-(--kulo-card-radius) border border-(--kulo-card-edge) p-4 shadow-none" variant="secondary" role="listitem" aria-label={d.name}>
       <Card.Header className="flex flex-col gap-3">
         <div className="flex min-h-6 items-center justify-between gap-3 text-xs text-muted">
           <span>{d.id === view.currentDeviceId ? `${role} · ${t("本机", "This device")}` : role}</span>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
             {syncSt && syncChip(syncSt)}
-            <Chip
-              className="gap-1 px-2 whitespace-nowrap" size="sm" variant="soft"
-              color={online ? "success" : d.status === "pending" ? "warning" : "default"}
-            >
+            <Chip className="gap-1 px-2 whitespace-nowrap" size="sm" variant="soft" color={online ? "success" : d.status === "pending" ? "warning" : "default"}>
               <span className="size-[5px] shrink-0 rounded-full bg-current" aria-hidden="true" />
               <Chip.Label>{statusLabel(d.status)}</Chip.Label>
             </Chip>
@@ -222,19 +212,8 @@ function DeviceCard({ d, view, busy, onAction, onPromote }: {
           <Card.Title className="kulo-device-card-name" title={d.name}>{d.name}</Card.Title>
           <div className="flex items-center gap-1">
             {onPromote && actionBtn(t("切为主机", "Switch to host"), onPromote, { variant: "primary", isDisabled: busy })}
-            {items.length > 0 && (
-              <Dropdown>
-                <Button size="sm" isIconOnly variant="ghost" isDisabled={busy || Boolean(view.hubError)} aria-label={actionsLabel}>
-                  <KuloIcon name="more" size={18} />
-                </Button>
-                <Dropdown.Popover placement="bottom end">
-                  <Dropdown.Menu aria-label={actionsLabel} onAction={(k: Key) => onAction(String(k))}>
-                    {items.map(([id, label]) => <Dropdown.Item key={id} id={id} textValue={label}><Label>{label}</Label></Dropdown.Item>)}
-                    {!primary && canManage && <Separator />}
-                    {!primary && canManage && <Dropdown.Item id="remove" textValue={remLabel}><Label>{remLabel}</Label></Dropdown.Item>}
-                  </Dropdown.Menu>
-                </Dropdown.Popover>
-              </Dropdown>
+            {menuItems.length > 0 && (
+              <ActionMenu ariaLabel={t(`${d.name}操作`, `Actions for ${d.name}`)} icon="more" disabled={busy || Boolean(view.hubError)} items={menuItems} onAction={onAction} />
             )}
           </div>
         </div>
@@ -381,12 +360,7 @@ export function MachinesModule({
       handover: () => onRequestHandover?.(d.id, d.name),
       remove: () => setDlg({ kind: "remove", device: d }),
     };
-    return (
-      <DeviceCard
-        key={d.id} d={d} view={view!} busy={busy} onAction={(k) => acts[k]?.()}
-        onPromote={canProm ? () => onPromoteCandidate!(cand!) : undefined}
-      />
-    );
+    return <DeviceCard key={d.id} d={d} view={view!} busy={busy} onAction={(k) => acts[k]?.()} onPromote={canProm ? () => onPromoteCandidate!(cand!) : undefined} />;
   };
   const gridSec = (title: string, label: string, body: ReactNode) => (
     <SettingsSection title={title}><div className="kulo-device-grid" role="list" aria-label={label}>{body}</div></SettingsSection>
@@ -444,10 +418,7 @@ export function MachinesModule({
             <div className="flex shrink-0 items-center gap-3">
               {view.role === "hub" && view.canSwitchRole && roleBtn(t("接入现有主机", "Join host"), "join")}
               {view.role === "joined" && view.canSwitchRole ? roleBtn(t("断开连接", "Disconnect"), "leave") : (
-                <Switch
-                  aria-label={t("启用设备互联", "Enable device connections")}
-                  isSelected={view.enabled} isDisabled={busy || view.role === "joined"} onChange={(v) => void setEnabled(v)}
-                >
+                <Switch aria-label={t("启用设备互联", "Enable device connections")} isSelected={view.enabled} isDisabled={busy || view.role === "joined"} onChange={(v) => void setEnabled(v)}>
                   <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
                 </Switch>
               )}
@@ -458,10 +429,7 @@ export function MachinesModule({
             <>
               {remotes.map(renderCard)}
               {canShowHost && (
-                <Card
-                  className="min-w-0 min-h-[180px] rounded-(--kulo-card-radius) border border-dashed border-border p-4 shadow-none"
-                  variant="transparent" role="listitem" aria-label={t("添加设备", "Add device")}
-                >
+                <Card className="min-w-0 min-h-[180px] rounded-(--kulo-card-radius) border border-dashed border-border p-4 shadow-none" variant="transparent" role="listitem" aria-label={t("添加设备", "Add device")}>
                   <Card.Content className="flex flex-col items-center justify-center gap-3">
                     <div className="text-muted"><KuloIcon name="devices" size={26} /></div>
                     {remotes.length === 0 && <p className="text-sm text-muted">{t("尚未添加设备", "No devices added")}</p>}
@@ -487,18 +455,13 @@ export function MachinesModule({
             await reloadAfter();
             await onRoleChanged?.();
           }} />
-          {view.canManagePublicAccess && pubDev && (
-            <PublicAccessModal key={pubDev.id} device={pubDev} view={view} onClose={closeDlg} onSaved={applyFresh} />
-          )}
+          {view.canManagePublicAccess && pubDev && <PublicAccessModal key={pubDev.id} device={pubDev} view={view} onClose={closeDlg} onSaved={applyFresh} />}
         </>
       )}
       <AppModal
         open={renameOpen} onClose={closeDlg} busy={busy} size="sm" title={`${t("重命名", "Rename ")}${renameKind}`}
         ariaLabel={t(`重命名${renameKind}`, `Rename ${renameKind}`)} closeLabel={t(`关闭重命名${renameKind}`, `Close rename ${renameKind}`)}
-        footer={modalFooter({
-          formId: "kulo-device-rename", confirmLabel: t("保存", "Save"), busy, pending: busy,
-          confirmDisabled: !renameOpen || !dlg.name.trim() || busy, onCancel: closeDlg,
-        })}
+        footer={modalFooter({ formId: "kulo-device-rename", confirmLabel: t("保存", "Save"), busy, pending: busy, confirmDisabled: !renameOpen || !dlg.name.trim() || busy, onCancel: closeDlg })}
       >
         <form id="kulo-device-rename" className="kulo-form-stack" onSubmit={onSubmitForm(renameDevice)} onKeyDown={guardImeEnter}>
           <FormField
@@ -510,12 +473,12 @@ export function MachinesModule({
       </AppModal>
       <ConfirmDialog
         open={Boolean(confirm)} title={copy[0]} confirmLabel={copy[2]} isPending={busy} onCancel={closeDlg} onConfirm={copy[3]}
-        description={(
+        description={
           <div className="flex flex-col gap-3">
             <p>{copy[1]}</p>
             {confirm?.error && <p role="alert" className="text-danger">{confirm.error}</p>}
           </div>
-        )}
+        }
       />
     </div>
   );

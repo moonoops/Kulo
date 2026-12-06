@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { Button, Card, Spinner } from "@heroui/react";
+import { Button, Card } from "@heroui/react";
 import { redactSensitiveText } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
-import { AppModal, SelectField, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError } from "../../lib/async-hooks";
+import { formatRedactedError, useKeyedAction } from "../../lib/async-hooks";
 import { openNativeAppPermissionSettings } from "../system-permissions/system-permissions";
 import {
   buildCheckedSaveRequest, clearConnectionDraftSecrets, connectionKindLabel, createConnectionDraft,
-  CredentialFormFields, FormField, nativePermissionPromptMessage, safeConnectionInputError,
-  switchDraftKind, useDraftFields,
+  CredentialFormFields, nativePermissionPromptMessage, safeConnectionInputError, switchDraftKind, useDraftFields,
 } from "./connection-setup-inputs";
+import { loadingRow, modalFooter, Note, onSubmitForm } from "./settings-shared-utils";
 
 export type ConnectionFollowupState =
   | { phase: "checking" }
@@ -54,7 +54,7 @@ export function ConnectionFollowupBody(p: { state: ConnectionFollowupState; perm
   const { state: s } = p;
   return (
     <div ref={p.statusRef} tabIndex={-1} className="min-w-0 space-y-3 rounded-lg text-xs outline-offset-4">
-      {s.phase === "checking" && <span className="flex items-center gap-2 text-muted" role="status"><Spinner size="sm" />{t("正在连接…", "Connecting…")}</span>}
+      {s.phase === "checking" && loadingRow(t("正在连接…", "Connecting…"))}
       {s.phase === "trust" && (
         <div className="space-y-2">
           {s.hostMismatch
@@ -76,8 +76,8 @@ export function ConnectionFollowupBody(p: { state: ConnectionFollowupState; perm
         <div className="space-y-2">
           {s.hostMismatch
             ? <StatusAlert status="danger" title={t("服务器指纹校验未通过", "Host key verification failed")}><span className="break-words">{s.error}</span></StatusAlert>
-            : <p className="break-words text-danger" role="alert">{s.error}</p>}
-          {p.permissionNotice && <p className="break-words text-xs text-muted" role="status">{p.permissionNotice}</p>}
+            : <Note tone="danger" alert>{s.error}</Note>}
+          {p.permissionNotice && <Note>{p.permissionNotice}</Note>}
         </div>
       )}
       {s.phase === "ready" && <p className="text-sm text-foreground" role="status">{t("连接已就绪", "Connection ready")}</p>}
@@ -90,7 +90,8 @@ export function ConnectionFollowupActions(p: {
   openingSettings: boolean; onClose: () => void; onCheck: (o?: ConnectionFollowupCheckOptions) => void; onOpenLocalNetwork: () => void;
 }) {
   useI18n();
-  const { state: s } = p, canAct = p.connected && p.available;
+  const { state: s } = p;
+  const canAct = p.connected && p.available;
   return (
     <>
       <Button size="sm" variant="tertiary" isDisabled={s.phase === "checking" || p.openingSettings} onPress={p.onClose}>{s.phase === "ready" ? t("完成", "Done") : t("关闭", "Close")}</Button>
@@ -119,21 +120,26 @@ interface FollowupProps {
 function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolean }) {
   useI18n();
   const [state, setState] = useState<ConnectionFollowupState>({ phase: "checking" });
-  const [opening, setOpening] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const gen = useRef(0), statusRef = useRef<HTMLDivElement>(null), changedRef = useRef(p.onChanged);
+  const net = useKeyedAction();
+  const gen = useRef(0);
+  const statusRef = useRef<HTMLDivElement>(null);
+  const changedRef = useRef(p.onChanged);
   changedRef.current = p.onChanged;
 
   const check = async (opts?: string | ConnectionFollowupCheckOptions) => {
     const id = ++gen.current;
     setNotice(null);
     if (!p.connected || !p.available) {
-      return setState({ phase: "error", error: !p.connected ? t("与中枢连接已断开。", "Disconnected from the hub.") : t("本地凭据库暂不可用。", "The local credential vault is unavailable.") });
+      setState({ phase: "error", error: !p.connected ? t("与中枢连接已断开。", "Disconnected from the hub.") : t("本地凭据库暂不可用。", "The local credential vault is unavailable.") });
+      return;
     }
     setState({ phase: "checking" });
     try {
       const next = await checkConnectionFollowup(p.connection.id, opts);
-      if (gen.current === id) { setState(next); changedRef.current(); }
+      if (gen.current !== id) return;
+      setState(next);
+      changedRef.current();
     } catch (cause) {
       if (gen.current !== id) return;
       const raw = cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string" ? cause.code : "";
@@ -143,22 +149,25 @@ function FollowupView(p: FollowupProps & { mode: "card" | "modal"; open?: boolea
     }
   };
 
-  const openNet = async () => {
-    if (!p.connected || opening) return;
-    setOpening(true);
-    try { setNotice(nativePermissionPromptMessage("local-network", await openNativeAppPermissionSettings("local-network", { localHost: p.localHost }), p.connection.name)); }
-    catch (c) { setNotice(nativePermissionPromptMessage("local-network", "manual", p.connection.name, c instanceof Error ? redactSensitiveText(c.message) : undefined)); }
-    finally { setOpening(false); }
+  const openNet = () => {
+    if (!p.connected) return;
+    void net.run("net", async () => {
+      const out = await openNativeAppPermissionSettings("local-network", { localHost: p.localHost });
+      if (net.mounted.current) setNotice(nativePermissionPromptMessage("local-network", out, p.connection.name));
+    }, { onError: (_, c) => setNotice(nativePermissionPromptMessage("local-network", "manual", p.connection.name, c instanceof Error ? redactSensitiveText(c.message) : undefined)) });
   };
 
-  useEffect(() => { void check(); return () => { gen.current++; }; }, [p.connection.id, p.connection.revision, p.connected, p.available]);
+  useEffect(() => {
+    void check();
+    return () => { gen.current++; };
+  }, [p.connection.id, p.connection.revision, p.connected, p.available]);
   useEffect(() => { if (state.phase !== "checking" || notice) statusRef.current?.focus(); }, [state.phase, notice]);
 
   const body = <ConnectionFollowupBody state={state} permissionNotice={notice} statusRef={statusRef} />;
-  const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={p.available} localHost={p.localHost} openingSettings={opening} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={() => void openNet()} />;
+  const actions = <ConnectionFollowupActions state={state} connected={p.connected} available={p.available} localHost={p.localHost} openingSettings={Boolean(net.busy)} onClose={p.onClose} onCheck={(o) => void check(o)} onOpenLocalNetwork={openNet} />;
   if (p.mode === "modal") {
     return (
-      <AppModal open={Boolean(p.open)} onClose={p.onClose} title={p.connection.name} ariaLabel={t(`连接 ${p.connection.name}`, `Connect ${p.connection.name}`)} size="lg" busy={state.phase === "checking" || opening} dialogClassName="w-full max-w-[560px] rounded-3xl" bodyClassName="kulo-form-stack" footer={actions}>
+      <AppModal open={Boolean(p.open)} onClose={p.onClose} title={p.connection.name} ariaLabel={t(`连接 ${p.connection.name}`, `Connect ${p.connection.name}`)} size="lg" busy={state.phase === "checking" || Boolean(net.busy)} dialogClassName="w-full max-w-[560px] rounded-3xl" bodyClassName="kulo-form-stack" footer={actions}>
         {body}
       </AppModal>
     );
@@ -191,22 +200,21 @@ export function CredentialConfigModal(p: {
   const sshOk = p.sshSupported !== false;
   const kinds = sshOk ? MODAL_KINDS : MODAL_KINDS.filter((k) => k !== "ssh");
   const initKind: CredentialModalKind = !sshOk && (p.initialKind ?? "ssh") === "ssh" ? "account" : (p.initialKind ?? "ssh");
-  const effKind: CredentialModalKind = p.existing && MODAL_KINDS.includes(p.existing.kind as CredentialModalKind)
-    ? (p.existing.kind as CredentialModalKind) : initKind;
+  const effKind: CredentialModalKind = p.existing && MODAL_KINDS.includes(p.existing.kind as CredentialModalKind) ? (p.existing.kind as CredentialModalKind) : initKind;
   const input = makeCredInput(effKind, p.existing);
   const [initDraft, setInitDraft] = useState(() => createConnectionDraft(input, p.existing));
   const [draft, setDraft] = useState(() => createConnectionDraft(input, p.existing));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [followup, setFollowup] = useState<P.ConnectionRecordView | null>(null);
-  const mounted = useRef(true);
-  const ops = useDraftFields(setDraft, draft, () => setError(null));
+  const act = useKeyedAction();
+  const ops = useDraftFields(setDraft, draft, () => act.setError(undefined));
 
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     if (!p.open) return;
     const next = createConnectionDraft(makeCredInput(effKind, p.existing), p.existing);
-    setInitDraft(next); setDraft(next); setBusy(false); setError(null); setFollowup(null);
+    setInitDraft(next);
+    setDraft(next);
+    act.setError(undefined);
+    setFollowup(null);
   }, [p.open, p.mode, effKind, p.existing?.id, p.existing?.revision]);
   useEffect(() => { if (!p.connected || !p.available) setDraft(clearConnectionDraftSecrets); }, [p.connected, p.available]);
 
@@ -220,19 +228,18 @@ export function CredentialConfigModal(p: {
     );
   }
 
+  const busy = Boolean(act.busy);
   const off = !p.connected || !p.available || busy;
-  const submit = async () => {
+  const submit = () => {
     if (off) return;
-    setBusy(true); setError(null);
-    try {
+    void act.run("save", async () => {
       const { connection: saved } = await kuloRest.saveConnection(buildCheckedSaveRequest(draft, input, p.existing));
-      if (!mounted.current) return;
-      setDraft(clearConnectionDraftSecrets); p.onSaved(saved);
+      if (!act.mounted.current) return;
+      setDraft(clearConnectionDraftSecrets);
+      p.onSaved(saved);
       if (saved.kind === "ssh" && saved.hasCredential && saved.host && saved.username && saved.status !== "verified") setFollowup(saved);
       else p.onClose();
-    } catch (c) {
-      if (mounted.current) setError(safeConnectionInputError(c, draft));
-    } finally { if (mounted.current) setBusy(false); }
+    }, { onError: (_, c) => act.setError(safeConnectionInputError(c, draft)) });
   };
 
   const title = p.mode === "edit"
@@ -244,23 +251,22 @@ export function CredentialConfigModal(p: {
       open={p.open} onClose={p.onClose} title={title} size="lg" busy={busy}
       isDirty={JSON.stringify(draft) !== JSON.stringify(initDraft)} confirmDiscardWhenDirty
       dialogClassName="w-full max-w-[560px] rounded-3xl"
-      footer={
-        <>
-          <Button variant="tertiary" isDisabled={busy} onPress={p.onClose}>{t("取消", "Cancel")}</Button>
-          <Button type="submit" form="kulo-credential-config-form" variant="primary" isPending={busy} isDisabled={off}>
-            {draft.kind === "ssh" ? t("保存并连接", "Save and connect") : t("保存凭据", "Save credentials")}
-          </Button>
-        </>
-      }
+      footer={modalFooter({
+        formId: "kulo-credential-config-form", busy, pending: busy, confirmDisabled: off, onCancel: p.onClose,
+        confirmLabel: draft.kind === "ssh" ? t("保存并连接", "Save and connect") : t("保存凭据", "Save credentials"),
+      })}
     >
-      <form ref={ops.formRef} id="kulo-credential-config-form" className="kulo-form-stack" autoComplete="off" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <form ref={ops.formRef} id="kulo-credential-config-form" className="kulo-form-stack" autoComplete="off" onSubmit={onSubmitForm(submit)}>
         {!p.available && <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />}
-        {error && <StatusAlert status="danger" title={error} />}
+        {act.error && <StatusAlert status="danger" title={act.error} />}
         {p.mode === "create" && (
           <SelectField<CredentialModalKind>
             label={t("凭据类型", "Credential type")} value={draft.kind as CredentialModalKind} isDisabled={off}
             options={kinds.map((k) => ({ value: k, label: connectionKindLabel(k) }))}
-            onChange={(k) => { setError(null); setDraft((c) => switchDraftKind(c, k)); }}
+            onChange={(k) => {
+              act.setError(undefined);
+              setDraft((c) => switchDraftKind(c, k));
+            }}
           />
         )}
         <FormField label={t("名称", "Name")} value={draft.name} onChange={(v) => ops.change("name", v)} autoFocus maxLength={120} isRequired isDisabled={off} placeholder={draft.kind === "ssh" ? t("例如：开发服务器", "e.g. Dev server") : ""} />

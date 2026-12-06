@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { Disclosure } from "@heroui/react";
 import type { HindsightModelProvider } from "@kulo/protocol";
-import { SelectField } from "../../components/ui-primitives";
+import { SelectField, FormField } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { SettingsList } from "./settings-layout";
-import { FormField } from "./settings-shared-utils";
 import {
   CUSTOM_MODEL_OPTION, DEFAULT_ONNX_EMBEDDING_DIMENSIONS, DEFAULT_ONNX_EMBEDDING_MODEL, RETRIEVAL_STAGES,
   SEPARATE_CONNECTION_OPTION, directModelProviders, evalLabel, formatRetrievalDraftSummary,

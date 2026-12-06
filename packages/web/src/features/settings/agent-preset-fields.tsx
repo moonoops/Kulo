@@ -5,9 +5,8 @@ import {
   type ExternalAgentModelInfo, type ExternalAgentServiceTierInfo, type ExternalClientConnection,
   type KuloSettingsView, type RolePreset,
 } from "@kulo/protocol";
-import { SelectField, SwitchRow } from "../../components/ui-primitives";
+import { FormField, SelectField, SwitchRow } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
-import { FieldInput } from "./model-selection-fields";
 import { ROLE_EFFORT_OPTIONS, clampModelEffort, effortLabel, modelEffortOptions, selectedDefaultProvider, type ProviderModelGroup } from "./settings-helpers";
 import { externalClientFlags, externalClientStatusLabel, findExternalModel, formatExternalClientTarget, roleExternalClientId, switchRoleEngine } from "./worker-role-settings";
 
@@ -28,7 +27,10 @@ function parseModelKey(key: string, groups: readonly ProviderModelGroup[]) {
 }
 
 export function applyEscalationModelChange(value: RolePreset, key: string, groups: readonly ProviderModelGroup[]): RolePreset {
-  if (!key || key === ESCALATION_DISABLED_KEY) { const { escalationModel: _e, ...rest } = value; return rest; }
+  if (!key || key === ESCALATION_DISABLED_KEY) {
+    const { escalationModel: _e, ...rest } = value;
+    return rest;
+  }
   const parsed = parseModelKey(key, groups);
   if (!parsed) return value;
   const prev = value.escalationModel?.thinkingLevel;
@@ -174,14 +176,14 @@ export function AgentPresetFields({
   return (
     <div className="kulo-form-stack">
       <GroupSection title={t("基本设置", "General")} disabled={isDisabled}>
-        <FieldInput
-          label={t("智能体名称", "Agent name")} required value={value.label}
+        <FormField
+          variant="primary" label={t("智能体名称", "Agent name")} isRequired value={value.label}
           placeholder={isCreating ? t("例如：数据分析师", "e.g. Data analyst") : undefined}
           onChange={(label) => patch({ label })}
         />
         {isCreating && (
-          <FieldInput
-            label={t("智能体标识", "Agent ID")} required value={value.id}
+          <FormField
+            variant="primary" label={t("智能体标识", "Agent ID")} isRequired value={value.id}
             placeholder={t("例如：analyst", "e.g. analyst")} maxLength={40} pattern="[a-z][a-z0-9_\-]{0,39}"
             onChange={(id) => patch({ id })}
           />
@@ -228,7 +230,7 @@ export function AgentPresetFields({
           <GroupedModelSelect label={t("智能体模型", "Agent model")} value={modelId ? `${providerId}::${modelId}` : DEFAULT_MODEL_KEY} noneKey={DEFAULT_MODEL_KEY}
             noneLabel={t("默认模型", "Default model")} missingId={modelId && !hasGroupModel(providerId, modelId) ? modelId : undefined} groups={groups}
             onChange={(key) => {
-              if (key === DEFAULT_MODEL_KEY) { patch({ provider: undefined, modelId: undefined }); return; }
+              if (key === DEFAULT_MODEL_KEY) return patch({ provider: undefined, modelId: undefined });
               const parsed = parseModelKey(key, groups);
               if (!parsed) return;
               const eff = value.thinkingLevel ?? "auto";

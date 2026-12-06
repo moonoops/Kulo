@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { Button, Link } from "@heroui/react";
 import type * as P from "@kulo/protocol";
-import { SelectField, StatusAlert } from "../../components/ui-primitives";
+import { FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
 import { generateClientId } from "../../lib/async-hooks";
-import { clearConnectionDraftSecrets, FormField, McpTransportFields, type ConnectionDraft, type DraftOps } from "./connection-setup-inputs";
+import { clearConnectionDraftSecrets, McpTransportFields, type ConnectionDraft, type DraftOps } from "./connection-setup-inputs";
 import { parseMcpPaste, type ParsedMcpServer } from "./mcp-paste-parser";
+import { onSubmitForm } from "./settings-shared-utils";
 
 function applyParsed(s: ParsedMcpServer, cur: ConnectionDraft): ConnectionDraft {
   const base = { ...clearConnectionDraftSecrets(cur), kind: "mcp" as const, category: "app" as const, mcpPresetId: undefined, mcpAppsEnabled: false, name: s.name };
@@ -22,32 +23,38 @@ export function McpCustomForm(p: {
   onClearError: () => void; onSubmit: () => void;
 }) {
   const { t } = useI18n();
-  const [paste, setPaste] = useState("");
-  const [pasteErr, setPasteErr] = useState<string | null>(null);
-  const [warnings, setWarnings] = useState<string[]>([]);
-  const [choices, setChoices] = useState<ParsedMcpServer[]>([]);
-  const [choiceIdx, setChoiceIdx] = useState("0");
+  const [st, setSt] = useState({ paste: "", err: null as string | null, warnings: [] as string[], choices: [] as ParsedMcpServer[], idx: "0" });
 
   const ops: DraftOps = {
     setDraft: p.onUpdateDraft, change: p.onChange,
     addField: () => p.onUpdateDraft((c) => c.credentialFields.length >= 32
       ? c : { ...c, credentialFields: [...c.credentialFields, { key: generateClientId("env").replaceAll("-", "_"), label: "", value: "" }] }),
-    changeField: (k, patch) => { p.onUpdateDraft((c) => ({ ...c, credentialFields: c.credentialFields.map((f) => f.key === k ? { ...f, ...patch } : f) })); p.onClearError(); },
+    changeField: (k, patch) => {
+      p.onUpdateDraft((c) => ({ ...c, credentialFields: c.credentialFields.map((f) => f.key === k ? { ...f, ...patch } : f) }));
+      p.onClearError();
+    },
     removeField: (k) => p.onUpdateDraft((c) => ({ ...c, credentialFields: c.credentialFields.filter((f) => f.key !== k) })),
   };
 
   const handleParse = () => {
-    setPasteErr(null); setWarnings([]); setChoices([]); p.onClearError();
-    const res = parseMcpPaste(paste, { localHost: p.localHost });
-    if (!res.ok) return setPasteErr(res.error);
+    p.onClearError();
+    const res = parseMcpPaste(st.paste, { localHost: p.localHost });
+    if (!res.ok) return setSt((c) => ({ ...c, err: res.error, warnings: [], choices: [] }));
     const first = res.servers[0]!;
-    p.onUpdateDraft((c) => applyParsed(first, c));
-    setWarnings(first.warnings); setPaste("");
-    if (res.servers.length > 1) { setChoices(res.servers); setChoiceIdx("0"); }
+    p.onUpdateDraft((cur) => applyParsed(first, cur));
+    setSt({ paste: "", err: null, warnings: first.warnings, choices: res.servers.length > 1 ? res.servers : [], idx: "0" });
+  };
+
+  const selectIdx = (idx: string) => {
+    const choice = st.choices[Number(idx)];
+    if (!choice) return;
+    p.onUpdateDraft((cur) => applyParsed(choice, cur));
+    p.onClearError();
+    setSt((c) => ({ ...c, idx, warnings: choice.warnings }));
   };
 
   return (
-    <form id="kulo-add-mcp-form" autoComplete="off" className="kulo-form-stack" onSubmit={(e) => { e.preventDefault(); p.onSubmit(); }}>
+    <form id="kulo-add-mcp-form" autoComplete="off" className="kulo-form-stack" onSubmit={onSubmitForm(p.onSubmit)}>
       {p.mode === "preset" && p.selectedPreset?.helpUrl && (
         <Link className="self-start text-xs" href={p.selectedPreset.helpUrl} target="_blank" rel="noopener noreferrer">
           {t("官方指南", "Official guide")}<Link.Icon />
@@ -59,23 +66,18 @@ export function McpCustomForm(p: {
             <FormField
               label={t("快速粘贴导入", "Paste config")} flex multiline rows={2} mono spellCheck={false}
               placeholder="https://... / claude mcp add ... / npx ... / mcpServers JSON"
-              value={paste} onChange={(v) => { setPaste(v); setPasteErr(null); }} isDisabled={p.busy}
+              value={st.paste} isDisabled={p.busy} onChange={(paste) => setSt((c) => ({ ...c, paste, err: null }))}
             />
-            <Button size="sm" variant="secondary" className="kulo-field-action-button" isDisabled={p.busy || !paste.trim()} onPress={handleParse}>{t("解析", "Parse")}</Button>
+            <Button size="sm" variant="secondary" className="kulo-field-action-button" isDisabled={p.busy || !st.paste.trim()} onPress={handleParse}>{t("解析", "Parse")}</Button>
           </div>
-          {pasteErr && <StatusAlert status="danger">{pasteErr}</StatusAlert>}
-          {choices.length > 1 && (
+          {st.err && <StatusAlert status="danger">{st.err}</StatusAlert>}
+          {st.choices.length > 1 && (
             <SelectField
-              label={t("选择要导入的服务", "Select server to import")} value={choiceIdx} isDisabled={p.busy}
-              options={choices.map((s, i) => ({ value: String(i), label: s.name }))}
-              onChange={(idx) => {
-                const c = choices[Number(idx)];
-                if (!c) return;
-                setChoiceIdx(idx); p.onUpdateDraft((cur) => applyParsed(c, cur)); setWarnings(c.warnings); p.onClearError();
-              }}
+              label={t("选择要导入的服务", "Select server to import")} value={st.idx} isDisabled={p.busy}
+              options={st.choices.map((s, i) => ({ value: String(i), label: s.name }))} onChange={selectIdx}
             />
           )}
-          {warnings.length > 0 && <StatusAlert status="warning">{warnings.join(" ")}</StatusAlert>}
+          {st.warnings.length > 0 && <StatusAlert status="warning">{st.warnings.join(" ")}</StatusAlert>}
         </div>
       )}
       <FormField label={t("连接名称", "Connection name")} value={p.draft.name} onChange={(v) => p.onChange("name", v)} autoFocus={p.mode === "preset"} maxLength={120} isRequired isDisabled={p.busy} />

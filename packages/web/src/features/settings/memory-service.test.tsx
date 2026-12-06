@@ -1,47 +1,133 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BuiltinMemoryStateView, KuloSettingsView, MemoryServiceJob, MemoryServiceSecretInput, MemoryServiceSnapshot, ProviderCatalogItem } from "@kulo/protocol";
+import type {
+  BuiltinMemoryStateView, KuloSettingsView, MemoryServiceJob,
+  MemoryServiceSecretInput, MemoryServiceSnapshot, ProviderCatalogItem,
+} from "@kulo/protocol";
 import { makeProvider, makeProviderModel, makeSettings } from "../../../test/helpers/fixtures";
 import { kuloRest } from "../../kulo-api";
 import { BuiltinMemorySection } from "./builtin-memory-section";
 import { IdentityModule } from "./identity-module";
-import { createMemoryServiceRequest, decideMemoryServiceJob, initialMemoryServiceDraft, MemoryServiceForm, MemoryServiceJobCard, submitMemoryServiceSecret, visibleMemoryDialogueJobs, type MemoryServiceDraft } from "./memory-service-dialogue";
-import { isMemoryDialogueOperation, requestMemoryAssistantPrefill, takeMemoryAssistantPrefill } from "./memory-service-events";
-import { buildMemoryModelsPayload, buildMemoryServicePrefillPrompt, initialMemoryModelsDraft, kuloMemoryConnections } from "./memory-service-models";
-import { acknowledgeMemoryEnabled, createMemoryConnectionRequest, memoryConnectionDirty, memoryConnectionEditor, MemoryConnectionForm, MemoryServicePanel, reconcileMemoryConnection, setSavedMemoryEnabled, setSavedMemoryKnowledgeGuidance } from "./memory-service-panel";
+import {
+  createMemoryServiceRequest, decideMemoryServiceJob, initialMemoryServiceDraft,
+  MemoryServiceForm, MemoryServiceJobCard, submitMemoryServiceSecret,
+  visibleMemoryDialogueJobs, type MemoryServiceDraft,
+} from "./memory-service-dialogue";
+import {
+  buildMemoryModelsPayload, buildMemoryServicePrefillPrompt, initialMemoryModelsDraft,
+  isMemoryDialogueOperation, kuloMemoryConnections, requestMemoryAssistantPrefill,
+  takeMemoryAssistantPrefill,
+} from "./memory-service-models";
+import {
+  acknowledgeMemoryEnabled, createMemoryConnectionRequest, memoryConnectionDirty,
+  memoryConnectionEditor, MemoryConnectionForm, MemoryServicePanel,
+  reconcileMemoryConnection, setSavedMemoryEnabled, setSavedMemoryKnowledgeGuidance,
+} from "./memory-service-panel";
 import { RelationshipUpdateControls, type PersonalityControls } from "./personality-controls";
 
-const baseConn = { enabled: false, endpoint: "http://127.0.0.1:8888", endpoints: [] as string[], caCertPem: "", routerApiKeyEnv: "", workerApiKeyEnv: "", authFile: "", autoAttachTopLevelRouters: false, banks: { private: "kulo-core", shared: "kulo-shared" } };
-const memSettings = (mem: Partial<KuloSettingsView["blocks"]["memory"]> = {}, model: Partial<KuloSettingsView["blocks"]["model"]["value"]> = {}) => makeSettings({
+const baseConn = {
+  enabled: false,
+  endpoint: "http://127.0.0.1:8888",
+  endpoints: [] as string[],
+  caCertPem: "",
+  routerApiKeyEnv: "",
+  workerApiKeyEnv: "",
+  authFile: "",
+  autoAttachTopLevelRouters: false,
+  banks: { private: "kulo-core", shared: "kulo-shared" },
+};
+const memSettings = (
+  mem: Partial<KuloSettingsView["blocks"]["memory"]> = {},
+  model: Partial<KuloSettingsView["blocks"]["model"]["value"]> = {},
+) => makeSettings({
   blocks: {
     presentation: { revision: 1, value: { agentName: "Kulo", workbenchName: "Kulo's table" } },
-    model: { revision: 1, hasApiKey: false, value: { baseUrl: "http://127.0.0.1:9/v1", apiMode: "openai-completions", defaultModel: "", thinkingLevel: "off", customProviders: [], ...model } },
-    memory: { revision: 1, hasRouterApiKey: false, hasWorkerApiKey: false, ...mem, value: { ...baseConn, ...mem.value } },
+    model: {
+      revision: 1,
+      hasApiKey: false,
+      value: {
+        baseUrl: "http://127.0.0.1:9/v1",
+        apiMode: "openai-completions",
+        defaultModel: "",
+        thinkingLevel: "off",
+        customProviders: [],
+        ...model,
+      },
+    },
+    memory: {
+      revision: 1,
+      hasRouterApiKey: false,
+      hasWorkerApiKey: false,
+      ...mem,
+      value: { ...baseConn, ...mem.value },
+    },
   },
 });
 
 const settings = memSettings();
-const snapshot: MemoryServiceSnapshot = { revision: 3, deviceName: "主脑 Mac", platform: "darwin", installed: false, running: false, connection: baseConn, jobs: [], inputs: [] };
+const snapshot: MemoryServiceSnapshot = {
+  revision: 3, deviceName: "主脑 Mac", platform: "darwin",
+  installed: false, running: false, connection: baseConn, jobs: [], inputs: [],
+};
 const draft: MemoryServiceDraft = {
-  operation: "deploy", provider: "openai", model: "configured-model", baseUrl: "https://models.example/v1", connectionId: "api-existing",
-  embeddingsProvider: "onnx", embeddingsConnectionId: "", embeddingsModel: "intfloat/multilingual-e5-small", embeddingsBaseUrl: "", embeddingsDimensions: "384",
-  rerankerProvider: "onnx", rerankerConnectionId: "", rerankerModel: "hindsight-ai/hs-rerank-1", rerankerBaseUrl: "", deleteData: false,
+  operation: "deploy",
+  provider: "openai",
+  model: "configured-model",
+  baseUrl: "https://models.example/v1",
+  connectionId: "api-existing",
+  embeddingsProvider: "onnx",
+  embeddingsConnectionId: "",
+  embeddingsModel: "intfloat/multilingual-e5-small",
+  embeddingsBaseUrl: "",
+  embeddingsDimensions: "384",
+  rerankerProvider: "onnx",
+  rerankerConnectionId: "",
+  rerankerModel: "hindsight-ai/hs-rerank-1",
+  rerankerBaseUrl: "",
+  deleteData: false,
 };
 const job: MemoryServiceJob = {
-  id: "job-1", clientId: "tab-a", operation: "deploy", status: "awaiting-confirmation", stage: "等待确认",
-  title: "部署 Hindsight", changes: ["本机保存记忆"], deviceName: "主脑 Mac", createdAt: 1, updatedAt: 1, model: { provider: "openai", model: "configured-model" },
+  id: "job-1", clientId: "tab-a", operation: "deploy", status: "awaiting-confirmation",
+  stage: "等待确认", title: "部署 Hindsight", changes: ["本机保存记忆"],
+  deviceName: "主脑 Mac", createdAt: 1, updatedAt: 1,
+  model: { provider: "openai", model: "configured-model" },
 };
-const input: MemoryServiceSecretInput = { id: "input-1", jobId: job.id, clientId: "tab-a", field: "modelApiKey", label: "理解模型 API Key", status: "pending", expiresAt: Date.now() + 60_000 };
+const input: MemoryServiceSecretInput = {
+  id: "input-1", jobId: job.id, clientId: "tab-a", field: "modelApiKey",
+  label: "理解模型 API Key", status: "pending", expiresAt: Date.now() + 60_000,
+};
 
-type FormExtras = Pick<Parameters<typeof MemoryConnectionForm>[0], "pending" | "error" | "enabledError" | "probe" | "connected" | "providers" | "modelsDraft" | "modelsError">;
+type FormExtras = Pick<
+  Parameters<typeof MemoryConnectionForm>[0],
+  "pending" | "error" | "enabledError" | "probe" | "connected" | "providers" | "modelsDraft" | "modelsError"
+>;
 const noop = () => {};
-const renderConnForm = (nextSettings = settings, nextSnapshot = snapshot, editor = memoryConnectionEditor(nextSettings.blocks.memory), state: FormExtras = {}) =>
-  renderToStaticMarkup(<MemoryConnectionForm settings={nextSettings} snapshot={nextSnapshot} editor={editor} {...state} onEnabledChange={noop} onChange={noop} onSave={noop} onProbe={noop} onDiscard={noop} onReload={noop} />);
+const renderConnForm = (
+  nextSettings = settings,
+  nextSnapshot = snapshot,
+  editor = memoryConnectionEditor(nextSettings.blocks.memory),
+  state: FormExtras = {},
+) => renderToStaticMarkup(
+  <MemoryConnectionForm
+    settings={nextSettings} snapshot={nextSnapshot} editor={editor} {...state}
+    onEnabledChange={noop} onChange={noop} onSave={noop} onProbe={noop} onDiscard={noop} onReload={noop}
+  />,
+);
 
 const catalog: ProviderCatalogItem[] = [
-  makeProvider({ id: "api-vertex", name: "Google Vertex AI", builtin: false, supportsOAuth: false, baseUrl: "https://aiplatform.googleapis.com", api: "google-vertex", models: [makeProviderModel({ id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", modalities: ["text"] })] }),
-  makeProvider({ id: "openai-codex", name: "OpenAI Codex", supportsApiKey: false, authType: "oauth", models: [makeProviderModel({ id: "gpt-5.4", name: "GPT-5.4", modalities: ["text"] })] }),
-  makeProvider({ id: "anthropic", name: "Anthropic", supportsApiKey: false, authType: "oauth", authenticated: false, models: [makeProviderModel({ id: "claude-sonnet-4-6", name: "Claude Sonnet", modalities: ["text"] })] }),
+  makeProvider({
+    id: "api-vertex", name: "Google Vertex AI", builtin: false, supportsOAuth: false,
+    baseUrl: "https://aiplatform.googleapis.com", api: "google-vertex",
+    models: [makeProviderModel({ id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", modalities: ["text"] })],
+  }),
+  makeProvider({
+    id: "openai-codex", name: "OpenAI Codex", supportsApiKey: false, authType: "oauth",
+    models: [makeProviderModel({ id: "gpt-5.4", name: "GPT-5.4", modalities: ["text"] })],
+  }),
+  makeProvider({
+    id: "anthropic", name: "Anthropic", supportsApiKey: false, authType: "oauth", authenticated: false,
+    models: [makeProviderModel({ id: "claude-sonnet-4-6", name: "Claude Sonnet", modalities: ["text"] })],
+  }),
 ];
 
 afterEach(() => vi.restoreAllMocks());
@@ -83,7 +169,11 @@ describe("memory service connection, models, and progressive disclosure", () => 
     expect(defaultDraft).toMatchObject({ provider: "kulo", connectionId: "api-vertex", model: "gemini-3.8-flash", embeddingsProvider: "onnx", rerankerProvider: "onnx" });
 
     const defaultHtml = renderConnForm(settings, snapshot, undefined, { providers: catalog, modelsDraft: defaultDraft });
-    for (const text of ["理解模型来源", "Google Vertex AI", "gemini-3.8-flash", "向量与重排模型", "本机 ONNX / intfloat/multilingual-e5-small (384d) · 本机 ONNX / hindsight-ai/hs-rerank-1", 'aria-expanded="false"', "向量模型（Embedding）", "重排模型（Rerank）"]) {
+    for (const text of [
+      "理解模型来源", "Google Vertex AI", "gemini-3.8-flash", "向量与重排模型",
+      "本机 ONNX / intfloat/multilingual-e5-small (384d) · 本机 ONNX / hindsight-ai/hs-rerank-1",
+      'aria-expanded="false"', "向量模型（Embedding）", "重排模型（Rerank）",
+    ]) {
       expect(defaultHtml).toContain(text);
     }
 
@@ -93,7 +183,10 @@ describe("memory service connection, models, and progressive disclosure", () => 
       ["custom ONNX model", { embeddingsModel: "BAAI/bge-m3", embeddingsDimensions: "1024" }, {}],
       ["validation error", {}, { modelsError: "请填写 TEI 向量服务地址。" }],
     ] as const) {
-      expect(renderConnForm(settings, snapshot, undefined, { providers: catalog, modelsDraft: { ...defaultDraft, ...patch }, ...extra }), label).toContain('aria-expanded="true"');
+      const html = renderConnForm(
+        settings, snapshot, undefined, { providers: catalog, modelsDraft: { ...defaultDraft, ...patch }, ...extra },
+      );
+      expect(html, label).toContain('aria-expanded="true"');
     }
 
     expect(buildMemoryModelsPayload({
@@ -194,11 +287,25 @@ describe("memory service connection, models, and progressive disclosure", () => 
     expect(cardHtml).toContain("确认部署");
     expect(cardHtml).not.toContain("所选模型服务将处理记忆内容");
 
-    const secretHtml = renderToStaticMarkup(<MemoryServiceJobCard job={{ ...job, status: "awaiting-input" }} inputs={[{ ...input, id: "i-emb", field: "embeddingsApiKey", label: "向量模型 API Key" }, { ...input, id: "i-rr", field: "rerankerApiKey", label: "重排模型 API Key" }]} clientId="tab-a" connected onChanged={noop} />);
+    const secretHtml = renderToStaticMarkup(
+      <MemoryServiceJobCard
+        job={{ ...job, status: "awaiting-input" }}
+        inputs={[
+          { ...input, id: "i-emb", field: "embeddingsApiKey", label: "向量模型 API Key" },
+          { ...input, id: "i-rr", field: "rerankerApiKey", label: "重排模型 API Key" },
+        ]}
+        clientId="tab-a"
+        connected
+        onChanged={noop}
+      />,
+    );
     expect(secretHtml.match(/type="password"/g)).toHaveLength(2);
     expect(secretHtml).toContain('autoComplete="new-password"');
 
-    expect(renderConnForm(settings, { ...snapshot, installed: true, running: true, phase: "ready", version: "1.2.1", model: job.model })).toContain("运行中 · 1.2.1");
+    const readyHtml = renderConnForm(
+      settings, { ...snapshot, installed: true, running: true, phase: "ready", version: "1.2.1", model: job.model },
+    );
+    expect(readyHtml).toContain("运行中 · 1.2.1");
     const failedHtml = renderConnForm(settings, { ...snapshot, phase: "failed", model: job.model });
     expect(failedHtml).toContain("部署失败");
     expect(failedHtml).toContain("清理未完成安装");
@@ -206,19 +313,28 @@ describe("memory service connection, models, and progressive disclosure", () => 
 
     for (const op of ["deploy", "configure", "uninstall"] as const) expect(isMemoryDialogueOperation(op)).toBe(true);
     for (const op of ["connect", "disconnect", "check"] as const) expect(isMemoryDialogueOperation(op)).toBe(false);
-    expect(visibleMemoryDialogueJobs([{ ...job, id: "j1", status: "rejected" }, { ...job, id: "j2", status: "succeeded" }], "tab-a")).toEqual([]);
-    expect(visibleMemoryDialogueJobs([{ ...job, id: "j2", status: "succeeded" }], "tab-a", new Set(["j2"])).map((j) => j.id)).toEqual(["j2"]);
+    expect(
+      visibleMemoryDialogueJobs([{ ...job, id: "j1", status: "rejected" }, { ...job, id: "j2", status: "succeeded" }], "tab-a"),
+    ).toEqual([]);
+    expect(
+      visibleMemoryDialogueJobs([{ ...job, id: "j2", status: "succeeded" }], "tab-a", new Set(["j2"])).map((j) => j.id),
+    ).toEqual(["j2"]);
   });
 
   it("renders built-in memory restraint, Hindsight takeover, and IdentityModule tabs", () => {
-    const activeState: BuiltinMemoryStateView = { enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0, engineEpoch: 1, clearedAt: null, supersededByHindsight: false };
+    const activeState: BuiltinMemoryStateView = {
+      enabled: true, revision: 1, clearTargetEpoch: 0, appliedClearEpoch: 0,
+      engineEpoch: 1, clearedAt: null, supersededByHindsight: false,
+    };
     const builtHtml = renderToStaticMarkup(<BuiltinMemorySection connected initialState={activeState} />);
     expect(builtHtml).toContain("启用内置记忆");
     expect(builtHtml).toContain("清空内置记忆");
     expect(builtHtml.match(/role="switch"/g)).toHaveLength(1);
     expect(builtHtml.match(/<button\b/g)).toHaveLength(1);
 
-    const takeoverHtml = renderToStaticMarkup(<BuiltinMemorySection connected hindsightEnabled initialState={{ ...activeState, supersededByHindsight: true }} />);
+    const takeoverHtml = renderToStaticMarkup(
+      <BuiltinMemorySection connected hindsightEnabled initialState={{ ...activeState, supersededByHindsight: true }} />,
+    );
     expect(takeoverHtml).toContain("由 Hindsight 接管");
     expect(takeoverHtml.match(/<input\b[^>]*role="switch"[^>]*>/)?.[0]).toContain("disabled");
 
@@ -230,25 +346,59 @@ describe("memory service connection, models, and progressive disclosure", () => 
     expect(loadingHtml).not.toContain("已启用");
     expect(loadingHtml.match(/<button\b[^>]*>清空内置记忆<\/button>/)?.[0]).toContain("disabled");
 
-    const collapsedPanel = renderToStaticMarkup(<MemoryServicePanel settings={memSettings({ value: { ...baseConn, enabled: false } })} onSettingsUpdated={noop} />);
+    const collapsedPanel = renderToStaticMarkup(
+      <MemoryServicePanel settings={memSettings({ value: { ...baseConn, enabled: false } })} onSettingsUpdated={noop} />,
+    );
     expect(collapsedPanel).toContain("Hindsight 记忆服务（高级）");
     expect(collapsedPanel).toContain('aria-expanded="false"');
-    const expandedPanel = renderToStaticMarkup(<MemoryServicePanel settings={memSettings({ value: { ...baseConn, enabled: true } })} onSettingsUpdated={noop} />);
+    const expandedPanel = renderToStaticMarkup(
+      <MemoryServicePanel settings={memSettings({ value: { ...baseConn, enabled: true } })} onSettingsUpdated={noop} />,
+    );
     expect(expandedPanel).toContain('aria-expanded="true"');
     expect(expandedPanel).toMatch(/<h3\b[^>]*>长期记忆<\/h3>/);
 
-    const idHtml = renderToStaticMarkup(<IdentityModule settings={memSettings({ hasRouterApiKey: true, hasWorkerApiKey: true, value: { ...baseConn, endpoints: ["https://b1.example", "https://b2.example"] } })} onSettingsUpdated={noop} />);
-    for (const label of ["身份约定", "协作关系", "长期记忆", "近期工作", "备用地址 1", "备用地址 2"]) expect(idHtml).toContain(label);
+    const idSettings = memSettings({
+      hasRouterApiKey: true,
+      hasWorkerApiKey: true,
+      value: { ...baseConn, endpoints: ["https://b1.example", "https://b2.example"] },
+    });
+    const idHtml = renderToStaticMarkup(<IdentityModule settings={idSettings} onSettingsUpdated={noop} />);
+    for (const label of ["身份约定", "协作关系", "长期记忆", "近期工作", "备用地址 1", "备用地址 2"]) {
+      expect(idHtml).toContain(label);
+    }
     expect(idHtml).not.toContain("工作台名称");
     expect(idHtml.match(/data-inert="true"/g)).toHaveLength(3);
 
     const asyncNoop = async () => {};
     const asyncSaved = async () => true;
     const controls: PersonalityControls = {
-      snapshot: { revision: 2, settings: { relationshipUpdate: { enabled: true, intervalDays: 1 }, recentWorkEnabled: true }, relationshipStatus: { lastCheckedAt: 1, lastUpdatedAt: 1, nextRunAt: 2, lastResult: "unchanged" }, identityProposal: null },
-      schedule: { enabled: true, intervalDays: 1 }, setSchedule: noop, loading: false, error: undefined, conflict: false, saving: false, savingField: null, dirty: false,
-      recent: null, recentLoading: false, recentError: undefined, refresh: asyncNoop, loadRecent: asyncNoop, saveSchedule: asyncSaved, setRelationshipEnabled: asyncSaved,
-      setRecentEnabled: asyncSaved, retryRelationship: asyncSaved, retryRecent: asyncSaved, dismissProposal: asyncNoop, discard: noop, reload: asyncNoop,
+      snapshot: {
+        revision: 2,
+        settings: { relationshipUpdate: { enabled: true, intervalDays: 1 }, recentWorkEnabled: true },
+        relationshipStatus: { lastCheckedAt: 1, lastUpdatedAt: 1, nextRunAt: 2, lastResult: "unchanged" },
+        identityProposal: null,
+      },
+      schedule: { enabled: true, intervalDays: 1 },
+      setSchedule: noop,
+      loading: false,
+      error: undefined,
+      conflict: false,
+      saving: false,
+      savingField: null,
+      dirty: false,
+      recent: null,
+      recentLoading: false,
+      recentError: undefined,
+      refresh: asyncNoop,
+      loadRecent: asyncNoop,
+      saveSchedule: asyncSaved,
+      setRelationshipEnabled: asyncSaved,
+      setRecentEnabled: asyncSaved,
+      retryRelationship: asyncSaved,
+      retryRecent: asyncSaved,
+      dismissProposal: asyncNoop,
+      discard: noop,
+      reload: asyncNoop,
     };
     const relHtml = renderToStaticMarkup(<RelationshipUpdateControls controls={controls} />);
     expect(relHtml).toContain("更新间隔");

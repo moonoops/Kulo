@@ -6,8 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createReactHookHarness, deferred } from "../../../test/helpers/react-harness";
 import { SelectField } from "../../components/ui-primitives";
 import { PUSH_CONFIG_UPDATED_EVENT } from "./apns-api";
-import { ApnsPushSection } from "./apns-push-section";
-import { CLOUD_P2P_UPDATED_EVENT } from "./cloud-p2p-api";
+import { ApnsPushSection, CLOUD_P2P_UPDATED_EVENT } from "./apns-push-section";
 import { SettingsList } from "./settings-layout";
 
 const hookState = vi.hoisted(() => ({ current: undefined as ReturnType<typeof createReactHookHarness> | undefined }));

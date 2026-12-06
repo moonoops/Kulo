@@ -5,14 +5,14 @@ import type { EnvNodeDescriptor, SystemPermissionKind as Kind, SystemPermissionS
 import { DeviceName, DevicePresence, formatDeviceLabel, orderDevices } from "../../components/device-identity";
 import { AppModal, SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { useAbortableResource } from "../../lib/async-hooks";
+import { useAbortableResource, useMountedRef } from "../../lib/async-hooks";
 import {
   authorizeMicrophone, desktopSystemPermissionBridge, guideDesktopPermissions, type SystemPermissionEntry,
 } from "../system-permissions/system-permissions";
 import { PermissionStatusLoader } from "../system-permissions/permission-status-loader";
 import { deviceApi } from "./device-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
-import { cellCls, checkItem, focusLater, statusChip, TableCols, useMountedRef } from "./settings-shared-utils";
+import { cellCls, checkItem, focusLater, statusChip, TableCols } from "./settings-shared-utils";
 
 const CLIENT_ID = "__kulo_current_client__";
 type DeskKind = "accessibility" | "screen";

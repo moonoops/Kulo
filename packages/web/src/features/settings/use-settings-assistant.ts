@@ -12,8 +12,7 @@ import { useTopicAttachments, type DraftAttachment } from "../../kulo-composer";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId } from "../../lib/async-hooks";
 import { deviceApi, waitForDeviceRole } from "./device-api";
-import { canExecuteSettingsClientAction, resolveSettingsAppearanceUndo, type SettingsAssistantEntryIntent } from "./settings-assistant-actions";
-import { advanceSettingsAssistantPageScope } from "./settings-assistant-page-scope";
+import { advanceSettingsAssistantPageScope, canExecuteSettingsClientAction, resolveSettingsAppearanceUndo, type SettingsAssistantEntryIntent } from "./settings-assistant-actions";
 
 type SendMsg = Extract<ClientToHubMessage, { type: "settings.assistant.send" }>;
 type Navigate = (entry: SettingsAssistantEntryIntent) => Promise<void>;

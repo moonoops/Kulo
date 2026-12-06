@@ -8,17 +8,15 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, SelectField, SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { generateClientId as genId } from "../../lib/async-hooks";
+import { generateClientId as genId, useDirtyEffect, useKeyedAction as useAct } from "../../lib/async-hooks";
 import { CAPABILITY_VIEWS, capabilityTargetView, type CapabilityView } from "./capability-views";
 import { ComputerUseModule } from "./computer-use-module";
 import { CapRow, ImageCapabilitiesPanel } from "./image-capabilities-panel";
+import { TabStrip } from "./model-selection-fields";
 import { OtherExtensionsModule } from "./other-extensions-module";
 import { SearchModule } from "./search-module";
 import { SettingsSection } from "./settings-layout";
-import {
-  actionBtn as btn, emptyTableState as emptyState, modalFooter as mFooter,
-  onSubmitForm as onForm, TableCols, useDirtyEffect, useKeyedAction as useAct,
-} from "./settings-shared-utils";
+import { actionBtn as btn, emptyTableState as emptyState, modalFooter as mFooter, onSubmitForm as onForm, TableCols } from "./settings-shared-utils";
 import { SkillsModule } from "./skills-module";
 import { useSettingsNavigation } from "./use-settings-navigation";
 import { VoiceModule } from "./voice-module";
@@ -49,9 +47,8 @@ export function CapabilitiesModule(p: {
   const flowBusy = !!flow.busy;
   const flowOff = !connected || flowBusy || !cid;
   const open = flowEnv !== null;
-  const dirty = Object.values(dirtyMap).some(Boolean);
-  const nav = useSettingsNavigation(dirty);
-  useDirtyEffect(dirty, p.onDirtyChange);
+  const nav = useSettingsNavigation(Object.values(dirtyMap).some(Boolean));
+  useDirtyEffect(Object.values(dirtyMap).some(Boolean), p.onDirtyChange);
   const onViewChange = p.onViewChange;
   const selectView = useCallback((next: CapabilityView) => {
     setLocalView(next);
@@ -83,69 +80,79 @@ export function CapabilitiesModule(p: {
   };
   const mark = (k: string) => (v: boolean) => setDirtyMap((c) => (!!c[k] === v ? c : { ...c, [k]: v }));
   const base = { connected, disabled: reqOff, onRefresh };
-  const videoTable = (
-    <SettingsTable
-      ariaLabel={t("视频连接列表", "Video connections")} className="kulo-capabilities-table"
-      emptyState={emptyState({ hasData: !!ws, connected, error, emptyLabel: t("尚未连接 Google Flow", "Google Flow is not connected") })}
-      columns={<TableCols cols={[
-        ["name", t("连接", "Connection"), "primary", true], ["details", t("设备", "Device"), "detail"],
-        ["status", t("状态", "Status"), "status"], ["actions", t("操作", "Actions"), "actions"],
-      ]} />}
-    >
-      {(ws?.capabilities ?? []).filter((c) => c.kind === "video").map((cap) => {
-        const conn = ws?.connections.find((i) => i.id === cap.connectionId);
-        const isFlow = conn?.adapter === "flow-browser";
-        const dev = isFlow ? envs.find((e) => e.id === conn.browserEnvId)?.name ?? conn.browserEnvId : undefined;
-        return (
-          <CapRow
-            key={cap.id} cap={cap} detail={dev ?? "—"} target={target}
-            sub={isFlow ? t("Google Flow · 会员网页", "Google Flow · subscription website") : cap.modelId}
-            err={cap.error ? redact(cap.error) : undefined} disabled={!connected || reqOff} onRequest={onRequest}
-          />
-        );
-      })}
-    </SettingsTable>
-  );
   const panels: Record<CapabilityView, ReactNode> = {
-    image: <ImageCapabilitiesPanel workspace={ws} clientId={cid} loading={loading} error={error} target={target} onRequest={onRequest} onOpenModels={onOpenModels} {...base} />,
+    image: (
+      <ImageCapabilitiesPanel
+        workspace={ws} clientId={cid} loading={loading} error={error}
+        target={target} onRequest={onRequest} onOpenModels={onOpenModels} {...base}
+      />
+    ),
     voice: <VoiceModule connected={connected} settings={p.settings} disabled={reqOff} onDirtyChange={mark("voice")} onOpenModels={onOpenModels} />,
     video: (
       <SettingsSection
         title={t("视频连接", "Video connections")}
-        action={btn(t("连接 Google Flow", "Connect Google Flow"), startFlow, { variant: "secondary", btnRef: flowBtn, isPending: flowBusy && !open, isDisabled: flowOff })}
+        action={btn(t("连接 Google Flow", "Connect Google Flow"), startFlow, {
+          variant: "secondary", btnRef: flowBtn, isPending: flowBusy && !open, isDisabled: flowOff,
+        })}
       >
         {flow.error && !open && <StatusAlert status="danger">{flow.error}</StatusAlert>}
-        {videoTable}
+        <SettingsTable
+          ariaLabel={t("视频连接列表", "Video connections")} className="kulo-capabilities-table"
+          emptyState={emptyState({ hasData: !!ws, connected, error, emptyLabel: t("尚未连接 Google Flow", "Google Flow is not connected") })}
+          columns={<TableCols cols={[
+            ["name", t("连接", "Connection"), "primary", true], ["details", t("设备", "Device"), "detail"],
+            ["status", t("状态", "Status"), "status"], ["actions", t("操作", "Actions"), "actions"],
+          ]} />}
+        >
+          {(ws?.capabilities ?? []).filter((c) => c.kind === "video").map((cap) => {
+            const conn = ws?.connections.find((i) => i.id === cap.connectionId);
+            const isFlow = conn?.adapter === "flow-browser";
+            const dev = isFlow ? envs.find((e) => e.id === conn.browserEnvId)?.name ?? conn.browserEnvId : undefined;
+            return (
+              <CapRow
+                key={cap.id} cap={cap} detail={dev ?? "—"} target={target}
+                sub={isFlow ? t("Google Flow · 会员网页", "Google Flow · subscription website") : cap.modelId}
+                err={cap.error ? redact(cap.error) : undefined} disabled={!connected || reqOff} onRequest={onRequest}
+              />
+            );
+          })}
+        </SettingsTable>
       </SettingsSection>
     ),
     search: <SearchModule snapshot={ws?.search} onDirtyChange={mark("search")} {...base} />,
-    computer: <ComputerUseModule state={ws ? { revision: ws.revision, computerUse: ws.computerUse ?? { browserEnabled: true, desktopEnabled: true } } : null} envs={envs} {...base} />,
-    skills: <SkillsModule snapshot={ws ? { revision: ws.skillRevision, skills: ws.skills } : null} localHost={p.localHost} onRequest={onRequest} onDirtyChange={mark("skills")} {...base} />,
+    computer: (
+      <ComputerUseModule
+        state={ws ? { revision: ws.revision, computerUse: ws.computerUse ?? { browserEnabled: true, desktopEnabled: true } } : null}
+        envs={envs} {...base}
+      />
+    ),
+    skills: (
+      <SkillsModule
+        snapshot={ws ? { revision: ws.skillRevision, skills: ws.skills } : null}
+        localHost={p.localHost} onRequest={onRequest} onDirtyChange={mark("skills")} {...base}
+      />
+    ),
     other: <OtherExtensionsModule snapshot={ws?.extensions} target={target} onRequest={onRequest} {...base} />,
   };
 
   return (
     <section className="@container flex min-w-0 flex-col gap-6" aria-label={t("工具技能", "Tools and skills")}>
-      <Tabs className="flex min-w-0 flex-col gap-6" selectedKey={view} onSelectionChange={(key) => {
-        const next = CAPABILITY_VIEWS.find((i) => i.id === key)?.id;
-        if (next && next !== view) nav.navigate(() => selectView(next));
-      }}>
-        <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
-          <Tabs.List aria-label={t("工具技能视图", "Tools and skills views")} className="w-max">
-            {CAPABILITY_VIEWS.map(({ id, label, englishLabel }) => (
-              <Tabs.Tab key={id} id={id} className="w-auto shrink-0 whitespace-nowrap">{t(label, englishLabel)}<Tabs.Indicator /></Tabs.Tab>
-            ))}
-          </Tabs.List>
-        </Tabs.ListContainer>
+      <TabStrip<CapabilityView>
+        rootClass="flex min-w-0 flex-col gap-6" selectedKey={view} ariaLabel={t("工具技能视图", "Tools and skills views")}
+        items={CAPABILITY_VIEWS.map(({ id, label, englishLabel }) => ({ id, label: t(label, englishLabel) }))}
+        onChange={(next) => { if (next !== view) nav.navigate(() => selectView(next)); }}
+      >
         {error && (
           <StatusAlert
             status="danger" title={ws ? t("刷新失败", "Refresh failed") : t("加载失败", "Failed to load")}
             action={btn(t("重试", "Retry"), onRefresh, { variant: "secondary", isDisabled: !connected || loading })}
-          >{redact(error)}</StatusAlert>
+          >
+            {redact(error)}
+          </StatusAlert>
         )}
         {!connected && <StatusAlert status="warning">{t("与中枢连接已断开", "Disconnected from hub")}</StatusAlert>}
         {CAPABILITY_VIEWS.map(({ id }) => <Tabs.Panel key={id} id={id}>{panels[id]}</Tabs.Panel>)}
-      </Tabs>
+      </TabStrip>
       <AppModal
         open={open} onClose={() => { if (!flowBusy) setFlowEnv(null); }} busy={flowBusy} size="sm"
         title={t("连接 Google Flow", "Connect Google Flow")} returnFocusTo={flowBtn} bodyClassName="flex min-w-0 flex-col gap-4"
@@ -155,7 +162,10 @@ export function CapabilitiesModule(p: {
         })}
       >
         <form id={flowFormId} className="kulo-form-stack" onSubmit={onForm(() => { if (flowEnv) connectFlow(flowEnv); })}>
-          <SelectField label={t("选择设备", "Choose device")} value={flowEnv || null} isDisabled={flowBusy} options={flowDevs.map((e) => ({ value: e.id, label: e.name }))} onChange={setFlowEnv} />
+          <SelectField
+            label={t("选择设备", "Choose device")} value={flowEnv || null} isDisabled={flowBusy}
+            options={flowDevs.map((e) => ({ value: e.id, label: e.name }))} onChange={setFlowEnv}
+          />
           {flow.error && <StatusAlert status="danger">{flow.error}</StatusAlert>}
         </form>
       </AppModal>

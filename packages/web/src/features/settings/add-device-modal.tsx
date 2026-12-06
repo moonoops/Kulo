@@ -1,17 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Button, Disclosure, Label, ListBox, Select, Spinner, Tabs, toast } from "@heroui/react";
+import { Button, Spinner, Tabs, toast } from "@heroui/react";
 import type * as P from "@kulo/protocol";
-import { AppModal, StatusAlert } from "../../components/ui-primitives";
+import { AppModal, FoldSection, FormField, SelectField, StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { generateClientId, usePolling } from "../../lib/async-hooks";
 import { MobilePairingCloudToggles } from "./apns-push-section";
-import { deviceInvitationAddresses, shareableInvitationOrigin } from "./device-addresses";
-import { buildDeviceSshAddRequest, deviceApi, errText, guardImeEnter, isIgnorableCancel, validUntil } from "./device-api";
+import { buildDeviceSshAddRequest, deviceApi, deviceInvitationAddresses, errText, guardImeEnter, isIgnorableCancel, shareableInvitationOrigin, validUntil } from "./device-api";
 import { copyDeviceText } from "./device-clipboard";
 import { MobilePairingPanel } from "./mobile-pairing-panel";
-import { actionBtn, FormField, onSubmitForm } from "./settings-shared-utils";
+import { TabStrip } from "./model-selection-fields";
+import { actionBtn, onSubmitForm } from "./settings-shared-utils";
 
 const sshEp = (c: P.ConnectionRecordView) =>
   c.host ? `${c.username ? `${c.username}@` : ""}${c.host}${c.port && c.port !== 22 ? `:${c.port}` : ""}` : "";
@@ -47,49 +47,7 @@ const statusRow = (label: string, right?: ReactNode) => (
     <span className="inline-flex items-center gap-2"><Spinner size="sm" />{label}</span>{right}
   </div>
 );
-const moreOptions = (children: ReactNode) => (
-  <Disclosure>
-    <Disclosure.Heading>
-      <Disclosure.Trigger className="inline-flex min-h-(--kulo-control-height-compact) items-center gap-2 text-sm text-muted">
-        {t("更多选项", "More options")}<Disclosure.Indicator />
-      </Disclosure.Trigger>
-    </Disclosure.Heading>
-    <Disclosure.Content><Disclosure.Body className="kulo-form-stack pt-4">{children}</Disclosure.Body></Disclosure.Content>
-  </Disclosure>
-);
-function NamedSelect({ label, value, placeholder, isDisabled, isRequired, disabledKeys, valueText, options, onChange }: {
-  label: string; value: string | null; placeholder?: string; isDisabled?: boolean; isRequired?: boolean;
-  disabledKeys?: readonly string[]; valueText?: string;
-  options: readonly { value: string; label: string; text?: string; sub?: string }[]; onChange: (v: string) => void;
-}) {
-  return (
-    <Select
-      className="kulo-form-field" variant="secondary" fullWidth isDisabled={isDisabled} isRequired={isRequired}
-      disabledKeys={disabledKeys} value={value} placeholder={placeholder} onChange={(v) => { if (v) onChange(String(v)); }}
-    >
-      <Label>{label}</Label>
-      <Select.Trigger>
-        <Select.Value className={valueText ? "truncate" : undefined}>{valueText ? () => valueText : undefined}</Select.Value>
-        <Select.Indicator />
-      </Select.Trigger>
-      <Select.Popover>
-        <ListBox aria-label={label}>
-          {options.map((o) => (
-            <ListBox.Item key={o.value} id={o.value} textValue={o.text ?? o.label}>
-              {o.sub ? (
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-sm text-foreground">{o.label}</span>
-                  <span className="break-words text-xs text-muted">{o.sub}</span>
-                </div>
-              ) : o.label}
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          ))}
-        </ListBox>
-      </Select.Popover>
-    </Select>
-  );
-}
+
 type ModalState = {
   mode: string; platform: string; hubUrl: string; customAddr: boolean; name: string; connId: string; rootDir: string;
   cancelling: boolean; p2pRev: number; inv?: P.DeviceInvitation; sshDevId?: string;
@@ -276,17 +234,14 @@ export function AddDeviceModal({
     const go = (a: "create" | "verify") => { if (!s.busy) void close().then(() => onOpenSshCredentials(a)); };
     const dis = busy || jobRunning;
     const vBtn = ssh.unverifiedCount > 0 && actionBtn(t("前往验证", "Verify credentials"), () => go("verify"), { variant, isDisabled: dis });
-    const cBtn = actionBtn(
-      <><KuloIcon name="add" size={14} />{t("添加 SSH 凭据", "Add SSH credential")}</>,
-      () => go("create"), { variant, isDisabled: dis },
-    );
+    const cBtn = actionBtn(<><KuloIcon name="add" size={14} />{t("添加 SSH 凭据", "Add SSH credential")}</>, () => go("create"), { variant, isDisabled: dis });
     return <div className="flex flex-wrap items-center gap-2">{verifyFirst ? vBtn : cBtn}{verifyFirst ? cBtn : vBtn}</div>;
   };
   const tabs = [
-    ["command", t("运行命令", "Run command"), sshLocked],
-    ["mobile", t("手机扫码", "Scan with phone"), sshLocked || Boolean(s.inv)],
-    sshSupported && ["ssh", t("SSH 连接", "SSH connection"), busy || Boolean(s.inv)],
-  ].filter((x): x is [string, string, boolean] => Boolean(x));
+    { id: "command", label: t("运行命令", "Run command"), disabled: sshLocked },
+    { id: "mobile", label: t("手机扫码", "Scan with phone"), disabled: sshLocked || Boolean(s.inv) },
+    ...(sshSupported ? [{ id: "ssh", label: t("SSH 连接", "SSH connection"), disabled: busy || Boolean(s.inv) }] : []),
+  ];
   const badUrl = Boolean(s.hubUrl) && !addrValid;
   const errAlert = (title: ReactNode, action?: ReactNode) => <StatusAlert status="danger" className="mt-4 break-words" title={title} action={action} />;
   const emptySsh = ssh.all.length === 0 ? t("尚未添加 SSH 凭据", "No SSH credentials added")
@@ -305,9 +260,7 @@ export function AddDeviceModal({
           {!connected && mode === "command" && (s.inv && !expired ? (
             <>
               <Button variant="secondary" isDisabled={busy} onPress={() => copy(s.inv!.agentInstructions)}>{t("复制给 Agent", "Copy for agent")}</Button>
-              <Button variant="primary" isDisabled={busy} onPress={() => command && copy(command)}>
-                <KuloIcon name="copy" size={16} />{t("复制命令", "Copy command")}
-              </Button>
+              <Button variant="primary" isDisabled={busy} onPress={() => command && copy(command)}><KuloIcon name="copy" size={16} />{t("复制命令", "Copy command")}</Button>
             </>
           ) : (
             <Button variant="primary" isPending={s.busy === "invite"} isDisabled={busy || !addrValid} onPress={generate}>
@@ -315,10 +268,7 @@ export function AddDeviceModal({
             </Button>
           ))}
           {!connected && sshSupported && mode === "ssh" && !s.sshDevId && ssh.eligible.length > 0 && (
-            <Button
-              type="submit" form="kulo-device-ssh" variant="primary"
-              isPending={s.busy === "ssh-start" || jobRunning} isDisabled={busy || jobRunning || !selSsh}
-            >
+            <Button type="submit" form="kulo-device-ssh" variant="primary" isPending={s.busy === "ssh-start" || jobRunning} isDisabled={busy || jobRunning || !selSsh}>
               {t("添加设备", "Add device")}
             </Button>
           )}
@@ -326,25 +276,18 @@ export function AddDeviceModal({
       }
     >
       {connected ? <StatusAlert status="success" title={`${target?.name ?? ""} ${t(" 已连接", " Connected")}`} /> : (
-        <Tabs className="w-full min-w-0 gap-0" selectedKey={mode} onSelectionChange={(k) => patch({ mode: String(k), error: undefined })}>
-          <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
-            <Tabs.List aria-label={t("设备接入方式", "Device connection method")} className="w-max">
-              {tabs.map(([id, label, dis]) => (
-                <Tabs.Tab key={id} id={id} className="w-auto shrink-0 whitespace-nowrap" isDisabled={dis}>
-                  {label}<Tabs.Indicator />
-                </Tabs.Tab>
-              ))}
-            </Tabs.List>
-          </Tabs.ListContainer>
-          {(s.error || pollError) && errAlert(
+        <TabStrip
+          rootClass="w-full min-w-0 gap-0" ariaLabel={t("设备接入方式", "Device connection method")}
+          selectedKey={mode} items={tabs} onChange={(next) => patch({ mode: next, error: undefined })}
+          beforePanels={(s.error || pollError) && errAlert(
             s.error ?? pollError,
             !s.error && <Button variant="tertiary" size="sm" onPress={() => void onRefresh()}>{t("刷新", "Refresh")}</Button>,
           )}
-
+        >
           <Tabs.Panel id="command" className={PANEL_CLS}>
             <div className="kulo-form-grid">
               {!s.customAddr ? (
-                <NamedSelect
+                <SelectField
                   label={t("主机地址", "Host URL")} value={addrValid ? s.hubUrl : null} placeholder={t("选择主机地址", "Select a host URL")} isDisabled={fieldsDis}
                   options={[...addresses.map(({ url, label }) => ({ value: url, label })), { value: "custom", label: t("自定义地址", "Custom URL") }]}
                   onChange={(v) => patch(v === "custom" ? { customAddr: true, hubUrl: "", error: undefined } : { hubUrl: v, error: undefined })}
@@ -353,29 +296,25 @@ export function AddDeviceModal({
                 isInvalid: badUrl, placeholder: "http://192.168.1.10:7788", spellCheck: false,
                 errorMessage: badUrl ? t("请使用其他设备可访问的 HTTP 或 HTTPS 地址", "Use an HTTP or HTTPS URL reachable by other devices") : undefined,
               })}
-              <NamedSelect
+              <SelectField
                 label={offerPin ? t("命令格式", "Command format") : t("目标系统", "Target system")}
                 value={format} isDisabled={busy} options={formatOpts} onChange={(platform) => patch({ platform })}
               />
             </div>
-            {moreOptions(ff("name", t("设备名称", "Device name"), fieldsDis, { maxLength: 100, placeholder: t("自动识别", "Detect automatically") }))}
+            <FoldSection title={t("更多选项", "More options")}>
+              {ff("name", t("设备名称", "Device name"), fieldsDis, { maxLength: 100, placeholder: t("自动识别", "Detect automatically") })}
+            </FoldSection>
             {s.inv && (
               <div className="min-w-0 overflow-hidden rounded-[14px] border border-border bg-surface-secondary">
                 <div className="flex min-h-11 items-center justify-between gap-3 border-b border-separator py-1 pr-2 pl-4 text-xs text-muted">
                   <span>{t("接入命令", "Connection command")}</span>
-                  {!expired && actionBtn(
-                    <><KuloIcon name="refresh" size={14} />{t("重新生成", "Regenerate")}</>,
-                    generate, { isDisabled: busy, isPending: s.busy === "invite" },
-                  )}
+                  {!expired && actionBtn(<><KuloIcon name="refresh" size={14} />{t("重新生成", "Regenerate")}</>, generate, { isDisabled: busy, isPending: s.busy === "invite" })}
                 </div>
                 <pre className={PRE_CLS} tabIndex={0} aria-label={t("设备接入命令", "Device connection command")}>{command}</pre>
               </div>
             )}
             {expired && <StatusAlert status="warning" title={t("接入命令已过期", "Connection command expired")} />}
-            {waiting && !pollError && statusRow(
-              t("等待设备接入", "Waiting for device"),
-              s.inv && <span className="text-xs tabular-nums">{validUntil(s.inv.expiresAt)}</span>,
-            )}
+            {waiting && !pollError && statusRow(t("等待设备接入", "Waiting for device"), s.inv && <span className="text-xs tabular-nums">{validUntil(s.inv.expiresAt)}</span>)}
           </Tabs.Panel>
 
           <Tabs.Panel id="mobile" className={PANEL_CLS}>
@@ -398,22 +337,20 @@ export function AddDeviceModal({
                   <StatusAlert status="warning" title={t("本地凭据库不可用", "Local credential vault unavailable")} />
                 ) : ssh.eligible.length > 0 ? (
                   <form id="kulo-device-ssh" className="kulo-form-stack" onSubmit={onSubmitForm(addSsh)} onKeyDown={guardImeEnter}>
-                    <NamedSelect
+                    <SelectField
                       label={t("SSH 凭据", "SSH credential")} value={connId || null} isRequired isDisabled={sshLocked} disabledKeys={ssh.disabledKeys}
                       valueText={selSsh ? sshLbl(selSsh) : t("选择已验证的 SSH 凭据", "Select a verified SSH credential")}
                       options={ssh.all.map((i) => ({
-                        value: i.id, label: i.name, text: sshLbl(i),
-                        sub: [sshEp(i), sshTag(i, boundIds)].filter(Boolean).join(" · ") || undefined,
+                        value: i.id, label: i.name, textValue: sshLbl(i),
+                        description: [sshEp(i), sshTag(i, boundIds)].filter(Boolean).join(" · ") || undefined,
                       }))}
                       onChange={(v) => patch({ connId: v, error: undefined })}
                     />
                     {!s.sshDevId && credBtns()}
-                    {moreOptions(
-                      <>
-                        {ff("rootDir", t("工作目录", "Working directory"), sshLocked, { placeholder: t("使用默认目录", "Use default directory"), spellCheck: false })}
-                        {ff("name", t("设备名称", "Device name"), sshLocked, { maxLength: 100, placeholder: selSsh?.name ?? t("自动识别", "Detect automatically") })}
-                      </>,
-                    )}
+                    <FoldSection title={t("更多选项", "More options")}>
+                      {ff("rootDir", t("工作目录", "Working directory"), sshLocked, { placeholder: t("使用默认目录", "Use default directory"), spellCheck: false })}
+                      {ff("name", t("设备名称", "Device name"), sshLocked, { maxLength: 100, placeholder: selSsh?.name ?? t("自动识别", "Detect automatically") })}
+                    </FoldSection>
                   </form>
                 ) : (
                   <div className="flex flex-col items-start gap-3 rounded-[14px] border border-border bg-surface-secondary p-4">
@@ -432,7 +369,7 @@ export function AddDeviceModal({
             </Tabs.Panel>
           )}
           {target?.error && errAlert(target.error)}
-        </Tabs>
+        </TabStrip>
       )}
     </AppModal>
   );

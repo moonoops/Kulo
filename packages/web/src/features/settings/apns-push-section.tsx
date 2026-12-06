@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Label, Spinner, Switch, toast } from "@heroui/react";
-import type { ApnsPushConfigView, CloudP2pView } from "@kulo/protocol";
+import { CloudP2pViewSchema, type ApnsPushConfigView, type CloudP2pConfigUpdateRequest, type CloudP2pView } from "@kulo/protocol";
 import { SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
+import { rest } from "../../kulo-api-rest";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { PUSH_CONFIG_UPDATED_EVENT, getApnsPushConfig, saveApnsPushConfig } from "./apns-api";
-import { CLOUD_P2P_UPDATED_EVENT, getCloudP2pConfig, saveCloudP2pConfig } from "./cloud-p2p-api";
 import { SettingsList, SettingsSection } from "./settings-layout";
 import { actionBtn, focusLater } from "./settings-shared-utils";
+
+export const CLOUD_P2P_UPDATED_EVENT = "kulo:cloud-p2p-updated";
+const P2P_PATH = "/api/mobile/cloud/p2p/config";
+const getCloudP2pConfig = async (signal?: AbortSignal): Promise<CloudP2pView> => CloudP2pViewSchema.parse(await rest.get(P2P_PATH, { signal, redirect: "error" }));
+const saveCloudP2pConfig = async (body: CloudP2pConfigUpdateRequest): Promise<CloudP2pView> => CloudP2pViewSchema.parse(await rest.put(P2P_PATH, body, { redirect: "error" }));
 
 type PendingKey = "cloudP2pEnabled" | "pushRelayEnabled" | "contentPreview";
 type Chan = "push" | "p2p";

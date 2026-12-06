@@ -3,13 +3,68 @@ import { ProgressBar } from "@heroui/react";
 import type { CompletedTaskDisplayHours, ExecutionTrustMode, ExecutorSlotsConfig, KuloSettingsView, SlotSummary } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { SelectField, StatusAlert, SwitchRow, type SelectOption } from "../../components/ui-primitives";
-import { KuloApiError, kuloRest } from "../../kulo-api";
+import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
-import { ExecutorSettingConflict, ExecutorSettingWriter, executorSettingValue, type ExecutorSetting } from "./executor-setting-writer";
+import { useDirtyEffect, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { HelpTip } from "./model-selection-fields";
 import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { actionBtn, focusLater, useDirtyEffect } from "./settings-shared-utils";
+import { actionBtn, focusLater, is409 } from "./settings-shared-utils";
+
+export type ExecutorSetting = Exclude<keyof ExecutorSlotsConfig, "hostActionPermission">;
+const EXEC_DEFAULTS: Partial<ExecutorSlotsConfig> = {
+  maxSubagentsPerTicket: 4, watchdogMinutes: 5, completedTaskDisplayHours: 3,
+  autoArchiveEnabled: true, autoArchiveDays: 7, executionTrustMode: "sandboxed",
+};
+export const executorSettingValue = <K extends ExecutorSetting>(v: ExecutorSlotsConfig, k: K): ExecutorSlotsConfig[K] =>
+  (v[k] === undefined ? EXEC_DEFAULTS[k] : v[k]) as ExecutorSlotsConfig[K];
+
+export class ExecutorSettingConflict extends Error {
+  constructor() {
+    super("Runtime settings changed before this value could be saved.");
+    this.name = "ExecutorSettingConflict";
+  }
+}
+
+export class ExecutorSettingWriter {
+  #cur: KuloSettingsView;
+  #tail: Promise<unknown> = Promise.resolve();
+  #blocked = false;
+  constructor(settings: KuloSettingsView, private readonly save: (rev: number, val: ExecutorSlotsConfig) => Promise<{ settings: KuloSettingsView }>) {
+    this.#cur = settings;
+  }
+  get snapshot() { return this.#cur; }
+  get blocked() { return this.#blocked; }
+  #fail(): never {
+    this.#blocked = true;
+    throw new ExecutorSettingConflict();
+  }
+  accept(next: KuloSettingsView): void {
+    const rev = next.blocks.executor.revision, cur = this.#cur.blocks.executor.revision;
+    if (rev > cur || (rev === cur && next.globalRevision > this.#cur.globalRevision)) this.#cur = next;
+  }
+  reload(next: KuloSettingsView): void {
+    this.accept(next);
+    this.#blocked = false;
+  }
+  commit<K extends ExecutorSetting>(key: K, value: ExecutorSlotsConfig[K], expected = executorSettingValue(this.#cur.blocks.executor.value, key)): Promise<KuloSettingsView> {
+    const run = async () => {
+      if (this.#blocked) throw new ExecutorSettingConflict();
+      const { revision, value: cur } = this.#cur.blocks.executor, saved = executorSettingValue(cur, key);
+      if (Object.is(saved, value)) return this.#cur;
+      if (!Object.is(saved, expected)) this.#fail();
+      try {
+        this.accept((await this.save(revision, { ...cur, [key]: value })).settings);
+        if (!Object.is(executorSettingValue(this.#cur.blocks.executor.value, key), value)) this.#fail();
+        return this.#cur;
+      } catch (err) {
+        if (is409(err)) this.#blocked = true;
+        throw err;
+      }
+    };
+    return (this.#tail = this.#tail.then(run, run));
+  }
+}
 
 type NumKey = "maxConcurrentWorkers" | "maxSubagentsPerTicket" | "watchdogMinutes" | "autoArchiveDays";
 type NumDraft = { value: number; base: number };
@@ -61,6 +116,19 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
   const [writer] = useState(() => new ExecutorSettingWriter(settings, (rev, val) => kuloRest.saveSettingsBlock("executor", rev, val)));
   writer.accept(settings);
   const exec = writer.snapshot.blocks.executor;
+  const block = useSettingsBlockDraft({
+    block: "executor", serverRevision: exec.revision, serverValue: exec.value,
+    onSettingsUpdated: (latest) => {
+      writer.reload(latest);
+      const keep = (k: string) => !(k === "autoArchiveDays" && savedOf("autoArchiveEnabled") === false);
+      const remap = <V,>(o: Partial<Record<ExecutorSetting, V>>, fn: (k: ExecutorSetting, v: V) => V) =>
+        Object.fromEntries((Object.entries(o) as [ExecutorSetting, V][]).filter(([k]) => keep(k)).map(([k, v]) => [k, fn(k, v)]));
+      setDrafts(remap(draftsRef.current, (k, d) => ({ ...d, base: savedOf(k) as number })));
+      const msg = t("已加载最新配置，请确认后重试。", "Latest settings loaded. Review before retrying.");
+      setFailures((cur) => remap(cur, (_, f) => ({ ...f, conflict: false, message: msg })));
+      onSettingsUpdated(latest);
+    },
+  });
   const savedOf = <K extends ExecutorSetting>(k: K) => executorSettingValue(writer.snapshot.blocks.executor.value, k);
   const lbl = (k: ExecutorSetting) => t(LABELS[k][0], LABELS[k][1]);
   const [drafts, setDraftsState] = useState<Partial<Record<NumKey, NumDraft>>>({});
@@ -69,12 +137,11 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
   const pendingRef = useRef(pending);
   const [targets, setTargets] = useState<Partial<ExecutorSlotsConfig>>({});
   const [failures, setFailures] = useState<Partial<Record<ExecutorSetting, Failure>>>({});
-  const [reload, setReload] = useState<{ busy: boolean; err?: string }>({ busy: false });
   const [confirmTrusted, setConfirmTrusted] = useState(false);
   const displayFocus = useSelectFocus(!pending.completedTaskDisplayHours);
   const trustFocus = useSelectFocus(!pending.executionTrustMode && !confirmTrusted);
 
-  const busy = reload.busy || Object.keys(pending).length > 0;
+  const busy = block.busy || Object.keys(pending).length > 0;
   useSettingsPending(busy);
   const trustMode: ExecutionTrustMode = targets.executionTrustMode ?? (savedOf("executionTrustMode") ?? "sandboxed");
   const autoArchive = savedOf("autoArchiveEnabled") !== false;
@@ -116,7 +183,7 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
       if (key === "autoArchiveEnabled" && value === false) discardNum("autoArchiveDays");
       onSettingsUpdated(latest);
     } catch (err) {
-      const conflict = err instanceof ExecutorSettingConflict || (err instanceof KuloApiError && err.status === 409);
+      const conflict = err instanceof ExecutorSettingConflict || is409(err);
       const message = conflict ? t("配置已被其他会话修改，本地输入已保留。", "Settings changed elsewhere. Input kept.")
         : err instanceof Error ? err.message : t("保存失败", "Failed to save");
       setFailures((cur) => ({ ...cur, [key]: { value, conflict, message } }));
@@ -132,23 +199,7 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
     if (draft) return saveSetting(k, value, draft.base);
   };
 
-  async function reloadLatest() {
-    if (busy) return;
-    setReload({ busy: true });
-    try {
-      writer.reload(await kuloRest.getSettings());
-      const keep = (k: string) => !(k === "autoArchiveDays" && savedOf("autoArchiveEnabled") === false);
-      const remap = <V,>(o: Partial<Record<ExecutorSetting, V>>, fn: (k: ExecutorSetting, v: V) => V) =>
-        Object.fromEntries((Object.entries(o) as [ExecutorSetting, V][]).filter(([k]) => keep(k)).map(([k, v]) => [k, fn(k, v)]));
-      setDrafts(remap(draftsRef.current, (k, d) => ({ ...d, base: savedOf(k) as number })));
-      const msg = t("已加载最新配置，请确认后重试。", "Latest settings loaded. Review before retrying.");
-      setFailures((cur) => remap(cur, (_, f) => ({ ...f, conflict: false, message: msg })));
-      onSettingsUpdated(writer.snapshot);
-      setReload({ busy: false });
-    } catch (err) {
-      setReload({ busy: false, err: err instanceof Error ? err.message : t("同步最新设置失败", "Failed to sync latest settings") });
-    }
-  }
+  const reloadLatest = () => { if (!busy) void block.reloadLatest(); };
 
   const numField = (k: NumKey, unit: string, extra?: { labelAction?: ReactNode; isDisabled?: boolean }) => {
     const value = drafts[k]?.value ?? (savedOf(k) as number);
@@ -164,10 +215,7 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
     );
   };
   const swRow = (k: "paused" | "autoArchiveEnabled", selected: boolean, onChange: (v: boolean) => void) => (
-    <SwitchRow
-      label={lbl(k)} isSelected={selected} onChange={onChange}
-      isReadOnly={Boolean(pending[k])} isDisabled={writer.blocked} isPending={Boolean(pending[k])}
-    />
+    <SwitchRow label={lbl(k)} isSelected={selected} onChange={onChange} isReadOnly={Boolean(pending[k])} isDisabled={writer.blocked} isPending={Boolean(pending[k])} />
   );
   const selRow = <T extends string>(
     k: "executionTrustMode" | "completedTaskDisplayHours", value: T, options: readonly SelectOption<T>[],
@@ -215,10 +263,7 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
           {numField("maxConcurrentWorkers", t("个", ""))}
           {numField("maxSubagentsPerTicket", t("个", ""))}
           {numField("watchdogMinutes", t("分钟", "minutes"), {
-            labelAction: tip(
-              t("超时检查说明", "About inactivity checks"),
-              t("智能体持续无进展时主智能体主动检查状态，0 表示关闭。", "Main agent checks task status after inactivity. 0 disables."),
-            ),
+            labelAction: tip(t("超时检查说明", "About inactivity checks"), t("智能体持续无进展时主智能体主动检查状态，0 表示关闭。", "Main agent checks task status after inactivity. 0 disables.")),
           })}
           {selRow("completedTaskDisplayHours", displayHours === null ? "always" : String(displayHours), displayOpts, displayFocus, (v) => {
             const spec = DISPLAY_SPECS.find(([k]) => k === v);
@@ -233,11 +278,9 @@ export function ConcurrencyModule({ settings, slots, onSettingsUpdated, onDirtyC
       {writer.blocked && (
         <StatusAlert
           status="warning"
-          action={actionBtn(t("加载最新版本", "Load latest version"), () => void reloadLatest(), {
-            variant: "secondary", isPending: reload.busy, isDisabled: busy && !reload.busy,
-          })}
+          action={actionBtn(t("加载最新版本", "Load latest version"), () => void reloadLatest(), { variant: "secondary", isPending: block.reloading, isDisabled: busy && !block.reloading })}
         >
-          {reload.err ?? t("运行配置已更新，请加载最新版本后重试。", "Runtime settings changed. Load the latest version first.")}
+          {block.error ?? t("运行配置已更新，请加载最新版本后重试。", "Runtime settings changed. Load the latest version first.")}
         </StatusAlert>
       )}
       {(Object.entries(failures) as [ExecutorSetting, Failure][]).map(([k, f]) => (

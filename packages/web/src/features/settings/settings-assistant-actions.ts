@@ -68,3 +68,18 @@ export function resolveSettingsAppearanceUndo(action: Action, current: Appearanc
   }
   return action.previousAppearance;
 }
+
+export interface SettingsAssistantPageScope {
+  active: boolean;
+  module: Mod;
+  generation: number;
+}
+export function advanceSettingsAssistantPageScope(
+  prev: SettingsAssistantPageScope,
+  active: boolean,
+  module: Mod,
+): SettingsAssistantPageScope {
+  return prev.active === active && prev.module === module
+    ? prev
+    : { active, module, generation: prev.generation + 1 };
+}

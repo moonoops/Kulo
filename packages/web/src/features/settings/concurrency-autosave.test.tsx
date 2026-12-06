@@ -7,13 +7,12 @@ import { deferred, reactHarness } from "../../../test/helpers/react-harness";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { SelectField, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
-import { ConcurrencyModule } from "./concurrency-module";
-import { ExecutorSettingConflict, ExecutorSettingWriter, executorSettingValue } from "./executor-setting-writer";
+import { ConcurrencyModule, ExecutorSettingConflict, ExecutorSettingWriter, executorSettingValue } from "./concurrency-module";
 import { SettingsNumberField } from "./settings-layout";
 
 const state = vi.hoisted(() => ({ pending: false }));
 vi.mock("react", async (orig) => (await import("../../../test/helpers/react-harness")).mockReactModule(await orig<typeof import("react")>()));
-vi.mock("../../kulo-i18n", () => ({ useI18n: () => ({ t: (zh: string) => zh }) }));
+vi.mock("../../kulo-i18n", () => ({ useI18n: () => ({ t: (zh: string) => zh }), translate: (zh: string) => zh }));
 vi.mock("./settings-save-activity", () => ({ useSettingsPending: (p: boolean) => { state.pending = p; } }));
 
 const baseVal: ExecutorSlotsConfig = { maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, paused: false, watchdogMinutes: 5, completedTaskDisplayHours: 3, autoArchiveEnabled: true, autoArchiveDays: 7 };

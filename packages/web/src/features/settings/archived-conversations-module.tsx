@@ -4,8 +4,8 @@ import { redactSensitiveText, type ProjectView, type TopicSummary } from "@kulo/
 import { SettingsTable, StatusAlert } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { useAsyncAction } from "../../lib/async-hooks";
-import { actionBtn, bindMapRef, cellCls, focusLater, loadingRow, TableCols, useKeyedAction } from "./settings-shared-utils";
+import { useAsyncAction, useKeyedAction } from "../../lib/async-hooks";
+import { actionBtn, bindMapRef, cellCls, focusLater, loadingRow, TableCols } from "./settings-shared-utils";
 
 const td = (k: string, c: ReactNode) => <Table.Cell className={cellCls(k)}>{c}</Table.Cell>;
 

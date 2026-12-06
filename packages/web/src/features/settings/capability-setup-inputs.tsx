@@ -1,10 +1,12 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
-import { Button, Input, Label, TextField } from "@heroui/react";
+import { useEffect, useState } from "react";
+import { Button } from "@heroui/react";
 import { redactSecrets as redact, type EnvNodeDescriptor as Env, type SettingsAssistantContext as Ctx, type SetupInputRequest as Req } from "@kulo/protocol";
+import { FormField } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
+import { useKeyedAction as useAct } from "../../lib/async-hooks";
 import { ActionCard } from "./model-selection-fields";
-import { actionBtn as btn, useKeyedAction as useAct } from "./settings-shared-utils";
+import { actionBtn as btn, Note } from "./settings-shared-utils";
 
 type Base = { clientId: string; connected: boolean; envs: Env[]; onChanged: () => void; onCompleted?: (r: Req) => void };
 
@@ -54,29 +56,26 @@ function SetupInput({ request: req, clientId: cid, connected, envs, onChanged, o
       if (!cancel) onCompleted?.(req);
     }, { onError: (_, c) => act.setError(safeSetupInputError(c, val)), onFinally: () => setSecret("") });
   };
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-    e.preventDefault();
-    submit();
-  };
-  const footer = (
-    <>
-      <Button size="sm" variant="tertiary" isDisabled={locked} onPress={() => submit(true)}>{t("取消", "Cancel")}</Button>
-      {btn(isSec ? t("保存密钥", "Save key") : t("已连接", "Connected"), () => submit(), { variant: "secondary", isPending: !!act.busy, isDisabled: locked || (isSec && !secret.trim()) })}
-    </>
-  );
   return (
-    <ActionCard title={req.label} footer={footer}>
+    <ActionCard
+      title={req.label}
+      footer={
+        <>
+          <Button size="sm" variant="tertiary" isDisabled={locked} onPress={() => submit(true)}>{t("取消", "Cancel")}</Button>
+          {btn(isSec ? t("保存密钥", "Save key") : t("已连接", "Connected"), () => submit(), { variant: "secondary", isPending: !!act.busy, isDisabled: locked || (isSec && !secret.trim()) })}
+        </>
+      }
+    >
       {isSec ? (
-        <TextField variant="primary" type="password" value={secret} onChange={setSecret} isDisabled={locked} className="kulo-context-field min-w-0">
-          <Label className="sr-only">{req.label}</Label>
-          <Input autoComplete="new-password" spellCheck={false} placeholder={t("输入 API Key", "Enter an API key")} onKeyDown={onKey} />
-        </TextField>
+        <FormField
+          layout="context" variant="primary" type="password" ariaLabel={req.label} value={secret} onChange={setSecret}
+          isDisabled={locked} autoComplete="new-password" placeholder={t("输入 API Key", "Enter an API key")} onEnter={() => submit()}
+        />
       ) : (
-        <p className="text-xs text-muted">{t(`在${dev ? ` ${dev} 的` : ""}主 Chrome 中授权 Flow 标签页`, `Authorize the Flow tab in primary Chrome${dev ? ` on ${dev}` : ""}`)}</p>
+        <Note>{t(`在${dev ? ` ${dev} 的` : ""}主 Chrome 中授权 Flow 标签页`, `Authorize the Flow tab in primary Chrome${dev ? ` on ${dev}` : ""}`)}</Note>
       )}
-      {expired && <p className="text-xs text-warning" role="status">{t("请求已过期，请重新发起", "This request has expired. Please start again.")}</p>}
-      {act.error && <p className="break-words text-xs text-danger" role="alert">{act.error}</p>}
+      {expired && <Note tone="warning">{t("请求已过期，请重新发起", "This request has expired. Please start again.")}</Note>}
+      {act.error && <Note tone="danger" alert>{act.error}</Note>}
     </ActionCard>
   );
 }

@@ -2,10 +2,11 @@ import { useEffect, useId, useState } from "react";
 import { Disclosure, Modal, toast } from "@heroui/react";
 import { DEFAULT_PUBLIC_ACCESS_PORT, validateNodePublicAccessConfig } from "@kulo/protocol";
 import type * as P from "@kulo/protocol";
-import { StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { StatusAlert, SwitchRow, FormField } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { deviceApi, errText, guardImeEnter, isPrimaryDevice } from "./device-api";
-import { actionBtn, FormField, modalFooter, onSubmitForm, useKeyedAction } from "./settings-shared-utils";
+import { actionBtn, modalFooter, onSubmitForm } from "./settings-shared-utils";
+import { useKeyedAction } from "../../lib/async-hooks";
 
 type Action = "save" | "verify";
 const parsePort = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v.trim()) : Number.NaN);

@@ -3,16 +3,14 @@ import { Button } from "@heroui/react";
 import { DropIndicator, GridList, GridListItem, useDragAndDrop } from "react-aria-components";
 import { redactSecrets, type SearchAdapterId, type SearchPlanInput, type SearchPlanView, type SearchSnapshot } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SecretField, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, FormField, SecretField, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { is409, runSnap } from "./computer-use-module";
+import { useKeyedAction, useRemoteSnapshot, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import {
-  actionBtn, FormField, loadingRow, modalFooter, onSubmitForm, srSwitch, statusChip, useDirtyEffect, useKeyedAction, useRemoteSnapshot,
-} from "./settings-shared-utils";
+import { actionBtn, is409, loadingRow, modalFooter, onSubmitForm, runSnap, srSwitch, statusChip } from "./settings-shared-utils";
 
 const DRAG_TYPE = "application/x-kulo-search-plan";
 const P = "kulo-search-plan-";
@@ -91,12 +89,7 @@ export function SearchPlanFields({ draft, onChange, disabled = false }: {
           name: !draft.name || draft.name === m.label ? ADAPTERS[adapter].label : draft.name,
         })}
       />
-      {!m.fixed && (
-        <FormField
-          label={t("MCP 地址", "MCP URL")} type="url" value={draft.baseUrl} onChange={(baseUrl) => upd({ baseUrl })}
-          isDisabled={disabled} isRequired autoComplete="off" spellCheck={false}
-        />
-      )}
+      {!m.fixed && <FormField label={t("MCP 地址", "MCP URL")} type="url" value={draft.baseUrl} onChange={(baseUrl) => upd({ baseUrl })} isDisabled={disabled} isRequired />}
       {draft.adapter !== "duckduckgo" && (
         <SecretField
           label={isExa ? t("API Key（可选）", "API key (optional)") : "API Key"} value={draft.apiKey} onChange={(apiKey) => upd({ apiKey })}
@@ -118,17 +111,38 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
   );
   const act = useKeyedAction();
   const [testError, setTestError] = useState<{ planId: string; revision?: number; message: string }>();
-  const [editor, setEditor] = useState<{ draft: SearchPlanDraft; err?: { msg: string; conflict: boolean } } | null>(null);
   const [remove, setRemove] = useState<SearchPlanView>();
+  const ed = useSettingsBlockDraft<SearchPlanDraft | null, SearchSnapshot>({
+    serverRevision: snapshot?.revision ?? 0,
+    serverValue: null,
+    onDirtyChange,
+    equals: (a) => !searchPlanDraftDirty(a ?? undefined),
+    extract: (next) => ({ revision: next.revision, value: null }),
+    reload: () => kuloRest.getSearch(),
+    save: async (_rev, d) => ({ settings: await kuloRest.saveSearchPlan(searchPlanInput(d!)) }),
+    onSettingsUpdated: (next) => {
+      accept(next);
+      setTestError(undefined);
+      onRefresh();
+    },
+  });
 
-  const draft = editor?.draft;
-  const draftDirty = searchPlanDraftDirty(draft);
-  const blocked = !connected || disabled || Boolean(act.busy);
-  useSettingsPending(act.busy === "save" || Boolean(act.busy?.startsWith("toggle:")));
-  useDirtyEffect(draftDirty, onDirtyChange);
+  const draft = ed.draft;
+  const draftDirty = searchPlanDraftDirty(draft ?? undefined);
+  const anyBusy = Boolean(act.busy) || ed.busy;
+  const blocked = !connected || disabled || anyBusy;
+  useSettingsPending(ed.saving || Boolean(act.busy?.startsWith("toggle:")));
 
-  const closeEd = () => setEditor(null);
-  const setEdErr = (msg: string, conflict = false) => setEditor((cur) => cur && { ...cur, err: { msg, conflict } });
+  const closeEd = () => {
+    ed.setDraft(null);
+    ed.setError(null);
+    ed.setConflict(false);
+  };
+  const openEd = (plan?: SearchPlanView) => {
+    ed.setDraft(searchPlanDraft(plan));
+    ed.setError(null);
+    ed.setConflict(false);
+  };
   const mutate = (op: string, work: () => Promise<SearchSnapshot>, onDone?: () => void, onErr?: (m: string, c: unknown) => void) => {
     if (blocked) return;
     runSnap(act, accept, onRefresh, op, work, {
@@ -146,19 +160,19 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
   };
   const save = () => {
     if (!draft || blocked) return;
-    if (!draft.name.trim()) return setEdErr(t("请输入方案名称。", "Enter a plan name."));
-    mutate("save", () => kuloRest.saveSearchPlan(searchPlanInput(draft)), closeEd, (msg, c) => setEdErr(msg, is409(c)));
+    if (!draft.name.trim()) {
+      ed.setError(t("请输入方案名称。", "Enter a plan name."));
+      return;
+    }
+    void ed.saveDraft(draft);
   };
-  const reloadDraft = () => {
+  const reloadDraft = async () => {
     if (!draft?.original) return;
-    void act.run("reload", async () => {
-      const next = await kuloRest.getSearch();
-      if (!act.mounted.current) return;
-      accept(next);
-      const latest = next.plans.find((p) => p.id === draft.original!.id);
-      if (latest) setEditor({ draft: searchPlanDraft(latest) });
-      else setEdErr(t("此搜索方案已被移除。", "This search plan has been removed."));
-    }, { keepError: true, onError: (msg) => setEdErr(msg) });
+    const latestSnap = await ed.reloadLatest();
+    if (!latestSnap) return;
+    const latest = latestSnap.plans.find((p) => p.id === draft.original!.id);
+    if (latest) openEd(latest);
+    else ed.setError(t("此搜索方案已被移除。", "This search plan has been removed."));
   };
   const test = (plan: SearchPlanView) => {
     const latest = snapshot?.plans.find((i) => i.id === plan.id);
@@ -215,9 +229,7 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
           <span className="text-center text-sm tabular-nums text-muted" aria-label={t(`优先级 ${plan.priority}`, `Priority ${plan.priority}`)}>{plan.priority}</span>
           <div className={`${P}name min-w-0`}><span className="kulo-item-title">{plan.name}</span></div>
           <div className={`${P}service text-sm`}>{ADAPTERS[plan.adapter].label}{free && <span className="text-muted"> {t("· 免费", "· Free")}</span>}</div>
-          <div className={`${P}status`}>
-            {statusChip(testing ? t("测试中", "Testing") : status, failed ? "danger" : plan.status === "ready" && plan.enabled ? "success" : "default")}
-          </div>
+          <div className={`${P}status`}>{statusChip(testing ? t("测试中", "Testing") : status, failed ? "danger" : plan.status === "ready" && plan.enabled ? "success" : "default")}</div>
           {srSwitch({
             className: `${P}switch justify-self-center`, label: `${t("启用", "Enable")}${plan.name}`, isSelected: plan.enabled, isDisabled: blocked,
             onChange: (enabled) => mutate(`toggle:${plan.id}`, () => kuloRest.saveSearchPlan({
@@ -225,10 +237,8 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
             })),
           })}
           <div className={`${P}actions flex w-full items-center justify-center gap-1`}>
-            {rowBtn("测试", "Test", () => test(plan), {
-              ariaLabel: testAria, isDisabled: !connected || disabled || Boolean(act.busy && !testing), isPending: testing,
-            })}
-            {rowBtn("编辑", "Edit", () => setEditor({ draft: searchPlanDraft(plan) }))}
+            {rowBtn("测试", "Test", () => test(plan), { ariaLabel: testAria, isDisabled: !connected || disabled || Boolean(act.busy && !testing), isPending: testing })}
+            {rowBtn("编辑", "Edit", () => openEd(plan))}
             {rowBtn("删除", "Delete", () => setRemove(plan))}
           </div>
         </div>
@@ -242,10 +252,8 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
       title={t("搜索方案", "Search plans")} className="kulo-search-plans"
       action={
         <div className="flex flex-wrap items-center gap-2">
-          {actionBtn(t("刷新", "Refresh"), () => void refresh(), {
-            ariaLabel: t("刷新搜索配置", "Refresh search settings"), isDisabled: !connected || Boolean(act.busy), isPending: loading,
-          })}
-          {actionBtn(t("添加搜索方案", "Add search plan"), () => setEditor({ draft: searchPlanDraft() }), { variant: "secondary", isDisabled: blocked || !snapshot })}
+          {actionBtn(t("刷新", "Refresh"), () => void refresh(), { ariaLabel: t("刷新搜索配置", "Refresh search settings"), isDisabled: !connected || anyBusy, isPending: loading })}
+          {actionBtn(t("添加搜索方案", "Add search plan"), () => openEd(), { variant: "secondary", isDisabled: blocked || !snapshot })}
         </div>
       }
     >
@@ -258,14 +266,14 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
       {act.error && <StatusAlert status="danger" title={t("操作未完成", "Action failed")}>{act.error}</StatusAlert>}
       {loading && !snapshot && loadingRow(t("加载搜索配置…", "Loading search settings…"))}
       {snapshot && (
-        <div className="kulo-search-plan-scroll scrollbar" aria-busy={Boolean(act.busy) || loading || undefined}>
+        <div className="kulo-search-plan-scroll scrollbar" aria-busy={anyBusy || loading || undefined}>
           <div className={`${P}list`}>
             <div className={`${P}head kulo-table-header`} aria-hidden="true">
               {cols.map((c, i) => <span key={i} className={typeof c === "string" ? undefined : c[1]}>{typeof c === "string" ? c : c[0]}</span>)}
             </div>
             <GridList
               aria-label={t("搜索调用优先级", "Search priority")} items={rowItems} selectionMode="none"
-              dragAndDropHooks={dragAndDropHooks} dependencies={[act.busy, connected, disabled, testError]} className="flex min-w-0 flex-col outline-none"
+              dragAndDropHooks={dragAndDropHooks} dependencies={[act.busy, ed.busy, connected, disabled, testError]} className="flex min-w-0 flex-col outline-none"
               renderEmptyState={() => <div className="kulo-table-empty-state">{t("尚未添加搜索方案", "No search plans added")}</div>}
             >
               {renderPlan}
@@ -275,19 +283,18 @@ export function SearchModule({ snapshot: incoming, connected, disabled = false, 
       )}
       {act.busy === "order" && <span className="text-xs text-muted" role="status">{t("正在保存优先级…", "Saving priority…")}</span>}
       <AppModal
-        open={Boolean(draft)} onClose={closeEd} size="sm" busy={Boolean(act.busy)} isDirty={draftDirty} confirmDiscardWhenDirty
+        open={Boolean(draft)} onClose={closeEd} size="sm" busy={anyBusy} isDirty={draftDirty} confirmDiscardWhenDirty
         title={draft?.original ? t("编辑搜索方案", "Edit search plan") : t("添加搜索方案", "Add search plan")} bodyClassName="kulo-form-stack"
         footer={modalFooter({
-          formId: "kulo-search-plan-form", confirmLabel: t("保存", "Save"), busy: Boolean(act.busy), pending: act.busy === "save",
-          confirmDisabled: !connected || disabled || Boolean(act.busy && act.busy !== "save"), onCancel: closeEd,
+          formId: "kulo-search-plan-form", confirmLabel: t("保存", "Save"), busy: anyBusy, pending: ed.saving,
+          confirmDisabled: !connected || disabled || Boolean(act.busy) || ed.reloading, onCancel: closeEd,
         })}
       >
-        <form id="kulo-search-plan-form" className="kulo-form-stack" inert={Boolean(act.busy) || undefined} onSubmit={onSubmitForm(save)}>
-          {draft && <SearchPlanFields draft={draft} onChange={(next) => setEditor((cur) => cur && { ...cur, draft: next })} disabled={!connected || disabled} />}
-          {editor?.err && (
-            <StatusAlert status="danger"
-              action={editor.err.conflict && actionBtn(t("载入最新配置", "Load latest settings"), reloadDraft, { variant: "secondary", isDisabled: Boolean(act.busy) })}>
-              {editor.err.msg}
+        <form id="kulo-search-plan-form" className="kulo-form-stack" inert={anyBusy || undefined} onSubmit={onSubmitForm(save)}>
+          {draft && <SearchPlanFields draft={draft} onChange={ed.setDraft} disabled={!connected || disabled} />}
+          {ed.error && (
+            <StatusAlert status="danger" action={ed.conflict && actionBtn(t("载入最新配置", "Load latest settings"), () => void reloadDraft(), { variant: "secondary", isDisabled: anyBusy })}>
+              {ed.error}
             </StatusAlert>
           )}
         </form>

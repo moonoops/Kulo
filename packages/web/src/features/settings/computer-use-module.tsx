@@ -1,66 +1,60 @@
-import { useRef, type ReactNode } from "react";
+import { useRef, useState } from "react";
 import { Chip, Table } from "@heroui/react";
 import type { ComputerUseSettings, EnvNodeDescriptor } from "@kulo/protocol";
 import { SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
-import { KuloApiError, kuloRest } from "../../kulo-api";
+import { kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { generateClientId } from "../../lib/async-hooks";
+import { generateClientId, useMonotonicSnapshot, useSettingsBlockDraft } from "../../lib/async-hooks";
 import { SettingsList, SettingsSection } from "./settings-layout";
-import { useSettingsPending } from "./settings-save-activity";
-import {
-  actionBtn, bindMapRef, cellCls, emptyTableState, focusLater, statusChip, TableCols, useKeyedAction, useMonotonicSnapshot,
-} from "./settings-shared-utils";
+import { actionBtn, bindMapRef, emptyTableState, focusLater, statusChip, TableCols, td } from "./settings-shared-utils";
 
 export interface ComputerUseSnapshotState { revision: number; computerUse: ComputerUseSettings }
 const PLATFORMS: Record<string, string> = { darwin: "macOS", win32: "Windows", linux: "Linux" };
-export const td = (k: string, c: ReactNode) => <Table.Cell className={cellCls(k)}>{c}</Table.Cell>;
-export const is409 = (c: unknown) => c instanceof KuloApiError && c.status === 409;
-export function runSnap<T>(
-  act: ReturnType<typeof useKeyedAction>, accept: (next: T) => void, onRefresh: () => void, op: string, work: () => Promise<T>,
-  o?: { onDone?: (next: T) => void; onErr?: (msg: string, c: unknown) => void; onFinally?: () => void; keep?: boolean },
-) {
-  void act.run(op, async () => {
-    const next = await work();
-    if (!act.mounted.current) return;
-    accept(next);
-    act.setError(undefined);
-    onRefresh();
-    o?.onDone?.(next);
-  }, {
-    keepError: o?.keep, onFinally: o?.onFinally,
-    onError: o?.onErr ?? ((msg) => {
-      act.setError(msg);
-      onRefresh();
-    }),
-  });
-}
+const DEFAULT_CU: ComputerUseSettings = { browserEnabled: true, desktopEnabled: true };
+
 export const acceptComputerUseState = (prev: ComputerUseSnapshotState | null, next: ComputerUseSnapshotState): ComputerUseSnapshotState =>
   !prev || next.revision > prev.revision ? next : prev;
+
 type Props = { state: ComputerUseSnapshotState | null; envs: EnvNodeDescriptor[]; connected: boolean; disabled?: boolean; onRefresh: () => void };
 export const ComputerUseModule = (props: Props) => <ComputerUseWorkspace key={props.state === null ? "unloaded" : "loaded"} {...props} />;
 
 function ComputerUseWorkspace({ state: incoming, envs, connected, disabled = false, onRefresh }: Props) {
   useI18n();
   const [state, accept] = useMonotonicSnapshot(incoming, (prev, next) => (next ? acceptComputerUseState(prev, next) : prev));
-  const act = useKeyedAction(t("电脑操控设置保存失败，请重试。", "Failed to save Computer Use settings."));
+  const [pendingTarget, setPendingTarget] = useState<"browser" | "desktop" | null>(null);
   const switches = useRef(new Map<"browser" | "desktop", HTMLElement>());
-  useSettingsPending(Boolean(act.busy));
+  const block = useSettingsBlockDraft<ComputerUseSettings, ComputerUseSnapshotState>({
+    serverRevision: state?.revision ?? 0,
+    serverValue: state?.computerUse ?? DEFAULT_CU,
+    extract: (s) => ({ revision: s.revision, value: s.computerUse }),
+    save: async (expectedRevision, next) => ({
+      settings: await kuloRest.updateComputerUse({ ...next, expectedRevision, commandId: generateClientId("computer-use") }),
+    }),
+    onSettingsUpdated: (next) => {
+      accept(next);
+      onRefresh();
+    },
+    fallbackError: t("电脑操控设置保存失败，请重试。", "Failed to save Computer Use settings."),
+  });
 
-  const current = state?.computerUse ?? { browserEnabled: true, desktopEnabled: true };
-  const blocked = !connected || disabled || !state || Boolean(act.busy);
+  const current = state?.computerUse ?? DEFAULT_CU;
+  const blocked = !connected || disabled || !state || block.busy;
   const computers = envs.filter((env) => env.executionKind !== "native-device");
 
-  const toggle = (target: "browser" | "desktop", enabled: boolean) => {
-    if (!state || !connected || disabled) return;
+  const toggle = async (target: "browser" | "desktop", enabled: boolean) => {
+    if (!state || !connected || disabled || block.busy) return;
+    setPendingTarget(target);
     const next = { ...current, [target === "browser" ? "browserEnabled" : "desktopEnabled"]: enabled };
-    runSnap(act, accept, onRefresh, target,
-      () => kuloRest.updateComputerUse({ ...next, expectedRevision: state.revision, commandId: generateClientId("computer-use") }),
-      { onFinally: () => { if (act.mounted.current) focusLater(() => switches.current.get(target)?.querySelector<HTMLInputElement>("input")?.focus()); } });
+    const saved = await block.saveDraft(next, state.revision);
+    if (!saved) onRefresh();
+    setPendingTarget(null);
+    focusLater(() => switches.current.get(target)?.querySelector<HTMLInputElement>("input")?.focus());
   };
+
   const statusOf = (on: boolean, cap: string): readonly [string, "default" | "success" | "warning"] => !on
     ? [t("已停用", "Disabled"), "default"] : !computers.length ? [t("已启用", "Enabled"), "success"]
-    : computers.some((e) => e.online && e.capabilities.includes(cap)) ? [t("可用", "Ready"), "success"]
-    : [t("设备未就绪", "Device unavailable"), "warning"];
+      : computers.some((e) => e.online && e.capabilities.includes(cap)) ? [t("可用", "Ready"), "success"]
+        : [t("设备未就绪", "Device unavailable"), "warning"];
   const controls = [
     ["browser", current.browserEnabled, "agent-browser", "浏览器操控", "Browser control"],
     ["desktop", current.desktopEnabled, "agent-desktop", "桌面操控", "Desktop control"],
@@ -85,11 +79,11 @@ function ComputerUseWorkspace({ state: incoming, envs, connected, disabled = fal
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-6" aria-busy={Boolean(act.busy) || undefined}>
+    <div className="flex min-w-0 flex-col gap-6" aria-busy={block.busy || undefined}>
       <SettingsSection title={t("电脑操控", "Computer Use")}>
-        {act.error && (
-          <StatusAlert status="danger" action={actionBtn(t("刷新", "Refresh"), onRefresh, { isDisabled: !connected || disabled || Boolean(act.busy) })}>
-            {act.error}
+        {block.error && (
+          <StatusAlert status="danger" action={actionBtn(t("刷新", "Refresh"), onRefresh, { isDisabled: !connected || disabled || block.busy })}>
+            {block.error}
           </StatusAlert>
         )}
         {!state ? emptyTableState({ hasData: false, connected: true, emptyLabel: "", loadLabel: t("加载电脑操控设置", "Loading Computer Use settings") }) : (
@@ -98,7 +92,7 @@ function ComputerUseWorkspace({ state: incoming, envs, connected, disabled = fal
               <div key={id} ref={bindMapRef(switches, id)}>
                 <SwitchRow
                   label={t(zh, en)} ariaLabel={t(`启用${zh}`, `Enable ${en.toLowerCase()}`)} labelAction={statusChip(...statusOf(selected, cap))}
-                  isSelected={selected} isDisabled={blocked} isPending={act.busy === id} onChange={(on) => toggle(id, on)}
+                  isSelected={selected} isDisabled={blocked} isPending={pendingTarget === id} onChange={(on) => void toggle(id, on)}
                 />
               </div>
             ))}

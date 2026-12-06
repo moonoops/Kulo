@@ -2,14 +2,14 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Chip, Modal, Spinner, Table, Tabs, type ChipProps } from "@heroui/react";
 import * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
-import { AppModal, SelectField, SettingsTable, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, SelectField, SettingsTable, StatusAlert, SwitchRow, FoldSection } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { formatRedactedError, usePolling } from "../../lib/async-hooks";
 import { AppleHealthProfileSection, AppleHealthTrainingSection } from "./apple-health-profile-section";
-import { FoldSection } from "./connection-setup-inputs";
 import * as api from "./health-api";
 import { SettingsList } from "./settings-layout";
+import { cellCls, colCls, focusLater, is409, onFilePick, parseI18nMap, trMap } from "./settings-shared-utils";
 
 type HealthTab = "overview" | "profile" | "training";
 type Confirm = { kind: "clear"; epoch: number } | { kind: "remove"; src: P.AppleHealthSourceSummary } | { kind: "checkin"; item: P.MainCheckin };
@@ -24,24 +24,12 @@ const RETENTION = [30, 90, 365, 0] as const;
 const SRC_KIND = { ios: "iPhone", ipados: "iPad", watch: "Apple Watch", mac_import: "Apple Health" } as const;
 const TABS = [["overview", "概览与同步", "Overview & Sync"], ["profile", "健康档案", "Profile"], ["training", "训练与复盘", "Training & Check-ins"]] as const;
 const PANEL_CLS = "data-[inert=true]:hidden";
-const colCls = (c: string) => `kulo-settings-table-column kulo-settings-table-${c}`;
-const cellCls = (c: string) => `kulo-settings-table-cell kulo-settings-table-${c}`;
 
-const parsePairs = (raw: string): Record<string, readonly [string, string]> =>
-  Object.fromEntries(raw.trim().split(/;;\s*|\n/).filter(Boolean).map((e) => {
-    const [k, zh, en] = e.trim().split("|");
-    return [k!, [zh!, en!] as const];
-  }));
-const tr = (map: Record<string, readonly [string, string]>, key: string) => {
-  const p = Object.hasOwn(map, key) ? map[key] : undefined;
-  return p ? t(p[0], p[1]) : key;
-};
-
-const CATS = parsePairs(
+const CATS = parseI18nMap(
   "activity|活动|Activity;;heart|心脏|Heart;;vitals|生命体征|Vitals;;sleep|睡眠|Sleep;;"
   + "workouts|锻炼|Workouts;;body|身体测量|Body measurements;;lifestyle|生活方式|Lifestyle",
 );
-const METRICS = parsePairs(`
+const METRICS = parseI18nMap(`
 steps|步数|Steps;;active_energy_kcal|活动能量|Active energy;;basal_energy_kcal|静息能量|Resting energy
 distance_walking_running_m|步行与跑步距离|Walking and running distance;;flights_climbed|爬楼层数|Flights climbed
 exercise_minutes|锻炼时间|Exercise minutes;;stand_minutes|站立时间|Stand minutes;;heart_rate_bpm|心率|Heart rate
@@ -55,8 +43,8 @@ dietary_water_ml|饮水量|Water intake;;mindful_minutes|正念时间|Mindful mi
 body_mass_kg|体重|Weight;;height_cm|身高|Height;;body_fat_pct|体脂率|Body fat;;bmi|身体质量指数|BMI
 lean_body_mass_kg|去脂体重|Lean body mass;;sleep|睡眠|Sleep;;workouts|锻炼|Workouts
 `);
-const JOB_LABEL = parsePairs("queued|等待导入|Queued;;running|正在导入|Importing;;succeeded|导入完成|Import complete;;failed|导入失败|Import failed;;cancelled|导入已取消|Import cancelled");
-const PAUSED = parsePairs("owner_paused|已暂停|Paused;;topic_archived|话题已归档|Topic archived;;topic_deleted|话题已删除|Topic deleted;;root_rotated|主对话已更换|Main conversation changed");
+const JOB_LABEL = parseI18nMap("queued|等待导入|Queued;;running|正在导入|Importing;;succeeded|导入完成|Import complete;;failed|导入失败|Import failed;;cancelled|导入已取消|Import cancelled");
+const PAUSED = parseI18nMap("owner_paused|已暂停|Paused;;topic_archived|话题已归档|Topic archived;;topic_deleted|话题已删除|Topic deleted;;root_rotated|主对话已更换|Main conversation changed");
 const COV_STATE: Record<P.AppleHealthMetricCoverageStatus, readonly [string, string, ChipProps["color"]]> = {
   ok: ["有数据", "Available", "success"], no_data: ["无数据", "No data", "default"],
   locked: ["已锁定", "Locked", "warning"], backfilling: ["回填中", "Backfilling", "accent"],
@@ -89,9 +77,7 @@ function errText(c: unknown): string {
     if (c.message === "clear_epoch_mismatch") {
       return t("健康数据已在其他位置清空。请查看最新状态后再确认。", "Health data was cleared elsewhere. Review the refreshed status before confirming again.");
     }
-    if ((c.code ?? c.message) === "health_source_disabled") {
-      return t("请先启用 Apple 健康数据源。", "Enable Apple Health before importing.");
-    }
+    if ((c.code ?? c.message) === "health_source_disabled") return t("请先启用 Apple 健康数据源。", "Enable Apple Health before importing.");
   }
   return formatRedactedError(c, t("无法访问 Apple 健康", "Apple Health is unavailable"));
 }
@@ -145,20 +131,34 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
   const liveJob = job?.status === "running" || job?.status === "queued" ? job.jobId : undefined;
   const patch = (p: Partial<Loaded> | ((c: Loaded) => Loaded)) => setData((c) => (typeof p === "function" ? p(c) : { ...c, ...p }));
   const readFailed = (c: unknown) => {
-    if (api.isHealthOwnerError(c)) { setData({ checkins: null, reading: false }); setConfirm(undefined); }
+    if (api.isHealthOwnerError(c)) {
+      setData({ checkins: null, reading: false });
+      setConfirm(undefined);
+    }
     setReadErr(errText(c));
   };
 
   useEffect(() => {
     setReadErr(undefined);
-    if (!open || !connected) { setData(EMPTY); setConfirm(undefined); setActErr(undefined); return; }
-    if (mutating.current) { refresh.current = true; return; }
+    if (!open || !connected) {
+      setData(EMPTY);
+      setConfirm(undefined);
+      setActErr(undefined);
+      return;
+    }
+    if (mutating.current) {
+      refresh.current = true;
+      return;
+    }
     patch({ reading: true });
     const ctrl = new AbortController();
     activeRead.current = ctrl;
     const opt = async <T,>(req: Promise<T>) => {
       try { return await req; }
-      catch (c) { if (!ctrl.signal.aborted && !(c instanceof KuloApiError && c.status === 404)) setReadErr(errText(c)); return undefined; }
+      catch (c) {
+        if (!ctrl.signal.aborted && !(c instanceof KuloApiError && c.status === 404)) setReadErr(errText(c));
+        return undefined;
+      }
     };
     void (async () => {
       try {
@@ -188,19 +188,28 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
       patch({ job: next });
       if (next.status !== "running" && next.status !== "queued") setReload((n) => n + 1);
     } catch (c) {
-      if (c instanceof KuloApiError && c.status === 404) { patch({ job: undefined }); setReload((n) => n + 1); }
-      else readFailed(c);
+      if (c instanceof KuloApiError && c.status === 404) {
+        patch({ job: undefined });
+        setReload((n) => n + 1);
+      } else readFailed(c);
     }
   }, 1000, { enabled: Boolean(open && connected && liveJob), pauseWhenHidden: false });
 
   const run = async (kind: NonNullable<typeof pending>, fn: () => Promise<void>) => {
     if (!connected || !status || mutating.current) return;
-    mutating.current = true; refresh.current = Boolean(activeRead.current); activeRead.current?.abort();
-    setPending(kind); setActErr(undefined);
+    mutating.current = true;
+    refresh.current = Boolean(activeRead.current);
+    activeRead.current?.abort();
+    setPending(kind);
+    setActErr(undefined);
     try { await fn(); }
     catch (c) {
-      if (api.isHealthOwnerError(c)) { refresh.current = false; readFailed(c); return; }
-      if (c instanceof KuloApiError && c.status === 409) refresh.current = true;
+      if (api.isHealthOwnerError(c)) {
+        refresh.current = false;
+        readFailed(c);
+        return;
+      }
+      if (is409(c)) refresh.current = true;
       setActErr(errText(c));
     } finally {
       mutating.current = false;
@@ -214,12 +223,18 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
     patch((c) => ({ ...c, status: c.status && { ...c.status, config: cfg } }));
     if (p.enabled !== undefined && ext) {
       try { patch({ ext: await api.updateAppleHealthExtConfig({ sourceState: p.enabled ? "receiving" : "owner_paused" }) }); }
-      catch (c) { refresh.current = true; throw c; }
+      catch (c) {
+        refresh.current = true;
+        throw c;
+      }
     }
     if (p.retentionDays !== undefined) refresh.current = true;
   });
 
-  const ask = (next: Confirm, el: Element) => { retFocus.current = el instanceof HTMLElement ? el : null; setConfirm(next); };
+  const ask = (next: Confirm, el: Element) => {
+    retFocus.current = el instanceof HTMLElement ? el : null;
+    setConfirm(next);
+  };
   const applyDel = () => run("delete", async () => {
     if (!confirm) return;
     try {
@@ -240,10 +255,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
         await api.deleteAppleHealthSource(confirm.src.sourceDeviceId);
         patch((c) => ({
           ...c, summary: undefined,
-          status: c.status && {
-            ...c.status,
-            sources: c.status.sources.filter((s) => s.sourceDeviceId !== confirm.src.sourceDeviceId),
-          },
+          status: c.status && { ...c.status, sources: c.status.sources.filter((s) => s.sourceDeviceId !== confirm.src.sourceDeviceId) },
         }));
       }
       refresh.current = true;
@@ -259,6 +271,14 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
   const gBtn = (zh: string, en: string, target: string, onPress: (e: { target: Element }) => void) => (
     <Button size="sm" variant="ghost" isDisabled={blocked} aria-label={t(`${zh} ${target}`, `${en} ${target}`)} onPress={onPress}>{t(zh, en)}</Button>
   );
+  const onRetention = (k: string) => {
+    const d = RETENTION.find((o) => String(o) === k);
+    if (d !== undefined) void save({ retentionDays: d });
+  };
+  const onImportZip = onFilePick((f) => void run("upload", async () => {
+    patch({ job: await api.uploadAppleHealthExport(f) });
+    refresh.current = true;
+  }));
   const cProps = confirm?.kind === "clear" ? {
     title: t("清空所有健康数据？", "Clear all health data?"), confirmLabel: t("清空所有健康数据", "Clear all health data"),
     description: t("中枢将永久删除全部已同步和已导入的健康记录，并取消正在进行的导入。", "The Hub will permanently delete all synced and imported health records and cancel active imports."),
@@ -311,7 +331,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
           }
         >
           {(coverage?.items ?? []).map((item) => {
-            const name = tr(METRICS, item.metric), [zh, en, color] = COV_STATE[item.status];
+            const name = trMap(METRICS, item.metric), [zh, en, color] = COV_STATE[item.status];
             return (
               <Table.Row key={item.metric} id={item.metric} textValue={name}>
                 <Table.Cell className={cellCls("primary")}>{name}</Table.Cell>
@@ -327,18 +347,16 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
         <SelectField
           layout="settings" choice label={t("数据保留时间", "Keep health data for")} value={String(cfg.retentionDays)} isDisabled={blocked}
           options={RETENTION.map((d) => ({ value: String(d), label: d === 0 ? t("永久", "Forever") : t(`${d} 天`, `${d} days`) }))}
-          onChange={(k) => { const d = RETENTION.find((o) => String(o) === k); if (d !== undefined) void save({ retentionDays: d }); }}
+          onChange={onRetention}
         />
       </SettingsList>
       <h4 className="kulo-group-title">{t("同步类别", "Categories to sync")}</h4>
       <SettingsList label={t("允许同步的健康类别", "Allowed health categories")}>
         {P.APPLE_HEALTH_CATEGORIES.map((cat) =>
-          sw(tr(CATS, cat), cfg.allowedCategories.includes(cat), (sel) => void save({
-            allowedCategories: toggleIn(P.APPLE_HEALTH_CATEGORIES, cfg.allowedCategories, cat, sel),
-          })),
+          sw(trMap(CATS, cat), cfg.allowedCategories.includes(cat), (sel) => void save({ allowedCategories: toggleIn(P.APPLE_HEALTH_CATEGORIES, cfg.allowedCategories, cat, sel) })),
         )}
         {ext && P.APPLE_HEALTH_EXT_CATEGORIES.map((cat) =>
-          sw(tr(CATS, cat), ext.extAllowedCategories.includes(cat), (sel) => void run("config", async () => {
+          sw(trMap(CATS, cat), ext.extAllowedCategories.includes(cat), (sel) => void run("config", async () => {
             patch({ ext: await api.updateAppleHealthExtConfig({ extAllowedCategories: toggleIn(P.APPLE_HEALTH_EXT_CATEGORIES, ext.extAllowedCategories, cat, sel) }) });
           })),
         )}
@@ -356,16 +374,8 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
         </SettingsList>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <input ref={fileRef} type="file" accept=".zip,.xml" className="hidden" disabled={blocked || !cfg.enabled || Boolean(liveJob)} onChange={(e) => {
-          const f = e.currentTarget.files?.[0];
-          e.currentTarget.value = "";
-          if (f) void run("upload", async () => { patch({ job: await api.uploadAppleHealthExport(f) }); refresh.current = true; });
-        }} />
-        <Button
-          variant="secondary" isPending={pending === "upload"}
-          isDisabled={blocked || !cfg.enabled || Boolean(liveJob)}
-          onPress={() => fileRef.current?.click()}
-        >
+        <input ref={fileRef} type="file" accept=".zip,.xml" className="hidden" disabled={blocked || !cfg.enabled || Boolean(liveJob)} onChange={onImportZip} />
+        <Button variant="secondary" isPending={pending === "upload"} isDisabled={blocked || !cfg.enabled || Boolean(liveJob)} onPress={() => fileRef.current?.click()}>
           {t("导入健康导出文件 (ZIP / XML)", "Import health export (ZIP / XML)")}
         </Button>
         <Button variant="danger" isDisabled={blocked} onPress={(e) => ask({ kind: "clear", epoch: status.clearEpoch }, e.target)}>{t("清空所有健康数据", "Clear all health data")}</Button>
@@ -383,7 +393,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
               {checkins.map((c) => (
                 <HealthRow
                   key={c.id} title={c.title} titleCls="kulo-item-title break-words"
-                  chip={c.enabled ? t("已启用", "Active") : tr(PAUSED, c.pausedReason ?? "owner_paused")} color={c.enabled ? "success" : "warning"}
+                  chip={c.enabled ? t("已启用", "Active") : trMap(PAUSED, c.pausedReason ?? "owner_paused")} color={c.enabled ? "success" : "warning"}
                   sub={<span className="kulo-item-description">{scheduleLabel(c.schedule)}</span>}
                   actions={
                     <div className="flex flex-wrap gap-2">
@@ -420,7 +430,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
           <div role="status" className="flex flex-wrap items-center gap-2 rounded-xl bg-surface-secondary px-3 py-2 text-sm">
             {liveJob && <Spinner size="sm" />}
             <span>
-              {tr(JOB_LABEL, job.status)}
+              {trMap(JOB_LABEL, job.status)}
               {job.status === "running" && job.progressRecords !== undefined && t(` · 已读取 ${job.progressRecords} 条`, ` · ${job.progressRecords} records read`)}
               {job.status === "failed" && job.error && ` · ${P.redactSensitiveText(job.error)}`}
             </span>
@@ -442,7 +452,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
       <ConfirmDialog
         open={Boolean(confirm)} status="danger" isPending={pending === "delete"} isConfirmDisabled={!connected}
         {...cProps} onCancel={() => setConfirm(undefined)} onConfirm={() => void applyDel()}
-        onCloseComplete={() => requestAnimationFrame(() => { const el = retFocus.current; (el?.isConnected ? el : closeRef.current)?.focus(); })}
+        onCloseComplete={() => focusLater(() => (retFocus.current?.isConnected ? retFocus.current : closeRef.current)?.focus())}
       />
     </>
   );
