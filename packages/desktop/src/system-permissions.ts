@@ -1,90 +1,60 @@
-import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import type { IpcMain } from "electron";
 import type { SystemPermissionKind, SystemPermissionSettingsKind, SystemPermissionState } from "@kulo/protocol";
-import { isTrustedFileActionSender } from "./file-actions.js";
+import { registerTrustedIpc, type TrustedIpcOwner } from "./desktop-fs.js";
 
 export type DesktopPermissionKind = SystemPermissionKind;
 export type DesktopPermissionSettingsKind = SystemPermissionSettingsKind;
 export type DesktopPermissionState = SystemPermissionState;
-
 export interface DesktopMicrophonePermissions {
-  platform: string;
-  permissions: { kind: "microphone"; state: DesktopPermissionState }[];
+  platform: string; permissions: { kind: "microphone"; state: DesktopPermissionState }[];
 }
 
-export interface DesktopSystemPermissionsOptions {
-  platform: NodeJS.Platform;
-  microphoneStatus(): Exclude<DesktopPermissionState, "unsupported">;
-  askForMicrophone(): Promise<boolean>;
-  openExternal(url: string): Promise<void>;
-}
-
-const settingsUrls: Record<DesktopPermissionSettingsKind, string> = {
-  microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-  accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-  screen: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-  "full-disk-access": "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-  automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
-  "local-network": "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
+const PRIVACY = "x-apple.systempreferences:com.apple.preference.security?Privacy_";
+const SETTINGS_URLS: Record<DesktopPermissionSettingsKind, string> = {
+  microphone: `${PRIVACY}Microphone`, accessibility: `${PRIVACY}Accessibility`,
+  screen: `${PRIVACY}ScreenCapture`, "full-disk-access": `${PRIVACY}AllFiles`,
+  automation: `${PRIVACY}Automation`, "local-network": `${PRIVACY}LocalNetwork`,
   notifications: "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
 };
 
-export function createDesktopSystemPermissions(options: DesktopSystemPermissionsOptions) {
+export function createDesktopSystemPermissions(opts: {
+  platform: NodeJS.Platform; microphoneStatus(): Exclude<DesktopPermissionState, "unsupported">;
+  askForMicrophone(): Promise<boolean>; openExternal(url: string): Promise<void>;
+}) {
   let requesting: Promise<DesktopMicrophonePermissions> | undefined;
-
-  function status(): DesktopMicrophonePermissions {
-    return { platform: options.platform, permissions: [{ kind: "microphone", state: options.platform === "darwin" ? options.microphoneStatus() : "unsupported" }] };
-  }
-
+  const status = (): DesktopMicrophonePermissions => ({
+    platform: opts.platform,
+    permissions: [{ kind: "microphone", state: opts.platform === "darwin" ? opts.microphoneStatus() : "unsupported" }],
+  });
   async function openSettings(value: unknown): Promise<void> {
-    if (typeof value !== "string" || !Object.hasOwn(settingsUrls, value)) throw new Error("系统权限类型无效。");
-    if (options.platform !== "darwin") throw new Error("此系统不支持打开 macOS 权限设置。");
-    await options.openExternal(settingsUrls[value as DesktopPermissionSettingsKind]);
+    if (typeof value !== "string" || !Object.hasOwn(SETTINGS_URLS, value)) throw new Error("系统权限类型无效。");
+    if (opts.platform !== "darwin") throw new Error("此系统不支持打开 macOS 权限设置。");
+    await opts.openExternal(SETTINGS_URLS[value as DesktopPermissionSettingsKind]);
   }
-
-  async function request(): Promise<DesktopMicrophonePermissions> {
-    const current = status();
-    const state = current.permissions[0]!.state;
+  async function runRequest(): Promise<DesktopMicrophonePermissions> {
+    const state = status().permissions[0]!.state;
     if (state === "denied") await openSettings("microphone");
-    else if (state === "not-determined") await options.askForMicrophone();
-    // Re-read native status; opening Settings or returning from a prompt does not prove a grant.
+    else if (state === "not-determined") await opts.askForMicrophone();
     return status();
   }
-
-  function requestMicrophone(): Promise<DesktopMicrophonePermissions> {
-    if (!requesting) {
-      const pending = request();
-      requesting = pending;
-      const clear = () => { if (requesting === pending) requesting = undefined; };
-      void pending.then(clear, clear);
-    }
-    return requesting;
-  }
-
-  return { status, requestMicrophone, openSettings };
+  return {
+    status, openSettings,
+    requestMicrophone: (): Promise<DesktopMicrophonePermissions> =>
+      requesting ??= runRequest().finally(() => { requesting = undefined; }),
+  };
 }
 
-export function configureDesktopSystemPermissionHandlers(options: {
-  ipc: Pick<IpcMain, "handle">;
-  permissions: ReturnType<typeof createDesktopSystemPermissions>;
-  owner(): Parameters<typeof isTrustedFileActionSender>[1];
-  rendererOrigin(): string | undefined;
+export function configureDesktopSystemPermissionHandlers(opts: {
+  ipc: Pick<IpcMain, "handle">; permissions: ReturnType<typeof createDesktopSystemPermissions>;
+  owner(): TrustedIpcOwner | undefined; rendererOrigin(): string | undefined;
 }): void {
-  function authorize(event: IpcMainInvokeEvent): void {
-    if (!isTrustedFileActionSender(event, options.owner(), options.rendererOrigin())) throw new Error("无法从此页面管理系统权限。");
-  }
-  options.ipc.handle("kulo:system-permissions-status", (event, ...args: unknown[]) => {
-    authorize(event);
-    if (args.length) throw new Error("系统权限参数无效。");
-    return options.permissions.status();
-  });
-  options.ipc.handle("kulo:system-permissions-request-microphone", (event, ...args: unknown[]) => {
-    authorize(event);
-    if (args.length) throw new Error("系统权限参数无效。");
-    return options.permissions.requestMicrophone();
-  });
-  options.ipc.handle("kulo:system-permissions-open-settings", (event, ...args: unknown[]) => {
-    authorize(event);
-    if (args.length !== 1) throw new Error("系统权限参数无效。");
-    return options.permissions.openSettings(args[0]);
+  registerTrustedIpc({
+    ipc: opts.ipc, owner: opts.owner, rendererOrigin: opts.rendererOrigin,
+    denied: "无法从此页面管理系统权限。", invalidArgs: "系统权限参数无效。",
+    routes: [
+      { channel: "kulo:system-permissions-status", min: 0, max: 0, fn: () => opts.permissions.status() },
+      { channel: "kulo:system-permissions-request-microphone", min: 0, max: 0, fn: () => opts.permissions.requestMicrophone() },
+      { channel: "kulo:system-permissions-open-settings", min: 1, max: 1, fn: (_e, kind) => opts.permissions.openSettings(kind) },
+    ],
   });
 }

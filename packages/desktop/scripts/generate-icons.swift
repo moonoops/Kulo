@@ -102,6 +102,10 @@ try renderTrayIcon(size: 22, to: assets.appendingPathComponent("kulo-trayTemplat
 try renderTrayIcon(size: 44, to: assets.appendingPathComponent("kulo-trayTemplate@2x.png"))
 let lightMenuBarInk = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.118, alpha: 1.0).cgColor
 let darkMenuBarInk = NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1.0).cgColor
+try renderTrayIcon(size: 22, to: assets.appendingPathComponent("kulo-tray-light.png"), ink: lightMenuBarInk)
+try renderTrayIcon(size: 44, to: assets.appendingPathComponent("kulo-tray-light@2x.png"), ink: lightMenuBarInk)
+try renderTrayIcon(size: 22, to: assets.appendingPathComponent("kulo-tray-dark.png"), ink: darkMenuBarInk)
+try renderTrayIcon(size: 44, to: assets.appendingPathComponent("kulo-tray-dark@2x.png"), ink: darkMenuBarInk)
 try renderTrayIcon(size: 22, to: assets.appendingPathComponent("kulo-tray-badge-light.png"), ink: lightMenuBarInk, badge: true)
 try renderTrayIcon(size: 44, to: assets.appendingPathComponent("kulo-tray-badge-light@2x.png"), ink: lightMenuBarInk, badge: true)
 try renderTrayIcon(size: 22, to: assets.appendingPathComponent("kulo-tray-badge-dark.png"), ink: darkMenuBarInk, badge: true)

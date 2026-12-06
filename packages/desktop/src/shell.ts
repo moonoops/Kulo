@@ -3,827 +3,546 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray } from "electron";
+import {
+  app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage,
+  nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray,
+} from "electron";
 import { RecoveryManager, readReleaseIdentity, verifyReleaseIdentity } from "@kulo/recovery";
 import { buildRuntimeEnvironment } from "./runtime-config.js";
-import { tryAttachExternalHostRuntime } from "./attach-runtime.js";
 import { startNodeService, type NodeService } from "./child-service.js";
-import { desktopContentSecurityPolicy, desktopWindowChrome, externalHttpUrl, localHttpOrigin, parseDevelopmentMode, resolveDesktopAppIdentity, resolveDesktopDataDirectory, resolveDesktopTrayIconChoice, resolvePackagedNodePath, resolvePackagedRescuePath, resolveWindowIconPath, shouldAuthorizeDesktopRequest, type DevelopmentMode } from "./desktop-config.js";
-import { atomicReplaceDesktopFileSync } from "./desktop-fs.js";
-import { createDesktopIntentQueue } from "./desktop-intent-queue.js";
-import { createDesktopContextMenuTemplate, createDesktopMenuTemplate, createMainWindowCloseController, shouldRevealWindowForCommand, type DesktopAppCommand } from "./desktop-menu.js";
+import * as cfg from "./desktop-config.js";
+import { registerTrustedIpc, writeSecureFileSync } from "./desktop-fs.js";
+import {
+  createDesktopContextMenuTemplate, createDesktopMenuTemplate, createMainWindowCloseController,
+  desktopShellText, shouldRevealWindowForCommand, type DesktopAppCommand, type DesktopShellTextKey,
+} from "./desktop-menu.js";
 import { configureDesktopDirectoryPickerHandlers, createDesktopDirectoryPicker } from "./directory-picker.js";
 import { configureDesktopPreferenceHandlers, createDesktopPreferencesStore, DESKTOP_PREFERENCES_CHANNELS } from "./desktop-preferences.js";
 import { createDesktopTrayController, loadDesktopTrayIcon } from "./desktop-tray.js";
-import { createDesktopFileActions, isTrustedFileActionSender, type DesktopFileConnection } from "./file-actions.js";
+import { createDesktopFileActions, type DesktopFileConnection } from "./file-actions.js";
 import { createDesktopNotifications, formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
 import { configureDesktopSystemPermissionHandlers, createDesktopSystemPermissions } from "./system-permissions.js";
-import { DesktopStartupReady } from "./startup-ready.js";
+import { createDesktopIntentQueue, DesktopStartupReady, tryAttachExternalHostRuntime } from "./shell-lifecycle.js";
 import { configureDesktopUiFailureHandler } from "./ui-failure.js";
 import { createBufferedDesktopLogger } from "./desktop-log.js";
 import { createDesktopWindowStateStore } from "./window-state.js";
 
 const execFileAsync = promisify(execFile);
-const DESKTOP_STATE_DATA_VERSION = 3;
-
-async function preparePackagedStateStorageIfNeeded(
-  nodePath: string,
-  appDir: string,
-  manifest: ReturnType<typeof readReleaseIdentity>,
-): Promise<void> {
-  if (manifest.dataVersion !== DESKTOP_STATE_DATA_VERSION) return;
-  const markerPath = path.join(dataDir, "hub", "state-version.json");
-  if (!fs.existsSync(markerPath)) return;
-  let diskVersion: unknown;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8")) as { version?: unknown };
-    diskVersion = parsed?.version;
-  } catch {
-    return;
-  }
-  if (typeof diskVersion !== "number" || !Number.isSafeInteger(diskVersion) || diskVersion < 1 || diskVersion >= DESKTOP_STATE_DATA_VERSION) {
-    return;
-  }
-  await verifyReleaseIdentity(appDir, manifest);
-  const env = buildRuntimeEnvironment(process.env, {
-    dataDir,
-    webDir: path.join(appDir, manifest.webDir),
-  });
-  await execFileAsync(
-    nodePath,
-    [path.join(appDir, manifest.runtimeEntry), "--prepare-state-storage"],
-    { cwd: dataDir, env, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true },
-  );
+const STATE_DATA_VERSION = 3;
+interface RuntimeReady { url: string; token: string; mcpAppSandboxOrigin?: string }
+interface ShellState {
+  runtime?: NodeService<RuntimeReady>; devServer?: NodeService<string>; dev?: cfg.DevelopmentMode; watcher?: fs.FSWatcher;
+  origin?: string; csp?: string; token?: string; conn?: DesktopFileConnection; failure?: Error;
+  recovery?: RecoveryManager; attempt?: Awaited<ReturnType<RecoveryManager["prepareLaunch"]>>; recoveryFor?: string;
+  requestId: string; transition: Promise<void>;
+  quitting: boolean; booting: boolean; ready: boolean; dialog: boolean; attached: boolean;
 }
 
-const desktopIdentity = resolveDesktopAppIdentity();
-const desktopAppName = desktopIdentity.appName;
-app.setName(desktopAppName);
-if (process.platform === "win32") app.setAppUserModelId(desktopIdentity.bundleId);
-const dataDir = resolveDesktopDataDirectory(process.argv, path.join(app.getPath("appData"), desktopAppName));
+const identity = cfg.resolveDesktopAppIdentity(), appName = identity.appName;
+app.setName(appName);
+if (process.platform === "win32") app.setAppUserModelId(identity.bundleId);
+const dataDir = cfg.resolveDesktopDataDirectory(process.argv, path.join(app.getPath("appData"), appName));
 fs.mkdirSync(path.join(dataDir, "chromium"), { recursive: true, mode: 0o700 });
 app.setPath("userData", dataDir);
 app.setPath("sessionData", path.join(dataDir, "chromium"));
-const desktopLogger = createBufferedDesktopLogger(dataDir);
+const logger = createBufferedDesktopLogger(dataDir);
 
 let window: BrowserWindow | undefined;
-let runtime: NodeService<RuntimeReady> | undefined;
-let developmentServer: NodeService<string> | undefined;
-let development: DevelopmentMode | undefined;
-let controlWatcher: fs.FSWatcher | undefined;
-let rendererOrigin: string | undefined;
-let contentSecurityPolicy: string | undefined;
-let managementToken: string | undefined;
-let fileConnection: DesktopFileConnection | undefined;
-let quitting = false;
-let booting = false;
-let windowReady = false;
-let startupFailure: Error | undefined;
-let transition = Promise.resolve();
-let recoveryDialog = false;
-let requestId = "";
-let recovery: RecoveryManager | undefined;
-let launchAttempt: Awaited<ReturnType<RecoveryManager["prepareLaunch"]>> | undefined;
-let recoveryRequestedFor: string | undefined;
-let attachedExternalHost = false;
-const uiReady = new DesktopStartupReady();
-const closeController = createMainWindowCloseController();
-const bootIntentQueue = createDesktopIntentQueue();
+const st: ShellState = { requestId: "", transition: Promise.resolve(), quitting: false, booting: false, ready: false, dialog: false, attached: false };
+const uiReady = new DesktopStartupReady(), closeController = createMainWindowCloseController(), bootIntentQueue = createDesktopIntentQueue();
 const assetsDir = fileURLToPath(new URL("../assets", import.meta.url));
-function resolveTrayIcon(badgeActive: boolean) {
-  const choice = resolveDesktopTrayIconChoice(assetsDir, process.platform, badgeActive, nativeTheme.shouldUseDarkColors);
-  return loadDesktopTrayIcon(choice.iconPath, (file) => nativeImage.createFromPath(file), process.platform, { template: choice.template });
+const errMsg = (e: unknown, fb = "未知错误") => (e instanceof Error ? e.message : fb);
+const log = (msg: string) => logger.write(msg, st.token);
+const flushLogSync = () => { try { logger.flushSync(); } catch { /* ignore */ } };
+const writeStatus = (file: string, v: unknown) => writeSecureFileSync(file, JSON.stringify(v), { prefix: "desktop-status" });
+const liveWin = () => (window && !window.isDestroyed() ? window : undefined);
+const requireWin = () => { const w = liveWin(); if (!w) throw new Error("窗口已关闭。"); return w; };
+const isFocused = () => Boolean(liveWin()?.isVisible() && liveWin()?.isFocused());
+const resolveWindowBackgroundColor = (dark: boolean): "#111111" | "#ffffff" => (dark ? "#111111" : "#ffffff");
+const locale = () => prefs.get().locale;
+const t = (k: DesktopShellTextKey) => desktopShellText(k, locale());
+
+function trustedOrigin(origin: string | undefined): boolean {
+  if (!origin || !st.origin) return false;
+  try { return new URL(origin).origin === st.origin; } catch { return false; }
 }
+const sendToRenderer = (ch: string, payload: unknown) => {
+  const w = liveWin();
+  if (w && trustedOrigin(w.webContents.mainFrame?.origin)) w.webContents.send(ch, payload);
+};
+function resolveTrayIcon(badgeActive: boolean) {
+  const c = cfg.resolveDesktopTrayIconChoice(assetsDir, process.platform, badgeActive, nativeTheme.shouldUseDarkColors);
+  return loadDesktopTrayIcon(c.iconPath, (f) => nativeImage.createFromPath(f), process.platform, { template: c.template });
+}
+
 const trayController = createDesktopTrayController({
-  appName: desktopAppName,
-  platform: process.platform,
-  createTray: () => new Tray(resolveTrayIcon(false)),
-  resolveIcon: resolveTrayIcon,
-  buildMenu: (template) => Menu.buildFromTemplate(template),
-  onFocusWindow: () => focusWindow(),
-  onNewTopic: () => dispatchWindowCommand("new-topic"),
-  onOpenSettings: () => dispatchWindowCommand("open-settings"),
-  onQuit: () => app.quit(),
-  onLog: (message) => log(message),
+  appName, platform: process.platform, getLocale: locale,
+  createTray: () => new Tray(resolveTrayIcon(false)), resolveIcon: resolveTrayIcon,
+  buildMenu: (tpl) => Menu.buildFromTemplate(tpl), onFocusWindow: () => focusWindow(),
+  onNewTopic: () => dispatchCommand("new-topic"), onOpenSettings: () => dispatchCommand("open-settings"),
+  onQuit: () => app.quit(), onLog: log,
 });
-const desktopPreferences = createDesktopPreferencesStore({
-  dataDir,
+const prefs = createDesktopPreferencesStore({
+  dataDir, onLog: log,
   onChange: (next) => {
-    trayController.sync(next.backgroundRunning);
-    if (!next.notifications.badge) {
-      applyBadge(0);
-    }
-    if (!next.backgroundRunning && window && !window.isDestroyed() && !window.isVisible()) {
-      focusWindow();
-    }
-    if (window && !window.isDestroyed() && trustedRenderer(window.webContents.mainFrame?.origin)) {
-      window.webContents.send(DESKTOP_PREFERENCES_CHANNELS.changed, next);
-    }
+    trayController.sync(next.backgroundRunning); updateMenu();
+    if (!next.notifications.badge) applyBadge(0);
+    const w = liveWin();
+    if (!next.backgroundRunning && w && !w.isVisible()) focusWindow();
+    sendToRenderer(DESKTOP_PREFERENCES_CHANNELS.changed, next);
   },
-  onLog: (message) => log(message),
 });
-
-const desktopWindowState = createDesktopWindowStateStore({
-  dataDir,
-  onLog: (message) => log(message),
-});
-
-interface RuntimeReady { url: string; token: string; mcpAppSandboxOrigin?: string }
-
+const windowState = createDesktopWindowStateStore({ dataDir, onLog: log });
 const fileActions = createDesktopFileActions({
-  dataDir,
-  connection: () => fileConnection,
-  openPath: (file) => shell.openPath(file),
-  openExternal: (url) => shell.openExternal(url),
+  dataDir, connection: () => st.conn, openPath: (f) => shell.openPath(f), openExternal: (u) => shell.openExternal(u),
   chooseSavePath: async (name) => {
-    if (!window || window.isDestroyed()) throw new Error("窗口已关闭。");
-    const result = await dialog.showSaveDialog(window, { defaultPath: path.join(app.getPath("downloads"), name) });
-    return result.canceled ? undefined : result.filePath;
+    const r = await dialog.showSaveDialog(requireWin(), { defaultPath: path.join(app.getPath("downloads"), name) });
+    return r.canceled ? undefined : r.filePath;
   },
 });
-
 const directoryPicker = createDesktopDirectoryPicker({
   homeDirectory: () => app.getPath("home"),
   chooseDirectory: async (defaultPath) => {
-    if (!window || window.isDestroyed()) throw new Error("窗口已关闭。");
-    const result = await dialog.showOpenDialog(window, {
-      ...(defaultPath ? { defaultPath } : {}),
-      properties: ["openDirectory", "createDirectory"],
-    });
-    return result.canceled ? undefined : result.filePaths[0];
+    const r = await dialog.showOpenDialog(requireWin(), { ...(defaultPath ? { defaultPath } : {}), properties: ["openDirectory", "createDirectory"] });
+    return r.canceled ? undefined : r.filePaths[0];
   },
 });
-
 const systemPermissions = createDesktopSystemPermissions({
-  platform: process.platform,
-  microphoneStatus: () => systemPreferences.getMediaAccessStatus("microphone"),
-  askForMicrophone: () => systemPreferences.askForMediaAccess("microphone"),
-  openExternal: (url) => shell.openExternal(url),
+  platform: process.platform, microphoneStatus: () => systemPreferences.getMediaAccessStatus("microphone"),
+  askForMicrophone: () => systemPreferences.askForMediaAccess("microphone"), openExternal: (u) => shell.openExternal(u),
 });
 
-function isWindowFocused(): boolean {
-  return Boolean(window && !window.isDestroyed() && window.isVisible() && window.isFocused());
-}
-
 function applyBadge(count: number): void {
-  const effectiveCount = desktopPreferences.get().notifications.badge && !isWindowFocused() && Number.isFinite(count) && count > 0
-    ? Math.min(9999, Math.floor(count))
-    : 0;
-  if (process.platform === "darwin") {
-    app.dock?.setBadge(formatDockBadgeText(effectiveCount));
-  } else if (typeof app.setBadgeCount === "function") {
-    app.setBadgeCount(effectiveCount);
-  }
-  trayController.setBadge(effectiveCount);
+  const effective = prefs.get().notifications.badge && !isFocused() ? (normalizeDesktopBadgeCount(count) ?? 0) : 0;
+  if (process.platform === "darwin") app.dock?.setBadge(formatDockBadgeText(effective));
+  else if (typeof app.setBadgeCount === "function") app.setBadgeCount(effective);
+  trayController.setBadge(effective);
 }
 
-function resolveWindowBackgroundColor(shouldUseDarkColors: boolean): "#111111" | "#ffffff" {
-  return shouldUseDarkColors ? "#111111" : "#ffffff";
+const activeNotifs = new Set<Notification>();
+const notifications = createDesktopNotifications({
+  isSupported: () => Notification.isSupported(), isWindowFocused: isFocused, getPreferences: () => prefs.get().notifications,
+  showNotification: (p, onClick) => {
+    const n = new Notification({ title: p.title, ...(p.body ? { body: p.body } : {}), silent: p.silent });
+    activeNotifs.add(n);
+    n.on("click", () => { activeNotifs.delete(n); onClick(); });
+    n.on("close", () => { activeNotifs.delete(n); });
+    n.show();
+  },
+  onFocusWindow: (topicId) => { focusWindow(); if (topicId) dispatchNotificationOpen(topicId); },
+});
+
+function focusWindow(): void {
+  const w = liveWin();
+  if (!w || (st.booting && !st.ready)) return;
+  closeController.handleFocusOrActivate();
+  if (w.isMinimized()) w.restore();
+  windowState.reveal(w); w.focus(); app.focus({ steal: true }); applyBadge(0);
 }
 
 function dispatchNotificationOpen(topicId: string): void {
-  if (quitting || recoveryDialog) return;
-  if (booting || !windowReady) {
-    bootIntentQueue.enqueue({ type: "notification-open", topicId });
-    return;
-  }
-  if (!window || window.isDestroyed()) return;
-  if (!trustedRenderer(window.webContents.mainFrame?.origin)) return;
-  window.webContents.send("kulo:notification-open", { topicId });
+  if (st.quitting || st.dialog) return;
+  if (st.booting || !st.ready) { bootIntentQueue.enqueue({ type: "notification-open", topicId }); return; }
+  sendToRenderer("kulo:notification-open", { topicId });
 }
 
-const activeNotifications = new Set<Notification>();
-const desktopNotifications = createDesktopNotifications({
-  isSupported: () => Notification.isSupported(),
-  isWindowFocused,
-  getPreferences: () => desktopPreferences.get().notifications,
-  showNotification: (payload, onClick) => {
-    const notification = new Notification({
-      title: payload.title,
-      ...(payload.body ? { body: payload.body } : {}),
-      silent: payload.silent,
-    });
-    activeNotifications.add(notification);
-    notification.on("click", () => {
-      activeNotifications.delete(notification);
-      onClick();
-    });
-    notification.on("close", () => {
-      activeNotifications.delete(notification);
-    });
-    notification.show();
-  },
-  onFocusWindow: (topicId) => {
-    focusWindow();
-    if (topicId) dispatchNotificationOpen(topicId);
-  },
-});
-
-function configureFileActions(): void {
-  const authorize = (event: Parameters<typeof isTrustedFileActionSender>[0]) => {
-    if (!isTrustedFileActionSender(event, window, rendererOrigin)) throw new Error("无法从此页面打开文件。");
-  };
-  ipcMain.handle("kulo:open-file", async (event, assetId: unknown, target: unknown) => {
-    authorize(event);
-    await fileActions.openFile(assetId, target);
-  });
-  ipcMain.handle("kulo:save-file", async (event, assetId: unknown) => {
-    authorize(event);
-    return fileActions.saveFile(assetId);
-  });
-  ipcMain.handle("kulo:ui-ready", (event) => {
-    authorize(event);
-    uiReady.acknowledge(event.sender.id, event.senderFrame!.origin);
-  });
-  ipcMain.handle("kulo:notify", (event, payload: unknown) => {
-    authorize(event);
-    return desktopNotifications.notify(payload);
-  });
-  ipcMain.handle("kulo:badge-set", (event, value: unknown) => {
-    authorize(event);
-    const count = normalizeDesktopBadgeCount(value);
-    if (count === null) throw new Error("应用角标参数无效。");
-    applyBadge(count);
-  });
-}
-
-function log(message: string): void {
-  desktopLogger.write(message, managementToken);
-}
-
-function flushDesktopLogSync(): void {
-  try { desktopLogger.flushSync(); } catch { /* ignore log flush failures during exit */ }
-}
-
-function writePrivateJson(file: string, value: unknown): void {
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
-  atomicReplaceDesktopFileSync(temporary, file);
-}
-
-function focusWindow(): void {
-  if (!window || window.isDestroyed() || (booting && !windowReady)) return;
-  closeController.handleFocusOrActivate();
-  if (window.isMinimized()) window.restore();
-  desktopWindowState.reveal(window);
-  window.focus();
-  app.focus({ steal: true });
-  applyBadge(0);
-}
-
-function dispatchWindowCommand(command: DesktopAppCommand): void {
-  if (quitting || recoveryDialog) return;
-  if (booting || !windowReady) {
-    if (shouldRevealWindowForCommand(command)) {
-      bootIntentQueue.enqueue({ type: "command", command });
-    }
-    return;
-  }
-  if (!window || window.isDestroyed()) return;
-  if (!window.isVisible()) {
-    if (!shouldRevealWindowForCommand(command)) return;
-    focusWindow();
-  }
-  if (!trustedRenderer(window.webContents.mainFrame?.origin)) return;
-  window.webContents.send("kulo:app-command", command);
+function dispatchCommand(command: DesktopAppCommand): void {
+  if (st.quitting || st.dialog) return;
+  if (st.booting || !st.ready) { if (shouldRevealWindowForCommand(command)) bootIntentQueue.enqueue({ type: "command", command }); return; }
+  const w = liveWin();
+  if (!w) return;
+  if (!w.isVisible()) { if (!shouldRevealWindowForCommand(command)) return; focusWindow(); }
+  sendToRenderer("kulo:app-command", command);
 }
 
 function flushPendingBootIntent(): void {
   try {
-    bootIntentQueue.flush((intent) => {
-      if (intent.type === "notification-open") {
-        dispatchNotificationOpen(intent.topicId);
-      } else {
-        dispatchWindowCommand(intent.command);
-      }
-    });
-  } catch (error) {
-    bootIntentQueue.clear();
-    log(`执行启动期桌面操作失败：${error instanceof Error ? error.message : "未知错误"}`);
-  }
+    bootIntentQueue.flush((i) => i.type === "notification-open" ? dispatchNotificationOpen(i.topicId) : dispatchCommand(i.command));
+  } catch (e) { bootIntentQueue.clear(); log(`执行启动期桌面操作失败：${errMsg(e)}`); }
 }
 
 async function openExternal(value: string): Promise<void> {
-  const target = externalHttpUrl(value, managementToken);
+  const target = cfg.externalHttpUrl(value, st.token);
   if (!target) return;
-  try { await shell.openExternal(target); }
-  catch { dialog.showErrorBox("无法打开链接", "请检查系统默认浏览器。"); }
-}
-
-function trustedRenderer(origin: string | undefined): boolean {
-  if (!origin || !rendererOrigin) return false;
-  try { return new URL(origin).origin === rendererOrigin; }
-  catch { return false; }
+  try { await shell.openExternal(target); } catch { dialog.showErrorBox("无法打开链接", "请检查系统默认浏览器。"); }
 }
 
 function configureSession(): void {
-  const browserSession = session.fromPartition(desktopIdentity.sessionPartition);
-  browserSession.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = { ...details.responseHeaders };
-    if (contentSecurityPolicy && details.webContentsId === window?.webContents.id && trustedRenderer(details.url) && details.resourceType === "mainFrame") {
-      responseHeaders["Content-Security-Policy"] = [contentSecurityPolicy];
+  const ses = session.fromPartition(identity.sessionPartition);
+  const isMain = (wc: unknown, origin: string | undefined, main: boolean) => wc === window?.webContents && trustedOrigin(origin) && main;
+  const allowSimple = (p: string) => p === "fullscreen" || p === "clipboard-sanitized-write";
+  const micOk = () => (process.platform === "darwin" || process.platform === "win32" ? systemPreferences.getMediaAccessStatus("microphone") !== "denied" : true);
+  ses.webRequest.onHeadersReceived((d, cb) => {
+    const responseHeaders = { ...d.responseHeaders };
+    if (st.csp && d.webContentsId === window?.webContents.id && trustedOrigin(d.url) && d.resourceType === "mainFrame") {
+      responseHeaders["Content-Security-Policy"] = [st.csp];
       responseHeaders["Referrer-Policy"] = ["no-referrer"];
     }
-    callback({ responseHeaders });
+    cb({ responseHeaders });
   });
-  // Keep the private management credential out of renderer URLs, browser history and link referrers.
-  browserSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    const requestHeaders = { ...details.requestHeaders };
-    if (managementToken && shouldAuthorizeDesktopRequest(details, rendererOrigin, window?.webContents.id, window?.webContents.mainFrame)) {
-      requestHeaders.Authorization = `Bearer ${managementToken}`;
+  ses.webRequest.onBeforeSendHeaders((d, cb) => {
+    const requestHeaders = { ...d.requestHeaders };
+    if (st.token && cfg.shouldAuthorizeDesktopRequest(d, st.origin, window?.webContents.id, window?.webContents.mainFrame)) {
+      requestHeaders.Authorization = `Bearer ${st.token}`;
     }
-    callback({ requestHeaders });
+    cb({ requestHeaders });
   });
-  browserSession.setPermissionCheckHandler((contents, permission, origin, details) => {
-    if (contents !== window?.webContents || !trustedRenderer(origin) || !details.isMainFrame) return false;
-    if (permission === "media") {
-      if (details.mediaType !== "audio") return false;
-      if (process.platform === "darwin" || process.platform === "win32") {
-        return systemPreferences.getMediaAccessStatus("microphone") !== "denied";
-      }
-      return true;
-    }
-    return permission === "fullscreen" || permission === "clipboard-sanitized-write";
-  });
-  browserSession.setPermissionRequestHandler((contents, permission, callback, details) => {
-    if (contents !== window?.webContents || !trustedRenderer(details.requestingUrl) || !details.isMainFrame) { callback(false); return; }
-    if (permission === "media") {
-      const types = "mediaTypes" in details ? details.mediaTypes : undefined;
-      if (!types?.length || types.some((type) => type !== "audio")) { callback(false); return; }
-      if (process.platform === "darwin") {
-        void systemPreferences.askForMediaAccess("microphone").then(callback).catch(() => callback(false));
-      } else if (process.platform === "win32") {
-        callback(systemPreferences.getMediaAccessStatus("microphone") !== "denied");
-      } else {
-        callback(true);
-      }
-      return;
-    }
-    callback(permission === "fullscreen" || permission === "clipboard-sanitized-write");
+  ses.setPermissionCheckHandler((wc, perm, origin, d) =>
+    isMain(wc, origin, d.isMainFrame) && (perm === "media" ? d.mediaType === "audio" && micOk() : allowSimple(perm)));
+  ses.setPermissionRequestHandler((wc, perm, cb, d) => {
+    if (!isMain(wc, d.requestingUrl, d.isMainFrame)) { cb(false); return; }
+    if (perm !== "media") { cb(allowSimple(perm)); return; }
+    const types = "mediaTypes" in d ? d.mediaTypes : undefined;
+    if (!types?.length || types.some((x) => x !== "audio")) { cb(false); return; }
+    if (process.platform === "darwin") void systemPreferences.askForMediaAccess("microphone").then(cb).catch(() => cb(false));
+    else cb(micOk());
   });
 }
 
 function createWindow(): BrowserWindow {
-  if (window && !window.isDestroyed()) return window;
-  const launch = desktopWindowState.resolveLaunchOptions(screen.getAllDisplays(), screen.getPrimaryDisplay());
-  const windowIcon = resolveWindowIconPath(assetsDir, process.platform);
+  const existing = liveWin();
+  if (existing) return existing;
+  const launch = windowState.resolveLaunchOptions(screen.getAllDisplays(), screen.getPrimaryDisplay());
+  const icon = cfg.resolveWindowIconPath(assetsDir, process.platform);
   const created = new BrowserWindow({
-    title: desktopAppName,
-    ...(windowIcon ? { icon: windowIcon } : {}),
-    ...desktopWindowChrome(process.platform),
+    title: appName, ...(icon ? { icon } : {}), ...cfg.desktopWindowChrome(process.platform),
     ...(launch.x !== undefined && launch.y !== undefined ? { x: launch.x, y: launch.y } : {}),
-    width: launch.width,
-    height: launch.height,
-    minWidth: launch.minWidth,
-    minHeight: launch.minHeight,
-    show: false,
+    width: launch.width, height: launch.height, minWidth: launch.minWidth, minHeight: launch.minHeight, show: false,
     backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
     webPreferences: {
-      partition: desktopIdentity.sessionPartition,
-      contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
-      preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
+      partition: identity.sessionPartition, contextIsolation: true, nodeIntegration: false, sandbox: true,
+      webSecurity: true, preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
     },
   });
   window = created;
-  desktopWindowState.attach(created, launch);
+  windowState.attach(created, launch);
+  const wc = created.webContents;
   configureDesktopUiFailureHandler({
-    contents: created.webContents, rendererOrigin: () => rendererOrigin,
-    isBooting: () => booting, isQuitting: () => quitting,
-    failStartup: (error) => { startupFailure = error; bootIntentQueue.clear(); uiReady.cancel(error); },
+    contents: wc, rendererOrigin: () => st.origin, isBooting: () => st.booting, isQuitting: () => st.quitting,
+    failStartup: (e) => { st.failure = e; bootIntentQueue.clear(); uiReady.cancel(e); },
     recover, checkFailed: () => log("界面状态检查未完成。"),
   });
-  created.webContents.setWindowOpenHandler(({ url }) => { void openExternal(url); return { action: "deny" }; });
-  created.webContents.on("will-navigate", (event, url) => {
-    if (!trustedRenderer(url)) { event.preventDefault(); void openExternal(url); }
-  });
-  created.webContents.on("will-attach-webview", (event) => event.preventDefault());
-  let contextMenuRequestId = 0;
-  created.webContents.on("context-menu", (_event, params) => {
-    if (created.isDestroyed() || !trustedRenderer(created.webContents.mainFrame?.origin)) return;
-    const requestToken = ++contextMenuRequestId;
-    const copyLinkUrl = params.linkURL ? externalHttpUrl(params.linkURL, managementToken) : undefined;
-    const popupMenu = (hasClipboardContent: boolean) => {
-      if (requestToken !== contextMenuRequestId || created.isDestroyed() || !trustedRenderer(created.webContents.mainFrame?.origin)) return;
-      const template = createDesktopContextMenuTemplate(params, {
-        hasClipboardContent,
-        copyLinkUrl,
-        onPaste: () => { if (!created.isDestroyed()) created.webContents.paste(); },
-        onReplaceMisspelling: (suggestion) => { if (!created.isDestroyed()) created.webContents.replaceMisspelling(suggestion); },
-        onCopyLink: (url) => {
-          void clipboard.writeText(url).catch((error: unknown) => {
-            log(`复制链接失败：${error instanceof Error ? error.message : "未知错误"}`);
-          });
-        },
+  wc.setWindowOpenHandler(({ url }) => { void openExternal(url); return { action: "deny" }; });
+  wc.on("will-navigate", (e, url) => { if (!trustedOrigin(url)) { e.preventDefault(); void openExternal(url); } });
+  wc.on("will-attach-webview", (e) => e.preventDefault());
+  let ctxSeq = 0;
+  wc.on("context-menu", (_e, params) => {
+    if (created.isDestroyed() || !trustedOrigin(wc.mainFrame?.origin)) return;
+    const seq = ++ctxSeq, copyLinkUrl = params.linkURL ? cfg.externalHttpUrl(params.linkURL, st.token) : undefined;
+    const popup = (hasClipboardContent: boolean) => {
+      if (seq !== ctxSeq || created.isDestroyed() || !trustedOrigin(wc.mainFrame?.origin)) return;
+      const tpl = createDesktopContextMenuTemplate(params, {
+        locale: locale(), hasClipboardContent, copyLinkUrl,
+        onPaste: () => { if (!created.isDestroyed()) wc.paste(); },
+        onReplaceMisspelling: (s) => { if (!created.isDestroyed()) wc.replaceMisspelling(s); },
+        onCopyLink: (u) => { void clipboard.writeText(u).catch((e: unknown) => log(`复制链接失败：${errMsg(e)}`)); },
       });
-      if (template.length > 0) Menu.buildFromTemplate(template).popup({ window: created });
+      if (tpl.length) Menu.buildFromTemplate(tpl).popup({ window: created });
     };
-    if (params.isEditable && !params.editFlags.canPaste) {
-      void clipboard.read().then(
-        (items) => popupMenu(items.some((item) => item.types.length > 0)),
-        (error: unknown) => {
-          log(`读取剪贴板状态失败：${error instanceof Error ? error.message : "未知错误"}`);
-          popupMenu(false);
-        },
-      );
-      return;
-    }
-    popupMenu(false);
+    if (!params.isEditable || params.editFlags.canPaste) { popup(false); return; }
+    void clipboard.read().then((items) => popup(items.some((i) => i.types.length > 0)), (e: unknown) => { log(`读取剪贴板状态失败：${errMsg(e)}`); popup(false); });
   });
-  created.webContents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) closeController.clearPendingReload();
-  });
-  created.webContents.on("will-prevent-unload", (event) => {
-    const keepRunningInBackground = desktopPreferences.get().backgroundRunning;
+  wc.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument) closeController.clearPendingReload(); });
+  wc.on("will-prevent-unload", (e) => {
+    const ask = (ok: DesktopShellTextKey, msg: DesktopShellTextKey, detail: DesktopShellTextKey) =>
+      dialog.showMessageBoxSync(created, { type: "question", buttons: [t(ok), t("cancel")], defaultId: 1, cancelId: 1, title: appName, message: t(msg), detail: t(detail) }) === 0;
     closeController.handleWillPreventUnload(
-      event,
-      quitting,
-      () => dialog.showMessageBoxSync(created, {
-        type: "question",
-        buttons: ["重新加载", "取消"],
-        defaultId: 1,
-        cancelId: 1,
-        title: desktopAppName,
-        message: "重新加载将丢失未保存的修改",
-        detail: "当前设置存在尚未保存的草稿。是否放弃修改并重新加载界面？",
-      }) === 0,
-      keepRunningInBackground,
-      () => dialog.showMessageBoxSync(created, {
-        type: "question",
-        buttons: ["放弃并退出", "取消"],
-        defaultId: 1,
-        cancelId: 1,
-        title: desktopAppName,
-        message: "关闭窗口将丢失未保存的修改",
-        detail: "当前设置存在尚未保存的草稿。是否放弃修改并退出 Kulo？",
-      }) === 0,
+      e, st.quitting, () => ask("reload", "reloadWarnTitle", "reloadWarnDetail"),
+      prefs.get().backgroundRunning, () => ask("discardQuit", "quitWarnTitle", "quitWarnDetail"),
     );
   });
   created.on("focus", () => applyBadge(0));
-  created.on("close", (event) => closeController.handleClose(event, created, quitting, desktopPreferences.get().backgroundRunning));
-  created.on("leave-full-screen", () => closeController.handleLeaveFullScreen(created, quitting));
-  created.on("closed", () => {
-    closeController.clearPendingReload();
-    if (window === created) {
-      window = undefined;
-      windowReady = false;
-    }
-  });
-  created.webContents.on("render-process-gone", (_event, details) => {
-    log(`界面进程退出：${details.reason}`);
-    if (!quitting) void recover("界面进程已退出，请重新打开窗口。");
-  });
+  created.on("close", (e) => closeController.handleClose(e, created, st.quitting, prefs.get().backgroundRunning));
+  created.on("leave-full-screen", () => closeController.handleLeaveFullScreen(created, st.quitting));
+  created.on("closed", () => { closeController.clearPendingReload(); if (window === created) { window = undefined; st.ready = false; } });
+  wc.on("render-process-gone", (_e, d) => { log(`界面进程退出：${d.reason}`); if (!st.quitting) void recover("界面进程已退出，请重新打开窗口。"); });
   return created;
 }
 
 function updateMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(createDesktopMenuTemplate({
-    appName: desktopAppName,
-    platform: process.platform,
-    showUseInstalled: Boolean(app.isPackaged && development),
-    onFocusWindow: focusWindow,
-    onOpenDataDir: () => { void shell.openPath(dataDir); },
-    onOpenLog: () => { flushDesktopLogSync(); void shell.openPath(path.join(dataDir, "desktop.log")); },
-    onRestartServices: () => requestStart(development),
-    onUseInstalled: () => requestStart(undefined),
-    onCopyRepair: () => { void copyRepairInstructions(); },
-    onReload: (focusedWindow) => {
-      if (window && !window.isDestroyed() && (!focusedWindow || focusedWindow === window)) {
-        closeController.requestReload(window);
-      } else {
-        focusedWindow?.webContents?.reload();
-      }
+    appName, platform: process.platform, locale: locale(), showUseInstalled: Boolean(app.isPackaged && st.dev),
+    onFocusWindow: focusWindow, onOpenDataDir: () => { void shell.openPath(dataDir); },
+    onOpenLog: () => { flushLogSync(); void shell.openPath(path.join(dataDir, "desktop.log")); },
+    onRestartServices: () => requestStart(st.dev), onUseInstalled: () => requestStart(undefined),
+    onCopyRepair: () => { void copyRepairInstructions(); }, onCommand: dispatchCommand,
+    onReload: (focused) => {
+      const w = liveWin();
+      if (w && (!focused || focused === w)) closeController.requestReload(w);
+      else focused?.webContents?.reload();
     },
-    onCommand: dispatchWindowCommand,
   })));
 }
 
 async function copyRepairInstructions(): Promise<void> {
-  let instructions = `Kulo 数据目录：${dataDir}`;
-  try { instructions = await (recovery ?? new RecoveryManager(dataDir)).repairInstructions(); }
-  catch { instructions += "\n恢复索引无法读取，请使用独立入口检查。"; }
-  const launcher = app.isPackaged ? resolvePackagedRescuePath(process.resourcesPath, process.platform) : undefined;
-  clipboard.writeText(`${instructions}${launcher ? `\n独立救援入口：${launcher}` : ""}`);
+  let text = `Kulo 数据目录：${dataDir}`;
+  try { text = await (st.recovery ?? new RecoveryManager(dataDir)).repairInstructions(); }
+  catch { text += "\n恢复索引无法读取，请使用独立入口检查。"; }
+  const launcher = app.isPackaged ? cfg.resolvePackagedRescuePath(process.resourcesPath, process.platform) : undefined;
+  clipboard.writeText(`${text}${launcher ? `\n独立救援入口：${launcher}` : ""}`);
+}
+
+async function preparePackagedStateStorage(nodePath: string, appDir: string, manifest: ReturnType<typeof readReleaseIdentity>): Promise<void> {
+  const marker = path.join(dataDir, "hub", "state-version.json");
+  if (manifest.dataVersion !== STATE_DATA_VERSION || !fs.existsSync(marker)) return;
+  let diskVer: unknown;
+  try { diskVer = (JSON.parse(fs.readFileSync(marker, "utf8")) as { version?: unknown })?.version; } catch { return; }
+  if (typeof diskVer !== "number" || !Number.isSafeInteger(diskVer) || diskVer < 1 || diskVer >= STATE_DATA_VERSION) return;
+  await verifyReleaseIdentity(appDir, manifest);
+  const env = buildRuntimeEnvironment(process.env, { dataDir, webDir: path.join(appDir, manifest.webDir) });
+  await execFileAsync(nodePath, [path.join(appDir, manifest.runtimeEntry), "--prepare-state-storage"], {
+    cwd: dataDir, env, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true,
+  });
+}
+
+async function mountRendererWindow(opts: {
+  origin: string; html: string; title: string; development: boolean; mcpAppSandboxOrigin?: string;
+  status: Record<string, unknown>; controlReadyDir?: string; beforeReveal?: () => Promise<void>;
+}): Promise<boolean> {
+  st.origin = opts.origin;
+  st.csp = cfg.desktopContentSecurityPolicy(opts.html, opts.origin, opts.development, { mcpAppSandboxOrigin: opts.mcpAppSandboxOrigin });
+  const created = createWindow();
+  created.webContents.setBackgroundThrottling(!opts.development);
+  const ready = uiReady.wait(created.webContents.id, opts.origin);
+  try { await Promise.all([created.loadURL(opts.origin), ready]); }
+  catch (e) { uiReady.cancel(e instanceof Error ? e : new Error("界面启动失败。")); throw e; }
+  if (st.quitting) return false;
+  if (st.failure) throw st.failure;
+  await opts.beforeReveal?.();
+  if (st.failure) throw st.failure;
+  created.setTitle(opts.title); st.ready = true;
+  focusWindow(); updateMenu();
+  writeStatus(path.join(dataDir, "desktop-status.json"), opts.status);
+  if (opts.controlReadyDir) writeStatus(path.join(opts.controlReadyDir, "ready.json"), opts.status);
+  st.booting = false;
+  return true;
 }
 
 async function stopServices(releaseLease = true): Promise<void> {
   uiReady.cancel();
-  rendererOrigin = undefined;
-  windowReady = false;
-  attachedExternalHost = false;
-  const vite = developmentServer;
-  const hub = runtime;
-  developmentServer = undefined;
-  runtime = undefined;
-  fileConnection = undefined;
-  const results = await Promise.allSettled([vite?.close(), hub?.close()]);
-  const failed = results.find((result) => result.status === "rejected");
+  st.origin = undefined; st.ready = false; st.attached = false;
+  const [vite, hub] = [st.devServer, st.runtime];
+  st.devServer = undefined; st.runtime = undefined; st.conn = undefined;
+  const failed = (await Promise.allSettled([vite?.close(), hub?.close()])).find((r) => r.status === "rejected");
   if (failed?.status === "rejected") throw failed.reason;
-  if (releaseLease && launchAttempt && recovery) {
-    await recovery.markStopped(launchAttempt.attemptId);
-    launchAttempt = undefined;
-  }
+  if (releaseLease && st.attempt && st.recovery) { await st.recovery.markStopped(st.attempt.attemptId); st.attempt = undefined; }
 }
 
-function watchDevelopmentControl(mode: DevelopmentMode): void {
+function watchDevControl(mode: cfg.DevelopmentMode): void {
   const file = path.join(mode.controlDir, "request.json");
   const consume = () => {
-    if (quitting || !fs.existsSync(file)) return;
+    if (st.quitting || !fs.existsSync(file)) return;
     try {
-      const value = JSON.parse(fs.readFileSync(file, "utf8")) as { id?: unknown; action?: unknown };
-      if (typeof value.id !== "string" || value.id === requestId) return;
-      requestId = value.id;
-      if (value.action === "reload") requestStart(mode);
-      else if (value.action === "quit") app.quit();
-    } catch (error) { log(`开发控制请求失败：${error instanceof Error ? error.message : "无效请求"}`); }
+      const v = JSON.parse(fs.readFileSync(file, "utf8")) as { id?: unknown; action?: unknown };
+      if (typeof v.id !== "string" || v.id === st.requestId) return;
+      st.requestId = v.id;
+      if (v.action === "reload") requestStart(mode); else if (v.action === "quit") app.quit();
+    } catch (e) { log(`开发控制请求失败：${errMsg(e, "无效请求")}`); }
   };
-  controlWatcher = fs.watch(mode.controlDir, (_event, filename) => {
-    if (filename === "request.json") consume();
-  });
+  st.watcher = fs.watch(mode.controlDir, (_e, name) => { if (name === "request.json") consume(); });
   consume();
 }
 
-async function startServices(mode: DevelopmentMode | undefined): Promise<void> {
-  booting = true;
-  startupFailure = undefined;
-  if (development?.controlDir !== mode?.controlDir) {
-    controlWatcher?.close();
-    controlWatcher = undefined;
-    if (mode) watchDevelopmentControl(mode);
-  }
-  development = mode;
+async function tryMountAttachedHost(appDir: string): Promise<boolean> {
+  const attached = await tryAttachExternalHostRuntime(dataDir);
+  if (!attached) return false;
+  if (st.quitting) return true;
+  st.attached = true; st.token = attached.token; st.conn = attached; st.origin = attached.url;
+  createWindow().webContents.setBackgroundThrottling(true);
+  const headers = { Authorization: `Bearer ${attached.token}` };
+  const [fetchedHtml, sandboxOrigin] = await Promise.all([
+    fetch(`${attached.url}/`, { headers, signal: AbortSignal.timeout(5_000) }).then((r) => (r.ok ? r.text() : "")).catch(() => ""),
+    fetch(`${attached.url}/api/mcp-apps/config`, { headers, signal: AbortSignal.timeout(2_000) })
+      .then(async (r) => (r.ok ? cfg.localHttpOrigin((await r.json() as { sandboxOrigin?: unknown }).sandboxOrigin) : undefined)).catch(() => undefined),
+  ]);
+  if (st.quitting) return true;
+  const fallback = path.join(appDir, "web/dist/index.html");
+  const html = fetchedHtml || (fs.existsSync(fallback) ? fs.readFileSync(fallback, "utf8") : "");
+  if (!await mountRendererWindow({
+    origin: attached.url, html, title: appName, development: false, mcpAppSandboxOrigin: sandboxOrigin,
+    status: { pid: process.pid, mode: "attached", hubOrigin: attached.url, rendererOrigin: attached.url },
+  })) return true;
+  flushPendingBootIntent();
+  log(`${appName} 已附着到外部主机服务（${attached.url}）。`);
+  return true;
+}
+
+async function startServices(mode: cfg.DevelopmentMode | undefined): Promise<void> {
+  st.booting = true; st.failure = undefined;
+  if (st.dev?.controlDir !== mode?.controlDir) { st.watcher?.close(); st.watcher = undefined; if (mode) watchDevControl(mode); }
+  st.dev = mode;
   await stopServices();
-  if (quitting) return;
+  if (st.quitting) return;
   const appDir = app.getAppPath();
-  if (!mode) {
-    const attached = await tryAttachExternalHostRuntime(dataDir);
-    if (attached) {
-      if (quitting) return;
-      attachedExternalHost = true;
-      managementToken = attached.token;
-      fileConnection = attached;
-      rendererOrigin = attached.url;
-      const precreated = createWindow();
-      precreated.webContents.setBackgroundThrottling(true);
-      const [fetchedHtml, attachedSandboxOrigin] = await Promise.all([
-        fetch(`${attached.url}/`, { headers: { Authorization: `Bearer ${attached.token}` }, signal: AbortSignal.timeout(5_000) })
-          .then((res) => (res.ok ? res.text() : ""))
-          .catch(() => ""),
-        fetch(`${attached.url}/api/mcp-apps/config`, { headers: { Authorization: `Bearer ${attached.token}` }, signal: AbortSignal.timeout(2_000) })
-          .then(async (res) => (res.ok ? localHttpOrigin((await res.json() as { sandboxOrigin?: unknown }).sandboxOrigin) : undefined))
-          .catch(() => undefined),
-      ]);
-      if (quitting) return;
-      let html = fetchedHtml;
-      if (!html) {
-        const fallbackHtml = path.join(appDir, "web/dist/index.html");
-        if (fs.existsSync(fallbackHtml)) html = fs.readFileSync(fallbackHtml, "utf8");
-      }
-      contentSecurityPolicy = desktopContentSecurityPolicy(html, attached.url, false, { mcpAppSandboxOrigin: attachedSandboxOrigin });
-      const created = createWindow();
-      created.webContents.setBackgroundThrottling(true);
-      const rendererReady = uiReady.wait(created.webContents.id, attached.url);
-      try { await Promise.all([created.loadURL(attached.url), rendererReady]); }
-      catch (error) { uiReady.cancel(error instanceof Error ? error : new Error("界面启动失败。")); throw error; }
-      if (quitting) return;
-      if (startupFailure) throw startupFailure;
-      created.setTitle(desktopAppName);
-      windowReady = true;
-      focusWindow();
-      updateMenu();
-      const status = { pid: process.pid, mode: "attached", hubOrigin: attached.url, rendererOrigin: attached.url };
-      writePrivateJson(path.join(dataDir, "desktop-status.json"), status);
-      booting = false;
-      flushPendingBootIntent();
-      log(`${desktopAppName} 已附着到外部主机服务（${attached.url}）。`);
-      return;
-    }
-  }
-  const nodePath = app.isPackaged ? resolvePackagedNodePath(process.resourcesPath, process.platform) : process.env.KULO_DESKTOP_NODE_PATH;
+  if (!mode && await tryMountAttachedHost(appDir)) return;
+
+  const nodePath = app.isPackaged ? cfg.resolvePackagedNodePath(process.resourcesPath, process.platform) : process.env.KULO_DESKTOP_NODE_PATH;
   if (!nodePath || !path.isAbsolute(nodePath)) throw new Error("未找到 Kulo 自带的 Node 运行环境。");
   fs.accessSync(nodePath, process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK);
   if (app.isPackaged && !mode) {
     const manifest = readReleaseIdentity(appDir);
-    await preparePackagedStateStorageIfNeeded(nodePath, appDir, manifest);
-    if (!recovery) {
-      const manager = new RecoveryManager(dataDir, {
-        shellVersion: app.getVersion(), nodeMajor: manifest.nodeMajor, protocolVersion: 1, dataVersion: DESKTOP_STATE_DATA_VERSION,
-      });
-      await manager.initializeBaseline(appDir, manifest);
-      recovery = manager;
+    await preparePackagedStateStorage(nodePath, appDir, manifest);
+    if (!st.recovery) {
+      const mgr = new RecoveryManager(dataDir, { shellVersion: app.getVersion(), nodeMajor: manifest.nodeMajor, protocolVersion: 1, dataVersion: STATE_DATA_VERSION });
+      await mgr.initializeBaseline(appDir, manifest);
+      st.recovery = mgr;
     }
   }
-  launchAttempt = app.isPackaged && !mode && recovery ? await recovery.prepareLaunch() : undefined;
-  const selectedRoot = launchAttempt?.root ?? appDir;
-  const webDir = mode ? path.join(mode.root, "packages/web/dist") : path.join(selectedRoot, launchAttempt?.manifest.webDir ?? "web/dist");
-  const entry = mode ? path.join(mode.root, "packages/desktop/dist/runtime.js") : path.join(selectedRoot, launchAttempt?.manifest.runtimeEntry ?? "dist/runtime.js");
+  st.attempt = app.isPackaged && !mode && st.recovery ? await st.recovery.prepareLaunch() : undefined;
+  const root = st.attempt?.root ?? appDir;
+  const webDir = mode ? path.join(mode.root, "packages/web/dist") : path.join(root, st.attempt?.manifest.webDir ?? "web/dist");
+  const entry = mode ? path.join(mode.root, "packages/desktop/dist/runtime.js") : path.join(root, st.attempt?.manifest.runtimeEntry ?? "dist/runtime.js");
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const env = buildRuntimeEnvironment(process.env, {
-    dataDir, webDir,
-    ...(!mode ? { appRoot: selectedRoot, trustedRoot: appDir, shellVersion: app.getVersion() } : {}),
-  });
+  const env = buildRuntimeEnvironment(process.env, { dataDir, webDir, ...(!mode ? { appRoot: root, trustedRoot: appDir, shellVersion: app.getVersion() } : {}) });
   const service = startNodeService<RuntimeReady>({
-    nodePath, entry, cwd: dataDir, env,
-    validateReady: (message) => {
-      if (!message || typeof message !== "object") return;
-      const value = message as { type?: unknown; url?: unknown; token?: unknown; mcpAppSandboxOrigin?: unknown };
-      const url = localHttpOrigin(value.url);
-      const sandbox = localHttpOrigin(value.mcpAppSandboxOrigin);
-      if (value.type === "ready" && url && typeof value.token === "string" && /^[a-f0-9]{64}$/.test(value.token)) {
-        return { url, token: value.token, ...(sandbox && sandbox !== url ? { mcpAppSandboxOrigin: sandbox } : {}) };
+    nodePath, entry, cwd: dataDir, env, onOutput: (s) => log(s.trimEnd()),
+    validateReady: (m) => {
+      if (!m || typeof m !== "object") return;
+      const v = m as { type?: unknown; url?: unknown; token?: unknown; mcpAppSandboxOrigin?: unknown };
+      const url = cfg.localHttpOrigin(v.url), sb = cfg.localHttpOrigin(v.mcpAppSandboxOrigin);
+      if (v.type === "ready" && url && typeof v.token === "string" && /^[a-f0-9]{64}$/.test(v.token)) {
+        return { url, token: v.token, ...(sb && sb !== url ? { mcpAppSandboxOrigin: sb } : {}) };
       }
     },
-    onOutput: (text) => log(text.trimEnd()),
-    onExit: (code, signal) => {
-      log(`Hub 进程退出：${code ?? signal}`);
-      if (!quitting && !booting && runtime === service) void recover("后台服务已退出。");
-    },
+    onExit: (code, sig) => { log(`Hub 进程退出：${code ?? sig}`); if (!st.quitting && !st.booting && st.runtime === service) void recover("后台服务已退出。"); },
   });
-  runtime = service;
-  // Pre-create hidden BrowserWindow concurrently with service.ready; loadURL runs only after auth/CSP are set.
-  const precreated = createWindow();
-  precreated.webContents.setBackgroundThrottling(!mode);
-  if (launchAttempt && recovery && service.child.pid) await recovery.trackProcess(launchAttempt.attemptId, service.child.pid);
+  st.runtime = service;
+  createWindow().webContents.setBackgroundThrottling(!mode);
+  if (st.attempt && st.recovery && service.child.pid) await st.recovery.trackProcess(st.attempt.attemptId, service.child.pid);
   const ready = await service.ready;
-  if (quitting) return;
-  managementToken = ready.token;
-  fileConnection = ready;
+  if (st.quitting) return;
+  st.token = ready.token; st.conn = ready;
   let uiOrigin = ready.url;
   if (mode) {
     const server = startNodeService<string>({
       nodePath, entry: path.join(mode.root, "packages/desktop/scripts/dev-server.mjs"), cwd: dataDir,
-      env: { ...env, KULO_DESKTOP_DEV_ROOT: mode.root, KULO_DESKTOP_HUB_URL: ready.url },
-      validateReady: (message) => {
-        if (!message || typeof message !== "object" || (message as { type?: unknown }).type !== "ready") return;
-        return localHttpOrigin((message as { url?: unknown }).url);
-      },
-      onOutput: (text) => log(text.trimEnd()),
-      onExit: () => { if (!quitting && !booting && developmentServer === server) void recover("开发服务器已退出。"); },
+      env: { ...env, KULO_DESKTOP_DEV_ROOT: mode.root, KULO_DESKTOP_HUB_URL: ready.url }, onOutput: (s) => log(s.trimEnd()),
+      validateReady: (m) => (m && typeof m === "object" && (m as { type?: unknown }).type === "ready" ? cfg.localHttpOrigin((m as { url?: unknown }).url) : undefined),
+      onExit: () => { if (!st.quitting && !st.booting && st.devServer === server) void recover("开发服务器已退出。"); },
     });
-    developmentServer = server;
+    st.devServer = server;
     uiOrigin = await server.ready;
-    if (quitting) return;
+    if (st.quitting) return;
   }
-  rendererOrigin = uiOrigin;
-  contentSecurityPolicy = desktopContentSecurityPolicy(
-    fs.readFileSync(path.join(webDir, "index.html"), "utf8"),
-    uiOrigin,
-    Boolean(mode),
-    { mcpAppSandboxOrigin: ready.mcpAppSandboxOrigin },
-  );
-  const created = createWindow();
-  created.webContents.setBackgroundThrottling(!mode);
-  const rendererReady = uiReady.wait(created.webContents.id, uiOrigin);
-  try { await Promise.all([created.loadURL(uiOrigin), rendererReady]); }
-  catch (error) { uiReady.cancel(error instanceof Error ? error : new Error("界面启动失败。")); throw error; }
-  if (quitting) return;
-  if (startupFailure) throw startupFailure;
-  if (service.child.exitCode !== null || service.child.signalCode !== null) throw new Error("后台服务在界面就绪前退出。");
-  if (launchAttempt && recovery) await recovery.markReady(launchAttempt.attemptId);
-  if (startupFailure) throw startupFailure;
-  created.setTitle(mode ? `${desktopAppName} · 开发模式` : desktopAppName);
-  windowReady = true;
-  focusWindow();
-  updateMenu();
-  const status = { pid: process.pid, mode: mode ? "development" : "installed", hubOrigin: ready.url, rendererOrigin: uiOrigin,
-    ...(launchAttempt ? { compositionId: launchAttempt.releaseId } : {}) };
-  writePrivateJson(path.join(dataDir, "desktop-status.json"), status);
-  if (mode) writePrivateJson(path.join(mode.controlDir, "ready.json"), status);
-  booting = false;
+  const status = {
+    pid: process.pid, mode: mode ? "development" : "installed", hubOrigin: ready.url, rendererOrigin: uiOrigin,
+    ...(st.attempt ? { compositionId: st.attempt.releaseId } : {}),
+  };
+  if (!await mountRendererWindow({
+    origin: uiOrigin, html: fs.readFileSync(path.join(webDir, "index.html"), "utf8"),
+    title: mode ? `${appName} · 开发模式` : appName, development: Boolean(mode),
+    mcpAppSandboxOrigin: ready.mcpAppSandboxOrigin, status, controlReadyDir: mode?.controlDir,
+    beforeReveal: async () => {
+      if (service.child.exitCode !== null || service.child.signalCode !== null) throw new Error("后台服务在界面就绪前退出。");
+      if (st.attempt && st.recovery) await st.recovery.markReady(st.attempt.attemptId);
+    },
+  })) return;
   flushPendingBootIntent();
-  log(`${desktopAppName} 已启动（${status.mode}）。`);
+  log(`${appName} 已启动（${status.mode}）。`);
 }
 
 async function recover(message: string): Promise<void> {
-  if (recoveryDialog || quitting) return;
-  if (recovery && launchAttempt && !development) {
-    if (recoveryRequestedFor === launchAttempt.attemptId) return;
-    recoveryRequestedFor = launchAttempt.attemptId;
-    requestStart(undefined, { attemptId: launchAttempt.attemptId, error: new Error(message) });
+  if (st.dialog || st.quitting) return;
+  if (st.recovery && st.attempt && !st.dev) {
+    if (st.recoveryFor === st.attempt.attemptId) return;
+    st.recoveryFor = st.attempt.attemptId;
+    requestStart(undefined, { attemptId: st.attempt.attemptId, error: new Error(message) });
     return;
   }
   await showRecoveryDialog();
 }
 
 async function showRecoveryDialog(): Promise<void> {
-  if (recoveryDialog || quitting) return;
-  recoveryDialog = true;
-  bootIntentQueue.clear();
-  const result = await dialog.showMessageBox({ type: "error", title: desktopAppName, message: "Kulo 暂时无法启动。",
-    buttons: ["重试修复", "复制修复信息", "退出"], defaultId: 0, cancelId: 2 });
-  recoveryDialog = false;
-  if (result.response === 0) requestStart(development);
-  else if (result.response === 1) { await copyRepairInstructions(); app.quit(); }
+  if (st.dialog || st.quitting) return;
+  st.dialog = true; bootIntentQueue.clear();
+  const r = await dialog.showMessageBox({
+    type: "error", title: appName, message: "Kulo 暂时无法启动。",
+    buttons: ["重试修复", "复制修复信息", "退出"], defaultId: 0, cancelId: 2,
+  });
+  st.dialog = false;
+  if (r.response === 0) requestStart(st.dev);
+  else if (r.response === 1) { await copyRepairInstructions(); app.quit(); }
   else app.quit();
 }
 
 async function recordFailedAttempt(error: unknown): Promise<boolean> {
-  const failedAttempt = launchAttempt;
+  const failed = st.attempt;
   await stopServices(false);
-  if (!failedAttempt || !recovery) return false;
-  const fallback = await recovery.markFailed(failedAttempt.attemptId, error);
-  launchAttempt = undefined;
-  return fallback !== null;
+  if (!failed || !st.recovery) return false;
+  st.attempt = undefined;
+  return (await st.recovery.markFailed(failed.attemptId, error)) !== null;
 }
 
-function requestStart(mode: DevelopmentMode | undefined, failure?: { attemptId: string; error: Error }): void {
-  transition = transition.then(async () => {
-    if (quitting) return;
+function requestStart(mode: cfg.DevelopmentMode | undefined, failure?: { attemptId: string; error: Error }): void {
+  st.transition = st.transition.then(async () => {
+    if (st.quitting) return;
     try {
-      if (failure && launchAttempt?.attemptId !== failure.attemptId) return;
+      if (failure && st.attempt?.attemptId !== failure.attemptId) return;
       if (failure && !await recordFailedAttempt(failure.error)) throw failure.error;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let i = 0; i < 3; i++) {
         try { await startServices(mode); return; }
-        catch (error) {
-          booting = false;
-          bootIntentQueue.clear();
-          if (mode || !await recordFailedAttempt(error) || attempt === 2) throw error;
-        }
+        catch (e) { st.booting = false; bootIntentQueue.clear(); if (mode || !await recordFailedAttempt(e) || i === 2) throw e; }
       }
-    }
-    catch (error) {
-      booting = false;
-      bootIntentQueue.clear();
-      await stopServices().catch((cause: unknown) => log(cause instanceof Error ? cause.message : "后台关闭失败。"));
-      const message = error instanceof Error ? error.message : "Kulo 启动失败。";
-      log(message);
-      flushDesktopLogSync();
-      if (!quitting) await showRecoveryDialog();
-    } finally {
-      if (failure && recoveryRequestedFor === failure.attemptId) recoveryRequestedFor = undefined;
-    }
+    } catch (e) {
+      st.booting = false; bootIntentQueue.clear();
+      await stopServices().catch((c: unknown) => log(errMsg(c, "后台关闭失败。")));
+      log(errMsg(e, "Kulo 启动失败。")); flushLogSync();
+      if (!st.quitting) await showRecoveryDialog();
+    } finally { if (failure && st.recoveryFor === failure.attemptId) st.recoveryFor = undefined; }
   });
 }
 
-const lock = app.requestSingleInstanceLock();
-if (!lock) {
-  app.quit();
-} else if (process.argv.includes("--kulo-quit")) {
+if (!app.requestSingleInstanceLock() || process.argv.includes("--kulo-quit")) {
   app.quit();
 } else {
-  writePrivateJson(path.join(dataDir, "desktop-status.json"), { pid: process.pid, mode: "starting" });
-  app.on("second-instance", (_event, args) => {
+  writeStatus(path.join(dataDir, "desktop-status.json"), { pid: process.pid, mode: "starting" });
+  app.on("second-instance", (_e, args) => {
     if (args.includes("--kulo-quit")) { app.quit(); return; }
-    try {
-      const mode = parseDevelopmentMode(args);
-      if (mode) requestStart(mode);
-      else focusWindow();
-    } catch (error) { dialog.showErrorBox("无法进入开发模式", error instanceof Error ? error.message : "无效开发配置。"); }
+    try { const mode = cfg.parseDevelopmentMode(args); if (mode) requestStart(mode); else focusWindow(); }
+    catch (e) { dialog.showErrorBox("无法进入开发模式", errMsg(e, "无效开发配置。")); }
   });
-  app.on("activate", () => focusWindow());
-  app.on("window-all-closed", () => {
-    if (quitting || booting || recoveryDialog) return;
-    if (!desktopPreferences.get().backgroundRunning) app.quit();
-  });
-  app.on("before-quit", (event) => {
-    event.preventDefault();
-    if (quitting) return;
-    quitting = true;
-    bootIntentQueue.clear();
-    desktopWindowState.flush();
-    desktopWindowState.detach();
-    desktopNotifications.dispose();
-    applyBadge(0);
-    trayController.dispose();
-    controlWatcher?.close();
-    controlWatcher = undefined;
+  app.on("activate", focusWindow);
+  app.on("window-all-closed", () => { if (!st.quitting && !st.booting && !st.dialog && !prefs.get().backgroundRunning) app.quit(); });
+  app.on("before-quit", (e) => {
+    e.preventDefault();
+    if (st.quitting) return;
+    st.quitting = true;
+    bootIntentQueue.clear(); windowState.flush(); windowState.detach();
+    notifications.dispose(); applyBadge(0); trayController.dispose();
+    st.watcher?.close(); st.watcher = undefined;
     void Promise.all([stopServices(), fileActions.close()]).then(async () => {
       fs.rmSync(path.join(dataDir, "desktop-status.json"), { force: true });
-      await desktopLogger.flush().catch(() => {});
-      flushDesktopLogSync();
-      app.exit(0);
-    }).catch((error: unknown) => {
-      log(error instanceof Error ? error.message : "后台关闭失败。");
-      flushDesktopLogSync();
-      app.exit(1);
-    });
+      await logger.flush().catch(() => {}); flushLogSync(); app.exit(0);
+    }).catch((err: unknown) => { log(errMsg(err, "后台关闭失败。")); flushLogSync(); app.exit(1); });
   });
-  process.once("exit", flushDesktopLogSync);
-  process.once("SIGINT", () => app.quit());
-  process.once("SIGTERM", () => app.quit());
+  process.once("exit", flushLogSync);
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => app.quit());
   void app.whenReady().then(() => {
+    const ipcCtx = { ipc: ipcMain, owner: () => window, rendererOrigin: () => st.origin };
     configureSession();
-    configureFileActions();
-    configureDesktopDirectoryPickerHandlers({ ipc: ipcMain, picker: directoryPicker, owner: () => window, rendererOrigin: () => rendererOrigin });
-    configureDesktopPreferenceHandlers({ ipc: ipcMain, preferences: desktopPreferences, owner: () => window, rendererOrigin: () => rendererOrigin });
-    configureDesktopSystemPermissionHandlers({ ipc: ipcMain, permissions: systemPermissions, owner: () => window, rendererOrigin: () => rendererOrigin });
-    trayController.sync(desktopPreferences.get().backgroundRunning);
+    registerTrustedIpc({
+      ...ipcCtx, denied: "无法从此页面打开文件。",
+      routes: [
+        { channel: "kulo:open-file", fn: (_e, id, target) => fileActions.openFile(id, target) },
+        { channel: "kulo:save-file", fn: (_e, id) => fileActions.saveFile(id) },
+        { channel: "kulo:ui-ready", fn: (e) => { uiReady.acknowledge(e.sender.id, e.senderFrame!.origin); } },
+        { channel: "kulo:notify", fn: (_e, p) => notifications.notify(p) },
+        { channel: "kulo:badge-set", fn: (_e, v) => { const n = normalizeDesktopBadgeCount(v); if (n === null) throw new Error("应用角标参数无效。"); applyBadge(n); } },
+      ],
+    });
+    configureDesktopDirectoryPickerHandlers({ ...ipcCtx, picker: directoryPicker });
+    configureDesktopPreferenceHandlers({ ...ipcCtx, preferences: prefs });
+    configureDesktopSystemPermissionHandlers({ ...ipcCtx, permissions: systemPermissions });
+    trayController.sync(prefs.get().backgroundRunning);
     nativeTheme.on("updated", () => {
       trayController.refreshTheme();
       if (window && !window.isDestroyed()) {
         window.setBackgroundColor(resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors));
       }
     });
-    powerMonitor.on("resume", () => {
-      if (quitting || attachedExternalHost || !runtime?.child.connected) return;
-      runtime.child.send({ type: "system-resume" }, () => {});
-    });
-    app.setAboutPanelOptions({ applicationName: desktopAppName, applicationVersion: app.getVersion(), copyright: "Kulo" });
+    powerMonitor.on("resume", () => { if (!st.quitting && !st.attached && st.runtime?.child.connected) st.runtime.child.send({ type: "system-resume" }, () => {}); });
+    app.setAboutPanelOptions({ applicationName: appName, applicationVersion: app.getVersion(), copyright: "Kulo" });
     updateMenu();
-    requestStart(parseDevelopmentMode(process.argv));
-  }).catch((error: unknown) => {
-    bootIntentQueue.clear();
-    log(error instanceof Error ? error.message : "无法初始化桌面客户端。");
-    flushDesktopLogSync();
-    void showRecoveryDialog();
-  });
+    requestStart(cfg.parseDevelopmentMode(process.argv));
+  }).catch((e: unknown) => { bootIntentQueue.clear(); log(errMsg(e, "无法初始化桌面客户端。")); flushLogSync(); void showRecoveryDialog(); });
 }

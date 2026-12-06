@@ -1,159 +1,88 @@
 import type { MenuItemConstructorOptions } from "electron";
+import { desktopShellText, desktopTrayUnreadTooltip } from "./desktop-menu.js";
+import type { DesktopLocale } from "./desktop-preferences.js";
+import { formatDockBadgeText, normalizeDesktopBadgeCount } from "./notifications.js";
 
 export interface DesktopTrayMenuOptions {
-  appName: string;
-  onFocusWindow(): void;
-  onNewTopic(): void;
-  onOpenSettings(): void;
-  onQuit(): void;
+  appName: string; locale?: DesktopLocale;
+  onFocusWindow(): void; onNewTopic(): void; onOpenSettings(): void; onQuit(): void;
 }
 
-export function createDesktopTrayMenuTemplate(options: DesktopTrayMenuOptions): MenuItemConstructorOptions[] {
+export function createDesktopTrayMenuTemplate(o: DesktopTrayMenuOptions): MenuItemConstructorOptions[] {
   return [
-    { label: `显示 ${options.appName}`, click: options.onFocusWindow },
-    { label: "新建话题", click: options.onNewTopic },
-    { label: "设置…", click: options.onOpenSettings },
+    { label: desktopShellText("show", o.locale, o.appName), click: o.onFocusWindow },
+    { label: desktopShellText("newTopic", o.locale), click: o.onNewTopic },
+    { label: desktopShellText("settings", o.locale), click: o.onOpenSettings },
     { type: "separator" },
-    { label: `退出 ${options.appName}`, click: options.onQuit },
+    { label: desktopShellText("quit", o.locale, o.appName), click: o.onQuit },
   ];
 }
 
 export interface ManagedTray {
-  setToolTip(toolTip: string): void;
-  setContextMenu(menu: unknown): void;
-  setImage?(image: unknown): void;
-  on(event: "click", listener: () => void): void;
-  destroy(): void;
-  isDestroyed(): boolean;
+  setToolTip(toolTip: string): void; setContextMenu(menu: unknown): void; setImage?(image: unknown): void;
+  on(event: "click", listener: () => void): void; destroy(): void; isDestroyed(): boolean;
 }
-
-export interface TrayNativeImageLike {
-  isEmpty(): boolean;
-  setTemplateImage(option: boolean): void;
-}
+export interface TrayNativeImageLike { isEmpty(): boolean; setTemplateImage(option: boolean): void }
 
 export function loadDesktopTrayIcon<T extends TrayNativeImageLike>(
-  iconPath: string,
-  createFromPath: (file: string) => T,
-  platform: NodeJS.Platform,
-  options: { template?: boolean } = {},
+  iconPath: string, createFromPath: (file: string) => T, platform: NodeJS.Platform, opts: { template?: boolean } = {},
 ): T {
   const image = createFromPath(iconPath);
-  if (image.isEmpty()) {
-    throw new Error(`无法加载任务栏常驻图标：${iconPath}`);
-  }
-  if (platform === "darwin") {
-    image.setTemplateImage(options.template !== false);
-  }
+  if (image.isEmpty()) throw new Error(`无法加载任务栏常驻图标：${iconPath}`);
+  if (platform === "darwin") image.setTemplateImage(opts.template !== false);
   return image;
 }
 
-export interface DesktopTrayControllerOptions {
-  appName: string;
-  platform: NodeJS.Platform;
-  createTray(): ManagedTray;
-  resolveIcon?(badgeActive: boolean): unknown;
-  buildMenu(template: MenuItemConstructorOptions[]): unknown;
-  onFocusWindow(): void;
-  onNewTopic(): void;
-  onOpenSettings(): void;
-  onQuit(): void;
-  onLog?(message: string): void;
-}
-
 export interface DesktopTrayController {
-  sync(enabled: boolean): void;
-  setBadge(count: number | boolean): void;
-  refreshTheme(): void;
-  isActive(): boolean;
-  dispose(): void;
+  sync(enabled: boolean): void; setBadge(count: number | boolean): void;
+  refreshTheme(): void; isActive(): boolean; dispose(): void;
 }
 
-export function createDesktopTrayController(options: DesktopTrayControllerOptions): DesktopTrayController {
-  let tray: ManagedTray | undefined;
-  let disposed = false;
-  let badgeCount = 0;
-
-  const destroyTray = () => {
-    const current = tray;
-    tray = undefined;
-    if (current && !current.isDestroyed()) {
-      current.destroy();
-    }
-  };
-
-  const applyMenu = (target: ManagedTray) => {
-    const menu = options.buildMenu(createDesktopTrayMenuTemplate({
-      appName: options.appName,
-      onFocusWindow: options.onFocusWindow,
-      onNewTopic: options.onNewTopic,
-      onOpenSettings: options.onOpenSettings,
-      onQuit: options.onQuit,
-    }));
-    target.setContextMenu(menu);
-  };
-
-  const applyBadgeVisual = (target: ManagedTray) => {
-    const badgeActive = badgeCount > 0;
-    const badgeLabel = badgeCount > 99 ? "99+" : String(badgeCount);
-    target.setToolTip(badgeActive ? `${options.appName} · ${badgeLabel} 条未读` : options.appName);
-    if (!options.resolveIcon || !target.setImage) return;
-    try {
-      target.setImage(options.resolveIcon(badgeActive));
-    } catch (error) {
-      options.onLog?.(`更新任务栏图标失败：${error instanceof Error ? error.message : "未知错误"}`);
-    }
+export function createDesktopTrayController(opts: {
+  appName: string; platform: NodeJS.Platform; getLocale?(): DesktopLocale | undefined;
+  createTray(): ManagedTray; resolveIcon?(badgeActive: boolean): unknown;
+  buildMenu(template: MenuItemConstructorOptions[]): unknown;
+  onFocusWindow(): void; onNewTopic(): void; onOpenSettings(): void; onQuit(): void; onLog?(msg: string): void;
+}): DesktopTrayController {
+  let tray: ManagedTray | undefined, disposed = false, badgeCount = 0;
+  const activeTray = () => (tray && !tray.isDestroyed() ? tray : undefined);
+  const destroyTray = () => { const cur = tray; tray = undefined; if (cur && !cur.isDestroyed()) cur.destroy(); };
+  const applyMenu = (t: ManagedTray) =>
+    t.setContextMenu(opts.buildMenu(createDesktopTrayMenuTemplate({ ...opts, locale: opts.getLocale?.() })));
+  const applyVisual = (t: ManagedTray) => {
+    const label = formatDockBadgeText(badgeCount);
+    t.setToolTip(label ? desktopTrayUnreadTooltip(opts.appName, label, opts.getLocale?.()) : opts.appName);
+    if (!opts.resolveIcon || !t.setImage) return;
+    try { t.setImage(opts.resolveIcon(badgeCount > 0)); }
+    catch (e) { opts.onLog?.(`更新任务栏图标失败：${e instanceof Error ? e.message : "未知错误"}`); }
   };
 
   return {
-    sync(enabled: boolean): void {
+    sync(enabled) {
       if (disposed) return;
-      if (!enabled) {
-        destroyTray();
-        return;
-      }
-      if (tray && !tray.isDestroyed()) {
-        applyMenu(tray);
-        applyBadgeVisual(tray);
-        return;
-      }
+      if (!enabled) { destroyTray(); return; }
+      const cur = activeTray();
+      if (cur) { applyMenu(cur); applyVisual(cur); return; }
       try {
-        const created = options.createTray();
-        applyBadgeVisual(created);
-        applyMenu(created);
-        if (options.platform !== "darwin") {
-          created.on("click", options.onFocusWindow);
-        }
+        const created = opts.createTray();
+        applyVisual(created); applyMenu(created);
+        if (opts.platform !== "darwin") created.on("click", opts.onFocusWindow);
         tray = created;
-      } catch (error) {
-        options.onLog?.(`创建任务栏常驻图标失败：${error instanceof Error ? error.message : "未知错误"}`);
-      }
+      } catch (e) { opts.onLog?.(`创建任务栏常驻图标失败：${e instanceof Error ? e.message : "未知错误"}`); }
     },
-    setBadge(value: number | boolean): void {
+    setBadge(value) {
       if (disposed) return;
-      const next = typeof value === "boolean"
-        ? (value ? 1 : 0)
-        : (Number.isFinite(value) && value > 0 ? Math.min(9999, Math.floor(value)) : 0);
+      const next = normalizeDesktopBadgeCount(value) ?? 0;
       if (next === badgeCount) return;
       badgeCount = next;
-      if (tray && !tray.isDestroyed()) {
-        applyBadgeVisual(tray);
-      }
+      const cur = activeTray();
+      if (cur) applyVisual(cur);
     },
-    refreshTheme(): void {
-      if (disposed) return;
-      if (options.platform === "darwin" && badgeCount <= 0) return;
-      if (tray && !tray.isDestroyed()) {
-        applyBadgeVisual(tray);
-      }
+    refreshTheme() {
+      const cur = activeTray();
+      if (!disposed && cur && !(opts.platform === "darwin" && badgeCount <= 0)) applyVisual(cur);
     },
-    isActive(): boolean {
-      return Boolean(tray && !tray.isDestroyed());
-    },
-    dispose(): void {
-      disposed = true;
-      badgeCount = 0;
-      destroyTray();
-    },
+    isActive: () => Boolean(activeTray()),
+    dispose() { disposed = true; badgeCount = 0; destroyTray(); },
   };
 }

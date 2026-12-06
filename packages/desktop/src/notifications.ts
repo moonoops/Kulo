@@ -1,146 +1,85 @@
 export interface DesktopNotificationPayload {
-  title: string;
-  body?: string;
-  topicId?: string;
-  eventId?: string;
-  dedupeKey?: string;
-  force?: boolean;
-  soundOverride?: boolean;
+  title: string; body?: string; topicId?: string; eventId?: string; dedupeKey?: string; force?: boolean; soundOverride?: boolean;
+}
+export interface RenderedDesktopNotificationPayload extends DesktopNotificationPayload { silent: boolean }
+
+export const normalizeDesktopBadgeCount = (raw: unknown): number | null =>
+  typeof raw === "boolean" ? (raw ? 1 : 0) : (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.min(9999, Math.floor(raw)) : null);
+
+export const formatDockBadgeText = (count: number): string => {
+  const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  return n <= 0 ? "" : n > 99 ? "99+" : String(n);
+};
+
+function sanitizeText(v: unknown, max: number): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const s = v.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  return !s ? undefined : s.length <= max ? s : `${s.slice(0, max - 1)}…`;
 }
 
-export interface RenderedDesktopNotificationPayload extends DesktopNotificationPayload {
-  silent: boolean;
-}
-
-export function normalizeDesktopBadgeCount(raw: unknown): number | null {
-  if (typeof raw === "boolean") return raw ? 1 : 0;
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
-    return Math.min(9999, Math.floor(raw));
-  }
-  return null;
-}
-
-export function formatDockBadgeText(count: number): string {
-  const normalized = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
-  if (normalized <= 0) return "";
-  return normalized > 99 ? "99+" : String(normalized);
-}
-
-function sanitizeText(value: unknown, maxLength: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
-  if (!cleaned) return undefined;
-  return cleaned.length <= maxLength ? cleaned : `${cleaned.slice(0, maxLength - 1)}…`;
-}
-
-function sanitizeSafeToken(value: unknown, maxLength = 120): string | undefined {
-  return typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,160}$/.test(value) && value.length <= maxLength
-    ? value
-    : undefined;
-}
+const sanitizeToken = (v: unknown, re: RegExp): string | undefined => (typeof v === "string" && re.test(v) ? v : undefined);
 
 export function normalizeDesktopNotificationPayload(raw: unknown): DesktopNotificationPayload | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const input = raw as Record<string, unknown>;
-  const title = sanitizeText(input.title, 120);
+  const i = raw as Record<string, unknown>;
+  const title = sanitizeText(i.title, 120);
   if (!title) return null;
-  const body = sanitizeText(input.body, 300);
-  const topicId = typeof input.topicId === "string" && /^[a-zA-Z0-9_-]{1,120}$/.test(input.topicId)
-    ? input.topicId
-    : undefined;
-  const eventId = sanitizeSafeToken(input.eventId, 160);
-  const dedupeKey = sanitizeSafeToken(input.dedupeKey, 160);
-  const force = input.force === true ? true : undefined;
-  const soundOverride = input.soundOverride === true ? true : undefined;
+  const body = sanitizeText(i.body, 300);
+  const topicId = sanitizeToken(i.topicId, /^[a-zA-Z0-9_-]{1,120}$/);
+  const eventId = sanitizeToken(i.eventId, /^[a-zA-Z0-9_.:-]{1,160}$/);
+  const dedupeKey = sanitizeToken(i.dedupeKey, /^[a-zA-Z0-9_.:-]{1,160}$/);
   return {
-    title,
-    ...(body ? { body } : {}),
-    ...(topicId ? { topicId } : {}),
-    ...(eventId ? { eventId } : {}),
-    ...(dedupeKey ? { dedupeKey } : {}),
-    ...(force ? { force } : {}),
-    ...(soundOverride ? { soundOverride } : {}),
+    title, ...(body ? { body } : {}), ...(topicId ? { topicId } : {}), ...(eventId ? { eventId } : {}),
+    ...(dedupeKey ? { dedupeKey } : {}), ...(i.force === true ? { force: true } : {}), ...(i.soundOverride === true ? { soundOverride: true } : {}),
   };
 }
 
-export interface DesktopNotificationControllerOptions {
-  isSupported: () => boolean;
-  isWindowFocused: () => boolean;
-  getPreferences?: () => { enabled: boolean; sound: boolean };
-  coalesceMs?: number;
-  soundCooldownMs?: number;
-  now?: () => number;
+export function createDesktopNotifications(opts: {
+  isSupported: () => boolean; isWindowFocused: () => boolean; getPreferences?: () => { enabled: boolean; sound: boolean };
+  coalesceMs?: number; soundCooldownMs?: number; now?: () => number;
   showNotification: (payload: RenderedDesktopNotificationPayload, onClick: () => void) => void;
   onFocusWindow: (topicId?: string) => void;
-}
+}) {
+  const seen = new Set<string>();
+  const pending = new Map<string, { payload: DesktopNotificationPayload; timer: ReturnType<typeof setTimeout> }>();
+  const coalesceMs = opts.coalesceMs ?? 1_200, cooldownMs = opts.soundCooldownMs ?? 3_000, now = opts.now ?? Date.now;
+  let lastSoundAt = -Infinity, disposed = false;
 
-const MAX_RECENT_EVENT_IDS = 200;
-
-export function createDesktopNotifications(options: DesktopNotificationControllerOptions) {
-  const seenEventIds = new Set<string>();
-  const pendingByKey = new Map<string, { payload: DesktopNotificationPayload; timer: ReturnType<typeof setTimeout> }>();
-  const coalesceMs = options.coalesceMs ?? 1_200;
-  const soundCooldownMs = options.soundCooldownMs ?? 3_000;
-  const now = options.now ?? (() => Date.now());
-  let lastSoundAt = -Infinity;
-  let disposed = false;
-
-  const rememberEventId = (eventId: string) => {
-    seenEventIds.add(eventId);
-    if (seenEventIds.size > MAX_RECENT_EVENT_IDS) {
-      const oldest = seenEventIds.values().next().value;
-      if (oldest !== undefined) seenEventIds.delete(oldest);
-    }
+  const canDeliver = (p: DesktopNotificationPayload) => {
+    if (disposed || !opts.isSupported()) return undefined;
+    const prefs = opts.getPreferences?.() ?? { enabled: true, sound: false };
+    return p.force || (prefs.enabled && !opts.isWindowFocused()) ? prefs : undefined;
   };
-
-  const deliver = (payload: DesktopNotificationPayload): boolean => {
-    if (disposed || !options.isSupported()) return false;
-    const prefs = options.getPreferences?.() ?? { enabled: true, sound: false };
-    if (!payload.force && (!prefs.enabled || options.isWindowFocused())) return false;
-    const timestamp = now();
-    const wantsSound = prefs.sound || (payload.soundOverride === true && (prefs.enabled || payload.force === true));
-    let silent = !wantsSound;
-    if (!silent && !payload.force && timestamp - lastSoundAt < soundCooldownMs) {
-      silent = true;
-    }
-    if (!silent) lastSoundAt = timestamp;
-    options.showNotification({ ...payload, silent }, () => {
-      options.onFocusWindow(payload.topicId);
-    });
+  const deliver = (p: DesktopNotificationPayload): boolean => {
+    const prefs = canDeliver(p);
+    if (!prefs) return false;
+    const ts = now();
+    const wantsSound = prefs.sound || (p.soundOverride === true && (prefs.enabled || p.force === true));
+    const silent = !wantsSound || (!p.force && ts - lastSoundAt < cooldownMs);
+    if (!silent) lastSoundAt = ts;
+    opts.showNotification({ ...p, silent }, () => opts.onFocusWindow(p.topicId));
     return true;
   };
 
   return {
     notify(raw: unknown): boolean {
-      if (disposed) return false;
-      const payload = normalizeDesktopNotificationPayload(raw);
-      if (!payload) return false;
-      if (!options.isSupported()) return false;
-      const prefs = options.getPreferences?.() ?? { enabled: true, sound: false };
-      if (!payload.force && (!prefs.enabled || options.isWindowFocused())) return false;
-      if (payload.eventId) {
-        if (seenEventIds.has(payload.eventId)) return false;
-        rememberEventId(payload.eventId);
+      const p = disposed ? null : normalizeDesktopNotificationPayload(raw);
+      if (!p || !canDeliver(p)) return false;
+      if (p.eventId) {
+        if (seen.has(p.eventId)) return false;
+        seen.add(p.eventId);
+        if (seen.size > 200) seen.delete(seen.values().next().value!);
       }
-
-      if (!payload.force && payload.dedupeKey && coalesceMs > 0) {
-        const existing = pendingByKey.get(payload.dedupeKey);
+      if (!p.force && p.dedupeKey && coalesceMs > 0) {
+        const key = p.dedupeKey, existing = pending.get(key);
         if (existing) clearTimeout(existing.timer);
-        const timer = setTimeout(() => {
-          pendingByKey.delete(payload.dedupeKey!);
-          deliver(payload);
-        }, coalesceMs);
+        const timer = setTimeout(() => { pending.delete(key); deliver(p); }, coalesceMs);
         timer.unref?.();
-        pendingByKey.set(payload.dedupeKey, { payload, timer });
+        pending.set(key, { payload: p, timer });
         return true;
       }
-
-      return deliver(payload);
+      return deliver(p);
     },
-    dispose(): void {
-      disposed = true;
-      for (const entry of pendingByKey.values()) clearTimeout(entry.timer);
-      pendingByKey.clear();
-    },
+    dispose(): void { disposed = true; for (const e of pending.values()) clearTimeout(e.timer); pending.clear(); },
   };
 }
