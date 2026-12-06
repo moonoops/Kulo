@@ -205,6 +205,13 @@ export function normalizeExerciseName(rawName: string): NormalizedExerciseInfo {
 
 export const LB_TO_KG = 0.45359237;
 export const lbToKg = (lb: number): number => lb * LB_TO_KG;
+export function normalizeWeightUnit(unit: string): P.TrainingInputUnit | undefined {
+  const u = unit.trim().toLowerCase();
+  if (/^(lbs?|pounds?|磅)$/.test(u)) return "lb";
+  if (/^(kgs?|公斤|千克)$/.test(u)) return "kg";
+  if (/^(bw|bodyweight|自重|徒手)$/.test(u)) return "bw";
+  return undefined;
+}
 export const resolveWeightKg = (
   w: number | null | undefined, inp: number | null | undefined, u: P.TrainingInputUnit,
 ): number | null => (w != null ? w : inp == null || u === "bw" ? null : u === "lb" ? lbToKg(inp) : inp);

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import * as P from "@kulo/protocol";
 import {
   ACTIVITY_SUMMARY_COLS, DAILY_SOURCE_ORDER_SQL, DAY_MS, camelRow, camelRows, dayStr, excludedSet, formatWallClock,
-  groupBy, inHealthTransaction, placeholders, readCharacteristics, readLatestBodyMetrics, rows,
+  groupBy, inHealthTransaction, parseJsonVal, placeholders, readCharacteristics, readLatestBodyMetrics, rows,
   shiftLocalDate, upsertSql,
 } from "./apple-health-schema.js";
 
@@ -15,9 +15,8 @@ const datesEndingAt = (date: string, n: number) => Array.from({ length: n }, (_,
 
 export function getTimezoneOffsetMinutes(timezone: string, epochMs: number): number {
   const ms = Math.floor(epochMs);
-  try {
-    return (Date.parse(`${formatWallClock(ms, timezone)}Z`) - ms) / 60_000;
-  } catch (err) {
+  try { return (Date.parse(`${formatWallClock(ms, timezone)}Z`) - ms) / 60_000; }
+  catch (err) {
     if (err instanceof RangeError) return 0;
     throw err;
   }
@@ -91,10 +90,7 @@ export function extractPrimarySleepCluster(segments: readonly SleepSegment[]): S
   let best: SleepCluster | null = null;
   for (const c of clusters) {
     c.midpointMs = Math.round((c.startMs + c.endMs) / 2);
-    if (
-      c.totalAsleepSec >= 10_800
-      && (!best || c.totalAsleepSec > best.totalAsleepSec || (c.totalAsleepSec === best.totalAsleepSec && dist(c) < dist(best)))
-    ) best = c;
+    if (c.totalAsleepSec >= 10_800 && (!best || c.totalAsleepSec > best.totalAsleepSec || (c.totalAsleepSec === best.totalAsleepSec && dist(c) < dist(best)))) best = c;
   }
   return best;
 }
@@ -252,14 +248,9 @@ function loadCardio(db: DatabaseSync, from: string, to: string, heart = true, bo
     ? rows<HrPoint & { id: string; date: string }>(db, `SELECT workout_hk_uuid id, local_date date, offset_sec offsetSec, hr_bpm hrBpm
         FROM health_workout_hr_samples WHERE local_date BETWEEN ? AND ? ORDER BY local_date,workout_hk_uuid,offset_sec`, from, to)
     : [];
-  const first = db.prepare(
-    `SELECT MIN(local_date) d FROM health_workouts WHERE duration_sec>0 AND activity_type NOT IN (${placeholders(NON_CARDIO.length)})`,
-  ).get(...NON_CARDIO)?.d as string | null;
+  const first = db.prepare(`SELECT MIN(local_date) d FROM health_workouts WHERE duration_sec>0 AND activity_type NOT IN (${placeholders(NON_CARDIO.length)})`).get(...NON_CARDIO)?.d as string | null;
   const birthYear = body && heart ? readCharacteristics(db).birthYear : undefined;
-  return {
-    workouts: groupBy(workouts, (w) => w.date), curves: groupBy(points, (p) => p.id),
-    dailyHr: groupBy(points, (p) => p.date), first, birthYear, heart,
-  };
+  return { workouts: groupBy(workouts, (w) => w.date), curves: groupBy(points, (p) => p.id), dailyHr: groupBy(points, (p) => p.date), first, birthYear, heart };
 }
 
 function loadStrength(db: DatabaseSync, from: string, to: string) {
@@ -268,9 +259,7 @@ function loadStrength(db: DatabaseSync, from: string, to: string) {
     ELSE SUM(CASE WHEN t.completed=1 AND t.set_type!='warmup' THEN COALESCE(t.rpe,s.rpe,7.5) ELSE 0 END) END load
     FROM health_training_sessions s LEFT JOIN health_training_exercises e ON e.session_id=s.id LEFT JOIN health_training_sets t ON t.exercise_id=e.id
     WHERE s.local_date BETWEEN ? AND ? AND COALESCE(s.fusion_method,'')!='mirror_dedup' GROUP BY s.id) GROUP BY date`, from, to);
-  const first = db
-    .prepare("SELECT MIN(local_date) d FROM health_training_sessions WHERE COALESCE(fusion_method,'')!='mirror_dedup'")
-    .get()?.d as string | null;
+  const first = db.prepare("SELECT MIN(local_date) d FROM health_training_sessions WHERE COALESCE(fusion_method,'')!='mirror_dedup'").get()?.d as string | null;
   return { loads: new Map(strength.map((r) => [r.date, r.load])), first };
 }
 
@@ -289,9 +278,7 @@ function cardioRatio(tr: ReturnType<typeof loadCardio>, date: string, win: strin
       if (load > 0) cardio.set(d, (cardio.get(d) ?? 0) + load);
     }
   }
-  return computeAcwrFromDailyLoads(cardio, date, {
-    earliestObservedDate: tr.first ?? undefined, minCoverageDays: 14, minActiveDays28d: 4,
-  }).acwr;
+  return computeAcwrFromDailyLoads(cardio, date, { earliestObservedDate: tr.first ?? undefined, minCoverageDays: 14, minActiveDays28d: 4 }).acwr;
 }
 
 const difference = (m: Metric, v: number | null, mean: number | null) =>
@@ -344,9 +331,7 @@ export function recomputeBaselinesForDates(db: DatabaseSync, localDates: readonl
         deletedDates.push(date);
         continue;
       }
-      for (const e of entries) {
-        upsert.run(date, e.metric, e.valueToday, e.mean7d, e.mean30d, e.sd30d, e.mean90d, e.sd90d, e.zScore30d, e.validDays30d, Number(grace.has(date)), now);
-      }
+      for (const e of entries) upsert.run(date, e.metric, e.valueToday, e.mean7d, e.mean30d, e.sd30d, e.mean90d, e.sd90d, e.zScore30d, e.validDays30d, Number(grace.has(date)), now);
       upsertedRows += entries.length;
     }
     return { recomputedDates, upsertedRows, deletedDates };
@@ -359,10 +344,8 @@ const resolveDate = (db: DatabaseSync, asOf?: string) => {
 };
 const readEntries = (db: DatabaseSync, from: string, to: string, metrics: readonly Metric[] = P.APPLE_HEALTH_BASELINE_METRICS): Entry[] =>
   metrics.length
-    ? camelRows<EntryRow>(
-      db, `SELECT * FROM health_baselines WHERE local_date BETWEEN ? AND ? AND metric IN (${placeholders(metrics.length)}) ORDER BY local_date DESC,metric ASC`,
-      from, to, ...metrics,
-    ).map((r) => ({ ...r, tzGraceActive: Boolean(r.tzGraceActive) }))
+    ? camelRows<EntryRow>(db, `SELECT * FROM health_baselines WHERE local_date BETWEEN ? AND ? AND metric IN (${placeholders(metrics.length)}) ORDER BY local_date DESC,metric ASC`, from, to, ...metrics)
+      .map((r) => ({ ...r, tzGraceActive: Boolean(r.tzGraceActive) }))
     : [];
 
 export type RecoverySignal = "optimal" | "normal" | "strained" | "insufficient_data";
@@ -397,9 +380,7 @@ function assessEntries(
       if (!breach(prev)) break;
       streakDays++;
     }
-    if (streakDays >= (load ? 1 : e.metric === "sleep_dur" ? 3 : 2)) {
-      anomalies.push({ metric: e.metric, localDate: date, streakDays, direction: e.metric === "hrv_ln" || e.metric === "sleep_dur" ? "low" : "high" });
-    }
+    if (streakDays >= (load ? 1 : e.metric === "sleep_dur" ? 3 : 2)) anomalies.push({ metric: e.metric, localDate: date, streakDays, direction: e.metric === "hrv_ln" || e.metric === "sleep_dur" ? "low" : "high" });
   }
   const enough = today.some((e) => e.metric in FLOORS && e.metric !== "sleep_midpoint" && e.valueToday !== null && e.validDays30d >= 7);
   const byM = new Map(today.filter((e) => e.valueToday !== null).map((e) => [e.metric, e]));
@@ -526,9 +507,12 @@ export function buildDailyHealthDigest(db: DatabaseSync, date: string, allowedCa
     }));
 
     const pRow = db.prepare("SELECT subjective_json,objective_json FROM health_profile WHERE id=1").get();
-    const obj = P.HealthProfileObjectiveSchema.parse({ recomputedAt: 0, ...JSON.parse(String(pRow?.objective_json ?? "{}")) });
+    const obj = P.HealthProfileObjectiveSchema.parse({
+      recomputedAt: 0, ...parseJsonVal<Record<string, unknown>>(pRow?.objective_json),
+    });
     const sub = P.HealthProfileSubjectiveSchema.parse({
-      goals: [], injuries: [], preferredActivities: [], customNotes: [], ...JSON.parse(String(pRow?.subjective_json ?? "{}")),
+      goals: [], injuries: [], preferredActivities: [], customNotes: [],
+      ...parseJsonVal<Record<string, unknown>>(pRow?.subjective_json),
     });
     if (allowed.has("heart") && !allowed.has("body") && obj.estimatedMaxHrBpm !== undefined) {
       obj.estimatedMaxHrBpm = estimatedPeak(calSrc(date).cardio, datesEndingAt(date, 90), Number(date.slice(0, 4)));

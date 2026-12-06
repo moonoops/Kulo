@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { defineDoc, defineExtension, defineTask, GenerationTask, hook, ToolTask, type Harness, type JsonObject } from "@earendil-works/pi-durable";
+import {
+  defineDoc, defineExtension, defineTask, GenerationTask, hook, ToolTask,
+  type Harness, type HookApi, type JsonObject,
+} from "@earendil-works/pi-durable";
 import type { HindsightMemoryConfig, MemoryBank, TicketRecord, WorkerReportRecord } from "@kulo/protocol";
 import { BuiltinMemoryDoc } from "./builtin-memory-service.js";
 import {
-  MemoryContextEntry, buildTicketRecallQuery, formatBuiltinRecallBlock, formatRecalledMemoryItems, parseRecallPayload,
+  MemoryContextEntry, buildMemoryContextReplace, buildTicketRecallQuery, findTrailingUserContribution,
+  formatBuiltinRecallBlock, formatRecalledMemoryItems, parseRecallPayload,
 } from "./builtin-memory-entries.js";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
 import { compact } from "./core/validation.js";
@@ -13,8 +17,7 @@ import {
   memoryDocumentId, memoryOperationId, resolveHindsightToken, retainHindsightDocument,
   type MemoryCallerContext,
 } from "./hindsight.js";
-import { matchesForgottenTerm } from "./personality.js";
-import { PersonalityDoc } from "./personality.js";
+import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { KuloStateDoc, resolveTicketExecutionScope } from "./state.js";
 import { memoryCallerFromState } from "./tools-memory.js";
 import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemoryRecord } from "./working-memory.js";
@@ -72,10 +75,14 @@ interface MemoryLifecycleHost {
   onChange?: () => void;
 }
 
-const DONE = { status: "terminal" as const, outcome: { status: "completed" as const, result: null } };
+export const DONE = { status: "terminal" as const, outcome: { status: "completed" as const, result: null } };
 
 const connFingerprint = (c: HindsightMemoryConfig, role: "worker" | "router" = "worker"): string =>
   createHash("sha256").update(JSON.stringify([c.endpoint, c.endpoints, c.banks, c.accessMode ?? "kulo", role, resolveHindsightToken(c, role)])).digest("hex");
+const workerCaller = (t: Readonly<TicketRecord>, convId: unknown, sourceId?: string): MemoryCallerContext => compact({
+  role: "worker" as const, conversationId: String(convId), sourceId,
+  ticketId: t.id, runEpoch: t.runEpoch, projectId: t.projectId, workerRole: t.role,
+});
 
 function pruneReceipts(state: MemoryLifecycleState): void {
   const prune = <T extends { updatedAt: number }>(m: Record<string, T> | undefined, ok: (v: T) => boolean) => {
@@ -119,6 +126,13 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     return { authorized: true };
   };
 
+  const setRec = (r: BaseReceipt, status: string, now: number, err?: string) => {
+    r.status = status;
+    r.updatedAt = now;
+    if (err !== undefined) r.error = err;
+    else delete r.error;
+  };
+  type CommitRt = { now: () => number; commit: (fn: (tx: any) => Promise<any>, ctx: Context) => Promise<any> };
   function createRetainTask<TInput extends { sourceId: string; title: string; content: string; timestamp: number; operationId: string; connection: string }>(spec: {
     name: string; bank: MemoryBank; role: "worker" | "router"; source: "worklog" | "document";
     getCaller: (input: TInput) => MemoryCallerContext;
@@ -127,24 +141,17 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     checkAuth?: (input: TInput, ctx: Context) => Promise<{ authorized: boolean; reason?: string }>;
   }) {
     const commitReceipt = async (
-      runtime: { now: () => number; commit: (fn: (tx: any) => Promise<any>, ctx: Context) => Promise<any> },
-      sourceId: string, context: Context,
-      mutate: (r: BaseReceipt | undefined, doc: MemoryLifecycleState, now: number) => unknown,
-      notify = true,
+      runtime: CommitRt, sourceId: string, context: Context,
+      mutate: (r: BaseReceipt | undefined, doc: MemoryLifecycleState, now: number) => unknown, notify = true,
     ) => {
-      await runtime.commit(async (tx) => {
-        const doc = await tx.doc(MemoryLifecycleDoc);
-        return mutate(spec.getReceipt(doc, sourceId), doc, runtime.now());
-      }, context);
+      await runtime.commit(async (tx) => mutate(spec.getReceipt(await tx.doc(MemoryLifecycleDoc), sourceId), await tx.doc(MemoryLifecycleDoc), runtime.now()), context);
       if (notify) host.onChange?.();
     };
-    const cancel = (
-      runtime: { now: () => number; commit: (fn: (tx: any) => Promise<any>, ctx: Context) => Promise<any> },
-      sourceId: string, cfg: HindsightMemoryConfig, context: Context,
-    ) => commitReceipt(runtime, sourceId, context, (r, _d, now) => {
-      if (r) { r.status = "cancelled"; r.error = cfg.enabled ? "CONNECTION_CHANGED" : "DISABLED"; r.updatedAt = now; }
-      return DONE;
-    });
+    const cancel = (runtime: CommitRt, sourceId: string, cfg: HindsightMemoryConfig, context: Context) =>
+      commitReceipt(runtime, sourceId, context, (r, _d, now) => {
+        if (r) setRec(r, "cancelled", now, cfg.enabled ? "CONNECTION_CHANGED" : "DISABLED");
+        return DONE;
+      });
 
     return defineTask<TInput, RetainPhaseState, null>({
       name: spec.name, version: 1, initial: () => ({ phase: "submit", attempts: 0 }),
@@ -155,7 +162,10 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
             const auth = await spec.checkAuth(task.input, context);
             if (!auth.authorized) {
               await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
-                if (r) { r.status = "revoked"; r.revokedAt ??= now; r.error = auth.reason ?? "REVOKED"; r.updatedAt = now; }
+                if (r) {
+                  setRec(r, "revoked", now, auth.reason ?? "REVOKED");
+                  r.revokedAt ??= now;
+                }
                 return DONE;
               });
               return;
@@ -172,14 +182,14 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
               source: spec.source, signal: runtime.signal,
             });
             await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
-              if (r) { r.status = receipt.status; r.updatedAt = now; delete r.error; }
+              if (r) setRec(r, receipt.status, now);
               return receipt.status === "completed" ? DONE : { status: "sleeping", until: now + 1500, checkpoint: { phase: "poll" } };
             });
           } catch (error) {
             if (!(error instanceof HindsightAccessError) || runtime.signal.aborted) throw error;
             const retry = error.diagnostic.retryable && task.state.checkpoint.attempts < 4;
             await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
-              if (r) { r.error = error.diagnostic.code; r.status = retry ? "submitting" : "failed"; r.updatedAt = now; }
+              if (r) setRec(r, retry ? "submitting" : "failed", now, error.diagnostic.code);
               return retry ? { status: "sleeping", until: now + 1000 * 2 ** task.state.checkpoint.attempts, checkpoint: { phase: "submit", attempts: task.state.checkpoint.attempts + 1 } } : DONE;
             });
           }
@@ -201,8 +211,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
             let changed = false;
             await commitReceipt(runtime, sourceId, context, (r, doc, now) => {
               if (r && (r.status !== nextStatus || r.error !== nextError || terminal)) {
-                r.status = nextStatus; r.updatedAt = now;
-                if (nextError !== undefined) r.error = nextError; else delete r.error;
+                setRec(r, nextStatus, now, nextError);
                 changed = true;
               }
               if (terminal) pruneReceipts(doc);
@@ -215,8 +224,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
             await commitReceipt(runtime, sourceId, context, (r, _d, now) => {
               const nextStatus = error.diagnostic.retryable ? r?.status : "failed";
               if (r && (r.error !== error.diagnostic.code || r.status !== nextStatus)) {
-                r.error = error.diagnostic.code; r.updatedAt = now;
-                if (!error.diagnostic.retryable) r.status = "failed";
+                setRec(r, nextStatus ?? "failed", now, error.diagnostic.code);
                 changed = true;
               }
               return error.diagnostic.retryable ? { status: "sleeping", until: now + 30_000, checkpoint: { phase: "poll", polls: polls + 1 } } : DONE;
@@ -227,7 +235,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
       },
       abort: async (task, runtime, context) => {
         await commitReceipt(runtime, task.input.sourceId, context, (r, _d, now) => {
-          if (r) { r.status = "cancelled"; r.updatedAt = now; }
+          if (r) setRec(r, "cancelled", now, r.error);
           return { status: "terminal", outcome: { status: "aborted" } };
         });
       },
@@ -253,7 +261,8 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     const engine = resolveSharedEngine(), title = `工作记录：${params.ticket.title}`;
     if (engine.kind === "none") return;
     if (engine.kind === "builtin") {
-      await engine.builtin.retainWorkerOrExternalReport({ source: params.source, sourceId: params.sourceId, ticket: params.ticket, content: `${title}\n${params.content}` }, params.context);
+      const content = `${title}\n${params.content}`;
+      await engine.builtin.retainWorkerOrExternalReport({ source: params.source, sourceId: params.sourceId, ticket: params.ticket, content }, params.context);
       return;
     }
     const operationId = memoryOperationId(params.sourceId), documentId = memoryDocumentId(params.caller, title);
@@ -266,7 +275,11 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
         operationId, documentId, status: "submitting" as const, updatedAt: timestamp,
       });
       doc.worklogs[params.sourceId] = receipt;
-      if (!isSafeMemoryText(params.content) || !isSafeMemoryText(title)) { receipt.status = "failed"; receipt.error = "UNSAFE_CONTENT"; return; }
+      if (!isSafeMemoryText(params.content) || !isSafeMemoryText(title)) {
+        receipt.status = "failed";
+        receipt.error = "UNSAFE_CONTENT";
+        return;
+      }
       receipt.taskId = Number(await tx.createTask(
         worklogTask,
         { sourceId: params.sourceId, caller: params.caller, title, content: params.content, timestamp, operationId, connection: connFingerprint(engine.config) },
@@ -315,7 +328,7 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     }
     const existing = (await host.getHarness().snapshot(MemoryLifecycleDoc, context))?.recalls[sourceId];
     if (existing) return existing.text || undefined;
-    const caller: MemoryCallerContext = { role: "worker", conversationId: String(ticket.workerConversationId), ticketId: ticket.id, runEpoch: ticket.runEpoch, projectId: ticket.projectId, workerRole: ticket.role };
+    const caller = workerCaller(ticket, ticket.workerConversationId);
     const fetched = await fetchHindsightRecall(engine.config, caller, ticket, sourceId, header, 1_500, context);
     if (fetched.timedOut) return undefined;
     await host.getHarness().commit(async (tx) => {
@@ -331,8 +344,11 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     const sourceId = `external-report:${ticket.workerConversationId}:${ticket.id}:${ticket.runEpoch}`;
     await enqueueWorklogReport({
       source: "external_report", sourceId, ticket, conversationId: ticket.workerConversationId, context,
-      caller: compact({ role: "worker" as const, conversationId: String(ticket.workerConversationId), sourceId, ticketId: ticket.id, runEpoch: ticket.runEpoch, projectId: ticket.projectId, workerRole: ticket.role }),
-      content: formatReport({ state: report.state, summary: report.summary.trim(), deliverable: report.deliverable?.trim(), question: report.question?.trim(), overflowAsset: report.overflowAsset }),
+      caller: workerCaller(ticket, ticket.workerConversationId, sourceId),
+      content: formatReport({
+        state: report.state, summary: report.summary.trim(), deliverable: report.deliverable?.trim(),
+        question: report.question?.trim(), overflowAsset: report.overflowAsset,
+      }),
     });
   };
 
@@ -379,7 +395,9 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
       const now = Date.now();
       for (const r of Object.values(retains)) {
         if ((!matchesForgottenTerm(r.content, term) && !matchesForgottenTerm(r.title, term)) || (r.status === "revoked" && r.revokedAt)) continue;
-        r.status = "revoked"; r.revokedAt = now; r.updatedAt = now;
+        r.status = "revoked";
+        r.revokedAt = now;
+        r.updatedAt = now;
         if (reason) r.revocationReason = reason;
         revoked += 1;
       }
@@ -388,15 +406,21 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
     return revoked;
   };
 
-  return Object.assign(defineExtension({
+  const runningScope = async (api: Pick<HookApi, "snapshot" | "conversationId">, context: Context) => {
+    const state = await api.snapshot(KuloStateDoc, context), scope = resolveTicketExecutionScope(state, api.conversationId);
+    return scope?.ticket.status === "running" && scope.ticket.projectId ? { state, scope } : undefined;
+  };
+
+    return Object.assign(defineExtension({
     name: "kulo-memory-lifecycle", tasks: [worklogTask, privateRetainTask],
     hooks: [
       hook(GenerationTask, {
         beforeRequest: async (request, api, context) => {
           const engine = resolveSharedEngine();
           if (engine.kind === "none") return;
-          const state = await api.snapshot(KuloStateDoc, context), scope = resolveTicketExecutionScope(state, api.conversationId);
-          if (!scope || scope.ticket.status !== "running" || !scope.ticket.projectId) return;
+          const got = await runningScope(api, context);
+          if (!got) return;
+          const { state, scope } = got;
           const useBuiltin = engine.kind === "builtin";
           const clearEpoch = useBuiltin ? engine.builtin.getCurrentEpochs().clearTargetEpoch : undefined;
           const sourceId = `worker-start:${api.conversationId}:${scope.ticket.id}:${scope.ticket.runEpoch}${useBuiltin ? `:b${clearEpoch}` : ""}`;
@@ -409,14 +433,14 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
               text = formatBuiltinRecallBlock({ sourceId, header, hits, redact: host.redact ?? ((s) => s) });
               memoryIds = hits.flatMap((h) => h.mergedIds);
             } else {
-              const fetched = await fetchHindsightRecall(engine.config, memoryCallerFromState(state, api.conversationId), scope.ticket, sourceId, header, host.recallTimeoutMs ?? 1_500, context);
-              text = fetched.text; errorCode = fetched.errorCode;
+              const fetched = await fetchHindsightRecall(
+                engine.config, memoryCallerFromState(state, api.conversationId), scope.ticket, sourceId, header, host.recallTimeoutMs ?? 1_500, context,
+              );
+              text = fetched.text;
+              errorCode = fetched.errorCode;
             }
             const view = useBuiltin ? await (await host.getHarness().conversation(api.conversationId, context))?.context(context) : undefined;
-            const tailIdx = view ? view.contributions.findLastIndex((c) => c.length > 0) : -1;
-            const tailEntry = tailIdx >= 0 ? view!.entries[tailIdx] : undefined;
-            const tailMsgs = tailIdx >= 0 ? view!.contributions[tailIdx] : undefined;
-            const canWrap = Boolean(useBuiltin && tailEntry && tailMsgs?.length && tailMsgs.every((m) => m.role === "user"));
+            const tail = useBuiltin ? findTrailingUserContribution(view) : undefined;
             receipt = await host.getHarness().commit(async (tx) => {
               if (useBuiltin) {
                 const bmDoc = await tx.doc(BuiltinMemoryDoc);
@@ -424,17 +448,17 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
               }
               const doc = await tx.doc(MemoryLifecycleDoc);
               if (doc.recalls[sourceId]) return JSON.parse(JSON.stringify(doc.recalls[sourceId])) as MemoryRecallReceipt;
+              const ids = memoryIds?.length ? memoryIds : undefined;
               const saved: MemoryRecallReceipt = compact({
-                text, timestamp: Date.now(), requestTaskId: Number(api.taskId), engine: engine.kind,
-                clearEpoch, memoryIds: memoryIds?.length ? memoryIds : undefined, error: errorCode,
+                text, timestamp: Date.now(), requestTaskId: Number(api.taskId), engine: engine.kind, clearEpoch, memoryIds: ids, error: errorCode,
               });
               doc.recalls[sourceId] = saved;
               if (text) {
                 const memMsg = { role: "user" as const, content: text, timestamp: saved.timestamp };
-                const baseData = compact({ sourceId, text, engine: engine.kind, clearEpoch, memoryIds: memoryIds?.length ? memoryIds : undefined });
-                await tx.appendEntry(MemoryContextEntry, api.conversationId, canWrap
-                  ? { data: { ...baseData, targetEntryId: Number(tailEntry!.id) }, edits: [{ target: tailEntry!.id, action: "replace", messages: [...tailMsgs!.slice(0, -1), memMsg, tailMsgs!.at(-1)!] }] }
-                  : { data: baseData, model: [memMsg] });
+                const payload = buildMemoryContextReplace(compact({ sourceId, text, engine: engine.kind, clearEpoch, memoryIds: ids }), memMsg, tail);
+                await tx.appendEntry(MemoryContextEntry, api.conversationId, {
+                  data: payload.data, ...(payload.edits ? { edits: payload.edits } : { model: payload.model }),
+                });
               }
               return saved;
             }, context);
@@ -444,14 +468,18 @@ export function createMemoryLifecycleExtension(host: MemoryLifecycleHost) {
           if (useBuiltin && receipt.clearEpoch !== undefined && receipt.clearEpoch < engine.builtin.getCurrentEpochs().clearTargetEpoch) return;
           if (!receipt.text || request.messages.some((m) => m.role === "user" && m.content === receipt!.text) || receipt.requestTaskId !== Number(api.taskId)) return;
           const memMsg = { role: "user" as const, content: receipt.text, timestamp: receipt.timestamp };
-          return { messages: useBuiltin && request.messages.at(-1)?.role === "user" ? [...request.messages.slice(0, -1), memMsg, request.messages.at(-1)!] : [...request.messages, memMsg] };
+          return {
+            messages: useBuiltin && request.messages.at(-1)?.role === "user"
+              ? [...request.messages.slice(0, -1), memMsg, request.messages.at(-1)!] : [...request.messages, memMsg],
+          };
         },
       }),
       hook(ToolTask, {
         afterTool: async (call, result, api, context) => {
           if (call.name !== "kulo_report" || result.isError || resolveSharedEngine().kind === "none") return;
-          const state = await api.snapshot(KuloStateDoc, context), scope = resolveTicketExecutionScope(state, api.conversationId);
-          if (!scope || scope.isSubagent || scope.ticket.status !== "running" || !scope.ticket.projectId) return;
+          const got = await runningScope(api, context);
+          if (!got || got.scope.isSubagent) return;
+          const { state, scope } = got;
           const args = call.arguments as { state?: string; summary?: string; deliverable?: string; question?: string };
           const persisted = scope.ticket.latestReport, effectiveState = persisted?.state ?? args.state;
           const summary = (persisted?.summary ?? args.summary ?? "").trim();

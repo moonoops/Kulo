@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { AssistantMessageDirection, AssistantMessageMeta, ConnectorEventBatch, RawConnectorEvent } from "@kulo/protocol";
 import type { LarkSyncCursorRecord, LarkSyncCursorStore } from "./connectors/lark-connector.js";
+import { LARK_BUNDLES, isLarkAppId } from "./assistant-state.js";
 import { SerialQueue } from "./core/json-store.js";
 import { SqliteDb } from "./core/sqlite-db.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
@@ -32,9 +33,7 @@ export interface StoredAssistantDigest {
 type Foldable = Pick<StoredAssistantDigest, "createdAt" | "appId" | "appLabel" | "threadHint" | "driverId" | "digest" | "situationKey">;
 type Row = Record<string, unknown>;
 
-const LARK_IDS = ["com.electron.lark", "com.bytedance.feishu", "com.bytedance.lark"] as const;
-const LARK_SET = new Set<string>(LARK_IDS);
-const LARK_ALIASES = new Set<string>(["飞书", "lark", "feishu", ...LARK_IDS]);
+const LARK_ALIASES = new Set<string>(["飞书", "lark", "feishu", ...LARK_BUNDLES]);
 const GENERIC_TOKS = new Set(["飞书", "飞书私聊", "飞书群聊", "飞书日历", "lark", "feishu", "私聊", "群聊", "消息", "通知"]);
 const FOLD_MS = 180_000, SCHEMA_VER = 3, MAX_BACKUPS = 50;
 const RAW_TTL = 14 * 24 * 3_600_000, DEDUPE_MS = 30_000, SHORT_DEDUPE_MS = 5_000, SHORT_MAX = 6;
@@ -45,8 +44,10 @@ const INS_EVENT = "INSERT OR IGNORE INTO events (id,env_id,driver_id,stream_id,s
 const optStr = (v: unknown) => (typeof v === "string" ? v : undefined);
 const optNum = (v: unknown) => (typeof v === "number" ? v : undefined);
 const parseIds = (raw: unknown): string[] => {
-  try { const p = JSON.parse(String(raw ?? "[]")); return Array.isArray(p) ? p.filter((x): x is string => typeof x === "string") : []; }
-  catch { return []; }
+  try {
+    const p = JSON.parse(String(raw ?? "[]"));
+    return Array.isArray(p) ? p.filter((x): x is string => typeof x === "string") : [];
+  } catch { return []; }
 };
 
 export function buildDigestAppFilterSql(appFilter: string, alias?: string): { clause: string; params: string[] } {
@@ -83,8 +84,7 @@ export function hasSharedContentSubstring(a: string, b: string, minLen = 6): boo
 
 const isLarkCli = (i: Foldable) => i.driverId === "lark-cli" || i.appId.trim().toLowerCase().startsWith("lark:");
 const isLarkNotif = (i: Foldable) =>
-  !isLarkCli(i) && (LARK_SET.has(i.appId.trim().toLowerCase()) ||
-    (i.driverId === "macos-notifications" && i.appLabel.trim().startsWith("飞书")));
+  !isLarkCli(i) && (isLarkAppId(i.appId) || (i.driverId === "macos-notifications" && i.appLabel.trim().startsWith("飞书")));
 
 function isShadowed(n: Foldable, list: readonly Foldable[]): boolean {
   const nTh = n.threadHint?.trim().toLowerCase() ?? "";
@@ -131,7 +131,10 @@ function sanitizeMeta(m: AssistantMessageMeta): AssistantMessageMeta | undefined
 function parseMeta(raw: unknown): AssistantMessageMeta | undefined {
   const s = readNonEmptyString(raw);
   if (!s) return undefined;
-  try { const p = JSON.parse(s); return isRecord(p) ? sanitizeMeta(p as AssistantMessageMeta) : undefined; } catch { return undefined; }
+  try {
+    const p = JSON.parse(s);
+    return isRecord(p) ? sanitizeMeta(p as AssistantMessageMeta) : undefined;
+  } catch { return undefined; }
 }
 
 const mapSentinel = (r: Row): HaSentinelStateRow => compact({
@@ -183,10 +186,12 @@ function migrateLedger(db: DatabaseSync, dbPath: string) {
     (db.prepare(`PRAGMA table_info(${t})`).all() as Array<{ name?: string }>).some((x) => x.name === c) ? "" : `ALTER TABLE ${t} ADD COLUMN ${c} TEXT;`;
   if (cur < 1) {
     db.exec(`BEGIN;
-CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY,env_id TEXT NOT NULL,driver_id TEXT NOT NULL,stream_id TEXT NOT NULL,source_epoch TEXT NOT NULL,native_event_id TEXT NOT NULL,event_version TEXT NOT NULL,app_id TEXT NOT NULL,app_label TEXT NOT NULL,thread_hint TEXT,sender TEXT,title TEXT NOT NULL,subtitle TEXT,body TEXT NOT NULL,occurred_at INTEGER NOT NULL,received_at INTEGER NOT NULL,dedupe_key TEXT NOT NULL,body_pruned_at INTEGER,snapshot_ref TEXT,UNIQUE(stream_id,source_epoch,native_event_id,event_version));
+CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY,env_id TEXT NOT NULL,driver_id TEXT NOT NULL,stream_id TEXT NOT NULL,source_epoch TEXT NOT NULL,native_event_id TEXT NOT NULL,event_version TEXT NOT NULL,app_id TEXT NOT NULL,app_label TEXT NOT NULL,
+  thread_hint TEXT,sender TEXT,title TEXT NOT NULL,subtitle TEXT,body TEXT NOT NULL,occurred_at INTEGER NOT NULL,received_at INTEGER NOT NULL,dedupe_key TEXT NOT NULL,body_pruned_at INTEGER,snapshot_ref TEXT,UNIQUE(stream_id,source_epoch,native_event_id,event_version));
 CREATE INDEX IF NOT EXISTS idx_events_dedupe ON events(dedupe_key,occurred_at);
 CREATE INDEX IF NOT EXISTS idx_events_received ON events(received_at);
-CREATE TABLE IF NOT EXISTS digests (id TEXT PRIMARY KEY,created_at INTEGER NOT NULL,app_id TEXT NOT NULL,app_label TEXT NOT NULL,thread_hint TEXT,category TEXT NOT NULL,disposition TEXT NOT NULL,urgency TEXT NOT NULL,digest TEXT NOT NULL,event_ids_json TEXT NOT NULL,situation_key TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS digests (id TEXT PRIMARY KEY,created_at INTEGER NOT NULL,app_id TEXT NOT NULL,app_label TEXT NOT NULL,thread_hint TEXT,
+  category TEXT NOT NULL,disposition TEXT NOT NULL,urgency TEXT NOT NULL,digest TEXT NOT NULL,event_ids_json TEXT NOT NULL,situation_key TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_digests_created ON digests(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_digests_situation ON digests(situation_key,created_at DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS digests_fts USING fts5(digest_id UNINDEXED,digest,app_label,thread_hint,category,tokenize='trigram');
@@ -234,15 +239,14 @@ export class AssistantLedger {
     return this.#closed ? Promise.reject(new Error("Assistant ledger is closed")) : this.#queue.run(fn);
   }
   #write<T>(fn: () => T): Promise<T> {
-    return this.#run(() => { const out = fn(); this.#onWrite?.(); return out; });
-  }
-
-  backupTo(destPath: string): Promise<boolean> {
-    return this.#run(async () => {
-      if (!this.#exists()) return false;
-      await this.#sqlite.backupTo(destPath, { rate: 256 });
-      return true;
+    return this.#run(() => {
+      const out = fn();
+      this.#onWrite?.();
+      return out;
     });
+  }
+  backupTo(destPath: string): Promise<boolean> {
+    return this.#run(async () => (this.#exists() ? (await this.#sqlite.backupTo(destPath, { rate: 256 }), true) : false));
   }
 
   ingestBatch(envId: string, batch: ConnectorEventBatch, redact: (v: string) => string, now = Date.now()) {
@@ -261,7 +265,10 @@ export class AssistantLedger {
         const delFts = db.prepare("DELETE FROM digests_fts WHERE digest_id=?"), insFts = db.prepare(INS_FTS);
 
         for (const raw of batch.events) {
-          if ((chkEx.get(streamId, sourceEpoch, raw.nativeEventId, raw.eventVersion) as Row | undefined)?.id) { deduplicatedCount++; continue; }
+          if ((chkEx.get(streamId, sourceEpoch, raw.nativeEventId, raw.eventVersion) as Row | undefined)?.id) {
+            deduplicatedCount++;
+            continue;
+          }
           const title = redact(raw.title).slice(0, 1_000), body = redact(raw.body).slice(0, 4_000);
           const subtitle = clip(raw.subtitle, 1_000), sender = clip(raw.sender, 256), threadHint = clip(raw.threadHint, 256);
           const appLabel = (raw.appLabel || raw.appId).slice(0, 200), snapshotRef = readNonEmptyString(raw.snapshotRef, 160);
@@ -269,7 +276,10 @@ export class AssistantLedger {
           const dedupeKey = computeDedupeKey({ ...raw, title, subtitle, body, sender, threadHint });
           const win = normDedupe(body).length <= SHORT_MAX ? SHORT_DEDUPE_MS : DEDUPE_MS;
           const cross = chkCr.get(dedupeKey, raw.occurredAt - win, raw.occurredAt + win) as Row | undefined;
-          if (cross?.id && cross.env_id !== envId) { deduplicatedCount++; continue; }
+          if (cross?.id && cross.env_id !== envId) {
+            deduplicatedCount++;
+            continue;
+          }
 
           const id = `evt-${randomUUID()}`;
           const changed = Number(insEv.run(
@@ -277,7 +287,10 @@ export class AssistantLedger {
             threadHint ?? null, sender ?? null, title, subtitle ?? null, body, raw.occurredAt, now,
             snapshotRef ?? null, direction ?? null, messageMeta ? JSON.stringify(messageMeta) : null, dedupeKey,
           ).changes);
-          if (!changed) { deduplicatedCount++; continue; }
+          if (!changed) {
+            deduplicatedCount++;
+            continue;
+          }
           if (messageMeta?.deleted) {
             for (const prior of findPrior.all(streamId, raw.nativeEventId, id) as Row[]) {
               const pid = optStr(prior.id);
@@ -286,7 +299,8 @@ export class AssistantLedger {
               for (const d of findDig.all(`%"${pid}"%`) as Row[]) {
                 if (!parseIds(d.event_ids_json).includes(pid)) continue;
                 const did = String(d.id ?? ""), scrubbed = `[${appLabel}] ${title || sender || "消息"}：已撤回一条消息`.slice(0, 200);
-                updDig.run(scrubbed, did); delFts.run(did);
+                updDig.run(scrubbed, did);
+                delFts.run(did);
                 insFts.run(did, scrubbed, String(d.app_label ?? appLabel), String(d.thread_hint ?? ""), String(d.category ?? "message"));
               }
             }
@@ -322,10 +336,7 @@ export class AssistantLedger {
   recentDigests(opts: { sinceMs?: number; limit?: number; includeNoise?: boolean } = {}) {
     return this.#run(() => {
       const limit = Math.max(1, Math.min(200, opts.limit ?? 60));
-      const rows = this.#all(
-        `SELECT * FROM digests WHERE created_at>=? ${opts.includeNoise ? "" : "AND disposition!='noise'"} ORDER BY created_at DESC LIMIT ?`,
-        opts.sinceMs ?? 0, limit + 1,
-      );
+      const rows = this.#all(`SELECT * FROM digests WHERE created_at>=? ${opts.includeNoise ? "" : "AND disposition!='noise'"} ORDER BY created_at DESC LIMIT ?`, opts.sinceMs ?? 0, limit + 1);
       return { items: rows.slice(0, limit).map(mapDigest), truncated: rows.length > limit };
     });
   }
@@ -340,15 +351,19 @@ export class AssistantLedger {
         ? rawQuery.split(/\s+/).map((p) => p.replace(/"/g, "").trim()).filter((p) => p.length >= 3).map((t) => `"${t}"`).join(" AND ") : "";
       const af = appFilter ? buildDigestAppFilterSql(appFilter, fts ? "d" : undefined) : undefined;
       const where: string[] = [], params: SQLInputValue[] = [], tsCol = fts ? "d.created_at" : "created_at";
-      if (fts) { where.push("digests_fts MATCH ?"); params.push(fts); }
-      where.push(`${tsCol}>=?`); params.push(sinceMs);
+      const add = (cond: string, ...vals: SQLInputValue[]) => {
+        where.push(cond);
+        params.push(...vals);
+      };
+      if (fts) add("digests_fts MATCH ?", fts);
+      add(`${tsCol}>=?`, sinceMs);
       if (terms.length && !fts) {
         for (const t of terms) {
-          where.push("(instr(lower(digest),?)>0 OR instr(lower(app_label),?)>0 OR instr(lower(COALESCE(thread_hint,'')),?)>0 OR instr(lower(category),?)>0)");
-          const l = t.toLowerCase(); params.push(l, l, l, l);
+          const l = t.toLowerCase();
+          add("(instr(lower(digest),?)>0 OR instr(lower(app_label),?)>0 OR instr(lower(COALESCE(thread_hint,'')),?)>0 OR instr(lower(category),?)>0)", l, l, l, l);
         }
       }
-      if (af) { where.push(af.clause); params.push(...af.params); }
+      if (af) add(af.clause, ...af.params);
       const from = fts ? "digests_fts f JOIN digests d ON d.id=f.digest_id" : "digests";
       const rows = this.#all(`SELECT ${fts ? "d.*" : "*"} FROM ${from} WHERE ${where.join(" AND ")} ORDER BY ${tsCol} DESC LIMIT ?`, ...params, fetchLimit);
       const mapped = rows.map(mapDigest);
@@ -382,24 +397,19 @@ export class AssistantLedger {
       if (!this.#exists()) return undefined;
       const raw = optStr(this.#get("SELECT record_json FROM lark_sync_cursors WHERE account_key=? AND channel=? LIMIT 1", accountKey, channel)?.record_json);
       if (!raw) return undefined;
-      try { const p = JSON.parse(raw); return isRecord(p) ? (p as unknown as LarkSyncCursorRecord) : undefined; } catch { return undefined; }
+      try {
+        const p = JSON.parse(raw);
+        return isRecord(p) ? (p as unknown as LarkSyncCursorRecord) : undefined;
+      } catch { return undefined; }
     });
   }
-  saveLarkSyncCursor(r: LarkSyncCursorRecord) {
-    return this.#write(() => { this.#exec("INSERT OR REPLACE INTO lark_sync_cursors VALUES (?,?,?,?)", r.accountKey, r.channel, JSON.stringify(r), r.updatedAt); });
-  }
-  larkCursorStore(): LarkSyncCursorStore { return { get: (k, c) => this.getLarkSyncCursor(k, c), save: (r) => this.saveLarkSyncCursor(r) }; }
-
-  getAllHaSentinelStates() { return this.#run(() => this.#all("SELECT * FROM ha_sentinel_state").map(mapSentinel)); }
-  upsertHaSentinelState(s: HaSentinelStateRow) {
-    return this.#write(() => {
-      this.#exec(
-        "INSERT OR REPLACE INTO ha_sentinel_state VALUES (?,?,?,?,?,?,?)",
-        s.entityId, s.unavailableSince ?? null, s.offlineAlertedAt ?? null,
-        s.lowBatteryAlertedAt ?? null, s.doorOpenSince ?? null, s.lastCameraTriageAt ?? null, s.updatedAt,
-      );
-    });
-  }
+  saveLarkSyncCursor = (r: LarkSyncCursorRecord) =>
+    this.#write(() => { this.#exec("INSERT OR REPLACE INTO lark_sync_cursors VALUES (?,?,?,?)", r.accountKey, r.channel, JSON.stringify(r), r.updatedAt); });
+  larkCursorStore = (): LarkSyncCursorStore => ({ get: (k, c) => this.getLarkSyncCursor(k, c), save: (r) => this.saveLarkSyncCursor(r) });
+  getAllHaSentinelStates = () => this.#run(() => this.#all("SELECT * FROM ha_sentinel_state").map(mapSentinel));
+  upsertHaSentinelState = (s: HaSentinelStateRow) =>
+    this.#write(() => this.#exec("INSERT OR REPLACE INTO ha_sentinel_state VALUES (?,?,?,?,?,?,?)",
+      s.entityId, s.unavailableSince ?? null, s.offlineAlertedAt ?? null, s.lowBatteryAlertedAt ?? null, s.doorOpenSince ?? null, s.lastCameraTriageAt ?? null, s.updatedAt));
 
   recordHaAutomationBackup(i: { automationId: string; alias: string; previousConfigJson?: string; appliedConfigJson: string; now?: number }): Promise<HaAutomationBackupRow> {
     return this.#write(() => {

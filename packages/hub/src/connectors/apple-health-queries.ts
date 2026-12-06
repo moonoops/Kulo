@@ -1,14 +1,13 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import * as P from "@kulo/protocol";
 import {
-  ACTIVITY_SUMMARY_COLS, APPLE_HEALTH_SCHEMA_VERSION_V2, AppleHealthSchemaVersionError, AppleHealthStoreError,
-  DAY_MS, camelRow, dayStr, deleteBy, deviceRankSql, excludedSet, healthClock, initHealthSchemaV2,
-  placeholders, readSyncMeta, shiftLocalDate, upsertSql, workoutType,
+  ACTIVITY_SUMMARY_COLS, APPLE_HEALTH_SCHEMA_VERSION_V2, AppleHealthStoreError, DAY_MS,
+  TRAINING_LINK_WHERE, camelRow, cutoffDate, dayStr, deleteBy, deviceRankSql, excludedSet,
+  isIsoDate, optStr, parseJsonVal, placeholders, presentFields, readSyncMeta, shiftLocalDate,
+  totalChanges, upsertSql, workoutType,
 } from "./apple-health-schema.js";
 
-export { AppleHealthStoreError, healthClock, shiftLocalDate as shiftDate, workoutType };
+export { AppleHealthStoreError, healthClock, shiftLocalDate as shiftDate, workoutType } from "./apple-health-schema.js";
 
 export type AppleHealthQueryAction = "summary" | "trends" | "sleep" | "sleep_stages" | "workouts"
   | "workout_detail" | "timeseries" | "metric_coverage" | "cardio_events" | "activity_summaries";
@@ -24,7 +23,6 @@ type Categories = readonly P.AppleHealthAllCategory[];
 type Row = Record<string, SQLOutputValue>;
 type AllRows = (sql: string, ...params: SQLInputValue[]) => Row[];
 const isKey = <T extends string>(keys: readonly T[], key: string): key is T => keys.some((k) => key === k);
-const optStr = (v: SQLOutputValue | undefined) => (v == null ? undefined : String(v));
 const badQuery = (error: string): never => {
   throw new AppleHealthStoreError(400, { error });
 };
@@ -108,7 +106,7 @@ export function statusFor(
     const r = camelRow(raw);
     return {
       ...mapSourceBase(r),
-      enabledCategories: (JSON.parse(String(r.enabled)) as string[]).filter((c) => isKey(P.APPLE_HEALTH_CATEGORIES, c)),
+      enabledCategories: parseJsonVal<string[]>(r.enabled, "[]").filter((c) => isKey(P.APPLE_HEALTH_CATEGORIES, c)),
       sampleDays: Number(r.sampleDays),
     };
   });
@@ -125,9 +123,8 @@ function queryWindow(action: AppleHealthQueryAction, opts: AppleHealthQueryOptio
   const hot = action === "timeseries" || action === "cardio_events" || action === "metric_coverage";
   const { days = hot ? P.APPLE_HEALTH_HOT_TIMESERIES_DAYS : action === "workouts" ? 30 : action === "trends" ? 14 : 7, limit = 20 } = opts;
   const date = opts.date ?? (hot ? undefined : latestDate) ?? dayStr(Date.now());
-  const time = Date.parse(`${date}T00:00:00Z`);
   if (
-    !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(time) || dayStr(time) !== date
+    !isIsoDate(date)
     || !Number.isInteger(days) || days < 1 || days > (action === "summary" || action === "sleep" ? 90 : 365)
     || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite(opts.maxPoints ?? 360)
   ) {
@@ -144,19 +141,14 @@ const DAILY_COLS =
 const WORKOUT_COLS =
   "hk_uuid,local_date,activity_type,start_ms,end_ms,duration_sec,active_energy_kcal,distance_m,avg_hr_bpm,max_hr_bpm,is_indoor";
 const WORKOUT_EXT =
-  ",avg_pace_sec_per_km,avg_cadence_spm,avg_power_w,avg_stride_length_m,avg_gct_ms,avg_vertical_osc_cm,elevation_gain_m,metadata_json metadata";
+  ",avg_pace_sec_per_km,avg_cadence_spm,avg_power_w,avg_stride_length_m,"
+  + "avg_gct_ms,avg_vertical_osc_cm,elevation_gain_m,metadata_json metadata";
 const WORKOUT_OPT = [
   "avgPaceSecPerKm", "avgCadenceSpm", "avgPowerW", "avgStrideLengthM",
   "avgGctMs", "avgVerticalOscCm", "elevationGainM", "metadata",
 ] as const;
 const SLEEP_OPT = ["primaryTimezone", "avgHrBpm", "minHrBpm", "avgRespRate", "avgSpo2Pct", "wristTempC"] as const;
 
-function presentFields(row: Row, optional: readonly string[], jsonField?: string) {
-  const out: Record<string, SQLOutputValue | Record<string, unknown>> = camelRow(row);
-  for (const k of optional) if (out[k] == null) delete out[k];
-  if (jsonField && out[jsonField] != null) out[jsonField] = JSON.parse(String(out[jsonField]));
-  return out;
-}
 const workoutRow = (row: Row) => presentFields(row, WORKOUT_OPT, "metadata");
 const tsOwner = (src: string) =>
   `(t.source_device_id=${src} OR EXISTS (`
@@ -356,8 +348,8 @@ function metricCoverage(all: AllRows, v2: boolean, categories: Categories, to: s
   );
   const sources = sourceRows.flatMap((raw) => {
     const { enabled, reported, ...r } = camelRow(raw);
-    const enabledCategories = (JSON.parse(String(enabled)) as P.AppleHealthAllCategory[]).filter((c) => categories.includes(c));
-    const items = reported == null ? [] : P.AppleHealthMetricCoverageItemSchema.array().parse(JSON.parse(String(reported)));
+    const enabledCategories = parseJsonVal<P.AppleHealthAllCategory[]>(enabled, "[]").filter((c) => categories.includes(c));
+    const items = reported == null ? [] : P.AppleHealthMetricCoverageItemSchema.array().parse(parseJsonVal(reported));
     const cov = items.filter((i) => categories.includes(i.category) && (metricCategory(i.metric) ?? i.category) === i.category);
     for (const i of cov) if (!metrics.has(i.metric)) metrics.set(i.metric, { ...i, observed30dCount: 0, observed30dDays: 0 });
     if (!enabledCategories.length && !cov.length
@@ -426,8 +418,7 @@ export function executeHealthQuery(
       const hrRows = row && v2 ? all("SELECT offset_sec, hr_bpm FROM health_workout_hr_samples WHERE workout_hk_uuid=? ORDER BY offset_sec", id) : [];
       const trainingSessions = row && v2 ? all(`SELECT s.id, s.canonical_session_id, s.local_date, s.title, s.category, s.source,
         s.duration_sec, s.total_volume_kg, s.total_hard_sets FROM health_training_sessions s
-        WHERE s.fused_workout_hk_uuid=? OR EXISTS (SELECT 1 FROM health_training_workout_links l WHERE l.session_id=s.id AND l.workout_hk_uuid=?)
-        ORDER BY s.start_ms, s.id`, id, id).map((r) => camelRow(r)) : [];
+        ${TRAINING_LINK_WHERE} ORDER BY s.start_ms, s.id`, id, id).map((r) => camelRow(r)) : [];
       return {
         coverage, workout: row ? workoutRow(row) : null,
         ...workoutHeartRate(hrRows, Number(row?.duration_sec ?? 0), maxPoints), trainingSessions,
@@ -515,30 +506,6 @@ export const enabledConfig = (getConfig: () => AppleHealthIngestPolicy) => {
   if (!cfg.enabled) throw new AppleHealthStoreError(409, { error: "health_source_disabled" });
   return cfg;
 };
-export function regularFile(file: string): boolean {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (stat && !stat.isFile()) throw new Error("Apple Health storage requires a regular file.");
-  return stat !== undefined;
-}
-export function checkSafePaths(dbPath: string): { exists: boolean; hasSidecar: boolean } {
-  const dirStat = fs.lstatSync(path.dirname(dbPath), { throwIfNoEntry: false });
-  if (dirStat && !dirStat.isDirectory()) throw new Error("Unsafe Apple Health state directory.");
-  return {
-    exists: regularFile(dbPath),
-    hasSidecar: ["-wal", "-shm", "-journal"].some((s) => regularFile(dbPath + s)),
-  };
-}
-export function initOrValidateSchema(db: DatabaseSync, create: boolean): void {
-  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sync_meta'").get()) {
-    if (!create || db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get()) {
-      throw new AppleHealthSchemaVersionError(0);
-    }
-    initHealthSchemaV2(db);
-  }
-  readSyncMeta(db);
-}
-export const cutoffDate = (now: number, days: number) => dayStr(now - days * DAY_MS);
-export const totalChanges = (db: DatabaseSync) => Number(db.prepare("SELECT total_changes() n").get()!.n);
 
 export function persistNightOwners(db: DatabaseSync, predicate: "=?" | "<?", date: string): void {
   db.prepare(`INSERT OR IGNORE INTO health_sleep_night_sources (local_wake_date,source_device_id)
@@ -550,7 +517,7 @@ export function persistNightOwners(db: DatabaseSync, predicate: "=?" | "<?", dat
 export function* sweepNight(db: DatabaseSync, date: string): Generator<void> {
   const night = yield* readSleepNight(db, date);
   if (!night) {
-    deleteBy(db, ["health_sleep_nights", "health_sleep_night_sources"], "local_wake_date=?", date);
+    deleteBy(db, ["sleep_nights", "sleep_night_sources"], "local_wake_date=?", date);
     return;
   }
   db.prepare(SLEEP_NIGHT_SQL).run(
@@ -577,18 +544,15 @@ export function pruneHealthData(db: DatabaseSync, retentionDays: number, hotDays
       AND NOT EXISTS (SELECT 1 FROM health_sleep_nights n WHERE n.local_wake_date=s.local_wake_date)`).all(hot);
     for (const r of unbuilt) recomputeNight(db, String(r.local_wake_date));
     persistNightOwners(db, "<?", hot);
-    deleteBy(db, ["health_sleep_segments"], "local_wake_date<?", hot);
-    deleteBy(db, ["health_timeseries_samples", "health_timeseries_tombstones", "health_workout_hr_samples"], "local_date<?", hot);
+    deleteBy(db, ["sleep_segments"], "local_wake_date<?", hot);
+    deleteBy(db, ["timeseries_samples", "timeseries_tombstones", "workout_hr_samples"], "local_date<?", hot);
     removeOrphans(db, "sleep", "timeseries");
     db.prepare("DELETE FROM health_write_receipts WHERE created_at<?").run(now - hotDays * DAY_MS);
   }
   if (retentionDays > 0) {
     const cold = cutoffDate(now, retentionDays);
-    deleteBy(db, [
-      "health_daily_metrics", "health_daily_tombstones", "health_workouts",
-      "health_body_samples", "health_activity_summaries", "health_baselines",
-    ], "local_date<?", cold);
-    deleteBy(db, ["health_sleep_nights", "health_sleep_night_sources"], "local_wake_date<?", cold);
+    deleteBy(db, ["daily_metrics", "daily_tombstones", "workouts", "body_samples", "activity_summaries", "baselines"], "local_date<?", cold);
+    deleteBy(db, ["sleep_nights", "sleep_night_sources"], "local_wake_date<?", cold);
     removeOrphans(db, "workouts", "body");
     db.prepare("DELETE FROM health_sync_batches WHERE received_at<?").run(now - retentionDays * DAY_MS);
   }

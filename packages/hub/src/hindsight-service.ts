@@ -12,16 +12,16 @@ import { buildAugmentedHostPath } from "./host-path.js";
 import {
   DEFAULT_LOCAL_EMBEDDINGS, DEFAULT_LOCAL_RERANKER, HINDSIGHT_SUB_SPECS, HindsightServiceError,
   MEMORY_LLM_BRIDGE_FILENAME, diagnoseHindsightStartupFailure, originForHindsightEmbeddings,
-  originForHindsightModel, originForHindsightReranker, validateHindsightServicePayloads,
+  originForHindsightModel, originForHindsightReranker, parseHttpUrl, validateHindsightServicePayloads,
   type LocalHindsightModel,
 } from "./memory-llm-bridge.js";
 import { HINDSIGHT_RETAIN_MISSIONS } from "./prompts/events-and-jobs.js";
 
 export {
-  DEFAULT_LOCAL_EMBEDDINGS, DEFAULT_LOCAL_RERANKER, EMBEDDINGS_REMOTE_SPECS, HindsightServiceError,
+  CTRL_RE, DEFAULT_LOCAL_EMBEDDINGS, DEFAULT_LOCAL_RERANKER, EMBEDDINGS_REMOTE_SPECS, HindsightServiceError,
   MODEL_DEFAULT_URLS, ONNX_EMBEDDINGS_MODEL_ALIASES, ONNX_RERANKER_MODEL_ALIASES, RERANKER_REMOTE_SPECS,
   diagnoseHindsightStartupFailure, normalizeOnnxEmbeddingsModel, normalizeOnnxRerankerModel,
-  originForHindsightEmbeddings, originForHindsightModel, originForHindsightReranker,
+  originForHindsightEmbeddings, originForHindsightModel, originForHindsightReranker, parseHttpUrl,
   validateHindsightServicePayloads, type LocalHindsightModel, type RemoteServiceProviderSpec,
 } from "./memory-llm-bridge.js";
 
@@ -85,34 +85,24 @@ const subDefaults = (m?: Manifest) => ({
   reranker: m?.reranker ?? { ...DEFAULT_LOCAL_RERANKER },
 });
 
-function cleanUrl(raw: string, label: string): string {
-  let u: URL;
-  try {
-    u = new URL(raw.trim());
-  } catch {
-    fail(`${label}无效。`);
-  }
-  if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash) fail(`${label}必须是不含凭据、查询参数的 HTTP(S) 地址。`);
-  if (u.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)) fail(`远端${label}必须使用 HTTPS。`);
-  return u.toString().replace(/\/+$/, "");
-}
+const cleanUrl = (raw: string, label: string) => parseHttpUrl(raw, (k) => fail(
+  k === "syntax" ? `${label}无效。`
+    : k === "https" ? `远端${label}必须使用 HTTPS。`
+    : `${label}必须是不含凭据、查询参数的 HTTP(S) 地址。`,
+), true);
 const localVal = validateHindsightServicePayloads({
   parseUrl: cleanUrl, makeError: (_c, msg) => new HindsightServiceError(msg), applyDefaults: true,
 });
 
 function runProcess(command: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number }) {
   return new Promise<{ code: number; stdout?: string; stderr?: string }>((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"], shell: false, detached: process.platform !== "win32",
-    });
+    const child = spawn(command, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"], shell: false, detached: process.platform !== "win32" });
     let stdout = "", stderr = "", killTimer: ReturnType<typeof setTimeout> | undefined;
     const kill = (sig: NodeJS.Signals) => {
       try {
         if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
         else child.kill(sig);
-      } catch (err) {
-        if (errCode(err) !== "ESRCH") child.kill(sig);
-      }
+      } catch (err) { if (errCode(err) !== "ESRCH") child.kill(sig); }
     };
     const timer = setTimeout(() => {
       kill("SIGTERM");
@@ -154,15 +144,10 @@ export class HindsightLocalService {
   #gui = () => `gui/${process.getuid?.() ?? 0}`;
   #managedArgs = () => ["-m", "kulo_hindsight.managed", "--config", this.#rt()];
   #endpoint = (m?: Manifest) => `http://127.0.0.1:${m?.port ?? 8888}`;
-  #unitPath = (m: Manifest) => path.join(
-    this.#o.homeDir ?? os.homedir(),
-    ...(this.#platform() === "darwin" ? ["Library", "LaunchAgents", `${m.label}.plist`] : [".config", "systemd", "user", `${m.label}.service`]),
-  );
-  #parseModels = (c: HindsightServiceCommand, fb?: ReturnType<typeof subDefaults>) => ({
-    model: localVal.model(c.model),
-    embeddings: localVal.embeddings(c.embeddings ?? fb?.embeddings),
-    reranker: localVal.reranker(c.reranker ?? fb?.reranker),
-  });
+  #unitPath = (m: Manifest) => path.join(this.#o.homeDir ?? os.homedir(),
+    ...(this.#platform() === "darwin" ? ["Library", "LaunchAgents", `${m.label}.plist`] : [".config", "systemd", "user", `${m.label}.service`]));
+  #parseModels = (c: HindsightServiceCommand, fb?: ReturnType<typeof subDefaults>) =>
+    ({ model: localVal.model(c.model), embeddings: localVal.embeddings(c.embeddings ?? fb?.embeddings), reranker: localVal.reranker(c.reranker ?? fb?.reranker) });
 
   async #pollUntil(maxMs: number, stepMs: number, check: () => Promise<boolean>, timeoutMsg: string): Promise<void> {
     const t0 = this.#now();
@@ -254,9 +239,7 @@ export class HindsightLocalService {
     const file = this.#unitPath(m);
     if (!(await this.#regular(file))) return false;
     const content = await fs.readFile(file, "utf8");
-    if (!content.includes(OWNER) || !content.includes(this.#platform() === "darwin" ? xml(this.root) : this.root.replace(/%/g, "%%"))) {
-      fail("系统服务不属于当前 Kulo 安装，未作修改。");
-    }
+    if (!content.includes(OWNER) || !content.includes(this.#platform() === "darwin" ? xml(this.root) : this.root.replace(/%/g, "%%"))) fail("系统服务不属于当前 Kulo 安装，未作修改。");
     return true;
   }
   async #installUnit(m: Manifest) {
@@ -293,18 +276,14 @@ export class HindsightLocalService {
   async #stop(m: Manifest) {
     const unitPresent = await this.#unitOwned(m);
     if (!unitPresent && m.serviceSetupStarted === false) return;
-    if (this.#platform() === "darwin") {
-      const target = `${this.#gui()}/${m.label}`;
-      await this.#cmd("launchctl", ["bootout", target], 30_000, [0, 3, 5, 113]);
-      await this.#pollUntil(
-        30_000, 100,
-        async () => (await this.#cmd("launchctl", ["print", target], 5000, [0, 113])).code === 113,
-        "Hindsight 系统服务尚未停止，请稍后重试原操作。",
-      );
+    if (this.#platform() !== "darwin") {
+      const svc = `${m.label}.service`;
+      await this.#sysctl(unitPresent ? ["disable", "--now", svc] : ["stop", svc], unitPresent ? undefined : 30_000, unitPresent ? undefined : [0, 5]);
       return;
     }
-    const svc = `${m.label}.service`;
-    await this.#sysctl(unitPresent ? ["disable", "--now", svc] : ["stop", svc], unitPresent ? undefined : 30_000, unitPresent ? undefined : [0, 5]);
+    const target = `${this.#gui()}/${m.label}`;
+    await this.#cmd("launchctl", ["bootout", target], 30_000, [0, 3, 5, 113]);
+    await this.#pollUntil(30_000, 100, async () => (await this.#cmd("launchctl", ["print", target], 5000, [0, 113])).code === 113, "Hindsight 系统服务尚未停止，请稍后重试原操作。");
   }
 
   #req = (m: Manifest, token: string, suffix: string, method = "GET", body?: unknown, timeoutMs = 15_000): Promise<Response> =>
@@ -312,6 +291,11 @@ export class HindsightLocalService {
       method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs), redirect: "error",
     });
+  async #drain(m: Manifest, token: string, suffix: string, method = "GET", body?: unknown): Promise<number> {
+    const res = await this.#req(m, token, suffix, method, body);
+    await res.body?.cancel();
+    return res.status;
+  }
   async #json(m: Manifest, token: string, suffix: string, method = "GET", body?: unknown, timeoutMs = 15_000) {
     const res = await this.#req(m, token, suffix, method, body, timeoutMs);
     if (res.ok) return (await res.json()) as Record<string, unknown>;
@@ -431,15 +415,8 @@ export class HindsightLocalService {
       LLM_PROVIDER: kulo ? KULO_BRIDGE : model.provider,
       LLM_API_KEY: kulo ? "" : (keys.apiKey ?? ""), LLM_BASE_URL: kulo ? "" : (model.baseUrl ?? ""),
     });
-    if (kulo) {
-      put(target, "KULO_HINDSIGHT_", {
-        MODEL_PROVIDER_ID: model.connectionId!,
-        BRIDGE_FILE: this.#o.bridgeFile ?? path.join(path.resolve(this.#o.stateDir), MEMORY_LLM_BRIDGE_FILENAME),
-      });
-    } else {
-      delete target.KULO_HINDSIGHT_MODEL_PROVIDER_ID;
-      delete target.KULO_HINDSIGHT_BRIDGE_FILE;
-    }
+      if (kulo) put(target, "KULO_HINDSIGHT_", { MODEL_PROVIDER_ID: model.connectionId!, BRIDGE_FILE: this.#o.bridgeFile ?? path.join(path.resolve(this.#o.stateDir), MEMORY_LLM_BRIDGE_FILENAME) });
+      else for (const k of ["MODEL_PROVIDER_ID", "BRIDGE_FILE"]) delete target[`KULO_HINDSIGHT_${k}`];
     this.#applySubEnv(target, "EMBEDDINGS", embeddings, keys.embeddingsApiKey);
     this.#applySubEnv(target, "RERANKER", reranker, keys.rerankerApiKey);
   }
@@ -452,9 +429,7 @@ export class HindsightLocalService {
       if (want === have && (await this.#regular(path.join(dst, "src", "kulo_hindsight", "bridge.py")))) return dst;
     }
     await this.#ensureDir(dst);
-    await fs.cp(path.join(src, "src"), path.join(dst, "src"), {
-      recursive: true, dereference: false, filter: (f) => !f.includes("__pycache__") && !f.endsWith(".pyc"),
-    });
+    await fs.cp(path.join(src, "src"), path.join(dst, "src"), { recursive: true, dereference: false, filter: (f) => !f.includes("__pycache__") && !f.endsWith(".pyc") });
     await fs.copyFile(path.join(src, "pyproject.toml"), path.join(dst, "pyproject.toml"));
     if (installVenv) await this.#uv(["pip", "install", "--no-config", "--no-deps", "--python", this.#py(), dst], 300_000);
     return dst;
@@ -478,23 +453,17 @@ export class HindsightLocalService {
       const models = this.#parseModels(command);
       this.#applyAllEnv({}, models, command);
       let m = await this.#manifest();
-      if (m?.phase === "ready") {
-        if (m.commandId !== commandId) fail("本机已由 Kulo 部署 Hindsight，请使用配置服务。");
-        return this.#connection(m, await this.#runtime());
-      }
+    if (m?.phase === "ready") {
+      if (m.commandId !== commandId) fail("本机已由 Kulo 部署 Hindsight，请使用配置服务。");
+      return this.#connection(m, await this.#runtime());
+    }
       await this.#ensureDir(this.root, true);
-      if (!m) {
-        m = {
-          owner: OWNER, version: MANAGED_HINDSIGHT_VERSION, root: this.root, label: this.#label,
-          port: await this.#port(), ...models, phase: "installing", commandId, serviceSetupStarted: false,
-        };
-      } else if (m.phase === "absent" || m.phase === "failed") {
+      if (!m) m = { owner: OWNER, version: MANAGED_HINDSIGHT_VERSION, root: this.root, label: this.#label, port: await this.#port(), ...models, phase: "installing", commandId, serviceSetupStarted: false };
+      else if (m.phase === "absent" || m.phase === "failed") {
         if (m.phase === "failed") await this.#stop(m);
         m = { ...m, ...models, phase: "installing", commandId, ...(m.phase === "absent" ? { serviceSetupStarted: false } : {}) };
         delete m.verificationId;
-      } else if (m.commandId !== commandId) {
-        fail("已有未完成的 Hindsight 安装，请重试原操作。");
-      }
+      } else if (m.commandId !== commandId) fail("已有未完成的 Hindsight 安装，请重试原操作。");
       await this.#saveManifest(m);
       for (const dir of ["home", "cache", "cache/uv", "python"]) await this.#ensureDir(this.#p(dir));
       const prev = (await this.#regular(this.#rt())) ? await this.#runtime() : undefined;
@@ -547,9 +516,7 @@ export class HindsightLocalService {
         m = bk.manifest;
         await this.#restoreAndStart(m, bk.runtime, backupPath);
       }
-      const before = await this.#runtime();
-      const prevSub = subDefaults(m);
-      const models = this.#parseModels(command, prevSub);
+      const before = await this.#runtime(), prevSub = subDefaults(m), models = this.#parseModels(command, prevSub);
       const reuse = <T extends { provider: string }>(cur: T, prev: T, fn: (v: T) => string, k?: string) =>
         k && prev.provider === cur.provider && fn(prev) === fn(cur) ? before.env[k] || undefined : undefined;
       const subKey = (k: "EMBEDDINGS" | "RERANKER", p: string) =>
@@ -569,9 +536,8 @@ export class HindsightLocalService {
         await fs.unlink(backupPath);
         return conn;
       } catch (err) {
-        try {
-          await this.#restoreAndStart(m, before, backupPath);
-        } catch {
+        try { await this.#restoreAndStart(m, before, backupPath); }
+        catch {
           await this.#failManifest(m);
           fail("新模型验证失败，旧配置已恢复，但服务恢复失败，请重试检查。");
         }
@@ -585,9 +551,9 @@ export class HindsightLocalService {
     const [router, worker, manager] = KEY_ROLES.map((k) => runtime.env[`KULO_HINDSIGHT_${k}_API_KEY`]!);
     await this.#ready(m, runtime, logOffset);
     for (const [tok, bank, method] of [[worker!, PR, "GET"], [router!, SH, "POST"]] as const) {
-      const res = await this.#req(m, tok, bankEp(bank, method === "GET" ? "documents?limit=1" : "memories"), method, method === "POST" ? {} : undefined);
-      await res.body?.cancel();
-      if (res.status !== 403) fail("Hindsight 未通过主脑与 Worker 权限隔离验证。");
+      if ((await this.#drain(m, tok, bankEp(bank, method === "GET" ? "documents?limit=1" : "memories"), method, method === "POST" ? {} : undefined)) !== 403) {
+        fail("Hindsight 未通过主脑与 Worker 权限隔离验证。");
+      }
     }
     const strategy = { retain_extraction_mode: "concise" };
     const cfgBase = {
@@ -618,14 +584,11 @@ export class HindsightLocalService {
       for (const [ep, query, max_tokens, ms, ok, errMsg] of [
         ["memories/recall", marker, 500, 30_000, (d: Record<string, unknown>) => Array.isArray(d.results) && JSON.stringify(d.results).includes(docId), "Hindsight 已处理验证记录，但尚不能查询读回。"],
         ["reflect", `查询安装验证标记：${marker}`, 300, 120_000, (d: Record<string, unknown>) => typeof d.text === "string" && d.text.includes(docId), "Hindsight 反思模型未返回带验证依据的结果。"],
-      ] as const) {
-        if (!ok(await wJson(ep, "POST", { query, budget: "low", max_tokens, tags: ["verification:installation"], tags_match: "all_strict" }, ms))) fail(errMsg);
-      }
+      ] as const) if (!ok(await wJson(ep, "POST", { query, budget: "low", max_tokens, tags: ["verification:installation"], tags_match: "all_strict" }, ms))) fail(errMsg);
     } finally {
       for (const [ep, ok, kind] of [...(terminal ? [] : [[`operations/${enc(submittedOp)}`, [404, 409], "任务"] as const]), [`documents/${enc(docId)}`, [404], "材料"] as const]) {
-        const res = await this.#req(m, manager!, bankEp(SH, ep), "DELETE");
-        await res.body?.cancel();
-        if (!res.ok && !(ok as readonly number[]).includes(res.status)) fail(`Hindsight 验证${kind}清理失败，请重试原操作。`);
+        const status = await this.#drain(m, manager!, bankEp(SH, ep), "DELETE");
+        if ((status < 200 || status >= 300) && !(ok as readonly number[]).includes(status)) fail(`Hindsight 验证${kind}清理失败，请重试原操作。`);
       }
       delete m.verificationId;
       await this.#saveManifest(m);
@@ -669,17 +632,14 @@ export class HindsightLocalService {
       }
       if (await this.#unitOwned(m)) await fs.unlink(this.#unitPath(m));
       if (this.#platform() === "linux") await this.#sysctl(["daemon-reload"]);
-      if (deleteData) {
-        await this.#removeRoot(m);
-      } else {
+      if (deleteData) await this.#removeRoot(m);
+      else {
         if (await this.#regular(this.#rt())) {
           const runtime = await this.#runtime();
           for (const k of Object.keys(runtime.env)) if (k.endsWith("_API_KEY")) delete runtime.env[k];
           await this.#saveRuntime(runtime.env);
         }
-        for (const dir of ["venv", "source", "python", "cache", "home/.cache", "configuration-backup.json"]) {
-          await fs.rm(this.#p(dir), { recursive: true, force: true });
-        }
+        for (const dir of ["venv", "source", "python", "cache", "home/.cache", "configuration-backup.json"]) await fs.rm(this.#p(dir), { recursive: true, force: true });
         Object.assign(m, { phase: "absent", commandId });
         await this.#saveManifest(m);
       }

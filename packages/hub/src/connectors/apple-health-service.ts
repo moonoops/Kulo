@@ -15,7 +15,7 @@ import {
   prevTrainingDates, readHealthProfile, refreshHealthDerived, rollbackSubjectiveProfile,
   updateSubjectiveProfile, type AppleHealthProfileReadOptions,
 } from "./apple-health-profile.js";
-import { DAY_MS, IN_JSON, dayStr, hashCanonicalPayload, upsertSql, withMemoryHealthDb } from "./apple-health-schema.js";
+import { DAY_MS, IN_JSON, dayStr, hashCanonicalPayload, parseJsonVal, upsertSql, withMemoryHealthDb } from "./apple-health-schema.js";
 import {
   APPLE_HEALTH_EXPORT_SOURCE_ID, AppleHealthSchemaVersionError, AppleHealthStore, AppleHealthStoreError,
   type AppleHealthCommitSummary, type AppleHealthQueryAction, type AppleHealthQueryOptions,
@@ -98,11 +98,9 @@ export class AppleHealthService {
       else this.#trackPostCommit(Promise.resolve().then(() => this.#postCommit(summary)));
     });
     this.#imports = new AppleHealthImportManager({
-      stateDir: options.stateDir, identityDir: options.identityDir,
-      getIdentityDir: options.getIdentityDir, limits: options.importLimits,
-      getClearState: () => this.getClearState(),
-      publish: (file, epoch, signal) =>
-        this.#withCommit(() => this.store.publishImport(file, epoch, () => this.#ingestPolicy(true), signal)),
+      stateDir: options.stateDir, identityDir: options.identityDir, getIdentityDir: options.getIdentityDir,
+      limits: options.importLimits, getClearState: () => this.getClearState(),
+      publish: (file, epoch, signal) => this.#withCommit(() => this.store.publishImport(file, epoch, () => this.#ingestPolicy(true), signal)),
     });
   }
 
@@ -125,8 +123,7 @@ export class AppleHealthService {
         this.#extConfig.sourceState = enabled ? "receiving" : hasSources ? "owner_paused" : "never_configured";
         this.#extConfig.aiAccessSetBy = aiAccessEnabled || enabled || hasSources ? "owner" : "unset";
         if (this.#extConfig.aiAccessSetBy === "owner" && this.#options.canWrite()) {
-          await (this.#options.saveExtConfig
-            ? this.#options.saveExtConfig(this.#extConfig) : this.#options.saveConfigs?.(this.#config, this.#extConfig));
+          await (this.#options.saveExtConfig ? this.#options.saveExtConfig(this.#extConfig) : this.#options.saveConfigs?.(this.#config, this.#extConfig));
         }
       }
       if (this.#options.canWrite()) {
@@ -155,9 +152,7 @@ export class AppleHealthService {
     console.warn("[AppleHealth] Health subsystem degraded:", reason);
   }
   isDegraded() { return this.#degradedReason !== undefined; }
-  assertHealthy() {
-    if (this.isDegraded()) throw storeErr(503, "health_subsystem_degraded", this.#degradedReason ?? "Health subsystem is degraded.");
-  }
+  assertHealthy() { if (this.isDegraded()) throw storeErr(503, "health_subsystem_degraded", this.#degradedReason ?? "Health subsystem is degraded."); }
   #healthy<T>(fn: () => T): T {
     this.assertHealthy();
     return fn();
@@ -182,10 +177,7 @@ export class AppleHealthService {
   #currentEpoch(expected?: number) {
     const state = this.getClearState();
     if (expected !== undefined && expected !== state.clearEpoch) {
-      throw new AppleHealthStoreError(409, {
-        error: "clear_epoch_mismatch", currentClearEpoch: state.clearEpoch,
-        clearedAt: state.clearedAt, message: "Health data was cleared. Refresh sync state.",
-      });
+      throw new AppleHealthStoreError(409, { error: "clear_epoch_mismatch", currentClearEpoch: state.clearEpoch, clearedAt: state.clearedAt, message: "Health data was cleared. Refresh sync state." });
     }
     return state;
   }
@@ -203,8 +195,8 @@ export class AppleHealthService {
       }
     }
     return {
-      config: this.getConfig(), ext: this.getExtConfig(), clearEpoch: 0, clearedAt: 0, totalDays: 0,
-      totalWorkouts: 0, totalSleepNights: 0, sources: [], degraded: true, degradedReason: this.#degradedReason,
+      config: this.getConfig(), ext: this.getExtConfig(), clearEpoch: 0, clearedAt: 0,
+      totalDays: 0, totalWorkouts: 0, totalSleepNights: 0, sources: [], degraded: true, degradedReason: this.#degradedReason,
     };
   }
   getMetricCoverage(opts: Pick<AppleHealthQueryOptions, "sourceDeviceId" | "date"> = {}) {
@@ -221,10 +213,7 @@ export class AppleHealthService {
   }
   getSyncStateV2(sourceDeviceId: string): P.AppleHealthSourceSyncStateV2 {
     const { sourceState, aiAccessSetBy, consentRevision, hotTimeseriesDays, extAllowedCategories } = this.#extConfig;
-    const base = {
-      ...this.getSyncState(sourceDeviceId), protocolVersion: 2 as const,
-      sourceState, aiAccessSetBy, consentRevision, hotTimeseriesDays, extAllowedCategories: [...extAllowedCategories],
-    };
+    const base = { ...this.getSyncState(sourceDeviceId), protocolVersion: 2 as const, sourceState, aiAccessSetBy, consentRevision, hotTimeseriesDays, extAllowedCategories: [...extAllowedCategories] };
     if (sourceState === "owner_paused") return base;
     const now = this.#now(), expiresAt = now + 120_000;
     for (const [k, e] of this.#activationNonces) if (e.expiresAt < now) this.#activationNonces.delete(k);
@@ -237,29 +226,28 @@ export class AppleHealthService {
   async #persist(config: P.AppleHealthOwnerConfig, ext: P.AppleHealthExtConfig) {
     if (this.#options.saveConfigs) return this.#options.saveConfigs(config, ext);
     await this.#options.saveConfig(config);
-    try {
-      await this.#options.saveExtConfig?.(ext);
-    } catch (err) {
+    try { await this.#options.saveExtConfig?.(ext); }
+    catch (err) {
       try {
         await this.#options.saveConfig(this.#config);
         await this.#options.saveExtConfig?.(this.#extConfig);
-      } catch { this.#degrade("health_consent_persistence_failed"); }
+      } catch {
+        this.#degrade("health_consent_persistence_failed");
+      }
       throw err;
     }
   }
   #removeActivationIntent(key: string) {
-    return this.store.withWriteTransaction((db) =>
-      db.prepare("DELETE FROM health_write_receipts WHERE idempotency_key=? AND action=?").run(key, ACTIVATION_INTENT));
+    return this.store.withWriteTransaction((db) => db.prepare("DELETE FROM health_write_receipts WHERE idempotency_key=? AND action=?").run(key, ACTIVATION_INTENT));
   }
   async #recoverActivation(hasPersistedExt: boolean) {
     const intents = this.store.withReadDb((db, v) =>
       v < 2 ? [] : db!.prepare("SELECT idempotency_key,result_json FROM health_write_receipts WHERE action=?").all(ACTIVATION_INTENT));
     for (const intent of intents) {
       if (!this.#options.canWrite()) throw new Error("Health activation recovery requires the primary writer.");
-      const saved = JSON.parse(String(intent.result_json));
+      const saved = parseJsonVal<{ config: unknown; ext: unknown; activatedAt: number; sourceDeviceId: string }>(intent.result_json);
       const config = P.AppleHealthOwnerConfigSchema.parse(saved.config), ext = P.AppleHealthExtConfigSchema.parse(saved.ext);
-      const pending = this.#extConfig.consentRevision === ext.consentRevision + 1
-        && this.#extConfig.activatedAt === saved.activatedAt && this.#extConfig.activatedByDeviceId === saved.sourceDeviceId;
+      const pending = this.#extConfig.consentRevision === ext.consentRevision + 1 && this.#extConfig.activatedAt === saved.activatedAt && this.#extConfig.activatedByDeviceId === saved.sourceDeviceId;
       if (pending || (!hasPersistedExt && this.#config.enabled && !config.enabled)) {
         await this.#persist(config, ext);
         this.#config = config;
@@ -317,11 +305,10 @@ export class AppleHealthService {
         if (prior.action !== action || prior.payload_hash !== hashCanonicalPayload(payload)) {
           throw storeErr(409, "idempotency_payload_mismatch", "Idempotency key already used with a different activation payload.");
         }
-        return P.AppleHealthActivateResponseSchema.parse(JSON.parse(String(prior.result_json)));
+        return P.AppleHealthActivateResponseSchema.parse(parseJsonVal(prior.result_json));
       }
       const clear = this.#currentEpoch(request.clearEpoch), { sourceState, consentRevision } = this.#extConfig;
-      const conflict = (error: string, message: string) =>
-        new AppleHealthStoreError(409, { error, message, sourceState, consentRevision } as { error: string; message: string });
+      const conflict = (error: string, message: string) => new AppleHealthStoreError(409, { error, message, sourceState, consentRevision } as { error: string; message: string });
       if (sourceState === "owner_paused") throw conflict("health_source_paused_by_owner", "Health sync was paused on the desktop Hub.");
       if (request.consentRevision !== consentRevision) throw conflict("stale_consent_revision", "Consent revision is stale.");
       const nonce = this.#activationNonces.get(request.activationNonce), now = this.#now();
@@ -355,8 +342,7 @@ export class AppleHealthService {
           this.#assertWritable();
           assertStillAuthenticated?.();
           if (intent) db.prepare("DELETE FROM health_write_receipts WHERE idempotency_key=? AND action=?").run(intent, ACTIVATION_INTENT);
-          db.prepare(ACTIVATE_SRC_SQL).run(
-            sourceDeviceId, request.deviceName, "ios", request.platformVersion ?? null, request.timezone ?? null, "[]", 0, request.deviceModel ?? null, 2);
+          db.prepare(ACTIVATE_SRC_SQL).run(sourceDeviceId, request.deviceName, "ios", request.platformVersion ?? null, request.timezone ?? null, "[]", 0, request.deviceModel ?? null, 2);
           return P.AppleHealthActivateResponseSchema.parse({
             ok: true, alreadyActive, sourceDeviceId, ...clear, allowedCategories: cfg.allowedCategories, retentionDays: cfg.retentionDays,
             protocolVersion: 2, sourceState: ext.sourceState, consentRevision: ext.consentRevision, aiAccessSetBy: ext.aiAccessSetBy,
@@ -375,7 +361,9 @@ export class AppleHealthService {
           try {
             if (attemptedConsent) await this.#persist(this.#config, this.#extConfig);
             await this.#removeActivationIntent(intent);
-          } catch { this.#degrade("health_consent_persistence_failed"); }
+          } catch {
+            this.#degrade("health_consent_persistence_failed");
+          }
         }
         throw err;
       }
@@ -427,10 +415,7 @@ export class AppleHealthService {
   getTrainingSession(id: string) { return this.#readV2((db) => getTrainingSessionById(db, id)); }
   getTrainingSessionsForWorkout(uuid: string) { return this.#readV2((db) => getTrainingSessionsForWorkout(db, uuid)); }
 
-  #trainingWrite<T>(
-    opts: TrainingWriteOptions,
-    write: (db: DatabaseSync, now: number) => { result: T; dates: string[]; createdIds?: string[]; linkCount?: number },
-  ) {
+  #trainingWrite<T>(opts: TrainingWriteOptions, write: (db: DatabaseSync, now: number) => { result: T; dates: string[]; createdIds?: string[]; linkCount?: number }) {
     return this.#trackPostCommit(this.#authorizedWrite(opts, (db, clearEpoch) => {
       const now = this.#now();
       return finalizeTrainingWrite(db, opts, clearEpoch, now, write(db, now));
@@ -494,10 +479,7 @@ export class AppleHealthService {
   createTrainingSession(input: P.HealthTrainingLogCreate, opts: TrainingWriteOptions = {}) {
     return this.#trainingWrite(opts, (db, now) => {
       const dates = prevTrainingDates(db, input), result = upsertTrainingSession(db, input, { ...opts, now });
-      return {
-        result, dates: result.replayed ? [] : [...dates, result.session.localDate],
-        createdIds: result.created ? [result.session.id] : [], linkCount: result.session.workoutLinks.length,
-      };
+      return { result, dates: result.replayed ? [] : [...dates, result.session.localDate], createdIds: result.created ? [result.session.id] : [], linkCount: result.session.workoutLinks.length };
     });
   }
   updateTrainingSession(id: string, patch: P.HealthTrainingLogUpdate, opts: TrainingWriteOptions = {}) {
@@ -554,10 +536,7 @@ export class AppleHealthService {
     await fn(c);
     return this.getXunjiStatus();
   }
-  configureXunji(input: P.XunjiConfigInput) {
-    const parsed = P.XunjiConfigInputSchema.parse(input);
-    return this.#changeXunji((c) => c.configureAndValidate(parsed));
-  }
+  configureXunji(input: P.XunjiConfigInput) { return this.#changeXunji((c) => c.configureAndValidate(P.XunjiConfigInputSchema.parse(input))); }
   disconnectXunji() { return this.#changeXunji((c) => c.disconnect()); }
   async syncXunji(opts: ProfileWriteOptions & { localDate?: string; force?: boolean } = {}) {
     const c = await this.#requireXunji(opts.actor);
@@ -566,8 +545,7 @@ export class AppleHealthService {
     return { ok: r.ok, skipped: !r.ok, reason: r.ok ? undefined : r.reason, sessionCount: r.ok ? r.sessionCount : 0, status: this.getXunjiStatus() };
   }
   async commitXunjiSessions(input: { localDate: string; sessions: readonly XunjiParsedSession[]; isBackfill: boolean; expectedClearEpoch: number }) {
-    const result = await this.#trainingWrite(
-      { ...input, suppressProactiveEvents: this.#watchAlignment.getStore() }, (db, now) => commitXunjiBatch(db, input.sessions, now));
+    const result = await this.#trainingWrite({ ...input, suppressProactiveEvents: this.#watchAlignment.getStore() }, (db, now) => commitXunjiBatch(db, input.sessions, now));
     if (input.isBackfill) this.#backfillProgressDays++;
     return result;
   }
@@ -588,8 +566,7 @@ export class AppleHealthService {
   }
   async #postCommit(summary: AppleHealthCommitSummary) {
     if (summary.kind === "ingest" && !summary.suppressProactiveEvents && !summary.isBackfill && summary.newWorkoutUuids.length && this.#xunji) {
-      await this.#alignWatchWorkouts(this.#xunji, summary.newWorkoutUuids)
-        .catch(() => console.warn("[AppleHealth] Training alignment unavailable."));
+      await this.#alignWatchWorkouts(this.#xunji, summary.newWorkoutUuids).catch(() => console.warn("[AppleHealth] Training alignment unavailable."));
     }
     const events = summary.kind === "clear" ? [] : await this.store.withWriteTransaction(
       (db) => refreshHealthDerived(db, summary, this.#now(), this.#allowedBaselineMetrics()),
@@ -601,19 +578,17 @@ export class AppleHealthService {
     const st = connector.getStatus();
     if (!st.enabled || !st.connected || !this.#config.enabled || this.#extConfig.sourceState !== "receiving"
       || !this.getEffectiveAllowedCategories().includes("workouts")) return;
-    const rows = this.#readV2((db) => db.prepare(
-      `SELECT local_date,activity_type FROM health_workouts WHERE hk_uuid IN ${IN_JSON} ORDER BY local_date DESC`,
-    ).all(JSON.stringify(uuids)));
+    const rows = this.#readV2((db) => db.prepare(`SELECT local_date,activity_type FROM health_workouts WHERE hk_uuid IN ${IN_JSON} ORDER BY local_date DESC`).all(JSON.stringify(uuids)));
     const days = new Set(rows.filter((r) => isActivityCompatibleForFusion("strength", String(r.activity_type))).map((r) => String(r.local_date)));
     if (!days.size) return;
     const pull = this.#watchAlignment.run(true, () => Promise.allSettled([...days].slice(0, 3).map((d) => connector.syncDateOnDemand(d))));
     let timer: NodeJS.Timeout | undefined;
     try {
-      const wait = new Promise<void>((r) => {
-        timer = setTimeout(r, Math.min(90_000, this.#options.xunjiAlignTimeoutMs ?? 15_000));
-      });
+      const wait = new Promise<void>((r) => { timer = setTimeout(r, Math.min(90_000, this.#options.xunjiAlignTimeoutMs ?? 15_000)); });
       await Promise.race([pull, wait]);
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+    }
   }
   #withCommit<T>(write: () => Promise<T>): Promise<T> {
     const op: { summary?: AppleHealthCommitSummary } = {};
@@ -628,9 +603,8 @@ export class AppleHealthService {
     this.assertHealthy();
     const policy = () => (assertPairing?.(), this.#ingestPolicy());
     this.#activeIngests++;
-    try {
-      return await this.#withCommit(() => this.store.ingest(id, batch as P.AppleHealthSyncBatchV2, policy));
-    } finally { this.#activeIngests--; }
+    try { return await this.#withCommit(() => this.store.ingest(id, batch as P.AppleHealthSyncBatchV2, policy)); }
+    finally { this.#activeIngests--; }
   }
   async clearAll(expectedClearEpoch?: number) {
     let lifetime: { clearing: boolean } | undefined;
@@ -676,7 +650,9 @@ export class AppleHealthService {
       if (write.status === "rejected") throw write.reason;
       if (cleanup.status === "rejected") throw cleanup.reason;
       return write.value;
-    } finally { this.#erasure = undefined; }
+    } finally {
+      this.#erasure = undefined;
+    }
   }
   #assertWritable() {
     if (this.#degradedReason === "health_starting") this.assertHealthy();
@@ -687,8 +663,7 @@ export class AppleHealthService {
     this.#assertWritable();
     this.assertHealthy();
     if (!this.#config.enabled || this.#extConfig.sourceState !== "receiving") throw storeErr(409, "health_source_disabled");
-    return xmlImport && this.#legacyImportPolicy
-      ? this.#config : { ...this.#config, extAllowedCategories: this.#extConfig.extAllowedCategories };
+    return xmlImport && this.#legacyImportPolicy ? this.#config : { ...this.#config, extAllowedCategories: this.#extConfig.extAllowedCategories };
   }
   async close() {
     this.#closed = true;
@@ -700,6 +675,8 @@ export class AppleHealthService {
       await this.#imports.close();
       await this.#configQueue.drain();
       await this.drainPostCommit();
-    } finally { await this.store.close(); }
+    } finally {
+      await this.store.close();
+    }
   }
 }

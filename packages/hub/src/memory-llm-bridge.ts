@@ -30,9 +30,19 @@ const ZERO_USAGE = {
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
-const CTRL_RE = /[\x00-\x1f\x7f]/;
+export const CTRL_RE = /[\x00-\x1f\x7f]/;
 const DATA_IMG_RE = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/;
 const SECRET_KEYS = new Set(["apikey", "api_key", "secret", "token", "key", "password", "authorization"]);
+
+export function parseHttpUrl(
+  raw: string, onBad: (kind: "syntax" | "auth" | "https") => never, remoteHttps = false,
+): string {
+  let u: URL;
+  try { u = new URL(raw.trim()); } catch { onBad("syntax"); }
+  if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash) onBad("auth");
+  if (remoteHttps && u.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)) onBad("https");
+  return u.toString().replace(/\/+$/, "");
+}
 
 export type LocalHindsightModel = HindsightServiceModel;
 export const MODEL_DEFAULT_URLS: Record<Exclude<HindsightModelProvider, "kulo">, string> = {
@@ -143,9 +153,11 @@ export function validateHindsightServicePayloads(opts: {
     const baseLabel = reqModel ? "模型" : label;
     const baseUrl = typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? parseUrl(raw.baseUrl, `${baseLabel}地址`) : undefined;
     if (provider === "tei" && !baseUrl) bad(`TEI ${label}必须填写服务地址。`);
-    let dimensions = allowDims && raw.dimensions !== undefined
-      ? (typeof raw.dimensions === "number" ? (applyDefaults ? Math.trunc(raw.dimensions) : raw.dimensions) : NaN) : undefined;
-    if (dimensions !== undefined && (!Number.isSafeInteger(dimensions) || dimensions < 32 || dimensions > 8192)) bad("向量维度必须在 32 到 8192 之间。");
+    let dimensions: number | undefined;
+    if (allowDims && raw.dimensions !== undefined) {
+      dimensions = typeof raw.dimensions === "number" ? (applyDefaults ? Math.trunc(raw.dimensions) : raw.dimensions) : NaN;
+      if (!Number.isSafeInteger(dimensions) || dimensions < 32 || dimensions > 8192) bad("向量维度必须在 32 到 8192 之间。");
+    }
     const picked = rawName ?? (applyDefaults && def ? (provider === "onnx" ? def.model : specs?.[provider]?.defaultModel) : undefined);
     const model = provider === "onnx" && picked && norm ? norm(picked) : picked;
     if (allowDims && applyDefaults && dimensions === undefined && provider === "onnx" && model === def?.model) dimensions = def?.dimensions;
@@ -185,30 +197,24 @@ interface BridgeRequest {
 function fail(status: number, code: MemoryLlmBridgeErrorBody["code"], message: string, retryable = false): never {
   throw new MemoryLlmBridgeError(status, { code, message, retryable });
 }
-function stripAnthropicKeywords(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(stripAnthropicKeywords);
-  if (!isRecord(node)) return node;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(node)) {
-    if (ANTHROPIC_STRIP.has(k) || (k === "minItems" && v !== 0 && v !== 1)) continue;
-    out[k] = SCHEMA_MAPS.has(k) && isRecord(v)
-      ? Object.fromEntries(Object.entries(v).map(([ck, cv]) => [ck, stripAnthropicKeywords(cv)]))
-      : stripAnthropicKeywords(v);
-  }
-  return out;
-}
+const stripAnthropicKeywords = (node: unknown): unknown =>
+  Array.isArray(node) ? node.map(stripAnthropicKeywords)
+    : !isRecord(node) ? node
+    : Object.fromEntries(Object.entries(node).flatMap(([k, v]) =>
+      ANTHROPIC_STRIP.has(k) || (k === "minItems" && v !== 0 && v !== 1) ? []
+        : [[k, SCHEMA_MAPS.has(k) && isRecord(v)
+          ? Object.fromEntries(Object.entries(v).map(([ck, cv]) => [ck, stripAnthropicKeywords(cv)]))
+          : stripAnthropicKeywords(v)]]));
+
 function normalizeContent(raw: unknown): string | BridgePart[] {
   if (typeof raw === "string") return raw;
   if (!Array.isArray(raw)) return String(raw ?? "");
-  const parts = raw.flatMap((item): BridgePart[] => {
-    if (!isRecord(item)) return [{ type: "text", text: String(item ?? "") }];
-    if (item.type === "text" && typeof item.text === "string") return [{ type: "text", text: item.text }];
-    if (item.type === "image" && typeof item.mimeType === "string" && typeof item.data === "string") {
-      return [{ type: "image", mimeType: item.mimeType, data: item.data }];
-    }
-    if (item.type === "image_url") {
-      const url = typeof item.image_url === "string" ? item.image_url
-        : isRecord(item.image_url) && typeof item.image_url.url === "string" ? item.image_url.url : "";
+  const parts = raw.flatMap((it): BridgePart[] => {
+    if (!isRecord(it)) return [{ type: "text", text: String(it ?? "") }];
+    if (it.type === "text" && typeof it.text === "string") return [{ type: "text", text: it.text }];
+    if (it.type === "image" && typeof it.mimeType === "string" && typeof it.data === "string") return [{ type: "image", mimeType: it.mimeType, data: it.data }];
+    if (it.type === "image_url") {
+      const url = typeof it.image_url === "string" ? it.image_url : isRecord(it.image_url) && typeof it.image_url.url === "string" ? it.image_url.url : "";
       const m = DATA_IMG_RE.exec(url.trim());
       if (m) return [{ type: "image", mimeType: m[1]!, data: m[2]! }];
     }
@@ -216,7 +222,7 @@ function normalizeContent(raw: unknown): string | BridgePart[] {
   });
   return parts.length ? parts : "";
 }
-const asPlainText = (c: string | BridgePart[]): string =>
+const asPlain = (c: string | BridgePart[]): string =>
   typeof c === "string" ? c : c.filter((p): p is TextContent => p.type === "text").map((p) => p.text).join("\n");
 function optNum(v: unknown, min: number, max: number, label: string, trunc = false): number | undefined {
   if (v === undefined || v === null) return undefined;
@@ -225,16 +231,12 @@ function optNum(v: unknown, min: number, max: number, label: string, trunc = fal
 }
 function validateRequest(raw: unknown): BridgeRequest {
   if (!isRecord(raw) || Object.keys(raw).some((k) => !ALLOWED_KEYS.has(k))) fail(400, "invalid_request", "请求体格式无效或包含不支持的字段。");
-  const providerId = readNonEmptyString(raw.providerId, 160);
-  const modelId = readNonEmptyString(raw.modelId, 240);
+  const providerId = readNonEmptyString(raw.providerId, 160), modelId = readNonEmptyString(raw.modelId, 240);
   if (!providerId || CTRL_RE.test(providerId) || !modelId || CTRL_RE.test(modelId)) fail(400, "invalid_request", "模型标识无效。");
   if (!Array.isArray(raw.messages) || !raw.messages.length || raw.messages.length > 200) fail(400, "invalid_request", "消息列表无效。");
   const messages: BridgeMessage[] = raw.messages.map((e) => {
     if (!isRecord(e)) fail(400, "invalid_request", "消息条目无效。");
-    return {
-      role: e.role === "system" || e.role === "developer" ? "system" : e.role === "assistant" ? "assistant" : "user",
-      content: normalizeContent(e.content),
-    };
+    return { role: e.role === "system" || e.role === "developer" ? "system" : e.role === "assistant" ? "assistant" : "user", content: normalizeContent(e.content) };
   });
   let responseSchema: BridgeSchema | undefined;
   if (raw.responseSchema !== undefined && raw.responseSchema !== null) {
@@ -249,20 +251,12 @@ function validateRequest(raw: unknown): BridgeRequest {
     scope: typeof raw.scope === "string" ? raw.scope.slice(0, 64) : undefined,
   });
 }
-function buildContext(model: Model<Api>, messages: BridgeMessage[], schemaSuffix?: string): Context {
+function buildContext(model: Model<Api>, msgs: BridgeMessage[], suffix?: string): Context {
   const now = Date.now();
-  const sys = [
-    ...messages.filter((m) => m.role === "system").map((m) => asPlainText(m.content).trim()).filter(Boolean),
-    ...(schemaSuffix ? [schemaSuffix] : []),
-  ];
-  const conv: Message[] = messages.filter((m) => m.role !== "system").map((m) =>
-    m.role === "assistant"
-      ? {
-          role: "assistant", content: [{ type: "text", text: asPlainText(m.content) }],
-          api: model.api, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: "stop", timestamp: now,
-        }
-      : { role: "user", content: m.content, timestamp: now },
-  );
+  const sys = [...msgs.filter((m) => m.role === "system").map((m) => asPlain(m.content).trim()).filter(Boolean), ...(suffix ? [suffix] : [])];
+  const conv: Message[] = msgs.filter((m) => m.role !== "system").map((m) => m.role === "assistant"
+    ? { role: "assistant", content: [{ type: "text", text: asPlain(m.content) }], api: model.api, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: "stop", timestamp: now }
+    : { role: "user", content: m.content, timestamp: now });
   if (!conv.length) conv.push({ role: "user", content: "Respond according to the instructions.", timestamp: now });
   return compact({ systemPrompt: sys.join("\n\n").trim() || undefined, messages: conv });
 }
@@ -306,15 +300,11 @@ export class MemoryLlmBridge {
     this.#models = options.models;
     this.#redact = options.redact ?? ((v) => v);
   }
-  get published(): boolean {
-    return this.#published;
-  }
+  get published(): boolean { return this.#published; }
   publish(port: number): () => void {
     const token = randomBytes(32).toString("hex");
     this.#token = token;
-    if (fs.lstatSync(this.descriptorPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw new Error("Memory LLM bridge descriptor cannot be a symlink.");
-    }
+    if (fs.lstatSync(this.descriptorPath, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Memory LLM bridge descriptor cannot be a symlink.");
     writeJsonFileAtomic(this.descriptorPath, {
       owner: MEMORY_LLM_BRIDGE_OWNER, url: `http://127.0.0.1:${port}${MEMORY_LLM_BRIDGE_PATH}`, token, pid: process.pid,
     }, { mode: 0o600, fsync: false });
@@ -327,21 +317,15 @@ export class MemoryLlmBridge {
       if (this.#token === token) this.#published = false;
       try {
         const st = fs.lstatSync(this.descriptorPath);
-        if (st.isFile() && !st.isSymbolicLink() && (JSON.parse(fs.readFileSync(this.descriptorPath, "utf8")) as { token?: string }).token === token) {
-          fs.unlinkSync(this.descriptorPath);
-        }
-      } catch {
-        // already removed
-      }
+        if (st.isFile() && !st.isSymbolicLink() && (JSON.parse(fs.readFileSync(this.descriptorPath, "utf8")) as { token?: string }).token === token) fs.unlinkSync(this.descriptorPath);
+      } catch { /* already removed */ }
     };
   }
   authenticate(req: http.IncomingMessage): boolean {
-    if (!this.#published || !LOOPBACK.has(req.socket.remoteAddress ?? "")) return false;
-    if (req.headers["x-kulo-connector"] !== undefined || req.headers["x-moco-connector"] !== undefined) return false;
+    if (!this.#published || !LOOPBACK.has(req.socket.remoteAddress ?? "") || req.headers["x-kulo-connector"] !== undefined || req.headers["x-moco-connector"] !== undefined) return false;
     const tok = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
     if (!tok || tok.length > 512) return false;
-    const a = Buffer.from(tok);
-    const b = Buffer.from(this.#token);
+    const a = Buffer.from(tok), b = Buffer.from(this.#token);
     return a.length === b.length && timingSafeEqual(a, b);
   }
   async handleCall(rawBody: unknown, signal?: AbortSignal): Promise<MemoryLlmBridgeResponse> {
@@ -384,16 +368,11 @@ export class MemoryLlmBridge {
     if (assistant.stopReason === "error" || assistant.stopReason === "aborted") {
       throw classifyProviderError(this.#redact(assistant.errorMessage || `Model call failed (${assistant.stopReason})`));
     }
-    const u = assistant.usage;
-    const inputTokens = u?.input ?? 0;
-    const outputTokens = u?.output ?? 0;
+    const u = assistant.usage, inputTokens = u?.input ?? 0, outputTokens = u?.output ?? 0;
     return {
       text: assistant.content.filter((b): b is TextContent => b.type === "text").map((b) => b.text).join(""),
       stopReason: assistant.stopReason,
-      usage: {
-        inputTokens, outputTokens, cachedTokens: u?.cacheRead ?? 0,
-        thoughtsTokens: u?.reasoning ?? 0, totalTokens: u?.totalTokens ?? (inputTokens + outputTokens),
-      },
+      usage: { inputTokens, outputTokens, cachedTokens: u?.cacheRead ?? 0, thoughtsTokens: u?.reasoning ?? 0, totalTokens: u?.totalTokens ?? (inputTokens + outputTokens) },
       provider: req.providerId, model: req.modelId,
     };
   }

@@ -59,13 +59,11 @@ function filterLegacyUnassignedSharedPayload(toolName: OfficialHindsightToolName
   let parsed: unknown;
   try { parsed = JSON.parse(rawText); } catch { return { text: rawText }; }
   if (!isRecord(parsed)) return { text: rawText };
-  if (toolName === "hindsight_recall" && Array.isArray(parsed.results)) {
-    const filtered = parsed.results.filter((i) => !hasUnassignedTag(i));
-    return filtered.length === parsed.results.length ? { text: rawText } : { text: JSON.stringify({ ...parsed, results: filtered }) };
-  }
-  if (toolName === "hindsight_list_mental_models" && Array.isArray(parsed.items)) {
-    const filtered = parsed.items.filter((i) => !hasUnassignedTag(i));
-    return filtered.length === parsed.items.length ? { text: rawText } : { text: JSON.stringify({ ...parsed, items: filtered }, null, 2) };
+  const key = toolName === "hindsight_recall" ? "results" : toolName === "hindsight_list_mental_models" ? "items" : "";
+  if (key && Array.isArray(parsed[key])) {
+    const filtered = parsed[key].filter((i) => !hasUnassignedTag(i));
+    return filtered.length === parsed[key].length ? { text: rawText }
+      : { text: JSON.stringify({ ...parsed, [key]: filtered }, null, key === "items" ? 2 : undefined) };
   }
   if (["hindsight_get_page", "hindsight_read_knowledge_page", "hindsight_get_mental_model"].includes(toolName) && hasUnassignedTag(parsed)) {
     return { isError: true, text: "已跳过历史未分组共享记忆条目。" };
@@ -80,6 +78,9 @@ type HindsightSpecRow = readonly [
   opts?: { eager?: boolean; mut?: boolean; maxBytes?: number; maxLines?: number; followUp?: readonly string[]; forcePrivate?: boolean },
 ];
 
+const SHARED_UNBOUND_MSG = "当前为未分组对话，未绑定项目；如需跨项目检索共享记忆，请传入 scope='global'。";
+const bankParamFor = (b: MemoryBank) => optEnum(b === "shared" ? (["shared"] as const) : (["private", "shared"] as const));
+const catchErr = (fb: string) => (e: unknown) => toolErrorResult(e instanceof Error ? e.message : fb);
 const BUDGET = optEnum(["low", "mid", "high"] as const);
 const PAGE_ID = { page_id: reqStr() };
 
@@ -160,7 +161,7 @@ export function createHindsightTools(options: {
       return toolErrorResult("非项目独立任务不访问共享项目记忆库。");
     }
     if (caller.role === "router" && bank === "shared" && !caller.projectId && toolName === "hindsight_recall") {
-      if (rest.scope === "project") return toolErrorResult("当前为未分组对话，未绑定项目；如需跨项目检索共享记忆，请传入 scope='global'。");
+      if (rest.scope === "project") return toolErrorResult(SHARED_UNBOUND_MSG);
       if (rest.scope === undefined) rest.scope = "global";
     }
     if (bank === "private" && (toolName === "hindsight_retain" || toolName === "hindsight_ingest_document") && options.getForgottenTerms) {
@@ -178,7 +179,7 @@ export function createHindsightTools(options: {
     });
   };
 
-  const bankParam = optEnum(options.defaultBank === "shared" ? (["shared"] as const) : (["private", "shared"] as const));
+  const bankParam = bankParamFor(options.defaultBank);
   const build = ([name, description, params, o = {}]: HindsightSpecRow) => defineTool({
     name, description,
     ...(!o.eager ? { deferred: true } : {}),
@@ -202,7 +203,7 @@ export function createHindsightTools(options: {
           name: "kulo_memory_forget", deferred: true, replay: "safe", outputLimits: { maxBytes: 4_000, maxLines: 80 },
           description: "Permanently forget a personal fact (tombstone + strip relationship.md + invalidate private memories). 关键词：忘掉 别再记住 清除记忆 遗忘黑名单 删除个人偏好",
           parameters: toolObj({ term: reqStr(), reason: optStr() }),
-          catchError: (e) => toolErrorResult(e instanceof Error ? e.message : "遗忘记忆失败。"),
+          catchError: catchErr("遗忘记忆失败。"),
           execute: async (args, api, ctx) => options.forgetMemory!(args.term, args.reason, await resolveCaller(api, ctx), ctx.abortSignal),
         })]
       : []),
@@ -222,7 +223,7 @@ export interface BuiltinMemoryToolPort {
 }
 
 export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort; defaultBank: MemoryBank }) {
-  const bankParam = optEnum(options.defaultBank === "shared" ? (["shared"] as const) : (["private", "shared"] as const));
+  const bankParam = bankParamFor(options.defaultBank);
   const scopeParam = optEnum(["global", "project", "topic"] as const);
   const guard = () => (options.port.isEffectiveActive() ? undefined : "内置记忆当前未启用。");
   const resolveAccess = async (api: ToolExecApi, ctx: ToolExecCtx, reqBank: MemoryBank | undefined, write: boolean) => {
@@ -239,7 +240,7 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
       name: "kulo_memory_retain", replay: "safe", outputLimits: { maxBytes: 2_000, maxLines: 40 }, guard,
       description: "Save a durable fact/decision to built-in memory (no secrets). 关键词：记住 保存记忆 写入长期记忆",
       parameters: toolObj({ content: reqStr(), bank: bankParam, scope: scopeParam, category: optEnum(["commitment", "decision", "fact"] as const) }),
-      catchError: (e) => toolErrorResult(e instanceof Error ? e.message : "写入内置记忆失败。"),
+      catchError: catchErr("写入内置记忆失败。"),
       execute: async (args, api, ctx) => {
         const { caller, bank } = await resolveAccess(api, ctx, args.bank, true);
         const saved = await options.port.retainFromTool(compact({ caller, bank, content: args.content, scope: args.scope, category: args.category, callId: api.callId }));
@@ -250,12 +251,10 @@ export function createBuiltinMemoryTools(options: { port: BuiltinMemoryToolPort;
       name: "kulo_memory_recall", replay: "safe", outputLimits: { maxBytes: 10_000, maxLines: 140 }, guard,
       description: "Search built-in memory. 关键词：回忆 检索长期记忆 查询记忆",
       parameters: toolObj({ query: reqStr(), bank: bankParam, scope: scopeParam, limit: optNum() }),
-      catchError: (e) => toolErrorResult(e instanceof Error ? e.message : "检索内置记忆失败。"),
+      catchError: catchErr("检索内置记忆失败。"),
       execute: async (args, api, ctx) => {
         const { caller, bank } = await resolveAccess(api, ctx, args.bank, false);
-        if (caller.role === "router" && bank === "shared" && !caller.projectId && args.scope === "project") {
-          throw new Error("当前为未分组对话，未绑定项目；如需跨项目检索共享记忆，请传入 scope='global'。");
-        }
+        if (caller.role === "router" && bank === "shared" && !caller.projectId && args.scope === "project") throw new Error(SHARED_UNBOUND_MSG);
         const hits = await options.port.recallForTool(compact({
           caller, bank, query: args.query, scope: args.scope,
           limit: args.limit !== undefined ? Math.min(12, Math.max(1, Math.trunc(args.limit))) : undefined,
@@ -288,59 +287,50 @@ export function createMemorySetupExtension(get: () => MemorySetupHost) {
   const recordRevision = (rev: number) =>
     get().harness.commit(async (tx) => { (await tx.doc(SettingsAssistantDoc)).observedRevisions.memory = rev; }, BACKGROUND_CONTEXT);
 
+  const guardMainOrSettings = async (api: ToolExecApi, ctx: ToolExecCtx, msg: string) => {
+    const res = await isMainOrchestratorApi(api, ctx);
+    return res.allowed ? res : toolErrorResult(msg);
+  };
   return defineExtension({
     name: "kulo-memory-setup",
     sections: [
       section("kulo_memory_setup", async (input, ctx) =>
-        isActiveSettingsConversation(input.conversationId, await input.read.snapshot(SettingsAssistantDoc, ctx)) ? MEMORY_SETUP_GUIDE : undefined,
-      { tag: false }),
+        isActiveSettingsConversation(input.conversationId, await input.read.snapshot(SettingsAssistantDoc, ctx)) ? MEMORY_SETUP_GUIDE : undefined, { tag: false }),
     ],
     tools: [
       defineTool({
         name: "kulo_memory_service_read", deferred: true, replay: "safe", outputLimits: { maxBytes: 24_000, maxLines: 200 },
         description:
-          "Read local Hindsight status, models, jobs, and ready Kulo connections (never returns secrets). " +
-          "关键词：Hindsight 长期记忆服务 安装状态 卸载 部署 检查本机记忆服务 向量模型 重排模型 理解模型",
+          "Read local Hindsight status, models, jobs, and ready Kulo connections (never returns secrets). "
+          + "关键词：Hindsight 长期记忆服务 安装状态 卸载 部署 检查本机记忆服务 向量模型 重排模型 理解模型",
         parameters: toolObj({}),
         execute: async (_args, api, ctx) => {
-          const { allowed, isSettings } = await isMainOrchestratorApi(api, ctx);
-          if (!allowed) return toolErrorResult("仅主会话或设置助手可读取本机记忆服务状态。");
-          const [snapshot, providers] = await Promise.all([
-            get().memoryService.snapshot(await resolveClientId(isSettings, api.conversationId)),
-            get().listProviders(),
-          ]);
+          const auth = await guardMainOrSettings(api, ctx, "仅主会话或设置助手可读取本机记忆服务状态。");
+          if (!("allowed" in auth)) return auth;
+          const [snapshot, providers] = await Promise.all([get().memoryService.snapshot(await resolveClientId(auth.isSettings, api.conversationId)), get().listProviders()]);
           await recordRevision(snapshot.revision);
-          const addTools = isSettings ? [] : await resolveDeferredAddTools(api, ctx, ["kulo_memory_service_prepare"]);
+          const addTools = auth.isSettings ? [] : await resolveDeferredAddTools(api, ctx, ["kulo_memory_service_prepare"]);
           const kuloConnections = providers.filter((p) => p.authenticated && p.models.length > 0).map((p) => ({
             id: p.id, name: p.name, authType: p.authType, baseUrl: p.baseUrl, memoryModelProvider: "kulo" as const,
             models: p.models.slice(0, 40).map((m) => ({ id: m.id, name: m.name, api: m.api })),
           }));
-          return jsonToolResult(
-            {
-              ...snapshot,
-              localEnvironment: { uvAvailable: Boolean(findHostExecutable("uv")) },
-              kuloConnections,
-              apiConnections: kuloConnections.filter((p) => p.authType === "api_key"),
-            },
-            compact({ control: addTools.length ? { addTools } : undefined }),
-          );
+          return jsonToolResult({
+            ...snapshot, localEnvironment: { uvAvailable: Boolean(findHostExecutable("uv")) },
+            kuloConnections, apiConnections: kuloConnections.filter((p) => p.authType === "api_key"),
+          }, compact({ control: addTools.length ? { addTools } : undefined }));
         },
       }),
       defineTool({
         name: "kulo_memory_service_prepare", deferred: true, replay: "safe",
         description:
-          "Manage local Hindsight (`deploy|configure|uninstall|enable|disable`; read status first). " +
-          "`config` JSON allows `model`, `embeddings`, `reranker`, `deleteData` only (no secrets; reuse Kulo via `provider:\"kulo\"`). " +
-          "关键词：卸载 Hindsight 删除记忆服务 部署记忆服务 配置 Hindsight 开启长期记忆 关闭长期记忆 打开记忆开关 配置向量模型 配置重排模型",
-        parameters: toolObj({
-          operation: strEnum(["deploy", "configure", "uninstall", "enable", "disable"] as const),
-          config: optStr(),
-          ask_user: optBool(),
-        }),
+          "Manage local Hindsight (`deploy|configure|uninstall|enable|disable`; read status first). "
+          + "`config` JSON allows `model`, `embeddings`, `reranker`, `deleteData` only (no secrets; reuse Kulo via `provider:\"kulo\"`). "
+          + "关键词：卸载 Hindsight 删除记忆服务 部署记忆服务 配置 Hindsight 开启长期记忆 关闭长期记忆 打开记忆开关 配置向量模型 配置重排模型",
+        parameters: toolObj({ operation: strEnum(["deploy", "configure", "uninstall", "enable", "disable"] as const), config: optStr(), ask_user: optBool() }),
         execute: async ({ operation, config, ask_user }, api, ctx) => {
-          const { allowed, isSettings } = await isMainOrchestratorApi(api, ctx);
-          if (!allowed) return toolErrorResult("仅主会话或设置助手可管理本机记忆服务。");
-          const clientId = await resolveClientId(isSettings, api.conversationId);
+          const auth = await guardMainOrSettings(api, ctx, "仅主会话或设置助手可管理本机记忆服务。");
+          if (!("allowed" in auth)) return auth;
+          const clientId = await resolveClientId(auth.isSettings, api.conversationId);
           const revision = (await get().harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT))?.observedRevisions.memory;
           if (revision === undefined) throw new Error("请先读取记忆服务状态。");
           if (operation === "enable" || operation === "disable") {
@@ -355,13 +345,10 @@ export function createMemorySetupExtension(get: () => MemorySetupHost) {
           }
           const commandId = `memory-${api.callId.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 140) || "op"}`;
           const snapshot = await get().memoryService.prepare({ ...value, operation, commandId, clientId, expectedRevision: revision } as MemoryServicePrepareRequest);
-          if (isSettings) return jsonToolResult(snapshot);
+          if (auth.isSettings) return jsonToolResult(snapshot);
           const job = snapshot.jobs.find((j) => j.id === commandId);
           if (job?.status === "awaiting-input") {
-            return jsonToolResult({
-              status: "requires_secret_input", job, snapshot,
-              note: "该操作需要输入新的 API 密钥；请勿在对话中要求用户发送密钥，可调用 kulo_settings_navigate(module='identity') 引导用户在设置页安全填写。",
-            });
+            return jsonToolResult({ status: "requires_secret_input", job, snapshot, note: "该操作需要输入新的 API 密钥；请勿在对话中要求用户发送密钥，可调用 kulo_settings_navigate(module='identity') 引导用户在设置页安全填写。" });
           }
           if (job?.status === "awaiting-confirmation") {
             if (ask_user === true && get().confirmMemoryServiceOperation) {

@@ -39,7 +39,11 @@ async function withTimeout<T>(ctrls: Set<AbortController>, ms: number, fn: (sig:
 
 // --- Echo Suppressor ---
 export const ECHO_DEFAULT_TTL_MS = 15_000;
-const BROWSER_RE = /^(?:com\.google\.chrome|com\.apple\.safari|company\.thebrowser\.browser|com\.microsoft\.edgemac|org\.mozilla\.firefox|com\.brave\.browser|com\.operasoftware\.opera|com\.vivaldi\.vivaldi|com\.github\.electron)(?:\.|$)/i;
+const BROWSER_RE = new RegExp(
+  "^(?:com\\.google\\.chrome|com\\.apple\\.safari|company\\.thebrowser\\.browser|com\\.microsoft\\.edgemac|"
+  + "org\\.mozilla\\.firefox|com\\.brave\\.browser|com\\.operasoftware\\.opera|com\\.vivaldi\\.vivaldi|com\\.github\\.electron)(?:\\.|$)",
+  "i",
+);
 const SEC_RE = /(?:门锁|安防|告警|报警|烟雾|燃气|漏水|入侵|alarm|security|lock|smoke|gas|leak)/i;
 const normEcho = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 type EchoToken = { appId: string; hash: string; senders: Set<string>; reqSender: boolean; expiresAt: number };
@@ -427,8 +431,7 @@ export class AssistantCoordinator {
     } else {
       const userContent = S.buildCoordinatorPromptPayload(compact({
         digest: d, events: input.events, recentDigests, truncated, activeItems,
-        watchRulesPrompt: Pr.formatWatchRulesForPrompt(activeRules) || undefined,
-        matchedRuleIds: preIds.length ? preIds : undefined,
+        watchRulesPrompt: Pr.formatWatchRulesForPrompt(activeRules) || undefined, matchedRuleIds: preIds.length ? preIds : undefined,
       }));
       dec = await withTimeout(this.#ctrls, 25_000, (signal) => h.ambientModel.completeZeroToolJson({
         systemPrompt: S.COORDINATOR_SYSTEM_PROMPT, userContent, maxTokens: 900, signal, preferMainModel: true,
@@ -436,54 +439,48 @@ export class AssistantCoordinator {
         .catch(() => S.fallbackCoordinatorDecision(d, { hasMatchedRule: preIds.length > 0 }));
     }
     if (this.#closed) return;
-    const matchedRules = [...new Set([...preIds, ...(dec.matchedRuleIds ?? [])])]
-      .map((id) => ruleById.get(id)).filter((r): r is P.AssistantWatchRule => Boolean(r));
+    const matchedRules = [...new Set([...preIds, ...(dec.matchedRuleIds ?? [])])].map((id) => ruleById.get(id)).filter((r): r is P.AssistantWatchRule => Boolean(r));
     if (hasDet && dec.action !== "resolve_item") dec = { ...dec, action: "wake_chat", kind: "alert" };
     if (dec.action === "ignore") return;
     if (this.#gated()) return this.#defer(sitKey, input);
     const snapRef = [...input.events].reverse().find((e) => e.snapshotRef)?.snapshotRef;
     const envName = input.events.at(-1) ? h.envDisplayName(input.events.at(-1)!.envId) : undefined;
-    const title = this.#rd(dec.title || d.appLabel, 80);
-    const summary = this.#rd(dec.summary || d.digest, 300);
+    const title = this.#rd(dec.title || d.appLabel, 80), summary = this.#rd(dec.summary || d.digest, 300);
     const isCritical = isCriticalSafetyAlert({ sourceApp: d.appId, title, summary });
-
     if (dec.action === "resolve_item") {
       await this.#commitItems((doc, ts) => S.resolveAssistantItemInDoc(
         doc, (i) => (i.id === (dec.itemId ?? `asst-${sitId}`) || i.situationId === sitId) && S.isSameAssistantAppFamily(i.sourceApp, d.appId), ts,
       ));
       return;
     }
-    const quietSuppressed = Pr.isWithinQuietHours(snap!.quietHours, now) && !isCritical &&
-      !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
+    const quietSuppressed = Pr.isWithinQuietHours(snap!.quietHours, now) && !isCritical && !(matchedRules.length > 0 && snap!.quietHours?.allowWatchRules === true);
     if (dec.action === "wake_chat" && !quietSuppressed && h.executeProactiveWake) {
       const out = await h.executeProactiveWake(compact({
-        situationId: sitId, situationKey: cleanKey, digest: d, events: input.events,
-        title, summary, envName, snapshotRef: snapRef, matchedRules, isCritical,
-        priorStatus: priorSit?.status, priorUpdatedAt: priorSit?.updatedAt ?? 0,
+        situationId: sitId, situationKey: cleanKey, digest: d, events: input.events, title, summary, envName,
+        snapshotRef: snapRef, matchedRules, isCritical, priorStatus: priorSit?.status, priorUpdatedAt: priorSit?.updatedAt ?? 0,
       }));
       if (out.status === "deferred_by_gate") return this.#defer(sitKey, input);
-      if (out.status === "woken" || out.status === "fallback_notified" || (out.status === "deferred_by_voice" && isCritical))
+      if (out.status === "woken" || out.status === "fallback_notified" || (out.status === "deferred_by_voice" && isCritical)) {
         this.#surface(sitId, "alert", d, title, summary);
+      }
       return;
     }
-
     const kind: P.AssistantItemKind = dec.action === "wake_chat" ? "alert" : (dec.kind ?? (d.urgency === "high" ? "alert" : "fyi"));
     const prior = dec.itemId ? activeItems.find((i) => i.id === dec.itemId) : undefined;
-    const allowMerge = Boolean(prior && !P.isAssistantDecisionItem(prior) && d.appId !== "home-assistant" &&
-      prior.sourceApp !== "home-assistant" && S.isSameAssistantAppFamily(prior.sourceApp, d.appId));
+    const allowMerge = Boolean(prior && !P.isAssistantDecisionItem(prior) && d.appId !== "home-assistant"
+      && prior.sourceApp !== "home-assistant" && S.isSameAssistantAppFamily(prior.sourceApp, d.appId));
     const committed = await this.#commitItems((doc, ts) => {
       S.ensureAssistantState(doc);
       if (!S.isAssistantAppActive(doc, d.appId)) return null;
       const live = allowMerge && prior ? doc.items.find((i) => i.id === prior.id) : undefined;
       if (allowMerge && prior && !live && doc.situations[prior.situationId]?.status === "dismissed") return null;
       if (live && (P.isAssistantDecisionItem(live) || !S.isSameAssistantAppFamily(live.sourceApp, d.appId))) return null;
-      const tSitId = live ? live.situationId : sitId;
-      const tKey = live ? this.#rd(doc.situations[tSitId]?.key ?? cleanKey, 160) : cleanKey;
+      const tSitId = live ? live.situationId : sitId, tKey = live ? this.#rd(doc.situations[tSitId]?.key ?? cleanKey, 160) : cleanKey;
       const tKind = live?.kind === "alert" ? "alert" : kind;
       if (!live) {
         const cur = doc.situations[sitId];
-        if ((cur?.status === "dismissed" && (priorSit?.status !== "dismissed" || cur.updatedAt > (priorSit?.updatedAt ?? 0))) ||
-            doc.items.some((i) => i.situationId === sitId && P.isAssistantDecisionItem(i))) return null;
+        if ((cur?.status === "dismissed" && (priorSit?.status !== "dismissed" || cur.updatedAt > (priorSit?.updatedAt ?? 0)))
+          || doc.items.some((i) => i.situationId === sitId && P.isAssistantDecisionItem(i))) return null;
       }
       S.upsertAssistantCardInDoc(doc, compact({
         situationId: tSitId, situationKey: tKey, kind: tKind, sourceApp: d.appId,
@@ -492,8 +489,7 @@ export class AssistantCoordinator {
       return { sitId: tSitId, kind: tKind, topicId: doc.situations[tSitId]?.linkedTopicId };
     });
     if (!committed || quietSuppressed) return;
-    if (committed.kind === "alert")
-      h.onCardAlertNotification?.(compact({ situationId: committed.sitId, topicId: committed.topicId, title, summary, isCritical }));
+    if (committed.kind === "alert") h.onCardAlertNotification?.(compact({ situationId: committed.sitId, topicId: committed.topicId, title, summary, isCritical }));
     this.#surface(committed.sitId, committed.kind, d, title, summary);
   }
 
@@ -583,35 +579,32 @@ export class AssistantCoordinator {
       const claimed = await h.harness.commit(async (tx) => {
         const dup = await checkReceipt(tx, input.intent, true);
         if (dup) return { dup: true as const, ack: dup };
-        const doc = await tx.doc(S.AssistantDoc);
-        const now = Date.now();
+        const doc = await tx.doc(S.AssistantDoc), now = Date.now();
         const pa = S.claimPendingActionInDoc(doc, input.itemId, input.expectedRevision, now);
         await writeDeliveryReceipt(tx, input.intent, baseAck, "admitted");
         return { dup: false as const, pa, changed: snapItems(doc, now) };
       }, ctx);
       if (claimed.dup) return { ack: claimed.ack, deduplicated: true };
       this.#emitItems(claimed.changed);
-      const res = await h.executePendingAction(claimed.pa).catch((err) => ({
-        ok: false, preDispatch: false, error: err instanceof Error ? err.message : "执行异常",
-      }));
-      const pre = res.preDispatch === true;
-      const err = res.ok ? "" : this.#rd(res.error || "执行失败，请核对目标应用。", 300);
+      const res = await h.executePendingAction(claimed.pa).catch((err) => ({ ok: false, preDispatch: false, error: err instanceof Error ? err.message : "执行异常" }));
+      const pre = res.preDispatch === true, err = res.ok ? "" : this.#rd(res.error || "执行失败，请核对目标应用。", 300);
       await this.#commitItems(async (doc, now, tx) => {
         if (res.ok) S.finalizePendingActionInDoc(doc, input.itemId, now);
         else S.updatePendingActionFailureInDoc(doc, input.itemId, pre ? "none" : "unknown", err, now);
-        await writeDeliveryReceipt(tx, input.intent, !res.ok && pre ? {} : baseAck, !res.ok && pre ? "empty" : "complete", !res.ok && !pre ? { outcome: "unknown" } : undefined);
+        await writeDeliveryReceipt(
+          tx, input.intent, !res.ok && pre ? {} : baseAck, !res.ok && pre ? "empty" : "complete",
+          !res.ok && !pre ? { outcome: "unknown" } : undefined,
+        );
         return true;
       }, ctx);
       if (!res.ok) failHttp(502, pre ? "assistant_action_failed" : "assistant_action_unknown", pre ? err : `操作已发出但未确认结果：${err}。请核对后收起。`);
       return { ack: baseAck };
     }
 
-    let preConv: { id: ConversationId } | undefined;
-    let promotedSnap: P.ChatAttachment | undefined;
+    let preConv: { id: ConversationId } | undefined, promotedSnap: P.ChatAttachment | undefined;
     if (input.action === "promote_to_topic") {
       const [snap, st] = await Promise.all([h.harness.snapshot(S.AssistantDoc, ctx), h.harness.snapshot(KuloStateDoc, ctx)]);
-      const item = snap?.items?.find((c) => c.id === input.itemId);
-      const sit = item ? snap?.situations?.[item.situationId] : undefined;
+      const item = snap?.items?.find((c) => c.id === input.itemId), sit = item ? snap?.situations?.[item.situationId] : undefined;
       if (item && !hasLiveTopic(st, item.linkedTopicId ?? sit?.linkedTopicId)) {
         preConv = await h.createDetachedOrchestratorConversation(ctx);
         if (sit?.snapshotRef) promotedSnap = await h.materializeSnapshot?.(sit.snapshotRef, preConv.id as number).catch(() => undefined);
@@ -620,9 +613,7 @@ export class AssistantCoordinator {
     const out = await h.harness.commit(async (tx) => {
       const dup = await checkReceipt(tx, input.intent, false);
       if (dup) return { ack: dup, deduplicated: true };
-      const doc = await tx.doc(S.AssistantDoc);
-      const state = await tx.doc(KuloStateDoc);
-      const now = Date.now();
+      const doc = await tx.doc(S.AssistantDoc), state = await tx.doc(KuloStateDoc), now = Date.now();
       S.ensureAssistantState(doc);
       ensureDefaultRootTopic(state, h.agentName());
       if (input.action === "acknowledge" || input.action === "mute_app") {
@@ -636,8 +627,7 @@ export class AssistantCoordinator {
       const item = doc.items[idx]!;
       if (item.revision !== input.expectedRevision) failHttp(409, "assistant_item_conflict", CONFLICT_MSG);
       const sit = doc.situations[item.situationId];
-      let topicId = item.linkedTopicId ?? sit?.linkedTopicId;
-      let topicsChanged: P.TopicSummary[] | undefined;
+      let topicId = item.linkedTopicId ?? sit?.linkedTopicId, topicsChanged: P.TopicSummary[] | undefined;
       if (!hasLiveTopic(state, topicId)) {
         if (!preConv) failHttp(409, "topic_init_required", "未能初始化议题会话。");
         const convId = preConv.id as number;
@@ -651,8 +641,7 @@ export class AssistantCoordinator {
         const intro = `**${item.title}**（来源：${item.sourceLabel}${item.envName ? ` · ${item.envName}` : ""}）\n\n${item.summary}`;
         const parts: P.MessagePart[] = [{ partId: `promote:${item.id}:${now}`, type: "markdown", text: intro }];
         if (promotedSnap) {
-          const grants = await tx.doc(ChatAttachmentGrantsDoc);
-          const scopes = grants.byAsset[promotedSnap.id] ?? [];
+          const grants = await tx.doc(ChatAttachmentGrantsDoc), scopes = grants.byAsset[promotedSnap.id] ?? [];
           if (!scopes.includes(`conversation:${convId}`)) grants.byAsset[promotedSnap.id] = [...scopes, `conversation:${convId}`];
           parts.push({ partId: `promote-img:${item.id}:${now}`, type: "image", assetId: promotedSnap.id, asset: S.plainJson(promotedSnap) });
         }

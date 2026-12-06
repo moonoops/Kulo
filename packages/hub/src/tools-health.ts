@@ -71,6 +71,25 @@ export const isMainHealthChat = async (api: Parameters<typeof isMainOrchestrator
   const { allowed, isSettings } = await isMainOrchestratorApi(api, context);
   return allowed && !isSettings;
 };
+export function healthAfterToolBase(
+  reply: { isError?: boolean; details?: unknown; diagnostics?: ReadonlyArray<{ code?: string }> },
+  invalidErr: () => ToolExecutionResult,
+) {
+  if (reply.isError) return reply.diagnostics?.some((d) => d.code === "invalid_arguments") ? invalidErr() : undefined;
+  const r = reply.details;
+  return isRecord(r) && r.dataSource === HEALTH_TOOL_PRIVACY.dataSource ? r : undefined;
+}
+export function mapHealthToolReplay(
+  messages: readonly Message[], start: number, toolName: string, convId: number,
+  onMatch: (msg: Extract<Message, { role: "toolResult" }>, details: Record<string, unknown>) => Message,
+): Message[] {
+  return messages.map((msg, i) => {
+    if (i < start || msg.role !== "toolResult" || msg.toolName !== toolName || msg.isError) return msg;
+    const d = msg.details;
+    if (!isRecord(d) || d.dataSource !== HEALTH_TOOL_PRIVACY.dataSource || d.conversationId !== convId) return msg;
+    return onMatch(msg, d);
+  });
+}
 const mainChatOnly = () => healthErr("main_chat_required", "Apple Health is available in the main chat.");
 
 function boundedRead<T extends { coverage: unknown }>(data: T) {
@@ -150,11 +169,14 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
       hook(ToolTask, {
         afterTool: (call, reply, api) => {
           if (call.name !== TOOL_NAME) return;
-          if (reply.isError) return reply.diagnostics?.some((d) => d.code === "invalid_arguments") ? healthErr("invalid_health_query") : undefined;
-          const r = reply.details;
-          if (!isRecord(r) || r.dataSource !== HEALTH_TOOL_PRIVACY.dataSource) return;
+          const r = healthAfterToolBase(reply, () => healthErr("invalid_health_query"));
+          if (!r || !("mode" in r)) return r as ToolExecutionResult | undefined;
           return {
-            output: [], details: { ...HEALTH_TOOL_PRIVACY, mode: "read", conversationId: Number(api.conversationId), ...(typeof r.clearEpoch === "number" ? { clearEpoch: r.clearEpoch } : {}) },
+            output: [],
+            details: {
+              ...HEALTH_TOOL_PRIVACY, mode: "read", conversationId: Number(api.conversationId),
+              ...(typeof r.clearEpoch === "number" ? { clearEpoch: r.clearEpoch } : {}),
+            },
           };
         },
       }),
@@ -172,14 +194,9 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
           if (!queries.size) return;
           const ok = await isMainHealthChat(api, context);
           return {
-            messages: messages.map((msg, i) => {
-              if (i < start || msg.role !== "toolResult" || msg.toolName !== TOOL_NAME || msg.isError) return msg;
-              const r = msg.details;
-              if (!isRecord(r) || r.dataSource !== HEALTH_TOOL_PRIVACY.dataSource || r.mode === "write" || r.conversationId !== Number(api.conversationId)) {
-                return msg;
-              }
+            messages: mapHealthToolReplay(messages, start, TOOL_NAME, Number(api.conversationId), (msg, r) => {
               const args = queries.get(msg.toolCallId);
-              if (!args || (r.clearEpoch !== undefined && typeof r.clearEpoch !== "number")) return msg;
+              if (r.mode === "write" || !args || (r.clearEpoch !== undefined && typeof r.clearEpoch !== "number")) return msg;
               const res = ok
                 ? executeQuery(getHealth(), args, (r.clearEpoch as number | undefined) ?? (r.mode === "read" ? null : 0))
                 : mainChatOnly();

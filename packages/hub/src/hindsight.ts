@@ -9,6 +9,7 @@ import type { HindsightEndpointStatus, HindsightMemoryConfig, HindsightProbeResu
 import { isKuloHttpError } from "./core/errors.js";
 import { hubFetch } from "./core/http-client.js";
 import { compact, isRecord, readNonEmptyString } from "./core/validation.js";
+import { parseHttpUrl } from "./memory-llm-bridge.js";
 
 export const OFFICIAL_HINDSIGHT_TOOLS = [
   "hindsight_retain", "hindsight_recall", "hindsight_reflect",
@@ -35,7 +36,10 @@ export interface HindsightDiagnostic {
   status?: number; retryable: boolean;
 }
 export class HindsightAccessError extends Error {
-  constructor(readonly diagnostic: HindsightDiagnostic) { super(`Hindsight ${diagnostic.code}`); this.name = "HindsightAccessError"; }
+  constructor(readonly diagnostic: HindsightDiagnostic) {
+    super(`Hindsight ${diagnostic.code}`);
+    this.name = "HindsightAccessError";
+  }
 }
 
 function fail(code: HindsightDiagnosticCode, stage: HindsightDiagnostic["stage"], status?: number): never {
@@ -55,7 +59,9 @@ const BANK_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const RECALL_FORBIDDEN_TAG_RE = /^(?:session|ticket|project|run|role|provenance|verification|application|evidence):/i;
 const RETAIN_FORBIDDEN_TAG_RE = /^(?:session|ticket|project|run|role|provenance|verification|application|evidence|source|harness):/i;
 const VALID_OP_STATUSES = new Set(["pending", "processing", "completed", "failed", "cancelled", "not_found"]);
-const CREDIT = 'When recalled memory informs your answer, cite its source in the active conversation language (e.g. "> 🧠 **From Hindsight Memory (<page or topic>)** — <key fact>"); ignore irrelevant items silently. Historical memory is not live source-code truth—verify implementation details against current files.';
+const CREDIT =
+  'When recalled memory informs your answer, cite its source in the active conversation language (e.g. "> 🧠 **From Hindsight Memory (<page or topic>)** — <key fact>"); '
+  + "ignore irrelevant items silently. Historical memory is not live source-code truth—verify implementation details against current files.";
 
 export const isSafeMemoryText = (text: string) => !text.includes("\0") && !SECRET_PATTERNS.some((p) => p.test(text));
 export const memoryProjectTag = (c: Pick<MemoryCallerContext, "projectId">) => `project:${c.projectId || "unassigned"}`;
@@ -128,9 +134,7 @@ function memoryToken(cfg: HindsightMemoryConfig, role: "router" | "worker", bank
 }
 
 async function fetchMem(ep: string, token: string, pathSuffix: string, opts: FetchOpts = {}): Promise<Response> {
-  let u: URL;
-  try { u = new URL(ep); } catch { fail("INVALID_ARGUMENTS", "configuration"); }
-  if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash) fail("INVALID_ARGUMENTS", "configuration");
+  parseHttpUrl(ep, () => fail("INVALID_ARGUMENTS", "configuration"));
   if (opts.signal?.aborted) fail("ABORTED", "request");
   try {
     return await hubFetch(`${ep}${pathSuffix}`, {
@@ -162,6 +166,15 @@ function checkStatus(res: Response): void {
   if (res.status === 401 || res.status === 403) fail("AUTH", "response", res.status);
   if (res.status === 429) fail("RATE_LIMITED", "response", 429);
   if (!res.ok) fail(res.status === 404 ? "NOT_FOUND" : "UPSTREAM", "response", res.status);
+}
+async function ensureOk(res: Response, isoFallback = false): Promise<void> {
+  if (res.ok) return;
+  await res.body?.cancel();
+  if (isoFallback) {
+    if (res.status === 429 || res.status >= 500) checkStatus(res);
+    fail(res.status === 401 || res.status === 403 ? "AUTH" : "ISOLATION_UNVERIFIED", "authorization", res.status);
+  }
+  checkStatus(res);
 }
 
 async function assertProbe(
@@ -209,11 +222,7 @@ async function verifyPolicy(cfg: HindsightMemoryConfig, ep: string, role: "route
   }
   const token = memoryToken(cfg, role), isRouter = role === "router";
   const access = await fetchMem(ep, token, "/v1/kulo/access", { signal, timeoutMs: 5_000 });
-  if (!access.ok) {
-    await access.body?.cancel();
-    if (access.status === 429 || access.status >= 500) checkStatus(access);
-    fail(access.status === 401 || access.status === 403 ? "AUTH" : "ISOLATION_UNVERIFIED", "authorization", access.status);
-  }
+  await ensureOk(access, true);
   const p = (await responseJson(access, signal)) as Partial<AccessPolicy> | null;
   const priv = p?.banks?.private, shared = p?.banks?.shared;
   if (p?.policyVersion !== 1 || p.role !== role
@@ -248,8 +257,11 @@ async function fetchHindsightJson(
       await ensurePolicy(cfg, endpoint, role, opts.signal);
       const bank: MemoryBank = pathSuffix.startsWith(bankPath(cfg.banks.shared, "")) ? "shared" : "private";
       const res = await fetchMem(endpoint, memoryToken(cfg, role, bank), pathSuffix, { ...opts, method });
-      if (res.status === 404 && opts.tolerate404) { await res.body?.cancel(); return { status: 404, data: null, endpoint }; }
-      if (!res.ok) { await res.body?.cancel(); checkStatus(res); }
+      if (res.status === 404 && opts.tolerate404) {
+        await res.body?.cancel();
+        return { status: 404, data: null, endpoint };
+      }
+      if (!res.ok) await ensureOk(res);
       return { status: res.status, data: res.status === 204 ? {} : await responseJson(res, opts.signal), endpoint };
     } catch (err) {
       if (!(err instanceof HindsightAccessError) || !err.diagnostic.retryable) throw err;
@@ -274,14 +286,17 @@ export async function probeHindsightConnection(cfg: HindsightMemoryConfig, signa
         await assertProbe(endpoint, memoryToken(cfg, role, bank), bankPath(cfg.banks[bank], "documents?limit=1"), "allowed", { signal });
       }
       const verRes = await fetchMem(endpoint, memoryToken(cfg, "router"), "/v1/version", { signal, timeoutMs: 5_000 });
-      if (!verRes.ok) { await verRes.body?.cancel(); checkStatus(verRes); }
+      await ensureOk(verRes);
       const d = (await responseJson(verRes, signal)) as { api_version?: string; version?: string };
       const detected = d.api_version ?? d.version ?? "ok";
       endpoints.push(compact({
         endpoint, status: "healthy" as const, version: detected, latencyMs: Date.now() - t0,
         isolationVerified: !privOnly, detail: privOnly ? "主脑私库可用；Worker 共享记忆未启用" : undefined,
       }));
-      if (!activeEndpoint) { activeEndpoint = endpoint; version = detected; }
+      if (!activeEndpoint) {
+        activeEndpoint = endpoint;
+        version = detected;
+      }
     } catch (err) {
       if (signal?.aborted) fail("ABORTED", "request");
       const code = err instanceof HindsightAccessError ? err.diagnostic.code : "INVALID_RESPONSE";
@@ -521,13 +536,11 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
     write: true,
     run: async (ctx) => {
       const name = reqStr(ctx.args.name, 240), tags = ctx.bank === "shared" ? [memoryProjectTag(ctx.caller)] : [];
-      const c = rec((await ctx.req("POST", "pages", {
-        body: compact({
-          name, source_query: reqStr(ctx.args.source_query, 4000), parent_id: readNonEmptyString(ctx.args.parent_id),
-          tags: tags.length ? tags : undefined, max_tokens: clampPageTok(ctx.args.max_tokens),
-        }),
-      })).data);
-      const page_id = (c.page_id ?? c.id) as string | undefined;
+      const body = compact({
+        name, source_query: reqStr(ctx.args.source_query, 4000), parent_id: readNonEmptyString(ctx.args.parent_id),
+        tags: tags.length ? tags : undefined, max_tokens: clampPageTok(ctx.args.max_tokens),
+      });
+      const c = rec((await ctx.req("POST", "pages", { body })).data), page_id = (c.page_id ?? c.id) as string | undefined;
       if (!page_id) fail("INVALID_RESPONSE", "response");
       return pretty({ page_id, name: (c.name as string | undefined) ?? name, bank: ctx.bank, tags });
     },
@@ -535,13 +548,11 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
   hindsight_update_page_node: {
     write: true,
     run: async (ctx) => {
-      const nodeId = reqSlug(ctx.args.node_id, ["export"]), id = enc(nodeId);
-      const page = rec((await ctx.req("GET", `pages/${id}`)).data);
+      const nodeId = reqSlug(ctx.args.node_id, ["export"]), id = enc(nodeId), page = rec((await ctx.req("GET", `pages/${id}`)).data);
       ctx.assertSharedTag(page);
       const body: Record<string, unknown> = compact({
         name: readNonEmptyString(ctx.args.name), source_query: readNonEmptyString(ctx.args.source_query),
-        parent_id: ctx.args.parent_id !== undefined
-          ? (ctx.args.parent_id === null || ctx.args.parent_id === "" ? null : String(ctx.args.parent_id).trim()) : undefined,
+        parent_id: ctx.args.parent_id !== undefined ? (ctx.args.parent_id === null || ctx.args.parent_id === "" ? null : String(ctx.args.parent_id).trim()) : undefined,
         max_tokens: ctx.args.max_tokens !== undefined ? clampPageTok(ctx.args.max_tokens) : undefined,
       });
       if (!Object.keys(body).length) fail("INVALID_ARGUMENTS", "validation");
@@ -553,15 +564,9 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
     run: async (ctx) => {
       const { status, data } = await ctx.req("GET", `mental-models${tagQs(projFilter(ctx.caller, ctx.bank))}`, { tolerate404: true });
       if (status === 404) return pretty({ items: [] });
-      const raw = Array.isArray((data as { items?: unknown[] })?.items)
-        ? (data as { items: Array<Record<string, unknown>> }).items
-        : Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
-      const vis = ctx.bank === "shared" && ctx.caller.role === "worker"
-        ? raw.filter((m) => Array.isArray(m.tags) && m.tags.includes(memoryProjectTag(ctx.caller))) : raw;
-      return pretty({ items: vis.map((m) => compact({
-        id: m.id, name: m.name, source_query: m.source_query || undefined,
-        tags: optTags(m.tags), last_refreshed_at: m.last_refreshed_at || undefined,
-      })) });
+      const raw = Array.isArray((data as { items?: unknown[] })?.items) ? (data as { items: Array<Record<string, unknown>> }).items : Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+      const vis = ctx.bank === "shared" && ctx.caller.role === "worker" ? raw.filter((m) => Array.isArray(m.tags) && m.tags.includes(memoryProjectTag(ctx.caller))) : raw;
+      return pretty({ items: vis.map((m) => compact({ id: m.id, name: m.name, source_query: m.source_query || undefined, tags: optTags(m.tags), last_refreshed_at: m.last_refreshed_at || undefined })) });
     },
   },
   hindsight_get_mental_model: {
@@ -569,41 +574,40 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
       const m = rec((await ctx.req("GET", `mental-models/${enc(reqSlug(ctx.args.mental_model_id, ["export"]))}`)).data);
       ctx.assertSharedTag(m);
       return pretty(compact({
-        id: m.id, name: m.name, source_query: m.source_query || undefined, content: m.content ?? "",
-        tags: optTags(m.tags), last_refreshed_at: m.last_refreshed_at || undefined, crediting: CREDIT,
+        id: m.id, name: m.name, source_query: m.source_query || undefined,
+        content: m.content ?? "", tags: optTags(m.tags), last_refreshed_at: m.last_refreshed_at || undefined, crediting: CREDIT,
       }));
     },
   },
   hindsight_create_mental_model: {
     write: true, privateOnly: true,
-    run: async (ctx) => pretty({ bank: ctx.bank, ...rec((await ctx.req("POST", "mental-models", {
-      body: { name: reqStr(ctx.args.name, 240), source_query: reqStr(ctx.args.source_query, 4000), max_tokens: clampPageTok(ctx.args.max_tokens) },
-    })).data) }),
+    run: async (ctx) => {
+      const body = { name: reqStr(ctx.args.name, 240), source_query: reqStr(ctx.args.source_query, 4000), max_tokens: clampPageTok(ctx.args.max_tokens) };
+      return pretty({ bank: ctx.bank, ...rec((await ctx.req("POST", "mental-models", { body })).data) });
+    },
   },
   hindsight_refresh_mental_model: {
     write: true, privateOnly: true,
     run: async (ctx) => {
       const id = reqSlug(ctx.args.mental_model_id, ["export"]);
-      const { data } = await ctx.req("POST", `mental-models/${enc(id)}/refresh`, { body: ctx.args.mode === "full" ? { mode: "full" } : {} });
-      return pretty({ bank: ctx.bank, mental_model_id: id, ...rec(data) });
+      return pretty({ bank: ctx.bank, mental_model_id: id, ...rec((await ctx.req("POST", `mental-models/${enc(id)}/refresh`, { body: ctx.args.mode === "full" ? { mode: "full" } : {} })).data) });
     },
   },
   hindsight_invalidate_memory: {
     write: true, privateOnly: true,
     run: async (ctx) => {
       const id = reqSlug(ctx.args.memory_id, ["list", "recall", "dry-run-extract", "export"]), reason = reqStr(ctx.args.reason, 1000);
-      const { data } = await ctx.req("PATCH", `memories/${enc(id)}`, { body: { state: "invalidated", reason } });
-      return pretty({ invalidated: true, memory_id: id, bank: ctx.bank, reason, ...rec(data) });
+      return pretty({ invalidated: true, memory_id: id, bank: ctx.bank, reason, ...rec((await ctx.req("PATCH", `memories/${enc(id)}`, { body: { state: "invalidated", reason } })).data) });
     },
   },
   hindsight_reflect: {
     run: async (ctx) => {
       const scoped = (ctx.caller.role === "worker" || ctx.caller.projectId) && ctx.bank === "shared";
-      const { data } = await ctx.req("POST", "reflect", { timeoutMs: 120_000, body: compact({
-        query: reqStr(ctx.args.query),
-        budget: ctx.args.budget === "low" || ctx.args.budget === "mid" ? ctx.args.budget : "high",
+      const body = compact({
+        query: reqStr(ctx.args.query), budget: ctx.args.budget === "low" || ctx.args.budget === "mid" ? ctx.args.budget : "high",
         tags: scoped ? [memoryProjectTag(ctx.caller)] : undefined, tags_match: scoped ? "all_strict" : undefined,
-      }) });
+      });
+      const { data } = await ctx.req("POST", "reflect", { timeoutMs: 120_000, body });
       return pretty({ synthesis: String((data as { text?: string })?.text ?? "").trim(), crediting: CREDIT });
     },
   },

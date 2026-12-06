@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import {
-  GenerationTask, UserEntry, defineDoc, defineExtension, hook,
+  GenerationTask, defineDoc, defineExtension, hook,
   type ConversationId, type EntryRecord, type Harness, type JsonObject, type Tx,
 } from "@earendil-works/pi-durable";
 import {
@@ -18,8 +18,9 @@ import {
   type ExternalMemoryMode, type HindsightMemoryConfig, type MemoryBank, type TicketRecord,
 } from "@kulo/protocol";
 import {
-  MemoryContextEntry, MemoryContextRevocationEntry, extractContentText, extractMemoryContextSourceId,
-  formatBuiltinRecallBlock, isCursorAhead, isMemoryContextMessageText, type MemoryContextEntryData,
+  MemoryContextEntry, MemoryContextRevocationEntry, buildMemoryContextReplace, collectRevokedIds,
+  extractContentText, extractMemoryContextSourceId, extractRawUserQuery, findTrailingUserContribution,
+  formatBuiltinRecallBlock, isCursorAhead, isMemoryContextMessageText, isRealUserEntry,
 } from "./builtin-memory-entries.js";
 import {
   BuiltinMemoryStore, BuiltinMemoryStoreError, isChitchatRecallQuery,
@@ -34,32 +35,14 @@ import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm, type F
 import { KuloProjectsDoc } from "./projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
 import {
-  KuloStateDoc, isLegacyInternalUserEntry, isOrchestratorConversation,
-  isTicketUnfinished, resolveActiveRootConversationId, type KuloDurableState,
+  KuloStateDoc, isOrchestratorConversation, isTicketUnfinished, resolveActiveRootConversationId, type KuloDurableState,
 } from "./state.js";
-import { KuloUserEntry } from "./ui-cards.js";
 import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemoryRecord } from "./working-memory.js";
+
+export { buildMemoryContextReplace, findTrailingUserContribution } from "./builtin-memory-entries.js";
 
 const BG = BACKGROUND_CONTEXT;
 const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512, maxPurges: 128, maxRecalls: 3, recallBudgetMs: 60, recallLimit: 4, emptyCache: 32 };
-export function findTrailingUserContribution(view: { entries: readonly EntryRecord[]; contributions: readonly (readonly Message[])[] } | undefined) {
-  const idx = view ? view.contributions.findLastIndex((c) => c.length > 0) : -1;
-  const messages = idx >= 0 ? view!.contributions[idx] : undefined;
-  return messages?.length && messages.every((m) => m.role === "user") ? { entry: view!.entries[idx]!, messages } : undefined;
-}
-export function buildMemoryContextReplace(
-  baseData: MemoryContextEntryData, memMsg: Message, tail?: { entry: EntryRecord; messages: readonly Message[] },
-) {
-  if (!tail) {
-    return { data: baseData as MemoryContextEntryData & JsonObject, model: [memMsg] };
-  }
-  const messages = [...tail.messages.slice(0, -1), memMsg, tail.messages.at(-1)!];
-  return {
-    data: { ...baseData, targetEntryId: Number(tail.entry.id) } as MemoryContextEntryData & JsonObject,
-    edits: [{ target: tail.entry.id, action: "replace" as const, messages }],
-    messages,
-  };
-}
 
 export class BuiltinMemoryError extends KuloHttpError {
   constructor(status: number, code: string, message: string) {
@@ -112,17 +95,6 @@ export const collectAllConversationIds = (state: Readonly<KuloDurableState> | un
     ...Object.values(state?.tickets ?? {}).map((k) => k.workerConversationId),
   ].filter((id) => Number.isSafeInteger(id) && id > 0)),
 ];
-const isRealUserEntry = (e: EntryRecord): boolean =>
-  KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
-const extractRawUserQuery = (entry: EntryRecord): string =>
-  KuloUserEntry.is(entry) && typeof entry.data?.text === "string"
-    ? entry.data.text.trim()
-    : (entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n")
-        .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
-        .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim()
-        .replace(/^\[(?:回复消息|Replying to)[^\]]*\][\s\S]*?(?:\n\n|$)/i, "")
-        .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim();
-
 async function advanceFloors(tx: Tx, doc: BuiltinMemoryDocState, convIds?: readonly number[]): Promise<void> {
   for (const cid of convIds ?? collectAllConversationIds(await tx.doc(KuloStateDoc))) {
     if (!Number.isSafeInteger(cid) || cid <= 0) continue;
@@ -132,8 +104,6 @@ async function advanceFloors(tx: Tx, doc: BuiltinMemoryDocState, convIds?: reado
     if (latest > prev || !doc.floorCursors[key]) doc.floorCursors[key] = { cutoffEntryId: Math.max(prev, latest) };
   }
 }
-const collectRevokedIds = (entries: readonly EntryRecord[]): Set<string> =>
-  new Set(entries.flatMap((e) => (MemoryContextRevocationEntry.is(e) && Array.isArray(e.data?.revokedSourceIds) ? e.data.revokedSourceIds : [])));
 
 async function revokeBuiltinRecalls(
   h: Harness, filter: { clearEpochBelow?: number; memoryIds?: ReadonlySet<string> }, reason: string, context: Context = BG,
@@ -476,9 +446,7 @@ export class BuiltinMemoryService {
         conversationId: rec.provenance.conversationId, source: "flush" as const, sourceEntryId: rec.provenance.entryId,
         evidenceLevel: rec.evidenceLevel, category, status: rec.status === "resolved" ? ("resolved" as const) : undefined,
         supersedesId: rec.supersedesId || undefined,
-        durability: category === "commitment" || category === "decision" || scopeKind === "global"
-          ? ("permanent" as const)
-          : ("temporary" as const),
+        durability: category === "commitment" || category === "decision" || scopeKind === "global" ? ("permanent" as const) : ("temporary" as const),
         content: safe, clearEpoch: doc.clearTargetEpoch, engineEpoch: doc.engineEpoch, createdAt: rec.updatedAt || now,
       });
       added += 1;
@@ -563,12 +531,14 @@ export class BuiltinMemoryService {
       : this.store.recall(query, { callerRole: "worker", bank: "shared", projectId: ticket.projectId, scopeFilter: "project", limit, now: this.#now() });
   async recallForVoice(input: { conversationId: number; projectId?: string; query: string }, ctx: Context = BG): Promise<{ privateText: string; sharedText: string }> {
     if (!this.isEffectiveActive()) return { privateText: "", sharedText: "" };
-    const priv = await this.#recallScoped(input.query, { callerRole: "router", bank: "private", projectId: input.projectId, conversationId: input.conversationId, limit: 6 }, ctx);
-    const shared = input.projectId && this.isSharedEffectiveActive()
-      ? await this.#recallScoped(input.query, { callerRole: "router", bank: "shared", projectId: input.projectId, scopeFilter: "project", limit: 4 }, ctx) : [];
+    const run = (bank: MemoryBank, extra: { conversationId?: number; scopeFilter?: BuiltinMemoryScopeKind; limit: number }) =>
+      this.#recallScoped(input.query, { callerRole: "router", bank, projectId: input.projectId, ...extra }, ctx);
     const fmt = (hits: readonly BuiltinMemoryRecallHit[]) =>
       hits.map((h) => `- [${new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10)}] ${this.#d.redact(h.content)}`).join("\n");
-    return { privateText: fmt(priv), sharedText: fmt(shared) };
+    return {
+      privateText: fmt(await run("private", { conversationId: input.conversationId, limit: 6 })),
+      sharedText: input.projectId && this.isSharedEffectiveActive() ? fmt(await run("shared", { scopeFilter: "project", limit: 4 })) : "",
+    };
   }
   forgetPrivateTerm = (term: string, ctx: Context = BG): Promise<{ removedRecords: number }> =>
     this.#q.run(async () => {
@@ -684,7 +654,8 @@ export class BuiltinMemoryService {
         const tail = findTrailingUserContribution(view);
         if (!tail || !isRealUserEntry(tail.entry)) return undefined;
         const tailStart = request.messages.length - tail.messages.length;
-        if (tailStart < 0 || !tail.messages.every((m, i) => request.messages[tailStart + i]?.role === m.role && request.messages[tailStart + i]?.timestamp === m.timestamp)) return undefined;
+        if (tailStart < 0 || !tail.messages.every((m, i) =>
+          request.messages[tailStart + i]?.role === m.role && request.messages[tailStart + i]?.timestamp === m.timestamp)) return undefined;
         const convNum = Number(api.conversationId);
         const targetEntryId = Number(tail.entry.id);
         const sourceId = `builtin-router:${convNum}:${targetEntryId}`;

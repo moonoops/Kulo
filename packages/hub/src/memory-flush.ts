@@ -12,6 +12,7 @@ export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
 import { isSafeMemoryText, stripJsonFence } from "./hindsight.js";
+import { DONE } from "./memory-lifecycle.js";
 import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
 import { isContextSyncEntry } from "./task-boards.js";
@@ -40,7 +41,6 @@ export type FlushExtractionParseResult =
 export const MEMORY_FLUSH_TASK_NAME = "kulo.memory-flush";
 export const MEMORY_FLUSH_BATCH_BUDGET_CHARS = 24_000;
 const MAX_BATCHES_PER_STEP = 12, BACKOFF_BASE_MS = 60_000, BACKOFF_MAX_MS = 30 * 60_000;
-const DONE = { status: "terminal" as const, outcome: { status: "completed" as const, result: null } };
 const SKIP_KINDS = new Set<string>([
   SystemEntry.kind, CompactionEntry.kind, MediaRelayEntry.kind, WorkerRelayEntry.kind,
   WorkerWatchdogEntry.kind, WorkerRecoveryEntry.kind, VoiceCallSummaryEntry.kind,
@@ -59,7 +59,8 @@ export function extractEntryTextAndRole(
   let role: FlushedSourceRole | undefined, timestamp = 0;
   const parts: string[] = [], data = isRecord(entry.data) ? entry.data : undefined;
   if (entry.kind === VoiceTranscriptEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
-    role = data.role === "assistant" ? "assistant" : "user"; parts.push(data.text);
+    role = data.role === "assistant" ? "assistant" : "user";
+    parts.push(data.text);
     if (typeof data.createdAt === "number") timestamp = data.createdAt;
   } else if (entry.kind === ContentPublicationEntry.kind && data) {
     role = "assistant";
@@ -68,14 +69,18 @@ export function extractEntryTextAndRole(
     } else if (typeof data.fallbackText === "string" && data.fallbackText.trim()) parts.push(data.fallbackText);
     if (typeof data.createdAt === "number") timestamp = data.createdAt;
   } else if (entry.kind === KuloUserEntry.kind && data && typeof data.text === "string" && data.text.trim()) {
-    role = "user"; parts.push(data.text);
+    role = "user";
+    parts.push(data.text);
   }
   if (!parts.length && Array.isArray(entry.model)) {
     for (const msg of entry.model) {
       if (typeof msg.timestamp === "number" && msg.timestamp > timestamp) timestamp = msg.timestamp;
-      if (msg.role === "user" || msg.role === "assistant") { role ??= msg.role; parts.push(...extractContentText(msg.content)); }
-      else if (msg.role === "toolResult" && !MEMORY_TOOL_ECHO_SKIP_NAMES.has(msg.toolName)) {
-        role ??= "tool_result"; parts.push(...extractContentText(msg.content, `[tool:${msg.toolName}] `));
+      if (msg.role === "user" || msg.role === "assistant") {
+        role ??= msg.role;
+        parts.push(...extractContentText(msg.content));
+      } else if (msg.role === "toolResult" && !MEMORY_TOOL_ECHO_SKIP_NAMES.has(msg.toolName)) {
+        role ??= "tool_result";
+        parts.push(...extractContentText(msg.content, `[tool:${msg.toolName}] `));
       }
     }
   }
@@ -98,17 +103,32 @@ export function buildContinuousFlushBatch(
     const ext = privateIds.has(entryId) ? undefined : extractEntryTextAndRole(entry, redact);
     const offset = entryId === startEntryId ? Math.max(0, startCharOffset) : 0;
     const rem = ext ? (offset > 0 ? ext.text.slice(offset) : ext.text) : "";
-    if (!ext || !rem) { nextEntryId = entryId; nextCharOffset = 0; continue; }
+    if (!ext || !rem) {
+      nextEntryId = entryId;
+      nextCharOffset = 0;
+      continue;
+    }
     const avail = budgetChars - usedChars - 40;
-    if (avail <= 0 && items.length) { hasMoreInSlice = true; break; }
+    if (avail <= 0 && items.length) {
+      hasMoreInSlice = true;
+      break;
+    }
     if (rem.length <= Math.max(256, avail)) {
       items.push({ entryId, role: ext.role, text: rem, timestamp: ext.timestamp, charOffset: offset, isPartial: false });
-      usedChars += rem.length + 40; nextEntryId = entryId; nextCharOffset = 0;
+      usedChars += rem.length + 40;
+      nextEntryId = entryId;
+      nextCharOffset = 0;
     } else {
-      if (items.length) { hasMoreInSlice = true; break; }
+      if (items.length) {
+        hasMoreInSlice = true;
+        break;
+      }
       const chunk = rem.slice(0, Math.max(256, budgetChars - 40));
       items.push({ entryId, role: ext.role, text: chunk, timestamp: ext.timestamp, charOffset: offset, isPartial: true });
-      nextEntryId = entryId; nextCharOffset = offset + chunk.length; hasMoreInSlice = true; break;
+      nextEntryId = entryId;
+      nextCharOffset = offset + chunk.length;
+      hasMoreInSlice = true;
+      break;
     }
   }
   return { items, nextLastFlushedEntryId: nextEntryId, nextLastFlushedCharOffset: nextCharOffset, hasMoreInSlice };
@@ -214,7 +234,8 @@ export const FLUSH_SYSTEM_PROMPT = [
 ].join("\n");
 
 const ARCHIVE_FLUSH_HINT =
-  "Archive note: This main conversation segment is being archived to start a fresh main conversation. Use scope='global' for cross-conversation user preferences, standing rules, or ongoing commitments that should carry over into the fresh main conversation; use scope='local' for thread-only details.";
+  "Archive note: This main conversation segment is being archived to start a fresh main conversation. "
+  + "Use scope='global' for cross-conversation user preferences, standing rules, or ongoing commitments that should carry over into the fresh main conversation; use scope='local' for thread-only details.";
 
 async function hasLiveFlushTask(tx: Tx, convNum: number): Promise<boolean> {
   let cursor: Cursor | undefined;
@@ -226,19 +247,27 @@ async function hasLiveFlushTask(tx: Tx, convNum: number): Promise<boolean> {
   return false;
 }
 
-function clearCoveredPending(cur: ConversationMemoryCursor): void {
+function clearCoveredPending(cur: ConversationMemoryCursor): ConversationMemoryCursor {
   if (cur.pendingTargetMaxEntryId !== undefined && !isCursorAhead(cur.pendingTargetMaxEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-    delete cur.pendingTargetMaxEntryId; delete cur.pendingObservedCompactionHeadId; delete cur.pendingTrigger;
+    delete cur.pendingTargetMaxEntryId;
+    delete cur.pendingObservedCompactionHeadId;
+    delete cur.pendingTrigger;
   }
+  return cur;
 }
 
 function advanceCursor(cur: ConversationMemoryCursor, entryId: number, charOffset: number, observedHead: number, flushedAt?: number): void {
   if (isCursorAhead(entryId, charOffset, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
     cur.lastFlushedEntryId = entryId;
-    if (charOffset > 0) cur.lastFlushedCharOffset = charOffset; else delete cur.lastFlushedCharOffset;
+    if (charOffset > 0) cur.lastFlushedCharOffset = charOffset;
+    else delete cur.lastFlushedCharOffset;
   }
   cur.lastObservedCompactionHeadId = Math.max(cur.lastObservedCompactionHeadId ?? 0, observedHead);
-  if (flushedAt !== undefined) { cur.lastFlushedAt = flushedAt; cur.consecutiveFlushFailures = 0; delete cur.nextFlushEligibleAt; }
+  if (flushedAt !== undefined) {
+    cur.lastFlushedAt = flushedAt;
+    cur.consecutiveFlushFailures = 0;
+    delete cur.nextFlushEligibleAt;
+  }
   clearCoveredPending(cur);
 }
 
@@ -279,7 +308,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         && isCursorAhead(pending, 0, cur.lastFlushedEntryId ?? 0, cur.lastFlushedCharOffset ?? 0)) {
         const nextTrigger = cur.pendingTrigger ?? "compaction", nextHead = cur.pendingObservedCompactionHeadId ?? 0;
         delete cur.pendingObservedCompactionHeadId;
-        if (nextTrigger !== "archive") { delete cur.pendingTargetMaxEntryId; delete cur.pendingTrigger; }
+        if (nextTrigger !== "archive") {
+          delete cur.pendingTargetMaxEntryId;
+          delete cur.pendingTrigger;
+        }
         await spawn(tx, { conversationId: convId, targetMaxEntryId: pending, observedCompactionHeadId: nextHead, trigger: nextTrigger });
       }
     }
@@ -316,56 +348,51 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         const stop = () => runtime.commit(async () => DONE, context);
         const sleep = (until: number, checkpoint = task.state.checkpoint) =>
           runtime.commit(async () => ({ status: "sleeping" as const, until, checkpoint }), context);
-        if (paused()) { await sleep(runtime.now() + 30_000); return; }
+        if (paused()) return sleep(runtime.now() + 30_000);
 
         const h = host.getHarness(), convId = task.input.conversationId, convKey = String(convId);
         const trigger = task.input.trigger ?? "compaction", isIdle = trigger === "idle";
         const finish = (target: number) => runtime.commit((tx) => finishOrHandover(tx, convId, trigger, target, { status: "completed", result: null }), context);
         const patchCursor = (fn: (cur: ConversationMemoryCursor) => ConversationMemoryCursor) =>
           tryCommitWorkingMemory(h, host.redact, (doc) => { doc.cursors[convKey] = fn(doc.cursors[convKey] ?? { lastFlushedEntryId: 0 }); }, context);
-
         const [state, settingsDoc, projects, wmDoc] = await Promise.all([
           h.snapshot(KuloStateDoc, context), h.snapshot(SettingsAssistantDoc, context),
           h.snapshot(KuloProjectsDoc, context), h.snapshot(KuloWorkingMemoryDoc, context),
         ]);
         const liveInfo = resolveLiveTopic(state, convId, settingsDoc, projects);
-        if (!liveInfo) { await stop(); return; }
-        if (isEpochStale(task.input)) { await finish(task.input.targetMaxEntryId); return; }
-
+        if (!liveInfo) return stop();
+        if (isEpochStale(task.input)) return finish(task.input.targetMaxEntryId);
         const cursor = wmDoc?.cursors?.[convKey] ?? { lastFlushedEntryId: 0 };
-        if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) { await sleep(cursor.nextFlushEligibleAt); return; }
+        if (cursor.nextFlushEligibleAt && runtime.now() < cursor.nextFlushEligibleAt) return sleep(cursor.nextFlushEligibleAt);
         const baseFailures = cursor.nextFlushEligibleAt && runtime.now() >= cursor.nextFlushEligibleAt && (cursor.consecutiveFlushFailures ?? 0) >= 6
           ? 0 : (cursor.consecutiveFlushFailures ?? 0);
         const target = isIdle ? task.input.targetMaxEntryId : Math.max(task.input.targetMaxEntryId, cursor.pendingTargetMaxEntryId ?? 0);
-
         let baseId = cursor.lastFlushedEntryId, baseOff = cursor.lastFlushedCharOffset ?? 0;
         if (isIdle) {
           const floor = host.getBuiltinMemoryFloorCursor?.(convId);
           if (floor && isCursorAhead(floor.cutoffEntryId, floor.cutoffCharOffset ?? 0, baseId, baseOff)) {
-            baseId = floor.cutoffEntryId; baseOff = floor.cutoffCharOffset ?? 0;
+            baseId = floor.cutoffEntryId;
+            baseOff = floor.cutoffCharOffset ?? 0;
           }
         }
         const startId = baseOff > 0 ? baseId : baseId + 1;
         if (startId > target) {
-          if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) await patchCursor((c) => { clearCoveredPending(c); return c; });
+          if (!isIdle && cursor.pendingTargetMaxEntryId !== undefined) await patchCursor(clearCoveredPending);
           await finish(target);
           return;
         }
-
         const conv = await h.conversation(convId as ConversationId, context);
-        if (!conv) { await stop(); return; }
+        if (!conv) return stop();
         const page = await conv.entries({ minEntryId: startId as EntryId, maxEntryId: target as EntryId, order: "ascending" }, 100, undefined, context);
         if (!page.items.length) {
           await advanceEmpty(h, convId, trigger, task.input, target, true, context);
           await finish(target);
           return;
         }
-
         const privacy = await transcriptPagePrivacy(conv, page.items, context);
         const active = privacy.openFrom !== undefined && (await h.snapshot(LiveDoc, conv.id, context))?.run !== undefined;
         const settled = active ? page.items.filter((e) => Number(e.id) < privacy.openFrom!) : page.items;
-        if (!settled.length) { await sleep(runtime.now() + 30_000); return; }
-
+        if (!settled.length) return sleep(runtime.now() + 30_000);
         const batch = buildContinuousFlushBatch(settled, startId, baseOff, budget, host.redact, privacy.privateIds);
         if (!batch.items.length) {
           await advanceEmpty(h, convId, trigger, task.input, batch.nextLastFlushedEntryId, false, context);
@@ -374,7 +401,6 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           } else await finish(target);
           return;
         }
-
         const cap = host.isPersonalityCapped();
         if (cap.capped && (await host.willUseCloudModel())) {
           const deferUntil = cap.resetAt && cap.resetAt > runtime.now() ? cap.resetAt : runtime.now() + 15 * 60_000;
@@ -382,7 +408,6 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           await sleep(deferUntil);
           return;
         }
-
         const existing = [
           ...(wmDoc?.buckets?.global ?? []),
           ...(liveInfo.topic.projectId ? wmDoc?.buckets?.[`project:${liveInfo.topic.projectId}`] ?? [] : []),
@@ -390,7 +415,6 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
         ].filter((r) => r.status === "active").slice(0, 20).map((r) => `- id=${r.id} [${r.category}] ${r.summary}`).join("\n");
         const segText = batch.items.map((i) => `[entry#${i.entryId} role=${i.role}${i.isPartial ? ` offset=${i.charOffset}` : ""}]\n${i.text}`).join("\n\n---\n\n");
         const userContent = [existing ? `Existing active records (cite supersedesId if corrected/resolved):\n${existing}\n` : "", `Transcript segment to extract from:\n${segText}`].filter(Boolean).join("\n");
-
         const recordFailure = async (errorCode?: unknown) => {
           const failures = baseFailures + 1;
           const deferMs = errorCode === "ambient_cloud_fallback_disallowed" && cap.resetAt && cap.resetAt > runtime.now()
@@ -399,7 +423,6 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           await patchCursor((c) => ({ ...c, consecutiveFlushFailures: failures, nextFlushEligibleAt: until }));
           await (failures >= 6 ? stop() : sleep(until));
         };
-
         let rawJson: string;
         try {
           rawJson = await host.completeZeroToolJson({
@@ -411,69 +434,54 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
           await recordFailure(typeof err === "object" && err !== null && "code" in err ? (err as { code?: unknown }).code : undefined);
           return;
         }
-
-        const [liveState, liveProjects, personalityDoc] = await Promise.all([
-          h.snapshot(KuloStateDoc, context), h.snapshot(KuloProjectsDoc, context), h.snapshot(PersonalityDoc, context),
-        ]);
+        const [liveState, liveProjects, personalityDoc] = await Promise.all([h.snapshot(KuloStateDoc, context), h.snapshot(KuloProjectsDoc, context), h.snapshot(PersonalityDoc, context)]);
         const liveNow = resolveLiveTopic(liveState, convId, settingsDoc, liveProjects);
-        if (!liveNow) { await stop(); return; }
-
+        if (!liveNow) return stop();
         const parsed = parseFlushExtraction({
           rawJson, batch: batch.items, conversationId: convId, topicId: liveNow.topicId,
-          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact,
-          forgottenTerms: personalityDoc?.forgottenTerms, now: now(),
+          projectId: liveNow.topic.projectId ?? undefined, redact: host.redact, forgottenTerms: personalityDoc?.forgottenTerms, now: now(),
         });
-        if (!parsed.ok) { await recordFailure(parsed.reason); return; }
+        if (!parsed.ok) return recordFailure(parsed.reason);
         const verified = parsed.records;
-        if (isEpochStale(task.input)) { await finish(target); return; }
-
+        if (isEpochStale(task.input)) return finish(target);
         const committed: WorkingMemoryRecord[] = [];
         let aborted = false, effTopic = liveNow.topic, activeRootId = resolveActiveRootConversationId(liveState);
-
-        await commitWorkingMemory(
-          h, host.redact,
-          (doc) => {
+        await commitWorkingMemory(h, host.redact, (doc) => {
+          for (const rec of verified) {
+            if (isIdle && rec.evidenceLevel !== "user_decision" && rec.bucketId !== "global") continue;
+            const res = upsertWorkingMemoryRecord(doc, rec);
+            if (res.inserted) committed.push(res.record);
+          }
+          const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
+          if (!isIdle) advanceCursor(cur, batch.nextLastFlushedEntryId, batch.nextLastFlushedCharOffset, task.input.observedCompactionHeadId, now());
+          else Object.assign(cur, { consecutiveFlushFailures: 0, nextFlushEligibleAt: undefined });
+          doc.cursors[convKey] = cur;
+        }, context, async (tx) => {
+          await host.onFlushCommitInTx?.(tx, compact({
+            conversationId: convId, trigger, verifiedRecords: verified, forgottenTerms: personalityDoc?.forgottenTerms ?? [],
+            expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
+            advanceIdleFloorEntryId: isIdle ? batch.nextLastFlushedEntryId : undefined,
+            advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,
+          }));
+        }, async (tx) => {
+          const txState = await tx.doc(KuloStateDoc), txLive = resolveLiveTopic(txState, convId);
+          if (!txLive) return !(aborted = true);
+          if (txLive.topicId !== liveNow.topicId) {
             for (const rec of verified) {
-              if (isIdle && rec.evidenceLevel !== "user_decision" && rec.bucketId !== "global") continue;
-              const res = upsertWorkingMemoryRecord(doc, rec);
-              if (res.inserted) committed.push(res.record);
+              rec.provenance.topicId = txLive.topicId;
+              if (rec.bucketId === `topic:${liveNow.topicId}`) rec.bucketId = `topic:${txLive.topicId}`;
             }
-            const cur = doc.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-            if (!isIdle) advanceCursor(cur, batch.nextLastFlushedEntryId, batch.nextLastFlushedCharOffset, task.input.observedCompactionHeadId, now());
-            else { cur.consecutiveFlushFailures = 0; delete cur.nextFlushEligibleAt; }
-            doc.cursors[convKey] = cur;
-          },
-          context,
-          async (tx) => {
-            await host.onFlushCommitInTx?.(tx, compact({
-              conversationId: convId, trigger, verifiedRecords: verified, forgottenTerms: personalityDoc?.forgottenTerms ?? [],
-              expectedClearEpoch: task.input.expectedClearEpoch, expectedEngineEpoch: task.input.expectedEngineEpoch,
-              advanceIdleFloorEntryId: isIdle ? batch.nextLastFlushedEntryId : undefined,
-              advanceIdleFloorCharOffset: isIdle ? batch.nextLastFlushedCharOffset : undefined,
-            }));
-          },
-          async (tx) => {
-            const txState = await tx.doc(KuloStateDoc), txLive = resolveLiveTopic(txState, convId);
-            if (!txLive) { aborted = true; return false; }
-            if (txLive.topicId !== liveNow.topicId) {
-              for (const rec of verified) {
-                rec.provenance.topicId = txLive.topicId;
-                if (rec.bucketId === `topic:${liveNow.topicId}`) rec.bucketId = `topic:${txLive.topicId}`;
-              }
-              effTopic = txLive.topic;
-            }
-            activeRootId = resolveActiveRootConversationId(txState);
-            return true;
-          },
-        );
-        if (aborted) { await stop(); return; }
-
+            effTopic = txLive.topic;
+          }
+          activeRootId = resolveActiveRootConversationId(txState);
+          return true;
+        });
+        if (aborted) return stop();
         if (committed.length && host.onRecordsCommitted) await host.onRecordsCommitted(committed, context).catch(() => {});
         if (host.onFlushCommitted) await host.onFlushCommitted(context).catch(() => {});
         if (committed.length && host.onActiveRootMemoryUpdated && (effTopic.archivedFromRoot || committed.some((r) => r.bucketId === "global"))) {
           await host.onActiveRootMemoryUpdated(activeRootId, context).catch(() => {});
         }
-
         const more = batch.hasMoreInSlice || Boolean(page.next) || (batch.nextLastFlushedCharOffset === 0 && batch.nextLastFlushedEntryId < target);
         const done = task.state.checkpoint.batchesDone + 1;
         if (more) await sleep(runtime.now() + (done < MAX_BATCHES_PER_STEP ? 150 : 5_000), { phase: "flush", batchesDone: done < MAX_BATCHES_PER_STEP ? done : 0 });
@@ -489,50 +497,55 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
     if (inFlight.has(convNum)) return fallback;
     inFlight.add(convNum);
     try { return await fn(); }
-    catch (err) { if (warnLabel) console.warn(warnLabel, err); return fallback; }
-    finally { inFlight.delete(convNum); }
+    catch (err) {
+      if (warnLabel) console.warn(warnLabel, err);
+      return fallback;
+    } finally {
+      inFlight.delete(convNum);
+    }
   };
+
+  const scheduleTopicFlush = (
+    convNum: number, targetMaxEntryId: number, observedHead: number,
+    trigger: "compaction" | "archive", context: Context,
+  ): Promise<MainArchiveFlushStatus> =>
+    host.getHarness().commit(async (tx) => {
+      if (!resolveLiveTopic(await tx.doc(KuloStateDoc), convNum, await tx.doc(SettingsAssistantDoc))) return "skipped" as MainArchiveFlushStatus;
+      const wm = await tx.doc(KuloWorkingMemoryDoc), key = String(convNum), cur = wm.cursors[key] ?? { lastFlushedEntryId: 0 };
+      if (!isCursorAhead(targetMaxEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
+        if (trigger === "archive") wm.cursors[key] = clearCoveredPending(cur);
+        return "already_up_to_date" as MainArchiveFlushStatus;
+      }
+      const live = await hasLiveFlushTask(tx, convNum);
+      if (trigger === "archive" || live) {
+        cur.pendingTargetMaxEntryId = Math.max(cur.pendingTargetMaxEntryId ?? 0, targetMaxEntryId);
+        if (trigger === "archive") cur.pendingTrigger = "archive";
+        else cur.pendingObservedCompactionHeadId = Math.max(cur.pendingObservedCompactionHeadId ?? 0, observedHead);
+        wm.cursors[key] = cur;
+        if (live) return "merged_pending" as MainArchiveFlushStatus;
+      }
+      await spawn(tx, {
+        conversationId: convNum, targetMaxEntryId: trigger === "archive" ? cur.pendingTargetMaxEntryId! : targetMaxEntryId,
+        observedCompactionHeadId: observedHead, trigger,
+      });
+      return "scheduled" as MainArchiveFlushStatus;
+    }, context);
 
   const scheduleForCompaction = (conversationId: ConversationId, firstKept: number, observedHead: number, context: Context = BACKGROUND_CONTEXT): Promise<boolean> => {
     const convNum = Number(conversationId);
     if (paused() || !Number.isSafeInteger(convNum) || convNum < 1 || !Number.isSafeInteger(firstKept) || firstKept <= 1 || !Number.isSafeInteger(observedHead)) return Promise.resolve(false);
     return guardSchedule(convNum, false, "[KuloMemoryFlush] Failed to schedule memory flush", async () => {
-      const targetMaxEntryId = firstKept - 1, convKey = String(convNum);
-      let scheduled = false;
-      await host.getHarness().commit(async (tx) => {
-        if (!resolveLiveTopic(await tx.doc(KuloStateDoc), convNum, await tx.doc(SettingsAssistantDoc))) return;
-        const wm = await tx.doc(KuloWorkingMemoryDoc), cur = wm.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-        if (!isCursorAhead(targetMaxEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) return;
-        if (await hasLiveFlushTask(tx, convNum)) {
-          cur.pendingTargetMaxEntryId = Math.max(cur.pendingTargetMaxEntryId ?? 0, targetMaxEntryId);
-          cur.pendingObservedCompactionHeadId = Math.max(cur.pendingObservedCompactionHeadId ?? 0, observedHead);
-          wm.cursors[convKey] = cur;
-        } else await spawn(tx, { conversationId: convNum, targetMaxEntryId, observedCompactionHeadId: observedHead, trigger: "compaction" });
-        scheduled = true;
-      }, context);
-      return scheduled;
+      const s = await scheduleTopicFlush(convNum, firstKept - 1, observedHead, "compaction", context);
+      return s === "scheduled" || s === "merged_pending";
     });
   };
 
-  const scheduleForArchive = async (conversationId: number, tailEntryId: number, context: Context = BACKGROUND_CONTEXT): Promise<MainArchiveFlushStatus> => {
-    if (paused() || !Number.isSafeInteger(conversationId) || conversationId < 1 || !Number.isSafeInteger(tailEntryId) || tailEntryId < 1) return "skipped";
-    try {
-      const convKey = String(conversationId);
-      let status: MainArchiveFlushStatus = "skipped";
-      await host.getHarness().commit(async (tx) => {
-        if (!resolveLiveTopic(await tx.doc(KuloStateDoc), conversationId, await tx.doc(SettingsAssistantDoc))) return;
-        const wm = await tx.doc(KuloWorkingMemoryDoc), cur = wm.cursors[convKey] ?? { lastFlushedEntryId: 0 };
-        if (!isCursorAhead(tailEntryId, 0, cur.lastFlushedEntryId, cur.lastFlushedCharOffset ?? 0)) {
-          clearCoveredPending(cur); wm.cursors[convKey] = cur; status = "already_up_to_date"; return;
-        }
-        cur.pendingTargetMaxEntryId = Math.max(cur.pendingTargetMaxEntryId ?? 0, tailEntryId);
-        cur.pendingTrigger = "archive"; wm.cursors[convKey] = cur;
-        if (await hasLiveFlushTask(tx, conversationId)) { status = "merged_pending"; return; }
-        await spawn(tx, { conversationId, targetMaxEntryId: cur.pendingTargetMaxEntryId, observedCompactionHeadId: 0, trigger: "archive" });
-        status = "scheduled";
-      }, context);
-      return status;
-    } catch (err) { console.warn("[KuloMemoryFlush] Failed to schedule archive flush", err); return "skipped"; }
+  const scheduleForArchive = (conversationId: number, tailEntryId: number, context: Context = BACKGROUND_CONTEXT): Promise<MainArchiveFlushStatus> => {
+    if (paused() || !Number.isSafeInteger(conversationId) || conversationId < 1 || !Number.isSafeInteger(tailEntryId) || tailEntryId < 1) {
+      return Promise.resolve("skipped");
+    }
+    return guardSchedule(conversationId, "skipped", "[KuloMemoryFlush] Failed to schedule archive flush",
+      () => scheduleTopicFlush(conversationId, tailEntryId, 0, "archive", context));
   };
 
   const recoverPendingArchiveFlushes = async (context: Context = BACKGROUND_CONTEXT): Promise<number> => {
@@ -555,7 +568,10 @@ export function createMemoryFlushExtension(host: MemoryFlushHost) {
       let scheduled = false;
       await host.getHarness().commit(async (tx) => {
         if (await hasLiveFlushTask(tx, convNum)) return;
-        await spawn(tx, { conversationId: convNum, targetMaxEntryId: input.headEntryId, observedCompactionHeadId: 0, trigger: "idle", expectedClearEpoch: input.clearEpoch, expectedEngineEpoch: input.engineEpoch });
+        await spawn(tx, {
+          conversationId: convNum, targetMaxEntryId: input.headEntryId, observedCompactionHeadId: 0,
+          trigger: "idle", expectedClearEpoch: input.clearEpoch, expectedEngineEpoch: input.engineEpoch,
+        });
         scheduled = true;
       }, context);
       return scheduled;

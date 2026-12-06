@@ -1,4 +1,5 @@
 import { AssistantEntry, LiveDoc, ToolTask, UserEntry, hook, type EntryRecord } from "@earendil-works/pi-durable";
+import { isHealthAppId, isLarkAppId, isSparkAppId } from "./assistant-state.js";
 import { asRecord, readNonEmptyString } from "./core/validation.js";
 import { isActiveSettingsConversation, SettingsAssistantDoc } from "./settings-doc.js";
 import { CoordinatorEventEntry, isOrchestratorConversation, KuloStateDoc, type CoordinatorEventEntryData } from "./state.js";
@@ -49,26 +50,37 @@ export function findReplyWakeAttribution(
   for (let i = entriesAsc.length - 1; i >= 0; i--) {
     const e = entriesAsc[i]!, id = Number(e.id);
     if (id > upToEntryId) continue;
-    if (isNonToolCallAssistantEntry(e)) { if (!seenStart && id === upToEntryId) { seenStart = true; continue; } break; }
-    if (UserEntry.is(e) || e.kind === "kulo.user") { seenUser = true; continue; }
+    if (isNonToolCallAssistantEntry(e)) {
+      if (!seenStart && id === upToEntryId) {
+        seenStart = true;
+        continue;
+      }
+      break;
+    }
+    if (UserEntry.is(e) || e.kind === "kulo.user") {
+      seenUser = true;
+      continue;
+    }
     if (isGuardedAutonomousWakeEntry(e)) return { wake: { wakeEntryId: id, data: e.data }, hasNewerUserInput: seenUser };
   }
   return null;
 }
 
 export function readOnlyToolsForWakeSource(sourceApp: string): string[] {
-  const n = sourceApp.trim().toLowerCase();
-  if (n === "apple-health" || n === "com.apple.health") return ["kulo_apple_health", "kulo_ui_diagram"];
+  if (isHealthAppId(sourceApp)) return ["kulo_apple_health", "kulo_ui_diagram"];
   const tools = ["kulo_assistant_digests", "kulo_assistant_event_read"];
-  if (n.startsWith("lark:") || n === "com.electron.lark" || n === "com.bytedance.feishu" || n === "com.bytedance.lark") tools.push("kulo_lark_bridge");
-  else if (n === "com.readdle.sparkdesktop" || n === "com.readdle.sparkdesktop.appstore") tools.push("kulo_spark_mail");
-  else if (n === "home-assistant") tools.push("kulo_home_assistant");
+  if (isLarkAppId(sourceApp)) tools.push("kulo_lark_bridge");
+  else if (isSparkAppId(sourceApp)) tools.push("kulo_spark_mail");
+  else if (sourceApp.trim().toLowerCase() === "home-assistant") tools.push("kulo_home_assistant");
   return tools;
 }
 
 export function setBounded<K, V>(map: Map<K, V>, key: K, val: V, limit: number) {
   map.set(key, val);
-  if (map.size > limit) { const k = map.keys().next().value; if (k !== undefined) map.delete(k); }
+  if (map.size > limit) {
+    const k = map.keys().next().value;
+    if (k !== undefined) map.delete(k);
+  }
 }
 
 export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps = {}) {
@@ -87,7 +99,10 @@ export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps =
         for (let cursor = undefined as Awaited<ReturnType<typeof api.entries>>["next"]; ; ) {
           const page = await api.entries({ order: "descending" }, 80, cursor, ctx);
           const found = findActiveProactiveWakeInDescending(page.items);
-          if (found && isHealthAutonomousWake(found.data)) { wake = found; break; }
+          if (found && isHealthAutonomousWake(found.data)) {
+            wake = found;
+            break;
+          }
           wake ??= found;
           if (!page.next || page.items.some(isNonToolCallAssistantEntry)) break;
           cursor = page.next;
@@ -99,7 +114,8 @@ export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps =
       const tool = call.name, args = asRecord(call.arguments) ?? {};
       const wakeKey = wake.data.wakeId ?? `entry:${wake.wakeEntryId}`;
       if (isHealthAutonomousWake(wake.data)) {
-        if (tool === "tool_search" || tool === "kulo_apple_health" || tool === "kulo_ui_diagram" || (tool === "kulo_assistant_watch" && args.action === "list")) return;
+        if (tool === "tool_search" || tool === "kulo_apple_health" || tool === "kulo_ui_diagram"
+          || (tool === "kulo_assistant_watch" && args.action === "list")) return;
         return { block: `健康自主跟进回合仅放行健康查询、图表、列出关注规则及查找工具，已拦截 '${tool}'。` };
       }
       if (ALWAYS_ALLOWED.has(tool)) return;
@@ -111,14 +127,17 @@ export function createProactiveWakeBeforeToolHook(deps: ProactiveWakeGuardDeps =
 
       const action = typeof args.action === "string" ? args.action : "";
       if (!conn.actions.has(action)) return { block: `主动唤醒处于只读安全模式，禁止执行${conn.label}动作 '${action || "unknown"}'。` };
-      if (tool === "kulo_lark_bridge" && action === "propose_reply") {
-        if (typeof args.text === "string" && args.text.trim().length > MAX_PREVIEW) return { block: `飞书回复草稿不可超过 ${MAX_PREVIEW} 字。` };
-        if (wake.data.triggerChatId && (typeof args.chat_id === "string" ? args.chat_id.trim() : "") !== wake.data.triggerChatId) {
+      const draftField = tool === "kulo_lark_bridge" && action === "propose_reply" ? ["text", "飞书回复草稿"]
+        : tool === "kulo_spark_mail" && action === "propose_draft" ? ["body", "邮件草稿"] : undefined;
+      if (draftField) {
+        const val = args[draftField[0]!];
+        if (typeof val === "string" && val.trim().length > MAX_PREVIEW) return { block: `${draftField[1]}不可超过 ${MAX_PREVIEW} 字。` };
+        if (tool === "kulo_lark_bridge" && wake.data.triggerChatId && (typeof args.chat_id === "string" ? args.chat_id.trim() : "") !== wake.data.triggerChatId) {
           return { block: `仅允许向原触发会话（${wake.data.triggerChatId}）提议回复，禁止跨会话外发。` };
         }
-      } else if (tool === "kulo_spark_mail" && action === "propose_draft") {
-        if (!readNonEmptyString(args.to) && !readNonEmptyString(args.thread_id)) return { block: "提议邮件草稿须指定 to 或 thread_id。" };
-        if (typeof args.body === "string" && args.body.trim().length > MAX_PREVIEW) return { block: `邮件草稿不可超过 ${MAX_PREVIEW} 字。` };
+        if (tool === "kulo_spark_mail" && !readNonEmptyString(args.to) && !readNonEmptyString(args.thread_id)) {
+          return { block: "提议邮件草稿须指定 to 或 thread_id。" };
+        }
       }
       if (action.startsWith("propose_")) {
         const count = proposeCounts.get(wakeKey) ?? 0;

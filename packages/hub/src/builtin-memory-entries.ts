@@ -5,7 +5,7 @@ import type { TicketRecord } from "@kulo/protocol";
 import { isHealthAutonomousWake, isNonToolCallAssistantEntry } from "./assistant-proactive-guard.js";
 import type { BuiltinMemoryRecallHit } from "./builtin-memory-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { CoordinatorEventEntry } from "./state.js";
+import { CoordinatorEventEntry, isLegacyInternalUserEntry } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
@@ -46,7 +46,10 @@ export function transcriptPrivacyTurns(entries: readonly EntryRecord[]) {
   const turns: Array<{ from: number; to: number; private: boolean }> = [];
   let turn: { from: number; to: number; private: boolean } | undefined;
   for (const [i, entry] of entries.entries()) {
-    if (!turn || startsTranscriptTurn(entry)) { turn = { from: i, to: i + 1, private: false }; turns.push(turn); }
+    if (!turn || startsTranscriptTurn(entry)) {
+      turn = { from: i, to: i + 1, private: false };
+      turns.push(turn);
+    }
     turn.to = i + 1;
     turn.private ||= marksPrivateHealthTurn(entry, HEALTH_PRIVATE_TOOL_NAMES);
     if (isNonToolCallAssistantEntry(entry)) turn = undefined;
@@ -56,7 +59,10 @@ export function transcriptPrivacyTurns(entries: readonly EntryRecord[]) {
 
 export function privateEntryIds(entries: readonly EntryRecord[], turns = transcriptPrivacyTurns(entries)): Set<number> {
   const ids = new Set<number>();
-  for (const t of turns) if (t.private) for (let i = t.from; i < t.to; ++i) ids.add(Number(entries[i]!.id));
+  for (const t of turns) {
+    if (!t.private) continue;
+    for (let i = t.from; i < t.to; ++i) ids.add(Number(entries[i]!.id));
+  }
   return ids;
 }
 
@@ -77,6 +83,38 @@ export const extractContentText = (content: unknown, prefix = ""): string[] =>
 export const wrapMemoryContextBlock = (sourceId: string, header: string, body: string): string =>
   body ? `${MEMORY_CONTEXT_PREFIX}${sourceId}]\n${header}\n${body}` : "";
 
+export const isRealUserEntry = (e: EntryRecord): boolean =>
+  KuloUserEntry.is(e) || e.kind === "kulo.voice.delegation" || (UserEntry.is(e) && !isLegacyInternalUserEntry(e));
+
+export const extractRawUserQuery = (entry: EntryRecord): string =>
+  KuloUserEntry.is(entry) && typeof entry.data?.text === "string"
+    ? entry.data.text.trim()
+    : (entry.model ?? []).filter((m) => m.role === "user").flatMap((m) => extractContentText(m.content)).join("\n")
+        .replace(/(?:\n\n|^)\[KULO_AGENT_ASSIGNMENT\]\n\{[^\n]*\}\nAuthoritative Agent assignment constraint[^\n]*$/, "")
+        .replace(/(?:\n\n|^)\[KULO_MESSAGE_SOURCE\]\n\{[^\n]*\}(?=\n\n|$)/, "").trim()
+        .replace(/^\[(?:回复消息|Replying to)[^\]]*\][\s\S]*?(?:\n\n|$)/i, "")
+        .replace(/\[(?:附件|Attachment):[^\]]*\]/gi, "").trim();
+
+export const collectRevokedIds = (entries: readonly EntryRecord[]): Set<string> =>
+  new Set(entries.flatMap((e) => (MemoryContextRevocationEntry.is(e) && Array.isArray(e.data?.revokedSourceIds) ? e.data.revokedSourceIds : [])));
+
+export function findTrailingUserContribution(view: { entries: readonly EntryRecord[]; contributions: readonly (readonly Message[])[] } | undefined) {
+  const idx = view ? view.contributions.findLastIndex((c) => c.length > 0) : -1;
+  const messages = idx >= 0 ? view!.contributions[idx] : undefined;
+  return messages?.length && messages.every((m) => m.role === "user") ? { entry: view!.entries[idx]!, messages } : undefined;
+}
+export function buildMemoryContextReplace(
+  baseData: MemoryContextEntryData, memMsg: Message, tail?: { entry: EntryRecord; messages: readonly Message[] },
+) {
+  if (!tail) return { data: baseData as MemoryContextEntryData & JsonObject, model: [memMsg] };
+  const messages = [...tail.messages.slice(0, -1), memMsg, tail.messages.at(-1)!];
+  return {
+    data: { ...baseData, targetEntryId: Number(tail.entry.id) } as MemoryContextEntryData & JsonObject,
+    edits: [{ target: tail.entry.id, action: "replace" as const, messages }],
+    messages,
+  };
+}
+
 function packBulletLines(
   items: Iterable<{ text: string; datePrefix?: string }>,
   opts: { maxItems?: number; maxItemChars: number; maxTotalChars: number; dedup?: boolean },
@@ -87,7 +125,11 @@ function packBulletLines(
     if (opts.maxItems !== undefined && lines.length >= opts.maxItems) break;
     const clean = item.text.replace(/\s+/g, " ").trim();
     if (!clean) continue;
-    if (seen) { const k = clean.toLocaleLowerCase("en-US"); if (seen.has(k)) continue; seen.add(k); }
+    if (seen) {
+      const k = clean.toLocaleLowerCase("en-US");
+      if (seen.has(k)) continue;
+      seen.add(k);
+    }
     const body = clean.length > opts.maxItemChars ? `${clean.slice(0, opts.maxItemChars - 1).trimEnd()}…` : clean;
     const line = item.datePrefix ? `- [${item.datePrefix}] ${body}` : `- ${body}`;
     const sep = lines.length ? 1 : 0;
@@ -95,7 +137,8 @@ function packBulletLines(
       if (!lines.length) lines.push(`${line.slice(0, opts.maxTotalChars - 1).trimEnd()}…`);
       break;
     }
-    lines.push(line); total += sep + line.length;
+    lines.push(line);
+    total += sep + line.length;
   }
   return lines;
 }
@@ -115,7 +158,10 @@ export function buildTicketRecallQuery(ticket: Pick<TicketRecord, "title" | "goa
     const clean = raw?.replace(/\s+/g, " ").trim();
     if (!clean || /^[\s.*\/\\-]+$/.test(clean)) continue;
     const key = clean.toLocaleLowerCase("en-US");
-    if (!seen.has(key)) { seen.add(key); parts.push(clean); }
+    if (!seen.has(key)) {
+      seen.add(key);
+      parts.push(clean);
+    }
   }
   return (parts.join(" — ") || ticket.title.trim() || "project context").slice(0, 1_200);
 }

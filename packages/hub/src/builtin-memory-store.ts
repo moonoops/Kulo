@@ -38,7 +38,10 @@ export function tokenizeForMemoryFts(raw: string, maxTokens = 160): string[] {
   const seen = new Set<string>(), out: string[] = [];
   const push = (tok: string) => {
     const clean = tok.replace(/["*:^()[\]{}]/g, "").trim();
-    if (clean && !seen.has(clean) && out.length < maxTokens) { seen.add(clean); out.push(clean); }
+    if (clean && !seen.has(clean) && out.length < maxTokens) {
+      seen.add(clean);
+      out.push(clean);
+    }
   };
   for (const [seg] of raw.normalize("NFKC").toLocaleLowerCase("en-US").matchAll(/[a-z0-9_]{2,}|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu)) {
     if (out.length >= maxTokens) break;
@@ -59,7 +62,10 @@ export function extractMemoryIdentifiers(raw: string, maxItems = 48): string[] {
   for (const [hit] of raw.normalize("NFKC").toLocaleLowerCase("en-US").matchAll(/(?:[a-z0-9_.-]+\/[a-z0-9_./-]+|[a-z0-9_]+(?:[.:-][a-z0-9_]+)+|[a-z]+(?:\+\+|#)|\b\d{3,5}\b)/gi)) {
     if (out.length >= maxItems) break;
     const clean = hit.replace(/^[,.;:!?()[\]{}<>"'`]+|[,.;:!?()[\]{}<>"'`]+$/g, "");
-    if (clean.length >= 2 && clean.length <= 160 && !seen.has(clean)) { seen.add(clean); out.push(clean); }
+    if (clean.length >= 2 && clean.length <= 160 && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
   }
   return out;
 }
@@ -119,7 +125,8 @@ export function rankAndFoldAuthorizedCandidates(input: {
   for (const { row, exactHit, effProj, freshTopFts, score } of scored) {
     const cur = byHash.get(row.content_hash);
     if (cur) {
-      cur.mergedIds.push(row.id); cur.sourceCount += 1;
+      cur.mergedIds.push(row.id);
+      cur.sourceCount += 1;
       if (exactHit) cur.exactHit = true;
       if (exactHit || freshTopFts) cur._g = true;
       continue;
@@ -143,9 +150,14 @@ export function rankAndFoldAuthorizedCandidates(input: {
 
 type StoreErrCode = "FORBIDDEN" | "INVALID_ARGUMENT" | "BLOCKED" | "CLOSED" | "UNSUPPORTED_SCHEMA" | "EPOCH_MISMATCH";
 export class BuiltinMemoryStoreError extends Error {
-  constructor(readonly code: StoreErrCode, message: string) { super(message); this.name = "BuiltinMemoryStoreError"; }
+  constructor(readonly code: StoreErrCode, message: string) {
+    super(message);
+    this.name = "BuiltinMemoryStoreError";
+  }
 }
-function fail(code: StoreErrCode, msg: string): never { throw new BuiltinMemoryStoreError(code, msg); }
+function fail(code: StoreErrCode, msg: string): never {
+  throw new BuiltinMemoryStoreError(code, msg);
+}
 
 export interface BuiltinMemoryRetainInput {
   callerRole: "router" | "worker"; bank: MemoryBank; scopeKind: BuiltinMemoryScopeKind;
@@ -218,11 +230,16 @@ export class BuiltinMemoryStore {
   get dbPath(): string { return this.#sqlite.filePath; }
   setOnWrite(hook: (() => void) | undefined): void { this.#onWrite = hook; }
   #hasDb = () => this.#sqlite.isOpen || fs.existsSync(this.#sqlite.filePath);
-  #clearCaches = () => { this.#vectorCache.private = null; this.#vectorCache.shared = null; };
-  #enqueue = <T>(work: () => Promise<T> | T): Promise<T> =>
-    this.#queue.run(() => { if (this.#closed) fail("CLOSED", "内置记忆库已关闭。"); return work(); });
-  runExclusiveUnopened = <T>(work: () => Promise<T> | T): Promise<T> =>
-    this.#enqueue(() => { this.#sqlite.close(); this.#clearCaches(); return work(); });
+  #clearCaches = () => { this.#vectorCache = { private: null, shared: null }; };
+  #enqueue = <T>(work: () => Promise<T> | T): Promise<T> => this.#queue.run(() => {
+    if (this.#closed) fail("CLOSED", "内置记忆库已关闭。");
+    return work();
+  });
+  runExclusiveUnopened = <T>(work: () => Promise<T> | T): Promise<T> => this.#enqueue(() => {
+    this.#sqlite.close();
+    this.#clearCaches();
+    return work();
+  });
 
   #migrate(db: DatabaseSync): void {
     db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
@@ -239,8 +256,7 @@ export class BuiltinMemoryStore {
   }
 
   #getMetaInt(db: DatabaseSync, key: string): number {
-    const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value?: string } | undefined;
-    const n = row?.value !== undefined ? Number(row.value) : NaN;
+    const n = Number((db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value?: string } | undefined)?.value ?? NaN);
     return Number.isSafeInteger(n) && n >= 0 ? n : 0;
   }
   #setMeta = (db: DatabaseSync, key: string, value: string) =>
@@ -252,7 +268,11 @@ export class BuiltinMemoryStore {
   }
   #deleteByIds(db: DatabaseSync, targets: ReadonlyArray<{ id: string; bank: MemoryBank }>): void {
     const delFts = db.prepare("DELETE FROM memories_fts WHERE memory_id = ?"), delMem = db.prepare("DELETE FROM memories WHERE id = ?");
-    for (const t of targets) { delFts.run(t.id); delMem.run(t.id); this.#vectorCache[t.bank]?.delete(t.id); }
+    for (const t of targets) {
+      delFts.run(t.id);
+      delMem.run(t.id);
+      this.#vectorCache[t.bank]?.delete(t.id);
+    }
   }
   #deleteTargets(targets: ReadonlyArray<{ id: string; bank: MemoryBank }>): { removedRecords: number; removedIds: string[] } {
     if (!targets.length) return { removedRecords: 0, removedIds: [] };
@@ -274,7 +294,10 @@ export class BuiltinMemoryStore {
     const map = new Map<string, VectorEntry>();
     const rows = db.prepare("SELECT id, embedding, embedding_model FROM memories WHERE bank = ? AND status = 'active' AND embedding IS NOT NULL AND embedding_model IS NOT NULL")
       .all(bank) as Array<{ id: string; embedding: Uint8Array; embedding_model: string }>;
-    for (const r of rows) { const v = blobToFloat32(r.embedding); if (v) map.set(r.id, { id: r.id, model: r.embedding_model, vector: v }); }
+    for (const r of rows) {
+      const v = blobToFloat32(r.embedding);
+      if (v) map.set(r.id, { id: r.id, model: r.embedding_model, vector: v });
+    }
     return (this.#vectorCache[bank] = map);
   }
 
@@ -331,14 +354,14 @@ export class BuiltinMemoryStore {
         const markTargets = (targets: Array<{ id: string }>, nextStatus: BuiltinMemoryStatus) => {
           const upd = db.prepare("UPDATE memories SET status = ?, updated_at = ? WHERE id = ?");
           const del = db.prepare("DELETE FROM memories_fts WHERE memory_id = ?");
-          for (const t of targets) { upd.run(nextStatus, now, t.id); del.run(t.id); this.#vectorCache[input.bank]?.delete(t.id); }
+          for (const t of targets) {
+            upd.run(nextStatus, now, t.id);
+            del.run(t.id);
+            this.#vectorCache[input.bank]?.delete(t.id);
+          }
         };
         const scopeCols: SQLInputValue[] = [input.scopeKind, projectId ?? null, topicId ?? null, input.conversationId ?? null, input.ticketId ?? null];
-        const bodyCols: SQLInputValue[] = [
-          input.evidenceLevel, input.category, status, input.supersedesId ?? null, durability, importance,
-          content, tokensText, identifiersText, contentHash,
-        ];
-
+        const bodyCols: SQLInputValue[] = [input.evidenceLevel, input.category, status, input.supersedesId ?? null, durability, importance, content, tokensText, identifiersText, contentHash];
         if (existing) {
           if (existing.bank !== input.bank) fail("FORBIDDEN", "禁止跨记忆库覆盖同源记忆记录。");
           recordId = existing.id;
@@ -348,30 +371,33 @@ export class BuiltinMemoryStore {
             evidence_level=?,category=?,status=?,supersedes_id=?,durability=?,importance=?,content=?,tokens_text=?,identifiers_text=?,content_hash=?,
             embedding=CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN NULL ELSE embedding END,
             embedding_model=CASE WHEN ? IS NOT NULL THEN ? WHEN ? THEN NULL ELSE embedding_model END,
-            updated_at=?,last_accessed_at=? WHERE id=?`).run(
-            ...scopeCols, ...bodyCols, embBlob, embBlob, changed ? 1 : 0, embModel, embModel, changed ? 1 : 0, now, now, recordId,
-          );
+            updated_at=?,last_accessed_at=? WHERE id=?`).run(...scopeCols, ...bodyCols, embBlob, embBlob, changed ? 1 : 0, embModel, embModel, changed ? 1 : 0, now, now, recordId);
           this.#syncFts(db, recordId, input.bank, status, tokensText);
-          seq = existing.seq; mutated = true;
+          seq = existing.seq;
+          mutated = true;
         } else if (status === "resolved") {
           const targets = input.supersedesId ? findTargets(input.supersedesId) : [];
           markTargets(targets, "resolved");
-          mutated = targets.length > 0; recordId = targets[0]?.id ?? ""; seq = this.#getMetaInt(db, "last_applied_seq");
+          mutated = targets.length > 0;
+          recordId = targets[0]?.id ?? "";
+          seq = this.#getMetaInt(db, "last_applied_seq");
         } else {
           recordId = randomUUID();
           const info = db.prepare(`INSERT INTO memories (id,bank,scope_kind,project_id,topic_id,conversation_id,ticket_id,
             source,source_id,source_entry_id,evidence_level,category,status,supersedes_id,durability,importance,
             content,tokens_text,identifiers_text,content_hash,embedding,embedding_model,created_at,updated_at,last_accessed_at,access_count)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`).run(
-            recordId, input.bank, ...scopeCols, input.source, sourceId, input.sourceEntryId ?? null, ...bodyCols, embBlob, embModel, now, now, now,
-          );
-          seq = Number(info.lastInsertRowid); inserted = true; mutated = true;
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)`).run(recordId, input.bank, ...scopeCols, input.source, sourceId, input.sourceEntryId ?? null, ...bodyCols, embBlob, embModel, now, now, now);
+          seq = Number(info.lastInsertRowid);
+          inserted = true;
+          mutated = true;
           this.#syncFts(db, recordId, input.bank, status, tokensText);
         }
-
         if (input.supersedesId && (existing || status !== "resolved")) {
           const targets = findTargets(input.supersedesId, recordId || undefined);
-          if (targets.length) { markTargets(targets, status === "resolved" ? "resolved" : "superseded"); mutated = true; }
+          if (targets.length) {
+            markTargets(targets, status === "resolved" ? "resolved" : "superseded");
+            mutated = true;
+          }
         }
         const excess = Number((db.prepare("SELECT COUNT(*) AS cnt FROM memories WHERE bank = ? AND status = 'active'").get(input.bank) as { cnt: number }).cnt) - MAX_ACTIVE_PER_BANK;
         if (excess > 0) {
@@ -422,10 +448,10 @@ export class BuiltinMemoryStore {
     if (scope.scopeFilter === "topic") return scope.topicId ? { clause: "m.scope_kind = 'topic' AND m.topic_id = ?", params: [scope.topicId] } : none;
     if (scope.scopeFilter === "project") return scope.projectId ? { clause: "m.scope_kind IN ('project','topic') AND m.project_id = ?", params: [scope.projectId] } : none;
     if (!scope.projectId && !scope.topicId) return { clause: "1=1", params: [] };
-    const branches = ["m.scope_kind = 'global'"], params: Array<string | number> = [];
-    if (scope.projectId) { branches.push("(m.scope_kind = 'project' AND m.project_id = ?)"); params.push(scope.projectId); }
-    if (scope.topicId) { branches.push("(m.scope_kind = 'topic' AND m.topic_id = ?)"); params.push(scope.topicId); }
-    return { clause: `(${branches.join(" OR ")})`, params };
+    const branches: Array<[string, string?]> = [["m.scope_kind = 'global'"]];
+    if (scope.projectId) branches.push(["(m.scope_kind = 'project' AND m.project_id = ?)", scope.projectId]);
+    if (scope.topicId) branches.push(["(m.scope_kind = 'topic' AND m.topic_id = ?)", scope.topicId]);
+    return { clause: `(${branches.map((b) => b[0]).join(" OR ")})`, params: branches.flatMap((b) => (b[1] ? [b[1]] : [])) };
   }
 
   async recall(query: string, scope: BuiltinMemoryRecallScope): Promise<BuiltinMemoryRecallHit[]> {
@@ -446,7 +472,8 @@ export class BuiltinMemoryStore {
       const accept = (row: MemoryRow): boolean => {
         const auth = this.#isRowAuthorized(row, scope);
         if (!auth.allowed) return false;
-        rowById.set(row.id, row); effectiveProjectById.set(row.id, auth.effectiveProjectId);
+        rowById.set(row.id, row);
+        effectiveProjectById.set(row.id, auth.effectiveProjectId);
         return true;
       };
 
@@ -455,15 +482,24 @@ export class BuiltinMemoryStore {
         const rows = db.prepare(`SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.memory_id WHERE memories_fts MATCH ? AND m.bank = ? AND m.status = 'active' AND ${authSql.clause} ORDER BY bm25(memories_fts) ASC LIMIT ?`)
           .all(ftsMatch, scope.bank, ...authSql.params, FTS_LIMIT * 2) as unknown as MemoryRow[];
         let rank = 0;
-        for (const r of rows) if (accept(r)) { ftsRankMap.set(r.id, ++rank); if (rank >= FTS_LIMIT) break; }
+        for (const r of rows) {
+          if (!accept(r)) continue;
+          ftsRankMap.set(r.id, ++rank);
+          if (rank >= FTS_LIMIT) break;
+        }
       }
 
       const idents = extractMemoryIdentifiers(cleanQuery, 12);
       if (idents.length) {
         const clauses: string[] = [], params: Array<string | number> = [];
         for (const id of idents) {
-          if (id.length >= 4) { clauses.push("(instr(' ' || m.identifiers_text || ' ', ?) > 0 OR instr(lower(m.content), ?) > 0)"); params.push(` ${id} `, id); }
-          else { clauses.push("instr(' ' || m.identifiers_text || ' ', ?) > 0"); params.push(` ${id} `); }
+          if (id.length >= 4) {
+            clauses.push("(instr(' ' || m.identifiers_text || ' ', ?) > 0 OR instr(lower(m.content), ?) > 0)");
+            params.push(` ${id} `, id);
+          } else {
+            clauses.push("instr(' ' || m.identifiers_text || ' ', ?) > 0");
+            params.push(` ${id} `);
+          }
         }
         const rows = db.prepare(`SELECT m.* FROM memories m WHERE m.bank = ? AND m.status = 'active' AND ${authSql.clause} AND (${clauses.join(" OR ")}) ORDER BY m.updated_at DESC LIMIT ?`)
           .all(scope.bank, ...authSql.params, ...params, EXACT_LIMIT * 2) as unknown as MemoryRow[];
@@ -525,40 +561,33 @@ export class BuiltinMemoryStore {
     });
   }
 
-  forgetPrivateTerm(term: string): Promise<{ removedRecords: number; removedIds: string[] }> {
-    return this.#enqueue(() => {
-      if (!this.#hasDb()) return { removedRecords: 0, removedIds: [] };
-      const rows = this.#sqlite.open().prepare("SELECT id, content FROM memories WHERE bank = 'private'").all() as Array<{ id: string; content: string }>;
-      return this.#deleteTargets(rows.filter((r) => matchesForgottenTerm(r.content, term)).map((r) => ({ id: r.id, bank: "private" as const })));
-    });
+  #enqueueDelete(targets: (db: DatabaseSync) => Array<{ id: string; bank: MemoryBank }>) {
+    return this.#enqueue(() => !this.#hasDb() ? { removedRecords: 0, removedIds: [] } : this.#deleteTargets(targets(this.#sqlite.open())));
   }
-
+  forgetPrivateTerm(term: string): Promise<{ removedRecords: number; removedIds: string[] }> {
+    return this.#enqueueDelete((db) => (db.prepare("SELECT id, content FROM memories WHERE bank = 'private'").all() as Array<{ id: string; content: string }>)
+      .filter((r) => matchesForgottenTerm(r.content, term)).map((r) => ({ id: r.id, bank: "private" as const })));
+  }
   purgeScope(scope: { topicId?: string; projectId?: string; conversationIds?: readonly number[] }): Promise<{ removedRecords: number; removedIds: string[] }> {
-    return this.#enqueue(() => {
-      if (!this.#hasDb()) return { removedRecords: 0, removedIds: [] };
-      const clauses: string[] = [], params: Array<string | number> = [];
-      if (scope.topicId) { clauses.push("topic_id = ?"); params.push(scope.topicId); }
-      if (scope.projectId) { clauses.push("project_id = ?"); params.push(scope.projectId); }
-      if (scope.conversationIds?.length) {
-        clauses.push(`conversation_id IN (${scope.conversationIds.map(() => "?").join(",")})`);
-        params.push(...scope.conversationIds);
-      }
-      if (!clauses.length) return { removedRecords: 0, removedIds: [] };
-      return this.#deleteTargets(this.#sqlite.open().prepare(`SELECT id, bank FROM memories WHERE ${clauses.join(" OR ")}`).all(...params) as Array<{ id: string; bank: MemoryBank }>);
-    });
+    const parts: Array<[string, ...(string | number)[]]> = [
+      ...(scope.topicId ? [["topic_id = ?", scope.topicId] as [string, string]] : []),
+      ...(scope.projectId ? [["project_id = ?", scope.projectId] as [string, string]] : []),
+      ...(scope.conversationIds?.length ? [[`conversation_id IN (${scope.conversationIds.map(() => "?").join(",")})`, ...scope.conversationIds] as [string, ...number[]]] : []),
+    ];
+    return parts.length
+      ? this.#enqueueDelete((db) => db.prepare(`SELECT id, bank FROM memories WHERE ${parts.map((p) => p[0]).join(" OR ")}`).all(...parts.flatMap((p) => p.slice(1))) as Array<{ id: string; bank: MemoryBank }>)
+      : Promise.resolve({ removedRecords: 0, removedIds: [] });
   }
 
   reassignTopicProject = (topicId: string, nextProjectId: string | null) =>
-    this.#execChange(
-      "UPDATE memories SET project_id = ?, scope_kind = CASE WHEN ? IS NULL AND scope_kind = 'project' THEN 'topic' ELSE scope_kind END WHERE bank = 'private' AND topic_id = ?",
-      nextProjectId, nextProjectId, topicId,
-    );
-
+    this.#execChange("UPDATE memories SET project_id = ?, scope_kind = CASE WHEN ? IS NULL AND scope_kind = 'project' THEN 'topic' ELSE scope_kind END WHERE bank = 'private' AND topic_id = ?", nextProjectId, nextProjectId, topicId);
   rebindConversationTopic = (conversationId: number, fromTopicId: string, toTopicId: string) =>
     this.#execChange("UPDATE memories SET topic_id = ? WHERE conversation_id = ? AND topic_id = ?", toTopicId, conversationId, fromTopicId);
-
-  backupTo = (destPath: string): Promise<boolean> =>
-    this.#enqueue(async () => { if (!this.#hasDb()) return false; await this.#sqlite.backupTo(destPath, { rate: 256 }); return true; });
+  backupTo = (destPath: string): Promise<boolean> => this.#enqueue(async () => {
+    if (!this.#hasDb()) return false;
+    await this.#sqlite.backupTo(destPath, { rate: 256 });
+    return true;
+  });
 
   async close(): Promise<void> {
     this.#closed = true;

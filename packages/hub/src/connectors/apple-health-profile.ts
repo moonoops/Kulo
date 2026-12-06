@@ -7,7 +7,7 @@ import {
 } from "./apple-health-baselines.js";
 import {
   HealthBodyError, IN_JSON, camelRow, canonicalJson, dayStr, excludedSet, inHealthTransaction,
-  readCharacteristics, readLatestBodyMetrics, upsertSql, validated, withHealthReceipt,
+  parseJsonVal, readCharacteristics, readLatestBodyMetrics, upsertSql, validated, withHealthReceipt,
 } from "./apple-health-schema.js";
 import type { AppleHealthCommitSummary } from "./apple-health-store.js";
 import { classifyWorkoutActivityCategory } from "./health-activity-taxonomy.js";
@@ -51,7 +51,6 @@ const storedObjective = P.HealthProfileObjectiveSchema.extend({
 });
 const storedProfile = P.AppleHealthProfileSchema.extend({ subjective: storedSubjective, objective: storedObjective });
 const round1 = (v: number) => Math.round(v * 10) / 10;
-const parseJson = (v: unknown) => JSON.parse(String(v ?? "{}"));
 
 export function readHealthProfile(db: DatabaseSync, opts: AppleHealthProfileReadOptions = {}): P.AppleHealthProfile {
   return inHealthTransaction(db, () => {
@@ -63,10 +62,10 @@ export function readHealthProfile(db: DatabaseSync, opts: AppleHealthProfileRead
       FROM health_profile_revisions ORDER BY version DESC LIMIT ?`;
     const revisions = opts.includeRevisions === false ? undefined : db.prepare(revSql).all(limit).map((raw) => {
       const { subjectiveJson, ...rev } = camelRow(raw);
-      return snap ? { ...rev, subjective: storedSubjective.parse(parseJson(subjectiveJson)) } : rev;
+      return snap ? { ...rev, subjective: storedSubjective.parse(parseJsonVal(subjectiveJson)) } : rev;
     });
     return storedProfile.parse({
-      subjective: parseJson(row?.subjective_json), objective: parseJson(row?.objective_json),
+      subjective: parseJsonVal(row?.subjective_json), objective: parseJsonVal(row?.objective_json),
       subjectiveVersion: row?.subjective_version ?? 0, objectiveVersion: row?.objective_version ?? 0,
       updatedAt: row?.updated_at ?? 0, updatedBy: row?.updated_by ?? "system", ...(revisions ? { revisions } : {}),
     });
@@ -75,35 +74,20 @@ export function readHealthProfile(db: DatabaseSync, opts: AppleHealthProfileRead
 
 function trainingFields(db: DatabaseSync, date: string) {
   const from = shiftLocalDate(date, -27);
-  const workouts = db.prepare(
-    "SELECT activity_type, SUM(duration_sec) s FROM health_workouts"
-    + " WHERE local_date BETWEEN ? AND ? AND duration_sec > 0 GROUP BY activity_type",
-  ).all(from, date);
-  const cardioMin = round1(
-    workouts.reduce((t, r) => t + (isCardioActivity(String(r.activity_type)) ? Number(r.s) : 0), 0) / 240,
-  );
-  const working = `FROM health_training_sessions s JOIN health_training_exercises e ON e.session_id=s.id
-    JOIN health_training_sets t ON t.exercise_id=e.id
-    WHERE COALESCE(s.fusion_method,'')!='mirror_dedup' AND t.completed=1 AND t.set_type!='warmup'`;
-  const groups = db.prepare(
-    `SELECT TRIM(e.muscle_group) m, COUNT(*)/4.0 w ${working}
-      AND s.local_date BETWEEN ? AND ? AND TRIM(e.muscle_group)!='' GROUP BY TRIM(e.muscle_group)`,
-  ).all(from, date);
+  const workouts = db.prepare("SELECT activity_type, SUM(duration_sec) s FROM health_workouts WHERE local_date BETWEEN ? AND ? AND duration_sec > 0 GROUP BY activity_type").all(from, date);
+  const cardioMin = round1(workouts.reduce((t, r) => t + (isCardioActivity(String(r.activity_type)) ? Number(r.s) : 0), 0) / 240);
+  const working = "FROM health_training_sessions s JOIN health_training_exercises e ON e.session_id=s.id JOIN health_training_sets t ON t.exercise_id=e.id WHERE COALESCE(s.fusion_method,'')!='mirror_dedup' AND t.completed=1 AND t.set_type!='warmup'";
+  const groups = db.prepare(`SELECT TRIM(e.muscle_group) m, COUNT(*)/4.0 w ${working} AND s.local_date BETWEEN ? AND ? AND TRIM(e.muscle_group)!='' GROUP BY TRIM(e.muscle_group)`).all(from, date);
   const lifts = db.prepare(`WITH eligible AS (
     SELECT COALESCE(e.canonical_name,e.raw_name) name, s.local_date date,
       COALESCE(t.e1rm_kg, CASE WHEN t.reps BETWEEN 1 AND 12 THEN t.weight_kg*(1+t.reps/30.0) END) value
     ${working} AND t.set_type IN ('working','failure','amrap') AND s.local_date<=?
-  ), ranked AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY value DESC, date DESC) r
-    FROM eligible WHERE TRIM(name)!='' AND value>=0
-  ) SELECT name, value, date FROM ranked WHERE r=1`).all(date);
+  ), ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY name ORDER BY value DESC, date DESC) r FROM eligible WHERE TRIM(name)!='' AND value>=0)
+  SELECT name, value, date FROM ranked WHERE r=1`).all(date);
   return {
     weeklyCardioMinutesAvg4w: cardioMin > 0 ? cardioMin : undefined,
-    weeklyHardSetsByMuscle4w: groups.length
-      ? Object.fromEntries(groups.map((r) => [String(r.m), Number(r.w)])) : undefined,
-    keyLiftE1rmKg: lifts.length
-      ? Object.fromEntries(lifts.map((r) => [String(r.name), { value: Number(r.value), date: String(r.date) }]))
-      : undefined,
+    weeklyHardSetsByMuscle4w: groups.length ? Object.fromEntries(groups.map((r) => [String(r.m), Number(r.w)])) : undefined,
+    keyLiftE1rmKg: lifts.length ? Object.fromEntries(lifts.map((r) => [String(r.name), { value: Number(r.value), date: String(r.date) }])) : undefined,
   };
 }
 
@@ -120,14 +104,8 @@ export function refreshObjectiveProfile(
       return v && v > 0 ? [Math.log(v)] : [];
     }), 0).mean;
     const sleepMean = computeCircularSleepStats(days.flatMap((d) => d.values.get("sleep_midpoint") ?? [])).meanMin;
-    let hr = db.prepare(
-      "SELECT hr_bpm v FROM health_workout_hr_samples WHERE local_date BETWEEN ? AND ? AND hr_bpm>30 AND hr_bpm<=260",
-    ).all(from90, date);
-    if (!hr.length) {
-      hr = db.prepare(
-        "SELECT max_hr_bpm v FROM health_workouts WHERE local_date BETWEEN ? AND ? AND max_hr_bpm>30 AND max_hr_bpm<=260",
-      ).all(from90, date);
-    }
+    let hr = db.prepare("SELECT hr_bpm v FROM health_workout_hr_samples WHERE local_date BETWEEN ? AND ? AND hr_bpm>30 AND hr_bpm<=260").all(from90, date);
+    if (!hr.length) hr = db.prepare("SELECT max_hr_bpm v FROM health_workouts WHERE local_date BETWEEN ? AND ? AND max_hr_bpm>30 AND max_hr_bpm<=260").all(from90, date);
     const body = readLatestBodyMetrics(db, "<=", date);
     const objective: P.HealthProfileObjective = P.HealthProfileObjectiveSchema.parse({
       birthYear, biologicalSex, latestWeightKg: body.weightKg, latestHeightCm: body.heightCm,
@@ -139,7 +117,7 @@ export function refreshObjectiveProfile(
       ...trainingFields(db, date), recomputedAt: now,
     });
     const prev = db.prepare("SELECT objective_json FROM health_profile WHERE id = 1").get();
-    const old = storedObjective.parse(parseJson(prev?.objective_json));
+    const old = storedObjective.parse(parseJsonVal(prev?.objective_json));
     const changed = canonicalJson({ ...old, recomputedAt: now }) !== canonicalJson(objective);
     db.prepare(`INSERT INTO health_profile(id, objective_json, objective_version, updated_at) VALUES (1, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET objective_json=excluded.objective_json,
@@ -160,27 +138,21 @@ function patchItems<T extends { id: string; updatedAt?: number }>(
   if (!ch) return current;
   const { add = [], update = [], removeIds = [] } = ch;
   for (const b of [add, update]) {
-    if (new Set(b.map((i) => i.id)).size !== b.length) {
-      throw fail(400, { error: "invalid_profile_patch", message: "Repeated IDs in the same operation." });
-    }
+    if (new Set(b.map((i) => i.id)).size !== b.length) throw fail(400, { error: "invalid_profile_patch", message: "Repeated IDs in the same operation." });
   }
   const items = new Map(current.map((i) => [i.id, i])), label = field === "customNotes" ? "custom_notes" : field;
   for (const id of removeIds) items.delete(id);
   if (current.length - items.size) summary.push(`removed_${label}_${current.length - items.size}`);
   for (const { id, patch } of update) {
     const item = items.get(id);
-    if (!item) {
-      throw fail(404, { error: "profile_item_not_found", itemId: id, field, message: "The item to update does not exist." });
-    }
+    if (!item) throw fail(404, { error: "profile_item_not_found", itemId: id, field, message: "The item to update does not exist." });
     const next = { ...item, ...compact(patch), id };
     if (field !== "injuries") next.updatedAt = patch.updatedAt ?? now;
     items.set(id, next);
   }
   if (update.length) summary.push(`updated_${label}_${update.length}`);
   for (const item of add) {
-    if (items.has(item.id)) {
-      throw fail(409, { error: "duplicate_profile_item_id", itemId: item.id, field, message: "An item with that ID already exists." });
-    }
+    if (items.has(item.id)) throw fail(409, { error: "duplicate_profile_item_id", itemId: item.id, field, message: "An item with that ID already exists." });
     items.set(item.id, item);
   }
   if (add.length) summary.push(`added_${label}_${add.length}`);
@@ -226,18 +198,14 @@ function mutateSubjective(
       const { subjective, changeSummary, targetVersion } = change(cur, now);
       const json = JSON.stringify(subjective), ver = cur.subjectiveVersion + 1;
       db.prepare(SUBJ_UPSERT).run(1, json, ver, now, actor);
-      db.prepare("INSERT INTO health_profile_revisions(version,subjective_json,changed_by,change_summary,created_at) VALUES (?,?,?,?,?)")
-        .run(ver, json, actor, changeSummary, now);
-      db.prepare("DELETE FROM health_profile_revisions WHERE version NOT IN (SELECT version FROM health_profile_revisions ORDER BY version DESC LIMIT ?)")
-        .run(MAX_PROFILE_REVISIONS);
+      db.prepare("INSERT INTO health_profile_revisions(version,subjective_json,changed_by,change_summary,created_at) VALUES (?,?,?,?,?)").run(ver, json, actor, changeSummary, now);
+      db.prepare("DELETE FROM health_profile_revisions WHERE version NOT IN (SELECT version FROM health_profile_revisions ORDER BY version DESC LIMIT ?)").run(MAX_PROFILE_REVISIONS);
       return { ok: true, action, subjectiveVersion: ver, updatedAt: now, updatedBy: actor, changeSummary, ...compact({ targetVersion }) };
     });
     return { profile: readHealthProfile(db), receipt, replayed };
   });
 }
-export function updateSubjectiveProfile(
-  db: DatabaseSync, input: P.AppleHealthProfilePatchRequest, opts: MutationOptions = {},
-): AppleHealthProfileMutationResult {
+export function updateSubjectiveProfile(db: DatabaseSync, input: P.AppleHealthProfilePatchRequest, opts: MutationOptions = {}): AppleHealthProfileMutationResult {
   const patch = validated(P.AppleHealthProfilePatchRequestSchema.safeParse(input), (message) => fail(400, { error: "invalid_profile_patch", message }));
   return mutateSubjective(db, "profile_update", patch, opts, ({ subjective: cur }, now) => {
     const summary: string[] = [];
@@ -263,45 +231,28 @@ export function updateSubjectiveProfile(
     };
   });
 }
-export function rollbackSubjectiveProfile(
-  db: DatabaseSync, input: P.AppleHealthProfileRollbackRequest, opts: MutationOptions = {},
-): AppleHealthProfileMutationResult {
+export function rollbackSubjectiveProfile(db: DatabaseSync, input: P.AppleHealthProfileRollbackRequest, opts: MutationOptions = {}): AppleHealthProfileMutationResult {
   const data = validated(P.AppleHealthProfileRollbackRequestSchema.safeParse(input), (message) => fail(400, { error: "invalid_profile_rollback", message }));
   const { targetVersion } = data;
   return mutateSubjective(db, "profile_rollback", data, opts, (cur) => {
-    if (targetVersion > cur.subjectiveVersion) {
-      throw fail(404, { error: "revision_not_found", targetVersion, currentSubjectiveVersion: cur.subjectiveVersion, message: "The requested version does not exist." });
-    }
+    if (targetVersion > cur.subjectiveVersion) throw fail(404, { error: "revision_not_found", targetVersion, currentSubjectiveVersion: cur.subjectiveVersion, message: "The requested version does not exist." });
     const row = db.prepare("SELECT subjective_json FROM health_profile_revisions WHERE version = ?").get(targetVersion);
     if (!row && !(targetVersion === 0 && cur.subjectiveVersion <= MAX_PROFILE_REVISIONS)) {
       const oldest = db.prepare("SELECT MIN(version) v FROM health_profile_revisions").get();
-      throw fail(404, {
-        error: "revision_expired", targetVersion, oldestAvailableVersion: Number(oldest?.v ?? cur.subjectiveVersion),
-        message: "The requested revision is no longer retained.",
-      });
+      throw fail(404, { error: "revision_expired", targetVersion, oldestAvailableVersion: Number(oldest?.v ?? cur.subjectiveVersion), message: "The requested revision is no longer retained." });
     }
-    return {
-      targetVersion, subjective: storedSubjective.parse(parseJson(row?.subjective_json)),
-      changeSummary: `rolled_back_to_v${targetVersion}`,
-    };
+    return { targetVersion, subjective: storedSubjective.parse(parseJsonVal(row?.subjective_json)), changeSummary: `rolled_back_to_v${targetVersion}` };
   });
 }
 
 export function refreshHealthStats(db: DatabaseSync, dates: string[], now: number): string | undefined {
-  const obs =
-    "SELECT local_date FROM health_dates UNION SELECT local_date FROM health_timeseries_samples"
-    + " UNION SELECT local_date FROM health_training_sessions";
-  const last = db.prepare(`SELECT MAX(local_date) d FROM (${obs})`).get()?.d;
-  const latest = last == null ? undefined : String(last);
+  const obs = "SELECT local_date FROM health_dates UNION SELECT local_date FROM health_timeseries_samples UNION SELECT local_date FROM health_training_sessions";
+  const last = db.prepare(`SELECT MAX(local_date) d FROM (${obs})`).get()?.d, latest = last == null ? undefined : String(last);
   if (dates.length) {
     const targets = db.prepare(`WITH changed(day) AS (SELECT DISTINCT value FROM json_each(?)),
-      calendar AS (
-        SELECT local_date day, NULL edit FROM (${obs} UNION SELECT local_date FROM health_baselines)
-        UNION ALL SELECT day, day FROM changed
-      ),
+      calendar AS (SELECT local_date day, NULL edit FROM (${obs} UNION SELECT local_date FROM health_baselines) UNION ALL SELECT day, day FROM changed),
       windows AS (SELECT day, MAX(edit) OVER (ORDER BY day) latest_edit FROM calendar)
-      SELECT DISTINCT day FROM windows WHERE julianday(day)-julianday(latest_edit) BETWEEN 0 AND 90`)
-      .all(JSON.stringify(dates));
+      SELECT DISTINCT day FROM windows WHERE julianday(day)-julianday(latest_edit) BETWEEN 0 AND 90`).all(JSON.stringify(dates));
     recomputeBaselinesForDates(db, targets.map((r) => String(r.day)), now);
   }
   refreshObjectiveProfile(db, now, { asOfDate: latest });

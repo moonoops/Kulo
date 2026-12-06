@@ -13,9 +13,9 @@ import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
 import { probeHindsightConnection, resolveHindsightSharedReadToken, resolveHindsightToken } from "./hindsight.js";
 import {
-  EMBEDDINGS_REMOTE_SPECS, HindsightServiceError, RERANKER_REMOTE_SPECS,
+  CTRL_RE, EMBEDDINGS_REMOTE_SPECS, HindsightServiceError, RERANKER_REMOTE_SPECS,
   originForHindsightEmbeddings, originForHindsightModel, originForHindsightReranker,
-  validateHindsightServicePayloads,
+  parseHttpUrl, validateHindsightServicePayloads,
   type HindsightServiceCommand, type LocalHindsightStatus, type RemoteServiceProviderSpec,
 } from "./hindsight-service.js";
 import { KuloSettingsDoc, SettingsUpdateError, applySettingsBlockUpdate, type KuloDurableSettings } from "./settings.js";
@@ -44,7 +44,10 @@ export const MemoryServiceDoc = defineDoc<MemoryServiceState & JsonObject>({
 });
 
 export class MemoryServiceError extends KuloHttpError {
-  constructor(status: number, code: string, message: string) { super(status, code, message); this.name = "MemoryServiceError"; }
+  constructor(status: number, code: string, message: string) {
+    super(status, code, message);
+    this.name = "MemoryServiceError";
+  }
 }
 function fail(status: number, code: string, msg: string): never { throw new MemoryServiceError(status, code, msg); }
 function badReq(msg: string): never { fail(400, "invalid_memory_request", msg); }
@@ -79,12 +82,7 @@ function identifier(raw: unknown, label: string): string {
 }
 function endpoint(raw: unknown): string {
   if (typeof raw !== "string" || raw.length > 2048) fail(400, "invalid_memory_endpoint", "请输入有效的服务地址。");
-  let url: URL;
-  try { url = new URL(raw); } catch { fail(400, "invalid_memory_endpoint", "请输入有效的服务地址。"); }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    fail(400, "invalid_memory_endpoint", "服务地址不能包含凭据、查询参数或片段。");
-  }
-  return url.toString().replace(/\/+$/, "");
+  return parseHttpUrl(raw, (k) => fail(400, "invalid_memory_endpoint", k === "auth" ? "服务地址不能包含凭据、查询参数或片段。" : "请输入有效的服务地址。"));
 }
 
 const validators = validateHindsightServicePayloads({
@@ -99,7 +97,7 @@ function parseConnection(raw: unknown, allowEmpty: boolean): MemoryServiceConnec
   const banks = isRecord(v.banks) ? v.banks : undefined;
   const priv = allowEmpty ? banks?.private : (banks?.private ?? "kulo-core");
   const shared = allowEmpty ? banks?.shared : (banks?.shared ?? "kulo-shared");
-  const badStr = (s: unknown) => typeof s !== "string" || s.length > 2048 || /[\x00-\x1f\x7f]/.test(s);
+  const badStr = (s: unknown) => typeof s !== "string" || s.length > 2048 || CTRL_RE.test(s);
   if (allowEmpty) {
     if (!banks || Object.keys(banks).some((k) => k !== "private" && k !== "shared") || typeof priv !== "string" || typeof shared !== "string") badConn("请填写私有库与共享库名称。");
     if (badStr(v.endpoint)) badConn("记忆连接字段格式无效。");
@@ -128,14 +126,19 @@ function secretOrigin(view: MemoryServiceJob, field: MemoryServiceSecretField): 
   return new URL(view.connection!.endpoint).origin;
 }
 
+function setJobView(job: StoredJob, status: MemoryServiceJob["status"], stage: string, now: number, err?: string): void {
+  Object.assign(job.view, { status, stage: stage.slice(0, 200), updatedAt: now });
+  if (err === undefined) delete job.view.error;
+  else job.view.error = err;
+}
 function rejectJob(state: MemoryServiceState, job: StoredJob, now: number): void {
-  job.view.status = "rejected"; job.view.stage = "已取消"; job.view.updatedAt = now; delete job.view.error;
+  setJobView(job, "rejected", "已取消", now);
   for (const inp of Object.values(state.inputs)) if (inp.jobId === job.view.id && inp.status === "pending") inp.status = "cancelled";
 }
 
 export interface MemoryServiceOptions {
   harness: Harness;
-  operationTask: ReturnType<typeof createMemoryServiceTask>;
+  operationTask: ReturnType<typeof createMemoryServiceExtension>["operationTask"];
   local: LocalMemoryExecutor;
   credentials: CredentialStore;
   settings: () => KuloSettingsView;
@@ -173,7 +176,10 @@ export class KuloMemoryService {
   async #probeHealthy(cfg: HindsightMemoryConfig, fallbackMsg: string, opts?: { useDetail?: boolean; catchMsg?: string }): Promise<HindsightProbeResult> {
     let probe: HindsightProbeResult;
     try { probe = await (this.#o.probe ?? probeHindsightConnection)(cfg); }
-    catch (err) { if (opts?.catchMsg) fail(409, "memory_probe_failed", opts.catchMsg); throw err; }
+    catch (err) {
+      if (opts?.catchMsg) fail(409, "memory_probe_failed", opts.catchMsg);
+      throw err;
+    }
     if (!probe.healthy) fail(409, "memory_probe_failed", (opts?.useDetail ? probe.endpoints.find((e) => e.detail)?.detail : undefined) ?? fallbackMsg);
     return probe;
   }
@@ -372,7 +378,8 @@ export class KuloMemoryService {
       await this.#commitDoc((doc) => {
         for (const ex of Object.values(doc.jobs)) {
           if (ex.view.clientId === clientId && ex.view.id !== id && ["awaiting-input", "awaiting-confirmation", "failed"].includes(ex.view.status)) {
-            superseded.push(cloneJson(ex)); rejectJob(doc, ex, now);
+            superseded.push(cloneJson(ex));
+            rejectJob(doc, ex, now);
           }
         }
         doc.jobs[id] = { view, fingerprint, expectedRevision: raw.expectedRevision, credentialRefs: {} };
@@ -449,10 +456,13 @@ export class KuloMemoryService {
       }
       await this.#commitDoc(async (state, tx) => {
         const job = state.jobs[id]!;
-        if (decision === "reject") { rejectJob(state, job, this.#now()); return; }
+        if (decision === "reject") {
+          rejectJob(state, job, this.#now());
+          return;
+        }
         if ((await tx.doc(KuloSettingsDoc)).revisions.memory !== job.expectedRevision) fail(409, "memory_revision_conflict", "记忆设置已更新，请重新准备配置。");
         if (Object.values(state.jobs).some((o) => o.view.id !== id && o.view.status === "running")) fail(409, "memory_service_busy", "记忆服务正在处理另一项操作。");
-        job.view.status = "running"; job.view.stage = "准备执行"; job.view.updatedAt = this.#now(); delete job.view.error;
+        setJobView(job, "running", "准备执行", this.#now());
         job.taskId = Number(await tx.createTask(this.#o.operationTask, { jobId: id }, { conversationId: ROOT_CONVERSATION_ID, ownership: { kind: "conversation" }, background: true }));
       });
       if (decision === "reject") rejectedJob = current;
@@ -478,7 +488,7 @@ export class KuloMemoryService {
   }
 
   #stage = (id: string, stage: string) =>
-    this.#commitDoc((doc) => { doc.jobs[id]!.view.stage = stage.slice(0, 200); doc.jobs[id]!.view.updatedAt = this.#now(); });
+    this.#commitDoc((doc) => setJobView(doc.jobs[id]!, doc.jobs[id]!.view.status, stage, this.#now()));
 
   async #finish(job: StoredJob, config?: HindsightMemoryConfig, probe?: MemoryServiceJob["probe"]): Promise<void> {
     if (config) this.#o.validateMemory?.(config);
@@ -494,7 +504,7 @@ export class KuloMemoryService {
           ...(config.sharedReadApiKeyDisabled ? { clearSharedReadApiKey: true } : {}),
         });
       }
-      cur.view.status = "succeeded"; cur.view.stage = "已完成"; cur.view.updatedAt = this.#now();
+      setJobView(cur, "succeeded", "已完成", this.#now());
       if (probe) cur.view.probe = cloneJson(probe);
       return config ? (cloneJson(settings) as KuloDurableSettings) : undefined;
     });
@@ -518,12 +528,13 @@ export class KuloMemoryService {
       const settings = await this.#o.harness.snapshot(KuloSettingsDoc, ctx);
       if (settings?.revisions.memory !== job.expectedRevision) fail(409, "memory_revision_conflict", "记忆设置已变化，未切换连接。");
       const onProgress = (stage: string) => this.#stage(id, stage), op = job.view.operation;
-      if (op === "check") {
-        await this.#stage(id, "检测连接与权限");
-        await this.#finish(job, undefined, await this.#probeHealthy({ ...this.#o.memory(), enabled: true }, "记忆连接未通过检查。", { useDetail: true }));
+      if (op === "check" || op === "disconnect") {
+        await (op === "check"
+          ? this.#stage(id, "检测连接与权限").then(async () =>
+              this.#finish(job, undefined, await this.#probeHealthy({ ...this.#o.memory(), enabled: true }, "记忆连接未通过检查。", { useDetail: true })))
+          : this.#finish(job, this.#disconnectedConfig()));
         return;
       }
-      if (op === "disconnect") { await this.#finish(job, this.#disconnectedConfig()); return; }
       if (op === "uninstall") {
         const local = job.uninstallEndpoint === undefined ? await this.#o.local.inspect() : undefined;
         const removal = await this.#commitDoc(async (doc, tx) => {
@@ -541,27 +552,26 @@ export class KuloMemoryService {
         return;
       }
 
-      let candidate: HindsightMemoryConfig;
-      if (op === "connect") {
-        const c = job.view.connection!;
-        candidate = {
-          ...BASE_DEFAULTS, endpoint: c.endpoint, endpoints: c.endpoints ?? [], accessMode: c.accessMode, banks: c.banks,
-          routerApiKey: await this.#secret(job, "routerApiKey"),
-          ...(c.accessMode !== "private-only" ? { workerApiKey: await this.#secret(job, "workerApiKey") } : { workerApiKeyDisabled: true }),
-          ...(c.accessMode === "scoped" ? { sharedReadApiKey: await this.#secret(job, "sharedReadApiKey") } : { sharedReadApiKeyDisabled: true }),
-        };
-      } else {
-        const input: HindsightServiceCommand = compact({
-          commandId: id, model: job.view.model!, embeddings: job.view.embeddings, reranker: job.view.reranker,
-          apiKey: await this.#secret(job, "modelApiKey"), embeddingsApiKey: await this.#secret(job, "embeddingsApiKey"),
-          rerankerApiKey: await this.#secret(job, "rerankerApiKey"), onProgress,
-        });
-        const local = op === "deploy" ? await this.#o.local.deploy(input) : await this.#o.local.configure(input);
-        candidate = {
-          ...BASE_DEFAULTS, endpoint: local.endpoint, endpoints: [], accessMode: "kulo", banks: local.banks,
-          routerApiKey: local.routerApiKey, workerApiKey: local.workerApiKey, sharedReadApiKeyDisabled: true,
-        };
-      }
+      const candidate: HindsightMemoryConfig = op === "connect"
+        ? {
+            ...BASE_DEFAULTS, endpoint: job.view.connection!.endpoint, endpoints: job.view.connection!.endpoints ?? [],
+            accessMode: job.view.connection!.accessMode, banks: job.view.connection!.banks,
+            routerApiKey: await this.#secret(job, "routerApiKey"),
+            ...(job.view.connection!.accessMode !== "private-only" ? { workerApiKey: await this.#secret(job, "workerApiKey") } : { workerApiKeyDisabled: true }),
+            ...(job.view.connection!.accessMode === "scoped" ? { sharedReadApiKey: await this.#secret(job, "sharedReadApiKey") } : { sharedReadApiKeyDisabled: true }),
+          }
+        : await (async () => {
+            const input: HindsightServiceCommand = compact({
+              commandId: id, model: job.view.model!, embeddings: job.view.embeddings, reranker: job.view.reranker,
+              apiKey: await this.#secret(job, "modelApiKey"), embeddingsApiKey: await this.#secret(job, "embeddingsApiKey"),
+              rerankerApiKey: await this.#secret(job, "rerankerApiKey"), onProgress,
+            });
+            const local = op === "deploy" ? await this.#o.local.deploy(input) : await this.#o.local.configure(input);
+            return {
+              ...BASE_DEFAULTS, endpoint: local.endpoint, endpoints: [], accessMode: "kulo" as const, banks: local.banks,
+              routerApiKey: local.routerApiKey, workerApiKey: local.workerApiKey, sharedReadApiKeyDisabled: true,
+            };
+          })();
       await this.#stage(id, "验证连接与权限");
       this.#o.validateMemory?.(candidate);
       await this.#finish(job, candidate, await this.#probeHealthy(candidate, "连接或权限验证失败，原设置已保留。", { useDetail: true }));
@@ -569,15 +579,17 @@ export class KuloMemoryService {
       await this.#commitDoc((doc) => {
         const val = doc.jobs[id]!;
         if (val.view.status === "succeeded") return;
-        val.view.status = "failed"; val.view.stage = "未完成"; val.view.updatedAt = this.#now();
-        val.view.error = err instanceof MemoryServiceError || err instanceof HindsightServiceError ? err.message : "服务操作未完成，请检查本机服务后重试。";
+        setJobView(
+          val, "failed", "未完成", this.#now(),
+          err instanceof MemoryServiceError || err instanceof HindsightServiceError ? err.message : "服务操作未完成，请检查本机服务后重试。",
+        );
       });
     }
   }
 }
 
-function createMemoryServiceTask(get: () => KuloMemoryService) {
-  return defineTask<{ jobId: string }, { phase: "run" }, null>({
+export function createMemoryServiceExtension(get: () => KuloMemoryService) {
+  const operationTask = defineTask<{ jobId: string }, { phase: "run" }, null>({
     name: "kulo.memory-service-operation", version: 1, initial: () => ({ phase: "run" }),
     phases: {
       run: async (task, runtime, context) => {
@@ -589,9 +601,5 @@ function createMemoryServiceTask(get: () => KuloMemoryService) {
       await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
     },
   });
-}
-
-export function createMemoryServiceExtension(get: () => KuloMemoryService) {
-  const operationTask = createMemoryServiceTask(get);
   return Object.assign(defineExtension({ name: "kulo-memory-service", tasks: [operationTask] }), { operationTask });
 }

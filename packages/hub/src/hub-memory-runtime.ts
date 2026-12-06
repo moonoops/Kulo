@@ -9,7 +9,7 @@ import { abortConversationSafely } from "./conversation-abort.js";
 import { compact } from "./core/validation.js";
 import { BUILTIN_MEMORY_REDACTION_PENDING_FILE, scrubBuiltinMemorySecrets } from "./credential-redaction.js";
 import type { HubRuntimeGates } from "./hub-kernel-ports.js";
-import { createMemoryFlushExtension } from "./memory-flush.js";
+import { createMemoryFlushExtension, type MemoryFlushHost } from "./memory-flush.js";
 import type { createMemoryLifecycleExtension } from "./memory-lifecycle.js";
 import type { ScrubWatermarkOptions } from "./scrub-watermark.js";
 import { KuloStateDoc } from "./state.js";
@@ -18,7 +18,7 @@ import {
   classifyTicketOutcome, purgeDeletedScopeWorkingMemory, recordTicketOutcomeToWorkingMemory, revokeWorkingMemoryTerm,
 } from "./working-memory.js";
 
-export interface HubMemoryRuntimeDeps {
+export interface HubMemoryRuntimeDeps extends Pick<MemoryFlushHost, "isPersonalityCapped" | "willUseCloudModel" | "completeZeroToolJson"> {
   stateDir: string;
   getHarness: () => Harness;
   getRuntimeGates: () => Pick<HubRuntimeGates, "isClosed" | "isRecovering" | "isHandoverBarrierActive">;
@@ -29,11 +29,6 @@ export interface HubMemoryRuntimeDeps {
   onBuiltinMemoryStoreWrite?: () => void;
   isClusterStandbyActive?: () => boolean;
   redact: (text: string) => string;
-  isPersonalityCapped: () => { capped: boolean; resetAt?: number };
-  willUseCloudModel: () => Promise<boolean>;
-  completeZeroToolJson: (input: {
-    systemPrompt: string; userContent: string; maxTokens?: number; signal?: AbortSignal; allowCloudFallback?: boolean;
-  }) => Promise<string>;
 }
 
 export class HubMemoryRuntime {
@@ -90,7 +85,8 @@ export class HubMemoryRuntime {
     this.builtinMemory.rebindArchivedRootConversation(oldConvId, archivedTopicId, context);
 
   async start(options?: { hasCustomStorage?: boolean; isKnownSecret?: (text: string) => boolean; watermark?: ScrubWatermarkOptions }): Promise<void> {
-    this.#closing = false; this.#scrubClean = false;
+    this.#closing = false;
+    this.#scrubClean = false;
     const at = (f: string) => fs.existsSync(path.join(this.#deps.stateDir, f));
     if (!this.#deps.getEffectiveMemoryConfig().enabled) void this.memoryFlushExt.recoverPendingArchiveFlushes(BACKGROUND_CONTEXT).catch(() => {});
     if (at(BUILTIN_MEMORY_FAILOVER_PAUSE_FILE)) {

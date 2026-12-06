@@ -123,7 +123,10 @@ export function evaluateWatchRulesForEvents(
     if (r.apps?.length && !r.apps.some((a) => matchesWatchRuleApp(a, e.appId, e.appLabel))) return false;
     if (r.chatIds?.length) {
       const chat = (e.messageMeta?.chatId ?? "").trim().toLowerCase(), th = (e.threadHint ?? "").trim().toLowerCase();
-      if (!r.chatIds.some((id) => { const t = id.trim().toLowerCase(); return Boolean(t && (chat === t || th === t)); })) return false;
+      if (!r.chatIds.some((id) => {
+        const t = id.trim().toLowerCase();
+        return Boolean(t && (chat === t || th === t));
+      })) return false;
     }
     if (r.senders?.length && !r.senders.some((s) => matchesRuleToken([e.sender, e.title, e.subtitle, e.threadHint].filter(Boolean).join(" "), s))) return false;
     return !r.keywords?.length || r.keywords.some((kw) => matchesRuleToken([e.title, e.subtitle, e.body].filter(Boolean).join(" "), kw));
@@ -166,7 +169,10 @@ export function formatWatchRulesForPrompt(rules: readonly AssistantWatchRule[]):
   return `<user_watch_rules>\n${safeJsonForXmlTag(items)}\n</user_watch_rules>`;
 }
 
-const parseHhMm = (s: string) => { const m = HHMM_RE.exec(s.trim()); return m ? +m[1]! * 60 + +m[2]! : null; };
+const parseHhMm = (s: string) => {
+  const m = HHMM_RE.exec(s.trim());
+  return m ? +m[1]! * 60 + +m[2]! : null;
+};
 function quietHoursPred(qh?: AssistantQuietHours): ((at: number) => boolean) | undefined {
   if (!qh?.enabled) return undefined;
   const s = parseHhMm(qh.start), e = parseHhMm(qh.end);
@@ -174,7 +180,10 @@ function quietHoursPred(qh?: AssistantQuietHours): ((at: number) => boolean) | u
   const base: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
   let fmt: Intl.DateTimeFormat;
   try { fmt = new Intl.DateTimeFormat("en-GB", { ...base, timeZone: qh.timezone?.trim() || undefined }); }
-  catch (err) { if (!(err instanceof RangeError)) throw err; fmt = new Intl.DateTimeFormat("en-GB", base); }
+  catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+    fmt = new Intl.DateTimeFormat("en-GB", base);
+  }
   return (at) => {
     const p = fmt.formatToParts(at), cur = +p.find((x) => x.type === "hour")!.value * 60 + +p.find((x) => x.type === "minute")!.value;
     return s < e ? cur >= s && cur < e : cur >= s || cur < e;
@@ -186,9 +195,15 @@ export function computeQuietHoursEndAfter(qh: AssistantQuietHours | undefined, n
   const quiet = quietHoursPred(qh);
   if (!quiet?.(nowMs)) return null;
   let lo = nowMs, hi = (Math.floor(nowMs / 60_000) + 1) * 60_000;
-  while (quiet(hi)) { lo = hi; hi += 60_000; }
+  while (quiet(hi)) {
+    lo = hi;
+    hi += 60_000;
+  }
   if (quiet(hi - 1)) return hi;
-  while (hi - lo > 1) { const mid = Math.floor((lo + hi) / 2); if (quiet(mid)) lo = mid; else hi = mid; }
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (quiet(mid)) lo = mid; else hi = mid;
+  }
   return hi;
 }
 
@@ -200,7 +215,11 @@ function cleanTokens(raw: readonly string[] | undefined, redact: (t: string) => 
     if (!c) continue;
     if (minAscii && isAscii(c) && c.length < 2) throw new Error(`匹配词「${c}」过短（至少 2 字符）。`);
     const k = c.toLowerCase();
-    if (!seen.has(k)) { seen.add(k); out.push(c); if (out.length >= 12) break; }
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(c);
+      if (out.length >= 12) break;
+    }
   }
   return out.length ? out : undefined;
 }
@@ -226,7 +245,10 @@ export function sanitizeWatchRuleInput(
     expiresAt = now + Math.round(i.expiresInHours * 3_600_000);
   } else if (typeof i.expiresAt === "number" && Number.isFinite(i.expiresAt) && i.expiresAt > now) expiresAt = Math.round(i.expiresAt);
   const topic = readNonEmptyString(i.targetTopicId);
-  return compact({ label, mode, apps, senders, keywords, chatIds, condition, targetTopicId: topic && topic !== "root" ? topic.slice(0, 120) : undefined, expiresAt });
+  return compact({
+    label, mode, apps, senders, keywords, chatIds, condition,
+    targetTopicId: topic && topic !== "root" ? topic.slice(0, 120) : undefined, expiresAt,
+  });
 }
 
 export function sanitizeQuietHoursInput(i: { enabled: boolean; start?: string; end?: string; timezone?: string; allowWatchRules?: boolean }): AssistantQuietHours {
@@ -356,7 +378,10 @@ export class AssistantProactiveWakeService {
   isWakeNotified(wakeId: string): boolean {
     const at = this.#notified.get(wakeId);
     if (at === undefined) return false;
-    if (this.#now() - at > NOTIFIED_TTL) { this.#notified.delete(wakeId); return false; }
+    if (this.#now() - at > NOTIFIED_TTL) {
+      this.#notified.delete(wakeId);
+      return false;
+    }
     return true;
   }
 
@@ -376,7 +401,11 @@ export class AssistantProactiveWakeService {
       if (!sched || out.urgency !== "normal") out.soundOverride = true; else delete out.soundOverride;
       if (d.situationId) out.dedupeKey = `situation:${d.situationId}`;
     }
-    if (priv) { out.privateContext = true; out.summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH; delete out.topicTitle; }
+    if (priv) {
+      out.privateContext = true;
+      out.summary = NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH;
+      delete out.topicTitle;
+    }
     this.#host.recordSelfNotification?.(out.summary);
     return out;
   }
@@ -467,7 +496,8 @@ export class AssistantProactiveWakeService {
         return { status: "deferred_by_voice" };
       }
       if (!saved) return { status: "dismissed" };
-      this.#recordRecent(input, now); this.#notifyCard(notif, candTopic);
+      this.#recordRecent(input, now);
+      this.#notifyCard(notif, candTopic);
       return { status: "fallback_notified", topicId: candTopic, reason: "usage_capped" };
     }
 
@@ -483,7 +513,8 @@ export class AssistantProactiveWakeService {
           const updated = await h.harness.commit(async (tx) => {
             const st = await tx.doc(KuloStateDoc), t = st.topics?.[reqTopic];
             if (!topicLive(t) || !t.archived) return null;
-            t.archived = false; t.updatedAt = this.#now();
+            t.archived = false;
+            t.updatedAt = this.#now();
             return listSortedTopics(st);
           }, BACKGROUND_CONTEXT);
           if (updated) h.onTopicsChanged(updated);
@@ -517,8 +548,10 @@ export class AssistantProactiveWakeService {
           if (isPriv && !healthOk(state, reqTopic, convId)) return { kind: "skipped" as const };
           const liveTopic = state.topics?.[reqTopic];
           if (!liveTopic || liveTopic.deletedAt !== undefined || Number(liveTopic.conversationId) !== convId) return { kind: "retry_root" as const };
-          if (liveTopic.archived && !liveTopic.archivedFromRoot) { liveTopic.archived = false; liveTopic.updatedAt = ts; }
-
+          if (liveTopic.archived && !liveTopic.archivedFromRoot) {
+            liveTopic.archived = false;
+            liveTopic.updatedAt = ts;
+          }
           const paused = Boolean(state.pausedChats?.[String(convId)]);
           let failedInbox = false;
           if (!paused) {
@@ -530,7 +563,6 @@ export class AssistantProactiveWakeService {
           const itemsChanged = updateWakeCard(doc, input, ts, ts, reqTopic);
           if (ruleIds.length) recordWatchRulesTriggeredInDoc(doc, ruleIds, ts);
           if (paused || failedInbox) return { kind: "fallback" as const, reason: paused ? "chat_paused" : "failed_inbox_kept", itemsChanged };
-
           const entryData = compact({
             eventKind: "assistant_proactive_wake" as const, wakeId, situationId: sitId,
             wakeUrgency: (input.isCritical ? "critical" : "high") as "critical" | "high",
@@ -538,8 +570,7 @@ export class AssistantProactiveWakeService {
             privateContext: isPriv ? true : undefined, healthWatchRuleIds: stableWakeId ? ruleIds : undefined, createdAt: ts,
           }) as unknown as JsonObject;
           const { submissionId, contextOnly } = await submitWakeOrContextOnly(tx, watched.conversation, state, {
-            requestId: `kulo:assistant-wake:${wakeId}`, content, entryData,
-            preloadTools: readOnlyToolsForWakeSource(d.appId),
+            requestId: `kulo:assistant-wake:${wakeId}`, content, entryData, preloadTools: readOnlyToolsForWakeSource(d.appId),
           });
           return {
             kind: submissionId !== undefined ? ("woken" as const) : ("fallback" as const),
@@ -547,11 +578,9 @@ export class AssistantProactiveWakeService {
             submissionId, contextOnly, itemsChanged,
           };
         }, BACKGROUND_CONTEXT);
-
         if (committed.kind === "replayed") return replay(wakeId, committed.deliveredRuleIds);
         if (committed.kind === "retry_root") return { status: "fallback_root" } as const;
         if (committed.kind !== "woken" && committed.kind !== "fallback") return { status: committed.kind };
-
         if (committed.itemsChanged) h.onItemsChanged(committed.itemsChanged.revision, committed.itemsChanged.items);
         this.#recordRecent(input, this.#now());
         if (committed.kind === "fallback") {
@@ -559,9 +588,8 @@ export class AssistantProactiveWakeService {
           return { status: "fallback_notified", topicId: reqTopic, reason: committed.reason } as const;
         }
         if (!committed.contextOnly) h.resumeIfNotRecovering();
-        if (input.isCritical || (committed.contextOnly && !(input.skipAssistantCard && isPriv))) {
-          this.#notifyCard(notif, reqTopic, wakeId);
-        } else if (!committed.contextOnly && committed.submissionId !== undefined) {
+        if (input.isCritical || (committed.contextOnly && !(input.skipAssistantCard && isPriv))) this.#notifyCard(notif, reqTopic, wakeId);
+        else if (!committed.contextOnly && committed.submissionId !== undefined) {
           this.#watchFallback({
             ...notif, submissionId: committed.submissionId, wakeId, topicId: reqTopic, skipAssistantCard: input.skipAssistantCard,
             allowFallback: validatePriv && (() => h.harness.commit(async (tx) => !(await validatePriv(tx, await tx.doc(AssistantDoc), this.#now(), true)), BACKGROUND_CONTEXT)),
@@ -577,7 +605,8 @@ export class AssistantProactiveWakeService {
   }
 
   async close() {
-    this.#closed = true; this.#abort.abort();
+    this.#closed = true;
+    this.#abort.abort();
     if (this.#waiters.size) await Promise.race([Promise.allSettled([...this.#waiters]), new Promise<void>((r) => { setTimeout(r, 1_000).unref(); })]);
   }
 
@@ -608,8 +637,7 @@ export class AssistantProactiveWakeService {
       "要求：1. 简洁提醒并给建议；2. 需核实先只读补查；3. 回复/草稿/家居控制须用 L2 确认卡（正文 <= 400 字）或询问用户；4. 已处理或误报则简述。",
     ].join("\n");
     const body = {
-      app: d.appLabel, appId: d.appId, category: d.category, urgency: d.urgency,
-      title: i.title, summary: i.summary, digest: d.digest,
+      app: d.appLabel, appId: d.appId, category: d.category, urgency: d.urgency, title: i.title, summary: i.summary, digest: d.digest,
       samples: i.events.slice(-4).map((e) => compact({
         sender: e.sender ?? e.title, chatId: e.messageMeta?.chatId, threadHint: e.threadHint,
         body: e.body.slice(0, 500), at: new Date(e.occurredAt).toISOString(),
@@ -624,9 +652,9 @@ export class AssistantProactiveWakeService {
     if (input.dedupeExactKey) return this.#recent.some((p) => p.exact === input.dedupeExactKey);
     const fp = fuzzyFp(input);
     return this.#recent.some(({ fuzzy: p }) => Boolean(p && isSameAssistantAppFamily(p.appId, input.digest.appId) && (
-      (fp.thread.length >= 2 && p.thread === fp.thread && hasSharedContentSubstring(fp.text, p.text, 4)) ||
-      (fp.senders.some((t) => p.senders.includes(t)) && (hasSharedContentSubstring(fp.text, p.text, 4) || fp.text.length <= 12)) ||
-      hasSharedContentSubstring(fp.text, p.text, 6)
+      (fp.thread.length >= 2 && p.thread === fp.thread && hasSharedContentSubstring(fp.text, p.text, 4))
+      || (fp.senders.some((t) => p.senders.includes(t)) && (hasSharedContentSubstring(fp.text, p.text, 4) || fp.text.length <= 12))
+      || hasSharedContentSubstring(fp.text, p.text, 6)
     )));
   }
   #recordRecent(input: ExecuteProactiveWakeInput, now: number) {
@@ -640,10 +668,15 @@ export class AssistantProactiveWakeService {
     return new Promise((resolve) => {
       let done = false;
       const fin = (v: T | "timeout" | "aborted") => {
-        if (!done) { done = true; clearTimeout(t); this.#abort.signal.removeEventListener("abort", onAbort); resolve(v); }
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        this.#abort.signal.removeEventListener("abort", onAbort);
+        resolve(v);
       };
       const onAbort = () => fin("aborted"), t = setTimeout(() => fin("timeout"), ms);
-      t.unref(); this.#abort.signal.addEventListener("abort", onAbort, { once: true });
+      t.unref();
+      this.#abort.signal.addEventListener("abort", onAbort, { once: true });
       work?.then(fin, () => fin({ status: "unanswered" } as T));
     });
   }
@@ -652,7 +685,10 @@ export class AssistantProactiveWakeService {
     const emit = async () => {
       if (this.#closed || this.isWakeNotified(p.wakeId)) return;
       if (p.allowFallback) {
-        const ok = await p.allowFallback().catch(() => { if (!this.#closed) console.warn("[KuloAssistant] Health fallback check failed"); return false; });
+        const ok = await p.allowFallback().catch(() => {
+          if (!this.#closed) console.warn("[KuloAssistant] Health fallback check failed");
+          return false;
+        });
         if (!ok || this.#closed || this.isWakeNotified(p.wakeId)) return;
       }
       this.#notifyCard({ ...p, isCritical: false }, p.topicId, p.wakeId);
@@ -663,15 +699,13 @@ export class AssistantProactiveWakeService {
       const waitSub = (ms: number) => this.#raceAbort<{ status: string }>(ms, sub.wait(BACKGROUND_CONTEXT));
       let res = await waitSub(this.#host.fallbackTimeoutMs ?? FALLBACK_MS);
       if (this.#closed || res === "aborted") return;
-      if (res === "timeout" && (await sub.status(BACKGROUND_CONTEXT).catch(() => undefined))?.status === "queued" && !this.#closed) {
-        res = await waitSub(QUEUED_GRACE);
-      }
+      if (res === "timeout" && (await sub.status(BACKGROUND_CONTEXT).catch(() => undefined))?.status === "queued" && !this.#closed) res = await waitSub(QUEUED_GRACE);
       if (this.#closed || res === "aborted") return;
       if (res === "timeout" || res.status === "unanswered") return emit();
       if (res.status === "done" && p.skipAssistantCard && p.privateContext) return;
-      if ((await this.#raceAbort(this.#host.postDoneGraceMs ?? POST_DONE_MS)) === "timeout" && !this.#closed && !this.isWakeNotified(p.wakeId)) return emit();
+      if ((await this.#raceAbort(this.#host.postDoneGraceMs ?? POST_DONE_MS)) === "timeout") await emit();
     })().catch(emit);
     this.#waiters.add(task);
-    void task.finally(() => { this.#waiters.delete(task); });
+    void task.finally(() => this.#waiters.delete(task));
   }
 }

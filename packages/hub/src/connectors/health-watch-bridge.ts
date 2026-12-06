@@ -2,11 +2,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, Harness } from "@earendil-works/pi-durable";
 import { APPLE_HEALTH_DAILY_METRIC_KEYS_V2, escapeUntrustedText, safeJsonForXmlTag, type AssistantWatchRule } from "@kulo/protocol";
-import { situationIdFromKey } from "../assistant-state.js";
+import {
+  AssistantDoc, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH, isAssistantSourceEnabled, situationIdFromKey,
+} from "../assistant-state.js";
+import {
+  canAdmitHealthWatchRules, isAppleHealthWatchApp, isWithinQuietHours, matchHealthWatchRules,
+  readCommittedHealthWatchRuleIds, type ExecuteProactiveWakeInput, type ExecuteProactiveWakeOutcome,
+} from "../assistant-proactive.js";
 import type { StoredAssistantEvent } from "../assistant-ledger.js";
-import { readCommittedHealthWatchRuleIds, type ExecuteProactiveWakeInput, type ExecuteProactiveWakeOutcome } from "../assistant-proactive.js";
-import { AssistantDoc, isAssistantSourceEnabled, NEUTRAL_HEALTH_NOTIFICATION_SUMMARY_ZH } from "../assistant-state.js";
-import { canAdmitHealthWatchRules, isAppleHealthWatchApp, isWithinQuietHours, matchHealthWatchRules } from "../assistant-proactive.js";
 import { compact } from "../core/validation.js";
 import { KeyedSerialQueue } from "../hub-delivery-coordinator.js";
 import { KuloStateDoc } from "../state.js";
@@ -30,7 +33,11 @@ export interface HealthEventLogPort {
 }
 
 export function createSqliteHealthEventLogPort(getDb: () => DatabaseSync | null): HealthEventLogPort {
-  const db = () => { const d = getDb(); if (!d) throw new Error("Health event log is unavailable"); return d; };
+  const db = () => {
+    const d = getDb();
+    if (!d) throw new Error("Health event log is unavailable");
+    return d;
+  };
   return {
     isEpochCurrent: (epoch) => Boolean(db().prepare("SELECT 1 FROM sync_meta WHERE id = 1 AND clear_epoch <= ?").get(epoch)),
     hasDelivered: (key, minRev) => Boolean(db().prepare("SELECT 1 FROM health_event_log WHERE event_key = ? AND notified_revision >= ?").get(key, minRev)),
@@ -139,8 +146,7 @@ export class HealthWatchBridge {
       const situationKey = `${occurrence}:${topicId}:ep:${event.clearEpoch}`, situationId = situationIdFromKey(situationKey);
       const execute = (matchedRules: AssistantWatchRule[]) => {
         const watchRules = matchedRules.map((r) => compact({
-          label: escapeUntrustedText(r.label),
-          condition: r.condition ? escapeUntrustedText(r.condition) : undefined,
+          label: escapeUntrustedText(r.label), condition: r.condition ? escapeUntrustedText(r.condition) : undefined,
         }));
         const wakeEnvelopeOverride = [
           "[KULO_ASSISTANT_WAKE]",

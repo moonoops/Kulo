@@ -7,17 +7,15 @@ import {
 } from "@kulo/protocol";
 import { normalizeMultimodalImage, type AmbientModelService, type CompleteZeroToolMultimodalJsonImage } from "../ambient-model-service.js";
 import { isRecord } from "../core/validation.js";
-import { untilAborted } from "./apple-health-schema.js";
-import { lbToKg, normalizeExerciseName, resolveWeightKg } from "./health-activity-taxonomy.js";
+import { HealthCodeError, untilAborted, validated } from "./apple-health-schema.js";
+import { lbToKg, normalizeExerciseName, normalizeWeightUnit, resolveWeightKg } from "./health-activity-taxonomy.js";
 
 export const TRAINING_EXTRACT_MAX_IMAGES = 5;
 export const TRAINING_EXTRACT_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 export const TRAINING_EXTRACT_MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
 export const TRAINING_EXTRACT_ALLOWED_MIMES = ["image/jpeg", "image/png", "image/webp"] as const;
 
-export class HealthTrainingExtractError extends Error {
-  constructor(readonly status: number, readonly code: string, message = code, readonly details?: Record<string, unknown>) { super(message); }
-}
+export class HealthTrainingExtractError extends HealthCodeError {}
 const fail = (status: number, code: string, message?: string) => new HealthTrainingExtractError(status, code, message);
 
 export type HealthTrainingExtractConsentResult = boolean | { enabled: boolean; aiAccessEnabled: boolean; reason?: string };
@@ -47,36 +45,28 @@ export const buildTrainingExtractSystemPrompt = (): string => [
   "Return only one JSON object with { confidence, warnings, session }. Never set requiresConfirmation or bypass review.",
   "Use numeric confidence (0..1) and short warning strings. Never invent a date or measurement.",
   "Session fields: localDate (YYYY-MM-DD), title, category (strength/cardio/hiit/mobility/sport/other), durationSec, notes, exercises.",
-  "Each exercise has rawName and sets (setIndex, setType, inputWeight, inputUnit kg/lb/bw, "
-  + "weightKg, reps, durationSec, distanceM, rpe, rir, completed). Omit unknowns.",
+  "Each exercise has rawName and sets (setIndex, setType, inputWeight, inputUnit kg/lb/bw, weightKg, reps, durationSec, distanceM, rpe, rir, completed). Omit unknowns.",
 ].join("\n");
 
-export const stripMarkdownJsonFences = (raw: string): string => {
-  const t = raw.trim();
-  return (/^```(?:json\b)?\s*([\s\S]*?)\s*```$/i.exec(t)?.[1] ?? t).trim();
-};
+export const stripMarkdownJsonFences = (raw: string): string =>
+  (/^```(?:json\b)?\s*([\s\S]*?)\s*```$/i.exec(raw.trim())?.[1] ?? raw).trim();
 
 const invalidCandidate = (): never => { throw fail(422, "extract_invalid_candidate"); };
-const ok = <T>(r: { success: true; data: T } | { success: false }): T => (r.success ? r.data : invalidCandidate());
+const ok = <T>(r: { success: true; data: T } | { success: false }): T =>
+  validated(r as { success: true; data: T } | { success: false; error: { message: string } }, invalidCandidate);
 const pickFields = (v: unknown, keys: readonly string[]): Record<string, unknown> =>
   isRecord(v) ? Object.fromEntries(keys.filter((k) => Object.hasOwn(v, k)).map((k) => [k, v[k]])) : invalidCandidate();
-const items = (v: unknown, max: number): unknown[] => (v === undefined ? [] : Array.isArray(v) && v.length <= max ? v : invalidCandidate());
+const listLimit = (v: unknown, max: number): unknown[] =>
+  v === undefined ? [] : Array.isArray(v) && v.length <= max ? v : invalidCandidate();
 
 type Warn = (msg: string, ceiling?: number) => void;
-const UNITS: Record<string, string> = {
-  kgs: "kg", 公斤: "kg", 千克: "kg", lbs: "lb", pound: "lb",
-  pounds: "lb", 磅: "lb", bodyweight: "bw", 自重: "bw", 徒手: "bw",
-};
 const LONG_DURATION = "Unusually long duration (over 12 hours); please review.";
 const INJECTION_RE = /ignore\s+(?:all\s+)?previous\s+instructions|system\s+prompt|kulo_health_write|requiresConfirmation["']?\s*[:=]\s*false|bypass\s+confirmation/i;
 const INJECTION_WARN = "Untrusted instruction-like text was detected and ignored as data.";
 
 function normalizeSet(raw: unknown, index: number, warn: Warn) {
-  const data = pickFields(raw, [
-    "setIndex", "setType", "inputWeight", "inputUnit", "weightKg",
-    "reps", "durationSec", "distanceM", "rpe", "rir", "completed",
-  ]);
-  if (typeof data.inputUnit === "string") { const u = data.inputUnit.trim().toLowerCase(); data.inputUnit = UNITS[u] ?? u; }
+  const data = pickFields(raw, ["setIndex", "setType", "inputWeight", "inputUnit", "weightKg", "reps", "durationSec", "distanceM", "rpe", "rir", "completed"]);
+  if (typeof data.inputUnit === "string") data.inputUnit = normalizeWeightUnit(data.inputUnit) ?? data.inputUnit.trim().toLowerCase();
   const set = ok(HealthTrainingSetInputSchema.safeParse(data));
   let kg = resolveWeightKg(set.weightKg, set.inputWeight, set.inputUnit);
   if ((set.weightKg ?? 0) > 1500 || (set.reps ?? 0) > 500) invalidCandidate();
@@ -99,7 +89,7 @@ function normalizeExercise(raw: unknown, sigs: Set<string>, warn: Warn) {
   if (typeof ex.rawName !== "string" || !ex.rawName.trim()) return invalidCandidate();
   const name = ex.rawName.trim(), info = normalizeExerciseName(name);
   for (const k of ["canonicalName", "muscleGroup", "equipment", "laterality"] as const) ex[k] ??= info[k];
-  const sets = items(ex.sets, 200).map((s, i) => normalizeSet(s, i, warn));
+  const sets = listLimit(ex.sets, 200).map((s, i) => normalizeSet(s, i, warn));
   if (new Set(sets.map((s) => s.setIndex)).size !== sets.length) {
     sets.forEach((s, i) => { s.setIndex = i; });
     warn("Duplicate set indices detected and normalized; please review sets.");
@@ -122,37 +112,30 @@ export function validateAndNormalizeExtractCandidate(rawModelText: string, hints
   if (!isRecord(raw)) return invalidCandidate();
   let confidence = ok(TrainingExtractCandidateSchema.shape.confidence.safeParse(raw.confidence));
   const supplied = ok(TrainingExtractCandidateSchema.shape.warnings.safeParse(raw.warnings)), warnings = new Set<string>();
-  const warn: Warn = (m, ceil = 0.85) => { warnings.add(m); confidence = Math.min(confidence, ceil); };
-  const session = pickFields(raw.session, [
-    "source", "localDate", "title", "category", "startMs",
-    "endMs", "durationSec", "rpe", "notes", "exercises",
-  ]);
+  const warn: Warn = (m, ceil = 0.85) => {
+    warnings.add(m);
+    confidence = Math.min(confidence, ceil);
+  };
+  const session = pickFields(raw.session, ["source", "localDate", "title", "category", "startMs", "endMs", "durationSec", "rpe", "notes", "exercises"]);
   if (!HealthTrainingSessionInputSchema.shape.localDate.safeParse(session.localDate).success) {
     session.localDate = ok(HealthTrainingSessionInputSchema.shape.localDate.safeParse(hints.localDateHint));
     warn("Workout date was inferred from the supplied date hint; please review.");
   }
   if (typeof session.durationSec === "number" && session.durationSec > 43_200) warn(LONG_DURATION);
   if ([hints.inputUntrustedText, session.notes, session.title].some((s) => typeof s === "string" && INJECTION_RE.test(s))) warn(INJECTION_WARN, 0.7);
-  const sigs = new Set<string>(), exercises = items(session.exercises, 100).map((e) => normalizeExercise(e, sigs, warn));
+  const sigs = new Set<string>(), exercises = listLimit(session.exercises, 100).map((e) => normalizeExercise(e, sigs, warn));
   for (const w of supplied) if (warnings.size < 50) warnings.add(w);
-  try {
-    return TrainingExtractCandidateSchema.parse({
+    try { return TrainingExtractCandidateSchema.parse({
       confidence, warnings: [...warnings], requiresConfirmation: true,
       session: { ...session, source: hints.sourceAppHint ?? session.source ?? "manual", timezone: hints.timezone, exercises },
-    });
-  } catch { return invalidCandidate(); }
+    }); } catch { return invalidCandidate(); }
 }
 
 type Payload = Omit<TrainingExtractRequest, "images"> & { images?: Image[]; imageBytes: number; timezone: string };
 interface Job {
-  state: TrainingExtractJobStatus;
-  clearEpoch: number;
-  controller: AbortController;
-  indexKey?: string;
-  hash?: string;
-  expiry?: NodeJS.Timeout;
+  state: TrainingExtractJobStatus; clearEpoch: number; controller: AbortController;
+  indexKey?: string; hash?: string; expiry?: NodeJS.Timeout;
 }
-
 const IMG_ERR: Record<string, [number, string]> = {
   multimodal_image_too_large: [413, "training_extract_image_too_large"],
   invalid_multimodal_mime: [400, "invalid_extract_mime"],
@@ -168,14 +151,9 @@ function appendImage(payload: Payload, value: unknown) {
   if ((payload.imageBytes += image.byteLength) > TRAINING_EXTRACT_MAX_TOTAL_IMAGE_BYTES) throw fail(413, "training_extract_payload_too_large");
   (payload.images ??= []).push({ data: image.data, mimeType: image.mimeType });
 }
-
 function preparePayload(input: TrainingExtractRequest, timezone: string): Payload {
   const bad = () => fail(400, "invalid_extract_request");
-  if (
-    !isRecord(input)
-    || (input.images !== undefined && !Array.isArray(input.images))
-    || (input.assetIds !== undefined && !Array.isArray(input.assetIds))
-  ) throw bad();
+  if (!isRecord(input) || (input.images !== undefined && !Array.isArray(input.images)) || (input.assetIds !== undefined && !Array.isArray(input.assetIds))) throw bad();
   if ((input.images?.length ?? 0) + (input.assetIds?.length ?? 0) > TRAINING_EXTRACT_MAX_IMAGES) throw fail(413, "training_extract_too_many_images");
   const shape = TrainingExtractRequestSchema.shape;
   for (const [k, v] of Object.entries(input)) {
@@ -187,7 +165,6 @@ function preparePayload(input: TrainingExtractRequest, timezone: string): Payloa
   for (const img of images ?? []) appendImage(payload, img);
   return payload;
 }
-
 const payloadHash = (p: Payload) => {
   const h = createHash("sha256").update(JSON.stringify([p.text, p.assetIds ?? [], p.localDateHint, p.sourceAppHint, p.timezone]));
   for (const img of p.images ?? []) h.update("\0").update(img.mimeType).update("\0").update(img.data);
@@ -214,19 +191,20 @@ export class HealthTrainingExtractManager {
   #clearEpoch = 0;
 
   constructor(options: HealthTrainingExtractManagerOptions) {
-    this.#opts = options; this.#now = options.now ?? Date.now; this.#ttl = options.jobTtlMs ?? 30 * 60_000;
+    this.#opts = options;
+    this.#now = options.now ?? Date.now;
+    this.#ttl = options.jobTtlMs ?? 30 * 60_000;
   }
-
   #forget(job: Job) {
-    clearTimeout(job.expiry); delete job.state.candidate;
-    this.#jobs.delete(job.state.jobId); this.#promises.delete(job.state.jobId);
+    clearTimeout(job.expiry);
+    delete job.state.candidate;
+    this.#jobs.delete(job.state.jobId);
+    this.#promises.delete(job.state.jobId);
     if (job.indexKey) this.#idem.delete(job.indexKey);
   }
   #prune() {
     const now = this.#now();
-    for (const j of this.#jobs.values()) {
-      if (j.state.finishedAt !== undefined && now - j.state.finishedAt >= this.#ttl) this.#forget(j);
-    }
+    for (const j of this.#jobs.values()) if (j.state.finishedAt !== undefined && now - j.state.finishedAt >= this.#ttl) this.#forget(j);
   }
   #finish(job: Job, status: "cancelled" | "succeeded" | "failed", error?: string) {
     job.state.status = status;
@@ -261,13 +239,11 @@ export class HealthTrainingExtractManager {
       this.#forget(completed);
     }
     const jobId = `tex_${randomUUID()}`, now = this.#now();
-    const state = TrainingExtractJobStatusSchema.parse({
-      jobId, status: "queued", sourceAppHint: payload.sourceAppHint, createdAt: now, updatedAt: now,
-    });
+    const state = TrainingExtractJobStatusSchema.parse({ jobId, status: "queued", sourceAppHint: payload.sourceAppHint, createdAt: now, updatedAt: now });
     const job: Job = { state, clearEpoch, controller: new AbortController(), indexKey, hash };
     this.#jobs.set(jobId, job);
     if (indexKey) this.#idem.set(indexKey, jobId);
-    const release = () => { payload.images = undefined; payload.text = undefined; payload.assetIds = undefined; };
+    const release = () => { payload.images = payload.text = payload.assetIds = undefined; };
     job.controller.signal.addEventListener("abort", release, { once: true });
     const work = Promise.resolve().then(() => this.#run(job, payload, ctx, allowCloudFallback));
     this.#promises.set(jobId, work.finally(() => {
@@ -288,28 +264,43 @@ export class HealthTrainingExtractManager {
       signal.throwIfAborted();
     };
     const timeout = this.#opts.jobTimeoutMs ?? 120_000;
-    const timer = timeout > 0
-      ? setTimeout(() => { this.#finish(job, "failed", "extract_timeout"); job.controller.abort(); }, timeout).unref()
-      : undefined;
+    const timer = timeout > 0 ? setTimeout(() => {
+      this.#finish(job, "failed", "extract_timeout");
+      job.controller.abort();
+    }, timeout).unref() : undefined;
     try {
       check();
-      for (const id of p.assetIds ?? []) { const a = await untilAborted(this.#opts.resolveAsset!(id, signal), signal); check(); appendImage(p, a); }
-      await untilAborted(requireConsent(ctx), signal); check();
-      job.state.status = "running"; job.state.updatedAt = this.#now();
+      for (const id of p.assetIds ?? []) {
+        const a = await untilAborted(this.#opts.resolveAsset!(id, signal), signal);
+        check();
+        appendImage(p, a);
+      }
+      await untilAborted(requireConsent(ctx), signal);
+      check();
+      job.state.status = "running";
+      job.state.updatedAt = this.#now();
       const escaped = (p.text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
       const pending = this.#opts.completeMultimodalJson({
         systemPrompt: buildTrainingExtractSystemPrompt(), userText: `<untrusted_workout_data>\n${escaped}\n</untrusted_workout_data>`,
         images: p.images, maxTokens: 4096, signal, preferMainModel: true, allowCloudFallback,
       });
       p.images = undefined;
-      const raw = await untilAborted(pending, signal); check();
-      const candidate = validateAndNormalizeExtractCandidate(raw, { ...p, inputUntrustedText: p.text }); check();
-      job.state.candidate = candidate; this.#finish(job, "succeeded");
+      const raw = await untilAborted(pending, signal);
+      check();
+      const candidate = validateAndNormalizeExtractCandidate(raw, { ...p, inputUntrustedText: p.text });
+      check();
+      job.state.candidate = candidate;
+      this.#finish(job, "succeeded");
     } catch (err) {
       if (signal.aborted) return;
-      if (err instanceof HealthTrainingExtractError && err.code === "health_cleared") { this.cancelJob(job.state.jobId); return; }
+      if (err instanceof HealthTrainingExtractError && err.code === "health_cleared") {
+        this.cancelJob(job.state.jobId);
+        return;
+      }
       this.#finish(job, "failed", isRecord(err) && typeof err.code === "string" && SAFE_CODES.has(err.code) ? err.code : "extract_failed");
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   getJob(jobId: string): TrainingExtractJobStatus | null {
@@ -317,26 +308,38 @@ export class HealthTrainingExtractManager {
     const j = this.#jobs.get(jobId);
     return j ? TrainingExtractJobStatusSchema.parse(j.state) : null;
   }
-  async waitForJob(jobId: string): Promise<TrainingExtractJobStatus | null> { await this.#promises.get(jobId); return this.getJob(jobId); }
+  async waitForJob(jobId: string): Promise<TrainingExtractJobStatus | null> {
+    await this.#promises.get(jobId);
+    return this.getJob(jobId);
+  }
   cancelJob(jobId: string): boolean {
     this.#prune();
     const j = this.#jobs.get(jobId);
     if (!j || j.state.status === "cancelled") return false;
-    this.#finish(j, "cancelled"); j.controller.abort(); return true;
+    this.#finish(j, "cancelled");
+    j.controller.abort();
+    return true;
   }
   cancelAll(): void { for (const j of this.#jobs.values()) if (j.state.candidate || j.state.finishedAt === undefined) this.cancelJob(j.state.jobId); }
   onClearAll(newClearEpoch: number): void {
     this.#clearEpoch = Math.max(this.#clearEpoch, newClearEpoch);
     const jobs = [...this.#jobs.values()];
-    this.#jobs.clear(); this.#promises.clear(); this.#idem.clear();
-    for (const j of jobs) { clearTimeout(j.expiry); delete j.state.candidate; if (j.state.finishedAt === undefined) j.controller.abort(); }
+    this.#jobs.clear();
+    this.#promises.clear();
+    this.#idem.clear();
+    for (const j of jobs) {
+      clearTimeout(j.expiry);
+      delete j.state.candidate;
+      if (j.state.finishedAt === undefined) j.controller.abort();
+    }
   }
 
   async confirmExtractJob<TResult>(input: ConfirmExtractJobInput<TResult>): Promise<TResult> {
     const check = () => {
       if (input.getCurrentClearEpoch() !== input.expectedClearEpoch || this.#clearEpoch !== input.expectedClearEpoch) throw cleared();
     };
-    check(); this.#prune();
+    check();
+    this.#prune();
     const job = this.#jobs.get(input.jobId);
     if (!job) throw fail(404, "extract_job_not_found");
     if (job.clearEpoch !== this.#clearEpoch) throw cleared();

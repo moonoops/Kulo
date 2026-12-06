@@ -1,18 +1,22 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import {
-  HealthTrainingLogCreateSchema, HealthTrainingLogUpdateSchema, HealthTrainingLogsQuerySchema, HealthTrainingSessionSchema,
-  XunjiSyncStatusSchema, redactSensitiveText, type HealthTrainingE1rmSeries, type HealthTrainingLogCreate,
-  type HealthTrainingLogUpdate, type HealthTrainingLogsQuery, type HealthTrainingLogsResponse,
-  type HealthTrainingLogsSummary, type HealthTrainingSession, type HealthTrainingSessionInput,
-  type HealthTrainingWeeklyMuscleSets, type TrainingCategory, type XunjiSyncStatus,
+  HealthTrainingLogCreateSchema, HealthTrainingLogUpdateSchema, HealthTrainingLogsQuerySchema,
+  HealthTrainingSessionSchema, XunjiSyncStatusSchema, redactSensitiveText,
+  type HealthTrainingE1rmSeries, type HealthTrainingLogCreate, type HealthTrainingLogUpdate,
+  type HealthTrainingLogsQuery, type HealthTrainingLogsResponse, type HealthTrainingLogsSummary,
+  type HealthTrainingSession, type HealthTrainingSessionInput, type HealthTrainingWeeklyMuscleSets,
+  type TrainingCategory, type XunjiSyncStatus,
 } from "@kulo/protocol";
 import { compact } from "../core/validation.js";
 import {
-  DAY_MS, HealthBodyError, IN_JSON, dayStr, excludedSet, groupBy, inHealthTransaction,
-  placeholders, upsertSql, validated, withHealthReceipt,
+  DAY_MS, HealthBodyError, IN_JSON, TRAINING_LINK_WHERE, camelRow, camelRows, dayStr,
+  excludedSet, groupBy, inHealthTransaction, parseJsonVal, placeholders, upsertSql, validated,
+  withHealthReceipt,
 } from "./apple-health-schema.js";
-import { computeEpleyE1rmKg, isActivityCompatibleForFusion, isHardSet, normalizeExerciseName, resolveWeightKg } from "./health-activity-taxonomy.js";
+import {
+  computeEpleyE1rmKg, isActivityCompatibleForFusion, isHardSet, normalizeExerciseName, resolveWeightKg,
+} from "./health-activity-taxonomy.js";
 import {
   fuseTrainingSessionWithWorkouts, fuseWorkoutWithTrainingSessions, mergeUserRawMetaPreservingAudit,
   recalculateFusionAfterSessionDelete, type WorkoutFusionResult,
@@ -41,38 +45,28 @@ type ParsedPatch = ReturnType<typeof HealthTrainingLogUpdateSchema.parse>;
 type WriteResult = { session: HealthTrainingSession; fusion: WorkoutFusionResult | null; receipt: TrainingWriteReceipt };
 type SyncRuntime = { maskedKeyHint?: string; backfillInProgress?: boolean; backfillProgressDays?: number; backfillTotalDays?: number };
 
-const SESSION_COLS = [
-  "s.id,s.canonical_session_id canonicalSessionId,s.content_revision contentRevision,s.source,s.external_id externalId",
-  "s.local_date localDate,s.start_ms startMs,s.end_ms endMs,s.duration_sec durationSec,s.timezone,s.title,s.category,s.rpe",
-  "s.total_volume_kg totalVolumeKg,s.total_hard_sets totalHardSets,s.notes,s.fused_workout_hk_uuid fusedWorkoutHkUuid",
-  "s.fusion_confidence fusionConfidence,s.fusion_method fusionMethod,s.raw_meta_json rawMeta,s.created_at createdAt,s.updated_at updatedAt",
-].join(",");
 const MIRROR_FILTER = "COALESCE(s.fusion_method, '') != 'mirror_dedup'";
-const parseJson = (v: SQLOutputValue | undefined): RawMeta => (v == null ? null : JSON.parse(String(v)));
+const parseMeta = (v: SQLOutputValue | undefined): RawMeta => parseJsonVal<RawMeta>(v, "null");
 
-function hydrate(db: DatabaseSync, sessions: Row[], includeSets = true): HealthTrainingSession[] {
-  if (!sessions.length) return [];
+function hydrate(db: DatabaseSync, rawSessions: Row[], includeSets = true): HealthTrainingSession[] {
+  if (!rawSessions.length) return [];
+  const sessions = rawSessions.map((r) => camelRow(r));
   const ids = JSON.stringify(sessions.map((s) => s.id));
-  const exercises = db.prepare(`SELECT id,session_id sessionId,order_index orderIndex,raw_name rawName,
-    canonical_name canonicalName,muscle_group muscleGroup,equipment,laterality,superset_group supersetGroup,notes
-    FROM health_training_exercises WHERE session_id IN ${IN_JSON} ORDER BY session_id,order_index,id`).all(ids);
+  const exercises = camelRows(db, `SELECT * FROM health_training_exercises WHERE session_id IN ${IN_JSON} ORDER BY session_id,order_index,id`, ids);
   const sets = includeSets
-    ? db.prepare(`SELECT t.id,t.exercise_id exerciseId,t.set_index setIndex,t.set_type setType,t.weight_kg weightKg,
-        t.input_unit inputUnit,t.reps,t.duration_sec durationSec,t.distance_m distanceM,t.rpe,t.rir,t.completed,t.e1rm_kg e1rmKg
-        FROM health_training_sets t JOIN health_training_exercises e ON e.id=t.exercise_id
-        WHERE e.session_id IN ${IN_JSON} ORDER BY t.exercise_id,t.set_index,t.id`).all(ids)
+    ? camelRows(db, `SELECT t.* FROM health_training_sets t JOIN health_training_exercises e ON e.id=t.exercise_id
+        WHERE e.session_id IN ${IN_JSON} ORDER BY t.exercise_id,t.set_index,t.id`, ids)
     : [];
-  const links = db.prepare(`SELECT l.session_id sessionId,w.hk_uuid workoutHkUuid,l.iou_score iouScore,l.fusion_method fusionMethod,
-    CASE WHEN s.fused_workout_hk_uuid=w.hk_uuid THEN 'primary' ELSE 'secondary' END role,l.created_at createdAt,
-    w.activity_type activityType,w.start_ms startMs,w.end_ms endMs,w.duration_sec durationSec,w.avg_hr_bpm avgHrBpm,
-    w.max_hr_bpm maxHrBpm,w.active_energy_kcal activeEnergyKcal,w.source_name sourceName
+  const links = camelRows(db, `SELECT l.session_id,w.hk_uuid workout_hk_uuid,l.iou_score,l.fusion_method,
+    CASE WHEN s.fused_workout_hk_uuid=w.hk_uuid THEN 'primary' ELSE 'secondary' END role,l.created_at,
+    w.activity_type,w.start_ms,w.end_ms,w.duration_sec,w.avg_hr_bpm,w.max_hr_bpm,w.active_energy_kcal,w.source_name
     FROM health_training_workout_links l JOIN health_workouts w ON w.hk_uuid=l.workout_hk_uuid
-    JOIN health_training_sessions s ON s.id=l.session_id WHERE s.id IN ${IN_JSON} ORDER BY l.session_id,role,l.iou_score DESC,w.hk_uuid`).all(ids);
+    JOIN health_training_sessions s ON s.id=l.session_id WHERE s.id IN ${IN_JSON} ORDER BY l.session_id,role,l.iou_score DESC,w.hk_uuid`, ids);
   const exBySess = groupBy(exercises, (r) => String(r.sessionId));
   const setsByEx = groupBy(sets, (r) => String(r.exerciseId));
   const linksBySess = groupBy(links, (r) => String(r.sessionId));
-  return sessions.map((s) => HealthTrainingSessionSchema.parse({
-    ...s, rawMeta: parseJson(s.rawMeta),
+  return sessions.map(({ rawMetaJson, ...s }) => HealthTrainingSessionSchema.parse({
+    ...s, rawMeta: parseMeta(rawMetaJson),
     exercises: (exBySess.get(String(s.id)) ?? []).map((e) => ({
       ...e, sets: (setsByEx.get(String(e.id)) ?? []).map((t) => ({ ...t, completed: t.completed === 1 })),
     })),
@@ -81,16 +75,11 @@ function hydrate(db: DatabaseSync, sessions: Row[], includeSets = true): HealthT
 }
 
 export const getTrainingSessionById = (db: DatabaseSync, sessionId: string): HealthTrainingSession | null =>
-  inHealthTransaction(
-    db,
-    () => hydrate(db, db.prepare(`SELECT ${SESSION_COLS} FROM health_training_sessions s WHERE s.id=?`).all(sessionId))[0] ?? null,
-    true,
-  );
+  inHealthTransaction(db, () => hydrate(db, db.prepare("SELECT * FROM health_training_sessions WHERE id=?").all(sessionId))[0] ?? null, true);
 
 export const getTrainingSessionsForWorkout = (db: DatabaseSync, workoutHkUuid: string): HealthTrainingSession[] =>
-  inHealthTransaction(db, () => hydrate(db, db.prepare(`SELECT ${SESSION_COLS} FROM health_training_sessions s
-    WHERE s.fused_workout_hk_uuid=? OR EXISTS (SELECT 1 FROM health_training_workout_links l WHERE l.session_id=s.id AND l.workout_hk_uuid=?)
-    ORDER BY (s.fused_workout_hk_uuid=?) DESC, s.local_date, s.start_ms, s.id`).all(workoutHkUuid, workoutHkUuid, workoutHkUuid)), true);
+  inHealthTransaction(db, () => hydrate(db, db.prepare(`SELECT * FROM health_training_sessions s
+    ${TRAINING_LINK_WHERE} ORDER BY (s.fused_workout_hk_uuid=?) DESC, s.local_date, s.start_ms, s.id`).all(workoutHkUuid, workoutHkUuid, workoutHkUuid)), true);
 
 const requireSession = (db: DatabaseSync, id: string, replayReceipt?: TrainingWriteReceipt) => {
   const s = getTrainingSessionById(db, id);
@@ -114,7 +103,8 @@ function withReceipt<T extends { receipt: TrainingWriteReceipt }>(
     let fresh: T | undefined;
     try {
       const { replayed, result: receipt } = withHealthReceipt<TrainingWriteReceipt>(db, {
-        key, action, payload, now, onConflict: () => { throw fail(409, "idempotency_payload_mismatch"); },
+        key, action, payload, now,
+        onConflict: () => { throw fail(409, "idempotency_payload_mismatch"); },
       }, () => (fresh = work()).receipt);
       return { ...(replayed ? onReplay(receipt) : fresh!), replayed };
     } catch (err) {
@@ -126,16 +116,8 @@ function withReceipt<T extends { receipt: TrainingWriteReceipt }>(
 
 function replaceExercises(db: DatabaseSync, sessionId: string, exercises: ParsedCreate["exercises"]) {
   db.prepare("DELETE FROM health_training_exercises WHERE session_id=?").run(sessionId);
-  const exStmt = db.prepare(
-    `INSERT INTO health_training_exercises(`
-    + `id,session_id,order_index,raw_name,canonical_name,muscle_group,equipment,laterality,superset_group,notes`
-    + `) VALUES(${placeholders(10)})`,
-  );
-  const setStmt = db.prepare(
-    `INSERT INTO health_training_sets(`
-    + `id,exercise_id,set_index,set_type,weight_kg,input_unit,reps,duration_sec,distance_m,rpe,rir,completed,e1rm_kg`
-    + `) VALUES(${placeholders(13)})`,
-  );
+  const exStmt = db.prepare("INSERT INTO health_training_exercises(id,session_id,order_index,raw_name,canonical_name,muscle_group,equipment,laterality,superset_group,notes) VALUES(?,?,?,?,?,?,?,?,?,?)");
+  const setStmt = db.prepare("INSERT INTO health_training_sets(id,exercise_id,set_index,set_type,weight_kg,input_unit,reps,duration_sec,distance_m,rpe,rir,completed,e1rm_kg) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
   let volume = 0, hardSets = 0;
   for (const [order, ex] of exercises.entries()) {
     const norm = normalizeExerciseName(ex.rawName), id = ex.id ?? randomUUID();
@@ -149,7 +131,10 @@ function replaceExercises(db: DatabaseSync, sessionId: string, exercises: Parsed
       setStmt.run(set.id ?? randomUUID(), id, set.setIndex ?? i, set.setType, kg, set.inputUnit, set.reps ?? null,
         set.durationSec ?? null, set.distanceM ?? null, set.rpe ?? null, set.rir ?? null,
         Number(set.completed), computeEpleyE1rmKg({ ...set, weightKg: kg, reps: set.reps }));
-      if (isHardSet(set)) { hardSets++; volume += (kg ?? 0) * (set.reps ?? 0); }
+      if (isHardSet(set)) {
+        hardSets++;
+        volume += (kg ?? 0) * (set.reps ?? 0);
+      }
     }
   }
   if (!Number.isFinite(volume)) throw fail(400, "training_volume_out_of_range");
@@ -199,13 +184,10 @@ function finishWrite(db: DatabaseSync, id: string, action: string, now: number, 
   for (const uuid of former) fusion = fuseWorkoutWithTrainingSessions(db, uuid, now).results.find((r) => r.sessionId === id) ?? fusion;
   const session = requireSession(db, id);
   return {
-    session,
-    fusion,
+    session, fusion,
     receipt: {
-      ok: true, action, sessionId: id,
-      canonicalSessionId: session.canonicalSessionId,
-      contentRevision: session.contentRevision,
-      updatedAt: now,
+      ok: true, action, sessionId: id, canonicalSessionId: session.canonicalSessionId,
+      contentRevision: session.contentRevision, updatedAt: now,
     },
   };
 }
@@ -224,7 +206,7 @@ export function upsertTrainingSession(
     const id = existing ? String(existing.id) : data.id ?? randomUUID();
     const timed = data.startMs != null && data.endMs != null && data.endMs > data.startMs;
     const former = existing && autoFuse ? formerFallbackCandidates(db, existing, { ...data, timed }) : [];
-    const fields = sessionFields(data, parseJson(existing?.raw_meta_json), true);
+    const fields = sessionFields(data, parseMeta(existing?.raw_meta_json), true);
     if (existing) {
       fields.source = data.source;
       if (data.externalId !== undefined || existing.source !== data.source) fields.external_id = data.externalId ?? null;
@@ -232,8 +214,7 @@ export function upsertTrainingSession(
     } else {
       const row = {
         id, canonical_session_id: id, source: data.source,
-        external_id: data.externalId ?? null, created_at: now, updated_at: now,
-        ...fields,
+        external_id: data.externalId ?? null, created_at: now, updated_at: now, ...fields,
       };
       const keys = Object.keys(row);
       db.prepare(`INSERT INTO health_training_sessions(${keys.join(",")}) VALUES(${placeholders(keys.length)})`).run(...Object.values(row));
@@ -267,7 +248,7 @@ export function updateTrainingSession(
       category: data.category ?? String(cur.category),
       timed: start != null && end != null && end > start,
     }) : [];
-    updateFields(db, sessionId, sessionFields(data, parseJson(cur.raw_meta_json), false), now);
+    updateFields(db, sessionId, sessionFields(data, parseMeta(cur.raw_meta_json), false), now);
     if (data.exercises !== undefined) replaceExercises(db, sessionId, data.exercises);
     return finishWrite(db, sessionId, action, now, autoFuse, former);
   }, (saved) => ({ session: requireSession(db, sessionId, saved), fusion: null, receipt: saved }));
@@ -308,8 +289,14 @@ function trainingSummary(db: DatabaseSync, fromSql: string, args: string[], sess
     GROUP BY weekStart,muscle ORDER BY weekStart,muscle`).iterate(...args)) {
     const ws = String(r.weekStart), m = String(r.muscle), c = Number(r.hardSets), v = Number(r.volume);
     const wk = breakdown.get(ws) ?? { weekStart: ws, setsByMuscle: {}, totalHardSets: 0, totalVolumeKg: 0 };
-    if (c) { wk.setsByMuscle[m] = c; muscleTotals.set(m, (muscleTotals.get(m) ?? 0) + c); }
-    wk.totalHardSets += c; wk.totalVolumeKg += v; totalHardSets += c; totalVolumeKg += v;
+    if (c) {
+      wk.setsByMuscle[m] = c;
+      muscleTotals.set(m, (muscleTotals.get(m) ?? 0) + c);
+    }
+    wk.totalHardSets += c;
+    wk.totalVolumeKg += v;
+    totalHardSets += c;
+    totalVolumeKg += v;
     breakdown.set(ws, wk);
   }
   const series = new Map<string, HealthTrainingE1rmSeries>();
@@ -326,8 +313,12 @@ function trainingSummary(db: DatabaseSync, fromSql: string, args: string[], sess
     const pt = { localDate: date, e1rmKg: kg, weightKg: Number(r.weightKg), reps: Number(r.reps), sessionId: String(r.sessionId) };
     const lift = series.get(name);
     if (lift) {
-      lift.latestDate = date; lift.latestE1rmKg = kg;
-      if (kg > lift.bestE1rmKg) { lift.bestE1rmKg = kg; lift.bestDate = date; }
+      lift.latestDate = date;
+      lift.latestE1rmKg = kg;
+      if (kg > lift.bestE1rmKg) {
+        lift.bestE1rmKg = kg;
+        lift.bestDate = date;
+      }
       lift.points.push(pt);
     } else {
       series.set(name, {
@@ -350,8 +341,14 @@ export function queryTrainingLogs(db: DatabaseSync, query: HealthTrainingLogsQue
     const toDate = q.fromDate && end < q.fromDate ? q.fromDate : end;
     const fromDate = q.fromDate ?? dayStr(Math.max(Date.parse("0000-01-01"), Date.parse(toDate) - ((q.days ?? 30) - 1) * DAY_MS));
     const conds = ["s.local_date BETWEEN ? AND ?"], args: string[] = [fromDate, toDate], exConds = ["e.session_id=s.id"];
-    for (const k of ["source", "category"] as const) if (q[k]) { conds.push(`s.${k}=?`); args.push(q[k]); }
-    if (q.muscleGroup) { exConds.push("e.muscle_group=?"); args.push(q.muscleGroup); }
+    for (const k of ["source", "category"] as const) if (q[k]) {
+      conds.push(`s.${k}=?`);
+      args.push(q[k]);
+    }
+    if (q.muscleGroup) {
+      exConds.push("e.muscle_group=?");
+      args.push(q.muscleGroup);
+    }
     if (q.exercise) {
       const term = q.exercise.trim();
       if (term) {
@@ -362,7 +359,7 @@ export function queryTrainingLogs(db: DatabaseSync, query: HealthTrainingLogsQue
     if (exConds.length > 1) conds.push(`EXISTS(SELECT 1 FROM health_training_exercises e WHERE ${exConds.join(" AND ")})`);
     const fromSql = `FROM health_training_sessions s WHERE ${conds.join(" AND ")}`;
     const counts = db.prepare(`SELECT COUNT(*) total, COUNT(*) FILTER(WHERE ${MIRROR_FILTER}) regular ${fromSql}`).get(...args)!;
-    const rows = db.prepare(`SELECT ${SESSION_COLS} ${fromSql} ${q.includeMirrorDedup ? "" : `AND ${MIRROR_FILTER}`}
+    const rows = db.prepare(`SELECT * ${fromSql} ${q.includeMirrorDedup ? "" : `AND ${MIRROR_FILTER}`}
       ORDER BY s.local_date DESC,s.start_ms DESC,s.created_at DESC,s.id LIMIT ? OFFSET ?`).all(...args, q.limit, q.offset);
     const weeks = Math.max(1, ((Date.parse(toDate) - Date.parse(fromDate)) / DAY_MS + 1) / 7);
     return {
@@ -375,12 +372,12 @@ export function queryTrainingLogs(db: DatabaseSync, query: HealthTrainingLogsQue
 export function readTrainingSyncState(db: DatabaseSync, source: string): TrainingSyncStateRecord | null {
   const r = db.prepare("SELECT * FROM health_training_sync_state WHERE source=?").get(source);
   if (!r) return null;
-  const keys = JSON.parse(String(r.schema_drift_keys_json ?? "[]"));
+  const keys = parseJsonVal<unknown>(r.schema_drift_keys_json, "[]");
   return {
     source, enabled: r.enabled === 1, vaultRef: r.vault_ref as string | null, boundOrigin: r.bound_origin as string | null,
     lastSyncedDate: r.last_synced_date as string | null, lastSyncAt: r.last_sync_at as number | null, lastError: r.last_error as string | null,
     consecutiveAuthFails: Number(r.consecutive_auth_fails), schemaDriftCount: Number(r.schema_drift_count),
-    schemaDriftKeys: Array.isArray(keys) ? keys : Object.keys(keys), config: parseJson(r.config_json),
+    schemaDriftKeys: Array.isArray(keys) ? keys : Object.keys(keys as object), config: parseMeta(r.config_json),
   };
 }
 

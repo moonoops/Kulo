@@ -43,15 +43,24 @@ interface AssistantToolsHost extends WatchToolHost {
   isConversationInProactiveWake?(id: number): Promise<boolean>;
   configureNotifications(i: { enabled?: boolean; muteApp?: string; unmuteApp?: string }): Promise<AssistantWorkspaceSnapshot>;
   configureSpark(i: { enabled: boolean }): Promise<SparkConnectorSnapshot>;
-  configureHomeAssistant(i: { enabled?: boolean; baseUrl?: string; token?: string; clearToken?: boolean; sentinel?: Partial<HomeAssistantSentinelConfig>; announce?: Partial<HomeAssistantAnnounceConfig> }): Promise<HomeAssistantSnapshot>;
+  configureHomeAssistant(i: {
+    enabled?: boolean; baseUrl?: string; token?: string; clearToken?: boolean;
+    sentinel?: Partial<HomeAssistantSentinelConfig>; announce?: Partial<HomeAssistantAnnounceConfig>;
+  }): Promise<HomeAssistantSnapshot>;
   configureLark(i: { enabled?: boolean; selectedProfiles?: string[] }): Promise<LarkConnectorSnapshot>;
   proposeDecisionCard(i: Parameters<AssistantCoordinator["proposeDecisionCard"]>[0]): Promise<AssistantItemView>;
-  configureBackgroundModel(i: { mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean }): Promise<{ requiresConfirmation?: boolean; proposal?: Record<string, unknown>; snapshot: AssistantWorkspaceSnapshot }>;
+  configureBackgroundModel(i: {
+    mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean;
+  }): Promise<{ requiresConfirmation?: boolean; proposal?: Record<string, unknown>; snapshot: AssistantWorkspaceSnapshot }>;
 }
 
 const LIMITS = { maxBytes: 24_000, maxLines: 200 };
 const fail = (m: string) => rawToolResult(toolErrorResult(m));
-const req = (v: string | undefined, m: string) => { const t = v?.trim(); if (!t) throw new Error(m); return t; };
+const req = (v: string | undefined, m: string) => {
+  const t = v?.trim();
+  if (!t) throw new Error(m);
+  return t;
+};
 const parseObj = <T>(raw: string | undefined, name: string) => JSON.parse(req(raw, `缺少 ${name}`)) as T;
 const guardMain = (allowSettings = false) =>
   async (api: ToolExecutionApi, ctx: Parameters<typeof isMainOrchestratorApi>[1]) => {
@@ -69,21 +78,24 @@ type CardOpts = {
   envId?: string; op: string; params: Record<string, unknown>;
 };
 
-async function proposeL2(host: AssistantToolsHost, api: ToolExecutionApi, o: CardOpts) {
+const cardRes = async (host: AssistantToolsHost, api: ToolExecutionApi, o: CardOpts, extra: Record<string, unknown> = {}) => {
   const suppressAlertNotification = o.wake
     ? Boolean(await host.isConversationInProactiveWake?.(Number(api.conversationId))) : undefined;
-  return host.proposeDecisionCard(compact({
-    situationKey: o.key, sourceApp: o.app, sourceLabel: o.src, envName: o.envName,
-    title: o.title.slice(0, 80), summary: o.summary.slice(0, 300), suppressAlertNotification,
-    pendingAction: compact({
-      actionId: `${o.pfx}-${randomUUID().slice(0, 8)}`, kind: o.kind, label: o.label,
-      targetLabel: o.target.slice(0, 120), previewText: o.preview.slice(0, 400),
-      driverId: o.driver, envId: o.envId, operation: o.op, params: o.params,
-    }) as AssistantPendingAction,
-  }));
-}
-const haCard = (h: AssistantToolsHost, api: ToolExecutionApi, o: Omit<CardOpts, "app" | "src" | "driver">) =>
-  proposeL2(h, api, { ...o, app: "home-assistant", src: "智能家居", driver: "home-assistant" });
+  return {
+    proposed: true, ...extra,
+    card: await host.proposeDecisionCard(compact({
+      situationKey: o.key, sourceApp: o.app, sourceLabel: o.src, envName: o.envName,
+      title: o.title.slice(0, 80), summary: o.summary.slice(0, 300), suppressAlertNotification,
+      pendingAction: compact({
+        actionId: `${o.pfx}-${randomUUID().slice(0, 8)}`, kind: o.kind, label: o.label,
+        targetLabel: o.target.slice(0, 120), previewText: o.preview.slice(0, 400),
+        driverId: o.driver, envId: o.envId, operation: o.op, params: o.params,
+      }) as AssistantPendingAction,
+    })),
+  };
+};
+const haCardRes = (h: AssistantToolsHost, api: ToolExecutionApi, o: Omit<CardOpts, "app" | "src" | "driver">, extra?: Record<string, unknown>) =>
+  cardRes(h, api, { ...o, app: "home-assistant", src: "智能家居", driver: "home-assistant" }, extra);
 
 export function createAssistantWatchTool(get: () => WatchToolHost) {
   return defineJsonTool({
@@ -125,9 +137,15 @@ export function createAssistantWatchTool(get: () => WatchToolHost) {
           mutedApps: ws.mutedApps,
         };
       };
-      if (a.action === "list") { const [st, src] = await Promise.all([wr.list(), summarize()]); return { rules: st.rules, quietHours: st.quietHours ?? null, ...src }; }
+      if (a.action === "list") {
+        const [st, src] = await Promise.all([wr.list(), summarize()]);
+        return { rules: st.rules, quietHours: st.quietHours ?? null, ...src };
+      }
       if (a.action === "set_quiet_hours") {
-        return { quietHours: await wr.setQuietHours(sanitizeQuietHoursInput({ enabled: a.quiet_enabled !== false, start: a.quiet_start, end: a.quiet_end, timezone: a.quiet_timezone, allowWatchRules: a.allow_watch_rules })) };
+        const qh = sanitizeQuietHoursInput({
+          enabled: a.quiet_enabled !== false, start: a.quiet_start, end: a.quiet_end, timezone: a.quiet_timezone, allowWatchRules: a.allow_watch_rules,
+        });
+        return { quietHours: await wr.setQuietHours(qh) };
       }
       if (a.action === "create") {
         const cur = (await api.snapshot(KuloStateDoc, ctx))?.conversationToTopic?.[String(api.conversationId)];
@@ -297,18 +315,15 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
             const body = req(a.body, "需要 body。"), st = await host.sparkMail.status(compact({ envId: a.env_id }));
             const to = a.to?.trim(), subj = a.subject?.trim();
             const rcpt = to ? (subj ? `${to} · ${subj}` : to) : (subj || "Spark 草稿箱");
-            return {
-              proposed: true,
-              card: await proposeL2(host, api, {
-                key: `spark-mail:${a.thread_id || to || subj || randomUUID()}`,
-                app: "com.readdle.SparkDesktop", src: "Spark Mail", envName: st.envName,
-                title: a.title?.trim() || subj || "邮件回复草稿待确认",
-                summary: `已预拟草稿（${rcpt.slice(0, 80)}），确认后存至 Spark 草稿箱。`,
-                wake: true, pfx: "spark-draft", kind: "spark_create_draft", label: "确认存为草稿",
-                target: rcpt, preview: body, driver: "spark-mail", envId: st.envId,
-                op: "create_draft", params: compact({ replyToThreadId: a.thread_id, to: a.to, subject: a.subject, body: body.slice(0, 8_000) }),
-              }),
-            };
+            return cardRes(host, api, {
+              key: `spark-mail:${a.thread_id || to || subj || randomUUID()}`,
+              app: "com.readdle.SparkDesktop", src: "Spark Mail", envName: st.envName,
+              title: a.title?.trim() || subj || "邮件回复草稿待确认",
+              summary: `已预拟草稿（${rcpt.slice(0, 80)}），确认后存至 Spark 草稿箱。`,
+              wake: true, pfx: "spark-draft", kind: "spark_create_draft", label: "确认存为草稿",
+              target: rcpt, preview: body, driver: "spark-mail", envId: st.envId,
+              op: "create_draft", params: compact({ replyToThreadId: a.thread_id, to: a.to, subject: a.subject, body: body.slice(0, 8_000) }),
+            });
           }
           const op = ({ emails: "list_emails", thread: "read_thread", events: "list_events", search: "search" } as const)[a.action];
           const res = await host.sparkMail.invokeRead(op, compact({
@@ -334,6 +349,7 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
         replay: "safe", outputLimits: LIMITS, guard: guardMain(true), catchError: redactCatch(get, "HA 操作失败。"),
         execute: async (a, api) => {
           const host = get(), ha = host.homeAssistant;
+          const card = (o: Omit<CardOpts, "app" | "src" | "driver">, extra?: Record<string, unknown>) => haCardRes(host, api, o, extra);
           switch (a.action) {
             case "status": return ha.status({ includeMigration: true });
             case "migration_guide": return ha.adviseMigration();
@@ -354,48 +370,39 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
             case "restore_automation": return ha.restoreAutomationBackup(compact({ backupId: a.backup_id, configId: a.config_id }));
             case "propose_automation": {
               const v = await ha.validateAutomationDraft(parseObj<Record<string, unknown>>(a.automation_json, "automation_json"));
-              const configId = a.config_id?.trim() || `kulo_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-              const sum = a.preview?.trim() || v.humanSummary;
-              return {
-                proposed: true, configId, summary: v.humanSummary,
-                card: await haCard(host, api, {
-                  key: `ha:auto:${configId}`, title: a.title?.trim() || `家居配置：${v.alias}`,
-                  summary: sum, pfx: "ha-auto", kind: "ha_upsert_automation", label: "确认生效", target: v.alias,
-                  preview: sum, op: "upsert_automation", params: { configId, config: v.normalized },
-                }),
-              };
+              const configId = a.config_id?.trim() || `kulo_${randomUUID().replaceAll("-", "").slice(0, 12)}`, sum = a.preview?.trim() || v.humanSummary;
+              return card({
+                key: `ha:auto:${configId}`, title: a.title?.trim() || `家居配置：${v.alias}`,
+                summary: sum, pfx: "ha-auto", kind: "ha_upsert_automation", label: "确认生效", target: v.alias,
+                preview: sum, op: "upsert_automation", params: { configId, config: v.normalized },
+              }, { configId, summary: v.humanSummary });
             }
             case "propose_delete_automation": {
               const configId = req(a.config_id, "需要 config_id。"), m = ha.listAutomations().find((x) => x.configId === configId);
               if (m && !m.editable) return fail(`「${m.name}」为只读配置，无法删除。`);
-              if (m && /(?:alarm|security|smoke|gas|leak|门锁|安防|烟雾|燃气|漏水)/i.test(`${m.name} ${m.entityId}`)) {
-                return fail(`物理安防红线：禁止删除「${m.name}」。`);
-              }
+              if (m && /(?:alarm|security|smoke|gas|leak|门锁|安防|烟雾|燃气|漏水)/i.test(`${m.name} ${m.entityId}`)) return fail(`物理安防红线：禁止删除「${m.name}」。`);
               const label = m?.name ?? configId, prev = a.preview?.trim() || `移除自动化：${label}`;
-              return {
-                proposed: true, configId,
-                card: await haCard(host, api, {
-                  key: `ha:auto-del:${configId}`, title: a.title?.trim() || `移除家居配置：${label}`,
-                  summary: prev, pfx: "ha-del", kind: "ha_delete_automation", label: "确认移除", target: label,
-                  preview: prev, op: "delete_automation", params: { configId },
-                }),
-              };
+              return card({
+                key: `ha:auto-del:${configId}`, title: a.title?.trim() || `移除家居配置：${label}`,
+                summary: prev, pfx: "ha-del", kind: "ha_delete_automation", label: "确认移除", target: label,
+                preview: prev, op: "delete_automation", params: { configId },
+              }, { configId });
             }
             case "propose_action": {
               if (!a.domain || !a.service) return fail("需要 domain 与 service。");
               const sd = sanitizeServiceData(a.service_data_json), ents = ha.listEntities();
               const map = new Map(ents.entities.map((x) => [x.entityId, x])), t = a.entity_id ? map.get(a.entity_id) : undefined;
-              await assertSafeHaServiceCallDeep({ domain: a.domain, service: a.service, entityId: a.entity_id, deviceClass: t?.deviceClass, serviceData: sd, triggerSource: "user_confirmed_l2", context: { entities: map, stale: ents.stale } });
+              await assertSafeHaServiceCallDeep({
+                domain: a.domain, service: a.service, entityId: a.entity_id, deviceClass: t?.deviceClass,
+                serviceData: sd, triggerSource: "user_confirmed_l2", context: { entities: map, stale: ents.stale },
+              });
               const tgt = t?.name || a.entity_id || `${a.domain}.${a.service}`;
               const prev = a.preview?.trim() ? `${a.domain}.${a.service} → ${tgt}（${a.preview.trim()}）` : `${a.domain}.${a.service} → ${tgt}`;
-              return {
-                proposed: true,
-                card: await haCard(host, api, {
-                  key: `ha:${a.entity_id || `${a.domain}.${a.service}`}`, title: a.title?.trim() || `家居控制：${tgt}`,
-                  summary: prev, wake: true, pfx: "ha", kind: "ha_call_service", label: "确认执行", target: tgt,
-                  preview: prev, op: `${a.domain}.${a.service}`, params: compact({ domain: a.domain, service: a.service, entityId: a.entity_id, serviceData: sd }),
-                }),
-              };
+              return card({
+                key: `ha:${a.entity_id || `${a.domain}.${a.service}`}`, title: a.title?.trim() || `家居控制：${tgt}`,
+                summary: prev, wake: true, pfx: "ha", kind: "ha_call_service", label: "确认执行", target: tgt,
+                preview: prev, op: `${a.domain}.${a.service}`, params: compact({ domain: a.domain, service: a.service, entityId: a.entity_id, serviceData: sd }),
+              });
             }
             default:
               if (!a.domain || !a.service) return fail("需要 domain 与 service。");
@@ -424,17 +431,14 @@ export function createAssistantToolsExtension(get: () => AssistantToolsHost) {
           if (a.action === "read_chat") return lark.readChat({ ...q, chatId: req(a.chat_id, "需要 chat_id。") });
           if (a.action === "search_messages") return lark.searchMessages(compact({ ...q, chatId: a.chat_id?.trim() || undefined }));
           const chatId = req(a.chat_id, "需要 chat_id 与 text。"), text = req(a.text, "需要 chat_id 与 text。"), profile = a.profile?.trim() || "default";
-          return {
-            proposed: true,
-            card: await proposeL2(host, api, {
-              key: `lark:${profile}:${chatId}`, app: `lark:${profile}`,
-              src: profile === "default" ? "飞书" : `飞书 (${profile})`,
-              title: a.title?.trim() || "飞书回复待确认", summary: text.slice(0, 140),
-              wake: true, pfx: "lark-reply", kind: "lark_send_reply", label: "确认发送",
-              target: chatId, preview: text, driver: "lark-cli", op: "im.messages.send",
-              params: { profile, chatId, text: text.slice(0, 4_000) },
-            }),
-          };
+          return cardRes(host, api, {
+            key: `lark:${profile}:${chatId}`, app: `lark:${profile}`,
+            src: profile === "default" ? "飞书" : `飞书 (${profile})`,
+            title: a.title?.trim() || "飞书回复待确认", summary: text.slice(0, 140),
+            wake: true, pfx: "lark-reply", kind: "lark_send_reply", label: "确认发送",
+            target: chatId, preview: text, driver: "lark-cli", op: "im.messages.send",
+            params: { profile, chatId, text: text.slice(0, 4_000) },
+          });
         },
       }),
       createAssistantWatchTool(get),
