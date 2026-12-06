@@ -63,7 +63,15 @@ const wf = vi.waitFor;
 const js = JSON.stringify;
 const noop = () => {};
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const has = (v: string | readonly unknown[], p: unknown) => expect(v).toContain(p);
+const hasEq = (v: readonly unknown[], p: unknown) => expect(v).toContainEqual(p);
+const arrC = (a: unknown[]) => expect.arrayContaining(a);
+const strC = (s: string) => expect.stringContaining(s);
 const match = (a: unknown, b: unknown) => expect(a).toMatchObject(b as Record<string, unknown>);
+const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
+const wfC = (fn: { mock: { calls: unknown[] } }, n = 1, timeout?: number) =>
+  wf(() => is(fn.mock.calls.length, n), timeout ? { timeout } : undefined);
 const sc = (p: Partial<VoiceCallScope> = {}): VoiceCallScope => ({ topicId: "t1", principalId: "u1", clientId: "w1", commandId: "s1", ...p });
 const msg = (id: number, text: string, extra: Partial<ChatDisplayItem> = {}): ChatDisplayItem => ({ id, role: "assistant", text, ...extra });
 const txE = (role: "user" | "assistant", text: string, id: string, final = true): VoiceCallEvent => ({ type: "transcript", role, text, id, final });
@@ -192,8 +200,7 @@ async function hubFx(opts: { localEnv?: boolean, autoClose?: boolean, http?: boo
   const answer = vi.fn((_ctx?: unknown) => textTurn("已处理"));
   const f = await createHubFixture({
     prefix: "kulo-vh-", enableLocalEnv: opts.localEnv ?? false, http: opts.http ?? true,
-    respond: (ctx) => answer(ctx), hubInit: { voiceAsr: asr, voiceOpenLive: opts.openLive ?? openLive },
-  });
+    respond: (ctx) => answer(ctx), hubInit: { voiceAsr: asr, voiceOpenLive: opts.openLive ?? openLive } });
   const enableCall = async (p: "gemini" | "openai" = "gemini") => f.hub.voice.configure({
     expectedRevision: (await f.hub.voice.snapshot()).revision,
     call: { enabled: true, provider: p, modelId: p === "gemini" ? GM : OA, voice: p === "gemini" ? "Kore" : "marin", apiKey: KEY },
@@ -216,7 +223,7 @@ async function hubFx(opts: { localEnv?: boolean, autoClose?: boolean, http?: boo
   const state = () => f.hub.harness.snapshot(KuloStateDoc, BG);
   const ctx = () => f.hub.rootConversation.context(BG);
   const emitTx = (role: "user" | "assistant", text: string, id: string) => up!.onEvent(txE(role, text, id));
-  const waitTx = (callId: string) => wf(async () => expect((await ctx()).entries.some((e) => VoiceTranscriptEntry.is(e) && e.data.callId === callId)).toBe(true), { timeout: 10_000 });
+  const waitTx = (callId: string) => wf(async () => is((await ctx()).entries.some((e) => VoiceTranscriptEntry.is(e) && e.data.callId === callId), true), { timeout: 10_000 });
   return { ...f, asr, answer, openLive, conn, resolveClosed, enableCall, connect, attachLocal, saveWav, root, state, ctx, emitTx, waitTx, up: () => up! };
 }
 
@@ -237,12 +244,12 @@ describe("Hub voice calls", () => {
     eq(a, b);
     match(a, { wsPath: `/api/voice/calls/${a.id}/socket`, inputSampleRate: 16000, outputSampleRate: 24000 });
     noLeak(a, KEY);
-    expect(f.openLive).not.toHaveBeenCalled();
+    is(nC(f.openLive), 0);
     await rej(f.cr({ commandId: "c2" }), { code: "voice_call_active" });
     await rej(f.cr({ topicId: "t2" }), { code: "voice_call_command_conflict" });
     const sock = new Sock();
     await rej(f.at(a.id, "u2", sock), { status: 403 });
-    expect(f.openLive).not.toHaveBeenCalled();
+    is(nC(f.openLive), 0);
     await f.at(a.id, "u1", sock);
     await rej(f.at(a.id), { code: "voice_call_attached" });
     await rej(f.end(a.id, "u2"), { status: 403 });
@@ -261,7 +268,7 @@ describe("Hub voice calls", () => {
     const s0 = await exp.cr();
     await vi.advanceTimersByTimeAsync(51);
     await rej(exp.at(s0.id), { status: 410 });
-    expect(exp.openLive).not.toHaveBeenCalled();
+    is(nC(exp.openLive), 0);
     vi.useRealTimers();
 
     for (const mode of ["hangup", "mute"] as const) {
@@ -270,7 +277,7 @@ describe("Hub voice calls", () => {
       const s = await fx.cr();
       const sk = new Sock();
       const att = fx.at(s.id, "u1", sk);
-      await wf(() => expect(fx.openLive).toHaveBeenCalledOnce());
+      await wfC(fx.openLive);
       if (mode === "hangup") await fx.end(s.id);
       else {
         sk.input({ type: "audio", data: pcm(3200) });
@@ -294,21 +301,21 @@ describe("Hub voice calls", () => {
     const { sock } = await f.start();
     sock.input(input);
     eq([nC(f.conn.sendAudio), nC(f.conn.close)], [0, 1]);
-    expect(sock.sent).toContainEqual({ type: "error", code: "invalid_voice_audio", message: "语音数据格式无效。" });
+    hasEq(sock.sent, { type: "error", code: "invalid_voice_audio", message: "语音数据格式无效。" });
   });
 
   it("rate limit, slow browser stop, transcript-first delegation, write redaction", async () => {
     const r = callsFx({ now: () => 1000 });
     const { sock: rs } = await r.start();
     for (let i = 0; i < 5; i++) rs.input({ type: "audio", data: pcm(32000) });
-    expect(r.conn.sendAudio).toHaveBeenCalledTimes(4);
-    expect(rs.sent).toContainEqual(oc({ type: "error", code: "voice_audio_rate_exceeded" }));
+    is(nC(r.conn.sendAudio), 4);
+    hasEq(rs.sent, oc({ type: "error", code: "voice_audio_rate_exceeded" }));
 
     const sl = callsFx();
     const { sock: ss } = await sl.start();
     ss.bufferedAmount = 3 * 1024 * 1024;
     sl.up().onEvent({ type: "audio", data: "AAAA", sampleRate: 24000 });
-    expect(sl.conn.close).toHaveBeenCalledOnce();
+    is(nC(sl.conn.close), 1);
 
     const ord = callsFx();
     const { session: os } = await ord.start();
@@ -326,8 +333,8 @@ describe("Hub voice calls", () => {
     const fail = callsFx({ transcript: async () => Promise.reject(new Error(KEY)) });
     const { sock: fsock } = await fail.start();
     fail.emitTx("assistant", "hi", "t2");
-    await wf(() => expect(fail.conn.close).toHaveBeenCalledOnce());
-    expect(fsock.sent).toContainEqual({ type: "error", code: "voice_history_failed", message: "保存通话记录失败，请重试。" });
+    await wfC(fail.conn.close);
+    hasEq(fsock.sent, { type: "error", code: "voice_history_failed", message: "保存通话记录失败，请重试。" });
     noLeak(fsock.sent, KEY);
   });
 
@@ -336,34 +343,33 @@ describe("Hub voice calls", () => {
     f.topic([msg(1, "旧")]);
     const { session } = await f.start();
     f.topic([msg(1, "旧"), msg(2, "聊")]);
-    expect(f.conn.sendTaskResult).not.toHaveBeenCalled();
+    is(nC(f.conn.sendTaskResult), 0);
     f.conn.sendNotification.mockClear();
     await f.del("d1", "报表");
-    await wf(() => expect(f.conn.sendTaskResult).toHaveBeenCalledOnce());
+    await wfC(f.conn.sendTaskResult);
     const ms = [msg(1, "旧"), msg(2, "聊"), msg(3, "报表"), msg(4, "报表", { meta: { voiceCallId: session.id } })];
     f.topic(ms);
     f.topic(ms);
-    expect(f.conn.sendNotification).toHaveBeenCalledExactlyOnceWith(rUpd("报表"), true);
-    expect(f.conn.sendTaskResult).toHaveBeenCalledExactlyOnceWith("d1", expect.stringContaining("请求已提交"), true);
+    eq(f.notifs(), [[rUpd("报表"), true]]);
+    eq(f.conn.sendTaskResult.mock.calls, [["d1", strC("请求已提交"), true]]);
     f.task("tk1", "他", "ready", "t2");
     f.task("tk1", "整理", "running");
     f.task("tk1", "整理", "running");
     eq([f.notifs().length, f.notifs().at(-1)], [2, [tUpd("tk1", "running", "整理"), false]]);
     await f.end(session.id);
     f.task("tk1", "完", "ready");
-    expect(f.notifs()).toHaveLength(2);
+    is(f.notifs().length, 2);
 
     const ab = callsFx();
     await ab.start();
     for (const [id, t] of [["dA", "A"], ["dB", "B"]] as const) await ab.del(id, t);
-    await wf(() => expect(ab.conn.sendTaskResult).toHaveBeenCalledTimes(2));
+    await wfC(ab.conn.sendTaskResult, 2);
     for (const [id, txt] of [["tkB", "B"], ["tkA", "A"], ["tkOld", "O"]] as const) ab.task(id, txt, "ready");
     ab.topic([msg(1, "旧"), msg(10, "旧果")]);
     eq(ab.conn.sendTaskResult.mock.calls.map((c) => [c[0], String(c[1]).includes("请求已提交")]), [["dA", true], ["dB", true]]);
     eq(ab.notifs(), [
       [tUpd("tkB", "ready", "B"), true], [tUpd("tkA", "ready", "A"), true],
-      [tUpd("tkOld", "ready", "O"), true], [rUpd("旧果"), true],
-    ]);
+      [tUpd("tkOld", "ready", "O"), true], [rUpd("旧果"), true] ]);
 
     const st = callsFx();
     await st.start();
@@ -385,7 +391,7 @@ describe("Hub voice calls", () => {
     for (const [id, t, s] of initTasks) seed.task(id, t, s);
     await seed.start();
     for (const [id, t, s] of [...initTasks, ["cb", "早", "ready"] as const]) seed.task(id, t, s);
-    expect(seed.conn.sendNotification).not.toHaveBeenCalled();
+    is(seed.notifs().length, 0);
     for (const [id, t] of [["old-r", "整"], ["old-d", "新"], ["cb", "更"]] as const) seed.task(id, t, "ready");
     eq(seed.notifs(), [[tUpd("old-r", "ready", "整"), true], [tUpd("old-d", "ready", "新"), true], [tUpd("cb", "ready", "更"), true]]);
   });
@@ -401,14 +407,14 @@ describe("Hub voice calls", () => {
     mgr = f.mgr;
     await f.start();
     f.emitTx("user", "hi", "g1");
-    await wf(() => expect(tx).toHaveBeenCalledOnce());
+    await wfC(tx);
     f.topic(m0, { ...IDLE, runFailure: prior });
-    expect(f.conn.sendNotification).not.toHaveBeenCalled();
+    is(f.notifs().length, 0);
     f.topic(m0, IDLE);
     const fresh = { ...IDLE, runFailure: { taskId: 99, reason: "model_error", detail: "New" } };
     f.topic(m0, fresh);
     f.topic(m0, fresh);
-    expect(f.conn.sendNotification).toHaveBeenCalledExactlyOnceWith("当前会话处理遇到错误，详细信息已保留在聊天中。", true);
+    eq(f.notifs(), [["当前会话处理遇到错误，详细信息已保留在聊天中。", true]]);
   });
 });
 
@@ -417,10 +423,10 @@ describe("Hub voice integration", () => {
     const f = await hubFx();
     const asset = f.saveWav("local", "v.wav", "voice");
     await sendAndWait(f.hub, "", { topicId: "root", attachments: [asset], requestId: "a1", principalId: "local" });
-    expect(f.answer).toHaveBeenCalled();
+    is(nC(f.answer) > 0, true);
     const um = (await f.root()).messages.find((m) => m.role === "user")!;
     eq([um.text, um.attachments?.[0]], ["", oc({ id: asset.id, presentation: "voice", transcript: { text: "查报表", status: "ready" } })]);
-    expect(js(f.answer.mock.calls)).toContain("查报表");
+    has(js(f.answer.mock.calls), "查报表");
     eq([(await f.api!.post("/api/voice/transcribe", { assetId: asset.id, topicId: "root" })).status, nC(f.asr.transcribe)], [200, 1]);
     await rej(f.hub.transcribeVoiceAsset(asset.id, { topicId: "missing", principalId: "local" }), { status: 404 });
 
@@ -430,7 +436,7 @@ describe("Hub voice integration", () => {
     await f.hub.voice.configure({ expectedRevision: 0, asr: { enabled: false } });
     const blk = f.saveWav("local", "v.wav", "voice");
     await rej(f.hub.sendUserMessage("", { attachments: [blk], principalId: "local" }), { code: "voice_asr_disabled" });
-    expect(f.hub.uploads.getUpload(blk.id)).toBeTruthy();
+    is(Boolean(f.hub.uploads.getUpload(blk.id)), true);
   });
 
   it("stages Worker speech until main-Agent inspection and publication", async () => {
@@ -460,19 +466,19 @@ describe("Hub voice integration", () => {
     const ticket = await f.hub.dispatchTicket({ commandId: "wsr", title: "语音", goal: "合成", scope: "s", role: "developer" });
     await waitForTicketStatus(f.hub, ticket.id, "ready", { timeoutMs: 12_000 });
     const staged = (await f.state())!.workerArtifacts?.[ticket.id];
-    expect(staged).toHaveLength(1);
+    is(staged?.length, 1);
     const asset = staged![0]!;
     match(rcpts.speech, { status: "pending_review", assetId: asset.id, reused: false });
     match(asset, { kind: "audio", presentation: "voice", mimeType: "audio/wav" });
     const stored = f.hub.uploads.getUpload(asset.id)!;
     eq(f.hub.uploads.readUploadBytes(stored), WAV16);
-    expect(stored.record.referenceScopes).toContain(`ticket:${ticket.id}`);
-    expect(stored.record.referenceScopes).not.toContain(`conversation:${Number(f.hub.rootConversation.id)}`);
+    has(stored.record.referenceScopes, `ticket:${ticket.id}`);
+    noLeak(stored.record.referenceScopes, `conversation:${Number(f.hub.rootConversation.id)}`);
     await wf(async () => {
-      expect(mainCtxs.some((c) => js(c).includes(asset.id))).toBe(true);
-      expect((await f.root()).live.busy).toBe(false);
+      is(mainCtxs.some((c) => js(c).includes(asset.id)), true);
+      is((await f.root()).live.busy, false);
     }, { timeout: 10_000 });
-    expect(await rootAudio()).toHaveLength(0);
+    is((await rootAudio()).length, 0);
 
     f.scripted!.setHandlers({
       respond: async (ctx) => {
@@ -487,8 +493,8 @@ describe("Hub voice integration", () => {
       },
     });
     await sendAndWait(f.hub, "核对发送", { requestId: "rev-1" });
-    expect(rPhase).toBeGreaterThanOrEqual(3);
-    match(rcpts.inspect, { asset: { id: asset.id, kind: "audio" }, inspection: "metadata", contentProvided: false, note: expect.stringContaining("未解码") });
+    is(rPhase >= 3, true);
+    match(rcpts.inspect, { asset: { id: asset.id, kind: "audio" }, inspection: "metadata", contentProvided: false, note: strC("未解码") });
     eq([rcpts.pre, rcpts.pub], [0, oc({ id: asset.id, status: "published" })]);
     eq([await rootAudio(), (await f.state())?.workerArtifacts?.[ticket.id]], [[oc({ assetId: asset.id })], []]);
     const dl = await fetch(new URL(asset.url, f.server!.url), { headers: { authorization: `Bearer ${ADMIN}` } });
@@ -517,30 +523,30 @@ describe("Hub voice integration", () => {
     eq([nC(f.openLive), (await api.del(`/api/voice/calls/${pend.data.id}`)).status], [0, 200]);
 
     const { descriptor } = await f.connect();
-    expect(f.up().instructions).toContain("Kulo同伴");
-    expect(f.up().instructions).toContain("用户小林");
-    expect(f.up().instructions).not.toContain("未确认人设");
-    expect(f.up().history).toContainEqual({ role: "user", text: "客厅灯" });
-    expect((await f.root()).messages.some((m) => m.text.includes("客厅灯"))).toBe(false);
+    has(f.up().instructions, "Kulo同伴");
+    has(f.up().instructions, "用户小林");
+    noLeak(f.up().instructions, "未确认人设");
+    hasEq(f.up().history, { role: "user", text: "客厅灯" });
+    is((await f.root()).messages.some((m) => m.text.includes("客厅灯")), false);
     f.emitTx("user", "查报表", "u1");
     await f.waitTx(descriptor.id);
     eq([(await f.root()).messages.some((m) => m.voiceCallId === descriptor.id), nC(f.answer)], [false, 0]);
     await f.up().onDelegate({ id: "d1", text: "查报表" });
-    await wf(() => expect(f.conn.sendNotification).toHaveBeenCalledWith(expect.stringContaining("已处理"), true), { timeout: 10_000 });
-    expect((await f.root()).messages.filter((m) => m.role === "user")).toHaveLength(0);
-    expect(js(f.answer.mock.calls)).toMatch(/kulo_dispatch[\s\S]*查报表|查报表[\s\S]*kulo_dispatch/);
+    await wf(() => match(f.conn.sendNotification.mock.calls.at(-1), [strC("已处理"), true]), { timeout: 10_000 });
+    is((await f.root()).messages.filter((m) => m.role === "user").length, 0);
+    is(/kulo_dispatch[\s\S]*查报表|查报表[\s\S]*kulo_dispatch/.test(js(f.answer.mock.calls)), true);
     await f.hub.voiceCalls.end(descriptor.id, "local");
-    expect(f.conn.close).toHaveBeenCalledOnce();
+    is(nC(f.conn.close), 1);
 
     const eh = await hubFx();
     eh.answer.mockImplementationOnce(() => fauxAssistantMessage("", { stopReason: "error", errorMessage: "unavailable" }));
     await eh.hub.sendUserMessage("v", { topicId: "root", requestId: "err-1" });
-    await wf(async () => expect((await eh.root()).live.runFailure).toBeDefined(), { timeout: 10_000 });
+    await wf(async () => is(Boolean((await eh.root()).live.runFailure), true), { timeout: 10_000 });
     await eh.enableCall();
     const { descriptor: ed } = await eh.connect();
     eh.emitTx("user", "聊", "u2");
     await eh.waitTx(ed.id);
-    expect(eh.conn.sendNotification).not.toHaveBeenCalled();
+    is(nC(eh.conn.sendNotification), 0);
   });
 
   it.each(["remove", "disable"])("closes paired device voice connection on %s", async (action) => {
@@ -554,7 +560,7 @@ describe("Hub voice integration", () => {
     await f.enableCall();
     await f.connect(paired.clientToken);
     eq((action === "remove" ? await api.del(`/api/devices/${paired.deviceId}`) : await api.patch("/api/devices", { enabled: false })).status, 200);
-    await wf(() => expect(f.conn.close).toHaveBeenCalledOnce());
+    await wfC(f.conn.close);
   });
 });
 
@@ -571,17 +577,16 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     let clock = 10_000;
     const { srv: oaSrv, fx: oa, session: s1 } = await liveCase(
       "openai", { delayMs: 1500, tail: { delta: "库存", start_ms: 600, end_ms: 1200 } },
-      { cid: 42, now: () => clock, ticketId: "tk1" }, { topicId: "root", commandId: "c1" },
-    );
+      { cid: 42, now: () => clock, ticketId: "tk1" }, { topicId: "root", commandId: "c1" });
     oaSrv.delta("查", 100, 500);
     oaSrv.send({ type: "session.delegation.created", offset_ms: 1200, delegation: { id: "d1", target: "client", type: "delegation" } });
     await sleep(30);
     clock = 202_000;
     const ending = oa.end(s1.id);
-    expect(oa.active()).toBe(true);
-    await wf(() => expect(oaSrv.state.received.some((m) => m.type === "session.close")).toBe(true));
+    is(oa.active(), true);
+    await wf(() => is(oaSrv.state.received.some((m) => m.type === "session.close"), true));
     await ending;
-    expect(oa.active()).toBe(false);
+    is(oa.active(), false);
     await wf(() => eq(oaSrv.state.closeCode, 1000));
     eq([oa.tx.length, oa.tx[0]!.cid, oa.tx[0]!.event.incomplete], [1, 42, undefined]);
     match(oa.tx[0]!.event, { type: "transcript", role: "user", text: "查库存", final: true });
@@ -616,7 +621,7 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     hangSrv.delta("删", 100, 400);
     await sleep(30);
     await hg.end(s1.id);
-    expect(hangSrv.state.sawClose).toBe(true);
+    is(hangSrv.state.sawClose, true);
     await wf(() => eq(hangSrv.state.closeCode, 1006));
     eq(hg.tx.map((t) => t.event), [oc({ role: "user", text: "删", final: true, incomplete: true })]);
     eq([Boolean(hg.tx[0]!.event.id), nC(hg.delegate)], [true, 0]);
@@ -635,7 +640,7 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     const { session: s2 } = await mf.start({ topicId: "root", commandId: "c5" });
     onEvt!(txE("user", "半句", "i99", false));
     const end2 = mf.end(s2.id);
-    expect(sig?.aborted).toBe(false);
+    is(sig?.aborted, false);
     await end2;
     eq([sig?.aborted, mf.tx.map((t) => t.event)], [true, [{ ...txE("user", "半句", "i99"), incomplete: true }]]);
     onEvt!(txE("user", "迟到", "i100"));
@@ -659,7 +664,7 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     const cv = await reopened.hub.rootConversation.context(BG);
     eq(cv.entries.filter(VoiceTranscriptEntry.is).map((e) => e.data), [oc({ callId: sess.id, role: "user", text: "记开会" })]);
     eq(cv.entries.filter(VoiceCallSummaryEntry.is).map((e) => e.data), [oc({ callId: sess.id, turnCount: 1 })]);
-    expect(js(cv.messages)).not.toMatch(/语音通话|kulo\.voice\.summary/);
+    noLeak(cv.messages, "语音通话", "kulo.voice.summary");
 
     const arc = await hubFx({ http: false, autoClose: false });
     await arc.enableCall("openai");
@@ -667,30 +672,29 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     const as = await arc.attachLocal("c7");
     arc.emitTx("user", "前", "u1");
     const ending = arc.hub.voiceCalls.end(as.id, "local");
-    expect(arc.hub.voiceCalls.hasActiveOrPendingCallForTopic("root")).toBe(true);
+    is(arc.hub.voiceCalls.hasActiveOrPendingCallForTopic("root"), true);
     await rej(arc.hub.archiveMainConversation({ expectedConversationId: conv1Id }), { status: 409, code: "voice_call_active" });
     arc.resolveClosed();
     await ending;
-    expect(arc.hub.voiceCalls.hasActiveOrPendingCallForTopic("root")).toBe(false);
+    is(arc.hub.voiceCalls.hasActiveOrPendingCallForTopic("root"), false);
 
     const rot = await arc.hub.archiveMainConversation({ expectedConversationId: conv1Id });
     if (!rot.archived) throw new Error("Expected archive");
-    expect(rot.rootConversationId).not.toBe(conv1Id);
+    is(rot.rootConversationId !== conv1Id, true);
     const bound = await resolveBoundVoiceConversation(arc.hub.harness, conv1Id, true, BG);
     match(bound, { conversationId: conv1Id, topicId: rot.archivedTopic.id });
     await persistVoiceTranscript({
       target: bound!, callId: as.id, event: txE("assistant", "后", "late"),
-      processUserText: async (t) => t, redact: (t) => t, refreshConversation: noop, recordTopicActivity: noop,
-    });
+      processUserText: async (t) => t, redact: (t) => t, refreshConversation: noop, recordTopicActivity: noop });
     const newRoot = await arc.root();
     const newConv = (await arc.hub.harness.conversation(rot.rootConversationId as ConversationId, BG))!;
     const newEntries = (await newConv.context(BG)).entries;
-    eq([newRoot.conversationId, newRoot.messages.length], [rot.rootConversationId, 0]);
-    expect(newEntries.some((e) => VoiceTranscriptEntry.is(e) || VoiceCallSummaryEntry.is(e))).toBe(false);
+    eq([newRoot.conversationId, newRoot.messages.length, newEntries.some((e) => VoiceTranscriptEntry.is(e) || VoiceCallSummaryEntry.is(e))],
+      [rot.rootConversationId, 0, false]);
     eq((await arc.hub.getVoiceCallTranscript(rot.archivedTopic.id, as.id)).map((t) => t.text), ["前", "后"]);
     const tmp = await arc.hub.createTopic("del");
     await arc.hub.deleteTopic(tmp.id);
-    expect(await resolveBoundVoiceConversation(arc.hub.harness, tmp.conversationId, true, BG)).toBeUndefined();
+    is(await resolveBoundVoiceConversation(arc.hub.harness, tmp.conversationId, true, BG), undefined);
   });
 
   it("redacts sentinel and vault secrets across storage, summary, and HTTP", async () => {
@@ -711,16 +715,16 @@ describe("Voice hangup drain, binding, redaction, summary", () => {
     }, redact), sKey, vSec);
 
     const bound = await resolveBoundVoiceConversation(f.hub.harness, rootId, true, BG);
-    await expect(persistVoiceCallSummary({
+    is(await persistVoiceCallSummary({
       harness: f.hub.harness, target: bound!, redact, refreshConversation: noop,
       input: { topicId: "root", conversationId: rootId, callId: `c-${sKey}`, startedAt: 1000, endedAt: 5000, durationMs: 4000, turnCount: 1, delegatedTicketIds: [`t-${vSec}`], hadDelegations: false },
-    })).resolves.toBeUndefined();
+    }), undefined);
 
     const cv = await f.ctx();
     const item = (await f.root()).messages.find((m) => m.voiceSummary?.callId === sess.id);
-    expect(cv.entries.some((e) => VoiceCallSummaryEntry.is(e) && e.data.callId === sess.id)).toBe(true);
-    eq([item?.role, item?.voiceSummary?.turnCount, item?.voiceSummary?.turns?.length], ["system_note", 1, 1]);
-    expect(js(cv.messages)).not.toContain("kulo.voice.summary");
+    eq([cv.entries.some((e) => VoiceCallSummaryEntry.is(e) && e.data.callId === sess.id), item?.role, item?.voiceSummary?.turnCount, item?.voiceSummary?.turns?.length],
+      [true, "system_note", 1, 1]);
+    noLeak(cv.messages, "kulo.voice.summary");
     for (const blob of [cv.entries, await f.state(), item]) noLeak(blob, sKey, vSec);
 
     const route = `/api/voice/calls/${encodeURIComponent(sess.id)}/transcript?topicId=root`;
@@ -844,7 +848,7 @@ describe("voice settings and isolation", () => {
     match(s0, { revision: 0, asr: { enabled: true, status: "unprepared" }, tts: { ...EMPTY, speed: "normal", hasCredential: false }, call: { ...EMPTY, hasCredential: false, status: "unverified" } });
     eq([s0.tts.provider, s0.call.provider, nC(f.asr.prepare)], [undefined, undefined, 0]);
     await f.svc.initialize();
-    await wf(() => expect(f.asr.prepare).toHaveBeenCalledTimes(1));
+    await wfC(f.asr.prepare);
 
     for (const p of [
       f.cfg(0, { tts: { ...EMPTY, enabled: true, speed: "normal" } }), f.cfg(0, { call: { ...EMPTY, enabled: true } }),
@@ -862,16 +866,16 @@ describe("voice settings and isolation", () => {
     match(mig, { tts: { ...EMPTY, speed: "fast" }, call: EMPTY });
     eq([mig.tts.provider, mig.call.provider], [undefined, undefined]);
 
-    expect(await f.svc.syncProviderModels([
+    is(await f.svc.syncProviderModels([
       { purpose: "tts", providerId: "api-u", modelId: "t0", protocolAdapter: "openai-speech", voices: ["echo"], authenticated: false },
       { purpose: "tts", providerId: "api-a", modelId: "t1", protocolAdapter: "openai-speech", voices: ["nova", "alloy"], authenticated: true },
       { purpose: "live", providerId: "api-a", modelId: "l1", protocolAdapter: "openai-realtime", voices: ["marin"], authenticated: true },
-    ])).toBe(true);
+    ]), true);
     match(await f.snap(), {
       tts: { enabled: false, provider: "openai", providerId: "api-a", modelId: "t1", voice: "nova" },
       call: { enabled: false, provider: "openai", providerId: "api-a", modelId: "l1", voice: "marin" },
     });
-    expect(await f.svc.syncProviderModels([])).toBe(true);
+    is(await f.svc.syncProviderModels([]), true);
     const cl = await f.snap();
     match(cl, { tts: EMPTY, call: EMPTY });
     eq([cl.tts.providerId, cl.call.providerId], [undefined, undefined]);
@@ -901,7 +905,7 @@ describe("voice settings and isolation", () => {
     await rejC(r.cfg(2, { call: vx }), "voice_credential_required");
     eq((await r.snap()).call.provider, "openai");
     match(await r.cfg(2, { call: { ...vx, enabled: false } }), { call: { provider: "vertex", hasCredential: false, status: "unverified" }, tts: { hasCredential: true } });
-    expect(await r.creds.list()).toHaveLength(2);
+    is((await r.creds.list()).length, 2);
     await rejC(r.svc.liveConfig({ allowDisabled: true }), "voice_credential_required");
 
     const g = await mkSvc();
@@ -913,7 +917,7 @@ describe("voice settings and isolation", () => {
     match(await g.snap(), { tts: { hasCredential: false }, call: { hasCredential: false } });
     await rejC(g.svc.synthesize("hi"), "voice_credential_required");
     await rejC(g.svc.liveConfig(), "voice_credential_required");
-    expect(g.probe).not.toHaveBeenCalled();
+    is(nC(g.probe), 0);
   });
 
   it("validates inputs, rolls back errors, serializes races, gates ASR/TTS/probes", async () => {
@@ -926,7 +930,7 @@ describe("voice settings and isolation", () => {
       [{ call: { ...CALL, provider: ["gemini"] as never } }, "invalid_voice_settings"],
     ];
     for (const [patch, code] of bad) await rejC(f.cfg(0, patch), code);
-    expect(mod).not.toHaveBeenCalled();
+    is(nC(mod), 0);
 
     mod.mockRejectedValueOnce(new Error(`write failed ${KEY}`));
     const wErr = await errOf(f.cfg(0, { asr: { enabled: false }, call: CALL }));
@@ -943,8 +947,7 @@ describe("voice settings and isolation", () => {
     await f.cfg(1, { asr: { enabled: false } });
     for (const [p, c] of [
       [f.svc.transcribe("/managed/a.webm"), "voice_asr_disabled"], [f.svc.prepareAsr(), "voice_asr_disabled"],
-      [f.svc.synthesize("hi"), "voice_tts_disabled"],
-    ] as const) await rejC(p, c);
+      [f.svc.synthesize("hi"), "voice_tts_disabled"] ] as const) await rejC(p, c);
     await f.cfg(2, { tts: { ...TTS, enabled: false } });
     match(await f.svc.synthesize("a", undefined, { preview: true }), { mimeType: "audio/mpeg" });
     await rejC(f.svc.synthesize("a"), "voice_tts_disabled");
@@ -953,8 +956,7 @@ describe("voice settings and isolation", () => {
 
     const fail = await mkSvc({
       asr: { status: () => ({ status: "unprepared" }), prepare: async () => Promise.reject(new Error("prep fail")), transcribe: vi.fn(), close: vi.fn() },
-      probe: async () => Promise.reject(new Error(`rejected ${KEY}`)),
-    });
+      probe: async () => Promise.reject(new Error(`rejected ${KEY}`)) });
     await rejC(fail.svc.prepareAsr(), "voice_asr_prepare_failed");
     match((await fail.snap()).asr, { status: "error", error: "prep fail" });
     await fail.cfg(0, { call: { ...CALL, enabled: false } });
@@ -968,7 +970,7 @@ describe("voice settings and isolation", () => {
     const sp = await mkSvc({ probe });
     await sp.cfg(0, { call: CALL });
     const chk = sp.svc.probeCall();
-    await wf(() => expect(probe).toHaveBeenCalledTimes(1));
+    await wfC(probe);
     await sp.cfg(1, { call: { ...CALL, voice: "cedar", apiKey: "" } });
     gate.resolve();
     match((await chk).call, { voice: "cedar", status: "unverified" });
@@ -1006,7 +1008,7 @@ describe("voice settings and isolation", () => {
     const wavFile = path.join(f.dir, "t.wav");
     writeFile(wavFile, Buffer.from("RIFF....WAVEfmt "));
     eq([await f.svc.transcribe(wavFile), await f.svc.synthesize("a"), (await f.svc.probeCall()).call.status], ["sdk", MP3_OUT, "ready"]);
-    expect(probe).toHaveBeenCalledWith(oc({ provider: "openai", baseUrl: BASE, modelId: "gpt-4o-realtime-preview", voice: "marin", apiKey: KEY }), expect.any(Object));
+    match(probe.mock.calls[0]?.[0], { provider: "openai", baseUrl: BASE, modelId: "gpt-4o-realtime-preview", voice: "marin", apiKey: KEY });
 
     const g = await mkSvc({ fetch: sdkFetch, resolveModel });
     const fishCfg = { provider: "fish-audio" as const, providerId: FA, modelId: "s3-pro-free", voice: "default" };
@@ -1027,7 +1029,7 @@ describe("Hub local ASR", () => {
     eq(f.svc.status(), { status: "unprepared" });
     const res = await Promise.allSettled([f.svc.prepare(), f.svc.prepare(), f.svc.prepare()]);
     eq([res.every((r) => r.status === "rejected"), nC(fetcher), String(fetcher.mock.calls[0]?.[0])], [true, 1, ASR_URL]);
-    match(f.svc.status(), { status: "error", error: expect.stringContaining("下载失败") });
+    match(f.svc.status(), { status: "error", error: strC("下载失败") });
     await rejC(f.svc.prepare(), "asr_download_failed");
     eq([nC(fetcher), f.statuses.some((s) => s.status === "ready")], [2, false]);
     asrEmpty(f.dir);
@@ -1056,15 +1058,15 @@ describe("Hub local ASR", () => {
     const run = vi.fn<VoiceAsrProcessRunner>();
     const f = mkAsr({ fetch: mkF(async () => res()), run });
     await rejC(f.svc.prepare(), code);
-    expect(run).not.toHaveBeenCalled();
+    is(nC(run), 0);
     asrEmpty(f.dir);
   });
 
   it("decodes locally, recovers, rejects empty audio, and cancels queued/active runs", async () => {
     const run = vi.fn(mkRun("  ok  "));
     const f = mkAsr({ run }, true);
-    await expect(f.svc.transcribe(f.audio)).resolves.toBe("ok");
-    eq(run.mock.calls[0]![1], expect.arrayContaining(["-protocol_whitelist", "file,pipe", "-ac", "1", "-ar", "16000", "-f", "f32le"]));
+    is(await f.svc.transcribe(f.audio), "ok");
+    eq(run.mock.calls[0]![1], arrC(["-protocol_whitelist", "file,pipe", "-ac", "1", "-ar", "16000", "-f", "f32le"]));
     eq([run.mock.calls[1]![1][1], run.mock.calls[1]![2].native], ["--transcribe", true]);
     asrEmpty(f.dir);
 
@@ -1077,14 +1079,14 @@ describe("Hub local ASR", () => {
       })),
     }, true);
     await rejC(fl.svc.transcribe(fl.audio), "asr_decode_failed", { message: "这段语音无法解码，请重新录制后重试。" });
-    await expect(fl.svc.transcribe(fl.audio)).resolves.toBe("ok2");
+    is(await fl.svc.transcribe(fl.audio), "ok2");
 
     const eRun = vi.fn(mkRun(""));
     const em = mkAsr({ run: eRun }, true);
     await rejC(em.svc.transcribe(em.audio), "asr_no_speech");
     fs.truncateSync(em.audio, 0);
     await rejC(em.svc.transcribe(em.audio), "asr_invalid_audio");
-    expect(eRun).toHaveBeenCalledTimes(2);
+    is(nC(eRun), 2);
     asrEmpty(em.dir);
 
     const [st, gt] = [createDeferred(), createDeferred()];
@@ -1113,7 +1115,7 @@ describe("Hub local ASR", () => {
     ac.abort();
     await ae;
     await wf(() => asrEmpty(a.dir));
-    expect(aRun).toHaveBeenCalledTimes(1);
+    is(nC(aRun), 1);
   });
 });
 
@@ -1147,7 +1149,7 @@ describe("official TTS adapters", () => {
     const [reqUrl, req] = [f.mock.calls[0]?.[0], f.mock.calls[0]?.[1] as RequestInit];
     eq([reqUrl, req.redirect], [url, "error"]);
     match(req.headers, headers);
-    if (label === "gemini") expect(req.headers).not.toHaveProperty("Authorization");
+    if (label === "gemini") is("Authorization" in (req.headers as Record<string, unknown>), false);
     const parsed = JSON.parse(String(req.body));
     match(parsed, body);
     if (label === "fish-free") eq(["reference_id" in parsed, "latency" in parsed], [false, false]);
@@ -1158,7 +1160,7 @@ describe("official TTS adapters", () => {
     await rej(synthesizeVoice({ ...TTS_CFG, provider: "https://other.test" as never }, KEY, "hi", { fetch: noopFn }), { status: 400 });
     await rejC(synthesizeVoice(TTS_CFG, `${KEY}\nX: 1`, "hi", { fetch: noopFn }), "voice_tts_missing_credential");
     await rejC(synthesizeVoice(TTS_CFG, KEY, "x".repeat(MAX_VOICE_TTS_TEXT + 1), { fetch: noopFn }), "invalid_voice_tts_text");
-    expect(noopFn).not.toHaveBeenCalled();
+    is(nC(noopFn), 0);
 
     const run = (fn: typeof fetch, o = {}, cfg = TTS_CFG) => synthesizeVoice(cfg, KEY, "hi", { fetch: mkF(fn), ...o });
     await rejC(run(async () => new Response("x", { headers: { "content-length": String(100 * 1024 * 1024) } })), "voice_tts_response_too_large");
@@ -1181,9 +1183,9 @@ describe("official TTS adapters", () => {
   ] as const)("refuses malformed MiniMax body %#", async (code, audio) => {
     const f = mkF(async () => jRes({ base_resp: { status_code: code, status_msg: KEY }, data: { audio } }));
     const err = await errOf(synthesizeVoice(TTS_CFG, KEY, "hi", { fetch: f }));
-    expect(err).toBeInstanceOf(Error);
+    is(err instanceof Error, true);
     noKey(String(err));
-    expect(f).toHaveBeenCalledTimes(1);
+    is(nC(f), 1);
   });
 });
 
@@ -1197,20 +1199,20 @@ describe("speech generation tool", () => {
     const r1 = await f.run(undefined, f.init, api);
     const assetId = idOf(r1);
     match(r1.details, { status: "published", reused: false });
-    expect(f.synth).toHaveBeenCalledWith("hi", undefined);
+    eq(f.synth.mock.calls, [["hi", undefined]]);
     match(f.pubs.get(assetId), { source: { conversationId: 1, topicId: "root" }, callId: api.callId });
     const st = f.up.getUpload(assetId)!;
     eq(f.up.readUploadBytes(st), WAV);
     match(st.record, { ownerId: "agent:1", kind: "audio", mimeType: "audio/wav", presentation: "voice", referenceScopes: ["conversation:1"] });
-    expect(js(r1)).not.toMatch(/apiKey|credential|Authorization/);
-    expect(f.assertActive.mock.calls.length).toBeGreaterThanOrEqual(4);
+    noLeak(r1, "apiKey", "credential", "Authorization");
+    is(nC(f.assertActive) >= 4, true);
     match((await f.replay(api)).details, { status: "published", assetId, reused: true });
     eq([...f.counts(), fs.readdirSync(f.up.dir).filter((n) => n.endsWith(".meta.json")).length], [1, 1, 1]);
 
     const g = await mkTools();
     const gt = g.delay();
     const [a, b] = [g.run(), g.run()];
-    await wf(() => expect(g.synth).toHaveBeenCalledTimes(1));
+    await wfC(g.synth);
     gt.resolve();
     const [ra, rb] = await Promise.all([a, b]);
     eq([idOf(ra), rb.details, nC(g.pub)], [idOf(rb), oc({ reused: true }), 1]);
@@ -1251,9 +1253,9 @@ describe("speech generation tool", () => {
     const u = await mkTools();
     const gt = u.delay();
     const pend = u.run();
-    await wf(() => expect(u.synth).toHaveBeenCalledTimes(1));
+    await wfC(u.synth);
     await rejC(u.replay(), "voice_speech_submission_unknown");
-    expect(u.synth).toHaveBeenCalledTimes(1);
+    is(nC(u.synth), 1);
     gt.resolve();
     await pend;
   });
@@ -1275,7 +1277,7 @@ describe("speech generation tool", () => {
     const ab = await mkTools();
     const ctl = new AbortController();
     ctl.abort();
-    await expect(ab.run(undefined, ab.init, ab.api, withAbortSignal(ctl.signal, BG))).rejects.toThrow();
+    await rThr(ab.run(undefined, ab.init, ab.api, withAbortSignal(ctl.signal, BG)));
     eq(ab.counts(), [0, 0]);
 
     const st = await mkTools();
@@ -1287,14 +1289,14 @@ describe("speech generation tool", () => {
     const dis = await mkTools();
     dis.onSynth(() => (dis.set.tts.enabled = false));
     await rejC(dis.run(), "voice_tts_disabled");
-    expect(dis.pub).not.toHaveBeenCalled();
+    is(nC(dis.pub), 0);
 
     const c = await mkTools();
     const r1 = await c.run();
     await rejC(c.run("other"), "voice_speech_call_conflict");
     fs.unlinkSync(c.up.getUpload(idOf(r1))!.filePath);
     await rejC(c.run(), "voice_speech_asset_missing");
-    expect(c.synth).toHaveBeenCalledTimes(1);
+    is(nC(c.synth), 1);
 
     const lk = await mkTools();
     const sec = "syn-prov-k";
@@ -1302,6 +1304,6 @@ describe("speech generation tool", () => {
     noKey(String(await errOf(lk.run())), sec);
     noKey(await lk.doc(), sec);
     await rejC(lk.run(), "voice_speech_generation_failed");
-    expect(lk.synth).toHaveBeenCalledTimes(1);
+    is(nC(lk.synth), 1);
   });
 });

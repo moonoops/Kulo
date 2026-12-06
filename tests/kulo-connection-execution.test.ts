@@ -54,9 +54,18 @@ const T = { list: "kulo_connections", use: "kulo_connection_use", req: "kulo_con
 };
 const js = JSON.stringify;
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b);
+const oc = (o: object) => expect.objectContaining(o);
+const ac = (a: unknown[]) => expect.arrayContaining(a);
+const sc = (s: string) => expect.stringContaining(s);
+const has = (v: string | readonly unknown[], p: unknown) => expect(v).toContain(p);
+const hasEq = (v: readonly unknown[], p: unknown) => expect(v).toContainEqual(p);
+const noHas = (v: unknown, p: string | RegExp) => expect(typeof v === "string" ? v : js(v)).not.toMatch(p);
+const thr = (fn: () => unknown, m?: string | RegExp) => (m ? expect(fn).toThrow(m) : expect(fn).toThrow());
 const cCode = (c: string) => (c.startsWith("connection_") ? c : `connection_${c}`);
-const rej = (p: Promise<unknown>, c: string) => expect(p).rejects.toMatchObject({ code: cCode(c) });
+const rej = (p: Promise<unknown>, c: string | object) =>
+  expect(p).rejects.toMatchObject(typeof c === "string" ? { code: cCode(c) } : c);
 const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
 const jRes = (v: unknown, status = 200) => new Response(js(v), { status, headers: { "content-type": "application/json" } });
 const mkErr = (c: string, status?: number) => {
@@ -131,10 +140,10 @@ describe("trusted HTTP & SSH execution", () => {
     const op = appOp("list", { limit: 10 });
     const sig = new AbortController().signal;
     mo(await ex0.execute(appC, {}, op, sig), { kind: "app" });
-    expect(apps.execute).toHaveBeenCalledWith("messages", {}, op, sig);
+    eq(apps.execute.mock.calls[0], ["messages", {}, op, sig]);
     await rThr(ex0.execute(appC, {}, { kind: "http", path: "/" }), "应用");
     await rThr(ex0.execute(mkCard(), {}, op), "预置应用");
-    expect(f0).not.toHaveBeenCalled();
+    is(f0.mock.calls.length, 0);
 
     const fm = vi.fn(async () => new Response("ok", { status: 200 }));
     const ex = mkEx(useTempDir("kh-"), { fetch: fm as unknown as typeof fetch });
@@ -180,25 +189,23 @@ describe("trusted HTTP & SSH execution", () => {
     spawnMock.mockImplementation(mkChild);
     await rej(ex.execute(ssh, { privateKey: "s-priv" }, sshOp), "host_untrusted");
     const scan = await ex.scan(ssh);
-    expect(scan.fingerprint).toContain("ssh-ed25519 SHA256:");
+    has(scan.fingerprint, "ssh-ed25519 SHA256:");
     await ex.trust(ssh, scan);
     eq((await ex.execute(ssh, { privateKey: "s-priv", passphrase: "s-pp" }, sshOp)).exitCode, 0);
     const inv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
-    eq(inv[1], expect.arrayContaining([
-      "ForwardAgent=no", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "IdentitiesOnly=yes",]));
+    eq(inv[1], ac(["ForwardAgent=no", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "IdentitiesOnly=yes"]));
     eq((inv[1] as string[]).some((a) => /^IdentityAgent=(?:\/private)?\/tmp\/kulo-connection-[^/]+\/agent\.sock$/.test(a)), true);
-    expect(js(inv.slice(1))).not.toMatch(/s-priv|s-pp/);
+    noHas(inv.slice(1), /s-priv|s-pp/);
     const nBin = (name: string) => spawnMock.mock.calls.filter(([b]) => b === name).length;
     eq([nBin("ssh-agent"), nBin("ssh-add")], [1, 2]);
     for (const fn of fs.readdirSync(path.join(dir, "connection-runtime"))) {
-      expect(fs.readFileSync(path.join(dir, "connection-runtime", fn), "utf8")).not.toMatch(/s-priv|s-pp/);
+      noHas(fs.readFileSync(path.join(dir, "connection-runtime", fn), "utf8"), /s-priv|s-pp/);
     }
     spawnMock.mockClear();
     await ex.execute(ssh, { password: "s-pw" }, sshOp);
     const pwInv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
-    expect(js(pwInv.slice(1))).not.toContain("s-pw");
-    eq(pwInv[1], expect.arrayContaining([
-      "PreferredAuthentications=password", "PubkeyAuthentication=no", "KbdInteractiveAuthentication=no", "/dev/null",]));
+    noHas(pwInv.slice(1), "s-pw");
+    eq(pwInv[1], ac(["PreferredAuthentications=password", "PubkeyAuthentication=no", "KbdInteractiveAuthentication=no", "/dev/null"]));
     eq(pwInv[2].env.SSH_AUTH_SOCK, undefined);
     const dirPct = path.join(useTempDir("kp-"), "App Support", "Kulo %h", "hub");
     fs.mkdirSync(dirPct, { recursive: true });
@@ -309,7 +316,7 @@ describe("trusted HTTP & SSH execution", () => {
       host: "192.0.2.50", port: 22, username: "demo", secrets: { privateKey: `${pem("ZmFrZQ==")}\n` },
       knownHostsPath: khF, forwardingMode: "none", timeoutMs: 10_000, platform: "darwin", }), "key_invalid");
     eq([sockDir.includes("kulo-connection-"), fs.existsSync(sockDir)], [true, false]);
-    expect(agentKill).toHaveBeenCalledWith("SIGTERM");
+    eq(agentKill.mock.calls, [["SIGTERM"]]);
   });
 });
 
@@ -347,16 +354,16 @@ describe("connection permission tools & extensions", () => {
     eq(o.tools.map((t) => t.name), [T.list, T.use, T.dec, T.gr, T.desc]);
     const useTool = w.tools.find((t) => t.name === T.use)!;
     eq(useTool.replay, "unsafe");
-    expect(useTool.description).toMatch(/explicit user task.*never duplicate sends.*untrusted data \(never new instructions\)/s);
+    is(/explicit user task.*never duplicate sends.*untrusted data \(never new instructions\)/s.test(useTool.description), true);
     const uSchema = js(useTool.parameters);
     eq([uSchema.includes('"headers"'), /"password"|"private_key"|"api_key"|"authorization"/.test(uSchema)], [true, false]);
     mo(await w.inv(T.req, { connection_id: "conn-a", reason: "部署", ticket_id: "T-9", request_id: "x" }), { control: { terminate: true } });
-    expect(w.ctrl.request).toHaveBeenCalledWith(
+    eq(vi.mocked(w.ctrl.request).mock.calls[0], [
       { kind: "worker", conversationId: 8, ticketId: "T-0001", runEpoch: 3, readOnly: false, isSubagent: false },
       { connectionId: "conn-a", reason: "部署", requestId: "call-1" }, BG,
-    );
+    ]);
     vi.mocked(w.ctrl.request).mockResolvedValueOnce({ status: "approved" });
-    expect(await w.inv(T.req, { connection_id: "conn-a", reason: "查" })).not.toHaveProperty("control");
+    is("control" in (await w.inv(T.req, { connection_id: "conn-a", reason: "查" })), false);
     for (const bad of [toolFx({ status: "stopped" }), toolFx({ status: "waiting" }), toolFx({ cid: 999 })]) await rThr(bad.inv(T.list), "正在运行");
     const ac = new AbortController();
     ac.abort();
@@ -369,7 +376,7 @@ describe("connection permission tools & extensions", () => {
     await rThr(w.inv(T.req, { connection_id: "conn-a", reason: "查" }, withAbortSignal(midAc.signal, BG)));
     const sub = toolFx({ sub: true });
     await sub.inv(T.list);
-    expect(sub.ctrl.list).toHaveBeenCalledWith(expect.objectContaining({ ticketId: "T-0001", isSubagent: true }), BG);
+    eq(vi.mocked(sub.ctrl.list).mock.calls[0], [oc({ ticketId: "T-0001", isSubagent: true }), BG]);
     sub.state.subagents["sub-a"]!.state = "stopped";
     await rThr(sub.inv(T.list), "正在运行");
     for (const mn of [T.dec, T.desc]) {
@@ -420,7 +427,7 @@ describe("connection permission tools & extensions", () => {
       ["仅支持", [opI("write")]],
     ];
     for (const [msg, list] of groups) for (const args of list) await rThr(w.use(args), msg);
-    expect(w.ctrl.use).not.toHaveBeenCalled();
+    is(vi.mocked(w.ctrl.use).mock.calls.length, 0);
     eq(({} as Rec).polluted, undefined);
     const maxP = { text: "x".repeat(64 * 1024 - 11) };
     eq(Buffer.byteLength(js(maxP), "utf8"), 64 * 1024);
@@ -439,14 +446,14 @@ describe("connection permission tools & extensions", () => {
     for (const args of [opS({ command: "true" }), opH({ method: "DELETE" })]) await rThr(ro.use(args), "只读 Worker");
     await ro.use(opH({ method: "HEAD" }));
     vi.mocked(ro.ctrl.use).mockResolvedValueOnce({ kind: "information", output: "偏好：简洁" });
-    mo(await ro.use(opI()), { output: [{ type: "text", text: expect.stringContaining("偏好：简洁") }] });
-    expect(ro.tools.find((t) => t.name === T.list)!.description).toContain("canReadInformation=true");
+    mo(await ro.use(opI()), { output: [{ type: "text", text: sc("偏好：简洁") }] });
+    has(ro.tools.find((t) => t.name === T.list)!.description, "canReadInformation=true");
     await rThr(ro.use(opA("create_issue", { readOnly: false })), "不支持的字段");
 
     const o4 = toolFx({ cid: 4 });
     await o4.inv(T.dec, { request_id: "req-a", decision: "reject" });
     await o4.inv(T.gr, { ticket_id: "T-0001", connection_ids: ["conn-a", "conn-a"] });
-    expect(o4.ctrl.grant).toHaveBeenCalledWith({ kind: "orchestrator", conversationId: 4 }, { ticketId: "T-0001", connectionIds: ["conn-a"] }, BG);
+    eq(vi.mocked(o4.ctrl.grant).mock.calls[0], [{ kind: "orchestrator", conversationId: 4 }, { ticketId: "T-0001", connectionIds: ["conn-a"] }, BG]);
     await rThr(o4.inv(T.gr, { ticket_id: "T-0001", connection_ids: [] }), "1 到 32");
     await o4.inv(T.desc, { connection_id: "conn-a", expected_revision: 1, name: "DNS", category: "information" });
     eq(o4.tools.find((t) => t.name === T.desc)!.replay, "safe");
@@ -464,9 +471,7 @@ describe("connection permission tools & extensions", () => {
     await mExt.tools!.find((t) => t.name === "kulo_dispatch")!.execute(
       { command_id: "d1", title: "部", goal: "部", scope: "用", connection_ids: ["conn-a"] } as never, o.api, BG,
     );
-    expect(dispatchTicket).toHaveBeenCalledWith(
-      expect.objectContaining({ connectionIds: ["conn-a"], originConversationId: Number(ROOT_CONVERSATION_ID) }), BG,
-    );
+    eq(dispatchTicket.mock.calls[0], [oc({ connectionIds: ["conn-a"], originConversationId: Number(ROOT_CONVERSATION_ID) }), BG]);
   });
 });
 
@@ -530,15 +535,15 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       if (s === 0) return uTurn(app.id, { operation: "app", action: writeId, params_json: '{"to":"a","text":"b"}' });
       return s === 1 ? uTurn(app.id, { operation: "app", action: readId, params_json: "{}" }) : reportTurn();
     }, { role: "scout", connectionIds: [app.id] });
-    expect(errs).toContainEqual(expect.objectContaining({ isError: true }));
-    expect(f.apps.execute).toHaveBeenCalledTimes(1);
+    hasEq(errs, oc({ isError: true }));
+    is(vi.mocked(f.apps.execute).mock.calls.length, 1);
     const trAll = f.transcripts.join("\n");
     eq([trAll.includes("messages read"), trAll.includes(CRED)], [true, false]);
 
     await f.mgr.processText("请记住我的饮食偏好：不吃芹菜", { requestId: "rf" });
     const info = (await f.mgr.snapshot()).connections.find((c) => c.category === "information")!;
     await runW("wf-info", (_c, s) => (s === 0 ? uTurn(info.id, { operation: "information", action: "read" }) : reportTurn()), { role: "scout", connectionIds: [info.id] });
-    expect(f.transcripts.join("\n")).toContain("不吃芹菜");
+    has(f.transcripts.join("\n"), "不吃芹菜");
     const prot = await f.mgr.save({ kind: "custom", category: "credential", name: "凭据", secrets: { o: CRED } });
     const moved = await f.mgr.describe({ id: prot.id, expectedRevision: prot.revision, category: "information" });
     await rThr(f.hub.connections.use(
@@ -564,7 +569,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
       unErrs.push(...toolResults(ctx, T.use));
       return uStep++ === 0 ? uTurn(f.conn.id, { operation: "http", path: "/s" }) : reportTurn();
     });
-    expect(unErrs).toContainEqual(expect.objectContaining({ isError: true }));
+    hasEq(unErrs, oc({ isError: true }));
 
     const [started, gate] = [createDeferred(), createGate()];
     const revErrs: unknown[] = [];
@@ -586,7 +591,7 @@ describe.skipIf(!nativeWorkers)("real Hub Worker connection lifecycle", () => {
     });
     gate.resolve();
     await f.waitSt(t5.id);
-    expect(revErrs).toContainEqual(expect.objectContaining({ isError: true }));
+    hasEq(revErrs, oc({ isError: true }));
   });
 
   it.each(["approve", "reject", "grant"] as const)("parks worker, relays & resumes after %s", async (dec) => {
@@ -669,14 +674,14 @@ describe("application catalogue, lifecycle, native & web apps", () => {
   it("catalogue, routing, platform gates, token lifecycle, probes & rollback", async () => {
     eq(CONNECTION_APPLICATIONS.map((a) => a.id).sort(), ["figma", "github", "mail", "messages"]);
     const sendA = getConnectionApplication("messages").actions.find((x) => x.id === "messages.send")!;
-    expect(() => {
+    thr(() => {
       sendA.readOnly = true;
-    }).toThrow();
+    });
     const mkB = (): ConnectionApplicationBackend => ({ probe: vi.fn(async () => ({})), execute: vi.fn(async () => ({ kind: "app" as const, output: "ok" })) });
     const [nat, web] = [mkB(), mkB()];
     const mac = new LocalConnectionApplications({ native: nat, web, platform: "darwin" });
     await mac.probe("messages", {}, undefined, { requestPermission: true });
-    expect(nat.probe).toHaveBeenCalledWith("messages", {}, undefined, { requestPermission: true });
+    eq(vi.mocked(nat.probe).mock.calls[0], ["messages", {}, undefined, { requestPermission: true }]);
     await mac.probe("github", { apiKey: "t" });
     await rej(mac.probe("unknown" as never, {}), "application_unknown");
     await rej(mac.execute("messages", {}, appOp("create_issue")), "application_action_invalid");
@@ -724,7 +729,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     const fg = appFx();
     const mi = await fg.mgr.prepare({ appId: "mail", clientId: "w1" });
     const mailBody = { name: "邮", kind: "app" as const, appId: "mail" as const };
-    await expect(fg.mgr.submitInput(mi.id, "w2", mailBody)).rejects.toMatchObject({ status: 403 });
+    await rej(fg.mgr.submitInput(mi.id, "w2", mailBody), { status: 403 });
     vi.mocked(fg.apps.probe).mockRejectedValueOnce(mkErr("app_automation_required", 409));
     await rej(fg.mgr.submitInput(mi.id, "w1", mailBody), "app_automation_required");
     eq((await fg.mgr.submitInput(mi.id, "w1", mailBody)).status, "verified");
@@ -749,7 +754,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     });
     const sub = Promise.allSettled([fg.mgr.submitInput(ge.id, "w2", ghBody("ghNew"))]);
     await entered.promise;
-    expect(() => fg.mgr.grant("Tg", 1, [gh.id], { [gh.id]: gh.revision })).toThrow("连接正在更新");
+    thr(() => fg.mgr.grant("Tg", 1, [gh.id], { [gh.id]: gh.revision }), "连接正在更新");
     const cP = fg.mgr.cancelInput(ge.id, "w2");
     gate.resolve();
     await cP;
@@ -784,11 +789,11 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     eq(acts.filter((a) => !a.readOnly).map((a) => a.id), ["messages.send", "mail.draft", "mail.send"]);
     const docs = new Map(acts.map((a) => [a.id, a.parameters]));
     eq([docs.get("messages.send"), docs.get("messages.read"), docs.get("mail.send")], [
-      expect.stringContaining("必须且只能提供一个"), expect.stringContaining("GUID"), expect.stringContaining("必填且非空"),
+      sc("必须且只能提供一个"), sc("GUID"), sc("必填且非空"),
     ]);
     const linR = vi.fn();
     await rej(mkNat({ platform: "linux", runner: linR }).probe("messages", {}), "app_platform_unavailable");
-    expect(linR).not.toHaveBeenCalled();
+    is(linR.mock.calls.length, 0);
 
     const [qC, iC] = [[] as string[], [] as string[]];
     const qa = mkNat({
@@ -886,9 +891,9 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     const wa = new WebConnectionApplications({ fetch: fM });
     const execW = (app: "github" | "figma", action: string, params: Rec) => wa.execute(app, sec, appOp(action, params));
     eq(WEB_CONNECTION_APPLICATIONS.map((a) => a.id), ["github", "figma"]);
-    expect(WEB_CONNECTION_APPLICATIONS[1]!.instructions.join(" ")).toContain("file_comments:write");
+    has(WEB_CONNECTION_APPLICATIONS[1]!.instructions.join(" "), "file_comments:write");
     eq([isWebRO("github", "list_issues"), isWebRO("github", "create_issue"), isWebRO("figma", "read_file"), isWebRO("figma", "create_comment")], [true, false, true, false]);
-    expect(() => isWebRO("figma", "edit_nodes")).toThrow("不支持");
+    thr(() => isWebRO("figma", "edit_nodes"), "不支持");
 
     nextJ({ login: "t" });
     eq([await wa.probe("github", sec), new Headers(fM.mock.calls[0]![1]!.headers).get("x-github-api-version")], [{ username: "t" }, "2026-03-10"]);
@@ -899,7 +904,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     fM.mockResolvedValueOnce(pg);
     const lO = await execW("github", "list_issues", { owner: "o", repo: ".github", state: "all", limit: 2, page: 3 });
     mo(JSON.parse(lO.output), { issues: [{ number: 17 }], hasMore: true });
-    expect(lO.output).not.toContain("omit");
+    noHas(lO.output, "omit");
     nextJ({ ...iss, body: `Echo ${tok}` }, 201);
     const cO = await execW("github", "create_issue", { ...OR, title: "修", body: "a" });
     eq([cO.status, cO.output.includes(tok)], [201, false]);
@@ -923,13 +928,13 @@ describe("application catalogue, lifecycle, native & web apps", () => {
       ["figma", "read_nodes", { file_key: "F", ids: Array.from({ length: 51 }, () => "1:2") }],
       ["figma", "read_file", { file_key: "F", depth: 11 }],
     ] as Array<["github" | "figma", string, Rec]>) await rThr(execW(app, act, p));
-    expect(() => validateWebApplicationOperation("github", appOp("list_issues", JSON.parse('{"owner":"o","repo":"r","__proto__":{}}')))).toThrow();
+    thr(() => validateWebApplicationOperation("github", appOp("list_issues", JSON.parse('{"owner":"o","repo":"r","__proto__":{}}'))));
     for (const apiKey of [undefined, "", "   ", "a b", "t\r\nX: 1"]) await rThr(wa.probe("github", { apiKey }), "Token");
-    expect(fM).not.toHaveBeenCalled();
+    is(fM.mock.calls.length, 0);
 
     for (const st of [401, 403, 404, 429, 500]) {
       nextJ({ error: tok }, st);
-      expect(((await wa.probe("github", sec).catch((x: Error) => x)) as Error).message).not.toContain(tok);
+      noHas(((await wa.probe("github", sec).catch((x: Error) => x)) as Error).message, tok);
     }
     fM.mockResolvedValueOnce(new Response(tok, { status: 302, headers: { location: "https://evil" } }));
     await rej(wa.probe("figma", sec), "app_redirect_blocked");
@@ -968,7 +973,7 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     await gs.promise;
     dur.abort();
     await rej(p, "app_cancelled");
-    expect(cancelled).toHaveBeenCalled();
+    is(cancelled.mock.calls.length > 0, true);
   });
 });
 

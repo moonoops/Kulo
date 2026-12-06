@@ -34,8 +34,20 @@ const ERR_RUN = "project_tasks_running";
 const M_PT = { provider: "pt", modelId: "m" };
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const oc = (b: Record<string, unknown>) => expect.objectContaining(b);
+const arrC = (a: unknown[]) => expect.arrayContaining(a);
+const strC = (s: string) => expect.stringContaining(s);
+const has = (a: unknown, b: unknown) => expect(a).toContain(b);
+const noHas = (a: unknown, b: unknown) => expect(a).not.toContain(b);
+const rejT = (p: Promise<unknown>, re: RegExp | string) => expect(p).rejects.toThrow(re);
+const rejB = (p: Promise<unknown>, err: unknown) => expect(p).rejects.toBe(err);
+const le = (n: number, max: number) => expect(n).toBeLessThanOrEqual(max);
 const failCode = (p: Promise<unknown>, code: string, extra: Record<string, unknown> = {}) =>
   expect(p).rejects.toMatchObject({ code, ...extra });
+const chk = (txt: string, inc: string[], no: string[] = []) => {
+  for (const s of inc) has(txt, s);
+  for (const s of no) noHas(txt, s);
+};
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -207,7 +219,7 @@ describe("durable project registry & tool guards", () => {
     await f.p.reconcileDevice("local");
     await f.p.ensureAuthorized(a.id);
     eq((await f.p.listTopics(a.id)).map((t) => t.id), [live.record.id]);
-    expect((await f.p.listTopics(a.id, BG, true)).map((t) => t.id)).toContain(earlier.record.id);
+    has((await f.p.listTopics(a.id, BG, true)).map((t) => t.id), earlier.record.id);
 
     const curA = await f.p.get(a.id);
     await failCode(f.p.patch(a.id, { workspaceDir: b.workspaceDir, expectedRevision: curA.revision }), "project_directory_duplicate");
@@ -229,7 +241,7 @@ describe("durable project registry & tool guards", () => {
       }
       return origCommit(...args);
     });
-    await expect(f.p.patch(orig.id, { deviceId: "remote", workspaceDir: tgt, expectedRevision: orig.revision })).rejects.toThrow("crash before revoke");
+    await rejT(f.p.patch(orig.id, { deviceId: "remote", workspaceDir: tgt, expectedRevision: orig.revision }), "crash before revoke");
     spy.mockRestore();
 
     const r2 = await f.reopen();
@@ -266,14 +278,13 @@ describe("durable project registry & tool guards", () => {
     });
     await f.cProj((st) => void (st.cancellations.ORD = { reason: "会话已删除", requestedAt: Date.now() }));
     f.env.online = false;
-    await expect(f.p.remove(a.id, { stopTasks: true })).rejects.toThrow("abort err");
-    await expect(f.p.reconcileCancellations()).rejects.toThrow("abort err");
+    await rejT(f.p.remove(a.id, { stopTasks: true }), "abort err");
+    await rejT(f.p.reconcileCancellations(), "abort err");
 
     const okAbort = vi.fn(async () => undefined);
     const r = await f.reopen({ stopTicket: okAbort });
     await r.p.reconcileDevice("local");
-    expect(okAbort).toHaveBeenCalledWith("RUN", "项目已删除");
-    expect(okAbort).toHaveBeenCalledWith("ORD", "会话已删除");
+    eq(okAbort.mock.calls, arrC([["RUN", "项目已删除"], ["ORD", "会话已删除"]]));
     const n0 = okAbort.mock.calls.length;
     await r.p.reconcileCancellations();
     eq(okAbort.mock.calls.length, n0);
@@ -338,7 +349,7 @@ describe("durable project registry & tool guards", () => {
       st.topics![same.record.id]!.updatedAt = 1;
       newer.forEach((id, i) => void (st.topics![id]!.updatedAt = 100 + i));
     });
-    eq(await f.p.searchHistory(a.id, "needle"), [expect.objectContaining({ topicId: same.record.id, role: "user", excerpt: "needle shared fact" })]);
+    eq(await f.p.searchHistory(a.id, "needle"), [oc({ topicId: same.record.id, role: "user", excerpt: "needle shared fact" })]);
     for (let i = 0; i < 25; i++) await f.writeMsg(same.conv, "pi.user", `bounded ${i}`);
     eq((await f.p.searchHistory(a.id, "bounded")).length, 20);
 
@@ -346,7 +357,7 @@ describe("durable project registry & tool guards", () => {
     fs.renameSync(a.workspaceDir, `${a.workspaceDir}-orig`);
     fs.mkdirSync(a.workspaceDir);
     await failCode(auth(a.id), "project_directory_changed");
-    mo(await f.view(a.id), { availability: "unavailable", error: expect.stringContaining("目录身份") });
+    mo(await f.view(a.id), { availability: "unavailable", error: strC("目录身份") });
     const reb = await f.p.patch(a.id, { workspaceDir: a.workspaceDir, expectedRevision: a.revision });
     eq([reb.directoryId !== a.directoryId, reb.availability], [true, "ready"]);
 
@@ -360,8 +371,8 @@ describe("durable project registry & tool guards", () => {
 
     const boom = new Error("storage failure");
     vi.spyOn(f.env, "authorizeProjectDirectory").mockRejectedValueOnce(boom);
-    await expect(auth(b.id)).rejects.toBe(boom);
-    mo(await f.view(b.id), { availability: "unavailable", error: expect.stringContaining("storage failure") });
+    await rejB(auth(b.id), boom);
+    mo(await f.view(b.id), { availability: "unavailable", error: strC("storage failure") });
 
     for (const [caps, online, avail, errPart] of [
       [["worker-isolation-unavailable"], true, "unavailable", "隔离"],
@@ -372,14 +383,16 @@ describe("durable project registry & tool guards", () => {
       f.env.online = online;
       const v = await f.view(a.id);
       eq(v?.availability, avail);
-      if (errPart) expect(v?.error).toContain(errPart);
+      if (errPart) has(v?.error, errPart);
     }
     f.env.online = true;
     f.env.capabilities = ["worker-isolation"];
 
     for (const kind of ["worker", "subagent", "settings", "deleted"] as const) {
       const toolName = kind === "worker" ? "kulo_project_create" : "kulo_conversation_rename";
-      const args = kind === "worker" ? { command_id: "forb", name: "forb", device_id: "local", workspace_dir: f.dir } : { title: "禁止改名" };
+      const args = kind === "worker"
+        ? { command_id: "forb", name: "forb", device_id: "local", workspace_dir: f.dir }
+        : { title: "禁止改名" };
       f.scripted.setHandlers({ fallback: [toolTurn(toolName, args), textTurn("done")] });
       const c = await f.h.createConversation({ ownership: { kind: "ownerless" }, agent: { model: M_PT, extensions: [f.tools] } }, BG);
       const rec: TopicSummary = { id: `t-${c.id}`, conversationId: Number(c.id), title: "保留标题", createdAt: 1, updatedAt: 1 };
@@ -394,7 +407,7 @@ describe("durable project registry & tool guards", () => {
         await injectEventToolsInTx(tx, c.id, [toolName]);
       }, BG);
       await (await c.submit({ type: "input", content: "try" }, BG)).wait(BG);
-      expect(JSON.stringify((await c.entries({}, 50, undefined, BG)).items.filter(ToolResultEntry.is))).toContain("只有主脑");
+      has(JSON.stringify((await c.entries({}, 50, undefined, BG)).items.filter(ToolResultEntry.is)), "只有主脑");
       const st = await f.snap();
       if (kind !== "settings") eq(st?.topics?.[rec.id]?.title, "保留标题");
       eq(st?.topics?.root?.title, "与 Kulo 对话");
@@ -500,20 +513,19 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
       toolTurn("kulo_project_conversations", { project_id: proj.id }),
       toolTurn("kulo_project_history", { project_id: proj.id, query: "off-needle" }),
       toolTurn("kulo_project_update", { project_id: proj.id, expected_revision: proj.revision, notes: `notes-${mode}` }),
-      textTurn("done"),
-    ]);
+      textTurn("done") ]);
     const conv = (await h.harness.conversation(top.conversationId as ConversationId, BG))!;
     const res = allToolResults(await conv.context(BG)).filter((r) => r.toolName !== "tool_search");
     eq([res.map((r) => r.toolName), res.every((r) => !r.isError)], [queries, true]);
-    eq(JSON.parse(toolResultText(res[0])), [expect.objectContaining({ id: proj.id, availability: mode === "offline" ? "offline" : "unavailable" })]);
-    eq(JSON.parse(toolResultText(res[2])), [expect.objectContaining({ topicId: hist.id, excerpt: "off-needle 保留" })]);
+    eq(JSON.parse(toolResultText(res[0])), [oc({ id: proj.id, availability: mode === "offline" ? "offline" : "unavailable" })]);
+    eq(JSON.parse(toolResultText(res[2])), [oc({ topicId: hist.id, excerpt: "off-needle 保留" })]);
     eq([(await h.projects.get(proj.id)).notes, auth.mock.calls.length, defEnv.mock.calls.length, prjEnv.mock.calls.length], [`notes-${mode}`, 0, 0, 0]);
 
     await send(top.id, "读文件", [toolTurn("read", { path: "b.txt" }), textTurn("不可用")]);
     const readRes = allToolResults(await conv.context(BG)).find((r) => r.toolName === "read")!;
     eq(readRes.isError, true);
-    expect(toolResultText(readRes)).toContain(mode === "offline" ? "项目设备离线" : "项目目录不可用");
-    expect(JSON.stringify(allToolResults(await conv.context(BG)))).not.toContain("HUB_CANARY");
+    has(toolResultText(readRes), mode === "offline" ? "项目设备离线" : "项目目录不可用");
+    noHas(JSON.stringify(allToolResults(await conv.context(BG))), "HUB_CANARY");
     expect(auth).toHaveBeenCalledTimes(mode === "offline" ? 0 : 1);
   });
 
@@ -533,7 +545,7 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
 
     await failCode(h.deleteTopic(t1.id), "topic_tasks_running");
     const stopSpy = vi.spyOn(h, "stopTicket").mockRejectedValueOnce(new Error("stop err"));
-    await expect(h.deleteTopic(t1.id, BG, { stopTasks: true })).rejects.toThrow("stop err");
+    await rejT(h.deleteTopic(t1.id, BG, { stopTasks: true }), "stop err");
     stopSpy.mockRestore();
 
     const child = await h.harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-4o" } } }, BG);
@@ -560,7 +572,7 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
       if (found && Number(args[0]) === before.wId) vi.spyOn(found, "abort").mockRejectedValueOnce(new Error("abort err"));
       return found;
     });
-    await expect(h.stopTicket(c2.id, "用户直接停止", BG, "ds-cmd")).rejects.toThrow("abort err");
+    await rejT(h.stopTicket(c2.id, "用户直接停止", BG, "ds-cmd"), "abort err");
     convSpy.mockRestore();
     mo((await h.harness.snapshot(KuloStateDoc, BG))?.tickets[c2.id], { status: "stopped", cleanupPending: true, runEpoch: before.epoch + 1 });
 
@@ -576,7 +588,7 @@ describe("project HTTP, WS sync, offline boundaries & stop replay", () => {
     eq([rec.subagents?.[childId]?.state, rec.slots.holders.includes(c2.id), rec.slots.writeHolders?.includes(c2.id)], ["stopped", false, false]);
     eq((await re.harness.snapshot(KuloProjectsDoc, BG))?.cancellations, {});
     await expect(re.stopTicket(c2.id, "用户直接停止", BG, "ds-cmd")).resolves.toMatchObject({ status: "stopped" });
-    await expect(re.steerTicket({ commandId: "late", ticketId: c1.id, text: "go" })).rejects.toThrow(/stopped|closed/i);
+    await rejT(re.steerTicket({ commandId: "late", ticketId: c1.id, text: "go" }), /stopped|closed/i);
     eq(f.scripted!.calls, []);
   });
 });
@@ -600,10 +612,6 @@ describe("recent work context", () => {
     const build = (o: { conversationId?: number; enabled?: boolean } = {}) =>
       buildRecentWorkSnapshot({ state, projects, conversationId: o.conversationId ?? root, enabled: o.enabled });
     return { state, projects, build, snap: build() };
-  };
-  const chk = (txt: string, has: string[], no: string[] = []) => {
-    for (const s of has) expect(txt).toContain(s);
-    for (const s of no) expect(txt).not.toContain(s);
   };
 
   it("scopes projects, keeps revisions stable, bounds untrusted text & prioritizes outcomes", () => {
@@ -651,7 +659,7 @@ describe("recent work context", () => {
     mo(del.build(), { enabled: false, content: "" });
 
     const lim = rw({ huge: mkT("huge", { title: "x".repeat(20000), scope: "y".repeat(20000), goal: "z".repeat(20000) }) });
-    expect(lim.snap.content.length).toBeLessThanOrEqual(RECENT_WORK_LIMIT);
+    le(lim.snap.content.length, RECENT_WORK_LIMIT);
     mo(lim.build({ enabled: false }), { enabled: false, content: "", revision: "disabled" });
 
     const pri = rw({
@@ -672,21 +680,20 @@ describe("recent work context", () => {
     const rows = pc.split("\n").filter((l) => l.startsWith("- "));
     eq([rows.length, rows.map((l) => l.split(" · ")[0])], [RECENT_WORK_TICKET_LIMIT, ["- blocked", "- waiting", "- ready", "- newer", "- running"]]);
     chk(pc, ["BLK_RSN", "WAIT_DEC", "RDY_RES", "1 additional ticket(s) in scope"], ["- closed"]);
-    expect(pc.length).toBeLessThanOrEqual(RECENT_WORK_LIMIT);
+    le(pc.length, RECENT_WORK_LIMIT);
     pri.state.tickets = Object.fromEntries(Object.entries(pri.state.tickets).reverse());
     eq(pri.build().content, pc);
 
     const out = rw({
       a: mkT("a", { status: "ready", latestReport: { state: "ready", summary: "旧结果", at: 10 } }),
-      b: mkT("b", { status: "failed", latestReport: { state: "failed", summary: "失败", at: 20 } }),
-    });
+      b: mkT("b", { status: "failed", latestReport: { state: "failed", summary: "失败", at: 20 } }) });
     out.state.tickets.a!.updatedAt = 999;
     eq(out.build(), out.snap);
     out.state.tickets.a!.latestReport!.summary = "新结果";
-    expect(out.build().content).toContain("新结果");
+    has(out.build().content, "新结果");
     out.state.tickets.a!.status = "closed";
-    expect(out.build().content).not.toContain("新结果");
+    noHas(out.build().content, "新结果");
     Object.assign(out.state.tickets.b!, { status: "stopped", stoppedReason: "用户取消" });
-    expect(out.build().content).toContain("用户取消");
+    has(out.build().content, "用户取消");
   });
 });

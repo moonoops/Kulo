@@ -17,9 +17,22 @@ import { createDeferred, useTempDir } from "./helpers/temp-env.js";
 
 const CORRUPT = { code: "connection_vault_corrupt" };
 const LOCKED = { code: "connection_vault_locked" };
-const wf = (p: string, v: unknown) =>
-  fs.writeFileSync(p, typeof v === "string" || Buffer.isBuffer(v) ? v : JSON.stringify(v));
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: Record<string, unknown>) => expect(a).toMatchObject(b);
+const rejM = (p: Promise<unknown>, b: Record<string, unknown>) => expect(p).rejects.toMatchObject(b);
+const has = (a: unknown, b: unknown) => expect(a).toContain(b);
+const noHas = (a: unknown, b: unknown) => expect(a).not.toContain(b);
+const hasEq = (a: unknown, b: unknown) => expect(a).toContainEqual(b);
+const arrC = (a: unknown[]) => expect.arrayContaining(a);
+const ex = (p: string) => fs.existsSync(p);
+const jp = (s: string) => JSON.parse(s);
+const js = (v: unknown) => JSON.stringify(v);
+const wf = (p: string, v: unknown) => fs.writeFileSync(p, typeof v === "string" || Buffer.isBuffer(v) ? v : js(v));
 const tmpOf = (leg: string, n: number) => `${leg}.${n}.170000000000${n % 10}.tmp`;
+const noLeak = (t: string, ...bad: string[]) => {
+  for (const s of bad) noHas(t, s);
+};
 
 function mkVault() {
   const { stateDir: dir, keyStore: ks, vault } = createTestVault({ prefix: "kulo-sp-" });
@@ -41,41 +54,35 @@ describe("Encrypted provider credential store", () => {
   it("stays lazy on fresh install, encrypts creds with origin binding, and enforces safety", async () => {
     const { store, ks, dir, leg, vault, obs } = mkVault();
     await store.initialize();
-    expect(await store.list()).toEqual([]);
-    expect(await store.read("none")).toBeUndefined();
-    expect(await store.secrets()).toEqual([]);
-    expect(ks.calls).toBe(0);
-    expect(fs.readdirSync(dir)).toEqual([]);
+    eq([await store.list(), await store.read("none"), await store.secrets(), ks.calls, fs.readdirSync(dir)], [[], undefined, [], 0, []]);
 
     const cred = ak("prov-k-599", {
       KULO_API_KEY_ORIGIN: "https://t.ex", AWS_SECRET_ACCESS_KEY: "aws-s", AWS_REGION: "ap-1", X: "ok",
     });
     await store.modify("api-p", async () => cred);
     await store.modify("media:v1", async () => ak("med-k-884", { KULO_MEDIA_ORIGIN: "https://m.ex" }));
-    expect(await store.read("api-p")).toEqual(cred);
-    expect(await store.list()).toEqual([{ providerId: "api-p", type: "api_key" }, { providerId: "media:v1", type: "api_key" }]);
-    expect(fs.existsSync(leg)).toBe(false);
-    const disk = diskText(dir);
-    for (const s of ["prov-k-599", "med-k-884", "api-p", "v1", "https://t.ex"]) expect(disk).not.toContain(s);
-    expect((await vault.refs()).every((r) => /^provider:[a-f0-9]{64}$/.test(r))).toBe(true);
-    expect(await store.secrets()).toEqual(expect.arrayContaining(["prov-k-599", "aws-s"]));
-    expect(obs).toContain("prov-k-599");
-    expect(obs).not.toContain("https://t.ex");
-    expect(obs).not.toContain("ap-1");
-    expect(JSON.stringify(await store.list())).not.toContain("prov-k-599");
+    eq(await store.read("api-p"), cred);
+    eq(await store.list(), [{ providerId: "api-p", type: "api_key" }, { providerId: "media:v1", type: "api_key" }]);
+    is(ex(leg), false);
+    noLeak(diskText(dir), "prov-k-599", "med-k-884", "api-p", "v1", "https://t.ex");
+    is((await vault.refs()).every((r) => /^provider:[a-f0-9]{64}$/.test(r)), true);
+    eq(await store.secrets(), arrC(["prov-k-599", "aws-s"]));
+    has(obs, "prov-k-599");
+    noLeak(js(obs), "https://t.ex", "ap-1");
+    noHas(js(await store.list()), "prov-k-599");
 
     const unchanged = await store.modify("api-p", async (c) => {
       if (c?.type === "api_key") c.key = "mutated";
       return undefined;
     });
-    expect(unchanged).toEqual(cred);
+    eq(unchanged, cred);
     const err = new Error("cb fail");
     await expect(store.modify("api-p", async () => {
       throw err;
     })).rejects.toBe(err);
-    expect(await store.read("api-p")).toEqual(cred);
+    eq(await store.read("api-p"), cred);
     await store.delete("api-p");
-    expect(await store.read("api-p")).toBeUndefined();
+    is(await store.read("api-p"), undefined);
   });
 
   it("migrates legacy files and guards locks, corruption, interruption, conflicts, and tmp files", async () => {
@@ -86,33 +93,26 @@ describe("Encrypted provider credential store", () => {
     };
     wf(f1.leg, leg1);
     await f1.store.initialize();
-    expect(fs.existsSync(f1.leg)).toBe(false);
-    expect(await f1.store.read("kulo-gateway")).toEqual(leg1["kulo-gateway"]);
-    expect(await f1.store.read("openai-codex")).toEqual(leg1["openai-codex"]);
-    for (const s of ["gw-103", "acc-558", "ref-883"]) expect(diskText(f1.dir)).not.toContain(s);
-    expect(f1.obs).toEqual(expect.arrayContaining(["gw-103", "acc-558", "ref-883"]));
-    expect(fs.readdirSync(f1.dir).filter((n) => n.includes("credentials"))).toEqual([]);
+    eq([ex(f1.leg), await f1.store.read("kulo-gateway"), await f1.store.read("openai-codex")], [false, leg1["kulo-gateway"], leg1["openai-codex"]]);
+    noLeak(diskText(f1.dir), "gw-103", "acc-558", "ref-883");
+    eq(f1.obs, arrC(["gw-103", "acc-558", "ref-883"]));
+    eq(fs.readdirSync(f1.dir).filter((n) => n.includes("credentials")), []);
 
     const f2 = mkVault();
     wf(f2.leg, { a: ak("lk-82") });
     f2.ks.locked = true;
-    await expect(f2.store.initialize()).rejects.toMatchObject(LOCKED);
-    expect(fs.existsSync(f2.leg) && !fs.existsSync(f2.vault.filePath)).toBe(true);
-    if (process.platform !== "win32") expect(fs.statSync(f2.leg).mode & 0o777).toBe(0o600);
+    await rejM(f2.store.initialize(), LOCKED);
+    is(ex(f2.leg) && !ex(f2.vault.filePath), true);
+    if (process.platform !== "win32") is(fs.statSync(f2.leg).mode & 0o777, 0o600);
     f2.ks.locked = false;
     await f2.store.initialize();
-    expect(fs.existsSync(f2.leg)).toBe(false);
-    expect((await f2.store.read("a"))?.type).toBe("api_key");
+    eq([ex(f2.leg), (await f2.store.read("a"))?.type], [false, "api_key"]);
 
-    const badPayloads = [
-      "{bad", "[]", '{"a":{"type":"api_key","key":1}}', '{"a":{"type":"api_key","key":"k"},"b":{"type":"x"}}',
-    ];
-    for (const bad of badPayloads) {
+    for (const bad of ["{bad", "[]", '{"a":{"type":"api_key","key":1}}', '{"a":{"type":"api_key","key":"k"},"b":{"type":"x"}}']) {
       const fx = mkVault();
       wf(fx.leg, bad);
-      await expect(fx.store.initialize()).rejects.toMatchObject(CORRUPT);
-      expect(fs.readFileSync(fx.leg, "utf8")).toBe(bad);
-      expect(fx.ks.calls).toBe(0);
+      await rejM(fx.store.initialize(), CORRUPT);
+      eq([fs.readFileSync(fx.leg, "utf8"), fx.ks.calls], [bad, 0]);
     }
 
     const dInt = useTempDir("kulo-si-");
@@ -128,52 +128,45 @@ describe("Encrypted provider credential store", () => {
     const vInt = new Fail2Vault({ stateDir: dInt, keyStore: new MemKeys() });
     const sInt = new SecureCredentialStore({ vault: vInt, legacyPath: lInt });
     wf(lInt, { p1: ak("k1"), p2: ak("k2") });
-    await expect(sInt.initialize()).rejects.toMatchObject({ code: "connection_vault_io" });
-    expect(fs.existsSync(lInt) && (await vInt.refs()).length === 1).toBe(true);
+    await rejM(sInt.initialize(), { code: "connection_vault_io" });
+    is(ex(lInt) && (await vInt.refs()).length === 1, true);
     vInt.fail = false;
     await sInt.initialize();
-    expect(fs.existsSync(lInt)).toBe(false);
-    expect(await sInt.read("p2")).toEqual(ak("k2"));
+    eq([ex(lInt), await sInt.read("p2")], [false, ak("k2")]);
 
     const fC = mkVault();
     await fC.store.modify("same", async () => ak("newer"));
     wf(fC.leg, { same: ak("stale") });
     const rawBefore = fs.readFileSync(fC.vault.filePath);
-    await expect(new SecureCredentialStore({ vault: fC.vault, legacyPath: fC.leg }).initialize())
-      .rejects.toMatchObject(CORRUPT);
-    expect(fs.existsSync(fC.leg) && fs.readFileSync(fC.vault.filePath).equals(rawBefore)).toBe(true);
+    await rejM(new SecureCredentialStore({ vault: fC.vault, legacyPath: fC.leg }).initialize(), CORRUPT);
+    is(ex(fC.leg) && fs.readFileSync(fC.vault.filePath).equals(rawBefore), true);
 
     const fT = mkVault();
     const tmp1 = tmpOf(fT.leg, 1);
     wf(fT.leg, { same: ak("act-k") });
     wf(tmp1, { same: ak("st-k"), oa: oa("st-a", "st-r", 1) });
     await fT.store.initialize();
-    expect(fs.existsSync(tmp1) || fs.existsSync(fT.leg)).toBe(false);
-    expect(await fT.store.read("same")).toEqual(ak("act-k"));
-    expect(await fT.store.read("oa")).toBeUndefined();
-    expect((await fT.vault.refs()).some((r) => /^legacy-provider-backup:[a-f0-9]{64}$/.test(r))).toBe(true);
-    for (const s of ["act-k", "st-k", "st-a", "st-r"]) expect(diskText(fT.dir)).not.toContain(s);
+    eq([ex(tmp1), ex(fT.leg), await fT.store.read("same"), await fT.store.read("oa")], [false, false, ak("act-k"), undefined]);
+    is((await fT.vault.refs()).some((r) => /^legacy-provider-backup:[a-f0-9]{64}$/.test(r)), true);
+    noLeak(diskText(fT.dir), "act-k", "st-k", "st-a", "st-r");
     const reObs: string[] = [];
     const re = new SecureCredentialStore({
       vault: new LocalConnectionVault({ stateDir: fT.dir, keyStore: fT.ks }),
-      legacyPath: fT.leg, onSecrets: (v) => reObs.push(...v),
-    });
+      legacyPath: fT.leg, onSecrets: (v) => reObs.push(...v) });
     await re.initialize();
-    expect(reObs).toEqual(expect.arrayContaining(["act-k", "st-k", "st-a", "st-r"]));
-    expect(await re.secrets()).toEqual(expect.arrayContaining(["st-k", "st-a", "st-r"]));
+    eq([reObs, await re.secrets()], [arrC(["act-k", "st-k", "st-a", "st-r"]), arrC(["st-k", "st-a", "st-r"])]);
 
     const fB = mkVault();
     const tmp2 = tmpOf(fB.leg, 2);
     const big = Buffer.from('{"old":{"type":"api_key","key":"part-k"},"u":"' + "x".repeat(300 * 1024));
     wf(tmp2, big);
     await fB.store.initialize();
-    expect(fs.existsSync(tmp2)).toBe(false);
-    expect(await fB.store.secrets()).toContain("part-k");
+    is(ex(tmp2), false);
+    has(await fB.store.secrets(), "part-k");
     const ents = await fB.vault.entries();
-    const chks = JSON.parse(ents.find((e) => e.fields.format === "legacy-provider-temp-v1")!.fields.chunks!) as string[];
-    expect(chks).toHaveLength(2);
-    expect(Buffer.concat(chks.map((r) => Buffer.from(ents.find((e) => e.ref === r)!.fields.data!, "base64"))).equals(big))
-      .toBe(true);
+    const chks = jp(ents.find((e) => e.fields.format === "legacy-provider-temp-v1")!.fields.chunks!) as string[];
+    is(chks.length, 2);
+    is(Buffer.concat(chks.map((r) => Buffer.from(ents.find((e) => e.ref === r)!.fields.data!, "base64"))).equals(big), true);
 
     for (const mode of ["locked", "missing-key"] as const) {
       const fx = mkVault();
@@ -183,13 +176,10 @@ describe("Encrypted provider credential store", () => {
       const t = tmpOf(fx.leg, 3);
       wf(t, { o: ak("tk") });
       wf(fx.leg, { a: ak("mk") });
-      const st = new SecureCredentialStore({
-        vault: new LocalConnectionVault({ stateDir: fx.dir, keyStore: ks }), legacyPath: fx.leg,
-      });
-      await expect(st.initialize())
-        .rejects.toMatchObject({ code: mode === "locked" ? "connection_vault_locked" : "connection_vault_key_missing" });
-      expect(fs.existsSync(t) && fs.existsSync(fx.leg)).toBe(true);
-      if (process.platform !== "win32") expect(fs.statSync(t).mode & 0o777).toBe(0o600);
+      const st = new SecureCredentialStore({ vault: new LocalConnectionVault({ stateDir: fx.dir, keyStore: ks }), legacyPath: fx.leg });
+      await rejM(st.initialize(), { code: mode === "locked" ? "connection_vault_locked" : "connection_vault_key_missing" });
+      is(ex(t) && ex(fx.leg), true);
+      if (process.platform !== "win32") is(fs.statSync(t).mode & 0o777, 0o600);
     }
 
     const fN = mkVault();
@@ -199,8 +189,7 @@ describe("Encrypted provider credential store", () => {
     ];
     for (const n of keep) wf(path.join(fN.dir, n), "ok");
     await fN.store.initialize();
-    expect(fs.readdirSync(fN.dir).sort()).toEqual(keep.sort());
-    expect(fN.ks.calls).toBe(0);
+    eq([fs.readdirSync(fN.dir).sort(), fN.ks.calls], [keep.sort(), 0]);
 
     if (process.platform !== "win32") {
       const fS = mkVault();
@@ -208,15 +197,15 @@ describe("Encrypted provider credential store", () => {
       wf(tgt, "keep");
       const sym = tmpOf(fS.leg, 4);
       fs.symlinkSync(tgt, sym);
-      await expect(fS.store.initialize()).rejects.toMatchObject(CORRUPT);
-      expect(fs.lstatSync(sym).isSymbolicLink() && fS.ks.calls === 0).toBe(true);
+      await rejM(fS.store.initialize(), CORRUPT);
+      is(fs.lstatSync(sym).isSymbolicLink() && fS.ks.calls === 0, true);
     }
     const fO = mkVault();
     const over = tmpOf(fO.leg, 5);
     wf(over, "");
     fs.truncateSync(over, 16 * 1024 * 1024 + 1);
-    await expect(fO.store.initialize()).rejects.toMatchObject(CORRUPT);
-    expect(fO.ks.calls).toBe(0);
+    await rejM(fO.store.initialize(), CORRUPT);
+    is(fO.ks.calls, 0);
   });
 
   it("handles lock races, serializes OAuth refresh in/across processes, and isolates providers", async () => {
@@ -229,7 +218,7 @@ describe("Encrypted provider credential store", () => {
     } finally {
       clearTimeout(t);
     }
-    expect(fL1.ks.calls).toBe(0);
+    is(fL1.ks.calls, 0);
 
     const fL2 = mkVault();
     const l2 = path.join(fL2.dir, ".connection-vault.lock");
@@ -245,13 +234,11 @@ describe("Encrypted provider credential store", () => {
       return lstat(file, opts as never);
     }) as typeof fs.lstatSync);
     await fL2.store.initialize();
-    expect(raced).toBe(true);
+    is(raced, true);
     vi.restoreAllMocks();
 
     const fP = mkVault();
-    await fP.store.modify("oa", async () =>
-      oa("a0", "r0", 0, { accountId: "acc", gatewayConfig: { baseUrl: "https://gw.ex", models: [] } }),
-    );
+    await fP.store.modify("oa", async () => oa("a0", "r0", 0, { accountId: "acc", gatewayConfig: { baseUrl: "https://gw.ex", models: [] } }));
     const other = new SecureCredentialStore({ vault: fP.vault, legacyPath: fP.leg });
     const seen: number[] = [];
     await Promise.all(Array.from({ length: 12 }, (_, i) => (i % 2 ? fP.store : other).modify("oa", async (c) => {
@@ -261,8 +248,8 @@ describe("Encrypted provider credential store", () => {
       const n = c.expires + 1;
       return { ...c, expires: n, refresh: `r${n}`, access: `a${n}` };
     })));
-    expect(seen).toEqual(Array.from({ length: 12 }, (_, i) => i));
-    expect(await fP.store.read("oa")).toMatchObject({ expires: 12, refresh: "r12", accountId: "acc" });
+    eq(seen, Array.from({ length: 12 }, (_, i) => i));
+    mo(await fP.store.read("oa"), { expires: 12, refresh: "r12", accountId: "acc" });
 
     let n = 0;
     const bar = createDeferred();
@@ -272,23 +259,21 @@ describe("Encrypted provider credential store", () => {
       return ak(`k-${p}`);
     });
     await Promise.all([run("p1"), run("p2")]);
-    expect(await fP.store.read("p2")).toEqual(ak("k-p2"));
+    eq(await fP.store.read("p2"), ak("k-p2"));
 
     const cpDir = useTempDir("kulo-cp-");
     const cpLeg = path.join(cpDir, "credentials.json");
     const fixedKs: ConnectionVaultKeyStore = { getOrCreateKey: async () => Buffer.alloc(32, 19) };
-    const cpStore = new SecureCredentialStore({
-      vault: new LocalConnectionVault({ stateDir: cpDir, keyStore: fixedKs }), legacyPath: cpLeg,
-    });
+    const cpStore = new SecureCredentialStore({ vault: new LocalConnectionVault({ stateDir: cpDir, keyStore: fixedKs }), legacyPath: cpLeg });
     await cpStore.modify("cp", async () => oa("a", "r", 0));
     const vMod = fileURLToPath(new URL("../packages/hub/src/connection-vault.ts", import.meta.url));
     const sMod = fileURLToPath(new URL("../packages/hub/src/secure-provider-credentials.ts", import.meta.url));
     const code = [
-      `import { LocalConnectionVault } from ${JSON.stringify(vMod)}`,
-      `import { SecureCredentialStore } from ${JSON.stringify(sMod)}`,
+      `import { LocalConnectionVault } from ${js(vMod)}`,
+      `import { SecureCredentialStore } from ${js(sMod)}`,
       `const keyStore = { getOrCreateKey: async () => Buffer.alloc(32, 19) }`,
-      `const v = new LocalConnectionVault({ stateDir: ${JSON.stringify(cpDir)}, keyStore })`,
-      `const s = new SecureCredentialStore({ vault: v, legacyPath: ${JSON.stringify(cpLeg)} })`,
+      `const v = new LocalConnectionVault({ stateDir: ${js(cpDir)}, keyStore })`,
+      `const s = new SecureCredentialStore({ vault: v, legacyPath: ${js(cpLeg)} })`,
       `for (const _ of [0, 1, 2, 3]) {`,
       `  await s.modify("cp", async (c) => {`,
       `    await new Promise((r) => setTimeout(r, 4))`,
@@ -298,8 +283,7 @@ describe("Encrypted provider credential store", () => {
     ].join("\n");
     const spawn1 = () => new Promise<void>((res, rej) => {
       const ch = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], {
-        cwd: fileURLToPath(new URL("../", import.meta.url)), stdio: ["ignore", "ignore", "pipe"],
-      });
+        cwd: fileURLToPath(new URL("../", import.meta.url)), stdio: ["ignore", "ignore", "pipe"] });
       let err = "";
       ch.stderr.on("data", (d: Buffer) => {
         err = (err + d.toString("utf8")).slice(-2048);
@@ -308,78 +292,73 @@ describe("Encrypted provider credential store", () => {
       ch.once("close", (c) => (c === 0 ? res() : rej(new Error(`child ${c}: ${err}`))));
     });
     await Promise.all([spawn1(), spawn1(), spawn1()]);
-    expect(await cpStore.read("cp")).toMatchObject({ expires: 12 });
+    mo(await cpStore.read("cp"), { expires: 12 });
   }, 45_000);
 });
 
 describe("Sensitive text inspection & credential redaction", () => {
   const ins = inspectSensitiveText;
   const red = redactSensitiveText;
+  const chkIns = (raw: string, val: string, kind = "password") => {
+    const x = ins(raw);
+    hasEq(x.secrets, { kind, value: val });
+    noHas(x.text, val);
+    return x;
+  };
+  const safeText = (t: string) => {
+    eq(ins(t).secrets, []);
+    is(red(t), t);
+  };
 
   it("extracts & redacts accounts, SSH, JSON, env, vendor keys, URLs, PEM, and encodings", () => {
     const r1 = ins("请记住账号：demo@ex.test，密码：violet-123!，网站 https://ex.test/login。密码还是 violet-123!");
-    expect(r1).toMatchObject({
-      saveRequested: true, metadata: { username: "demo@ex.test", url: "https://ex.test/login", kind: "account" },
-    });
-    expect(r1.customCredential).toBeUndefined();
-    expect(r1.secrets).toContainEqual({ kind: "password", value: "violet-123!" });
-    expect(r1.text).not.toContain("violet-123!");
-    expect(ins("账号demo-u 密码v-123! 请保存"))
-      .toMatchObject({ saveRequested: true, metadata: { username: "demo-u" }, text: "账号demo-u 密码[已隐藏] 请保存" });
+    mo(r1, { saveRequested: true, metadata: { username: "demo@ex.test", url: "https://ex.test/login", kind: "account" } });
+    is(r1.customCredential, undefined);
+    hasEq(r1.secrets, { kind: "password", value: "violet-123!" });
+    noHas(r1.text, "violet-123!");
+    mo(ins("账号demo-u 密码v-123! 请保存"), { saveRequested: true, metadata: { username: "demo-u" }, text: "账号demo-u 密码[已隐藏] 请保存" });
 
     for (const pw of ["S3cret,with,commas", "two words", "S3cret,with,commas and spaces", "ends-with-}]）"]) {
-      expect(ins(`请记住账号 alice，密码是 ${pw}`))
-        .toMatchObject({ secrets: [{ kind: "password", value: pw }], text: "请记住账号 alice，密码是 [已隐藏]" });
+      mo(ins(`请记住账号 alice，密码是 ${pw}`), { secrets: [{ kind: "password", value: pw }], text: "请记住账号 alice，密码是 [已隐藏]" });
     }
-    expect(ins("账号：alice，密码是 S3cret,with,commas and spaces，请帮我记住"))
-      .toMatchObject({ saveRequested: true, text: "账号：alice，密码是 [已隐藏]，请帮我记住" });
-    expect(ins("请保存 password=two words,with,commas, username=alice, api_key=another key value")).toMatchObject({
+    mo(ins("账号：alice，密码是 S3cret,with,commas and spaces，请帮我记住"), { saveRequested: true, text: "账号：alice，密码是 [已隐藏]，请帮我记住" });
+    mo(ins("请保存 password=two words,with,commas, username=alice, api_key=another key value"), {
       secrets: [{ kind: "password", value: "two words,with,commas" }, { kind: "apiKey", value: "another key value" }],
       text: "请保存 password=[已隐藏], username=alice, api_key=[已隐藏]",
     });
 
-    expect(ins("保存服务器连接，名称：测试机，ssh deploy@s.ex -p 2222，密码：p@ss!"))
-      .toMatchObject({ metadata: { name: "测试机", kind: "ssh", host: "s.ex", username: "deploy", port: 2222 } });
-    expect(ins("保存 ssh://deploy:un%40pw@s.ex:2200/").text).toContain("ssh://deploy:[已隐藏]@s.ex:2200/");
-    expect(ins("保存 ssh://demo:long-pw@[2001:db8::1]:2200/").metadata)
-      .toMatchObject({ host: "2001:db8::1", port: 2200, kind: "ssh" });
-    expect(ins("保存服务器地址：s.ex:2222，用户名：demo，密码：long-pw").metadata)
-      .toMatchObject({ host: "s.ex", port: 2222, kind: "ssh" });
+    mo(ins("保存服务器连接，名称：测试机，ssh deploy@s.ex -p 2222，密码：p@ss!"), {
+      metadata: { name: "测试机", kind: "ssh", host: "s.ex", username: "deploy", port: 2222 },
+    });
+    has(ins("保存 ssh://deploy:un%40pw@s.ex:2200/").text, "ssh://deploy:[已隐藏]@s.ex:2200/");
+    mo(ins("保存 ssh://demo:long-pw@[2001:db8::1]:2200/").metadata, { host: "2001:db8::1", port: 2200, kind: "ssh" });
+    mo(ins("保存服务器地址：s.ex:2222，用户名：demo，密码：long-pw").metadata, { host: "s.ex", port: 2222, kind: "ssh" });
 
     const esc = 'a\\b"c ,;=&!';
-    const rJ = ins(`Save ${JSON.stringify({ username: "d", password: esc, url: "https://ex.test" })}. ${esc}`);
-    expect(rJ.secrets).toContainEqual({ kind: "password", value: esc });
-    expect(rJ.text).toContain('"password":"[已隐藏]"');
-    expect(rJ.text).not.toContain(esc);
+    const rJ = chkIns(`Save ${js({ username: "d", password: esc, url: "https://ex.test" })}. ${esc}`, esc);
+    has(rJ.text, '"password":"[已隐藏]"');
 
     const envLines = [
       'export API_KEY="sec;,!&{}[]"', "export PASSWORD=ep", "OPENAI_API_KEY=k1",
       "DATABASE_PASSWORD=p1", "AWS_SECRET_ACCESS_KEY=a1", '{"openaiApiKey":"j1"}',
     ];
     const rE = ins(envLines.join("\n"));
-    for (const v of ["sec;,!&{}[]", "ep", "k1", "p1", "a1", "j1"]) {
-      expect(rE.secrets.some((s) => s.value === v) && !rE.text.includes(v)).toBe(true);
-    }
+    for (const v of ["sec;,!&{}[]", "ep", "k1", "p1", "a1", "j1"]) is(rE.secrets.some((s) => s.value === v) && !rE.text.includes(v), true);
 
     const pwCases = [
       ["记住账号：d，密码：安全测试123", "安全测试123"], ["password=sec123", "sec123"],
       ["密码：如何保护", "如何保护"], ["密码是：如何保护", "如何保护"],
       ['密码是 "如何保护"', "如何保护"], ["Remember account: d. My password is v-123!", "v-123!"],
     ] as const;
-    for (const [raw, pw] of pwCases) {
-      const x = ins(raw);
-      expect(x.secrets).toContainEqual({ kind: "password", value: pw });
-      expect(x.text).not.toContain(pw);
-    }
+    for (const [raw, pw] of pwCases) chkIns(raw, pw);
     const rU = ins('保存 {"password":"p\\u0061ss-s"} raw p\\u0061ss-s dec pass-s');
-    expect(rU.secrets).toEqual([{ kind: "password", value: "pass-s" }]);
-    expect(rU.text).not.toContain("pass-s");
-    expect(rU.text).not.toContain("p\\u0061ss-s");
+    eq(rU.secrets, [{ kind: "password", value: "pass-s" }]);
+    noLeak(rU.text, "pass-s", "p\\u0061ss-s");
 
     const pad = "a".repeat(28);
     const rB = ins(`curl -H 'Authorization: Bearer sk-proj-${pad}' https://a.ex\nghp_${pad}1234`);
-    expect(rB).toMatchObject({ saveRequested: false, metadata: { kind: "api-key" } });
-    expect(rB.text).not.toContain(pad);
+    mo(rB, { saveRequested: false, metadata: { kind: "api-key" } });
+    noHas(rB.text, pad);
     const saveKeys = [
       [`帮我保存 Brave key: BSA-${pad}`, `BSA-${pad}`], [`请记住 Tavily key tvly-${pad}`, `tvly-${pad}`],
       ["请保存 API credential: arb-key", "arb-key"], ["请保存 key: ven-sec", "ven-sec"],
@@ -387,110 +366,84 @@ describe("Sensitive text inspection & credential redaction", () => {
     ] as const;
     for (const [raw, key] of saveKeys) {
       const x = ins(raw);
-      expect(x).toMatchObject({ saveRequested: true, metadata: { kind: "api-key" } });
-      expect(x.secrets).toContainEqual({ kind: "apiKey", value: key });
+      mo(x, { saveRequested: true, metadata: { kind: "api-key" } });
+      hasEq(x.secrets, { kind: "apiKey", value: key });
     }
     for (const k of [`tvly-${pad}`, `BSA-${pad}`, `xai-${pad}`, `pplx-${pad}`, `hf_${pad}`, `sk_live_${pad}`]) {
       const x = ins(`Out: ${k}`);
-      expect(!x.saveRequested && x.secrets.some((s) => s.value === k) && !x.text.includes(k)).toBe(true);
+      is(!x.saveRequested && x.secrets.some((s) => s.value === k) && !x.text.includes(k), true);
     }
 
     const rUrl = ins("请保存 https://demo:p%40ss%20w@ex.test/login?%61pi_key=hi%2Btk&refresh_token=rf%20s#p");
-    expect(rUrl.secrets).toEqual(expect.arrayContaining([
-      { kind: "password", value: "p@ss w" }, { kind: "apiKey", value: "hi+tk" }, { kind: "token", value: "rf s" },
-    ]));
-    expect(rUrl.metadata).toMatchObject({ username: "demo", url: "https://ex.test/login" });
+    eq(rUrl.secrets, arrC([{ kind: "password", value: "p@ss w" }, { kind: "apiKey", value: "hi+tk" }, { kind: "token", value: "rf s" }]));
+    mo(rUrl.metadata, { username: "demo", url: "https://ex.test/login" });
 
     const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nbW9jay1rZXk=\n-----END OPENSSH PRIVATE KEY-----";
-    expect(ins(`保存 SSH 私钥：\n${pem}`).secrets).toContainEqual({ kind: "privateKey", value: pem });
-    expect(red("-----BEGIN PRIVATE KEY-----\nunfinished")).toBe("[已隐藏]");
-    expect(ins("不要保存，账号：d，密码：tmp-1!")).toMatchObject({ saveRequested: false });
+    hasEq(ins(`保存 SSH 私钥：\n${pem}`).secrets, { kind: "privateKey", value: pem });
+    is(red("-----BEGIN PRIVATE KEY-----\nunfinished"), "[已隐藏]");
+    mo(ins("不要保存，账号：d，密码：tmp-1!"), { saveRequested: false });
     const rReuse = ins("保存 名称：test-pw，账号：test-pw，密码：test-pw，https://ex.test/test-pw");
-    expect(rReuse.metadata.name ?? rReuse.metadata.username ?? rReuse.metadata.url).toBeUndefined();
+    is(rReuse.metadata.name ?? rReuse.metadata.username ?? rReuse.metadata.url, undefined);
 
     const enc = 's p@ss+\\"&';
-    const variants = [enc, encodeURIComponent(enc), encodeURIComponent(enc).replaceAll("%20", "+"), JSON.stringify(enc).slice(1, -1)];
-    for (const v of variants) expect(red(`E: ${v}`, [enc])).toBe("E: [已隐藏]");
+    const variants = [enc, encodeURIComponent(enc), encodeURIComponent(enc).replaceAll("%20", "+"), js(enc).slice(1, -1)];
+    for (const v of variants) is(red(`E: ${v}`, [enc]), "E: [已隐藏]");
     const rS = ins("保存服务器：alpha.ex，账号：alpha-u，密码：a。The password is a");
-    expect(rS.text).toContain("alpha.ex");
-    expect(rS.text).toContain("The password is [已隐藏]");
-    expect(red("alpha-u and a standalone", ["a"])).toBe("alpha-u and [已隐藏] standalone");
+    has(rS.text, "alpha.ex");
+    has(rS.text, "The password is [已隐藏]");
+    is(red("alpha-u and a standalone", ["a"]), "alpha-u and [已隐藏] standalone");
     const r1st = red("账号：d，密码：v-123!");
-    expect(red(r1st)).toBe(r1st);
-    expect(ins(r1st).secrets).toEqual([]);
+    eq([red(r1st), ins(r1st).secrets], [r1st, []]);
   });
 
   it("protects JSON syntax/types, custom cards, receipts, safe prose, limits, and sealed tokens", () => {
-    for (const kind of ["api-key", "token", "password", "测试 api-key", "api-key "]) {
-      const raw = JSON.stringify({ kind, category: "credential", description: "保存草稿", revision: 2 });
-      expect(ins(raw).secrets).toEqual([]);
-      expect(red(raw)).toBe(raw);
-    }
+    for (const kind of ["api-key", "token", "password", "测试 api-key", "api-key "]) safeText(js({ kind, category: "credential", description: "保存草稿", revision: 2 }));
     for (const ch of [",", "(", ")", "[", "]", "{", "}", '"', "\\", "/"]) {
-      const raw = JSON.stringify({ password: ch, echo: ch, nested: [{ value: ch }], n: [1, 2] });
+      const raw = js({ password: ch, echo: ch, nested: [{ value: ch }], n: [1, 2] });
       const x = ins(raw);
-      expect(x.secrets).toEqual([{ kind: "password", value: ch }]);
-      expect(JSON.parse(x.text)).toEqual({ password: "[已隐藏]", echo: "[已隐藏]", nested: [{ value: "[已隐藏]" }], n: [1, 2] });
-      expect(red(raw, [ch])).toBe(x.text);
-      expect(red(x.text, [ch])).toBe(x.text);
-      expect(red(ch, [ch])).toBe("[已隐藏]");
-      expect(red(`before${ch}after`, [ch])).toBe(`before${ch}after`);
+      eq([x.secrets, jp(x.text)], [[{ kind: "password", value: ch }], { password: "[已隐藏]", echo: "[已隐藏]", nested: [{ value: "[已隐藏]" }], n: [1, 2] }]);
+      eq([red(raw, [ch]), red(x.text, [ch]), red(ch, [ch]), red(`before${ch}after`, [ch])], [x.text, x.text, "[已隐藏]", `before${ch}after`]);
     }
-    expect(JSON.parse(red('{"v":"\\u002c","n":[1,2]}', [","]))).toEqual({ v: "[已隐藏]", n: [1, 2] });
-    expect(JSON.parse(red('{"v":"\\/","n":[1,2]}', ["/"]))).toEqual({ v: "[已隐藏]", n: [1, 2] });
-    expect(JSON.parse(red(JSON.stringify({ lit: "\\n", nl: "a\nb", q: 'a"b' }), ["\\"])))
-      .toEqual({ lit: "[已隐藏]n", nl: "a\nb", q: 'a"b' });
-    expect(ins('请保存 密码","').secrets).toEqual([{ kind: "password", value: "," }]);
+    for (const [raw, sec, exp] of [
+      ['{"v":"\\u002c","n":[1,2]}', [","], { v: "[已隐藏]", n: [1, 2] }],
+      ['{"v":"\\/","n":[1,2]}', ["/"], { v: "[已隐藏]", n: [1, 2] }],
+      [js({ lit: "\\n", nl: "a\nb", q: 'a"b' }), ["\\"], { lit: "[已隐藏]n", nl: "a\nb", q: 'a"b' }],
+    ] as const) eq(jp(red(raw, [...sec])), exp);
+    eq(ins('请保存 密码","').secrets, [{ kind: "password", value: "," }]);
 
-    const apps = JSON.stringify({
-      connections: [{ name: "API", kind: "api-key", category: "credential", revision: 1 }],
-      applications: CONNECTION_APPLICATIONS,
-    });
-    expect(red(apps)).toBe(apps);
-    const andr = JSON.stringify({ nodes: [{ text: "Name", password: false }, { text: "", password: true }] });
-    expect(red(andr)).toBe(andr);
-    const mixedBool = JSON.stringify({
+    const apps = js({ connections: [{ name: "API", kind: "api-key", category: "credential", revision: 1 }], applications: CONNECTION_APPLICATIONS });
+    safeText(apps);
+    safeText(js({ nodes: [{ text: "Name", password: false }, { text: "", password: true }] }));
+    const mixedBool = js({
       nodes: [{ password: false, text: "ok" }, { password: true, text: "ke" }], acc: { password: "true" }, e: "true",
     });
-    expect(JSON.parse(red(mixedBool, ["ke"]))).toEqual({
+    eq(jp(red(mixedBool, ["ke"])), {
       nodes: [{ password: false, text: "ok" }, { password: true, text: "[已隐藏]" }], acc: { password: "[已隐藏]" }, e: "[已隐藏]",
     });
-    expect(JSON.parse(red(JSON.stringify({ password: false, value: "false" }), ["false"])))
-      .toEqual({ password: false, value: "[已隐藏]" });
+    eq(jp(red(js({ password: false, value: "false" }), ["false"])), { password: false, value: "[已隐藏]" });
     for (const num of [0, 123456, -123.5, 1e20]) {
-      const x = ins(JSON.stringify({ nodes: [{ password: false }], acc: { password: num }, after: { ok: true } }));
-      expect(x.secrets).toContainEqual({ kind: "password", value: String(num) });
-      expect(JSON.parse(x.text)).toEqual({ nodes: [{ password: false }], acc: { password: "[已隐藏]" }, after: { ok: true } });
+      const x = ins(js({ nodes: [{ password: false }], acc: { password: num }, after: { ok: true } }));
+      hasEq(x.secrets, { kind: "password", value: String(num) });
+      eq(jp(x.text), { nodes: [{ password: false }], acc: { password: "[已隐藏]" }, after: { ok: true } });
     }
-    expect(JSON.parse(red(JSON.stringify({ password: false, text: "password=emb" }))))
-      .toEqual({ password: false, text: "password=[已隐藏]" });
-    expect(red("password=false")).toBe("password=[已隐藏]");
-    expect(red("password=true")).toBe("password=[已隐藏]");
+    eq(jp(red(js({ password: false, text: "password=emb" }))), { password: false, text: "password=[已隐藏]" });
+    eq([red("password=false"), red("password=true")], ["password=[已隐藏]", "password=[已隐藏]"]);
 
     const unp = "请保存 API key:\nopaque-next";
-    expect(ins(unp))
-      .toMatchObject({ text: "[凭据已隐藏]", saveRequested: true, customCredential: { fields: [{ key: "credential", value: unp }] } });
+    mo(ins(unp), { text: "[凭据已隐藏]", saveRequested: true, customCredential: { fields: [{ key: "credential", value: unp }] } });
     const c1 = ins("请保存这组「星云网关」凭据：\n凭据类型：自定义签名\n租户代号=t1\n签名种子=s1\n交换票据=e1");
-    expect(c1.customCredential).toMatchObject({ name: "星云网关", typeLabel: "自定义签名" });
-    expect(c1.customCredential?.fields.map((f) => f.value)).toEqual(["t1", "s1", "e1"]);
-    expect(ins("保存 生产数据库凭据：连接串=postgres://u:p@db/t, 签名种子=sv, 租户码=uv").customCredential)
-      .toMatchObject({ name: "生产数据库" });
-    expect(ins("保存数据库凭据：地址=db.ex，用户名=r，密码=long-pw，数据库=w，url=https://db.ex?t=u1").customCredential?.fields)
-      .toHaveLength(5);
-    expect(new Set(ins("保存 NAS 会话 Cookie: SID=c1、票据=nt、SID=c2").customCredential?.fields.map((f) => f.key)).size).toBe(3);
-    expect(ins("请保存以下凭据：\n凭据类型=特制\n交换材料=l1\nl2\n独有标签=sp val").customCredential?.fields.map((f) => f.value))
-      .toEqual(["l1\nl2", "sp val"]);
+    mo(c1.customCredential, { name: "星云网关", typeLabel: "自定义签名" });
+    eq(c1.customCredential?.fields.map((f) => f.value), ["t1", "s1", "e1"]);
+    mo(ins("保存 生产数据库凭据：连接串=postgres://u:p@db/t, 签名种子=sv, 租户码=uv").customCredential, { name: "生产数据库" });
+    is(ins("保存数据库凭据：地址=db.ex，用户名=r，密码=long-pw，数据库=w，url=https://db.ex?t=u1").customCredential?.fields.length, 5);
+    is(new Set(ins("保存 NAS 会话 Cookie: SID=c1、票据=nt、SID=c2").customCredential?.fields.map((f) => f.key)).size, 3);
+    eq(ins("请保存以下凭据：\n凭据类型=特制\n交换材料=l1\nl2\n独有标签=sp val").customCredential?.fields.map((f) => f.value), ["l1\nl2", "sp val"]);
     const jCard = ins('保存 网关凭据：{"凭据类型":"特签","租户":"tv","签名":{"材料":"a\\nb","材料":"m2"},"票据":["z0","z1"]}');
-    expect(jCard.customCredential?.fields.map(({ label, value }) => [label, value])).toEqual([
-      ["租户", "tv"], ["签名.材料", "a\nb"], ["签名.材料", "m2"], ["票据.[0]", "z0"], ["票据.[1]", "z1"],
-    ]);
-    expect(ins('保存自有凭据：\n{"t":"t1","a":null,"s":[],"o":{}}').customCredential?.fields.map((f) => f.value))
-      .toEqual(["t1", "null", "[]", "{}"]);
+    eq(jCard.customCredential?.fields.map(({ label, value }) => [label, value]), [["租户", "tv"], ["签名.材料", "a\nb"], ["签名.材料", "m2"], ["票据.[0]", "z0"], ["票据.[1]", "z1"]]);
+    eq(ins('保存自有凭据：\n{"t":"t1","a":null,"s":[],"o":{}}').customCredential?.fields.map((f) => f.value), ["t1", "null", "[]", "{}"]);
     const over33 = `保存 测试凭据：\n${Array.from({ length: 33 }, (_, i) => `材${i}=v${i}`).join("\n")}`;
-    expect(ins(over33)).toMatchObject({ text: "[凭据已隐藏]", customCredential: { fields: [{ key: "credential", value: over33 }] } });
-    for (const v of ["帮我存一下", "记录一下", "存好", "收好", "请保存以下"]) {
-      expect(ins(`${v} 测试会话凭据：独有材料=cv`).customCredential?.fields[0]?.value).toBe("cv");
-    }
+    mo(ins(over33), { text: "[凭据已隐藏]", customCredential: { fields: [{ key: "credential", value: over33 }] } });
+    for (const v of ["帮我存一下", "记录一下", "存好", "收好", "请保存以下"]) is(ins(`${v} 测试会话凭据：独有材料=cv`).customCredential?.fields[0]?.value, "cv");
     const tail = "\n租户代号：t7\n签名种子：op23";
     const headers = [
       "这些是测试平台凭据，请记住：", "这是测试平台的连接信息，帮我保存一下：",
@@ -498,18 +451,17 @@ describe("Sensitive text inspection & credential redaction", () => {
     ];
     for (const h of headers) {
       const x = ins(h + tail);
-      expect(x.saveRequested && x.customCredential?.name?.includes("测试平台") && !x.text.includes("op23")).toBe(true);
+      is(x.saveRequested && x.customCredential?.name?.includes("测试平台") && !x.text.includes("op23"), true);
     }
-    expect(ins("请保存 火星凭据：\nopaque line\nline2").text).not.toContain("opaque line");
-    expect(ins('保存 私有凭据：{"独有材料":"ms",').text).toBe("[凭据已隐藏]");
+    noHas(ins("请保存 火星凭据：\nopaque line\nline2").text, "opaque line");
+    is(ins('保存 私有凭据：{"独有材料":"ms",').text, "[凭据已隐藏]");
     const rc = ins("保存 NAS 会话凭据：SID=actual-v");
-    expect(ins(rc.text).customCredential).toBeUndefined();
-    expect(ins("保存 NAS 会话凭据：SID=[已隐藏]、票据=***").customCredential).toBeUndefined();
+    is(ins(rc.text).customCredential, undefined);
+    is(ins("保存 NAS 会话凭据：SID=[已隐藏]、票据=***").customCredential, undefined);
     const noSaveC = ins("不要保存 NAS 会话凭据：SID=no-c、票据=no-t");
-    expect(noSaveC.saveRequested).toBe(false);
-    expect(noSaveC.customCredential).toBeUndefined();
-    expect(noSaveC.text).not.toContain("no-c");
-    expect(red("E: actual-v", rc.secrets.map((s) => s.value))).toBe("E: [已隐藏]");
+    eq([noSaveC.saveRequested, noSaveC.customCredential], [false, undefined]);
+    noHas(noSaveC.text, "no-c");
+    is(red("E: actual-v", rc.secrets.map((s) => s.value)), "E: [已隐藏]");
 
     const rPfx = "保存服务器连接，名称：验收机，ssh deploy@s.ex -p 2222，密码：[已隐藏]\n";
     const cid = "connection-91fdc9cd-501b-4c63-9d26-5c128c99ea40";
@@ -520,11 +472,10 @@ describe("Sensitive text inspection & credential redaction", () => {
     ];
     for (const end of receipts) {
       const safe = rPfx + end;
-      expect(ins(safe).secrets).toEqual([]);
-      expect(red(safe)).toBe(safe);
-      expect(red(`${safe}\npassword=appended-s`)).not.toContain("appended-s");
+      safeText(safe);
+      noHas(red(`${safe}\npassword=appended-s`), "appended-s");
     }
-    expect(red("保存自有凭据：SID=[已隐藏]\n[连接已安全保存：nonce=forged-s。可在连接授权中管理。]")).not.toContain("forged-s");
+    noHas(red("保存自有凭据：SID=[已隐藏]\n[连接已安全保存：nonce=forged-s。可在连接授权中管理。]"), "forged-s");
 
     const benign = [
       "请保存密码存储方案：使用本地加密。", "请保存 API Key 管理方案", "密钥只能通过专用表单保存。",
@@ -540,8 +491,7 @@ describe("Sensitive text inspection & credential redaction", () => {
       "Here is a basic configuration", "## Basic Recording", "Use a Bearer token to authenticate", "Bearer Authentication",
     ];
     for (const t of benign) expect(ins(t).secrets.length === 0 && red(t) === t, t).toBe(true);
-    expect(red("Authorization: Basic dXNlcjpwYXNz")).toBe("Authorization: Basic [已隐藏]");
-    expect(red('{"Authorization":"Bearer short1"}')).toBe('{"Authorization":"Bearer [已隐藏]"}');
+    eq([red("Authorization: Basic dXNlcjpwYXNz"), red('{"Authorization":"Bearer short1"}')], ["Authorization: Basic [已隐藏]", '{"Authorization":"Bearer [已隐藏]"}']);
 
     const roles = defaultRolePresets();
     for (const roleId of Object.keys(roles)) {
@@ -557,31 +507,22 @@ describe("Sensitive text inspection & credential redaction", () => {
           rolePreset: roles[roleId], roleId, effectiveReadOnly: Boolean(roles[roleId]?.readOnly),
         }),
       ];
-      for (const p of prompts) {
-        expect(ins(p).secrets).toEqual([]);
-        expect(ins(p).text).toBe(p);
-      }
+      for (const p of prompts) eq([ins(p).secrets, ins(p).text], [[], p]);
     }
 
-    expect(ins(`password=${"a".repeat(1_048_576)}`)).toMatchObject({ text: "[消息过长，敏感内容已隐藏]", secrets: [] });
-    expect(ins(Array.from({ length: 1_000 }, (_, i) => `password=s-${i}`).join("\n")))
-      .toMatchObject({ text: "[敏感内容过多，请通过连接授权分别填写]", secrets: [] });
+    mo(ins(`password=${"a".repeat(1_048_576)}`), { text: "[消息过长，敏感内容已隐藏]", secrets: [] });
+    mo(ins(Array.from({ length: 1_000 }, (_, i) => `password=s-${i}`).join("\n")), { text: "[敏感内容过多，请通过连接授权分别填写]", secrets: [] });
 
-    for (const t of ["配对令牌 `example_invite_token_123456`", "随机密码：K9#mP2$vL8qR4wX1", "kulo env --token node-demo-token"]) {
-      expect(red(t, [], { definiteOnly: true })).toBe(t);
-    }
-    expect(red("泄露 sk-proj-abcdefghijklmnopq0123456789", [], { definiteOnly: true })).toBe("泄露 [已隐藏]");
-    expect(red("口令 known-s-99", ["known-s-99"], { definiteOnly: true })).toBe("口令 [已隐藏]");
+    for (const t of ["配对令牌 `example_invite_token_123456`", "随机密码：K9#mP2$vL8qR4wX1", "kulo env --token node-demo-token"]) is(red(t, [], { definiteOnly: true }), t);
+    is(red("泄露 sk-proj-abcdefghijklmnopq0123456789", [], { definiteOnly: true }), "泄露 [已隐藏]");
+    is(red("口令 known-s-99", ["known-s-99"], { definiteOnly: true }), "口令 [已隐藏]");
 
     for (const pfx of ["kpr1", "kps1", "kpp1"] as const) {
       const sealed = `${pfx}.key_2026-01.${"AbCdEf0123456789_-".repeat(2)}`;
-      expect(ins(`log ${sealed} end`)).toMatchObject({
-        saveRequested: false, text: "log [已隐藏] end", secrets: [{ kind: "token", value: sealed }],
-      });
-      expect(red(`raw ${sealed}`, [], { definiteOnly: true })).toBe("raw [已隐藏]");
+      mo(ins(`log ${sealed} end`), { saveRequested: false, text: "log [已隐藏] end", secrets: [{ kind: "token", value: sealed }] });
+      is(red(`raw ${sealed}`, [], { definiteOnly: true }), "raw [已隐藏]");
       const bad = `${pfx}.k1.short ${pfx}..${"a".repeat(24)}`;
-      expect(ins(bad).secrets).toEqual([]);
-      expect(red(bad, [], { definiteOnly: true })).toBe(bad);
+      eq([ins(bad).secrets, red(bad, [], { definiteOnly: true })], [[], bad]);
     }
   });
 });

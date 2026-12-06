@@ -5,11 +5,20 @@ import { Readable } from "node:stream";
 import { execFile, spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { TRUSTED_HOST_EXECUTION_CAPABILITY as TRUSTED_CAP, isWorkerEnvReady as envReady, resolveEffectiveExecutionMode as resolveMode, type ComputerUseResult as CuRes, type ExecutionTrustMode as TrustMode } from "@kulo/protocol";
+import {
+  TRUSTED_HOST_EXECUTION_CAPABILITY as TRUSTED_CAP, isWorkerEnvReady as envReady,
+  resolveEffectiveExecutionMode as resolveMode, type ComputerUseResult as CuRes, type ExecutionTrustMode as TrustMode,
+} from "@kulo/protocol";
 import { EnvManager, buildSafeMcpDiscoveryEnv as mcpEnv } from "@kulo/env";
 import { ComputerUseService } from "../packages/env/src/computer-use.js";
-import { TrustedLocalExecutionEnv, buildTrustedHostEnv as trustedEnv, createTrustedWorkerSession as trustedSess, stripBlockedEnv } from "../packages/env/src/trusted-execution.js";
-import { createBridgeExecutionEnv as bridgeEnv, scopeComputerUseForTarget as scopeCu, scopeHostActionForTarget as scopeHost, type BridgeExecutionContext as BridgeCtx } from "../packages/env/src/bridge-execution-env.js";
+import {
+  TrustedLocalExecutionEnv, buildTrustedHostEnv as trustedEnv,
+  createTrustedWorkerSession as trustedSess, stripBlockedEnv,
+} from "../packages/env/src/trusted-execution.js";
+import {
+  createBridgeExecutionEnv as bridgeEnv, scopeComputerUseForTarget as scopeCu,
+  scopeHostActionForTarget as scopeHost, type BridgeExecutionContext as BridgeCtx,
+} from "../packages/env/src/bridge-execution-env.js";
 import { isProtectedAcpPath as isProtAcp } from "../packages/env/src/external-agent-drivers.js";
 import { supervisedCommand as supCmd } from "../packages/env/src/worker-supervisor.js";
 import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
@@ -22,15 +31,24 @@ import { handleSettingsProvidersRoutes as settingsRoute } from "../packages/hub/
 import { McpConnectionPool as McpPool } from "../packages/hub/src/mcp-connections.js";
 import { createMcpFetch } from "../packages/hub/src/mcp-fetch.js";
 import { McpOAuthRefreshLockManager as OAuthLocks } from "../packages/hub/src/mcp-oauth.js";
-import { isCloudMetadataHostOrIp as isMeta, isPrivateOrLoopbackHost as isPrivHost, prepareSafeHttpRedirect as safeRedir } from "../packages/hub/src/net-policy.js";
+import {
+  isCloudMetadataHostOrIp as isMeta, isPrivateOrLoopbackHost as isPrivHost, prepareSafeHttpRedirect as safeRedir,
+} from "../packages/hub/src/net-policy.js";
 import { isRemoteKuloCorePath as isCorePath } from "../packages/hub/src/orchestrator-coding-guard.js";
 import { selectCitedSources } from "../packages/hub/src/search-sources.js";
 import { KuloSearch } from "../packages/hub/src/search.js";
-import { applyExecutorBlockUpdate as applyExec, createFreshExecutorConfig as freshExec, normalizeExecutorConfig as normExec, resolveRollbackExecutorConfig as rollbackExec } from "../packages/hub/src/settings.js";
-import { rollbackSettingsToSnapshot as rollbackSnap } from "../packages/hub/src/settings.js";
+import {
+  applyExecutorBlockUpdate as applyExec, createFreshExecutorConfig as freshExec,
+  normalizeExecutorConfig as normExec, resolveRollbackExecutorConfig as rollbackExec,
+  rollbackSettingsToSnapshot as rollbackSnap,
+} from "../packages/hub/src/settings.js";
 import { fetchWebPageViaEnv as fetchViaEnv } from "../packages/hub/src/web-content.js";
 import { makeEnvDescriptor as mkEnv, makeHindsightConfig as mkMem, MemoryKeyStore } from "./helpers/domain-fixtures.js";
-import { allUserText, collectContextTools, createHubFixture as openHub, createProjectAndDispatch as projDispatch, reportTurn, sendAndWait, setExecutionTrustMode as setTrust, textTurn, toolResults, toolTurn, waitForTicketStatus as waitStatus, type HubFixture, type HubFixtureOptions } from "./helpers/hub-harness.js";
+import {
+  allUserText, collectContextTools, createHubFixture as openHub, createProjectAndDispatch as projDispatch,
+  reportTurn, sendAndWait, setExecutionTrustMode as setTrust, textTurn, toolResults, toolTurn,
+  waitForTicketStatus as waitStatus, type HubFixture, type HubFixtureOptions,
+} from "./helpers/hub-harness.js";
 import { createMockHttpServer as mockHttp } from "./helpers/net-ws-harness.js";
 import { createGate, readJson, registerCleanup as onClean, stubEnv, useTempDir as tmpDir, waitFor, writeJson } from "./helpers/temp-env.js";
 
@@ -42,6 +60,14 @@ const IMDS = "http://169.254.169.254/latest/meta-data/";
 const EXEC_CFG = { maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, watchdogMinutes: 5 };
 const CAP_SB = ["fs", "bash", "worker-isolation", "worker-isolation-macos"];
 const noop = () => {};
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const has = (v: string | readonly unknown[] | undefined, p: unknown) => expect(v).toContain(p);
+const noHas = (v: string | readonly unknown[] | undefined, p: unknown) => expect(v).not.toContain(p);
+const thr = (fn: () => unknown, m?: string | RegExp) => (m ? expect(fn).toThrow(m) : expect(fn).toThrow());
+const rej = (p: Promise<unknown>, m: string | RegExp | object) =>
+  (typeof m === "string" || m instanceof RegExp ? expect(p).rejects.toThrow(m) : expect(p).rejects.toMatchObject(m));
 afterEach(() => vi.restoreAllMocks());
 
 const openTrustHub = (opts: HubFixtureOptions = {}) => openHub({ enableLocalEnv: true, ...opts });
@@ -61,15 +87,15 @@ describe("C1: upgrade, rollback, Owner & failover", () => {
     const fresh = freshExec(EXEC_CFG);
     const legacy = normExec({ ...EXEC_CFG, maxConcurrentWorkers: 6, paused: false, watchdogMinutes: 10 }, 3, 5, 4, 3, SB);
     const kept = applyExec(fresh, { ...EXEC_CFG, maxConcurrentWorkers: 4, paused: false });
-    expect([fresh.executionTrustMode, legacy.executionTrustMode, kept.next.executionTrustMode]).toEqual([TR, SB, TR]);
-    expect(() => applyExec(fresh, { ...fresh, executionTrustMode: "root_all" })).toThrow(/执行权限/);
+    eq([fresh.executionTrustMode, legacy.executionTrustMode, kept.next.executionTrustMode], [TR, SB, TR]);
+    thr(() => applyExec(fresh, { ...fresh, executionTrustMode: "root_all" }), /执行权限/);
     const legSnap = { ...EXEC_CFG, maxConcurrentWorkers: 2, paused: false };
-    for (const m of [TR, SB] as const) expect(rollbackExec(legSnap, { ...fresh, executionTrustMode: m }).next.executionTrustMode).toBe(SB);
+    for (const m of [TR, SB] as const) is(rollbackExec(legSnap, { ...fresh, executionTrustMode: m }).next.executionTrustMode, SB);
     const checkDemote = async (mutate: (f: HubFixture) => Promise<void> | void) => {
       const f = await openTrustHub();
-      expect(modeOf(f.hub)).toBe(TR);
+      is(modeOf(f.hub), TR);
       await mutate(f);
-      expect(modeOf((await reopenHub(f)).hub)).toBe(SB);
+      is(modeOf((await reopenHub(f)).hub), SB);
     };
     await checkDemote(async (f) => {
       await f.hub.harness.commit(async (tx) => {
@@ -83,7 +109,7 @@ describe("C1: upgrade, rollback, Owner & failover", () => {
       guardPath = j(f.stateDir, "failover-trust-guard.json");
       writeJson(guardPath, { forceMode: SB, createdAt: Date.now() });
     });
-    expect(fs.existsSync(guardPath)).toBe(false);
+    is(fs.existsSync(guardPath), false);
   });
 
   it("rejects non-Owner/SSH mode edits & invalid enum", async () => {
@@ -92,7 +118,7 @@ describe("C1: upgrade, rollback, Owner & failover", () => {
       const v = hub.getSettingsView().blocks.executor;
       return api!.post("/api/settings/executor", { expectedRevision: v.revision, value: { ...v.value, executionTrustMode: mode } });
     };
-    expect([(await postExec(SB)).status, modeOf(hub), (await postExec("invalid_mode")).status]).toEqual([200, SB, 400]);
+    eq([(await postExec(SB)).status, modeOf(hub), (await postExec("invalid_mode")).status], [200, SB, 400]);
     const v2 = hub.getSettingsView();
     const ex = v2.blocks.executor;
     const callRoute = async (pathname: string, body: unknown, authority: Record<string, boolean>) => {
@@ -109,11 +135,10 @@ describe("C1: upgrade, rollback, Owner & failover", () => {
       return status;
     };
     for (const auth of [{ hasOwnerHubControl: false, isSshPrincipal: false }, { hasOwnerHubControl: true, isSshPrincipal: true }]) {
-      expect(await callRoute("/api/settings/executor", { expectedRevision: ex.revision, value: { ...ex.value, executionTrustMode: TR } }, auth)).toBe(403);
-      await expect(callRoute("/api/settings/rollback", { toRevision: v2.history[0]!.revision, expectedGlobalRevision: v2.globalRevision }, auth))
-        .rejects.toMatchObject({ status: 403 });
+      is(await callRoute("/api/settings/executor", { expectedRevision: ex.revision, value: { ...ex.value, executionTrustMode: TR } }, auth), 403);
+      await rej(callRoute("/api/settings/rollback", { toRevision: v2.history[0]!.revision, expectedGlobalRevision: v2.globalRevision }, auth), { status: 403 });
     }
-    expect(modeOf(hub)).toBe(SB);
+    is(modeOf(hub), SB);
   });
 });
 
@@ -128,29 +153,32 @@ describe("C2: env stripping & MCP discovery env", () => {
       },
       blockedEnvNames: blocked, extraEnv: { [R]: "no", USER_TOOL_FLAG: "1" },
     });
-    expect(trusted).toMatchObject({ SSH_AUTH_SOCK: "/tmp/a.sock", GH_TOKEN: "gh-kept", USER_TOOL_FLAG: "1" });
-    for (const k of ["KULO_AUTH_TOKEN", "KULO_HINDSIGHT_API_KEY", ...blocked]) expect(trusted[k]).toBeUndefined();
-    expect(stripBlockedEnv({ custom_router_secret: "x", KEEP: "y" }, [R])).toEqual({ KEEP: "y" });
+    mo(trusted, { SSH_AUTH_SOCK: "/tmp/a.sock", GH_TOKEN: "gh-kept", USER_TOOL_FLAG: "1" });
+    for (const k of ["KULO_AUTH_TOKEN", "KULO_HINDSIGHT_API_KEY", ...blocked]) is(trusted[k], undefined);
+    eq(stripBlockedEnv({ custom_router_secret: "x", KEEP: "y" }, [R]), { KEEP: "y" });
     const workDir = tmpDir();
     stubEnv({ SYNTHETIC_HOST_LEAK_CANARY: "no-leak" });
     const env = new TrustedLocalExecutionEnv({ id: "t", cwd: workDir, blockedEnvNames: () => [R] });
     let out = "";
     const script = "process.stdout.write(JSON.stringify([process.env.SYNTHETIC_HOST_LEAK_CANARY??null,process.env.EXPLICIT_ONLY??null]))";
     const res = await env.exec([process.execPath, "-e", script], { inheritEnv: false, env: { EXPLICIT_ONLY: "yes" }, onOutput: (c) => (out += c) }, ctx);
-    expect([res.ok, JSON.parse(out)]).toEqual([true, [null, "yes"]]);
+    eq([res.ok, JSON.parse(out)], [true, [null, "yes"]]);
     const ctrl = tmpDir();
     const sess = trustedSess({ workspaceDir: workDir, controlRoot: ctrl, blockedEnvNames: [R] });
     const hasEnvJson = () => fs.existsSync(ctrl) && fs.readdirSync(ctrl, { recursive: true }).some((f) => String(f).includes("env.json"));
-    expect(hasEnvJson()).toBe(false);
+    is(hasEnvJson(), false);
     await sess.cleanup();
-    expect(hasEnvJson()).toBe(false);
+    is(hasEnvJson(), false);
     const kept = { SSH_AUTH_SOCK: "/tmp/s.sock", DOCKER_HOST: "unix:///var/run/docker.sock", GOPATH: "/Users/ex/go", HTTPS_PROXY: "http://127.0.0.1:7890" };
     const safe = mcpEnv({
-      sourceEnv: { PATH: "/opt/homebrew/bin:/usr/bin", HOME: "/Users/ex", ...kept, NPM_TOKEN: "n", STRIPE_SECRET_KEY: "s", AWS_SECRET_ACCESS_KEY: "a", KULO_AUTH_TOKEN: "k" },
+      sourceEnv: {
+        PATH: "/opt/homebrew/bin:/usr/bin", HOME: "/Users/ex", ...kept,
+        NPM_TOKEN: "n", STRIPE_SECRET_KEY: "s", AWS_SECRET_ACCESS_KEY: "a", KULO_AUTH_TOKEN: "k",
+      },
       extraEnv: { MCP_CONFIGURED_TOKEN: "vault" },
     });
-    expect(safe).toMatchObject({ ...kept, MCP_CONFIGURED_TOKEN: "vault" });
-    for (const k of ["NPM_TOKEN", "STRIPE_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "KULO_AUTH_TOKEN"]) expect(safe[k]).toBeUndefined();
+    mo(safe, { ...kept, MCP_CONFIGURED_TOKEN: "vault" });
+    for (const k of ["NPM_TOKEN", "STRIPE_SECRET_KEY", "AWS_SECRET_ACCESS_KEY", "KULO_AUTH_TOKEN"]) is(safe[k], undefined);
   });
 });
 
@@ -160,13 +188,13 @@ describe("C3 & P0-3: peer modes & hot-switch freeze", () => {
     const legacy = mkEnv({ ...base, id: "r1", platform: "darwin", capabilities: CAP_SB });
     const modern = mkEnv({ ...base, id: "linux", platform: "linux", capabilities: ["fs", "bash", TRUSTED_CAP] });
     for (const [hubTrustMode, descriptor, exp] of [[TR, legacy, SB], [TR, modern, TR], [SB, modern, SB]] as const) {
-      expect(resolveMode({ hubTrustMode, descriptor, isLocal: false })).toBe(exp);
+      is(resolveMode({ hubTrustMode, descriptor, isLocal: false }), exp);
     }
     const hLeg = scopeHost({ action: "read_file", path: "/tmp/a", executionMode: TR } as never, SB, legacy.capabilities, false);
     const hMod = scopeHost({ action: "read_file", path: "/tmp/a" } as never, TR, modern.capabilities, false);
     const cLeg = scopeCu({ tool: "browser", action: "status", executionMode: TR } as never, SB, legacy.capabilities, false);
-    expect(["executionMode" in hLeg, hMod.executionMode, "executionMode" in cLeg]).toEqual([false, TR, false]);
-    expect([envReady(modern, TR), envReady(modern, SB), envReady(modern, TR, { requireOsIsolation: true })]).toEqual([true, false, false]);
+    eq(["executionMode" in hLeg, hMod.executionMode, "executionMode" in cLeg], [false, TR, false]);
+    eq([envReady(modern, TR), envReady(modern, SB), envReady(modern, TR, { requireOsIsolation: true })], [true, false, false]);
   });
 
   it("freezes runEpoch 1 & 2 across global hot-switch", async () => {
@@ -191,7 +219,7 @@ describe("C3 & P0-3: peer modes & hot-switch freeze", () => {
     await waitFor(() => started1, 15_000);
     await setTrust(hub, SB);
     const mid1 = await stateOf(hub);
-    expect([modeOf(hub), mid1?.tickets[card.id]?.status, mid1?.ticketExecutionModes?.[card.id]?.mode]).toEqual([SB, "running", TR]);
+    eq([modeOf(hub), mid1?.tickets[card.id]?.status, mid1?.ticketExecutionModes?.[card.id]?.mode], [SB, "running", TR]);
     gate1.resolve();
     await waitStatus(hub, card.id, "ready", { timeoutMs: 15_000 });
     await setTrust(hub, TR);
@@ -199,10 +227,10 @@ describe("C3 & P0-3: peer modes & hot-switch freeze", () => {
     await waitFor(() => started2, 15_000);
     await setTrust(hub, SB);
     const mid2 = await stateOf(hub);
-    expect([mid2?.tickets[card.id]?.runEpoch, mid2?.ticketExecutionModes?.[card.id]]).toEqual([2, { runEpoch: 2, mode: TR }]);
+    eq([mid2?.tickets[card.id]?.runEpoch, mid2?.ticketExecutionModes?.[card.id]], [2, { runEpoch: 2, mode: TR }]);
     gate2.resolve();
     await waitStatus(hub, card.id, "ready", { timeoutMs: 15_000 });
-    expect(epoch2Calls).toBeGreaterThanOrEqual(1);
+    is(epoch2Calls >= 1, true);
   });
 });
 
@@ -223,7 +251,7 @@ describe("C4: stdin EOF cleanup & symlink block", () => {
       const n = Number(fs.readFileSync(pidFile, "utf8").trim());
       return Number.isInteger(n) && n > 0 ? n : false;
     }, 15_000);
-    expect(childPid).toBeGreaterThan(0);
+    is(childPid > 0, true);
     const exited = new Promise<number | null>((r) => sup.once("exit", (c) => r(c)));
     sup.stdin.end();
     await exited;
@@ -251,41 +279,51 @@ describe("C4: stdin EOF cleanup & symlink block", () => {
     fs.symlinkSync(coreTarget, linkPath);
     const { card } = await projDispatch(hub, projDir, { tag: "sym" });
     await waitStatus(hub, card.id, "ready", { timeoutMs: 20_000 });
-    expect([readResultText.includes("Blocked access"), readResultText.includes("CORE-VAULT-SECRET")]).toEqual([true, false]);
+    eq([readResultText.includes("Blocked access"), readResultText.includes("CORE-VAULT-SECRET")], [true, false]);
   });
 });
 
 describe("C5: web_fetch, connections, MCP & redirects", () => {
   it("guards private URLs, metadata IPs & connection reads", async () => {
-    for (const ip of ["169.254.169.254", "100.100.100.200", "metadata.google.internal"]) expect(isMeta(ip)).toBe(true);
-    expect(["127.0.0.1", "192.168.1.50", "example.com"].map(isPrivHost)).toEqual([true, true, false]);
+    for (const ip of ["169.254.169.254", "100.100.100.200", "metadata.google.internal"]) is(isMeta(ip), true);
+    eq(["127.0.0.1", "192.168.1.50", "example.com"].map(isPrivHost), [true, true, false]);
     const local = await mockHttp({
       "*": { status: 200, headers: { "content-type": "text/html; charset=utf-8" }, body: "<html><body><p>Private LAN payload</p></body></html>" },
     });
     const cloudSpy = vi.fn(async () => new Response("never", { status: 500 }));
     const { hub, stateDir } = await openTrustHub();
-    const search = new KuloSearch({ harness: hub.harness, stateDir, credentials: new FileCredentialStore(j(stateDir, "credentials.json")), fetch: cloudSpy });
+    const search = new KuloSearch({
+      harness: hub.harness, stateDir,
+      credentials: new FileCredentialStore(j(stateDir, "credentials.json")), fetch: cloudSpy,
+    });
     onClean(() => search.close());
     await search.configure({ name: "Exa", adapter: "exa", apiKey: "synthetic-exa" });
     const page = await search.fetch(`${local.origin}/status`, undefined, { allowPrivateNetwork: true });
-    expect([page.content.includes("Private LAN payload"), cloudSpy.mock.calls.length]).toEqual([true, 0]);
-    await expect(search.fetch("http://100.100.100.200/latest/meta-data/", undefined, { allowPrivateNetwork: true })).rejects.toThrow(/云元数据/);
+    eq([page.content.includes("Private LAN payload"), cloudSpy.mock.calls.length], [true, 0]);
+    await rej(search.fetch("http://100.100.100.200/latest/meta-data/", undefined, { allowPrivateNetwork: true }), /云元数据/);
     const connDir = tmpDir();
     const keyStore = new MemoryKeyStore();
     let mode: TrustMode = TR;
     const openConn = async () => {
-      const c = new KuloConnections({ stateDir: connDir, vault: new LocalConnectionVault({ stateDir: connDir, keyStore }), getExecutionTrustMode: () => mode });
+      const c = new KuloConnections({
+        stateDir: connDir, vault: new LocalConnectionVault({ stateDir: connDir, keyStore }),
+        getExecutionTrustMode: () => mode,
+      });
       await c.initialize();
       return c;
     };
-    const saved = await (await openConn()).save({ kind: "api-key", name: "LAN", url: LAN, authType: "bearer", secrets: { apiKey: "lan-secret" } });
-    expect(saved.url).toBe(`${LAN}/`);
+    const saved = await (await openConn()).save({
+      kind: "api-key", name: "LAN", url: LAN, authType: "bearer", secrets: { apiKey: "lan-secret" },
+    });
+    is(saved.url, `${LAN}/`);
     mode = SB;
     const c2 = await openConn();
-    expect((await c2.snapshot()).connections).toMatchObject([{ url: `${LAN}/` }]);
+    mo((await c2.snapshot()).connections, [{ url: `${LAN}/` }]);
     c2.grant("T-0001", 1, [saved.id]);
-    await expect(c2.use("T-0001", 1, saved.id, { kind: "http", path: "/health", method: "GET" }))
-      .rejects.toThrow(/HTTPS|内网|私网|受限|不可访问|阻止|隔离/);
+    await rej(
+      c2.use("T-0001", 1, saved.id, { kind: "http", path: "/health", method: "GET" }),
+      /HTTPS|内网|私网|受限|不可访问|阻止|隔离/,
+    );
   });
 
   it("rejects invalidated MCP (409) & cross-origin redirects", async () => {
@@ -304,30 +342,36 @@ describe("C5: web_fetch, connections, MCP & redirects", () => {
           onClose: () => noop, onError: () => noop, start: async () => {}, close: fakeClose,
           send: async (msg: { id?: number; method?: string }) => {
             if (msg.method === "initialize" && msg.id !== undefined) {
-              queueMicrotask(() => handler?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "f", version: "1" } } }));
+              queueMicrotask(() => handler?.({
+                jsonrpc: "2.0", id: msg.id,
+                result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "f", version: "1" } },
+              }));
             }
           },
         } as never;
       },
     });
     onClean(() => pool.close());
-    const rec = { id: "mcp-race", name: "Race", kind: "mcp", mcpTransport: "stdio", mcpCommand: "echo", mcpArgs: ["hi"], revision: 1, status: "ready", createdAt: 1, updatedAt: 1 };
+    const rec = {
+      id: "mcp-race", name: "Race", kind: "mcp", mcpTransport: "stdio",
+      mcpCommand: "echo", mcpArgs: ["hi"], revision: 1, status: "ready", createdAt: 1, updatedAt: 1,
+    };
     const inFlight = pool.execute(rec as never, {}, "stdio:echo", { kind: "mcp", action: "list_tools", refresh: true });
     await pool.invalidateStdioConnections();
     gate.resolve();
-    await expect(inFlight).rejects.toMatchObject({ status: 409, code: "connection_conflict" });
+    await rej(inFlight, { status: 409, code: "connection_conflict" });
     await waitFor(() => fakeClose.mock.calls.length > 0, 15_000);
     const API = "https://api.example";
-    expect(() => safeRedir({
+    thr(() => safeRedir({
       status: 307, location: "https://other.example/hook", currentUrl: new URL(`${API}/v1/items`),
       initialOrigin: API, method: "POST", headers: new Headers({ authorization: "Bearer s" }), body: '{"data":1}',
-    })).toThrow(/跨站重定向/);
+    }), /跨站重定向/);
     const getRedir = safeRedir({
       status: 302, location: "https://cdn.example/file", currentUrl: new URL(`${API}/download`),
       initialOrigin: API, method: "GET", authHeaderName: "X-Api-Key",
       headers: new Headers({ authorization: "Bearer s", cookie: "sid=1", "x-api-key": "k", accept: "application/json" }),
     });
-    expect(["authorization", "cookie", "x-api-key", "accept"].map((h) => getRedir.headers.get(h))).toEqual([null, null, null, "application/json"]);
+    eq(["authorization", "cookie", "x-api-key", "accept"].map((h) => getRedir.headers.get(h)), [null, null, null, "application/json"]);
     const second = await mockHttp({ "*": { status: 200, body: "second" } });
     const first = await mockHttp({
       "/cross-307": { status: 307, headers: { location: `${second.origin}/sink` } },
@@ -335,10 +379,11 @@ describe("C5: web_fetch, connections, MCP & redirects", () => {
       "*": { status: 200, body: "ok" },
     });
     const mcpFetch = createMcpFetch({ allowPrivateNetwork: true, allowPrivateHttp: true, allowSafeRedirects: true });
-    await expect(mcpFetch(`${first.origin}/cross-307`, { method: "POST", body: '{"secret":"payload"}', headers: { "content-type": "application/json" } }))
-      .rejects.toThrow(/跨站重定向/);
-    expect(second.requests).toHaveLength(0);
-    await expect(mcpFetch(`${first.origin}/meta-302`, { method: "GET" })).rejects.toThrow(/元数据/);
+    await rej(mcpFetch(`${first.origin}/cross-307`, {
+      method: "POST", body: '{"secret":"payload"}', headers: { "content-type": "application/json" },
+    }), /跨站重定向/);
+    is(second.requests.length, 0);
+    await rej(mcpFetch(`${first.origin}/meta-302`, { method: "GET" }), /元数据/);
   });
 });
 
@@ -354,16 +399,16 @@ describe("C6: ComputerUse profile lock & recovery", () => {
       const r = await br(svc, "open", { sessionId, url: URL1 });
       return r.ok ? (r as Extract<CuRes, { ok: true }>).data : undefined;
     };
-    expect(await open("s1")).toMatchObject({ profileMode: "persistent" });
-    expect(calls.at(-1)!).toContain("--profile");
-    expect(await open("s2")).toMatchObject({ profileMode: "ephemeral" });
-    expect(calls.at(-1)!).not.toContain("--profile");
+    mo(await open("s1"), { profileMode: "persistent" });
+    has(calls.at(-1)!, "--profile");
+    mo(await open("s2"), { profileMode: "ephemeral" });
+    noHas(calls.at(-1)!, "--profile");
     const logPath = j(rootDir, "browser-sessions.json");
     type Log = { sessions: string[]; meta?: Record<string, { profileDir?: string; autoConnect?: boolean }> };
     const persisted = readJson<Log>(logPath);
-    expect([persisted.sessions.includes("s1"), Boolean(persisted.meta?.s1?.profileDir)]).toEqual([true, true]);
+    eq([persisted.sessions.includes("s1"), Boolean(persisted.meta?.s1?.profileDir)], [true, true]);
     await br(svc, "close", { sessionId: "s1" });
-    expect(await open("s3")).toMatchObject({ profileMode: "persistent" });
+    mo(await open("s3"), { profileMode: "persistent" });
     const crashLog = readJson<Log>(logPath);
     crashLog.sessions.push("s-auto");
     crashLog.meta = { ...(crashLog.meta ?? {}), "s-auto": { autoConnect: true } };
@@ -371,8 +416,8 @@ describe("C6: ComputerUse profile lock & recovery", () => {
     const recCalls: string[][] = [];
     await br(makeCu(rootDir, recCalls, {}), "status");
     const closedArgs = (id: string) => recCalls.find((a) => a.includes(id) && a.includes("close"));
-    expect(closedArgs("s3")).toContain("--profile");
-    expect(closedArgs("s-auto")).toBeUndefined();
+    has(closedArgs("s3"), "--profile");
+    is(closedArgs("s-auto"), undefined);
   });
 });
 
@@ -387,17 +432,21 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
     onClean(() => mgr.close());
     const mkW = (executionKey: string) => mgr.createWorkerExecutionEnv("local", wsDir, { executionMode: TR, executionKey });
     const [wA, wB] = [mkW("T-0001"), mkW("T-0002")];
-    expect([(await wA.writeFile("a.txt", "alive-a", ctx)).ok, (await wB.writeFile("b.txt", "alive-b", ctx)).ok]).toEqual([true, true]);
+    eq([(await wA.writeFile("a.txt", "alive-a", ctx)).ok, (await wB.writeFile("b.txt", "alive-b", ctx)).ok], [true, true]);
     const hostDir = j(root, ".kulo-env", "executions", "kulo-host-action-live-test");
-    writeJson(j(hostDir, "owner.json"), { ownerPid: process.pid, workspaceDir: wsDir, temporaryDir: hostDir, cleanupModel: "process-group" });
+    writeJson(j(hostDir, "owner.json"), {
+      ownerPid: process.pid, workspaceDir: wsDir, temporaryDir: hostDir, cleanupModel: "process-group",
+    });
     const rel = (executionKey: string) => mgr.releaseWorkerExecutionEnv("local", wsDir, { executionMode: TR, executionKey });
-    expect([(await rel("T-0002")).cleanupPending, fs.existsSync(hostDir), await wA.readTextFile("a.txt", ctx)])
-      .toEqual([false, true, { ok: true, value: "alive-a" }]);
+    eq([(await rel("T-0002")).cleanupPending, fs.existsSync(hostDir), await wA.readTextFile("a.txt", ctx)],
+      [false, true, { ok: true, value: "alive-a" }]);
     mgr.setExecutionTrustMode(SB, 2);
     mgr.setExecutionTrustMode(TR, 3);
-    expect([await wA.readTextFile("a.txt", ctx), (await rel("T-0001")).cleanupPending, fs.existsSync(hostDir)])
-      .toEqual([{ ok: true, value: "alive-a" }, false, true]);
-    const legacy = mkEnv({ id: LEG, name: "Legacy", kind: "remote", rootDir: "/tmp/legacy", platform: "darwin", arch: "arm64", capabilities: CAP_SB });
+    eq([await wA.readTextFile("a.txt", ctx), (await rel("T-0001")).cleanupPending, fs.existsSync(hostDir)],
+      [{ ok: true, value: "alive-a" }, false, true]);
+    const legacy = mkEnv({
+      id: LEG, name: "Legacy", kind: "remote", rootDir: "/tmp/legacy", platform: "darwin", arch: "arm64", capabilities: CAP_SB,
+    });
     const getWs = vi.fn(() => null);
     const conns = new Map();
     const isLeg = (id: string) => (id === LEG ? legacy : undefined);
@@ -412,18 +461,18 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
       requestRemoteCleanup: async () => ({ cleanupPending: false }),
     };
     bridgeEnv(bCtx, LEG, "/tmp/legacy");
-    expect([getWs.mock.calls.length, conns.size]).toEqual([0, 1]);
+    eq([getWs.mock.calls.length, conns.size], [0, 1]);
     const cached = [...conns.values()][0];
-    expect(cached).toMatchObject({ executionMode: SB, isOrchestrator: true });
+    mo(cached, { executionMode: SB, isOrchestrator: true });
     cached.connection.close();
   });
 
   it("P1-1..P2-5: static and policy invariants", async () => {
     const ps = fs.readFileSync(path.resolve(process.cwd(), "packages/env/native/windows-job-runner.ps1"), "utf8");
     const active = ps.split(/\r?\n/).filter((l) => !l.trimStart().startsWith("#")).join("\n");
-    for (const pat of [/^\s*param\s*\(/m, /\[Parameter\(/, /\[CmdletBinding\(/]) expect(active).not.toMatch(pat);
-    expect(active).toContain("$args[0]");
-    for (const ip of ["fd00:0ec2:0:0:0:0:0:254", "fd00:ec2::254", "::ffff:a9fe:a9fe", "::ffff:6464:64c8"]) expect(isMeta(ip)).toBe(true);
+    for (const pat of [/^\s*param\s*\(/m, /\[Parameter\(/, /\[CmdletBinding\(/]) is(pat.test(active), false);
+    has(active, "$args[0]");
+    for (const ip of ["fd00:0ec2:0:0:0:0:0:254", "fd00:ec2::254", "::ffff:a9fe:a9fe", "::ffff:6464:64c8"]) is(isMeta(ip), true);
     const server = await mockHttp({
       "/imds-v6-aws": { status: 302, headers: { location: "http://[::ffff:169.254.169.254]/latest/meta-data/" } },
       "/imds-v6-ali": { status: 302, headers: { location: "http://[::ffff:100.100.100.200]/latest/meta-data/" } },
@@ -436,20 +485,20 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
         });
       });
     for (const route of ["/imds-v6-aws", "/imds-v6-ali"]) {
-      await expect(fetchViaEnv({ exec: realExec, url: `${server.origin}${route}` })).rejects.toThrow(/云元数据/);
+      await rej(fetchViaEnv({ exec: realExec, url: `${server.origin}${route}` }), /云元数据/);
     }
     const gDir = tmpDir();
     const marker = j(gDir, "failover-trust-guard.json");
     writeJson(marker, { reason: "failover" });
-    expect([hasGuard(gDir), fs.existsSync(marker)]).toEqual([true, true]);
+    eq([hasGuard(gDir), fs.existsSync(marker)], [true, true]);
     clearGuard(gDir);
-    expect(hasGuard(gDir)).toBe(false);
+    is(hasGuard(gDir), false);
     for (const p of [
       "/Users/alice/.kulo/connection.json", "/Users/alice/.kulo-env/project-grants.json",
       "/Users/alice/kulo/.secure/vault", "/Users/alice/kulo/.kulo-state/kulo.sqlite",
-    ]) expect(isCorePath(p)).toBe(true);
-    expect(isCorePath("/Users/alice/projects/app/devices.json")).toBe(false);
-    for (const f of ["credentials.json", "connection-vault.json"]) expect(isProtAcp(`/tmp/kulo-state/${f}`, false, "codex", TR)).toBe(true);
+    ]) is(isCorePath(p), true);
+    is(isCorePath("/Users/alice/projects/app/devices.json"), false);
+    for (const f of ["credentials.json", "connection-vault.json"]) is(isProtAcp(`/tmp/kulo-state/${f}`, false, "codex", TR), true);
     const execBase = freshExec(EXEC_CFG);
     const model = { baseUrl: "http://127.0.0.1/v1", apiMode: "openai-completions", defaultModel: "m", thinkingLevel: "off", customProviders: [] };
     const memory = mkMem("http://127.0.0.1:9", { enabled: false, routerApiKey: "", workerApiKey: "", banks: { private: "p", shared: "s" } });
@@ -467,13 +516,16 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
       ],
     };
     const noTrust = { allowTrustModeChange: false };
-    expect(() => rollbackSnap(structuredClone(baseDoc) as never, 1, 3, undefined, noTrust)).toThrow(/主人设备控制台/);
+    thr(() => rollbackSnap(structuredClone(baseDoc) as never, 1, 3, undefined, noTrust), /主人设备控制台/);
     const cloned = structuredClone(baseDoc);
-    expect(() => rollbackSnap(cloned as never, 2, 3, undefined, noTrust)).not.toThrow();
-    expect([cloned.presentation.agentName, cloned.executor.executionTrustMode]).toEqual(["Kulo", SB]);
+    rollbackSnap(cloned as never, 2, 3, undefined, noTrust);
+    eq([cloned.presentation.agentName, cloned.executor.executionTrustMode], ["Kulo", SB]);
     const lanUrl = `${LAN}/status`;
-    const cited = selectCitedSources(`见 [LAN](${lanUrl}) 与 [IMDS](${IMDS})。`, [{ id: "s1", title: "LAN", url: lanUrl }, { id: "s2", title: "IMDS", url: IMDS }]);
-    expect(cited.map((s) => s.url)).toEqual([lanUrl]);
+    const cited = selectCitedSources(
+      `见 [LAN](${lanUrl}) 与 [IMDS](${IMDS})。`,
+      [{ id: "s1", title: "LAN", url: lanUrl }, { id: "s2", title: "IMDS", url: IMDS }],
+    );
+    eq(cited.map((s) => s.url), [lanUrl]);
   });
 
   it("P1-5: browser handoff resolution wakes Main Chat", async () => {
@@ -504,8 +556,8 @@ describe("Hydrogen P0/P1 Hardening Regressions", () => {
     }) as CuRes);
     await sendAndWait(hub, "open login");
     const preview = (await hub.listComputerPreviews("root")).find((p) => p.tool === "browser" && p.handoff?.interactive);
-    expect(preview).toBeDefined();
-    expect(await hub.resolveComputerHandoff(preview!.ticketId, "done", "ok", ctx)).toEqual({ ok: true, status: "done" });
+    is(Boolean(preview), true);
+    eq(await hub.resolveComputerHandoff(preview!.ticketId, "done", "ok", ctx), { ok: true, status: "done" });
     await waitFor(() => woke, 15_000);
   });
 });

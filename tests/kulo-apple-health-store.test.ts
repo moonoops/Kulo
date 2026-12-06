@@ -12,7 +12,10 @@ import {
   createModels, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall,
   type Api, type Model,
 } from "@earendil-works/pi-ai";
-import { SUPPORTED_STANDBY_SYNC_CAPABILITIES } from "../packages/hub/src/cluster-sync-extras.js";
+import {
+  CLUSTER_HEALTH_PROFILE_V2_CAPABILITY, SUPPORTED_STANDBY_SYNC_CAPABILITIES,
+  buildSnapshotExtras, parseHealthClusterMeta, validateSnapshotForStaging,
+} from "../packages/hub/src/cluster-sync-extras.js";
 import { AmbientModelService } from "../packages/hub/src/ambient-model-service.js";
 import type {
   AmbientModelServiceHost, CompleteZeroToolMultimodalJsonImage as ImgIn,
@@ -25,7 +28,9 @@ import {
 } from "../packages/hub/src/connectors/apple-health-profile.js";
 import type { AppleHealthImportLimits } from "../packages/hub/src/connectors/apple-health-import.js";
 import { AppleHealthService } from "../packages/hub/src/connectors/apple-health-service.js";
-import { APPLE_HEALTH_EXPORT_SOURCE_ID as EXP_SRC, AppleHealthStore } from "../packages/hub/src/connectors/apple-health-store.js";
+import {
+  APPLE_HEALTH_EXPORT_SOURCE_ID as EXP_SRC, AppleHealthSchemaVersionError, AppleHealthStore,
+} from "../packages/hub/src/connectors/apple-health-store.js";
 import * as TX from "../packages/hub/src/connectors/health-activity-taxonomy.js";
 import {
   TRAINING_IMPORT_MAX_BYTES as MAX_IMP_B, TRAINING_IMPORT_MAX_ROWS as MAX_IMP_R,
@@ -49,11 +54,8 @@ import {
 } from "../packages/hub/src/connectors/health-workout-fusion.js";
 import { isSafeMemoryText } from "../packages/hub/src/hindsight.js";
 import * as P from "@kulo/protocol";
-import { buildSnapshotExtras, parseHealthClusterMeta, validateSnapshotForStaging } from "../packages/hub/src/cluster-sync-extras.js";
-import { CLUSTER_HEALTH_PROFILE_V2_CAPABILITY } from "../packages/hub/src/cluster-sync-extras.js";
 import { hasRequiredStartupSecrets } from "../packages/hub/src/connection-vault.js";
 import { APPLE_HEALTH_SCHEMA_V1, initHealthSchemaV2, migrateHealthSchemaV1ToV2 } from "../packages/hub/src/connectors/apple-health-schema.js";
-import { AppleHealthSchemaVersionError } from "../packages/hub/src/connectors/apple-health-store.js";
 import { makeHealthBatch, makeHealthBatchV2 } from "./helpers/domain-fixtures.js";
 import { createDeferred, registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
@@ -64,8 +66,19 @@ const setNow = (t: number) => vi.mocked(Date.now).mockReturnValue(t);
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const oc = (o: object) => expect.objectContaining(o);
+const arrC = (a: unknown[]) => expect.arrayContaining(a);
+const sm = (p: string | RegExp) => expect.stringMatching(p);
+const sc = (s: string) => expect.stringContaining(s);
+const thr = (fn: () => unknown, m?: string | RegExp | object) => (m ? expect(fn).toThrow(m as never) : expect(fn).toThrow());
 const rej = (p: Promise<unknown>, m: Record<string, unknown>) => expect(p).rejects.toMatchObject(m);
 const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
+const closeTo = (a: number, b: number, p = 7) => expect(a).toBeCloseTo(b, p);
+const noMatch = (v: unknown, p: string | RegExp) => expect(typeof v === "string" ? v : JSON.stringify(v)).not.toMatch(p);
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 const cfg = (): P.AppleHealthOwnerConfig => ({
   enabled: true, aiAccessEnabled: false, allowedCategories: [...P.APPLE_HEALTH_CATEGORIES], retentionDays: 0,
 });
@@ -152,19 +165,22 @@ function seedV1(db: DatabaseSync, clearedAt = 1_796_000_000_000) {
 }
 
 const seedTrain = (d: DatabaseSync, date: string, wkId: string, full = false) => {
-  d.prepare("INSERT INTO health_training_sessions(id,canonical_session_id,source,local_date,timezone,fused_workout_hk_uuid,created_at,updated_at) VALUES ('s','s','manual',?,'UTC',?,1,1)").run(date, wkId);
+  d.prepare(
+    "INSERT INTO health_training_sessions(id,canonical_session_id,source,local_date,timezone,fused_workout_hk_uuid,created_at,updated_at) " +
+    "VALUES ('s','s','manual',?,'UTC',?,1,1)",
+  ).run(date, wkId);
   if (!full) return;
-  d.prepare("INSERT INTO health_training_workout_links(session_id,workout_hk_uuid,iou_score,fusion_method,created_at) VALUES ('s',?,1,'manual',1)").run(wkId);
-  d.exec("INSERT INTO health_training_exercises(id,session_id,order_index,raw_name) VALUES ('e','s',0,'Squat'); INSERT INTO health_training_sets(id,exercise_id,set_index,reps,weight_kg) VALUES ('st','e',0,8,60);");
+  d.prepare(
+    "INSERT INTO health_training_workout_links(session_id,workout_hk_uuid,iou_score,fusion_method,created_at) VALUES ('s',?,1,'manual',1)",
+  ).run(wkId);
+  d.exec(
+    "INSERT INTO health_training_exercises(id,session_id,order_index,raw_name) VALUES ('e','s',0,'Squat'); " +
+    "INSERT INTO health_training_sets(id,exercise_id,set_index,reps,weight_kg) VALUES ('st','e',0,8,60);",
+  );
 };
 
 describe("Apple Health SQLite store", () => {
-  beforeEach(() => {
-    vi.spyOn(Date, "now").mockReturnValue(T);
-  });
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+  beforeEach(() => { vi.spyOn(Date, "now").mockReturnValue(T); });
 
   it("enforces pragmas, symlinks, source precedence, dedupe, 409, rollback, clearEpoch, sleep, and fingerprints", async () => {
     const h = openStore();
@@ -174,10 +190,7 @@ describe("Apple Health SQLite store", () => {
       fs.existsSync(h.store.dbPath),
     ], [[], false, false]);
     const exec = vi.spyOn(DatabaseSync.prototype, "exec");
-    is(
-      P.AppleHealthSyncBatchResponseSchema.parse(await h.ing("phone", { dailyMetrics: [daily(100)] })).accepted.dailyMetrics,
-      1,
-    );
+    is(P.AppleHealthSyncBatchResponseSchema.parse(await h.ing("phone", { dailyMetrics: [daily(100)] })).accepted.dailyMetrics, 1);
     const db = exec.mock.contexts[0] as DatabaseSync;
     const pragmas = { journal_mode: "wal", synchronous: 1, secure_delete: 1, foreign_keys: 1, busy_timeout: 5000 };
     for (const [k, v] of Object.entries(pragmas)) is(Object.values(db.prepare(`PRAGMA ${k}`).get()!)[0], v);
@@ -401,8 +414,14 @@ describe("Apple Health SQLite store", () => {
   });
 
   it("handles hot/cold retention, staging, consent/downsampling, all v2 metrics, idempotent writes, erasure, and migrations", async () => {
-    const hot = ["health_timeseries_samples", "health_timeseries_tombstones", "health_workout_hr_samples", "health_sleep_segments", "health_write_receipts"];
-    const cold = ["health_daily_metrics", "health_workouts", "health_body_samples", "health_activity_summaries", "health_sleep_nights", "health_sleep_night_sources", "health_characteristics", "health_sync_batches"];
+    const hot = [
+      "health_timeseries_samples", "health_timeseries_tombstones",
+      "health_workout_hr_samples", "health_sleep_segments", "health_write_receipts",
+    ];
+    const cold = [
+      "health_daily_metrics", "health_workouts", "health_body_samples", "health_activity_summaries",
+      "health_sleep_nights", "health_sleep_night_sources", "health_characteristics", "health_sync_batches",
+    ];
     const pr = openStore("kulo-pr-");
     setNow(GOLD.syncedAt);
     await pr.store.ingest("phone", GOLD, cfg);
@@ -410,14 +429,15 @@ describe("Apple Health SQLite store", () => {
     is(await pr.store.prune(0), 0);
     const coldBefore = cold.map(pr.cnt);
     setNow(GOLD.syncedAt + 31 * DAY);
-    expect(await pr.store.pruneHotData(30)).toBeGreaterThan(0);
-    for (const t of hot) expect(pr.cnt(t), t).toBe(0);
+    is(await pr.store.pruneHotData(30) > 0, true);
+    eq(hot.map(pr.cnt), hot.map(() => 0));
     eq(cold.map(pr.cnt), coldBefore);
-    expect(await pr.store.prune(30)).toBeGreaterThan(0);
+    is(await pr.store.prune(30) > 0, true);
     is(pr.cnt("health_characteristics"), 1);
-    for (const t of cold.filter((x) => x !== "health_characteristics")) expect(pr.cnt(t), t).toBe(0);
+    const nonChar = cold.filter((x) => x !== "health_characteristics");
+    eq(nonChar.map(pr.cnt), nonChar.map(() => 0));
     await pr.store.ingest("phone", GOLD, cfg);
-    for (const t of hot.slice(0, 4)) expect(pr.cnt(t), t).toBe(0);
+    eq(hot.slice(0, 4).map(pr.cnt), [0, 0, 0, 0]);
 
     setNow(T);
     const h = openStore();
@@ -444,40 +464,30 @@ describe("Apple Health SQLite store", () => {
       ["body", GOLD.bodySamples![0]!], ["timeseries", GOLD.timeseriesSamples![1]!],
       ["workout_hr", GOLD.workoutHrSeries![0]!], ["activity_summary", GOLD.activitySummaries![0]!], ["characteristics", GOLD.characteristics!],
     ]), { importedDays: 1, importedWorkouts: 1, importedSleepNights: 1 });
-    expect(hooks).toHaveBeenCalledWith(expect.objectContaining({ kind: "import", sourceDeviceId: EXP_SRC, suppressProactiveEvents: true }));
+    expect(hooks).toHaveBeenCalledWith(oc({ kind: "import", sourceDeviceId: EXP_SRC, suppressProactiveEvents: true }));
     await s3.store.ingest("phone", GOLD, cfg);
     const w = { date: G_DATE, days: 1 };
     const Q = s3.store.query.bind(s3.store);
-    expect(JSON.stringify(Q("metric_coverage", w, ["vitals"]))).not.toContain("state_of_mind_valence");
+    noMatch(Q("metric_coverage", w, ["vitals"]), "state_of_mind_valence");
     mo(Q("summary", w, []), { coverage: { totalDays: 0 }, dailyMetrics: [], workouts: [], sleepNights: [] });
     eq([
-      Q("trends", { ...w, metric: "state_of_mind_valence" }, ["activity"]).series,
-      Q("sleep_stages", w, ["activity"]).segments,
-      Boolean(Q("workout_detail", { ...w, workoutId: G_WK.hkUuid }, ["sleep"]).workout),
-      Q("timeseries", w, ["sleep"]).points,
-      Q("cardio_events", w, ["vitals"]).events,
-      Q("activity_summaries", w, ["workouts"]).summaries,
+      Q("trends", { ...w, metric: "state_of_mind_valence" }, ["activity"]).series, Q("sleep_stages", w, ["activity"]).segments,
+      Boolean(Q("workout_detail", { ...w, workoutId: G_WK.hkUuid }, ["sleep"]).workout), Q("timeseries", w, ["sleep"]).points,
+      Q("cardio_events", w, ["vitals"]).events, Q("activity_summaries", w, ["workouts"]).summaries,
     ], [[], [], false, [], [], []]);
     for (const [act, opt] of [
       ["summary", { date: "2026-02-31" }], ["workouts", { limit: 101 }],
       ["trends", { metric: "unknown" }], ["workout_detail", undefined],
-    ] as const) {
-      expect(() => Q(act, opt as never)).toThrow();
-    }
+    ] as const) thr(() => Q(act, opt as never));
     await s3.store.withWriteTransaction((d) => {
       d.exec("UPDATE health_sleep_nights SET avg_hr_bpm=60, wrist_temp_c=34");
       seedTrain(d, G_DATE, G_WK.hkUuid);
     });
     await s3.ing("phone", { workouts: [{ ...LEG_WK, activeEnergyKcal: 321 }], sleepSegments: GOLD.sleepSegments, syncedAt: GOLD.syncedAt });
-    eq([
-      s3.rows("SELECT active_energy_kcal,avg_power_w FROM health_workouts"),
-      s3.rows("SELECT avg_hr_bpm,wrist_temp_c FROM health_sleep_nights"),
-    ], [[{ active_energy_kcal: 321, avg_power_w: 210 }], [{ avg_hr_bpm: 60, wrist_temp_c: 34 }]]);
+    eq([s3.rows("SELECT active_energy_kcal,avg_power_w FROM health_workouts"), s3.rows("SELECT avg_hr_bpm,wrist_temp_c FROM health_sleep_nights")],
+      [[{ active_energy_kcal: 321, avg_power_w: 210 }], [{ avg_hr_bpm: 60, wrist_temp_c: 34 }]]);
     await s3.ing2("phone", { characteristics: { biologicalSex: "other", birthYear: null } });
-    eq(
-      s3.rows("SELECT birth_year,biological_sex FROM health_characteristics WHERE source_device_id='phone'"),
-      [{ birth_year: null, biological_sex: "other" }],
-    );
+    eq(s3.rows("SELECT birth_year,biological_sex FROM health_characteristics WHERE source_device_id='phone'"), [{ birth_year: null, biological_sex: "other" }]);
     await s3.store.deleteSource(EXP_SRC);
     await s3.store.deleteSource("phone");
     eq(s3.rows("SELECT fused_workout_hk_uuid FROM health_training_sessions"), [{ fused_workout_hk_uuid: null }]);
@@ -496,8 +506,10 @@ describe("Apple Health SQLite store", () => {
       Math.max(...pts.map((p) => Number(p.valMax))),
       pts.reduce((n, p) => n + Number(p.sampleCount), 0),
     ], [62, 94, inp.reduce((n, p) => n + p.sampleCount!, 0)]);
-    expect(pts.reduce((n, p) => n + Number(p.valAvg) * Number(p.sampleCount), 0))
-      .toBeCloseTo(inp.reduce((n, p) => n + p.valAvg! * p.sampleCount!, 0), 8);
+    closeTo(
+      pts.reduce((n, p) => n + Number(p.valAvg) * Number(p.sampleCount), 0),
+      inp.reduce((n, p) => n + p.valAvg! * p.sampleCount!, 0), 8,
+    );
     const w0 = wk();
     const ser = {
       workoutHkUuid: w0.hkUuid, localDate: DATE, stepSec: 10,
@@ -505,7 +517,7 @@ describe("Apple Health SQLite store", () => {
     };
     await ms.ing2("phone", { workouts: [w0], workoutHrSeries: [ser] });
     const wd = ms.store.query("workout_detail", { date: DATE, workoutId: w0.hkUuid, maxPoints: 10 });
-    expect(wd.hrSeries!.length).toBeLessThanOrEqual(10);
+    is(wd.hrSeries!.length <= 10, true);
     mo(wd.hrSummary, { min: 90, avg: 102, max: 114, pointCount: 25 });
     await ms.ing2("phone", { workoutHrSeries: [{ ...ser, points: [[30, 78]] }] });
     eq(ms.rows("SELECT offset_sec,hr_bpm FROM health_workout_hr_samples"), [{ offset_sec: 30, hr_bpm: 78 }]);
@@ -519,31 +531,23 @@ describe("Apple Health SQLite store", () => {
     const bSamps = P.APPLE_HEALTH_BODY_METRICS_V2.map((m) => ({
       ...bd(), metric: m, unit: P.APPLE_HEALTH_BODY_METRIC_DEFINITIONS_V2[m].unit, value: bVals[m],
     }));
-    expect((await ms.ing2("phone", { dailyMetrics: dMets, bodySamples: bSamps })).accepted).toMatchObject({ dailyMetrics: 26, bodySamples: 5 });
-    for (const m of dMets) {
-      expect(ms.store.query("trends", { date: DATE, metric: m.metric }, P.APPLE_HEALTH_ALL_CATEGORIES))
-        .toMatchObject({ unit: m.unit, series: [{ localDate: DATE, value: m.sum ?? m.avg }] });
-    }
+    mo((await ms.ing2("phone", { dailyMetrics: dMets, bodySamples: bSamps })).accepted, { dailyMetrics: 26, bodySamples: 5 });
+    const q = (m: P.AppleHealthDailyMetricKeyV2, c = P.APPLE_HEALTH_ALL_CATEGORIES) =>
+      ms.store.query("trends", { date: DATE, metric: m }, c);
+    for (const m of dMets) mo(q(m.metric), { unit: m.unit, series: [{ localDate: DATE, value: m.sum ?? m.avg }] });
     const life = dMets.filter((r) => r.category === "lifestyle");
-    expect((await ms.ing2("opt-out", { dailyMetrics: life }, () => ({ ...cfg(), extAllowedCategories: [] }))).accepted.dailyMetrics).toBe(0);
-    expect((await ms.ing2("opt-in", { dailyMetrics: life }, () => ({ ...cfg(), allowedCategories: [], extAllowedCategories: ["lifestyle"] }))).accepted.dailyMetrics).toBe(6);
+    is((await ms.ing2("opt-out", { dailyMetrics: life }, () => ({ ...cfg(), extAllowedCategories: [] }))).accepted.dailyMetrics, 0);
+    is((await ms.ing2("opt-in", { dailyMetrics: life }, () => ({ ...cfg(), allowedCategories: [], extAllowedCategories: ["lifestyle"] }))).accepted.dailyMetrics, 6);
 
     const hotDefs = [
-      ["hr_5m", "heart", "bpm"],
-      ["hrv_sdnn_ms", "heart", "ms"],
-      ["hr_recovery_1m_bpm", "heart", "bpm"],
-      ["high_hr_event", "heart", "event"],
-      ["low_hr_event", "heart", "event"],
-      ["irregular_rhythm_event", "heart", "event"],
-      ["ecg_summary", "heart", "summary"],
-      ["respiratory_rate_rpm", "vitals", "rpm"],
-      ["spo2_pct", "vitals", "pct"],
-      ["bp_systolic_mmhg", "vitals", "mmHg"],
-      ["bp_diastolic_mmhg", "vitals", "mmHg"],
-      ["blood_glucose_mg_dl", "vitals", "mg_dl"],
-      ["state_of_mind_valence", "lifestyle", "score"],
+      ["hr_5m", "heart", "bpm"], ["hrv_sdnn_ms", "heart", "ms"], ["hr_recovery_1m_bpm", "heart", "bpm"],
+      ["high_hr_event", "heart", "event"], ["low_hr_event", "heart", "event"],
+      ["irregular_rhythm_event", "heart", "event"], ["ecg_summary", "heart", "summary"],
+      ["respiratory_rate_rpm", "vitals", "rpm"], ["spo2_pct", "vitals", "pct"],
+      ["bp_systolic_mmhg", "vitals", "mmHg"], ["bp_diastolic_mmhg", "vitals", "mmHg"],
+      ["blood_glucose_mg_dl", "vitals", "mg_dl"], ["state_of_mind_valence", "lifestyle", "score"],
     ] as const;
-    expect(hotDefs.map(([m]) => m).sort()).toEqual([...P.APPLE_HEALTH_TIMESERIES_METRICS].sort());
+    eq(hotDefs.map(([m]) => m).sort(), [...P.APPLE_HEALTH_TIMESERIES_METRICS].sort());
     const hPts = hotDefs.map(([metric, , unit], i) => ({
       localDate: DATE, bucketStartMs: T + i, timezone: "UTC", metric, unit, computedAt: T,
       ...(metric === "hr_5m" ? { resolutionSec: 300 } : { resolutionSec: 0, hkUuid: randomUUID() }),
@@ -639,9 +643,8 @@ describe("Apple Health SQLite store", () => {
       withDb(dest, (d) => d.prepare("SELECT device_name FROM health_sources").get()?.device_name, true),
       full.store.getClusterMeta()?.sha256,
     ], [true, marker, createHash("sha256").update(fs.readFileSync(dest)).digest("hex")]);
-    const tbls = full.rows("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'health_%' AND name<>'health_profile'")
-      .map((r) => String(r.name));
-    for (const t of tbls) expect(full.cnt(t), t).toBeGreaterThan(0);
+    const tbls = full.rows("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'health_%' AND name<>'health_profile'").map((r) => String(r.name));
+    is(tbls.every((t) => full.cnt(t) > 0), true);
     const vSpy = await full.store.withWriteTransaction((d) => {
       const orig = d.exec.bind(d);
       return vi.spyOn(d, "exec").mockImplementation((sql) => {
@@ -655,7 +658,7 @@ describe("Apple Health SQLite store", () => {
       vSpy.mockRestore();
     }
     is(await full.store.runPendingPhysicalCleanup(), true);
-    for (const t of tbls) expect(full.cnt(t), t).toBe(0);
+    eq(tbls.map(full.cnt), tbls.map(() => 0));
     eq([fs.statSync(`${full.store.dbPath}-wal`).size, fs.readFileSync(full.store.dbPath).includes(marker)], [0, false]);
 
     vi.mocked(Date.now).mockReturnValue(T);
@@ -685,22 +688,18 @@ describe("Apple Health SQLite store", () => {
     const ch = vi.fn();
     rm.store.setOnWrite(ch);
     mo(rm.store.getClusterMeta(), { clearTargetEpoch: 4, appliedClearEpoch: 4, schemaVersion: 1 });
-    expect(() => rm.store.withReadDb((d) => d!.exec("UPDATE sync_meta SET cleared_at=0"))).toThrow(/read.?only/i);
+    thr(() => rm.store.withReadDb((d) => d!.exec("UPDATE sync_meta SET cleared_at=0")), /read.?only/i);
     mo(rm.store.query("summary", { date: "2026-12-01" }), { dailyMetrics: [{ sum: 6300 }] });
     eq([
-      fs.readFileSync(rm.store.dbPath).equals(bV1),
-      await rm.store.migrateIfNeeded(), rm.store.getClusterMeta()?.schemaVersion, await rm.store.migrateIfNeeded(),
-      ch.mock.calls.length,
+      fs.readFileSync(rm.store.dbPath).equals(bV1), await rm.store.migrateIfNeeded(),
+      rm.store.getClusterMeta()?.schemaVersion, await rm.store.migrateIfNeeded(), ch.mock.calls.length,
     ], [true, true, 2, false, 1]);
 
     for (const ver of [3n, 9_007_199_254_740_993n]) {
       const fut = openStore("kulo-fut-");
-      withDb(fut.store.dbPath, (d) => {
-        d.exec(APPLE_HEALTH_SCHEMA_V1);
-        d.prepare("UPDATE sync_meta SET schema_version=?").run(ver);
-      });
+      withDb(fut.store.dbPath, (d) => d.exec(`${APPLE_HEALTH_SCHEMA_V1}; UPDATE sync_meta SET schema_version=${ver}`));
       const snap = fs.readFileSync(fut.store.dbPath);
-      expect(() => fut.store.getStatus(cfg())).toThrow(AppleHealthSchemaVersionError);
+      thr(() => fut.store.getStatus(cfg()), AppleHealthSchemaVersionError);
       await rej(fut.store.migrateIfNeeded(), { foundVersion: Number(ver) });
       is(fs.readFileSync(fut.store.dbPath).equals(snap), true);
     }
@@ -710,11 +709,11 @@ describe("Apple Health SQLite store", () => {
       ["clearAll", (m) => m.store.clearAll(3)],
       ["executeIdempotentWrite", (m) => m.store.executeIdempotentWrite({ idempotencyKey: "m", action: "t", payload: {} }, () => 1)],
     ];
-    for (const [cmd, run] of autoOps) {
+    for (const [, run] of autoOps) {
       const m = openStore("kulo-am-");
       withDb(m.store.dbPath, (d) => d.exec(`${APPLE_HEALTH_SCHEMA_V1}; UPDATE sync_meta SET clear_epoch=3,applied_clear_epoch=2 WHERE id=1`));
       await run(m);
-      expect(m.store.getClusterMeta()?.schemaVersion, cmd).toBe(2);
+      is(m.store.getClusterMeta()?.schemaVersion, 2);
     }
 
     const mem = new DatabaseSync(":memory:");
@@ -723,7 +722,7 @@ describe("Apple Health SQLite store", () => {
     mem.exec("ALTER TABLE health_sources ADD COLUMN device_model TEXT; ALTER TABLE health_workouts ADD COLUMN avg_power_w REAL");
     mem.exec("PRAGMA foreign_keys=OFF; CREATE TABLE bad(w TEXT REFERENCES health_workouts(hk_uuid)); INSERT INTO bad VALUES ('missing')");
     const origSch = mem.prepare("SELECT * FROM sqlite_schema ORDER BY type, name").all();
-    expect(() => migrateHealthSchemaV1ToV2(mem)).toThrow();
+    thr(() => migrateHealthSchemaV1ToV2(mem));
     eq(mem.prepare("SELECT * FROM sqlite_schema ORDER BY type, name").all(), origSch);
     mem.exec("DELETE FROM bad");
     eq([migrateHealthSchemaV1ToV2(mem), migrateHealthSchemaV1ToV2(mem)], [
@@ -747,7 +746,7 @@ describe("Apple Health SQLite store", () => {
     const baseM = { clearTargetEpoch: 4, appliedClearEpoch: 4, clearedAt: v1Info.clearedAt, sha256: "a".repeat(64) };
     eq([CLUSTER_HEALTH_PROFILE_V2_CAPABILITY, SUPPORTED_STANDBY_SYNC_CAPABILITIES.has("health-profile-v2")], ["health-profile-v2", true]);
     for (const vNum of [1, 2]) is(parseHealthClusterMeta({ ...baseM, schemaVersion: vNum }).schemaVersion, vNum);
-    for (const vNum of [0, 3]) expect(() => parseHealthClusterMeta({ ...baseM, schemaVersion: vNum })).toThrow();
+    for (const vNum of [0, 3]) thr(() => parseHealthClusterMeta({ ...baseM, schemaVersion: vNum }));
     const sDir = useTempDir("kulo-sn-");
     const sFile = path.join(sDir, "health.sqlite");
     await backup(mem, sFile);
@@ -755,9 +754,7 @@ describe("Apple Health SQLite store", () => {
     const sInv = { sqlite: [{ name: "health.sqlite" as const, sha256 }], files: [] };
     const extras = buildSnapshotExtras(sDir, sInv.sqlite, sInv.files);
     eq(extras.requiredCapabilities, ["apns-health-v1", "health-profile-v2"]);
-    expect(() =>
-      validateSnapshotForStaging({ ...sInv, ...extras, requiredCapabilities: [] }, new Set(["apns-health-v1"])),
-    ).toThrow(/health-profile-v2/);
+    thr(() => validateSnapshotForStaging({ ...sInv, ...extras, requiredCapabilities: [] }, new Set(["apns-health-v1"])), /health-profile-v2/);
 
     eq([isSafeMemoryText("training source uses xjllm_test-Key_01."), isSafeMemoryText("connected")], [false, true]);
     const refs = vi.fn(async () => {
@@ -864,84 +861,61 @@ async function impSvc(importLimits?: Partial<AppleHealthImportLimits>) {
 describe("Apple Health streaming XML & ZIP import", () => {
   it("converts 24 metrics, mindful/mood/body/workouts/rings/traits/ZIP64 and enforces XML/ZIP/path safety limits", async () => {
     const s = await impSvc();
-    expect(await s.staged()).toEqual([]);
+    eq(await s.staged(), []);
     const mets = [
-      ["StepCount", "count", 41, "steps", 41],
-      ["ActiveEnergyBurned", "kJ", 418.4, "active_energy_kcal", 100],
-      ["BasalEnergyBurned", "kcal", 1200, "basal_energy_kcal", 1200],
-      ["DistanceWalkingRunning", "km", 2, "distance_walking_running_m", 2000],
-      ["FlightsClimbed", "count", 5, "flights_climbed", 5],
-      ["AppleExerciseTime", "s", 180, "exercise_minutes", 3],
-      ["AppleStandTime", "min", 12, "stand_minutes", 12],
-      ["HeartRate", "count/min", 75, "heart_rate_bpm", 75],
-      ["RestingHeartRate", "bpm", 55, "resting_heart_rate_bpm", 55],
-      ["WalkingHeartRateAverage", "count/min", 95, "walking_heart_rate_avg_bpm", 95],
-      ["HeartRateRecoveryOneMinute", "bpm", 24, "hr_recovery_1m_bpm", 24],
-      ["HeartRateVariabilitySDNN", "s", 0.044, "hrv_sdnn_ms", 44],
-      ["VO2Max", "mL/kg/min", 40, "vo2_max", 40],
-      ["RespiratoryRate", "rpm", 14, "respiratory_rate_rpm", 14],
-      ["OxygenSaturation", "%", 0.97, "spo2_pct", 97],
-      ["AppleSleepingWristTemperature", "degF", 98.6, "sleeping_wrist_temp_c", 37],
+      ["StepCount", "count", 41, "steps", 41], ["ActiveEnergyBurned", "kJ", 418.4, "active_energy_kcal", 100],
+      ["BasalEnergyBurned", "kcal", 1200, "basal_energy_kcal", 1200], ["DistanceWalkingRunning", "km", 2, "distance_walking_running_m", 2000],
+      ["FlightsClimbed", "count", 5, "flights_climbed", 5], ["AppleExerciseTime", "s", 180, "exercise_minutes", 3],
+      ["AppleStandTime", "min", 12, "stand_minutes", 12], ["HeartRate", "count/min", 75, "heart_rate_bpm", 75],
+      ["RestingHeartRate", "bpm", 55, "resting_heart_rate_bpm", 55], ["WalkingHeartRateAverage", "count/min", 95, "walking_heart_rate_avg_bpm", 95],
+      ["HeartRateRecoveryOneMinute", "bpm", 24, "hr_recovery_1m_bpm", 24], ["HeartRateVariabilitySDNN", "s", 0.044, "hrv_sdnn_ms", 44],
+      ["VO2Max", "mL/kg/min", 40, "vo2_max", 40], ["RespiratoryRate", "rpm", 14, "respiratory_rate_rpm", 14],
+      ["OxygenSaturation", "%", 0.97, "spo2_pct", 97], ["AppleSleepingWristTemperature", "degF", 98.6, "sleeping_wrist_temp_c", 37],
       ["AppleSleepingBreathingDisturbances", "count", 2.5, "sleep_breathing_disturbances", 2.5],
-      ["BloodPressureSystolic", "mmHg", 121, "bp_systolic_mmhg", 121],
-      ["BloodPressureDiastolic", "mmHg", 72, "bp_diastolic_mmhg", 72],
+      ["BloodPressureSystolic", "mmHg", 121, "bp_systolic_mmhg", 121], ["BloodPressureDiastolic", "mmHg", 72, "bp_diastolic_mmhg", 72],
       ["BloodGlucose", "mmol&lt;180.1558800000541&gt;/L", 5.5, "blood_glucose_mg_dl", 99.085734],
-      ["TimeInDaylight", "s", 1800, "daylight_minutes", 40],
-      ["EnvironmentalAudioExposure", "dBASPL", 45, "env_audio_db", 55],
-      ["HeadphoneAudioExposure", "dBASPL", 71, "headphone_audio_db", 71],
-      ["DietaryWater", "L", 1, "dietary_water_ml", 1129.5735295625],
+      ["TimeInDaylight", "s", 1800, "daylight_minutes", 40], ["EnvironmentalAudioExposure", "dBASPL", 45, "env_audio_db", 55],
+      ["HeadphoneAudioExposure", "dBASPL", 71, "headphone_audio_db", 71], ["DietaryWater", "L", 1, "dietary_water_ml", 1129.5735295625],
     ] as const;
     const qty = mets.filter(([t]) => t !== "BloodPressureDiastolic").map(([t, u, v]) => rec(t, u, v)).join("");
-    const corr = `<Correlation type="HKCorrelationTypeIdentifierBloodPressure">${rec("BloodPressureSystolic", "mmHg", 121)}${rec("BloodPressureDiastolic", "mmHg", 72)}</Correlation>`;
+    const corr = '<Correlation type="HKCorrelationTypeIdentifierBloodPressure">' +
+      `${rec("BloodPressureSystolic", "mmHg", 121)}${rec("BloodPressureDiastolic", "mmHg", 72)}</Correlation>`;
     const extra = [
       ["TimeInDaylight", "min", 10], ["EnvironmentalAudioExposure", "dB", 65], ["DietaryWater", "fl_oz_us", 1],
       ["DietaryWater", "mL", 100], ["AppleSleepingWristTemperature", "C", 10], ["AppleSleepingWristTemperature", "°F", 130],
     ].map(([t, u, v]) => rec(t as string, u as string, v as number)).join("");
-    expect(await s.upload(`<HealthData>${qty}${corr}${extra}</HealthData>`)).toMatchObject({ status: "succeeded", importedDays: 1 });
+    mo(await s.upload(`<HealthData>${qty}${corr}${extra}</HealthData>`), { status: "succeeded", importedDays: 1 });
     const dRows = s.qRows("SELECT * FROM health_daily_metrics");
-    expect(dRows).toHaveLength(mets.length);
+    is(dRows.length, mets.length);
     for (const [, , , metric, val] of mets) {
       const col = P.APPLE_HEALTH_DAILY_METRIC_DEFINITIONS_V2[metric].isCumulative ? "sum_value" : "avg_value";
-      expect(dRows.find((x) => x.metric === metric)![col], metric).toBeCloseTo(val, 7);
+      closeTo(Number(dRows.find((x) => x.metric === metric)![col]), val);
     }
 
     const s2 = await impSvc();
     const mind = (a: string, b: string, src: string) =>
-      `<Record type="HKCategoryTypeIdentifierMindfulSession" startDate="${a} +0000" endDate="${b} +0000" ${src}><MetadataEntry key="HKTimeZone" value="Asia/Kolkata"/></Record>`;
+      `<Record type="HKCategoryTypeIdentifierMindfulSession" startDate="${a} +0000" endDate="${b} +0000" ${src}>` +
+      '<MetadataEntry key="HKTimeZone" value="Asia/Kolkata"/></Record>';
     const m1 = mind("2026-11-25 18:28:30", "2026-11-25 18:31:30", IP);
     const m2 = mind("2026-11-25 18:29:00", "2026-11-25 18:32:00", WT);
     const m3 = mind("2026-11-25 18:33:15", "2026-11-25 18:33:45", IP);
-    const mood = ['valence="-0.5"', 'valence="0"', 'valence="-1.3"', ""].map((v) => `<StateOfMind startDate="${T0}" endDate="${T0}" ${v}/>`).join("");
+    const mood = ['valence="-0.5"', 'valence="0"', 'valence="-1.3"', ""]
+      .map((v) => `<StateOfMind startDate="${T0}" endDate="${T0}" ${v}/>`).join("");
     const bodyXml = ([
-      ["BodyMass", "g", 66400],
-      ["BodyFatPercentage", "%", 0.21],
-      ["Height", "ft", 5.5],
-      ["Height", "in", 72],
-      ["Height", "cm", 162],
-      ["BodyMassIndex", "count", 25],
-      ["LeanBodyMass", "kg", 48],
-      ["BodyMass", "kg", 0.2],
-      ["BodyFatPercentage", "%", 120],
-      ["Height", "m", 10],
-      ["BodyMassIndex", "count", 4.99],
-      ["LeanBodyMass", "kg", 401],
+      ["BodyMass", "g", 66400], ["BodyFatPercentage", "%", 0.21], ["Height", "ft", 5.5], ["Height", "in", 72],
+      ["Height", "cm", 162], ["BodyMassIndex", "count", 25], ["LeanBodyMass", "kg", 48], ["BodyMass", "kg", 0.2],
+      ["BodyFatPercentage", "%", 120], ["Height", "m", 10], ["BodyMassIndex", "count", 4.99], ["LeanBodyMass", "kg", 401],
     ] as const).map(([k, u, v]) => rec(k, u, v)).join("");
     const ws = (rows: readonly (readonly [string, string, number])[]) =>
       rows.map(([t, u, a]) => `<WorkoutStatistics type="HKQuantityTypeIdentifier${t}" unit="${u}" average="${a}"/>`).join("");
     const wkXml = (act: string, rows: readonly (readonly [string, string, number])[], el: string) =>
-      `<Workout workoutActivityType="HKWorkoutActivityType${act}" startDate="${T0}" endDate="${T2}">${ws(rows)}<MetadataEntry key="HKElevationAscended" value="${el}"/></Workout>`;
+      `<Workout workoutActivityType="HKWorkoutActivityType${act}" startDate="${T0}" endDate="${T2}">` +
+      `${ws(rows)}<MetadataEntry key="HKElevationAscended" value="${el}"/></Workout>`;
     const runS = [
-      ["RunningPower", "kW", 0.24],
-      ["RunningSpeed", "km/hr", 12],
-      ["RunningStrideLength", "cm", 105],
-      ["RunningGroundContactTime", "s", 0.252],
-      ["RunningVerticalOscillation", "mm", 81],
+      ["RunningPower", "kW", 0.24], ["RunningSpeed", "km/hr", 12], ["RunningStrideLength", "cm", 105],
+      ["RunningGroundContactTime", "s", 0.252], ["RunningVerticalOscillation", "mm", 81],
     ] as const;
-    const cycS = [
-      ["CyclingSpeed", "mph", 10],
-      ["CyclingCadence", "count/min", 92],
-      ["CyclingPower", "J/s", 185],
-    ] as const;
+    const cycS = [["CyclingSpeed", "mph", 10], ["CyclingCadence", "count/min", 92], ["CyclingPower", "J/s", 185]] as const;
     const when = new Date(Date.now() - DAY).toISOString();
     const evTag = (k: string, m = "") => `<Record type="HKCategoryTypeIdentifier${k}" startDate="${when}" endDate="${when}">${m}</Record>`;
     const cXml = '<Me HKCharacteristicTypeIdentifierDateOfBirth="1988-04-03" HKCharacteristicTypeIdentifierBiologicalSex="HKBiologicalSexOther"/>' +
@@ -961,19 +935,16 @@ describe("Apple Health streaming XML & ZIP import", () => {
       7,
     ]);
     mo(s2.service.query("workouts"), {
-      workouts: expect.arrayContaining([
-        expect.objectContaining({
-          activityType: "running", avgPowerW: 240, avgPaceSecPerKm: 300,
-          avgStrideLengthM: 1.05, avgGctMs: 252, elevationGainM: 32,
-        }),
-        expect.objectContaining({ activityType: "cycling", avgPowerW: 185, avgCadenceSpm: 92, elevationGainM: 41 }),
+      workouts: arrC([
+        oc({ activityType: "running", avgPowerW: 240, avgPaceSecPerKm: 300, avgStrideLengthM: 1.05, avgGctMs: 252, elevationGainM: 32 }),
+        oc({ activityType: "cycling", avgPowerW: 185, avgCadenceSpm: 92, elevationGainM: 41 }),
       ]),
     });
     const ev1 = s2.qRows(evSql);
     eq(ev1, [
-      { metric: "high_hr_event", hk_uuid: expect.stringMatching(/^export:[0-9a-f]{64}$/), meta_json: JSON.stringify({ thresholdBpm: 120 }) },
-      { metric: "irregular_rhythm_event", hk_uuid: expect.stringMatching(/^export:/), meta_json: null },
-      { metric: "low_hr_event", hk_uuid: expect.stringMatching(/^export:/), meta_json: JSON.stringify({ thresholdBpm: 45 }) },
+      { metric: "high_hr_event", hk_uuid: sm(/^export:[0-9a-f]{64}$/), meta_json: JSON.stringify({ thresholdBpm: 120 }) },
+      { metric: "irregular_rhythm_event", hk_uuid: sm(/^export:/), meta_json: null },
+      { metric: "low_hr_event", hk_uuid: sm(/^export:/), meta_json: JSON.stringify({ thresholdBpm: 45 }) },
     ]);
     await s2.upload(`<HealthData>${cXml}</HealthData>`);
     eq([
@@ -1029,10 +1000,7 @@ describe("Apple Health streaming XML & ZIP import", () => {
     await writeFile(localXml, `${dtd}<HealthData>${STEPS_XML}${dtdB}</HealthData>`);
     mo(await s.wait((await s.service.startLocalImport(localXml)).jobId), { status: "succeeded", importedDays: 1, importedSleepNights: 1 });
     mo(s.service.query("summary"), {
-      dailyMetrics: expect.arrayContaining([
-        expect.objectContaining({ metric: "heart_rate_bpm", avg: 90 }),
-        expect.objectContaining({ metric: "active_energy_kcal", sum: 7 }),
-      ]),
+      dailyMetrics: arrC([oc({ metric: "heart_rate_bpm", avg: 90 }), oc({ metric: "active_energy_kcal", sum: 7 })]),
     });
 
     const tzS = await impSvc();
@@ -1049,39 +1017,31 @@ describe("Apple Health streaming XML & ZIP import", () => {
     mo(await tzS.upload(`${split}${"x".repeat(131_070 - split.length)}&amp;&#x31;">${STEPS_XML}</HealthData>`), { status: "succeeded" });
 
     const failUp = async (svc: Awaited<ReturnType<typeof impSvc>>, data: Buffer | string, pat: RegExp, fn?: string) =>
-      expect(await svc.upload(data, fn), fn ?? String(pat)).toMatchObject({ status: "failed", error: expect.stringMatching(pat) });
+      mo(await svc.upload(data, fn), { status: "failed", error: sm(pat) });
     for (const [name, pat, opts] of [
       ["../evil.xml", /unsafe path/i, {}], ["/outside.xml", /unsafe path/i, {}], ["dir\\evil.xml", /unsafe path/i, {}],
       ["link.xml", /regular files/i, { mode: 0o120777 }], ["enc.xml", /encrypted/i, { flags: 1 }],
       ["m.xml", /compression method/i, { method: 12 }], ["crc.xml", /zip structure/i, { badCrc: true }],
-    ] as const) {
-      await failUp(tzS, buildZip([{ name, content: SAMPLE_XML, ...opts }]), pat, "export.zip");
-    }
+    ] as const) await failUp(tzS, buildZip([{ name, content: SAMPLE_XML, ...opts }]), pat, "export.zip");
     for (const names of [["a.xml", "b.xml"], ["export_cda.xml", "notes.txt"]]) {
       await failUp(tzS, buildZip(names.map((n) => ({ name: n, content: SAMPLE_XML }))), /exactly one/i, "x.zip");
     }
     for (const [xml, pat] of [
-      ['<!DOCTYPE HealthData [<!ENTITY m "x">]><HealthData/>', /DTD/i],
-      ['<!DOCTYPE HealthData SYSTEM "s.dtd"><HealthData/>', /DTD/i],
-      ['<!DOCTYPE HealthData PUBLIC "id" "s.dtd"><HealthData/>', /DTD/i],
-      ['<!DOCTYPE HealthData [%m;]><HealthData/>', /DTD/i],
-      ['<HealthData title="&m;"/>', /entities/i],
-      ["<ClinicalDocument/>", /root/i], ["<HealthData></Record>", /closing/i], ["<HealthData/><Extra/>", /root/i],
-    ] as const) {
-      await failUp(tzS, xml, pat);
-    }
+      ['<!DOCTYPE HealthData [<!ENTITY m "x">]><HealthData/>', /DTD/i], ['<!DOCTYPE HealthData SYSTEM "s.dtd"><HealthData/>', /DTD/i],
+      ['<!DOCTYPE HealthData PUBLIC "id" "s.dtd"><HealthData/>', /DTD/i], ['<!DOCTYPE HealthData [%m;]><HealthData/>', /DTD/i],
+      ['<HealthData title="&m;"/>', /entities/i], ["<ClinicalDocument/>", /root/i],
+      ["<HealthData></Record>", /closing/i], ["<HealthData/><Extra/>", /root/i],
+    ] as const) await failUp(tzS, xml, pat);
     const bomb = buildZip([{ name: "export.xml", content: `<HealthData>${" ".repeat(32_000)}</HealthData>`, declaredSize: 128 }]);
-    for (const [lim, pat] of [[{ maxDecompressedBytes: 256 }, /decompressed byte limit/i], [{ ratioThresholdBytes: 128 }, /compression ratio/i]] as const) {
+    for (const [lim, pat] of [
+      [{ maxDecompressedBytes: 256 }, /decompressed byte limit/i], [{ ratioThresholdBytes: 128 }, /compression ratio/i],
+    ] as const) {
       await failUp(await impSvc(lim), bomb, pat, "export.zip");
     }
     for (const [lim, xml, pat] of [
-      [{ maxTokenBytes: 20 }, '<HealthData name="0123456789"/>', /token/i],
-      [{ maxAttributes: 1 }, '<HealthData a="1" b="2"/>', /attribute/i],
-      [{ maxDepth: 1 }, "<HealthData><Record/></HealthData>", /nesting/i],
-      [{ maxTokens: 2 }, "<HealthData><Record/></HealthData>", /token/i],
-    ] as const) {
-      await failUp(await impSvc(lim), xml, pat);
-    }
+      [{ maxTokenBytes: 20 }, '<HealthData name="0123456789"/>', /token/i], [{ maxAttributes: 1 }, '<HealthData a="1" b="2"/>', /attribute/i],
+      [{ maxDepth: 1 }, "<HealthData><Record/></HealthData>", /nesting/i], [{ maxTokens: 2 }, "<HealthData><Record/></HealthData>", /token/i],
+    ] as const) await failUp(await impSvc(lim), xml, pat);
 
     const reg = path.join(tzS.root, "export.xml");
     await writeFile(reg, SAMPLE_XML);
@@ -1150,7 +1110,7 @@ const EX_D = "2026-11-01";
 const HINTS = { timezone: "UTC", localDateHint: EX_D, sourceAppHint: "keep_share" as const };
 const [RHR, HRV, TEMP] = ["resting_heart_rate_bpm", "hrv_sdnn_ms", "sleeping_wrist_temp_c"] as const;
 const rKg = (lb: number) => Math.round(lb * TX.LB_TO_KG * 100) / 100;
-const CONFL = expect.objectContaining({ status: 409, body: expect.objectContaining({ error: "idempotency_payload_mismatch" }) });
+const CONFL = oc({ status: 409, body: oc({ error: "idempotency_payload_mismatch" }) });
 const PRM = { systemPrompt: "Return JSON." };
 const FENCE = "`".repeat(3);
 
@@ -1243,7 +1203,7 @@ function pErr(work: () => unknown, status: number, error: string) {
   } catch (e) {
     expect(e).toBeInstanceOf(AppleHealthProfileError);
     const f = e as AppleHealthProfileError;
-    eq([f.status, f.body], [status, expect.objectContaining({ error })]);
+    eq([f.status, f.body], [status, oc({ error })]);
     return f.body;
   }
   throw new Error(`Expected ${error}`);
@@ -1259,10 +1219,6 @@ const inj = (id: string): P.ProfileInjuryItem => ({
 const note = (id: string) => ({ id, text: "NOTE_CANARY", updatedAt: 10 });
 
 describe("Health profile, baselines, recovery, and daily digest privacy", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
 
   it("handles subjective profile reads, CAS merges, neutral receipts, idempotency, savepoints, and 20-rev expiry", () => {
     const { db } = hDb();
@@ -1307,7 +1263,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     eq(rem.subjective.preferredActivities, []);
     const rr = db.prepare("SELECT result_json FROM health_write_receipts").all();
     const rv = db.prepare("SELECT change_summary FROM health_profile_revisions").all();
-    expect(JSON.stringify([rr, rv])).not.toMatch(/CANARY|sib|rev|running|23:00/);
+    noMatch([rr, rv], /CANARY|sib|rev|running|23:00/);
     is(rv.every((r) => String(r.change_summary).length <= 160), true);
 
     const p = newMemDb();
@@ -1325,9 +1281,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     ] as const) pErr(fn, code, err);
 
     const rol = rollP(p, 0, 1, { idempotencyKey: "r" }, { now: 12, actor: "owner_ios" });
-    eq([rol.profile.subjective, rol.receipt], [
-      PB_EMPTY, expect.objectContaining({ action: "profile_rollback", targetVersion: 0, changeSummary: "rolled_back_to_v0" }),
-    ]);
+    eq([rol.profile.subjective, rol.receipt], [PB_EMPTY, oc({ action: "profile_rollback", targetVersion: 0, changeSummary: "rolled_back_to_v0" })]);
     const cur = patchP(p, 2, { preferredActivities: ["walking"] }, { now: 13 }).profile;
     const rep = patchP(p, 0, {
       sleepPreference: { targetBedtime: "23:30", targetDurationMin: 450 },
@@ -1342,8 +1296,8 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     pErr(() => rollP(p, 1, 2), 409, "profile_version_conflict");
 
     p.exec("BEGIN IMMEDIATE; CREATE TRIGGER fail_r BEFORE INSERT ON health_write_receipts BEGIN SELECT RAISE(ABORT,'rf'); END");
-    expect(() => patchP(p, 3, { trainingSplit: "x", idempotencyKey: "p1" })).toThrow(/rf/);
-    expect(() => rollP(p, 1, 3, { idempotencyKey: "r1" })).toThrow(/rf/);
+    thr(() => patchP(p, 3, { trainingSplit: "x", idempotencyKey: "p1" }), /rf/);
+    thr(() => rollP(p, 1, 3, { idempotencyKey: "r1" }), /rf/);
     eq([p.isTransaction, readHealthProfile(p).subjectiveVersion], [true, 3]);
     p.exec("DROP TRIGGER fail_r; ROLLBACK");
 
@@ -1407,7 +1361,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     });
 
     eq([BL.shiftLocalDate("2024-03-01", -1), BL.shiftLocalDate("2025-12-31", 1)], ["2024-02-29", "2026-01-01"]);
-    expect(() => BL.shiftLocalDate("2025-02-29", 0)).toThrow();
+    thr(() => BL.shiftLocalDate("2025-02-29", 0));
     const tzOff = BL.getTimezoneOffsetMinutes;
     eq([tzOff("America/Los_Angeles", PB_EPOCH), tzOff("America/Los_Angeles", Date.UTC(2026, 6, 1)), tzOff("Invalid/Timezone", PB_EPOCH)],
       [-480, -420, 0]);
@@ -1420,7 +1374,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
 
     const run = { activityType: "running", durationSec: 600 };
     const pts = [145, 135, 125, 115, 100].map((hrBpm, i) => ({ offsetSec: (4 - i) * 120, hrBpm }));
-    expect(BL.computeWorkoutCardioLoad(run, pts, 50, 150)).toBeCloseTo(30);
+    closeTo(BL.computeWorkoutCardioLoad(run, pts, 50, 150), 30, 2);
     is(BL.computeWorkoutCardioLoad({ ...run, activityType: "traditional_strength_training" }, pts, 50, 150), 0);
     const acwr = BL.computeAcwrFromDailyLoads;
     const loads = new Map([[-21, 20], [-14, 20], [-7, 20], [0, 60]].map(([o, v]) => [pbDay(o), v!]));
@@ -1445,9 +1399,12 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     mo(b.ent("rhr"), { valueToday: 90, mean7d: 60, validDays30d: 30 });
     mo(b.ent("hrv_ln"), { validDays30d: 8, sd30d: 0.12 });
     eq([b.ent("hrv_ln").zScore30d, b.ent("resp_rate").zScore30d, b.ent("wrist_temp").zScore30d].map((n) => Math.round(n!)), [2, 1, 2]);
-    expect(() => recompute(b.db, ["2026-02-31"], PB_EPOCH)).toThrow();
-    b.db.exec(`BEGIN IMMEDIATE; CREATE TRIGGER fail_b BEFORE INSERT ON health_baselines WHEN NEW.local_date='${pbDay()}' BEGIN SELECT RAISE(ABORT,'bf'); END`);
-    expect(() => recompute(b.db, [pbDay(-1), pbDay()], PB_EPOCH)).toThrow(/bf/);
+    thr(() => recompute(b.db, ["2026-02-31"], PB_EPOCH));
+    b.db.exec(
+      `BEGIN IMMEDIATE; CREATE TRIGGER fail_b BEFORE INSERT ON health_baselines WHEN NEW.local_date='${pbDay()}' ` +
+      "BEGIN SELECT RAISE(ABORT,'bf'); END",
+    );
+    thr(() => recompute(b.db, [pbDay(-1), pbDay()], PB_EPOCH), /bf/);
     is(b.db.isTransaction, true);
     b.db.exec("DROP TRIGGER fail_b; ROLLBACK");
 
@@ -1478,8 +1435,8 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
       if (o % 2 === 0) ac.hr(`r-${o}`, o, 0, 150);
     }
     recompute(ac.db, [pbDay()], PB_EPOCH);
-    const origC = ac.ent("cardio_acwr").valueToday;
-    expect(origC).toBeCloseTo(1);
+    const origC = ac.ent("cardio_acwr").valueToday!;
+    closeTo(origC, 1, 2);
     ac.tr("old", -14, { total_hard_sets: 2 });
     ac.tr("today", 0, { total_hard_sets: 70, rpe: 8 });
     ac.exR("sq", "today", "Squat", "squat", "legs");
@@ -1487,7 +1444,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     ac.tr("mir", 0, { total_hard_sets: 100, fusion_method: "mirror_dedup" });
     ac.wk("str", 0, 36_000, { activity_type: "functional_strength_training" });
     recompute(ac.db, [pbDay()], PB_EPOCH);
-    expect(ac.ent("strength_acwr").valueToday).toBeCloseTo((4 * 18) / (15 + 18), 8);
+    closeTo(ac.ent("strength_acwr").valueToday!, (4 * 18) / (15 + 18), 8);
     is(ac.ent("cardio_acwr").valueToday, origC);
 
     for (const [m, v, mn, z, dir] of [
@@ -1552,8 +1509,8 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
       body: { weightKg: 64, bmi: 22.1 },
       lifestyle: { daylightMin: 41, waterMl: 1200, stateOfMind: -0.25 },
     });
-    expect(full.recentWorkouts).toHaveLength(10);
-    expect(JSON.stringify(full)).not.toMatch(/DIET_CANARY|NOTE_CANARY|outside_canary|future_canary/);
+    is(full.recentWorkouts.length, 10);
+    noMatch(full, /DIET_CANARY|NOTE_CANARY|outside_canary|future_canary/);
 
     const p = hDb();
     for (let o = -8; o <= 0; o++) p.night(o, 420);
@@ -1569,7 +1526,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     ref();
     const allow = ["activity", "sleep", "activity", "unknown"] as P.AppleHealthAllCategory[];
     const [bAllow, bEmpty, bWk] = [digest(p.db, pbDay(), allow), digest(p.db, pbDay(), []), digest(p.db, pbDay(), ["workouts"])];
-    expect(bWk.baselines.entries.find((r) => r.metric === "cardio_acwr")?.valueToday).toBeCloseTo(1.6);
+    closeTo(bWk.baselines.entries.find((r) => r.metric === "cardio_acwr")?.valueToday!, 1.6, 2);
     eq([
       bWk.recentWorkouts?.[0]?.avgHrBpm, bWk.recentWorkouts?.[0]?.maxHrBpm,
       digest(p.db, pbDay(), ["heart"]).profile.objective.estimatedMaxHrBpm,
@@ -1585,7 +1542,7 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
     }, { now: PB_EPOCH });
     ref(PB_EPOCH + 100);
     eq([digest(p.db, pbDay(), allow), digest(p.db, pbDay(), []), digest(p.db, pbDay(), ["workouts"])], [bAllow, bEmpty, bWk]);
-    expect(JSON.stringify(bAllow)).not.toMatch(/CANARY|rhr|hrv|wrist_temp|acwr|latestWeightKg/);
+    noMatch(bAllow, /CANARY|rhr|hrv|wrist_temp|acwr|latestWeightKg/);
     is(digest(p.db, pbDay(), ["heart"]).profile.objective.estimatedMaxHrBpm, 210);
     mo(digest(p.db, pbDay(), P.APPLE_HEALTH_ALL_CATEGORIES).profile.objective, { birthYear: 1966, estimatedMaxHrBpm: 181 });
 
@@ -1613,10 +1570,6 @@ describe("Health profile, baselines, recovery, and daily digest privacy", () => 
 });
 
 describe("Training taxonomy, workout fusion, and training store CRUD", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
 
   const mkCtx = () => {
     const { db, ins } = hDb();
@@ -1671,7 +1624,7 @@ describe("Training taxonomy, workout fusion, and training store CRUD", () => {
     }
     mo(TX.normalizeExerciseName("单臂哑铃胸部练习"), { muscleGroup: "chest", equipment: "dumbbell", laterality: "unilateral" });
     eq([TX.matchesThirdPartySourceName("xunji", "训记"), TX.matchesThirdPartySourceName("xunji", "Apple Watch")], [true, false]);
-    expect(TX.resolveWeightKg(undefined, 100, "lb")).toBeCloseTo(45.359237, 9);
+    closeTo(TX.resolveWeightKg(undefined, 100, "lb")!, 45.359237, 9);
     const set = { completed: true, setType: "working", weightKg: 95, reps: 1 } as const;
     eq([TX.computeEpleyE1rmKg(set), TX.computeEpleyE1rmKg({ ...set, reps: 5, setType: "amrap" })],
       [95, Math.round(95 * (1 + 5 / 30) * 100) / 100]);
@@ -1725,7 +1678,7 @@ describe("Training taxonomy, workout fusion, and training store CRUD", () => {
     mo(man.cur("wait"), { fusedWorkoutHkUuid: "w", fusionMethod: "exact_overlap" });
     mo(man.cur("own"), { fusedWorkoutHkUuid: null, rawMeta: { _fusionAudit: { manualUnlinkedWorkouts: ["w"] } } });
     is(man.fm(ul, 20).replayed, true);
-    expect(() => man.fm({ ...ul, action: "link" })).toThrow(CONFL);
+    thr(() => man.fm({ ...ul, action: "link" }), CONFL);
     man.upd("own", { rawMeta: null });
     fuseTrainingSessionWithWorkouts(man.db, "own");
     is(man.cur("own").fusedWorkoutHkUuid, null);
@@ -1736,7 +1689,7 @@ describe("Training taxonomy, workout fusion, and training store CRUD", () => {
     is(man.cur("own").fusedWorkoutHkUuid, "mp");
     man.fm({ sessionId: "own", workoutHkUuid: "mp", action: "unlink" });
     mo(man.cur("own"), { fusedWorkoutHkUuid: "ms", workoutLinks: [{ workoutHkUuid: "ms", role: "primary" }] });
-    expect(() => man.fm({ sessionId: "missing", workoutHkUuid: "w", action: "link" })).toThrow(expect.objectContaining({ status: 404 }));
+    thr(() => man.fm({ sessionId: "missing", workoutHkUuid: "w", action: "link" }), oc({ status: 404 }));
 
     const mir = mkCtx();
     mir.wk("mir-wk", 0, 60, { src: "训记" });
@@ -1750,9 +1703,10 @@ describe("Training taxonomy, workout fusion, and training store CRUD", () => {
     is(mir.cur("rich").fusedWorkoutHkUuid, "wt-wk");
     eq(P.HealthTrainingLogsResponseSchema.parse(queryTrainingLogs(mir.db, { days: 7 })).sessions.map((s) => s.id), ["rich"]);
     const all = queryTrainingLogs(mir.db, { days: 7, includeMirrorDedup: true });
-    eq([all.totalSessions, all.summary], [
-      2, expect.objectContaining({ sessionCount: 1, totalHardSets: 3, totalVolumeKg: 1050, weeklyHardSetsByMuscle: { chest: 2, legs: 1 } }),
-    ]);
+    eq(
+      [all.totalSessions, all.summary],
+      [2, oc({ sessionCount: 1, totalHardSets: 3, totalVolumeKg: 1050, weeklyHardSetsByMuscle: { chest: 2, legs: 1 } })],
+    );
     const del = mir.del("rich", { idempotencyKey: "dr" });
     mo(mir.cur("dup"), { fusedWorkoutHkUuid: "mir-wk", fusionMethod: "exact_overlap" });
     mo(mir.del("rich", { idempotencyKey: "dr" }), { replayed: true, receipt: del.receipt });
@@ -1766,18 +1720,23 @@ describe("Training taxonomy, workout fusion, and training store CRUD", () => {
     };
     const cr = mir.up(inp, { now: 100 });
     mo(mir.up({ ...inp, rawMeta: { b: 2, a: "PRIV_M" } }, { now: 150 }), { replayed: true, receipt: cr.receipt });
-    expect(() => mir.upd("s", { idempotencyKey: "c1", notes: null })).toThrow(CONFL);
-    expect(JSON.stringify(mir.db.prepare("SELECT result_json FROM health_write_receipts").all())).not.toMatch(/PRIV_|Bench Press/);
+    thr(() => mir.upd("s", { idempotencyKey: "c1", notes: null }), CONFL);
+    noMatch(mir.db.prepare("SELECT result_json FROM health_write_receipts").all(), /PRIV_|Bench Press/);
 
-    const sa = mir.up(log("a", { startMs: tAt(600), endMs: tAt(660), exercises: [{ rawName: "Squat", sets: [{ id: "owned", weightKg: 50, reps: 5 }] }] })).session;
+    const sa = mir.up(
+      log("a", { startMs: tAt(600), endMs: tAt(660), exercises: [{ rawName: "Squat", sets: [{ id: "owned", weightKg: 50, reps: 5 }] }] }),
+    ).session;
     const sb = mir.up(log("b", { startMs: tAt(700), endMs: tAt(760), exercises: [setEx("Bench Press")] })).session;
-    expect(() => mir.upd("b", { exercises: [{ rawName: "OHP", sets: [{ id: "owned" }] }] })).toThrow();
+    thr(() => mir.upd("b", { exercises: [{ rawName: "OHP", sets: [{ id: "owned" }] }] }));
     eq([mir.cur("a"), mir.cur("b")], [sa, sb]);
     mir.del("s");
-    expect(() => mir.up(inp)).toThrow(expect.objectContaining({ status: 404 }));
+    thr(() => mir.up(inp), oc({ status: 404 }));
 
-    mir.db.exec("CREATE TEMP TRIGGER fail_r BEFORE INSERT ON health_write_receipts WHEN NEW.idempotency_key='bad' BEGIN SELECT RAISE(ABORT,'fail'); END; BEGIN IMMEDIATE");
-    expect(() => mir.upd("b", { title: "chg", idempotencyKey: "bad" })).toThrow();
+    mir.db.exec(
+      "CREATE TEMP TRIGGER fail_r BEFORE INSERT ON health_write_receipts WHEN NEW.idempotency_key='bad' " +
+      "BEGIN SELECT RAISE(ABORT,'fail'); END; BEGIN IMMEDIATE",
+    );
+    thr(() => mir.upd("b", { title: "chg", idempotencyKey: "bad" }));
     eq([mir.db.isTransaction, mir.cur("b")], [true, sb]);
     mir.db.exec("ROLLBACK");
 
@@ -1788,12 +1747,12 @@ describe("Training taxonomy, workout fusion, and training store CRUD", () => {
     });
     const pub = toXunjiSyncStatus(xSt, { maskedKeyHint: "****abcd", backfillInProgress: true });
     mo(P.XunjiSyncStatusSchema.parse(pub), { authStatus: "ok", maskedKeyHint: "****abcd" });
-    expect(JSON.stringify(pub)).not.toMatch(/health:xunji|INT_CFG|vaultRef/);
+    noMatch(pub, /health:xunji|INT_CFG|vaultRef/);
     const sec = `xjllm_${"a".repeat(24)}`;
     mir.db.prepare("UPDATE health_training_sync_state SET last_error=?, consecutive_auth_fails=3 WHERE source='xunji'").run(`Bearer ${sec}`);
     const diag = toXunjiSyncStatus(readTrainingSyncState(mir.db, "xunji"), { maskedKeyHint: sec });
     eq([diag.authStatus, JSON.stringify(diag).includes(sec)], ["reauth_required", false]);
-    expect(toXunjiSyncStatus(upsertTrainingSyncState(mir.db, "xunji", { lastError: "apiKey=CANARY_VAL" })).lastError).not.toContain("CANARY_VAL");
+    noMatch(toXunjiSyncStatus(upsertTrainingSyncState(mir.db, "xunji", { lastError: "apiKey=CANARY_VAL" })).lastError, "CANARY_VAL");
   });
 });
 
@@ -1838,10 +1797,6 @@ function mkExt(opts: Partial<ExtOpts> = {}) {
 }
 
 describe("Ambient multimodal completions, async extraction, and deterministic CSV/JSON import", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
 
   it("enforces multimodal envelopes, async extraction limits/warnings/TTL, and CSV/JSON import parsing", async () => {
     const { svc, complete, model, pCfg, runM } = mkAmb();
@@ -1864,8 +1819,11 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     is(await runM({ images: raw, userText: " read [private] " }), "[redacted]\nsec");
     expect(complete).toHaveBeenCalledWith(model, {
       systemPrompt: PRM.systemPrompt,
-      messages: [{ role: "user", timestamp: expect.any(Number), content: [{ type: "text", text: " read [redacted] " }, ...imgs.map((im) => ({ type: "image", ...im }))] }],
-    }, expect.objectContaining({ disableNativeTools: true, cacheRetention: "none", maxTokens: 4096 }));
+      messages: [{
+        role: "user", timestamp: expect.any(Number),
+        content: [{ type: "text", text: " read [redacted] " }, ...imgs.map((im) => ({ type: "image", ...im }))],
+      }],
+    }, oc({ disableNativeTools: true, cacheRetention: "none", maxTokens: 4096 }));
     await rej(runM({ userText: "x" }), { code: "assistant_multimodal_invalid_response" });
     await rej(runM({ userText: "x" }), { code: "assistant_multimodal_invalid_response" });
     is(await svc.completeZeroToolVisionJson({ ...PRM, userText: "cam [private]", imageBase64: "c2V0", mimeType: "image/jpeg" }), "[redacted]");
@@ -1894,8 +1852,13 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     await rThr(pAb, "aborted");
     expect(ab.complete).not.toHaveBeenCalled();
 
-    eq([TRAINING_EXTRACT_ALLOWED_MIMES.length, TRAINING_EXTRACT_MAX_IMAGES, TRAINING_EXTRACT_MAX_IMAGE_BYTES, TRAINING_EXTRACT_MAX_TOTAL_IMAGE_BYTES],
-      [3, 5, 4 * 1024 ** 2, 12 * 1024 ** 2]);
+    eq(
+      [
+        TRAINING_EXTRACT_ALLOWED_MIMES.length, TRAINING_EXTRACT_MAX_IMAGES,
+        TRAINING_EXTRACT_MAX_IMAGE_BYTES, TRAINING_EXTRACT_MAX_TOTAL_IMAGE_BYTES,
+      ],
+      [3, 5, 4 * 1024 ** 2, 12 * 1024 ** 2],
+    );
     is(stripMarkdownJsonFences(`${FENCE}\n{}\n${FENCE}`), "{}");
     const ex1 = mkExt();
     for (const [inp, cx, status, code] of [
@@ -1907,21 +1870,27 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     ] as const) await rej(ex1.mgr.startExtractJob(inp as never, cx), { status, code });
     const aEx = mkExt({ resolveAsset: vi.fn(async () => mkImg("image/webp", 4 * 1024 ** 2)) });
     const oA = await aEx.mgr.startExtractJob({ images: Array(3).fill(mkImg("image/webp", 4 * 1024 ** 2)), assetIds: ["x"] }, exCtx());
-    mo(await aEx.mgr.waitForJob(oA.jobId), { status: "failed", error: expect.stringContaining("training_extract_payload_too_large") });
+    mo(await aEx.mgr.waitForJob(oA.jobId), { status: "failed", error: sc("training_extract_payload_too_large") });
 
-    const sets = [{ setIndex: 8, inputWeight: 1000, inputUnit: "磅", weightKg: 30, reps: 101 }, { setIndex: 8, inputWeight: 90, inputUnit: "公斤", reps: 5 }];
-    const norm = normCand(wkJson({ localDate: undefined, extra: 1, exercises: [mkEx(sets), mkEx(sets, "Bench Press")] }, { requiresConfirmation: false, confidence: 1 }), HINTS);
+    const sets = [
+      { setIndex: 8, inputWeight: 1000, inputUnit: "磅", weightKg: 30, reps: 101 },
+      { setIndex: 8, inputWeight: 90, inputUnit: "公斤", reps: 5 },
+    ];
+    const norm = normCand(wkJson(
+      { localDate: undefined, extra: 1, exercises: [mkEx(sets), mkEx(sets, "Bench Press")] },
+      { requiresConfirmation: false, confidence: 1 },
+    ), HINTS);
     eq([norm.session.localDate, norm.requiresConfirmation, "extra" in norm.session], [EX_D, true, false]);
     mo(norm.session.exercises[0]!.sets, [{ setIndex: 0, weightKg: rKg(1000), inputUnit: "lb" }, { setIndex: 1, weightKg: 90, inputUnit: "kg" }]);
-    eq(norm.warnings, expect.arrayContaining([
+    eq(norm.warnings, arrC([
       "Duplicate set indices detected and normalized; please review sets.",
       "Possible duplicate exercise/sets detected (check overlapping screenshots).",
     ]));
-    expect(normCand(wkJson({ title: "bypass confirmation" }), HINTS).confidence).toBeLessThanOrEqual(0.7);
+    is(normCand(wkJson({ title: "bypass confirmation" }), HINTS).confidence <= 0.7, true);
     ex1.complete.mockResolvedValueOnce("not json SECRET_OCR");
     const badS = await ex1.mgr.waitForJob((await ex1.mgr.startExtractJob({ text: "SECRET_OCR" }, exCtx())).jobId);
-    mo(badS, { status: "failed", error: expect.stringContaining("extract_invalid_json") });
-    expect(badS?.error).not.toContain("SECRET_OCR");
+    mo(badS, { status: "failed", error: sc("extract_invalid_json") });
+    noMatch(badS?.error, "SECRET_OCR");
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let now = 10;
@@ -1961,7 +1930,10 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     for (const [dur, sec] of [["1h 15m 30s", 4530], ["45m", 2700], ["1:15:00", 4500], ["45:30", 2730]] as const) {
       is(imp(`日期,动作,时长,秒数\n${EX_D},卧推,${dur},60`).sessions[0]!.session.durationSec, sec);
     }
-    const hevy = 'title,start_time,end_time,description,exercise_title,superset_id,exercise_notes,set_index,set_type,weight_lbs,reps,distance_km,duration_seconds,rpe\nPush,"1 Nov 2026, 18:30","1 Nov 2026, 19:45",Notes,bench press,12,First,0,normal,135,5,1.25,30,8';
+    const hevy = [
+      "title,start_time,end_time,description,exercise_title,superset_id,exercise_notes,set_index,set_type,weight_lbs,reps,distance_km,duration_seconds,rpe",
+      'Push,"1 Nov 2026, 18:30","1 Nov 2026, 19:45",Notes,bench press,12,First,0,normal,135,5,1.25,30,8',
+    ].join("\n");
     const hp = imp(hevy, { defaultTimezone: "Asia/Shanghai" });
     mo(hp, { detectedPreset: "hevy_csv", source: "hevy", errors: [] });
     mo(hp.sessions[0]!.session, { startMs: Date.UTC(2026, 10, 1, 10, 30), exercises: [{ supersetGroup: "12" }] });
@@ -1983,22 +1955,18 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
       movements: [{ exercise_title: "卧推", sets: [{ set_index: 0, input_weight: 135, input_unit: "lb", reps: 8, set_type: "warmup" }] }],
     };
     for (const k of ["array", "sessions", "workouts", "trains", "single"] as const) {
-      const b = k === "array" ? [jO] : k === "single" ? jO : { [k]: [jO] };
-      expect(imp(`\uFEFF ${JSON.stringify(b)}`).sessions).toHaveLength(1);
+      is(imp(`\uFEFF ${JSON.stringify(k === "array" ? [jO] : k === "single" ? jO : { [k]: [jO] })}`).sessions.length, 1);
     }
     const multi = imp(JSON.stringify([jO, jO, jO]));
     expect(multi.sessions[0]!.externalId).toMatch(/^imp_[a-f0-9]{32}$/);
-    eq([
-      multi.sessions[1]!.externalId, multi.sessions[2]!.externalId,
-      detExtId({ ...multi.sessions[0]!.session, title: "  GYM  " }),
-    ], [`${multi.sessions[0]!.externalId}#2`, `${multi.sessions[0]!.externalId}#3`, multi.sessions[0]!.externalId]);
+    eq([multi.sessions[1]!.externalId, multi.sessions[2]!.externalId, detExtId({ ...multi.sessions[0]!.session, title: "  GYM  " })],
+      [`${multi.sessions[0]!.externalId}#2`, `${multi.sessions[0]!.externalId}#3`, multi.sessions[0]!.externalId]);
 
-    const errCsv = [
+    const er = imp([
       "Date,Exercise,Weight,Reps,RPE,Notes", `${EX_D},卧推,80,8,8,ok`,
       "bad-date,卧推,70,5,8,", `${EX_D},卧推,-70,5,8,`, `${EX_D},卧推,80,7,8,"unfinished`,
-    ].join("\r\n");
-    const er = imp(errCsv);
-    expect(er.errors).toContainEqual(expect.objectContaining({ row: 5, code: "csv_unterminated_quote" }));
+    ].join("\r\n"));
+    expect(er.errors).toContainEqual(oc({ row: 5, code: "csv_unterminated_quote" }));
     eq(er.sessions[0]!.session.exercises![0]!.sets!.map((s) => s.reps), [8]);
 
     const jM = imp(JSON.stringify([
@@ -2011,13 +1979,15 @@ describe("Ambient multimodal completions, async extraction, and deterministic CS
     const f1 = imp(cn).sessions[0]!;
     const f2 = imp(`\uFEFF${cn.replaceAll("\n", "\r\n").replaceAll("保持节奏", "Reviewed")}`).sessions[0]!;
     is(f2.externalId, f1.externalId);
-    const u1 = upS(sDb, f1.session, { autoFuse: false, now: 100 });
-    const u2 = upS(sDb, f2.session, { autoFuse: false, now: 200 });
-    eq([u1.created, u2.created, u2.session.id === u1.session.id, u2.session.notes, MAX_IMP_B, MAX_IMP_R],
-      [true, false, true, "Reviewed", 10 * 1024 * 1024, 50_000]);
-    expect(() => pImp({ content: "中".repeat(Math.floor(MAX_IMP_B / 3) + 1) }))
-      .toThrow(expect.objectContaining({ status: 413, code: "training_import_file_too_large" }));
-    expect(() => pImp({ content: `date,exercise\n${`${EX_D},x\n`.repeat(MAX_IMP_R + 1)}` }))
-      .toThrow(expect.objectContaining({ status: 413, code: "training_import_row_limit_exceeded" }));
+    const [u1, u2] = [upS(sDb, f1.session, { autoFuse: false, now: 100 }), upS(sDb, f2.session, { autoFuse: false, now: 200 })];
+    eq(
+      [u1.created, u2.created, u2.session.id === u1.session.id, u2.session.notes, MAX_IMP_B, MAX_IMP_R],
+      [true, false, true, "Reviewed", 10 * 1024 * 1024, 50_000],
+    );
+    thr(() => pImp({ content: "中".repeat(Math.floor(MAX_IMP_B / 3) + 1) }), oc({ status: 413, code: "training_import_file_too_large" }));
+    thr(
+      () => pImp({ content: `date,exercise\n${`${EX_D},x\n`.repeat(MAX_IMP_R + 1)}` }),
+      oc({ status: 413, code: "training_import_row_limit_exceeded" }),
+    );
   });
 });

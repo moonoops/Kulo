@@ -57,6 +57,16 @@ function testVault(stateDir: string, getErr?: () => ConnectionVaultError["code"]
   }
   return vault;
 }
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const oc = (o: object) => expect.objectContaining(o);
+const ac = (a: unknown[]) => expect.arrayContaining(a);
+const has = (v: string | readonly unknown[] | null | undefined, p: unknown) => expect(v).toContain(p);
+const noHas = (v: unknown, s: string) => expect(typeof v === "string" ? v : JSON.stringify(v)).not.toContain(s);
+const thr = (fn: () => unknown, m?: string | RegExp | object) => (m ? expect(fn).toThrow(m as never) : expect(fn).toThrow());
+const rej = (p: Promise<unknown>, m?: string | RegExp | object) =>
+  m ? expect(p).rejects.toMatchObject(m as object) : expect(p).rejects.toThrow();
 
 async function rtHarness(init: { tickets?: TicketCardView[]; topics?: TopicSummary[]; sharesBadgeOwner?: ApnsRuntimeOptions["sharesBadgeOwner"] } = {}) {
   const onPersist = vi.fn();
@@ -65,8 +75,7 @@ async function rtHarness(init: { tickets?: TicketCardView[]; topics?: TopicSumma
     initialMobs: ["phone", "tablet"], initialSecrets: ["private-placeholder"], redactMarker: "[hidden]",
     tickets: init.tickets, topics: init.topics, sharesBadgeOwner: init.sharesBadgeOwner, onPersist,
     subscribe: true, trackDispatch: true,
-    chatMessageSource: (id) => ({ name: id === "phone" ? "My iPhone" : "My iPad" }),
-  });
+    chatMessageSource: (id) => ({ name: id === "phone" ? "My iPhone" : "My iPad" }) });
   await fx.runtime.store.saveConfig({ pushRelayEnabled: true });
   const keys = new Map<string, MobilePushE2eeRegistration>();
   const register = async (id = "phone", patch: Partial<MobilePushRegisterRequest> = {}) => {
@@ -119,36 +128,34 @@ describe("Hub push routing", () => {
     const s2 = { readyState: 1 };
     h.store.updateDeviceState("phone", { pendingBadgeCount: 3 });
     h.runtime.onSocketOpen(s1, "phone");
-    expect(h.runtime.isDeviceActivelyForeground("phone")).toBe(false);
+    is(h.runtime.isDeviceActivelyForeground("phone"), false);
     h.runtime.onSocketOpen(s2, "phone", "foreground");
-    expect(h.badge()).toBe(3);
+    is(h.badge(), 3);
     await h.send();
-    expect(h.reqs()).toHaveLength(0);
+    is(h.reqs().length, 0);
     await h.send({ kind: "assistant_alert", breakthroughForeground: true, urgency: "critical" });
-    expect(h.alerts()[0]?.wire).toMatchObject({ badge: 4, urgent: true });
+    mo(h.alerts()[0]?.wire, { badge: 4, urgent: true });
     h.runtime.onClientPresence(s2, "background", undefined, 8);
     h.runtime.onClientPresence(s2, "foreground", "design", 7);
-    expect([h.runtime.isDeviceActivelyForeground("phone"), h.badge()]).toEqual([false, 4]);
+    eq([h.runtime.isDeviceActivelyForeground("phone"), h.badge()], [false, 4]);
     h.runtime.onClientPresence(s1, "foreground", "design", 0);
-    expect(h.badge()).toBe(0);
+    is(h.badge(), 0);
     h.clock.now += 14_999;
-    expect(h.runtime.isDeviceActivelyForeground("phone")).toBe(true);
+    is(h.runtime.isDeviceActivelyForeground("phone"), true);
     h.clock.now += 1;
-    expect(h.runtime.isDeviceActivelyForeground("phone")).toBe(false);
+    is(h.runtime.isDeviceActivelyForeground("phone"), false);
     await h.send();
     h.runtime.onSocketActivity(s1);
-    expect([h.runtime.isDeviceActivelyForeground("phone"), h.badge()]).toEqual([true, 1]);
+    eq([h.runtime.isDeviceActivelyForeground("phone"), h.badge()], [true, 1]);
     s1.readyState = 2;
-    expect(h.runtime.isDeviceActivelyForeground("phone")).toBe(false);
+    is(h.runtime.isDeviceActivelyForeground("phone"), false);
     h.runtime.onSocketClose(s2);
-    expect(h.runtime.isDeviceOnline("phone")).toBe(false);
+    is(h.runtime.isDeviceOnline("phone"), false);
     const bad = [
       ["hidden"], ["foreground", "two/segments"], ["background", null],
       ["foreground", undefined, -1], ["background", undefined, 1.25],
     ];
-    for (const a of bad) {
-      expect(() => h.runtime.onClientPresence(s1, a[0], a[1], a[2])).toThrowError(expect.objectContaining({ code: "invalid_presence", status: 400 }));
-    }
+    for (const a of bad) thr(() => h.runtime.onClientPresence(s1, a[0], a[1], a[2]), oc({ code: "invalid_presence", status: 400 }));
   });
 
   it("routes main categories with blinded IDs, volatile cache, preview/health redaction, and 4096B truncation", async () => {
@@ -160,35 +167,35 @@ describe("Hub push routing", () => {
       await h.flush();
     }
     const sent = h.alerts();
-    expect([sent.map((p) => p.wire.badge), sent.map((p) => p.wire.urgent)]).toEqual([[98, 99, 99, 99], [false, true, false, true]]);
+    eq([sent.map((p) => p.wire.badge), sent.map((p) => p.wire.urgent)], [[98, 99, 99, 99], [false, true, false, true]]);
     const key = e2eeKey("phone");
     for (const { wire, inner } of sent) {
-      expect(inner).toMatchObject({ dst: { kind: "topic", topicId: "design", hubId: "studio" }, t: "Studio agent", st: "Design [hidden]" });
-      expect([wire.collapseIdHash, inner.b.includes("Reply")]).toEqual([blindId("hub", "notice-" + inner.kind, key), false]);
+      mo(inner, { dst: { kind: "topic", topicId: "design", hubId: "studio" }, t: "Studio agent", st: "Design [hidden]" });
+      eq([wire.collapseIdHash, inner.b.includes("Reply")], [blindId("hub", "notice-" + inner.kind, key), false]);
     }
-    expect(h.onPersist).not.toHaveBeenCalled();
+    is(h.onPersist.mock.calls.length, 0);
     const cache = JSON.parse(fs.readFileSync(path.join(h.stateDir, "cache/apns-runtime-state.json"), "utf8"));
-    expect(cache.devices.phone).toMatchObject({ pendingBadgeCount: 99, lastSuccessAt: epoch });
-    expect(fs.readFileSync(path.join(h.stateDir, "apns-devices.json"), "utf8")).not.toMatch(/pendingBadgeCount|lastSuccessAt|consecutiveBadTokenErrors/);
+    mo(cache.devices.phone, { pendingBadgeCount: 99, lastSuccessAt: epoch });
+    is(/pendingBadgeCount|lastSuccessAt|consecutiveBadTokenErrors/.test(fs.readFileSync(path.join(h.stateDir, "apns-devices.json"), "utf8")), false);
 
     await h.store.saveConfig({ contentPreview: "none" });
     await h.send();
-    expect(h.alerts().at(-1)?.inner).toMatchObject({ t: "Kulo", b: "You have a new notification." });
+    mo(h.alerts().at(-1)?.inner, { t: "Kulo", b: "You have a new notification." });
     await h.store.saveConfig({ contentPreview: "full" });
     await h.send();
-    expect(h.alerts().at(-1)?.inner.b).toBe("Reply [hidden]");
+    is(h.alerts().at(-1)?.inner.b, "Reply [hidden]");
     await h.send({ summary: "Your heart rate was 74 BPM." });
-    expect(h.alerts().at(-1)?.inner).toMatchObject({ t: "Kulo", b: "You have a new notification." });
+    mo(h.alerts().at(-1)?.inner, { t: "Kulo", b: "You have a new notification." });
     const tool = { id: "call-1", name: "kulo_apple_health", argsSummary: "summary", result: { text: "61.73", isError: false } };
     h.events.onTopicView("design", [{ id: 1, role: "assistant", text: "", toolCalls: [tool] }], { busy: false, queuedCount: 0, activeTools: [] });
     h.notify({ topicTitle: "61.73", summary: "Your result was 61.73." });
     h.cards(mkTicket("private-task", "blocked", { title: "61.73", originTopicId: "design" }));
     await h.flush();
-    expect(JSON.stringify(h.alerts().slice(-2).map((a) => a.inner))).not.toContain("61.73");
+    noHas(h.alerts().slice(-2).map((a) => a.inner), "61.73");
     await h.send({ topicId: "other", summary: "📱界".repeat(2500) });
     const last = h.alerts().at(-1)!;
-    expect(Buffer.byteLength(JSON.stringify(buildRelayOuterApnsPayload(last.wire, last.wire.enc)))).toBeLessThanOrEqual(4096);
-    expect(last.inner.b.endsWith("…")).toBe(true);
+    is(Buffer.byteLength(JSON.stringify(buildRelayOuterApnsPayload(last.wire, last.wire.enc))) <= 4096, true);
+    is(last.inner.b.endsWith("…"), true);
   });
 
   it("honors fence/pairing/toggle/mute/freshness, natural-language health, and reload failure isolation", async () => {
@@ -208,19 +215,19 @@ describe("Hub push routing", () => {
     await h.register("phone", { mutedCategories: [] });
     h.regIds.delete("phone");
     await h.send();
-    expect(h.reqs()).toHaveLength(0);
+    is(h.reqs().length, 0);
     h.regIds.add("phone");
     await h.store.saveConfig({ contentPreview: "full" });
     h.events.onTopics([mkTopic("design", { title: "Deployment steps", lastMessagePreview: "The next step is a rebuild." })]);
     await h.send({ summary: "The next step is a rebuild. Review the deployment steps." });
-    expect(h.alerts().at(-1)?.inner.b).toBe("The next step is a rebuild. Review the deployment steps.");
+    is(h.alerts().at(-1)?.inner.b, "The next step is a rebuild. Review the deployment steps.");
     const samples = [
       "Your weight today is 72.4 kg and your oxygen saturation is 96%.", "You walked 12,340 steps.",
       "Steps: 16,000", "Resting pulse was 68.", "你的呼吸率是每分钟 16 次", "Your standing minutes averaged 21.",
     ];
     for (const summary of samples) h.notify({ summary });
     await h.flush();
-    for (const a of h.alerts().slice(1)) expect(a.inner).toMatchObject({ t: "Kulo", b: "You have a new notification." });
+    for (const a of h.alerts().slice(1)) mo(a.inner, { t: "Kulo", b: "You have a new notification." });
 
     const cfgFile = path.join(h.stateDir, "apns-config.json");
     const saved = fs.readFileSync(cfgFile);
@@ -228,22 +235,22 @@ describe("Hub push routing", () => {
     try {
       fs.writeFileSync(cfgFile, "{bad input");
       const failing = h.runtime.reloadFromDisk();
-      expect(h.runtime.ready).toBe(failing);
+      is(h.runtime.ready, failing);
       await nextTurn();
-      await expect(failing).rejects.toThrow();
-      expect(warn).toHaveBeenCalledWith("APNs state could not be loaded.");
+      await rej(failing);
+      eq(warn.mock.calls, [["APNs state could not be loaded."]]);
       fs.writeFileSync(cfgFile, saved);
-      expect(h.runtime.reloadFromDisk()).toBe(h.runtime.ready);
+      is(h.runtime.reloadFromDisk(), h.runtime.ready);
       await h.runtime.ready;
-      expect((await h.runtime.sendTestPush({})).results[0]?.ok).toBe(true);
+      is((await h.runtime.sendTestPush({})).results[0]?.ok, true);
     } finally {
       warn.mockRestore();
     }
     const n = h.reqs().length;
     await h.runtime.onDeviceRemoved("phone");
-    expect(h.store.getDevice("phone")).toBeUndefined();
+    is(h.store.getDevice("phone"), undefined);
     await h.send();
-    expect(h.reqs()).toHaveLength(n);
+    is(h.reqs().length, n);
   });
 
   it("seeds startup state, deduplicates situations, emits task alerts, and throttles badge sync hints", async () => {
@@ -257,16 +264,16 @@ describe("Hub push routing", () => {
     h.cards(mkTicket("task", "waiting", { waiting: { since: epoch, reason: "user", detail: "private-placeholder" } }));
     h.cards(mkTicket("task", "failed", { recovery: { state: "recovering", attempts: 1, startedAt: epoch, deadlineAt: epoch + 100 } }));
     await h.flush();
-    expect(h.alerts().map((a) => a.inner.kind)).toEqual(["assistant_alert", "ticket_attention"]);
-    expect(h.alerts()[1]?.inner).toMatchObject({ dst: { kind: "task", ticketId: "task", hubId: "studio" } });
-    expect(h.alerts()[1]?.wire.collapseIdHash).toBe(blindId("blocked", "task", e2eeKey("phone")));
+    eq(h.alerts().map((a) => a.inner.kind), ["assistant_alert", "ticket_attention"]);
+    mo(h.alerts()[1]?.inner, { dst: { kind: "task", ticketId: "task", hubId: "studio" } });
+    is(h.alerts()[1]?.wire.collapseIdHash, blindId("blocked", "task", e2eeKey("phone")));
     h.clock.now += 300_001;
     h.events.onTopics([mkTopic("fresh", { origin: "proactive", situationId: "release", createdAt: h.clock.now })]);
     await h.flush();
     h.cards(mkTicket("task", "failed", { updatedAt: h.clock.now, recovery: { state: "exhausted", attempts: 2, startedAt: epoch, deadlineAt: epoch + 100 } }));
     await h.flush();
-    expect(h.alerts().slice(2).map((a) => a.inner.kind)).toEqual(["proactive_topic", "ticket_failed"]);
-    expect(h.alerts()[2]?.inner).toMatchObject({ dst: { topicId: "fresh" } });
+    eq(h.alerts().slice(2).map((a) => a.inner.kind), ["proactive_topic", "ticket_failed"]);
+    mo(h.alerts()[2]?.inner, { dst: { topicId: "fresh" } });
     const gen = h.store.credentialGeneration;
     h.clock.topicList = [mkTopic("replicated", { origin: "proactive" })];
     h.clock.ticketBoard = [mkTicket("replicated-task", "blocked")];
@@ -274,7 +281,7 @@ describe("Hub push routing", () => {
     h.events.onTopics(h.clock.topicList);
     h.cards(...h.clock.ticketBoard);
     await h.flush();
-    expect([h.store.credentialGeneration > gen, h.alerts().length]).toEqual([true, 4]);
+    eq([h.store.credentialGeneration > gen, h.alerts().length], [true, 4]);
 
     const b = await rtHarness({ sharesBadgeOwner: (s, t) => s === "phone" && t === "tablet" });
     await b.register("tablet");
@@ -282,19 +289,20 @@ describe("Hub push routing", () => {
     await b.send();
     b.runtime.onSocketOpen(ws, "phone", "foreground");
     b.runtime.onClientPresence(ws, "foreground");
-    await vi.waitFor(() => expect(b.reqs().filter((r) => r.pushType === "e2ee_background")).toHaveLength(1));
+    const bgCount = () => b.reqs().filter((r) => r.pushType === "e2ee_background").length;
+    await vi.waitFor(() => is(bgCount(), 1));
     const hint = b.reqs().at(-1)!;
-    expect([hint.relayToken, b.open(hint)]).toEqual([grant("tablet").relayToken, { kind: "sync_hint", badge: 0 }]);
+    eq([hint.relayToken, b.open(hint)], [grant("tablet").relayToken, { kind: "sync_hint", badge: 0 }]);
     b.runtime.onClientPresence(ws, "background");
     await b.send();
     b.runtime.onClientPresence(ws, "foreground");
     await nextTurn();
-    expect(b.reqs().filter((r) => r.pushType === "e2ee_background")).toHaveLength(1);
+    is(bgCount(), 1);
     b.clock.now += 60_000;
     b.runtime.onClientPresence(ws, "background");
     await b.send();
     b.runtime.onClientPresence(ws, "foreground");
-    await vi.waitFor(() => expect(b.reqs().filter((r) => r.pushType === "e2ee_background")).toHaveLength(2));
+    await vi.waitFor(() => is(bgCount(), 2));
   });
 
   it.each([["unknown", undefined], ["different", () => false]] as const)("clears only opener when badge owner is %s", async (_l, sharesBadgeOwner) => {
@@ -305,7 +313,7 @@ describe("Hub push routing", () => {
     h.runtime.onSocketOpen(ws, "phone");
     h.runtime.onClientPresence(ws, "foreground");
     await nextTurn();
-    expect([h.reqs().filter((r) => r.pushType === "e2ee_background").length, h.badge("phone"), h.badge("tablet")]).toEqual([0, 0, 1]);
+    eq([h.reqs().filter((r) => r.pushType === "e2ee_background").length, h.badge("phone"), h.badge("tablet")], [0, 0, 1]);
   });
 });
 
@@ -317,18 +325,18 @@ describe("iPhone and Apple Watch notification routing", () => {
     else h.mobilePresence.report("phone", { presence: "foreground" });
     h.notify();
     await h.send({ breakthroughForeground: true });
-    expect(h.toks()).toEqual([grant("phone").relayToken]);
+    eq(h.toks(), [grant("phone").relayToken]);
     h.relaySender.send.mockClear();
     h.mobilePresence.report("watch", { presence: "background", transportRoute: "public", detachedDirect: true });
     h.clock.now += 14_999;
     await h.send();
-    expect(h.reqs()).toHaveLength(0);
+    is(h.reqs().length, 0);
     await h.send({ breakthroughForeground: true });
-    expect(h.toks().sort()).toEqual([grant("phone").relayToken, grant("watch").relayToken].sort());
+    eq(h.toks().sort(), [grant("phone").relayToken, grant("watch").relayToken].sort());
     h.relaySender.send.mockClear();
     h.clock.now++;
     await h.send();
-    expect(h.reqs()).toHaveLength(2);
+    is(h.reqs().length, 2);
   });
 
   it.each(["background", "locked"])("mirrors nearby Watch to iPhone when phone is %s", async (st) => {
@@ -340,38 +348,37 @@ describe("iPhone and Apple Watch notification routing", () => {
     h.cards(mkTicket("blocked", "blocked"), mkTicket("waiting", "waiting", { waiting: { since: epoch, reason: "user" } }));
     h.events.onTopics([mkTopic("new", { origin: "proactive" })]);
     await h.flush();
-    expect(h.toks()).toEqual(Array(4).fill(grant("phone").relayToken));
+    eq(h.toks(), Array(4).fill(grant("phone").relayToken));
     const k = e2eeKey("phone");
     const sent = h.alerts().map(({ wire }) => [wire.collapseIdHash, wire.category]);
-    expect(sent).toHaveLength(4);
-    expect(sent).toEqual(expect.arrayContaining([
+    is(sent.length, 4);
+    eq(sent, ac([
       [blindId("hub", "release-reply", k), "KULO_HUB_NOTIFICATION"],
       [blindId("blocked", "blocked", k), "KULO_TICKET_ATTENTION"],
       [blindId("blocked", "waiting", k), "KULO_TICKET_ATTENTION"],
-      [blindId("hub", "proactive.new", k), "KULO_PROACTIVE_PUSH"],
-    ]));
+      [blindId("hub", "proactive.new", k), "KULO_PROACTIVE_PUSH"] ]));
   });
 
   it("handles detached Watch retry/expiry, grantless phone fallback, identity reload, and companion read sync", async () => {
     const h = await rtHarness();
-    expect(await h.regWatch()).toMatchObject({ bundleIdMatches: true, apnsReady: true, activeRoute: "pushRelay" });
+    mo(await h.regWatch(), { bundleIdMatches: true, apnsReady: true, activeRoute: "pushRelay" });
     const detach = () => h.mobilePresence.report("watch", { presence: "background", detachedDirect: true, transportRoute: "public" });
     detach();
     await h.send({ dedupeKey: "same-on-both" });
-    expect(h.toks().sort()).toEqual([grant("phone").relayToken, grant("watch").relayToken].sort());
+    eq(h.toks().sort(), [grant("phone").relayToken, grant("watch").relayToken].sort());
     const wRetry = h.inputs().find((i) => i.request.relayToken === grant("watch").relayToken)!.shouldSend!;
-    expect(wRetry()).toBe(true);
+    is(wRetry(), true);
     h.mobilePresence.report("phone", { watchLinkState: { watchDeviceId: "watch", reachable: true } });
-    expect(wRetry()).toBe(false);
+    is(wRetry(), false);
     h.relaySender.send.mockClear();
     await h.send();
-    expect(h.toks()).toEqual([grant("phone").relayToken]);
+    eq(h.toks(), [grant("phone").relayToken]);
     h.clock.now++;
     detach();
     h.clock.now += 120_001;
     h.relaySender.send.mockClear();
     await h.send();
-    expect(h.toks()).toEqual([grant("phone").relayToken]);
+    eq(h.toks(), [grant("phone").relayToken]);
 
     const devFile = path.join(h.stateDir, "apns-devices.json");
     const leg = readJson<any>(devFile);
@@ -379,31 +386,31 @@ describe("iPhone and Apple Watch notification routing", () => {
     leg.devices.watch.companionDeviceId = "tablet";
     writeJson(devFile, leg);
     await h.runtime.reloadFromDisk();
-    expect(h.store.getDevice("phone")).toMatchObject({ platform: "ios" });
-    expect(h.store.getDevice("watch")).toMatchObject({ platform: "watchos", companionDeviceId: "phone" });
+    mo(h.store.getDevice("phone"), { platform: "ios" });
+    mo(h.store.getDevice("watch"), { platform: "watchos", companionDeviceId: "phone" });
     h.ids.set("watch", { platform: "watchos" });
     h.runtime.onSocketOpen({ readyState: 1 }, "phone", "foreground");
     h.relaySender.send.mockClear();
     await h.send();
-    expect([h.toks(), h.store.getDevice("watch")?.companionDeviceId]).toEqual([[grant("watch").relayToken], undefined]);
+    eq([h.toks(), h.store.getDevice("watch")?.companionDeviceId], [[grant("watch").relayToken], undefined]);
 
     const f2 = await rtHarness();
     await f2.regWatch();
     await f2.store.removeDevice("phone");
     f2.mobilePresence.report("phone", { presence: "foreground" });
     await f2.send();
-    expect(f2.reqs()).toHaveLength(0);
+    is(f2.reqs().length, 0);
     f2.mobilePresence.report("phone", { presence: "background" });
     await f2.send();
     await f2.store.registerDevice("phone", { apnsToken: stdTok, bundleId: "io.kulo.app", environment: "sandbox" }, { protocolVersion: 2 });
     await f2.send();
-    expect(f2.toks()).toEqual([grant("watch").relayToken, grant("watch").relayToken]);
+    eq(f2.toks(), [grant("watch").relayToken, grant("watch").relayToken]);
     f2.relaySender.send.mockClear();
     await f2.register("watch", { apnsToken: watchTok, bundleId: watchBundle, mutedCategories: ["reply_completed"] });
     f2.notify();
     f2.mobilePresence.report("watch", { presence: "foreground", visibleTopicId: "design" });
     await f2.send({ kind: "run_failed" });
-    expect(f2.reqs()).toHaveLength(0);
+    is(f2.reqs().length, 0);
 
     const c = await rtHarness();
     await c.regWatch();
@@ -419,24 +426,23 @@ describe("iPhone and Apple Watch notification routing", () => {
       const inner = c.open(w);
       return [w.pushType, w.relayToken, inner.kind === "sync_hint" ? inner.clearedTopicId : ""];
     });
-    expect(hints.sort()).toEqual([
+    eq(hints.sort(), [
       ["e2ee_background", grant("phone").relayToken, "first"],
       ["e2ee_background", grant("phone").relayToken, "second"],
       ["e2ee_background", grant("second-watch").relayToken, "first"],
-      ["e2ee_background", grant("second-watch").relayToken, "second"],
-    ].sort());
+      ["e2ee_background", grant("second-watch").relayToken, "second"] ].sort());
     const sib = c.inputs().find((i) => i.request.relayToken === grant("second-watch").relayToken)!;
-    expect(sib.shouldSend?.()).toBe(true);
+    is(sib.shouldSend?.(), true);
     c.ids.set("second-watch", { platform: "watchos", companionDeviceId: "tablet" });
-    expect(sib.shouldSend?.()).toBe(false);
+    is(sib.shouldSend?.(), false);
     await c.store.removeDevice("phone");
     c.relaySender.send.mockClear();
     c.clock.now++;
     await read("phone", { first: c.clock.now });
-    expect(c.toks()).toEqual([grant("watch").relayToken]);
+    eq(c.toks(), [grant("watch").relayToken]);
     c.relaySender.send.mockClear();
     await c.send({ topicId: "first", createdAt: epoch });
-    expect([c.toks(), c.alerts()[0]?.wire.badge]).toEqual([[grant("tablet").relayToken], 1]);
+    eq([c.toks(), c.alerts()[0]?.wire.badge], [[grant("tablet").relayToken], 1]);
 
     const c2 = await rtHarness();
     await c2.regWatch();
@@ -453,8 +459,8 @@ describe("iPhone and Apple Watch notification routing", () => {
     const { advancedTopicIds } = c2.mobilePresence.report("phone", { topicReadAt: cursors });
     const reading = c2.runtime.onTopicsRead("phone", advancedTopicIds);
     c2.notify({ topicId: "unread" });
-    await vi.waitFor(() => expect(c2.reqs()).toHaveLength(2));
-    expect(c2.alerts()[0]?.inner.dst).toMatchObject({ topicId: "unread" });
+    await vi.waitFor(() => is(c2.reqs().length, 2));
+    mo(c2.alerts()[0]?.inner.dst, { topicId: "unread" });
     firstHint.resolve({ ok: true, status: 200 });
     await Promise.all([reading, c2.flush()]);
     const cleared = c2.reqs().flatMap((w) => {
@@ -462,7 +468,7 @@ describe("iPhone and Apple Watch notification routing", () => {
       const inner = c2.open(w);
       return inner.kind === "sync_hint" && inner.clearedTopicId ? [inner.clearedTopicId] : [];
     });
-    expect(cleared).toEqual(Object.keys(cursors));
+    eq(cleared, Object.keys(cursors));
   });
 });
 
@@ -472,17 +478,17 @@ describe("APNs fencing, queue bounds, and store promotion", () => {
     const old = createDeferred<ApnsRelaySendResult>();
     f.relaySender.send.mockImplementationOnce(() => old.promise);
     const oldPush = f.runtime.sendTestPush({});
-    await vi.waitFor(() => expect(f.inputs()).toHaveLength(1));
+    await vi.waitFor(() => is(f.inputs().length, 1));
     const first = f.inputs()[0]!;
     f.clock.barrier = true;
-    expect(first.shouldSend?.()).toBe(false);
+    is(first.shouldSend?.(), false);
     f.clock.barrier = false;
-    expect(first.shouldSend?.()).toBe(true);
+    is(first.shouldSend?.(), true);
     await f.store.saveConfig({ contentPreview: "none" });
-    expect(first.shouldSend?.()).toBe(false);
+    is(first.shouldSend?.(), false);
     old.resolve({ ok: false, status: 503, reason: "ServiceUnavailable" });
     await oldPush;
-    expect(f.store.getDeviceState("phone").lastErrorCode).toBeUndefined();
+    is(f.store.getDeviceState("phone").lastErrorCode, undefined);
 
     const q = await rtHarness();
     let inflight = 0;
@@ -499,21 +505,20 @@ describe("APNs fencing, queue bounds, and store promotion", () => {
     q.notify();
     for (let i = 0; i < 65; i++) q.notify({ id: "queued-" + i });
     q.notify({ id: "queued-64", summary: "newest copy" });
-    await vi.waitFor(() => expect(q.reqs()).toHaveLength(2));
-    expect(q.badge()).toBe(2);
+    await vi.waitFor(() => is(q.reqs().length, 2));
+    is(q.badge(), 2);
     rel.resolve();
     await q.flush();
     const k = e2eeKey("phone");
-    expect([peak, q.reqs().length, q.badge(), q.alerts().at(-1)?.inner.b]).toEqual([2, 66, 66, "newest copy"]);
-    expect(q.alerts().some((a) => a.wire.collapseIdHash === blindId("hub", "queued-0", k))).toBe(false);
-    expect(q.alerts().filter((a) => a.wire.collapseIdHash === blindId("hub", "queued-64", k))).toHaveLength(1);
+    eq([peak, q.reqs().length, q.badge(), q.alerts().at(-1)?.inner.b], [2, 66, 66, "newest copy"]);
+    is(q.alerts().some((a) => a.wire.collapseIdHash === blindId("hub", "queued-0", k)), false);
+    is(q.alerts().filter((a) => a.wire.collapseIdHash === blindId("hub", "queued-64", k)).length, 1);
 
     const pDir = useTempDir("kulo-apns-prom-");
     const sDir = useTempDir("kulo-apns-stby-");
     const mkOpts = (stateDir: string, onPersist: () => void) => ({
       stateDir, onPersist, env: {}, devices: { isMobilePrincipal: (id: string) => id === "phone" },
-      connectionManager: { localVault: testVault(stateDir), rememberSecrets: () => {} },
-    });
+      connectionManager: { localVault: testVault(stateDir), rememberSecrets: () => {} } });
     const prim = new ApnsStore(mkOpts(pDir, vi.fn()));
     await prim.ready;
     prim.registerDevice("phone", regFix);
@@ -527,14 +532,17 @@ describe("APNs fencing, queue bounds, and store promotion", () => {
     repl();
     await stby.reloadFromDisk();
     const st = stby.getDeviceState("phone");
-    expect([st.pendingBadgeCount, st.consecutiveBadTokenErrors, st.lastErrorAt, st.lastErrorCode, st.lastSuccessAt]).toEqual([5, 0, undefined, undefined, undefined]);
-    expect(dirty).not.toHaveBeenCalled();
+    eq([st.pendingBadgeCount, st.consecutiveBadTokenErrors, st.lastErrorAt, st.lastErrorCode, st.lastSuccessAt], [5, 0, undefined, undefined, undefined]);
+    is(dirty.mock.calls.length, 0);
 
     const rDir = useTempDir("kulo-apns-rec-");
     const lv = testVault(rDir);
     const paired = new Set(["a", "b"]);
     const onPersist = vi.fn();
-    const rOpts = { stateDir: rDir, connectionManager: { localVault: lv, rememberSecrets: vi.fn() }, onPersist, devices: { isMobilePrincipal: (id: string) => paired.has(id) } };
+    const rOpts = {
+      stateDir: rDir, onPersist, devices: { isMobilePrincipal: (id: string) => paired.has(id) },
+      connectionManager: { localVault: lv, rememberSecrets: vi.fn() },
+    };
     const store = new ApnsStore(rOpts);
     await store.ready;
     await store.saveConfig({ pushRelayEnabled: true });
@@ -542,25 +550,25 @@ describe("APNs fencing, queue bounds, and store promotion", () => {
     await store.registerDevice("b", { ...regFix, apnsToken: randomBytes(32).toString("hex"), pushRelay: grant("b"), e2ee: e2eeKey("b") }, { protocolVersion: 2 });
     onPersist.mockClear();
     store.updateDeviceState("a", { pendingBadgeCount: 3, consecutiveBadTokenErrors: 1, lastSuccessAt: Date.now() });
-    expect(fs.statSync(path.join(rDir, "cache", "apns-runtime-state.json")).mode & 0o777).toBe(0o600);
-    expect(onPersist).not.toHaveBeenCalled();
-    expect(fs.readFileSync(path.join(rDir, "apns-devices.json"), "utf8")).not.toMatch(/pendingBadgeCount|consecutiveBadTokenErrors|lastSuccessAt/);
+    is(fs.statSync(path.join(rDir, "cache", "apns-runtime-state.json")).mode & 0o777, 0o600);
+    is(onPersist.mock.calls.length, 0);
+    is(/pendingBadgeCount|consecutiveBadTokenErrors|lastSuccessAt/.test(fs.readFileSync(path.join(rDir, "apns-devices.json"), "utf8")), false);
     paired.delete("b");
     const promoted = new ApnsStore(rOpts);
     await promoted.ready;
-    expect(promoted.listDevices().map((d) => d.deviceId)).toEqual(["a"]);
+    eq(promoted.listDevices().map((d) => d.deviceId), ["a"]);
     const oldGen = store.credentialGeneration;
     await store.reloadFromDisk();
-    expect([store.credentialGeneration > oldGen, store.getDevice("a")?.tokenGeneration, store.getDeviceState("a").pendingBadgeCount]).toEqual([true, a.tokenGeneration, 3]);
+    eq([store.credentialGeneration > oldGen, store.getDevice("a")?.tokenGeneration, store.getDeviceState("a").pendingBadgeCount], [true, a.tokenGeneration, 3]);
     vi.spyOn(lv, "ready").mockResolvedValue({ available: false, error: "connection_vault_locked" });
     await store.reloadFromDisk();
-    expect(store.getConfigView(false)).toMatchObject({ vaultAvailable: false, vaultError: "connection_vault_locked" });
+    mo(store.getConfigView(false), { vaultAvailable: false, vaultError: "connection_vault_locked" });
   });
 });
 
 async function jsonRes<T = Record<string, unknown>>(pending: Promise<Response>, expected = 200): Promise<T> {
   const res = await pending;
-  expect(res.headers.get("cache-control")).toContain("no-store");
+  has(res.headers.get("cache-control"), "no-store");
   const data = (await res.json()) as T & { code?: string };
   expect(res.status, data.code).toBe(expected);
   return data;
@@ -633,7 +641,7 @@ describe("APNs HTTP routes", () => {
       await jsonRes(push("status", "GET", undefined, tok), 401);
       await jsonRes(push("register", "POST", regFix, tok, { "x-real-ip": "192.0.2.2" }), 401);
     }
-    expect(await jsonRes(push("register", "POST", regFix, phone.clientToken), 403)).toMatchObject({ code: "mobile_tls_required" });
+    mo(await jsonRes(push("register", "POST", regFix, phone.clientToken), 403), { code: "mobile_tls_required" });
     const rejected: Array<[Promise<Response>, number]> = [
       [push("status?token=" + phone.clientToken, "GET", undefined, "", connH()), 403],
       [mob(phone, "status?token=unused"), 403], [mob(phone, "status", "GET", undefined, { "x-real-ip": "192.0.2.5" }), 403],
@@ -650,14 +658,14 @@ describe("APNs HTTP routes", () => {
     for (const [p, code] of rejected) await jsonRes(p, code);
     for (const m of ["GET", "PUT"]) {
       const b = m === "PUT" ? { pushRelayEnabled: false } : undefined;
-      expect(await jsonRes(mob(phone, "config", m, b), 403)).toMatchObject({ code: "device_owner_control_required" });
-      expect(await jsonRes(push("config", m, b, cToks.ssh), 403)).toMatchObject({ code: "device_owner_control_required" });
+      mo(await jsonRes(mob(phone, "config", m, b), 403), { code: "device_owner_control_required" });
+      mo(await jsonRes(push("config", m, b, cToks.ssh), 403), { code: "device_owner_control_required" });
       await jsonRes(push("config?token=" + HUB_TEST_ADMIN_TOKEN, m, b, ""), 403);
       await jsonRes(push("config?token=unused", m, b), 403);
     }
     const sshRoutes = [["status", "GET"], ["test", "POST", {}], ["register", "POST", regFix], ["register", "DELETE"], ["live-activity", "POST", {}], ["live-activity/ticket", "DELETE"]] as const;
     for (const [r, m, b] of sshRoutes) await jsonRes(push(r, m, b, cToks.ssh, connH()), 403);
-    expect(await jsonRes(push("config", "GET", undefined, cToks.desktop))).toMatchObject({
+    mo(await jsonRes(push("config", "GET", undefined, cToks.desktop)), {
       canManageApnsCredentials: true, contentPreview: "title", vaultAvailable: true, pushRelayEnabled: false, relayPolicy: { enabled: false }, registeredDevices: [],
     });
     const badCfg = [
@@ -665,16 +673,16 @@ describe("APNs HTTP routes", () => {
       { privateKeyPem: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----" },
       { proxyUrl: "http://proxy.example.test:3128" }, { contentPreview: "invalid" },
     ];
-    for (const b of badCfg) expect(await jsonRes(push("config", "PUT", b), 400)).toMatchObject({ code: "invalid_apns_request" });
+    for (const b of badCfg) mo(await jsonRes(push("config", "PUT", b), 400), { code: "invalid_apns_request" });
     const saved = ApnsPushConfigViewSchema.parse(await jsonRes(push("config", "PUT", { pushRelayEnabled: true, contentPreview: "full" })));
-    expect(saved).toMatchObject({ pushRelayEnabled: true, relayPolicy: { enabled: true, origin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN }, contentPreview: "full", vaultAvailable: true });
+    mo(saved, { pushRelayEnabled: true, relayPolicy: { enabled: true, origin: KULO_OFFICIAL_PUSH_RELAY_ORIGIN }, contentPreview: "full", vaultAvailable: true });
     const cPath = path.join(fx.stateDir, "apns-config.json");
     const rPath = path.join(fx.stateDir, "push-relay.json");
-    expect([fs.statSync(cPath).mode & 0o777, fs.statSync(rPath).mode & 0o777]).toEqual([0o600, 0o600]);
-    expect(JSON.parse(fs.readFileSync(cPath, "utf8"))).toMatchObject({ version: 1, contentPreview: "full" });
-    expect(JSON.parse(fs.readFileSync(rPath, "utf8"))).toMatchObject({ version: 1, enabled: true });
+    eq([fs.statSync(cPath).mode & 0o777, fs.statSync(rPath).mode & 0o777], [0o600, 0o600]);
+    mo(JSON.parse(fs.readFileSync(cPath, "utf8")), { version: 1, contentPreview: "full" });
+    mo(JSON.parse(fs.readFileSync(rPath, "utf8")), { version: 1, enabled: true });
     const off = ApnsPushConfigViewSchema.parse(await jsonRes(push("config", "PUT", { pushRelayEnabled: false })));
-    expect(off).toMatchObject({ pushRelayEnabled: false, relayPolicy: { enabled: false }, contentPreview: "full" });
+    mo(off, { pushRelayEnabled: false, relayPolicy: { enabled: false }, contentPreview: "full" });
   });
 
   it("scopes registrations, evicts activities, purges unpairs, enforces test rate limits, and binds Watch", async () => {
@@ -686,48 +694,48 @@ describe("APNs HTTP routes", () => {
     const gB = grant("pd", 1, Date.now() + 90 * dayMs);
     const kB = e2eeKey("pd");
     const regA = await jsonRes(mob(a, "register", "POST", { ...regFix, pushRelay: gA, e2ee: kA }, v2Hdr));
-    expect(regA).toMatchObject({ registered: true, deviceId: a.deviceId, apnsReady: true, activeRoute: "pushRelay" });
-    expect(await jsonRes(mob(a, "status", "GET", undefined, v2Hdr))).toMatchObject({ apnsReady: true, directReady: false, activeRoute: "pushRelay", deviceRegistered: true });
-    expect(await jsonRes(mob(b, "status", "GET", undefined, v2Hdr))).toMatchObject({ deviceRegistered: false });
+    mo(regA, { registered: true, deviceId: a.deviceId, apnsReady: true, activeRoute: "pushRelay" });
+    mo(await jsonRes(mob(a, "status", "GET", undefined, v2Hdr)), { apnsReady: true, directReady: false, activeRoute: "pushRelay", deviceRegistered: true });
+    mo(await jsonRes(mob(b, "status", "GET", undefined, v2Hdr)), { deviceRegistered: false });
     await jsonRes(mob(b, "register", "POST", { ...regFix, pushRelay: gB, e2ee: kB }, v2Hdr));
-    expect(await jsonRes(mob(a, "status"))).toMatchObject({ deviceRegistered: false });
+    mo(await jsonRes(mob(a, "status")), { deviceRegistered: false });
     await jsonRes(mob(a, "register", "POST", { ...regFix, environment: "production", pushRelay: gA, e2ee: kA }, v2Hdr));
     const storePath = path.join(fx.stateDir, "apns-devices.json");
-    expect(fs.statSync(storePath).mode & 0o777).toBe(0o600);
+    is(fs.statSync(storePath).mode & 0o777, 0o600);
     const laTok = randomBytes(32).toString("hex");
     for (let i = 0; i < 9; i++) await jsonRes(mob(b, "live-activity", "POST", { ticketId: "ticket-" + i, activityId: "act-" + i, pushToken: laTok, environment: "sandbox" }));
     const stB = await jsonRes<MobilePushStatusView>(mob(b, "status", "GET", undefined, v2Hdr));
-    expect(stB).toMatchObject({ activeLiveActivityCount: 8, hasPushToStartToken: true, deviceRegistered: true });
-    expect(JSON.parse(fs.readFileSync(storePath, "utf8")).devices[b.deviceId].liveActivities).not.toHaveProperty("ticket-0");
+    mo(stB, { activeLiveActivityCount: 8, hasPushToStartToken: true, deviceRegistered: true });
+    is("ticket-0" in JSON.parse(fs.readFileSync(storePath, "utf8")).devices[b.deviceId].liveActivities, false);
     await jsonRes(mob(a, "live-activity/ticket-8", "DELETE"));
-    expect(await jsonRes(mob(b, "status"))).toMatchObject({ activeLiveActivityCount: 8 });
+    mo(await jsonRes(mob(b, "status")), { activeLiveActivityCount: 8 });
     await jsonRes(mob(b, "live-activity/ticket%2D8", "DELETE"));
     await jsonRes(mob(b, "live-activity/%2F", "DELETE"), 400);
-    expect(await jsonRes(mob(b, "status"))).toMatchObject({ activeLiveActivityCount: 7 });
+    mo(await jsonRes(mob(b, "status")), { activeLiveActivityCount: 7 });
     const view = ApnsPushConfigViewSchema.parse(await jsonRes(push("config")));
-    expect(view.registeredDevices.find((d) => d.deviceId === b.deviceId)).toMatchObject({
+    mo(view.registeredDevices.find((d) => d.deviceId === b.deviceId), {
       deviceName: "iPad", tokenPrefix: regFix.apnsToken.slice(0, 8) + "…", activeLiveActivityCount: 7, route: "pushRelay", e2eeStatus: "ready",
     });
     for (const s of [regFix.apnsToken, regFix.pushToStartToken!, laTok, gA.relayToken, gB.relayToken, kA.pushKeyB64Url, kB.pushKeyB64Url]) {
-      expect(JSON.stringify([stB, view]).includes(s)).toBe(false);
+      noHas([stB, view], s);
     }
 
     let now = Date.now();
     const dSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
     try {
       await jsonRes(push("config", "PUT", { pushRelayEnabled: false }));
-      expect(await jsonRes(mob(a, "test", "POST", {}), 409)).toMatchObject({ code: "apns_not_configured" });
-      expect(await jsonRes(push("test", "POST", {}), 409)).toMatchObject({ code: "apns_not_configured" });
+      mo(await jsonRes(mob(a, "test", "POST", {}), 409), { code: "apns_not_configured" });
+      mo(await jsonRes(push("test", "POST", {}), 409), { code: "apns_not_configured" });
       await jsonRes(push("config", "PUT", { pushRelayEnabled: true }));
       await jsonRes(mob(a, "test", "POST", {}), 429);
       now += 10_000;
       const selfRes = await jsonRes<ApnsTestPushResponse>(mob(a, "test", "POST", { deviceId: b.deviceId }));
-      expect(selfRes.results.map((v) => v.deviceId)).toEqual([a.deviceId]);
-      expect(delivered.mock.calls[0]![0].request.relayToken === gA.relayToken).toBe(true);
-      expect(await jsonRes(mob(a, "test", "POST", {}), 429)).toMatchObject({ code: "push_test_rate_limited" });
+      eq(selfRes.results.map((v) => v.deviceId), [a.deviceId]);
+      is(delivered.mock.calls[0]![0].request.relayToken, gA.relayToken);
+      mo(await jsonRes(mob(a, "test", "POST", {}), 429), { code: "push_test_rate_limited" });
       await jsonRes(mob(b, "test", "POST", {}));
       const allRes = await jsonRes<ApnsTestPushResponse>(push("test", "POST", {}));
-      expect(allRes.results.map((v) => v.deviceId).sort()).toEqual([a.deviceId, b.deviceId].sort());
+      eq(allRes.results.map((v) => v.deviceId).sort(), [a.deviceId, b.deviceId].sort());
       now += 10_000;
       await jsonRes(mob(a, "test", "POST", {}));
     } finally {
@@ -735,10 +743,10 @@ describe("APNs HTTP routes", () => {
     }
 
     await jsonRes(req("/api/devices/" + b.deviceId, "DELETE", { force: true }));
-    expect(Object.keys(JSON.parse(fs.readFileSync(storePath, "utf8")).devices)).toEqual([a.deviceId]);
+    eq(Object.keys(JSON.parse(fs.readFileSync(storePath, "utf8")).devices), [a.deviceId]);
     await jsonRes(mob(b, "status"), 401);
     await jsonRes(mob(a, "register", "DELETE"));
-    expect(await jsonRes(mob(a, "status"))).toMatchObject({ deviceRegistered: false, activeLiveActivityCount: 0, hasPushToStartToken: false });
+    mo(await jsonRes(mob(a, "status")), { deviceRegistered: false, activeLiveActivityCount: 0, hasPushToStartToken: false });
 
     const watch = await pair("Apple Watch", a);
     const wG = grant("wd", 1, Date.now() + 90 * dayMs);
@@ -746,33 +754,33 @@ describe("APNs HTTP routes", () => {
     const pReq = { environment: "sandbox", bundleId: "io.kulo.app", apnsToken: randomBytes(32).toString("hex"), pushRelay: gA, e2ee: kA };
     const wReq = { environment: "sandbox", bundleId: watchBundle, token: randomBytes(32).toString("hex"), pushRelay: wG, e2ee: wK };
     await jsonRes(mob(a, "register", "POST", pReq, v2Hdr));
-    expect(await jsonRes(mob(watch, "register", "POST", wReq, v2Hdr))).toMatchObject({ deviceId: watch.deviceId, bundleIdMatches: true, apnsReady: true, activeRoute: "pushRelay" });
-    expect(JSON.parse(fs.readFileSync(storePath, "utf8")).devices[watch.deviceId]).toMatchObject({ platform: "watchos", companionDeviceId: a.deviceId, bundleId: watchBundle });
+    mo(await jsonRes(mob(watch, "register", "POST", wReq, v2Hdr)), { deviceId: watch.deviceId, bundleIdMatches: true, apnsReady: true, activeRoute: "pushRelay" });
+    mo(JSON.parse(fs.readFileSync(storePath, "utf8")).devices[watch.deviceId], { platform: "watchos", companionDeviceId: a.deviceId, bundleId: watchBundle });
     const badIds = [
       [a, wReq], [a, { ...pReq, platform: "watchos" }], [a, { ...pReq, companionDeviceId: watch.deviceId }],
       [watch, { ...wReq, platform: "ios" }], [watch, { ...wReq, companionDeviceId: randomUUID() }], [watch, { ...wReq, bundleId: "io.kulo.app" }],
     ] as const;
-    for (const [peer, body] of badIds) expect(await jsonRes(mob(peer, "register", "POST", body, v2Hdr), 403)).toMatchObject({ code: "apns_device_identity_mismatch" });
+    for (const [peer, body] of badIds) mo(await jsonRes(mob(peer, "register", "POST", body, v2Hdr), 403), { code: "apns_device_identity_mismatch" });
     await jsonRes(mob(watch, "register", "POST", { ...wReq, apnsToken: wReq.token }, v2Hdr), 400);
-    expect(await jsonRes(mob(watch, "register", "POST", { ...wReq, platform: "watchos", companionDeviceId: a.deviceId }, v2Hdr))).toMatchObject({ activeRoute: "pushRelay" });
+    mo(await jsonRes(mob(watch, "register", "POST", { ...wReq, platform: "watchos", companionDeviceId: a.deviceId }, v2Hdr)), { activeRoute: "pushRelay" });
     delivered.mockClear();
     await jsonRes(mob(watch, "test", "POST", {}));
-    expect(delivered.mock.calls.map(([i]) => i.request.relayToken)).toEqual([wG.relayToken]);
+    eq(delivered.mock.calls.map(([i]) => i.request.relayToken), [wG.relayToken]);
     delivered.mockClear();
     const readAt = Date.now() - 10;
     for (const [src, cur] of [[a, readAt], [a, readAt], [watch, readAt + 1]] as const) {
       const r = await req("/api/mobile/presence", "POST", { topicReadAt: { design: cur } }, src.clientToken, connH());
-      expect(r.status).toBe(200);
+      is(r.status, 200);
     }
-    await vi.waitFor(() => expect(delivered.mock.calls.map(([i]) => i.request.relayToken)).toEqual([wG.relayToken, gA.relayToken]));
-    expect(openInner(delivered.mock.calls[0]![0].request, wK)).toEqual({ kind: "sync_hint", clearedTopicId: "design" });
-    expect(openInner(delivered.mock.calls[1]![0].request, kA)).toEqual({ kind: "sync_hint", clearedTopicId: "design" });
+    await vi.waitFor(() => eq(delivered.mock.calls.map(([i]) => i.request.relayToken), [wG.relayToken, gA.relayToken]));
+    eq(openInner(delivered.mock.calls[0]![0].request, wK), { kind: "sync_hint", clearedTopicId: "design" });
+    eq(openInner(delivered.mock.calls[1]![0].request, kA), { kind: "sync_hint", clearedTopicId: "design" });
   });
 
   it("fast-paths WS presence during snapshot/handover, requires loopback/TLS, and recovers locked vault", async () => {
     const phone = await pair("iPhone");
     await jsonRes(mob(phone, "register", "POST", regFix));
-    expect(await jsonRes(req("/api/mobile/info", "GET", undefined, "", connH()))).toMatchObject({ supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] });
+    mo(await jsonRes(req("/api/mobile/info", "GET", undefined, "", connH())), { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] });
     const views = vi.spyOn(ApnsStore.prototype, "getConfigView");
     const getView = () => jsonRes<ApnsPushConfigView>(push("config"));
     await getView();
@@ -784,8 +792,8 @@ describe("APNs HTTP routes", () => {
     const dial = (q = "") => connectWsClient<HubToClientMessage>(fx.server!.url + "/ws/client" + q, { headers: { ...connH(), authorization: "Bearer " + phone.clientToken } });
     for (const q of ["", "?presence=unknown", "?presence=foreground"]) {
       const c = await dial(q);
-      expect(await state()).toMatchObject({ online: true, foreground: q === "?presence=foreground" });
-      expect(badge()).toBe(7);
+      mo(await state(), { online: true, foreground: q === "?presence=foreground" });
+      is(badge(), 7);
       await c.close();
     }
     const orig = fx.hub.getFullClientSnapshot.bind(fx.hub);
@@ -798,25 +806,25 @@ describe("APNs HTTP routes", () => {
     const pres = async (requestId: string, fields: Record<string, unknown>, isErr = false) => {
       c.send({ type: "client.presence", requestId, ...fields });
       const msg = await c.waitForJson((m) => "requestId" in m && m.requestId === requestId, 3000);
-      expect(msg).toMatchObject({ type: isErr ? "hub.error" : "hub.ack", action: "client.presence", requestId, ...(isErr ? { code: "invalid_presence" } : {}) });
+      mo(msg, { type: isErr ? "hub.error" : "hub.ack", action: "client.presence", requestId, ...(isErr ? { code: "invalid_presence" } : {}) });
     };
     fx.hub.beginHandoverBarrier(10_000);
     try {
       await pres("invalid", { state: "away" }, true);
       await pres("invalid-seq", { state: "foreground", seq: -1 }, true);
       await pres("invalid-topic", { state: "foreground", activeTopicId: {} }, true);
-      expect(badge()).toBe(7);
+      is(badge(), 7);
       await pres("bg", { state: "background", seq: 3 });
       await pres("stale", { state: "foreground", seq: 2 });
-      expect(badge()).toBe(7);
+      is(badge(), 7);
       await pres("ok", { state: "foreground", activeTopicId: "root", seq: 4 });
-      expect(await state()).toMatchObject({ online: true, foreground: true });
-      expect([badge(), c.messages.some((m) => m.type === "hub.snapshot")]).toEqual([0, false]);
+      mo(await state(), { online: true, foreground: true });
+      eq([badge(), c.messages.some((m) => m.type === "hub.snapshot")], [0, false]);
     } finally {
       fx.hub.releaseHandoverBarrier();
       gate.resolve();
     }
-    expect(await c.waitForJson((m) => m.type === "hub.snapshot")).toMatchObject({ supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] });
+    mo(await c.waitForJson((m) => m.type === "hub.snapshot"), { supportsPresence: true, capabilities: [...MOBILE_HUB_CAPABILITIES] });
 
     const tDir = useTempDir("kulo-apns-tls-");
     const devs = {
@@ -830,11 +838,10 @@ describe("APNs HTTP routes", () => {
     };
     const through = (tls: boolean, method: string) => invokeApnsRoute({
       actor: "host", route: "config", method, data: { pushRelayEnabled: false },
-      remoteAddress: "192.0.2.2", tls, runtime: rt, devices: devs, testReqs: new Map(),
-    });
-    expect(await through(false, "GET")).toMatchObject({ status: 200, body: { canManageApnsCredentials: false } });
-    expect(await through(false, "PUT")).toMatchObject({ status: 403, body: { code: "apns_secure_transport_required" } });
-    expect(await through(true, "PUT")).toMatchObject({ status: 200, body: { canManageApnsCredentials: true } });
+      remoteAddress: "192.0.2.2", tls, runtime: rt, devices: devs, testReqs: new Map() });
+    mo(await through(false, "GET"), { status: 200, body: { canManageApnsCredentials: false } });
+    mo(await through(false, "PUT"), { status: 403, body: { code: "apns_secure_transport_required" } });
+    mo(await through(true, "PUT"), { status: 200, body: { canManageApnsCredentials: true } });
 
     const lDir = useTempDir("kulo-apns-lock-");
     const sv = testVault(lDir);
@@ -844,14 +851,14 @@ describe("APNs HTTP routes", () => {
     await lStore.registerDevice("phone", { ...regFix, pushRelay: grant("lp"), e2ee: e2eeKey("lp") }, { protocolVersion: 2 });
     let locked = true;
     const vault = testVault(lDir, () => (locked ? "connection_vault_locked" : undefined));
-    expect(await vault.storedRefs()).toEqual(["apns:device:phone"]);
-    await expect(vault.refs()).rejects.toMatchObject({ code: "connection_vault_locked" });
+    eq(await vault.storedRefs(), ["apns:device:phone"]);
+    await rej(vault.refs(), { code: "connection_vault_locked" });
     const lFx = await createHubFixture({ http: true, hubInit: { connectionVault: vault }, config: { stateDir: lDir } });
     const getCfg = () => jsonRes<ApnsPushConfigView>(
       fetch(lFx.server!.url + "/api/mobile/push/config", { headers: { authorization: "Bearer " + HUB_TEST_ADMIN_TOKEN } }),
     );
-    expect(await getCfg()).toMatchObject({ pushRelayEnabled: true, vaultAvailable: false, vaultError: "connection_vault_locked" });
+    mo(await getCfg(), { pushRelayEnabled: true, vaultAvailable: false, vaultError: "connection_vault_locked" });
     locked = false;
-    expect(await getCfg()).toMatchObject({ pushRelayEnabled: true, vaultAvailable: true });
+    mo(await getCfg(), { pushRelayEnabled: true, vaultAvailable: true });
   });
 });

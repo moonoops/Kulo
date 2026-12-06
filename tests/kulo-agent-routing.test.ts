@@ -51,6 +51,12 @@ const j = path.join;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const eq = (a: unknown, b: unknown, msg?: string) => expect(a, msg).toEqual(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const oc = (o: object) => expect.objectContaining(o);
+const sc = (s: string) => expect.stringContaining(s);
+const ac = (a: unknown[]) => expect.arrayContaining(a);
+const strOf = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+const has = (v: unknown, s: string) => expect(strOf(v)).toContain(s);
+const noHas = (v: unknown, s: string) => expect(strOf(v)).not.toContain(s);
 const ok = (...xs: unknown[]) => {
   for (const x of xs) expect(x).toBe(true);
 };
@@ -372,13 +378,13 @@ describe("Agent Routing Intent, Resolution & Config", () => {
     ]) {
       const err = catchErr(() => normPol(bad));
       mo(err, { status: 400 });
-      expect(String(err)).not.toContain("synthetic-secret");
+      noHas(String(err), "synthetic-secret");
     }
 
     const a = extRole("a", "codex", pol(["coding"]));
     const b = extRole("b", "claude-code", { enabled: false, ...pol(["coding"]) });
     thr(() => assertScopes({ a, b }), /重叠/);
-    expect(() => assertScopes({ a, b: { ...b, external: { ...b.external!, envId: "office" } } })).not.toThrow();
+    assertScopes({ a, b: { ...b, external: { ...b.external!, envId: "office" } } });
     for (const k of ["grok-bot", "dots", "muse"] as const) {
       thr(() => assertScopes({ exp: extRole(k, k, { enabled: false, ...pol(["research"]) }) }), /用户点名/);
     }
@@ -448,9 +454,8 @@ describe("Agent Routing Intent, Resolution & Config", () => {
       for (const cid of ["call_legacy-1:plain", "call_s|fc_1", "call_s|fc_1", "call_s|fc_2"]) await inv(m, args, cid);
       const ids = cap.mock.calls.map(([i]) => i.commandId);
       eq(ids[0], "call_legacy-1:plain");
-      expect(ids[1]).toMatch(/^agent-call-[a-f0-9]{64}$/);
-      eq(ids[2], ids[1]);
-      expect(ids[3]).not.toBe(ids[1]);
+      ok(/^agent-call-[a-f0-9]{64}$/.test(ids[1]!), ids[2] === ids[1]);
+      no(ids[3] === ids[1]);
     }
 
     const { models } = createScriptedModels({ provider: "setup", modelId: "chat" });
@@ -530,7 +535,10 @@ describe("Multi-Device Env Routing Policy", () => {
     no(hasLocalSig({ userMessage: "调研 SQLite WAL 和 Raft" }));
 
     const sLoc = { envId: "laptop-a", envBinding: "sender_local", waitForSource: true };
-    eq(bind({ targetScope: "hub_local", userMessage: "多模型对比", pickFallbackEnvId: () => "laptop-a" }), { envId: "local", envBinding: "hub_local", waitForSource: false });
+    eq(
+      bind({ targetScope: "hub_local", userMessage: "多模型对比", pickFallbackEnvId: () => "laptop-a" }),
+      { envId: "local", envBinding: "hub_local", waitForSource: false },
+    );
     for (const over of [
       { targetScope: "hub_local" as const, userMessage: "看看桌面 PDF" },
       { targetScope: "hub_local" as const, userMessage: "分析附件", localEnv: { ...local, online: false }, pickFallbackEnvId: () => "edge-c" },
@@ -549,8 +557,8 @@ describe("Multi-Device Env Routing Policy", () => {
     ]) no(canSw({ ...baseT, ...p }));
     no(canSw(baseT, "laptop-a"));
     const recBase = { ticketId: "T-1", title: "X", summary: "e", attempt: 1, maxAttempts: 3 };
-    expect(fmtRec({ ...recBase, deviceLocked: true, envId: "laptop-a" })).toContain("LOCKED to `laptop-a`");
-    expect(fmtRec({ ...recBase, deviceLocked: false, envId: "local" })).toContain("Stateless `hub_local` task");
+    has(fmtRec({ ...recBase, deviceLocked: true, envId: "laptop-a" }), "LOCKED to `laptop-a`");
+    has(fmtRec({ ...recBase, deviceLocked: false, envId: "local" }), "Stateless `hub_local` task");
 
     const baseI = { title: "R", goal: "S", scope: "n", workspaceDir: "/tmp/t", senderSource: { deviceId: "laptop-a", name: "MBA" } };
     const hasG = (id: string, envId: string, envBinding?: "message_named") =>
@@ -585,10 +593,13 @@ describe("Multi-Device Env Routing Policy", () => {
     ok(hasWorkerIsolation(local));
     no(hasWorkerIsolation({ ...local, capabilities: ["fs"] }), hasWorkerIsolation({ ...local, capabilities: ["worker-isolation", "worker-isolation-unavailable"] }));
 
-    const wEntry = { id: 1, ...userDisplayEntry("hi", [], { createdAt: 1, source: { deviceId: "watch-id", name: "Priv watch", kind: "watchos" } }) } as unknown as EntryRecord;
+    const wEntry = {
+      id: 1, ...userDisplayEntry("hi", [], { createdAt: 1, source: { deviceId: "watch-id", name: "Priv watch", kind: "watchos" } }),
+    } as unknown as EntryRecord;
     const [wMsg] = extractDisplayMessages([wEntry]);
     eq(wMsg?.sourceDeviceKind, "watchos");
-    expect(JSON.stringify(wMsg)).not.toMatch(/watch-id|Priv watch/);
+    noHas(wMsg, "watch-id");
+    noHas(wMsg, "Priv watch");
     const plainEntry = { ...wEntry, kind: UserEntry.kind, model: [{ role: "user", content: "hi", timestamp: 1 }] } as unknown as EntryRecord;
     eq(extractDisplayMessages([plainEntry])[0]?.sourceDeviceKind, undefined);
 
@@ -635,7 +646,10 @@ describe("Multi-Device Env Routing Policy", () => {
       mo(await f.readyIdle(cmd, envId), match);
     };
 
-    await runMatch("[gen]", "c-gen", { target_scope: "hub_local" }, "对比 SQLite WAL 和 Raft", "local", { envBinding: "hub_local", senderSource: { deviceId: laptop.deviceId } });
+    await runMatch(
+      "[gen]", "c-gen", { target_scope: "hub_local" }, "对比 SQLite WAL 和 Raft", "local",
+      { envBinding: "hub_local", senderSource: { deviceId: laptop.deviceId } },
+    );
     await runMatch("[desk]", "c-desk", { target_scope: "hub_local" }, "看看桌面上的报销单", laptop.deviceId, { envBinding: "sender_local" });
 
     const up = f.hub.uploads.saveUpload({ name: "q3.md", mimeType: "text/markdown", bytes: Buffer.from("# Q3\n") });
@@ -643,21 +657,35 @@ describe("Multi-Device Env Routing Policy", () => {
     const phone = mkAnd("phone-1", "Android");
     f.mockEnvs(phone);
     f.actions.set("[pa]", sc("c-pa", { attachment_ids: [up.id] }));
-    await f.hub.sendUserMessage("[pa] 总结报告", { principalId: phone.id, requestId: "r-pa", source: { deviceId: phone.id, name: phone.name, kind: "android" } });
+    await f.hub.sendUserMessage("[pa] 总结报告", {
+      principalId: phone.id, requestId: "r-pa", source: { deviceId: phone.id, name: phone.name, kind: "android" },
+    });
     mo(await f.readyIdle("c-pa", "local"), { executionDomain: "computer", envBinding: "hub_local" });
 
-    await rej(f.hub.dispatchTicket({ commandId: "no-sb", title: "t", goal: "g", scope: "s", role: "coder", envId: noSandbox.deviceId }), { code: "worker_isolation_unavailable" });
+    await rej(
+      f.hub.dispatchTicket({ commandId: "no-sb", title: "t", goal: "g", scope: "s", role: "coder", envId: noSandbox.deviceId }),
+      { code: "worker_isolation_unavailable" },
+    );
 
-    await run("[both]", [sc("c-bm", { env_id: "local" }), sc("c-bl", { env_id: laptop.deviceId }), sc("c-bs", { target_scope: "sender_device" })], "r-both", "在 MacMini 和 Macbook 上测试 browser use");
-    expect(await f.waitReady("c-bm", "local")).toBeDefined();
+    await run(
+      "[both]", [sc("c-bm", { env_id: "local" }), sc("c-bl", { env_id: laptop.deviceId }), sc("c-bs", { target_scope: "sender_device" })],
+      "r-both", "在 MacMini 和 Macbook 上测试 browser use",
+    );
+    ok(Boolean(await f.waitReady("c-bm", "local")));
     mo(await f.waitReady("c-bl", laptop.deviceId), { envBinding: "sender_local" });
     mo(await f.readyIdle("c-bs", laptop.deviceId), { envBinding: "sender_local" });
 
     await laptopEnv.close();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor(laptop.deviceId)?.online);
 
-    await runMatch("[m1]", "c-m1", { env_id: "local", goal: "Inspect Macmini.local ~/.hindsight" }, "检查macmini本机hindsight", "local", { envBinding: "message_named" });
-    await runMatch("[m2]", "c-m2", { env_id: "local", goal: "Inspect ~/.hindsight on Macmini.local" }, "顺便查 ~/.hindsight 占多大空间", "local", { envBinding: "message_named" });
+    await runMatch(
+      "[m1]", "c-m1", { env_id: "local", goal: "Inspect Macmini.local ~/.hindsight" },
+      "检查macmini本机hindsight", "local", { envBinding: "message_named" },
+    );
+    await runMatch(
+      "[m2]", "c-m2", { env_id: "local", goal: "Inspect ~/.hindsight on Macmini.local" },
+      "顺便查 ~/.hindsight 占多大空间", "local", { envBinding: "message_named" },
+    );
 
     for (const [tag, call, reqId, text, errText, extra] of [
       ["[piv]", sc("c-piv", { env_id: "local" }), "r-piv", "现在检查这台电脑上的日志", "默认在"],
@@ -681,8 +709,8 @@ describe("Multi-Device Env Routing Policy", () => {
     const spoofed = { source: { deviceId: b.deviceId, name: b.name, kind: "computer" } };
     await chatA.send("m-a", "[sa] 检查这台电脑文件", spoofed);
     const first = await f.readyIdle("c-a", a.deviceId);
-    expect(f.inputs.get("[sa]")).toContain(a.deviceId);
-    expect(f.inputs.get("[sa]")).not.toContain(b.deviceId);
+    has(f.inputs.get("[sa]"), a.deviceId);
+    noHas(f.inputs.get("[sa]"), b.deviceId);
 
     await chatB.send("m-b", "[sb] 检查本机日志");
     await f.readyIdle("c-b", b.deviceId);
@@ -703,7 +731,7 @@ describe("Multi-Device Env Routing Policy", () => {
 
     const envA2 = await f.connectEnv(a);
     await f.waitReady("c-off", a.deviceId);
-    expect((await f.readyIdle("c-a", a.deviceId)).runEpoch).toBeGreaterThan(first.runEpoch);
+    ok((await f.readyIdle("c-a", a.deviceId)).runEpoch > first.runEpoch);
 
     const held = createGate();
     f.actions.set("[hold]", async () => {
@@ -734,20 +762,33 @@ describe("Multi-Device Env Routing Policy", () => {
       [emptyAnd, "android", "[emp]", "c-emp", "查日志", { executionDomain: "computer" }],
     ] as Array<[EnvNodeDescriptor, "android" | "ios", string, string, string, Record<string, unknown>, string?]>) {
       f.actions.set(tag, dCall(cmd));
-      await f.hub.sendUserMessage(`${tag} ${msg}`, { principalId: dev.id, requestId: `r-${cmd}`, source: { deviceId: dev.id, name: dev.name, kind } });
+      await f.hub.sendUserMessage(`${tag} ${msg}`, {
+        principalId: dev.id, requestId: `r-${cmd}`, source: { deviceId: dev.id, name: dev.name, kind },
+      });
       mo(await f.readyIdle(cmd, envId), match);
     }
 
     const pr = (targetDeviceId: string) => f.patchRoot({ targetDeviceId });
-    await rej(f.hub.dispatchTicket({ title: "t", goal: "g", scope: "s", commandId: "ios-and", executionDomain: "android", envId: iphone.id, androidDeviceIds: [iphone.id] }), { status: 409, code: "android_device_unavailable" });
+    await rej(
+      f.hub.dispatchTicket({
+        title: "t", goal: "g", scope: "s", commandId: "ios-and",
+        executionDomain: "android", envId: iphone.id, androidDeviceIds: [iphone.id],
+      }),
+      { status: 409, code: "android_device_unavailable" },
+    );
     eq((await pr(iphone.id)).status, 409);
-    for (const [val, code] of [["bad\u0000id", "invalid_target_device"], ["missing", "target_device_unavailable"]] as const) mo((await pr(val)).data, { code });
+    for (const [val, code] of [["bad\u0000id", "invalid_target_device"], ["missing", "target_device_unavailable"]] as const) {
+      mo((await pr(val)).data, { code });
+    }
     mo((await pr(a.deviceId)).data, { id: "root", targetDeviceId: a.deviceId });
 
     vi.spyOn(f.hub.envManager, "authorizeProjectDirectory").mockResolvedValue({ directoryId: "d-l", workspaceDir: a.rootDir, revision: 1 });
     const proj = await f.hub.projects.create({ commandId: "p-l", name: "P", deviceId: a.deviceId, workspaceDir: a.rootDir }, ctx);
     const pTopic = await f.hub.createTopic("PT", ctx, proj.id);
-    mo((await f.api!.patch<any>(`/api/topics/${encodeURIComponent(pTopic.id)}`, { targetDeviceId: b.deviceId })).data, { code: "project_topic_device_locked" });
+    mo(
+      (await f.api!.patch<any>(`/api/topics/${encodeURIComponent(pTopic.id)}`, { targetDeviceId: b.deviceId })).data,
+      { code: "project_topic_device_locked" },
+    );
 
     const otherLocal = Object.assign(new NodeExecutionEnv({ cwd: a.rootDir }), { id: "node:local" });
     writeFile(j(a.rootDir, "secret.txt"), "local-only");
@@ -770,7 +811,7 @@ describe("Multi-Device Env Routing Policy", () => {
     f.actions.set("[busy]", [{ name: "read", args: { path: "secret.txt" } }, dCall("c-rb")]);
     eq(await f.hub.retryTurn("root", "retry-after-patch"), { retried: true });
     await f.readyIdle("c-rb", b.deviceId);
-    expect(fileRead).not.toHaveBeenCalled();
+    eq(fileRead.mock.calls.length, 0);
 
     await envA2.close();
     await envB.close();
@@ -783,19 +824,19 @@ describe("Multi-Device Env Routing Policy", () => {
 describe("Computer Use & External Agent Env Routing", () => {
   it("enforces opt-in, protected storage, routing, receipts, cancel", async () => {
     stubEnv({ KULO_COMPUTER_USE: "browser,unexpected" });
-    expect(() => new EnvManager()).toThrow("browser,desktop only");
+    thr(() => new EnvManager(), /browser,desktop only/);
     stubEnv({ KULO_COMPUTER_USE: undefined });
 
     const root = useTempDir("kulo-cu-");
     const locC = makeCompSvc(j(root, "priv-cu"));
     const locM = new EnvManager({ localRootDir: j(root, "env"), computerUseService: locC.instance });
     await locM.start();
-    eq(locM.getEnvDescriptor("local")?.capabilities, expect.arrayContaining(["agent-browser", "agent-desktop"]));
+    eq(locM.getEnvDescriptor("local")?.capabilities, ac(["agent-browser", "agent-desktop"]));
     mo(await cu(locM, "local", openReq), { ok: true, sessionId: openReq.sessionId });
     no(locC.request.mock.calls[0]?.[1]());
     await rej(locM.authorizeProjectDirectory("local", { projectId: "p", path: locC.rootDir, operationId: "g1" }), "protected");
     await locM.close();
-    expect(locC.close).toHaveBeenCalledOnce();
+    eq(locC.close.mock.calls.length, 1);
 
     let [aborted, clicks] = [false, 0];
     const remC = makeCompSvc(j(root, "rem-cu"), async (req, active, signal) => {
@@ -809,7 +850,10 @@ describe("Computer Use & External Agent Env Routing", () => {
     const host = await mkEnvHost({ dev: "d-t", spoof: "sp-t", first: "f-t", second: "s-t", phone: "p-t" });
     const { mgr } = host;
 
-    const agent = await startEnvAgent({ hubUrl: host.url, envId: "dev", authToken: "d-t", rootDir: j(root, "e1"), computerUseService: remC.instance, reconnect: false });
+    const agent = await startEnvAgent({
+      hubUrl: host.url, envId: "dev", authToken: "d-t",
+      rootDir: j(root, "e1"), computerUseService: remC.instance, reconnect: false,
+    });
     mo(await cu(mgr, "dev", openReq), { ok: true, data: { source: "target" } });
     await rej(cu(mgr, "missing", openReq), "offline");
 
@@ -822,14 +866,14 @@ describe("Computer Use & External Agent Env Routing", () => {
     eq(clicks, 0);
     ok((await cu(mgr, "dev", br("status"))).ok);
     await agent.stop();
-    expect(remC.suspend).toHaveBeenCalled();
+    ok(remC.suspend.mock.calls.length > 0);
 
     const noCap = makeCompSvc(j(root, "nc-cu"), undefined, []);
     await startEnvAgent({
       hubUrl: host.url, envId: "spoof", authToken: "sp-t", rootDir: j(root, "e2"),
       computerUseService: noCap.instance, capabilities: ["agent-browser", "agent-desktop"], reconnect: false,
     });
-    expect(mgr.getEnvDescriptor("spoof")?.capabilities).not.toContain("agent-browser");
+    noHas(mgr.getEnvDescriptor("spoof")?.capabilities, "agent-browser");
     await rej(cu(mgr, "spoof", openReq), "not enabled");
 
     await rej(connectCuEnv(host.url, "dev", "bad"), "Registration rejected");
@@ -911,27 +955,27 @@ describe("Computer Use & External Agent Env Routing", () => {
 
     const opened = await lCu("open", { url: "https://l.test", returnSnapshot: true, snapshotMode: "compact" });
     mo(opened, { ok: true, data: { url: "https://l.test", snapshot: '- button "Login" [ref=e1] sec-v' } });
-    expect(opened.data as Record<string, unknown>).not.toHaveProperty("refs");
+    no("refs" in (opened.data as Record<string, unknown>));
     eq(rec.slice(0, 2), [br("open", { sessionId: "s1", url: "https://l.test" }), br("snapshot", { sessionId: "s1" })]);
 
     const n0 = rec.length;
     ok((await lCu("open", { url: "https://l.test", returnSnapshot: false })).ok);
-    expect(rec).toHaveLength(n0 + 1);
+    eq(rec.length, n0 + 1);
     ok((await lCu("snapshot", { mode: "compact" })).ok);
     eq(rec.at(-1), br("snapshot", { sessionId: "s1" }));
 
     const filled = await lCu("fill", { ref: "@e1", text: "sec-v", returnSnapshot: true });
-    expect(JSON.stringify(filled)).not.toContain("sec-v");
-    expect((filled.data as { snapshot: string }).snapshot).toContain("[input omitted]");
+    noHas(filled, "sec-v");
+    has((filled.data as { snapshot: string }).snapshot, "[input omitted]");
 
     failSnap = true;
     mo(await lCu("click", { ref: "@e1" }), { ok: true, data: { observationRequired: true, snapshotError: "navigating" } });
 
     const nB = rec.length;
     mo(await lCu("batch", { steps: [{ action: "click", ref: "@e1" }] }), {
-      ok: false, action: "batch", error: { code: "CAPABILITY_UNSUPPORTED", message: expect.stringContaining("agent-browser-v2") },
+      ok: false, action: "batch", error: { code: "CAPABILITY_UNSUPPORTED", message: sc("agent-browser-v2") },
     });
-    expect(rec).toHaveLength(nB);
+    eq(rec.length, nB);
 
     const v2 = await connectCuEnv(legH.url, "v2", "v2-t");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -960,7 +1004,7 @@ describe("Computer Use & External Agent Env Routing", () => {
       ],
     });
     const dynT = computerUseRpcTimeoutMs(batchReq);
-    expect(dynT).toBeGreaterThan(45_000);
+    ok(dynT > 45_000);
     await runTimeout(batchReq, dynT, 45_000);
     vi.useRealTimers();
 
@@ -1002,7 +1046,7 @@ describe("Computer Use & External Agent Env Routing", () => {
       taskId: "T-1", runEpoch: 1, cwd: "/tmp/env/task", allowSubagents: false, name: "kulo_task_context", args: {},
     });
     mo(await toolResP, { runId: "kulo:T-1:1", taskId: "T-1", result: { goal: "Current task only" } });
-    expect(toolHandler).toHaveBeenCalledWith(expect.objectContaining({ envId: "device", allowSubagents: false, name: "kulo_task_context" }));
+    mo(toolHandler.mock.calls[0]?.[0], { envId: "device", allowSubagents: false, name: "kulo_task_context" });
 
     const ambM = nextOf(devS, "hub.external_agent_request");
     const ambRej = rej(remM.requestExternalAgent("device", { operation: "inspect", runId: "kulo:run:1" }), "inspect the existing run");
@@ -1012,18 +1056,22 @@ describe("Computer Use & External Agent Env Routing", () => {
     await rej(det(remM, "missing"), "offline");
 
     const [closeMock, stopWsMock] = [vi.fn(async () => {}), vi.fn(async () => false)];
-    const mockExtSvc = { request: vi.fn(async () => mockDet), close: closeMock, stopProject: async () => false, stopWorkspace: stopWsMock } as unknown as ExternalAgentService;
-    const reconA = await startEnvAgent({ hubUrl: extH.url, envId: "recon", authToken: "r-t", rootDir: extRoot, reconnect: true, externalAgentService: mockExtSvc });
+    const mockExtSvc = {
+      request: vi.fn(async () => mockDet), close: closeMock, stopProject: async () => false, stopWorkspace: stopWsMock,
+    } as unknown as ExternalAgentService;
+    const reconA = await startEnvAgent({
+      hubUrl: extH.url, envId: "recon", authToken: "r-t", rootDir: extRoot, reconnect: true, externalAgentService: mockExtSvc,
+    });
     eq(await det(remM, "recon"), mockDet);
     await remM.releaseWorkerExecutionEnv("recon", work);
-    expect(stopWsMock).not.toHaveBeenCalled();
+    eq(stopWsMock.mock.calls.length, 0);
     for (const s of extH.sockets.clients) s.close(1012, "reconnect");
     await sleep(800);
-    expect(closeMock).not.toHaveBeenCalled();
+    eq(closeMock.mock.calls.length, 0);
     await waitFor(() => Boolean(remM.getEnvDescriptor("recon")?.online), 5_000);
     eq(await det(remM, "recon"), mockDet);
     await reconA.stop();
-    expect(closeMock).toHaveBeenCalledOnce();
+    eq(closeMock.mock.calls.length, 1);
   });
 });
 
@@ -1085,9 +1133,9 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
     eq(exp, []);
     eq(buildComputerHandoffCard({ target: "browser", deviceName: "Mac", reason: "2FA", url: "https://e.test" }).logicalIds, ["confirm", "cancel"]);
     const doneP = fmtHo({ action: "done", target: "browser", reason: "2FA" });
-    expect(doneP).toContain("kulo_browser(action='get-url')");
-    expect(doneP).toContain("kulo_browser(action='snapshot')");
-    expect(fmtHo({ action: "cancel", target: "browser", reason: "2FA" })).toContain("跳过");
+    has(doneP, "kulo_browser(action='get-url')");
+    has(doneP, "kulo_browser(action='snapshot')");
+    has(fmtHo({ action: "cancel", target: "browser", reason: "2FA" }), "跳过");
 
     const exec = vi.fn(async () => ({ tool: "browser" as const, action: "get-url" as const, sessionId: "pres-1", ok: true, data: {} }));
     const reqH = vi.fn(async () => ({ requestId: "cfm_h", cardId: "c1", expiresAt: Date.now() + 60_000 }));
@@ -1095,9 +1143,9 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
       ticketId: "t-9", conversationId: 42, runEpoch: 2, envId: "local", readOnly: false, preservedSessionId: "pres-1", assertActive: async () => {},
     };
     const tools = createComputerUseTools({ scope: async () => scope, execute: exec, requestHandoff: reqH });
-    expect(computerUseSessionId(scope)).not.toBe("pres-1");
+    ok(computerUseSessionId(scope) !== "pres-1");
     await tools.find((t) => t.name === "kulo_browser")!.execute({ action: "get-url" }, { callId: "c1" } as never, {} as never);
-    expect(exec).toHaveBeenCalledWith("local", { tool: "browser", action: "get-url", sessionId: "pres-1" }, undefined);
+    eq(exec.mock.calls[0], ["local", { tool: "browser", action: "get-url", sessionId: "pres-1" }, undefined]);
     const hoTool = tools.find((t) => t.name === "kulo_computer_handoff")!;
     const runHo = (args: any, callId: string) => hoTool.execute(args, { callId } as never, {} as never);
     eq((await runHo({ target: "browser", reason: "2FA", url: "https://e.test/2fa" }, "c2")).control, { terminate: true });
@@ -1163,18 +1211,26 @@ describe("Computer Handoff, Stream Input & Atomic Stop", () => {
       if (kind === "card") {
         const uiCard = (await fx.hub.uiCards.get(e.cardId))!;
         const cancelBtn = uiCard.actions.find((a) => a.label === "跳过并停止")!;
-        mo(await fx.hub.submitUiAction({ cardId: uiCard.cardId, revision: uiCard.revision, actionId: cancelBtn.id, values: {}, commandId: "ho-c1" }), { status: "cancelled", card: { resultSummary: "已停止任务" } });
+        mo(
+          await fx.hub.submitUiAction({
+            cardId: uiCard.cardId, revision: uiCard.revision, actionId: cancelBtn.id, values: {}, commandId: "ho-c1",
+          }),
+          { status: "cancelled", card: { resultSummary: "已停止任务" } },
+        );
         mo(await tkt(e.ticketId), { status: "stopped", stoppedReason: "用户跳过人工接管并停止任务", cleanupPending: false });
       } else if (kind === "resolve") {
         eq(await fx.hub.resolveComputerHandoff(e.ticketId, "cancel"), { ok: true, status: "cancel" });
         mo(await tkt(e.ticketId), { status: "stopped", cleanupPending: false });
         eq((await fx.hub.uiCards.get(e.cardId))?.status, "cancelled");
       } else {
-        mo(await fx.hub.steerTicket({ ticketId: e.ticketId, commandId: "ho-c3", text: "stop", decisionOptionId: "cancel" }), { status: "stopped", stoppedReason: "用户跳过人工接管并停止任务" });
+        mo(
+          await fx.hub.steerTicket({ ticketId: e.ticketId, commandId: "ho-c3", text: "stop", decisionOptionId: "cancel" }),
+          { status: "stopped", stoppedReason: "用户跳过人工接管并停止任务" },
+        );
         eq((await fx.hub.uiCards.get(e.cardId))?.status, "cancelled");
       }
       eq(workerRuns, idx + 1);
-      expect(closed.length).toBeGreaterThan(before);
+      ok(closed.length > before);
     }
   }, 30_000);
 });

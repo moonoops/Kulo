@@ -69,8 +69,16 @@ const dispTool = (id: string, extra: Record<string, unknown> = {}) =>
 const brd = (h: KuloHub) => h.getBoardSnapshot();
 const tv = (h: KuloHub, id = "root") => h.getTopicView(id);
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
-const has = (s: string, sub: string) => expect(s).toContain(sub);
+const has = (s: string | readonly unknown[], sub: unknown) => expect(s).toContain(sub);
+const js = JSON.stringify;
+const oc = (o: Record<string, unknown>) => expect.objectContaining(o);
+const ac = (a: unknown[]) => expect.arrayContaining(a);
+const noStr = (v: unknown, s: string) => expect(typeof v === "string" ? v : js(v)).not.toContain(s);
+const thr = (fn: () => unknown, m?: string | RegExp) => (m ? expect(fn).toThrow(m) : expect(fn).toThrow());
+const rej = (p: Promise<unknown>, o: object) => expect(p).rejects.toMatchObject(o);
+const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
 
 describe("Kulo Core Hub + Pi Env End-to-End", () => {
   it("runs local CodingTools dispatch, relays back, persists SQLite across restart", async () => {
@@ -266,7 +274,7 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
     const progIdx = view.messages.findIndex((m) => m.role === "assistant" && m.text.includes("scheduled-progress"));
     eq([topic.title, topic.draft, dispIdx >= 0, progIdx > dispIdx], ["refactor anim", undefined, true, true]);
     eq((await brd(h)).tickets[0]?.originTopicId, created.id);
-    expect((await api.get<{ turns: number }>("/api/usage?range=today")).data.turns).toBeGreaterThan(0);
+    is((await api.get<{ turns: number }>("/api/usage?range=today")).data.turns > 0, true);
     eq([(await api.patch(`/api/topics/${created.id}`, { pinned: true })).status, (await api.del(`/api/topics/${created.id}`)).status], [200, 200]);
     eq((await h.listTopics()).some((t) => t.id === created.id), false);
 
@@ -318,7 +326,7 @@ describe("Identity, Topics, Uploads & Error Diagnostics", () => {
       idf.save({ file: "identity-agreement.md", expected, content, summary, dualSignConfirmed: true });
     const v1 = await saveId(init.version, "# Id\nSECRET_NICKNAME=KakaBoss\n", "init");
     eq([v1.unchanged, Boolean(v1.backupId)], [false, true]);
-    await expect(saveId(init.version, "stale", "conflict")).rejects.toMatchObject({ status: 409 });
+    await rej(saveId(init.version, "stale", "conflict"), { status: 409 });
     const v2 = await saveId(v1.version, "# Id\nSECRET_NICKNAME=Changed\n", "v2");
     await idf.rollback({ file: "identity-agreement.md", expected: v2.version, backupId: v2.backupId!, summary: "rb", dualSignConfirmed: true });
     has((await idf.read("identity-agreement.md")).content, "SECRET_NICKNAME=KakaBoss");
@@ -420,7 +428,7 @@ describe("Gateway Probe, Providers Catalog, OAuth & Custom APIs", () => {
     const vaultPath = j(stateDir, "connection-vault.json");
     eq([fs.existsSync(j(stateDir, "credentials.json")), fs.statSync(vaultPath).mode & 0o777], [false, 0o600]);
     for (const txt of [fs.readFileSync(vaultPath, "utf8"), (await api.get("/api/providers")).text, (await api.get("/api/settings")).text]) {
-      expect(txt).not.toContain("sk-ant-secret-999");
+      noStr(txt, "sk-ant-secret-999");
     }
     eq([(await api.del("/api/providers/anthropic/auth")).status, byId(await getP(), "anthropic")?.authenticated], [200, false]);
 
@@ -431,12 +439,12 @@ describe("Gateway Probe, Providers Catalog, OAuth & Custom APIs", () => {
     const oa = await startOa("openai");
     eq([oa.s.instructions, (await api.get(oa.u)).status], [undefined, 200]);
     if (oa.s.prompt) eq(oa.s.prompt.message, "回调链接");
-    expect(["cancelled", "failed"]).toContain((await api.post<any>(`${oa.u}/cancel`)).data.session.status);
+    has(["cancelled", "failed"], (await api.post<any>(`${oa.u}/cancel`)).data.session.status);
 
     const cx = await startOa("openai-codex");
     eq([cx.s.prompt?.message, cx.s.prompt?.options?.map((o: any) => o.label)], ["授权方式", ["浏览器授权", "设备码授权"]]);
     const cxR = (await api.post<any>(`${cx.u}/respond`, { promptId: cx.s.prompt?.id, value: "browser" })).data.session;
-    expect(cxR.authUrl).toMatch(/^https:\/\/auth\.openai\.com\//);
+    is(/^https:\/\/auth\.openai\.com\//.test(cxR.authUrl), true);
     eq([cxR.prompt?.type, (await api.post<any>(`${cx.u}/cancel`)).data.session.status], ["manual_code", "cancelled"]);
 
     const blocks = await getB();
@@ -740,8 +748,7 @@ describe("Subagent Collaboration, Orchestrator Sandbox & Speed Optimizations", (
       latestReport: { hasDeliverable: true, overflowAsset: { id: "asset_1" } },
     });
     eq([parsed.tickets[2].latestReport.summary.length <= 200, parsed.tickets[2].latestReport.deliverable], [true, undefined]);
-    expect(parsed.envs[0]).not.toHaveProperty("standbyPublicKey");
-    expect(parsed.envs[0]).not.toHaveProperty("info");
+    eq(["standbyPublicKey" in parsed.envs[0], "info" in parsed.envs[0]], [false, false]);
     const withClosed = JSON.parse(await runSt({ include_closed: true, limit: 10 }));
     eq([withClosed.total_tickets, withClosed.truncated, withClosed.tickets.at(-1)?.id], [5, false, "T-0001"]);
 
@@ -813,10 +820,6 @@ const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const LV3 = ["low", "medium", "high"];
 type RawBlock = Record<string, unknown>;
 type MsgRow = { role: string, content: unknown };
-const js = JSON.stringify;
-const oc = (o: Record<string, unknown>) => expect.objectContaining(o);
-const ac = (a: unknown[]) => expect.arrayContaining(a);
-const noStr = (v: unknown, s: string) => expect(js(v)).not.toContain(s);
 const LVL = (vs: string[]) => vs.map((v) => ({ id: v, label: v, value: v }));
 const txt = (text: string, ex: RawBlock = {}): RawBlock => ({ type: "text", text, ...ex });
 const fnT = (name: string) => ({ type: "function", name });
@@ -836,7 +839,7 @@ const mkAns = (over: Partial<AssistantMessage> = {}): AssistantMessage => ({
   ...over,
 });
 const okStopErr = (r: NativeSearchMessage, sub?: string, reason: "error" | "aborted" = "error") =>
-  expect(r.stopReason === reason && (!sub || Boolean(r.errorMessage?.includes(sub))) && !r.kuloSearchSources).toBe(true);
+  is(r.stopReason === reason && (!sub || Boolean(r.errorMessage?.includes(sub))) && !r.kuloSearchSources, true);
 
 function blockEvents(blocks: RawBlock[], startIdx = 0) {
   const ev: Array<{ type: string, [k: string]: unknown }> = [];
@@ -1009,19 +1012,19 @@ describe("Claude native content replay & redaction safety", () => {
     eq((entry?.model?.[0] as NativeSearchMessage).kuloNativeContent?.blocks, b0);
     eq((await sendIn(root, "Again")).status, "done");
     await h.close(ctx);
-    expect(fs.readFileSync(db).includes(Buffer.from(K))).toBe(false);
+    is(fs.readFileSync(db).includes(Buffer.from(K)), false);
     await scrubStoredConversationSecrets(dir, redact, rOpts);
 
     h = await openH();
     eq((await sendIn(await h.root(ctx), "Read")).status, "done");
-    expect(f.reqs).toHaveLength(4);
+    is(f.reqs.length, 4);
     for (const i of [2, 3]) {
       const assts = (f.reqs[i]!.messages as MsgRow[]).filter((m) => m.role === "assistant");
       eq([assts[0]?.content, assts[1]?.content], [b0, b1]);
       noStr(f.reqs[i], K);
     }
-    expect(js(f.reqs[3])).toContain("read-1");
-    expect(js(f.reqs[3])).toContain("tool_result");
+    has(js(f.reqs[3]), "read-1");
+    has(js(f.reqs[3]), "tool_result");
 
     const one = (sfx: string) => claudeEnv([searchedBlocks(sfx)]).run();
     const forged = structuredClone(await one("f"));
@@ -1030,7 +1033,7 @@ describe("Claude native content replay & redaction safety", () => {
     noStr(redactCredentialData(uRec, redact, { ...rOpts, nativeContent: "records" }), K);
     const hooks = redExt.hooks![1]!.handlers as { afterTool: (c: unknown, r: unknown) => unknown };
     noStr(hooks.afterTool({}, { details: { kind: "pi.assistant", model: [forged] }, output: [txt(K)] }), K);
-    expect(() => redactCredentialData([forged], redact, { ...rOpts, nativeContent: "messages" })).toThrow("凭据不能写入普通状态");
+    thr(() => redactCredentialData([forged], redact, { ...rOpts, nativeContent: "messages" }), "凭据不能写入普通状态");
 
     const plain = await one("p");
     plain.content = [txt(`P ${K}`) as never];
@@ -1050,7 +1053,7 @@ describe("Claude native content replay & redaction safety", () => {
 
     const other = claudeEnv([[txt("O.")]], { id: "m2", provider: "p2" });
     await other.run([mOff, uMsg("Go")]);
-    expect(js(other.reqs[0])).not.toMatch(/op-(src|idx)-off/);
+    is(/op-(src|idx)-off/.test(js(other.reqs[0])), false);
 
     const fT = claudeEnv([searchedBlocks("t")]);
     const mT = await fT.run();
@@ -1063,7 +1066,7 @@ describe("Claude native content replay & redaction safety", () => {
         return v;
       },
     }), "无法完整重放");
-    expect(fT.reqs).toHaveLength(1);
+    is(fT.reqs.length, 1);
 
     const bigB = searchedBlocks("big");
     const bigV = `opaque-${"x".repeat(70_000)}`;
@@ -1086,16 +1089,15 @@ describe("Model-native search tools & real Pi runtime", () => {
     eq(next.include, ["reasoning.encrypted_content", "web_search_call.action.sources"]);
     eq([p.tools[0]!.name, addNativeWebSearch(next, mkModel())], ["web_search", next]);
     mo(toProviderModelItem(mkModel(), { id: M, nativeTools: { webSearch: true } }), { nativeTools: { webSearch: true } });
-    expect(toProviderModelItem(mkModel())).not.toHaveProperty("nativeTools");
-    expect(supportsNativeWebSearch(OAI)).toBe(false);
-    expect(() => addNativeWebSearch({}, mkModel(OAI))).toThrow("当前模型接口");
+    eq(["nativeTools" in toProviderModelItem(mkModel()), supportsNativeWebSearch(OAI)], [false, false]);
+    thr(() => addNativeWebSearch({}, mkModel(OAI)), "当前模型接口");
     mo(addNativeWebSearch({}, mkModel(RESP, { baseUrl: "https://openrouter.ai/api/v1" })), { tools: [{ type: "openrouter:web_search" }] });
 
     const gCfg = (names: string[]) => ({
       config: { tools: [{ functionDeclarations: names.map((name) => ({ name })) }], toolConfig: { functionCallingConfig: { mode: "ANY" } } },
     });
     for (const api of [GEM, VTX] as const) {
-      expect(() => addNativeWebSearch(gCfg(["web_search", "kulo_dispatch"]), mkModel(api))).toThrow("不支持将联网搜索与智能体函数工具同时使用");
+      thr(() => addNativeWebSearch(gCfg(["web_search", "kulo_dispatch"]), mkModel(api)), "不支持将联网搜索与智能体函数工具同时使用");
       const g = addNativeWebSearch(gCfg(["web_search"]), mkModel(api));
       eq([g, addNativeWebSearch(g, mkModel(api))], [{ config: { tools: [{ googleSearch: {} }] } }, g]);
     }
@@ -1141,14 +1143,14 @@ describe("Model-native search tools & real Pi runtime", () => {
 
     const runS = (evs: unknown[], ans?: AssistantMessage, opts?: ModelsSimpleStreamOptions) => stubStream(evs, ans).run(opts);
     const cit = { type: "url_citation", url: SRC, title: "P" };
-    expect((await runS([], mkAns({ content: [txt(`[L](${SRC})`) as never] }))).kuloSearchSources).toBeUndefined();
+    is((await runS([], mkAns({ content: [txt(`[L](${SRC})`) as never] }))).kuloSearchSources, undefined);
     for (const stopReason of ["length", "error", "aborted"] as const) {
       const r = await runS([cit], mkAns({ stopReason, errorMessage: "401: auth" }));
       eq([r.stopReason, r.errorMessage, r.kuloSearchSources], [stopReason, "401: auth", undefined]);
     }
     const gFx = stubStream([], mkAns({ api: GEM }), GEM);
     await withNativeToolsModels(gFx.target, { getNativeTools: () => ({ webSearch: true }), fetch: vi.fn() }).completeSimple(gFx.model, { messages: [] });
-    expect(vi.mocked(gFx.target.streamSimple).mock.calls[0]?.[2]?.fetch).toBeUndefined();
+    is(vi.mocked(gFx.target.streamSimple).mock.calls[0]?.[2]?.fetch, undefined);
 
     okStopErr(await runS([{ type: "web_search_result_location", url: SRC, title: "P" }, { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" }]), "max_uses_exceeded");
     okStopErr(await runS([{ type: "web_search_call", status: "failed" }, cit]), "原生搜索调用失败");
@@ -1191,7 +1193,7 @@ describe("Model-native search tools & real Pi runtime", () => {
       return d.model.customProviders?.[0]?.models;
     };
     mo(applyNt({ webSearch: true }), [{ id: "en", nativeTools: { webSearch: true } }, { id: "dis", nativeTools: { webSearch: false } }]);
-    for (const bad of [{ webSearch: "yes" }, { executeCode: true }, []]) expect(() => applyNt(bad)).toThrow("原生工具设置无效");
+    for (const bad of [{ webSearch: "yes" }, { executeCode: true }, []]) thr(() => applyNt(bad), "原生工具设置无效");
 
     const r = realResp();
     const out = await r.run([uMsg("S")]);
@@ -1216,7 +1218,7 @@ describe("Model-native search tools & real Pi runtime", () => {
 
     const rErr = realResp({}, () => new Response(js({ error: { message: "bad", code: "unsupported_parameter", param: "tools" } }), { status: 400 }));
     const fail = await rErr.run([], { maxRetries: 0 });
-    expect(fail.stopReason === "error" && /400.*unsupported_parameter.*tools/s.test(fail.errorMessage ?? "")).toBe(true);
+    is(fail.stopReason === "error" && /400.*unsupported_parameter.*tools/s.test(fail.errorMessage ?? ""), true);
 
     const xUrls = ["https://x.com/i/status/12345", "https://docs.x.ai/docs/guides/live-search"];
     const grok = realResp({ id: "grok-4.20", provider: "xai", baseUrl: "https://api.x.ai/v1" }, () => responsesSse("G.", { id: "g", citations: xUrls }));
@@ -1238,12 +1240,10 @@ describe("Model-native search tools & real Pi runtime", () => {
         cp("custom-newapi", RESP, "https://newapi.example.com/v1"),
       ],
     }, {});
-    for (const id of ["api-openai", "api-xai", "api-openrouter", "openai-codex", "xai", "anthropic"]) {
-      expect(pm.isOfficialNativeSearchAllowed(id), id).toBe(true);
-    }
-    for (const id of ["api-google", "api-hijacked", "custom-newapi", "kulo-gateway"]) {
-      expect(pm.isOfficialNativeSearchAllowed(id), id).toBe(false);
-    }
+    for (const [ids, want] of [
+      [["api-openai", "api-xai", "api-openrouter", "openai-codex", "xai", "anthropic"], true],
+      [["api-google", "api-hijacked", "custom-newapi", "kulo-gateway"], false],
+    ] as const) eq(ids.map((id) => pm.isOfficialNativeSearchAllowed(id)), ids.map(() => want));
   });
 });
 
@@ -1306,7 +1306,7 @@ describe("Custom thinking strength levels & response format policy", () => {
         eq([sel.thinkingLevel, clone.reasoning], ["off", true]);
         await run;
       }
-      expect(cap.reqs).toHaveLength(2);
+      is(cap.reqs.length, 2);
       for (const r of cap.reqs) check(r);
       eq(mgr.models.getModel(pid, nid)!.thinkingLevelMap?.off, "low");
     }
@@ -1405,17 +1405,17 @@ describe("Custom thinking strength levels & response format policy", () => {
       [{ id: "s", label: "A", value: "high" }, { id: "s", label: "B", value: "low" }],
       [{ id: "a", label: "A", value: "high" }, { id: "b", label: "A", value: "low" }],
     ];
-    for (const inv of badLvs) await expect(setC({ models: [{ id: mid, thinkingLevels: inv }] })).rejects.toMatchObject({ status: 400 });
+    for (const inv of badLvs) await rej(setC({ models: [{ id: mid, thinkingLevels: inv }] }), { status: 400 });
     const apiErrs: Array<[Record<string, unknown>, string]> = [
       [{ api: GEM, models: [{ id: mid, thinkingLevels: [{ id: "max", label: "极", value: "max" }] }] }, "Google API 不支持"],
       [{ api: ANT, models: [{ id: mid, thinkingLevels: [{ id: "u", label: "极", value: "ultra" }] }] }, "此 API 不支持"],
       [{ models: [{ id: mid, reasoning: true, thinkingEnabled: false, thinkingLevelMap: { off: null }, thinkingLevels: levels.filter((l) => l.value !== "off") }] }, "不支持关闭思考"],
     ];
-    for (const [patch, err] of apiErrs) await expect(setC(patch)).rejects.toThrow(err);
+    for (const [patch, err] of apiErrs) await rThr(setC(patch), err);
 
     const norm = await setC({ models: [{ id: mid, reasoning: true, thinkingLevels: levels.filter((l) => l.id !== "cd") }] });
     eq([norm.settings.blocks.model.value.thinkingLevel, norm.settings.blocks.roles.value.architect!.thinkingLevel, norm.settings.blocks.roles.revision], ["off", "auto", orig.blocks.roles.revision + 1]);
-    await expect(hub.updateSettingsBlock("roles", orig.blocks.roles.revision, orig.blocks.roles.value)).rejects.toMatchObject({ status: 409 });
+    await rej(hub.updateSettingsBlock("roles", orig.blocks.roles.revision, orig.blocks.roles.value), { status: 409 });
 
     eq((await setC({ models: [{ id: mid, reasoning: true, thinkingLevels: [levels[1]!] }] }, { thinkingLevel: "cd" })).settings.blocks.model.value.thinkingLevel, "cb");
     eq((await setC({ models: [{ id: mid, reasoning: true, thinkingEnabled: false, thinkingLevels: levels }] })).settings.blocks.model.value.thinkingLevel, "off");
@@ -1446,14 +1446,12 @@ describe("Custom thinking strength levels & response format policy", () => {
     });
     const check = (r: TranscriptContext) => {
       const p = sec(r);
-      expect(p.kulo_orchestrator).toMatch(/Respect any user-requested format/);
-      expect(p.kulo_content).toBeUndefined();
+      eq([/Respect any user-requested format/.test(p.kulo_orchestrator ?? ""), p.kulo_content], [true, undefined]);
       const skills = extractSkillCatalog(r);
-      expect(skills).toContain("genui-cards");
-      expect(skills).toContain("diagram-design");
+      eq([skills.includes("genui-cards"), skills.includes("diagram-design")], [true, true]);
       const tools = [...collectContextTools(r)];
       eq(tools, ac(["kulo_ui_show", "tool_search", "kulo_skill_read"]));
-      expect(tools).not.toContain("kulo_ui_diagram");
+      noStr(tools, "kulo_ui_diagram");
     };
 
     const topic = await fx.hub.createTopic("fmt");
@@ -1467,20 +1465,20 @@ describe("Custom thinking strength levels & response format policy", () => {
       await sendAndWait(fx.hub, "q", { topicId: t.id });
       const re = reqs.filter((r) => sec(r).kulo_orchestrator).at(-1)!;
       check(re);
-      expect(sec(re).kulo_orchestrator).toContain("You are 小墨");
+      has(sec(re).kulo_orchestrator ?? "", "You are 小墨");
       eq([await fx.hub.uiCards.snapshot(t.conversationId), await fx.hub.mediaJobs.list()], [[], []]);
     }
 
     const ticket = await fx.hub.dispatchTicket({ commandId: "fmt-w", title: "t", goal: "g", scope: "s" });
-    await vi.waitFor(() => expect(reqs.some((r) => collectContextTools(r).has("kulo_report"))).toBe(true));
+    await vi.waitFor(() => is(reqs.some((r) => collectContextTools(r).has("kulo_report")), true));
     const worker = reqs.find((r) => collectContextTools(r).has("kulo_report"))!;
-    expect(sec(worker).kulo_orchestrator ?? sec(worker).kulo_content).toBeUndefined();
-    expect(sec(worker).kulo_worker_mandate).toContain("Your output goes to the coordinating assistant for review");
+    is(sec(worker).kulo_orchestrator ?? sec(worker).kulo_content, undefined);
+    has(sec(worker).kulo_worker_mandate ?? "", "Your output goes to the coordinating assistant for review");
     const st = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))!;
     const wAgent = await (await fx.hub.harness.conversation(st.tickets[ticket.id]!.workerConversationId as ConversationId, ctx))!.agent(ctx);
-    expect(wAgent.deferred.map((t) => t.name)).toContain("kulo_generate_image");
+    has(wAgent.deferred.map((t) => t.name), "kulo_generate_image");
     for (const ban of ["kulo_ui_show", "kulo_ui_update", "kulo_inspect_asset"]) {
-      expect(collectContextTools(worker).has(ban) || wAgent.callable.map((t) => t.name).includes(ban)).toBe(false);
+      is(collectContextTools(worker).has(ban) || wAgent.callable.map((t) => t.name).includes(ban), false);
     }
     await waitForTicketStatus(fx.hub, ticket.id, "ready");
     eq(await fx.hub.mediaJobs.list(), []);

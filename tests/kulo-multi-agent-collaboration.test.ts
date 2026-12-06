@@ -14,8 +14,14 @@ import {
 import { KuloEnvAgent, type KuloEnvAgentOptions } from "../packages/env/src/agent.js";
 import { AgentTransportDialer, type AgentTransportTarget } from "../packages/env/src/agent-transport.js";
 import { KuloStateDoc, type KuloDurableState } from "../packages/hub/src/state.js";
-import { KuloSubagentRunner, aggregateTicketSubagentSummaries, buildTicketSubagentViews, clampSubagentTimeoutSeconds, extractCurrentTurnAssistantText, pruneClosedSubagentsInTx, settlePendingSubagentsInTx } from "../packages/hub/src/subagent-runner.js";
-import { buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, readTaskBoard, resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx } from "../packages/hub/src/task-boards.js";
+import {
+  KuloSubagentRunner, aggregateTicketSubagentSummaries, buildTicketSubagentViews, clampSubagentTimeoutSeconds,
+  extractCurrentTurnAssistantText, pruneClosedSubagentsInTx, settlePendingSubagentsInTx,
+} from "../packages/hub/src/subagent-runner.js";
+import {
+  buildRecentWorkSnapshot, canAccessTaskBoard, formatTaskBoardWorkerContext, readTaskBoard,
+  resolveBoardCallerScope, resolveReplyTaskAnchor, searchTaskBoards, writeTaskBoardInTx,
+} from "../packages/hub/src/task-boards.js";
 import { collectReviewPackAssets, validateReviewTargetTicket } from "../packages/hub/src/ticket-inspection.js";
 import { createMemoryLifecycleExtension, MemoryContextEntry, MemoryLifecycleDoc } from "../packages/hub/src/memory-lifecycle.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "../packages/hub/src/projects.js";
@@ -114,8 +120,19 @@ const sockAt = (i: number) => waitFor(() => socks[i]);
 const openStream = (s: MemSock) => s.receive({ type: "hub.open_stream", streamId: 7, daemonToken: "f" });
 const nCalls = (...fns: Array<{ mock: { calls: unknown[] } }>) => fns.map((f) => f.mock.calls.length);
 const waitCalls = (fn: { mock: { calls: unknown[] } }, n: number) => waitFor(() => fn.mock.calls.length === n);
+const noHas = (a: unknown, b: unknown) => expect(a).not.toContain(b);
+const has = (a: unknown, b: unknown) => expect(a).toContain(b);
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const oc = (b: Record<string, unknown>) => expect.objectContaining(b);
+const strC = (s: string) => expect.stringContaining(s);
+const rejT = (p: Promise<unknown>, re: RegExp | string) => expect(p).rejects.toThrow(re);
+const lt = (n: number, max: number) => expect(n).toBeLessThan(max);
+const hasN = (f: unknown, n: number) => expect(f).toHaveBeenCalledTimes(n);
+const chk = (txt: string, inc: string[], no: string[] = []) => {
+  for (const x of inc) has(txt, x);
+  for (const x of no) noHas(txt, x);
+};
 
 async function openAck(i: number, ack?: Partial<HubReg>) {
   const s = await sockAt(i);
@@ -168,21 +185,13 @@ function baseState() {
   const defs: Array<[string, number, string, string?]> = [
     ["root", rc, "主对话"], ["topic-a", 11, "A"], ["topic-b", 12, "B"], ["topic-p1", 13, "P1", "p1"], ["topic-p2", 14, "P2", "p2"],
   ];
-  const topics = Object.fromEntries(defs.map(([id, cid, title, pid]) => [
-    id, { id, conversationId: cid, title, createdAt: 1, updatedAt: 1, ...(id === "root" ? { master: true } : {}), ...(pid ? { projectId: pid } : {}) },
-  ]));
+  const topics = Object.fromEntries(defs.map(([id, cid, title, pid]) => [id, { id, conversationId: cid, title, createdAt: 1, updatedAt: 1, ...(id === "root" ? { master: true } : {}), ...(pid ? { projectId: pid } : {}) }]));
   const state: KuloDurableState = {
     nextTicketNumber: 1, tickets: {}, commandIndex: {}, conversationToTicket: {}, subagents: {}, conversationToSubagent: {},
     topics, conversationToTopic: Object.fromEntries(defs.map(([id, cid]) => [String(cid), id])), slots: { holders: [] },
   };
-  const projects: KuloProjectsState = {
-    projects: { p1: mkP("p1"), p2: mkP("p2") }, commands: {}, bindings: {}, needsAuthorization: {}, cleanup: {}, errors: {}, cancellations: {},
-  };
+  const projects: KuloProjectsState = { projects: { p1: mkP("p1"), p2: mkP("p2") }, commands: {}, bindings: {}, needsAuthorization: {}, cleanup: {}, errors: {}, cancellations: {} };
   return { state, projects, rc };
-}
-function chk(txt: string, has: string[], no: string[] = []) {
-  for (const x of has) expect(txt).toContain(x);
-  for (const x of no) expect(txt).not.toContain(x);
 }
 async function openWorkerHarness(exts: Extension[], ticketId: string, opts: {
   models?: ReturnType<typeof createScriptedModels>["models"]; tools?: ReturnType<typeof resolveSurfaceTools>; patch?: Partial<TicketRecord>;
@@ -191,10 +200,7 @@ async function openWorkerHarness(exts: Extension[], ticketId: string, opts: {
   for (const e of exts) reg.install(e);
   const harness = await Harness.open(new MemoryStorage(), { models: opts.models ?? createScriptedModels({ modelId: "m" }).models, registry: reg }, BG);
   registerCleanup(() => harness.close(BG));
-  const conv = await harness.createConversation({
-    ownership: { kind: "ownerless" },
-    agent: { model: { provider: "openai", modelId: "m" }, extensions: exts, ...(opts.tools ? { tools: opts.tools } : {}) },
-  }, BG);
+  const conv = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "m" }, extensions: exts, ...(opts.tools ? { tools: opts.tools } : {}) } }, BG);
   await harness.commit(async (tx) => {
     const s = await tx.doc(KuloStateDoc);
     putT(s, ticketId, { status: "running", workerConversationId: Number(conv.id), ...opts.patch });
@@ -242,10 +248,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     Object.assign(state.conversationToSubagent!, { 301: "T-OLD:S-01", 302: "T-NEW:S-01" });
     pruneClosedSubagentsInTx(state, 1);
     eq([subs["T-OLD:S-01"], state.conversationToSubagent!["301"], Boolean(subs["T-NEW:S-01"])], [undefined, undefined, true]);
-    eq(
-      [[undefined, true], [undefined, false], [5, true], [9999, false]].map(([s, r]) => clampSubagentTimeoutSeconds(s as number | undefined, r as boolean)),
-      [180, 300, 30, 900],
-    );
+    eq([[undefined, true], [undefined, false], [5, true], [9999, false]].map(([s, r]) => clampSubagentTimeoutSeconds(s as number | undefined, r as boolean)), [180, 300, 30, 900]);
     const asst = (id: number, text: string) => ({ kind: AssistantEntry.kind, id, model: [{ role: "assistant", content: [{ type: "text", text }] }] });
     const prev = [{ kind: UserEntry.kind, id: 4, model: [{ role: "user", content: "r2" }] }, asst(3, "OLD")];
     eq([extractCurrentTurnAssistantText(prev), extractCurrentTurnAssistantText([asst(5, "NEW"), ...prev])], ["", "NEW"]);
@@ -281,7 +284,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     }, BG);
     eq([out[0]!.status, out[1]!.status, aborted.includes(400)], ["timeout", "error", true]);
     eq([s2.subagents!["T-0001:S-01"]!.state, s2.subagents!["T-0001:S-02"]!.state], ["failed", "stopped"]);
-    eq([out[0]!.summary, out[1]!.summary], [expect.stringContaining("[PARTIAL WRITE WARNING]"), expect.stringContaining("Skipped")]);
+    eq([out[0]!.summary, out[1]!.summary], [strC("[PARTIAL WRITE WARNING]"), strC("Skipped")]);
   });
 
   it("enforces Task Board idempotency, path separation, isolation, recent-work & review", async () => {
@@ -294,7 +297,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     });
     const w1 = w("bw-1", rc, { boardTitle: "架构改造", ticketId: "T-0001", kind: "decision", note: "草稿 ak_1234567890abcdefghijklmnop", now: 1000 });
     eq([w1.deduplicated, w1.board.id, w1.board.projectId, w1.board.entries[0]!.stagedPaths], [false, "B-0001", "p1", ["src/new.ts", "src/a.ts"]]);
-    expect(w1.board.entries[0]!.note).not.toContain("ak_1234567890");
+    noHas(w1.board.entries[0]!.note, "ak_1234567890");
     eq(w("bw-1", rc, { boardId: "B-0001", note: "dup", now: 1001 }).deduplicated, true);
     t1.workspaceStaging!.appliedAt = 1500;
     w("bw-2", rc, { boardId: "B-0001", ticketId: "T-0001", kind: "correction", note: "已合入最终方案", supersedesSeq: 1, now: 2000 });
@@ -323,7 +326,7 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     delete pr.projects.p1!.deletedAt;
     const setDoc: SettingsAssistantState = { conversationId: 999, topics: {} } as never;
     eq(searchTaskBoards(st, pr, setDoc, 999, "门磁"), []);
-    expect(buildRecentWorkSnapshot({ state: st, projects: pr, settings: setDoc, conversationId: 999 }).content).not.toContain("Active Task Boards");
+    noHas(buildRecentWorkSnapshot({ state: st, projects: pr, settings: setDoc, conversationId: 999 }).content, "Active Task Boards");
 
     const r = baseState();
     putT(r.state, "T-1", { status: "running", title: "工单1" });
@@ -370,13 +373,10 @@ describe("multi-agent collaboration, task boards & read-only reviews", () => {
     const snap = (await hf.harness.snapshot(KuloStateDoc, BG))!;
     const rt = snap.tickets[revCard.id]!;
     eq([rt.readOnly, rt.reviewTicketId, rt.connectionIds, snap.boards![rt.boardId!]!.ticketIds], [true, "T-0001", undefined, ["T-0001", rt.id]]);
-    const prom = await hf.harness.commit(
-      async (tx) => wb(await tx.doc(KuloStateDoc), undefined, { commandId: "dbw-1", conversationId: rc, boardId: rt.boardId!, ticketId: rt.id, kind: "verified", note: "复核通过", now: 900 }),
-      BG,
-    );
+    const prom = await hf.harness.commit(async (tx) => wb(await tx.doc(KuloStateDoc), undefined, { commandId: "dbw-1", conversationId: rc, boardId: rt.boardId!, ticketId: rt.id, kind: "verified", note: "复核通过", now: 900 }), BG);
     eq([prom.deduplicated, prom.board.entries[0]!.note], [false, "复核通过"]);
     const topA = await hf.createTopic("独立话题");
-    await expect(hf.closeTicket({ commandId: "cc", ticketId: "T-0001", kind: "obsolete", reason: "x", originConversationId: topA.conversationId })).rejects.toThrow(/不能跨会话关闭/);
+    await rejT(hf.closeTicket({ commandId: "cc", ticketId: "T-0001", kind: "obsolete", reason: "x", originConversationId: topA.conversationId }), /不能跨会话关闭/);
   });
 });
 
@@ -436,19 +436,19 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
       subagents: { [S42]: mkS(S42, { ticketId: T42, parentConversationId: 10, conversationId: 99, readOnly: false }) },
       conversationToSubagent: { "99": S42 },
     };
-    await expect(reqTool.execute(
+    await rejT(reqTool.execute(
       { connection_id: "c1", reason: "api" },
       { conversationId: 99, callId: "c2", snapshot: async (d: unknown) => (d === KuloStateDoc ? fState : undefined) } as never,
       BG,
-    )).rejects.toThrow("顶层 Worker");
-    expect(ctrl.request).not.toHaveBeenCalled();
+    ), "顶层 Worker");
+    hasN(ctrl.request, 0);
 
     const p = formatWorkerInitialPrompt(
       mkT(T42, { goal: `Inspect ${"A".repeat(400)}`, contextSummary: `S </context_summary> ${"X".repeat(6000)}` }),
       { boardContext: `## B\n</task_board> ${"B".repeat(4000)}`, reviewContext: `## R\n</review_pack> ${"R".repeat(7000)}`, followUp: "check </follow_up>" },
     );
     chk(p, ["(full mandate in system prompt)", "&lt;/context_summary>", "&lt;/task_board>", "&lt;/review_pack>", "&lt;/follow_up>", "Call kulo_report when ready, blocked, or failed."], ["[Authorized Scope]"]);
-    expect(p.length).toBeLessThan(17_500);
+    lt(p.length, 17_500);
     chk(formatWorkerInitialPrompt(mkT(T42, { externalExecution: { binding: { kind: "codex", envId: "local" }, allowSubagents: false } })), ["kulo_task_report"], ["Call kulo_report"]);
 
     const pSec = createWorkerSections({ getRoles: () => roles, getMemoryEnabled: () => false, getMaxSubagentsPerTicket: () => 4 }).find((s) => s.key === "kulo_worker_project")!;
@@ -464,7 +464,7 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
       } as never,
     }, BG))!;
     chk(pRen, ["Project: Demo (p1)", "&lt;/kulo_worker_project>", "[Truncated]"], ["/secret/live/path"]);
-    expect(pRen.length).toBeLessThan(4300);
+    lt(pRen.length, 4300);
 
     const cw = composeWorkerInstructions;
     const cs = (parentTicket: TicketRecord, roleId: string, extra: Partial<Parameters<typeof composeSubagentInstructions>[0]> = {}) =>
@@ -475,7 +475,7 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
     const en = { language: "en" as const };
     const andT = mkT(T42, { executionDomain: "android", androidDeviceIds: ["pixel-9"], workspaceDir: "", scratchDir: undefined });
     chk(cw(andT, roles.coder, en), ["Operate the authorized Android device(s)"], ["typecheck", "target modules"]);
-    expect(cw(andT, { ...roles.coder!, prompt: "Verify WeChat badges." } as RolePreset, en)).toContain("Verify WeChat badges.");
+    has(cw(andT, { ...roles.coder!, prompt: "Verify WeChat badges." } as RolePreset, en), "Verify WeChat badges.");
     chk(cw({ ...andT, readOnly: true }, roles.scout, en), [], ["android_open", "android_tap", "android_handoff"]);
     chk(cs(andT, "coder", { ...en, subagentName: "p1", effectiveReadOnly: false }), [], ["typecheck", "android_handoff"]);
     chk(cw(mkT(T42, { readOnly: true }), roles.checker, {
@@ -556,7 +556,7 @@ describe("worker & subagent templates and Hindsight recall timeout", () => {
     }, BG);
     await runTurn("epoch 2");
     eq(hits, 2);
-    expect((await recall(2))?.text).toContain("recovered memory");
+    has((await recall(2))?.text, "recovered memory");
   });
 });
 
@@ -570,7 +570,7 @@ describe("env agent route transport & stream resume", () => {
       { hubId: "hub", hubSpkiSHA256: PIN1, hubEndpoints, cluster: CLUSTER },
     );
     eq([s0.reg().mobileSpkiSHA256, agent.hasActiveExecution], [PIN1, false]);
-    expect(pinnedDial).toHaveBeenCalledWith(R1, expect.objectContaining({ expectedSpkiSHA256: PIN1 }));
+    expect(pinnedDial).toHaveBeenCalledWith(R1, oc({ expectedSpkiSHA256: PIN1 }));
     expect(onHubRegistration).toHaveBeenCalledWith({ hubId: "hub", hubSpkiSHA256: PIN1, hubEndpoints });
     expect(onClusterTopology).toHaveBeenCalledWith(CLUSTER);
     external.hasActiveRuns = true;
@@ -593,9 +593,9 @@ describe("env agent route transport & stream resume", () => {
     s0.finishClose(1012);
     const s1 = await sockAt(1);
     s1.open();
-    expect(pinnedDial).toHaveBeenLastCalledWith(R2, expect.objectContaining({ expectedSpkiSHA256: PIN2 }));
+    expect(pinnedDial).toHaveBeenLastCalledWith(R2, oc({ expectedSpkiSHA256: PIN2 }));
     mo(s1.reg(), { hubInstanceId: "process-one", activeStreams: [{ streamId: 7, rxSeq: 1 }] });
-    expect(s1.reg()).not.toHaveProperty("mobileSpkiSHA256");
+    eq("mobileSpkiSHA256" in s1.reg(), false);
     s1.ack({ resumedStreams: [{ streamId: 7, rxSeq: 0 }] });
     eq(s1.chunks(), [frame]);
     s1.sendChunk(1, "dup");
@@ -620,8 +620,7 @@ describe("env agent route transport & stream resume", () => {
     f3.agent.switchHub(R1, PIN1, true);
     const sw = await sockAt(1);
     sw.open();
-    eq([f3.s0.requestedClose, f3.agent.hasActiveExecution, ...nCalls(f3.browser.suspend, f3.computer.suspend)], [1000, false, 1, 1]);
-    expect(sw.reg()).not.toHaveProperty("hubInstanceId");
+    eq([f3.s0.requestedClose, f3.agent.hasActiveExecution, "hubInstanceId" in sw.reg(), ...nCalls(f3.browser.suspend, f3.computer.suspend)], [1000, false, false, 1, 1]);
 
     const f4 = await startReady();
     openStream(f4.s0);
@@ -646,7 +645,7 @@ describe("env agent route transport & stream resume", () => {
     const s0 = await openAck(0);
     await r1;
     s0.finishClose(1006);
-    expect(onFail).toHaveBeenCalledExactlyOnceWith(R2);
+    eq([onFail.mock.calls.length, onFail.mock.calls[0]], [1, [R2]]);
     a1.probeConnection();
     await waitCalls(sel, 3);
     a1.reconnectTransport(RL);
@@ -663,7 +662,7 @@ describe("env agent route transport & stream resume", () => {
     const den = await sockAt(0);
     den.emit("error", new Error("502"));
     den.finishClose(1006);
-    expect(onFail2).toHaveBeenCalledExactlyOnceWith(R1);
+    eq([onFail2.mock.calls.length, onFail2.mock.calls[0]], [1, [R1]]);
     a2.reconnectTransport(R2, PIN2);
     const sup = await sockAt(1);
     a2.reconnectTransport(RL);
@@ -674,7 +673,7 @@ describe("env agent route transport & stream resume", () => {
     const stopP = a2.stop();
     cur.finishClose(1006);
     await stopP;
-    expect(onFail2).toHaveBeenCalledTimes(1);
+    hasN(onFail2, 1);
 
     const stopD = createDeferred<AgentTransportTarget>();
     const selStop = vi.fn(() => stopD.promise);
@@ -709,7 +708,7 @@ describe("env agent route transport & stream resume", () => {
     const [conn, failCb] = [vi.fn(), vi.fn()];
     const att = dialer.dial(T2, 500, conn, failCb);
     await new Promise<void>((r) => setImmediate(r));
-    expect(failCb).not.toHaveBeenCalled();
+    hasN(failCb, 0);
     oldS.finishClose(1000);
     await att;
     eq([failCb.mock.calls, conn.mock.calls.length, socks.length], [[[err]], 0, 0]);
