@@ -12,19 +12,22 @@ export function computerPreviewSocketUrl(topicId: string): string {
 }
 
 export function useComputerPreview(topicId: string, enabled: boolean, surfaceVisible = true) {
-  const client = useMemo(() => new ComputerPreviewClient({ connect: () => new WebSocket(computerPreviewSocketUrl(topicId)) as unknown as PreviewSocket }), [topicId]);
+  const client = useMemo(() => new ComputerPreviewClient({
+    connect: () => new WebSocket(computerPreviewSocketUrl(topicId)) as unknown as PreviewSocket,
+  }), [topicId]);
   const state = useSyncExternalStore(client.subscribe, client.getSnapshot, () => EMPTY_PREVIEW_STATE);
-  useEffect(() => {
-    client.setSurfaceVisible(surfaceVisible);
-  }, [client, surfaceVisible]);
+  useEffect(() => { client.setSurfaceVisible(surfaceVisible); }, [client, surfaceVisible]);
   useEffect(() => {
     if (!enabled) return;
     client.setSurfaceVisible(surfaceVisible);
     client.start();
-    const visibility = () => client.setPageVisible(document.visibilityState !== "hidden");
-    visibility();
-    document.addEventListener("visibilitychange", visibility);
-    return () => { document.removeEventListener("visibilitychange", visibility); client.close(); };
+    const onVis = () => client.setPageVisible(document.visibilityState !== "hidden");
+    onVis();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      client.close();
+    };
   }, [client, enabled]);
   return { client, state };
 }

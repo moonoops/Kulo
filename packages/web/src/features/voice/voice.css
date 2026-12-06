@@ -15,4 +15,7 @@
 .kulo-voice-call-circle > svg { width: 22px; height: 22px; }
 .kulo-voice-transcript-expanded { display: flex; align-items: flex-end; flex-direction: column; max-width: min(440px, 100%); padding: var(--kulo-space-2) 0; }
 .kulo-voice-transcript-expanded > p { margin: 0; font-size: var(--kulo-text-body); line-height: var(--kulo-leading-body); white-space: pre-wrap; overflow-wrap: anywhere; }
-.kulo-voice-message-action-error { max-width: 280px; color: var(--danger); font-size: var(--kulo-text-caption); line-height: var(--kulo-leading-caption); overflow-wrap: anywhere; }
+.kulo-call-status-icon { display: inline-flex; width: 20px; height: 20px; flex: none; align-items: center; justify-content: center; }
+.kulo-call-status-icon--compact { width: 16px; height: 16px; }
+.kulo-call-status-anchor, .kulo-call-status-icon .mc-icon { width: 100%; height: 100%; }
+.kulo-call-status-dot { width: 6px; height: 6px; min-width: 6px; min-height: 6px; }

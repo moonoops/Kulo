@@ -1,9 +1,7 @@
 import { translate as t } from "../../kulo-i18n";
 
-export function isMicrophonePermissionFailure(cause: unknown): boolean {
-  return cause instanceof DOMException && (cause.name === "NotAllowedError" || cause.name === "SecurityError");
-}
+export const isMicrophonePermissionFailure = (cause: unknown): boolean =>
+  cause instanceof DOMException && (cause.name === "NotAllowedError" || cause.name === "SecurityError");
 
-export function microphonePermissionFailureMessage(): string {
-  return t("麦克风访问未获允许", "Microphone access is not allowed");
-}
+export const microphonePermissionFailureMessage = (): string =>
+  t("麦克风访问未获允许", "Microphone access is not allowed");

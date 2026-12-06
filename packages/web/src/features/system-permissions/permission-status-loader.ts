@@ -2,88 +2,84 @@ import type { DesktopSystemPermissions, SystemPermissionStatus } from "@kulo/pro
 import { readDesktopPermissions, readMicrophonePermission } from "./system-permissions";
 
 export interface PermissionStatusSnapshot {
-  microphone: SystemPermissionStatus | null;
-  desktop: DesktopSystemPermissions | null;
-  microphoneError: string | null;
-  desktopError: string | null;
-  microphoneChecking: boolean;
-  desktopChecking: boolean;
-  checking: boolean;
+  microphone: SystemPermissionStatus | null; desktop: DesktopSystemPermissions | null;
+  microphoneError: string | null; desktopError: string | null;
+  microphoneChecking: boolean; desktopChecking: boolean; checking: boolean;
 }
 
+const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
 export class PermissionStatusLoader {
-  #state: PermissionStatusSnapshot = { microphone: null, desktop: null, microphoneError: null, desktopError: null, microphoneChecking: false, desktopChecking: false, checking: false };
-  #listeners = new Set<() => void>();
-  #generation = 0;
-  #microphoneGeneration = 0;
-  #controller?: AbortController;
-  #target?: { envId: string; available: boolean; error: string | null };
-  #disposed = false;
+  private state: PermissionStatusSnapshot = { microphone: null, desktop: null, microphoneError: null, desktopError: null, microphoneChecking: false, desktopChecking: false, checking: false };
+  private readonly listeners = new Set<() => void>();
+  private gens = { desktop: 0, microphone: 0 };
+  private controller?: AbortController;
+  private target?: { envId: string; available: boolean; error: string | null };
+  private disposed = false;
 
   constructor(private readonly readMicrophone = readMicrophonePermission, private readonly readDesktop = readDesktopPermissions) {}
 
-  getSnapshot = (): PermissionStatusSnapshot => this.#state;
-  subscribe = (listener: () => void): (() => void) => { this.#listeners.add(listener); return () => this.#listeners.delete(listener); };
+  getSnapshot = () => this.state;
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
 
-  #publish(change: Partial<PermissionStatusSnapshot>): void {
-    this.#state = { ...this.#state, ...change };
-    this.#state.checking = this.#state.microphoneChecking || this.#state.desktopChecking;
-    for (const listener of this.#listeners) listener();
+  private publish(change: Partial<PermissionStatusSnapshot>) {
+    this.state = { ...this.state, ...change };
+    this.state.checking = this.state.microphoneChecking || this.state.desktopChecking;
+    for (const listener of this.listeners) listener();
   }
 
-  configure(envId: string, available: boolean, error: string | null): void {
-    const changed = this.#disposed || envId !== this.#target?.envId || available !== this.#target?.available || error !== this.#target?.error;
-    if (!changed) return;
-    this.#disposed = false;
-    this.#target = { envId, available, error };
-    this.#publish({ desktop: null, desktopError: error });
+  private async runSlot<K extends "desktop" | "microphone">(slot: K, load: () => Promise<PermissionStatusSnapshot[K]>) {
+    const gen = ++this.gens[slot];
+    const active = () => !this.disposed && gen === this.gens[slot];
+    this.publish({ [`${slot}Checking`]: true, [`${slot}Error`]: null } as Partial<PermissionStatusSnapshot>);
+    try {
+      const value = await load();
+      if (active()) this.publish({ [slot]: value } as Partial<PermissionStatusSnapshot>);
+    } catch (cause) {
+      if (active()) this.publish({ [slot]: null, [`${slot}Error`]: errorText(cause) } as Partial<PermissionStatusSnapshot>);
+    } finally {
+      if (active()) this.publish({ [`${slot}Checking`]: false } as Partial<PermissionStatusSnapshot>);
+    }
+  }
+
+  configure(envId: string, available: boolean, error: string | null) {
+    if (!this.disposed && envId === this.target?.envId && available === this.target?.available && error === this.target?.error) return;
+    this.disposed = false;
+    this.target = { envId, available, error };
+    this.publish({ desktop: null, desktopError: error });
     void this.refresh();
   }
 
   async refresh(): Promise<PermissionStatusSnapshot> {
-    if (this.#disposed) return this.#state;
-    await Promise.all([this.refreshMicrophone(), this.refreshDesktop()]);
-    return this.#state;
+    if (!this.disposed) await Promise.all([this.refreshMicrophone(), this.refreshDesktop()]);
+    return this.state;
   }
 
-  async refreshDesktop(): Promise<void> {
-    if (this.#disposed) return;
-    const generation = ++this.#generation;
-    this.#controller?.abort();
-    const controller = this.#controller = new AbortController();
-    const target = this.#target;
-    this.#publish({ desktopChecking: Boolean(target?.available), desktopError: target?.error ?? null });
-    if (!target?.available) return;
-    const active = () => !this.#disposed && generation === this.#generation;
-    const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
-    try {
-      const desktop = await this.readDesktop(target.envId, controller.signal);
-      if (active()) this.#publish({ desktop });
-    } catch (cause) {
-      if (active()) this.#publish({ desktop: null, desktopError: message(cause) });
-    } finally {
-      if (active()) this.#publish({ desktopChecking: false });
+  async refreshDesktop() {
+    if (this.disposed) return;
+    this.controller?.abort();
+    const ctrl = new AbortController();
+    this.controller = ctrl;
+    if (!this.target?.available) {
+      this.gens.desktop++;
+      return this.publish({ desktopChecking: false, desktopError: this.target?.error ?? null });
     }
+    const { envId } = this.target;
+    await this.runSlot("desktop", () => this.readDesktop(envId, ctrl.signal));
   }
 
-  async refreshMicrophone(): Promise<void> {
-    if (this.#disposed) return;
-    const generation = ++this.#microphoneGeneration;
-    const active = () => !this.#disposed && generation === this.#microphoneGeneration;
-    this.#publish({ microphoneChecking: true, microphoneError: null });
-    try {
-      const microphone = await this.readMicrophone();
-      if (active()) this.#publish({ microphone });
-    } catch (cause) {
-      if (active()) this.#publish({ microphone: null, microphoneError: cause instanceof Error ? cause.message : String(cause) });
-    } finally { if (active()) this.#publish({ microphoneChecking: false }); }
+  async refreshMicrophone() {
+    if (!this.disposed) await this.runSlot("microphone", () => this.readMicrophone());
   }
 
-  dispose(): void {
-    this.#disposed = true;
-    this.#generation++;
-    this.#microphoneGeneration++;
-    this.#controller?.abort();
-    this.#listeners.clear();
+  dispose() {
+    this.disposed = true;
+    this.gens.desktop++;
+    this.gens.microphone++;
+    this.controller?.abort();
+    this.listeners.clear();
   }
 }

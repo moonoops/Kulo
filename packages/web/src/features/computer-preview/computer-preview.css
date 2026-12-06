@@ -1,50 +1,21 @@
 @reference "../../kulo.css";
 
-.kulo-task-preview {
-  display: block;
-}
-
-.kulo-task-preview-controls {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: var(--kulo-space-1);
-}
-
 .kulo-task-preview-body:not([hidden]) {
   display: flex;
   flex-direction: column;
   gap: var(--kulo-space-2);
   padding: 0 var(--kulo-space-3) var(--kulo-space-2);
 }
-
-.kulo-task-preview-viewport-frame {
-  position: relative;
-  width: 100%;
-}
-
 .kulo-task-preview-viewport {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
   aspect-ratio: 16 / 10;
   max-height: 176px;
-  overflow: hidden;
-  border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--background);
   transition: border-color 150ms ease;
 }
-
-.kulo-task-preview-viewport[data-zoomable="true"] {
-  cursor: zoom-in;
-}
-
+.kulo-task-preview-viewport[data-zoomable="true"] { cursor: zoom-in; }
 .kulo-task-preview-viewport[data-zoomable="true"]:hover {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--border));
 }
-
 .kulo-task-preview-zoom-button {
   position: absolute;
   top: var(--kulo-space-2);
@@ -52,173 +23,38 @@
   z-index: 2;
   backdrop-filter: blur(8px);
 }
-
 .kulo-task-preview-orphan-head {
-  display: flex;
-  align-items: center;
-  gap: var(--kulo-space-1);
-  min-width: 0;
   padding: var(--kulo-space-2) var(--kulo-space-2) var(--kulo-space-2) var(--kulo-list-padding-inline);
 }
-
-.kulo-task-preview-orphan-head > .kulo-task-title {
-  flex: 1;
-}
-
+.kulo-task-preview-orphan-head > .kulo-task-title { flex: 1; }
 .kulo-computer-preview-sessions {
   @apply scrollbar;
-  display: flex;
-  gap: var(--kulo-space-2);
-  overflow-x: auto;
-  padding-bottom: var(--kulo-space-1);
 }
-
-.kulo-computer-preview-image {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-
-.kulo-computer-preview-placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--kulo-space-2);
-  max-width: 100%;
-  padding: var(--kulo-space-3);
-  text-align: center;
-  overflow-wrap: anywhere;
-}
-
-.kulo-computer-preview-feedback {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--kulo-space-2);
-  overflow-wrap: anywhere;
-}
-
 .kulo-task-preview > .kulo-computer-preview-feedback {
   padding: 0 var(--kulo-space-3) var(--kulo-space-3);
 }
-
 .kulo-computer-preview-feedback > span {
   flex: 1 1 120px;
   min-width: 0;
 }
-
-.kulo-computer-preview-modal-container {
-  min-width: 0;
-  width: 100%;
-}
-
 .kulo-computer-preview-modal-dialog {
-  min-width: 0;
-  width: 100%;
   max-width: 1200px;
-  height: 100%;
   gap: var(--kulo-form-gap);
   padding: var(--kulo-space-4);
-  overflow: hidden;
 }
-
-.kulo-computer-preview-modal-header {
-  display: flex;
-  flex-direction: column;
-  gap: var(--kulo-space-1);
-  min-width: 0;
-  padding-inline-end: 48px;
-}
-
-.kulo-computer-preview-modal-title {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.kulo-computer-preview-modal-body {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: var(--kulo-space-2);
-  min-height: 0;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-}
-
-.kulo-computer-preview-modal-stage {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  justify-content: center;
-  min-height: 0;
-  width: 100%;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--background);
-}
-
-.kulo-computer-preview-modal-footer {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--kulo-space-2);
-  margin: 0;
-}
-
-.kulo-computer-preview-modal-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--kulo-control-gap);
-  margin-inline-start: auto;
-}
-
-.kulo-computer-handoff-bar {
-  display: flex;
-  flex-direction: column;
-  gap: var(--kulo-space-2);
-}
-
-.kulo-computer-handoff-paste {
-  display: flex;
-  align-items: center;
-  gap: var(--kulo-control-gap);
-}
-
 .kulo-computer-preview-modal-stage[data-interactive="true"] {
   cursor: pointer;
   border-color: var(--accent);
 }
-
 .kulo-computer-preview-modal-stage[data-interactive="true"]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
-
-.kulo-preview-titlebar-trigger {
-  flex: none;
-}
-
+.kulo-preview-titlebar-trigger { flex: none; }
 @media (pointer: coarse) {
-  .kulo-computer-preview-modal-actions .button {
-    min-height: 44px;
-    min-width: 44px;
-  }
+  .kulo-computer-preview-modal-actions .button { min-height: 44px; min-width: 44px; }
 }
-
 @media (prefers-reduced-motion: reduce) {
-  .kulo-task-preview-viewport {
-    transition: none;
-  }
+  .kulo-task-preview-viewport { transition: none; }
 }
-
-:root[data-reduce-motion="true"] .kulo-task-preview-viewport {
-  transition: none;
-}
+:root[data-reduce-motion="true"] .kulo-task-preview-viewport { transition: none; }

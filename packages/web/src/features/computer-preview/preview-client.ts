@@ -1,4 +1,5 @@
-import { COMPUTER_PREVIEW_MAX_DATA, isComputerPreviewUpdate, type ComputerPreviewFrame, type ComputerPreviewInputEvent, type ComputerPreviewSessionView, type ComputerPreviewUpdate } from "@kulo/protocol";
+import { COMPUTER_PREVIEW_MAX_DATA, isComputerPreviewUpdate } from "@kulo/protocol";
+import type * as P from "@kulo/protocol";
 
 export interface PreviewSocket {
   readyState: number;
@@ -9,68 +10,38 @@ export interface PreviewSocket {
   send(message: string): void;
   close(): void;
 }
-
-export interface PreviewDisplay {
-  state: ComputerPreviewUpdate["state"];
-  imageUrl?: string;
-  capturedAt?: number;
-  deviceWidth?: number;
-  deviceHeight?: number;
-  message?: string;
-  permissionRequired?: ComputerPreviewUpdate["permissionRequired"];
-}
-
-export interface PreviewStopState { pending: boolean; accepted?: boolean; error?: string }
+export type PreviewDisplay = {
+  state: P.ComputerPreviewUpdate["state"]; imageUrl?: string; capturedAt?: number;
+  deviceWidth?: number; deviceHeight?: number; message?: string; permissionRequired?: P.ComputerPreviewUpdate["permissionRequired"];
+};
+export type PreviewStopState = { pending: boolean; accepted?: boolean; error?: string };
 export interface ComputerPreviewState {
-  sessions: ComputerPreviewSessionView[];
-  selectedId?: string;
-  activeTicketId?: string;
-  selectedByTicket: Record<string, string>;
-  displays: Record<string, PreviewDisplay>;
-  stops: Record<string, PreviewStopState>;
-  collapsed: boolean;
-  expanded: boolean;
-  connection: "connecting" | "connected" | "reconnecting";
-  error?: string;
+  sessions: P.ComputerPreviewSessionView[]; selectedId?: string; activeTicketId?: string;
+  selectedByTicket: Record<string, string>; displays: Record<string, PreviewDisplay>;
+  stops: Record<string, PreviewStopState>; collapsed: boolean; expanded: boolean;
+  connection: "connecting" | "connected" | "reconnecting"; error?: string;
 }
 
 export const EMPTY_PREVIEW_STATE: ComputerPreviewState = {
   sessions: [], selectedByTicket: {}, displays: {}, stops: {}, collapsed: false, expanded: false, connection: "connecting",
 };
 
-function validHandoff(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const h = value as Record<string, unknown>;
-  return typeof h.requestId === "string" && h.requestId.length > 0 && h.requestId.length <= 200
-    && typeof h.reason === "string" && h.reason.length > 0 && h.reason.length <= 1000
-    && (h.target === "browser" || h.target === "desktop")
-    && typeof h.expiresAt === "number" && Number.isFinite(h.expiresAt)
-    && typeof h.interactive === "boolean"
-    && (h.cardId === undefined || typeof h.cardId === "string")
-    && (h.url === undefined || typeof h.url === "string")
-    && (h.app === undefined || typeof h.app === "string");
-}
+const ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,255}$/;
+const BANNED = new Set(["__proto__", "constructor", "prototype"]);
+const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
+const isStr = (v: unknown, max: number, min = 1): v is string => typeof v === "string" && v.length >= min && v.length <= max;
+const optStr = (v: unknown, max?: number) => v === undefined || (typeof v === "string" && (max === undefined || v.length <= max));
+const isId = (v: unknown): v is string => typeof v === "string" && ID_RE.test(v) && !BANNED.has(v);
+const validHandoff = (v: unknown) =>
+  v === undefined || (isObj(v) && isStr(v.requestId, 200) && isStr(v.reason, 1000) && (v.target === "browser" || v.target === "desktop")
+    && typeof v.expiresAt === "number" && Number.isFinite(v.expiresAt) && typeof v.interactive === "boolean" && optStr(v.cardId) && optStr(v.url) && optStr(v.app));
+const validSession = (v: unknown): v is P.ComputerPreviewSessionView =>
+  isObj(v) && isId(v.id) && isId(v.ticketId) && isStr(v.envId, 2000) && isStr(v.deviceName, 2000) && isStr(v.title, 2000)
+  && (v.tool === "browser" || v.tool === "desktop") && optStr(v.app, 256) && validHandoff(v.handoff);
 
-function session(value: unknown): value is ComputerPreviewSessionView {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const v = value as Record<string, unknown>;
-  const identifier = (input: unknown) => typeof input === "string" && /^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,255}$/.test(input) && !["__proto__", "constructor", "prototype"].includes(input);
-  return identifier(v.id) && identifier(v.ticketId)
-    && ["envId", "deviceName", "title"].every((key) => typeof v[key] === "string" && (v[key] as string).length > 0 && (v[key] as string).length <= 2000)
-    && (v.tool === "browser" || v.tool === "desktop")
-    && (v.app === undefined || typeof v.app === "string" && v.app.length <= 256)
-    && validHandoff(v.handoff);
-}
+export const previewFrameUrl = (frame: P.ComputerPreviewFrame) =>
+  URL.createObjectURL(new Blob([Uint8Array.from(atob(frame.data), (c) => c.charCodeAt(0))], { type: frame.mimeType }));
 
-export function previewFrameUrl(frame: ComputerPreviewFrame): string {
-  const raw = atob(frame.data);
-  const bytes = new Uint8Array(raw.length);
-  for (let index = 0; index < raw.length; index++) bytes[index] = raw.charCodeAt(index);
-  return URL.createObjectURL(new Blob([bytes], { type: frame.mimeType }));
-}
-
-/** Owns one latest frame per active session; no image enters the chat history. */
 export class ComputerPreviewClient {
   #state: ComputerPreviewState = EMPTY_PREVIEW_STATE;
   #socket?: PreviewSocket;
@@ -78,296 +49,215 @@ export class ComputerPreviewClient {
   #timer?: ReturnType<typeof setTimeout>;
   #closed = true;
   #retry = 0;
-  #generation = 0;
-  #pageVisible = true;
-  #surfaceVisible = true;
+  #gen = 0;
+  #pageVis = true;
+  #surfaceVis = true;
 
-  constructor(readonly options: {
-    connect(): PreviewSocket;
-    createImageUrl?: (frame: ComputerPreviewFrame) => string;
-    revokeImageUrl?: (url: string) => void;
-  }) {}
+  constructor(readonly options: { connect(): PreviewSocket; createImageUrl?: (frame: P.ComputerPreviewFrame) => string; revokeImageUrl?: (url: string) => void }) {}
 
-  getSnapshot = (): ComputerPreviewState => this.#state;
-  subscribe = (listener: () => void): (() => void) => {
+  getSnapshot = () => this.#state;
+  subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   };
 
-  #set(next: ComputerPreviewState): void {
+  #set(next: ComputerPreviewState) {
     this.#state = next;
-    for (const listener of this.#listeners) listener();
+    for (const fn of this.#listeners) fn();
   }
-
-  #revoke(url?: string): void {
-    if (url) (this.options.revokeImageUrl ?? URL.revokeObjectURL)(url);
+  #patch(patch: Partial<ComputerPreviewState>) { this.#set({ ...this.#state, ...patch }); }
+  #patchVis(patch: Partial<ComputerPreviewState>) {
+    this.#patch(patch);
+    this.#sendVis();
   }
-
+  #revoke(url?: string) { if (url) (this.options.revokeImageUrl ?? URL.revokeObjectURL)(url); }
   #releaseFrames(): Record<string, PreviewDisplay> {
-    const displays: Record<string, PreviewDisplay> = {};
-    for (const [id, display] of Object.entries(this.#state.displays)) {
-      this.#revoke(display.imageUrl);
-      displays[id] = { state: "connecting" };
+    const out: Record<string, PreviewDisplay> = {};
+    for (const [id, d] of Object.entries(this.#state.displays)) {
+      this.#revoke(d.imageUrl);
+      out[id] = { state: "connecting" };
     }
-    return displays;
+    return out;
+  }
+  #detach() {
+    const ws = this.#socket;
+    this.#socket = undefined;
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    ws.close();
+  }
+  #connect() {
+    if (this.#closed) return;
+    clearTimeout(this.#timer);
+    this.#detach();
+    const gen = ++this.#gen;
+    const active = () => !this.#closed && gen === this.#gen;
+    let ws: PreviewSocket;
+    try { ws = this.options.connect(); } catch { return this.#drop(gen); }
+    this.#socket = ws;
+    ws.onopen = () => {
+      if (!active()) return;
+      this.#retry = 0;
+      this.#patchVis({ connection: "connected", error: undefined });
+    };
+    ws.onmessage = (ev) => {
+      if (!active() || typeof ev.data !== "string") return;
+      if (ev.data.length > COMPUTER_PREVIEW_MAX_DATA + 65536) return this.#patch({ error: "invalid_preview" });
+      try { this.receive(JSON.parse(ev.data)); } catch { this.#patch({ error: "invalid_preview" }); }
+    };
+    ws.onerror = ws.onclose = () => { if (active()) this.#drop(gen); };
+  }
+  #drop(gen: number) {
+    if (this.#closed || gen !== this.#gen) return;
+    ++this.#gen;
+    this.#detach();
+    this.#patch({ displays: this.#releaseFrames(), connection: "reconnecting" });
+    this.#timer = setTimeout(() => this.#connect(), Math.min(1000 * 2 ** this.#retry++, 10_000));
+  }
+  #visible = (collapsed = this.#state.collapsed, expanded = this.#state.expanded) => this.#pageVis && (expanded || (this.#surfaceVis && !collapsed));
+  #sendVis() { if (this.#socket?.readyState === 1) this.#socket.send(JSON.stringify({ type: "preview.visibility", visible: this.#visible() })); }
+  #pick(s: P.ComputerPreviewSessionView, patch: Partial<ComputerPreviewState> = {}, syncVis = false) {
+    const next = { selectedId: s.id, activeTicketId: s.ticketId, selectedByTicket: { ...this.#state.selectedByTicket, [s.ticketId]: s.id }, ...patch };
+    if (syncVis) this.#patchVis(next);
+    else this.#patch(next);
+  }
+  #applySessions(sessions: P.ComputerPreviewSessionView[]) {
+    const prev = this.#state;
+    const prevById = new Map(prev.sessions.map((s) => [s.id, s]));
+    const displays: Record<string, PreviewDisplay> = {};
+    const stops: Record<string, PreviewStopState> = {};
+    const selectedByTicket: Record<string, string> = {};
+    const added = new Map<string, string>();
+    for (const s of sessions) {
+      const old = prevById.get(s.id);
+      const same = old?.ticketId === s.ticketId && old.tool === s.tool && old.envId === s.envId && old.app === s.app;
+      if (!same) this.#revoke(prev.displays[s.id]?.imageUrl);
+      displays[s.id] = same ? (prev.displays[s.id] ?? { state: "connecting" }) : { state: "connecting" };
+      if (prev.stops[s.ticketId]) stops[s.ticketId] = prev.stops[s.ticketId]!;
+      if (prevById.size > 0 && !prevById.has(s.id)) added.set(s.ticketId, s.id);
+      if (!selectedByTicket[s.ticketId]) {
+        const saved = prev.selectedByTicket[s.ticketId];
+        selectedByTicket[s.ticketId] = saved && sessions.some((x) => x.ticketId === s.ticketId && x.id === saved) ? saved : s.id;
+      }
+    }
+    for (const [tid, id] of added) if (!(prev.expanded && prev.selectedId && selectedByTicket[tid] === prev.selectedId)) selectedByTicket[tid] = id;
+    for (const [id, d] of Object.entries(prev.displays)) if (!displays[id]) this.#revoke(d.imageUrl);
+    const empty = sessions.length === 0;
+    const selOk = Boolean(prev.selectedId && sessions.some((s) => s.id === prev.selectedId));
+    const activeTicketId = empty ? undefined : prev.activeTicketId && sessions.some((s) => s.ticketId === prev.activeTicketId) ? prev.activeTicketId : sessions[0]!.ticketId;
+    const selectedId = empty ? undefined : prev.expanded && selOk ? prev.selectedId : (activeTicketId ? selectedByTicket[activeTicketId] : undefined) ?? (selOk ? prev.selectedId : sessions[0]!.id);
+    const collapsed = empty ? false : prev.collapsed;
+    const expanded = empty ? false : prev.expanded && selOk;
+    const visChanged = this.#visible(collapsed, expanded) !== this.#visible();
+    this.#patch({ sessions, displays, stops, selectedByTicket, activeTicketId, selectedId, collapsed, expanded, error: undefined });
+    if (visChanged) this.#sendVis();
+  }
+  #applyUpdate(id: string, u: P.ComputerPreviewUpdate) {
+    const target = this.#state.sessions.find((s) => s.id === id);
+    if (!target) return;
+    const prev = this.#state.displays[id];
+    let display: PreviewDisplay = { state: u.state, message: u.message, permissionRequired: u.permissionRequired };
+    let fresh = false;
+    if (u.state === "live" && u.frame) {
+      if (prev?.capturedAt && u.frame.capturedAt < prev.capturedAt) return;
+      try {
+        display = { ...display, imageUrl: (this.options.createImageUrl ?? previewFrameUrl)(u.frame), capturedAt: u.frame.capturedAt, ...(u.frame.deviceWidth !== undefined ? { deviceWidth: u.frame.deviceWidth } : {}), ...(u.frame.deviceHeight !== undefined ? { deviceHeight: u.frame.deviceHeight } : {}) };
+        fresh = true;
+      } catch {
+        display = { state: "unavailable", message: "invalid_frame" };
+      }
+    } else if (u.state === "live" && prev?.imageUrl) display = { ...prev, state: "live", message: u.message };
+    if (display.imageUrl !== prev?.imageUrl) this.#revoke(prev?.imageUrl);
+    let { selectedByTicket, selectedId } = this.#state;
+    if (fresh) {
+      const curId = selectedByTicket[target.ticketId];
+      const curAt = curId ? (this.#state.displays[curId]?.capturedAt ?? 0) : 0;
+      const locked = this.#state.expanded && this.#state.selectedId === curId;
+      if (curId !== target.id && !locked && (display.capturedAt ?? 0) >= curAt) {
+        selectedByTicket = { ...selectedByTicket, [target.ticketId]: target.id };
+        if (!this.#state.expanded && this.#state.activeTicketId === target.ticketId) selectedId = target.id;
+      }
+    }
+    this.#patch({ displays: { ...this.#state.displays, [id]: display }, selectedByTicket, selectedId });
   }
 
-  start(): void {
+  start() {
     this.#closed = false;
     this.#connect();
   }
-
-  #detachSocket(): void {
-    const socket = this.#socket;
-    this.#socket = undefined;
-    if (!socket) return;
-    socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
-    socket.close();
+  receive(value: unknown) {
+    if (this.#closed || !isObj(value)) return;
+    if (value.type === "preview.sessions") {
+      const list = value.sessions;
+      const ok = Array.isArray(list) && list.length <= 16 && list.every(validSession) && new Set(list.map((s) => s.id)).size === list.length;
+      return ok ? this.#applySessions(list) : this.#patch({ error: "invalid_preview" });
+    }
+    if (value.type === "preview.update") return typeof value.id === "string" && isComputerPreviewUpdate(value.update) ? this.#applyUpdate(value.id, value.update) : this.#patch({ error: "invalid_preview" });
+    if (value.type === "preview.error" && isStr(value.message, 2000, 0)) return this.#patch({ error: value.message });
+    this.#patch({ error: "invalid_preview" });
   }
-
-  #connect(): void {
-    if (this.#closed) return;
-    clearTimeout(this.#timer);
-    this.#detachSocket();
-    const generation = ++this.#generation;
-    const active = () => !this.#closed && generation === this.#generation;
-    let socket: PreviewSocket;
-    try { socket = this.options.connect(); }
-    catch { this.#disconnected(generation); return; }
-    this.#socket = socket;
-    socket.onopen = () => {
-      if (!active()) return;
-      this.#retry = 0;
-      this.#set({ ...this.#state, connection: "connected", error: undefined });
-      this.#sendVisibility();
-    };
-    socket.onmessage = (event) => {
-      if (!active() || typeof event.data !== "string") return;
-      if (event.data.length > COMPUTER_PREVIEW_MAX_DATA + 64 * 1024) { this.#invalid(); return; }
-      let value: unknown;
-      try { value = JSON.parse(event.data); }
-      catch { this.#invalid(); return; }
-      this.receive(value);
-    };
-    socket.onerror = () => { if (active()) this.#disconnected(generation); };
-    socket.onclose = () => { if (active()) this.#disconnected(generation); };
-  }
-
-  #disconnected(generation: number): void {
-    if (this.#closed || generation !== this.#generation) return;
-    ++this.#generation;
-    this.#detachSocket();
-    this.#set({ ...this.#state, displays: this.#releaseFrames(), connection: "reconnecting" });
-    this.#timer = setTimeout(() => this.#connect(), Math.min(1000 * 2 ** this.#retry++, 10_000));
-  }
-
-  #invalid(): void {
-    this.#set({ ...this.#state, error: "invalid_preview" });
-  }
-
-  receive(value: unknown): void {
-    if (this.#closed || !value || typeof value !== "object" || Array.isArray(value)) return;
-    const v = value as Record<string, unknown>;
-    if (v.type === "preview.sessions") {
-      if (!Array.isArray(v.sessions) || v.sessions.length > 16 || !v.sessions.every(session) || new Set(v.sessions.map((item) => item.id)).size !== v.sessions.length) { this.#invalid(); return; }
-      const sessions = v.sessions;
-      const previousIds = new Set(this.#state.sessions.map((item) => item.id));
-      const displays: Record<string, PreviewDisplay> = {};
-      const stops: Record<string, PreviewStopState> = {};
-      const selectedByTicket: Record<string, string> = {};
-      const addedByTicket = new Map<string, string>();
-      for (const item of sessions) {
-        const previous = this.#state.sessions.find((entry) => entry.id === item.id);
-        if (previous?.ticketId === item.ticketId && previous.tool === item.tool && previous.envId === item.envId && previous.app === item.app) displays[item.id] = this.#state.displays[item.id] ?? { state: "connecting" };
-        else { this.#revoke(this.#state.displays[item.id]?.imageUrl); displays[item.id] = { state: "connecting" }; }
-        if (this.#state.stops[item.ticketId]) stops[item.ticketId] = this.#state.stops[item.ticketId]!;
-        if (previousIds.size > 0 && !previousIds.has(item.id)) {
-          addedByTicket.set(item.ticketId, item.id);
-        }
-        if (!selectedByTicket[item.ticketId]) {
-          const previousChoice = this.#state.selectedByTicket[item.ticketId];
-          selectedByTicket[item.ticketId] = previousChoice && sessions.some((entry) => entry.ticketId === item.ticketId && entry.id === previousChoice)
-            ? previousChoice
-            : item.id;
-        }
-      }
-      // Follow newly opened sessions on the same ticket unless the user is inspecting another session in the modal.
-      for (const [ticketId, addedId] of addedByTicket) {
-        const modalInspectingTicket = this.#state.expanded && this.#state.selectedId && selectedByTicket[ticketId] === this.#state.selectedId;
-        if (!modalInspectingTicket) selectedByTicket[ticketId] = addedId;
-      }
-      for (const [id, display] of Object.entries(this.#state.displays)) if (!displays[id]) this.#revoke(display.imageUrl);
-      const selectedStillExists = Boolean(this.#state.selectedId && sessions.some((item) => item.id === this.#state.selectedId));
-      const activeTicketId = sessions.length === 0
-        ? undefined
-        : this.#state.activeTicketId && sessions.some((item) => item.ticketId === this.#state.activeTicketId)
-          ? this.#state.activeTicketId
-          : sessions[0]!.ticketId;
-      const selectedId = sessions.length === 0
-        ? undefined
-        : this.#state.expanded && selectedStillExists
-          ? this.#state.selectedId
-          : (activeTicketId ? selectedByTicket[activeTicketId] : undefined)
-            ?? (selectedStillExists ? this.#state.selectedId : sessions[0]!.id);
-      const collapsed = sessions.length === 0 ? false : this.#state.collapsed;
-      const expanded = sessions.length === 0 ? false : this.#state.expanded && selectedStillExists;
-      const visibilityChanged = this.#effectiveVisible(collapsed, expanded) !== this.#effectiveVisible(this.#state.collapsed, this.#state.expanded);
-      this.#set({ ...this.#state, sessions, displays, stops, selectedByTicket, activeTicketId, selectedId, collapsed, expanded, error: undefined });
-      if (visibilityChanged) this.#sendVisibility();
-    } else if (v.type === "preview.update") {
-      if (typeof v.id !== "string" || !isComputerPreviewUpdate(v.update)) { this.#invalid(); return; }
-      const targetSession = this.#state.sessions.find((item) => item.id === v.id);
-      if (!targetSession) return;
-      const update = v.update;
-      const previous = this.#state.displays[v.id];
-      let display: PreviewDisplay = { state: update.state, message: update.message, permissionRequired: update.permissionRequired };
-      let hasFreshFrame = false;
-      if (update.state === "live" && update.frame) {
-        if (previous?.capturedAt && update.frame.capturedAt < previous.capturedAt) return;
-        try {
-          display = {
-            ...display,
-            imageUrl: (this.options.createImageUrl ?? previewFrameUrl)(update.frame),
-            capturedAt: update.frame.capturedAt,
-            ...(update.frame.deviceWidth !== undefined ? { deviceWidth: update.frame.deviceWidth } : {}),
-            ...(update.frame.deviceHeight !== undefined ? { deviceHeight: update.frame.deviceHeight } : {}),
-          };
-          hasFreshFrame = true;
-        }
-        catch { display = { state: "unavailable", message: "invalid_frame" }; }
-      } else if (update.state === "live" && previous?.imageUrl) display = { ...previous, state: "live", message: update.message };
-      if (display.imageUrl !== previous?.imageUrl) this.#revoke(previous?.imageUrl);
-      let selectedByTicket = this.#state.selectedByTicket;
-      let selectedId = this.#state.selectedId;
-      if (hasFreshFrame) {
-        const currentTicketSessionId = selectedByTicket[targetSession.ticketId];
-        const currentCapturedAt = currentTicketSessionId ? (this.#state.displays[currentTicketSessionId]?.capturedAt ?? 0) : 0;
-        const modalLocked = this.#state.expanded && this.#state.selectedId === currentTicketSessionId;
-        if (currentTicketSessionId !== targetSession.id && !modalLocked && (display.capturedAt ?? 0) >= currentCapturedAt) {
-          selectedByTicket = { ...selectedByTicket, [targetSession.ticketId]: targetSession.id };
-          if (!this.#state.expanded && this.#state.activeTicketId === targetSession.ticketId) {
-            selectedId = targetSession.id;
-          }
-        }
-      }
-      this.#set({ ...this.#state, displays: { ...this.#state.displays, [v.id]: display }, selectedByTicket, selectedId });
-    } else if (v.type === "preview.error") {
-      if (typeof v.message !== "string" || v.message.length > 2000) { this.#invalid(); return; }
-      this.#set({ ...this.#state, error: v.message });
-    } else this.#invalid();
-  }
-
-  #effectiveVisible(collapsed = this.#state.collapsed, expanded = this.#state.expanded): boolean {
-    return this.#pageVisible && (expanded || (this.#surfaceVisible && !collapsed));
-  }
-
-  #sendVisibility(): void {
-    if (this.#socket?.readyState === 1) this.#socket.send(JSON.stringify({ type: "preview.visibility", visible: this.#effectiveVisible() }));
-  }
-
-  sendInput(id: string, event: ComputerPreviewInputEvent): boolean {
-    if (this.#closed || this.#socket?.readyState !== 1) return false;
-    const target = this.#state.sessions.find((item) => item.id === id);
-    if (!target?.handoff?.interactive) return false;
+  sendInput(id: string, event: P.ComputerPreviewInputEvent): boolean {
+    if (this.#closed || this.#socket?.readyState !== 1 || !this.#state.sessions.find((s) => s.id === id)?.handoff?.interactive) return false;
     try {
       this.#socket.send(JSON.stringify({ type: "preview.input", id, event }));
       return true;
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   }
-
-  setPageVisible(visible: boolean): void { this.#pageVisible = visible; this.#sendVisibility(); }
-  setSurfaceVisible(visible: boolean): void {
-    if (this.#surfaceVisible === visible) return;
-    this.#surfaceVisible = visible;
-    this.#sendVisibility();
+  setPageVisible(visible: boolean) {
+    this.#pageVis = visible;
+    this.#sendVis();
   }
-  setCollapsed(collapsed: boolean): void { this.#set({ ...this.#state, collapsed }); this.#sendVisibility(); }
-  setExpanded(expanded: boolean): void {
-    this.#set({ ...this.#state, expanded, ...(expanded ? { collapsed: false } : {}) });
-    this.#sendVisibility();
+  setSurfaceVisible(visible: boolean) {
+    if (this.#surfaceVis === visible) return;
+    this.#surfaceVis = visible;
+    this.#sendVis();
   }
-  expandTicket(ticketId: string): void {
-    const matches = this.#state.sessions.filter((item) => item.ticketId === ticketId);
-    if (matches.length === 0) return;
-    const saved = this.#state.selectedByTicket[ticketId];
-    const targetId = saved && matches.some((item) => item.id === saved) ? saved : matches[0]!.id;
-    this.#set({
-      ...this.#state,
-      activeTicketId: ticketId,
-      selectedId: targetId,
-      selectedByTicket: { ...this.#state.selectedByTicket, [ticketId]: targetId },
-      collapsed: false,
-    });
-    this.#sendVisibility();
+  setCollapsed(collapsed: boolean) { this.#patchVis({ collapsed }); }
+  setExpanded(expanded: boolean) { this.#patchVis({ expanded, ...(expanded ? { collapsed: false } : {}) }); }
+  expandTicket(ticketId: string) {
+    const matches = this.#state.sessions.filter((s) => s.ticketId === ticketId);
+    if (!matches.length) return;
+    this.#pick(matches.find((s) => s.id === this.#state.selectedByTicket[ticketId]) ?? matches[0]!, { collapsed: false }, true);
   }
-  collapseTicket(ticketId: string): void {
-    if (this.#state.activeTicketId !== ticketId || this.#state.collapsed) return;
-    this.#set({ ...this.#state, collapsed: true });
-    this.#sendVisibility();
+  collapseTicket(ticketId: string) { if (this.#state.activeTicketId === ticketId && !this.#state.collapsed) this.#patchVis({ collapsed: true }); }
+  openModal(id?: string) {
+    const target = (id ? this.#state.sessions.find((s) => s.id === id) : undefined) ?? this.#state.sessions.find((s) => s.id === this.#state.selectedId) ?? this.#state.sessions[0];
+    if (target) this.#pick(target, { expanded: true }, true);
   }
-  openModal(id?: string): void {
-    const target = (id ? this.#state.sessions.find((item) => item.id === id) : undefined)
-      ?? this.#state.sessions.find((item) => item.id === this.#state.selectedId)
-      ?? this.#state.sessions[0];
-    if (!target) return;
-    this.#set({
-      ...this.#state,
-      selectedId: target.id,
-      activeTicketId: target.ticketId,
-      selectedByTicket: { ...this.#state.selectedByTicket, [target.ticketId]: target.id },
-      expanded: true,
-    });
-    this.#sendVisibility();
+  closeModal() { if (this.#state.expanded) this.#patchVis({ expanded: false }); }
+  select(id: string) {
+    const target = this.#state.sessions.find((s) => s.id === id);
+    if (target) this.#pick(target);
   }
-  closeModal(): void {
-    if (!this.#state.expanded) return;
-    this.#set({ ...this.#state, expanded: false });
-    this.#sendVisibility();
-  }
-  select(id: string): void {
-    const target = this.#state.sessions.find((item) => item.id === id);
-    if (!target) return;
-    this.#set({
-      ...this.#state,
-      selectedId: target.id,
-      activeTicketId: target.ticketId,
-      selectedByTicket: { ...this.#state.selectedByTicket, [target.ticketId]: target.id },
-    });
-  }
-
-  frameFailed(id: string, imageUrl: string): void {
+  frameFailed(id: string, imageUrl: string) {
     if (this.#state.displays[id]?.imageUrl !== imageUrl) return;
     this.#revoke(imageUrl);
-    this.#set({ ...this.#state, displays: { ...this.#state.displays, [id]: { state: "unavailable", message: "invalid_frame" } } });
+    this.#patch({ displays: { ...this.#state.displays, [id]: { state: "unavailable", message: "invalid_frame" } } });
   }
-
-  async stopTask(stop: (ticketId: string) => Promise<unknown>, explicitTicketId?: string): Promise<void> {
-    const ticketId = explicitTicketId ?? this.#state.sessions.find((item) => item.id === this.#state.selectedId)?.ticketId;
-    if (!ticketId || !this.#state.sessions.some((item) => item.ticketId === ticketId)) return;
-    if (this.#state.stops[ticketId]?.pending || this.#state.stops[ticketId]?.accepted) return;
+  async stopTask(stop: (ticketId: string) => Promise<unknown>, explicitTicketId?: string) {
+    const tid = explicitTicketId ?? this.#state.sessions.find((s) => s.id === this.#state.selectedId)?.ticketId;
+    const exists = () => Boolean(tid && this.#state.sessions.some((s) => s.ticketId === tid));
+    if (!tid || !exists() || this.#state.stops[tid]?.pending || this.#state.stops[tid]?.accepted) return;
     const pending: PreviewStopState = { pending: true };
-    this.#set({ ...this.#state, stops: { ...this.#state.stops, [ticketId]: pending } });
-    const change = (status: PreviewStopState) => {
-      if (!this.#closed && this.#state.stops[ticketId] === pending && this.#state.sessions.some((item) => item.ticketId === ticketId))
-        this.#set({ ...this.#state, stops: { ...this.#state.stops, [ticketId]: status } });
-    };
-    try { await stop(ticketId); change({ pending: false, accepted: true }); }
-    catch (error) { change({ pending: false, error: error instanceof Error ? error.message : "stop_failed" }); }
+    this.#patch({ stops: { ...this.#state.stops, [tid]: pending } });
+    const settle = (status: PreviewStopState) => { if (!this.#closed && this.#state.stops[tid] === pending && exists()) this.#patch({ stops: { ...this.#state.stops, [tid]: status } }); };
+    try {
+      await stop(tid);
+      settle({ pending: false, accepted: true });
+    } catch (error) {
+      settle({ pending: false, error: error instanceof Error ? error.message : "stop_failed" });
+    }
   }
-
-  retry(): void {
-    this.#set({ ...this.#state, displays: this.#releaseFrames(), connection: "connecting", error: undefined });
+  retry() {
+    this.#patch({ displays: this.#releaseFrames(), connection: "connecting", error: undefined });
     this.#retry = 0;
     this.#connect();
   }
-
-  close(): void {
+  close() {
     this.#closed = true;
-    ++this.#generation;
+    ++this.#gen;
     clearTimeout(this.#timer);
-    this.#detachSocket();
+    this.#detach();
     this.#releaseFrames();
     this.#set(EMPTY_PREVIEW_STATE);
   }

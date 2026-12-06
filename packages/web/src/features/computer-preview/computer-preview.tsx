@@ -1,522 +1,236 @@
-import { useEffect, useId, useRef, useState, type MutableRefObject, type RefObject } from "react";
-import { Button, Card, Modal, Spinner, Tooltip } from "@heroui/react";
-import type { ComputerPreviewInputEvent, ComputerPreviewSessionView, TicketCardView, TopicSummary } from "@kulo/protocol";
+import { useEffect, useRef, useState, type ComponentPropsWithoutRef, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { Alert, Button, Input, Modal, Spinner, TextField } from "@heroui/react";
+import type * as P from "@kulo/protocol";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import type { ComputerPreviewClient, ComputerPreviewState, PreviewDisplay } from "./preview-client";
-import { requestSystemPermissionHelp } from "../system-permissions/system-permissions";
-import {
-  ModalFooterComposer,
-  getFrozenTargetUnavailableReason,
-  type ModalFooterComposerTarget,
-} from "../chat/modal-footer-composer";
-import {
-  ComputerHandoffBar,
-  RemoteInputTracker,
-  buildComputerPreviewTarget,
-  keyEventModifiers,
-  mapImagePointerToDeviceCoords,
-  mouseButtonName,
-} from "./handoff-controls";
-export { buildComputerPreviewTarget } from "./handoff-controls";
-import "./computer-preview.css";
+import { ModalFooterComposer, getFrozenTargetUnavailableReason, type ModalFooterComposerTarget } from "../chat/modal-footer-composer";
+import { FEEDBACK_CLS, PreviewPermissionButton, PreviewStopFeedback, PreviewViewport, previewErrorText, type PreviewHostProps } from "./computer-preview-card";
+import type { PreviewDisplay } from "./preview-client";
 
-export type ComputerPreviewActions = Pick<
-  ComputerPreviewClient,
-  "setCollapsed" | "setExpanded" | "expandTicket" | "collapseTicket" | "openModal" | "closeModal" | "select" | "stopTask" | "retry" | "frameFailed"
-> & {
-  sendInput?: ComputerPreviewClient["sendInput"];
-};
+export {
+  OrphanComputerPreviewCard, TaskCardComputerPreview, TaskCardPreviewControls,
+  isTicketPreviewExpanded, resolveCardPreviewSession, type ComputerPreviewActions, type ComputerPreviewBinding,
+} from "./computer-preview-card";
 
-export interface ComputerPreviewBinding {
-  state: ComputerPreviewState;
-  client: ComputerPreviewActions;
-  onStop: (ticketId: string) => Promise<unknown>;
+type MouseButton = "left" | "middle" | "right";
+type Point = { x: number; y: number };
+const TOUCH_EV = { down: "touchStart", up: "touchEnd", move: "touchMove" } as const;
+const MOUSE_EV = { down: "mousePressed", up: "mouseReleased", move: "mouseMoved" } as const;
+
+export function mapImagePointerToDeviceCoords(img: HTMLImageElement, clientX: number, clientY: number, deviceWidth?: number, deviceHeight?: number): Point | null {
+  const rect = img.getBoundingClientRect();
+  const targetW = deviceWidth && deviceWidth > 0 ? deviceWidth : img.naturalWidth;
+  const targetH = deviceHeight && deviceHeight > 0 ? deviceHeight : img.naturalHeight;
+  if (rect.width <= 0 || rect.height <= 0 || targetW <= 0 || targetH <= 0) return null;
+  const aspect = targetW / targetH;
+  const wide = aspect > rect.width / rect.height;
+  const renderW = wide ? rect.width : rect.height * aspect;
+  const renderH = wide ? rect.width / aspect : rect.height;
+  const relX = (clientX - rect.left - (rect.width - renderW) / 2) / renderW;
+  const relY = (clientY - rect.top - (rect.height - renderH) / 2) / renderH;
+  return relX < 0 || relX > 1 || relY < 0 || relY > 1 ? null : { x: Math.round(relX * targetW), y: Math.round(relY * targetH) };
 }
 
-function previewStatusLabel(
-  t: (zh: string, en: string) => string,
-  selected: ComputerPreviewSessionView,
-  display: PreviewDisplay | undefined,
-  reconnecting: boolean,
-): string {
-  if (reconnecting) return t("重连中", "Reconnecting");
-  if (display?.state === "closed") return t("操作已结束", "Operation ended");
-  if (display?.state === "unavailable") return t("预览不可用", "Preview unavailable");
-  return selected.tool === "browser" ? t("实时画面", "Live view") : t("操作截图", "Action snapshot");
+export const keyEventModifiers = (e: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }) =>
+  (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+export const mouseButtonName = (button: number): MouseButton => (button === 1 ? "middle" : button === 2 ? "right" : "left");
+
+export function buildComputerPreviewTarget(
+  selected: P.ComputerPreviewSessionView,
+  { topics, tickets, fallbackTopicId = "root", fallbackConversationId }: {
+    topics?: readonly P.TopicSummary[]; tickets?: readonly P.TicketCardView[]; fallbackTopicId?: string; fallbackConversationId?: number;
+  } = {},
+): ModalFooterComposerTarget {
+  const isChat = selected.ticketId.startsWith("chat:");
+  const convOf = (id: string) => topics?.find((x) => x.id === id)?.conversationId ?? (id === fallbackTopicId ? fallbackConversationId : undefined);
+  let topicId = fallbackTopicId;
+  let conversationId: number | undefined;
+  if (isChat) {
+    const seg = selected.ticketId.slice(5).split(":")[0]?.trim();
+    const byId = seg ? topics?.find((x) => x.id === seg) : undefined;
+    if (byId) {
+      topicId = byId.id;
+      conversationId = byId.conversationId;
+    } else if (seg && /^\d+$/.test(seg)) {
+      conversationId = Number(seg);
+      topicId = topics?.find((x) => x.conversationId === conversationId)?.id ?? fallbackTopicId;
+    } else {
+      topicId = seg || fallbackTopicId;
+      conversationId = convOf(topicId);
+    }
+  } else {
+    topicId = tickets?.find((x) => x.id === selected.ticketId)?.originTopicId ?? fallbackTopicId;
+    conversationId = convOf(topicId);
+  }
+  return { targetKind: isChat ? "chat_preview" : "ticket_preview", topicId, ...(conversationId !== undefined ? { conversationId } : {}), ticketId: selected.ticketId, previewSessionId: selected.id };
 }
 
-export function resolveCardPreviewSession(
-  state: ComputerPreviewState,
-  ticketId: string,
-  ticketSessions: readonly ComputerPreviewSessionView[],
-): ComputerPreviewSessionView | undefined {
-  const chosenId = state.selectedByTicket[ticketId];
-  return ticketSessions.find((item) => item.id === chosenId)
-    ?? ticketSessions.find((item) => item.id === state.selectedId)
-    ?? ticketSessions[0];
+export class RemoteInputTracker {
+  #keys = new Map<string, { key: string; code: string; windowsVirtualKeyCode: number }>();
+  #mouse = new Map<MouseButton, Point>();
+  #touches = new Map<number, Point>();
+  recordKeyDown(key: string, code: string, windowsVirtualKeyCode: number) { if (code || key) this.#keys.set(code || key, { key, code, windowsVirtualKeyCode }); }
+  recordKeyUp(key: string, code: string) { if (code || key) this.#keys.delete(code || key); }
+  recordMouseDown(button: MouseButton, x: number, y: number) { this.#mouse.set(button, { x, y }); }
+  recordMouseMove(x: number, y: number) { for (const b of this.#mouse.keys()) this.#mouse.set(b, { x, y }); }
+  recordMouseUp(button: MouseButton) { this.#mouse.delete(button); }
+  recordTouchStart(id: number, x: number, y: number) { this.#touches.set(id, { x, y }); }
+  recordTouchMove(id: number, x: number, y: number) { if (this.#touches.has(id)) this.#touches.set(id, { x, y }); }
+  recordTouchEnd(id: number) { this.#touches.delete(id); }
+  hasHeldInputs() { return this.#keys.size > 0 || this.#mouse.size > 0 || this.#touches.size > 0; }
+  flush(send: (event: P.ComputerPreviewInputEvent) => boolean): number {
+    let n = 0;
+    for (const [id, p] of this.#touches) {
+      send({ type: "input_touch", eventType: "touchEnd", touchPoints: [{ ...p, id }] });
+      n++;
+    }
+    for (const [button, p] of this.#mouse) {
+      send({ type: "input_mouse", eventType: "mouseReleased", ...p, button, clickCount: 1, modifiers: 0 });
+      n++;
+    }
+    for (const k of this.#keys.values()) {
+      send({ type: "input_keyboard", eventType: "keyUp", ...k, modifiers: 0 });
+      n++;
+    }
+    this.clear();
+    return n;
+  }
+  clear() {
+    this.#keys.clear();
+    this.#mouse.clear();
+    this.#touches.clear();
+  }
 }
 
-export function isTicketPreviewExpanded(state: ComputerPreviewState, ticketId: string): boolean {
-  if (state.collapsed) return false;
-  const activeTicketId = state.activeTicketId
-    ?? state.sessions.find((item) => item.id === state.selectedId)?.ticketId
-    ?? state.sessions[0]?.ticketId;
-  return activeTicketId === ticketId;
-}
-
-function PreviewViewport({
-  selected,
-  display,
-  reconnecting,
-  client,
-  zoomable,
-  interactive,
-  keyboardSuspended = false,
-  onSendInput,
-  stageRef: externalStageRef,
-  flushInputsRef,
-  className,
-}: {
-  selected: ComputerPreviewSessionView;
-  display: PreviewDisplay | undefined;
-  reconnecting: boolean;
-  client: Pick<ComputerPreviewActions, "frameFailed" | "openModal">;
-  zoomable?: boolean;
-  interactive?: boolean;
-  keyboardSuspended?: boolean;
-  onSendInput?: (event: ComputerPreviewInputEvent) => boolean;
-  stageRef?: RefObject<HTMLDivElement | null>;
-  flushInputsRef?: MutableRefObject<(() => void) | null>;
-  className: string;
-}) {
+export function ComputerHandoffBar({ handoff, deviceName, onSendInput }: { handoff: P.ComputerPreviewHandoffView; deviceName: string; onSendInput?: (e: P.ComputerPreviewInputEvent) => boolean }) {
   const { t } = useI18n();
-  const imgRef = useRef<HTMLImageElement>(null);
-  const localStageRef = useRef<HTMLDivElement>(null);
-  const stageRef = externalStageRef ?? localStageRef;
-  const lastMoveAtRef = useRef(0);
+  const [secretText, setSecretText] = useState("");
+  const sendMasked = () => {
+    if (!secretText || !onSendInput) return;
+    onSendInput({ type: "input_text", text: secretText });
+    setSecretText("");
+  };
+  return (
+    <div className="flex flex-col gap-2">
+      <Alert status="warning" className="rounded-xl p-3">
+        <Alert.Indicator />
+        <Alert.Content className="text-sm">{handoff.interactive ? handoff.reason : t(`请在「${deviceName}」桌面完成：${handoff.reason}`, `Complete on ${deviceName}: ${handoff.reason}`)}</Alert.Content>
+      </Alert>
+      {handoff.interactive && onSendInput && (
+        <div className="flex items-center gap-2">
+          <TextField variant="secondary" className="kulo-context-field flex-1 min-w-0" aria-label={t("发送验证码或密码到页面当前输入框", "Send verification code or password to focused field")} value={secretText} onChange={setSecretText}>
+            <Input
+              type="password" autoComplete="off" placeholder={t("粘贴验证码或密码并发送至页面聚焦输入框…", "Paste code or password to send to focused field…")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  sendMasked();
+                }
+              }}
+            />
+          </TextField>
+          <Button type="button" size="sm" variant="secondary" isDisabled={!secretText} onPress={sendMasked}>{t("发送输入", "Send input")}</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function formatModalSessionLabels(sessions: readonly P.ComputerPreviewSessionView[], t: (zh: string, en: string) => string): Map<string, string> {
+  const baseOf = (s: P.ComputerPreviewSessionView) => s.app ?? (s.tool === "browser" ? t("浏览器", "Browser") : s.title);
+  const counts = new Map<string, number>();
+  for (const s of sessions) counts.set(baseOf(s), (counts.get(baseOf(s)) ?? 0) + 1);
+  return new Map(sessions.map((s) => [s.id, (counts.get(baseOf(s)) ?? 0) > 1 ? `${baseOf(s)} · ${s.deviceName}` : baseOf(s)]));
+}
+
+const previewStatusLabel = (t: (zh: string, en: string) => string, s: P.ComputerPreviewSessionView, d: PreviewDisplay | undefined, reconnecting: boolean) =>
+  reconnecting ? t("重连中", "Reconnecting") : d?.state === "closed" ? t("操作已结束", "Operation ended") : d?.state === "unavailable" ? t("预览不可用", "Preview unavailable") : s.tool === "browser" ? t("实时画面", "Live view") : t("操作截图", "Action snapshot");
+
+function useInteractiveStageProps(opts: {
+  sessionId: string; display?: PreviewDisplay; interactive: boolean; keyboardSuspended: boolean;
+  onSendInput?: (e: P.ComputerPreviewInputEvent) => boolean;
+  stageRef: RefObject<HTMLDivElement | null>; imgRef: RefObject<HTMLImageElement | null>; flushRef: MutableRefObject<(() => void) | null>;
+}): ComponentPropsWithoutRef<"div"> {
+  const { t } = useI18n();
+  const { sessionId, display, interactive, keyboardSuspended, onSendInput, stageRef, imgRef, flushRef } = opts;
+  const lastMoveRef = useRef(0);
   const trackerRef = useRef<RemoteInputTracker | null>(null);
   if (!trackerRef.current) trackerRef.current = new RemoteInputTracker();
-  const keyboardSuspendedRef = useRef(keyboardSuspended);
-  keyboardSuspendedRef.current = keyboardSuspended;
-  const sendInputRef = useRef(onSendInput);
-  sendInputRef.current = onSendInput;
-  const frameError = display?.message === "invalid_frame" ? t("画面无法显示", "The frame could not be displayed") : display?.message;
-  const liveImage = Boolean(display?.imageUrl && !reconnecting);
-  const canZoom = Boolean(zoomable && liveImage);
-  const canInteract = Boolean(interactive && liveImage && onSendInput);
-  const canForwardKeyboard = Boolean(canInteract && !keyboardSuspended);
+  const suspendedRef = useRef(keyboardSuspended);
+  suspendedRef.current = keyboardSuspended;
+  const sendRef = useRef(onSendInput);
+  sendRef.current = onSendInput;
 
-  const flushHeldInputs = () => {
-    const send = sendInputRef.current;
-    if (send) trackerRef.current?.flush(send);
+  const flush = () => {
+    if (sendRef.current) trackerRef.current?.flush(sendRef.current);
     else trackerRef.current?.clear();
   };
-
-  if (flushInputsRef) {
-    flushInputsRef.current = flushHeldInputs;
-  }
-
+  flushRef.current = flush;
   useEffect(() => {
-    if (flushInputsRef) flushInputsRef.current = flushHeldInputs;
+    flushRef.current = flush;
     return () => {
-      if (flushInputsRef?.current === flushHeldInputs) flushInputsRef.current = null;
-      flushHeldInputs();
+      if (flushRef.current === flush) flushRef.current = null;
+      flush();
     };
-  }, [selected.id, canInteract]);
+  }, [sessionId, interactive]);
 
-  const mapCoords = (clientX: number, clientY: number) =>
-    imgRef.current ? mapImagePointerToDeviceCoords(imgRef.current, clientX, clientY, display?.deviceWidth, display?.deviceHeight) : null;
+  const mapCoords = (x: number, y: number) => (imgRef.current ? mapImagePointerToDeviceCoords(imgRef.current, x, y, display?.deviceWidth, display?.deviceHeight) : null);
 
-  return (
-    <div
-      ref={stageRef}
-      className={className}
-      tabIndex={canInteract ? 0 : undefined}
-      role={canInteract ? "application" : undefined}
-      aria-label={canInteract ? t("可交互浏览器画面，点击后可直接输入", "Interactive browser viewport") : undefined}
-      data-zoomable={canZoom || undefined}
-      data-interactive={canInteract || undefined}
-      data-keyboard-suspended={keyboardSuspended || undefined}
-      onClick={canZoom ? () => client.openModal(selected.id) : undefined}
-      onBlur={canInteract ? flushHeldInputs : undefined}
-      onContextMenu={canInteract ? (event) => event.preventDefault() : undefined}
-      onPointerDown={canInteract ? (event) => {
-        const coords = mapCoords(event.clientX, event.clientY);
-        if (!coords) return;
-        stageRef.current?.focus({ preventScroll: true });
-        if (event.pointerType === "touch") {
-          trackerRef.current?.recordTouchStart(event.pointerId, coords.x, coords.y);
-          onSendInput!({ type: "input_touch", eventType: "touchStart", touchPoints: [{ x: coords.x, y: coords.y, id: event.pointerId }] });
-        } else {
-          const button = mouseButtonName(event.button);
-          trackerRef.current?.recordMouseDown(button, coords.x, coords.y);
-          onSendInput!({ type: "input_mouse", eventType: "mousePressed", x: coords.x, y: coords.y, button, clickCount: Math.max(1, Math.min(3, event.detail || 1)), modifiers: keyEventModifiers(event) });
-        }
-      } : undefined}
-      onPointerUp={canInteract ? (event) => {
-        const coords = mapCoords(event.clientX, event.clientY);
-        if (!coords) return;
-        if (event.pointerType === "touch") {
-          trackerRef.current?.recordTouchEnd(event.pointerId);
-          onSendInput!({ type: "input_touch", eventType: "touchEnd", touchPoints: [{ x: coords.x, y: coords.y, id: event.pointerId }] });
-        } else {
-          const button = mouseButtonName(event.button);
-          trackerRef.current?.recordMouseUp(button);
-          onSendInput!({ type: "input_mouse", eventType: "mouseReleased", x: coords.x, y: coords.y, button, clickCount: 1, modifiers: keyEventModifiers(event) });
-        }
-      } : undefined}
-      onPointerMove={canInteract ? (event) => {
-        const now = performance.now();
-        if (now - lastMoveAtRef.current < 32) return;
-        const coords = mapCoords(event.clientX, event.clientY);
-        if (!coords) return;
-        lastMoveAtRef.current = now;
-        if (event.pointerType === "touch") {
-          trackerRef.current?.recordTouchMove(event.pointerId, coords.x, coords.y);
-          onSendInput!({ type: "input_touch", eventType: "touchMove", touchPoints: [{ x: coords.x, y: coords.y, id: event.pointerId }] });
-        } else {
-          trackerRef.current?.recordMouseMove(coords.x, coords.y);
-          onSendInput!({ type: "input_mouse", eventType: "mouseMoved", x: coords.x, y: coords.y, button: "none", modifiers: keyEventModifiers(event) });
-        }
-      } : undefined}
-      onWheel={canInteract ? (event) => {
-        const coords = mapCoords(event.clientX, event.clientY);
-        if (!coords) return;
-        onSendInput!({ type: "input_mouse", eventType: "mouseWheel", x: coords.x, y: coords.y, deltaX: Math.round(event.deltaX), deltaY: Math.round(event.deltaY), modifiers: keyEventModifiers(event) });
-      } : undefined}
-      onKeyDown={canForwardKeyboard ? (event) => {
-        if (keyboardSuspendedRef.current) return;
-        if (event.key === "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
-        event.preventDefault();
-        const text = event.key.length === 1 && !event.ctrlKey && !event.metaKey ? event.key : undefined;
-        trackerRef.current?.recordKeyDown(event.key, event.code, event.keyCode);
-        onSendInput!({ type: "input_keyboard", eventType: "keyDown", key: event.key, code: event.code, ...(text ? { text } : {}), windowsVirtualKeyCode: event.keyCode, modifiers: keyEventModifiers(event) });
-      } : undefined}
-      onKeyUp={canForwardKeyboard ? (event) => {
-        if (keyboardSuspendedRef.current) return;
-        if (event.key === "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
-        event.preventDefault();
-        trackerRef.current?.recordKeyUp(event.key, event.code);
-        onSendInput!({ type: "input_keyboard", eventType: "keyUp", key: event.key, code: event.code, windowsVirtualKeyCode: event.keyCode, modifiers: keyEventModifiers(event) });
-      } : undefined}
-    >
-      {liveImage ? (
-        <img
-          ref={imgRef}
-          className="kulo-computer-preview-image"
-          src={display!.imageUrl}
-          draggable={false}
-          onError={() => client.frameFailed(selected.id, display!.imageUrl!)}
-          alt={selected.tool === "browser" ? t("浏览器操作画面", "Browser operation view") : t("应用窗口截图", "Application window snapshot")}
-        />
-      ) : (
-        <div className="kulo-computer-preview-placeholder text-xs text-muted">
-          {(display?.state === "unavailable" || display?.state === "closed") && !reconnecting ? (
-            <>
-              <KuloIcon name="image" size={18} />
-              <span>{display.state === "closed" ? t("操作已结束", "Operation ended") : frameError || t("无法获取窗口画面", "The window view is unavailable")}</span>
-            </>
-          ) : (
-            <>
-              <Spinner size="sm" className="motion-reduce:animate-none" />
-              <span>{reconnecting ? t("正在连接预览", "Connecting preview") : t("等待画面", "Waiting for a frame")}</span>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
+  const forwardPointer = (kind: "down" | "up" | "move", e: ReactPointerEvent<HTMLDivElement>) => {
+    if (kind === "move") {
+      const now = performance.now();
+      if (now - lastMoveRef.current < 32) return;
+      lastMoveRef.current = now;
+    }
+    const coords = mapCoords(e.clientX, e.clientY);
+    if (!coords) return;
+    if (kind === "down") stageRef.current?.focus({ preventScroll: true });
+    const tr = trackerRef.current!;
+    if (e.pointerType === "touch") {
+      if (kind === "down") tr.recordTouchStart(e.pointerId, coords.x, coords.y);
+      else if (kind === "up") tr.recordTouchEnd(e.pointerId);
+      else tr.recordTouchMove(e.pointerId, coords.x, coords.y);
+      onSendInput!({ type: "input_touch", eventType: TOUCH_EV[kind], touchPoints: [{ ...coords, id: e.pointerId }] });
+      return;
+    }
+    const button = kind === "move" ? "none" : mouseButtonName(e.button);
+    if (kind === "down") tr.recordMouseDown(button as MouseButton, coords.x, coords.y);
+    else if (kind === "up") tr.recordMouseUp(button as MouseButton);
+    else tr.recordMouseMove(coords.x, coords.y);
+    const clicks = kind === "down" ? { clickCount: Math.max(1, Math.min(3, e.detail || 1)) } : kind === "up" ? { clickCount: 1 } : {};
+    onSendInput!({ type: "input_mouse", eventType: MOUSE_EV[kind], ...coords, button, ...clicks, modifiers: keyEventModifiers(e) });
+  };
+
+  const forwardKey = (eventType: "keyDown" | "keyUp", e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (suspendedRef.current || e.key === "Escape" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (eventType === "keyDown") trackerRef.current?.recordKeyDown(e.key, e.code, e.keyCode);
+    else trackerRef.current?.recordKeyUp(e.key, e.code);
+    const text = eventType === "keyDown" && e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : undefined;
+    onSendInput!({ type: "input_keyboard", eventType, key: e.key, code: e.code, ...(text ? { text } : {}), windowsVirtualKeyCode: e.keyCode, modifiers: keyEventModifiers(e) });
+  };
+
+  const canKey = interactive && !keyboardSuspended;
+  return {
+    tabIndex: interactive ? 0 : undefined, role: interactive ? "application" : undefined,
+    "aria-label": interactive ? t("可交互浏览器画面，点击后可直接输入", "Interactive browser viewport") : undefined,
+    "data-interactive": interactive || undefined, "data-keyboard-suspended": keyboardSuspended || undefined,
+    onBlur: interactive ? flush : undefined, onContextMenu: interactive ? (e) => e.preventDefault() : undefined,
+    onPointerDown: interactive ? (e) => forwardPointer("down", e) : undefined,
+    onPointerUp: interactive ? (e) => forwardPointer("up", e) : undefined,
+    onPointerMove: interactive ? (e) => forwardPointer("move", e) : undefined,
+    onWheel: interactive ? (e) => {
+      const coords = mapCoords(e.clientX, e.clientY);
+      if (coords) onSendInput!({ type: "input_mouse", eventType: "mouseWheel", ...coords, deltaX: Math.round(e.deltaX), deltaY: Math.round(e.deltaY), modifiers: keyEventModifiers(e) });
+    } : undefined,
+    onKeyDown: canKey ? (e) => forwardKey("keyDown", e) : undefined,
+    onKeyUp: canKey ? (e) => forwardKey("keyUp", e) : undefined,
+  } as ComponentPropsWithoutRef<"div">;
 }
 
-/** Compact expand/collapse and stop controls aligned in the task card's title row. */
-export function TaskCardPreviewControls({
-  ticketId,
-  ticketTitle,
-  bodyId,
-  state,
-  client,
-  connected,
-  onStop,
-}: {
-  ticketId: string;
-  ticketTitle: string;
-  bodyId: string;
-  state: ComputerPreviewState;
-  client: ComputerPreviewActions;
-  connected: boolean;
-  onStop: (ticketId: string) => Promise<unknown>;
-}) {
-  const { t } = useI18n();
-  const isExpanded = isTicketPreviewExpanded(state, ticketId);
-  const stop = state.stops[ticketId];
-  const stopped = Boolean(stop?.pending || stop?.accepted);
-
-  return (
-    <div className="kulo-task-preview-controls">
-      <Tooltip delay={350}>
-        <Button
-          type="button"
-          isIconOnly
-          size="sm"
-          variant="ghost"
-          aria-controls={bodyId}
-          aria-expanded={isExpanded}
-          aria-label={isExpanded
-            ? t(`收起操作预览：${ticketTitle}`, `Collapse operation preview: ${ticketTitle}`)
-            : t(`展开操作预览：${ticketTitle}`, `Expand operation preview: ${ticketTitle}`)}
-          onPress={() => (isExpanded ? client.collapseTicket(ticketId) : client.expandTicket(ticketId))}
-        >
-          <KuloIcon name={isExpanded ? "chevron-up" : "chevron-down"} size={16} />
-        </Button>
-        <Tooltip.Content placement="top">{isExpanded ? t("收起画面", "Collapse view") : t("展开画面", "Expand view")}</Tooltip.Content>
-      </Tooltip>
-      {!ticketId.startsWith("chat:") && (
-        <Tooltip delay={350}>
-          <Button
-            type="button"
-            isIconOnly
-            size="sm"
-            variant="danger-soft"
-            isDisabled={!connected || stopped}
-            isPending={Boolean(stop?.pending)}
-            aria-label={t(`停止任务：${ticketTitle}`, `Stop task: ${ticketTitle}`)}
-            onPress={() => { void client.stopTask(onStop, ticketId); }}
-          >
-            {stop?.pending ? <Spinner size="sm" color="current" /> : <KuloIcon name="stop" size={14} />}
-          </Button>
-          <Tooltip.Content placement="top">{stopped ? t("停止中", "Stopping") : t("停止任务", "Stop task")}</Tooltip.Content>
-        </Tooltip>
-      )}
-    </div>
-  );
-}
-
-/** Embedded live computer/browser preview viewport rendered inside its owning Worker task card. */
-export function TaskCardComputerPreview({
-  ticketId,
-  ticketTitle,
-  bodyId: externalBodyId,
-  showInlineControls = false,
-  sessions,
-  state,
-  client,
-  connected,
-  onStop,
-}: {
-  ticketId: string;
-  ticketTitle: string;
-  bodyId?: string;
-  showInlineControls?: boolean;
-  sessions: readonly ComputerPreviewSessionView[];
-  state: ComputerPreviewState;
-  client: ComputerPreviewActions;
-  connected: boolean;
-  onStop: (ticketId: string) => Promise<unknown>;
-}) {
-  const { t } = useI18n();
-  const generatedBodyId = useId();
-  const bodyId = externalBodyId ?? generatedBodyId;
-  const selected = resolveCardPreviewSession(state, ticketId, sessions);
-  if (!selected) return null;
-
-  const isExpanded = isTicketPreviewExpanded(state, ticketId);
-  const display = state.displays[selected.id];
-  const stop = state.stops[ticketId];
-  const reconnecting = state.connection !== "connected";
-  const previewError = state.error === "invalid_preview" ? t("预览数据无效", "Invalid preview data") : state.error;
-  const showFeedback = Boolean(
-    previewError
-      || reconnecting
-      || display?.state === "unavailable"
-      || (selected.tool === "desktop" && !display?.imageUrl && display?.state !== "closed"),
-  );
-
-  return (
-    <section
-      className="kulo-task-preview"
-      aria-label={t(`设备操作预览：${ticketTitle}`, `Device operation preview: ${ticketTitle}`)}
-      data-expanded={isExpanded || undefined}
-    >
-      {showInlineControls && (
-        <div className="kulo-task-preview-orphan-head">
-          <strong className="kulo-task-title" title={ticketTitle}>{ticketTitle}</strong>
-          <TaskCardPreviewControls
-            ticketId={ticketId}
-            ticketTitle={ticketTitle}
-            bodyId={bodyId}
-            state={state}
-            client={client}
-            connected={connected}
-            onStop={onStop}
-          />
-        </div>
-      )}
-
-      <div id={bodyId} hidden={!isExpanded} className="kulo-task-preview-body">
-        <div className="kulo-task-preview-viewport-frame">
-          <PreviewViewport
-            selected={selected}
-            display={display}
-            reconnecting={reconnecting}
-            client={client}
-            zoomable
-            className="kulo-task-preview-viewport"
-          />
-          {isExpanded && (
-            <Tooltip delay={350}>
-              <Button
-                type="button"
-                isIconOnly
-                size="sm"
-                variant="ghost"
-                className="kulo-task-preview-zoom-button"
-                aria-label={t(`放大操作预览：${ticketTitle}`, `Enlarge operation preview: ${ticketTitle}`)}
-                onPress={() => client.openModal(selected.id)}
-              >
-                <KuloIcon name="maximize" size={14} />
-              </Button>
-              <Tooltip.Content placement="top">{t("放大", "Enlarge")}</Tooltip.Content>
-            </Tooltip>
-          )}
-        </div>
-        {selected.handoff && (
-          <div className="kulo-computer-preview-feedback">
-            <span className="text-xs text-foreground">{selected.handoff.reason}</span>
-            <Button type="button" size="sm" variant="primary" onPress={() => client.openModal(selected.id)}>
-              {t("接管操作", "Take over")}
-            </Button>
-          </div>
-        )}
-        {showFeedback && (
-          <div className="kulo-computer-preview-feedback">
-            {previewError && <span className="text-xs text-danger" role="alert">{previewError}</span>}
-            {selected.tool === "desktop" && display?.state !== "closed" && (
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                aria-label={t(`检查${selected.deviceName}的系统权限`, `Check system permissions on ${selected.deviceName}`)}
-                onPress={() => requestSystemPermissionHelp({ kind: display?.permissionRequired ?? "accessibility", envId: selected.envId })}
-              >
-                {t("检查权限", "Check permissions")}
-              </Button>
-            )}
-            <Button type="button" size="sm" variant="ghost" onPress={() => client.retry()}>
-              {t("重新连接", "Reconnect")}
-            </Button>
-          </div>
-        )}
-      </div>
-
-      {stop?.error && (
-        <div className="kulo-computer-preview-feedback" role="alert">
-          <span className="text-xs text-danger">{stop.error === "stop_failed" ? t("停止失败，请重试", "Could not stop the task. Try again") : stop.error}</span>
-          <Button type="button" size="sm" variant="secondary" isDisabled={!connected} onPress={() => { void client.stopTask(onStop, ticketId); }}>
-            {t("重试停止", "Retry stop")}
-          </Button>
-        </div>
-      )}
-    </section>
-  );
-}
-
-/** Fallback card for an active preview session whose ticket row has not synced into the rail yet. */
-export function OrphanComputerPreviewCard({
-  ticketId,
-  sessions,
-  state,
-  client,
-  connected,
-  onStop,
-}: {
-  ticketId: string;
-  sessions: readonly ComputerPreviewSessionView[];
-  state: ComputerPreviewState;
-  client: ComputerPreviewActions;
-  connected: boolean;
-  onStop: (ticketId: string) => Promise<unknown>;
-}) {
-  const { t } = useI18n();
-  const selected = resolveCardPreviewSession(state, ticketId, sessions);
-  const title = selected?.title ?? sessions[0]?.title ?? "";
-  if (!title || !selected) return null;
-  return (
-    <div className="kulo-task-space">
-      <Card variant="secondary" className="kulo-task-card" data-state="running" data-has-preview="true">
-        <Card.Content className="kulo-task-card-content">
-          <TaskCardComputerPreview
-            ticketId={ticketId}
-            ticketTitle={title}
-            showInlineControls
-            sessions={sessions}
-            state={state}
-            client={client}
-            connected={connected}
-            onStop={onStop}
-          />
-          <div className="kulo-task-card-foot kulo-task-card-preview-foot">
-            <span className="kulo-task-card-status-group">
-              <span className="kulo-task-status" data-tone="run" title={t("运行中", "Running")}>
-                <span className="kulo-task-run-dot" aria-hidden="true" />
-                <span className="kulo-task-status-label">{t("运行中", "Running")}</span>
-              </span>
-              {selected.deviceName && (
-                <>
-                  <span className="kulo-task-device-sep" aria-hidden="true">·</span>
-                  <span className="kulo-task-device-name" title={selected.deviceName}>{selected.deviceName}</span>
-                </>
-              )}
-            </span>
-          </div>
-        </Card.Content>
-      </Card>
-    </div>
-  );
-}
-
-export function formatModalSessionLabels(
-  sessions: readonly ComputerPreviewSessionView[],
-  t: (zh: string, en: string) => string,
-): Map<string, string> {
-  const baseLabel = (item: ComputerPreviewSessionView) =>
-    item.app ?? (item.tool === "browser" ? t("浏览器", "Browser") : item.title);
-  const counts = new Map<string, number>();
-  for (const item of sessions) {
-    const label = baseLabel(item);
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  const labels = new Map<string, string>();
-  for (const item of sessions) {
-    const base = baseLabel(item);
-    labels.set(item.id, (counts.get(base) ?? 0) > 1 ? `${base} · ${item.deviceName}` : base);
-  }
-  return labels;
-}
-
-/** Centered enlarged live preview modal opened from a Worker card or the collapsed-rail titlebar button. */
-export function ComputerPreviewModal({
-  state,
-  client,
-  connected,
-  onStop,
-  activeTopicId,
-  activeConversationId,
-  topics,
-  tickets,
-  onSendToTopic,
-  onSteerTicket,
-  onResolveHandoff,
-}: {
-  state: ComputerPreviewState;
-  client: ComputerPreviewActions;
-  connected: boolean;
-  onStop: (ticketId: string) => Promise<unknown>;
-  activeTopicId?: string;
-  activeConversationId?: number;
-  topics?: readonly TopicSummary[];
-  tickets?: readonly TicketCardView[];
+export function ComputerPreviewModal(p: PreviewHostProps & {
+  activeTopicId?: string; activeConversationId?: number; topics?: readonly P.TopicSummary[]; tickets?: readonly P.TicketCardView[];
   onSendToTopic?: (target: ModalFooterComposerTarget, text: string) => Promise<void> | void;
   onSteerTicket?: (target: ModalFooterComposerTarget, text: string) => Promise<void> | void;
   onResolveHandoff?: (ticketId: string, action: "done" | "cancel", note?: string) => Promise<unknown>;
@@ -526,275 +240,114 @@ export function ComputerPreviewModal({
   const [handoffError, setHandoffError] = useState<string>();
   const [composerExpanded, setComposerExpanded] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
-  const flushInputsRef = useRef<(() => void) | null>(null);
-  const frozenTargetRef = useRef<{ sessionId: string; target: ModalFooterComposerTarget } | null>(null);
-  const selected = state.sessions.find((item) => item.id === state.selectedId) ?? state.sessions[0];
-  const open = Boolean(state.expanded && selected);
-  if (!open || !selected) {
-    frozenTargetRef.current = null;
-  } else if (frozenTargetRef.current?.sessionId !== selected.id) {
-    frozenTargetRef.current = {
-      sessionId: selected.id,
-      target: buildComputerPreviewTarget(selected, {
-        topics,
-        tickets,
-        fallbackTopicId: activeTopicId,
-        fallbackConversationId: activeConversationId,
-      }),
-    };
+  const imgRef = useRef<HTMLImageElement>(null);
+  const flushRef = useRef<(() => void) | null>(null);
+  const frozenRef = useRef<{ sessionId: string; target: ModalFooterComposerTarget } | null>(null);
+  const selected = p.state.sessions.find((s) => s.id === p.state.selectedId) ?? p.state.sessions[0];
+  const open = Boolean(p.state.expanded && selected);
+
+  if (!open || !selected) frozenRef.current = null;
+  else if (frozenRef.current?.sessionId !== selected.id) {
+    frozenRef.current = { sessionId: selected.id, target: buildComputerPreviewTarget(selected, { topics: p.topics, tickets: p.tickets, fallbackTopicId: p.activeTopicId, fallbackConversationId: p.activeConversationId }) };
   }
-  const frozenTarget = frozenTargetRef.current?.target ?? null;
+  const frozenTarget = frozenRef.current?.target ?? null;
+  useEffect(() => { if (!open) setComposerExpanded(false); }, [open]);
 
-  useEffect(() => {
-    if (!open) setComposerExpanded(false);
-  }, [open]);
-
-  const display = selected ? state.displays[selected.id] : undefined;
-  const stop = selected ? state.stops[selected.ticketId] : undefined;
-  const reconnecting = state.connection !== "connected";
+  const display = selected ? p.state.displays[selected.id] : undefined;
+  const stop = selected ? p.state.stops[selected.ticketId] : undefined;
+  const reconnecting = p.state.connection !== "connected";
   const stopped = Boolean(stop?.pending || stop?.accepted);
-  const previewError = state.error === "invalid_preview" ? t("预览数据无效", "Invalid preview data") : state.error;
-  const status = selected ? (selected.handoff ? t("等待接管", "Awaiting handoff") : previewStatusLabel(t, selected, display, reconnecting)) : "";
-  const subtitle = selected ? [selected.deviceName, selected.app, status].filter(Boolean).join(" · ") : "";
-  const showReconnect = Boolean(selected && (previewError || reconnecting || display?.state === "unavailable"));
-  const showPermission = Boolean(
-    selected && selected.tool === "desktop" && display?.state !== "closed" && (display?.state === "unavailable" || !display?.imageUrl),
-  );
+  const previewErr = previewErrorText(t, p.state.error);
   const handoff = selected?.handoff;
-  const sendPreviewInput = selected && handoff?.interactive && client.sendInput
-    ? (event: ComputerPreviewInputEvent) => client.sendInput!(selected.id, event)
-    : undefined;
-  const settleHandoff = async (
-    action: "done" | "cancel",
-    options: { note?: string; ticketId?: string; rethrow?: boolean } = {},
-  ) => {
-    const ticketId = options.ticketId ?? frozenTarget?.ticketId ?? selected?.ticketId;
-    if (!ticketId || handoffBusy) return;
+  const sendInput = selected && handoff?.interactive && p.client.sendInput ? (e: P.ComputerPreviewInputEvent) => p.client.sendInput!(selected.id, e) : undefined;
+  const stageProps = useInteractiveStageProps({ sessionId: selected?.id ?? "", display, interactive: Boolean(sendInput && display?.imageUrl && !reconnecting), keyboardSuspended: composerExpanded, onSendInput: sendInput, stageRef, imgRef, flushRef });
+
+  const closePreview = () => {
+    setComposerExpanded(false);
+    p.client.closeModal();
+  };
+  const selectSession = (id: string) => {
+    flushRef.current?.();
+    setComposerExpanded(false);
+    p.client.select(id);
+  };
+  const settleHandoff = async (action: "done" | "cancel", opts: { note?: string; ticketId?: string; rethrow?: boolean } = {}) => {
+    const tid = opts.ticketId ?? frozenTarget?.ticketId ?? selected?.ticketId;
+    if (!tid || handoffBusy) return;
     setHandoffBusy(true);
     setHandoffError(undefined);
     try {
-      const note = options.note?.trim() ? options.note.trim() : undefined;
-      const resolve = onResolveHandoff ?? ((tid, act, txt) => kuloRest.resolveComputerHandoff(tid, act, txt));
-      await resolve(ticketId, action, note);
-      if (action === "cancel") {
-        setComposerExpanded(false);
-        client.closeModal();
-      }
+      await (p.onResolveHandoff ?? ((id, act, txt) => kuloRest.resolveComputerHandoff(id, act, txt)))(tid, action, opts.note?.trim() || undefined);
+      if (action === "cancel") closePreview();
     } catch (err) {
       setHandoffError(err instanceof Error ? err.message : t("操作失败，请重试", "Action failed, try again"));
-      if (options.rethrow) throw err;
+      if (opts.rethrow) throw err;
     } finally {
       setHandoffBusy(false);
     }
   };
-  const composerUnavailableReason = frozenTarget
-    ? getFrozenTargetUnavailableReason(frozenTarget, {
-        connected,
-        topics,
-        tickets,
-        previewClosed: display?.state === "closed",
-      })
-    : undefined;
-  const showFooterComposer = Boolean(
-    frozenTarget && (onSendToTopic || onSteerTicket || handoff || onResolveHandoff),
-  );
+
+  const status = selected ? (handoff ? t("等待接管", "Awaiting handoff") : previewStatusLabel(t, selected, display, reconnecting)) : "";
+  const subtitle = selected ? [selected.deviceName, selected.app, status].filter(Boolean).join(" · ") : "";
+  const showReconnect = Boolean(selected && (previewErr || reconnecting || display?.state === "unavailable"));
+  const showPermission = Boolean(selected?.tool === "desktop" && display?.state !== "closed" && (display?.state === "unavailable" || !display?.imageUrl));
+  const unavailableReason = frozenTarget ? getFrozenTargetUnavailableReason(frozenTarget, { connected: p.connected, topics: p.topics, tickets: p.tickets, previewClosed: display?.state === "closed" }) : undefined;
+  const sessionLabels = p.state.sessions.length > 1 ? formatModalSessionLabels(p.state.sessions, t) : null;
+  const isChat = Boolean(selected?.ticketId.startsWith("chat:"));
 
   return (
-    <Modal.Backdrop
-      isOpen={open}
-      isKeyboardDismissDisabled={composerExpanded}
-      onOpenChange={(next) => {
-        if (!next) {
-          setComposerExpanded(false);
-          client.closeModal();
-        }
-      }}
-    >
-      <Modal.Container size="cover" placement="center" className="kulo-computer-preview-modal-container">
-        <Modal.Dialog
-          className="kulo-computer-preview-modal-dialog"
-          aria-label={selected ? t(`设备操作预览：${selected.title}`, `Device operation preview: ${selected.title}`) : t("设备操作预览", "Device operation preview")}
-        >
+    <Modal.Backdrop isOpen={open} isKeyboardDismissDisabled={composerExpanded} onOpenChange={(next) => { if (!next) closePreview(); }}>
+      <Modal.Container size="cover" placement="center" className="min-w-0 w-full">
+        <Modal.Dialog className="kulo-computer-preview-modal-dialog min-w-0 w-full h-full overflow-hidden" aria-label={selected ? t(`设备操作预览：${selected.title}`, `Device operation preview: ${selected.title}`) : t("设备操作预览", "Device operation preview")}>
           <Modal.CloseTrigger aria-label={t("关闭放大预览", "Close enlarged preview")} />
           {selected && (
             <>
-              <Modal.Header className="kulo-computer-preview-modal-header">
-                <Modal.Heading className="kulo-computer-preview-modal-title">{selected.title}</Modal.Heading>
+              <Modal.Header className="flex min-w-0 flex-col gap-1 pe-12">
+                <Modal.Heading className="truncate">{selected.title}</Modal.Heading>
                 <span className="text-xs text-muted">{subtitle}</span>
               </Modal.Header>
-
-              <Modal.Body className="kulo-computer-preview-modal-body">
-                {state.sessions.length > 1 && (() => {
-                  const labels = formatModalSessionLabels(state.sessions, t);
-                  return (
-                    <div className="kulo-computer-preview-sessions scrollbar" aria-label={t("操作会话", "Operation sessions")}>
-                      {state.sessions.map((item) => (
-                        <Button
-                          key={item.id}
-                          type="button"
-                          size="sm"
-                          variant={item.id === selected.id ? "secondary" : "ghost"}
-                          className="shrink-0"
-                          aria-pressed={item.id === selected.id}
-                          aria-label={t(`查看操作：${item.app ?? item.title} · ${item.deviceName}`, `View operation: ${item.app ?? item.title} · ${item.deviceName}`)}
-                          onPress={() => {
-                            flushInputsRef.current?.();
-                            setComposerExpanded(false);
-                            client.select(item.id);
-                          }}
-                        >
-                          {labels.get(item.id)}
-                        </Button>
-                      ))}
-                    </div>
-                  );
-                })()}
-
-                {handoff && (
-                  <ComputerHandoffBar
-                    handoff={handoff}
-                    deviceName={selected.deviceName}
-                    onSendInput={sendPreviewInput}
-                  />
-                )}
-
-                <PreviewViewport
-                  selected={selected}
-                  display={display}
-                  reconnecting={reconnecting}
-                  client={client}
-                  interactive={Boolean(sendPreviewInput)}
-                  keyboardSuspended={composerExpanded}
-                  onSendInput={sendPreviewInput}
-                  stageRef={stageRef}
-                  flushInputsRef={flushInputsRef}
-                  className="kulo-computer-preview-modal-stage"
-                />
-
-                {handoffError && (
-                  <div className="kulo-computer-preview-feedback" role="alert">
-                    <span className="text-xs text-danger">{handoffError}</span>
+              <Modal.Body className="m-0 flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-0">
+                {sessionLabels && (
+                  <div className="kulo-computer-preview-sessions scrollbar flex gap-2 overflow-x-auto pb-1" aria-label={t("操作会话", "Operation sessions")}>
+                    {p.state.sessions.map((item) => (
+                      <Button key={item.id} type="button" size="sm" variant={item.id === selected.id ? "secondary" : "ghost"} className="shrink-0" aria-pressed={item.id === selected.id} aria-label={t(`查看操作：${item.app ?? item.title} · ${item.deviceName}`, `View operation: ${item.app ?? item.title} · ${item.deviceName}`)} onPress={() => selectSession(item.id)}>
+                        {sessionLabels.get(item.id)}
+                      </Button>
+                    ))}
                   </div>
                 )}
-
-                {previewError && (
-                  <div className="kulo-computer-preview-feedback" role="alert">
-                    <span className="text-xs text-danger">{previewError}</span>
-                  </div>
-                )}
-
-                {stop?.error && (
-                  <div className="kulo-computer-preview-feedback" role="alert">
-                    <span className="text-xs text-danger">{stop.error === "stop_failed" ? t("停止失败，请重试", "Could not stop the task. Try again") : stop.error}</span>
-                    <Button type="button" size="sm" variant="secondary" isDisabled={!connected} onPress={() => { void client.stopTask(onStop, selected.ticketId); }}>
-                      {t("重试停止", "Retry stop")}
-                    </Button>
-                  </div>
-                )}
+                {handoff && <ComputerHandoffBar handoff={handoff} deviceName={selected.deviceName} onSendInput={sendInput} />}
+                <PreviewViewport selected={selected} display={display} reconnecting={reconnecting} client={p.client} className="kulo-computer-preview-modal-stage flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden rounded-2xl border border-border bg-background" stageRef={stageRef} imgRef={imgRef} stageProps={stageProps} />
+                {[handoffError, previewErr].filter(Boolean).map((msg, i) => <div key={i} className={FEEDBACK_CLS} role="alert"><span className="text-xs text-danger">{msg}</span></div>)}
+                <PreviewStopFeedback error={stop?.error} connected={p.connected} onRetry={() => void p.client.stopTask(p.onStop, selected.ticketId)} />
               </Modal.Body>
-
-              <Modal.Footer className="kulo-computer-preview-modal-footer">
-                {showFooterComposer && frozenTarget && (
+              <Modal.Footer className="m-0 flex flex-wrap items-end justify-between gap-2">
+                {frozenTarget && (p.onSendToTopic || p.onSteerTicket || handoff || p.onResolveHandoff) && (
                   <ModalFooterComposer
                     key={frozenTarget.previewSessionId ?? frozenTarget.ticketId ?? frozenTarget.topicId}
-                    target={frozenTarget}
-                    interactiveHandoff={Boolean(handoff?.interactive)}
-                    connected={connected}
-                    unavailableReason={composerUnavailableReason}
-                    onBeforeExpand={() => {
-                      flushInputsRef.current?.();
-                    }}
-                    onExpandChange={setComposerExpanded}
-                    onCollapseFocusReturn={
-                      sendPreviewInput
-                        ? () => {
-                            stageRef.current?.focus({ preventScroll: true });
-                          }
-                        : undefined
-                    }
-                    onSendToTopic={onSendToTopic}
-                    onSteerTicket={onSteerTicket}
-                    onResolveHandoff={async (target, text) => {
-                      await settleHandoff("done", {
-                        note: text,
-                        ticketId: target.ticketId,
-                        rethrow: true,
-                      });
-                    }}
+                    target={frozenTarget} interactiveHandoff={Boolean(handoff?.interactive)} connected={p.connected}
+                    unavailableReason={unavailableReason} onBeforeExpand={() => flushRef.current?.()} onExpandChange={setComposerExpanded}
+                    onCollapseFocusReturn={sendInput ? () => stageRef.current?.focus({ preventScroll: true }) : undefined}
+                    onSendToTopic={p.onSendToTopic} onSteerTicket={p.onSteerTicket}
+                    onResolveHandoff={async (target, text) => { await settleHandoff("done", { note: text, ticketId: target.ticketId, rethrow: true }); }}
                   />
                 )}
-                <div className="kulo-computer-preview-modal-actions">
+                <div className="kulo-computer-preview-modal-actions ms-auto flex flex-wrap items-center justify-end gap-2">
                   {handoff && (
                     <>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        isDisabled={!connected || handoffBusy || stopped}
-                        isPending={handoffBusy}
-                        onPress={() => { void settleHandoff("done"); }}
-                      >
-                        {t("已完成，请继续", "Done, continue")}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        isDisabled={!connected || handoffBusy || stopped}
-                        onPress={() => { void settleHandoff("cancel"); }}
-                      >
-                        {t("跳过并停止", "Skip & stop")}
-                      </Button>
+                      <Button type="button" size="sm" variant="primary" isDisabled={!p.connected || handoffBusy || stopped} isPending={handoffBusy} onPress={() => void settleHandoff("done")}>{t("已完成，请继续", "Done, continue")}</Button>
+                      <Button type="button" size="sm" variant="secondary" isDisabled={!p.connected || handoffBusy || stopped} onPress={() => void settleHandoff("cancel")}>{t("跳过并停止", "Skip & stop")}</Button>
                     </>
                   )}
-                  {showPermission && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      aria-label={t(`检查${selected.deviceName}的系统权限`, `Check system permissions on ${selected.deviceName}`)}
-                      onPress={() => requestSystemPermissionHelp({ kind: display?.permissionRequired ?? "accessibility", envId: selected.envId })}
-                    >
-                      {t("检查权限", "Check permissions")}
+                  {showPermission && <PreviewPermissionButton session={selected} display={display} />}
+                  {showReconnect && <Button type="button" size="sm" variant="ghost" onPress={() => p.client.retry()}>{t("重新连接", "Reconnect")}</Button>}
+                  {(!isChat || !handoff) && (
+                    <Button type="button" size="sm" variant="danger-soft" isDisabled={!p.connected || handoffBusy || (!isChat && stopped)} isPending={isChat ? handoffBusy : Boolean(stop?.pending)} aria-label={isChat ? t(`结束会话：${selected.title}`, `End session: ${selected.title}`) : t(`停止任务：${selected.title}`, `Stop task: ${selected.title}`)} onPress={() => void (isChat ? settleHandoff("cancel") : p.client.stopTask(p.onStop, selected.ticketId))}>
+                      {(isChat ? handoffBusy : stop?.pending) ? <Spinner size="sm" color="current" /> : <KuloIcon name="stop" size={14} />}
+                      {isChat ? t("结束会话", "End session") : stopped ? t("停止中", "Stopping") : t("停止任务", "Stop task")}
                     </Button>
                   )}
-                  {showReconnect && (
-                    <Button type="button" size="sm" variant="ghost" onPress={() => client.retry()}>
-                      {t("重新连接", "Reconnect")}
-                    </Button>
-                  )}
-                  {selected.ticketId.startsWith("chat:") ? (
-                    !handoff && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="danger-soft"
-                        isDisabled={!connected || handoffBusy}
-                        isPending={handoffBusy}
-                        aria-label={t(`结束会话：${selected.title}`, `End session: ${selected.title}`)}
-                        onPress={() => { void settleHandoff("cancel"); }}
-                      >
-                        {handoffBusy ? <Spinner size="sm" color="current" /> : <KuloIcon name="stop" size={14} />}
-                        {t("结束会话", "End session")}
-                      </Button>
-                    )
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger-soft"
-                      isDisabled={!connected || stopped || handoffBusy}
-                      isPending={Boolean(stop?.pending)}
-                      aria-label={t(`停止任务：${selected.title}`, `Stop task: ${selected.title}`)}
-                      onPress={() => { void client.stopTask(onStop, selected.ticketId); }}
-                    >
-                      {stop?.pending ? <Spinner size="sm" color="current" /> : <KuloIcon name="stop" size={14} />}
-                      {stopped ? t("停止中", "Stopping") : t("停止任务", "Stop task")}
-                    </Button>
-                  )}
-                  <Button type="button" size="sm" variant="secondary" onPress={() => { setComposerExpanded(false); client.closeModal(); }}>
-                    {t("关闭", "Close")}
-                  </Button>
+                  <Button type="button" size="sm" variant="secondary" onPress={closePreview}>{t("关闭", "Close")}</Button>
                 </div>
               </Modal.Footer>
             </>

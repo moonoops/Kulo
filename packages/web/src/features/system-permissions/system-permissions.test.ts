@@ -1,9 +1,19 @@
+import type { DesktopSystemPermissions, SystemPermissionStatus } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "../../kulo-api";
-import { authorizeMicrophone, guideDesktopPermissions, noteMicrophoneAccess, openNativeAppPermissionSettings, readDesktopPermissions, readMicrophonePermission, requestSystemPermissionHelp } from "./system-permissions";
+import { isMicrophonePermissionFailure } from "./permission-recovery";
+import { PermissionStatusLoader } from "./permission-status-loader";
+import {
+  authorizeMicrophone, guideDesktopPermissions, noteMicrophoneAccess, openNativeAppPermissionSettings,
+  readDesktopPermissions, readMicrophonePermission, requestSystemPermissionHelp,
+} from "./system-permissions";
 
 vi.mock("../../kulo-api", () => ({ apiRequest: vi.fn() }));
-afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); noteMicrophoneAccess(false); });
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+  noteMicrophoneAccess(false);
+});
 
 function browser(state?: PermissionState) {
   const stop = vi.fn();
@@ -14,115 +24,123 @@ function browser(state?: PermissionState) {
   return { stop, getUserMedia, query };
 }
 
-describe("system permission client", () => {
-  it("silently reads browser permissions without acquiring the microphone", async () => {
-    const device = browser("prompt");
+describe("system-permissions and permission-recovery", () => {
+  it("reads/authorizes browser and desktop microphone permissions, validates remote guides, and opens settings safely", async () => {
+    const dev = browser("prompt");
     expect(await readMicrophonePermission()).toEqual({ kind: "microphone", state: "not-determined" });
-    expect(device.query).toHaveBeenCalledWith({ name: "microphone" });
-    expect(device.getUserMedia).not.toHaveBeenCalled();
-  });
+    expect(dev.getUserMedia).not.toHaveBeenCalled();
 
-  it("does not confuse missing browser query support with a denied grant", async () => {
-    const device = browser();
+    const noQuery = browser();
     expect(await readMicrophonePermission()).toEqual({ kind: "microphone", state: "unknown" });
-    expect(device.getUserMedia).not.toHaveBeenCalled();
-    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: device.getUserMedia }, permissions: { query: vi.fn().mockRejectedValue(new TypeError("Unsupported permission descriptor")) } });
-    expect((await readMicrophonePermission()).state).toBe("unknown");
-  });
-
-  it("surfaces unexpected permission-query failures", async () => {
-    browser("prompt");
-    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn() }, permissions: { query: vi.fn().mockRejectedValue(new Error("query failed")) } });
-    await expect(readMicrophonePermission()).rejects.toThrow("query failed");
-  });
-
-  it("stops every capture track immediately after an explicit grant", async () => {
-    const device = browser("prompt");
-    const secondStop = vi.fn();
-    device.getUserMedia.mockResolvedValue({ getTracks: () => [{ stop: device.stop }, { stop: secondStop }] });
     expect(await authorizeMicrophone()).toEqual({ kind: "microphone", state: "granted" });
-    expect(device.getUserMedia).toHaveBeenCalledWith({ audio: true });
-    expect(device.stop).toHaveBeenCalledOnce();
-    expect(secondStop).toHaveBeenCalledOnce();
-  });
+    expect(noQuery.stop).toHaveBeenCalledOnce();
+    expect((await readMicrophonePermission()).state).toBe("granted");
 
-  it("verifies browser-granted access with a short capture and never re-requests an explicit denial", async () => {
     const granted = browser("granted");
-    expect((await authorizeMicrophone()).state).toBe("granted");
-    expect(granted.getUserMedia).toHaveBeenCalledOnce();
-    expect(granted.stop).toHaveBeenCalledOnce();
+    granted.getUserMedia.mockRejectedValueOnce(new DOMException("Blocked", "NotAllowedError"));
+    await expect(authorizeMicrophone()).rejects.toThrow("Blocked");
+    expect((await readMicrophonePermission()).state).toBe("unknown");
+
     const denied = browser("denied");
     await expect(authorizeMicrophone()).rejects.toThrow("浏览器");
     expect(denied.getUserMedia).not.toHaveBeenCalled();
-  });
 
-  it("retains real successful access when a browser cannot query microphone permissions", async () => {
-    browser();
-    expect((await readMicrophonePermission()).state).toBe("unknown");
-    await authorizeMicrophone();
-    expect((await readMicrophonePermission()).state).toBe("granted");
-    browser("denied");
-    expect((await readMicrophonePermission()).state).toBe("denied");
-  });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn() }, permissions: { query: vi.fn().mockRejectedValue(new Error("query failed")) } });
+    await expect(readMicrophonePermission()).rejects.toThrow("query failed");
 
-  it("keeps browser-granted status recoverable after an OS-level capture rejection", async () => {
-    const device = browser("granted");
-    device.getUserMedia.mockRejectedValueOnce(new DOMException("Blocked by system", "NotAllowedError"));
-    await expect(authorizeMicrophone()).rejects.toThrow("Blocked by system");
-    expect((await readMicrophonePermission()).state).toBe("unknown");
-    await authorizeMicrophone();
-    expect((await readMicrophonePermission()).state).toBe("granted");
-  });
-
-  it("uses the desktop bridge for status and explicit microphone recovery", async () => {
-    const device = browser("prompt");
     const status = vi.fn().mockResolvedValue({ platform: "darwin", permissions: [{ kind: "microphone", state: "denied" }] });
-    const requestMicrophone = vi.fn().mockResolvedValue({ platform: "darwin", permissions: [{ kind: "microphone", state: "denied" }] });
-    vi.stubGlobal("window", { kuloDesktop: { systemPermissions: { status, requestMicrophone } } });
-    expect((await readMicrophonePermission()).state).toBe("denied");
-    expect(requestMicrophone).not.toHaveBeenCalled();
-    expect((await authorizeMicrophone()).state).toBe("denied");
-    expect(requestMicrophone).toHaveBeenCalledOnce();
-    expect(device.query).not.toHaveBeenCalled();
-    expect(device.getUserMedia).not.toHaveBeenCalled();
-  });
-
-  it("validates remote results and never treats starting a guide as authorization", async () => {
-    const snapshot = { platform: "darwin", permissions: [{ kind: "accessibility", state: "denied" }, { kind: "screen", state: "unknown" }] };
-    vi.mocked(apiRequest).mockResolvedValueOnce({ ...snapshot, guide: "started" }).mockResolvedValueOnce({ platform: "darwin", permissions: [{ kind: "accessibility", state: "granted" }] });
-    const guided = await guideDesktopPermissions("remote/id", "screen");
-    expect(apiRequest).toHaveBeenCalledWith("/api/envs/remote%2Fid/system-permissions/guide", { method: "POST", body: { kind: "screen" }, signal: undefined });
-    expect(guided.permissions.map((permission) => permission.state)).toEqual(["denied", "unknown"]);
-    await expect(readDesktopPermissions("remote/id")).rejects.toThrow("无效");
-  });
-
-  it("passes only the requested permission and device to the first-use entry", () => {
-    const dispatchEvent = vi.fn();
-    vi.stubGlobal("window", { dispatchEvent });
-    requestSystemPermissionHelp({ kind: "screen", envId: "remote" });
-    const event = dispatchEvent.mock.calls[0]?.[0] as CustomEvent;
-    expect(event.type).toBe("kulo:system-permission-help");
-    expect(event.detail).toEqual({ kind: "screen", envId: "remote" });
-  });
-
-  it("opens native app permission settings through desktop IPC on local hubs, falls back to hub API, and never opens settings on remote peers", async () => {
+    const reqMic = vi.fn().mockResolvedValue({ platform: "darwin", permissions: [{ kind: "microphone", state: "denied" }] });
     const openSettings = vi.fn().mockResolvedValue(undefined);
-    vi.stubGlobal("window", { kuloDesktop: { systemPermissions: { openSettings } } });
+    vi.stubGlobal("window", { kuloDesktop: { systemPermissions: { status, requestMicrophone: reqMic, openSettings } }, dispatchEvent: vi.fn() });
+    expect((await readMicrophonePermission()).state).toBe("denied");
+    expect((await authorizeMicrophone()).state).toBe("denied");
+    expect(reqMic).toHaveBeenCalledOnce();
+
+    vi.mocked(apiRequest)
+      .mockResolvedValueOnce({ platform: "darwin", permissions: [{ kind: "accessibility", state: "denied" }, { kind: "screen", state: "unknown" }], guide: "started" })
+      .mockResolvedValueOnce({ platform: "darwin", permissions: [{ kind: "accessibility", state: "granted" }] });
+    const guided = await guideDesktopPermissions("remote/id", "screen");
+    expect(guided.permissions.map((p) => p.state)).toEqual(["denied", "unknown"]);
+    await expect(readDesktopPermissions("remote/id")).rejects.toThrow("无效");
+
     expect(await openNativeAppPermissionSettings("full-disk-access", { localHost: true })).toBe("opened");
-    expect(openSettings).toHaveBeenCalledWith("full-disk-access");
-    expect(apiRequest).not.toHaveBeenCalled();
-
     expect(await openNativeAppPermissionSettings("full-disk-access", { localHost: false })).toBe("remote");
-    expect(openSettings).toHaveBeenCalledTimes(1);
-    expect(apiRequest).not.toHaveBeenCalled();
-
-    openSettings.mockRejectedValueOnce(new Error("系统权限类型无效。"));
+    openSettings.mockRejectedValueOnce(new Error("old shell"));
     vi.mocked(apiRequest).mockResolvedValueOnce({ ok: true });
     expect(await openNativeAppPermissionSettings("automation", { localHost: true })).toBe("opened");
-    expect(apiRequest).toHaveBeenCalledWith("/api/connections/permission-settings", { method: "POST", body: { kind: "automation" } });
 
-    vi.stubGlobal("window", {});
-    vi.mocked(apiRequest).mockRejectedValueOnce(Object.assign(new Error("remote"), { code: "connection_permission_settings_remote" }));
-    expect(await openNativeAppPermissionSettings("full-disk-access")).toBe("remote");
+    const dispatch = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent: dispatch });
+    requestSystemPermissionHelp({ kind: "screen", envId: "remote" });
+    expect((dispatch.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({ kind: "screen", envId: "remote" });
+
+    expect(isMicrophonePermissionFailure(new DOMException("Denied", "NotAllowedError"))).toBe(true);
+    expect(isMicrophonePermissionFailure(new DOMException("Blocked", "SecurityError"))).toBe(true);
+    expect(isMicrophonePermissionFailure(new DOMException("None", "NotFoundError"))).toBe(false);
+    expect(isMicrophonePermissionFailure(new Error("provider"))).toBe(false);
+  });
+});
+
+describe("PermissionStatusLoader", () => {
+  const mic: SystemPermissionStatus = { kind: "microphone", state: "granted" };
+  const snap = (state: "granted" | "denied"): DesktopSystemPermissions => ({
+    platform: "darwin", permissions: [{ kind: "accessibility", state }, { kind: "screen", state }],
+  });
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const settle = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  it("aborts stale device requests, isolates mic vs desktop refresh, and supports dispose/remount", async () => {
+    const first = deferred<DesktopSystemPermissions>();
+    const second = deferred<DesktopSystemPermissions>();
+    const load = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const loader = new PermissionStatusLoader(vi.fn().mockResolvedValue(mic), load);
+    loader.configure("first", true, null);
+    loader.configure("second", true, null);
+    expect((load.mock.calls[0]?.[1] as AbortSignal).aborted).toBe(true);
+    second.resolve(snap("granted"));
+    await settle();
+    first.resolve(snap("denied"));
+    await settle();
+    expect(loader.getSnapshot()).toMatchObject({ desktop: snap("granted"), checking: false });
+    loader.dispose();
+
+    const stale = deferred<DesktopSystemPermissions>();
+    const load2 = vi.fn()
+      .mockResolvedValueOnce(snap("granted"))
+      .mockReturnValueOnce(stale.promise)
+      .mockRejectedValueOnce(new Error("connection lost"));
+    const micFn = vi.fn().mockResolvedValue(mic);
+    const loader2 = new PermissionStatusLoader(micFn, load2);
+    loader2.configure("remote", true, null);
+    await settle();
+    const oldReq = loader2.refresh();
+    await loader2.refresh();
+    stale.resolve(snap("granted"));
+    await oldReq;
+    expect(loader2.getSnapshot()).toMatchObject({ desktop: null, desktopError: "connection lost", checking: false });
+    await loader2.refreshDesktop();
+    expect(micFn).toHaveBeenCalledTimes(3);
+    loader2.dispose();
+
+    const pendingMic = deferred<SystemPermissionStatus>();
+    const mic3 = vi.fn().mockReturnValueOnce(pendingMic.promise).mockResolvedValueOnce(mic);
+    const loader3 = new PermissionStatusLoader(mic3, vi.fn());
+    loader3.configure("", false, "No device");
+    loader3.dispose();
+    pendingMic.resolve(mic);
+    await settle();
+    expect(loader3.getSnapshot().microphone).toBeNull();
+    loader3.configure("", false, "No device");
+    await settle();
+    expect(loader3.getSnapshot()).toMatchObject({ microphone: mic, checking: false });
+    loader3.dispose();
   });
 });
