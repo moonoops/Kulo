@@ -769,7 +769,7 @@ describe("skill runtime detection, remote staging & official sources", () => {
       }
     };
     try {
-      await waitFor(() => fs.existsSync(pidFile), 5_000);
+      await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trimEnd().endsWith("}"), 5_000);
       const pids = JSON.parse(fs.readFileSync(pidFile, "utf8")) as { worker: number; git: number };
       child.kill("SIGKILL");
       await closed;

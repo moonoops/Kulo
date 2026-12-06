@@ -493,10 +493,12 @@ describe.skipIf(!fs.existsSync(BIN))("real mobile TLS Hub integration", () => {
       ["GET", `${push}/config`], ["PUT", `${push}/config`, { pushRelayEnabled: false }],
       ["GET", `${health}/config`], ["PUT", `${health}/config`, { enabled: true }],
       ["GET", `${health}/status`], ["GET", `${health}/summary`], ["DELETE", `${health}/sources/${ios.deviceId}`],
-      ["POST", `${health}/clear`, { confirm: true, expectedClearEpoch: 0 }],
     ] as const) {
       for (const dev of [ios, android]) expect((await f.tls(r, m, b, dev.clientToken)).status).toBe(403);
       expect((await f.api.request(m, r, { body: b })).status).toBe(200);
+    }
+    for (const dev of [ios, android]) {
+      expect((await f.tls(`${health}/clear`, "POST", { confirm: true, expectedClearEpoch: 0 }, dev.clientToken)).status).toBe(403);
     }
     expect((await f.api.post(`${push}/test`, {})).data).toMatchObject({ code: "apns_not_configured" });
 
@@ -514,7 +516,7 @@ describe.skipIf(!fs.existsSync(BIN))("real mobile TLS Hub integration", () => {
       expect(JSON.parse(pTest.data)).toMatchObject({ code: "apns_not_configured" });
     }
 
-    const batch = { sourceKind: "ios", batchId: randomUUID(), contentHash: "test-batch", clearEpoch: 1, syncedAt: now };
+    const batch = { sourceKind: "ios", batchId: randomUUID(), contentHash: "test-batch", clearEpoch: 0, syncedAt: now };
     for (const [m, r, b] of [
       ["GET", `${health}/sync-state`], ["POST", `${health}/ingest`, batch], ["DELETE", `${health}/self`],
     ] as const) {
@@ -528,9 +530,11 @@ describe.skipIf(!fs.existsSync(BIN))("real mobile TLS Hub integration", () => {
     const iTok = ios.clientToken;
     const regIos = { apnsToken: "01".repeat(32), environment: "sandbox", bundleId: "io.kulo.app" };
     expect(await f.tlsJson(`${push}/register`, "POST", regIos, iTok)).toMatchObject({ registered: true, deviceId: ios.deviceId });
-    const localDate = new Date(now).toISOString().slice(0, 10);
-    const metric = { metric: "steps", category: "activity", unit: "count", sum: 120, computedAt: now, localDate, timezone: "UTC" };
-    const ingBody = { batchId: randomUUID(), contentHash: "steps-unpair", clearEpoch: 1, syncedAt: now, sourceKind: "ios", dailyMetrics: [metric] };
+    const ingestAt = Date.now();
+    const localDate = new Date(ingestAt).toISOString().slice(0, 10);
+    const { clearEpoch } = (await f.tlsJson(`${health}/sync-state`, "GET", undefined, iTok)) as { clearEpoch: number };
+    const metric = { metric: "steps", category: "activity", unit: "count", sum: 120, computedAt: ingestAt, localDate, timezone: "UTC" };
+    const ingBody = { batchId: randomUUID(), contentHash: "steps-unpair", clearEpoch, syncedAt: ingestAt, sourceKind: "ios", dailyMetrics: [metric] };
     expect(await f.tlsJson(`${health}/ingest`, "POST", ingBody, iTok)).toMatchObject({ accepted: { dailyMetrics: 1 } });
     expect((await f.api.del(`/api/devices/${ios.deviceId}`)).status).toBe(200);
     expect((await f.tls(`${push}/status`, "GET", undefined, iTok)).status).toBe(401);
@@ -544,6 +548,7 @@ describe.skipIf(!fs.existsSync(BIN))("real mobile TLS Hub integration", () => {
     });
     expect((await f.api.del(`${health}/sources/${ios.deviceId}`)).status).toBe(200);
     expect((await f.api.get(`${health}/status`)).data).toMatchObject({ totalDays: 0, sources: [] });
+    expect((await f.api.post(`${health}/clear`, { confirm: true, expectedClearEpoch: 0 })).status).toBe(200);
   });
 });
 

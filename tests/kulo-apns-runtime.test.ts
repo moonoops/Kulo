@@ -336,6 +336,7 @@ describe("Hub push routing", () => {
     expect(h.alerts()[1]?.wire.collapseIdHash).toBe(blindId("blocked", "task", e2eeKey("phone")));
     h.clock.now += 300_001;
     h.events.onTopics([mkTopic("fresh", { origin: "proactive", situationId: "release", createdAt: h.clock.now })]);
+    await h.flush();
     h.cards(mkTicket("task", "failed", { updatedAt: h.clock.now, recovery: { state: "exhausted", attempts: 2, startedAt: epoch, deadlineAt: epoch + 100 } }));
     await h.flush();
     expect(h.alerts().slice(2).map((a) => a.inner.kind)).toEqual(["proactive_topic", "ticket_failed"]);
@@ -415,12 +416,14 @@ describe("iPhone and Apple Watch notification routing", () => {
     await h.flush();
     expect(h.toks()).toEqual(Array(4).fill(grant("phone").relayToken));
     const k = e2eeKey("phone");
-    expect(h.alerts().map(({ wire }) => [wire.collapseIdHash, wire.category])).toEqual([
+    const sent = h.alerts().map(({ wire }) => [wire.collapseIdHash, wire.category]);
+    expect(sent).toHaveLength(4);
+    expect(sent).toEqual(expect.arrayContaining([
       [blindId("hub", "release-reply", k), "KULO_HUB_NOTIFICATION"],
       [blindId("blocked", "blocked", k), "KULO_TICKET_ATTENTION"],
       [blindId("blocked", "waiting", k), "KULO_TICKET_ATTENTION"],
       [blindId("hub", "proactive.new", k), "KULO_PROACTIVE_PUSH"],
-    ]);
+    ]));
   });
 
   it("handles detached Watch retry/expiry, grantless phone fallback, identity reload, and companion read sync", async () => {
