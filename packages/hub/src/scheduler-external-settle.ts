@@ -1,483 +1,435 @@
-import {
-  detectOutwardShellCommandsFromToolText,
-  normalizeExternalContextUsage,
-  redactSensitiveText,
-  type ExternalAgentContextUsage,
-  type ExternalAgentRun,
-  type ExternalAgentRuntimeEvent,
-  type TicketRecord,
-  type WorkerExecutionPhase,
-  type WorkerReportRecord,
-} from "@kulo/protocol";
+import type { Context } from "@earendil-works/chord/context";
+import { AssistantEntry, ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord, type TaskRuntime } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { submitAutomaticChatInput } from "./chat-control.js";
+import { compact } from "./core/validation.js";
+import { buildExternalAgentRunRequest, formatExternalPermissionMessage, reconcileConsumedResumeState } from "./prompts.js";
 import { spillOversizedReport } from "./report-overflow.js";
+import type { WorkerTicketTaskDependencies, WorkerTicketTaskInput, WorkerTicketTaskState } from "./scheduler.js";
+import { nativeSearchEvidence, sanitizeSearchSources } from "./search-sources.js";
+import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
 import { appendTicketOutwardAction } from "./task-recovery.js";
+import { isTicketClosed } from "./ticket-card-view.js";
 import { classifyQuotaPauseFromExternalFailure } from "./ticket-quota-pause.js";
+import { injectEventToolsInTx } from "./tool-surface.js";
 import type { KuloUploadStore } from "./uploads.js";
 
 export interface ExternalTicketTelemetry {
-  ticketId: string;
-  envId: string;
-  runEpoch: number;
-  sessionId?: string;
-  contextUsage?: ExternalAgentContextUsage;
-  activeSessionMode?: string;
+  ticketId: string; envId: string; runEpoch: number; sessionId?: string;
+  contextUsage?: P.ExternalAgentContextUsage; activeSessionMode?: string;
 }
 
-export function sanitizeExternalSessionMode(
-  rawMode: string | undefined,
-  redact?: (value: string) => string,
-): string | undefined {
+type WorkerRuntime = TaskRuntime<WorkerTicketTaskInput, WorkerTicketTaskState, null, object>;
+type TxArg = Parameters<Parameters<WorkerRuntime["commit"]>[0]>[0];
+type PhaseRet = ReturnType<Parameters<WorkerRuntime["commit"]>[0]>;
+const TERMINAL_EXT = new Set(["completed", "failed", "cancelled", "uncertain"]);
+const PHASE_LABELS: Partial<Record<P.WorkerExecutionPhase, string>> = {
+  investigating: "正在排查分析…", editing: "正在编辑修改…", verifying: "正在运行验证…",
+  responding: "正在整理回复…", waiting_permission: "等待客户端授权…",
+};
+const ABORTED = { status: "terminal", outcome: { status: "aborted" } } as const;
+const runPhase = (checkpoint: WorkerTicketTaskState) => ({ status: "running" as const, checkpoint });
+const sleepPhase = (until: number, checkpoint: WorkerTicketTaskState) => ({ status: "sleeping" as const, until, checkpoint });
+const eqJ = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const stripExp = (exp: NonNullable<NonNullable<P.TicketRecord["externalExecution"]>["explicitReadyReport"]>) => {
+  const { runEpoch: _re, version: _ver, ...rest } = exp;
+  return rest;
+};
+
+const commitLive = (
+  rt: WorkerRuntime, ctx: Context, id: string, epoch: number,
+  fn: (live: P.TicketRecord, tx: TxArg) => PhaseRet,
+) => rt.commit(async (tx) => {
+  const live = (await tx.doc(KuloStateDoc)).tickets[id];
+  return !live || live.runEpoch !== epoch ? ABORTED : fn(live, tx);
+}, ctx);
+
+export function sanitizeExternalSessionMode(rawMode: string | undefined, redact?: (v: string) => string): string | undefined {
   if (typeof rawMode !== "string") return undefined;
-  const once = redact ? redact(rawMode) : rawMode;
-  const clean = redactSensitiveText(once).replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 128);
-  return clean || undefined;
+  return P.redactSensitiveText(redact ? redact(rawMode) : rawMode).replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 128) || undefined;
 }
 
-function sameContextUsage(
-  a: ExternalAgentContextUsage | undefined,
-  b: ExternalAgentContextUsage | undefined,
-): boolean {
-  if (!a && !b) return true;
-  if (!a || !b) return false;
-  return (
-    a.usedTokens === b.usedTokens &&
-    a.contextWindow === b.contextWindow &&
-    a.percent === b.percent &&
-    a.updatedAt === b.updatedAt
-  );
-}
+const sameUsage = (a?: P.ExternalAgentContextUsage, b?: P.ExternalAgentContextUsage) =>
+  (!a && !b) || Boolean(a && b && a.usedTokens === b.usedTokens && a.contextWindow === b.contextWindow && a.percent === b.percent && a.updatedAt === b.updatedAt);
 
-/**
- * In-memory Hub telemetry projection for active external agent runs.
- * Keeps high-frequency `contextUsage` / `activeSessionMode` out of KuloStateDoc while
- * enforcing strict `(envId, sessionId, runEpoch)` anti-stale filtering.
- */
 export class ExternalTelemetryCache {
   readonly #entries = new Map<string, ExternalTicketTelemetry>();
 
-  update(
-    incoming: ExternalTicketTelemetry,
-    redact?: (value: string) => string,
-  ): { changed: boolean; current?: ExternalTicketTelemetry } {
-    const normalizedUsage = incoming.contextUsage
-      ? normalizeExternalContextUsage(incoming.contextUsage)
-      : undefined;
-    const sanitizedMode = sanitizeExternalSessionMode(incoming.activeSessionMode, redact);
-    if (!normalizedUsage && !sanitizedMode) {
-      return { changed: false, current: this.#entries.get(incoming.ticketId) };
-    }
-
-    const prev = this.#entries.get(incoming.ticketId);
-    if (prev) {
-      if (incoming.runEpoch < prev.runEpoch) {
-        return { changed: false, current: prev };
-      }
-      if (incoming.runEpoch === prev.runEpoch) {
-        if (incoming.envId !== prev.envId) {
-          return { changed: false, current: prev };
-        }
-        if (prev.sessionId && incoming.sessionId && incoming.sessionId !== prev.sessionId) {
-          return { changed: false, current: prev };
-        }
-      }
-    }
-
-    const sameEpoch = Boolean(prev && prev.runEpoch === incoming.runEpoch);
-    const prevUsage = sameEpoch ? prev?.contextUsage : undefined;
-    const nextUsage =
-      normalizedUsage && (!prevUsage || normalizedUsage.updatedAt >= prevUsage.updatedAt)
-        ? normalizedUsage
-        : prevUsage;
-    const nextMode = sanitizedMode ?? (sameEpoch ? prev?.activeSessionMode : undefined);
-    const nextSessionId = incoming.sessionId ?? (sameEpoch ? prev?.sessionId : undefined);
-    const next: ExternalTicketTelemetry = {
-      ticketId: incoming.ticketId,
-      envId: incoming.envId,
-      runEpoch: incoming.runEpoch,
-      ...(nextSessionId ? { sessionId: nextSessionId } : {}),
-      ...(nextUsage ? { contextUsage: nextUsage } : {}),
-      ...(nextMode ? { activeSessionMode: nextMode } : {}),
-    };
-    const changed =
-      !prev ||
-      prev.runEpoch !== next.runEpoch ||
-      prev.envId !== next.envId ||
-      prev.sessionId !== next.sessionId ||
-      !sameContextUsage(prev.contextUsage, next.contextUsage) ||
-      prev.activeSessionMode !== next.activeSessionMode;
-    if (changed) this.#entries.set(incoming.ticketId, next);
+  update(inc: ExternalTicketTelemetry, redact?: (v: string) => string) {
+    const usage = inc.contextUsage ? P.normalizeExternalContextUsage(inc.contextUsage) : undefined;
+    const mode = sanitizeExternalSessionMode(inc.activeSessionMode, redact);
+    const prev = this.#entries.get(inc.ticketId);
+    if (!usage && !mode) return { changed: false, current: prev };
+    const stale = prev && (inc.runEpoch < prev.runEpoch
+      || (inc.runEpoch === prev.runEpoch && (inc.envId !== prev.envId || (prev.sessionId && inc.sessionId && inc.sessionId !== prev.sessionId))));
+    if (stale) return { changed: false, current: prev };
+    const sameEp = Boolean(prev && prev.runEpoch === inc.runEpoch);
+    const prevU = sameEp ? prev?.contextUsage : undefined;
+    const next = compact({
+      ticketId: inc.ticketId, envId: inc.envId, runEpoch: inc.runEpoch,
+      sessionId: inc.sessionId ?? (sameEp ? prev?.sessionId : undefined),
+      contextUsage: usage && (!prevU || usage.updatedAt >= prevU.updatedAt) ? usage : prevU,
+      activeSessionMode: mode ?? (sameEp ? prev?.activeSessionMode : undefined),
+    });
+    const changed = !prev || prev.runEpoch !== next.runEpoch || prev.envId !== next.envId || prev.sessionId !== next.sessionId
+      || !sameUsage(prev.contextUsage, next.contextUsage) || prev.activeSessionMode !== next.activeSessionMode;
+    if (changed) this.#entries.set(inc.ticketId, next);
     return { changed, current: changed ? next : prev };
   }
 
-  get(
-    ticketId: string,
-    expected: { envId: string; runEpoch: number; sessionId?: string },
-  ): Pick<ExternalTicketTelemetry, "contextUsage" | "activeSessionMode"> | undefined {
-    const entry = this.#entries.get(ticketId);
-    if (!entry) return undefined;
-    if (entry.envId !== expected.envId || entry.runEpoch !== expected.runEpoch) return undefined;
-    if (expected.sessionId && entry.sessionId && entry.sessionId !== expected.sessionId) return undefined;
-    if (!entry.contextUsage && !entry.activeSessionMode) return undefined;
-    return {
-      ...(entry.contextUsage ? { contextUsage: { ...entry.contextUsage } } : {}),
-      ...(entry.activeSessionMode ? { activeSessionMode: entry.activeSessionMode } : {}),
-    };
+  get(ticketId: string, exp: { envId: string; runEpoch: number; sessionId?: string }) {
+    const e = this.#entries.get(ticketId);
+    if (!e || e.envId !== exp.envId || e.runEpoch !== exp.runEpoch || (!e.contextUsage && !e.activeSessionMode)) return undefined;
+    if (exp.sessionId && e.sessionId && e.sessionId !== exp.sessionId) return undefined;
+    return compact({ contextUsage: e.contextUsage ? { ...e.contextUsage } : undefined, activeSessionMode: e.activeSessionMode });
   }
 
-  clear(ticketId: string): void {
-    this.#entries.delete(ticketId);
+  clear(ticketId: string) { this.#entries.delete(ticketId); }
+}
+
+const isHeartbeat = (ev: P.ExternalAgentRuntimeEvent) =>
+  ev.type === "state" && /^(?:Thinking|Reasoning|Executing|Working|Running tool)\.\.\.$/.test(ev.text);
+
+export function extractFallbackAssistantText(entries: readonly EntryRecord[]): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (!AssistantEntry.is(entry)) continue;
+    const msg = entry.model?.[0];
+    if (msg?.role !== "assistant") continue;
+    const parts = msg.content.filter((b): b is { type: "text"; text: string } => b.type === "text").map((b) => b.text.trim()).filter(Boolean);
+    if (parts.length) return parts.join("\n");
   }
+  return undefined;
 }
 
-function externalPhaseLabel(phase?: WorkerExecutionPhase): string {
-  switch (phase) {
-    case "investigating":
-      return "正在排查分析…";
-    case "editing":
-      return "正在编辑修改…";
-    case "verifying":
-      return "正在运行验证…";
-    case "responding":
-      return "正在整理回复…";
-    case "waiting_permission":
-      return "等待客户端授权…";
-    default:
-      return "客户端正在执行。";
-  }
+export function collectSearchEvidence(entries: readonly EntryRecord[]) {
+  const evidence = entries.flatMap((entry) => {
+    const msg = entry.model?.[0];
+    const native = nativeSearchEvidence(msg);
+    if (native.sources.length) return [{ sources: native.sources, searchSuggestions: native.searchSuggestions.join("\n") }];
+    if (!ToolResultEntry.is(entry) || msg?.role !== "toolResult" || msg.isError || (msg.toolName !== "web_search" && msg.toolName !== "web_fetch")) return [];
+    return [msg.details as { sources?: unknown; searchSuggestions?: unknown } | undefined];
+  });
+  return { evidence, availableSources: sanitizeSearchSources(evidence.flatMap((d) => sanitizeSearchSources(d?.sources))) };
 }
 
-function isHeartbeatStateEvent(ev: ExternalAgentRuntimeEvent): boolean {
-  return ev.type === "state" && /^(?:Thinking|Reasoning|Executing|Working|Running tool)\.\.\.$/.test(ev.text);
+export function resolveRelayEventTools(stagedDiff: P.StagedWorkspaceDiffSummary | undefined, boardId: string | undefined, r: Readonly<P.WorkerReportRecord>): string[] {
+  return [
+    ...(stagedDiff ? ["kulo_inspect_staged_diff", "kulo_apply_staged_changes"] : []),
+    ...(boardId ? ["kulo_task_board"] : []),
+    ...(r.attachments?.length ? ["kulo_inspect_asset", "kulo_publish_asset"] : r.overflowAsset ? ["kulo_inspect_asset"] : []),
+    ...(r.state === "failed" || r.state === "blocked" ? ["kulo_inspect"] : []),
+    ...(r.state === "blocked" ? ["kulo_ticket_ask_user"] : []),
+  ];
 }
 
-export function prepareCompletedExternalReports(input: {
-  ticket: Readonly<TicketRecord>;
-  runEpoch: number;
-  run: Readonly<ExternalAgentRun>;
-  uploads: KuloUploadStore;
-  redact: (value: string) => string;
-  now: number;
-}): {
-  fallbackNaturalReport?: WorkerReportRecord;
-  backfilledExplicitReady?: WorkerReportRecord;
-} {
-  const { ticket, runEpoch, run, uploads, redact, now } = input;
-  const activeExplicitReady =
-    ticket.externalExecution?.explicitReadyReport?.runEpoch === runEpoch
-      ? ticket.externalExecution.explicitReadyReport
-      : undefined;
-  const fallbackNaturalReport =
-    run.state === "completed" && !activeExplicitReady
-      ? spillOversizedReport({
-          uploads,
-          ticketId: ticket.id,
-          runEpoch,
-          version: 0,
-          ownerConversationId: ticket.workerConversationId,
-          originConversationId: ticket.originConversationId,
-          report: {
-            state: "ready",
-            summary: redact(run.text.slice(0, 1200) || "客户端已结束执行，等待主 Agent 验收。"),
-            ...(run.text ? { deliverable: redact(run.text) } : {}),
-            at: now,
-          },
-        })
-      : undefined;
-  const backfilledExplicitReady =
-    run.state === "completed" &&
-    activeExplicitReady &&
-    !activeExplicitReady.deliverable &&
-    !activeExplicitReady.overflowAsset &&
-    run.text.trim().length > 0
-      ? spillOversizedReport({
-          uploads,
-          ticketId: ticket.id,
-          runEpoch,
-          version: activeExplicitReady.version,
-          ownerConversationId: ticket.workerConversationId,
-          originConversationId: ticket.originConversationId,
-          report: {
-            state: activeExplicitReady.state,
-            summary: activeExplicitReady.summary,
-            deliverable: redact(run.text),
-            ...(activeExplicitReady.attachments ? { attachments: activeExplicitReady.attachments } : {}),
-            at: activeExplicitReady.at,
-          },
-        })
-      : undefined;
-  return { fallbackNaturalReport, backfilledExplicitReady };
+const isRunUnchanged = (ext: NonNullable<P.TicketRecord["externalExecution"]>, run: Readonly<P.ExternalAgentRun>) =>
+  !TERMINAL_EXT.has(run.state) && !run.events.length && !run.permissions.length && !(ext.pendingPermissions?.length)
+  && ext.sessionId === run.sessionId && ext.lastSequence === Math.max(0, run.nextSequence - 1)
+  && (!run.stagedCwd || ext.stagedCwd === run.stagedCwd) && (!run.phase || ext.phase === run.phase)
+  && (!run.uncertainReason || ext.uncertainReason === run.uncertainReason)
+  && (!run.stagedDiff || eqJ(ext.stagedDiff, run.stagedDiff))
+  && (!run.touchedFiles?.length || eqJ(ext.touchedFiles ?? [], run.touchedFiles))
+  && (!run.readOnlyViolation || eqJ(ext.readOnlyViolation, run.readOnlyViolation));
+
+const matchesRun = (run: Readonly<P.ExternalAgentRun>, runId: string, t: Readonly<P.TicketRecord>, runEpoch: number) =>
+  run.id === runId && run.taskId === t.id && run.runEpoch === runEpoch && run.kind === t.externalExecution!.binding.kind;
+
+function emitTelemetry(deps: WorkerTicketTaskDependencies, t: Readonly<P.TicketRecord>, runEpoch: number, run: Readonly<P.ExternalAgentRun>) {
+  if (!run.contextUsage && !run.activeSessionMode) return;
+  deps.onExternalTelemetry?.(compact({
+    ticketId: t.id, envId: t.envId, runEpoch, sessionId: run.sessionId ?? t.externalExecution?.sessionId,
+    contextUsage: run.contextUsage, activeSessionMode: run.activeSessionMode,
+  }));
 }
 
-export function applyExternalRunSnapshotToTicket(
-  live: TicketRecord,
-  run: Readonly<ExternalAgentRun>,
-  runEpoch: number,
-  redact: (value: string) => string,
-): void {
+function prepareCompletedReports(
+  t: Readonly<P.TicketRecord>, runEpoch: number, run: Readonly<P.ExternalAgentRun>,
+  uploads: KuloUploadStore, redact: (v: string) => string, now: number,
+) {
+  const exp = t.externalExecution?.explicitReadyReport?.runEpoch === runEpoch ? t.externalExecution.explicitReadyReport : undefined;
+  const spill = (version: number, report: P.WorkerReportRecord) => spillOversizedReport({
+    uploads, ticketId: t.id, runEpoch, version,
+    ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
+  });
+  return {
+    fallbackNaturalReport: run.state === "completed" && !exp
+      ? spill(0, compact({ state: "ready" as const, summary: redact(run.text.slice(0, 1200) || "客户端已结束执行，等待主 Agent 验收。"), deliverable: run.text ? redact(run.text) : undefined, at: now }))
+      : undefined,
+    backfilledExplicitReady: run.state === "completed" && exp && !exp.deliverable && !exp.overflowAsset && run.text.trim().length > 0
+      ? spill(exp.version, compact({ state: exp.state, summary: exp.summary, deliverable: redact(run.text), attachments: exp.attachments, at: exp.at }))
+      : undefined,
+  };
+}
+
+export function applyExternalRunSnapshotToTicket(live: P.TicketRecord, run: Readonly<P.ExternalAgentRun>, runEpoch: number, redact: (v: string) => string): void {
   const ext = live.externalExecution!;
   if (run.taskId !== live.id || run.runEpoch !== live.runEpoch || run.runEpoch !== runEpoch) return;
   if (ext.sessionId && run.sessionId && run.sessionId !== ext.sessionId) return;
-
-  const isTerminal = ["completed", "failed", "cancelled", "uncertain"].includes(run.state);
-  const nextLastSequence = Math.max(0, run.nextSequence - 1);
-  let hasDurableWrite = isTerminal;
-
-  if (ext.sessionId !== run.sessionId) {
-    ext.sessionId = run.sessionId;
-    hasDurableWrite = true;
-  }
-  if (ext.lastSequence !== nextLastSequence) {
-    ext.lastSequence = nextLastSequence;
-    hasDurableWrite = true;
-  }
-  if (JSON.stringify(ext.pendingPermissions ?? []) !== JSON.stringify(run.permissions)) {
-    ext.pendingPermissions = run.permissions;
-    hasDurableWrite = true;
-  }
-  if (run.stagedCwd && ext.stagedCwd !== run.stagedCwd) {
-    ext.stagedCwd = run.stagedCwd;
-    hasDurableWrite = true;
-  }
-  if (run.stagedDiff && JSON.stringify(ext.stagedDiff) !== JSON.stringify(run.stagedDiff)) {
-    ext.stagedDiff = run.stagedDiff;
-    hasDurableWrite = true;
-  }
-  if (run.phase && ext.phase !== run.phase) {
-    ext.phase = run.phase;
-    hasDurableWrite = true;
-  }
-  if (run.touchedFiles?.length && JSON.stringify(ext.touchedFiles ?? []) !== JSON.stringify(run.touchedFiles)) {
-    ext.touchedFiles = [...run.touchedFiles];
-    hasDurableWrite = true;
-  }
-  if (run.uncertainReason && ext.uncertainReason !== run.uncertainReason) {
-    ext.uncertainReason = run.uncertainReason;
-    hasDurableWrite = true;
-  }
-  if (run.readOnlyViolation && JSON.stringify(ext.readOnlyViolation) !== JSON.stringify(run.readOnlyViolation)) {
-    ext.readOnlyViolation = run.readOnlyViolation;
-    hasDurableWrite = true;
-  }
-  if (run.events.length > 0) {
-    hasDurableWrite = true;
-    ext.lastActivityAt = Math.max(
-      ext.lastActivityAt ?? 0,
-      ...run.events.map((event) => event.at),
-    );
-    const nonMessage = run.events.filter((ev) => ev.type !== "message");
-    if (nonMessage.length > 0) {
+  const nextSeq = Math.max(0, run.nextSequence - 1);
+  let wrote = TERMINAL_EXT.has(run.state);
+  const setIf = <K extends keyof typeof ext>(k: K, v: (typeof ext)[K], cond: boolean) => {
+    if (!cond) return;
+    ext[k] = v;
+    wrote = true;
+  };
+  setIf("sessionId", run.sessionId, ext.sessionId !== run.sessionId);
+  setIf("lastSequence", nextSeq, ext.lastSequence !== nextSeq);
+  setIf("pendingPermissions", run.permissions, !eqJ(ext.pendingPermissions ?? [], run.permissions));
+  setIf("stagedCwd", run.stagedCwd, Boolean(run.stagedCwd && ext.stagedCwd !== run.stagedCwd));
+  setIf("stagedDiff", run.stagedDiff, Boolean(run.stagedDiff && !eqJ(ext.stagedDiff, run.stagedDiff)));
+  setIf("phase", run.phase, Boolean(run.phase && ext.phase !== run.phase));
+  setIf("touchedFiles", run.touchedFiles ? [...run.touchedFiles] : undefined, Boolean(run.touchedFiles?.length && !eqJ(ext.touchedFiles ?? [], run.touchedFiles)));
+  setIf("uncertainReason", run.uncertainReason, Boolean(run.uncertainReason && ext.uncertainReason !== run.uncertainReason));
+  setIf("readOnlyViolation", run.readOnlyViolation, Boolean(run.readOnlyViolation && !eqJ(ext.readOnlyViolation, run.readOnlyViolation)));
+  if (run.events.length) {
+    wrote = true;
+    ext.lastActivityAt = Math.max(ext.lastActivityAt ?? 0, ...run.events.map((e) => e.at));
+    const nonMsg = run.events.filter((ev) => ev.type !== "message");
+    if (nonMsg.length) {
       const merged = [...(ext.recentEvents ?? [])];
-      const seenSeq = new Set(merged.map((ev) => ev.sequence));
-      for (const ev of nonMessage) {
-        if (seenSeq.has(ev.sequence)) continue;
+      const seen = new Set(merged.map((ev) => ev.sequence));
+      for (const ev of nonMsg) {
+        if (seen.has(ev.sequence)) continue;
         if (ev.type === "tool") {
-          for (const label of detectOutwardShellCommandsFromToolText(ev.text)) {
-            appendTicketOutwardAction(live, {
-              runEpoch,
-              kind: "external_bash",
-              label,
-              at: ev.at,
-            });
+          for (const label of P.detectOutwardShellCommandsFromToolText(ev.text)) {
+            appendTicketOutwardAction(live, { runEpoch, kind: "external_bash", label, at: ev.at });
           }
         }
+        const entry = { sequence: ev.sequence, at: ev.at, type: ev.type, text: redact(ev.text).slice(0, 500) };
         const last = merged.at(-1);
-        if (last && isHeartbeatStateEvent(ev) && isHeartbeatStateEvent(last) && last.text === ev.text) {
-          merged[merged.length - 1] = {
-            sequence: ev.sequence,
-            at: ev.at,
-            type: ev.type,
-            text: redact(ev.text).slice(0, 500),
-          };
-        } else {
-          merged.push({
-            sequence: ev.sequence,
-            at: ev.at,
-            type: ev.type,
-            text: redact(ev.text).slice(0, 500),
-          });
-        }
-        seenSeq.add(ev.sequence);
+        if (last && isHeartbeat(ev) && isHeartbeat(last) && last.text === ev.text) merged[merged.length - 1] = entry;
+        else merged.push(entry);
+        seen.add(ev.sequence);
       }
       ext.recentEvents = merged.slice(-30);
     }
   }
-  // Zero write amplification: piggyback read-only telemetry into KuloStateDoc ONLY during an existing receipt merge or terminal settlement.
-  if (hasDurableWrite) {
+  if (wrote) {
     if (run.contextUsage) {
-      const normalized = normalizeExternalContextUsage(run.contextUsage);
-      if (normalized && (!ext.contextUsage || normalized.updatedAt >= ext.contextUsage.updatedAt)) {
-        ext.contextUsage = normalized;
-      }
+      const norm = P.normalizeExternalContextUsage(run.contextUsage);
+      if (norm && (!ext.contextUsage || norm.updatedAt >= ext.contextUsage.updatedAt)) ext.contextUsage = norm;
     }
-    const sanitizedMode = sanitizeExternalSessionMode(run.activeSessionMode, redact);
-    if (sanitizedMode) {
-      ext.activeSessionMode = sanitizedMode;
-    }
+    const mode = sanitizeExternalSessionMode(run.activeSessionMode, redact);
+    if (mode) ext.activeSessionMode = mode;
   }
 }
 
-export function updateExternalProgressReport(
-  live: TicketRecord,
-  run: Readonly<ExternalAgentRun>,
-  runEpoch: number,
-  redact: (value: string) => string,
-  now: number,
-): void {
-  const explicitReady =
-    live.externalExecution?.explicitReadyReport?.runEpoch === runEpoch
-      ? live.externalExecution.explicitReadyReport
-      : undefined;
-  if (
-    (run.events.length || run.permissions.length) &&
-    !explicitReady &&
-    (!live.latestReport || live.latestReport.state === "progress")
-  ) {
-    const latestTool = [...(live.externalExecution!.recentEvents ?? [])]
-      .reverse()
-      .find((ev) => ev.type === "tool");
-    live.updatedAt = now;
-    live.latestReport = {
-      state: "progress",
-      summary: redact(
-        run.permissions[0]?.title ??
-          (run.text.trim()
-            ? run.text.slice(-1200)
-            : latestTool?.text ?? externalPhaseLabel(run.phase ?? live.externalExecution!.phase)),
-      ),
-      at: now,
-    };
-  }
+function updateProgressReport(live: P.TicketRecord, run: Readonly<P.ExternalAgentRun>, runEpoch: number, redact: (v: string) => string, now: number) {
+  const ext = live.externalExecution!;
+  const exp = ext.explicitReadyReport?.runEpoch === runEpoch ? ext.explicitReadyReport : undefined;
+  if (!(run.events.length || run.permissions.length) || exp || (live.latestReport && live.latestReport.state !== "progress")) return;
+  const latestTool = [...(ext.recentEvents ?? [])].reverse().find((ev) => ev.type === "tool");
+  const phase = run.phase ?? ext.phase;
+  const raw = run.permissions[0]?.title
+    ?? (run.text.trim() ? run.text.slice(-1200) : latestTool?.text ?? (phase && PHASE_LABELS[phase]) ?? "客户端正在执行。");
+  live.updatedAt = now;
+  live.latestReport = { state: "progress", at: now, summary: redact(raw) };
 }
 
-export function settleTerminalExternalRun(input: {
-  live: TicketRecord;
-  run: Readonly<ExternalAgentRun>;
-  runEpoch: number;
-  fallbackNaturalReport?: WorkerReportRecord;
-  backfilledExplicitReady?: WorkerReportRecord;
-  redact: (value: string) => string;
-  now: number;
-}): boolean {
-  const { live, run, runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, now } = input;
-  if (!["completed", "failed", "cancelled", "uncertain"].includes(run.state)) return false;
-
-  if (live.externalExecution!.interruptPending && live.wakePending && live.resumePrompt) {
+function settleTerminalRun(
+  live: P.TicketRecord, run: Readonly<P.ExternalAgentRun>, runEpoch: number,
+  fallbackNatural: P.WorkerReportRecord | undefined, backfilledReady: P.WorkerReportRecord | undefined,
+  redact: (v: string) => string, now: number,
+): boolean {
+  if (!TERMINAL_EXT.has(run.state)) return false;
+  const ext = live.externalExecution!;
+  if (ext.interruptPending && live.wakePending && live.resumePrompt) {
     live.latestReport = { state: "progress", summary: "已中断上一轮执行，正在继续新指令。", at: now };
     return true;
   }
-
-  const explicitReady =
-    live.externalExecution?.explicitReadyReport?.runEpoch === runEpoch
-      ? live.externalExecution.explicitReadyReport
-      : undefined;
-  const readOnlyViolation = run.readOnlyViolation ?? live.externalExecution?.readOnlyViolation;
-  const withViolation = (base: WorkerReportRecord): WorkerReportRecord =>
-    readOnlyViolation ? { ...base, readOnlyViolation } : base;
-  const quotaPause =
-    run.state === "failed"
-      ? classifyQuotaPauseFromExternalFailure({
-          ticket: live,
-          error: run.error,
-          redact,
-          now,
-        })
-      : undefined;
-  const autoRecoverableFailure =
-    !quotaPause && run.state === "failed" && live.agentAssignment?.source === "orchestrator";
-  const resumableTimeout =
-    run.state === "uncertain" &&
-    run.uncertainReason === "timeout" &&
-    Boolean(run.sessionId);
+  const exp = ext.explicitReadyReport?.runEpoch === runEpoch ? ext.explicitReadyReport : undefined;
+  const roVio = run.readOnlyViolation ?? ext.readOnlyViolation;
+  const withVio = (base: P.WorkerReportRecord): P.WorkerReportRecord => (roVio ? { ...base, readOnlyViolation: roVio } : base);
+  const quotaPause = run.state === "failed" ? classifyQuotaPauseFromExternalFailure({ ticket: live, error: run.error, redact, now }) : undefined;
 
   if (quotaPause) {
     live.quotaPause = quotaPause;
     live.waiting = { reason: "quota", since: now, detail: quotaPause.errorMessage };
-    live.latestReport = withViolation({
-      state: "progress",
-      summary: `额度已暂停：${quotaPause.errorMessage}`,
-      at: now,
-    });
+    live.latestReport = withVio({ state: "progress", summary: `额度已暂停：${quotaPause.errorMessage}`, at: now });
     live.recovery = undefined;
   } else if (run.state === "completed") {
-    if (live.latestReport && ["blocked", "failed"].includes(live.latestReport.state)) {
-      live.latestReport = withViolation(live.latestReport);
-    } else if (explicitReady) {
-      const { runEpoch: _re, version: _ver, ...preserved } = explicitReady;
-      const resolved =
-        !preserved.deliverable && !preserved.overflowAsset && backfilledExplicitReady
-          ? {
-              ...preserved,
-              ...(backfilledExplicitReady.deliverable ? { deliverable: backfilledExplicitReady.deliverable } : {}),
-              ...(backfilledExplicitReady.overflowAsset ? { overflowAsset: backfilledExplicitReady.overflowAsset } : {}),
-            }
-          : preserved;
-      live.latestReport = withViolation(resolved);
-    } else {
-      live.latestReport = withViolation(
-        fallbackNaturalReport ?? {
-          state: "ready",
-          summary: redact(run.text.slice(0, 1200) || "客户端已结束执行，等待主 Agent 验收。"),
-          ...(run.text ? { deliverable: redact(run.text) } : {}),
-          at: now,
-        },
+    if (live.latestReport && (live.latestReport.state === "blocked" || live.latestReport.state === "failed")) {
+      live.latestReport = withVio(live.latestReport);
+    } else if (exp) {
+      const preserved = stripExp(exp);
+      live.latestReport = withVio(
+        !preserved.deliverable && !preserved.overflowAsset && backfilledReady
+          ? compact({ ...preserved, deliverable: backfilledReady.deliverable, overflowAsset: backfilledReady.overflowAsset })
+          : preserved,
       );
+    } else {
+      live.latestReport = withVio(fallbackNatural ?? compact({
+        state: "ready" as const, summary: redact(run.text.slice(0, 1200) || "客户端已结束执行，等待主 Agent 验收。"),
+        deliverable: run.text ? redact(run.text) : undefined, at: now,
+      }));
     }
-  } else if (resumableTimeout) {
-    const elapsedSec = Math.max(1, Math.round((now - (live.startedRunningAt ?? live.createdAt)) / 1000));
-    const diff = run.stagedDiff ?? live.externalExecution?.stagedDiff;
-    const stagedCounts = diff?.hasChanges
-      ? `+${diff.added.length} 新增 / ~${diff.modified.length} 修改 / -${diff.deleted.length} 删除`
-      : undefined;
-    live.latestReport = withViolation({
-      state: "blocked",
-      summary: `外部智能体已运行约 ${elapsedSec} 秒并触发单次超时上限，原会话存档点（sessionId）已完整保留${stagedCounts ? `（暂存区已有部分改动：${stagedCounts}）` : ""}。`,
-      question: `该任务已运行约 ${elapsedSec} 秒达到单次超时上限，但原生会话进度${stagedCounts ? `与暂存区部分改动（${stagedCounts}）` : ""}均已保留。是否基于原会话继续加时执行，或先审阅当前进度？`,
-      at: now,
+  } else if (run.state === "uncertain" && run.uncertainReason === "timeout" && Boolean(run.sessionId)) {
+    const sec = Math.max(1, Math.round((now - (live.startedRunningAt ?? live.createdAt)) / 1000));
+    const diff = run.stagedDiff ?? ext.stagedDiff;
+    const cnt = diff?.hasChanges ? `+${diff.added.length} 新增 / ~${diff.modified.length} 修改 / -${diff.deleted.length} 删除` : undefined;
+    live.latestReport = withVio({
+      state: "blocked", at: now,
+      summary: `外部智能体已运行约 ${sec} 秒并触发单次超时上限，原会话存档点（sessionId）已完整保留${cnt ? `（暂存区已有部分改动：${cnt}）` : ""}。`,
+      question: `该任务已运行约 ${sec} 秒达到单次超时上限，但原生会话进度${cnt ? `与暂存区部分改动（${cnt}）` : ""}均已保留。是否基于原会话继续加时执行，或先审阅当前进度？`,
     });
-  } else if (autoRecoverableFailure) {
-    live.latestReport = withViolation({
-      state: "failed",
-      summary: redact(run.error || "外部智能体执行失败。"),
-      at: now,
-    });
+  } else if (run.state === "failed" && live.agentAssignment?.source === "orchestrator") {
+    live.latestReport = withVio({ state: "failed", summary: redact(run.error || "外部智能体执行失败。"), at: now });
   } else {
-    const question =
-      run.state === "failed"
-        ? `具体原因：${redact(run.error || "客户端未返回失败原因")}\n请按错误原因恢复指定客户端后，再决定是否重试；不会自动改派其他智能体。`
-        : "请检查原会话后决定是否继续；未自动重发任务。";
-    live.latestReport = withViolation({
-      state: "blocked",
-      summary: redact(run.error || `客户端状态：${run.state}`),
-      question,
-      at: now,
-    });
-    live.waiting = { reason: "user", since: now, detail: question };
+    const q = run.state === "failed"
+      ? `具体原因：${redact(run.error || "客户端未返回失败原因")}\n请按错误原因恢复指定客户端后，再决定是否重试；不会自动改派其他智能体。`
+      : "请检查原会话后决定是否继续；未自动重发任务。";
+    live.latestReport = withVio({ state: "blocked", summary: redact(run.error || `客户端状态：${run.state}`), question: q, at: now });
+    live.waiting = { reason: "user", since: now, detail: q };
   }
   return true;
 }
 
-export function settleExternalPollFailure(input: {
-  live: TicketRecord;
-  runEpoch: number;
-  failures: number;
-  message: string;
-  now: number;
-}): "sleep" | "deliver_report" {
-  const { live, runEpoch, failures, message, now } = input;
-  const hasExplicitReady = live.externalExecution?.explicitReadyReport?.runEpoch === runEpoch;
-  if (failures < 6 && !/not found|归属不匹配|状态无效/i.test(message)) {
-    if (!hasExplicitReady && (!live.latestReport || live.latestReport.state === "progress")) {
-      live.latestReport = { state: "progress", summary: message, at: now };
+export async function startExternalWorkerRun(
+  deps: WorkerTicketTaskDependencies, t: Readonly<P.TicketRecord>, input: Readonly<WorkerTicketTaskInput>, rt: WorkerRuntime, ctx: Context,
+) {
+  const ext = t.externalExecution!;
+  const runId = `kulo:external:${t.id}:${input.runEpoch}`;
+  const consumedPrompt = input.promptOverride == null ? t.resumePrompt : undefined;
+  const consumedAtts = [...(t.resumeAttachmentIds ?? [])];
+  const followUp = input.promptOverride ?? t.resumePrompt;
+  const isResuming = Boolean(
+    input.runEpoch > 1 && ext.sessionId && ext.binding.capabilities?.resume !== false
+    && P.isSupportedExternalAgentKind(ext.binding.kind) && followUp?.trim(),
+  );
+  const attIds = [...new Set([...(input.attachmentIds ?? []), ...(!isResuming ? (t.inputAttachmentIds ?? []) : []), ...consumedAtts])];
+  let materialized = attIds.length && deps.materializeExternalAttachments ? await deps.materializeExternalAttachments(t, attIds, ctx) : [];
+  const projMeta = t.projectId && deps.getProjectMeta ? await deps.getProjectMeta(t.projectId, ctx).catch(() => undefined) : undefined;
+  const recalled = !isResuming && t.projectId && deps.recallExternalMemory ? await deps.recallExternalMemory(t, ctx).catch(() => undefined) : undefined;
+  const collab = !isResuming && deps.prepareWorkerCollaborationContext ? await deps.prepareWorkerCollaborationContext(t, ctx).catch(() => undefined) : undefined;
+  if (collab?.reviewMaterialized?.length) materialized = [...materialized, ...collab.reviewMaterialized];
+  const runReq = buildExternalAgentRunRequest(compact({
+    ticket: t, runEpoch: input.runEpoch, runId, isResumingNativeSession: isResuming, followUpText: followUp,
+    projectName: projMeta?.name, recalledMemory: recalled, boardContext: collab?.boardContext, reviewContext: collab?.reviewContext,
+    materialized, localEnvId: deps.envManager.localEnvId, hasConnections: Boolean(deps.hasTicketConnections?.(t)),
+    memoryEnabled: Boolean(t.projectId && deps.isExternalMemoryEnabled?.()),
+    memoryMode: deps.getExternalMemoryMode ? (t.projectId ? deps.getExternalMemoryMode() : "none") : undefined,
+    envCapabilities: deps.envManager.getEnvDescriptor(t.envId)?.capabilities,
+  }));
+  await commitLive(rt, ctx, t.id, input.runEpoch, async (cur) => {
+    if (isTicketClosed(cur)) return ABORTED;
+    const ce = cur.externalExecution!;
+    ce.runId = runId;
+    ce.notifiedPermissions = [];
+    ce.lastActivityAt = rt.now();
+    return runPhase({ phase: "external_wait" });
+  });
+  const snap = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[t.id];
+  if (!snap || snap.runEpoch !== input.runEpoch || snap.status !== "running") return;
+  try {
+    const res = await deps.envManager.requestExternalAgent(t.envId, runReq);
+    if (res.type !== "run" || !matchesRun(res.run, runId, t, input.runEpoch)) throw new Error("客户端未返回匹配的任务执行标识。");
+    emitTelemetry(deps, t, input.runEpoch, res.run);
+    await rt.commit(async (tx) => {
+      const live = (await tx.doc(KuloStateDoc)).tickets[t.id];
+      if (live?.runEpoch === input.runEpoch) {
+        const le = live.externalExecution!;
+        le.runId = res.run.id;
+        le.sessionId = res.run.sessionId;
+        if (res.run.stagedCwd) le.stagedCwd = res.run.stagedCwd;
+        le.lastActivityAt = rt.now();
+        reconcileConsumedResumeState(live, consumedPrompt, consumedAtts);
+      }
+      return runPhase({ phase: "external_wait" });
+    }, ctx);
+  } catch (err) {
+    await rt.commit(async (tx) => {
+      const live = (await tx.doc(KuloStateDoc)).tickets[t.id];
+      if (live?.runEpoch === input.runEpoch) {
+        live.latestReport = { state: "progress", summary: deps.redact?.(err instanceof Error ? err.message : String(err)) ?? "客户端接收状态待核对。", at: rt.now() };
+      }
+      return sleepPhase(rt.now() + 1000, { phase: "external_wait" });
+    }, ctx);
+  }
+}
+
+export async function pollExternalWorkerRun(
+  deps: WorkerTicketTaskDependencies, input: Readonly<WorkerTicketTaskInput>, failuresSoFar: number, rt: WorkerRuntime, ctx: Context,
+) {
+  const redact = (v: string) => deps.redact?.(v) ?? v;
+  const t = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[input.ticketId];
+  if (!t || t.runEpoch !== input.runEpoch || isTicketClosed(t)) {
+    await rt.commit(async () => ABORTED, ctx);
+    return;
+  }
+  const ext = t.externalExecution;
+  if (!ext?.runId) throw new Error("外部任务缺少已持久化的执行标识。");
+  if (!deps.envManager.getEnvDescriptor(t.envId)?.online || deps.envManager.getConnectionState?.(t.envId) === "reconnecting") {
+    await rt.commit(async () => sleepPhase(rt.now() + 750, { phase: "external_wait" }), ctx);
+    return;
+  }
+  try {
+    const res = await deps.envManager.requestExternalAgent(t.envId, { operation: "inspect", runId: ext.runId, afterSequence: ext.lastSequence });
+    if (res.type !== "run") throw new Error("外部任务状态无效。");
+    let activeT = t;
+    let run = res.run;
+    if (!matchesRun(run, ext.runId, t, input.runEpoch)) throw new Error("外部任务执行归属不匹配。");
+    if (run.pendingReports?.length && deps.consumeExternalPendingReports) {
+      const ackIds = await deps.consumeExternalPendingReports(activeT, run.pendingReports, ctx);
+      if (ackIds.length) {
+        const ref = await deps.envManager.requestExternalAgent(activeT.envId, {
+          operation: "inspect", runId: ext.runId,
+          afterSequence: Math.max(ext.lastSequence ?? 0, run.nextSequence - 1), ackReportIds: ackIds,
+        });
+        if (ref.type === "run" && matchesRun(ref.run, ext.runId, activeT, input.runEpoch)) run = ref.run;
+        activeT = (await rt.snapshot(KuloStateDoc, ctx))?.tickets[input.ticketId] ?? activeT;
+      }
     }
-    return "sleep";
+    if (run.latestQuota) deps.onExternalAgentQuota?.(ext.binding, run.latestQuota);
+    emitTelemetry(deps, t, input.runEpoch, run);
+    if (isRunUnchanged(activeT.externalExecution!, run)) {
+      await rt.sleepUntil(rt.now() + 750, { phase: "external_wait" }, ctx);
+      return;
+    }
+    const origin = run.permissions.length ? await rt.conversation((activeT.originConversationId ?? ROOT_CONVERSATION_ID) as never, ctx) : undefined;
+    const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedReports(activeT, input.runEpoch, run, deps.uploads, redact, rt.now());
+    await commitLive(rt, ctx, t.id, input.runEpoch, async (live, tx) => {
+      applyExternalRunSnapshotToTicket(live, run, input.runEpoch, redact);
+      if (origin) {
+        for (const p of run.permissions) {
+          const notified = live.externalExecution!.notifiedPermissions ?? [];
+          if (notified.includes(p.id)) continue;
+          await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_external_permission"]);
+          await submitAutomaticChatInput(tx, origin, {
+            type: "input", whenBusy: "followUp", requestId: `kulo:external-permission:${t.id}:${input.runEpoch}:${p.id}`,
+            content: formatExternalPermissionMessage({
+              ticketId: t.id, title: t.title, permissionId: p.id, runEpoch: input.runEpoch,
+              permissionTitle: redact(p.title), choicesJson: JSON.stringify(p.choices),
+            }),
+            entry: {
+              kind: WorkerRelayEntry.kind,
+              data: { ticketId: t.id, title: t.title, role: t.role, state: "blocked", summary: redact(p.title), question: "本地客户端正在等待授权决定。", deliverable: null },
+            },
+          });
+          live.externalExecution!.notifiedPermissions = [...notified, p.id];
+        }
+      }
+      updateProgressReport(live, run, input.runEpoch, redact, rt.now());
+      return settleTerminalRun(live, run, input.runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, rt.now())
+        ? runPhase({ phase: "deliver_report" }) : sleepPhase(rt.now() + 750, { phase: "external_wait" });
+    });
+    deps.onTicketsChanged?.();
+  } catch (err) {
+    const msg = deps.redact?.(err instanceof Error ? err.message : String(err)) ?? "外部执行状态待核对。";
+    const failures = failuresSoFar + 1;
+    await commitLive(rt, ctx, t.id, input.runEpoch, async (live) => {
+      const exp = live.externalExecution?.explicitReadyReport?.runEpoch === input.runEpoch ? live.externalExecution.explicitReadyReport : undefined;
+      if (failures < 6 && !/not found|归属不匹配|状态无效/i.test(msg)) {
+        if (!exp && (!live.latestReport || live.latestReport.state === "progress")) live.latestReport = { state: "progress", summary: msg, at: rt.now() };
+        return sleepPhase(rt.now() + 1500, { phase: "external_wait", failures });
+      }
+      if (exp) live.latestReport = stripExp(exp);
+      else {
+        const q = "原执行接收状态不明确，请核对客户端后继续；未自动重发。";
+        live.latestReport = { state: "blocked", summary: msg, question: q, at: rt.now() };
+        live.waiting = { reason: "user", since: rt.now(), detail: q };
+      }
+      return runPhase({ phase: "deliver_report" });
+    });
   }
-  if (hasExplicitReady) {
-    const { runEpoch: _re, version: _ver, ...preserved } = live.externalExecution!.explicitReadyReport!;
-    live.latestReport = preserved;
-  } else {
-    const question = "原执行接收状态不明确，请核对客户端后继续；未自动重发。";
-    live.latestReport = { state: "blocked", summary: message, question, at: now };
-    live.waiting = { reason: "user", since: now, detail: question };
-  }
-  return "deliver_report";
 }

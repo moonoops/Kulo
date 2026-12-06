@@ -1,48 +1,51 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import {
-  ROOT_CONVERSATION_ID,
-  type ConversationId,
-  type Harness,
-} from "@earendil-works/pi-durable";
+import type { ConversationId, Harness } from "@earendil-works/pi-durable";
+import { getOrThrow } from "@earendil-works/pi-durable/env";
 import type { EnvManager } from "@kulo/env";
-import { escapeUntrustedText, isMainBrainProviderId, type TicketCardView, type TicketRecord } from "@kulo/protocol";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import * as P from "@kulo/protocol";
+import { resolveRoleOrDirectClient } from "./agent-routing.js";
+import type { BuiltinMemoryService } from "./builtin-memory-service.js";
 import type { KuloConnections } from "./connections.js";
+import { publishExecutionAsset } from "./content-assets.js";
+import type { HubServices } from "./core/hub-kernel.js";
+import { compact } from "./core/validation.js";
+import { EXECUTION_FILE_CHUNK_BYTES, writeExecutionFile } from "./execution-files.js";
+import {
+  assertExternalAgentScope, createExternalAgentToolHandler,
+  type ExternalAgentReportFile, type ExternalAgentToolScope,
+} from "./external-agent-tools.js";
+import { executeHindsightTool } from "./hindsight.js";
 import type { HubComputerController } from "./hub-computer-controller.js";
 import type { HubConnectionsBridge } from "./hub-connections-bridge.js";
+import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubHostActions } from "./hub-host-actions.js";
-import type { HubRuntimeGates } from "./hub-kernel-ports.js";
+import type { HubRuntimeGates, LiveSettingsStore } from "./hub-kernel-ports.js";
 import type { HubWatchdog } from "./hub-watchdog.js";
-import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
 import { KuloProjects, ProjectError } from "./projects.js";
-import {
-  formatConnectionRequestMessage,
-  formatWorkerInitialPrompt,
-  formatWorkerRelayMessage,
-} from "./prompts.js";
+import { formatConnectionRequestMessage, formatWorkerInitialPrompt, formatWorkerRelayMessage } from "./prompts.js";
+import { spillOversizedReport } from "./report-overflow.js";
 import { RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
-import { isSettingsTopicDeleted, SettingsAssistantDoc } from "./settings-assistant.js";
-import { KuloSettingsDoc } from "./settings.js";
-import {
-  CoordinatorEventEntry,
-  getEffectiveWorkspaceDir,
-  hasPendingWorkspaceApply,
-  isTicketUnfinished,
-  KuloStateDoc,
-  releaseSlot,
-  WorkerRelayEntry,
-} from "./state.js";
-import { admitParkTicketFinishInTx, admitParkTicketStartInTx } from "./ticket-control-tx.js";
-import { androidTargetsOf, areTicketDevicesOnline } from "./ticket-dispatch.js";
-import type { TicketStagedApplyService } from "./ticket-staged-apply.js";
-import { injectEventToolsInTx } from "./tool-surface.js";
-import type { SteerTicketParams } from "./tools-router.js";
+import { SettingsAssistantDoc } from "./settings-assistant.js";
+import { resolveEffectiveIdentityDir } from "./settings.js";
+import * as S from "./state.js";
+import { bumpModelEscalationEpoch, cloneDurable, isTicketClosed } from "./ticket-card-view.js";
+import * as TD from "./ticket-dispatch.js";
+import type { TicketStagedApplyService } from "./ticket-quota-pause.js";
+import { abortTicketConversations } from "./ticket-stop.js";
+import type { DispatchTicketParams, SteerTicketParams } from "./tools-router.js";
+import { sanitizeDiskFilename, type KuloUploadStore } from "./uploads.js";
 import { computeCapDeferredDueAt, type KuloUsageCaps } from "./usage-caps.js";
 
-export interface TicketReconcilerPorts {
+const BG = BACKGROUND_CONTEXT;
+const sha256 = (v: string | Uint8Array) => createHash("sha256").update(v).digest("hex");
+const pathApi = (platform: string | undefined) => (platform === "win32" ? path.win32 : path.posix);
+
+interface TicketReconcilerPorts {
   watchdog: Pick<HubWatchdog, "untrack">;
   computer: Pick<HubComputerController, "buildTicketSessionCleanupTasks">;
   hostActions: Pick<HubHostActions, "relayRequest">;
@@ -51,428 +54,663 @@ export interface TicketReconcilerPorts {
   mediaJobs: () => KuloMediaJobs;
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
   notifyInlineWaiters: (ticketId: string) => void;
-  ensureTopicWatchedByConversation: (conversationId: number, context: Context) => Promise<void>;
+  ensureTopicWatchedByConversation: (conversationId: number, ctx: Context) => Promise<void>;
   broadcastProjects: () => Promise<void>;
-  steerTicket: (params: SteerTicketParams, context: Context) => Promise<TicketCardView>;
+  steerTicket: (params: SteerTicketParams, ctx: Context) => Promise<P.TicketCardView>;
 }
-
-export interface TicketReconcilerDeps {
-  harness: Harness;
-  envManager: EnvManager;
-  projects: KuloProjects;
-  connectionManager: KuloConnections;
-  usageCaps: KuloUsageCaps;
-  runtimeGates: HubRuntimeGates;
-  ports: TicketReconcilerPorts;
+interface TicketReconcilerDeps {
+  harness: Harness; envManager: EnvManager; projects: KuloProjects; connectionManager: KuloConnections;
+  usageCaps: KuloUsageCaps; runtimeGates: HubRuntimeGates; ports: TicketReconcilerPorts;
 }
 
 export class TicketReconciler {
-  readonly #deps: TicketReconcilerDeps;
-  #envTransition: Promise<void> = Promise.resolve();
-  #waitTransition: Promise<void> = Promise.resolve();
-  readonly #parkingTickets = new Map<string, Promise<void>>();
+  readonly #d: TicketReconcilerDeps;
+  #envTransition = Promise.resolve();
+  #waitTransition = Promise.resolve();
+  readonly #parking = new Map<string, Promise<void>>();
 
-  constructor(deps: TicketReconcilerDeps) {
-    this.#deps = deps;
+  constructor(
+    init: TicketReconcilerDeps | {
+      services: Pick<HubServices, "harness" | "envManager" | "projects" | "connectionManager" | "usageCaps" | "runtimeGates">;
+      ports: TicketReconcilerPorts;
+    },
+  ) {
+    this.#d = TD.unpackServices<TicketReconcilerDeps>(init);
   }
 
-  isParking(ticketId: string): boolean {
-    return this.#parkingTickets.has(ticketId);
+  isParking(id: string) { return this.#parking.has(id); }
+  #online = (t: Readonly<P.TicketRecord>) => TD.areTicketDevicesOnline(t, (id) => this.#d.envManager.getEnvDescriptor(id));
+  #tickets = async () => Object.values((await this.#d.harness.snapshot(S.KuloStateDoc, BG))?.tickets ?? {});
+
+  #editTicket(id: string, ctx: Context, fn: (live: P.TicketRecord, st: S.KuloDurableState) => void) {
+    return this.#d.harness.commit(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const live = st.tickets[id];
+      if (live) fn(live, st);
+    }, ctx);
   }
 
-  #ticketDevicesOnline(ticket: Readonly<TicketRecord>): boolean {
-    return areTicketDevicesOnline(ticket, (id) => this.#deps.envManager.getEnvDescriptor(id));
+  scheduledWakeDeferUntil(t: Readonly<P.TicketRecord>, now: number) {
+    if (!t.schedule) return null;
+    const status = this.#d.usageCaps.isCappedFor("schedule");
+    return status.capped && status.resetAt != null ? computeCapDeferredDueAt(t, status.resetAt, now) : null;
   }
 
-  scheduledWakeDeferUntil(ticket: Readonly<TicketRecord>, now: number): number | null {
-    if (!ticket.schedule) return null;
-    const status = this.#deps.usageCaps.isCappedFor("schedule");
-    if (!status.capped || status.resetAt == null) return null;
-    return computeCapDeferredDueAt(ticket, status.resetAt, now);
-  }
-
-  queueWaitReconcile(): Promise<void> {
+  queueWaitReconcile() {
     this.#waitTransition = this.#waitTransition.then(async () => {
-      const { harness, runtimeGates, ports } = this.#deps;
+      const { runtimeGates, ports } = this.#d;
       if (runtimeGates.isClosed()) return;
-      let state = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      // A result can arrive before the Worker commits its wait; recover that edge from durable job state.
-      for (const ticket of Object.values(state?.tickets ?? {})) {
-        if (!(ticket.waiting?.reason === "external" || ticket.waiting?.reason === "user") || !isTicketUnfinished(ticket)) continue;
-        for (const id of ticket.waiting.externalJobIds ?? []) {
+      for (const t of await this.#tickets()) {
+        const wr = t.waiting?.reason;
+        if ((wr !== "external" && wr !== "user") || !S.isTicketUnfinished(t)) continue;
+        for (const id of t.waiting?.externalJobIds ?? []) {
           const job = await ports.mediaJobs().get(id);
           if (!["completed", "failed", "stopped", "needs_user", "needs_reconciliation"].includes(job.status)) continue;
-          await harness.commit(async (tx) => {
-            const current = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (!current || !isTicketUnfinished(current) ||
-              !(current.waiting?.reason === "external" || current.waiting?.reason === "user") || !current.waiting.externalJobIds?.includes(id)) return;
-            if (["needs_user", "needs_reconciliation"].includes(job.status)) {
-              current.waiting.reason = "user";
-              current.waiting.detail = job.error ?? "媒体作业需要处理。";
-              current.latestReport = { state: "blocked", summary: current.waiting.detail, question: current.waiting.detail, at: Date.now() };
+          await this.#editTicket(t.id, BG, (cur) => {
+            const cwr = cur.waiting?.reason;
+            if (!S.isTicketUnfinished(cur) || (cwr !== "external" && cwr !== "user") || !cur.waiting?.externalJobIds?.includes(id)) return;
+            if (job.status === "needs_user" || job.status === "needs_reconciliation") {
+              cur.waiting.reason = "user";
+              cur.waiting.detail = job.error ?? "媒体作业需要处理。";
+              cur.latestReport = { state: "blocked", summary: cur.waiting.detail, question: cur.waiting.detail, at: Date.now() };
             } else {
-              current.waiting.externalJobIds = current.waiting.externalJobIds.filter((item) => item !== id);
-              current.wakePending = true;
-              current.resumePrompt = [current.resumePrompt, `媒体作业 ${id} 的状态为 ${job.status}，使用原作业结果，不要重新提交。`].filter(Boolean).join("\n");
-              current.resumeAttachmentIds = [...new Set([...(current.resumeAttachmentIds ?? []), ...job.assets.map((asset) => asset.id)])];
+              cur.waiting.externalJobIds = cur.waiting.externalJobIds.filter((i) => i !== id);
+              cur.wakePending = true;
+              cur.resumePrompt = [cur.resumePrompt, `媒体作业 ${id} 的状态为 ${job.status}，使用原作业结果，不要重新提交。`].filter(Boolean).join("\n");
+              cur.resumeAttachmentIds = [...new Set([...(cur.resumeAttachmentIds ?? []), ...job.assets.map((a) => a.id)])];
             }
-          }, BACKGROUND_CONTEXT);
+          });
         }
       }
-      state = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      for (const ticket of Object.values(state?.tickets ?? {})) {
-        if (ticket.status !== "running" && ticket.status !== "pausing") continue;
-        if (ticket.waiting?.reason === "quota" && ticket.activeTaskId !== undefined) continue;
-        const waiting = ticket.waiting ?? (ticket.latestReport?.state === "blocked"
-          ? { reason: "coordinator" as const, since: Date.now(), detail: ticket.latestReport.question ?? ticket.latestReport.summary } : undefined);
-        if (waiting) await this.parkTicket(ticket.id, waiting);
+      for (const t of await this.#tickets()) {
+        if ((t.status !== "running" && t.status !== "pausing") || (t.waiting?.reason === "quota" && t.activeTaskId !== undefined)) continue;
+        const w = t.waiting ?? (t.latestReport?.state === "blocked"
+          ? { reason: "coordinator" as const, since: Date.now(), detail: t.latestReport.question ?? t.latestReport.summary } : undefined);
+        if (w) await this.parkTicket(t.id, w);
       }
       if (!runtimeGates.isRecovering()) {
-        const after = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-        for (const ticket of Object.values(after?.tickets ?? {})) {
-          if (ticket.status === "waiting" && ticket.wakePending && ticket.waiting?.reason !== "quota") await this.resumeWaitingTicket(ticket.id, BACKGROUND_CONTEXT);
+        for (const t of await this.#tickets()) {
+          if (t.status === "waiting" && t.wakePending && t.waiting?.reason !== "quota") await this.resumeWaitingTicket(t.id, BG);
         }
       }
-      const connections = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      for (const ticket of Object.values(connections?.tickets ?? {})) {
-        if (ticket.status === "waiting" && ticket.waiting?.reason === "connection") await this.relayConnectionRequest(ticket.id);
-        if (ticket.status === "waiting" && ticket.waiting?.reason === "coordinator" && ticket.waiting.waitToken?.startsWith("host-action-req:")) {
-          await ports.hostActions.relayRequest(ticket.id);
-        }
+      for (const t of await this.#tickets()) {
+        if (t.status !== "waiting") continue;
+        if (t.waiting?.reason === "connection") await this.relayConnectionRequest(t.id);
+        if (t.waiting?.reason === "coordinator" && t.waiting.waitToken?.startsWith("host-action-req:")) await ports.hostActions.relayRequest(t.id);
       }
-    }).catch((error) => { console.error("[KuloWaitReconcile]", error); });
+    }).catch((e) => { console.error("[KuloWaitReconcile]", e); });
     return this.#waitTransition;
   }
 
-  queueEnvReconcile(): Promise<void> {
+  queueEnvReconcile() {
     this.#envTransition = this.#envTransition.then(async () => {
-      const { harness, envManager, projects, runtimeGates, ports } = this.#deps;
+      const { harness, envManager, projects, runtimeGates, ports } = this.#d;
       if (runtimeGates.isClosed()) return;
-      const state = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      for (const ticket of Object.values(state?.tickets ?? {})) {
-        if (!isTicketUnfinished(ticket)) continue;
-        const online = this.#ticketDevicesOnline(ticket);
-        if (ticket.externalExecution && ticket.status === "running") continue;
-        if (!online && ["running", "queued", "pausing"].includes(ticket.status)) {
-          await this.parkTicket(ticket.id, { reason: "env", since: Date.now(), detail: "等待执行设备上线" });
+      for (const t of await this.#tickets()) {
+        if (!S.isTicketUnfinished(t) || (t.externalExecution && t.status === "running")) continue;
+        if (!this.#online(t) && (t.status === "running" || t.status === "queued" || t.status === "pausing")) {
+          await this.parkTicket(t.id, { reason: "env", since: Date.now(), detail: "等待执行设备上线" });
         }
       }
       for (const env of envManager.listEnvs()) {
         if (!env.online) continue;
         try { if (env.executionKind !== "native-device") await projects.reconcileDevice(env.id); }
-        catch (error) { console.error(`[KuloProjects:reconcile:${env.id}]`, error); }
-        const current = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-        for (const ticket of Object.values(current?.tickets ?? {})) {
-          if ((ticket.envId !== env.id && !androidTargetsOf(ticket).includes(env.id)) || !ticket.cleanupPending || current?.slots.holders.includes(ticket.id)) continue;
-          const cleanup = await this.releaseTicketExecution(ticket, { park: Boolean(ticket.waiting) && isTicketUnfinished(ticket) });
-          await harness.commit(async (tx) => {
-            const next = await tx.doc(KuloStateDoc);
-            const t = next.tickets[ticket.id];
-            if (!t || t.runEpoch !== ticket.runEpoch) return;
-            t.cleanupPending = cleanup.cleanupPending;
-            if (
-              !cleanup.cleanupPending &&
-              (t.status === "stopped" || t.status === "closed" || (t.status === "ready" && !hasPendingWorkspaceApply(t)))
-            ) {
-              if (t.workspaceStaging && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt) {
-                t.workspaceStaging.discardedAt = Date.now();
-                delete t.workspaceStaging.stagedCwd;
-                delete t.workspaceStaging.stagedDiff;
-              }
-              if ((t.status === "stopped" || t.status === "closed") && t.externalExecution && !t.externalExecution.stagedAppliedAt) {
-                delete t.externalExecution.stagedCwd;
-                delete t.externalExecution.stagedDiff;
-              }
+        catch (e) { console.error(`[KuloProjects:reconcile:${env.id}]`, e); }
+        const cur = await harness.snapshot(S.KuloStateDoc, BG);
+        for (const t of Object.values(cur?.tickets ?? {})) {
+          if ((t.envId !== env.id && !TD.androidTargetsOf(t).includes(env.id)) || !t.cleanupPending || cur?.slots.holders.includes(t.id)) continue;
+          const cleanup = await this.releaseTicketExecution(t, { park: Boolean(t.waiting) && S.isTicketUnfinished(t) });
+          await this.#editTicket(t.id, BG, (live, st) => {
+            if (live.runEpoch !== t.runEpoch) return;
+            live.cleanupPending = cleanup.cleanupPending;
+            if (!cleanup.cleanupPending && (isTicketClosed(live) || (live.status === "ready" && !S.hasPendingWorkspaceApply(live)))) {
+              TD.discardStagedMetadataInTx(live, Date.now(), { includeExternal: isTicketClosed(live) });
             }
-            if (!cleanup.cleanupPending && !["running", "pausing"].includes(t.status)) releaseSlot(next, t.id);
-          }, BACKGROUND_CONTEXT);
+            if (!cleanup.cleanupPending && live.status !== "running" && live.status !== "pausing") S.releaseSlot(st, live.id);
+          });
         }
-        const waiting = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-        for (const ticket of Object.values(waiting?.tickets ?? {})) {
-          if ((ticket.envId === env.id || androidTargetsOf(ticket).includes(env.id)) && this.#ticketDevicesOnline(ticket) && ticket.status === "waiting" && !ticket.cleanupPending &&
-            ticket.waiting?.reason !== "quota" &&
-            (ticket.wakePending || ticket.waiting?.reason === "env" || (ticket.waiting?.reason === "time" && (ticket.waiting.until ?? 0) <= Date.now()))) {
-            await this.resumeWaitingTicket(ticket.id, BACKGROUND_CONTEXT);
+        for (const t of await this.#tickets()) {
+          const matchesEnv = t.envId === env.id || TD.androidTargetsOf(t).includes(env.id);
+          const readyToWake = t.wakePending || t.waiting?.reason === "env" || (t.waiting?.reason === "time" && (t.waiting.until ?? 0) <= Date.now());
+          if (matchesEnv && this.#online(t) && t.status === "waiting" && !t.cleanupPending && t.waiting?.reason !== "quota" && readyToWake) {
+            await this.resumeWaitingTicket(t.id, BG);
           }
         }
       }
       await ports.broadcastProjects();
-      await runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
-    }).catch((error) => { console.error("[KuloEnvReconcile]", error); });
+      await runtimeGates.broadcastTickets(BG);
+    }).catch((e) => { console.error("[KuloEnvReconcile]", e); });
     return this.#envTransition;
   }
 
-  async relayConnectionRequest(ticketId: string): Promise<void> {
-    const { harness, connectionManager, runtimeGates, ports } = this.#deps;
-    const state = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-    const ticket = state?.tickets[ticketId];
-    if (!ticket || ticket.status !== "waiting" || ticket.waiting?.reason !== "connection" || !ticket.waiting.waitToken) return;
-    const request = await connectionManager.getRequest(ticket.waiting.waitToken);
-    if (!request) return;
-    if (request.status !== "pending") {
-      await ports.connectionsBridge.resumeConnectionDecision(request.id, request.status === "approved", BACKGROUND_CONTEXT);
+  async relayConnectionRequest(ticketId: string) {
+    const { harness, connectionManager, runtimeGates, ports } = this.#d;
+    const t = (await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId];
+    if (!t || t.status !== "waiting" || t.waiting?.reason !== "connection" || !t.waiting.waitToken) return;
+    const req = await connectionManager.getRequest(t.waiting.waitToken);
+    if (!req) return;
+    if (req.status !== "pending") {
+      await ports.connectionsBridge.resumeConnectionDecision(req.id, req.status === "approved", BG);
       return;
     }
-    const origin = await harness.conversation((ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) as ConversationId, BACKGROUND_CONTEXT);
+    const origin = await harness.conversation(TD.originConvIdOf(t), BG);
     if (!origin) return;
-    await harness.commit(async (tx) => {
-      const content = connectionManager.redact(
-        formatConnectionRequestMessage(JSON.stringify({ requestId: request.id, ticketId, connectionId: request.connectionId, reason: request.reason })),
-      );
-      const requestId = `kulo:connection-request:${request.id}`;
-      const entryData = {
-        eventKind: "connection_request" as const,
-        requestId: request.id,
-        ticketId,
-        connectionId: request.connectionId,
-        createdAt: Date.now(),
-      };
-      const settings = await tx.doc(KuloSettingsDoc);
-      const stateInTx = await tx.doc(KuloStateDoc);
-      if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), stateInTx)) {
-        const topicId = stateInTx.conversationToTopic?.[String(origin.id)];
-        const topic = topicId ? stateInTx.topics?.[topicId] : undefined;
-        if (topic && (topic.deletedAt !== undefined || topic.archived)) return undefined;
-        if (await tx.submissionByRequest(origin.id, requestId)) return undefined;
-        return origin.submit(tx, {
-          type: "write",
-          requestId,
-          entry: buildContextOnlyWriteEntry(content, CoordinatorEventEntry.kind, entryData),
-        });
-      }
-      await injectEventToolsInTx(tx, origin.id, ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"]);
-      return submitAutomaticChatInput(tx, origin, {
-        type: "input",
-        content,
-        whenBusy: "followUp",
-        requestId,
-        entry: { kind: CoordinatorEventEntry.kind, data: entryData },
-      });
-    }, BACKGROUND_CONTEXT);
-    await runtimeGates.broadcastTickets(BACKGROUND_CONTEXT);
+    const payload = JSON.stringify({ requestId: req.id, ticketId, connectionId: req.connectionId, reason: req.reason });
+    await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
+      content: connectionManager.redact(formatConnectionRequestMessage(payload)),
+      requestId: `kulo:connection-request:${req.id}`, entryKind: S.CoordinatorEventEntry.kind,
+      entryData: { eventKind: "connection_request", requestId: req.id, ticketId, connectionId: req.connectionId, createdAt: Date.now() },
+      eventTools: ["kulo_connections", "kulo_connection_decide", "kulo_connection_grant"],
+    }), BG);
+    await runtimeGates.broadcastTickets(BG);
   }
 
-  async releaseTicketExecution(ticket: Readonly<TicketRecord>, options: { park?: boolean } = {}): Promise<{ cleanupPending: boolean }> {
-    const { harness, envManager, connectionManager, ports } = this.#deps;
+  async releaseTicketExecution(t: Readonly<P.TicketRecord>, opts: { park?: boolean } = {}): Promise<{ cleanupPending: boolean }> {
+    const { harness, envManager, connectionManager, ports } = this.#d;
     try {
-      let externalCleanupPending = false;
-      const runId = ticket.externalExecution?.runId;
+      let extPending = false;
+      const ext = t.externalExecution;
+      const runId = ext?.runId;
       if (runId) {
-        // Close must still be attempted if startup has not reached a cancellable native session.
-        await Promise.allSettled([envManager.requestExternalAgent(ticket.envId, { operation: "cancel", runId })]);
-        const discardStaged = Boolean(["stopped", "closed"].includes(ticket.status) && ticket.externalExecution?.stagedCwd && !ticket.externalExecution.stagedAppliedAt);
-        const [closed] = await Promise.allSettled([envManager.requestExternalAgent(ticket.envId, { operation: "close", runId, ...(discardStaged ? { discardStaged: true } : {}) })]);
-        externalCleanupPending = closed!.status !== "fulfilled" || closed.value.type !== "run" ||
-          closed.value.run.id !== runId || closed.value.run.taskId !== ticket.id || closed.value.run.quiescent !== true;
+        await Promise.allSettled([envManager.requestExternalAgent(t.envId, { operation: "cancel", runId })]);
+        const discard = Boolean(isTicketClosed(t) && ext?.stagedCwd && !ext.stagedAppliedAt);
+        const [closed] = await Promise.allSettled([
+          envManager.requestExternalAgent(t.envId, { operation: "close", runId, ...(discard ? { discardStaged: true } : {}) }),
+        ]);
+        extPending = closed!.status !== "fulfilled" || closed.value.type !== "run"
+          || closed.value.run.id !== runId || closed.value.run.taskId !== t.id || closed.value.run.quiescent !== true;
       }
-      if (ticket.externalExecution) {
-        const state = await harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-        externalCleanupPending ||= Object.values(state?.tickets ?? {}).some((child) => child.parentTicketId === ticket.id &&
-          (child.cleanupPending || (["stopped", "closed", "pausing"].includes(ticket.status) && isTicketUnfinished(child))));
+      if (ext) {
+        const st = await harness.snapshot(S.KuloStateDoc, BG);
+        const retiring = isTicketClosed(t) || t.status === "pausing";
+        extPending ||= Object.values(st?.tickets ?? {}).some((c) => c.parentTicketId === t.id && (c.cleanupPending || (retiring && S.isTicketUnfinished(c))));
       }
-      const effectiveWorkspaceDir = getEffectiveWorkspaceDir(ticket);
-      const shouldDiscardBuiltInStaged = Boolean(
-        !ticket.externalExecution &&
-          (["stopped", "closed"].includes(ticket.status) || (ticket.status === "ready" && !hasPendingWorkspaceApply(ticket))) &&
-          ticket.workspaceStaging?.mode === "staged" && !ticket.workspaceStaging.appliedAt &&
-          !ticket.workspaceStaging.discardedAt && ticket.workspaceStaging.stagedCwd,
+      const ws = t.workspaceStaging;
+      const discardBuiltIn = Boolean(
+        !ext && (isTicketClosed(t) || (t.status === "ready" && !S.hasPendingWorkspaceApply(t)))
+        && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt && ws.stagedCwd,
       );
-      const computerCloseTasks = ports.computer.buildTicketSessionCleanupTasks(ticket.id, {
-        ...options,
-        ...(ticket.inheritedBrowserSession ? { inheritedBrowserSession: ticket.inheritedBrowserSession } : {}),
-      });
-      const [connection, worker, ...computer] = await Promise.allSettled([
-        connectionManager.revoke(ticket.id),
-        ticket.externalExecution || ticket.executionDomain === "android"
-          ? Promise.resolve({ cleanupPending: externalCleanupPending })
+      const [conn, worker, ...computer] = await Promise.allSettled([
+        connectionManager.revoke(t.id),
+        ext || t.executionDomain === "android"
+          ? Promise.resolve({ cleanupPending: extPending })
           : (async () => {
-              const envRelease = await envManager.releaseWorkerExecutionEnv(ticket.envId, effectiveWorkspaceDir, {
-                scratchDir: ticket.scratchDir,
-                executionKey: ticket.id,
-              });
-              const stagedPending = !envRelease.cleanupPending && shouldDiscardBuiltInStaged
-                ? await ports.stagedApply.discardTicketStagedWorkspace(ticket)
-                : false;
-              return { cleanupPending: envRelease.cleanupPending || stagedPending };
+              const rel = await envManager.releaseWorkerExecutionEnv(t.envId, S.getEffectiveWorkspaceDir(t), { scratchDir: t.scratchDir, executionKey: t.id });
+              const staged = !rel.cleanupPending && discardBuiltIn ? await ports.stagedApply.discardTicketStagedWorkspace(t) : false;
+              return { cleanupPending: rel.cleanupPending || staged };
             })(),
-        ...androidTargetsOf(ticket).map(async (deviceId) => {
-          const result = await envManager.cancelAndroid(deviceId, {
-            version: 1,
-            controlId: `retire-${createHash("sha256").update(`${ticket.id}:${ticket.runEpoch}:${deviceId}:${options.park ? "park" : "stop"}`).digest("hex")}`,
-            ticketId: ticket.id, runEpoch: ticket.runEpoch,
-            reason: options.park ? "task_epoch_parked" : "task_epoch_retired",
+        ...TD.androidTargetsOf(t).map(async (deviceId) => {
+          const res = await envManager.cancelAndroid(deviceId, {
+            version: 1, controlId: `retire-${sha256(`${t.id}:${t.runEpoch}:${deviceId}:${opts.park ? "park" : "stop"}`)}`,
+            ticketId: t.id, runEpoch: t.runEpoch, reason: opts.park ? "task_epoch_parked" : "task_epoch_retired",
           });
-          if (!result.quiescent && !(options.park && result.epochQuiescent === true && result.resourcesRetained === true)) {
-            throw new Error("手机任务尚未确认静止。");
-          }
+          if (!res.quiescent && !(opts.park && res.epochQuiescent === true && res.resourcesRetained === true)) throw new Error("手机任务尚未确认静止。");
         }),
-        ...computerCloseTasks,
+        ...ports.computer.buildTicketSessionCleanupTasks(t.id, compact({ ...opts, inheritedBrowserSession: t.inheritedBrowserSession })),
       ]);
       if (worker!.status === "rejected") throw worker!.reason;
-      return { cleanupPending: connection!.status === "rejected" || worker!.value.cleanupPending || computer.some((result) => result.status === "rejected") };
-    } catch (error) {
-      console.error(`[KuloCleanup:${ticket.id}]`, error);
+      return { cleanupPending: conn!.status === "rejected" || worker!.value.cleanupPending || computer.some((r) => r.status === "rejected") };
+    } catch (e) {
+      console.error(`[KuloCleanup:${t.id}]`, e);
       return { cleanupPending: true };
     }
   }
 
-  parkTicket(ticketId: string, waiting: NonNullable<TicketRecord["waiting"]>): Promise<void> {
-    const existing = this.#parkingTickets.get(ticketId);
+  parkTicket(ticketId: string, waiting: NonNullable<P.TicketRecord["waiting"]>) {
+    const existing = this.#parking.get(ticketId);
     if (existing) return existing;
-    const transition = this.#parkTicketNow(ticketId, waiting);
-    this.#parkingTickets.set(ticketId, transition);
-    void transition.finally(() => {
-      if (this.#parkingTickets.get(ticketId) === transition) this.#parkingTickets.delete(ticketId);
-    }).catch((error) => console.error(`[KuloPause:${ticketId}]`, error));
-    return transition;
+    const p = this.#parkNow(ticketId, waiting);
+    this.#parking.set(ticketId, p);
+    void p.finally(() => { if (this.#parking.get(ticketId) === p) this.#parking.delete(ticketId); })
+      .catch((e) => console.error(`[KuloPause:${ticketId}]`, e));
+    return p;
   }
 
-  async #parkTicketNow(ticketId: string, waiting: NonNullable<TicketRecord["waiting"]>): Promise<void> {
-    const { harness, runtimeGates, ports } = this.#deps;
-    const context = BACKGROUND_CONTEXT;
-    const snapshot = await harness.snapshot(KuloStateDoc, context);
-    const ticket = snapshot?.tickets[ticketId];
-    if (!ticket || !isTicketUnfinished(ticket) || ["waiting", "blocked"].includes(ticket.status)) return;
-    const epoch = ticket.runEpoch + 1;
-    const preservedWait = ticket.waiting && ticket.waiting.reason !== "project" ? ticket.waiting : waiting;
-    const admitted = await harness.commit(
-      (tx) => admitParkTicketStartInTx(tx, ticketId, ticket.runEpoch, epoch, preservedWait),
-      context,
-    );
-    if (!admitted) return;
-    const conversations = [
-      ticket.workerConversationId,
-      ...Object.values(snapshot?.subagents ?? {}).filter((s) => s.ticketId === ticketId).map((s) => s.conversationId),
-    ];
-    await Promise.all(conversations.map(async (id) => {
-      const conversation = await harness.conversation(id as ConversationId, context);
-      if (conversation) await conversation.abort(context, { background: true });
-    }));
-    if (ticket.activeTaskId !== undefined) await harness.abortTask(ticket.activeTaskId as never, context);
-    const cleanup = await this.releaseTicketExecution(ticket, { park: true });
-    await harness.commit(
-      (tx) => admitParkTicketFinishInTx(tx, { ticketId, epoch, cleanupPending: cleanup.cleanupPending, workerTicketTask: ports.workerTicketTask }),
-      context,
-    );
-    this.#parkingTickets.delete(ticketId);
-    ports.watchdog.untrack(ticketId, ticket.runEpoch);
-    const parked = await harness.snapshot(KuloStateDoc, context);
-    if (parked?.tickets[ticketId]?.wakePending) await this.resumeWaitingTicket(ticketId, context);
-    const isBlockedCoordinatorWait = preservedWait.reason === "coordinator" && !preservedWait.waitToken?.startsWith("host-action-req:");
-    const suppressAutomaticUserRelay =
-      preservedWait.waitToken?.startsWith("host-action:") ||
-      preservedWait.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX);
-    if ((preservedWait.reason === "user" && !suppressAutomaticUserRelay) || isBlockedCoordinatorWait) {
-      const latest = await harness.snapshot(KuloStateDoc, context);
-      const settingsLatest = await harness.snapshot(SettingsAssistantDoc, context);
-      const originTopic = latest?.topics?.[ticket.originTopicId ?? "root"];
-      const originDeleted = isSettingsTopicDeleted(ticket.originTopicId, settingsLatest) || Boolean(originTopic?.deletedAt);
-      if (latest?.tickets[ticketId]?.runEpoch === epoch && !latest.tickets[ticketId]?.wakePending && !originDeleted) {
-        const current = latest.tickets[ticketId]!;
-        const report = current.latestReport?.state === "blocked" ? current.latestReport : undefined;
-        const question = report?.question ?? preservedWait.detail ?? "请确认下一步";
-        const origin = await harness.conversation((ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) as ConversationId, context);
+  async #parkNow(ticketId: string, waiting: NonNullable<P.TicketRecord["waiting"]>) {
+    const { harness, runtimeGates, ports } = this.#d;
+    const snap = await harness.snapshot(S.KuloStateDoc, BG);
+    const t = snap?.tickets[ticketId];
+    if (!t || !S.isTicketUnfinished(t) || t.status === "waiting" || t.status === "blocked") return;
+    const epoch = t.runEpoch + 1;
+    const preserved = t.waiting && t.waiting.reason !== "project" ? t.waiting : waiting;
+    const started = await harness.commit(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const live = st.tickets[ticketId];
+      if (!live || live.runEpoch !== t.runEpoch || !S.isTicketUnfinished(live) || live.status === "waiting" || live.status === "blocked") return false;
+      live.runEpoch = epoch;
+      bumpModelEscalationEpoch(live, t.runEpoch, epoch);
+      if (st.ticketExecutionModes?.[ticketId]) {
+        st.ticketExecutionModes[ticketId] = { runEpoch: epoch, mode: st.ticketExecutionModes[ticketId]!.mode };
+      }
+      const now = Date.now();
+      S.transitionTicketStatus(live, "pausing", now);
+      live.waiting = live.waiting && live.waiting.reason !== "project" ? live.waiting : preserved;
+      live.updatedAt = now;
+      return true;
+    }, BG);
+    if (!started) return;
+    await abortTicketConversations(harness, t, snap, t.activeTaskId, BG);
+    const cleanup = await this.releaseTicketExecution(t, { park: true });
+    await harness.commit(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const live = st.tickets[ticketId];
+      if (!live || live.runEpoch !== epoch || live.status !== "pausing") return;
+      for (const sub of Object.values(st.subagents ?? {})) {
+        if (sub.ticketId === ticketId && !["ready", "failed", "stopped"].includes(sub.state ?? "")) sub.state = "waiting";
+      }
+      const now = Date.now();
+      S.transitionTicketStatus(live, "waiting", now);
+      if (live.deliveryClaim === "inline_waiting") live.deliveryClaim = "escalated";
+      live.activeTaskId = undefined;
+      live.cleanupPending = cleanup.cleanupPending;
+      live.updatedAt = now;
+      S.releaseSlot(st, ticketId, { releaseWrite: live.waiting?.reason === "quota" ? false : !S.hasPendingWorkspaceApply(live) });
+      if (live.waiting?.reason === "time") {
+        live.activeTaskId = await TD.spawnWorkerTaskInTx(tx, ports.workerTicketTask, live, { runEpoch: live.runEpoch, promptOverride: null });
+      }
+    }, BG);
+    this.#parking.delete(ticketId);
+    ports.watchdog.untrack(ticketId, t.runEpoch);
+    if ((await harness.snapshot(S.KuloStateDoc, BG))?.tickets[ticketId]?.wakePending) await this.resumeWaitingTicket(ticketId, BG);
+    const isBlockedCoord = preserved.reason === "coordinator" && !preserved.waitToken?.startsWith("host-action-req:");
+    const suppressUser = preserved.waitToken?.startsWith("host-action:") || preserved.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX);
+    if ((preserved.reason === "user" && !suppressUser) || isBlockedCoord) {
+      const latest = await harness.snapshot(S.KuloStateDoc, BG);
+      const settingsLatest = await harness.snapshot(SettingsAssistantDoc, BG);
+      const cur = latest?.tickets[ticketId];
+      if (cur?.runEpoch === epoch && !cur.wakePending && latest && TD.isTicketOriginTopicAlive(latest, settingsLatest, t.originTopicId)) {
+        const report = cur.latestReport?.state === "blocked" ? cur.latestReport : undefined;
+        const question = report?.question ?? preserved.detail ?? "请确认下一步";
+        const origin = await harness.conversation(TD.originConvIdOf(t), BG);
         if (origin) {
-          await ports.ensureTopicWatchedByConversation(Number(origin.id), context);
-          await harness.commit(async (tx) => {
-            const content = isBlockedCoordinatorWait
-              ? formatWorkerRelayMessage({
-                  ticketId, title: current.title, role: current.role,
-                  report: report ?? { state: "blocked", summary: question, question, at: Date.now() },
-                })
-              : `[KULO_WORKER_RELAY]\nTicket ${escapeUntrustedText(ticket.title)} is waiting on user confirmation: ${escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`;
-            const requestId = isBlockedCoordinatorWait ? `kulo:relay:${ticketId}:${epoch}` : `kulo:wait-user:${ticketId}:${epoch}`;
-            const relayData = {
-              ticketId, title: current.title, role: current.role, state: "blocked" as const,
-              summary: report?.summary ?? question, question, deliverable: report?.deliverable ?? null,
-            };
-            const settings = await tx.doc(KuloSettingsDoc);
-            const stateInTx = await tx.doc(KuloStateDoc);
-            if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(origin.id), stateInTx)) {
-              const topicId = stateInTx.conversationToTopic?.[String(origin.id)];
-              const topic = topicId ? stateInTx.topics?.[topicId] : undefined;
-              if (topic && (topic.deletedAt !== undefined || topic.archived)) return undefined;
-              if (await tx.submissionByRequest(origin.id, requestId)) return undefined;
-              return origin.submit(tx, {
-                type: "write",
-                requestId,
-                entry: buildContextOnlyWriteEntry(content, CoordinatorEventEntry.kind, relayData),
-              });
-            }
-            if (isBlockedCoordinatorWait) await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_ticket_ask_user"]);
-            return submitAutomaticChatInput(tx, origin, {
-              type: "input",
-              content,
-              whenBusy: "followUp",
-              requestId,
-              entry: { kind: WorkerRelayEntry.kind, data: relayData },
-            });
-          }, context);
+          await ports.ensureTopicWatchedByConversation(Number(origin.id), BG);
+          await harness.commit((tx) => TD.submitOriginEventInTx(tx, origin, {
+            content: isBlockedCoord
+              ? formatWorkerRelayMessage({ ticketId, title: cur.title, role: cur.role, report: report ?? { state: "blocked", summary: question, question, at: Date.now() } })
+              : `[KULO_WORKER_RELAY]\nTicket ${P.escapeUntrustedText(t.title)} is waiting on user confirmation: ${P.escapeUntrustedText(question)}\nRelay this single question concisely in the active conversation language without exposing internal IDs.`,
+            requestId: isBlockedCoord ? `kulo:relay:${ticketId}:${epoch}` : `kulo:wait-user:${ticketId}:${epoch}`,
+            entryKind: S.WorkerRelayEntry.kind,
+            entryData: { ticketId, title: cur.title, role: cur.role, state: "blocked", summary: report?.summary ?? question, question, deliverable: report?.deliverable ?? null },
+            eventTools: isBlockedCoord ? ["kulo_inspect", "kulo_ticket_ask_user"] : undefined,
+          }), BG);
         }
         runtimeGates.resumeIfNotRecovering();
       }
     }
-    if (preservedWait.reason === "connection") await this.relayConnectionRequest(ticketId);
-    if (preservedWait.reason === "coordinator" && preservedWait.waitToken?.startsWith("host-action-req:")) {
-      await ports.hostActions.relayRequest(ticketId);
-    }
+    if (preserved.reason === "connection") await this.relayConnectionRequest(ticketId);
+    if (preserved.reason === "coordinator" && preserved.waitToken?.startsWith("host-action-req:")) await ports.hostActions.relayRequest(ticketId);
     ports.notifyInlineWaiters(ticketId);
-    await runtimeGates.broadcastTickets(context);
+    await runtimeGates.broadcastTickets(BG);
   }
 
-  async resumeWaitingTicket(ticketId: string, context: Context): Promise<void> {
-    const { harness, runtimeGates, ports } = this.#deps;
-    const state = await harness.snapshot(KuloStateDoc, context);
-    const ticket = state?.tickets[ticketId];
-    if (!ticket || ticket.status !== "waiting" || ticket.waiting?.reason === "quota" || ((ticket.waiting?.reason === "user" || ticket.waiting?.reason === "connection" || ticket.waiting?.reason === "coordinator") && !ticket.wakePending) || ticket.cleanupPending) return;
-    if (!ticket.wakePending && ticket.schedule?.nextRunAt != null && hasPendingWorkspaceApply(ticket)) return;
-    if (ticket.schedule?.nextRunAt != null && ticket.schedule.nextRunAt > Date.now()) return;
-    if (!ticket.wakePending && ticket.waiting?.until !== undefined && ticket.waiting.until > Date.now()) return;
-    if (!ticket.wakePending && ticket.schedule) {
-      const deferUntil = this.scheduledWakeDeferUntil(ticket, Date.now());
-      if (deferUntil != null && deferUntil > Date.now()) {
-        await harness.commit(async (tx) => {
-          const live = (await tx.doc(KuloStateDoc)).tickets[ticketId];
-          if (!live || live.runEpoch !== ticket.runEpoch || live.status !== "waiting" || !live.schedule) return;
-          live.schedule.nextRunAt = deferUntil;
-          live.waiting = { reason: "time", since: Date.now(), until: deferUntil, detail: "已达后台用量上限，推迟至额度重置后继续" };
+  async resumeWaitingTicket(ticketId: string, ctx: Context) {
+    const { harness, runtimeGates, ports } = this.#d;
+    const t = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+    const wr = t?.waiting?.reason;
+    if (!t || t.status !== "waiting" || wr === "quota" || t.cleanupPending) return;
+    if ((wr === "user" || wr === "connection" || wr === "coordinator") && !t.wakePending) return;
+    if (!t.wakePending && t.schedule?.nextRunAt != null && S.hasPendingWorkspaceApply(t)) return;
+    if (t.schedule?.nextRunAt != null && t.schedule.nextRunAt > Date.now()) return;
+    if (!t.wakePending && t.waiting?.until !== undefined && t.waiting.until > Date.now()) return;
+    if (!t.wakePending && t.schedule) {
+      const defer = this.scheduledWakeDeferUntil(t, Date.now());
+      if (defer != null && defer > Date.now()) {
+        await this.#editTicket(ticketId, ctx, (live) => {
+          if (live.runEpoch !== t.runEpoch || live.status !== "waiting" || !live.schedule) return;
+          live.schedule.nextRunAt = defer;
+          live.waiting = { reason: "time", since: Date.now(), until: defer, detail: "已达后台用量上限，推迟至额度重置后继续" };
           live.updatedAt = Date.now();
-        }, context);
-        await runtimeGates.broadcastTickets(context);
+        });
+        await runtimeGates.broadcastTickets(ctx);
         return;
       }
     }
-    if (!this.#ticketDevicesOnline(ticket)) {
-      if (ticket.waiting?.reason === "time") {
-        await harness.commit(async (tx) => {
-          const t = (await tx.doc(KuloStateDoc)).tickets[ticketId];
-          if (t?.runEpoch === ticket.runEpoch && t.status === "waiting") {
-            t.waiting = { reason: "env", since: Date.now(), detail: "定时已到，等待执行设备上线" };
-            t.activeTaskId = undefined;
+    if (!this.#online(t)) {
+      if (wr === "time") {
+        await this.#editTicket(ticketId, ctx, (cur) => {
+          if (cur.runEpoch === t.runEpoch && cur.status === "waiting") {
+            cur.waiting = { reason: "env", since: Date.now(), detail: "定时已到，等待执行设备上线" };
+            cur.activeTaskId = undefined;
           }
-        }, context);
+        });
       }
       return;
     }
     try {
-      await ports.steerTicket({
-        ticketId,
-        commandId: `wake:${ticketId}:${ticket.runEpoch}`,
-        text: ticket.schedule?.nextRunAt != null
-          ? `Scheduled execution time reached. Execute this run per your authorized mandate—inspect current state and any unconfirmed side-effect results first so prior side effects are not repeated.\n\n${formatWorkerInitialPrompt(ticket)}`
-          : ticket.executionDomain === "android"
-            ? "Wait condition satisfied. Re-observe the target Android phone first and verify prior action receipts and current screen state before continuing; never replay completed or uncertain side effects."
-            : "Wait condition satisfied. Incorporate any follow-up instructions, inspect workspace file changes and unconfirmed tool results first, and continue without repeating completed side effects.",
-      }, context);
-    } catch (error) {
-      await harness.commit(async (tx) => {
-        const current = (await tx.doc(KuloStateDoc)).tickets[ticketId];
-        if (current?.runEpoch === ticket.runEpoch && current.status === "waiting" && current.waiting) {
-          current.waiting.detail = `恢复失败：${error instanceof Error ? error.message : String(error)}`;
-          current.updatedAt = Date.now();
+      const text = t.schedule?.nextRunAt != null
+        ? `Scheduled execution time reached. Execute this run per your authorized mandate—inspect current state and any unconfirmed side-effect results first so prior side effects are not repeated.\n\n${formatWorkerInitialPrompt(t)}`
+        : t.executionDomain === "android"
+          ? "Wait condition satisfied. Re-observe the target Android phone first and verify prior action receipts and current screen state before continuing; never replay completed or uncertain side effects."
+          : "Wait condition satisfied. Incorporate any follow-up instructions, inspect workspace file changes and unconfirmed tool results first, and continue without repeating completed side effects.";
+      await ports.steerTicket({ ticketId, commandId: `wake:${ticketId}:${t.runEpoch}`, text }, ctx);
+    } catch (e) {
+      await this.#editTicket(ticketId, ctx, (cur) => {
+        if (cur.runEpoch === t.runEpoch && cur.status === "waiting" && cur.waiting) {
+          cur.waiting.detail = `恢复失败：${e instanceof Error ? e.message : String(e)}`;
+          cur.updatedAt = Date.now();
         }
-      }, context);
-      if (!(error instanceof ProjectError)) console.error(`[KuloResume:${ticketId}]`, error);
+      });
+      if (!(e instanceof ProjectError)) console.error(`[KuloResume:${ticketId}]`, e);
     }
+  }
+}
+
+interface TicketExternalRuntimePorts {
+  connectionsBridge: Pick<HubConnectionsBridge, "list" | "use">;
+  stageWorkerArtifact: (
+    asset: P.ChatAttachment,
+    meta: { conversationId: number; topicId: string; ticketId: string; runEpoch: number; envId: string },
+    callId: string,
+  ) => Promise<void>;
+  dispatchTicket: (params: DispatchTicketParams, ctx: Context) => Promise<P.TicketCardView>;
+  inspectWorker: (ticketId: string, ctx: Context) => Promise<P.WorkerInspectResult>;
+}
+interface TicketExternalRuntimeDeps {
+  harness: Harness; envManager: EnvManager; uploads: KuloUploadStore; connectionManager: KuloConnections;
+  liveSettings: LiveSettingsStore; delivery: HubDeliveryCoordinator; runtimeGates: HubRuntimeGates;
+  stateDir: string; defaultIdentityDir: string;
+  getEffectiveMemoryConfig?: () => P.HindsightMemoryConfig;
+  getBuiltinMemory?: () => Pick<BuiltinMemoryService, "isSharedEffectiveActive" | "recallForWorkerTicket" | "retainExternalMcpMemory"> | undefined;
+  ports: TicketExternalRuntimePorts;
+}
+
+function applyExternalReportInTx(t: P.TicketRecord, finalized: P.WorkerReportRecord, nextVer: number) {
+  const ext = t.externalExecution!;
+  const ver = Math.max(nextVer, (ext.explicitReportVersion ?? 0) + 1);
+  ext.explicitReportVersion = ver;
+  t.latestReport = cloneDurable(finalized);
+  if (finalized.state === "ready") ext.explicitReadyReport = { ...cloneDurable(finalized), runEpoch: t.runEpoch, version: ver };
+  else if (finalized.state === "blocked" || finalized.state === "failed") delete ext.explicitReadyReport;
+  ext.lastActivityAt = t.updatedAt = Date.now();
+}
+
+export class TicketExternalRuntime {
+  readonly #d: TicketExternalRuntimeDeps;
+
+  constructor(
+    init: TicketExternalRuntimeDeps | {
+      services: Pick<HubServices, "harness" | "envManager" | "uploads" | "connectionManager" | "settings" | "runtimeGates">;
+      delivery: HubDeliveryCoordinator; stateDir: string; defaultIdentityDir: string;
+      getEffectiveMemoryConfig?: TicketExternalRuntimeDeps["getEffectiveMemoryConfig"];
+      getBuiltinMemory?: TicketExternalRuntimeDeps["getBuiltinMemory"]; ports: TicketExternalRuntimePorts;
+    },
+  ) {
+    this.#d = TD.unpackServices<TicketExternalRuntimeDeps>(init);
+  }
+
+  #redact = (v: string) => this.#d.connectionManager.redact(v);
+  #connCaller = (t: Readonly<P.TicketRecord>) => ({
+    kind: "worker" as const, conversationId: t.workerConversationId, ticketId: t.id,
+    runEpoch: t.runEpoch, readOnly: P.isEffectiveExternalReadOnly(t), isSubagent: false,
+  });
+
+  #finalizeReport(t: Readonly<P.TicketRecord>, report: P.WorkerReportRecord, stagedAtts?: P.ChatAttachment[]) {
+    const nextVer = (t.externalExecution!.explicitReportVersion ?? 0) + 1;
+    const spilled = spillOversizedReport({
+      uploads: this.#d.uploads, ticketId: t.id, runEpoch: t.runEpoch, version: nextVer,
+      ownerConversationId: t.workerConversationId, originConversationId: t.originConversationId, report,
+    });
+    return { finalized: compact({ ...spilled, attachments: stagedAtts?.length ? stagedAtts : undefined }), nextVer };
+  }
+
+  createToolHandler() {
+    const d = this.#d;
+    const snapT = async (scope: ExternalAgentToolScope) => assertExternalAgentScope(scope, (await d.harness.snapshot(S.KuloStateDoc, BG))?.tickets);
+    return createExternalAgentToolHandler({
+      read: async (scope) => {
+        const t = await snapT(scope);
+        const cfg = d.liveSettings.get();
+        const role = resolveRoleOrDirectClient(t.role, cfg.roles, cfg.externalClients, cfg.presentation.language);
+        return {
+          ticket: cloneDurable(t),
+          role: role ? { ...cloneDurable(role), allowSubagents: Boolean(role.allowSubagents && t.externalExecution?.allowSubagents) } : undefined,
+          maxSubagents: cfg.executor.maxSubagentsPerTicket, children: cloneDurable(t.externalExecution!.children ?? {}),
+        };
+      },
+      agents: async (scope) => {
+        const t = await snapT(scope);
+        return Object.values(d.liveSettings.get().roles).filter((r) => r.enabled !== false && r.id !== t.role).map((r) => compact({
+          id: r.id, label: r.label, whenToUse: r.whenToUse, readOnly: Boolean(r.readOnly), envId: r.external?.envId,
+          available: !r.external || Boolean(r.external.verifiedAt && P.isSupportedExternalAgentKind(r.external.kind)),
+        }));
+      },
+      report: async (scope, report, files) => {
+        const t = await snapT(scope);
+        const stagedAtts = files?.length ? await this.#stageReportFiles(scope, files) : undefined;
+        const { finalized, nextVer } = this.#finalizeReport(t, report, stagedAtts);
+        await d.harness.commit(async (tx) => {
+          applyExternalReportInTx(assertExternalAgentScope(scope, (await tx.doc(S.KuloStateDoc)).tickets), finalized, nextVer);
+        }, BG);
+        await d.runtimeGates.broadcastTickets(BG);
+        const terminal = finalized.state === "ready" || finalized.state === "blocked" || finalized.state === "failed";
+        return compact({
+          recorded: true, pendingNativeCompletion: true,
+          instruction: terminal ? "Report recorded. End your turn immediately with one brief sentence; do not repeat the full report or make further edits." : undefined,
+          stagedAssets: stagedAtts?.length ? stagedAtts.map((a) => ({ id: a.id, name: a.name })) : undefined,
+          overflowAssetId: finalized.overflowAsset?.id,
+        });
+      },
+      memory: async (scope, toolName, args) => {
+        const t = await snapT(scope);
+        if (!t.projectId) throw new Error("非项目独立任务不访问共享项目记忆库。");
+        const mem = d.getEffectiveMemoryConfig ? d.getEffectiveMemoryConfig() : d.liveSettings.get().memory;
+        if (mem.enabled) {
+          if (mem.accessMode === "private-only") throw new Error("Hindsight 共享记忆库当前未开启。");
+          const hash = sha256(JSON.stringify({ runId: scope.runId, toolName, args })).slice(0, 24);
+          const res = await executeHindsightTool({
+            config: mem, bank: "shared", toolName, args,
+            caller: {
+              role: "worker", conversationId: String(t.workerConversationId), ticketId: t.id,
+              runEpoch: t.runEpoch, projectId: t.projectId, workerRole: t.role, sourceId: `external-mcp:${scope.runId}:${hash}`,
+            },
+          });
+          if (res.isError) throw new Error(res.text);
+          try { return JSON.parse(res.text); } catch { return { text: res.text }; }
+        }
+        const builtin = d.getBuiltinMemory?.();
+        if (!builtin?.isSharedEffectiveActive()) throw new Error("共享项目记忆当前未开启。");
+        if (toolName === "hindsight_recall") {
+          const hits = await builtin.recallForWorkerTicket(t, String(args.query ?? ""), 6, BG);
+          return { results: hits.map((h) => ({ id: h.id, text: h.content, score: h.score, occurred_start: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10) })) };
+        }
+        if (toolName === "hindsight_retain") {
+          const r = await builtin.retainExternalMcpMemory({ ticket: t, runId: scope.runId, title: String(args.title ?? ""), content: String(args.content ?? "") }, BG);
+          return { status: "completed", id: r.id, bank: r.bank };
+        }
+        throw new Error("内置记忆不支持该高级知识页操作。");
+      },
+      connectionsList: async (scope) => {
+        const list = await d.ports.connectionsBridge.list(this.#connCaller(await snapT(scope)), BG);
+        const granted = new Set(list.grantedConnectionIds);
+        const entries = list.connections.filter((e) => granted.has(e.id)).map(({ mcpArgs: _a, mcpCwd: _c, instructions, ...rest }) =>
+          compact({ ...rest, instructions: instructions ? instructions.slice(0, 1_000) : undefined }),
+        );
+        const apps = new Set(entries.filter((e) => e.kind === "app" && e.appId).map((e) => e.appId!));
+        return { ...list, connections: entries, applications: (list.applications ?? []).filter((a) => apps.has(a.id)), requests: [] };
+      },
+      connectionUse: async (scope, input) => d.ports.connectionsBridge.use(this.#connCaller(await snapT(scope)), input, BG),
+      delegate: (scope, req) => d.delivery.queueTicket(scope.taskId, async () => {
+        const st = await d.harness.snapshot(S.KuloStateDoc, BG);
+        const parent = assertExternalAgentScope(scope, st?.tickets);
+        const cfg = d.liveSettings.get();
+        const role = cfg.roles[parent.role];
+        if (!parent.externalExecution!.allowSubagents || !role?.allowSubagents || role.enabled === false) throw new Error("该智能体未开启 Hub 协作。");
+        let depth = 0;
+        for (let cur: Readonly<P.TicketRecord> | undefined = parent; cur?.parentTicketId; cur = st?.tickets[cur.parentTicketId]) {
+          if (++depth >= 3) throw new Error("协作层级已达到上限，请交回主 Agent 调度。");
+        }
+        const commandId = `external-child:${sha256(`${parent.id}:${scope.runEpoch}:${req.requestId}`)}`;
+        const child = await d.ports.dispatchTicket({
+          commandId, title: req.goal.slice(0, 40), goal: req.goal, scope: parent.scope, acceptance: req.acceptance ?? parent.acceptance,
+          role: req.agentId, envId: parent.envId, projectId: parent.projectId, workspaceDir: parent.workspaceDir,
+          connectionIds: parent.connectionIds, originConversationId: parent.originConversationId, parentTicketId: parent.id,
+          parentExternalRequest: { runId: scope.runId, runEpoch: scope.runEpoch, requestId: req.requestId, fingerprint: req.fingerprint },
+        }, BG);
+        const childRole = cfg.roles[req.agentId];
+        const requiresParentYield = (!parent.readOnly && (Boolean(childRole?.external) || !childRole?.readOnly))
+          || (st?.slots.holders.length ?? 0) >= cfg.executor.maxConcurrentWorkers;
+        return compact({
+          ...child, requiresParentYield,
+          instruction: requiresParentYield
+            ? "协作任务正在等待可用执行名额或项目写入占用。请先结束当前轮并把协作安排交回主 Agent，释放后子任务会继续执行。" : undefined,
+        });
+      }),
+      inspect: async (scope, childTaskId) => {
+        const st = await d.harness.snapshot(S.KuloStateDoc, BG);
+        const parent = assertExternalAgentScope(scope, st?.tickets);
+        const child = st?.tickets[childTaskId];
+        const owned = Object.values(parent.externalExecution!.children ?? {}).some((e) => e.taskId === child?.id);
+        if (!child || child.parentTicketId !== parent.id || !owned) throw new Error("只能读取当前任务创建的协作任务。");
+        return { taskId: child.id, title: child.title, status: child.status, report: child.latestReport };
+      },
+      redact: this.#redact,
+    });
+  }
+
+  async respondPermission(ticketId: string, permissionId: string, choiceId: string, runEpoch: number, ctx: Context = BG) {
+    const d = this.#d;
+    await d.delivery.queueTicket(ticketId, async () => {
+      const t = (await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+      const ext = t?.externalExecution;
+      if (!t || !ext?.runId || t.status !== "running" || t.waiting || t.runEpoch !== runEpoch) {
+        throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
+      }
+      if (!ext.pendingPermissions?.find((p) => p.id === permissionId)?.choices.some((c) => c.id === choiceId)) {
+        throw new Error("待授权操作或选项已失效，请重新查看。");
+      }
+      const res = await d.envManager.requestExternalAgent(t.envId, { operation: "respond", runId: ext.runId, permissionId, choiceId });
+      if (res.type !== "run" || res.run.id !== ext.runId || res.run.taskId !== ticketId || res.run.runEpoch !== runEpoch || res.run.kind !== ext.binding.kind) {
+        throw new Error("客户端返回了不匹配的授权回执。");
+      }
+      await d.harness.commit(async (tx) => {
+        const live = assertExternalAgentScope({ envId: t.envId, taskId: ticketId, runEpoch, runId: ext.runId! }, (await tx.doc(S.KuloStateDoc)).tickets);
+        live.externalExecution!.pendingPermissions = cloneDurable(res.run.permissions);
+      }, ctx);
+    });
+    await d.runtimeGates.broadcastTickets(ctx);
+    return d.ports.inspectWorker(ticketId, ctx);
+  }
+
+  async materializeAttachments(t: Readonly<P.TicketRecord>, attIds: readonly string[], ctx: Context, opts?: { subdir?: string }) {
+    const { harness, envManager, uploads } = this.#d;
+    if (!attIds.length || !t.scratchDir) return [];
+    const envDesc = envManager.getEnvDescriptor(t.envId);
+    if (!envDesc?.online) return [];
+    const api = pathApi(envDesc.platform);
+    const inputsDir = opts?.subdir ? api.join(t.scratchDir, "inputs", sanitizeDiskFilename(opts.subdir)) : api.join(t.scratchDir, "inputs");
+    const env = envManager.createExecutionEnv(t.envId, t.scratchDir);
+    getOrThrow(await env.createDir(inputsDir, { recursive: true }, ctx));
+    const assertActive = async () => {
+      const cur = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[t.id];
+      if (!cur || isTicketClosed(cur)) throw new Error("任务已结束，停止转存附件。");
+    };
+    const epochPfx = t.runEpoch > 1 ? `e${t.runEpoch}-` : "";
+    const results: Array<{ id: string; name: string; mimeType: string; path: string; size: number; sha256: string }> = [];
+    for (const [index, id] of attIds.entries()) {
+      const loaded = uploads.getUpload(id);
+      if (!loaded) continue;
+      const target = api.join(inputsDir, `${epochPfx}${String(index + 1).padStart(2, "0")}-${sanitizeDiskFilename(loaded.record.name)}`);
+      const handle = await fs.promises.open(loaded.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        const stat = await handle.stat();
+        async function* chunks(): AsyncGenerator<Uint8Array> {
+          for (let pos = 0; pos < stat.size;) {
+            const buf = Buffer.alloc(Math.min(EXECUTION_FILE_CHUNK_BYTES, stat.size - pos));
+            const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
+            if (bytesRead <= 0) break;
+            pos += bytesRead;
+            yield bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+          }
+        }
+        let sha = loaded.record.sha256;
+        if (!sha) {
+          const h = createHash("sha256");
+          for await (const c of chunks()) h.update(c);
+          sha = h.digest("hex");
+        }
+        const written = await writeExecutionFile({ env, root: t.scratchDir, target, size: stat.size, hash: sha, chunks: chunks(), overwrite: true, assertActive, context: ctx });
+        results.push({ id: loaded.record.id, name: loaded.record.name, mimeType: loaded.record.mimeType, path: written.path, size: stat.size, sha256: sha });
+      } finally { await handle.close(); }
+    }
+    return results;
+  }
+
+  async consumePendingReports(t: Readonly<P.TicketRecord>, reports: readonly P.ExternalAgentPendingReport[], ctx: Context) {
+    const { harness, envManager, uploads, runtimeGates } = this.#d;
+    const ackIds: string[] = [];
+    let anyCommitted = false;
+    for (const pending of reports) {
+      const cur = (await harness.snapshot(S.KuloStateDoc, ctx))?.tickets[t.id];
+      if (!cur || cur.runEpoch !== t.runEpoch || !cur.externalExecution) break;
+      if (cur.externalExecution.consumedPendingReportIds?.includes(pending.reportId)) {
+        ackIds.push(pending.reportId);
+        continue;
+      }
+      const stagedAtts: P.ChatAttachment[] = [];
+      for (const [index, file] of (pending.files ?? []).entries()) {
+        const ownerId = `agent:${cur.workerConversationId}`;
+        const readRes = await envManager.createExecutionEnv(cur.envId, path.dirname(file.snapshotPath)).readBinaryFile(file.snapshotPath, ctx);
+        if (!readRes.ok) throw new Error(`无法读取离线交卷文件快照：${file.originalPath}`);
+        const bytes = Buffer.from(readRes.value);
+        if (bytes.byteLength !== file.size || sha256(bytes) !== file.sha256) throw new Error(`离线交卷文件快照校验失败：${file.originalPath}`);
+        const saved = uploads.saveUpload({
+          name: file.name ?? path.basename(file.originalPath), mimeType: file.mimeType, bytes, ownerId,
+          idempotencyKey: `ext-outbox:${cur.id}:${cur.runEpoch}:${pending.reportId}:${index}`,
+        });
+        const scopes = [`ticket:${cur.id}`, `conversation:${cur.workerConversationId}`];
+        if (cur.originConversationId !== undefined) scopes.push(`conversation:${cur.originConversationId}`);
+        for (const s of scopes) uploads.bindAttachments([saved], s, ownerId);
+        stagedAtts.push(saved);
+      }
+      const { finalized, nextVer } = this.#finalizeReport(cur, compact({
+        state: pending.state, summary: this.#redact(pending.summary),
+        deliverable: pending.deliverable ? this.#redact(pending.deliverable) : undefined,
+        question: pending.question ? this.#redact(pending.question) : undefined, at: pending.at,
+      }), stagedAtts);
+      await harness.commit(async (tx) => {
+        const live = (await tx.doc(S.KuloStateDoc)).tickets[t.id];
+        if (!live || live.runEpoch !== t.runEpoch || !live.externalExecution) return;
+        const consumed = live.externalExecution.consumedPendingReportIds ?? [];
+        if (consumed.includes(pending.reportId)) return;
+        live.externalExecution.consumedPendingReportIds = [...consumed, pending.reportId];
+        applyExternalReportInTx(live, finalized, nextVer);
+        anyCommitted = true;
+      }, ctx);
+      ackIds.push(pending.reportId);
+    }
+    if (anyCommitted) await runtimeGates.broadcastTickets(ctx);
+    return ackIds;
+  }
+
+  async #stageReportFiles(scope: ExternalAgentToolScope, files: ExternalAgentReportFile[]) {
+    const d = this.#d;
+    const t = assertExternalAgentScope(scope, (await d.harness.snapshot(S.KuloStateDoc, BG))?.tickets);
+    const envDesc = d.envManager.getEnvDescriptor(t.envId);
+    if (!envDesc?.online) throw new Error("执行设备离线，无法读取待审产物文件。");
+    const api = pathApi(envDesc.platform);
+    const ext = t.externalExecution;
+    const stagedCwd = ext?.stagedCwd && !ext.stagedAppliedAt ? ext.stagedCwd : undefined;
+    const protectedPaths = [d.stateDir, resolveEffectiveIdentityDir(d.liveSettings.get(), d.defaultIdentityDir)];
+    const staged: P.ChatAttachment[] = [];
+    for (const [index, item] of files.entries()) {
+      const allowedRoot = stagedCwd && (!api.isAbsolute(item.path) || TD.isInsideDir(api, stagedCwd, item.path))
+        ? stagedCwd
+        : t.scratchDir && api.isAbsolute(item.path) && TD.isInsideDir(api, t.scratchDir, item.path) ? t.scratchDir : t.workspaceDir;
+      const resolvedPath = api.isAbsolute(item.path) ? item.path : api.resolve(allowedRoot, item.path);
+      const callId = `external-report-file:${scope.runId}:${index}:${sha256(resolvedPath).slice(0, 16)}`;
+      const asset = await publishExecutionAsset(
+        compact({ path: resolvedPath, name: item.name, mimeType: item.mimeType, caption: item.caption }),
+        { env: d.envManager.createExecutionEnv(t.envId, allowedRoot), conversationId: t.workerConversationId as ConversationId, callId },
+        BG, d.uploads,
+        { allowedRoot, protectedPaths: protectedPaths.filter((p) => !TD.isInsideDir(api, p, allowedRoot)), trustedSandbox: true, ownerId: `agent:${t.workerConversationId}` },
+      );
+      await d.ports.stageWorkerArtifact(
+        asset,
+        { conversationId: t.workerConversationId, topicId: t.originTopicId ?? "root", ticketId: t.id, runEpoch: t.runEpoch, envId: t.envId },
+        callId,
+      );
+      staged.push(asset);
+    }
+    return staged;
   }
 }

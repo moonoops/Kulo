@@ -2,317 +2,144 @@ import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
 import type { RolePreset, TicketCardView, TicketRecord } from "@kulo/protocol";
 import type { KuloActionConfirmations, PendingActionConfirmation } from "./action-confirmations.js";
+import { compact } from "./core/validation.js";
 import { writeDeliveryReceipt, type DeliveryIntent } from "./delivery-receipts.js";
 import { KuloProjectsDoc, ProjectError } from "./projects.js";
-import {
-  KuloStateDoc,
-  isTicketUnfinished,
-  recordProcessedCommand,
-  releaseSlot,
-  toTicketCardView,
-  transitionTicketStatus,
-  type KuloDurableState,
-} from "./state.js";
-import { sameRecoveryScope } from "./task-recovery.js";
+import * as S from "./state.js";
+import { collectSupersededAncestors, discardStagedMetadataInTx, suppressTicketRecoveryLineage } from "./ticket-dispatch.js";
 import type { KuloUiCards } from "./ui-cards.js";
 
 export interface AdmittedTicketStop {
-  epoch: number;
-  previousEpoch: number;
-  activeTaskId?: number;
-  stoppedReason: string;
-  priorWaitingCardId?: string;
+  epoch: number; previousEpoch: number; activeTaskId?: number; stoppedReason: string; priorWaitingCardId?: string;
 }
-
-export interface DirectStopTarget {
-  ticketId: string;
-  reason: string;
-}
-
 export interface FinalizeTicketStopDeps {
-  harness: Harness;
-  actionConfirmations: KuloActionConfirmations;
-  uiCards: KuloUiCards;
-  getRoles: () => Record<string, RolePreset>;
-  clearComputerHandoff: (ticketId: string) => void;
-  cancelConnectionRequests: (ticketId: string) => void;
-  stopChildTicket: (childId: string, reason: string, context: Context) => Promise<TicketCardView>;
-  stopMediaJobs: (ticketId: string) => Promise<void>;
-  releaseTicketExecution: (ticket: Readonly<TicketRecord>) => Promise<{ cleanupPending: boolean }>;
-  untrackWorker: (ticketId: string, previousEpoch: number) => void;
-  resumeIfReady: (cleanupPending: boolean) => void;
-  broadcastTickets: (context: Context) => Promise<void>;
+  harness: Harness; actionConfirmations: KuloActionConfirmations; uiCards: KuloUiCards;
+  getRoles: () => Record<string, RolePreset>; clearComputerHandoff: (id: string) => void;
+  cancelConnectionRequests: (id: string) => void; stopChildTicket: (id: string, reason: string, ctx: Context) => Promise<TicketCardView>;
+  stopMediaJobs: (id: string) => Promise<void>; releaseTicketExecution: (t: Readonly<TicketRecord>) => Promise<{ cleanupPending: boolean }>;
+  untrackWorker: (id: string, prevEpoch: number) => void; resumeIfReady: (pending: boolean) => void; broadcastTickets: (ctx: Context) => Promise<void>;
 }
 
-/**
- * Tickets eligible for direct stop from a decision card, handoff cancel, or fallback steer.
- * Excludes settled `ready`/`closed` tickets so stale cards never overwrite completed work or drop staged diffs.
- */
-export function canDirectStopTicket(ticket: Readonly<TicketRecord>): boolean {
-  return isTicketUnfinished(ticket) || ticket.recovery?.state === "recovering" || ticket.schedule?.nextRunAt != null;
+export async function abortTicketConversations(
+  harness: Harness, t: Readonly<TicketRecord>, snap: Readonly<S.KuloDurableState> | undefined, activeTaskId: number | undefined, ctx: Context,
+) {
+  const ids = [t.workerConversationId, ...Object.values(snap?.subagents ?? {}).filter((s) => s.ticketId === t.id).map((s) => s.conversationId)];
+  await Promise.all(ids.map(async (id) => {
+    const c = await harness.conversation(id as ConversationId, ctx);
+    if (c) await c.abort(ctx, { background: true });
+  }));
+  if (typeof activeTaskId === "number") await harness.abortTask(activeTaskId as never, ctx);
 }
 
-/**
- * Identifies whether clicking `actionId` on a card-bound confirmation represents an atomic direct-stop action.
- */
-export function resolveDirectStopCardTarget(
-  pending: Readonly<PendingActionConfirmation> | undefined,
-  actionId: string,
-): DirectStopTarget | undefined {
+export const canDirectStopTicket = (t: Readonly<TicketRecord>) =>
+  S.isTicketUnfinished(t) || t.recovery?.state === "recovering" || t.schedule?.nextRunAt != null;
+
+export function resolveDirectStopCardTarget(pending: Readonly<PendingActionConfirmation> | undefined, actionId: string) {
   const logical = pending?.actionMap[actionId];
   if (!pending || !logical || logical === "manual") return undefined;
   if (pending.payload.kind === "ticket_decision") {
-    const chosen = pending.payload.options.find((opt) => opt.id === logical);
-    if (chosen?.action === "stop") {
-      return {
-        ticketId: pending.payload.ticketId,
-        reason: chosen.value?.trim() || chosen.label || "手动停止",
-      };
-    }
-    return undefined;
+    const ch = pending.payload.options.find((o) => o.id === logical);
+    return ch?.action === "stop" ? { ticketId: pending.payload.ticketId, reason: ch.value?.trim() || ch.label || "手动停止" } : undefined;
   }
-  if (pending.payload.kind === "computer_handoff" && logical === "cancel") {
-    return {
-      ticketId: pending.payload.ticketId,
-      reason: "用户跳过人工接管并停止任务",
-    };
-  }
-  return undefined;
+  return pending.payload.kind === "computer_handoff" && logical === "cancel"
+    ? { ticketId: pending.payload.ticketId, reason: "用户跳过人工接管并停止任务" } : undefined;
 }
 
-/**
- * Identifies whether a legacy/outbox `ticket.steer` with `decisionOptionId` targets a direct-stop option.
- */
-export function resolveSteerDirectStopReason(
-  ticket: Readonly<TicketRecord>,
-  linkedPending: Readonly<PendingActionConfirmation> | undefined,
-  decisionOptionId: string,
-  text: string,
-): string | undefined {
-  const waitingOption = ticket.waiting?.options?.find((opt) => opt.id === decisionOptionId);
-  const confirmationOption = linkedPending?.payload.kind === "ticket_decision" &&
-    (linkedPending.status === "pending" || linkedPending.status === "pending_orchestrator")
-    ? linkedPending.payload.options.find((opt) => opt.id === decisionOptionId)
-    : undefined;
-  const isComputerHandoffCancel = linkedPending?.payload.kind === "computer_handoff" &&
-    linkedPending.status === "pending" &&
-    decisionOptionId === "cancel";
-  if (isComputerHandoffCancel) return "用户跳过人工接管并停止任务";
-  const stopOption = waitingOption?.action === "stop"
-    ? waitingOption
-    : confirmationOption?.action === "stop"
-      ? confirmationOption
-      : undefined;
-  if (!stopOption) return undefined;
-  return text.trim() || stopOption.value?.trim() || stopOption.label || "手动停止";
+export function resolveSteerDirectStopReason(t: Readonly<TicketRecord>, linked: Readonly<PendingActionConfirmation> | undefined, optId: string, text: string) {
+  if (linked?.payload.kind === "computer_handoff" && linked.status === "pending" && optId === "cancel") return "用户跳过人工接管并停止任务";
+  const active = linked && (linked.status === "pending" || linked.status === "pending_orchestrator");
+  const wOpt = t.waiting?.options?.find((o) => o.id === optId);
+  const cOpt = active && linked.payload.kind === "ticket_decision" ? linked.payload.options.find((o) => o.id === optId) : undefined;
+  const stopOpt = wOpt?.action === "stop" ? wOpt : cOpt?.action === "stop" ? cOpt : undefined;
+  return stopOpt ? (text.trim() || stopOpt.value?.trim() || stopOpt.label || "手动停止") : undefined;
 }
 
-/**
- * Phase 1 (pure in-tx admission) for stopping a ticket.
- * Callers on the `submitUiAction` path must omit `commandId` and `intent` so `UiCardsDoc.receipts`
- * remains the sole idempotency domain and retries can finish Phase 2 via `KuloProjectsDoc.cancellations`.
- */
 export async function admitTicketStopInTx(
-  tx: Tx,
-  params: {
-    ticketId: string;
-    reason: string | undefined;
-    commandId?: string;
-    intent?: DeliveryIntent;
-    deleteSchedule?: boolean;
-  },
+  tx: Tx, p: { ticketId: string; reason: string | undefined; commandId?: string; intent?: DeliveryIntent; deleteSchedule?: boolean },
 ): Promise<AdmittedTicketStop> {
-  const state = await tx.doc(KuloStateDoc);
-  const t = state.tickets[params.ticketId]!;
+  const st = await tx.doc(S.KuloStateDoc);
+  const t = st.tickets[p.ticketId]!;
   const previousEpoch = t.runEpoch;
-  const previousTaskId = t.activeTaskId;
+  const prevTaskId = t.activeTaskId;
   const priorWaitingCardId = t.waiting?.cardId;
-  if (params.commandId) {
-    recordProcessedCommand(state, params.commandId, params.ticketId, "stop");
-  }
+  if (p.commandId) S.recordProcessedCommand(st, p.commandId, p.ticketId, "stop");
   t.runEpoch += 1;
   const now = Date.now();
-  transitionTicketStatus(t, "stopped", now);
-  const previousRecovery = t.recovery;
-  t.recovery = undefined;
-  const suppressLineage = (origin: Readonly<TicketRecord>, prior: NonNullable<TicketRecord["recovery"]>) => {
-    const rootId = prior.rootTicketId ?? origin.id;
-    for (const related of Object.values(state.tickets)) {
-      if (
-        related.id !== origin.id &&
-        sameRecoveryScope(origin, related) &&
-        related.recovery?.startedAt === prior.startedAt &&
-        (related.recovery.rootTicketId ?? related.id) === rootId
-      ) {
-        related.recovery = undefined;
-        related.autoRecoverySuppressed = true;
-        related.updatedAt = now;
-      }
-    }
-  };
-  if (previousRecovery) {
-    t.autoRecoverySuppressed = true;
-    suppressLineage(t, previousRecovery);
+  S.transitionTicketStatus(t, "stopped", now);
+  for (const target of [t, ...collectSupersededAncestors(st, t)]) {
+    if (!target.recovery) continue;
+    const pr = target.recovery;
+    target.recovery = undefined;
+    target.autoRecoverySuppressed = true;
+    target.updatedAt = now;
+    suppressTicketRecoveryLineage(st, target, pr, now);
   }
-  if (t.supersedes?.length) {
-    const visited = new Set<string>([t.id]);
-    const pending = [...t.supersedes];
-    while (pending.length) {
-      const ancestorId = pending.pop()!;
-      if (visited.has(ancestorId)) continue;
-      visited.add(ancestorId);
-      const ancestor = state.tickets[ancestorId];
-      if (!ancestor || !sameRecoveryScope(t, ancestor)) continue;
-      if (ancestor.supersedes?.length) pending.push(...ancestor.supersedes);
-      if (ancestor.recovery) {
-        const ancestorPrior = ancestor.recovery;
-        ancestor.recovery = undefined;
-        ancestor.autoRecoverySuppressed = true;
-        ancestor.updatedAt = now;
-        suppressLineage(ancestor, ancestorPrior);
-      }
-    }
-  }
-  t.stoppedReason = params.reason?.trim() || "Stopped by user";
-  t.activeTaskId = undefined;
-  t.waiting = undefined;
+  t.stoppedReason = p.reason?.trim() || "Stopped by user";
+  t.activeTaskId = t.waiting = t.resumePrompt = t.resumeAttachmentIds = t.wakePending = undefined;
   delete t.quotaPause;
   delete t.runHealthStuck;
   delete t.modelEscalation;
   if (t.schedule) t.schedule.nextRunAt = null;
-  if (params.deleteSchedule) {
+  if (p.deleteSchedule) {
     if (!t.schedule) throw new ProjectError(404, "schedule_not_found", "定时任务不存在。");
     t.schedule.deletedAt ??= Date.now();
     t.schedule.nextRunAt = null;
   }
-  t.resumePrompt = undefined;
-  t.resumeAttachmentIds = undefined;
-  t.wakePending = undefined;
   t.cleanupPending = true;
   t.updatedAt = Date.now();
-  const projects = await tx.doc(KuloProjectsDoc);
-  projects.cancellations ??= {};
-  projects.cancellations[params.ticketId] = {
-    ...(t.projectId ? { projectId: t.projectId } : {}),
-    reason: t.stoppedReason,
-    requestedAt: t.updatedAt,
-  };
-  if (params.intent) {
-    await writeDeliveryReceipt(tx, params.intent, { ticketId: params.ticketId }, "admitted", {
-      mode: "stop",
-      reason: t.stoppedReason,
-      epoch: t.runEpoch,
-      previousEpoch,
-      ...(previousTaskId === undefined ? {} : { taskId: previousTaskId }),
-    });
+  const projs = await tx.doc(KuloProjectsDoc);
+  projs.cancellations ??= {};
+  projs.cancellations[p.ticketId] = compact({ projectId: t.projectId, reason: t.stoppedReason, requestedAt: t.updatedAt });
+  if (p.intent) {
+    await writeDeliveryReceipt(tx, p.intent, { ticketId: p.ticketId }, "admitted", compact({
+      mode: "stop", reason: t.stoppedReason, epoch: t.runEpoch, previousEpoch, taskId: prevTaskId,
+    }));
   }
-  return {
-    epoch: t.runEpoch,
-    previousEpoch,
-    ...(previousTaskId === undefined ? {} : { activeTaskId: previousTaskId }),
-    stoppedReason: t.stoppedReason,
-    ...(priorWaitingCardId ? { priorWaitingCardId } : {}),
-  };
+  return compact({ epoch: t.runEpoch, previousEpoch, stoppedReason: t.stoppedReason, activeTaskId: prevTaskId, priorWaitingCardId });
 }
 
-/**
- * Phase 2 (out-of-tx async cleanup, must be called inside `#queueTicketOperation(ticketId)`).
- */
 export async function finalizeTicketStop(
-  deps: FinalizeTicketStopDeps,
-  params: {
-    ticketId: string;
-    reason: string | undefined;
-    epoch: number;
-    previousEpoch: number;
-    activeTaskId?: number;
-    priorWaitingCardId?: string;
-    snapshot: Readonly<KuloDurableState> | undefined;
-    ticket: Readonly<TicketRecord>;
-    intent?: DeliveryIntent;
+  d: FinalizeTicketStopDeps,
+  p: {
+    ticketId: string; reason: string | undefined; epoch: number; previousEpoch: number; activeTaskId?: number;
+    priorWaitingCardId?: string; snapshot: Readonly<S.KuloDurableState> | undefined; ticket: Readonly<TicketRecord>; intent?: DeliveryIntent;
   },
-  context: Context,
+  ctx: Context,
 ): Promise<TicketCardView> {
-  const { ticketId, reason, epoch, previousEpoch, activeTaskId, priorWaitingCardId, snapshot, ticket, intent } = params;
-  deps.clearComputerHandoff(ticketId);
-  deps.cancelConnectionRequests(ticketId);
-  // Stop unfinished descendants top-down through each child's ticket queue (parent -> child DAG cannot deadlock).
+  const { ticketId: id, reason, epoch, previousEpoch, activeTaskId, priorWaitingCardId, snapshot, ticket, intent } = p;
+  d.clearComputerHandoff(id);
+  d.cancelConnectionRequests(id);
   const childStops = await Promise.allSettled(
     Object.values(snapshot?.tickets ?? {})
-      .filter((child) => child.id !== ticketId && child.parentTicketId === ticketId && (isTicketUnfinished(child) || child.cleanupPending))
-      .map((child) => deps.stopChildTicket(child.id, reason ?? "父任务已停止", context)),
+      .filter((c) => c.id !== id && c.parentTicketId === id && (S.isTicketUnfinished(c) || c.cleanupPending))
+      .map((c) => d.stopChildTicket(c.id, reason ?? "父任务已停止", ctx)),
   );
-  const childCleanupPending = childStops.some((result) => result.status === "rejected" || result.value.cleanupPending);
-  for (const result of childStops) {
-    if (result.status === "rejected") console.error(`[KuloChildCleanup:${ticketId}]`, result.reason);
-  }
-  await deps.stopMediaJobs(ticketId);
-  const conversations = [
-    ticket.workerConversationId,
-    ...Object.values(snapshot?.subagents ?? {})
-      .filter((s) => s.ticketId === ticketId)
-      .map((s) => s.conversationId),
-  ];
-  await Promise.all(
-    conversations.map(async (id) => {
-      const conversation = await deps.harness.conversation(id as ConversationId, context);
-      if (conversation) await conversation.abort(context, { background: true });
-    }),
-  );
-  if (typeof activeTaskId === "number") await deps.harness.abortTask(activeTaskId as never, context);
-  const stoppedSnapshot = (await deps.harness.snapshot(KuloStateDoc, context))?.tickets[ticketId] ?? ticket;
-  const cleanup = await deps.releaseTicketExecution(stoppedSnapshot);
-  const card = await deps.harness.commit(async (tx) => {
-    const state = await tx.doc(KuloStateDoc);
-    const t = state.tickets[ticketId]!;
+  const childCleanup = childStops.some((r) => r.status === "rejected" || r.value.cleanupPending);
+  for (const r of childStops) if (r.status === "rejected") console.error(`[KuloChildCleanup:${id}]`, r.reason);
+  await d.stopMediaJobs(id);
+  await abortTicketConversations(d.harness, ticket, snapshot, activeTaskId, ctx);
+  const cleanup = await d.releaseTicketExecution((await d.harness.snapshot(S.KuloStateDoc, ctx))?.tickets[id] ?? ticket);
+  const card = await d.harness.commit(async (tx) => {
+    const st = await tx.doc(S.KuloStateDoc);
+    const t = st.tickets[id]!;
     if (t.runEpoch === epoch) {
-      for (const sub of Object.values(state.subagents ?? {})) if (sub.ticketId === ticketId) sub.state = "stopped";
+      for (const sub of Object.values(st.subagents ?? {})) if (sub.ticketId === id) sub.state = "stopped";
       t.waiting = undefined;
-      t.cleanupPending = cleanup.cleanupPending || childCleanupPending;
-      if (!t.cleanupPending) {
-        if (t.workspaceStaging && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt) {
-          t.workspaceStaging.discardedAt = Date.now();
-          delete t.workspaceStaging.stagedCwd;
-          delete t.workspaceStaging.stagedDiff;
-        }
-        if (t.externalExecution && !t.externalExecution.stagedAppliedAt) {
-          delete t.externalExecution.stagedCwd;
-          delete t.externalExecution.stagedDiff;
-        }
-      }
-      releaseSlot(state, ticketId);
-      const projects = await tx.doc(KuloProjectsDoc);
-      delete projects.cancellations?.[ticketId];
+      t.cleanupPending = cleanup.cleanupPending || childCleanup;
+      if (!t.cleanupPending) discardStagedMetadataInTx(t, Date.now());
+      S.releaseSlot(st, id);
+      delete (await tx.doc(KuloProjectsDoc)).cancellations?.[id];
     }
-    await writeDeliveryReceipt(
-      tx,
-      intent,
-      { ticketId },
-      "complete",
-      priorWaitingCardId ? { priorWaitingCardId } : {},
-    );
-    return toTicketCardView(t, deps.getRoles());
-  }, context);
-  let tailError: unknown;
-  try {
-    await deps.actionConfirmations.settlePendingForTicket(ticketId, "任务已停止", undefined, context);
-  } catch (error) {
-    tailError ??= error;
-  }
-  if (priorWaitingCardId) {
-    try {
-      await deps.uiCards.settle(priorWaitingCardId, { status: "cancelled", resultSummary: "任务已停止" });
-    } catch (error) {
-      tailError ??= error;
-    }
-  }
-  deps.untrackWorker(ticketId, previousEpoch);
-  deps.resumeIfReady(Boolean(card.cleanupPending));
-  try {
-    await deps.broadcastTickets(context);
-  } catch (error) {
-    tailError ??= error;
-  }
-  if (tailError !== undefined) throw tailError;
+    await writeDeliveryReceipt(tx, intent, { ticketId: id }, "complete", priorWaitingCardId ? { priorWaitingCardId } : {});
+    return S.toTicketCardView(t, d.getRoles());
+  }, ctx);
+  let tailErr: unknown;
+  const runTail = async (fn: () => Promise<unknown>) => { try { await fn(); } catch (e) { tailErr ??= e; } };
+  await runTail(() => d.actionConfirmations.settlePendingForTicket(id, "任务已停止", undefined, ctx));
+  if (priorWaitingCardId) await runTail(() => d.uiCards.settle(priorWaitingCardId, { status: "cancelled", resultSummary: "任务已停止" }));
+  d.untrackWorker(id, previousEpoch);
+  d.resumeIfReady(Boolean(card.cleanupPending));
+  await runTail(() => d.broadcastTickets(ctx));
+  if (tailErr !== undefined) throw tailErr;
   return card;
 }

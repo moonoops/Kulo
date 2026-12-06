@@ -1,127 +1,169 @@
-import {
-  AGENT_TASK_KINDS, EXTERNAL_AGENT_KINDS, LEGACY_ROLE_ALIASES, SUPPORTED_EXTERNAL_AGENT_KINDS,
-  directExternalClientRoleId, externalClientDisplayName, isBundledClaudeSdkExecutable,
-  isDirectExternalClientRoleId, isPersonalExternalAgentKind, parseDirectExternalClientRoleId, redactSensitiveText,
-  type AgentAssignment, type AgentDispatchIntent, type AgentDispatchPolicy, type AgentRoutingTarget, type AgentTaskKind,
-  type EnvNodeDescriptor, type ExternalAgentBinding, type ExternalAgentKind, type ExternalClientConnection,
-  type KuloLanguage, type RolePreset, type TicketRecord,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
+import { KuloHttpError } from "./core/errors.js";
+import { cloneJson } from "./core/json-store.js";
+import { compact, isRecord } from "./core/validation.js";
 import { defaultExternalAgentRolePrompt, defaultExternalAgentWhenToUse } from "./prompts/worker.js";
-import { hasExplicitUnknownAtIntent, maskNonConversationalAtTokens } from "./agent-mention-guard.js";
 
-type Roles = Readonly<Record<string, RolePreset>>;
-type ExternalClients = Readonly<Record<string, ExternalClientConnection>>;
+type Roles = Readonly<Record<string, P.RolePreset>>;
+type Clients = Readonly<Record<string, P.ExternalClientConnection>>;
 
-function bindingFromClient(client: ExternalClientConnection): ExternalAgentBinding {
-  const executable =
-    client.executable && !(client.kind === "claude-code" && isBundledClaudeSdkExecutable(client.executable))
-      ? client.executable
-      : undefined;
-  return {
-    kind: client.kind,
-    envId: client.envId,
-    ...(executable ? { executable } : {}),
-    ...(client.kind === "acp" && client.acpArgs?.length ? { acpArgs: [...client.acpArgs] } : {}),
-    ...(client.agentRef ? { agentRef: client.agentRef } : {}),
-    ...(client.cdpUrl ? { cdpUrl: client.cdpUrl } : {}),
-    ...(client.experimental !== undefined ? { experimental: client.experimental } : {}),
-    ...(client.version ? { version: client.version } : {}),
-    ...(client.verifiedAt !== undefined ? { verifiedAt: client.verifiedAt } : {}),
-    ...(client.capabilities ? { capabilities: { ...client.capabilities } } : {}),
-  };
-}
-
-export function synthesizeDirectClientRole(
-  client: ExternalClientConnection,
-  language?: KuloLanguage,
-): RolePreset {
-  return {
-    id: directExternalClientRoleId(client.id),
-    label: externalClientDisplayName(client),
-    whenToUse: defaultExternalAgentWhenToUse(client.kind, language),
-    prompt: defaultExternalAgentRolePrompt(language),
-    enabled: true,
-    readOnly: false,
-    allowSubagents: false,
-    thinkingLevel: "auto",
-    externalClientId: client.id,
-    external: bindingFromClient(client),
-  };
-}
-
-export function resolveRoleOrDirectClient(
-  roleId: string | undefined,
-  roles: Roles,
-  externalClients?: ExternalClients,
-  language?: KuloLanguage,
-): RolePreset | undefined {
-  if (!roleId?.trim()) return undefined;
-  const clean = roleId.trim();
-  const direct = Object.hasOwn(roles, clean) ? roles[clean] : undefined;
-  if (direct) return direct;
-  const clientId = parseDirectExternalClientRoleId(clean);
-  if (clientId && externalClients && Object.hasOwn(externalClients, clientId)) {
-    return synthesizeDirectClientRole(externalClients[clientId]!, language);
-  }
-  return undefined;
-}
-export class AgentRoutingError extends Error {
+export class AgentRoutingError extends KuloHttpError {
   readonly humanError: string;
-  constructor(readonly code: string, message: string, readonly status: 400 | 409 = 409) {
-    super(message); this.name = "AgentRoutingError"; this.humanError = message;
+  declare readonly status: 400 | 409;
+  constructor(code: string, message: string, status: 400 | 409 = 409) {
+    super(status, code, message);
+    this.name = "AgentRoutingError";
+    this.humanError = message;
   }
-}
-function fail(code: string, message: string, status: 400 | 409 = 409): never { throw new AgentRoutingError(code, message, status); }
-function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
-const canonical = (value: string) => value.normalize("NFKC").trim().toLocaleLowerCase("en-US");
-const display = (role: RolePreset) => `${role.label} (${role.id})`;
-const ownRole = (roles: Roles, id: string): RolePreset | undefined => Object.hasOwn(roles, id) ? roles[id] : undefined;
-const STABLE_KINDS: readonly ExternalAgentKind[] = SUPPORTED_EXTERNAL_AGENT_KINDS;
-function validName(value: unknown): value is string {
-  return typeof value === "string" && Boolean(value.trim()) && value.length <= 200 &&
-    !/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u.test(value) && !/\p{Cs}/u.test(value);
 }
 
-export function normalizeAgentDispatchPolicy(value: unknown): AgentDispatchPolicy | undefined {
+function fail(code: string, msg: string, status: 400 | 409 = 409): never { throw new AgentRoutingError(code, msg, status); }
+const canonical = (v: string) => v.normalize("NFKC").trim().toLocaleLowerCase("en-US");
+const display = (r: P.RolePreset) => `${r.label} (${r.id})`;
+const ownRole = (roles: Roles, id: string) => (Object.hasOwn(roles, id) ? roles[id] : undefined);
+const escaped = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const blank = (s: string) => s.replace(/[^\r\n]/g, " ");
+const STABLE: readonly P.ExternalAgentKind[] = P.SUPPORTED_EXTERNAL_AGENT_KINDS;
+
+const validName = (v: unknown, maxLen = 200): v is string =>
+  typeof v === "string" && Boolean(v.trim()) && v.length <= maxLen &&
+  !/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u.test(v) && !/\p{Cs}/u.test(v);
+
+const RESERVED_AT = new Set((
+  "param return returns throws exception type typedef template callback property prop deprecated see link example since " +
+  "version author default readonly satisfies ts-ignore ts-expect-error ts-nocheck ts-check override bean autowired component " +
+  "service repository controller restcontroller requestmapping getmapping postmapping putmapping deletemapping patchmapping " +
+  "transactional configuration value qualifier inject singleton nullable nonnull notnull suppresswarnings functionalinterface " +
+  "test beforeeach aftereach beforeall afterall parameterizedtest dataclass staticmethod classmethod abstractmethod " +
+  "contextmanager asynccontextmanager lru_cache cache cached_property pytest fixture mainactor objc available published state " +
+  "binding observedobject environment interface protocol synthesize dynamic media import keyframes layer supports tailwind " +
+  "apply charset font-face namespace page counter-style container scope starting-style echo rem endif function object " +
+  "tls_object gnu_indirect_function gnu_unique_object progbits nobits note notype"
+).split(" "));
+
+const isKnownAt = (raw: string, known: ReadonlySet<string>) => {
+  const full = canonical(raw), head = full.split(".")[0];
+  return known.has(full) || Boolean(head && known.has(head));
+};
+
+function maskNonConvAt(text: string, known: ReadonlySet<string>) {
+  return text
+    .replace(/^(?: {4,}|\t+)(?![-*+]\s|\d+[.)]\s)(?=[^\n]*(?:[{}();=<>[\]]|^\s*(?:\.|#|\/\/|\/\*|\*)))[^\n]*/gm, blank)
+    .replace(/^[ \t]*\.(?:type|globl|global|section|rodata|text|data|bss|align|p2align|balign|cfi_\w+|size|ident|file|comm|lcomm|weak|hidden|protected|internal|symver)\b[^\n]*/gim, blank)
+    .replace(/,\s*@(?:function|object|tls_object|gnu_indirect_function|gnu_unique_object|progbits|nobits|note|init_array|fini_array|preinit_array|notype)\b/gi, blank)
+    .replace(/\b[\w.$]+@(?:PLT|GOT|GOTOFF|GOTPCREL|GOTPCREL64|TLSGD|TLSLD|TPOFF|DTPOFF|NTPOFF|PAGE|PAGEOFF|GOTPAGE|GOTPAGEOFF|AUTH)\b/g, blank)
+    .replace(/(?<![\w])@[a-z0-9][\w.-]*\/[\w./-]+/gi, blank)
+    .replace(/[/\\]@[A-Za-z0-9_][\w.-]*/g, blank)
+    .replace(/\b[\w.-]+@(?:[\w-]+(?:\.[\w-]+)+|\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::[\w./~-]*)?/gi, blank)
+    .replace(/^[ \t]*(?:\/\/|\/\*+|\*(?!\*)|#|--|;)[ \t]*@([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)/gmu, (f, tok: string) => isKnownAt(tok, known) ? f : blank(f))
+    .replace(/(^|\s)(?:\/\/|\/\*+)[ \t]*@([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)/gu, (f, lead: string, tok: string) => isKnownAt(tok, known) ? f : `${lead}${blank(f.slice(lead.length))}`)
+    .replace(
+      /^([ \t]*)@([A-Za-z_][\w.]*)(?=[ \t]*(?:\(|$|\r?\n|(?:async\s+)?(?:def|function|class|interface|enum|type|struct|impl|fn|pub|public|private|protected|static|final|abstract|override|export)\b))/gm,
+      (f, ind: string, tok: string) => isKnownAt(tok, known) ? f : `${ind}${" ".repeat(f.length - ind.length)}`,
+    )
+    .replace(/@([A-Za-z_][\w.-]*)/g, (f, tok: string) => {
+      if (isKnownAt(tok, known)) return f;
+      const low = canonical(tok), head = low.split(".")[0]!;
+      return RESERVED_AT.has(low) || RESERVED_AT.has(head) || /^(?:app|router|blueprint|celery|click|typer)\.[a-z_]/i.test(low) ? blank(f) : f;
+    });
+}
+
+function hasUnknownAtIntent(before: string, after: string, between: string, hasVerb: boolean) {
+  if (hasVerb && between.length <= 120 && !/(?:介绍|解释|比较|对比)|\b(?:explain|compare)\b/i.test(between) && !/[=;<>{}[\]()]/.test(between)) return true;
+  const lead = (before.endsWith("@") ? before.slice(0, -1) : before)
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/@[\p{L}\p{N}][\p{L}\p{N}_.:-]{0,79}/gu, "")
+    .replace(/[*_~]+/g, "")
+    .replace(/[\s,，、:：]|和|与|或|以及|\b(?:and|or)\b/giu, "");
+  if (lead.length > 0) return false;
+  const tail = after
+    .replace(/^[*_~]+/, "")
+    .replace(/^(?:\s*(?:[,，、]|和|与|或|以及|\b(?:and|or)\b)?\s*[*_~]*@[\p{L}\p{N}][\p{L}\p{N}_.:-]{0,79}[*_~]*)+/giu, "");
+  const body = /^(?:\s*[,，:：]\s*|\s+)(.+)$/su.exec(tail)?.[1]?.trim();
+  return Boolean(body && !/^[=();{}[\]./*+\-<>|&^%~]/.test(body) && (body.match(/[\p{L}\p{N}]/gu) ?? []).length >= 2);
+}
+
+function bindingFromClient(c: P.ExternalClientConnection): P.ExternalAgentBinding {
+  const executable = c.executable && !(c.kind === "claude-code" && P.isBundledClaudeSdkExecutable(c.executable)) ? c.executable : undefined;
+  return compact({
+    kind: c.kind, envId: c.envId, executable,
+    acpArgs: c.kind === "acp" && c.acpArgs?.length ? [...c.acpArgs] : undefined,
+    agentRef: c.agentRef || undefined, cdpUrl: c.cdpUrl || undefined,
+    experimental: c.experimental, version: c.version || undefined, verifiedAt: c.verifiedAt,
+    capabilities: c.capabilities ? { ...c.capabilities } : undefined,
+  });
+}
+
+export function synthesizeDirectClientRole(c: P.ExternalClientConnection, lang?: P.KuloLanguage): P.RolePreset {
+  return {
+    id: P.directExternalClientRoleId(c.id), label: P.externalClientDisplayName(c),
+    whenToUse: defaultExternalAgentWhenToUse(c.kind, lang), prompt: defaultExternalAgentRolePrompt(lang),
+    enabled: true, readOnly: false, allowSubagents: false, thinkingLevel: "auto",
+    externalClientId: c.id, external: bindingFromClient(c),
+  };
+}
+
+export function resolveRoleOrDirectClient(roleId: string | undefined, roles: Roles, clients?: Clients, lang?: P.KuloLanguage): P.RolePreset | undefined {
+  const clean = roleId?.trim();
+  if (!clean) return undefined;
+  const direct = ownRole(roles, clean);
+  if (direct) return direct;
+  const cid = P.parseDirectExternalClientRoleId(clean);
+  return cid && clients && Object.hasOwn(clients, cid) ? synthesizeDirectClientRole(clients[cid]!, lang) : undefined;
+}
+
+export function normalizeAgentDispatchPolicy(value: unknown): P.AgentDispatchPolicy | undefined {
   if (value === undefined) return undefined;
-  if (!record(value) || Object.keys(value).some(key => !["defaultFor", "projectIds"].includes(key)) || !Array.isArray(value.defaultFor) ||
-      value.defaultFor.some(kind => typeof kind !== "string" || !(AGENT_TASK_KINDS as readonly string[]).includes(kind))) {
-    fail("invalid_agent_dispatch_policy", "智能体的默认承接范围无效，请选择已支持的任务类型。", 400);
-  }
-  const requestedKinds = value.defaultFor;
-  const defaultFor = AGENT_TASK_KINDS.filter(kind => requestedKinds.includes(kind));
+  if (
+    !isRecord(value) || Object.keys(value).some((k) => k !== "defaultFor" && k !== "projectIds") ||
+    !Array.isArray(value.defaultFor) ||
+    value.defaultFor.some((k) => typeof k !== "string" || !(P.AGENT_TASK_KINDS as readonly string[]).includes(k))
+  ) fail("invalid_agent_dispatch_policy", "智能体的默认承接范围无效，请选择已支持的任务类型。", 400);
+  const defaultFor = P.AGENT_TASK_KINDS.filter((k) => (value.defaultFor as unknown[]).includes(k));
   let projectIds: string[] | undefined;
   if (value.projectIds !== undefined) {
-    if (!Array.isArray(value.projectIds) || value.projectIds.some(id => typeof id !== "string" ||
-        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id) || ["constructor", "prototype", "__proto__"].includes(id) || redactSensitiveText(id) !== id)) {
-      fail("invalid_agent_dispatch_policy", "智能体的项目范围只能包含有效的公开项目编号。", 400);
-    }
+    if (
+      !Array.isArray(value.projectIds) ||
+      value.projectIds.some((id) =>
+        typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id) ||
+        ["constructor", "prototype", "__proto__"].includes(id) || P.redactSensitiveText(id) !== id,
+      )
+    ) fail("invalid_agent_dispatch_policy", "智能体的项目范围只能包含有效的公开项目编号。", 400);
     if (value.projectIds.length) projectIds = [...new Set(value.projectIds as string[])].sort();
   }
-  return defaultFor.length ? { defaultFor, ...(projectIds ? { projectIds } : {}) } : undefined;
+  return defaultFor.length ? compact({ defaultFor, projectIds }) : undefined;
 }
 
-/** Disabled defaults still reserve their scope; an unavailable default must not silently change assignees. */
+const rolesWithPolicies = (roles: Roles) =>
+  Object.values(roles)
+    .map((role) => ({ role, policy: normalizeAgentDispatchPolicy(role.dispatchPolicy) }))
+    .filter((e): e is { role: P.RolePreset; policy: P.AgentDispatchPolicy } => e.policy !== undefined);
+
 export function assertAgentDefaultScopes(roles: Roles): void {
-  const entries = Object.values(roles).map(role => ({ role, policy: normalizeAgentDispatchPolicy(role.dispatchPolicy) })).filter(entry => entry.policy !== undefined);
-  for (const { role } of entries) if (role.external && !STABLE_KINDS.includes(role.external.kind)) {
-    fail("agent_default_kind_unsupported", `${display(role)} 的 ${role.external.kind} 接入尚未正式支持默认派发，请保留用户点名使用。`, 400);
+  const entries = rolesWithPolicies(roles);
+  for (const { role } of entries) {
+    if (role.external && !STABLE.includes(role.external.kind)) {
+      fail("agent_default_kind_unsupported", `${display(role)} 的 ${role.external.kind} 接入尚未正式支持默认派发，请保留用户点名使用。`, 400);
+    }
   }
-  for (let i = 0; i < entries.length; i++) for (let j = i + 1; j < entries.length; j++) {
-    const a = entries[i]!; const b = entries[j]!;
-    if ((a.role.external?.envId ?? "") !== (b.role.external?.envId ?? "")) continue;
-    const types = a.policy!.defaultFor.filter(kind => b.policy!.defaultFor.includes(kind));
-    if (!types.length || Boolean(a.policy!.projectIds) !== Boolean(b.policy!.projectIds)) continue;
-    if (a.policy!.projectIds && !a.policy!.projectIds.some(id => b.policy!.projectIds!.includes(id))) continue;
-    fail("agent_default_scope_conflict", `${display(a.role)} 与 ${display(b.role)} 的默认承接范围重叠（${types.join("、")}），请保留一个或调整项目范围。`);
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      const a = entries[i]!, b = entries[j]!;
+      if ((a.role.external?.envId ?? "") !== (b.role.external?.envId ?? "")) continue;
+      const overlap = a.policy.defaultFor.filter((k) => b.policy.defaultFor.includes(k));
+      if (!overlap.length || Boolean(a.policy.projectIds) !== Boolean(b.policy.projectIds)) continue;
+      if (a.policy.projectIds && !a.policy.projectIds.some((id) => b.policy.projectIds!.includes(id))) continue;
+      fail("agent_default_scope_conflict", `${display(a.role)} 与 ${display(b.role)} 的默认承接范围重叠（${overlap.join("、")}），请保留一个或调整项目范围。`);
+    }
   }
 }
 
-const BUILTIN_TASK_KINDS: Readonly<Record<string, AgentTaskKind>> = {
+const BUILTIN_KINDS: Readonly<Record<string, P.AgentTaskKind>> = {
   coder: "coding", engineer: "coding", checker: "review", reviewer: "review", "code-reviewer": "review",
   architect: "architecture", designer: "design", "ui-designer": "design", scout: "research", explorer: "research", writer: "writing",
 };
-const PLATFORM_ALIASES: Readonly<Record<ExternalAgentKind, readonly string[]>> = {
+
+const PLATFORM_ALIASES: Readonly<Record<P.ExternalAgentKind, readonly string[]>> = {
   codex: ["OpenAI Codex", "Codex CLI", "Codex客户端", "Codex"],
   "claude-code": ["Claude Code CLI", "Claude Code", "ClaudeCode", "claude-code", "Claude", "克劳德代码"],
   antigravity: ["Antigravity", "Anti Gravity", "反重力智能体", "反重力", "agy"],
@@ -137,295 +179,224 @@ const PLATFORM_ALIASES: Readonly<Record<ExternalAgentKind, readonly string[]>> =
   dots: ["GPT Dots", "GPTDots", "Dots"],
   muse: ["Muse Agent", "Muse"],
 };
+
 const INTERNAL_ALIASES = ["内置 Worker", "内置Worker", "内置智能体", "Kulo Worker", "built-in Worker", "builtin worker", "internal worker"];
-interface Alias { text: string; kind?: ExternalAgentKind; internal?: boolean; ids: string[]; }
-function aliases(roles: Roles, externalClients?: ExternalClients): Alias[] {
+
+const DEVICE_MODELS: readonly [RegExp, readonly string[]][] = ([
+  ["mac\\s*[-_]?\\s*mini", ["Macmini", "Mac mini", "Mac-mini"]],
+  ["mac\\s*[-_]?\\s*studio", ["MacStudio", "Mac Studio", "Mac-Studio"]],
+  ["mac\\s*[-_]?\\s*pro", ["MacPro", "Mac Pro", "Mac-Pro"]],
+  ["mac\\s*[-_]?\\s*book\\s*[-_]?\\s*pro", ["MacBookPro", "MacBook Pro", "MacBook-Pro", "MacBook"]],
+  ["mac\\s*[-_]?\\s*book\\s*[-_]?\\s*air", ["MacBookAir", "MacBook Air", "MacBook-Air", "MacBook"]],
+  ["mac\\s*[-_]?\\s*book", ["MacBook"]],
+  ["imac", ["iMac"]],
+] as const).map(([pat, vars]) => [new RegExp(`(?:^|[^a-z0-9])${pat}(?=\\d|[^a-z0-9]|$)`, "i"), vars]);
+
+interface Alias { text: string; kind?: P.ExternalAgentKind; internal?: boolean; ids: string[]; }
+
+function aliases(roles: Roles, clients?: Clients): Alias[] {
   const names = new Map<string, Alias>();
   const add = (text: string, data: Partial<Alias>) => {
     if (!validName(text)) fail("invalid_agent_registry_name", "智能体的名称或编号包含无效字符，请先检查智能体配置。", 400);
-    text = text.normalize("NFKC");
-    const key = canonical(text);
-    const previous = names.get(key) ?? { text, ids: [] };
-    names.set(key, { ...previous, ...data, ids: [...new Set([...previous.ids, ...(data.ids ?? [])])] });
+    const norm = text.normalize("NFKC"), key = canonical(norm), prev = names.get(key) ?? { text: norm, ids: [] };
+    names.set(key, { ...prev, ...data, ids: [...new Set([...prev.ids, ...(data.ids ?? [])])] });
   };
-  for (const role of Object.values(roles)) { add(role.id, { ids: [role.id] }); add(role.label, { ids: [role.id] }); }
-  for (const [alias, target] of Object.entries(LEGACY_ROLE_ALIASES)) {
+  for (const r of Object.values(roles)) { add(r.id, { ids: [r.id] }); add(r.label, { ids: [r.id] }); }
+  for (const [alias, target] of Object.entries(P.LEGACY_ROLE_ALIASES)) {
     if (ownRole(roles, target) && !names.has(canonical(alias))) add(alias, { ids: [target] });
   }
-  for (const client of Object.values(externalClients ?? {})) {
-    const virtualId = directExternalClientRoleId(client.id);
-    if (client.kind === "acp") {
-      if (client.label?.trim() && validName(client.label.trim())) add(client.label.trim(), { ids: [virtualId] });
-      if (client.agentRef?.trim() && validName(client.agentRef.trim())) add(client.agentRef.trim(), { ids: [virtualId] });
-    }
+  for (const c of Object.values(clients ?? {})) {
+    if (c.kind !== "acp") continue;
+    const vid = P.directExternalClientRoleId(c.id);
+    for (const raw of [c.label, c.agentRef]) if (raw?.trim() && validName(raw.trim())) add(raw.trim(), { ids: [vid] });
   }
-  for (const kind of EXTERNAL_AGENT_KINDS) for (const text of PLATFORM_ALIASES[kind]) add(text, { kind });
-  for (const text of INTERNAL_ALIASES) add(text, { internal: true });
+  for (const kind of P.EXTERNAL_AGENT_KINDS) for (const t of PLATFORM_ALIASES[kind]) add(t, { kind });
+  for (const t of INTERNAL_ALIASES) add(t, { internal: true });
   return [...names.values()].sort((a, b) => b.text.length - a.text.length);
 }
-const escaped = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-function unquotedText(text: string, names: readonly { text: string }[]): string {
-  const exactName = new Set(names.map(name => canonical(name.text)));
-  const stripped = text.replace(/```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)|`[^`\n]*`/g, " ")
+
+function unquotedText(text: string, names: readonly { text: string }[]) {
+  const exact = new Set(names.map((n) => canonical(n.text)));
+  const stripped = text
+    .replace(/```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)|`[^`\n]*`/g, " ")
     .replace(/<(?:code|pre|blockquote)\b[^>]*>[^]*?<\/(?:code|pre|blockquote)>/gi, " ")
     .replace(/^\s*>[^\n]*(?:\n|$)/gm, "\n")
     .replace(/^\s*(?:引用|示例|例如|原文|example|quote)\s*[:：][^\n]*/gim, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-  return maskNonConversationalAtTokens(stripped, exactName)
+  return maskNonConvAt(stripped, exact)
     .replace(/\b(?:https?|plugin|app):\/\/[^\s<>()]+|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, " ")
-    .replace(/“([^”]*)”|「([^」]*)」|『([^』]*)』|"([^"\n]*)"|(?<![\p{L}\p{N}])'([^'\n]*)'(?![\p{L}\p{N}])/gu, (_full, ...groups: unknown[]) => {
-      const content = groups.slice(0, 5).find(group => typeof group === "string") as string;
-      // Preserve the boundary of an exact quoted name before a Chinese task clause.
-      return exactName.has(canonical(content)) ? ` ${content} ` : " ";
+    .replace(/“([^”]*)”|「([^」]*)」|『([^』]*)』|"([^"\n]*)"|(?<![\p{L}\p{N}])'([^'\n]*)'(?![\p{L}\p{N}])/gu, (_m, ...g: unknown[]) => {
+      const content = g.slice(0, 5).find((v) => typeof v === "string") as string;
+      return exact.has(canonical(content)) ? ` ${content} ` : " ";
     });
 }
 
-const DEVICE_MODEL_PATTERNS: readonly { pattern: RegExp; variants: readonly string[] }[] = [
-  { pattern: /(?:^|[^a-z0-9])mac\s*[-_]?\s*mini(?=\d|[^a-z0-9]|$)/i, variants: ["Macmini", "Mac mini", "Mac-mini"] },
-  { pattern: /(?:^|[^a-z0-9])mac\s*[-_]?\s*studio(?=\d|[^a-z0-9]|$)/i, variants: ["MacStudio", "Mac Studio", "Mac-Studio"] },
-  { pattern: /(?:^|[^a-z0-9])mac\s*[-_]?\s*pro(?=\d|[^a-z0-9]|$)/i, variants: ["MacPro", "Mac Pro", "Mac-Pro"] },
-  { pattern: /(?:^|[^a-z0-9])mac\s*[-_]?\s*book\s*[-_]?\s*pro(?=\d|[^a-z0-9]|$)/i, variants: ["MacBookPro", "MacBook Pro", "MacBook-Pro", "MacBook"] },
-  { pattern: /(?:^|[^a-z0-9])mac\s*[-_]?\s*book\s*[-_]?\s*air(?=\d|[^a-z0-9]|$)/i, variants: ["MacBookAir", "MacBook Air", "MacBook-Air", "MacBook"] },
-  { pattern: /(?:^|[^a-z0-9])mac\s*[-_]?\s*book(?=\d|[^a-z0-9]|$)/i, variants: ["MacBook"] },
-  { pattern: /(?:^|[^a-z0-9])imac(?=\d|[^a-z0-9]|$)/i, variants: ["iMac"] },
-];
+function modelVariants(raw: string) {
+  const out = new Set<string>(), norm = raw.normalize("NFKC").trim();
+  if (validName(norm)) for (const [re, vars] of DEVICE_MODELS) if (re.test(norm)) for (const v of vars) out.add(canonical(v));
+  return out;
+}
 
-function expandDeviceNameVariants(raw: string): string[] {
-  const normalized = raw.normalize("NFKC").trim();
-  if (!validName(normalized)) return [];
-  const seeds = new Set<string>([normalized]);
-  const wrappedLocal = /^Local\s*\(([^()]+)\)$/i.exec(normalized)?.[1]?.trim();
-  if (wrappedLocal && validName(wrappedLocal)) seeds.add(wrappedLocal);
-  const withoutParens = normalized.replace(/\s*\([^()]*\)\s*$/, "").trim();
-  if (withoutParens && withoutParens !== normalized && validName(withoutParens)) seeds.add(withoutParens);
-  for (const seed of [...seeds]) {
-    const stripped = seed.replace(/\.(?:local|lan|home\.arpa)\.?$/i, "").trim();
-    if (stripped && stripped !== seed && validName(stripped)) seeds.add(stripped);
-  }
-  const results = new Set<string>();
+function expandDeviceVariants(raw: string) {
+  const norm = raw.normalize("NFKC").trim();
+  if (!validName(norm)) return [];
+  const seeds = new Set<string>([norm]);
+  const add = (s: string | undefined) => { if (s && validName(s)) seeds.add(s); };
+  add(/^Local\s*\(([^()]+)\)$/i.exec(norm)?.[1]?.trim());
+  add(norm.replace(/\s*\([^()]*\)\s*$/, "").trim());
+  for (const s of [...seeds]) add(s.replace(/\.(?:local|lan|home\.arpa)\.?$/i, "").trim());
+  const out = new Set<string>();
   for (const seed of seeds) {
-    results.add(seed);
+    out.add(seed);
     if (/^[A-Za-z0-9._\-\s]+$/.test(seed)) {
-      const spaced = seed.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
-      if (spaced.length >= 3 && validName(spaced)) {
-        results.add(spaced);
-        const hyphenated = spaced.replace(/\s+/g, "-");
-        if (hyphenated !== spaced && validName(hyphenated)) results.add(hyphenated);
+      const sp = seed.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+      if (sp.length >= 3 && validName(sp)) {
+        out.add(sp);
+        const hy = sp.replace(/\s+/g, "-");
+        if (validName(hy)) out.add(hy);
       }
-      const compact = seed.replace(/[\s_-]+/g, "");
-      if (compact.length >= 3 && validName(compact)) results.add(compact);
+      const joined = seed.replace(/[\s_-]+/g, "");
+      if (joined.length >= 3 && validName(joined)) out.add(joined);
     }
-    for (const model of DEVICE_MODEL_PATTERNS) {
-      if (model.pattern.test(seed)) {
-        for (const variant of model.variants) results.add(variant);
-      }
-    }
+    for (const [re, vars] of DEVICE_MODELS) if (re.test(seed)) for (const v of vars) out.add(v);
   }
-  return [...results];
+  return [...out];
 }
 
-function matchedModelVariants(raw: string): Set<string> {
-  const found = new Set<string>();
-  const normalized = raw.normalize("NFKC").trim();
-  if (!validName(normalized)) return found;
-  for (const model of DEVICE_MODEL_PATTERNS) {
-    if (model.pattern.test(normalized)) {
-      for (const variant of model.variants) found.add(canonical(variant));
-    }
-  }
-  return found;
-}
-
-function deviceAliases(envs: readonly EnvNodeDescriptor[]): Alias[] {
-  const aliases = new Map<string, Alias>();
-  const primaryKeys = new Set<string>();
-  const register = (name: string, deviceId: string, primary: boolean) => {
+function deviceAliases(envs: readonly P.EnvNodeDescriptor[]): Alias[] {
+  const map = new Map<string, Alias>(), primaryKeys = new Set<string>();
+  const reg = (name: string, id: string, primary: boolean, local: boolean) => {
     if (!validName(name)) return;
     const key = canonical(name);
-    if (!primary && primaryKeys.has(key)) return;
-    const alias = aliases.get(key) ?? { text: name.normalize("NFKC"), ids: [] };
-    if (!alias.ids.includes(deviceId)) alias.ids.push(deviceId);
-    aliases.set(key, alias);
+    if ((local && key === "local") || (!primary && primaryKeys.has(key))) return;
+    const a = map.get(key) ?? { text: name.normalize("NFKC"), ids: [] };
+    if (!a.ids.includes(id)) a.ids.push(id);
+    map.set(key, a);
     if (primary) primaryKeys.add(key);
   };
-  // Pass 1: Explicit device names, hostnames, IDs, and Hub aliases always take precedence.
-  for (const device of envs) {
-    const isHubLocal = device.kind === "local" || device.id === "local";
-    const rawNames: string[] = [];
-    if (device.name && !(isHubLocal && canonical(device.name) === "local")) rawNames.push(device.name);
-    if (device.info?.hostname) rawNames.push(device.info.hostname);
-    if (device.id !== "local") rawNames.push(device.id);
-    if (isHubLocal) rawNames.push("主脑", "Hub");
-    for (const raw of rawNames) {
-      for (const variant of expandDeviceNameVariants(raw)) {
-        if (isHubLocal && canonical(variant) === "local") continue;
-        register(variant, device.id, true);
-      }
+  const explicitOf = (d: P.EnvNodeDescriptor, local: boolean) => [
+    ...(d.name && !(local && canonical(d.name) === "local") ? [d.name] : []),
+    ...(d.info?.hostname ? [d.info.hostname] : []),
+  ];
+  for (const d of envs) {
+    const local = d.kind === "local" || d.id === "local";
+    for (const raw of [...explicitOf(d, local), ...(d.id !== "local" ? [d.id] : []), ...(local ? ["主脑", "Hub"] : [])]) {
+      for (const v of expandDeviceVariants(raw)) reg(v, d.id, true, local);
     }
   }
-  // Pass 2: Hardware model fallback aliases fill gaps when a device has a custom or mistyped hostname,
-  // without overriding or polluting aliases already claimed by an explicitly named device.
-  for (const device of envs) {
-    if (!device.info?.model) continue;
-    const isHubLocal = device.kind === "local" || device.id === "local";
-    const explicitSeeds: string[] = [];
-    if (device.name && !(isHubLocal && canonical(device.name) === "local")) explicitSeeds.push(device.name);
-    if (device.info.hostname) explicitSeeds.push(device.info.hostname);
-    const explicitFamilies = new Set<string>();
-    for (const seed of explicitSeeds) {
-      for (const variant of matchedModelVariants(seed)) explicitFamilies.add(variant);
-    }
-    const modelFamilies = matchedModelVariants(device.info.model);
-    const conflictsWithExplicitName =
-      explicitFamilies.size > 0 &&
-      modelFamilies.size > 0 &&
-      ![...modelFamilies].some((variant) => explicitFamilies.has(variant));
-    if (conflictsWithExplicitName) continue;
-    for (const variant of expandDeviceNameVariants(device.info.model)) {
-      if (isHubLocal && canonical(variant) === "local") continue;
-      register(variant, device.id, false);
-    }
+  for (const d of envs) {
+    if (!d.info?.model) continue;
+    const local = d.kind === "local" || d.id === "local";
+    const expFam = new Set(explicitOf(d, local).flatMap((s) => [...modelVariants(s)])), modFam = modelVariants(d.info.model);
+    if (expFam.size && modFam.size && ![...modFam].some((v) => expFam.has(v))) continue;
+    for (const v of expandDeviceVariants(d.info.model)) reg(v, d.id, false, local);
   }
-  return [...aliases.values()].sort((a, b) => b.text.length - a.text.length);
+  return [...map.values()].sort((a, b) => b.text.length - a.text.length);
 }
 
-/** Match explicit device placement in the original message, including overlapping device names. */
-export function namedDispatchDevices(text: string | undefined, envs: readonly EnvNodeDescriptor[]): string[][] {
+function namesIn(text: string, names: readonly Alias[]) {
+  const hits: Array<{ alias: Alias; start: number; end: number; at: boolean }> = [];
+  const overlaps = (s: number, e: number) => hits.some((m) => s < m.end && e > m.start);
+  for (const alias of names) {
+    for (const m of text.matchAll(new RegExp(escaped(alias.text).replace(/\s+/g, "\\s+"), "giu"))) {
+      const start = m.index, end = start + m[0].length;
+      if (/[A-Za-z0-9_-]/.test(alias.text[0]!) && /[A-Za-z0-9_-]/.test(text[start - 1] ?? "")) continue;
+      if (/[A-Za-z0-9_-]/.test(alias.text.at(-1)!) && /[A-Za-z0-9_-]/.test(text[end] ?? "")) continue;
+      if (!overlaps(start, end)) hits.push({ alias, start, end, at: text[start - 1] === "@" });
+    }
+  }
+  for (const m of text.matchAll(/(?:让|使用|用|交给|交由|指派给?|委派给?|换成|换用|改成)\s*([\p{L}\p{N}][\p{L}\p{N}_-]{0,63}?(?:\s+Agent|智能体))/giu)) {
+    const name = m[1]!, start = m.index + m[0].indexOf(name), end = start + name.length;
+    if (!/^(?:新的|一个|某个|现有|另一个|your|new|an?|the)\s*(?:Agent|智能体)$/i.test(name) && !overlaps(start, end)) {
+      hits.push({ alias: { text: name, ids: [] }, start, end, at: false });
+    }
+  }
+  for (const m of text.matchAll(/@([\p{L}\p{N}][\p{L}\p{N}_.:-]{0,79})/gu)) {
+    const start = m.index + 1, end = start + m[1]!.length;
+    if (!overlaps(start, end)) hits.push({ alias: { text: m[1]!, ids: [] }, start, end, at: true });
+  }
+  return hits.sort((a, b) => a.start - b.start);
+}
+
+export function namedDispatchDevices(text: string | undefined, envs: readonly P.EnvNodeDescriptor[]): string[][] {
   if (!text) return [];
   const names = deviceAliases(envs);
   if (!names.length) return [];
-  const source = unquotedText(text.normalize("NFKC"), names);
-  const targets = namesIn(source, names).filter(({ alias, start, end }) => {
-    const clause = source.slice(0, start).split(/[。.!！？?；;，,\n]/).at(-1)!;
-    const after = source.slice(end);
-    if (alias.ids.length === 0) return false;
-    if (/(?:不要|别|不用|无需|不必|不能|不得|禁止|避免|不是|除了|例如|假设|如果|假如)|\b(?:not|never|avoid|without|except|instead\s+of|if|example)\b/i.test(clause)) {
-      return false;
-    }
-    if (/^\s*(?:(?:本机|本地|上|里|中)\s*)?(?:请勿|请不要|不要|别|不用|无需|禁止|避免|do not\b|don't\b|must not\b)/i.test(after)) {
-      return false;
-    }
-    const precededByPreposition =
-      /(?:在|到|去|用|通过|让|交给|给|把|将|对|向|从)\s*(?:设备\s*)?$|\b(?:on|using|to|use|in|at|for|from|of)\s+(?:(?:my|your|the)\s+)?$/i.test(clause);
-    const precededByAction =
-      /(?:检查|查看|看看|看下|看一看|排查|确认|检测|查询|查一下|查下|修改|更改|调整|配置|设置|更新|安装|卸载|删除|删掉|清理|清除|移除|启动|停止|重启|关闭|打开|操作|运行|执行|测试|登录|连接|同步|备份)(?:一下|下|看看)?\s*(?:设备\s*)?$/i.test(clause) ||
-      /\b(?:check|inspect|verify|configure|config|update|edit|modify|change|install|uninstall|remove|delete|clean|restart|reboot|start|stop|run|test|access|open|sync)\s+(?:(?:if|whether)\s+)?(?:(?:my|your|the)\s+)?$/i.test(clause);
-    const followedByDeviceScope =
-      /^\s*(?:本机|本地|电脑|机器|主机|主脑|节点|设备|终端|系统|环境|桌面|目录|文件|端口|服务|配置|设置|上|里|中|的)/.test(after) ||
-      /^(?:['’]s\b|\s+(?:local|machine|host|computer|device|config|settings|system|environment|files?|directories?|folders?)\b)/i.test(after);
-    return precededByPreposition || precededByAction || followedByDeviceScope;
-  });
-  return targets.map(({ alias }) => alias.ids);
-}
-function namesIn(text: string, names: readonly Alias[]): Array<{ alias: Alias; start: number; end: number; at: boolean }> {
-  const matches: Array<{ alias: Alias; start: number; end: number; at: boolean }> = [];
-  for (const alias of names) {
-    const expression = new RegExp(escaped(alias.text).replace(/\s+/g, "\\s+"), "giu");
-    for (const match of text.matchAll(expression)) {
-      const start = match.index; const end = start + match[0].length;
-      if (/[A-Za-z0-9_-]/.test(alias.text[0]!) && /[A-Za-z0-9_-]/.test(text[start - 1] ?? "")) continue;
-      if (/[A-Za-z0-9_-]/.test(alias.text.at(-1)!) && /[A-Za-z0-9_-]/.test(text[end] ?? "")) continue;
-      if (matches.some(item => start < item.end && end > item.start)) continue;
-      matches.push({ alias, start, end, at: text[start - 1] === "@" });
-    }
-  }
-  for (const match of text.matchAll(/(?:让|使用|用|交给|交由|指派给?|委派给?|换成|换用|改成)\s*([\p{L}\p{N}][\p{L}\p{N}_-]{0,63}?(?:\s+Agent|智能体))/giu)) {
-    const name = match[1]!; const start = match.index + match[0].indexOf(name); const end = start + name.length;
-    if (/^(?:新的|一个|某个|现有|另一个|your|new|an?|the)\s*(?:Agent|智能体)$/i.test(name)) continue;
-    if (!matches.some(item => start < item.end && end > item.start)) matches.push({ alias: { text: name, ids: [] }, start, end, at: false });
-  }
-  for (const match of text.matchAll(/@([\p{L}\p{N}][\p{L}\p{N}_.:-]{0,79})/gu)) {
-    const start = match.index + 1; const end = start + match[1]!.length;
-    if (!matches.some(item => start < item.end && end > item.start)) matches.push({ alias: { text: match[1]!, ids: [] }, start, end, at: true });
-  }
-  return matches.sort((a, b) => a.start - b.start);
+  const src = unquotedText(text.normalize("NFKC"), names);
+  return namesIn(src, names)
+    .filter(({ alias, start, end }) => {
+      if (!alias.ids.length) return false;
+      const clause = src.slice(0, start).split(/[。.!！？?；;，,\n]/).at(-1)!, after = src.slice(end);
+      if (/(?:不要|别|不用|无需|不必|不能|不得|禁止|避免|不是|除了|例如|假设|如果|假如)|\b(?:not|never|avoid|without|except|instead\s+of|if|example)\b/i.test(clause)) return false;
+      if (/^\s*(?:(?:本机|本地|上|里|中)\s*)?(?:请勿|请不要|不要|别|不用|无需|禁止|避免|do not\b|don't\b|must not\b)/i.test(after)) return false;
+      return (
+        /(?:在|到|去|用|通过|让|交给|给|把|将|对|向|从)\s*(?:设备\s*)?$|\b(?:on|using|to|use|in|at|for|from|of)\s+(?:(?:my|your|the)\s+)?$/i.test(clause) ||
+        /(?:检查|查看|看看|看下|看一看|排查|确认|检测|查询|查一下|查下|修改|更改|调整|配置|设置|更新|安装|卸载|删除|删掉|清理|清除|移除|启动|停止|重启|关闭|打开|操作|运行|执行|测试|登录|连接|同步|备份)(?:一下|下|看看)?\s*(?:设备\s*)?$/i.test(clause) ||
+        /\b(?:check|inspect|verify|configure|config|update|edit|modify|change|install|uninstall|remove|delete|clean|restart|reboot|start|stop|run|test|access|open|sync)\s+(?:(?:if|whether)\s+)?(?:(?:my|your|the)\s+)?$/i.test(clause) ||
+        /^\s*(?:本机|本地|电脑|机器|主机|主脑|节点|设备|终端|系统|环境|桌面|目录|文件|端口|服务|配置|设置|上|里|中|的)/.test(after) ||
+        /^(?:['’]s\b|\s+(?:local|machine|host|computer|device|config|settings|system|environment|files?|directories?|folders?)\b)/i.test(after)
+      );
+    })
+    .map(({ alias }) => alias.ids);
 }
 
-/** This deliberately recognizes explicit assignment syntax, not a task classifier or model-generated intent. */
 export function extractAgentDispatchIntent(
-  text: string,
-  roles: Roles,
-  envs: readonly EnvNodeDescriptor[] = [],
-  externalClients?: ExternalClients,
-): AgentDispatchIntent | undefined {
+  text: string, roles: Roles, envs: readonly P.EnvNodeDescriptor[] = [], clients?: Clients,
+): P.AgentDispatchIntent | undefined {
   if (typeof text !== "string" || !text.trim()) return undefined;
-  const names = aliases(roles, externalClients); const source = unquotedText(text.normalize("NFKC"), names);
-  const targets: AgentRoutingTarget[] = [];
-  for (const match of namesIn(source, names)) {
-    const prefix = source.slice(0, match.start);
-    const sentenceStart = Math.max(...[..."。.!！？?；;\n"].map(mark => prefix.lastIndexOf(mark) + 1));
-    const sentenceEnd = source.slice(match.end).search(/[。.!！？?；;\n]/);
-    const sentence = source.slice(sentenceStart, sentenceEnd < 0 ? undefined : match.end + sentenceEnd);
-    const before = source.slice(sentenceStart, match.start);
-    const after = source.slice(match.end, sentenceEnd < 0 ? undefined : match.end + sentenceEnd);
+  const names = aliases(roles, clients), src = unquotedText(text.normalize("NFKC"), names), devPool = deviceAliases(envs);
+  const targets: P.AgentRoutingTarget[] = [];
+
+  for (const hit of namesIn(src, names)) {
+    const pfx = src.slice(0, hit.start);
+    const sStart = Math.max(...[..."。.!！？?；;\n"].map((m) => pfx.lastIndexOf(m) + 1));
+    const sEndRel = src.slice(hit.end).search(/[。.!！？?；;\n]/), sEnd = sEndRel < 0 ? undefined : hit.end + sEndRel;
+    const sentence = src.slice(sStart, sEnd), before = src.slice(sStart, hit.start), after = src.slice(hit.end, sEnd);
     const clause = before.split(/[,，]|(?:而是|但是|改用|转用|instead)/i).at(-1)!;
-    const requestClause = clause.replace(/能不能|可不可以|是否可以|是否能|能否|可否/g, "");
-    if (/(?:不要|别|不用|无需|不必|不能|不得|不想|不让|不是|不一定|不打算|未批准|不批准|不同意|请勿|禁止|避免|不(?:再)?(?:使用|用|让|交给|交由|指派|委派|换成|换用|改成))|\b(?:not|never|avoid|without|neither|don't)\b/i.test(requestClause)) continue;
-    if (/(?:介绍|讲解|解释|比较|对比|区别|使用方法|如何使用|怎么使用|怎么用|如何用|怎么让|如何让|假设|如果|假如|是否|你觉得|翻译|改写|复述|转述|写道|写着|提到|看到|引用|原话|据说|说过|他说|文档中|示例|例如|配置|连接|安装|接入|讨论(?:一下|是否|如何|怎么|让|用))|\b(?:introduce|explain|compare|comparison|difference|whether|suppose|how|why|when|tutorial|example|translate|quote|mentioned|says)\b/i.test(requestClause)) continue;
+    const req = clause.replace(/能不能|可不可以|是否可以|是否能|能否|可否/g, "");
+    if (/(?:不要|别|不用|无需|不必|不能|不得|不想|不让|不是|不一定|不打算|未批准|不批准|不同意|请勿|禁止|避免|不(?:再)?(?:使用|用|让|交给|交由|指派|委派|换成|换用|改成))|\b(?:not|never|avoid|without|neither|don't)\b/i.test(req)) continue;
+    if (/(?:介绍|讲解|解释|比较|对比|区别|使用方法|如何使用|怎么使用|怎么用|如何用|怎么让|如何让|假设|如果|假如|是否|你觉得|翻译|改写|复述|转述|写道|写着|提到|看到|引用|原话|据说|说过|他说|文档中|示例|例如|配置|连接|安装|接入|讨论(?:一下|是否|如何|怎么|让|用))|\b(?:introduce|explain|compare|comparison|difference|whether|suppose|how|why|when|tutorial|example|translate|quote|mentioned|says)\b/i.test(req)) continue;
     if (/(?:哪个好|哪个更|更好用|有什么区别|会怎样|怎么样)|\b(?:which\s+(?:one\s+)?(?:is|would)|better\s+than)\b/i.test(sentence)) continue;
     if (/^\s*(?:模型|API\b|接口|SDK\b|model\b|pagination\b|pointer\b|position\b|style\b|分页|指针|光标|游标|的\s*(?:模型|API\b|接口|SDK\b|model\b|教程|介绍|说明|配置))|^\s*(?:了(?:吗|么|没)|用过)/i.test(after)) continue;
-    const verbs = [...before.matchAll(/让|叫|请|使用|用|交给|交由|交予|换成|换用|改成|指派(?:给)?|委派(?:给)?|派给|指定(?:给)?|\b(?:use|using|ask|have|let|assign|delegate|send|hand)\b/gi)];
-    const verb = verbs.at(-1);
+
+    const verb = [...before.matchAll(/让|叫|请|使用|用|交给|交由|交予|换成|换用|改成|指派(?:给)?|委派(?:给)?|派给|指定(?:给)?|\b(?:use|using|ask|have|let|assign|delegate|send|hand)\b/gi)].at(-1);
     const between = verb ? before.slice(verb.index + verb[0].length) : "";
     if (verb && /^(?:请|ask|have|let)$/i.test(verb[0])) {
-      let directNames = between;
-      for (const alias of names) directNames = directNames.replace(new RegExp(escaped(alias.text), "giu"), " ");
-      if (directNames.replace(/\b(?:and|or|the|my|your|local)\b|[\s@、,，:：]|以及|和|与|或/gi, "")) continue;
+      let dn = between;
+      for (const a of names) dn = dn.replace(new RegExp(escaped(a.text), "giu"), " ");
+      if (dn.replace(/\b(?:and|or|the|my|your|local)\b|[\s@、,，:：]|以及|和|与|或/gi, "")) continue;
     }
     const direct = !before.replace(/[@\s,，:：]/g, "") && /^(?:\s*[,，:：]?\s*)(?:帮我|请|负责|来|修复|实现|检查|审查|写|做|fix\b|please\b|review\b|implement\b)/i.test(after);
-    const isKnownTarget =
-      match.alias.ids.length > 0 ||
-      Boolean(match.alias.kind) ||
-      Boolean(match.alias.internal) ||
-      Boolean(match.at && (ownRole(roles, match.alias.text) || resolveRoleOrDirectClient(match.alias.text, roles, externalClients)));
-    if (!isKnownTarget) {
-      if (!hasExplicitUnknownAtIntent({ before, after, between, hasVerb: Boolean(verb) })) continue;
-    } else if (!match.at && !direct && (!verb || between.length > 120 || /(?:介绍|解释|比较|对比)|\b(?:explain|compare)\b/i.test(between))) {
-      continue;
-    }
-    if (!/[A-Za-z0-9_-]/.test(match.alias.text.at(-1)!) && /^[\p{L}]/u.test(after) && !/^(?:在|于|从|到|来|去|帮|负责|写|修|做|检|审|查|设|研|调|实|开|处|排|测|接|协|完|跑|执|和|与|或|以及)/.test(after)) continue;
-    const devicePrefix = clause || before.slice(-120);
-    const devicePool = deviceAliases(envs);
-    const matchedDeviceIds = new Set<string>();
-    for (const item of namesIn(devicePrefix, devicePool)) {
-      for (const id of item.alias.ids) matchedDeviceIds.add(id);
-    }
-    const namedEnv = matchedDeviceIds.size === 1 ? [...matchedDeviceIds][0] : undefined;
-    let ids = match.alias.ids;
-    if (match.alias.internal) {
-      const internalRoles = Object.values(roles).filter((role) => !role.external);
-      const preferred =
-        (ownRole(roles, "coder") && !ownRole(roles, "coder")!.external && ownRole(roles, "coder")!.enabled !== false ? "coder" : undefined) ??
-        internalRoles.find((role) => role.enabled !== false)?.id ??
-        internalRoles[0]?.id;
-      ids = preferred ? [preferred] : [];
-    } else if (match.at && ownRole(roles, match.alias.text)) {
-      ids = [match.alias.text];
-    } else if (match.at && resolveRoleOrDirectClient(match.alias.text, roles, externalClients)) {
-      ids = [match.alias.text];
-    } else if (match.alias.kind) {
-      ids = Object.values(roles).filter(role => role.external?.kind === match.alias.kind).map(role => role.id);
-      if (namedEnv) ids = ids.filter(id => roles[id]?.external?.envId === namedEnv);
-      if (ids.length === 0 && externalClients) {
-        const matchingClients = Object.values(externalClients)
-          .filter(client => client.kind === match.alias.kind && (!namedEnv || client.envId === namedEnv));
-        ids = matchingClients.map(client => directExternalClientRoleId(client.id));
-      }
+    const atMatched = Boolean(hit.at && (ownRole(roles, hit.alias.text) || resolveRoleOrDirectClient(hit.alias.text, roles, clients)));
+    const isKnown = hit.alias.ids.length > 0 || Boolean(hit.alias.kind) || Boolean(hit.alias.internal) || atMatched;
+    if (!isKnown) { if (!hasUnknownAtIntent(before, after, between, Boolean(verb))) continue; }
+    else if (!hit.at && !direct && (!verb || between.length > 120 || /(?:介绍|解释|比较|对比)|\b(?:explain|compare)\b/i.test(between))) continue;
+    if (!/[A-Za-z0-9_-]/.test(hit.alias.text.at(-1)!) && /^[\p{L}]/u.test(after) && !/^(?:在|于|从|到|来|去|帮|负责|写|修|做|检|审|查|设|研|调|实|开|处|排|测|接|协|完|跑|执|和|与|或|以及)/.test(after)) continue;
+
+    const devIds = new Set(namesIn(clause || before.slice(-120), devPool).flatMap((m) => m.alias.ids));
+    const namedEnv = devIds.size === 1 ? [...devIds][0] : undefined;
+    let ids = hit.alias.ids;
+    if (hit.alias.internal) {
+      const ints = Object.values(roles).filter((r) => !r.external), coder = ownRole(roles, "coder");
+      const pref = (coder && !coder.external && coder.enabled !== false ? "coder" : undefined) ?? ints.find((r) => r.enabled !== false)?.id ?? ints[0]?.id;
+      ids = pref ? [pref] : [];
+    } else if (atMatched) ids = [hit.alias.text];
+    else if (hit.alias.kind) {
+      ids = Object.values(roles).filter((r) => r.external?.kind === hit.alias.kind && (!namedEnv || r.external?.envId === namedEnv)).map((r) => r.id);
+      if (!ids.length && clients) ids = Object.values(clients).filter((c) => c.kind === hit.alias.kind && (!namedEnv || c.envId === namedEnv)).map((c) => P.directExternalClientRoleId(c.id));
     } else if (namedEnv && ids.length > 1) {
       ids = ids.filter((id) => {
-        const resolved = resolveRoleOrDirectClient(id, roles, externalClients);
-        return !resolved?.external || resolved.external.envId === namedEnv;
+        const r = resolveRoleOrDirectClient(id, roles, clients);
+        return !r?.external || r.external.envId === namedEnv;
       });
     }
-    const target: AgentRoutingTarget = {
-      name: match.alias.text,
-      ...(match.alias.internal ? { internal: true } : {}),
-      ...(ids.length === 1 ? { agentId: ids[0] } : {}),
-      ...(match.alias.kind ? { kind: match.alias.kind } : {}),
-      ...(namedEnv ? { envId: namedEnv } : {}),
-    };
-    const keyFor = (item: AgentRoutingTarget) => `${item.internal ? "internal" : item.agentId ? `id:${item.agentId}` : `${item.kind ?? "name"}:${canonical(item.name)}`}:${item.envId ?? ""}`;
-    if (!targets.some(item => keyFor(item) === keyFor(target))) {
+
+    const target: P.AgentRoutingTarget = compact({
+      name: hit.alias.text, internal: hit.alias.internal ? true : undefined,
+      agentId: ids.length === 1 ? ids[0] : undefined, kind: hit.alias.kind, envId: namedEnv,
+    });
+    const keyOf = (t: P.AgentRoutingTarget) => `${t.internal ? "internal" : t.agentId ? `id:${t.agentId}` : `${t.kind ?? "name"}:${canonical(t.name)}`}:${t.envId ?? ""}`;
+    if (!targets.some((t) => keyOf(t) === keyOf(target))) {
       if (targets.length >= 16) fail("agent_intent_too_many_targets", "一次最多点名 16 个智能体，请缩小本次任务范围。", 400);
       targets.push(target);
     }
@@ -433,245 +404,166 @@ export function extractAgentDispatchIntent(
   return targets.length ? { version: 1, targets } : undefined;
 }
 
-export interface ResolveAgentDispatchInput {
-  roles: Roles;
-  externalClients?: ExternalClients;
-  language?: KuloLanguage;
-  intent?: AgentDispatchIntent;
-  inheritedAssignment?: AgentAssignment;
-  relaySettledReady?: boolean;
-  workspaceMode?: "staged" | "direct" | "read_only";
-  requestedRole?: string;
-  taskKind?: AgentTaskKind;
-  projectId?: string;
-  envId?: string;
-  trustedManual?: boolean;
-}
-export interface ResolvedAgentDispatch {
-  role: string;
-  taskKind?: AgentTaskKind;
-  source: "explicit" | "default" | "orchestrator" | "manual" | "legacy";
-  requestedName?: string;
-  readOnly: boolean;
-}
-function requested(
-  roles: Roles,
-  externalClients: ExternalClients | undefined,
-  value: string | undefined,
-  language?: KuloLanguage,
-): RolePreset | undefined {
-  if (!value?.trim()) return undefined;
-  const id = value.trim();
-  return (
-    resolveRoleOrDirectClient(id, roles, externalClients, language) ??
-    (Object.hasOwn(LEGACY_ROLE_ALIASES, id) ? ownRole(roles, LEGACY_ROLE_ALIASES[id]!) : undefined)
+function isValidIntent(value: unknown, strict: boolean): value is P.AgentDispatchIntent {
+  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.targets) || value.targets.length > 16 || (strict && !value.targets.length)) return false;
+  const okStr = (v: unknown, max: number) => (strict ? validName(v, max) : typeof v === "string" && Boolean(v.trim()) && v.length <= max);
+  return !value.targets.some((t) =>
+    !isRecord(t) || !okStr(t.name, 200) || (t.agentId !== undefined && !okStr(t.agentId, 200)) ||
+    (t.envId !== undefined && !okStr(t.envId, strict ? 200 : 256)) ||
+    (t.kind !== undefined && !(P.EXTERNAL_AGENT_KINDS as readonly unknown[]).includes(t.kind)) ||
+    (strict && t.internal !== undefined && typeof t.internal !== "boolean"),
   );
 }
-function directClientCandidates(
-  externalClients: ExternalClients | undefined,
-  target: AgentRoutingTarget,
-  scope: string | undefined,
-  language?: KuloLanguage,
-): RolePreset[] {
-  if (!externalClients) return [];
-  const all = Object.values(externalClients).filter(client => !scope || client.envId === scope);
-  const matching = target.kind
-    ? all.filter(client => client.kind === target.kind)
-    : all.filter(client => {
-        const virtualId = directExternalClientRoleId(client.id);
-        const nameKey = canonical(target.name);
-        return (
-          canonical(virtualId) === nameKey ||
-          canonical(client.id) === nameKey ||
-          (client.kind === "acp" && (
-            (client.label && canonical(client.label) === nameKey) ||
-            (client.agentRef && canonical(client.agentRef) === nameKey)
-          ))
-        );
-      });
-  return matching.map(client => synthesizeDirectClientRole(client, language));
-}
-function targetCandidates(
-  roles: Roles,
-  externalClients: ExternalClients | undefined,
-  target: AgentRoutingTarget,
-  envId?: string,
-  language?: KuloLanguage,
-): RolePreset[] {
+
+function targetCandidates(roles: Roles, clients: Clients | undefined, target: P.AgentRoutingTarget, envId?: string, lang?: P.KuloLanguage): P.RolePreset[] {
   if (target.internal) {
-    const internalRoles = Object.values(roles).filter(role => !role.external);
-    const enabledInternal = internalRoles.filter(role => role.enabled !== false);
-    return enabledInternal.length ? enabledInternal : internalRoles;
+    const ints = Object.values(roles).filter((r) => !r.external), en = ints.filter((r) => r.enabled !== false);
+    return en.length ? en : ints;
   }
   if (target.agentId) {
-    const role = resolveRoleOrDirectClient(target.agentId, roles, externalClients, language);
-    return role ? [role] : [];
+    const r = resolveRoleOrDirectClient(target.agentId, roles, clients, lang);
+    return r ? [r] : [];
   }
-  const scope = target.envId ?? envId;
-  const candidates = target.kind ? Object.values(roles).filter(role => role.external?.kind === target.kind) :
-    Object.values(roles).filter(role => canonical(role.id) === canonical(target.name) || canonical(role.label) === canonical(target.name));
-  const scoped = candidates.filter(role => !scope || !role.external || role.external.envId === scope);
-  if (scoped.length > 0) return scoped;
-  return directClientCandidates(externalClients, target, scope, language);
-}
-function result(role: RolePreset, source: ResolvedAgentDispatch["source"], taskKind?: AgentTaskKind, requestedName?: string, readOnlyFloor = false): ResolvedAgentDispatch {
-  return { role: role.id, source, ...(taskKind ? { taskKind } : {}), ...(requestedName ? { requestedName } : {}), readOnly: Boolean(role.readOnly || readOnlyFloor) };
+  const scope = target.envId ?? envId, key = canonical(target.name);
+  const matching = target.kind
+    ? Object.values(roles).filter((r) => r.external?.kind === target.kind)
+    : Object.values(roles).filter((r) => canonical(r.id) === key || canonical(r.label) === key);
+  const scoped = matching.filter((r) => !scope || !r.external || r.external.envId === scope);
+  if (scoped.length || !clients) return scoped;
+  return Object.values(clients)
+    .filter((c) => (!scope || c.envId === scope) && (target.kind
+      ? c.kind === target.kind
+      : canonical(P.directExternalClientRoleId(c.id)) === key || canonical(c.id) === key ||
+        (c.kind === "acp" && (Boolean(c.label && canonical(c.label) === key) || Boolean(c.agentRef && canonical(c.agentRef) === key)))))
+    .map((c) => synthesizeDirectClientRole(c, lang));
 }
 
-export function resolveAgentDispatch(input: ResolveAgentDispatchInput): ResolvedAgentDispatch {
-  const { roles, externalClients, language } = input;
-  const requestedPreset = requested(roles, externalClients, input.requestedRole, language);
-  const requestedKind = requestedPreset && !requestedPreset.external ? BUILTIN_TASK_KINDS[requestedPreset.id] : undefined;
-  const finish = (role: RolePreset, source: ResolvedAgentDispatch["source"], taskKind?: AgentTaskKind, name?: string) => result(role, source, taskKind, name, Boolean(requestedPreset?.readOnly));
-  if (input.taskKind !== undefined && !(AGENT_TASK_KINDS as readonly string[]).includes(input.taskKind)) fail("invalid_agent_task_kind", "智能体任务类型无效。", 400);
-  if (input.intent !== undefined && (input.intent.version !== 1 || !Array.isArray(input.intent.targets) || !input.intent.targets.length || input.intent.targets.length > 16 ||
-      input.intent.targets.some(target => !record(target) || !validName(target.name) ||
-        target.agentId !== undefined && !validName(target.agentId) || target.envId !== undefined && !validName(target.envId) || target.kind !== undefined && !(EXTERNAL_AGENT_KINDS as readonly unknown[]).includes(target.kind) || target.internal !== undefined && typeof target.internal !== "boolean"))) {
-    fail("invalid_agent_dispatch_intent", "智能体点名记录无效，请重新指定智能体。", 400);
-  }
+export function resolveAgentDispatch(input: {
+  roles: Roles; externalClients?: Clients; language?: P.KuloLanguage; intent?: P.AgentDispatchIntent;
+  inheritedAssignment?: P.AgentAssignment; relaySettledReady?: boolean; workspaceMode?: "staged" | "direct" | "read_only";
+  requestedRole?: string; taskKind?: P.AgentTaskKind; projectId?: string; envId?: string; trustedManual?: boolean;
+}): { role: string; taskKind?: P.AgentTaskKind; source: "explicit" | "default" | "orchestrator" | "manual" | "legacy"; requestedName?: string; readOnly: boolean } {
+  const { roles, externalClients: clients, language: lang } = input;
+  const reqId = input.requestedRole?.trim();
+  const req = reqId ? (resolveRoleOrDirectClient(reqId, roles, clients, lang) ?? (Object.hasOwn(P.LEGACY_ROLE_ALIASES, reqId) ? ownRole(roles, P.LEGACY_ROLE_ALIASES[reqId]!) : undefined)) : undefined;
+  const reqKind = req && !req.external ? BUILTIN_KINDS[req.id] : undefined;
+  const candsOf = (t: P.AgentRoutingTarget) => targetCandidates(roles, clients, t, input.envId, lang);
+  const finish = (r: P.RolePreset, source: "explicit" | "default" | "orchestrator" | "manual" | "legacy", taskKind?: P.AgentTaskKind, requestedName?: string) =>
+    compact({ role: r.id, source, taskKind, requestedName, readOnly: Boolean(r.readOnly || req?.readOnly) });
+
+  if (input.taskKind !== undefined && !(P.AGENT_TASK_KINDS as readonly string[]).includes(input.taskKind)) fail("invalid_agent_task_kind", "智能体任务类型无效。", 400);
+  if (input.intent !== undefined && !isValidIntent(input.intent, true)) fail("invalid_agent_dispatch_intent", "智能体点名记录无效，请重新指定智能体。", 400);
+
   if (input.intent) {
     const targets = input.intent.targets;
-    let target = targets[0]!;
-    let candidates = targetCandidates(roles, externalClients, target, input.envId, language);
+    let target = targets[0]!, cands = candsOf(target);
     if (targets.length > 1) {
-      const selected = requested(roles, externalClients, input.requestedRole, language);
-      const matches = selected ? targets.filter(item => {
-        const list = targetCandidates(roles, externalClients, item, input.envId, language);
-        if (list.some(role => role.id === selected.id)) return true;
-        if (isDirectExternalClientRoleId(selected.id) && item.kind && selected.external?.kind === item.kind) {
-          const scope = item.envId ?? input.envId;
-          return !scope || selected.external.envId === scope;
+      const hits = req ? targets.filter((it) => {
+        if (candsOf(it).some((r) => r.id === req.id)) return true;
+        if (P.isDirectExternalClientRoleId(req.id) && it.kind && req.external?.kind === it.kind) {
+          const sc = it.envId ?? input.envId;
+          return !sc || req.external.envId === sc;
         }
         return false;
       }) : [];
-      const matched = matches.find(item => targetCandidates(roles, externalClients, item, input.envId, language).length === 1) ?? matches[0];
-      if (!selected || !matched) fail("agent_selection_required", `你点名了 ${targets.map(item => item.name).join("、")}，请明确本任务交给其中哪一个智能体。`);
-      target = matched; candidates = targetCandidates(roles, externalClients, target, input.envId, language);
+      const hit = hits.find((it) => candsOf(it).length === 1) ?? hits[0];
+      if (!req || !hit) fail("agent_selection_required", `你点名了 ${targets.map((i) => i.name).join("、")}，请明确本任务交给其中哪一个智能体。`);
+      target = hit;
+      cands = candsOf(target);
     }
-    if (!candidates.length) fail("agent_not_configured", `${target.name}${target.envId ? ` 在设备 ${target.envId} 上` : ""} 尚未配置或已移除，请先连接该智能体；本任务不会改派其他智能体。`);
+    if (!cands.length) fail("agent_not_configured", `${target.name}${target.envId ? ` 在设备 ${target.envId} 上` : ""} 尚未配置或已移除，请先连接该智能体；本任务不会改派其他智能体。`);
     if (
-      requestedPreset &&
-      isDirectExternalClientRoleId(requestedPreset.id) &&
-      target.kind &&
-      requestedPreset.external?.kind === target.kind &&
-      (!target.envId || requestedPreset.external.envId === target.envId) &&
-      (!input.envId || requestedPreset.external.envId === input.envId) &&
-      candidates.every(role => role.external && (role.externalClientId ?? `${role.external.kind}:${role.external.envId}`) === requestedPreset.externalClientId)
-    ) {
-      candidates = [requestedPreset];
-    }
-    if (candidates.length > 1) {
+      req && P.isDirectExternalClientRoleId(req.id) && target.kind && req.external?.kind === target.kind &&
+      (!target.envId || req.external.envId === target.envId) && (!input.envId || req.external.envId === input.envId) &&
+      cands.every((r) => r.external && (r.externalClientId ?? `${r.external.kind}:${r.external.envId}`) === req.externalClientId)
+    ) cands = [req];
+    if (cands.length > 1) {
       if (target.internal) {
-        const chosen = (requestedPreset && !requestedPreset.external && candidates.some(role => role.id === requestedPreset.id) ? requestedPreset : undefined)
-          ?? candidates.find(role => role.id === "coder")
-          ?? candidates.find(role => role.id === "engineer")
-          ?? candidates[0]!;
-        candidates = [chosen];
+        cands = [(req && !req.external && cands.some((r) => r.id === req.id) ? req : undefined)
+          ?? cands.find((r) => r.id === "coder") ?? cands.find((r) => r.id === "engineer") ?? cands[0]!];
       } else {
-        const clientScopes = new Set(candidates.map(role => role.external ? `${role.externalClientId ?? `${role.external.kind}:${role.external.envId}`}` : `internal:${role.id}`));
-        if (clientScopes.size === 1 && requestedPreset && candidates.some(role => role.id === requestedPreset.id)) {
-          candidates = [requestedPreset];
-        }
+        const scopes = new Set(cands.map((r) => r.external ? `${r.externalClientId ?? `${r.external.kind}:${r.external.envId}`}` : `internal:${r.id}`));
+        if (scopes.size === 1 && req && cands.some((r) => r.id === req.id)) cands = [req];
       }
     }
-    if (candidates.length !== 1) fail("agent_selection_ambiguous", `${target.name} 对应多个已配置智能体（${candidates.map(display).join("、")}），请指定具体名称或设备。`);
-    const selected = candidates[0]!;
-    if (target.envId && selected.external && selected.external.envId !== target.envId) fail("agent_device_conflict", `${display(selected)} 绑定设备 ${selected.external.envId}，与点名设备 ${target.envId} 不一致。`);
-    if ((target.internal || INTERNAL_ALIASES.some(name => canonical(name) === canonical(target.name))) && selected.external) fail("agent_not_configured", "内置 Worker 未配置为内置智能体，请检查开发者角色。");
-    return finish(selected, "explicit", input.taskKind ?? requestedKind ?? (!selected.external ? BUILTIN_TASK_KINDS[selected.id] : undefined), target.name);
+    if (cands.length !== 1) fail("agent_selection_ambiguous", `${target.name} 对应多个已配置智能体（${cands.map(display).join("、")}），请指定具体名称或设备。`);
+    const sel = cands[0]!;
+    if (target.envId && sel.external && sel.external.envId !== target.envId) fail("agent_device_conflict", `${display(sel)} 绑定设备 ${sel.external.envId}，与点名设备 ${target.envId} 不一致。`);
+    if ((target.internal || INTERNAL_ALIASES.some((n) => canonical(n) === canonical(target.name))) && sel.external) fail("agent_not_configured", "内置 Worker 未配置为内置智能体，请检查开发者角色。");
+    return finish(sel, "explicit", input.taskKind ?? reqKind ?? (!sel.external ? BUILTIN_KINDS[sel.id] : undefined), target.name);
   }
-  if (input.inheritedAssignment && (input.inheritedAssignment.source === "explicit" || input.inheritedAssignment.source === "manual")) {
-    const inherited = input.inheritedAssignment;
-    const allowPostReadyVerification = Boolean(
-      input.relaySettledReady &&
-      requestedPreset &&
-      requestedPreset.id !== inherited.agentId &&
-      requestedPreset.id !== "coder" &&
-      requestedPreset.id !== "engineer" &&
-      (requestedPreset.readOnly || input.workspaceMode === "read_only"),
-    );
-    if (!allowPostReadyVerification) {
-      const selected = resolveRoleOrDirectClient(inherited.agentId, roles, externalClients, language);
-      if (!selected) fail("agent_not_configured", `${inherited.requestedName ?? inherited.agentId} 的原任务绑定已移除，请重新指定智能体；不会自动改派。`);
-      return finish(selected, inherited.source, input.taskKind ?? inherited.taskKind, inherited.requestedName);
+
+  const inh = input.inheritedAssignment;
+  if (inh && (inh.source === "explicit" || inh.source === "manual")) {
+    const postReady = Boolean(input.relaySettledReady && req && req.id !== inh.agentId && req.id !== "coder" && req.id !== "engineer" && (req.readOnly || input.workspaceMode === "read_only"));
+    if (!postReady) {
+      const sel = resolveRoleOrDirectClient(inh.agentId, roles, clients, lang);
+      if (!sel) fail("agent_not_configured", `${inh.requestedName ?? inh.agentId} 的原任务绑定已移除，请重新指定智能体；不会自动改派。`);
+      return finish(sel, inh.source, input.taskKind ?? inh.taskKind, inh.requestedName);
     }
   }
-  const selected = requestedPreset;
-  if (input.requestedRole?.trim() && !selected) fail("agent_not_configured", `${input.requestedRole.trim()} 未配置，不能创建无角色定义的 Worker。`);
-  const taskKind = input.taskKind ?? requestedKind;
-  if (input.trustedManual && selected) return finish(selected, "manual", taskKind);
-  if (selected && isDirectExternalClientRoleId(selected.id)) {
-    fail("direct_client_explicit_only", "第三方 Agent 默认配置仅在用户显式指定时直接调用，或在智能体设置中绑定到具体智能体角色。");
-  }
-  const defaults = Object.values(roles).map(role => ({ role, policy: normalizeAgentDispatchPolicy(role.dispatchPolicy) })).filter(({ role, policy }) => policy &&
-    (!input.envId || !role.external || role.external.envId === input.envId) && (!policy.projectIds || Boolean(input.projectId && policy.projectIds.includes(input.projectId))));
+
+  if (reqId && !req) fail("agent_not_configured", `${reqId} 未配置，不能创建无角色定义的 Worker。`);
+  const taskKind = input.taskKind ?? reqKind;
+  if (input.trustedManual && req) return finish(req, "manual", taskKind);
+  if (req && P.isDirectExternalClientRoleId(req.id)) fail("direct_client_explicit_only", "第三方 Agent 默认配置仅在用户显式指定时直接调用，或在智能体设置中绑定到具体智能体角色。");
+
+  const defaults = rolesWithPolicies(roles).filter(({ role, policy }) =>
+    (!input.envId || !role.external || role.external.envId === input.envId) &&
+    (!policy.projectIds || Boolean(input.projectId && policy.projectIds.includes(input.projectId))),
+  );
   if (defaults.length && !taskKind) fail("agent_task_kind_required", `默认承接智能体 ${defaults.map(({ role }) => display(role)).join("、")} 需要先明确任务类型，请为本任务分类。`);
-  const matching = defaults.filter(({ policy }) => taskKind && policy!.defaultFor.includes(taskKind));
-  const priority = matching.some(({ policy }) => policy!.projectIds) ? matching.filter(({ policy }) => policy!.projectIds) : matching;
-  if (priority.length > 1) fail("agent_default_ambiguous", `${taskKind} 对应多个同优先级默认智能体（${priority.map(({ role }) => display(role)).join("、")}），请指定智能体或执行设备。`);
-  if (priority.length === 1) return finish(priority[0]!.role, "default", taskKind);
-  if (selected?.external) return finish(selected, "orchestrator", taskKind);
-  if (selected) return finish(selected, "legacy", taskKind);
+  const matching = defaults.filter(({ policy }) => taskKind && policy.defaultFor.includes(taskKind));
+  const prio = matching.some(({ policy }) => policy.projectIds) ? matching.filter(({ policy }) => policy.projectIds) : matching;
+  if (prio.length > 1) fail("agent_default_ambiguous", `${taskKind} 对应多个同优先级默认智能体（${prio.map(({ role }) => display(role)).join("、")}），请指定智能体或执行设备。`);
+  if (prio.length === 1) return finish(prio[0]!.role, "default", taskKind);
+  if (req) return finish(req, req.external ? "orchestrator" : "legacy", taskKind);
   const coder = ownRole(roles, "coder") ?? ownRole(roles, "engineer");
   if (!coder || coder.external) fail("agent_not_configured", "内置 Worker 尚未配置，请指定已配置的智能体。");
   return finish(coder, "legacy", taskKind ?? "coding");
 }
 
-export function assertAgentDispatchAvailable(role: RolePreset | undefined, options: { envs: readonly EnvNodeDescriptor[]; envId?: string; allowOffline?: boolean }): void {
+export function assertAgentDispatchAvailable(
+  role: P.RolePreset | undefined, opts: { envs: readonly P.EnvNodeDescriptor[]; envId?: string; allowOffline?: boolean },
+): void {
   if (!role) fail("agent_not_configured", "所选智能体尚未配置，请先连接或选择现有智能体。");
   const name = display(role);
   if (role.enabled === false) fail("agent_disabled", `${name} 已停用，请启用后重试或由用户明确选择其他智能体。`);
   if (!role.external) return;
-  const binding = role.external;
-  if (!STABLE_KINDS.includes(binding.kind)) fail("agent_not_stable", `${name} 的 ${binding.kind} 接入尚不支持稳定任务派发。`);
-  if (!Number.isFinite(binding.verifiedAt) || !binding.verifiedAt || binding.verifiedAt < 0) fail("agent_unverified", `${name} 尚未完成本地任务通信验证，请在智能体设置页继续配置。`);
-  if (options.envId && options.envId !== binding.envId) fail("agent_device_conflict", `${name} 绑定设备 ${binding.envId}，不能改派到 ${options.envId}。`);
-  const env = options.envs.find(item => item.id === binding.envId);
-  if (!env) fail("agent_device_unavailable", `${name} 绑定的设备 ${binding.envId} 尚未接入。`);
+  const b = role.external;
+  if (!STABLE.includes(b.kind)) fail("agent_not_stable", `${name} 的 ${b.kind} 接入尚不支持稳定任务派发。`);
+  if (!Number.isFinite(b.verifiedAt) || !b.verifiedAt || b.verifiedAt < 0) fail("agent_unverified", `${name} 尚未完成本地任务通信验证，请在智能体设置页继续配置。`);
+  if (opts.envId && opts.envId !== b.envId) fail("agent_device_conflict", `${name} 绑定设备 ${b.envId}，不能改派到 ${opts.envId}。`);
+  const env = opts.envs.find((e) => e.id === b.envId);
+  if (!env) fail("agent_device_unavailable", `${name} 绑定的设备 ${b.envId} 尚未接入。`);
   if (env.executionKind === "native-device" || !["darwin", "linux", "win32"].includes(env.platform)) fail("agent_device_invalid", `${name} 绑定的 ${env.name} 不是支持本地智能体的电脑设备。`);
-  if (!env.online && !options.allowOffline) fail("agent_device_offline", `${name} 绑定的设备 ${env.name} 当前离线，请恢复设备连接后重试。`);
+  if (!env.online && !opts.allowOffline) fail("agent_device_offline", `${name} 绑定的设备 ${env.name} 当前离线，请恢复设备连接后重试。`);
 }
 
-export function capturedAgentIntent(value: unknown): AgentDispatchIntent | undefined {
+export function capturedAgentIntent(value: unknown): P.AgentDispatchIntent | undefined {
   if (value === undefined) return;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail("agent_assignment_invalid", "无法核对原消息中的 Agent 指派，请重新说明要使用的智能体。");
-  }
-  const intent = value as Record<string, unknown>;
-  if (intent.version !== 1 || !Array.isArray(intent.targets) || intent.targets.length > 16 || intent.targets.some((target: unknown) => {
-    if (!target || typeof target !== "object" || Array.isArray(target)) return true;
-    const item = target as Record<string, unknown>;
-    return typeof item.name !== "string" || !item.name.trim() || item.name.length > 200 ||
-      item.agentId !== undefined && (typeof item.agentId !== "string" || !item.agentId.trim() || item.agentId.length > 200) ||
-      item.kind !== undefined && !(EXTERNAL_AGENT_KINDS as readonly unknown[]).includes(item.kind) ||
-      item.envId !== undefined && (typeof item.envId !== "string" || !item.envId.trim() || item.envId.length > 256);
-  })) {
-    fail("agent_assignment_invalid", "原消息的 Agent 指派记录无效，请重新说明要使用的智能体。");
-  }
-  return intent.targets.length ? JSON.parse(JSON.stringify(intent)) as AgentDispatchIntent : undefined;
+  if (!isRecord(value)) fail("agent_assignment_invalid", "无法核对原消息中的 Agent 指派，请重新说明要使用的智能体。");
+  if (!isValidIntent(value, false)) fail("agent_assignment_invalid", "原消息的 Agent 指派记录无效，请重新说明要使用的智能体。");
+  return value.targets.length ? cloneJson(value) : undefined;
 }
 
 export function evaluateTicketAgentBlock(
-  ticket: Readonly<TicketRecord>,
-  roles: Roles,
-  externalClients?: ExternalClients,
-  language?: KuloLanguage,
+  t: Readonly<P.TicketRecord>, roles: Roles, clients?: Clients, lang?: P.KuloLanguage,
 ): string | undefined {
-  if (!ticket.agentAssignment && !ticket.externalExecution) return;
-  const role = resolveRoleOrDirectClient(ticket.role, roles, externalClients, language);
+  if (!t.agentAssignment && !t.externalExecution) return;
+  const role = resolveRoleOrDirectClient(t.role, roles, clients, lang);
   if (!role) return "原任务绑定的 Agent 已被移除，请明确选择其他 Agent 后新建任务。";
-  if (ticket.agentAssignment && ticket.agentAssignment.agentId !== ticket.role) return "任务的 Agent 绑定已改变，请重新指派。";
+  if (t.agentAssignment && t.agentAssignment.agentId !== t.role) return "任务的 Agent 绑定已改变，请重新指派。";
   if (role.enabled === false) return `任务指定的 Agent「${role.label}」已停用，请启用它或明确选择其他 Agent。`;
-  if (ticket.externalExecution) {
-    const old = ticket.externalExecution;
-    const expectedModelId = ticket.modelOverride?.trim() || role.modelId;
-    if (!role.external || role.external.kind !== old.binding.kind || role.external.envId !== old.binding.envId ||
-        role.external.executable !== old.binding.executable || role.external.agentRef !== old.binding.agentRef ||
-        JSON.stringify(role.external.acpArgs ?? []) !== JSON.stringify(old.binding.acpArgs ?? []) ||
-        expectedModelId !== old.modelId || role.serviceTier !== old.serviceTier) {
-      return `任务指定的 Agent「${role.label}」配置已改变，请核对后重新指派。`;
-    }
-    if (!role.external.verifiedAt || isPersonalExternalAgentKind(role.external.kind)) {
+  if (t.externalExecution) {
+    const old = t.externalExecution, expModel = t.modelOverride?.trim() || role.modelId;
+    if (
+      !role.external || role.external.kind !== old.binding.kind || role.external.envId !== old.binding.envId ||
+      role.external.executable !== old.binding.executable || role.external.agentRef !== old.binding.agentRef ||
+      JSON.stringify(role.external.acpArgs ?? []) !== JSON.stringify(old.binding.acpArgs ?? []) ||
+      expModel !== old.modelId || role.serviceTier !== old.serviceTier
+    ) return `任务指定的 Agent「${role.label}」配置已改变，请核对后重新指派。`;
+    if (!role.external.verifiedAt || P.isPersonalExternalAgentKind(role.external.kind)) {
       return `任务指定的 Agent「${role.label}」尚未完成可用性验证，请先在智能体设置页完成验证。`;
     }
   }

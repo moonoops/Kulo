@@ -1,759 +1,342 @@
 import { ROOT_CONVERSATION_ID, ToolResultEntry, type EntryRecord } from "@earendil-works/pi-durable";
-import {
-  redactSensitiveText,
-  type TaskBoardEntry,
-  type TaskBoardEntryKind,
-  type TaskBoardRecord,
-  type TaskBoardSearchMatch,
-  type TaskBoardStatus,
-  type TicketRecord,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
+import { compact } from "./core/validation.js";
 import { redactCredentialData } from "./credential-redaction.js";
 import { ProjectError, type KuloProjectsState } from "./projects.js";
 import { isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
-import {
-  hasPendingWorkspaceApply,
-  isActiveRootConversation,
-  isRecoveryInputBoundary,
-  recordProcessedCommand,
-  type KuloDurableState,
-} from "./state.js";
+import * as S from "./state.js";
+import { cloneDurable } from "./ticket-card-view.js";
 
 export const MAX_TASK_BOARDS = 64;
 export const MAX_TASK_BOARD_ENTRIES = 16;
-export const MAX_TASK_BOARD_TICKETS = 32;
-export const MAX_TASK_BOARD_KEYWORDS = 24;
-export const MAX_TASK_BOARD_TITLE_CHARS = 60;
-export const MAX_TASK_BOARD_GOAL_CHARS = 240;
-export const MAX_TASK_BOARD_NOTE_CHARS = 320;
 export const MAX_TASK_BOARD_WORKER_CONTEXT_CHARS = 3_000;
-export const MAX_TASK_BOARD_READ_CHARS = 6_000;
-export const RECENT_WORK_BOARD_MAX_ITEMS = 4;
 export const RECENT_WORK_BOARD_BUDGET_CHARS = 400;
+const ACTIVE_STATES = new Set(["queued", "running", "pausing", "waiting", "blocked"]);
+const ENTRY_KINDS = new Set<P.TaskBoardEntryKind>(["verified", "decision", "constraint", "handoff", "correction"]);
 
-const ACTIVE_TICKET_STATES = new Set(["queued", "running", "pausing", "waiting", "blocked"]);
-const BOARD_ENTRY_KINDS = new Set<TaskBoardEntryKind>([
-  "verified",
-  "decision",
-  "constraint",
-  "handoff",
-  "correction",
-]);
+type St = Readonly<S.KuloDurableState> | undefined;
+type Projs = Readonly<KuloProjectsState> | undefined;
+type Sets = Readonly<SettingsAssistantState> | undefined;
 
 export interface BoardCallerScope {
-  conversationId: number;
-  topicId?: string;
-  currentTopic?: NonNullable<KuloDurableState["topics"]>[string];
+  conversationId: number; topicId?: string;
+  currentTopic?: NonNullable<S.KuloDurableState["topics"]>[string];
   currentProject?: NonNullable<KuloProjectsState["projects"]>[string];
-  missingProject: boolean;
-  isActiveSettings: boolean;
-  isGlobalChatScope: boolean;
+  missingProject: boolean; isActiveSettings: boolean; isGlobalChatScope: boolean;
 }
 
-export function sanitizeBoardText(
-  raw: string | undefined,
-  redact: (text: string) => string,
-  maxChars: number,
-): string {
-  const cleaned = redactSensitiveText(redact(raw ?? "")).replace(/\s+/g, " ").trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
-}
+const cleanText = (raw: string | undefined, redact: (v: string) => string, max: number) => {
+  const c = P.redactSensitiveText(redact(raw ?? "")).replace(/\s+/g, " ").trim();
+  return c.length <= max ? c : `${c.slice(0, Math.max(0, max - 1))}…`;
+};
+const latestNote = (b: Readonly<P.TaskBoardRecord>) => [...b.entries].reverse().find((e) => e.supersededBySeq === undefined);
 
-export function resolveBoardCallerScope(
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  conversationId: number,
-): BoardCallerScope {
-  const isActiveSettings = isActiveSettingsConversation(conversationId, settings);
-  const topicId = state?.conversationToTopic?.[String(conversationId)];
-  const topic = topicId ? state?.topics?.[topicId] : undefined;
+export function resolveBoardCallerScope(st: St, projs: Projs, sets: Sets, convId: number): BoardCallerScope {
+  const isActiveSettings = isActiveSettingsConversation(convId, sets);
+  const tid = st?.conversationToTopic?.[String(convId)];
+  const topic = tid ? st?.topics?.[tid] : undefined;
   const currentTopic = topic?.deletedAt === undefined ? topic : undefined;
-  const project = currentTopic?.projectId ? projects?.projects?.[currentTopic.projectId] : undefined;
-  const currentProject = project?.deletedAt === undefined ? project : undefined;
-  const missingProject = Boolean(currentTopic?.projectId && !currentProject);
-  const isGlobalChatScope =
-    !isActiveSettings &&
-    (isActiveRootConversation(conversationId, state) || Boolean(currentTopic?.master && currentTopic.deletedAt === undefined));
-  return {
-    conversationId,
-    ...(currentTopic ? { topicId: currentTopic.id, currentTopic } : {}),
-    ...(currentProject ? { currentProject } : {}),
-    missingProject,
-    isActiveSettings,
-    isGlobalChatScope,
-  };
+  const proj = currentTopic?.projectId ? projs?.projects?.[currentTopic.projectId] : undefined;
+  const currentProject = proj?.deletedAt === undefined ? proj : undefined;
+  return compact({
+    conversationId: convId, topicId: currentTopic?.id, currentTopic, currentProject,
+    missingProject: Boolean(currentTopic?.projectId && !currentProject), isActiveSettings,
+    isGlobalChatScope: !isActiveSettings && (S.isActiveRootConversation(convId, st) || Boolean(currentTopic?.master)),
+  });
 }
 
-export function isTaskBoardUnavailable(
-  board: Readonly<TaskBoardRecord>,
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-): boolean {
-  if (board.projectId) {
-    const project = projects?.projects?.[board.projectId];
-    if (!project || project.deletedAt !== undefined) return true;
-  } else {
-    const originTopic = state?.topics?.[board.originTopicId];
-    if (originTopic?.deletedAt !== undefined) return true;
-  }
-  return false;
+const unavailable = (b: Readonly<P.TaskBoardRecord>, st: St, projs: Projs) =>
+  b.projectId ? (!projs?.projects?.[b.projectId] || projs.projects[b.projectId]!.deletedAt !== undefined)
+    : st?.topics?.[b.originTopicId]?.deletedAt !== undefined;
+
+export function canAccessTaskBoard(b: Readonly<P.TaskBoardRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
+  if (sc.isActiveSettings || sc.missingProject || unavailable(b, st, projs)) return false;
+  if (sc.currentProject) return b.projectId === sc.currentProject.id || (!b.projectId && b.originTopicId === sc.currentTopic?.id);
+  return sc.isGlobalChatScope || (!b.projectId && (b.originTopicId === sc.currentTopic?.id || b.originConversationId === sc.conversationId));
 }
 
-export function canAccessTaskBoard(
-  board: Readonly<TaskBoardRecord>,
-  scope: Readonly<BoardCallerScope>,
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-): boolean {
-  if (scope.isActiveSettings || scope.missingProject) return false;
-  if (isTaskBoardUnavailable(board, state, projects)) return false;
-  if (scope.currentProject) {
-    return (
-      board.projectId === scope.currentProject.id ||
-      (!board.projectId && board.originTopicId === scope.currentTopic?.id)
-    );
-  }
-  if (scope.isGlobalChatScope) return true;
-  return (
-    !board.projectId &&
-    (board.originTopicId === scope.currentTopic?.id ||
-      board.originConversationId === scope.conversationId)
-  );
+export function canAccessTicketInScope(t: Readonly<P.TicketRecord>, sc: Readonly<BoardCallerScope>, st: St, projs: Projs) {
+  if (sc.isActiveSettings || sc.missingProject) return false;
+  if (t.projectId && projs?.projects?.[t.projectId]?.deletedAt !== undefined) return false;
+  if (t.originTopicId && st?.topics?.[t.originTopicId]?.deletedAt !== undefined) return false;
+  if (sc.currentProject) return t.projectId === sc.currentProject.id || t.originTopicId === sc.currentTopic?.id || t.originConversationId === sc.conversationId;
+  return sc.isGlobalChatScope || (Boolean(sc.currentTopic) && t.originTopicId === sc.currentTopic!.id) || (t.originConversationId ?? Number(ROOT_CONVERSATION_ID)) === sc.conversationId;
 }
 
-export function canAccessTicketInScope(
-  ticket: Readonly<TicketRecord>,
-  scope: Readonly<BoardCallerScope>,
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-): boolean {
-  if (scope.isActiveSettings || scope.missingProject) return false;
-  if (ticket.projectId && projects?.projects?.[ticket.projectId]?.deletedAt !== undefined) return false;
-  const originTopic = ticket.originTopicId ? state?.topics?.[ticket.originTopicId] : undefined;
-  if (originTopic?.deletedAt !== undefined) return false;
-  if (scope.currentProject) {
-    return (
-      ticket.projectId === scope.currentProject.id ||
-      ticket.originTopicId === scope.currentTopic?.id ||
-      ticket.originConversationId === scope.conversationId
-    );
-  }
-  if (scope.isGlobalChatScope) return true;
-  return (
-    (Boolean(scope.currentTopic) && ticket.originTopicId === scope.currentTopic!.id) ||
-    (ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) === scope.conversationId
-  );
-}
-
-/**
- * Enforces the one-way project lock invariant so a board can never cross-contaminate two projects.
- */
-export function assertAndLockBoardProjectInTx(
-  board: TaskBoardRecord,
-  ticketProjectId: string | undefined,
-  ticketOriginConversationId: number,
-  state: Readonly<KuloDurableState>,
-): void {
-  if (board.projectId) {
-    if (ticketProjectId !== board.projectId) {
-      throw new ProjectError(
-        409,
-        "board_project_mismatch",
-        `交接板 '${board.id}' 已锁定至项目 '${board.projectId}'，不能挂载不同项目或无项目工单。`,
-      );
-    }
+function lockBoardProject(b: P.TaskBoardRecord, projId: string | undefined, originConvId: number, st: Readonly<S.KuloDurableState>) {
+  if (b.projectId) {
+    if (projId !== b.projectId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已锁定至项目 '${b.projectId}'，不能挂载不同项目或无项目工单。`);
     return;
   }
-  if (!ticketProjectId) return;
-
-  for (const tid of board.ticketIds) {
-    const prior = state.tickets[tid];
-    if (!prior) continue;
-    if (prior.projectId && prior.projectId !== ticketProjectId) {
-      throw new ProjectError(
-        409,
-        "board_project_mismatch",
-        `交接板 '${board.id}' 已关联其他项目工单，禁止跨项目绑定。`,
-      );
-    }
-    const priorConv = prior.originConversationId ?? Number(ROOT_CONVERSATION_ID);
-    if (!prior.projectId && priorConv !== ticketOriginConversationId) {
-      throw new ProjectError(
-        409,
-        "board_project_mismatch",
-        `交接板 '${board.id}' 属于其他会话的无项目任务，不能直接升级锁定至当前项目。`,
-      );
+  if (!projId) return;
+  for (const tid of b.ticketIds) {
+    const pr = st.tickets[tid];
+    if (!pr) continue;
+    if (pr.projectId && pr.projectId !== projId) throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 已关联其他项目工单，禁止跨项目绑定。`);
+    if (!pr.projectId && (pr.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== originConvId) {
+      throw new ProjectError(409, "board_project_mismatch", `交接板 '${b.id}' 属于其他会话的无项目任务，不能直接升级锁定至当前项目。`);
     }
   }
-  board.projectId = ticketProjectId;
+  b.projectId = projId;
 }
 
-export function extractBoardKeywords(texts: readonly (string | undefined)[]): string[] {
-  const tokens: string[] = [];
-  const seen = new Set<string>();
-  const add = (tok: string) => {
-    const clean = tok.toLowerCase().trim();
-    if (clean.length < 2 || seen.has(clean)) return;
-    seen.add(clean);
-    tokens.push(clean);
-  };
+function extractKeywords(texts: readonly (string | undefined)[]) {
+  const out: string[] = [], seen = new Set<string>();
   for (const raw of texts) {
     if (!raw) continue;
     for (const m of raw.matchAll(/[A-Za-z0-9][A-Za-z0-9._-]{1,31}|[\u4e00-\u9fff]{2,8}/g)) {
-      add(m[0]);
-      if (tokens.length >= MAX_TASK_BOARD_KEYWORDS) return tokens;
+      const c = m[0].toLowerCase().trim();
+      if (c.length < 2 || seen.has(c)) continue;
+      seen.add(c);
+      out.push(c);
+      if (out.length >= 24) return out;
     }
   }
-  return tokens;
+  return out;
 }
 
-function mergeKeywords(existing: readonly string[], extra: readonly (string | undefined)[]): string[] {
-  const merged = [...existing];
-  const seen = new Set(merged);
-  for (const kw of extractBoardKeywords(extra)) {
-    if (seen.has(kw)) continue;
-    seen.add(kw);
-    merged.push(kw);
-    if (merged.length >= MAX_TASK_BOARD_KEYWORDS) break;
-  }
-  return merged;
-}
+const mergeKw = (cur: readonly string[], extra: readonly (string | undefined)[]) => [...new Set([...cur, ...extractKeywords(extra)])].slice(0, 24);
+const hasActiveTicket = (st: St, b: Readonly<P.TaskBoardRecord>) =>
+  b.ticketIds.some((id) => Boolean(st?.tickets?.[id] && ACTIVE_STATES.has(st.tickets[id]!.status)));
+const linkTicket = (b: P.TaskBoardRecord, tid: string, kw: readonly (string | undefined)[], t?: P.TicketRecord) => {
+  b.ticketIds = [...b.ticketIds.filter((i) => i !== tid), tid].slice(-32);
+  if (t) t.boardId = b.id;
+  b.keywords = mergeKw(b.keywords, kw);
+};
 
-function appendTicketIdBounded(list: readonly string[], ticketId: string): string[] {
-  const next = list.filter((id) => id !== ticketId);
-  next.push(ticketId);
-  return next.length > MAX_TASK_BOARD_TICKETS
-    ? next.slice(next.length - MAX_TASK_BOARD_TICKETS)
-    : next;
-}
-
-export function pruneTaskBoardsInTx(state: KuloDurableState): void {
-  const boards = state.boards;
-  if (!boards) return;
-  const all = Object.values(boards);
-  if (all.length <= MAX_TASK_BOARDS) return;
-
-  const hasActiveTicket = (b: TaskBoardRecord) =>
-    b.ticketIds.some((tid) => {
-      const t = state.tickets[tid];
-      return Boolean(t && ACTIVE_TICKET_STATES.has(t.status));
-    });
-
-  const candidates = all.sort((a, b) => {
-    const aActive = hasActiveTicket(a) ? 1 : 0;
-    const bActive = hasActiveTicket(b) ? 1 : 0;
-    if (aActive !== bActive) return aActive - bActive;
-    const aArch = a.status === "archived" ? 0 : 1;
-    const bArch = b.status === "archived" ? 0 : 1;
-    if (aArch !== bArch) return aArch - bArch;
-    return (a.archivedAt ?? a.lastEntryAt) - (b.archivedAt ?? b.lastEntryAt);
-  });
-
-  const excess = all.length - MAX_TASK_BOARDS;
-  for (let i = 0; i < excess; i += 1) {
-    const drop = candidates[i];
-    if (drop) delete boards[drop.id];
-  }
+function requireBoard<T extends Readonly<P.TaskBoardRecord>>(b: T | undefined, id: string, sc: Readonly<BoardCallerScope>, st: St, projs: Projs): T {
+  if (!b || !canAccessTaskBoard(b, sc, st, projs)) throw new ProjectError(404, "board_not_found", `任务交接板 '${id}' 不存在或当前会话无权访问。`);
+  return b;
 }
 
 export function createTaskBoardInTx(
-  state: KuloDurableState,
-  input: {
-    title: string;
-    goal?: string;
-    projectId?: string;
-    originTopicId: string;
-    originConversationId: number;
-    now: number;
-  },
-  redact: (text: string) => string,
-): TaskBoardRecord {
-  state.boards ??= {};
-  const num = state.nextBoardNumber ?? 1;
-  state.nextBoardNumber = num + 1;
+  st: S.KuloDurableState,
+  p: { title: string; goal?: string; projectId?: string; originTopicId: string; originConversationId: number; now: number },
+  redact: (v: string) => string,
+): P.TaskBoardRecord {
+  st.boards ??= {};
+  const num = st.nextBoardNumber ?? 1;
+  st.nextBoardNumber = num + 1;
   const id = `B-${String(num).padStart(4, "0")}`;
-  const title = sanitizeBoardText(input.title, redact, MAX_TASK_BOARD_TITLE_CHARS) || `协作板 ${id}`;
-  const goal = sanitizeBoardText(input.goal ?? input.title, redact, MAX_TASK_BOARD_GOAL_CHARS);
-  const record: TaskBoardRecord = {
-    id,
-    title,
-    goal,
-    status: "active",
-    ...(input.projectId ? { projectId: input.projectId } : {}),
-    originTopicId: input.originTopicId,
-    originConversationId: input.originConversationId,
-    keywords: extractBoardKeywords([title, goal]),
-    ticketIds: [],
-    entries: [],
-    nextEntrySeq: 1,
-    createdAt: input.now,
-    updatedAt: input.now,
-    lastEntryAt: input.now,
-  };
-  state.boards[id] = record;
-  pruneTaskBoardsInTx(state);
-  return state.boards[id]!;
+  const title = cleanText(p.title, redact, 60) || `协作板 ${id}`, goal = cleanText(p.goal ?? p.title, redact, 240);
+  st.boards[id] = compact({
+    id, title, goal, status: "active" as const, projectId: p.projectId, originTopicId: p.originTopicId,
+    originConversationId: p.originConversationId, keywords: extractKeywords([title, goal]),
+    ticketIds: [] as string[], entries: [] as P.TaskBoardEntry[], nextEntrySeq: 1,
+    createdAt: p.now, updatedAt: p.now, lastEntryAt: p.now,
+  });
+  const all = Object.values(st.boards);
+  if (all.length > MAX_TASK_BOARDS) {
+    all.sort((a, b) => (Number(hasActiveTicket(st, a)) - Number(hasActiveTicket(st, b))) || (Number(a.status !== "archived") - Number(b.status !== "archived")) || ((a.archivedAt ?? a.lastEntryAt) - (b.archivedAt ?? b.lastEntryAt)));
+    for (const drop of all.slice(0, all.length - MAX_TASK_BOARDS)) delete st.boards[drop.id];
+  }
+  return st.boards[id]!;
 }
 
 export function attachDispatchedTicketToBoardInTx(
-  state: KuloDurableState,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  params: {
-    ticketId: string;
-    ticketTitle: string;
-    ticketGoal: string;
-    ticketProjectId?: string;
-    originConversationId: number;
-    originTopicId: string;
-    requestedBoardId?: string;
-    requestedBoardTitle?: string;
-    reviewTicket?: TicketRecord;
-    now: number;
-  },
-  redact: (text: string) => string,
-): string | undefined {
-  const scope = resolveBoardCallerScope(state, projects, settings, params.originConversationId);
-  const cleanBoardId = params.requestedBoardId?.trim() || params.reviewTicket?.boardId?.trim();
-  const cleanBoardTitle = params.requestedBoardTitle?.trim();
-
-  if (cleanBoardId) {
-    const board = state.boards?.[cleanBoardId];
-    if (!board || !canAccessTaskBoard(board, scope, state, projects)) {
-      throw new ProjectError(404, "board_not_found", `任务交接板 '${cleanBoardId}' 不存在或当前会话无权访问。`);
+  st: S.KuloDurableState, projs: Projs, sets: Sets,
+  p: { ticketId: string; ticketTitle: string; ticketGoal: string; ticketProjectId?: string; originConversationId: number; originTopicId: string; requestedBoardId?: string; requestedBoardTitle?: string; reviewTicket?: P.TicketRecord; now: number },
+  redact: (v: string) => string,
+) {
+  const sc = resolveBoardCallerScope(st, projs, sets, p.originConversationId);
+  const bid = p.requestedBoardId?.trim() || p.reviewTicket?.boardId?.trim(), btitle = p.requestedBoardTitle?.trim();
+  if (bid) {
+    const b = requireBoard(st.boards?.[bid], bid, sc, st, projs);
+    lockBoardProject(b, p.ticketProjectId, p.originConversationId, st);
+    if (b.status === "archived") {
+      b.status = "active";
+      delete b.archivedAt;
+      b.lastEntryAt = p.now;
     }
-    assertAndLockBoardProjectInTx(board, params.ticketProjectId, params.originConversationId, state);
-    if (board.status === "archived") {
-      board.status = "active";
-      delete board.archivedAt;
-      board.lastEntryAt = params.now;
-    }
-    board.ticketIds = appendTicketIdBounded(board.ticketIds, params.ticketId);
-    board.keywords = mergeKeywords(board.keywords, [params.ticketTitle, params.ticketGoal]);
-    board.updatedAt = params.now;
-    return board.id;
+    linkTicket(b, p.ticketId, [p.ticketTitle, p.ticketGoal]);
+    b.updatedAt = p.now;
+    return b.id;
   }
-
-  if (cleanBoardTitle || params.reviewTicket) {
-    const title = cleanBoardTitle || params.reviewTicket!.title;
-    const goal = params.reviewTicket ? params.reviewTicket.goal : params.ticketGoal;
-    const projectId = params.ticketProjectId ?? params.reviewTicket?.projectId;
-    const board = createTaskBoardInTx(
-      state,
-      {
-        title,
-        goal,
-        ...(projectId ? { projectId } : {}),
-        originTopicId: params.originTopicId,
-        originConversationId: params.originConversationId,
-        now: params.now,
-      },
-      redact,
-    );
-    if (params.reviewTicket) {
-      board.ticketIds = appendTicketIdBounded(board.ticketIds, params.reviewTicket.id);
-      params.reviewTicket.boardId = board.id;
-      board.keywords = mergeKeywords(board.keywords, [params.reviewTicket.title]);
-    }
-    board.ticketIds = appendTicketIdBounded(board.ticketIds, params.ticketId);
-    board.keywords = mergeKeywords(board.keywords, [params.ticketTitle, params.ticketGoal]);
-    return board.id;
-  }
-
-  return undefined;
+  if (!btitle && !p.reviewTicket) return undefined;
+  const b = createTaskBoardInTx(st, compact({
+    title: btitle || p.reviewTicket!.title, goal: p.reviewTicket ? p.reviewTicket.goal : p.ticketGoal,
+    projectId: p.ticketProjectId ?? p.reviewTicket?.projectId, originTopicId: p.originTopicId,
+    originConversationId: p.originConversationId, now: p.now,
+  }), redact);
+  if (p.reviewTicket) linkTicket(b, p.reviewTicket.id, [p.reviewTicket.title], p.reviewTicket);
+  linkTicket(b, p.ticketId, [p.ticketTitle, p.ticketGoal]);
+  return b.id;
 }
 
-function collectTicketEvidence(ticket: Readonly<TicketRecord>): {
-  mergedPaths?: string[];
-  stagedPaths?: string[];
-  artifactRefs?: string[];
-} {
-  const staged = ticket.externalExecution?.stagedDiff ?? ticket.workspaceStaging?.stagedDiff;
-  const allPaths = staged
-    ? [...new Set([...staged.added, ...staged.modified, ...staged.deleted])].slice(0, 12)
-    : [];
-  const applied = Boolean(
-    ticket.externalExecution?.stagedAppliedAt ?? ticket.workspaceStaging?.appliedAt,
-  );
-  const refs: string[] = [];
-  for (const att of ticket.latestReport?.attachments ?? []) {
-    if (refs.length < 4) refs.push(`${att.id} (${att.name})`);
-  }
-  if (ticket.latestReport?.overflowAsset && refs.length < 4) {
-    refs.push(`${ticket.latestReport.overflowAsset.id} (${ticket.latestReport.overflowAsset.name})`);
-  }
-  return {
-    ...(allPaths.length > 0 ? (applied ? { mergedPaths: allPaths } : { stagedPaths: allPaths }) : {}),
-    ...(refs.length > 0 ? { artifactRefs: refs } : {}),
-  };
-}
-
-export interface TaskBoardWriteParams {
-  commandId: string;
-  conversationId: number;
-  boardId?: string;
-  boardTitle?: string;
-  goal?: string;
-  ticketId?: string;
-  kind?: TaskBoardEntryKind;
-  note?: string;
-  supersedesSeq?: number;
-  status?: TaskBoardStatus;
-  now: number;
+function ticketEvidence(t: Readonly<P.TicketRecord>) {
+  const staged = t.externalExecution?.stagedDiff ?? t.workspaceStaging?.stagedDiff;
+  const paths = staged ? [...new Set([...staged.added, ...staged.modified, ...staged.deleted])].slice(0, 12) : [];
+  const applied = Boolean(t.externalExecution?.stagedAppliedAt ?? t.workspaceStaging?.appliedAt);
+  const refs = [
+    ...(t.latestReport?.attachments ?? []).map((a) => `${a.id} (${a.name})`),
+    ...(t.latestReport?.overflowAsset ? [`${t.latestReport.overflowAsset.id} (${t.latestReport.overflowAsset.name})`] : []),
+  ].slice(0, 4);
+  return compact({ mergedPaths: paths.length && applied ? paths : undefined, stagedPaths: paths.length && !applied ? paths : undefined, artifactRefs: refs.length ? refs : undefined });
 }
 
 export function writeTaskBoardInTx(
-  state: KuloDurableState,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  params: TaskBoardWriteParams,
-  redact: (text: string) => string,
-): { board: TaskBoardRecord; deduplicated: boolean } {
-  const cleanCmd = params.commandId.trim();
-  if (!cleanCmd) throw new ProjectError(400, "invalid_command_id", "写入交接板需要有效的 command_id。");
+  st: S.KuloDurableState, projs: Projs, sets: Sets,
+  p: { commandId: string; conversationId: number; boardId?: string; boardTitle?: string; goal?: string; ticketId?: string; kind?: P.TaskBoardEntryKind; note?: string; supersedesSeq?: number; status?: P.TaskBoardStatus; now: number },
+  redact: (v: string) => string,
+) {
+  const cmd = p.commandId.trim();
+  if (!cmd) throw new ProjectError(400, "invalid_command_id", "写入交接板需要有效的 command_id。");
+  const sc = resolveBoardCallerScope(st, projs, sets, p.conversationId);
+  if (sc.isActiveSettings) throw new ProjectError(403, "board_forbidden", "设置助手会话不能操作任务交接板。");
 
-  const scope = resolveBoardCallerScope(state, projects, settings, params.conversationId);
-  if (scope.isActiveSettings) {
-    throw new ProjectError(403, "board_forbidden", "设置助手会话不能操作任务交接板。");
+  const prior = st.processedCommands?.[cmd];
+  if (prior?.action === "board.write") {
+    const ex = st.boards?.[prior.ticketId];
+    if (ex && canAccessTaskBoard(ex, sc, st, projs)) return { board: cloneDurable(ex), deduplicated: true };
   }
+  let linked: P.TicketRecord | undefined;
+  if (p.ticketId?.trim()) {
+    linked = st.tickets[p.ticketId.trim()];
+    if (!linked || !canAccessTicketInScope(linked, sc, st, projs)) throw new ProjectError(404, "ticket_not_found", `任务 '${p.ticketId}' 不存在或无权引用。`);
+  }
+  const targetId = p.boardId?.trim() || linked?.boardId?.trim();
+  const b = targetId
+    ? requireBoard(st.boards?.[targetId], targetId, sc, st, projs)
+    : (() => {
+        const title = p.boardTitle?.trim() || linked?.title;
+        if (!title) throw new ProjectError(400, "board_title_required", "新建交接板须提供 board_title 或 ticket_id。");
+        return createTaskBoardInTx(st, compact({
+          title, goal: p.goal?.trim() || linked?.goal || title, projectId: linked?.projectId ?? sc.currentProject?.id,
+          originTopicId: sc.topicId ?? linked?.originTopicId ?? "root", originConversationId: p.conversationId, now: p.now,
+        }), redact);
+      })();
 
-  const priorCmd = state.processedCommands?.[cleanCmd];
-  if (priorCmd && priorCmd.action === "board.write") {
-    const existing = state.boards?.[priorCmd.ticketId];
-    if (existing && canAccessTaskBoard(existing, scope, state, projects)) {
-      return { board: JSON.parse(JSON.stringify(existing)) as TaskBoardRecord, deduplicated: true };
-    }
+  if (linked) {
+    lockBoardProject(b, linked.projectId, p.conversationId, st);
+    linkTicket(b, linked.id, [linked.title], linked);
   }
+  if (p.boardTitle?.trim()) b.title = cleanText(p.boardTitle, redact, 60) || b.title;
+  if (p.goal?.trim()) b.goal = cleanText(p.goal, redact, 240) || b.goal;
 
-  let linkedTicket: TicketRecord | undefined;
-  if (params.ticketId?.trim()) {
-    linkedTicket = state.tickets[params.ticketId.trim()];
-    if (!linkedTicket || !canAccessTicketInScope(linkedTicket, scope, state, projects)) {
-      throw new ProjectError(404, "ticket_not_found", `任务 '${params.ticketId}' 不存在或无权引用。`);
-    }
+  let sub = false;
+  const note = p.note?.trim() ? cleanText(p.note, redact, 320) : "";
+  if (note) {
+    const seq = b.nextEntrySeq++, kind: P.TaskBoardEntryKind = p.kind && ENTRY_KINDS.has(p.kind) ? p.kind : "verified";
+    const next = b.entries.map((e) => (p.supersedesSeq !== undefined && e.seq === p.supersedesSeq && e.supersededBySeq === undefined ? { ...e, supersededBySeq: seq } : e));
+    next.push(compact({ seq, kind, note, ticketId: linked?.id, role: linked?.role, ...(linked ? ticketEvidence(linked) : {}), at: p.now }));
+    b.entries = next.slice(-MAX_TASK_BOARD_ENTRIES);
+    b.keywords = mergeKw(b.keywords, [b.title, b.goal, note]);
+    sub = true;
   }
-
-  const targetBoardId = params.boardId?.trim() || linkedTicket?.boardId?.trim();
-  let board: TaskBoardRecord | undefined;
-  if (targetBoardId) {
-    board = state.boards?.[targetBoardId];
-    if (!board || !canAccessTaskBoard(board, scope, state, projects)) {
-      throw new ProjectError(404, "board_not_found", `任务交接板 '${targetBoardId}' 不存在或当前会话无权访问。`);
-    }
-  } else {
-    const title = params.boardTitle?.trim() || linkedTicket?.title;
-    if (!title) {
-      throw new ProjectError(400, "board_title_required", "新建交接板须提供 board_title 或 ticket_id。");
-    }
-    const originTopicId = scope.topicId ?? linkedTicket?.originTopicId ?? "root";
-    const projectId = linkedTicket?.projectId ?? scope.currentProject?.id;
-    board = createTaskBoardInTx(
-      state,
-      {
-        title,
-        goal: params.goal?.trim() || linkedTicket?.goal || title,
-        ...(projectId ? { projectId } : {}),
-        originTopicId,
-        originConversationId: params.conversationId,
-        now: params.now,
-      },
-      redact,
-    );
+  if (p.status === "archived" && b.status !== "archived") {
+    b.status = "archived";
+    b.archivedAt = p.now;
+    sub = true;
+  } else if (p.status === "active" && b.status !== "active") {
+    b.status = "active";
+    delete b.archivedAt;
+    sub = true;
   }
-
-  if (linkedTicket) {
-    assertAndLockBoardProjectInTx(board, linkedTicket.projectId, params.conversationId, state);
-    board.ticketIds = appendTicketIdBounded(board.ticketIds, linkedTicket.id);
-    linkedTicket.boardId = board.id;
-    board.keywords = mergeKeywords(board.keywords, [linkedTicket.title]);
-  }
-
-  if (params.boardTitle?.trim()) {
-    board.title = sanitizeBoardText(params.boardTitle, redact, MAX_TASK_BOARD_TITLE_CHARS) || board.title;
-  }
-  if (params.goal?.trim()) {
-    board.goal = sanitizeBoardText(params.goal, redact, MAX_TASK_BOARD_GOAL_CHARS) || board.goal;
-  }
-
-  let substantive = false;
-  if (params.note?.trim()) {
-    const kind: TaskBoardEntryKind =
-      params.kind && BOARD_ENTRY_KINDS.has(params.kind) ? params.kind : "verified";
-    const note = sanitizeBoardText(params.note, redact, MAX_TASK_BOARD_NOTE_CHARS);
-    if (note) {
-      const seq = board.nextEntrySeq++;
-      const nextEntries = board.entries.map((e) =>
-        params.supersedesSeq !== undefined && e.seq === params.supersedesSeq && e.supersededBySeq === undefined
-          ? { ...e, supersededBySeq: seq }
-          : e,
-      );
-      const evidence = linkedTicket ? collectTicketEvidence(linkedTicket) : {};
-      nextEntries.push({
-        seq,
-        kind,
-        note,
-        ...(linkedTicket ? { ticketId: linkedTicket.id, role: linkedTicket.role } : {}),
-        ...evidence,
-        at: params.now,
-      });
-      board.entries =
-        nextEntries.length > MAX_TASK_BOARD_ENTRIES
-          ? nextEntries.slice(nextEntries.length - MAX_TASK_BOARD_ENTRIES)
-          : nextEntries;
-      board.keywords = mergeKeywords(board.keywords, [board.title, board.goal, note]);
-      substantive = true;
-    }
-  }
-
-  if (params.status === "archived" && board.status !== "archived") {
-    board.status = "archived";
-    board.archivedAt = params.now;
-    substantive = true;
-  } else if (params.status === "active" && board.status !== "active") {
-    board.status = "active";
-    delete board.archivedAt;
-    substantive = true;
-  }
-
-  board.updatedAt = params.now;
-  if (substantive) board.lastEntryAt = params.now;
-  recordProcessedCommand(state, cleanCmd, board.id, "board.write");
-  return { board: JSON.parse(JSON.stringify(board)) as TaskBoardRecord, deduplicated: false };
+  b.updatedAt = p.now;
+  if (sub) b.lastEntryAt = p.now;
+  S.recordProcessedCommand(st, cmd, b.id, "board.write");
+  return { board: cloneDurable(b), deduplicated: false };
 }
 
 export function searchTaskBoards(
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  conversationId: number,
-  query: string,
-  includeArchived = true,
-  redact: (text: string) => string = (t) => t,
-): TaskBoardSearchMatch[] {
-  const scope = resolveBoardCallerScope(state, projects, settings, conversationId);
-  if (scope.isActiveSettings || scope.missingProject) return [];
-
-  const cleanQuery = query.trim().toLowerCase();
-  const queryTerms = extractBoardKeywords([query]);
-  const scored: Array<{ board: TaskBoardRecord; score: number }> = [];
-
-  for (const board of Object.values(state?.boards ?? {})) {
-    if (!canAccessTaskBoard(board, scope, state, projects)) continue;
-    if (!includeArchived && board.status === "archived") continue;
-
-    let score = 0;
-    const titleLower = board.title.toLowerCase();
-    const goalLower = board.goal.toLowerCase();
-    const idLower = board.id.toLowerCase();
-
-    if (!cleanQuery) {
-      score = board.status === "active" ? 10 : 5;
-    } else {
-      if (idLower === cleanQuery) score += 100;
-      if (titleLower.includes(cleanQuery)) score += 40;
-      if (goalLower.includes(cleanQuery)) score += 25;
-      for (const term of queryTerms) {
-        if (titleLower.includes(term)) score += 12;
-        if (goalLower.includes(term)) score += 8;
-        if (board.keywords.some((k) => k.includes(term) || term.includes(k))) score += 6;
+  st: St, projs: Projs, sets: Sets, convId: number, query: string, includeArchived = true, redact: (v: string) => string = (v) => v,
+): P.TaskBoardSearchMatch[] {
+  const sc = resolveBoardCallerScope(st, projs, sets, convId);
+  if (sc.isActiveSettings || sc.missingProject) return [];
+  const q = query.trim().toLowerCase(), terms = extractKeywords([query]);
+  const scored: Array<{ board: P.TaskBoardRecord; score: number }> = [];
+  for (const b of Object.values(st?.boards ?? {})) {
+    if (!canAccessTaskBoard(b, sc, st, projs) || (!includeArchived && b.status === "archived")) continue;
+    let score = !q ? (b.status === "active" ? 10 : 5) : 0;
+    if (q) {
+      const tl = b.title.toLowerCase(), gl = b.goal.toLowerCase();
+      score += (b.id.toLowerCase() === q ? 100 : 0) + (tl.includes(q) ? 40 : 0) + (gl.includes(q) ? 25 : 0);
+      for (const t of terms) {
+        score += (tl.includes(t) ? 12 : 0) + (gl.includes(t) ? 8 : 0) + (b.keywords.some((k) => k.includes(t) || t.includes(k)) ? 6 : 0);
       }
-      for (const tid of board.ticketIds) {
-        const tk = state?.tickets?.[tid];
+      for (const tid of b.ticketIds) {
+        const tk = st?.tickets?.[tid];
         if (!tk) continue;
-        if (tid.toLowerCase() === cleanQuery) score += 50;
-        const tLower = tk.title.toLowerCase();
-        if (tLower.includes(cleanQuery)) score += 18;
-        else if (queryTerms.some((term) => tLower.includes(term))) score += 5;
+        const low = tk.title.toLowerCase();
+        score += (tid.toLowerCase() === q ? 50 : 0) + (low.includes(q) ? 18 : terms.some((t) => low.includes(t)) ? 5 : 0);
       }
-      for (const entry of board.entries) {
-        if (entry.supersededBySeq !== undefined) continue;
-        const nLower = entry.note.toLowerCase();
-        if (nLower.includes(cleanQuery)) score += 15;
-        else if (queryTerms.some((term) => nLower.includes(term))) score += 4;
+      for (const e of b.entries) {
+        if (e.supersededBySeq !== undefined) continue;
+        const low = e.note.toLowerCase();
+        score += low.includes(q) ? 15 : terms.some((t) => low.includes(t)) ? 4 : 0;
       }
     }
-
-    if (score > 0) {
-      if (board.status === "active") score += 3;
-      if (board.originConversationId === conversationId) score += 2;
-      scored.push({ board, score });
-    }
+    if (score > 0) scored.push({ board: b, score: score + (b.status === "active" ? 3 : 0) + (b.originConversationId === convId ? 2 : 0) });
   }
-
-  scored.sort(
-    (a, b) =>
-      b.score - a.score ||
-      b.board.lastEntryAt - a.board.lastEntryAt ||
-      a.board.id.localeCompare(b.board.id),
-  );
-
-  return scored.slice(0, 5).map(({ board }) => {
-    const latestActive = [...board.entries].reverse().find((e) => e.supersededBySeq === undefined);
-    const match: TaskBoardSearchMatch = {
-      id: board.id,
-      title: board.title,
-      goal: board.goal,
-      status: board.status,
-      ...(board.projectId ? { projectId: board.projectId } : {}),
-      ticketCount: board.ticketIds.length,
-      ...(latestActive ? { latestNote: latestActive.note.slice(0, 120) } : {}),
-      lastEntryAt: board.lastEntryAt,
-    };
-    return redactCredentialData(match, redact);
-  });
+  scored.sort((a, b) => b.score - a.score || b.board.lastEntryAt - a.board.lastEntryAt || a.board.id.localeCompare(b.board.id));
+  return scored.slice(0, 5).map(({ board: b }) => redactCredentialData(compact({
+    id: b.id, title: b.title, goal: b.goal, status: b.status, projectId: b.projectId,
+    ticketCount: b.ticketIds.length, latestNote: latestNote(b)?.note.slice(0, 120), lastEntryAt: b.lastEntryAt,
+  }) as P.TaskBoardSearchMatch, redact));
 }
 
-export function readTaskBoard(
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  conversationId: number,
-  boardId: string,
-  redact: (text: string) => string,
-): Record<string, unknown> {
-  const scope = resolveBoardCallerScope(state, projects, settings, conversationId);
-  const board = state?.boards?.[boardId.trim()];
-  if (!board || !canAccessTaskBoard(board, scope, state, projects)) {
-    throw new ProjectError(404, "board_not_found", `任务交接板 '${boardId}' 不存在或当前会话无权访问。`);
-  }
-  const linkedTickets = board.ticketIds
-    .map((tid) => state?.tickets?.[tid])
-    .filter((t): t is TicketRecord => Boolean(t))
-    .slice(-12)
-    .map((t) => ({
-      id: t.id,
-      title: t.title,
-      role: t.role,
-      status: t.status,
-      ...(hasPendingWorkspaceApply(t) ? { pendingWorkspaceApply: true } : {}),
-      ...(t.reviewTicketId ? { reviewTicketId: t.reviewTicketId } : {}),
-    }));
-  const payload = redactCredentialData(
-    {
-      id: board.id,
-      title: board.title,
-      goal: board.goal,
-      status: board.status,
-      ...(board.projectId ? { projectId: board.projectId } : {}),
-      entries: board.entries.map((e) => ({ ...e })),
-      tickets: linkedTickets,
-      lastEntryAt: board.lastEntryAt,
-    },
-    redact,
-  );
-  const serialized = JSON.stringify(payload);
-  if (serialized.length <= MAX_TASK_BOARD_READ_CHARS) return payload;
-  return {
-    ...payload,
-    entries: payload.entries.slice(-8),
-    truncated: true,
-  };
+export function readTaskBoard(st: St, projs: Projs, sets: Sets, convId: number, boardId: string, redact: (v: string) => string): Record<string, unknown> {
+  const sc = resolveBoardCallerScope(st, projs, sets, convId), b = requireBoard(st?.boards?.[boardId.trim()], boardId, sc, st, projs);
+  const tickets = b.ticketIds.map((id) => st?.tickets?.[id]).filter((t): t is P.TicketRecord => Boolean(t)).slice(-12).map((t) => compact({
+    id: t.id, title: t.title, role: t.role, status: t.status,
+    pendingWorkspaceApply: S.hasPendingWorkspaceApply(t) ? true : undefined, reviewTicketId: t.reviewTicketId,
+  }));
+  const payload = redactCredentialData(compact({
+    id: b.id, title: b.title, goal: b.goal, status: b.status, projectId: b.projectId,
+    entries: b.entries.map((e) => ({ ...e })), tickets, lastEntryAt: b.lastEntryAt,
+  }), redact);
+  return JSON.stringify(payload).length <= 6_000 ? payload : { ...payload, entries: payload.entries.slice(-8), truncated: true };
 }
 
-export function formatTaskBoardWorkerContext(
-  board: Readonly<TaskBoardRecord> | undefined,
-  redact: (text: string) => string = (t) => t,
-): string | undefined {
-  if (!board) return undefined;
-  const activeEntries = board.entries.filter((e) => e.supersededBySeq === undefined);
-  const headerLines = [
-    `## Verified Task Board Context (${board.id}: ${sanitizeBoardText(board.title, redact, MAX_TASK_BOARD_TITLE_CHARS)})`,
-    `Mission Goal: ${sanitizeBoardText(board.goal, redact, MAX_TASK_BOARD_GOAL_CHARS)}`,
-    "Verified by coordinator as background context; always re-verify live workspace files and command outputs before editing or concluding.",
-  ];
-  if (activeEntries.length === 0) {
-    return headerLines.join("\n");
-  }
-
-  // Prioritize constraints/decisions + newest entries within hard budget.
-  const selected: TaskBoardEntry[] = [];
-  let used = headerLines.join("\n").length + 40;
-  const ordered = [
-    ...activeEntries.filter((e) => e.kind === "constraint" || e.kind === "decision"),
-    ...activeEntries.filter((e) => e.kind !== "constraint" && e.kind !== "decision"),
-  ].reverse();
-  const chosenSeqs = new Set<number>();
-
-  for (const entry of ordered) {
-    const line = formatEntryLine(entry, redact);
-    if (used + line.length + 1 > MAX_TASK_BOARD_WORKER_CONTEXT_CHARS) continue;
-    chosenSeqs.add(entry.seq);
-    used += line.length + 1;
-  }
-
-  for (const entry of activeEntries) {
-    if (chosenSeqs.has(entry.seq)) selected.push(entry);
-  }
-  const omitted = activeEntries.length - selected.length;
-  const lines = [
-    ...headerLines,
-    ...(omitted > 0 ? [`(${omitted} older verified board entries omitted)`] : []),
-    ...selected.map((e) => formatEntryLine(e, redact)),
-  ];
-  const text = lines.join("\n");
-  return text.length > MAX_TASK_BOARD_WORKER_CONTEXT_CHARS
-    ? `${text.slice(0, MAX_TASK_BOARD_WORKER_CONTEXT_CHARS - 1)}…`
-    : text;
-}
-
-function formatEntryLine(entry: Readonly<TaskBoardEntry>, redact: (text: string) => string): string {
-  const tag = `[#${entry.seq} ${entry.kind}${entry.ticketId ? ` · ${entry.ticketId}` : ""}]`;
-  const parts = [`- ${tag} ${sanitizeBoardText(entry.note, redact, MAX_TASK_BOARD_NOTE_CHARS)}`];
-  if (entry.mergedPaths?.length) {
-    parts.push(`(merged: ${entry.mergedPaths.slice(0, 6).join(", ")})`);
-  } else if (entry.stagedPaths?.length) {
-    parts.push(`(unmerged staged: ${entry.stagedPaths.slice(0, 6).join(", ")})`);
-  }
-  if (entry.artifactRefs?.length) {
-    parts.push(`[artifacts: ${entry.artifactRefs.slice(0, 3).join(", ")}]`);
-  }
+function entryLine(e: Readonly<P.TaskBoardEntry>, redact: (v: string) => string) {
+  const parts = [`- [#${e.seq} ${e.kind}${e.ticketId ? ` · ${e.ticketId}` : ""}] ${cleanText(e.note, redact, 320)}`];
+  if (e.mergedPaths?.length) parts.push(`(merged: ${e.mergedPaths.slice(0, 6).join(", ")})`);
+  else if (e.stagedPaths?.length) parts.push(`(unmerged staged: ${e.stagedPaths.slice(0, 6).join(", ")})`);
+  if (e.artifactRefs?.length) parts.push(`[artifacts: ${e.artifactRefs.slice(0, 3).join(", ")}]`);
   return parts.join(" ");
 }
 
-export function formatRecentWorkTaskBoardsSection(
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  conversationId: number,
-  maxChars = RECENT_WORK_BOARD_BUDGET_CHARS,
-): string | undefined {
-  const scope = resolveBoardCallerScope(state, projects, settings, conversationId);
-  if (scope.isActiveSettings || scope.missingProject) return undefined;
-
-  const eligible = Object.values(state?.boards ?? {}).filter((board) => {
-    if (board.status !== "active") return false;
-    if (!canAccessTaskBoard(board, scope, state, projects)) return false;
-    const originTopic = state?.topics?.[board.originTopicId];
-    if (originTopic?.archived && originTopic.id !== scope.currentTopic?.id) {
-      const hasRunning = board.ticketIds.some((tid) => {
-        const t = state?.tickets?.[tid];
-        return Boolean(t && ACTIVE_TICKET_STATES.has(t.status));
-      });
-      if (!hasRunning) return false;
+export function formatTaskBoardWorkerContext(b: Readonly<P.TaskBoardRecord> | undefined, redact: (v: string) => string = (v) => v): string | undefined {
+  if (!b) return undefined;
+  const active = b.entries.filter((e) => e.supersededBySeq === undefined);
+  const header = [
+    `## Verified Task Board Context (${b.id}: ${cleanText(b.title, redact, 60)})`,
+    `Mission Goal: ${cleanText(b.goal, redact, 240)}`,
+    "Verified by coordinator as background context; always re-verify live workspace files and command outputs before editing or concluding.",
+  ];
+  if (!active.length) return header.join("\n");
+  let used = header.join("\n").length + 40;
+  const isRule = (e: P.TaskBoardEntry) => e.kind === "constraint" || e.kind === "decision";
+  const chosen = new Set<number>();
+  for (const e of [...active.filter(isRule), ...active.filter((x) => !isRule(x))].reverse()) {
+    const line = entryLine(e, redact);
+    if (used + line.length + 1 <= MAX_TASK_BOARD_WORKER_CONTEXT_CHARS) {
+      chosen.add(e.seq);
+      used += line.length + 1;
     }
-    return true;
+  }
+  const sel = active.filter((e) => chosen.has(e.seq)), omitted = active.length - sel.length;
+  const text = [...header, ...(omitted > 0 ? [`(${omitted} older verified board entries omitted)`] : []), ...sel.map((e) => entryLine(e, redact))].join("\n");
+  return text.length > MAX_TASK_BOARD_WORKER_CONTEXT_CHARS ? `${text.slice(0, MAX_TASK_BOARD_WORKER_CONTEXT_CHARS - 1)}…` : text;
+}
+
+export function formatRecentWorkTaskBoardsSection(st: St, projs: Projs, sets: Sets, convId: number, maxChars = RECENT_WORK_BOARD_BUDGET_CHARS): string | undefined {
+  const sc = resolveBoardCallerScope(st, projs, sets, convId);
+  if (sc.isActiveSettings || sc.missingProject) return undefined;
+  const eligible = Object.values(st?.boards ?? {}).filter((b) => {
+    if (b.status !== "active" || !canAccessTaskBoard(b, sc, st, projs)) return false;
+    const origin = st?.topics?.[b.originTopicId];
+    return !(origin?.archived && origin.id !== sc.currentTopic?.id && !hasActiveTicket(st, b));
   });
-  if (eligible.length === 0) return undefined;
-
-  const rank = (b: TaskBoardRecord) =>
-    b.originConversationId === conversationId ||
-    (scope.currentTopic && b.originTopicId === scope.currentTopic.id)
-      ? 0
-      : 1;
-  eligible.sort(
-    (a, b) => rank(a) - rank(b) || b.lastEntryAt - a.lastEntryAt || a.id.localeCompare(b.id),
-  );
-
+  if (!eligible.length) return undefined;
+  const rank = (b: P.TaskBoardRecord) => (b.originConversationId === convId || (sc.currentTopic && b.originTopicId === sc.currentTopic.id) ? 0 : 1);
+  eligible.sort((a, b) => rank(a) - rank(b) || b.lastEntryAt - a.lastEntryAt || a.id.localeCompare(b.id));
   const lines = ["### Active Task Boards"];
   let used = lines[0]!.length;
-  for (const board of eligible.slice(0, RECENT_WORK_BOARD_MAX_ITEMS)) {
-    const latest = [...board.entries].reverse().find((e) => e.supersededBySeq === undefined);
-    const title = board.title.replace(/\s+/g, " ").trim().slice(0, 36);
-    const latestNote = latest ? latest.note.replace(/\s+/g, " ").trim().slice(0, 48) : undefined;
-    const rawLine = `* ${board.id} · ${title} · ${board.ticketIds.length}t${latestNote ? ` · ${latestNote}` : ""}`;
-    const line = rawLine.length > 96 ? `${rawLine.slice(0, 95)}…` : rawLine;
+  for (const b of eligible.slice(0, 4)) {
+    const note = latestNote(b)?.note.replace(/\s+/g, " ").trim().slice(0, 48);
+    const raw = `* ${b.id} · ${b.title.replace(/\s+/g, " ").trim().slice(0, 36)} · ${b.ticketIds.length}t${note ? ` · ${note}` : ""}`;
+    const line = raw.length > 96 ? `${raw.slice(0, 95)}…` : raw;
     if (used + line.length + 1 > maxChars) break;
     lines.push(line);
     used += line.length + 1;
@@ -761,50 +344,27 @@ export function formatRecentWorkTaskBoardsSection(
   return lines.length > 1 ? lines.join("\n") : undefined;
 }
 
-export function resolveReplyTaskAnchor(
-  entries: readonly EntryRecord[],
-  replyMessageId: number | undefined,
-  state: Readonly<KuloDurableState> | undefined,
-  projects: Readonly<KuloProjectsState> | undefined,
-  settings: Readonly<SettingsAssistantState> | undefined,
-  conversationId: number,
-): string | undefined {
-  if (replyMessageId === undefined || !Number.isFinite(replyMessageId)) return undefined;
-  const targetIdx = entries.findIndex((entry) => Number(entry.id) === replyMessageId);
-  if (targetIdx < 0) return undefined;
-
-  let matchedTicketId: string | undefined;
-  for (let i = targetIdx; i >= Math.max(0, targetIdx - 6); i -= 1) {
-    const entry = entries[i]!;
-    if (i < targetIdx && isRecoveryInputBoundary(entry)) break;
-    if (ToolResultEntry.is(entry)) {
-      const msg = entry.model?.[0];
-      if (msg && msg.role === "toolResult" && msg.toolName === "kulo_dispatch") {
-        const textBlock = msg.content.find((c): c is { type: "text"; text: string } => c.type === "text");
-        if (textBlock) {
-          try {
-            const parsed = JSON.parse(textBlock.text) as { ticket?: { id?: unknown } };
-            if (typeof parsed?.ticket?.id === "string" && parsed.ticket.id.trim()) {
-              matchedTicketId = parsed.ticket.id.trim();
-              break;
-            }
-          } catch {
-            // ignore non-JSON tool result
-          }
-        }
-      }
-    }
+export function resolveReplyTaskAnchor(entries: readonly EntryRecord[], replyId: number | undefined, st: St, projs: Projs, sets: Sets, convId: number): string | undefined {
+  if (replyId === undefined || !Number.isFinite(replyId)) return undefined;
+  const idx = entries.findIndex((e) => Number(e.id) === replyId);
+  if (idx < 0) return undefined;
+  let tid: string | undefined;
+  for (let i = idx; i >= Math.max(0, idx - 6); i--) {
+    const e = entries[i]!;
+    if (i < idx && S.isRecoveryInputBoundary(e)) break;
+    const msg = ToolResultEntry.is(e) ? e.model?.[0] : undefined;
+    if (msg?.role !== "toolResult" || msg.toolName !== "kulo_dispatch") continue;
+    const tb = msg.content.find((c): c is { type: "text"; text: string } => c.type === "text");
+    if (!tb) continue;
+    try {
+      const parsed = JSON.parse(tb.text) as { ticket?: { id?: unknown } };
+      if (typeof parsed?.ticket?.id === "string" && parsed.ticket.id.trim()) { tid = parsed.ticket.id.trim(); break; }
+    } catch { /* ignore */ }
   }
-  if (!matchedTicketId) return undefined;
-  const ticket = state?.tickets?.[matchedTicketId];
-  if (!ticket) return undefined;
-
-  const scope = resolveBoardCallerScope(state, projects, settings, conversationId);
-  if (!canAccessTicketInScope(ticket, scope, state, projects)) return undefined;
-  const board = ticket.boardId ? state?.boards?.[ticket.boardId] : undefined;
-  if (board && canAccessTaskBoard(board, scope, state, projects)) {
-    return `[Linked Task: ${ticket.id} | Board: ${board.id} "${board.title}"]`;
-  }
-  return `[Linked Task: ${ticket.id}]`;
+  const t = tid ? st?.tickets?.[tid] : undefined;
+  if (!t) return undefined;
+  const sc = resolveBoardCallerScope(st, projs, sets, convId);
+  if (!canAccessTicketInScope(t, sc, st, projs)) return undefined;
+  const b = t.boardId ? st?.boards?.[t.boardId] : undefined;
+  return b && canAccessTaskBoard(b, sc, st, projs) ? `[Linked Task: ${t.id} | Board: ${b.id} "${b.title}"]` : `[Linked Task: ${t.id}]`;
 }
-

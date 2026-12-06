@@ -1,1201 +1,678 @@
-import { AssistantEntry, ToolResultEntry, ROOT_CONVERSATION_ID, defineTask, type JsonObject } from "@earendil-works/pi-durable";
-import type { EnvManager } from "@kulo/env";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { describeKuloError, isSupportedExternalAgentKind, type ExternalAgentBinding, type ExternalAgentPendingReport, type ExternalAgentQuotaProbeResult, type ExternalAgentUncertainReason, type RolePreset, type StagedWorkspaceDiffSummary, type TicketRecord, type TicketWait, type WorkerReportRecord } from "@kulo/protocol";
-import { buildExternalAgentRunRequest, escapeXmlContent, formatExternalPermissionMessage, formatStagedDiffRelayLines, formatWorkerInitialPrompt, formatWorkerRelayMessage, reconcileConsumedResumeState, type MaterializedExternalAttachment } from "./prompts.js";
-import { KuloStateDoc, WorkerRelayEntry, getActiveStagedCwd, hasActiveSubagents, hasPendingWorkspaceApply, notifySlotWaiters, releaseSlot, transitionTicketStatus, tryClaimSlot, waitForSlotWake, type KuloDurableState } from "./state.js";
-import { SettingsAssistantDoc, isActiveSettingsConversation, parseSettingsTopicConversationId } from "./settings-doc.js";
+import { defineTask, ROOT_CONVERSATION_ID, type TaskRuntime } from "@earendil-works/pi-durable";
+import type { EnvManager } from "@kulo/env";
+import * as P from "@kulo/protocol";
+import { evaluateInlineClaim } from "./android-delivery.js";
+import { submitAutomaticChatInput } from "./chat-control.js";
+import type { HubServices } from "./core/hub-kernel.js";
+import { compact } from "./core/validation.js";
+import {
+  escapeXmlContent, formatStagedDiffRelayLines, formatWorkerInitialPrompt, formatWorkerRelayMessage,
+  reconcileConsumedResumeState, type MaterializedExternalAttachment,
+} from "./prompts.js";
+import * as ES from "./scheduler-external-settle.js";
+import { selectCitedSources } from "./search-sources.js";
+import { SettingsAssistantDoc } from "./settings-doc.js";
+import * as S from "./state.js";
 import { settlePendingSubagentsInTx } from "./subagent-runner.js";
+import {
+  beginTicketRecovery, epochOutwardActions, formatOutwardActionsSummary, resolveSupersededTickets,
+  type createFailureRecoveryTask,
+} from "./task-recovery.js";
+import { cloneDurable, isTicketClosed, type WorkerModelSelection } from "./ticket-card-view.js";
+import * as TD from "./ticket-dispatch.js";
+import { classifyQuotaPauseFromUnanswered, isQuotaPauseCheckpoint } from "./ticket-quota-pause.js";
 import { injectEventToolsInTx } from "./tool-surface.js";
 import type { KuloUploadStore } from "./uploads.js";
-import { nativeSearchEvidence, sanitizeSearchSources, selectCitedSources } from "./search-sources.js";
-import { beginTicketRecovery, epochOutwardActions, formatOutwardActionsSummary, resolveSupersededTickets, type createFailureRecoveryTask } from "./task-recovery.js";
-import { submitAutomaticChatInput } from "./chat-control.js";
-import { bindDispatchedAttachments } from "./ticket-dispatch.js";
-import { evaluateInlineClaim } from "./android-delivery.js";
-import type { WorkerModelSelection } from "./ticket-model-arbiter.js";
-import { classifyQuotaPauseFromUnanswered, isQuotaPauseCheckpoint } from "./ticket-quota-pause.js";
-import {
-  applyExternalRunSnapshotToTicket,
-  prepareCompletedExternalReports,
-  settleExternalPollFailure,
-  settleTerminalExternalRun,
-  updateExternalProgressReport,
-  type ExternalTicketTelemetry,
-} from "./scheduler-external-settle.js";
 
-export type WorkerTicketTaskInput = {
-  ticketId: string;
-  runEpoch: number;
-  promptOverride: string | null;
-  attachmentIds?: string[];
-};
-
+export type WorkerTicketTaskInput = { ticketId: string; runEpoch: number; promptOverride: string | null; attachmentIds?: string[] };
 export type WorkerTicketTaskState =
-  | { phase: "acquire_slot" }
-  | { phase: "run_worker" }
-  | { phase: "wait_until" }
+  | { phase: "acquire_slot" } | { phase: "run_worker" } | { phase: "wait_until" }
   | { phase: "external_wait"; failures?: number }
-  | {
-      phase: "deliver_report";
-      fallbackSummary?: string;
-      unansweredReason?: string;
-      unansweredDetail?: string;
-    };
+  | { phase: "deliver_report"; fallbackSummary?: string; unansweredReason?: string; unansweredDetail?: string };
+
+type RO = Readonly<P.TicketRecord>;
+type TAsync<R> = (ticket: RO, context: Context) => Promise<R>;
+type RT = TaskRuntime<WorkerTicketTaskInput, WorkerTicketTaskState, null, object>;
+type TxFn = Parameters<RT["commit"]>[0];
 
 export interface WorkerTicketTaskDependencies {
   recoveryTask?: ReturnType<typeof createFailureRecoveryTask>;
-  envManager: EnvManager;
-  uploads: KuloUploadStore;
-  getMaxConcurrentWorkers: () => number;
-  onTicketsChanged?: () => void;
-  onTicketRunning?: (
-    ticketId: string,
-    workerConversationId: number,
-    runEpoch: number,
-  ) => void;
+  envManager: EnvManager; uploads: KuloUploadStore; getMaxConcurrentWorkers: () => number;
+  onTicketsChanged?: () => void; onInlineCandidateSettled?: (ticketId: string) => void;
+  onTicketRunning?: (ticketId: string, workerConversationId: number, runEpoch: number) => void;
   onTicketSettled?: (ticketId: string) => void | Promise<void>;
-  isTicketRunnable?: (ticket: Readonly<TicketRecord>, state: Readonly<KuloDurableState>) => boolean;
-  onTicketWaiting?: (ticketId: string, reason: TicketWait["reason"]) => void;
+  isTicketRunnable?: (ticket: RO, state: Readonly<S.KuloDurableState>) => boolean;
+  onTicketWaiting?: (ticketId: string, reason: P.TicketWait["reason"]) => void;
   resumeWaitingTicket?: (ticketId: string, context: Context) => Promise<unknown>;
-  scheduledWakeDeferUntil?: (ticket: Readonly<TicketRecord>, now: number) => number | null;
-  prepareTicketRelease?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<{ cleanupPending: boolean }>;
-  redact?: (text: string) => string;
-  ticketAgentBlock?: (ticket: Readonly<TicketRecord>) => string | undefined;
+  scheduledWakeDeferUntil?: (ticket: RO, now: number) => number | null;
+  prepareTicketRelease?: TAsync<{ cleanupPending: boolean }>;
+  redact?: (text: string) => string; ticketAgentBlock?: (ticket: RO) => string | undefined;
   getProjectMeta?: (projectId: string, context: Context) => Promise<{ id: string; name: string; workspaceDir: string } | undefined>;
-  materializeExternalAttachments?: (ticket: Readonly<TicketRecord>, attachmentIds: readonly string[], context: Context) => Promise<MaterializedExternalAttachment[]>;
-  recallExternalMemory?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<string | undefined>;
-  retainExternalMemory?: (ticket: Readonly<TicketRecord>, report: WorkerReportRecord, context: Context) => Promise<void>;
-  consumeExternalPendingReports?: (ticket: Readonly<TicketRecord>, reports: readonly ExternalAgentPendingReport[], context: Context) => Promise<string[]>;
-  hasTicketConnections?: (ticket: Readonly<TicketRecord>) => boolean;
-  isExternalMemoryEnabled?: () => boolean;
+  materializeExternalAttachments?: (ticket: RO, attachmentIds: readonly string[], context: Context) => Promise<MaterializedExternalAttachment[]>;
+  recallExternalMemory?: TAsync<string | undefined>;
+  retainExternalMemory?: (ticket: RO, report: P.WorkerReportRecord, context: Context) => Promise<void>;
+  consumeExternalPendingReports?: (ticket: RO, reports: readonly P.ExternalAgentPendingReport[], context: Context) => Promise<string[]>;
+  hasTicketConnections?: (ticket: RO) => boolean; isExternalMemoryEnabled?: () => boolean;
   getExternalMemoryMode?: () => "hindsight" | "builtin" | "none";
-  syncWorkerConversation?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<void>;
-  prepareBuiltInStagedWorkspace?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<{ stagedCwd: string; reused: boolean; warnings?: string[] }>;
-  prepareWorkerCollaborationContext?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<{ boardContext?: string; reviewContext?: string; reviewMaterialized?: MaterializedExternalAttachment[] }>;
-  inspectBuiltInStagedDiff?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<StagedWorkspaceDiffSummary | undefined>;
-  discardBuiltInStagedWorkspace?: (ticket: Readonly<TicketRecord>, context: Context) => Promise<void>;
-  onInlineCandidateSettled?: (ticketId: string) => void;
+  syncWorkerConversation?: TAsync<void>;
+  prepareBuiltInStagedWorkspace?: TAsync<{ stagedCwd: string; reused: boolean; warnings?: string[] }>;
+  prepareWorkerCollaborationContext?: TAsync<{ boardContext?: string; reviewContext?: string; reviewMaterialized?: MaterializedExternalAttachment[] }>;
+  inspectBuiltInStagedDiff?: TAsync<P.StagedWorkspaceDiffSummary | undefined>;
+  discardBuiltInStagedWorkspace?: TAsync<void>;
   onOriginConversationRelayed?: (originConversationId: number, context: Context) => Promise<void>;
-  onExternalAgentQuota?: (binding: ExternalAgentBinding, quota: ExternalAgentQuotaProbeResult) => void;
-  onExternalTelemetry?: (telemetry: ExternalTicketTelemetry) => void;
-  getWorkerModelContext?: (ticket: Readonly<TicketRecord>) => {
-    rolePreset?: Pick<RolePreset, "provider" | "modelId" | "thinkingLevel">;
-    defaultModel?: WorkerModelSelection;
+  onExternalAgentQuota?: (binding: P.ExternalAgentBinding, quota: P.ExternalAgentQuotaProbeResult) => void;
+  onExternalTelemetry?: (telemetry: ES.ExternalTicketTelemetry) => void;
+  getWorkerModelContext?: (ticket: RO) => {
+    rolePreset?: Pick<P.RolePreset, "provider" | "modelId" | "thinkingLevel">; defaultModel?: WorkerModelSelection;
   };
 }
 
-export function createWorkerTicketTask(deps: WorkerTicketTaskDependencies) {
-  const devicesOnline = (ticket: Readonly<TicketRecord>) => Boolean(deps.envManager.getEnvDescriptor(ticket.envId)?.online) &&
-    (ticket.androidDeviceIds ?? (ticket.executionDomain === "android" ? [ticket.envId] : [])).every(id => {
-      const phone = deps.envManager.getEnvDescriptor(id);
-      return phone?.online && phone.executionKind === "native-device" && phone.android?.enabled && !phone.android.paused;
+export type WorkerTicketTaskInit =
+  | WorkerTicketTaskDependencies
+  | (Omit<WorkerTicketTaskDependencies, "envManager" | "uploads" | "getMaxConcurrentWorkers"> & {
+      services: Pick<HubServices, "envManager" | "uploads" | "settings" | "redact">;
+      getMaxConcurrentWorkers?: () => number;
     });
+
+const BG = BACKGROUND_CONTEXT;
+const ABORTED = { status: "terminal", outcome: { status: "aborted" } } as const;
+const COMPLETED = { status: "terminal", outcome: { status: "completed", result: null } } as const;
+const runPhase = (checkpoint: WorkerTicketTaskState) => ({ status: "running" as const, checkpoint });
+const sleepPhase = (until: number, checkpoint: WorkerTicketTaskState) => ({ status: "sleeping" as const, until, checkpoint });
+const isStale = (t: P.TicketRecord | undefined, epoch: number) => !t || isTicketClosed(t) || t.runEpoch !== epoch;
+const isBlockedWait = (w: P.TicketWait | undefined, r: P.WorkerReportRecord | undefined) =>
+  Boolean(w && (w.reason === "user" || w.reason === "coordinator") && r?.state === "blocked");
+
+const commitVal = (rt: RT, ctx: Context, val: Awaited<ReturnType<TxFn>>) => rt.commit(async () => val, ctx);
+
+const commitT = (
+  rt: RT, ctx: Context, id: string,
+  fn: (t: P.TicketRecord | undefined, st: S.KuloDurableState, tx: Parameters<TxFn>[0]) => ReturnType<TxFn>,
+) => rt.commit(async (tx) => {
+  const st = await tx.doc(S.KuloStateDoc);
+  return fn(st.tickets[id], st, tx);
+}, ctx);
+
+function normalizeDeps(init: WorkerTicketTaskInit): WorkerTicketTaskDependencies {
+  if (!("services" in init)) return init;
+  const { services, ...rest } = init;
+  return {
+    ...rest, envManager: services.envManager, uploads: services.uploads, redact: rest.redact ?? services.redact,
+    getMaxConcurrentWorkers: rest.getMaxConcurrentWorkers ?? (() => services.settings.get().executor.maxConcurrentWorkers),
+  };
+}
+
+function applyCapDefer(t: P.TicketRecord, capDefer: number, now: number) {
+  t.schedule!.nextRunAt = capDefer;
+  t.waiting = { reason: "time", since: now, until: capDefer, detail: "已达后台用量上限，推迟至额度重置后继续" };
+  t.updatedAt = now;
+}
+
+function applyAgentBlock(t: P.TicketRecord, agentBlock: string, now: number) {
+  const q = "请恢复指定 Agent 的可用状态，或明确选择其他 Agent。";
+  t.latestReport = { state: "blocked", summary: agentBlock, question: q, at: now };
+  t.waiting = { reason: "user", since: now, detail: q };
+  return runPhase({ phase: "deliver_report" });
+}
+
+function attachBuiltInDiff(t: P.TicketRecord, diff: P.StagedWorkspaceDiffSummary | undefined) {
+  const ws = t.workspaceStaging;
+  if (diff && ws?.mode === "staged" && !ws.appliedAt && !ws.discardedAt) ws.stagedDiff = cloneDurable(diff);
+}
+
+export function createWorkerTicketTask(init: WorkerTicketTaskInit) {
+  const deps = normalizeDeps(init);
+  const redact = (v: string) => deps.redact?.(v) ?? v;
+  const online = (t: RO) => TD.areTicketDevicesOnline(t, (id) => deps.envManager.getEnvDescriptor(id));
+  const deferOf = (t: RO | undefined, now: number) =>
+    t?.schedule && !t.wakePending ? deps.scheduledWakeDeferUntil?.(t, now) ?? null : null;
+
   return defineTask<WorkerTicketTaskInput, WorkerTicketTaskState, null>({
-    name: "kulo.worker_ticket",
-    version: 1,
-    initial: () => ({ phase: "acquire_slot" }),
+    name: "kulo.worker_ticket", version: 1, initial: () => ({ phase: "acquire_slot" }),
     phases: {
-      acquire_slot: async (task, runtime, context) => {
+      acquire_slot: async (task, rt, ctx) => {
+        const { ticketId, runEpoch } = task.input;
         for (;;) {
           let notified = false, waitForSlot = false;
-          let startedInfo: { ticketId: string; workerConversationId: number; runEpoch: number } | undefined;
-          let waitingReason: TicketWait["reason"] | undefined;
-          await runtime.commit(async (tx) => {
-            const state = await tx.doc(KuloStateDoc);
-            const ticket = state.tickets[task.input.ticketId];
-            if (!ticket || ticket.status === "stopped" || ticket.status === "closed" || ticket.runEpoch !== task.input.runEpoch) {
-              if (ticket?.runEpoch === task.input.runEpoch) releaseSlot(state, task.input.ticketId);
-              return { status: "terminal", outcome: { status: "aborted" } };
+          let started: { ticketId: string; workerConvId: number; runEpoch: number } | undefined;
+          let waitingReason: P.TicketWait["reason"] | undefined;
+          await commitT(rt, ctx, ticketId, async (t, st) => {
+            if (isStale(t, runEpoch)) {
+              if (t?.runEpoch === runEpoch) S.releaseSlot(st, ticketId);
+              return ABORTED;
             }
-            if (ticket.waiting && ticket.waiting.reason !== "project") {
-              if (hasActiveSubagents(state, ticket.id)) {
-                transitionTicketStatus(ticket, "pausing", runtime.now());
-                return { status: "sleeping", until: runtime.now() + 300, checkpoint: { phase: "acquire_slot" } };
-              }
-              transitionTicketStatus(ticket, "waiting", runtime.now());
-              ticket.updatedAt = runtime.now();
-              releaseSlot(state, ticket.id, { releaseWrite: ticket.waiting.reason === "quota" ? false : !hasPendingWorkspaceApply(ticket) });
-              waitingReason = ticket.waiting.reason;
+            const now = rt.now();
+            const park = (reason: P.TicketWait["reason"], releaseWrite = true) => {
+              S.transitionTicketStatus(t!, "waiting", now);
+              t!.updatedAt = now;
+              S.releaseSlot(st, t!.id, { releaseWrite });
+              waitingReason = reason;
               notified = true;
-              if (ticket.waiting.reason === "time") return { status: "running", checkpoint: { phase: "wait_until" } };
-              ticket.activeTaskId = undefined;
-              return { status: "terminal", outcome: { status: "completed", result: null } };
+              if (reason === "time") return runPhase({ phase: "wait_until" });
+              t!.activeTaskId = undefined;
+              return COMPLETED;
+            };
+            if (t!.waiting && t!.waiting.reason !== "project") {
+              if (S.hasActiveSubagents(st, t!.id)) {
+                S.transitionTicketStatus(t!, "pausing", now);
+                return sleepPhase(now + 300, { phase: "acquire_slot" });
+              }
+              return park(t!.waiting.reason, t!.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t!));
             }
-            const capDeferUntil = ticket.schedule && !ticket.wakePending ? deps.scheduledWakeDeferUntil?.(ticket, runtime.now()) : null;
-            if (capDeferUntil != null && capDeferUntil > runtime.now()) {
-              ticket.schedule!.nextRunAt = capDeferUntil;
-              ticket.waiting = { reason: "time", since: runtime.now(), until: capDeferUntil, detail: "已达后台用量上限，推迟至额度重置后继续" };
-              transitionTicketStatus(ticket, "waiting", runtime.now());
-              ticket.updatedAt = runtime.now();
-              releaseSlot(state, ticket.id);
-              waitingReason = "time"; notified = true;
-              return { status: "running", checkpoint: { phase: "wait_until" } };
+            const capDefer = deferOf(t, now);
+            if (capDefer != null && capDefer > now) {
+              applyCapDefer(t!, capDefer, now);
+              return park("time");
             }
-            const agentBlock = deps.ticketAgentBlock?.(ticket);
-            if (agentBlock) {
-              const question = "请恢复指定 Agent 的可用状态，或明确选择其他 Agent。";
-              ticket.latestReport = { state: "blocked", summary: agentBlock, question, at: runtime.now() };
-              ticket.waiting = { reason: "user", since: runtime.now(), detail: question };
-              return { status: "running", checkpoint: { phase: "deliver_report" } };
+            const agentBlock = deps.ticketAgentBlock?.(t!);
+            if (agentBlock) return applyAgentBlock(t!, agentBlock, now);
+            if (!online(t!)) {
+              t!.waiting = { reason: "env", since: now, detail: `执行设备 ${t!.envId} 离线` };
+              if (S.hasActiveSubagents(st, t!.id)) {
+                S.transitionTicketStatus(t!, "pausing", now);
+                t!.updatedAt = now;
+                return sleepPhase(now + 300, { phase: "acquire_slot" });
+              }
+              return park("env");
             }
-            if (!devicesOnline(ticket)) {
-              ticket.waiting = { reason: "env", since: runtime.now(), detail: `执行设备 ${ticket.envId} 离线` };
-              transitionTicketStatus(ticket, hasActiveSubagents(state, ticket.id) ? "pausing" : "waiting", runtime.now());
-              ticket.updatedAt = runtime.now();
-              if (ticket.status === "pausing") return { status: "sleeping", until: runtime.now() + 300, checkpoint: { phase: "acquire_slot" } };
-              releaseSlot(state, ticket.id);
-              ticket.activeTaskId = undefined;
-              waitingReason = "env"; notified = true;
-              return { status: "terminal", outcome: { status: "completed", result: null } };
-            }
-            const claimed = tryClaimSlot(state, ticket.id, deps.getMaxConcurrentWorkers(), {
-              isRunnable: (candidate) => devicesOnline(candidate) && deps.isTicketRunnable?.(candidate, state) !== false,
-            });
-            if (!claimed) {
+            const runnable = (c: RO) => online(c) && deps.isTicketRunnable?.(c, st) !== false;
+            if (!S.tryClaimSlot(st, t!.id, deps.getMaxConcurrentWorkers(), { isRunnable: runnable })) {
               waitForSlot = true;
-              if (ticket.status !== "queued") { transitionTicketStatus(ticket, "queued", runtime.now()); ticket.updatedAt = runtime.now(); notified = true; }
+              if (t!.status !== "queued") {
+                S.transitionTicketStatus(t!, "queued", now);
+                t!.updatedAt = now;
+                notified = true;
+              }
               return undefined;
             }
-            const now = runtime.now();
-            transitionTicketStatus(ticket, "running", now);
-            ticket.waiting = undefined;
-            if (ticket.schedule) ticket.schedule.nextRunAt = null;
-            ticket.updatedAt = now; notified = true;
-            startedInfo = { ticketId: ticket.id, workerConversationId: ticket.workerConversationId, runEpoch: ticket.runEpoch };
-            return { status: "running", checkpoint: { phase: "run_worker" } };
-          }, context);
-          if (startedInfo) deps.onTicketRunning?.(startedInfo.ticketId, startedInfo.workerConversationId, startedInfo.runEpoch);
-          if (waitingReason) { notifySlotWaiters(); deps.onTicketWaiting?.(task.input.ticketId, waitingReason); await deps.onTicketSettled?.(task.input.ticketId); }
+            S.transitionTicketStatus(t!, "running", now);
+            t!.waiting = undefined;
+            if (t!.schedule) t!.schedule.nextRunAt = null;
+            t!.updatedAt = now;
+            notified = true;
+            started = { ticketId: t!.id, workerConvId: t!.workerConversationId, runEpoch: t!.runEpoch };
+            return runPhase({ phase: "run_worker" });
+          });
+          if (started) deps.onTicketRunning?.(started.ticketId, started.workerConvId, started.runEpoch);
+          if (waitingReason) {
+            S.notifySlotWaiters();
+            deps.onTicketWaiting?.(ticketId, waitingReason);
+            await deps.onTicketSettled?.(ticketId);
+          }
           if (notified) deps.onTicketsChanged?.();
           if (!waitForSlot) return;
           for (;;) {
-            if (await waitForSlotWake(runtime.setTimer.bind(runtime), context.abortSignal, 2_000)) return;
-            const snap = await runtime.snapshot(KuloStateDoc, context);
-            const cur = snap?.tickets[task.input.ticketId];
-            const capDefer = cur?.schedule && !cur.wakePending ? deps.scheduledWakeDeferUntil?.(cur, runtime.now()) : null;
-            if (!cur || cur.status !== "queued" || cur.runEpoch !== task.input.runEpoch || cur.waiting || (capDefer != null && capDefer > runtime.now()) ||
-              deps.ticketAgentBlock?.(cur) || !devicesOnline(cur) || snap.slots.holders.includes(cur.id) || snap.slots.holders.length < deps.getMaxConcurrentWorkers()) break;
+            if (await S.waitForSlotWake(rt.setTimer.bind(rt), ctx.abortSignal, 2_000)) return;
+            const snap = await rt.snapshot(S.KuloStateDoc, ctx);
+            const cur = snap?.tickets[ticketId];
+            const capDefer = deferOf(cur, rt.now());
+            if (
+              !cur || cur.status !== "queued" || cur.runEpoch !== runEpoch || cur.waiting
+              || (capDefer != null && capDefer > rt.now()) || deps.ticketAgentBlock?.(cur)
+              || !online(cur) || snap.slots.holders.includes(cur.id)
+              || snap.slots.holders.length < deps.getMaxConcurrentWorkers()
+            ) break;
           }
         }
       },
 
-      run_worker: async (task, runtime, context) => {
-        const snapshot = await runtime.snapshot(KuloStateDoc, context);
-        const ticket = snapshot?.tickets[task.input.ticketId];
-        if (
-          !ticket ||
-          ticket.status === "stopped" ||
-          ticket.status === "closed" ||
-          ticket.runEpoch !== task.input.runEpoch
-        ) {
-          let currentRun = false;
-          await runtime.commit(async (tx) => {
-            const state = await tx.doc(KuloStateDoc);
-            if (state.tickets[task.input.ticketId]?.runEpoch === task.input.runEpoch) {
-              releaseSlot(state, task.input.ticketId);
-              currentRun = true;
+      run_worker: async (task, rt, ctx) => {
+        const { ticketId, runEpoch } = task.input;
+        const snap = await rt.snapshot(S.KuloStateDoc, ctx);
+        const t = snap?.tickets[ticketId];
+        if (isStale(t, runEpoch)) {
+          let curRun = false;
+          await commitT(rt, ctx, ticketId, async (cur, st) => {
+            if (cur?.runEpoch === runEpoch) {
+              S.releaseSlot(st, ticketId);
+              curRun = true;
             }
-            return { status: "terminal", outcome: { status: "aborted" } };
-          }, context);
-          if (currentRun) {
-            await deps.onTicketSettled?.(task.input.ticketId);
+            return ABORTED;
+          });
+          if (curRun) {
+            await deps.onTicketSettled?.(ticketId);
             deps.onTicketsChanged?.();
           }
           return;
         }
-
-        const agentBlock = deps.ticketAgentBlock?.(ticket);
+        const agentBlock = deps.ticketAgentBlock?.(t!);
         if (agentBlock) {
-          await runtime.commit(async (tx) => {
-            const current = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (!current || current.runEpoch !== task.input.runEpoch) return { status: "terminal", outcome: { status: "aborted" } };
-            const question = "请恢复指定 Agent 的可用状态，或明确选择其他 Agent。";
-            current.latestReport = { state: "blocked", summary: agentBlock, question, at: runtime.now() };
-            current.waiting = { reason: "user", since: runtime.now(), detail: question };
-            return { status: "running", checkpoint: { phase: "deliver_report" } };
-          }, context);
+          await commitT(rt, ctx, t!.id, async (cur) => (!cur || cur.runEpoch !== runEpoch ? ABORTED : applyAgentBlock(cur, agentBlock, rt.now())));
+          return;
+        }
+        try { TD.bindDispatchedAttachments(deps.uploads, t!); }
+        catch (err) {
+          const unansweredDetail = redact(err instanceof Error ? err.message : String(err));
+          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: "无法准备工单输入附件", unansweredDetail }));
+          return;
+        }
+        if (t!.externalExecution) {
+          await ES.startExternalWorkerRun(deps, t!, task.input, rt, ctx);
           return;
         }
 
         try {
-          bindDispatchedAttachments(deps.uploads, ticket);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          await runtime.commit(async () => ({
-            status: "running",
-            checkpoint: { phase: "deliver_report", unansweredReason: "无法准备工单输入附件", unansweredDetail: deps.redact?.(detail) ?? detail },
-          }), context);
-          return;
-        }
-
-        if (ticket.externalExecution) {
-          const external = ticket.externalExecution;
-          const runId = `kulo:external:${ticket.id}:${task.input.runEpoch}`;
-          const consumedResumePrompt = task.input.promptOverride == null ? ticket.resumePrompt : undefined;
-          const consumedResumeAttachmentIds = [...(ticket.resumeAttachmentIds ?? [])];
-          const followUpText = task.input.promptOverride ?? ticket.resumePrompt;
-          const isResumingNativeSession = Boolean(
-            task.input.runEpoch > 1 &&
-              external.sessionId &&
-              external.binding.capabilities?.resume !== false &&
-              isSupportedExternalAgentKind(external.binding.kind) &&
-              followUpText?.trim(),
-          );
-          const attachmentIds = [...new Set([
-            ...(task.input.attachmentIds ?? []),
-            ...(!isResumingNativeSession ? (ticket.inputAttachmentIds ?? []) : []),
-            ...consumedResumeAttachmentIds,
-          ])];
-          let materialized: MaterializedExternalAttachment[] = [];
-          if (attachmentIds.length > 0 && deps.materializeExternalAttachments) {
-            materialized = await deps.materializeExternalAttachments(ticket, attachmentIds, context);
-          }
-          // Always fetch projectMeta so structured developerInstructions (and Claude systemPrompt.append cache) stay byte-identical across resume epochs.
-          const projectMeta = ticket.projectId && deps.getProjectMeta
-            ? await deps.getProjectMeta(ticket.projectId, context).catch(() => undefined)
-            : undefined;
-          const recalledMemory = !isResumingNativeSession && Boolean(ticket.projectId) && deps.recallExternalMemory
-            ? await deps.recallExternalMemory(ticket, context).catch(() => undefined)
-            : undefined;
-          const collab = !isResumingNativeSession && deps.prepareWorkerCollaborationContext
-            ? await deps.prepareWorkerCollaborationContext(ticket, context).catch(() => undefined)
-            : undefined;
-          if (collab?.reviewMaterialized?.length) materialized = [...materialized, ...collab.reviewMaterialized];
-          const runRequest = buildExternalAgentRunRequest({
-            ticket,
-            runEpoch: task.input.runEpoch,
-            runId,
-            isResumingNativeSession,
-            followUpText,
-            projectName: projectMeta?.name,
-            recalledMemory,
-            boardContext: collab?.boardContext,
-            reviewContext: collab?.reviewContext,
-            materialized,
-            localEnvId: deps.envManager.localEnvId,
-            hasConnections: Boolean(deps.hasTicketConnections?.(ticket)),
-            memoryEnabled: Boolean(ticket.projectId && deps.isExternalMemoryEnabled?.()),
-            ...(deps.getExternalMemoryMode ? { memoryMode: ticket.projectId ? deps.getExternalMemoryMode() : "none" } : {}),
-            envCapabilities: deps.envManager.getEnvDescriptor(ticket.envId)?.capabilities,
-          });
-          await runtime.commit(async (tx) => {
-            const current = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (!current || current.runEpoch !== task.input.runEpoch || current.status === "stopped" || current.status === "closed") return { status: "terminal", outcome: { status: "aborted" } };
-            current.externalExecution!.runId = runId;
-            current.externalExecution!.notifiedPermissions = [];
-            current.externalExecution!.lastActivityAt = runtime.now();
-            return { status: "running", checkpoint: { phase: "external_wait" } };
-          }, context);
-          const current = (await runtime.snapshot(KuloStateDoc, context))?.tickets[ticket.id];
-          if (!current || current.runEpoch !== task.input.runEpoch || current.status !== "running") return;
-          try {
-            const response = await deps.envManager.requestExternalAgent(ticket.envId, runRequest);
-            if (response.type !== "run" || response.run.id !== runId || response.run.taskId !== ticket.id || response.run.runEpoch !== task.input.runEpoch || response.run.kind !== external.binding.kind) throw new Error("客户端未返回匹配的任务执行标识。");
-            if (response.run.contextUsage || response.run.activeSessionMode) {
-              deps.onExternalTelemetry?.({
-                ticketId: ticket.id,
-                envId: ticket.envId,
-                runEpoch: task.input.runEpoch,
-                ...(response.run.sessionId ?? external.sessionId ? { sessionId: response.run.sessionId ?? external.sessionId } : {}),
-                ...(response.run.contextUsage ? { contextUsage: response.run.contextUsage } : {}),
-                ...(response.run.activeSessionMode ? { activeSessionMode: response.run.activeSessionMode } : {}),
+          if (t!.executionDomain !== "android") {
+            let activeStaged = S.getActiveStagedCwd(t!);
+            if (t!.workspaceStaging?.mode === "staged" && t!.projectId && deps.prepareBuiltInStagedWorkspace) {
+              const prep = await deps.prepareBuiltInStagedWorkspace(t!, ctx);
+              activeStaged = prep.stagedCwd;
+              await commitT(rt, ctx, t!.id, async (cur) => {
+                if (!cur || cur.runEpoch !== runEpoch || cur.status !== "running") return undefined;
+                cur.workspaceStaging = compact({ mode: "staged" as const, stagedCwd: prep.stagedCwd, warnings: prep.warnings?.length ? prep.warnings : undefined });
+                cur.updatedAt = rt.now();
+                return undefined;
               });
             }
-            await runtime.commit(async (tx) => {
-              const live = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-              if (live?.runEpoch === task.input.runEpoch) {
-                live.externalExecution!.runId = response.run.id;
-                live.externalExecution!.sessionId = response.run.sessionId;
-                if (response.run.stagedCwd) live.externalExecution!.stagedCwd = response.run.stagedCwd;
-                live.externalExecution!.lastActivityAt = runtime.now();
-                reconcileConsumedResumeState(live, consumedResumePrompt, consumedResumeAttachmentIds);
-              }
-              return { status: "running", checkpoint: { phase: "external_wait" } };
-            }, context);
-          } catch (error) {
-            // An acknowledgement can be lost after native admission. Inspect the deterministic run before another input.
-            await runtime.commit(async (tx) => {
-              const live = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-              if (live?.runEpoch === task.input.runEpoch) live.latestReport = { state: "progress", summary: deps.redact?.(error instanceof Error ? error.message : String(error)) ?? "客户端接收状态待核对。", at: runtime.now() };
-              return { status: "sleeping", until: runtime.now() + 1000, checkpoint: { phase: "external_wait" } };
-            }, context);
-          }
-          return;
-        }
-
-        // Android runs only Hub-hosted tools and never acquires a computer filesystem.
-        try {
-          if (ticket.executionDomain !== "android") {
-            let activeStagedCwd = getActiveStagedCwd(ticket);
-            if (ticket.workspaceStaging?.mode === "staged" && ticket.projectId && deps.prepareBuiltInStagedWorkspace) {
-              const prepared = await deps.prepareBuiltInStagedWorkspace(ticket, context);
-              activeStagedCwd = prepared.stagedCwd;
-              await runtime.commit(async (tx) => {
-                const current = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-                if (!current || current.runEpoch !== task.input.runEpoch || current.status !== "running") return undefined;
-                current.workspaceStaging = {
-                  mode: "staged",
-                  stagedCwd: prepared.stagedCwd,
-                  ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
-                };
-                current.updatedAt = runtime.now();
-                return undefined;
-              }, context);
-            }
-            const effectiveWorkspaceDir = activeStagedCwd ?? ticket.workspaceDir;
-            const execEnv = deps.envManager.createWorkerExecutionEnv(
-              ticket.envId,
-              effectiveWorkspaceDir,
-              {
-                scratchDir: ticket.scratchDir,
-                projectId: ticket.projectId,
-                grantRevision: ticket.grantRevision,
-                readOnly: ticket.readOnly, executionKey: ticket.id, ...(snapshot?.ticketExecutionModes?.[ticket.id]?.runEpoch === ticket.runEpoch ? { executionMode: snapshot.ticketExecutionModes[ticket.id]!.mode } : {}),
-                ...(activeStagedCwd ? { stagedTaskId: ticket.id } : {}),
-              },
-            );
-            const mkdirRes = await execEnv.createDir(
-              effectiveWorkspaceDir,
-              { recursive: true },
-              context,
-            );
-            if (!mkdirRes.ok) {
-              throw new Error(mkdirRes.error.message);
-            }
-            if (ticket.scratchDir) {
-              const scratchRes = await execEnv.createDir(
-                ticket.scratchDir,
-                { recursive: true },
-                context,
-              );
-              if (!scratchRes.ok) {
-                throw new Error(scratchRes.error.message);
-              }
+            const effDir = activeStaged ?? t!.workspaceDir;
+            const modeRec = snap?.ticketExecutionModes?.[t!.id];
+            const execEnv = deps.envManager.createWorkerExecutionEnv(t!.envId, effDir, compact({
+              scratchDir: t!.scratchDir, projectId: t!.projectId, grantRevision: t!.grantRevision,
+              readOnly: t!.readOnly, executionKey: t!.id, stagedTaskId: activeStaged ? t!.id : undefined,
+              executionMode: modeRec?.runEpoch === t!.runEpoch ? modeRec.mode : undefined,
+            }));
+            for (const dir of [effDir, ...(t!.scratchDir ? [t!.scratchDir] : [])]) {
+              const r = await execEnv.createDir(dir, { recursive: true }, ctx);
+              if (!r.ok) throw new Error(r.error.message);
             }
           }
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          const errorCode = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code) : undefined;
-          if (errorCode === "staged_workspace_oversized") {
-            await runtime.commit(async (tx) => {
-              const current = (await tx.doc(KuloStateDoc)).tickets[task.input.ticketId];
-              if (current?.runEpoch === task.input.runEpoch && current.status !== "stopped" && current.status !== "closed") {
-                const question = `${message}\n是否确认授权在原项目目录直接修改，或缩小任务范围？`;
-                current.latestReport = {
-                  state: "blocked",
-                  summary: message,
-                  question,
-                  at: runtime.now(),
-                };
-                current.waiting = { reason: "user", since: runtime.now(), detail: question };
-              }
-              return { status: "running", checkpoint: { phase: "deliver_report" } };
-            }, context);
-            return;
-          }
-          if (!deps.envManager.getEnvDescriptor(ticket.envId)?.online) {
-            await runtime.commit(async (tx) => {
-              const state = await tx.doc(KuloStateDoc);
-              const current = state.tickets[task.input.ticketId];
-              if (current?.runEpoch === task.input.runEpoch && current.status !== "stopped" && current.status !== "closed") {
-                current.waiting = { reason: "env", since: runtime.now(), detail: message };
-                transitionTicketStatus(current, "pausing", runtime.now());
-              }
-              return { status: "running", checkpoint: { phase: "deliver_report" } };
-            }, context);
-            return;
-          }
-          await runtime.commit(async () => {
-            return {
-              status: "running",
-              checkpoint: {
-                phase: "deliver_report",
-                unansweredReason: `Environment '${ticket.envId}' preparation failed: ${message}`,
-              },
-            };
-          }, context);
-          return;
-        }
-
-        const preparedState = await runtime.snapshot(KuloStateDoc, context);
-        const preparedTicket = preparedState?.tickets[ticket.id];
-        if (!preparedTicket || preparedTicket.runEpoch !== task.input.runEpoch || preparedTicket.status !== "running") {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "aborted" } }), context);
-          return;
-        }
-
-        // A deterministic admission reattaches to the same turn after crash recovery.
-        const workerConv = await runtime.conversation(
-          ticket.workerConversationId as never,
-          context,
-        );
-        if (!workerConv) {
-          await runtime.commit(async () => ({
-            status: "running",
-            checkpoint: {
-              phase: "deliver_report",
-              unansweredReason: "Worker conversation record missing",
-            },
-          }), context);
-          return;
-        }
-
-        await deps.syncWorkerConversation?.(preparedTicket, context);
-
-        const pendingPrompt = preparedTicket.resumePrompt;
-        const pendingAttachmentIds = [...(preparedTicket.resumeAttachmentIds ?? [])];
-        const collab = !task.input.promptOverride && deps.prepareWorkerCollaborationContext
-          ? await deps.prepareWorkerCollaborationContext(preparedTicket, context).catch(() => undefined)
-          : undefined;
-        const rawPrompt = task.input.promptOverride
-          ? pendingPrompt && pendingPrompt !== task.input.promptOverride
-            ? `${task.input.promptOverride}\n\n<follow_up>\n${escapeXmlContent(pendingPrompt.trim())}\n</follow_up>`
-            : task.input.promptOverride
-          : formatWorkerInitialPrompt(preparedTicket, { ...collab, ...(pendingPrompt?.trim() ? { followUp: pendingPrompt } : {}) });
-        const attachmentIds = [...new Set([...(task.input.attachmentIds ?? []), ...pendingAttachmentIds])];
-        const promptContent = deps.uploads.buildMultimodalContent(
-          rawPrompt,
-          attachmentIds,
-        ).content;
-        const requestId = `kulo:worker-run:${ticket.id}:${task.input.runEpoch}`;
-
-        const submission = await workerConv.submit(
-          {
-            type: "input",
-            content: promptContent,
-            requestId,
-          },
-          context,
-        );
-
-        if (pendingPrompt !== undefined || pendingAttachmentIds.length > 0) {
-          await runtime.commit(async (tx) => {
-            const current = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (current?.runEpoch === task.input.runEpoch) reconcileConsumedResumeState(current, pendingPrompt, pendingAttachmentIds);
-            return undefined;
-          }, context);
-        }
-
-        const settled = await submission.wait(context);
-        // Also drain any mid-run steers queued into the worker conversation
-        await workerConv.waitForIdle(context);
-
-        let fallbackSummary: string | undefined;
-        let unansweredReason: string | undefined;
-        let unansweredDetail: string | undefined;
-
-        if (settled.status === "done" && settled.type === "input") {
-          // Extract assistant text in case the model finished without calling `kulo_report`
-          const history = await runtime.context(
-            ticket.workerConversationId as never,
-            context,
-          );
-          for (let i = history.entries.length - 1; i >= 0; i--) {
-            const entry = history.entries[i]!;
-            if (AssistantEntry.is(entry)) {
-              const msg = entry.model?.[0];
-              if (msg && msg.role === "assistant") {
-                const textParts = msg.content
-                  .filter((b): b is { type: "text"; text: string } => b.type === "text")
-                  .map((b) => b.text.trim())
-                  .filter(Boolean);
-                if (textParts.length > 0) {
-                  fallbackSummary = textParts.join("\n");
-                  break;
+          const msg = err instanceof Error ? err.message : String(err);
+          const code = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code) : undefined;
+          if (code === "staged_workspace_oversized" || !deps.envManager.getEnvDescriptor(t!.envId)?.online) {
+            await commitT(rt, ctx, ticketId, async (cur) => {
+              if (cur && !isStale(cur, runEpoch)) {
+                if (code === "staged_workspace_oversized") {
+                  const q = `${msg}\n是否确认授权在原项目目录直接修改，或缩小任务范围？`;
+                  cur.latestReport = { state: "blocked", summary: msg, question: q, at: rt.now() };
+                  cur.waiting = { reason: "user", since: rt.now(), detail: q };
+                } else {
+                  cur.waiting = { reason: "env", since: rt.now(), detail: msg };
+                  S.transitionTicketStatus(cur, "pausing", rt.now());
                 }
               }
-            }
+              return runPhase({ phase: "deliver_report" });
+            });
+            return;
           }
+          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: `Environment '${t!.envId}' preparation failed: ${msg}` }));
+          return;
+        }
+
+        const prepT = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[t!.id];
+        if (!prepT || prepT.runEpoch !== runEpoch || prepT.status !== "running") {
+          await commitVal(rt, ctx, ABORTED);
+          return;
+        }
+        const workerConv = await rt.conversation(t!.workerConversationId as never, ctx);
+        if (!workerConv) {
+          await commitVal(rt, ctx, runPhase({ phase: "deliver_report", unansweredReason: "Worker conversation record missing" }));
+          return;
+        }
+        await deps.syncWorkerConversation?.(prepT, ctx);
+        const pendPrompt = prepT.resumePrompt;
+        const pendAtts = [...(prepT.resumeAttachmentIds ?? [])];
+        const collab = !task.input.promptOverride && deps.prepareWorkerCollaborationContext
+          ? await deps.prepareWorkerCollaborationContext(prepT, ctx).catch(() => undefined) : undefined;
+        const rawPrompt = task.input.promptOverride
+          ? pendPrompt && pendPrompt !== task.input.promptOverride
+            ? `${task.input.promptOverride}\n\n<follow_up>\n${escapeXmlContent(pendPrompt.trim())}\n</follow_up>`
+            : task.input.promptOverride
+          : formatWorkerInitialPrompt(prepT, compact({ ...collab, followUp: pendPrompt?.trim() ? pendPrompt : undefined }));
+        const promptContent = deps.uploads.buildMultimodalContent(rawPrompt, [...new Set([...(task.input.attachmentIds ?? []), ...pendAtts])]).content;
+        const sub = await workerConv.submit({ type: "input", content: promptContent, requestId: `kulo:worker-run:${t!.id}:${runEpoch}` }, ctx);
+        if (pendPrompt !== undefined || pendAtts.length) {
+          await commitT(rt, ctx, t!.id, async (cur) => {
+            if (cur?.runEpoch === runEpoch) reconcileConsumedResumeState(cur, pendPrompt, pendAtts);
+            return undefined;
+          });
+        }
+        const settled = await sub.wait(ctx);
+        await workerConv.waitForIdle(ctx);
+        let fallbackSummary: string | undefined, unansweredReason: string | undefined, unansweredDetail: string | undefined;
+        if (settled.status === "done" && settled.type === "input") {
+          fallbackSummary = ES.extractFallbackAssistantText((await rt.context(t!.workerConversationId as never, ctx)).entries);
         } else if (settled.status === "unanswered") {
           unansweredReason = settled.reason;
-          if (settled.detail !== undefined) {
-            unansweredDetail =
-              typeof settled.detail === "string"
-                ? settled.detail
-                : JSON.stringify(settled.detail);
-          }
+          if (settled.detail !== undefined) unansweredDetail = typeof settled.detail === "string" ? settled.detail : JSON.stringify(settled.detail);
         }
-
-        await runtime.commit(async () => ({
-          status: "running",
-          checkpoint: {
-            phase: "deliver_report",
-            ...(fallbackSummary ? { fallbackSummary } : {}),
-            ...(unansweredReason ? { unansweredReason } : {}),
-            ...(unansweredDetail ? { unansweredDetail } : {}),
-          },
-        }), context);
+        await commitVal(rt, ctx, runPhase(compact({ phase: "deliver_report" as const, fallbackSummary, unansweredReason, unansweredDetail })));
       },
 
-      external_wait: async (task, runtime, context) => {
-        const ticket = (await runtime.snapshot(KuloStateDoc, context))?.tickets[task.input.ticketId];
-        if (!ticket || ticket.runEpoch !== task.input.runEpoch || ["stopped", "closed"].includes(ticket.status)) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "aborted" } }), context); return;
-        }
-        const execution = ticket.externalExecution;
-        if (!execution?.runId) throw new Error("外部任务缺少已持久化的执行标识。");
-        if (!deps.envManager.getEnvDescriptor(ticket.envId)?.online || deps.envManager.getConnectionState?.(ticket.envId) === "reconnecting") {
-          await runtime.commit(async () => ({ status: "sleeping", until: runtime.now() + 750, checkpoint: { phase: "external_wait" } }), context); return;
-        }
-        try {
-          const response = await deps.envManager.requestExternalAgent(ticket.envId, { operation: "inspect", runId: execution.runId, afterSequence: execution.lastSequence });
-          if (response.type !== "run") throw new Error("外部任务状态无效。");
-          let activeTicket = ticket;
-          let run = response.run;
-          if (run.id !== execution.runId || run.taskId !== ticket.id || run.runEpoch !== task.input.runEpoch || run.kind !== execution.binding.kind) throw new Error("外部任务执行归属不匹配。");
-          if (run.pendingReports?.length && deps.consumeExternalPendingReports) {
-            const ackReportIds = await deps.consumeExternalPendingReports(activeTicket, run.pendingReports, context);
-            if (ackReportIds.length > 0) {
-              const refreshed = await deps.envManager.requestExternalAgent(activeTicket.envId, {
-                operation: "inspect",
-                runId: execution.runId,
-                afterSequence: Math.max(execution.lastSequence ?? 0, run.nextSequence - 1),
-                ackReportIds,
-              });
-              if (refreshed.type === "run" && refreshed.run.id === execution.runId && refreshed.run.taskId === activeTicket.id && refreshed.run.runEpoch === task.input.runEpoch && refreshed.run.kind === execution.binding.kind) {
-                run = refreshed.run;
-              }
-              const latestSnap = (await runtime.snapshot(KuloStateDoc, context))?.tickets[task.input.ticketId];
-              if (latestSnap) activeTicket = latestSnap;
-            }
-          }
-          if (run.latestQuota) deps.onExternalAgentQuota?.(execution.binding, run.latestQuota);
-          if (run.contextUsage || run.activeSessionMode) {
-            deps.onExternalTelemetry?.({
-              ticketId: ticket.id, envId: ticket.envId, runEpoch: task.input.runEpoch,
-              ...(run.sessionId ?? execution.sessionId ? { sessionId: run.sessionId ?? execution.sessionId } : {}),
-              ...(run.contextUsage ? { contextUsage: run.contextUsage } : {}),
-              ...(run.activeSessionMode ? { activeSessionMode: run.activeSessionMode } : {}),
-            });
-          }
-          const extNow = activeTicket.externalExecution!;
-          const unchanged = !["completed", "failed", "cancelled", "uncertain"].includes(run.state) &&
-            run.events.length === 0 && run.permissions.length === 0 && !(extNow.pendingPermissions?.length) &&
-            extNow.sessionId === run.sessionId && extNow.lastSequence === Math.max(0, run.nextSequence - 1) &&
-            (!run.stagedCwd || extNow.stagedCwd === run.stagedCwd) && (!run.phase || extNow.phase === run.phase) &&
-            (!run.uncertainReason || extNow.uncertainReason === run.uncertainReason) &&
-            (!run.stagedDiff || JSON.stringify(extNow.stagedDiff) === JSON.stringify(run.stagedDiff)) &&
-            (!run.touchedFiles?.length || JSON.stringify(extNow.touchedFiles ?? []) === JSON.stringify(run.touchedFiles)) &&
-            (!run.readOnlyViolation || JSON.stringify(extNow.readOnlyViolation) === JSON.stringify(run.readOnlyViolation));
-          if (unchanged) { await runtime.sleepUntil(runtime.now() + 750, { phase: "external_wait" }, context); return; }
-          const redact = (value: string) => deps.redact?.(value) ?? value;
-          const origin = run.permissions.length ? await runtime.conversation((activeTicket.originConversationId ?? ROOT_CONVERSATION_ID) as never, context) : undefined;
-          const { fallbackNaturalReport, backfilledExplicitReady } = prepareCompletedExternalReports({ ticket: activeTicket, runEpoch: task.input.runEpoch, run, uploads: deps.uploads, redact, now: runtime.now() });
-          await runtime.commit(async (tx) => {
-            const live = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (!live || live.runEpoch !== task.input.runEpoch) return { status: "terminal", outcome: { status: "aborted" } };
-            applyExternalRunSnapshotToTicket(live, run, task.input.runEpoch, redact);
-            if (origin) for (const permission of run.permissions) {
-              const notified = live.externalExecution!.notifiedPermissions ?? [];
-              if (notified.includes(permission.id)) continue;
-              await injectEventToolsInTx(tx, origin.id, ["kulo_inspect", "kulo_external_permission"]);
-              await submitAutomaticChatInput(tx, origin, { type: "input", whenBusy: "followUp", requestId: `kulo:external-permission:${ticket.id}:${task.input.runEpoch}:${permission.id}`,
-                content: formatExternalPermissionMessage({ ticketId: ticket.id, title: ticket.title, permissionId: permission.id, runEpoch: task.input.runEpoch, permissionTitle: redact(permission.title), choicesJson: JSON.stringify(permission.choices) }),
-                entry: { kind: WorkerRelayEntry.kind, data: { ticketId: ticket.id, title: ticket.title, role: ticket.role, state: "blocked", summary: redact(permission.title), question: "本地客户端正在等待授权决定。", deliverable: null } } });
-              live.externalExecution!.notifiedPermissions = [...notified, permission.id];
-            }
-            updateExternalProgressReport(live, run, task.input.runEpoch, redact, runtime.now());
-            if (settleTerminalExternalRun({ live, run, runEpoch: task.input.runEpoch, fallbackNaturalReport, backfilledExplicitReady, redact, now: runtime.now() })) {
-              return { status: "running", checkpoint: { phase: "deliver_report" } };
-            }
-            return { status: "sleeping", until: runtime.now() + 750, checkpoint: { phase: "external_wait" } };
-          }, context);
-          deps.onTicketsChanged?.();
-        } catch (error) {
-          const message = deps.redact?.(error instanceof Error ? error.message : String(error)) ?? "外部执行状态待核对。";
-          const failures = (task.state.checkpoint.failures ?? 0) + 1;
-          await runtime.commit(async (tx) => {
-            const live = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (!live || live.runEpoch !== task.input.runEpoch) return { status: "terminal", outcome: { status: "aborted" } };
-            const action = settleExternalPollFailure({
-              live,
-              runEpoch: task.input.runEpoch,
-              failures,
-              message,
-              now: runtime.now(),
-            });
-            return action === "sleep"
-              ? { status: "sleeping", until: runtime.now() + 1500, checkpoint: { phase: "external_wait", failures } }
-              : { status: "running", checkpoint: { phase: "deliver_report" } };
-          }, context);
-        }
+      external_wait: async (task, rt, ctx) => {
+        await ES.pollExternalWorkerRun(deps, task.input, task.state.checkpoint.failures ?? 0, rt, ctx);
       },
 
-      deliver_report: async (task, runtime, context) => {
-        const snapshot = await runtime.snapshot(KuloStateDoc, context);
-        const pending = snapshot?.tickets[task.input.ticketId];
-        if (!pending || pending.runEpoch !== task.input.runEpoch) {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+      deliver_report: async (task, rt, ctx) => {
+        const { ticketId, runEpoch } = task.input;
+        const cp = task.state.checkpoint;
+        const snap = await rt.snapshot(S.KuloStateDoc, ctx);
+        const pending = snap?.tickets[ticketId];
+        if (!pending || pending.runEpoch !== runEpoch) {
+          await commitVal(rt, ctx, ABORTED);
           return;
         }
-        const quotaPauseCheckpoint = isQuotaPauseCheckpoint(task.state.checkpoint);
-        if (hasActiveSubagents(snapshot!, pending.id)) {
-          await runtime.commit(async (tx) => {
-            const state = await tx.doc(KuloStateDoc);
-            const current = state.tickets[pending.id];
-            if (current?.runEpoch === task.input.runEpoch && (current.waiting || quotaPauseCheckpoint)) {
-              transitionTicketStatus(current, "pausing", runtime.now());
-            }
-            return { status: "sleeping", until: runtime.now() + 300, checkpoint: task.state.checkpoint };
-          }, context);
+        const quotaCp = isQuotaPauseCheckpoint(cp);
+        if (S.hasActiveSubagents(snap!, pending.id)) {
+          await commitT(rt, ctx, pending.id, async (cur) => {
+            if (cur?.runEpoch === runEpoch && (cur.waiting || quotaCp)) S.transitionTicketStatus(cur, "pausing", rt.now());
+            return sleepPhase(rt.now() + 300, cp);
+          });
           return;
         }
-        const releaseTarget = !pending.waiting && quotaPauseCheckpoint
-          ? { ...pending, waiting: { reason: "quota" as const, since: runtime.now() } }
-          : pending;
-        const cleanup = await deps.prepareTicketRelease?.(releaseTarget, context);
-        let builtInStagedDiff: StagedWorkspaceDiffSummary | undefined;
-        let builtInZeroDiffDiscarded = false;
-        let externalZeroDiffDiscarded = false;
-        const willSettleReady =
-          !pending.waiting &&
-          !task.state.checkpoint.unansweredReason &&
-          (!pending.latestReport || pending.latestReport.state === "ready" || pending.latestReport.state === "progress");
-        const canInspectBuiltInStaged = Boolean(
-          !pending.externalExecution &&
-            pending.workspaceStaging?.mode === "staged" &&
-            pending.workspaceStaging.stagedCwd &&
-            !pending.workspaceStaging.appliedAt &&
-            !pending.workspaceStaging.discardedAt &&
-            pending.status !== "stopped" &&
-            pending.status !== "closed" &&
-            !(
-              pending.waiting &&
-              pending.waiting.reason !== "quota" &&
-              !(
-                (pending.waiting.reason === "user" || pending.waiting.reason === "coordinator") &&
-                pending.latestReport?.state === "blocked"
-              )
-            ),
-        );
-        if (canInspectBuiltInStaged && deps.inspectBuiltInStagedDiff) {
-          builtInStagedDiff = await deps.inspectBuiltInStagedDiff(pending, context).catch(() => undefined);
-          if (builtInStagedDiff && !builtInStagedDiff.hasChanges && willSettleReady && !cleanup?.cleanupPending && deps.discardBuiltInStagedWorkspace) {
-            await deps.discardBuiltInStagedWorkspace(pending, context).catch(() => {});
-            builtInZeroDiffDiscarded = true;
+        const relTarget = !pending.waiting && quotaCp ? { ...pending, waiting: { reason: "quota" as const, since: rt.now() } } : pending;
+        const cleanup = await deps.prepareTicketRelease?.(relTarget, ctx);
+        let builtInDiff: P.StagedWorkspaceDiffSummary | undefined;
+        let builtInZeroDiscarded = false, extZeroDiscarded = false;
+        let parked = false, interruptedContinue = false, settledRun = false;
+        let waitingReason: P.TicketWait["reason"] | undefined;
+        let relay: {
+          ticketId: string; title: string; role: string; boardId?: string; reviewTicketId?: string; originConvId?: number;
+          report: P.WorkerReportRecord; stagedDiff?: P.StagedWorkspaceDiffSummary;
+          uncertainReason?: P.ExternalAgentUncertainReason; hasNativeSession?: boolean;
+        } | undefined;
+        const willReady = !pending.waiting && !cp.unansweredReason
+          && (!pending.latestReport || pending.latestReport.state === "ready" || pending.latestReport.state === "progress");
+        const ws = pending.workspaceStaging, ext = pending.externalExecution;
+        if (
+          !ext && ws?.mode === "staged" && ws.stagedCwd && !ws.appliedAt && !ws.discardedAt && !isTicketClosed(pending)
+          && !(pending.waiting && pending.waiting.reason !== "quota" && !isBlockedWait(pending.waiting, pending.latestReport))
+          && deps.inspectBuiltInStagedDiff
+        ) {
+          builtInDiff = await deps.inspectBuiltInStagedDiff(pending, ctx).catch(() => undefined);
+          if (builtInDiff && !builtInDiff.hasChanges && willReady && !cleanup?.cleanupPending && deps.discardBuiltInStagedWorkspace) {
+            await deps.discardBuiltInStagedWorkspace(pending, ctx).catch(() => {});
+            builtInZeroDiscarded = true;
           }
         }
         if (
-          pending.externalExecution?.workspaceMode === "staged" &&
-          pending.externalExecution.stagedCwd &&
-          !pending.externalExecution.stagedAppliedAt &&
-          pending.externalExecution.stagedDiff?.hasChanges === false &&
-          pending.externalExecution.runId &&
-          willSettleReady &&
-          !cleanup?.cleanupPending &&
-          pending.status !== "stopped" &&
-          pending.status !== "closed"
+          ext?.workspaceMode === "staged" && ext.stagedCwd && !ext.stagedAppliedAt && ext.stagedDiff?.hasChanges === false
+          && ext.runId && willReady && !cleanup?.cleanupPending && !isTicketClosed(pending)
         ) {
-          await deps.envManager.requestExternalAgent(pending.envId, {
-            operation: "close",
-            runId: pending.externalExecution.runId,
-            discardStaged: true,
-          }).catch(() => {});
-          externalZeroDiffDiscarded = true;
+          await deps.envManager.requestExternalAgent(pending.envId, { operation: "close", runId: ext.runId, discardStaged: true }).catch(() => {});
+          extZeroDiscarded = true;
         }
-        const evidenceEntries = pending.workerConversationId
-          ? (await runtime.context(pending.workerConversationId as never, context)).entries : [];
-        const evidence = evidenceEntries.flatMap((entry) => {
-          const message = entry.model?.[0];
-          const native = nativeSearchEvidence(message);
-          if (native.sources.length) return [{ sources: native.sources, searchSuggestions: native.searchSuggestions.join("\n") }];
-          if (!ToolResultEntry.is(entry)) return [];
-          if (message?.role !== "toolResult" || message.isError || !["web_search", "web_fetch"].includes(message.toolName)) return [];
-          return [message.details as { sources?: unknown; searchSuggestions?: unknown } | undefined];
-        });
-        const availableSources = sanitizeSearchSources(evidence.flatMap((details) => sanitizeSearchSources(details?.sources)));
-        let parked = false;
-        let interruptedContinue = false;
-        let waitingReason: TicketWait["reason"] | undefined;
-        let settledCurrentRun = false;
-        let relayPayload:
-          | {
-              ticketId: string;
-              title: string;
-              role: string;
-              boardId?: string;
-              reviewTicketId?: string;
-              originConvId?: number;
-              report: WorkerReportRecord;
-              stagedDiff?: StagedWorkspaceDiffSummary;
-              uncertainReason?: ExternalAgentUncertainReason;
-              hasNativeSession?: boolean;
-            }
-          | undefined;
+        const { evidence, availableSources } = ES.collectSearchEvidence(
+          pending.workerConversationId ? (await rt.context(pending.workerConversationId as never, ctx)).entries : [],
+        );
 
-        await runtime.commit(async (tx) => {
-          const state = await tx.doc(KuloStateDoc);
-          const ticket = state.tickets[task.input.ticketId];
-          if (!ticket || ticket.runEpoch !== task.input.runEpoch) {
-            return { status: "terminal", outcome: { status: "completed", result: null } };
+        await commitT(rt, ctx, ticketId, async (t, st, tx) => {
+          if (!t || t.runEpoch !== runEpoch) return COMPLETED;
+          if (cleanup) t.cleanupPending = cleanup.cleanupPending;
+          settledRun = true;
+          if (t.activeTaskId === (task.id as number)) t.activeTaskId = undefined;
+          const now = rt.now();
+          t.updatedAt = now;
+          if (isTicketClosed(t)) {
+            S.releaseSlot(st, t.id);
+            return COMPLETED;
           }
-
-          if (cleanup) ticket.cleanupPending = cleanup.cleanupPending;
-          settledCurrentRun = true;
-
-          if (ticket.activeTaskId === (task.id as number)) ticket.activeTaskId = undefined;
-          const now = runtime.now();
-          ticket.updatedAt = now;
-
-          if (ticket.status === "stopped" || ticket.status === "closed") {
-            releaseSlot(state, ticket.id);
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }
-
-          if (ticket.externalExecution?.interruptPending && ticket.wakePending && ticket.resumePrompt) {
-            delete ticket.externalExecution.interruptPending;
-            transitionTicketStatus(ticket, "waiting", now);
-            ticket.waiting = { reason: "time", since: now, until: now, detail: "中断后继续补充要求" };
-            releaseSlot(state, ticket.id, { releaseWrite: !hasPendingWorkspaceApply(ticket) });
+          if (t.externalExecution?.interruptPending && t.wakePending && t.resumePrompt) {
+            delete t.externalExecution.interruptPending;
+            S.transitionTicketStatus(t, "waiting", now);
+            t.waiting = { reason: "time", since: now, until: now, detail: "中断后继续补充要求" };
+            S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
             parked = true;
-            if (!ticket.cleanupPending) interruptedContinue = true;
-            return { status: "terminal", outcome: { status: "completed", result: null } };
+            if (!t.cleanupPending) interruptedContinue = true;
+            return COMPLETED;
           }
-
-          if (
-            ticket.waiting &&
-            !(
-              (ticket.waiting.reason === "user" || ticket.waiting.reason === "coordinator") &&
-              ticket.latestReport?.state === "blocked"
-            )
-          ) {
-            if (
-              ticket.waiting.reason === "quota" &&
-              builtInStagedDiff &&
-              ticket.workspaceStaging?.mode === "staged" &&
-              !ticket.workspaceStaging.appliedAt &&
-              !ticket.workspaceStaging.discardedAt
-            ) {
-              ticket.workspaceStaging.stagedDiff = JSON.parse(JSON.stringify(builtInStagedDiff)) as StagedWorkspaceDiffSummary;
-            }
-            transitionTicketStatus(ticket, "waiting", now);
-            releaseSlot(state, ticket.id, {
-              releaseWrite: ticket.waiting.reason === "quota" ? false : !hasPendingWorkspaceApply(ticket),
-            });
+          const parkWait = (reason: P.TicketWait["reason"], releaseWrite: boolean) => {
+            S.transitionTicketStatus(t, "waiting", now);
+            S.releaseSlot(st, t.id, { releaseWrite });
             parked = true;
-            waitingReason = ticket.waiting.reason;
-            if (ticket.waiting.reason === "time") {
-              const until = ticket.waiting.until;
+            waitingReason = reason;
+          };
+          if (t.waiting && !isBlockedWait(t.waiting, t.latestReport)) {
+            if (t.waiting.reason === "quota") attachBuiltInDiff(t, builtInDiff);
+            parkWait(t.waiting.reason, t.waiting.reason === "quota" ? false : !S.hasPendingWorkspaceApply(t));
+            if (t.waiting.reason === "time") {
+              const until = t.waiting.until;
               if (until === undefined || !Number.isFinite(until) || until < 0) throw new Error("Timed Worker wait requires a valid deadline");
-              ticket.activeTaskId = task.id as number;
-              return { status: "sleeping", until: Math.max(runtime.now(), until), checkpoint: { phase: "wait_until" } };
+              t.activeTaskId = task.id as number;
+              return sleepPhase(Math.max(now, until), { phase: "wait_until" });
             }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
+            return COMPLETED;
           }
 
-          const latest = ticket.latestReport;
-          let finalReport: WorkerReportRecord;
-
-          const builtInQuotaPause =
-            !(latest && (latest.state === "ready" || latest.state === "blocked" || latest.state === "failed")) &&
-            task.state.checkpoint.unansweredReason
-              ? classifyQuotaPauseFromUnanswered({
-                  ticket,
-                  unansweredReason: task.state.checkpoint.unansweredReason,
-                  unansweredDetail: task.state.checkpoint.unansweredDetail,
-                  ...deps.getWorkerModelContext?.(ticket),
-                  redact: deps.redact,
-                  now,
-                })
-              : undefined;
-          if (builtInQuotaPause) {
-            if (
-              builtInStagedDiff &&
-              ticket.workspaceStaging?.mode === "staged" &&
-              !ticket.workspaceStaging.appliedAt &&
-              !ticket.workspaceStaging.discardedAt
-            ) {
-              ticket.workspaceStaging.stagedDiff = JSON.parse(JSON.stringify(builtInStagedDiff)) as StagedWorkspaceDiffSummary;
-            }
-            ticket.quotaPause = builtInQuotaPause;
-            ticket.waiting = { reason: "quota", since: now, detail: builtInQuotaPause.errorMessage };
-            ticket.latestReport = {
-              state: "progress",
-              summary: `额度已暂停：${builtInQuotaPause.errorMessage}`,
-              at: now,
-            };
-            ticket.recovery = undefined;
-            delete ticket.finalRelayPending;
-            transitionTicketStatus(ticket, "waiting", now);
-            releaseSlot(state, ticket.id, { releaseWrite: false });
-            parked = true;
-            waitingReason = "quota";
-            return { status: "terminal", outcome: { status: "completed", result: null } };
+          const latest = t.latestReport;
+          const hasSettled = Boolean(latest && (latest.state === "ready" || latest.state === "blocked" || latest.state === "failed"));
+          const quotaPause = !hasSettled && cp.unansweredReason
+            ? classifyQuotaPauseFromUnanswered({
+                ticket: t, unansweredReason: cp.unansweredReason, unansweredDetail: cp.unansweredDetail,
+                ...deps.getWorkerModelContext?.(t), redact: deps.redact, now,
+              })
+            : undefined;
+          if (quotaPause) {
+            attachBuiltInDiff(t, builtInDiff);
+            t.quotaPause = quotaPause;
+            t.waiting = { reason: "quota", since: now, detail: quotaPause.errorMessage };
+            t.latestReport = { state: "progress", summary: `额度已暂停：${quotaPause.errorMessage}`, at: now };
+            t.recovery = undefined;
+            delete t.finalRelayPending;
+            parkWait("quota", false);
+            return COMPLETED;
           }
 
-          if (
-            latest &&
-            (latest.state === "ready" ||
-              latest.state === "blocked" ||
-              latest.state === "failed")
-          ) {
-            finalReport = latest;
-          } else if (task.state.checkpoint.unansweredReason) {
-            const desc = describeKuloError({
-              reason: task.state.checkpoint.unansweredReason,
-              detail: task.state.checkpoint.unansweredDetail,
-            });
-            const opaque = desc.kind === "unknown" && desc.hint === "请求处理过程中遇到异常，请稍后重试。" ? (deps.redact?.(desc.rawDetail ?? task.state.checkpoint.unansweredReason) ?? "").replace(/\s+/g, " ").trim().slice(0, 300) : "";
-            finalReport = {
-              state: "failed",
-              summary: desc.isUserAbort ? "任务已手动停止。" : `${desc.title}：${opaque || desc.hint}`,
-              at: now,
-            };
-            ticket.latestReport = finalReport;
+          let finalReport: P.WorkerReportRecord;
+          if (hasSettled) finalReport = latest!;
+          else if (cp.unansweredReason) {
+            const desc = P.describeKuloError({ reason: cp.unansweredReason, detail: cp.unansweredDetail });
+            const opaque = desc.kind === "unknown" && desc.hint === "请求处理过程中遇到异常，请稍后重试。"
+              ? (deps.redact?.(desc.rawDetail ?? cp.unansweredReason) ?? "").replace(/\s+/g, " ").trim().slice(0, 300) : "";
+            finalReport = { state: "failed", summary: desc.isUserAbort ? "任务已手动停止。" : `${desc.title}：${opaque || desc.hint}`, at: now };
           } else {
+            finalReport = { state: "ready", summary: cp.fallbackSummary?.slice(0, 1200) || "后台任务已执行完毕。", at: now };
+          }
+          const pendArts = [...new Map([...(st.workerArtifacts?.[t.id] ?? []), ...(finalReport.attachments ?? [])].map((a) => [a.id, a])).values()];
+          if (pendArts.length) finalReport = { ...finalReport, attachments: pendArts };
+          const delivFail = st.fileDeliveryFailures?.[t.id];
+          if (finalReport.state === "ready" && delivFail?.runEpoch === t.runEpoch && Object.keys(delivFail.errors).length) {
             finalReport = {
-              state: "ready",
-              summary:
-                task.state.checkpoint.fallbackSummary?.slice(0, 1200) ||
-                "后台任务已执行完毕。",
-              at: now,
+              ...finalReport, state: "failed", summary: "产物未能全部提交给主 Agent 审核。",
+              deliverable: [finalReport.deliverable, ...Object.values(delivFail.errors)].filter(Boolean).join("\n"),
             };
-            ticket.latestReport = finalReport;
           }
-
-          const pendingArtifacts = [...new Map([...(state.workerArtifacts?.[ticket.id] ?? []), ...(finalReport.attachments ?? [])].map((asset) => [asset.id, asset])).values()];
-          if (pendingArtifacts.length) {
-            finalReport = { ...finalReport, attachments: pendingArtifacts };
-            ticket.latestReport = finalReport;
+          t.latestReport = finalReport;
+          if (t.workspaceStaging?.mode === "staged" && !t.workspaceStaging.appliedAt && !t.workspaceStaging.discardedAt) {
+            if (builtInZeroDiscarded && finalReport.state === "ready") {
+              t.workspaceStaging.discardedAt = now;
+              delete t.workspaceStaging.stagedCwd;
+              delete t.workspaceStaging.stagedDiff;
+            } else attachBuiltInDiff(t, builtInDiff);
           }
-          const deliveryFailure = state.fileDeliveryFailures?.[ticket.id];
-          if (finalReport.state === "ready" && deliveryFailure?.runEpoch === ticket.runEpoch && Object.keys(deliveryFailure.errors).length) {
-            finalReport = { ...finalReport, state: "failed", summary: "产物未能全部提交给主 Agent 审核。", deliverable: [finalReport.deliverable, ...Object.values(deliveryFailure.errors)].filter(Boolean).join("\n") };
-            ticket.latestReport = finalReport;
+          if (extZeroDiscarded && finalReport.state === "ready" && t.externalExecution?.workspaceMode === "staged" && !t.externalExecution.stagedAppliedAt) {
+            delete t.externalExecution.stagedCwd;
           }
-          if (ticket.workspaceStaging?.mode === "staged" && !ticket.workspaceStaging.appliedAt && !ticket.workspaceStaging.discardedAt) {
-            if (builtInZeroDiffDiscarded && finalReport.state === "ready") {
-              ticket.workspaceStaging.discardedAt = now;
-              delete ticket.workspaceStaging.stagedCwd;
-              delete ticket.workspaceStaging.stagedDiff;
-            } else if (builtInStagedDiff) {
-              ticket.workspaceStaging.stagedDiff = JSON.parse(JSON.stringify(builtInStagedDiff)) as StagedWorkspaceDiffSummary;
-            }
-          }
-          if (externalZeroDiffDiscarded && finalReport.state === "ready" && ticket.externalExecution?.workspaceMode === "staged" && !ticket.externalExecution.stagedAppliedAt) {
-            delete ticket.externalExecution.stagedCwd;
-          }
-          transitionTicketStatus(ticket, finalReport.state === "blocked" ? "waiting" : finalReport.state === "progress" ? "ready" : finalReport.state, now);
-          if (finalReport.state !== "blocked") settlePendingSubagentsInTx(state, ticket.id, now);
+          S.transitionTicketStatus(t, finalReport.state === "blocked" ? "waiting" : finalReport.state === "progress" ? "ready" : finalReport.state, now);
+          if (finalReport.state !== "blocked") settlePendingSubagentsInTx(st, t.id, now);
           if (finalReport.state === "blocked") {
-            const keepUserWait = ticket.waiting?.reason === "user";
-            ticket.waiting = keepUserWait
-              ? {
-                  ...ticket.waiting!,
-                  detail: ticket.waiting!.detail ?? finalReport.question ?? finalReport.summary,
-                }
-              : {
-                  reason: "coordinator",
-                  since: now,
-                  detail: finalReport.question ?? finalReport.summary,
-                };
-            waitingReason = ticket.waiting.reason;
-          } else {
-            ticket.waiting = undefined;
-          }
-          releaseSlot(state, ticket.id, { releaseWrite: !hasPendingWorkspaceApply(ticket) });
-          if (finalReport.state === "ready") resolveSupersededTickets(state, ticket, now);
+            t.waiting = t.waiting?.reason === "user"
+              ? { ...t.waiting, detail: t.waiting.detail ?? finalReport.question ?? finalReport.summary }
+              : { reason: "coordinator", since: now, detail: finalReport.question ?? finalReport.summary };
+            waitingReason = t.waiting.reason;
+          } else t.waiting = undefined;
+          S.releaseSlot(st, t.id, { releaseWrite: !S.hasPendingWorkspaceApply(t) });
+          if (finalReport.state === "ready") resolveSupersededTickets(st, t, now);
           if (finalReport.state === "failed" && deps.recoveryTask) {
-            if (ticket.autoRecoverySuppressed) {
-              transitionTicketStatus(ticket, "closed", now);
-              ticket.closure = { kind: "obsolete", reason: "已忽略此前问题的自动恢复", at: now };
-              ticket.recovery = undefined;
-              delete ticket.finalRelayPending;
+            if (t.autoRecoverySuppressed) {
+              S.transitionTicketStatus(t, "closed", now);
+              t.closure = { kind: "obsolete", reason: "已忽略此前问题的自动恢复", at: now };
+              t.recovery = undefined;
+              delete t.finalRelayPending;
               return undefined;
             }
-            const outward = epochOutwardActions(ticket, task.input.runEpoch);
-            if (outward.length > 0) {
+            const outward = epochOutwardActions(t, runEpoch);
+            if (outward.length) {
               const warning = formatOutwardActionsSummary(outward);
-              finalReport = {
-                ...finalReport,
-                summary: finalReport.summary.includes(warning)
-                  ? finalReport.summary
-                  : `${finalReport.summary}\n\n${warning}`,
-              };
-              ticket.latestReport = finalReport;
-              ticket.recovery = undefined;
+              if (!finalReport.summary.includes(warning)) {
+                finalReport = { ...finalReport, summary: `${finalReport.summary}\n\n${warning}` };
+                t.latestReport = finalReport;
+              }
+              t.recovery = undefined;
             } else {
-              const existed = Boolean(ticket.recovery);
-              const recovery = beginTicketRecovery(ticket, now);
-              delete ticket.finalRelayPending;
-              if (!existed && (recovery.rootTicketId ?? ticket.id) === ticket.id) {
-                await tx.createTask(deps.recoveryTask, { ticketId: ticket.id, startedAt: recovery.startedAt },
-                  { ownership: { kind: "conversation" }, background: true });
+              const existed = Boolean(t.recovery);
+              const recovery = beginTicketRecovery(t, now);
+              delete t.finalRelayPending;
+              if (!existed && (recovery.rootTicketId ?? t.id) === t.id) {
+                await tx.createTask(deps.recoveryTask, { ticketId: t.id, startedAt: recovery.startedAt }, { ownership: { kind: "conversation" }, background: true });
               }
               return undefined;
             }
           }
-          ticket.finalRelayPending = true;
-          const activeStagedDiff =
-            ticket.workspaceStaging?.mode === "staged" &&
-            !ticket.workspaceStaging.appliedAt &&
-            !ticket.workspaceStaging.discardedAt &&
-            ticket.workspaceStaging.stagedDiff?.hasChanges
-              ? ticket.workspaceStaging.stagedDiff
-              : ticket.externalExecution?.workspaceMode === "staged" &&
-                  !ticket.externalExecution.stagedAppliedAt &&
-                  ticket.externalExecution.stagedDiff?.hasChanges
-                ? ticket.externalExecution.stagedDiff
-                : undefined;
-          relayPayload = {
-            ticketId: String(ticket.id),
-            title: String(ticket.title),
-            role: String(ticket.role),
-            ...(ticket.boardId ? { boardId: ticket.boardId } : {}),
-            ...(ticket.reviewTicketId ? { reviewTicketId: ticket.reviewTicketId } : {}),
-            ...(ticket.originConversationId !== undefined
-              ? { originConvId: ticket.originConversationId }
-              : {}),
-            ...(activeStagedDiff
-              ? { stagedDiff: JSON.parse(JSON.stringify(activeStagedDiff)) as StagedWorkspaceDiffSummary }
-              : {}),
-            ...(ticket.externalExecution?.uncertainReason ? { uncertainReason: ticket.externalExecution.uncertainReason } : {}),
-            ...(ticket.externalExecution?.sessionId ? { hasNativeSession: true } : {}),
-            report: {
-              state: finalReport.state,
-              summary: finalReport.summary,
-              ...(finalReport.deliverable ? { deliverable: finalReport.deliverable } : {}),
-              ...(finalReport.attachments?.length ? { attachments: JSON.parse(JSON.stringify(finalReport.attachments)) as WorkerReportRecord["attachments"] } : {}),
-              ...(finalReport.overflowAsset ? { overflowAsset: { ...finalReport.overflowAsset } } : {}),
-              ...(finalReport.readOnlyViolation ? { readOnlyViolation: JSON.parse(JSON.stringify(finalReport.readOnlyViolation)) as WorkerReportRecord["readOnlyViolation"] } : {}),
-              ...(finalReport.question ? { question: finalReport.question } : {}),
-              ...(finalReport.options?.length ? { options: [...finalReport.options] } : {}),
-              at: finalReport.at,
-            },
-          };
-
+          t.finalRelayPending = true;
+          const activeDiff = S.hasPendingWorkspaceApply(t) ? (t.workspaceStaging?.stagedDiff ?? t.externalExecution?.stagedDiff) : undefined;
+          relay = compact({
+            ticketId: String(t.id), title: String(t.title), role: String(t.role),
+            boardId: t.boardId, reviewTicketId: t.reviewTicketId, originConvId: t.originConversationId,
+            stagedDiff: activeDiff ? cloneDurable(activeDiff) : undefined,
+            uncertainReason: t.externalExecution?.uncertainReason, hasNativeSession: t.externalExecution?.sessionId ? true : undefined,
+            report: cloneDurable(finalReport),
+          });
           return undefined;
-        }, context);
+        });
 
-        if (settledCurrentRun) {
-          await deps.onTicketSettled?.(task.input.ticketId);
-          if (waitingReason) deps.onTicketWaiting?.(task.input.ticketId, waitingReason);
+        if (settledRun) {
+          await deps.onTicketSettled?.(ticketId);
+          if (waitingReason) deps.onTicketWaiting?.(ticketId, waitingReason);
           deps.onTicketsChanged?.();
         }
         if (parked) {
-          deps.onInlineCandidateSettled?.(task.input.ticketId);
-          if (interruptedContinue) await deps.resumeWaitingTicket?.(task.input.ticketId, context);
+          deps.onInlineCandidateSettled?.(ticketId);
+          if (interruptedContinue) await deps.resumeWaitingTicket?.(ticketId, ctx);
           return;
         }
-
-        if (!relayPayload) {
-          deps.onInlineCandidateSettled?.(task.input.ticketId);
+        if (!relay) deps.onInlineCandidateSettled?.(ticketId);
+        if (pending.externalExecution && relay && deps.retainExternalMemory) {
+          await deps.retainExternalMemory(pending, relay.report, ctx).catch(() => {});
         }
-
-        if (pending.externalExecution && relayPayload && deps.retainExternalMemory) {
-          await deps.retainExternalMemory(pending, relayPayload.report, context).catch(() => {});
-        }
-
-        // Relay terminal/blocked outcome back to Kulo root conversation BEFORE marking task terminal!
-        if (relayPayload) {
-          const targetConvId = (relayPayload.originConvId ?? ROOT_CONVERSATION_ID) as never;
-          const targetConv =
-            (await runtime.conversation(targetConvId, context)) ??
-            (await runtime.conversation(ROOT_CONVERSATION_ID, context));
+        if (relay) {
+          const targetConv = (await rt.conversation((relay.originConvId ?? ROOT_CONVERSATION_ID) as never, ctx))
+            ?? (await rt.conversation(ROOT_CONVERSATION_ID, ctx));
           if (targetConv) {
-            const { ticketId, title, role, boardId, reviewTicketId, report, stagedDiff, uncertainReason, hasNativeSession } = relayPayload;
+            const { title, role, boardId, reviewTicketId, report, stagedDiff, uncertainReason, hasNativeSession } = relay;
             const sources = selectCitedSources([report.summary, report.deliverable ?? ""].join("\n"), availableSources);
-            const searchSuggestions = sources.length ? [...new Set(evidence.flatMap((details) => typeof details?.searchSuggestions === "string" && details.searchSuggestions.length <= 24_000 ? [details.searchSuggestions] : []))].slice(-3) : [];
-            const stagedLines = stagedDiff ? formatStagedDiffRelayLines(stagedDiff) : [];
-            const relayText = formatWorkerRelayMessage({
-              ticketId,
-              title,
-              role,
-              ...(boardId ? { boardId } : {}),
-              ...(reviewTicketId ? { reviewTicketId } : {}),
-              report,
-              stagedLines,
-              sources,
-              uncertainReason,
-              hasNativeSession,
-            });
-
-            const eventTools: string[] = [];
-            if (stagedDiff) {
-              eventTools.push("kulo_inspect_staged_diff", "kulo_apply_staged_changes");
-            }
-            if (boardId) {
-              eventTools.push("kulo_task_board");
-            }
-            if (report.attachments?.length) {
-              eventTools.push("kulo_inspect_asset", "kulo_publish_asset");
-            } else if (report.overflowAsset) {
-              eventTools.push("kulo_inspect_asset");
-            }
-            if (report.state === "failed" || report.state === "blocked") {
-              eventTools.push("kulo_inspect");
-            }
-            if (report.state === "blocked") {
-              eventTools.push("kulo_ticket_ask_user");
-            }
-
-            if (deps.onOriginConversationRelayed) {
-              await deps.onOriginConversationRelayed(Number(targetConv.id), context).catch(() => {});
-            }
-            let notifyInlineWaiter = false;
-            await runtime.commit(async (tx) => {
-              const state = await tx.doc(KuloStateDoc);
-              const currentTicket = state.tickets[ticketId];
-              if (currentTicket?.deliveryClaim === "claimed_inline") {
-                return undefined;
-              }
-              if (currentTicket?.deliveryClaim === "inline_waiting") {
-                const inlineEval = evaluateInlineClaim({
-                  ticket: currentTicket,
-                  report,
-                  stagedDiff,
-                  workerArtifacts: state.workerArtifacts?.[ticketId],
-                  sources,
-                });
-                notifyInlineWaiter = true;
-                if (inlineEval.canClaimInline && inlineEval.inlineResult) {
-                  if (inlineEval.inlineTools.length > 0) {
-                    await injectEventToolsInTx(tx, targetConv.id, inlineEval.inlineTools);
-                  }
-                  currentTicket.deliveryClaim = "claimed_inline";
-                  currentTicket.inlineResult = inlineEval.inlineResult;
+            const searchSuggestions = sources.length
+              ? [...new Set(evidence.flatMap((d) => (typeof d?.searchSuggestions === "string" && d.searchSuggestions.length <= 24_000 ? [d.searchSuggestions] : [])))].slice(-3)
+              : [];
+            const relayText = formatWorkerRelayMessage(compact({
+              ticketId, title, role, boardId, reviewTicketId, report,
+              stagedLines: stagedDiff ? formatStagedDiffRelayLines(stagedDiff) : [], sources, uncertainReason, hasNativeSession,
+            }));
+            const eventTools = ES.resolveRelayEventTools(stagedDiff, boardId, report);
+            if (deps.onOriginConversationRelayed) await deps.onOriginConversationRelayed(Number(targetConv.id), ctx).catch(() => {});
+            let notifyInline = false;
+            await commitT(rt, ctx, ticketId, async (cur, st, tx) => {
+              if (cur?.deliveryClaim === "claimed_inline") return undefined;
+              if (cur?.deliveryClaim === "inline_waiting") {
+                const ev = evaluateInlineClaim({ ticket: cur, report, stagedDiff, workerArtifacts: st.workerArtifacts?.[ticketId], sources });
+                notifyInline = true;
+                if (ev.canClaimInline && ev.inlineResult) {
+                  if (ev.inlineTools.length) await injectEventToolsInTx(tx, targetConv.id, ev.inlineTools);
+                  cur.deliveryClaim = "claimed_inline";
+                  cur.inlineResult = ev.inlineResult;
                   return undefined;
                 }
-                currentTicket.deliveryClaim = "escalated";
+                cur.deliveryClaim = "escalated";
               }
-              if (eventTools.length > 0) {
-                await injectEventToolsInTx(tx, targetConv.id, eventTools);
-              }
-              await submitAutomaticChatInput(tx, targetConv,
-              {
-                type: "input",
-                content: relayText,
-                whenBusy: "followUp",
-                requestId: `kulo:relay:${ticketId}:${task.input.runEpoch}`,
+              if (eventTools.length) await injectEventToolsInTx(tx, targetConv.id, eventTools);
+              await submitAutomaticChatInput(tx, targetConv, {
+                type: "input", content: relayText, whenBusy: "followUp", requestId: `kulo:relay:${ticketId}:${runEpoch}`,
                 entry: {
-                  kind: WorkerRelayEntry.kind,
-                  data: {
-                    ticketId,
-                    title,
-                    role,
-                    state: report.state,
-                    summary: report.summary,
-                    deliverable: report.deliverable ?? null,
-                    ...(report.attachments?.length ? { pendingAssets: report.attachments.map((asset) => asset.id) } : {}),
-                    question: report.question ?? null,
-                    ...(sources.length ? { sources } : {}),
-                    ...(searchSuggestions.length ? { searchSuggestions } : {}),
-                  },
+                  kind: S.WorkerRelayEntry.kind,
+                  data: compact({
+                    ticketId, title, role, state: report.state, summary: report.summary, deliverable: report.deliverable ?? null,
+                    pendingAssets: report.attachments?.length ? report.attachments.map((a) => a.id) : undefined,
+                    question: report.question ?? null, sources: sources.length ? sources : undefined,
+                    searchSuggestions: searchSuggestions.length ? searchSuggestions : undefined,
+                  }),
                 },
               });
               return undefined;
-            }, context);
-            if (notifyInlineWaiter) {
-              deps.onInlineCandidateSettled?.(ticketId);
-            }
+            });
+            if (notifyInline) deps.onInlineCandidateSettled?.(ticketId);
           }
         }
 
-        let repeated = false;
-        let continueExternal = false;
-        await runtime.commit(async tx => {
-          const state = await tx.doc(KuloStateDoc);
-          const settingsDoc = await tx.doc(SettingsAssistantDoc);
-          const ticket = state.tickets[task.input.ticketId];
-          if (ticket && ticket.runEpoch === task.input.runEpoch) {
-            delete ticket.finalRelayPending;
-          }
-          const origin = ticket && state.topics?.[ticket.originTopicId ?? "root"];
-          const settingsConv = parseSettingsTopicConversationId(ticket?.originTopicId);
-          const originAlive = settingsConv !== null
-            ? isActiveSettingsConversation(settingsConv, settingsDoc)
-            : Boolean(origin && origin.deletedAt === undefined && !origin.archived);
-          if (ticket?.runEpoch === task.input.runEpoch && ticket.status === "ready" && ticket.externalExecution &&
-              ticket.wakePending && ticket.resumePrompt && !ticket.cleanupPending) {
-            transitionTicketStatus(ticket, "waiting", runtime.now());
-            ticket.waiting = { reason: "time", since: runtime.now(), until: runtime.now(), detail: "继续已收到的补充要求" };
+        let repeated = false, continueExternal = false;
+        await commitT(rt, ctx, ticketId, async (t, st, tx) => {
+          if (t?.runEpoch === runEpoch) delete t.finalRelayPending;
+          const originAlive = Boolean(t && TD.isTicketOriginTopicAlive(st, await tx.doc(SettingsAssistantDoc), t.originTopicId, true));
+          if (t?.runEpoch === runEpoch && t.status === "ready" && t.externalExecution && t.wakePending && t.resumePrompt && !t.cleanupPending) {
+            S.transitionTicketStatus(t, "waiting", rt.now());
+            t.waiting = { reason: "time", since: rt.now(), until: rt.now(), detail: "继续已收到的补充要求" };
             continueExternal = true;
-            return { status: "terminal", outcome: { status: "completed", result: null } };
+            return COMPLETED;
           }
-          if (ticket?.runEpoch === task.input.runEpoch && ticket.status === "ready" &&
-              ticket.schedule?.repeatEverySeconds && ticket.schedule.deletedAt === undefined && originAlive) {
-            const interval = ticket.schedule.repeatEverySeconds * 1000;
-            const now = runtime.now();
-            const nextRunAt = ticket.schedule.executeAt + (Math.floor((now - ticket.schedule.executeAt) / interval) + 1) * interval;
-            ticket.schedule.nextRunAt = nextRunAt;
-            if (hasPendingWorkspaceApply(ticket)) {
-              // Defer next scheduled execution until current staged changes are applied or discarded.
-              ticket.updatedAt = now;
-              repeated = true;
-              return { status: "terminal", outcome: { status: "completed", result: null } };
-            }
-            ticket.waiting = { reason: "time", since: now, until: nextRunAt, detail: "等待下次定时执行" };
-            transitionTicketStatus(ticket, "waiting", now);
-            ticket.activeTaskId = Number(task.id);
-            ticket.updatedAt = now;
+          if (t?.runEpoch === runEpoch && t.status === "ready" && t.schedule?.repeatEverySeconds && t.schedule.deletedAt === undefined && originAlive) {
+            const now = rt.now();
+            const nextRunAt = TD.computeNextRepeatRunAt({ ...t.schedule, nextRunAt: null }, now);
+            t.schedule.nextRunAt = nextRunAt;
+            t.updatedAt = now;
             repeated = true;
-            return { status: "sleeping", until: nextRunAt, checkpoint: { phase: "wait_until" } };
+            if (S.hasPendingWorkspaceApply(t)) return COMPLETED;
+            t.waiting = { reason: "time", since: now, until: nextRunAt, detail: "等待下次定时执行" };
+            S.transitionTicketStatus(t, "waiting", now);
+            t.activeTaskId = Number(task.id);
+            return sleepPhase(nextRunAt, { phase: "wait_until" });
           }
-          return { status: "terminal", outcome: { status: "completed", result: null } };
-        }, context);
+          return COMPLETED;
+        });
         if (repeated) deps.onTicketsChanged?.();
-        if (continueExternal) await deps.resumeWaitingTicket?.(task.input.ticketId, context);
+        if (continueExternal) await deps.resumeWaitingTicket?.(ticketId, ctx);
       },
 
-      wait_until: async (task, runtime, context) => {
-        const state = await runtime.snapshot(KuloStateDoc, context);
-        const ticket = state?.tickets[task.input.ticketId];
-        if (!ticket || ticket.runEpoch !== task.input.runEpoch ||
-            ticket.status !== "waiting" || ticket.waiting?.reason !== "time") {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+      wait_until: async (task, rt, ctx) => {
+        const { ticketId, runEpoch } = task.input;
+        const t = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+        if (!t || t.runEpoch !== runEpoch || t.status !== "waiting" || t.waiting?.reason !== "time") {
+          await commitVal(rt, ctx, ABORTED);
           return;
         }
-        const until = ticket.waiting.until;
+        const until = t.waiting.until;
         if (until === undefined || !Number.isFinite(until) || until < 0) throw new Error("Timed Worker wait requires a valid deadline");
-        if (until > runtime.now()) {
-          await runtime.sleepUntil(until, { phase: "wait_until" }, context);
+        if (until > rt.now()) {
+          await rt.sleepUntil(until, { phase: "wait_until" }, ctx);
           return;
         }
-        if (hasPendingWorkspaceApply(ticket)) {
-          await runtime.sleepUntil(runtime.now() + 5_000, { phase: "wait_until" }, context);
+        if (S.hasPendingWorkspaceApply(t)) {
+          await rt.sleepUntil(rt.now() + 5_000, { phase: "wait_until" }, ctx);
           return;
         }
-        const capDeferUntil = ticket.schedule && !ticket.wakePending ? deps.scheduledWakeDeferUntil?.(ticket, runtime.now()) : null;
-        if (capDeferUntil != null && capDeferUntil > runtime.now()) {
-          await runtime.commit(async (tx) => {
-            const live = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-            if (!live || live.runEpoch !== task.input.runEpoch || live.status !== "waiting" || !live.schedule) {
-              return { status: "terminal", outcome: { status: "aborted" } };
-            }
-            live.schedule.nextRunAt = capDeferUntil;
-            live.waiting = { reason: "time", since: runtime.now(), until: capDeferUntil, detail: "已达后台用量上限，推迟至额度重置后继续" };
-            live.updatedAt = runtime.now();
-            return { status: "sleeping", until: capDeferUntil, checkpoint: { phase: "wait_until" } };
-          }, context);
+        const capDefer = deferOf(t, rt.now());
+        if (capDefer != null && capDefer > rt.now()) {
+          await commitT(rt, ctx, t.id, async (live) => {
+            if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || !live.schedule) return ABORTED;
+            applyCapDefer(live, capDefer, rt.now());
+            return sleepPhase(capDefer, { phase: "wait_until" });
+          });
           deps.onTicketsChanged?.();
           return;
         }
         if (!deps.resumeWaitingTicket) throw new Error("Timed Worker waits require a host resumeWaitingTicket handler");
         let shouldResume = false;
-        await runtime.commit(async (tx) => {
-          const live = (await tx.doc(KuloStateDoc)).tickets[ticket.id];
-          if (!live || live.runEpoch !== task.input.runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time") return { status: "terminal", outcome: { status: "aborted" } };
-          live.wakePending = true; if (live.activeTaskId === Number(task.id)) live.activeTaskId = undefined; shouldResume = true;
-          return { status: "terminal", outcome: { status: "completed", result: null } };
-        }, context);
-        if (shouldResume) void deps.resumeWaitingTicket(ticket.id, BACKGROUND_CONTEXT).catch((err) => console.error("[KuloScheduleWake]", err));
+        await commitT(rt, ctx, t.id, async (live) => {
+          if (!live || live.runEpoch !== runEpoch || live.status !== "waiting" || live.waiting?.reason !== "time") return ABORTED;
+          live.wakePending = true;
+          if (live.activeTaskId === Number(task.id)) live.activeTaskId = undefined;
+          shouldResume = true;
+          return COMPLETED;
+        });
+        if (shouldResume) void deps.resumeWaitingTicket(t.id, BG).catch((err) => console.error("[KuloScheduleWake]", err));
       },
     },
 
-    abort: async (task, runtime, context) => {
-      let settledCurrentRun = false;
-      await runtime.commit(async (tx) => {
-        const state = await tx.doc(KuloStateDoc);
-        const ticket = state.tickets[task.input.ticketId];
-        if (ticket?.runEpoch === task.input.runEpoch) {
-          releaseSlot(state, task.input.ticketId);
-          settledCurrentRun = true;
-          if (ticket.activeTaskId === (task.id as number)) ticket.activeTaskId = undefined;
+    abort: async (task, rt, ctx) => {
+      let settled = false;
+      await commitT(rt, ctx, task.input.ticketId, async (t, st) => {
+        if (t?.runEpoch === task.input.runEpoch) {
+          S.releaseSlot(st, task.input.ticketId);
+          settled = true;
+          if (t.activeTaskId === (task.id as number)) t.activeTaskId = undefined;
         }
-        return { status: "terminal", outcome: { status: "aborted" } };
-      }, context);
-      if (settledCurrentRun) {
+        return ABORTED;
+      });
+      if (settled) {
         await deps.onTicketSettled?.(task.input.ticketId);
         deps.onTicketsChanged?.();
       }

@@ -1,777 +1,359 @@
-import {
-  LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
-  isWatchOsPlatform,
-  mobileDeviceLabel,
-  isWorkerEnvReady,
-  type DispatchTargetScope,
-  type EnvNodeDescriptor,
-  type ExecutionTrustMode,
-  type TicketEnvBinding,
-  type TicketRecord,
-} from "@kulo/protocol";
+import path from "node:path";
+import * as P from "@kulo/protocol";
 import { namedDispatchDevices } from "./agent-routing.js";
+import { compact } from "./core/validation.js";
 
-const EXPLICIT_SENDER_DEICTIC_PATTERNS: readonly RegExp[] = [
+const EXPLICIT_SENDER: readonly RegExp[] = [
   /这台(?:电脑|设备|机器|笔记本)|我(?:的)?(?:电脑|笔记本|机器)|我电脑上|当前(?:电脑|设备|机器)/,
   /\b(?:this|my)\s+(?:computer|machine|laptop|mac|pc|device)\b/i,
 ];
-
-export function hasExplicitSenderReference(text: string | undefined): boolean {
-  if (!text || !text.trim()) return false;
-  return EXPLICIT_SENDER_DEICTIC_PATTERNS.some((re) => re.test(text));
-}
-
-export interface PriorUserDeviceTurn {
-  text?: string;
-  targetDeviceId?: string;
-  sourceDeviceId?: string;
-}
-
-export interface NamedOrContextualEnvResolution {
-  envId: string;
-  source: "current" | "context";
-}
-
-/**
- * Resolve an explicitly user-named device from the current user turn, or carry over
- * the most recently established device target from prior turns in the same conversation
- * when the model explicitly passes `proposedEnvId` and the user has not pivoted back
- * to the sender machine or another device.
- */
-export function resolveNamedOrContextualEnv(input: {
-  currentText?: string;
-  priorUserTurns?: readonly PriorUserDeviceTurn[];
-  envs: readonly EnvNodeDescriptor[];
-  proposedEnvId?: string;
-  targetScope?: DispatchTargetScope;
-  isRecovery?: boolean;
-}): NamedOrContextualEnvResolution | undefined {
-  if (input.isRecovery) return undefined;
-  const { currentText, priorUserTurns = [], envs, proposedEnvId, targetScope } = input;
-  const currentNamed = namedDispatchDevices(currentText, envs);
-  const currentUnambiguous = [
-    ...new Set(currentNamed.filter((ids) => ids.length === 1).map((ids) => ids[0]!)),
-  ];
-  const currentExplicitSender = hasExplicitSenderReference(currentText);
-
-  if (proposedEnvId) {
-    if (currentUnambiguous.includes(proposedEnvId)) {
-      return { envId: proposedEnvId, source: "current" };
-    }
-    if (currentUnambiguous.length > 0) return undefined;
-    if (currentExplicitSender) return undefined;
-    for (const turn of priorUserTurns) {
-      if (turn.targetDeviceId) {
-        return turn.targetDeviceId === proposedEnvId
-          ? { envId: proposedEnvId, source: "context" }
-          : undefined;
-      }
-      const priorNamed = namedDispatchDevices(turn.text, envs);
-      const priorUnambiguous = [
-        ...new Set(priorNamed.filter((ids) => ids.length === 1).map((ids) => ids[0]!)),
-      ];
-      if (priorUnambiguous.length > 0) {
-        return priorUnambiguous.includes(proposedEnvId)
-          ? { envId: proposedEnvId, source: "context" }
-          : undefined;
-      }
-      if (hasExplicitSenderReference(turn.text) && turn.sourceDeviceId && turn.sourceDeviceId !== proposedEnvId) {
-        return undefined;
-      }
-    }
-    return undefined;
-  }
-
-  // Respect explicit target_scope='sender_device' rather than hijacking it via a partial text match
-  // (e.g. a multi-device message where only one device's name matched an alias).
-  if (targetScope === "sender_device") {
-    return undefined;
-  }
-
-  if (currentUnambiguous.length === 1 && !currentExplicitSender) {
-    return { envId: currentUnambiguous[0]!, source: "current" };
-  }
-  return undefined;
-}
-
-const LOCAL_PATH_PATTERNS: readonly RegExp[] = [
-  /(?:^|[\s"'`(])~[/\\]/,
-  /(?:^|[\s"'`(])\/(?:Users|home|Volumes|mnt)\//i,
-  /(?:^|[\s"'`(])[A-Za-z]:[\\/]/,
-];
-
-const LOCAL_NETWORK_PATTERNS: readonly RegExp[] = [
-  /\blocalhost\b/i,
-  /\b127\.0\.0\.1\b/,
-  /\b0\.0\.0\.0\b/,
-  /(?:localhost|127\.0\.0\.1|::1|\[::1\]):\d{2,5}\b/i,
-  /(?:^|[\s"'`(]):\d{4,5}\b/,
+const SENDER_LOCAL: readonly RegExp[] = [
+  /(?:^|[\s"'`(])~[/\\]/, /(?:^|[\s"'`(])\/(?:Users|home|Volumes|mnt)\//i, /(?:^|[\s"'`(])[A-Za-z]:[\\/]/,
+  /\blocalhost\b|\b127\.0\.0\.1\b|\b0\.0\.0\.0\b/i,
+  /(?:localhost|127\.0\.0\.1|::1|\[::1\]):\d{2,5}\b|(?:^|[\s"'`(]):\d{4,5}\b/i,
   /本地\s*端口|localhost\s*端口|本地服务/i,
-];
-
-const LOCAL_COLLOQUIAL_PATTERNS: readonly RegExp[] = [
-  /桌面|\bDesktop\b/i,
-  /下载(?:文件夹|目录|里|中)?|\bDownloads\b/i,
-  /文稿|\bDocuments\b/i,
-  /剪贴板|\bclipboard\b/i,
+  /桌面|\bDesktop\b|下载(?:文件夹|目录|里|中)?|\bDownloads\b|文稿|\bDocuments\b|剪贴板|\bclipboard\b/i,
   /本机|这台电脑|这台设备|我电脑上|我的电脑|当前电脑|本地文件|本地目录|当前打开的页面|当前浏览器|当前窗口/i,
-  /\b(?:this\s+(?:computer|machine|laptop|mac|pc)|my\s+(?:computer|machine|laptop|mac|pc)|local\s+(?:files?|directory|folder|disk|browser|port)|open\s+(?:tab|page|window))\b/i,
+  /\b(?:(?:this|my)\s+(?:computer|machine|laptop|mac|pc)|local\s+(?:files?|directory|folder|disk|browser|port)|open\s+(?:tab|page|window))\b/i,
 ];
 
-export function hasWorkerIsolation(desc: EnvNodeDescriptor | undefined): boolean {
-  if (!desc || desc.executionKind === "native-device") return false;
-  const caps = new Set(desc.capabilities);
+export const hasExplicitSenderReference = (text: string | undefined) => Boolean(text?.trim() && EXPLICIT_SENDER.some((re) => re.test(text)));
+const singleIds = (text: string | undefined, envs: readonly P.EnvNodeDescriptor[]) =>
+  [...new Set(namedDispatchDevices(text, envs).filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
+const isComputer = (d: P.EnvNodeDescriptor | undefined): d is P.EnvNodeDescriptor => Boolean(d && d.executionKind !== "native-device");
+const isOnlineComputer = (d: P.EnvNodeDescriptor | undefined): d is P.EnvNodeDescriptor => Boolean(d?.online && d.executionKind !== "native-device");
+const isLocalId = (id: string, localId: string) => id === localId || id === "local";
+
+export interface PriorUserDeviceTurn { text?: string; targetDeviceId?: string; sourceDeviceId?: string; }
+export interface NamedOrContextualEnvResolution { envId: string; source: "current" | "context"; }
+export interface ChatRoutingSignals { text?: string; targetDeviceId?: string; sourceDeviceId?: string; }
+type ErrCode = "target_device_conflict" | "source_device_ambiguous" | "browser_device_unavailable" | "read_device_mismatch";
+type Err = { ok: false; code: ErrCode; message: string };
+type EnvLookup = (id: string) => P.EnvNodeDescriptor | undefined;
+type SkillRoutingInput = {
+  routings: readonly ChatRoutingSignals[]; topicTargetDeviceId?: string; projectDeviceId?: string;
+  envs: readonly P.EnvNodeDescriptor[]; getEnvDescriptor: EnvLookup;
+};
+
+const err = (code: ErrCode, message: string): Err => ({ ok: false, code, message });
+const fallbackComputer = (getEnv: EnvLookup, localId: string, pickDefault: () => string) =>
+  isOnlineComputer(getEnv(localId)) ? localId : pickDefault();
+const AMBIGUOUS_SRC = "本轮有来自不同设备的消息，请用 kulo_dispatch 并填写对应的 source_request_id。";
+
+export function resolveNamedOrContextualEnv(i: {
+  currentText?: string; priorUserTurns?: readonly PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
+  proposedEnvId?: string; targetScope?: P.DispatchTargetScope; isRecovery?: boolean;
+}): NamedOrContextualEnvResolution | undefined {
+  if (i.isRecovery) return undefined;
+  const curIds = singleIds(i.currentText, i.envs);
+  const expSender = hasExplicitSenderReference(i.currentText);
+  if (i.proposedEnvId) {
+    if (curIds.includes(i.proposedEnvId)) return { envId: i.proposedEnvId, source: "current" };
+    if (curIds.length || expSender) return undefined;
+    for (const turn of i.priorUserTurns ?? []) {
+      if (turn.targetDeviceId) return turn.targetDeviceId === i.proposedEnvId ? { envId: i.proposedEnvId, source: "context" } : undefined;
+      const pIds = singleIds(turn.text, i.envs);
+      if (pIds.length) return pIds.includes(i.proposedEnvId) ? { envId: i.proposedEnvId, source: "context" } : undefined;
+      if (hasExplicitSenderReference(turn.text) && turn.sourceDeviceId && turn.sourceDeviceId !== i.proposedEnvId) return undefined;
+    }
+    return undefined;
+  }
+  return i.targetScope !== "sender_device" && curIds.length === 1 && !expSender ? { envId: curIds[0]!, source: "current" } : undefined;
+}
+
+export function hasWorkerIsolation(d: P.EnvNodeDescriptor | undefined) {
+  if (!isComputer(d)) return false;
+  const caps = new Set(d.capabilities);
   return (caps.has("worker-isolation") || caps.has("worker-isolation-basic")) && !caps.has("worker-isolation-unavailable");
 }
 
-export function detectSenderLocalSignals(input: {
-  userMessage?: string;
-  goal?: string;
-  scope?: string;
-  senderRootDir?: string;
-}): boolean {
-  const combined = [input.userMessage, input.goal, input.scope].filter(Boolean).join("\n");
-  if (!combined.trim()) return false;
-  if (input.senderRootDir && input.senderRootDir.length >= 4 && combined.includes(input.senderRootDir)) {
-    return true;
-  }
-  return (
-    LOCAL_PATH_PATTERNS.some((re) => re.test(combined)) ||
-    LOCAL_NETWORK_PATTERNS.some((re) => re.test(combined)) ||
-    LOCAL_COLLOQUIAL_PATTERNS.some((re) => re.test(combined))
-  );
+export function detectSenderLocalSignals(i: { userMessage?: string; goal?: string; scope?: string; senderRootDir?: string }) {
+  const s = [i.userMessage, i.goal, i.scope].filter(Boolean).join("\n");
+  return Boolean(s.trim() && ((i.senderRootDir && i.senderRootDir.length >= 4 && s.includes(i.senderRootDir)) || SENDER_LOCAL.some((re) => re.test(s))));
 }
 
-/**
- * Determine whether a failed ticket is allowed to switch to another computer Env during automatic recovery.
- * Legacy tickets without `envBinding` are conservatively treated as device-locked.
- */
-export function canSwitchEnvDuringRecovery(
-  failed: Readonly<TicketRecord>,
-  originTopicTargetDeviceId?: string,
-): boolean {
-  if ((failed.executionDomain ?? "computer") !== "computer") return false;
-  if (failed.envBinding !== "hub_local") return false;
-  if (failed.projectId) return false;
-  if (originTopicTargetDeviceId) return false;
-  if (failed.agentAssignment?.source === "explicit" || failed.agentAssignment?.source === "manual") return false;
-  if (failed.deviceStateTouched) return false;
-  if (failed.cleanupPending) return false;
-  return true;
+export const canSwitchEnvDuringRecovery = (f: Readonly<P.TicketRecord>, topicTarget?: string) =>
+  (f.executionDomain ?? "computer") === "computer" && f.envBinding === "hub_local" && !f.projectId && !topicTarget
+  && f.agentAssignment?.source !== "explicit" && f.agentAssignment?.source !== "manual" && !f.deviceStateTouched && !f.cleanupPending;
+
+export function resolveComputerEnvBinding(i: {
+  projectDeviceId?: string; explicitWorkspaceDir?: string; messageTargetDeviceId?: string; topicTargetDeviceId?: string;
+  namedEnvId?: string; explicitAgentDeviceId?: string; externalBindingDeviceId?: string; recoveryTicket?: Readonly<P.TicketRecord>;
+  sourceEnvId?: string; sourceRootDir?: string; proposedEnvId?: string; inheritedBrowserEnvId?: string;
+  targetScope?: P.DispatchTargetScope; userMessage?: string; goal?: string; scope?: string;
+  localEnv?: P.EnvNodeDescriptor; executionTrustMode?: P.ExecutionTrustMode; pickFallbackEnvId: () => string;
+}): { envId: string; envBinding: P.TicketEnvBinding; waitForSource: boolean; conflictWithSource?: boolean } {
+  const trust = i.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
+  const localId = i.localEnv?.id ?? "local";
+  const localReady = Boolean(i.localEnv?.online && P.isWorkerEnvReady(i.localEnv, trust, { isLocal: true }));
+  const bound = (envId: string, envBinding: P.TicketEnvBinding, waitForSource = false, conflictWithSource?: boolean) =>
+    compact({ envId, envBinding, waitForSource, conflictWithSource });
+  const sender = (conflict = false) => bound(i.sourceEnvId!, "sender_local", true, conflict ? true : undefined);
+
+  if (i.projectDeviceId) return bound(i.projectDeviceId, "project");
+  if (i.messageTargetDeviceId) return bound(i.messageTargetDeviceId, "message_target");
+  if (i.topicTargetDeviceId) return bound(i.topicTargetDeviceId, "topic_target");
+  if (i.namedEnvId) return bound(i.namedEnvId, "message_named");
+  if (i.recoveryTicket) {
+    if (!canSwitchEnvDuringRecovery(i.recoveryTicket, i.topicTargetDeviceId)) {
+      return bound(i.recoveryTicket.envId, i.recoveryTicket.envBinding ?? "sender_local", i.recoveryTicket.envBinding === "sender_local");
+    }
+    const target = i.proposedEnvId ?? (localReady ? localId : i.recoveryTicket.envId);
+    return bound(target, target === localId ? "hub_local" : "pool_fallback");
+  }
+  if (i.explicitAgentDeviceId) return bound(i.explicitAgentDeviceId, "agent_bound");
+  if (i.explicitWorkspaceDir) {
+    const envId = i.proposedEnvId ?? i.externalBindingDeviceId ?? i.sourceEnvId ?? i.pickFallbackEnvId();
+    return bound(envId, "workspace_dir", Boolean(i.sourceEnvId && envId === i.sourceEnvId));
+  }
+  const localSig = detectSenderLocalSignals({ userMessage: i.userMessage, goal: i.goal, scope: i.scope, senderRootDir: i.sourceRootDir });
+  if (i.externalBindingDeviceId) {
+    if (i.sourceEnvId && (i.targetScope === "sender_device" || localSig) && i.externalBindingDeviceId !== i.sourceEnvId) return sender(true);
+    return bound(i.externalBindingDeviceId, "agent_bound", Boolean(i.sourceEnvId && i.externalBindingDeviceId === i.sourceEnvId));
+  }
+  if (i.inheritedBrowserEnvId && !i.proposedEnvId && !i.targetScope) {
+    const b: P.TicketEnvBinding = i.inheritedBrowserEnvId === i.sourceEnvId ? "sender_local" : isLocalId(i.inheritedBrowserEnvId, localId) ? "hub_local" : "pool_fallback";
+    return bound(i.inheritedBrowserEnvId, b, Boolean(i.sourceEnvId && i.inheritedBrowserEnvId === i.sourceEnvId));
+  }
+  if (i.sourceEnvId) {
+    if (i.targetScope === "sender_device" || localSig) return sender(Boolean(i.proposedEnvId && i.proposedEnvId !== i.sourceEnvId));
+    if (i.proposedEnvId === i.sourceEnvId) return sender(i.targetScope === "hub_local");
+    if (i.proposedEnvId && !isLocalId(i.proposedEnvId, localId)) return sender(true);
+    return localReady ? bound(localId, "hub_local") : sender(false);
+  }
+  const res = i.proposedEnvId ?? (localReady ? localId : i.pickFallbackEnvId());
+  return bound(res, isLocalId(res, localId) ? "hub_local" : "pool_fallback");
 }
 
-export interface ComputerEnvResolutionInput {
-  projectDeviceId?: string;
-  explicitWorkspaceDir?: string;
-  messageTargetDeviceId?: string;
-  topicTargetDeviceId?: string;
-  namedEnvId?: string;
-  explicitAgentDeviceId?: string;
-  externalBindingDeviceId?: string;
-  recoveryTicket?: Readonly<TicketRecord>;
-  sourceEnvId?: string;
-  sourceRootDir?: string;
-  proposedEnvId?: string;
-  /** Active Orchestrator browser Env used as default target when `inherit_browser_session: true` without explicit env/project/scope. */
-  inheritedBrowserEnvId?: string;
-  targetScope?: DispatchTargetScope;
-  userMessage?: string;
-  goal?: string;
-  scope?: string;
-  localEnv?: EnvNodeDescriptor;
-  executionTrustMode?: ExecutionTrustMode;
-  pickFallbackEnvId: () => string;
-}
-
-export interface ComputerEnvResolution {
-  envId: string;
-  envBinding: TicketEnvBinding;
-  waitForSource: boolean;
-  /** True when the caller tried to force a third unnamed device against sender/local rules. */
-  conflictWithSource?: boolean;
-}
-
-export function resolveComputerEnvBinding(input: ComputerEnvResolutionInput): ComputerEnvResolution {
-  const {
-    projectDeviceId,
-    explicitWorkspaceDir,
-    messageTargetDeviceId,
-    topicTargetDeviceId,
-    namedEnvId,
-    explicitAgentDeviceId,
-    externalBindingDeviceId,
-    recoveryTicket,
-    sourceEnvId,
-    sourceRootDir,
-    proposedEnvId,
-    inheritedBrowserEnvId,
-    targetScope,
-    userMessage,
-    goal,
-    scope,
-    localEnv,
-    executionTrustMode,
-    pickFallbackEnvId,
-  } = input;
-  const trustMode = executionTrustMode ?? LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
-
-  // Tier 1: Hard bindings
-  if (projectDeviceId) {
-    return { envId: projectDeviceId, envBinding: "project", waitForSource: false };
+function preflightRouting(
+  routings: readonly ChatRoutingSignals[], topicTarget: string | undefined, envs: readonly P.EnvNodeDescriptor[], readMode: boolean,
+): { ok: true; explicitTarget?: string; sourceId?: string; text?: string; bound?: string; multiSource: boolean } | Err {
+  const msg = routings[0] ?? {};
+  const named = msg.text ? [...new Set(namedDispatchDevices(msg.text, envs).flat())] : [];
+  if (named.length > 1) {
+    return err("target_device_conflict", readMode ? "消息中提到多台设备，请用 kulo_dispatch 指定文件所在的设备。" : "消息中提到多台设备，请用 kulo_dispatch 明确指定执行设备。");
   }
-  if (messageTargetDeviceId) {
-    return { envId: messageTargetDeviceId, envBinding: "message_target", waitForSource: false };
+  const bound = msg.targetDeviceId || topicTarget;
+  const conflict = readMode ? bound : msg.targetDeviceId;
+  if (conflict && named[0] && conflict !== named[0]) {
+    return err("target_device_conflict", readMode ? "消息中指定的设备与会话选定的设备不同，请确认文件所在设备。" : "消息中指定的设备与会话选定的设备不同，请先确认目标设备。");
   }
-  if (topicTargetDeviceId) {
-    return { envId: topicTargetDeviceId, envBinding: "topic_target", waitForSource: false };
-  }
-  const localEnvId = localEnv?.id ?? "local";
-  if (namedEnvId) {
-    return { envId: namedEnvId, envBinding: "message_named", waitForSource: false };
-  }
-  if (recoveryTicket) {
-    const canSwitch = canSwitchEnvDuringRecovery(recoveryTicket, topicTargetDeviceId);
-    if (!canSwitch) {
-      return {
-        envId: recoveryTicket.envId,
-        envBinding: recoveryTicket.envBinding ?? "sender_local",
-        waitForSource: recoveryTicket.envBinding === "sender_local",
-      };
-    }
-    const target = proposedEnvId ?? (localEnv?.online && isWorkerEnvReady(localEnv, trustMode, { isLocal: true }) ? localEnvId : recoveryTicket.envId);
-    return {
-      envId: target,
-      envBinding: target === localEnvId ? "hub_local" : "pool_fallback",
-      waitForSource: false,
-    };
-  }
-  if (explicitAgentDeviceId) {
-    return { envId: explicitAgentDeviceId, envBinding: "agent_bound", waitForSource: false };
-  }
-  if (explicitWorkspaceDir) {
-    const envId = proposedEnvId ?? externalBindingDeviceId ?? sourceEnvId ?? pickFallbackEnvId();
-    return { envId, envBinding: "workspace_dir", waitForSource: Boolean(sourceEnvId && envId === sourceEnvId) };
-  }
-  const localSignals = detectSenderLocalSignals({
-    userMessage,
-    goal,
-    scope,
-    senderRootDir: sourceRootDir,
-  });
-
-  if (externalBindingDeviceId) {
-    if (sourceEnvId && (targetScope === "sender_device" || localSignals) && externalBindingDeviceId !== sourceEnvId) {
-      return {
-        envId: sourceEnvId,
-        envBinding: "sender_local",
-        waitForSource: true,
-        conflictWithSource: true,
-      };
-    }
-    return {
-      envId: externalBindingDeviceId,
-      envBinding: "agent_bound",
-      waitForSource: Boolean(sourceEnvId && externalBindingDeviceId === sourceEnvId),
-    };
-  }
-
-  // Tier 2 & 3: Ungrouped built-in computer tasks
-  if (inheritedBrowserEnvId && !proposedEnvId && !targetScope) {
-    return {
-      envId: inheritedBrowserEnvId,
-      envBinding:
-        inheritedBrowserEnvId === sourceEnvId
-          ? "sender_local"
-          : inheritedBrowserEnvId === localEnvId || inheritedBrowserEnvId === "local"
-            ? "hub_local"
-            : "pool_fallback",
-      waitForSource: Boolean(sourceEnvId && inheritedBrowserEnvId === sourceEnvId),
-    };
-  }
-
-  if (sourceEnvId) {
-    // Conservative rule: local-machine signals ALWAYS override model's target_scope='hub_local'
-    const requiresSender = targetScope === "sender_device" || localSignals;
-    if (requiresSender) {
-      if (proposedEnvId && proposedEnvId !== sourceEnvId) {
-        return {
-          envId: sourceEnvId,
-          envBinding: "sender_local",
-          waitForSource: true,
-          conflictWithSource: true,
-        };
-      }
-      return {
-        envId: sourceEnvId,
-        envBinding: "sender_local",
-        waitForSource: true,
-      };
-    }
-
-    // Explicit sender device ID (equivalent to target_scope='sender_device') must never be silently
-    // downgraded to Hub local; reject only if target_scope explicitly contradicted it with 'hub_local'.
-    if (proposedEnvId === sourceEnvId) {
-      if (targetScope === "hub_local") {
-        return {
-          envId: sourceEnvId,
-          envBinding: "sender_local",
-          waitForSource: true,
-          conflictWithSource: true,
-        };
-      }
-      return {
-        envId: sourceEnvId,
-        envBinding: "sender_local",
-        waitForSource: true,
-      };
-    }
-
-    // Location-independent task from a paired device: never drift to a 3rd unnamed device C
-    if (proposedEnvId && proposedEnvId !== sourceEnvId && proposedEnvId !== localEnvId && proposedEnvId !== "local") {
-      return {
-        envId: sourceEnvId,
-        envBinding: "sender_local",
-        waitForSource: true,
-        conflictWithSource: true,
-      };
-    }
-
-    const localReady = Boolean(localEnv?.online && isWorkerEnvReady(localEnv, trustMode, { isLocal: true }));
-    if (localReady) {
-      return {
-        envId: localEnvId,
-        envBinding: "hub_local",
-        waitForSource: false,
-      };
-    }
-    // Hub local Env unavailable: fall back ONLY to authenticated sourceEnv (never to an unrelated edge device)
-    return {
-      envId: sourceEnvId,
-      envBinding: "sender_local",
-      waitForSource: true,
-    };
-  }
-
-  // No paired source computer (e.g. local Hub UI, phone computer-domain task, or programmatic dispatch)
-  if (proposedEnvId) {
-    return {
-      envId: proposedEnvId,
-      envBinding: proposedEnvId === localEnvId || proposedEnvId === "local" ? "hub_local" : "pool_fallback",
-      waitForSource: false,
-    };
-  }
-  if (localEnv?.online && isWorkerEnvReady(localEnv, trustMode, { isLocal: true })) {
-    return {
-      envId: localEnvId,
-      envBinding: "hub_local",
-      waitForSource: false,
-    };
-  }
-  const fallback = pickFallbackEnvId();
   return {
-    envId: fallback,
-    envBinding: fallback === localEnvId || fallback === "local" ? "hub_local" : "pool_fallback",
-    waitForSource: false,
+    ok: true, explicitTarget: bound || named[0], sourceId: msg.sourceDeviceId, text: msg.text, bound,
+    multiSource: routings.some((r) => r.sourceDeviceId !== msg.sourceDeviceId) && !bound,
   };
 }
 
-export interface ChatRoutingSignals {
-  text?: string;
-  targetDeviceId?: string;
-  sourceDeviceId?: string;
+export function preflightOrchestratorTargetEnv(i: {
+  routings: readonly ChatRoutingSignals[]; topicTargetDeviceId?: string; envs: readonly P.EnvNodeDescriptor[];
+}): { ok: true; explicitTarget?: string; sourceId?: string } | Err {
+  const pre = preflightRouting(i.routings, i.topicTargetDeviceId, i.envs, false);
+  if (!pre.ok) return pre;
+  return pre.multiSource ? err("source_device_ambiguous", AMBIGUOUS_SRC) : { ok: true, explicitTarget: pre.explicitTarget, sourceId: pre.sourceId };
 }
 
-export interface RoutingPolicyError {
-  ok: false;
-  code:
-    | "target_device_conflict"
-    | "source_device_ambiguous"
-    | "browser_device_unavailable"
-    | "read_device_mismatch";
-  message: string;
-}
-
-export interface OrchestratorTargetEnvResolution {
-  ok: true;
-  envId: string;
-  descriptor: EnvNodeDescriptor;
-}
-
-export interface OrchestratorSkillTarget {
-  platform?: string;
-  capabilities: string[];
-}
-
-export type OrchestratorTargetPreflight =
-  | { ok: true; explicitTarget?: string; sourceId?: string }
-  | RoutingPolicyError;
-
-export function preflightOrchestratorTargetEnv(input: {
-  routings: readonly ChatRoutingSignals[];
-  topicTargetDeviceId?: string;
-  envs: readonly EnvNodeDescriptor[];
-}): OrchestratorTargetPreflight {
-  const message = input.routings[0] ?? {};
-  const namedTargets = message.text
-    ? [...new Set(namedDispatchDevices(message.text, input.envs).flat())]
-    : [];
-  if (namedTargets.length > 1) {
-    return { ok: false, code: "target_device_conflict", message: "消息中提到多台设备，请用 kulo_dispatch 明确指定执行设备。" };
-  }
-  const explicitTarget = message.targetDeviceId || input.topicTargetDeviceId || namedTargets[0];
-  if (message.targetDeviceId && namedTargets[0] && message.targetDeviceId !== namedTargets[0]) {
-    return { ok: false, code: "target_device_conflict", message: "消息中指定的设备与会话选定的设备不同，请先确认目标设备。" };
-  }
-  if (
-    input.routings.some((inp) => inp.sourceDeviceId !== message.sourceDeviceId) &&
-    !message.targetDeviceId &&
-    !input.topicTargetDeviceId
-  ) {
-    return { ok: false, code: "source_device_ambiguous", message: "本轮有来自不同设备的消息，请用 kulo_dispatch 并填写对应的 source_request_id。" };
-  }
-  return { ok: true, explicitTarget, sourceId: message.sourceDeviceId };
-}
-
-export function resolveOrchestratorTargetEnv(input: {
-  explicitTarget?: string;
-  sourceId?: string;
-  projectDeviceId?: string;
-  priorContextualComputerId?: string;
-  activeTopicBrowserEnvId?: string;
-  getEnvDescriptor: (id: string) => EnvNodeDescriptor | undefined;
-  isLocalEnv: (id: string) => boolean;
-  localEnvId: string;
-  pickDefaultEnvId: () => string;
-}): OrchestratorTargetEnvResolution | RoutingPolicyError {
-  const isOnlineComputer = (id: string | undefined): boolean => {
-    if (!id) return false;
-    const desc = input.getEnvDescriptor(id);
-    return Boolean(desc?.online && desc.executionKind !== "native-device");
-  };
+export function resolveOrchestratorTargetEnv(i: {
+  explicitTarget?: string; sourceId?: string; projectDeviceId?: string; priorContextualComputerId?: string;
+  activeTopicBrowserEnvId?: string; getEnvDescriptor: EnvLookup; isLocalEnv: (id: string) => boolean;
+  localEnvId: string; pickDefaultEnvId: () => string;
+}): { ok: true; envId: string; descriptor: P.EnvNodeDescriptor } | Err {
   let envId: string;
-  if (input.projectDeviceId) {
-    if (input.explicitTarget && input.explicitTarget !== input.projectDeviceId) {
-      return { ok: false, code: "target_device_conflict", message: "所选设备与当前项目绑定设备不同，请确认目标设备或使用 kulo_dispatch。" };
+  if (i.projectDeviceId) {
+    if (i.explicitTarget && i.explicitTarget !== i.projectDeviceId) {
+      return err("target_device_conflict", "所选设备与当前项目绑定设备不同，请确认目标设备或使用 kulo_dispatch。");
     }
-    envId = input.projectDeviceId;
-  } else if (input.explicitTarget) {
-    envId = input.explicitTarget;
-  } else if (input.sourceId && !(input.isLocalEnv(input.sourceId) && !input.getEnvDescriptor(input.localEnvId))) {
-    const sourceDesc = input.getEnvDescriptor(input.sourceId);
-    if (sourceDesc?.executionKind === "native-device") {
-      envId = input.priorContextualComputerId
-        ? input.priorContextualComputerId
-        : input.activeTopicBrowserEnvId
-          ? input.activeTopicBrowserEnvId
-          : isOnlineComputer(input.localEnvId)
-            ? input.localEnvId
-            : input.pickDefaultEnvId();
-    } else {
-      envId = input.sourceId;
-    }
-  } else {
-    envId = input.pickDefaultEnvId();
-  }
-
-  const descriptor = input.getEnvDescriptor(envId);
-  if (!descriptor?.online || descriptor.executionKind === "native-device") {
-    return {
-      ok: false,
-      code: "browser_device_unavailable",
-      message: "目标电脑当前不在线或不支持桌面浏览器；请连接该电脑或用 kulo_dispatch 指定其他在线电脑。",
-    };
-  }
-  return { ok: true, envId, descriptor };
+    envId = i.projectDeviceId;
+  } else if (i.explicitTarget) envId = i.explicitTarget;
+  else if (i.sourceId && !(i.isLocalEnv(i.sourceId) && !i.getEnvDescriptor(i.localEnvId))) {
+    envId = i.getEnvDescriptor(i.sourceId)?.executionKind === "native-device"
+      ? (i.priorContextualComputerId ?? i.activeTopicBrowserEnvId ?? fallbackComputer(i.getEnvDescriptor, i.localEnvId, i.pickDefaultEnvId))
+      : i.sourceId;
+  } else envId = i.pickDefaultEnvId();
+  const desc = i.getEnvDescriptor(envId);
+  return isOnlineComputer(desc)
+    ? { ok: true, envId, descriptor: desc }
+    : err("browser_device_unavailable", "目标电脑当前不在线或不支持桌面浏览器；请连接该电脑或用 kulo_dispatch 指定其他在线电脑。");
 }
 
-function summarizeComputerCapabilities(
-  descriptors: readonly EnvNodeDescriptor[],
-  sortCapabilities: boolean,
-): OrchestratorSkillTarget {
-  if (!descriptors.length) return { capabilities: [] };
-  const raw = [...new Set(descriptors.flatMap((desc) => desc.capabilities))];
-  const capabilities = sortCapabilities ? raw.sort() : raw;
-  const platforms = new Set(descriptors.map((desc) => desc.platform));
-  return {
-    ...(platforms.size === 1 ? { platform: [...platforms][0] } : {}),
-    capabilities,
-  };
+function summarizeCaps(descs: readonly P.EnvNodeDescriptor[], sort: boolean): { platform?: string; capabilities: string[] } {
+  if (!descs.length) return { capabilities: [] };
+  const raw = [...new Set(descs.flatMap((d) => d.capabilities))];
+  const plats = new Set(descs.map((d) => d.platform));
+  return compact({ platform: plats.size === 1 ? [...plats][0] : undefined, capabilities: sort ? raw.sort() : raw });
 }
 
-export function resolveOrchestratorCatalogSkillTarget(input: {
-  routings: readonly ChatRoutingSignals[];
-  topicTargetDeviceId?: string;
-  projectDeviceId?: string;
-  envs: readonly EnvNodeDescriptor[];
-  getEnvDescriptor: (id: string) => EnvNodeDescriptor | undefined;
-}): OrchestratorSkillTarget {
-  const explicitComputerIds = new Set<string>();
-  const addIfComputer = (id: string | undefined) => {
-    if (!id) return;
-    const desc = input.getEnvDescriptor(id);
-    if (desc && desc.executionKind !== "native-device") explicitComputerIds.add(id);
-  };
-
-  for (const routing of input.routings) {
-    addIfComputer(routing.targetDeviceId);
-    if (routing.text) {
-      for (const id of namedDispatchDevices(routing.text, input.envs).flat()) {
-        addIfComputer(id);
-      }
-    }
+function collectCandidateIds(i: SkillRoutingInput & { computersOnly?: boolean }) {
+  const ids = new Set<string>();
+  const add = (id?: string) => { if (id && (!i.computersOnly || isComputer(i.getEnvDescriptor(id)))) ids.add(id); };
+  for (const r of i.routings) {
+    add(r.targetDeviceId);
+    if (r.text) for (const id of namedDispatchDevices(r.text, i.envs).flat()) add(id);
   }
-  addIfComputer(input.topicTargetDeviceId);
-  addIfComputer(input.projectDeviceId);
-
-  if (explicitComputerIds.size > 0) {
-    const explicitOnline = [...explicitComputerIds]
-      .map((id) => input.getEnvDescriptor(id))
-      .filter((desc): desc is EnvNodeDescriptor => Boolean(desc?.online && desc.executionKind !== "native-device"));
-    return summarizeComputerCapabilities(explicitOnline, true);
-  }
-
-  // Keep the orchestrator skill catalog prefix-cache stable across sender-device switches,
-  // Android turns, worker relays, and transient peer sleep/reconnects using registered computers.
-  const registeredComputers = input.envs.filter((desc) => desc.executionKind !== "native-device");
-  return summarizeComputerCapabilities(registeredComputers, true);
+  add(i.topicTargetDeviceId);
+  add(i.projectDeviceId);
+  return ids;
 }
 
-export function resolveOrchestratorConflictSkillTarget(input: {
-  errorCode: "target_device_conflict" | "source_device_ambiguous";
-  routings: readonly ChatRoutingSignals[];
-  topicTargetDeviceId?: string;
-  projectDeviceId?: string;
-  envs: readonly EnvNodeDescriptor[];
-  getEnvDescriptor: (id: string) => EnvNodeDescriptor | undefined;
-}): OrchestratorSkillTarget {
-  const candidateIds = new Set<string>();
-  for (const routing of input.routings) {
-    if (routing.targetDeviceId) candidateIds.add(routing.targetDeviceId);
-    if (routing.text) {
-      for (const id of namedDispatchDevices(routing.text, input.envs).flat()) {
-        candidateIds.add(id);
-      }
-    }
-  }
-  if (input.topicTargetDeviceId) candidateIds.add(input.topicTargetDeviceId);
-  if (input.projectDeviceId) candidateIds.add(input.projectDeviceId);
-  if (input.errorCode === "source_device_ambiguous" || candidateIds.size === 0) {
-    for (const routing of input.routings) {
-      if (routing.sourceDeviceId) candidateIds.add(routing.sourceDeviceId);
-    }
-  }
-
-  const onlineComputers = [...candidateIds]
-    .map((id) => input.getEnvDescriptor(id))
-    .filter((desc): desc is EnvNodeDescriptor => Boolean(desc?.online && desc.executionKind !== "native-device"));
-  return summarizeComputerCapabilities(onlineComputers, false);
+export function resolveOrchestratorCatalogSkillTarget(i: SkillRoutingInput) {
+  const exp = collectCandidateIds({ ...i, computersOnly: true });
+  return summarizeCaps(exp.size ? [...exp].map(i.getEnvDescriptor).filter(isOnlineComputer) : i.envs.filter(isComputer), true);
 }
 
-export type ChatReadTargetPreflight =
+export function resolveOrchestratorConflictSkillTarget(
+  i: SkillRoutingInput & { errorCode: "target_device_conflict" | "source_device_ambiguous" },
+) {
+  const ids = collectCandidateIds(i);
+  if (i.errorCode === "source_device_ambiguous" || !ids.size) {
+    for (const r of i.routings) if (r.sourceDeviceId) ids.add(r.sourceDeviceId);
+  }
+  return summarizeCaps([...ids].map(i.getEnvDescriptor).filter(isOnlineComputer), false);
+}
+
+export const reconcileTopicRoutingTarget = (entryTarget: string | undefined, topicTarget: string | undefined, hasTopic: boolean) =>
+  hasTopic ? (topicTarget || undefined) : (entryTarget || undefined);
+
+export function inspectChatReadTarget(i: {
+  routings: readonly ChatRoutingSignals[]; topicTargetDeviceId?: string;
+  envs: readonly P.EnvNodeDescriptor[]; environment?: string; localEnvId: string;
+}):
   | { status: "project"; projectId: string; explicitTarget?: string }
   | { status: "env"; explicitTarget?: string; envTargetId?: string; sourceId?: string; currentText?: string }
-  | ({ status: "error" } & Omit<RoutingPolicyError, "ok">);
-
-/**
- * Reconciles a historical control entry's stamped `targetDeviceId` against the
- * topic's current durable `targetDeviceId`. During an admitted turn the two
- * are kept identical by `#bindChatTarget`; they only diverge when the user
- * updates or clears the topic target while idle (e.g. via `PATCH /api/topics/:id`)
- * before triggering `chat.retry` or a continuation turn.
- */
-export function reconcileTopicRoutingTarget(
-  entryTargetDeviceId: string | undefined,
-  topicTargetDeviceId: string | undefined,
-  hasTopic: boolean,
-): string | undefined {
-  return hasTopic ? (topicTargetDeviceId || undefined) : (entryTargetDeviceId || undefined);
+  | ({ status: "error" } & Omit<Err, "ok">) {
+  const pre = preflightRouting(i.routings, i.topicTargetDeviceId, i.envs, true);
+  if (!pre.ok) return { status: "error", code: pre.code, message: pre.message };
+  if (i.environment?.startsWith("kulo-project:")) return { status: "project", projectId: i.environment.slice(13), explicitTarget: pre.explicitTarget };
+  if (pre.multiSource) return { status: "error", code: "source_device_ambiguous", message: AMBIGUOUS_SRC };
+  const envTargetId = i.environment === "node:local" ? i.localEnvId : i.environment?.startsWith("pi-env:") ? i.environment.slice(7) : undefined;
+  return { status: "env", explicitTarget: pre.explicitTarget, envTargetId, sourceId: pre.sourceId, currentText: pre.text };
 }
 
-export function inspectChatReadTarget(input: {
-  routings: readonly ChatRoutingSignals[];
-  topicTargetDeviceId?: string;
-  envs: readonly EnvNodeDescriptor[];
-  environment?: string;
-  localEnvId: string;
-}): ChatReadTargetPreflight {
-  const message = input.routings[0] ?? {};
-  const namedTargets = message.text ? [...new Set(namedDispatchDevices(message.text, input.envs).flat())] : [];
-  if (namedTargets.length > 1) {
-    return { status: "error", code: "target_device_conflict", message: "消息中提到多台设备，请用 kulo_dispatch 指定文件所在的设备。" };
-  }
-  const boundTarget = message.targetDeviceId || input.topicTargetDeviceId;
-  const explicitTarget = boundTarget || namedTargets[0];
-  if (boundTarget && namedTargets[0] && boundTarget !== namedTargets[0]) {
-    return { status: "error", code: "target_device_conflict", message: "消息中指定的设备与会话选定的设备不同，请确认文件所在设备。" };
-  }
-  if (input.environment?.startsWith("kulo-project:")) {
-    return { status: "project", projectId: input.environment.slice("kulo-project:".length), explicitTarget };
-  }
-  if (input.routings.some((inp) => inp.sourceDeviceId !== message.sourceDeviceId) && !boundTarget) {
-    return { status: "error", code: "source_device_ambiguous", message: "本轮有来自不同设备的消息，请用 kulo_dispatch 并填写对应的 source_request_id。" };
-  }
-  const envTargetId = input.environment === "node:local"
-    ? input.localEnvId
-    : input.environment?.startsWith("pi-env:")
-      ? input.environment.slice("pi-env:".length)
-      : undefined;
-  return { status: "env", explicitTarget, envTargetId, sourceId: message.sourceDeviceId, currentText: message.text };
-}
-
-/**
- * Infer the most recent unambiguous computer device established in earlier turns of the
- * conversation when the current turn does not pivot back to the sender device or name another device.
- */
-export function resolvePriorContextualComputerId(input: {
-  currentText?: string;
-  priorUserTurns?: readonly PriorUserDeviceTurn[];
-  envs: readonly EnvNodeDescriptor[];
+export function resolvePriorContextualComputerId(i: {
+  currentText?: string; priorUserTurns?: readonly PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
 }): string | undefined {
-  const { currentText, priorUserTurns = [], envs } = input;
-  if (hasExplicitSenderReference(currentText)) return undefined;
-  const currentNamed = namedDispatchDevices(currentText, envs);
-  if (currentNamed.some((ids) => ids.length > 0)) return undefined;
-  const isComputer = (id: string) => {
-    const desc = envs.find((env) => env.id === id);
-    return Boolean(desc && desc.executionKind !== "native-device");
-  };
-  for (const turn of priorUserTurns) {
-    if (turn.targetDeviceId) return isComputer(turn.targetDeviceId) ? turn.targetDeviceId : undefined;
-    const priorNamed = namedDispatchDevices(turn.text, envs);
-    const priorUnambiguous = [...new Set(priorNamed.filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
-    if (priorUnambiguous.length === 1) return isComputer(priorUnambiguous[0]!) ? priorUnambiguous[0] : undefined;
-    if (priorUnambiguous.length > 1) return undefined;
-    if (hasExplicitSenderReference(turn.text)) {
-      return turn.sourceDeviceId && isComputer(turn.sourceDeviceId) ? turn.sourceDeviceId : undefined;
-    }
+  if (hasExplicitSenderReference(i.currentText) || namedDispatchDevices(i.currentText, i.envs).some((ids) => ids.length > 0)) return undefined;
+  const asComp = (id?: string) => (id && isComputer(i.envs.find((e) => e.id === id)) ? id : undefined);
+  for (const turn of i.priorUserTurns ?? []) {
+    if (turn.targetDeviceId) return asComp(turn.targetDeviceId);
+    const pIds = singleIds(turn.text, i.envs);
+    if (pIds.length === 1) return asComp(pIds[0]);
+    if (pIds.length > 1) return undefined;
+    if (hasExplicitSenderReference(turn.text)) return asComp(turn.sourceDeviceId);
   }
   return undefined;
 }
 
-export type HostActionTargetResolution =
-  | { ok: true; envId: string; descriptor: EnvNodeDescriptor; routedToHubFallback?: boolean }
-  | { ok: false; message: string };
-
-/**
- * Six-tier deterministic routing for orchestrator `kulo_host_action`:
- * 1) explicit envId -> 2) bound project device -> 3) message/topic target device ->
- * 4) named or multi-turn contextual computer -> 5) sender computer (never silently drift if offline) ->
- * 6) proactive Hub fallback when sender is a phone (`native-device`) or no sender device exists.
- */
-export function resolveHostActionTargetEnv(input: {
-  requestedEnvId?: string;
-  projectDeviceId?: string;
-  messageTargetDeviceId?: string;
-  topicTargetDeviceId?: string;
-  sourceDeviceId?: string;
-  currentText?: string;
-  priorUserTurns?: readonly PriorUserDeviceTurn[];
-  envs: readonly EnvNodeDescriptor[];
-  getEnvDescriptor: (id: string) => EnvNodeDescriptor | undefined;
-  localEnvId: string;
-  pickDefaultEnvId: () => string;
-}): HostActionTargetResolution {
-  const isOnlineComputer = (id: string | undefined): EnvNodeDescriptor | undefined => {
-    if (!id) return undefined;
-    const desc = input.getEnvDescriptor(id);
-    return desc?.online && desc.executionKind !== "native-device" ? desc : undefined;
-  };
-  const namedAll = input.currentText ? namedDispatchDevices(input.currentText, input.envs) : [];
-  const namedUnambiguous = [...new Set(namedAll.filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
-  const singleNamed = namedAll.length === 1 && namedUnambiguous.length === 1 ? namedUnambiguous[0] : undefined;
-
+export function resolveHostActionTargetEnv(i: {
+  requestedEnvId?: string; projectDeviceId?: string; messageTargetDeviceId?: string; topicTargetDeviceId?: string;
+  sourceDeviceId?: string; currentText?: string; priorUserTurns?: readonly PriorUserDeviceTurn[];
+  envs: readonly P.EnvNodeDescriptor[]; getEnvDescriptor: EnvLookup; localEnvId: string; pickDefaultEnvId: () => string;
+}): { ok: true; envId: string; descriptor: P.EnvNodeDescriptor; routedToHubFallback?: boolean } | { ok: false; message: string } {
+  const namedAll = i.currentText ? namedDispatchDevices(i.currentText, i.envs) : [];
+  const namedIds = [...new Set(namedAll.filter((ids) => ids.length === 1).map((ids) => ids[0]!))];
+  const single = namedAll.length === 1 && namedIds.length === 1 ? namedIds[0] : undefined;
   let envId: string | undefined;
-  let routedToHubFallback = false;
-
-  if (input.requestedEnvId?.trim()) {
-    envId = input.requestedEnvId.trim();
-  } else if (input.projectDeviceId) {
-    if (singleNamed && singleNamed !== input.projectDeviceId) {
-      return { ok: false, message: "消息中指定的设备与当前项目绑定设备不同，请显式传入 env_id。" };
-    }
-    envId = input.projectDeviceId;
-  } else if (input.messageTargetDeviceId || input.topicTargetDeviceId) {
-    envId = input.messageTargetDeviceId || input.topicTargetDeviceId;
-  } else if (singleNamed && !hasExplicitSenderReference(input.currentText)) {
-    envId = singleNamed;
-  } else {
-    const priorComputer = resolvePriorContextualComputerId({
-      currentText: input.currentText,
-      priorUserTurns: input.priorUserTurns,
-      envs: input.envs,
-    });
-    if (priorComputer) {
-      envId = priorComputer;
-    } else if (input.sourceDeviceId) {
-      const sourceDesc = input.getEnvDescriptor(input.sourceDeviceId);
-      if (sourceDesc?.executionKind === "native-device") {
-        envId = isOnlineComputer(input.localEnvId) ? input.localEnvId : input.pickDefaultEnvId();
-        routedToHubFallback = true;
-      } else {
-        envId = input.sourceDeviceId;
-      }
-    } else {
-      envId = input.pickDefaultEnvId();
-    }
+  let routed = false;
+  if (i.requestedEnvId?.trim()) envId = i.requestedEnvId.trim();
+  else if (i.projectDeviceId) {
+    if (single && single !== i.projectDeviceId) return { ok: false, message: "消息中指定的设备与当前项目绑定设备不同，请显式传入 env_id。" };
+    envId = i.projectDeviceId;
+  } else if (i.messageTargetDeviceId || i.topicTargetDeviceId) envId = i.messageTargetDeviceId || i.topicTargetDeviceId;
+  else if (single && !hasExplicitSenderReference(i.currentText)) envId = single;
+  else {
+    const prior = resolvePriorContextualComputerId({ currentText: i.currentText, priorUserTurns: i.priorUserTurns, envs: i.envs });
+    if (prior) envId = prior;
+    else if (i.sourceDeviceId) {
+      if (i.getEnvDescriptor(i.sourceDeviceId)?.executionKind === "native-device") {
+        envId = fallbackComputer(i.getEnvDescriptor, i.localEnvId, i.pickDefaultEnvId);
+        routed = true;
+      } else envId = i.sourceDeviceId;
+    } else envId = i.pickDefaultEnvId();
   }
-
-  const descriptor = envId ? input.getEnvDescriptor(envId) : undefined;
-  if (!descriptor) return { ok: false, message: `找不到执行设备 '${envId ?? ""}'。` };
-  if (!descriptor.online) {
-    const isSender = Boolean(input.sourceDeviceId && envId === input.sourceDeviceId && !input.requestedEnvId);
-    return {
-      ok: false,
-      message: isSender
-        ? `当前设备 '${descriptor.name}' (${envId}) 执行通道离线；如需在主机执行请显式指定 env_id。`
-        : `目标设备 '${descriptor.name}' (${envId}) 当前离线。`,
-    };
+  const d = envId ? i.getEnvDescriptor(envId) : undefined;
+  if (!d) return { ok: false, message: `找不到执行设备 '${envId ?? ""}'。` };
+  if (!d.online) {
+    const isSender = Boolean(i.sourceDeviceId && envId === i.sourceDeviceId && !i.requestedEnvId);
+    return { ok: false, message: isSender ? `当前设备 '${d.name}' (${envId}) 执行通道离线；如需在主机执行请显式指定 env_id。` : `目标设备 '${d.name}' (${envId}) 当前离线。` };
   }
-  if (descriptor.executionKind === "native-device" || isWatchOsPlatform(descriptor.platform)) {
-    return { ok: false, message: `设备 '${descriptor.name}' 是 ${mobileDeviceLabel(descriptor.platform)}，不支持电脑本机操作。` };
+  if (d.executionKind === "native-device" || P.isWatchOsPlatform(d.platform)) {
+    return { ok: false, message: `设备 '${d.name}' 是 ${P.mobileDeviceLabel(d.platform)}，不支持电脑本机操作。` };
   }
-  return { ok: true, envId: descriptor.id, descriptor, ...(routedToHubFallback ? { routedToHubFallback: true } : {}) };
+  return compact({ ok: true as const, envId: d.id, descriptor: d, routedToHubFallback: routed ? true : undefined });
 }
 
-export function verifyChatReadTargetEnv(input: {
-  explicitTarget?: string;
-  envTargetId?: string;
-  sourceId?: string;
-  currentText?: string;
-  priorUserTurns?: readonly PriorUserDeviceTurn[];
-  envs: readonly EnvNodeDescriptor[];
-  localEnvId: string;
-  isLocalEnv: (id: string) => boolean;
-  hasLocalEnv: boolean;
-  environment?: string;
-}): { ok: true } | RoutingPolicyError {
-  const contextualTarget = !input.explicitTarget && input.envTargetId
-    ? resolveNamedOrContextualEnv({
-        currentText: input.currentText,
-        priorUserTurns: input.priorUserTurns,
-        envs: input.envs,
-        proposedEnvId: input.envTargetId,
-      })?.envId
-    : undefined;
-  const sourceDesc = input.sourceId ? input.envs.find((env) => env.id === input.sourceId) : undefined;
-  const phoneSourceTarget =
-    !input.explicitTarget && !contextualTarget && sourceDesc?.executionKind === "native-device"
-      ? resolvePriorContextualComputerId({
-          currentText: input.currentText,
-          priorUserTurns: input.priorUserTurns,
-          envs: input.envs,
-        })
-      : undefined;
-  const target =
-    input.explicitTarget ||
-    contextualTarget ||
-    (sourceDesc?.executionKind === "native-device"
-      ? phoneSourceTarget
-      : input.sourceId && input.isLocalEnv(input.sourceId) && !input.hasLocalEnv
-        ? undefined
-        : input.sourceId);
-  const expectedEnv = target && input.isLocalEnv(target) ? "node:local" : target ? `pi-env:${target}` : undefined;
-  if (target && input.environment !== expectedEnv) {
-    return { ok: false, code: "read_device_mismatch", message: "请用 kulo_dispatch 在这条消息对应的设备上读取文件。" };
-  }
-  return { ok: true };
+export function verifyChatReadTargetEnv(i: {
+  explicitTarget?: string; envTargetId?: string; sourceId?: string; currentText?: string;
+  priorUserTurns?: readonly PriorUserDeviceTurn[]; envs: readonly P.EnvNodeDescriptor[];
+  localEnvId: string; isLocalEnv: (id: string) => boolean; hasLocalEnv: boolean; environment?: string;
+}): { ok: true } | Err {
+  const ctxEnv = !i.explicitTarget && i.envTargetId
+    ? resolveNamedOrContextualEnv({ currentText: i.currentText, priorUserTurns: i.priorUserTurns, envs: i.envs, proposedEnvId: i.envTargetId })?.envId : undefined;
+  const nativeSrc = Boolean(i.sourceId && i.envs.find((e) => e.id === i.sourceId)?.executionKind === "native-device");
+  const phoneTarget = !i.explicitTarget && !ctxEnv && nativeSrc
+    ? resolvePriorContextualComputerId({ currentText: i.currentText, priorUserTurns: i.priorUserTurns, envs: i.envs }) : undefined;
+  const target = i.explicitTarget || ctxEnv
+    || (nativeSrc ? phoneTarget : i.sourceId && i.isLocalEnv(i.sourceId) && !i.hasLocalEnv ? undefined : i.sourceId);
+  const exp = target && i.isLocalEnv(target) ? "node:local" : target ? `pi-env:${target}` : undefined;
+  return target && i.environment !== exp ? err("read_device_mismatch", "请用 kulo_dispatch 在这条消息对应的设备上读取文件。") : { ok: true };
+}
+
+export function isOrchestratorComputerEnvUsable(
+  d: P.EnvNodeDescriptor | undefined,
+  o: { hubTrustMode: P.ExecutionTrustMode; activeSettings: boolean; isLocal: boolean },
+): boolean {
+  if (!isComputer(d)) return false;
+  if (d.kind === "ssh") return !o.activeSettings && o.hubTrustMode === "trusted";
+  const mode = P.resolveEffectiveExecutionMode({
+    hubTrustMode: o.activeSettings ? "sandboxed" : o.hubTrustMode, descriptor: d, isLocal: o.isLocal, requireOsIsolation: o.activeSettings,
+  });
+  return mode !== "sandboxed" || P.isWorkerEnvReady(d, "sandboxed", { isLocal: o.isLocal, requireOsIsolation: true });
+}
+
+const normCwd = (v: string) => {
+  const t = v.trim();
+  if (!t) return "";
+  const r = path.resolve(t);
+  return r.length > 1 ? r.replace(/[\\/]+$/, "") : r;
+};
+
+export function resolveOrchestratorDefaultCwd(i: {
+  targetCwd?: string; mainWorkspaceDir: string; localEnvId: string; resolvedEnvId?: string;
+  envRootDir?: string; topicTargetDeviceId?: string; activeSettings?: boolean; onlineComputerCount: number;
+}): string {
+  if (!i.targetCwd?.trim()) return i.envRootDir || i.mainWorkspaceDir;
+  const isRemote = Boolean(i.resolvedEnvId && !isLocalId(i.resolvedEnvId, i.localEnvId));
+  const unambiguous = (!i.activeSettings && Boolean(i.topicTargetDeviceId) && i.topicTargetDeviceId === i.resolvedEnvId) || i.onlineComputerCount === 1;
+  return isRemote && i.envRootDir?.trim() && unambiguous && normCwd(i.targetCwd) === normCwd(i.mainWorkspaceDir) ? i.envRootDir : i.targetCwd;
+}
+
+export function selectOrchestratorDefaultEnv(i: {
+  listEnvs: () => readonly P.EnvNodeDescriptor[]; localEnvId: string; isLocalEnv: (id: string) => boolean;
+  getEnvDescriptor: EnvLookup; pickDefaultEnvId: () => string; targetCwd?: string; mainWorkspaceDir: string;
+  topicTargetDeviceId?: string; activeSettings: boolean; hubTrustMode: P.ExecutionTrustMode;
+}): { candidateEnv: P.EnvNodeDescriptor; activeEnvId?: string; cwd: string; resolveLazy: (latestTrustMode: P.ExecutionTrustMode) => { envId: string; cwd: string } } | undefined {
+  const usable = (d: P.EnvNodeDescriptor | undefined, mode = i.hubTrustMode) =>
+    isOrchestratorComputerEnvUsable(d, { hubTrustMode: mode, activeSettings: i.activeSettings, isLocal: Boolean(d && i.isLocalEnv(d.id)) });
+  const onlineCount = (list: readonly P.EnvNodeDescriptor[]) => list.filter(isOnlineComputer).length;
+  const topicDesc = () => (!i.activeSettings && i.topicTargetDeviceId ? i.getEnvDescriptor(i.topicTargetDeviceId) : undefined);
+  const cwdOf = (resolvedEnvId: string | undefined, envRootDir: string | undefined, onlineComputerCount: number) =>
+    resolveOrchestratorDefaultCwd({
+      targetCwd: i.targetCwd, mainWorkspaceDir: i.mainWorkspaceDir, localEnvId: i.localEnvId,
+      resolvedEnvId, envRootDir, topicTargetDeviceId: i.topicTargetDeviceId, activeSettings: i.activeSettings, onlineComputerCount,
+    });
+  const envs = i.listEnvs(), usableEnvs = envs.filter((e) => usable(e));
+  if (!usableEnvs.length) return undefined;
+  const exp = topicDesc(), candidateEnv = exp && usable(exp) ? exp : usableEnvs[0]!;
+  let defaultId: string | undefined;
+  try { defaultId = i.pickDefaultEnvId(); } catch { defaultId = undefined; }
+  const defDesc = defaultId ? i.getEnvDescriptor(defaultId) : undefined;
+  const active = defaultId === undefined ? undefined
+    : exp?.online && usable(exp) ? exp : defDesc?.online && usable(defDesc) ? defDesc : usableEnvs.find((e) => e.online);
+  const eff = active ?? candidateEnv;
+  return {
+    candidateEnv, activeEnvId: active?.id, cwd: cwdOf(eff.id, eff.rootDir, onlineCount(envs)),
+    resolveLazy: (latestMode) => {
+      const latest = topicDesc();
+      const envId = latest?.online && usable(latest, latestMode) ? latest.id : i.pickDefaultEnvId();
+      return { envId, cwd: cwdOf(envId, i.getEnvDescriptor(envId)?.rootDir, onlineCount(i.listEnvs())) };
+    },
+  };
 }

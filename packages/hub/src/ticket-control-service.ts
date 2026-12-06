@@ -1,753 +1,595 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import {
-  ROOT_CONVERSATION_ID,
-  type ConversationId,
-  type Harness,
-} from "@earendil-works/pi-durable";
+import type { ConversationId, Harness } from "@earendil-works/pi-durable";
 import type { EnvManager } from "@kulo/env";
-import {
-  isMainBrainProviderId,
-  resolveEffectiveExecutionMode,
-  resolveRolePresetFromPool,
-  type TicketCardView,
-  type TicketRecord,
-} from "@kulo/protocol";
+import * as P from "@kulo/protocol";
 import type { KuloActionConfirmations } from "./action-confirmations.js";
-import {
-  assertAgentDispatchAvailable,
-  extractAgentDispatchIntent,
-  resolveAgentDispatch,
-  resolveRoleOrDirectClient,
-} from "./agent-routing.js";
-import { submitAutomaticChatInput } from "./chat-control.js";
+import * as AR from "./agent-routing.js";
 import { formatComputerHandoffResumePrompt } from "./computer-handoff.js";
 import type { KuloConnections } from "./connections.js";
-import {
-  assertValidReplyReference,
-  clientDeliveryIntent,
-  legacyDeliveryConflict,
-  writeDeliveryReceipt,
-  type DeliveryIntent,
-  type DeliveryReceipt,
-} from "./delivery-receipts.js";
+import type { HubServices } from "./core/hub-kernel.js";
+import { compact } from "./core/validation.js";
+import * as DR from "./delivery-receipts.js";
 import { executeApprovedHostAction } from "./host-action-execution.js";
-import { replyContext } from "./hub-chat-pipeline.js";
+import { replyContext, userDisplayEntry } from "./hub-chat-pipeline.js";
 import type { HubComputerController } from "./hub-computer-controller.js";
 import type { HubDeliveryCoordinator } from "./hub-delivery-coordinator.js";
 import type { HubHostActions } from "./hub-host-actions.js";
-import type {
-  HubRuntimeGates,
-  LiveSettingsStore,
-  TurnContextReader,
-} from "./hub-kernel-ports.js";
+import type { HubRuntimeGates, LiveSettingsStore, TurnContextReader } from "./hub-kernel-ports.js";
 import type { HubWatchdog } from "./hub-watchdog.js";
-import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "./main-brain-wake-gate.js";
 import type { KuloMediaJobs } from "./media-jobs.js";
-import { KuloProjects, ProjectError } from "./projects.js";
+import { assertProjectBinding, KuloProjects, KuloProjectsDoc } from "./projects.js";
 import { formatUserTaskInstructionMessage } from "./prompts.js";
+import { RESTART_GATE_CONTINUE_OPTION_ID, RESTART_GATE_WAIT_TOKEN_PREFIX } from "./restart-gate.js";
 import type { createWorkerTicketTask } from "./scheduler.js";
-import { KuloSettingsDoc } from "./settings.js";
-import { classifyTicketOutcome, recordTicketOutcomeToWorkingMemory } from "./working-memory.js";
-import {
-  CoordinatorEventEntry,
-  isAutomaticSystemInputEntry,
-  isLegacyAutonomousUserEntry,
-  isTicketUnfinished,
-  KuloStateDoc,
-  recordProcessedCommand,
-  toTicketCardView,
-  WorkerRecoveryEntry,
-  type WorkerRecoveryEntryData,
-} from "./state.js";
-import { assertRecoveryGuard } from "./task-recovery.js";
-import { admitTicketCloseInTx, admitTicketSteerInTx } from "./ticket-control-tx.js";
-import {
-  resolveOriginTurnControlInputs,
-  type TicketDispatchService,
-} from "./ticket-dispatch-service.js";
-import {
-  areTicketDevicesOnline,
-  normalizeModelOriginTurn,
-  type ModelOriginTurn,
-} from "./ticket-dispatch.js";
+import { SettingsAssistantDoc } from "./settings-assistant.js";
+import * as S from "./state.js";
+import { pruneClosedSubagentsInTx, settlePendingSubagentsInTx } from "./subagent-runner.js";
+import { assertRecoveryGuard, sameRecoveryScope } from "./task-recovery.js";
+import { cloneDurable, isTicketClosed, resolveTicketExecMode } from "./ticket-card-view.js";
+import { resolveOriginTurnControlInputs, type TicketDispatchService } from "./ticket-dispatch-service.js";
+import * as TD from "./ticket-dispatch.js";
+import type { TicketStagedApplyService } from "./ticket-quota-pause.js";
 import type { TicketReconciler } from "./ticket-reconciler.js";
-import type { TicketStagedApplyService } from "./ticket-staged-apply.js";
-import {
-  admitTicketStopInTx,
-  canDirectStopTicket,
-  finalizeTicketStop,
-  resolveSteerDirectStopReason,
-  type FinalizeTicketStopDeps,
-} from "./ticket-stop.js";
-import { injectEventToolsInTx } from "./tool-surface.js";
+import * as TS from "./ticket-stop.js";
 import type { CloseTicketParams, SteerTicketParams } from "./tools-router.js";
 import type { KuloUiCards } from "./ui-cards.js";
 import type { KuloUploadStore } from "./uploads.js";
+import { classifyTicketOutcome, recordTicketOutcomeToWorkingMemory } from "./working-memory.js";
 
-export type SteerTicketInput = SteerTicketParams & {
-  originTurn?: ModelOriginTurn;
-};
+const BG = BACKGROUND_CONTEXT;
+function fail(status: number, code: string, message: string): never { TD.failProject(status, code, message); }
+const isPendingConf = (s: string) => s === "pending" || s === "pending_orchestrator";
+const hasLiveChild = (st: Readonly<S.KuloDurableState>, t: Readonly<P.TicketRecord>) =>
+  Object.values(st.tickets).some((o) => o.id !== t.id && !isTicketClosed(o) && sameRecoveryScope(t, o) && o.supersedes?.includes(t.id));
 
-export type CloseTicketInput = CloseTicketParams & {
-  originTurn?: ModelOriginTurn;
-};
-
-export type StopTicketOrigin =
-  | { conversationId: number; toolTaskId: number }
-  | { conversationId?: number; originTurn: ModelOriginTurn };
+type SteerTicketInput = SteerTicketParams & { originTurn?: TD.ModelOriginTurn };
+type CloseTicketInput = CloseTicketParams & { originTurn?: TD.ModelOriginTurn };
+export type StopTicketOrigin = { conversationId: number; toolTaskId: number } | { conversationId?: number; originTurn: TD.ModelOriginTurn };
 
 export interface TicketControlPorts {
-  turnContext: TurnContextReader;
-  reconciler: TicketReconciler;
-  watchdog: Pick<HubWatchdog, "untrack">;
-  computer: Pick<HubComputerController, "clearHandoff">;
-  hostActions: Pick<HubHostActions, "execDeps">;
+  turnContext: TurnContextReader; reconciler: TicketReconciler; watchdog: Pick<HubWatchdog, "untrack">;
+  computer: Pick<HubComputerController, "clearHandoff">; hostActions: Pick<HubHostActions, "execDeps">;
   stagedApply: Pick<TicketStagedApplyService, "discardTicketStagedWorkspace">;
-  ticketDispatch: Pick<TicketDispatchService, "agentDispatchSource">;
-  mediaJobs: () => KuloMediaJobs;
+  ticketDispatch: Pick<TicketDispatchService, "agentDispatchSource">; mediaJobs: () => KuloMediaJobs;
   workerTicketTask: ReturnType<typeof createWorkerTicketTask>;
-  transcribeVoiceAsset: (
-    assetId: string,
-    opts: { topicId: string; principalId: string },
-    context: Context,
-  ) => Promise<unknown>;
+  transcribeVoiceAsset: (assetId: string, opts: { topicId: string; principalId: string }, ctx: Context) => Promise<unknown>;
 }
-
-export interface TicketControlServiceDeps {
-  harness: Harness;
-  envManager: EnvManager;
-  projects: KuloProjects;
-  uploads: KuloUploadStore;
-  connectionManager: KuloConnections;
-  actionConfirmations: KuloActionConfirmations;
-  uiCards: KuloUiCards;
-  liveSettings: LiveSettingsStore;
-  delivery: HubDeliveryCoordinator;
-  runtimeGates: HubRuntimeGates;
-  ports: TicketControlPorts;
+interface TicketControlServiceDeps {
+  harness: Harness; envManager: EnvManager; projects: KuloProjects; uploads: KuloUploadStore;
+  connectionManager: KuloConnections; actionConfirmations: KuloActionConfirmations; uiCards: KuloUiCards;
+  liveSettings: LiveSettingsStore; delivery: HubDeliveryCoordinator; runtimeGates: HubRuntimeGates; ports: TicketControlPorts;
 }
 
 export class TicketControlService {
-  readonly #deps: TicketControlServiceDeps;
+  readonly #d: TicketControlServiceDeps;
 
-  constructor(deps: TicketControlServiceDeps) {
-    this.#deps = deps;
+  constructor(
+    init: TicketControlServiceDeps | {
+      services: Pick<HubServices, "harness" | "envManager" | "projects" | "uploads" | "connectionManager" | "actionConfirmations" | "uiCards" | "settings" | "runtimeGates">;
+      delivery: HubDeliveryCoordinator; ports: TicketControlPorts;
+    },
+  ) {
+    this.#d = TD.unpackServices<TicketControlServiceDeps>(init);
   }
 
-  #ticketDevicesOnline(ticket: Readonly<TicketRecord>): boolean {
-    return areTicketDevicesOnline(ticket, (id) => this.#deps.envManager.getEnvDescriptor(id));
+  #redact = (v: string) => this.#d.connectionManager.redact(v);
+  #card = (t: Readonly<P.TicketRecord>) => S.toTicketCardView(t, this.#d.liveSettings.get().roles);
+  #online = (t: Readonly<P.TicketRecord>) => TD.areTicketDevicesOnline(t, (id) => this.#d.envManager.getEnvDescriptor(id));
+  #snap = (ctx: Context) => this.#d.harness.snapshot(S.KuloStateDoc, ctx);
+  #ack = (id: string, intent: DR.DeliveryIntent | undefined, ctx: Context) =>
+    this.#d.harness.commit((tx) => DR.writeDeliveryReceipt(tx, intent, { ticketId: id }), ctx);
+  #resolveConf = (id: string, status: "approved" | "denied", choice: string, summary: string, ctx: Context, markExecuted = true) =>
+    this.#d.actionConfirmations.resolveProgrammatically(id, { status, selectedChoiceId: choice, resultSummary: summary, markExecuted }, ctx);
+  #deliver = <T>(
+    id: string, intent: DR.DeliveryIntent | undefined, ctx: Context,
+    run: (r?: Readonly<DR.DeliveryReceipt>) => Promise<T>, replay: (r: Readonly<DR.DeliveryReceipt>) => Promise<T>,
+  ) => this.#d.delivery.withDelivery(intent, ctx, (r) => this.#d.delivery.queueTicket(id, () => run(r)), replay);
+
+  async #resolveOrigin<T extends { originConversationId?: number; originToolTaskId?: number; originTurn?: TD.ModelOriginTurn }>(p: T, ctx: Context) {
+    const norm = TD.normalizeModelOriginTurn(p.originTurn, p.originConversationId, p.originToolTaskId);
+    const eff = norm && p.originConversationId === undefined ? { ...p, originConversationId: norm.conversationId } : p;
+    const recoveryGuard = norm
+      ? (() => resolveOriginTurnControlInputs(this.#d.harness, norm, ctx, p.originConversationId).then((a) => (a[0] && S.WorkerRecoveryEntry.is(a[0]) ? a[0].data : undefined)))()
+      : this.#d.ports.turnContext.currentRecoveryGuard(p.originConversationId, ctx, p.originToolTaskId);
+    return { norm, eff, recoveryGuard: await recoveryGuard };
   }
 
-  async #resolveRecoveryGuard(
-    originConversationId: number | undefined,
-    originToolTaskId: number | undefined,
-    originTurn: ModelOriginTurn | undefined,
-    context: Context,
-  ): Promise<{ normalizedTurn?: { conversationId: number; inputEntryIds: number[] }; recoveryGuard?: WorkerRecoveryEntryData }> {
-    const normalizedTurn = normalizeModelOriginTurn(originTurn, originConversationId, originToolTaskId);
-    if (normalizedTurn) {
-      const inputs = await resolveOriginTurnControlInputs(this.#deps.harness, normalizedTurn, context, originConversationId);
-      const first = inputs[0];
-      return { normalizedTurn, recoveryGuard: first && WorkerRecoveryEntry.is(first) ? first.data : undefined };
-    }
-    const recoveryGuard = await this.#deps.ports.turnContext.currentRecoveryGuard(originConversationId, context, originToolTaskId);
-    return { recoveryGuard };
+  async receiptTicket(receipt: Readonly<DR.DeliveryReceipt>, ctx: Context) {
+    const id = String(receipt.ack.ticketId);
+    const t = (await this.#snap(ctx))?.tickets[id];
+    if (!t) throw new Error(`Stored delivery refers to a missing ticket '${id}'`);
+    return this.#card(t);
   }
 
-  async receiptTicket(receipt: Readonly<DeliveryReceipt>, context: Context): Promise<TicketCardView> {
-    const ticketId = String(receipt.ack.ticketId);
-    const state = await this.#deps.harness.snapshot(KuloStateDoc, context);
-    const ticket = state?.tickets[ticketId];
-    if (!ticket) throw new Error(`Stored delivery refers to a missing ticket '${ticketId}'`);
-    return toTicketCardView(ticket, this.#deps.liveSettings.get().roles);
-  }
-
-  async #replayStopReceipt(receipt: Readonly<DeliveryReceipt>, context: Context): Promise<TicketCardView> {
-    const ticketId = String(receipt.ack.ticketId);
-    const state = await this.#deps.harness.snapshot(KuloStateDoc, context);
-    const ticket = state?.tickets[ticketId];
-    if (!ticket) throw new Error(`Stored delivery refers to a missing ticket '${ticketId}'`);
-    if (ticket.status === "stopped") {
-      await this.#deps.actionConfirmations.settlePendingForTicket(ticketId, "任务已停止", undefined, context);
-      const priorWaitingCardId = typeof receipt.continuation.priorWaitingCardId === "string"
-        ? receipt.continuation.priorWaitingCardId
-        : undefined;
-      if (priorWaitingCardId) {
-        await this.#deps.uiCards.settle(priorWaitingCardId, { status: "cancelled", resultSummary: "任务已停止" });
+  async #replayStop(receipt: Readonly<DR.DeliveryReceipt>, ctx: Context) {
+    const id = String(receipt.ack.ticketId);
+    const t = (await this.#snap(ctx))?.tickets[id];
+    if (!t) throw new Error(`Stored delivery refers to a missing ticket '${id}'`);
+    if (t.status === "stopped") {
+      await this.#d.actionConfirmations.settlePendingForTicket(id, "任务已停止", undefined, ctx);
+      if (typeof receipt.continuation.priorWaitingCardId === "string") {
+        await this.#d.uiCards.settle(receipt.continuation.priorWaitingCardId, { status: "cancelled", resultSummary: "任务已停止" });
       }
-      await this.#deps.runtimeGates.broadcastTickets(context);
+      await this.#d.runtimeGates.broadcastTickets(ctx);
     }
-    return toTicketCardView(ticket, this.#deps.liveSettings.get().roles);
+    return this.#card(t);
   }
 
-  async retryTicket(
-    ticketId: string,
-    context: Context = BACKGROUND_CONTEXT,
-    commandId?: string,
-    suppliedIntent?: DeliveryIntent,
-  ): Promise<TicketCardView> {
-    const intent = suppliedIntent ?? clientDeliveryIntent({ type: "ticket.retry", ticketId, commandId });
-    return this.#deps.delivery.withDelivery(
-      intent, context,
-      () => this.#deps.delivery.queueTicket(ticketId, () => this.#steerTicket({
-        commandId: commandId?.trim() || `retry-${ticketId}-${Date.now()}`,
-        ticketId,
-        text: "The user requested a retry of this ticket. Diagnose the prior failure or blocker, continue execution within scope, and report verified results.",
-        resetRecovery: true,
-        internalResume: true,
-      }, context, intent)),
-      (receipt) => this.receiptTicket(receipt, context),
-    );
+  retryTicket(ticketId: string, ctx: Context = BG, commandId?: string, supplied?: DR.DeliveryIntent) {
+    const intent = supplied ?? DR.clientDeliveryIntent({ type: "ticket.retry", ticketId, commandId });
+    return this.#deliver(ticketId, intent, ctx, () => this.#steerTicket({
+      commandId: commandId?.trim() || `retry-${ticketId}-${Date.now()}`, ticketId, resetRecovery: true, internalResume: true,
+      text: "The user requested a retry of this ticket. Diagnose the prior failure or blocker, continue execution within scope, and report verified results.",
+    }, ctx, intent), (r) => this.receiptTicket(r, ctx));
   }
 
-  async steerTicket(
-    params: SteerTicketInput,
-    context: Context = BACKGROUND_CONTEXT,
-    suppliedIntent?: DeliveryIntent,
-  ): Promise<TicketCardView> {
-    assertValidReplyReference(params.replyTo);
-    const intent = suppliedIntent ?? clientDeliveryIntent({
-      type: "ticket.steer", ticketId: params.ticketId, commandId: params.commandId,
-      text: params.text, attachments: params.attachments, replyTo: params.replyTo,
-      ...(params.decisionOptionId ? { decisionOptionId: params.decisionOptionId } : {}),
-      ...(params.resetRecovery ? { resetRecovery: true } : {}),
-      ...(params.interrupt ? { interrupt: true } : {}),
-    }, params.principalId);
-    return this.#deps.delivery.withDelivery(
-      intent, context,
-      (receipt) => this.#deps.delivery.queueTicket(params.ticketId, () => this.#steerTicket(params, context, intent, receipt)),
-      (receipt) => this.receiptTicket(receipt, context),
-    );
+  steerTicket(p: SteerTicketInput, ctx: Context = BG, supplied?: DR.DeliveryIntent) {
+    DR.assertValidReplyReference(p.replyTo);
+    const intent = supplied ?? DR.clientDeliveryIntent(compact({
+      type: "ticket.steer" as const, ticketId: p.ticketId, commandId: p.commandId, text: p.text,
+      attachments: p.attachments, replyTo: p.replyTo, decisionOptionId: p.decisionOptionId || undefined,
+      resetRecovery: p.resetRecovery ? true : undefined, interrupt: p.interrupt ? true : undefined,
+    }), p.principalId);
+    return this.#deliver(p.ticketId, intent, ctx, (r) => this.#steerTicket(p, ctx, intent, r), (r) => this.receiptTicket(r, ctx));
   }
 
-  async #steerTicket(
-    params: SteerTicketInput,
-    context: Context,
-    intent?: DeliveryIntent,
-    prior?: Readonly<DeliveryReceipt>,
-  ): Promise<TicketCardView> {
-    const { harness, envManager, projects, uploads, connectionManager, actionConfirmations, uiCards, liveSettings, runtimeGates, ports } = this.#deps;
-    const { normalizedTurn, recoveryGuard } = await this.#resolveRecoveryGuard(
-      params.originConversationId,
-      params.originToolTaskId,
-      params.originTurn,
-      context,
-    );
-    const effectiveParams = normalizedTurn && params.originConversationId === undefined
-      ? { ...params, originConversationId: normalizedTurn.conversationId }
-      : params;
-    const originConversationId = effectiveParams.originConversationId;
-    if (params.attachments?.some((asset) => uploads.getUpload(asset.id)?.record.internalOnly)) {
-      throw Object.assign(new Error("内部资源不可作为普通附件发送。"), { code: "attachment_forbidden", status: 403 });
+  async #steerTicket(p: SteerTicketInput, ctx: Context, intent?: DR.DeliveryIntent, prior?: Readonly<DR.DeliveryReceipt>): Promise<P.TicketCardView> {
+    const d = this.#d;
+    const { norm, eff, recoveryGuard } = await this.#resolveOrigin(p, ctx);
+    const originConvId = eff.originConversationId;
+    if (p.attachments?.some((a) => d.uploads.getUpload(a.id)?.record.internalOnly)) fail(403, "attachment_forbidden", "内部资源不可作为普通附件发送。");
+    if (p.principalId && p.attachments?.some((a) => !d.uploads.canReadUpload(a.id, p.principalId!))) fail(403, "attachment_forbidden", "无权引用此附件。");
+    const cleanCmdId = p.commandId?.trim();
+    const snap = await this.#snap(ctx);
+    const t = snap?.tickets[p.ticketId];
+    if (!t) throw new Error(`Ticket '${p.ticketId}' not found`);
+    if (prior?.phase === "admitted" && (prior.continuation.mode === "stop" || t.status === "stopped")) {
+      const reason = typeof prior.continuation.reason === "string" && prior.continuation.reason.trim() ? prior.continuation.reason : p.text;
+      return this.#stopTicket(p.ticketId, reason, ctx, cleanCmdId, undefined, intent, prior);
     }
-    if (params.principalId && params.attachments?.some((asset) => !uploads.canReadUpload(asset.id, params.principalId!))) {
-      throw Object.assign(new Error("无权引用此附件。"), { code: "attachment_forbidden", status: 403 });
-    }
-    const cleanCmdId = params.commandId?.trim();
-    const snapshot = await harness.snapshot(KuloStateDoc, context);
-    const ticket = snapshot?.tickets[params.ticketId];
-    if (!ticket) throw new Error(`Ticket '${params.ticketId}' not found`);
-    // P0-1: Resume an interrupted direct stop previously admitted through a decision-stop ticket.steer replay.
-    if (prior?.phase === "admitted" && (prior.continuation.mode === "stop" || ticket.status === "stopped")) {
-      const stopReason = typeof prior.continuation.reason === "string" && prior.continuation.reason.trim()
-        ? prior.continuation.reason
-        : params.text;
-      return this.#stopTicket(params.ticketId, stopReason, context, cleanCmdId, undefined, intent, prior);
-    }
-    let effectiveText = params.text;
-    const live = liveSettings.get();
-    if (originConversationId === undefined && params.decisionOptionId) {
-      const linkedPending = ticket.waiting?.requestId
-        ? await actionConfirmations.getById(ticket.waiting.requestId, context)
-        : undefined;
-      const stopReason = resolveSteerDirectStopReason(ticket, linkedPending, params.decisionOptionId, params.text);
+
+    let text = p.text;
+    const cfg = d.liveSettings.get();
+    const conf = d.actionConfirmations;
+    if (originConvId === undefined && p.decisionOptionId) {
+      const linked = t.waiting?.requestId ? await conf.getById(t.waiting.requestId, ctx) : undefined;
+      const stopReason = TS.resolveSteerDirectStopReason(t, linked, p.decisionOptionId, p.text);
       if (stopReason) {
-        if (canDirectStopTicket(ticket)) {
-          return this.#stopTicket(params.ticketId, stopReason, context, cleanCmdId, undefined, intent, prior);
+        if (TS.canDirectStopTicket(t)) return this.#stopTicket(p.ticketId, stopReason, ctx, cleanCmdId, undefined, intent, prior);
+        if (linked && isPendingConf(linked.status)) {
+          await this.#resolveConf(linked.id, "denied", p.decisionOptionId, t.status === "closed" ? "任务已关闭" : "任务已完成", ctx);
         }
-        // P0-4: Never overwrite an already-settled (e.g. ready/closed) ticket to stopped.
-        if (linkedPending && (linkedPending.status === "pending" || linkedPending.status === "pending_orchestrator")) {
-          await actionConfirmations.resolveProgrammatically(linkedPending.id, {
-            status: "denied", selectedChoiceId: params.decisionOptionId,
-            resultSummary: ticket.status === "closed" ? "任务已关闭" : "任务已完成", markExecuted: true,
-          }, context);
-        }
-        await harness.commit((tx) => writeDeliveryReceipt(tx, intent, { ticketId: params.ticketId }), context);
-        return toTicketCardView(ticket, live.roles);
+        await this.#ack(p.ticketId, intent, ctx);
+        return this.#card(t);
       }
     }
-    if (originConversationId === undefined && ticket.waiting?.requestId) {
-      const pending = await actionConfirmations.getById(ticket.waiting.requestId, context);
-      if (pending && pending.payload.kind === "computer_handoff" && pending.status === "pending") {
-        ports.computer.clearHandoff(params.ticketId);
-        await actionConfirmations.resolveProgrammatically(pending.id, {
-          status: "approved", selectedChoiceId: "confirm", resultSummary: "已在任务详情完成人工接管", markExecuted: true,
-        }, context);
-        effectiveText = formatComputerHandoffResumePrompt({
-          action: "done", target: pending.payload.target, reason: pending.payload.reason,
-          manualInstruction: params.decisionOptionId ? undefined : params.text,
+    if (originConvId === undefined && t.waiting?.requestId) {
+      const pend = await conf.getById(t.waiting.requestId, ctx);
+      if (pend?.payload.kind === "computer_handoff" && pend.status === "pending") {
+        d.ports.computer.clearHandoff(p.ticketId);
+        await this.#resolveConf(pend.id, "approved", "confirm", "已在任务详情完成人工接管", ctx);
+        text = formatComputerHandoffResumePrompt({
+          action: "done", target: pend.payload.target, reason: pend.payload.reason,
+          manualInstruction: p.decisionOptionId ? undefined : p.text,
         });
       }
-      if (pending && pending.payload.kind === "host_action" && (pending.status === "pending" || pending.status === "pending_orchestrator")) {
-        const payload = pending.payload;
-        if (params.decisionOptionId === "confirm") {
-          const resolved = await actionConfirmations.resolveProgrammatically(pending.id, {
-            status: "approved", selectedChoiceId: "confirm", resultSummary: "已在任务详情允许", markExecuted: false,
-          }, context);
+      if (pend?.payload.kind === "host_action" && isPendingConf(pend.status)) {
+        const pay = pend.payload;
+        if (p.decisionOptionId === "confirm") {
+          const resolved = await this.#resolveConf(pend.id, "approved", "confirm", "已在任务详情允许", ctx, false);
           if (resolved) {
-            const exec = await executeApprovedHostAction(ports.hostActions.execDeps(), resolved, { actorLabel: "用户", context });
-            effectiveText = exec.status === "executed"
+            const exec = await executeApprovedHostAction(d.ports.hostActions.execDeps(), resolved, { actorLabel: "用户", context: ctx });
+            text = exec.status === "executed"
               ? `${exec.summaryText}\n请基于实际执行结果继续验证并完成当前任务。`
               : exec.status === "failed"
                 ? `${exec.summaryText}\n请基于实际执行结果继续处理或向主智能体汇报。`
-                : `本机操作「${payload.summary}」已发出或已处理完成（未重复执行）。请先通过只读方式核验当前状态再继续。`;
+                : `本机操作「${pay.summary}」已发出或已处理完成（未重复执行）。请先通过只读方式核验当前状态再继续。`;
           }
-        } else if (params.decisionOptionId === "cancel") {
-          await actionConfirmations.resolveProgrammatically(pending.id, {
-            status: "denied", selectedChoiceId: "cancel", resultSummary: "已在任务详情拒绝", markExecuted: true,
-          }, context);
-          effectiveText = `用户拒绝了在 ${payload.envName} (${payload.envId}) 上执行的本机操作「${payload.summary}」。请勿再次尝试同一操作，改用其他方案或直接向主智能体汇报。`;
+        } else if (p.decisionOptionId === "cancel") {
+          await this.#resolveConf(pend.id, "denied", "cancel", "已在任务详情拒绝", ctx);
+          text = `用户拒绝了在 ${pay.envName} (${pay.envId}) 上执行的本机操作「${pay.summary}」。请勿再次尝试同一操作，改用其他方案或直接向主智能体汇报。`;
         } else {
-          // User typed custom manual text in Task Detail for a pending host_action -> hand off to Main Agent!
-          const protectedManual = await connectionManager.processText(params.text.trim(), {
-            requestId: cleanCmdId ? `task-manual:${pending.id}:${cleanCmdId}` : undefined,
-          });
-          const manualText = connectionManager.redact(protectedManual.text.trim());
-          if (pending.cardId) {
-            await uiCards.settle(pending.cardId, { status: "submitted", resultSummary: "已在任务详情补充说明" });
-            await actionConfirmations.resolveFromUiSubmit(
-              pending.cardId,
-              Object.entries(pending.actionMap).find(([, logical]) => logical === "manual")?.[0] ?? "",
-              { instruction: manualText },
-              context,
-            );
+          const manualText = this.#redact((await d.connectionManager.processText(
+            p.text.trim(), { requestId: cleanCmdId ? `task-manual:${pend.id}:${cleanCmdId}` : undefined },
+          )).text.trim());
+          if (pend.cardId) {
+            await d.uiCards.settle(pend.cardId, { status: "submitted", resultSummary: "已在任务详情补充说明" });
+            await conf.resolveFromUiSubmit(pend.cardId, Object.entries(pend.actionMap).find(([, v]) => v === "manual")?.[0] ?? "", { instruction: manualText }, ctx);
           }
-          const originConvId = (ticket.originConversationId ?? Number(ROOT_CONVERSATION_ID)) as ConversationId;
-          const originConv = await harness.conversation(originConvId, context);
-          const updatedCard = await harness.commit(async (tx) => {
-            const state = await tx.doc(KuloStateDoc);
-            const liveTicket = state.tickets[params.ticketId];
-            if (!liveTicket) throw new Error(`Ticket '${params.ticketId}' not found`);
-            recordProcessedCommand(state, cleanCmdId, liveTicket.id, "steer");
-            await writeDeliveryReceipt(tx, intent, { ticketId: liveTicket.id });
+          const originConv = await d.harness.conversation(TD.originConvIdOf(t), ctx);
+          const card = await d.harness.commit(async (tx) => {
+            const st = await tx.doc(S.KuloStateDoc);
+            const live = st.tickets[p.ticketId];
+            if (!live) throw new Error(`Ticket '${p.ticketId}' not found`);
+            S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
+            await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
             const now = Date.now();
-            liveTicket.waiting = {
-              reason: "coordinator", since: now, detail: manualText || liveTicket.waiting?.detail,
-              waitToken: `host-action-req:${pending.id}`, requestId: pending.id,
-            };
-            liveTicket.updatedAt = now;
+            live.waiting = { reason: "coordinator", since: now, detail: manualText || live.waiting?.detail, waitToken: `host-action-req:${pend.id}`, requestId: pend.id };
+            live.updatedAt = now;
             if (originConv) {
-              const content = connectionManager.redact(
-                formatUserTaskInstructionMessage({
-                  title: liveTicket.title,
-                  ticketId: liveTicket.id,
-                  requestId: pending.id,
-                  manualText,
-                }),
-              );
-              const requestId = `kulo:task-manual:${pending.id}:${cleanCmdId ?? randomUUID()}`;
-              const entryData = {
-                eventKind: "user_task_instruction" as const,
-                requestId: pending.id,
-                ticketId: liveTicket.id,
-                manualText,
-                createdAt: now,
-              };
-              const settings = await tx.doc(KuloSettingsDoc);
-              if (shouldSubmitAsContextOnlyWrite(isMainBrainProviderId(settings.model?.mainBrain?.provider), Number(originConv.id), state)) {
-                const topicId = state.conversationToTopic?.[String(originConv.id)];
-                const topic = topicId ? state.topics?.[topicId] : undefined;
-                if (!(topic && (topic.deletedAt !== undefined || topic.archived)) && !(await tx.submissionByRequest(originConv.id, requestId))) {
-                  await originConv.submit(tx, {
-                    type: "write",
-                    requestId,
-                    entry: buildContextOnlyWriteEntry(content, CoordinatorEventEntry.kind, entryData),
-                  });
-                }
-              } else {
-                await injectEventToolsInTx(tx, originConv.id, ["kulo_host_action_decide"]);
-                await submitAutomaticChatInput(tx, originConv, {
-                  type: "input",
-                  content,
-                  whenBusy: "followUp",
-                  requestId,
-                  entry: { kind: CoordinatorEventEntry.kind, data: entryData },
-                });
-              }
+              await TD.submitOriginEventInTx(tx, originConv, {
+                content: this.#redact(formatUserTaskInstructionMessage({ title: live.title, ticketId: live.id, requestId: pend.id, manualText })),
+                requestId: `kulo:task-manual:${pend.id}:${cleanCmdId ?? randomUUID()}`, entryKind: S.CoordinatorEventEntry.kind,
+                entryData: { eventKind: "user_task_instruction", requestId: pend.id, ticketId: live.id, manualText, createdAt: now },
+                eventTools: ["kulo_host_action_decide"],
+              });
             }
-            return toTicketCardView(liveTicket, live.roles);
-          }, context);
-          runtimeGates.resumeIfNotRecovering();
-          await runtimeGates.broadcastTickets(context);
-          return updatedCard;
+            return this.#card(live);
+          }, ctx);
+          d.runtimeGates.resumeIfNotRecovering();
+          await d.runtimeGates.broadcastTickets(ctx);
+          return card;
         }
       }
     }
-    if (ticket.waiting?.requestId || ticket.waiting?.cardId) {
-      const targetId = ticket.waiting.requestId ?? ticket.waiting.cardId!;
-      const pending = await actionConfirmations.getById(targetId, context);
-      if (pending && pending.payload.kind === "ticket_decision" && (pending.status === "pending" || pending.status === "pending_orchestrator")) {
-        await actionConfirmations.resolveProgrammatically(pending.id, {
-          status: "approved", selectedChoiceId: params.decisionOptionId ?? "chat",
-          resultSummary: originConversationId !== undefined ? "已通过对话处理" : "已在任务详情确认", markExecuted: true,
-        }, context);
-      } else if (!pending && ticket.waiting.cardId) {
-        await uiCards.settle(ticket.waiting.cardId, {
-          status: "submitted", resultSummary: originConversationId !== undefined ? "已通过对话处理" : "已在任务详情确认",
-        });
+    if (t.waiting?.requestId || t.waiting?.cardId) {
+      const pend = await conf.getById(t.waiting.requestId ?? t.waiting.cardId!, ctx);
+      const summary = originConvId !== undefined ? "已通过对话处理" : "已在任务详情确认";
+      if (pend?.payload.kind === "ticket_decision" && isPendingConf(pend.status)) {
+        await this.#resolveConf(pend.id, "approved", p.decisionOptionId ?? "chat", summary, ctx);
+      } else if (!pend && t.waiting.cardId) {
+        await d.uiCards.settle(t.waiting.cardId, { status: "submitted", resultSummary: summary });
       }
     }
 
-    const isUserFreeTextSteer =
-      originConversationId === undefined &&
-      !params.internalResume &&
-      !params.decisionOptionId &&
-      effectiveText === params.text;
-    const assignmentSource = originConversationId !== undefined
-      ? await ports.ticketDispatch.agentDispatchSource(originConversationId, params.originToolTaskId, context, undefined, normalizedTurn)
-      : isUserFreeTextSteer
-        ? { intent: extractAgentDispatchIntent(effectiveText, live.roles, envManager.listEnvs(), live.externalClients) }
-        : {};
-    if (assignmentSource.intent) {
-      const choice = resolveAgentDispatch({
-        roles: live.roles, externalClients: live.externalClients, language: live.presentation.language,
-        intent: assignmentSource.intent, requestedRole: ticket.role,
-        taskKind: ticket.agentAssignment?.taskKind, projectId: ticket.projectId, envId: ticket.envId, trustedManual: true,
+    const freeText = originConvId === undefined && !p.internalResume && !p.decisionOptionId && text === p.text;
+    const src = originConvId !== undefined
+      ? await d.ports.ticketDispatch.agentDispatchSource(originConvId, p.originToolTaskId, ctx, undefined, norm)
+      : freeText ? { intent: AR.extractAgentDispatchIntent(text, cfg.roles, d.envManager.listEnvs(), cfg.externalClients) } : {};
+    if (src.intent) {
+      const choice = AR.resolveAgentDispatch({
+        roles: cfg.roles, externalClients: cfg.externalClients, language: cfg.presentation.language,
+        intent: src.intent, requestedRole: t.role, taskKind: t.agentAssignment?.taskKind, projectId: t.projectId, envId: t.envId, trustedManual: true,
       });
-      const boundRole = resolveRoleOrDirectClient(ticket.role, live.roles, live.externalClients, live.presentation.language)
-        ?? resolveRolePresetFromPool(live.roles, ticket.role).preset;
-      const sameLegacyInternalRole = !ticket.externalExecution && !boundRole?.external && boundRole?.id === choice.role;
-      if (choice.role !== ticket.role && !sameLegacyInternalRole) {
-        throw new ProjectError(409, "agent_binding_conflict", `该任务固定由「${boundRole?.label ?? ticket.role}」执行。本次点名了其他 Agent，请创建对应的新任务，不能通过继续操作更换执行者。`);
+      const boundRole = AR.resolveRoleOrDirectClient(t.role, cfg.roles, cfg.externalClients, cfg.presentation.language)
+        ?? P.resolveRolePresetFromPool(cfg.roles, t.role).preset;
+      if (choice.role !== t.role && !(!t.externalExecution && !boundRole?.external && boundRole?.id === choice.role)) {
+        fail(409, "agent_binding_conflict", `该任务固定由「${boundRole?.label ?? t.role}」执行。本次点名了其他 Agent，请创建对应的新任务，不能通过继续操作更换执行者。`);
       }
-      assertAgentDispatchAvailable(boundRole, { envs: envManager.listEnvs(), envId: ticket.envId });
+      AR.assertAgentDispatchAvailable(boundRole, { envs: d.envManager.listEnvs(), envId: t.envId });
     }
-    if (ticket.externalExecution && params.attachments?.length && (!ticket.scratchDir || params.attachments.some((att) => typeof att?.id !== "string" || !uploads.getUpload(att.id)))) {
-      throw new ProjectError(400, "external_agent_attachments_unsupported", "外部智能体附件需要有效受管上传及任务草稿箱支持。");
+    if (t.externalExecution && p.attachments?.length && (!t.scratchDir || p.attachments.some((a) => typeof a?.id !== "string" || !d.uploads.getUpload(a.id)))) {
+      fail(400, "external_agent_attachments_unsupported", "外部智能体附件需要有效受管上传及任务草稿箱支持。");
     }
-    if (cleanCmdId && snapshot?.processedCommands?.[cleanCmdId]) legacyDeliveryConflict();
-    if (snapshot) assertRecoveryGuard(snapshot, recoveryGuard);
-    if (recoveryGuard && recoveryGuard.ticketId !== params.ticketId) throw new Error("自动恢复只能推进当前失败任务。");
-    if (ticket.status === "stopped" || ticket.status === "closed") {
-      throw new ProjectError(409, "ticket_stopped", `Ticket '${params.ticketId}' was explicitly stopped or closed and cannot auto-resume.`);
-    }
-    if (ticket.projectId) {
-      const project = await projects.get(ticket.projectId, context);
-      if (project.grantRevision !== ticket.grantRevision || project.workspaceDir !== ticket.workspaceDir || project.deviceId !== ticket.envId || project.directoryId !== ticket.directoryId) {
-        throw new ProjectError(409, "project_binding_changed", "项目位置已改变，请创建新任务。");
-      }
-      if (envManager.getEnvDescriptor(ticket.envId)?.online) await projects.ensureAuthorized(project.id, context);
-    }
-    const workerConv = await harness.conversation(ticket.workerConversationId as ConversationId, context);
-    if (!workerConv) throw new Error(`Worker conversation for '${params.ticketId}' not found`);
-    if (cleanCmdId && await harness.commit((tx) => tx.submissionByRequest(workerConv.id, `kulo:steer:${cleanCmdId}`), context)) legacyDeliveryConflict();
+    if (cleanCmdId && snap?.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+    if (snap) assertRecoveryGuard(snap, recoveryGuard);
+    if (recoveryGuard && recoveryGuard.ticketId !== p.ticketId) throw new Error("自动恢复只能推进当前失败任务。");
+    if (isTicketClosed(t)) fail(409, "ticket_stopped", `Ticket '${p.ticketId}' was explicitly stopped or closed and cannot auto-resume.`);
+    await TD.assertTicketProjectAuthorized(d.projects, d.envManager, t, ctx);
 
-    const attachmentIds = uploads.resolveAttachments(params.attachments).map((item) => item.record.id);
-    const protectedMessage = await connectionManager.processText(effectiveText, {
-      requestId: cleanCmdId ? `steer:${ticket.id}:${cleanCmdId}` : undefined, replyText: params.replyTo?.text,
-    });
-    const prompt = protectedMessage.text.trim() || "请查看补充附件并继续原任务。";
-    const replyTo = params.replyTo
-      ? { messageId: params.replyTo.messageId, role: params.replyTo.role, text: connectionManager.redact(params.replyTo.text), ...(params.replyTo.excerpt ? { excerpt: true } : {}) }
+    const workerConv = await d.harness.conversation(t.workerConversationId as ConversationId, ctx);
+    if (!workerConv) throw new Error(`Worker conversation for '${p.ticketId}' not found`);
+    if (cleanCmdId && (await d.harness.commit((tx) => tx.submissionByRequest(workerConv.id, `kulo:steer:${cleanCmdId}`), ctx))) {
+      DR.legacyDeliveryConflict();
+    }
+
+    const resolvedAtts = d.uploads.resolveAttachments(p.attachments);
+    const prompt = (await d.connectionManager.processText(
+      text, { requestId: cleanCmdId ? `steer:${t.id}:${cleanCmdId}` : undefined, replyText: p.replyTo?.text },
+    )).text.trim() || "请查看补充附件并继续原任务。";
+    const replyTo = p.replyTo
+      ? { messageId: p.replyTo.messageId, role: p.replyTo.role, text: this.#redact(p.replyTo.text), ...(p.replyTo.excerpt ? { excerpt: true } : {}) }
       : undefined;
     const modelPrompt = replyContext(prompt, replyTo);
-    for (const { record } of uploads.resolveAttachments(params.attachments)) {
+    for (const { record } of resolvedAtts) {
       if (record.kind === "audio") {
-        await ports.transcribeVoiceAsset(record.id, { topicId: ticket.originTopicId ?? "root", principalId: params.principalId || envManager.localEnvId }, context);
+        await d.ports.transcribeVoiceAsset(record.id, { topicId: t.originTopicId ?? "root", principalId: p.principalId || d.envManager.localEnvId }, ctx);
       }
     }
-    const prepared = uploads.buildMultimodalContent(`【主控补充引导】\n${modelPrompt}`, params.attachments);
-    const { card, created, injected, interruptTarget } = await harness.commit(
-      (tx) =>
-        admitTicketSteerInTx(tx, {
-          params: effectiveParams, cleanCmdId, intent, recoveryGuard, workerConv, prompt, modelPrompt, replyTo,
-          preparedContent: prepared.content, preparedAttachments: prepared.attachments, attachmentIds,
-          activeRoles: liveSettings.get().roles,
-          isParking: (id) => ports.reconciler.isParking(id),
-          isTicketDevicesOnline: (t) => this.#ticketDevicesOnline(t),
-          resolveExecutionMode: (t) =>
-            resolveEffectiveExecutionMode({
-              hubTrustMode: envManager.getExecutionTrustMode(),
-              descriptor: envManager.getEnvDescriptor(t.envId),
-              isLocal: envManager.isLocalEnv(t.envId),
-              requireOsIsolation: Boolean(t.readOnly || t.workspaceStaging?.mode === "staged"),
-            }),
-          workerTicketTask: ports.workerTicketTask,
-        }),
-      context,
-    );
-    uploads.bindAttachments(params.attachments, `conversation:${Number(workerConv.id)}`, params.principalId);
-    if (interruptTarget && envManager.getEnvDescriptor(interruptTarget.envId)?.online) {
-      await envManager.requestExternalAgent(interruptTarget.envId, { operation: "cancel", runId: interruptTarget.runId }).catch(() => {});
+    const prepared = d.uploads.buildMultimodalContent(`【主控补充引导】\n${modelPrompt}`, p.attachments);
+    const attIds = resolvedAtts.map((i) => i.record.id);
+    type SteerOut = { card: P.TicketCardView; created: boolean; injected: boolean; interruptTarget?: { envId: string; runId: string } };
+    const res = await d.harness.commit<SteerOut>(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const live = st.tickets[eff.ticketId];
+      if (!live || isTicketClosed(live)) fail(409, "ticket_stopped", "任务已停止，不能恢复。");
+      if (live.schedule && !TD.isTicketOriginTopicAlive(st, await tx.doc(SettingsAssistantDoc), live.originTopicId)) {
+        fail(404, "topic_deleted", "定时任务所属会话已删除。");
+      }
+      if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+      assertRecoveryGuard(st, recoveryGuard);
+      if (eff.resetRecovery) {
+        const pr = live.recovery;
+        if (pr) {
+          for (const rel of Object.values(st.tickets)) {
+            if (rel.recovery?.startedAt === pr.startedAt && rel.recovery.rootTicketId === pr.rootTicketId) rel.recovery = undefined;
+          }
+        }
+        live.recovery = live.autoRecoverySuppressed = undefined;
+      }
+      if (live.projectId && !TD.matchesTicketProjectBinding(assertProjectBinding(await tx.doc(KuloProjectsDoc), live.projectId), live, false)) {
+        fail(409, "project_binding_changed", "项目位置已改变，请创建新任务。");
+      }
+      S.recordProcessedCommand(st, cleanCmdId, live.id, "steer");
+      await DR.writeDeliveryReceipt(tx, intent, { ticketId: live.id });
+      const noop = (interruptTarget?: { envId: string; runId: string }) =>
+        compact({ card: this.#card(live), created: false, injected: false, interruptTarget });
+      const parking = d.ports.reconciler.isParking(live.id);
+      if (eff.decisionOptionId === RESTART_GATE_CONTINUE_OPTION_ID && (!live.waiting?.waitToken?.startsWith(RESTART_GATE_WAIT_TOKEN_PREFIX) || live.wakePending === true)) {
+        return noop();
+      }
+      if (eff.internalResume === true && (live.status === "queued" || live.wakePending === true || (live.status === "running" && !live.waiting && !parking))) {
+        return noop();
+      }
+      if (!live.externalExecution && live.status === "running" && !live.waiting && !parking && this.#online(live)) {
+        await workerConv.submit(tx, {
+          type: "input", content: prepared.content, whenBusy: "steer",
+          entry: userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, undefined, replyTo),
+          requestId: `kulo:steer:${cleanCmdId ?? randomUUID()}`,
+        });
+        live.updatedAt = Date.now();
+        return { card: this.#card(live), created: false, injected: true };
+      }
+      if (replyTo) await tx.appendEntry(workerConv.id, userDisplayEntry(`【主控补充引导】\n${prompt}`, prepared.attachments, { createdAt: Date.now() }, replyTo));
+      live.resumePrompt = [live.resumePrompt, `[Follow-Up / Resume Instructions]\n${modelPrompt}`].filter(Boolean).join("\n\n");
+      live.resumeAttachmentIds = [...new Set([...(live.resumeAttachmentIds ?? []), ...attIds])];
+      live.updatedAt = Date.now();
+      if (live.externalExecution && live.status === "running") {
+        live.wakePending = true;
+        const interruptTarget = eff.interrupt && live.externalExecution.runId
+          ? (live.externalExecution.interruptPending = true, { envId: live.envId, runId: live.externalExecution.runId })
+          : undefined;
+        return noop(interruptTarget);
+      }
+      if ((live.schedule?.nextRunAt != null && live.schedule.nextRunAt > Date.now()) || live.status === "queued") return noop();
+      live.wakePending = true;
+      if (live.status === "pausing" || (live.status === "running" && parking)) return noop();
+      const { created } = await TD.requeueTicketRunInTx(tx, st, live, {
+        workerTask: d.ports.workerTicketTask, prompt: live.resumePrompt, attachmentIds: live.resumeAttachmentIds,
+        devicesOnline: this.#online(live), cleanupPending: Boolean(live.cleanupPending),
+        summary: "已收到补充要求，等待执行。", now: Date.now(), execMode: resolveTicketExecMode(d.envManager, live),
+      });
+      return { card: this.#card(live), created, injected: false };
+    }, ctx);
+
+    d.uploads.bindAttachments(p.attachments, `conversation:${Number(workerConv.id)}`, p.principalId);
+    if (res.interruptTarget && d.envManager.getEnvDescriptor(res.interruptTarget.envId)?.online) {
+      await d.envManager.requestExternalAgent(res.interruptTarget.envId, { operation: "cancel", runId: res.interruptTarget.runId }).catch(() => {});
     }
-    if (created || injected) runtimeGates.resumeIfNotRecovering();
-    if (!created && !injected && card.status === "waiting" && envManager.getEnvDescriptor(card.envId)?.online) {
-      void ports.reconciler.queueEnvReconcile();
+    if (res.created || res.injected) d.runtimeGates.resumeIfNotRecovering();
+    if (!res.created && !res.injected && res.card.status === "waiting" && d.envManager.getEnvDescriptor(res.card.envId)?.online) {
+      void d.ports.reconciler.queueEnvReconcile();
     }
-    await runtimeGates.broadcastTickets(context);
-    return card;
+    await d.runtimeGates.broadcastTickets(ctx);
+    return res.card;
   }
 
-  async stopTicket(
-    ticketId: string,
-    reason: string | undefined,
-    context: Context = BACKGROUND_CONTEXT,
-    commandIdOrOrigin?: string | StopTicketOrigin,
-    originArgument?: StopTicketOrigin,
-    suppliedIntent?: DeliveryIntent,
-  ): Promise<TicketCardView> {
-    const commandId = typeof commandIdOrOrigin === "string" ? commandIdOrOrigin : undefined;
-    const origin = commandIdOrOrigin && typeof commandIdOrOrigin === "object" ? commandIdOrOrigin : originArgument;
-    const intent = suppliedIntent ?? clientDeliveryIntent({ type: "ticket.stop", ticketId, commandId, reason });
-    return this.#deps.delivery.withDelivery(
-      intent, context,
-      (receipt) => this.#deps.delivery.queueTicket(ticketId, () => this.#stopTicket(ticketId, reason, context, commandId, origin, intent, receipt)),
-      (receipt) => this.#replayStopReceipt(receipt, context),
-    );
+  stopTicket(ticketId: string, reason: string | undefined, ctx: Context = BG, cmdOrOrigin?: string | StopTicketOrigin, originArg?: StopTicketOrigin, supplied?: DR.DeliveryIntent) {
+    const commandId = typeof cmdOrOrigin === "string" ? cmdOrOrigin : undefined;
+    const origin = cmdOrOrigin && typeof cmdOrOrigin === "object" ? cmdOrOrigin : originArg;
+    const intent = supplied ?? DR.clientDeliveryIntent({ type: "ticket.stop", ticketId, commandId, reason });
+    return this.#deliver(ticketId, intent, ctx, (r) => this.#stopTicket(ticketId, reason, ctx, commandId, origin, intent, r), (r) => this.#replayStop(r, ctx));
   }
 
-  async stopTicketDirect(ticketId: string, reason: string | undefined, context: Context): Promise<TicketCardView> {
-    return this.#stopTicket(ticketId, reason, context, undefined, undefined);
+  stopTicketDirect(ticketId: string, reason: string | undefined, ctx: Context) {
+    return this.#stopTicket(ticketId, reason, ctx, undefined, undefined);
   }
 
-  async settleStaleTicketConfirmations(ticketId: string): Promise<void> {
-    if (this.#deps.runtimeGates.isClosed()) return;
-    const ticket = (await this.#deps.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT))?.tickets[ticketId];
-    if (!ticket || isTicketUnfinished(ticket)) return;
-    const summary = ticket.status === "stopped" ? "任务已停止" : ticket.status === "closed" ? "任务已关闭" : "任务已结束";
-    await this.#deps.actionConfirmations.settlePendingForTicket(
-      ticketId, summary, ticket.status === "ready" ? { excludeKinds: ["staged_apply"] } : undefined, BACKGROUND_CONTEXT,
-    );
+  async settleStaleTicketConfirmations(ticketId: string) {
+    if (this.#d.runtimeGates.isClosed()) return;
+    const t = (await this.#snap(BG))?.tickets[ticketId];
+    if (!t || S.isTicketUnfinished(t)) return;
+    const summary = t.status === "stopped" ? "任务已停止" : t.status === "closed" ? "任务已关闭" : "任务已结束";
+    await this.#d.actionConfirmations.settlePendingForTicket(ticketId, summary, t.status === "ready" ? { excludeKinds: ["staged_apply"] } : undefined, BG);
   }
 
-  finalizeTicketStopDeps(): FinalizeTicketStopDeps {
-    const { harness, actionConfirmations, uiCards, liveSettings, connectionManager, delivery, runtimeGates, ports } = this.#deps;
+  finalizeTicketStopDeps(): TS.FinalizeTicketStopDeps {
+    const d = this.#d;
     return {
-      harness,
-      actionConfirmations,
-      uiCards,
-      getRoles: () => liveSettings.get().roles,
-      clearComputerHandoff: (id: string) => { ports.computer.clearHandoff(id); },
-      cancelConnectionRequests: (id: string) => { connectionManager.cancelRequests(id); },
-      stopChildTicket: (childId: string, childReason: string, ctx: Context) =>
-        delivery.queueTicket(childId, () => this.#stopTicket(childId, childReason, ctx, undefined, undefined)),
-      stopMediaJobs: async (id: string) => {
-        const mediaJobs = ports.mediaJobs();
-        for (const job of await mediaJobs.list({ ticketId: id })) {
-          if (!["completed", "failed", "stopped"].includes(job.status)) await mediaJobs.stop(job.id);
+      harness: d.harness, actionConfirmations: d.actionConfirmations, uiCards: d.uiCards, getRoles: () => d.liveSettings.get().roles,
+      clearComputerHandoff: (id) => { d.ports.computer.clearHandoff(id); },
+      cancelConnectionRequests: (id) => { d.connectionManager.cancelRequests(id); },
+      stopChildTicket: (cid, r, c) => d.delivery.queueTicket(cid, () => this.#stopTicket(cid, r, c, undefined, undefined)),
+      stopMediaJobs: async (id) => {
+        for (const j of await d.ports.mediaJobs().list({ ticketId: id })) {
+          if (!["completed", "failed", "stopped"].includes(j.status)) await d.ports.mediaJobs().stop(j.id);
         }
       },
-      releaseTicketExecution: (t: Readonly<TicketRecord>) => ports.reconciler.releaseTicketExecution(t),
-      untrackWorker: (id: string, prevEpoch: number) => { ports.watchdog.untrack(id, prevEpoch); },
-      resumeIfReady: (cleanupPending: boolean) => { if (!cleanupPending) runtimeGates.resumeIfNotRecovering(); },
-      broadcastTickets: (ctx: Context) => runtimeGates.broadcastTickets(ctx),
+      releaseTicketExecution: (t) => d.ports.reconciler.releaseTicketExecution(t),
+      untrackWorker: (id, prev) => { d.ports.watchdog.untrack(id, prev); },
+      resumeIfReady: (pending) => { if (!pending) d.runtimeGates.resumeIfNotRecovering(); },
+      broadcastTickets: (c) => d.runtimeGates.broadcastTickets(c),
     };
   }
 
   async #stopTicket(
-    ticketId: string,
-    reason: string | undefined,
-    context: Context,
-    commandId: string | undefined,
-    origin: StopTicketOrigin | undefined,
-    intent?: DeliveryIntent,
-    prior?: Readonly<DeliveryReceipt>,
-    deleteSchedule = false,
-  ): Promise<TicketCardView> {
-    const { harness, actionConfirmations, liveSettings, ports } = this.#deps;
-    const normalizedTurn = origin && "originTurn" in origin
-      ? normalizeModelOriginTurn(origin.originTurn, origin.conversationId, "toolTaskId" in origin ? (origin as { toolTaskId?: number }).toolTaskId : undefined)
+    ticketId: string, reason: string | undefined, ctx: Context, commandId: string | undefined,
+    origin: StopTicketOrigin | undefined, intent?: DR.DeliveryIntent, prior?: Readonly<DR.DeliveryReceipt>, deleteSchedule = false,
+  ): Promise<P.TicketCardView> {
+    const d = this.#d;
+    const normTurn = origin && "originTurn" in origin
+      ? TD.normalizeModelOriginTurn(origin.originTurn, origin.conversationId, "toolTaskId" in origin ? (origin as { toolTaskId?: number }).toolTaskId : undefined)
       : undefined;
-    const controlInput = normalizedTurn
-      ? (await resolveOriginTurnControlInputs(harness, normalizedTurn, context, origin?.conversationId))[0]
-      : await ports.turnContext.currentControlInput(
-          origin?.conversationId,
-          context,
-          origin && "toolTaskId" in origin ? origin.toolTaskId : undefined,
-        );
-    if (controlInput && WorkerRecoveryEntry.is(controlInput)) {
-      throw new ProjectError(409, "recovery_stop_denied", "自动恢复回合不能自行停止任务，请保留现有执行或请求用户决定。");
+    const ctrl = normTurn
+      ? (await resolveOriginTurnControlInputs(d.harness, normTurn, ctx, origin?.conversationId))[0]
+      : await d.ports.turnContext.currentControlInput(origin?.conversationId, ctx, origin && "toolTaskId" in origin ? origin.toolTaskId : undefined);
+    if (ctrl && S.WorkerRecoveryEntry.is(ctrl)) fail(409, "recovery_stop_denied", "自动恢复回合不能自行停止任务，请保留现有执行或请求用户决定。");
+    if (ctrl && (S.isAutomaticSystemInputEntry(ctrl) || S.isLegacyAutonomousUserEntry(ctrl))) {
+      fail(409, "automatic_stop_denied", "后台巡检和回报不能代替用户停止任务。请纠偏，或让 Worker 汇报实际阻塞与所需权限。");
     }
-    if (controlInput && (isAutomaticSystemInputEntry(controlInput) || isLegacyAutonomousUserEntry(controlInput))) {
-      throw new ProjectError(409, "automatic_stop_denied", "后台巡检和回报不能代替用户停止任务。请纠偏，或让 Worker 汇报实际阻塞与所需权限。");
-    }
-    const snapshot = await harness.snapshot(KuloStateDoc, context);
-    const ticket = snapshot?.tickets[ticketId];
-    if (!ticket) throw new Error(`Ticket '${ticketId}' not found`);
-    const removeSchedule = (current: TicketRecord) => {
+    const snap = await this.#snap(ctx);
+    const t = snap?.tickets[ticketId];
+    if (!t) throw new Error(`Ticket '${ticketId}' not found`);
+    const removeSched = (cur: P.TicketRecord) => {
       if (!deleteSchedule) return;
-      if (!current.schedule) throw new ProjectError(404, "schedule_not_found", "定时任务不存在。");
-      current.schedule.deletedAt ??= Date.now();
-      current.schedule.nextRunAt = null;
-      current.updatedAt = Date.now();
+      if (!cur.schedule) fail(404, "schedule_not_found", "定时任务不存在。");
+      cur.schedule.deletedAt ??= Date.now();
+      cur.schedule.nextRunAt = null;
+      cur.updatedAt = Date.now();
     };
-    if (deleteSchedule && (ticket.status === "closed" || (ticket.status === "ready" && ticket.schedule?.repeatEverySeconds === undefined))) {
-      return harness.commit(async (tx) => {
-        const current = (await tx.doc(KuloStateDoc)).tickets[ticketId]!;
-        removeSchedule(current);
-        await writeDeliveryReceipt(tx, intent, { ticketId });
-        return toTicketCardView(current, liveSettings.get().roles);
-      }, context);
+    if (deleteSchedule && (t.status === "closed" || (t.status === "ready" && t.schedule?.repeatEverySeconds === undefined))) {
+      return d.harness.commit(async (tx) => {
+        const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId]!;
+        removeSched(cur);
+        await DR.writeDeliveryReceipt(tx, intent, { ticketId });
+        return this.#card(cur);
+      }, ctx);
     }
-    if (prior?.phase === "admitted" && ticket.runEpoch !== Number(prior.continuation.epoch)) {
-      await harness.commit((tx) => writeDeliveryReceipt(tx, intent, { ticketId }), context);
-      return toTicketCardView(ticket, liveSettings.get().roles);
+    if (prior?.phase === "admitted" && t.runEpoch !== Number(prior.continuation.epoch)) {
+      await this.#ack(ticketId, intent, ctx);
+      return this.#card(t);
     }
-    if (prior?.phase !== "admitted" && commandId && snapshot?.processedCommands?.[commandId]) legacyDeliveryConflict();
-    if (ticket.status === "stopped" && !ticket.cleanupPending) {
-      await harness.commit(async (tx) => {
-        if (deleteSchedule) removeSchedule((await tx.doc(KuloStateDoc)).tickets[ticketId]!);
-        await writeDeliveryReceipt(tx, intent, { ticketId });
-      }, context);
-      await actionConfirmations.settlePendingForTicket(ticketId, "任务已停止", undefined, context);
-      return toTicketCardView(ticket, liveSettings.get().roles);
+    if (prior?.phase !== "admitted" && commandId && snap?.processedCommands?.[commandId]) DR.legacyDeliveryConflict();
+    if (t.status === "stopped" && !t.cleanupPending) {
+      await d.harness.commit(async (tx) => {
+        if (deleteSchedule) removeSched((await tx.doc(S.KuloStateDoc)).tickets[ticketId]!);
+        await DR.writeDeliveryReceipt(tx, intent, { ticketId });
+      }, ctx);
+      await d.actionConfirmations.settlePendingForTicket(ticketId, "任务已停止", undefined, ctx);
+      return this.#card(t);
     }
-    let epoch: number;
-    let previousEpoch: number;
-    let activeTaskId: number | undefined;
-    let priorWaitingCardId = ticket.waiting?.cardId;
+    let epoch: number, previousEpoch: number, activeTaskId: number | undefined, priorWaitingCardId = t.waiting?.cardId;
     if (prior?.phase === "admitted") {
       epoch = Number(prior.continuation.epoch);
-      previousEpoch = Number(prior.continuation.previousEpoch ?? ticket.runEpoch);
+      previousEpoch = Number(prior.continuation.previousEpoch ?? t.runEpoch);
       activeTaskId = typeof prior.continuation.taskId === "number" ? prior.continuation.taskId : undefined;
-    } else if (ticket.status === "stopped") {
-      previousEpoch = ticket.runEpoch - 1;
-      activeTaskId = ticket.activeTaskId;
-      epoch = await harness.commit(async (tx) => {
-        if (deleteSchedule) removeSchedule((await tx.doc(KuloStateDoc)).tickets[ticketId]!);
-        await writeDeliveryReceipt(tx, intent, { ticketId }, "admitted", {
-          mode: "stop", reason: ticket.stoppedReason ?? (reason?.trim() || "Stopped by user"),
-          epoch: ticket.runEpoch, previousEpoch: ticket.runEpoch - 1,
+    } else if (t.status === "stopped") {
+      previousEpoch = t.runEpoch - 1;
+      activeTaskId = t.activeTaskId;
+      epoch = await d.harness.commit(async (tx) => {
+        if (deleteSchedule) removeSched((await tx.doc(S.KuloStateDoc)).tickets[ticketId]!);
+        await DR.writeDeliveryReceipt(tx, intent, { ticketId }, "admitted", {
+          mode: "stop", reason: t.stoppedReason ?? (reason?.trim() || "Stopped by user"), epoch: t.runEpoch, previousEpoch: t.runEpoch - 1,
         });
-        return ticket.runEpoch;
-      }, context);
+        return t.runEpoch;
+      }, ctx);
     } else {
-      const admitted = await harness.commit(
-        (tx) => admitTicketStopInTx(tx, { ticketId, reason, commandId, intent, deleteSchedule }),
-        context,
-      );
-      epoch = admitted.epoch;
-      previousEpoch = admitted.previousEpoch;
-      activeTaskId = admitted.activeTaskId;
+      const admitted = await d.harness.commit((tx) => TS.admitTicketStopInTx(tx, { ticketId, reason, commandId, intent, deleteSchedule }), ctx);
+      ({ epoch, previousEpoch, activeTaskId } = admitted);
       priorWaitingCardId = admitted.priorWaitingCardId ?? priorWaitingCardId;
     }
-    const stoppedCard = await finalizeTicketStop(this.finalizeTicketStopDeps(), {
-      ticketId, reason, epoch, previousEpoch,
-      ...(activeTaskId === undefined ? {} : { activeTaskId }),
-      ...(priorWaitingCardId ? { priorWaitingCardId } : {}),
-      snapshot, ticket, intent,
-    }, context);
-    const postState = await harness.snapshot(KuloStateDoc, context);
-    const stoppedTicket = postState?.tickets[ticketId];
-    if (stoppedTicket) {
-      void recordTicketOutcomeToWorkingMemory(
-        harness,
-        (text) => this.#deps.connectionManager.redact(text),
-        stoppedTicket,
-        "ticket_stopped",
-        { detail: reason?.trim() || stoppedTicket.stoppedReason },
-        context,
-      ).catch(() => {});
+    const card = await TS.finalizeTicketStop(
+      this.finalizeTicketStopDeps(),
+      { ...compact({ ticketId, epoch, previousEpoch, snapshot: snap, ticket: t, activeTaskId, priorWaitingCardId, intent }), reason },
+      ctx,
+    );
+    const stopped = (await this.#snap(ctx))?.tickets[ticketId];
+    if (stopped) {
+      void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, stopped, "ticket_stopped", { detail: reason?.trim() || stopped.stoppedReason }, ctx).catch(() => {});
     }
-    return stoppedCard;
+    return card;
   }
 
-  async closeTicket(
-    params: CloseTicketInput,
-    context: Context = BACKGROUND_CONTEXT,
-    suppliedIntent?: DeliveryIntent,
-  ): Promise<TicketCardView> {
-    const intent = suppliedIntent ?? clientDeliveryIntent({
-      type: "ticket.close", ticketId: params.ticketId, commandId: params.commandId,
-      kind: params.kind, reason: params.reason, replacementTicketId: params.replacementTicketId,
+  closeTicket(p: CloseTicketInput, ctx: Context = BG, supplied?: DR.DeliveryIntent) {
+    const intent = supplied ?? DR.clientDeliveryIntent({
+      type: "ticket.close", ticketId: p.ticketId, commandId: p.commandId,
+      kind: p.kind, reason: p.reason, replacementTicketId: p.replacementTicketId,
     });
-    return this.#deps.delivery.withDelivery(
-      intent, context,
-      () => this.#deps.delivery.queueTicket(params.ticketId, () => this.#closeTicket(params, context, intent)),
-      (receipt) => this.receiptTicket(receipt, context),
-    );
+    return this.#deliver(p.ticketId, intent, ctx, () => this.#closeTicket(p, ctx, intent), (r) => this.receiptTicket(r, ctx));
   }
 
-  async #closeTicket(params: CloseTicketInput, context: Context, intent?: DeliveryIntent): Promise<TicketCardView> {
-    const { harness, actionConfirmations, liveSettings, runtimeGates, ports } = this.#deps;
-    const { normalizedTurn, recoveryGuard } = await this.#resolveRecoveryGuard(
-      params.originConversationId,
-      params.originToolTaskId,
-      params.originTurn,
-      context,
-    );
-    const effectiveParams = normalizedTurn && params.originConversationId === undefined
-      ? { ...params, originConversationId: normalizedTurn.conversationId }
-      : params;
-    const activeRoles = liveSettings.get().roles;
-    const cleanCmdId = effectiveParams.commandId?.trim();
-    const { card, changed, stagedToDiscard } = await harness.commit(
-      (tx) => admitTicketCloseInTx(tx, { params: effectiveParams, cleanCmdId, intent, recoveryGuard, activeRoles }),
-      context,
-    );
+  async #closeTicket(p: CloseTicketInput, ctx: Context, intent?: DR.DeliveryIntent): Promise<P.TicketCardView> {
+    const d = this.#d;
+    const { eff, recoveryGuard } = await this.#resolveOrigin(p, ctx);
+    const cleanCmdId = eff.commandId?.trim();
+    type CloseOut = { card: P.TicketCardView; changed: boolean; stagedToDiscard?: P.TicketRecord };
+    const { card, changed, stagedToDiscard } = await d.harness.commit<CloseOut>(async (tx) => {
+      const st = await tx.doc(S.KuloStateDoc);
+      const t = st.tickets[eff.ticketId];
+      if (!t) throw new Error(`Ticket '${eff.ticketId}' not found`);
+      if (eff.originConversationId !== undefined) {
+        const topic = st.topics?.[st.conversationToTopic?.[String(eff.originConversationId)] ?? ""];
+        const isGlobal = S.isActiveRootConversation(eff.originConversationId, st) || Boolean(topic?.master && topic.deletedAt === undefined);
+        if (!isGlobal && TD.originConvIdOf(t) !== eff.originConversationId && !(topic?.projectId && t.projectId === topic.projectId)) {
+          fail(403, "ticket_scope_denied", "不能跨会话关闭其他对话的任务。");
+        }
+      }
+      if (cleanCmdId && st.processedCommands?.[cleanCmdId]) DR.legacyDeliveryConflict();
+      assertRecoveryGuard(st, recoveryGuard);
+      if (recoveryGuard && eff.kind !== "superseded") throw new Error("未解决的失败不能在自动恢复中忽略。");
+      if (t.status === "closed" && eff.originConversationId === undefined) {
+        await DR.writeDeliveryReceipt(tx, intent, { ticketId: eff.ticketId });
+        return { card: this.#card(t), changed: false };
+      }
+      if (S.isTicketUnfinished(t)) throw new Error(`Ticket '${eff.ticketId}' is still ${t.status}; stop it or wait until settled before closing.`);
+      if (t.status === "stopped" && eff.originConversationId !== undefined) throw new Error(`Ticket '${eff.ticketId}' is human-stopped; cannot overwrite as closed.`);
+      if (eff.kind === "superseded") {
+        if (!eff.replacementTicketId) throw new Error("replacementTicketId is required when kind='superseded'");
+        const rep = st.tickets[eff.replacementTicketId];
+        if (!rep || rep.status !== "ready" || !sameRecoveryScope(t, rep) || !rep.supersedes?.includes(t.id)) {
+          throw new Error("替代任务尚未成功完成。");
+        }
+      }
+      S.recordProcessedCommand(st, cleanCmdId, eff.ticketId, "close");
+      await DR.writeDeliveryReceipt(tx, intent, { ticketId: eff.ticketId });
+      const now = Date.now();
+      const retireOne = (target: P.TicketRecord, closure: NonNullable<P.TicketRecord["closure"]>, capture: boolean) => {
+        let staged: P.TicketRecord | undefined;
+        if (!target.cleanupPending && (S.getActiveStagedCwd(target) || S.hasPendingWorkspaceApply(target))) {
+          if (capture) staged = cloneDurable(target);
+          TD.discardStagedMetadataInTx(target, now);
+        }
+        S.transitionTicketStatus(target, "closed", now);
+        delete target.quotaPause;
+        delete target.runHealthStuck;
+        delete target.modelEscalation;
+        settlePendingSubagentsInTx(st, target.id, now);
+        if (target.schedule) target.schedule.nextRunAt = null;
+        S.releaseProjectWrite(st, target.id, { force: !target.cleanupPending });
+        const pr = target.recovery;
+        target.recovery = undefined;
+        if (pr || !capture) target.autoRecoverySuppressed = true;
+        if (pr) TD.suppressTicketRecoveryLineage(st, target, pr, now);
+        target.closure = closure;
+        target.updatedAt = now;
+        return staged;
+      };
+      const staged = retireOne(
+        t, compact({ kind: eff.kind, reason: eff.reason.trim(), replacementTicketId: eff.replacementTicketId || undefined, at: now }), true,
+      );
+      if (eff.kind !== "superseded" && t.supersedes?.length && !hasLiveChild(st, t)) {
+        const ancestors = TD.collectSupersededAncestors(st, t);
+        for (let retired = true; retired;) {
+          retired = false;
+          for (const anc of ancestors) {
+            if (anc.status !== "failed" || hasLiveChild(st, anc)) continue;
+            retireOne(anc, { kind: "obsolete", reason: eff.reason.trim() || "替代任务已关闭", at: now }, false);
+            retired = true;
+          }
+        }
+      }
+      pruneClosedSubagentsInTx(st);
+      return { card: this.#card(t), changed: true, stagedToDiscard: staged };
+    }, ctx);
     if (stagedToDiscard) {
-      await ports.stagedApply.discardTicketStagedWorkspace(stagedToDiscard);
-      runtimeGates.resumeIfNotRecovering();
+      await d.ports.stagedApply.discardTicketStagedWorkspace(stagedToDiscard);
+      d.runtimeGates.resumeIfNotRecovering();
     }
     if (changed) {
-      await actionConfirmations.settlePendingForTicket(params.ticketId, "任务已关闭", undefined, context);
-      await runtimeGates.broadcastTickets(context);
-      const postState = await harness.snapshot(KuloStateDoc, context);
-      const closedTicket = postState?.tickets[params.ticketId];
-      if (closedTicket) {
-        const outcome = classifyTicketOutcome(closedTicket, { closureKind: params.kind });
-        if (outcome) {
-          void recordTicketOutcomeToWorkingMemory(
-            harness,
-            (text) => this.#deps.connectionManager.redact(text),
-            closedTicket,
-            outcome,
-            { detail: params.reason },
-            context,
-          ).catch(() => {});
-        }
+      await d.actionConfirmations.settlePendingForTicket(p.ticketId, "任务已关闭", undefined, ctx);
+      await d.runtimeGates.broadcastTickets(ctx);
+      const closed = (await this.#snap(ctx))?.tickets[p.ticketId];
+      const outcome = closed ? classifyTicketOutcome(closed, { closureKind: p.kind }) : undefined;
+      if (closed && outcome) {
+        void recordTicketOutcomeToWorkingMemory(d.harness, this.#redact, closed, outcome, { detail: p.reason }, ctx).catch(() => {});
       }
     }
     return card;
   }
 
-  async stopScheduledTask(ticketId: string, context: Context = BACKGROUND_CONTEXT, intent?: DeliveryIntent): Promise<TicketCardView> {
-    return this.#deps.delivery.withDelivery(
-      intent, context,
-      (receipt) => this.#deps.delivery.queueTicket(ticketId, async () => {
-        const state = await this.#deps.harness.snapshot(KuloStateDoc, context);
-        const ticket = state?.tickets[ticketId];
-        if (!ticket?.schedule || (ticket.schedule.deletedAt !== undefined && receipt?.phase !== "admitted")) {
-          throw new ProjectError(404, "schedule_not_found", "定时任务不存在。");
-        }
-        if (ticket.status === "closed" || (ticket.status === "stopped" && !ticket.cleanupPending)) {
-          await this.#deps.harness.commit((tx) => writeDeliveryReceipt(tx, intent, { ticketId }), context);
-          return toTicketCardView(ticket, this.#deps.liveSettings.get().roles);
-        }
-        return this.#stopTicket(ticketId, "用户停止定时任务", context, undefined, undefined, intent, receipt);
-      }),
-      (receipt) => this.#replayStopReceipt(receipt, context),
-    );
+  stopScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
+    return this.#deliver(ticketId, intent, ctx, async (r) => {
+      const t = (await this.#snap(ctx))?.tickets[ticketId];
+      if (!t?.schedule || (t.schedule.deletedAt !== undefined && r?.phase !== "admitted")) fail(404, "schedule_not_found", "定时任务不存在。");
+      if (t.status === "closed" || (t.status === "stopped" && !t.cleanupPending)) {
+        await this.#ack(ticketId, intent, ctx);
+        return this.#card(t);
+      }
+      return this.#stopTicket(ticketId, "用户停止定时任务", ctx, undefined, undefined, intent, r);
+    }, (r) => this.#replayStop(r, ctx));
   }
 
-  async deleteScheduledTask(ticketId: string, context: Context = BACKGROUND_CONTEXT, intent?: DeliveryIntent): Promise<void> {
-    return this.#deps.delivery.withDelivery(
-      intent, context,
-      (receipt) => this.#deps.delivery.queueTicket(ticketId, async () => {
-        const state = await this.#deps.harness.snapshot(KuloStateDoc, context);
-        const ticket = state?.tickets[ticketId];
-        if (!ticket?.schedule) throw new ProjectError(404, "schedule_not_found", "定时任务不存在。");
-        if (ticket.schedule.deletedAt !== undefined && receipt?.phase !== "admitted") {
-          await this.#deps.harness.commit((tx) => writeDeliveryReceipt(tx, intent, { ticketId }), context);
-          return;
-        }
-        await this.#stopTicket(ticketId, "用户停止定时任务", context, undefined, undefined, intent, receipt, true);
-        await this.#deps.runtimeGates.broadcastTickets(context);
-      }),
-      async (receipt) => {
-        await this.#replayStopReceipt(receipt, context);
-      },
-    );
+  deleteScheduledTask(ticketId: string, ctx: Context = BG, intent?: DR.DeliveryIntent) {
+    return this.#deliver(ticketId, intent, ctx, async (r) => {
+      const t = (await this.#snap(ctx))?.tickets[ticketId];
+      if (!t?.schedule) fail(404, "schedule_not_found", "定时任务不存在。");
+      if (t.schedule.deletedAt !== undefined && r?.phase !== "admitted") {
+        await this.#ack(ticketId, intent, ctx);
+        return;
+      }
+      await this.#stopTicket(ticketId, "用户停止定时任务", ctx, undefined, undefined, intent, r, true);
+      await this.#d.runtimeGates.broadcastTickets(ctx);
+    }, async (r) => { await this.#replayStop(r, ctx); });
   }
 }

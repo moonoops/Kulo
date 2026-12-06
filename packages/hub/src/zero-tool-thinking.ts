@@ -1,87 +1,39 @@
-import {
-  clampThinkingLevel,
-  type Api,
-  type Model,
-  type Models,
-  type ModelThinkingLevel,
-} from "@earendil-works/pi-ai";
+import { clampThinkingLevel, type Api, type Model, type Models, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { asRecord } from "./core/validation.js";
 
 export const ZERO_TOOL_THINKING_HEADROOM_TOKENS = 2048;
+const BUILTIN_PROVIDERS = ["google-vertex", "google", "anthropic", "openai", "openai-codex", "deepseek", "xai", "kimi-coding", "openrouter"] as const;
+const OPENAI_APIS = new Set<Api>(["openai-responses", "openai-codex-responses", "azure-openai-responses", "openai-completions"]);
+const LOW_ONLY_MAP = { off: null, minimal: null, low: "low" } as const;
+const MINIMAL_MAP = { off: null, minimal: "minimal" } as const;
+const GPT5_MAP = { off: null, minimal: "minimal", low: "low" } as const;
 
-const BUILTIN_THINKING_MAP_PROVIDERS = [
-  "google-vertex",
-  "google",
-  "anthropic",
-  "openai",
-  "openai-codex",
-  "deepseek",
-  "xai",
-  "kimi-coding",
-  "openrouter",
-] as const;
+export const isGoogleThinkingApi = (api: Api): boolean => api === "google-vertex" || api === "google-generative-ai";
 
-export function isGoogleThinkingApi(api: Api): boolean {
-  return api === "google-vertex" || api === "google-generative-ai";
-}
-
-/**
- * Resolves the lowest legal thinking level for zero-tool background / memory extraction calls.
- * Preserves `"off"` when the model supports disabling thinking (e.g. Anthropic Claude), while
- * clamping always-on reasoning models to `"minimal"` or `"low"` to avoid upstream 400 errors.
- */
 export function resolveZeroToolThinkingLevel(model: Model<Api>, models: Models): ModelThinkingLevel {
   if (!model.reasoning) return "off";
-  let effectiveModel: Model<Api> = model;
-  if (!effectiveModel.thinkingLevelMap) {
-    for (const builtinProvider of BUILTIN_THINKING_MAP_PROVIDERS) {
-      const candidate = models.getModel(builtinProvider, model.id);
-      if (candidate?.thinkingLevelMap) {
-        effectiveModel = { ...model, thinkingLevelMap: candidate.thinkingLevelMap };
-        break;
-      }
+  let map = model.thinkingLevelMap;
+  if (!map) {
+    for (const provider of BUILTIN_PROVIDERS) {
+      const candidate = models.getModel(provider, model.id)?.thinkingLevelMap;
+      if (candidate) { map = candidate; break; }
     }
   }
-  if (!effectiveModel.thinkingLevelMap) {
+  if (!map) {
     const id = model.id.toLowerCase();
     if (isGoogleThinkingApi(model.api)) {
-      if (/^gemini-(?:2\.5-pro|3\.[7-9]|3\.1-pro|[4-9])/.test(id)) {
-        effectiveModel = { ...model, thinkingLevelMap: { off: null, minimal: null, low: "low" } };
-      } else if (/^gemini-3(?:\.\d+)?-flash|^gemma-?4/.test(id)) {
-        effectiveModel = { ...model, thinkingLevelMap: { off: null, minimal: "minimal" } };
-      }
-    } else if (
-      model.api === "openai-responses" ||
-      model.api === "openai-codex-responses" ||
-      model.api === "azure-openai-responses" ||
-      model.api === "openai-completions"
-    ) {
-      if (/(?:^|\/)(?:deepseek-reasoner|deepseek-r1|o[134](?:-|$))/.test(id)) {
-        effectiveModel = { ...model, thinkingLevelMap: { off: null, minimal: null, low: "low" } };
-      } else if (/(?:^|\/)gpt-5(?:\.\d+)?(?:-|$)/.test(id)) {
-        effectiveModel = { ...model, thinkingLevelMap: { off: null, minimal: "minimal", low: "low" } };
-      }
+      map = /^gemini-(?:2\.5-pro|3\.[7-9]|3\.1-pro|[4-9])/.test(id) ? LOW_ONLY_MAP
+        : /^gemini-3(?:\.\d+)?-flash|^gemma-?4/.test(id) ? MINIMAL_MAP : undefined;
+    } else if (OPENAI_APIS.has(model.api)) {
+      map = /(?:^|\/)(?:deepseek-reasoner|deepseek-r1|o[134](?:-|$))/.test(id) ? LOW_ONLY_MAP
+        : /(?:^|\/)gpt-5(?:\.\d+)?(?:-|$)/.test(id) ? GPT5_MAP : undefined;
     }
   }
-  return clampThinkingLevel(effectiveModel, "off");
+  return clampThinkingLevel(map ? { ...model, thinkingLevelMap: map } : model, "off");
 }
 
-/**
- * Suppresses Google Gemini/Vertex thought summaries in zero-tool structured JSON requests
- * so hidden reasoning summaries are not billed or interleaved into concise background output.
- */
 export function suppressGoogleThoughtSummaries(api: Api, payload: unknown): unknown {
   if (!isGoogleThinkingApi(api)) return payload;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
-  const copy = { ...(payload as Record<string, unknown>) };
-  if (!copy.config || typeof copy.config !== "object" || Array.isArray(copy.config)) return copy;
-  const config = { ...(copy.config as Record<string, unknown>) };
-  if (!config.thinkingConfig || typeof config.thinkingConfig !== "object" || Array.isArray(config.thinkingConfig)) {
-    return copy;
-  }
-  config.thinkingConfig = {
-    ...(config.thinkingConfig as Record<string, unknown>),
-    includeThoughts: false,
-  };
-  copy.config = config;
-  return copy;
+  const rec = asRecord(payload), config = asRecord(rec?.config), thinking = asRecord(config?.thinkingConfig);
+  return rec && config && thinking ? { ...rec, config: { ...config, thinkingConfig: { ...thinking, includeThoughts: false } } } : payload;
 }

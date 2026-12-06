@@ -6,331 +6,149 @@ import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { canonicalExecutionPath, isApplicationPrivatePath, KULO_CORE_STATE_SENSITIVE_NAMES, type EnvManager } from "@kulo/env";
 import { classifyShellSafetyFloor, type ExecutionTrustMode, type ProjectRecord, type TicketRecord } from "@kulo/protocol";
 import { createProactiveWakeBeforeToolHook } from "./assistant-proactive-guard.js";
+import { toolErrorResult } from "./core/tool-helpers.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation } from "./settings-assistant.js";
-import { KuloStateDoc, isOrchestratorConversation, isTicketHoldingWriteLock, ticketsShareWriteScope } from "./state.js";
+import * as S from "./state.js";
 
-const ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS = 60;
-const ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS = 300;
-const TRUSTED_ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS = 120;
-const TRUSTED_ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS = 600;
-
-const HOME_SENSITIVE_DIR_NAMES = [
-  ".ssh",
-  ".gnupg",
-  ".kube",
-  ".aws",
-  ".claude",
-  ".codex",
-  ".gemini",
-  ".antigravity",
-  ".grok",
-  ".cursor",
-  ".opencode",
-  ".kiro",
-  ".copilot",
-  ".dsh",
+const BASH_TIMEOUTS = { sandboxed: [60, 300], trusted: [120, 600] } as const;
+const HOME_SENSITIVE = [".ssh", ".gnupg", ".kube", ".aws", ".claude", ".codex", ".gemini", ".antigravity", ".grok", ".cursor", ".opencode", ".kiro", ".copilot", ".dsh"] as const;
+const REMOTE_CORE = [
+  /(?:^|\/)(?:\.kulo-state|\.secure|\.kulo-env)(?:\/|$)/i,
+  /(?:^|\/)\.kulo\/(?:connection|node-identity|cluster-membership|cluster-transition|peer)\.json$/i,
+  /(?:^|\/)(?:kulo-state|kulo|assistant|memory)\.sqlite(?:-wal|-shm|\.(?:failover-paused|redaction-pending))?$/i,
+  /(?:^|\/)(?:connection-vault\.json|vault-envelope\.enc|sync-key\.enc|kulo-runtime-owner\.sqlite(?:-wal|-shm)?|hub-owner\.sqlite(?:-wal|-shm)?|runtime-token)$/i,
 ] as const;
 
-function isInsideLocalOrPosix(candidatePath: string, dirPath: string): boolean {
-  if (!dirPath) return false;
-  const resolvedDir = path.resolve(dirPath);
-  const resolvedTarget = path.resolve(candidatePath);
-  const rel = path.relative(resolvedDir, resolvedTarget);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function safeCanonical(value: string): string {
-  try {
-    return canonicalExecutionPath(value);
-  } catch {
-    return path.resolve(value);
-  }
-}
+export function safeCanonicalPath(v: string) { try { return canonicalExecutionPath(v); } catch { return path.resolve(v); } }
+const withinResolved = (c: string, d: string) => {
+  if (!d) return false;
+  const r = path.relative(path.resolve(d), path.resolve(c));
+  return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
+};
+export const isInsideCanonicalDir = (c: string, d: string) => Boolean(d) && withinResolved(safeCanonicalPath(c), safeCanonicalPath(d));
+export const isRemoteKuloCorePath = (c: string) => REMOTE_CORE.some((re) => re.test(c.replace(/\\/g, "/")));
 
 export interface ProtectedPathCheckerConfig {
-  stateDir: string;
-  mainWorkspaceDir: string;
-  defaultIdentityDir: string;
-  defaultMemoryAuthFile?: string;
-  extraProtectedPaths?: readonly string[];
-  getLiveIdentityDir: () => string;
-  getLiveMemoryAuthFile: () => string | undefined;
-  getExecutionTrustMode?: () => ExecutionTrustMode;
+  stateDir: string; mainWorkspaceDir: string; defaultIdentityDir: string; defaultMemoryAuthFile?: string;
+  extraProtectedPaths?: readonly string[]; getLiveIdentityDir: () => string;
+  getLiveMemoryAuthFile: () => string | undefined; getExecutionTrustMode?: () => ExecutionTrustMode;
 }
 
-/**
- * Identifies Kulo core runtime state, peer config, and vault paths on remote Envs
- * (protected across both trusted and sandboxed modes).
- */
-export function isRemoteKuloCorePath(candidate: string): boolean {
-  const normalized = candidate.replace(/\\/g, "/");
-  if (/(?:^|\/)(?:\.kulo-state|\.secure|\.kulo-env)(?:\/|$)/i.test(normalized)) return true;
-  if (/(?:^|\/)\.kulo\/(?:connection\.json|node-identity\.json|cluster-membership\.json|cluster-transition\.json|peer\.json)$/i.test(normalized)) return true;
-  if (/(?:^|\/)(?:kulo-state|kulo|assistant|memory)\.sqlite(?:-wal|-shm|\.(?:failover-paused|redaction-pending))?$/i.test(normalized)) return true;
-  if (/(?:^|\/)(?:connection-vault\.json|vault-envelope\.enc|sync-key\.enc|kulo-runtime-owner\.sqlite(?:-wal|-shm)?|hub-owner\.sqlite(?:-wal|-shm)?|runtime-token)$/i.test(normalized)) return true;
-  return false;
-}
+export function createProtectedOrchestratorPathChecker(cfg: ProtectedPathCheckerConfig) {
+  const stateDir = safeCanonicalPath(cfg.stateDir);
+  const mainWs = safeCanonicalPath(cfg.mainWorkspaceDir);
+  const mainInState = mainWs !== stateDir && withinResolved(mainWs, stateDir);
+  const homeSens = HOME_SENSITIVE.map((n) => safeCanonicalPath(path.join(os.homedir(), n)));
+  const extra = (cfg.extraProtectedPaths ?? []).map((p) => safeCanonicalPath(path.resolve(p)));
+  const coreState = KULO_CORE_STATE_SENSITIVE_NAMES.map((n) => safeCanonicalPath(path.join(cfg.stateDir, n)));
+  const canonOpt = (p?: string) => (p ? safeCanonicalPath(path.resolve(p)) : undefined);
 
-/**
- * Pure local-host path policy checker for orchestrator / settings-assistant coding tools.
- * Evaluates live identity dir, memory auth file, and execution trust mode dynamically on every invocation.
- */
-export function createProtectedOrchestratorPathChecker(
-  cfg: ProtectedPathCheckerConfig,
-): (candidatePath: string, options?: { forceSandboxed?: boolean }) => string | undefined {
-  const resolvedStateDir = safeCanonical(cfg.stateDir);
-  const resolvedMainWorkspace = safeCanonical(cfg.mainWorkspaceDir);
-  const homeDir = os.homedir();
-  const homeSensitiveDirs = HOME_SENSITIVE_DIR_NAMES.map((name) => safeCanonical(path.join(homeDir, name)));
-  const extraProtectedCanonical = (cfg.extraProtectedPaths ?? []).map((entry) => safeCanonical(path.resolve(entry)));
-  const coreStateTargets = KULO_CORE_STATE_SENSITIVE_NAMES.map((name) => safeCanonical(path.join(cfg.stateDir, name)));
-
-  return (candidatePath: string, options?: { forceSandboxed?: boolean }): string | undefined => {
-    const trusted = !options?.forceSandboxed && cfg.getExecutionTrustMode?.() === "trusted";
-    const canonicalCandidate = safeCanonical(candidatePath);
-    if (!trusted && (isApplicationPrivatePath(candidatePath) || isApplicationPrivatePath(canonicalCandidate))) {
-      return "请通过已授权的消息或邮件应用读取内容。";
-    }
-    const liveIdentityDir = safeCanonical(cfg.getLiveIdentityDir());
-    const defaultIdentityCanonical = safeCanonical(cfg.defaultIdentityDir);
-    const liveAuth = cfg.getLiveMemoryAuthFile();
-    const liveAuthFile = liveAuth ? safeCanonical(path.resolve(liveAuth)) : undefined;
-    const defaultAuthFile = cfg.defaultMemoryAuthFile
-      ? safeCanonical(path.resolve(cfg.defaultMemoryAuthFile))
-      : undefined;
-    const dotEnvPath = safeCanonical(path.resolve(".env"));
-
-    if (
-      isInsideLocalOrPosix(canonicalCandidate, liveIdentityDir) ||
-      isInsideLocalOrPosix(canonicalCandidate, defaultIdentityCanonical)
-    ) {
+  return (candidate: string, opts?: { forceSandboxed?: boolean }): string | undefined => {
+    const trusted = !opts?.forceSandboxed && cfg.getExecutionTrustMode?.() === "trusted";
+    const canon = safeCanonicalPath(candidate);
+    if (!trusted && (isApplicationPrivatePath(candidate) || isApplicationPrivatePath(canon))) return "请通过已授权的消息或邮件应用读取内容。";
+    if (withinResolved(canon, safeCanonicalPath(cfg.getLiveIdentityDir())) || withinResolved(canon, safeCanonicalPath(cfg.defaultIdentityDir))) {
       return "禁止直接读写私有身份目录；请使用 kulo_identity_read、kulo_identity_propose 或 kulo_relationship_update。";
     }
+    const isAuth = canon === canonOpt(cfg.getLiveMemoryAuthFile()) || canon === canonOpt(cfg.defaultMemoryAuthFile);
+    const inMain = mainInState && withinResolved(canon, mainWs);
     if (trusted) {
-      const inMainWorkspace =
-        resolvedMainWorkspace !== resolvedStateDir &&
-        isInsideLocalOrPosix(resolvedMainWorkspace, resolvedStateDir) &&
-        isInsideLocalOrPosix(canonicalCandidate, resolvedMainWorkspace);
-      if (
-        !inMainWorkspace &&
-        (coreStateTargets.some((target) => isInsideLocalOrPosix(canonicalCandidate, target)) ||
-          extraProtectedCanonical.some((dir) => isInsideLocalOrPosix(canonicalCandidate, dir)))
-      ) {
+      if (!inMain && (coreState.some((t) => withinResolved(canon, t)) || extra.some((d) => withinResolved(canon, d)))) {
         return "禁止经由文件工具直接读写 Kulo 运行时核心状态库或凭据目录。";
       }
-      if (
-        (liveAuthFile && canonicalCandidate === liveAuthFile) ||
-        (defaultAuthFile && canonicalCandidate === defaultAuthFile)
-      ) {
-        return "禁止经由文件工具直接访问 Kulo 内部记忆认证文件。";
-      }
-      return undefined;
+      return isAuth ? "禁止经由文件工具直接访问 Kulo 内部记忆认证文件。" : undefined;
     }
-    if (
-      (isInsideLocalOrPosix(canonicalCandidate, resolvedStateDir) &&
-        !(
-          resolvedMainWorkspace !== resolvedStateDir &&
-          isInsideLocalOrPosix(resolvedMainWorkspace, resolvedStateDir) &&
-          isInsideLocalOrPosix(canonicalCandidate, resolvedMainWorkspace)
-        )) ||
-      extraProtectedCanonical.some((dir) => isInsideLocalOrPosix(canonicalCandidate, dir))
-    ) {
-      return "主脑沙箱禁止直接访问 Kulo 状态库或凭据目录。";
-    }
-    if (
-      canonicalCandidate === dotEnvPath ||
-      (liveAuthFile && canonicalCandidate === liveAuthFile) ||
-      (defaultAuthFile && canonicalCandidate === defaultAuthFile) ||
-      homeSensitiveDirs.some((dir) => isInsideLocalOrPosix(canonicalCandidate, dir))
-    ) {
-      return "主脑沙箱禁止直接访问敏感密钥或凭据路径。";
-    }
+    if ((withinResolved(canon, stateDir) && !inMain) || extra.some((d) => withinResolved(canon, d))) return "主脑沙箱禁止直接访问 Kulo 状态库或凭据目录。";
+    if (canon === safeCanonicalPath(path.resolve(".env")) || isAuth || homeSens.some((d) => withinResolved(canon, d))) return "主脑沙箱禁止直接访问敏感密钥或凭据路径。";
     return undefined;
   };
 }
 
 export interface OrchestratorCodingGuardDeps extends ProtectedPathCheckerConfig {
-  envManager: Pick<EnvManager, "localEnvId" | "isLocalEnv">;
-  redact: (text: string) => string;
-  assertChatReadTarget: (
-    conversationId: number,
-    toolTaskId: number,
-    envId: string | undefined,
-    context: Context,
-    topic?: { targetDeviceId?: string },
-  ) => Promise<void>;
-  getProject: (projectId: string, context: Context) => Promise<ProjectRecord>;
+  envManager: Pick<EnvManager, "localEnvId" | "isLocalEnv">; redact: (text: string) => string;
+  assertChatReadTarget: (convId: number, toolTaskId: number, envId: string | undefined, ctx: Context, topic?: { targetDeviceId?: string }) => Promise<void>;
+  getProject: (projectId: string, ctx: Context) => Promise<ProjectRecord>;
 }
 
-export function createOrchestratorCodingGuardExtension(deps: OrchestratorCodingGuardDeps) {
-  const isProtectedOrchestratorPath = createProtectedOrchestratorPathChecker(deps);
+export function createOrchestratorCodingGuardExtension(d: OrchestratorCodingGuardDeps) {
+  const checkProtected = createProtectedOrchestratorPathChecker(d);
+  const redactErr = (e: unknown) => toolErrorResult(d.redact(e instanceof Error ? e.message : String(e)));
 
-  const wrapOrchestratorCodingTool = (toolName: "read" | "write" | "edit" | "bash") => ({
-    tool: toolName,
+  const wrapTool = (name: "read" | "write" | "edit" | "bash") => ({
+    tool: name,
     wrap: (tool: ToolRegistration): ToolRegistration => ({
       ...tool,
-      execute: async (args, api, context) => {
-        const state = await api.snapshot(KuloStateDoc, context);
-        const settingsDoc = await api.snapshot(SettingsAssistantDoc, context);
-        const activeSettings = isActiveSettingsConversation(api.conversationId, settingsDoc);
-        const isOrchestrator = isOrchestratorConversation(api.conversationId, state);
-        if (!isOrchestrator && !activeSettings) {
-          return tool.execute(args, api, context);
-        }
-        const blockResult = (message: string) => ({
-          isError: true as const,
-          output: [{ type: "text" as const, text: message }],
-        });
-        if (activeSettings && toolName !== "read") {
-          return blockResult("设置助手仅支持只读读取操作。");
-        }
-        const topicId = activeSettings ? undefined : (state?.conversationToTopic?.[String(api.conversationId)] ?? "root");
-        const topic = topicId ? state?.topics?.[topicId] : undefined;
-        if (topic?.deletedAt) {
-          return blockResult("会话已删除。");
-        }
-        try {
-          await deps.assertChatReadTarget(Number(api.conversationId), Number(api.taskId), api.env?.id, context, topic);
-        } catch (error) {
-          return blockResult(deps.redact(error instanceof Error ? error.message : String(error)));
-        }
-        let authorizedProject: ProjectRecord | undefined;
-        if (topic?.projectId) {
-          try {
-            authorizedProject = await deps.getProject(topic.projectId, context);
-          } catch (error) {
-            return blockResult(deps.redact(error instanceof Error ? error.message : String(error)));
-          }
-        }
-        const authorizedWorkspaceDir = authorizedProject?.workspaceDir ?? api.env?.cwd ?? deps.mainWorkspaceDir;
-        const localHostId = deps.envManager.localEnvId;
-        const targetEnvId =
-          authorizedProject?.deviceId ??
-          (api.env?.id === "node:local"
-            ? localHostId
-            : api.env?.id?.startsWith("pi-env:")
-              ? api.env.id.slice("pi-env:".length)
-              : localHostId);
-        const targetIsLocalHost = api.env?.id === "node:local" || deps.envManager.isLocalEnv(targetEnvId);
+      execute: async (args, api, ctx) => {
+        const [st, sets] = await Promise.all([api.snapshot(S.KuloStateDoc, ctx), api.snapshot(SettingsAssistantDoc, ctx)]);
+        const activeSet = isActiveSettingsConversation(api.conversationId, sets);
+        if (!S.isOrchestratorConversation(api.conversationId, st) && !activeSet) return tool.execute(args, api, ctx);
+        if (activeSet && name !== "read") return toolErrorResult("设置助手仅支持只读读取操作。");
+        const tid = activeSet ? undefined : (st?.conversationToTopic?.[String(api.conversationId)] ?? "root");
+        const topic = tid ? st?.topics?.[tid] : undefined;
+        if (topic?.deletedAt) return toolErrorResult("会话已删除。");
 
-        const checkActiveWriteLock = async (targetPath: string): Promise<string | undefined> => {
-          const normalizedScopePath = targetIsLocalHost ? safeCanonical(targetPath) : targetPath;
-          const writeProbe = {
-            envId: targetEnvId,
-            workspaceDir: normalizedScopePath,
-            readOnly: false,
-          } as TicketRecord;
-          const conflictingTicket = Object.values(state?.tickets ?? {}).find(
-            (t) =>
-              isTicketHoldingWriteLock(t) &&
-              ticketsShareWriteScope(
-                writeProbe,
-                targetIsLocalHost && deps.envManager.isLocalEnv(t.envId) && t.workspaceDir
-                  ? { ...t, workspaceDir: safeCanonical(t.workspaceDir) }
-                  : t,
-              ),
+        let proj: ProjectRecord | undefined;
+        try {
+          await d.assertChatReadTarget(Number(api.conversationId), Number(api.taskId), api.env?.id, ctx, topic);
+          if (topic?.projectId) proj = await d.getProject(topic.projectId, ctx);
+        } catch (e) { return redactErr(e); }
+
+        const wsDir = proj?.workspaceDir ?? api.env?.cwd ?? d.mainWorkspaceDir;
+        const localId = d.envManager.localEnvId;
+        const targetEnvId = proj?.deviceId ?? (api.env?.id === "node:local" ? localId : api.env?.id?.startsWith("pi-env:") ? api.env.id.slice(7) : localId);
+        const isLocal = api.env?.id === "node:local" || d.envManager.isLocalEnv(targetEnvId);
+        const trusted = !activeSet && d.getExecutionTrustMode?.() === "trusted";
+        const tickets = Object.values(st?.tickets ?? {});
+
+        const checkLock = (targetPath: string) => {
+          const probe = { envId: targetEnvId, workspaceDir: isLocal ? safeCanonicalPath(targetPath) : targetPath, readOnly: false } as TicketRecord;
+          const hit = tickets.find((t) =>
+            S.isTicketHoldingWriteLock(t) && S.ticketsShareWriteScope(probe, isLocal && d.envManager.isLocalEnv(t.envId) && t.workspaceDir ? { ...t, workspaceDir: safeCanonicalPath(t.workspaceDir) } : t),
           );
-          if (conflictingTicket) {
-            return `当前工作区正在由活跃工单 ${conflictingTicket.id}（${conflictingTicket.title}）持有写锁（运行中、待清理或待合并）；请勿在主脑争抢同一目录写锁，直接针对 ${conflictingTicket.id} 调用 kulo_inspect_staged_diff / kulo_apply_staged_changes 处理待合并改动，或改用 kulo_steer('${conflictingTicket.id}') 引导/等待其释放写锁。`;
-          }
-          return undefined;
+          return hit ? `当前工作区正在由活跃工单 ${hit.id}（${hit.title}）持有写锁（运行中、待清理或待合并）；请勿在主脑争抢同一目录写锁，直接针对 ${hit.id} 调用 kulo_inspect_staged_diff / kulo_apply_staged_changes 处理待合并改动，或改用 kulo_steer('${hit.id}') 引导/等待其释放写锁。` : undefined;
         };
 
-        const trusted = !activeSettings && deps.getExecutionTrustMode?.() === "trusted";
-
-        if (toolName === "read" || toolName === "write" || toolName === "edit") {
-          const rawPath = String((args as { path?: unknown })?.path ?? "")
-            .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ")
-            .replace(/^@/u, "");
-          let absolute: string;
-          if (api.env) {
-            try {
-              absolute = getOrThrow(await api.env.absolutePath(rawPath, context));
-            } catch (error) {
-              return blockResult(deps.redact(error instanceof Error ? error.message : String(error)));
-            }
+        if (name !== "bash") {
+          const raw = String((args as { path?: unknown })?.path ?? "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, " ").replace(/^@/u, "");
+          let abs: string;
+          try { abs = api.env ? getOrThrow(await api.env.absolutePath(raw, ctx)) : path.resolve(wsDir, raw); } catch (e) { return redactErr(e); }
+          if (isLocal) {
+            const b = checkProtected(abs, { forceSandboxed: activeSet });
+            if (b) return toolErrorResult(b);
           } else {
-            absolute = path.resolve(authorizedWorkspaceDir, rawPath);
+            const canon = api.env ? await api.env.canonicalPath(abs, ctx) : undefined;
+            const rc = canon?.ok ? canon.value : abs;
+            if (isRemoteKuloCorePath(rc) || isRemoteKuloCorePath(abs)) return toolErrorResult("禁止直接读取或修改远端设备的 Kulo 核心运行状态、配置或加密凭据文件。");
+            if (!trusted && isApplicationPrivatePath(rc)) return toolErrorResult("请通过已授权的消息或邮件应用读取内容。");
           }
-
-          if (targetIsLocalHost) {
-            const blockedReason = isProtectedOrchestratorPath(absolute, { forceSandboxed: activeSettings });
-            if (blockedReason) {
-              return blockResult(blockedReason);
-            }
-          } else {
-            let remoteCanonical = absolute;
-            if (api.env) {
-              const canon = await api.env.canonicalPath(absolute, context);
-              if (canon.ok) remoteCanonical = canon.value;
-            }
-            if (isRemoteKuloCorePath(remoteCanonical) || isRemoteKuloCorePath(absolute)) {
-              return blockResult("禁止直接读取或修改远端设备的 Kulo 核心运行状态、配置或加密凭据文件。");
-            }
-            if (!trusted && isApplicationPrivatePath(remoteCanonical)) {
-              return blockResult("请通过已授权的消息或邮件应用读取内容。");
-            }
+          if (name === "write" || name === "edit") {
+            const c = checkLock(abs);
+            if (c) return toolErrorResult(c);
           }
-
-          if (toolName === "write" || toolName === "edit") {
-            const conflictReason = await checkActiveWriteLock(absolute);
-            if (conflictReason) {
-              return blockResult(conflictReason);
-            }
-          }
-          return tool.execute(args, api, context);
+          return tool.execute(args, api, ctx);
         }
 
-        // toolName === "bash"
         const cmd = String((args as { command?: unknown })?.command ?? "");
         const floor = classifyShellSafetyFloor(cmd);
-        if (floor.verdict === "block") {
-          return blockResult(`主脑安全护栏拦截了毁灭性 Shell 命令（${floor.reason ?? "catastrophic"}）："${cmd.slice(0, 120)}"。`);
-        }
-        const liveIdentityDir = deps.getLiveIdentityDir();
-        const sensitiveStateTargets = KULO_CORE_STATE_SENSITIVE_NAMES.map((name) => path.join(deps.stateDir, name));
+        if (floor.verdict === "block") return toolErrorResult(`主脑安全护栏拦截了毁灭性 Shell 命令（${floor.reason ?? "catastrophic"}）："${cmd.slice(0, 120)}"。`);
+        const liveId = d.getLiveIdentityDir();
         if (
-          (liveIdentityDir && cmd.includes(liveIdentityDir)) ||
-          (deps.defaultIdentityDir && cmd.includes(deps.defaultIdentityDir)) ||
-          sensitiveStateTargets.some((target) => cmd.includes(target)) ||
-          (!trusted && /\b(?:systemd-creds|secret-tool)\b/.test(cmd)) ||
-          /\.secure[/\\]linux-keystore\b/.test(cmd)
-        ) {
-          return blockResult("禁止通过 bash 直接访问私有身份目录或 Kulo 核心状态凭据文件。");
-        }
-        const conflictReason = await checkActiveWriteLock(authorizedWorkspaceDir);
-        if (conflictReason) {
-          return blockResult(conflictReason);
-        }
-        // Also intercept bash commands from root/neutral cwd that explicitly target another write-locked project directory on the same device.
-        const lockedByCommand = Object.values(state?.tickets ?? {}).find((t) => {
-          if (!isTicketHoldingWriteLock(t) || !t.workspaceDir) return false;
-          const sameDevice = targetIsLocalHost ? deps.envManager.isLocalEnv(t.envId) : t.envId === targetEnvId;
-          if (!sameDevice) return false;
-          const ws = targetIsLocalHost ? safeCanonical(t.workspaceDir) : t.workspaceDir;
+          (liveId && cmd.includes(liveId)) || (d.defaultIdentityDir && cmd.includes(d.defaultIdentityDir))
+          || KULO_CORE_STATE_SENSITIVE_NAMES.some((n) => cmd.includes(path.join(d.stateDir, n)))
+          || (!trusted && /\b(?:systemd-creds|secret-tool)\b/.test(cmd)) || /\.secure[/\\]linux-keystore\b/.test(cmd)
+        ) return toolErrorResult("禁止通过 bash 直接访问私有身份目录或 Kulo 核心状态凭据文件。");
+        const wsLock = checkLock(wsDir);
+        if (wsLock) return toolErrorResult(wsLock);
+        const locked = tickets.find((t) => {
+          if (!S.isTicketHoldingWriteLock(t) || !t.workspaceDir || !(isLocal ? d.envManager.isLocalEnv(t.envId) : t.envId === targetEnvId)) return false;
+          const ws = isLocal ? safeCanonicalPath(t.workspaceDir) : t.workspaceDir;
           return cmd.includes(t.workspaceDir) || (ws !== t.workspaceDir && cmd.includes(ws));
         });
-        if (lockedByCommand) {
-          return blockResult(
-            `目标工作区 ${lockedByCommand.workspaceDir} 正在由活跃工单 ${lockedByCommand.id}（${lockedByCommand.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${lockedByCommand.id}') 或等待其释放写锁。`,
-          );
-        }
-        const defaultTimeout = trusted
-          ? TRUSTED_ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS
-          : ORCHESTRATOR_DEFAULT_BASH_TIMEOUT_SECONDS;
-        const maxTimeout = trusted
-          ? TRUSTED_ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS
-          : ORCHESTRATOR_MAX_BASH_TIMEOUT_SECONDS;
-        const rawTimeout = (args as { timeout?: unknown })?.timeout;
-        const clampedTimeout =
-          typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
-            ? Math.min(rawTimeout, maxTimeout)
-            : defaultTimeout;
-        const nextArgs =
-          rawTimeout !== clampedTimeout
-            ? { ...(args as Record<string, unknown>), timeout: clampedTimeout }
-            : args;
-        return tool.execute(nextArgs as never, api, context);
+        if (locked) return toolErrorResult(`目标工作区 ${locked.workspaceDir} 正在由活跃工单 ${locked.id}（${locked.title}）持有写锁；请勿在主脑争抢同一目录写锁，改用 kulo_steer('${locked.id}') 或等待其释放写锁。`);
+        const [defT, maxT] = trusted ? BASH_TIMEOUTS.trusted : BASH_TIMEOUTS.sandboxed;
+        const rawT = (args as { timeout?: unknown })?.timeout;
+        const clamped = typeof rawT === "number" && Number.isFinite(rawT) && rawT > 0 ? Math.min(rawT, maxT) : defT;
+        return tool.execute((rawT !== clamped ? { ...(args as Record<string, unknown>), timeout: clamped } : args) as never, api, ctx);
       },
     }),
   });
@@ -338,11 +156,6 @@ export function createOrchestratorCodingGuardExtension(deps: OrchestratorCodingG
   return defineExtension({
     name: "kulo-orchestrator-guard",
     hooks: [createProactiveWakeBeforeToolHook()],
-    wraps: [
-      wrapOrchestratorCodingTool("read"),
-      wrapOrchestratorCodingTool("write"),
-      wrapOrchestratorCodingTool("edit"),
-      wrapOrchestratorCodingTool("bash"),
-    ],
+    wraps: (["read", "write", "edit", "bash"] as const).map(wrapTool),
   });
 }

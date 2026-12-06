@@ -1,252 +1,179 @@
-import { defineTask } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
-import type { TicketOutwardAction, TicketRecord, TicketRecoveryRecord } from "@kulo/protocol";
-import { redactSecrets } from "@kulo/protocol";
-import { KuloStateDoc, releaseProjectWrite, transitionTicketStatus, type KuloDurableState } from "./state.js";
-import type { WorkerRecoveryEntryData } from "./state.js";
+import { defineTask } from "@earendil-works/pi-durable";
+import * as P from "@kulo/protocol";
+import { compact } from "./core/validation.js";
+import * as S from "./state.js";
 
 export const RECOVERY_WINDOW_MS = 10 * 60_000;
 export const RECOVERY_REVIEW_INTERVAL_MS = 60_000;
 export const MAX_RECOVERY_ATTEMPTS = 2;
-const MAX_TICKET_OUTWARD_ACTIONS = 16;
+const WAIT_LABELS = {
+  user: "等待用户确认", coordinator: "主脑研判中", env: "等待设备", time: "等待约定时间",
+  external: "等待外部结果", project: "等待项目可用", connection: "等待连接授权", quota: "额度暂停",
+} as const;
+const DONE = new Set(["closed", "stopped", "ready"]);
+const TERM_DONE = { status: "terminal", outcome: { status: "completed", result: null } } as const;
 
-export function appendTicketOutwardAction(
-  ticket: TicketRecord,
-  entry: Omit<TicketOutwardAction, "at"> & { at?: number },
-): boolean {
-  const label = redactSecrets(entry.label).trim().slice(0, 160);
+export function appendTicketOutwardAction(t: P.TicketRecord, entry: Omit<P.TicketOutwardAction, "at"> & { at?: number }) {
+  const label = P.redactSecrets(entry.label).trim().slice(0, 160);
   if (!label) return false;
-  const existing = ticket.outwardActions ?? [];
-  if (existing.some((item) => item.runEpoch === entry.runEpoch && item.kind === entry.kind && item.label === label)) {
-    return false;
-  }
-  const next: TicketOutwardAction = {
-    runEpoch: entry.runEpoch,
-    kind: entry.kind,
-    label,
-    at: entry.at ?? Date.now(),
-  };
-  ticket.outwardActions = [...existing, next].slice(-MAX_TICKET_OUTWARD_ACTIONS);
+  const ex = t.outwardActions ?? [];
+  if (ex.some((i) => i.runEpoch === entry.runEpoch && i.kind === entry.kind && i.label === label)) return false;
+  t.outwardActions = [...ex, { runEpoch: entry.runEpoch, kind: entry.kind, label, at: entry.at ?? Date.now() }].slice(-16);
   return true;
 }
 
-export function epochOutwardActions(ticket: Pick<TicketRecord, "outwardActions">, runEpoch: number): TicketOutwardAction[] {
-  return (ticket.outwardActions ?? []).filter((item) => item.runEpoch === runEpoch);
+export const epochOutwardActions = (t: Pick<P.TicketRecord, "outwardActions">, epoch: number) =>
+  (t.outwardActions ?? []).filter((i) => i.runEpoch === epoch);
+
+export function formatOutwardActionsSummary(actions: readonly P.TicketOutwardAction[]) {
+  const labels = [...new Set(actions.map((i) => i.label))].slice(0, 6);
+  const sfx = actions.length > labels.length ? ` 等共 ${actions.length} 项` : "";
+  return `本轮执行在失败前已发起不可自动重放的外部动作（${labels.join("、")}${sfx}），系统已阻止后台自动重试。请先核实外部实际状态，再决定继续还是重新操作。`;
 }
 
-export function formatOutwardActionsSummary(actions: readonly TicketOutwardAction[]): string {
-  const labels = [...new Set(actions.map((item) => item.label))].slice(0, 6);
-  const suffix = actions.length > labels.length ? ` 等共 ${actions.length} 项` : "";
-  return `本轮执行在失败前已发起不可自动重放的外部动作（${labels.join("、")}${suffix}），系统已阻止后台自动重试。请先核实外部实际状态，再决定继续还是重新操作。`;
+export function beginTicketRecovery(t: P.TicketRecord, now: number): P.TicketRecoveryRecord {
+  t.recovery ??= { state: "recovering", attempts: 0, startedAt: now, deadlineAt: now + RECOVERY_WINDOW_MS, nextAttemptAt: now, rootTicketId: t.id };
+  return t.recovery;
 }
 
-export function beginTicketRecovery(ticket: TicketRecord, now: number): TicketRecoveryRecord {
-  ticket.recovery ??= { state: "recovering", attempts: 0, startedAt: now,
-    deadlineAt: now + RECOVERY_WINDOW_MS, nextAttemptAt: now, rootTicketId: ticket.id };
-  return ticket.recovery;
-}
+export const sameRecoveryScope = (a: Pick<P.TicketRecord, "originTopicId" | "projectId">, b: Pick<P.TicketRecord, "originTopicId" | "projectId">) =>
+  (a.originTopicId ?? "root") === (b.originTopicId ?? "root") && a.projectId === b.projectId;
 
-export interface LegacyFailureRecoveryPlanItem {
-  ticketId: string;
-  startedAt: number;
-  originConversationId?: number;
-}
-
-/**
- * Pure transaction helper: resolves superseded ready tickets and attaches
- * recovery lineages to legacy failed tickets that do not yet have recovery state.
- * Returns the failure-recovery tasks to enqueue in the same transaction.
- */
-export function planLegacyFailureRecovery(
-  state: KuloDurableState,
-  isTopicDeleted: (topicId: string | undefined) => boolean,
-  now: number,
-): LegacyFailureRecoveryPlanItem[] {
-  for (const ticket of Object.values(state.tickets)) {
-    if (ticket.status === "ready") resolveSupersededTickets(state, ticket, now);
-  }
-  const pending = Object.values(state.tickets).filter(
-    (ticket) => ticket.status === "failed" && !ticket.recovery,
-  );
-  pending.sort((a, b) => a.createdAt - b.createdAt);
-  const toSchedule: LegacyFailureRecoveryPlanItem[] = [];
-  for (const ticket of pending) {
-    if (
-      ticket.status !== "failed" ||
-      ticket.recovery ||
-      ticket.autoRecoverySuppressed ||
-      isTopicDeleted(ticket.originTopicId) ||
-      state.topics?.[ticket.originTopicId ?? "root"]?.deletedAt
-    ) {
-      continue;
-    }
-    const existing = recoveryLeaf(state, ticket).recovery;
-    if (existing) {
-      ticket.recovery = { ...existing };
-      continue;
-    }
-    const recovery = beginTicketRecovery(ticket, now);
-    const seen = new Set([ticket.id]);
-    const ancestors = [...seen];
-    while (ancestors.length) {
-      const id = ancestors.pop()!;
-      for (const related of Object.values(state.tickets)) {
-        if (
-          !seen.has(related.id) &&
-          related.supersedes?.includes(id) &&
-          sameRecoveryScope(ticket, related) &&
-          related.status !== "closed" &&
-          related.status !== "stopped"
-        ) {
-          seen.add(related.id);
-          ancestors.push(related.id);
-          if (!related.recovery && !related.autoRecoverySuppressed) {
-            related.recovery = { ...recovery };
-          }
+export function planLegacyFailureRecovery(st: S.KuloDurableState, isTopicDeleted: (tid: string | undefined) => boolean, now: number) {
+  const all = Object.values(st.tickets);
+  for (const t of all) if (t.status === "ready") resolveSupersededTickets(st, t, now);
+  const out: Array<{ ticketId: string; startedAt: number; originConversationId?: number }> = [];
+  for (const t of all.filter((x) => x.status === "failed" && !x.recovery).sort((a, b) => a.createdAt - b.createdAt)) {
+    if (t.status !== "failed" || t.recovery || t.autoRecoverySuppressed || isTopicDeleted(t.originTopicId) || st.topics?.[t.originTopicId ?? "root"]?.deletedAt) continue;
+    const ex = recoveryLeaf(st, t).recovery;
+    if (ex) { t.recovery = { ...ex }; continue; }
+    const rec = beginTicketRecovery(t, now), seen = new Set([t.id]), q = [t.id];
+    while (q.length) {
+      const id = q.pop()!;
+      for (const rel of all) {
+        if (!seen.has(rel.id) && rel.supersedes?.includes(id) && sameRecoveryScope(t, rel) && rel.status !== "closed" && rel.status !== "stopped") {
+          seen.add(rel.id);
+          q.push(rel.id);
+          if (!rel.recovery && !rel.autoRecoverySuppressed) rel.recovery = { ...rec };
         }
       }
     }
-    toSchedule.push({
-      ticketId: ticket.id,
-      startedAt: recovery.startedAt,
-      ...(ticket.originConversationId !== undefined
-        ? { originConversationId: ticket.originConversationId }
-        : {}),
-    });
+    out.push(compact({ ticketId: t.id, startedAt: rec.startedAt, originConversationId: t.originConversationId }));
   }
-  return toSchedule;
+  return out;
 }
 
-export function sameRecoveryScope(a: Pick<TicketRecord, "originTopicId" | "projectId">, b: Pick<TicketRecord, "originTopicId" | "projectId">): boolean {
-  return (a.originTopicId ?? "root") === (b.originTopicId ?? "root") && a.projectId === b.projectId;
-}
-
-/** Only a verified ready replacement can retire the failed attempts in its lineage. */
-export function resolveSupersededTickets(state: KuloDurableState, completed: TicketRecord, now: number): void {
-  if (completed.status !== "ready") return;
-  const visited = new Set([completed.id]);
-  const pending = [...(completed.supersedes ?? [])];
+export function resolveSupersededTickets(st: S.KuloDurableState, done: P.TicketRecord, now: number) {
+  if (done.status !== "ready") return;
+  const seen = new Set([done.id]), pending = [...(done.supersedes ?? [])];
   while (pending.length) {
     const id = pending.pop()!;
-    if (visited.has(id)) continue;
-    visited.add(id);
-    const old = state.tickets[id];
-    if (!old || !sameRecoveryScope(old, completed)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const old = st.tickets[id];
+    if (!old || !sameRecoveryScope(old, done)) continue;
     pending.push(...(old.supersedes ?? []));
     if (old.status !== "failed" && old.status !== "ready") continue;
-    transitionTicketStatus(old, "closed", now);
-    if (old.workspaceStaging && !old.workspaceStaging.appliedAt && !old.workspaceStaging.discardedAt) {
-      old.workspaceStaging.discardedAt = now;
-      delete old.workspaceStaging.stagedCwd;
-      delete old.workspaceStaging.stagedDiff;
+    S.transitionTicketStatus(old, "closed", now);
+    const ws = old.workspaceStaging, ext = old.externalExecution;
+    if (ws && !ws.appliedAt && !ws.discardedAt) {
+      ws.discardedAt = now;
+      delete ws.stagedCwd;
+      delete ws.stagedDiff;
     }
-    if (old.externalExecution && !old.externalExecution.stagedAppliedAt) {
-      delete old.externalExecution.stagedCwd;
-      delete old.externalExecution.stagedDiff;
+    if (ext && !ext.stagedAppliedAt) {
+      delete ext.stagedCwd;
+      delete ext.stagedDiff;
     }
-    releaseProjectWrite(state, old.id, { force: true });
-    old.closure = { kind: "superseded", replacementTicketId: completed.id,
-      reason: "替代方案已完成", at: now };
+    S.releaseProjectWrite(st, old.id, { force: true });
+    old.closure = { kind: "superseded", replacementTicketId: done.id, reason: "替代方案已完成", at: now };
     old.recovery = undefined;
     old.updatedAt = now;
   }
-  completed.recovery = undefined;
+  done.recovery = undefined;
 }
 
-type ReplacementLookup = (ticketId: string) => TicketRecord[];
+type Lookup = (ticketId: string) => P.TicketRecord[];
 
-export function recoveryLeaf(state: Readonly<KuloDurableState>, root: TicketRecord, lookup?: ReplacementLookup): TicketRecord {
-  let current = root;
-  const visited = new Set([root.id]);
+export function recoveryLeaf(st: Readonly<S.KuloDurableState>, root: P.TicketRecord, lookup?: Lookup): P.TicketRecord {
+  let cur = root;
+  const seen = new Set([root.id]);
   for (;;) {
-    const candidates = lookup ? lookup(current.id) : Object.values(state.tickets).filter(ticket => ticket.supersedes?.includes(current.id));
-    const replacements = candidates.filter(ticket => sameRecoveryScope(root, ticket) &&
-      ticket.status !== "closed" && ticket.status !== "stopped" && !visited.has(ticket.id));
-    replacements.sort((a, b) => Number(b.status !== "failed") - Number(a.status !== "failed") || b.createdAt - a.createdAt);
-    const next = replacements[0];
-    if (!next) return current;
-    current = next;
-    visited.add(next.id);
+    const cands = lookup ? lookup(cur.id) : Object.values(st.tickets).filter((t) => t.supersedes?.includes(cur.id));
+    const next = cands
+      .filter((t) => sameRecoveryScope(root, t) && t.status !== "closed" && t.status !== "stopped" && !seen.has(t.id))
+      .sort((a, b) => Number(b.status !== "failed") - Number(a.status !== "failed") || b.createdAt - a.createdAt)[0];
+    if (!next) return cur;
+    cur = next;
+    seen.add(next.id);
   }
 }
 
-export function recoveryWaitSummary(ticket: TicketRecord): string {
-  if (ticket.status === "queued") return "替代方案仍在排队，目标尚未完成。";
-  const labels = { user: "等待用户确认", coordinator: "主脑研判中", env: "等待设备", time: "等待约定时间", external: "等待外部结果",
-    project: "等待项目可用", connection: "等待连接授权", quota: "额度暂停" } as const;
-  const label = ticket.waiting ? labels[ticket.waiting.reason] : "等待继续执行";
-  const detail = ticket.waiting?.detail?.trim();
+export function recoveryWaitSummary(t: P.TicketRecord) {
+  if (t.status === "queued") return "替代方案仍在排队，目标尚未完成。";
+  const label = t.waiting ? WAIT_LABELS[t.waiting.reason] : "等待继续执行", detail = t.waiting?.detail?.trim();
   return `替代方案仍在${label}${detail ? `：${detail}` : ""}，目标尚未完成。`;
 }
 
-export function isSilentRecoveryFailure(state: Readonly<KuloDurableState>, ticket: TicketRecord, lookup?: ReplacementLookup): boolean {
-  if (ticket.status !== "failed" || !ticket.recovery) return false;
-  if (ticket.recovery.state === "recovering") return true;
-  const target = recoveryLeaf(state, ticket, lookup);
-  return (
-    target.status === "blocked" ||
-    (target.status === "waiting" &&
-      (target.waiting?.reason === "user" || target.waiting?.reason === "coordinator" || target.waiting?.reason === "quota"))
-  );
+export function isSilentRecoveryFailure(st: Readonly<S.KuloDurableState>, t: P.TicketRecord, lookup?: Lookup) {
+  if (t.status !== "failed" || !t.recovery) return false;
+  if (t.recovery.state === "recovering") return true;
+  const target = recoveryLeaf(st, t, lookup);
+  return target.status === "blocked" || (target.status === "waiting" && ["user", "coordinator", "quota"].includes(target.waiting?.reason ?? ""));
 }
 
-export function assertRecoveryGuard(state: Readonly<KuloDurableState>, guard: WorkerRecoveryEntryData | undefined): void {
-  if (!guard) return;
-  const root = state.tickets[guard.rootTicketId];
-  const ticket = state.tickets[guard.ticketId];
-  if (!root?.recovery || root.status === "closed" || root.status === "stopped" || root.status === "ready" ||
-      root.recovery.state !== "recovering" || root.recovery.startedAt !== guard.startedAt ||
-      root.recovery.attempts !== guard.attempt || !ticket || ticket.runEpoch !== guard.runEpoch ||
-      ticket.status !== "failed" || recoveryLeaf(state, root).id !== ticket.id) {
-    throw new Error("自动恢复请求已过期，任务已由其他操作接手。");
-  }
+export function assertRecoveryGuard(st: Readonly<S.KuloDurableState>, g: S.WorkerRecoveryEntryData | undefined) {
+  if (!g) return;
+  const root = st.tickets[g.rootTicketId], t = st.tickets[g.ticketId];
+  if (
+    !root?.recovery || DONE.has(root.status) || root.recovery.state !== "recovering" ||
+    root.recovery.startedAt !== g.startedAt || root.recovery.attempts !== g.attempt ||
+    !t || t.runEpoch !== g.runEpoch || t.status !== "failed" || recoveryLeaf(st, root).id !== t.id
+  ) throw new Error("自动恢复请求已过期，任务已由其他操作接手。");
 }
 
 export function createFailureRecoveryTask(deps: {
-  review: (ticketId: string, startedAt: number, context: Context) => Promise<number | null>;
-  onChanged?: (context: Context) => Promise<void>;
+  review: (ticketId: string, startedAt: number, ctx: Context) => Promise<number | null>;
+  onChanged?: (ctx: Context) => Promise<void>;
 }) {
   return defineTask<{ ticketId: string; startedAt: number }, { phase: "review" }, null>({
     name: "kulo.failure_recovery", version: 1, initial: () => ({ phase: "review" }),
-    abort: async (_task, runtime, context) => {
-      await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
-    },
+    abort: async (_task, rt, ctx) => { await rt.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx); },
     phases: {
-      review: async (task, runtime, context) => {
-        const snapshot = await runtime.snapshot(KuloStateDoc, context);
-        const ticket = snapshot?.tickets[task.input.ticketId];
-        if (!ticket?.recovery || ticket.recovery.startedAt !== task.input.startedAt ||
-            ticket.status === "closed" || ticket.status === "stopped" || ticket.status === "ready") {
-          await runtime.commit(async () => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+      review: async (task, rt, ctx) => {
+        const { ticketId, startedAt } = task.input;
+        const t = (await rt.snapshot(S.KuloStateDoc, ctx))?.tickets[ticketId];
+        if (!t?.recovery || t.recovery.startedAt !== startedAt || DONE.has(t.status)) {
+          await rt.commit(async () => TERM_DONE, ctx);
           return;
         }
         let nextAt: number | null;
-        try {
-          nextAt = await deps.review(task.input.ticketId, task.input.startedAt, context);
-        } catch (error) {
-          const message = redactSecrets(error instanceof Error ? error.message : String(error));
-          console.error("[KuloTaskRecovery]", message);
-          nextAt = runtime.now() + RECOVERY_REVIEW_INTERVAL_MS;
-          await runtime.commit(async tx => {
-            const state = await tx.doc(KuloStateDoc);
-            const current = state.tickets[task.input.ticketId];
-            if (current?.recovery?.startedAt !== task.input.startedAt || ["closed", "stopped", "ready"].includes(current.status)) { nextAt = null; return; }
-            current.recovery.lastError = message.slice(0, 1000);
-            current.recovery.attempts = Math.min(MAX_RECOVERY_ATTEMPTS, current.recovery.attempts + 1);
-            current.recovery.nextAttemptAt = nextAt!;
-            if (runtime.now() >= current.recovery.deadlineAt) {
-              current.recovery.state = "exhausted";
-              current.recovery.nextAttemptAt = undefined;
+        try { nextAt = await deps.review(ticketId, startedAt, ctx); }
+        catch (err) {
+          const msg = P.redactSecrets(err instanceof Error ? err.message : String(err));
+          console.error("[KuloTaskRecovery]", msg);
+          nextAt = rt.now() + RECOVERY_REVIEW_INTERVAL_MS;
+          await rt.commit(async (tx) => {
+            const cur = (await tx.doc(S.KuloStateDoc)).tickets[ticketId];
+            if (cur?.recovery?.startedAt !== startedAt || DONE.has(cur.status)) {
+              nextAt = null;
+              return undefined;
+            }
+            cur.recovery.lastError = msg.slice(0, 1000);
+            cur.recovery.attempts = Math.min(MAX_RECOVERY_ATTEMPTS, cur.recovery.attempts + 1);
+            cur.recovery.nextAttemptAt = nextAt!;
+            if (rt.now() >= cur.recovery.deadlineAt) {
+              cur.recovery.state = "exhausted";
+              cur.recovery.nextAttemptAt = undefined;
               nextAt = null;
             }
-            current.updatedAt = runtime.now();
+            cur.updatedAt = rt.now();
             return undefined;
-          }, context);
-          await deps.onChanged?.(context);
+          }, ctx);
+          await deps.onChanged?.(ctx);
         }
-        await runtime.commit(async () => nextAt === null
-          ? { status: "terminal", outcome: { status: "completed", result: null } }
-          : { status: "sleeping", until: Math.max(runtime.now() + 100, nextAt), checkpoint: { phase: "review" } }, context);
+        await rt.commit(async () => (nextAt === null ? TERM_DONE : { status: "sleeping", until: Math.max(rt.now() + 100, nextAt), checkpoint: { phase: "review" } }), ctx);
       },
     },
   });
