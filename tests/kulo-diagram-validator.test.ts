@@ -1,278 +1,331 @@
-import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import {
-  CANONICAL_DIAGRAM_BRIDGE_SCRIPT,
-  CANONICAL_DIAGRAM_BRIDGE_SCRIPT_SHA256,
-  DIAGRAM_DEFAULT_DARK_VARS,
-  HTML_DIAGRAM_BROWSER_CSP,
-  HTML_DIAGRAM_CSP,
-  diagramDisplayName,
-  diagramTitleFromName,
-  extractInlineSvgsFromHtml,
-  htmlDiagramBrowserDocument,
-  validateAndNormalizeDiagramSvg,
-  wrapInlineDiagramDocument,
+  CANONICAL_DIAGRAM_BRIDGE_SCRIPT as BRIDGE,
+  CANONICAL_DIAGRAM_BRIDGE_SCRIPT_SHA256 as BRIDGE_SHA,
+  DIAGRAM_DEFAULT_DARK_VARS as DARK_VARS,
+  HTML_DIAGRAM_BROWSER_CSP, HTML_DIAGRAM_CSP,
+  diagramDisplayName, diagramTitleFromName, extractInlineSvgsFromHtml,
+  htmlDiagramBrowserDocument, validateAndNormalizeDiagramSvg as validateSvg,
+  wrapInlineDiagramDocument, type ChatAttachment,
 } from "@kulo/protocol";
 import { buildStandaloneDiagramCheckerSource } from "../packages/hub/scripts/sync-diagram-checker.mjs";
+import { inspectAssetContent } from "../packages/hub/src/asset-inspection.js";
+import { KuloUploadStore } from "../packages/hub/src/uploads.js";
+import { createHubFixture, textTurn, toolTurn, type ScriptedFn } from "./helpers/hub-harness.js";
+import { useTempDir, waitFor } from "./helpers/temp-env.js";
 
-const hubRequire = createRequire(new URL("../packages/hub/package.json", import.meta.url));
-const { parseHTML } = hubRequire("linkedom") as { parseHTML: (html: string) => { document: Document } };
+const { parseHTML } = createRequire(new URL("../packages/hub/package.json", import.meta.url))(
+  "linkedom",
+) as { parseHTML: (h: string) => { document: Document } };
+const SVG = [
+  '<svg viewBox="0 0 640 240"><defs>',
+  '<marker id="a" viewBox="0 0 8 6" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">',
+  '<polygon points="0 0,8 3,0 6" fill="var(--d-muted)"/></marker>',
+  '<linearGradient id="g" x1="0" y1="0" x2="1" y2="0">',
+  '<stop offset="0%" stop-color="var(--d-accent-tint)"/></linearGradient>',
+  '<clipPath id="c"><rect x="40" y="80" width="140" height="56" rx="6"/></clipPath></defs>',
+  '<path d="M 180 108 L 280 108 Q 288 108 288 116 L 288 140 L 420 140"',
+  ' fill="none" stroke="var(--d-muted)" marker-end="url(#a)"/>',
+  '<rect x="200" y="88" width="60" height="16" rx="2" fill="var(--d-paper)"/>',
+  '<text x="230" y="100" text-anchor="middle" font-size="11">请求</text>',
+  '<g transform="translate(40,80)">',
+  '<rect x="0" y="0" width="140" height="56" rx="6" fill="url(#g)" stroke="var(--d-accent)"/>',
+  '<text x="70" y="24" text-anchor="middle" font-size="13">',
+  '<tspan x="70" dy="0">订单创建</tspan><tspan x="70" dy="18">Web</tspan></text></g>',
+  '<rect x="420" y="112" width="160" height="56" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)"/>',
+  '<text x="500" y="144" text-anchor="middle" font-size="13">支付确认</text></svg>',
+].join("");
 
-const cleanup: Array<() => void> = [];
-afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+beforeEach(() => {
+  const ex = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation((f) =>
+    path.basename(String(f)) === ".env" ? false : ex(f),
+  );
+});
+afterEach(() => vi.restoreAllMocks());
 
-const VALID_SVG = `<svg viewBox="0 0 640 240">
-  <defs>
-    <marker id="arrow" viewBox="0 0 8 6" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-      <polygon points="0 0, 8 3, 0 6" fill="var(--d-muted)"/>
-    </marker>
-    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="var(--d-accent-tint)"/>
-      <stop offset="100%" stop-color="var(--d-paper)"/>
-    </linearGradient>
-    <clipPath id="boxClip"><rect x="40" y="80" width="140" height="56" rx="6"/></clipPath>
-  </defs>
-  <path d="M 180 108 L 280 108 Q 288 108 288 116 L 288 140 L 420 140" fill="none" stroke="var(--d-muted)" stroke-width="1.25" marker-end="url(#arrow)"/>
-  <rect x="200" y="88" width="60" height="16" rx="2" fill="var(--d-paper)"/>
-  <text x="230" y="100" text-anchor="middle" font-size="11" fill="var(--d-muted)">请求</text>
-  <g transform="translate(40, 80)">
-    <rect x="0" y="0" width="140" height="56" rx="6" fill="url(#accentGrad)" stroke="var(--d-accent)" stroke-width="1.5"/>
-    <text x="70" y="24" text-anchor="middle" font-size="13" fill="var(--d-ink)">
-      <tspan x="70" dy="0">客户端</tspan>
-      <tspan x="70" dy="18">Web / Mac</tspan>
-    </text>
-  </g>
-  <rect x="420" y="112" width="160" height="56" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)" stroke-width="1"/>
-  <text x="500" y="144" text-anchor="middle" font-size="13" fill="var(--d-ink)">核心服务</text>
-</svg>`;
+const diagHub = (respond: ScriptedFn, http = false) =>
+  createHubFixture({ prefix: "kulo-diag-", provider: "diagram-test", enableLocalEnv: true, http, respond });
 
 describe("diagram validator, CSP pinning, and standalone script parity", () => {
-  it("computes exact Base64 SHA-256 matching node:crypto and locks CSP without unsafe-inline or allow-forms", () => {
-    const expected = createHash("sha256").update(CANONICAL_DIAGRAM_BRIDGE_SCRIPT, "utf8").digest("base64");
-    expect(CANONICAL_DIAGRAM_BRIDGE_SCRIPT_SHA256).toBe(expected);
-    expect(HTML_DIAGRAM_CSP).toContain(`script-src 'sha256-${expected}'`);
+  it("pins bridge SHA-256 CSP, wraps docs, and normalizes titles", () => {
+    const sha = createHash("sha256").update(BRIDGE, "utf8").digest("base64");
+    expect(BRIDGE_SHA).toBe(sha);
+    expect(HTML_DIAGRAM_CSP).toContain(`script-src 'sha256-${sha}'`);
     expect(HTML_DIAGRAM_CSP).toContain("sandbox allow-scripts");
-    expect(HTML_DIAGRAM_CSP).not.toContain("allow-forms");
-    expect(HTML_DIAGRAM_CSP).not.toContain("allow-same-origin");
-    expect(HTML_DIAGRAM_CSP).not.toMatch(/script-src[^;]*unsafe-inline/);
-    expect(HTML_DIAGRAM_BROWSER_CSP).toContain(`script-src 'sha256-${expected}'`);
+    expect(HTML_DIAGRAM_CSP).not.toMatch(/allow-forms|allow-same-origin|script-src[^;]*unsafe-inline/);
+    expect(HTML_DIAGRAM_BROWSER_CSP).toContain(`script-src 'sha256-${sha}'`);
     expect(HTML_DIAGRAM_BROWSER_CSP).toContain("frame-src about:");
 
-    const wrapped = wrapInlineDiagramDocument({ title: "订单流程", svg: VALID_SVG, motion: "none" });
+    const wrapped = wrapInlineDiagramDocument({ title: "订单流程", svg: SVG, motion: "none" });
     expect(wrapped.match(/<!doctype html>/gi)).toHaveLength(1);
-    expect(wrapped).toContain(`<script>${CANONICAL_DIAGRAM_BRIDGE_SCRIPT}</script>`);
+    expect(wrapped).toContain(`<script>${BRIDGE}</script>`);
     expect(wrapped).not.toContain('<div class="kulo-diagram-controls"');
+    const bDoc = htmlDiagramBrowserDocument(wrapped, "订单流程.html");
+    expect(bDoc).toContain('sandbox="allow-scripts"');
+    expect(bDoc).not.toContain("allow-forms");
+    expect(bDoc).toContain("color-scheme:light dark");
 
-    const browserDoc = htmlDiagramBrowserDocument(wrapped, "订单流程.html");
-    expect(browserDoc).toContain('sandbox="allow-scripts"');
-    expect(browserDoc).not.toContain("allow-forms");
-    expect(browserDoc).toContain("color-scheme:light dark");
-  });
-
-  it("preserves multilingual readable titles cleanly", () => {
     expect(diagramDisplayName("订单状态流转图")).toBe("订单状态流转图.html");
     expect(diagramDisplayName("系统架构/v2.html")).toBe("系统架构 v2.html");
     expect(diagramTitleFromName("订单状态流转图.html")).toBe("订单状态流转图");
-    const longTitle = "甲".repeat(200);
-    const display = diagramDisplayName(longTitle);
-    expect(display.endsWith(".html")).toBe(true);
-    expect(Array.from(display).length).toBeLessThanOrEqual(125);
+    const longD = diagramDisplayName("甲".repeat(200));
+    expect([longD.endsWith(".html"), Array.from(longD).length <= 125]).toEqual([true, true]);
   });
 
-  it("blocks SVG HTML Integration Point mXSS, unsafe tags, CSS backslash escapes, and host selector hijacking", () => {
-    const payloads = [
-      // P0-1 mXSS via <svg><title><style><!--</style>...
-      `<svg viewBox="0 0 320 200"><title><style><!--</style><a href="https://evil.example">x</a><img src="https://evil.example/x" onerror="alert(1)">--></style></title></svg>`,
-      `<svg viewBox="0 0 320 200"><script>alert(1)</script></svg>`,
-      `<svg viewBox="0 0 320 200"><foreignObject width="100" height="100"><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject></svg>`,
-      `<svg viewBox="0 0 320 200"><a href="https://evil.example"><rect x="10" y="10" width="80" height="40"/></a></svg>`,
-      `<svg viewBox="0 0 320 200"><image href="https://evil.example/a.png" width="50" height="50"/></svg>`,
-      `<svg viewBox="0 0 320 200"><rect x="10" y="10" width="80" height="40" onload="alert(1)"/></svg>`,
-      `<svg viewBox="0 0 320 200"><style>@\\69mport "https://evil.example/a.css";</style></svg>`,
-      `<svg viewBox="0 0 320 200"><style>body { display: none; }</style></svg>`,
-      `<svg viewBox="0 0 320 200"><style>.x { fill: url(https://evil.example/x); }</style></svg>`,
-      `<svg viewBox="0 0 320 200"><animate attributeName="x" from="0" to="100" dur="1s"/></svg>`,
-    ];
-    for (const payload of payloads) {
-      const result = validateAndNormalizeDiagramSvg(payload, { allowGeometryWarnings: true });
-      expect(result.ok, payload).toBe(false);
-      expect(result.errors.some((e) => e.level === "L1"), payload).toBe(true);
+  it.each([
+    '<title><style><!--</style><a href="https://e.test">x</a>' +
+      '<img src="https://e.test/x" onerror="alert(1)">--></style></title>',
+    "<script>alert(1)</script>",
+    '<foreignObject width="10" height="10"><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject>',
+    '<a href="https://e.test"><rect x="1" y="1" width="8" height="4"/></a>',
+    '<image href="https://e.test/a.png" width="5" height="5"/>',
+    '<rect x="1" y="1" width="8" height="4" onload="alert(1)"/>',
+    '<style>@\\69mport "https://e.test/a.css";</style>',
+    "<style>body { display: none; }</style>",
+    "<style>.x { fill: url(https://e.test/x); }</style>",
+    '<animate attributeName="x" from="0" to="10" dur="1s"/>',
+  ])("blocks L1 SVG XSS/mXSS/unsafe payload (%#)", (inner) => {
+    const res = validateSvg(`<svg viewBox="0 0 320 200">${inner}</svg>`, { allowGeometryWarnings: true });
+    expect([res.ok, res.errors.some((e) => e.level === "L1")]).toEqual([false, true]);
+  });
+
+  it("normalizes SVG tags/xlink and enforces geometry rules", () => {
+    const res = validateSvg(
+      SVG.replace("</svg>", '<use xlink:href="#c"/></svg>'),
+      { title: "架构图", description: "描述" },
+    );
+    expect(res).toMatchObject({ ok: true, width: 640, height: 240 });
+    for (const tok of ["<linearGradient ", "<clipPath ", 'href="#c"', 'role="img"', "<title id=", "<desc id="]) {
+      expect(res.svg).toContain(tok);
     }
-  });
-
-  it("preserves camelCase SVG tags, normalizes xlink:href, and accepts Q/A rounded elbows and multiline tspans", () => {
-    const withXlink = VALID_SVG.replace("</svg>", '<use xlink:href="#boxClip"/></svg>');
-    const res = validateAndNormalizeDiagramSvg(withXlink, { title: "架构图", description: "客户端连接核心服务" });
-    expect(res.ok).toBe(true);
-    expect(res.svg).toContain("<linearGradient ");
-    expect(res.svg).toContain("<clipPath ");
-    expect(res.svg).toContain('href="#boxClip"');
     expect(res.svg).not.toContain("xlink:href");
-    expect(res.svg).toContain('role="img"');
-    expect(res.svg).toContain("<title id=");
-    expect(res.svg).toContain("<desc id=");
-    expect(res.width).toBe(640);
-    expect(res.height).toBe(240);
+
+    const box = (x: number, y: number, w: number, h: number) =>
+      `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="var(--d-paper)" stroke="var(--d-ink)"/>`;
+    const fixed = validateSvg(`<svg viewBox="0 0 400 200">${box(330, 60, 90, 60)}</svg>`, { title: "轻微越界" });
+    expect([fixed.ok, fixed.autoFixed.length > 0, fixed.width > 400]).toEqual([true, true, true]);
+
+    const overTxt =
+      `${box(40, 60, 80, 56)}<text x="80" y="92" text-anchor="middle" font-size="14">` +
+      "这是一段超级长的节点标题文字肯定溢出</text>";
+    const clipMask = '<rect x="110" y="70" width="60" height="16" fill="var(--d-paper)"/>' + box(120, 50, 120, 60);
+    for (const [body, code] of [
+      [box(420, 60, 120, 60), "viewbox_overflow"],
+      [clipMask, "mask_clipped_by_later_node"],
+      [overTxt, "text_overflow_node"],
+    ] as const) {
+      const r = validateSvg(`<svg viewBox="0 0 400 200">${body}</svg>`);
+      expect([r.ok, r.errors.some((e) => e.code === code)], code).toEqual([false, true]);
+    }
+    expect(validateSvg(`<svg viewBox="0 0 400 200">${overTxt}</svg>`, { allowGeometryWarnings: true }).ok)
+      .toBe(true);
   });
 
-  it("silently auto-expands minor viewBox overflow (<=48px) and blocks severe clipping, mask occlusion, and severe text overflow", () => {
-    const minorOverflow = `<svg viewBox="0 0 400 200"><rect x="330" y="60" width="90" height="60" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)"/></svg>`;
-    const fixed = validateAndNormalizeDiagramSvg(minorOverflow, { title: "轻微越界" });
-    expect(fixed.ok).toBe(true);
-    expect(fixed.autoFixed.length).toBeGreaterThan(0);
-    expect(fixed.width).toBeGreaterThan(400);
-
-    const severeOverflow = `<svg viewBox="0 0 400 200"><rect x="420" y="60" width="120" height="60" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)"/></svg>`;
-    const clipped = validateAndNormalizeDiagramSvg(severeOverflow);
-    expect(clipped.ok).toBe(false);
-    expect(clipped.errors.some((e) => e.code === "viewbox_overflow")).toBe(true);
-
-    const occludedMask = `<svg viewBox="0 0 400 200">
-      <rect x="110" y="70" width="60" height="16" fill="var(--d-paper)"/>
-      <rect x="120" y="50" width="120" height="60" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)"/>
-    </svg>`;
-    const masked = validateAndNormalizeDiagramSvg(occludedMask);
-    expect(masked.ok).toBe(false);
-    expect(masked.errors.some((e) => e.code === "mask_clipped_by_later_node")).toBe(true);
-
-    const overflowText = `<svg viewBox="0 0 400 200">
-      <rect x="40" y="60" width="80" height="56" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)"/>
-      <text x="80" y="92" text-anchor="middle" font-size="14" fill="var(--d-ink)">这是一段超级长的节点标题文字肯定溢出</text>
-    </svg>`;
-    const textRes = validateAndNormalizeDiagramSvg(overflowText);
-    expect(textRes.ok).toBe(false);
-    expect(textRes.errors.some((e) => e.code === "text_overflow_node")).toBe(true);
-
-    // allowGeometryWarnings lets non-fatal L2 pass while L1 still blocks
-    expect(validateAndNormalizeDiagramSvg(overflowText, { allowGeometryWarnings: true }).ok).toBe(true);
-  });
-
-  it("keeps standalone Worker check-diagram.mjs synced, dependency-free, and working on multi-SVG HTML reports", () => {
+  it("keeps check-diagram.mjs synced, zero-external-import, and runnable", () => {
     const compiled = fs.readFileSync(path.resolve("packages/protocol/dist/diagram-validator.js"), "utf8");
-    const scriptPath = path.resolve("packages/hub/skills/diagram-design/scripts/check-diagram.mjs");
-    const actual = fs.readFileSync(scriptPath, "utf8");
+    const script = path.resolve("packages/hub/skills/diagram-design/scripts/check-diagram.mjs");
+    const actual = fs.readFileSync(script, "utf8");
     expect(actual).toBe(buildStandaloneDiagramCheckerSource(compiled));
     expect(actual).not.toMatch(/from\s+["'](?!node:)/);
 
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-check-diagram-"));
-    cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const reportPath = path.join(dir, "report.html");
-    const html = `<!doctype html><html><body><section>${VALID_SVG}</section></body></html>`;
+    const rep = path.join(useTempDir("kulo-chk-"), "report.html");
+    const html = `<!doctype html><html><body>${SVG}</body></html>`;
     expect(extractInlineSvgsFromHtml(html)).toHaveLength(1);
-    fs.writeFileSync(reportPath, html, "utf8");
-
-    const stdout = execFileSync(process.execPath, [scriptPath, "--strict", reportPath], { encoding: "utf8" });
-    const parsed = JSON.parse(stdout) as { ok: boolean; results: Array<{ svgCount: number; ok: boolean }> };
-    expect(parsed.ok).toBe(true);
-    expect(parsed.results[0]!.svgCount).toBe(1);
-    expect(parsed.results[0]!.ok).toBe(true);
+    fs.writeFileSync(rep, html, "utf8");
+    const out = execFileSync(process.execPath, [script, "--strict", rep], { encoding: "utf8" });
+    expect(JSON.parse(out)).toMatchObject({
+      ok: true, results: [expect.objectContaining({ svgCount: 1, ok: true })],
+    });
   });
 
-  it("normalizes shorthand data-step markers and executes canonical bridge step playback, live theme sync, and reduced-motion fallback", () => {
-    const stepSvg = `<svg viewBox="0 0 600 180">
-      <g data-step="1"><rect x="20" y="50" width="140" height="60" rx="6" fill="var(--d-accent-tint)" stroke="var(--d-accent)"/></g>
-      <g data-step="2"><rect x="220" y="50" width="140" height="60" rx="6" fill="var(--d-paper)" stroke="var(--d-ink)"/></g>
-      <g data-step="3"><rect x="420" y="50" width="140" height="60" rx="6" fill="var(--d-paper-2)" stroke="var(--d-success)"/></g>
-    </svg>`;
-    const validated = validateAndNormalizeDiagramSvg(stepSvg, { title: "分步演示", motion: "step" });
-    expect(validated.ok).toBe(true);
-    expect(validated.stats.motionItems).toBe(3);
-    expect(validated.svg).toContain('data-motion-item="true"');
+  it("executes bridge step playback, theme sync, and reduced motion", () => {
+    const stepSvg = [
+      '<svg viewBox="0 0 600 180">',
+      '<g data-step="1"><rect x="20" y="50" width="140" height="60"/></g>',
+      '<g data-step="2"><rect x="220" y="50" width="140" height="60"/></g>',
+      '<g data-step="3"><rect x="420" y="50" width="140" height="60"/></g></svg>',
+    ].join("");
+    const val = validateSvg(stepSvg, { title: "分步演示", motion: "step" });
+    expect([val.ok, val.stats.motionItems, val.svg?.includes('data-motion-item="true"')])
+      .toEqual([true, 3, true]);
 
-    const wrapped = wrapInlineDiagramDocument({ title: "分步演示", svg: validated.svg!, motion: "step" });
-    const { document } = parseHTML(wrapped);
+    const { document } = parseHTML(
+      wrapInlineDiagramDocument({ title: "分步演示", svg: val.svg!, motion: "step" }),
+    );
     const root = document.getElementById("kulo-diagram-root")!;
-    root.getBoundingClientRect = () => ({ height: 240, width: 600, top: 0, left: 0, right: 600, bottom: 240, x: 0, y: 0, toJSON() { return {}; } });
-
-    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    root.getBoundingClientRect = () => ({
+      height: 240, width: 600, top: 0, left: 0, right: 600, bottom: 240, x: 0, y: 0, toJSON: () => ({}),
+    });
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
     const posted: unknown[] = [];
-    const parentWin = { postMessage: (msg: unknown) => posted.push(msg) };
+    const parent = { postMessage: (m: unknown) => posted.push(m) };
     const win = {
-      parent: parentWin,
+      parent,
       matchMedia: () => ({ matches: false, addEventListener() {} }),
-      addEventListener: (type: string, fn: (ev: unknown) => void) => {
-        const list = listeners.get(type) ?? [];
+      addEventListener: (t: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(t) ?? [];
         list.push(fn);
-        listeners.set(type, list);
+        listeners.set(t, list);
       },
     };
-    const ctx = vm.createContext({
-      window: win,
-      document,
-      requestAnimationFrame: (fn: () => void) => fn(),
-      setTimeout,
-      clearTimeout,
-    });
-    vm.runInContext(CANONICAL_DIAGRAM_BRIDGE_SCRIPT, ctx);
+    vm.runInContext(
+      BRIDGE,
+      vm.createContext({ window: win, document, requestAnimationFrame: (fn: () => void) => fn(), setTimeout, clearTimeout }),
+    );
 
     const status = root.querySelector("[data-motion-status]")!;
-    const controls = root.querySelector("[data-motion-controls]") as HTMLElement;
+    const ctrls = root.querySelector("[data-motion-controls]") as HTMLElement;
     const items = Array.from(root.querySelectorAll("[data-motion-item]"));
-    const prevBtn = controls.querySelector('[data-motion-action="prev"]') as HTMLButtonElement;
-    const nextBtn = controls.querySelector('[data-motion-action="next"]') as HTMLButtonElement;
-
-    expect(status.textContent).toBe("第 3 / 3 步");
-    expect(nextBtn.disabled).toBe(true);
-    expect(items.map((el) => el.getAttribute("data-motion-visible"))).toEqual(["true", "true", "true"]);
-
-    // Click Prev twice -> step 1/3, then Next once -> step 2/3
-    prevBtn.click();
-    prevBtn.click();
-    expect(status.textContent).toBe("第 1 / 3 步");
-    expect(items.map((el) => el.getAttribute("data-motion-visible"))).toEqual(["true", "false", "false"]);
-    nextBtn.click();
-    expect(status.textContent).toBe("第 2 / 3 步");
-    expect(items.map((el) => el.getAttribute("data-motion-visible"))).toEqual(["true", "true", "false"]);
-
-    // Live theme + locale switch via postMessage keeps current step 2/3 without reload
-    const emitMessage = (data: unknown) => {
-      for (const fn of listeners.get("message") ?? []) fn({ source: parentWin, data });
+    const vis = () => items.map((e) => e.getAttribute("data-motion-visible"));
+    const prev = ctrls.querySelector('[data-motion-action="prev"]') as HTMLButtonElement;
+    const next = ctrls.querySelector('[data-motion-action="next"]') as HTMLButtonElement;
+    const theme = (t: string, rm: boolean, locale: string) => {
+      const data = {
+        type: "kulo:diagram-theme", theme: t, reduceMotion: rm, expanded: false, locale, vars: DARK_VARS,
+      };
+      for (const fn of listeners.get("message") ?? []) fn({ source: parent, data });
     };
-    emitMessage({
-      type: "kulo:diagram-theme",
-      theme: "dark",
-      reduceMotion: false,
-      expanded: false,
-      locale: "en",
-      vars: DIAGRAM_DEFAULT_DARK_VARS,
-    });
-    expect(document.documentElement.dataset.theme).toBe("dark");
-    expect(document.documentElement.style.getPropertyValue("--d-paper")).toBe(DIAGRAM_DEFAULT_DARK_VARS["--d-paper"]);
-    expect(status.textContent).toBe("Step 2 / 3");
-    expect(prevBtn.textContent).toBe("Prev");
-    expect(items.map((el) => el.getAttribute("data-motion-visible"))).toEqual(["true", "true", "false"]);
 
-    // Reduced motion hides playback controls and renders complete static frame (all visible)
-    emitMessage({
-      type: "kulo:diagram-theme",
-      theme: "dark",
-      reduceMotion: true,
-      expanded: false,
-      locale: "zh",
-      vars: DIAGRAM_DEFAULT_DARK_VARS,
-    });
-    expect(document.documentElement.dataset.reduceMotion).toBe("true");
-    expect(controls.hidden).toBe(true);
-    expect(root.classList.contains("motion-ready")).toBe(false);
-    expect(items.map((el) => el.getAttribute("data-motion-visible"))).toEqual(["true", "true", "true"]);
+    expect([status.textContent, next.disabled, vis()]).toEqual(["第 3 / 3 步", true, ["true", "true", "true"]]);
+    prev.click();
+    prev.click();
+    expect([status.textContent, vis()]).toEqual(["第 1 / 3 步", ["true", "false", "false"]]);
+    next.click();
+    expect([status.textContent, vis()]).toEqual(["第 2 / 3 步", ["true", "true", "false"]]);
 
-    // Turning reduced motion off restores controls
-    emitMessage({
-      type: "kulo:diagram-theme",
-      theme: "light",
-      reduceMotion: false,
-      expanded: false,
-      locale: "zh",
-      vars: DIAGRAM_DEFAULT_DARK_VARS,
+    theme("dark", false, "en");
+    expect([
+      document.documentElement.dataset.theme,
+      document.documentElement.style.getPropertyValue("--d-paper"),
+      status.textContent, prev.textContent, vis(),
+    ]).toEqual(["dark", DARK_VARS["--d-paper"], "Step 2 / 3", "Prev", ["true", "true", "false"]]);
+
+    theme("dark", true, "zh");
+    expect([
+      document.documentElement.dataset.reduceMotion, ctrls.hidden,
+      root.classList.contains("motion-ready"), vis(),
+    ]).toEqual(["true", true, false, ["true", "true", "true"]]);
+
+    theme("light", false, "zh");
+    expect([ctrls.hidden, root.classList.contains("motion-ready")]).toEqual([false, true]);
+    expect(posted.some((m) => (m as { type?: string })?.type === "kulo:diagram-ready")).toBe(true);
+  });
+});
+
+describe("Hub inline diagram publication, CSP, privacy, and isolation", () => {
+  it("publishes inline diagram, isolates files, serves CSP, and hides from Settings", async () => {
+    let step = 0;
+    const f = await diagHub(() => {
+      step += 1;
+      if (step === 1) return toolTurn("kulo_skill_read", { id: "diagram-design" });
+      if (step === 2) {
+        return fauxAssistantMessage([
+          fauxText("先说结论：订单流向支付确认。"),
+          fauxToolCall("kulo_ui_diagram", {
+            title: "订单状态流转图", svg: SVG,
+            fallback_text: "订单创建 -> 支付确认（两阶段状态机摘要）",
+            caption: "主链路状态示意", motion: "none",
+          }),
+        ], { stopReason: "toolUse" });
+      }
+      return textTurn("如图所示。");
+    }, true);
+    const topic = await f.hub.createTopic("架构讨论");
+    await (await f.hub.sendUserMessage("画流转图", { topicId: topic.id })).wait(BACKGROUND_CONTEXT);
+
+    const msgs = (await f.hub.getTopicView(topic.id)).messages.filter((m) => m.role === "assistant");
+    const dMsg = msgs.find((m) => m.parts?.some((p) => "asset" in p && p.asset?.presentation === "diagram"));
+    expect(dMsg?.responseId).toBeDefined();
+    expect(msgs.filter((m) => m.responseId === dMsg!.responseId).length).toBeGreaterThanOrEqual(2);
+    const part = dMsg!.parts!.find((p) => "asset" in p && p.asset?.presentation === "diagram") as {
+      assetId: string; asset: ChatAttachment; fallbackText?: string; caption?: string;
+    };
+    expect(part.asset).toMatchObject({
+      name: "订单状态流转图.html", presentation: "diagram", diagramMotion: "none", width: 640, height: 240,
     });
-    expect(controls.hidden).toBe(false);
-    expect(root.classList.contains("motion-ready")).toBe(true);
-    expect(posted.some((m) => typeof m === "object" && m !== null && (m as { type?: string }).type === "kulo:diagram-ready")).toBe(true);
+    expect([part.fallbackText, part.caption])
+      .toEqual(["订单创建 -> 支付确认（两阶段状态机摘要）", "主链路状态示意"]);
+    expect((await f.hub.listTopicFiles(topic.id)).items.some((i) => i.asset.id === part.assetId)).toBe(false);
+    expect((await f.hub.searchConversations({ query: "两阶段状态机摘要", topicId: topic.id })).items.length)
+      .toBeGreaterThan(0);
+
+    const prev = await f.api!.get(`/api/uploads/${part.assetId}/preview`);
+    expect([prev.status, prev.headers.get("content-security-policy"), prev.text.match(/<!doctype html>/gi)?.length])
+      .toEqual([200, HTML_DIAGRAM_CSP, 1]);
+    expect(prev.text).toContain("订单创建");
+
+    const view = await f.api!.get(`/api/uploads/${part.assetId}/view`);
+    expect([view.status, view.headers.get("content-security-policy")]).toEqual([200, HTML_DIAGRAM_BROWSER_CSP]);
+    expect([view.text.includes('sandbox="allow-scripts"'), view.text.includes("allow-forms")]).toEqual([true, false]);
+
+    const spoof = await f.api!.request("POST", "/api/uploads?name=evil.html&presentation=diagram", {
+      headers: { "content-type": "text/html" },
+      binary: Buffer.from("<!doctype html><script>alert(1)</script>"),
+    });
+    expect(spoof.status).toBe(400);
+
+    const before = f.scripted!.calls.length;
+    const sCtx = {
+      module: "connections" as const, hasUnsavedChanges: false,
+      appearance: "light" as const, clientId: "diag-set",
+    };
+    f.hub.settingsAssistant.updateContext(sCtx);
+    await f.hub.settingsAssistant.send("查看设置", sCtx, "diag-set-msg");
+    await waitFor(async () =>
+      !(await f.hub.settingsAssistant.getSnapshot()).live.busy && f.scripted!.calls.length > before,
+    );
+    const sReq = f.scripted!.calls.at(-1)!.ctx;
+    expect((sReq.tools ?? []).map((t) => t.name)).not.toContain("kulo_ui_diagram");
+    const skills = sReq.messages
+      .flatMap((m) => (m.role === "system" && m.sections?.kulo_skills ? [m.sections.kulo_skills] : []))
+      .join("\n");
+    expect(skills).not.toContain("diagram-design");
+  });
+
+  it("redacts secrets, blocks malformed SVG, and adds offset=0 diagramSummary", async () => {
+    const secret = "sk-ant-api03-SUPERSECRET1234567890ABCDEF";
+    let step = 0;
+    const f = await diagHub(() => {
+      step += 1;
+      if (step === 1) return toolTurn("tool_search", { query: "kulo_ui_diagram", limit: 3 });
+      if (step === 2) {
+        return toolTurn("kulo_ui_diagram", {
+          title: "非法", svg: '<svg viewBox="0 0 400 200"><script>alert(1)</script></svg>', fallback_text: "bad",
+        });
+      }
+      if (step === 3) {
+        return toolTurn("kulo_ui_diagram", {
+          title: "脱敏图", svg: SVG.replace("订单创建", `Key ${secret}`), fallback_text: `密钥 ${secret}`,
+        });
+      }
+      return textTurn("已修正。");
+    });
+    const topic = await f.hub.createTopic("脱敏检查");
+    await (await f.hub.sendUserMessage("画图", { topicId: topic.id })).wait(BACKGROUND_CONTEXT);
+
+    const diagrams = (await f.hub.getTopicView(topic.id)).messages
+      .flatMap((m) => (m.parts ?? []).filter((p) => "asset" in p && p.asset?.presentation === "diagram"));
+    expect(diagrams).toHaveLength(1);
+    const part = diagrams[0] as { assetId: string; fallbackText?: string };
+    expect(part.fallbackText).not.toContain(secret);
+    const stored = f.hub.uploads.readUploadBytes(f.hub.uploads.getUpload(part.assetId)!).toString("utf8");
+    expect(stored).not.toContain(secret);
+
+    const up = new KuloUploadStore(useTempDir("kulo-insp-diag-"));
+    const html = `<!doctype html><html><body><h1>报告</h1>${SVG}<p>尾</p></body></html>`;
+    const att = up.saveUpload({ name: "report.html", mimeType: "text/html", bytes: Buffer.from(html, "utf8") });
+    const d0 = inspectAssetContent({ assetId: att.id, offset: 0, limit: 40 }, up).details as Record<string, unknown>;
+    expect(d0).toMatchObject({ text: html.slice(0, 40), nextOffset: 40, diagramSummary: { svgCount: 1, passed: 1 } });
+    const d1 = inspectAssetContent({ assetId: att.id, offset: 40, limit: 40 }, up).details as Record<string, unknown>;
+    expect([d1.text, d1.diagramSummary]).toEqual([html.slice(40, 80), undefined]);
   });
 });

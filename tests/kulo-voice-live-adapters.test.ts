@@ -1,364 +1,487 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID, type ContextView, type Conversation, type Harness } from "@earendil-works/pi-durable";
 import type { VoiceCallEvent } from "@kulo/protocol";
-import { openVoiceLive, probeVoiceLive, type VoiceLiveConfig } from "../packages/hub/src/voice-live-adapters.js";
+import { stubEnv } from "./helpers/temp-env.js";
+import { resolveHubConfig } from "../packages/hub/src/config.js";
+import type { KuloDurableState } from "../packages/hub/src/state.js";
+import { createVoiceContext, voiceHistory } from "../packages/hub/src/voice-context.js";
+import { openVoiceLive, probeVoiceLive, type VoiceLiveConfig, type VoiceLiveConnection } from "../packages/hub/src/voice-live-adapters.js";
 
-interface Socket {
-  url: string;
-  options: { headers: Record<string, string>; agent?: unknown };
-  readyState: number;
-  bufferedAmount: number;
-  sent: Record<string, any>[];
-  terminated: boolean;
-  open(): void;
-  receive(message: unknown): void;
-  emit(name: string, ...args: any[]): boolean;
-  terminate(): void;
-}
-const network = vi.hoisted(() => ({ sockets: [] as Socket[], finalize: true }));
+type Sock = EventEmitter & {
+  url: string, options: { headers: Record<string, string>, agent?: unknown },
+  readyState: number, bufferedAmount: number, sent: Record<string, any>[],
+  terminated: boolean, open(): void, receive(m: unknown): void, terminate(): void,
+};
+const net = vi.hoisted(() => ({ sockets: [] as Sock[], finalize: true }));
+const memory = vi.hoisted(() => ({ execute: vi.fn() }));
+
 vi.mock("ws", async () => {
-  const { EventEmitter } = await import("node:events");
-  return { default: class MockWebSocket extends EventEmitter {
-    static OPEN = 1;
-    readyState = 0;
-    bufferedAmount = 0;
-    sent: Record<string, any>[] = [];
-    terminated = false;
-    constructor(readonly url: string, readonly options: { headers: Record<string, string>; agent?: unknown }) { super(); network.sockets.push(this); }
-    open() { this.readyState = 1; this.emit("open"); }
-    receive(message: unknown) { this.emit("message", Buffer.from(typeof message === "string" ? message : JSON.stringify(message))); }
-    send(data: string, callback?: (error?: Error) => void) {
-      const message = JSON.parse(data);
-      this.sent.push(message); callback?.();
-      if (message.type === "session.close" && network.finalize) queueMicrotask(() => this.receive({ type: "session.closed" }));
-    }
-    close(code = 1000) { this.readyState = 3; this.emit("close", code, Buffer.alloc(0)); }
-    terminate() { this.terminated = true; this.readyState = 3; this.emit("close", 1006, Buffer.alloc(0)); }
-  } };
+  const { EventEmitter: EE } = await import("node:events");
+  return {
+    default: class MockWebSocket extends EE {
+      static OPEN = 1;
+      readyState = 0;
+      bufferedAmount = 0;
+      sent: Record<string, any>[] = [];
+      terminated = false;
+      constructor(readonly url: string, readonly options: { headers: Record<string, string>, agent?: unknown }) {
+        super();
+        net.sockets.push(this);
+      }
+      open() {
+        this.readyState = 1;
+        this.emit("open");
+      }
+      receive(msg: unknown) {
+        this.emit("message", Buffer.from(typeof msg === "string" ? msg : JSON.stringify(msg)));
+      }
+      send(data: string, cb?: (e?: Error) => void) {
+        const msg = JSON.parse(data);
+        this.sent.push(msg);
+        cb?.();
+        if (msg.type === "session.close" && net.finalize) queueMicrotask(() => this.receive({ type: "session.closed" }));
+      }
+      close(code = 1000) {
+        this.readyState = 3;
+        this.emit("close", code, Buffer.alloc(0));
+      }
+      terminate() {
+        this.terminated = true;
+        this.readyState = 3;
+        this.emit("close", 1006, Buffer.alloc(0));
+      }
+    },
+  };
 });
 
-const config = (provider: VoiceLiveConfig["provider"] = "openai", modelId = provider === "openai" ? "gpt-live-1" : "gemini-3.8-live"): VoiceLiveConfig => ({ provider, modelId, voice: provider === "openai" ? "marin" : "Kore", apiKey: "fixture-private-key" });
-function begin(provider: VoiceLiveConfig["provider"] = "openai", modelId?: string, extra: Partial<Parameters<typeof openVoiceLive>[0]> = {}) {
+vi.mock("../packages/hub/src/hindsight.js", async (load) => ({
+  ...(await load<typeof import("../packages/hub/src/hindsight.js")>()),
+  executeHindsightTool: memory.execute,
+}));
+
+const KEY = "fixture-private-key";
+const NO_PROXY = {
+  http_proxy: "", HTTP_PROXY: "", https_proxy: "", HTTPS_PROXY: "",
+  all_proxy: "", ALL_PROXY: "", no_proxy: "", NO_PROXY: "",
+};
+const pcm = (n: number) => Buffer.alloc(n).toString("base64");
+const cfg = (p: VoiceLiveConfig["provider"] = "openai", m = p === "openai" ? "gpt-live-1" : "gemini-3.8-live"): VoiceLiveConfig => ({
+  provider: p, modelId: m, voice: p === "openai" ? "marin" : "Kore", apiKey: KEY,
+});
+const closeConn = async (c: VoiceLiveConnection) => {
+  c.close();
+  await c.closed;
+};
+const hasAll = (text: string, parts: string[]) => {
+  for (const p of parts) expect(text).toContain(p);
+};
+const inDelta = (s: Sock, delta: string, start_ms: number, end_ms: number) =>
+  s.receive({ type: "session.input_transcript.delta", delta, start_ms, end_ms });
+const delEvt = (s: Sock, id: string, offset_ms: number) =>
+  s.receive({ type: "session.delegation.created", offset_ms, delegation: { id, target: "client", type: "delegation" } });
+const gToolCall = (id: string, request: string) => ({
+  toolCall: { functionCalls: [{ id, name: "delegate_to_kulo", args: { request } }] },
+});
+
+function begin(p: VoiceLiveConfig["provider"] = "openai", m?: string, extra: Partial<Parameters<typeof openVoiceLive>[0]> = {}) {
   const events: VoiceCallEvent[] = [];
   const delegated = vi.fn();
-  const promise = openVoiceLive({ ...config(provider, modelId), onEvent: (event) => events.push(event), onDelegate: delegated, ...extra });
-  const socket = network.sockets.at(-1)!;
-  return { promise, socket, events, delegated };
-}
-async function ready(provider: VoiceLiveConfig["provider"] = "openai", modelId?: string, extra: Partial<Parameters<typeof openVoiceLive>[0]> = {}) {
-  const started = begin(provider, modelId, extra);
-  started.socket.open();
-  started.socket.receive(provider === "openai" ? { type: "session.started", session: { id: "fixture-live" } } : { setupComplete: {} });
-  return { ...started, connection: await started.promise };
+  const promise = openVoiceLive({ ...cfg(p, m), onEvent: (e) => events.push(e), onDelegate: delegated, ...extra });
+  return { promise, socket: net.sockets.at(-1)!, events, delegated };
 }
 
-beforeEach(() => {
-  vi.useFakeTimers(); network.sockets.length = 0; network.finalize = true;
-  for (const name of ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"]) vi.stubEnv(name, "");
-});
-afterEach(() => { for (const socket of network.sockets) socket.terminate(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllEnvs(); });
+async function ready(p: VoiceLiveConfig["provider"] = "openai", m?: string, extra: Partial<Parameters<typeof openVoiceLive>[0]> = {}) {
+  const s = begin(p, m, extra);
+  s.socket.open();
+  s.socket.receive(p === "openai" ? { type: "session.started", session: { id: "live-1" } } : { setupComplete: {} });
+  return { ...s, conn: await s.promise };
+}
 
 describe("Live voice provider adapters", () => {
-  it("waits for OpenAI session.started and uses the dedicated GPT-Live protocol", async () => {
-    const { promise, socket, events } = begin("openai", undefined, { history: [{ role: "user", text: "请继续上次的报表" }, { role: "assistant", text: "正在整理" }] });
-    let resolved = false; void promise.then(() => { resolved = true; });
-    socket.open(); await Promise.resolve();
-    expect(resolved).toBe(false);
-    expect(socket.url).toBe("wss://api.openai.com/v1/live/sessions");
-    expect(socket.options.headers).toEqual({ Authorization: "Bearer fixture-private-key" });
-    expect(socket.sent[0]).toMatchObject({ type: "session.start", session: { model: "gpt-live-1", store: false, delegation: { type: "client" }, audio: { format: { type: "audio/pcm", rate: 24000 }, output: { voice: "marin" } }, input: [{ role: "user", content: [{ type: "input_text", text: "请继续上次的报表" }] }, { role: "assistant", content: [{ type: "output_text", text: "正在整理" }] }] } });
-    socket.receive({ type: "session.started", session: { id: "fixture-live" } });
-    const connection = await promise;
-    expect(connection.inputSampleRate).toBe(24000);
-    expect(events.at(-1)).toEqual({ type: "state", state: "listening" });
-    connection.close(); await connection.closed;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    net.sockets.length = 0;
+    net.finalize = true;
+    stubEnv(NO_PROXY);
+  });
+  afterEach(() => {
+    for (const s of net.sockets) s.terminate();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
-  it("uses the official projectless Vertex Key handshake without ADC or project fields", async () => {
-    const { socket, connection } = await ready("vertex", "gemini-live-2.5-flash-native-audio");
-    expect(socket.url).toBe("wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent");
-    expect(socket.options.headers).toEqual({ "x-goog-api-key": "fixture-private-key" });
-    expect(socket.sent[0]).toMatchObject({ setup: { model: "publishers/google/models/gemini-live-2.5-flash-native-audio", generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } } }, inputAudioTranscription: {}, outputAudioTranscription: {} } });
-    expect(JSON.stringify(socket.sent)).not.toMatch(/projects\/|locations\/|fixture-private-key/);
-    expect(connection.inputSampleRate).toBe(16000);
-    connection.close(); await connection.closed;
-  });
-
-  it("scopes Gemini Key to the fixed official endpoint and preserves proxy routing", async () => {
-    vi.stubEnv("HTTPS_PROXY", "http://127.0.0.1:8080");
-    const { socket, connection } = await ready("gemini");
-    expect(socket.url).toBe("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=fixture-private-key");
-    expect(socket.options.agent).toMatchObject({ proxy: new URL("http://127.0.0.1:8080") });
-    connection.sendAudio(Buffer.alloc(320).toString("base64"));
-    expect(socket.sent.at(-1)).toEqual({ realtimeInput: { audio: { data: Buffer.alloc(320).toString("base64"), mimeType: "audio/pcm;rate=16000" } } });
-    connection.close(); await connection.closed;
-  });
-
-  it("rejects malformed Key/model/audio before leaking or forwarding data", async () => {
-    await expect(openVoiceLive({ ...config(), apiKey: "key\r\ninjected", onEvent: vi.fn(), onDelegate: vi.fn() })).rejects.toMatchObject({ code: "voice_live_missing_credential" });
-    await expect(openVoiceLive({ ...config(), modelId: "gpt-live-1?key=elsewhere", onEvent: vi.fn(), onDelegate: vi.fn() })).rejects.toMatchObject({ code: "voice_live_invalid_model" });
-    expect(network.sockets).toHaveLength(0);
-    const { connection, socket } = await ready();
-    const sent = socket.sent.length;
-    expect(() => connection.sendAudio("not base64!")).toThrow("实时音频格式无效");
-    expect(() => connection.sendAudio(Buffer.alloc(3).toString("base64"))).toThrow("完整的 PCM16");
-    expect(socket.sent).toHaveLength(sent);
-    connection.close(); await connection.closed;
-  });
-
-  it("handles actual PCM output, interruption, and cumulative transcript groups", async () => {
-    const { socket, events, connection } = await ready();
-    socket.receive({ type: "session.output_audio.delta", delta: Buffer.alloc(2400).toString("base64") });
-    socket.receive({ type: "session.input_transcript.delta", delta: "请搜索", start_ms: 1000, end_ms: 1300 });
-    socket.receive({ type: "session.output_transcript.delta", delta: "好的", start_ms: 1250, end_ms: 1400 });
-    socket.receive({ type: "session.input_transcript.delta", delta: "并生成报表", start_ms: 1300, end_ms: 1800 });
-    expect(events).toContainEqual({ type: "interrupted" });
-    expect(events.find((event) => event.type === "audio")).toMatchObject({ sampleRate: 24000 });
-    const user = events.filter((event) => event.type === "transcript" && event.role === "user");
-    expect(user).toHaveLength(2);
-    expect(user[1]).toMatchObject({ id: (user[0] as { id: string }).id, text: "请搜索并生成报表", final: false });
-    connection.close(); await connection.closed;
-    expect(events).toContainEqual(expect.objectContaining({ type: "transcript", role: "user", text: "请搜索并生成报表", final: true }));
-  });
-
-  it("correlates OpenAI client delegations, deduplicates delivery and sends bounded results", async () => {
-    const { socket, delegated, connection } = await ready();
-    const event = { type: "session.delegation.created", offset_ms: 1000, delegation: { id: "del_1", target: "client", type: "delegation" } };
-    socket.receive(event);
-    socket.receive({ type: "session.input_transcript.delta", delta: "搜索资料并生成报表", start_ms: 0, end_ms: 1000 });
-    socket.receive(event);
-    await vi.advanceTimersByTimeAsync(150);
-    expect(delegated).toHaveBeenCalledExactlyOnceWith({ id: "del_1", text: "搜索资料并生成报表" });
-    connection.sendTaskResult("del_1", "正在执行", false);
-    expect(socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "del_1", content: "正在执行" });
-    const text = "报表已生成。".repeat(100);
-    const before = socket.sent.length;
-    connection.sendTaskResult("del_1", text);
-    const results = socket.sent.slice(before);
-    expect(results.length).toBeGreaterThan(1);
-    expect(results.every((result) => result.type === "session.commentary.append" && result.delegation_id === "del_1" && Buffer.byteLength(result.content) <= 450)).toBe(true);
-    expect(results.map((result) => result.content).join("")).toBe(text);
-    expect(() => connection.sendTaskResult("unknown", "结果")).toThrow("任务标识无效");
-    connection.close(); await connection.closed;
-  });
-
-  it("sends independent task notifications without attributing them to the latest delegation", async () => {
-    const { socket, connection } = await ready();
-    connection.sendNotification("工单 ticket_A 的报表已生成。", true);
-    expect(socket.sent.at(-1)).toMatchObject({ type: "session.commentary.append", delegation_id: null, content: "工单 ticket_A 的报表已生成。" });
-    connection.sendContext("工单 ticket_B 仍在执行。");
-    expect(socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: null });
-    connection.close(); await connection.closed;
-  });
-
-  it("uses the delegation timeline instead of a newer user utterance received during dispatch delay", async () => {
-    const { socket, connection, delegated } = await ready();
-    socket.receive({ type: "session.input_transcript.delta", delta: "搜索产品 A", start_ms: 100, end_ms: 900 });
-    socket.receive({ type: "session.delegation.created", offset_ms: 1000, delegation: { id: "del_A", target: "client" } });
-    socket.receive({ type: "session.input_transcript.delta", delta: "另外写产品 B 的报告", start_ms: 1100, end_ms: 1900 });
-    await vi.advanceTimersByTimeAsync(150);
-    expect(delegated).toHaveBeenNthCalledWith(1, { id: "del_A", text: "搜索产品 A" });
-    socket.receive({ type: "session.delegation.created", offset_ms: 2000, delegation: { id: "del_B", target: "client" } });
-    await vi.advanceTimersByTimeAsync(150);
-    expect(delegated).toHaveBeenNthCalledWith(2, { id: "del_B", text: "另外写产品 B 的报告" });
-    connection.close(); await connection.closed;
-  });
-
-  it("uses nonblocking Gemini function responses and preserves task identity", async () => {
-    const { socket, connection, delegated } = await ready("gemini");
-    expect(socket.sent[0]!.setup.tools[0].functionDeclarations[0]).toMatchObject({ name: "delegate_to_kulo", behavior: "NON_BLOCKING" });
-    const request = { toolCall: { functionCalls: [{ id: "fc_1", name: "delegate_to_kulo", args: { request: "请用另一个模型生成报表" } }] } };
-    socket.receive(request); socket.receive(request); await Promise.resolve();
-    expect(delegated).toHaveBeenCalledExactlyOnceWith({ id: "fc_1", text: "请用另一个模型生成报表" });
-    connection.sendTaskResult("fc_1", "已建立工单 ticket_1", false);
-    expect(socket.sent.at(-1)).toMatchObject({ toolResponse: { functionResponses: [{ id: "fc_1", name: "delegate_to_kulo", response: { output: "已建立工单 ticket_1", status: "running" }, scheduling: "SILENT", willContinue: true }] } });
-    connection.sendTaskResult("fc_1", "报表已经生成", true);
-    expect(socket.sent.at(-1)).toMatchObject({ toolResponse: { functionResponses: [{ id: "fc_1", scheduling: "WHEN_IDLE", willContinue: false }] } });
-    connection.close(); await connection.closed;
-  });
-
-  it("uses nonblocking Gemini function responses for gemini-4-live and tolerates spaced PCM mime types", async () => {
-    const { socket, connection, delegated, events } = await ready("gemini", "gemini-4-live");
-    expect(socket.sent[0]!.setup).toMatchObject({
-      model: "models/gemini-4-live",
-      tools: [{ functionDeclarations: [{ name: "delegate_to_kulo", behavior: "NON_BLOCKING" }] }],
-    });
-    socket.receive({
-      serverContent: {
-        modelTurn: {
-          parts: [
-            { thought: true, text: "internal reasoning" },
-            { inlineData: { mimeType: "audio/pcm; rate=24000", data: Buffer.alloc(640).toString("base64") } },
-          ],
-        },
+  it("handshakes OpenAI GPT-Live, projectless Vertex Key, and proxied Gemini", async () => {
+    const oa = begin("openai", undefined, { history: [{ role: "user", text: "继续报表" }, { role: "assistant", text: "整理中" }] });
+    let resolved = false;
+    void oa.promise.then(() => (resolved = true));
+    oa.socket.open();
+    await Promise.resolve();
+    expect([resolved, oa.socket.url, oa.socket.options.headers]).toEqual([
+      false, "wss://api.openai.com/v1/live/sessions", { Authorization: `Bearer ${KEY}` },
+    ]);
+    expect(oa.socket.sent[0]).toMatchObject({
+      type: "session.start",
+      session: {
+        model: "gpt-live-1", store: false, delegation: { type: "client" },
+        audio: { format: { type: "audio/pcm", rate: 24000 }, output: { voice: "marin" } },
+        input: [{ role: "user", content: [{ type: "input_text", text: "继续报表" }] }, { role: "assistant", content: [{ type: "output_text", text: "整理中" }] }],
       },
     });
-    expect(events).toContainEqual(expect.objectContaining({ type: "audio", sampleRate: 24000 }));
-    socket.receive({ toolCall: { functionCalls: [{ id: "fc_g4", name: "delegate_to_kulo", args: { request: "查询今天日程" } }] } });
-    await Promise.resolve();
-    expect(delegated).toHaveBeenCalledExactlyOnceWith({ id: "fc_g4", text: "查询今天日程" });
-    connection.sendTaskResult("fc_g4", "正在查询", false);
-    expect(socket.sent.at(-1)).toMatchObject({
-      toolResponse: { functionResponses: [{ id: "fc_g4", scheduling: "SILENT", willContinue: true }] },
+    oa.socket.receive({ type: "session.started", session: { id: "live-1" } });
+    const oaConn = await oa.promise;
+    expect([oaConn.inputSampleRate, oa.events.at(-1)]).toEqual([24000, { type: "state", state: "listening" }]);
+    await closeConn(oaConn);
+
+    const vx = await ready("vertex", "gemini-live-2.5-flash-native-audio");
+    expect([vx.socket.url, vx.socket.options.headers, vx.conn.inputSampleRate]).toEqual([
+      "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent",
+      { "x-goog-api-key": KEY }, 16000,
+    ]);
+    expect(vx.socket.sent[0]).toMatchObject({
+      setup: {
+        model: "publishers/google/models/gemini-live-2.5-flash-native-audio",
+        generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } } },
+        inputAudioTranscription: {}, outputAudioTranscription: {},
+      },
     });
-    connection.sendTaskResult("fc_g4", "今天下午两点开会", true);
-    expect(socket.sent.at(-1)).toMatchObject({
-      toolResponse: { functionResponses: [{ id: "fc_g4", scheduling: "WHEN_IDLE", willContinue: false }] },
-    });
-    connection.close();
-    await connection.closed;
+    expect(JSON.stringify(vx.socket.sent)).not.toMatch(/projects\/|locations\/|fixture-private-key/);
+    await closeConn(vx.conn);
+
+    stubEnv({ HTTPS_PROXY: "http://127.0.0.1:8080" });
+    const gm = await ready("gemini");
+    expect(gm.socket.url).toBe(`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${KEY}`);
+    expect(gm.socket.options.agent).toMatchObject({ proxy: new URL("http://127.0.0.1:8080") });
+    gm.conn.sendAudio(pcm(320));
+    expect(gm.socket.sent.at(-1)).toEqual({ realtimeInput: { audio: { data: pcm(320), mimeType: "audio/pcm;rate=16000" } } });
+    await closeConn(gm.conn);
   });
 
-  it("releases synchronous tools promptly and does not cancel Kulo tasks on interruption", async () => {
-    const { socket, delegated, connection, events } = await ready("gemini", "gemini-3.1-flash-live-preview");
-    expect(socket.sent[0]!.setup.tools[0].functionDeclarations[0]).not.toHaveProperty("behavior");
-    socket.receive({ toolCall: { functionCalls: [{ id: "fc_sync", name: "delegate_to_kulo", args: { request: "生成报表" } }] } });
-    await Promise.resolve(); connection.sendTaskResult("fc_sync", "任务已建立", false);
-    expect(socket.sent.at(-1)).toMatchObject({ toolResponse: { functionResponses: [{ response: { status: "running" } }] } });
-    expect(socket.sent.at(-1)!.toolResponse.functionResponses[0]).not.toHaveProperty("willContinue");
-    socket.receive({ toolCallCancellation: { ids: ["fc_sync"] }, serverContent: { interrupted: true } });
-    connection.sendTaskResult("fc_sync", "报表已完成", true);
-    expect(socket.sent.at(-1)).toMatchObject({ clientContent: { turnComplete: true } });
-    expect(delegated).toHaveBeenCalledTimes(1);
+  it("validates inputs and handles OpenAI audio, transcripts, delegations, and notifications", async () => {
+    await expect(openVoiceLive({ ...cfg(), apiKey: "k\r\nx", onEvent: vi.fn(), onDelegate: vi.fn() })).rejects.toMatchObject({ code: "voice_live_missing_credential" });
+    await expect(openVoiceLive({ ...cfg(), modelId: "gpt-live-1?key=x", onEvent: vi.fn(), onDelegate: vi.fn() })).rejects.toMatchObject({ code: "voice_live_invalid_model" });
+    expect(net.sockets).toHaveLength(0);
+
+    const { socket, events, conn, delegated } = await ready();
+    const n0 = socket.sent.length;
+    expect(() => conn.sendAudio("not base64!")).toThrow("实时音频格式无效");
+    expect(() => conn.sendAudio(pcm(3))).toThrow("完整的 PCM16");
+    expect(socket.sent).toHaveLength(n0);
+
+    socket.receive({ type: "session.output_audio.delta", delta: pcm(2400) });
+    inDelta(socket, "请搜索", 1000, 1300);
+    socket.receive({ type: "session.output_transcript.delta", delta: "好的", start_ms: 1250, end_ms: 1400 });
+    inDelta(socket, "并生成报表", 1300, 1800);
     expect(events).toContainEqual({ type: "interrupted" });
-    connection.close(); await connection.closed;
+    expect(events.find((e) => e.type === "audio")).toMatchObject({ sampleRate: 24000 });
+    const user = events.filter((e) => e.type === "transcript" && e.role === "user");
+    expect([user.length, user[1]]).toEqual([2, expect.objectContaining({ id: (user[0] as { id: string }).id, text: "请搜索并生成报表", final: false })]);
+
+    delEvt(socket, "del_1", 1800);
+    delEvt(socket, "del_1", 1800);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(delegated).toHaveBeenCalledExactlyOnceWith({ id: "del_1", text: "请搜索并生成报表" });
+    conn.sendTaskResult("del_1", "执行中", false);
+    expect(socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "del_1", content: "执行中" });
+    const big = "报表已生成。".repeat(100);
+    const b0 = socket.sent.length;
+    conn.sendTaskResult("del_1", big);
+    const chunks = socket.sent.slice(b0);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((c) => c.type === "session.commentary.append" && c.delegation_id === "del_1" && Buffer.byteLength(c.content) <= 450)).toBe(true);
+    expect(chunks.map((c) => c.content).join("")).toBe(big);
+    expect(() => conn.sendTaskResult("unknown", "结果")).toThrow("任务标识无效");
+    conn.sendNotification("工单 A 完成。", true);
+    expect(socket.sent.at(-1)).toMatchObject({ type: "session.commentary.append", delegation_id: null, content: "工单 A 完成。" });
+    conn.sendContext("工单 B 执行中。");
+    expect(socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: null });
+    await closeConn(conn);
+    expect(events).toContainEqual(expect.objectContaining({ type: "transcript", role: "user", text: "请搜索并生成报表", final: true }));
+
+    const t = await ready();
+    inDelta(t.socket, "产品 A", 100, 900);
+    delEvt(t.socket, "del_A", 1000);
+    inDelta(t.socket, "报告 B", 1100, 1900);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(t.delegated).toHaveBeenNthCalledWith(1, { id: "del_A", text: "产品 A" });
+    delEvt(t.socket, "del_B", 2000);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(t.delegated).toHaveBeenNthCalledWith(2, { id: "del_B", text: "报告 B" });
+    await closeConn(t.conn);
   });
 
-  it("finalizes Gemini turn transcripts and does not expose a Vertex Key in errors", async () => {
-    const { socket, connection, events } = await ready("vertex");
-    socket.receive({ serverContent: { inputTranscription: { text: "你好" }, outputTranscription: { text: "我在" }, turnComplete: true } });
-    expect(events).toContainEqual(expect.objectContaining({ type: "transcript", role: "user", text: "你好", final: true }));
-    socket.receive({ error: { code: 403, message: "Permission denied for fixture-private-key at https://aiplatform.googleapis.com?key=fixture-private-key" } });
-    expect(events).toContainEqual({ type: "error", code: "voice_live_auth_failed", message: "语音服务拒绝了 API Key 或当前模型权限。" });
-    expect(JSON.stringify(events)).not.toContain("fixture-private-key");
-    await connection.closed;
-  });
-
-  it("resumes Gemini after GoAway using the same account and server resumption handle", async () => {
-    const { socket, connection, events } = await ready("gemini");
-    socket.receive({ sessionResumptionUpdate: { resumable: true, newHandle: "fixture-resumption" } });
-    socket.receive({ goAway: { timeLeft: "10s" } });
-    expect(events).toContainEqual({ type: "state", state: "reconnecting" });
-    const replacement = network.sockets.at(-1)!;
-    expect(replacement).not.toBe(socket);
-    connection.sendNotification("工单 ticket_A 的报表已完成。", true);
-    replacement.open();
-    expect(replacement.sent[0]).toMatchObject({ setup: { sessionResumption: { handle: "fixture-resumption" } } });
-    expect(replacement.sent).toHaveLength(1);
-    replacement.receive({ setupComplete: {} });
-    expect(replacement.sent.at(-1)).toMatchObject({ clientContent: { turns: [{ parts: [{ text: "[Kulo task update]\n工单 ticket_A 的报表已完成。" }] }], turnComplete: true } });
-    expect(events.at(-1)).toEqual({ type: "state", state: "listening" });
-    connection.close(); await connection.closed;
-  });
-
-  it("clears the transport on failed startup, cancellation, malformed response and backpressure", async () => {
-    const controller = new AbortController();
-    const aborted = begin("openai", undefined, { signal: controller.signal });
-    const assertion = expect(aborted.promise).rejects.toMatchObject({ code: "voice_live_cancelled" });
-    controller.abort(); await assertion;
-    expect(aborted.socket.terminated).toBe(true);
-    const invalid = begin("gemini");
-    const rejected = expect(invalid.promise).rejects.toMatchObject({ code: "voice_live_invalid_response" });
-    invalid.socket.open(); invalid.socket.receive("not JSON"); await rejected;
-    const { socket, connection, events } = await ready();
-    socket.bufferedAmount = 1024 * 1024 + 1;
-    connection.sendAudio(Buffer.alloc(32).toString("base64"));
-    expect(events).toContainEqual(expect.objectContaining({ type: "error", code: "voice_live_backpressure" }));
-    await connection.closed;
-  });
-
-  it("probes the actual startup handshake then closes without sending audio", async () => {
-    const promise = probeVoiceLive(config("vertex"));
-    const socket = network.sockets.at(-1)!;
-    socket.open(); socket.receive({ setupComplete: {} });
-    await promise;
-    expect(socket.readyState).toBe(3);
-    expect(socket.sent).toHaveLength(1);
-    expect(socket.sent[0]).toHaveProperty("setup");
-  });
-
-  it("does not accept a WebSocket upgrade alone as a successful Live probe", async () => {
-    const promise = probeVoiceLive(config("vertex"), { timeoutMs: 100 });
-    const assertion = expect(promise).rejects.toMatchObject({ code: "voice_live_timeout" });
-    const socket = network.sockets.at(-1)!; socket.open();
-    await vi.advanceTimersByTimeAsync(101); await assertion;
-    expect(socket.terminated).toBe(true);
-  });
-
-  it("categorizes a real HTTP Vertex Key rejection without exposing the provider error body", async () => {
-    const { socket, promise, events } = begin("vertex");
-    const rejected = expect(promise).rejects.toMatchObject({ code: "voice_vertex_key_unsupported", httpStatus: 400 });
-    const response = Object.assign(new EventEmitter(), { statusCode: 400, resume: vi.fn() });
-    socket.emit("unexpected-response", {}, response);
-    response.emit("data", Buffer.from(JSON.stringify({ error: { message: "API keys are not supported by this API: fixture-private-key" } })));
-    response.emit("end"); await rejected;
-    expect(JSON.stringify(events)).not.toContain("fixture-private-key");
-    expect(response.resume).toHaveBeenCalled();
-    expect(socket.terminated).toBe(true);
-  });
-
-  it("rejects a terminal session event received before startup rather than leaving a probe pending", async () => {
-    const { socket, promise } = begin();
-    const rejected = expect(promise).rejects.toMatchObject({ code: "voice_live_startup_closed" });
-    socket.open();
-    socket.receive({ type: "session.closed" });
-    await rejected;
-    expect(socket.terminated).toBe(true);
-  });
-
-  it("caps OpenAI startup input and instructions safely below GPT-Live token limits without splitting surrogates", async () => {
-    const hugeHistory = Array.from({ length: 24 }, (_, index) => ({
-      role: (index % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
-      text: `turn-${index}: ${"中文会话历史😀".repeat(400)}`,
-    }));
-    const hugeInstructions = `系统人设：${"规则说明😀".repeat(2500)}`;
-    const { promise, socket } = begin("openai", "gpt-live-1.1", {
-      instructions: hugeInstructions,
-      history: [...hugeHistory, { role: "user", text: "   " }],
+  it.each([
+    ["gemini-3.8-live", "fc_1", "生成报表", false],
+    ["gemini-4-live", "fc_g4", "查询日程", true],
+  ] as const)("uses nonblocking Gemini responses for %s", async (model, id, text, checkAudio) => {
+    const { socket, conn, delegated, events } = await ready("gemini", model);
+    expect(socket.sent[0]!.setup).toMatchObject({
+      model: `models/${model}`,
+      tools: [{ functionDeclarations: [{ name: "delegate_to_kulo", behavior: "NON_BLOCKING" }] }],
     });
-    socket.open();
-    const start = socket.sent[0]!;
-    expect(start.type).toBe("session.start");
-    const seeded = start.session.input as Array<{ role: string; content: Array<{ type: string; text: string }> }>;
-    expect(seeded.length).toBeGreaterThan(0);
-    expect(seeded.length).toBeLessThan(24);
-    expect(seeded.at(-1)?.content[0]?.text).toMatch(/^turn-23:/);
-    // Conservative byte check ensures rendered tokens stay well below OpenAI's 8,192-token session.input cap.
-    const seededBytes = seeded.reduce((sum, item) => sum + Buffer.byteLength(item.content[0]!.text), 0);
-    expect(seededBytes).toBeLessThan(18 * 1024);
-    expect(start.session.instructions).toContain("Delegation policy:");
-    expect(start.session.instructions).toContain("Delegate to the backend when:");
-    expect(start.session.instructions).not.toContain("<|SpawnThinking|>");
-    expect(Buffer.byteLength(start.session.instructions as string)).toBeLessThan(28 * 1024);
-    // Ensure code-point-safe truncation never produces lone UTF-16 surrogates.
-    const serialized = JSON.stringify(start);
-    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(serialized)).toBe(false);
-    socket.receive({ type: "session.started", session: { id: "fixture-live-bounded" } });
-    const connection = await promise;
-    connection.close();
-    await connection.closed;
+    if (checkAudio) {
+      socket.receive({
+        serverContent: { modelTurn: { parts: [{ thought: true, text: "reasoning" }, { inlineData: { mimeType: "audio/pcm; rate=24000", data: pcm(640) } }] } },
+      });
+      expect(events).toContainEqual(expect.objectContaining({ type: "audio", sampleRate: 24000 }));
+    }
+    const call = gToolCall(id, text);
+    socket.receive(call);
+    socket.receive(call);
+    await Promise.resolve();
+    expect(delegated).toHaveBeenCalledExactlyOnceWith({ id, text });
+    conn.sendTaskResult(id, "执行中", false);
+    expect(socket.sent.at(-1)).toMatchObject({
+      toolResponse: { functionResponses: [{ id, name: "delegate_to_kulo", response: { output: "执行中", status: "running" }, scheduling: "SILENT", willContinue: true }] },
+    });
+    conn.sendTaskResult(id, "完成", true);
+    expect(socket.sent.at(-1)).toMatchObject({ toolResponse: { functionResponses: [{ id, scheduling: "WHEN_IDLE", willContinue: false }] } });
+    await closeConn(conn);
   });
 
-  it("categorizes upstream context-limit rejections and redacts secrets in diagnostic logs", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    try {
-      const { socket, promise } = begin("openai", "gpt-live-1.1");
-      const rejected = expect(promise).rejects.toMatchObject({ code: "voice_live_context_too_large" });
-      socket.open();
-      socket.receive({
-        type: "error",
-        error: {
-          type: "invalid_request_error",
-          code: "invalid_value",
-          param: "session.input",
-          message: "Initial input exceeds the maximum limit of 8192 tokens for fixture-private-key",
-        },
-      });
-      await rejected;
+  it("handles sync Gemini 3.1 interruption, Vertex 403 redaction, and GoAway resumption", async () => {
+    const s = await ready("gemini", "gemini-3.1-flash-live-preview");
+    expect(s.socket.sent[0]!.setup.tools[0].functionDeclarations[0]).not.toHaveProperty("behavior");
+    s.socket.receive(gToolCall("fc_sync", "生成报表"));
+    await Promise.resolve();
+    s.conn.sendTaskResult("fc_sync", "已建立", false);
+    expect(s.socket.sent.at(-1)).toMatchObject({ toolResponse: { functionResponses: [{ response: { status: "running" } }] } });
+    expect(s.socket.sent.at(-1)!.toolResponse.functionResponses[0]).not.toHaveProperty("willContinue");
+    s.socket.receive({ toolCallCancellation: { ids: ["fc_sync"] }, serverContent: { interrupted: true } });
+    s.conn.sendTaskResult("fc_sync", "已完成", true);
+    expect(s.socket.sent.at(-1)).toMatchObject({ clientContent: { turnComplete: true } });
+    expect([s.delegated.mock.calls.length, s.events]).toEqual([1, expect.arrayContaining([{ type: "interrupted" }])]);
+    await closeConn(s.conn);
+
+    const vx = await ready("vertex");
+    vx.socket.receive({ serverContent: { inputTranscription: { text: "你好" }, outputTranscription: { text: "我在" }, turnComplete: true } });
+    expect(vx.events).toContainEqual(expect.objectContaining({ type: "transcript", role: "user", text: "你好", final: true }));
+    vx.socket.receive({ error: { code: 403, message: `Denied ${KEY} https://aiplatform.googleapis.com?key=${KEY}` } });
+    expect(vx.events).toContainEqual({ type: "error", code: "voice_live_auth_failed", message: "语音服务拒绝了 API Key 或当前模型权限。" });
+    expect(JSON.stringify(vx.events)).not.toContain(KEY);
+    await vx.conn.closed;
+
+    const go = await ready("gemini");
+    go.socket.receive({ sessionResumptionUpdate: { resumable: true, newHandle: "res-1" } });
+    go.socket.receive({ goAway: { timeLeft: "10s" } });
+    expect(go.events).toContainEqual({ type: "state", state: "reconnecting" });
+    const next = net.sockets.at(-1)!;
+    expect(next).not.toBe(go.socket);
+    go.conn.sendNotification("报表完成。", true);
+    next.open();
+    expect([next.sent.length, next.sent[0]]).toEqual([1, expect.objectContaining({ setup: expect.objectContaining({ sessionResumption: { handle: "res-1" } }) })]);
+    next.receive({ setupComplete: {} });
+    expect(next.sent.at(-1)).toMatchObject({ clientContent: { turns: [{ parts: [{ text: "[Kulo task update]\n报表完成。" }] }], turnComplete: true } });
+    expect(go.events.at(-1)).toEqual({ type: "state", state: "listening" });
+    await closeConn(go.conn);
+  });
+
+  it.each([
+    ["abort", { code: "voice_live_cancelled" }, async () => {
+      const ctl = new AbortController();
+      const s = begin("openai", undefined, { signal: ctl.signal });
+      const err = expect(s.promise).rejects.toMatchObject({ code: "voice_live_cancelled" });
+      ctl.abort();
+      await err;
+      expect(s.socket.terminated).toBe(true);
+    }],
+    ["invalid JSON", { code: "voice_live_invalid_response" }, async () => {
+      const s = begin("gemini");
+      const err = expect(s.promise).rejects.toMatchObject({ code: "voice_live_invalid_response" });
+      s.socket.open();
+      s.socket.receive("not JSON");
+      await err;
+    }],
+    ["pre-start close", { code: "voice_live_startup_closed" }, async () => {
+      const s = begin();
+      const err = expect(s.promise).rejects.toMatchObject({ code: "voice_live_startup_closed" });
+      s.socket.open();
+      s.socket.receive({ type: "session.closed" });
+      await err;
+      expect(s.socket.terminated).toBe(true);
+    }],
+    ["probe timeout", { code: "voice_live_timeout" }, async () => {
+      const err = expect(probeVoiceLive(cfg("vertex"), { timeoutMs: 100 })).rejects.toMatchObject({ code: "voice_live_timeout" });
+      const sock = net.sockets.at(-1)!;
+      sock.open();
+      await vi.advanceTimersByTimeAsync(101);
+      await err;
+      expect(sock.terminated).toBe(true);
+    }],
+    ["vertex HTTP 400", { code: "voice_vertex_key_unsupported" }, async () => {
+      const s = begin("vertex");
+      const err = expect(s.promise).rejects.toMatchObject({ code: "voice_vertex_key_unsupported", httpStatus: 400 });
+      const res = Object.assign(new EventEmitter(), { statusCode: 400, resume: vi.fn() });
+      s.socket.emit("unexpected-response", {}, res);
+      res.emit("data", Buffer.from(JSON.stringify({ error: { message: `API keys unsupported: ${KEY}` } })));
+      res.emit("end");
+      await err;
+      expect(JSON.stringify(s.events)).not.toContain(KEY);
+      expect([res.resume.mock.calls.length, s.socket.terminated]).toEqual([1, true]);
+    }],
+    ["context limit", { code: "voice_live_context_too_large" }, async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const s = begin("openai", "gpt-live-1.1");
+      const err = expect(s.promise).rejects.toMatchObject({ code: "voice_live_context_too_large" });
+      s.socket.open();
+      s.socket.receive({ type: "error", error: { type: "invalid_request_error", code: "invalid_value", param: "session.input", message: `Exceeds 8192 tokens for ${KEY}` } });
+      await err;
       expect(warn).toHaveBeenCalled();
-      expect(warn.mock.calls.map((call) => call.join(" ")).join("\n")).not.toContain("fixture-private-key");
-    } finally {
-      warn.mockRestore();
-    }
+      expect(warn.mock.calls.map((c) => c.join(" ")).join("\n")).not.toContain(KEY);
+    }],
+  ])("handles startup error: %s", async (_label, _expected, run) => {
+    await run();
+  });
+
+  it("handles backpressure, probe success, and surrogate-safe OpenAI startup caps", async () => {
+    const bp = await ready();
+    bp.socket.bufferedAmount = 1024 * 1024 + 1;
+    bp.conn.sendAudio(pcm(32));
+    expect(bp.events).toContainEqual(expect.objectContaining({ type: "error", code: "voice_live_backpressure" }));
+    await bp.conn.closed;
+
+    const pOk = probeVoiceLive(cfg("vertex"));
+    const pSock = net.sockets.at(-1)!;
+    pSock.open();
+    pSock.receive({ setupComplete: {} });
+    await pOk;
+    expect([pSock.readyState, pSock.sent.length, "setup" in pSock.sent[0]!]).toEqual([3, 1, true]);
+
+    const hist = Array.from({ length: 24 }, (_, i) => ({
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      text: `turn-${i}: ${"中文会话😀".repeat(400)}`,
+    }));
+    const cap = begin("openai", "gpt-live-1.1", { instructions: `人设：${"规则😀".repeat(2500)}`, history: [...hist, { role: "user", text: "  " }] });
+    cap.socket.open();
+    const start = cap.socket.sent[0]!;
+    const seeded = start.session.input as Array<{ content: Array<{ text: string }> }>;
+    expect(seeded.length > 0 && seeded.length < 24).toBe(true);
+    expect(seeded.at(-1)?.content[0]?.text).toMatch(/^turn-23:/);
+    expect(seeded.reduce((n, x) => n + Buffer.byteLength(x.content[0]!.text), 0)).toBeLessThan(18 * 1024);
+    hasAll(start.session.instructions, ["Delegation policy:", "Delegate to the backend when:"]);
+    expect(start.session.instructions).not.toContain("<|SpawnThinking|>");
+    expect(Buffer.byteLength(start.session.instructions)).toBeLessThan(28 * 1024);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(JSON.stringify(start))).toBe(false);
+    cap.socket.receive({ type: "session.started", session: { id: "bounded" } });
+    await closeConn(await cap.promise);
+  });
+});
+
+function cv(items: Array<{ kind?: string, role?: "user" | "assistant", text: string, speaker?: "user" | "assistant" }>): ContextView {
+  return {
+    entries: items.map((x, i) => ({ id: i + 1, kind: x.kind ?? "pi.user", data: { callId: "prev", role: x.speaker, text: x.text, createdAt: 1 } })),
+    contributions: items.map((x) => [{ role: x.role ?? "user", content: x.text, timestamp: 1 }]),
+    messages: [],
+  } as unknown as ContextView;
+}
+
+function ctxFx(o: { enabled?: boolean, privateOnly?: boolean, project?: boolean, oversized?: boolean } = {}) {
+  const render = vi.fn(async () => "后端 Router 规则");
+  const sections = [
+    { key: "kulo_orchestrator", render },
+    { key: "kulo_identity", render: vi.fn(async () => `身份：Kulo${o.oversized ? "身😀".repeat(20000) : ""}`) },
+    { key: "kulo_relationship", render: vi.fn(async () => `用户小林${o.oversized ? "关😀".repeat(20000) : ""}`) },
+    { key: "kulo_recent_work", render: vi.fn(async () => "项目：灯光改造") },
+  ];
+  const cid = o.project ? 77 : ROOT_CONVERSATION_ID;
+  const conversation = {
+    id: cid, agent: vi.fn(async () => ({ sections })),
+    context: vi.fn(async () => cv([{ text: "普通历史" }, { kind: "kulo.voice.transcript", text: "口头偏好", speaker: "user" }])),
+  } as unknown as Conversation;
+  const state = {
+    conversationToTicket: {}, conversationToSubagent: {}, conversationToTopic: { [cid]: "t1" },
+    topics: { t1: { id: "t1", conversationId: cid, ...(o.project ? { projectId: "lighting-project" } : {}) } }, tickets: {},
+  } as unknown as KuloDurableState;
+  const settings = resolveHubConfig({ memory: { enabled: Boolean(o.enabled), ...(o.privateOnly ? { accessMode: "private-only" } : {}) } });
+  return {
+    render,
+    options: { conversation, harness: {} as Harness, state, memory: settings.memory, agentName: "Kulo", redact: (t: string) => t.replaceAll("sensitive-canary", "[redacted]") },
+  };
+}
+
+describe("Live conversational context and hidden speech history", () => {
+  beforeEach(() => {
+    memory.execute.mockReset();
+    memory.execute.mockResolvedValue({ text: JSON.stringify({ results: [{ text: "偏好暖色灯光。" }] }) });
+  });
+
+  it("reuses persona without Router tools, scopes memory recall, handles failures, and bounds redaction", async () => {
+    const off = ctxFx();
+    const r0 = await createVoiceContext(off.options, BACKGROUND_CONTEXT);
+    hasAll(r0.instructions, ["身份：Kulo", "用户小林", "项目：灯光改造", "Long-term memory (Hindsight) is currently disabled"]);
+    expect([off.render.mock.calls.length, memory.execute.mock.calls.length]).toEqual([0, 0]);
+    expect(r0.instructions).not.toContain("后端 Router 规则");
+    expect([r0.history.at(-1), r0.messageIds]).toEqual([{ role: "user", text: "口头偏好" }, [1, 2]]);
+
+    const proj = await createVoiceContext(ctxFx({ enabled: true, project: true }).options, BACKGROUND_CONTEXT);
+    expect(memory.execute).toHaveBeenCalledTimes(2);
+    expect(memory.execute).toHaveBeenCalledWith(expect.objectContaining({
+      bank: "private", toolName: "hindsight_recall",
+      caller: expect.objectContaining({ role: "router", conversationId: "77", projectId: "lighting-project" }),
+      args: expect.objectContaining({ scope: "global" }),
+    }));
+    expect(memory.execute).toHaveBeenCalledWith(expect.objectContaining({
+      bank: "shared", toolName: "hindsight_recall",
+      caller: expect.objectContaining({ role: "router", projectId: "lighting-project" }),
+      args: expect.objectContaining({ scope: "project" }), signal: expect.any(AbortSignal),
+    }));
+    hasAll(proj.instructions, ["偏好暖色灯光", "Keep private Identity Agreement, Working Relationship, and personal memory out of delegated Worker tasks"]);
+
+    memory.execute.mockClear();
+    await createVoiceContext(ctxFx({ enabled: true, privateOnly: true }).options, BACKGROUND_CONTEXT);
+    expect(memory.execute).toHaveBeenCalledOnce();
+    expect(memory.execute.mock.calls[0]![0]).toMatchObject({ bank: "private", caller: { role: "router" } });
+
+    memory.execute.mockResolvedValue({ isError: true, text: JSON.stringify({ code: "ISOLATION_UNVERIFIED" }) });
+    const fail = await createVoiceContext(ctxFx({ enabled: true }).options, BACKGROUND_CONTEXT);
+    hasAll(fail.instructions, ["用户小林", "did not complete on call startup", "delegate to the Kulo backend first"]);
+    expect(fail.instructions).not.toContain("偏好暖色灯光");
+
+    memory.execute.mockResolvedValue({ text: JSON.stringify({ results: [{ text: `sensitive-canary${"记忆😀".repeat(20000)}` }] }) });
+    const big = await createVoiceContext(ctxFx({ enabled: true, oversized: true }).options, BACKGROUND_CONTEXT);
+    expect(Buffer.byteLength(big.instructions)).toBeLessThan(48 * 1024);
+    hasAll(big.instructions, ["[redacted]", "Content truncated"]);
+    expect(big.instructions).not.toMatch(/sensitive-canary|\uFFFD/);
+  });
+
+  it("filters hidden speech history, caps size safely, honors edits, and strips internal worker metadata", () => {
+    const mixed = cv([
+      { kind: "pi.compaction", text: "摘要：装修。" }, { text: "普通聊天" },
+      { kind: "kulo.voice.transcript", text: "喜欢自然光。", speaker: "user" },
+      { kind: "kulo.voice.transcript", text: "记下了。", speaker: "assistant" },
+      { kind: "kulo.voice.delegation", text: "内部派单" }, { kind: "kulo.memory-context", text: "过时记忆" },
+    ]);
+    expect(voiceHistory(mixed, (t) => t)).toEqual([
+      { role: "user", text: "摘要：装修。" }, { role: "user", text: "普通聊天" },
+      { role: "user", text: "喜欢自然光。" }, { role: "assistant", text: "记下了。" },
+    ]);
+
+    expect(voiceHistory(cv([{ text: "reset 后" }]), (t) => t)).toEqual([{ role: "user", text: "reset 后" }]);
+    const cap = voiceHistory(cv(Array.from({ length: 50 }, (_, i) => ({ text: `${i}: ${"多字节😀".repeat(1500)}` }))), (t) => t);
+    expect([cap.length <= 24, /^49:/.test(cap.at(-1)?.text ?? ""), cap.reduce((s, x) => s + Buffer.byteLength(x.text), 0) <= 32 * 1024]).toEqual([true, true, true]);
+    expect(JSON.stringify(cap)).not.toContain("\uFFFD");
+
+    const base = cv([
+      { kind: "kulo.voice.transcript", text: "已删除", speaker: "user" },
+      { kind: "kulo.voice.transcript", text: "旧文字", speaker: "assistant" },
+    ]);
+    const edited = { ...base, contributions: [[], [{ role: "user" as const, content: "[KULO_VOICE_CONTEXT: Kulo在通话中说]\n修订文字", timestamp: 1 }]] };
+    expect(voiceHistory(edited, (t) => t)).toEqual([{ role: "assistant", text: "修订文字" }]);
+
+    const internal = cv([
+      { kind: "kulo.worker_recovery", role: "user", text: "恢复" },
+      { kind: "pi.assistant", role: "assistant", text: "自检" },
+      { kind: "kulo.worker_relay", role: "user", text: "Overflow Handoff Report" },
+      { kind: "pi.assistant", role: "assistant", text: "后台任务已完成。" },
+      { kind: "kulo.worker_watchdog", role: "user", text: "看门狗" },
+      { kind: "pi.assistant", role: "assistant", text: "[WATCHDOG_OK]" },
+      { kind: "kulo.user", role: "user", text: "看今天日程\n\n[KULO_MESSAGE_SOURCE]\n{\"targetDeviceId\":\"local\"}\n\n[KULO_AGENT_ASSIGNMENT]\n{\"version\":1,\"targets\":[]}\nAuthoritative Agent assignment constraint." },
+      { kind: "pi.assistant", role: "assistant", text: "下午三点评审会。" },
+    ]);
+    expect(voiceHistory(internal, (t) => t)).toEqual([
+      { role: "assistant", text: "后台任务已完成。" }, { role: "user", text: "看今天日程" }, { role: "assistant", text: "下午三点评审会。" },
+    ]);
   });
 });

