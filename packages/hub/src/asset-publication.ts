@@ -472,7 +472,8 @@ export function createAssetPublisher(options: AssetPublisherOptions) {
             const prior = doc.fileDeliveryFailures?.[ticket.id];
             const failure = prior?.runEpoch === ticket.runEpoch ? prior : { runEpoch: ticket.runEpoch, errors: {} };
             failure.errors[key] = message;
-            (doc.fileDeliveryFailures ??= {})[ticket.id] = failure;
+            doc.fileDeliveryFailures ??= {};
+            doc.fileDeliveryFailures[ticket.id] = failure;
           }, context);
         }
         if (!reviewOnly) await options.cards().publishAssetFailure(source, message, `${prefix}（${escapedText(name)}）：${escapedText(reason)}`);

@@ -244,7 +244,8 @@ export function upsertWorkingMemoryRecord(
   input: WorkingMemoryRecord,
 ): { inserted: boolean; record: WorkingMemoryRecord } {
   doc.buckets ??= {};
-  const bucket = (doc.buckets[input.bucketId] ??= []);
+  doc.buckets[input.bucketId] ??= [];
+  const bucket = doc.buckets[input.bucketId]!;
 
   // Mark superseded predecessor in this bucket (or any bucket if moved).
   if (input.supersedesId) {

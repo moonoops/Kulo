@@ -71,7 +71,8 @@ function findRecord(doc: ActionConfirmationsState | undefined, idOrCardId: strin
 }
 
 function writeRecord(doc: ActionConfirmationsState, record: PendingActionConfirmation): void {
-  (doc.byId ??= {})[record.id] = record;
+  doc.byId ??= {};
+  doc.byId[record.id] = record;
   if (record.cardId) doc.byCardId[record.cardId] = record;
 }
 
@@ -237,7 +238,8 @@ export class KuloActionConfirmations {
         const live: PendingActionConfirmation = { ...base, actionMap: {}, status: "pending_orchestrator", selectedChoiceId: "manual", manualInstruction: instruction, executed: false };
         delete live.cardId;
         delete live.resolvedAt;
-        (doc.byId ??= {})[record.id] = live as PendingActionConfirmation & JsonObject;
+        doc.byId ??= {};
+        doc.byId[record.id] = live as PendingActionConfirmation & JsonObject;
         return clone(live);
       }
       record.resolvedAt = now;

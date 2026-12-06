@@ -323,7 +323,8 @@ export class KuloSkills {
           const skill = state.skills[id]!;
           if (!skill.versions[version] || currentProtection.has(`${id}:${version}`)) continue;
           // Keep ownership evidence until deletion commits, so an interrupted collection can resume.
-          (skill.retired ??= {})[version] = clone(value);
+          skill.retired ??= {};
+          skill.retired[version] = clone(value);
           delete skill.versions[version];
           skill.order = skill.order.filter((entry) => entry !== version);
         }

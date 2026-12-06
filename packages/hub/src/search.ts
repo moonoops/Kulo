@@ -206,7 +206,8 @@ export class KuloSearch {
             const doc = await tx.doc(KuloSearchDoc);
             for (const item of group) assertRevision(requirePlan(doc, item.id), item.revision);
             if (migrated === false) {
-              const pending = doc.pendingNativeMigrations ??= [];
+              doc.pendingNativeMigrations ??= [];
+              const pending = doc.pendingNativeMigrations;
               const changed = group.some((item) => doc.order.includes(item.id) || !pending.includes(item.id));
               for (const item of group) if (!pending.includes(item.id)) pending.push(item.id);
               doc.order = doc.order.filter((item) => !ids.has(item));
@@ -214,7 +215,8 @@ export class KuloSearch {
               return;
             }
             for (const item of group) {
-              (doc.nativeMigrations ??= {})[item.id] = true;
+              doc.nativeMigrations ??= {};
+              doc.nativeMigrations[item.id] = true;
               if (item.credentialRef) doc.cleanup[item.credentialRef] = true;
               delete doc.plans[item.id];
             }
