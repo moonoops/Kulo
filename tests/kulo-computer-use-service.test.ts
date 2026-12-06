@@ -1,33 +1,51 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import type { IpcMain, IpcMainInvokeEvent as IpcEvt } from "electron";
+import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG, withAbortSignal } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import {
-  BROWSER_V2_CAPABILITY, browserRequestWantsAutoSnapshot, computerUseEnvDeadlineMs,
-  computerUseRpcTimeoutMs, hasBrowserV2Capability, isBrowserBatchReadOnly,
-  isComputerUseRequest, isComputerUseResult,
-  type ComputerPreviewUpdate, type ComputerUseRequest as CuReq, type ComputerUseResult,
+  BROWSER_V2_CAPABILITY, COMPUTER_PREVIEW_MAX_DATA, browserRequestWantsAutoSnapshot,
+  computerUseEnvDeadlineMs, computerUseRpcTimeoutMs, hasBrowserV2Capability, isBrowserBatchReadOnly,
+  isComputerPreviewTarget, isComputerPreviewUpdate, isComputerUseRequest, isComputerUseResult,
+  isDesktopSystemPermissions as isPerms, type ComputerPreviewSessionView as SessView,
+  type ComputerPreviewUpdate as Up, type ComputerUseRequest as CuReq, type ComputerUseResult,
+  type EnvNodeDescriptor as EnvDesc,
 } from "@kulo/protocol";
-import { KuloStateDoc } from "../packages/hub/src/state.js";
-import { AgentCliError, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
+import {
+  configureDesktopSystemPermissionHandlers as cfgIpc, createDesktopSystemPermissions as mkPerms,
+  type DesktopPermissionState,
+} from "../packages/desktop/src/system-permissions.js";
+import { AgentCliError, runAgentCli, type AgentCliRunner } from "../packages/env/src/agent-cli.js";
 import {
   parseMacosChromeBackgroundTasksStatus, resolveManagedBrowserExecutable,
 } from "../packages/env/src/computer-browser-host.js";
 import {
-  ComputerUseService, computerUseConfiguration, type ComputerUseServiceOptions,
+  ComputerUseService, computerUseConfiguration, macosDesktopPermissionSettingsUrl as permUrl,
+  type ComputerUseServiceOptions,
 } from "../packages/env/src/computer-use.js";
+import { attachComputerPreviewSocket, type ComputerPreviewSource } from "../packages/hub/src/computer-preview-socket.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   computerUseSessionId, createComputerUseTools, type ComputerUseScope,
 } from "../packages/hub/src/tools-computer-use.js";
+import { makeEnvDescriptor as mkEnv } from "./helpers/domain-fixtures.js";
+import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import {
   allToolResults, collectContextTools, createHubFixture, reportTurn, sendAndWait,
   setExecutionTrustMode, textTurn, toolResults, toolTurn, type ScriptedFn,
 } from "./helpers/hub-harness.js";
 import {
-  createDeferred, createGate, makeExecutable, readJson, registerCleanup, stubEnv, useTempDir, writeFile,
+  connectWsClient, createEnvWsHost, listenServer, startEnvAgent,
+  waitWsClosed, wsUpgradeStatus, type WsTestClient,
+} from "./helpers/net-ws-harness.js";
+import {
+  TINY_PNG, TINY_PNG_B64, createDeferred, createGate, makeExecutable, readJson, registerCleanup, stubEnv, useTempDir, writeFile,
 } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
@@ -63,7 +81,10 @@ const onCmd = (map: Record<string, (c: CmdCall) => unknown>, fallback: (c: CmdCa
   return fallback(c);
 };
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 function svcFx(opts: Partial<Omit<ComputerUseServiceOptions, "rootDir">> & { btm?: "allowed" | "disallowed" } = {}) {
   const { btm = "allowed", ...rest } = opts;
@@ -884,5 +905,748 @@ describe("computer use through real Hub Workers and Main Chat", () => {
     eq([hr.length, hr[0]?.isError, hr[1]?.isError], [2, true, false]);
     const prevs = await h2.previews("root");
     eq([prevs.some((p) => p.tool === "browser" && p.handoff?.interactive === true), prevs.some((p) => p.tool === "desktop" && p.handoff === undefined)], [true, true]);
+  });
+});
+
+const FRAME = (seq: number) => js({ type: "frame", seq, data: "/9j/2Q==", metadata: { timestamp: Date.now() } });
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+const wait = <T>(fn: () => T, timeout?: number) => vi.waitFor(fn, timeout ? { timeout } : undefined);
+const wEq = <T>(fn: () => T, val: unknown, timeout?: number) => wait(() => eq(fn(), val), timeout);
+const nCalls = (fn: unknown) => vi.mocked(fn as (...a: never[]) => unknown).mock.calls.length;
+const shots = (r: ReturnType<typeof vi.fn>) => r.mock.calls.filter(([c]) => c.args.includes("screenshot"));
+const sess = (id = "p1"): SessView => ({ id, ticketId: "t1", tool: "browser", envId: "d1", deviceName: "Mac", title: "B" });
+const live = (data = "AQID"): Up => ({ state: "live", frame: { mimeType: "image/jpeg", data, capturedAt: 1000 } });
+const pSess = (sessions: SessView[] = [sess()]) => ({ type: "preview.sessions", sessions });
+const pUp = (update: unknown, id = "p1") => ({ type: "preview.update", id, update });
+const dOk = (data: unknown = {}) => ({ ok: true, data });
+const dErr = (code: string, message?: string) => ({ ok: false, error: message ? { code, message } : { code } });
+const streamRunner = (port: number) => vi.fn<AgentCliRunner>(async (c) =>
+  c.args.includes("stream") ? { success: true, data: { enabled: true, port, connected: true, screencasting: true } } : { success: true, data: {} },
+);
+
+function mkSvc(runner: AgentCliRunner, opts: Partial<ConstructorParameters<typeof ComputerUseService>[0]> = {}) {
+  const svc = new ComputerUseService({
+    rootDir: useTempDir("kp-"), platform: "darwin", browserEnabled: true, desktopEnabled: true,
+    resolveBrowserExecutable: () => ({}), checkMacosChromeBackgroundTasks: async () => "allowed", ...opts, runner,
+  });
+  registerCleanup(() => svc.close());
+  const sub = (tool: "browser" | "desktop", sessionId = "one") => {
+    const out: Up[] = [];
+    const stop = svc.subscribePreview({ tool, sessionId }, (u) => out.push(u));
+    registerCleanup(stop);
+    return { out, stop, last: () => out.at(-1) };
+  };
+  const req = (tool: "browser" | "desktop", action: string, x: Rec = {}, sessionId = "one") =>
+    svc.request({ tool, action, sessionId, ...x } as never);
+  return {
+    svc, sub, b: (a: string, x?: Rec, s?: string) => req("browser", a, x, s),
+    d: (a: string, x?: Rec, s?: string) => req("desktop", a, x, s),
+    open: (s = "one") => req("browser", "open", { url: "https://e.test" }, s),
+    snap: (app: string, s = "one") => req("desktop", "snapshot", { app }, s),
+  };
+}
+
+async function mkRawWss(onConn: (ws: WebSocket, req: http.IncomingMessage) => void) {
+  const srv = http.createServer();
+  const wss = new WebSocketServer({ server: srv });
+  let last!: WebSocket;
+  wss.on("connection", (ws, req) => {
+    last = ws;
+    onConn(ws, req);
+  });
+  const port = await listenServer(srv);
+  registerCleanup(() => new Promise<void>((r) => {
+    for (const s of wss.clients) s.terminate();
+    wss.close(() => r());
+  }));
+  return { wss, port, push: (v: unknown) => last.send(js(v)) };
+}
+
+async function mkTr(
+  input: Partial<ComputerPreviewSource> = {},
+  opts: Parameters<typeof attachComputerPreviewSocket>[3] & { skip?: boolean; buf?: boolean } = {},
+) {
+  vi.useFakeTimers();
+  let emit!: (v: Up) => void;
+  const dispose = vi.fn();
+  const source: ComputerPreviewSource = {
+    listComputerPreviews: vi.fn(async () => [sess()]),
+    subscribeComputerPreview: vi.fn(async (_i, _t, cb) => {
+      emit = cb;
+      return dispose;
+    }),
+    ...input,
+  };
+  const sent: Rec[] = [];
+  const sock = Object.assign(new EventEmitter(), {
+    OPEN: 1, readyState: 1, bufferedAmount: 0, sent,
+    send: (v: string) => sent.push(JSON.parse(v) as Rec),
+    close: vi.fn((..._a: unknown[]) => {
+      sock.readyState = 3;
+      sock.emit("close");
+    }),
+    input: (v: unknown) => sock.emit("message", Buffer.from(js(v)), false),
+  });
+  registerCleanup(attachComputerPreviewSocket(sock as unknown as WebSocket, source, "tp1", opts));
+  if (!opts.skip) await tick();
+  if (opts.buf) sock.bufferedAmount = 600_000;
+  const flush = async (ms = 100) => {
+    sock.bufferedAmount = 0;
+    await tick(ms);
+  };
+  return { sock, source, dispose, flush, send: (...us: Up[]) => us.forEach((u) => emit(u)) };
+}
+
+describe("ephemeral computer preview protocol", () => {
+  it("targets, raster frames, states & permission recovery", () => {
+    const t = (tool: string, sessionId: string, x?: Rec) => ({ tool, sessionId, ...x });
+    eq([t("browser", "kulo-1"), t("desktop", "kulo-2")].map(isComputerPreviewTarget), [true, true]);
+    for (const v of [null, [], t("browser", "../x"), t("browser", "a".repeat(65)), t("browser", "1", { url: "ws://x" }), t("shell", "1")]) {
+      eq(isComputerPreviewTarget(v), false);
+    }
+    const f = { mimeType: "image/png", data: "iVBORw==", capturedAt: 1234 };
+    const lf = (x: Rec) => ({ state: "live", frame: { ...f, ...x } });
+    const perm = (permissionRequired: string, state = "unavailable") => ({ state, permissionRequired });
+    for (const v of [
+      { state: "live", frame: f }, ...["connecting", "live", "unavailable", "closed"].map((state) => ({ state })),
+      perm("screen"), perm("accessibility"),
+    ]) eq(isComputerPreviewUpdate(v), true);
+    for (const v of [
+      { state: "unavailable", frame: f }, lf({ mimeType: "image/svg+xml" }), lf({ data: "data:image/png;base64,AAA=" }),
+      lf({ data: "A".repeat(COMPUTER_PREVIEW_MAX_DATA + 4) }), lf({ capturedAt: Infinity }), lf({ capturedAt: 1.5 }),
+      { state: "connecting", message: "x".repeat(2001) }, { state: "live", input: "click" },
+      perm("screen", "live"), perm("microphone"), perm("arbitrary"),
+    ]) eq(isComputerPreviewUpdate(v), false);
+  });
+});
+
+describe("Env browser & desktop preview", () => {
+  it("browser frames with ack pacing, reconnect, bad envelopes & macOS BTM", async () => {
+    const inputs: Rec[] = [];
+    let conns = 0;
+    const ws = await mkRawWss((sock, req) => {
+      eq(req.url, "/?pacing=ack&maxFps=5");
+      sock.on("message", (raw) => inputs.push(JSON.parse(raw.toString())));
+      sock.send(FRAME(++conns));
+    });
+    const r = streamRunner(ws.port);
+    const s = mkSvc(r);
+    const p = s.sub("browser");
+    expect(r).not.toHaveBeenCalled();
+    await s.open();
+    await wEq(() => p.last()?.frame?.mimeType, "image/jpeg");
+    const st = r.mock.calls.find(([c]) => c.args.includes("stream"))![0];
+    eq(st.args, expect.arrayContaining(["--json", "--session", "one", "stream", "status"]));
+    mo(st.env, { AGENT_BROWSER_STREAM_QUALITY: "40", AGENT_BROWSER_STREAM_MAX_WIDTH: "960" });
+    await wEq(() => inputs, [{ type: "ack", seq: 1 }]);
+    for (const c of ws.wss.clients) c.close();
+    await wEq(() => conns, 2, 2500);
+    await s.b("close");
+    eq(p.last(), { state: "closed" });
+    const n = r.mock.calls.length;
+    await sleep(600);
+    eq([r.mock.calls.length, inputs.every((i) => i.type === "ack")], [n, true]);
+    const sBad = mkSvc(vi.fn<AgentCliRunner>(async (c) =>
+      c.args.includes("stream") ? { enabled: true, port: 9223 } : { success: true, data: { refs: { e1: {} } } },
+    ));
+    await sBad.open();
+    const pBad = sBad.sub("browser");
+    await wEq(() => pBad.last()?.state, "unavailable");
+    mo([await sBad.b("snapshot"), await sBad.b("click", { ref: "e1" })], [{ ok: true }, { ok: true }]);
+    const ws2 = await mkRawWss((sock) => sock.send(FRAME(1)));
+    const sBtm = mkSvc(streamRunner(ws2.port), { checkMacosChromeBackgroundTasks: async () => "disallowed" });
+    const pBtm = sBtm.sub("browser");
+    await sBtm.open();
+    await wEq(() => pBtm.last()?.state, "live");
+    ws2.push({ type: "status", connected: false, screencasting: true });
+    await wait(() => mo(pBtm.last(), { state: "unavailable", message: expect.stringContaining("允许在后台") }));
+    ws2.push({ type: "status", connected: true, screencasting: true });
+    await wEq(() => pBtm.last(), { state: "connecting" });
+  });
+
+  it("exact desktop window capture outside tool results & error states", async () => {
+    let winId = "w-123";
+    const tree = { ref_id: "@s123:e1" };
+    const wShot = (args: string[]) => {
+      fs.writeFileSync(args.at(-1)!, TINY_PNG);
+      return dOk({ path: args.at(-1) });
+    };
+    const mkD = (fn: AgentCliRunner, sid = "one") => {
+      const r = vi.fn<AgentCliRunner>(fn);
+      const s = mkSvc(r);
+      return { r, s, p: s.sub("desktop", sid) };
+    };
+    const { r, s, p } = mkD(async (c) =>
+      c.args.includes("snapshot") ? dOk({ window: { id: winId }, tree }) : c.args.includes("screenshot") ? wShot(c.args) : dOk(),
+    );
+    expect(r).not.toHaveBeenCalled();
+    const snapRes = await s.snap("TextEdit");
+    await wEq(() => p.last()?.state, "live");
+    eq(p.last()?.frame?.data, TINY_PNG_B64);
+    const res = await s.d("set-value", { app: "TextEdit", ref: "@s123:e1", text: "priv" });
+    await wEq(() => shots(r).length, 2);
+    eq([res.ok, (res.data as Rec).actionAccepted, js([snapRes, res]).includes(TINY_PNG_B64)], [true, true, false]);
+    for (const [cap] of shots(r)) {
+      eq(cap.args, expect.arrayContaining(["--app", "TextEdit", "--window-id", "w-123"]));
+      expect(cap.args).not.toContain("--headed");
+    }
+    winId = "w-456";
+    await s.snap("OtherApp");
+    eq(p.last()?.state, "connecting");
+    await wEq(() => p.last()?.state, "live");
+    eq(r.mock.calls.at(-1)![0].args, expect.arrayContaining(["OtherApp", "w-456"]));
+    p.stop();
+    const n = r.mock.calls.length;
+    await s.snap("OtherApp");
+    eq(r.mock.calls.length, n + 1);
+    let hasWin = false;
+    const d1 = mkD(async (c) =>
+      c.args.includes("screenshot") ? dErr("PERM_DENIED") : dOk({ ...(hasWin ? { window: { id: "w-123" } } : {}), tree }),
+    );
+    await d1.s.snap("TextEdit");
+    eq([d1.p.last(), shots(d1.r).length], [expect.objectContaining({ state: "unavailable", message: "当前应用没有可预览的目标窗口" }), 0]);
+    hasWin = true;
+    mo(await d1.s.snap("TextEdit"), { ok: true });
+    await wait(() => expect(d1.p.last()?.message).toContain("录屏权限"));
+    mo(await d1.s.d("click", { app: "TextEdit", ref: "@s123:e1" }), { ok: true });
+    await d1.s.svc.suspend();
+    eq(d1.p.last(), { state: "closed" });
+    const d2 = mkD(async (c) => (
+      c.args.includes("snapshot") ? (c.args.includes("OtherApp") ? dErr("AMBIGUOUS_TARGET") : dOk({ window: { id: "w-a" }, tree })) : wShot(c.args)
+    ));
+    await d2.s.snap("TextEdit");
+    await wEq(() => d2.p.last()?.state, "live");
+    mo(await d2.s.snap("OtherApp"), { ok: false });
+    eq([d2.p.last(), d2.s.sub("desktop").out[0]?.frame, shots(d2.r).length], [{ state: "unavailable", message: "无法确认当前目标窗口" }, undefined, 1]);
+    const d3 = mkD(async () => dErr("PERM_DENIED", "Accessibility denied"), "perm");
+    mo(await d3.s.snap("Finder", "perm"), { ok: false, error: { code: "PERM_DENIED" } });
+    eq(d3.p.last(), { state: "unavailable", message: "需要辅助功能权限才能读取应用窗口", permissionRequired: "accessibility" });
+  });
+});
+
+describe("computer preview authenticated routing", () => {
+  it("remote Env subs, congested flush, cross-Env & stale sockets", async () => {
+    const caps = ["agent-browser", "agent-desktop"];
+    const h1 = await createEnvWsHost({ dev: "d-tok" }, { capabilities: caps });
+    const emits: Array<(u: Up) => void> = [];
+    const stopNat = vi.fn();
+    const rootDir = useTempDir("kp-rem-");
+    const native = {
+      rootDir, capabilities: () => caps, request: async () => ({}) as ComputerUseResult, suspend: async () => {},
+      subscribePreview: vi.fn((_t, fn) => {
+        emits.push(fn);
+        return stopNat;
+      }),
+    } as unknown as ComputerUseService;
+    const agent = await startEnvAgent({ rootDir, envId: "dev", authToken: "d-tok", hubUrl: h1.url, computerUseService: native, reconnect: false });
+    const [bOut, dOut] = [[] as Up[], [] as Up[]];
+    const sub1 = (tool: "browser" | "desktop", sessionId: string, out: Up[]) =>
+      h1.manager.subscribeComputerPreview("dev", { tool, sessionId }, (u) => out.push(u));
+    const stopB = sub1("browser", "one", bOut);
+    await wEq(() => emits.length, 1);
+    emits[0]!(live("/9j/2Q=="));
+    await wEq(() => bOut.at(-1)?.state, "live");
+    stopB();
+    await wEq(() => nCalls(stopNat), 1);
+    const stopD = sub1("desktop", "one", dOut);
+    await wEq(() => emits.length, 2);
+    let congested = true;
+    const spy = vi.spyOn(WebSocket.prototype, "bufferedAmount", "get").mockImplementation(() => (congested ? 8 * 1024 * 1024 : 0));
+    for (const capturedAt of [1, 2]) emits[1]!({ state: "live", frame: { mimeType: "image/png", data: TINY_PNG_B64, capturedAt } });
+    await sleep(150);
+    eq(dOut.length, 0);
+    congested = false;
+    await wEq(() => dOut.length, 1);
+    eq(dOut[0]?.frame?.capturedAt, 2);
+    spy.mockRestore();
+    stopD();
+    await wEq(() => nCalls(stopNat), 2);
+    sub1("browser", "two", bOut);
+    await wEq(() => nCalls(native.subscribePreview), 3);
+    await agent.stop();
+    await wEq(() => bOut.at(-1)?.state, "closed");
+    expect(stopNat).toHaveBeenCalledTimes(3);
+    const f = live("/9j/2Q==");
+    const m = await createEnvWsHost({ dev: "d-tok", other: "o-tok" }, { capabilities: caps });
+    const sendP = (c: WsTestClient<never>, subscriptionId: string) => c.send({ type: "env.computer_preview", subscriptionId, update: f });
+    const subDev = async (c: WsTestClient<{ type: string; subscriptionId?: string }>, log: Up[]) => {
+      const after = c.mark();
+      const unsub = m.manager.subscribeComputerPreview("dev", { tool: "browser", sessionId: "one" }, (u) => log.push(u));
+      const { subscriptionId } = await c.waitForJson<{ subscriptionId: string }>((x) => x.type === "hub.computer_preview_subscribe", { after });
+      return { unsub, id: subscriptionId };
+    };
+    const [oldDev, other] = [await m.connect("dev", "d-tok"), await m.connect("other", "o-tok")];
+    const log: Up[] = [];
+    const oldSub = await subDev(oldDev, log);
+    const dev = await m.connect("dev", "d-tok");
+    eq(log.at(-1)?.state, "closed");
+    const cur = await subDev(dev, log);
+    oldSub.unsub();
+    for (const [cli, id] of [[dev, oldSub.id], [other, cur.id], [dev, "0".repeat(32)]] as const) sendP(cli, id);
+    await sleep(25);
+    eq(log.length, 1);
+    sendP(dev, cur.id);
+    await wEq(() => log.at(-1)?.state, "live");
+    m.manager.setDeviceConnectionLease("dev", "l2");
+    eq(log.at(-1)?.state, "closed");
+    sendP(dev, cur.id);
+    await sleep(25);
+    eq(log.length, 3);
+    cur.unsub();
+  });
+});
+
+describe("computer preview transport & WebSocket upgrade", () => {
+  it("discovery, visibility, disappear, reconnect, close, backpressure, revocation & commands", async () => {
+    const f = await mkTr();
+    expect(f.source.listComputerPreviews).toHaveBeenCalledWith("tp1");
+    expect(f.source.subscribeComputerPreview).toHaveBeenCalledWith("p1", "tp1", expect.any(Function));
+    f.send(live());
+    eq([f.sock.sent[0], f.sock.sent.at(-1)], [pSess(), pUp(live())]);
+    f.sock.close();
+    await tick(2000);
+    eq([nCalls(f.dispose), nCalls(f.source.listComputerPreviews)], [1, 1]);
+    const pendSub = async (list?: ComputerPreviewSource["listComputerPreviews"], skip = false) => {
+      const p = createDeferred<() => void>();
+      const disp = vi.fn();
+      let cb!: (v: Up) => void;
+      const sub = vi.fn((_i, _t, fn: (v: Up) => void) => {
+        cb = fn;
+        return p.promise;
+      });
+      const tr = await mkTr({ ...(list ? { listComputerPreviews: list } : {}), subscribeComputerPreview: sub }, { skip });
+      return {
+        sub, tr, disp, cb: (v: Up) => cb(v),
+        resolve: async (ms = 0, extra?: () => void) => {
+          p.resolve(disp);
+          extra?.();
+          await tick(ms);
+        },
+      };
+    };
+    const g = await pendSub();
+    g.tr.sock.input({ type: "preview.visibility", visible: false });
+    await g.resolve(500, () => g.cb(live()));
+    eq([nCalls(g.disp), g.tr.sock.sent.length, nCalls(g.tr.source.listComputerPreviews)], [1, 1, 2]);
+    g.tr.sock.input({ type: "preview.visibility", visible: true });
+    await tick();
+    expect(g.sub).toHaveBeenCalledTimes(2);
+    const h = await pendSub(vi.fn().mockResolvedValueOnce([sess()]).mockResolvedValue([]), true);
+    await tick(500);
+    await h.resolve();
+    eq([nCalls(h.disp), h.tr.sock.sent.at(-1)], [1, pSess([])]);
+    const n = await pendSub();
+    n.tr.sock.close();
+    await n.resolve();
+    expect(n.disp).toHaveBeenCalledOnce();
+    const p3 = createDeferred<() => void>();
+    const [staleD, freshD] = [vi.fn(), vi.fn()];
+    let staleUp!: (v: Up) => void;
+    const sub3 = vi.fn((_i, _t, cb: (v: Up) => void) => {
+      if (nCalls(sub3) !== 1) return Promise.resolve(freshD);
+      staleUp = cb;
+      cb({ state: "closed" });
+      return p3.promise;
+    });
+    const k = await mkTr({ subscribeComputerPreview: sub3 });
+    mo(k.sock.sent.at(-1), { update: { state: "closed" } });
+    await tick(500);
+    p3.resolve(staleD);
+    staleUp(live());
+    await tick();
+    k.sock.close();
+    eq([nCalls(sub3), nCalls(staleD), nCalls(freshD), k.sock.sent.filter((m) => (m.update as Up)?.frame).length], [2, 1, 1, 0]);
+    const listing = createDeferred<SessView[]>();
+    const m = await mkTr({ listComputerPreviews: vi.fn(() => listing.promise) }, { skip: true });
+    m.sock.close();
+    listing.resolve([sess()]);
+    await tick();
+    expect(m.source.subscribeComputerPreview).not.toHaveBeenCalled();
+    const runBuf = async (us: Up[], input: Partial<ComputerPreviewSource> = {}, midMs = 0) => {
+      const tr = await mkTr(input, { buf: true });
+      tr.send(...us);
+      if (midMs) await tick(midMs);
+      const beforeFlush = tr.sock.sent.length;
+      await tr.flush();
+      return { tr, beforeFlush };
+    };
+    const b1 = await runBuf([live(), { state: "closed" }, live("BAUG")]);
+    eq([nCalls(b1.tr.dispose), b1.tr.sock.sent], [1, [pSess(), pUp({ state: "closed" })]]);
+    const b2 = await runBuf([live("AQID"), live("BAUG")]);
+    eq([b2.beforeFlush, b2.tr.sock.sent.length, b2.tr.sock.sent[1]], [1, 2, expect.objectContaining({ update: live("BAUG") })]);
+    const b3 = await runBuf(
+      [live()],
+      { listComputerPreviews: vi.fn().mockResolvedValueOnce([sess()]).mockRejectedValue(new Error("priv-src")) },
+      500,
+    );
+    eq(
+      [nCalls(b3.tr.dispose), b3.tr.sock.sent.filter((x) => x.type === "preview.update").length, js(b3.tr.sock.sent).includes("priv-src")],
+      [1, 0, false],
+    );
+    expect(b3.tr.sock.sent).toContainEqual({ type: "preview.error", message: "暂时无法获取操作画面。" });
+    let active = true;
+    const b4 = await mkTr({}, { isPrincipalActive: () => active });
+    active = false;
+    b4.send(live());
+    expect(b4.sock.close).toHaveBeenCalledWith(4001, "Preview authorization revoked");
+    eq([nCalls(b4.dispose), b4.sock.sent.length], [1, 1]);
+    const retrySub = vi.fn().mockRejectedValueOnce(new Error("priv-nat")).mockResolvedValue(vi.fn());
+    const b5 = await mkTr({ subscribeComputerPreview: retrySub });
+    mo(b5.sock.sent.at(-1), { update: { state: "unavailable" } });
+    await tick(1500);
+    expect(retrySub).toHaveBeenCalledOnce();
+    await tick(500);
+    eq([nCalls(retrySub), js(b5.sock.sent).includes("priv-nat")], [2, false]);
+    for (const cmd of [
+      { type: "input_mouse", x: 10, y: 10 }, { type: "preview.visibility", visible: true, sessionId: "x" },
+      { type: "ticket.stop", ticketId: "x" }, { type: "preview.visibility", visible: "false" },
+    ]) {
+      const bc = await mkTr();
+      bc.sock.input(cmd);
+      expect(bc.sock.close).toHaveBeenCalledWith(1008, "Invalid preview command");
+      expect(bc.dispose).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("resumes real WS preview on reconnect, upgrade auth & connection cap", async () => {
+    const exists = fs.existsSync;
+    vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
+    stubEnv({ KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "", KULO_API_KEY: "", OPENAI_API_KEY: "" });
+    const fx = await createHubFixture({
+      prefix: "kp-srv-", enableLocalEnv: false, http: true,
+      config: { envTokens: { node: "env-tok" }, workerEnvIds: ["node"] },
+    });
+    const [cbs, disps] = [[] as Array<(v: Up) => void>, [] as Array<ReturnType<typeof vi.fn>>];
+    let sessions = [sess()];
+    const list = vi.fn(async () => sessions);
+    const sub = vi.fn(async (_i, _t, cb: (v: Up) => void) => {
+      cbs.push(cb);
+      disps.push(vi.fn());
+      return disps.at(-1)!;
+    });
+    Object.assign(fx.hub, { listComputerPreviews: list, subscribeComputerPreview: sub });
+    const url = `${fx.server!.clientWsUrl.replace(/\/ws\/client$/, "/ws/computer-preview")}?topicId=tp1`;
+    const cli = await connectWsClient(url, { token: ADMIN });
+    await wEq(() => nCalls(sub), 1);
+    cbs[0]!({ state: "closed" });
+    cbs[0]!(live("AQID"));
+    await wEq(() => nCalls(sub), 2, 2000);
+    cbs[1]!(live("BAUG"));
+    await wait(() => expect(cli.messages).toContainEqual(pUp(live("BAUG"))));
+    expect(cli.messages).not.toContainEqual(pUp(live("AQID")));
+    eq([nCalls(disps[0]), cli.messages.filter((m) => m.type === "preview.sessions").length], [1, 1]);
+    await cli.close();
+    sessions = [];
+    list.mockClear();
+    const auth = { Authorization: `Bearer ${ADMIN}` };
+    const origin = fx.server!.url;
+    for (const [hdrs, status] of [
+      [{}, 401], [{ Authorization: "Bearer env-tok" }, 401], [{ ...auth, Origin: "https://x.test" }, 401],
+      [{ ...auth, Origin: origin.replace(/^http:/, "https:") }, 401], [{ ...auth, Origin: origin }, 101],
+    ] as Array<[Record<string, string>, number]>) eq(await wsUpgradeStatus(url, hdrs), status);
+    await wait(() => expect(list).toHaveBeenCalledWith("tp1"));
+    const socks = await Promise.all(Array.from({ length: 4 }, () => connectWsClient(url, { token: ADMIN })));
+    eq(await wsUpgradeStatus(url, auth), 429);
+    await Promise.all([...socks.map((c) => waitWsClosed(c.ws)), fx.close()]);
+  });
+});
+
+const PREF = "x-apple.systempreferences:com.apple.preference.security?Privacy_";
+const EXT = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_";
+const [CH, SP, UNSUP] = ["kulo:system-permissions-", "system_permissions_", "unsupported"] as const;
+const [P, PG, A, S, M, RM] = ["permissions", "permission-guide", "accessibility", "screen", "microphone", "remote-mac"] as const;
+const spRaw = { accessibility: { state: "denied" }, screen_recording: { state: "granted" } };
+const pair = (a: string, s: string) => [{ kind: A, state: a }, { kind: S, state: s }];
+const spSnap = { platform: "darwin", permissions: pair("denied", "granted") };
+const mic = (state: string, platform = "darwin") => ({ platform, permissions: [{ kind: M, state }] });
+const deskReq = (action: typeof P | typeof PG, extra = {}) => ({ tool: "desktop", action, ...extra }) as never;
+const failWith = (msg: string) => async () => { throw new Error(msg); };
+
+function spEnvFx(
+  runner: AgentCliRunner,
+  opts: {
+    platform?: NodeJS.Platform;
+    desktopEnabled?: boolean;
+    openSystemSettings?: (u: string, s?: AbortSignal) => Promise<void>;
+  } = {},
+) {
+  const [run, open] = [vi.fn(runner), vi.fn(opts.openSystemSettings ?? (async () => {}))];
+  const svc = new ComputerUseService({
+    rootDir: useTempDir(), platform: "darwin", desktopEnabled: true, runner: run, ...opts, openSystemSettings: open,
+  });
+  registerCleanup(() => svc.close());
+  return { svc, run, open };
+}
+
+function spDeskFx(initial: Exclude<DesktopPermissionState, "unsupported"> = "not-determined", platform: NodeJS.Platform = "darwin") {
+  let state = initial;
+  const status = vi.fn(() => state);
+  const ask = vi.fn(async () => ((state = "granted"), true));
+  const open = vi.fn<(url: string) => Promise<void>>(async () => {});
+  const perms = mkPerms({ platform, microphoneStatus: status, askForMicrophone: ask, openExternal: open });
+  return {
+    status, ask, open, perms,
+    reqMic: () => perms.requestMicrophone(),
+    set: (s: typeof state) => (state = s),
+    counts: () => [status.mock.calls.length, ask.mock.calls.length, open.mock.calls.length],
+  };
+}
+
+describe("system permission protocol & Env service", () => {
+  it("validates requests, receipts & macOS settings URLs", () => {
+    const cases: Array<[unknown, boolean]> = [
+      ...[P, PG].flatMap((action): Array<[unknown, boolean]> => [
+        [{ tool: "desktop", action }, true],
+        [{ tool: "browser", action }, false],
+        [{ tool: "desktop", action, sessionId: "s" }, false],
+        [{ tool: "desktop", action, request: true }, false],
+      ]),
+      [deskReq(PG, { kind: A }), true], [deskReq(PG, { kind: S }), true],
+      [deskReq(PG, { kind: M }), false], [deskReq(P, { kind: A }), false],
+      [{ tool: "desktop", action: "permissions --request" }, false],
+    ];
+    for (const [r, valid] of cases) eq(isComputerUseRequest(r), valid);
+    eq([isPerms(spSnap), isPerms({ ...spSnap, guide: "started" })], [true, true]);
+    for (const bad of [
+      { ...spSnap, guide: "granted" },
+      { ...spSnap, permissions: [spSnap.permissions[0], spSnap.permissions[0]] },
+      { ...spSnap, permissions: [{ kind: M, state: "granted" }, spSnap.permissions[1]] },
+      { ...spSnap, permissions: [{ kind: A, state: true }, spSnap.permissions[1]] },
+      { ...spSnap, native: spRaw },
+    ]) eq(isPerms(bad), false);
+    for (const [k, rel, url] of [
+      [A, "26.0.0", `${EXT}Accessibility`], [S, "22.0.0", `${EXT}ScreenCapture`],
+      [A, "21.6.0", `${PREF}Accessibility`], [S, "21.6.0", `${PREF}ScreenCapture`],
+    ] as const) eq(permUrl(k, rel), url);
+  });
+
+  it("queries silently, guides via System Settings & handles errors", async () => {
+    const call = async (data: unknown, req: ReturnType<typeof deskReq>, opts?: Parameters<typeof spEnvFx>[1]) => {
+      const f = spEnvFx(async () => ({ ok: true, data }), opts);
+      return { f, res: await f.svc.request(req), args: () => f.run.mock.calls.map(([c]) => c.args) };
+    };
+    const q = await call({ ...spRaw, automation: { state: "unknown", private: "x" }, launcher: "/priv" }, deskReq(P));
+    mo(q.res, { ok: true, data: spSnap });
+    eq([q.args(), js(q.res).includes("private")], [[[P]], false]);
+
+    const g = await call(spRaw, deskReq(PG, { kind: A }));
+    mo(g.res, { ok: true, data: { ...spSnap, guide: "started" } });
+    expect(g.f.open).toHaveBeenCalledWith(permUrl(A), expect.any(AbortSignal));
+    eq([g.args(), g.args().flat().some((a) => a === "--guide" || a === "--request")], [[[P], [P]], false]);
+
+    const gr = await call(spRaw, deskReq(PG, { kind: S }));
+    mo(gr.res, { ok: true, data: { ...spSnap, guide: "not_needed" } });
+    expect(gr.f.open).not.toHaveBeenCalled();
+
+    const leg = await call({ accessibility: { state: "granted" }, screen_recording: { state: "denied" } }, deskReq(PG));
+    mo(leg.res, { ok: true, data: { platform: "darwin", permissions: pair("granted", "denied"), guide: "started" } });
+    expect(leg.f.open).toHaveBeenCalledWith(permUrl(S), expect.any(AbortSignal));
+
+    const edges: Array<[unknown, ReturnType<typeof deskReq>, Parameters<typeof spEnvFx>[1], Rec, string[][]]> = [
+      [{ ...spRaw, accessibility: { state: "future" } }, deskReq(P), undefined, { ok: true, data: { permissions: pair("unknown", "granted") } }, [[P]]],
+      [{ accessibility: { state: "granted" } }, deskReq(P), undefined, { ok: false, error: { code: "CLI_INVALID_OUTPUT" } }, [[P]]],
+      [spRaw, deskReq(PG, { kind: A }), { openSystemSettings: failWith("fail") }, { ok: false, error: { code: "OPERATION_FAILED" } }, [[P]]],
+      [spRaw, deskReq(PG), { desktopEnabled: false }, { ok: false, error: { code: "CAPABILITY_DISABLED" } }, []],
+    ];
+    for (const [data, req, opts, exp, expArgs] of edges) {
+      const r = await call(data, req, opts);
+      mo(r.res, exp);
+      eq(r.args(), expArgs);
+    }
+    for (const platform of ["linux", "win32"] as const) {
+      const f = spEnvFx(failWith("no"), { platform });
+      mo(await f.svc.request(deskReq(P)), { ok: true, data: { platform, permissions: pair(UNSUP, UNSUP) } });
+      expect(f.run).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("system permission HTTP boundary", () => {
+  it("enforces status, guide, auth, origin & receipt guards", async () => {
+    const [admin, envTok] = ["sp-admin", "sp-env"];
+    stubEnv({ KULO_AUTH_TOKEN: "", KULO_ENV_TOKENS: "" });
+    const fx = await createHubFixture({ authToken: admin, enableLocalEnv: false, config: { envTokens: { [RM]: envTok } }, http: true });
+    const base = mkEnv({ id: RM, name: "Mac", kind: "reverse-ws", platform: "darwin", arch: "arm64", capabilities: ["agent-desktop"] });
+    let desc: EnvDesc | undefined = base;
+    vi.spyOn(fx.hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === RM ? desc : undefined));
+    const exec = vi.spyOn(fx.hub.envManager, "requestComputerUse").mockImplementation(
+      async (_id, r): Promise<ComputerUseResult> => ({
+        tool: r.tool, action: r.action, platform: "darwin", ok: true,
+        data: { ...spSnap, ...(r.action === PG ? { guide: "started" } : {}) },
+      }),
+    );
+    const req = (s = "", o: { method?: string; body?: unknown; token?: string; origin?: string; site?: string } = {}) =>
+      fx.api!.request(o.method ?? "GET", `/api/envs/${RM}/system-permissions${s}`, {
+        token: o.token ?? admin, body: o.body,
+        headers: { origin: o.origin ?? fx.server!.url, ...(o.site ? { "sec-fetch-site": o.site } : {}) },
+      });
+    const guide = (body: unknown, o = {}) => req("/guide", { ...o, method: "POST", body });
+
+    const rOk = await req();
+    eq([rOk.status, rOk.data, rOk.headers.get("cache-control")], [200, spSnap, "no-store"]);
+    expect(exec).toHaveBeenCalledWith(RM, deskReq(P), expect.any(AbortSignal));
+    exec.mockClear();
+    mo(await guide({ kind: S }), { status: 200, data: { ...spSnap, guide: "started" } });
+    for (const body of [{}, { kind: M }, { kind: S, request: true }, { kind: "screen;cmd" }]) eq((await guide(body)).status, 400);
+    expect(exec).toHaveBeenCalledOnce();
+    exec.mockClear();
+
+    for (const [o, code] of [
+      [{ token: envTok }, 401], [{ token: "bad" }, 401],
+      [{ origin: "https://evil.example" }, 403], [{ site: "cross-site" }, 403],
+    ] as const) eq([(await req("", o)).status, (await guide({ kind: A }, o)).status], [code, code]);
+
+    const states: Array<[EnvDesc | undefined, number, Rec?]> = [
+      [{ ...base, online: false }, 503, { code: `${SP}device_offline` }],
+      [{ ...base, capabilities: [] }, 409, { code: `${SP}desktop_disabled` }],
+      [undefined, 404],
+      [{ ...base, platform: "linux", capabilities: [] }, 200, { platform: "linux", permissions: pair(UNSUP, UNSUP) }],
+    ];
+    for (const [next, status, data] of states) {
+      desc = next;
+      const res = await req();
+      eq(res.status, status);
+      if (data) mo(res.data, data);
+    }
+    eq([(await guide({ kind: S })).status, exec.mock.calls.length], [409, 0]);
+
+    desc = base;
+    const baseRes = { tool: "desktop" as const, action: P, platform: "darwin" as const };
+    for (const [patch, code] of [
+      [{ ok: false, error: { code: "INVALID_INPUT", message: "secret-diag" } }, `${SP}update_required`],
+      [{ ok: true, data: { ...spSnap, private: "secret-diag" } }, `${SP}invalid_response`],
+    ] as const) {
+      exec.mockResolvedValueOnce({ ...baseRes, ...patch } as ComputerUseResult);
+      mo(await req(), { status: 502, data: { code } });
+    }
+    exec.mockRejectedValueOnce(new Error("secret-diag"));
+    const lost = await req();
+    eq([lost.status, lost.text.includes("secret-diag")], [503, false]);
+  });
+});
+
+describe("desktop permissions, IPC & native CLI", () => {
+  it("handles mic status, coalescing, URLs & platforms", async () => {
+    const d = spDeskFx("denied");
+    eq([d.perms.status(), d.counts()], [mic("denied"), [1, 0, 0]]);
+    const f = spDeskFx();
+    eq(await f.reqMic(), mic("granted"));
+    eq(f.counts().slice(1), [1, 0]);
+    f.set("denied");
+    mo(await f.reqMic(), mic("denied"));
+    expect(f.open).toHaveBeenCalledWith(`${PREF}Microphone`);
+
+    const dis = spDeskFx();
+    dis.ask.mockImplementation(async () => ((dis.set("denied")), false));
+    mo(await dis.reqMic(), mic("denied"));
+    expect(dis.open).not.toHaveBeenCalled();
+
+    for (const s of ["granted", "restricted", "unknown"] as const) {
+      const m = spDeskFx(s);
+      mo(await m.reqMic(), mic(s));
+      eq(m.counts().slice(1), [0, 0]);
+    }
+    for (const p of ["linux", "win32"] as const) {
+      const m = spDeskFx("granted", p);
+      eq(m.perms.status(), mic(UNSUP, p));
+      mo(await m.reqMic(), mic(UNSUP, p));
+      await rThr(m.perms.openSettings(M), "不支持");
+      eq(m.counts(), [0, 0, 0]);
+    }
+
+    const c = spDeskFx();
+    const pend = createDeferred<boolean>();
+    c.ask.mockImplementationOnce(() => pend.promise);
+    const first = c.reqMic();
+    expect(c.reqMic()).toBe(first);
+    pend.reject(new Error("Native unavailable"));
+    await rThr(first, "Native unavailable");
+    mo(await c.reqMic(), mic("granted"));
+    expect(c.ask).toHaveBeenCalledTimes(2);
+
+    const u = spDeskFx();
+    const valid = [
+      [A, `${PREF}Accessibility`], [S, `${PREF}ScreenCapture`],
+      ["full-disk-access", `${PREF}AllFiles`], ["automation", `${PREF}Automation`],
+      ["local-network", `${PREF}LocalNetwork`],
+      ["notifications", "x-apple.systempreferences:com.apple.Notifications-Settings.extension"],
+    ] as const;
+    for (const [k] of valid) await u.perms.openSettings(k);
+    eq(u.open.mock.calls.map(([x]) => x), valid.map(([, x]) => x));
+    for (const bad of ["camera", "microphone?foo", "__proto__", "https://ex.com", undefined, {}, [M]]) {
+      await rThr(u.perms.openSettings(bad), "类型无效");
+    }
+    u.open.mockRejectedValueOnce(new Error("Settings failed"));
+    await rThr(u.perms.openSettings(M), "Settings failed");
+  });
+
+  it("enforces trusted frame, owner lifecycle & IPC args", async () => {
+    const f = spDeskFx();
+    const origin = "http://127.0.0.1:7799";
+    const mf = { origin };
+    const [wcDead, winDead] = [vi.fn(() => false), vi.fn(() => false)];
+    const owner = { isDestroyed: winDead, webContents: { mainFrame: mf, isDestroyed: wcDead } };
+    const ev = { sender: owner.webContents, senderFrame: mf } as unknown as IpcEvt;
+    const map = new Map<string, (e: IpcEvt, ...a: unknown[]) => unknown>();
+    let [curOwner, curOrigin]: [typeof owner | undefined, string | undefined] = [owner, origin];
+    cfgIpc({
+      ipc: { handle: (ch: string, fn: (e: IpcEvt, ...a: unknown[]) => unknown) => map.set(ch, fn) } as Pick<IpcMain, "handle">,
+      permissions: f.perms, owner: () => curOwner, rendererOrigin: () => curOrigin,
+    });
+    const inv = (ch: string, s = ev, ...a: unknown[]) => Promise.resolve().then(() => map.get(ch)!(s, ...a));
+    const [stCh, reqMic, open] = [`${CH}status`, `${CH}request-microphone`, `${CH}open-settings`];
+
+    for (const bad of [{ sender: {}, senderFrame: mf }, { sender: owner.webContents, senderFrame: { origin } }, { sender: owner.webContents, senderFrame: null }]) {
+      for (const ch of [stCh, reqMic, open]) await rThr(inv(ch, bad as unknown as IpcEvt, M), "无法从此页面");
+    }
+    const guards: Array<[string, () => unknown, () => unknown, unknown[]]> = [
+      [stCh, () => (mf.origin = "https://ex.com"), () => (mf.origin = origin), []],
+      [stCh, () => wcDead.mockReturnValue(true), () => wcDead.mockReturnValue(false), []],
+      [reqMic, () => winDead.mockReturnValue(true), () => winDead.mockReturnValue(false), []],
+      [stCh, () => (curOrigin = undefined), () => (curOrigin = origin), []],
+      [open, () => (curOwner = undefined), () => (curOwner = owner), [S]],
+    ];
+    for (const [ch, brk, fix, args] of guards) {
+      brk();
+      await rThr(inv(ch, ev, ...args), "无法从此页面");
+      fix();
+    }
+    for (const [ch, args, err] of [
+      [stCh, [{}], "参数无效"], [reqMic, ["camera"], "参数无效"], [open, [], "参数无效"],
+      [open, [S, "extra"], "参数无效"], [open, ["file:///private"], "类型无效"],
+    ] as Array<[string, unknown[], string]>) await rThr(inv(ch, ev, ...args), err);
+    eq(f.counts(), [0, 0, 0]);
+    mo(await inv(stCh), mic("not-determined"));
+    expect(f.ask).not.toHaveBeenCalled();
+    mo(await inv(reqMic), mic("granted"));
+    for (const k of [S, "full-disk-access", "automation"]) await inv(open, ev, k);
+    eq(f.open.mock.calls.map(([u]) => u), [`${PREF}ScreenCapture`, `${PREF}AllFiles`, `${PREF}Automation`]);
+  });
+
+  it("runs native agent CLI without a shell & guards errors", async () => {
+    const KEY = "KULO_AGENT_BROWSER_PATH";
+    const cli = (src: string) => {
+      const dir = useTempDir();
+      const script = path.join(dir, "tool.mjs");
+      writeFile(script, src);
+      return { cwd: dir, tool: "agent-browser" as const, args: [] as string[], env: { ...process.env, [KEY]: script } };
+    };
+    const echo = "let s=''\nfor await (const c of process.stdin) s += c\nconsole.log(JSON.stringify({success:true,args:process.argv.slice(2),input:s}))";
+    const text = "$(touch /tmp/never-created); `echo secret`\n--json";
+    eq(await runAgentCli({ ...cli(echo), args: ["fill", "@e1", "--", text], input: "piped" }), { success: true, args: ["fill", "@e1", "--", text], input: "piped" });
+    eq(await runAgentCli(cli("console.log(JSON.stringify({success:false,error:'Refused'}))\nprocess.exitCode=1")), { success: false, error: "Refused" });
+    const errs: Array<[string, Rec, Rec]> = [
+      ["process.stderr.write('tok')\nconsole.log('priv')\nprocess.exitCode=1", {}, { code: "CLI_INVALID_OUTPUT", message: "agent-browser returned no valid JSON response" }],
+      ["console.log(JSON.stringify({success:true,data:{}}))\nprocess.exitCode=7", {}, { code: "CLI_FAILED" }],
+      ["setInterval(()=>{},1000)", { timeoutMs: 40 }, { code: "CLI_TIMEOUT" }],
+      ["process.stdout.write('x'.repeat(1024*1024+1))", {}, { code: "CLI_OUTPUT_LIMIT" }],
+      ["", { env: { [KEY]: "private/secret" } }, { code: "CLI_CONFIGURATION", message: `${KEY} must be an absolute executable path` }],
+    ];
+    for (const [src, extra, exp] of errs) await expect(runAgentCli({ ...cli(src), ...extra })).rejects.toMatchObject(exp);
+    const ctrl = new AbortController();
+    const aborted = runAgentCli({ ...cli("setInterval(()=>{},1000)"), signal: ctrl.signal });
+    ctrl.abort();
+    await expect(aborted).rejects.toMatchObject({ code: "CLI_ABORTED" });
   });
 });

@@ -263,14 +263,17 @@ function driverFx() {
       throw new Error(msg);
     });
   };
+  const askD = (d: MainChromeFlowDriver, action: "prepare" | "submit" | "stop", w: string | Rec, cb = beforeSubmit) =>
+    isObj(action === "stop" ? d.stop(job) : action === "prepare" ? d.prepare(input, beforePrepare) : d.submit(input, cb), w);
   return {
-    job, state, calls, session, driver, newDrv, input, beforePrepare, beforeSubmit, n, hooks, prep, throwAfterRun,
-    prepIs: (w: string | Rec, d = driver) => isObj(d.prepare(input, beforePrepare), w),
-    subIs: (w: string | Rec, d = driver, cb = beforeSubmit) => isObj(d.submit(input, cb), w),
-    stopIs: (w: string | Rec, d = driver) => isObj(d.stop(job), w),
+    job, state, calls, session, driver, newDrv, input, beforePrepare, beforeSubmit, n, hooks, prep, throwAfterRun, askD,
+    prepIs: (w: string | Rec, d = driver) => askD(d, "prepare", w),
+    subIs: (w: string | Rec, d = driver, cb = beforeSubmit) => askD(d, "submit", w, cb),
+    stopIs: (w: string | Rec, d = driver) => askD(d, "stop", w),
     pollIs: (w: string | Rec) => isObj(driver.poll(job), w),
     runs: () => session.run.mock.calls.length, clr: () => session.run.mockClear(),
     nPrep: () => beforePrepare.mock.calls.length, nSub: () => beforeSubmit.mock.calls.length,
+    counts: () => [session.run.mock.calls.length, n.send, n.app, n.rej],
   };
 }
 type DriverFx = ReturnType<typeof driverFx>;
@@ -280,6 +283,17 @@ async function preppedFx() {
   return f;
 }
 
+function prepStop(stopFn?: FlowBrowserDriver["stop"]) {
+  const f = flowFx();
+  f.setPrepReady();
+  if (stopFn) f.d.stop = stopFn;
+  return f.svc.request(prepReq()).then(() => f);
+}
+async function subStart() {
+  const f = flowFx();
+  await f.svc.request(subReq());
+  return f;
+}
 function chromeFx(urls: string[] = [P1]) {
   let [disconnected, seq] = [false, 0];
   const mkPage = (init: string) => {
@@ -582,26 +596,24 @@ describe("Flow browser workflow & Env control", () => {
     );
     await c2.f.pr({ status: NR, submitted: false }, "job-one", c2.re);
     eq([typeof c2.f.jobs()["job-one"]?.preparedAt, c2.resv(), c2.f.b.clicks()], ["number", 1, 0]);
-    const f3 = flowFx();
-    let prompts = 0;
-    f3.d.prepare = vi.fn(async (i, before) => {
+    const f = flowFx();
+    f.d.prepare = vi.fn(async (i, before) => {
       if (i.job.preparedAt === undefined) {
         before(P1, ["https://storage.googleapis.com/old.mp4"]);
-        eq([typeof f3.jobs()[i.job.id]?.preparedAt, f3.jobs()[i.job.id]?.submittedAt], ["number", undefined]);
-        prompts++;
+        eq([typeof f.jobs()[i.job.id]?.preparedAt, f.jobs()[i.job.id]?.submittedAt], ["number", undefined]);
       }
       return { status: "ready", profileRef: "", prepared: true, quote: QUOTE };
     });
-    await f3.pr(PREP_OK);
-    await f3.pr(PREP_OK);
-    eq([prompts, nCalls(f3.d.submit)], [1, 0]);
-    const re3 = await f3.reopen();
-    await f3.pr(PREP_OK, "job-one", re3);
-    await f3.sb({ status: "running", submitted: true }, "job-one", re3);
-    eq(vi.mocked(f3.d.submit).mock.calls[0]![0].job.quote, QUOTE);
-    await f3.sb({ status: "running", submitted: true }, "job-one", re3);
-    await f3.pr({ status: "running", submitted: true }, "job-one", re3);
-    eq([prompts, f3.b.clicks(), nCalls(f3.d.prepare)], [1, 1, 3]);
+    await f.pr(PREP_OK);
+    await f.pr(PREP_OK);
+    eq(nCalls(f.d.submit), 0);
+    const re3 = await f.reopen();
+    await f.pr(PREP_OK, "job-one", re3);
+    await f.sb({ status: "running", submitted: true }, "job-one", re3);
+    eq(vi.mocked(f.d.submit).mock.calls[0]![0].job.quote, QUOTE);
+    await f.sb({ status: "running", submitted: true }, "job-one", re3);
+    await f.pr({ status: "running", submitted: true }, "job-one", re3);
+    eq([f.b.clicks(), nCalls(f.d.prepare)], [1, 3]);
     const c4 = await prepRestart(
       () => { throw new Error("Receipt lost"); },
       () => ({ status: "ready", profileRef: "", prepared: true, quote: QUOTE }),
@@ -636,18 +648,6 @@ describe("Flow browser workflow & Env control", () => {
   });
 
   it("handles stop semantics, submit serialization, chunk replay & bounded download/read", async () => {
-    const prepStop = async (stopFn?: FlowBrowserDriver["stop"]) => {
-      const f = flowFx();
-      f.setPrepReady();
-      if (stopFn) f.d.stop = stopFn;
-      await f.svc.request(prepReq());
-      return f;
-    };
-    const subStart = async () => {
-      const f = flowFx();
-      await f.svc.request(subReq());
-      return f;
-    };
     const f1 = await prepStop();
     await f1.go("stop", { status: "stopped", submitted: false }, { jobId: "job-one" });
     await f1.pr({ status: "stopped", submitted: false });
@@ -914,20 +914,30 @@ describe("main Chrome Flow native quote & fixed driver", () => {
     f1.state.confirmations = [];
     await f1.prepIs(NR);
     expect(f1.n.send).toBe(1);
-    for (const [mut, nP = 0] of [
-      [(f) => (f.n.settings = false), 1],
-      [(f) => (f.state.promptValue = "A user draft")],
-      [(f) => (f.state.promptCount = 2)],
-      [(f) => (f.state.confirmations = [{ text: Q5, context: "", approveIndex: 0, checked: false, disabled: false }])],
-      [(f) => (f.input.referencePaths = ["/private/reference.png"])],
-      [(f) => (f.input.modelId = "Veo 3.1 Lite")],
-      [(f) => (f.input.durationSeconds = 4)],
-    ] as Array<[(f: DriverFx) => unknown, number?]>) {
-      const f = driverFx();
-      mut(f);
-      await f.prepIs(NR);
-      eq([f.nPrep(), f.n.send, f.n.app], [nP, 0, 0]);
-    }
+    const checkMut = async (
+      kind: "prep" | "sub" | "stop",
+      muts: Array<(f: DriverFx, c: FlowMainPageState["confirmations"][number]) => unknown>,
+      nPre = 0,
+    ) => {
+      for (const mut of muts) {
+        const f = kind === "prep" ? driverFx() : await preppedFx();
+        mut(f, f.state.confirmations[0]!);
+        f.clr();
+        const before = [f.n.send, f.n.app, f.n.rej];
+        await (kind === "prep" ? f.prepIs(NR) : kind === "sub" ? f.subIs(NR) : f.stopIs(NR));
+        eq([kind === "prep" ? f.nPrep() : kind === "sub" ? f.nSub() : f.runs(), f.n.send, f.n.app, f.n.rej], [kind === "prep" ? nPre : 0, ...before]);
+      }
+    };
+    const [mutSettings]: Array<(f: DriverFx) => unknown> = [(f) => (f.n.settings = false)];
+    await checkMut("prep", [mutSettings], 1);
+    await checkMut("prep", [
+      (f) => (f.state.promptValue = "A user draft"),
+      (f) => (f.state.promptCount = 2),
+      (f) => (f.state.confirmations = [{ text: Q5, context: "", approveIndex: 0, checked: false, disabled: false }]),
+      (f) => (f.input.referencePaths = ["/private/reference.png"]),
+      (f) => (f.input.modelId = "Veo 3.1 Lite"),
+      (f) => (f.input.durationSeconds = 4),
+    ]);
     const f2 = driverFx();
     f2.state.alwaysConfirm = false;
     await f2.prep();
@@ -942,7 +952,7 @@ describe("main Chrome Flow native quote & fixed driver", () => {
     f2.beforeSubmit.mockClear();
     await f2.subIs("running");
     eq([f2.nSub(), f2.n.app], [0, 1]);
-    for (const mut of [
+    await checkMut("sub", [
       (_f, c) => (c.ownerJobId = "different-job"),
       (_f, c) => (c.text = Q5.replace("1 个", "2 个")),
       (_f, c) => (c.text = Q5.replace("5 个", "10 个")),
@@ -950,13 +960,8 @@ describe("main Chrome Flow native quote & fixed driver", () => {
       (f) => (f.input.modelId = "veo-3.1-lite"),
       (f, c) => f.state.confirmations.push(copy(c)),
       (f) => f.state.requestMarkers.push(f.job.id),
-      (f) => (f.n.settings = false),
-    ] as Array<(f: DriverFx, c: FlowMainPageState["confirmations"][number]) => unknown>) {
-      const f = await preppedFx();
-      mut(f, f.state.confirmations[0]!);
-      await f.subIs(NR);
-      eq([f.nSub(), f.n.app], [0, 0]);
-    }
+      mutSettings,
+    ]);
     const fMut = await preppedFx();
     const mutCb = vi.fn(() => {
       fMut.job.submittedAt = 20;
@@ -1025,17 +1030,11 @@ describe("main Chrome Flow native quote & fixed driver", () => {
     fThink.state.confirmations.push(origCard);
     await fThink.stopIs("stopped");
     eq([fThink.n.rej, fThink.n.send, fThink.n.app], [1, 1, 0]);
-    for (const mut of [
-      (f) => (f.state.confirmations[0]!.ownerJobId = "another-job"),
-      (f) => f.state.confirmations.push(copy(f.state.confirmations[0]!)),
+    await checkMut("stop", [
+      (f, c) => (c.ownerJobId = "another-job"),
+      (f, c) => f.state.confirmations.push(copy(c)),
       (f) => f.state.requestMarkers.push(f.job.id),
-    ] as Array<(f: DriverFx) => unknown>) {
-      const f = await preppedFx();
-      mut(f);
-      f.clr();
-      await f.stopIs(NR);
-      eq([f.runs(), f.n.rej, f.n.app], [0, 0, 0]);
-    }
+    ]);
     const fRace = await preppedFx();
     const runR = fRace.session.run.getMockImplementation()!;
     fRace.session.run.mockImplementationOnce(async (...a) => {

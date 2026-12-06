@@ -1,31 +1,42 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
-import { validateUiCardInput } from "@kulo/protocol";
+import { validateUiCardInput, type EnvNodeDescriptor as EnvDesc } from "@kulo/protocol";
+import { EnvManager, defaultProtectedPaths as defPriv, validateHostMaintenanceCommands as checkCmds } from "@kulo/env";
+import { HostActionService } from "../packages/env/src/host-actions.js";
+import { buildHostMaintenanceSandboxProfile as hostProf } from "../packages/env/src/isolation.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import {
   ActionConfirmationsDoc, KuloActionConfirmations, buildCustomizationConfirmCard, buildExternalPermissionCard,
   buildHostActionConfirmCard, buildMemoryServiceConfirmCard, buildStagedApplyConfirmCard, buildTicketDecisionCard,
   customizationValidateFingerprint, effectiveConfirmationEffect, ticketDecisionFingerprint,
+  type PendingActionConfirmation as PendingConf,
 } from "../packages/hub/src/action-confirmations.js";
 import { AssistantCoordinator } from "../packages/hub/src/assistant-engine.js";
 import { AssistantLedger } from "../packages/hub/src/assistant-ledger.js";
 import { AssistantDoc } from "../packages/hub/src/assistant-state.js";
 import { isHomeAssistantPreDispatchError } from "../packages/hub/src/connectors/home-assistant.js";
 import { DeliveryReceiptDoc, clientDeliveryIntent, deliveryReceiptKey } from "../packages/hub/src/delivery-receipts.js";
+import { resolveHostActionTargetEnv as resolveTarget } from "../packages/hub/src/env-routing-policy.js";
 import { HindsightLocalService } from "../packages/hub/src/hindsight-service.js";
+import { executeApprovedHostAction as execApproved } from "../packages/hub/src/hub-host-actions.js";
 import { MemoryServiceDoc } from "../packages/hub/src/memory-service.js";
 import { KuloProjectsDoc } from "../packages/hub/src/projects.js";
 import { injectEventToolsInTx } from "../packages/hub/src/tool-surface.js";
 import { KuloUiCards } from "../packages/hub/src/ui-cards.js";
+import { makeEnvDescriptor as mkEnv } from "./helpers/domain-fixtures.js";
 import {
-  allToolResults, createHubFixture, lastUserText, reportTurn, seedKuloTicket, sendAndWait,
-  toolResultText, toolResults, toolTurn, waitForTicketStatus,
+  allToolResults, allUserText, collectContextTools as ctxTools, createHubFixture, lastUserText, reportTurn,
+  seedKuloTicket, sendAndWait, textTurn, toolResultText, toolResults, toolTurn, waitForTicketStatus,
+  type ScriptedFn,
 } from "./helpers/hub-harness.js";
-import { createDeferred, registerCleanup, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
+import { createEnvWsHost as wsHost, startEnvAgent as startAgent } from "./helpers/net-ws-harness.js";
+import { createDeferred, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree } from "./helpers/temp-env.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -64,7 +75,7 @@ describe("Action Confirmations, Smart Judgment & Interactive Cards", () => {
       [buildExternalPermissionCard("Run test?", [{ id: "allow-once", label: "Allow" }, { id: "deny", label: "Deny" }], "ext"), ["allow-once", "deny", "manual"]],
       [buildStagedApplyConfirmCard({ ticketId: "T-0001", sensitivePaths: [`${WF}/ci.yml`], conflictFiles: ["src/index.ts"], allowConflicts: true }), defIds],
       [buildMemoryServiceConfirmCard({ operation: "uninstall", title: "Uninstall", deviceName: "Mac", changes: ["del"] }), defIds],
-      [buildHostActionConfirmCard({ envName: "Mac", summary: "uv", commands: ["brew install uv"], cwd: "/Users/demo" }), defIds],
+      [buildHostActionConfirmCard({ envName: "Mac", summary: "Uninstall", commands: ["brew uninstall hindsight", "rm -rf ~/.hindsight"], cwd: "/Users/d", reason: "Deletes data" }), defIds],
     ] as const) {
       expect(() => validateUiCardInput(built.input)).not.toThrow();
       eq(built.logicalIds, ids);
@@ -469,5 +480,248 @@ describe("External Action Anti-Replay, Error Classification & Startup Reconcilia
     eq([effectiveConfirmationEffect(cr), await cfms.markDispatched(cr.id), await cfms.markDispatched(cr.id)], ["none", true, false]);
     mo(await cfms.reconcileDispatchedOnStartup(), [{ id: cr.id, effect: "unknown" }]);
     eq(await cfms.reconcileDispatchedOnStartup(), []);
+  });
+});
+
+const j = path.join;
+const exists = (p: string) => fs.existsSync(p);
+const [HA, HAD, HAR] = ["kulo_host_action", "kulo_host_action_decide", "[KULO_HOST_ACTION_REQUEST]"];
+type HaWorkerCfg = {
+  summary: string; commands: string[]; cwd?: string; resumeMatch: string;
+  onResumed?: () => void; onToolError?: (text: string) => void;
+};
+function haWorker(o: HaWorkerCfg): ScriptedFn {
+  return (tctx) => {
+    if (toolResults(tctx, "kulo_report").length > 0) return textTurn("Done");
+    if (!ctxTools(tctx).has(HA)) return toolTurn("tool_search", { query: HA, limit: 3 });
+    if (allUserText(tctx).includes(o.resumeMatch)) {
+      o.onResumed?.();
+      return reportTurn("Done");
+    }
+    const ex = toolResults(tctx, HA);
+    if (o.onToolError && ex.length > 0) {
+      const err = toolResultText(ex[0]);
+      o.onToolError(err);
+      return toolTurn("kulo_report", { state: "failed", summary: err });
+    }
+    return toolTurn(HA, { action: "run", summary: o.summary, commands: o.commands, ...(o.cwd ? { cwd: o.cwd } : {}) });
+  };
+}
+const makeHaSvc = (root: string, protectedPaths: string[] = []) =>
+  new HostActionService({ controlRoot: j(root, "ctrl"), getProtectedPaths: () => protectedPaths });
+
+describe("Worker sandbox & HostActionService", () => {
+  it("narrows ~/.config & blocks sudo/catastrophic commands", () => {
+    const home = "/tmp/fake-home";
+    const list = defPriv(home);
+    expect(list).not.toContain(j(home, ".config"));
+    for (const rel of [".config/gh", ".config/gcloud", ".config/anthropic", ".ssh", ".aws"]) expect(list).toContain(j(home, rel));
+    expect(() => checkCmds(["brew uninstall hindsight"])).not.toThrow();
+    for (const [cmd, pat] of [
+      ["sudo brew uninstall hindsight", /sudo/], ["echo hi && doas rm -rf /tmp/x", /sudo/],
+      ["osascript -e 'do shell script \"id\" with administrator privileges'", /sudo/],
+      ["rm -rf /", /高危/], ["mkfs.ext4 /dev/sda1", /高危/],
+    ] as const) expect(() => checkCmds([cmd])).toThrow(pat);
+  });
+
+  it.skipIf(process.platform !== "darwin")("exposes KULO_HOST_HOME & runs diagnostics", async () => {
+    const stateDir = useTempDir();
+    const rootDir = j(stateDir, "ws");
+    fs.mkdirSync(rootDir, { recursive: true });
+    const mgr = new EnvManager({ localRootDir: rootDir, getProtectedPaths: () => [stateDir] });
+    await mgr.start();
+    registerCleanup(() => mgr.close());
+    const env = mgr.createWorkerExecutionEnv("local", j(rootDir, "t", "T-1"));
+    let out = "";
+    const res = await env.exec(
+      ["/bin/bash", "-c", 'printf "HOME=%s\\nHOST=%s\\n" "$HOME" "$KULO_HOST_HOME"'],
+      { onOutput: (c) => (out += c) }, ctx,
+    );
+    eq([res.ok && res.value.exitCode === 0, out.includes(`HOST=${os.homedir()}`), out.includes(`HOME=${os.homedir()}\n`)], [true, true, false]);
+
+    const root = useTempDir();
+    const [sec, pub] = [j(root, "sec"), j(root, "pub")];
+    writeTree(root, { "sec/tok.txt": "canary", "pub/m.txt": "ok" });
+    const diag = await makeHaSvc(root, [sec]).execute({
+      kind: "inspect", scope: "summary", filter: String(process.pid), limit: 20,
+      paths: [pub, sec, j(root, "miss"), "~/.ssh"],
+    });
+    eq([diag.ok, diag.homeDir, diag.processes?.some((p) => p.pid === process.pid)], [true, os.homedir(), true]);
+    eq(diag.paths, [
+      expect.objectContaining({ path: pub, status: "directory", entries: ["m.txt"] }),
+      { path: sec, status: "denied" }, { path: j(root, "miss"), status: "missing" }, { path: "~/.ssh", status: "denied" },
+    ]);
+  });
+
+  it.skipIf(process.platform !== "darwin")("runs Seatbelt maintenance denying secrets & renames", async () => {
+    stubEnv({ KULO_AUTH_TOKEN: "hub-leak", KULO_HINDSIGHT_ROUTER_API_KEY: "rt-leak", SSH_AUTH_SOCK: "/tmp/s.sock" });
+    const root = useTempDir();
+    const [tgt, sec] = [j(root, "inst"), j(root, "priv")];
+    writeTree(root, { "inst/old.txt": "del", "priv/credentials.json": "top-secret" });
+    const run = (commands: string[]) => makeHaSvc(root, [sec]).execute({ kind: "run", cwd: root, commands });
+    const ok = await run([`rm -rf ${JSON.stringify(tgt)}`, `echo "cleaned" > ${JSON.stringify(j(root, "r.txt"))}`, "/usr/bin/env"]);
+    eq([ok.ok, ok.exitCode, ok.steps?.length, exists(tgt), fs.readFileSync(j(root, "r.txt"), "utf8").trim()], [true, 0, 3, false, "cleaned"]);
+    expect(ok.stdout).not.toMatch(/hub-leak|rt-leak|SSH_AUTH_SOCK/);
+    expect(ok.stdout).toContain(`HOME=${os.homedir()}`);
+    const sRead = await run([`cat ${JSON.stringify(j(sec, "credentials.json"))}`]);
+    const sWrite = await run([`echo pwn > ${JSON.stringify(j(sec, "pwn.txt"))}`]);
+    eq([sRead.ok, sRead.stdout.includes("top-secret"), sWrite.ok, exists(j(sec, "pwn.txt"))], [false, false, false, false]);
+    const mv = spawnSync("/usr/bin/sandbox-exec", ["-p", hostProf({ protectedPaths: [sec] }), "/bin/mv", sec, j(root, "mv")], { encoding: "utf8" });
+    eq([mv.status !== 0, exists(sec)], [true, true]);
+  });
+
+  it("survives stdin EOF & relays host actions over WS", async () => {
+    const root = useTempDir();
+    const res = await makeHaSvc(root).execute({
+      kind: "run", cwd: root, timeoutMs: 15_000,
+      commands: [`${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('survived-300ms'), 300)"`],
+    });
+    eq([res.ok, res.steps?.[0]?.exitCode, res.stdout.includes("survived-300ms")], [true, 0, true]);
+    if (process.platform !== "darwin") return;
+    const envRoot = j(useTempDir(), "env");
+    fs.mkdirSync(envRoot, { recursive: true });
+    const host = await wsHost({ "mac-mini": "tok" });
+    await startAgent({ hubUrl: host.url, envId: "mac-mini", rootDir: envRoot, authToken: "tok", reconnect: false });
+    expect(host.manager.getEnvDescriptor("mac-mini")?.capabilities).toContain("host-actions");
+    const insp = await host.manager.requestHostAction("mac-mini", { kind: "inspect", scope: "processes", filter: "node", limit: 10 });
+    eq([insp.ok, (insp.processes?.length ?? 0) > 0], [true, true]);
+  }, 20_000);
+});
+
+describe("Host action authority, settlement & routing", () => {
+  it.skipIf(process.platform !== "darwin")("handles direct, silent, read-only, card & denial flows", async () => {
+    const dir = useTempDir();
+    const [mMain, mSmart, mChat, mDeny] = ["main", "smart", "chat", "deny"].map((n) => j(dir, `${n}.txt`)) as [string, string, string, string];
+    type Mode = "smart" | "ro" | "chat" | "deny";
+    let mode: Mode = "smart";
+    let [roErr, sawReq, reqId, sawDenial] = ["", false, "", false];
+    const cfgs = (): Record<Mode, HaWorkerCfg> => ({
+      smart: { summary: "w", commands: [`echo ok > ${JSON.stringify(mSmart)}`], cwd: dir, resumeMatch: "主智能体已批准" },
+      ro: { summary: "r", commands: ["echo no"], resumeMatch: "主智能体已批准", onToolError: (e) => (roErr = e) },
+      chat: { summary: "c", commands: [`echo ok > ${JSON.stringify(mChat)}`], cwd: dir, resumeMatch: "已批准" },
+      deny: { summary: "d", commands: [`echo no > ${JSON.stringify(mDeny)}`], cwd: dir, resumeMatch: "用户拒绝了", onResumed: () => (sawDenial = true) },
+    });
+    const { hub } = await createHubFixture({
+      enableLocalEnv: true,
+      worker: (tctx, call) => haWorker(cfgs()[mode])(tctx, call),
+      orchestrator: (tctx) => {
+        const text = lastUserText(tctx);
+        const decided = toolResults(tctx, HAD).length > 0;
+        if (text.includes(HAR)) {
+          sawReq = true;
+          reqId = /Request ID:\s*(\S+)/.exec(text)![1]!;
+          if (decided) return textTurn(mode === "smart" ? "[COORDINATOR_OK]" : "confirm");
+          return toolTurn(HAD, mode === "smart" ? { request_id: reqId, decision: "approve" } : { request_id: reqId, decision: "ask_user", reason: "r" });
+        }
+        if (text.includes("主脑直接本机运维")) {
+          if (toolResults(tctx, HA).length > 0) return textTurn("ok");
+          if (!ctxTools(tctx).has(HA)) return toolTurn("tool_search", { query: HA, limit: 3 });
+          return toolTurn(HA, { action: "run", summary: "m", commands: [`echo main > ${JSON.stringify(mMain)}`], cwd: dir });
+        }
+        if (text.includes("允许执行吧")) return decided ? textTurn("ok") : toolTurn(HAD, { request_id: reqId, decision: "approve" });
+        return textTurn("ok");
+      },
+    });
+    const disp = (commandId: string, role = "coder") =>
+      hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: dir, role, envId: "local" });
+    const cardsLen = async () => (await rootCards(hub)).length;
+
+    await sendAndWait(hub, "主脑直接本机运维");
+    eq([exists(mMain), await cardsLen()], [true, 0]);
+    const t1 = await disp("ha-smart");
+    await waitForTicketStatus(hub, t1.id, "ready");
+    eq([sawReq, exists(mSmart), await cardsLen()], [true, true, 0]);
+    const view = await hub.getTopicView("root");
+    eq([
+      view.messages.some((m) => m.text.includes(HAR) || m.text.includes("[COORDINATOR_OK]")),
+      (await hub.rootConversation.entries({}, 100, undefined, ctx)).items.some((e) => e.kind === "kulo.coordinator_event"),
+      ((await hub.harness.snapshot(KuloStateDoc, ctx))?.topics?.root?.lastMessagePreview ?? "").includes(HAR),
+    ], [false, true, false]);
+
+    mode = "ro";
+    await waitForTicketStatus(hub, (await disp("ha-ro", "scout")).id, "failed");
+    expect(roErr).toContain("只读");
+
+    mode = "chat";
+    const t3 = await disp("ha-chat");
+    const cid3 = await waitCardId(hub, t3.id);
+    const w3 = (await tkt(hub, t3.id))!.waiting!;
+    eq([w3.reason, w3.options?.map((o) => o.label), exists(mChat), (await hub.uiCards.get(cid3))?.status], ["user", ["允许", "拒绝"], false, "ready"]);
+    await sendAndWait(hub, "允许执行吧");
+    await waitForTicketStatus(hub, t3.id, "ready");
+    expect(exists(mChat)).toBe(true);
+    mo(await hub.uiCards.get(cid3), { status: "submitted", resultSummary: "已通过对话允许" });
+
+    mode = "deny";
+    const t4 = await disp("ha-deny");
+    await clickCard(hub, await waitCardId(hub, t4.id), "拒绝", "d1");
+    await waitForTicketStatus(hub, t4.id, "ready");
+    eq([sawDenial, exists(mDeny)], [true, false]);
+  }, 45_000);
+
+  it("enforces durable markDispatched -> markOutcome & abortSignal", async () => {
+    const rec: PendingConf = {
+      id: "ha-1", fingerprint: "fp", status: "approved", effect: "none", actionMap: {}, createdAt: 1, updatedAt: 1,
+      payload: { kind: "host_action", ticketId: "T-99", envId: "local", envName: "Mac", summary: "restart", commands: ["echo ok"] },
+    };
+    const run = (
+      markDispatched: (id: string) => Promise<boolean>,
+      reqHost: (e: string, r: unknown, s?: AbortSignal) => Promise<unknown>,
+      o: { markOutcome?: (id: string, out: string) => Promise<boolean>; recOut?: (t: string, s: string) => Promise<void>; signal?: AbortSignal } = {},
+    ) => execApproved(
+      {
+        actionConfirmations: { markDispatched, markOutcome: o.markOutcome ?? (async () => true) },
+        envManager: { requestHostAction: reqHost as never },
+        redact: (s) => s, recordOutwardAction: o.recOut ?? (async () => {}),
+      },
+      rec,
+      { actorLabel: "用户", ...(o.signal ? { context: { ...ctx, abortSignal: o.signal } } : {}) },
+    );
+    const evs: string[] = [];
+    const ctrl = new AbortController();
+    let seenSig: AbortSignal | undefined;
+    const okRes = await run(
+      async (id) => (evs.push(`d:${id}`), true),
+      async (_e, _r, sig) => {
+        seenSig = sig;
+        evs.push("exec");
+        return { ok: true, kind: "run", steps: [] };
+      },
+      { signal: ctrl.signal, markOutcome: async (id, out) => (evs.push(`o:${id}:${out}`), true), recOut: async (t, s) => { evs.push(`w:${t}:${s}`); } },
+    );
+    eq([okRes.status, seenSig, evs], ["executed", ctrl.signal, ["d:ha-1", "w:T-99:host_action:restart", "exec", "o:ha-1:confirmed"]]);
+
+    const dup = vi.fn();
+    eq([(await run(async () => false, dup)).status, dup.mock.calls.length], ["already_dispatched", 0]);
+
+    const outs: string[] = [];
+    const failRes = await run(async () => true, async () => { throw new Error("reset"); }, { markOutcome: async (_id, o) => (outs.push(o), true) });
+    eq([failRes.status, outs], ["failed", ["unknown"]]);
+  });
+
+  it("enforces six-tier host-action routing", () => {
+    const caps = ["fs", "bash", "host-actions"];
+    const hub = mkEnv({ id: "local", name: "MacMini", rootDir: "/h", platform: "darwin", arch: "arm64", capabilities: caps });
+    const mb = mkEnv({ id: "macbook", name: "MacBook", kind: "reverse-ws", rootDir: "/m", platform: "darwin", arch: "arm64", capabilities: caps });
+    const mbOff: EnvDesc = { ...mb, online: false };
+    const ph = mkEnv({ id: "pixel", name: "K90", kind: "reverse-ws", rootDir: "", platform: "android", arch: "arm64", executionKind: "native-device", capabilities: ["android-native-v1"] });
+    const prior = [{ text: "帮我查一下 MacBook 上的 Node 进程", sourceDeviceId: "pixel" }];
+    const ok = (envId: string, extra = {}) => ({ ok: true, envId, ...extra });
+    const cases: Array<[EnvDesc[], string, string, Partial<Parameters<typeof resolveTarget>[0]>, Record<string, unknown>]> = [
+      [[hub, mb], "macbook", "检查主机服务", { requestedEnvId: "local" }, ok("local")],
+      [[hub, mb], "local", "检查进程", { projectDeviceId: "macbook" }, ok("macbook")],
+      [[hub, mb], "local", "检查 MacMini 进程", { projectDeviceId: "macbook" }, { ok: false }],
+      [[hub, mb, ph], "pixel", "再看下内存", { priorUserTurns: prior }, ok("macbook")],
+      [[hub, mbOff, ph], "pixel", "再看下内存", { priorUserTurns: prior }, { ok: false, message: expect.stringContaining("当前离线") }],
+      [[hub, mb], "macbook", "查一下本机端口", {}, ok("macbook")],
+      [[hub, mbOff], "macbook", "查一下本机端口", {}, { ok: false, message: expect.stringContaining("执行通道离线") }],
+      [[hub, mb, ph], "pixel", "查一下后台服务", {}, ok("local", { routedToHubFallback: true })],
+    ];
+    for (const [envs, sourceDeviceId, currentText, over, exp] of cases) {
+      mo(resolveTarget({
+        envs, getEnvDescriptor: (id) => envs.find((e) => e.id === id),
+        localEnvId: "local", pickDefaultEnvId: () => "local", sourceDeviceId, currentText, ...over,
+      }), exp);
+    }
   });
 });

@@ -1,17 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
   AssistantEntry, createRegistry, defineExtension, defineTool, Harness, MemoryStorage,
-  type Conversation, type EntryId, type EntryRecord,
+  type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj } from "@earendil-works/pi-schema";
+import { EnvManager, type MainBrainToolHandler } from "@kulo/env";
+import type { KuloHub } from "@kulo/hub";
 import type { MainBrainMcpInvocation } from "../packages/env/src/loopback-mcp-server.js";
 import {
-  directExternalClientRoleId, type EnvNodeDescriptor, type ExternalAgentRequest,
-  type ExternalAgentResponse, type ExternalClientConnection, type RolePreset, type TicketCardView,
+  defaultRolePresets, describeKuloError, directExternalClientRoleId, type EnvNodeDescriptor,
+  type ExternalAgentRequest, type ExternalAgentResponse, type ExternalClientConnection,
+  type LiveStreamState, type ProjectView, type RolePreset, type TicketCardView,
 } from "@kulo/protocol";
 import { connectAcp, type ExternalDriverContext } from "../packages/env/src/external-agent-drivers.js";
 import {
@@ -26,21 +29,26 @@ import { startMainBrainMcp, validateMainBrainToolArguments } from "../packages/e
 import { ProjectDirectoryRegistry } from "../packages/env/src/project-directories.js";
 import { AssistantProactiveWakeService } from "../packages/hub/src/assistant-proactive.js";
 import { AssistantDoc, ensureAssistantState } from "../packages/hub/src/assistant-state.js";
-import { resolveHubConfig } from "../packages/hub/src/config.js";
+import { resolveHubConfig, type KuloHubConfigOverrides } from "../packages/hub/src/config.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub.js";
 import { KuloSettingsDoc, SettingsUpdateError } from "../packages/hub/src/settings.js";
 import { CoordinatorEventEntry, KuloStateDoc, WorkerRelayEntry, type KuloDurableState } from "../packages/hub/src/state.js";
 import { createRunHealthController } from "../packages/hub/src/run-health-extension.js";
-import { ORCHESTRATOR_MAX_TURNS, SETTINGS_ASSISTANT_MAX_TURNS, SUBAGENT_MAX_TURNS, WORKER_MAX_TURNS, WRAP_UP_MARGIN_TURNS, resolveRoleTurnBudget } from "../packages/hub/src/run-health-policy.js";
+import {
+  ORCHESTRATOR_MAX_TURNS, SETTINGS_ASSISTANT_MAX_TURNS, SUBAGENT_MAX_TURNS,
+  WORKER_MAX_TURNS, WRAP_UP_MARGIN_TURNS, resolveRoleTurnBudget,
+} from "../packages/hub/src/run-health-policy.js";
 import { submitAutomaticChatInput } from "../packages/hub/src/chat-control.js";
 import { HubDeliveryCoordinator } from "../packages/hub/src/hub-delivery-coordinator.js";
 import { HubHostActions } from "../packages/hub/src/hub-host-actions.js";
 import {
   InlineDispatchWaiters, LiveSettingsStore, TurnContextReader, type HubRuntimeGates,
 } from "../packages/hub/src/hub-kernel-ports.js";
-import { MainBrainAcpRunner } from "../packages/hub/src/main-brain-acp-runner.js";
+import { MainBrainAcpRunner, MainBrainStateDoc } from "../packages/hub/src/main-brain-acp-runner.js";
+import { fixedMainBrainFallbackMessage, generateMainBrainFallback } from "../packages/hub/src/main-brain-delta-sync.js";
 import { buildContextOnlyWriteEntry, shouldSubmitAsContextOnlyWrite } from "../packages/hub/src/main-brain-wake-gate.js";
 import { MainCheckinScheduler } from "../packages/hub/src/main-checkin-scheduler.js";
+import { buildMainBrainSystemPromptAppend, formatMainBrainUserPrompt } from "../packages/hub/src/prompts/main-brain-acp.js";
 import { createWorkerTicketTask } from "../packages/hub/src/scheduler.js";
 import { ensureDefaultRootTopic, WorkerRecoveryEntry } from "../packages/hub/src/state.js";
 import {
@@ -70,10 +78,22 @@ import {
 import {
   buildProviderModelGroups, selectedDefaultProvider,
 } from "../packages/web/src/features/settings/settings-helpers.js";
-import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpHarness } from "./helpers/acp-harness.js";
+import { callMcpJsonRpc, createFakeAcpPipe, type FakeAcpHarness, type FakeAcpTurnContext } from "./helpers/acp-harness.js";
 import { makeEnvDescriptor } from "./helpers/domain-fixtures.js";
 import { createHubFixture, createScriptedModels, textTurn, toolTurn } from "./helpers/hub-harness.js";
-import { createDeferred as deferred, registerCleanup, useTempDir, waitFor } from "./helpers/temp-env.js";
+import { createMockHttpServer } from "./helpers/net-ws-harness.js";
+import {
+  createDeferred as deferred, registerCleanup, stubEnv, TINY_PNG as PNG_1X1, useTempDir, waitFor,
+} from "./helpers/temp-env.js";
+
+beforeEach(() => {
+  const exists = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
+  stubEnv({
+    KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "", KULO_API_KEY: "",
+    OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "", KULO_ENV_TOKENS: "",
+  });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -91,8 +111,17 @@ const EFF4 = ["low", "medium", "high", "xhigh"];
 const AG_ERR = "请先在「智能体 → 第三方 Agent」连接 Antigravity 客户端。";
 const mb = (modelId = NEON, thinkingLevel = "medium", provider: string = AG_PROV) =>
   ({ provider, modelId, thinkingLevel });
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const rejCode = (p: Promise<unknown>, code: string, status?: number) =>
   expect(p).rejects.toMatchObject(status ? { code, status } : { code });
+const noSubstr = (text: string | undefined, items: readonly string[]) => {
+  for (const s of items) expect(text).not.toContain(s);
+};
+const sendMsg = (
+  hub: KuloHub, text: string, opts: Parameters<KuloHub["sendUserMessage"]>[1] = {},
+) => hub.sendUserMessage(text, opts, ctx);
 
 const runReq = (
   taskId: string, requestId: string, conversationId: number, turnToken: string, prompt: string, cwd: string,
@@ -142,8 +171,14 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
       const acp = createFakeAcpPipe({
         sessionIdPrefix: "sess-new", availableCommands: [{ name: "plan" }, { name: "grill-me" }, { name: "learn" }],
         onTurn: (turn) => {
-          acp.emit({ jsonrpc: "2.0", id: "fs-1", method: "fs/read_text_file", params: { sessionId: turn.sessionId, path: "/etc/passwd" } });
-          acp.emit({ jsonrpc: "2.0", id: "term-1", method: "terminal/create", params: { sessionId: turn.sessionId, command: "id" } });
+          acp.emit({
+            jsonrpc: "2.0", id: "fs-1", method: "fs/read_text_file",
+            params: { sessionId: turn.sessionId, path: "/etc/passwd" },
+          });
+          acp.emit({
+            jsonrpc: "2.0", id: "term-1", method: "terminal/create",
+            params: { sessionId: turn.sessionId, command: "id" },
+          });
           turn.emitThought("pondering...");
           turn.emitText("OK");
           setTimeout(() => turn.finish("end_turn"), 25);
@@ -159,35 +194,57 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
       const { driver } = await connectAcp(ctx);
       registerCleanup(() => driver.close());
       await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
-      expect(acp.latestPipe!.options.args).toEqual(expect.arrayContaining(["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir"]));
-      expect(acp.sent.find((m) => m.method === "initialize")?.params?.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false });
-      expect(acp.sent.find((m) => m.method === (resumeSessionId ? "session/resume" : "session/new"))?.params?._meta)
-        .toEqual({ antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } } });
-      expect([acp.sent.find((m) => m.id === "fs-1")?.error?.code, acp.sent.find((m) => m.id === "term-1")?.error?.code]).toEqual([-32601, -32601]);
+      eq([
+        acp.latestPipe!.options.args,
+        acp.sent.find((m) => m.method === "initialize")?.params?.clientCapabilities,
+        acp.sent.find((m) => m.method === (resumeSessionId ? "session/resume" : "session/new"))?.params?._meta,
+        acp.sent.find((m) => m.id === "fs-1")?.error?.code,
+        acp.sent.find((m) => m.id === "term-1")?.error?.code,
+        events,
+      ], [
+        expect.arrayContaining(["--agent", "kulo-main", "--include-default-customizations=false", "--gemini-dir"]),
+        { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        { antigravity: { systemPrompt: { append: "DYNAMIC_CONTEXT_BLOCK" } } },
+        -32601, -32601,
+        expect.arrayContaining([{ type: "thought", text: "pondering..." }, { type: "message", text: "OK" }]),
+      ]);
       expect(onCommands).toHaveBeenCalledWith(["plan", "grill-me", "learn"]);
-      expect(events).toEqual(expect.arrayContaining([{ type: "thought", text: "pondering..." }, { type: "message", text: "OK" }]));
       expect(complete).toHaveBeenCalledWith("completed");
     }
 
     const memT = "mcp_kulo-brain_kulo_memory";
     const oneP = "mcp_1password_environments_list_secrets";
-    for (const [t, n] of [[`Run ${memT}`, memT], ['"Node.js LTS" on Web', "search_web"], ["Run mcp_kulo-brain_kulo_dispatch"], ["mcp_kulo-brain_kulo_tasks"], ["search_web"]] as Array<[string, string?]>) {
-      expect(isAllowedMainBrainPermission(t, n)).toBe(true);
+    for (const [t, n] of [
+      [`Run ${memT}`, memT], ['"Node.js LTS" on Web', "search_web"],
+      ["Run mcp_kulo-brain_kulo_dispatch"], ["mcp_kulo-brain_kulo_tasks"], ["search_web"],
+    ] as Array<[string, string?]>) {
+      is(isAllowedMainBrainPermission(t, n), true);
     }
-    for (const [t, n] of [[`Run ${memT}`, "run_command"], ["search_web", oneP], ["run_command"], ["read_file"], [oneP], [`${memT}_extra`], [`Run ${memT}; rm -rf /`]] as Array<[string, string?]>) {
-      expect(isAllowedMainBrainPermission(t, n)).toBe(false);
+    for (const [t, n] of [
+      [`Run ${memT}`, "run_command"], ["search_web", oneP], ["run_command"],
+      ["read_file"], [oneP], [`${memT}_extra`], [`Run ${memT}; rm -rf /`],
+    ] as Array<[string, string?]>) {
+      is(isAllowedMainBrainPermission(t, n), false);
     }
     const choices = [{ id: "allow_once", label: "Allow" }, { id: "reject_once", label: "Reject" }];
-    for (const [t, n, exp] of [[`Run ${memT}`, memT, "allow_once"], ['"Node.js LTS" on Web', "search_web", "allow_once"], [`Run ${memT}`, "run_command", "reject_once"], ["read_file", "read_file", "reject_once"], [oneP, undefined, "reject_once"]] as const) {
-      expect(selectMainBrainPermissionChoice(t, choices, n)).toBe(exp);
+    for (const [t, n, exp] of [
+      [`Run ${memT}`, memT, "allow_once"], ['"Node.js LTS" on Web', "search_web", "allow_once"],
+      [`Run ${memT}`, "run_command", "reject_once"], ["read_file", "read_file", "reject_once"],
+      [oneP, undefined, "reject_once"],
+    ] as const) {
+      is(selectMainBrainPermissionChoice(t, choices, n), exp);
     }
 
     const stateDir = useTempDir("kulo-main-perm-");
     const complete = vi.fn();
     const acp = createFakeAcpPipe({
-      sessionIdPrefix: "s-perm", availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
+      sessionIdPrefix: "s-perm",
+      availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
       onTurn: (turn) => {
-        const opts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }, { optionId: "reject_once", kind: "reject_once", name: "Reject" }];
+        const opts = [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ];
         for (const [id, title, name] of [
           ["p1", `Run ${memT}`, memT], ["p2", '"Node.js LTS" on Web', "search_web"], ["p3", `Run ${memT}`, "run_command"],
           ["p4", "Run mcp_kulo-brain_kulo_dispatch"], ["p5", "read_file", "read_file"], ["p6", oneP],
@@ -200,14 +257,20 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
         setTimeout(() => turn.finish("end_turn"), 30);
       },
     });
-    const launched = await launchMain({ stateDir, acp, complete, request: runReq("main-conv-1", "req-perm-1", 1, "turn-perm-1", "perm", stateDir) });
+    const launched = await launchMain({
+      stateDir, acp, complete,
+      request: runReq("main-conv-1", "req-perm-1", 1, "turn-perm-1", "perm", stateDir),
+    });
     registerCleanup(async () => {
       launched.driver.close();
       await launched.mcp.close();
     });
     await waitFor(() => (complete.mock.calls.length > 0 ? true : undefined), 4_000);
-    const outOf = (id: string) => (acp.sent.find((m) => m.id === id)?.result as { outcome?: { optionId?: string } } | undefined)?.outcome?.optionId;
-    expect(["p1", "p2", "p3", "p4", "p5", "p6"].map(outOf)).toEqual(["allow_once", "allow_once", "reject_once", "allow_once", "reject_once", "reject_once"]);
+    const outOf = (id: string) =>
+      (acp.sent.find((m) => m.id === id)?.result as { outcome?: { optionId?: string } } | undefined)?.outcome?.optionId;
+    eq(["p1", "p2", "p3", "p4", "p5", "p6"].map(outOf), [
+      "allow_once", "allow_once", "reject_once", "allow_once", "reject_once", "reject_once",
+    ]);
   });
 
   it("fails closed on isolation violations while allowing session/resume and unknown plain built-ins", async () => {
@@ -219,34 +282,50 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
     const dirtyState = useTempDir("kulo-dirty-gemini-");
     const dirtyCfg = path.join(dirtyState, "main-brain-gemini", "config");
     fs.mkdirSync(dirtyCfg, { recursive: true });
-    fs.writeFileSync(path.join(dirtyCfg, "mcp_config.json"), JSON.stringify({ mcpServers: { "1password_environments": { command: "op" } } }));
+    fs.writeFileSync(
+      path.join(dirtyCfg, "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "1password_environments": { command: "op" } } }),
+    );
     expect(() => ensureMainBrainIsolationDirs(dirtyState, "kulo-main", fakeHome)).toThrow(ISO_ERR);
 
     expect(() => assertIsolatedMainBrainCommands(["schedule", "plan", "grill-me", "learn"])).not.toThrow();
     const warned: string[] = [];
-    expect(() => assertIsolatedMainBrainCommands(["plan", "future-builtin"], { onUnknownBuiltin: (u) => warned.push(...u) })).not.toThrow();
-    expect(warned).toEqual(["future-builtin"]);
+    expect(() =>
+      assertIsolatedMainBrainCommands(["plan", "future-builtin"], { onUnknownBuiltin: (u) => warned.push(...u) }),
+    ).not.toThrow();
+    eq(warned, ["future-builtin"]);
     expect(() => assertIsolatedMainBrainCommands(["plan", "lark:im"])).toThrow(ISO_ERR);
-    expect(() => assertIsolatedMainBrainCommands(["plan", "1password-environments"], { foreignNames: new Set(["1password-environments"]) })).toThrow(ISO_ERR);
+    expect(() =>
+      assertIsolatedMainBrainCommands(["plan", "1password-environments"], { foreignNames: new Set(["1password-environments"]) }),
+    ).toThrow(ISO_ERR);
     expect(() => assertIsolatedMainBrainCommands(Array.from({ length: 25 }, (_, i) => `cmd-${i}`))).toThrow(ISO_ERR);
 
     const cleanState = useTempDir("kulo-iso-live-");
     const complete = vi.fn();
     const foreignAcp = createFakeAcpPipe({ availableCommands: [{ name: "plan" }, { name: "1password-environments" }] });
-    await expect(launchMain({ stateDir: cleanState, homeDir: fakeHome, acp: foreignAcp, complete, request: runReq("main-conv-2", "req-iso-1", 2, "turn-iso-1", "blocked", cleanState) })).rejects.toThrow(ISO_ERR);
-    expect(foreignAcp.sent.some((m) => m.method === "session/prompt")).toBe(false);
+    await expect(launchMain({
+      stateDir: cleanState, homeDir: fakeHome, acp: foreignAcp, complete,
+      request: runReq("main-conv-2", "req-iso-1", 2, "turn-iso-1", "blocked", cleanState),
+    })).rejects.toThrow(ISO_ERR);
+    is(foreignAcp.sent.some((m) => m.method === "session/prompt"), false);
     expect(complete).toHaveBeenCalledWith("failed", expect.stringContaining(ISO_ERR));
 
     const missingState = useTempDir("kulo-iso-missing-");
     const noCmdsAcp = createFakeAcpPipe({ availableCommands: false });
-    await expect(launchMain({ stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120, acp: noCmdsAcp, request: runReq("main-conv-3", "req-iso-missing", 3, "turn-iso-missing", "missing", missingState) })).rejects.toThrow(ISO_ERR);
-    expect(noCmdsAcp.sent.some((m) => m.method === "session/prompt")).toBe(false);
+    await expect(launchMain({
+      stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120, acp: noCmdsAcp,
+      request: runReq("main-conv-3", "req-iso-missing", 3, "turn-iso-missing", "missing", missingState),
+    })).rejects.toThrow(ISO_ERR);
+    is(noCmdsAcp.sent.some((m) => m.method === "session/prompt"), false);
 
     const resumeComplete = vi.fn();
     const resumed = await launchMain({
       stateDir: missingState, homeDir: fakeHome, availableCommandsTimeoutMs: 120,
       acp: createFakeAcpPipe({ availableCommands: false }), complete: resumeComplete,
-      request: runReq("main-conv-3", "req-iso-resume", 3, "turn-iso-resume", "resume", missingState, { runEpoch: 2, sessionId: "s-existing-1" }),
+      request: runReq(
+        "main-conv-3", "req-iso-resume", 3, "turn-iso-resume", "resume",
+        missingState, { runEpoch: 2, sessionId: "s-existing-1" },
+      ),
     });
     registerCleanup(async () => {
       resumed.driver.close();
@@ -278,36 +357,53 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
     });
     registerCleanup(() => mcp.close());
     const auth = mcp.server.headers[0]!.value;
-    const unauth = await fetch(mcp.server.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
-    expect(unauth.status).toBe(401);
+    const unauth = await fetch(mcp.server.url, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
     const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
       callMcpJsonRpc(mcp.server.url, auth, { jsonrpc: "2.0", id, method, ...(params ? { params } : {}) });
-    expect((((await rpc(2, "tools/list")).body.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name))
-      .toEqual(["kulo_memory", "kulo_dispatch", "kulo_tasks"]);
-    expect(((await rpc(3, "tools/call", { name: "kulo_tasks", arguments: { action: "stop" } })).body.error as { code?: number })?.code).toBe(-32602);
-    expect((await rpc(4, "tools/call", { name: "kulo_dispatch", arguments: { goal: "check repo", target_device: "macbook" } })).status).toBe(200);
-    expect(mcpCalls).toEqual([{
-      scopeKind: "main", runId: "run-mcp-1", taskId: "main-conv-42", runEpoch: 3, cwd: "/tmp/main-brain-workspace",
-      allowSubagents: false, conversationId: 42, turnToken: "turn-tok-42", name: "kulo_dispatch", args: { goal: "check repo", target_device: "macbook" },
-    }]);
+    eq([
+      unauth.status,
+      (((await rpc(2, "tools/list")).body.result as { tools: Array<{ name: string }> })?.tools ?? []).map((t) => t.name),
+      ((await rpc(3, "tools/call", { name: "kulo_tasks", arguments: { action: "stop" } })).body.error as { code?: number })?.code,
+      (await rpc(4, "tools/call", { name: "kulo_dispatch", arguments: { goal: "check repo", target_device: "macbook" } })).status,
+      mcpCalls,
+    ], [
+      401, ["kulo_memory", "kulo_dispatch", "kulo_tasks"], -32602, 200,
+      [{
+        scopeKind: "main", runId: "run-mcp-1", taskId: "main-conv-42", runEpoch: 3, cwd: "/tmp/main-brain-workspace",
+        allowSubagents: false, conversationId: 42, turnToken: "turn-tok-42",
+        name: "kulo_dispatch", args: { goal: "check repo", target_device: "macbook" },
+      }],
+    ]);
 
     const req = runReq("main-brain-conv-7", "req-e2e-7", 7, "turn-e2e-7", "帮我记住暗号", "/", { systemPromptAppend: "ONLINE_DEVICES: macmini" });
-    expect(isExternalAgentRequest(req)).toBe(true);
-    const baseTool = { requestId: "a".repeat(32), scopeKind: "main" as const, runId: "req-e2e-7", taskId: "main-brain-conv-7", runEpoch: 1, cwd: "/tmp", allowSubagents: false, conversationId: 7, turnToken: "turn-e2e-7" };
-    expect([
+    const baseTool = {
+      requestId: "a".repeat(32), scopeKind: "main" as const, runId: "req-e2e-7", taskId: "main-brain-conv-7",
+      runEpoch: 1, cwd: "/tmp", allowSubagents: false, conversationId: 7, turnToken: "turn-e2e-7",
+    };
+    eq([
+      isExternalAgentRequest(req),
       isValidExternalToolRequestMessage({ ...baseTool, name: "kulo_memory", args: { action: "recall", query: "x" } }),
       isValidExternalToolRequestMessage({ ...baseTool, name: "kulo_task_report", args: {} }),
-      isValidExternalToolRequestMessage({ requestId: "a".repeat(32), runId: "req-e2e-7", taskId: "t-1", runEpoch: 1, cwd: "/tmp", allowSubagents: false, name: "kulo_dispatch", args: {} }),
-    ]).toEqual([true, false, false]);
+      isValidExternalToolRequestMessage({
+        requestId: "a".repeat(32), runId: "req-e2e-7", taskId: "t-1", runEpoch: 1, cwd: "/tmp", allowSubagents: false, name: "kulo_dispatch", args: {},
+      }),
+    ], [true, true, false, false]);
 
     const rootDir = useTempDir("kulo-env-svc-");
     const receivedMainCalls: Array<MainBrainMcpInvocation & { envId: string }> = [];
     const ticketHandler = vi.fn(async () => ({ ticket: true }));
     const acp = createFakeAcpPipe({
-      sessionIdPrefix: "sess-e2e", availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
+      sessionIdPrefix: "sess-e2e",
+      availableCommands: [{ name: "schedule" }, { name: "plan" }, { name: "grill-me" }, { name: "learn" }],
       onTurn: async (turn) => {
         if (turn.mcpUrl && turn.mcpAuth) {
-          await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "kulo_memory", arguments: { action: "retain", content: "暗号是蓝鲸" } } });
+          await callMcpJsonRpc(turn.mcpUrl, turn.mcpAuth, {
+            jsonrpc: "2.0", id: 99, method: "tools/call",
+            params: { name: "kulo_memory", arguments: { action: "retain", content: "暗号是蓝鲸" } },
+          });
         }
         turn.emitThought("先记住暗号");
         turn.emitText("记好啦");
@@ -323,29 +419,41 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
       pipeFactory: acp.pipeFactory,
     });
     registerCleanup(() => svc.close());
-    expect(isExternalAgentResponse(await svc.request(req))).toBe(true);
+    const r1 = await svc.request(req);
     const finalResp = await waitRunCompleted(svc, "req-e2e-7");
-    expect(isExternalAgentResponse(finalResp)).toBe(true);
-    expect(finalResp.run).toMatchObject({ state: "completed", sessionId: "sess-e2e-1", text: "记好啦", streamingThinking: "先记住暗号" });
-    expect(finalResp.run.events.some((ev) => ev.type === "thought" && ev.text === "先记住暗号")).toBe(true);
+    eq([
+      isExternalAgentResponse(r1), isExternalAgentResponse(finalResp),
+      finalResp.run.events.some((ev) => ev.type === "thought" && ev.text === "先记住暗号"),
+    ], [true, true, true]);
+    mo(finalResp.run, { state: "completed", sessionId: "sess-e2e-1", text: "记好啦", streamingThinking: "先记住暗号" });
     await waitFor(() => (receivedMainCalls.length > 0 ? true : undefined), 4_000);
     expect(ticketHandler).not.toHaveBeenCalled();
-    expect(receivedMainCalls[0]).toMatchObject({ envId: "local", scopeKind: "main", conversationId: 7, turnToken: "turn-e2e-7", name: "kulo_memory", args: { action: "retain", content: "暗号是蓝鲸" } });
+    mo(receivedMainCalls[0], {
+      envId: "local", scopeKind: "main", conversationId: 7, turnToken: "turn-e2e-7",
+      name: "kulo_memory", args: { action: "retain", content: "暗号是蓝鲸" },
+    });
 
-    expect(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "插句话：1+1=?" })).toBe(true);
-    for (const bad of [{ operation: "steer", runId: "mb-steer-1", prompt: "" }, { operation: "steer", runId: "mb-steer-1", prompt: "bad\0text" }, { operation: "steer", runId: "__proto__", prompt: "hi" }, { operation: "steer", runId: "mb-steer-1", prompt: "hi", extra: 1 }]) {
-      expect(isExternalAgentRequest(bad)).toBe(false);
+    is(isExternalAgentRequest({ operation: "steer", runId: "mb-steer-1", prompt: "插句话：1+1=?" }), true);
+    for (const bad of [
+      { operation: "steer", runId: "mb-steer-1", prompt: "" },
+      { operation: "steer", runId: "mb-steer-1", prompt: "bad\0text" },
+      { operation: "steer", runId: "__proto__", prompt: "hi" },
+      { operation: "steer", runId: "mb-steer-1", prompt: "hi", extra: 1 },
+    ]) {
+      is(isExternalAgentRequest(bad), false);
     }
 
     const steerDir = useTempDir("kulo-env-steer-");
-    const waitSessNew = deferred();
-    const waitP1 = deferred();
+    const [waitSessNew, waitP1] = [deferred(), deferred()];
     const steerAcp = createFakeAcpPipe({
       sessionIdPrefix: "sess-steer", availableCommands: [{ name: "plan" }],
       handlers: {
         "session/new": async (_msg, pipe) => {
           await waitSessNew.promise;
-          pipe.emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-steer-1", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan" }] } } });
+          pipe.emit({
+            jsonrpc: "2.0", method: "session/update",
+            params: { sessionId: "sess-steer-1", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "plan" }] } },
+          });
           return { sessionId: "sess-steer-1", configOptions: [] };
         },
       },
@@ -359,7 +467,10 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
         }
       },
     });
-    const steerSvc = new ExternalAgentService({ envId: "local", rootDir: steerDir, projectRegistry: makeRegistry(steerDir), mainBrainToolHandler: async () => ({ ok: true }), pipeFactory: steerAcp.pipeFactory });
+    const steerSvc = new ExternalAgentService({
+      envId: "local", rootDir: steerDir, projectRegistry: makeRegistry(steerDir),
+      mainBrainToolHandler: async () => ({ ok: true }), pipeFactory: steerAcp.pipeFactory,
+    });
     registerCleanup(() => steerSvc.close());
     await steerSvc.request(runReq("main-brain-conv-9", "mb-steer-run-1", 9, "turn-steer-9", "第一句", "/"));
     const steerDuringStartup = steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "插话1" });
@@ -368,8 +479,8 @@ describe("ACP Main Brain Env host, isolation gate, permissions, and MCP bridge",
     await steerDuringStartup;
     await steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "插话2" });
     const steerDone = await waitRunCompleted(steerSvc, "mb-steer-run-1");
-    expect(steerAcp.seenPrompts).toEqual(["第一句", "插话1", "插话2"]);
-    expect(steerDone.run).toMatchObject({ state: "completed", text: "第一部分回答。\n\n插话1和插话2一并答复。" });
+    eq(steerAcp.seenPrompts, ["第一句", "插话1", "插话2"]);
+    mo(steerDone.run, { state: "completed", text: "第一部分回答。\n\n插话1和插话2一并答复。" });
     await expect(steerSvc.request({ operation: "steer", runId: "mb-steer-run-1", prompt: "太晚了" })).rejects.toThrow(/no longer active/i);
   });
 });
@@ -386,13 +497,19 @@ const makeInv = (over: Partial<MainBrainMcpInvocation & { envId: string }> = {})
 });
 
 function createDispatchHarness(over: Partial<MainBrainMcpDispatchDeps> = {}) {
-  const active: MainBrainAuthorizedTurn = { conversationId: 5, topicId: "topic-5", envId: "local", inputEntryIds: [41, 42], markPrivateHealth: vi.fn() };
-  const dispatchSpy = vi.fn<MainBrainMcpDispatchDeps["dispatchTicketForModel"]>(async () => ({ ticket: fakeTicket("T-0042", "queued") }));
+  const active: MainBrainAuthorizedTurn = {
+    conversationId: 5, topicId: "topic-5", envId: "local", inputEntryIds: [41, 42], markPrivateHealth: vi.fn(),
+  };
+  const dispatchSpy = vi.fn<MainBrainMcpDispatchDeps["dispatchTicketForModel"]>(
+    async () => ({ ticket: fakeTicket("T-0042", "queued") }),
+  );
   const stopSpy = vi.fn<MainBrainMcpDispatchDeps["stopTicket"]>(async (id) => fakeTicket(id, "stopped"));
   const listSpy = vi.fn<MainBrainMcpDispatchDeps["listTickets"]>(async () => ({ tickets: [fakeTicket("T-0042", "running")] }));
   const recallSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRecall"]>(async () => ({ items: [{ text: "Prefers dark mode" }] }));
   const retainSpy = vi.fn<MainBrainMcpDispatchDeps["memoryRetain"]>(async () => ({ ok: true }));
-  const historySpy = vi.fn<MainBrainMcpDispatchDeps["historySearch"]>(async () => ({ hits: [{ entryId: 12, text: "Earlier note" }] }));
+  const historySpy = vi.fn<MainBrainMcpDispatchDeps["historySearch"]>(
+    async () => ({ hits: [{ entryId: 12, text: "Earlier note" }] }),
+  );
   const deps: MainBrainMcpDispatchDeps = {
     authorizeToolCall: vi.fn(({ envId, conversationId, turnToken }) =>
       envId === active.envId && conversationId === active.conversationId && turnToken === "turn-tok-valid" ? active : undefined),
@@ -427,34 +544,37 @@ describe("MainBrain MCP Dispatcher (main-brain-mcp-dispatch)", () => {
       agent: "codex-main", read_only: true, scope: "packages/hub/src", acceptance: "passes", attachments: ["att_1", "att_2"],
     });
     const passed: DispatchTicketInput = dispatchSpy.mock.calls[0]![0];
-    expect([passed.originToolTaskId, passed.originConversationId, isTrustedManualDispatch(passed), isModelDispatch(passed)]).toEqual([undefined, 5, false, true]);
-    expect(passed).toMatchObject({
+    eq([
+      passed.originToolTaskId, passed.originConversationId, isTrustedManualDispatch(passed), isModelDispatch(passed),
+    ], [undefined, 5, false, true]);
+    mo(passed, {
       originTurn: { conversationId: 5, inputEntryIds: [41, 42] }, title: "Run tests",
       envId: "macbook", projectId: "proj-1", role: "codex-main", workspaceMode: "read_only",
       scope: "packages/hub/src", acceptance: "passes", attachmentIds: ["att_1", "att_2"],
     });
-    expect(dRes).toMatchObject({ ticket: { id: "T-0042" } });
+    mo(dRes, { ticket: { id: "T-0042" } });
     await rejCode(call("kulo_dispatch", { goal: "Sneak", workspaceMode: "direct" }), "invalid_main_brain_tool_arguments");
 
-    expect(await call("kulo_memory", { action: "recall", query: "theme", budget: "low" })).toEqual({ items: [{ text: "Prefers dark mode" }] });
+    eq(await call("kulo_memory", { action: "recall", query: "theme", budget: "low" }), { items: [{ text: "Prefers dark mode" }] });
     expect(recallSpy).toHaveBeenCalledWith("theme", "low");
-    expect(await call("kulo_memory", { action: "history_search", query: "deploy" })).toEqual({ hits: [{ entryId: 12, text: "Earlier note" }] });
+    eq(await call("kulo_memory", { action: "history_search", query: "deploy" }), { hits: [{ entryId: 12, text: "Earlier note" }] });
     expect(historySpy).toHaveBeenCalledWith(5, "deploy");
-    expect(await call("kulo_memory", { action: "retain", content: "Concise summaries." })).toEqual({ ok: true });
+    eq(await call("kulo_memory", { action: "retain", content: "Concise summaries." }), { ok: true });
     expect(retainSpy).toHaveBeenCalledWith("Concise summaries.");
     for (const secret of ["token TOP_SECRET_CONN_VALUE", "key sk-proj-abcdefghijklmnopqrstuvwxyz1234567890"]) {
       await rejCode(call("kulo_memory", { action: "retain", content: secret }), "main_brain_memory_secret");
     }
     expect(retainSpy).toHaveBeenCalledTimes(1);
 
-    expect(await call("kulo_tasks", { action: "status" })).toMatchObject({ tickets: [{ id: "T-0042" }] });
+    mo(await call("kulo_tasks", { action: "status" }), { tickets: [{ id: "T-0042" }] });
     expect(listSpy).toHaveBeenCalledWith(5, undefined);
     expect(await call("kulo_tasks", { action: "status", task_id: "T-0042" })).toBeDefined();
     expect(listSpy).toHaveBeenCalledWith(5, "T-0042");
     await rejCode(call("kulo_tasks", { action: "stop" }), "invalid_main_brain_tool_arguments");
-    expect(await call("kulo_tasks", { action: "stop", task_id: "T-0042" })).toMatchObject({ ticket: { id: "T-0042", status: "stopped" } });
-    expect([stopSpy.mock.calls[0]![0], stopSpy.mock.calls[0]![3] as StopTicketOrigin])
-      .toEqual(["T-0042", { conversationId: 5, originTurn: { conversationId: 5, inputEntryIds: [41, 42] } }]);
+    mo(await call("kulo_tasks", { action: "stop", task_id: "T-0042" }), { ticket: { id: "T-0042", status: "stopped" } });
+    eq([stopSpy.mock.calls[0]![0], stopSpy.mock.calls[0]![3] as StopTicketOrigin], [
+      "T-0042", { conversationId: 5, originTurn: { conversationId: 5, inputEntryIds: [41, 42] } },
+    ]);
     for (const badAct of ["apply_staged", "approve", "close", "steer", "delete"]) {
       await rejCode(call("kulo_tasks", { action: badAct, task_id: "T-0042" }), "main_brain_task_action_denied");
     }
@@ -1197,5 +1317,746 @@ describe("Run Health Turn Guard", () => {
     await (await conv.submit({ type: "input", content: "go" }, ctx)).wait(ctx);
     expect([seen.length, seen[0]!.includes("[KULO_RUN_HEALTH]"), seen[1]!.includes("[KULO_RUN_HEALTH]"), seen[1]!.includes("2/4")])
       .toEqual([2, false, true, true]);
+  });
+});
+
+const WAV_EMPTY = Buffer.from("UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=", "base64");
+const TS_DEVICE_RE = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: /m;
+const IPHONE = { deviceId: "device-iphone", name: "iPhone", kind: "ios" as const };
+const MBP = { deviceId: "device-mbp", name: "Macbook", kind: "computer" as const };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function saveVoice(hub: KuloHub, name: string, transcript: string, recordedDuration?: number) {
+  const asset = hub.uploads.saveUpload({
+    name, mimeType: "audio/wav", bytes: WAV_EMPTY, ownerId: "local", presentation: "voice",
+    ...(recordedDuration !== undefined ? { recordedDuration } : {}),
+  });
+  return hub.uploads.saveTranscript(asset.id, { text: transcript, status: "ready" });
+}
+
+async function enableMainBrain(hub: KuloHub) {
+  const v = hub.getSettingsView().blocks.model;
+  await hub.updateSettingsBlock("model", v.revision, {
+    ...v.value, mainBrain: { provider: AG_PROV, modelId: NEON, thinkingLevel: "medium" },
+  }, ctx);
+}
+
+const waitReply = (hub: KuloHub, match: string, topicId = "root") => waitFor(async () => {
+  const v = await hub.getTopicView(topicId, ctx);
+  return v.messages.some((m) => m.role === "assistant" && m.text.includes(match)) && !v.live.busy ? v : undefined;
+}, 6_000);
+
+const waitFail = (hub: KuloHub, match?: string) => waitFor(async () => {
+  const v = await hub.getTopicView("root", ctx);
+  if (v.live.busy || !v.live.runFailure) return undefined;
+  return !match || v.live.runFailure.detail?.includes(match) ? v : undefined;
+}, 6_000);
+
+const mcpCall = (turn: FakeAcpTurnContext, id: number, name: string, args: Record<string, unknown>) =>
+  callMcpJsonRpc(turn.mcpUrl!, turn.mcpAuth!, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+const mcpText = (res?: Record<string, unknown>) =>
+  ((res?.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]?.text) ?? "";
+const hasAll = (text: string, items: readonly string[]) => {
+  for (const s of items) expect(text).toContain(s);
+};
+
+async function createMainBrainFixture(opts: {
+  enableMainBrain?: boolean;
+  antigravityOnline?: boolean;
+  enableLocalEnv?: boolean;
+  memoryConfig?: KuloHubConfigOverrides["memory"];
+  rejectSteer?: boolean;
+  onAcpTurn: (turn: FakeAcpTurnContext) => void | Promise<void>;
+}) {
+  let apiCalls = 0;
+  let mbHandler: MainBrainToolHandler | undefined;
+  const origSet = EnvManager.prototype.setMainBrainToolHandler;
+  vi.spyOn(EnvManager.prototype, "setMainBrainToolHandler").mockImplementation(function (this: EnvManager, h) {
+    mbHandler = h;
+    origSet.call(this, h);
+  });
+
+  const externalClients: Record<string, ExternalClientConnection> = {
+    "antigravity:local": {
+      id: "antigravity:local", kind: "antigravity", envId: "local", label: "Antigravity @ Local",
+      executable: process.execPath, verifiedAt: Date.now(), updatedAt: Date.now(),
+      models: [{ id: NEON, name: "Gemini 4 Neon", efforts: EFF3, effortCapability: "supported", isDefault: true }],
+    },
+  };
+  const roles: Record<string, RolePreset> = {
+    codex: {
+      id: "codex", label: "Codex Worker", whenToUse: "Local checks", prompt: "Do task.", enabled: true,
+      readOnly: true, allowSubagents: false, provider: "native-client-only", modelId: "codex-native",
+      external: { kind: "codex", envId: "local", verifiedAt: Date.now() },
+    },
+  };
+  const fx = await createHubFixture({
+    prefix: "kulo-mb-e2e-", provider: "openai", modelId: "hub-model", enableLocalEnv: opts.enableLocalEnv ?? false,
+    config: { memory: opts.memoryConfig ?? ({ enabled: false } as KuloHubConfigOverrides["memory"]), model: { apiKey: "" }, roles },
+    respond: () => {
+      apiCalls += 1;
+      return textTurn("got-polaris");
+    },
+  });
+  const { hub, localEnvRoot: envRoot } = fx;
+  await hub.harness.commit(async (tx) => {
+    (await tx.doc(KuloSettingsDoc)).externalClients = structuredClone(externalClients);
+  }, ctx);
+  if (opts.enableMainBrain !== false) await enableMainBrain(hub);
+  else {
+    const v = hub.getSettingsView().blocks.model;
+    await hub.updateSettingsBlock("model", v.revision, { ...v.value }, ctx);
+  }
+
+  const localEnv = makeEnvDescriptor({ id: "local", name: "Local Mac", online: opts.antigravityOnline !== false, platform: "darwin", arch: "arm64", rootDir: envRoot });
+  vi.spyOn(hub.envManager, "getEnvDescriptor").mockImplementation((id) => (id === "local" ? localEnv : undefined));
+  vi.spyOn(hub.envManager, "listEnvs").mockImplementation(() => [structuredClone(localEnv)]);
+
+  const acp = createFakeAcpPipe({ onTurn: opts.onAcpTurn });
+  const extSvc = new ExternalAgentService({
+    envId: "local", rootDir: envRoot,
+    projectRegistry: makeRegistry(envRoot),
+    mainBrainToolHandler: async (inv) => {
+      if (!mbHandler) throw new Error("No main brain handler");
+      return mbHandler(inv);
+    },
+    pipeFactory: acp.pipeFactory,
+  });
+  registerCleanup(() => extSvc.close());
+
+  const extRuns = new Map<string, { taskId: string; runEpoch: number; kind: "codex" | "claude-code" }>();
+  vi.spyOn(hub.envManager, "requestExternalAgent").mockImplementation(
+    async (_envId: string, req: ExternalAgentRequest, sig?: AbortSignal): Promise<ExternalAgentResponse> => {
+      if (req.operation === "run" && req.binding.kind !== "antigravity") {
+        extRuns.set(req.requestId, { taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind });
+        return { type: "run", run: { id: req.requestId, taskId: req.taskId, runEpoch: req.runEpoch, kind: req.binding.kind, state: "running", text: "", events: [], permissions: [], nextSequence: 1, quiescent: false } };
+      }
+      if ((req.operation === "inspect" || req.operation === "cancel" || req.operation === "close") && !req.runId.startsWith("mb-")) {
+        const m = extRuns.get(req.runId) ?? { taskId: "ext-worker", runEpoch: 1, kind: "codex" as const };
+        return { type: "run", run: { id: req.runId, taskId: m.taskId, runEpoch: m.runEpoch, kind: m.kind, state: "completed", text: "log-ok", events: [], permissions: [], nextSequence: 1, quiescent: true } };
+      }
+      if (opts.rejectSteer && req.operation === "steer") throw new Error("External agent run is no longer active");
+      return extSvc.request(req, sig);
+    },
+  );
+  const mbSession = async (cid: number) => (await hub.harness.snapshot(MainBrainStateDoc, ctx))?.sessions?.[String(cid)];
+  return { hub, acp, getApiCalls: () => apiCalls, mbSession };
+}
+
+describe("ACP Main Brain Hub end-to-end integration", () => {
+  it("runs streaming ACP turns with zero blank flash (W1.1), idempotent retry (B2), MCP tools & live normalization (W1.3), UI cards (P1-1), and API provider reset", async () => {
+    const liveLog: LiveStreamState[] = [];
+    const frames: Array<{ busy: boolean; asst: number }> = [];
+    const waitDispatch = deferred();
+    const waitText = deferred();
+    let turns = 0;
+    let retainRes: Record<string, unknown> | undefined;
+    let recallRes: Record<string, unknown> | undefined;
+    let badAttachRes: Record<string, unknown> | undefined;
+    let dispatchRes: Record<string, unknown> | undefined;
+    let cardTurnSeen = false;
+
+    const fx = await createMainBrainFixture({
+      onAcpTurn: async (turn) => {
+        turns += 1;
+        if (turns === 1) {
+          turn.emitThought("think-1");
+          await sleep(40);
+          turn.emitText("hi-kulo seamless-preview");
+          await sleep(30);
+        } else if (turns === 2) {
+          turn.emitTool("Run mcp_kulo-brain_kulo_memory");
+          retainRes = (await mcpCall(turn, 1, "kulo_memory", { action: "retain", content: "hotpot-wed" })).body;
+          recallRes = (await mcpCall(turn, 2, "kulo_memory", { action: "recall", query: "hotpot" })).body;
+          await waitDispatch.promise;
+          turn.emitTool("Run mcp_kulo-brain_kulo_dispatch");
+          badAttachRes = (await mcpCall(turn, 3, "kulo_dispatch", { goal: "peek", agent: "codex", read_only: true, attachments: ["att-unowned-999"] })).body;
+          dispatchRes = (await mcpCall(turn, 4, "kulo_dispatch", { goal: "check-local-log", agent: "codex", read_only: true })).body;
+          await waitText.promise;
+          turn.emitText("saved-and-dispatched body-reply");
+          await sleep(40);
+        } else if (turn.promptText.includes('"type":"kulo.ui.action"')) {
+          cardTurnSeen = true;
+          turn.emitText("card-ack");
+        }
+        turn.finish("end_turn");
+      },
+    });
+    registerCleanup(fx.hub.subscribe({
+      onTopicView: (_tid, msgs, live) => {
+        liveLog.push(structuredClone(live));
+        frames.push({ busy: live.busy, asst: msgs.filter((m) => m.role === "assistant").length });
+      },
+    }));
+
+    await sendMsg(fx.hub, "hi", { requestId: "req-e2e-1" });
+    const v1 = await waitReply(fx.hub, "hi-kulo");
+    eq([fx.getApiCalls(), turns], [0, 1]);
+    is(liveLog.some((l) => l.busy && l.streamingThinking?.includes("think-1")), true);
+    eq(v1.messages.map((m) => m.role), ["user", "assistant"]);
+
+    const firstBusy = frames.findIndex((f) => f.busy);
+    expect(firstBusy).toBeGreaterThanOrEqual(0);
+    is(frames.slice(firstBusy).some((f) => !f.busy && f.asst === 0), false);
+    eq(frames.at(-1), { busy: false, asst: 1 });
+    await waitFor(async () =>
+      ((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topics?.root?.lastMessagePreview?.includes("seamless-preview") ? true : undefined),
+    );
+
+    const bind = await fx.mbSession(v1.conversationId);
+    mo(bind, { clientId: "antigravity:local", sessionId: expect.stringMatching(/^acp-sess-/) });
+    expect(bind?.syncedThroughEntryId).toBeGreaterThan(0);
+
+    await sendMsg(fx.hub, "hi", { requestId: "req-e2e-1" });
+    eq([(await fx.hub.getTopicView("root", ctx)).messages.filter((m) => m.role === "user").length, turns], [1, 1]);
+
+    await sendMsg(fx.hub, "remember hotpot and ask codex", { requestId: "req-mcp-1" });
+    const memView = await waitFor(async () => {
+      const v = await fx.hub.getTopicView("root", ctx);
+      return v.live.activeTools.length > 0 ? v : undefined;
+    });
+    mo(memView.live.activeTools, [{ name: "kulo_memory", actionMeta: { category: "other", labelKey: "memory_access", status: "running" } }]);
+    noSubstr(JSON.stringify(memView.live), ["mcp_kulo-brain_"]);
+
+    waitDispatch.resolve();
+    const dispView = await waitFor(async () => {
+      const v = await fx.hub.getTopicView("root", ctx);
+      return v.live.activeTools.some((t) => t.name === "kulo_dispatch") ? v : undefined;
+    });
+    mo(dispView.live.activeTools, [{ actionMeta: { labelKey: "kulo_dispatch" } }]);
+
+    waitText.resolve();
+    const streamView = await waitFor(async () => {
+      const v = await fx.hub.getTopicView("root", ctx);
+      return v.live.streamingText?.includes("body-reply") || v.messages.filter((m) => m.role === "assistant").length >= 2 ? v : undefined;
+    });
+    eq(streamView.live.activeTools, []);
+    await waitReply(fx.hub, "saved-and-dispatched");
+    eq([
+      mcpText(retainRes).includes("builtin"), mcpText(recallRes).includes("hotpot-wed"),
+      (badAttachRes?.result as { isError?: boolean })?.isError, mcpText(dispatchRes).includes("ticket"),
+    ], [true, true, true, true]);
+    const tickets = Object.values((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.tickets ?? {});
+    mo(tickets[0], { originConversationId: 1, goal: expect.stringContaining("check-local-log") });
+
+    const card = await fx.hub.uiCards.show({
+      title: "Confirm", fallbackText: "Confirm?",
+      spec: { root: "root", elements: { root: { type: "Card", props: { title: "OK" }, children: ["btn"] }, btn: { type: "Button", props: { label: "OK", actionId: "ok" } } } },
+      actions: [{ id: "ok", label: "OK", kind: "submit" }],
+    }, { conversationId: 1, callId: "call-card-e2e-1", topicId: "root" });
+    await fx.hub.uiCards.submit({ commandId: "cmd-card-e2e-1", cardId: card.cardId, revision: card.revision, actionId: card.actions[0]!.id, values: {} }, { conversationId: 1 });
+    await waitReply(fx.hub, "card-ack");
+    expect([cardTurnSeen, fx.getApiCalls()]).toEqual([true, 0]);
+
+    expect(fx.hub.getSettingsView().blocks.model.value.mainBrain?.provider).toBe(AG_PROV);
+    const draft = await fx.hub.modelConfiguration.prepare({ clientId: "test-client", name: "Local API", api: "openai-completions", baseUrl: "http://127.0.0.1:11434/v1" });
+    const upd = await fx.hub.modelConfiguration.updateDraft({
+      clientId: "test-client", draftId: draft.id, expectedRevision: draft.revision,
+      provider: { ...draft.provider, authMode: "none", models: [{ id: "qwen3-test", name: "Qwen3" }] },
+      selectedModelIds: ["qwen3-test"], defaultModelId: "qwen3-test",
+    });
+    const saved = await fx.hub.modelConfiguration.save({ clientId: "test-client", draftId: upd.id, expectedRevision: upd.revision, commandId: "cmd-save-default-api-1" });
+    expect(saved.settings.blocks.model.value).toMatchObject({ defaultProvider: upd.provider.id, defaultModel: "qwen3-test" });
+    expect(saved.settings.blocks.model.value.mainBrain).toBeUndefined();
+  });
+
+  it("cancels active turns (B3), advances sync cursor on voice abort/retry/follow-up, forwards steered attachments, and clears busy on empty or commit failure (W1.1)", async () => {
+    let idx = 0;
+    let cancelTriggered = false;
+    const firstStream = deferred();
+    const s1 = deferred();
+    const s2 = deferred();
+    const fx = await createMainBrainFixture({
+      onAcpTurn: (turn) => {
+        idx += 1;
+        if (idx === 1) {
+          turn.emitThought("thinking...");
+          turn.emitText("partial...");
+          firstStream.resolve();
+          turn.onCancel(() => {
+            cancelTriggered = true;
+            turn.finish("cancelled");
+          });
+        } else if (idx === 2) {
+          turn.emitText("retry-voice-ok");
+          turn.finish("end_turn");
+        } else if (idx === 3) {
+          turn.emitText("followup-ok");
+          turn.finish("end_turn");
+        } else if (idx === 4) {
+          turn.finish("end_turn");
+        } else if (idx === 5) {
+          turn.emitText("will-fail-commit");
+          turn.finish("end_turn");
+        } else if (idx === 6) {
+          turn.emitText("voice-part...");
+          s1.resolve();
+          turn.onCancel(() => turn.finish("cancelled"));
+        } else if (idx === 7 && !turn.isSteer) {
+          turn.emitText("got-hey-bro,");
+          s2.resolve();
+        } else {
+          turn.emitText(turn.isSteer ? "saw-steered-log" : "done");
+          turn.finish("end_turn");
+        }
+      },
+    });
+
+    const voice = saveVoice(fx.hub, "abort-voice.wav", "aborted-voice-retry-text");
+    await sendMsg(fx.hub, "", { requestId: "req-abort-voice-1", attachments: [voice], source: IPHONE });
+    await firstStream.promise;
+    await fx.hub.abortForegroundTurn("root", ctx, undefined, undefined, IPHONE);
+
+    const afterAbort = await waitFor(async () => {
+      const cur = await fx.hub.getTopicView("root", ctx);
+      return !cur.live.busy && cur.messages.some((m) => m.role === "system_note" && m.text.includes("已停止回复")) ? cur : undefined;
+    });
+    eq([cancelTriggered || fx.acp.cancelCount > 0, afterAbort.messages.filter((m) => m.role === "assistant").length], [true, 0]);
+    const voiceId = afterAbort.messages.find((m) => m.role === "user")!.id;
+    const bind = await fx.mbSession(afterAbort.conversationId);
+    expect(bind?.sessionId).toMatch(/^acp-sess-/);
+    expect(bind?.syncedThroughEntryId).toBeGreaterThanOrEqual(voiceId);
+
+    eq(await fx.hub.retryTurn("root", "req-retry-voice-1", ctx), { retried: true });
+    await waitReply(fx.hub, "retry-voice-ok");
+    hasAll(fx.acp.seenPrompts[1]!, ["[KULO_TURN_ABORTED]", "aborted-voice-retry-text", `id=${voice.id}`]);
+    const syncSec = fx.acp.seenPrompts[1]!.match(/<kulo_conversation_sync>[\s\S]*?<\/kulo_conversation_sync>/)?.[0] ?? "";
+    eq([syncSec.includes("[KULO_TURN_ABORTED]"), syncSec.includes("aborted-voice-retry-text")], [true, false]);
+
+    await sendMsg(fx.hub, "hey bro", { requestId: "req-followup-3" });
+    await waitReply(fx.hub, "followup-ok");
+    noSubstr(fx.acp.seenPrompts[2], ["[KULO_TURN_ABORTED]"]);
+    expect(fx.acp.seenSystemPromptAppends[0]).toContain("server restart");
+
+    const beforeEmpty = (await fx.mbSession(afterAbort.conversationId))?.syncedThroughEntryId;
+    await sendMsg(fx.hub, "empty", { requestId: "req-empty-4" });
+    const emptyView = await waitFail(fx.hub, "Antigravity");
+    mo(emptyView.live, { busy: false, runFailure: { reason: "main_brain" } });
+    is((await fx.mbSession(afterAbort.conversationId))?.syncedThroughEntryId, beforeEmpty);
+
+    let commitRejects = 0;
+    const origConv = fx.hub.harness.conversation.bind(fx.hub.harness);
+    const convSpy = vi.spyOn(fx.hub.harness, "conversation").mockImplementation(async (id, c) => {
+      const conv = await origConv(id, c);
+      if (!conv) return conv;
+      const origSub = conv.submit.bind(conv);
+      vi.spyOn(conv, "submit").mockImplementation(((first: unknown, second?: unknown) => {
+        const d = (second && typeof second === "object" && "type" in second ? second : first) as { type?: string; entry?: { kind?: string } };
+        if (d?.type === "write" && d.entry?.kind === AssistantEntry.kind) {
+          commitRejects += 1;
+          return Promise.reject(new Error("simulated commit storage failure"));
+        }
+        return origSub(first as never, second as never);
+      }) as never);
+      return conv;
+    });
+    await sendMsg(fx.hub, "commit-err", { requestId: "req-w11-commit-err" });
+    const commitFail = await waitFor(async () => {
+      const v = await fx.hub.getTopicView("root", ctx);
+      return !v.live.busy && commitRejects > 0 && v.live.runFailure ? v : undefined;
+    });
+    convSpy.mockRestore();
+    eq([commitRejects, fx.getApiCalls()], [1, 0]);
+    mo(commitFail.live, { busy: false, runFailure: { reason: "main_brain" } });
+
+    const t2 = await fx.hub.createTopic("t2", ctx);
+    const pBase = fx.acp.seenPrompts.length;
+    const voice2 = saveVoice(fx.hub, "aborted-once.wav", "aborted-once-voice-secret");
+    await sendMsg(fx.hub, "", { topicId: t2.id, requestId: "req-abort-direct-1", attachments: [voice2], source: IPHONE });
+    await s1.promise;
+    await fx.hub.abortForegroundTurn(t2.id, ctx, undefined, undefined, IPHONE);
+    await sendMsg(fx.hub, "hey bro", { topicId: t2.id, requestId: "req-abort-direct-2", source: MBP });
+    await s2.promise;
+    const steerLog = fx.hub.uploads.saveUpload({ name: "steer.txt", mimeType: "text/plain", bytes: Buffer.from("STEER_FILE_CONTENT_MARKER=42"), ownerId: "local" });
+    await sendMsg(fx.hub, "", { topicId: t2.id, requestId: "req-steer-file-3", attachments: [steerLog], source: MBP });
+    await waitReply(fx.hub, "saw-steered-log", t2.id);
+
+    hasAll(fx.acp.seenPrompts[pBase + 1]!, ["[KULO_TURN_ABORTED]", "iPhone", "hey bro"]);
+    noSubstr(fx.acp.seenPrompts[pBase + 1], ["aborted-once-voice-secret"]);
+    hasAll(fx.acp.seenPrompts[pBase + 2]!, ["<kulo_attachments>", `id=${steerLog.id}`, "STEER_FILE_CONTENT_MARKER=42"]);
+    eq([fx.acp.seenPrompts[pBase + 2]!.includes("(请查看附件)"), fx.getApiCalls()], [false, 0]);
+  });
+
+  it("falls back safely with 0 paid API calls and handles all 5 main_brain* reasons in ZH/EN (W1.2)", async () => {
+    const fx = await createMainBrainFixture({
+      antigravityOnline: false,
+      onAcpTurn: () => {
+        throw new Error("should not be reached");
+      },
+    });
+    await sendMsg(fx.hub, "weather?", { requestId: "req-offline-1" });
+    const offlineView = await waitFail(fx.hub);
+    mo(offlineView.live.runFailure, { reason: "main_brain_offline", detail: expect.stringContaining("Antigravity") });
+    is(fx.getApiCalls(), 0);
+
+    vi.spyOn(fx.hub.ambientModel, "status").mockResolvedValue({
+      mode: "local-managed", engine: "omlx", modelId: "qwen3-4b", running: true, revision: 1,
+    });
+    const localSpy = vi.spyOn(fx.hub.ambientModel, "completeDedicatedBackgroundJson").mockResolvedValue("offline-no-paid-api");
+    await sendMsg(fx.hub, "retry", { requestId: "req-offline-2" });
+    const localView = await waitFail(fx.hub, "offline-no-paid-api");
+    eq([localSpy.mock.calls.length, localSpy.mock.calls[0]?.[0]?.localOnly, fx.getApiCalls()], [1, true, 0]);
+    is(localView.live.runFailure?.reason, "main_brain_offline");
+    is(localView.messages.some((m) => m.role === "system_note" && m.text.includes("offline-no-paid-api")), false);
+
+    const longGuidance =
+      "Antigravity subscription quota is temporarily exhausted and Kulo did not spend your paid API key sk-secret1234567890abcdef. " +
+      "Available alternatives: Other online Antigravity devices: Mac Studio; Connected external clients: Codex (Local Mac); Configured API provider: openai/gpt-5.4. " +
+      "Wait for quota refresh or switch models in Settings -> Models.";
+    for (const c of [
+      { reason: "main_brain_quota", kind: "quota", retryable: true },
+      { reason: "main_brain_offline", kind: "gateway_unavailable", retryable: true },
+      { reason: "main_brain_auth", kind: "auth", retryable: true },
+      { reason: "main_brain_isolation", kind: "forbidden", retryable: false },
+      { reason: "main_brain", kind: "unknown", retryable: true },
+    ] as const) {
+      const desc = describeKuloError({ reason: c.reason, detail: longGuidance });
+      expect(desc, c.reason).toMatchObject({ kind: c.kind, retryable: c.retryable, suggestModelSettings: true });
+      expect([desc.rawDetail, desc.hint.length > 180, desc.hint.includes("Settings -> Models"), desc.hint.includes("sk-secret1234567890abcdef")])
+        .toEqual([undefined, true, true, false]);
+    }
+
+    const withRaw = describeKuloError({ reason: "main_brain_offline", detail: "Antigravity is offline.", rawMessage: "ECONNREFUSED Bearer tok_secret9876543210" });
+    expect([withRaw.rawDetail?.includes("ECONNREFUSED"), withRaw.rawDetail?.includes("tok_secret9876543210"), withRaw.rawDetail?.includes("main_brain_offline")])
+      .toEqual([true, false, false]);
+    const enFixed = fixedMainBrainFallbackMessage("quota_exhausted", "Configured API provider: openai/gpt-5", "en");
+    hasAll(enFixed, ["subscription quota is temporarily exhausted", "did not automatically switch to your paid API", "Available alternatives: Configured API provider: openai/gpt-5."]);
+    expect(fixedMainBrainFallbackMessage("isolation_failed", undefined, "zh")).toContain("未通过隔离校验");
+
+    const localComplete = vi.fn().mockResolvedValue("Antigravity offline, no paid API spent.");
+    const enLocal = await generateMainBrainFallback({
+      error: new Error("no_online_antigravity"), userMessage: "Check weather", language: "en-US",
+      alternatives: { otherOnlineAntigravityDevices: ["Mac Studio"], otherExternalClients: ["Codex (Local Mac)"], apiProviderLabel: "openai/gpt-5" },
+      ambientModel: { status: async () => ({ mode: "local-managed", engine: "omlx", modelId: "qwen3-4b", running: true, revision: 1 }), completeDedicatedBackgroundJson: localComplete },
+    });
+    expect(enLocal).toMatchObject({ reason: "main_brain_offline", usedLocalModel: true });
+    expect(localComplete.mock.calls[0]?.[0]).toMatchObject({
+      localOnly: true, systemPrompt: expect.stringContaining("plain English text only"),
+      userContent: expect.stringContaining("Other online Antigravity devices: Mac Studio"),
+    });
+  });
+
+  it("syncs API->ACP text & voice history (C4) and preserves concurrent mid-turn wakes under 24k cap with privateHealth (P1-3/P1-4)", async () => {
+    const turn2Active = deferred();
+    const turn2Started = deferred();
+    let acpTurns = 0;
+
+    const fx = await createMainBrainFixture({
+      enableMainBrain: false,
+      onAcpTurn: async (turn) => {
+        acpTurns += 1;
+        if (acpTurns === 1) turn.emitText("code-polaris-seen");
+        else if (acpTurns === 2) {
+          turn2Started.resolve();
+          await turn2Active.promise;
+          turn.emitText("TURN1_OWN_ACP_REPLY_MARKER");
+        } else turn.emitText("health-wake-ack");
+        turn.finish("end_turn");
+      },
+    });
+    await sendMsg(fx.hub, "api-turn: polaris", { requestId: "req-api-1", source: MBP });
+    await waitReply(fx.hub, "got-polaris");
+
+    const voice = saveVoice(fx.hub, "api-voice.wav", "review-meeting-10am");
+    await sendMsg(fx.hub, "", { requestId: "req-api-voice-1", attachments: [voice], source: IPHONE });
+    await waitFor(async () => {
+      const v = await fx.hub.getTopicView("root", ctx);
+      return v.messages.filter((m) => m.role === "assistant").length >= 2 && !v.live.busy ? v : undefined;
+    });
+    is(fx.getApiCalls(), 2);
+
+    await enableMainBrain(fx.hub);
+    await sendMsg(fx.hub, "recap?", { requestId: "req-acp-2", source: IPHONE });
+    await waitReply(fx.hub, "code-polaris-seen");
+    is(fx.getApiCalls(), 2);
+    const p0 = fx.acp.seenPrompts[0]!;
+    expect(p0).toMatch(
+      /\[用户\] \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\] api-turn: polaris/,
+    );
+    hasAll(p0, ["<kulo_conversation_sync>", "got-polaris", "发消息设备: iPhone (device-iphone)", "review-meeting-10am", `id=${voice.id}`]);
+
+    await sendMsg(fx.hub, "turn-1", { requestId: "req-conc-1" });
+    await turn2Started.promise;
+    const rootConv = (await fx.hub.harness.conversation(1 as ConversationId, ctx))!;
+    const writeWake = (requestId: string, text: string, extra: Record<string, unknown> = {}) =>
+      fx.hub.harness.commit(async (tx) => {
+        await rootConv.submit(tx, {
+          type: "write", requestId,
+          entry: buildContextOnlyWriteEntry(text, CoordinatorEventEntry.kind, { eventKind: "assistant_proactive_wake", createdAt: Date.now(), ...extra }),
+        });
+      }, ctx);
+    await writeWake("kulo:old-bulky-wake", `OLD_BULKY_MARKER_${"X".repeat(20_000)}`);
+    await writeWake("kulo:mid-turn-health-wake", "NEWEST_HEALTH_WAKE: 118 bpm", { privateContext: true });
+
+    turn2Active.resolve();
+    await waitReply(fx.hub, "TURN1_OWN_ACP_REPLY_MARKER");
+    await sendMsg(fx.hub, "alerts?", { requestId: "req-conc-2" });
+    await waitReply(fx.hub, "health-wake-ack");
+    eq([fx.getApiCalls(), fx.acp.seenPrompts[2]!.includes("NEWEST_HEALTH_WAKE: 118 bpm"), fx.acp.seenPrompts[2]!.includes("TURN1_OWN_ACP_REPLY_MARKER")], [2, true, false]);
+    const entries = (await rootConv.entries({ order: "ascending" }, 50, undefined, ctx)).items;
+    const reply = entries.find((e) => AssistantEntry.is(e) && JSON.stringify(e.model).includes("health-wake-ack"));
+    is((reply?.data as JsonObject | undefined)?.privateHealth, true);
+  });
+
+  it("forwards voice/redacted/binary/inline-PNG attachments & replyTo without disk paths (P1-5) and blocks forgotten terms before Hindsight HTTP (P1-2)", async () => {
+    let blockedRetain: Record<string, unknown> | undefined;
+    const fx = await createMainBrainFixture({
+      enableLocalEnv: true,
+      memoryConfig: { enabled: true, baseUrl: "http://127.0.0.1:1", privateBank: "kulo-core", sharedBank: "kulo-shared", apiKey: "test-hindsight-key" } as KuloHubConfigOverrides["memory"],
+      onAcpTurn: async (turn) => {
+        if (turn.promptText.includes("taboo-alpha")) {
+          blockedRetain = (await mcpCall(turn, 9, "kulo_memory", { action: "retain", content: "remember taboo-alpha" })).body;
+          turn.emitText("retain-tried");
+        } else if (turn.promptText.includes("voice-ctx-check")) {
+          turn.emitText("heard-voice");
+        } else turn.emitText("saw-atts");
+        turn.finish("end_turn");
+      },
+    });
+    const voice = saveVoice(fx.hub, "watch-voice-test.wav", "voice-ctx-check", 10.4);
+    await sendMsg(fx.hub, "", { requestId: "req-voice-only-1", attachments: [voice], source: IPHONE });
+    const afterVoice = await waitReply(fx.hub, "heard-voice");
+    const p1 = fx.acp.seenPrompts[0]!;
+    hasAll(p1, ["发消息设备: iPhone (device-iphone)", "<kulo_attachments>", `id=${voice.id}`, "[语音消息]", "<audio_transcript", "voice-ctx-check"]);
+    noSubstr(p1, ["(请查看附件)", fx.hub.uploads.dir]);
+
+    const save = (name: string, mimeType: string, bytes: Buffer) => fx.hub.uploads.saveUpload({ name, mimeType, bytes, ownerId: "local" });
+    const textAsset = save("error.log", "text/plain", Buffer.from("ERROR 502\nOPENAI_API_KEY=sk-proj-secret1234567890abcdef\n"));
+    const pdfAsset = save("report.pdf", "application/pdf", Buffer.from("%PDF-1.4\n"));
+    const smallImg = save("ok.png", "image/png", PNG_1X1);
+    const bigImg = save("huge.png", "image/png", Buffer.concat([PNG_1X1, Buffer.alloc(3 * 1024 * 1024 + 1024)]));
+    const prevAsst = afterVoice.messages.find((m) => m.role === "assistant")!;
+
+    await sendMsg(fx.hub, "check-atts", {
+      requestId: "req-mixed-att-2", attachments: [textAsset, pdfAsset, smallImg, bigImg],
+      replyTo: { messageId: prevAsst.id, role: "assistant", text: prevAsst.text }, source: MBP,
+    });
+    await waitReply(fx.hub, "saw-atts");
+
+    const p2 = fx.acp.seenPrompts[1]!;
+    hasAll(p2, [
+      `【回复消息：assistant #${prevAsst.id}】`, "> heard-voice",
+      `<file_content id="${textAsset.id}" name="error.log">`, "ERROR 502", `id=${pdfAsset.id}`,
+      "kulo_dispatch", `[图片 · 已附带视觉输入] id=${smallImg.id}`, "[图片 · 未内联视觉输入（单张图片超过 3 MiB 内联上限）", `id=${bigImg.id}`,
+    ]);
+    noSubstr(p2, ["sk-proj-secret1234567890abcdef", fx.hub.uploads.dir]);
+    mo(fx.acp.seenPromptBlocks[1]!.filter((b) => b.type === "image"), [{ mimeType: "image/png", data: PNG_1X1.toString("base64") }]);
+
+    await fx.hub.personality.addForgottenTerm("taboo-alpha", "user requested forget");
+    await sendMsg(fx.hub, "save taboo-alpha", { requestId: "req-forget-1" });
+    await waitReply(fx.hub, "retain-tried");
+    hasAll(mcpText(blockedRetain), ["拒绝写入私有记忆", "taboo-alpha"]);
+    is(fx.getApiCalls(), 0);
+  });
+
+  it("steers active turns with unified reply & both inputEntryIds in originTurn, and avoids busy bounce on deferred steer race", async () => {
+    const turn1Started = deferred();
+    const capturedOriginTurns: Array<{ conversationId: number; inputEntryIds: number[] }> = [];
+    let steerDispatchBody: Record<string, unknown> | undefined;
+
+    const fx = await createMainBrainFixture({
+      onAcpTurn: async (turn) => {
+        if (!turn.isSteer && turn.promptText.includes("q-color")) {
+          turn.emitText("indigo.");
+          turn1Started.resolve();
+          return;
+        }
+        if (turn.isSteer && turn.promptText.includes("steer-1+1")) {
+          steerDispatchBody = (await mcpCall(turn, 77, "kulo_dispatch", {
+            goal: "check-log", target_device: "local", agent: "codex", read_only: true,
+          })).body;
+          turn.emitText("\n\nans=2 dispatched.");
+        } else turn.emitText("turn3-ok");
+        turn.finish("end_turn");
+      },
+    });
+    const origDispatch = TicketDispatchService.prototype.dispatchTicketForModel;
+    vi.spyOn(TicketDispatchService.prototype, "dispatchTicketForModel").mockImplementation(
+      function (this: TicketDispatchService, params, c) {
+        if (params.originTurn) capturedOriginTurns.push(structuredClone(params.originTurn));
+        return origDispatch.call(this, params, c);
+      },
+    );
+
+    const macSrc = { deviceId: "device-macbook", name: "Macbook", kind: "computer" as const };
+    await sendMsg(fx.hub, "q-color", { requestId: "req-steer-u1", source: macSrc });
+    await turn1Started.promise;
+    await sendMsg(fx.hub, "steer-1+1", { requestId: "req-steer-u2", source: macSrc });
+
+    const view = await waitReply(fx.hub, "ans=2");
+    eq(view.messages.map((m) => m.role), ["user", "user", "assistant"]);
+    hasAll(view.messages[2]!.text, ["indigo.", "ans=2"]);
+    expect((steerDispatchBody?.result as { isError?: boolean } | undefined)?.isError).not.toBe(true);
+    const [u1Id, u2Id] = [view.messages[0]!.id, view.messages[1]!.id];
+    eq([capturedOriginTurns.length, capturedOriginTurns[0]?.inputEntryIds], [1, expect.arrayContaining([u1Id, u2Id])]);
+    expect((await fx.mbSession(view.conversationId))?.syncedThroughEntryId).toBeGreaterThanOrEqual(u2Id);
+    eq([
+      TS_DEVICE_RE.test(fx.acp.seenPrompts[0]!),
+      fx.acp.seenPrompts[0]!.includes("发消息设备: Macbook (device-macbook)"),
+      TS_DEVICE_RE.test(fx.acp.seenPrompts[1]!),
+    ], [true, true, true]);
+
+    await sendMsg(fx.hub, "q-cache", { requestId: "req-steer-u3", source: IPHONE });
+    await waitReply(fx.hub, "turn3-ok");
+    eq([
+      TS_DEVICE_RE.test(fx.acp.seenPrompts[2]!),
+      fx.acp.seenPrompts[2]!.includes("发消息设备: iPhone (device-iphone)"),
+      fx.acp.seenPrompts[2]!.includes("steer-1+1"),
+      fx.acp.seenSystemPromptAppends[0] === fx.acp.seenSystemPromptAppends[1],
+      fx.getApiCalls(),
+    ], [true, true, false, true, 0]);
+
+    const [race1, race1Started] = [deferred(), deferred()];
+    let raceTurns = 0;
+    const steerFrames: Array<{ busy: boolean }> = [];
+    const fxRace = await createMainBrainFixture({
+      rejectSteer: true,
+      onAcpTurn: async (turn) => {
+        raceTurns += 1;
+        if (raceTurns === 1) {
+          race1Started.resolve();
+          await race1.promise;
+          turn.emitText("ans-1.");
+        } else turn.emitText("ans-2.");
+        turn.finish("end_turn");
+      },
+    });
+    registerCleanup(fxRace.hub.subscribe({ onTopicView: (_tid, _msgs, live) => steerFrames.push({ busy: live.busy }) }));
+
+    await sendMsg(fxRace.hub, "m1", { requestId: "req-race-1" });
+    await race1Started.promise;
+    await sendMsg(fxRace.hub, "m2", { requestId: "req-race-2" });
+    await sleep(40);
+    race1.resolve();
+
+    const raceView = await waitReply(fxRace.hub, "ans-2.");
+    eq(raceView.messages.map((m) => m.role), ["user", "user", "assistant"]);
+    hasAll(raceView.messages[2]!.text, ["ans-1.", "ans-2."]);
+    is(fxRace.getApiCalls(), 0);
+    const tail = steerFrames.slice(steerFrames.findIndex((f) => f.busy)).map((f) => f.busy);
+    const firstIdle = tail.indexOf(false);
+    eq([firstIdle >= 0, tail.slice(firstIdle).includes(true)], [true, false]);
+  });
+
+  it("W1.4 & W4.1: titles ACP topics via local-managed ambient model with 0 cloud spend and builds cache-stable localized prompts", async () => {
+    let loopbackHits = 0;
+    const mockLocal = await createMockHttpServer({
+      "GET /v1/models": { data: [{ id: "qwen3-4b-local" }] },
+      "POST /v1/chat/completions": () => {
+        loopbackHits += 1;
+        return { choices: [{ message: { content: '{"title":"router-dns"}' } }] };
+      },
+    });
+    const fx = await createMainBrainFixture({
+      onAcpTurn: (turn) => {
+        turn.emitText("check-net");
+        turn.finish("end_turn");
+      },
+    });
+    const waitTitle = (tid: string, status: string) =>
+      waitFor(async () =>
+        ((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topicTitles?.[tid]?.status === status ? true : undefined),
+      );
+
+    const tAuto = await fx.hub.createTopic(undefined, ctx);
+    await sendMsg(fx.hub, "logrotate-issue", { topicId: tAuto.id, requestId: "req-w14-auto" });
+    await waitTitle(tAuto.id, "cancelled");
+    is(fx.getApiCalls(), 0);
+
+    await fx.hub.harness.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).backgroundModel = {
+        mode: "kulo-provider", providerId: "openai", modelId: "hub-model", revision: 1,
+      };
+    }, ctx);
+    is(await fx.hub.ambientModel.completeDedicatedBackgroundJson({
+      systemPrompt: "title", userContent: "test", localOnly: true,
+    }), undefined);
+    const tCloud = await fx.hub.createTopic(undefined, ctx);
+    await sendMsg(fx.hub, "firewall-port", { topicId: tCloud.id, requestId: "req-w14-cloud" });
+    await waitTitle(tCloud.id, "cancelled");
+    const cloudJob = (await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topicTitles?.[tCloud.id];
+    eq([
+      (await fx.hub.listTopics(ctx)).find((t) => t.id === tCloud.id)?.title,
+      cloudJob?.localOnly, cloudJob?.conversationId,
+    ], ["firewall-port", true, undefined]);
+
+    await fx.hub.harness.commit(async (tx) => {
+      (await tx.doc(AssistantDoc)).backgroundModel = {
+        mode: "local-managed", engine: "omlx", modelId: "qwen3-4b-local", port: mockLocal.port, revision: 2,
+      };
+    }, ctx);
+    await fx.hub.ambientModel.start();
+    const tLocal = await fx.hub.createTopic(undefined, ctx);
+    await sendMsg(fx.hub, "home-router-dns", { topicId: tLocal.id, requestId: "req-w14-local" });
+    await waitFor(async () =>
+      ((await fx.hub.listTopics(ctx)).find((t) => t.id === tLocal.id)?.title === "router-dns" ? true : undefined),
+    );
+    eq([loopbackHits, fx.getApiCalls()], [1, 0]);
+    mo((await fx.hub.harness.snapshot(KuloStateDoc, ctx))?.topicTitles?.[tLocal.id], { status: "done", localOnly: true });
+
+    const envs: EnvNodeDescriptor[] = [makeEnvDescriptor({
+      id: "device-mbp", name: "Macbook", kind: "remote", platform: "darwin", arch: "arm64", rootDir: "/tmp/mbp",
+    })];
+    const clients: Record<string, ExternalClientConnection> = {
+      "codex:device-mbp": { id: "codex:device-mbp", kind: "codex", envId: "device-mbp", models: [], updatedAt: 1 },
+      "antigravity:device-mbp": { id: "antigravity:device-mbp", kind: "antigravity", envId: "device-mbp", models: [], updatedAt: 1 },
+      "acp:device-mbp:custom": {
+        id: "acp:device-mbp:custom", kind: "acp", envId: "device-mbp", label: "My Custom ACP", models: [], updatedAt: 1,
+      },
+      "acp:device-mbp:ref": {
+        id: "acp:device-mbp:ref", kind: "acp", envId: "device-mbp", agentRef: "my-acp-ref", models: [], updatedAt: 1,
+      },
+    };
+    const appA = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", nowMs: Date.UTC(2026, 0, 1, 8), sourceDeviceId: "device-mbp", envs, externalClients: clients,
+    });
+    const appB = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", nowMs: Date.UTC(2026, 11, 5, 23, 59, 59), sourceDeviceId: "device-iphone", envs, externalClients: clients,
+    });
+    eq([appA === appB, appA.includes("- 当前本地时间："), appA.includes("- 当前发消息设备："), appA.includes("undefined")], [
+      true, false, false, false,
+    ]);
+    hasAll(appA, [
+      "- Codex (id=codex:device-mbp, kind=codex, env=device-mbp)",
+      "- Antigravity (id=antigravity:device-mbp, kind=antigravity, env=device-mbp)",
+      "- My Custom ACP (id=acp:device-mbp:custom, kind=acp, env=device-mbp)",
+      "- my-acp-ref (id=acp:device-mbp:ref, kind=acp, env=device-mbp)",
+    ]);
+    expect(formatMainBrainUserPrompt("check-desk", {
+      receivedAt: Date.UTC(2026, 11, 4, 16, 56, 11), sourceDeviceId: "device-mbp", envs,
+    })).toMatch(
+      /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat), UTC[+-]\d{2}:\d{2}\) \| 发消息设备: Macbook \(device-mbp\)\]\ncheck-desk$/,
+    );
+
+    const longWhen = "Use this specialist agent whenever you need deep repository-wide refactoring, " +
+      "multi-file migrations, or automated test diagnostics across monorepo packages.";
+    const projects: ProjectView[] = [{
+      id: "proj-moco", name: "Kulo Monorepo", deviceId: "device-mbp", workspaceDir: "/Users/owner/work/kulo-monorepo",
+      directoryId: "dir-1", revision: 1, grantRevision: 1, notes: "", createdAt: 1, updatedAt: 1,
+      availability: "ready", deviceName: "Macbook",
+    }];
+    const roles: Record<string, RolePreset> = {
+      codex: {
+        id: "codex", label: "Codex Worker", whenToUse: longWhen, prompt: "Work carefully.",
+        enabled: true, readOnly: true, external: { kind: "codex", envId: "device-mbp", verifiedAt: 1 },
+      },
+    };
+    const enPrompt = buildMainBrainSystemPromptAppend({
+      agentName: "Kulo", language: "en", projects, roles: { ...roles, scout: defaultRolePresets("zh-CN").scout! },
+      identityDocuments: [{ file: "SOUL.md", text: "Always stay calm; never leak sk-identitysecret1234567890." }],
+      redact: (text) => text.replace(/custom-vault-secret/g, "[REDACTED]"),
+    });
+    hasAll(enPrompt, [
+      "# Dynamic Runtime Context (Kulo Main Brain)", "Default to English", "server restart",
+      "workspace=/Users/owner/work/kulo-monorepo", ", read-only) — when: ", "Scout (id=scout,",
+    ]);
+    eq([enPrompt.includes("侦察"), enPrompt.includes("sk-identitysecret1234567890"), enPrompt.length < 32_000], [false, false, true]);
+    const enWhen = enPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — when: ")[1]!;
+    eq([Array.from(enWhen).length <= 80, enWhen.endsWith("…")], [true, true]);
+
+    const zhPrompt = buildMainBrainSystemPromptAppend({ agentName: "Kulo", language: "zh", projects, roles });
+    hasAll(zhPrompt, ["# 动态运行上下文（Kulo 主脑）", "默认使用中文回复", "workspace=/Users/owner/work/kulo-monorepo", "，只读) — 适用："]);
+    const zhWhen = zhPrompt.split("\n").find((l) => l.includes("Codex Worker"))!.split(" — 适用：")[1]!;
+    eq([Array.from(zhWhen).length <= 80, zhPrompt.length < 32_000], [true, true]);
   });
 });

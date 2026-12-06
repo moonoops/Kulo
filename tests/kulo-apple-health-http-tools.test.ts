@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import { IncomingMessage, request as httpRequest } from "node:http";
+import http, { IncomingMessage, request as httpRequest } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { json as readStreamJson } from "node:stream/consumers";
+import { inspect } from "node:util";
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import {
   createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall,
@@ -52,7 +54,13 @@ import { TRAINING_IMPORT_MAX_BYTES } from "../packages/hub/src/connectors/health
 import {
   HealthWatchBridge, createSqliteHealthEventLogPort, type CommittedHealthWatchEvent,
 } from "../packages/hub/src/connectors/health-watch-bridge.js";
-import { XUNJI_DEFAULT_BASE_URL, XUNJI_VAULT_REF, type XunjiTransport } from "../packages/hub/src/connectors/xunji-connector.js";
+import {
+  XUNJI_API_PATH, XUNJI_DEFAULT_BASE_URL, XUNJI_DEFAULT_ENDPOINT, XUNJI_SCHEMA_VERSION,
+  XUNJI_VAULT_REF, XunjiConnector, XunjiConnectorError, createPinnedXunjiAgent, isBlockedIpAddress,
+  parseXunjiDayResponse, resolveAndPinXunjiHost, validateXunjiBaseUrl,
+  type XunjiConnectorOptions, type XunjiSyncStateRecord, type XunjiSyncStorePort,
+  type XunjiTransport, type XunjiVaultPort,
+} from "../packages/hub/src/connectors/xunji-connector.js";
 import { scrubHealthToolDataForCompaction } from "../packages/hub/src/context-compaction.js";
 import { historyEntryText } from "../packages/hub/src/conversation-history.js";
 import { DeviceInterconnectionManager } from "../packages/hub/src/devices.js";
@@ -79,6 +87,7 @@ import {
 } from "./helpers/domain-fixtures.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
 import { createHubFixture, toolTurn } from "./helpers/hub-harness.js";
+import { listenServer } from "./helpers/net-ws-harness.js";
 import {
   createClusterSyncFixture, createNativePushFixture, makeApnsE2eeKey, makeApnsGrant, openPushPayload,
 } from "./helpers/push-harness.js";
@@ -118,8 +127,14 @@ const STATUS_SCHEMA = P.AppleHealthOwnerStatusSchema.extend({
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
+const rej = (p: Promise<unknown>, patch: Record<string, unknown>) => expect(p).rejects.toMatchObject(patch);
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b as Record<string, unknown>);
+const stIs = async (r: Promise<{ status: number }>, code: number, label?: string) => expect((await r).status, label).toBe(code);
 
 type ReqOpts = {
   method?: string;
@@ -170,7 +185,10 @@ async function openServer(opts: OpenOpts = {}) {
   const fx = await createHubFixture({
     prefix: "kulo-health-fx-", provider: "health-test", modelId: "health-model", enableLocalEnv: false, http: true,
     ...(opts.compaction ? { scripted: { models: [{ id: "health-model", contextWindow: 65_536, maxTokens: 2048 }] } } : {}),
-    config: { stateDir, identityDir: path.join(dir, "identity"), localEnvRoot: path.join(dir, "workspace"), ...(compCfg ? { model: compCfg } : {}) },
+    config: {
+      stateDir, identityDir: path.join(dir, "identity"), localEnvRoot: path.join(dir, "workspace"),
+      ...(compCfg ? { model: compCfg } : {}),
+    },
   });
   const baseUrl = new URL(`${ROOT}/`, fx.server!.url);
   const hdrs = (token: string | null = HUB_TEST_ADMIN_TOKEN, viaConnector = false): Record<string, string> => {
@@ -183,16 +201,15 @@ async function openServer(opts: OpenOpts = {}) {
   async function req(route: string, o: ReqOpts = {}) {
     const { method = "GET", token = HUB_TEST_ADMIN_TOKEN, viaConnector, body, raw, binary } = o;
     const pathname = route.startsWith("/api/") ? route : `${ROOT}${route.startsWith("/") ? route : `/${route}`}`;
+    const cType = binary
+      ? { "content-type": "application/octet-stream" }
+      : body !== undefined ? { "content-type": "application/json" } : {};
     const res = await fetch(new URL(pathname, fx.server!.url), {
       method,
-      headers: {
-        ...hdrs(token, viaConnector),
-        ...(binary ? { "content-type": "application/octet-stream" } : body !== undefined ? { "content-type": "application/json" } : {}),
-        ...o.headers,
-      },
+      headers: { ...hdrs(token, viaConnector), ...cType, ...o.headers },
       body: binary ?? raw ?? (body === undefined ? undefined : JSON.stringify(body)),
     });
-    expect(res.headers.get("cache-control")).toBe("no-store");
+    is(res.headers.get("cache-control"), "no-store");
     const text = await res.text();
     expect(text.includes("xjllm_"), route).toBe(false);
     return { status: res.status, body: JSON.parse(text) };
@@ -237,8 +254,13 @@ async function openServer(opts: OpenOpts = {}) {
   if (opts.act) await activate();
   const counts = () => fx.hub.appleHealth.store.withReadDb((db, v) => (!db || v < 2
     ? { sessions: 0, exercises: 0, sets: 0 }
-    : db.prepare("SELECT (SELECT count(*) FROM health_training_sessions) sessions,(SELECT count(*) FROM health_training_exercises) exercises,(SELECT count(*) FROM health_training_sets) sets").get()));
-  return { hub: fx.hub, stateDir, baseUrl, peers, req, hdrs, owner, ios, client, provider: fx.scripted!.faux, net, xunji, mockEx, activate, counts };
+    : db.prepare(`SELECT (SELECT count(*) FROM health_training_sessions) sessions,
+      (SELECT count(*) FROM health_training_exercises) exercises,
+      (SELECT count(*) FROM health_training_sets) sets`).get()));
+  return {
+    hub: fx.hub, stateDir, baseUrl, peers, req, hdrs, owner, ios, client,
+    provider: fx.scripted!.faux, net, xunji, mockEx, activate, counts,
+  };
 }
 
 function stepBatch(sum: number, deviceName: string): P.AppleHealthSyncBatch {
@@ -386,136 +408,157 @@ describe("Apple Health HTTP authorities, v2 consent, profiles, check-ins, and AI
     ];
     for (const [method, suf] of ownerRoutes) {
       for (const [dev, via] of [[peers.first, true], [peers.watch, true], [peers.android, true], [peers.ssh, false]] as const) {
-        expect((await req(suf, { method, token: dev.clientToken, viaConnector: via })).status, suf).toBe(403);
+        await stIs(req(suf, { method, token: dev.clientToken, viaConnector: via }), 403, suf);
       }
-      expect((await req(`${suf}?token=${HUB_TEST_ADMIN_TOKEN}`, { method, token: null })).status, suf).toBe(403);
-      expect((await req(`${suf}?token=`, { method })).status, suf).toBe(403);
+      await stIs(req(`${suf}?token=${HUB_TEST_ADMIN_TOKEN}`, { method, token: null }), 403, suf);
+      await stIs(req(`${suf}?token=`, { method }), 403, suf);
     }
     const evil = { origin: "https://evil.invalid" };
-    expect((await owner.put("/config", { aiAccessEnabled: true }, evil)).status).toBe(403);
+    await stIs(owner.put("/config", { aiAccessEnabled: true }, evil), 403);
     for (const bad of ["trends?metric=unknown", "summary?days=366", "sleep?date=2026-02-30", "workouts?limit=0"]) {
-      expect((await owner.get(bad)).status, bad).toBe(400);
+      await stIs(owner.get(bad), 400, bad);
     }
 
     const desk = f.client({ token: peers.desktop.clientToken, viaConnector: true });
     const dGets = ["status", "config/ext", "coverage", "summary", "checkins", "profile", "training/sessions?v=2", "training-sources/xunji?v=2"];
-    for (const s of dGets) expect((await desk.get(s)).status, s).toBe(200);
+    for (const s of dGets) await stIs(desk.get(s), 200, s);
     const deskProf = await desk.put("/profile", { expectedSubjectiveVersion: 0, trainingSplit: "U/L" });
-    expect(P.AppleHealthProfileSchema.parse(deskProf.body)).toMatchObject({ subjectiveVersion: 1, updatedBy: "owner_web" });
-    expect((await desk.post("/profile/rollback", { expectedSubjectiveVersion: 1, targetVersion: 0 })).status).toBe(200);
-    expect((await desk.put("/profile", { expectedSubjectiveVersion: 2 }, evil)).status).toBe(403);
-    expect((await desk.get("/checkins", { "x-real-ip": "203.0.113.10" })).status).toBe(403);
-    expect((await desk.post("/import", { filePath: "/unavailable" })).status).toBe(403);
-    expect((await req("import", { method: "POST", token: peers.desktop.clientToken, body: { filePath: "/unavailable" } })).status).toBe(403);
+    mo(P.AppleHealthProfileSchema.parse(deskProf.body), { subjectiveVersion: 1, updatedBy: "owner_web" });
+    eq([
+      (await desk.post("/profile/rollback", { expectedSubjectiveVersion: 1, targetVersion: 0 })).status,
+      (await desk.put("/profile", { expectedSubjectiveVersion: 2 }, evil)).status,
+      (await desk.get("/checkins", { "x-real-ip": "203.0.113.10" })).status,
+      (await desk.post("/import", { filePath: "/unavailable" })).status,
+      (await req("import", { method: "POST", token: peers.desktop.clientToken, body: { filePath: "/unavailable" } })).status,
+    ], [200, 403, 403, 403, 403]);
 
     for (const [method, suf] of [["GET", "sync-state"], ["POST", "ingest"], ["POST", "source/activate"], ["DELETE", "self"]]) {
-      expect((await req(suf, { method, token: null })).status).toBe(401);
-      expect((await req(suf, { method, token: peers.revoked.clientToken, viaConnector: true })).status).toBe(401);
-      expect((await req(suf, { method, token: HUB_TEST_ADMIN_TOKEN, viaConnector: true })).status).toBe(401);
+      eq([
+        (await req(suf, { method, token: null })).status,
+        (await req(suf, { method, token: peers.revoked.clientToken, viaConnector: true })).status,
+        (await req(suf, { method, token: HUB_TEST_ADMIN_TOKEN, viaConnector: true })).status,
+      ], [401, 401, 401]);
       for (const p of [peers.watch, peers.android, peers.ssh, peers.desktop]) {
-        expect((await req(suf, { method, token: p.clientToken, viaConnector: true })).status).toBe(403);
+        await stIs(req(suf, { method, token: p.clientToken, viaConnector: true }), 403);
       }
-      expect((await req(suf, { method, token: peers.first.clientToken })).status).toBe(403);
-      expect((await req(`${suf}?token=`, { method, token: peers.first.clientToken, viaConnector: true })).status).toBe(403);
+      eq([
+        (await req(suf, { method, token: peers.first.clientToken })).status,
+        (await req(`${suf}?token=`, { method, token: peers.first.clientToken, viaConnector: true })).status,
+      ], [403, 403]);
     }
 
-    const p1 = f.ios(peers.first);
-    const p2 = f.ios(peers.second);
+    const [p1, p2] = [f.ios(peers.first), f.ios(peers.second)];
     const b1 = stepBatch(851392, "src-a");
-    expect(await p1.post("/ingest", b1)).toMatchObject({ status: 409, body: { error: "health_source_disabled" } });
+    mo(await p1.post("/ingest", b1), { status: 409, body: { error: "health_source_disabled" } });
     await owner.put("/config", { enabled: true, retentionDays: 0 });
     const ing1 = await p1.post("/ingest", { ...b1, sourceDeviceId: peers.second.id });
-    expect(P.AppleHealthSyncBatchResponseSchema.parse(ing1.body)).toMatchObject({ duplicateBatch: false, accepted: { dailyMetrics: 1 } });
-    expect(P.AppleHealthSyncBatchResponseSchema.parse((await p1.post("/ingest", b1)).body).duplicateBatch).toBe(true);
-    expect(P.AppleHealthSourceSyncStateSchema.parse((await p2.get("/sync-state")).body).lastSyncedAt).toBeUndefined();
+    mo(P.AppleHealthSyncBatchResponseSchema.parse(ing1.body), { duplicateBatch: false, accepted: { dailyMetrics: 1 } });
+    eq([
+      P.AppleHealthSyncBatchResponseSchema.parse((await p1.post("/ingest", b1)).body).duplicateBatch,
+      P.AppleHealthSourceSyncStateSchema.parse((await p2.get("/sync-state")).body).lastSyncedAt,
+    ], [true, undefined]);
     const b2 = { ...stepBatch(47188, "src-b"), sourceKind: "ipados" };
-    expect((await p2.post("/ingest", b2)).status).toBe(200);
-    expect((await p1.del(`/self?sourceDeviceId=${peers.second.id}`)).status).toBe(200);
-    expect(STATUS_SCHEMA.parse((await owner.get("/status")).body).sources.map((s) => s.sourceDeviceId)).toEqual([peers.second.id]);
-    expect((await p2.post("/ingest", { ...b2, extra: 1 })).status).toBe(400);
-    expect((await p2.post("/ingest", { ...b2, platformVersion: "x".repeat(P.APPLE_HEALTH_MAX_BATCH_BYTES) })).status).toBe(413);
-    expect((await owner.post("/clear", { confirm: false })).status).toBe(400);
+    eq([
+      (await p2.post("/ingest", b2)).status,
+      (await p1.del(`/self?sourceDeviceId=${peers.second.id}`)).status,
+      STATUS_SCHEMA.parse((await owner.get("/status")).body).sources.map((s) => s.sourceDeviceId),
+      (await p2.post("/ingest", { ...b2, extra: 1 })).status,
+      (await p2.post("/ingest", { ...b2, platformVersion: "x".repeat(P.APPLE_HEALTH_MAX_BATCH_BYTES) })).status,
+      (await owner.post("/clear", { confirm: false })).status,
+    ], [200, 200, [peers.second.id], 400, 413, 400]);
     const cleared = P.AppleHealthClearResponseSchema.parse((await owner.post("/clear", { confirm: true, expectedClearEpoch: 0 })).body);
-    expect(P.AppleHealthClearEpochConflictSchema.parse((await p2.post("/ingest", b2)).body).currentClearEpoch).toBe(cleared.clearEpoch);
+    is(P.AppleHealthClearEpochConflictSchema.parse((await p2.post("/ingest", b2)).body).currentClearEpoch, cleared.clearEpoch);
 
-    const xml = '<HealthData><Record type="HKQuantityTypeIdentifierStepCount" sourceName="Watch" unit="count" value="1" startDate="2026-01-03 10:00:00 +0000" endDate="2026-01-03 10:00:05 +0000"/></HealthData>';
+    const xml = '<HealthData><Record type="HKQuantityTypeIdentifierStepCount" sourceName="Watch" ' +
+      'unit="count" value="1" startDate="2026-01-03 10:00:00 +0000" endDate="2026-01-03 10:00:05 +0000"/></HealthData>';
     const waitImp = async (r: { status: number; body: unknown }) => {
-      expect(r.status).toBe(202);
+      is(r.status, 202);
       const id = P.AppleHealthImportJobStatusSchema.parse(r.body).jobId;
-      await vi.waitFor(async () => expect(P.AppleHealthImportJobStatusSchema.parse((await owner.get(`/import/${id}`)).body).status).toBe("succeeded"), { timeout: 10_000 });
+      await vi.waitFor(
+        async () => is(P.AppleHealthImportJobStatusSchema.parse((await owner.get(`/import/${id}`)).body).status, "succeeded"),
+        { timeout: 10_000 },
+      );
     };
     const hdr = { "x-health-import-filename": encodeURIComponent("导出.xml") };
     await waitImp(await req("import", { method: "POST", binary: Buffer.from(xml), headers: hdr }));
     const fp = path.join(path.dirname(f.hub.config.stateDir), "export.xml");
     fs.writeFileSync(fp, xml, { mode: 0o600 });
     await waitImp(await owner.post("/import", { filePath: fp }));
-    expect((await owner.post("/import", { filePath: path.join(f.hub.config.stateDir, "devices.json") })).status).toBe(400);
+    await stIs(owner.post("/import", { filePath: path.join(f.hub.config.stateDir, "devices.json") }), 400);
   });
 
   it("handles v2 activation, crash rollback, revocation, v2 routes, profile CAS, check-ins, and degraded boot", async () => {
     const f = await openServer();
     const { owner } = f;
-    const phone = f.ios(f.peers.first);
-    const other = f.ios(f.peers.second);
+    const [phone, other] = [f.ios(f.peers.first), f.ios(f.peers.second)];
     const st = await phone.state();
-    expect(st).toMatchObject({ protocolVersion: 2, sourceState: "never_configured", aiAccessSetBy: "unset", consentRevision: 0 });
+    mo(st, { protocolVersion: 2, sourceState: "never_configured", aiAccessSetBy: "unset", consentRevision: 0 });
     const byHdr = P.AppleHealthSourceSyncStateV2Schema.parse((await phone.get("/sync-state", { "X-Kulo-Health-Protocol": "2" })).body);
     expect(byHdr.activationNonce).not.toBe(st.activationNonce);
     const body = activateBody(st);
-    expect(await phone.post("/source/activate", { ...body, deviceModel: "iPad Pro" })).toMatchObject({ status: 403, body: { error: "health_iphone_source_required" } });
-    expect(await other.post("/source/activate", body)).toMatchObject({ status: 409, body: { error: "nonce_invalid" } });
+    mo(await phone.post("/source/activate", { ...body, deviceModel: "iPad Pro" }), { status: 403, body: { error: "health_iphone_source_required" } });
+    mo(await other.post("/source/activate", body), { status: 409, body: { error: "nonce_invalid" } });
     const first = await phone.post("/source/activate", body);
-    expect(P.AppleHealthActivateResponseSchema.parse(first.body)).toMatchObject({ alreadyActive: false, consentRevision: 1, aiAccessSetBy: "phone_activate" });
-    expect(await phone.post("/source/activate", body)).toEqual(first);
-    expect(await phone.post("/source/activate", { ...body, timezone: "Asia/Tokyo" })).toMatchObject({ status: 409, body: { error: "idempotency_payload_mismatch" } });
-    expect(P.AppleHealthActivateConflictSchema.parse((await phone.post("/source/activate", activateBody(byHdr))).body)).toMatchObject({ error: "stale_consent_revision" });
+    mo(P.AppleHealthActivateResponseSchema.parse(first.body), { alreadyActive: false, consentRevision: 1, aiAccessSetBy: "phone_activate" });
+    eq(await phone.post("/source/activate", body), first);
+    mo(await phone.post("/source/activate", { ...body, timezone: "Asia/Tokyo" }), { status: 409, body: { error: "idempotency_payload_mismatch" } });
+    mo(P.AppleHealthActivateConflictSchema.parse((await phone.post("/source/activate", activateBody(byHdr))).body), { error: "stale_consent_revision" });
     await owner.put("/config", { enabled: false });
-    expect(await phone.state()).toMatchObject({ sourceState: "owner_paused", consentRevision: 2 });
-    expect(await phone.post("/source/activate", activateBody(st))).toMatchObject({ status: 409, body: { error: "health_source_paused_by_owner" } });
+    mo(await phone.state(), { sourceState: "owner_paused", consentRevision: 2 });
+    mo(await phone.post("/source/activate", activateBody(st)), { status: 409, body: { error: "health_source_paused_by_owner" } });
     await owner.put("/config", { aiAccessEnabled: false, allowedCategories: P.APPLE_HEALTH_CATEGORIES });
     await owner.put("/config/ext", { sourceState: "receiving" });
-    expect((await owner.get("/config")).body).toMatchObject({ enabled: true, aiAccessEnabled: false });
+    mo((await owner.get("/config")).body, { enabled: true, aiAccessEnabled: false });
 
-    const golden = P.AppleHealthSyncBatchV2Schema.parse(JSON.parse(fs.readFileSync(new URL("../packages/protocol/fixtures/v2-ingest-batch.json", import.meta.url), "utf8")));
+    const golden = P.AppleHealthSyncBatchV2Schema.parse(JSON.parse(
+      fs.readFileSync(new URL("../packages/protocol/fixtures/v2-ingest-batch.json", import.meta.url), "utf8"),
+    ));
     vi.spyOn(Date, "now").mockReturnValue(golden.syncedAt);
     const ingV2 = P.AppleHealthSyncBatchResponseV2Schema.parse((await phone.post("/ingest", { ...golden, clearEpoch: 0 })).body);
-    expect(ingV2.accepted).toMatchObject({ timeseriesSamples: 2, workoutHrSeries: 1, activitySummaries: 1 });
+    mo(ingV2.accepted, { timeseriesSamples: 2, workoutHrSeries: 1, activitySummaries: 1 });
     const { protocolVersion: _pv, ...noPv } = { ...golden, clearEpoch: 0 };
-    expect(P.AppleHealthSyncBatchResponseV2Schema.parse((await phone.post("/ingest?v=2", noPv)).body).duplicateBatch).toBe(true);
-    expect((await phone.post("/ingest", noPv)).status).toBe(400);
+    eq([
+      P.AppleHealthSyncBatchResponseV2Schema.parse((await phone.post("/ingest?v=2", noPv)).body).duplicateBatch,
+      (await phone.post("/ingest", noPv)).status,
+    ], [true, 400]);
     const gd = golden.activitySummaries![0]!.localDate;
     const gw = golden.workouts![0]!.hkUuid;
-    expect(P.AppleHealthMetricCoverageItemSchema.array().parse((await owner.get(`/coverage?date=${gd}&sourceDeviceId=${f.peers.first.id}`)).body.items).length).toBeGreaterThan(0);
-    expect((await owner.get(`/sleep-stages?date=${gd}`)).body.segments).toHaveLength(1);
-    expect((await owner.get(`/sleep?date=${gd}&includeSegments=true`)).body.sleepSegments).toHaveLength(1);
-    expect((await owner.get(`/workout-detail?workoutId=${gw}`)).body.hrSeries).toHaveLength(3);
-    expect((await owner.get(`/timeseries?date=${gd}&days=1&maxPoints=10&metric=hr_5m`)).body.points).toHaveLength(1);
-    expect((await owner.get(`/cardio-events?date=${gd}`)).body.events).toHaveLength(1);
-    expect((await owner.get(`/activity-summaries?date=${gd}`)).body.summaries[0]).toMatchObject({ activeEnergyKcal: 420 });
-    expect(P.AppleHealthBaselinesSchema.parse((await owner.get(`/baselines?days=1&metrics=wrist_temp,rhr&asOfDate=${gd}`)).body).asOfDate).toBe(gd);
-    expect((await owner.get(`/digest?date=${gd}`)).body).toMatchObject({ date: gd, today: { vitals: { wristTempC: 33.9 } } });
-    expect((await owner.get("/baselines?metrics=unknown")).status).toBe(400);
+    expect(P.AppleHealthMetricCoverageItemSchema.array().parse(
+      (await owner.get(`/coverage?date=${gd}&sourceDeviceId=${f.peers.first.id}`)).body.items,
+    ).length).toBeGreaterThan(0);
+    eq([
+      (await owner.get(`/sleep-stages?date=${gd}`)).body.segments.length,
+      (await owner.get(`/sleep?date=${gd}&includeSegments=true`)).body.sleepSegments.length,
+      (await owner.get(`/workout-detail?workoutId=${gw}`)).body.hrSeries.length,
+      (await owner.get(`/timeseries?date=${gd}&days=1&maxPoints=10&metric=hr_5m`)).body.points.length,
+      (await owner.get(`/cardio-events?date=${gd}`)).body.events.length,
+      (await owner.get(`/activity-summaries?date=${gd}`)).body.summaries[0].activeEnergyKcal,
+      P.AppleHealthBaselinesSchema.parse((await owner.get(`/baselines?days=1&metrics=wrist_temp,rhr&asOfDate=${gd}`)).body).asOfDate,
+      (await owner.get(`/digest?date=${gd}`)).body,
+      (await owner.get("/baselines?metrics=unknown")).status,
+    ], [1, 1, 3, 1, 1, 420, gd, expect.objectContaining({ date: gd, today: expect.objectContaining({ vitals: expect.objectContaining({ wristTempC: 33.9 }) }) }), 400]);
 
     const pUpd = await phone.put("/profile?v=2", { protocolVersion: 2, expectedSubjectiveVersion: 0, trainingSplit: "A/B" });
-    expect(P.AppleHealthProfileSchema.parse(pUpd.body)).toMatchObject({ subjectiveVersion: 1, updatedBy: "owner_ios" });
-    expect(P.AppleHealthProfileConflictSchema.parse((await owner.put("/profile", { expectedSubjectiveVersion: 0 })).body).currentSubjectiveVersion).toBe(1);
+    mo(P.AppleHealthProfileSchema.parse(pUpd.body), { subjectiveVersion: 1, updatedBy: "owner_ios" });
+    is(P.AppleHealthProfileConflictSchema.parse((await owner.put("/profile", { expectedSubjectiveVersion: 0 })).body).currentSubjectiveVersion, 1);
     for (let v = 1; v < 21; v++) await f.hub.appleHealth.updateProfile({ expectedSubjectiveVersion: v, trainingSplit: `W${v}` });
-    expect(await phone.post("/profile/rollback?v=2", { targetVersion: 1, expectedSubjectiveVersion: 21 })).toMatchObject({ status: 404, body: { error: "revision_expired" } });
+    mo(await phone.post("/profile/rollback?v=2", { targetVersion: 1, expectedSubjectiveVersion: 21 }), { status: 404, body: { error: "revision_expired" } });
 
     const mkChk = (domain: "health" | "general") => f.hub.mainCheckins.create({
       domain, title: "R", instruction: "R.", topicId: "root", boundConversationId: Number(f.hub.rootConversation.id),
       schedule: { kind: "interval", everySeconds: 3600 }, enabled: false,
     });
-    const hChk = await mkChk("health");
-    const gChk = await mkChk("general");
-    expect(P.MainCheckinListResponseSchema.parse((await phone.get("/checkins")).body).checkins.map((c) => c.id)).toEqual([hChk.id]);
-    expect(P.MainCheckinSchema.parse((await phone.patch(`/checkins/${hChk.id}`, { enabled: false })).body)).toMatchObject({ enabled: false, pausedReason: "owner_paused" });
-    expect((await phone.patch(`/checkins/${gChk.id}`, { enabled: true })).status).toBe(404);
+    const [hChk, gChk] = [await mkChk("health"), await mkChk("general")];
+    eq([
+      P.MainCheckinListResponseSchema.parse((await phone.get("/checkins")).body).checkins.map((c) => c.id),
+      P.MainCheckinSchema.parse((await phone.patch(`/checkins/${hChk.id}`, { enabled: false })).body).pausedReason,
+      (await phone.patch(`/checkins/${gChk.id}`, { enabled: true })).status,
+    ], [[hChk.id], "owner_paused", 404]);
     await f.hub.harness.commit(async (tx) => {
       (await tx.doc(KuloStateDoc)).topics!.root!.archived = true;
     }, BG);
-    expect(await phone.patch(`/checkins/${hChk.id}`, { enabled: true })).toMatchObject({ status: 409, body: { error: "checkin_binding_invalid" } });
-    expect(await phone.del(`/checkins/${hChk.id}`)).toEqual({ status: 200, body: { ok: true } });
+    mo(await phone.patch(`/checkins/${hChk.id}`, { enabled: true }), { status: 409, body: { error: "checkin_binding_invalid" } });
+    eq(await phone.del(`/checkins/${hChk.id}`), { status: 200, body: { ok: true } });
 
     vi.restoreAllMocks();
     const f2 = await openServer();
@@ -1460,5 +1503,393 @@ describe("Health Phase 1–3 Hub E2E, check-ins, watch bridge, and APNs E2EE pri
     pFx.events.onTopicView("root", [...pv, { role: "user", id: 3, text: "deploy" }], { busy: false, queuedCount: 0, activeTools: [] });
     expect((await notify("ord", { topicTitle: "Deploy", summary: plain })).every((a) => a.title === "Agent" && a.body === plain)).toBe(true);
     expect(JSON.stringify(pFx.wires())).not.toContain(canary);
+  });
+});
+
+const XJ_KEY = "xjllm_synthetic-test-credential-1234";
+const XJ_CAN = "fixture-private-value-must-stay-out-of-diagnostics";
+const PUB_IP = { address: "93.184.216.34", family: 4 as const };
+const XJ_MID = Date.UTC(2026, 2, 2, 12);
+const xjDay = (off = 0) => new Date(XJ_MID + off * DAY).toISOString().slice(0, 10);
+type XjReq = Parameters<XunjiTransport>[0];
+type XjCommit = Parameters<XunjiSyncStorePort["commitSessions"]>[0];
+const jsonResp = (payload: unknown, status = 200) => ({ status, body: JSON.stringify(payload) });
+const okResp = () => jsonResp({ trains: [] });
+const reqDate = (r: XjReq): string => JSON.parse(r.body).date;
+
+function xjFx(opts: Partial<XunjiConnectorOptions> = {}) {
+  const clock = { ms: XJ_MID };
+  const gates = { write: true, health: true, workouts: true, epoch: 7 };
+  const entries = new Map<string, Record<string, string>>();
+  const storeData = { state: undefined as XunjiSyncStateRecord | undefined, accept: true };
+  const states: XunjiSyncStateRecord[] = [];
+  const commits: XjCommit[] = [];
+  const requests: XjReq[] = [];
+  const starts: number[] = [];
+  const vault = {
+    get: vi.fn(async (ref: string) => structuredClone(entries.get(ref))),
+    set: vi.fn(async (ref: string, fields: Record<string, string>) => {
+      entries.set(ref, structuredClone(fields));
+    }),
+    delete: vi.fn(async (ref: string) => {
+      entries.delete(ref);
+    }),
+  } satisfies XunjiVaultPort;
+  const store = {
+    readSyncState: vi.fn<XunjiSyncStorePort["readSyncState"]>(() => structuredClone(storeData.state)),
+    writeSyncState: vi.fn<XunjiSyncStorePort["writeSyncState"]>((st) => {
+      storeData.state = structuredClone(st);
+      states.push(structuredClone(st));
+    }),
+    commitSessions: vi.fn((inp: XjCommit) => {
+      if (storeData.accept) commits.push(structuredClone(inp));
+      return { committed: storeData.accept, sessionCount: storeData.accept ? inp.sessions.length : 0 };
+    }),
+  } satisfies XunjiSyncStorePort;
+  const reply = { send: (async () => okResp()) as XunjiTransport };
+  const dnsLookup = vi.fn(async () => PUB_IP);
+  const rememberSecrets = vi.fn<(v: readonly string[]) => void>();
+  const sleep = vi.fn(async (ms: number) => {
+    clock.ms += ms;
+  });
+  const connector = new XunjiConnector({
+    vault, store, canWrite: () => gates.write, isEnabled: () => gates.health,
+    isWorkoutsAllowed: () => gates.workouts, getClearEpoch: () => gates.epoch,
+    sourceTimezone: "UTC", now: () => clock.ms, sleep, random: () => 0.5,
+    rememberSecrets, dnsLookup, backfillDays: 1, minRequestIntervalMs: 0,
+    transport: async (r) => {
+      requests.push(r);
+      starts.push(clock.ms);
+      return reply.send(r);
+    },
+    ...opts,
+  });
+  registerCleanup(() => connector.stop());
+  const configure = () => connector.configureAndValidate({ apiKey: XJ_KEY });
+  return { connector, clock, gates, vault, entries, store, storeData, states, commits, reply, requests, starts, dnsLookup, sleep, rememberSecrets, configure };
+}
+
+function expectSafe(val: unknown, secret = XJ_KEY) {
+  const txt = inspect(val, { depth: null, maxArrayLength: null, maxStringLength: null, customInspect: false });
+  eq([secret, "xjllm_", XJ_CAN].some((frag) => txt.includes(frag)), false);
+}
+
+const startRawServer = async (handler: http.RequestListener) =>
+  `http://xunji-fixture.invalid:${await listenServer(http.createServer(handler))}`;
+
+function xjSockFx(opts: Partial<XunjiConnectorOptions> = {}) {
+  const dns = vi.fn(async () => ({ address: "127.0.0.1", family: 4 as const }));
+  return { ...xjFx({ transport: undefined, allowInsecureHttpForTest: true, allowPrivateIpForTest: true, dnsLookup: dns, ...opts }), dns };
+}
+
+describe("Xunji credentials, origin binding, SSRF pinning, and real HTTP transport", () => {
+  it("probes today, backfills 29 days, isolates failed probes, enforces origin binding, rotates/rolls back, and reads legacy vault", async () => {
+    const f = xjFx({ backfillDays: undefined });
+    const hist = def<void>();
+    f.reply.send = async (r) => {
+      if (reqDate(r) !== xjDay()) await hist.promise;
+      else expect(f.rememberSecrets).toHaveBeenCalledWith([XJ_KEY]);
+      return jsonResp({ trains: [{ id: reqDate(r), movements: [] }] });
+    };
+    mo(await f.configure(), { contractStatus: "candidate", authStatus: "ok", enabled: true });
+    eq([XUNJI_SCHEMA_VERSION, XUNJI_DEFAULT_BASE_URL, XUNJI_API_PATH, XUNJI_DEFAULT_ENDPOINT, XUNJI_VAULT_REF], [
+      "train_open_api_v2", "https://trains.xunjiapp.cn", "/api_trains_for_llm_v2",
+      "https://trains.xunjiapp.cn/api_trains_for_llm_v2", "health:xunji:default",
+    ]);
+    eq(f.entries.get(XUNJI_VAULT_REF), { apiKey: XJ_KEY, boundOrigin: XUNJI_DEFAULT_BASE_URL });
+    hist.resolve();
+    await vi.waitFor(() => expect(f.commits).toHaveLength(30));
+    eq(f.commits.map((c) => c.localDate), Array.from({ length: 30 }, (_, i) => xjDay(-i)));
+    eq(f.commits.slice(1).every((c) => c.isBackfill && c.expectedClearEpoch === 7), true);
+    expectSafe(f.states);
+
+    for (const [resp, code] of [
+      [jsonResp({ detail: XJ_CAN }, 403), "xunji_auth_failed"],
+      [jsonResp({ detail: XJ_CAN }, 503), "xunji_http_error"],
+      [jsonResp({ unexpected: XJ_CAN }), "xunji_parse_error"],
+      [{ status: 200, body: XJ_CAN }, "xunji_parse_error"],
+    ] as const) {
+      const fp = xjFx({ backfillDays: 30 });
+      fp.reply.send = async () => resp;
+      await rej(fp.configure(), { code });
+      expect(fp.vault.set).not.toHaveBeenCalled();
+      eq(fp.commits, []);
+      expectSafe(fp.states);
+    }
+
+    const fo = xjFx();
+    await fo.configure();
+    await rej(fo.connector.configureAndValidate({ baseUrl: "https://other.example", enabled: false }), { code: "xunji_origin_mismatch" });
+    eq(fo.connector.getStatus().authStatus, "origin_mismatch");
+    const ft = xjFx();
+    await ft.configure();
+    ft.storeData.state!.config!.baseUrl = "https://other.example/p";
+    await rej(ft.connector.syncNow(), { code: "xunji_origin_mismatch" });
+
+    const fr = xjFx();
+    await fr.configure();
+    fr.vault.set.mockRejectedValueOnce(new Error(XJ_CAN));
+    await expect(fr.connector.configureAndValidate({ apiKey: "rep", baseUrl: "https://new.example" })).rejects.toBeInstanceOf(XunjiConnectorError);
+    eq(fr.entries.get(XUNJI_VAULT_REF), { apiKey: XJ_KEY, boundOrigin: XUNJI_DEFAULT_BASE_URL });
+    fr.store.commitSessions.mockImplementationOnce(() => {
+      throw new Error(XJ_CAN);
+    });
+    await expect(fr.connector.configureAndValidate({ apiKey: "rep", baseUrl: "https://new.example" })).rejects.toBeInstanceOf(XunjiConnectorError);
+    eq(fr.entries.get(XUNJI_VAULT_REF), { apiKey: XJ_KEY, boundOrigin: XUNJI_DEFAULT_BASE_URL });
+    await fr.connector.configureAndValidate({ apiKey: "rep", baseUrl: "https://new-proxy.example/p" });
+    eq(fr.entries.get(XUNJI_VAULT_REF), { apiKey: "rep", boundOrigin: "https://new-proxy.example" });
+    fr.entries.set(XUNJI_VAULT_REF, { payload: JSON.stringify({ apiKey: XJ_KEY, boundOrigin: "https://new-proxy.example" }) });
+    await fr.connector.syncDateOnDemand(xjDay(-3));
+    eq(fr.requests.at(-1)!.headers.Authorization, `Bearer ${XJ_KEY}`);
+
+    const ftz = xjFx({ sourceTimezone: "America/Los_Angeles" });
+    ftz.clock.ms = Date.UTC(2026, 2, 2, 23, 45);
+    await ftz.connector.configureAndValidate({ apiKey: XJ_KEY, timezone: "Asia/Shanghai" });
+    eq(ftz.requests.map(reqDate), [xjDay(1)]);
+  });
+
+  it("validates URLs, blocks private/mapped/multicast SSRF targets, pins DNS + TLS SNI, and guards real HTTP transport", async () => {
+    const origin = "https://proxy.example";
+    eq(validateXunjiBaseUrl(`${origin}/tenant/`).endpointUrl.href, `${origin}/tenant${XUNJI_API_PATH}`);
+    for (const bad of ["broken", "file:///tmp/x", "http://example.com", "https://u:p@example.com", `${origin}/?a=b`, `${origin}/#a`]) {
+      expect(() => validateXunjiBaseUrl(bad)).toThrowError(expect.objectContaining({ code: "xunji_invalid_url" }));
+    }
+    const blockedIps = [
+      "0.0.0.0", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.3.2.1", "169.254.169.254",
+      "172.16.0.1", "192.168.4.1", "224.0.0.1", "255.255.255.255", "::", "::1", "fc00::1",
+      "fe80::1%en0", "ff02::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254", "64:ff9b::10.0.0.1",
+    ];
+    const unusedDns = vi.fn(async () => PUB_IP);
+    for (const ip of blockedIps) {
+      expect(isBlockedIpAddress(ip), ip).toBe(true);
+      await rej(resolveAndPinXunjiHost(ip, unusedDns), { code: "xunji_ssrf_blocked" });
+    }
+    for (const host of ["LOCALHOST", "host.localhost", "service.local", "gateway.internal", "host.local."]) {
+      await rej(resolveAndPinXunjiHost(host, unusedDns), { code: "xunji_ssrf_blocked" });
+    }
+    expect(unusedDns).not.toHaveBeenCalled();
+    for (const safe of [PUB_IP.address, "100.63.255.255", "172.32.0.1", "2001:4860:4860::8888", "64:ff9b::5db8:d822"]) {
+      expect(isBlockedIpAddress(safe), safe).toBe(false);
+    }
+    await rej(xjFx({ dnsLookup: async () => [PUB_IP, { address: "::1", family: 6 }] }).configure(), { code: "xunji_ssrf_blocked" });
+
+    const dns = vi.fn().mockResolvedValueOnce([PUB_IP]).mockResolvedValue({ address: "127.0.0.1", family: 4 });
+    const pinned = await resolveAndPinXunjiHost("fitness.example", dns);
+    const agent = createPinnedXunjiAgent(pinned, "fitness.example");
+    registerCleanup(() => agent.destroy());
+    eq(agent.options.servername, "fitness.example");
+    for (const all of [false, true]) {
+      const out = await new Promise<unknown>((res, rj) =>
+        agent.options.lookup!("fitness.example", { all }, (e: Error | null, a: unknown, fam?: number) => (e ? rj(e) : res(all ? a : { address: a, family: fam }))),
+      );
+      eq(out, all ? [PUB_IP] : PUB_IP);
+    }
+    expect(dns).toHaveBeenCalledTimes(1);
+
+    const got: Array<{ url?: string; headers: http.IncomingHttpHeaders }> = [];
+    const u1 = await startRawServer(async (req, res) => {
+      for await (const _c of req) { /* drain */ }
+      got.push({ url: req.url, headers: req.headers });
+      res.end('{"trains":[]}');
+    });
+    await xjSockFx().connector.configureAndValidate({ baseUrl: `${u1}/proxy`, apiKey: XJ_KEY });
+    eq([got[0]!.url, got[0]!.headers.authorization], [`/proxy${XUNJI_API_PATH}`, `Bearer ${XJ_KEY}`]);
+    expect(got[0]!.headers).not.toHaveProperty("x-api-key");
+
+    const rPaths: string[] = [];
+    const uRedir = await startRawServer((req, res) => {
+      rPaths.push(req.url!);
+      if (req.url === XUNJI_API_PATH) res.writeHead(302, { location: "/target" });
+      res.end();
+    });
+    await rej(xjSockFx().connector.configureAndValidate({ baseUrl: uRedir, apiKey: XJ_KEY }), { code: "xunji_redirect_blocked" });
+    eq(rPaths, [XUNJI_API_PATH]);
+
+    for (const [enc, pack] of [["identity", (d: Buffer) => d], ["gzip", gzipSync], ["deflate", deflateSync], ["br", brotliCompressSync]] as const) {
+      let bomb = false;
+      const valid = Buffer.from('{"trains":[]}');
+      const over = pack(Buffer.concat([Buffer.alloc(8192, " "), valid]));
+      const u = await startRawServer((_req, res) => {
+        res.setHeader("content-encoding", enc);
+        if (!bomb) return void res.end(pack(valid));
+        res.write(over.subarray(0, Math.floor(over.length / 2)));
+        res.write(over.subarray(Math.floor(over.length / 2)));
+      });
+      const fb = xjSockFx({ maxResponseBytes: 512, requestTimeoutMs: 1000 });
+      await fb.connector.configureAndValidate({ baseUrl: u, apiKey: XJ_KEY });
+      bomb = true;
+      await expect(fb.connector.syncNow(), enc).rejects.toMatchObject({ code: "xunji_response_too_large" });
+    }
+
+    let closed = false;
+    const uTrickle = await startRawServer((_req, res) => {
+      res.write(" ");
+      const t = setInterval(() => res.write(" "), 8);
+      res.on("close", () => {
+        clearInterval(t);
+        closed = true;
+      });
+    });
+    await rej(
+      xjSockFx({ requestTimeoutMs: 300, connectTimeoutMs: 1000 }).connector.configureAndValidate({ baseUrl: uTrickle, apiKey: XJ_KEY }),
+      { code: "xunji_timeout" },
+    );
+    await vi.waitFor(() => expect(closed).toBe(true));
+
+    let sz = 2 * 1024 * 1024;
+    const u2m = await startRawServer((_req, res) => res.end('{"trains":[]}'.padEnd(sz, " ")));
+    const f2m = xjSockFx();
+    await f2m.connector.configureAndValidate({ baseUrl: u2m, apiKey: XJ_KEY });
+    sz += 1;
+    await rej(f2m.connector.syncNow(), { code: "xunji_response_too_large" });
+  });
+});
+
+describe("Xunji pacing, breaker, lifecycle, schema mapping, and credential safety", () => {
+  it("enforces 1s pacing, key-scoped budget/cooldowns, Retry-After, jittered retries, 429 defer, and 3x401/403 breaker", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fp = xjFx({ backfillDays: 4, minRequestIntervalMs: undefined, pollIntervalMs: 30 * 60_000 });
+    await fp.connector.start();
+    await fp.configure();
+    await Promise.all([fp.connector.syncNow(), fp.connector.syncDateOnDemand(xjDay(-5)), fp.connector.syncDateOnDemand(xjDay(-6))]);
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    await vi.waitFor(() => expect(fp.commits).toHaveLength(8));
+    for (let i = 1; i < fp.starts.length; i++) expect(fp.starts[i]! - fp.starts[i - 1]!).toBeGreaterThanOrEqual(1000);
+    vi.useRealTimers();
+
+    const fb = xjFx({ dailyRequestBudget: 3 });
+    await fb.configure();
+    fb.reply.send = async () => ({ status: 429, headers: { "retry-after": "10" }, body: XJ_CAN });
+    await rej(fb.connector.syncNow(), { code: "xunji_rate_limited", retryAfterMs: 10_000 });
+    fb.reply.send = async () => okResp();
+    await fb.connector.configureAndValidate({ apiKey: "second-key" });
+    await rej(fb.configure(), { code: "xunji_rate_limited" });
+    fb.clock.ms += 10_000;
+    await fb.configure();
+    await rej(fb.connector.syncNow(), { code: "xunji_daily_budget_exhausted" });
+    fb.clock.ms += DAY;
+    await fb.connector.syncNow();
+
+    const fj = xjFx({ sourceTimezone: "Asia/Shanghai", maxRetries: 2, random: () => 0.5, retryBaseDelayMs: 1000 });
+    await fj.configure();
+    const shMid = Date.UTC(2026, 2, 2, 16);
+    fj.clock.ms = shMid - 250;
+    fj.reply.send = vi.fn<XunjiTransport>()
+      .mockResolvedValueOnce(jsonResp({ message: XJ_CAN }, 503))
+      .mockRejectedValueOnce(Object.assign(new Error(XJ_CAN), { code: "ECONNRESET" }))
+      .mockResolvedValueOnce(okResp());
+    await fj.connector.syncNow();
+    eq(fj.starts.slice(1), [shMid - 250, shMid + 500, shMid + 2000]);
+    eq(fj.requests.slice(1).map(reqDate), [xjDay(), xjDay(), xjDay()]);
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fbr = xjFx({ pollIntervalMs: 300_000, backfillDays: 1 });
+    await fbr.connector.start();
+    await fbr.configure();
+    fbr.reply.send = async () => jsonResp({ error: XJ_CAN }, 401);
+    await rej(fbr.connector.syncNow(), { code: "xunji_auth_failed" });
+    fbr.reply.send = async () => okResp();
+    await fbr.connector.syncNow();
+    eq(fbr.storeData.state?.consecutiveAuthFails, 0);
+    fbr.reply.send = async () => jsonResp({ error: XJ_CAN }, 403);
+    for (let i = 1; i <= 3; i++) await rej(fbr.connector.syncDateOnDemand(xjDay(-5), { force: true }), { code: "xunji_auth_failed" });
+    eq(fbr.connector.getStatus().authStatus, "reauth_required");
+    const calls = fbr.requests.length;
+    await vi.advanceTimersByTimeAsync(900_000);
+    expect(fbr.requests).toHaveLength(calls);
+    fbr.reply.send = async () => okResp();
+    await fbr.connector.configureAndValidate({ apiKey: "recovered-key" });
+    mo(fbr.storeData.state, { consecutiveAuthFails: 0, config: { authStatus: "ok" } });
+    vi.useRealTimers();
+  });
+
+  it("handles timer overlap, throttling, gates, cursor safety, clearAll/disable/disconnect abort, schema mapping, and zero leaks", async () => {
+    const ft = xjFx();
+    await ft.configure();
+    const sim = await Promise.all([ft.connector.syncDateOnDemand(xjDay(-3)), ft.connector.syncDateOnDemand(xjDay(-3))]);
+    expect(sim.filter((r) => r.ok)).toHaveLength(1);
+    ft.clock.ms += MIN;
+    eq([(await ft.connector.syncDateOnDemand(xjDay(-3))).ok, (await ft.connector.syncDateOnDemand(xjDay(-3), { force: true })).ok], [true, true]);
+    await expect(ft.connector.syncDateOnDemand("2026-02-30", { force: true })).rejects.toBeInstanceOf(XunjiConnectorError);
+
+    for (const gate of ["standby", "health disabled", "workouts disallowed"] as const) {
+      const fg = xjFx();
+      fg.entries.set(XUNJI_VAULT_REF, { apiKey: XJ_KEY, boundOrigin: XUNJI_DEFAULT_BASE_URL });
+      fg.storeData.state = {
+        enabled: true, vaultRef: XUNJI_VAULT_REF, boundOrigin: XUNJI_DEFAULT_BASE_URL,
+        config: { baseUrl: XUNJI_DEFAULT_BASE_URL, timezone: "UTC", authStatus: "ok" },
+        consecutiveAuthFails: 0, schemaDriftCount: 0, schemaDriftKeys: {},
+      };
+      fg.gates.write = gate !== "standby";
+      fg.gates.health = gate !== "health disabled";
+      fg.gates.workouts = gate !== "workouts disallowed";
+      mo(await fg.connector.syncDateOnDemand(xjDay(-1), { force: true }), { ok: false, skipped: true });
+      if (gate === "standby") await rej(fg.configure(), { code: "xunji_read_only" });
+    }
+
+    const fc = xjFx({ backfillDays: 3 });
+    const ent = def<AbortSignal>();
+    const rel = def<void>();
+    fc.reply.send = async (r) => {
+      if (reqDate(r) === xjDay(-1)) {
+        ent.resolve(r.signal);
+        await rel.promise;
+      }
+      return jsonResp({ trains: [{ id: "1", extra_flag: XJ_CAN, movements: [] }] });
+    };
+    await fc.configure();
+    const sig = await ent.promise;
+    fc.gates.epoch += 1;
+    const clr = fc.connector.onClearAll(fc.gates.epoch);
+    await vi.waitFor(() => expect(sig.aborted).toBe(true));
+    await clr;
+    rel.resolve();
+    eq([fc.storeData.state?.schemaDriftCount, fc.storeData.state?.lastSyncedDate], [0, undefined]);
+    await fc.connector.disconnect();
+    expect(fc.vault.delete).toHaveBeenCalledWith(XUNJI_VAULT_REF);
+    eq(fc.connector.getStatus().authStatus, "unconfigured");
+
+    const p1 = parseXunjiDayResponse({
+      trains: [{
+        id: 142, date: xjDay(), start_time: `${xjDay()}T10:00:00+08:00`, end_time: `${xjDay()}T11:00:00+08:00`,
+        duration_sec: 3600, title: "Training", notes: XJ_CAN, rpe: 8, extra_flag: XJ_KEY,
+        movements: [{
+          name: "Row", muscle_group: "back", equipment: "cable", laterality: "unilateral", superset_group: "A", new_feature: XJ_CAN,
+          sets: [
+            { weight_kg: 20, reps: 12, set_type: "热身", tempo_code: XJ_CAN, completed: true },
+            { weight_lb: 100, count: 8, set_type: "正式", tempo_code: XJ_KEY, done: false, rpe: 8.5, rir: 1 },
+            { weight: 40, weight_unit: "lb", type: "递减", duration_sec: 30, distance_m: 20 },
+            { is_bodyweight: true, type: "力竭", finished: true, duration: 60, distance_km: 0.5 },
+            { unit: "kg", weight: 0, type: "amrap", finished: false, reps: 0 },
+          ],
+        }],
+      }],
+    }, { localDate: xjDay() });
+    eq(p1.ok, true);
+    if (p1.ok) {
+      eq(p1.sessions[0]!.exercises[0]!.sets.map((s) => s.setType), ["warmup", "working", "dropset", "failure", "amrap"]);
+      eq(p1.schemaDriftWarnings, { "session.extra_flag": 1, "exercise.new_feature": 1, "set.tempo_code": 2 });
+      expectSafe(p1.schemaDriftWarnings);
+    }
+    const a = { name: "Training", movements: [{ name: "Row", sets: [{ kg: 10, count: 3 }] }] };
+    const b = { exercises: [{ sets: [{ reps: 3, weight_kg: 10 }], name: "Row" }], title: "Training" };
+    const pa = parseXunjiDayResponse([a], { localDate: xjDay() });
+    const pb = parseXunjiDayResponse({ data: { trains: [b] } }, { localDate: xjDay() });
+    eq(pa.ok && pb.ok && pa.sessions[0]!.externalId === pb.sessions[0]!.externalId, true);
+    for (const bad of [null, {}, { code: 400, trains: [] }, { ok: false, trains: [] }, { error: XJ_CAN, trains: [] }, { trains: [{ id: "1" }] }]) {
+      const r = parseXunjiDayResponse(bad, { localDate: xjDay() });
+      eq(r.ok, false);
+      expectSafe(r);
+    }
+    const spies = (["log", "warn", "error", "debug", "info"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    const fl = xjFx({ maxRetries: 0 });
+    fl.reply.send = async () => {
+      throw new Error(`${XJ_KEY} ${XJ_CAN}`);
+    };
+    const err = await fl.configure().catch((e) => e);
+    expectSafe(err);
+    expectSafe(fl.connector.getStatus());
+    expectSafe(fl.states);
+    expectSafe(spies.flatMap((s) => s.mock.calls));
   });
 });

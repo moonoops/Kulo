@@ -21,10 +21,28 @@ import { pruneInstallerBackups, recordInstallerBackup } from "../packages/deskto
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { createDesktopCustomizationService } from "../packages/hub/src/customization.js";
 import { createCustomizationSourceArchive } from "../packages/hub/src/customization-source.js";
-import { createHubFixture } from "./helpers/hub-harness.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { AssistantEntry, LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
+import type { TicketRecord } from "@kulo/protocol";
+import type { KuloHub } from "@kulo/hub";
+import type { KuloHubConfigOverrides } from "../packages/hub/src/config.js";
+import {
+  BOOT_GATE_FILENAME as BG_FILE, CRASH_LOOP_WINDOW_MS as CL_WIN, RESTART_GATE_CONTINUE_OPTION_ID as CONT_ID,
+  RESTART_GATE_WAIT_TOKEN_PREFIX as WAIT_PFX, evaluateTicketRestartAutoResume as evalResume,
+  isDeclaredReadOnlyTool as isRoTool, recordBootStart, recordGracefulShutdown,
+  resolveBootGateLocalNodeId as resolveNodeId,
+} from "../packages/hub/src/restart-gate.js";
+import { KuloStateDoc } from "../packages/hub/src/state.js";
+import { isSafeSyncRelativePath, TIER3_FIXED_FILES } from "../packages/hub/src/cluster-sync-extras.js";
+import { hasFailoverTrustGuard } from "../packages/hub/src/hub-kernel-ports.js";
+import { appendTicketOutwardAction } from "../packages/hub/src/task-recovery.js";
+import {
+  createHubFixture, isOrchestratorContext as isOrch, reportTurn, textTurn, toolTurn,
+  waitForTicketStatus as waitStatus, type ScriptedFn,
+} from "./helpers/hub-harness.js";
 import {
   createDeferred, createGate, makeExecutable, readJson, registerCleanup,
-  stubEnv, useTempDir, writeFile, writeJson, writeTree,
+  stubEnv, useTempDir, waitFor, writeFile, writeJson, writeTree,
 } from "./helpers/temp-env.js";
 
 afterEach(() => vi.restoreAllMocks());
@@ -35,6 +53,9 @@ const md = (p: string) => fs.mkdirSync(p, { recursive: true });
 const td = (p = "kulo-rec-") => useTempDir(p);
 const rf = (p: string) => fs.readFileSync(p, "utf8");
 const perm = (p: string) => fs.statSync(p).mode & 0o777;
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const rej = (p: unknown, m: string | RegExp) => expect(p).rejects.toThrow(m);
 const rejCode = (p: unknown, code: string) => expect(p).rejects.toMatchObject({ code });
 const idsOf = (rs: Array<{ id: string }>) => rs.map((r) => r.id);
@@ -114,14 +135,15 @@ function writeStateVer(dataDir: string, version: number, preparedAt = 0) {
 
 describe("independent recovery manifests", () => {
   it("redacts secrets, binds identity, handles symlinks/order, executables, and tampering", async () => {
-    expect(redactDiagnosticText('Authorization: Bearer sec-h\n{"apiKey":"sec-j","password":"sec-p"}')).not.toContain("sec-");
-    expect(redactDiagnosticText(`sourceTreeHash=${"a".repeat(64)}`)).toContain("a".repeat(64));
+    eq([
+      redactDiagnosticText('Authorization: Bearer sec-h\n{"apiKey":"sec-j","password":"sec-p"}').includes("sec-"),
+      redactDiagnosticText(`sourceTreeHash=${"a".repeat(64)}`).includes("a".repeat(64)),
+    ], [false, true]);
     const f = recFx();
     const base = await f.pl("v1");
     const ident = readReleaseIdentity(base.root);
-    expect([base.manifest.files.length, readReleaseManifest(base.root), ident, ident.entryFiles.length])
-      .toEqual([2, base.manifest, releaseIdentity(base.manifest), 2]);
-    expect(ident).not.toHaveProperty("files");
+    eq([base.manifest.files.length, readReleaseManifest(base.root), ident, ident.entryFiles.length, "files" in ident],
+      [2, base.manifest, releaseIdentity(base.manifest), 2, false]);
     await f.init(base);
     const linked = await f.pl("linked");
     writeFile(j(linked.root, "packages/tool/index.js"), "export const linked = true;\n");
@@ -129,19 +151,19 @@ describe("independent recovery manifests", () => {
     ln("../packages/tool", j(linked.root, "node_modules/tool"), "dir");
     ln("runtime.js", j(linked.root, "dist/runtime-link.js"), "file");
     const lm = await mkMan(linked.root, "linked");
-    expect(lm.files.filter((e) => e.kind === "symlink")).toHaveLength(2);
+    is(lm.files.filter((e) => e.kind === "symlink").length, 2);
     const reordered = JSON.parse(JSON.stringify(lm, (_k, v) =>
       v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).reverse()) : v));
-    expect(validateReleaseManifest(reordered)).toEqual(lm);
+    eq(validateReleaseManifest(reordered), lm);
     writeJson(j(linked.root, "kulo-release.json"), reordered);
-    expect(readReleaseManifest(linked.root)).toEqual(lm);
+    eq(readReleaseManifest(linked.root), lm);
     await verifyRelease(linked.root, reordered);
     const staged = await f.mgr.stageRelease(linked.root, lm, { schedule: true });
-    expect([
+    eq([
       fs.readlinkSync(j(staged.root, "node_modules/tool")),
       fs.readlinkSync(j(staged.root, "dist/runtime-link.js")),
       rf(j(staged.root, "node_modules/tool/index.js")).includes("linked"),
-    ]).toEqual(["../packages/tool", "runtime.js", true]);
+    ], ["../packages/tool", "runtime.js", true]);
     await verifyRelease(staged.root, lm);
     const bad = structuredClone(base.manifest);
     bad.files[0]!.path = "../private";
@@ -157,8 +179,7 @@ describe("independent recovery manifests", () => {
     const p = await f2.pl("native");
     makeExecutable(p.root, "dist/helper");
     const m = await mkMan(p.root, "native", { sourceTreeHash: "a".repeat(64) });
-    expect([m.files.find((e) => e.path === "dist/helper")?.executable, releaseIdentity(m).sourceTreeHash])
-      .toEqual([true, "a".repeat(64)]);
+    eq([m.files.find((e) => e.path === "dist/helper")?.executable, releaseIdentity(m).sourceTreeHash], [true, "a".repeat(64)]);
     await f2.init(p);
     const stored = await f2.mgr.stageRelease(p.root, m);
     expect(perm(j(stored.root, "dist/helper")) & 0o111).not.toBe(0);
@@ -176,39 +197,42 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     await runCycle(f.mgr);
     const v2 = await f.pl("v2", "custom", { baseReleaseId: v1.id });
     const staged = await f.sched(v2, { expectedBaseId: v1.id });
-    expect([staged.managed && staged.root !== v2.root, perm(j(staged.root, "dist/runtime.js")) & 0o222]).toEqual([true, 0]);
-    expect(await f.insp()).toMatchObject({ current: { root: v1.root }, pending: { id: v2.id }, storage: { managedBytes: fileBytes(v2) } });
+    eq([
+      staged.managed && staged.root !== v2.root, perm(j(staged.root, "dist/runtime.js")) & 0o222, await f.insp(),
+    ], [true, 0, expect.objectContaining({ current: expect.objectContaining({ root: v1.root }), pending: expect.objectContaining({ id: v2.id }), storage: expect.objectContaining({ managedBytes: fileBytes(v2) }) })]);
     await rej(f.sched(await f.pl("v3"), { expectedBaseId: v1.id }), "已变化");
-    expect((await runCycle(f.mgr)).releaseId).toBe(v2.id);
+    is((await runCycle(f.mgr)).releaseId, v2.id);
     const active = await f.insp();
-    expect(active).toMatchObject({ current: { id: v2.id }, pending: null });
-    expect([idsOf(active.history).includes(v1.id), (await runCycle(f.mgr)).releaseId]).toEqual([true, v2.id]);
+    eq([active, idsOf(active.history).includes(v1.id), (await runCycle(f.mgr)).releaseId], [
+      expect.objectContaining({ current: expect.objectContaining({ id: v2.id }), pending: null }), true, v2.id,
+    ]);
     await f.init(await f.pl("v4"));
-    expect(await f.insp()).toMatchObject({ current: { id: v2.id }, pending: null });
+    mo(await f.insp(), { current: { id: v2.id }, pending: null });
     const f2 = await initFx("b1");
     const b2 = await f2.pl("b2");
     await f2.init(b2);
-    expect((await f2.insp()).pending?.id).toBe(b2.id);
+    is((await f2.insp()).pending?.id, b2.id);
     const f3 = await initFx("v1");
     const db = j(f3.dataDir, "hub/kulo.sqlite");
     writeFile(db, "keep-db");
     const bad = await f3.pl("v2");
     await f3.sched(bad);
     const badL = await f3.mgr.prepareLaunch();
-    expect((await f3.mgr.markFailed(badL.attemptId, new Error("api_key=sec-val")))?.id).toBe(f3.base.id);
-    expect((await f3.insp()).releases.find((r) => r.id === bad.id)?.status).toBe("failed");
+    eq([
+      (await f3.mgr.markFailed(badL.attemptId, new Error("api_key=sec-val")))?.id,
+      (await f3.insp()).releases.find((r) => r.id === bad.id)?.status,
+    ], [f3.base.id, "failed"]);
     await rej(f3.mgr.schedule(bad.id), "隔离");
-    expect([rf(db), JSON.stringify(await f3.mgr.exportDiagnostics()).includes("sec-val")]).toEqual(["keep-db", false]);
-    expect((await f3.mgr.gc()).removed).toContain(bad.id);
+    eq([rf(db), JSON.stringify(await f3.mgr.exportDiagnostics()).includes("sec-val"), (await f3.mgr.gc()).removed.includes(bad.id)], ["keep-db", false, true]);
     const afterGc = await f3.insp(f3.mk());
-    expect(afterGc).toMatchObject({ warnings: [], transaction: { target: bad.id } });
-    expect([idsOf(afterGc.releases).includes(bad.id), (await f3.mgr.prepareLaunch()).releaseId]).toEqual([false, f3.base.id]);
+    eq([afterGc, idsOf(afterGc.releases).includes(bad.id), (await f3.mgr.prepareLaunch()).releaseId], [
+      expect.objectContaining({ warnings: [], transaction: expect.objectContaining({ target: bad.id }) }), false, f3.base.id,
+    ]);
   });
 
   it("enforces offline locks, CLI rollback/export, read-only inspect, and interruption budgets", async () => {
     const f = recFx();
-    expect([(await f.insp()).initialized, await f.mgr.gc({ dryRun: true }), ex(f.dataDir)])
-      .toEqual([false, { removed: [], reclaimedBytes: 0 }, false]);
+    eq([(await f.insp()).initialized, await f.mgr.gc({ dryRun: true }), ex(f.dataDir)], [false, { removed: [], reclaimedBytes: 0 }, false]);
     const [a, b] = await Promise.all([f.pl("v1", "a", { shellVersion: "0.1.0" }), f.pl("v2", "b", { shellVersion: "0.1.0" })]);
     const mkLive = () => new RecoveryManager(f.dataDir, { shellVersion: "0.1.0" });
     const live = mkLive();
@@ -232,9 +256,9 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     const rb = await f.cliDir("rollback", "--release", a.id);
     const diag = j(f.dir, "diag.json");
     const exp = await f.cliDir("export", "--output", diag);
-    expect([rb.exitCode, JSON.parse(rb.output).restored, exp.exitCode, readJson<{ inspection: { current: { id: string } } }>(diag).inspection.current.id])
-      .toEqual([0, a.id, 0, a.id]);
-    expect(await offline.repairInstructions()).toContain("kulo-rescue");
+    eq([rb.exitCode, JSON.parse(rb.output).restored, exp.exitCode,
+      readJson<{ inspection: { current: { id: string } } }>(diag).inspection.current.id,
+      (await offline.repairInstructions()).includes("kulo-rescue")], [0, a.id, 0, a.id, true]);
     const [started, gate] = [createDeferred(), createGate()];
     const maint = mkLive().withOfflineMaintenance(async (recs) => {
       expect(idsOf(recs)).toContain(a.id);
@@ -249,21 +273,22 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
       await maint;
     }
     writeFile(f.cat, "{broken");
-    expect(await f.insp(offline)).toMatchObject({ initialized: true, warnings: [expect.any(String)] });
+    mo(await f.insp(offline), { initialized: true, warnings: [expect.any(String)] });
     await rej(offline.rollback(a.id), "索引损坏");
-    expect(rf(f.cat)).toBe("{broken");
+    is(rf(f.cat), "{broken");
     const f2 = await initFx("sole", false);
     await f2.mgr.prepareLaunch();
     const r1 = await f2.mk().prepareLaunch();
-    expect(r1.releaseId).toBe(f2.base.id);
-    expect((await f2.insp(f2.mk())).current).toMatchObject({ status: "baseline", startupInterruptions: 1 });
+    eq([r1.releaseId, (await f2.insp(f2.mk())).current], [f2.base.id, expect.objectContaining({ status: "baseline", startupInterruptions: 1 })]);
     await finishLaunch(f2.mk(), r1.attemptId);
-    expect((await f2.insp(f2.mk())).current?.startupInterruptions).toBe(0);
+    is((await f2.insp(f2.mk())).current?.startupInterruptions, 0);
     for (const _ of [0, 1]) await f2.mk().prepareLaunch();
     await rejCode(f2.mk().prepareLaunch(), "startup_recovery_exhausted");
-    expect(await f2.insp(f2.mk())).toMatchObject({ session: null, current: { status: "baseline", startupInterruptions: 2 } });
-    expect((await f2.cliDir("safe-mode")).exitCode).toBe(0);
-    expect((await f2.insp(f2.mk())).current?.startupInterruptions).toBe(0);
+    eq([
+      await f2.insp(f2.mk()),
+      (await f2.cliDir("safe-mode")).exitCode,
+      (await f2.insp(f2.mk())).current?.startupInterruptions,
+    ], [expect.objectContaining({ session: null, current: expect.objectContaining({ status: "baseline", startupInterruptions: 2 }) }), 0, 0]);
     await runCycle(f2.mk());
   });
 
@@ -273,12 +298,13 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     for (let i = 1; i <= 5; i++) ids.push((await f.ship(`v${i}`)).id);
     const before = await f.insp();
     const dry = await f.mgr.gc({ dryRun: true });
-    expect([before.history.length, dry.removed.length > 0, (await f.insp()).releases.length]).toEqual([2, true, 6]);
-    expect((await f.mgr.gc()).removed).toEqual(dry.removed);
+    eq([before.history.length, dry.removed.length > 0, (await f.insp()).releases.length, (await f.mgr.gc()).removed],
+      [2, true, 6, dry.removed]);
     const after = await f.insp();
-    expect(after).toMatchObject({ current: { id: ids.at(-1) }, baseline: { root: f.base.root } });
-    expect([after.history.length, after.releases.length, after.storage.managedBytes < before.storage.managedBytes])
-      .toEqual([2, 3, true]);
+    eq([after, after.history.length, after.releases.length, after.storage.managedBytes < before.storage.managedBytes], [
+      expect.objectContaining({ current: expect.objectContaining({ id: ids.at(-1) }), baseline: expect.objectContaining({ root: f.base.root }) }),
+      2, 3, true,
+    ]);
     const fs2 = recFx();
     let now = Date.now();
     const sMgr = fs2.mk({ now: () => now });
@@ -289,12 +315,12 @@ describe("transactional version switching, quotas, GC, and compatibility", () =>
     for (let i = 0; i < 2; i++) await runCycle(sMgr, () => (now += 12 * 3_600_000));
     const rapid: string[] = [];
     for (let i = 2; i <= 4; i++) rapid.push((await fs2.ship(`r${i}`, undefined, sMgr)).id);
-    expect(idsOf((await fs2.insp(sMgr)).history)).toEqual([rapid[1], stable.id]);
+    eq(idsOf((await fs2.insp(sMgr)).history), [rapid[1], stable.id]);
     for (const id of rapid) {
       await sMgr.rollback(id);
       const st = await fs2.insp(sMgr);
-      expect([st.current?.id, st.history.length, idsOf(st.history).includes(stable.id)]).toEqual([id, 2, true]);
-      expect(st.protectedReleaseIds.filter((x) => x !== sBase.id && x !== id).sort()).toEqual(idsOf(st.history).sort());
+      eq([st.current?.id, st.history.length, idsOf(st.history).includes(stable.id),
+        st.protectedReleaseIds.filter((x) => x !== sBase.id && x !== id).sort()], [id, 2, true, idsOf(st.history).sort()]);
     }
     const cur = await fs2.insp(sMgr);
     const obs = rapid.filter((id) => id !== cur.current?.id && !cur.history.some((r) => r.id === id));
@@ -472,8 +498,8 @@ describe("standalone rescue cleanup CLI", () => {
     return { root, runtime, dataDir, called, attack, bin, meta, id, control, owner, ownerFile, marker, neg, workRoot, run };
   }
   const expectCliErr = (fx: ReturnType<typeof cleanupFx>, code: string) => {
-    expect(fx.run()).toMatchObject({ code: 1, result: { error: { code } } });
-    expect(ex(fx.called)).toBe(false);
+    mo(fx.run(), { code: 1, result: { error: { code } } });
+    is(ex(fx.called), false);
   };
 
   it("blocks cleanup when desktop is active or helper is absent", () => {
@@ -485,16 +511,15 @@ describe("standalone rescue cleanup CLI", () => {
 
   it.runIf(process.platform === "darwin")("runs fixed helper only and guards invalid records, owners, locks, and tampering", () => {
     const ok = cleanupFx(true);
-    expect(ok.run()).toMatchObject({ code: 0, result: { recovered: 1, pending: [] } });
-    expect([rf(ok.called).trim().split("\n"), ex(ok.attack), ex(ok.control), ex(ok.workRoot)])
-      .toEqual([["--cleanup", ok.marker, ok.neg], false, false, true]);
+    mo(ok.run(), { code: 0, result: { recovered: 1, pending: [] } });
+    eq([rf(ok.called).trim().split("\n"), ex(ok.attack), ex(ok.control), ex(ok.workRoot)], [["--cleanup", ok.marker, ok.neg], false, false, true]);
     const inv = cleanupFx(true);
     writeJson(inv.ownerFile, { ...inv.owner, cleanupCommand: ["/bin/sh", "-c", `printf unsafe > ${q(inv.attack)}`, inv.neg] });
-    expect(inv.run()).toMatchObject({ code: 1, result: { pending: [{ id: inv.id, reason: "invalid-record" }] } });
-    expect([ex(inv.called), ex(inv.attack)]).toEqual([false, false]);
+    mo(inv.run(), { code: 1, result: { pending: [{ id: inv.id, reason: "invalid-record" }] } });
+    eq([ex(inv.called), ex(inv.attack)], [false, false]);
     const live = cleanupFx(true, process.pid);
-    expect(live.run()).toMatchObject({ code: 1, result: { pending: [{ id: live.id, reason: "owner-active" }] } });
-    expect(ex(live.called)).toBe(false);
+    mo(live.run(), { code: 1, result: { pending: [{ id: live.id, reason: "owner-active" }] } });
+    is(ex(live.called), false);
     const locked = cleanupFx(true);
     const unlock = acquireCustomizationOperationLock(locked.dataDir);
     try {
@@ -540,14 +565,16 @@ describe("desktop recovery profiles, trust, backups, startup readiness, and mana
     writeFile(cur, Buffer.alloc(DESKTOP_LOG_FILE_BYTES + 100, 65), 0o600);
     writeFile(prev, Buffer.alloc(DESKTOP_LOG_FILE_BYTES + 100, 66), 0o600);
     writeDesktopLog(logDir, "runtime failure: secret-tok", "secret-tok");
-    expect(fs.statSync(cur).size + fs.statSync(prev).size).toBeLessThanOrEqual(2 * DESKTOP_LOG_FILE_BYTES);
-    expect([rf(cur).includes("secret-tok"), perm(cur)]).toEqual([false, 0o600]);
+    eq([
+      fs.statSync(cur).size + fs.statSync(prev).size <= 2 * DESKTOP_LOG_FILE_BYTES,
+      rf(cur).includes("secret-tok"), perm(cur),
+    ], [true, false, 0o600]);
     const outLog = j(logDir, "outside");
     writeFile(outLog, "preserve");
     fs.unlinkSync(cur);
     ln(outLog, cur);
     expect(() => writeDesktopLog(logDir, "no")).toThrow("普通文件");
-    expect(rf(outLog)).toBe("preserve");
+    is(rf(outLog), "preserve");
     const trustFile = j(td("kulo-tr-"), "trust.json");
     const validTrust = { formatVersion: 1, keys: { fixture: edPub() }, feedUrl: "https://example.com/kulo/update.json" };
     writeJson(trustFile, validTrust);
@@ -679,5 +706,274 @@ describe("desktop recovery profiles, trust, backups, startup readiness, and mana
     expect(ex(d2)).toBe(false);
     fs.appendFileSync(j(trusted, "kulo-source.json"), " ");
     await rej(openSvc(), "不匹配");
+  });
+});
+
+const rgCtx = BACKGROUND_CONTEXT;
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const mkTicket = (over: Partial<TicketRecord> = {}): TicketRecord => ({
+  id: "T-0001", commandId: "c1", title: "T", goal: "g", scope: "/tmp/p",
+  role: "scout", status: "running", envId: "local", workspaceDir: "/tmp/p", readOnly: true,
+  workerConversationId: 2, runEpoch: 1, createdAt: 1_000, updatedAt: 1_000, ...over,
+});
+const openRgHub = (root: string, respond: ScriptedFn, over: KuloHubConfigOverrides = {}) =>
+  createHubFixture({
+    modelId: "gpt-4o", enableLocalEnv: true, respond,
+    config: { stateDir: j(root, "s"), localEnvRoot: j(root, "w"), identityDir: j(root, "i"), maxConcurrentWorkers: 2, ...over },
+  });
+const waitAbort = (sig?: AbortSignal) => new Promise<void>((r) =>
+  (sig?.aborted ? r() : sig?.addEventListener("abort", () => r(), { once: true })),
+);
+const stateOf = async (hub: KuloHub) => (await hub.harness.snapshot(KuloStateDoc, rgCtx))!;
+const waitWait = (hub: KuloHub, id: string) => waitStatus(hub, id, "waiting", { timeoutMs: 10_000, requireClean: true });
+const bgFlags = (b: { wasGracefulRestart: boolean; crashLoopTripped: boolean; recentUnexpectedBoots: readonly number[] }) =>
+  [b.wasGracefulRestart, b.crashLoopTripped, b.recentUnexpectedBoots.length];
+
+async function dispatchAndClose(
+  root: string, commandId: string,
+  opts: { over?: KuloHubConfigOverrides; mutate?: (hub: KuloHub, id: string) => Promise<void> } = {},
+) {
+  const started = createDeferred();
+  const fx = await openRgHub(root, async (req, call) => {
+    if (isOrch(req)) return textTurn("ok");
+    started.resolve();
+    await waitAbort(call.options?.signal);
+    return textTurn("aborted");
+  }, opts.over);
+  const card = await fx.hub.dispatchTicket({ commandId, title: commandId, goal: "g", scope: "ws", role: "scout", readOnly: true });
+  await started.promise;
+  if (opts.mutate) await opts.mutate(fx.hub, card.id);
+  await fx.close();
+  return card.id;
+}
+
+describe("boot-gate persistence & read-only auto-resume proof", () => {
+  it("persists graceful markers, rejects cross-node/symlinks & enforces crash-loop", () => {
+    eq([isSafeSyncRelativePath(BG_FILE), (TIER3_FIXED_FILES as readonly string[]).includes(BG_FILE)], [false, false]);
+    const [dir, standby, loop] = [td("kulo-rg-"), td("kulo-rg-"), td("kulo-rg-")];
+    const t0 = 1_700_000_000_000;
+    const gp = (d: string) => j(d, BG_FILE);
+    const boot = (d: string, dt: number, node = "node-a") => recordBootStart(d, node, t0 + dt);
+
+    const b1 = boot(dir, 0);
+    eq(bgFlags(b1), [false, false, 0]);
+    recordGracefulShutdown(dir, "node-a", b1.bootId, t0 + 1_000);
+    mo(readJson(gp(dir)), { kind: "graceful", localNodeId: "node-a", bootId: b1.bootId });
+    const b2 = boot(dir, 2_000);
+    eq([bgFlags(b2), b2.bootId !== b1.bootId], [[true, false, 0], true]);
+    mo(readJson(gp(dir)), { kind: "running", localNodeId: "node-a", bootId: b2.bootId });
+    const b3 = boot(dir, 3_000);
+    eq([b3.wasGracefulRestart, b3.crashLoopTripped, b3.recentUnexpectedBoots], [false, false, [t0 + 3_000]]);
+
+    recordGracefulShutdown(dir, "node-p1", b2.bootId, t0 + 3_500);
+    fs.copyFileSync(gp(dir), gp(standby));
+    const sb = boot(standby, 4_000, "node-s2");
+    eq([sb.wasGracefulRestart, sb.localNodeId, sb.crashLoopTripped], [false, "node-s2", false]);
+    writeJson(j(standby, "devices.json"), { version: 1, hubId: "h1", enabled: true, localNodeId: "node-s2", devices: [] });
+    eq([resolveNodeId(standby), resolveNodeId(standby, "explicit")], ["node-s2", "explicit"]);
+
+    boot(loop, 0);
+    const [u1, u2, u3] = [boot(loop, 10_000), boot(loop, 60_000), boot(loop, 60_000 + CL_WIN + 1_000)];
+    eq([bgFlags(u1), bgFlags(u2), bgFlags(u3)], [[false, false, 1], [false, true, 2], [false, false, 1]]);
+
+    const out = j(td("kulo-rg-"), "fake.json");
+    writeJson(out, { version: 1, kind: "graceful", localNodeId: "node-a", bootId: "b", at: t0 });
+    fs.rmSync(gp(loop), { force: true });
+    ln(out, gp(loop));
+    expect(boot(loop, 60_000 + CL_WIN + 5_000).wasGracefulRestart).toBe(false);
+  });
+
+  it("enforces read-only whitelist & fails closed on every negative condition", () => {
+    const base = {
+      ticket: mkTicket(), oldEpoch: 1, wasGracefulRestart: true, bootWasFailover: false,
+      crashLoopTripped: false, executedTools: ["read", "web_search", "kulo_skill_read"] as readonly string[],
+      historyVerified: true, hasActiveSubagents: false,
+    };
+    mo(evalResume(base), { action: "auto_resume", reasons: [] });
+    for (const ro of ["read", "web_fetch"]) expect(isRoTool(ro)).toBe(true);
+    const unsafe = ["write", "edit", "bash", "kulo_browser", "kulo_desktop", "kulo_connection_use", "kulo_subagent"];
+    for (const t of unsafe) expect(isRoTool(t)).toBe(false);
+    const negs: Array<[Partial<typeof base>, string]> = [
+      [{ bootWasFailover: true }, "failover"],
+      [{ crashLoopTripped: true }, "crash_loop"],
+      [{ wasGracefulRestart: false }, "unexpected_restart"],
+      [{ ticket: mkTicket({ readOnly: false }) }, "not_read_only"],
+      [{ ticket: mkTicket({ deviceStateTouched: true }) }, "device_state_touched"],
+      [{ ticket: mkTicket({ outwardActions: [{ runEpoch: 1, kind: "connection", label: "POST", at: 1 }] }) }, "outward_actions"],
+      [{ executedTools: undefined }, "unverified_history"],
+      [{ hasActiveSubagents: true }, "active_subagents"],
+      ...unsafe.map((t): [Partial<typeof base>, string] => [{ executedTools: ["read", t] }, "non_read_only_tools"]),
+    ];
+    for (const [patch, reason] of negs) {
+      mo(evalResume({ ...base, ...patch }), { action: "require_user_review", reasons: expect.arrayContaining([reason]) });
+    }
+  });
+});
+
+describe("Hub restart auto-resume gate integration", () => {
+  it("auto-resumes read-only tickets & blocks failover, outwardActions & cross-node", async () => {
+    const posRoot = td("kulo-rg-");
+    const posId = await dispatchAndClose(posRoot, "rg-pos");
+    let posOut = 0;
+    const { hub: posHub } = await openRgHub(posRoot, async (req) => {
+      if (isOrch(req)) return textTurn("ok");
+      posOut += 1;
+      return reportTurn("done");
+    });
+    eq([posHub.bootGate.wasGracefulRestart, posHub.bootGate.bootWasFailover, posHub.bootGate.crashLoopTripped], [true, false, false]);
+    await waitStatus(posHub, posId, "ready", { timeoutMs: 10_000 });
+    expect(posOut).toBe(1);
+
+    const verifyBlocked = async (root: string, id: string, checkBoot: (h: KuloHub) => void, over?: KuloHubConfigOverrides) => {
+      let calls = 0;
+      const { hub } = await openRgHub(root, async () => ((calls += 1), textTurn("NO")), over);
+      checkBoot(hub);
+      const t = await waitWait(hub, id);
+      await pause(200);
+      eq([calls, t.status, t.cleanupPending, t.waiting?.reason], [0, "waiting", false, "user"]);
+      return t;
+    };
+
+    const fRoot = td("kulo-rg-");
+    const fId = await dispatchAndClose(fRoot, "rg-c1");
+    writeJson(j(fRoot, "s", "failover-trust-guard.json"), { reason: "failover", promotedAt: Date.now() });
+    expect(hasFailoverTrustGuard(j(fRoot, "s"))).toBe(true);
+    const ft = await verifyBlocked(fRoot, fId, (h) => eq([hasFailoverTrustGuard(j(fRoot, "s")), h.bootGate.bootWasFailover], [false, true]));
+    expect(ft.waiting?.detail).toContain("故障接管");
+
+    const oRoot = td("kulo-rg-");
+    let oldEpoch = 0;
+    const oId = await dispatchAndClose(oRoot, "rg-c2", {
+      mutate: (h, tid) => h.harness.commit(async (tx) => {
+        const t = (await tx.doc(KuloStateDoc)).tickets[tid]!;
+        oldEpoch = t.runEpoch;
+        appendTicketOutwardAction(t, { runEpoch: oldEpoch, kind: "connection", label: "http:POST webhook/dispatch", at: Date.now() });
+      }, rgCtx),
+    });
+    const ot = await verifyBlocked(oRoot, oId, (h) => expect(h.bootGate.wasGracefulRestart).toBe(true));
+    eq([ot.runEpoch > oldEpoch, ot.waiting?.waitToken, ot.waiting?.detail?.includes("http:POST webhook/dispatch")], [true, `${WAIT_PFX}${oldEpoch}`, true]);
+
+    const nRoot = td("kulo-rg-");
+    const nId = await dispatchAndClose(nRoot, "rg-c4", {
+      over: { localEnvId: "node-p1" },
+      mutate: (h, tid) => h.harness.commit(async (tx) => { (await tx.doc(KuloStateDoc)).tickets[tid]!.envId = "node-s2"; }, rgCtx),
+    });
+    mo(readJson(nRoot, "s", BG_FILE), { kind: "graceful", localNodeId: "node-p1" });
+    await verifyBlocked(nRoot, nId, (h) => eq([h.bootGate.localNodeId, h.bootGate.wasGracefulRestart], ["node-s2", false]), { localEnvId: "node-s2" });
+  });
+
+  it("blocks writable/browser tickets & deduplicates concurrent Continue clicks", async () => {
+    const root = td("kulo-rg-");
+    const seen = new Set<string>();
+    const ready = createDeferred();
+    const fx1 = await openRgHub(root, async (req, call) => {
+      if (isOrch(req)) return textTurn("ok");
+      const text = JSON.stringify(req.messages);
+      if (text.includes("w-job")) seen.add("w");
+      if (text.includes("b-job")) seen.add("b");
+      if (seen.size === 2) ready.resolve();
+      await waitAbort(call.options?.signal);
+      return textTurn("aborted");
+    });
+    const wCard = await fx1.hub.dispatchTicket({ commandId: "rg-w", title: "w-job", goal: "g", scope: "ws", role: "coder", readOnly: false });
+    const bCard = await fx1.hub.dispatchTicket({ commandId: "rg-b", title: "b-job", goal: "g", scope: "ws", role: "scout", readOnly: true });
+    await ready.promise;
+    const convId = (await stateOf(fx1.hub)).tickets[bCard.id]!.workerConversationId as ConversationId;
+    await fx1.hub.harness.commit(async (tx) => {
+      (await tx.doc(KuloStateDoc)).tickets[bCard.id]!.deviceStateTouched = true;
+      await tx.appendEntry(AssistantEntry, convId, { model: [toolTurn("kulo_browser", { action: "click", ref: "@e1" })] });
+    }, rgCtx);
+    await fx1.close();
+
+    let workerCalls = 0;
+    const gate = createGate();
+    const { hub } = await openRgHub(root, async (req) => {
+      if (isOrch(req)) return textTurn("ok");
+      workerCalls += 1;
+      await gate.promise;
+      return reportTurn("done");
+    });
+    expect(hub.bootGate.wasGracefulRestart).toBe(true);
+    const [w, b] = await Promise.all([waitWait(hub, wCard.id), waitWait(hub, bCard.id)]);
+    await pause(200);
+    eq([workerCalls, b.waiting?.reason, b.waiting?.detail?.includes("浏览器"), w.waiting?.waitToken?.startsWith(WAIT_PFX)], [0, "user", true, true]);
+    const opt = w.waiting?.options?.find((o) => o.id === CONT_ID);
+    expect(opt).toBeDefined();
+    const steer = (commandId: string) => hub.deliverClientMessage({
+      type: "ticket.steer", ticketId: wCard.id, commandId, text: opt!.value!, decisionOptionId: CONT_ID,
+    });
+    await Promise.all([steer("c-1"), steer("c-1"), steer("c-2")]);
+    await waitFor(() => workerCalls === 1, 10_000);
+    await steer("c-3");
+    gate.resolve();
+    await waitStatus(hub, wCard.id, "ready", { timeoutMs: 10_000 });
+    await pause(150);
+    expect(workerCalls).toBe(1);
+  });
+
+  it("trips crash-loop fuse, redacts sentinel secrets & preserves externalExecution", async () => {
+    const root = td("kulo-rg-");
+    const runStarted = createDeferred();
+    const fx1 = await openRgHub(root, async (_req, call) => {
+      runStarted.resolve();
+      await waitAbort(call.options?.signal);
+      return textTurn("interrupted");
+    });
+    void fx1.hub.sendUserMessage("logs", { requestId: "cl-turn" });
+    await runStarted.promise;
+    expect((await fx1.hub.harness.snapshot(LiveDoc, fx1.hub.rootConversation.id, rgCtx))?.run).toBeDefined();
+
+    const [oaSec, vSec] = ["sk-test-sentinel-1234567890abcdefghijklmnop", "kulo-vault-sentinel-secret-9988776655"];
+    await fx1.hub.connectionManager.save({
+      kind: "api-key", name: "API", url: "https://api.example.com", authType: "bearer", secrets: { apiKey: vSec },
+    });
+    const dirty = mkTicket({
+      id: "T-SENTINEL",
+      outwardActions: [{ runEpoch: 1, kind: "connection", label: `POST key=${oaSec} tok=${vSec}`, at: Date.now() }],
+    });
+    const dec = evalResume({
+      ticket: dirty, oldEpoch: 1, wasGracefulRestart: true, bootWasFailover: false, crashLoopTripped: false,
+      executedTools: ["read"], historyVerified: true, redact: (t) => fx1.hub.connectionManager.redact(t),
+    });
+    eq([dec.action, dec.waitingDetail?.includes(oaSec), dec.waitingDetail?.includes(vSec)], ["require_user_review", false, false]);
+    await expect(fx1.hub.harness.commit(async (tx) => {
+      const s = await tx.doc(KuloStateDoc);
+      s.tickets["T-SENTINEL"] = {
+        ...dirty, outwardActions: [], status: "waiting",
+        waiting: {
+          reason: "user", since: Date.now(), detail: dec.waitingDetail,
+          waitToken: dec.action === "require_user_review" ? dec.waitToken : undefined,
+          options: dec.action === "require_user_review" ? dec.waitingOptions : undefined,
+        },
+      };
+      s.tickets["T-EXT-1"] = mkTicket({
+        id: "T-EXT-1", status: "running", readOnly: false, runEpoch: 3,
+        externalExecution: {
+          binding: { kind: "codex", envId: "local", capabilities: { resume: true, streaming: true } },
+          instructions: "check", runId: "kulo:ext:T-EXT-1:3", sessionId: "sess-1", allowSubagents: false,
+        },
+      });
+    }, rgCtx)).resolves.toBeUndefined();
+    expect((await stateOf(fx1.hub)).tickets["T-SENTINEL"]?.waiting?.detail).toBe(dec.waitingDetail);
+    await fx1.close();
+
+    const now = Date.now();
+    writeJson(j(root, "s", BG_FILE), {
+      version: 1, kind: "running", localNodeId: "local", bootId: "c1",
+      startedAt: now - 30_000, at: now - 30_000, recentUnexpectedBoots: [now - 30_000],
+    });
+    let outbound = 0;
+    const { hub } = await openRgHub(root, async () => ((outbound += 1), textTurn("ok")));
+    eq(bgFlags(hub.bootGate), [false, true, 2]);
+    await pause(200);
+    expect(outbound).toBe(0);
+    const live = await hub.harness.snapshot(LiveDoc, hub.rootConversation.id, rgCtx);
+    eq([live?.run, live?.runFailure?.reason], [undefined, "aborted"]);
+    const after = await stateOf(hub);
+    mo(after.tickets["T-EXT-1"], { status: "running", runEpoch: 3 });
+    eq([after.tickets["T-EXT-1"]?.waiting, after.slots.holders.includes("T-EXT-1")], [undefined, true]);
+    expect((await hub.retryTurn("root", "manual-retry")).retried).toBe(true);
+    await hub.rootConversation.waitForIdle(rgCtx);
+    expect(outbound).toBe(1);
   });
 });
