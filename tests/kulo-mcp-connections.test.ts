@@ -11,17 +11,14 @@ import { describe, expect, it, vi } from "vitest";
 import { AssistantEntry, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import type { JsonRpcMessage, Tool } from "@earendil-works/pi-mcp";
-import {
-  MCP_APP_EXTENSION_ID as EXT, MCP_APP_MAX_HTML_BYTES as MAX_B,
+import { MCP_APP_EXTENSION_ID as EXT, MCP_APP_MAX_HTML_BYTES as MAX_B,
   MCP_APP_PROTOCOL_VERSION as VER, MCP_APP_RESOURCE_MIME_TYPE as MIME,
   MCP_BLOCKED_ENV_KEYS, extractMcpToolUiMeta, isBlockedMcpEnvKey,
   isMcpToolVisibleToApp, isMcpToolVisibleToModel, isStrictMcpAppMimeType,
-  isValidMcpAppResourceUri, isValidMcpEnvKey, messagePartFallback,
-  type ChatDisplayItem, type ConnectionRecordView as CView,
+  isValidMcpAppResourceUri, isValidMcpEnvKey, messagePartFallback, type ChatDisplayItem, type ConnectionRecordView as CView,
   type ConnectionWorkspaceSnapshot as CSnap, type McpAppResourcePayload,
   type McpAppSandboxConfig, type McpAppToolCallResponse, type McpAppViewSession,
-  type McpOAuthSessionView, type McpPresetDefinition as McpPreset,
-} from "@kulo/protocol";
+  type McpOAuthSessionView, type McpPresetDefinition as McpPreset, } from "@kulo/protocol";
 import type { SearchPlanView } from "../packages/protocol/src/search.js";
 import { KuloConnections } from "../packages/hub/src/connections.js";
 import { extractDisplayMessages } from "../packages/hub/src/hub.js";
@@ -57,24 +54,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const mkVault = (stateDir: string) => createTestVault({ stateDir, seed: "9" }).vault;
 const rpc = (id: unknown, result: unknown) => ({ jsonrpc: "2.0" as const, id, result }) as JsonRpcMessage;
 const tRes = (text: string, extra?: Rec) => ({ content: [{ type: "text", text }], ...extra });
-const mCall = (tool: string, args?: Rec) => ({
-  kind: "mcp" as const,
-  action: "call_tool" as const,
-  tool,
-  ...(args ? { arguments: args } : {}),
-});
+const mCall = (tool: string, args?: Rec) => ({ kind: "mcp" as const, action: "call_tool" as const, tool,
+  ...(args ? { arguments: args } : {}), });
 const mList = (query?: string) => ({ kind: "mcp" as const, action: "list_tools" as const, ...(query ? { query } : {}) });
 const mkT = (name: string, annotations?: Tool["annotations"]): Tool =>
   ({ name, description: name, inputSchema: { type: "object" }, ...(annotations ? { annotations } : {}) });
-const mcpReq = (name: string, url: string, extra: Rec = {}) =>
-  ({
-    name,
-    kind: "mcp" as const,
-    category: "app" as const,
-    mcpTransport: "http" as const,
-    url,
-    mcpAuthMode: "none" as const,
-    ...extra,
+const mcpReq = (name: string, url: string, extra: Rec = {}) => ({ name, kind: "mcp" as const, category: "app" as const,
+    mcpTransport: "http" as const, url, mcpAuthMode: "none" as const, ...extra,
   });
 const blankEnv = (keys: string) => Object.fromEntries(keys.split(" ").map((k) => [k, ""]));
 
@@ -82,14 +68,12 @@ function isolateEnv() {
   const exists = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : exists(f)));
   registerCleanup(() => vi.restoreAllMocks());
-  stubEnv(blankEnv(
-    "KULO_MODEL KULO_DEFAULT_PROVIDER KULO_API_KEY OPENAI_API_KEY KULO_SEARCH_API_KEY "
+  stubEnv(blankEnv("KULO_MODEL KULO_DEFAULT_PROVIDER KULO_API_KEY OPENAI_API_KEY KULO_SEARCH_API_KEY "
     + "KULO_HINDSIGHT_API_KEY KULO_HINDSIGHT_ROUTER_API_KEY KULO_HINDSIGHT_WORKER_API_KEY KULO_HINDSIGHT_SHARED_READ_API_KEY",
   ));
 }
 
-function mockMcp(opts: {
-  name: string; getTools: () => Tool[]; onCall: (n: string, a: Rec) => unknown | Promise<unknown>;
+function mockMcp(opts: { name: string; getTools: () => Tool[]; onCall: (n: string, a: Rec) => unknown | Promise<unknown>;
   resources?: Record<string, { mimeType: string; text: string }>; onInit?: (caps: Rec) => void;
   protocolVersion?: string; capabilities?: Rec;
 }) {
@@ -100,24 +84,20 @@ function mockMcp(opts: {
     const p = (m.params ?? {}) as Rec;
     if (m.method === "initialize") {
       opts.onInit?.((p.capabilities ?? {}) as Rec);
-      return send(rpc(m.id, {
-        protocolVersion: opts.protocolVersion ?? "2025-03-26",
-        capabilities: opts.capabilities ?? { tools: { listChanged: true } },
-        serverInfo: { name: opts.name, version: "1" },
+      return send(rpc(m.id, { protocolVersion: opts.protocolVersion ?? "2025-03-26",
+        capabilities: opts.capabilities ?? { tools: { listChanged: true } }, serverInfo: { name: opts.name, version: "1" },
       }));
     }
     if (m.method === "tools/list") return send(rpc(m.id, { tools: opts.getTools() }));
     if (m.method === "resources/read" && opts.resources) {
       const uri = String(p.uri ?? "");
       const hit = opts.resources[uri];
-      return hit
-        ? send(rpc(m.id, { contents: [{ uri, ...hit }] }))
+      return hit ? send(rpc(m.id, { contents: [{ uri, ...hit }] }))
         : send({ jsonrpc: "2.0", id: m.id, error: { code: -32002, message: `Missing ${uri}` } });
     }
     if (m.method !== "tools/call") return;
     void Promise.resolve().then(() => opts.onCall(String(p.name ?? ""), (p.arguments ?? {}) as Rec)).then(
-      (res) => send(rpc(m.id, res)),
-      (e) => send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: String(e) } }),
+      (res) => send(rpc(m.id, res)), (e) => send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: String(e) } }),
     );
   });
   void pair.server.start();
@@ -138,15 +118,10 @@ async function startOAuthMcp() {
       issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`,
       registration_endpoint: `${base}/register`, response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
-      code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
-    }),
-    "POST /register": (r: MockHttpRequest) => ({
-      status: 201,
-      body: {
+      code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["client_secret_post", "none"], }),
+    "POST /register": (r: MockHttpRequest) => ({ status: 201, body: {
         client_id: "dcr-1", client_secret: cSec, registration_access_token: rTok,
-        redirect_uris: r.json<{ redirect_uris?: string[] }>().redirect_uris ?? [],
-      },
-    }),
+        redirect_uris: r.json<{ redirect_uris?: string[] }>().redirect_uris ?? [], }, }),
     "GET /authorize": (r: MockHttpRequest) => {
       const q = r.url.searchParams;
       const to = new URL(q.get("redirect_uri") ?? "");
@@ -155,8 +130,7 @@ async function startOAuthMcp() {
       to.searchParams.set("code", code);
       to.searchParams.set("state", q.get("state") ?? "");
       return { status: 302, headers: { location: to.href } };
-    },
-    "POST /token": (r: MockHttpRequest) => {
+    }, "POST /token": (r: MockHttpRequest) => {
       const p = new URLSearchParams(r.text);
       const gt = p.get("grant_type");
       if (gt === "authorization_code") {
@@ -170,24 +144,18 @@ async function startOAuthMcp() {
         return tokRes("read");
       }
       return badGrant;
-    },
-    "/mcp": (r: MockHttpRequest) => {
+    }, "/mcp": (r: MockHttpRequest) => {
       if (r.headers.authorization !== `Bearer ${acc}`) {
-        return {
-          status: 401, body: { error: "unauthorized" },
-          headers: { "www-authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"` },
-        };
+        return { status: 401, body: { error: "unauthorized" },
+          headers: { "www-authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"` }, };
       }
       if (r.method === "DELETE") return { status: 200 };
       if (r.method !== "POST") return { status: 404 };
       const b = r.json<{ id?: number | string; method: string; params?: Rec }>();
       if (b.method === "notifications/initialized") return { status: 202 };
       if (b.method === "initialize") {
-        return rpc(b.id, {
-          protocolVersion: "2025-03-26",
-          capabilities: { tools: {} },
-          serverInfo: { name: "OAuth", version: "1" },
-        });
+        return rpc(b.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} },
+          serverInfo: { name: "OAuth", version: "1" }, });
       }
       if (b.method === "tools/list") return rpc(b.id, { tools: [mkT("list_issues", RO), mkT("create_issue", RW)] });
       if (b.method === "tools/call") return rpc(b.id, tRes(`ok:${String(b.params?.name ?? "")}:token=${acc}`));
@@ -210,18 +178,14 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
       id, name: id, description: id, transport: "http", url: `https://mcp.${id}.com/mcp`,
       authMode: "oauth", supportedAuthModes: ["oauth"], category: "engineering", ...x,
     });
-    const sample = [
-      mkP("zapier", { category: "aggregator", keywords: ["jira", "slack", "gmail"], hostedAggregator: true }),
-      mkP("atlassian", { keywords: ["jira", "confluence"] }), mkP("slack", { category: "productivity" }),
-    ];
+    const sample = [mkP("zapier", { category: "aggregator", keywords: ["jira", "slack", "gmail"], hostedAggregator: true }),
+      mkP("atlassian", { keywords: ["jira", "confluence"] }), mkP("slack", { category: "productivity" }),];
     for (const [q, exp] of [["slack", ["slack", "zapier"]], ["jira", ["atlassian", "zapier"]], ["gmail", ["zapier"]]] as const) {
       eq(filterAndRankMcpPresets(sample, q).map((p: McpPreset) => p.id), exp);
     }
-    const blocked = (
-      "PATH NODE_OPTIONS LD_PRELOAD DYLD_INSERT_LIBRARIES HTTP_PROXY KULO_VAULT_KEY kulo_auth_token "
+    const blocked = ("PATH NODE_OPTIONS LD_PRELOAD DYLD_INSERT_LIBRARIES HTTP_PROXY KULO_VAULT_KEY kulo_auth_token "
       + "ELECTRON_RUN_AS_NODE JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS DOTNET_STARTUP_HOOKS NPM_CONFIG_SCRIPT_SHELL "
-      + "IFS LD_AUDIT DYLD_CUSTOM_VAR LD_CUSTOM_VAR USER LOGNAME SHELL LC_ALL"
-    ).split(" ");
+      + "IFS LD_AUDIT DYLD_CUSTOM_VAR LD_CUSTOM_VAR USER LOGNAME SHELL LC_ALL").split(" ");
     for (const k of blocked) eq([isBlockedMcpEnvKey(k), isValidMcpEnvKey(k)], [true, false]);
     eq(MCP_BLOCKED_ENV_KEYS.has("electron_run_as_node"), true);
     eq(["lower_case", "", "GITHUB_TOKEN", "CUSTOM_API_KEY_2"].map(isValidMcpEnvKey), [false, false, true, true]);
@@ -238,9 +202,7 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
       else expect(fn).toThrow();
     }
     let seenRedir: RequestRedirect | undefined;
-    const mcpFetch = createMcpFetch({
-      allowPrivateNetwork: false,
-      baseFetch: async (_i, init) => {
+    const mcpFetch = createMcpFetch({ allowPrivateNetwork: false, baseFetch: async (_i, init) => {
         seenRedir = init?.redirect;
         return new Response("ok");
       },
@@ -253,13 +215,8 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
     eq([env.GITHUB_TOKEN, env.KULO_VAULT_KEY, env.NODE_OPTIONS], ["ghp_123", undefined, undefined]);
     expect(env.PATH).not.toBe("/bad");
     const sec = "sk-live-boundary-secret-0123456789ABCDEF";
-    const out = js(await sanitizeMcpCallContent(
-      [
-        { type: "text", text: `${"A".repeat(10_220)}${sec}${"B".repeat(500)}` },
-        { type: "image", mimeType: "image/png", data: "x".repeat(70_000) },
-      ],
-      (t) => t.replaceAll(sec, "[已隐藏]"),
-    ));
+    const out = js(await sanitizeMcpCallContent([{ type: "text", text: `${"A".repeat(10_220)}${sec}${"B".repeat(500)}` },
+        { type: "image", mimeType: "image/png", data: "x".repeat(70_000) },], (t) => t.replaceAll(sec, "[已隐藏]"),));
     expect(out).not.toMatch(/sk-live-boundary/);
     expect(out).toMatch(/Image omitted.*image\/png/);
   });
@@ -272,8 +229,7 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
       return r.ok ? r.servers : [];
     };
     mo(pOk("https://mcp.posthog.com/mcp")[0], {
-      name: "Posthog",
-      mcpTransport: "http",
+      name: "Posthog", mcpTransport: "http",
       url: "https://mcp.posthog.com/mcp",
       mcpAuthMode: "oauth",
     });
@@ -291,8 +247,7 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
       name: "acme", mcpAuthMode: "header", headerName: "X-Custom-Key", apiKey: "real-tok-123",
     });
     const dk = pOk("docker run -i --rm -e GITHUB_TOKEN=ghp_sec_123456 -e BARE_KEY -e ELECTRON_RUN_AS_NODE=1 ghcr.io/github/mcp", true)[0]!;
-    mo(dk, {
-      mcpTransport: "stdio", mcpCommand: "docker",
+    mo(dk, { mcpTransport: "stdio", mcpCommand: "docker",
       mcpArgs: ["run", "-i", "--rm", "-e", "GITHUB_TOKEN", "-e", "BARE_KEY", "ghcr.io/github/mcp"],
       envFields: [{ key: "GITHUB_TOKEN", value: "ghp_sec_123456" }, { key: "BARE_KEY", value: "", placeholderDetected: true }],
     });
@@ -304,10 +259,7 @@ describe("MCP presets, SSRF, env blocklist, paste parser & ranking", () => {
     const sv = pOk(fenced, true);
     eq(sv.length, 2);
     mo(sv[0], { name: "linear", mcpTransport: "http", url: LIN });
-    mo(sv[1], {
-      name: "fs",
-      mcpTransport: "stdio",
-      mcpCommand: "npx",
+    mo(sv[1], { name: "fs", mcpTransport: "stdio", mcpCommand: "npx",
       envFields: [{ key: "API_KEY", value: "", placeholderDetected: true }],
     });
     expect(sv[1]!.warnings.join(" ")).toMatch(/NODE_OPTIONS.*lowercase_key|lowercase_key.*NODE_OPTIONS/);
@@ -318,11 +270,8 @@ describe("MCP pool, fail-closed, OAuth 2.1 & Hub boundaries", () => {
   it("read-only fail-closed, list_changed refresh & idle reconnect", async () => {
     const dir = useTempDir("kmp-");
     const SD = "search_docs";
-    let tools: Tool[] = [
-      mkT(SD, RO), mkT("unannotated_tool"),
-      mkT("conflicting_tool", { ...RO, destructiveHint: true }),
-      mkT("delete_doc", { ...RW, destructiveHint: true }),
-    ];
+    let tools: Tool[] = [mkT(SD, RO), mkT("unannotated_tool"), mkT("conflicting_tool", { ...RO, destructiveHint: true }),
+      mkT("delete_doc", { ...RW, destructiveHint: true }),];
     let notify: (() => Promise<void>) | undefined;
     const mgr = new KuloConnections({
       stateDir: dir, vault: mkVault(dir), mcpIdleMs: 50,

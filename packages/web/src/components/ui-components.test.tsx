@@ -7,10 +7,8 @@ import { CAT_APPEARANCES as CATS, CAT_NATIVE_FRAME_SIZE as NATIVE, getCatAppeara
 import { CAT_REACTION_MS, CAT_SUCCESS_MS, catAppearanceForState as look, catMotion as motion, createCatAnimationLoop as animLoop, type CatState } from "./cat-motion";
 import { CatPicker } from "./cat-picker";
 import * as prefs from "./cat-preferences";
-import {
-  DeviceName, DevicePresence, DeviceTypeIcon, WatchConnectionBadge,
-  deviceDisplayKind as kind, formatDeviceLabel as label, orderDevices,
-} from "./device-identity";
+import { DeviceName, DevicePresence, DeviceTypeIcon, WatchConnectionBadge,
+  deviceDisplayKind as kind, formatDeviceLabel as label, orderDevices, } from "./device-identity";
 
 vi.mock("@heroui/react", async (orig) => {
   const actual = await orig<typeof import("@heroui/react")>();
@@ -38,12 +36,9 @@ afterEach(() => {
 it("cat motion & timers", () => {
   const m = motion;
   CATS.forEach((a) => STATES.forEach((s) => eq(look(a.id, s), a.id)));
-  eq(
-    [look("auto", "working"), look("auto", "listening"), look("auto", "listening", true), look("auto", "offline")],
-    ["programmer", "headphones", "closeup", "sunglasses"],
-  );
-  ([
-    ["success", 300, 3], ["success", CAT_SUCCESS_MS, 0], ["success", CAT_SUCCESS_MS + 1000, 0],
+  eq([look("auto", "working"), look("auto", "listening"), look("auto", "listening", true), look("auto", "offline")],
+    ["programmer", "headphones", "closeup", "sunglasses"],);
+  ([["success", 300, 3], ["success", CAT_SUCCESS_MS, 0], ["success", CAT_SUCCESS_MS + 1000, 0],
     ["waiting", 300, 2], ["waiting", 1000, 0], ["waiting", 4000, 0],
     ["idle", 400, 3, { reactionElapsed: 100 }], ["idle", 2200, 1, { sleeping: true }], ["idle", 4400, 2, { sleeping: true }],
   ] as const).forEach(([s, t, f, o]) => eq(m(s, t, o).frame, f));
@@ -60,12 +55,10 @@ it("cat motion & timers", () => {
   const draw = vi.fn(() => ({ frame: 0 as const, nextIn: 5200 }));
   const loop = animLoop(draw);
   eq([draw.mock.calls.length, vi.getTimerCount()], [0, 0]);
-  ([
-    [() => loop.setActive(true), 1, 1], [() => vi.advanceTimersByTime(5000), 1, 1],
+  ([[() => loop.setActive(true), 1, 1], [() => vi.advanceTimersByTime(5000), 1, 1],
     [() => loop.setActive(false), 1, 0], [() => vi.advanceTimersByTime(60000), 1, 0],
     [() => loop.setActive(true), 2, 1], [() => loop.dispose(), 2, 0],
-    [() => loop.wake(), 2, 0], [() => loop.setActive(true), 2, 0],
-  ] as const).forEach(([fn, c, t]) => {
+    [() => loop.wake(), 2, 0], [() => loop.setActive(true), 2, 0],] as const).forEach(([fn, c, t]) => {
     fn();
     eq([draw.mock.calls.length, vi.getTimerCount()], [c, t]);
   });
@@ -146,8 +139,7 @@ it("cat avatar crops, image picker & device identity", () => {
       eq([vp, new Set(fs.map((f) => f.backgroundPosition)).size], [[vp[0], vp[0], vp[0], vp[0]], 4]);
       const cs = (["idle", "working", "success"] as const).map((state) =>
         av({ appearance: a.id, state }).match(/class="kulo-cat-avatar-sprite" style="([^"]+)"/)![1]!
-          .split(";").filter((d) => /^(?:width|height|left|top):/.test(d)),
-      );
+          .split(";").filter((d) => /^(?:width|height|left|top):/.test(d)),);
       const [x, y, sz] = crop(a.id);
       eq([cs[1], cs[2], sz >= 256, y + sz < NATIVE], [cs[0], cs[0], true, true]);
       expect(cs[0]).toEqual(expect.arrayContaining([`left:${-x / sz * 100}%`, `top:${-y / sz * 100}%`]));
@@ -170,10 +162,8 @@ it("cat avatar crops, image picker & device identity", () => {
   const btns = html.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
   eq([btns.length, html.replace(/<[^>]+>/g, "")], [25, ""]);
   ok(btns[0]!, ['aria-label="更换 Kulo 形象"']);
-  CATS.forEach((a) => ok(
-    btns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
-    [DA(a.id), `aria-pressed="${a.id === "programmer"}"`, AF],
-  ));
+  CATS.forEach((a) => ok(btns.find((b) => b.includes(`aria-label="${a.labelZh}"`))!,
+    [DA(a.id), `aria-pressed="${a.id === "programmer"}"`, AF],));
   ok(html, [], ["palette", "跟随状态", 'role="switch"']);
   setP("save");
   ok(pk(), ["无法保存形象偏好"]);
@@ -189,10 +179,8 @@ it("cat avatar crops, image picker & device identity", () => {
   const DEV = "Dev-Laptop.local";
   const MINI = "Macmini.local";
   const TAG = "kulo-device-local-tag";
-  const list = [
-    { id: "local", name: MINI, online: true }, { id: "studio", name: "Office-Studio.local", online: false },
-    { id: "macbook", name: DEV, online: true }, { id: "mini-2", name: "Lab-Mini.local", online: true },
-  ];
+  const list = [{ id: "local", name: MINI, online: true }, { id: "studio", name: "Office-Studio.local", online: false },
+    { id: "macbook", name: DEV, online: true }, { id: "mini-2", name: "Lab-Mini.local", online: true },];
   const ord = (id?: string) => orderDevices(list, id ? { currentDeviceId: id } : undefined).map((d) => d.id);
   eq([ord("macbook"), ord(), ord("studio")], [
     ["macbook", "local", "mini-2", "studio"], ["local", "macbook", "mini-2", "studio"], ["studio", "local", "macbook", "mini-2"],
@@ -202,10 +190,8 @@ it("cat avatar crops, image picker & device identity", () => {
   ok(cur, [TAG], ["（本机）"]);
   expect(cur.indexOf("本机")).toBeLessThan(cur.indexOf(DEV));
   ok(render(<DeviceName name={MINI} isCurrent={false} />), [MINI], [TAG]);
-  ([
-    [true, true, "<span>在线</span>"], [false, true, "<span>离线</span>"],
+  ([[true, true, "<span>在线</span>"], [false, true, "<span>离线</span>"],
     [true, false, '<span class="sr-only">在线</span>'], [false, false, "<span>离线</span>"],
   ] as const).forEach(([online, showOnlineText, txt]) =>
-    ok(render(<DevicePresence online={online} showOnlineText={showOnlineText} />), [`data-online="${online}"`, txt]),
-  );
+    ok(render(<DevicePresence online={online} showOnlineText={showOnlineText} />), [`data-online="${online}"`, txt]),);
 });

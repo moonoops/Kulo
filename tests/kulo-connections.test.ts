@@ -7,30 +7,23 @@ import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import type { JsonRpcMessage, Tool } from "@earendil-works/pi-mcp";
-import {
-  formatDeviceChatInvitation, inspectSensitiveText, redactSensitiveText,
+import { formatDeviceChatInvitation, inspectSensitiveText, redactSensitiveText,
   type ConnectionRecordView as CView, type ConnectionSaveRequest as CSave,
   type ConnectionSetupInput, type ConnectionUseResult,
-  type ConnectionWorkspaceSnapshot as CSnap, type SettingsAssistantContext,
-} from "@kulo/protocol";
+  type ConnectionWorkspaceSnapshot as CSnap, type SettingsAssistantContext, } from "@kulo/protocol";
 import { KuloConnections, type ConnectionVault } from "../packages/hub/src/connections.js";
 import { LocalConnectionVault } from "../packages/hub/src/connection-vault.js";
 import { SecureCredentialStore } from "../packages/hub/src/secure-provider-credentials.js";
 import type { ConnectionExecutionBackend } from "../packages/hub/src/connection-execution.js";
 import type { ConnectionApplicationBackend } from "../packages/hub/src/connection-applications.js";
-import {
-  COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession,
-  disconnectComposioAccount, generateComposioUserId, listComposioAccounts,
-} from "../packages/hub/src/composio-bridge.js";
+import { COMPOSIO_PRESET_ID, createComposioConnectLink, createComposioSession,
+  disconnectComposioAccount, generateComposioUserId, listComposioAccounts, } from "../packages/hub/src/composio-bridge.js";
 import { handleComposioRoutes } from "../packages/hub/src/http/voice-assistant-connections-routes.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
-import {
-  createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode,
-  textTurn, toolResults, toolTurn,
+import { createHubFixture, seedKuloTicket, sendAndWait, setExecutionTrustMode, textTurn, toolResults, toolTurn,
 } from "./helpers/hub-harness.js";
 import { createTestVault, makeApiKeyCred, makeConnection, MemoryKeyStore } from "./helpers/domain-fixtures.js";
-import {
-  createDeferred, createGate, readJson, registerCleanup, stubEnv, useTempDir, writeFile, writeJson,
+import { createDeferred, createGate, readJson, registerCleanup, stubEnv, useTempDir, writeFile, writeJson,
 } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
@@ -57,28 +50,22 @@ const pem = (b: string, eol = "\n") => ["-----BEGIN OPENSSH PRIVATE KEY-----", b
 
 function mkMemVault() {
   const values = new Map<string, StrMap>();
-  const v: ConnectionVault & { values: typeof values; available: boolean } = {
-    values, available: true,
-    get: async (r) => (values.has(r) ? structuredClone(values.get(r)!) : undefined),
-    set: async (r, f) => {
+  const v: ConnectionVault & { values: typeof values; available: boolean } = { values, available: true,
+    get: async (r) => (values.has(r) ? structuredClone(values.get(r)!) : undefined), set: async (r, f) => {
       if (!v.available) throw new Error("vault unavailable");
       values.set(r, structuredClone(f));
     },
     delete: async (r) => { values.delete(r); },
     entries: async () => [...values].map(([ref, fields]) => ({ ref, fields: structuredClone(fields) })),
     refs: async () => [...values.keys()],
-    ready: async () => ({ available: v.available, ...(!v.available ? { error: "系统密钥库已锁定。" } : {}) }),
-  };
+    ready: async () => ({ available: v.available, ...(!v.available ? { error: "系统密钥库已锁定。" } : {}) }), };
   return v;
 }
 
 const mkExec = (): ConnectionExecutionBackend => ({
   scan: vi.fn(async () => ({ fingerprint: "ssh-ed25519 SHA256:fp", lines: ["host-k"] })),
-  trust: vi.fn(async () => undefined),
-  execute: vi.fn(async (_r, _s, op) => (op.kind === "ssh"
-    ? { kind: "ssh" as const, exitCode: 0, output: "done" }
-    : { kind: "http" as const, status: 200, output: "done" })),
-});
+  trust: vi.fn(async () => undefined), execute: vi.fn(async (_r, _s, op) => (op.kind === "ssh"
+    ? { kind: "ssh" as const, exitCode: 0, output: "done" } : { kind: "http" as const, status: 200, output: "done" })), });
 
 function connFx(platform?: NodeJS.Platform) {
   const stateDir = useTempDir("kc-");
@@ -93,8 +80,7 @@ const apiReq = (x: Partial<CSave> = {}) => makeConnection({ name: "代码服务"
 const customReq = (x: Partial<CSave> = {}): CSave => ({
   name: "制品凭据", kind: "custom", typeLabel: "制品平台", instructions: "用于同步制品。",
   credentialFields: cf(["tenant", "租户"], ["proof", "证明"]),
-  secrets: { tenant: "opq-tenant", proof: "opq-proof-1\nopq-proof-2" }, ...x,
-});
+  secrets: { tenant: "opq-tenant", proof: "opq-proof-1\nopq-proof-2" }, ...x, });
 const scanFiles = (root: string): Buffer[] => fs.readdirSync(root, { withFileTypes: true }).flatMap((e) => {
   const p = path.join(root, e.name);
   return e.isDirectory() ? scanFiles(p) : e.isFile() ? [fs.readFileSync(p)] : [];
@@ -113,10 +99,8 @@ function isolateEnv() {
 describe("local connection vault", () => {
   it("CRUD, nonces, copies, concurrency, tamper, keys, lock & symlinks", async () => {
     const { stateDir, keyStore: ks, vault: v, reopen } = createTestVault();
-    eq(
-      [await v.get("x"), await v.entries(), await v.refs(), await v.ready(), ks.calls, fs.existsSync(v.filePath)],
-      [undefined, [], [], { available: true }, 0, false],
-    );
+    eq([await v.get("x"), await v.entries(), await v.refs(), await v.ready(), ks.calls, fs.existsSync(v.filePath)],
+      [undefined, [], [], { available: true }, 0, false],);
     const fields = { username: "acct-p", password: "pw-S38@!", apiKey: "api-1283982", privateKey: pem("body") };
     await v.set("c1", fields);
     eq([await v.get("c1"), await reopen().get("c1"), fs.readdirSync(stateDir)], [fields, fields, ["connection-vault.json"]]);
@@ -140,22 +124,17 @@ describe("local connection vault", () => {
     eq(await v.entries(), []);
     const other = reopen();
     await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? v : other).set(`k-${i}`, { password: `p-${i}` })));
-    eq(
-      [(await v.refs()).length, await other.get("k-0"), await other.get("k-39"), fs.readdirSync(stateDir)],
-      [40, { password: "p-0" }, { password: "p-39" }, ["connection-vault.json"]],
-    );
+    eq([(await v.refs()).length, await other.get("k-0"), await other.get("k-39"), fs.readdirSync(stateDir)],
+      [40, { password: "p-0" }, { password: "p-39" }, ["connection-vault.json"]],);
     type VDoc = { version: number; manifest: { tag: string }; entries: Record<string, { data: string }> };
     const muts: Array<(d: VDoc) => string | void> = [
       (d) => { d.entries.c1!.data = Buffer.from("x").toString("base64"); },
       (d) => { d.manifest.tag = Buffer.alloc(16).toString("base64"); },
-      (d) => { delete d.entries.c1; },
-      (d) => {
+      (d) => { delete d.entries.c1; }, (d) => {
         d.entries.c2 = d.entries.c1!;
         delete d.entries.c1;
       },
-      (d) => { d.version = 2; },
-      () => "{bad",
-    ];
+      (d) => { d.version = 2; }, () => "{bad",];
     for (const mut of muts) {
       const tv = createTestVault().vault;
       await tv.set("c1", { password: "t-sec" });
@@ -188,10 +167,8 @@ describe("local connection vault", () => {
     await locked.vault.set("c1", { password: "x" });
     eq(await locked.vault.get("c1"), { password: "x" });
     const errDir = useTempDir("kve-");
-    const errV = new LocalConnectionVault({
-      stateDir: errDir,
-      keyStore: { getOrCreateKey: async () => { throw new Error("diag no-leak"); } },
-    });
+    const errV = new LocalConnectionVault({ stateDir: errDir,
+      keyStore: { getOrCreateKey: async () => { throw new Error("diag no-leak"); } }, });
     await rej(errV.set("c1", { password: "no-leak" }), { code: "connection_vault_unavailable", message: "本机安全凭证存储不可用。" });
     eq(fs.readdirSync(errDir), []);
     if (process.platform !== "win32") {
@@ -240,8 +217,7 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     await m2.use("T1", 1, acc1.id, { kind: "http", path: "/p" });
     expect(f2.executor.execute).toHaveBeenCalledWith(
       expect.objectContaining({ id: acc1.id }), expect.objectContaining({ password: "pw1" }),
-      expect.anything(), expect.any(AbortSignal),
-    );
+      expect.anything(), expect.any(AbortSignal),);
     mo(await upd(m2, acc1, { url: "https://other.test" }), { status: "incomplete", hasCredential: false });
     await rej(upd(m2, acc1, { name: "旧" }), { code: "connection_conflict", status: 409 });
     const key = pem("c3ludGg=");
@@ -252,16 +228,12 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     const invTok = "synthetic-quoted-device-invitation";
     const replyText = formatDeviceChatInvitation({ hubUrl: "http://h.test", hubId: "test-hub", hubName: "主机", inviteToken: invTok });
     const invRes = await m2.processText(`请帮我保存这段信息，配对号是 ${invTok}`, { replyText });
-    eq(
-      [invRes.text.includes(invTok), js(await f2.vault.entries()).includes(invTok), m2.redact(replyText).includes(invTok)],
-      [false, false, false],
-    );
+    eq([invRes.text.includes(invTok), js(await f2.vault.entries()).includes(invTok), m2.redact(replyText).includes(invTok)],
+      [false, false, false],);
     const pm = connFx().mgr;
     await pm.save({ name: "已存", kind: "account", username: "d", url: "https://e.test", secrets: { password: "saved-pw-7788" } });
-    for (const s of [
-      "命令中包含配对令牌 `example_invite_token_123456`", "为你生成的随机密码：K9#mP2$vL8qR4wX1",
-      "kulo env --token node-demo-token", "Here is a basic configuration for Bearer authentication",
-    ]) {
+    for (const s of ["命令中包含配对令牌 `example_invite_token_123456`", "为你生成的随机密码：K9#mP2$vL8qR4wX1",
+      "kulo env --token node-demo-token", "Here is a basic configuration for Bearer authentication",]) {
       eq(pm.redact(s), s);
       mo(await pm.processText(s), { text: s, saved: false });
     }
@@ -285,10 +257,7 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     for (const s of ["s-set", "s-mem", "s-med"]) expect(sf.mgr.redact(s)).not.toContain(s);
     for (const pub of [
       "使用 https://mem.test 和 m-mod",
-      "保留 legacy-provider-temp-v1 和 cred.tmp",
-      '["c1"]',
-      "f".repeat(64),
-    ]) {
+      "保留 legacy-provider-temp-v1 和 cred.tmp", '["c1"]', "f".repeat(64),]) {
       eq(sf.mgr.redact(pub), pub);
     }
     const pDir = useTempDir("kcp-");
@@ -327,8 +296,7 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     const re = f.reopen();
     eq(
       [f.mgr.getRequest(req.id)?.status, re.getRequest(req.id)?.status, re.decide(req.id, true).status, re.hasGrant("Tp", 1, card.id)],
-      ["pending", "pending", "approved", true],
-    );
+      ["pending", "pending", "approved", true],);
     let aborted = false;
     const armAbort = () => {
       const entered = createDeferred();
@@ -355,19 +323,14 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     await re.remove(card.id);
     await rThr(inTest);
     await rej(useH(re, "Tp", 1), { status: 403 });
-    eq(
-      [aborted, re.getRequest(req2.id)?.status, await f.vGet(card.id), (await f.reopen().snapshot()).connections],
-      [true, "revoked", undefined, []],
-    );
+    eq([aborted, re.getRequest(req2.id)?.status, await f.vGet(card.id), (await f.reopen().snapshot()).connections],
+      [true, "revoked", undefined, []],);
     const ff = connFx();
     const fc = await ff.mgr.save(apiReq());
     const v2 = await upd(ff.mgr, fc, { name: "改" });
     expect(() => ff.mgr.grant("T1", 1, [fc.id], { [fc.id]: fc.revision })).toThrow("连接已被修改");
-    const fenceUse = async (
-      stage: "vault" | "assert",
-      onEnter: (fx: ReturnType<typeof connFx>, c: CView) => Promise<void> | void,
-      code: string,
-    ) => {
+    const fenceUse = async (stage: "vault" | "assert",
+      onEnter: (fx: ReturnType<typeof connFx>, c: CView) => Promise<void> | void, code: string,) => {
       const fx = connFx();
       const c = await fx.mgr.save(apiReq());
       fx.mgr.grant("T1", 1, [c.id], { [c.id]: c.revision });
@@ -381,8 +344,7 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
           return hit;
         });
       }
-      const p = fx.mgr.use("T1", 1, c.id, H0, {
-        assertActive: async () => {
+      const p = fx.mgr.use("T1", 1, c.id, H0, { assertActive: async () => {
           if (stage !== "assert") return;
           entered.resolve();
           await gate.promise;
@@ -396,20 +358,16 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
       expect(fx.executor.execute).not.toHaveBeenCalled();
     };
     const cases: Array<["vault" | "assert", (fx: ReturnType<typeof connFx>, c: CView) => Promise<void> | void, string]> = [
-      ["vault", (fx, c) => upd(fx.mgr, c, { name: "改" }).then(() => undefined), "access_revoked"],
-      ["vault", (fx, c) => {
+      ["vault", (fx, c) => upd(fx.mgr, c, { name: "改" }).then(() => undefined), "access_revoked"], ["vault", (fx, c) => {
         fx.mgr.cancelRequests("T1");
         fx.mgr.grant("T1", 1, [c.id]);
-      }, "access_revoked"],
-      ["assert", (fx, c) => {
+      }, "access_revoked"], ["assert", (fx, c) => {
         fx.mgr.cancelRequests("T1");
         fx.mgr.grant("T1", 1, [c.id], { [c.id]: c.revision });
-      }, "access_revoked"],
-      ["assert", (fx, c) => {
+      }, "access_revoked"], ["assert", (fx, c) => {
         fx.mgr.close();
         expect(() => fx.mgr.grant("T1", 1, [c.id])).toThrow("连接服务已关闭");
-      }, "manager_closed"],
-    ];
+      }, "manager_closed"],];
     for (const [st, fn, code] of cases) await fenceUse(st, fn, code);
     ff.mgr.close();
     for (const op of [ff.mgr.test(v2.id), useH(ff.mgr, "Tc", 1, v2.id)]) await rej(op, "manager_closed");
@@ -421,17 +379,13 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     let hasKnown = true;
     const clearTrusted = vi.fn();
     const khPath = path.join(f.stateDir, "connection-runtime", "trusted.known-hosts");
-    Object.assign(f.executor, {
-      hasTrustedHost: vi.fn(() => hasKnown),
-      trustedHostPath: vi.fn(() => (hasKnown ? khPath : undefined)),
-      clearTrustedHost: clearTrusted,
+    Object.assign(f.executor, { hasTrustedHost: vi.fn(() => hasKnown),
+      trustedHostPath: vi.fn(() => (hasKnown ? khPath : undefined)), clearTrustedHost: clearTrusted,
     });
     const events: Array<{ type: string; connectionId: string }> = [];
     m.setOnSshChangedHook((e) => events.push(e));
-    const card = await m.save({
-      name: "LS", kind: "ssh", host: "10.0.0.10", port: 22, username: "demo",
-      secrets: { privateKey: `${pem("ZmFrZQ==", "\r\n")}\r\n` },
-    });
+    const card = await m.save({ name: "LS", kind: "ssh", host: "10.0.0.10", port: 22, username: "demo",
+      secrets: { privateKey: `${pem("ZmFrZQ==", "\r\n")}\r\n` }, });
     eq((await f.vGet(card.id))?.privateKey, `${pem("ZmFrZQ==")}\n`);
     const t = (o?: { rescan?: boolean }) => m.test(card.id, o);
     const tr = (fp: string) => m.trust(card.id, fp);
@@ -470,16 +424,16 @@ describe("connection records, redaction, scoping, fencing & SSH trust", () => {
     gr("Tssh3");
     const reT = await tr(rs.fingerprint!);
     eq([reT.revision, has("Tssh3")], [ren.revision + 1, false]);
-    m.setSshInUseGuard((id) => { if (id === card.id) throw errObj("in_use_by_device", 409); });
+    m.setSshInUseGuard((id) => {
+      if (id === card.id) throw errObj("in_use_by_device", 409);
+    });
     for (const op of [m.remove(card.id), upd(m, reT, { kind: "account", url: "https://e.test", secrets: { password: "p" } })]) {
       await rej(op, { code: "connection_in_use_by_device", status: 409 });
     }
     m.setSshInUseGuard(undefined);
     const rot = await upd(m, reT, { secrets: { password: "pw-2" } });
-    eq(
-      [rot.status, events.at(-1), (await m.resolveSshForDevice(card.id, { requireVerified: false })).secrets.password],
-      ["saved", { type: "credentials-rotated", connectionId: card.id }, "pw-2"],
-    );
+    eq([rot.status, events.at(-1), (await m.resolveSshForDevice(card.id, { requireVerified: false })).secrets.password],
+      ["saved", { type: "credentials-rotated", connectionId: card.id }, "pw-2"],);
     await rej(upd(m, rot, { host: "10.0.0.11" }), { code: "connection_ssh_secret_required_on_target_change", status: 400 });
     await upd(m, rot, { host: "10.0.0.11", secrets: { password: "pw-3" } });
     await m.remove(card.id);
@@ -508,8 +462,7 @@ describe("custom & ordinary information cards", () => {
     const c2 = await upd(m, c1, { url: "https://one.test/v2", secrets: { tenant: "rep-ten" } });
     eq((await f.vGet(c1.id))?.proof, proof);
     m.grant("Tc", 1, [c1.id]);
-    const d1 = await desc(m, c2, {
-      name: "工作",
+    const d1 = await desc(m, c2, { name: "工作",
       typeLabel: "签名",
       instructions: "发",
       credentialFields: cf(["proof", "证明"], ["tenant", "组织"]),
@@ -699,7 +652,11 @@ describe("connection credential ingress & HTTP boundary", () => {
       BG,
     ), { name: "生产星云" });
     const events: string[] = [];
-    h.subscribe({ onTopicView: (_id, messages, live) => { events.push(js({ messages, live })); } });
+    h.subscribe({
+      onTopicView: (_id, messages, live) => {
+        events.push(js({ messages, live }));
+      },
+    });
     const topic = await h.createTopic();
     const sshMsg = `保存服务器连接，名称：验收机，ssh deploy@s.test -p 2222，密码：${pw}`;
     await sendAndWait(h, sshMsg, { topicId: topic.id, requestId: "ss1" });

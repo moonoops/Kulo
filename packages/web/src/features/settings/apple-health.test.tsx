@@ -24,8 +24,7 @@ vi.mock("../../kulo-i18n", () => {
   return { translate: t, useI18n: () => ({ t, locale: "en" }) };
 });
 
-const WRAPPERS = new Set<unknown>([
-  StatusAlert, SwitchRow, SelectField, SecretField, SettingsTable, FormField, FoldSection,
+const WRAPPERS = new Set<unknown>([StatusAlert, SwitchRow, SelectField, SecretField, SettingsTable, FormField, FoldSection,
 ]);
 function expandUi(node: ReactNode): ReactNode {
   if (Array.isArray(node)) return node.map(expandUi);
@@ -50,8 +49,7 @@ function viewOf(render: () => ReactNode) {
   const tree = expandUi(renderWithHooks(render));
   const labeled = <T,>(type: unknown, label: string) =>
     findElements<T>(tree, type).find((n) => findElements(n, Label).some((e) => visibleText(e) === label))!.props;
-  return {
-    tree, text: visibleText(tree),
+  return { tree, text: visibleText(tree),
     sw: (l: string) => findElements<ComponentProps<typeof Switch>>(tree, Switch).find((i) => i.props["aria-label"] === l)!.props,
     btn: (l: string) => findElements<ComponentProps<typeof Button>>(tree, Button)
       .find((i) => i.props["aria-label"] === l || visibleText(i.props.children as ReactNode) === l)!.props,
@@ -116,11 +114,13 @@ function mockHub(overrides: Partial<StatusWire> = {}, ext?: Route) {
     throw new Error(`Unexpected: ${p}`);
   });
   vi.stubGlobal("fetch", fetch);
-  return { fetch, config: () => st.config, conflictOnClear: () => { rejectClear = true; } };
+  return { fetch, config: () => st.config, conflictOnClear: () => {
+      rejectClear = true;
+    },
+  };
 }
 
-function mockV2(o: {
-  status?: Partial<AppleHealthOwnerStatusView>;
+function mockV2(o: { status?: Partial<AppleHealthOwnerStatusView>;
   coverage?: P.AppleHealthMetricCoverageItem[] | AppleHealthCoverageResponse;
   checkins?: P.MainCheckin[];
 } = {}) {
@@ -186,10 +186,8 @@ describe("Apple Health tabbed modal, consent, imports, coverage, and check-ins",
     expect(tabEls.every((e) => e.props.className === "w-auto shrink-0 whitespace-nowrap")).toBe(true);
     const panels = findElements<ComponentProps<typeof Tabs.Panel>>(view.tree, Tabs.Panel);
     expect(panels.map((e) => [e.props.id, e.props.shouldForceMount, e.props.className])).toEqual([
-      ["overview", true, "data-[inert=true]:hidden"],
-      ["profile", true, "data-[inert=true]:hidden"],
-      ["training", true, "data-[inert=true]:hidden"],
-    ]);
+      ["overview", true, "data-[inert=true]:hidden"], ["profile", true, "data-[inert=true]:hidden"],
+      ["training", true, "data-[inert=true]:hidden"],]);
     expect(findElements<ComponentProps<typeof Disclosure.Heading>>(panels[0], Disclosure.Heading)[0]?.props.level).toBe(3);
     expect(findElements<ComponentProps<typeof AppleHealthProfileSection>>(panels[1], AppleHealthProfileSection)[0]?.props)
       .toMatchObject({ connected: true, reloadKey: 0 });
@@ -219,10 +217,8 @@ describe("Apple Health tabbed modal, consent, imports, coverage, and check-ins",
     await vi.waitFor(() => expect(modalView().sw("Heart").isSelected).toBe(false));
     modalView().sel().onChange?.("365");
     await vi.waitFor(() => expect(modalView().sel().value).toBe("365"));
-    expect(bodies(hub, "PUT", "/config")).toEqual([
-      { enabled: true }, { aiAccessEnabled: true },
-      { allowedCategories: ["activity", "vitals", "sleep", "workouts", "body"] }, { retentionDays: 365 },
-    ]);
+    expect(bodies(hub, "PUT", "/config")).toEqual([{ enabled: true }, { aiAccessEnabled: true },
+      { allowedCategories: ["activity", "vitals", "sleep", "workouts", "body"] }, { retentionDays: 365 },]);
 
     vi.useFakeTimers();
     const picker = new Control();
@@ -254,9 +250,7 @@ describe("Apple Health tabbed modal, consent, imports, coverage, and check-ins",
     expect(close.focus).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    ["Unpaired", "default", { sources: [] }],
-    ["Paused", "warning", {}],
+  it.each([["Unpaired", "default", { sources: [] }], ["Paused", "warning", {}],
     ["Paused", "warning", { sources: [], ext: P.AppleHealthExtConfigSchema.parse({ sourceState: "owner_paused" }) }],
     ["Syncing", "accent", { syncing: true }],
     ["Syncing", "accent", { importJob: { jobId: "j", status: "queued", startedAt: 1, updatedAt: 1 } }],

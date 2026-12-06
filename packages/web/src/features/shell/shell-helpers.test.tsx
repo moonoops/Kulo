@@ -8,8 +8,7 @@ import { TopicContextMenu } from "./topic-context-menu";
 import {
   clampRailWidth as clampW, computeRightRailBounds as bounds, defaultSettingsRailWidth as defW, parseRailWidthPreference as parseW, readSettingsRailWidth as readW,
   RESIZE_KEYBOARD_LARGE_STEP as LARGE, RESIZE_KEYBOARD_STEP as STEP, SETTINGS_RAIL_MAX_WIDTH as MAX, SETTINGS_RAIL_MIN_WIDTH as MIN, SETTINGS_RAIL_WIDTH_STORAGE_KEY as KEY,
-  stepRailWidth as stepW, writeSettingsRailWidth as writeW,
-} from "./workbench-shell";
+  stepRailWidth as stepW, writeSettingsRailWidth as writeW, } from "./workbench-shell";
 
 void isValidElement;
 const flush = vi.hoisted(() => vi.fn((fn: () => void) => fn()));
@@ -46,8 +45,7 @@ it("TopicContextMenu ACP & rail resize", () => {
   eq([parseW(560.4), parseW(120), parseW(2400)], [560, MIN, MAX]);
   [null, undefined, "", "500", 0, -200, NaN, Infinity, {}].forEach((v) => eq(parseW(v), null));
   const b = { min: 320, max: 792 };
-  ([
-    ["ArrowLeft", false, undefined, 400 + STEP], ["ArrowLeft", true, undefined, 400 + LARGE],
+  ([["ArrowLeft", false, undefined, 400 + STEP], ["ArrowLeft", true, undefined, 400 + LARGE],
     ["ArrowRight", false, undefined, 400 - STEP], ["ArrowRight", true, undefined, 400 - LARGE],
     ["Home", false, undefined, 792], ["End", false, undefined, 320], ["Enter", false, undefined, "reset"],
     ["Escape", false, undefined, null], ["ArrowLeft", false, true, 400 - STEP],

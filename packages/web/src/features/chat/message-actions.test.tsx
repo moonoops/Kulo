@@ -35,8 +35,7 @@ function node(cls: string[], parent: N | null = null, clip = Z, flow = "visible"
     contains(t: unknown) {
       for (let c = t as N | null; c; c = (c.parentElement as N | null) ?? null) if (c === self) return true;
       return false;
-    },
-    closest(s: string) {
+    }, closest(s: string) {
       const ps = s.split(",").map((x) => x.trim().slice(1));
       for (let c: N | null = self; c; c = c.parentElement as N | null) if (ps.some((p) => (c!.__cls as Set<string>).has(p))) return c;
       return null;
@@ -45,8 +44,7 @@ function node(cls: string[], parent: N | null = null, clip = Z, flow = "visible"
   return self;
 }
 function stubSel(text: string, a: unknown, rs: R[], b = rs[0] ?? Z) {
-  const r = {
-    commonAncestorContainer: a, startContainer: a, endContainer: a,
+  const r = { commonAncestorContainer: a, startContainer: a, endContainer: a,
     cloneContents: () => ({ querySelector: () => null }), getClientRects: () => rs, getBoundingClientRect: () => b,
   };
   vi.stubGlobal("Node", { ELEMENT_NODE: 1 });

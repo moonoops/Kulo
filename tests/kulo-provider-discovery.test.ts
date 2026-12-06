@@ -15,9 +15,7 @@ import { KuloSettingsDoc, type KuloDurableSettings } from "../packages/hub/src/s
 import { resolveModelThinkingSelection, withThinkingLevelModels } from "../packages/hub/src/models.js";
 import { fetchLiveProviderModels } from "../packages/hub/src/provider-discovery.js";
 import { MAINSTREAM_PROVIDER_PRESETS } from "../packages/hub/src/providers.js";
-import {
-  applySettingsBlockUpdate, hydrateSettingsFromConfig,
-  rollbackSettingsToSnapshot, toPublicSettingsView,
+import { applySettingsBlockUpdate, hydrateSettingsFromConfig, rollbackSettingsToSnapshot, toPublicSettingsView,
 } from "../packages/hub/src/settings.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { MAINSTREAM_PRESETS } from "../packages/web/src/features/settings/settings-helpers.js";
@@ -66,10 +64,8 @@ const lvl = (vs: string[]) => vs.map((v) => ({ id: v, label: v, value: v }));
 
 const baseCfg = (over: Partial<KuloModelConfig> = {}): KuloModelConfig => ({
   ...resolveHubConfig().model, baseUrl: BASE, apiMode: OAI,
-  defaultProvider: "api-test", defaultModel: "cfg-m", thinkingLevel: "off", contextWindow: 100_000,
-  gatewayDisabled: true,
-  customProviders: [{ id: "api-test", name: "T", api: OAI, baseUrl: BASE, models: [{ id: "cfg-m" }] }],
-  ...over,
+  defaultProvider: "api-test", defaultModel: "cfg-m", thinkingLevel: "off", contextWindow: 100_000, gatewayDisabled: true,
+  customProviders: [{ id: "api-test", name: "T", api: OAI, baseUrl: BASE, models: [{ id: "cfg-m" }] }], ...over,
 });
 
 function mkDoc(model = baseCfg({ apiKey: "syn-k" })) {
@@ -79,13 +75,9 @@ function mkDoc(model = baseCfg({ apiKey: "syn-k" })) {
 }
 
 async function openHub(opts: Parameters<typeof openTestHub>[0] = {}) {
-  const hub = await openTestHub({
-    ...opts,
-    config: {
+  const hub = await openTestHub({ ...opts, config: {
       stateDir: opts.config?.stateDir ?? useTempDir("kulo-d-"), enableLocalEnv: false,
-      watchdogMinutes: 0, memory: { ...resolveHubConfig().memory, enabled: false }, ...opts.config,
-    },
-  });
+      watchdogMinutes: 0, memory: { ...resolveHubConfig().memory, enabled: false }, ...opts.config, }, });
   registerCleanup(() => hub.close());
   return hub;
 }
@@ -142,8 +134,7 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
     const auth = "model-disc-unresolvable.invalid:80";
     eq([noDir.mock.calls.length, px.conns.map((c) => c.authority)], [0, [auth, auth]]);
     eq([px.conns[0]!.headers.authorization, px.conns[0]!.headers["proxy-authorization"], px.reqs[0]!.headers["proxy-authorization"]], [
-      undefined, `Basic ${Buffer.from("pu:pp").toString("base64")}`, undefined,
-    ]);
+      undefined, `Basic ${Buffer.from("pu:pp").toString("base64")}`, undefined,]);
     match(px.reqs[0], { pathname: "/v1/models", headers: { authorization: "Bearer pk", "cache-control": "no-cache, no-store" } });
 
     stubEnv({ NO_PROXY: ".invalid" });
@@ -214,17 +205,11 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
     const seq = qFetch([{ data: [{ id: "m1" }] }], [{ data: [{ id: "m2" }] }], [{}, 403]);
     eq([(await oai("k1")).models[0]?.id, (await oai("k2")).models[0]?.id, (await oai("k1")).ok, seq.mock.calls.length], ["m1", "m2", false, 3]);
 
-    const gf = qFetch(
-      [{
-        models: [
+    const gf = qFetch([{ models: [
           { name: "models/gc", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 2_000_000 },
           { name: "models/ge", supportedGenerationMethods: ["embedContent"] },
-          { name: "models/gl", supportedGenerationMethods: ["bidiGenerateContent"] },
-        ],
-        nextPageToken: "p2",
-      }],
-      [{ models: [{ name: "models/g2", supportedGenerationMethods: ["generateContent"] }] }],
-    );
+          { name: "models/gl", supportedGenerationMethods: ["bidiGenerateContent"] },], nextPageToken: "p2", }],
+      [{ models: [{ name: "models/g2", supportedGenerationMethods: ["generateContent"] }] }],);
     const g = await goo("gk");
     eq(g.models.map((m) => [m.id, m.purpose ?? "chat"]), [["gc", "chat"], ["gl", "live"], ["g2", "chat"]]);
     eq([g.models[1]?.protocolAdapter, g.models[0]?.contextWindow], ["gemini-live", 2_000_000]);
@@ -232,10 +217,8 @@ describe("Live provider discovery, proxy transport, and pagination guards", () =
       "https://generativelanguage.googleapis.com/v1beta/models?pageToken=p2", "gk",
     ]);
 
-    const af = qFetch(
-      [{ data: [{ id: "c1" }], has_more: true, last_id: "c1" }],
-      [{ data: [{ id: "c2" }], has_more: false }], [{}, 401], [{ data: [{ id: "cp" }] }],
-    );
+    const af = qFetch([{ data: [{ id: "c1" }], has_more: true, last_id: "c1" }],
+      [{ data: [{ id: "c2" }], has_more: false }], [{}, 401], [{ data: [{ id: "cp" }] }],);
     const ant = await d({ preset: "anthropic", api: ANT, apiKey: "ak" });
     eq([ant.models.map((m) => m.id), String(af.mock.calls[1]![0])], [["c1", "c2"], "https://api.anthropic.com/v1/models?after_id=c1"]);
     match(af.mock.calls[0]![1].headers, { "anthropic-version": "2023-06-01", "x-api-key": "ak" });
@@ -296,8 +279,7 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
       { type: "content_block_stop", index: 0 },
       { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
-      { type: "message_stop" },
-    ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+      { type: "message_stop" },].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
     let authSeen: string | null = null;
     const out = await mgr.models.completeSimple(model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, {
       fetch: vi.fn(async (u, i) => {
@@ -305,8 +287,7 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
         authSeen = req.headers.get("authorization");
         eq([req.url, (await req.json()).model], ["https://api.anthropic.com/v1/messages?beta=true", id]);
         return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
-      }),
-      signal: AbortSignal.timeout(2_000),
+      }), signal: AbortSignal.timeout(2_000),
     });
     eq([out.stopReason, authSeen], ["stop", "Bearer sk-ant-oat01-sub"]);
 
@@ -323,8 +304,7 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
     expect(mgr.models.getProvider(COP)).toBe(nCop);
 
     const [okM, noM] = mgr.models.getModels(COP);
-    mgr.syncProviders(
-      baseCfg({ defaultProvider: COP, defaultModel: okM!.id, customProviders: [] }),
+    mgr.syncProviders(baseCfg({ defaultProvider: COP, defaultModel: okM!.id, customProviders: [] }),
       { worker: makeRolePreset({ id: "worker", label: "W", whenToUse: "t", prompt: "w", provider: COP, modelId: noM!.id }) },
     );
     await mgr.credentials.modify(COP, async () => oa({ availableModelIds: [okM!.id] }));
@@ -379,19 +359,16 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
       match(MAINSTREAM_PRESETS.find((w) => w.id === p.id), { id: p.id, api: p.api, baseUrl: p.baseUrl });
     }
     const byId = (pid: string) => MAINSTREAM_PROVIDER_PRESETS.find((p) => p.id === pid);
-    for (const [pid, pat] of [
-      ["google", { name: "Gemini · AI Studio", api: GEM }],
+    for (const [pid, pat] of [["google", { name: "Gemini · AI Studio", api: GEM }],
       [VTX, { name: "Google Vertex AI", api: VTX }],
       ["fish-audio", { name: "Fish Audio", baseUrl: "https://api.fish.audio/v1" }],
-      ["xai", { api: RESP }],
-    ] as const) match(byId(pid), pat);
+      ["xai", { api: RESP }],] as const) match(byId(pid), pat);
     eq(byId("openrouter")?.supportedApis, ac([OAI, ANT]));
     eq(MAINSTREAM_PROVIDER_PRESETS.map((p) => p.id), ac(["minimax-cn", "minimax"]));
   });
 
   it("persists, validates, rolls back, and resolves thinking for explicit OAuth subscriptions", () => {
-    const subs: Record<string, CustomModelConfig[]> = {
-      [CODEX]: [{ id: "m-codex", name: "Manual", reasoning: true }],
+    const subs: Record<string, CustomModelConfig[]> = { [CODEX]: [{ id: "m-codex", name: "Manual", reasoning: true }],
       anthropic: [{ id: "m-claude", modalities: ["text", "image"] }],
     };
     eq(resolveHubConfig({ model: { apiKey: "", subscriptionModels: subs } }).model.subscriptionModels, subs);
@@ -400,8 +377,7 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
     match(pub.subscriptionModels, subs);
     expect(pub).not.toHaveProperty("apiKey");
 
-    upd(doc, {
-      subscriptionModels: {
+    upd(doc, { subscriptionModels: {
         [CODEX]: [{ id: " manual ", name: " M ", contextWindow: 256_000, maxTokens: 16_000, reasoning: true, thinkingLevels: [{ id: "deep", label: "深", value: "xhigh" }], unknown: "x" }],
       },
     });
@@ -425,12 +401,10 @@ describe("Catalog provenance, subscriptions, and preset truth", () => {
     aMgr.syncProviders({ ...baseCfg(), subscriptionModels: aDoc.model.subscriptionModels }, {});
     for (const a of aliases) match(aMgr.models.getModel("openrouter", a.id), { id: a.id, api: a.api, baseUrl: a.baseUrl });
 
-    const invalids = [
-      null, [], "bad", { "api-test": [] }, { [VTX]: [] }, { unknown: [] },
+    const invalids = [null, [], "bad", { "api-test": [] }, { [VTX]: [] }, { unknown: [] },
       JSON.parse('{"__proto__":[]}'), { constructor: [] }, { [COP]: [{ id: "unknown-future" }] },
       ...[null, [null], [{ id: 7 }], [{ id: "" }], [{ id: "bad m" }], [{ id: "../m" }], [{ id: "m?k=v" }], [{ id: "a\nb" }], [{ id: "same" }, { id: " same " }]]
-        .map((v) => ({ [CODEX]: v })),
-    ];
+        .map((v) => ({ [CODEX]: v })),];
     for (const bad of invalids) {
       const d = mkDoc();
       const snap = JSON.stringify(d);
@@ -495,8 +469,7 @@ describe("Default model selection, cascade cleanup, and gateway migration", () =
     eq((await h1.listTopics()).find((t) => t.id === draft.id), before);
     eq([(await h1.getTopicView(draft.id)).messages, (await h1.harness.snapshot(KuloStateDoc, BG))?.processedCommands?.[cmdKey]], [[], undefined]);
 
-    await setM(h1, {
-      ...mVal(h1), defaultProvider: "api-cfg", defaultModel: "", gatewayDisabled: true,
+    await setM(h1, { ...mVal(h1), defaultProvider: "api-cfg", defaultModel: "", gatewayDisabled: true,
       customProviders: [{ id: "api-cfg", name: "C", api: OAI, baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "cfg-m" }] }],
     });
     match(mVal(h1), { defaultProvider: "api-cfg", defaultModel: "", gatewayDisabled: true });
@@ -510,21 +483,14 @@ describe("Default model selection, cascade cleanup, and gateway migration", () =
     expect((await h2.harness.snapshot(KuloStateDoc, BG))?.processedCommands?.[cmdKey]).toBeDefined();
 
     const h3 = await openHub();
-    const added = await setM(h3, {
-      ...mVal(h3), defaultProvider: "api-demo", defaultModel: "d-chat",
-      customProviders: [{
+    const added = await setM(h3, { ...mVal(h3), defaultProvider: "api-demo", defaultModel: "d-chat", customProviders: [{
         id: "api-demo", name: "D", api: OAI, baseUrl: "https://demo.test/v1",
-        models: [
-          { id: "d-chat", purpose: "chat" },
+        models: [{ id: "d-chat", purpose: "chat" },
           { id: "d-tts", purpose: "tts", protocolAdapter: "openai-speech", voices: ["alloy"] },
-          { id: "d-live", purpose: "live", protocolAdapter: "openai-realtime", voices: ["marin"] },
-        ],
-      }],
+          { id: "d-live", purpose: "live", protocolAdapter: "openai-realtime", voices: ["marin"] },], }],
     });
-    match(await h3.voice.snapshot(), {
-      tts: { enabled: false, providerId: "api-demo", modelId: "d-tts", voice: "alloy" },
-      call: { enabled: false, providerId: "api-demo", modelId: "d-live", voice: "marin" },
-    });
+    match(await h3.voice.snapshot(), { tts: { enabled: false, providerId: "api-demo", modelId: "d-tts", voice: "alloy" },
+      call: { enabled: false, providerId: "api-demo", modelId: "d-live", voice: "marin" }, });
     const roles = { ...added.settings.blocks.roles.value };
     const rId = Object.keys(roles)[0]!;
     roles[rId] = { ...roles[rId]!, provider: "api-demo", modelId: "d-chat", thinkingLevel: "high" };

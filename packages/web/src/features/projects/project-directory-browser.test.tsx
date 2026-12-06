@@ -11,8 +11,7 @@ vi.mock("react", async (importOriginal) => {
   const { createReactHookHarness: create, mockReactModule } = await import("../../../test/helpers/react-harness");
   const h = create();
   harness.current = h;
-  return {
-    ...mockReactModule(actual, h),
+  return { ...mockReactModule(actual, h),
     useSyncExternalStore: (_sub: () => () => void, getSnapshot: () => unknown) => getSnapshot(),
   };
 });
@@ -32,14 +31,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const listing: ProjectDirectoryListing = {
-  deviceId: "remote", path: "/projects", parentPath: "/",
+const listing: ProjectDirectoryListing = { deviceId: "remote", path: "/projects", parentPath: "/",
   entries: [{ name: ".git", path: "/projects/.git" }, { name: "Kulo", path: "/projects/Kulo" }],
 };
-const devices: ProjectDevice[] = [
-  { id: "macbook", name: "MacBook", online: true, rootDir: "/Users/demo" },
-  { id: "macmini", name: "Mac mini", online: true, rootDir: "/Users/mini" },
-];
+const devices: ProjectDevice[] = [{ id: "macbook", name: "MacBook", online: true, rootDir: "/Users/demo" },
+  { id: "macmini", name: "Mac mini", online: true, rootDir: "/Users/mini" },];
 const baseOpts = (patch: Partial<UseCreateProjectDialogOptions> = {}): UseCreateProjectDialogOptions => ({
   devices, currentDeviceId: "macbook", initialDeviceId: "macbook", onCreated: vi.fn(),
   listDirectories: vi.fn(async () => listing), createProject: vi.fn(), ...patch,
@@ -47,10 +43,8 @@ const baseOpts = (patch: Partial<UseCreateProjectDialogOptions> = {}): UseCreate
 
 describe("useCreateProjectDialog", () => {
   it("uses native Finder picker for current device, auto-fills safely, preserves manual edits, and skips auto-fill in new mode", async () => {
-    const pickDirectory = vi.fn()
-      .mockResolvedValueOnce("/Users/demo/Documents/FirstRepo")
-      .mockResolvedValueOnce("/Users/demo/Documents/SecondRepo")
-      .mockResolvedValueOnce("/Users/demo/Documents/ThirdRepo")
+    const pickDirectory = vi.fn() .mockResolvedValueOnce("/Users/demo/Documents/FirstRepo")
+      .mockResolvedValueOnce("/Users/demo/Documents/SecondRepo") .mockResolvedValueOnce("/Users/demo/Documents/ThirdRepo")
       .mockResolvedValueOnce(null);
     const onNativePickFinished = vi.fn();
     const opts = baseOpts({ desktop: { pickDirectory }, onNativePickFinished });
@@ -117,9 +111,7 @@ describe("useCreateProjectDialog", () => {
 
     harness.current!.reset();
     const failPick = vi.fn();
-    const failOpts = baseOpts({
-      currentDeviceId: undefined,
-      desktop: { pickDirectory: failPick },
+    const failOpts = baseOpts({ currentDeviceId: undefined, desktop: { pickDirectory: failPick },
       resolveCurrentDeviceId: vi.fn(async () => { throw new Error("network down"); }),
     });
     state = renderHook(failOpts);
@@ -143,7 +135,9 @@ describe("useCreateProjectDialog", () => {
 
   it("locks modal during native picker, blocks re-entry, discards post-unmount results, and surfaces errors", async () => {
     let finishPick!: (v: string | null) => void;
-    const pickDirectory = vi.fn(() => new Promise<string | null>((r) => { finishPick = r; }));
+    const pickDirectory = vi.fn(() => new Promise<string | null>((r) => {
+          finishPick = r;
+        }),);
     const onNativePickFinished = vi.fn();
     const createProject = vi.fn(async () => ({ project: {} as ProjectView }));
     const opts = baseOpts({ desktop: { pickDirectory }, createProject, onNativePickFinished });
@@ -162,7 +156,10 @@ describe("useCreateProjectDialog", () => {
     await inFlight;
     expect(onNativePickFinished).not.toHaveBeenCalled();
 
-    const errOpts = baseOpts({ desktop: { pickDirectory: vi.fn(async () => { throw new Error("窗口已关闭。"); }) } });
+    const errOpts = baseOpts({ desktop: { pickDirectory: vi.fn(async () => {
+          throw new Error("窗口已关闭。");
+        }), },
+    });
     state = renderHook(errOpts);
     await state.browse();
     state = renderHook(errOpts);

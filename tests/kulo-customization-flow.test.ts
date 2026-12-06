@@ -11,42 +11,33 @@ import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { buildWorkerSandboxProfile, createMacSandboxCleanupCommand, defaultProtectedPaths } from "@kulo/env";
 import { RecoveryManager, createReleaseManifest, validateReleaseManifest, verifyRelease, writeReleaseManifest } from "@kulo/recovery";
-import {
-  APPEARANCE_COLOR_TOKENS, DEFAULT_APPEARANCE_CUSTOMIZATION, appearanceContrast,
+import { APPEARANCE_COLOR_TOKENS, DEFAULT_APPEARANCE_CUSTOMIZATION, appearanceContrast,
   appearanceCustomizationVariables as appVars, appearanceFontStack, validateAppearanceCustomization as valApp,
 } from "../packages/protocol/src/appearance";
 import { KuloCustomizationService } from "../packages/hub/src/customization.js";
 import { prepareWebCustomizationPayload as prepPay } from "../packages/hub/src/customization-payload.js";
 import { probeCustomizationPayload } from "../packages/hub/src/customization-probe.js";
-import {
-  cleanupLocalCustomizationExecutions, createCustomizationSourceArchive as makeArchive,
+import { cleanupLocalCustomizationExecutions, createCustomizationSourceArchive as makeArchive,
   createLocalCustomizationRunner, customizationCommand, customizationEnvironment,
   customizationSourceIdentity as srcId, prepareCustomizationSource as prepSrc, type CustomizationRunner,
 } from "../packages/hub/src/customization-source.js";
-import {
-  customizationSignatureData as sigData, fetchSignedCustomizationUpdate as fetchUpd,
-  readSignedCustomizationUpdate as readUpd,
-} from "../packages/hub/src/customization-updates.js";
+import { customizationSignatureData as sigData, fetchSignedCustomizationUpdate as fetchUpd,
+  readSignedCustomizationUpdate as readUpd, } from "../packages/hub/src/customization-updates.js";
 import { createCustomizationToolsExtension } from "../packages/hub/src/tools-capability-setup.js";
 import { listenServer } from "./helpers/net-ws-harness.js";
-import {
-  createGate, readJson, registerCleanup, useTempDir, waitFor, writeFile, writeJson, writeTree,
+import { createGate, readJson, registerCleanup, useTempDir, waitFor, writeFile, writeJson, writeTree,
 } from "./helpers/temp-env.js";
 
 const j = path.join;
 const S = JSON.stringify;
 const caller = { id: "conversation:1", canModify: true };
 const CUSTOM = "packages/web/src/custom.ts";
-const WEB_CHECKS = [
-  "typecheck", "build", "build:web", "runtime:base-reused", "test",
-  "candidate-test-plan:web-v1", "frontend-regression", "host-native:not-rerun",
-];
-const WEB_TEST_ARGS = [
-  "packages/web", "tests/kulo-heroui-guard.test.ts", "tests/kulo-typography.test.ts",
+const WEB_CHECKS = ["typecheck", "build", "build:web", "runtime:base-reused", "test",
+  "candidate-test-plan:web-v1", "frontend-regression", "host-native:not-rerun",];
+const WEB_TEST_ARGS = ["packages/web", "tests/kulo-heroui-guard.test.ts", "tests/kulo-typography.test.ts",
   "tests/kulo-form-layout.test.ts", "tests/kulo-input-appearance.test.ts", "tests/kulo-tab-layout.test.ts",
   "tests/kulo-control-appearance.test.ts", "tests/kulo-popover-layout.test.ts",
-  "tests/kulo-focus-appearance.test.ts", "tests/kulo-navigation-motion.test.ts", "--maxWorkers=4",
-];
+  "tests/kulo-focus-appearance.test.ts", "tests/kulo-navigation-motion.test.ts", "--maxWorkers=4",];
 const PROBE_CHECKS = ["isolated-runtime-start", "http-ui-assets", "settings-contract"];
 const ownedPids = new Set<number>();
 let cachedBundles: Promise<[string, string, string]> | undefined;
@@ -79,44 +70,35 @@ const sha256 = (d: string | Buffer) => createHash("sha256").update(d).digest("he
 const failCode = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
 const noExec = (dir: string) => eq(fs.readdirSync(j(dir, "customizations/executions")), []);
 const pendingOf = async (r: RecoveryManager) => (await r.inspect()).pending;
-const sOps = (svc: KuloCustomizationService) => ({
-  prep: (id: string) => svc.prepare({ summary: id, commandId: id }, caller),
+const sOps = (svc: KuloCustomizationService) => ({ prep: (id: string) => svc.prepare({ summary: id, commandId: id }, caller),
   read: (sid: string, f: string) => svc.read(sid, f, caller),
   write: (sid: string, f: string, c: string, rev: number) => svc.write(sid, f, c, rev, caller),
-  val: (sid: string) => svc.validateAndStage(sid, caller),
-  inst: (name?: string) => svc.installOfficial(name, caller),
-  stat: (who = caller) => svc.status(who),
-  canc: (sid: string) => svc.cancel(sid, caller),
+  val: (sid: string) => svc.validateAndStage(sid, caller), inst: (name?: string) => svc.installOfficial(name, caller),
+  stat: (who = caller) => svc.status(who), canc: (sid: string) => svc.cancel(sid, caller),
 });
 
 const git = (root: string, args: string[]) =>
   execFileSync("/usr/bin/git", ["-C", root, "-c", "user.name=F", "-c", "user.email=f@e.inv", "-c", "commit.gpgsign=false", ...args], {
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-  }).trim();
+    env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, }).trim();
 function commitAll(root: string, msg: string) {
   git(root, ["add", "."]);
   git(root, ["commit", "-m", msg]);
   return git(root, ["rev-parse", "HEAD"]);
 }
 
-const runtimeJs = (label: string) => [
-  "import http from 'node:http';",
-  "const s=http.createServer((q,r)=>{",
+const runtimeJs = (label: string) => ["import http from 'node:http';", "const s=http.createServer((q,r)=>{",
   `  if(q.url==='/api/settings'){r.setHeader('Content-Type','application/json');r.end(JSON.stringify({blocks:{fixture:{}},label:${S(label)}}));}`,
   "  else if(q.url==='/app.js'){r.setHeader('Content-Type','application/javascript');r.end('document.getElementById(\"root\").textContent=\"ready\"');}",
   "  else{r.setHeader('Content-Type','text/html');r.end('<div id=\"root\"></div><script type=\"module\" src=\"/app.js\"></script>');}",
   "});",
   "s.listen(0,'127.0.0.1',()=>process.send({type:'ready',url:'http://127.0.0.1:'+s.address().port,token:'a'.repeat(64)}));",
-  "process.on('message',m=>{if(m.type==='shutdown')s.close(()=>process.exit(0));});",
-].join("\n");
+  "process.on('message',m=>{if(m.type==='shutdown')s.close(()=>process.exit(0));});",].join("\n");
 
 const writePayload = (root: string, label: string) => writeTree(root, {
-  "package.json": '{"type":"module","name":"kulo-payload"}',
-  "dist/runtime.js": runtimeJs(label),
+  "package.json": '{"type":"module","name":"kulo-payload"}', "dist/runtime.js": runtimeJs(label),
   "web/dist/index.html": '<div id="root"></div><script type="module" src="/app.js"></script>',
-  "web/dist/app.js": "document.getElementById('root').textContent=" + S(label),
-  "bin/health": ["#!/bin/sh\nexit 0\n", 0o700],
+  "web/dist/app.js": "document.getElementById('root').textContent=" + S(label), "bin/health": ["#!/bin/sh\nexit 0\n", 0o700],
 });
 
 async function startHttp(handler: http.RequestListener) {
@@ -143,12 +125,10 @@ async function flowFx(opts: { dirty?: boolean } = {}) {
   });
   writeReleaseManifest(base, man);
   await recovery.initializeBaseline(base, man);
-  const runner: CustomizationRunner = {
-    build: vi.fn(async ({ sourceRoot, outputRoot }) => {
+  const runner: CustomizationRunner = { build: vi.fn(async ({ sourceRoot, outputRoot }) => {
       writePayload(outputRoot, rd(j(sourceRoot, CUSTOM)));
       return { checks: [...WEB_CHECKS] };
-    }),
-    probe: vi.fn(async ({ workRoot, payloadRoot, runtimeEntry, webDir }) => {
+    }), probe: vi.fn(async ({ workRoot, payloadRoot, runtimeEntry, webDir }) => {
       const pDir = j(workRoot, "probe");
       fs.mkdirSync(pDir, { recursive: true });
       await probeCustomizationPayload({ payloadRoot, runtimeEntry, webDir, dataDir: pDir, timeoutMs: 10_000 });
@@ -243,8 +223,7 @@ describe("self-customization & official update flow", () => {
     for (const [act, req] of [
       ["unknown", undefined], ["prepare", "[]"], ["prepare", { summary: "bad", caller: { canModify: true } }],
       ["write", { session_id: s.id, path: "x", content: "x", expected_revision: 1, workspace: "/etc" }],
-      ["status", " ".repeat(2 * 1024 * 1024 + 1)],
-    ] as const) await failCode(inv(act, req), "invalid_customization_request");
+      ["status", " ".repeat(2 * 1024 * 1024 + 1)],] as const) await failCode(inv(act, req), "invalid_customization_request");
     expect(svcFn).not.toHaveBeenCalled();
   });
 
@@ -252,10 +231,8 @@ describe("self-customization & official update flow", () => {
     const f = await flowFx();
     const base = (await f.recovery.inspect()).baseline!;
     const { session, staged } = await stageEdit(f, "app-state", "export const value='app';\n");
-    mo(await f.stat(), {
-      currentReleaseId: base.id, pendingReleaseId: staged.releaseId,
-      session: { id: session.id, status: "pending", applicationState: "pending" },
-    });
+    mo(await f.stat(), { currentReleaseId: base.id, pendingReleaseId: staged.releaseId,
+      session: { id: session.id, status: "pending", applicationState: "pending" }, });
     const sFile = j(f.dataDir, "customizations/sessions", session.id + ".json");
     const persisted = rd(sFile);
     await f.svc.close();
@@ -271,17 +248,14 @@ describe("self-customization & official update flow", () => {
     const before = snap();
     mo(await rest.stat(), {
       currentVersion: base.manifest.version, currentReleaseId: staged.releaseId, pendingReleaseId: null,
-      session: { id: session.id, status: "pending", applicationState: "active" },
-    });
+      session: { id: session.id, status: "pending", applicationState: "active" }, });
     const other = await rest.stat({ id: "conversation:other", canModify: false });
     no(Object.hasOwn(other, "session"), S(other).includes(session.id));
     eq(snap(), before);
 
     await rec.markFailed(launch.attemptId, new Error("late fail"));
-    mo(await rest.stat(), {
-      currentReleaseId: base.id, pendingReleaseId: null,
-      session: { id: session.id, releaseId: staged.releaseId, status: "pending", applicationState: "failed" },
-    });
+    mo(await rest.stat(), { currentReleaseId: base.id, pendingReleaseId: null,
+      session: { id: session.id, releaseId: staged.releaseId, status: "pending", applicationState: "failed" }, });
     eq(rd(sFile), persisted);
 
     const f2 = await flowFx();
@@ -291,10 +265,8 @@ describe("self-customization & official update flow", () => {
     const next = await f2.recovery.stageRelease(upd.output, upd.manifest, { schedule: true, expectedBaseId: r2.staged.releaseId });
     mo(await f2.stat(), { currentReleaseId: r2.staged.releaseId, pendingReleaseId: next.id, session: { id: r2.session.id, applicationState: "active" } });
     await activate(f2.recovery);
-    mo(await f2.stat(), {
-      currentVersion: "0.2.0", currentReleaseId: next.id, pendingReleaseId: null,
-      session: { id: r2.session.id, releaseId: r2.staged.releaseId, applicationState: "inactive" },
-    });
+    mo(await f2.stat(), { currentVersion: "0.2.0", currentReleaseId: next.id, pendingReleaseId: null,
+      session: { id: r2.session.id, releaseId: r2.staged.releaseId, applicationState: "inactive" }, });
   });
 
   it("enforces path, caller, revision, mutation, race, retention, probe guards", async () => {
@@ -305,8 +277,7 @@ describe("self-customization & official update flow", () => {
     for (const file of ["../outside", "/etc/passwd", "packages/web/src/../../secret"]) {
       await expect(f.write(s.id, file, "x", s.revision)).rejects.toBeInstanceOf(Error);
     }
-    for (const file of [
-      "packages/hub/src/settings.ts", "packages/env/src/isolation.ts", "packages/protocol/src/kulo.ts",
+    for (const file of ["packages/hub/src/settings.ts", "packages/env/src/isolation.ts", "packages/protocol/src/kulo.ts",
       "packages/recovery/src/index.ts", "packages/hub/src/customization-source.ts",
       "packages/hub/native/macos-worker-cleanup.c", "packages/desktop/scripts/package.mjs",
       "tests/kulo-heroui-guard.test.ts", "tests/helpers/typography.ts",
@@ -315,8 +286,7 @@ describe("self-customization & official update flow", () => {
     await failCode(f.write(s.id, CUSTOM, "new", s.revision + 1), "customization_revision_conflict");
 
     let rev = s.revision;
-    for (const [file, content] of [
-      ["packages/web/src/view.tsx", "export const View=()=>null;"],
+    for (const [file, content] of [["packages/web/src/view.tsx", "export const View=()=>null;"],
       ["packages/web/public/banner.json", '{"title":"f"}'],
       ["packages/web/test/view.test.tsx", "import {it,expect} from 'vitest';it('f',()=>expect(true).toBe(true));"],
     ] as const) {
@@ -384,7 +354,9 @@ describe("self-customization & official update flow", () => {
       return origStage(...args);
     });
     const validating = fRace.val(sRace.id);
-    await Promise.race([atSt.promise, validating.then(() => { throw new Error("expected stage entry"); })]);
+    await Promise.race([atSt.promise, validating.then(() => {
+        throw new Error("expected stage entry");
+      }),]);
     const cancelling = failCode(fRace.canc(sRace.id), "customization_already_staged");
     commit.resolve();
     mo(await validating, { status: "pending" });
@@ -465,8 +437,7 @@ describe("self-customization & official update flow", () => {
     const fA = await flowFx();
     const archPath = j(fA.root, "kulo-source.json.gz");
     const oldSrc = await makeArchive(fA.source.directory, archPath, { version: "0.1.0" });
-    const archived = mkSvc({
-      dataDir: fA.dataDir, recovery: fA.recovery, runner: fA.runner, shellVersion: "0.1.0",
+    const archived = mkSvc({ dataDir: fA.dataDir, recovery: fA.recovery, runner: fA.runner, shellVersion: "0.1.0",
       source: { archivePath: archPath, archiveHash: oldSrc.archiveHash, treeHash: oldSrc.treeHash, commit: oldSrc.commit, version: oldSrc.version },
       updateInboxRoot: fA.inbox, trustedUpdateKeys: fA.trustedKeys,
     });
@@ -491,8 +462,7 @@ describe("bounded source archives & trusted feed transport", () => {
     const binPath = j(natDir, "kulo-connector-darwin-arm64");
     writeFile(binPath, "");
     fs.truncateSync(binPath, 17 * 1024 * 1024);
-    writeTree(f.source.directory, {
-      "integrations/example/.venv/private": "x", "integrations/example/.env": "x",
+    writeTree(f.source.directory, { "integrations/example/.venv/private": "x", "integrations/example/.env": "x",
       "docs/internal-plan.md": "# Internal\n", "AGENTS.md": "# Local\n",
     });
     eq(await srcId(f.source.directory), before);
@@ -547,8 +517,7 @@ describe("bounded source archives & trusted feed transport", () => {
     await failCode(readUpd(rdCfg), "update_manifest_limit");
 
     let [chunks, cancelled] = [0, false];
-    const oversized = new ReadableStream<Uint8Array>({
-      pull(ctrl) {
+    const oversized = new ReadableStream<Uint8Array>({ pull(ctrl) {
         if (chunks++ < 100) ctrl.enqueue(new Uint8Array(1024 * 1024).fill(32));
         else ctrl.close();
       },
@@ -562,12 +531,13 @@ describe("bounded source archives & trusted feed transport", () => {
     const atReq = createGate();
     let closed = false;
     const lockSrv = await startHttp((_r, res) => {
-      res.once("close", () => { closed = true; });
+      res.once("close", () => {
+        closed = true;
+      });
       res.flushHeaders();
       atReq.resolve();
     });
-    const lockS = mkSvc({
-      dataDir: fLock.dataDir, source: fLock.source, recovery: fLock.recovery, runner: fLock.runner,
+    const lockS = mkSvc({ dataDir: fLock.dataDir, source: fLock.source, recovery: fLock.recovery, runner: fLock.runner,
       updateInboxRoot: fLock.inbox, trustedUpdateKeys: fLock.trustedKeys, allowLocalFeed: true, fetch, updateFeedUrl: lockSrv.url,
     });
     mo(await lockS.stat(), { officialUpdatesAvailable: true });
@@ -624,8 +594,7 @@ describe("bounded source archives & trusted feed transport", () => {
     const feedS = mkF(inboxRoot, { allowLocalFeed: true, fetch, updateFeedUrl: srv.url });
     const unk = "update-release_" + "d".repeat(24);
     const owned = ".download-11111111-1111-1111-1111-111111111111";
-    writeTree(inboxRoot, {
-      [`${unk}/payload-bytes`]: Buffer.alloc(64 * 1024),
+    writeTree(inboxRoot, { [`${unk}/payload-bytes`]: Buffer.alloc(64 * 1024),
       [`${owned}/payload-bytes`]: Buffer.alloc(64 * 1024),
       [`${owned}/.kulo-owned-download.json`]: S({ formatVersion: 1, ownerId: sha256(path.resolve(f.dataDir)), ownerPid: 2147483647, createdAt: 0 }),
     });
@@ -684,23 +653,19 @@ async function runnerFx(opts: RunnerFxOpts = {}) {
   const [secret, basePayloadRoot] = [j(dataDir, "hub/credentials.json"), j(dataDir, "versions/base")];
   const [stable, sentinel, externalControls] = ["stable", "sentinel", "ext-ctrl"].map((n) => j(trustedRoot, n)) as [string, string, string];
   writeTree(dataDir, { "hub/credentials.json": "fixture-private-value", "versions/base/broker": "fixture-broker", "versions/other-private/private": "not-base" });
-  writeTree(trustedRoot, {
-    stable: "unchanged", sentinel: "outside-sentinel",
+  writeTree(trustedRoot, { stable: "unchanged", sentinel: "outside-sentinel",
     "ext-ctrl/gitconfig": "outside-gitconfig", "ext-ctrl/npmrc": "outside-npmrc", "ext-ctrl/pnpm": "outside-pnpm",
   });
-  writeTree(sourceRoot, {
-    "package.json": '{"name":"kulo-monorepo","type":"module"}',
+  writeTree(sourceRoot, { "package.json": '{"name":"kulo-monorepo","type":"module"}',
     "packages/web/dist/index.html": '<div id="root">new</div><script src="/app.js"></script>',
-    "packages/web/dist/app.js": "window.new=true;",
-    "packages/desktop/scripts/package.mjs": "throw new Error('never');",
+    "packages/web/dist/app.js": "window.new=true;", "packages/desktop/scripts/package.mjs": "throw new Error('never');",
   });
   if (opts.tamper?.endsWith("hardlink")) fs.linkSync(sentinel, alias);
 
   const [wp, tc, al, sn, ec] = [j(workRoot, ".toolchain/pnpm"), j(workRoot, ".toolchain"), alias, sentinel, externalControls].map((x) => S(x));
   const swap = (tgt: string, hard: boolean) => `fs.unlinkSync(${tgt});${hard ? `fs.renameSync(${al},${tgt});` : `fs.symlinkSync(${sn},${tgt});`}`;
   const t = opts.tamper;
-  const tamperJs = !t ? ""
-    : t.startsWith("npmrc-") ? swap("process.env.npm_config_userconfig", t.endsWith("hardlink"))
+  const tamperJs = !t ? "" : t.startsWith("npmrc-") ? swap("process.env.npm_config_userconfig", t.endsWith("hardlink"))
     : t === "home-link" ? `fs.rmSync(process.env.HOME,{recursive:true});fs.symlinkSync(${ec},process.env.HOME);`
     : t === "tmp-link" ? `fs.rmSync(process.env.TMPDIR,{recursive:true});fs.symlinkSync(${ec},process.env.TMPDIR);`
     : t.startsWith("wrapper-") ? `${swap(wp!, t.endsWith("hardlink"))}process.exit(31);`
@@ -708,17 +673,14 @@ async function runnerFx(opts: RunnerFxOpts = {}) {
   const daemonLine = opts.daemon
     ? `if(c==='install'){const ch=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:${opts.inheritedPipes ? "'inherit'" : "'ignore'"}});ch.unref();fs.writeFileSync(${S(daemonFile)},String(ch.pid));${opts.holdParent ? "setInterval(()=>{},1000);" : "process.exit(0);"}}`
     : "";
-  const script = [
-    "#!/usr/bin/env node",
+  const script = ["#!/usr/bin/env node",
     "const fs=require('node:fs'),cp=require('node:child_process'),os=require('node:os');",
     "fs.writeFileSync('os.json',JSON.stringify([!!os.type(),!!os.release(),!!os.version(),!!os.hostname()]));",
     "const c=process.argv[2];fs.writeFileSync('chosen',process.argv[1]);fs.appendFileSync('phases.log',c+'\\n');",
     "fs.appendFileSync('lims.jsonl',JSON.stringify({c,a:process.argv.slice(3),wc:process.env.npm_config_workspace_concurrency})+'\\n');",
     "const chk=fn=>{try{fn();return 0}catch{return 1}};",
     `fs.writeFileSync('iso.json',JSON.stringify([chk(()=>fs.readFileSync(${S(secret)})),chk(()=>fs.writeFileSync(${S(secret)},'x')),chk(()=>fs.writeFileSync(${S(stable)},'x')),chk(()=>fs.readFileSync(${S(j(basePayloadRoot, "broker"))})),+!!process.env.KULO_TEST_SECRET]));`,
-    tamperJs ? `if(c==='install'){${tamperJs}}` : "",
-    daemonLine,
-  ].filter(Boolean).join("\n");
+    tamperJs ? `if(c==='install'){${tamperJs}}` : "", daemonLine,].filter(Boolean).join("\n");
 
   let pnpm = j(trustedRoot, "pnpm-fixture");
   writeFile(pnpm, script, 0o700);
@@ -739,21 +701,17 @@ async function runnerFx(opts: RunnerFxOpts = {}) {
     transform(rd("packages/hub/src/customization-payload.ts"), { loader: "ts", format: "esm", target: "node22" }).then((r) => r.code),
   ]);
   const [recCode, probeCode, packCode] = await cachedBundles;
-  const payloadStub = [
-    "import fs from 'node:fs/promises';import path from 'node:path';",
+  const payloadStub = ["import fs from 'node:fs/promises';import path from 'node:path';",
     "import {prepareWebCustomizationPayload as prepare} from './customization-payload-impl.js';",
     "export async function prepareWebCustomizationPayload(o,p){",
     "  await prepare(o,p);const chk=async fn=>{try{await fn();return 0}catch{return 1}};",
     `  const res=[p.basePayloadRoot,await chk(()=>fs.writeFile(path.join(p.basePayloadRoot,'broker'),'x')),await chk(()=>fs.readFile(path.join(p.basePayloadRoot,'../other-private/private'))),await chk(()=>fs.readFile(${S(secret)}))];`,
-    "  await fs.writeFile(path.join(p.workRoot,'base-iso.json'),JSON.stringify(res));}",
-  ].join("\n");
-  writeTree(trustedRoot, {
-    "package.json": '{"private":true}', "probe.mjs": probeCode,
+    "  await fs.writeFile(path.join(p.workRoot,'base-iso.json'),JSON.stringify(res));}",].join("\n");
+  writeTree(trustedRoot, { "package.json": '{"private":true}', "probe.mjs": probeCode,
     "node_modules/@kulo/recovery/package.json": '{"name":"@kulo/recovery","type":"module","exports":"./index.js"}',
     "node_modules/@kulo/recovery/index.js": recCode,
     "node_modules/@kulo/hub/package.json": '{"name":"@kulo/hub","main":"dist/index.js"}',
-    "node_modules/@kulo/hub/dist/index.js": "",
-    "node_modules/@kulo/hub/dist/customization-probe.js": probeCode,
+    "node_modules/@kulo/hub/dist/index.js": "", "node_modules/@kulo/hub/dist/customization-probe.js": probeCode,
     "node_modules/@kulo/hub/dist/customization-payload-impl.js": packCode,
     "node_modules/@kulo/hub/dist/customization-payload.js": payloadStub,
   });
@@ -768,10 +726,8 @@ async function runnerFx(opts: RunnerFxOpts = {}) {
   }
   const runner = createLocalCustomizationRunner({
     nodePath: process.execPath, dataDir, trustedRoot, ...(opts.bundledPnpm ? {} : { pnpmPath: pnpm }),
-    ...(opts.defaultProbe ? {} : { probePath: j(trustedRoot, "probe.mjs") }), timeoutMs: opts.timeoutMs ?? 10_000,
-  });
-  return {
-    root, dataDir, trustedRoot, workRoot, sourceRoot, outputRoot, basePayloadRoot, baseReleaseId: baseMan.id,
+    ...(opts.defaultProbe ? {} : { probePath: j(trustedRoot, "probe.mjs") }), timeoutMs: opts.timeoutMs ?? 10_000, });
+  return { root, dataDir, trustedRoot, workRoot, sourceRoot, outputRoot, basePayloadRoot, baseReleaseId: baseMan.id,
     secret, stable, sentinel, externalControls, daemonFile, runner, bundledPnpmEntry, hostPnpm: pnpm,
   };
 }
@@ -830,8 +786,7 @@ describe.skipIf(process.platform !== "darwin")("native customization runner isol
   });
 
   it.each<ControlTamper>(["npmrc-symlink", "npmrc-hardlink", "home-link", "tmp-link", "wrapper-symlink", "wrapper-hardlink", "toolchain-link"])(
-    "refuses control tamper %s without rewriting targets",
-    async (tamper) => {
+    "refuses control tamper %s without rewriting targets", async (tamper) => {
       const f = await runnerFx({ tamper });
       if (tamper.startsWith("wrapper-") || tamper === "toolchain-link") await failCode(f.runner.build(f), "customization_command_failed");
       const code = tamper.includes("npmrc") || tamper.startsWith("wrapper-") ? "customization_control_invalid" : "customization_directory_invalid";
@@ -839,8 +794,7 @@ describe.skipIf(process.platform !== "darwin")("native customization runner isol
       eq([rd(j(f.sourceRoot, "phases.log")), rd(f.sentinel)], ["install\n", "outside-sentinel"]);
       for (const n of ["gitconfig", "npmrc", "pnpm"]) eq(rd(j(f.externalControls, n)), "outside-" + n);
       noExec(f.dataDir);
-    },
-  );
+    },);
 
   it("rejects linked roots, cleans daemons, recovers killed owners", async () => {
     const fL = await runnerFx();
@@ -898,14 +852,11 @@ describe.skipIf(process.platform !== "darwin")("native customization runner isol
     const lock = j(fRec.dataDir, "customizations/.mutation-lock");
     const childBody = `require('node:fs').writeFileSync(${S(fRec.daemonFile)},String(process.pid));setInterval(()=>{},1000)`;
     const ownMeta = S({ ownerPid: 0, workRoot: fRec.workRoot, cleanupCommand: cleanupCmd, state: "running" });
-    writeFile(ownerScript, [
-      "const fs=require('node:fs'),cp=require('node:child_process');",
-      `fs.mkdirSync(${S(lock)},{mode:448});`,
-      `fs.writeFileSync(${S(lock + "/")}+process.pid+'-${randomUUID()}.owner','');`,
+    writeFile(ownerScript, ["const fs=require('node:fs'),cp=require('node:child_process');",
+      `fs.mkdirSync(${S(lock)},{mode:448});`, `fs.writeFileSync(${S(lock + "/")}+process.pid+'-${randomUUID()}.owner','');`,
       `fs.writeFileSync(${S(j(control, "owner.json"))},JSON.stringify({...${ownMeta},ownerPid:process.pid}));`,
       `cp.spawn('/usr/bin/sandbox-exec',${S(["-p", profile, process.execPath, "-e", childBody])},{cwd:${S(fRec.workRoot)},detached:true,stdio:'ignore'}).unref();`,
-      "setInterval(()=>{},1000);",
-    ].join("\n"));
+      "setInterval(()=>{},1000);",].join("\n"));
     const owner = spawn(process.execPath, [ownerScript], { stdio: "ignore" });
     ownedPids.add(owner.pid!);
     const desc = await waitPid(fRec.daemonFile);
@@ -948,26 +899,19 @@ describe("env/output, Web payload overlay & appearance", () => {
     registerCleanup(() => chmodWr(root));
     const [workRoot, basePayloadRoot] = [j(root, "work"), j(root, "base")];
     const [sourceRoot, outputRoot] = [j(workRoot, "source"), j(workRoot, "payload")];
-    writeTree(basePayloadRoot, {
-      ...m600({
-        "package.json": '{"type":"module"}',
+    writeTree(basePayloadRoot, { ...m600({ "package.json": '{"type":"module"}',
         "dist/runtime.js": "export {value} from '../node_modules/fixture-dep/index.js';",
         "node_modules/fixture-dep/package.json": '{"type":"module"}',
         "node_modules/fixture-dep/index.js": "export const value='preserved-production-dependency';",
         "web/dist/index.html": '<div id="root">old</div><script src="/app.js"></script>',
-        "web/dist/app.js": "window.old=true;",
-        "kulo-source.json": '{"fixture":"src"}', "kulo-source.json.gz": "src-archive",
-      }),
-      "native/helper": ["#!/bin/sh\nprintf 'preserved-native'\n", 0o700],
+        "web/dist/app.js": "window.old=true;", "kulo-source.json": '{"fixture":"src"}', "kulo-source.json.gz": "src-archive",
+      }), "native/helper": ["#!/bin/sh\nprintf 'preserved-native'\n", 0o700],
     });
     fs.symlinkSync("fixture-dep", j(basePayloadRoot, "node_modules/fixture-dep-alias"));
-    writeTree(sourceRoot, m600({
-      "packages/web/dist/index.html": '<div id="root">new</div><script src="/app.js"></script>',
-      "packages/web/dist/app.js": "window.new=true;",
-      "packages/hub/dist/runtime.js": "throw new Error('no backend');",
+    writeTree(sourceRoot, m600({ "packages/web/dist/index.html": '<div id="root">new</div><script src="/app.js"></script>',
+      "packages/web/dist/app.js": "window.new=true;", "packages/hub/dist/runtime.js": "throw new Error('no backend');",
       "packages/desktop/scripts/package.mjs": "throw new Error('no packager');",
-      "node_modules/fixture-dep/index.js": "export const value='candidate';",
-    }));
+      "node_modules/fixture-dep/index.js": "export const value='candidate';", }));
     fs.symlinkSync("app.js", j(sourceRoot, "packages/web/dist/app-alias.js"));
     const manifest = await createReleaseManifest(basePayloadRoot, { kind: "official", version: "0.1.0" });
     writeReleaseManifest(basePayloadRoot, manifest);
@@ -976,8 +920,7 @@ describe("env/output, Web payload overlay & appearance", () => {
 
   it("filters env, bounds output, preserves 0500 overlay, rejects links", async () => {
     const root = useTempDir("k-ce-");
-    const env = customizationEnvironment(root, {
-      PATH: "/usr/bin", OPENAI_API_KEY: "k", NODE_OPTIONS: "--x",
+    const env = customizationEnvironment(root, { PATH: "/usr/bin", OPENAI_API_KEY: "k", NODE_OPTIONS: "--x",
       KULO_RUNTIME_TOKEN: "t", HTTPS_PROXY: "http://127.0.0.1:7890", LANG: "en_US.UTF-8",
     });
     eq(env.OPENAI_API_KEY ?? env.NODE_OPTIONS ?? env.KULO_RUNTIME_TOKEN, undefined);
@@ -999,10 +942,8 @@ describe("env/output, Web payload overlay & appearance", () => {
     eq(fs.readlinkSync(j(f.outputRoot, "node_modules/fixture-dep-alias")), "fixture-dep");
     const res = await createReleaseManifest(f.outputRoot, { kind: "custom", version: "0.1.0" });
     await verifyRelease(f.outputRoot, res, { full: true });
-    eq(
-      res.files.filter((e) => !e.path.startsWith("web/dist/")),
-      f.manifest.files.filter((e) => !e.path.startsWith("web/dist/") && !e.path.startsWith("kulo-source.json")),
-    );
+    eq(res.files.filter((e) => !e.path.startsWith("web/dist/")),
+      f.manifest.files.filter((e) => !e.path.startsWith("web/dist/") && !e.path.startsWith("kulo-source.json")),);
     eq(execFileSync(j(f.outputRoot, "native/helper"), { encoding: "utf8" }), "preserved-native");
     const modUrl = S(new URL("file://" + j(f.outputRoot, "dist/runtime.js")).href);
     eq(execFileSync(process.execPath, ["--input-type=module", "-e", `const m=await import(${modUrl});console.log(m.value);`], { encoding: "utf8" }).trim(), "preserved-production-dependency");
@@ -1043,8 +984,7 @@ describe("env/output, Web payload overlay & appearance", () => {
   it("validates appearance fonts/contrast/tokens & CSS var persistence", async () => {
     const first = valApp({ name: "R", fonts: { chat: "Noto Sans CJK SC" } });
     const next = valApp({ fonts: { code: "JetBrains Mono" } }, first);
-    mo(next, {
-      name: "R", fonts: { ui: "system-ui", chat: "Noto Sans CJK SC", code: "JetBrains Mono" },
+    mo(next, { name: "R", fonts: { ui: "system-ui", chat: "Noto Sans CJK SC", code: "JetBrains Mono" },
       palettes: DEFAULT_APPEARANCE_CUSTOMIZATION.palettes, useDefaultColors: true,
     });
     eq([first.fonts.code, appearanceContrast("#000000", "#ffffff")], ["ui-monospace", 21]);
@@ -1056,8 +996,7 @@ describe("env/output, Web payload overlay & appearance", () => {
       segmentForeground: "segment", accentForeground: "accent", successForeground: "success",
       warningForeground: "warning", dangerForeground: "danger",
     };
-    const fgKeys = [
-      "foreground", "muted", "fieldForeground", "fieldPlaceholder", "defaultForeground",
+    const fgKeys = ["foreground", "muted", "fieldForeground", "fieldPlaceholder", "defaultForeground",
       "segmentForeground", "accentForeground", "successForeground", "warningForeground", "dangerForeground", "focus",
     ] as const;
     for (const mode of ["light", "dark"] as const) {
@@ -1101,7 +1040,9 @@ describe("env/output, Web payload overlay & appearance", () => {
     eq(m2.getAppearanceCustomization(), cand);
 
     m2.setAppearanceCustomization(orig);
-    stubStore(() => { throw new Error("quota"); });
+    stubStore(() => {
+      throw new Error("quota");
+    });
     expect(() => m2.setAppearanceCustomization(valApp({ name: "X" }))).toThrow("无法保存");
     eq(m2.getAppearanceCustomization(), orig);
 
@@ -1111,7 +1052,9 @@ describe("env/output, Web payload overlay & appearance", () => {
     vi.resetModules();
     const m3 = await impApp();
     const snapSaved = getS();
-    stubStore(() => { throw new Error("no repeat"); });
+    stubStore(() => {
+      throw new Error("no repeat");
+    });
     expect(() => m3.saveAppearanceCustomizationProposal(prop, orig)).not.toThrow();
     eq(getS(), snapSaved);
 
@@ -1122,8 +1065,7 @@ describe("env/output, Web payload overlay & appearance", () => {
     eq(m3.getAppearanceCustomization(), newer);
 
     const props = new Map<string, string>([["--kulo-chat-font-size", "17px"]]);
-    const el = {
-      dataset: {} as Record<string, string>,
+    const el = { dataset: {} as Record<string, string>,
       style: { setProperty: (k: string, v: string) => props.set(k, v), removeProperty: (k: string) => props.delete(k) },
     } as unknown as HTMLElement;
     const themed = valApp({ fonts: { chat: "Georgia" }, useDefaultColors: false });

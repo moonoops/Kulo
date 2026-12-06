@@ -14,9 +14,7 @@ import { TopicsSidebar } from "./topics-sidebar";
 const { createPresses } = vi.hoisted(() => ({ createPresses: [] as Array<() => void> }));
 vi.mock("@heroui/react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@heroui/react")>();
-  return {
-    ...actual,
-    Button: (props: ComponentProps<typeof actual.Button>) => {
+  return { ...actual, Button: (props: ComponentProps<typeof actual.Button>) => {
       if (typeof props.className === "string" && props.className.includes("kulo-navigation-create")) {
         createPresses.push(() => props.onPress?.({} as never));
       }
@@ -33,39 +31,13 @@ const topic = (id: string, patch: Partial<TopicSummary> = {}) => makeTopic({ id,
 
 function renderSidebar(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}) {
   createPresses.length = 0;
-  return renderToStaticMarkup(
-    <TopicsSidebar
-      agentName="Kulo"
-      connected={false}
-      terminalEntries={[]}
-      onAgentClick={vi.fn()}
-      settingsMode={false}
-      settingsModule="appearance"
-      onSelectSettingsModule={vi.fn()}
-      onEnterSettings={vi.fn()}
-      onExitSettings={vi.fn()}
-      topics={topics}
-      projects={[]}
-      onProjectsChange={vi.fn()}
-      onTopicsChange={vi.fn()}
-      activeTopicId="recent"
-      tickets={[]}
-      envs={[]}
-      settings={null}
-      showProcess={false}
-      onShowProcessChange={vi.fn()}
-      onSettingsUpdated={vi.fn()}
-      onCreateTopic={vi.fn(async () => {})}
-      onSelectTopic={vi.fn()}
-      onPatchTopic={vi.fn(async () => {})}
-      onDeleteTopic={vi.fn(async () => {})}
-      searchFocusRequest={0}
-      searchQuery=""
-      onSearchQueryChange={vi.fn()}
-      messagesCount={0}
-      {...patch}
-    />,
-  );
+  return renderToStaticMarkup(<TopicsSidebar agentName="Kulo" connected={false} terminalEntries={[]} onAgentClick={vi.fn()}
+      settingsMode={false} settingsModule="appearance" onSelectSettingsModule={vi.fn()} onEnterSettings={vi.fn()}
+      onExitSettings={vi.fn()} topics={topics} projects={[]} onProjectsChange={vi.fn()} onTopicsChange={vi.fn()}
+      activeTopicId="recent" tickets={[]} envs={[]} settings={null} showProcess={false} onShowProcessChange={vi.fn()}
+      onSettingsUpdated={vi.fn()} onCreateTopic={vi.fn(async () => {})} onSelectTopic={vi.fn()}
+      onPatchTopic={vi.fn(async () => {})} onDeleteTopic={vi.fn(async () => {})} searchFocusRequest={0} searchQuery=""
+      onSearchQueryChange={vi.fn()} messagesCount={0} {...patch} />,);
 }
 
 function renderList(topics: TopicSummary[], patch: Partial<ComponentProps<typeof TopicsSidebar>> = {}) {
@@ -87,12 +59,8 @@ describe("TopicsSidebar navigation", () => {
     expect(withStatus).toContain("kulo-topic-failure");
     expect(withStatus).not.toContain("kulo-topic-attention");
 
-    const html = renderList([
-      topic("recent", { updatedAt: Date.now() }),
-      topic("older"),
-      topic("pinned-one", { pinned: true }),
-      topic("pinned-two", { pinned: true }),
-    ]);
+    const html = renderList([topic("recent", { updatedAt: Date.now() }), topic("older"),
+      topic("pinned-one", { pinned: true }), topic("pinned-two", { pinned: true }),]);
     expect(ids(html)).toEqual(["pinned-one", "pinned-two", "recent", "older"]);
     expect(html).not.toMatch(/<h[1-6]\b/);
     for (const g of ["今天", "更早", "置顶"]) expect(html).not.toContain(`>${g}<`);
@@ -101,13 +69,9 @@ describe("TopicsSidebar navigation", () => {
   });
 
   it("enforces search, archive, project, and master boundaries with shared body-size empty copy", () => {
-    const html = renderList([
-      topic("recent", { title: "设备检查" }),
-      topic("other", { title: "写作讨论" }),
-      topic("archived", { title: "设备归档", archived: true }),
-      topic("project", { title: "设备项目", projectId: "project-1" }),
-      topic("deleted", { title: "设备删除", deletedAt: 1 }),
-    ], { searchQuery: "设备" });
+    const html = renderList([topic("recent", { title: "设备检查" }), topic("other", { title: "写作讨论" }),
+      topic("archived", { title: "设备归档", archived: true }), topic("project", { title: "设备项目", projectId: "project-1" }),
+      topic("deleted", { title: "设备删除", deletedAt: 1 }),], { searchQuery: "设备" });
     expect(ids(html)).toEqual(["recent"]);
     expect(html).not.toContain("已归档");
 
@@ -116,10 +80,8 @@ describe("TopicsSidebar navigation", () => {
     expect(ids(renderList(withMaster, { searchQuery: "Kulo" }))).toEqual(["recent"]);
     expect(renderList([topic("archived", { archived: true })])).toContain("暂无话题");
 
-    for (const [markup, msg] of [
-      [renderList([]), "暂无话题"],
-      [renderList([topic("recent")], { searchQuery: "不存在" }), "没有匹配的话题"],
-    ]) {
+    for (const [markup, msg] of [[renderList([]), "暂无话题"],
+      [renderList([topic("recent")], { searchQuery: "不存在" }), "没有匹配的话题"],]) {
       expect(markup).toMatch(new RegExp(`<p class="[^"]*\\btext-sm\\b[^"]*">${msg}</p>`));
     }
   });
@@ -140,8 +102,7 @@ describe("TopicsSidebar navigation", () => {
     expect(onCreateTopic).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(onSearchQueryChange).toHaveBeenCalledExactlyOnceWith("");
 
-    const project: ProjectView = {
-      id: "project-1", name: "界面优化", deviceId: "local", deviceName: "本机",
+    const project: ProjectView = { id: "project-1", name: "界面优化", deviceId: "local", deviceName: "本机",
       workspaceDir: "/projects/ui", directoryId: "directory-1", revision: 1, grantRevision: 1,
       notes: "", createdAt: 1, updatedAt: 1, availability: "ready",
     };
@@ -162,27 +123,11 @@ describe("TopicsSidebar navigation", () => {
   });
 });
 
-function renderRow(
-  layout: "topic" | "project",
-  activity?: TopicRowActivity,
-  attentionCount = 0,
-  selected = false,
-  failureCount = 0,
-  topicPatch: Partial<TopicSummary> = {},
-) {
-  return renderToStaticMarkup(
-    <TopicRow
-      topic={makeTopic({ id: "topic-1", title: "检查设备连接", ...topicPatch })}
-      layout={layout}
-      selected={selected}
-      activity={activity}
-      attentionCount={attentionCount}
-      failureCount={failureCount}
-      onSelect={() => {}}
-      onPatch={() => {}}
-      onRequestDelete={() => {}}
-    />,
-  );
+function renderRow(layout: "topic" | "project", activity?: TopicRowActivity, attentionCount = 0, selected = false,
+  failureCount = 0, topicPatch: Partial<TopicSummary> = {},) {
+  return renderToStaticMarkup(<TopicRow topic={makeTopic({ id: "topic-1", title: "检查设备连接", ...topicPatch })} layout={layout}
+      selected={selected} activity={activity} attentionCount={attentionCount} failureCount={failureCount} onSelect={() => {}}
+      onPatch={() => {}} onRequestDelete={() => {}} />,);
 }
 
 describe.each(["topic", "project"] as const)("%s TopicRow", (layout) => {
@@ -231,8 +176,7 @@ describe("neutral delete menu guard and neutral health preview", () => {
 
   it("keeps dropdown delete entries neutral with delete icon across navigation and settings", () => {
     const webSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-    for (const rel of [
-      "features/topics/topic-row.tsx",
+    for (const rel of ["features/topics/topic-row.tsx",
       "features/projects/projects-sidebar.tsx",
       "features/settings/workers-module.tsx",
       "features/settings/machines-module.tsx",

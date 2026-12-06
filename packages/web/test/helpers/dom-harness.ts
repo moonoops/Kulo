@@ -31,7 +31,9 @@ export function createDomHarness(options: { html?: string; url?: string; languag
   function defineMissing(target: object, key: string, value: unknown) {
     if (key in target) return;
     Object.defineProperty(target, key, { configurable: true, value, writable: true });
-    restoreDOM.push(() => { Reflect.deleteProperty(target, key); });
+    restoreDOM.push(() => {
+      Reflect.deleteProperty(target, key);
+    });
   }
 
   async function setup() {
@@ -41,24 +43,17 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     vi.stubGlobal("window", dom.window);
     vi.stubGlobal("document", dom.document);
     Object.defineProperty(dom.document, "oninput", { value: null, configurable: true });
-    for (const key of [
-      "Node", "DocumentFragment", "Element", "HTMLElement", "SVGElement",
+    for (const key of ["Node", "DocumentFragment", "Element", "HTMLElement", "SVGElement",
       "HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement",
-      "Event", "CustomEvent", "MutationObserver",
-    ] as const) {
+      "Event", "CustomEvent", "MutationObserver",] as const) {
       vi.stubGlobal(key, dom.window[key]);
     }
     vi.stubGlobal("location", new URL(url));
-    vi.stubGlobal("navigator", {
-      userAgent: "Node.js",
-      language,
-      platform: "MacIntel",
-      clipboard: { writeText: async (value: string) => { clipboardWrites.push(value); } },
-    });
+    vi.stubGlobal("navigator", { userAgent: "Node.js", language, platform: "MacIntel",
+      clipboard: { writeText: async (value: string) => { clipboardWrites.push(value); } }, });
     vi.stubGlobal("screen", { width: 1024, height: 768 });
     vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), {
-      width: 1024, height: 768, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1,
-    }));
+      width: 1024, height: 768, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1, }));
     vi.stubGlobal("CSS", { escape: (s: string) => s.replace(/[^\w-]/g, (c) => `\\${c}`), supports: () => false });
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     vi.stubGlobal("NodeFilter", { SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 });
@@ -140,7 +135,9 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     expect(save.hasAttribute("disabled")).toBe(false);
     const form = save.getAttribute("form") ? document.getElementById(save.getAttribute("form")!) : save.closest("form");
     expect(form?.tagName).toBe("FORM");
-    await act(async () => { form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await act(async () => {
+      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
   }
 
   function mockHttp(routes: Record<string, MockHttpReply>, opts: { requireNoRedirect?: boolean } = {}) {
@@ -162,8 +159,7 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     return calls;
   }
 
-  return {
-    setup, cleanup, teardown, mount, unmount, find, named, press, field, fill, submitForm, mockHttp,
+  return { setup, cleanup, teardown, mount, unmount, find, named, press, field, fill, submitForm, mockHttp,
     clipboardWrites, unexpectedRequests,
     get window() { return domWindow; },
     get document() { return domDocument; },

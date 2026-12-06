@@ -8,10 +8,8 @@ import { KuloTaskProjection, scopeTickets, TaskStatus, ticketWaitLabel } from ".
 import { TopicRow } from "../topics/topic-row";
 import { makeTicket, makeTopic } from "../../../test/helpers/fixtures";
 import { CreateProjectDialog, ProjectDirectoryBrowser } from "./create-project-dialog";
-import {
-  ALL_PROJECT_DEVICES, initialProjectDevice, joinProjectDirectory, ordinaryTopics, projectDevices,
-  projectDirectoryBasename, projectTickets, unfinishedTicket,
-} from "./project-model";
+import { ALL_PROJECT_DEVICES, initialProjectDevice, joinProjectDirectory, ordinaryTopics, projectDevices,
+  projectDirectoryBasename, projectTickets, unfinishedTicket, } from "./project-model";
 import { ProjectsSidebar } from "./projects-sidebar";
 
 afterEach(() => {
@@ -25,14 +23,9 @@ const project: ProjectView = {
 };
 const projectTopic = makeTopic({ id: "conversation", title: "项目讨论", projectId: project.id, conversationId: 2 });
 
-const renderSidebar = (projects = [project], topics = [projectTopic], patch: Partial<ComponentProps<typeof ProjectsSidebar>> = {}) =>
-  renderToStaticMarkup(
-    <ProjectsSidebar
-      projects={projects}
-      topics={topics}
-      creating={false}
-      onCreatingChange={() => {}}
-      selectedProjectId={projects[0]?.id}
+const renderSidebar = (projects = [project], topics = [projectTopic],
+  patch: Partial<ComponentProps<typeof ProjectsSidebar>> = {}) => renderToStaticMarkup(<ProjectsSidebar
+      projects={projects} topics={topics} creating={false} onCreatingChange={() => {}} selectedProjectId={projects[0]?.id}
       onSelectedProjectChange={() => {}}
       query=""
       onQueryChange={() => {}}
@@ -52,12 +45,16 @@ const renderSidebar = (projects = [project], topics = [projectTopic], patch: Par
   );
 
 describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR", () => {
-  it("renders empty/no-match copy, scoped failures, offline projects, and hides dot directories", () => {
+  it("renders empty/no-match copy, scoped failures, offline projects, and hides dot directories",
+    () => {
     expect(renderSidebar([], [])).toMatch(/<div class="[^"]*\btext-sm\b[^"]*">[^]*?<span>暂无项目<\/span><\/div>/);
     expect(renderSidebar([project], [projectTopic], { query: "不存在" })).toMatch(/<div class="[^"]*\btext-sm\b[^"]*">[^]*?<span>没有匹配的项目<\/span><\/div>/);
 
-    const tk = makeTicket({ id: "failed", status: "failed", envId: "remote", workspaceDir: project.workspaceDir, originTopicId: projectTopic.id, projectId: project.id });
-    const withStatus = renderSidebar([project], [projectTopic], { tickets: [tk, { ...tk, id: "c", status: "stopped", cleanupPending: true }] });
+    const tk = makeTicket({ id: "failed", status: "failed", envId: "remote",
+      workspaceDir: project.workspaceDir,
+      originTopicId: projectTopic.id, projectId: project.id });
+    const withStatus = renderSidebar([project], [projectTopic],
+      { tickets: [tk, { ...tk, id: "c", status: "stopped", cleanupPending: true }] });
     expect(withStatus).toContain('aria-label="1 项执行失败，1 项待处理"');
     expect(withStatus).toContain('data-notice="failed"');
 
@@ -68,16 +65,20 @@ describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR"
 
     const listing: ProjectDirectoryListing = {
       deviceId: "remote", path: "/projects", parentPath: "/",
-      entries: [{ name: ".git", path: "/projects/.git" }, { name: "Kulo", path: "/projects/Kulo" }, { name: "release.v2", path: "/projects/release.v2" }],
+      entries: [{ name: ".git", path: "/projects/.git" }, { name: "Kulo", path: "/projects/Kulo" },
+        { name: "release.v2", path: "/projects/release.v2" }],
     };
-    const browserHtml = renderToStaticMarkup(<ProjectDirectoryBrowser listing={listing} browsing={false} creating={false} onBrowse={() => {}} />);
+    const browserHtml = renderToStaticMarkup(<ProjectDirectoryBrowser listing={listing} browsing={false} creating={false} onBrowse={() =>
+      {}} />);
     expect(browserHtml).not.toContain(".git");
     expect(browserHtml).toContain('aria-label="Kulo"');
     expect(browserHtml).toContain('aria-label="上一级目录"');
-    expect(renderToStaticMarkup(<ProjectDirectoryBrowser listing={{ ...listing, entries: [{ name: ".git", path: "/p/.git" }] }} browsing={false} creating={false} onBrowse={() => {}} />)).toContain("没有可见子目录");
+    expect(renderToStaticMarkup(<ProjectDirectoryBrowser listing={{ ...listing, entries: [{ name: ".git", path: "/p/.git" }] }} browsing={false} creating={false} onBrowse={() =>
+        {}} />)).toContain("没有可见子目录");
   });
 
-  it("orders current device first across sidebar and dialog, handles triggers/menus, grouping, and bad storage", () => {
+  it("orders current device first across sidebar and dialog, handles triggers/menus, grouping, and bad storage",
+    () => {
     vi.spyOn(Dropdown, "Popover").mockImplementation(({ children }) => <>{children}</>);
     vi.spyOn(Select, "Popover").mockImplementation(({ children }) => <>{children}</>);
     vi.spyOn(Modal, "Backdrop").mockImplementation(({ children }) => <>{children}</>);
@@ -88,9 +89,11 @@ describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR"
       id, name, kind: id === "local" ? "local" : "reverse-ws", online, platform: "darwin", arch: "arm64", rootDir: `/${id}`, capabilities: ["fs"], connectedAt: 1, lastSeenAt: 1,
     });
     const html = renderSidebar(
-      [{ ...project, id: "ph", deviceId: "local", deviceName: "Macmini.local", availability: "ready" }, { ...project, id: "pm", deviceId: "macbook", deviceName: "Dev-Laptop.local", availability: "ready" }],
+      [{ ...project, id: "ph", deviceId: "local", deviceName: "Macmini.local", availability: "ready" },
+        { ...project, id: "pm", deviceId: "macbook", deviceName: "Dev-Laptop.local", availability: "ready" }],
       [{ ...projectTopic, projectId: "pm" }],
-      { envs: [mkEnv("local", "Macmini.local", true), mkEnv("studio", "Office-Studio.local", false), mkEnv("macbook", "Dev-Laptop.local", true)], connected: true, currentDeviceId: "macbook" },
+      { envs: [mkEnv("local", "Macmini.local", true), mkEnv("studio", "Office-Studio.local", false),
+        mkEnv("macbook", "Dev-Laptop.local", true)], connected: true, currentDeviceId: "macbook" },
     );
     const menuSlice = html.slice(html.indexOf('aria-label="项目设备"'));
     expect(menuSlice.indexOf("Dev-Laptop.local")).toBeLessThan(menuSlice.indexOf("Macmini.local"));
@@ -99,7 +102,8 @@ describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR"
 
     const dialogHtml = renderToStaticMarkup(
       <CreateProjectDialog
-        devices={[{ id: "local", name: "Macmini.local", online: true, rootDir: "/hub" }, { id: "studio", name: "Office-Studio.local", online: false, rootDir: "/s" }, { id: "macbook", name: "Dev-Laptop.local", online: true, rootDir: "/m" }]}
+        devices={[{ id: "local", name: "Macmini.local", online: true, rootDir: "/hub" },
+          { id: "studio", name: "Office-Studio.local", online: false, rootDir: "/s" }, { id: "macbook", name: "Dev-Laptop.local", online: true, rootDir: "/m" }]}
         currentDeviceId="macbook"
         initialDeviceId="macbook"
         onCreated={() => {}}
@@ -133,16 +137,21 @@ describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR"
     expect(onCreatingChange).toHaveBeenCalledExactlyOnceWith(true);
 
     vi.stubGlobal("localStorage", { getItem: (k: string) => (k.endsWith(":device") ? '"*"' : "null") });
-    const grouped = renderSidebar([project, { ...project, id: "p2", deviceId: "laptop", deviceName: "笔记本", name: "第二个项目", availability: "ready" }]);
+    const grouped = renderSidebar([project,
+      { ...project, id: "p2", deviceId: "laptop", deviceName: "笔记本", name: "第二个项目", availability: "ready" }]);
     expect(grouped).toContain('aria-label="工作站的项目"');
     expect(grouped).toContain('aria-label="笔记本的项目"');
 
-    expect(renderToStaticMarkup(<TopicRow layout="project" topic={projectTopic} selected attentionCount={1} onSelect={() => {}} onPatch={() => {}} onRequestDelete={() => {}} />)).toContain('aria-current="page"');
+    expect(renderToStaticMarkup(<TopicRow layout="project" topic={projectTopic} selected attentionCount={1} onSelect={() =>
+      {}} onPatch={() => {}} onRequestDelete={() => {}} />)).toContain('aria-current="page"');
     expect(renderToStaticMarkup(<TaskStatus status="waiting" waiting={{ reason: "env", since: 1 }} />)).toContain("等待设备");
     expect(renderToStaticMarkup(<TaskStatus status="stopped" cleanupPending />)).toContain("清理待确认");
     const projHtml = renderToStaticMarkup(
       <KuloTaskProjection
-        detail={{ ticket: { id: "t1", commandId: "c1", title: "修复测试", goal: "修复测试", scope: project.workspaceDir, role: "developer", status: "waiting", envId: project.deviceId, workspaceDir: project.workspaceDir, projectId: project.id, workerConversationId: 3, runEpoch: 1, createdAt: 1, updatedAt: 1, waiting: { reason: "env", since: 1 } }, transcript: [], live: { busy: false, activeTools: [], queuedCount: 0 } }}
+        detail={{ ticket: { id: "t1", commandId: "c1", title: "修复测试", goal: "修复测试",
+          scope: project.workspaceDir,
+          role: "developer", status: "waiting", envId: project.deviceId, workspaceDir: project.workspaceDir, projectId: project.id, workerConversationId: 3, runEpoch: 1, createdAt: 1, updatedAt: 1, waiting: { reason: "env",
+            since: 1 } }, transcript: [], live: { busy: false, activeTools: [], queuedCount: 0 } }}
         roleLabel="开发"
         projectName={project.name}
         onAnswerBlocker={async () => {}}
@@ -160,7 +169,8 @@ describe("ProjectsSidebar, CreateProjectDialog, and ProjectDirectoryBrowser SSR"
 });
 
 describe("project-model and REST helpers", () => {
-  it("handles topic boundaries, device filtering/ordering, ticket scoping, and path helpers", () => {
+  it("handles topic boundaries, device filtering/ordering, ticket scoping, and path helpers",
+    () => {
     const topics: TopicSummary[] = [
       makeTopic({ id: "root", master: true, pinned: true }),
       makeTopic({ id: "plain" }),
@@ -170,7 +180,8 @@ describe("project-model and REST helpers", () => {
     ];
     expect(ordinaryTopics(topics).map((x) => x.id)).toEqual(["plain"]);
 
-    const devs = [{ id: "local", name: "Hub", online: true, rootDir: "/hub" }, { id: "laptop", name: "笔记本", online: true, rootDir: "/home" }];
+    const devs = [{ id: "local", name: "Hub", online: true, rootDir: "/hub" },
+      { id: "laptop", name: "笔记本", online: true, rootDir: "/home" }];
     expect(initialProjectDevice(null, "local", false, devs)).toBe(ALL_PROJECT_DEVICES);
     expect(initialProjectDevice(null, "laptop", true, devs)).toBe("laptop");
     expect(initialProjectDevice("removed", "laptop", true, devs)).toBe("laptop");
@@ -204,14 +215,16 @@ describe("project-model and REST helpers", () => {
   });
 
   it("sends structured project/topic REST requests", async () => {
-    const req = vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify({ project: { id: "p" }, deleted: "p", id: "t", entries: [] }))));
+    const req = vi.fn().mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ project: { id: "p" }, deleted: "p", id: "t", entries: [] }))));
     vi.stubGlobal("fetch", req);
     await kuloRest.createProject({ commandId: "c1", name: "Kulo", deviceId: "laptop", workspaceDir: "C:\\Kulo", createDirectory: true });
     await kuloRest.listProjectDirectories("remote", "C:\\项目 & 文件");
     await kuloRest.deleteProject("p / 1", true);
     await kuloRest.createTopic("首条", "project-1", { draft: true });
     expect(req.mock.calls[0]![0]).toBe("/api/projects");
-    expect(new URL(req.mock.calls[1]![0], "http://kulo.invalid").searchParams.get("path")).toBe("C:\\项目 & 文件");
+    expect(new URL(req.mock.calls[1]![0],
+      "http://kulo.invalid").searchParams.get("path")).toBe("C:\\项目 & 文件");
     expect(req.mock.calls[2]![0]).toBe("/api/projects/p%20%2F%201");
     expect(JSON.parse(req.mock.calls[2]![1].body)).toEqual({ stopTasks: true });
     expect(JSON.parse(req.mock.calls[3]![1].body)).toEqual({ title: "首条", projectId: "project-1", draft: true });

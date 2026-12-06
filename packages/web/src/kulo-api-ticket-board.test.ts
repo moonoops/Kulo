@@ -23,14 +23,12 @@ class WS {
   onclose?: () => void;
   onmessage?: (e: { data: string }) => void;
   sent: C2H[] = [];
-  constructor(public url: string) { WS.list.push(this); }
-  open() {
+  constructor(public url: string) { WS.list.push(this); } open() {
     this.readyState = 1;
     this.onopen?.();
   }
   rx(...fs: unknown[]) { fs.forEach((f) => this.onmessage?.({ data: JSON.stringify(f) })); }
-  send(d: string) { this.sent.push(JSON.parse(d)); }
-  close() {
+  send(d: string) { this.sent.push(JSON.parse(d)); } close() {
     this.readyState = 3;
     this.onclose?.();
   }
@@ -51,8 +49,7 @@ const msg = (id: number) => ({ id, text: `m${id}`, role: "user" as const });
 const F = (t: string, x: Record<string, unknown>) => ({ type: `hub.${t}`, ...x });
 const snap = (tickets: Card[], ticketRevision?: number, x = {}) => F("snapshot", {
   tickets, ticketRevision, slots, activeTopicId: "root", messages: [], topics: [], envs: [],
-  live: live(), deliveryIdentity: { hubId: "t", principalId: "l" }, ...x,
-});
+  live: live(), deliveryIdentity: { hubId: "t", principalId: "l" }, ...x, });
 const vs = (selectionVersion: number, activeTopicId = "root", x = {}) => snap([], undefined, { topics, supportsPing: true, selectionVersion, activeTopicId, ...x });
 const dlt = (p: number, upsert: Card[], removed: string[] = []) => F("ticket_delta", { previousRevision: p, ticketRevision: p + 1, upsert, removed, slots });
 const ms = (topicId: string, id: number, v?: number) => F("messages", { topicId, messages: [msg(id)], ...(v !== undefined ? { selectionVersion: v } : {}) });

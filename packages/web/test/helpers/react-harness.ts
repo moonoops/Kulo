@@ -26,22 +26,13 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
 }
 
 export function createReactHookHarness(): ReactHookHarness {
-  const h: ReactHookHarness = {
-    cells: [],
-    cursor: 0,
-    mounted: false,
-    idCounter: 0,
-    pendingEffects: [],
-    cleanups: [],
-    contexts: new Map(),
-    beginRender() {
+  const h: ReactHookHarness = { cells: [], cursor: 0, mounted: false, idCounter: 0, pendingEffects: [], cleanups: [],
+    contexts: new Map(), beginRender() {
       h.cursor = 0;
       h.pendingEffects = [];
-    },
-    flushEffects() {
+    }, flushEffects() {
       for (const run of h.pendingEffects.splice(0)) run();
-    },
-    unmount() {
+    }, unmount() {
       for (const cleanup of h.cleanups.splice(0)) cleanup();
       for (const cell of h.cells) {
         if (cell && typeof cell === "object" && "cleanup" in cell && typeof (cell as EffectRecord).cleanup === "function") {
@@ -53,12 +44,10 @@ export function createReactHookHarness(): ReactHookHarness {
       h.mounted = false;
       h.idCounter = 0;
       h.pendingEffects = [];
-    },
-    reset() {
+    }, reset() {
       h.unmount();
       h.contexts.clear();
-    },
-    render<T>(fn: () => T): T {
+    }, render<T>(fn: () => T): T {
       h.beginRender();
       const result = fn();
       h.mounted = true;
@@ -75,10 +64,7 @@ export const flushReactEffects = () => reactHarness.flushEffects();
 export const unmountReactHarness = () => reactHarness.unmount();
 export const renderWithHooks = <T>(fn: () => T): T => reactHarness.render(fn);
 
-export function mockReactModule<T extends typeof import("react")>(
-  actual: T,
-  h: ReactHookHarness = reactHarness,
-): T {
+export function mockReactModule<T extends typeof import("react")>(actual: T, h: ReactHookHarness = reactHarness,): T {
   const scheduleEffect = (effect: () => void | (() => void), deps?: readonly unknown[]) => {
     const idx = h.cursor++;
     const prev = h.cells[idx] as EffectRecord | undefined;
@@ -90,64 +76,55 @@ export function mockReactModule<T extends typeof import("react")>(
       });
     }
   };
-  return {
-    ...actual,
-    useState(initial: unknown) {
+  return { ...actual, useState(initial: unknown) {
       const idx = h.cursor++;
       if (!(idx in h.cells)) h.cells[idx] = typeof initial === "function" ? (initial as () => unknown)() : initial;
       const setState = (next: unknown) => {
         h.cells[idx] = typeof next === "function" ? (next as (prev: unknown) => unknown)(h.cells[idx]) : next;
       };
       return [h.cells[idx], setState];
-    },
-    useReducer(reducer: (s: unknown, a: unknown) => unknown, initialArg: unknown, init?: (arg: unknown) => unknown) {
+    }, useReducer(reducer: (s: unknown, a: unknown) => unknown, initialArg: unknown, init?: (arg: unknown) => unknown) {
       const idx = h.cursor++;
       if (!(idx in h.cells)) h.cells[idx] = init ? init(initialArg) : initialArg;
-      const dispatch = (action: unknown) => { h.cells[idx] = reducer(h.cells[idx], action); };
+      const dispatch = (action: unknown) => {
+        h.cells[idx] = reducer(h.cells[idx], action);
+      };
       return [h.cells[idx], dispatch];
-    },
-    useRef(initial: unknown) {
+    }, useRef(initial: unknown) {
       const idx = h.cursor++;
       if (!(idx in h.cells)) h.cells[idx] = { current: initial };
       return h.cells[idx];
-    },
-    useEffect: scheduleEffect,
-    useLayoutEffect: scheduleEffect,
-    useCallback(fn: unknown, deps?: readonly unknown[]) {
+    }, useEffect: scheduleEffect, useLayoutEffect: scheduleEffect, useCallback(fn: unknown, deps?: readonly unknown[]) {
       const idx = h.cursor++;
       const prev = h.cells[idx] as { fn: unknown; deps?: readonly unknown[] } | undefined;
       if (!prev || depsChanged(prev.deps, deps)) h.cells[idx] = { fn, deps };
       return (h.cells[idx] as { fn: unknown }).fn;
-    },
-    useMemo(factory: () => unknown, deps?: readonly unknown[]) {
+    }, useMemo(factory: () => unknown, deps?: readonly unknown[]) {
       const idx = h.cursor++;
       const prev = h.cells[idx] as { value: unknown; deps?: readonly unknown[] } | undefined;
       if (!prev || depsChanged(prev.deps, deps)) h.cells[idx] = { value: factory(), deps };
       return (h.cells[idx] as { value: unknown }).value;
-    },
-    useContext(context: Context<unknown>) {
+    }, useContext(context: Context<unknown>) {
       if (h.contexts.has(context)) return h.contexts.get(context);
       return (context as unknown as { _currentValue?: unknown })._currentValue;
-    },
-    useSyncExternalStore(_subscribe: unknown, getSnapshot: () => unknown) {
+    }, useSyncExternalStore(_subscribe: unknown, getSnapshot: () => unknown) {
       return getSnapshot();
-    },
-    useId() {
+    }, useId() {
       const idx = h.cursor++;
       if (!(idx in h.cells)) h.cells[idx] = `:r${h.idCounter++}:`;
       return h.cells[idx];
-    },
-  } as T;
+    }, } as T;
 }
 
-export function findElementsWhere<P = Record<string, unknown>>(
-  tree: ReactNode,
-  predicate: (el: ReactElement<P>) => boolean,
+export function findElementsWhere<P = Record<string, unknown>>(tree: ReactNode, predicate: (el: ReactElement<P>) => boolean,
 ): ReactElement<P>[] {
   const results: ReactElement<P>[] = [];
   const visit = (value: ReactNode) => {
     for (const node of Array.isArray(value) ? value : [value]) {
-      if (Array.isArray(node)) { visit(node); continue; }
+      if (Array.isArray(node)) {
+        visit(node);
+        continue;
+      }
       if (!isValidElement<{ children?: ReactNode }>(node)) continue;
       if (predicate(node as ReactElement<P>)) results.push(node as ReactElement<P>);
       visit(node.props.children);
@@ -191,6 +168,13 @@ export function requireButtonByLabel(tree: ReactNode, label: string | RegExp, bu
 export function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
   return { promise, resolve, reject };
+}
+
+export function collectProps<P>(tree: ReactNode, type: unknown): P[] {
+  return findElements<P>(tree, type).map((el) => el.props);
 }

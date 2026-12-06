@@ -16,7 +16,8 @@ const OCT = "application/octet-stream";
 const html: ChatAttachment = { id: "f1", name: "报告.html", kind: "file", mimeType: "text/html", size: 1024, url: "/api/uploads/f1" };
 const mk = (p: Partial<ChatAttachment>): ChatAttachment => ({ ...html, ...p });
 const pdf = mk({ id: "p1", name: "复盘.pdf", mimeType: "application/pdf", size: 4096, url: "/api/uploads/p1" });
-const msg = (role: "assistant" | "user", attachments: ChatAttachment[]) => render(<MessageContent item={{ id: 1, role, text: "ok", attachments }} />);
+const msg = (role: "assistant" | "user", attachments: ChatAttachment[]) =>
+  render(<MessageContent item={{ id: 1, role, text: "ok", attachments }} />);
 const has = (s: string, ...parts: string[]) => parts.forEach((p) => expect(s).toContain(p));
 const lacks = (s: string, ...parts: string[]) => parts.forEach((p) => expect(s).not.toContain(p));
 
@@ -24,7 +25,8 @@ describe("message artifacts", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("renders HTML/Office/binary controls, desktop actions, oversized fallback, and CSP", () => {
-    has(render(<FileMessage asset={html} />), "card--secondary", 'data-kind="html"', "放大预览：报告.html", "在浏览器打开：报告.html", "文件选项：报告.html");
+    has(render(<FileMessage asset={html} />), "card--secondary", 'data-kind="html"', "放大预览：报告.html",
+      "在浏览器打开：报告.html", "文件选项：报告.html");
     for (const [name, mimeType] of [["包.zip", "application/zip"], ["旧.doc", OCT]] as const) {
       const bin = render(<FileMessage asset={mk({ name, mimeType })} />);
       has(bin, `下载文件：${name}`);
@@ -34,8 +36,10 @@ describe("message artifacts", () => {
     const uZip = msg("user", [mk({ id: "z1", name: "包.zip", mimeType: "application/zip" })]);
     has(uZip, "下载文件：包.zip");
     lacks(uZip, "此文件暂不支持内嵌预览");
-    has(render(<UserAttachmentList attachments={[mk({ id: "p2", name: "手册.pdf", mimeType: "application/pdf" })]} />), "预览文件：手册.pdf");
-    has(render(<FileMessage asset={html} defaultExpanded={false} />), 'class="kulo-artifact-inline-stage" hidden=""', "展开预览：报告.html");
+    has(render(<UserAttachmentList attachments={[mk({ id: "p2", name: "手册.pdf", mimeType: "application/pdf" })]} />),
+      "预览文件：手册.pdf");
+    has(render(<FileMessage asset={html} defaultExpanded={false} />), 'class="kulo-artifact-inline-stage" hidden=""',
+      "展开预览：报告.html");
 
     vi.stubGlobal("window", { kuloDesktop: { openFile: vi.fn(), saveFile: vi.fn() } });
     has(render(<FileMessage asset={mk({ name: "方案.zip", mimeType: "application/zip" })} />), "在默认应用打开：方案.zip", "下载文件：方案.zip");
@@ -47,7 +51,8 @@ describe("message artifacts", () => {
     has(huge, "文件超过 15 MB", "在默认应用打开：大图.pptx");
     lacks(huge, "kulo-artifact-inline-stage");
 
-    expect([isHtmlArtifact(mk({ name: "INDEX.HTM", mimeType: "text/html; charset=utf-8" })), isHtmlArtifact(mk({ mimeType: "image/svg+xml" })), isHtmlArtifact(mk({ name: "report.txt" }))]).toEqual([true, false, false]);
+    expect([isHtmlArtifact(mk({ name: "INDEX.HTM", mimeType: "text/html; charset=utf-8" })),
+      isHtmlArtifact(mk({ mimeType: "image/svg+xml" })), isHtmlArtifact(mk({ name: "report.txt" }))]).toEqual([true, false, false]);
     has(HTML_ARTIFACT_CSP, "sandbox allow-scripts allow-forms", "connect-src 'none'");
     expect(HTML_ARTIFACT_CSP).not.toMatch(/allow-same-origin|allow-popups|unsafe-eval/);
     has(htmlArtifactDocument("<html><body>ok</body></html>"), "scrollbar-width:thin");
@@ -92,7 +97,8 @@ describe("FileMessage Modal.Footer quick-instruction composer", () => {
   it("freezes topic snapshot across switches, handles Escape, and preserves draft on archive", async () => {
     const onSend = vi.fn(async () => {});
     const mountAt = (topicId: string, conversationId: number) => dom.mount(
-      <PreviewCommandProvider value={{ topicId, conversationId, connected: true, onSendToTopic: onSend }}><FileMessage asset={pdf} /></PreviewCommandProvider>,
+      <PreviewCommandProvider value={{ topicId, conversationId, connected: true,
+        onSendToTopic: onSend }}><FileMessage asset={pdf} /></PreviewCommandProvider>,
     );
     await mountAt("topic-a", 101);
     await dom.press(dom.named("放大预览：复盘.pdf"));
@@ -100,22 +106,26 @@ describe("FileMessage Modal.Footer quick-instruction composer", () => {
     await dom.press(dom.named("发指令…"));
     await setText("提炼风险点");
     await dom.press(dom.named("发送"));
-    expect(onSend).toHaveBeenCalledExactlyOnceWith({ targetKind: "file", topicId: "topic-a", conversationId: 101, fileLabel: "复盘.pdf" }, "提炼风险点");
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ targetKind: "file", topicId: "topic-a", conversationId: 101,
+      fileLabel: "复盘.pdf" }, "提炼风险点");
 
     await dom.cleanup();
     await dom.mount(<FileMessage asset={pdf} topicId="topic-a" conversationId={101} onSendToTopic={vi.fn(async () => {})} />);
     await open();
-    const esc = Object.assign(new dom.window!.Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape", keyCode: 27 });
+    const esc = Object.assign(new dom.window!.Event("keydown", { bubbles: true, cancelable: true }),
+      { key: "Escape", keyCode: 27 });
     await act(async () => {
       dom.document!.dispatchEvent(esc);
     });
-    expect([esc.defaultPrevented, dom.document!.querySelector("textarea"), Boolean(dom.document!.querySelector(".kulo-artifact-large-stage"))]).toEqual([true, null, true]);
+    expect([esc.defaultPrevented, dom.document!.querySelector("textarea"),
+      Boolean(dom.document!.querySelector(".kulo-artifact-large-stage"))]).toEqual([true, null, true]);
 
     await dom.cleanup();
     const onSend2 = vi.fn(async () => {});
     let topics: TopicSummary[] = [{ id: "topic-a", title: "A", conversationId: 101, createdAt: 1, updatedAt: 1 }];
     const mountArchived = () => dom.mount(
-      <FileMessage asset={pdf} topicId="topic-a" conversationId={101} connected onSendToTopic={onSend2} getUnavailableReason={(t) => getFrozenTargetUnavailableReason(t, { connected: true, topics })} />,
+      <FileMessage asset={pdf} topicId="topic-a" conversationId={101} connected onSendToTopic={onSend2} getUnavailableReason={(t) =>
+        getFrozenTargetUnavailableReason(t, { connected: true, topics })} />,
     );
     await mountArchived();
     await open();
@@ -123,6 +133,7 @@ describe("FileMessage Modal.Footer quick-instruction composer", () => {
     topics = [{ id: "topic-a", title: "A", conversationId: 101, archived: true, createdAt: 1, updatedAt: 2 }];
     await mountArchived();
     await dom.press(dom.named("发送"));
-    expect([onSend2.mock.calls.length, (dom.document!.querySelector("textarea") as HTMLTextAreaElement).value, dom.document!.querySelector('[role="alert"]')?.textContent?.includes("归档")]).toEqual([0, "保留草稿", true]);
+    expect([onSend2.mock.calls.length, (dom.document!.querySelector("textarea") as HTMLTextAreaElement).value,
+      dom.document!.querySelector('[role="alert"]')?.textContent?.includes("归档")]).toEqual([0, "保留草稿", true]);
   });
 });

@@ -70,11 +70,14 @@ describe("@kulo/edge-core", () => {
     const cd = E.utf8Encode("kulo.core-test.v1\0ch");
     const sc = { keyId: dev.keyId, env: "production", platform: "ios", bundleId: "io.kulo.app", clientData: cd } as const;
     const att = F.buildAppleAttestation(auth, dev, { env: "production", bundleId: "io.kulo.app", clientData: cd });
-    const v = await E.verifyCoreAppAttestAttestation({ ...sc, attestationObject: att }, { teamId: F.TEST_TEAM, now: NOW, trustedRoots: [auth.root] });
+    const v = await E.verifyCoreAppAttestAttestation({ ...sc, attestationObject: att },
+      { teamId: F.TEST_TEAM, now: NOW, trustedRoots: [auth.root] });
     const rec = { ...v, lastSignCount: 0, grantGeneration: 1 };
-    const asrt = (count: number, raw?: boolean) => F.buildAppleAssertion(dev, { bundleId: "io.kulo.app", clientData: cd, count, raw });
+    const asrt = (count: number, raw?: boolean) =>
+      F.buildAppleAssertion(dev, { bundleId: "io.kulo.app", clientData: cd, count, raw });
     expect(await E.verifyCoreAppAttestAssertion({ ...sc, assertion: asrt(1) }, rec, { teamId: F.TEST_TEAM })).toBe(1);
-    expect(await E.verifyCoreAppAttestAssertion({ ...sc, assertion: asrt(2, true) }, { ...rec, lastSignCount: 1 }, { teamId: F.TEST_TEAM })).toBe(2);
+    expect(await E.verifyCoreAppAttestAssertion({ ...sc, assertion: asrt(2, true) }, { ...rec, lastSignCount: 1 },
+      { teamId: F.TEST_TEAM })).toBe(2);
 
     const k1 = randomBytes(32).toString("base64url");
     const spy = vi.spyOn(crypto.subtle, "importKey");
@@ -94,6 +97,7 @@ describe("@kulo/edge-core", () => {
   });
 
   it("keeps @kulo/edge-core Apache-2.0, zero-dep, and Worker-pure", () => {
-    expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."), { allowEdgeCore: false, minFiles: 7 }).violations).toEqual([]);
+    expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."),
+      { allowEdgeCore: false, minFiles: 7 }).violations).toEqual([]);
   });
 });

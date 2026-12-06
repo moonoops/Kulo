@@ -1,8 +1,7 @@
 import { createRequire } from "node:module";
 import { crc32, deflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  BlobUrlRegistry, detectSafeRasterMime, MAX_ENTRY_UNCOMPRESSED_BYTES, OfficeArchive, OfficePreviewError,
+import { BlobUrlRegistry, detectSafeRasterMime, MAX_ENTRY_UNCOMPRESSED_BYTES, OfficeArchive, OfficePreviewError,
   parseOfficeXml, parseRelationships, resolveOpcTarget, safeOfficeExternalUrl, xmlAttr, xmlEffectiveChildren, xmlLocalName,
 } from "../src/features/chat/office-archive";
 import { MAX_DOCX_BLOCKS, parseDocxArchive } from "../src/features/chat/docx-preview";
@@ -46,21 +45,11 @@ function zipOf(entries: readonly ZipEntry[]): Uint8Array {
     const data = m === 8 ? new Uint8Array(deflateRawSync(raw)) : raw;
     const [crc, fl, d] = [crc32(raw) >>> 0, (opts?.fl ?? 0) | (opts?.dd ? 8 : 0), opts?.decl ?? raw.byteLength];
     const [zC, zL, zD] = opts?.dd ? [0, 0, 0] : [crc, data.byteLength, d];
-    const lh = put(
-      30,
-      [[0, 0x04034b50], [14, zC], [18, zL], [22, zD]],
-      [[4, 20], [6, fl], [8, m], [26, nm.byteLength]],
-      nm,
+    const lh = put(30, [[0, 0x04034b50], [14, zC], [18, zL], [22, zD]], [[4, 20], [6, fl], [8, m], [26, nm.byteLength]], nm,
     );
-    const dd = opts?.dd
-      ? put(16, [[0, 0x08074b50], [4, crc], [8, data.byteLength], [12, d]], [])
-      : new Uint8Array(0);
-    cds.push(put(
-      46,
-      [[0, 0x02014b50], [16, crc], [20, data.byteLength], [24, d], [42, off]],
-      [[4, 20], [6, 20], [8, fl], [10, m], [28, nm.byteLength]],
-      nm,
-    ));
+    const dd = opts?.dd ? put(16, [[0, 0x08074b50], [4, crc], [8, data.byteLength], [12, d]], []) : new Uint8Array(0);
+    cds.push(put(46, [[0, 0x02014b50], [16, crc], [20, data.byteLength], [24, d], [42, off]],
+      [[4, 20], [6, 20], [8, fl], [10, m], [28, nm.byteLength]], nm,));
     locals.push(lh, data, dd);
     off += lh.byteLength + data.byteLength + dd.byteLength;
   }
@@ -112,10 +101,8 @@ describe("OfficeArchive security & XML/OPC helpers", () => {
       [() => OfficeArchive.open(Uint8Array.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])), "encrypted_or_legacy", false],
       [() => open([["a.xml", "x", { fl: 1 }]]), "encrypted_or_legacy"],
       [() => OfficeArchive.open(enc.encode("not zip")), "invalid_format"],
-      [() => open([["../e.xml", "<x/>", { m: 0 }]]), "invalid_format"],
-      [() => OfficeArchive.open(ov), "zip_limit"],
-      [() => OfficeArchive.open(z64), "zip_limit"],
-    ];
+      [() => open([["../e.xml", "<x/>", { m: 0 }]]), "invalid_format"], [() => OfficeArchive.open(ov), "zip_limit"],
+      [() => OfficeArchive.open(z64), "zip_limit"],];
     for (const [fn, code, retry] of bads) expectCode(fn, code, retry);
 
     const bomb = zipOf([["s.xml", new Uint8Array(MAX_ENTRY_UNCOMPRESSED_BYTES + 2 * 1024 * 1024), { decl: 0 }]]);
@@ -130,8 +117,7 @@ describe("OfficeArchive security & XML/OPC helpers", () => {
     const shapes = xmlEffectiveChildren(parseOfficeXml(enc.encode(mc), dom).documentElement, "sp");
     expect([shapes.length, xmlLocalName(shapes[0]!), xmlAttr(shapes[0]!, "id")]).toEqual([1, "sp", "c1"]);
 
-    const opc: [string, string, string | undefined, string?][] = [
-      ["ppt/slides/s1.xml", "../media/a.png", "ppt/media/a.png"],
+    const opc: [string, string, string | undefined, string?][] = [["ppt/slides/s1.xml", "../media/a.png", "ppt/media/a.png"],
       ["xl/workbook.xml", "/xl/worksheets/s1.xml", "xl/worksheets/s1.xml"],
       ["xl/workbook.xml", "worksheets/s1.xml", "xl/worksheets/s1.xml"],
       ["ppt/slides/s1.xml", "../../../etc/passwd", undefined],
@@ -140,8 +126,7 @@ describe("OfficeArchive security & XML/OPC helpers", () => {
     ];
     for (const [b, t, exp, m] of opc) expect(resolveOpcTarget(b, t, m)).toBe(exp);
 
-    const rXml = rels(
-      ["r1", "img", "media/a.png"],
+    const rXml = rels(["r1", "img", "media/a.png"],
       ["r2", "hl", "https://e.com/r", "External"],
       ["r3", "hl", "javascript:alert(1)", "External"],
     );

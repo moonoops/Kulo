@@ -20,8 +20,7 @@ vi.mock("./features/chat/voice-recorder", () => ({
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 const enter = (x: { keyCode?: number; isComposing?: boolean } = {}) => ({
   key: "Enter", keyCode: x.keyCode ?? 13, nativeEvent: { isComposing: !!x.isComposing }, preventDefault: vi.fn(),
-  currentTarget: { value: "", selectionStart: 0, selectionEnd: 0, setSelectionRange: vi.fn() },
-});
+  currentTarget: { value: "", selectionStart: 0, selectionEnd: 0, setSelectionRange: vi.fn() }, });
 let rafs: FrameRequestCallback[] = [];
 const flushRaf = () => rafs.splice(0).forEach((cb) => cb(0));
 const setOverlay = (open: boolean) => vi.stubGlobal("document", { querySelectorAll: () => (open ? [{ closest: () => null }] : []) });
@@ -41,8 +40,7 @@ function renderC(opts: Partial<ComponentProps<typeof KuloComposer>> = {}) {
   const [onConfigure, onSubmit, onDraftTextChange] = [vi.fn(), vi.fn(), vi.fn()];
   const tree = renderWithHooks(() => KuloComposer({
     draftText: "", attachments: [], onEnqueueFiles: vi.fn(), onRemoveAttachment: vi.fn(),
-    connected: true, onConfigure, onSubmit, onDraftTextChange, ...opts,
-  }));
+    connected: true, onConfigure, onSubmit, onDraftTextChange, ...opts, }));
   return { tree, ta: findElements<ComponentProps<typeof TextArea>>(tree, TextArea)[0]!, onConfigure, onSubmit, onDraftTextChange };
 }
 

@@ -28,8 +28,9 @@ function mount<Args extends unknown[]>(render: (...args: Args) => ReactNode) {
   const rerender = (...args: Args) => {
     hookState.current = h;
     h.beginRender();
-    try { return render(...args); }
-    finally {
+    try {
+      return render(...args);
+    } finally {
       hookState.current = undefined;
       h.flushEffects();
     }
@@ -66,9 +67,7 @@ function start(initial: Response, p2pInitial?: Response) {
   let rev = 0;
   const page = mount(() => ApnsPushSection({ refreshRevision: rev }));
   page();
-  return {
-    fetch: pushFetch, p2pFetch, page,
-    refreshFromParent: () => {
+  return { fetch: pushFetch, p2pFetch, page, refreshFromParent: () => {
       rev++;
       page();
     },
@@ -156,7 +155,9 @@ describe("Kulo Official Service push settings", () => {
     const ownerDocument: { body: object; activeElement: object } = { body, activeElement: body };
     const attach = (label: string) => {
       const ref = toggle(page(), label).inputRef as { current: HTMLInputElement | null };
-      const focus = vi.fn(() => { ownerDocument.activeElement = input; });
+      const focus = vi.fn(() => {
+        ownerDocument.activeElement = input;
+      });
       const input = { focus, disabled: false, isConnected: true, ownerDocument } as unknown as HTMLInputElement;
       ref.current = input;
       return { focus, input };

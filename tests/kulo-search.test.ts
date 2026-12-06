@@ -22,10 +22,8 @@ import { HUB_TEST_ADMIN_TOKEN as ADMIN } from "./helpers/hub-auth.js";
 import { createHubFixture, sendAndWait, textTurn, toolTurn, waitForTopicSettled } from "./helpers/hub-harness.js";
 import { autoCleanup, createDeferred, registerCleanup, stubEnv, useTempDir } from "./helpers/temp-env.js";
 
-const real = vi.hoisted(() => ({
-  run: undefined as unknown as typeof runAd,
-  fetchPage: undefined as unknown as typeof fetchAd,
-}));
+const real = vi.hoisted(() => ({ run: undefined as unknown as typeof runAd,
+  fetchPage: undefined as unknown as typeof fetchAd, }));
 vi.mock("../packages/hub/src/search-adapters.js", async (o) => {
   const actual = await o<typeof import("../packages/hub/src/search-adapters.js")>();
   real.run = actual.runSearchAdapter;
@@ -33,9 +31,7 @@ vi.mock("../packages/hub/src/search-adapters.js", async (o) => {
   return { ...actual, runSearchAdapter: vi.fn(), fetchSearchPageAdapter: vi.fn() };
 });
 vi.mock("../packages/hub/src/web-content.js", async (o) => ({
-  ...await o<typeof import("../packages/hub/src/web-content.js")>(),
-  fetchWebPage: vi.fn(),
-}));
+  ...await o<typeof import("../packages/hub/src/web-content.js")>(), fetchWebPage: vi.fn(), }));
 
 const NODE = "search-http-worker-token";
 const KA = "tvly-key-primary";
@@ -56,12 +52,10 @@ const tav = (name = "T1", x: Partial<SearchPlanInput> = {}): SearchPlanInput => 
 const upErr = (failure: SearchFailure) => Object.assign(new Error(`Echo ${KA}`), { failure });
 const ed = (p: SearchPlanView, x: Partial<SearchPlanInput> = {}): SearchPlanInput => ({
   id: p.id, expectedRevision: p.revision, name: p.name, adapter: p.adapter,
-  enabled: p.enabled, ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}), ...x,
-});
+  enabled: p.enabled, ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}), ...x, });
 const mkP = (adapter: SearchPlanView["adapter"], baseUrl?: string): SearchPlanView => ({
   id: "s1", name: "S", adapter, enabled: true, hasCredential: false,
-  revision: 1, status: "unverified", createdAt: 1, updatedAt: 1, ...(baseUrl ? { baseUrl } : {}),
-});
+  revision: 1, status: "unverified", createdAt: 1, updatedAt: 1, ...(baseUrl ? { baseUrl } : {}), });
 const rej = (p: Promise<unknown>, m: object) => expect(p).rejects.toMatchObject(m);
 const models = createModels();
 models.setProvider(fauxProvider({ provider: "sp", models: [{ id: "m" }] }).provider);
@@ -69,8 +63,7 @@ models.setProvider(fauxProvider({ provider: "sp", models: [{ id: "m" }] }).provi
 beforeEach(() => {
   const ex = fs.existsSync;
   vi.spyOn(fs, "existsSync").mockImplementation((f) => (path.basename(String(f)) === ".env" ? false : ex(f)));
-  stubEnv({
-    KULO_SEARCH_API_KEY: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
+  stubEnv({ KULO_SEARCH_API_KEY: "", KULO_MODEL: "", KULO_DEFAULT_PROVIDER: "",
     KULO_API_KEY: "", OPENAI_API_KEY: "", KULO_HINDSIGHT_API_KEY: "",
   });
   runM.mockReset().mockResolvedValue({ sources: [SRC] });
@@ -79,8 +72,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-async function svc(opts: {
-  dir?: string; sqlite?: boolean; attemptTimeoutMs?: number; timeoutMs?: number;
+async function svc(opts: { dir?: string; sqlite?: boolean; attemptTimeoutMs?: number; timeoutMs?: number;
   preservePreset?: boolean; initialize?: boolean; fetch?: typeof fetch; pageFetch?: typeof fetch;
   migrateNativePlan?: (p: { providerId: string; modelId: string; enabled: boolean }) => Promise<void | boolean>;
 } = {}) {
@@ -100,8 +92,7 @@ async function svc(opts: {
   return { dir, harness, credentials, service, close };
 }
 
-type Seed = {
-  id: string; adapter: "tavily" | "brave" | "duckduckgo" | "native";
+type Seed = { id: string; adapter: "tavily" | "brave" | "duckduckgo" | "native";
   baseUrl?: string; apiKey?: string; providerId?: string; modelId?: string; enabled?: boolean; tv?: number;
 };
 async function runLegacy(seeds: Seed | Seed[], opts: Parameters<typeof svc>[0] = {}) {
@@ -112,13 +103,11 @@ async function runLegacy(seeds: Seed | Seed[], opts: Parameters<typeof svc>[0] =
     if (ref) await f.credentials.modify(ref, async () => makeApiKeyCred(s.apiKey!, { KULO_API_KEY_ORIGIN: origin! }));
     await f.harness.commit(async (tx) => {
       const d = await tx.doc(KuloSearchDoc);
-      d.plans[s.id] = {
-        id: s.id, name: s.id, adapter: s.adapter, enabled: s.enabled ?? true,
+      d.plans[s.id] = { id: s.id, name: s.id, adapter: s.adapter, enabled: s.enabled ?? true,
         revision: 7, status: "ready", createdAt: 1, updatedAt: 1,
         ...(s.baseUrl ? { baseUrl: s.baseUrl } : {}), ...(s.providerId ? { providerId: s.providerId } : {}),
         ...(s.modelId ? { modelId: s.modelId } : {}), ...(ref ? { credentialRef: ref } : {}),
-        ...(origin ? { credentialOrigin: origin } : {}), ...(s.tv ? { transportVersion: s.tv } : {}),
-      };
+        ...(origin ? { credentialOrigin: origin } : {}), ...(s.tv ? { transportVersion: s.tv } : {}), };
       d.order.push(s.id);
       d.revision++;
       d.legacyImported = true;
@@ -129,10 +118,8 @@ async function runLegacy(seeds: Seed | Seed[], opts: Parameters<typeof svc>[0] =
 }
 
 async function httpHub(stateDir?: string, opts: { keepPreset?: boolean; customProviders?: CustomProviderConfig[] } = {}) {
-  const f = await createHubFixture({
-    prefix: "kulo-s-http-", http: true,
-    scripted: { provider: "openai", models: [{ id: "main-m" }, { id: "search-m" }] },
-    config: {
+  const f = await createHubFixture({ prefix: "kulo-s-http-", http: true,
+    scripted: { provider: "openai", models: [{ id: "main-m" }, { id: "search-m" }] }, config: {
       ...(stateDir ? { stateDir } : {}), envTokens: { node: NODE }, workerEnvIds: ["node"], enableLocalEnv: false,
       model: { defaultProvider: "openai", defaultModel: "main-m", apiKey: "", ...(opts.customProviders ? { customProviders: opts.customProviders } : {}) },
     },
@@ -162,11 +149,9 @@ describe("search management HTTP & Hub integration", () => {
     expect(runM.mock.calls[0]![0]).toMatchObject({ plan: { adapter: "exa" }, apiKey: undefined });
     expect((await f.delP<SearchSnapshot>(preset)).data.plans).toEqual([]);
 
-    const routes: Array<[string, string, unknown?]> = [
-      ["GET", API_S], ["POST", PLANS_URL, { name: "T", adapter: "tavily" }],
+    const routes: Array<[string, string, unknown?]> = [["GET", API_S], ["POST", PLANS_URL, { name: "T", adapter: "tavily" }],
       ["PATCH", `${API_S}/order`, { ids: [], expectedRevision: 0 }],
-      ["DELETE", `${PLANS_URL}/m?expectedRevision=1`], ["POST", `${PLANS_URL}/m/test`, { expectedRevision: 1 }],
-    ];
+      ["DELETE", `${PLANS_URL}/m?expectedRevision=1`], ["POST", `${PLANS_URL}/m/test`, { expectedRevision: 1 }],];
     for (const token of [null, NODE]) {
       for (const [m, r, body] of routes) expect((await api.request(m, r, { body, token })).status).toBe(401);
     }
@@ -204,15 +189,11 @@ describe("search management HTTP & Hub integration", () => {
 
     runM.mockReset().mockImplementation(async ({ plan }) => ({ sources: plan.id === p1.id ? [] : [SRC] }));
     expect(await f.hub.search.search({ query: "d" })).toMatchObject({
-      planId: p2.id, attempts: [{ planId: p1.id, failure: { kind: "no_results" } }, {}],
-    });
+      planId: p2.id, attempts: [{ planId: p1.id, failure: { kind: "no_results" } }, {}], });
 
     const dis = await f.add(ed(p1, { enabled: false }));
-    expect([
-      (await api.post(PLANS_URL, ed(p1, { name: "s" }))).status,
-      (await f.delP(p1)).status,
-      (await f.ordP(dis.plans.map((p) => p.id), all.revision)).status,
-    ]).toEqual([409, 409, 409]);
+    expect([(await api.post(PLANS_URL, ed(p1, { name: "s" }))).status, (await f.delP(p1)).status,
+      (await f.ordP(dis.plans.map((p) => p.id), all.revision)).status,]).toEqual([409, 409, 409]);
     for (const ids of [[p1.id], [p1.id, p1.id], [p1.id, "x"]]) expect((await f.ordP(ids, dis.revision)).status).toBe(400);
     const badPlans = [
       { secret: KA }, { enabled: "true" }, { apiKey: 1 }, { baseUrl: "https://u:p@e.com" },
@@ -230,15 +211,12 @@ describe("search management HTTP & Hub integration", () => {
     const p1Cur = reo.data.plans.find((p) => p.id === p1.id)!;
     const mp = (await f.add(ed(p1Cur, { enabled: true, baseUrl: "https://search.example.com" }))).plans.find((p) => p.id === p1.id)!;
     expect([mp.hasCredential, mp.status, (await f.testP(mp)).status]).toEqual([false, "needs_auth", 409]);
-    expect([
-      fs.existsSync(path.join(f.stateDir, "credentials.json")),
-      fs.readFileSync(path.join(f.stateDir, "connection-vault.json"), "utf8").includes(KA),
-    ]).toEqual([false, false]);
+    expect([fs.existsSync(path.join(f.stateDir, "credentials.json")),
+      fs.readFileSync(path.join(f.stateDir, "connection-vault.json"), "utf8").includes(KA),]).toEqual([false, false]);
     await f.close();
 
     const g = await httpHub(f.stateDir, { keepPreset: true });
-    expect([
-      (await g.api.get<SearchSnapshot>(API_S)).data.plans.map((p) => p.id),
+    expect([(await g.api.get<SearchSnapshot>(API_S)).data.plans.map((p) => p.id),
       g.hub.getSettingsView().blocks.model.value.defaultModel,
     ]).toEqual([order, "main-m"]);
     for (const n of fs.readdirSync(f.stateDir).filter((x) => x.startsWith("kulo.sqlite"))) {
@@ -752,7 +730,9 @@ describe("citations, web_search tool & evidence history", () => {
       upstreamCode: "invalid_api_key", requestId: "r1", retryable: false,
     };
     const at = [{ planId: "a1", name: "T1", error: fl.message, failure: fl }];
-    const fn = vi.fn(async () => { throw new SearchError(502, "search_all_failed", fl.message, fl, at); });
+    const fn = vi.fn(async () => {
+      throw new SearchError(502, "search_all_failed", fl.message, fl, at);
+    });
     const er = await createWebSearchTool(() => ({ search: fn }) as unknown as KuloSearch)
       .execute({ query: "d" }, {} as ToolExecutionApi, BG);
     expect([er.isError, str(er).includes("apiKey")]).toEqual([true, false]);

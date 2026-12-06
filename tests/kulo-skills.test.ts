@@ -60,8 +60,7 @@ function writeSkill(parent: string, name = "sample", body = "Original.", extra =
 }
 
 let cmdSeq = 0;
-async function skFx(opts: {
-  sqlite?: boolean; dir?: string; models?: ReturnType<typeof createModels>;
+async function skFx(opts: { sqlite?: boolean; dir?: string; models?: ReturnType<typeof createModels>;
   ext?: ReturnType<typeof createSkillToolsExtension>; resolveLocalSource?: KuloSkillsOptions["resolveLocalSource"];
 } = {}) {
   const dir = opts.dir ?? useTempDir("kulo-skills-");
@@ -131,48 +130,36 @@ function vEnv(win = false) {
   };
   const recClose = (t: string) => async (c?: { abortSignal?: AbortSignal }) =>
     void closes.push({ path: t, aborted: c?.abortSignal?.aborted ?? false });
-  const env = {
-    id: "remote-node", cwd: root,
-    absolutePath: async (v: string) => ok(abs(v)),
-    joinPath: async (parts: string[]) => ok(ps.join(...parts)),
-    canonicalPath: async (v: string) => {
+  const env = { id: "remote-node", cwd: root, absolutePath: async (v: string) => ok(abs(v)),
+    joinPath: async (parts: string[]) => ok(ps.join(...parts)), canonicalPath: async (v: string) => {
       const r = abs(v);
       const hit = [...links].find(([a]) => r === a || r.startsWith(`${a}${ps.sep}`));
       return ok(hit ? `${hit[1]}${r.slice(hit[0].length)}` : r);
-    },
-    fileInfo: async (v: string) => {
-      try { return ok(info(v)); } catch (error) { return { ok: false as const, error: error as FileError }; }
-    },
-    openBinaryReader: async (v: string, o?: { noFollow?: boolean }) => {
+    }, fileInfo: async (v: string) => {
+      try {
+        return ok(info(v));
+      } catch (error) {
+        return { ok: false as const, error: error as FileError };
+      } }, openBinaryReader: async (v: string, o?: { noFollow?: boolean }) => {
       const t = abs(v);
       opens.push({ path: t, noFollow: o?.noFollow });
-      return ok({
-        info: async () => ok(info(t)),
-        read: async (offset, length) => {
+      return ok({ info: async () => ok(info(t)), read: async (offset, length) => {
           reads.push({ path: t, offset, length });
           onRead?.();
           return ok(empty ? new Uint8Array() : ents.get(t)!.bytes.subarray(offset, offset + length));
-        },
-        close: recClose(t),
-      } as BinaryReader);
-    },
-    openDirReader: async (v: string) => {
+        }, close: recClose(t), } as BinaryReader);
+    }, openDirReader: async (v: string) => {
       const t = abs(v);
       listed.push(t);
       const kids = [...ents.keys()].filter((k) => k !== t && ps.dirname(k) === t).sort();
       let off = 0;
-      return ok({
-        next: async (n) => {
+      return ok({ next: async (n) => {
           const b = kids.slice(off, off + n);
           off += b.length;
           return ok({ entries: b.map(info), done: off >= kids.length });
-        },
-        close: recClose(t),
-      } as DirReader);
-    },
-  } as unknown as ExecutionEnv;
-  return {
-    env, root, ps, p: (rel: string) => ps.join(root, rel), ents, links, fails, opens, reads, closes, listed,
+        }, close: recClose(t), } as DirReader);
+    }, } as unknown as ExecutionEnv;
+  return { env, root, ps, p: (rel: string) => ps.join(root, rel), ents, links, fails, opens, reads, closes, listed,
     addDir, addFile, addJson, link, onRead: (fn: () => void) => (onRead = fn), setEmpty: () => (empty = true),
   };
 }
@@ -181,23 +168,19 @@ function stageFx(platform: "darwin" | "win32" = "darwin") {
   const dir = useTempDir("kulo-sk-env-");
   const v = vEnv(platform === "win32");
   const scratchRoot = platform === "win32" ? "C:\\Kulo\\scratch" : "/remote/scratch";
-  const project: ProjectRecord = {
-    id: "p1", name: "示例", deviceId: "remote-node", workspaceDir: v.root, directoryId: "d1",
+  const project: ProjectRecord = { id: "p1", name: "示例", deviceId: "remote-node", workspaceDir: v.root, directoryId: "d1",
     revision: 4, grantRevision: 6, notes: "", platform, scratchRoot, createdAt: 1, updatedAt: 1,
   };
   v.addFile(`${SD}/${SK}`, "---\nname: r-demo\ndescription: r\n---\nData.");
   v.addFile(`${SD}/references/details.md`, "remote ref");
   let pending = false;
   const desc = makeEnvDescriptor({ id: "remote-node", name: "R", platform, rootDir: "/rk", capabilities: ["worker-isolation"] });
-  const manager = {
-    getEnvDescriptor: vi.fn(() => desc), createWorkerExecutionEnv: vi.fn(() => v.env),
-    releaseWorkerExecutionEnv: vi.fn(async () => ({ cleanupPending: pending })),
-  };
+  const manager = { getEnvDescriptor: vi.fn(() => desc), createWorkerExecutionEnv: vi.fn(() => v.env),
+    releaseWorkerExecutionEnv: vi.fn(async () => ({ cleanupPending: pending })), };
   const projects = { ensureAuthorized: vi.fn(async () => ({ ...project })), get: vi.fn(async () => ({ ...project })) };
   const opts = { stateDir: dir, projects: projects as unknown as KuloProjects, envManager: manager as unknown as EnvManager };
   const stDirs = () => (fs.existsSync(jp(dir, "skill-source-staging")) ? fs.readdirSync(jp(dir, "skill-source-staging")) : []);
-  return {
-    ...v, dir, scratchRoot, project, manager, projects, stDirs,
+  return { ...v, dir, scratchRoot, project, manager, projects, stDirs,
     stage: (s = `project://p1/${SD}`) => stageProjectSkillSource(opts, s), setPending: () => (pending = true),
   };
 }
@@ -234,8 +217,7 @@ function gitRepo(sub = false) {
     `fs.appendFileSync(${str(log)},JSON.stringify({args:a,home:process.env.HOME})+'\\n');`,
     `const i=a.findIndex(x=>x===${str(GIT_URL)}||x==='https://github.com/kulo-fixture/repository.git');`,
     `if(a.includes('clone')&&i>=0)a[i]=${str(repo)};`,
-    `process.exit(cp.spawnSync(${str(realGit)},a,{env:process.env,stdio:'inherit'}).status??1);`,
-  ].join("\n"));
+    `process.exit(cp.spawnSync(${str(realGit)},a,{env:process.env,stdio:'inherit'}).status??1);`,].join("\n"));
   return { root, stage, repo, sha, bin, log };
 }
 
@@ -265,8 +247,7 @@ describe("managed skills, presets & direct HTTP", () => {
     const comp = await cat("worker", COMP_ALL);
     expect(comp).toEqual(expect.arrayContaining([BA, DA, IH]));
     for (const h of ["image-generation", "video-generation", "android-automation", "hindsight-knowledge"]) expect(comp).not.toContain(h);
-    const refs = [
-      [BA, SK, "kulo_browser"], [DA, "references/macos.md", "Accessibility (AX)"],
+    const refs = [[BA, SK, "kulo_browser"], [DA, "references/macos.md", "Accessibility (AX)"],
       [DA, "references/linux.md", "AT-SPI"], [DA, "references/windows.md", "UI Automation"], [DA, "PROVENANCE.json", "agent-desktop"],
     ] as const;
     for (const [id, file, txt] of refs) expect(await rd(id, file, "worker", undefined, COMP_ALL)).toContain(txt);
@@ -277,8 +258,7 @@ describe("managed skills, presets & direct HTTP", () => {
       ["worker", rtOf({ mediaKinds: ["video"] }), "video-generation", ""],
       ["worker", andRt, "android-automation", "android_screen"],
       ["settings", rtOf({ customizationEnabled: true }), "kulo-ui-customization", "HeroUI v3"],
-      ["worker", rtOf({ memoryKnowledgeEnabled: true }), "hindsight-knowledge", "hindsight_get_page_tree"],
-    ];
+      ["worker", rtOf({ memoryKnowledgeEnabled: true }), "hindsight-knowledge", "hindsight_get_page_tree"],];
     for (const [aud, rt, id, txt] of gates) {
       expect(await cat(aud === "settings" ? "chat" : aud, rt)).toContain(id);
       if (txt) expect(await rd(id, SK, aud, undefined, rt)).toContain(txt);
@@ -287,14 +267,11 @@ describe("managed skills, presets & direct HTTP", () => {
 
     const ver = (await sk.describe(DA, "worker", undefined, COMP_ALL)).version;
     const exec = vi.fn();
-    const deniedOps = [
-      rd(DA, SK, "worker", ver, EMPTY_RT), sk.describe(DA, "worker", ver, EMPTY_RT),
-      sk.resources(DA, "worker", ver, EMPTY_RT), sk.readBytes(DA, SK, "worker", ver),
-      materializeSkill({
+    const deniedOps = [rd(DA, SK, "worker", ver, EMPTY_RT), sk.describe(DA, "worker", ver, EMPTY_RT),
+      sk.resources(DA, "worker", ver, EMPTY_RT), sk.readBytes(DA, SK, "worker", ver), materializeSkill({
         get: () => sk, audience: () => "worker", runtimeContext: async () => EMPTY_RT,
         executionScope: async () => ({ scratchDir: "/s", assertActive: async () => {} }),
-      }, { id: DA, version: ver }, { env: { exec } } as never, BG),
-    ];
+      }, { id: DA, version: ver }, { env: { exec } } as never, BG),];
     for (const op of deniedOps) await rejC(op, "skill_context_denied");
     expect(exec).not.toHaveBeenCalled();
 
@@ -303,8 +280,7 @@ describe("managed skills, presets & direct HTTP", () => {
 
     await mg("disable", { id: IH });
     await rejS(sk.read(IH), 403);
-    const baseRec = {
-      description: "o", source: "builtin" as const, version: "0".repeat(64), enabled: true,
+    const baseRec = { description: "o", source: "builtin" as const, version: "0".repeat(64), enabled: true,
       audiences: ["worker" as const], dependencies: [], diagnostics: [], createdAt: 1, updatedAt: 1,
     };
     await f.harness.commit(async (tx) => {
@@ -361,8 +337,7 @@ describe("managed skills, presets & direct HTTP", () => {
     const badLocal: Array<[() => void, string, object]> = [
       [() => fs.symlinkSync(f.stateDir, jp(bad, "ln")), "ln", { code: INV }],
       [() => writeFile(jp(bad, ".env"), "A=1"), ".env", { code: INV }],
-      [() => writeFile(jp(bad, "b.bin"), Buffer.alloc(4 * 1024 * 1024 + 1)), "b.bin", { status: 413 }],
-    ];
+      [() => writeFile(jp(bad, "b.bin"), Buffer.alloc(4 * 1024 * 1024 + 1)), "b.bin", { status: 413 }],];
     for (const [prep, clean, err] of badLocal) {
       prep();
       await rej(mg("import", { source: bad }), err);
@@ -371,29 +346,23 @@ describe("managed skills, presets & direct HTTP", () => {
     for (const source of ["https://u:p@e.com/r", "git:file:///tmp/x"]) await rejS(mg("import", { source }), 400);
     const rv = (await sk.snapshot()).revision;
     const race = await Promise.allSettled([
-      mg("disable", { id: "genui-cards", expectedRevision: rv }), mg("disable", { id: IH, expectedRevision: rv }),
-    ]);
+      mg("disable", { id: "genui-cards", expectedRevision: rv }), mg("disable", { id: IH, expectedRevision: rv }),]);
     expect(race.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "skill_revision_conflict" } });
 
     await f.close();
     let dispCnt = 0;
     let body = "---\nname: ps\ndescription: P\n---\nV1.";
-    const f2 = await skFx({
-      dir: f.dir,
-      resolveLocalSource: async () => {
+    const f2 = await skFx({ dir: f.dir, resolveLocalSource: async () => {
         const st = fs.mkdtempSync(jp(f.dir, "st-"));
         writeFile(jp(st, SK), body);
-        return {
-          directory: st,
-          dispose: async () => {
+        return { directory: st, dispose: async () => {
             dispCnt++;
             fs.rmSync(st, { recursive: true, force: true });
           },
         };
       },
     });
-    expect([
-      (await f2.rd(mRec.id, SK, "worker", mRec.version)).includes("Manual."),
+    expect([(await f2.rd(mRec.id, SK, "worker", mRec.version)).includes("Manual."),
       (await f2.mg("import", { source: man, commandId: "im" })).revision,
     ]).toEqual([true, (await f2.skills.snapshot()).revision]);
     const pr = (await f2.mg("import", { source: "project://p1/skills/ps" })).skills.find((s) => s.name === "ps")!;
@@ -411,8 +380,7 @@ describe("managed skills, presets & direct HTTP", () => {
       reqs.push(c);
       return m;
     };
-    const sc = createScriptedModels({
-      modelId: "m",
+    const sc = createScriptedModels({ modelId: "m",
       fallback: [rec(toolTurn("kulo_skill_read", { id: DA, resource: "references/windows.md" })), rec(textTurn("1")), rec(textTurn("2"))],
     });
     let skRef!: KuloSkills;
@@ -443,8 +411,7 @@ describe("managed skills, presets & direct HTTP", () => {
     const hp = `${SP}/${hs.id}`;
     const chg = rev(hImp.data.revision, "he", { enabled: false, audiences: ["chat", "worker"] });
     const hEd = await api.patch<SkillSnapshot>(hp, chg);
-    expect([
-      (await api.patch<SkillSnapshot>(hp, chg)).data.revision,
+    expect([(await api.patch<SkillSnapshot>(hp, chg)).data.revision,
       (await api.patch<{ code?: string }>(hp, { ...chg, commandId: "st" })).data.code,
       (await api.del<{ code?: string }>(hp, rev(hImp.data.revision, "sd"))).data.code,
     ]).toEqual([hEd.data.revision, "skill_revision_conflict", "skill_revision_conflict"]);
@@ -456,8 +423,7 @@ describe("managed skills, presets & direct HTTP", () => {
       ["DELETE", `${SP}/genui-cards`, rev(cur, "b"), 400],
       ["DELETE", hp, val, 400], ["PATCH", `${SP}/%E0%A4`, val, 400], ["PATCH", `${SP}/a%2Fb`, val, 400], ["POST", hp, val, 404],
       ...[{ source: "/x" }, { action: "import" }, { expectedRevision: -1 }, { commandId: "" }, { enabled: "false" }, { audiences: ["admin"] }]
-        .map((x): [string, string, unknown, number] => ["PATCH", hp, { ...val, ...x }, 400]),
-    ];
+        .map((x): [string, string, unknown, number] => ["PATCH", hp, { ...val, ...x }, 400]),];
     for (const [m, p, body, status] of httpErrs) expect((await api.request(m, p, { body })).status).toBe(status);
     const hDel = await api.del<SkillSnapshot>(hp, rev(cur, "hd"));
     expect([hDel.status, hDel.data.skills.some((s) => s.id === hs.id), fs.readFileSync(jp(hSrc, SK), "utf8").includes("Keep source.")])
@@ -491,24 +457,18 @@ describe("skill runtime detection, remote staging & official sources", () => {
     }
     const rec = await runDet({
       [PJ]: { workspaces: ["packages/**", "!packages/excluded/**"] },
-      [`packages/excluded/p/${PJ}`]: R19, [`packages/ui/${PJ}`]: { peerDependencies: { react: ">=18" } },
-    });
+      [`packages/excluded/p/${PJ}`]: R19, [`packages/ui/${PJ}`]: { peerDependencies: { react: ">=18" } }, });
     expect([rec.ok, rec.v.opens.some((o) => o.path.includes("/excluded/"))]).toEqual([true, false]);
 
-    const falseSpecs: Array<Record<string, unknown> | ((v: ReturnType<typeof vEnv>) => void)> = [
-      {},
-      (v) => {
+    const falseSpecs: Array<Record<string, unknown> | ((v: ReturnType<typeof vEnv>) => void)> = [{}, (v) => {
         v.addJson(PJ, { workspaces: ["packages/*", "../x", "/x", "C:/x", "packages\\*", "packages//w"] });
         for (const p of ["other/r", "packages/node_modules", "packages/.hidden"]) v.addJson(`${p}/${PJ}`, R19);
         v.addDir("packages/linked");
         v.link("packages/linked");
-      },
-      (v) => {
+      }, (v) => {
         v.addJson(PJ, R19);
         v.link(PJ, "/priv/p.json", false);
-      },
-      { [PJ]: '{"dependencies":{"react":"19"}' }, { [PJ]: new Uint8Array([0xff, 0xfe]) },
-    ];
+      }, { [PJ]: '{"dependencies":{"react":"19"}' }, { [PJ]: new Uint8Array([0xff, 0xfe]) },];
     for (const s of falseSpecs) expect((await runDet(s)).ok).toBe(false);
     const cap = await runDet((v) => {
       v.addJson(PJ, { workspaces: ["packages/*"] });
@@ -545,8 +505,7 @@ describe("skill runtime detection, remote staging & official sources", () => {
       const f = stageFx(plat);
       const st = await f.stage();
       const scr = f.manager.createWorkerExecutionEnv.mock.calls[0]![2]!.scratchDir!;
-      expect([
-        f.ps.dirname(scr), f.opens.every((o) => o.noFollow),
+      expect([f.ps.dirname(scr), f.opens.every((o) => o.noFollow),
         fs.statSync(st.directory).mode & 0o077, fs.readFileSync(jp(st.directory, "references/details.md"), "utf8"),
       ]).toEqual([f.scratchRoot, true, 0, "remote ref"]);
       await st.dispose();
@@ -571,15 +530,10 @@ describe("skill runtime detection, remote staging & official sources", () => {
 
     type StageFn = (f: ReturnType<typeof stageFx>) => void;
     const mk = (code: string, ...fns: StageFn[]) => fns.map((fn): [StageFn, string] => [fn, code]);
-    const errs: Array<[StageFn, string]> = [
-      ...mk(
-        "skill_source_denied",
+    const errs: Array<[StageFn, string]> = [...mk("skill_source_denied",
         ...[".env", "credentials.json", "token.json", "private.key"].map((n): StageFn => (f) => f.addFile(`${SD}/${n}`, "p")),
         ...["skills", `${SD}/references`, `${SD}/references/details.md`].map((r): StageFn => (f) => f.link(r)),
-        (f) => { f.ents.get(f.addFile(`${SD}/sock`))!.kind = "socket"; },
-      ),
-      ...mk(
-        "skill_source_changed",
+        (f) => { f.ents.get(f.addFile(`${SD}/sock`))!.kind = "socket"; },), ...mk("skill_source_changed",
         (f) => f.onRead(() => void f.ents.get(f.p(`${SD}/${SK}`))!.mtimeMs++),
         (f) => f.link(`${SD}/${SK}`, "/priv/s", false),
         ...(["revision", "grantRevision", "deviceId", "directoryId"] as const).map((fld): StageFn => (f) => {
@@ -590,21 +544,15 @@ describe("skill runtime detection, remote staging & official sources", () => {
             if (fld === "revision" || fld === "grantRevision") f.project[fld]++;
             else f.project[fld] = "changed";
           });
-        }),
-        (f) => f.manager.releaseWorkerExecutionEnv.mockImplementation(async () => {
+        }), (f) => f.manager.releaseWorkerExecutionEnv.mockImplementation(async () => {
           f.project.grantRevision++;
           return { cleanupPending: false };
-        }),
-      ),
-      ...mk(
-        "skill_source_too_large",
+        }),), ...mk("skill_source_too_large",
         (f) => { f.ents.get(f.addFile(`${SD}/o.bin`))!.size = 4 * 1024 * 1024 + 1; },
         (f) => { for (let i = 0; i < 5; i++) f.addFile(`${SD}/p${i}.bin`, Buffer.alloc(4 * 1024 * 1024, i)); },
-        (f) => { for (let i = 0; i < 512; i++) f.addFile(`${SD}/p${i}.txt`, "a"); },
-      ),
+        (f) => { for (let i = 0; i < 512; i++) f.addFile(`${SD}/p${i}.txt`, "a"); },),
       [(f) => { f.project.scratchRoot = undefined; }, "skill_source_scratch_unavailable"],
-      [(f) => f.setPending(), "skill_source_cleanup_pending"],
-    ];
+      [(f) => f.setPending(), "skill_source_cleanup_pending"],];
     for (const [setup, code] of errs) {
       const f = stageFx();
       setup(f);
@@ -644,8 +592,7 @@ describe("skill runtime detection, remote staging & official sources", () => {
     const res = await inst(src, { validateDirectory: val, localApi: api });
     expect([Boolean(fs.statSync(jp(res.directory, "scripts/r.sh")).mode & 0o111), val.mock.calls.length]).toEqual([true, 2]);
     expect(api.installSkills).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      agents: ["universal"], mode: "copy", telemetry: false, lockfile: false, symlinks: "reject",
-    }));
+      agents: ["universal"], mode: "copy", telemetry: false, lockfile: false, symlinks: "reject", }));
     await res.dispose();
     expect(fs.readdirSync(stDir)).toEqual([]);
 
@@ -666,15 +613,16 @@ describe("skill runtime detection, remote staging & official sources", () => {
     const ln = jp(root, "ln");
     fs.symlinkSync(src, ln, "dir");
     await rejC(inst(ln), INV);
-    api.installSkills.mockResolvedValueOnce({
-      source: { input: src, type: "local", url: src }, installed: [], skipped: [],
+    api.installSkills.mockResolvedValueOnce({ source: { input: src, type: "local", url: src }, installed: [], skipped: [],
       failed: [{ skill: FX, agent: "universal", code: "F", message: "f" }],
     });
     await rejC(inst(src, { localApi: api }), "skill_install_failed");
     const dispFn = vi.fn(async () => {});
     const resolveLocalSource = vi.fn(async () => ({ directory: src, dispose: dispFn }));
     await (await inst("project://p/skills/d", { resolveLocalSource })).dispose();
-    const badVal = () => { throw new Error("rev"); };
+    const badVal = () => {
+      throw new Error("rev");
+    };
     await expect(inst("project://p/skills/d", { resolveLocalSource, validateDirectory: badVal })).rejects.toThrow("rev");
     expect(dispFn).toHaveBeenCalledTimes(2);
   });
@@ -684,10 +632,8 @@ describe("skill runtime detection, remote staging & official sources", () => {
     const withBin = (b: string, x: Record<string, string> = {}) => stubEnv({ PATH: `${b}${path.delimiter}${process.env.PATH}`, ...x });
     const instG = (u: string, stagingDir: string, x: Record<string, unknown> = {}) => instSrc(parseSrc(u), { stagingDir, ...x });
     const modUrl = pathToFileURL(path.resolve("packages/hub/src/skill-sources.ts")).href;
-    const tsxArgs = (body: string, arg: string) => [
-      "--import", "tsx", "--input-type=module", "-e",
-      `import {parseSkillSource,installSkillSource} from ${str(modUrl)}; ${body}`, arg,
-    ];
+    const tsxArgs = (body: string, arg: string) => ["--import", "tsx", "--input-type=module", "-e",
+      `import {parseSkillSource,installSkillSource} from ${str(modUrl)}; ${body}`, arg,];
     withBin(f.bin);
     const pHome = process.env.HOME;
     const r1 = await instG(`${GIT_URL}#ref=main&path=${FX_P}`, f.stage);
@@ -697,8 +643,7 @@ describe("skill runtime detection, remote staging & official sources", () => {
 
     const tsxOut = run(process.execPath, tsxArgs(
       `const r=await installSkillSource(parseSkillSource('${GIT_URL}#path=${FX_P}'),{stagingDir:process.argv[1],timeoutMs:5000}); console.log(r.commit); await r.dispose();`,
-      f.stage,
-    ), 10_000);
+      f.stage,), 10_000);
     expect(tsxOut).toBe(f.sha);
 
     writeSkill(jp(f.repo, "skills"), "second-skill");
@@ -754,11 +699,14 @@ describe("skill runtime detection, remote staging & official sources", () => {
     const orphStage = useTempDir("kulo-orph-");
     const child = spawn(process.execPath, tsxArgs(
       `try{await installSkillSource(parseSkillSource('${GIT_URL}'),{stagingDir:process.argv[1],timeoutMs:30000});}catch{process.exitCode=1;}`,
-      orphStage,
-    ), { env: { ...process.env, PATH: `${orphBin}${path.delimiter}${process.env.PATH}` }, stdio: "ignore" });
+      orphStage,), { env: { ...process.env, PATH: `${orphBin}${path.delimiter}${process.env.PATH}` }, stdio: "ignore" });
     const closed = once(child, "close");
     const alive = (pid: number) => {
-      try { return !/^Z/u.test(run("/bin/ps", ["-p", String(pid), "-o", "stat="])); } catch { return false; }
+      try {
+        return !/^Z/u.test(run("/bin/ps", ["-p", String(pid), "-o", "stat="]));
+      } catch {
+        return false;
+      }
     };
     try {
       await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trimEnd().endsWith("}"), 5_000);

@@ -8,8 +8,7 @@ const origin = "https://kulo.test";
 const rootUrl = `${origin}/`;
 const marker = `${origin}/.kulo-offline-ready`;
 const source = fs.readFileSync(new URL("../public/kulo-offline.js", import.meta.url), "utf8");
-const shell = (v: number) =>
-  `<!doctype html><html><head><link rel="stylesheet" href="/assets/index-v${v}.css"></head>`
+const shell = (v: number) => `<!doctype html><html><head><link rel="stylesheet" href="/assets/index-v${v}.css"></head>`
   + `<body><div id="root"></div><script type="module" src="/assets/index-v${v}.js"></script></body></html>`;
 const resp = (body: string, type = "text/html", status = 200) =>
   new Response(body, { status, headers: { "Content-Type": type, "Content-Security-Policy": "default-src 'self'" } });
@@ -18,19 +17,16 @@ type Ev = { request?: { url: string; method: string; mode: string }; respondWith
 
 function worker() {
   const rows = new Map<string, Map<string, Response>>();
-  const caches = {
-    rows, rejectPut: false, keys: async () => [...rows.keys()], delete: async (n: string) => rows.delete(n),
+  const caches = { rows, rejectPut: false, keys: async () => [...rows.keys()], delete: async (n: string) => rows.delete(n),
     open: async (n: string) => {
       const m = rows.get(n) ?? rows.set(n, new Map()).get(n)!;
-      return {
-        match: async (r: string | Request) => m.get(keyOf(r))?.clone(),
+      return { match: async (r: string | Request) => m.get(keyOf(r))?.clone(),
         put: async (r: string | Request, v: Response) => {
           if (caches.rejectPut) throw new Error("full");
           m.set(keyOf(r), v.clone());
         },
       };
-    },
-    match: async (r: string | Request, o?: { cacheName?: string }) => {
+    }, match: async (r: string | Request, o?: { cacheName?: string }) => {
       const k = keyOf(r);
       const list = o?.cacheName ? [rows.get(o.cacheName)] : [...rows.values()];
       return list.find((m) => m?.has(k))?.get(k)?.clone();
@@ -49,8 +45,7 @@ function worker() {
   vm.runInNewContext(source, {
     self: { location: { origin }, addEventListener: (t: string, fn: (e: Ev) => void) => on.set(t, fn), skipWaiting: skip, clients: { claim } },
     caches, fetch, Request, Response, Headers, URL, AbortController, Uint8Array, TextEncoder,
-    crypto: webcrypto, setTimeout, clearTimeout, console: { warn },
-  });
+    crypto: webcrypto, setTimeout, clearTimeout, console: { warn }, });
   const step = async (t: string) => {
     const p: Promise<unknown>[] = [];
     on.get(t)!({ waitUntil: (v) => p.push(v) });
@@ -58,14 +53,21 @@ function worker() {
   };
   const req = (path: string, o: { mode?: string; method?: string } = {}) => {
     let out: Promise<Response> | undefined;
-    on.get("fetch")!({ request: { url: new URL(path, rootUrl).href, method: o.method ?? "GET", mode: o.mode ?? "navigate" }, respondWith: (v) => { out = v; } });
+    on.get("fetch")!({ request: { url: new URL(path, rootUrl).href, method: o.method ?? "GET", mode: o.mode ?? "navigate" },
+      respondWith: (v) => {
+        out = v;
+      },
+    });
     return out;
   };
-  return {
-    caches, fetch, routes, warn, skip, claim, step, req,
+  return { caches, fetch, routes, warn, skip, claim, step, req,
     text: async (p: string, o?: { mode?: string; method?: string }) => (await req(p, o)!).text(),
     done: () => [...rows.keys()].filter((n) => n.startsWith("kulo-offline-shell-v1-") && rows.get(n)?.has(marker)),
-    setVer: (v: number) => { ver = v; }, setOff: (v: boolean) => { off = v; },
+    setVer: (v: number) => {
+      ver = v;
+    }, setOff: (v: boolean) => {
+      off = v;
+    },
   };
 }
 

@@ -85,14 +85,14 @@ describe("settings save activity and navigation guard", () => {
     let listener: ((prefs: DesktopPreferences) => void) | undefined;
     let stored: DesktopPreferences = { backgroundRunning: true, notifications: { ...DEFAULT_DESKTOP_NOTIFICATION_PREFERENCES } };
     const bridge: DesktopPreferencesBridge = {
-      get: vi.fn(async () => ({ ...stored, notifications: { ...stored.notifications } })),
-      set: vi.fn(async (patch) => {
+      get: vi.fn(async () => ({ ...stored, notifications: { ...stored.notifications } })), set: vi.fn(async (patch) => {
         stored = { backgroundRunning: patch.backgroundRunning ?? stored.backgroundRunning, notifications: { ...stored.notifications, ...(patch.notifications ?? {}) }, ...(patch.locale ? { locale: patch.locale } : {}) };
         return { ...stored, notifications: { ...stored.notifications } };
-      }),
-      onChange: vi.fn((cb) => {
+      }), onChange: vi.fn((cb) => {
         listener = cb;
-        return () => { listener = undefined; };
+        return () => {
+          listener = undefined;
+        };
       }),
     };
     const renderPrefs = () => reactHarness.render(() => useDesktopPreferences(bridge));

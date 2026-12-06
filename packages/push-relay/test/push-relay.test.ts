@@ -26,7 +26,9 @@ type AttestOpts = Omit<F.BuildAttestationOptions, "env" | "bundleId" | "clientDa
 type AssertOpts = Omit<F.BuildAssertionOptions, "bundleId" | "clientData" | "count"> & { signedAs?: Record<string, string> };
 
 const regOf = (dev: F.AppleDevice, challenge: string, patch: Partial<Reg> = {}): Reg =>
-  ({ challenge, kind: "device", env: "production", platform: "ios", bundleId: "io.kulo.app", apnsToken: "4b".repeat(32), keyId: dev.keyId, ...patch });
+  ({ challenge, kind: "device", env: "production", platform: "ios", bundleId: "io.kulo.app",
+    apnsToken: "4b".repeat(32),
+    keyId: dev.keyId, ...patch });
 const cdOf = (d: Reg, as?: Record<string, string>) => R.buildCanonicalClientData({ ...d, ...as } as Reg);
 
 async function setup(o: {
@@ -56,7 +58,8 @@ async function setup(o: {
   const makeAssert = (d: Reg, count: number, opt: AssertOpts = {}) =>
     F.buildAppleAssertion(device, { bundleId: d.bundleId, clientData: cdOf(d, opt.signedAs), count, ...opt });
   const attest = (d: Reg, opt?: AttestOpts) => request("/v1/register/attest", { ...d, attestationObject: makeAttest(d, opt) });
-  const renew = (d: Reg, count: number, opt?: AssertOpts) => request("/v1/register/assert", { ...d, assertion: makeAssert(d, count, opt) });
+  const renew = (d: Reg, count: number, opt?: AssertOpts) =>
+    request("/v1/register/assert", { ...d, assertion: makeAssert(d, count, opt) });
   const push = (relayToken: string) =>
     request("/v1/push", { relayToken, pushType: "e2ee_background", notificationId: APNS_ID, collapseIdHash: "hub.h." + "09".repeat(24) });
   return { authority, device, stateStore, send, fresh, request, attest, renew, push, makeAttest, makeAssert };
@@ -101,11 +104,14 @@ async function fixture(overrides: Partial<R.PushRelayHandlerDeps> = {}) {
     apnsJwt: jwt, apnsTransport: { send }, log, now: () => clock, ...overrides,
   });
   const bg = { relayToken, pushType: "e2ee_background", collapseIdHash: "hub.h." + "b".repeat(48), notificationId: NOTIF_ID };
-  const call = (p: string, init?: RequestInit, cli?: string) => handler(new Request("https://relay.test" + p, init), { clientKey: cli });
+  const call = (p: string, init?: RequestInit, cli?: string) =>
+    handler(new Request("https://relay.test" + p, init), { clientKey: cli });
   const post = (p: string, body: unknown, cli?: string) => call(p, { method: "POST", body: JSON.stringify(body) }, cli);
   const push = (body: unknown = bg, cli?: string) => post("/v1/push", body, cli);
   const rev = (tok = relayToken, cli?: string) => post("/v1/revoke", { relayToken: tok }, cli);
-  return { handler, call, payload, relayToken, stateStore, send, jwt, log, bg, post, push, rev, setTime: (t: number) => { clock = t; } };
+  return { handler, call, payload, relayToken, stateStore, send, jwt, log, bg, post, push, rev,
+    setTime: (t: number) => {
+    clock = t; } };
 }
 const apnsErr = (status: number, reason?: string, ok = false) => ({ ok, status, ...(reason ? { reason } : {}) });
 
@@ -117,7 +123,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
   it.each([
     ["production iPhone", {}], ["production Watch", WATCH],
     ["sandbox iPhone", { env: "sandbox" }], ["sandbox Watch", { env: "sandbox", ...WATCH }],
-  ] as const)("issues and renews %s grant using DER and raw P-256 assertions", async (_n, scope) => {
+  ] as const)("issues and renews %s grant using DER and raw P-256 assertions",
+    async (_n, scope) => {
     const app = await setup();
     const orig = await app.fresh(scope);
     const g1 = grant(await app.attest(orig));
@@ -138,7 +145,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     });
   });
 
-  it("validates Apple extension maps, tampering, invalid attestations, AAGUIDs, bindings, and assertions", async () => {
+  it("validates Apple extension maps, tampering, invalid attestations, AAGUIDs, bindings, and assertions",
+    async () => {
     const app = await setup();
     for (const [scope, flags] of [[{}, 0x40], [WATCH, 0xc0]] as const) {
       const a = await setup();
@@ -156,7 +164,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     const badR = async (r: Promise<Reply>) => rejected(await r, "invalid_assertion", 401);
 
     const d0 = await app.fresh();
-    await badA(app.request("/v1/register/attest", { ...d0, attestationObject: flipExt(app.makeAttest(d0, { appendToAuthData: F.appleExtensions })) }));
+    await badA(app.request("/v1/register/attest",
+      { ...d0, attestationObject: flipExt(app.makeAttest(d0, { appendToAuthData: F.appleExtensions })) }));
     for (const o of [
       { fmt: "packed" }, { leaf: { nonce: Buffer.alloc(32) } }, { leaf: { nonce: undefined } }, { rp: Buffer.alloc(32) },
       { flags: 0 }, { count: 1 }, { credentialId: Buffer.alloc(32) }, { credentialId: Buffer.alloc(31) },
@@ -208,7 +217,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     grant(await app.renew(await app.fresh(), 6));
   });
 
-  it("enforces challenge expiry boundary, concurrency races, and high u32 assertion counter", async () => {
+  it("enforces challenge expiry boundary, concurrency races, and high u32 assertion counter",
+    async () => {
     let now = NOW;
     const timed = await setup({ now: () => now });
     const ch = (await timed.request("/v1/challenge")).body as { challenge: string; expiresAt: number };
@@ -230,7 +240,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     expect((await r2.stateStore.getAttestRecord(r2.device.keyId))?.lastSignCount).toBe(0x8000_0001);
   });
 
-  it("rejects all 20 X.509 path defects, enforces root confinement, and caches built-in Apple Root CA", async () => {
+  it("rejects all 20 X.509 path defects, enforces root confinement, and caches built-in Apple Root CA",
+    async () => {
     const defects: [0 | 1 | 2, F.CertificateOptions][] = [
       [2, { validity: "expired" }], [1, { validity: "expired" }], [0, { validity: "expired" }],
       [1, { validity: "future" }], [1, { basicConstraints: "omit" }], [1, { basicConstraints: "leaf", pathLen: undefined }],
@@ -251,7 +262,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     const rootDer = Buffer.from(R.APPLE_APP_ATTEST_ROOT_PEM.split("\n").slice(1, -1).join(""), "base64");
     const tbs = new R.DerReader(new R.DerReader(R.singleDer(rootDer, 0x30)).read(0x30).value);
     for (const tag of [0xa0, 0x02, 0x30, 0x30, 0x30]) tbs.read(tag);
-    const forged = await setup({ defaultRoots: true, authority: F.createAttestAuthority({}, { issuerNameDer: Buffer.from(tbs.read(0x30).encoded) }) });
+    const forged = await setup({ defaultRoots: true,
+      authority: F.createAttestAuthority({}, { issuerNameDer: Buffer.from(tbs.read(0x30).encoded) }) });
     rejected(await forged.attest(await forged.fresh()), "invalid_attestation", 401);
     const [impSpy, verSpy] = [vi.spyOn(crypto.subtle, "importKey"), vi.spyOn(crypto.subtle, "verify")];
     onTestFinished(() => {
@@ -265,10 +277,13 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
     ]).toEqual([0, 1]);
   });
 
-  it("enforces dev registration secret mode and blocks strict-mode renewal of secret grants", async () => {
-    const devReq = async (a: Awaited<ReturnType<typeof setup>>, k: "attest" | "assert", h?: string, p?: Partial<Reg>) =>
+  it("enforces dev registration secret mode and blocks strict-mode renewal of secret grants",
+    async () => {
+    const devReq = async (a: Awaited<ReturnType<typeof setup>>, k: "attest" | "assert", h?: string,
+      p?: Partial<Reg>) =>
       a.request(`/v1/register/${k}`, { ...await a.fresh(p), [k === "attest" ? "attestationObject" : "assertion"]: "AA" }, h);
-    rejected(await devReq(await setup({ mode: "secret", allowSandbox: false }), "attest", SECRET, { env: "sandbox" }), "sandbox_disabled", 403);
+    rejected(await devReq(await setup({ mode: "secret", allowSandbox: false }), "attest", SECRET, { env: "sandbox" }),
+      "sandbox_disabled", 403);
     rejected(await devReq(await setup(), "attest", SECRET), "invalid_attestation", 401);
     const dev = await setup({ mode: "secret" });
     for (const h of [undefined, SECRET + "x"]) rejected(await devReq(dev, "attest", h), undefined, 401);
@@ -282,7 +297,8 @@ describe("Apple App Attest registration, renewal, cert path & dev secret", () =>
 });
 
 describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () => {
-  it("supports seal key rotation, alias AAD binding, strict payload validation, and revocation keys", async () => {
+  it("supports seal key rotation, alias AAD binding, strict payload validation, and revocation keys",
+    async () => {
     const [old, payload] = await Promise.all([ORIG_RING, defaultGrant()]);
     const unseal = (ring: R.SealKeyRing, tok: string, t = START) => R.unsealRelayToken(ring, tok, t);
     const first = await R.sealRelayToken(old, payload, START);
@@ -316,7 +332,8 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     expect(await R.deriveDeviceHash(APPLE_KEY_ID)).not.toBe(await R.deriveDeviceHash(randomBytes(32).toString("base64")));
   });
 
-  it("signs verifiable ES256 APNs JWT, coalesces callers, invalidates targeted tokens, and fingerprints .p8", async () => {
+  it("signs verifiable ES256 APNs JWT, coalesces callers, invalidates targeted tokens, and fingerprints .p8",
+    async () => {
     const { publicKey, pem } = F.createP256Key();
     const keys = { teamId: "ABCDEFGHIJ", keyId: "1234567890", privateKeyPem: pem };
     const signSpy = vi.spyOn(crypto.subtle, "sign");
@@ -325,10 +342,15 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     const [one, same] = await Promise.all([p.getToken(START), p.getToken(START)]);
     expect(same).toBe(one);
     const [h, c] = one.split(".");
-    expect([JSON.parse(Buffer.from(h!, "base64url").toString()), JSON.parse(Buffer.from(c!, "base64url").toString()), F.verifyEs256Jwt(one, publicKey)])
-      .toEqual([{ alg: "ES256", kid: keys.keyId }, { iss: keys.teamId, iat: Math.floor(START / 1000) }, true]);
+    expect([JSON.parse(Buffer.from(h!, "base64url").toString()),
+      JSON.parse(Buffer.from(c!, "base64url").toString()),
+      F.verifyEs256Jwt(one, publicKey)])
+      .toEqual([{ alg: "ES256", kid: keys.keyId },
+        { iss: keys.teamId, iat: Math.floor(START / 1000) },
+        true]);
     for (const args of [["OTHER", keys.keyId, one], [keys.teamId, "OTHER", one], [keys.teamId, keys.keyId, "wrong"]] as const) p.invalidate(...args);
-    expect([await p.getToken(START + 50 * 60_000 - 1), signSpy.mock.calls.length]).toEqual([one, 1]);
+    expect([await p.getToken(START + 50 * 60_000 - 1),
+      signSpy.mock.calls.length]).toEqual([one, 1]);
     p.invalidate(keys.teamId, keys.keyId, one);
     const signing = p.getToken(START + 1000);
     p.invalidate(keys.teamId, keys.keyId, one);
@@ -344,11 +366,14 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     await expect(R.computeApnsKeyFingerprint("not-a-key")).rejects.toThrow("invalid_apns_signing_key");
   });
 
-  it("handles APNs receipts, ExpiredProviderToken retry, async invalidation, and 60s circuit breaker", async () => {
+  it("handles APNs receipts, ExpiredProviderToken retry, async invalidation, and 60s circuit breaker",
+    async () => {
     const expired = apnsErr(403, "ExpiredProviderToken");
     for (const st of [502, 504]) {
       const f = await fixture();
-      f.send.mockResolvedValueOnce(apnsErr(st, "ApnsDeliveryUnknown")).mockResolvedValueOnce(apnsErr(st, "ApnsRejected"));
+      f.send.mockResolvedValueOnce(apnsErr(st,
+        "ApnsDeliveryUnknown")).mockResolvedValueOnce(apnsErr(st,
+        "ApnsRejected"));
       expect([(await f.push()).status, (await f.push()).status]).toEqual([502, st]);
     }
     let invalidated = false;
@@ -360,12 +385,16 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     });
     f.send.mockImplementationOnce(async () => (f.setTime(START + 1234), expired));
     expect((await f.push(f.bg, "cli")).status).toBe(200);
-    expect([f.jwt.invalidate.mock.calls, f.send.mock.calls.map(([i]) => i.jwt)]).toEqual([[["ABCDEFGHIJ", "1234567890", "jwt1"]], ["jwt1", "jwt2"]]);
+    expect([f.jwt.invalidate.mock.calls,
+      f.send.mock.calls.map(([i]) =>
+        i.jwt)]).toEqual([[["ABCDEFGHIJ", "1234567890", "jwt1"]], ["jwt1", "jwt2"]]);
 
     const f2 = await fixture();
     f2.send.mockResolvedValueOnce(expired).mockResolvedValueOnce(expired);
     expect([(await f2.push()).status, (await f2.push()).status]).toEqual([403, 200]);
-    for (const res of [apnsErr(504, "ApnsDeliveryUnknown"), apnsErr(403, "InvalidProviderToken", true), apnsErr(204), new Error("closed")]) {
+    for (const res of [apnsErr(504, "ApnsDeliveryUnknown"),
+      apnsErr(403, "InvalidProviderToken", true),
+      apnsErr(204), new Error("closed")]) {
       const fr = await fixture();
       fr.send.mockResolvedValueOnce(expired);
       if (res instanceof Error) fr.send.mockRejectedValueOnce(res);
@@ -374,15 +403,18 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     }
     for (const phase of ["before", "during"] as const) {
       const fc = await fixture();
-      const trip = () => fc.push({ ...fc.bg, notificationId: "2989daf2-c1d1-4eba-bbaa-09176b233131" });
+      const trip = () =>
+        fc.push({ ...fc.bg, notificationId: "2989daf2-c1d1-4eba-bbaa-09176b233131" });
       if (phase === "before") fc.send.mockImplementationOnce(async () => (await trip(), expired));
       else {
         fc.send.mockResolvedValueOnce(expired);
-        fc.jwt.getToken.mockResolvedValueOnce("t1").mockImplementationOnce(async () => (await trip(), "t2"));
+        fc.jwt.getToken.mockResolvedValueOnce("t1").mockImplementationOnce(async () =>
+          (await trip(), "t2"));
       }
       fc.send.mockResolvedValueOnce(apnsErr(403, "InvalidProviderToken"));
       const r = await fc.push();
-      expect([r.status, await r.json()]).toEqual([503, { ok: false, code: "apns_circuit_open", retryAfterMs: 60_000 }]);
+      expect([r.status, await r.json()]).toEqual([503,
+        { ok: false, code: "apns_circuit_open", retryAfterMs: 60_000 }]);
     }
     for (const reason of ["InvalidProviderToken", "MissingProviderToken"]) {
       const fc = await fixture();
@@ -390,31 +422,38 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
       expect((await fc.push()).status).toBe(403);
       fc.setTime(START + 59_999);
       const blk = await fc.push({ invalid: true });
-      expect([blk.status, blk.headers.get("retry-after"), await blk.json()]).toEqual([503, "1", { ok: false, code: "apns_circuit_open", retryAfterMs: 1 }]);
+      expect([blk.status, blk.headers.get("retry-after"), await blk.json()]).toEqual([503, "1",
+        { ok: false, code: "apns_circuit_open", retryAfterMs: 1 }]);
       fc.setTime(START + 60_000);
       expect((await fc.push()).status).toBe(200);
     }
   });
 
-  it("enforces revocation, sandbox kill-switch, rate limits, byte caps, log redaction, and isolation", async () => {
+  it("enforces revocation, sandbox kill-switch, rate limits, byte caps, log redaction, and isolation",
+    async () => {
     const f = await fixture();
     expect((await f.push()).status).toBe(200);
     for (let i = 0; i < 2; i++) expect(await (await f.rev()).json()).toEqual({ ok: true });
     expect((await f.push()).status).toBe(401);
-    const next = await R.sealRelayToken(await ORIG_RING, { ...f.payload, grantGeneration: 2 }, START);
+    const next = await R.sealRelayToken(await ORIG_RING, { ...f.payload, grantGeneration: 2 },
+      START);
     expect((await f.push({ ...f.bg, relayToken: next })).status).toBe(200);
     f.setTime(START + R.PUSH_RELAY_TOKEN_TTL_MS);
     expect([await (await f.push({ ...f.bg, relayToken: next })).json(), (await f.rev(next)).status])
       .toEqual([{ ok: false, code: "relay_token_expired" }, 200]);
     for (const bad of ["bad", next.replace(".old.", ".unknown.")]) {
-      expect([(await f.rev(bad)).status, (await f.push({ ...f.bg, relayToken: bad })).status]).toEqual([401, 401]);
+      expect([(await f.rev(bad)).status,
+        (await f.push({ ...f.bg, relayToken: bad })).status]).toEqual([401, 401]);
     }
 
     const sbTok = await R.sealRelayToken(await ORIG_RING, { ...f.payload, env: "sandbox" }, START);
     const sbOff = await fixture({ allowSandbox: false });
-    const [revSpy, rateSpy] = [vi.spyOn(sbOff.stateStore, "isGrantRevoked"), vi.spyOn(sbOff.stateStore, "checkRateLimit")];
+    const [revSpy, rateSpy] = [vi.spyOn(sbOff.stateStore, "isGrantRevoked"),
+      vi.spyOn(sbOff.stateStore, "checkRateLimit")];
     expect((await sbOff.push({ ...sbOff.bg, relayToken: sbTok }, "cli")).status).toBe(403);
-    expect([revSpy.mock.calls.length, rateSpy.mock.calls.length, sbOff.send.mock.calls.length]).toEqual([0, 0, 0]);
+    expect([revSpy.mock.calls.length, rateSpy.mock.calls.length,
+      sbOff.send.mock.calls.length]).toEqual([0,
+      0, 0]);
 
     const rl = await fixture();
     for (let i = 0; i < 60; i++) expect((await rl.rev(rl.relayToken, "c")).status).toBe(200);
@@ -426,16 +465,22 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
     vi.spyOn(cl.stateStore, "checkRateLimit").mockImplementation(async (b, l, w, t) => {
       maxInFlight = Math.max(maxInFlight, ++inFlight);
       await Promise.resolve();
-      try { return await origCheck(b, l, w, t); } finally { inFlight--; }
+      try {
+        return await origCheck(b, l, w, t); } finally {
+        inFlight--; }
     });
-    const ch1 = await (await cl.call("/v1/challenge", undefined, "ip1")).json() as { challenge: string };
-    expect([R.base64UrlDecode(ch1.challenge).length, (await cl.call("/v1/challenge", undefined, "ip1")).status]).toEqual([32, 429]);
+    const ch1 = await (await cl.call("/v1/challenge", undefined,
+      "ip1")).json() as { challenge: string };
+    expect([R.base64UrlDecode(ch1.challenge).length,
+      (await cl.call("/v1/challenge", undefined, "ip1")).status]).toEqual([32, 429]);
     expect([(await cl.push(cl.bg, "ip1")).status, maxInFlight]).toEqual([200, 2]);
     cl.setTime(START + 10_000);
     const devLim = await cl.push(cl.bg, "ip2");
-    expect([devLim.status, await devLim.json()]).toEqual([429, { ok: false, code: "rate_limited", retryAfterMs: 50_000 }]);
+    expect([devLim.status, await devLim.json()]).toEqual([429,
+      { ok: false, code: "rate_limited", retryAfterMs: 50_000 }]);
 
-    const enc = { alg: "A256GCM", kid: "k".repeat(128), kv: Number.MAX_SAFE_INTEGER, iv: randomBytes(12).toString("base64url"), ct: randomBytes(2700).toString("base64url") };
+    const enc = { alg: "A256GCM", kid: "k".repeat(128), kv: Number.MAX_SAFE_INTEGER,
+      iv: randomBytes(12).toString("base64url"), ct: randomBytes(2700).toString("base64url") };
     const fl = await fixture({ attestMode: "secret", registerSecret: "dev" });
     const streamOver = fl.call("/v1/push", {
       method: "POST", headers: { "content-length": "1" }, duplex: "half",
@@ -448,26 +493,36 @@ describe("Sealed grants, APNs JWT, receipts, circuit breaker & blind push", () =
       }),
     } as RequestInit);
     expect((await streamOver).status).toBe(413);
-    expect((await fl.push({ ...fl.bg, pushType: "e2ee_alert", locale: "zh", urgent: true, badge: 99, category: "KULO_TICKET_ATTENTION", enc })).status).toBe(413);
+    expect((await fl.push({ ...fl.bg, pushType: "e2ee_alert", locale: "zh", urgent: true, badge: 99,
+      category: "KULO_TICKET_ATTENTION", enc })).status).toBe(413);
     expect((await fl.push({ ...fl.bg, body: "nope" })).status).toBe(400);
     const { challenge } = await (await fl.call("/v1/challenge")).json() as { challenge: string };
     expect((await fl.call("/v1/register/attest", {
       method: "POST", headers: { "x-kulo-relay-register-secret": "dev" },
-      body: JSON.stringify({ challenge, kind: "device", env: "production", platform: "ios", bundleId: "io.kulo.app", apnsToken: DEV_TOKEN, keyId: APPLE_KEY_ID, attestationObject: Buffer.alloc(65_536).toString("base64url") }),
+      body: JSON.stringify({ challenge, kind: "device", env: "production", platform: "ios",
+        bundleId: "io.kulo.app",
+        apnsToken: DEV_TOKEN, keyId: APPLE_KEY_ID, attestationObject: Buffer.alloc(65_536).toString("base64url") }),
     })).status).toBe(200);
-    for (const [p, lim] of [["/v1/register/assert", 6144], ["/v1/revoke", 6144], ["/v1/register/attest", 96 * 1024]] as const) {
+    for (const [p, lim] of [["/v1/register/assert", 6144], ["/v1/revoke", 6144],
+      ["/v1/register/attest", 96 * 1024]] as const) {
       expect((await fl.call(p, { method: "POST", body: " ".repeat(lim + 1) })).status).toBe(413);
     }
     fl.send.mockRejectedValueOnce(new Error(`${DEV_TOKEN} ${fl.relayToken} ${enc.ct}`));
     expect((await fl.push()).status).toBe(502);
-    for (const secret of [DEV_TOKEN, fl.relayToken, enc.ct, "test.jwt"]) expect(JSON.stringify(fl.log.mock.calls)).not.toContain(secret);
+    for (const secret of [DEV_TOKEN, fl.relayToken, enc.ct,
+      "test.jwt"]) expect(JSON.stringify(fl.log.mock.calls)).not.toContain(secret);
 
-    const hdrs = new Headers({ "apns-id": NOTIF_ID, "retry-after": new Date(START + 6123).toUTCString() });
-    expect(R.parseApnsResponse(410, hdrs, JSON.stringify({ reason: "Unregistered", timestamp: START }), START)).toEqual({
+    const hdrs = new Headers({ "apns-id": NOTIF_ID,
+      "retry-after": new Date(START + 6123).toUTCString() });
+    expect(R.parseApnsResponse(410, hdrs,
+      JSON.stringify({ reason: "Unregistered", timestamp: START }),
+      START)).toEqual({
       ok: false, status: 410, reason: "Unregistered", timestamp: START, apnsId: NOTIF_ID, retryAfterMs: Date.parse(hdrs.get("retry-after")!) - START,
     });
-    expect(R.parseApnsResponse(403, new Headers({ "apns-id": "invalid", "retry-after": "-5" }), JSON.stringify({ reason: DEV_TOKEN })))
+    expect(R.parseApnsResponse(403, new Headers({ "apns-id": "invalid", "retry-after": "-5" }),
+      JSON.stringify({ reason: DEV_TOKEN })))
       .toEqual({ ok: false, status: 403, reason: "ApnsRejected" });
-    expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."), { allowEdgeCore: true, minFiles: 8 }).violations).toEqual([]);
+    expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."),
+      { allowEdgeCore: true, minFiles: 8 }).violations).toEqual([]);
   });
 });

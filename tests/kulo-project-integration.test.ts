@@ -17,8 +17,7 @@ import { KuloSkills } from "../packages/hub/src/skills.js";
 import { createMediaExporter, type MediaExportOptions } from "../packages/hub/src/tools-media-export.js";
 import { materializeSkill, type SkillToolsOptions } from "../packages/hub/src/tools-capability-setup.js";
 import { KuloUploadStore } from "../packages/hub/src/uploads.js";
-import {
-  allUserText, createHubFixture, extractSystemText, isOrchestratorContext, reportTurn, textTurn, toolTurn,
+import { allUserText, createHubFixture, extractSystemText, isOrchestratorContext, reportTurn, textTurn, toolTurn,
 } from "./helpers/hub-harness.js";
 import { startEnvAgent } from "./helpers/net-ws-harness.js";
 import { createGate, registerCleanup, stubEnv, useTempDir, waitFor, writeFile, writeTree } from "./helpers/temp-env.js";
@@ -39,8 +38,7 @@ afterEach(() => {
 const waitSig = (p: Promise<void>, opts: SimpleStreamOptions | undefined) =>
   Promise.race([p, new Promise<void>((r) => (opts?.signal?.aborted ? r() : opts?.signal?.addEventListener("abort", () => r(), { once: true })))]);
 const isChildCtx = (ctx: TranscriptContext) => extractSystemText(ctx).includes("# Subagent Mandate —");
-function spyRelease(
-  hub: KuloHub, ws: string,
+function spyRelease(hub: KuloHub, ws: string,
   onMatch: (run: () => ReturnType<KuloHub["envManager"]["releaseWorkerExecutionEnv"]>) => ReturnType<KuloHub["envManager"]["releaseWorkerExecutionEnv"]>,
 ) {
   const orig = hub.envManager.releaseWorkerExecutionEnv.bind(hub.envManager);
@@ -84,10 +82,14 @@ async function projectHubFx(respond: WorkerRespond, overrides: KuloHubConfigOver
     await fx.close();
     return reopen();
   };
-  return {
-    get dir() { return fx.dir; }, get localEnvRoot() { return fx.localEnvRoot; }, get hub() { return fx.hub; },
-    startHttp: () => fx.startHttpServer(), close: () => fx.close(),
-    workerReqs, project, state, ticket, dispatch, waitTicket, reopen, restart,
+  return { get dir() {
+      return fx.dir;
+    }, get localEnvRoot() {
+      return fx.localEnvRoot;
+    }, get hub() {
+      return fx.hub;
+    }, startHttp: () => fx.startHttpServer(), close: () => fx.close(), workerReqs, project, state, ticket, dispatch,
+    waitTicket, reopen, restart,
   };
 }
 
@@ -138,10 +140,8 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const keep = j(p2.workspaceDir, "keep.txt");
     writeFile(keep, "keep");
     const t2 = await f.hub.createTopic("删", BG, p2.id);
-    const [cDel, cTime] = [
-      await f.dispatch("DELWAIT", { originConversationId: t2.conversationId }),
-      await f.dispatch("TIMED", { originConversationId: top.conversationId }),
-    ];
+    const [cDel, cTime] = [await f.dispatch("DELWAIT", { originConversationId: t2.conversationId }),
+      await f.dispatch("TIMED", { originConversationId: top.conversationId }),];
     await Promise.all([f.waitTicket(cDel.id, "waiting"), f.waitTicket(cTime.id, "waiting")]);
     const t0 = await f.ticket(cTime.id);
     eq([t0.waiting?.reason, (await f.hub.getBoardSnapshot()).slots.used], ["time", 0]);
@@ -163,8 +163,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     let stage = 0;
     const f = await projectHubFx(
       () => (stage++ === 0 ? toolTurn("write", { path: "resumed.txt", content: "remote ok\n" }) : reportTurn()),
-      { enableLocalEnv: false, envTokens: { remote: "rem-tok" }, workerEnvIds: ["remote"] },
-    );
+      { enableLocalEnv: false, envTokens: { remote: "rem-tok" }, workerEnvIds: ["remote"] },);
     const remRoot = j(f.dir, "rem-rt");
     const startRem = async () => {
       const { server } = await f.startHttp();
@@ -175,10 +174,8 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     await rem.stop();
     await waitFor(() => !f.hub.envManager.getEnvDescriptor("remote")?.online);
 
-    const [cA, cB] = [
-      await f.dispatch("off-A", { projectId: pA.id }),
-      await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" }),
-    ];
+    const [cA, cB] = [await f.dispatch("off-A", { projectId: pA.id }),
+      await f.dispatch("off-B", { role: "coder", projectId: pB.id, workspaceMode: "staged" }),];
     await Promise.all([f.waitTicket(cA.id, "waiting"), f.waitTicket(cB.id, "waiting")]);
     eq((await f.ticket(cB.id)).waiting?.reason, "env");
     eq((await f.hub.projects.patch(pB.id, { name: "重命名B", expectedRevision: pB.revision })).grantRevision, pB.grantRevision);
@@ -253,8 +250,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         return textTurn("停止");
       } finally {
         childActive = false;
-      }
-    }, { maxConcurrentWorkers: 1 });
+      } }, { maxConcurrentWorkers: 1 });
     registerCleanup(f2.hub.envManager.close.bind(f2.hub.envManager));
     const p2 = await f2.project("run-boot");
     const c2 = await f2.dispatch("run-b", { role: "coder", projectId: p2.id, workspaceMode: "staged" });
@@ -271,7 +267,9 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
     const fp = processFingerprint(pid);
     registerCleanup(() => {
       if (!fp || processFingerprint(pid) !== fp) return;
-      try { process.kill(pid, "SIGKILL"); } catch {}
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
     });
     const keepEnv = vi.spyOn(f2.hub.envManager, "close").mockResolvedValue();
     await f2.close();
@@ -321,8 +319,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
         return textTurn(`${name} ok`);
       } finally {
         active.delete(name);
-      }
-    }, { maxConcurrentWorkers: 1, maxSubagentsPerTicket: 4 });
+      } }, { maxConcurrentWorkers: 1, maxSubagentsPerTicket: 4 });
     const p = await f.project("team");
     const par = await f.dispatch("PAR", { role: "architect", projectId: p.id });
     await waitFor(() => ["write-one", "read-one", "read-two"].every((n) => started.has(n)));
@@ -360,8 +357,7 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
 
     const f2 = await projectHubFx(
       (ctx) => (allUserText(ctx).includes("THROW") && !allUserText(ctx).includes("retry-needle") ? toolTurn("kulo_wait", { reason: "user", detail: "等待" }) : reportTurn()),
-      { maxConcurrentWorkers: 1 },
-    );
+      { maxConcurrentWorkers: 1 },);
     const [pA, pB] = [await f2.project("cl-throw"), await f2.project("cl-ind")];
     const r2 = spyRelease(f2.hub, pA.workspaceDir, async () => Promise.reject(new Error("transport fail")));
     const cT = await f2.dispatch("THROW", { projectId: pA.id });
@@ -379,11 +375,9 @@ describe.skipIf(!SANDBOX)("Hub project integration, boot & recovery races", () =
 
     let [tTurns, tDl] = [0, 0];
     let blocked = true;
-    const f3 = await projectHubFx(
-      (ctx) => (allUserText(ctx).includes("TWAIT") && tTurns++ === 0
+    const f3 = await projectHubFx((ctx) => (allUserText(ctx).includes("TWAIT") && tTurns++ === 0
         ? toolTurn("kulo_wait", { reason: "time", detail: "清", until: new Date((tDl = Date.now() + 350)).toISOString() }) : reportTurn()),
-      { maxConcurrentWorkers: 1, envTokens: { obs: "obs-tok" } },
-    );
+      { maxConcurrentWorkers: 1, envTokens: { obs: "obs-tok" } },);
     const p3 = await f3.project("cl-retry");
     spyRelease(f3.hub, p3.workspaceDir, async (run) => ({ cleanupPending: blocked || (await run()).cleanupPending }));
     const cW = await f3.dispatch("TWAIT", { projectId: p3.id });
@@ -474,12 +468,9 @@ describe("execution transfers (media export & skill materialization)", () => {
 
     fs.symlinkSync(f.dir, j(f.ws, "lnk"));
     const priv = f.uploads.saveUpload({ name: "p.txt", mimeType: "text/plain", bytes: Buffer.from("p"), ownerId: "agent:99" });
-    for (const [p, over, id, ro, code] of [
-      ["../out.txt", {}, "c5", false, "invalid_execution_path"],
-      ["lnk/o.txt", {}, "c6", false, "execution_symlink_denied"],
-      ["ro.txt", {}, "c7", true, "media_export_scope_denied"],
-      ["p.txt", { asset_id: priv.id }, "c8", false, "asset_denied"],
-    ] as const) {
+    for (const [p, over, id, ro, code] of [["../out.txt", {}, "c5", false, "invalid_execution_path"],
+      ["lnk/o.txt", {}, "c6", false, "execution_symlink_denied"], ["ro.txt", {}, "c7", true, "media_export_scope_denied"],
+      ["p.txt", { asset_id: priv.id }, "c8", false, "asset_denied"],] as const) {
       f.source.readOnly = ro;
       await failCode(f.exp(p, over, id), code);
     }
@@ -531,12 +522,9 @@ describe("capability & skill workspace undo", () => {
     const root = dir ?? useTempDir("kulo-undo-");
     let respond = () => textTurn("已处理。");
     const fx = await createHubFixture({
-      modelId: "undo-model", withTitleRouter: true, respond: () => respond(), enableLocalEnv: false,
-      config: {
+      modelId: "undo-model", withTitleRouter: true, respond: () => respond(), enableLocalEnv: false, config: {
         stateDir: j(root, "state"), identityDir: j(root, "id"), localEnvRoot: j(root, "rt"),
-        model: { defaultProvider: "openai", defaultModel: "undo-model", thinkingLevel: "off", apiKey: "" },
-      },
-    });
+        model: { defaultProvider: "openai", defaultModel: "undo-model", thinkingLevel: "off", apiKey: "" }, }, });
     const hub = fx.hub;
     let n = 0;
     const runTool = async (id: string, name: string, args: Record<string, unknown>) => {
@@ -586,8 +574,7 @@ describe("capability & skill workspace undo", () => {
     await f.decide("en-sec");
     mo(await f.capBy(sec.id), { enabled: false, isDefault: false });
     mo(await f.mngTool("dis-pri", cap.id, "disable"), { canUndo: false });
-    for (const [id, name, extra] of [
-      ["mod-ch", "m", { modelId: "gpt-image-1.5" }],
+    for (const [id, name, extra] of [["mod-ch", "m", { modelId: "gpt-image-1.5" }],
       ["org-ch", "o", { modelId: "gpt-image-1.5", baseUrl: "https://other.example/v1" }],
       ["def-ch", "d", { modelId: "gpt-image-1.5", baseUrl: "https://other.example/v1", isDefault: true }],
     ] as const) mo(await f.editCap(id, sec.id, name, extra), NO_UNDO);

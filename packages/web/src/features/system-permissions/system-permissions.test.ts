@@ -3,10 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiRequest } from "../../kulo-api";
 import { isMicrophonePermissionFailure } from "./permission-recovery";
 import { PermissionStatusLoader } from "./permission-status-loader";
-import {
-  authorizeMicrophone, guideDesktopPermissions, noteMicrophoneAccess, openNativeAppPermissionSettings,
-  readDesktopPermissions, readMicrophonePermission, requestSystemPermissionHelp,
-} from "./system-permissions";
+import { authorizeMicrophone, guideDesktopPermissions, noteMicrophoneAccess, openNativeAppPermissionSettings,
+  readDesktopPermissions, readMicrophonePermission, requestSystemPermissionHelp, } from "./system-permissions";
 
 vi.mock("../../kulo-api", () => ({ apiRequest: vi.fn() }));
 afterEach(() => {
@@ -88,7 +86,9 @@ describe("PermissionStatusLoader", () => {
   });
   const deferred = <T,>() => {
     let resolve!: (v: T) => void;
-    const promise = new Promise<T>((r) => { resolve = r; });
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
     return { promise, resolve };
   };
   const settle = async () => {
@@ -113,9 +113,7 @@ describe("PermissionStatusLoader", () => {
     loader.dispose();
 
     const stale = deferred<DesktopSystemPermissions>();
-    const load2 = vi.fn()
-      .mockResolvedValueOnce(snap("granted"))
-      .mockReturnValueOnce(stale.promise)
+    const load2 = vi.fn() .mockResolvedValueOnce(snap("granted")) .mockReturnValueOnce(stale.promise)
       .mockRejectedValueOnce(new Error("connection lost"));
     const micFn = vi.fn().mockResolvedValue(mic);
     const loader2 = new PermissionStatusLoader(micFn, load2);

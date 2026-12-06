@@ -12,12 +12,10 @@ vi.mock("react", async (orig) => {
   return mockReactModule(await orig<typeof import("react")>());
 });
 vi.mock("../../kulo-i18n", () => ({ useI18n: () => ({ t: (zh: string) => zh }), translate: (zh: string) => zh }));
-vi.mock("./use-settings-navigation", () => ({
-  useSettingsNavigation: (dirty: boolean) => {
+vi.mock("./use-settings-navigation", () => ({ useSettingsNavigation: (dirty: boolean) => {
     nav.dirty = dirty;
     return { ...nav, needsConfirmation: nav.confirmation };
-  },
-}));
+  }, }));
 
 type Props = ComponentProps<typeof CapabilitiesModule>;
 const changed = vi.fn();
@@ -30,7 +28,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   nav.dirty = false;
   nav.confirmation = false;
-  nav.navigate.mockImplementation(() => { nav.confirmation = nav.dirty; });
+  nav.navigate.mockImplementation(() => {
+    nav.confirmation = nav.dirty;
+  });
 });
 
 describe("capability target navigation", () => {

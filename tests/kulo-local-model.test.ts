@@ -1,10 +1,8 @@
 import vm from "node:vm";
 import { WebSocketServer } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  isAllowedPrivateModelIp, isPrivateLocalModelEndpoint, supportsKeylessLocalModel,
-  unwrapIpv4MappedIpv6, type ClusterHubEndpoint, type DevicePeerConfig, type ExternalAgentBinding,
-} from "@kulo/protocol";
+import { isAllowedPrivateModelIp, isPrivateLocalModelEndpoint, supportsKeylessLocalModel,
+  unwrapIpv4MappedIpv6, type ClusterHubEndpoint, type DevicePeerConfig, type ExternalAgentBinding, } from "@kulo/protocol";
 import { resolveHubConfig } from "../packages/hub/src/config.js";
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
 import { KuloSettingsDoc } from "../packages/hub/src/settings.js";
@@ -40,16 +38,12 @@ const toHttp = (s: string) => (s.includes("://") ? s : `http://${s}`);
 
 function memCreds() {
   const saved = new Map<string, unknown>();
-  const store = {
-    read: async (id: string) => saved.get(id),
-    write: async (id: string, c: unknown) => saved.set(id, c),
+  const store = { read: async (id: string) => saved.get(id), write: async (id: string, c: unknown) => saved.set(id, c),
     modify: async (id: string, fn: (c: unknown) => Promise<unknown>) => {
       const next = await fn(saved.get(id));
       if (next) saved.set(id, next);
       else saved.delete(id);
-    },
-    delete: async (id: string) => saved.delete(id),
-    list: async () => [...saved.keys()],
+    }, delete: async (id: string) => saved.delete(id), list: async () => [...saved.keys()],
   };
   return { saved, store: store as never };
 }
@@ -64,20 +58,16 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
     for (const [inp, out] of [
       ["::ffff:127.0.0.1", "127.0.0.1"], ["[::ffff:7f00:1]", "127.0.0.1"], ["[::ffff:c0a8:132]", "192.168.1.50"],
     ] as const) eq(unwrapIpv4MappedIpv6(inp), out);
-    const allowed = [
-      "127.0.0.1:11434/v1", "[::1]:8000/v1", "[::ffff:127.0.0.1]:8000/v1", "192.168.1.50:8000/v1",
+    const allowed = ["127.0.0.1:11434/v1", "[::1]:8000/v1", "[::ffff:127.0.0.1]:8000/v1", "192.168.1.50:8000/v1",
       "192.168.1.5:8080/v1", "172.16.0.9:8000/v1", "100.64.0.10:8000/v1", "[fd00::1]:8000/v1",
       "localhost:11434/v1", "sub.localhost:11434/v1", "localstation.local:8000/v1",
-      "localstation.lan:8000/v1", "localstation:8000/v1",
-    ].map(toHttp);
+      "localstation.lan:8000/v1", "localstation:8000/v1",].map(toHttp);
     for (const u of allowed) {
-      eq([
-        isPrivateLocalModelEndpoint(u), supportsKeylessLocalModel(u, OAI),
+      eq([isPrivateLocalModelEndpoint(u), supportsKeylessLocalModel(u, OAI),
         supportsKeylessLocalModel(u, "openai-responses"), supportsKeylessLocalModel(u, "anthropic-messages"),
       ], [true, true, true, false]);
     }
-    const blocked = [
-      OAI_U, "8.8.8.8:8000/v1", "metadata.google.internal/computeMetadata/v1",
+    const blocked = [OAI_U, "8.8.8.8:8000/v1", "metadata.google.internal/computeMetadata/v1",
       "instance-data.ec2.internal/latest/meta-data", "kubernetes.default.svc.cluster.local/api",
       "metadata/v1", "wpad/wpad.dat", "kubernetes/api", "169.254.169.254/latest/meta-data",
       "100.100.100.200/latest/meta-data", "0.0.0.0:8000/v1", "[::]:8000/v1", "[fe80::1]:8000/v1",
@@ -85,8 +75,7 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
       "192.168.1.50:8000/v1?foo=bar", "ftp://192.168.1.50:8000/v1",
     ].map(toHttp);
     for (const u of blocked) eq([isPrivateLocalModelEndpoint(u), supportsKeylessLocalModel(u, OAI)], [false, false]);
-    eq([
-      isAllowedPrivateModelIp("100.100.100.200"), isAllowedPrivateModelIp("100.64.0.10"),
+    eq([isAllowedPrivateModelIp("100.100.100.200"), isAllowedPrivateModelIp("100.64.0.10"),
       isLoopbackBaseUrl(LAN_U), isLoopbackBaseUrl("http://100.64.0.10:8000/v1"),
       isLoopbackBaseUrl("http://169.254.169.254/v1"), isLoopbackBaseUrl(OAI_U),
     ], [false, true, true, true, false, false]);
@@ -94,11 +83,8 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
     const dns = (addrs: string[]) => async () => addrs.map((address) => ({ address }));
     const lanUrl = "http://localstation.local:8000/v1";
     await expect(assertResolvedLocalModelEndpoint(lanUrl, dns(["192.168.1.50"]))).resolves.toBeUndefined();
-    for (const [u, ips, pat] of [
-      [lanUrl, ["169.254.169.254"], /非私有局域网|受保护/],
-      [lanUrl, ["192.168.1.50", "1.1.1.1"], /非私有局域网|受保护/],
-      [OAI_U, undefined, /私有局域网/],
-    ] as const) {
+    for (const [u, ips, pat] of [[lanUrl, ["169.254.169.254"], /非私有局域网|受保护/],
+      [lanUrl, ["192.168.1.50", "1.1.1.1"], /非私有局域网|受保护/], [OAI_U, undefined, /私有局域网/],] as const) {
       await expect(assertResolvedLocalModelEndpoint(u, ips ? dns([...ips]) : undefined)).rejects.toThrow(pat);
     }
   });
@@ -126,16 +112,13 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
     const resolveKey = mgr.models.getProvider("api-lan")!.auth.apiKey!.resolve;
     const sig = new AbortController().signal;
     const real = makeApiKeyCred("sk-real", { KULO_API_KEY_ORIGIN: "http://192.168.1.50:8000" });
-    eq([
-      (await resolveKey({ ctx: {} as never, credential: undefined, signal: sig }))?.auth.apiKey,
-      (await resolveKey({ ctx: {} as never, credential: real, signal: sig }))?.auth.apiKey,
-    ], [SYN_KEY, "sk-real"]);
+    eq([(await resolveKey({ ctx: {} as never, credential: undefined, signal: sig }))?.auth.apiKey,
+      (await resolveKey({ ctx: {} as never, credential: real, signal: sig }))?.auth.apiKey,], [SYN_KEY, "sk-real"]);
 
     const doc = KuloSettingsDoc.definition.initial();
     hydrateSettingsFromConfig(doc, resolveHubConfig({ stateDir }));
     expect(() => applySettingsBlockUpdate(doc, "model", doc.revisions.model, {
-      ...doc.model, customProviders: [{ ...lanProv, id: "api-pub", baseUrl: OAI_U }],
-    })).toThrow(/免密模式/);
+      ...doc.model, customProviders: [{ ...lanProv, id: "api-pub", baseUrl: OAI_U }], })).toThrow(/免密模式/);
   });
 
   it("registers a local OpenAI server via Main Chat, syncs revisions, and saves keyless card", async () => {
@@ -146,13 +129,9 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
     const baseUrl = `${local.origin}/v1`;
     let offered = false;
     let results: Array<{ name: string, isError: boolean, text: string }> = [];
-    const fx = await createHubFixture({
-      prefix: "kulo-lreg-", provider: "local-reg", modelId: "main-m", enableLocalEnv: true,
-      scripted: { provider: "local-reg", models: [{ id: "main-m", reasoning: true }] },
-      orchestrator: [
-        toolTurn("tool_search", { query: "读取一下现在的模型和设备设置", limit: 3 }),
-        toolTurn("kulo_settings_read", {}),
-        (ctx) => {
+    const fx = await createHubFixture({ prefix: "kulo-lreg-", provider: "local-reg", modelId: "main-m", enableLocalEnv: true,
+      scripted: { provider: "local-reg", models: [{ id: "main-m", reasoning: true }] }, orchestrator: [
+        toolTurn("tool_search", { query: "读取一下现在的模型和设备设置", limit: 3 }), toolTurn("kulo_settings_read", {}), (ctx) => {
           offered = collectContextTools(ctx).has("kulo_local_model_register");
           return toolTurn("kulo_local_model_register", { name: "LocalStation", base_url: baseUrl, verify_model_id: "inkling-4bit" });
         },
@@ -160,8 +139,7 @@ describe("Local keyless model allowlist, DNS defense, proxy bypass, and registra
         (ctx) => {
           results = allToolResults(ctx).map((m) => ({ name: m.toolName, isError: Boolean(m.isError), text: toolResultText(m) }));
           return textTurn("ok");
-        },
-      ],
+        },],
     });
     const pm = new KuloProviderManager({ stateDir: fx.stateDir, credentials: memCreds().store });
     vi.spyOn(fx.hub, "discoverProviderModels").mockImplementation((r) => pm.discoverModels(r));
@@ -228,9 +206,7 @@ describe("Peer endpoint selector & cooldown", () => {
     const starts: Array<[string, number]> = [];
     const cd = new Cd(Date.now);
     const lan2 = { ...lan, origin: "http://10.12.34.56" };
-    const r1 = sel([tail, relay, direct, lan, lan2], {
-      cooldown: cd,
-      probe: async (t) => {
+    const r1 = sel([tail, relay, direct, lan, lan2], { cooldown: cd, probe: async (t) => {
         starts.push([t.origin, Date.now()]);
         if (t.route === "tailscale") return "ok";
         throw Object.assign(new Error("HTTP"), { status: t.route === "public" ? 403 : 401 });
@@ -245,9 +221,7 @@ describe("Peer endpoint selector & cooldown", () => {
 
     const cd2 = new Cd();
     const sigs = new Map<string, AbortSignal>();
-    const r2 = sel([tail, lan], {
-      cooldown: cd2,
-      probe: async (t, s) => {
+    const r2 = sel([tail, lan], { cooldown: cd2, probe: async (t, s) => {
         sigs.set(t.origin, s);
         if (t.origin === L) await untilAborted(s);
       },
@@ -290,9 +264,7 @@ describe("Peer endpoint selector & cooldown", () => {
 
     const late = createDeferred<void>();
     let branch!: AbortSignal;
-    const stale = sel([lan, direct], {
-      cooldown: cd4,
-      probe: (_x, s) => {
+    const stale = sel([lan, direct], { cooldown: cd4, probe: (_x, s) => {
         branch = s;
         return late.promise;
       },
@@ -321,8 +293,7 @@ describe("Peer endpoint selector & cooldown", () => {
 
   it("filters unsafe targets and resolves legacy IPs, active relays, mobile fallback, and upgrades", async () => {
     const pubLan = { route: "lan" as const, origin: "http://[::ffff:808:808]" };
-    const bad: PeerRouteTarget[] = [
-      { ...relay, route: "lan", relayNodeId: undefined }, { ...relay, relayNodeId: "self" },
+    const bad: PeerRouteTarget[] = [{ ...relay, route: "lan", relayNodeId: undefined }, { ...relay, relayNodeId: "self" },
       { ...direct, origin: "http://203.0.113.4", spkiSHA256: pin }, { ...direct, spkiSHA256: undefined },
       { ...relay, origin: "https://other.example", spkiSHA256: "short" }, pubLan,
       { ...pubLan, origin: "https://[2606:4700::1111]" }, { ...lan, origin: "file:///tmp" },
@@ -349,12 +320,9 @@ describe("Peer endpoint selector & cooldown", () => {
 
     const nextPin = "c".repeat(64);
     const p2 = vi.fn(async () => {});
-    const cfg2 = prof(R, {
-      hubEndpoints: [relay, lan], hubSpkiSHA256: pin,
-      cluster: topo(
+    const cfg2 = prof(R, { hubEndpoints: [relay, lan], hubSpkiSHA256: pin, cluster: topo(
         node("old", [R, L], { spkiSHA256: pin, endpoints: [relay, lan] }),
-        node("next", [R, T], { role: "standby", spkiSHA256: nextPin, endpoints: [relay, tail] }),
-      ),
+        node("next", [R, T], { role: "standby", spkiSHA256: nextPin, endpoints: [relay, tail] }),),
     });
     const s2 = mkSel(cfg2, R, { probe: p2 }, "next");
     eq(s2.currentPrimaryUrls(), [R, T]);
@@ -369,8 +337,7 @@ describe("Peer endpoint selector & cooldown", () => {
 
     let fail = true;
     const tried: string[] = [];
-    const s4 = mkSel(prof(R, { hubSpkiSHA256: pin, hubEndpoints: [lan, direct, relay, tail] }), R, {
-      now: Date.now,
+    const s4 = mkSel(prof(R, { hubSpkiSHA256: pin, hubEndpoints: [lan, direct, relay, tail] }), R, { now: Date.now,
       probe: async (x) => {
         tried.push(x.origin);
         if (fail) throw new Error("no");
@@ -391,8 +358,7 @@ describe("Peer endpoint selector & cooldown", () => {
       ["lan", "https://192.168.1.12", pin, true], ["tailscale", T, pin, false],
       ["tailscale", "https://desktop.home.ts.net", undefined, false],
       ["tailscale", "https://desktop.home.ts.net", pin, true],
-      ["public", D, pin, true], ["relay", R, pin, true],
-    ] as const;
+      ["public", D, pin, true], ["relay", R, pin, true],] as const;
     const okStatus = () => Response.json({ version: 1, nodeId: "primary", hubId: "group", active: true, epoch: 1 });
     for (const [route, origin, fp, pinned] of cases) {
       const plain = vi.fn(async () => okStatus());
@@ -451,17 +417,14 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
   type Entry = { id: string, kind: string, role?: string, content?: string, clientNonce?: string, message?: { type: string, content: string } };
   type Row = { id: string, isRunning?: boolean, runningSessionIds?: string[] };
   type Send = { agentId: string, prompt: string, attachments: unknown[], onNonceAssigned: (v: { nonce: string }) => void };
-  type DesktopOpts = {
-    socketUrl?: (p: number) => string, redirect?: boolean, dropSendReply?: boolean,
+  type DesktopOpts = { socketUrl?: (p: number) => string, redirect?: boolean, dropSendReply?: boolean,
     busy?: boolean, onSend?: (r: Send, e: Entry[], row: Row) => void | Promise<void>,
   };
 
   async function desktop(opts: DesktopOpts = {}) {
     const id = "exact-bot";
-    const selected: Entry[] = [
-      { id: "ou0", kind: "message", role: "user", content: "old" },
-      { id: "oa0", kind: "message", role: "assistant", content: "private" },
-    ];
+    const selected: Entry[] = [{ id: "ou0", kind: "message", role: "user", content: "old" },
+      { id: "oa0", kind: "message", role: "assistant", content: "private" },];
     const row: Row = { id, isRunning: opts.busy ?? false, runningSessionIds: [] };
     const rows = new Map([[id, row], ["other-bot", { id: "other-bot" }]]);
     const reads: string[] = [];
@@ -469,48 +432,34 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
     const interrupts: unknown[] = [];
     const methods: string[] = [];
     const stats = { rosterReads: 0, releases: 0, connections: 0 };
-    const stores = {
-      roster: {
-        createAgent: throwErr("no create"),
-        interruptAgentRun: (v: unknown) => interrupts.push(v),
-        snapshots: { get: () => ({ agentsById: (stats.rosterReads += 1, rows) }) },
-      },
-      transcript: {
+    const stores = { roster: { createAgent: throwErr("no create"), interruptAgentRun: (v: unknown) => interrupts.push(v),
+        snapshots: { get: () => ({ agentsById: (stats.rosterReads += 1, rows) }) }, }, transcript: {
         snapshotsFor: (bot: string) => {
           reads.push(bot);
           if (bot !== id) throw new Error("unrelated");
           return { get: () => ({ loadState: "ready", entries: selected }) };
-        },
-        observeEntries: (bot: string) => {
+        }, observeEntries: (bot: string) => {
           if (bot !== id) throw new Error("unrelated");
           return () => stats.releases++;
-        },
-        load: throwErr("no load"), loadOlder: throwErr("no loadOlder"),
-      },
-      sendJournal: {
+        }, load: throwErr("no load"), loadOlder: throwErr("no loadOlder"), }, sendJournal: {
         sendPrompt: async (req: Send) => {
           sends.push(req);
           if (req.agentId !== id) throw new Error("wrong Bot");
           if (opts.onSend) return opts.onSend(req, selected, row);
           req.onNonceAssigned({ nonce: "owned-nonce" });
-          selected.push(
-            { id: "ou", kind: "message", role: "user", content: req.prompt, clientNonce: "owned-nonce" },
-            { id: "or", kind: "send-message", message: { type: "text", content: "owned" } },
-          );
-        },
-      },
+          selected.push({ id: "ou", kind: "message", role: "user", content: req.prompt, clientNonce: "owned-nonce" },
+            { id: "or", kind: "send-message", message: { type: "text", content: "owned" } },);
+        }, },
     };
     const page = vm.createContext({ setTimeout, clearTimeout, console });
     page.window = page;
     page.document = { body: { __reactFiber$test: { memoizedProps: { value: stores }, return: null } }, querySelectorAll: () => [] };
     const srv = await createMockHttpServer(() => (opts.redirect
       ? { status: 302, headers: { Location: "http://192.0.2.1:9333/json/list" } }
-      : [{
-          type: "page", title: "Grok Bot",
+      : [{ type: "page", title: "Grok Bot",
           url: "file:///Applications/Grok%20Bot.app/Contents/Resources/app.asar/renderer/index.html",
           webSocketDebuggerUrl: opts.socketUrl?.(srv.port) ?? `ws://127.0.0.1:${srv.port}/devtools/page/main`,
-        }]
-    ));
+        }]));
     const wss = new WebSocketServer({ server: srv.server });
     wss.on("connection", (ws) => {
       stats.connections += 1;
@@ -527,8 +476,7 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
             result = { result: { type: "object", value } };
           } catch {
             result = { exceptionDetails: { text: "fake-err" } };
-          }
-        } else return ws.send(JSON.stringify({ id: msg.id, error: { message: "unsupported" } }));
+          } } else return ws.send(JSON.stringify({ id: msg.id, error: { message: "unsupported" } }));
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id: msg.id, result }));
       });
     });
@@ -545,8 +493,7 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
     const ctx: ExternalDriverContext = {
       binding, executable: "", cwd: "/work", readOnly: false, prompt: "p", timeoutMs: 6000, servers: [],
       pipe: vi.fn(rejectErr("no pipe")), event: vi.fn(), session: vi.fn(), submitted: vi.fn(),
-      complete: vi.fn((state, error) => done.resolve({ state, error })), permission: vi.fn(rejectErr("no perm")), ...over,
-    };
+      complete: vi.fn((state, error) => done.resolve({ state, error })), permission: vi.fn(rejectErr("no perm")), ...over, };
     return { ctx, completion: done.promise };
   }
 
@@ -561,8 +508,7 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
     const badUrls = [
       "https://127.0.0.1:9333", "localhost:9333", "127.1:9333", "2130706433:9333",
       "0x7f000001:9333", "192.0.2.1:9333", "user:canary@127.0.0.1:9333", "127.0.0.1:9333/?token=canary",
-      "127.0.0.1:9333/json/list", "127.0.0.1:9333/#debug", "[::ffff:127.0.0.1]:9333", "[::1]:0",
-    ].map(toHttp);
+      "127.0.0.1:9333/json/list", "127.0.0.1:9333/#debug", "[::ffff:127.0.0.1]:9333", "[::1]:0",].map(toHttp);
     for (const cdpUrl of badUrls) {
       const r = await detectGrok({ kind: "grok-bot", envId: "t", agentRef: "bot", experimental: true, cdpUrl });
       expect(r.installed, cdpUrl).toBe(false);
@@ -570,8 +516,7 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
     }
 
     const f = await desktop();
-    match(await detectGrok(f.binding), {
-      installed: true, authenticated: null, models: [],
+    match(await detectGrok(f.binding), { installed: true, authenticated: null, models: [],
       capabilities: { resume: false, cancel: false, permissions: false, collaboration: false, terminalEvidence: "observed" },
     });
     eq([f.requests(), f.methods, f.stats.rosterReads, f.reads, f.sends], [["/json/list"], ["Runtime.getIsolateId"], 0, [], []]);
@@ -579,8 +524,7 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
     for (const opts of [
       { socketUrl: () => "ws://192.0.2.1:9333/devtools/page/w" },
       { socketUrl: (p: number) => `ws://127.0.0.1:${p + 1}/devtools/page/w` },
-      { redirect: true },
-    ]) {
+      { redirect: true },]) {
       const bad = await desktop(opts);
       eq([(await detectGrok(bad.binding)).installed, bad.stats.connections], [false, 0]);
     }
@@ -616,19 +560,14 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
     const uMsg = (id: string, content: string, clientNonce?: string): Entry =>
       ({ id, kind: "message", role: "user", content, ...(clientNonce ? { clientNonce } : {}) });
     const aMsg: Entry = { id: "a1", kind: "message", role: "assistant", content: "no" };
-    const uncertainCases: DesktopOpts[] = [
-      { onSend: (r, e) => void e.push(uMsg("u", r.prompt, "other"), aMsg) },
-      ...(["wrong-prompt", "duplicate-nonce", "new-user"] as const).map((v): DesktopOpts => ({
-        onSend: (r, e) => {
+    const uncertainCases: DesktopOpts[] = [{ onSend: (r, e) => void e.push(uMsg("u", r.prompt, "other"), aMsg) },
+      ...(["wrong-prompt", "duplicate-nonce", "new-user"] as const).map((v): DesktopOpts => ({ onSend: (r, e) => {
           r.onNonceAssigned({ nonce: "owned-nonce" });
           e.push(uMsg("u1", v === "wrong-prompt" ? "other" : r.prompt, "owned-nonce"));
           if (v === "duplicate-nonce") e.push(uMsg("u2", r.prompt, "owned-nonce"));
           if (v === "new-user") e.push(uMsg("u3", "another"));
           e.push(aMsg);
-        },
-      })),
-      { dropSendReply: true },
-    ];
+        }, })), { dropSendReply: true },];
     for (const opts of uncertainCases) {
       const fx = await desktop(opts);
       const cx = makeCtx(fx.binding);
@@ -636,8 +575,7 @@ describe("Grok Bot explicit local CDP boundary & nonce observation", () => {
       eq([(await cx.completion).state, fx.sends.length, msgEvents(cx.ctx)], ["uncertain", 1, []]);
     }
 
-    const run = await desktop({
-      onSend: (r, e, row) => {
+    const run = await desktop({ onSend: (r, e, row) => {
         r.onNonceAssigned({ nonce: "owned-nonce" });
         e.push(uMsg("u", r.prompt, "owned-nonce"));
         row.isRunning = true;

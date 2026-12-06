@@ -11,17 +11,12 @@ import { BACKGROUND_CONTEXT as BG, withAbortSignal } from "@earendil-works/chord
 import { AgentDoc, ROOT_CONVERSATION_ID, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type {
-  ConnectionAccessRequest, ConnectionApplicationId,
-  ConnectionRecordView as CView, ConnectionUseResult,
+  ConnectionAccessRequest, ConnectionApplicationId, ConnectionRecordView as CView, ConnectionUseResult,
 } from "@kulo/protocol";
 
-const { spawnMock, realCP } = vi.hoisted(() => ({
-  spawnMock: vi.fn(),
-  realCP: {
+const { spawnMock, realCP } = vi.hoisted(() => ({ spawnMock: vi.fn(), realCP: {
     spawn: undefined as unknown as typeof import("node:child_process").spawn,
-    spawnSync: undefined as unknown as typeof import("node:child_process").spawnSync,
-  },
-}));
+    spawnSync: undefined as unknown as typeof import("node:child_process").spawnSync, }, }));
 vi.mock("node:child_process", async (orig) => {
   const actual = await orig<typeof import("node:child_process")>();
   realCP.spawn = actual.spawn;
@@ -34,16 +29,11 @@ import { LocalConnectionExecutor, type ConnectionExecutionBackend } from "../pac
 import { classifySshExecutionFailure, isLocalNetworkHost } from "../packages/hub/src/connection-ssh-auth.js";
 import { prepareSshAuthSession } from "../packages/hub/src/connection-ssh-auth.js";
 import { KuloConnections, type ConnectionVault } from "../packages/hub/src/connections.js";
-import {
-  CONNECTION_APPLICATIONS, LocalConnectionApplications, getConnectionApplication,
-  type ConnectionApplicationBackend,
+import { CONNECTION_APPLICATIONS, LocalConnectionApplications, getConnectionApplication, type ConnectionApplicationBackend,
 } from "../packages/hub/src/connection-applications.js";
-import {
-  NATIVE_CONNECTION_APPLICATIONS, NativeConnectionApplications,
-  openNativePermissionSettings, type NativeApplicationRequest,
-} from "../packages/hub/src/connection-applications.js";
-import {
-  WEB_CONNECTION_APPLICATIONS, WebConnectionApplications,
+import { NATIVE_CONNECTION_APPLICATIONS, NativeConnectionApplications,
+  openNativePermissionSettings, type NativeApplicationRequest, } from "../packages/hub/src/connection-applications.js";
+import { WEB_CONNECTION_APPLICATIONS, WebConnectionApplications,
   isWebApplicationActionReadOnly as isWebRO, validateWebApplicationOperation,
 } from "../packages/hub/src/connection-applications.js";
 import { createConnectionTools, type ConnectionToolController } from "../packages/hub/src/tools-connections.js";
@@ -52,17 +42,14 @@ import { createWorkerExtension } from "../packages/hub/src/tools-worker.js";
 import { KuloStateDoc } from "../packages/hub/src/state.js";
 import { SettingsAssistantDoc } from "../packages/hub/src/settings-doc.js";
 import { createTestVault } from "./helpers/domain-fixtures.js";
-import {
-  collectContextTools, createHubFixture, reportTurn, textTurn,
-  toolResults, toolResultText, toolTurn, waitForTicketStatus,
-} from "./helpers/hub-harness.js";
+import { collectContextTools, createHubFixture, reportTurn, textTurn,
+  toolResults, toolResultText, toolTurn, waitForTicketStatus, } from "./helpers/hub-harness.js";
 import { createDeferred, createGate, useTempDir, waitFor, writeFile } from "./helpers/temp-env.js";
 
 type Rec = Record<string, unknown>;
 type StrMap = Record<string, string>;
 const CID = "connection-00000000-0000-4000-8000-000000000001";
-const T = {
-  list: "kulo_connections", use: "kulo_connection_use", req: "kulo_connection_request",
+const T = { list: "kulo_connections", use: "kulo_connection_use", req: "kulo_connection_request",
   dec: "kulo_connection_decide", gr: "kulo_connection_grant", desc: "kulo_connection_describe",
 };
 const js = JSON.stringify;
@@ -71,8 +58,7 @@ const mo = (a: unknown, b: unknown) => expect(a).toMatchObject(b);
 const cCode = (c: string) => (c.startsWith("connection_") ? c : `connection_${c}`);
 const rej = (p: Promise<unknown>, c: string) => expect(p).rejects.toMatchObject({ code: cCode(c) });
 const rThr = (p: Promise<unknown>, m?: string | RegExp) => expect(p).rejects.toThrow(m);
-const jRes = (v: unknown, status = 200) =>
-  new Response(js(v), { status, headers: { "content-type": "application/json" } });
+const jRes = (v: unknown, status = 200) => new Response(js(v), { status, headers: { "content-type": "application/json" } });
 const mkErr = (c: string, status?: number) => {
   const code = cCode(c);
   return Object.assign(new Error(code), { code, ...(status ? { status } : {}) });
@@ -92,18 +78,14 @@ const pem = (b: string, eol = "\n") =>
 
 function mkMemVault() {
   const values = new Map<string, StrMap>();
-  const v: ConnectionVault & { values: typeof values; available: boolean } = {
-    values, available: true,
-    get: async (r) => (values.has(r) ? structuredClone(values.get(r)!) : undefined),
-    set: async (r, f) => {
+  const v: ConnectionVault & { values: typeof values; available: boolean } = { values, available: true,
+    get: async (r) => (values.has(r) ? structuredClone(values.get(r)!) : undefined), set: async (r, f) => {
       if (!v.available) throw new Error("vault unavailable");
       values.set(r, structuredClone(f));
     },
-    delete: async (r) => { values.delete(r); },
-    refs: async () => [...values.keys()],
+    delete: async (r) => { values.delete(r); }, refs: async () => [...values.keys()],
     entries: async () => [...values].map(([ref, fields]) => ({ ref, fields: structuredClone(fields) })),
-    ready: async () => ({ available: v.available, ...(!v.available ? { error: "系统密钥库不可用。" } : {}) }),
-  };
+    ready: async () => ({ available: v.available, ...(!v.available ? { error: "系统密钥库不可用。" } : {}) }), };
   return v;
 }
 
@@ -116,8 +98,7 @@ function mkChild(bin: string, args: string[]) {
   const [stdin, stdout, stderr] = [new PassThrough(), new PassThrough(), new PassThrough()];
   const ch = Object.assign(new EventEmitter(), {
     stdin, stdout, stderr, stdio: [stdin, stdout, stderr] as Array<PassThrough | null>,
-    exitCode: null as number | null, killed: false,
-    kill: vi.fn(() => {
+    exitCode: null as number | null, killed: false, kill: vi.fn(() => {
       setImmediate(() => ch.emit("close", 1));
       return true;
     }),
@@ -132,11 +113,8 @@ function mkChild(bin: string, args: string[]) {
     return ch;
   }
   setImmediate(() => {
-    const out = bin === "ssh-keyscan"
-      ? `server.example.test ssh-ed25519 ${Buffer.from("host-k").toString("base64")}\n`
-      : bin === "ssh-add" && args[0] === "-L"
-        ? `ssh-ed25519 ${Buffer.from("pub-k").toString("base64")}\n`
-        : "done\n";
+    const out = bin === "ssh-keyscan" ? `server.example.test ssh-ed25519 ${Buffer.from("host-k").toString("base64")}\n`
+      : bin === "ssh-add" && args[0] === "-L" ? `ssh-ed25519 ${Buffer.from("pub-k").toString("base64")}\n` : "done\n";
     ch.stdout.end(out);
     ch.emit("close", 0);
   });
@@ -145,10 +123,8 @@ function mkChild(bin: string, args: string[]) {
 
 describe("trusted HTTP & SSH execution", () => {
   it("preset apps, HTTP origin/headers/types/size/abort & custom blocks", async () => {
-    const apps = {
-      probe: vi.fn(async () => ({})),
-      execute: vi.fn(async () => ({ kind: "app" as const, output: '{"messages":[]}' })),
-    };
+    const apps = { probe: vi.fn(async () => ({})),
+      execute: vi.fn(async () => ({ kind: "app" as const, output: '{"messages":[]}' })), };
     const f0 = vi.fn() as unknown as typeof fetch;
     const ex0 = mkEx(useTempDir("ka-"), { applications: apps, fetch: f0 });
     const appC = mkCard({ kind: "app", category: "app", appId: "messages", name: "消息", hasCredential: false, secretFields: [] });
@@ -177,10 +153,8 @@ describe("trusted HTTP & SSH execution", () => {
     for (const h of [
       { body: '{"a":1}' }, { body: "plain" }, { body: "a=1", headers: { "Content-Type": "application/x-www-form-urlencoded" } },
     ]) await runH({ method: "POST", ...h });
-    eq(
-      [3, 4, 5].map((i) => hdr(i, "Content-Type")),
-      ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded"],
-    );
+    eq([3, 4, 5].map((i) => hdr(i, "Content-Type")),
+      ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded"],);
     fm.mockResolvedValueOnce(new Response("x".repeat(200_000), { status: 401 }));
     const bnd = await runH({});
     eq([bnd.output.length, bnd.status], [128_000, 401]);
@@ -211,8 +185,7 @@ describe("trusted HTTP & SSH execution", () => {
     eq((await ex.execute(ssh, { privateKey: "s-priv", passphrase: "s-pp" }, sshOp)).exitCode, 0);
     const inv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
     eq(inv[1], expect.arrayContaining([
-      "ForwardAgent=no", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "IdentitiesOnly=yes",
-    ]));
+      "ForwardAgent=no", "StrictHostKeyChecking=yes", "ClearAllForwardings=yes", "IdentitiesOnly=yes",]));
     eq((inv[1] as string[]).some((a) => /^IdentityAgent=(?:\/private)?\/tmp\/kulo-connection-[^/]+\/agent\.sock$/.test(a)), true);
     expect(js(inv.slice(1))).not.toMatch(/s-priv|s-pp/);
     const nBin = (name: string) => spawnMock.mock.calls.filter(([b]) => b === name).length;
@@ -225,8 +198,7 @@ describe("trusted HTTP & SSH execution", () => {
     const pwInv = spawnMock.mock.calls.find(([b]) => b === "ssh")!;
     expect(js(pwInv.slice(1))).not.toContain("s-pw");
     eq(pwInv[1], expect.arrayContaining([
-      "PreferredAuthentications=password", "PubkeyAuthentication=no", "KbdInteractiveAuthentication=no", "/dev/null",
-    ]));
+      "PreferredAuthentications=password", "PubkeyAuthentication=no", "KbdInteractiveAuthentication=no", "/dev/null",]));
     eq(pwInv[2].env.SSH_AUTH_SOCK, undefined);
     const dirPct = path.join(useTempDir("kp-"), "App Support", "Kulo %h", "hub");
     fs.mkdirSync(dirPct, { recursive: true });
@@ -258,7 +230,9 @@ describe("trusted HTTP & SSH execution", () => {
       }
       if (bin === "ssh-add" && args.includes("-")) {
         let buf = "";
-        ch.stdin.on("data", (c) => { buf += c.toString("utf8"); });
+        ch.stdin.on("data", (c) => {
+          buf += c.toString("utf8");
+        });
         ch.stdin.on("end", () => piped.push(buf));
       }
       return ch;
@@ -333,8 +307,7 @@ describe("trusted HTTP & SSH execution", () => {
     });
     await rej(prepareSshAuthSession({
       host: "192.0.2.50", port: 22, username: "demo", secrets: { privateKey: `${pem("ZmFrZQ==")}\n` },
-      knownHostsPath: khF, forwardingMode: "none", timeoutMs: 10_000, platform: "darwin",
-    }), "key_invalid");
+      knownHostsPath: khF, forwardingMode: "none", timeoutMs: 10_000, platform: "darwin", }), "key_invalid");
     eq([sockDir.includes("kulo-connection-"), fs.existsSync(sockDir)], [true, false]);
     expect(agentKill).toHaveBeenCalledWith("SIGTERM");
   });
@@ -348,10 +321,8 @@ describe("connection permission tools & extensions", () => {
       conversationToTicket: opts.sub ? {} : { "8": "T-0001" },
       conversationToTopic: { [String(ROOT_CONVERSATION_ID)]: "root", "4": "topic-a" },
       subagents: opts.sub ? { "sub-a": { id: "sub-a", ticketId: "T-0001", role: "developer", state: "running" } } : {},
-      conversationToSubagent: opts.sub ? { "8": "sub-a" } : {},
-    };
-    const api = {
-      conversationId: cid, callId: "call-1",
+      conversationToSubagent: opts.sub ? { "8": "sub-a" } : {}, };
+    const api = { conversationId: cid, callId: "call-1",
       agent: async () => ({ deferred: (opts.deferred ?? []).map((name) => ({ name })) }),
       snapshot: vi.fn(async (doc?: unknown) => (doc === SettingsAssistantDoc
         ? { conversationId: null }
@@ -698,7 +669,9 @@ describe("application catalogue, lifecycle, native & web apps", () => {
   it("catalogue, routing, platform gates, token lifecycle, probes & rollback", async () => {
     eq(CONNECTION_APPLICATIONS.map((a) => a.id).sort(), ["figma", "github", "mail", "messages"]);
     const sendA = getConnectionApplication("messages").actions.find((x) => x.id === "messages.send")!;
-    expect(() => { sendA.readOnly = true; }).toThrow();
+    expect(() => {
+      sendA.readOnly = true;
+    }).toThrow();
     const mkB = (): ConnectionApplicationBackend => ({ probe: vi.fn(async () => ({})), execute: vi.fn(async () => ({ kind: "app" as const, output: "ok" })) });
     const [nat, web] = [mkB(), mkB()];
     const mac = new LocalConnectionApplications({ native: nat, web, platform: "darwin" });
@@ -837,7 +810,9 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     eq(iC, ["probe", "messages.probe_read"]);
 
     const opened: string[] = [];
-    const ln = async (u: string) => { opened.push(u); };
+    const ln = async (u: string) => {
+      opened.push(u);
+    };
     for (const k of ["full-disk-access", "automation", "local-network"] as const) {
       await openNativePermissionSettings(k, { platform: "darwin", launcher: ln });
     }
@@ -979,7 +954,16 @@ describe("application catalogue, lifecycle, native & web apps", () => {
     pre.abort();
     await rej(wa.probe("github", sec, pre.signal), "app_cancelled");
     const [dur, cancelled, gs] = [new AbortController(), vi.fn(), createDeferred()];
-    fM.mockResolvedValueOnce(new Response(new ReadableStream({ pull() { gs.resolve(); }, cancel: cancelled })));
+    fM.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          pull() {
+            gs.resolve();
+          },
+          cancel: cancelled,
+        }),
+      ),
+    );
     const p = wa.probe("figma", sec, dur.signal);
     await gs.promise;
     dur.abort();
@@ -998,7 +982,9 @@ describe.skipIf(process.platform !== "darwin")("native Messages helper binary wi
     await builder.buildNativeApplications({ outputPath: binPath });
     for (const op of ["--probe", "--validate-script"]) eq(realCP.spawnSync(binPath, [op], { stdio: "ignore", timeout: 10_000 }).status, 0);
   }, 60_000);
-  afterAll(() => { if (buildDir) fs.rmSync(buildDir, { recursive: true, force: true }); });
+  afterAll(() => {
+    if (buildDir) fs.rmSync(buildDir, { recursive: true, force: true });
+  });
 
   const typedstream = (val: string, tag: "short" | "wide" | "long", le: boolean) => {
     const body = Buffer.from(val, "utf8");
@@ -1077,7 +1063,9 @@ describe.skipIf(process.platform !== "darwin")("native Messages helper binary wi
     const realHelper = (req: NativeApplicationRequest) => new Promise<Rec>((resolve, reject) => {
       const ch = realCP.spawn(binPath, [], { stdio: ["pipe", "pipe", "ignore"] });
       let out = "";
-      ch.stdout.on("data", (c: Buffer) => { out += c.toString("utf8"); });
+      ch.stdout.on("data", (c: Buffer) => {
+        out += c.toString("utf8");
+      });
       ch.once("close", (st) => {
         const d = JSON.parse(out);
         if (st !== 0 || d.ok !== true) reject(new Error("fail"));

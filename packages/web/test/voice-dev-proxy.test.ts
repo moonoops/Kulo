@@ -42,11 +42,9 @@ describe("voice through the Web development proxy", () => {
     });
     upstreamOrigin = await listen(upstream);
     proxy = http.createServer((req, res) => vite!.middlewares(req, res, () => res.writeHead(404).end()));
-    vite = await createServer({
-      configFile: false, logLevel: "silent", appType: "custom",
+    vite = await createServer({ configFile: false, logLevel: "silent", appType: "custom",
       root: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
-      server: { middlewareMode: { server: proxy }, hmr: false, proxy: { "/api": createHubDevProxy(upstreamOrigin) } },
-    });
+      server: { middlewareMode: { server: proxy }, hmr: false, proxy: { "/api": createHubDevProxy(upstreamOrigin) } }, });
     origin = await listen(proxy);
   });
   afterAll(async () => {
@@ -61,10 +59,8 @@ describe("voice through the Web development proxy", () => {
     const wsUrl = (r: string) => `${origin.replace(/^http/, "ws")}${r}`;
     const ws = new WebSocket(wsUrl(route), { origin });
     try {
-      expect([await nextJson(ws), received]).toEqual([
-        { type: "state", state: "listening" },
-        { path: route, origin: upstreamOrigin, host: new URL(upstreamOrigin).host },
-      ]);
+      expect([await nextJson(ws), received]).toEqual([{ type: "state", state: "listening" },
+        { path: route, origin: upstreamOrigin, host: new URL(upstreamOrigin).host },]);
       const echoed = nextJson(ws);
       ws.send(JSON.stringify({ type: "mute", muted: true }));
       expect(await echoed).toEqual({ type: "mute", muted: true });

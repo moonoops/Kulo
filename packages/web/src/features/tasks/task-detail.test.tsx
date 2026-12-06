@@ -14,8 +14,11 @@ vi.mock("react", async (importOriginal) => {
   const { mockReactModule } = await import("../../../test/helpers/react-harness");
   const mocked = mockReactModule(actual);
   const wrap = <K extends keyof typeof actual>(k: K) =>
-    (...args: unknown[]) => (mode.hooks ? (mocked[k] as (...a: unknown[]) => unknown)(...args) : (actual[k] as (...a: unknown[]) => unknown)(...args));
-  return { ...actual, useState: wrap("useState"), useRef: wrap("useRef"), useEffect: wrap("useEffect"), useCallback: wrap("useCallback"), useMemo: wrap("useMemo"), useSyncExternalStore: wrap("useSyncExternalStore") };
+    (...args: unknown[]) =>
+      (mode.hooks ? (mocked[k] as (...a: unknown[]) => unknown)(...args) : (actual[k] as (...a: unknown[]) => unknown)(...args));
+  return { ...actual, useState: wrap("useState"), useRef: wrap("useRef"),
+    useEffect: wrap("useEffect"),
+    useCallback: wrap("useCallback"), useMemo: wrap("useMemo"), useSyncExternalStore: wrap("useSyncExternalStore") };
 });
 
 vi.mock("./quota-resume-popover", async (importOriginal) => ({
@@ -29,8 +32,13 @@ const ticket: TicketRecord = {
   workerConversationId: 3, runEpoch: 1, createdAt: 1, updatedAt: 2,
   latestReport: { state: "failed", summary: "当前环境没有可用的音频转写工具。", deliverable: "当前环境没有可用的音频转写工具。", at: 2 },
 };
-const render = (changes: Partial<TicketRecord> = {}, options: Partial<ComponentProps<typeof KuloTaskProjection>> = {}) =>
-  renderToStaticMarkup(<KuloTaskProjection detail={{ ticket: { ...ticket, ...changes }, transcript: [], live: { busy: false, activeTools: [], queuedCount: 0 } }} roleLabel="临时工" onRetry={async () => {}} onArchiveClose={async () => {}} onStop={() => {}} onDefer={() => {}} onAnswerBlocker={async () => {}} {...options} />);
+const render = (changes: Partial<TicketRecord> = {},
+  options: Partial<ComponentProps<typeof KuloTaskProjection>> = {}) =>
+  renderToStaticMarkup(<KuloTaskProjection detail={{ ticket: { ...ticket, ...changes },
+    transcript: [],
+    live: { busy: false, activeTools: [], queuedCount: 0 } }} roleLabel="临时工" onRetry={async () => {}} onArchiveClose={async () =>
+        {}} onStop={() =>
+        {}} onDefer={() => {}} onAnswerBlocker={async () => {}} {...options} />);
 const btn = (html: string, label: string) =>
   (html.match(/<button\b[\s\S]*?<\/button>/g) ?? []).find((m) => m.includes(`aria-label="${label}"`) || m.includes(`>${label}</button>`)) ?? "";
 
@@ -55,7 +63,8 @@ describe("task detail projection", () => {
     expect(summaryOnly.split("任务处理完成")).toHaveLength(2);
 
     const scratchDir = "/private/very-long/scratch/task";
-    const compacted = render({ status: "ready", scratchDir, latestReport: { state: "ready", summary: `已在 ${ticket.workspaceDir} 保存页面`, deliverable: `草稿位于 ${scratchDir}/index.html`, at: 2 } });
+    const compacted = render({ status: "ready", scratchDir,
+      latestReport: { state: "ready", summary: `已在 ${ticket.workspaceDir} 保存页面`, deliverable: `草稿位于 ${scratchDir}/index.html`, at: 2 } });
     const result = compacted.match(/<article class="kulo-task-result-content">([\s\S]*?)<\/article>/)?.[1];
     expect(result).toContain("工作目录");
     expect(result).not.toContain(ticket.workspaceDir);
@@ -73,8 +82,10 @@ describe("task detail projection", () => {
     expect(renderToStaticMarkup(<TaskStatus status="failed" recovery={{ ...recovery, state: "exhausted" }} />)).toContain("需处理");
   });
 
-  it("handles offline durable actions, pending answers, quick-action blockers, coordinator waits, and stopped states", () => {
-    const offline = render({ status: "blocked" }, { connected: false, canQueueActions: true, detailError: "连接中断", onRetryInspect: () => {} });
+  it("handles offline durable actions, pending answers, quick-action blockers, coordinator waits, and stopped states",
+    () => {
+    const offline = render({ status: "blocked" },
+      { connected: false, canQueueActions: true, detailError: "连接中断", onRetryInspect: () => {} });
     expect(btn(offline, `停止任务：${ticket.title}`)).not.toMatch(/\sdisabled(?:=|\s|>)/);
     expect(btn(offline, "重试加载")).toMatch(/\sdisabled(?:=|\s|>)/);
 
@@ -84,14 +95,16 @@ describe("task detail projection", () => {
       for (const l of labels) expect(btn(noOutbox, l)).toMatch(/\sdisabled(?:=|\s|>)/);
     }
 
-    const pendingAns = render({ status: "blocked" }, { connected: false, canQueueActions: true, pendingAnswer: { text: "保留原端口 8080", commandId: "ans:1" } });
+    const pendingAns = render({ status: "blocked" },
+      { connected: false, canQueueActions: true, pendingAnswer: { text: "保留原端口 8080", commandId: "ans:1" } });
     expect(pendingAns).toContain("保留原端口 8080</textarea>");
     expect(pendingAns.match(/<textarea\b[^>]*>/)?.[0]).toMatch(/\sdisabled(?:=|\s|>)/);
     expect(pendingAns).toContain('data-pending="true"');
 
     const quick = render({
       status: "waiting", latestReport: { state: "blocked", summary: "Port", question: "Old?", at: 2 },
-      waiting: { reason: "user", since: 2, detail: "8888 端口冲突？", options: [{ id: "reuse", label: "复用 8888", tone: "primary" }, { id: "stop", label: "结束", tone: "secondary", action: "stop" }] },
+      waiting: { reason: "user", since: 2, detail: "8888 端口冲突？",
+        options: [{ id: "reuse", label: "复用 8888", tone: "primary" }, { id: "stop", label: "结束", tone: "secondary", action: "stop" }] },
     }, { pendingStop: true });
     expect(quick).toContain("8888 端口冲突？");
     expect(quick).not.toContain("Old?");
@@ -106,10 +119,13 @@ describe("task detail projection", () => {
   });
 
   it("renders external telemetry and resolved human deviceName with envId fallback", () => {
-    const withWin = render({ status: "running", externalExecution: { binding: { kind: "antigravity", envId: "local" }, contextUsage: { usedTokens: 0, contextWindow: 200_000, percent: 0, updatedAt: 10 }, activeSessionMode: "plan" } });
+    const withWin = render({ status: "running",
+      externalExecution: { binding: { kind: "antigravity", envId: "local" },
+        contextUsage: { usedTokens: 0, contextWindow: 200_000, percent: 0, updatedAt: 10 }, activeSessionMode: "plan" } });
     expect(withWin).toContain("上下文 0 / 200k (0%)");
     expect(withWin).toContain("模式 plan");
-    expect(render({ status: "running", externalExecution: { binding: { kind: "antigravity", envId: "local" }, contextUsage: { usedTokens: 42_500, updatedAt: 10 } } })).toContain("上下文 42.5k");
+    expect(render({ status: "running",
+      externalExecution: { binding: { kind: "antigravity", envId: "local" }, contextUsage: { usedTokens: 42_500, updatedAt: 10 } } })).toContain("上下文 42.5k");
     expect(render({ status: "running", externalExecution: { binding: { kind: "antigravity", envId: "local" } } })).not.toContain("上下文 ");
 
     const humanized = render({ envId: "env-macmini-01" }, { deviceName: "书房 Mac mini" });
@@ -117,20 +133,27 @@ describe("task detail projection", () => {
     expect(render({ envId: "env-macmini-01" }, { deviceName: "   " })).toContain("<dt>设备</dt><dd>env-macmini-01</dd>");
   });
 
-  it("submits blocker answer on Cmd/Ctrl+Enter while ignoring plain Enter and IME composition", async () => {
+  it("submits blocker answer on Cmd/Ctrl+Enter while ignoring plain Enter and IME composition",
+    async () => {
     mode.hooks = true;
-    const blocked: TicketRecord = { ...ticket, id: "blocked-task", status: "blocked", waiting: { reason: "user", since: 2, detail: "复用端口？" } };
+    const blocked: TicketRecord = { ...ticket, id: "blocked-task", status: "blocked",
+      waiting: { reason: "user", since: 2, detail: "复用端口？" } };
     const mkKey = (ov: Partial<KeyboardEvent<HTMLTextAreaElement>> & { isComposing?: boolean } = {}) => {
       const { isComposing = false, ...rest } = ov;
-      return { key: "Enter", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, keyCode: 13, nativeEvent: { isComposing }, preventDefault: vi.fn(), ...rest } as unknown as KeyboardEvent<HTMLTextAreaElement>;
+      return { key: "Enter", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
+        keyCode: 13,
+        nativeEvent: { isComposing }, preventDefault: vi.fn(), ...rest } as unknown as KeyboardEvent<HTMLTextAreaElement>;
     };
     const renderBlocker = (onAnswerBlocker = vi.fn(async () => {})) => {
       const tree = renderWithHooks(() => KuloTaskProjection({
-        detail: { ticket: blocked, transcript: [], live: { busy: false, activeTools: [], queuedCount: 0 } },
+        detail: { ticket: blocked, transcript: [],
+          live: { busy: false, activeTools: [], queuedCount: 0 } },
         roleLabel: "开发者", deviceName: "书房 Mac mini", onAnswerBlocker,
-        onStop: vi.fn(), onRetry: vi.fn(async () => {}), onArchiveClose: vi.fn(async () => {}), onDefer: vi.fn(),
+        onStop: vi.fn(), onRetry: vi.fn(async () => {}), onArchiveClose: vi.fn(async () =>
+          {}), onDefer: vi.fn(),
       }));
-      return { area: findElements<ComponentProps<typeof TextArea>>(tree, TextArea)[0]!, onAnswerBlocker };
+      return { area: findElements<ComponentProps<typeof TextArea>>(tree, TextArea)[0]!,
+        onAnswerBlocker };
     };
     const onCmd = vi.fn(async () => {});
     renderBlocker(onCmd).area.props.onChange?.({ target: { value: "继续使用 8888" } } as never);
@@ -162,15 +185,24 @@ describe("task detail projection", () => {
   });
 
   it("groups timeline tool calls, summarizes args, and isolates HTML preview via CSP", () => {
-    const call = (id: string, name = "bash") => ({ id, name, argsSummary: '{"command":"wc -c index.html"}' });
-    const msg = (id: number, ov: Partial<ChatDisplayItem> = {}): ChatDisplayItem => ({ id, role: "assistant", text: "", ...ov });
-    const entries = taskTimeline([msg(1, { toolCalls: [call("a"), call("b")] }), msg(2, { toolCalls: [call("c")] }), msg(3, { text: "保存" }), msg(4, { toolCalls: [call("d")] })]);
+    const call = (id: string, name = "bash") =>
+      ({ id, name, argsSummary: '{"command":"wc -c index.html"}' });
+    const msg = (id: number, ov: Partial<ChatDisplayItem> = {}): ChatDisplayItem =>
+      ({ id, role: "assistant", text: "", ...ov });
+    const entries = taskTimeline([msg(1, { toolCalls: [call("a"), call("b")] }),
+      msg(2, { toolCalls: [call("c")] }),
+      msg(3, { text: "保存" }), msg(4, { toolCalls: [call("d")] })]);
     expect(entries.map((e) => e.kind)).toEqual(["tools", "message", "tools"]);
-    expect(taskTimeline([msg(1), msg(2, { thinking: "检查" }), msg(3, { parts: [{ partId: "f", type: "file", assetId: "att_1" }] })])).toHaveLength(2);
+    expect(taskTimeline([msg(1), msg(2, { thinking: "检查" }),
+      msg(3, { parts: [{ partId: "f", type: "file", assetId: "att_1" }] })])).toHaveLength(2);
     expect(toolActionSummary(call("a"))).toBe("wc -c index.html");
-    expect(toolActionSummary({ ...call("a"), argsSummary: '{"command":"trunc...' })).toBe('{"command":"trunc...');
+    expect(toolActionSummary({ ...call("a"),
+      argsSummary: '{"command":"trunc...' })).toBe('{"command":"trunc...');
 
-    const html = renderToStaticMarkup(<TaskTimeline ticketId="t1" roleLabel="开发者" live={{ busy: false, activeTools: [], queuedCount: 0 }} transcript={[msg(1, { role: "user", text: "生成页面", createdAt: 1 }), msg(2, { toolCalls: [{ ...call("f"), result: { text: "读取失败", isError: true } }] })]} />);
+    const html = renderToStaticMarkup(<TaskTimeline ticketId="t1" roleLabel="开发者" live={{ busy: false,
+      activeTools: [], queuedCount: 0 }} transcript={[msg(1,
+        { role: "user", text: "生成页面", createdAt: 1 }),
+        msg(2, { toolCalls: [{ ...call("f"), result: { text: "读取失败", isError: true } }] })]} />);
     expect(html).toContain("任务执行时间线");
     expect(html).toContain("读取失败");
     expect(html).toContain('data-error="true"');

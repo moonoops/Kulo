@@ -27,14 +27,12 @@ async function createHub() {
   const roomPublicKey = spki.subarray(spki.length - 32).toString("base64url");
   const roomId = await S.deriveRoomId(roomPublicKey);
   const sig = (d: Uint8Array) => sign(null, Buffer.from(d), pair.privateKey).toString("base64url");
-  return {
-    roomId, roomPublicKey,
+  return { roomId, roomPublicKey,
     signVoucher: (f: Parameters<typeof S.buildHubGrantVoucherMessage>[0]) => sig(S.buildHubGrantVoucherMessage(f)),
     signWsProof: (f: { clusterEpoch: number; ts: number; nonce: string }) =>
       `${f.ts}.${f.nonce}.${sig(S.buildHubWsProofMessage({ roomId, ...f }))}`,
     signRevoke: (f: Omit<Parameters<typeof S.buildHubRevokeProofMessage>[0], "roomId">) =>
-      sig(S.buildHubRevokeProofMessage({ roomId, ...f })),
-  };
+      sig(S.buildHubRevokeProofMessage({ roomId, ...f })), };
 }
 
 function createPiSigner(kid = "google-pi-1") {
@@ -43,8 +41,7 @@ function createPiSigner(kid = "google-pi-1") {
   const digest = randomBytes(32);
   const certB64 = digest.toString("base64url");
   const enc = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url");
-  return {
-    certHex: digest.toString("hex"), certB64,
+  return { certHex: digest.toString("hex"), certB64,
     jwk: { kid, kty: "EC" as const, crv: "P-256" as const, x: jwk.x!, y: jwk.y!, alg: "ES256" as const },
     token(o: { challenge: string; roomId: string; deviceId: string; env: S.SignalEnv; now: number; overrides?: Record<string, unknown> }) {
       const cd = S.buildSignalAttestClientData({ ...o, platform: "android", bundleId: "io.kulo.app" });
@@ -71,8 +68,7 @@ class MockWs implements CF.CfWebSocket {
   accept() { this.accepted = true; }
   serializeAttachment(v: unknown) { this.attachment = structuredClone(v); }
   deserializeAttachment() { return structuredClone(this.attachment); }
-  send(data: string) { if (!this.closed) this.peer?.received.push(data); }
-  close(code = 1000, reason = "") {
+  send(data: string) { if (!this.closed) this.peer?.received.push(data); } close(code = 1000, reason = "") {
     if (this.closed) return;
     Object.assign(this, { closed: true, closeCode: code, closeReason: reason });
     if (this.peer && !this.peer.closed) Object.assign(this.peer, { closed: true, closeCode: code, closeReason: reason });
@@ -97,27 +93,23 @@ async function setupCf(opts: { env?: Partial<CF.CloudflareSignalWorkerEnv>; secr
   let clock = NOW;
   const auth = opts.withAuth ? F.createAttestAuthority() : undefined;
   const SIGNAL_AUTH = F.createTestDurableNamespace(ctx => new CF.SignalAuthDurableObject(ctx), { freshActorPerCall: true });
-  type Shard = { storage: F.MockDurableStorage; sockets: Map<MockWs, Set<string>>; autoResponse?: CF.CfWebSocketRequestResponsePair; actor: CF.HubSignalRoomDurableObject; hib(): void };
+  type Shard = { storage: F.MockDurableStorage; sockets: Map<MockWs,
+    Set<string>>; autoResponse?: CF.CfWebSocketRequestResponsePair; actor: CF.HubSignalRoomDurableObject; hib(): void };
   const shards = new Map<string, Shard>();
   const visits: string[] = [];
   let env!: CF.CloudflareSignalWorkerEnv;
   const makeActor = (sh: Shard) => new CF.HubSignalRoomDurableObject({
-    storage: sh.storage, blockConcurrencyWhile: op => op(),
-    acceptWebSocket: (ws, tags = []) => {
+    storage: sh.storage, blockConcurrencyWhile: op => op(), acceptWebSocket: (ws, tags = []) => {
       const s = ws as MockWs;
       s.accept();
       sh.sockets.set(s, new Set(tags));
       s.onClosePeer = () => void sh.sockets.delete(s);
-    },
-    getWebSockets: tag => Array.from(sh.sockets).flatMap(([s, t]) => s.closed ? (sh.sockets.delete(s), []) : !tag || t.has(tag) ? [s] : []),
-    setWebSocketAutoResponse: p => { sh.autoResponse = p; },
-  }, env, {
-    now: () => clock,
-    createWebSocketPair: () => {
+    }, getWebSockets: tag =>
+      Array.from(sh.sockets).flatMap(([s, t]) => s.closed ? (sh.sockets.delete(s), []) : !tag || t.has(tag) ? [s] : []),
+    setWebSocketAutoResponse: p => { sh.autoResponse = p; }, }, env, { now: () => clock, createWebSocketPair: () => {
       const [c, s] = [new MockWs(), new MockWs()];
       return (c.peer = s, s.peer = c, { 0: c, 1: s } as CF.CfWebSocketPair);
-    },
-    createUpgradeResponse: cli => {
+    }, createUpgradeResponse: cli => {
       const r = new Response(null, { status: 200, headers: { "x-mock-ws-upgrade": "101" } });
       return (upSocks.set(r, cli as MockWs), r);
     },
@@ -125,18 +117,16 @@ async function setupCf(opts: { env?: Partial<CF.CloudflareSignalWorkerEnv>; secr
   const shard = (name: string): Shard => {
     let sh = shards.get(name);
     if (!sh) {
-      sh = { storage: new F.MockDurableStorage(), sockets: new Map(), actor: undefined as never, hib() { this.actor = makeActor(this); } };
+      sh = { storage: new F.MockDurableStorage(), sockets: new Map(), actor: undefined as never, hib() {
+        this.actor = makeActor(this); } };
       sh.actor = makeActor(sh);
       shards.set(name, sh);
     }
     return sh;
   };
-  const SIGNAL_ROOM: CF.CfDurableObjectNamespace = {
-    idFromName: n => n,
-    get: id => ({ fetch: r => (visits.push(String(id)), shard(String(id)).actor.fetch(r)) }),
-  };
-  env = {
-    APPLE_TEAM_ID: F.TEST_TEAM, SIGNAL_SEAL_KEYS: SEAL_SETTING, ATTEST_MODE: opts.secret ? "secret" : "strict",
+  const SIGNAL_ROOM: CF.CfDurableObjectNamespace = { idFromName: n => n,
+    get: id => ({ fetch: r => (visits.push(String(id)), shard(String(id)).actor.fetch(r)) }), };
+  env = { APPLE_TEAM_ID: F.TEST_TEAM, SIGNAL_SEAL_KEYS: SEAL_SETTING, ATTEST_MODE: opts.secret ? "secret" : "strict",
     ...(opts.secret ? { SIGNAL_REGISTER_SECRET: DEV_SECRET } : {}),
     ALLOW_SANDBOX_ATTEST: "true", SIGNAL_AUTH, SIGNAL_ROOM, ...opts.env,
   };
@@ -147,25 +137,26 @@ async function setupCf(opts: { env?: Partial<CF.CloudflareSignalWorkerEnv>; secr
     sh.actor.webSocketMessage(ws.peer!, typeof msg === "string" || msg instanceof ArrayBuffer ? msg : JSON.stringify(msg));
   const grant = async (hub: HubId, deviceId: string, keyId: string) => {
     const ch = (await req("/v1/challenge")).body.challenge as string;
-    const res = await req("/v1/signal/grant", {
-      headers: { "x-kulo-signal-register-secret": DEV_SECRET },
-      body: { ...IOS, keyId, attestationObject: "AA", challenge: ch, env: "production", ...vGrant(hub, "hub-primary", deviceId, clock + 300_000) },
+    const res = await req("/v1/signal/grant", { headers: { "x-kulo-signal-register-secret": DEV_SECRET },
+      body: { ...IOS, keyId, attestationObject: "AA", challenge: ch, env: "production",
+        ...vGrant(hub, "hub-primary", deviceId, clock + 300_000) },
     });
     expect(res.status).toBe(200);
     return res.body as { clientSignalToken: string; hubSignalToken: string; grantGeneration: number; expiresAt: number };
   };
-  return {
-    env, handler, req, open, send, grant, visits, shard, auth: auth!,
-    now: () => clock, setNow: (t: number) => { clock = t; }, adv: (ms: number) => { clock += ms; },
+  return { env, handler, req, open, send, grant, visits, shard, auth: auth!,
+    now: () => clock, setNow: (t: number) => { clock = t; }, adv: (ms: number) => {
+      clock += ms; },
   };
 }
 
 function openNodeWs(port: number, path: string, headers: Record<string, string>) {
-  return new Promise<{ socket: Socket; sendText(t: string): void; sendBin(b: Buffer): void; next(): Promise<{ opcode: number; payload: Buffer }> }>((resolve, reject) => {
-    http.request({
-      host: "127.0.0.1", port, path,
-      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": randomBytes(16).toString("base64"), ...headers },
-    }).on("error", reject).on("response", res => reject(new Error(`HTTP_${res.statusCode}`))).on("upgrade", (_res, socket, head) => {
+  return new Promise<{ socket: Socket; sendText(t: string): void; sendBin(b: Buffer): void; next(): Promise<{ opcode: number; payload: Buffer }> }>((resolve,
+    reject) => {
+    http.request({ host: "127.0.0.1", port, path,
+      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": randomBytes(16).toString("base64"), ...headers }, }).on("error", reject).on("response",
+      res => reject(new Error(`HTTP_${res.statusCode}`))).on("upgrade", (_res, socket, head) => {
       let buf: Buffer = head.length ? Buffer.from(head) : Buffer.alloc(0);
       const q: { opcode: number; payload: Buffer }[] = [];
       const wait: ((m: { opcode: number; payload: Buffer }) => void)[] = [];
@@ -180,8 +171,7 @@ function openNodeWs(port: number, path: string, headers: Record<string, string>)
           const msg = { opcode, payload: Buffer.from(buf.subarray(off, off + len)) };
           buf = buf.subarray(off + len);
           const w = wait.shift();
-          if (w) w(msg);
-          else q.push(msg);
+          if (w) w(msg); else q.push(msg);
         }
       };
       socket.on("data", (c: Buffer) => {
@@ -194,8 +184,7 @@ function openNodeWs(port: number, path: string, headers: Record<string, string>)
         const hdr = data.length < 126 ? Buffer.from([0x80 | op, 0x80 | data.length]) : Buffer.from([0x80 | op, 0x80 | 126, data.length >> 8, data.length & 0xff]);
         socket.write(Buffer.concat([hdr, mask, Buffer.from(data.map((b, i) => b ^ mask[i & 3]!))]));
       };
-      resolve({
-        socket, sendText: t => send(0x1, Buffer.from(t, "utf8")), sendBin: b => send(0x2, b),
+      resolve({ socket, sendText: t => send(0x1, Buffer.from(t, "utf8")), sendBin: b => send(0x2, b),
         next: () => q.length ? Promise.resolve(q.shift()!) : new Promise(r => wait.push(r)),
       });
     }).end();
@@ -213,20 +202,24 @@ describe("Ed25519 room ownership + dual-factor hardware attestation", () => {
     const base = { ...IOS, keyId: dev.keyId, env: "production" as const, ...vGrant(hub, "hub-alpha", devId) };
     const reqGrant = async (proof: (cd: Uint8Array) => object) => {
       const ch = (await cf.req("/v1/challenge", { ip: "198.51.100.1" })).body.challenge as string;
-      const cd = S.buildSignalAttestClientData({ challenge: ch, roomId: hub.roomId, deviceId: devId, env: "production", platform: "ios", bundleId: "io.kulo.app" });
+      const cd = S.buildSignalAttestClientData({ challenge: ch, roomId: hub.roomId, deviceId: devId,
+        env: "production", platform: "ios", bundleId: "io.kulo.app" });
       return cf.req("/v1/signal/grant", { ip: "198.51.100.1", body: { ...base, challenge: ch, ...proof(cd) } });
     };
-    const g1 = await reqGrant(cd => ({ attestationObject: F.buildAppleAttestation(cf.auth, dev, { env: "production", bundleId: "io.kulo.app", clientData: cd }) }));
+    const g1 = await reqGrant(cd =>
+      ({ attestationObject: F.buildAppleAttestation(cf.auth, dev, { env: "production", bundleId: "io.kulo.app", clientData: cd }) }));
     expect(g1.status).toBe(200);
     expect(g1.body).toMatchObject({ grantGeneration: 1, expiresAt: NOW + S.PRODUCTION_SIGNAL_TOKEN_TTL_MS });
     expect([g1.body.clientSignalToken, g1.body.hubSignalToken]).toEqual([expect.stringMatching(/^kps1\.k1\./), expect.stringMatching(/^kps1\.k1\./)]);
-    const g2 = await reqGrant(cd => ({ assertion: F.buildAppleAssertion(dev, { bundleId: "io.kulo.app", clientData: cd, count: 1, raw: true }), includeHubToken: false }));
+    const g2 = await reqGrant(cd =>
+      ({ assertion: F.buildAppleAssertion(dev, { bundleId: "io.kulo.app", clientData: cd, count: 1, raw: true }), includeHubToken: false }));
     expect([g2.status, g2.body.grantGeneration, g2.body.hubSignalToken]).toEqual([200, 2, undefined]);
     expect(await reqGrant(cd => ({ assertion: F.buildAppleAssertion(dev, { bundleId: "io.kulo.app", clientData: cd, count: 1 }) })))
       .toEqual({ status: 409, body: { ok: false, code: "stale_assertion_counter" } });
   });
 
-  it("blocks room hijack, tampered/expired vouchers, enforces <= 24h sandbox TTL, and blocks sandbox at edge with 0 DO wake", async () => {
+  it("blocks room hijack, tampered/expired vouchers, enforces <= 24h sandbox TTL, and blocks sandbox at edge with 0 DO wake",
+    async () => {
     const cf = await setupCf({ withAuth: true });
     const [dev, victim, attacker] = [F.createAppleDevice(), await createHub(), await createHub()];
     const devId = "device-1111111111111111";
@@ -234,17 +227,15 @@ describe("Ed25519 room ownership + dual-factor hardware attestation", () => {
     const attempt = async (patch: Record<string, unknown>) => {
       const ch = (await cf.req("/v1/challenge")).body.challenge as string;
       const env = (patch.env as S.SignalEnv | undefined) ?? "production";
-      const cd = S.buildSignalAttestClientData({ challenge: ch, roomId: victim.roomId, deviceId: devId, env, platform: "ios", bundleId: "io.kulo.app" });
-      return cf.req("/v1/signal/grant", {
-        body: {
+      const cd = S.buildSignalAttestClientData({ challenge: ch, roomId: victim.roomId, deviceId: devId, env,
+        platform: "ios", bundleId: "io.kulo.app" });
+      return cf.req("/v1/signal/grant", { body: {
           ...IOS, keyId: dev.keyId, challenge: ch, env, roomPublicKey: victim.roomPublicKey, ...vf,
           attestationObject: F.buildAppleAttestation(cf.auth, dev, { env, bundleId: "io.kulo.app", clientData: cd }),
-          hubGrantVoucher: victim.signVoucher(vf), ...patch,
-        },
+          hubGrantVoucher: victim.signVoucher(vf), ...patch, },
       });
     };
-    for (const bad of [
-      { roomPublicKey: attacker.roomPublicKey, hubGrantVoucher: attacker.signVoucher(vf) },
+    for (const bad of [{ roomPublicKey: attacker.roomPublicKey, hubGrantVoucher: attacker.signVoucher(vf) },
       { hubGrantVoucher: attacker.signVoucher(vf) }, { spkiSHA256: "cd".repeat(32) },
       { voucherExp: NOW - 1, hubGrantVoucher: victim.signVoucher({ ...vf, voucherExp: NOW - 1 }) },
     ]) errOf(await attempt(bad), 401, "invalid_voucher");
@@ -254,7 +245,8 @@ describe("Ed25519 room ownership + dual-factor hardware attestation", () => {
     const unsealed = await S.unsealSignalToken(await S.parseSealKeyRing(SEAL_SETTING), sb.body.clientSignalToken as string, NOW);
     expect([unsealed.env, unsealed.exp - unsealed.iat]).toEqual(["sandbox", S.SANDBOX_SIGNAL_TOKEN_TTL_MS]);
 
-    const prodOnly = await CF.createCloudflareSignalWorkerHandler({ ...cf.env, ALLOW_SANDBOX_ATTEST: "false" }, { now: cf.now, trustedRoots: [cf.auth.root] });
+    const prodOnly = await CF.createCloudflareSignalWorkerHandler({ ...cf.env, ALLOW_SANDBOX_ATTEST: "false" },
+      { now: cf.now, trustedRoots: [cf.auth.root] });
     cf.visits.length = 0;
     const blocked = await wsReq(prodOnly, "/v1/room/ws", { token: sb.body.clientSignalToken as string });
     expect([blocked.status, await blocked.json(), cf.visits]).toEqual([403, { ok: false, code: "sandbox_disabled" }, []]);
@@ -262,13 +254,13 @@ describe("Ed25519 room ownership + dual-factor hardware attestation", () => {
 
   it("verifies Google Play Integrity 4-factor verdicts", async () => {
     const [pi, hub] = [createPiSigner(), await createHub()];
-    const cf = await setupCf({ env: { PLAY_INTEGRITY_CERT_DIGESTS: pi.certHex, PLAY_INTEGRITY_PUBLIC_KEYS: JSON.stringify({ keys: [pi.jwk] }) } });
+    const cf = await setupCf({ env: { PLAY_INTEGRITY_CERT_DIGESTS: pi.certHex,
+      PLAY_INTEGRITY_PUBLIC_KEYS: JSON.stringify({ keys: [pi.jwk] }) } });
     const devId = "device-android0001";
     const vg = vGrant(hub, "hub-alpha", devId);
     const run = async (overrides?: Record<string, unknown>) => {
       const ch = (await cf.req("/v1/challenge")).body.challenge as string;
-      return cf.req("/v1/signal/grant", {
-        body: {
+      return cf.req("/v1/signal/grant", { body: {
           attestPlatform: "google_play_integrity", platform: "android", bundleId: "io.kulo.app",
           keyId: "android-install-key-0123456789abcdef", challenge: ch, env: "production", ...vg,
           integrityToken: pi.token({ challenge: ch, roomId: hub.roomId, deviceId: devId, env: "production", now: NOW, overrides }),
@@ -276,11 +268,11 @@ describe("Ed25519 room ownership + dual-factor hardware attestation", () => {
       });
     };
     expect(await run()).toMatchObject({ status: 200, body: { grantGeneration: 1 } });
-    for (const ov of [
-      { deviceIntegrity: { deviceRecognitionVerdict: ["MEETS_BASIC_INTEGRITY"] } },
-      { appIntegrity: { appRecognitionVerdict: "UNRECOGNIZED_VERSION", packageName: "io.kulo.app", certificateSha256Digests: [pi.certB64] } },
-      { appIntegrity: { appRecognitionVerdict: "PLAY_RECOGNIZED", packageName: "io.kulo.app", certificateSha256Digests: [F.fillB64(0x99, true)] } },
-    ]) errOf(await run(ov), 401, "invalid_play_integrity");
+    for (const ov of [{ deviceIntegrity: { deviceRecognitionVerdict: ["MEETS_BASIC_INTEGRITY"] } },
+      { appIntegrity: { appRecognitionVerdict: "UNRECOGNIZED_VERSION", packageName: "io.kulo.app",
+        certificateSha256Digests: [pi.certB64] } },
+      { appIntegrity: { appRecognitionVerdict: "PLAY_RECOGNIZED", packageName: "io.kulo.app",
+        certificateSha256Digests: [F.fillB64(0x99, true)] } },]) errOf(await run(ov), 401, "invalid_play_integrity");
   });
 });
 
@@ -291,7 +283,8 @@ describe("10-minute remote pairing room (anti-squat, IP limits, alarm cleanup)",
     const secret = "secret-qr-preimage-128bit-xyz001";
     const joinSecretHash = await S.computePairingJoinSecretHash(secret);
     const mk = (ip: string) => cf.req("/v1/pairing/session", { ip, body: { hubId: "hub-home", spkiSHA256: SPKI, joinSecretHash } });
-    const del = (tok: unknown) => cf.req("/v1/pairing/session", { method: "DELETE", headers: { authorization: `Bearer ${tok as string}` } });
+    const del = (tok: unknown) =>
+      cf.req("/v1/pairing/session", { method: "DELETE", headers: { authorization: `Bearer ${tok as string}` } });
 
     const s1 = await mk("203.0.113.10");
     expect([s1.status, s1.body.expiresAt, s1.body.iceServers]).toEqual([200, NOW + S.PAIRING_SESSION_TTL_MS, STUN]);
@@ -321,9 +314,11 @@ describe("10-minute remote pairing room (anti-squat, IP limits, alarm cleanup)",
     errOf(await join(attacker, secret, 1), 409, "pairing_slot_taken");
 
     expect((await wsReq(cf.handler, "/v1/room/ws", { token: hubTok })).status).toBe(401);
-    const [hubWs, cliWs] = [await cf.open({ token: hubTok }, "/v1/pairing/ws"), await cf.open({ token: joined.body.clientPairingToken as string }, "/v1/pairing/ws")];
+    const [hubWs, cliWs] = [await cf.open({ token: hubTok }, "/v1/pairing/ws"),
+      await cf.open({ token: joined.body.clientPairingToken as string }, "/v1/pairing/ws")];
     const sh = cf.shard(`pair:${sessionId}`);
-    await cf.send(sh, cliWs, { type: "dial_request", attemptId: "pair-1", ufrag: "u1", pwd: "p1", candidates: ["candidate:1 1 udp 1 1.2.3.4 4000 typ srflx"] });
+    await cf.send(sh, cliWs,
+      { type: "dial_request", attemptId: "pair-1", ufrag: "u1", pwd: "p1", candidates: ["candidate:1 1 udp 1 1.2.3.4 4000 typ srflx"] });
     expect(hubWs.received.some(m => J(m).type === "dial_request")).toBe(true);
 
     cf.adv(S.PAIRING_SESSION_TTL_MS);
@@ -339,23 +334,28 @@ describe("10-minute remote pairing room (anti-squat, IP limits, alarm cleanup)",
   });
 });
 
-describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-relay hard locks", () => {
-  it("supports multi-device revocation, epoch bump, clusterEpoch 4010 fencing, and edge pre-auth", async () => {
+describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-relay hard locks",
+  () => {
+  it("supports multi-device revocation, epoch bump, clusterEpoch 4010 fencing, and edge pre-auth",
+    async () => {
     const cf = await setupCf({ secret: true });
     const hub = await createHub();
     const [keyA, keyB] = [F.fillB64(0x11), F.fillB64(0x22)];
     const [gA, gB] = [await cf.grant(hub, "device-aaaaaaaaaaaaaaaa", keyA), await cf.grant(hub, "device-bbbbbbbbbbbbbbbb", keyB)];
 
     cf.visits.length = 0;
-    expect([(await wsReq(cf.handler, "/v1/room/ws")).status, (await wsReq(cf.handler, "/v1/room/ws", { token: "kps1.k1.tampered" })).status]).toEqual([401, 401]);
+    expect([(await wsReq(cf.handler, "/v1/room/ws")).status,
+      (await wsReq(cf.handler, "/v1/room/ws", { token: "kps1.k1.tampered" })).status]).toEqual([401, 401]);
     const badProof = await wsReq(cf.handler, "/v1/room/ws", {
       token: gA.hubSignalToken, clusterEpoch: 5, hubProof: hub.signWsProof({ clusterEpoch: 4, ts: NOW, nonce: "nonce-1234567890abcdef" }),
     });
     expect([badProof.status, await badProof.json(), cf.visits]).toEqual([401, { ok: false, code: "invalid_hub_proof" }, []]);
 
-    const hub5 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 5, hubProof: hub.signWsProof({ clusterEpoch: 5, ts: NOW, nonce: "nonce-1234567890abcdef" }) });
+    const hub5 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 5,
+      hubProof: hub.signWsProof({ clusterEpoch: 5, ts: NOW, nonce: "nonce-1234567890abcdef" }) });
     expect([hub5.closed, J(hub5.received[0]!)]).toEqual([false, expect.objectContaining({ type: "ice_config", roomEpoch: 1 })]);
-    const stale4 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 4, hubProof: hub.signWsProof({ clusterEpoch: 4, ts: NOW, nonce: "nonce-stale-1234567890" }) });
+    const stale4 = await cf.open({ token: gA.hubSignalToken, clusterEpoch: 4,
+      hubProof: hub.signWsProof({ clusterEpoch: 4, ts: NOW, nonce: "nonce-stale-1234567890" }) });
     expect([stale4.closeCode, stale4.closeReason, hub5.closed]).toEqual([4010, "stale_cluster_epoch", false]);
 
     const [cA, cB] = [await cf.open({ token: gA.clientSignalToken }), await cf.open({ token: gB.clientSignalToken })];
@@ -365,7 +365,8 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
       target: { deviceHash: hashA, grantGeneration: 1 }, ts: NOW, nonce: "revoke-nonce-0001-abcdef",
       signature: hub.signRevoke({ targetDeviceHash: hashA, targetGrantGeneration: 1, ts: NOW, nonce: "revoke-nonce-0001-abcdef" }),
     };
-    expect(await cf.req("/v1/signal/revoke", { body: revBody })).toEqual({ status: 200, body: { ok: true, minRoomEpoch: 1, kickedCount: 1 } });
+    expect(await cf.req("/v1/signal/revoke", { body: revBody })).toEqual({ status: 200,
+      body: { ok: true, minRoomEpoch: 1, kickedCount: 1 } });
     expect([cA.closeCode, cA.closeReason, cB.closed, hub5.closed]).toEqual([4003, "grant_revoked", false, false]);
     expect((await cf.open({ token: gA.clientSignalToken })).closeCode).toBe(4003);
     expect((await cf.req("/v1/signal/revoke", { body: revBody })).status).toBe(401);
@@ -375,14 +376,18 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     const bump = await cf.req("/v1/signal/revoke", {
       body: {
         hubSignalToken: gA.hubSignalToken, roomId: hub.roomId, roomPublicKey: hub.roomPublicKey, bumpRoomEpoch: true,
-        ts: NOW, nonce: "bump-nonce-0002-abcdef01", signature: hub.signRevoke({ bumpRoomEpoch: true, ts: NOW, nonce: "bump-nonce-0002-abcdef01" }),
+        ts: NOW, nonce: "bump-nonce-0002-abcdef01", signature: hub.signRevoke({ bumpRoomEpoch: true,
+          ts: NOW,
+          nonce: "bump-nonce-0002-abcdef01" }),
       },
     });
     expect([bump, hub5.closeCode]).toEqual([{ status: 200, body: { ok: true, minRoomEpoch: 2, kickedCount: 1 } }, 4003]);
   });
 
-  it("preserves rate limits, trickle caps, and expiry across Hibernation with ZERO hot-path SQLite writes", async () => {
-    const ice = [{ urls: ["stun:stun.kulo.example:3478", "turns:turn.kulo.example:5349?transport=tcp"], username: "u-temp", credential: "c-temp", expiresAt: NOW + 3600_000 }];
+  it("preserves rate limits, trickle caps, and expiry across Hibernation with ZERO hot-path SQLite writes",
+    async () => {
+    const ice = [{ urls: ["stun:stun.kulo.example:3478", "turns:turn.kulo.example:5349?transport=tcp"],
+      username: "u-temp", credential: "c-temp", expiresAt: NOW + 3600_000 }];
     const cf = await setupCf({ secret: true, env: { SIGNAL_ICE_SERVERS_JSON: JSON.stringify(ice) } });
     const hub = await createHub();
     const g = await cf.grant(hub, "device-hib0001", F.fillB64(0x33));
@@ -397,7 +402,9 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     await cf.send(sh, cliWs, "ping");
     expect([cliWs.received.at(-1), (cliWs.peer!.attachment as S.SignalSocketAttachment).msgCount]).toEqual(["pong", 0]);
     await cf.send(sh, cliWs, { type: "dial_request", attemptId: "att-1", ufrag: "u", pwd: "p" });
-    const trickle = (i: number) => cf.send(sh, cliWs, { type: "trickle_candidate", attemptId: "att-1", candidate: `candidate:${i} 1 udp 1 1.2.3.4 ${5000 + i} typ srflx` });
+    const trickle = (i: number) =>
+      cf.send(sh, cliWs,
+        { type: "trickle_candidate", attemptId: "att-1", candidate: `candidate:${i} 1 udp 1 1.2.3.4 ${5000 + i} typ srflx` });
     for (let i = 0; i < 10; i++) await trickle(i);
     expect(sh.storage.putCount).toBe(puts0);
 
@@ -427,9 +434,11 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     expect(expWs.closeCode).toBe(4001);
   });
 
-  it("enforces 8-client cap (4005), replace (4004), 30s dial alarm, requireHubWsProof, seal rotation, TURN fallback, and Worker default", async () => {
+  it("enforces 8-client cap (4005), replace (4004), 30s dial alarm, requireHubWsProof, seal rotation, TURN fallback, and Worker default",
+    async () => {
     const rotated = `k1:${F.fillB64(0x51, true)},k2:${F.fillB64(0x88, true)}`;
-    const cf = await setupCf({ secret: true, env: { REQUIRE_HUB_WS_PROOF: "true", SIGNAL_SEAL_KEYS: rotated, SIGNAL_ACTIVE_SEAL_KID: "k2" } });
+    const cf = await setupCf({ secret: true,
+      env: { REQUIRE_HUB_WS_PROOF: "true", SIGNAL_SEAL_KEYS: rotated, SIGNAL_ACTIVE_SEAL_KID: "k2" } });
     const hub = await createHub();
     const g0 = await cf.grant(hub, "device-cap-0", F.fillB64(0xa0));
     expect(g0.clientSignalToken).toMatch(/^kps1\.k2\./);
@@ -453,7 +462,8 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     expect([clients[0]!.closeCode, rep0.closed]).toEqual([4004, false]);
 
     const sh = cf.shard(`room:${hub.roomId}`);
-    const hubWs = await cf.open({ token: g0.hubSignalToken, clusterEpoch: 1, hubProof: hub.signWsProof({ clusterEpoch: 1, ts: NOW, nonce: "proof-nonce-0001-abcdef" }) });
+    const hubWs = await cf.open({ token: g0.hubSignalToken, clusterEpoch: 1,
+      hubProof: hub.signWsProof({ clusterEpoch: 1, ts: NOW, nonce: "proof-nonce-0001-abcdef" }) });
     expect(hubWs.closed).toBe(false);
     await cf.send(sh, rep0, { type: "dial_request", attemptId: "win-1", ufrag: "u", pwd: "p" });
     expect(sh.storage.alarmAt).toBe(NOW + S.SIGNAL_ACTIVE_WINDOW_MS);
@@ -465,13 +475,15 @@ describe("Hibernation anti-amnesia, revocation, clusterEpoch 4010, and anti-rela
     expect(S.resolveIceConfig([{ urls: ["turn:turn.example:3478"], username: "u", credential: "c", expiresAt: cf.now() - 1 }], cf.now()).iceServers).toEqual(STUN);
     expect([
       (await workerDefault.fetch(new Request("https://signal.kulo.dev/healthz"), cf.env)).status,
-      (await workerDefault.fetch(new Request("https://signal.kulo.dev/healthz"), {} as never)).status,
+      (await workerDefault.fetch(new Request("https://signal.kulo.dev/healthz"),
+        {} as never)).status,
     ]).toEqual([200, 503]);
   });
 });
 
 describe("Node 22 SQLite + RFC 6455 WebSocket adapter & static isolation guard", () => {
-  it("runs E2E HTTP + real RFC 6455 WS signaling on Node 22 with SQLite persistence across restart", async () => {
+  it("runs E2E HTTP + real RFC 6455 WS signaling on Node 22 with SQLite persistence across restart",
+    async () => {
     const dbPath = join(F.tempDir("p2p-signal-node-", onTestFinished), "signal.sqlite");
     const store = new NodeSqliteSignalStore(dbPath);
     const broker = new NodeSignalRoomBroker({ authStore: store, sqliteStore: store });
@@ -489,7 +501,9 @@ describe("Node 22 SQLite + RFC 6455 WebSocket adapter & static isolation guard",
       const challenge = (await req("/v1/challenge")).body.challenge as string;
       const g = (await req("/v1/signal/grant", {
         headers: { "x-kulo-signal-register-secret": DEV_SECRET },
-        body: { ...IOS, keyId: F.fillB64(0x77), attestationObject: "AA", challenge, env: "production", ...vGrant(hub, "hub-node", "device-node001", Date.now() + 300_000) },
+        body: { ...IOS, keyId: F.fillB64(0x77), attestationObject: "AA", challenge,
+          env: "production",
+          ...vGrant(hub, "hub-node", "device-node001", Date.now() + 300_000) },
       })).body as { clientSignalToken: string; hubSignalToken: string };
 
       await expect(openNodeWs(port, "/v1/room/ws", {})).rejects.toThrow("HTTP_401");
@@ -528,7 +542,8 @@ describe("Node 22 SQLite + RFC 6455 WebSocket adapter & static isolation guard",
     expect(await reopened.getAttestRecord(F.fillB64(0x77))).toMatchObject({ platform: "ios", grantGeneration: 1 });
   });
 
-  it("enforces Apache-2.0, zero runtime deps, @kulo/edge-core-only imports, and Worker purity", () => {
+  it("enforces Apache-2.0, zero runtime deps, @kulo/edge-core-only imports, and Worker purity",
+    () => {
     expect(F.checkEdgePackageIsolation(join(import.meta.dirname, ".."), { allowEdgeCore: true, minFiles: 9 }).violations).toEqual([]);
   });
 });

@@ -16,12 +16,8 @@ vi.mock("react", async (importOriginal) => {
   const { createReactHookHarness: create, mockReactModule } = await import("../../../test/helpers/react-harness");
   const h = create();
   harness.current = h;
-  return {
-    ...mockReactModule(actual, h),
-    memo: (component: unknown) => component,
-    useId: () => "topic-row-status",
-    useLayoutEffect: () => {},
-    useSyncExternalStore: (_sub: unknown, getSnapshot: () => unknown) => getSnapshot(),
+  return { ...mockReactModule(actual, h), memo: (component: unknown) => component, useId: () => "topic-row-status",
+    useLayoutEffect: () => {}, useSyncExternalStore: (_sub: unknown, getSnapshot: () => unknown) => getSnapshot(),
   };
 });
 vi.mock("../../kulo-i18n", async (importOriginal) => {
@@ -29,35 +25,22 @@ vi.mock("../../kulo-i18n", async (importOriginal) => {
   return { ...actual, useI18n: () => ({ t: (zh: string) => zh, language: "zh" }), translate: (zh: string) => zh };
 });
 vi.mock("../settings/use-provider-catalog", () => ({
-  useProviderCatalog: () => ({ providers: [], loading: false, error: undefined, refresh: vi.fn() }),
-}));
+  useProviderCatalog: () => ({ providers: [], loading: false, error: undefined, refresh: vi.fn() }), }));
 vi.mock("../settings/model-selection-fields", () => ({ ModelSelectionFields: () => null }));
 
-const antigravityClients = (): Record<string, ExternalClientConnection> => ({
-  "antigravity:macmini": {
-    id: "antigravity:macmini", kind: "antigravity", envId: "macmini", verifiedAt: 1, updatedAt: 1,
-    models: [
+const antigravityClients = (): Record<string, ExternalClientConnection> => ({ "antigravity:macmini": {
+    id: "antigravity:macmini", kind: "antigravity", envId: "macmini", verifiedAt: 1, updatedAt: 1, models: [
       { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"], isDefault: true },
-      { id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },
-    ],
-  },
-  "antigravity:macbook": {
+      { id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },], }, "antigravity:macbook": {
     id: "antigravity:macbook", kind: "antigravity", envId: "macbook", verifiedAt: 1, updatedAt: 1,
-    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high"] }],
-  },
+    models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high"] }], },
 });
 
-function modelSettings(overrides: {
-  model?: Partial<KuloSettingsView["blocks"]["model"]["value"]>;
+function modelSettings(overrides: { model?: Partial<KuloSettingsView["blocks"]["model"]["value"]>;
   externalClients?: Record<string, ExternalClientConnection>;
 } = {}): KuloSettingsView {
   const base = makeSettings({ externalClients: overrides.externalClients });
-  return {
-    ...base,
-    blocks: {
-      ...base.blocks,
-      model: {
-        revision: 3,
+  return { ...base, blocks: { ...base.blocks, model: { revision: 3,
         hasApiKey: false,
         value: {
           baseUrl: "http://127.0.0.1:9/v1",

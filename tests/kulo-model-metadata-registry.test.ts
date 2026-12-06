@@ -10,7 +10,8 @@ import type {
 import { startKuloHubServer } from "@kulo/hub";
 import { resolveHubConfig, type KuloModelConfig } from "../packages/hub/src/config.js";
 import { KuloProviderManager } from "../packages/hub/src/providers.js";
-import { KuloModelConfiguration, ModelConfigurationDoc, type ModelConfigurationOptions } from "../packages/hub/src/model-configuration.js";
+import { KuloModelConfiguration, ModelConfigurationDoc,
+  type ModelConfigurationOptions } from "../packages/hub/src/model-configuration.js";
 import { normalizeModelIdCandidates } from "../packages/hub/src/model-metadata-parser.js";
 import { KuloModelMetadataRegistry } from "../packages/hub/src/model-metadata-registry.js";
 import { HUB_TEST_ADMIN_TOKEN } from "./helpers/hub-auth.js";
@@ -43,13 +44,12 @@ const ac = (a: unknown[]) => expect.arrayContaining(a);
 const rejC = (p: Promise<unknown>, code: string) => expect(p).rejects.toMatchObject({ code });
 
 async function openRealHttp(stateDir: string, model?: Partial<KuloModelConfig>) {
-  const hub = await openTestHub({
-    config: {
+  const hub = await openTestHub({ config: {
       authToken: HUB_TEST_ADMIN_TOKEN, stateDir, identityDir: path.join(stateDir, "id"),
       localEnvRoot: path.join(stateDir, "rt"), enableLocalEnv: false, watchdogMinutes: 0,
       memory: { ...resolveHubConfig().memory, enabled: false },
-      model: { baseUrl: "http://127.0.0.1:9/v1", apiMode: OAI, apiKey: "", defaultProvider: "", defaultModel: "", thinkingLevel: "off", ...model },
-    },
+      model: { baseUrl: "http://127.0.0.1:9/v1", apiMode: OAI, apiKey: "", defaultProvider: "",
+        defaultModel: "", thinkingLevel: "off", ...model }, },
   });
   const srv = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0 });
   const close = autoCleanup(async () => {
@@ -74,11 +74,8 @@ afterEach(() => {
 
 describe("Model metadata registry, ETag cache, and live discovery", () => {
   it("normalizes IDs and resolves bundled offline snapshot defaults", async () => {
-    for (const [raw, want] of [
-      [`publishers/google/models/${G4C}`, [G4C]],
-      ["gpt-4.1-2025-04-14", ["gpt-4.1"]],
-      ["claude-sonnet-4-5-20250929", ["claude-sonnet-4-5", "claude-sonnet-4.5"]],
-      ["openai/o3-2025-04-16", ["o3"]],
+    for (const [raw, want] of [[`publishers/google/models/${G4C}`, [G4C]], ["gpt-4.1-2025-04-14", ["gpt-4.1"]],
+      ["claude-sonnet-4-5-20250929", ["claude-sonnet-4-5", "claude-sonnet-4.5"]], ["openai/o3-2025-04-16", ["o3"]],
     ] as const) eq(normalizeModelIdCandidates(raw), ac([...want]));
 
     const noNet = vi.fn().mockRejectedValue(new Error("offline"));
@@ -86,20 +83,22 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
     const m3 = ac(PDF3);
     const xh = oc({ xhigh: "xhigh" });
     const ws = { nativeTools: { webSearch: true } };
-    const row = (modelId: string, api: string, p: string | { baseUrl: string }, exp: Record<string, unknown>, allow?: boolean) =>
-      [{ modelId, api, ...(typeof p === "string" ? { preset: p } : p) }, exp, allow] as const;
-    const cases = [
-      row(G4C, VTX, VTX, { contextWindow: 1_048_576, maxTokens: 65_536, vision: true, reasoning: true, supportedThinkingLevels: LV3, modalities: ac(ALL_IN) }, false),
+    const row = (modelId: string, api: string, p: string | { baseUrl: string }, exp: Record<string, unknown>,
+      allow?: boolean) => [{ modelId, api, ...(typeof p === "string" ? { preset: p } : p) }, exp, allow] as const;
+    const cases = [row(G4C, VTX, VTX, { contextWindow: 1_048_576, maxTokens: 65_536, vision: true, reasoning: true,
+          supportedThinkingLevels: LV3, modalities: ac(ALL_IN) }, false),
       row(G4N, GEM, "google", { supportedThinkingLevels: LV4, thinkingLevelMap: xh }, false),
       row(G4N, VTX, VTX, { supportedThinkingLevels: LV4, thinkingLevelMap: xh }, false),
       row("gemini-4-live", GEM, "google", { id: "gemini-4-live", name: "Gemini 4 Live", purpose: "live", protocolAdapter: "gemini-live" }),
-      row("s3-pro-free", OAI, "fish-audio", { id: "s3-pro-free", name: "Fish Audio S3 Pro (Free)", purpose: "tts", protocolAdapter: "fish-tts", voices: ["default"] }),
+      row("s3-pro-free", OAI, "fish-audio",
+        { id: "s3-pro-free", name: "Fish Audio S3 Pro (Free)", purpose: "tts", protocolAdapter: "fish-tts", voices: ["default"] }),
       row(G54, RESP, "openai", { contextWindow: 1_050_000, maxTokens: 128_000, reasoning: true, ...ws, modalities: m3 }, true),
-      row("gpt-4.1-2025-04-14", RESP, "openai", { contextWindow: 1_047_576, maxTokens: 32_768, reasoning: false, thinkingEnabled: false, ...ws }, true),
+      row("gpt-4.1-2025-04-14", RESP, "openai",
+        { contextWindow: 1_047_576, maxTokens: 32_768, reasoning: false, thinkingEnabled: false, ...ws }, true),
       row("claude-opus-4-6", ANT, "anthropic", { contextWindow: 1_000_000, maxTokens: 128_000, ...ws, modalities: m3 }, true),
       row(`openai/${G54}`, OAI, "openrouter", {}, true),
-      row(G54, RESP, { baseUrl: "https://px.test/v1" }, { contextWindow: 1_050_000, modalities: m3 }, false),
-    ];
+      row(G54, RESP, { baseUrl: "https://px.test/v1" },
+        { contextWindow: 1_050_000, modalities: m3 }, false),];
     for (const [req, exp, allow] of cases) {
       const res = await mgr.resolveModelMetadata(req as never);
       expect(res.model, req.modelId).toMatchObject(exp);
@@ -115,15 +114,18 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
     const dir = useTempDir("kulo-et-");
     writeFile(path.join(dir, "model-registry-cache.json"), "{bad");
     let calls = 0;
-    const j200 = (b: unknown, etag: string) =>
-      new Response(JSON.stringify(b), { status: 200, headers: { "Content-Type": "application/json", etag } });
-    const g9 = { id: "gpt-9", name: "G9", reasoning: true, modalities: { input: PDF3, output: ["text"] }, limit: { context: 2_000_000, output: 256_000 } };
-    const ll9 = { litellm_provider: "openai", mode: "chat", max_input_tokens: 2_000_000, max_output_tokens: 256_000, supports_web_search: true };
+    const j200 = (b: unknown, etag: string) => new Response(JSON.stringify(b),
+        { status: 200, headers: { "Content-Type": "application/json", etag } });
+    const g9 = { id: "gpt-9", name: "G9", reasoning: true, modalities: { input: PDF3, output: ["text"] },
+      limit: { context: 2_000_000, output: 256_000 } };
+    const ll9 = { litellm_provider: "openai", mode: "chat", max_input_tokens: 2_000_000, max_output_tokens: 256_000,
+      supports_web_search: true };
     const fetcher = vi.fn(async (u: RequestInfo | URL, i?: RequestInit) => {
       calls += 1;
       const inm = new Headers(i?.headers).get("if-none-match");
       if (String(u).includes("models.dev")) {
-        return inm === '"e1"' ? new Response(null, { status: 304, headers: { etag: '"e1"' } }) : j200({ openai: { models: { "gpt-9": g9 } } }, '"e1"');
+        return inm === '"e1"' ? new Response(null,
+          { status: 304, headers: { etag: '"e1"' } }) : j200({ openai: { models: { "gpt-9": g9 } } }, '"e1"');
       }
       return inm === '"l1"' ? new Response(null, { status: 304, headers: { etag: '"l1"' } }) : j200({ "gpt-9": ll9 }, '"l1"');
     });
@@ -131,7 +133,8 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
     const reg = new KuloModelMetadataRegistry({ stateDir: dir, fetcher: fetcher as never, refreshTtlMs: 60_000 });
     eq([reg.lookup(G54, { preset: "openai" })?.contextWindow, reg.lookup("gpt-9", { preset: "openai" })], [1_050_000, undefined]);
     match(await reg.refresh({ force: true }), { updated: true, fromCache: false, source: "remote" });
-    match(reg.lookup("gpt-9", { preset: "openai" }), { contextWindow: 2_000_000, maxTokens: 256_000, webSearch: true, source: "models.dev" });
+    match(reg.lookup("gpt-9", { preset: "openai" }),
+      { contextWindow: 2_000_000, maxTokens: 256_000, webSearch: true, source: "models.dev" });
     const n1 = calls;
     match(await reg.refresh(), { updated: false, fromCache: true, source: "cache" });
     eq(calls, n1);
@@ -140,19 +143,19 @@ describe("Model metadata registry, ETag cache, and live discovery", () => {
     eq(rel.lookup("gpt-9", { preset: "openai" })?.contextWindow, 2_000_000);
     match(await rel.refresh(), { updated: false, fromCache: true, source: "cache" });
 
-    const off = new KuloModelMetadataRegistry({ stateDir: dir, fetcher: vi.fn().mockRejectedValue(new Error("down")) as never, refreshTtlMs: 0 });
+    const off = new KuloModelMetadataRegistry({ stateDir: dir,
+      fetcher: vi.fn().mockRejectedValue(new Error("down")) as never, refreshTtlMs: 0 });
     eq([(await off.refresh({ force: true })).updated, off.lookup("gpt-9", { preset: "openai" })?.contextWindow], [false, 2_000_000]);
 
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(j200({
-      data: [{
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(j200({ data: [{
         id: "v/mm", context_length: 512_000, top_provider: { max_completion_tokens: 32_768 },
         architecture: { input_modalities: PDF3, output_modalities: ["text"] }, supported_parameters: ["temperature", "reasoning"],
-      }],
-    }, '"d1"')));
+      }], }, '"d1"')));
     const disc = await new KuloProviderManager({ stateDir: useTempDir("kulo-or-") }).discoverModels({
       api: OAI, baseUrl: "https://openrouter.ai/api/v1", preset: "openrouter", apiKey: "ok",
     });
-    match(disc.models[0], { id: "v/mm", contextWindow: 512_000, maxTokens: 32_768, modalities: PDF3, vision: true, reasoning: true, metadataSource: "provider-api" });
+    match(disc.models[0], { id: "v/mm", contextWindow: 512_000, maxTokens: 32_768, modalities: PDF3, vision: true,
+        reasoning: true, metadataSource: "provider-api" });
     expect(disc.models[0]?.nativeTools).toBeUndefined();
   });
 });
@@ -170,18 +173,17 @@ describe("Model configuration workspace state machine", () => {
     const harness = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() }, BG);
     await harness.root(BG, { agent: { model: { provider: "setup", modelId: "chat" } } });
     autoCleanup(() => harness.close(BG));
-    const exProv = { id: EX, name: "Ex", api: OAI, baseUrl: P_URL, models: [{ id: "chat", contextWindow: 8_000, maxTokens: 4_000, modalities: ["text"] }] };
+    const exProv = { id: EX, name: "Ex", api: OAI, baseUrl: P_URL,
+      models: [{ id: "chat", contextWindow: 8_000, maxTokens: 4_000, modalities: ["text"] }] };
     const mVal = { ...resolveHubConfig().model, defaultModel: "chat", defaultProvider: EX, customProviders: [exProv] };
-    const state = {
-      providers: [conn(EX)],
+    const state = { providers: [conn(EX)],
       settings: { blocks: { model: { revision: 1, hasApiKey: false, value: mVal } } } as KuloSettingsView,
       failAfterCommit: false, committed: 0, savedKey: "",
     };
     const secrets = new Set([SECRET]);
     const discover = vi.fn<ModelConfigurationOptions["discover"]>(async () => ({ ok: true, models: [item()], latencyMs: 1 }));
     const probe = vi.fn<ModelConfigurationOptions["probe"]>(async (r) => ({
-      ok: true, latencyMs: 2, baseUrl: r.baseUrl!, model: r.model!, availableModels: [], checkedAt: Date.now(),
-    }));
+      ok: true, latencyMs: 2, baseUrl: r.baseUrl!, model: r.model!, availableModels: [], checkedAt: Date.now(), }));
     const saveProvider = vi.fn<ModelConfigurationOptions["saveProvider"]>(async (inp) => {
       await harness.commit(async (tx) => {
         const doc = await tx.doc(ModelConfigurationDoc);
@@ -206,9 +208,11 @@ describe("Model configuration workspace state machine", () => {
       rememberSecrets: (vs) => vs.forEach((v) => secrets.add(v)),
     };
     const svc = new KuloModelConfiguration(opts);
-    const cred = (d: ModelConfigurationDraft, apiKey = SECRET) => svc.supplyCredential({ clientId: d.clientId, expectedRevision: d.revision, apiKey });
+    const cred = (d: ModelConfigurationDraft, apiKey = SECRET) =>
+      svc.supplyCredential({ clientId: d.clientId, expectedRevision: d.revision, apiKey });
     const upd = (d: ModelConfigurationDraft, over: Record<string, unknown> = {}) =>
-      svc.updateDraft({ clientId: d.clientId, draftId: d.id, expectedRevision: d.revision, provider: d.provider, selectedModelIds: ["chat"], ...over });
+      svc.updateDraft({ clientId: d.clientId, draftId: d.id, expectedRevision: d.revision, provider: d.provider,
+        selectedModelIds: ["chat"], ...over });
     const test = (d: ModelConfigurationDraft, cid: string, modelId = "chat") =>
       svc.test({ clientId: d.clientId, draftId: d.id, expectedRevision: d.revision, modelId, commandId: cid });
     const save = (d: ModelConfigurationDraft, cid: string) =>
@@ -223,8 +227,7 @@ describe("Model configuration workspace state machine", () => {
       d = await svc.discover(d.clientId, d.revision);
       return upd(d, { defaultModelId: "chat" });
     };
-    return {
-      harness, svc, opts, state, discover, probe, saveProvider,
+    return { harness, svc, opts, state, discover, probe, saveProvider,
       prep, cred, upd, test, save, disc, ws, fresh, selected,
       docJson: async () => JSON.stringify(await harness.snapshot(ModelConfigurationDoc, BG)),
     };
@@ -233,7 +236,8 @@ describe("Model configuration workspace state machine", () => {
   it("isolates drafts, enforces preset/Google/endpoint/credential guards, and scrubs echoes", async () => {
     const f = await mkCfg();
     const ant = await f.prep({ clientId: "win-a", preset: "anthropic" });
-    match(ant.provider, { name: "Claude", api: ANT, baseUrl: "https://api.anthropic.com", preset: "anthropic" });
+    match(ant.provider,
+      { name: "Claude", api: ANT, baseUrl: "https://api.anthropic.com", preset: "anthropic" });
     expect(ant.provider.id).toMatch(/^api-/);
     eq([(await f.ws("win-a")).presets?.some((p) => p.id === "google"), (await f.ws("win-b")).draft], [true, undefined]);
 
@@ -260,21 +264,22 @@ describe("Model configuration workspace state machine", () => {
     expect(JSON.stringify(ep)).not.toContain(SECRET);
     expect(await f.docJson()).not.toContain(SECRET);
     eq((await new KuloModelConfiguration(f.opts).workspace(ep.clientId)).draft?.hasCredential, false);
-    ep = await f.upd(ep, { provider: { ...ep.provider, baseUrl: "https://other.test/v1" }, selectedModelIds: [] });
+    ep = await f.upd(ep,
+      { provider: { ...ep.provider, baseUrl: "https://other.test/v1" }, selectedModelIds: [] });
     expect(ep.hasCredential).toBe(false);
     await f.svc.discover(ep.clientId, ep.revision);
     expect(f.discover).toHaveBeenLastCalledWith(expect.not.objectContaining({ apiKey: SECRET }));
 
     const badP = (p: unknown) => f.upd(ep, { provider: p as CustomProviderConfig, selectedModelIds: [] });
-    for (const [patch, code] of [
-      [{ apiKey: SECRET }, "invalid_model_provider_field"],
+    for (const [patch, code] of [[{ apiKey: SECRET }, "invalid_model_provider_field"],
       [{ baseUrl: "https://u:p@p.test/v1" }, "invalid_model_endpoint"],
       [{ baseUrl: `${P_URL}?k=v` }, "invalid_model_endpoint"],
       [{ models: [{ id: "chat", contextWindow: 10, maxTokens: 20 }] }, "invalid_model_capacity"],
     ] as const) await rejC(badP({ ...ep.provider, ...patch }), code);
 
     const exD = await f.disc(ex);
-    eq([exD.provider.models[0]?.contextWindow, exD.candidates[0]?.catalogModel?.contextWindow, exD.verifications, f.probe.mock.calls.length], [8_000, 100_000, [], 0]);
+    eq([exD.provider.models[0]?.contextWindow, exD.candidates[0]?.catalogModel?.contextWindow, exD.verifications,
+      f.probe.mock.calls.length], [8_000, 100_000, [], 0]);
 
     f.probe.mockRejectedValueOnce(new Error(`echo ${SECRET}`));
     const echoT = await f.test(exD, "echo");
@@ -299,10 +304,12 @@ describe("Model configuration workspace state machine", () => {
     eq([tB.verification, f2.probe.mock.calls.length, Object.keys(tA.verification).includes("contextWindow")], [tA.verification, 1, false]);
     await rejC(f2.test(tA.draft, "t2", "other"), "model_not_selected");
 
-    f2.probe.mockResolvedValueOnce({ ok: false, latencyMs: 1, baseUrl: d.provider.baseUrl, model: "chat", availableModels: [], checkedAt: Date.now(), error: "down" });
+    f2.probe.mockResolvedValueOnce({ ok: false, latencyMs: 1, baseUrl: d.provider.baseUrl, model: "chat",
+      availableModels: [], checkedAt: Date.now(), error: "down" });
     d = (await f2.test(tA.draft, "t3")).draft;
     eq(d.verifications, [oc({ ok: false })]);
-    d = await f2.upd(d, { provider: { ...d.provider, models: [{ ...d.provider.models[0]!, contextWindow: 90_000 }] }, defaultModelId: "chat" });
+    d = await f2.upd(d,
+      { provider: { ...d.provider, models: [{ ...d.provider.models[0]!, contextWindow: 90_000 }] }, defaultModelId: "chat" });
     eq(d.verifications, []);
 
     const [s1, s2] = await Promise.all([f2.save(d, "s1"), f2.save(d, "s1")]);
@@ -340,14 +347,16 @@ describe("Model configuration workspace state machine", () => {
         let nw = await fx.upd(dx, { provider: { ...dx.provider, name: "Newer" }, selectedModelIds: dx.selectedModelIds });
         if (mode === "keep-cred") nw = await fx.cred(nw, "newer-k");
         eq((await fx.save(dx, `c-${mode}`)).providerId, dx.provider.id);
-        match((await fx.ws(dx.clientId)).draft, { id: dx.id, revision: nw.revision, provider: { name: "Newer" }, hasCredential: mode === "keep-cred" });
+        match((await fx.ws(dx.clientId)).draft,
+          { id: dx.id, revision: nw.revision, provider: { name: "Newer" }, hasCredential: mode === "keep-cred" });
       }
     }
 
     const f4 = await mkCfg();
     const dA = await f4.selected();
     let dB = await f4.prep({ clientId: "win-a", providerId: EX });
-    dB = await f4.upd(dB, { provider: { ...dB.provider, models: [{ id: "chat", contextWindow: 128_000, maxTokens: 16_000, modalities: ["text", "image"] }] } });
+    dB = await f4.upd(dB,
+      { provider: { ...dB.provider, models: [{ id: "chat", contextWindow: 128_000, maxTokens: 16_000, modalities: ["text", "image"] }] } });
     await rejC(f4.upd(dA, { defaultModelId: "other" }), "invalid_default_model");
     await f4.save(dA, "sa");
     eq((await f4.save(dB, "sb")).providerId, EX);
@@ -378,23 +387,25 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
     d = await req<ModelConfigurationDraft>("/credential", { expectedRevision: d.revision, apiKey: SECRET });
     d = await req<ModelConfigurationDraft>("/discover", { expectedRevision: d.revision });
     expect(up.requests.some((r) => r.pathname === "/v1/models" && r.headers.authorization === `Bearer ${SECRET}`)).toBe(true);
-    d = await req<ModelConfigurationDraft>("/draft", { expectedRevision: d.revision, provider: d.provider, selectedModelIds: ["local-chat"], defaultModelId: "local-chat" }, "PUT");
+    d = await req<ModelConfigurationDraft>("/draft",
+      { expectedRevision: d.revision, provider: d.provider, selectedModelIds: ["local-chat"], defaultModelId: "local-chat" }, "PUT");
     const env = { expectedRevision: d.revision, commandId: "save-once" };
     const saved = await req<ModelConfigurationSaveResult>("/save", env);
     eq(await req<ModelConfigurationSaveResult>("/save", env), saved);
     match(f.hub.getSettingsView().blocks.model.value, { defaultProvider: d.provider.id, defaultModel: "local-chat" });
     const cat = await f.hub.listProviders();
     eq([cat.find((p) => p.id === d.provider.id)?.authenticated, cat.some((p) => p.id === "openai" && p.builtin)], [true, true]);
-    eq([(await req<ModelConfigurationWorkspace>("?clientId=c1")).draft, up.requests.every((r) => !r.pathname.includes("chat/completions"))], [undefined, true]);
+    eq([(await req<ModelConfigurationWorkspace>("?clientId=c1")).draft,
+      up.requests.every((r) => !r.pathname.includes("chat/completions"))], [undefined, true]);
 
-    const resM = await f.api.post<ResolveModelMetadataResponse>("/api/providers/resolve-model", { modelId: G54, api: RESP, preset: "openai" });
+    const resM = await f.api.post<ResolveModelMetadataResponse>("/api/providers/resolve-model",
+      { modelId: G54, api: RESP, preset: "openai" });
     eq([resM.status, resM.data.nativeSearchAllowed], [200, true]);
     match(resM.data.model, { id: G54, contextWindow: 1_050_000, maxTokens: 128_000, nativeTools: { webSearch: true } });
 
     const getS = async (api = f.api) => (await api.get<KuloSettingsView>("/api/settings")).data;
     const prev = await getS();
-    eq(prev.blocks.model.value.gatewayModels, [
-      { id: "old-vis", vision: true, modalities: ["text", "image"] },
+    eq(prev.blocks.model.value.gatewayModels, [{ id: "old-vis", vision: true, modalities: ["text", "image"] },
       { id: "old-txt", vision: false, modalities: ["text"] },
     ]);
     const mod = await f.api.post<{ settings: KuloSettingsView }>("/api/settings/model", {
@@ -406,7 +417,8 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
           { id: "all5", vision: false, modalities: ALL_IN },
           { id: "empty", vision: true, modalities: [] },
         ],
-        customProviders: [{ id: "api-5", name: "5", api: OAI, baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "c5", modalities: ALL_IN, vision: false }] }],
+        customProviders: [{ id: "api-5", name: "5", api: OAI, baseUrl: "http://127.0.0.1:9/v1",
+          models: [{ id: "c5", modalities: ALL_IN, vision: false }] }],
       },
     });
     eq(mod.data.settings.blocks.model.value.gatewayModels, [
@@ -429,7 +441,9 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
   }, 60_000);
 
   it("prepares per-window cards and calibrates/undoes/guards multi-provider metadata", async () => {
-    const baseM = { contextWindow: 256_000, maxTokens: 64_000, reasoning: false, thinkingEnabled: false, vision: false, modalities: ["text"] as ModelModality[] };
+    const baseM = { contextWindow: 256_000, maxTokens: 64_000, reasoning: false,
+      thinkingEnabled: false,
+      vision: false, modalities: ["text"] as ModelModality[] };
     const cal = (u: unknown[]) => toolTurn("kulo_model_calibrate", { updates_json: JSON.stringify(u) });
     const badCal: Array<[string, string, Record<string, unknown>, string]> = [
       ["api-v", G4C, { thinkingLevels: LVL(["max"]) }, "Google API 不支持思考强度映射值「max」"],
@@ -438,8 +452,10 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
       ["api-o", "missing", { contextWindow: 128_000 }, "不存在已添加的模型「missing」"],
     ];
     const goodCal = [
-      { providerId: "api-v", id: G4C, label: `Google Vertex AI · ${G4C}`, patch: { contextWindow: 1_048_576, maxTokens: 65_536, modalities: ALL_IN, reasoning: true, thinkingEnabled: true, thinkingLevels: LVL(LV3) } },
-      { providerId: "api-o", id: G54, label: `OpenAI / Codex · ${G54}`, patch: { contextWindow: 1_050_000, maxTokens: 128_000, modalities: PDF3, reasoning: true, thinkingEnabled: true } },
+      { providerId: "api-v", id: G4C,
+        label: `Google Vertex AI · ${G4C}`, patch: { contextWindow: 1_048_576, maxTokens: 65_536, modalities: ALL_IN, reasoning: true, thinkingEnabled: true, thinkingLevels: LVL(LV3) } },
+      { providerId: "api-o", id: G54,
+        label: `OpenAI / Codex · ${G54}`, patch: { contextWindow: 1_050_000, maxTokens: 128_000, modalities: PDF3, reasoning: true, thinkingEnabled: true } },
     ] as const;
     const turns = [
       toolTurn("kulo_model_configuration_read", {}),
@@ -460,23 +476,32 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
       config: {
         model: {
           customProviders: [
-            { id: "api-v", name: "Google Vertex AI", preset: VTX, api: VTX, baseUrl: "https://aiplatform.googleapis.com", vertexProject: "demo-p", vertexLocation: "global", models: [{ id: G4C, name: "G4C", ...baseM }] },
-            { id: "api-o", name: "OpenAI / Codex", preset: "openai", api: RESP, baseUrl: "https://api.openai.com/v1", models: [{ id: G54, name: "G54", ...baseM }] },
+            { id: "api-v", name: "Google Vertex AI", preset: VTX, api: VTX,
+              baseUrl: "https://aiplatform.googleapis.com",
+              vertexProject: "demo-p", vertexLocation: "global", models: [{ id: G4C, name: "G4C", ...baseM }] },
+            { id: "api-o", name: "OpenAI / Codex", preset: "openai", api: RESP,
+              baseUrl: "https://api.openai.com/v1",
+              models: [{ id: G54, name: "G54", ...baseM }] },
           ],
         },
       },
     });
     const resolvedV: ResolveModelMetadataResponse = {
-      model: { id: G4C, name: "G4C", api: VTX, ...goodCal[0].patch, vision: true, supportedThinkingLevels: LV3, metadataSource: "models.dev" },
+      model: { id: G4C, name: "G4C", api: VTX, ...goodCal[0].patch, vision: true,
+        supportedThinkingLevels: LV3,
+        metadataSource: "models.dev" },
       allowedThinkingWireValues: ["off", "minimal", "low", "medium", "high", "xhigh"], nativeSearchAllowed: false,
     };
     const resolvedO: ResolveModelMetadataResponse = {
-      model: { id: G54, name: "G54", api: RESP, ...goodCal[1].patch, vision: true, supportedThinkingLevels: ["off", ...LV4], nativeTools: { webSearch: true }, metadataSource: "models.dev" },
+      model: { id: G54, name: "G54", api: RESP, ...goodCal[1].patch, vision: true,
+        supportedThinkingLevels: ["off", ...LV4],
+        nativeTools: { webSearch: true }, metadataSource: "models.dev" },
       nativeSearchAllowed: true,
     };
     vi.spyOn(f.hub, "resolveModelMetadata").mockImplementation(async (r) => (r.modelId === G4C ? resolvedV : resolvedO));
 
-    await f.hub.settingsAssistant.send("cal", { module: "models", clientId: "agent-c", appearance: "dark", hasUnsavedChanges: false }, "cal-1");
+    await f.hub.settingsAssistant.send("cal",
+      { module: "models", clientId: "agent-c", appearance: "dark", hasUnsavedChanges: false }, "cal-1");
     await vi.waitFor(async () => {
       expect(idx).toBeGreaterThanOrEqual(turns.length);
       expect((await f.hub.settingsAssistant.getSnapshot()).live.busy).toBe(false);
@@ -484,7 +509,8 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
 
     const wsGet = (cid: string) => f.api!.get<ModelConfigurationWorkspace>(`/api/settings/model-configuration?clientId=${cid}`);
     match((await wsGet("agent-c")).data.draft, {
-      clientId: "agent-c", provider: { api: ANT, baseUrl: "https://api.anthropic.com", preset: "anthropic" }, selectedModelIds: [],
+      clientId: "agent-c", provider: { api: ANT, baseUrl: "https://api.anthropic.com",
+        preset: "anthropic" }, selectedModelIds: [],
     });
     expect((await wsGet("other")).data.draft).toBeUndefined();
 
@@ -493,7 +519,8 @@ describe("Authenticated Hub HTTP config, modalities, resolve-model, and calibrat
     const cur = (id: string) => f.hub.getSettingsView().blocks.model.value.customProviders?.find((p) => p.id === id)?.models[0];
     const act = (await f.hub.settingsAssistant.getSnapshot()).actions.find((a) => a.status === "applied" && a.canUndo)!;
     for (const { providerId, label, patch } of goodCal) {
-      match(cur(providerId), { contextWindow: patch.contextWindow, maxTokens: patch.maxTokens, modalities: patch.modalities, vision: true, reasoning: true });
+      match(cur(providerId),
+        { contextWindow: patch.contextWindow, maxTokens: patch.maxTokens, modalities: patch.modalities, vision: true, reasoning: true });
       expect(act.changes.join("\n")).toContain(label);
     }
     await f.hub.settingsAssistant.decide(act.id, "undo", "agent-c");

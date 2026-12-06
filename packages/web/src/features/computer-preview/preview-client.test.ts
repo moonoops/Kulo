@@ -16,18 +16,18 @@ class Socket implements PreviewSocket {
   sent: unknown[] = [];
   close = vi.fn(() => { this.readyState = 3; });
   send(value: string) { this.sent.push(JSON.parse(value)); }
-  open() { this.readyState = 1; this.onopen?.(); }
-  emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); }
-}
+  open() { this.readyState = 1;
+    this.onopen?.(); }
+  emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) }); } }
 
 function setup() {
   const sockets: Socket[] = [];
   let nextImage = 0;
   const revoke = vi.fn();
   const client = new ComputerPreviewClient({
-    connect: () => { const s = new Socket(); sockets.push(s); return s; },
-    createImageUrl: () => `blob:image-${++nextImage}`,
-    revokeImageUrl: revoke,
+    connect: () => { const s = new Socket();
+      sockets.push(s);
+      return s; }, createImageUrl: () => `blob:image-${++nextImage}`, revokeImageUrl: revoke,
   });
   client.start();
   const socket = sockets[0]!;
@@ -39,7 +39,8 @@ function setup() {
 const frame = (socket: Socket, id = "browser-1", capturedAt = 1) =>
   socket.emit({ type: "preview.update", id, update: { state: "live", frame: { mimeType: "image/png", data: "aGVsbG8=", capturedAt } } });
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => {
+  vi.useRealTimers(); });
 
 describe("computer preview lifecycle", () => {
   it("tracks collapse, expand, and page visibility subscriptions", () => {
@@ -60,7 +61,8 @@ describe("computer preview lifecycle", () => {
     const { client, socket, sockets } = setup();
     client.select("desktop-2");
     let resolve!: () => void;
-    const stop = vi.fn(() => new Promise<void>((done) => { resolve = done; }));
+    const stop = vi.fn(() => new Promise<void>((done) => {
+      resolve = done; }));
     const pending = client.stopTask(stop);
     expect(stop).toHaveBeenCalledWith("ticket-2");
     expect(client.getSnapshot().stops["ticket-2"]?.pending).toBe(true);
@@ -88,7 +90,8 @@ describe("computer preview lifecycle", () => {
     const { client, socket, revoke } = setup();
     frame(socket, "unknown", 1);
     expect(client.getSnapshot().displays.unknown).toBeUndefined();
-    socket.emit({ type: "preview.update", id: "browser-1", update: { state: "live", frame: { mimeType: "image/svg+xml", data: "aGVsbG8=", capturedAt: 1 } } });
+    socket.emit({ type: "preview.update", id: "browser-1",
+      update: { state: "live", frame: { mimeType: "image/svg+xml", data: "aGVsbG8=", capturedAt: 1 } } });
     expect(client.getSnapshot().error).toBe("invalid_preview");
 
     frame(socket);
@@ -140,7 +143,8 @@ describe("computer preview lifecycle", () => {
     expect(socket.sent.at(-1)).toEqual({ type: "preview.visibility", visible: false });
     client.setSurfaceVisible(true);
 
-    const desktopOnT1: ComputerPreviewSessionView = { id: "desktop-1b", ticketId: "ticket-1", tool: "desktop", envId: "local", deviceName: "Mac", title: "检查页面", app: "Calculator" };
+    const desktopOnT1: ComputerPreviewSessionView = { id: "desktop-1b", ticketId: "ticket-1", tool: "desktop",
+      envId: "local", deviceName: "Mac", title: "检查页面", app: "Calculator" };
     frame(socket, "browser-1", 10);
     socket.emit({ type: "preview.sessions", sessions: [previewSessions[0]!, desktopOnT1, previewSessions[1]!] });
     expect(client.getSnapshot()).toMatchObject({ selectedId: "desktop-1b" });

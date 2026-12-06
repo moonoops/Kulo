@@ -15,13 +15,16 @@ import { KuloMarkdown } from "../../kulo-markdown";
 import { GeneratedCard } from "../genui/generated-card";
 import { voiceApi } from "../voice/voice-api";
 import { mergeChatSubmissions } from "./reliable-outbox";
-import { composerEnterAction as enterAct, insertComposerNewline as insNl, resolveComposerAction as act, resolveComposerActions as acts } from "../../kulo-composer";
+import { composerEnterAction as enterAct, insertComposerNewline as insNl,
+  resolveComposerAction as act,
+  resolveComposerActions as acts } from "../../kulo-composer";
 import { ConnectedMessageContent } from "./connected-message-content";
 import { ConversationFilesButton, SearchExcerpt } from "./conversation-library";
 import { ConversationMessageRow, localizeSystemNoteText as locNote } from "./conversation-message-row";
 import { mergeLocatedMessages, searchExcerptParts as parts, visibleMessageId } from "./conversation-files-button";
 import { ConversationOutline } from "./conversation-scene";
-import { activeConversationTurn as activeTurn, buildConversationTurns as turnsOf, conversationTurnId as turnId } from "./conversation-scene";
+import { activeConversationTurn as activeTurn, buildConversationTurns as turnsOf,
+  conversationTurnId as turnId } from "./conversation-scene";
 import { ConversationScene, RecommendedTasks, shouldCenterConversation as center } from "./conversation-scene";
 import { DeviceInvitationCopies, type IssuedInvitation } from "./use-chat-submission";
 import { materializeStandaloneDiagramSvg as toSvg, resolveCssColorToSrgb as toSrgb } from "./inline-diagram";
@@ -38,7 +41,8 @@ import { consumeReplyDraft as consume, messageReply, replyPreview, restoreReplyD
 import { mergeResponseMessages } from "./conversation-message-row";
 import { KuloThinkingIndicator } from "./thinking-indicator";
 import { computeChatScrollState as scrollState } from "./use-chat-autoscroll";
-import { formatVoiceCallSummaryDuration as fmtDur, formatVoiceCallSummaryHeadline as fmtHead, VoiceCallSummaryCard } from "./conversation-message-row";
+import { formatVoiceCallSummaryDuration as fmtDur, formatVoiceCallSummaryHeadline as fmtHead,
+  VoiceCallSummaryCard } from "./conversation-message-row";
 import { VoiceMessage, voiceBubbleWidth as vWidth, voiceDuration as vDur } from "./voice-message";
 import type { VoiceRecording } from "./voice-recorder";
 import { transcribeVoiceRecording as transcribe } from "./voice-recorder";
@@ -78,14 +82,18 @@ const PNG = "image/png";
 const VW = "voice.webm";
 const u = (id: number, text: string, p?: Partial<ChatDisplayItem>): ChatDisplayItem => ({ id, role: "user", text, ...p });
 const as = (id: number, text: string, p?: Partial<ChatDisplayItem>): ChatDisplayItem => ({ id, role: "assistant", text, ...p });
-const att = (p: Partial<ChatAttachment> = {}): ChatAttachment => ({ id: "a", name: VW, kind: "audio", size: 4096, mimeType: WEBM, url: "/u/a", ...p });
-const mc = (item: ChatDisplayItem, onNavigateReply?: (id: number) => void) => render(<MessageContent item={item} onNavigateReply={onNavigateReply} />);
+const att = (p: Partial<ChatAttachment> = {}): ChatAttachment =>
+  ({ id: "a", name: VW, kind: "audio", size: 4096, mimeType: WEBM, url: "/u/a", ...p });
+const mc = (item: ChatDisplayItem, onNavigateReply?: (id: number) => void) =>
+  render(<MessageContent item={item} onNavigateReply={onNavigateReply} />);
 const comp = (p: Partial<Parameters<typeof KuloComposer>[0]> = {}) => render(
   <KuloComposer draftText="草稿" onDraftTextChange={noop} attachments={[]} onEnqueueFiles={noop} onRemoveAttachment={noop} onRetryAttachment={noop} onCancelAttachment={noop} onSubmit={noop} connected placeholder="输入" {...p} />,
 );
-const draft = (p: Partial<DraftAttachment> = {}): DraftAttachment => ({ localId: "d1", name: VW, kind: "audio", size: 4096, mimeType: WEBM, status: "uploading", progress: 0, ...p });
+const draft = (p: Partial<DraftAttachment> = {}): DraftAttachment =>
+  ({ localId: "d1", name: VW, kind: "audio", size: 4096, mimeType: WEBM, status: "uploading", progress: 0, ...p });
 const rels: Array<() => void> = [];
-const resetVoice = () => Object.assign(voice, { phase: "idle", duration: 0, progress: undefined, levels: [], error: undefined, canRetry: false });
+const resetVoice = () =>
+  Object.assign(voice, { phase: "idle", duration: 0, progress: undefined, levels: [], error: undefined, canRetry: false });
 beforeEach(resetVoice);
 afterEach(() => {
   presses.length = 0;
@@ -115,8 +123,7 @@ it("composer voice, stop pill, media, keyboard & actions", () => {
   ok(req, ["连接中"]);
   eq([btn(req, "正在连接麦克风").includes(ADIS), bDis(req, "取消录音")], [true, false]);
   const up = vc({ phase: "transcribing", progress: 47 });
-  eq([up.includes("上传中 47%"), btn(up, "正在转写").includes(ADIS), bDis(up, "取消转写"), btn(up, SEND)],
-    [true, true, false, ""]);
+  eq([up.includes("上传中 47%"), btn(up, "正在转写").includes(ADIS), bDis(up, "取消转写"), btn(up, SEND)], [true, true, false, ""]);
   ok(vc({ phase: "transcribing", progress: 100 }), [">转写中</span>"], ["已发送", "正在发送语音"]);
   const err = vc({ phase: "error", error: "转写暂不可用", canRetry: true });
   ok(err, ['role="alert">转写暂不可用', "重试转写", "草稿</textarea>"], [ACT]);
@@ -140,7 +147,9 @@ it("composer voice, stop pill, media, keyboard & actions", () => {
     bDis(comp({ draftText: "离线", connected: false, canQueueMessages, attachments }), SEND);
   eq([off(true), off(false), off(true, [draft({ status: "error", error: "失败" })])], [false, true, true]);
   const base = comp();
-  ok(base, ['accept="image/png,image/jpeg,image/webp,image/gif"', 'accept="audio/*"', 'accept="video/*"', al(MIC), 'class="textarea']);
+  ok(base, ['accept="image/png,image/jpeg,image/webp,image/gif"', 'accept="audio/*"',
+    'accept="video/*"',
+    al(MIC), 'class="textarea']);
   eq(base.match(/type="file"/g)?.length, 4);
   const proc = comp({ attachments: [draft({ progress: 100 })] });
   ok(proc, ["正在处理…", al(`取消上传 ${VW}`)]);
@@ -166,13 +175,17 @@ it("composer voice, stop pill, media, keyboard & actions", () => {
     .forEach(([m, p]) => eq(enterAct(ke(m), p), undefined));
   eq([insNl("甲乙", 1, 1), insNl("甲替乙", 1, 2), insNl("", 0, 0)],
     [{ text: "甲\n乙", caret: 2 }, { text: "甲\n乙", caret: 2 }, { text: "\n", caret: 1 }]);
-  const st = (p = {}) => ({ busy: false, canStop: true, needsConfiguration: false, hasPayload: false, hasAttachments: false, canCall: true, ...p });
+  const st = (p = {}) =>
+    ({ busy: false, canStop: true, needsConfiguration: false, hasPayload: false, hasAttachments: false, canCall: true, ...p });
   const pa = (primary: string, showStop: boolean) => ({ primary, showStop });
   [{}, { needsConfiguration: true }, { hasPayload: true, allowBusySend: false }, { hasAttachments: true, allowBusySend: false }]
     .forEach((p) => eq(acts(st({ ...p, busy: true })), pa("stop", false)));
-  eq([acts(st({ busy: true, hasPayload: true })), acts(st({ busy: true, hasAttachments: true })), acts(st({ busy: true, hasPayload: true, canStop: false }))],
+  eq([acts(st({ busy: true, hasPayload: true })), acts(st({ busy: true, hasAttachments: true })),
+    acts(st({ busy: true, hasPayload: true, canStop: false }))],
     [pa(SD, true), pa(SD, true), pa(SD, false)]);
-  eq([{}, { hasPayload: true }, { hasAttachments: true }, { canCall: false }, { busy: true, canStop: false }, { needsConfiguration: true }]
+  eq([{}, { hasPayload: true }, { hasAttachments: true }, { canCall: false },
+    { busy: true, canStop: false },
+    { needsConfiguration: true }]
     .map((p) => act(st(p))), ["call", SD, SD, SD, SD, "configure"]);
 });
 
@@ -202,7 +215,8 @@ it("voice bubbles, playback, summary & transcription", async () => {
   ok(mc(u(2, "", { attachments: [{ ...va, presentation: undefined }] })), [CA], [VM]);
   ok(mc(as(3, "", { attachments: [va] })), [CA], [VM]);
   const dur = (seconds: number, approximate: boolean) => ({ seconds, approximate });
-  eq([vDur(va), vDur({ ...va, duration: 6.8 }), vDur({ ...va, duration: 6.8 }, 6.7), vDur({ duration: NaN, recordedDuration: 4 }, Infinity), vDur({ duration: -1, recordedDuration: NaN })],
+  eq([vDur(va), vDur({ ...va, duration: 6.8 }), vDur({ ...va, duration: 6.8 }, 6.7),
+    vDur({ duration: NaN, recordedDuration: 4 }, Infinity), vDur({ duration: -1, recordedDuration: NaN })],
     [dur(7.2, true), dur(6.8, false), dur(6.7, false), dur(4, true), dur(0, false)]);
   const est = render(<VoiceMessage asset={va} />);
   ok(est, ["约 8″", al("播放语音，约8秒"), "kulo-voice-bubble", '<audio src="/u/v"', 'hidden=""', 'aria-pressed="false"']);
@@ -231,10 +245,13 @@ it("voice bubbles, playback, summary & transcription", async () => {
   fin.m.seek(5);
   fin.m.finish();
   fin.off();
-  eq([b.m.currentTime, b.m.paused, c.m.currentTime, d.m.currentTime, r.m.currentTime, mk("vp:done").m.currentTime], [4.5, true, 0, 0, 6, 0]);
+  eq([b.m.currentTime, b.m.paused, c.m.currentTime, d.m.currentTime, r.m.currentTime, mk("vp:done").m.currentTime],
+    [4.5, true, 0, 0, 6, 0]);
   const sum: VoiceCallSummaryView = {
     callId: "call_demo_001", durationMs: 192_000, turnCount: 6, delegatedTicketIds: [],
-    turns: [{ id: "u-1", role: "user", text: "看进度" }, { id: "a-1", role: "assistant", text: "已完成。" }, { id: "u-2", role: "user", text: "另外", incomplete: true }],
+    turns: [{ id: "u-1", role: "user", text: "看进度" },
+      { id: "a-1", role: "assistant", text: "已完成。" },
+      { id: "u-2", role: "user", text: "另外", incomplete: true }],
   };
   eq([fmtDur(0), fmtDur(45_000), fmtDur(120_000), fmtDur(192_000)], ["0秒", "45秒", "2分", "3分12秒"]);
   const HL = "语音通话 · 3分12秒 · 6 句交流";
@@ -272,7 +289,8 @@ it("voice bubbles, playback, summary & transcription", async () => {
     setup(ctrl);
     await expect(run(ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
   };
-  const abortOnce = <T,>(spy: { mockImplementationOnce: (fn: () => Promise<T>) => unknown }, val: T) =>
+  const abortOnce = <T,>(spy: { mockImplementationOnce: (fn: () => Promise<T>) => unknown },
+    val: T) =>
     abortRun((c) => spy.mockImplementationOnce(async () => {
       c.abort();
       return val;
@@ -297,7 +315,9 @@ it("reply refs, sources, CSP, diagram, time & thinking", () => {
   const REF = al("回复引用");
   const ref: ChatReplyReference = { messageId: 12, role: "assistant", text: "确认。" };
   const item = u(21, "续", { replyTo: ref, attachments: [att({ id: "i", name: "a.png", kind: "image", mimeType: PNG, size: 42 })] });
-  eq([messageReply(item, messageQuote(item).text), messageReply({ ...item, role: "system_note" }, "s"), messageReply(item, "  "), messageReply(item, "长".repeat(9000))?.text.length],
+  eq([messageReply(item, messageQuote(item).text),
+    messageReply({ ...item, role: "system_note" }, "s"),
+    messageReply(item, "  "), messageReply(item, "长".repeat(9000))?.text.length],
     [{ messageId: 21, role: "user", text: "a.png\n\n续" }, undefined, undefined, 8000]);
   const longRef = { ...ref, text: "原文\n".repeat(100) };
   const body = "回复";
@@ -342,9 +362,11 @@ it("reply refs, sources, CSP, diagram, time & thinking", () => {
   const IDX = "kulo-message-source-index";
   const RS = "引用来源";
   const h = mc(as(1, "旧", { parts: [{ partId: "t", type: "markdown", text: `看[文](${DOC})` }], sources: [src, { ...src, id: "dup" }] }));
-  ok(h, [al(RS), 'aria-expanded="false"', "kulo-message-sources-trigger", "来源 · 1", IDX, 'target="_blank" rel="noopener noreferrer"', "docs.example.com"], ["旧"]);
+  ok(h, [al(RS), 'aria-expanded="false"', "kulo-message-sources-trigger", "来源 · 1", IDX,
+    'target="_blank" rel="noopener noreferrer"', "docs.example.com"], ["旧"]);
   eq([h.match(/kulo-message-source-title/g)?.length, h.indexOf(al(RS)) > h.indexOf("kulo-chat-markdown")], [1, true]);
-  const urls = ["https://cj.sina.com.cn/1", "https://www.sohu.com/a/1", "https://www.sohu.com/a/2", "https://feng.ifeng.com/c/1"];
+  const urls = ["https://cj.sina.com.cn/1", "https://www.sohu.com/a/1", "https://www.sohu.com/a/2",
+    "https://feng.ifeng.com/c/1"];
   const sites = ms(urls.map((url, i) => ({ id: String(i + 1), title: `t${i}`, url })));
   ok(sites, ["来源 · 4", "新浪财经 · 搜狐 · 凤凰网"]);
   eq(sites.match(new RegExp(IDX, "g"))?.length, 4);
@@ -363,7 +385,8 @@ it("reply refs, sources, CSP, diagram, time & thinking", () => {
   ok(csp, ["img-src data:;", "default-src 'none';", "connect-src 'none';"]);
   expect(csp).not.toMatch(/img-src[^;]*https?:/);
   const DG = "状态图";
-  const dAtt = att({ id: "d1", name: `${DG}.html`, kind: "file", mimeType: "text/html", size: 2048, presentation: "diagram", diagramMotion: "none", width: 640, height: 260 });
+  const dAtt = att({ id: "d1",
+    name: `${DG}.html`, kind: "file", mimeType: "text/html", size: 2048, presentation: "diagram", diagramMotion: "none", width: 640, height: 260 });
   const part: MessagePart = { partId: "p1", type: "file", assetId: "d1", asset: dAtt, fallbackText: "A -> B", caption: "状态机" };
   ok(mc(as(10, "图", { parts: [part] })), ['data-presentation="diagram"', al(`放大查看：${DG}`), "状态机"],
     [`${DG}.html`, "2.0 KB", "默认应用打开", "查看源码", "展开阅读"]);
@@ -371,14 +394,17 @@ it("reply refs, sources, CSP, diagram, time & thinking", () => {
   const svg = '<svg viewBox="-20 -10 640 260" role="img"><rect width="120" height="56" fill="var(--d-paper-2)" stroke="var(--d-accent)"/></svg>';
   const out = toSvg(wrapInlineDiagramDocument({ title: "构", svg }), DIAGRAM_DEFAULT_DARK_VARS, { pixelScale: 2 });
   eq([out.width, out.height], [1280, 520]);
-  ok(out.svg, ['xmlns="http://www.w3.org/2000/svg"', 'width="1280" height="520"', '<rect x="-20" y="-10" width="640" height="260" fill="#18181b"/>', 'fill="#27272a"', 'stroke="#60a5fa"'], ["var(--d-"]);
+  ok(out.svg, ['xmlns="http://www.w3.org/2000/svg"', 'width="1280" height="520"',
+    '<rect x="-20" y="-10" width="640" height="260" fill="#18181b"/>', 'fill="#27272a"', 'stroke="#60a5fa"'], ["var(--d-"]);
   eq([toSrgb("#18181b", "#000000"), toSrgb("rgba(24, 24, 27, 0.14)", "#000000")], ["#18181b", "rgba(24, 24, 27, 0.14)"]);
   const dt = (y: number, m: number, d: number, hr: number, mn: number, s = 0) => new Date(y, m, d, hr, mn, s);
   const now = dt(2026, 10, 17, 12, 0);
   const d0 = dt(2026, 10, 17, 9, 5, 30);
   const f0 = fmtTime(d0.getTime(), now);
   eq([f0?.label, f0?.dateTime, /^2026-11-17 09:05:30 UTC[+-]\d{2}:\d{2}$/.test(f0?.title ?? "")], ["09:05", d0.toISOString(), true]);
-  ([[dt(2026, 10, 17, 0, 3), "00:03"], [dt(2026, 10, 16, 23, 8), "11-16 23:08"], [dt(2026, 0, 1, 10, 20), "01-01 10:20"], [dt(2025, 11, 31, 23, 59), "2025-12-31 23:59"]] as const)
+  ([[dt(2026, 10, 17, 0, 3), "00:03"], [dt(2026, 10, 16, 23, 8), "11-16 23:08"],
+    [dt(2026, 0, 1, 10, 20), "01-01 10:20"],
+    [dt(2025, 11, 31, 23, 59), "2025-12-31 23:59"]] as const)
     .forEach(([x, l]) => eq(fmtTime(x.getTime(), now)?.label, l));
   [undefined, NaN, Infinity, -Infinity, Number.MAX_VALUE].forEach((v) => eq(fmtTime(v, now), undefined));
   eq(fmtTime(0, now)?.dateTime, "1970-01-01T00:00:00.000Z");
@@ -400,7 +426,8 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
     as(5, "", { thinking: "思" }), as(6, "看 **导航**，[跳](https://a.test)。"), { id: 7, role: "system_note", text: "存" },
     u(8, "动画"), u(9, "[KULO_WORKER_WATCHDOG] x"), u(10, "[KULO_MEDIA_RELAY] x"),
     u(11, "[KULO_HOST_ACTION_REQUEST]\n问", { requestId: "r1" }),
-  ]), [{ id: 2, label: "标题 正文", preview: "看 导航，跳。" }, { id: 8, label: "动画", preview: "" }, { id: 11, label: "[KULOHOSTACTIONREQUEST] 问", preview: "" }]);
+  ]), [{ id: 2, label: "标题 正文", preview: "看 导航，跳。" }, { id: 8, label: "动画", preview: "" },
+    { id: 11, label: "[KULOHOSTACTIONREQUEST] 问", preview: "" }]);
   eq(turnsOf([
     u(10, "", { attachments: [att({ id: "i", name: "a.png", kind: "image", mimeType: PNG, size: 1 })] }),
     as(11, "旧", { parts: [{ partId: "a", type: "markdown", text: "已析" }] }),
@@ -409,7 +436,8 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   const lat = [u(100, "问".repeat(100)), as(101, "答".repeat(300))];
   const o = turnsOf(lat)[0]!;
   const p = turnsOf([u(1, "更早"), ...lat]);
-  eq([p[1], o.label.length, o.preview.length, turnId("t/a", o.id) === turnId("t/a", p[1]!.id), turnId("t/a", o.id) !== turnId("t/b", o.id)], [o, 65, 181, true, true]);
+  eq([p[1], o.label.length, o.preview.length, turnId("t/a", o.id) === turnId("t/a", p[1]!.id),
+    turnId("t/a", o.id) !== turnId("t/b", o.id)], [o, 65, 181, true, true]);
   const anc = [{ id: 2, top: 20 }, { id: 8, top: 500 }, { id: 12, top: 1300 }];
   eq([0, 450, 476, 898.5].map((y) => activeTurn(anc, y, 600, 1500)).concat(activeTurn([], 0, 600, 600)), [2, 2, 8, 12, undefined]);
   const ts = turnsOf([u(2, "第一问"), u(8, "第二问")]);
@@ -417,26 +445,39 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   const oh = out();
   ok(oh, [al("对话分段"), al("第 1 段：第一问"), 'aria-controls="kulo-chat-turn-topic%2Fa-2"', 'aria-hidden="true"', 'inert=""'], ['tabindex="0"']);
   eq([oh.match(/aria-current="location"/g)?.length, oh.match(/<button\b/g)?.length, out([]), out(ts.slice(0, 1))], [1, 2, "", ""]);
-  const sc = (scrollTop: number, scrollHeight: number, clientHeight: number, x: { scrollingToLatest?: boolean; navigating?: boolean } = {}) =>
+  const sc = (scrollTop: number, scrollHeight: number, clientHeight: number,
+    x: { scrollingToLatest?: boolean; navigating?: boolean } = {}) =>
     scrollState({ metrics: { scrollTop, scrollHeight, clientHeight }, nearThreshold: 120, showButtonThreshold: 180, ...x });
-  const ss = (distance: number, nearBottom: boolean, showToBottom: boolean, scrollingToLatest = false) => ({ distance, nearBottom, showToBottom, scrollingToLatest });
-  eq([sc(920, 1500, 500), sc(700, 1500, 500), sc(400, 2000, 600, { scrollingToLatest: true }), sc(1350, 2000, 600, { scrollingToLatest: true })],
+  const ss = (distance: number, nearBottom: boolean, showToBottom: boolean,
+    scrollingToLatest = false) =>
+    ({ distance, nearBottom, showToBottom, scrollingToLatest });
+  eq([sc(920, 1500, 500), sc(700, 1500, 500), sc(400, 2000, 600, { scrollingToLatest: true }),
+    sc(1350, 2000, 600, { scrollingToLatest: true })],
     [ss(80, true, false), ss(300, false, true), ss(1000, true, false, true), ss(50, true, false)]);
   expect(sc(950, 1500, 500, { navigating: true })).toMatchObject({ nearBottom: false, showToBottom: false });
-  ok(render(<ConversationFilesButton topicId="t1" revision="0:0" onNavigate={noop} />), [al("本次文件"), "button--ghost", "button--icon-only", "kulo-window-control"], [">本次文件<"]);
+  ok(render(<ConversationFilesButton topicId="t1" revision="0:0" onNavigate={noop} />),
+    [al("本次文件"), "button--ghost", "button--icon-only", "kulo-window-control"], [">本次文件<"]);
   const src: ChatDisplayItem[] = [
     u(1, "问"), { id: 2, role: "dispatch", text: "任务", responseId: 7, dispatch: { actionLabel: "派发", ticketId: "T-7", title: "任务" } },
     as(3, "结", { responseId: 7 }), as(4, "文", { responseId: 7 }),
-    { id: 5, role: "dispatch", text: "推进", responseId: 8, dispatch: { actionLabel: "推进", ticketId: "T-8", title: "推进" } },
+    { id: 5, role: "dispatch", text: "推进", responseId: 8,
+      dispatch: { actionLabel: "推进", ticketId: "T-8", title: "推进" } },
   ];
   const disp = mergeResponseMessages(src);
   const hits = (s: string, q: string) => parts(s, q).filter((x) => x.match).length;
-  eq([4, 2, 5, 1, 999].map((id) => visibleMessageId(src, disp, id)), [3, 3, undefined, 1, undefined]);
-  eq(mergeLocatedMessages([u(3, "prev"), as(5, "old")], [as(5, "cur")]), [u(3, "prev"), as(5, "cur")]);
-  eq([hits("灯光，灯光", "灯光"), hits("A+B a+b", "a+b"), parts("t", "  ")], [2, 2, [{ text: "t", match: false }]]);
-  ok(render(<SearchExcerpt text="<script>Light</script>" query="LIGHT" />), ['class="kulo-conversation-search-match">Light</mark>'], ["<script>"]);
-  ([[true, false, false, true, false], [true, true, false, false, true], [false, true, true, true, false], [true, false, true, true, true], [true, false, false, true, false]] as const)
-    .forEach(([empty, ready, sameConversation, wasCentered, exp]) => eq(center({ empty, ready, sameConversation, wasCentered }), exp));
+  eq([4, 2, 5, 1, 999].map((id) => visibleMessageId(src, disp, id)),
+    [3, 3, undefined, 1, undefined]);
+  eq(mergeLocatedMessages([u(3, "prev"), as(5, "old")], [as(5, "cur")]),
+    [u(3, "prev"), as(5, "cur")]);
+  eq([hits("灯光，灯光", "灯光"), hits("A+B a+b", "a+b"), parts("t", "  ")],
+    [2, 2, [{ text: "t", match: false }]]);
+  ok(render(<SearchExcerpt text="<script>Light</script>" query="LIGHT" />),
+    ['class="kulo-conversation-search-match">Light</mark>'], ["<script>"]);
+  ([[true, false, false, true, false], [true, true, false, false, true],
+    [false, true, true, true, false],
+    [true, false, true, true, true], [true, false, false, true, false]] as const)
+    .forEach(([empty, ready, sameConversation, wasCentered, exp]) =>
+      eq(center({ empty, ready, sameConversation, wasCentered }), exp));
   const sn = (empty: boolean, ready: boolean) => render(
     <ConversationScene conversationKey="t1" empty={empty} ready={ready} transcript={<div>消息</div>}
       composer={<textarea aria-label="输入" defaultValue="草稿" />} onChooseRecommendation={noop} />,
@@ -444,13 +485,19 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   const W = "今天想一起做点什么？";
   const sEmpty = sn(true, true);
   ok(sEmpty, [W], ["推荐任务", "查看当前在线节点"]);
-  eq([sEmpty.match(/<textarea\b/g)?.length, sn(true, false).includes(W), sn(false, true).includes(W), render(<RecommendedTasks onChoose={noop} />)], [1, false, false, ""]);
-  ok(render(<RecommendedTasks tasks={[{ id: "1", title: "整理需求", prompt: "转待办" }]} onChoose={noop} />), ["整理需求"], ["转待办"]);
+  eq([sEmpty.match(/<textarea\b/g)?.length, sn(true, false).includes(W),
+    sn(false, true).includes(W),
+    render(<RecommendedTasks onChoose={noop} />)], [1, false, false, ""]);
+  ok(render(<RecommendedTasks tasks={[{ id: "1", title: "整理需求",
+    prompt: "转待办" }]} onChoose={noop} />),
+    ["整理需求"], ["转待办"]);
   eq(composerPlaceholder(), "描述你的想法，提出你的问题···");
   const en = (_z: string, e: string) => e;
   const zh = (z: string) => z;
-  const [STOP, CMP, SR, ECC] = ["已停止回复", "已压缩早期上下文", "Stopped replying", "Earlier context compacted"];
-  eq([locNote(CMP, zh), locNote(CMP, en), locNote(STOP, zh), locNote(STOP, en), locNote(`${STOP} · Mac`, zh), locNote(`${STOP} · Mac`, en), locNote("Custom", en)],
+  const [STOP, CMP, SR, ECC] = ["已停止回复", "已压缩早期上下文", "Stopped replying",
+    "Earlier context compacted"];
+  eq([locNote(CMP, zh), locNote(CMP, en), locNote(STOP, zh), locNote(STOP, en),
+    locNote(`${STOP} · Mac`, zh), locNote(`${STOP} · Mac`, en), locNote("Custom", en)],
     [CMP, ECC, STOP, SR, `${STOP} · Mac`, `${SR} · Mac`, "Custom"]);
   const rp = {
     activeTopicId: "root", agentName: "Kulo", connected: true, showProcess: false, motionKey: "42", animateEntry: false,
@@ -458,14 +505,16 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
     onPreviewImage: noop, onReply: noop, onSideQuestion: noop, onNavigateReply: noop,
     onRetrySubmission: noop, onEditSubmission: noop, onResumePaused: noop, onAdjustCard: noop,
   };
-  const row = (text: string) => render(<ConversationMessageRow item={{ id: 42, role: "system_note", text }} {...rp} />);
+  const row = (text: string) =>
+    render(<ConversationMessageRow item={{ id: 42, role: "system_note", text }} {...rp} />);
   ok(row(`${STOP} · Watch`), [`${STOP} · Watch`, "max-w-full", "rounded-2xl", "text-center"], ["rounded-full"]);
   setLanguage("en");
   ok(row(`${STOP} · Watch`), [`${SR} · Watch`], [STOP]);
   ok(row(CMP), [ECC], [CMP]);
   const item = u(1, "原文");
   const CP = al("复制消息");
-  const actH = () => render(<MessageActions item={item} onReply={noop}><KuloMarkdown text={item.text} /></MessageActions>);
+  const actH = () =>
+    render(<MessageActions item={item} onReply={noop}><KuloMarkdown text={item.text} /></MessageActions>);
   setLanguage("zh-CN");
   ok(actH(), [CP]);
   setLanguage("en");
@@ -473,8 +522,10 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   eq(messageQuote(item).text, item.text);
   const card: UiCardSnapshot = {
     cardId: "c1", schemaVersion: 1, catalogVersion: 1, revision: 1, title: "照明", status: "ready",
-    originConversationId: 1, committedState: {}, actions: [{ id: "s", kind: "submit", label: "采用", fields: [] }],
-    spec: { root: "c", elements: { c: { type: "Choice", props: { field: "p", options: [{ value: "w", label: "暖光" }] } } } },
+    originConversationId: 1, committedState: {}, actions: [{ id: "s", kind: "submit", label: "采用",
+      fields: [] }],
+    spec: { root: "c",
+      elements: { c: { type: "Choice", props: { field: "p", options: [{ value: "w", label: "暖光" }] } } } },
   };
   ok(render(<GeneratedCard card={card} isConnected={false} onAction={async () => {
     throw new Error("no submit");
@@ -483,19 +534,26 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   ok(actH(), [CP]);
   const loc = { id: -1, role: "user" as const, requestId: "same" };
   eq(mKey(loc), mKey({ ...loc, id: 101 }));
-  expect(mKey({ id: 1, role: "assistant", responseId: 4 })).not.toBe(mKey({ id: 3, role: "assistant", responseId: 4 }));
+  expect(mKey({ id: 1, role: "assistant", responseId: 4 })).not.toBe(mKey({ id: 3,
+    role: "assistant",
+    responseId: 4 }));
   const u1 = u(1, "hi", { requestId: "s1" });
   const sc2 = (m: ChatDisplayItem[], r?: number) => scopes(m, [], r ? { responseId: r } : {});
   const lv = sc2([u1], 9);
-  eq([sc2([u1, as(3, "hi", { responseId: 9 })]).messages.get(3), scopes([], [{ ...u1, id: -1 }], { responseId: 9 }).live], [lv.live, lv.live]);
-  const sp = sc2([as(2, "a", { responseId: 9 }), { id: 3, role: "system_note", text: "b" }, as(4, "c", { responseId: 9 })]);
+  eq([sc2([u1, as(3, "hi", { responseId: 9 })]).messages.get(3),
+    scopes([], [{ ...u1, id: -1 }], { responseId: 9 }).live],
+    [lv.live, lv.live]);
+  const sp = sc2([as(2, "a", { responseId: 9 }), { id: 3, role: "system_note", text: "b" },
+    as(4, "c", { responseId: 9 })]);
   expect(sp.messages.get(2)).not.toBe(sp.messages.get(4));
   const u2 = u(1, "p", { requestId: "sd" });
-  const dp = { id: 2, role: "dispatch" as const, responseId: 10, text: "t", dispatch: { actionLabel: "派发", ticketId: "T-1", title: "t" } };
+  const dp = { id: 2, role: "dispatch" as const, responseId: 10, text: "t",
+    dispatch: { actionLabel: "派发", ticketId: "T-1", title: "t" } };
   eq(sc2([u2, dp, as(3, "ok", { responseId: 10 })]).messages.get(3), sc2([u2], 10).live);
   ok(render(<MessageMotion as="article" animateEntry={false}><StreamingMessage text={"第一段\n\n**完整内容**已到"} /></MessageMotion>),
     ["<article", "第一段", "<strong>完整内容</strong>已到"], ['aria-hidden="true"']);
-  const inv = (instruction: string, ms = 60_000): IssuedInvitation => ({ instruction, expiresAt: Date.now() + ms });
+  const inv = (instruction: string, ms = 60_000): IssuedInvitation =>
+    ({ instruction, expiresAt: Date.now() + ms });
   const mkCopy = (wr: (v: Promise<string>) => Promise<void>, s = "h/l") => {
     const c = new DeviceInvitationCopies(wr);
     c.setScope(s);
@@ -546,7 +604,10 @@ it("outline, autoscroll, nav, scene, language, motion & invites", async () => {
   });
   const i3 = () => Promise.resolve(inv("manual", 1000));
   await c3.copy("h/l", "c", i3);
-  eq([c3.get("h/l", "c"), c3.get("h/p", "c")], [expect.objectContaining({ status: "manual", invitation: expect.objectContaining({ instruction: "manual" }) }), IDLE]);
+  eq([c3.get("h/l", "c"), c3.get("h/p", "c")],
+    [expect.objectContaining({ status: "manual",
+      invitation: expect.objectContaining({ instruction: "manual" }) }),
+      IDLE]);
   vi.advanceTimersByTime(1000);
   eq(c3.get("h/l", "c"), IDLE);
   await c3.copy("h/l", "c", i3);

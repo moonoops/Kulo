@@ -27,7 +27,8 @@ describe("chat file actions, classification & preview utilities", () => {
     const req = vi.fn().mockResolvedValue(new Response("file"));
     vi.stubGlobal("fetch", req);
     await readFileAsset(asset.id);
-    expect(req).toHaveBeenCalledWith("/api/uploads/att_1", expect.objectContaining({ headers: { Authorization: "Bearer qa-tok" }, credentials: "same-origin", redirect: "error" }));
+    expect(req).toHaveBeenCalledWith("/api/uploads/att_1",
+      expect.objectContaining({ headers: { Authorization: "Bearer qa-tok" }, credentials: "same-origin", redirect: "error" }));
     for (const bad of ["../settings", "a?token=x", "a/b", "https://host/a"]) expect(() => fileAssetUrl(bad)).toThrow();
     api.ensureMediaSession.mockResolvedValue({});
     req.mockResolvedValueOnce(new Response(null, { status: 200 }));
@@ -41,7 +42,8 @@ describe("chat file actions, classification & preview utilities", () => {
     req.mockClear();
     vi.stubGlobal("window", { kuloDesktop: { saveFile, openFile } });
     await Promise.all([downloadFileAsset(asset), openHtmlInBrowser(asset.id), openFileInDefaultApp(asset.id)]);
-    expect([saveFile.mock.calls, openFile.mock.calls, req.mock.calls.length]).toEqual([[[asset.id]], [[asset.id, "browser"], [asset.id, "default"]], 0]);
+    expect([saveFile.mock.calls, openFile.mock.calls, req.mock.calls.length]).toEqual([[[asset.id]],
+      [[asset.id, "browser"], [asset.id, "default"]], 0]);
     await expect(openFileInDefaultApp("../invalid")).rejects.toThrow("文件编号无效");
 
     vi.useFakeTimers();
@@ -75,9 +77,11 @@ describe("chat file actions, classification & preview utilities", () => {
       ["a.XLSX", OCT, "xlsx"], ["a.pptx", OCT, "pptx"], ["a.md", OCT, "markdown"],
       ["a.json", "application/json", "text"], ["a.py", OCT, "text"], ["a.doc", OCT, undefined], ["a.zip", OCT, undefined],
     ];
-    for (const [name, mimeType, exp] of kinds) expect([filePreviewKind({ name, mimeType }), isPreviewableFile({ name, mimeType })]).toEqual([exp, exp !== undefined]);
+    for (const [name, mimeType, exp] of kinds) expect([filePreviewKind({ name, mimeType }),
+      isPreviewableFile({ name, mimeType })]).toEqual([exp, exp !== undefined]);
     const over: [string, string, number, boolean][] = [
-      ["a.pptx", OCT, MAX_OFFICE_PREVIEW_BYTES + 1, true], ["a.xlsx", OCT, MAX_OFFICE_PREVIEW_BYTES, false], ["a.pdf", "application/pdf", MAX_OFFICE_PREVIEW_BYTES + 1, false],
+      ["a.pptx", OCT, MAX_OFFICE_PREVIEW_BYTES + 1, true], ["a.xlsx", OCT, MAX_OFFICE_PREVIEW_BYTES,
+        false], ["a.pdf", "application/pdf", MAX_OFFICE_PREVIEW_BYTES + 1, false],
     ];
     expect([isOfficePreviewKind("docx"), isOfficePreviewKind("pdf")]).toEqual([true, false]);
     for (const [name, mimeType, size, exp] of over) expect(isOversizedOfficeFile({ name, mimeType, size })).toBe(exp);
@@ -93,7 +97,8 @@ describe("chat file actions, classification & preview utilities", () => {
     await expect(readTextPreview(new Response(split))).resolves.toEqual({ text: "客厅灯光\n原始文件", truncated: false });
 
     let [tCan, bCan, clCan, pushed] = [false, false, false, 0];
-    const hugeT = pull(() => new Uint8Array(MAX_TEXT_PREVIEW_BYTES + 10).fill(65), () => { tCan = true; });
+    const hugeT = pull(() => new Uint8Array(MAX_TEXT_PREVIEW_BYTES + 10).fill(65), () => {
+      tCan = true; });
     expect([(await readTextPreview(new Response(hugeT))).truncated, tCan]).toEqual([true, true]);
     const hugeB = pull(() => {
       pushed += 60;
@@ -101,8 +106,10 @@ describe("chat file actions, classification & preview utilities", () => {
     }, () => { bCan = true; });
     await expect(readBinaryPreview(new Response(hugeB), 100)).rejects.toBeInstanceOf(BinaryPreviewLimitError);
     expect([bCan, pushed <= 120]).toEqual([true, true]);
-    const cl = pull(() => new Uint8Array(64), () => { clCan = true; });
-    await expect(readBinaryPreview(new Response(cl, { headers: { "content-length": "200" } }), 100)).rejects.toBeInstanceOf(BinaryPreviewLimitError);
+    const cl = pull(() => new Uint8Array(64), () => {
+      clCan = true; });
+    await expect(readBinaryPreview(new Response(cl, { headers: { "content-length": "200" } }),
+      100)).rejects.toBeInstanceOf(BinaryPreviewLimitError);
     expect(clCan).toBe(true);
     const ctrl = new AbortController();
     ctrl.abort();
@@ -114,7 +121,8 @@ describe("chat file actions, classification & preview utilities", () => {
     const vp = { width: 1000, height: 700 };
     expect(fitPreviewScale({ width: 4000, height: 1000 }, vp)).toBeCloseTo(952 / 4000);
     expect(fitPreviewScale({ width: 1000, height: 4000 }, vp)).toBeCloseTo(652 / 4000);
-    expect([fitPreviewScale({ width: 200, height: 100 }, vp), constrainPreviewScale(10, 0.2), constrainPreviewScale(0.01, 0.2), constrainPreviewScale(0.001, 0.02)]).toEqual([1, 8, 0.1, 0.02]);
+    expect([fitPreviewScale({ width: 200, height: 100 }, vp), constrainPreviewScale(10, 0.2),
+      constrainPreviewScale(0.01, 0.2), constrainPreviewScale(0.001, 0.02)]).toEqual([1, 8, 0.1, 0.02]);
     expect([
       previewPanLimits({ width: 4000, height: 1000 }, vp, 952 / 4000),
       constrainPreviewPan({ x: 1000, y: -1000 }, { width: 1600, height: 400 }, vp, 1),
@@ -124,10 +132,12 @@ describe("chat file actions, classification & preview utilities", () => {
     const req = vi.fn().mockResolvedValue(new Response(new Uint8Array([1, 2, 3])));
     vi.stubGlobal("fetch", req);
     const factory = new PdfBinaryDataFactory();
-    await expect(factory.fetch({ kind: "cMapUrl", filename: "UniGB-UCS2-H.bcmap" })).resolves.toEqual(new Uint8Array([1, 2, 3]));
+    await expect(factory.fetch({ kind: "cMapUrl", filename: "UniGB-UCS2-H.bcmap" })).resolves.toEqual(new Uint8Array([1,
+      2, 3]));
     expect(req).toHaveBeenCalledWith(expect.stringContaining("UniGB-UCS2-H"), { credentials: "same-origin", redirect: "error" });
     req.mockClear();
-    for (const bad of [{ kind: "remote", filename: "a.ttf" }, { kind: "cMapUrl", filename: "../x" }, { kind: "cMapUrl", filename: "missing.bcmap" }]) {
+    for (const bad of [{ kind: "remote", filename: "a.ttf" }, { kind: "cMapUrl", filename: "../x" },
+      { kind: "cMapUrl", filename: "missing.bcmap" }]) {
       await expect(factory.fetch(bad)).rejects.toThrow();
     }
     expect(req).not.toHaveBeenCalled();

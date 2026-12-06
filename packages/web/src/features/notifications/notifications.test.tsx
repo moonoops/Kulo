@@ -4,16 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { setLanguage } from "../../kulo-i18n";
 import { AppearanceModule } from "../settings/appearance-module";
 import { AssistantRailSection } from "../tasks/assistant-rail-section";
-import {
-  DEFAULT_NOTIFICATION_PREFERENCES,
-  NOTIFICATION_PREFERENCES_STORAGE_KEY,
-  parseNotificationPreferences,
-  readBrowserNotificationPreferences,
-  saveBrowserNotificationPreferences,
-} from "./notification-preferences";
-import {
-  formatMainSessionNotification,
-  NEUTRAL_HEALTH_SUMMARY_EN,
+import { DEFAULT_NOTIFICATION_PREFERENCES, NOTIFICATION_PREFERENCES_STORAGE_KEY, parseNotificationPreferences,
+  readBrowserNotificationPreferences, saveBrowserNotificationPreferences, } from "./notification-preferences";
+import { formatMainSessionNotification, NEUTRAL_HEALTH_SUMMARY_EN,
   NEUTRAL_HEALTH_SUMMARY_ZH,
 } from "./session-notification-format";
 import { createBrowserBadgeController } from "./use-kulo-notifications";
@@ -46,7 +39,14 @@ describe("notification preferences, badge, and AppearanceModule", () => {
     vi.stubGlobal("Notification", { permission: "denied" });
     expect(renderToStaticMarkup(<AppearanceModule />)).toContain("浏览器已阻止通知权限");
 
-    vi.stubGlobal("localStorage", { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } });
+    vi.stubGlobal("localStorage", {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+      setItem: () => {
+        throw new Error("blocked");
+      },
+    });
     expect(readBrowserNotificationPreferences().error).toContain("无法读取通知设置");
     expect(saveBrowserNotificationPreferences({ enabled: false }).error).toContain("无法保存通知设置");
   });
