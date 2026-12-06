@@ -109,9 +109,9 @@ export class HomeAssistantSentinel {
   readonly #cameraCalls: number[] = [];
   #startedAt = 0;
   #loaded = false;
+  #closed = false;
   #sweepTimer: NodeJS.Timeout | null = null;
   #offlineTimer: NodeJS.Timeout | null = null;
-  #closed = false;
 
   constructor(host: HomeAssistantSentinelHost) {
     this.#host = host;
@@ -134,7 +134,6 @@ export class HomeAssistantSentinel {
     this.#states.set(entityId, next);
     if (this.#host.ledger && !this.#closed) await this.#host.ledger.upsertHaSentinelState(next).catch(() => {});
   }
-
   async start(): Promise<void> {
     if (this.#closed) return;
     this.#startedAt = this.#now();
@@ -188,12 +187,9 @@ export class HomeAssistantSentinel {
     const cfg = await this.#host.getConfig();
     const binding = cfg.doorwayTriggers.find((item) => item.triggerEntityId === entity.entityId);
     if (!binding) return;
-    const someoneHome = isSomeoneHome(this.#host.listEntities());
-    const isNight = isNightHour(now);
+    const someoneHome = isSomeoneHome(this.#host.listEntities()), isNight = isNightHour(now);
     if (binding.onlyWhenAwayOrNight !== false && someoneHome && !isNight) return;
-
-    const label = binding.label || entity.name;
-    const cameraId = binding.cameraEntityId;
+    const label = binding.label || entity.name, cameraId = binding.cameraEntityId;
     const emitFallback = (suffix = "") => this.#emitEntity(
       "doorway", now, entity, `${label}检测到动态`,
       `${!someoneHome ? "当前离家状态下，" : isNight ? "夜间" : ""}「${label}」触发活动提醒${suffix}。`, now, entity.area || "门口",
@@ -234,35 +230,30 @@ export class HomeAssistantSentinel {
   readTemporarySnapshot(snapshotRef: string): { bytes: Buffer; mimeType: HaImageMime; fileName: string } | undefined {
     if (!SNAPSHOT_REF_RE.test(snapshotRef)) return undefined;
     try {
-      const full = path.join(this.#snapshotDir, snapshotRef);
-      const st = fs.lstatSync(full);
+      const full = path.join(this.#snapshotDir, snapshotRef), st = fs.lstatSync(full);
       if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 2 * 1024 * 1024) return undefined;
       return { bytes: fs.readFileSync(full), mimeType: MIME_BY_EXT[snapshotRef.slice(snapshotRef.lastIndexOf(".") + 1)]!, fileName: snapshotRef };
     } catch { return undefined; }
   }
-
   pruneExpiredSnapshots(): void {
     try {
       const now = this.#now();
       for (const entry of fs.readdirSync(this.#snapshotDir)) {
         if (!SNAPSHOT_REF_RE.test(entry)) continue;
         try {
-          const full = path.join(this.#snapshotDir, entry);
-          const st = fs.lstatSync(full);
+          const full = path.join(this.#snapshotDir, entry), st = fs.lstatSync(full);
           if (st.isFile() && now - st.mtimeMs > 86_400_000) fs.rmSync(full, { force: true });
         } catch { /* ignore */ }
       }
     } catch { /* ignore */ }
   }
-
   async sweepNow(): Promise<void> {
     if (this.#closed) return;
     await this.#loadStates();
     this.pruneExpiredSnapshots();
     const now = this.#now();
     if (this.#host.isStale() || !this.#host.isWsConnected() || now - this.#startedAt < (this.#host.warmupMs ?? 90_000)) return;
-    const cfg = await this.#host.getConfig();
-    const ignored = new Set(cfg.ignoredOfflineEntities);
+    const cfg = await this.#host.getConfig(), ignored = new Set(cfg.ignoredOfflineEntities);
     const awayOrNight = !isSomeoneHome(this.#host.listEntities()) || isNightHour(now);
 
     for (const entity of this.#host.listEntities()) {
@@ -325,9 +316,8 @@ export class HomeAssistantSentinel {
   async close(): Promise<void> {
     this.#closed = true;
     if (this.#sweepTimer) clearInterval(this.#sweepTimer);
-    this.#sweepTimer = null;
     if (this.#offlineTimer) clearTimeout(this.#offlineTimer);
-    this.#offlineTimer = null;
+    this.#sweepTimer = this.#offlineTimer = null;
     this.#pendingOffline.clear();
     this.#controller.abort();
     await this.waitIdle();

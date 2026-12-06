@@ -677,9 +677,7 @@ export class AppleHealthStore {
     } catch (err) {
       if ([5, 6, 7, 9, 13].includes(Number((err as { errcode?: number }).errcode) & 255)) return false;
       throw err;
-    } finally {
-      db.exec("PRAGMA busy_timeout=5000");
-    }
+    } finally { db.exec("PRAGMA busy_timeout=5000"); }
   }
   runPendingPhysicalCleanup(): Promise<boolean> { return this.#enqueue(() => this.#needsPhysicalCleanup && this.#runPhysicalCleanup(this.#writer!.db)); }
   withWriteTransaction<T>(work: (db: DatabaseSync, ctx: WriteContext) => T, opts: { expectedClearEpoch?: number; markChanged?: boolean } = {}): Promise<T> {

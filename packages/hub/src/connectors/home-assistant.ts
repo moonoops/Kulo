@@ -222,21 +222,16 @@ export class HomeAssistantService {
       throw error;
     }
   }
-
   listEntities(filter?: { domain?: string; area?: string; query?: string; includeAttributes?: boolean }) {
-    const dom = filter?.domain?.trim().toLowerCase();
-    const area = filter?.area?.trim().toLowerCase();
-    const q = filter?.query?.trim().toLowerCase();
+    const dom = filter?.domain?.trim().toLowerCase(), area = filter?.area?.trim().toLowerCase(), q = filter?.query?.trim().toLowerCase();
     const list = [...this.#entities.values()].filter((e) =>
       (!dom || e.domain === dom)
       && (!area || (e.area?.toLowerCase().includes(area) ?? false) || e.areaId?.toLowerCase() === area)
       && (!q || e.name.toLowerCase().includes(q) || e.entityId.toLowerCase().includes(q) || (e.area?.toLowerCase().includes(q) ?? false)),
     );
-    const entities = filter?.includeAttributes === false ? list.map(({ attributes: _a, ...rest }) => rest) : list;
-    const staleReason = this.#staleReason();
+    const entities = filter?.includeAttributes === false ? list.map(({ attributes: _a, ...rest }) => rest) : list, staleReason = this.#staleReason();
     return compact({ entities, totalCount: this.#sync.total, filteredNoiseCount: this.#sync.filtered, stale: staleReason !== undefined, staleReason });
   }
-
   async #fetchScriptConfig(slug: string): Promise<Record<string, unknown> | undefined> {
     if (!/^[a-z0-9_]{1,120}$/i.test(slug)) return undefined;
     try {
@@ -245,7 +240,6 @@ export class HomeAssistantService {
       return isOk(res.status) ? asRecord(JSON.parse(res.body)) : undefined;
     } catch { return undefined; }
   }
-
   async callService(input: {
     domain: string; service: string; entityId?: string; serviceData?: Record<string, unknown>;
     triggerSource: "user_direct" | "user_confirmed_l2" | "external_untrusted";
@@ -258,8 +252,7 @@ export class HomeAssistantService {
       context: { entities: this.#entities, stale: this.#entities.size > 0 ? this.isStale() : false, fetchScriptConfig: (s) => this.#fetchScriptConfig(s) },
     });
     const { baseUrl, token } = await this.#requireConnection();
-    const domain = input.domain.trim().toLowerCase();
-    const service = input.service.trim().toLowerCase();
+    const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
     if (!/^[a-z0-9_]{1,40}$/.test(domain) || !/^[a-z0-9_]{1,64}$/.test(service)) throw preDispatchError("Home Assistant 服务名格式无效。");
     const res = await this.#lanReq(baseUrl, `/api/services/${domain}/${service}`, {
       method: "POST", token, body: compact({ ...(cleanData ?? {}), entity_id: input.entityId }), timeoutMs: 10_000,
@@ -268,9 +261,7 @@ export class HomeAssistantService {
     let states: unknown;
     try {
       states = JSON.parse(res.body);
-    } catch {
-      /* ignore */
-    }
+    } catch { /* ignore */ }
     void this.syncNow().catch(() => {});
     return { ok: true, states };
   }
@@ -388,11 +379,9 @@ export class HomeAssistantService {
   async getTraces(configId: string): Promise<{ configId: string; traces: unknown[] }> {
     const cleanId = assertConfigId(configId);
     if (!this.#wsConnected) throw new Error("Home Assistant WebSocket 未连接，无法读取执行轨迹。");
-    const list = await this.sendWsCommand("trace/list", { domain: "automation", item_id: cleanId }, 8_000);
-    const traces: unknown[] = [];
+    const list = await this.sendWsCommand("trace/list", { domain: "automation", item_id: cleanId }, 8_000), traces: unknown[] = [];
     for (const item of Array.isArray(list) ? list.slice(0, 5) : []) {
-      const rec = asRecord(item);
-      const runId = typeof rec?.run_id === "string" ? rec.run_id : undefined;
+      const rec = asRecord(item), runId = typeof rec?.run_id === "string" ? rec.run_id : undefined;
       if (!runId) continue;
       const detail = await this.sendWsCommand("trace/get", { domain: "automation", item_id: cleanId, run_id: runId }, 6_000).then(asRecord, () => undefined);
       traces.push(compact({
@@ -402,20 +391,17 @@ export class HomeAssistantService {
     }
     return { configId: cleanId, traces };
   }
-
   #listSpeakers() {
     return [...this.#entities.values()].filter(
       (e) => e.domain === "media_player" || (e.domain === "text" && (SPEAKER_TEXT_PATTERN.test(e.entityId) || SPEAKER_TEXT_PATTERN.test(e.name))),
     );
   }
-
   async announce(input: {
     text: string; speakerEntityId?: string; urgency?: "low" | "normal" | "high"; critical?: boolean; situationId?: string; force?: boolean;
   }): Promise<{ ok: boolean; skippedReason?: string; channel?: "kulo_tts_lan" | "ha_text" | "ha_tts"; speakerEntityId?: string }> {
     const cfg = await this.#host.persistedConfig();
     if (!cfg.enabled || !cfg.baseUrl) return { ok: false, skippedReason: "ha_disabled" };
-    const acfg = normalizeHaAnnounceConfig(cfg.announce);
-    const now = this.#now();
+    const acfg = normalizeHaAnnounceConfig(cfg.announce), now = this.#now();
     if (!input.force) {
       const urgency = input.urgency ?? (input.critical ? "high" : "normal");
       while (this.#announceTs.length && now - this.#announceTs[0]! >= 60_000) this.#announceTs.shift();
@@ -431,9 +417,7 @@ export class HomeAssistantService {
     }
     const cleanText = sanitizeAnnounceText(input.text, (s) => this.#host.redact(s));
     if (!cleanText) return { ok: false, skippedReason: "empty_text" };
-    const speakers = this.#listSpeakers();
-    const media = speakers.filter((s) => s.domain === "media_player");
-    const texts = speakers.filter((s) => s.domain === "text");
+    const speakers = this.#listSpeakers(), media = speakers.filter((s) => s.domain === "media_player"), texts = speakers.filter((s) => s.domain === "text");
     const exp = input.speakerEntityId?.trim() || acfg.defaultSpeakerEntityId;
     const chosenMedia = exp?.startsWith("media_player.")
       ? media.find((s) => s.entityId === exp) ?? { entityId: exp, domain: "media_player", name: exp, state: "idle" }
@@ -442,7 +426,6 @@ export class HomeAssistantService {
       ? texts.find((s) => s.entityId === exp) ?? { entityId: exp, domain: "text", name: exp, state: "" }
       : texts.length === 1 ? texts[0] : texts.find((s) => chosenMedia?.deviceId && s.deviceId === chosenMedia.deviceId) ?? texts[0];
     if (!chosenMedia && !chosenText) return { ok: false, skippedReason: "no_speaker_found" };
-
     const { baseUrl, token } = await this.#requireConnection();
     const postOk = (p: string, body: Record<string, unknown>) =>
       this.#lanReq(baseUrl, p, { method: "POST", token, body, timeoutMs: 8_000 }).then((r) => isOk(r.status), () => false);
@@ -555,8 +538,7 @@ export class HomeAssistantService {
     void (async () => {
       const [cfg, token] = await Promise.all([this.#host.persistedConfig(), this.#readToken()]);
       if (!cfg.enabled || !cfg.baseUrl || !token || this.#closed || gen !== this.#wsGen) return;
-      let baseUrl: URL;
-      let resolved: { address: string; family: number };
+      let baseUrl: URL, resolved: { address: string; family: number };
       try {
         baseUrl = validateLanHaUrl(cfg.baseUrl);
         resolved = await resolveAndVerifyLanHost(baseUrl.hostname, this.#host.dnsLookup);
@@ -586,7 +568,6 @@ export class HomeAssistantService {
       ws.on("error", () => {});
     })();
   }
-
   #onWsMessage(ws: WebSocket, token: string, raw: string): void {
     if (this.#ws !== ws) return;
     try {
@@ -613,7 +594,6 @@ export class HomeAssistantService {
       }
     } catch { /* ignore */ }
   }
-
   #handleStateChanged(nextState: RawHaState): void {
     const curated = curateHomeAssistantEntities([nextState], this.#registry).entities[0];
     if (!curated) return;
@@ -629,7 +609,6 @@ export class HomeAssistantService {
       ));
     }
   }
-
   #rejectAllPendingWs(reason: string): void {
     for (const [id, p] of this.#wsPending) {
       clearTimeout(p.timer);
@@ -649,9 +628,7 @@ export class HomeAssistantService {
       try {
         if (ws.readyState === WebSocket.OPEN) ws.close();
         else ws.terminate();
-      } catch {
-        /* ignore */
-      }
+      } catch { /* ignore */ }
     }
   }
   async close(): Promise<void> {

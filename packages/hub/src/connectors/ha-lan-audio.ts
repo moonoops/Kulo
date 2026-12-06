@@ -44,32 +44,26 @@ export const isRfc1918Ipv4 = (ip: string): boolean =>
 
 export function isDirectLanRemoteAddress(remoteAddress: string | undefined): boolean {
   if (!remoteAddress) return false;
-  const clean = unwrapIpv4MappedIpv6(remoteAddress);
-  const ver = net.isIP(clean);
+  const clean = unwrapIpv4MappedIpv6(remoteAddress), ver = net.isIP(clean);
   return clean === "127.0.0.1" || clean === "::1" || (ver === 4 ? isRfc1918Ipv4(clean) : ver === 6 && isPrivateIpv6(clean));
 }
-
 export const isDirectLanHttpRequest = (req: http.IncomingMessage): boolean =>
-  !req.headers.forwarded && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"]
-  && isDirectLanRemoteAddress(req.socket.remoteAddress);
+  !req.headers.forwarded && !req.headers["x-forwarded-for"] && !req.headers["x-real-ip"] && isDirectLanRemoteAddress(req.socket.remoteAddress);
 
 export function validateLanHaUrl(rawUrl: string): URL {
   const parsed = URL.parse(rawUrl.trim().replace(/\/+$/, ""));
   if (!parsed) throw lanErr(400, "ha_invalid_url", "Home Assistant 地址格式无效，示例：http://127.0.0.1:8123");
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw lanErr(400, "ha_invalid_protocol", "Home Assistant 地址必须使用 http 或 https 协议");
   if (parsed.username || parsed.password || parsed.search || parsed.hash) throw lanErr(400, "ha_invalid_url", "Home Assistant 地址不能包含内嵌凭据或查询参数");
-  const host = stripBrackets(parsed.hostname);
-  const ver = net.isIP(host);
+  const host = stripBrackets(parsed.hostname), ver = net.isIP(host);
   const ok = host === "localhost" || /\.(?:local|lan|ts\.net)$/.test(host) || (ver === 4 ? isPrivateIpv4(host) : ver === 6 && isPrivateIpv6(host));
   if (!ok) throw lanErr(400, "ha_non_lan_url_blocked", "Home Assistant 仅允许连接本机、局域网（RFC1918 / .local）或 Tailscale 私有地址。");
   return parsed;
 }
-
 export async function resolveAndVerifyLanHost(
   hostname: string, customLookup?: (host: string) => Promise<{ address: string; family: number }>,
 ): Promise<{ address: string; family: number }> {
-  const clean = stripBrackets(hostname);
-  const ver = net.isIP(clean);
+  const clean = stripBrackets(hostname), ver = net.isIP(clean);
   if (ver === 4 || ver === 6) {
     if (!isPrivateIpAddress(clean)) throw lanErr(403, "ha_dns_rebinding_blocked", "目标 IP 不属于私有局域网范围。");
     return { address: clean, family: ver };
@@ -151,20 +145,16 @@ export class HaLanAudioRelay {
     return this.#clips.get(clipId);
   }
   handleRequest(req: http.IncomingMessage, res: http.ServerResponse, clipId: string): void {
-    const endErr = (code: number, hdrs: Record<string, string> = {}) => {
-      res.writeHead(code, { "cache-control": "no-store", ...hdrs }).end();
-    };
+    const endErr = (code: number, hdrs: Record<string, string> = {}) =>
+      void res.writeHead(code, { "cache-control": "no-store", ...hdrs }).end();
     if (req.method !== "GET" && req.method !== "HEAD") return endErr(405);
     if (!isDirectLanHttpRequest(req)) return endErr(403);
     const clip = this.get(clipId);
     if (!clip) return endErr(404);
-    const size = clip.bytes.byteLength;
-    const base = {
-      "content-type": clip.mimeType, "accept-ranges": "bytes",
-      "cache-control": "private, no-store", "x-content-type-options": "nosniff",
+    const size = clip.bytes.byteLength, base = {
+      "content-type": clip.mimeType, "accept-ranges": "bytes", "cache-control": "private, no-store", "x-content-type-options": "nosniff",
     };
-    let status = 200;
-    let body = clip.bytes;
+    let status = 200, body = clip.bytes;
     const extra: Record<string, string> = {};
     if (typeof req.headers.range === "string") {
       const range = parseMediaRange(req.headers.range, size);
@@ -198,13 +188,9 @@ const probePort8123 = (): Promise<boolean> => new Promise((resolve) => {
 export async function adviseHaMigration(
   configDir: string = DEFAULT_CONFIG_DIR, runCmd: HaCommandRunner = defaultRunCmd,
 ): Promise<HomeAssistantMigrationAdvice> {
-  const orbExe = findBin("orb");
-  const dockerExe = findBin("docker");
-  const containerRunning = dockerExe
-    ? (await runCmd(dockerExe, ["ps", "--filter", "name=^/homeassistant$", "--format", "{{.Names}}"])).stdout.includes("homeassistant")
-    : false;
-  const port8123Reachable = await probePort8123();
-  const xiaomiHomeInstalled = fs.existsSync(xiaomiManifest(configDir));
+  const orbExe = findBin("orb"), dockerExe = findBin("docker");
+  const containerRunning = dockerExe ? (await runCmd(dockerExe, ["ps", "--filter", "name=^/homeassistant$", "--format", "{{.Names}}"])).stdout.includes("homeassistant") : false;
+  const port8123Reachable = await probePort8123(), xiaomiHomeInstalled = fs.existsSync(xiaomiManifest(configDir));
   const steps = [
     !orbExe && !dockerExe ? "1. 安装容器引擎 OrbStack（`brew install --cask orbstack`）并启动。"
       : !containerRunning && !port8123Reachable ? "1. 一键拉起本机 Home Assistant（预装 `XiaoMi/ha_xiaomi_home`）。"
@@ -217,11 +203,9 @@ export async function adviseHaMigration(
 
 async function preinstallXiaomiHome(configDir: string, runCmd: HaCommandRunner): Promise<boolean> {
   if (fs.existsSync(xiaomiManifest(configDir))) return true;
-  const curlExe = findBin("curl");
-  const tarExe = findBin("tar");
+  const curlExe = findBin("curl"), tarExe = findBin("tar");
   if (!curlExe || !tarExe) return false;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-ha-xiaomi-"));
-  const tarPath = path.join(tmpDir, "xiaomi_home.tar.gz");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kulo-ha-xiaomi-")), tarPath = path.join(tmpDir, "xiaomi_home.tar.gz");
   try {
     if (!(await runCmd(curlExe, ["-fsSL", "--max-time", "30", "--max-filesize", "20971520", "-o", tarPath, XIAOMI_TARBALL])).ok) return false;
     const extractDir = path.join(tmpDir, "extracted");

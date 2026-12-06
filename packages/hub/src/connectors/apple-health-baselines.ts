@@ -479,9 +479,7 @@ export function buildDailyHealthDigest(db: DatabaseSync, date: string, allowedCa
     const body = allowed.has("body") ? readLatestBodyMetrics(db, "=", date) : undefined;
     const spo2Mean = (n: number) => computeLinearRollingStats(prior("spo2_pct", n), 0).mean;
     const today = {
-      ...(allowed.has("activity") && {
-        activity: { ...pickVals(val, DIGEST_FIELDS.activity), rings: ring ? { ...ring, isPaused: Boolean(ring.isPaused) } : null },
-      }),
+      ...(allowed.has("activity") && { activity: { ...pickVals(val, DIGEST_FIELDS.activity), rings: ring ? { ...ring, isPaused: Boolean(ring.isPaused) } : null } }),
       ...(allowed.has("heart") && { heart: pickVals(val, DIGEST_FIELDS.heart) }),
       ...(allowed.has("vitals") && {
         vitals: {
@@ -496,9 +494,7 @@ export function buildDailyHealthDigest(db: DatabaseSync, date: string, allowedCa
           efficiencyPct: night?.efficiencyPct ?? null, midpointLocalTime: mid === null ? null : formatMinutesAsLocalTime(mid),
         },
       }),
-      ...(body && {
-        body: Object.fromEntries((["weightKg", "heightCm", "bodyFatPct", "leanBodyMassKg", "bmi"] as const).map((k) => [k, body[k] ?? null])),
-      }),
+      ...(body && { body: Object.fromEntries((["weightKg", "heightCm", "bodyFatPct", "leanBodyMassKg", "bmi"] as const).map((k) => [k, body[k] ?? null])) }),
       ...(allowed.has("lifestyle") && { lifestyle: pickVals(val, DIGEST_FIELDS.lifestyle) }),
     };
 

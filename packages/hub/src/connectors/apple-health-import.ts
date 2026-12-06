@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
 import { chmod, lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { PassThrough, type Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setImmediate as yieldToHub } from "node:timers/promises";
@@ -13,6 +12,7 @@ import {
   type AppleHealthDailyMetricInputV2, type AppleHealthImportJobStatus, type AppleHealthSleepSegmentInput,
   type AppleHealthTimeseriesSample, type AppleHealthWorkoutHrSeries, type AppleHealthWorkoutInputV2,
 } from "@kulo/protocol";
+import { SqliteDb } from "../core/sqlite-db.js";
 import { untilAborted } from "./apple-health-schema.js";
 
 export interface AppleHealthImportLimits {
@@ -36,10 +36,9 @@ export type StagedHealthRow =
 const STAGED_DOMAINS: ReadonlySet<string> = new Set([
   "daily", "sleep", "workouts", "body", "timeseries", "workout_hr", "activity_summary", "characteristics",
 ] satisfies StagedHealthRow["domain"][]);
-
 export async function visitHealthImportRows(stagedPath: string, visit: (item: StagedHealthRow) => void, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
-  const staged = new DatabaseSync(stagedPath, { readOnly: true });
+  const staged = new SqliteDb({ filePath: stagedPath, readOnly: true, wal: false, foreignKeys: false, rejectSymlink: false });
   try {
     const scan = staged.prepare("SELECT domain, CASE WHEN (domain='workout_hr')=? THEN payload END AS payload FROM import_rows ORDER BY rowid");
     let hasCurves = false, processed = 0;
@@ -172,7 +171,6 @@ export class AppleHealthImportManager {
     this.#limits = { ...DEFAULTS, ...options.limits };
     this.#root = path.join(options.stateDir, "cache", "health-import");
   }
-
   start(): Promise<void> { return this.#started ??= this.#sweep(); }
   get(jobId: string): AppleHealthImportJobStatus | undefined { const j = this.#jobs.get(jobId); return j && { ...j }; }
   latest(): AppleHealthImportJobStatus | undefined { return this.#latestId ? this.get(this.#latestId) : undefined; }
@@ -186,7 +184,6 @@ export class AppleHealthImportManager {
       finally { source.destroy(); await file.close(); }
     });
   }
-
   async #sweep() {
     for (const dir of [this.#options.stateDir, path.dirname(this.#root)]) {
       const stat = await lstat(dir).catch((e: unknown) => { if (isEnoent(e)) return undefined; throw e; });
@@ -195,7 +192,6 @@ export class AppleHealthImportManager {
     }
     await rm(this.#root, { recursive: true, force: true });
   }
-
   #submit(filename: string, stage: Stager): Promise<AppleHealthImportJobStatus> {
     if (this.#closed || this.#active) return Promise.reject(impErr(409, "health_import_unavailable", "Another import is active or the Hub is closing."));
     const clearState = this.#options.getClearState(), jobId = randomUUID(), now = Date.now();

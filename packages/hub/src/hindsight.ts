@@ -59,6 +59,8 @@ const CREDIT = 'When recalled memory informs your answer, cite its source in the
 
 export const isSafeMemoryText = (text: string) => !text.includes("\0") && !SECRET_PATTERNS.some((p) => p.test(text));
 export const memoryProjectTag = (c: Pick<MemoryCallerContext, "projectId">) => `project:${c.projectId || "unassigned"}`;
+export const plainJson = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+export const stripJsonFence = (raw: string): string => raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
 const validTok = (raw?: string) => (raw && TOKEN_RE.test(raw) ? raw : undefined);
 const enc = encodeURIComponent;
 const bankPath = (b: string, tail: string) => `/v1/default/banks/${enc(b)}/${tail}`;
@@ -78,23 +80,17 @@ export function resolveHindsightToken(cfg: HindsightMemoryConfig, role: "router"
   if (isR ? cfg.routerApiKeyDisabled : cfg.workerApiKeyDisabled) return undefined;
   const envName = isR ? cfg.routerApiKeyEnv : cfg.workerApiKeyEnv;
   const keyName = envName || (isR ? "KULO_HINDSIGHT_ROUTER_API_KEY" : "KULO_HINDSIGHT_WORKER_API_KEY");
-  return validTok(
-    (isR ? cfg.routerApiKey : cfg.workerApiKey)?.trim()
-    || (envName ? process.env[envName]?.trim() : undefined)
-    || readAuthFileToken(cfg.authFile, keyName),
-  );
+  return validTok((isR ? cfg.routerApiKey : cfg.workerApiKey)?.trim()
+    || (envName ? process.env[envName]?.trim() : undefined) || readAuthFileToken(cfg.authFile, keyName));
 }
-
 export function resolveHindsightSharedReadToken(cfg: HindsightMemoryConfig): string | undefined {
   if (cfg.sharedReadApiKeyDisabled) return undefined;
   return validTok(cfg.sharedReadApiKey?.trim() || (cfg.sharedReadApiKeyEnv ? process.env[cfg.sharedReadApiKeyEnv]?.trim() : undefined));
 }
-
 export function orderedHindsightEndpoints(cfg: HindsightMemoryConfig): string[] {
   const unique = [...new Set([cfg.endpoint, ...cfg.endpoints].map((e) => e.trim().replace(/\/+$/, "")).filter(Boolean))];
   return unique.length ? unique : ["http://127.0.0.1:8888"];
 }
-
 export function enforceBankAuthorization(cfg: HindsightMemoryConfig, caller: MemoryCallerContext, bank: MemoryBank, write: boolean): string {
   if (!cfg.enabled) fail("DISABLED", "configuration");
   if (cfg.accessMode === "private-only" && (caller.role !== "router" || bank !== "private")) fail("FORBIDDEN", "authorization");
@@ -306,7 +302,6 @@ export const memoryDocumentId = (c: MemoryCallerContext, title: string) =>
   `kulo-${createHash("sha256").update(JSON.stringify([
     c.role, c.projectId ?? null, c.ticketId ?? null, c.conversationId, c.runEpoch ?? null, c.sourceId ?? null, title,
   ])).digest("hex")}`;
-
 export function memoryOperationId(source: string): string {
   const h = createHash("sha256").update(source).digest("hex");
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
@@ -563,12 +558,10 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
         : Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
       const vis = ctx.bank === "shared" && ctx.caller.role === "worker"
         ? raw.filter((m) => Array.isArray(m.tags) && m.tags.includes(memoryProjectTag(ctx.caller))) : raw;
-      return pretty({
-        items: vis.map((m) => compact({
-          id: m.id, name: m.name, source_query: m.source_query || undefined,
-          tags: optTags(m.tags), last_refreshed_at: m.last_refreshed_at || undefined,
-        })),
-      });
+      return pretty({ items: vis.map((m) => compact({
+        id: m.id, name: m.name, source_query: m.source_query || undefined,
+        tags: optTags(m.tags), last_refreshed_at: m.last_refreshed_at || undefined,
+      })) });
     },
   },
   hindsight_get_mental_model: {
@@ -583,12 +576,9 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
   },
   hindsight_create_mental_model: {
     write: true, privateOnly: true,
-    run: async (ctx) => pretty({
-      bank: ctx.bank,
-      ...rec((await ctx.req("POST", "mental-models", {
-        body: { name: reqStr(ctx.args.name, 240), source_query: reqStr(ctx.args.source_query, 4000), max_tokens: clampPageTok(ctx.args.max_tokens) },
-      })).data),
-    }),
+    run: async (ctx) => pretty({ bank: ctx.bank, ...rec((await ctx.req("POST", "mental-models", {
+      body: { name: reqStr(ctx.args.name, 240), source_query: reqStr(ctx.args.source_query, 4000), max_tokens: clampPageTok(ctx.args.max_tokens) },
+    })).data) }),
   },
   hindsight_refresh_mental_model: {
     write: true, privateOnly: true,
@@ -609,22 +599,18 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
   hindsight_reflect: {
     run: async (ctx) => {
       const scoped = (ctx.caller.role === "worker" || ctx.caller.projectId) && ctx.bank === "shared";
-      const { data } = await ctx.req("POST", "reflect", {
-        timeoutMs: 120_000,
-        body: compact({
-          query: reqStr(ctx.args.query),
-          budget: ctx.args.budget === "low" || ctx.args.budget === "mid" ? ctx.args.budget : "high",
-          tags: scoped ? [memoryProjectTag(ctx.caller)] : undefined, tags_match: scoped ? "all_strict" : undefined,
-        }),
-      });
+      const { data } = await ctx.req("POST", "reflect", { timeoutMs: 120_000, body: compact({
+        query: reqStr(ctx.args.query),
+        budget: ctx.args.budget === "low" || ctx.args.budget === "mid" ? ctx.args.budget : "high",
+        tags: scoped ? [memoryProjectTag(ctx.caller)] : undefined, tags_match: scoped ? "all_strict" : undefined,
+      }) });
       return pretty({ synthesis: String((data as { text?: string })?.text ?? "").trim(), crediting: CREDIT });
     },
   },
   hindsight_capture_initiative: {
     write: true,
     run: async (ctx) => {
-      const title = reqStr(ctx.args.title), summary = reqStr(ctx.args.summary);
-      const relatesTo = readNonEmptyString(ctx.args.relates_to_page_id);
+      const title = reqStr(ctx.args.title), summary = reqStr(ctx.args.summary), relatesTo = readNonEmptyString(ctx.args.relates_to_page_id);
       let pageId = relatesTo;
       if (pageId) ctx.assertSharedTag(rec((await ctx.req("GET", `knowledge-base/pages/${enc(pageId)}`)).data));
       else {
@@ -633,13 +619,11 @@ const TOOL_SPECS: Record<OfficialHindsightToolName, ToolSpec> = {
         const folderId = roots.find((n) => n.kind === "folder" && n.name === folderName)?.id
           ?? ((await ctx.req("POST", "knowledge-base/folders", { body: { name: folderName } })).data as { id?: string })?.id;
         const minute = parseInt(createHash("sha256").update(`${ctx.bankId}:${title}`).digest("hex").slice(0, 4), 16) % 60;
-        const p = rec((await ctx.req("POST", "knowledge-base/pages", {
-          body: compact({
-            name: title, parent_id: folderId, tags: [memoryProjectTag(ctx.caller)], max_tokens: 2048,
-            source_query: `Summarize the "${title}" initiative: what is being built or changed and why, and its current state — drawn from the bank's memory.`,
-            trigger: { mode: "delta", refresh_after_consolidation: false, refresh_cron: `${minute} * * * *`, fact_types: ["observation"], exclude_mental_models: true },
-          }),
-        })).data);
+        const p = rec((await ctx.req("POST", "knowledge-base/pages", { body: compact({
+          name: title, parent_id: folderId, tags: [memoryProjectTag(ctx.caller)], max_tokens: 2048,
+          source_query: `Summarize the "${title}" initiative: what is being built or changed and why, and its current state — drawn from the bank's memory.`,
+          trigger: { mode: "delta", refresh_after_consolidation: false, refresh_cron: `${minute} * * * *`, fact_types: ["observation"], exclude_mental_models: true },
+        }) })).data);
         pageId = (p.page_id ?? p.id) as string | undefined;
         if (!pageId) fail("INVALID_RESPONSE", "response");
       }

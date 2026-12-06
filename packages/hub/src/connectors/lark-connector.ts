@@ -60,6 +60,7 @@ type SyncAcc = { fetched: number; ingested: number; dedup: number };
 
 const clampLimit = (n?: number) => Math.max(1, Math.min(50, Math.floor(n ?? 25)));
 const winStart = (since: number | undefined, now: number) => Math.max((since ?? now - INITIAL_LOOKBACK_MS) - OVERLAP_MS, now - MAX_LOOKBACK_MS);
+const isoRange = (s: number, e: number) => ["--start", formatLarkLocalIso(s), "--end", formatLarkLocalIso(e)];
 const pushUnique = (list: string[], items: readonly string[]) => {
   for (const x of items) if (!list.includes(x)) list.push(x);
 };
@@ -192,16 +193,13 @@ export class LarkConnectorService {
     const parsed = extractChatDirectoryFromData(env.data);
     const chats = new Map(parsed.chats.map((c) => [c.chatId, c]));
     const mutedChatIds = new Set<string>();
-    if (options.includeMutedDiff !== false && parsed.chats.some((c) => c.chatMode !== "p2p")) {
-      const unmutedEnv = await this.#runCli(larkImArgs(profile, "+chat-list", [...listFlags, "--exclude-muted"], false), 10_000);
-      if (unmutedEnv.ok) {
-        const unmuted = new Set(extractChatDirectoryFromData(unmutedEnv.data).chats.map((c) => c.chatId));
-        for (const chat of parsed.chats) {
-          if (chat.chatMode !== "p2p" && !unmuted.has(chat.chatId)) {
-            mutedChatIds.add(chat.chatId);
-            chat.muted = true;
-          }
-        }
+    const unmutedEnv = options.includeMutedDiff !== false && parsed.chats.some((c) => c.chatMode !== "p2p")
+      ? await this.#runCli(larkImArgs(profile, "+chat-list", [...listFlags, "--exclude-muted"], false), 10_000) : undefined;
+    if (unmutedEnv?.ok) {
+      const unmuted = new Set(extractChatDirectoryFromData(unmutedEnv.data).chats.map((c) => c.chatId));
+      for (const chat of parsed.chats) if (chat.chatMode !== "p2p" && !unmuted.has(chat.chatId)) {
+        mutedChatIds.add(chat.chatId);
+        chat.muted = true;
       }
     }
     const entry: DirEntry = { chats, mutedChatIds, hasMore: parsed.hasMore, refreshedAt: now };
@@ -240,25 +238,15 @@ export class LarkConnectorService {
   ): Promise<LarkChannelDiagnostics> {
     const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: true });
     if (!dirOut.entry) return larkErrorDiag(dirOut.error ?? { kind: "cli_error", missingScopes: [], message: "无法获取飞书会话目录" });
-    const allChats = [...dirOut.entry.chats.values()];
-    const targetChats = allChats.slice(0, 15);
-    const partialByCap = dirOut.entry.hasMore || allChats.length > 15;
-    const chatCursors = { ...(cursor.chatCursors ?? {}) };
-    const isColdStart = cursor.completedUntilMs === undefined && !Object.keys(chatCursors).length;
-    const defaultStart = winStart(cursor.completedUntilMs, now);
-    const acc: SyncAcc = { fetched: 0, ingested: 0, dedup: 0 };
-    let pendingCount = 0;
-    let succeededChats = 0;
-    let partial = partialByCap;
-    let firstError: LarkCliParsedError | undefined;
-    const pendingThreads: string[] = [];
-
+    const allChats = [...dirOut.entry.chats.values()], targetChats = allChats.slice(0, 15);
+    const partialByCap = dirOut.entry.hasMore || allChats.length > 15, chatCursors = { ...(cursor.chatCursors ?? {}) };
+    const isColdStart = cursor.completedUntilMs === undefined && !Object.keys(chatCursors).length, defaultStart = winStart(cursor.completedUntilMs, now);
+    const acc: SyncAcc = { fetched: 0, ingested: 0, dedup: 0 }, pendingThreads: string[] = [];
+    let pendingCount = 0, succeededChats = 0, partial = partialByCap, firstError: LarkCliParsedError | undefined;
     for (let i = 0; i < targetChats.length; i += 3) {
       const results = await Promise.all(targetChats.slice(i, i + 3).map(async (chat) => {
         const startMs = chatCursors[chat.chatId] !== undefined ? winStart(chatCursors[chat.chatId], now) : defaultStart;
-        const args = larkImArgs(profile, "+chat-messages-list", [
-          "--chat-id", chat.chatId, "--start", formatLarkLocalIso(startMs), "--end", formatLarkLocalIso(now), "--order", "desc", "--page-size", "20",
-        ]);
+        const args = larkImArgs(profile, "+chat-messages-list", ["--chat-id", chat.chatId, ...isoRange(startMs, now), "--order", "desc", "--page-size", "20"]);
         return { chat, env: await this.#runCli(args, 15_000) };
       }));
       for (const { chat, env } of results) {
@@ -291,12 +279,10 @@ export class LarkConnectorService {
       return larkErrorDiag(firstError);
     }
     await this.#cursorStore.save({
-      accountKey: cursor.accountKey, channel: "im", completedUntilMs: now,
-      chatCursors, routeState: { ...routeState, mode: "chat_list" }, updatedAt: now,
+      accountKey: cursor.accountKey, channel: "im", completedUntilMs: now, chatCursors, routeState: { ...routeState, mode: "chat_list" }, updatedAt: now,
     });
     const note = partial
-      ? (partialByCap ? `降级逐会话同步，覆盖最近活跃的 ${targetChats.length} 个会话` : "部分会话达到分页或线程上限，将在后续轮次补齐")
-      : undefined;
+      ? (partialByCap ? `降级逐会话同步，覆盖最近活跃的 ${targetChats.length} 个会话` : "部分会话达到分页或线程上限，将在后续轮次补齐") : undefined;
     return imDiag(acc, partial, { pendingCount, note });
   }
 
@@ -316,14 +302,8 @@ export class LarkConnectorService {
       endMs: now, backfill: cursor.completedUntilMs === undefined,
     };
     const acc: SyncAcc = { fetched: 0, ingested: 0, dedup: 0 };
-    const pendingMsgs = [...(win.pendingMessageIds ?? [])];
-    const pendingThreads = [...(win.pendingThreadIds ?? [])];
-    let pagesFetched = 0;
-    let pageToken = win.pageToken;
-    let partialNote: string | undefined;
-    let hasMoreAfterBudget = false;
-    let finishedWindow = false;
-
+    const pendingMsgs = [...(win.pendingMessageIds ?? [])], pendingThreads = [...(win.pendingThreadIds ?? [])];
+    let pagesFetched = 0, pageToken = win.pageToken, partialNote: string | undefined, hasMoreAfterBudget = false, finishedWindow = false;
     const savePending = (nextRoute = routeState) => this.#cursorStore.save(compact({
       accountKey, channel: "im" as const, completedUntilMs: cursor.completedUntilMs,
       pendingWindow: compact({
@@ -334,7 +314,6 @@ export class LarkConnectorService {
       }),
       routeState: nextRoute, updatedAt: now,
     }));
-
     if (pendingMsgs.length || pendingThreads.length) {
       const err = await this.#backfillPending(profile, auth, pendingMsgs, pendingThreads, dirOut.entry, Boolean(win.backfill), now, acc);
       if (err) {
@@ -344,8 +323,7 @@ export class LarkConnectorService {
     }
     while (pagesFetched < 3) {
       const args = larkImArgs(profile, "+messages-search", [
-        "--query=", "--start", formatLarkLocalIso(win.startMs), "--end", formatLarkLocalIso(win.endMs),
-        "--page-size", "50", ...(pageToken ? ["--page-token", pageToken] : []),
+        "--query=", ...isoRange(win.startMs, win.endMs), "--page-size", "50", ...(pageToken ? ["--page-token", pageToken] : []),
       ]);
       const env = await this.#runCli(args, 18_000);
       if (!env.ok) {
@@ -464,11 +442,8 @@ export class LarkConnectorService {
     if (!cfg.enabled) return empty();
     if (!this.#resolveExe()) return empty("未检测到 lark-cli，请先安装并登录飞书 CLI。");
 
-    let syncedProfiles = 0;
-    let ingestedCount = 0;
-    let deduplicatedCount = 0;
-    const profiles: LarkProfileSyncReport[] = [];
-    const fatalErrors: string[] = [];
+    let syncedProfiles = 0, ingestedCount = 0, deduplicatedCount = 0;
+    const profiles: LarkProfileSyncReport[] = [], fatalErrors: string[] = [];
     const safeDiag = (p: Promise<LarkChannelDiagnostics>, fb: string): Promise<LarkChannelDiagnostics> =>
       p.catch((e: unknown) => ({ status: "error", error: this.#host.redact(e instanceof Error ? e.message : fb).slice(0, 240) }));
     try {
@@ -512,9 +487,8 @@ export class LarkConnectorService {
     const env = await this.#runCli(larkProfileArgs(profile, "calendar", "+agenda", "--as", "user", "--format", "json"));
     if (!env.ok) return larkErrorDiag(env.error, {}, "日历");
     const extracted = extractCalendarEventsFromData(profile, env.data, this.#host.redact);
-    const fresh: RawConnectorEvent[] = [];
-    const candidateKeys: string[] = [];
-    let deduplicatedCount = 0;
+    const fresh: RawConnectorEvent[] = [], candidateKeys: string[] = [];
+    let deduplicatedCount = 0, ingestedCount = 0;
     for (const ev of extracted.events) {
       const key = `${profile}:${ev.nativeEventId}:${ev.eventVersion}`;
       if (this.#seenCalendarKeys.has(key)) {
@@ -526,7 +500,6 @@ export class LarkConnectorService {
         candidateKeys.push(key);
       }
     }
-    let ingestedCount = 0;
     if (fresh.length) {
       const res = await this.#ingest(profile, fresh);
       ingestedCount = res.inserted;
@@ -542,7 +515,8 @@ export class LarkConnectorService {
     });
   }
 
-  async #resolveProfile(requested?: string): Promise<{ ok: true; profile: string; auth: ParsedLarkAuthStatus } | { ok: false; error: string }> {
+  async #resolveProfile(requested?: string, chatId?: string): Promise<{ ok: true; profile: string; auth: ParsedLarkAuthStatus } | { ok: false; error: string }> {
+    if (chatId !== undefined && !SAFE_CHAT_ID_RE.test(chatId)) return { ok: false, error: "飞书会话 ID 格式无效（需为 oc_ 开头）。" };
     const cfg = await this.#host.persistedConfig();
     if (!cfg.enabled) return { ok: false, error: "飞书连接未启用。" };
     if (!this.#resolveExe()) return { ok: false, error: "未检测到 lark-cli。" };
@@ -558,8 +532,7 @@ export class LarkConnectorService {
     const resolved = await this.#resolveProfile(params.profile);
     if (!resolved.ok) return { ok: false, error: resolved.error };
     const { profile } = resolved;
-    const query = params.query?.trim().replace(/[\x00-\x1f\x7f]/g, "") ?? "";
-    const lowerQ = query.toLowerCase();
+    const query = params.query?.trim().replace(/[\x00-\x1f\x7f]/g, "") ?? "", lowerQ = query.toLowerCase();
     const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false });
     if (!dirOut.entry && dirOut.error) return cliErr(profile, dirOut.error);
     const merged = new Map<string, LarkChatSummary>();
@@ -580,34 +553,28 @@ export class LarkConnectorService {
 
   async readChat(params: { profile?: string; chatId: string; hours?: number; limit?: number }): Promise<Record<string, unknown>> {
     const chatId = params.chatId.trim();
-    if (!SAFE_CHAT_ID_RE.test(chatId)) return { ok: false, error: "飞书会话 ID 格式无效（需为 oc_ 开头）。" };
-    const resolved = await this.#resolveProfile(params.profile);
+    const resolved = await this.#resolveProfile(params.profile, chatId);
     if (!resolved.ok) return { ok: false, error: resolved.error };
-    const { profile, auth } = resolved;
-    const extra = ["--chat-id", chatId, "--order", "desc", "--page-size", String(clampLimit(params.limit))];
+    const { profile, auth } = resolved, extra = ["--chat-id", chatId, "--order", "desc", "--page-size", String(clampLimit(params.limit))];
     if (typeof params.hours === "number" && Number.isFinite(params.hours) && params.hours > 0) {
       const now = this.#now();
-      extra.push("--start", formatLarkLocalIso(now - Math.min(168, params.hours) * 3_600_000), "--end", formatLarkLocalIso(now));
+      extra.push(...isoRange(now - Math.min(168, params.hours) * 3_600_000, now));
     }
     const env = await this.#runCli(larkImArgs(profile, "+chat-messages-list", extra), 15_000);
     if (!env.ok) return cliErr(profile, env.error, { chatId });
-    const dir = this.#directoryCache.get(profile)?.chats;
-    const dirChat = dir?.get(chatId);
+    const dir = this.#directoryCache.get(profile)?.chats, dirChat = dir?.get(chatId);
     return this.#formatReadResult(profile, auth, extractImMessagesFromData(env.data, compact({ chatId, chatName: dirChat?.name, chatType: dirChat?.chatMode })), dir, { chatId });
   }
 
   async searchMessages(params: { profile?: string; query?: string; chatId?: string; hours?: number; limit?: number } = {}): Promise<Record<string, unknown>> {
     const chatId = params.chatId?.trim();
-    if (chatId && !SAFE_CHAT_ID_RE.test(chatId)) return { ok: false, error: "飞书会话 ID 格式无效（需为 oc_ 开头）。" };
-    const resolved = await this.#resolveProfile(params.profile);
+    const resolved = await this.#resolveProfile(params.profile, chatId);
     if (!resolved.ok) return { ok: false, error: resolved.error };
-    const { profile, auth } = resolved;
-    const now = this.#now();
+    const { profile, auth } = resolved, now = this.#now();
     const query = (params.query ?? "").trim().replace(/[\x00-\x1f\x7f]/g, "").slice(0, 120);
     const hours = typeof params.hours === "number" && Number.isFinite(params.hours) ? Math.max(0.25, Math.min(168, params.hours)) : 24;
     const env = await this.#runCli(larkImArgs(profile, "+messages-search", [
-      `--query=${query}`, "--start", formatLarkLocalIso(now - hours * 3_600_000), "--end", formatLarkLocalIso(now),
-      "--page-size", String(clampLimit(params.limit)), ...(chatId ? ["--chat-id", chatId] : []),
+      `--query=${query}`, ...isoRange(now - hours * 3_600_000, now), "--page-size", String(clampLimit(params.limit)), ...(chatId ? ["--chat-id", chatId] : []),
     ]), 18_000);
     if (!env.ok) return cliErr(profile, env.error);
     const dirOut = await this.#refreshDirectory(profile, { force: false, includeMutedDiff: false });
@@ -698,9 +665,8 @@ export class LarkConnectorService {
 
   #stopPolling(): void {
     if (this.#initialTimer) clearTimeout(this.#initialTimer);
-    this.#initialTimer = null;
     if (this.#pollTimer) clearInterval(this.#pollTimer);
-    this.#pollTimer = null;
+    this.#initialTimer = this.#pollTimer = null;
   }
 
   async close(): Promise<void> {

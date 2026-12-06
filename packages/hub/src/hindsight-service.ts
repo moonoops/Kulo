@@ -105,9 +105,7 @@ function runProcess(command: string, args: string[], opts: { cwd: string; env: N
     const child = spawn(command, args, {
       cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"], shell: false, detached: process.platform !== "win32",
     });
-    let stdout = "";
-    let stderr = "";
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let stdout = "", stderr = "", killTimer: ReturnType<typeof setTimeout> | undefined;
     const kill = (sig: NodeJS.Signals) => {
       try {
         if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
@@ -128,8 +126,7 @@ function runProcess(command: string, args: string[], opts: { cwd: string; env: N
     };
     child.stdout.on("data", (c) => void (stdout = (stdout + String(c)).slice(-16_384)));
     child.stderr.on("data", (c) => void (stderr = (stderr + String(c)).slice(-16_384)));
-    child.once("error", (err) => done(err));
-    child.once("close", (code) => done(undefined, code));
+    child.once("error", done).once("close", (code) => done(undefined, code));
   });
 }
 
@@ -328,16 +325,12 @@ export class HindsightLocalService {
     const h = await fs.open(this.#log(), "r").catch(() => undefined);
     if (!h) return "";
     try {
-      const { size } = await h.stat();
-      const len = Math.min(size - (size < offset ? 0 : offset), 65_536);
+      const { size } = await h.stat(), len = Math.min(size - (size < offset ? 0 : offset), 65_536);
       if (len <= 0) return "";
       const buf = Buffer.alloc(len);
       return buf.subarray(0, (await h.read(buf, 0, len, size - len)).bytesRead).toString("utf8");
-    } catch {
-      return "";
-    } finally {
-      await h.close().catch(() => {});
-    }
+    } catch { return ""; }
+    finally { await h.close().catch(() => {}); }
   }
   #ready = (m: Manifest, runtime: RuntimeFile, logOffset?: number) =>
     this.#pollUntil(this.#o.readinessTimeoutMs ?? 600_000, 1000, async () => {
@@ -362,9 +355,7 @@ export class HindsightLocalService {
     try {
       const m = await this.#manifest();
       if (gone()) return gone()!;
-      const running = Boolean(
-        m && m.phase !== "absent" && (await this.#regular(this.#rt())) && (await this.#probeAccess(m, await this.#runtime(), 2000)),
-      );
+      const running = Boolean(m && m.phase !== "absent" && (await this.#regular(this.#rt())) && (await this.#probeAccess(m, await this.#runtime(), 2000)));
       return gone() ?? this.#status(m, running);
     } catch (err) {
       if (gone() && (err instanceof MissingMetaError || errCode(err) === "ENOENT")) return gone()!;
@@ -382,9 +373,7 @@ export class HindsightLocalService {
     } catch (err) {
       this.#removalStatus = { ...this.#removalStatus, phase: "failed", error: "Hindsight 托管目录未能完整删除。" };
       throw err;
-    } finally {
-      this.#removing = false;
-    }
+    } finally { this.#removing = false; }
   }
   #port = (): Promise<number> => new Promise((resolve, reject) => {
     const s = net.createServer().once("error", reject);
@@ -610,19 +599,14 @@ export class HindsightLocalService {
     }
     m.verificationId ??= randomUUID();
     await this.#saveManifest(m);
-    const docId = `kulo-install-check-${m.verificationId}`;
-    const marker = `Kulo deployment verification ${docId}`;
+    const docId = `kulo-install-check-${m.verificationId}`, marker = `Kulo deployment verification ${docId}`;
     const wJson = (tail: string, method = "GET", body?: unknown, ms?: number) => this.#json(m, worker!, bankEp(SH, tail), method, body, ms);
-    let submittedOp = m.verificationId;
-    let terminal = false;
+    let submittedOp = m.verificationId, terminal = false;
     try {
-      const accepted = await wJson("memories", "POST", {
-        async: true, operation_id: submittedOp,
-        items: [{
-          content: `Kulo 安装验证项目的名称为「${marker}」，该项目由 Kulo 负责验证，验证语言是简体中文。`,
-          document_id: docId, tags: ["application:kulo", "verification:installation"], observation_scopes: [["verification:installation"]],
-        }],
-      });
+      const accepted = await wJson("memories", "POST", { async: true, operation_id: submittedOp, items: [{
+        content: `Kulo 安装验证项目的名称为「${marker}」，该项目由 Kulo 负责验证，验证语言是简体中文。`,
+        document_id: docId, tags: ["application:kulo", "verification:installation"], observation_scopes: [["verification:installation"]],
+      }] });
       if (typeof accepted.operation_id === "string") submittedOp = accepted.operation_id;
       await this.#pollUntil(this.#o.verificationTimeoutMs ?? 240_000, 1000, async () => {
         const st = String((await wJson(`operations/${enc(submittedOp)}`)).status);

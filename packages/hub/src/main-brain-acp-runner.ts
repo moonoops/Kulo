@@ -278,25 +278,20 @@ export class MainBrainAcpRunner {
     return item.carriedText && mb ? this.#commitAssistant(item.conversationId, item.carriedText, mb.modelId, a.privateHealth, `${item.turnId}:carried`).catch(() => {}) : undefined;
   }
   async #executeTurn(item: QueuedTurn) {
-    const { topicId: tid, conversationId: cid } = item;
-    const { envManager: envMgr, harness } = this.#d;
+    const { topicId: tid, conversationId: cid } = item, { envManager: envMgr, harness } = this.#d;
     const items = [item, ...(item.coalescedItems ?? [])];
     const entryIds = [...new Set([...(item.carriedInputEntryIds ?? []), ...items.map((s) => s.inputEntryId)].filter((id): id is number => Boolean(id && id > 0)))];
     const { promise: finished, resolve: resolveFinished } = deferred();
     const a: ActiveTurn = {
-      turnId: item.turnId, turnToken: randomUUID().replace(/-/g, ""), topicId: tid, conversationId: cid,
-      envId: "", runId: "", inputEntryIds: entryIds,
-      sourceDeviceId: [...items].reverse().map((s) => s.source?.deviceId ?? s.sourceDeviceId).find(Boolean),
+      turnId: item.turnId, turnToken: randomUUID().replace(/-/g, ""), topicId: tid, conversationId: cid, envId: "", runId: "",
+      inputEntryIds: entryIds, sourceDeviceId: [...items].reverse().map((s) => s.source?.deviceId ?? s.sourceDeviceId).find(Boolean),
       privateHealth: Boolean(item.carriedPrivateHealth), cancelled: false, dispatched: false, committing: false,
       preLaunchSteers: [], steerChain: Promise.resolve(), deferredSteers: [],
       doneResolvers: [...(item.carriedDoneResolvers ?? []), ...items.map((s) => s.resolveDone)], finished, resolveFinished,
     };
     this.#active.set(cid, a);
-    let handedOff = false;
-    let selectedId: string | undefined;
-    const settings = this.#d.getSettings();
-    const mb = settings.model.mainBrain;
-    const stopped = () => a.cancelled || this.#closed;
+    let handedOff = false, selectedId: string | undefined;
+    const settings = this.#d.getSettings(), mb = settings.model.mainBrain, stopped = () => a.cancelled || this.#closed;
     try {
       if (!mb || !P.isMainBrainProviderId(mb.provider)) return this.#clearOverlay(tid, cid);
       const prev = (await harness.snapshot(MainBrainStateDoc, BG).catch(() => undefined))?.sessions?.[String(cid)];
@@ -306,13 +301,11 @@ export class MainBrainAcpRunner {
         return await this.#handleFailure(item, new Error("no_online_antigravity: 没有在线的 Antigravity 客户端"), settings);
       }
       selectedId = client.id;
-      const sameClient = Boolean(prev && prev.clientId === client.id && prev.envId === client.envId);
-      const prevSessionId = sameClient ? prev?.sessionId : undefined;
+      const sameClient = Boolean(prev && prev.clientId === client.id && prev.envId === client.envId), prevSessionId = sameClient ? prev?.sessionId : undefined;
       a.envId = client.envId;
       a.runId = `mb-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
       this.#overlay(tid, cid, { busy: true, responseId: item.turnId, streamingText: item.carriedText ?? "" }, true);
-      const envs = envMgr.listEnvs();
-      const queuedIds = new Set<number>((this.#queues.get(cid) ?? []).flatMap((q) => (q.inputEntryId !== undefined ? [q.inputEntryId] : [])));
+      const envs = envMgr.listEnvs(), queuedIds = new Set<number>((this.#queues.get(cid) ?? []).flatMap((q) => (q.inputEntryId !== undefined ? [q.inputEntryId] : [])));
       const loadDelta = async () => {
         const conv = await this.#conv(cid);
         if (!conv) return { deltaPrefix: "", hasPrivateHealth: false };
@@ -331,8 +324,7 @@ export class MainBrainAcpRunner {
       if (stopped()) return;
       if (convCtx.hasPrivateHealth) a.privateHealth = true;
       if (!a.inputEntryIds.length && convCtx.fallbackInputEntryId !== undefined) a.inputEntryIds.push(convCtx.fallbackInputEntryId);
-      const attachments = prepped.flatMap((p) => p.atts);
-      const promptParts = prepped.map((p) => p.prompt);
+      const attachments = prepped.flatMap((p) => p.atts), promptParts = prepped.map((p) => p.prompt);
       while (a.preLaunchSteers.length && !stopped()) {
         const s = a.preLaunchSteers.shift()!;
         absorbMeta(a, s);
@@ -361,14 +353,9 @@ export class MainBrainAcpRunner {
       a.dispatched = true;
       if (stopped()) await this.#cancelRemote(client.envId, a.runId, a);
       for (const s of a.preLaunchSteers.splice(0)) a.steerChain = a.steerChain.then(() => this.#steer(a, s));
-      let run = startRes.run;
-      let submitted = DS.wasMainBrainRunSubmitted(run);
-      let lastSeq = 0;
-      let lastLen = 0;
-      let pollErrs = 0;
+      let run = startRes.run, submitted = DS.wasMainBrainRunSubmitted(run), lastSeq = 0, lastLen = 0, pollErrs = 0;
       let activeTool: { id: string; name: string; status: string } | undefined;
-      const pollMs = this.#d.pollIntervalMs ?? 250;
-      const joinCarried = (t: string) => (item.carriedText ? [item.carriedText, t].filter(Boolean).join("\n\n") : t);
+      const pollMs = this.#d.pollIntervalMs ?? 250, joinCarried = (t: string) => (item.carriedText ? [item.carriedText, t].filter(Boolean).join("\n\n") : t);
       const apply = (snap: P.ExternalAgentRun) => {
         if (DS.wasMainBrainRunSubmitted(snap)) submitted = true;
         let sawTool = false;
@@ -383,10 +370,9 @@ export class MainBrainAcpRunner {
             activeTool = undefined;
           }
         }
-        const term = DS.isTerminalExternalRunState(snap.state);
+        const term = DS.isTerminalExternalRunState(snap.state), termFail = term && snap.state !== "completed";
         if ((!sawTool && snap.text.length > lastLen) || term) activeTool = undefined;
         lastLen = snap.text.length;
-        const termFail = term && snap.state !== "completed";
         this.#overlay(tid, cid, {
           busy: !termFail, responseId: item.turnId, streamingText: joinCarried(this.#redact(snap.text)),
           streamingThinking: this.#redact(snap.streamingThinking ?? ""), activeTools: activeTool ? [activeTool] : [],

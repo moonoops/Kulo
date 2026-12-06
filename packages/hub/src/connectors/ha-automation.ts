@@ -34,14 +34,12 @@ export function isSomeoneHome(entities: Iterable<HomeAssistantEntityView>): bool
 }
 
 export function isBlockedPhysicalEntity(entityId: string, deviceClass?: string): boolean {
-  const norm = entityId.trim().toLowerCase();
-  const domain = norm.split(".")[0] ?? "";
+  const norm = entityId.trim().toLowerCase(), domain = norm.split(".")[0] ?? "";
   if (BLOCKED_PHYSICAL_DOMAINS.has(domain)) return true;
   if (domain !== "cover") return false;
   const dc = (deviceClass ?? "").toLowerCase();
   return dc === "garage" || dc === "gate" || GARAGE_GATE_PATTERN.test(norm);
 }
-
 function checkPlainDepth(value: unknown, depth: number): void {
   if (depth > 4) throw dataErr("服务参数嵌套层级过深。");
   if (value === null || typeof value === "string" || typeof value === "boolean") return;
@@ -62,7 +60,6 @@ function checkPlainDepth(value: unknown, depth: number): void {
     checkPlainDepth(v, depth + 1);
   }
 }
-
 export function sanitizeServiceData(raw: unknown): Record<string, unknown> | undefined {
   if (raw == null) return undefined;
   let parsed = raw;
@@ -71,9 +68,7 @@ export function sanitizeServiceData(raw: unknown): Record<string, unknown> | und
     if (!trimmed) return undefined;
     try {
       parsed = JSON.parse(trimmed);
-    } catch {
-      throw dataErr("service_data 必须是合法的 JSON 对象。");
-    }
+    } catch { throw dataErr("service_data 必须是合法的 JSON 对象。"); }
   }
   if (!isRecord(parsed)) throw dataErr("service_data 必须为键值对象。");
   checkPlainDepth(parsed, 0);
@@ -121,9 +116,7 @@ export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
   if (input.triggerSource === "external_untrusted") {
     throw secErr("安全红线：外部不可信消息源严禁直接触发智能家居物理动作。", "ha_untrusted_trigger_blocked");
   }
-  const domain = input.domain.trim().toLowerCase();
-  const service = input.service.trim().toLowerCase();
-  const key = `${domain}.${service}`;
+  const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase(), key = `${domain}.${service}`;
   if (JINJA_RE.test(domain) || JINJA_RE.test(service)) throw secErr("物理安防红线：禁止动态模板拼接服务名。");
   if (BLOCKED_PHYSICAL_DOMAINS.has(domain) || BLOCKED_SERVICES.has(key)) {
     throw secErr(`物理安防红线：禁止执行高危服务「${key}」。`);
@@ -168,15 +161,11 @@ export function assertSafeHaServiceCall(input: HaServiceCallCheckInput): void {
   }
 }
 
-export async function assertSafeHaServiceCallDeep(
-  input: HaServiceCallCheckInput & { visitedScripts?: Set<string> },
-): Promise<void> {
+export async function assertSafeHaServiceCallDeep(input: HaServiceCallCheckInput & { visitedScripts?: Set<string> }): Promise<void> {
   assertSafeHaServiceCall(input);
-  const domain = input.domain.trim().toLowerCase();
-  const service = input.service.trim().toLowerCase();
+  const domain = input.domain.trim().toLowerCase(), service = input.service.trim().toLowerCase();
   if (domain !== "script") return;
-  const visited = input.visitedScripts ?? new Set<string>();
-  const targets = extractHaTargets(input.entityId, input.serviceData, input.target);
+  const visited = input.visitedScripts ?? new Set<string>(), targets = extractHaTargets(input.entityId, input.serviceData, input.target);
   const slugs = service === "turn_on" || service === "toggle"
     ? targets.entityIds.filter((id) => id.startsWith("script.")).map((id) => id.slice(7))
     : service !== "turn_off" && service !== "reload" ? [service] : [];
@@ -185,8 +174,7 @@ export async function assertSafeHaServiceCallDeep(
   for (const slug of slugs) {
     if (visited.has(slug)) continue;
     visited.add(slug);
-    const cfg = await input.context.fetchScriptConfig(slug);
-    const seq = cfg?.sequence ?? cfg?.actions ?? cfg?.action;
+    const cfg = await input.context.fetchScriptConfig(slug), seq = cfg?.sequence ?? cfg?.actions ?? cfg?.action;
     if (!seq) throw secErr(`物理安防红线：无法读取或审计脚本「script.${slug}」，已拒绝执行。`);
     await validateActionSequence(seq, { context: input.context, requireKnownEntities: false, visitedScripts: visited });
   }
@@ -229,8 +217,7 @@ async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: 
   const m = /^([a-z0-9_]{1,40})\.([a-z0-9_]{1,64})$/.exec(rawCall.trim().toLowerCase());
   if (!m) throw autoErr(`自动化服务名「${rawCall}」格式无效。`);
   const [, domain, service] = m as unknown as [string, string, string];
-  const targetObj = asRecord(obj.target);
-  const dataObj = asRecord(obj.data) ?? asRecord(obj.service_data);
+  const targetObj = asRecord(obj.target), dataObj = asRecord(obj.data) ?? asRecord(obj.service_data);
   const topEntity = typeof obj.entity_id === "string" ? obj.entity_id : undefined;
   if (dataObj) sanitizeServiceData(dataObj);
   if (targetObj) sanitizeServiceData(targetObj);
@@ -252,7 +239,6 @@ async function validateActionNode(node: unknown, opts: ActionValOpts & { depth: 
     opts.summarizedActions.push(names.length ? `${names.join("、")}（${label}）` : label);
   }
 }
-
 async function validateActionSequence(seq: unknown, opts: ActionValOpts): Promise<void> {
   const list = asArray(seq);
   if (!list.length || list.length > 32) throw autoErr("自动化动作列表需包含 1–32 步。");
@@ -310,8 +296,7 @@ export async function validateHaAutomationDraft(
     }
   }
 
-  const rawActions = rawDraft.actions ?? rawDraft.action;
-  const summarizedActions: string[] = [];
+  const rawActions = rawDraft.actions ?? rawDraft.action, summarizedActions: string[] = [];
   await validateActionSequence(rawActions, { context, requireKnownEntities: true, visitedScripts: new Set<string>(), summarizedActions });
   const conditions = rawDraft.conditions ?? rawDraft.condition;
   const baseDesc = typeof rawDraft.description === "string" ? rawDraft.description.trim().slice(0, 300) : "";
@@ -380,14 +365,11 @@ export function curateHomeAssistantEntities(
   const entities: HomeAssistantEntityView[] = [];
   for (const row of rawStates) {
     if (!row || typeof row.entity_id !== "string" || !row.entity_id.includes(".")) continue;
-    const entityId = row.entity_id.trim();
-    const domain = entityId.split(".")[0]!.toLowerCase();
-    const attrs = row.attributes ?? {};
+    const entityId = row.entity_id.trim(), domain = entityId.split(".")[0]!.toLowerCase(), attrs = row.attributes ?? {};
     const reg = registry?.entities.get(entityId);
     const cat = typeof attrs.entity_category === "string" ? attrs.entity_category.toLowerCase() : "";
     if (reg?.disabledBy || cat === "diagnostic" || cat === "config" || domain === "update" || domain === "button" || domain === "sun") continue;
     if (NOISE_RE.some((p) => p.test(entityId))) continue;
-
     const deviceClass = typeof attrs.device_class === "string" ? attrs.device_class.toLowerCase() : undefined;
     const name = readNonEmptyString(attrs.friendly_name)?.slice(0, 120) ?? entityId;
     const keep = domain === "sensor" || domain === "binary_sensor"
@@ -398,9 +380,7 @@ export function curateHomeAssistantEntities(
           ? SPEAKER_TEXT_PATTERN.test(entityId) || SPEAKER_TEXT_PATTERN.test(name)
           : ACTIONABLE.has(domain) || READONLY_CTX.has(domain);
     if (!keep) continue;
-
-    const deviceId = reg?.deviceId;
-    const areaId = reg?.areaId ?? (deviceId ? registry?.devices.get(deviceId)?.areaId : undefined);
+    const deviceId = reg?.deviceId, areaId = reg?.areaId ?? (deviceId ? registry?.devices.get(deviceId)?.areaId : undefined);
     const area = (areaId ? registry?.areas.get(areaId) : undefined)?.trim().slice(0, 80) || readNonEmptyString(attrs.area_name)?.slice(0, 80);
     const configId = domain === "automation" ? readNonEmptyString(attrs.id)?.slice(0, 120) : undefined;
     entities.push(compact({

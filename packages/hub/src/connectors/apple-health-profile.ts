@@ -49,10 +49,9 @@ const storedSubjective = P.HealthProfileSubjectiveSchema.extend({
 const storedObjective = P.HealthProfileObjectiveSchema.extend({
   recomputedAt: P.HealthProfileObjectiveSchema.shape.recomputedAt.default(0),
 });
-const storedProfile = P.AppleHealthProfileSchema.extend({
-  subjective: storedSubjective, objective: storedObjective,
-});
+const storedProfile = P.AppleHealthProfileSchema.extend({ subjective: storedSubjective, objective: storedObjective });
 const round1 = (v: number) => Math.round(v * 10) / 10;
+const parseJson = (v: unknown) => JSON.parse(String(v ?? "{}"));
 
 export function readHealthProfile(db: DatabaseSync, opts: AppleHealthProfileReadOptions = {}): P.AppleHealthProfile {
   return inHealthTransaction(db, () => {
@@ -64,14 +63,12 @@ export function readHealthProfile(db: DatabaseSync, opts: AppleHealthProfileRead
       FROM health_profile_revisions ORDER BY version DESC LIMIT ?`;
     const revisions = opts.includeRevisions === false ? undefined : db.prepare(revSql).all(limit).map((raw) => {
       const { subjectiveJson, ...rev } = camelRow(raw);
-      return snap ? { ...rev, subjective: storedSubjective.parse(JSON.parse(String(subjectiveJson))) } : rev;
+      return snap ? { ...rev, subjective: storedSubjective.parse(parseJson(subjectiveJson)) } : rev;
     });
     return storedProfile.parse({
-      subjective: JSON.parse(String(row?.subjective_json ?? "{}")),
-      objective: JSON.parse(String(row?.objective_json ?? "{}")),
+      subjective: parseJson(row?.subjective_json), objective: parseJson(row?.objective_json),
       subjectiveVersion: row?.subjective_version ?? 0, objectiveVersion: row?.objective_version ?? 0,
-      updatedAt: row?.updated_at ?? 0, updatedBy: row?.updated_by ?? "system",
-      ...(revisions ? { revisions } : {}),
+      updatedAt: row?.updated_at ?? 0, updatedBy: row?.updated_by ?? "system", ...(revisions ? { revisions } : {}),
     });
   }, true);
 }
@@ -142,7 +139,7 @@ export function refreshObjectiveProfile(
       ...trainingFields(db, date), recomputedAt: now,
     });
     const prev = db.prepare("SELECT objective_json FROM health_profile WHERE id = 1").get();
-    const old = storedObjective.parse(JSON.parse(String(prev?.objective_json ?? "{}")));
+    const old = storedObjective.parse(parseJson(prev?.objective_json));
     const changed = canonicalJson({ ...old, recomputedAt: now }) !== canonicalJson(objective);
     db.prepare(`INSERT INTO health_profile(id, objective_json, objective_version, updated_at) VALUES (1, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET objective_json=excluded.objective_json,
@@ -229,29 +226,19 @@ function mutateSubjective(
       const { subjective, changeSummary, targetVersion } = change(cur, now);
       const json = JSON.stringify(subjective), ver = cur.subjectiveVersion + 1;
       db.prepare(SUBJ_UPSERT).run(1, json, ver, now, actor);
-      db.prepare(
-        "INSERT INTO health_profile_revisions(version,subjective_json,changed_by,change_summary,created_at) VALUES (?,?,?,?,?)",
-      ).run(ver, json, actor, changeSummary, now);
-      db.prepare(
-        "DELETE FROM health_profile_revisions WHERE version NOT IN"
-        + " (SELECT version FROM health_profile_revisions ORDER BY version DESC LIMIT ?)",
-      ).run(MAX_PROFILE_REVISIONS);
-      return {
-        ok: true, action, subjectiveVersion: ver, updatedAt: now, updatedBy: actor,
-        changeSummary, ...compact({ targetVersion }),
-      };
+      db.prepare("INSERT INTO health_profile_revisions(version,subjective_json,changed_by,change_summary,created_at) VALUES (?,?,?,?,?)")
+        .run(ver, json, actor, changeSummary, now);
+      db.prepare("DELETE FROM health_profile_revisions WHERE version NOT IN (SELECT version FROM health_profile_revisions ORDER BY version DESC LIMIT ?)")
+        .run(MAX_PROFILE_REVISIONS);
+      return { ok: true, action, subjectiveVersion: ver, updatedAt: now, updatedBy: actor, changeSummary, ...compact({ targetVersion }) };
     });
     return { profile: readHealthProfile(db), receipt, replayed };
   });
 }
-
 export function updateSubjectiveProfile(
   db: DatabaseSync, input: P.AppleHealthProfilePatchRequest, opts: MutationOptions = {},
 ): AppleHealthProfileMutationResult {
-  const patch = validated(
-    P.AppleHealthProfilePatchRequestSchema.safeParse(input),
-    (message) => fail(400, { error: "invalid_profile_patch", message }),
-  );
+  const patch = validated(P.AppleHealthProfilePatchRequestSchema.safeParse(input), (message) => fail(400, { error: "invalid_profile_patch", message }));
   return mutateSubjective(db, "profile_update", patch, opts, ({ subjective: cur }, now) => {
     const summary: string[] = [];
     const next: P.HealthProfileSubjective = {
@@ -259,10 +246,7 @@ export function updateSubjectiveProfile(
       injuries: patchItems("injuries", cur.injuries, patch.injuries, now, summary),
       customNotes: patchItems("customNotes", cur.customNotes, patch.customNotes, now, summary),
     };
-    const scalars = [
-      ["trainingSplit", "training_split"], ["sleepPreference", "sleep_preference"], ["dietNotes", "diet_notes"],
-    ] as const;
-    for (const [f, lbl] of scalars) {
+    for (const [f, lbl] of [["trainingSplit", "training_split"], ["sleepPreference", "sleep_preference"], ["dietNotes", "diet_notes"]] as const) {
       if (patch[f] === undefined) continue;
       if (patch[f] === null) delete next[f];
       else Object.assign(next, { [f]: patch[f] });
@@ -279,34 +263,25 @@ export function updateSubjectiveProfile(
     };
   });
 }
-
 export function rollbackSubjectiveProfile(
   db: DatabaseSync, input: P.AppleHealthProfileRollbackRequest, opts: MutationOptions = {},
 ): AppleHealthProfileMutationResult {
-  const data = validated(
-    P.AppleHealthProfileRollbackRequestSchema.safeParse(input),
-    (message) => fail(400, { error: "invalid_profile_rollback", message }),
-  );
+  const data = validated(P.AppleHealthProfileRollbackRequestSchema.safeParse(input), (message) => fail(400, { error: "invalid_profile_rollback", message }));
   const { targetVersion } = data;
   return mutateSubjective(db, "profile_rollback", data, opts, (cur) => {
     if (targetVersion > cur.subjectiveVersion) {
-      throw fail(404, {
-        error: "revision_not_found", targetVersion,
-        currentSubjectiveVersion: cur.subjectiveVersion, message: "The requested version does not exist.",
-      });
+      throw fail(404, { error: "revision_not_found", targetVersion, currentSubjectiveVersion: cur.subjectiveVersion, message: "The requested version does not exist." });
     }
     const row = db.prepare("SELECT subjective_json FROM health_profile_revisions WHERE version = ?").get(targetVersion);
     if (!row && !(targetVersion === 0 && cur.subjectiveVersion <= MAX_PROFILE_REVISIONS)) {
       const oldest = db.prepare("SELECT MIN(version) v FROM health_profile_revisions").get();
       throw fail(404, {
-        error: "revision_expired", targetVersion,
-        oldestAvailableVersion: Number(oldest?.v ?? cur.subjectiveVersion),
+        error: "revision_expired", targetVersion, oldestAvailableVersion: Number(oldest?.v ?? cur.subjectiveVersion),
         message: "The requested revision is no longer retained.",
       });
     }
     return {
-      targetVersion,
-      subjective: storedSubjective.parse(JSON.parse(String(row?.subjective_json ?? "{}"))),
+      targetVersion, subjective: storedSubjective.parse(parseJson(row?.subjective_json)),
       changeSummary: `rolled_back_to_v${targetVersion}`,
     };
   });

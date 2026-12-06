@@ -85,31 +85,28 @@ export function formatLocalDate(ts = Date.now()) {
 export const computeMemoryFingerprint = (cat: WorkingMemoryCategory, summary: string) =>
   createHash("sha256").update(`${cat}|${summary.toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, " ").trim()}`).digest("hex").slice(0, 24);
 
+const setOrDel = (doc: KuloWorkingMemoryState, k: string, list: WorkingMemoryRecord[]) =>
+  list.length ? (doc.buckets[k] = list) : delete doc.buckets[k];
 export function sanitizeWorkingMemoryDocInPlace(doc: KuloWorkingMemoryState, redact: (v: string) => string) {
   const safe = (v: string) => redact(P.redactSensitiveText(v));
   doc.version = 1;
   doc.buckets ??= {};
   doc.cursors ??= {};
   for (const [k, recs] of Object.entries(doc.buckets)) {
-    const clean = Array.isArray(recs)
+    setOrDel(doc, k, Array.isArray(recs)
       ? (redactCredentialData(recs, safe) as WorkingMemoryRecord[]).filter((r) => Boolean(r.summary = normalizeMemorySummary(safe(r.summary))))
-      : [];
-    if (clean.length) doc.buckets[k] = clean;
-    else delete doc.buckets[k];
+      : []);
   }
   doc.cursors = redactCredentialData(doc.cursors, safe) as Record<string, ConversationMemoryCursor>;
 }
-
 export async function commitWorkingMemory<T>(
   harness: Harness, redact: (v: string) => string, mutator: (doc: KuloWorkingMemoryState) => T,
   ctx: Context = BG, after?: (tx: Tx, res: T) => Promise<void> | void, before?: (tx: Tx) => Promise<boolean | void> | boolean | void,
 ): Promise<{ committed: boolean; result: T }> {
-  let result!: T;
-  let committed = false;
+  let result!: T, committed = false;
   await harness.commit(async (tx) => {
     if (before && (await before(tx)) === false) return;
-    const doc = await tx.doc(KuloWorkingMemoryDoc);
-    const prev = JSON.stringify(doc);
+    const doc = await tx.doc(KuloWorkingMemoryDoc), prev = JSON.stringify(doc);
     const copy = JSON.parse(prev) as KuloWorkingMemoryState;
     result = mutator(copy);
     sanitizeWorkingMemoryDocInPlace(copy, redact);
@@ -123,7 +120,6 @@ export async function commitWorkingMemory<T>(
   }, ctx);
   return { committed, result };
 }
-
 export async function tryCommitWorkingMemory<T>(harness: Harness, redact: (v: string) => string, mutator: (doc: KuloWorkingMemoryState) => T, ctx: Context = BG) {
   try {
     const res = await commitWorkingMemory(harness, redact, mutator, ctx);
@@ -243,20 +239,14 @@ function recordVisibility(
 }
 
 export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptions): WorkingMemorySnapshotResult {
-  const empty = { content: "", recordCount: 0, bytes: 0 };
-  const { doc, state: st, projects: projs, settings: sets, conversationId: cid } = opts;
+  const empty = { content: "", recordCount: 0, bytes: 0 }, { doc, state: st, projects: projs, settings: sets, conversationId: cid } = opts;
   if (!doc || !st || !S.isOrchestratorConversation(cid, st) || isActiveSettingsConversation(cid, sets)) return empty;
-  const tid = st.conversationToTopic?.[String(cid)] ?? "root";
-  const topic = st.topics?.[tid];
+  const tid = st.conversationToTopic?.[String(cid)] ?? "root", topic = st.topics?.[tid];
   if (!topic || topic.deletedAt !== undefined) return empty;
   const pid = topic.projectId ?? undefined;
   if (pid && (!projs?.projects?.[pid] || projs.projects[pid]!.deletedAt !== undefined)) return empty;
-
-  const maxBytes = opts.maxBytes ?? WORKING_MEMORY_DISPLAY_MAX_BYTES;
-  const forgotten = opts.forgottenTerms ?? [];
-  const hideActive = opts.recentWorkEnabled === false;
-  const cands: Array<{ r: WorkingMemoryRecord; direct: boolean; hint?: string; prio: number }> = [];
-  const seen = new Set<string>();
+  const maxBytes = opts.maxBytes ?? WORKING_MEMORY_DISPLAY_MAX_BYTES, forgotten = opts.forgottenTerms ?? [], hideActive = opts.recentWorkEnabled === false;
+  const cands: Array<{ r: WorkingMemoryRecord; direct: boolean; hint?: string; prio: number }> = [], seen = new Set<string>();
   for (const recs of Object.values(doc.buckets ?? {})) {
     if (!Array.isArray(recs)) continue;
     for (const r of recs) {
@@ -266,8 +256,7 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
         const live = st.tickets?.[r.provenance.ticketId];
         if (live && (S.isTicketUnfinished(live) || live.status === "ready")) continue;
       }
-      const vis = recordVisibility(r, cid, tid, pid, st, projs);
-      const key = `${r.category}|${r.fingerprint}`;
+      const vis = recordVisibility(r, cid, tid, pid, st, projs), key = `${r.category}|${r.fingerprint}`;
       if (!vis.visible || seen.has(key)) continue;
       seen.add(key);
       const base = r.category === "commitment" ? 400 : r.category === "event" ? 100 : r.evidenceLevel === "user_decision" ? 300 : 200;
@@ -276,7 +265,6 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
   }
   if (!cands.length) return empty;
   cands.sort((a, b) => (b.prio - a.prio) || (b.r.updatedAt - a.r.updatedAt));
-
   const sec: Record<"commitments" | "decisions" | "events", string[]> = { commitments: [], decisions: [], events: [] };
   const render = () => [
     WORKING_MEMORY_HEADER,
@@ -284,7 +272,6 @@ export function buildWorkingMemorySnapshot(opts: BuildWorkingMemorySnapshotOptio
     ...(sec.decisions.length ? ["### Decisions & Facts", ...sec.decisions] : []),
     ...(sec.events.length ? ["### Recent Outcomes", ...sec.events] : []),
   ].join("\n");
-
   let count = 0;
   for (const { r, direct, hint } of cands) {
     const tag = r.evidenceLevel === "assistant_proposal" ? "[提议/待确认] " : r.evidenceLevel === "external_reference" ? "[外部资料] " : "";
@@ -308,8 +295,7 @@ function pruneBuckets(
   o: { dropBuckets?: ReadonlySet<string>; dropConvs?: ReadonlySet<number>; shouldDrop: (r: WorkingMemoryRecord) => boolean; flagOnlyWhenRemoved: boolean },
 ) {
   let removed = 0;
-  const dropC = o.dropConvs ?? new Set<number>();
-  const affected = new Set<number>();
+  const dropC = o.dropConvs ?? new Set<number>(), affected = new Set<number>();
   if (!dropC.has(rootId)) affected.add(rootId);
   for (const [k, recs] of Object.entries(doc.buckets)) {
     if (o.dropBuckets?.has(k)) {
@@ -317,14 +303,12 @@ function pruneBuckets(
       delete doc.buckets[k];
       continue;
     }
-    const kept = recs.filter((r) => {
+    setOrDel(doc, k, recs.filter((r) => {
       if (!o.shouldDrop(r)) return true;
       removed++;
       if (!o.flagOnlyWhenRemoved && r.provenance.conversationId) affected.add(r.provenance.conversationId);
       return false;
-    });
-    if (kept.length) doc.buckets[k] = kept;
-    else delete doc.buckets[k];
+    }));
   }
   for (const cid of dropC) delete doc.cursors[String(cid)];
   for (const k of Object.keys(doc.cursors)) {
@@ -333,8 +317,7 @@ function pruneBuckets(
   }
   if (!o.flagOnlyWhenRemoved || removed > 0) {
     for (const cid of affected) {
-      const k = String(cid);
-      const cur = doc.cursors[k] ?? { lastFlushedEntryId: 0 };
+      const k = String(cid), cur = doc.cursors[k] ?? { lastFlushedEntryId: 0 };
       cur.needsBaselineRefresh = true;
       doc.cursors[k] = cur;
     }
@@ -370,8 +353,7 @@ export async function rehomeRootWorkingMemoryOnArchive(input: {
   archivedTopicId: string; tailEntryId: number; archivedDeleted: boolean; context?: Context;
 }) {
   const { harness, redact, oldConvId, archivedTopicId, tailEntryId, archivedDeleted, context = BG } = input;
-  const targetBucket = bucketIdForScope({ kind: "topic", topicId: archivedTopicId });
-  const oldKey = String(oldConvId);
+  const targetBucket = bucketIdForScope({ kind: "topic", topicId: archivedTopicId }), oldKey = String(oldConvId);
   return (await commitWorkingMemory(harness, redact, (doc) => {
     let movedRecords = 0, reboundRecords = 0;
     const rootBucket = doc.buckets["topic:root"];
@@ -384,8 +366,7 @@ export async function rehomeRootWorkingMemoryOnArchive(input: {
           movedRecords++;
         }
       }
-      if (rem.length) doc.buckets["topic:root"] = rem;
-      else delete doc.buckets["topic:root"];
+      setOrDel(doc, "topic:root", rem);
       for (const m of move) upsertWorkingMemoryRecord(doc, m);
     }
     for (const [k, recs] of Object.entries(doc.buckets)) {

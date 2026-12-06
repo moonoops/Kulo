@@ -6,13 +6,13 @@ import {
 import { isSilentCoordinatorReplyText, redactSensitiveText, type MainArchiveFlushStatus } from "@kulo/protocol";
 import {
   HEALTH_PRIVATE_TOOL_NAMES, MEMORY_TOOL_ECHO_SKIP_NAMES, MemoryContextEntry,
-  MemoryContextRevocationEntry, marksPrivateHealthTurn, privateEntryIds,
+  MemoryContextRevocationEntry, extractContentText, isCursorAhead, marksPrivateHealthTurn, privateEntryIds,
 } from "./builtin-memory-entries.js";
+export { isCursorAhead } from "./builtin-memory-entries.js";
 import { transcriptPagePrivacy } from "./conversation-history.js";
 import { compact, isRecord } from "./core/validation.js";
-import { isSafeMemoryText } from "./hindsight.js";
-import { matchesForgottenTerm } from "./personality.js";
-import { PersonalityDoc } from "./personality.js";
+import { isSafeMemoryText, stripJsonFence } from "./hindsight.js";
+import { PersonalityDoc, matchesForgottenTerm } from "./personality.js";
 import { KuloProjectsDoc, type KuloProjectsState } from "./projects.js";
 import { isContextSyncEntry } from "./task-boards.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, type SettingsAssistantState } from "./settings-doc.js";
@@ -47,9 +47,6 @@ const SKIP_KINDS = new Set<string>([
   MemoryContextEntry.kind, MemoryContextRevocationEntry.kind,
 ]);
 
-export const isCursorAhead = (nextId: number, nextOff: number, curId: number, curOff: number): boolean =>
-  nextId !== curId ? nextId > curId : (nextOff > 0 ? nextOff : Infinity) > (curOff > 0 ? curOff : Infinity);
-
 export function extractEntryTextAndRole(
   entry: EntryRecord, redact: (text: string) => string,
 ): { role: FlushedSourceRole; text: string; timestamp: number } | undefined {
@@ -74,15 +71,11 @@ export function extractEntryTextAndRole(
     role = "user"; parts.push(data.text);
   }
   if (!parts.length && Array.isArray(entry.model)) {
-    const pushBlocks = (content: unknown, prefix = "") => {
-      if (typeof content === "string") parts.push(prefix + content);
-      else if (Array.isArray(content)) for (const b of content) if (b?.type === "text" && b.text) parts.push(prefix + b.text);
-    };
     for (const msg of entry.model) {
       if (typeof msg.timestamp === "number" && msg.timestamp > timestamp) timestamp = msg.timestamp;
-      if (msg.role === "user" || msg.role === "assistant") { role ??= msg.role; pushBlocks(msg.content); }
+      if (msg.role === "user" || msg.role === "assistant") { role ??= msg.role; parts.push(...extractContentText(msg.content)); }
       else if (msg.role === "toolResult" && !MEMORY_TOOL_ECHO_SKIP_NAMES.has(msg.toolName)) {
-        role ??= "tool_result"; pushBlocks(msg.content, `[tool:${msg.toolName}] `);
+        role ??= "tool_result"; parts.push(...extractContentText(msg.content, `[tool:${msg.toolName}] `));
       }
     }
   }
@@ -126,7 +119,7 @@ export function parseFlushExtraction(options: {
   projectId?: string; redact: (text: string) => string; forgottenTerms?: readonly { term: string }[]; now?: number;
 }): FlushExtractionParseResult {
   let parsed: unknown;
-  try { parsed = JSON.parse(options.rawJson.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")); }
+  try { parsed = JSON.parse(stripJsonFence(options.rawJson)); }
   catch { return { ok: false, reason: "invalid_json" }; }
   if (!isRecord(parsed) || !Array.isArray(parsed.items)) return { ok: false, reason: "missing_items_array" };
   if (!parsed.items.length) return { ok: true, records: [] };

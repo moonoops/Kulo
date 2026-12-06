@@ -19,10 +19,10 @@ const READ_ACTIONS = [
   "timeseries", "profile_get", "baselines", "digest", "training_logs",
 ] as const;
 const READ_ACTIONS_SET: ReadonlySet<string> = new Set(READ_ACTIONS);
-const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" });
+export const HEALTH_LOCAL_DATE_SCHEMA = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" });
 const parameters = toolObj({
   action: oneOf(READ_ACTIONS), date: opt(str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "YYYY-MM-DD" })),
-  from_date: opt(localDate), to_date: opt(localDate),
+  from_date: opt(HEALTH_LOCAL_DATE_SCHEMA), to_date: opt(HEALTH_LOCAL_DATE_SCHEMA),
   source: optEnum(P.TRAINING_SOURCE_APPS), category: optEnum(P.TRAINING_CATEGORIES), muscle_group: optEnum(P.TRAINING_MUSCLE_GROUPS),
   exercise: opt(str({ minLength: 1, maxLength: 120 })), include_sets: optBool(), days: opt(int({ minimum: 1, maximum: 365 })),
   metric: optEnum([...new Set([
@@ -99,19 +99,13 @@ function read(host: HealthReadPort, a: Static<typeof parameters>) {
   if (a.action === "profile_get") return withCov({ profile: host.getProfile({ includeRevisions: true, includeRevisionSnapshots: false }) });
   if (a.action === "digest") return withCov({ digest: host.getDigest(a.date) });
   if (a.action === "baselines") {
-    return withCov({
-      baselines: host.getBaselines({
-        asOfDate: a.date, days: a.days, ...(a.metric && isBaselineMetric(a.metric) ? { metrics: [a.metric] } : {}),
-      }),
-    });
+    return withCov({ baselines: host.getBaselines({ asOfDate: a.date, days: a.days, ...(a.metric && isBaselineMetric(a.metric) ? { metrics: [a.metric] } : {}) }) });
   }
   if (a.action === "training_logs") {
-    return withCov({
-      training: host.queryTrainingLogs({
-        fromDate: a.from_date, toDate: a.to_date ?? a.date, days: a.days, source: a.source, category: a.category,
-        muscleGroup: a.muscle_group, exercise: a.exercise, includeSets: a.include_sets, limit: a.limit,
-      }),
-    });
+    return withCov({ training: host.queryTrainingLogs({
+      fromDate: a.from_date, toDate: a.to_date ?? a.date, days: a.days, source: a.source, category: a.category,
+      muscleGroup: a.muscle_group, exercise: a.exercise, includeSets: a.include_sets, limit: a.limit,
+    }) });
   }
   const data = host.query(a.action, {
     date: a.date, days: a.days, metric: a.metric, activityType: a.activity_type, workoutId: a.workout_id,
@@ -160,11 +154,7 @@ export function createHealthToolsExtension(getHealth: () => HealthReadPort) {
           const r = reply.details;
           if (!isRecord(r) || r.dataSource !== HEALTH_TOOL_PRIVACY.dataSource) return;
           return {
-            output: [],
-            details: {
-              ...HEALTH_TOOL_PRIVACY, mode: "read", conversationId: Number(api.conversationId),
-              ...(typeof r.clearEpoch === "number" ? { clearEpoch: r.clearEpoch } : {}),
-            },
+            output: [], details: { ...HEALTH_TOOL_PRIVACY, mode: "read", conversationId: Number(api.conversationId), ...(typeof r.clearEpoch === "number" ? { clearEpoch: r.clearEpoch } : {}) },
           };
         },
       }),

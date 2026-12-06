@@ -219,8 +219,7 @@ export class AssistantSorter {
   }
   async #process(events: StoredAssistantEvent[]) {
     if (this.#closed || !events.length) return;
-    const sample = events.at(-1)!;
-    const now = Date.now();
+    const sample = events.at(-1)!, now = Date.now();
     const wEval = Pr.evaluateWatchRulesForEvents((await this.opt.getWatchConfig?.().catch(() => undefined))?.rules, events, now);
     const detIds = wEval.deterministicMatches.map((r) => r.id);
     this.#calls = this.#calls.filter((t) => now - t < 60_000);
@@ -244,8 +243,7 @@ export class AssistantSorter {
       })).then((raw) => S.parseSorterOutput(raw, sample, new Set(wEval.semanticCandidates.map((r) => r.id)))).catch(() => undefined);
     }
     if (!parsed) {
-      const isHa = skip && sample.appId === "home-assistant";
-      const force = isHa || detIds.length > 0;
+      const isHa = skip && sample.appId === "home-assistant", force = isHa || detIds.length > 0;
       parsed = {
         digest: `[${sample.appLabel}] ${sample.title || sample.sender || ""}${sample.body ? `：${sample.body}` : ""}`.trim().slice(0, 200),
         category: isHa ? "security" : "general", disposition: force ? "notify_brain" : "archive", urgency: force ? "high" : "low",
@@ -312,10 +310,8 @@ const mergeEsc = (prev: EscalationPayload | undefined, next: EscalationPayload):
 function matchesOutgoing(item: P.AssistantItemView, sitKey: string | undefined, sitTitle: string | undefined, ev: StoredAssistantEvent): boolean {
   if (P.isAssistantDecisionItem(item) || item.sourceApp === "home-assistant" || !S.isSameAssistantAppFamily(item.sourceApp, ev.appId)) return false;
   if (ev.occurredAt < item.updatedAt - 60_000) return false;
-  const m = ev.messageMeta;
-  const chat = (m?.chatId || ev.threadHint || "").trim().toLowerCase();
-  const title = ev.title.trim().toLowerCase();
-  const key = (sitKey ?? "").toLowerCase();
+  const m = ev.messageMeta, chat = (m?.chatId || ev.threadHint || "").trim().toLowerCase();
+  const title = ev.title.trim().toLowerCase(), key = (sitKey ?? "").toLowerCase();
   const okTitle = title.length >= 2 && !GENERIC_OUT.has(title) &&
     (item.title.toLowerCase().includes(title) || (sitTitle ?? "").toLowerCase().includes(title) || key.includes(title));
   return (Boolean(chat && key.includes(chat)) || okTitle) && (m?.chatType === "p2p" || Boolean(m?.replyToMessageId || m?.threadId));
@@ -339,9 +335,7 @@ export class AssistantCoordinator {
     this.host.onAlertSurfaced?.({ situationId: sitId, kind, sourceApp: d.appId, sourceLabel: d.appLabel, title, summary, urgency: d.urgency });
   async #commitItems<T>(fn: (doc: S.AssistantDurableState, now: number, tx: Tx) => T | null | Promise<T | null>, ctx: Context = BG): Promise<T | null> {
     const res = await this.host.harness.commit(async (tx) => {
-      const doc = await tx.doc(S.AssistantDoc);
-      const now = Date.now();
-      const val = await fn(doc, now, tx);
+      const doc = await tx.doc(S.AssistantDoc), now = Date.now(), val = await fn(doc, now, tx);
       return val === null ? null : { val, changed: snapItems(doc, now) };
     }, ctx);
     if (!res) return null;
@@ -418,19 +412,12 @@ export class AssistantCoordinator {
   async #evaluate(sitKey: string, input: EscalationPayload) {
     if (this.#closed) return;
     if (this.#gated()) return this.#defer(sitKey, input);
-    const h = this.host;
-    const d = input.digest;
-    const now = Date.now();
-    const cleanKey = this.#rd(sitKey, 160);
-    const sitId = S.situationIdFromKey(cleanKey);
+    const h = this.host, d = input.digest, now = Date.now(), cleanKey = this.#rd(sitKey, 160), sitId = S.situationIdFromKey(cleanKey);
     const snap = await h.harness.snapshot(S.AssistantDoc, BG);
     if (!S.isAssistantAppActive(snap, d.appId)) return;
-    const priorSit = snap!.situations?.[sitId] ?? S.findSituationByKey(snap!, cleanKey);
-    const activeItems = S.selectActiveAssistantItems(snap!.items, now);
-    const activeRules = (snap!.watchRules ?? []).filter((r) => Pr.isWatchRuleActiveAt(r, now));
-    const ruleById = new Map(activeRules.map((r) => [r.id, r]));
-    const preIds = (input.matchedRuleIds ?? []).filter((id) => ruleById.has(id));
-    const hasDet = (input.deterministicRuleIds ?? []).some((id) => ruleById.has(id));
+    const priorSit = snap!.situations?.[sitId] ?? S.findSituationByKey(snap!, cleanKey), activeItems = S.selectActiveAssistantItems(snap!.items, now);
+    const activeRules = (snap!.watchRules ?? []).filter((r) => Pr.isWatchRuleActiveAt(r, now)), ruleById = new Map(activeRules.map((r) => [r.id, r]));
+    const preIds = (input.matchedRuleIds ?? []).filter((id) => ruleById.has(id)), hasDet = (input.deterministicRuleIds ?? []).some((id) => ruleById.has(id));
     const { items: recentDigests, truncated } = await h.ledger.recentDigests({ sinceMs: now - 8 * 3_600_000, limit: 60 });
 
     let dec: S.CoordinatorDecision;
@@ -517,8 +504,7 @@ export class AssistantCoordinator {
     },
     ctx: Context = BG,
   ): Promise<P.AssistantItemView> {
-    const key = this.#rd(i.situationKey, 160);
-    const sitId = S.situationIdFromKey(key);
+    const key = this.#rd(i.situationKey, 160), sitId = S.situationIdFromKey(key);
     const card = (await this.#commitItems((doc, ts) => S.plainJson(S.upsertAssistantCardInDoc(doc, compact({
       situationId: sitId, situationKey: key, kind: "decision" as const, sourceApp: i.sourceApp,
       sourceLabel: i.sourceLabel, envName: i.envName, title: this.#rd(i.title, 80),

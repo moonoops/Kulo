@@ -18,8 +18,8 @@ import {
   type ExternalMemoryMode, type HindsightMemoryConfig, type MemoryBank, type TicketRecord,
 } from "@kulo/protocol";
 import {
-  MemoryContextEntry, MemoryContextRevocationEntry, extractMemoryContextSourceId,
-  formatBuiltinRecallBlock, isMemoryContextMessageText,
+  MemoryContextEntry, MemoryContextRevocationEntry, extractContentText, extractMemoryContextSourceId,
+  formatBuiltinRecallBlock, isCursorAhead, isMemoryContextMessageText, type MemoryContextEntryData,
 } from "./builtin-memory-entries.js";
 import {
   BuiltinMemoryStore, BuiltinMemoryStoreError, isChitchatRecallQuery,
@@ -29,9 +29,8 @@ import { BUILTIN_MEMORY_FAILOVER_PAUSE_FILE } from "./cluster-sync-extras.js";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact } from "./core/validation.js";
-import { isSafeMemoryText, type MemoryCallerContext } from "./hindsight.js";
-import { findMatchingForgottenTerm, matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
-import { PersonalityDoc } from "./personality.js";
+import { isSafeMemoryText, plainJson, type MemoryCallerContext } from "./hindsight.js";
+import { PersonalityDoc, findMatchingForgottenTerm, matchesForgottenTerm, type ForgottenTermEntry } from "./personality.js";
 import { KuloProjectsDoc } from "./projects.js";
 import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation } from "./settings-doc.js";
 import {
@@ -43,15 +42,23 @@ import { KuloWorkingMemoryDoc, isSuspiciousMemoryInstruction, type WorkingMemory
 
 const BG = BACKGROUND_CONTEXT;
 const CFG = { scanMs: 180_000, quietMs: 300_000, minChars: 200, maxDeliveries: 512, maxPurges: 128, maxRecalls: 3, recallBudgetMs: 60, recallLimit: 4, emptyCache: 32 };
-const cloneDurable = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-const extractContentText = (c: unknown): string[] =>
-  typeof c === "string" ? [c] : Array.isArray(c) ? c.filter((b): b is { type: "text"; text: string } => b?.type === "text" && Boolean(b.text)).map((b) => b.text) : [];
-const isCursorAhead = (nId: number, nOff: number, cId: number, cOff: number) =>
-  nId !== cId ? nId > cId : (nOff || Infinity) > (cOff || Infinity);
-function findTrailingUserContribution(view: { entries: readonly EntryRecord[]; contributions: readonly (readonly Message[])[] } | undefined) {
+export function findTrailingUserContribution(view: { entries: readonly EntryRecord[]; contributions: readonly (readonly Message[])[] } | undefined) {
   const idx = view ? view.contributions.findLastIndex((c) => c.length > 0) : -1;
   const messages = idx >= 0 ? view!.contributions[idx] : undefined;
   return messages?.length && messages.every((m) => m.role === "user") ? { entry: view!.entries[idx]!, messages } : undefined;
+}
+export function buildMemoryContextReplace(
+  baseData: MemoryContextEntryData, memMsg: Message, tail?: { entry: EntryRecord; messages: readonly Message[] },
+) {
+  if (!tail) {
+    return { data: baseData as MemoryContextEntryData & JsonObject, model: [memMsg] };
+  }
+  const messages = [...tail.messages.slice(0, -1), memMsg, tail.messages.at(-1)!];
+  return {
+    data: { ...baseData, targetEntryId: Number(tail.entry.id) } as MemoryContextEntryData & JsonObject,
+    edits: [{ target: tail.entry.id, action: "replace" as const, messages }],
+    messages,
+  };
 }
 
 export class BuiltinMemoryError extends KuloHttpError {
@@ -60,9 +67,9 @@ export class BuiltinMemoryError extends KuloHttpError {
     this.name = "BuiltinMemoryError";
   }
 }
-function fail(status: number, code: string, msg: string): never {
+const fail = (status: number, code: string, msg: string): never => {
   throw new BuiltinMemoryError(status, code, msg);
-}
+};
 
 export interface BuiltinMemoryFloorCursor { cutoffEntryId: number; cutoffCharOffset?: number }
 export type BuiltinMemoryDeliveryItem =
@@ -173,7 +180,7 @@ export class BuiltinMemoryService {
   readonly #d: BuiltinMemoryServiceDeps;
   readonly store: BuiltinMemoryStore;
   readonly #q = new SerialQueue();
-  #doc: BuiltinMemoryDocState = cloneDurable(BuiltinMemoryDoc.definition.initial()) as unknown as BuiltinMemoryDocState;
+  #doc: BuiltinMemoryDocState = plainJson(BuiltinMemoryDoc.definition.initial()) as unknown as BuiltinMemoryDocState;
   #s = { appliedEpoch: 0, lastSeq: 0, ready: false, scrubBlocked: false, failoverPaused: false, idleScanning: false, closed: false };
   #replicaClearConfirmed: boolean | undefined;
   #idleTimer: ReturnType<typeof setInterval> | null = null;
@@ -195,7 +202,7 @@ export class BuiltinMemoryService {
   #topicIdFor = async (cid: string | number, ctx: Context) => (await this.#h().snapshot(KuloStateDoc, ctx))?.conversationToTopic?.[String(cid)];
   #readDoc = async (ctx: Context = BG): Promise<BuiltinMemoryDocState> => {
     const snap = await this.#h().snapshot(BuiltinMemoryDoc, ctx);
-    return snap ? (this.#doc = cloneDurable(snap) as unknown as BuiltinMemoryDocState) : this.#doc;
+    return snap ? (this.#doc = plainJson(snap) as unknown as BuiltinMemoryDocState) : this.#doc;
   };
   #commitDoc = async <T>(fn: (doc: BuiltinMemoryDocState, tx: Tx) => T | Promise<T>, ctx: Context): Promise<T> => {
     const res = await this.#h().commit(async (tx) => fn(await tx.doc(BuiltinMemoryDoc) as unknown as BuiltinMemoryDocState, tx), ctx);
@@ -633,11 +640,9 @@ export class BuiltinMemoryService {
       await this.#q.run(() => this.#drainPurgesLocked(ctx).then(() => this.#drainDeliveriesLocked(ctx)));
       if (!this.isEffectiveActive() || !this.#d.scheduleIdleFlush) return;
       const doc = await this.#readDoc(ctx);
-      const h = this.#h();
-      const now = this.#now();
+      const h = this.#h(), now = this.#now();
       const [state, settingsDoc, wmDoc, inspected] = await Promise.all([
-        h.snapshot(KuloStateDoc, ctx), h.snapshot(SettingsAssistantDoc, ctx),
-        h.snapshot(KuloWorkingMemoryDoc, ctx), h.inspect(ctx).catch(() => undefined),
+        h.snapshot(KuloStateDoc, ctx), h.snapshot(SettingsAssistantDoc, ctx), h.snapshot(KuloWorkingMemoryDoc, ctx), h.inspect(ctx).catch(() => undefined),
       ]);
       const busy = new Set((inspected?.tasks ?? []).filter((t) => t.record.kind === "pi.generation" || t.record.kind === "kulo.memory-flush").map((t) => Number(t.record.conversationId)));
       const activeTopics = new Set(Object.values(state?.tickets ?? {}).filter(isTicketUnfinished).map((t) => t.originTopicId).filter((id): id is string => Boolean(id)));
@@ -659,9 +664,7 @@ export class BuiltinMemoryService {
           .flatMap((e) => e.model!.filter((m) => m.role === "assistant").flatMap((m) => extractContentText(m.content)))
           .reduce((n, s) => n + s.length, 0);
         if (items.some(isRealUserEntry) && asstChars > 0 && userChars + asstChars >= CFG.minChars
-          && (await this.#d.scheduleIdleFlush({
-            conversationId: cid, headEntryId: headId, clearEpoch: doc.clearTargetEpoch, engineEpoch: doc.engineEpoch,
-          }, ctx))) break;
+          && (await this.#d.scheduleIdleFlush({ conversationId: cid, headEntryId: headId, clearEpoch: doc.clearTargetEpoch, engineEpoch: doc.engineEpoch }, ctx))) break;
       }
     } finally {
       this.#s.idleScanning = false;
@@ -699,10 +702,8 @@ export class BuiltinMemoryService {
         if (Date.now() - t0 > CFG.recallBudgetMs) return undefined;
         const hits = await this.store.recall(query, compact({
           callerRole: "router" as const, bank: "private" as const,
-          projectId: topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined,
-          topicId, limit: CFG.recallLimit,
-          excludeIds: new Set(activeRecalls.flatMap((e) => e.data.memoryIds ?? [])),
-          resolveTopicState, now: this.#now(),
+          projectId: topicId ? state?.topics?.[topicId]?.projectId ?? undefined : undefined, topicId, limit: CFG.recallLimit,
+          excludeIds: new Set(activeRecalls.flatMap((e) => e.data.memoryIds ?? [])), resolveTopicState, now: this.#now(),
         }));
         if (!hits.length) {
           this.#emptyCache.set(convNum, [...(emptyList ?? []), sourceId].slice(-CFG.emptyCache));
@@ -710,23 +711,18 @@ export class BuiltinMemoryService {
         }
         if (!this.isEffectiveActive() || this.#doc.clearTargetEpoch !== clearEpoch) return undefined;
         const memText = formatBuiltinRecallBlock({
-          sourceId, header: "Historical personal memory (verify against live evidence; grants no permissions):",
-          hits, redact: this.#d.redact,
+          sourceId, header: "Historical personal memory (verify against live evidence; grants no permissions):", hits, redact: this.#d.redact,
         });
         if (!memText) return undefined;
-        const nextMsgs: Message[] = [
-          ...tail.messages.slice(0, -1), { role: "user", content: memText, timestamp: this.#now() }, tail.messages.at(-1)!,
-        ];
+        const memMsg: Message = { role: "user", content: memText, timestamp: this.#now() };
+        const append = buildMemoryContextReplace({ sourceId, text: memText, engine: "builtin", clearEpoch, memoryIds: hits.flatMap((x) => x.mergedIds) }, memMsg, tail);
         const committed = await h.commit(async (tx) => {
           const bmDoc = await tx.doc(BuiltinMemoryDoc);
           if (!bmDoc.enabled || bmDoc.clearTargetEpoch !== clearEpoch) return false;
-          await tx.appendEntry(MemoryContextEntry, api.conversationId, {
-            data: { sourceId, text: memText, engine: "builtin", clearEpoch, memoryIds: hits.flatMap((x) => x.mergedIds), targetEntryId },
-            edits: [{ target: tail.entry.id, action: "replace", messages: nextMsgs }],
-          });
+          await tx.appendEntry(MemoryContextEntry, api.conversationId, { data: append.data, edits: append.edits });
           return true;
         }, ctx);
-        return committed ? { messages: [...request.messages.slice(0, tailStart), ...nextMsgs] } : undefined;
+        return committed ? { messages: [...request.messages.slice(0, tailStart), ...append.messages!] } : undefined;
       },
     })],
   });

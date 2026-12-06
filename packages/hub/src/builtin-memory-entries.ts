@@ -11,8 +11,7 @@ import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 export const MEMORY_CONTEXT_PREFIX = "[KULO_MEMORY_CONTEXT ";
 export interface MemoryContextEntryData {
-  sourceId: string; text: string; engine?: "builtin" | "hindsight";
-  clearEpoch?: number; memoryIds?: string[]; targetEntryId?: number;
+  sourceId: string; text: string; engine?: "builtin" | "hindsight"; clearEpoch?: number; memoryIds?: string[]; targetEntryId?: number;
 }
 export interface MemoryContextRevocationData { reason: string; targetEntryId: number; revokedSourceIds: string[] }
 export const MemoryContextEntry = defineEntry<MemoryContextEntryData & JsonObject>("kulo.memory-context");
@@ -68,6 +67,16 @@ export function extractMemoryContextSourceId(text: string): string | undefined {
   return end > MEMORY_CONTEXT_PREFIX.length ? text.slice(MEMORY_CONTEXT_PREFIX.length, end).trim() || undefined : undefined;
 }
 
+export const isCursorAhead = (nextId: number, nextOff: number, curId: number, curOff: number): boolean =>
+  nextId !== curId ? nextId > curId : (nextOff > 0 ? nextOff : Infinity) > (curOff > 0 ? curOff : Infinity);
+export const extractContentText = (content: unknown, prefix = ""): string[] =>
+  typeof content === "string" ? [prefix + content]
+    : Array.isArray(content)
+      ? content.filter((b): b is { type: "text"; text: string } => isRecord(b) && b.type === "text" && typeof b.text === "string" && Boolean(b.text)).map((b) => prefix + b.text)
+      : [];
+export const wrapMemoryContextBlock = (sourceId: string, header: string, body: string): string =>
+  body ? `${MEMORY_CONTEXT_PREFIX}${sourceId}]\n${header}\n${body}` : "";
+
 function packBulletLines(
   items: Iterable<{ text: string; datePrefix?: string }>,
   opts: { maxItems?: number; maxItemChars: number; maxTotalChars: number; dedup?: boolean },
@@ -90,20 +99,16 @@ function packBulletLines(
   }
   return lines;
 }
-
 export function formatBuiltinRecallBlock(o: {
   sourceId: string; header: string; hits: readonly BuiltinMemoryRecallHit[];
   redact: (text: string) => string; maxItemChars?: number; maxTotalChars?: number;
 }): string {
-  const lines = packBulletLines(
+  return wrapMemoryContextBlock(o.sourceId, o.header, packBulletLines(
     o.hits.map((h) => ({ text: o.redact(h.content), datePrefix: new Date(h.updatedAt || h.createdAt).toISOString().slice(0, 10) })),
     { maxItemChars: o.maxItemChars ?? 280, maxTotalChars: o.maxTotalChars ?? 1_200 },
-  );
-  return lines.length ? `${MEMORY_CONTEXT_PREFIX}${o.sourceId}]\n${o.header}\n${lines.join("\n")}` : "";
+  ).join("\n"));
 }
-
 export interface RecallPayloadItem { text?: unknown; occurred_start?: unknown }
-
 export function buildTicketRecallQuery(ticket: Pick<TicketRecord, "title" | "goal" | "scope">): string {
   const seen = new Set<string>(), parts: string[] = [];
   for (const raw of [ticket.title, ticket.goal, ticket.scope]) {
@@ -114,23 +119,17 @@ export function buildTicketRecallQuery(ticket: Pick<TicketRecord, "title" | "goa
   }
   return (parts.join(" — ") || ticket.title.trim() || "project context").slice(0, 1_200);
 }
-
 export function parseRecallPayload(raw: string): { results?: RecallPayloadItem[]; code?: string; parseError?: boolean } {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!isRecord(parsed)) return { code: "INVALID_JSON", parseError: true };
-    return compact({
-      results: Array.isArray(parsed.results) ? (parsed.results as RecallPayloadItem[]) : undefined,
-      code: typeof parsed.code === "string" ? parsed.code : undefined,
-    });
+    return compact({ results: Array.isArray(parsed.results) ? (parsed.results as RecallPayloadItem[]) : undefined, code: typeof parsed.code === "string" ? parsed.code : undefined });
   } catch { return { code: "INVALID_JSON", parseError: true }; }
 }
-
 export function formatRecalledMemoryItems(results: ReadonlyArray<RecallPayloadItem> | undefined): string {
   if (!Array.isArray(results) || !results.length) return "";
   return packBulletLines(
-    results
-      .filter((i): i is RecallPayloadItem & { text: string } => isRecord(i) && typeof i.text === "string")
+    results.filter((i): i is RecallPayloadItem & { text: string } => isRecord(i) && typeof i.text === "string")
       .map((i) => ({ text: i.text, datePrefix: typeof i.occurred_start === "string" ? i.occurred_start.trim().match(/^(\d{4}-\d{2}-\d{2})/)?.[1] : undefined })),
     { maxItems: 6, maxItemChars: 480, maxTotalChars: 2_400, dedup: true },
   ).join("\n");

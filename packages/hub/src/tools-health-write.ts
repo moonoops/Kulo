@@ -22,15 +22,14 @@ import { redactCredentialData } from "./credential-redaction.js";
 import { isContextSyncEntry } from "./task-boards.js";
 import { CoordinatorEventEntry } from "./state.js";
 import {
-  HEALTH_TOOL_LIMITS, HEALTH_TOOL_PRIVACY, healthDataCleared, healthErr, healthTextOut, healthToolResult,
-  healthToolTurnStart, healthToolUnavailable, isMainHealthChat, type HealthToolAccessPort,
+  HEALTH_LOCAL_DATE_SCHEMA, HEALTH_TOOL_LIMITS, HEALTH_TOOL_PRIVACY, healthDataCleared, healthErr,
+  healthTextOut, healthToolResult, healthToolTurnStart, healthToolUnavailable, isMainHealthChat, type HealthToolAccessPort,
 } from "./tools-health.js";
 import { KuloUserEntry } from "./ui-cards.js";
 import { VoiceTranscriptEntry } from "./voice-transcripts.js";
 
 const TOOL_NAME = "kulo_health_write";
 const WRITE_ACTIONS = ["profile_update", "profile_rollback", "log_training", "update_training", "fuse_workout", "sync_training"] as const;
-const localDate = str({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" });
 const version = int({ minimum: 0 }), identifier = str({ minLength: 1, maxLength: 128 }), effort = num({ minimum: 0, maximum: 10 });
 const optNull = <T>(s: Schema<T>) => opt(nullable(s)), anyOpt = () => opt(anyValue());
 const parameters = toolObj({
@@ -41,7 +40,7 @@ const parameters = toolObj({
   })),
   goals: anyOpt(), injuries: anyOpt(), custom_notes: anyOpt(),
   training_split: optNull(str()), preferred_activities: anyOpt(), sleep_preference: anyOpt(), diet_notes: optNull(str()),
-  local_date: opt(localDate), force: optBool(),
+  local_date: opt(HEALTH_LOCAL_DATE_SCHEMA), force: optBool(),
   id: opt(identifier), session_id: opt(identifier), source: optEnum(P.TRAINING_SOURCE_APPS),
   external_id: optNull(str({ minLength: 1, maxLength: 256 })), timezone: opt(identifier), category: optEnum(P.TRAINING_CATEGORIES),
   start_ms: optNull(version), end_ms: optNull(version), duration_sec: optNull(version),
@@ -467,10 +466,7 @@ export function createHealthWriteToolsExtension(getHealth: () => HealthWritePort
           const writeReceipt = neutralReceipt(d.writeReceipt);
           return {
             output: [],
-            details: {
-              ...HEALTH_TOOL_PRIVACY, mode: "write", conversationId: Number(api.conversationId),
-              clearEpoch: d.clearEpoch, ...(writeReceipt && { writeReceipt }),
-            },
+            details: { ...HEALTH_TOOL_PRIVACY, mode: "write", conversationId: Number(api.conversationId), clearEpoch: d.clearEpoch, ...(writeReceipt && { writeReceipt }) },
           };
         },
       }),

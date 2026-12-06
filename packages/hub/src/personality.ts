@@ -12,7 +12,7 @@ import type {
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { executeHindsightTool, isSafeMemoryText, type MemoryCallerContext } from "./hindsight.js";
+import { executeHindsightTool, isSafeMemoryText, plainJson, stripJsonFence, type MemoryCallerContext } from "./hindsight.js";
 import { entryTimestamp, extractDisplayMessages } from "./hub-display-projection.js";
 import { IDENTITY_AGREEMENT_FILE, IdentityFilesError, KuloIdentityFiles } from "./identity-files.js";
 import { KuloStateDoc, WorkerRelayEntry } from "./state.js";
@@ -23,7 +23,6 @@ const BG = BACKGROUND_CONTEXT;
 const DAY_MS = 86_400_000;
 const DEFER_MS = 900_000;
 const ASCII_WORD_RE = /^[a-z0-9][a-z0-9 _.-]*[a-z0-9]$|^[a-z0-9]{2,}$/i;
-const cloneDurable = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 export const MAX_FORGOTTEN_TERMS = 64;
 
 export interface ForgottenTermEntry { term: string; normalized: string; reason?: string; addedAt: number }
@@ -95,7 +94,7 @@ export function checkRelationshipAntiWipe(previous: string, next: string): { blo
 export function validateRelationshipReviewDecision(
   rawText: string, currentContent: string, forgottenTerms: readonly ForgottenTermEntry[],
 ): RelationshipReviewDecision {
-  const d: unknown = JSON.parse(rawText.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, ""));
+  const d: unknown = JSON.parse(stripJsonFence(rawText));
   if (!isRecord(d) || !("content" in d) || (d.content !== null && typeof d.content !== "string")) throw new Error("主模型返回的协作关系格式无效。");
   if ("defer" in d && (typeof d.defer !== "boolean" || (d.defer && d.content !== null))) throw new Error("主模型返回的协作关系推迟决定无效。");
   const summary = typeof d.summary === "string" ? d.summary.slice(0, 500) : "整理协作关系";
@@ -308,7 +307,7 @@ export class KuloPersonality {
 
   async #state(): Promise<PersonalityState> {
     const state = await this.#o.harness.snapshot(PersonalityDoc, BG);
-    if (!state) return cloneDurable(PersonalityDoc.definition.initial());
+    if (!state) return plainJson(PersonalityDoc.definition.initial());
     if (hasLegacySchedule(state.settings.relationshipUpdate)) {
       await this.#commit((cur) => {
         if (!hasLegacySchedule(cur.settings.relationshipUpdate)) return;
@@ -322,9 +321,9 @@ export class KuloPersonality {
           : st.nextRunAt !== null && st.nextRunAt <= this.#now() ? st.nextRunAt
           : nextRelationshipRun(this.#now(), next.relationshipUpdate);
       });
-      return cloneDurable((await this.#o.harness.snapshot(PersonalityDoc, BG))!);
+      return plainJson((await this.#o.harness.snapshot(PersonalityDoc, BG))!);
     }
-    return cloneDurable(state);
+    return plainJson(state);
   }
   async snapshot(): Promise<PersonalitySnapshot> {
     return this.#snapshotFrom(await this.#state());
@@ -374,7 +373,7 @@ export class KuloPersonality {
         if (expectedRevision !== state.revision) throw new PersonalityError(409, "personality_conflict", "个性设置已更新，当前草稿已保留。");
         if (JSON.stringify(state.settings) === JSON.stringify(next)) return;
         const schedChanged = JSON.stringify(state.settings.relationshipUpdate) !== JSON.stringify(next.relationshipUpdate);
-        Object.assign(state, { settings: cloneDurable(next), revision: state.revision + 1, pendingUpdate: null });
+        Object.assign(state, { settings: plainJson(next), revision: state.revision + 1, pendingUpdate: null });
         if (schedChanged) state.relationshipStatus.nextRunAt = next.relationshipUpdate.enabled ? nextRelationshipRun(this.#now(), next.relationshipUpdate) : null;
       });
       await this.#changed();
@@ -420,19 +419,17 @@ export class KuloPersonality {
     return this.#mutateRel(() => this.#o.identityFiles.rollbackRelationship(request));
   }
   async getForgottenTerms(): Promise<ForgottenTermEntry[]> {
-    return cloneDurable((await this.#state()).forgottenTerms ?? []);
+    return plainJson((await this.#state()).forgottenTerms ?? []);
   }
   addForgottenTerm(rawTerm: string, reason?: string): Promise<{ added: boolean; entry: ForgottenTermEntry; total: number }> {
-    const { term, normalized } = normalizeForgetTerm(rawTerm);
-    const cleanReason = reason?.trim().slice(0, 200) || undefined;
+    const { term, normalized } = normalizeForgetTerm(rawTerm), cleanReason = reason?.trim().slice(0, 200) || undefined;
     return this.#q.run(async () => {
       const outcome = await this.#commit((state) => {
-        const list = [...(state.forgottenTerms ?? [])];
-        const existing = list.find((item) => item.normalized === normalized);
-        if (existing) return { added: false, entry: cloneDurable(existing), total: list.length };
+        const list = [...(state.forgottenTerms ?? [])], existing = list.find((item) => item.normalized === normalized);
+        if (existing) return { added: false, entry: plainJson(existing), total: list.length };
         const entry: ForgottenTermEntry = compact({ term, normalized, reason: cleanReason, addedAt: this.#now() });
         state.forgottenTerms = [...list, entry].slice(-MAX_FORGOTTEN_TERMS);
-        return { added: true, entry: cloneDurable(entry), total: state.forgottenTerms.length };
+        return { added: true, entry: plainJson(entry), total: state.forgottenTerms.length };
       });
       if (outcome.added) await this.#changed();
       return outcome;

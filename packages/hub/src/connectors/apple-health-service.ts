@@ -243,9 +243,7 @@ export class AppleHealthService {
       try {
         await this.#options.saveConfig(this.#config);
         await this.#options.saveExtConfig?.(this.#extConfig);
-      } catch {
-        this.#degrade("health_consent_persistence_failed");
-      }
+      } catch { this.#degrade("health_consent_persistence_failed"); }
       throw err;
     }
   }
@@ -377,9 +375,7 @@ export class AppleHealthService {
           try {
             if (attemptedConsent) await this.#persist(this.#config, this.#extConfig);
             await this.#removeActivationIntent(intent);
-          } catch {
-            this.#degrade("health_consent_persistence_failed");
-          }
+          } catch { this.#degrade("health_consent_persistence_failed"); }
         }
         throw err;
       }
@@ -613,13 +609,11 @@ export class AppleHealthService {
     const pull = this.#watchAlignment.run(true, () => Promise.allSettled([...days].slice(0, 3).map((d) => connector.syncDateOnDemand(d))));
     let timer: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([
-        pull,
-        new Promise<void>((r) => { timer = setTimeout(r, Math.min(90_000, this.#options.xunjiAlignTimeoutMs ?? 15_000)); }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+      const wait = new Promise<void>((r) => {
+        timer = setTimeout(r, Math.min(90_000, this.#options.xunjiAlignTimeoutMs ?? 15_000));
+      });
+      await Promise.race([pull, wait]);
+    } finally { clearTimeout(timer); }
   }
   #withCommit<T>(write: () => Promise<T>): Promise<T> {
     const op: { summary?: AppleHealthCommitSummary } = {};
@@ -628,21 +622,15 @@ export class AppleHealthService {
       return res;
     }), false);
   }
-
   ingest(id: string, batch: P.AppleHealthSyncBatchV2, assertPairing?: () => void): Promise<P.AppleHealthSyncBatchResponseV2>;
   ingest(id: string, batch: P.AppleHealthSyncBatch, assertPairing?: () => void): Promise<P.AppleHealthSyncBatchResponse>;
   async ingest(id: string, batch: P.AppleHealthSyncBatch | P.AppleHealthSyncBatchV2, assertPairing?: () => void) {
     this.assertHealthy();
-    const policy = () => {
-      assertPairing?.();
-      return this.#ingestPolicy();
-    };
+    const policy = () => (assertPairing?.(), this.#ingestPolicy());
     this.#activeIngests++;
     try {
       return await this.#withCommit(() => this.store.ingest(id, batch as P.AppleHealthSyncBatchV2, policy));
-    } finally {
-      this.#activeIngests--;
-    }
+    } finally { this.#activeIngests--; }
   }
   async clearAll(expectedClearEpoch?: number) {
     let lifetime: { clearing: boolean } | undefined;
@@ -688,11 +676,8 @@ export class AppleHealthService {
       if (write.status === "rejected") throw write.reason;
       if (cleanup.status === "rejected") throw cleanup.reason;
       return write.value;
-    } finally {
-      this.#erasure = undefined;
-    }
+    } finally { this.#erasure = undefined; }
   }
-
   #assertWritable() {
     if (this.#degradedReason === "health_starting") this.assertHealthy();
     if (this.#closed || !this.#options.canWrite()) throw storeErr(503, "health_unavailable", "The Hub cannot currently modify health data.");
@@ -715,8 +700,6 @@ export class AppleHealthService {
       await this.#imports.close();
       await this.#configQueue.drain();
       await this.drainPostCommit();
-    } finally {
-      await this.store.close();
-    }
+    } finally { await this.store.close(); }
   }
 }
