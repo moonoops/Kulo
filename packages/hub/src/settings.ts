@@ -1,1236 +1,659 @@
-/**
- * Durable Runtime Settings Document (`KuloSettingsDoc`) with per-block Revision CAS,
- * Secret-Free Public Projection, and Snapshot Rollback History.
- */
 import fs from "node:fs";
 import path from "node:path";
 import { defineDoc, type JsonObject } from "@earendil-works/pi-durable";
 import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import { migrateSettingsRolesOnHydrate } from "./settings-role-migration.js";
-import {
-  CUSTOM_PROVIDER_APIS,
-  isConversationModel, supportsKeylessLocalModel,
-  isImageGenerationModel,
-  MODEL_PROTOCOL_ADAPTERS,
-  MODEL_PURPOSES,
-  normalizeImageGenerationParameters,
-  normalizeKuloLanguage,
-  normalizeVertexConfig,
-  buildVertexModelBaseUrl,
-  validateCustomImageAdapter,
-  validateImageModelProfile,
-  VertexConfigError,
-  type AgentExpressionState,
-  type CustomModelConfig,
-  type CustomProviderApi,
-  type CustomProviderConfig,
-  type ExecutorSlotsConfig,
-  type ExternalAgentModelInfo,
-  type ExternalClientConnection,
-  type HindsightMemoryConfig,
-  type KuloSettingsView,
-  type ModelGatewayConfig,
-  type ModelModality,
-  type ModelProtocolAdapter,
-  type ModelPurpose,
-  type PresentationConfig,
-  type RolePreset,
-  type SettingsBlockName,
-  type SettingsHistoryItem,
-  type BuiltinThinkingEffort,
-  type ThinkingLevelOption,
-  type ThinkingLevelMapConfig,
-} from "@kulo/protocol";
-import {
-  coerceCustomProviderApi,
-  DEFAULT_COMPACTION_CONFIG,
-  DEFAULT_CONTEXT_WINDOW,
-  DEFAULT_MAX_TOKENS,
-  normalizeCustomProviderApi,
-  normalizeProviderBaseUrl,
-  parseThinking,
-  type KuloHubConfig,
-} from "./config.js";
-import { resolveHindsightToken, resolveHindsightSharedReadToken } from "./hindsight.js";
-import { subscriptionModelTemplate } from "./subscription-models.js";
-import {
-  applyExecutorBlockUpdate,
-  createFreshExecutorConfig,
-  normalizeExecutorConfig,
-  resolveRollbackExecutorConfig,
-  SettingsUpdateError,
-} from "./settings-executor.js";
-import {
-  VALID_THINKING_KEYS,
-  applyRolesBlockUpdate,
-  assertConversationModelSelection,
-  bindingFromExternalClient,
-  clampInt,
-  cleanupRemovedRoleModels,
-  configuredModel,
-  isValidThinkingSelection,
-  normalizeCompactionConfig,
-  normalizeRoleThinkingSelections,
-  parseMainBrainConfig,
-  resolveMainBrainBlockUpdate,
-  syncExternalClientsInSettings,
-  validateMainBrainConfig,
-} from "./settings-roles.js";
+import * as P from "@kulo/protocol";
+import * as C from "./config.js";
+import { asRecord, compact, isRecord } from "./core/validation.js";
+import { resolveHindsightSharedReadToken, resolveHindsightToken } from "./hindsight.js";
+import { supportsKeylessLocalModel } from "./local-model-endpoint.js";
+import * as PC from "./provider-connections.js";
+import * as SR from "./settings-roles.js";
 
-export { bindingFromExternalClient, normalizeExecutorConfig, parseMainBrainConfig, SettingsUpdateError, syncExternalClientsInSettings, validateMainBrainConfig };
+export { allowedThinkingWireValuesForApi, clampInt, settingsErr, SettingsUpdateError } from "./provider-connections.js";
+export { bindingFromExternalClient, parseMainBrainConfig, syncExternalClientsInSettings, validateMainBrainConfig } from "./settings-roles.js";
 
-const VALID_CUSTOM_APIS = new Set<CustomProviderApi>(CUSTOM_PROVIDER_APIS);
+const VALID_APIS = new Set<P.CustomProviderApi>(P.CUSTOM_PROVIDER_APIS);
+const SUB_PROVIDERS = new Map(builtinProviders().filter((p) => p.auth.oauth).map((p) => [p.id, p]));
+const VALID_DISPLAY_HOURS = new Set<unknown>([null, 1, 3, 6]);
+const isDisplayHours = (v: unknown): v is P.ExecutorSlotsConfig["completedTaskDisplayHours"] => VALID_DISPLAY_HOURS.has(v);
+const isArchiveDays = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= 3650;
+const trustFlags = (prev: P.ExecutionTrustMode, next: P.ExecutionTrustMode) => ({
+  trustModeChanged: prev !== next, relaxedTrustMode: prev === "sandboxed" && next === "trusted",
+  tightenedTrustMode: prev === "trusted" && next === "sandboxed",
+});
+function err(message: string, status: 400 | 403 | 409 = 400): never { PC.settingsErr(message, status); }
 
-function sanitizeVertexConfig(raw: { vertexProject?: unknown; vertexLocation?: unknown }, api: CustomProviderApi, baseUrl: string) {
+export function normalizeExecutorConfig(
+  raw: unknown, fallbackMax = 3, fallbackWatchdog = 5, fallbackSub = 4,
+  fallbackDisplay: P.ExecutorSlotsConfig["completedTaskDisplayHours"] = 3,
+  fallbackTrust: P.ExecutionTrustMode = P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE,
+): P.ExecutorSlotsConfig {
+  const o = asRecord(raw) ?? {};
+  return {
+    maxConcurrentWorkers: PC.clampInt(o.maxConcurrentWorkers ?? o.normalSlots ?? fallbackMax, fallbackMax, 1, 16),
+    maxSubagentsPerTicket: PC.clampInt(o.maxSubagentsPerTicket ?? fallbackSub, fallbackSub, 1, 8),
+    paused: Boolean(o.paused),
+    watchdogMinutes: PC.clampInt(o.watchdogMinutes ?? fallbackWatchdog, fallbackWatchdog, 0, 60),
+    completedTaskDisplayHours: isDisplayHours(o.completedTaskDisplayHours) ? o.completedTaskDisplayHours : fallbackDisplay,
+    autoArchiveEnabled: typeof o.autoArchiveEnabled === "boolean" ? o.autoArchiveEnabled : true,
+    autoArchiveDays: isArchiveDays(o.autoArchiveDays) ? o.autoArchiveDays : 7,
+    executionTrustMode: P.parseExecutionTrustMode(o.executionTrustMode) ?? fallbackTrust,
+  };
+}
+
+export const createFreshExecutorConfig = (i: {
+  maxConcurrentWorkers: number; maxSubagentsPerTicket: number; watchdogMinutes: number;
+  completedTaskDisplayHours?: P.ExecutorSlotsConfig["completedTaskDisplayHours"]; executionTrustMode?: P.ExecutionTrustMode;
+}): P.ExecutorSlotsConfig => ({
+  maxConcurrentWorkers: i.maxConcurrentWorkers, maxSubagentsPerTicket: i.maxSubagentsPerTicket,
+  paused: false, watchdogMinutes: i.watchdogMinutes,
+  completedTaskDisplayHours: i.completedTaskDisplayHours === undefined ? 3 : i.completedTaskDisplayHours,
+  autoArchiveEnabled: true, autoArchiveDays: 7,
+  executionTrustMode: i.executionTrustMode ?? P.NEW_INSTALL_EXECUTION_TRUST_MODE,
+});
+
+export function resolveRollbackExecutorConfig(snap: unknown, currentExecutor: P.ExecutorSlotsConfig) {
+  const cur = normalizeExecutorConfig(currentExecutor);
+  const prevMode = cur.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
+  const resolved = P.parseExecutionTrustMode(asRecord(snap)?.executionTrustMode)
+    ?? P.stricterExecutionTrustMode(cur.executionTrustMode, P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE);
+  const next = normalizeExecutorConfig(snap, 3, 5, 4, 3, resolved);
+  next.executionTrustMode = resolved;
+  return { next, ...trustFlags(prevMode, resolved) };
+}
+
+export function applyExecutorBlockUpdate(currentExecutor: P.ExecutorSlotsConfig, val: Record<string, unknown>) {
+  const prev = normalizeExecutorConfig(currentExecutor);
+  const maxConcurrentWorkers = Number(val.maxConcurrentWorkers ?? val.normalSlots);
+  const maxSubagentsPerTicket = val.maxSubagentsPerTicket !== undefined ? Number(val.maxSubagentsPerTicket) : prev.maxSubagentsPerTicket;
+  const watchdogMinutes = val.watchdogMinutes !== undefined ? Number(val.watchdogMinutes) : prev.watchdogMinutes;
+  const completedTaskDisplayHours = val.completedTaskDisplayHours === undefined
+    ? (prev.completedTaskDisplayHours !== undefined ? prev.completedTaskDisplayHours : 3)
+    : val.completedTaskDisplayHours;
+  if (!isDisplayHours(completedTaskDisplayHours)) err("已完成任务显示时长需为 1、3、6 小时或一直显示。");
+  const autoArchiveEnabled = val.autoArchiveEnabled === undefined ? prev.autoArchiveEnabled! : val.autoArchiveEnabled;
+  const autoArchiveDays = val.autoArchiveDays === undefined ? prev.autoArchiveDays! : val.autoArchiveDays;
+  if (typeof autoArchiveEnabled !== "boolean") err("自动归档开关需为开启或关闭。");
+  if (!isArchiveDays(autoArchiveDays)) err("自动归档天数需为 1~3650 的整数。");
+  if (!Number.isInteger(maxConcurrentWorkers) || maxConcurrentWorkers < 1 || maxConcurrentWorkers > 16
+    || !Number.isInteger(maxSubagentsPerTicket) || maxSubagentsPerTicket < 1 || maxSubagentsPerTicket > 8
+    || !Number.isInteger(watchdogMinutes) || watchdogMinutes < 0 || watchdogMinutes > 60) {
+    err("并发 Worker 上限需为 1~16 的整数，单任务子智能体上限需为 1~8 的整数，巡检超时需为 0~60 的整数分钟。");
+  }
+  const prevMode = prev.executionTrustMode ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
+  let executionTrustMode: P.ExecutionTrustMode = prevMode;
+  if (Object.hasOwn(val, "executionTrustMode") && val.executionTrustMode !== undefined) {
+    const parsed = P.parseExecutionTrustMode(val.executionTrustMode);
+    if (!parsed) err("执行权限模式无效，仅支持本机信任或隔离沙箱。");
+    executionTrustMode = parsed;
+  }
+  const paused = Boolean(val.paused);
+  const next: P.ExecutorSlotsConfig = {
+    maxConcurrentWorkers, maxSubagentsPerTicket, paused, watchdogMinutes,
+    completedTaskDisplayHours, autoArchiveEnabled, autoArchiveDays, executionTrustMode,
+  };
+  const summary = [
+    `执行权限${executionTrustMode === "trusted" ? "本机信任" : "隔离沙箱"}`,
+    `并发上限 ${maxConcurrentWorkers}`,
+    `子智能体 ${maxSubagentsPerTicket}`,
+    `巡检${watchdogMinutes > 0 ? ` ${watchdogMinutes} 分钟` : "关闭"}`,
+    `已完成任务${completedTaskDisplayHours === null ? "一直显示" : `显示 ${completedTaskDisplayHours} 小时`}`,
+    `自动归档${autoArchiveEnabled ? ` ${autoArchiveDays} 天` : "关闭"}${paused ? "（已暂停新派单）" : ""}`,
+  ].join(" · ");
+  return { next, summary, ...trustFlags(prevMode, executionTrustMode) };
+}
+
+function sanitizeVertex(raw: { vertexProject?: unknown; vertexLocation?: unknown }, api: P.CustomProviderApi, baseUrl: string) {
   if (api !== "google-vertex") return undefined;
-  try {
-    const vertex = normalizeVertexConfig(raw);
-    if (vertex) buildVertexModelBaseUrl(baseUrl, vertex);
-    return vertex;
-  } catch (error) {
-    if (error instanceof VertexConfigError) throw new SettingsUpdateError(400, error.message);
-    throw error;
-  }
+  try { const v = P.normalizeVertexConfig(raw); if (v) P.buildVertexModelBaseUrl(baseUrl, v); return v; }
+  catch (e) { if (e instanceof P.VertexConfigError) err(e.message); throw e; }
 }
+const sanitizeMods = (raw: unknown, vision?: boolean): P.ModelModality[] | undefined =>
+  Array.isArray(raw) ? (PC.sanitizeModalitiesList(raw) ?? ["text"]) : vision !== undefined ? (vision ? ["text", "image"] : ["text"]) : undefined;
+const wrapBad = <T>(fn: () => T, fb: string): T => {
+  try { return fn(); } catch (e) { err(e instanceof Error ? e.message : fb); }
+};
 
-const VALID_MODALITIES = new Set<ModelModality>(["text", "image", "audio", "video", "pdf"]);
-
-function sanitizeModalities(
-  raw: unknown,
-  fallbackVision?: boolean,
-): ModelModality[] | undefined {
-  if (Array.isArray(raw)) {
-    const out: ModelModality[] = [];
-    for (const item of raw) {
-      if (typeof item === "string" && VALID_MODALITIES.has(item as ModelModality)) {
-        const mod = item as ModelModality;
-        if (!out.includes(mod)) out.push(mod);
-      }
-    }
-    return out.length > 0 ? out : ["text"];
-  }
-  if (fallbackVision !== undefined) {
-    return fallbackVision ? ["text", "image"] : ["text"];
-  }
-  return undefined;
-}
-
-const GOOGLE_VALID_WIRE_THINKING = new Set(["minimal", "low", "medium", "high", "xhigh"]);
-
-export function allowedThinkingWireValuesForApi(api?: CustomProviderApi): readonly string[] | undefined {
-  if (api === "google-generative-ai" || api === "google-vertex") {
-    return ["off", "minimal", "low", "medium", "high", "xhigh"];
-  }
-  if (api === "anthropic-messages" || api === "bedrock-converse-stream") {
-    return [...VALID_THINKING_KEYS];
-  }
-  return undefined;
-}
-
-export function sanitizeThinkingLevels(raw: unknown, api?: CustomProviderApi): ThinkingLevelOption[] | undefined {
+export function sanitizeThinkingLevels(raw: unknown, api?: P.CustomProviderApi): P.ThinkingLevelOption[] | undefined {
   if (raw === undefined) return undefined;
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new SettingsUpdateError(400, "思考强度至少需要一个档位。");
-  }
+  if (!Array.isArray(raw) || !raw.length) err("思考强度至少需要一个档位。");
   const ids = new Set<string>();
   const labels = new Set<string>();
   return raw.map((item) => {
-    const value = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
-    const id = typeof value.id === "string" ? value.id.trim() : "";
-    const label = typeof value.label === "string" ? value.label.trim() : "";
-    const wire = typeof value.value === "string" ? value.value.trim() : "";
-    if (id === "auto" || !/^[a-zA-Z0-9_.:-]{1,96}$/.test(id)) {
-      throw new SettingsUpdateError(400, "思考强度档位标识无效。");
+    const v = asRecord(item) ?? {};
+    const id = typeof v.id === "string" ? v.id.trim() : "";
+    const label = typeof v.label === "string" ? v.label.trim() : "";
+    const wire = typeof v.value === "string" ? v.value.trim() : "";
+    if (id === "auto" || !/^[a-zA-Z0-9_.:-]{1,96}$/.test(id)) err("思考强度档位标识无效。");
+    if (!label || label.length > 80 || !wire || wire.length > 64) err("请填写有效的思考强度显示名称和映射值。");
+    if (ids.has(id) || labels.has(label)) err("思考强度档位标识和显示名称不能重复。");
+    if (api && PC.GOOGLE_APIS.has(api) && wire !== "off" && !PC.GOOGLE_VALID_WIRE_LEVELS.has(wire)) {
+      err(`Google API 不支持思考强度映射值「${wire}」，仅支持 off、minimal、low、medium、high、xhigh。`);
     }
-    if (!label || label.length > 80 || !wire || wire.length > 64) {
-      throw new SettingsUpdateError(400, "请填写有效的思考强度显示名称和映射值。");
+    if ((api === "anthropic-messages" || api === "bedrock-converse-stream") && !SR.VALID_THINKING_KEYS.includes(wire as P.BuiltinThinkingEffort)) {
+      err(`此 API 不支持思考强度映射值「${wire}」，请使用标准思考强度（${SR.VALID_THINKING_KEYS.join("、")}）。`);
     }
-    if (ids.has(id) || labels.has(label)) {
-      throw new SettingsUpdateError(400, "思考强度档位标识和显示名称不能重复。");
-    }
-    if ((api === "google-generative-ai" || api === "google-vertex") &&
-      wire !== "off" && !GOOGLE_VALID_WIRE_THINKING.has(wire)) {
-      throw new SettingsUpdateError(400, `Google API 不支持思考强度映射值「${wire}」，仅支持 off、minimal、low、medium、high、xhigh。`);
-    }
-    if ((api === "anthropic-messages" || api === "bedrock-converse-stream") &&
-      !VALID_THINKING_KEYS.includes(wire as BuiltinThinkingEffort)) {
-      throw new SettingsUpdateError(400, `此 API 不支持思考强度映射值「${wire}」，请使用标准思考强度（${VALID_THINKING_KEYS.join("、")}）。`);
-    }
-    ids.add(id);
-    labels.add(label);
+    ids.add(id); labels.add(label);
     return { id, label, value: wire };
   });
 }
 
-export function sanitizeThinkingLevelMap(
-  raw: unknown,
-  api?: CustomProviderApi,
-): ThinkingLevelMapConfig | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const obj = raw as Record<string, unknown>;
-  const out: ThinkingLevelMapConfig = {};
-  let hasAny = false;
-  for (const key of VALID_THINKING_KEYS) {
-    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
-    const val = obj[key];
-    if (val === null) {
-      out[key] = null;
-      hasAny = true;
-    } else if (typeof val === "string" && val.trim()) {
-      let wire = val.trim().slice(0, 64).toLowerCase();
-      if (
-        (api === "google-generative-ai" || api === "google-vertex") &&
-        !GOOGLE_VALID_WIRE_THINKING.has(wire)
-      ) {
-        wire = "high";
-      }
-      out[key] = wire;
-      hasAny = true;
-    }
+export function sanitizeThinkingLevelMap(raw: unknown, api?: P.CustomProviderApi): P.ThinkingLevelMapConfig | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const trimmed: P.ThinkingLevelMapConfig = {};
+  for (const k of SR.VALID_THINKING_KEYS) {
+    if (!Object.hasOwn(obj, k)) continue;
+    const v = obj[k];
+    if (v === null) trimmed[k] = null;
+    else if (typeof v === "string" && v.trim()) trimmed[k] = v.trim().slice(0, 64);
   }
-  return hasAny ? out : undefined;
+  return PC.sanitizeThinkingLevelMapForApi(trimmed, api ?? "") as P.ThinkingLevelMapConfig | undefined;
 }
 
-export function sanitizeCustomModelList(
-  rawModels: unknown,
-  api?: CustomProviderApi,
-): CustomModelConfig[] {
+export function validateModelImageAndThinking(
+  o: Record<string, unknown>, id: string, api: P.CustomProviderApi | undefined, isChat: boolean,
+  onErr: (code: string, msg: string) => never,
+) {
+  const tryCheck = <T>(code: string, fb: string, fn: () => T): T => {
+    try { return fn(); } catch (e) { onErr(code, e instanceof Error ? e.message : fb); }
+  };
+  const imageProfile = o.imageProfile !== undefined
+    ? tryCheck("invalid_model_image_profile", "图像能力声明无效。", () => P.validateImageModelProfile(o.imageProfile as NonNullable<P.CustomModelConfig["imageProfile"]>))
+    : undefined;
+  const customImageAdapter = o.customImageAdapter !== undefined
+    ? tryCheck("invalid_model_custom_image_adapter", "自定义图像接口无效。", () => P.validateCustomImageAdapter(o.customImageAdapter as NonNullable<P.CustomModelConfig["customImageAdapter"]>))
+    : undefined;
+  const thinkingLevelMap = isChat ? sanitizeThinkingLevelMap(o.thinkingLevelMap, api) : undefined;
+  const thinkingLevels = isChat ? tryCheck("invalid_model_thinking", "思考档位无效。", () => sanitizeThinkingLevels(o.thinkingLevels, api)) : undefined;
+  if (isChat && o.reasoning !== false && thinkingLevelMap?.off === null && (o.thinkingEnabled === false || thinkingLevels?.some((l) => l.value === "off"))) {
+    onErr("invalid_model_thinking", `模型「${id}」不支持关闭思考，请移除关闭档位并保持思考强度开启。`);
+  }
+  return { imageProfile, customImageAdapter, thinkingLevelMap, thinkingLevels };
+}
+
+export function sanitizeCustomModelList(rawModels: unknown, api?: P.CustomProviderApi): P.CustomModelConfig[] {
   if (!Array.isArray(rawModels)) return [];
-  const seenModels = new Set<string>();
-  const models: CustomModelConfig[] = [];
+  const seen = new Set<string>();
+  const out: P.CustomModelConfig[] = [];
   for (const m of rawModels) {
-    if (!m || typeof m !== "object") continue;
-    const mObj = m as Record<string, unknown>;
-    const mid = String(mObj.id ?? "").trim();
-    if (!mid || seenModels.has(mid)) continue;
-    seenModels.add(mid);
-    const fallbackVision =
-      mObj.vision !== undefined ? Boolean(mObj.vision) : undefined;
-    const modalities = sanitizeModalities(mObj.modalities, fallbackVision);
-    if (mObj.purpose !== undefined && !(MODEL_PURPOSES as readonly unknown[]).includes(mObj.purpose)) {
-      throw new SettingsUpdateError(400, "模型用途无效。");
+    const o = asRecord(m);
+    const id = String(o?.id ?? "").trim();
+    if (!o || !id || seen.has(id)) continue;
+    seen.add(id);
+    PC.checkCustomModelConstraints(o, api, (_c, msg) => err(msg));
+    const purpose = o.purpose as P.ModelPurpose | undefined;
+    const protocolAdapter = (api === "google-vertex" && o.protocolAdapter === "gemini-image"
+      ? "vertex-image" : o.protocolAdapter) as P.ModelProtocolAdapter | undefined;
+    const voices = Array.isArray(o.voices) ? [...new Set(o.voices.map((v) => String(v).trim()).filter(Boolean))] : undefined;
+    if (o.outputModalities !== undefined && (!Array.isArray(o.outputModalities) || !o.outputModalities.length
+      || o.outputModalities.some((v) => typeof v !== "string" || !PC.VALID_MODALITIES.has(v)))) err("模型输出类型无效。");
+    const outputModalities = o.outputModalities === undefined ? undefined : [...new Set(o.outputModalities as P.ModelModality[])];
+    const isChat = P.isConversationModel(compact({ id, purpose, outputModalities }));
+    const { imageProfile, customImageAdapter, thinkingLevelMap, thinkingLevels } = validateModelImageAndThinking(o, id, api, isChat, (_c, msg) => err(msg));
+    let imageDefaults: P.CustomModelConfig["imageDefaults"];
+    if (o.imageDefaults !== undefined) {
+      if (!imageProfile) err("配置默认图像参数前需提供图像能力声明。");
+      const ma = protocolAdapter === "vertex-image" || protocolAdapter === "gemini-image" || protocolAdapter === "custom-image"
+        ? protocolAdapter : "openai-image";
+      imageDefaults = wrapBad(
+        () => P.normalizeImageGenerationParameters(o.imageDefaults as NonNullable<P.CustomModelConfig["imageDefaults"]>, imageProfile, ma),
+        "默认图像参数无效。",
+      );
     }
-    const purpose = mObj.purpose as ModelPurpose | undefined;
-    if (mObj.protocolAdapter !== undefined && !(MODEL_PROTOCOL_ADAPTERS as readonly unknown[]).includes(mObj.protocolAdapter)) {
-      throw new SettingsUpdateError(400, "模型接口协议无效。");
-    }
-    const protocolAdapter = (api === "google-vertex" && mObj.protocolAdapter === "gemini-image" ? "vertex-image" : mObj.protocolAdapter) as ModelProtocolAdapter | undefined;
-    let voices: string[] | undefined;
-    if (mObj.voices !== undefined) {
-      if (!Array.isArray(mObj.voices) || mObj.voices.length > 64 || mObj.voices.some((v) => typeof v !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(v.trim()))) {
-        throw new SettingsUpdateError(400, "模型音色列表无效。");
-      }
-      const deduped = [...new Set(mObj.voices.map((v) => String(v).trim()).filter(Boolean))];
-      if (deduped.length > 0) voices = deduped;
-    }
-    let imageProfile: CustomModelConfig["imageProfile"];
-    if (mObj.imageProfile !== undefined) {
-      try { imageProfile = validateImageModelProfile(mObj.imageProfile as NonNullable<CustomModelConfig["imageProfile"]>); }
-      catch (err) { throw new SettingsUpdateError(400, err instanceof Error ? err.message : "图像能力声明无效。"); }
-    }
-    let imageDefaults: CustomModelConfig["imageDefaults"];
-    if (mObj.imageDefaults !== undefined) {
-      if (!imageProfile) throw new SettingsUpdateError(400, "配置默认图像参数前需提供图像能力声明。");
-      const mediaAdapter = protocolAdapter === "vertex-image" ? "vertex-image" : protocolAdapter === "gemini-image" ? "gemini-image" : protocolAdapter === "custom-image" ? "custom-image" : "openai-image";
-      try { imageDefaults = normalizeImageGenerationParameters(mObj.imageDefaults as NonNullable<CustomModelConfig["imageDefaults"]>, imageProfile, mediaAdapter); }
-      catch (err) { throw new SettingsUpdateError(400, err instanceof Error ? err.message : "默认图像参数无效。"); }
-    }
-    let customImageAdapter: CustomModelConfig["customImageAdapter"];
-    if (mObj.customImageAdapter !== undefined) {
-      try { customImageAdapter = validateCustomImageAdapter(mObj.customImageAdapter as NonNullable<CustomModelConfig["customImageAdapter"]>); }
-      catch (err) { throw new SettingsUpdateError(400, err instanceof Error ? err.message : "自定义图像接口无效。"); }
-    }
-    if (mObj.outputModalities !== undefined && (!Array.isArray(mObj.outputModalities) || !mObj.outputModalities.length ||
-      mObj.outputModalities.some((value) => typeof value !== "string" || !VALID_MODALITIES.has(value as ModelModality)))) {
-      throw new SettingsUpdateError(400, "模型输出类型无效。");
-    }
-    const outputModalities = mObj.outputModalities === undefined ? undefined : [...new Set(mObj.outputModalities as ModelModality[])];
-    const isChat = isConversationModel({ id: mid, ...(purpose ? { purpose } : {}), ...(outputModalities ? { outputModalities } : {}) });
-    const hasImage = modalities
-      ? modalities.includes("image")
-      : fallbackVision;
-    const thinkingLevelMap = isChat ? sanitizeThinkingLevelMap(mObj.thinkingLevelMap, api) : undefined;
-    const thinkingLevels = isChat ? sanitizeThinkingLevels(mObj.thinkingLevels, api) : undefined;
-    let nativeTools: CustomModelConfig["nativeTools"];
-    if (mObj.nativeTools !== undefined) {
-      if (!mObj.nativeTools || typeof mObj.nativeTools !== "object" || Array.isArray(mObj.nativeTools) ||
-        Object.keys(mObj.nativeTools).some((key) => key !== "webSearch") ||
-        (Object.hasOwn(mObj.nativeTools, "webSearch") && typeof (mObj.nativeTools as { webSearch?: unknown }).webSearch !== "boolean")) {
-        throw new SettingsUpdateError(400, "原生工具设置无效。");
-      }
-      if (isChat) {
-        nativeTools = { ...(Object.hasOwn(mObj.nativeTools, "webSearch") ? { webSearch: (mObj.nativeTools as { webSearch: boolean }).webSearch } : {}) };
-      }
-    }
-    if (mObj.thinkingEnabled !== undefined && typeof mObj.thinkingEnabled !== "boolean") {
-      throw new SettingsUpdateError(400, "思考强度开关必须为布尔值。");
-    }
-    if (isChat && mObj.reasoning !== false && thinkingLevelMap?.off === null &&
-      (mObj.thinkingEnabled === false || thinkingLevels?.some((level) => level.value === "off"))) {
-      throw new SettingsUpdateError(400, `模型「${mid}」不支持关闭思考，请移除关闭档位并保持思考强度开启。`);
-    }
-
-    models.push({
-      id: mid,
-      ...(purpose !== undefined ? { purpose } : {}),
-      ...(protocolAdapter !== undefined ? { protocolAdapter } : {}),
-      ...(voices ? { voices } : {}),
-      ...(imageProfile ? { imageProfile } : {}),
-      ...(imageDefaults ? { imageDefaults } : {}),
-      ...(customImageAdapter ? { customImageAdapter } : {}),
-      ...(outputModalities ? { outputModalities } : {}),
-      ...(typeof mObj.name === "string" && mObj.name.trim()
-        ? { name: mObj.name.trim().slice(0, 120) }
-        : {}),
-      ...(isChat && typeof mObj.contextWindow === "number" && Number.isFinite(mObj.contextWindow)
-        ? {
-            contextWindow: clampInt(
-              mObj.contextWindow,
-              DEFAULT_CONTEXT_WINDOW,
-              4096,
-              10_000_000,
-            ),
-          }
-        : {}),
-      ...(isChat && typeof mObj.maxTokens === "number" && Number.isFinite(mObj.maxTokens)
-        ? {
-            maxTokens: clampInt(
-              mObj.maxTokens,
-              DEFAULT_MAX_TOKENS,
-              256,
-              1_000_000,
-            ),
-          }
-        : {}),
-      ...(mObj.reasoning !== undefined ? { reasoning: Boolean(mObj.reasoning) } : {}),
-      ...(mObj.thinkingEnabled !== undefined ? { thinkingEnabled: mObj.thinkingEnabled as boolean } : {}),
-      ...(hasImage !== undefined ? { vision: hasImage } : {}),
-      ...(modalities ? { modalities } : {}),
-      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-      ...(thinkingLevels ? { thinkingLevels } : {}),
-      ...(nativeTools ? { nativeTools } : {}),
-    });
+    const fbVision = o.vision !== undefined ? Boolean(o.vision) : undefined;
+    const modalities = sanitizeMods(o.modalities, fbVision);
+    const nt = o.nativeTools !== undefined ? asRecord(o.nativeTools) : undefined;
+    const nativeTools = isChat && nt ? (Object.hasOwn(nt, "webSearch") ? { webSearch: nt.webSearch as boolean } : {}) : undefined;
+    out.push(compact({
+      id, purpose, protocolAdapter, voices: voices?.length ? voices : undefined, imageProfile, imageDefaults, customImageAdapter, outputModalities,
+      name: typeof o.name === "string" && o.name.trim() ? o.name.trim().slice(0, 120) : undefined,
+      contextWindow: isChat && typeof o.contextWindow === "number" && Number.isFinite(o.contextWindow)
+        ? PC.clampInt(o.contextWindow, C.DEFAULT_CONTEXT_WINDOW, 4096, 10_000_000) : undefined,
+      maxTokens: isChat && typeof o.maxTokens === "number" && Number.isFinite(o.maxTokens)
+        ? PC.clampInt(o.maxTokens, C.DEFAULT_MAX_TOKENS, 256, 1_000_000) : undefined,
+      reasoning: o.reasoning !== undefined ? Boolean(o.reasoning) : undefined,
+      thinkingEnabled: o.thinkingEnabled as boolean | undefined,
+      vision: modalities ? modalities.includes("image") : fbVision,
+      modalities, thinkingLevelMap, thinkingLevels, nativeTools,
+    }));
   }
-  return models;
+  return out;
 }
 
-const SUBSCRIPTION_PROVIDERS = new Map(builtinProviders().filter((provider) => provider.auth.oauth).map((provider) => [provider.id, provider]));
-
-function sanitizeSubscriptionModels(raw: unknown): Record<string, CustomModelConfig[]> | undefined {
+function sanitizeSubscriptionModels(raw: unknown): Record<string, P.CustomModelConfig[]> | undefined {
   if (raw === undefined) return undefined;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
-    (Object.getPrototypeOf(raw) !== Object.prototype && Object.getPrototypeOf(raw) !== null)) {
-    throw new SettingsUpdateError(400, "订阅模型配置必须按供应商分组。");
-  }
-  const groups: Record<string, CustomModelConfig[]> = {};
-  for (const [providerId, entries] of Object.entries(raw)) {
-    const provider = SUBSCRIPTION_PROVIDERS.get(providerId);
-    if (!provider) throw new SettingsUpdateError(400, `不支持的订阅供应商「${providerId}」。`);
-    if (!Array.isArray(entries) || entries.length > 1000) {
-      throw new SettingsUpdateError(400, "订阅模型列表无效或超过数量上限。");
-    }
+  if (!isRecord(raw) || (Object.getPrototypeOf(raw) !== Object.prototype && Object.getPrototypeOf(raw) !== null)) err("订阅模型配置必须按供应商分组。");
+  const groups: Record<string, P.CustomModelConfig[]> = {};
+  for (const [pid, entries] of Object.entries(raw)) {
+    const provider = SUB_PROVIDERS.get(pid);
+    if (!provider) err(`不支持的订阅供应商「${pid}」。`);
+    if (!Array.isArray(entries) || entries.length > 1000) err("订阅模型列表无效或超过数量上限。");
     const seen = new Set<string>();
-    for (const entry of entries) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.id !== "string") {
-        throw new SettingsUpdateError(400, "请填写有效的订阅模型 ID。");
+    for (const e of entries) {
+      const r = asRecord(e);
+      const id = typeof r?.id === "string" ? r.id.trim() : "";
+      if (!r || !/^[a-zA-Z0-9~][a-zA-Z0-9_.:/@+~-]{0,511}$/.test(id) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(id) || ["__proto__", "constructor", "prototype"].includes(id)) {
+        err("请填写有效的订阅模型 ID。");
       }
-      const id = entry.id.trim();
-      if (!/^[a-zA-Z0-9~][a-zA-Z0-9_.:/@+~-]{0,511}$/.test(id) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(id) ||
-        ["__proto__", "constructor", "prototype"].includes(id)) {
-        throw new SettingsUpdateError(400, "请填写有效的订阅模型 ID。");
-      }
-      if (seen.has(id)) throw new SettingsUpdateError(400, `订阅模型「${id}」不能重复。`);
+      if (seen.has(id)) err(`订阅模型「${id}」不能重复。`);
       seen.add(id);
     }
-    groups[providerId] = entries.flatMap((entry) => {
-      const configured = sanitizeCustomModelList([entry]);
-      if (configured[0] && isImageGenerationModel(configured[0])) return configured;
-      let template: Model<Api>;
-      try { template = subscriptionModelTemplate(providerId, entry.id.trim(), provider.getModels()); }
-      catch (error) {
-        if (error instanceof Error) throw new SettingsUpdateError(400, error.message);
-        throw error;
+    groups[pid] = entries.flatMap((entry) => {
+      const id = entry.id.trim();
+      if (P.isImageGenerationModel(entry)) return sanitizeCustomModelList([entry]);
+      const tpl: Model<Api> = wrapBad(() => PC.subscriptionModelTemplate(pid, id, provider.getModels()), "订阅模型配置无效。");
+      const api = VALID_APIS.has(tpl.api as P.CustomProviderApi) ? (tpl.api as P.CustomProviderApi) : undefined;
+      const tlm: P.ThinkingLevelMapConfig = { ...tpl.thinkingLevelMap, ...sanitizeThinkingLevelMap(entry.thinkingLevelMap, api) };
+      for (const k of SR.VALID_THINKING_KEYS) if (tpl.thinkingLevelMap?.[k] === null) tlm[k] = null;
+      if (tpl.reasoning && tpl.thinkingLevelMap?.off === null && (entry.thinkingEnabled === false || entry.reasoning === false)) {
+        err(`模型「${id}」不支持关闭思考，请移除关闭档位并保持思考强度开启。`);
       }
-      const api = VALID_CUSTOM_APIS.has(template.api as CustomProviderApi) ? template.api as CustomProviderApi : undefined;
-      const thinkingLevelMap: ThinkingLevelMapConfig = { ...template.thinkingLevelMap, ...sanitizeThinkingLevelMap(entry.thinkingLevelMap, api) };
-      for (const key of VALID_THINKING_KEYS) {
-        if (template.thinkingLevelMap?.[key] === null) thinkingLevelMap[key] = null;
+      let levels = sanitizeThinkingLevels(entry.thinkingLevels, api)?.filter((l) => tlm[l.id as P.BuiltinThinkingEffort] !== null && tlm[l.value as P.BuiltinThinkingEffort] !== null);
+      if (levels?.length === 0) {
+        const sup = getSupportedThinkingLevels({ ...tpl, thinkingLevelMap: tlm });
+        const fb = sup.includes("medium") ? "medium" : sup[0];
+        if (!fb) err("思考强度至少需要一个档位。");
+        levels = [{ id: fb, label: fb, value: fb }];
       }
-      if (template.reasoning && template.thinkingLevelMap?.off === null && (entry.thinkingEnabled === false || entry.reasoning === false)) {
-        throw new SettingsUpdateError(400, `模型「${entry.id.trim()}」不支持关闭思考，请移除关闭档位并保持思考强度开启。`);
-      }
-      let thinkingLevels = sanitizeThinkingLevels(entry.thinkingLevels, api)?.filter((level) =>
-        thinkingLevelMap[level.id as BuiltinThinkingEffort] !== null && thinkingLevelMap[level.value as BuiltinThinkingEffort] !== null);
-      if (thinkingLevels?.length === 0) {
-        const supported = getSupportedThinkingLevels({ ...template, thinkingLevelMap });
-        const fallback = supported.includes("medium") ? "medium" : supported[0];
-        if (!fallback) throw new SettingsUpdateError(400, "思考强度至少需要一个档位。");
-        thinkingLevels = [{ id: fallback, label: fallback, value: fallback }];
-      }
-      return sanitizeCustomModelList([{ ...entry, thinkingLevelMap, ...(thinkingLevels ? { thinkingLevels } : {}) }], api);
+      return sanitizeCustomModelList([{ ...entry, thinkingLevelMap: tlm, ...(levels ? { thinkingLevels: levels } : {}) }], api);
     });
   }
   return groups;
 }
 
-function sanitizeCustomProviders(raw: unknown): CustomProviderConfig[] {
+function assertHttpUrl(u: string, msg: string) {
+  try { const p = new URL(u); if (p.protocol !== "http:" && p.protocol !== "https:") throw 0; } catch { err(msg); }
+}
+
+function sanitizeCustomProviders(raw: unknown): P.CustomProviderConfig[] {
   if (!Array.isArray(raw)) return [];
-  const seenIds = new Set<string>();
-  const out: CustomProviderConfig[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") {
-      throw new SettingsUpdateError(400, "自定义模型提供商配置项格式无效。");
+  const seen = new Set<string>();
+  return raw.map((item) => {
+    const o = asRecord(item);
+    if (!o) err("自定义模型提供商配置项格式无效。");
+    const id = String(o.id ?? "").trim();
+    const name = String(o.name ?? "").trim() || id;
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(id) || id === PC.KULO_GATEWAY_PROVIDER_ID) {
+      err(`自定义提供商 ID "${id}" 格式非法（仅限小写字母、数字、-、_，且不可为 kulo-gateway）。`);
     }
-    const obj = item as Record<string, unknown>;
-    const id = String(obj.id ?? "").trim();
-    const name = String(obj.name ?? "").trim() || id;
-    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(id) || id === "kulo-gateway") {
-      throw new SettingsUpdateError(
-        400,
-        `自定义提供商 ID "${id}" 格式非法（仅限小写字母、数字、-、_，且不可为 kulo-gateway）。`,
-      );
+    if (seen.has(id)) err(`自定义提供商 ID "${id}" 重复。`);
+    seen.add(id);
+    const api = String(o.api ?? "openai-completions").trim() as P.CustomProviderApi;
+    if (!VALID_APIS.has(api)) err(`不支持的协议类型 "${api}"。`);
+    const baseUrl = C.normalizeProviderBaseUrl(String(o.baseUrl ?? "").trim(), api);
+    assertHttpUrl(baseUrl, `自定义提供商 "${name}" 的接口地址格式无效。`);
+    const preset = typeof o.preset === "string" && /^[a-z0-9_-]{1,48}$/i.test(o.preset.trim()) ? o.preset.trim().toLowerCase() : undefined;
+    if (o.authMode !== undefined && o.authMode !== "api-key" && o.authMode !== "none") {
+      err(`自定义提供商 "${name}" 的认证模式无效。`);
     }
-    if (seenIds.has(id)) {
-      throw new SettingsUpdateError(400, `自定义提供商 ID "${id}" 重复。`);
+    if (o.authMode === "none" && !supportsKeylessLocalModel(baseUrl, api)) {
+      err(`自定义提供商 "${name}" 仅本机或私有局域网 OpenAI 兼容服务支持免密模式。`);
     }
-    seenIds.add(id);
-
-    const apiRaw = String(obj.api ?? "openai-completions").trim() as CustomProviderApi;
-    if (!VALID_CUSTOM_APIS.has(apiRaw)) {
-      throw new SettingsUpdateError(400, `不支持的协议类型 "${apiRaw}"。`);
-    }
-
-    const rawBaseUrl = String(obj.baseUrl ?? "").trim();
-    const baseUrl = normalizeProviderBaseUrl(rawBaseUrl, apiRaw);
-    try {
-      const parsed = new URL(baseUrl);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error("Invalid protocol");
-      }
-    } catch {
-      throw new SettingsUpdateError(400, `自定义提供商 "${name}" 的接口地址格式无效。`);
-    }
-
-    const presetRaw = typeof obj.preset === "string" && /^[a-z0-9_-]{1,48}$/i.test(obj.preset.trim())
-      ? obj.preset.trim().toLowerCase() : undefined;
-    const rawAuthMode = obj.authMode;
-    if (rawAuthMode !== undefined && rawAuthMode !== "api-key" && rawAuthMode !== "none") {
-      throw new SettingsUpdateError(400, `自定义提供商 "${name}" 的认证模式无效。`);
-    }
-    if (rawAuthMode === "none" && !supportsKeylessLocalModel(baseUrl, apiRaw)) {
-      throw new SettingsUpdateError(400, `自定义提供商 "${name}" 仅本机或私有局域网 OpenAI 兼容服务支持免密模式。`);
-    }
-    const models = sanitizeCustomModelList(obj.models, apiRaw), vertex = sanitizeVertexConfig(obj, apiRaw, baseUrl);
-    out.push({
-      id, name, ...(presetRaw ? { preset: presetRaw } : {}),
-      api: apiRaw, baseUrl, ...(rawAuthMode === "none" ? { authMode: "none" as const } : {}),
-      ...vertex, models,
-    });
-  }
-  return out;
+    return {
+      ...compact({
+        id, name, preset, api, baseUrl,
+        authMode: o.authMode === "none" ? ("none" as const) : undefined,
+        models: sanitizeCustomModelList(o.models, api),
+      }),
+      ...sanitizeVertex(o, api, baseUrl),
+    };
+  });
 }
 
-function normalizeModelConfig(raw: unknown): ModelGatewayConfig {
-  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const apiMode: CustomProviderApi = normalizeCustomProviderApi(obj.apiMode);
-  const contextWindow = clampInt(
-    obj.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_CONTEXT_WINDOW,
-    4096,
-    10_000_000,
-  );
-  const compaction = normalizeCompactionConfig(obj.compaction, DEFAULT_COMPACTION_CONFIG);
-  const customProviders = (Array.isArray(obj.customProviders)
-    ? (cleanJson(obj.customProviders) as CustomProviderConfig[]) : []).map(({ vertexProject, vertexLocation, ...provider }) => ({
-      ...provider,
-      ...sanitizeVertexConfig({ vertexProject, vertexLocation }, provider.api, provider.baseUrl),
-    }));
-  const vertex = sanitizeVertexConfig(obj, apiMode, String(obj.baseUrl ?? "https://api.openai.com/v1"));
-  const defaultProvider =
-    typeof obj.defaultProvider === "string"
-      ? obj.defaultProvider.trim()
-      : undefined;
-  const gatewayName =
-    typeof obj.gatewayName === "string" && obj.gatewayName.trim()
-      ? obj.gatewayName.trim().slice(0, 80)
-      : undefined;
-  const gatewayModels = Array.isArray(obj.gatewayModels)
-    ? sanitizeCustomModelList(obj.gatewayModels, apiMode)
-    : undefined;
-  const subscriptionModels = sanitizeSubscriptionModels(obj.subscriptionModels);
-  const mainBrain = parseMainBrainConfig(obj.mainBrain);
-  const gatewayDisabled =
-    Boolean(obj.gatewayDisabled) && defaultProvider !== "kulo-gateway";
-
+function normalizeModelConfig(raw: unknown): P.ModelGatewayConfig {
+  const o = asRecord(raw) ?? {};
+  const apiMode = C.normalizeCustomProviderApi(o.apiMode);
+  const customProviders = (Array.isArray(o.customProviders) ? (PC.clonePlain(o.customProviders) as P.CustomProviderConfig[]) : [])
+    .map(({ vertexProject, vertexLocation, ...p }) => ({ ...p, ...sanitizeVertex({ vertexProject, vertexLocation }, p.api, p.baseUrl) }));
+  const defaultProvider = typeof o.defaultProvider === "string" ? o.defaultProvider.trim() : undefined;
+  const baseUrl = String(o.baseUrl ?? "https://api.openai.com/v1");
   return {
-    baseUrl: String(obj.baseUrl ?? "https://api.openai.com/v1"),
-    apiMode,
-    ...vertex,
-    ...(defaultProvider !== undefined ? { defaultProvider } : {}),
-    defaultModel: String(obj.defaultModel ?? ""),
-    thinkingLevel: parseThinking(
-      typeof obj.thinkingLevel === "string" ? obj.thinkingLevel : undefined,
-      "medium",
-    ),
-    ...(mainBrain ? { mainBrain } : {}),
-    contextWindow,
-    compaction,
-    customProviders,
-    ...(subscriptionModels !== undefined ? { subscriptionModels } : {}),
-    ...(gatewayName ? { gatewayName } : {}),
-    ...(gatewayModels ? { gatewayModels } : {}),
-    ...(gatewayDisabled ? { gatewayDisabled: true } : {}),
-    ...(typeof obj.apiKey === "string" && obj.apiKey ? { apiKey: obj.apiKey } : {}),
+    ...compact({
+      baseUrl, apiMode, defaultProvider, defaultModel: String(o.defaultModel ?? ""),
+      thinkingLevel: C.parseThinking(typeof o.thinkingLevel === "string" ? o.thinkingLevel : undefined, "medium"),
+      mainBrain: SR.parseMainBrainConfig(o.mainBrain),
+      contextWindow: PC.clampInt(o.contextWindow ?? C.DEFAULT_CONTEXT_WINDOW, C.DEFAULT_CONTEXT_WINDOW, 4096, 10_000_000),
+      compaction: SR.normalizeCompactionConfig(o.compaction, C.DEFAULT_COMPACTION_CONFIG),
+      customProviders, subscriptionModels: sanitizeSubscriptionModels(o.subscriptionModels),
+      gatewayName: typeof o.gatewayName === "string" && o.gatewayName.trim() ? o.gatewayName.trim().slice(0, 80) : undefined,
+      gatewayModels: Array.isArray(o.gatewayModels) ? sanitizeCustomModelList(o.gatewayModels, apiMode) : undefined,
+      gatewayDisabled: Boolean(o.gatewayDisabled) && defaultProvider !== PC.KULO_GATEWAY_PROVIDER_ID ? true : undefined,
+      apiKey: typeof o.apiKey === "string" && o.apiKey ? o.apiKey : undefined,
+    }),
+    ...sanitizeVertex(o, apiMode, baseUrl),
   };
 }
 
-export interface SettingsSnapshotRecord extends SettingsHistoryItem {
+interface SettingsSnapshotRecord extends P.SettingsHistoryItem {
   previousState: {
-    presentation: PresentationConfig;
-    executor: ExecutorSlotsConfig;
-    roles: Record<string, RolePreset>;
-    externalClients?: Record<string, ExternalClientConnection>;
-    model: ModelGatewayConfig;
-    identityDirectory: string;
-    memory: HindsightMemoryConfig;
+    presentation: P.PresentationConfig; executor: P.ExecutorSlotsConfig; roles: Record<string, P.RolePreset>;
+    externalClients?: Record<string, P.ExternalClientConnection>; model: P.ModelGatewayConfig;
+    identityDirectory: string; memory: P.HindsightMemoryConfig;
   };
 }
-
-const SETTINGS_HISTORY_LIMIT = 40;
-
-function rememberSettingsSnapshot(doc: KuloDurableSettings, snapshot: SettingsSnapshotRecord): void {
-  doc.snapshots.push(snapshot);
-  if (doc.snapshots.length > SETTINGS_HISTORY_LIMIT) doc.snapshots = doc.snapshots.slice(-SETTINGS_HISTORY_LIMIT);
-}
-
 export type KuloDurableSettings = {
-  initialized: boolean;
-  rolesMigratedV2?: boolean;
-  rolesMigratedV3?: boolean;
-  rolesMigratedV4?: boolean;
-  rolesMigratedV5?: boolean;
-  gatewayMigratedV2?: boolean; googleXhighMigratedV1?: boolean;
-  executionTrustModeRevision?: number;
-  globalRevision: number;
-  revisions: Record<SettingsBlockName, number>;
-  presentation: PresentationConfig;
-  executor: ExecutorSlotsConfig;
-  roles: Record<string, RolePreset>;
-  externalClients?: Record<string, ExternalClientConnection>;
-  model: ModelGatewayConfig;
-  identity: {
-    /** Empty string means default `<stateDir>/identity`. */
-    directory: string;
-    directoryRevision: number;
-  };
-  memory: HindsightMemoryConfig;
-  expression: AgentExpressionState | null;
-  snapshots: SettingsSnapshotRecord[];
+  initialized: boolean; rolesMigratedV2?: boolean; rolesMigratedV3?: boolean; rolesMigratedV4?: boolean; rolesMigratedV5?: boolean;
+  gatewayMigratedV2?: boolean; googleXhighMigratedV1?: boolean; executionTrustModeRevision?: number; globalRevision: number;
+  revisions: Record<P.SettingsBlockName, number>; presentation: P.PresentationConfig; executor: P.ExecutorSlotsConfig;
+  roles: Record<string, P.RolePreset>; externalClients?: Record<string, P.ExternalClientConnection>; model: P.ModelGatewayConfig;
+  identity: { directory: string; directoryRevision: number }; memory: P.HindsightMemoryConfig;
+  expression: P.AgentExpressionState | null; snapshots: SettingsSnapshotRecord[];
 };
 
 export const KuloSettingsDoc = defineDoc<KuloDurableSettings & JsonObject>({
-  kind: "kulo.settings",
-  version: 1,
-  scope: "session",
-  initial: () =>
-    ({
-      initialized: false,
-      rolesMigratedV2: true,
-      rolesMigratedV3: true,
-      rolesMigratedV4: true,
-      rolesMigratedV5: true,
-      gatewayMigratedV2: true, googleXhighMigratedV1: true,
-      executionTrustModeRevision: 1,
-      globalRevision: 1,
-      revisions: {
-        presentation: 1,
-        executor: 1,
-        roles: 1,
-        model: 1,
-        identity: 1,
-        memory: 1,
-      },
-      presentation: {
-        agentName: "Kulo",
-        workbenchName: "Kulo's table",
-      },
-      executor: {
-        maxConcurrentWorkers: 3,
-        maxSubagentsPerTicket: 4,
-        paused: false,
-        watchdogMinutes: 5,
-        completedTaskDisplayHours: 3,
-        autoArchiveEnabled: true,
-        autoArchiveDays: 7,
-        executionTrustMode: "trusted",
-      },
-      roles: {},
-      model: {
-        baseUrl: "https://api.openai.com/v1",
-        apiMode: "openai-completions",
-        defaultModel: "",
-        thinkingLevel: "medium",
-        contextWindow: DEFAULT_CONTEXT_WINDOW,
-        compaction: { ...DEFAULT_COMPACTION_CONFIG },
-        customProviders: [],
-        gatewayDisabled: true,
-      },
-      identity: {
-        directory: "",
-        directoryRevision: 1,
-      },
-      memory: {
-        enabled: false,
-        endpoint: "http://127.0.0.1:8888",
-        endpoints: [],
-        caCertPem: "",
-        routerApiKeyEnv: "KULO_HINDSIGHT_ROUTER_API_KEY",
-        workerApiKeyEnv: "KULO_HINDSIGHT_WORKER_API_KEY",
-        authFile: "",
-        autoAttachTopLevelRouters: true,
-        banks: {
-          private: "kulo-core",
-          shared: "kulo-shared",
-        },
-      },
-      expression: null,
-      snapshots: [],
-    }) as KuloDurableSettings & JsonObject,
+  kind: "kulo.settings", version: 1, scope: "session",
+  initial: () => ({
+    initialized: false,
+    rolesMigratedV2: true,
+    rolesMigratedV3: true,
+    rolesMigratedV4: true,
+    rolesMigratedV5: true,
+    gatewayMigratedV2: true,
+    googleXhighMigratedV1: true,
+    executionTrustModeRevision: 1,
+    globalRevision: 1,
+    revisions: { presentation: 1, executor: 1, roles: 1, model: 1, identity: 1, memory: 1 },
+    presentation: { agentName: "Kulo", workbenchName: "Kulo's table" },
+    executor: createFreshExecutorConfig({
+      maxConcurrentWorkers: 3, maxSubagentsPerTicket: 4, watchdogMinutes: 5, executionTrustMode: "trusted",
+    }),
+    roles: {},
+    model: {
+      baseUrl: "https://api.openai.com/v1", apiMode: "openai-completions", defaultModel: "",
+      thinkingLevel: "medium", contextWindow: C.DEFAULT_CONTEXT_WINDOW,
+      compaction: { ...C.DEFAULT_COMPACTION_CONFIG }, customProviders: [], gatewayDisabled: true,
+    },
+    identity: { directory: "", directoryRevision: 1 },
+    memory: PC.clonePlain(C.DEFAULT_MEMORY_CONFIG),
+    expression: null,
+    snapshots: [],
+  }) as unknown as KuloDurableSettings & JsonObject,
   checkpointWhen: (_v, _ops, info) => info.deltasSinceBase >= 16,
 });
 
-function cleanJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+const captureState = (d: KuloDurableSettings): SettingsSnapshotRecord["previousState"] => PC.clonePlain(compact({
+  presentation: d.presentation, executor: d.executor, roles: d.roles, externalClients: d.externalClients,
+  model: d.model, identityDirectory: d.identity.directory, memory: d.memory,
+}));
+
+function rememberSnapshot(doc: KuloDurableSettings, snap: SettingsSnapshotRecord) {
+  doc.snapshots.push(snap);
+  if (doc.snapshots.length > 40) doc.snapshots = doc.snapshots.slice(-40);
 }
 
-export function normalizeMemoryConfig(value: HindsightMemoryConfig): HindsightMemoryConfig {
-  const legacy = value as HindsightMemoryConfig & { apiKey?: string; apiKeyEnv?: string };
-  const routerKey = value.routerApiKey ?? legacy.apiKey;
-  return {
-    accessMode: value.accessMode === "scoped" || value.accessMode === "private-only" ? value.accessMode : "kulo",
-    enabled: Boolean(value.enabled),
-    ...(value.knowledgeGuidanceEnabled ? { knowledgeGuidanceEnabled: true } : {}),
-    endpoint: value.endpoint || "http://127.0.0.1:8888",
-    endpoints: Array.isArray(value.endpoints) ? [...value.endpoints] : [],
-    caCertPem: value.caCertPem ?? "",
-    ...(routerKey ? { routerApiKey: routerKey } : {}),
-    ...(value.workerApiKey ? { workerApiKey: value.workerApiKey } : {}),
-    ...(value.sharedReadApiKey ? { sharedReadApiKey: value.sharedReadApiKey } : {}),
-    sharedReadApiKeyEnv: value.sharedReadApiKeyEnv ?? "KULO_HINDSIGHT_SHARED_READ_API_KEY",
-    ...(value.sharedReadApiKeyDisabled ? { sharedReadApiKeyDisabled: true } : {}),
-    routerApiKeyEnv: value.routerApiKeyEnv ?? legacy.apiKeyEnv ?? "KULO_HINDSIGHT_ROUTER_API_KEY",
-    workerApiKeyEnv: value.workerApiKeyEnv ?? "KULO_HINDSIGHT_WORKER_API_KEY",
-    ...(value.routerApiKeyDisabled ? { routerApiKeyDisabled: true } : {}),
-    ...(value.workerApiKeyDisabled ? { workerApiKeyDisabled: true } : {}),
-    authFile: value.authFile ?? "",
-    autoAttachTopLevelRouters: value.autoAttachTopLevelRouters !== false,
-    banks: { private: value.banks?.private ?? "kulo-core", shared: value.banks?.shared ?? "kulo-shared" },
-  };
+export function normalizeMemoryConfig(v: P.HindsightMemoryConfig): P.HindsightMemoryConfig {
+  const leg = v as P.HindsightMemoryConfig & { apiKey?: string; apiKeyEnv?: string };
+  return compact({
+    ...C.DEFAULT_MEMORY_CONFIG,
+    accessMode: v.accessMode === "scoped" || v.accessMode === "private-only" ? v.accessMode : ("kulo" as const),
+    enabled: Boolean(v.enabled), knowledgeGuidanceEnabled: v.knowledgeGuidanceEnabled ? true : undefined,
+    endpoint: v.endpoint || C.DEFAULT_MEMORY_CONFIG.endpoint, endpoints: Array.isArray(v.endpoints) ? [...v.endpoints] : [],
+    caCertPem: v.caCertPem ?? "", routerApiKey: (v.routerApiKey ?? leg.apiKey) || undefined,
+    workerApiKey: v.workerApiKey || undefined, sharedReadApiKey: v.sharedReadApiKey || undefined,
+    sharedReadApiKeyEnv: v.sharedReadApiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.sharedReadApiKeyEnv,
+    sharedReadApiKeyDisabled: v.sharedReadApiKeyDisabled ? true : undefined,
+    routerApiKeyEnv: v.routerApiKeyEnv ?? leg.apiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.routerApiKeyEnv,
+    workerApiKeyEnv: v.workerApiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.workerApiKeyEnv,
+    routerApiKeyDisabled: v.routerApiKeyDisabled ? true : undefined,
+    workerApiKeyDisabled: v.workerApiKeyDisabled ? true : undefined,
+    authFile: v.authFile ?? "", autoAttachTopLevelRouters: v.autoAttachTopLevelRouters !== false,
+    banks: { private: v.banks?.private ?? "kulo-core", shared: v.banks?.shared ?? "kulo-shared" },
+  });
 }
 
-function memoryOrigins(memory: Pick<HindsightMemoryConfig, "endpoint" | "endpoints">): string {
-  return [...new Set([memory.endpoint, ...memory.endpoints].map((raw) => {
-    let parsed: URL;
-    try { parsed = new URL(raw); } catch {
-      throw new SettingsUpdateError(400, "Hindsight 服务端点必须是有效的 HTTP/HTTPS 地址。");
-    }
-    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
-      throw new SettingsUpdateError(400, "Hindsight 服务端点不能包含凭据、查询参数或片段。");
-    }
-    return parsed.origin;
+function memoryOrigins(m: Pick<P.HindsightMemoryConfig, "endpoint" | "endpoints">): string {
+  return [...new Set([m.endpoint, ...m.endpoints].map((raw) => {
+    try { new URL(raw); } catch { err("Hindsight 服务端点必须是有效的 HTTP/HTTPS 地址。"); }
+    const u = PC.parseStrictHttpUrl(raw);
+    if (!u) err("Hindsight 服务端点不能包含凭据、查询参数或片段。");
+    return u.origin;
   }))].sort().join("\n");
 }
 
-function bindMemoryFallbackOrigins(memory: HindsightMemoryConfig, runtime: HindsightMemoryConfig): void {
-  if (memoryOrigins(memory) !== memoryOrigins(runtime)) {
-    if (!memory.routerApiKey) memory.routerApiKeyDisabled = true;
-    if (!memory.workerApiKey) memory.workerApiKeyDisabled = true;
-    if (!memory.sharedReadApiKey) memory.sharedReadApiKeyDisabled = true;
-  }
+function bindMemoryOrigins(m: P.HindsightMemoryConfig, rt: P.HindsightMemoryConfig) {
+  if (memoryOrigins(m) === memoryOrigins(rt)) return;
+  if (!m.routerApiKey) m.routerApiKeyDisabled = true;
+  if (!m.workerApiKey) m.workerApiKeyDisabled = true;
+  if (!m.sharedReadApiKey) m.sharedReadApiKeyDisabled = true;
 }
 
-export function hydrateSettingsFromConfig(
-  doc: KuloDurableSettings,
-  config: KuloHubConfig,
-  options?: { hasGatewayCredential?: boolean },
-): void {
+export function hydrateSettingsFromConfig(doc: KuloDurableSettings, cfg: C.KuloHubConfig, opts?: { hasGatewayCredential?: boolean }) {
+  const defId = path.join(cfg.stateDir, "identity");
   if (!doc.initialized) {
-    doc.initialized = true;
-    doc.rolesMigratedV2 = true;
-    doc.rolesMigratedV3 = true;
-    doc.rolesMigratedV4 = true;
-    doc.rolesMigratedV5 = true;
-    doc.gatewayMigratedV2 = true;
-    doc.presentation = cleanJson(config.presentation);
+    doc.initialized = doc.rolesMigratedV2 = doc.rolesMigratedV3 = doc.rolesMigratedV4 = doc.rolesMigratedV5 = doc.gatewayMigratedV2 = true;
+    doc.presentation = PC.clonePlain(cfg.presentation);
     doc.executionTrustModeRevision = 1;
-    doc.executor = createFreshExecutorConfig({
-      maxConcurrentWorkers: config.maxConcurrentWorkers,
-      maxSubagentsPerTicket: config.maxSubagentsPerTicket,
-      watchdogMinutes: config.watchdogMinutes,
-      completedTaskDisplayHours: config.completedTaskDisplayHours,
-    });
-    doc.roles = cleanJson(config.roles);
-    syncExternalClientsInSettings(doc);
-    doc.model = cleanJson({
-      baseUrl: config.model.baseUrl,
-      apiMode: config.model.apiMode,
-      ...sanitizeVertexConfig(config.model, config.model.apiMode, config.model.baseUrl),
-      ...(config.model.defaultProvider !== undefined
-        ? { defaultProvider: config.model.defaultProvider }
-        : {}),
-      defaultModel: config.model.defaultModel,
-      thinkingLevel: config.model.thinkingLevel,
-      contextWindow: config.model.contextWindow,
-      compaction: config.model.compaction,
-      customProviders: config.model.customProviders,
-      ...(config.model.subscriptionModels !== undefined ? { subscriptionModels: sanitizeSubscriptionModels(config.model.subscriptionModels) } : {}),
-      ...(config.model.gatewayName !== undefined ? { gatewayName: config.model.gatewayName } : {}),
-      ...(config.model.gatewayModels !== undefined ? { gatewayModels: config.model.gatewayModels } : {}),
-      ...(config.model.gatewayDisabled !== undefined ? { gatewayDisabled: config.model.gatewayDisabled } : {}),
-      ...(config.model.apiKey ? { apiKey: config.model.apiKey } : {}),
-    });
-    const defaultIdentity = path.join(config.stateDir, "identity");
-    doc.identity = {
-      directory: config.identityDir === defaultIdentity ? "" : config.identityDir,
-      directoryRevision: 1,
-    };
-    doc.memory = normalizeMemoryConfig(config.memory);
+    doc.executor = createFreshExecutorConfig(cfg);
+    doc.roles = PC.clonePlain(cfg.roles);
+    SR.syncExternalClientsInSettings(doc);
+    doc.model = PC.clonePlain(normalizeModelConfig(cfg.model));
+    doc.identity = { directory: cfg.identityDir === defId ? "" : cfg.identityDir, directoryRevision: 1 };
+    doc.memory = normalizeMemoryConfig(cfg.memory);
     return;
   }
-
-  if (!doc.identity) {
-    const defaultIdentity = path.join(config.stateDir, "identity");
-    doc.identity = {
-      directory: config.identityDir === defaultIdentity ? "" : config.identityDir,
-      directoryRevision: 1,
-    };
-  }
-  doc.revisions.identity ??= 1;
-
-  // Upgrade older persisted SQLite settings docs in place (never silently escalate missing trust mode)
-  doc.executionTrustModeRevision ??= 1;
-  doc.executor = normalizeExecutorConfig(
-    doc.executor,
-    config.maxConcurrentWorkers,
-    config.watchdogMinutes,
-    config.maxSubagentsPerTicket,
-    config.completedTaskDisplayHours,
-  );
+  doc.identity ??= { directory: cfg.identityDir === defId ? "" : cfg.identityDir, directoryRevision: 1 };
+  doc.revisions.identity ??= 1; doc.executionTrustModeRevision ??= 1;
+  doc.executor = normalizeExecutorConfig(doc.executor, cfg.maxConcurrentWorkers, cfg.watchdogMinutes, cfg.maxSubagentsPerTicket, cfg.completedTaskDisplayHours);
   doc.model = normalizeModelConfig(doc.model);
-  migrateSettingsRolesOnHydrate(doc);
-  syncExternalClientsInSettings(doc);
-
-  // Keep env-supplied API keys in sync if none stored inline
-  if (
-    !doc.model.apiKey && config.model.apiKey &&
-    new URL(doc.model.baseUrl).origin === new URL(config.model.baseUrl).origin
-  ) {
-    doc.model.apiKey = config.model.apiKey;
-  }
+  SR.migrateSettingsRolesOnHydrate(doc);
+  SR.syncExternalClientsInSettings(doc);
+  if (!doc.model.apiKey && cfg.model.apiKey && PC.isSameOrigin(doc.model.baseUrl, cfg.model.baseUrl)) doc.model.apiKey = cfg.model.apiKey;
   if (!doc.gatewayMigratedV2) {
-    const gatewayUnused =
-      !doc.model.gatewayDisabled &&
-      !doc.model.apiKey &&
-      !options?.hasGatewayCredential &&
-      !config.model.apiKey &&
-      !(doc.model.gatewayModels && doc.model.gatewayModels.length > 0) &&
-      !doc.model.gatewayName &&
-      normalizeProviderBaseUrl(doc.model.baseUrl, doc.model.apiMode) === "https://api.openai.com/v1" &&
-      doc.model.apiMode === "openai-completions" &&
-      doc.model.defaultProvider !== "kulo-gateway" &&
-      !(doc.model.defaultModel.trim() && !doc.model.defaultProvider) &&
-      !Object.values(doc.roles ?? {}).some(
-        (role) =>
-          !role.external &&
-          (role.provider === "kulo-gateway" || (!role.provider && Boolean(role.modelId?.trim()))),
-      );
-    if (gatewayUnused) {
-      doc.model.gatewayDisabled = true;
-    }
+    const unused = !doc.model.gatewayDisabled && !doc.model.apiKey && !opts?.hasGatewayCredential && !cfg.model.apiKey
+      && !doc.model.gatewayModels?.length && !doc.model.gatewayName
+      && C.normalizeProviderBaseUrl(doc.model.baseUrl, doc.model.apiMode) === "https://api.openai.com/v1"
+      && doc.model.apiMode === "openai-completions" && doc.model.defaultProvider !== PC.KULO_GATEWAY_PROVIDER_ID
+      && !(doc.model.defaultModel.trim() && !doc.model.defaultProvider)
+      && !Object.values(doc.roles ?? {}).some((r) => !r.external && (r.provider === PC.KULO_GATEWAY_PROVIDER_ID || (!r.provider && Boolean(r.modelId?.trim()))));
+    if (unused) doc.model.gatewayDisabled = true;
     doc.gatewayMigratedV2 = true;
   }
   doc.memory = normalizeMemoryConfig(doc.memory);
-  if (memoryOrigins(doc.memory) === memoryOrigins(config.memory)) {
-    if (!doc.memory.routerApiKeyDisabled && !doc.memory.routerApiKey && config.memory.routerApiKey) {
-      doc.memory.routerApiKey = config.memory.routerApiKey;
-    }
-    if (!doc.memory.workerApiKeyDisabled && !doc.memory.workerApiKey && config.memory.workerApiKey) {
-      doc.memory.workerApiKey = config.memory.workerApiKey;
-    }
-  } else {
-    // A startup environment belongs to its configured service, not a persisted different origin.
-    bindMemoryFallbackOrigins(doc.memory, config.memory);
-  }
-  for (const snapshot of doc.snapshots) snapshot.previousState.memory = normalizeMemoryConfig(snapshot.previousState.memory);
+  if (memoryOrigins(doc.memory) === memoryOrigins(cfg.memory)) {
+    if (!doc.memory.routerApiKeyDisabled && !doc.memory.routerApiKey && cfg.memory.routerApiKey) doc.memory.routerApiKey = cfg.memory.routerApiKey;
+    if (!doc.memory.workerApiKeyDisabled && !doc.memory.workerApiKey && cfg.memory.workerApiKey) doc.memory.workerApiKey = cfg.memory.workerApiKey;
+  } else bindMemoryOrigins(doc.memory, cfg.memory);
+  for (const s of doc.snapshots) s.previousState.memory = normalizeMemoryConfig(s.previousState.memory);
 }
 
-export function resolveEffectiveIdentityDir(
-  doc: Readonly<KuloDurableSettings>,
-  defaultIdentityDir: string,
-): string {
+export function resolveEffectiveIdentityDir(doc: Readonly<KuloDurableSettings>, defDir: string): string {
   const custom = doc.identity.directory?.trim();
-  if (!custom) return defaultIdentityDir;
+  if (!custom) return defDir;
   const resolved = path.resolve(custom);
-  try {
-    if (fs.existsSync(resolved)) return resolved;
-  } catch {
-    // Fall through to managed fallback check
-  }
-  try {
-    if (fs.existsSync(defaultIdentityDir)) return defaultIdentityDir;
-  } catch {
-    // Keep custom path if default directory does not exist
-  }
+  try { if (fs.existsSync(resolved)) return resolved; } catch {}
+  try { if (fs.existsSync(defDir)) return defDir; } catch {}
   return resolved;
 }
 
-export function toPublicSettingsView(
-  doc: Readonly<KuloDurableSettings>,
-  defaultIdentityDir: string,
-): KuloSettingsView {
-  const normalizedModel = normalizeModelConfig(doc.model);
-  const normalizedExecutor = normalizeExecutorConfig(doc.executor);
-  const { apiKey: modelKey, ...publicModel } = normalizedModel;
-  const memory = normalizeMemoryConfig(doc.memory);
-  const { routerApiKey: _routerKey, workerApiKey: _workerKey, sharedReadApiKey: _sharedReadKey, ...publicMemory } = memory;
-
-  return {
+export function toPublicSettingsView(doc: Readonly<KuloDurableSettings>, defIdDir: string): P.KuloSettingsView {
+  const { apiKey: modelKey, ...pubModel } = normalizeModelConfig(doc.model);
+  const mem = normalizeMemoryConfig(doc.memory);
+  const { routerApiKey: _r, workerApiKey: _w, sharedReadApiKey: _s, ...pubMem } = mem;
+  return compact({
     globalRevision: doc.globalRevision,
-    ...(doc.externalClients && Object.keys(doc.externalClients).length
-      ? { externalClients: cleanJson(doc.externalClients) }
-      : {}),
+    externalClients: doc.externalClients && Object.keys(doc.externalClients).length ? PC.clonePlain(doc.externalClients) : undefined,
     blocks: {
-      presentation: {
-        revision: doc.revisions.presentation,
-        value: { ...doc.presentation },
-      },
-      executor: {
-        revision: doc.revisions.executor,
-        value: normalizedExecutor,
-      },
-      roles: {
-        revision: doc.revisions.roles,
-        value: cleanJson(doc.roles),
-      },
-      model: {
-        revision: doc.revisions.model,
-        value: cleanJson(publicModel),
-        hasApiKey: Boolean(
-          modelKey ||
-            process.env.KULO_API_KEY?.trim() ||
-            process.env.OPENAI_API_KEY?.trim(),
-        ),
-      },
-      identity: {
-        revision: doc.revisions.identity,
-        value: { directory: doc.identity.directory },
-        effectiveDirectory: resolveEffectiveIdentityDir(doc, defaultIdentityDir),
-        directoryRevision: doc.identity.directoryRevision,
-      },
+      presentation: { revision: doc.revisions.presentation, value: { ...doc.presentation } },
+      executor: { revision: doc.revisions.executor, value: normalizeExecutorConfig(doc.executor) },
+      roles: { revision: doc.revisions.roles, value: PC.clonePlain(doc.roles) },
+      model: { revision: doc.revisions.model, value: PC.clonePlain(pubModel), hasApiKey: Boolean(modelKey || process.env.KULO_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()) },
+      identity: { revision: doc.revisions.identity, value: { directory: doc.identity.directory }, effectiveDirectory: resolveEffectiveIdentityDir(doc, defIdDir), directoryRevision: doc.identity.directoryRevision },
       memory: {
-        revision: doc.revisions.memory,
-        value: cleanJson(publicMemory),
-        hasRouterApiKey: Boolean(resolveHindsightToken(memory, "router")),
-        hasWorkerApiKey: Boolean(resolveHindsightToken(memory, "worker")),
-        hasSharedReadApiKey: Boolean(resolveHindsightSharedReadToken(memory)),
+        revision: doc.revisions.memory, value: PC.clonePlain(pubMem),
+        hasRouterApiKey: Boolean(resolveHindsightToken(mem, "router")),
+        hasWorkerApiKey: Boolean(resolveHindsightToken(mem, "worker")),
+        hasSharedReadApiKey: Boolean(resolveHindsightSharedReadToken(mem)),
       },
     },
-    history: doc.snapshots
-      .slice(-20)
-      .reverse()
-      .map(({ revision, block, summary, savedAt }) => ({
-        revision,
-        block,
-        summary,
-        savedAt,
-      })),
+    history: doc.snapshots.slice(-20).reverse().map(({ revision, block, summary, savedAt }) => ({ revision, block, summary, savedAt })),
+  });
+}
+
+function updateModelBlock(doc: KuloDurableSettings, val: Record<string, unknown>): string {
+  const prev = normalizeModelConfig(doc.model);
+  const apiMode = val.apiMode !== undefined ? C.coerceCustomProviderApi(val.apiMode) : prev.apiMode;
+  if (!apiMode) err(`不支持的协议类型 "${String(val.apiMode ?? "").trim()}"。`);
+  const customProviders = val.customProviders !== undefined ? sanitizeCustomProviders(val.customProviders) : prev.customProviders ?? [];
+  const subscriptionModels = val.subscriptionModels !== undefined ? sanitizeSubscriptionModels(val.subscriptionModels) : prev.subscriptionModels;
+  const prevIds = new Set((prev.customProviders ?? []).map((p) => p.id));
+  const nextIds = new Set(customProviders.map((p) => p.id));
+  let defaultModel = String(val.defaultModel ?? prev.defaultModel).trim();
+  let defaultProvider = typeof val.defaultProvider === "string" ? val.defaultProvider.trim() : prev.defaultProvider;
+  if ((defaultProvider && prevIds.has(defaultProvider) && !nextIds.has(defaultProvider))
+    || (val.gatewayDisabled === true && val.defaultProvider !== PC.KULO_GATEWAY_PROVIDER_ID
+      && (defaultProvider === PC.KULO_GATEWAY_PROVIDER_ID || (!defaultProvider && Boolean(defaultModel))))) {
+    defaultProvider = ""; defaultModel = "";
+  }
+  const gatewayDisabled = (val.gatewayDisabled !== undefined ? Boolean(val.gatewayDisabled) : Boolean(prev.gatewayDisabled))
+    && (defaultProvider || (defaultModel ? PC.KULO_GATEWAY_PROVIDER_ID : undefined)) !== PC.KULO_GATEWAY_PROVIDER_ID;
+  const baseUrl = C.normalizeProviderBaseUrl(val.baseUrl !== undefined ? String(val.baseUrl) : prev.baseUrl || "https://api.openai.com/v1", apiMode);
+  if (!gatewayDisabled || val.baseUrl !== undefined) assertHttpUrl(baseUrl, "默认兼容网关的接口地址格式无效。");
+  const nextApiKey = val.clearApiKey === true ? undefined
+    : typeof val.apiKey === "string" && val.apiKey.trim() ? val.apiKey.trim()
+    : PC.isSameOrigin(baseUrl, prev.baseUrl) ? doc.model.apiKey : undefined;
+  const mainBrain = SR.resolveMainBrainBlockUpdate(val, prev.mainBrain, doc.externalClients);
+  const nextModel: P.ModelGatewayConfig = {
+    ...compact({
+      baseUrl, apiMode, defaultProvider, defaultModel,
+      thinkingLevel: C.parseThinking(typeof val.thinkingLevel === "string" ? val.thinkingLevel : undefined, prev.thinkingLevel),
+      mainBrain, contextWindow: PC.clampInt(val.contextWindow ?? prev.contextWindow, prev.contextWindow ?? C.DEFAULT_CONTEXT_WINDOW, 4096, 10_000_000),
+      compaction: SR.normalizeCompactionConfig(val.compaction ?? prev.compaction, prev.compaction ?? C.DEFAULT_COMPACTION_CONFIG),
+      customProviders, subscriptionModels,
+      gatewayName: val.gatewayName !== undefined ? (typeof val.gatewayName === "string" && val.gatewayName.trim() ? val.gatewayName.trim().slice(0, 80) : undefined) : prev.gatewayName,
+      gatewayModels: val.gatewayModels !== undefined ? sanitizeCustomModelList(val.gatewayModels, apiMode) : prev.gatewayModels,
+      gatewayDisabled: gatewayDisabled ? true : undefined, apiKey: nextApiKey,
+    }),
+    ...sanitizeVertex({ vertexProject: val.vertexProject ?? prev.vertexProject, vertexLocation: val.vertexLocation ?? prev.vertexLocation }, apiMode, baseUrl),
   };
+  SR.assertConversationModelSelection(nextModel, nextModel.defaultProvider, nextModel.defaultModel);
+  for (const r of Object.values(doc.roles)) {
+    if (r.external) continue;
+    SR.assertConversationModelSelection(nextModel, r.provider, r.modelId || nextModel.defaultModel);
+    if (r.escalationModel) SR.assertConversationModelSelection(nextModel, r.escalationModel.provider, r.escalationModel.modelId);
+  }
+  doc.model = nextModel;
+  const sel = SR.configuredModel(doc.model, doc.model.defaultProvider, doc.model.defaultModel);
+  if (sel?.reasoning === false || sel?.thinkingEnabled === false) doc.model.thinkingLevel = "off";
+  else if (!SR.isValidThinkingSelection(sel, doc.model.thinkingLevel)) {
+    doc.model.thinkingLevel = sel?.thinkingLevels?.find((o) => o.value === "off")?.id ?? sel?.thinkingLevels?.[0]?.id ?? "off";
+  }
+  if (SR.cleanupRemovedRoleModels(doc.roles, prev, doc.model) || SR.normalizeRoleThinkingSelections(doc.roles, doc.model)) doc.revisions.roles += 1;
+  return mainBrain ? `更新主对话模型（Antigravity/${mainBrain.modelId}）` : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
+}
+
+function updateMemoryBlock(doc: KuloDurableSettings, val: Record<string, unknown>): string {
+  const enabled = Boolean(val.enabled);
+  const endpoint = String(val.endpoint ?? C.DEFAULT_MEMORY_CONFIG.endpoint).trim() || C.DEFAULT_MEMORY_CONFIG.endpoint;
+  const endpoints = Array.isArray(val.endpoints) ? val.endpoints.map((e) => String(e).trim()).filter(Boolean).slice(0, 8) : [];
+  const banks = asRecord(val.banks) ?? {};
+  const priv = String(banks.private ?? "kulo-core").trim();
+  const shared = String(banks.shared ?? "kulo-shared").trim();
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(priv) || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(shared) || priv.toLowerCase() === shared.toLowerCase()) {
+    err("Hindsight 私有库（private）与共享库（shared）名称不能为空且必须互不相同。");
+  }
+  const prev = normalizeMemoryConfig(doc.memory);
+  const changedOrigin = memoryOrigins(prev) !== memoryOrigins({ endpoint, endpoints });
+  const next: P.HindsightMemoryConfig = compact({
+    accessMode: (val.accessMode === "scoped" || val.accessMode === "private-only" ? val.accessMode : "kulo") as P.HindsightMemoryConfig["accessMode"],
+    enabled, knowledgeGuidanceEnabled: (val.knowledgeGuidanceEnabled === undefined ? Boolean(prev.knowledgeGuidanceEnabled) : Boolean(val.knowledgeGuidanceEnabled)) ? true : undefined,
+    endpoint, endpoints, caCertPem: typeof val.caCertPem === "string" ? val.caCertPem : "",
+    routerApiKeyEnv: String(val.routerApiKeyEnv ?? prev.routerApiKeyEnv).trim(),
+    workerApiKeyEnv: String(val.workerApiKeyEnv ?? prev.workerApiKeyEnv).trim(),
+    sharedReadApiKeyEnv: String(val.sharedReadApiKeyEnv ?? prev.sharedReadApiKeyEnv ?? C.DEFAULT_MEMORY_CONFIG.sharedReadApiKeyEnv).trim(),
+    authFile: String(val.authFile ?? "").trim(), autoAttachTopLevelRouters: val.autoAttachTopLevelRouters !== false,
+    banks: { private: priv, shared },
+  });
+  for (const [kf, df, cf] of [["routerApiKey", "routerApiKeyDisabled", "clearRouterApiKey"], ["workerApiKey", "workerApiKeyDisabled", "clearWorkerApiKey"], ["sharedReadApiKey", "sharedReadApiKeyDisabled", "clearSharedReadApiKey"]] as const) {
+    const sup = typeof val[kf] === "string" ? (val[kf] as string).trim() : "";
+    if (sup && !/^[\x21-\x7e]{32,8192}$/.test(sup)) err("记忆密钥必须为 32–8192 位非空格 ASCII 字符。");
+    if (val[cf] === true) next[df] = true;
+    else if (sup) next[kf] = sup;
+    else if (changedOrigin || prev[df]) next[df] = true;
+    else if (prev[kf]) next[kf] = prev[kf];
+  }
+  const rk = resolveHindsightToken(next, "router");
+  const wk = resolveHindsightToken(next, "worker");
+  if (rk && wk && rk === wk) err("密钥与公开目录密钥必须不同。");
+  if (enabled && (!rk || (next.accessMode !== "private-only" && !wk))) {
+    err(`${changedOrigin ? "服务地址已变更，请重新填写" : "启用长期记忆前，请填写"}${next.accessMode === "private-only" ? "密钥" : "密钥和公开目录密钥"}。`);
+  }
+  const sk = resolveHindsightSharedReadToken(next);
+  if (next.accessMode === "scoped" && enabled && (!sk || sk === rk || sk === wk)) err("受限凭据模式需要独立的共享库只读密钥。");
+  doc.memory = next;
+  return `${enabled ? "启用" : "关闭"} Hindsight 长期记忆（${priv} / ${shared}）`;
 }
 
 export function applySettingsBlockUpdate(
-  doc: KuloDurableSettings,
-  block: SettingsBlockName,
-  expectedRevision: number,
-  rawValue: unknown,
-  options: {
-    externalAgents?: boolean;
-    clientModels?: Record<string, ExternalAgentModelInfo[]>;
-    clientPatches?: Record<string, Partial<ExternalClientConnection>>;
-    upsertClients?: Record<string, ExternalClientConnection>;
-    removeClientIds?: readonly string[];
-    summaryOverride?: string;
-  } = {},
+  doc: KuloDurableSettings, block: P.SettingsBlockName, expectedRev: number, rawValue: unknown,
+  opts: SR.RolesBlockUpdateOptions = {},
 ): string {
-  if (doc.revisions[block] !== expectedRevision) {
-    throw new SettingsUpdateError(
-      409,
-      `配置项 "${block}" 已被其他操作更新（期望版本 v${expectedRevision}，当前 v${doc.revisions[block]}），请刷新后重试。`,
-    );
+  if (doc.revisions[block] !== expectedRev) {
+    err(`配置项 "${block}" 已被其他操作更新（期望版本 v${expectedRev}，当前 v${doc.revisions[block]}），请刷新后重试。`, 409);
   }
-  if (!rawValue || typeof rawValue !== "object") {
-    throw new SettingsUpdateError(400, "无效的配置载荷。");
-  }
-
-  const prevSnapshot = cleanJson({
-    presentation: doc.presentation,
-    executor: doc.executor,
-    roles: doc.roles,
-    ...(doc.externalClients ? { externalClients: doc.externalClients } : {}),
-    model: doc.model,
-    identityDirectory: doc.identity.directory,
-    memory: doc.memory,
-  });
-
-  const val = rawValue as Record<string, unknown>;
+  const val = asRecord(rawValue);
+  if (!val) err("无效的配置载荷。");
+  const prevSnapshot = captureState(doc);
   let summary = "";
-
-  switch (block) {
-    case "presentation": {
-      const agentName = String(val.agentName ?? "").trim();
-      const workbenchName = String(val.workbenchName ?? "").trim();
-      const hasLanguage = Object.hasOwn(val, "language") && val.language !== undefined;
-      const language = hasLanguage ? normalizeKuloLanguage(val.language) : doc.presentation.language;
-      if (hasLanguage && !language) {
-        throw new SettingsUpdateError(400, "界面语言设置无效。");
-      }
-      if (!agentName || agentName.length > 80 || !workbenchName || workbenchName.length > 120) {
-        throw new SettingsUpdateError(400, "显示名称不能为空且长度需在限制范围内。");
-      }
-      const prevAgentName = doc.presentation.agentName;
-      const prevLanguage = doc.presentation.language;
-      doc.presentation = {
-        agentName,
-        workbenchName,
-        ...(language ? { language } : {}),
-      };
-      summary = hasLanguage && language !== prevLanguage && agentName === prevAgentName
-        ? `更新界面语言为「${language === "en" ? "English" : "中文"}」`
-        : `更新智能体名称为「${agentName}」`;
-      break;
+  if (block === "presentation") {
+    const agentName = String(val.agentName ?? "").trim();
+    const workbenchName = String(val.workbenchName ?? "").trim();
+    const hasLang = Object.hasOwn(val, "language") && val.language !== undefined;
+    const language = hasLang ? P.normalizeKuloLanguage(val.language) : doc.presentation.language;
+    if (hasLang && !language) err("界面语言设置无效。");
+    if (!agentName || agentName.length > 80 || !workbenchName || workbenchName.length > 120) {
+      err("显示名称不能为空且长度需在限制范围内。");
     }
-
-    case "executor": {
-      const result = applyExecutorBlockUpdate(doc.executor, val);
-      doc.executor = result.next;
-      if (result.trustModeChanged) {
-        doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
-      }
-      summary = result.summary;
-      break;
-    }
-
-    case "roles": {
-      summary = applyRolesBlockUpdate(doc, val, options);
-      break;
-    }
-
-    case "model": {
-      const prevModel = normalizeModelConfig(doc.model);
-      const apiMode =
-        val.apiMode !== undefined
-          ? coerceCustomProviderApi(val.apiMode)
-          : prevModel.apiMode;
-      if (!apiMode) {
-        throw new SettingsUpdateError(
-          400,
-          `不支持的协议类型 "${String(val.apiMode ?? "").trim()}"。`,
-        );
-      }
-      const customProviders =
-        val.customProviders !== undefined
-          ? sanitizeCustomProviders(val.customProviders)
-          : prevModel.customProviders ?? [];
-      const subscriptionModels = val.subscriptionModels !== undefined
-        ? sanitizeSubscriptionModels(val.subscriptionModels)
-        : prevModel.subscriptionModels;
-      const prevCustomIds = new Set((prevModel.customProviders ?? []).map((p) => p.id));
-      const nextCustomIds = new Set(customProviders.map((p) => p.id));
-
-      let defaultModel = String(val.defaultModel ?? prevModel.defaultModel).trim();
-      let defaultProvider =
-        typeof val.defaultProvider === "string"
-          ? val.defaultProvider.trim()
-          : prevModel.defaultProvider;
-      if (defaultProvider && prevCustomIds.has(defaultProvider) && !nextCustomIds.has(defaultProvider)) {
-        defaultProvider = "";
-        defaultModel = "";
-      }
-      if (
-        val.gatewayDisabled === true &&
-        val.defaultProvider !== "kulo-gateway" &&
-        (defaultProvider === "kulo-gateway" || (!defaultProvider && Boolean(defaultModel)))
-      ) {
-        defaultProvider = "";
-        defaultModel = "";
-      }
-
-      const gatewayDisabled =
-        (val.gatewayDisabled !== undefined
-          ? Boolean(val.gatewayDisabled)
-          : Boolean(prevModel.gatewayDisabled)) &&
-        (defaultProvider || (defaultModel ? "kulo-gateway" : undefined)) !== "kulo-gateway";
-
-      const rawBaseUrl = val.baseUrl !== undefined
-        ? String(val.baseUrl)
-        : prevModel.baseUrl || "https://api.openai.com/v1";
-      const baseUrl = normalizeProviderBaseUrl(rawBaseUrl, apiMode);
-      if (!gatewayDisabled || val.baseUrl !== undefined) {
-        try {
-          const parsed = new URL(baseUrl);
-          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-            throw new Error("Invalid protocol");
-          }
-        } catch {
-          throw new SettingsUpdateError(400, "默认兼容网关的接口地址格式无效。");
-        }
-      }
-      const vertex = sanitizeVertexConfig({
-        vertexProject: val.vertexProject !== undefined ? val.vertexProject : prevModel.vertexProject,
-        vertexLocation: val.vertexLocation !== undefined ? val.vertexLocation : prevModel.vertexLocation,
-      }, apiMode, baseUrl);
-      const thinkingLevel = parseThinking(
-        typeof val.thinkingLevel === "string" ? val.thinkingLevel : undefined,
-        prevModel.thinkingLevel,
-      );
-      const contextWindow = clampInt(
-        val.contextWindow ?? prevModel.contextWindow,
-        prevModel.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-        4096,
-        10_000_000,
-      );
-      const compaction = normalizeCompactionConfig(
-        val.compaction ?? prevModel.compaction,
-        prevModel.compaction ?? DEFAULT_COMPACTION_CONFIG,
-      );
-      const gatewayName =
-        val.gatewayName !== undefined
-          ? typeof val.gatewayName === "string" && val.gatewayName.trim()
-            ? val.gatewayName.trim().slice(0, 80)
-            : undefined
-          : prevModel.gatewayName;
-      const gatewayModels =
-        val.gatewayModels !== undefined
-          ? sanitizeCustomModelList(val.gatewayModels, apiMode)
-          : prevModel.gatewayModels;
-      const clearApiKey = val.clearApiKey === true;
-      const sameOrigin = (() => {
-        try {
-          return new URL(baseUrl).origin === new URL(prevModel.baseUrl).origin;
-        } catch {
-          return false;
-        }
-      })();
-      const nextApiKey = clearApiKey
-        ? undefined
-        : typeof val.apiKey === "string" && val.apiKey.trim()
-          ? val.apiKey.trim()
-          : sameOrigin
-            ? doc.model.apiKey
-            : undefined;
-
-      const mainBrain = resolveMainBrainBlockUpdate(val, prevModel.mainBrain, doc.externalClients);
-      const nextModel: ModelGatewayConfig = {
-        baseUrl,
-        apiMode,
-        ...vertex,
-        ...(defaultProvider !== undefined ? { defaultProvider } : {}),
-        defaultModel,
-        thinkingLevel,
-        ...(mainBrain ? { mainBrain } : {}),
-        contextWindow,
-        compaction,
-        customProviders,
-        ...(subscriptionModels !== undefined ? { subscriptionModels } : {}),
-        ...(gatewayName ? { gatewayName } : {}),
-        ...(gatewayModels ? { gatewayModels } : {}),
-        ...(gatewayDisabled ? { gatewayDisabled: true } : {}),
-        ...(nextApiKey ? { apiKey: nextApiKey } : {}),
-      };
-      assertConversationModelSelection(nextModel, nextModel.defaultProvider, nextModel.defaultModel);
-      for (const role of Object.values(doc.roles)) {
-        if (role.external) continue;
-        assertConversationModelSelection(nextModel, role.provider, role.modelId || nextModel.defaultModel);
-        if (role.escalationModel) {
-          assertConversationModelSelection(nextModel, role.escalationModel.provider, role.escalationModel.modelId);
-        }
-      }
-      doc.model = nextModel;
-      const selected = configuredModel(doc.model, doc.model.defaultProvider, doc.model.defaultModel);
-      if (selected?.reasoning === false || selected?.thinkingEnabled === false) {
-        doc.model.thinkingLevel = "off";
-      } else if (!isValidThinkingSelection(selected, doc.model.thinkingLevel)) {
-        doc.model.thinkingLevel = selected?.thinkingLevels?.find((option) => option.value === "off")?.id ??
-          selected?.thinkingLevels?.[0]?.id ?? "off";
-      }
-      const rolesCleaned = cleanupRemovedRoleModels(doc.roles, prevModel, doc.model);
-      const rolesThinkingNormalized = normalizeRoleThinkingSelections(doc.roles, doc.model);
-      if (rolesCleaned || rolesThinkingNormalized) doc.revisions.roles += 1;
-      summary = mainBrain
-        ? `更新主对话模型（Antigravity/${mainBrain.modelId}）`
-        : `更新模型配置（${defaultProvider ? `${defaultProvider}/` : ""}${defaultModel || "未选择模型"}）`;
-      break;
-    }
-
-    case "identity": {
-      const directory = String(val.directory ?? "").trim();
-      if (directory && (!path.isAbsolute(directory) || directory.includes("\0"))) {
-        throw new SettingsUpdateError(400, "身份自定义目录必须为绝对路径（留空则使用默认目录）。");
-      }
-      if (directory !== doc.identity.directory) {
-        doc.identity.directory = directory;
-        doc.identity.directoryRevision += 1;
-      }
-      summary = directory ? "切换自定义身份目录" : "恢复默认身份目录";
-      break;
-    }
-
-    case "memory": {
-      const enabled = Boolean(val.enabled);
-      const endpoint = String(val.endpoint ?? "http://127.0.0.1:8888").trim() || "http://127.0.0.1:8888";
-      const endpoints = Array.isArray(val.endpoints)
-        ? val.endpoints.map((e) => String(e).trim()).filter(Boolean).slice(0, 8)
-        : [];
-      const banksObj = (val.banks ?? {}) as Record<string, unknown>;
-      const priv = String(banksObj.private ?? "kulo-core").trim();
-      const shared = String(banksObj.shared ?? "kulo-shared").trim();
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(priv) ||
-          !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(shared) ||
-          priv.toLowerCase() === shared.toLowerCase()) {
-        throw new SettingsUpdateError(
-          400,
-          "Hindsight 私有库（private）与共享库（shared）名称不能为空且必须互不相同。",
-        );
-      }
-      const previous = normalizeMemoryConfig(doc.memory);
-      const changedOrigin = memoryOrigins(previous) !== memoryOrigins({ endpoint, endpoints });
-      const knowledgeGuidanceEnabled =
-        val.knowledgeGuidanceEnabled === undefined
-          ? Boolean(previous.knowledgeGuidanceEnabled)
-          : Boolean(val.knowledgeGuidanceEnabled);
-      const next: HindsightMemoryConfig = {
-        accessMode: val.accessMode === "scoped" || val.accessMode === "private-only" ? val.accessMode : "kulo",
-        enabled,
-        ...(knowledgeGuidanceEnabled ? { knowledgeGuidanceEnabled: true } : {}),
-        endpoint,
-        endpoints,
-        caCertPem: typeof val.caCertPem === "string" ? val.caCertPem : "",
-        routerApiKeyEnv: String(val.routerApiKeyEnv ?? previous.routerApiKeyEnv).trim(),
-        workerApiKeyEnv: String(val.workerApiKeyEnv ?? previous.workerApiKeyEnv).trim(),
-        sharedReadApiKeyEnv: String(val.sharedReadApiKeyEnv ?? previous.sharedReadApiKeyEnv ?? "KULO_HINDSIGHT_SHARED_READ_API_KEY").trim(),
-        authFile: String(val.authFile ?? "").trim(),
-        autoAttachTopLevelRouters: val.autoAttachTopLevelRouters !== false,
-        banks: { private: priv, shared },
-      };
-      for (const role of ["router", "worker", "sharedRead"] as const) {
-        const keyField = role === "router" ? "routerApiKey" : role === "worker" ? "workerApiKey" : "sharedReadApiKey";
-        const disabledField = role === "router" ? "routerApiKeyDisabled" : role === "worker" ? "workerApiKeyDisabled" : "sharedReadApiKeyDisabled";
-        const clearField = role === "router" ? "clearRouterApiKey" : role === "worker" ? "clearWorkerApiKey" : "clearSharedReadApiKey";
-        const supplied = typeof val[keyField] === "string" ? val[keyField].trim() : "";
-        if (supplied && !/^[\x21-\x7e]{32,8192}$/.test(supplied)) {
-          throw new SettingsUpdateError(400, "记忆密钥必须为 32–8192 位非空格 ASCII 字符。");
-        }
-        if (val[clearField] === true) {
-          next[disabledField] = true;
-        } else if (supplied) {
-          next[keyField] = supplied;
-        } else if (changedOrigin || previous[disabledField]) {
-          next[disabledField] = true;
-        } else if (previous[keyField]) {
-          next[keyField] = previous[keyField];
-        }
-      }
-      const routerKey = resolveHindsightToken(next, "router");
-      const workerKey = resolveHindsightToken(next, "worker");
-      if (routerKey && workerKey && routerKey === workerKey) {
-        throw new SettingsUpdateError(400, "密钥与公开目录密钥必须不同。");
-      }
-      if (enabled && (!routerKey || next.accessMode !== "private-only" && !workerKey)) {
-        const message = next.accessMode === "private-only"
-          ? changedOrigin ? "服务地址已变更，请重新填写密钥。" : "启用长期记忆前，请填写密钥。"
-          : changedOrigin ? "服务地址已变更，请重新填写密钥和公开目录密钥。" : "启用长期记忆前，请填写密钥和公开目录密钥。";
-        throw new SettingsUpdateError(400, message);
-      }
-      const sharedReadKey = resolveHindsightSharedReadToken(next);
-      if (next.accessMode === "scoped" && enabled && (!sharedReadKey || sharedReadKey === routerKey || sharedReadKey === workerKey)) {
-        throw new SettingsUpdateError(400, "受限凭据模式需要独立的共享库只读密钥。");
-      }
-      doc.memory = next;
-      summary = `${enabled ? "启用" : "关闭"} Hindsight 长期记忆（${priv} / ${shared}）`;
-      break;
-    }
-  }
-
+    const prevName = doc.presentation.agentName;
+    const prevLang = doc.presentation.language;
+    doc.presentation = compact({ agentName, workbenchName, language });
+    summary = hasLang && language !== prevLang && agentName === prevName
+      ? `更新界面语言为「${language === "en" ? "English" : "中文"}」`
+      : `更新智能体名称为「${agentName}」`;
+  } else if (block === "executor") {
+    const res = applyExecutorBlockUpdate(doc.executor, val);
+    doc.executor = res.next;
+    if (res.trustModeChanged) doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
+    summary = res.summary;
+  } else if (block === "roles") summary = SR.applyRolesBlockUpdate(doc, val, opts);
+  else if (block === "model") summary = updateModelBlock(doc, val);
+  else if (block === "identity") {
+    const dir = String(val.directory ?? "").trim();
+    if (dir && (!path.isAbsolute(dir) || dir.includes("\0"))) err("身份自定义目录必须为绝对路径（留空则使用默认目录）。");
+    if (dir !== doc.identity.directory) { doc.identity.directory = dir; doc.identity.directoryRevision += 1; }
+    summary = dir ? "切换自定义身份目录" : "恢复默认身份目录";
+  } else if (block === "memory") summary = updateMemoryBlock(doc, val);
   doc.globalRevision += 1;
   doc.revisions[block] += 1;
-  rememberSettingsSnapshot(doc, {
-    revision: doc.globalRevision,
-    block,
-    summary,
-    savedAt: Date.now(),
-    previousState: prevSnapshot,
-  });
+  rememberSnapshot(doc, { revision: doc.globalRevision, block, summary, savedAt: Date.now(), previousState: prevSnapshot });
   return summary;
 }
 
 export function rollbackSettingsToSnapshot(
-  doc: KuloDurableSettings,
-  targetSnapshotRevision: number,
-  expectedGlobalRevision: number,
-  runtimeMemory?: HindsightMemoryConfig,
-  options?: { allowTrustModeChange?: boolean },
+  doc: KuloDurableSettings, targetRev: number, expectedGlobalRev: number,
+  runtimeMemory?: P.HindsightMemoryConfig, opts?: { allowTrustModeChange?: boolean },
 ): string {
-  if (doc.globalRevision !== expectedGlobalRevision) {
-    throw new SettingsUpdateError(409, "配置在撤销前已发生变动，请刷新后重试。");
-  }
-  const snap = doc.snapshots.find((s) => s.revision === targetSnapshotRevision);
-  if (!snap) {
-    throw new SettingsUpdateError(400, `未找到版本 v${targetSnapshotRevision} 的历史快照。`);
-  }
-
-  const rolledExecutor = resolveRollbackExecutorConfig(cleanJson(snap.previousState.executor), doc.executor);
-  if (options?.allowTrustModeChange === false && rolledExecutor.trustModeChanged) {
-    throw new SettingsUpdateError(403, "仅主人设备控制台可执行变更执行权限的历史回滚。");
-  }
-
-  const prevSnapshot = cleanJson({
-    presentation: doc.presentation,
-    executor: doc.executor,
-    roles: doc.roles,
-    ...(doc.externalClients ? { externalClients: doc.externalClients } : {}),
-    model: doc.model,
-    identityDirectory: doc.identity.directory,
-    memory: doc.memory,
-  });
-
-  doc.presentation = cleanJson(snap.previousState.presentation);
-  doc.executor = rolledExecutor.next;
-  if (rolledExecutor.trustModeChanged) {
-    doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
-  }
-  doc.roles = cleanJson(snap.previousState.roles);
-  doc.externalClients = snap.previousState.externalClients ? cleanJson(snap.previousState.externalClients) : undefined;
-  doc.model = normalizeModelConfig(cleanJson(snap.previousState.model));
-  const nextIdentityDirectory = snap.previousState.identityDirectory ?? "";
-  if (doc.identity.directory !== nextIdentityDirectory) {
-    doc.identity.directory = nextIdentityDirectory;
-    doc.identity.directoryRevision += 1;
-  }
+  if (doc.globalRevision !== expectedGlobalRev) err("配置在撤销前已发生变动，请刷新后重试。", 409);
+  const snap = doc.snapshots.find((s) => s.revision === targetRev);
+  if (!snap) err(`未找到版本 v${targetRev} 的历史快照。`);
+  const rolled = resolveRollbackExecutorConfig(PC.clonePlain(snap.previousState.executor), doc.executor);
+  if (opts?.allowTrustModeChange === false && rolled.trustModeChanged) err("仅主人设备控制台可执行变更执行权限的历史回滚。", 403);
+  const prevSnapshot = captureState(doc);
+  doc.presentation = PC.clonePlain(snap.previousState.presentation);
+  doc.executor = rolled.next;
+  if (rolled.trustModeChanged) doc.executionTrustModeRevision = (doc.executionTrustModeRevision ?? 1) + 1;
+  doc.roles = PC.clonePlain(snap.previousState.roles);
+  doc.externalClients = snap.previousState.externalClients ? PC.clonePlain(snap.previousState.externalClients) : undefined;
+  doc.model = normalizeModelConfig(PC.clonePlain(snap.previousState.model));
+  const nextDir = snap.previousState.identityDirectory ?? "";
+  if (doc.identity.directory !== nextDir) { doc.identity.directory = nextDir; doc.identity.directoryRevision += 1; }
   doc.memory = normalizeMemoryConfig(snap.previousState.memory);
-  if (runtimeMemory) bindMemoryFallbackOrigins(doc.memory, runtimeMemory);
-
+  if (runtimeMemory) bindMemoryOrigins(doc.memory, runtimeMemory);
   doc.globalRevision += 1;
-  for (const k of Object.keys(doc.revisions) as SettingsBlockName[]) {
-    doc.revisions[k] += 1;
-  }
-
-  const summary = `撤销配置变更至 v${targetSnapshotRevision} 之前的状态`;
-  rememberSettingsSnapshot(doc, {
-    revision: doc.globalRevision,
-    block: snap.block,
-    summary,
-    savedAt: Date.now(),
-    previousState: prevSnapshot,
-  });
+  for (const k of Object.keys(doc.revisions) as P.SettingsBlockName[]) doc.revisions[k] += 1;
+  const summary = `撤销配置变更至 v${targetRev} 之前的状态`;
+  rememberSnapshot(doc, { revision: doc.globalRevision, block: snap.block, summary, savedAt: Date.now(), previousState: prevSnapshot });
   return summary;
 }

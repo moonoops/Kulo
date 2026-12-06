@@ -1,2089 +1,710 @@
-import { BACKGROUND_CONTEXT, withCancel, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  AgentDoc, defineExtension, defineTool, section, UserEntry, ToolResultEntry, AssistantEntry,
-  type Conversation, type ConversationId,
-  type Harness, type JsonObject, type ConversationView, type EntryRecord, type ToolRegistration,
+  AgentDoc, defineExtension, defineTool, section,
+  type Conversation, type ConversationId, type Harness, type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { attachSettingsConversationObservation, type SettingsConversationObservation } from "./settings-assistant-observation.js";
-import { arr, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { UserMessage } from "@earendil-works/pi-ai";
-import type {
-  BuiltinThinkingEffort, CustomModelConfig, CustomProviderApi, EnvNodeDescriptor, ModelCalibrationProviderUpdate,
-  KuloSettingsView, ProviderCatalogItem, ResolveModelMetadataRequest, ResolveModelMetadataResponse, SettingsBlockName,
-  SettingsAssistantAction, SettingsAssistantContext, SettingsAssistantDecision,
-  SettingsAssistantModule, SettingsAssistantSnapshot, SettingsAssistantConversation,
-  ConnectionDescribeRequest, ConnectionPrepareRequest,
-  TicketCardView, ChatAttachment, AppearanceCustomization, TopicSummary,
-} from "@kulo/protocol";
-import { DEFAULT_APPEARANCE_CUSTOMIZATION, isConversationModel, redactSensitiveText, validateAppearanceCustomization } from "@kulo/protocol";
-import type { KuloConnections } from "./connections.js";
-import { isNonPublicMcpUrl } from "./mcp-presets.js";
-import { validateConfigurationModel, type LocalModelRegisterRequest, type LocalModelRegisterResult } from "./model-configuration.js";
-import { supportsNativeWebSearch } from "./model-native-tools.js";
-import { KuloSettingsDoc, applySettingsBlockUpdate, sanitizeCustomModelList, type KuloDurableSettings } from "./settings.js";
-import { KuloStateDoc, isActiveRootConversation, isLegacyInternalUserEntry, isOrchestratorConversation, type TopicTitleJob } from "./state.js";
-import { KuloUserEntry } from "./ui-cards.js";
-import { completedTopicTitle, createTopicTitleJob, parseTopicTitle, retryFailedTopicTitle, titleGenerationFailure } from "./topic-titles.js";
-import { SETTINGS_TITLE_INSTRUCTIONS, buildSettingsAssistantPrompt } from "./prompts.js";
+import { arr, obj, opt, str } from "@earendil-works/pi-schema";
+import * as P from "@kulo/protocol";
+import { SerialQueue } from "./core/json-store.js";
+import { jsonToolResult, optEnum, optNum, optStr, toolObj } from "./core/tool-helpers.js";
+import { compact } from "./core/validation.js";
+import type { LocalModelRegisterRequest } from "./model-configuration.js";
+import { buildSettingsAssistantPrompt } from "./prompts.js";
+import { clonePlain as cp } from "./provider-connections.js";
 import { SETTINGS_ASSISTANT_MAX_TURNS } from "./run-health-policy.js";
-import { SettingsAssistantDoc, isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted, parseSettingsTopicConversationId, settingsTopicId, type DeviceAssistantOperation,
-  type SettingsAssistantState,
-  type SettingsSessionCommand as SessionCommand,
-  type SettingsTitleJob,
-  type StoredSettingsAction as StoredAction,
-  type StoredSettingsConversation as StoredConversation,
-  type WorkspaceOperation,
-  type WorkspaceUndoBefore,
-  type WorkspaceUndoOperation,
-  type WorkspaceUndoSupport,
+import * as SA from "./settings-assistant-actions.js";
+import * as SC from "./settings-assistant-calibration.js";
+import * as CX from "./settings-client-context.js";
+import {
+  isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted,
+  parseSettingsTopicConversationId, SettingsAssistantDoc, settingsTopicId,
+  type DeviceAssistantOperation, type SettingsAssistantState, type SettingsSessionCommand as SessionCommand,
+  type StoredSettingsAction as StoredAction, type WorkspaceOperation, type WorkspaceUndoBefore,
+  type WorkspaceUndoOperation, type WorkspaceUndoSupport,
 } from "./settings-doc.js";
-import type { DeviceAssistantHost, DeviceJoinStaging, HubDeviceController } from "./tools-devices.js";
-import { buildSettingsUserEntry, formatSettingsPromptContext, resolveSettingsDeviceContext, validateSettingsContextInput } from "./settings-client-context.js";
-import { describeModelCalibrationDiff, parseModelCalibrationUpdates } from "./settings-assistant-calibration.js";
-import type { PreparedDeviceRoleChange } from "@kulo/env";
+import { applySettingsBlockUpdate, KuloSettingsDoc, type KuloDurableSettings } from "./settings.js";
+import { isActiveRootConversation, isOrchestratorConversation, KuloStateDoc } from "./state.js";
+import type { DeviceAssistantHost, HubDeviceController } from "./tools-devices.js";
 
 export {
-  SettingsAssistantDoc,
-  isActiveSettingsConversation,
-  isMainOrchestratorConversation,
-  isSettingsTopicDeleted,
-  parseSettingsTopicConversationId,
-  settingsTopicId,
-  type DeviceAssistantOperation,
-  type SettingsAssistantState,
-  type WorkspaceOperation,
-  type WorkspaceUndoBefore,
-  type WorkspaceUndoOperation,
-  type WorkspaceUndoSupport,
+  isActiveSettingsConversation, isMainOrchestratorConversation, isSettingsTopicDeleted,
+  parseSettingsTopicConversationId, SettingsAssistantDoc, settingsTopicId,
+  type DeviceAssistantOperation, type SettingsAssistantState, type WorkspaceOperation,
+  type WorkspaceUndoBefore, type WorkspaceUndoOperation, type WorkspaceUndoSupport,
 };
+export const validateSettingsAssistantContext = CX.validateSettingsContextInput;
 
-const BLOCK_MODULE: Record<SettingsBlockName, SettingsAssistantModule> = {
-  model: "models", executor: "workers", roles: "workers", presentation: "identity",
-  memory: "identity", identity: "identity",
-};
-const FIELDS: Partial<Record<SettingsBlockName, readonly string[]>> = {
-  model: ["defaultProvider", "defaultModel", "thinkingLevel"],
-  executor: ["maxConcurrentWorkers", "maxSubagentsPerTicket", "watchdogMinutes", "paused", "completedTaskDisplayHours", "autoArchiveEnabled", "autoArchiveDays"],
-  presentation: ["agentName"],
-};
-const FIELD_LABELS: Record<string, string> = {
-  defaultProvider: "默认供应商", defaultModel: "默认模型", thinkingLevel: "思考强度",
-  maxConcurrentWorkers: "并发上限", maxSubagentsPerTicket: "子智能体上限", watchdogMinutes: "巡检超时", paused: "暂停新任务",
-  completedTaskDisplayHours: "已完成任务显示时长",
-  autoArchiveEnabled: "自动归档", autoArchiveDays: "未活动天数",
-  agentName: "智能体名称", enabled: "启用", label: "名称", whenToUse: "适用任务", prompt: "角色指令",
-  readOnly: "只读", allowSubagents: "允许子智能体", provider: "供应商", modelId: "模型",
-};
-function displayValue(value: unknown, name?: string): string {
-  if (name === "completedTaskDisplayHours") return value === null ? "一直显示" : String(value === undefined ? 3 : value) + " 小时";
-  if (name === "autoArchiveDays") return String(value === undefined ? 7 : value) + " 天";
-  return value == null || value === "" ? "未设置" : typeof value === "boolean" ? value ? "开启" : "关闭" : String(value);
-}
-
-function publicConnectionArguments(args: object, allowed: readonly string[]): void {
-  if (Object.keys(args).some((key) => !allowed.includes(key))) throw new Error("连接工具不接收凭据明文或未定义字段。");
-}
-
-// Durable transaction values are draft proxies, so clone their JSON representation.
-function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T; }
-function same(left: unknown, right: unknown): boolean { return JSON.stringify(left) === JSON.stringify(right); }
-function topicId(conversationId: number | null | undefined): string | null { return conversationId == null ? null : `settings-${conversationId}`; }
-function parseTopicId(value: unknown, nullable = true): number | null {
-  if (value === null && nullable) return null;
-  if (typeof value !== "string" || !/^settings-[1-9]\d*$/.test(value)) throw new Error("无效的设置对话标识。");
-  const id = Number(value.slice("settings-".length));
-  if (!Number.isSafeInteger(id)) throw new Error("无效的设置对话标识。");
-  return id;
-}
-function assertExpected(state: Readonly<SettingsAssistantState> | undefined, expectedTopicId: string | null): void {
-  parseTopicId(expectedTopicId);
-  if (topicId(state?.conversationId) !== expectedTopicId) throw new Error("设置对话已更新，请重试当前操作。");
-}
-function saveConversation(state: SettingsAssistantState, view: SettingsAssistantConversation): StoredConversation {
-  return {
-    view: clone(view), actions: clone(state.actions), turnContext: clone(state.turnContext),
-    observedRevisions: clone(state.observedRevisions),
-    ...(state.observedWorkspace ? { observedWorkspace: clone(state.observedWorkspace) } : {}),
-  };
-}
-function conversationTitle(text: string, redact: (text: string) => string): string {
-  // Import receipts are appended on a separate line; truncating them changes redaction semantics.
-  const firstLine = redact(text).trim().split(/\r?\n/, 1)[0] ?? "";
-  return redact(firstLine.replace(/\s+/g, " ").slice(0, 80));
-}
-function historicAction(value: unknown, redact: (text: string) => string): StoredAction | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return;
-  const candidate = "action" in value ? value.action : value;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return;
-  const record = candidate as Record<string, unknown>;
-  if (typeof record.id !== "string" || typeof record.title !== "string" ||
-    !["settings", "appearance", "appearance-customization", "navigate"].includes(String(record.kind)) ||
-    !["pending", "submitted", "applied", "rejected", "undone", "failed"].includes(String(record.status)) ||
-    !Array.isArray(record.changes) || record.changes.some((change) => typeof change !== "string")) return;
-  // Tool receipts establish what was returned then, not a later confirmation or undo.
-  return { view: {
-    id: record.id, title: redact(record.title), kind: record.kind as SettingsAssistantAction["kind"],
-    status: record.status as SettingsAssistantAction["status"], changes: record.changes.map((change) => redact(change as string)),
-    canUndo: false, requiresConfirmation: false, historical: true,
-    ...(typeof record.description === "string" ? { description: redact(record.description) } : {}),
-    ...(record.kind === "appearance-customization" && record.customization ? { customization: validateAppearanceCustomization(record.customization) } : {}),
-  } };
-}
-function field(object: unknown, key: string): unknown {
-  return key.split(".").reduce<unknown>((current, part) => current && typeof current === "object" ? (current as Record<string, unknown>)[part] : undefined, object);
-}
-function assignField(object: Record<string, unknown>, key: string, value: unknown): void {
-  const parts = key.split(".");
-  let target = object;
-  for (const part of parts.slice(0, -1)) {
-    const next = target[part];
-    if (!next || typeof next !== "object" || Array.isArray(next)) throw new Error("设置字段不存在。");
-    target = next as Record<string, unknown>;
-  }
-  if (value === undefined) delete target[parts.at(-1)!];
-  else target[parts.at(-1)!] = clone(value);
-}
-
-export const validateSettingsAssistantContext = validateSettingsContextInput;
-
-interface AssistantHost {
-  harness: Harness;
-  extension: ReturnType<typeof createSettingsAssistantExtension>;
-  globalExtension?: ReturnType<typeof defineExtension>;
-  agent: () => { model: { provider: string; modelId: string }; thinkingLevel: BuiltinThinkingEffort };
-  tools?: (context?: SettingsAssistantContext, extensions?: readonly ReturnType<typeof defineExtension>[]) => readonly ToolRegistration[] | null;
-  preloadedToolNames?: (context?: SettingsAssistantContext) => readonly string[];
-  settingsTierExtension?: ReturnType<typeof defineExtension>;
-  settings: () => KuloSettingsView;
-  providers: () => Promise<ProviderCatalogItem[]>;
-  envs: () => EnvNodeDescriptor[];
-  display: (view: ConversationView, conversationId?: number) => Pick<SettingsAssistantSnapshot, "messages" | "live">;
-  hydrateConversation?: (conversationId: number) => Promise<void>;
-  applied: (settings: KuloDurableSettings) => Promise<void>;
-  removeProviderAuth: (providerId: string) => Promise<void>;
-  emit: (snapshot: SettingsAssistantSnapshot) => void;
-  cwd?: string;
-  orchestratorExtensions?: ReturnType<typeof defineExtension>[];
-  capabilityExtensions?: ReturnType<typeof defineExtension>[];
-  memoryExtensions?: ReturnType<typeof defineExtension>[];
-  appearanceExtensions?: ReturnType<typeof defineExtension>[];
-  modelExtensions?: ReturnType<typeof defineExtension>[];
-  agentConfigurationExtensions?: ReturnType<typeof defineExtension>[];
-  deviceExtensions?: ReturnType<typeof defineExtension>[];
-  securityExtensions?: ReturnType<typeof defineExtension>[];
-  customizationExtensions?: ReturnType<typeof defineExtension>[];
-  processText?: (content: string, requestId?: string) => Promise<{ text: string }>;
-  prepareInput: (content: string, attachments: ChatAttachment[], principalId: string) => { content: UserMessage["content"]; attachments: ChatAttachment[] };
-  bindAttachments: (attachments: ChatAttachment[], conversationId: number, principalId: string) => void;
-  connections?: KuloConnections;
-  workspaceRead?: (clientId: string) => Promise<unknown>;
-  extensionsRead?: (clientId?: string) => Promise<unknown>;
-  scheduledTasks?: () => Promise<TicketCardView[]>;
-  applyWorkspaceOperation?: (operation: WorkspaceOperation) => Promise<unknown>;
-  deviceController?: () => HubDeviceController | undefined;
-  joinStaging?: DeviceJoinStaging;
-  hasRunningLocalTasks?: () => Promise<boolean>;
-  resolveModelMetadata?: (req: ResolveModelMetadataRequest) => Promise<ResolveModelMetadataResponse>;
-  refreshModelMetadata?: (force?: boolean) => Promise<{ updated: boolean; fromCache: boolean; source: string; fetchedAt?: number; error?: string }>;
-  isOfficialNativeSearchAllowed?: (providerId: string) => boolean;
-  registerLocalModel?: (input: LocalModelRegisterRequest, signal?: AbortSignal) => Promise<LocalModelRegisterResult>;
-}
+const MODULE_TOOL_POOL = new Set([
+  "kulo_settings_update", "kulo_settings_remove_connection", "kulo_identity_read", "kulo_identity_propose",
+  "kulo_relationship_update", "kulo_settings_appearance", "kulo_connections", "kulo_connection_describe",
+  "kulo_connection_prepare", "kulo_assistant_read", "kulo_assistant_configure", "kulo_spark_mail",
+  "kulo_home_assistant", "kulo_lark_bridge", "kulo_status", "kulo_stop", "web_fetch",
+]);
+const topicId = (id: number | null | undefined) => (id == null ? null : settingsTopicId(id));
+type Tx = Parameters<Parameters<Harness["commit"]>[0]>[0];
 
 export class SettingsAssistant implements DeviceAssistantHost {
-  readonly #host: AssistantHost;
-  readonly #contexts = new Map<string, SettingsAssistantContext>();
-  readonly #clientLocalDisplay = new Map<string, boolean>();
-  readonly #clientPrincipals = new Map<string, string>();
+  readonly #h: CX.SettingsAssistantHost;
+  readonly #ctx = new Map<string, P.SettingsAssistantContext>();
+  readonly #localDisp = new Map<string, boolean>();
+  readonly #principals = new Map<string, string>();
   readonly #topicClients = new Map<string, string>();
-  #conversation: Conversation | null = null;
-  #observation: SettingsConversationObservation | null = null;
-  #emitSeq = 0; #lastEmittedSeq = 0;
+  readonly #q = new SerialQueue();
+  readonly #titles: CX.SettingsTitleRunner;
+  #conv: Conversation | null = null;
+  #obs: CX.SettingsConversationObservation | null = null;
+  #emitSeq = 0; #lastEmit = 0;
   #restore: Promise<Conversation | null> | null = null;
-  #queue: Promise<unknown> = Promise.resolve();
-  readonly #titleWork = new Map<number, Promise<void>>();
-  readonly #titleStops = new Map<number, Promise<void>>();
-  readonly #titleCancels = new Map<number, ReturnType<typeof withCancel>>();
-  readonly #finishedTitles = new Set<number>();
-  readonly #titleLifetime = withCancel(BACKGROUND_CONTEXT);
-  #started = false;
   #closed = false;
 
-  constructor(host: AssistantHost) { this.#host = host; }
-
-  #redact(text: string): string { return this.#host.connections?.redact(text) ?? redactSensitiveText(text); }
-
-  #titleText(text: string, limit: number): string {
-    const safe = this.#redact(text)
-      .replace(/\n\[(?:连接|信息)已安全保存：[^\r\n]*\]$/u, "")
-      .replace(/\n\[设备接入配对已安全暂存：[^\r\n]*\]$/u, "")
-      .replace(/\n\[Device join staged:[^\r\n]*\]$/u, "");
-    return this.#redact(Array.from(safe).slice(0, limit).join(""));
+  constructor(host: CX.SettingsAssistantHost) {
+    this.#h = host;
+    this.#titles = new CX.SettingsTitleRunner(host, (t) => this.#redact(t), () => this.#emit());
   }
 
-  #titleJob(text: string, attachmentNames: string[], fallbackTitle: string): SettingsTitleJob {
-    const userText = this.#titleText(text, 4000);
-    const names = attachmentNames.slice(0, 20).map((name) => this.#titleText(name, 240));
-    const job = createTopicTitleJob(userText, names, fallbackTitle);
-    return job ? { ...job, userText: this.#titleText(job.userText, 4000), attachmentNames: job.attachmentNames.map((name) => this.#titleText(name, 240)) }
-      : { status: "skipped", fallbackTitle, userText, attachmentNames: names };
+  #redact(text: string) { return this.#h.connections?.redact(text) ?? P.redactSensitiveText(text); }
+  #snap(ctx: Context = BACKGROUND_CONTEXT) { return this.#h.harness.snapshot(SettingsAssistantDoc, ctx); }
+  #commitDoc<T>(fn: (s: SettingsAssistantState, tx: Tx) => T | Promise<T>) {
+    return this.#h.harness.commit(async (tx) => fn(await tx.doc(SettingsAssistantDoc), tx), BACKGROUND_CONTEXT);
   }
-
-  #titleFallback(text: string): string {
-    return this.#redact(Array.from(conversationTitle(text, (value) => this.#redact(value))).slice(0, 24).join(""));
-  }
-
-  async start(): Promise<void> {
-    this.#started = true;
-    await this.#host.harness.commit(async (tx) => {
-      const state = await tx.doc(SettingsAssistantDoc);
-      for (const [id, job] of Object.entries(state.titleJobs ?? {})) {
-        const session = state.conversations?.[id];
-        if (session && !state.deletedConversationIds?.includes(Number(id)) && session.view.title === job.fallbackTitle) retryFailedTopicTitle(job);
-      }
-    }, BACKGROUND_CONTEXT);
-    const state = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    for (const [id, job] of Object.entries(state?.titleJobs ?? {})) {
-      if (job.status !== "pending") this.#finishedTitles.add(Number(id));
-      else this.#queueTitle(Number(id));
-    }
-    if (state?.conversationId != null && state.titleJobs?.[String(state.conversationId)]?.status === "pending") {
-      await this.#ensureHistory();
-      await this.#ensureConversation(false);
-      this.#observeTitle(await this.#snapshot());
-    }
-  }
-
-  #titleEligible(state: Readonly<SettingsAssistantState> | undefined, id: number): boolean {
-    const session = state?.conversations?.[String(id)];
-    const job = state?.titleJobs?.[String(id)];
-    return Boolean(session && !state?.deletedConversationIds?.includes(id) && job?.status === "pending" && session.view.title === job.fallbackTitle);
-  }
-
-  #observeTitle(snapshot: SettingsAssistantSnapshot): void {
-    if (!this.#started || this.#closed || snapshot.topicId === null || snapshot.live.busy || snapshot.live.runFailure) return;
-    if (!snapshot.messages.some((message) => message.role === "assistant" && message.text.trim())) return;
-    this.#queueTitle(Number(snapshot.topicId.slice("settings-".length)));
-  }
-
-  #queueTitle(id: number): void {
-    if (!this.#started || this.#closed || this.#finishedTitles.has(id) || this.#titleWork.has(id)) return;
-    const lifetime = withCancel(this.#titleLifetime.context);
-    this.#titleCancels.set(id, lifetime);
-    const work = this.#generateTitle(id, lifetime.context).catch(async (error: unknown) => {
-      if (this.#closed || lifetime.context.abortSignal?.aborted) return;
-      const failure = titleGenerationFailure(error);
-      await this.#finishTitle(id, "failed", undefined, failure);
-      console.warn("[KuloSettingsTitle]", id, failure.code, failure.message);
-    }).catch((error: unknown) => {
-      if (!this.#closed) console.error("[KuloSettingsTitle] Could not persist generation outcome", id, error instanceof Error ? error.name : "error");
-    }).finally(() => { this.#titleWork.delete(id); this.#titleCancels.delete(id); });
-    this.#titleWork.set(id, work);
-  }
-
-  #stopTitleConversation(id: number): void {
-    if (this.#titleStops.has(id) || this.#closed) return;
-    const context = this.#titleLifetime.context;
-    const stopped = (async () => {
-      const conversation = await this.#host.harness.conversation(id as ConversationId, context);
-      if (conversation) await conversation.abort(context, { background: true });
-    })().catch((error: unknown) => {
-      if (!this.#closed && !context.abortSignal?.aborted) console.error("[KuloSettingsTitle] Could not stop deleted title", id, error instanceof Error ? error.name : "error");
-    }).finally(() => this.#titleStops.delete(id));
-    this.#titleStops.set(id, stopped);
-  }
-
-  async #firstExchange(id: number, context: Context): Promise<{ userText: string; attachmentNames: string[]; assistantText?: string; complete: boolean }> {
-    const conversation = await this.#host.harness.conversation(id as ConversationId, context);
-    if (!conversation) throw new Error("设置历史对话不存在。");
-    let userText = "";
-    let attachmentNames: string[] = [];
-    let foundUser = false;
-    const replies: string[] = [];
-    let cursor: Parameters<Conversation["entries"]>[2];
-    do {
-      const page = await conversation.entries({ order: "ascending" }, 200, cursor, context);
-      for (const entry of page.items) {
-        if (!foundUser && entry.kind === "kulo.user" && entry.data && typeof entry.data === "object" && !Array.isArray(entry.data) && Array.isArray(entry.data.attachments)) {
-          attachmentNames = entry.data.attachments.flatMap((item) => item && typeof item === "object" && !Array.isArray(item) && typeof item.name === "string" ? [item.name] : []);
-        }
-        if ((UserEntry.is(entry) && !isLegacyInternalUserEntry(entry)) || KuloUserEntry.is(entry)) {
-          if (foundUser) return { userText, attachmentNames, complete: true };
-          const message = entry.model?.[0];
-          if (message?.role !== "user") continue;
-          foundUser = true;
-          userText = typeof message.content === "string" ? message.content : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-        } else if (foundUser && AssistantEntry.is(entry)) {
-          const message = entry.model?.[0];
-          if (message?.role !== "assistant") continue;
-          if (message.stopReason === "error" || message.stopReason === "aborted") return { userText, attachmentNames, complete: true };
-          const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
-          if (text.trim()) replies.push(text);
-          if (message.stopReason === "stop") return { userText, attachmentNames, assistantText: replies.join("\n"), complete: true };
-        }
-      }
-      cursor = page.next;
-    } while (cursor);
-    return { userText, attachmentNames, complete: false };
-  }
-
-  async #generateTitle(id: number, context: Context): Promise<void> {
-    const state = await this.#host.harness.snapshot(SettingsAssistantDoc, context);
-    if (!state?.conversations?.[String(id)] || state.deletedConversationIds?.includes(id)) { this.#finishedTitles.add(id); return; }
-    let job = state.titleJobs?.[String(id)] ? clone(state.titleJobs[String(id)]!) : undefined;
-    if (job && job.status !== "pending") { this.#finishedTitles.add(id); return; }
-    if (!job || job.assistantText === undefined) {
-      const exchange = await this.#firstExchange(id, context);
-      if (!exchange.complete) return;
-      let fallbackChanged = false;
-      job = await this.#host.harness.commit(async (tx) => {
-        const current = await tx.doc(SettingsAssistantDoc);
-        const session = current.conversations?.[String(id)];
-        if (!session || current.deletedConversationIds?.includes(id)) return undefined;
-        current.titleJobs ??= {};
-        if (!current.titleJobs[String(id)]) {
-          const fallback = this.#titleFallback(exchange.userText || exchange.attachmentNames.join("、"));
-          current.titleJobs[String(id)] = this.#titleJob(exchange.userText, exchange.attachmentNames, fallback);
-          fallbackChanged = session.view.title !== fallback;
-          session.view.title = fallback;
-        }
-        const pending = current.titleJobs[String(id)]!;
-        if (pending.status === "pending" && pending.assistantText === undefined) {
-          if (!exchange.assistantText?.trim()) pending.status = "skipped";
-          else pending.assistantText = this.#titleText(exchange.assistantText, 4000);
-        }
-        return clone(pending);
-      }, context);
-      if (fallbackChanged) await this.#emit();
-    }
-    if (!job || job.status !== "pending") { this.#finishedTitles.add(id); return; }
-    const eligible = await this.#host.harness.snapshot(SettingsAssistantDoc, context);
-    if (!this.#titleEligible(eligible, id)) { await this.#finishTitle(id, "cancelled"); return; }
-    let conversation = job.conversationId === undefined ? undefined : await this.#host.harness.conversation(job.conversationId as ConversationId, context);
-    if (!conversation) {
-      const selection = this.#host.agent();
-      if (!selection.model.modelId.trim()) { await this.#finishTitle(id, "failed"); return; }
-      conversation = await this.#host.harness.createConversation({ ownership: { kind: "ownerless" }, agent: {
-        model: selection.model, thinkingLevel: selection.thinkingLevel, extensions: [...(this.#host.securityExtensions ?? [])], tools: [], modelTools: [], maxTurns: 1,
-        instructions: SETTINGS_TITLE_INSTRUCTIONS,
-      } }, context);
-      const titleConversationId = Number(conversation.id);
-      const claimed = await this.#host.harness.commit(async (tx) => {
-        const current = await tx.doc(SettingsAssistantDoc);
-        const pending = current.titleJobs?.[String(id)];
-        if (pending && pending.conversationId === undefined) pending.conversationId = titleConversationId;
-        return this.#titleEligible(current, id);
-      }, context);
-      if (!claimed) return;
-    }
-    const submission = await conversation.submit({ type: "input", whenBusy: "reject", requestId: `kulo:settings-title:${id}`,
-      content: JSON.stringify({ user: this.#titleText(job.userText, 4000), attachments: job.attachmentNames.map((name) => this.#titleText(name, 240)), assistant: this.#titleText(job.assistantText ?? "", 4000) }) }, context);
-    const settled = await submission.wait(context);
-    const page = await conversation.entries({}, 8, undefined, context);
-    const entry = page.items.find(AssistantEntry.is);
-    const message = entry?.model?.[0];
-    const parsed = completedTopicTitle(settled.status, message?.role === "assistant" ? message : undefined);
-    const title = parsed === null ? null : parseTopicTitle(JSON.stringify({ title: this.#redact(parsed) }));
-    await this.#finishTitle(id, "done", title);
-  }
-
-  async #finishTitle(id: number, status: SettingsTitleJob["status"], title?: string | null, failure?: TopicTitleJob["failure"]): Promise<void> {
-    const changed = await this.#host.harness.commit(async (tx) => {
-      const state = await tx.doc(SettingsAssistantDoc);
-      const job = state.titleJobs?.[String(id)];
-      if (!job || job.status !== "pending") return false;
-      if (!this.#titleEligible(state, id)) { job.status = "cancelled"; return false; }
-      job.status = status;
-      if (failure) job.failure = failure;
-      if (!title) return false;
-      state.conversations![String(id)]!.view.title = title;
-      return true;
-    }, this.#titleLifetime.context);
-    this.#finishedTitles.add(id);
-    if (changed) await this.#emit();
-  }
-
-  updateContext(context: SettingsAssistantContext, auth?: { isLocalDisplay?: boolean; principalId?: string }): void {
-    const next = validateSettingsAssistantContext(context);
-    this.#contexts.set(next.clientId, next);
-    if (auth?.isLocalDisplay !== undefined) this.#clientLocalDisplay.set(next.clientId, auth.isLocalDisplay);
-    if (auth?.principalId) this.#clientPrincipals.set(next.clientId, auth.principalId);
-  }
-
-  noteTopicClient(topicIdValue: string, clientId: string): void {
-    if (topicIdValue && clientId && this.#contexts.has(clientId)) this.#topicClients.set(topicIdValue, clientId);
-  }
-
-  forgetContext(clientId: string): void {
-    this.#contexts.delete(clientId);
-    this.#clientLocalDisplay.delete(clientId);
-    this.#clientPrincipals.delete(clientId);
-    for (const [topic, cid] of this.#topicClients) {
-      if (cid === clientId) this.#topicClients.delete(topic);
-    }
-  }
-
-  async #resolveMainChatClient(callerConversationId?: number): Promise<SettingsAssistantContext | undefined> {
-    if (callerConversationId !== undefined) {
-      const state = await this.#host.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-      const topic = state?.conversationToTopic?.[String(callerConversationId)] ?? (isActiveRootConversation(callerConversationId, state) ? "root" : undefined);
-      const boundClientId = topic ? this.#topicClients.get(topic) : undefined;
-      if (boundClientId) {
-        const bound = this.#contexts.get(boundClientId);
-        if (bound) return bound;
-      }
-    }
-    return this.#contexts.size === 1 ? [...this.#contexts.values()][0] : undefined;
-  }
-
-  async getSnapshot(): Promise<SettingsAssistantSnapshot> {
-    // Reconnects and stop controls must remain usable while a tool awaits external I/O.
-    const snapshot = this.#conversation && this.#observation ? await this.#snapshot() : await this.#serialize(async () => {
-      await this.#ensureHistory();
-      await this.#ensureConversation(false);
-      return this.#snapshot();
-    });
-    this.#observeTitle(snapshot);
-    return snapshot;
-  }
-
-  async conversationIds(): Promise<number[]> {
-    const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    return [...new Set([...(doc?.archivedConversationIds ?? []), ...(doc?.deletedConversationIds ?? []), ...Object.keys(doc?.conversations ?? {}).map(Number), ...(doc?.conversationId == null ? [] : [doc.conversationId]), ...Object.values(doc?.titleJobs ?? {}).flatMap((job) => job.conversationId === undefined ? [] : [job.conversationId])])];
-  }
-
-  async #ensureHistory(): Promise<void> {
-    const state = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    const ids = [...new Set([...(state?.archivedConversationIds ?? []), ...(state?.conversationId == null ? [] : [state.conversationId])])]
-      .filter((id) => !state?.conversations?.[String(id)] && !state?.deletedConversationIds?.includes(id));
-    if (!ids.length) return;
-    const restored = new Map<number, StoredConversation>();
-    for (const id of ids) {
-      const conversation = await this.#host.harness.conversation(id as ConversationId, BACKGROUND_CONTEXT);
-      if (!conversation) throw new Error("历史设置对话不存在。");
-      const entries: EntryRecord[] = [];
-      let cursor: Parameters<Conversation["entries"]>[2];
-      do {
-        const page = await conversation.entries({ order: "ascending" }, 200, cursor, BACKGROUND_CONTEXT);
-        entries.push(...page.items);
-        cursor = page.next;
-      } while (cursor);
-      const user = entries.find((entry) => (UserEntry.is(entry) && !isLegacyInternalUserEntry(entry)) || KuloUserEntry.is(entry))?.model?.find((message) => message.role === "user");
-      const title = user?.role === "user" ? typeof user.content === "string" ? user.content : user.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(" ") : "";
-      const timestamps = entries.flatMap((entry) => entry.model?.map((message) => message.timestamp).filter((time) => Number.isFinite(time) && time > 0) ?? []);
-      const view: SettingsAssistantConversation = {
-        topicId: topicId(id)!, title: this.#titleFallback(title),
-        createdAt: timestamps.length ? Math.min(...timestamps) : 0, updatedAt: timestamps.length ? Math.max(...timestamps) : 0,
-        ...(state?.conversationId === id && state.turnContext ? { module: state.turnContext.module } : {}),
-      };
-      if (state?.conversationId === id) {
-        restored.set(id, saveConversation(state as SettingsAssistantState, view));
-      } else {
-        const actions = new Map<string, StoredAction>();
-        for (const entry of entries.filter(ToolResultEntry.is)) {
-          const message = entry.model?.[0];
-          if (message?.role !== "toolResult" || message.isError) continue;
-          for (const part of message.content) {
-            if (part.type !== "text") continue;
-            let value: unknown;
-            try { value = JSON.parse(part.text); } catch (error) { if (error instanceof SyntaxError) continue; throw error; }
-            const action = historicAction(value, (text) => this.#redact(text));
-            if (action) actions.set(action.view.id, action);
-          }
-        }
-        restored.set(id, { view, actions: [...actions.values()], turnContext: null, observedRevisions: {} });
-      }
-    }
-    await this.#host.harness.commit(async (tx) => {
-      const current = await tx.doc(SettingsAssistantDoc);
-      current.conversations ??= {};
-      for (const [id, stored] of restored) if (!current.deletedConversationIds?.includes(id)) current.conversations[String(id)] ??= stored;
-    }, BACKGROUND_CONTEXT);
-  }
-
-  async #snapshot(): Promise<SettingsAssistantSnapshot> {
-    const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    const convId = doc?.conversationId ?? undefined;
-    const view = Number(this.#conversation?.id) === convId ? this.#observation?.view ?? null : null;
-    if (view && convId !== undefined) await this.#host.hydrateConversation?.(convId);
+  #actionCtrl(): SA.SettingsActionCtrl {
     return {
-      topicId: topicId(doc?.conversationId),
-      ...(view ? this.#host.display(view, convId) : { messages: [], live: { busy: false, activeTools: [], queuedCount: 0 } }),
-      actions: clone(doc?.actions.map((action) => this.#deviceActionView(action)) ?? []),
-      conversations: clone(Object.values(doc?.conversations ?? {}).filter((item) => !doc?.deletedConversationIds?.includes(Number(item.view.topicId.slice(9)))).map((item) => item.view).sort((left, right) => right.updatedAt - left.updatedAt || right.createdAt - left.createdAt || Number(right.topicId.slice(9)) - Number(left.topicId.slice(9)))),
+      host: this.#h, emit: () => this.#emit(), isClosed: () => this.#closed,
+      mutateAction: (id, fn) => this.#mutateAction(id, fn), hasClient: (c) => this.#ctx.has(c),
+      hasUnsavedChanges: (c) => Boolean(this.#ctx.get(c)?.hasUnsavedChanges),
+      assertWritable: (b, c) => this.#assertWritable(b, c),
     };
   }
 
-  #deviceActionView({ view, deviceOperation }: StoredAction): SettingsAssistantAction {
-    if (view.status !== "submitted" || deviceOperation?.kind !== "device-join") return view;
-    const controller = this.#host.deviceController?.();
-    const state = controller?.roleStatus?.(view.id);
-    if (state?.status === "ready") return { ...view, status: "applied" };
-    if (state?.status === "failed" || (!state && controller?.canResumeJoin?.(view.id, deviceOperation.hubUrl))) {
-      return { ...view, status: "pending", error: state?.error ?? "接入已中断，可重新确认后继续。" };
+  async start() {
+    if (await this.#titles.start()) {
+      await CX.restoreSettingsHistory(this.#h.harness, (t) => this.#redact(t));
+      await this.#ensureConv(false);
+      this.#titles.observe(await this.#snapshot());
     }
-    return view;
   }
 
-  async refreshIfConversation(conversationId: number): Promise<void> {
-    if (this.#closed || Number(this.#conversation?.id) !== conversationId) return;
-    await this.#emit();
+  updateContext(context: P.SettingsAssistantContext, auth?: { isLocalDisplay?: boolean; principalId?: string }) {
+    const next = validateSettingsAssistantContext(context);
+    this.#ctx.set(next.clientId, next);
+    if (auth?.isLocalDisplay !== undefined) this.#localDisp.set(next.clientId, auth.isLocalDisplay);
+    if (auth?.principalId) this.#principals.set(next.clientId, auth.principalId);
+  }
+  noteTopicClient(tid: string, cid: string) { if (tid && cid && this.#ctx.has(cid)) this.#topicClients.set(tid, cid); }
+  forgetContext(cid: string) {
+    this.#ctx.delete(cid); this.#localDisp.delete(cid); this.#principals.delete(cid);
+    for (const [t, c] of this.#topicClients) if (c === cid) this.#topicClients.delete(t);
+  }
+  async refreshIfConversation(convId: number) { if (!this.#closed && Number(this.#conv?.id) === convId) await this.#emit(); }
+  async close() { this.#closed = true; this.#obs?.detach(); this.#obs = null; await this.#titles.close(); this.#ctx.clear(); }
+
+  async #resolveMainChatClient(callerConvId?: number) {
+    if (callerConvId !== undefined) {
+      const s = await this.#h.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
+      const topic = s?.conversationToTopic?.[String(callerConvId)] ?? (isActiveRootConversation(callerConvId, s) ? "root" : undefined);
+      const cid = topic ? this.#topicClients.get(topic) : undefined;
+      if (cid && this.#ctx.has(cid)) return this.#ctx.get(cid);
+    }
+    return this.#ctx.size === 1 ? [...this.#ctx.values()][0] : undefined;
   }
 
-  async renameConversation(targetTopicId: string, rawTitle: string): Promise<TopicSummary> {
-    const id = parseTopicId(targetTopicId, false)!;
+  async getSnapshot(): Promise<P.SettingsAssistantSnapshot> {
+    const snap = this.#conv && this.#obs ? await this.#snapshot() : await this.#q.run(async () => {
+      await CX.restoreSettingsHistory(this.#h.harness, (t) => this.#redact(t));
+      await this.#ensureConv(false);
+      return this.#snapshot();
+    });
+    this.#titles.observe(snap);
+    return snap;
+  }
+
+  async conversationIds(): Promise<number[]> {
+    const doc = await this.#snap();
+    return [...new Set([
+      ...(doc?.archivedConversationIds ?? []), ...(doc?.deletedConversationIds ?? []),
+      ...Object.keys(doc?.conversations ?? {}).map(Number), ...(doc?.conversationId == null ? [] : [doc.conversationId]),
+      ...Object.values(doc?.titleJobs ?? {}).flatMap((j) => (j.conversationId === undefined ? [] : [j.conversationId])),
+    ])];
+  }
+
+  async #snapshot(): Promise<P.SettingsAssistantSnapshot> {
+    const doc = await this.#snap();
+    const convId = doc?.conversationId ?? undefined;
+    const view = Number(this.#conv?.id) === convId ? this.#obs?.view ?? null : null;
+    if (view && convId !== undefined) await this.#h.hydrateConversation?.(convId);
+    const ctrl = this.#h.deviceController?.();
+    return {
+      topicId: topicId(doc?.conversationId),
+      ...(view ? this.#h.display(view, convId) : { messages: [], live: { busy: false, activeTools: [], queuedCount: 0 } }),
+      actions: cp(doc?.actions.map((a) => SA.resolveDeviceActionView(a, ctrl)) ?? []),
+      conversations: cp(Object.values(doc?.conversations ?? {})
+        .filter((i) => !doc?.deletedConversationIds?.includes(Number(i.view.topicId.slice(9))))
+        .map((i) => i.view)
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || Number(b.topicId.slice(9)) - Number(a.topicId.slice(9)))),
+    };
+  }
+
+  async renameConversation(targetTopicId: string, rawTitle: string): Promise<P.TopicSummary> {
+    const id = SA.parseSettingsTopicIdStrict(targetTopicId, false)!;
     const title = this.#redact(rawTitle.trim()).slice(0, 80);
     if (!title) throw new Error("会话名称无效。");
-    const updated = await this.#host.harness.commit(async (tx) => {
-      const state = await tx.doc(SettingsAssistantDoc);
-      const session = state.conversations?.[String(id)];
-      if (!session || state.deletedConversationIds?.includes(id)) throw new Error("设置对话不存在。");
-      session.view.title = title;
-      session.view.updatedAt = Date.now();
-      const job = state.titleJobs?.[String(id)];
+    const updated = await this.#commitDoc((s) => {
+      const sess = s.conversations?.[String(id)];
+      if (!sess || s.deletedConversationIds?.includes(id)) throw new Error("设置对话不存在。");
+      sess.view.title = title; sess.view.updatedAt = Date.now();
+      const job = s.titleJobs?.[String(id)];
       if (job?.status === "pending") job.status = "cancelled";
-      return clone(session.view);
-    }, BACKGROUND_CONTEXT);
-    this.#finishedTitles.add(id);
-    this.#titleCancels.get(id)?.cancel();
+      return cp(sess.view);
+    });
+    this.#titles.cancel(id);
     await this.#emit();
     return { id: updated.topicId, conversationId: id, title: updated.title, createdAt: updated.createdAt, updatedAt: updated.updatedAt };
   }
 
-  async #emit(source?: SettingsConversationObservation, observeTitle = false): Promise<void> {
+  async #emit(src?: CX.SettingsConversationObservation, observeTitle = false) {
     const seq = ++this.#emitSeq;
-    const snapshot = await this.#snapshot();
-    if (this.#closed || (source && this.#observation !== source) || seq < this.#lastEmittedSeq) return;
-    this.#lastEmittedSeq = seq;
-    this.#host.emit(snapshot);
-    if (observeTitle) this.#observeTitle(snapshot);
+    const snap = await this.#snapshot();
+    if (this.#closed || (src && this.#obs !== src) || seq < this.#lastEmit) return;
+    this.#lastEmit = seq;
+    this.#h.emit(snap);
+    if (observeTitle) this.#titles.observe(snap);
   }
 
-  #serialize<T>(run: () => Promise<T>): Promise<T> {
-    const result = this.#queue.then(run);
-    this.#queue = result.catch(() => {});
-    return result;
-  }
-
-  async #ensureConversation(create: boolean): Promise<Conversation | null> {
-    if (this.#conversation) return this.#conversation;
-    if (this.#restore) { await this.#restore; return this.#conversation || (create ? this.#ensureConversation(true) : null); }
-    this.#restore = this.#restoreConversation(create);
+  async #ensureConv(create: boolean): Promise<Conversation | null> {
+    if (this.#conv) return this.#conv;
+    if (this.#restore) { await this.#restore; return this.#conv || (create ? this.#ensureConv(true) : null); }
+    this.#restore = this.#restoreConv(create);
     try { return await this.#restore; } finally { this.#restore = null; }
   }
 
-  async #restoreConversation(create: boolean): Promise<Conversation | null> {
-    const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    const agent = this.#agent(doc?.turnContext ?? undefined);
-    let conversation: Conversation | null = null;
+  async #restoreConv(create: boolean): Promise<Conversation | null> {
+    const doc = await this.#snap();
+    let conv: Conversation | null = null;
     if (doc?.conversationId != null) {
-      conversation = await this.#host.harness.conversation(doc.conversationId as ConversationId, BACKGROUND_CONTEXT) ?? null;
-      if (!conversation) throw new Error("设置助手对话不存在。");
+      conv = (await this.#h.harness.conversation(doc.conversationId as ConversationId, BACKGROUND_CONTEXT)) ?? null;
+      if (!conv) throw new Error("设置助手对话不存在。");
     } else if (create) {
-      conversation = await this.#host.harness.createConversation({ ownership: { kind: "ownerless" }, agent }, BACKGROUND_CONTEXT);
-      await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        state.conversationId = Number(conversation!.id);
-        state.conversations ??= {};
+      conv = await this.#h.harness.createConversation({ ownership: { kind: "ownerless" }, agent: this.#agent(doc?.turnContext ?? undefined) }, BACKGROUND_CONTEXT);
+      await this.#commitDoc((s) => {
+        s.conversationId = Number(conv!.id); s.conversations ??= {};
         const now = Date.now();
-        state.conversations[String(conversation!.id)] = saveConversation(state, { topicId: topicId(Number(conversation!.id))!, title: "", createdAt: now, updatedAt: now });
-      }, BACKGROUND_CONTEXT);
+        s.conversations[String(conv!.id)] = CX.saveSettingsConversation(s, { topicId: topicId(Number(conv!.id))!, title: "", createdAt: now, updatedAt: now });
+      });
     }
-    if (!conversation) return null;
-    const convNum = Number(conversation.id);
-    await this.#host.hydrateConversation?.(convNum);
-    const attached = await attachSettingsConversationObservation(this.#host.harness, conversation.id, { min: 80, max: 160 }, (_view, source) => {
-      if (this.#observation !== source || this.#closed) return;
-      void this.#emit(source, true).catch(() => {});
+    if (!conv) return null;
+    const convNum = Number(conv.id);
+    await this.#h.hydrateConversation?.(convNum);
+    const attached = await CX.attachSettingsConversationObservation(this.#h.harness, conv.id, { min: 80, max: 160 }, (_v, src) => {
+      if (this.#obs === src && !this.#closed) void this.#emit(src, true).catch(() => {});
     });
-    if (!this.#host.display(attached.view, convNum).live.busy) {
-      try { await this.#configureConversation(conversation, doc?.turnContext ?? undefined, false, BACKGROUND_CONTEXT); }
-      catch (error) { attached.detach(); throw error; }
+    if (!this.#h.display(attached.view, convNum).live.busy) {
+      try { await this.#configureConv(conv, doc?.turnContext ?? undefined, false, BACKGROUND_CONTEXT); }
+      catch (err) { attached.detach(); throw err; }
     }
     if (this.#closed) { attached.detach(); return null; }
-    this.#conversation = conversation; this.#observation = attached; attached.activate();
-    return conversation;
+    this.#conv = conv; this.#obs = attached; attached.activate();
+    return conv;
   }
 
-  async send(content: string, context: SettingsAssistantContext, requestId?: string, attachments: ChatAttachment[] = [], principalId = "local", expectedTopicId?: string | null, auth?: { isLocalDisplay?: boolean }): Promise<void> {
+  async send(
+    content: string, context: P.SettingsAssistantContext, requestId?: string, attachments: P.ChatAttachment[] = [],
+    principalId = "local", expectedTopicId?: string | null, auth?: { isLocalDisplay?: boolean },
+  ) {
     context = validateSettingsAssistantContext(context);
-    // Retries carry the original semantic page; only context messages refresh draft state.
-    if (!this.#contexts.has(context.clientId)) this.updateContext(context, { ...auth, principalId });
-    else {
-      if (auth?.isLocalDisplay !== undefined) this.#clientLocalDisplay.set(context.clientId, auth.isLocalDisplay);
-      this.#clientPrincipals.set(context.clientId, principalId);
+    if (!this.#ctx.has(context.clientId)) {
+      this.updateContext(context, { ...auth, principalId });
+    } else {
+      if (auth?.isLocalDisplay !== undefined) this.#localDisp.set(context.clientId, auth.isLocalDisplay);
+      this.#principals.set(context.clientId, principalId);
     }
     if (!Array.isArray(attachments)) throw new Error("无效的设置附件列表。");
-    if (typeof content !== "string" || (!content.trim() && attachments.length === 0) || content.length > 32_000) throw new Error("请输入设置需求或添加附件（文字最多 32000 字）。");
-    await this.#serialize(async () => {
-      const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
+    if (typeof content !== "string" || (!content.trim() && !attachments.length) || content.length > 32_000) {
+      throw new Error("请输入设置需求或添加附件（文字最多 32000 字）。");
+    }
+    await this.#q.run(async () => {
+      const doc = await this.#snap();
       if (requestId && doc?.submitted.includes(requestId)) return;
-      if (expectedTopicId !== undefined) assertExpected(doc, expectedTopicId);
-      if (!this.#host.settings().blocks.model.value.defaultModel.trim()) {
+      if (expectedTopicId !== undefined) SA.assertExpectedSettingsTopic(doc, expectedTopicId);
+      if (!this.#h.settings().blocks.model.value.defaultModel.trim()) {
         throw Object.assign(new Error("请先连接并选择一个模型。"), { code: "model_not_selected" });
       }
-      await this.#ensureHistory();
-      const conversation = (await this.#ensureConversation(true))!;
-      if (await this.#isBusy(conversation)) throw new Error("设置助手正在处理上一条请求。");
-      const text = this.#host.processText ? (await this.#host.processText(content, requestId ? `settings:${context.clientId}:${requestId}` : undefined)).text : content;
-      const prepared = this.#host.prepareInput(text.trim(), attachments, principalId);
-      const { sourceDevice } = resolveSettingsDeviceContext({
-        principalId,
-        deviceView: this.#host.deviceController?.()?.view(context.clientId),
-        envs: this.#host.envs(),
-      });
-      const displayEntry = buildSettingsUserEntry({ text: text.trim(), attachments: prepared.attachments, source: sourceDevice, requestId });
-      await this.#configureConversation(conversation, context, false, BACKGROUND_CONTEXT);
-      await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
+      await CX.restoreSettingsHistory(this.#h.harness, (t) => this.#redact(t));
+      const conv = (await this.#ensureConv(true))!;
+      if (await this.#isBusy(conv)) throw new Error("设置助手正在处理上一条请求。");
+      const text = this.#h.processText ? (await this.#h.processText(content, requestId ? `settings:${context.clientId}:${requestId}` : undefined)).text : content;
+      const prepared = this.#h.prepareInput(text.trim(), attachments, principalId);
+      const { sourceDevice } = CX.resolveSettingsDeviceContext({ principalId, deviceView: this.#h.deviceController?.()?.view(context.clientId), envs: this.#h.envs() });
+      const entry = CX.buildSettingsUserEntry({ text: text.trim(), attachments: prepared.attachments, source: sourceDevice, requestId });
+      await this.#configureConv(conv, context, false, BACKGROUND_CONTEXT);
+      await this.#commitDoc(async (s, tx) => {
         const settings = await tx.doc(KuloSettingsDoc);
-        await conversation.submit(tx, { type: "input", content: prepared.content, entry: displayEntry, whenBusy: "reject", ...(requestId ? { requestId } : {}) });
-        state.turnContext = clone(context);
-        state.observedRevisions = clone(settings.revisions);
-        delete state.observedWorkspace;
-        const history = state.conversations![String(conversation.id)]!;
-        if (!history.view.title) history.view.title = this.#titleFallback(text.trim() || prepared.attachments.map((attachment) => attachment.name).join("、"));
-        state.titleJobs ??= {};
-        state.titleJobs[String(conversation.id)] ??= this.#titleJob(text, prepared.attachments.map((attachment) => attachment.name), history.view.title);
-        history.view.module ??= context.module;
-        history.view.updatedAt = Date.now();
-        if (requestId) state.submitted = [...state.submitted, requestId].slice(-256);
-      }, BACKGROUND_CONTEXT);
-      this.#host.bindAttachments(prepared.attachments, Number(conversation.id), principalId);
+        await conv.submit(tx, { type: "input", content: prepared.content, entry, whenBusy: "reject", ...(requestId ? { requestId } : {}) });
+        s.turnContext = cp(context);
+        s.observedRevisions = cp(settings.revisions);
+        delete s.observedWorkspace;
+        const hist = s.conversations![String(conv.id)]!;
+        const attNames = prepared.attachments.map((a) => a.name);
+        if (!hist.view.title) hist.view.title = CX.settingsTitleFallback(text.trim() || attNames.join("、"), (t) => this.#redact(t));
+        s.titleJobs ??= {};
+        s.titleJobs[String(conv.id)] ??= CX.createSettingsTitleJob(text, attNames, hist.view.title, (t) => this.#redact(t));
+        hist.view.module ??= context.module;
+        hist.view.updatedAt = Date.now();
+        if (requestId) s.submitted = [...s.submitted, requestId].slice(-256);
+      });
+      this.#h.bindAttachments(prepared.attachments, Number(conv.id), principalId);
       await this.#emit();
     });
   }
 
-  async abort(expectedTopicId?: string | null): Promise<void> {
-    const state = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    if (expectedTopicId !== undefined) assertExpected(state, expectedTopicId);
-    if (state?.conversationId == null) return;
-    // Stop must bypass tool I/O in the operation queue and retain its captured target.
-    const conversation = await this.#host.harness.conversation(state.conversationId as ConversationId, BACKGROUND_CONTEXT);
-    if (!conversation) throw new Error("设置助手对话不存在。");
-    await conversation.abort(BACKGROUND_CONTEXT);
+  async abort(expectedTopicId?: string | null) {
+    const s = await this.#snap();
+    if (expectedTopicId !== undefined) SA.assertExpectedSettingsTopic(s, expectedTopicId);
+    if (s?.conversationId == null) return;
+    const conv = await this.#h.harness.conversation(s.conversationId as ConversationId, BACKGROUND_CONTEXT);
+    if (!conv) throw new Error("设置助手对话不存在。");
+    await conv.abort(BACKGROUND_CONTEXT);
   }
 
-  async #isBusy(conversation: Conversation, context: Context = BACKGROUND_CONTEXT): Promise<boolean> {
-    if (Number(this.#conversation?.id) === Number(conversation.id) && this.#observation) return this.#host.display(this.#observation.view, Number(conversation.id)).live.busy;
-    const probe = await conversation.watch(context, { min: 1, max: 1 });
-    try { return this.#host.display(probe.value, Number(conversation.id)).live.busy; } finally { await probe.stop(); }
+  async #isBusy(conv: Conversation, ctx: Context = BACKGROUND_CONTEXT) {
+    if (Number(this.#conv?.id) === Number(conv.id) && this.#obs) return this.#h.display(this.#obs.view, Number(conv.id)).live.busy;
+    const p = await conv.watch(ctx, { min: 1, max: 1 });
+    try { return this.#h.display(p.value, Number(conv.id)).live.busy; } finally { await p.stop(); }
+  }
+  async #assertIdle(conv: Conversation | null) { if (conv && await this.#isBusy(conv)) throw new Error("请先停止当前请求，再切换设置对话。"); }
+  async #watchSelected() {
+    this.#obs?.detach(); this.#obs = null; this.#conv = null;
+    await this.#ensureConv(false); await this.#emit(); this.#titles.observe(await this.#snapshot());
   }
 
-  async #assertIdle(conversation: Conversation | null): Promise<void> {
-    if (conversation && await this.#isBusy(conversation)) throw new Error("请先停止当前请求，再切换设置对话。");
-  }
-
-  #sessionReplay(state: Readonly<SettingsAssistantState> | undefined, kind: SessionCommand["kind"], expectedTopicId: string | null, requestId?: string, targetTopicId?: string): boolean {
-    if (!requestId) return false;
-    const previous = state?.sessionCommands?.find((command) => command.requestId === requestId);
-    if (!previous) return false;
-    if (previous.kind !== kind || previous.expectedTopicId !== expectedTopicId || targetTopicId !== undefined && previous.topicId !== targetTopicId) throw new Error("设置对话请求标识已被使用。");
-    return true;
-  }
-
-  #leaveConversation(state: SettingsAssistantState): void {
-    if (state.conversationId === null) return;
-    const stored = state.conversations![String(state.conversationId)]!;
-    for (const action of state.actions) {
-      if (action.view.kind !== "settings" && action.view.status === "pending") {
-        action.view.status = "failed";
-        action.view.canUndo = false;
-        action.view.error = "已切换设置对话，请重新发起操作。";
+  async #runSessionCmd(kind: SessionCommand["kind"], exp: string | null, reqId: string | undefined, target: string | undefined, run: (cur: Readonly<SettingsAssistantState> | undefined) => Promise<void>) {
+    SA.parseSettingsTopicIdStrict(exp);
+    await this.#q.run(async () => {
+      const before = await this.#snap();
+      const prev = reqId ? before?.sessionCommands?.find((c) => c.requestId === reqId) : undefined;
+      if (prev) {
+        if (prev.kind !== kind || prev.expectedTopicId !== exp || (target !== undefined && prev.topicId !== target)) throw new Error("设置对话请求标识已被使用。");
+        return this.#emit();
       }
-    }
-    state.conversations![String(state.conversationId)] = saveConversation(state, stored.view);
+      if (kind === "delete" && target && before?.deletedConversationIds?.includes(Number(target.slice(9)))) return this.#emit();
+      SA.assertExpectedSettingsTopic(before, exp);
+      await CX.restoreSettingsHistory(this.#h.harness, (t) => this.#redact(t));
+      await run(await this.#snap());
+    });
   }
 
-  async #watchSelected(): Promise<void> {
-    this.#observation?.detach(); this.#observation = null; this.#conversation = null;
-    await this.#ensureConversation(false);
-    await this.#emit();
-    this.#observeTitle(await this.#snapshot());
-  }
-
-  async newConversation(expectedTopicId: string | null, requestId?: string): Promise<void> {
-    parseTopicId(expectedTopicId);
-    await this.#serialize(async () => {
-      const before = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (this.#sessionReplay(before, "new", expectedTopicId, requestId)) { await this.#emit(); return; }
-      assertExpected(before, expectedTopicId);
-      await this.#ensureHistory();
-      await this.#assertIdle(await this.#ensureConversation(false));
-      const conversation = await this.#host.harness.createConversation({ ownership: { kind: "ownerless" }, agent: this.#agent() }, BACKGROUND_CONTEXT);
-      const id = Number(conversation.id);
-      await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        this.#leaveConversation(state);
-        state.archivedConversationIds = [...new Set([...state.archivedConversationIds, ...(state.conversationId === null ? [] : [state.conversationId])])];
-        state.conversationId = id;
-        state.actions = [];
-        state.turnContext = null;
-        state.observedRevisions = {};
-        delete state.observedWorkspace;
-        state.conversations ??= {};
-        const now = Date.now();
-        state.conversations[String(id)] = saveConversation(state, { topicId: topicId(id)!, title: "", createdAt: now, updatedAt: now });
-        if (requestId) state.sessionCommands = [...(state.sessionCommands ?? []), { requestId, kind: "new" as const, expectedTopicId, topicId: topicId(id)! }].slice(-256);
-      }, BACKGROUND_CONTEXT);
+  async newConversation(exp: string | null, reqId?: string) {
+    return this.#runSessionCmd("new", exp, reqId, undefined, async () => {
+      await this.#assertIdle(await this.#ensureConv(false));
+      const conv = await this.#h.harness.createConversation({ ownership: { kind: "ownerless" }, agent: this.#agent() }, BACKGROUND_CONTEXT);
+      await this.#commitDoc((s) => SA.applySessionTransition(s, "new", Number(conv.id), settingsTopicId(Number(conv.id)), exp, reqId));
       await this.#watchSelected();
     });
   }
 
-  async selectConversation(selectedTopicId: string, expectedTopicId: string | null, requestId?: string): Promise<void> {
-    const id = parseTopicId(selectedTopicId, false)!;
-    parseTopicId(expectedTopicId);
-    await this.#serialize(async () => {
-      const before = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (this.#sessionReplay(before, "select", expectedTopicId, requestId, selectedTopicId)) { await this.#emit(); return; }
-      assertExpected(before, expectedTopicId);
-      await this.#ensureHistory();
-      const current = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (!current?.conversations?.[String(id)] || current.deletedConversationIds?.includes(id)) throw new Error("设置历史对话不存在。");
-      await this.#assertIdle(await this.#ensureConversation(false));
-      if (current.conversationId !== id) {
-        const target = await this.#host.harness.conversation(id as ConversationId, BACKGROUND_CONTEXT);
-        if (!target) throw new Error("设置历史对话不存在。");
-        await this.#assertIdle(target);
+  async selectConversation(sel: string, exp: string | null, reqId?: string) {
+    const id = SA.parseSettingsTopicIdStrict(sel, false)!;
+    return this.#runSessionCmd("select", exp, reqId, sel, async (cur) => {
+      if (!cur?.conversations?.[String(id)] || cur.deletedConversationIds?.includes(id)) throw new Error("设置历史对话不存在。");
+      await this.#assertIdle(await this.#ensureConv(false));
+      if (cur.conversationId !== id) {
+        const t = await this.#h.harness.conversation(id as ConversationId, BACKGROUND_CONTEXT);
+        if (!t) throw new Error("设置历史对话不存在。");
+        await this.#assertIdle(t);
       }
-      await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        if (state.conversationId !== id) {
-          this.#leaveConversation(state);
-          const saved = clone(state.conversations![String(id)]!);
-          state.archivedConversationIds = [...new Set([...state.archivedConversationIds, ...(state.conversationId === null ? [] : [state.conversationId])])].filter((candidate) => candidate !== id);
-          state.conversationId = id;
-          state.actions = saved.actions;
-          state.turnContext = saved.turnContext;
-          state.observedRevisions = saved.observedRevisions;
-          if (saved.observedWorkspace) state.observedWorkspace = saved.observedWorkspace;
-          else delete state.observedWorkspace;
-        }
-        if (requestId) state.sessionCommands = [...(state.sessionCommands ?? []), { requestId, kind: "select" as const, expectedTopicId, topicId: selectedTopicId }].slice(-256);
-      }, BACKGROUND_CONTEXT);
+      await this.#commitDoc((s) => SA.applySessionTransition(s, "select", id, sel, exp, reqId));
       await this.#watchSelected();
     });
   }
 
-  async deleteConversation(selectedTopicId: string, expectedTopicId: string | null, requestId?: string): Promise<void> {
-    const id = parseTopicId(selectedTopicId, false)!;
-    parseTopicId(expectedTopicId);
-    await this.#serialize(async () => {
-      const before = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (this.#sessionReplay(before, "delete", expectedTopicId, requestId, selectedTopicId) || before?.deletedConversationIds?.includes(id)) { await this.#emit(); return; }
-      assertExpected(before, expectedTopicId);
-      await this.#ensureHistory();
-      const current = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (!current?.conversations?.[String(id)]) throw new Error("设置历史对话不存在。");
-      const deletingActive = current.conversationId === id;
-      if (deletingActive) await this.#assertIdle(await this.#ensureConversation(false));
-      const titleConversationId = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        state.deletedConversationIds = [...new Set([...(state.deletedConversationIds ?? []), id])];
-        delete state.conversations![String(id)];
-        state.archivedConversationIds = state.archivedConversationIds.filter((candidate) => candidate !== id);
-        const title = state.titleJobs?.[String(id)];
-        if (title) title.status = "cancelled";
-        if (state.conversationId === id) {
-          state.conversationId = null;
-          state.actions = [];
-          state.turnContext = null;
-          state.observedRevisions = {};
-          delete state.observedWorkspace;
-        }
-        if (requestId) state.sessionCommands = [...(state.sessionCommands ?? []), { requestId, kind: "delete" as const, expectedTopicId, topicId: selectedTopicId }].slice(-256);
-        return title?.conversationId;
-      }, BACKGROUND_CONTEXT);
-      this.#finishedTitles.add(id);
-      this.#titleCancels.get(id)?.cancel();
-      // The deletion fence is durable; a slow provider must not delay history removal.
-      if (titleConversationId !== undefined) this.#stopTitleConversation(titleConversationId);
-      if (deletingActive) await this.#watchSelected();
-      else await this.#emit();
+  async deleteConversation(sel: string, exp: string | null, reqId?: string) {
+    const id = SA.parseSettingsTopicIdStrict(sel, false)!;
+    return this.#runSessionCmd("delete", exp, reqId, sel, async (cur) => {
+      if (!cur?.conversations?.[String(id)]) throw new Error("设置历史对话不存在。");
+      const active = cur.conversationId === id;
+      if (active) await this.#assertIdle(await this.#ensureConv(false));
+      const titleConvId = await this.#commitDoc((s) => SA.applySessionTransition(s, "delete", id, sel, exp, reqId));
+      this.#titles.cancel(id, titleConvId);
+      if (active) await this.#watchSelected(); else await this.#emit();
     });
   }
 
-  async close(): Promise<void> {
-    this.#closed = true;
-    this.#titleLifetime.cancel();
-    this.#observation?.detach(); this.#observation = null;
-    await Promise.allSettled([...this.#titleWork.values(), ...this.#titleStops.values()]);
-    this.#contexts.clear();
-  }
-
-  async reconfigureActiveConversation(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+  async reconfigureActiveConversation(ctx: Context = BACKGROUND_CONTEXT) {
     if (this.#closed) return;
-    const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, context);
+    const doc = await this.#snap(ctx);
     if (doc?.conversationId == null || doc.deletedConversationIds?.includes(doc.conversationId)) return;
-    const conv = this.#conversation && Number(this.#conversation.id) === doc.conversationId
-      ? this.#conversation
-      : await this.#host.harness.conversation(doc.conversationId as ConversationId, context);
-    if (!conv) return;
-    const busy = await this.#isBusy(conv, context);
-    await this.#configureConversation(conv, doc.turnContext ?? undefined, busy, context);
+    const conv = this.#conv && Number(this.#conv.id) === doc.conversationId ? this.#conv : await this.#h.harness.conversation(doc.conversationId as ConversationId, ctx);
+    if (conv) await this.#configureConv(conv, doc.turnContext ?? undefined, await this.#isBusy(conv, ctx), ctx);
   }
 
-  async #configureConversation(
-    conv: Conversation,
-    settingsCtx: SettingsAssistantContext | undefined,
-    preserveBusyModel: boolean,
-    context: Context,
-  ): Promise<void> {
+  async #configureConv(conv: Conversation, settingsCtx: P.SettingsAssistantContext | undefined, preserveBusy: boolean, ctx: Context) {
     const nextAgent = this.#agent(settingsCtx);
-    const availableByName = new Map((nextAgent.tools ?? []).map((t) => [t.name, t]));
-    const modulePool = new Set([
-      "kulo_settings_update",
-      "kulo_settings_remove_connection",
-      "kulo_identity_read",
-      "kulo_identity_propose",
-      "kulo_relationship_update",
-      "kulo_settings_appearance",
-      "kulo_connections",
-      "kulo_connection_describe",
-      "kulo_connection_prepare",
-      "kulo_assistant_read",
-      "kulo_assistant_configure",
-      "kulo_spark_mail",
-      "kulo_home_assistant",
-      "kulo_lark_bridge",
-      "kulo_status",
-      "kulo_stop",
-      "web_fetch",
-    ]);
-    const agentSnap = await this.#host.harness.snapshot(AgentDoc, conv.id, context);
-    const priorAdd = agentSnap?.modelTools && !Array.isArray(agentSnap.modelTools) ? agentSnap.modelTools.add ?? [] : [];
-    const desiredNames = [
-      ...priorAdd.filter((name) => !modulePool.has(name)),
-      ...(this.#host.preloadedToolNames?.(settingsCtx) ?? []),
-    ];
-    const add = [...new Set(desiredNames)]
-      .map((name) => availableByName.get(name))
-      .filter((t): t is ToolRegistration => Boolean(t));
+    const byName = new Map((nextAgent.tools ?? []).map((t) => [t.name, t]));
+    const snap = await this.#h.harness.snapshot(AgentDoc, conv.id, ctx);
+    const prior = snap?.modelTools && !Array.isArray(snap.modelTools) ? snap.modelTools.add ?? [] : [];
+    const add = [...new Set([...prior.filter((n) => !MODULE_TOOL_POOL.has(n)), ...(this.#h.preloadedToolNames?.(settingsCtx) ?? [])])]
+      .map((n) => byName.get(n)).filter((t): t is ToolRegistration => Boolean(t));
     const modelTools = add.length ? { add } : null;
-    if (preserveBusyModel) {
-      const current = await conv.agent(context);
-      await conv.configure({ ...nextAgent, modelTools, model: current.model, thinkingLevel: current.thinkingLevel }, context);
-      return;
-    }
-    await conv.configure({ ...nextAgent, modelTools }, context);
+    if (preserveBusy) {
+      const cur = await conv.agent(ctx);
+      await conv.configure({ ...nextAgent, modelTools, model: cur.model, thinkingLevel: cur.thinkingLevel }, ctx);
+    } else await conv.configure({ ...nextAgent, modelTools }, ctx);
   }
 
-  async #turn(): Promise<SettingsAssistantContext> {
-    const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
+  async #turn(): Promise<P.SettingsAssistantContext> {
+    const doc = await this.#snap();
     if (!doc?.turnContext) throw new Error("没有正在进行的设置请求。");
-    return clone(doc.turnContext);
+    return cp(doc.turnContext);
   }
 
-  #agent(context?: SettingsAssistantContext) {
-    const includeDevices = context?.module === "machines" || Boolean(this.#host.joinStaging?.hasActive);
-    const extensions = Array.from(new Set([
-      ...(this.#host.securityExtensions ?? []),
-      ...(this.#host.orchestratorExtensions ?? []),
-      ...(this.#host.globalExtension ? [this.#host.globalExtension] : []),
-      this.#host.extension,
-      ...(this.#host.customizationExtensions ?? []),
-      ...(context?.module === "capabilities" ? this.#host.capabilityExtensions ?? [] : []),
-      ...(context?.module === "identity" ? this.#host.memoryExtensions ?? [] : []),
-      ...(context?.module === "appearance" ? this.#host.appearanceExtensions ?? [] : []),
-      ...(context?.module === "models" ? this.#host.modelExtensions ?? [] : []),
-      ...(context?.module === "workers" && context.active === true ? this.#host.agentConfigurationExtensions ?? [] : []),
-      ...(includeDevices ? this.#host.deviceExtensions ?? [] : []),
-      ...(this.#host.settingsTierExtension ? [this.#host.settingsTierExtension] : []),
-    ]));
-    const tools = this.#host.tools ? this.#host.tools(context, extensions) : undefined;
-    return {
-      ...this.#host.agent(),
-      extensions,
-      ...(tools ? { tools: [...tools] } : {}),
-      ...(this.#host.cwd ? { cwd: this.#host.cwd } : {}),
-      maxTurns: SETTINGS_ASSISTANT_MAX_TURNS,
+  async #requireCtx(mod?: P.SettingsAssistantModule, msg?: string, requireClean = true) {
+    const turn = await this.#turn();
+    const current = this.#ctx.get(turn.clientId);
+    if (mod ? (turn.module !== mod || !current || current.module !== mod) : !current) throw new Error(msg ?? "设置窗口已断开。");
+    if (requireClean && current!.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
+    return { turn, current: current! };
+  }
+
+  #agent(context?: P.SettingsAssistantContext) {
+    const mod = context?.module;
+    const modExts: Partial<Record<P.SettingsAssistantModule, CX.SettingsAssistantHost["modelExtensions"]>> = {
+      capabilities: this.#h.capabilityExtensions, identity: this.#h.memoryExtensions,
+      appearance: this.#h.appearanceExtensions, models: this.#h.modelExtensions,
+      workers: context?.active === true ? this.#h.agentConfigurationExtensions : undefined,
     };
+    const extensions = [...new Set([
+      ...(this.#h.securityExtensions ?? []), ...(this.#h.orchestratorExtensions ?? []),
+      ...(this.#h.globalExtension ? [this.#h.globalExtension] : []), this.#h.extension,
+      ...(this.#h.customizationExtensions ?? []), ...(mod ? modExts[mod] ?? [] : []),
+      ...(mod === "machines" || this.#h.joinStaging?.hasActive ? this.#h.deviceExtensions ?? [] : []),
+      ...(this.#h.settingsTierExtension ? [this.#h.settingsTierExtension] : []),
+    ])];
+    const tools = this.#h.tools ? this.#h.tools(context, extensions) : undefined;
+    return compact({ ...this.#h.agent(), extensions, tools: tools ? [...tools] : undefined, cwd: this.#h.cwd || undefined, maxTurns: SETTINGS_ASSISTANT_MAX_TURNS });
   }
 
-  async readDevices(): Promise<import("@kulo/protocol").DeviceInterconnectionView | { unavailable: true }> {
-    const context = await this.#turn();
-    const controller = this.#host.deviceController?.();
-    if (!controller) return { unavailable: true };
-    return controller.view(context.clientId);
+  async #commitAction(cmdId: string, build: (s: SettingsAssistantState, tx: Tx) => Promise<StoredAction> | StoredAction) {
+    return this.#q.run(async () => {
+      const view = await this.#commitDoc(async (s, tx) => {
+        const dup = s.actions.find((a) => a.view.id === cmdId);
+        if (dup) return cp(dup.view);
+        const entry = await build(s, tx);
+        s.actions.push(entry);
+        return cp(entry.view);
+      });
+      await this.#emit();
+      return view;
+    });
   }
 
-  resolveStagedJoin(joinRef: string): { hubUrl: string } {
-    if (!this.#host.joinStaging) throw new Error("当前环境不支持设备接入配对。");
-    const resolved = this.#host.joinStaging.resolve(joinRef);
-    return { hubUrl: resolved.hubUrl };
-  }
-
-  async hasRunningLocalTasks(): Promise<boolean> {
-    return (await this.#host.hasRunningLocalTasks?.()) ?? false;
-  }
-
-  async openDeviceDialog(intent: "add-device" | "join-device", commandId: string): Promise<SettingsAssistantAction> {
-    const res = await this.clientAction("navigate", { module: "machines", intent }, commandId);
+  async readDevices() { const ctrl = this.#h.deviceController?.(); return ctrl ? ctrl.view((await this.#turn()).clientId) : { unavailable: true as const }; }
+  resolveStagedJoin(joinRef: string) { if (!this.#h.joinStaging) throw new Error("当前环境不支持设备接入配对。"); return { hubUrl: this.#h.joinStaging.resolve(joinRef).hubUrl }; }
+  async hasRunningLocalTasks() { return (await this.#h.hasRunningLocalTasks?.()) ?? false; }
+  async openDeviceDialog(intent: "add-device" | "join-device", cmdId: string) {
+    const res = await this.clientAction("navigate", { module: "machines", intent }, cmdId);
     if (!("id" in res)) throw new Error(res.reason);
     return res;
   }
 
-  async proposeDeviceOperation(input: {
-    commandId: string;
-    title: string;
-    description?: string;
-    changes: string[];
-    operation: DeviceAssistantOperation;
-    clientOperation?: SettingsAssistantAction["clientOperation"];
-    autoNavigateMachines?: boolean;
-  }): Promise<SettingsAssistantAction> {
-    const existing = await this.#existingAction(input.commandId);
-    if (existing) return existing;
-    const context = await this.#turn();
-    const current = this.#contexts.get(context.clientId);
-    if (!current) throw new Error("设置窗口已断开。");
-    if (current.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
+  async proposeDeviceOperation(input: { commandId: string; title: string; description?: string; changes: string[]; operation: DeviceAssistantOperation; clientOperation?: P.SettingsAssistantAction["clientOperation"]; autoNavigateMachines?: boolean }) {
+    const ex = await this.#existingAction(input.commandId);
+    if (ex) return ex;
+    const { turn, current } = await this.#requireCtx();
     if (input.operation.kind === "device-join") {
-      const controller = this.#host.deviceController?.();
-      if (!controller?.canSwitchRole() || !controller.joinPeer || !controller.view(context.clientId).canSwitchRole) {
-        throw new Error("当前运行模式不支持直接切换接入其他主机。");
-      }
+      const ctrl = this.#h.deviceController?.();
+      if (!ctrl?.canSwitchRole() || !ctrl.joinPeer || !ctrl.view(turn.clientId).canSwitchRole) throw new Error("当前运行模式不支持直接切换接入其他主机。");
     }
-    if (input.autoNavigateMachines && current.module !== "machines") {
-      await this.clientAction("navigate", { module: "machines" }, `device-page:${input.commandId}`);
-    }
-    return this.#serialize(async () => {
-      const view = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const prior = state.actions.find((item) => item.view.id === input.commandId);
-        if (prior) return clone(prior.view);
-        const action: SettingsAssistantAction = {
-          id: input.commandId,
-          kind: "settings",
-          title: input.title.slice(0, 100),
-          ...(input.description ? { description: input.description.slice(0, 300) } : {}),
-          changes: input.changes.map((entry) => entry.slice(0, 300)),
-          status: "pending",
-          requiresConfirmation: true,
-          canUndo: false,
-          clientId: context.clientId,
-          ...(input.clientOperation ? { clientOperation: input.clientOperation } : {}),
-        };
-        state.actions.push({ view: action, deviceOperation: clone(input.operation) });
-        return clone(action);
-      }, BACKGROUND_CONTEXT);
-      await this.#emit();
-      return view;
-    });
+    if (input.autoNavigateMachines && current.module !== "machines") await this.clientAction("navigate", { module: "machines" }, `device-page:${input.commandId}`);
+    return this.#commitAction(input.commandId, () => ({
+      view: compact({
+        id: input.commandId, kind: "settings" as const, title: input.title.slice(0, 100), description: input.description?.slice(0, 300),
+        changes: input.changes.map((e) => e.slice(0, 300)), status: "pending" as const, requiresConfirmation: true,
+        canUndo: false, clientId: turn.clientId, clientOperation: input.clientOperation,
+      }),
+      deviceOperation: cp(input.operation),
+    }));
   }
 
-  async applyImmediateDeviceChange(
-    commandId: string,
-    run: (controller: HubDeviceController, clientId: string) => Promise<{
-      title: string;
-      changes: string[];
-      result: unknown;
-      pendingOperation?: { description?: string; operation: DeviceAssistantOperation };
-    }>,
-  ): Promise<{ action: SettingsAssistantAction; result?: unknown }> {
-    const context = await this.#turn();
-    const current = this.#contexts.get(context.clientId);
-    if (!current) throw new Error("设置窗口已断开。");
-    if (current.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
-    const controller = this.#host.deviceController?.();
-    if (!controller) throw new Error("当前环境不支持设备互联管理。");
-    if (current.module !== "machines") {
-      await this.clientAction("navigate", { module: "machines" }, `device-page:${commandId}`);
-    }
-    return this.#serialize(async () => {
-      const snapshot = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      const prior = snapshot?.actions.find((item) => item.view.id === commandId);
-      if (prior) return { action: clone(prior.view), ...(prior.workspaceResult !== undefined ? { result: clone(prior.workspaceResult) } : {}) };
-      const outcome = await run(controller, context.clientId);
-      const pending = outcome.pendingOperation;
-      const committed = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const existing = state.actions.find((item) => item.view.id === commandId);
-        if (existing) return { action: clone(existing.view), ...(existing.workspaceResult !== undefined ? { result: clone(existing.workspaceResult) } : {}) };
-        const action: SettingsAssistantAction = {
-          id: commandId,
-          kind: "settings",
-          title: outcome.title.slice(0, 100),
-          ...(pending?.description ? { description: pending.description.slice(0, 300) } : {}),
-          changes: outcome.changes.map((entry) => entry.slice(0, 300)),
-          status: pending ? "pending" : "applied",
-          requiresConfirmation: Boolean(pending),
-          canUndo: false,
-          clientId: context.clientId,
-        };
-        state.actions.push({
-          view: action,
-          ...(outcome.result !== undefined ? { workspaceResult: clone(outcome.result) } : {}),
-          ...(pending ? { deviceOperation: clone(pending.operation) } : {}),
-        });
-        return { action: clone(action), ...(outcome.result !== undefined ? { result: clone(outcome.result) } : {}) };
-      }, BACKGROUND_CONTEXT);
-      await this.#emit();
-      return committed;
-    });
+  async applyImmediateDeviceChange(cmdId: string, run: (c: HubDeviceController, cid: string) => Promise<{ title: string; changes: string[]; result: unknown; pendingOperation?: { description?: string; operation: DeviceAssistantOperation } }>) {
+    const { turn, current } = await this.#requireCtx();
+    const ctrl = this.#h.deviceController?.();
+    if (!ctrl) throw new Error("当前环境不支持设备互联管理。");
+    if (current.module !== "machines") await this.clientAction("navigate", { module: "machines" }, `device-page:${cmdId}`);
+    return this.#q.run(() => SA.runImmediateDeviceChange(cmdId, turn, ctrl, run, this.#actionCtrl()));
   }
 
-  async configurationContext(module: "appearance" | "models" | "workers", expectedConversationId?: number): Promise<SettingsAssistantContext> {
-    const turn = await this.#turn();
-    const current = this.#contexts.get(turn.clientId);
-    if (turn.module !== module || !current || current.module !== module) throw new Error("请回到发起配置的设置页面继续。");
-    if (module === "workers") {
-      const state = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (turn.active !== true || current.active !== true || !Number.isSafeInteger(turn.pageGeneration) || turn.pageGeneration! < 1 || turn.pageGeneration !== current.pageGeneration || turn.target?.kind !== current.target?.kind || turn.target?.id !== current.target?.id || expectedConversationId !== undefined && state?.conversationId !== expectedConversationId) throw new Error("智能体设置页面或对话已切换，请重新发起配置。");
+  async configurationContext(mod: "appearance" | "models" | "workers", expectedConvId?: number): Promise<P.SettingsAssistantContext> {
+    const { turn, current } = await this.#requireCtx(mod, "请回到发起配置的设置页面继续。", false);
+    if (mod === "workers") {
+      const s = await this.#snap();
+      if (turn.active !== true || current.active !== true || !Number.isSafeInteger(turn.pageGeneration) || turn.pageGeneration! < 1
+        || turn.pageGeneration !== current.pageGeneration || turn.target?.kind !== current.target?.kind || turn.target?.id !== current.target?.id
+        || (expectedConvId !== undefined && s?.conversationId !== expectedConvId)) throw new Error("智能体设置页面或对话已切换，请重新发起配置。");
     }
     if (current.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
-    return clone(current);
+    return cp(current);
   }
 
-  async readAppearanceCustomization(): Promise<AppearanceCustomization | null> {
-    return (await this.configurationContext("appearance")).appearanceCustomization ?? null;
+  async readAppearanceCustomization() { return (await this.configurationContext("appearance")).appearanceCustomization ?? null; }
+  async memoryContext() { return (await this.#requireCtx("identity", "请在个性与记忆页面继续配置。", true)).turn; }
+  async capabilityContext() { return (await this.#requireCtx("capabilities", "请在能力与技能页面继续配置。", false)).turn; }
+  async describeConnection(input: P.ConnectionDescribeRequest) { await this.#requireCtx(); if (!this.#h.connections) throw new Error("连接授权不可用。"); return this.#h.connections.describe(input); }
+  async workspaceAction(cmdId: string, title: string, changes: string[], run: () => Promise<unknown>, op?: WorkspaceOperation, undo?: WorkspaceUndoSupport) {
+    const ctx = await this.capabilityContext();
+    return this.#q.run(() => SA.runWorkspaceAction(cmdId, title, changes, run, op, undo, ctx, this.#actionCtrl()));
+  }
+  async proposeAppearanceCustomization(input: P.AppearanceCustomization, cmdId: string) {
+    const ex = await this.#existingAction(cmdId);
+    if (ex) return ex;
+    const cust = P.validateAppearanceCustomization(input);
+    const ctx = await this.configurationContext("appearance");
+    return this.#commitAction(cmdId, () => ({
+      view: {
+        id: cmdId, kind: "appearance-customization", title: cust.name, changes: ["个人配色与字体"], status: "pending",
+        requiresConfirmation: true, canUndo: false, clientId: ctx.clientId, customization: cust, previousCustomization: ctx.appearanceCustomization ?? null,
+      },
+    }));
+  }
+  async prepareConnection(input: Omit<P.ConnectionPrepareRequest, "clientId">, cmdId: string) {
+    const { turn, current } = await this.#requireCtx();
+    if (!this.#h.connections) throw new Error("连接授权不可用。");
+    SA.assertSafeMcpPrepare(input, input.connectionId ? this.#h.connections.getConnectionRecord(input.connectionId) : undefined);
+    if (current.module !== "connections") await this.clientAction("navigate", { module: "connections" }, `connection-page:${cmdId}`);
+    return this.#h.connections.prepare({ ...input, clientId: turn.clientId });
   }
 
-  async proposeAppearanceCustomization(input: AppearanceCustomization, commandId: string): Promise<SettingsAssistantAction> {
-    const existing = await this.#existingAction(commandId);
-    if (existing) return existing;
-    const customization = validateAppearanceCustomization(input);
-    const context = await this.configurationContext("appearance");
-    return this.#serialize(async () => {
-      const view = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const repeated = state.actions.find((item) => item.view.id === commandId);
-        if (repeated) return clone(repeated.view);
-        const action: SettingsAssistantAction = { id: commandId, kind: "appearance-customization", title: customization.name,
-          changes: ["个人配色与字体"], status: "pending", requiresConfirmation: true, canUndo: false,
-          clientId: context.clientId, customization, previousCustomization: context.appearanceCustomization ?? null };
-        state.actions.push({ view: action });
-        return clone(action);
-      }, BACKGROUND_CONTEXT);
-      await this.#emit();
-      return view;
-    });
+  async #existingAction(cmdId: string, fromMain = false) {
+    const doc = await this.#snap();
+    const f = fromMain ? doc?.mainActions?.[cmdId] : doc?.actions.find((a) => a.view.id === cmdId)?.view;
+    return f ? cp(f) : undefined;
   }
-
-  async memoryContext(): Promise<SettingsAssistantContext> {
-    const turn = await this.#turn();
-    const current = this.#contexts.get(turn.clientId);
-    if (turn.module !== "identity" || !current || current.module !== "identity") throw new Error("请在个性与记忆页面继续配置。");
-    if (current.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
-    return turn;
+  async #mutateAction(actionId: string, fn: (item: StoredAction) => void) {
+    await this.#commitDoc((s) => { const item = s.actions.find((e) => e.view.id === actionId); if (item) fn(item); });
+    await this.#emit();
   }
-
-  async capabilityContext(): Promise<SettingsAssistantContext> {
-    const turn = await this.#turn();
-    const current = this.#contexts.get(turn.clientId);
-    if (turn.module !== "capabilities" || !current || current.module !== "capabilities") throw new Error("请在能力与技能页面继续配置。");
-    return turn;
-  }
-
-  async prepareConnection(input: Omit<ConnectionPrepareRequest, "clientId">, commandId: string) {
-    const context = await this.#turn();
-    if (!this.#host.connections) throw new Error("连接授权不可用。");
-    const current = this.#contexts.get(context.clientId);
-    if (!current) throw new Error("设置窗口已断开。");
-    if (current.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
-    const existing = input.connectionId ? this.#host.connections.getConnectionRecord(input.connectionId) : undefined;
-    const isMcp = input.kind === "mcp" || Boolean(input.mcpPresetId) || existing?.kind === "mcp";
-    if (isMcp) {
-      if (input.mcpPresetId === "composio" || existing?.mcpPresetId === "composio") throw new Error("Composio 连接请通过左侧「添加应用 → Composio」或该行的「编辑 / 管理应用」配置。");
-      if (input.mcpTransport === "stdio" || input.mcpCommand !== undefined || input.mcpArgs !== undefined || input.mcpCwd !== undefined || existing?.mcpTransport === "stdio") throw new Error("Stdio MCP 命令必须在左侧「添加应用 → 自定义 MCP」表单中手动填写，不支持由助手自动预填。");
-      const targetUrl = input.url ?? existing?.url;
-      if (targetUrl && (!targetUrl.startsWith("https://") || isNonPublicMcpUrl(targetUrl))) throw new Error("助手只能预填公开的 HTTPS MCP 地址，环回或内网地址请在左侧「添加应用 → 自定义 MCP」表单中手动配置。");
+  #assertWritable(block: P.SettingsBlockName, cid?: string) {
+    const mod = SC.BLOCK_MODULE[block];
+    if (cid) {
+      const cur = this.#ctx.get(cid);
+      if (!cur) throw new Error("请重新打开设置页面后重试。");
+      if (cur.hasUnsavedChanges && cur.module === mod) throw new Error("当前页面有尚未保存的修改，请先保存或放弃修改。");
+      return;
     }
-    if (current.module !== "connections") await this.clientAction("navigate", { module: "connections" }, `connection-page:${commandId}`);
-    return this.#host.connections.prepare({ ...input, clientId: context.clientId });
+    for (const c of this.#ctx.values()) if (c.hasUnsavedChanges && c.module === mod) throw new Error("当前设置页面有尚未保存的修改，请先保存或放弃修改。");
   }
-
-  async describeConnection(input: ConnectionDescribeRequest) {
-    const context = await this.#turn();
-    if (!this.#host.connections) throw new Error("连接授权不可用。");
-    const current = this.#contexts.get(context.clientId);
-    if (!current) throw new Error("设置窗口已断开。");
-    if (current.hasUnsavedChanges) throw new Error("请先保存或放弃页面中的未保存修改。");
-    return this.#host.connections.describe(input);
+  #recordRevs(doc: SettingsAssistantState, fromMain: boolean, convId: number | undefined, entries: Partial<Record<P.SettingsBlockName, number>>) {
+    if (fromMain && convId !== undefined) { doc.mainObservedRevisions ??= {}; doc.mainObservedRevisions[String(convId)] = { ...doc.mainObservedRevisions[String(convId)], ...entries }; }
+    else Object.assign(doc.observedRevisions, entries);
   }
-
-  async workspaceAction(commandId: string, title: string, changes: string[], run: () => Promise<unknown>, operation?: WorkspaceOperation, undo?: WorkspaceUndoSupport): Promise<{ action: SettingsAssistantAction; result?: unknown }> {
-    const context = await this.capabilityContext();
-    return this.#serialize(async () => {
-      const before = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      const prior = before?.actions.find((item) => item.view.id === commandId);
-      if (prior && prior.view.clientId !== context.clientId) throw new Error("此操作属于另一台浏览器。");
-      if (prior && !prior.workspaceRunPending) return { action: clone(prior.view), ...(prior.workspaceResult === undefined ? {} : { result: clone(prior.workspaceResult) }) };
-      let action: SettingsAssistantAction = prior ? clone(prior.view) : { id: commandId, kind: "settings", title: title.slice(0, 100), changes: changes.map((v) => v.slice(0, 300)),
-        status: "pending", requiresConfirmation: !!operation, canUndo: false, clientId: context.clientId };
-      const undoBefore = prior?.workspaceUndoBefore ?? undo?.before;
-      if (!prior) {
-        // Reserve the client and original values before the idempotent resource operation can commit.
-        await this.#host.harness.commit(async (tx) => {
-          const state = await tx.doc(SettingsAssistantDoc);
-          const existing = state.actions.find((item) => item.view.id === commandId);
-          if (existing && existing.view.clientId !== context.clientId) throw new Error("此操作属于另一台浏览器。");
-          if (!existing) state.actions.push({ view: action, ...(operation ? { workspaceOperation: clone(operation) } : { workspaceRunPending: true }), ...(undoBefore ? { workspaceUndoBefore: clone(undoBefore) } : {}) });
-        }, BACKGROUND_CONTEXT);
-        await this.#emit();
-      }
-      if (operation) return { action };
-      let value: unknown;
-      let inverse: WorkspaceUndoOperation | undefined;
-      try {
-        value = await run();
-        inverse = undo && undoBefore ? await undo.complete(clone(undoBefore), value) : undefined;
-        if (inverse) inverse.commandId = `undo:${commandId}`;
-      } catch (error) {
-        await this.#host.harness.commit(async (tx) => {
-          const item = (await tx.doc(SettingsAssistantDoc)).actions.find((entry) => entry.view.id === commandId);
-          if (item?.workspaceRunPending) { item.view.status = "failed"; item.view.canUndo = false; item.view.error = "操作未完成，可重试原请求。"; }
-        }, BACKGROUND_CONTEXT);
-        await this.#emit();
-        throw error;
-      }
-      action = { ...action, status: "applied", canUndo: Boolean(inverse) };
-      delete action.error;
-      const committed = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const existing = state.actions.find((item) => item.view.id === commandId);
-        if (existing && existing.view.clientId !== context.clientId) throw new Error("此操作属于另一台浏览器。");
-        if (existing && !existing.workspaceRunPending) return { action: clone(existing.view), ...(existing.workspaceResult === undefined ? {} : { result: clone(existing.workspaceResult) }) };
-        const item: StoredAction = { view: action,
-          ...(value === undefined ? {} : { workspaceResult: clone(value) }), workspaceRunPending: false,
-          ...(inverse ? { workspaceUndoOperation: clone(inverse) } : {}), ...(undoBefore ? { workspaceUndoBefore: clone(undoBefore) } : {}) };
-        if (existing) Object.assign(existing, item); else state.actions.push(item);
-        return { action: clone(action), ...(value === undefined ? {} : { result: clone(value) }) };
-      }, BACKGROUND_CONTEXT);
-      await this.#emit();
-      return committed;
-    });
-  }
-
-  async #existingAction(commandId: string): Promise<SettingsAssistantAction | undefined> {
-    const doc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    const existing = doc?.actions.find((action) => action.view.id === commandId);
-    return existing ? clone(existing.view) : undefined;
-  }
-
-  #assertWritable(block: SettingsBlockName, clientId: string): void {
-    const current = this.#contexts.get(clientId);
-    if (!current) throw new Error("请重新打开设置页面后重试。");
-    if (current.hasUnsavedChanges && current.module === BLOCK_MODULE[block]) {
-      throw new Error("当前页面有尚未保存的修改，请先保存或放弃修改。");
-    }
-  }
-
-  async #isMainChatCaller(callerConversationId?: number): Promise<boolean> {
-    if (callerConversationId === undefined) return false;
-    const settingsDoc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-    if (isActiveSettingsConversation(callerConversationId, settingsDoc)) return false;
-    const state = await this.#host.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-    if (!isOrchestratorConversation(callerConversationId as ConversationId, state)) {
-      throw new Error("只有主模型或设置会话可以访问全局设置。");
-    }
-    const topicId = state?.conversationToTopic?.[String(callerConversationId)] ?? "root";
-    if (state?.topics?.[topicId]?.deletedAt) throw new Error("会话已删除。");
+  async #isMainChat(callerConvId?: number) {
+    if (callerConvId === undefined || isActiveSettingsConversation(callerConvId, await this.#snap())) return false;
+    const s = await this.#h.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
+    if (!isOrchestratorConversation(callerConvId as ConversationId, s)) throw new Error("只有主模型或设置会话可以访问全局设置。");
+    if (s?.topics?.[s.conversationToTopic?.[String(callerConvId)] ?? "root"]?.deletedAt) throw new Error("会话已删除。");
     return true;
   }
 
-  async read(sectionName = "current", callerConversationId?: number): Promise<unknown> {
-    const fromMainChat = await this.#isMainChatCaller(callerConversationId);
-    const context = fromMainChat ? undefined : await this.#turn();
-    const selected = sectionName === "current" ? (context ? context.module : "current") : sectionName;
-    const settings = this.#host.settings();
-    const observedBlocks: SettingsBlockName[] =
-      selected === "current"
-        ? ["model", "executor", "roles", "memory", "identity", "presentation"]
-        : selected === "models"
-          ? ["model"]
-          : selected === "workers"
-            ? ["executor", "roles"]
-            : selected === "identity"
-              ? ["memory", "identity", "presentation"]
-              : [];
-    if (observedBlocks.length > 0) {
-      await this.#host.harness.commit(async (tx) => {
-        const doc = await tx.doc(SettingsAssistantDoc);
-        if (fromMainChat) {
-          const convKey = String(callerConversationId);
-          doc.mainObservedRevisions = {
-            ...doc.mainObservedRevisions,
-            [convKey]: {
-              ...doc.mainObservedRevisions?.[convKey],
-              ...Object.fromEntries(observedBlocks.map((block) => [block, settings.blocks[block].revision])),
-            },
-          };
-        } else {
-          for (const block of observedBlocks) doc.observedRevisions[block] = settings.blocks[block].revision;
-        }
-      }, BACKGROUND_CONTEXT);
+  async read(sectionName = "current", callerConvId?: number) {
+    const fromMainChat = await this.#isMainChat(callerConvId);
+    const ctx = fromMainChat ? undefined : await this.#turn();
+    const sel = sectionName === "current" ? (ctx ? ctx.module : "current") : sectionName;
+    const blocks = SC.SECTION_BLOCKS[sel] ?? [];
+    if (blocks.length) {
+      const s = this.#h.settings();
+      const revs = Object.fromEntries(blocks.map((b) => [b, s.blocks[b].revision])) as Partial<Record<P.SettingsBlockName, number>>;
+      await this.#commitDoc((state) => this.#recordRevs(state, fromMainChat, callerConvId, revs));
     }
-    const clientId = context?.clientId;
-    switch (selected) {
-      case "current": {
-        const controller = this.#host.deviceController?.();
-        return {
-          models: { settings: settings.blocks.model, providers: await this.#host.providers() },
-          workers: { executor: settings.blocks.executor, roles: settings.blocks.roles },
-          identity: { presentation: settings.blocks.presentation, memory: settings.blocks.memory, identity: settings.blocks.identity },
-          machines: controller ? { ...controller.view(clientId), machines: this.#host.envs() } : { machines: this.#host.envs() },
-        };
-      }
-      case "models": return { settings: settings.blocks.model, providers: await this.#host.providers() };
-      case "workers": return { executor: settings.blocks.executor, roles: settings.blocks.roles };
-      case "identity": return { presentation: settings.blocks.presentation, memory: settings.blocks.memory, identity: settings.blocks.identity, note: "身份文件修改必须在身份编辑器确认；本机 Hindsight 的状态查看、部署、模型配置、卸载，以及带健康检查的长期记忆启用/停用开关均可通过 kulo_memory_service_read 与 kulo_memory_service_prepare 直接办理（外部 Hindsight 连接地址与密钥录入仍通过设置页保密表单完成）。" };
-      case "machines": {
-        const controller = this.#host.deviceController?.();
-        return controller ? { ...controller.view(clientId), machines: this.#host.envs() } : { machines: this.#host.envs() };
-      }
-      case "permissions": return { note: "OS permissions are checked and granted via the left-hand System Permissions controls (microphone applies to the current client; accessibility/screen recording apply to the selected execution device). Never infer granted permissions from device connectivity; OS prompts must be confirmed directly by the user, and the Settings assistant cannot request or confirm them on the user's behalf." };
-      case "appearance": {
-        if (!context) {
-          const target = await this.#resolveMainChatClient(callerConversationId);
-          return {
-            appearance: target?.appearance ?? "system",
-            customization: target?.appearanceCustomization ?? null,
-            defaults: DEFAULT_APPEARANCE_CUSTOMIZATION,
-          };
-        }
-        return {
-          appearance: this.#contexts.get(context.clientId)?.appearance ?? context.appearance,
-          customization: this.#contexts.get(context.clientId)?.appearanceCustomization ?? context.appearanceCustomization ?? null,
-          defaults: DEFAULT_APPEARANCE_CUSTOMIZATION,
-        };
-      }
-      case "capabilities": return clientId ? (this.#host.workspaceRead?.(clientId) ?? { unavailable: true }) : (this.#host.workspaceRead?.("main-chat") ?? { unavailable: true });
-      case "extensions": {
-        if (!fromMainChat) await this.capabilityContext();
-        return this.#host.extensionsRead?.(clientId) ?? { unavailable: true };
-      }
-      case "connections": return this.#host.connections?.snapshot(clientId) ?? { unavailable: true };
-      case "schedules": return this.#host.scheduledTasks
-        ? { tasks: await this.#host.scheduledTasks(), note: "Scheduled tasks are created from main chat conversations and can be inspected, stopped, or removed on the Scheduled Tasks page." }
-        : { unavailable: true };
-      case "archives": {
-        const state = await this.#host.harness.snapshot(KuloStateDoc, BACKGROUND_CONTEXT);
-        return { conversations: Object.values(state?.topics ?? {}).filter((topic) => topic.archived && !topic.deletedAt && !topic.master && topic.id !== "root") };
-      }
-      default: throw new Error("未知的设置页面。");
-    }
+    return SA.readSettingsSection(sel, this.#h, {
+      fromMainChat, clientId: ctx?.clientId, requireCapability: () => this.capabilityContext(),
+      appearanceTarget: async () => (ctx ? (this.#ctx.get(ctx.clientId) ?? ctx) : this.#resolveMainChatClient(callerConvId)),
+    });
   }
 
-  async promptContext(context?: SettingsAssistantContext): Promise<string> {
+  async promptContext(context?: P.SettingsAssistantContext) {
     const active = context ?? (await this.#turn());
-    return formatSettingsPromptContext({
-      context: active,
-      appearance: this.#contexts.get(active.clientId)?.appearance ?? active.appearance,
-      deviceView: this.#host.deviceController?.()?.view(active.clientId),
-      envs: this.#host.envs(),
+    return CX.formatSettingsPromptContext({
+      context: active, appearance: this.#ctx.get(active.clientId)?.appearance ?? active.appearance,
+      deviceView: this.#h.deviceController?.()?.view(active.clientId), envs: this.#h.envs(),
     });
   }
+  async promptTurn() { const ctx = await this.#turn(); return { promptContext: await this.promptContext(ctx), module: ctx.module }; }
 
-  async promptTurn(): Promise<{ promptContext: string; module: SettingsAssistantModule }> {
-    const context = await this.#turn();
-    return { promptContext: await this.promptContext(context), module: context.module };
-  }
-
-  async update(block: SettingsBlockName, rawChanges: string, title: string, commandId: string, callerConversationId?: number): Promise<SettingsAssistantAction> {
-    const fromMainChat = await this.#isMainChatCaller(callerConversationId);
-    if (fromMainChat) {
-      const priorDoc = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      if (priorDoc?.mainActions?.[commandId]) return clone(priorDoc.mainActions[commandId]!);
-    } else {
-      const existing = await this.#existingAction(commandId);
-      if (existing) return existing;
-    }
-    if (rawChanges.length > 8000) throw new Error("设置变更过长。");
-    const changes = JSON.parse(rawChanges) as Record<string, unknown>;
-    if (!changes || typeof changes !== "object" || Array.isArray(changes) || !Object.keys(changes).length) throw new Error("无效的设置变更。");
-    for (const [key, value] of Object.entries(changes)) {
-      const allowed = block === "roles"
-        ? /^[a-zA-Z0-9_-]+\.(?:label|whenToUse|prompt|enabled|readOnly|allowSubagents|provider|modelId|thinkingLevel)$/.test(key)
-        : FIELDS[block]?.includes(key);
-      if (!allowed || key.split(".").some((part) => ["__proto__", "constructor", "prototype"].includes(part))) throw new Error("该设置请通过页面中的专用操作修改。");
-      if (value !== null && !["string", "number", "boolean"].includes(typeof value)) throw new Error("设置值必须为文本、数字或开关。");
-      const name = key.split(".").at(-1)!;
-      if (value === null) {
-        if (block === "executor" && name === "completedTaskDisplayHours") continue;
-        throw new Error("设置值不能为空。");
-      }
-      const expectedType = ["enabled", "readOnly", "allowSubagents", "paused", "autoArchiveEnabled"].includes(name) ? "boolean"
-        : ["maxConcurrentWorkers", "maxSubagentsPerTicket", "watchdogMinutes", "completedTaskDisplayHours", "autoArchiveDays"].includes(name) ? "number" : "string";
-      if (typeof value !== expectedType || (typeof value === "number" && !Number.isFinite(value))) throw new Error(`设置字段 ${FIELD_LABELS[name] ?? name} 的类型无效。`);
-    }
-    if (block === "roles" && Object.keys(changes).some((key) => this.#host.settings().blocks.roles.value[key.split(".")[0]!]?.external)) throw new Error("外部智能体请使用当前智能体页面的专用接入工具修改。");
-    const context = fromMainChat ? undefined : await this.#turn();
-    if (context) {
-      this.#assertWritable(block, context.clientId);
-    } else {
-      for (const openCtx of this.#contexts.values()) {
-        if (openCtx.hasUnsavedChanges && openCtx.module === BLOCK_MODULE[block]) {
-          throw new Error("当前设置页面有尚未保存的修改，请先保存或放弃修改。");
-        }
-      }
-    }
-    return this.#serialize(async () => {
-      const modelSettings = this.#host.settings().blocks.model;
-      if (block === "model" || block === "roles") {
-        const providers = await this.#host.providers();
-        const validateModel = (providerId: string | undefined, modelId: string, thinking?: string) => {
-          if (!modelId) {
-            if (thinking && thinking !== "auto") throw new Error("请先选择模型再调整思考强度。");
-            if (providerId && !providers.some((entry) => entry.id === providerId)) throw new Error("供应商不存在。");
-            return;
-          }
-          const effectiveProviderId = providerId || (!defaults.gatewayDisabled ? "kulo-gateway" : "");
-          const provider = effectiveProviderId ? providers.find((entry) => entry.id === effectiveProviderId) : undefined;
-          const model = provider?.models.find((entry) => entry.id === modelId);
-          if (!provider || !model) throw new Error("请选择已有连接中的有效模型；新模型请先通过模型配置卡片添加并保存。");
-          if (!provider.authenticated) throw new Error("请先在模型连接中完成认证。");
-          if (thinking && thinking !== "auto" && !model.supportedThinkingLevels.includes(thinking)) throw new Error("所选模型不支持这个思考强度。");
-        };
-        const defaults = modelSettings.value;
-        if (block === "model") {
-          validateModel((changes.defaultProvider ?? defaults.defaultProvider) as string | undefined, (changes.defaultModel ?? defaults.defaultModel) as string, changes.thinkingLevel as string | undefined);
-        } else {
-          const roles = this.#host.settings().blocks.roles.value;
-          for (const roleId of new Set(Object.keys(changes).filter((key) => /\.(?:provider|modelId|thinkingLevel)$/.test(key)).map((key) => key.split(".")[0]!))) {
-            const role = roles[roleId];
-            if (!role) throw new Error("角色不存在。");
-            const provider = (changes[`${roleId}.provider`] ?? role.provider) as string | undefined;
-            const model = (changes[`${roleId}.modelId`] ?? role.modelId) as string | undefined;
-            validateModel(provider || defaults.defaultProvider, model || defaults.defaultModel, changes[`${roleId}.thinkingLevel`] as string | undefined);
-          }
-        }
-      }
-      let applied: KuloDurableSettings | undefined;
-      const view = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        if (fromMainChat) {
-          if (state.mainActions?.[commandId]) return clone(state.mainActions[commandId]!);
-        } else {
-          const existing = state.actions.find((a) => a.view.id === commandId);
-          if (existing) return clone(existing.view);
-          this.#assertWritable(block, context!.clientId);
-        }
-        const doc = await tx.doc(KuloSettingsDoc);
-        if (block === "roles" && doc.revisions.model !== modelSettings.revision) throw new Error("模型配置已发生变化，请重新读取设置后重试。");
-        const before = Object.fromEntries(Object.keys(changes).map((key) => [key, field(doc[block], key) ?? null]));
-        const next = clone(doc[block]) as unknown as Record<string, unknown>;
-        for (const [key, value] of Object.entries(changes)) assignField(next, key, value);
-        const expectedRevision = fromMainChat
-          ? state.mainObservedRevisions?.[String(callerConversationId)]?.[block]
-          : state.observedRevisions[block];
-        if (expectedRevision === undefined) throw new Error("请先读取相关设置再修改。");
-        applySettingsBlockUpdate(doc, block, expectedRevision, next);
-        if (fromMainChat) {
-          const convKey = String(callerConversationId);
-          state.mainObservedRevisions = {
-            ...state.mainObservedRevisions,
-            [convKey]: {
-              ...state.mainObservedRevisions?.[convKey],
-              [block]: doc.revisions[block],
-            },
-          };
-        } else {
-          state.observedRevisions[block] = doc.revisions[block];
-        }
-        const after = Object.fromEntries(Object.keys(changes).map((key) => [key, field(doc[block], key) ?? null]));
-        const actionView: SettingsAssistantAction = {
-          id: commandId,
-          kind: "settings",
-          title: title.slice(0, 100),
-          changes: Object.keys(changes).map((key) => `${block === "roles" ? `${doc.roles[key.split(".")[0]!]?.label ?? "角色"} · ` : ""}${FIELD_LABELS[key.split(".").at(-1)!] ?? key}：${displayValue(before[key], key.split(".").at(-1))} → ${displayValue(after[key], key.split(".").at(-1))}`),
-          status: "applied",
-          requiresConfirmation: false,
-          canUndo: !fromMainChat,
-        };
-        if (fromMainChat) {
-          state.mainActions = { ...state.mainActions, [commandId]: actionView };
-        } else {
-          state.actions.push({ view: actionView, block, before, after, revision: doc.revisions[block] });
-        }
-        applied = clone(doc) as KuloDurableSettings;
-        return clone(actionView);
-      }, BACKGROUND_CONTEXT);
-      if (applied) await this.#host.applied(applied);
-      if (!fromMainChat) await this.#emit();
-      return view;
-    });
-  }
-
-  async removeConnection(providerId: string, commandId: string): Promise<SettingsAssistantAction> {
-    const existing = await this.#existingAction(commandId);
-    if (existing) return existing;
-    const context = await this.#turn();
-    this.#assertWritable("model", context.clientId);
-    return this.#serialize(async () => {
-      const view = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const existing = state.actions.find((a) => a.view.id === commandId);
-        if (existing) return clone(existing.view);
-        this.#assertWritable("model", context.clientId);
-        const doc = await tx.doc(KuloSettingsDoc);
-        const provider = doc.model.customProviders?.find((entry) => entry.id === providerId);
-        if (!provider) throw new Error("只能移除已添加的自定义连接；订阅与凭证请在原设置页管理。");
-        const before: Record<string, unknown> = { customProviders: clone(doc.model.customProviders) };
-        const after: Record<string, unknown> = { customProviders: doc.model.customProviders!.filter((entry) => entry.id !== providerId) };
-        if (doc.model.defaultProvider === providerId) {
-          before.defaultProvider = doc.model.defaultProvider;
-          before.defaultModel = doc.model.defaultModel;
-          after.defaultProvider = "";
-          after.defaultModel = "";
-        }
-        const action: StoredAction = {
-          view: { id: commandId, kind: "settings", title: `移除 ${provider.name}`, changes: [`移除连接 ${provider.name} 及其保存的认证`, ...(doc.model.defaultProvider === providerId ? ["同时清除默认模型选择"] : [])], status: "pending", requiresConfirmation: true, canUndo: false },
-          block: "model", before, after, revision: doc.revisions.model,
-          removedProviderId: providerId,
-        };
-        state.actions.push(action);
-        return clone(action.view);
-      }, BACKGROUND_CONTEXT);
-      await this.#emit();
-      return view;
-    });
-  }
-
-  async lookupModelMetadata(input: {
-    providerId?: string;
-    preset?: string;
-    api?: CustomProviderApi;
-    modelIds?: string[];
-    forceRefresh?: boolean;
-  }): Promise<unknown> {
-    await this.#turn();
-    if (!this.#host.resolveModelMetadata) {
-      throw new Error("模型元数据目录当前不可用。");
-    }
-    const refresh = await this.#host.refreshModelMetadata?.(input.forceRefresh === true).catch((err) => ({
-      updated: false,
-      fromCache: true,
-      source: "bundled",
-      error: err instanceof Error ? err.message : String(err),
-    }));
-    const settingsView = this.#host.settings().blocks.model;
-    await this.#host.harness.commit(async (tx) => {
-      const doc = await tx.doc(SettingsAssistantDoc);
-      doc.observedRevisions.model = settingsView.revision;
-    }, BACKGROUND_CONTEXT);
-
-    const modelBlock = settingsView.value;
-    const providersCatalog = await this.#host.providers();
-    const resolveForConnection = async (params: {
-      providerId: string;
-      name: string;
-      api: CustomProviderApi;
-      preset?: string;
-      baseUrl?: string;
-      configuredModels: CustomModelConfig[];
-      requestedIds?: string[];
-    }) => {
-      const targetIds = params.requestedIds?.length
-        ? params.requestedIds
-        : params.configuredModels.map((item) => item.id);
-      const configuredById = new Map(params.configuredModels.map((item) => [item.id, item]));
-      const entries = await Promise.all(
-        targetIds.slice(0, 64).map(async (modelId) => {
-          const resolved = await this.#host.resolveModelMetadata!({
-            modelId,
-            api: params.api,
-            providerId: params.providerId,
-            ...(params.preset ? { preset: params.preset } : {}),
-            ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
-          });
-          const current = configuredById.get(modelId);
-          return {
-            id: modelId,
-            ...(current ? { current } : {}),
-            recommended: resolved.model,
-            ...(resolved.allowedThinkingWireValues ? { allowedThinkingWireValues: resolved.allowedThinkingWireValues } : {}),
-            nativeSearchAllowed: resolved.nativeSearchAllowed,
-          };
-        }),
-      );
-      return {
-        providerId: params.providerId,
-        name: this.#redact(params.name),
-        api: params.api,
-        ...(params.preset ? { preset: params.preset } : {}),
-        models: entries,
+  async #commitBlock(
+    block: P.SettingsBlockName, cmdId: string, fromMain: boolean, callerConvId: number | undefined, cid: string | undefined,
+    mutate: (s: SettingsAssistantState, doc: KuloDurableSettings) => { expectedRev: number; next: unknown; keys: string[]; title: string; changes?: string[]; noop?: P.SettingsAssistantAction },
+  ): Promise<P.SettingsAssistantAction> {
+    let applied: KuloDurableSettings | undefined;
+    const view = await this.#commitDoc(async (s, tx) => {
+      const dup = fromMain ? s.mainActions?.[cmdId] : s.actions.find((a) => a.view.id === cmdId)?.view;
+      if (dup) return cp(dup);
+      if (!fromMain) this.#assertWritable(block, cid);
+      const doc = await tx.doc(KuloSettingsDoc);
+      const res = mutate(s, doc);
+      if (res.noop) return res.noop;
+      const before = Object.fromEntries(res.keys.map((k) => [k, CX.readNestedField(doc[block], k) ?? null]));
+      applySettingsBlockUpdate(doc, block, res.expectedRev, res.next);
+      this.#recordRevs(s, fromMain, callerConvId, { [block]: doc.revisions[block] });
+      const after = Object.fromEntries(res.keys.map((k) => [k, CX.readNestedField(doc[block], k) ?? null]));
+      const actionView: P.SettingsAssistantAction = {
+        id: cmdId, kind: "settings", title: res.title.slice(0, 100), status: "applied", requiresConfirmation: false, canUndo: !fromMain,
+        changes: res.changes ?? res.keys.map((k) => SC.formatSettingsChangeLine(block, doc.roles, k, before[k], after[k])),
       };
-    };
-
-    if (input.providerId) {
-      const pid = input.providerId.trim();
-      if (pid === "kulo-gateway") {
-        const result = await resolveForConnection({
-          providerId: pid,
-          name: modelBlock.gatewayName?.trim() || "默认兼容网关",
-          api: modelBlock.apiMode,
-          baseUrl: modelBlock.baseUrl,
-          configuredModels: modelBlock.gatewayModels ?? [],
-          requestedIds: input.modelIds,
-        });
-        return { ...(refresh ? { registry: refresh } : {}), connections: [result] };
-      }
-      const custom = modelBlock.customProviders?.find((item) => item.id === pid);
-      if (custom) {
-        const result = await resolveForConnection({
-          providerId: custom.id,
-          name: custom.name,
-          api: custom.api,
-          preset: custom.preset,
-          baseUrl: custom.baseUrl,
-          configuredModels: custom.models,
-          requestedIds: input.modelIds,
-        });
-        return { ...(refresh ? { registry: refresh } : {}), connections: [result] };
-      }
-      const subModels = modelBlock.subscriptionModels?.[pid];
-      const subProvider = providersCatalog.find((item) => item.id === pid);
-      if (subModels || subProvider) {
-        const api = (subProvider?.models[0]?.api ?? input.api ?? "openai-responses") as CustomProviderApi;
-        const result = await resolveForConnection({
-          providerId: pid,
-          name: subProvider?.name ?? pid,
-          api,
-          preset: pid,
-          baseUrl: subProvider?.baseUrl,
-          configuredModels: subModels ?? [],
-          requestedIds: input.modelIds,
-        });
-        return { ...(refresh ? { registry: refresh } : {}), connections: [result] };
-      }
-      throw new Error(`未找到模型连接「${pid}」。`);
-    }
-
-    if (input.modelIds?.length) {
-      const api = input.api ?? "openai-responses";
-      const entries = await Promise.all(
-        input.modelIds.slice(0, 64).map(async (modelId) => {
-          const resolved = await this.#host.resolveModelMetadata!({
-            modelId,
-            api,
-            ...(input.preset ? { preset: input.preset } : {}),
-          });
-          return {
-            id: modelId,
-            recommended: resolved.model,
-            ...(resolved.allowedThinkingWireValues ? { allowedThinkingWireValues: resolved.allowedThinkingWireValues } : {}),
-            nativeSearchAllowed: resolved.nativeSearchAllowed,
-          };
-        }),
-      );
-      return { ...(refresh ? { registry: refresh } : {}), api, ...(input.preset ? { preset: input.preset } : {}), models: entries };
-    }
-
-    // No providerId & no modelIds: inspect ALL configured connections in a single round-trip.
-    const connections = [];
-    for (const custom of modelBlock.customProviders ?? []) {
-      connections.push(await resolveForConnection({
-        providerId: custom.id,
-        name: custom.name,
-        api: custom.api,
-        preset: custom.preset,
-        baseUrl: custom.baseUrl,
-        configuredModels: custom.models,
-      }));
-    }
-    if (!modelBlock.gatewayDisabled && (modelBlock.gatewayModels?.length ?? 0) > 0) {
-      connections.push(await resolveForConnection({
-        providerId: "kulo-gateway",
-        name: modelBlock.gatewayName?.trim() || "默认兼容网关",
-        api: modelBlock.apiMode,
-        baseUrl: modelBlock.baseUrl,
-        configuredModels: modelBlock.gatewayModels ?? [],
-      }));
-    }
-    for (const [pid, models] of Object.entries(modelBlock.subscriptionModels ?? {})) {
-      if (!models.length) continue;
-      const subProvider = providersCatalog.find((item) => item.id === pid);
-      const api = (subProvider?.models[0]?.api ?? "openai-responses") as CustomProviderApi;
-      connections.push(await resolveForConnection({
-        providerId: pid,
-        name: subProvider?.name ?? pid,
-        api,
-        preset: pid,
-        baseUrl: subProvider?.baseUrl,
-        configuredModels: models,
-      }));
-    }
-    return { ...(refresh ? { registry: refresh } : {}), connections };
-  }
-
-  async calibrateModels(
-    rawUpdates: string,
-    title: string | undefined,
-    commandId: string,
-  ): Promise<SettingsAssistantAction> {
-    const existing = await this.#existingAction(commandId);
-    if (existing) return existing;
-    const context = await this.#turn();
-    this.#assertWritable("model", context.clientId);
-    const updates: ModelCalibrationProviderUpdate[] = parseModelCalibrationUpdates(rawUpdates, (value) => this.#redact(value));
-    const providersCatalog = await this.#host.providers();
-
-    return this.#serialize(async () => {
-      let applied: KuloDurableSettings | undefined;
-      const view = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const repeated = state.actions.find((a) => a.view.id === commandId);
-        if (repeated) return clone(repeated.view);
-        this.#assertWritable("model", context.clientId);
-        const doc = await tx.doc(KuloSettingsDoc);
-        const expectedRevision = state.observedRevisions.model;
-        if (expectedRevision === undefined) {
-          throw new Error("请先读取模型配置或查询模型目录后再执行校准。");
-        }
-        if (doc.revisions.model !== expectedRevision) {
-          throw new Error("模型设置已被其他操作修改，请重新读取后再校准。");
-        }
-
-        const next = clone(doc.model);
-        const touchedKeys = new Set<string>();
-        const changes: string[] = [];
-        const changedProviders = new Set<string>();
-        let changedModels = 0;
-
-        for (const update of updates) {
-          const { providerId, models } = update;
-          let targetList: CustomModelConfig[] | undefined;
-          let targetApi: CustomProviderApi;
-          let targetBaseUrl = "";
-          let targetLabel = providerId;
-          let targetKey: "customProviders" | "gatewayModels" | "subscriptionModels";
-          let officialSearchAllowed = false;
-
-          if (providerId === "kulo-gateway") {
-            targetList = next.gatewayModels ?? [];
-            targetApi = next.apiMode;
-            targetBaseUrl = next.baseUrl;
-            targetLabel = next.gatewayName?.trim() || "默认兼容网关";
-            targetKey = "gatewayModels";
-            officialSearchAllowed = false;
-          } else {
-            const custom = next.customProviders?.find((entry) => entry.id === providerId);
-            if (custom) {
-              targetList = custom.models;
-              targetApi = custom.api;
-              targetBaseUrl = custom.baseUrl;
-              targetLabel = custom.name;
-              targetKey = "customProviders";
-              officialSearchAllowed =
-                Boolean(this.#host.isOfficialNativeSearchAllowed?.(providerId)) &&
-                supportsNativeWebSearch(custom.api, { baseUrl: custom.baseUrl, provider: custom.id });
-            } else if (next.subscriptionModels && Object.hasOwn(next.subscriptionModels, providerId)) {
-              const subProvider = providersCatalog.find((entry) => entry.id === providerId);
-              targetList = next.subscriptionModels[providerId]!;
-              targetApi = (subProvider?.models[0]?.api ?? "openai-responses") as CustomProviderApi;
-              targetBaseUrl = subProvider?.baseUrl ?? "";
-              targetLabel = subProvider?.name ?? providerId;
-              targetKey = "subscriptionModels";
-              officialSearchAllowed =
-                Boolean(this.#host.isOfficialNativeSearchAllowed?.(providerId)) &&
-                supportsNativeWebSearch(targetApi, { baseUrl: targetBaseUrl, provider: providerId });
-            } else {
-              throw new Error(`未找到可校准的连接「${providerId}」；新增连接请使用模型配置卡片。`);
-            }
-          }
-
-          for (const { id: modelId, patch } of models) {
-            const idx = targetList.findIndex((item) => item.id === modelId);
-            if (idx < 0) {
-              throw new Error(`连接「${targetLabel}」中不存在已添加的模型「${modelId}」；添加新模型请使用模型配置卡片。`);
-            }
-            const beforeModel = clone(targetList[idx]!);
-            const merged: CustomModelConfig = { ...beforeModel, ...patch, id: beforeModel.id };
-
-            // Keep vision aligned when modalities are updated without explicit vision flag.
-            if (patch.modalities !== undefined && patch.vision === undefined) {
-              merged.vision = patch.modalities.includes("image");
-            }
-            // Keep thinkingEnabled aligned when reasoning is toggled off without explicit thinkingEnabled.
-            if (patch.reasoning === false && patch.thinkingEnabled === undefined) {
-              merged.thinkingEnabled = false;
-              if (patch.thinkingLevels === undefined) delete merged.thinkingLevels;
-              if (patch.thinkingLevelMap === undefined) delete merged.thinkingLevelMap;
-            }
-            // If nativeTools.webSearch is explicitly enabled, enforce API and official-source guards.
-            if (patch.nativeTools?.webSearch === true) {
-              if (targetApi === "google-generative-ai" || targetApi === "google-vertex") {
-                throw new Error(`Google API 不支持将原生联网搜索与智能体函数工具同时使用，请保持「${modelId}」的联网搜索关闭。`);
-              }
-              if (!officialSearchAllowed) {
-                throw new Error(`连接「${targetLabel}」当前不支持开启「${modelId}」的原生联网搜索（仅支持原厂官方接口及 OpenRouter 官方接入）。`);
-              }
-            }
-            if (isConversationModel(merged) && typeof merged.contextWindow === "number" && typeof merged.maxTokens === "number" && merged.maxTokens > merged.contextWindow) {
-              throw new Error(`模型「${modelId}」的最大输出 (${merged.maxTokens}) 不能超过上下文窗口 (${merged.contextWindow})。`);
-            }
-
-            // Single-source validation identical to ModelConfiguration and Settings save.
-            validateConfigurationModel(merged, targetApi);
-            const [sanitized] = sanitizeCustomModelList([merged], targetApi);
-            if (!sanitized) {
-              throw new Error(`模型「${modelId}」的校准参数无效。`);
-            }
-
-            const diffLine = describeModelCalibrationDiff(targetLabel, beforeModel, sanitized);
-            if (diffLine) {
-              targetList[idx] = sanitized;
-              touchedKeys.add(targetKey);
-              changedProviders.add(providerId);
-              changedModels += 1;
-              changes.push(diffLine);
-
-              // Keep active default thinking level valid if the calibrated model is the current default.
-              if (
-                (next.defaultProvider === providerId || (!next.defaultProvider && providerId === "kulo-gateway")) &&
-                next.defaultModel === modelId &&
-                isConversationModel(sanitized)
-              ) {
-                const allowedEfforts = sanitized.reasoning === false || sanitized.thinkingEnabled === false
-                  ? ["off"]
-                  : sanitized.thinkingLevels?.map((level) => level.id);
-                if (allowedEfforts?.length && !allowedEfforts.includes(next.thinkingLevel)) {
-                  next.thinkingLevel = allowedEfforts.includes("medium") ? "medium" : allowedEfforts[0]!;
-                  touchedKeys.add("thinkingLevel");
-                }
-              }
-            }
-          }
-        }
-
-        if (changes.length === 0) {
-          return {
-            id: commandId,
-            kind: "settings" as const,
-            title: (title?.trim() || "模型配置无需调整").slice(0, 100),
-            changes: ["所选模型的当前参数已与目标配置一致，无需修改。"],
-            status: "applied" as const,
-            requiresConfirmation: false,
-            canUndo: false,
-          };
-        }
-
-        const before: Record<string, unknown> = {};
-        const after: Record<string, unknown> = {};
-        for (const key of touchedKeys) {
-          before[key] = field(doc.model, key) ?? null;
-        }
-        applySettingsBlockUpdate(doc, "model", expectedRevision, next);
-        state.observedRevisions.model = doc.revisions.model;
-        for (const key of touchedKeys) {
-          after[key] = field(doc.model, key) ?? null;
-        }
-
-        const defaultTitle = `已校准模型配置（${changedProviders.size} 个连接 · ${changedModels} 个模型）`;
-        const actionView: SettingsAssistantAction = {
-          id: commandId,
-          kind: "settings",
-          title: (title?.trim() || defaultTitle).slice(0, 100),
-          changes: changes.map((line) => this.#redact(line).slice(0, 300)),
-          status: "applied",
-          requiresConfirmation: false,
-          canUndo: true,
-        };
-        state.actions.push({
-          view: actionView,
-          block: "model",
-          before,
-          after,
-          revision: doc.revisions.model,
-        });
-        applied = clone(doc) as KuloDurableSettings;
-        return clone(actionView);
-      }, BACKGROUND_CONTEXT);
-
-      if (applied) await this.#host.applied(applied);
-      await this.#emit();
-      return view;
+      if (fromMain) { s.mainActions ??= {}; s.mainActions[cmdId] = actionView; }
+      else s.actions.push({ view: actionView, block, before, after, revision: doc.revisions[block] });
+      applied = cp(doc) as KuloDurableSettings;
+      return cp(actionView);
     });
+    if (applied) await this.#h.applied(applied);
+    if (!fromMain) await this.#emit();
+    return view;
   }
 
-  async registerLocalModel(input: LocalModelRegisterRequest, callerConversationId?: number, signal?: AbortSignal): Promise<LocalModelRegisterResult> {
-    if (!this.#host.registerLocalModel) throw new Error("当前环境不支持本地模型直连注册。");
-    for (const ctx of this.#contexts.values()) {
-      if (ctx.active && ctx.module === "models" && ctx.hasUnsavedChanges) throw new Error("模型设置页有尚未保存的修改，请先保存或放弃修改后再注册本地模型。");
-    }
-    const registered = await this.#host.registerLocalModel(input, signal);
-    const fromMainChat = await this.#isMainChatCaller(callerConversationId);
-    await this.#host.harness.commit(async (tx) => {
-      const state = await tx.doc(SettingsAssistantDoc);
-      state.observedRevisions.model = registered.settingsRevision;
-      if (fromMainChat && callerConversationId !== undefined) {
-        const convKey = String(callerConversationId);
-        state.mainObservedRevisions = { ...state.mainObservedRevisions, [convKey]: { ...state.mainObservedRevisions?.[convKey], model: registered.settingsRevision } };
-      }
-    }, BACKGROUND_CONTEXT);
-    return registered;
-  }
-
-  async clientAction(kind: "appearance" | "navigate", values: Pick<SettingsAssistantAction, "appearance" | "module" | "intent">, commandId: string, callerConversationId?: number): Promise<SettingsAssistantAction | { status: "unavailable"; reason: string }> {
-    const fromMainChat = await this.#isMainChatCaller(callerConversationId);
-    const existing = await this.#existingAction(commandId);
-    if (existing) return existing;
-    if (kind === "navigate" && values.intent) {
-      const expectedModule = values.intent === "add-connection" || values.intent === "add-ssh-credential" ? "connections"
-        : values.intent === "add-api" || values.intent === "add-oauth" ? "models"
-          : values.intent === "add-device" || values.intent === "join-device" ? "machines" : "identity";
-      if (values.module !== expectedModule) throw new Error("该操作与目标设置页不匹配。");
-    }
-    if (fromMainChat) {
-      const target = await this.#resolveMainChatClient(callerConversationId);
-      if (!target) {
-        return { status: "unavailable", reason: this.#contexts.size > 1 ? "当前有多个客户端窗口在线，无法唯一确认目标窗口；请在要操作的窗口里直接打开对应设置页。" : "当前未检测到在线界面窗口，无法自动执行界面操作；请直接在客户端界面中打开对应设置页。" };
-      }
-      return this.#serialize(async () => {
-        const view = await this.#host.harness.commit(async (tx) => {
-          const state = await tx.doc(SettingsAssistantDoc);
-          const repeated = state.actions.find((a) => a.view.id === commandId);
-          if (repeated) return clone(repeated.view);
-          const action: SettingsAssistantAction = {
-            id: commandId, kind, title: kind === "appearance" ? `切换为${values.appearance === "dark" ? "深色" : values.appearance === "light" ? "浅色" : "跟随系统"}` : "打开设置",
-            changes: [], status: "pending", requiresConfirmation: false, canUndo: false, clientId: target.clientId,
-            ...(kind === "navigate" ? { fromMainChat: true } : {}),
-            ...(kind === "appearance" ? { appearance: values.appearance, previousAppearance: target.appearance } : { module: values.module, ...(values.intent ? { intent: values.intent } : {}) }),
-          };
-          state.actions.push({ view: action });
-          return clone(action);
-        }, BACKGROUND_CONTEXT);
-        await this.#emit();
-        return view;
+  async update(block: P.SettingsBlockName, rawChanges: string, title: string, cmdId: string, callerConvId?: number) {
+    const fromMain = await this.#isMainChat(callerConvId);
+    const ex = await this.#existingAction(cmdId, fromMain);
+    if (ex) return ex;
+    const changes = SC.parseSettingsUpdateChanges(block, rawChanges, this.#h.settings().blocks.roles.value);
+    const ctx = fromMain ? undefined : await this.#turn();
+    this.#assertWritable(block, ctx?.clientId);
+    return this.#q.run(async () => {
+      const ms = this.#h.settings().blocks.model;
+      if (block === "model" || block === "roles") SC.validateSettingsModelChange(block, changes, ms.value, this.#h.settings().blocks.roles.value, await this.#h.providers());
+      return this.#commitBlock(block, cmdId, fromMain, callerConvId, ctx?.clientId, (s, doc) => {
+        if (block === "roles" && doc.revisions.model !== ms.revision) throw new Error("模型配置已发生变化，请重新读取设置后重试。");
+        const expectedRev = fromMain ? s.mainObservedRevisions?.[String(callerConvId)]?.[block] : s.observedRevisions[block];
+        if (expectedRev === undefined) throw new Error("请先读取相关设置再修改。");
+        const next = cp(doc[block]) as unknown as Record<string, unknown>;
+        for (const [k, v] of Object.entries(changes)) CX.assignNestedField(next, k, v);
+        return { expectedRev, next, keys: Object.keys(changes), title };
       });
-    }
-    const context = await this.#turn();
-    return this.#serialize(async () => {
-      const view = await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const existing = state.actions.find((a) => a.view.id === commandId);
-        if (existing) return clone(existing.view);
-        if (kind === "navigate" && values.module && values.module !== "workers") {
-          const live = this.#contexts.get(context.clientId);
-          if (live && !live.hasUnsavedChanges) this.#contexts.set(context.clientId, { ...live, module: values.module });
-          if (state.turnContext && !state.turnContext.hasUnsavedChanges) state.turnContext.module = values.module;
-        }
-        const action: SettingsAssistantAction = {
-          id: commandId, kind, title: kind === "appearance" ? `切换为${values.appearance === "dark" ? "深色" : values.appearance === "light" ? "浅色" : "跟随系统"}` : "打开设置", changes: [],
-          status: "pending", requiresConfirmation: false, canUndo: false,
-          clientId: context.clientId,
-          ...(kind === "appearance" ? { appearance: values.appearance, previousAppearance: this.#contexts.get(context.clientId)?.appearance ?? context.appearance } : { module: values.module, ...(values.intent ? { intent: values.intent } : {}) }),
-        };
-        state.actions.push({ view: action });
-        return clone(action);
-      }, BACKGROUND_CONTEXT);
-      await this.#emit();
-      return view;
     });
   }
 
-  async decide(actionId: string, decision: SettingsAssistantDecision, clientId: string, error?: string, expectedTopicId?: string | null): Promise<void> {
+  async removeConnection(providerId: string, cmdId: string) {
+    const ex = await this.#existingAction(cmdId);
+    if (ex) return ex;
+    const ctx = await this.#turn();
+    this.#assertWritable("model", ctx.clientId);
+    return this.#commitAction(cmdId, async (_s, tx) => {
+      this.#assertWritable("model", ctx.clientId);
+      return SA.buildRemoveConnectionAction(await tx.doc(KuloSettingsDoc), providerId, cmdId);
+    });
+  }
+
+  async lookupModelMetadata(input: { providerId?: string; preset?: string; api?: P.CustomProviderApi; modelIds?: string[]; forceRefresh?: boolean }) {
+    await this.#turn();
+    if (!this.#h.resolveModelMetadata) throw new Error("模型元数据目录当前不可用。");
+    const ms = this.#h.settings().blocks.model;
+    await this.#commitDoc((s) => { s.observedRevisions.model = ms.revision; });
+    return SC.lookupModelMetadataView(input, ms.value, await this.#h.providers(), {
+      resolve: this.#h.resolveModelMetadata, refresh: this.#h.refreshModelMetadata, redact: (t) => this.#redact(t),
+    });
+  }
+
+  async calibrateModels(rawUpdates: string, title: string | undefined, cmdId: string) {
+    const ex = await this.#existingAction(cmdId);
+    if (ex) return ex;
+    const ctx = await this.#turn();
+    this.#assertWritable("model", ctx.clientId);
+    const updates = SC.parseModelCalibrationUpdates(rawUpdates, (v) => this.#redact(v));
+    const catalog = await this.#h.providers();
+    return this.#q.run(() => this.#commitBlock("model", cmdId, false, undefined, ctx.clientId, (s, doc) => {
+      const expectedRev = s.observedRevisions.model;
+      if (expectedRev === undefined) throw new Error("请先读取模型配置或查询模型目录后再执行校准。");
+      if (doc.revisions.model !== expectedRev) throw new Error("模型设置已被其他操作修改，请重新读取后再校准。");
+      const next = cp(doc.model);
+      const { touchedKeys, changes, changedProviders, changedModels } = SC.applyCalibrationUpdatesToModelConfig(next, updates, catalog, this.#h.isOfficialNativeSearchAllowed);
+      if (!changes.length) {
+        return {
+          expectedRev, next, keys: [], title: "",
+          noop: {
+            id: cmdId, kind: "settings", title: (title?.trim() || "模型配置无需调整").slice(0, 100),
+            changes: ["所选模型的当前参数已与目标配置一致，无需修改。"], status: "applied", requiresConfirmation: false, canUndo: false,
+          },
+        };
+      }
+      return {
+        expectedRev, next, keys: [...touchedKeys],
+        title: title?.trim() || `已校准模型配置（${changedProviders.size} 个连接 · ${changedModels} 个模型）`,
+        changes: changes.map((l) => this.#redact(l).slice(0, 300)),
+      };
+    }));
+  }
+
+  async registerLocalModel(input: LocalModelRegisterRequest, callerConvId?: number, signal?: AbortSignal) {
+    if (!this.#h.registerLocalModel) throw new Error("当前环境不支持本地模型直连注册。");
+    for (const c of this.#ctx.values()) {
+      if (c.active && c.module === "models" && c.hasUnsavedChanges) throw new Error("模型设置页有尚未保存的修改，请先保存或放弃修改后再注册本地模型。");
+    }
+    const reg = await this.#h.registerLocalModel(input, signal);
+    const fromMain = await this.#isMainChat(callerConvId);
+    await this.#commitDoc((s) => { s.observedRevisions.model = reg.settingsRevision; if (fromMain) this.#recordRevs(s, true, callerConvId, { model: reg.settingsRevision }); });
+    return reg;
+  }
+
+  async clientAction(kind: "appearance" | "navigate", values: Pick<P.SettingsAssistantAction, "appearance" | "module" | "intent">, cmdId: string, callerConvId?: number): Promise<P.SettingsAssistantAction | { status: "unavailable"; reason: string }> {
+    const fromMain = await this.#isMainChat(callerConvId);
+    const ex = await this.#existingAction(cmdId);
+    if (ex) return ex;
+    if (kind === "navigate") SA.assertNavigateIntentMatches(values.module, values.intent);
+    const target = fromMain ? await this.#resolveMainChatClient(callerConvId) : await this.#turn();
+    if (!target) {
+      return {
+        status: "unavailable",
+        reason: this.#ctx.size > 1 ? "当前有多个客户端窗口在线，无法唯一确认目标窗口；请在要操作的窗口里直接打开对应设置页。"
+          : "当前未检测到在线界面窗口，无法自动执行界面操作；请直接在客户端界面中打开对应设置页。",
+      };
+    }
+    return this.#commitAction(cmdId, (s) => {
+      if (!fromMain && kind === "navigate" && values.module && values.module !== "workers") {
+        const live = this.#ctx.get(target.clientId);
+        if (live && !live.hasUnsavedChanges) this.#ctx.set(target.clientId, { ...live, module: values.module });
+        if (s.turnContext && !s.turnContext.hasUnsavedChanges) s.turnContext.module = values.module;
+      }
+      const prevApp = fromMain ? target.appearance : (this.#ctx.get(target.clientId)?.appearance ?? target.appearance);
+      return { view: SA.buildClientActionView(kind, values, cmdId, target.clientId, fromMain, prevApp) };
+    });
+  }
+
+  async decide(actionId: string, decision: P.SettingsAssistantDecision, clientId: string, error?: string, expectedTopicId?: string | null) {
     if (!["confirm", "reject", "undo", "client-applied", "client-failed"].includes(decision)) throw new Error("无效的操作决定。");
-    await this.#serialize(async () => {
-      const snapshot = await this.#host.harness.snapshot(SettingsAssistantDoc, BACKGROUND_CONTEXT);
-      const isClientReceipt = decision === "client-applied" || decision === "client-failed";
-      if (expectedTopicId !== undefined && !isClientReceipt) assertExpected(snapshot, expectedTopicId);
-      const workspace = snapshot?.actions.find((item) => item.view.id === actionId);
-      if (workspace?.view.historical) throw new Error("历史回执仅供查看，请重新发起设置操作。");
-      if (workspace?.deviceOperation) {
-        if (workspace.view.clientId && workspace.view.clientId !== clientId) throw new Error("此操作属于另一台浏览器。");
-        const view = this.#deviceActionView(workspace);
-        if (view.status !== "pending") return;
-        if (decision === "reject") {
-          await this.#host.harness.commit(async (tx) => {
-            const found = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId);
-            if (found) found.view.status = "rejected";
-          }, BACKGROUND_CONTEXT);
-          await this.#emit();
-          return;
-        }
-        if (decision !== "confirm") return;
-        const current = this.#contexts.get(clientId);
-        if (current?.hasUnsavedChanges) throw new Error("当前页面有尚未保存的修改，请先保存或放弃修改。");
-        const op = workspace.deviceOperation;
-        let result: unknown;
-        let change: PreparedDeviceRoleChange | undefined;
-        if (op.kind === "device-leave") {
-          result = { targetRole: "hub" };
-        } else {
-          const controller = this.#host.deviceController?.();
-          if (!controller) throw new Error("当前环境不支持设备互联管理。");
-          if (op.kind === "device-disable") {
-            result = await controller.setEnabled(false, true, clientId);
-          } else if (op.kind === "device-remove") {
-            await controller.removeDevice(op.deviceId, true);
-            result = { removed: op.deviceId };
-          } else if (op.kind === "device-ssh-add") {
-            if (!op.connectionId) throw new Error("旧版 SSH 接入确认已失效，请先在「授权凭据」验证 SSH 凭据后重新发起。");
-            result = await controller.addSsh({ connectionId: op.connectionId, ...(op.name ? { name: op.name } : {}), ...(op.rootDir ? { rootDir: op.rootDir } : {}) });
-          } else if (op.kind === "device-join") {
-            if (!controller.canSwitchRole() || !controller.view(clientId).canSwitchRole || !controller.joinPeer || !this.#host.joinStaging) {
-              throw new Error("当前运行模式不支持直接切换接入其他主机。");
-            }
-            const force = op.force === true || controller.roleStatus?.(actionId)?.code === "local_tasks_running";
-            try {
-              if (workspace.view.status === "submitted") change = await controller.resumeJoin?.(actionId, op.hubUrl, force);
-              if (!change) {
-                const { ref: _ref, expiresAt: _expiresAt, ...invitation } = this.#host.joinStaging.resolve(op.joinRef);
-                change = await controller.joinPeer(invitation, force, actionId);
-              }
-            } catch (error) {
-              if (error && typeof error === "object" && "code" in error && error.code === "local_tasks_running") {
-                await this.#host.harness.commit(async (tx) => {
-                  const found = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId);
-                  if (found?.deviceOperation?.kind === "device-join") {
-                    found.deviceOperation.force = true;
-                    found.view.description = "本机当前有未结束的任务。继续接入将停止这些任务并保留本地历史。";
-                  }
-                }, BACKGROUND_CONTEXT);
-                await this.#emit();
-              }
-              throw error;
-            }
-            result = change.receipt;
-          }
-        }
-        try {
-          await this.#host.harness.commit(async (tx) => {
-            const found = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId);
-            if (found) {
-              found.view.status = op.kind === "device-join" || op.kind === "device-leave" ? "submitted" : "applied";
-              delete found.view.error;
-              if (result !== undefined) found.workspaceResult = clone(result);
-            }
-          }, BACKGROUND_CONTEXT);
-        } catch (error) {
-          change?.cancel();
-          throw error;
-        }
-        try { await this.#emit(); }
-        finally {
-          if (change && op.kind === "device-join") {
-            const prepared = change;
-            setImmediate(() => void prepared.start().then(async () => {
-              if (prepared.receipt.status === "ready") this.#host.joinStaging?.consume(op.joinRef);
-              if (!this.#closed) await this.#emit();
-            }).catch(() => { if (!this.#closed) console.error("设备切换回执未能同步至设置对话。"); }));
-          }
-        }
-        return;
-      }
-      if (workspace?.workspaceUndoOperation) {
-        if (workspace.view.clientId !== clientId || !this.#contexts.has(clientId)) throw new Error("此操作属于另一台浏览器。");
-        if (decision !== "undo" || workspace.view.status !== "applied" || !workspace.view.canUndo) return;
-        if (!this.#host.applyWorkspaceOperation) throw new Error("能力管理不可用。");
-        await this.#host.applyWorkspaceOperation(workspace.workspaceUndoOperation);
-        await this.#host.harness.commit(async (tx) => {
-          const item = (await tx.doc(SettingsAssistantDoc)).actions.find((entry) => entry.view.id === actionId);
-          if (item?.view.status === "applied") { item.view.status = "undone"; item.view.canUndo = false; }
-        }, BACKGROUND_CONTEXT);
-        await this.#emit();
-        return;
-      }
-      if (workspace?.workspaceOperation) {
-        if (workspace.view.clientId !== clientId || !this.#contexts.has(clientId)) throw new Error("此操作属于另一台浏览器。");
-        if (workspace.view.status !== "pending") return;
-        if (decision === "reject") {
-          await this.#host.harness.commit(async (tx) => { const found = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId); if (found?.view.status === "pending") found.view.status = "rejected"; }, BACKGROUND_CONTEXT);
-        } else if (decision === "confirm") {
-          if (!this.#host.applyWorkspaceOperation) throw new Error("能力管理不可用。");
-          const result = await this.#host.applyWorkspaceOperation(workspace.workspaceOperation);
-          await this.#host.harness.commit(async (tx) => { const found = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId); if (found) { found.view.status = "applied"; found.workspaceResult = clone(result); } }, BACKGROUND_CONTEXT);
-        }
-        await this.#emit();
-        return;
-      }
-      let applied: KuloDurableSettings | undefined;
-      let cleanupProviderId: string | undefined;
-      await this.#host.harness.commit(async (tx) => {
-        const state = await tx.doc(SettingsAssistantDoc);
-        const action = state.actions.find((item) => item.view.id === actionId);
-        if (!action) throw new Error("操作不存在。");
-        const view = action.view;
-        if (view.kind !== "settings" && view.clientId && view.clientId !== clientId) throw new Error("此操作属于另一台浏览器。");
-        if (decision === "confirm" && action.cleanupPending && action.removedProviderId) {
-          cleanupProviderId = action.removedProviderId;
-          return;
-        }
-        if (decision === "reject" && action.cleanupPending) throw new Error("连接已移除，请重试确认以完成认证清理。");
-        if (view.kind !== "settings") {
-          if (view.kind === "appearance-customization" && !this.#contexts.has(clientId)) throw new Error("原窗口尚未连接，请重新加载后继续。");
-          if (decision === "reject" && view.status === "pending") { view.status = "rejected"; return; }
-          if (decision === "undo" && (view.kind === "appearance" || view.kind === "appearance-customization") && view.status === "applied" && view.canUndo) {
-            view.status = "undone";
-            view.canUndo = false;
-          } else if (view.status === "pending" && decision === "client-applied") {
-            if (view.fromMainChat && view.kind === "navigate") {
-              state.actions = state.actions.filter((item) => item.view.id !== actionId);
-              return;
-            }
-            view.status = "applied";
-            view.canUndo = view.kind === "appearance" || view.kind === "appearance-customization";
-          } else if (view.status === "pending" && decision === "client-failed") {
-            if (view.fromMainChat && view.kind === "navigate") {
-              state.actions = state.actions.filter((item) => item.view.id !== actionId);
-              return;
-            }
-            view.status = "failed";
-            view.error = error?.slice(0, 300) || "操作未完成";
-          }
-          return;
-        }
-        if (decision === "reject" && view.status === "pending") { view.status = "rejected"; return; }
-        const undo = decision === "undo" && view.status === "applied" && view.canUndo;
-        const confirm = decision === "confirm" && view.status === "pending" && view.requiresConfirmation;
-        if (!undo && !confirm) return;
-        this.#assertWritable(action.block!, clientId);
-        const doc = await tx.doc(KuloSettingsDoc);
-        const block = action.block!;
-        if (confirm && doc.revisions[block] !== action.revision) throw new Error("设置已发生变化，请重新发起操作。");
-        const expected = undo ? action.after! : action.before!;
-        const changes = undo ? action.before! : action.after!;
-        for (const [key, value] of Object.entries(expected)) {
-          if (!same(field(doc[block], key) ?? null, value)) throw new Error("相关设置已被修改，无法覆盖；请重新发起操作。");
-        }
-        const next = clone(doc[block]) as unknown as Record<string, unknown>;
-        for (const [key, value] of Object.entries(changes)) assignField(next, key, value === null ? undefined : value);
-        applySettingsBlockUpdate(doc, block, doc.revisions[block], next);
-        view.status = undo ? "undone" : "applied";
-        view.canUndo = !undo && !action.removedProviderId;
-        if (action.removedProviderId && !undo) {
-          action.cleanupPending = true;
-          cleanupProviderId = action.removedProviderId;
-        }
-        applied = clone(doc) as KuloDurableSettings;
-      }, BACKGROUND_CONTEXT);
-      if (applied) await this.#host.applied(applied);
-      if (cleanupProviderId) {
-        try {
-          await this.#host.removeProviderAuth(cleanupProviderId);
-          await this.#host.harness.commit(async (tx) => {
-            const action = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId)!;
-            action.cleanupPending = false;
-            action.view.status = "applied";
-            delete action.view.error;
-          }, BACKGROUND_CONTEXT);
-        } catch (cause) {
-          await this.#host.harness.commit(async (tx) => {
-            const action = (await tx.doc(SettingsAssistantDoc)).actions.find((item) => item.view.id === actionId)!;
-            action.view.status = "pending";
-            action.view.error = "连接已移除，认证清理失败。请重试确认。";
-          }, BACKGROUND_CONTEXT);
-          await this.#emit();
-          throw new Error("连接已移除，认证清理失败。请重试确认。", { cause });
-        }
-      }
-      await this.#emit();
+    await this.#q.run(async () => {
+      const snap = await this.#snap();
+      if (expectedTopicId !== undefined && decision !== "client-applied" && decision !== "client-failed") SA.assertExpectedSettingsTopic(snap, expectedTopicId);
+      await SA.executeSettingsDecision(actionId, decision, clientId, error, snap?.actions.find((i) => i.view.id === actionId), this.#actionCtrl());
     });
   }
 }
 
 export function createSettingsAssistantExtension(get: () => SettingsAssistant) {
-  const result = (value: unknown) => ({ output: [{ type: "text" as const, text: JSON.stringify(value) }] });
   return defineExtension({
     name: "kulo-settings-assistant",
     sections: [section("kulo_settings", async () => buildSettingsAssistantPrompt(await get().promptTurn()), { tag: false })],
     tools: [
-      defineTool({ name: "kulo_connection_prepare", description: "Open a secret/authorization form in the right-hand Settings chat for preset apps (`category='app'`, `app_id`), remote official/custom MCP apps (`kind='mcp'`, `mcp_preset_id` or public HTTPS `url`), website/server logins (`category='credential'`), or user notes (`category='information'`). Accepts public metadata and field labels only—never secret values, local stdio commands, or loopback/private URLs. 关键词：准备连接表单 录入密码密钥 新增SSH服务器账号 连接MCP应用", parameters: obj({ kind: opt(oneOf(["ssh", "account", "api-key", "custom", "app", "mcp"])), category: opt(oneOf(["app", "credential", "information"])), app_id: opt(oneOf(["messages", "mail", "github", "figma"])), mcp_preset_id: opt(str()), mcp_auth_mode: opt(oneOf(["oauth", "bearer", "header", "none"])), connection_id: opt(str()), name: opt(str()), host: opt(str()), port: opt(num()), username: opt(str()), url: opt(str()), auth_type: opt(oneOf(["bearer", "basic", "header"])), header_name: opt(str()), type_label: opt(str()), instructions: opt(str()), credential_fields: opt(arr(obj({ key: str(), label: str() }))) }), deferred: true, replay: "safe", execute: async (args, api) => {
-        publicConnectionArguments(args, ["kind", "category", "app_id", "mcp_preset_id", "mcp_auth_mode", "connection_id", "name", "host", "port", "username", "url", "auth_type", "header_name", "type_label", "instructions", "credential_fields"]);
-        return result(await get().prepareConnection({ kind: args.kind, category: args.category, appId: args.app_id, mcpPresetId: args.mcp_preset_id, mcpAuthMode: args.mcp_auth_mode, connectionId: args.connection_id, name: args.name, host: args.host, port: args.port, username: args.username, url: args.url, authType: args.auth_type, headerName: args.header_name, typeLabel: args.type_label, instructions: args.instructions, credentialFields: args.credential_fields }, api.callId));
-      } }),
-      defineTool({ name: "kulo_settings_remove_connection", description: "Propose removing a custom model connection via a user confirmation card (not applied until confirmed). 关键词：移除模型连接 删除自定义供应商连接", parameters: obj({ provider_id: str() }), deferred: true, execute: async (args, api) => result(await get().removeConnection(args.provider_id, api.callId)) }),
+      defineTool({
+        name: "kulo_connection_prepare",
+        description:
+          "Open a secret/authorization form in the right-hand Settings chat for preset apps (`category='app'`, `app_id`), "
+          + "remote official/custom MCP apps (`kind='mcp'`, `mcp_preset_id` or public HTTPS `url`), website/server logins "
+          + "(`category='credential'`), or user notes (`category='information'`). Accepts public metadata and field labels only—"
+          + "never secret values, local stdio commands, or loopback/private URLs. 关键词：准备连接表单 录入密码密钥 新增SSH服务器账号 连接MCP应用",
+        parameters: toolObj({
+          kind: optEnum(["ssh", "account", "api-key", "custom", "app", "mcp"]),
+          category: optEnum(["app", "credential", "information"]),
+          app_id: optEnum(["messages", "mail", "github", "figma"]),
+          mcp_preset_id: optStr(), mcp_auth_mode: optEnum(["oauth", "bearer", "header", "none"]),
+          connection_id: optStr(), name: optStr(), host: optStr(), port: optNum(), username: optStr(), url: optStr(),
+          auth_type: optEnum(["bearer", "basic", "header"]), header_name: optStr(),
+          type_label: optStr(), instructions: optStr(), credential_fields: opt(arr(obj({ key: str(), label: str() }))),
+        }),
+        deferred: true, replay: "safe",
+        execute: async (a, api) => jsonToolResult(await get().prepareConnection(SA.mapConnectionPrepareArgs(a), api.callId)),
+      }),
+      defineTool({
+        name: "kulo_settings_remove_connection",
+        description: "Propose removing a custom model connection via a user confirmation card (not applied until confirmed). 关键词：移除模型连接 删除自定义供应商连接",
+        parameters: toolObj({ provider_id: str() }), deferred: true,
+        execute: async (a, api) => jsonToolResult(await get().removeConnection(a.provider_id, api.callId)),
+      }),
     ],
   });
 }
