@@ -9,30 +9,26 @@ import { useKuloAppearance } from "./kulo-appearance";
 import { AttachmentLightbox, composerPlaceholder, KuloComposer } from "./kulo-composer";
 import { translate as t, useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
-import type { PendingSubmissionBackup } from "./features/chat/chat-submissions";
+import type { PendingSubmissionBackup } from "./features/chat/reliable-outbox";
 import { ConversationMessageList } from "./features/chat/conversation-message-row";
-import { ConversationOutline } from "./features/chat/conversation-outline";
-import { ConversationScene } from "./features/chat/conversation-scene";
-import { visibleTaskSubmissionStatus } from "./features/chat/delivery-status";
+import { ConversationOutline, ConversationScene, KuloTurnErrorCard, visibleTaskSubmissionStatus } from "./features/chat/conversation-scene";
+import { listenAll } from "./features/chat/message-motion";
 import { PreviewCommandProvider } from "./features/chat/modal-footer-composer";
-import { KuloTurnErrorCard } from "./features/chat/turn-error-card";
 import { useChatSubmission } from "./features/chat/use-chat-submission";
-import { listenAll } from "./features/chat/use-content-motion";
 import { ClusterStatusBanner } from "./features/cluster/cluster-status-banner";
 import { useClusterFailover } from "./features/cluster/use-cluster-failover";
 import { useKuloNotifications } from "./features/notifications/use-kulo-notifications";
-import { ArchivedTopicBar, ConversationBanners } from "./features/shell/archived-topic-bar";
 import { useConversationState } from "./features/shell/use-conversation-state";
 import {
   errMsg, focusRef, readStoredPref, usePreviewCommandContextValue, useTicketProjection,
   useWorkbenchOverlays, useWorkbenchSettings, useWorkbenchShortcuts, writeStoredPref,
 } from "./features/shell/use-workbench-state";
 import { WorkbenchShell, type WindowSizeClass } from "./features/shell/workbench-shell";
-import { WorkbenchTitlebar } from "./features/shell/workbench-titlebar";
+import { ArchivedTopicBar, ConversationBanners, WorkbenchTitlebar } from "./features/shell/workbench-titlebar";
 import { ShortcutSaveProvider, useShortcutSaveTrigger } from "./features/shortcuts/shortcuts";
-import type { TaskChatReturn } from "./features/tasks/task-navigation";
+import type { TaskChatReturn } from "./features/tasks/task-model";
 import { KuloTaskRail } from "./features/tasks/task-rail";
-import { useTaskRailClearAllHost } from "./features/tasks/task-rail-clear-all";
+import { useTaskRailClearAllHost } from "./features/tasks/task-rail";
 import { conversationViewKey } from "./features/topics/topic-drafts";
 import { TopicsSidebar } from "./features/topics/topics-sidebar";
 import { useTopicActivity } from "./features/topics/use-topic-activity";
@@ -67,7 +63,7 @@ function NavToggle({ expanded, onToggle }: { expanded: boolean; onToggle: () => 
   );
 }
 
-export function App() { return <ShortcutSaveProvider><AppShell /></ShortcutSaveProvider>; }
+export const App = () => <ShortcutSaveProvider><AppShell /></ShortcutSaveProvider>;
 
 function AppShell() {
   useKuloAppearance();
@@ -116,7 +112,9 @@ function AppShell() {
   const rightExpanded = sizeClass === "expanded" ? !(settingsMode ? ws.rightCollapsed : collapsed.right) : sheet === "right";
   const ov = useWorkbenchOverlays({ connected, deliveryScope, settingsMode, rightExpanded, sendWsWithAck: hub.sendWsWithAck });
 
-  useEffect(() => { if ((sheet === "left" && sizeClass !== "compact") || (sheet === "right" && sizeClass === "expanded")) setSheet(undefined); }, [sheet, sizeClass, settingsMode]);
+  useEffect(() => {
+    if ((sheet === "left" && sizeClass !== "compact") || (sheet === "right" && sizeClass === "expanded")) setSheet(undefined);
+  }, [sheet, sizeClass, settingsMode]);
   useEffect(() => {
     writeStoredPref("kulo:left-collapsed", collapsed.left);
     writeStoredPref("kulo:right-collapsed", collapsed.right);
@@ -146,7 +144,8 @@ function AppShell() {
   rowRef.current = { conv, s, sub };
   const rowHandlers = useMemo(() => ({
     onNavigateReply: (messageId: number) => rowRef.current.conv.navigate({ topicId: rowRef.current.s.activeTopicId, messageId }),
-    onRetrySubmission: (target: PendingSubmissionBackup) => { void rowRef.current.sub.dispatchSubmissionWithAck(target).catch((e: unknown) => setActionError(errMsg(e, "无法恢复待发消息", "Could not restore the pending message"))); },
+    onRetrySubmission: (target: PendingSubmissionBackup) =>
+      void rowRef.current.sub.dispatchSubmissionWithAck(target).catch((e: unknown) => setActionError(errMsg(e, "无法恢复待发消息", "Could not restore the pending message"))),
     onEditSubmission: (target: PendingSubmissionBackup) => rowRef.current.conv.recoverSub(target),
     onResumePaused: () => rowRef.current.sub.resumeQueuedMessages(rowRef.current.s.activeTopicId),
     isEditingSubmission: (b: PendingSubmissionBackup) => rowRef.current.s.editingSubmissionRef.current.has(rowRef.current.conv.scopedKey(b.draftKey, b.outboxScope)),
@@ -177,8 +176,8 @@ function AppShell() {
     <>
       <ClusterStatusBanner controller={failover} />
       <VoiceCallErrorBanner connected={connected} onOpenCall={openCallPanel}
-        onErrorShown={() => { if (sizeClass === "compact") setSheet((c) => (c === "left" ? undefined : c)); }}
-        onAfterDismiss={() => { if (!settingsMode && !pid) focusRef(composerRef, true); }} />
+        onErrorShown={() => void (sizeClass === "compact" && setSheet((c) => (c === "left" ? undefined : c)))}
+        onAfterDismiss={() => void (!settingsMode && !pid && focusRef(composerRef, true))} />
       <ConversationBanners
         settingsMode={settingsMode} projectedTicketId={pid} topBannerError={conv.topError} orphanedSubmission={conv.orphanSub}
         failedTaskSubmission={proj.failedSub} outboxReady={hub.outboxReady} viewingHistory={s.viewingHistory} onOpenModelSettings={ws.openModels}
@@ -244,7 +243,8 @@ function AppShell() {
                     conv.scrollLatestRef.current = false;
                     conv.onScroll();
                   }}
-                  onWheel={() => { conv.chatNavRef.current = false; }} onTouchStart={() => { conv.chatNavRef.current = false; }}
+                  onWheel={() => void (conv.chatNavRef.current = false)}
+                  onTouchStart={() => void (conv.chatNavRef.current = false)}
                 >
                   <div key={streamKey} className="kulo-conversation-stream">
                     {conv.canLoadHistory && (

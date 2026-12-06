@@ -1,12 +1,316 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Button, Skeleton } from "@heroui/react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Alert, Button, Chip, Disclosure, Skeleton, toast, Tooltip } from "@heroui/react";
+import { getMessageParts, isLegacyRelayDisplayText, type ChatDisplayItem, type FriendlyErrorDescriptor } from "@kulo/protocol";
+import { useFocusVisible } from "react-aria";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { getReducedContentMotion, useReducedContentMotion } from "./use-content-motion";
-import "./chat-initial-state.css";
+import { KuloIcon } from "../../kulo-icon";
+import { getReducedContentMotion, listenAll, useClipboardCopy, useReducedContentMotion } from "./message-motion";
+import { chatDeliveryLabel, legacyInvitationCode, type ChatViewItem, type PendingSubmissionBackup, type SubmissionState } from "./reliable-outbox";
+import "./chat-ui.css";
+import "./conversation-outline.css";
+
+export const TRANSIENT_DELIVERY_DELAY_MS = 2000;
+const isTransient = (state: SubmissionState | undefined, connected: boolean) => connected && (state === "queued" || state === "sending");
+const hidden = (state: SubmissionState | undefined, createdAt: number | undefined, connected: boolean, now: number) =>
+  isTransient(state, connected) && (createdAt !== undefined ? now - createdAt : 0) < TRANSIENT_DELIVERY_DELAY_MS;
+
+export const visibleChatDeliveryLabel = (item: ChatViewItem, connected: boolean, now: number) => {
+  const label = chatDeliveryLabel(item);
+  return !label || hidden(item.clientSubmission?.state, item.createdAt, connected, now) ? undefined : label;
+};
+export const visibleTaskSubmissionStatus = (sub: PendingSubmissionBackup | undefined, connected: boolean, now: number) =>
+  !sub || hidden(sub.state, sub.createdAt, connected, now) ? undefined
+    : sub.state === "sending" ? t("发送中", "Sending") : sub.state === "queued" ? t("待发送", "Queued") : t("待确认", "Awaiting confirmation");
+export function nextTransientDeliveryRevealMs(entries: readonly { state?: SubmissionState; createdAt?: number }[], connected: boolean, now: number): number | undefined {
+  const rems = connected ? entries.filter((e) => isTransient(e.state, true) && e.createdAt !== undefined).map((e) => e.createdAt! + TRANSIENT_DELIVERY_DELAY_MS - now).filter((r) => r > 0) : [];
+  return rems.length ? Math.min(...rems) : undefined;
+}
+export function useDeliveryStatusClock(entries: readonly { state?: SubmissionState; createdAt?: number }[], connected: boolean): number {
+  const [, setTick] = useState(0);
+  const now = Date.now();
+  const delay = nextTransientDeliveryRevealMs(entries, connected, now);
+  useEffect(() => {
+    if (delay === undefined) return;
+    const timer = window.setTimeout(() => setTick((v) => v + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [delay]);
+  return now;
+}
+
+export function UserDeliveryStatus(p: {
+  item: ChatViewItem; status?: string; backup?: PendingSubmissionBackup;
+  outboxReady: boolean; editing: boolean; isLastPaused: boolean; resumingPaused: boolean; liveBusy: boolean;
+  onRetry: (b: PendingSubmissionBackup) => void; onEdit: (b: PendingSubmissionBackup) => void; onResumePaused: () => void;
+}) {
+  if (!p.status) return null;
+  const { state, errorCode } = p.item.clientSubmission ?? {};
+  const name = p.item.text.trim().slice(0, 24) || p.item.attachments?.[0]?.name || t("附件消息", "Attachment message");
+  const canRetry = Boolean(p.backup && state === "failed" && errorCode !== "request_intent_conflict" && errorCode !== legacyInvitationCode);
+  return (
+    <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
+      <span className={state === "failed" ? "min-w-0 max-w-full break-words text-danger" : undefined} role={state === "failed" ? "alert" : "status"}>{p.status}</span>
+      {canRetry && p.backup && <Button size="sm" variant="ghost" isDisabled={!p.outboxReady || p.editing} aria-label={t(`重试发送：${name}`, `Retry sending: ${name}`)} onPress={() => p.onRetry(p.backup!)}>{t("重试发送", "Retry sending")}</Button>}
+      {p.backup && state === "failed" && <Button size="sm" variant="ghost" aria-label={t(`编辑未发送的消息：${name}`, `Edit unsent message: ${name}`)} onPress={() => p.onEdit(p.backup!)}>{t("编辑", "Edit")}</Button>}
+      {p.item.delivery === "paused" && p.isLastPaused && <Button size="sm" variant="secondary" isPending={p.resumingPaused} isDisabled={!p.outboxReady || p.liveBusy || p.resumingPaused} onPress={p.onResumePaused}>{t("继续处理", "Resume")}</Button>}
+    </div>
+  );
+}
+
+export function KuloTurnErrorCard({ descriptor, modelId, retrying, onRetry, onOpenModelSettings, onDismiss }: {
+  descriptor: FriendlyErrorDescriptor; modelId?: string; retrying: boolean;
+  onRetry: () => void; onOpenModelSettings?: () => void; onDismiss: () => void;
+}) {
+  useI18n();
+  const { copied, copy } = useClipboardCopy((msg) => toast.danger(msg), 1600);
+  return (
+    <Alert status="danger" className="flex flex-col gap-3 rounded-2xl p-4">
+      <div className="flex w-full items-start gap-3">
+        <Alert.Indicator className="mt-0.5 shrink-0" />
+        <Alert.Content className="flex min-w-0 flex-1 flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Alert.Title className="text-sm font-semibold">{descriptor.title}</Alert.Title>
+            {descriptor.statusCode !== undefined && <Chip size="sm" variant="soft" color="danger" className="font-mono">HTTP {descriptor.statusCode}</Chip>}
+            {modelId && <Chip size="sm" variant="soft" className="font-mono">{modelId}</Chip>}
+          </div>
+          <Alert.Description>{descriptor.hint}</Alert.Description>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {descriptor.retryable && (
+              <Button size="sm" variant="secondary" isPending={retrying} isDisabled={retrying} onPress={onRetry}>
+                <KuloIcon name="refresh" size={16} />{retrying ? t("正在重试…", "Retrying…") : descriptor.kind === "turn_limit" ? t("继续生成", "Continue generating") : t("重试", "Retry")}
+              </Button>
+            )}
+            {descriptor.suggestModelSettings && onOpenModelSettings && <Button size="sm" variant="tertiary" onPress={onOpenModelSettings}>{t("前往模型设置", "Open model settings")}</Button>}
+            <Button size="sm" variant="ghost" onPress={onDismiss}>{t("关闭", "Close")}</Button>
+          </div>
+          {descriptor.rawDetail && (
+            <Disclosure className="mt-1 w-full">
+              <Disclosure.Heading>
+                <Disclosure.Trigger className="flex items-center gap-1.5 py-1 text-xs font-medium text-muted hover:text-foreground">
+                  <Disclosure.Indicator />{t("查看原始诊断信息", "View diagnostic details")}
+                </Disclosure.Trigger>
+              </Disclosure.Heading>
+              <Disclosure.Content>
+                <Disclosure.Body className="mt-1 rounded-xl border border-border bg-surface p-2.5">
+                  <div className="mb-1.5 flex justify-end">
+                    <Button size="sm" variant="ghost" onPress={() => descriptor.rawDetail && copy(descriptor.rawDetail)}>
+                      <KuloIcon name={copied ? "check" : "copy"} size={14} />{copied ? t("已复制", "Copied") : t("复制", "Copy")}
+                    </Button>
+                  </div>
+                  <pre className="scrollbar max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-muted">{descriptor.rawDetail}</pre>
+                </Disclosure.Body>
+              </Disclosure.Content>
+            </Disclosure>
+          )}
+        </Alert.Content>
+        <Button isIconOnly size="sm" variant="ghost" aria-label={t("关闭错误提示", "Dismiss error")} onPress={onDismiss}><KuloIcon name="close" size={16} /></Button>
+      </div>
+    </Alert>
+  );
+}
+
+export interface ConversationTurn { id: number; label: string; preview: string }
+export const TURN_SCROLL_PADDING = 24;
+export const isConversationTurn = (item: ChatDisplayItem) => item.role === "user" && !(!item.requestId && isLegacyRelayDisplayText(item.text));
+export const conversationTurnId = (topicId: string, messageId: number) => `kulo-chat-turn-${encodeURIComponent(topicId)}-${messageId}`;
+
+const plainText = (text: string) => text
+  .replace(/```[^\n]*\n?/g, "").replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+  .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/gm, "").replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim();
+const FALLBACK_LABELS: Record<string, readonly [string, string]> = { image: ["图片", "Image"], audio: ["语音", "Voice"], video: ["视频", "Video"], file: ["文件", "File"] };
+const truncate = (s: string, len: number) => (s.length > len ? `${s.slice(0, len).trimEnd()}…` : s);
+
+function messagePreview(item: ChatDisplayItem): string {
+  const parts = getMessageParts(item);
+  const text = parts.flatMap((p) => (
+    p.type === "markdown" ? [p.text] : p.type === "code" ? [p.code] : p.type === "ui" || p.type === "mcp-app" ? [p.fallbackText]
+      : p.type === "device-invitation" ? [t(`邀请设备加入 ${p.hubName}`, `Invite a device to ${p.hubName}`)] : p.caption ? [p.caption] : []
+  )).join("\n");
+  if (text.trim()) return plainText(text);
+  return parts.flatMap((p) => (FALLBACK_LABELS[p.type] ? [("asset" in p && p.asset?.name) || t(...FALLBACK_LABELS[p.type]!)] : [])).join(" · ");
+}
+
+export function buildConversationTurns(messages: ChatDisplayItem[]): ConversationTurn[] {
+  const turns: ConversationTurn[] = [];
+  for (const item of messages) {
+    if (isConversationTurn(item)) turns.push({ id: item.id, label: truncate(messagePreview(item), 64) || t("消息", "Message"), preview: "" });
+    else if (item.role === "assistant" && turns.length && !turns.at(-1)!.preview) turns.at(-1)!.preview = truncate(messagePreview(item), 180);
+  }
+  return turns;
+}
+
+export function activeConversationTurn(anchors: Array<{ id: number; top: number }>, scrollTop: number, viewportHeight: number, scrollHeight: number): number | undefined {
+  if (!anchors.length) return undefined;
+  if (scrollHeight - scrollTop - viewportHeight <= 2) return anchors.at(-1)!.id;
+  const readingLine = scrollTop + TURN_SCROLL_PADDING + 1;
+  let active = anchors[0]!.id;
+  for (const anchor of anchors) {
+    if (anchor.top > readingLine) break;
+    active = anchor.id;
+  }
+  return active;
+}
+
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+const nodeTop = (node: HTMLElement, scroll: HTMLElement) => node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - scroll.clientTop + scroll.scrollTop;
+
+export function ConversationOutline({ turns, topicId, scrollRef, onNavigate }: {
+  turns: ConversationTurn[]; topicId: string; scrollRef: RefObject<HTMLDivElement | null>; onNavigate: () => void;
+}) {
+  useI18n();
+  const [st, setSt] = useState<{ active?: number; hovered?: number; focused?: number; preview?: number; scrollable: boolean; scrolling: boolean }>(
+    () => ({ active: turns.at(-1)?.id, scrollable: false, scrolling: false }),
+  );
+  const patch = (p: Partial<typeof st>) => setSt((c) => ({ ...c, ...p }));
+  const listRef = useRef<HTMLDivElement>(null);
+  const buttons = useRef(new Map<number, HTMLButtonElement>());
+  const reducedMotion = useReducedContentMotion();
+  const { isFocusVisible } = useFocusVisible();
+
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll || turns.length < 2) return patch({ scrollable: false, scrolling: false });
+    const s = {
+      overflow: false, reading: false, lastInput: -Infinity, prevTop: scroll.scrollTop, measure: true, frame: 0,
+      anchors: [] as Array<{ id: number; top: number }>,
+      idle: undefined as ReturnType<typeof setTimeout> | undefined,
+      resize: undefined as ReturnType<typeof setTimeout> | undefined,
+    };
+    const updateActive = () => {
+      s.frame = 0;
+      if (s.measure) {
+        s.anchors = turns.flatMap((turn) => {
+          const node = document.getElementById(conversationTurnId(topicId, turn.id));
+          return node && scroll.contains(node) ? [{ id: turn.id, top: nodeTop(node, scroll) }] : [];
+        });
+        s.measure = false;
+      }
+      patch({ active: activeConversationTurn(s.anchors, scroll.scrollTop, scroll.clientHeight, scroll.scrollHeight) });
+    };
+    const schedule = () => void (!s.frame && (s.frame = requestAnimationFrame(updateActive)));
+    const measureOverflow = () => {
+      s.overflow = scroll.scrollHeight - scroll.clientHeight > 2;
+      if (!s.overflow) {
+        s.reading = false;
+        clearTimeout(s.idle);
+      }
+      setSt((c) => ({ ...c, scrollable: s.overflow, scrolling: s.overflow ? c.scrolling : false }));
+    };
+    const mark = () => void (s.lastInput = performance.now());
+    const unbind = listenAll([
+      [scroll, "wheel", ((e: WheelEvent) => void (e.deltaY && mark())) as EventListener, { passive: true }],
+      [scroll, "touchmove", mark, { passive: true }],
+      [scroll, "pointerdown", ((e: PointerEvent) => void (e.button === 0 && mark())) as EventListener, { passive: true }],
+      [scroll, "pointermove", ((e: PointerEvent) => void (e.buttons === 1 && mark())) as EventListener, { passive: true }],
+      [scroll, "keydown", ((e: KeyboardEvent) => {
+        if (!(e.target instanceof HTMLElement && e.target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')) && SCROLL_KEYS.has(e.key)) mark();
+      }) as EventListener],
+      [scroll, "scroll", () => {
+        schedule();
+        const moved = s.prevTop !== scroll.scrollTop;
+        s.prevTop = scroll.scrollTop;
+        const active = performance.now() - s.lastInput < 700 || (s.reading && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > 2);
+        if (!moved || !s.overflow || !active) return;
+        s.reading = true;
+        setSt((c) => (c.scrolling ? c : { ...c, scrolling: true }));
+        clearTimeout(s.idle);
+        s.idle = setTimeout(() => {
+          s.reading = false;
+          patch({ scrolling: false });
+        }, 1000);
+      }, { passive: true }],
+    ]);
+    const observer = new ResizeObserver(() => {
+      measureOverflow();
+      if (s.resize !== undefined) return;
+      s.resize = setTimeout(() => {
+        s.resize = undefined;
+        s.measure = true;
+        schedule();
+      }, 180);
+    });
+    observer.observe(scroll);
+    if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
+    measureOverflow();
+    schedule();
+    return () => {
+      clearTimeout(s.idle);
+      clearTimeout(s.resize);
+      cancelAnimationFrame(s.frame);
+      observer.disconnect();
+      unbind();
+    };
+  }, [scrollRef, topicId, turns]);
+
+  const has = (id?: number) => (id !== undefined && turns.some((x) => x.id === id) ? id : undefined);
+  const currentId = has(st.active) ?? turns.at(-1)?.id;
+  const hoveredId = has(st.hovered);
+  const focusedId = has(st.focused);
+  const visible = st.scrollable && (st.scrolling || hoveredId !== undefined || (focusedId !== undefined && isFocusVisible) || has(st.preview) !== undefined);
+  const emphasized = turns.findIndex((x) => x.id === (hoveredId ?? focusedId ?? currentId));
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const id = focusedId ?? currentId;
+    const btn = id === undefined ? undefined : buttons.current.get(id);
+    if (!visible || !list || !btn || hoveredId !== undefined) return;
+    const row = btn.getBoundingClientRect();
+    const vp = list.getBoundingClientRect();
+    if (row.top < vp.top || row.bottom > vp.bottom) {
+      list.scrollTo({ top: list.scrollTop + row.top - vp.top - (list.clientHeight - row.height) / 2, behavior: reducedMotion ? "instant" : "smooth" });
+    }
+  }, [currentId, focusedId, hoveredId, reducedMotion, turns.length, visible]);
+
+  const navigate = (turn: ConversationTurn) => {
+    const scroll = scrollRef.current;
+    const node = document.getElementById(conversationTurnId(topicId, turn.id));
+    if (!scroll || !node || !scroll.contains(node)) return;
+    const top = Math.max(0, Math.min(scroll.scrollHeight - scroll.clientHeight, nodeTop(node, scroll) - TURN_SCROLL_PADDING));
+    if (Math.abs(top - scroll.scrollTop) < 1) return;
+    onNavigate();
+    scroll.scrollTo({ top, behavior: reducedMotion || getReducedContentMotion() ? "instant" : "smooth" });
+  };
+
+  if (turns.length < 2) return null;
+  return (
+    <nav className="kulo-chat-outline" aria-label={t("对话分段", "Conversation sections")} data-visible={visible || undefined} aria-hidden={!visible} inert={!visible}>
+      <div ref={listRef} className="kulo-chat-outline-list">
+        {turns.map((turn, index) => {
+          const dist = Math.min(Math.abs(index - emphasized), 4);
+          return (
+            <Tooltip key={turn.id} delay={180} closeDelay={80} onOpenChange={(open) => setSt((c) => ({ ...c, preview: open ? turn.id : c.preview === turn.id ? undefined : c.preview }))}>
+              <Button
+                ref={(node) => void (node ? buttons.current.set(turn.id, node) : buttons.current.delete(turn.id))}
+                type="button" isIconOnly variant="ghost" size="sm" className="kulo-chat-outline-step"
+                aria-label={t(`第 ${index + 1} 段：${turn.label}`, `Section ${index + 1}: ${turn.label}`)}
+                aria-current={turn.id === currentId ? "location" : undefined} aria-controls={conversationTurnId(topicId, turn.id)}
+                excludeFromTabOrder={!visible || turn.id !== (focusedId ?? currentId)}
+                style={{ "--outline-scale": 1 - dist * 0.19, "--outline-opacity": 0.6 - dist * 0.09 } as CSSProperties}
+                onHoverStart={() => patch({ hovered: turn.id })} onHoverEnd={() => patch({ hovered: undefined })}
+                onFocus={() => patch({ focused: turn.id, hovered: undefined })} onBlur={() => patch({ focused: undefined })}
+                onPress={() => navigate(turn)}
+                onKeyDown={(e) => {
+                  const target = e.key === "ArrowUp" ? index - 1 : e.key === "ArrowDown" ? index + 1 : e.key === "Home" ? 0 : e.key === "End" ? turns.length - 1 : undefined;
+                  if (target === undefined) return;
+                  e.preventDefault();
+                  patch({ hovered: undefined });
+                  const next = turns[Math.max(0, Math.min(turns.length - 1, target))];
+                  if (next) buttons.current.get(next.id)?.focus({ preventScroll: true });
+                }}
+              ><span className="kulo-chat-outline-tick" aria-hidden="true" /></Button>
+              <Tooltip.Content placement="left" offset={10} className="kulo-chat-outline-preview">
+                <p className="kulo-chat-outline-title">{turn.label}</p>
+                {turn.preview && <p className="kulo-chat-outline-excerpt">{turn.preview}</p>}
+              </Tooltip.Content>
+            </Tooltip>
+          );
+        })}
+      </div>
+    </nav>
+  );
+}
 
 export interface RecommendedTask { id: string; title: string; prompt: string }
 export const EMPTY_RECOMMENDED_TASKS: readonly RecommendedTask[] = [];
-
 export function RecommendedTasks({ tasks = EMPTY_RECOMMENDED_TASKS, onChoose }: { tasks?: readonly RecommendedTask[]; onChoose: (task: RecommendedTask) => void }) {
   useI18n();
   return tasks.length ? (
@@ -52,8 +356,7 @@ export function ConversationScene({ conversationKey, empty, ready, transcript, c
     const before = prevRef.current;
     const measure = () => {
       if (!centered) return;
-      const sh = scene.clientHeight;
-      const ch = capsule.offsetHeight;
+      const [sh, ch] = [scene.clientHeight, capsule.offsetHeight];
       const targetTop = Math.min(Math.max((headingRef.current?.offsetHeight ?? 0) + 32, sh * 0.44 - ch / 2), Math.max(0, sh - ch));
       capsule.style.setProperty("--kulo-intro-offset", `${Math.min(0, targetTop - (sh - ch))}px`);
       prevRef.current = { key: conversationKey, centered: true, top: capsule.getBoundingClientRect().top };

@@ -1,15 +1,69 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
 import { Button, Spinner } from "@heroui/react";
-import { getMessageParts, messagePartFallback, type ChatAttachment, type ChatDisplayItem, type ChatReplyReference } from "@kulo/protocol";
+import {
+  getMessageParts, messagePartFallback, redactDeviceInvitationText,
+  type ChatAttachment, type ChatDisplayItem, type ChatReplyReference,
+} from "@kulo/protocol";
 import { createPortal } from "react-dom";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useVoiceWorkspace } from "../voice/voice-context";
 import { VoiceIcon } from "../voice/voice-icons";
-import { formatMessageTime } from "./message-time";
-import { messageReply } from "./reply-reference";
-import { listenAll, useClipboardCopy } from "./use-content-motion";
-import "./message-actions.css";
+import { listenAll, useClipboardCopy } from "./message-motion";
+import "./chat-ui.css";
+
+export type ReplyDrafts = Partial<Record<string, ChatReplyReference>>;
+export function messageReply(item: ChatDisplayItem, text: string, options?: { excerpt?: boolean }): ChatReplyReference | undefined {
+  if (item.role !== "user" && item.role !== "assistant" && item.role !== "dispatch") return undefined;
+  const snapshot = text.trim().slice(0, 8000);
+  return snapshot ? { messageId: item.id, role: item.role, text: snapshot, ...(options?.excerpt ? { excerpt: true } : {}) } : undefined;
+}
+export function replyPreview(reply: ChatReplyReference): string {
+  const text = redactDeviceInvitationText(reply.text).replace(/\s+/g, " ").trim();
+  return text.length > 180 ? `${text.slice(0, 180)}…` : text;
+}
+export function consumeReplyDraft(drafts: ReplyDrafts, key: string, sent: ChatReplyReference | undefined): ReplyDrafts {
+  if (!sent || drafts[key] !== sent) return drafts;
+  const next = { ...drafts };
+  delete next[key];
+  return next;
+}
+export const restoreReplyDraft = (drafts: ReplyDrafts, key: string, reply: ChatReplyReference | undefined): ReplyDrafts =>
+  reply && !drafts[key] ? { ...drafts, [key]: reply } : drafts;
+
+const pad = (v: number) => String(v).padStart(2, "0");
+export function formatMessageTime(createdAt: number | undefined, now = new Date()): { label: string; title: string; dateTime: string } | undefined {
+  if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return undefined;
+  const d = new Date(createdAt);
+  if (!Number.isFinite(d.getTime())) return undefined;
+  const y = d.getFullYear();
+  const day = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const sameDay = y === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const off = -d.getTimezoneOffset();
+  const zone = `UTC${off < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+  return {
+    label: sameDay ? time : `${y === now.getFullYear() ? "" : `${y}-`}${day} ${time}`,
+    title: `${y}-${day} ${time}:${pad(d.getSeconds())} ${zone}`,
+    dateTime: d.toISOString(),
+  };
+}
+
+export function MessageReply({ reply, onNavigateReply }: { reply: ChatReplyReference; onNavigateReply?: (messageId: number) => void }) {
+  const { t } = useI18n();
+  const author = reply.role === "user" ? t("你", "You") : "Kulo";
+  const preview = replyPreview(reply);
+  const content = <><span className="kulo-message-reply-author">{author}</span><span className="kulo-message-reply-text">{preview}</span></>;
+  return (
+    <aside className="kulo-message-reply" aria-label={t("回复引用", "Reply reference")} data-source-message-id={reply.messageId}>
+      {onNavigateReply ? (
+        <Button variant="ghost" className="kulo-message-reply-trigger" aria-label={t(`查看原消息：${author}，${preview}`, `View original message: ${author}, ${preview}`)} onPress={() => onNavigateReply(reply.messageId)}>
+          {content}
+        </Button>
+      ) : content}
+    </aside>
+  );
+}
 
 const MessageReplyContext = createContext<((excerpt: string) => void) | undefined>(undefined);
 export const useMessageReply = () => useContext(MessageReplyContext);
@@ -118,7 +172,7 @@ function subscribeSelection(entry: SelectionEntry): () => void {
   if (!unbindObs && typeof document !== "undefined" && typeof window !== "undefined") {
     unbindObs = listenAll([
       [document, "selectionchange", onSelectionChange],
-      [document, "keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") clearBar(); }],
+      [document, "keydown", (e) => void ((e as KeyboardEvent).key === "Escape" && clearBar())],
       [window, "scroll", clearBar, true], [window, "resize", clearBar], [window, "blur", clearBar],
     ]);
   }

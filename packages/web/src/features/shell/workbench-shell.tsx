@@ -4,8 +4,55 @@ import {
 } from "react";
 import { Drawer } from "@heroui/react";
 import { useI18n } from "../../kulo-i18n";
-import { listenAll } from "../chat/use-content-motion";
-import { clampRailWidth, computeRightRailBounds, defaultSettingsRailWidth, stepRailWidth } from "./workbench-rail-resize";
+import { listenAll } from "../chat/message-motion";
+
+export const SETTINGS_RAIL_WIDTH_STORAGE_KEY = "kulo:settings-rail-width";
+export const SETTINGS_RAIL_MIN_WIDTH = 320;
+export const SETTINGS_RAIL_MAX_WIDTH = 912;
+export const RESIZE_KEYBOARD_STEP = 24;
+export const RESIZE_KEYBOARD_LARGE_STEP = 64;
+export interface RailWidthBounds { min: number; max: number }
+
+export function clampRailWidth(width: number, bounds: RailWidthBounds): number {
+  const min = Math.round(bounds.min);
+  return Math.min(Math.max(min, Math.round(bounds.max)), Math.max(min, Math.round(width)));
+}
+export const parseRailWidthPreference = (raw: unknown, min = SETTINGS_RAIL_MIN_WIDTH, max = SETTINGS_RAIL_MAX_WIDTH): number | null =>
+  typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? clampRailWidth(raw, { min, max }) : null;
+export function readSettingsRailWidth(): number | null {
+  try {
+    const raw = localStorage.getItem(SETTINGS_RAIL_WIDTH_STORAGE_KEY);
+    return raw === null ? null : parseRailWidthPreference(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+export function writeSettingsRailWidth(width: number | null): void {
+  try {
+    const normalized = width === null ? null : parseRailWidthPreference(width);
+    if (normalized === null) localStorage.removeItem(SETTINGS_RAIL_WIDTH_STORAGE_KEY);
+    else localStorage.setItem(SETTINGS_RAIL_WIDTH_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore
+  }
+}
+export function computeRightRailBounds({ workbenchWidth, leftVisible, minWidth = SETTINGS_RAIL_MIN_WIDTH, maxWidth = SETTINGS_RAIL_MAX_WIDTH, minMainWidth = 360 }: {
+  workbenchWidth: number; leftVisible: boolean; minWidth?: number; maxWidth?: number; minMainWidth?: number;
+}): RailWidthBounds {
+  const min = Math.round(minWidth);
+  const available = Math.max(0, workbenchWidth - (30 + (leftVisible ? 258 : 0)));
+  return { min, max: Math.max(min, Math.min(Math.max(min, Math.round(maxWidth)), Math.floor(available - minMainWidth))) };
+}
+export const defaultSettingsRailWidth = (workbenchWidth: number, bounds: RailWidthBounds): number =>
+  clampRailWidth(Math.min(400, Math.max(340, Math.round(workbenchWidth * 0.28))), bounds);
+export function stepRailWidth(currentWidth: number, key: string, shiftKey: boolean, bounds: RailWidthBounds, rtl = false): number | "reset" | null {
+  const delta = (shiftKey ? RESIZE_KEYBOARD_LARGE_STEP : RESIZE_KEYBOARD_STEP) * (rtl ? -1 : 1);
+  if (key === "ArrowLeft") return clampRailWidth(currentWidth + delta, bounds);
+  if (key === "ArrowRight") return clampRailWidth(currentWidth - delta, bounds);
+  if (key === "Home") return rtl ? bounds.min : bounds.max;
+  if (key === "End") return rtl ? bounds.max : bounds.min;
+  return key === "Enter" ? "reset" : null;
+}
 
 export type WindowSizeClass = "expanded" | "medium" | "compact";
 export interface WorkbenchRailResizeConfig {
@@ -21,7 +68,7 @@ function WorkbenchDrawer(p: {
   open: boolean; onClose: () => void; placement: "left" | "right"; contentClassName: string;
   label: string; closeLabel: string; headerActions?: ReactNode; showHeading?: boolean; children: ReactNode;
 }) {
-  const onOpenChange = (next: boolean) => { if (!next) p.onClose(); };
+  const onOpenChange = (next: boolean) => void (!next && p.onClose());
   return (
     <Drawer isOpen={p.open} onOpenChange={onOpenChange}>
       <Drawer.Backdrop isOpen={p.open} onOpenChange={onOpenChange}>
@@ -54,10 +101,8 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
   const workbenchRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const dragRef = useRef<ResizeDrag | null>(null);
-  const showInlineLeft = sizeClass !== "compact";
-  const showInlineRight = sizeClass === "expanded";
-  const leftVisible = showInlineLeft && !leftCollapsed;
-  const rightVisible = showInlineRight && !rightCollapsed;
+  const [showInlineLeft, showInlineRight] = [sizeClass !== "compact", sizeClass === "expanded"];
+  const [leftVisible, rightVisible] = [showInlineLeft && !leftCollapsed, showInlineRight && !rightCollapsed];
   const rightResizable = Boolean(showInlineRight && rightResize);
   const nativeTitlebar = typeof navigator !== "undefined" && /\bElectron\/\d/.test(navigator.userAgent) && /Macintosh|Mac OS X/.test(navigator.userAgent);
 
@@ -90,10 +135,14 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
     if (!s) return;
     dragRef.current = null;
     s.cleanup();
-    try { if (s.target.hasPointerCapture?.(s.pointerId)) s.target.releasePointerCapture(s.pointerId); } catch { /* ignore */ }
+    try {
+      if (s.target.hasPointerCapture?.(s.pointerId)) s.target.releasePointerCapture(s.pointerId);
+    } catch {
+      // ignore
+    }
     setDragWidth(null);
   }, []);
-  useEffect(() => { if (!rightResizable || rightCollapsed) cancelDrag(); }, [rightResizable, rightCollapsed, cancelDrag]);
+  useEffect(() => void ((!rightResizable || rightCollapsed) && cancelDrag()), [rightResizable, rightCollapsed, cancelDrag]);
   useEffect(() => cancelDrag, [cancelDrag]);
 
   const displayedRightWidth = !rightResizable ? null : dragWidth !== null ? clampRailWidth(dragWidth, railBounds) : rightResize?.width != null ? clampRailWidth(rightResize.width, railBounds) : null;
@@ -111,7 +160,11 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
     const target = event.currentTarget;
     const w = measuredRail();
     const startWidth = w ? clampRailWidth(w, liveRef.current.railBounds) : ariaRightWidth;
-    try { target.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    try {
+      target.setPointerCapture?.(event.pointerId);
+    } catch {
+      // ignore
+    }
     const finish = (commit: boolean) => {
       const s = dragRef.current;
       if (!s) return;
@@ -126,12 +179,11 @@ export function WorkbenchShell(p: WorkbenchShellProps) {
         const delta = s.rtl ? e.clientX - s.startX : s.startX - e.clientX;
         if (!s.moved && Math.abs(delta) < 1) return;
         const next = clampRailWidth(s.startWidth + delta, liveRef.current.railBounds);
-        s.moved = true;
-        s.latestWidth = next;
+        Object.assign(s, { moved: true, latestWidth: next });
         setDragWidth(next);
       }) as EventListener],
-      [window, "pointerup", ((e: PointerEvent) => { if (dragRef.current?.pointerId === e.pointerId) finish(true); }) as EventListener],
-      [window, "pointercancel", ((e: PointerEvent) => { if (dragRef.current?.pointerId === e.pointerId) finish(false); }) as EventListener],
+      [window, "pointerup", ((e: PointerEvent) => void (dragRef.current?.pointerId === e.pointerId && finish(true))) as EventListener],
+      [window, "pointercancel", ((e: PointerEvent) => void (dragRef.current?.pointerId === e.pointerId && finish(false))) as EventListener],
       [window, "blur", () => finish(false)],
       [document, "keydown", ((e: KeyboardEvent) => {
         if (e.key !== "Escape" || !dragRef.current) return;

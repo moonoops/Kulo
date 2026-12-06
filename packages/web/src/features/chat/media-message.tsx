@@ -4,13 +4,12 @@ import { isHtmlArtifact, type ChatAttachment } from "@kulo/protocol";
 import { resolveAssetUrl } from "../../kulo-api";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { AssetImageGallery, safeContentUrl, type PreviewableImage } from "./asset-preview";
-import { FileMessage } from "./file-message";
+import { AssetImageGallery, FileMessage, safeContentUrl, type PreviewableImage } from "./asset-preview";
 import { InlineDiagram } from "./inline-diagram";
-import { listenAll } from "./use-content-motion";
+import { listenAll } from "./message-motion";
 import "./chat-content.css";
 
-export { FileMessage } from "./file-message";
+export { FileMessage } from "./asset-preview";
 export { InlineDiagram } from "./inline-diagram";
 
 const active = new Set<HTMLMediaElement>();
@@ -232,7 +231,9 @@ function PlayableMedia({ asset, convKey, localPreview }: { asset: ChatAttachment
   };
   const runAction = async (fn: () => Promise<void>, fallback: string, onFail?: () => void) => {
     patchPb({ error: undefined });
-    try { await fn(); } catch {
+    try {
+      await fn();
+    } catch {
       onFail?.();
       patchPb({ errorKind: "action", error: fallback });
     }

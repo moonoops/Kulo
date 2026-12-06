@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import type { PendingSubmissionBackup as Bkp } from "./chat-submissions";
-import { resolveFailedChatRetryEnvelope as retryEnv } from "./use-target-device-selection";
+import type { PendingSubmissionBackup as Bkp } from "./reliable-outbox";
+import { resolveFailedChatRetryEnvelope as retryEnv } from "./target-device-menu";
 
 const backup = (over: Partial<Bkp> = {}): Bkp => ({
   localMessageId: -1, createdAt: 100, localSequence: 7, outboxScope: "h1::p1",

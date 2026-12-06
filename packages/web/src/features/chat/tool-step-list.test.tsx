@@ -3,7 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import type { ToolActionMeta as TM } from "@kulo/protocol";
 import { setLanguage } from "../../kulo-i18n";
 import { resolveLiveWaitStatus as waitSt, resolveToolActionLabel as toolLbl } from "./live-status";
-import { ChatToolStepList, groupChatToolSteps as group, isFoldableReadStep, type ChatToolCallItem as TI } from "./tool-step-list";
+import { ChatToolStepList, groupChatToolSteps as group, isFoldableReadStep, type ChatToolCallItem as TI } from "./conversation-message-row";
 
 type S = TM["status"];
 const [Z, E, LK, RG, WF, WS, BR, R, O] = ["zh-CN", "en", "kulo_lark_bridge", "read_group", "web_fetch", "web_search", "kulo_browser", "running", "ok"] as const;

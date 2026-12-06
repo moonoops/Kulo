@@ -1,5 +1,5 @@
 import { translate as tr, useI18n } from "../../kulo-i18n";
-import "./thinking-indicator.css";
+import "./chat-ui.css";
 
 export function KuloThinkingIndicator({ className, size = "default", decorative = false, "aria-label": label = tr("思考中", "Thinking") }: {
   className?: string; size?: "default" | "compact"; decorative?: boolean; "aria-label"?: string;

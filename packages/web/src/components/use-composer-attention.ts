@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { listenAll } from "../features/chat/use-content-motion";
+import { listenAll } from "../features/chat/message-motion";
 
 export function useComposerAttention(): HTMLTextAreaElement | null {
   const [target, setTarget] = useState<HTMLTextAreaElement | null>(null);

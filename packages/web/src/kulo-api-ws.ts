@@ -1,0 +1,278 @@
+/** Pure WebSocket incoming message reducer & message identity helpers for KuloHub. */
+import { applyTicketBoardDelta } from "@kulo/protocol";
+import type * as P from "@kulo/protocol";
+import { translate as t } from "./kulo-i18n";
+import { updateAgentTerminal } from "./features/topics/agent-terminal-state";
+import { findRootConversationId } from "./features/shell/root-rotation";
+import { ensureMediaSession, KuloApiError, resetMediaSession } from "./kulo-api-rest";
+import { writeStored, type HubOps, type HubRuntime, type HubState, type KuloWsAckResult, type PatchHubState } from "./kulo-api";
+import type { PendingWsAcknowledgement } from "./features/chat/reliable-outbox";
+
+export type IncomingHubMsg = P.HubToClientMessage | { type: "hub.push_config_updated"; updatedAt?: number };
+export type SockState = { versioned: boolean; ping: boolean; rev?: number; tickets: P.TicketCardView[]; resyncing: boolean };
+export interface WsCtx {
+  ws: WebSocket; r: HubRuntime; ops: HubOps; isClosed: () => boolean; initVer: number; sock: SockState;
+  resetRoot: (convId: number) => void; acceptsFrame: (t?: string, v?: number, c?: number) => boolean;
+  disconnect: (reason: string) => void; markSettings: () => void;
+}
+
+const MISSING_TOPIC = new Set(["topic_not_found", "topic_deleted", "project_not_found", "project_binding_pending"]);
+const emitWin = (name: string, detail: unknown) => void window.dispatchEvent(new CustomEvent(name, { detail }));
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJsonValue(v, b[i]));
+  const ka = Object.keys(a);
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  return ka.length === Object.keys(b).length && ka.every((k) => Object.hasOwn(rb, k) && sameJsonValue(ra[k], rb[k]));
+}
+
+function reuseUnchangedMessages(prev: P.ChatDisplayItem[], next: P.ChatDisplayItem[]): P.ChatDisplayItem[] {
+  if (!prev.length || !next.length) return !prev.length && !next.length ? prev : next;
+  const byId = new Map(prev.map((x) => [x.id, x]));
+  let same = prev.length === next.length;
+  let reused = false;
+  const merged = next.map((item, i) => {
+    const old = byId.get(item.id);
+    if (old && old.role === item.role && old.text === item.text && sameJsonValue(old, item)) {
+      reused = true;
+      if (same && prev[i] !== old) same = false;
+      return old;
+    }
+    same = false;
+    return item;
+  });
+  return same ? prev : reused ? merged : next;
+}
+
+const patchUiCard = (items: P.ChatDisplayItem[], card: P.UiCardSnapshot) =>
+  items.map((x) => (x.parts?.some((p) => p.type === "ui" && p.cardId === card.cardId)
+    ? { ...x, parts: x.parts.map((p) => (p.type === "ui" && p.cardId === card.cardId ? { ...p, card } : p)) } : x));
+
+function takeAck(r: HubRuntime, key?: string, match?: (p: PendingWsAcknowledgement<KuloWsAckResult>) => boolean) {
+  const item = key ? r.acks.get(key) : undefined;
+  if (!item || (match && !match(item))) return undefined;
+  clearTimeout(item.timer);
+  r.acks.delete(key!);
+  return item;
+}
+
+const applyTickets = (patch: PatchHubState, topicId: string, tickets: P.TicketCardView[], slots: P.SlotSummary) =>
+  patch((s) => ({ ...s, tickets, schedulesLoaded: true, slots, agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId, tickets }) }));
+
+type WsHandlers = { [K in IncomingHubMsg["type"]]?: (msg: Extract<IncomingHubMsg, { type: K }>, ctx: WsCtx) => void };
+const WS_HANDLERS: WsHandlers = {
+  "hub.voice": (m, { ops }) => ops.patch({ voiceSnapshot: m.snapshot }),
+  "hub.projects": (m, { ops }) => ops.patch({ projects: m.projects }),
+  "hub.envs": (m, { ops }) => ops.patch({ envs: m.envs }),
+  "hub.expression": (m, { ops }) => ops.patch({ expression: m.expression }),
+  "hub.push_config_updated": (m) => emitWin("kulo:push-config-updated", { updatedAt: m.updatedAt }),
+  "hub.cloud_p2p_updated": (m) => emitWin("kulo:cloud-p2p-updated", m),
+  "hub.builtin_memory": (m) => emitWin("kulo:builtin-memory-changed", m.state),
+  "hub.capabilities": (_m, { ops }) => ops.patch((s) => ({ ...s, capabilitiesUpdateVersion: s.capabilitiesUpdateVersion + 1 })),
+  "hub.notification": (m, { r }) => r.notify.forEach((fn) => fn(m.event)),
+  "hub.ui_card": (m, { ops }) => ops.patch((s) => ({
+    ...s, recentMessages: patchUiCard(s.recentMessages, m.card),
+    historyPage: { ...s.historyPage, messages: patchUiCard(s.historyPage.messages, m.card) },
+  })),
+  "hub.topic_activity": (m, { ops }) => ops.patch((s) => ({ ...s, topicActivities: { ...s.topicActivities, [m.topicId]: m.activity } })),
+  "hub.settings": (m, { ops, markSettings }) => {
+    markSettings();
+    ops.patch({ settings: m.settings });
+  },
+  "hub.settings_assistant": (m, { r, ops }) => {
+    const prevErr = r.settingsSubErr;
+    r.settingsSubErr = null;
+    ops.patch((s) => ({
+      ...s, settingsAssistant: m.snapshot, settingsAssistantLoaded: true,
+      ...(prevErr && s.settingsAssistantError === prevErr ? { settingsAssistantError: null } : {}),
+    }));
+    takeAck(r, m.requestId, (p) => p.action === "settings.assistant.subscribe")?.resolve({});
+  },
+  "hub.snapshot": (m, ctx) => {
+    const { ws, r, ops, sock } = ctx;
+    ops.cancelLive();
+    const first = r.ready !== ws;
+    const selVer = r.selVer;
+    const selTopic = r.topic;
+    const useTopic = m.selectionVersion !== undefined
+      ? m.selectionVersion === selVer
+      : m.activeTopicId === selTopic || (first ? ctx.initVer === selVer : !m.topics.some((x) => x.id === selTopic && !x.deletedAt));
+    sock.ping = m.supportsPing === true;
+    sock.versioned = m.selectionVersion !== undefined;
+    r.ready = ws;
+    const cluster = m.cluster ?? null;
+    const nextKey = cluster ? `${cluster.hubId}:${cluster.primaryNodeId}:${cluster.epoch}` : null;
+    if (nextKey && r.clusterKey && r.clusterKey !== nextKey) {
+      resetMediaSession();
+      void ensureMediaSession(true).catch(() => {});
+    }
+    r.clusterKey = nextKey;
+    ops.applyDeliveryIdentity(m.deliveryIdentity, ws, ctx.isClosed);
+    const nextRoot = findRootConversationId(m.topics);
+    const rootRotated = nextRoot !== undefined && r.rootConv !== undefined && nextRoot !== r.rootConv;
+    if (nextRoot !== undefined) r.rootConv = nextRoot;
+    let convChanged = false;
+    if (useTopic) {
+      const nextConv = m.activeConversationId ?? m.topics.find((x) => x.id === m.activeTopicId)?.conversationId;
+      convChanged = nextConv !== undefined && r.conv !== undefined && nextConv !== r.conv;
+      r.topic = m.activeTopicId;
+      r.conv = nextConv;
+      writeStored("kulo:active-topic", m.activeTopicId);
+      r.seenIds = new Set(m.messages.map((x) => x.id));
+      r.changing = false;
+    } else if (first || m.selectionVersion === undefined) ops.sendTopicSelection();
+    sock.rev = m.ticketRevision;
+    sock.tickets = m.tickets;
+    sock.resyncing = false;
+    if (m.assistantItems !== undefined) r.assistantRev = m.assistantRevision ?? 0;
+    if (m.settings) ctx.markSettings();
+    ops.patch((s) => {
+      const keep = !useTopic && s.topics.find((x) => x.id === selTopic && !x.deletedAt);
+      const topics = keep && !m.topics.some((x) => x.id === selTopic) ? [...m.topics, keep] : m.topics;
+      const lastAst = m.messages.filter((x) => x.role === "assistant").at(-1)?.id;
+      const topicActivities = m.topicActivities ?? { [m.activeTopicId]: { busy: m.live.busy, queuedCount: m.live.queuedCount, lastAssistantMessageId: lastAst } };
+      const base: HubState = {
+        ...s, subscriptionsReady: true, snapshotError: null, topics, topicsLoaded: true, topicActivities,
+        projects: m.projects ?? [], cluster, tickets: m.tickets, ticketsLoaded: true, schedulesLoaded: true,
+        ticketSnapshotVersion: s.ticketSnapshotVersion + 1, slots: m.slots, envs: m.envs,
+        ...(m.assistantItems !== undefined ? { assistantItems: m.assistantItems } : {}),
+        ...(m.expression !== undefined ? { expression: m.expression } : {}),
+        ...(m.settings ? { settings: m.settings } : {}),
+      };
+      if (!useTopic) return base;
+      const resetHist = convChanged || (rootRotated && m.activeTopicId === "root");
+      return {
+        ...base, activeTopicId: m.activeTopicId, conversationLoaded: true, newMessageIds: new Set(),
+        historyBefore: m.historyBefore, live: m.live,
+        ...(resetHist ? { historyPage: { topicId: m.activeTopicId, messages: [], hasMore: true }, historyLoading: false } : {}),
+        agentTerminal: updateAgentTerminal(convChanged ? null : s.agentTerminal, { topicId: m.activeTopicId, messages: m.messages, live: m.live, tickets: m.tickets }),
+        recentMessages: convChanged ? m.messages : reuseUnchangedMessages(s.recentMessages, m.messages),
+      };
+    });
+  },
+  "hub.topics": (m, ctx) => {
+    const { r, ops } = ctx;
+    const nextRoot = findRootConversationId(m.topics);
+    if (nextRoot !== undefined && r.rootConv !== undefined && nextRoot !== r.rootConv) {
+      r.rootConv = nextRoot;
+      if (r.topic === "root") ctx.resetRoot(nextRoot);
+    } else if (nextRoot !== undefined) r.rootConv = nextRoot;
+    const active = new Set(m.topics.filter((x) => !x.deletedAt).map((x) => x.id));
+    ops.patch((s) => ({
+      ...s, topics: m.topics, topicsLoaded: true, snapshotError: null,
+      topicActivities: Object.fromEntries(Object.entries(s.topicActivities).filter(([id]) => active.has(id))),
+    }));
+    if (!active.has(r.topic)) ops.selectTopic("root");
+  },
+  "hub.messages": (m, ctx) => {
+    if (!ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
+    const { r, ops } = ctx;
+    const fresh = new Set(r.changing ? [] : m.messages.filter((x) => !r.seenIds.has(x.id)).map((x) => x.id));
+    for (const x of m.messages) r.seenIds.add(x.id);
+    r.changing = false;
+    const topicId = m.topicId ?? r.topic;
+    ops.patch((s) => ({
+      ...s, conversationLoaded: true, historyBefore: m.historyBefore,
+      agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId, messages: m.messages }),
+      newMessageIds: new Set(m.messages.filter((x) => s.newMessageIds.has(x.id) || fresh.has(x.id)).map((x) => x.id)),
+      recentMessages: reuseUnchangedMessages(s.recentMessages, m.messages),
+    }));
+  },
+  "hub.live": (m, ctx) => {
+    if (!ctx.acceptsFrame(m.topicId, m.selectionVersion, m.conversationId)) return;
+    const { r, ops } = ctx;
+    const topicId = m.topicId ?? r.topic;
+    const apply = (tid: string, live: P.LiveStreamState) => ops.patch((s) => ({ ...s, live, agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId: tid, live }) }));
+    if (!m.live.busy || typeof requestAnimationFrame !== "function") {
+      ops.cancelLive();
+      apply(topicId, m.live);
+    } else if (r.pendingLive) {
+      r.pendingLive.topicId = topicId;
+      r.pendingLive.live = m.live;
+    } else {
+      r.pendingLive = {
+        frameId: requestAnimationFrame(() => {
+          const q = r.pendingLive;
+          r.pendingLive = null;
+          if (q && !ctx.isClosed()) apply(q.topicId, q.live);
+        }),
+        topicId, live: m.live,
+      };
+    }
+  },
+  "hub.tickets": (m, { r, ops, sock }) => {
+    sock.tickets = m.tickets;
+    applyTickets(ops.patch, r.topic, m.tickets, m.slots);
+  },
+  "hub.assistant_items": (m, { r, ops }) => {
+    if (m.assistantRevision < r.assistantRev) return;
+    r.assistantRev = m.assistantRevision;
+    ops.patch({ assistantItems: m.items });
+  },
+  "hub.ticket_delta": (m, ctx) => {
+    const { sock, ws, r, ops } = ctx;
+    if (sock.rev !== undefined && m.ticketRevision <= sock.rev) return;
+    if (m.previousRevision !== sock.rev) {
+      if (!sock.resyncing) {
+        sock.resyncing = true;
+        void ops.transmitAck({ type: "state.sync" }, 10_000).catch(() => void (sock.resyncing && !ctx.isClosed() && r.ws === ws && ctx.disconnect(t("正在重新同步任务", "Reconnecting to sync tasks"))));
+      }
+      return;
+    }
+    sock.rev = m.ticketRevision;
+    const next = applyTicketBoardDelta(sock.tickets, m);
+    if (next !== sock.tickets) {
+      sock.tickets = next;
+      applyTickets(ops.patch, r.topic, next, m.slots);
+    } else ops.patch({ schedulesLoaded: true, slots: m.slots });
+  },
+  "hub.ticket_detail": (m, { ops }) => ops.patch((s) => ({
+    ...s, inspectError: s.inspectError?.ticketId === m.ticket.id ? null : s.inspectError,
+    inspectedTicket: { ticket: m.ticket, transcript: m.transcript, live: m.live, ...(m.subagents?.length ? { subagents: m.subagents } : {}) },
+  })),
+  "hub.ticket_telemetry": (m, { ops }) => ops.patch((s) => {
+    const cur = s.inspectedTicket;
+    const ext = cur?.ticket.externalExecution;
+    if (!cur || cur.ticket.id !== m.ticketId || cur.ticket.runEpoch !== m.runEpoch || !ext || (ext.sessionId && m.sessionId && ext.sessionId !== m.sessionId)) return s;
+    const externalExecution = {
+      ...ext, ...(m.contextUsage !== undefined ? { contextUsage: m.contextUsage } : {}),
+      ...(m.activeSessionMode !== undefined ? { activeSessionMode: m.activeSessionMode } : {}),
+    };
+    return { ...s, inspectedTicket: { ...cur, ticket: { ...cur.ticket, externalExecution } } };
+  }),
+  "hub.ack": (m, { r, ops, sock }) => {
+    if (!sock.versioned && m.action === "topic.select" && m.topicId && m.topicId !== r.topic) ops.sendTopicSelection();
+    takeAck(r, m.requestId || m.commandId, (p) => p.action !== "settings.assistant.subscribe")?.resolve({
+      deduplicated: m.deduplicated, topicId: m.topicId, conversationId: m.conversationId,
+      ticketId: m.ticketId, itemId: m.itemId, submissionId: m.submissionId, delivery: m.delivery,
+    });
+    if (m.action === "ticket.inspect" && m.ticketId) ops.patch((s) => (s.inspectError?.ticketId === m.ticketId ? { ...s, inspectError: null } : s));
+  },
+  "hub.error": (m, { r, ops }) => {
+    if (m.action === "settings.assistant.subscribe") {
+      r.settingsSubErr = m.message;
+      ops.patch({ settingsAssistantError: m.message });
+    }
+    const pending = takeAck(r, m.requestId || m.commandId);
+    pending?.reject(new KuloApiError(m.retryable ? 503 : m.status ?? 400, m.message, m.code));
+    if (m.action === "ticket.inspect" && m.ticketId) return ops.patch({ inspectError: { ticketId: m.ticketId, message: m.message } });
+    if (pending) return;
+    if (m.action?.startsWith("settings.assistant.")) return ops.patch({ settingsAssistantError: m.message });
+    if (m.action === "topic.select" && m.topicId === r.topic && m.topicId !== "root" && m.requestId === `select:${r.selVer}` && MISSING_TOPIC.has(m.code ?? "")) {
+      ops.selectTopic("root");
+      return ops.patch({ globalError: m.message });
+    }
+    const snapErr = m.action === "state.sync" || (!m.topicId && (!r.topicsLoaded || !r.schedulesLoaded));
+    ops.patch((s) => ({
+      ...s, ...(snapErr ? { snapshotError: m.message } : {}),
+      ...(m.topicId ? { topicErrors: { ...s.topicErrors, [m.topicId]: m.message } } : { globalError: m.message }),
+    }));
+  },
+};
+
+export function dispatchHubWsMessage(msg: IncomingHubMsg, ctx: WsCtx): void {
+  (WS_HANDLERS[msg.type] as ((m: IncomingHubMsg, c: WsCtx) => void) | undefined)?.(msg, ctx);
+}

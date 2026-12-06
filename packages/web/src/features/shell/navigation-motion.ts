@@ -3,7 +3,6 @@ import { interruptSettingsTransition } from "./settings-transition";
 const SURFACE = '[data-kulo-navigation-key], .tabs__panel[role="tabpanel"]';
 const INACTIVE = '[hidden], [inert], [data-inert="true"], [aria-hidden="true"], [data-exiting="true"]';
 const EASING = "cubic-bezier(.2,.7,.2,1)";
-
 interface SurfaceState { key: string; active: boolean; ready: boolean }
 
 export function installNavigationMotion(root: HTMLElement = document.body): () => void {
@@ -17,15 +16,15 @@ export function installNavigationMotion(root: HTMLElement = document.body): () =
 
   const reduced = () => media.matches || Boolean(root.closest('[data-reduce-motion="true"]'));
   const stateOf = (el: HTMLElement): SurfaceState => ({
-    key: el.dataset.kuloNavigationKey ?? el.id,
-    active: !el.closest(INACTIVE),
-    ready: el.dataset.kuloNavigationReady !== "false",
+    key: el.dataset.kuloNavigationKey ?? el.id, active: !el.closest(INACTIVE), ready: el.dataset.kuloNavigationReady !== "false",
   });
   const tabPos = (el: HTMLElement) => {
     const group = el.matches('.tabs__panel[role="tabpanel"]') ? el.closest<HTMLElement>(".tabs") : null;
     if (!group) return undefined;
     const label = el.getAttribute("aria-labelledby");
-    const index = [...group.querySelectorAll<HTMLElement>('[role="tab"]')].filter((t) => t.closest(".tabs") === group).findIndex((t) => t.id === label);
+    const index = [...group.querySelectorAll<HTMLElement>('[role="tab"]')]
+      .filter((t) => t.closest(".tabs") === group)
+      .findIndex((t) => t.id === label);
     return index < 0 ? undefined : { group, index };
   };
   const cancel = (el: HTMLElement) => {
@@ -63,15 +62,23 @@ export function installNavigationMotion(root: HTMLElement = document.body): () =
     if (docRoot.dataset.kuloTransition) return;
 
     for (const { el, pos, dir } of entering) {
-      if (el.closest('[data-kulo-navigation="none"], [data-entering], [data-exiting]') || entering.some((o) => o.el !== el && o.el.contains(el)) || [...running.keys()].some((p) => p !== el && p.contains(el)) || !el.getClientRects().length || typeof el.animate !== "function") continue;
+      if (
+        el.closest('[data-kulo-navigation="none"], [data-entering], [data-exiting]')
+        || entering.some((o) => o.el !== el && o.el.contains(el))
+        || [...running.keys()].some((p) => p !== el && p.contains(el))
+        || !el.getClientRects().length || typeof el.animate !== "function"
+      ) continue;
       const cur = running.has(el) ? getComputedStyle(el) : undefined;
       const content = el.dataset.kuloNavigation === "content";
       const offset = pos ? `${8 * dir * (getComputedStyle(pos.group).direction === "rtl" ? -1 : 1)}px 0px` : content ? "0px 4px" : "0px 0px";
       cancelBranch(el);
-      const anim = el.animate([{ opacity: cur?.opacity ?? "0", translate: cur?.translate === "none" ? offset : cur?.translate ?? offset }, { opacity: "1", translate: "0px 0px" }], { duration: pos || content ? 160 : 140, easing: EASING });
+      const anim = el.animate(
+        [{ opacity: cur?.opacity ?? "0", translate: cur?.translate === "none" ? offset : cur?.translate ?? offset }, { opacity: "1", translate: "0px 0px" }],
+        { duration: pos || content ? 160 : 140, easing: EASING },
+      );
       anim.id = "kulo-navigation";
       running.set(el, anim);
-      const release = () => { if (running.get(el) === anim) running.delete(el); };
+      const release = () => void (running.get(el) === anim && running.delete(el));
       void anim.finished.then(release, (err: unknown) => {
         release();
         if (!(err instanceof DOMException && err.name === "AbortError")) console.error("页面过渡未完成。", err);
@@ -85,7 +92,7 @@ export function installNavigationMotion(root: HTMLElement = document.body): () =
     const pos = st.active && tabPos(el);
     if (pos) tabs.set(pos.group, pos.index);
   }
-  const observer = new MutationObserver((records) => {
+  const obs = new MutationObserver((records) => {
     for (const r of records) {
       if (r.type === "childList") {
         for (const n of r.addedNodes) {
@@ -98,13 +105,12 @@ export function installNavigationMotion(root: HTMLElement = document.body): () =
     stopReduced();
     if (frame === undefined && (pending.size || running.size)) frame = requestAnimationFrame(flush);
   });
-  observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-kulo-navigation-key", "data-kulo-navigation-ready", "inert", "data-inert", "hidden", "aria-hidden"] });
+  obs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-kulo-navigation-key", "data-kulo-navigation-ready", "inert", "data-inert", "hidden", "aria-hidden"] });
   const prefObs = new MutationObserver(stopReduced);
   prefObs.observe(docRoot, { subtree: true, attributes: true, attributeFilter: ["data-reduce-motion"] });
   media.addEventListener("change", stopReduced);
-
   return () => {
-    observer.disconnect();
+    obs.disconnect();
     prefObs.disconnect();
     media.removeEventListener("change", stopReduced);
     if (frame !== undefined) cancelAnimationFrame(frame);

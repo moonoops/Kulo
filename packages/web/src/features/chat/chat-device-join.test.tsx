@@ -5,10 +5,10 @@ import { makeDeviceView } from "../../../test/helpers/fixtures";
 import { KuloApiError as Err } from "../../kulo-api";
 import { KuloComposer } from "../../kulo-composer";
 import { deviceApi } from "../settings/device-api";
-import { legacyInvitationCode as LEG_CODE, migrateOutboxInvitation as mig } from "./device-invitation-outbox";
+import { legacyInvitationCode as LEG_CODE, migrateOutboxInvitation as mig } from "./reliable-outbox";
 import { createMemoryOutboxStorage as memStore, ReliableOutbox, type ReliableOutboxRecord as Rec } from "./reliable-outbox";
-import { replyPreview } from "./reply-reference";
-import * as dj from "./use-chat-device-join";
+import { replyPreview } from "./message-actions";
+import * as dj from "./use-chat-submission";
 
 type DV = proto.DeviceInterconnectionView;
 type V = Partial<DV>;
@@ -17,11 +17,21 @@ const [HU, HUB] = [{ hubUrls: [U] }, { role: "hub" as const }];
 const inv = { hubUrl: U, hubId: "studio", hubName: "工作室", inviteToken: tok };
 const [input, legacy] = [proto.formatDeviceChatInvitation(inv), proto.formatDeviceInstallerInstructions(inv).agentInstructions];
 const local = makeDeviceView([], {
-  role: "joined", hubId: "home", hubName: "家里的 Kulo", hubUrls: ["https://home.example.test"],
-  currentDeviceId: "laptop", canSwitchRole: true, currentDeviceKnown: true,
+  role: "joined",
+  hubId: "home",
+  hubName: "家里的 Kulo",
+  hubUrls: ["https://home.example.test"],
+  currentDeviceId: "laptop",
+  canSwitchRole: true,
+  currentDeviceKnown: true,
 });
-const [eq, mo, noop] = [(a: unknown, b: unknown) => expect(a).toEqual(b), (a: unknown, b: object) => expect(a).toMatchObject(b), () => {}];
-const has = (h: string, ys: string[], ns: string[] = []) => [ys.forEach((s) => expect(h).toContain(s)), ns.forEach((s) => expect(h).not.toContain(s))];
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
+const noop = () => {};
+const has = (h: string, ys: string[], ns: string[] = []) => {
+  ys.forEach((s) => expect(h).toContain(s));
+  ns.forEach((s) => expect(h).not.toContain(s));
+};
 const vw = (x: V = {}) => ({ ...local, ...x });
 const pv = (l: V = {}, i: Partial<typeof inv> = {}) => dj.previewChatDeviceJoin({ ...inv, ...i }, vw(l));
 const sw = (l: V = {}, p?: DV) => dj.requiresNewSwitchPreview(inv, vw(l), p);
@@ -55,19 +65,31 @@ it("previews, switches, composer, errors, acks", async () => {
   has(comp("joining"), ['aria-label="正在接入"']);
   const fb = dj.deviceJoinFeedback;
   const errs: Array<[number, string | undefined, object, string?]> = [
-    [403, "device_invitation_invalid", { phase: "blocked" }], [503, "device_host_unreachable", { phase: "retry" }],
-    [409, "local_tasks_running", { phase: "conflict" }], [404, "role_transition_unconfirmed", { phase: "retry", unconfirmed: true }],
+    [403, "device_invitation_invalid", { phase: "blocked" }],
+    [503, "device_host_unreachable", { phase: "retry" }],
+    [409, "local_tasks_running", { phase: "conflict" }],
+    [404, "role_transition_unconfirmed", { phase: "retry", unconfirmed: true }],
     [429, undefined, { phase: "retry", message: "配额已满" }, "配额已满"],
   ];
   for (const [st, c, w, m = "e"] of errs) mo(fb(new Err(st, m, c)), w);
   has(fb(new Error(`fail ${tok}`), tok).message ?? "", [], [tok]);
   const id = "op-1";
-  const fSpy = vi.fn<typeof globalThis.fetch>().mockRejectedValueOnce(new TypeError("r")).mockResolvedValueOnce(Response.json({ id, targetRole: "joined", status: "ready" }));
+  const fSpy = vi
+    .fn<typeof globalThis.fetch>()
+    .mockRejectedValueOnce(new TypeError("r"))
+    .mockResolvedValueOnce(Response.json({ id, targetRole: "joined", status: "ready" }));
   vi.stubGlobal("fetch", fSpy);
   await deviceApi.join(input, false, undefined, undefined, id);
   const c = fSpy.mock.calls;
-  eq([c.map(([p]) => p), c[0]?.[1]?.headers, c[0]?.[1]?.redirect, c[1]?.[1]?.body],
-    [["/api/devices/join", `/api/devices/role-transition?id=${id}`], expect.objectContaining({ "X-Kulo-Transition-Id": id }), "error", undefined]);
+  eq(
+    [c.map(([p]) => p), c[0]?.[1]?.headers, c[0]?.[1]?.redirect, c[1]?.[1]?.body],
+    [
+      ["/api/devices/join", `/api/devices/role-transition?id=${id}`],
+      expect.objectContaining({ "X-Kulo-Transition-Id": id }),
+      "error",
+      undefined,
+    ],
+  );
 });
 
 it("redacts outbox and migrates legacy invitations", async () => {

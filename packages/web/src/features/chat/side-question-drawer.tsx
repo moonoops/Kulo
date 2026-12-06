@@ -4,8 +4,9 @@ import type { SideQuestionView } from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
-import { handleComposerEnter } from "./composer-keyboard";
-import { isSideQuestionAwaitingReply } from "./use-side-question";
+import { handleComposerEnter } from "../../kulo-composer";
+export const isSideQuestionAwaitingReply = (v: SideQuestionView | null): boolean =>
+  Boolean(v?.record.status === "active" && (v.live.busy || v.live.queuedCount > 0 || (!v.live.runFailure && v.messages.at(-1)?.role === "user")));
 
 export interface SideQuestionDrawerProps {
   open: boolean; sideQuestion: SideQuestionView | null; loading: boolean; submitting: boolean; error: string | null;
@@ -35,7 +36,7 @@ export function SideQuestionDrawer({ open, sideQuestion: sq, loading, submitting
 
   const waiting = isSideQuestionAwaitingReply(sq);
   const stream = sq?.live.streamingText ?? "";
-  useEffect(() => { if (scrollRef.current && open) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [open, sq?.messages.length, stream, waiting]);
+  useEffect(() => void (scrollRef.current && open && (scrollRef.current.scrollTop = scrollRef.current.scrollHeight)), [open, sq?.messages.length, stream, waiting]);
 
   const capped = Boolean(sq?.limitReached);
   const visibleError = error || sq?.live.runFailure?.detail || sq?.live.runFailure?.reason || null;
@@ -50,7 +51,7 @@ export function SideQuestionDrawer({ open, sideQuestion: sq, loading, submitting
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   };
-  const onOpenChange = (next: boolean) => { if (!next) onClose(); };
+  const onOpenChange = (next: boolean) => void (!next && onClose());
   const heading = t("支线 · 不写入主对话", "Side question · Not saved to main chat");
 
   return (

@@ -5,8 +5,7 @@ import { TextArea } from "@heroui/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatDisplayItem, TicketRecord } from "@kulo/protocol";
 import { findElements, reactHarness, renderWithHooks, resetReactHarness } from "../../../test/helpers/react-harness";
-import { KuloTaskProjection, TaskStatus } from "../../kulo-tasks";
-import { taskPreviewDocument } from "./task-deliverables";
+import { KuloTaskProjection, taskPreviewDocument, TaskStatus } from "../../kulo-tasks";
 import { TaskTimeline, taskTimeline, toolActionSummary } from "./task-timeline";
 
 const mode = vi.hoisted(() => ({ hooks: false }));
@@ -19,7 +18,10 @@ vi.mock("react", async (importOriginal) => {
   return { ...actual, useState: wrap("useState"), useRef: wrap("useRef"), useEffect: wrap("useEffect"), useCallback: wrap("useCallback"), useMemo: wrap("useMemo"), useSyncExternalStore: wrap("useSyncExternalStore") };
 });
 
-vi.mock("./use-task-clock", () => ({ useTaskClock: () => 10_000 }));
+vi.mock("./quota-resume-popover", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./quota-resume-popover")>()),
+  useTaskClock: () => 10_000,
+}));
 
 const ticket: TicketRecord = {
   id: "failed-task", commandId: "test-command", title: "识别用户语音消息", goal: "转写语音", scope: "音频文件",

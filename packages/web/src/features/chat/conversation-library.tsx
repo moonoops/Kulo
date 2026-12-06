@@ -3,10 +3,9 @@ import { Button, Description, Label, ListBox, Modal, SearchField } from "@heroui
 import type { ConversationSearchMatch, ConversationSearchPage } from "@kulo/protocol";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
-import { formatMessageTime } from "./message-time";
-import { searchExcerptParts } from "./conversation-navigation";
-import { LibraryStatusFooter, usePaginatedFetch, type ConversationDestination } from "./conversation-files-button";
-import "./conversation-library.css";
+import { formatMessageTime } from "./message-actions";
+import { LibraryStatusFooter, searchExcerptParts, usePaginatedFetch, type ConversationDestination } from "./conversation-files-button";
+import "./chat-ui.css";
 
 export { ConversationFilesButton, type ConversationDestination } from "./conversation-files-button";
 const EMPTY_SEARCH: ConversationSearchPage = { items: [] };
@@ -27,7 +26,7 @@ export function ConversationSearchDialog({ isOpen, onOpenChange, topicId, scopeK
   const composingRef = useRef(false);
   const needle = query.trim();
 
-  useEffect(() => { setQuery(""); }, [scopeKey]);
+  useEffect(() => setQuery(""), [scopeKey]);
   useEffect(() => {
     if (!isOpen) return;
     setCurrentOnly(initialScope === "current");
@@ -60,7 +59,7 @@ export function ConversationSearchDialog({ isOpen, onOpenChange, topicId, scopeK
                 <SearchField.SearchIcon />
                 <SearchField.Input
                   ref={input} autoFocus maxLength={256} placeholder={t("搜索标题或正文…", "Search titles or messages…")}
-                  onCompositionStart={() => { composingRef.current = true; }} onCompositionEnd={() => { composingRef.current = false; }}
+                  onCompositionStart={() => void (composingRef.current = true)} onCompositionEnd={() => void (composingRef.current = false)}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229 || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
                     if (e.key === "Enter" && !state.loading && state.page.items.length) {

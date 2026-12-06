@@ -1,26 +1,133 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { Button, Card, Spinner } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { translate, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { ContentPresence, useReducedContentMotion } from "../chat/use-content-motion";
+import { ContentPresence, useReducedContentMotion } from "../chat/message-motion";
 import * as Pv from "../computer-preview/computer-preview-card";
 import * as Asst from "./assistant-rail-section";
-import { TaskQuotaActions, type ResumeModelScope, type TicketResumeOverrideAction } from "./quota-resume-popover";
-import { TaskFailureActions, TipIconButton, type TicketAction as Act } from "./task-failure-actions";
+import {
+  TaskFailureActions, TaskQuotaActions, TipIconButton, useTaskClock,
+  type ResumeModelScope, type TicketAction as Act, type TicketResumeOverrideAction,
+} from "./quota-resume-popover";
 import * as M from "./task-model";
-import { useTaskClock } from "./use-task-clock";
 import "./task-rail.css";
 
 type Tk = P.TicketCardView;
+type IdsFn = (ids: readonly string[]) => Promise<void> | void;
+type ClearHostProps = {
+  tickets: readonly Tk[]; activeTopicId?: string; completedTaskDisplayHours?: 1 | 3 | 6 | null;
+  projectedTicketId?: string; canQueueActions?: boolean; onArchiveAll?: IdsFn;
+};
+type ClearProps = ClearHostProps & {
+  clearingAll?: boolean; onClearingAllChange?: (c: boolean) => void;
+  onCleared?: () => void; onError?: (m: string | null) => void;
+};
+
 const TONE_ICONS = { fail: "error", ask: "help", done: "check", wait: "schedule" } as const;
 const EMPTY: P.AssistantItemView[] = [];
 const norm = M.normalizeTaskTopicId;
 const tid = (n: HTMLElement) => n.dataset.ticketId!;
 const rect = (n: Element) => n.getBoundingClientRect();
 const idKey = (xs: readonly { id: string }[]) => xs.map((x) => x.id).join("|");
-const sameRow = (a: M.TaskRow, b?: M.TaskRow) => b && a.ticket === b.ticket && a.present === b.present && a.enter === b.enter && a.instantExit === b.instantExit;
+const sameRow = (a: M.TaskRow, b?: M.TaskRow) =>
+  b && a.ticket === b.ticket && a.present === b.present && a.enter === b.enter && a.instantExit === b.instantExit;
+
+export async function archiveTicketsBatch(ids: readonly string[], archive: Act, fallback: string) {
+  const uniq = [...new Set(ids)];
+  if (!uniq.length) return;
+  const failed = (await Promise.allSettled(uniq.map((id) => archive(id))))
+    .find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed) throw failed.reason instanceof Error ? failed.reason : new Error(fallback);
+}
+
+export function buildClearAllDescription(tks: readonly Tk[], t: (zh: string, en: string) => string, topicId?: string) {
+  const g = topicId !== undefined ? M.groupVisibleTaskCards(tks, topicId) : undefined;
+  const act = tks.filter(M.isTaskUnfinished).length;
+  const mrg = tks.filter(M.isPendingMerge).length;
+  const parts = [
+    g && g.other.length > 0 && t(`含当前话题 ${g.current.length} 张、其他话题 ${g.other.length} 张`, `including ${g.current.length} in current topic and ${g.other.length} in other topics`),
+    act > 0 && t(`${act} 项进行中任务将被停止`, `${act} active task${act === 1 ? "" : "s"} will be stopped`),
+    mrg > 0 && t(`${mrg} 项未合入改动将被丢弃`, `${mrg} unmerged staged change${mrg === 1 ? "" : "s"} will be discarded`),
+  ].filter(Boolean);
+  return parts.length > 0
+    ? t(`将删除右侧全部 ${tks.length} 张任务卡片（${parts.join("，")}）。`, `Delete all ${tks.length} task cards (${parts.join(", ")}).`)
+    : t(`将删除右侧全部 ${tks.length} 张任务卡片。`, `Delete all ${tks.length} task cards.`);
+}
+
+export function TaskRailClearAllAction(p: ClearProps) {
+  const { t } = useI18n();
+  const { canQueueActions: canQ = true, completedTaskDisplayHours: rawHrs, onArchiveAll: arch } = p;
+  const hrs = rawHrs === undefined ? 3 : rawHrs;
+  const now = useTaskClock();
+  const [open, setOpen] = useState(false);
+  const [locClr, setLocClr] = useState(false);
+  const clr = p.clearingAll ?? locClr;
+  const setClr = p.onClearingAllChange ?? setLocClr;
+  const vis = useMemo(() => M.visibleTaskCards(p.tickets, now, hrs, M.idSet([p.projectedTicketId])), [p.tickets, now, hrs, p.projectedTicketId]);
+  useEffect(() => {
+    if (vis.length || clr) return;
+    setOpen(false);
+    p.onError?.(null);
+  }, [vis.length, clr, p.onError]);
+  if (!arch || !vis.length) return null;
+
+  const confirm = () => {
+    if (!canQ || clr || !vis.length) return;
+    setOpen(false);
+    setClr(true);
+    void M.runGuarded(async () => {
+      await arch(M.expandClearAllTicketIds(p.tickets, vis));
+      p.onCleared?.();
+    }, (m) => p.onError?.(m), t("清空任务失败，请重试。", "Failed to delete all tasks. Try again."), () => setClr(false));
+  };
+  return (
+    <>
+      <TipIconButton
+        cls="kulo-window-control" icon="delete" size={18} pos="bottom" dis={!canQ || clr} pend={clr}
+        label={t("一键全删所有任务卡片", "Delete all task cards")}
+        tip={t(`一键全删 (${vis.length})`, `Delete all (${vis.length})`)} onPress={() => setOpen(true)}
+      />
+      <ConfirmDialog
+        open={open} title={t("清空全部任务卡片？", "Delete all task cards?")}
+        description={buildClearAllDescription(vis, t, p.activeTopicId)}
+        confirmLabel={t("全部删除", "Delete all")} status="danger" isPending={clr}
+        isConfirmDisabled={!canQ || clr || !vis.length} onCancel={() => setOpen(false)} onConfirm={confirm}
+      />
+    </>
+  );
+}
+
+export function useTaskRailClearAllHost({ topics, mainChatTitle, onArchiveTicket, ...props }: ClearHostProps & {
+  topics?: readonly P.TopicSummary[]; mainChatTitle?: string; onArchiveTicket?: Act;
+}) {
+  const { t } = useI18n();
+  const [clearingAll, setClearingAll] = useState(false);
+  const [clearAllError, setClearAllError] = useState<string | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const topicTitles = useMemo(() => M.buildTopicTitleMap(topics, mainChatTitle), [topics, mainChatTitle]);
+  const onClearAllError = useCallback(() => setClearAllError(null), []);
+  const onCleared = useCallback(() => void M.focusLater(() => scrollContainerRef.current), []);
+  const onArchiveAll = useMemo(
+    () => props.onArchiveAll ?? (onArchiveTicket
+      ? (ids: readonly string[]) => archiveTicketsBatch(ids, onArchiveTicket, t("部分任务删除失败，请重试。", "Some tasks could not be deleted. Try again."))
+      : undefined),
+    [props.onArchiveAll, onArchiveTicket, t],
+  );
+  return {
+    headerAction: (
+      <TaskRailClearAllAction
+        {...props} clearingAll={clearingAll} onClearingAllChange={setClearingAll}
+        onArchiveAll={onArchiveAll} onCleared={onCleared} onError={setClearAllError}
+      />
+    ),
+    railProps: {
+      ...(props.activeTopicId !== undefined && { activeTopicId: props.activeTopicId }),
+      ...(topicTitles && { topicTitles }), clearingAll, clearAllError, onClearAllError, scrollContainerRef,
+    },
+  };
+}
 
 function pinOrder(prev: readonly M.TaskRow[], want: readonly Tk[], pinned: M.IdSet) {
   const out = [...want];
@@ -36,7 +143,9 @@ function Foot({ tk, src, dev, dur, pv }: { tk: Tk; src?: string; dev?: string; d
   const tone = M.taskRailTone(tk);
   const subs = tk.subagentSummary?.running ?? 0;
   const Tag = pv ? "div" : "span";
-  const sep = (txt?: string, noTip?: boolean) => txt && <><span className="kulo-task-device-sep" aria-hidden="true">·</span><span className="kulo-task-device-name" title={noTip ? undefined : txt}>{txt}</span></>;
+  const sep = (txt?: string, noTip?: boolean) => txt && (
+    <><span className="kulo-task-device-sep" aria-hidden="true">·</span><span className="kulo-task-device-name" title={noTip ? undefined : txt}>{txt}</span></>
+  );
   return (
     <Tag className={`kulo-task-card-foot${pv ? " kulo-task-card-preview-foot" : ""}`}>
       <span className="kulo-task-card-status-group">
@@ -55,8 +164,7 @@ type RailProps = ResumeModelScope & {
   tickets: Tk[]; activeTopicId?: string; topicTitles?: ReadonlyMap<string, string>;
   assistantItems?: P.AssistantItemView[]; onAssistantItemAction?: Asst.AssistantItemActionHandler;
   onAssistantDismissAll?: Asst.AssistantDismissAllHandler; projectedTicketId?: string;
-  onProject: (id: string, title?: string) => void;
-  onRetry?: Act; onIgnore?: Act; onArchive?: Act; onStop?: Act;
+  onProject: (id: string, title?: string) => void; onRetry?: Act; onIgnore?: Act; onArchive?: Act; onStop?: Act;
   onResumeOverride?: TicketResumeOverrideAction; clearingAll?: boolean; clearAllError?: string | null;
   onClearAllError?: () => void; scrollContainerRef?: RefObject<HTMLDivElement | null>;
   completedTaskDisplayHours?: 1 | 3 | 6 | null; connected?: boolean; canQueueActions?: boolean;
@@ -126,9 +234,11 @@ export function KuloTaskRail(p: RailProps) {
         }, 450));
       }
     }
-    for (const [id, tm] of st.timers) if (reset || reduced || bs.get(id) !== "ready") {
-      clearTimeout(tm);
-      st.timers.delete(id);
+    for (const [id, tm] of st.timers) {
+      if (reset || reduced || bs.get(id) !== "ready") {
+        clearTimeout(tm);
+        st.timers.delete(id);
+      }
     }
     st.status = bs;
     const pin = M.idSet([hov, foc, ...st.timers.keys()]);
@@ -183,8 +293,8 @@ export function KuloTaskRail(p: RailProps) {
     flip.current.timers.forEach(clearTimeout);
     flip.current.anims.forEach((a) => a.cancel());
   }, []);
-  useEffect(() => { if (dlg && !cTk) setDlg(null); }, [dlg, cTk]);
-  useEffect(() => { if (!vis.length && !clr) onErr(null); }, [vis.length, clr, p.onClearAllError]);
+  useEffect(() => void (dlg && !cTk && setDlg(null)), [dlg, cTk]);
+  useEffect(() => void (!vis.length && !clr && onErr(null)), [vis.length, clr, p.onClearAllError]);
 
   const run = async (id: string, fn: Act, isRem: boolean) => {
     const idx = Math.max(0, flip.current.rows.findIndex((r) => r.ticket.id === id));
@@ -250,7 +360,12 @@ export function KuloTaskRail(p: RailProps) {
     ) : (
       <div className="kulo-task-card-main">
         {btn(foot)}
-        {p.onArchive && <TipIconButton cls="kulo-task-archive-button" icon="archive" tip={t("归档", "Archive")} label={M.labelFor("归档任务：", "Archive task: ", title)} dis={!ok} pend={rem === "archive"} onPress={() => onArch(tk)} />}
+        {p.onArchive && (
+          <TipIconButton
+            cls="kulo-task-archive-button" icon="archive" tip={t("归档", "Archive")}
+            label={M.labelFor("归档任务：", "Archive task: ", title)} dis={!ok} pend={rem === "archive"} onPress={() => onArch(tk)}
+          />
+        )}
       </div>
     );
     return (
@@ -261,15 +376,25 @@ export function KuloTaskRail(p: RailProps) {
         }}>
           <div className="kulo-task-space">
             <Card
-              variant="secondary" className={`kulo-task-card${row.enter ? " kulo-task-enter" : ""}`} data-state={M.taskIsRecovering(tk) ? "recovering" : tk.status}
-              data-attention={M.taskNeedsAttention(tk) || undefined} data-selected={sel || undefined} data-has-preview={Boolean(pvb) || undefined} style={{ "--task-age": age } as CSSProperties}
+              variant="secondary" className={`kulo-task-card${row.enter ? " kulo-task-enter" : ""}`}
+              data-state={M.taskIsRecovering(tk) ? "recovering" : tk.status}
+              data-attention={M.taskNeedsAttention(tk) || undefined} data-selected={sel || undefined}
+              data-has-preview={Boolean(pvb) || undefined} style={{ "--task-age": age } as CSSProperties}
             >
               <Card.Content className="kulo-task-card-content">
                 {head}
-                {tk.status === "failed" && p.onRetry && p.onIgnore && <TaskFailureActions ticket={tk} canQueueActions={ok} onRetry={act(p.onRetry)!} onIgnore={act(p.onIgnore, true)!} className="px-4 pb-3" />}
-                {p.onResumeOverride && <TaskQuotaActions {...p} onResumeOverride={p.onResumeOverride} ticket={tk} canQueueActions={ok} onStop={act(p.onStop)} className="px-4 pb-3" />}
+                {tk.status === "failed" && p.onRetry && p.onIgnore && (
+                  <TaskFailureActions ticket={tk} canQueueActions={ok} onRetry={act(p.onRetry)!} onIgnore={act(p.onIgnore, true)!} className="px-4 pb-3" />
+                )}
+                {p.onResumeOverride && (
+                  <TaskQuotaActions {...p} onResumeOverride={p.onResumeOverride} ticket={tk} canQueueActions={ok} onStop={act(p.onStop)} className="px-4 pb-3" />
+                )}
                 {M.isPendingMerge(tk) && p.onIgnore && (
-                  <div className="px-4 pb-3"><Button size="sm" variant="tertiary" isDisabled={!ok} isPending={rem === "discard"} aria-label={M.labelFor("丢弃并关闭任务：", "Discard and close task: ", title)} onPress={() => setDlg({ kind: "discard", ticket: tk })}>{discLbl}</Button></div>
+                  <div className="px-4 pb-3">
+                    <Button size="sm" variant="tertiary" isDisabled={!ok} isPending={rem === "discard"} aria-label={M.labelFor("丢弃并关闭任务：", "Discard and close task: ", title)} onPress={() => setDlg({ kind: "discard", ticket: tk })}>
+                      {discLbl}
+                    </Button>
+                  </div>
                 )}
               </Card.Content>
             </Card>
@@ -281,11 +406,17 @@ export function KuloTaskRail(p: RailProps) {
 
   const errText = err ?? p.clearAllError;
   const isEmpty = !view.length && !orph.length && !asst.visibleItems.length;
-  const grpHdr = (g: "current" | "other", zh: string, en: string) => <div key={`group:${g}`} className="kulo-task-group-header" data-group={g} role="heading" aria-level={3}>{t(zh, en)}</div>;
+  const grpHdr = (g: "current" | "other", zh: string, en: string) => (
+    <div key={`group:${g}`} className="kulo-task-group-header" data-group={g} role="heading" aria-level={3}>{t(zh, en)}</div>
+  );
   return (
     <div className="kulo-task-rail" data-reduced={reduced || undefined}>
       {errText && <p className="kulo-task-rail-error" role="alert">{errText}</p>}
-      {pvCtx && orph.length > 0 && <div className="kulo-task-preview-orphans">{orph.map(([id, sessions]) => <Pv.OrphanComputerPreviewCard key={id} ticketId={id} sessions={sessions} {...pvCtx} />)}</div>}
+      {pvCtx && orph.length > 0 && (
+        <div className="kulo-task-preview-orphans">
+          {orph.map(([id, sessions]) => <Pv.OrphanComputerPreviewCard key={id} ticketId={id} sessions={sessions} {...pvCtx} />)}
+        </div>
+      )}
       <div className="kulo-task-rail-scroll" ref={scRef} tabIndex={-1} onScroll={() => mark()}>
         <Asst.AssistantRailSection {...p} state={asst} now={now} hasTasks={view.length > 0} connected={conn} scrollRef={scRef} listRef={listRef} onActionError={onErr} />
         <div className="kulo-task-list" ref={listRef}>
@@ -294,16 +425,21 @@ export function KuloTaskRail(p: RailProps) {
           {multi && grpHdr("other", "其他话题", "Other topics")}
           {multi && othRows.map((r) => renderRow(r, true))}
         </div>
-        {isEmpty && <div className="flex flex-col items-center justify-center gap-2 py-12 text-sm text-muted" role={!loaded ? "status" : undefined}>
-          {loaded ? <><KuloIcon name="check" size={20} /><span>{t("暂无后台任务", "No background tasks")}</span></> : <Spinner size="sm" aria-label={t("加载任务", "Loading tasks")} />}
-        </div>}
+        {isEmpty && (
+          <div className="flex flex-col items-center justify-center gap-2 py-12 text-sm text-muted" role={!loaded ? "status" : undefined}>
+            {loaded ? <><KuloIcon name="check" size={20} /><span>{t("暂无后台任务", "No background tasks")}</span></> : <Spinner size="sm" aria-label={t("加载任务", "Loading tasks")} />}
+          </div>
+        )}
       </div>
-      <ConfirmDialog open={Boolean(cCopy)} title={cCopy?.[0] ?? ""} description={cCopy?.[1]} confirmLabel={cCopy?.[2] ?? ""} status="danger"
-        isPending={cPend} isConfirmDisabled={!canQ || clr || (disc ? discBusy : cPend)} onCancel={() => setDlg(null)} onConfirm={() => {
+      <ConfirmDialog
+        open={Boolean(cCopy)} title={cCopy?.[0] ?? ""} description={cCopy?.[1]} confirmLabel={cCopy?.[2] ?? ""} status="danger"
+        isPending={cPend} isConfirmDisabled={!canQ || clr || (disc ? discBusy : cPend)} onCancel={() => setDlg(null)}
+        onConfirm={() => {
           const fn = cTk && (disc ? (p.onArchive ?? p.onIgnore) : p.onArchive);
           setDlg(null);
           if (fn) rm(cTk.id, fn, remKey);
-        }} />
+        }}
+      />
     </div>
   );
 }

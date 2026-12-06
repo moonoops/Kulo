@@ -123,8 +123,8 @@ function PdfPage({ document, number, zoom }: { document: PDFDocumentProxy; numbe
     <div ref={setHolder} className="kulo-pdf-page-scroll scrollbar" role="region" aria-label={pageLabel} tabIndex={0}>
       {state.error && <PreviewFeedback error={state.error} onRetry={() => setState((s) => ({ ...s, attempt: s.attempt + 1 }))} />}
       <div className="kulo-pdf-page" aria-busy={state.busy}>
-        <canvas ref={(el) => { refs.current.canvas = el; }} aria-label={pageLabel} />
-        <div ref={(el) => { refs.current.text = el; }} className="kulo-pdf-text-layer" />
+        <canvas ref={(el) => void (refs.current.canvas = el)} aria-label={pageLabel} />
+        <div ref={(el) => void (refs.current.text = el)} className="kulo-pdf-text-layer" />
         {state.busy && <div className="kulo-pdf-rendering" role="status"><Spinner size="sm" /><span className="sr-only">{tr("正在绘制 PDF 页面", "Rendering PDF page")}</span></div>}
       </div>
     </div>

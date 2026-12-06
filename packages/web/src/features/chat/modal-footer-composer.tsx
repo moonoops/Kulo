@@ -4,9 +4,9 @@ import type { TicketCardView, TopicSummary } from "@kulo/protocol";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { isComposingKeyboardEvent } from "../shortcuts/shortcuts";
-import { handleComposerEnter } from "./composer-keyboard";
-import { listenAll } from "./use-content-motion";
-import "./modal-footer-composer.css";
+import { handleComposerEnter } from "../../kulo-composer";
+import { listenAll } from "./message-motion";
+import "./chat-ui.css";
 
 export interface ModalFooterComposerTarget {
   targetKind: "file" | "chat_preview" | "ticket_preview"; topicId: string;
@@ -79,7 +79,7 @@ export function ModalFooterComposer({
 
   useEffect(() => {
     rt.current.mounted = true;
-    return () => { rt.current.mounted = false; };
+    return () => void (rt.current.mounted = false);
   }, []);
 
   const collapse = useCallback((returnFocus: boolean) => {
@@ -140,7 +140,7 @@ export function ModalFooterComposer({
   const onTextKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Escape") return handleEscape(event);
     if (isComposingKeyboardEvent(event) || rt.current.composing) return;
-    handleComposerEnter(event, st.draft, (draft) => patch({ draft, error: undefined }), () => { if (trimmed && !busy) void submit("message"); });
+    handleComposerEnter(event, st.draft, (draft) => patch({ draft, error: undefined }), () => void (trimmed && !busy && submit("message")));
   };
   const sendBtn = (intent: "message" | "resolve_handoff", action: string, variant: "primary" | "secondary", label: string, needText = true) => (
     <Button type="button" size="sm" variant={variant} data-modal-composer-action={action} isDisabled={(needText && !trimmed) || busy} isPending={st.pending === intent} onPress={() => void submit(intent)}>
@@ -160,7 +160,7 @@ export function ModalFooterComposer({
         <>
           <div className="kulo-modal-footer-composer-row">
             <TextField className="kulo-context-field flex-1 min-w-0" variant="secondary" aria-label={interactiveHandoff ? t("向当前接管任务发送说明", "Send a note for the current handoff") : t("向当前预览目标发送指令", "Send an instruction for the current preview")} value={st.draft} isDisabled={busy} onChange={(draft) => patch({ draft, ...(st.error ? { error: undefined } : {}) })}>
-              <TextArea ref={textareaRef} variant="secondary" rows={1} className="scrollbar resize-none" placeholder={placeholder ?? (interactiveHandoff ? t("补充说明或操作结果…", "Add a note or follow-up…") : t("输入快捷指令…", "Send a quick instruction…"))} onKeyDown={onTextKeyDown} onCompositionStart={() => { rt.current.composing = true; }} onCompositionEnd={() => { rt.current.composing = false; }} />
+              <TextArea ref={textareaRef} variant="secondary" rows={1} className="scrollbar resize-none" placeholder={placeholder ?? (interactiveHandoff ? t("补充说明或操作结果…", "Add a note or follow-up…") : t("输入快捷指令…", "Send a quick instruction…"))} onKeyDown={onTextKeyDown} onCompositionStart={() => void (rt.current.composing = true)} onCompositionEnd={() => void (rt.current.composing = false)} />
             </TextField>
             <div className="kulo-modal-footer-composer-actions">
               {interactiveHandoff

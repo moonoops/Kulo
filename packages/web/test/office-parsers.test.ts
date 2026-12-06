@@ -5,9 +5,9 @@ import {
   BlobUrlRegistry, detectSafeRasterMime, MAX_ENTRY_UNCOMPRESSED_BYTES, OfficeArchive, OfficePreviewError,
   parseOfficeXml, parseRelationships, resolveOpcTarget, safeOfficeExternalUrl, xmlAttr, xmlEffectiveChildren, xmlLocalName,
 } from "../src/features/chat/office-archive";
-import { MAX_DOCX_BLOCKS, parseDocxArchive } from "../src/features/chat/docx-parser";
-import { columnIndexToLabel, formatExcelDate, isExcelDateFormat, MAX_XLSX_COLS, MAX_XLSX_ROWS, XlsxWorkbookSession } from "../src/features/chat/xlsx-parser";
-import { PptxDeckSession } from "../src/features/chat/pptx-parser";
+import { MAX_DOCX_BLOCKS, parseDocxArchive } from "../src/features/chat/docx-preview";
+import { columnIndexToLabel, formatExcelDate, isExcelDateFormat, MAX_XLSX_COLS, MAX_XLSX_ROWS, XlsxWorkbookSession } from "../src/features/chat/xlsx-preview";
+import { PptxDeckSession } from "../src/features/chat/pptx-preview";
 
 const dom = new (createRequire(new URL("../../hub/package.json", import.meta.url))("linkedom") as {
   DOMParser: new () => DOMParser;
@@ -46,9 +46,21 @@ function zipOf(entries: readonly ZipEntry[]): Uint8Array {
     const data = m === 8 ? new Uint8Array(deflateRawSync(raw)) : raw;
     const [crc, fl, d] = [crc32(raw) >>> 0, (opts?.fl ?? 0) | (opts?.dd ? 8 : 0), opts?.decl ?? raw.byteLength];
     const [zC, zL, zD] = opts?.dd ? [0, 0, 0] : [crc, data.byteLength, d];
-    const lh = put(30, [[0, 0x04034b50], [14, zC], [18, zL], [22, zD]], [[4, 20], [6, fl], [8, m], [26, nm.byteLength]], nm);
-    const dd = opts?.dd ? put(16, [[0, 0x08074b50], [4, crc], [8, data.byteLength], [12, d]], []) : new Uint8Array(0);
-    cds.push(put(46, [[0, 0x02014b50], [16, crc], [20, data.byteLength], [24, d], [42, off]], [[4, 20], [6, 20], [8, fl], [10, m], [28, nm.byteLength]], nm));
+    const lh = put(
+      30,
+      [[0, 0x04034b50], [14, zC], [18, zL], [22, zD]],
+      [[4, 20], [6, fl], [8, m], [26, nm.byteLength]],
+      nm,
+    );
+    const dd = opts?.dd
+      ? put(16, [[0, 0x08074b50], [4, crc], [8, data.byteLength], [12, d]], [])
+      : new Uint8Array(0);
+    cds.push(put(
+      46,
+      [[0, 0x02014b50], [16, crc], [20, data.byteLength], [24, d], [42, off]],
+      [[4, 20], [6, 20], [8, fl], [10, m], [28, nm.byteLength]],
+      nm,
+    ));
     locals.push(lh, data, dd);
     off += lh.byteLength + data.byteLength + dd.byteLength;
   }
@@ -65,7 +77,11 @@ function zipOf(entries: readonly ZipEntry[]): Uint8Array {
 const open = (entries: readonly ZipEntry[]) => OfficeArchive.open(zipOf(entries));
 function expectCode(fn: () => unknown, code: string, retryable?: boolean) {
   let caught: unknown;
-  try { fn(); } catch (e) { caught = e; }
+  try {
+    fn();
+  } catch (e) {
+    caught = e;
+  }
   expect(caught).toBeInstanceOf(OfficePreviewError);
   expect((caught as OfficePreviewError).code).toBe(code);
   if (retryable !== undefined) expect((caught as OfficePreviewError).retryable).toBe(retryable);
@@ -124,12 +140,26 @@ describe("OfficeArchive security & XML/OPC helpers", () => {
     ];
     for (const [b, t, exp, m] of opc) expect(resolveOpcTarget(b, t, m)).toBe(exp);
 
-    const rXml = rels(["r1", "img", "media/a.png"], ["r2", "hl", "https://e.com/r", "External"], ["r3", "hl", "javascript:alert(1)", "External"]);
-    const map = await parseRelationships(open([["word/_rels/document.xml.rels", rXml]]), "word/document.xml", dom);
+    const rXml = rels(
+      ["r1", "img", "media/a.png"],
+      ["r2", "hl", "https://e.com/r", "External"],
+      ["r3", "hl", "javascript:alert(1)", "External"],
+    );
+    const map = await parseRelationships(
+      open([["word/_rels/document.xml.rels", rXml]]),
+      "word/document.xml",
+      dom,
+    );
     expect([map.get("r1")?.resolvedPath, map.get("r2")?.external]).toEqual(["word/media/a.png", true]);
-    expect([safeOfficeExternalUrl(map.get("r2")!.target), safeOfficeExternalUrl(map.get("r3")!.target)]).toEqual(["https://e.com/r", undefined]);
-    expect([detectSafeRasterMime(PNG), detectSafeRasterMime(enc.encode("<svg/>")), detectSafeRasterMime(Uint8Array.from([1, 0, 0, 0]))])
-      .toEqual(["image/png", undefined, undefined]);
+    expect([
+      safeOfficeExternalUrl(map.get("r2")!.target),
+      safeOfficeExternalUrl(map.get("r3")!.target),
+    ]).toEqual(["https://e.com/r", undefined]);
+    expect([
+      detectSafeRasterMime(PNG),
+      detectSafeRasterMime(enc.encode("<svg/>")),
+      detectSafeRasterMime(Uint8Array.from([1, 0, 0, 0])),
+    ]).toEqual(["image/png", undefined, undefined]);
   });
 });
 
@@ -152,14 +182,28 @@ describe("DOCX, XLSX & PPTX parsers", () => {
     ].join("");
     const reg = new BlobUrlRegistry();
     const dRels = rels(
-      ["rImg", "img", "media/f.png"], ["rExt", "img", "https://e.com/p.png", "External"],
-      ["rOk", "hl", "https://e.com/s", "External"], ["rBad", "hl", "javascript:alert(1)", "External"], ["rHdr", "hdr", "h1.xml"],
+      ["rImg", "img", "media/f.png"],
+      ["rExt", "img", "https://e.com/p.png", "External"],
+      ["rOk", "hl", "https://e.com/s", "External"],
+      ["rBad", "hl", "javascript:alert(1)", "External"],
+      ["rHdr", "hdr", "h1.xml"],
     );
-    const styles = `<styles>${st("H1", '<name val="heading 1"/><rPr><b/></rPr>')}${st("CH1", '<basedOn val="H1"/>')}${st("CA", '<basedOn val="CB"/>')}${st("CB", '<basedOn val="CA"/>')}</styles>`;
-    const num = '<numbering><abstractNum abstractNumId="1"><lvl ilvl="0"><numFmt val="decimal"/></lvl><lvl ilvl="1"><numFmt val="bullet"/></lvl></abstractNum><num numId="10"><abstractNumId val="1"/></num></numbering>';
+    const styles = `<styles>`
+      + st("H1", '<name val="heading 1"/><rPr><b/></rPr>')
+      + st("CH1", '<basedOn val="H1"/>')
+      + st("CA", '<basedOn val="CB"/>')
+      + st("CB", '<basedOn val="CA"/>')
+      + "</styles>";
+    const num = '<numbering><abstractNum abstractNumId="1">'
+      + '<lvl ilvl="0"><numFmt val="decimal"/></lvl>'
+      + '<lvl ilvl="1"><numFmt val="bullet"/></lvl>'
+      + '</abstractNum><num numId="10"><abstractNumId val="1"/></num></numbering>';
     const doc = await parseDocxArchive(open([
-      ["word/styles.xml", styles], ["word/numbering.xml", num], ["word/_rels/document.xml.rels", dRels],
-      ["word/media/f.png", PNG, { m: 0 }], ["word/h1.xml", `<hdr>${wp(wr("眉"))}</hdr>`],
+      ["word/styles.xml", styles],
+      ["word/numbering.xml", num],
+      ["word/_rels/document.xml.rels", dRels],
+      ["word/media/f.png", PNG, { m: 0 }],
+      ["word/h1.xml", `<hdr>${wp(wr("眉"))}</hdr>`],
       ["word/document.xml", `<document><body>${body}</body></document>`],
     ]), reg, dom);
     expect([doc.headerText, doc.truncatedBlocks, doc.images.length]).toEqual(["眉", false, 1]);
@@ -181,44 +225,86 @@ describe("DOCX, XLSX & PPTX parsers", () => {
 
   it("parses XLSX dates, hidden sheets, shared formulas, huge merge clamp & bounds", async () => {
     const fmts: [number, string | undefined, boolean][] = [
-      [14, undefined, true], [31, undefined, true], [55, undefined, true], [164, "yyyy-mm-dd", true],
-      [165, 'yyyy"年"m"月"d"日"', true], [166, "[Red]#,##0.00", false], [168, "0.0\\s", false], [169, '#,##0.00" m"', false],
+      [14, undefined, true],
+      [31, undefined, true],
+      [55, undefined, true],
+      [164, "yyyy-mm-dd", true],
+      [165, 'yyyy"年"m"月"d"日"', true],
+      [166, "[Red]#,##0.00", false],
+      [168, "0.0\\s", false],
+      [169, '#,##0.00" m"', false],
     ];
     for (const [id, f, ok] of fmts) expect(isExcelDateFormat(id, f)).toBe(ok);
     const dates = [
-      formatExcelDate(46348, false, 14), formatExcelDate(1, false, 14), formatExcelDate(59, false, 14),
-      formatExcelDate(61, false, 14), formatExcelDate(46348.4999999, false, 22), formatExcelDate(0, true, 14),
+      formatExcelDate(46348, false, 14),
+      formatExcelDate(1, false, 14),
+      formatExcelDate(59, false, 14),
+      formatExcelDate(61, false, 14),
+      formatExcelDate(46348.4999999, false, 22),
+      formatExcelDate(0, true, 14),
     ];
-    expect([dates, columnIndexToLabel(0), columnIndexToLabel(26)]).toEqual([["2026-11-22", "1900-01-01", "1900-02-28", "1900-03-01", "2026-11-22 12:00", "1904-01-01"], "A", "AA"]);
+    expect([dates, columnIndexToLabel(0), columnIndexToLabel(26)]).toEqual([
+      ["2026-11-22", "1900-01-01", "1900-02-28", "1900-03-01", "2026-11-22 12:00", "1904-01-01"],
+      "A",
+      "AA",
+    ]);
 
     const rows = [
-      `<row r="1">${cell("A1", "<v>0</v>", 't="s"')}${cell("B1", "<v>1</v>", 't="s"')}${cell("C1", "<v>2</v>", 't="s"')}${cell("D1", "<is><t>合</t></is>", 't="inlineStr"')}</row>`,
-      `<row r="2">${cell("A2", "<v>3</v>", 't="s"')}${cell("B2", "<v>12345.6</v>", 's="1"')}${cell("C2", "<v>46348</v>", 's="2"')}${cell("D2", '<f t="shared" ref="D2:D3" si="0">SUM(B2:B2)</f>')}</row>`,
-      `<row r="3">${cell("A3", "<is><t>B</t></is>", 't="inlineStr"')}${cell("B3", "<v>88</v>", 's="1"')}${cell("C3", "<v>46349</v>", 's="2"')}${cell("D3", '<f t="shared" si="0"/>')}</row>`,
+      `<row r="1">${cell("A1", "<v>0</v>", 't="s"')}${cell("B1", "<v>1</v>", 't="s"')}`
+        + `${cell("C1", "<v>2</v>", 't="s"')}${cell("D1", "<is><t>合</t></is>", 't="inlineStr"')}</row>`,
+      `<row r="2">${cell("A2", "<v>3</v>", 't="s"')}${cell("B2", "<v>12345.6</v>", 's="1"')}`
+        + `${cell("C2", "<v>46348</v>", 's="2"')}${cell("D2", '<f t="shared" ref="D2:D3" si="0">SUM(B2:B2)</f>')}</row>`,
+      `<row r="3">${cell("A3", "<is><t>B</t></is>", 't="inlineStr"')}${cell("B3", "<v>88</v>", 's="1"')}`
+        + `${cell("C3", "<v>46349</v>", 's="2"')}${cell("D3", '<f t="shared" si="0"/>')}</row>`,
     ].join("");
-    const sst = '<sst><si><t>项</t></si><si><r><t xml:space="preserve">营收 </t></r><r><t>总</t></r><rPh sb="0" eb="2"><t>y</t></rPh></si><si><t>日</t></si><si><t>A</t></si></sst>';
-    const xStyles = '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[Red]#,##0.00"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs></styleSheet>';
+    const sst = '<sst><si><t>项</t></si>'
+      + '<si><r><t xml:space="preserve">营收 </t></r><r><t>总</t></r><rPh sb="0" eb="2"><t>y</t></rPh></si>'
+      + '<si><t>日</t></si><si><t>A</t></si></sst>';
+    const xStyles = '<styleSheet><numFmts>'
+      + '<numFmt numFmtId="164" formatCode="[Red]#,##0.00"/>'
+      + '<numFmt numFmtId="165" formatCode="yyyy-mm-dd"/>'
+      + '</numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs></styleSheet>';
     const t0 = performance.now();
     const wb = await XlsxWorkbookSession.open(open([
       ["xl/workbook.xml", '<workbook><sheets><sheet name="H" sheetId="1" id="r1" state="hidden"/><sheet name="汇总" sheetId="2" id="r2"/></sheets></workbook>'],
       ["xl/_rels/workbook.xml.rels", rels(["r1", "ws", "/xl/worksheets/s1.xml"], ["r2", "ws", "/xl/worksheets/s2.xml"])],
-      ["xl/sharedStrings.xml", sst], ["xl/styles.xml", xStyles],
+      ["xl/sharedStrings.xml", sst],
+      ["xl/styles.xml", xStyles],
       ["xl/worksheets/s1.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>s</t></is></c></row></sheetData></worksheet>'],
       ["xl/worksheets/s2.xml", `<worksheet><sheetViews><sheetView><pane ySplit="1"/></sheetView></sheetViews><sheetData>${rows}</sheetData><mergeCells><mergeCell ref="A5:XFD1048576"/></mergeCells></worksheet>`],
     ]), dom);
     const sh = await wb.loadSheet(0);
     expect(performance.now() - t0).toBeLessThan(1000);
-    expect([wb.meta.sheets.map((x) => x.name), sh.hasHeaderRow, sh.hasUncalculatedFormulas, sh.rows[0]?.[1]?.text, sh.rows[1]?.[2]?.text]).toEqual([["汇总"], true, true, "营收 总", "2026-11-22"]);
-    expect([sh.rows[1]?.[1]?.text.includes("12,345.6"), sh.rows[1]?.[3]?.text, sh.rows[2]?.[3]?.text]).toEqual([true, "=SUM(B2:B2)", "=SUM(B2:B2)"]);
+    expect([
+      wb.meta.sheets.map((x) => x.name),
+      sh.hasHeaderRow,
+      sh.hasUncalculatedFormulas,
+      sh.rows[0]?.[1]?.text,
+      sh.rows[1]?.[2]?.text,
+    ]).toEqual([["汇总"], true, true, "营收 总", "2026-11-22"]);
+    expect([
+      sh.rows[1]?.[1]?.text.includes("12,345.6"),
+      sh.rows[1]?.[3]?.text,
+      sh.rows[2]?.[3]?.text,
+    ]).toEqual([true, "=SUM(B2:B2)", "=SUM(B2:B2)"]);
 
     const col = columnIndexToLabel(MAX_XLSX_COLS + 3);
-    const bigRows = Array.from({ length: MAX_XLSX_ROWS + 12 }, (_, i) => `<row r="${i + 1}">${cell(`A${i + 1}`, `<v>${i + 1}</v>`)}${cell(`${col}${i + 1}`, "<v>9</v>")}</row>`).join("");
+    const bigRows = Array.from(
+      { length: MAX_XLSX_ROWS + 12 },
+      (_, i) => `<row r="${i + 1}">${cell(`A${i + 1}`, `<v>${i + 1}</v>`)}${cell(`${col}${i + 1}`, "<v>9</v>")}</row>`,
+    ).join("");
     const big = await (await XlsxWorkbookSession.open(open([
       ["xl/workbook.xml", '<workbook><sheets><sheet name="Big" sheetId="1" id="r1"/></sheets></workbook>'],
       ["xl/_rels/workbook.xml.rels", rels(["r1", "ws", "worksheets/s1.xml"])],
       ["xl/worksheets/s1.xml", `<worksheet><sheetData>${bigRows}</sheetData></worksheet>`],
     ]), dom)).loadSheet(0);
-    expect(big).toMatchObject({ renderedRows: MAX_XLSX_ROWS, totalRows: MAX_XLSX_ROWS + 12, truncatedRows: true, truncatedCols: true, totalCols: MAX_XLSX_COLS + 4 });
+    expect(big).toMatchObject({
+      renderedRows: MAX_XLSX_ROWS,
+      totalRows: MAX_XLSX_ROWS + 12,
+      truncatedRows: true,
+      truncatedCols: true,
+      totalCols: MAX_XLSX_COLS + 4,
+    });
   });
 
   it("parses PPTX slide order, groups, AlternateContent, tables, charts, notes & images", async () => {

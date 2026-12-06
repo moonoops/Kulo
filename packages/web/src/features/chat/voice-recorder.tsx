@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { kuloRest } from "../../kulo-api";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { isMicrophonePermissionFailure, microphonePermissionFailureMessage } from "../system-permissions/permission-recovery";
 import { noteMicrophoneAccess } from "../system-permissions/system-permissions";
+import { voiceApi } from "../voice/voice-api";
 import { pauseOtherMedia } from "./media-message";
 
 export const MicrophoneGlyph = () => <KuloIcon name="microphone" size={20} />;
@@ -17,8 +19,7 @@ export const RecordingWaveform = ({ levels }: { levels: readonly number[] }) => 
 );
 
 export interface VoiceRecording { id: string; file: File; duration: number }
-export interface VoiceTranscribeOptions { signal: AbortSignal; onProgress: (loaded: number, total: number) => void }
-export type TranscribeVoice = (recording: VoiceRecording, options: VoiceTranscribeOptions) => Promise<string>;
+export type TranscribeVoice = (recording: VoiceRecording, options: { signal: AbortSignal; onProgress: (loaded: number, total: number) => void }) => Promise<string>;
 type Phase = "idle" | "requesting" | "recording" | "transcribing" | "error";
 interface RecorderState { phase: Phase; error?: string; duration: number; progress?: number; levels: number[]; canRetry: boolean; permissionRequired: boolean }
 
@@ -26,6 +27,20 @@ const IDLE: RecorderState = { phase: "idle", duration: 0, levels: [], canRetry: 
 const MIME_TYPES = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
 const stopTracks = (s?: MediaStream) => s?.getTracks().forEach((t) => t.stop());
 const rerecord = (zh: string, en: string) => tr(`${zh}，请重新录制`, `${en}. Please record again.`);
+
+export async function transcribeVoiceRecording(
+  recording: VoiceRecording, target: { topicId?: string; clientId: string }, options: Parameters<TranscribeVoice>[1],
+): Promise<string> {
+  options.signal.throwIfAborted();
+  const asset = await kuloRest.uploadFile(recording.file, recording.file.name, { signal: options.signal, onProgress: options.onProgress, idempotencyKey: recording.id });
+  options.signal.throwIfAborted();
+  const { transcript } = await voiceApi.transcribe({ assetId: asset.id, ...target }, options.signal);
+  options.signal.throwIfAborted();
+  if (transcript?.status === "failed") throw new Error(transcript.error || tr("语音转写失败，请重试", "Voice transcription failed. Try again"));
+  const text = transcript?.text.trim();
+  if (!text || transcript.status === "processing") throw new Error(tr("没有识别到文字，请重新录制", "No speech was recognized. Record again"));
+  return text;
+}
 
 export function useVoiceRecorder(conversationKey: string | undefined, onTranscribe?: TranscribeVoice, onTranscript?: (text: string) => void) {
   useI18n();
@@ -35,8 +50,7 @@ export function useVoiceRecorder(conversationKey: string | undefined, onTranscri
     pending?: VoiceRecording; ctrl?: AbortController; op: number; startedAt: number; stopAt?: number;
     onTranscribe?: TranscribeVoice; onTranscript?: (text: string) => void;
   }>({ phase: "idle", op: 0, startedAt: 0 });
-  rt.current.onTranscribe = onTranscribe;
-  rt.current.onTranscript = onTranscript;
+  Object.assign(rt.current, { onTranscribe, onTranscript });
 
   const ctrl = useMemo(() => {
     const r = rt.current;
@@ -70,14 +84,13 @@ export function useVoiceRecorder(conversationKey: string | undefined, onTranscri
     };
     const transcribe = async (rec: VoiceRecording, op: number) => {
       if (op !== r.op) return;
-      const ac = new AbortController();
-      r.ctrl = ac;
+      const ac = (r.ctrl = new AbortController());
       set({ phase: "transcribing", error: undefined, progress: 0, canRetry: false });
       try {
         if (!r.onTranscribe) throw new Error(tr("语音转写尚未就绪", "Voice transcription is not ready"));
         const text = (await r.onTranscribe(rec, {
           signal: ac.signal,
-          onProgress: (loaded, total) => { if (op === r.op && total > 0) set({ progress: Math.min(100, Math.round((loaded / total) * 100)) }); },
+          onProgress: (loaded, total) => void (op === r.op && total > 0 && set({ progress: Math.min(100, Math.round((loaded / total) * 100)) })),
         })).trim();
         if (op !== r.op || ac.signal.aborted) return;
         if (!text) throw new Error(rerecord("没有识别到文字", "No speech recognized"));
@@ -121,11 +134,10 @@ export function useVoiceRecorder(conversationKey: string | undefined, onTranscri
           setSt((c) => ({ ...c, levels: [...c.levels.slice(-79), Math.min(1, Math.sqrt(buf.reduce((s, v) => s + v * v, 0) / buf.length) * 5)] }));
         }, 70);
         const mimeType = MIME_TYPES.find((m) => MediaRecorder.isTypeSupported(m));
-        const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        const rec = (r.rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream));
         const chunks: Blob[] = [];
         let size = 0;
         let failed = false;
-        r.rec = rec;
         const fail = (error: string) => {
           if (op !== r.op) return;
           failed = true;

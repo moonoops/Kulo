@@ -2,7 +2,7 @@ import { isValidElement, type ComponentProps } from "react";
 import { Disclosure } from "@heroui/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { findElements, renderWithHooks, resetReactHarness } from "../../../test/helpers/react-harness";
-import { ChatToolStepList, type ChatToolCallItem } from "./tool-step-list";
+import { ChatToolStepList, type ChatToolCallItem } from "./conversation-message-row";
 
 void isValidElement;
 vi.mock("react", async (orig) => {

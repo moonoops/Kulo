@@ -6,7 +6,7 @@ import {
   taskDurationLabel, taskHasExpired, taskIsRecovering, taskNeedsAttention, taskRunningMs, taskStatusLabel,
   taskSummary, taskTimeLabel, visibleTaskCards,
 } from "./task-model";
-import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll } from "./task-navigation";
+import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll } from "./task-model";
 
 const HOUR = 3_600_000;
 const tk = (id: string, changes: Partial<TicketCardView> = {}) =>
@@ -45,37 +45,83 @@ describe("task model & lifecycle", () => {
     expect(taskSummary(tk("s", { userSummary: "派单说明" }))).toBe("派单说明");
     expect(taskSummary(tk("s2"))).toBe("s2");
 
-    for (const s of ["queued", "running", "pausing", "waiting", "blocked"] as const) expect(isTaskUnfinished(tk(s, { status: s }))).toBe(true);
-    for (const s of ["ready", "failed", "stopped", "closed"] as const) expect(isTaskUnfinished(tk(s, { status: s }))).toBe(false);
+    for (const s of ["queued", "running", "pausing", "waiting", "blocked"] as const) {
+      expect(isTaskUnfinished(tk(s, { status: s }))).toBe(true);
+    }
+    for (const s of ["ready", "failed", "stopped", "closed"] as const) {
+      expect(isTaskUnfinished(tk(s, { status: s }))).toBe(false);
+    }
   });
 
   it("reconciles outgoing rows, deduplicates same-scope recovery chains, and groups topics", () => {
     const cards = ["a", "b", "c", "d"].map((id) => tk(id));
-    expect(reconcileTaskRows(cards.map((t) => ({ ticket: t, present: true, enter: false })), [cards[0]!, cards[3]!], new Set()).map((r) => [r.ticket.id, r.present]))
-      .toEqual([["a", true], ["b", false], ["c", false], ["d", true]]);
+    expect(
+      reconcileTaskRows(
+        cards.map((t) => ({ ticket: t, present: true, enter: false })),
+        [cards[0]!, cards[3]!],
+        new Set(),
+      ).map((r) => [r.ticket.id, r.present]),
+    ).toEqual([["a", true], ["b", false], ["c", false], ["d", true]]);
     const old = tk("old", { status: "ready" });
-    expect(reconcileTaskRows([{ ticket: old, present: false, enter: false }], [tk("new"), { ...old, status: "running" }], new Set(["new"])).map((r) => [r.ticket.id, r.present, r.enter]))
-      .toEqual([["new", true, true], ["old", true, false]]);
+    expect(
+      reconcileTaskRows(
+        [{ ticket: old, present: false, enter: false }],
+        [tk("new"), { ...old, status: "running" }],
+        new Set(["new"]),
+      ).map((r) => [r.ticket.id, r.present, r.enter]),
+    ).toEqual([["new", true, true], ["old", true, false]]);
 
-    const recovery = { state: "recovering" as const, attempts: 1, startedAt: 1, deadlineAt: 600_001, rootTicketId: "A" };
+    const recovery = {
+      state: "recovering" as const,
+      attempts: 1,
+      startedAt: 1,
+      deadlineAt: 600_001,
+      rootTicketId: "A",
+    };
     const a = tk("A", { status: "failed", originTopicId: "t1", projectId: "p1", createdAt: 1, recovery });
     const b = tk("B", { status: "failed", originTopicId: "t1", projectId: "p1", createdAt: 2, supersedes: ["A"], recovery });
     const c = tk("C", { status: "running", originTopicId: "t1", projectId: "p1", createdAt: 3, supersedes: ["B"], recovery });
     expect(visibleTaskCards([a, b, c], 10, 3).map((t) => t.id)).toEqual(["C"]);
     expect(visibleTaskCards([a, b, c], 10, 3, new Set(["A"])).map((t) => t.id)).toEqual(["C", "A"]);
     expect(visibleTaskCards([a, b, { ...c, status: "stopped" }], 10, 3).map((t) => t.id)).toEqual(["B", "C"]);
-    expect(visibleTaskCards([a, tk("X", { originTopicId: "t2", projectId: "p1", supersedes: ["A"] })], 10, 3).map((t) => t.id)).toContain("A");
+    expect(
+      visibleTaskCards([a, tk("X", { originTopicId: "t2", projectId: "p1", supersedes: ["A"] })], 10, 3)
+        .map((t) => t.id),
+    ).toContain("A");
 
-    const all = [tk("OLD", { status: "closed", originTopicId: "t1" }), a, b, { ...c, projectId: undefined, supersedes: ["B", "OLD", "OTHER"] }, tk("OTHER", { status: "failed", originTopicId: "t2" })];
-    const sameScopeAll = [tk("OLD", { status: "closed", originTopicId: "t1" }), { ...a, projectId: undefined }, { ...b, projectId: undefined }, all[3]!, all[4]!];
+    const all = [
+      tk("OLD", { status: "closed", originTopicId: "t1" }),
+      a,
+      b,
+      { ...c, projectId: undefined, supersedes: ["B", "OLD", "OTHER"] },
+      tk("OTHER", { status: "failed", originTopicId: "t2" }),
+    ];
+    const sameScopeAll = [
+      tk("OLD", { status: "closed", originTopicId: "t1" }),
+      { ...a, projectId: undefined },
+      { ...b, projectId: undefined },
+      all[3]!,
+      all[4]!,
+    ];
     const vis = visibleTaskCards(sameScopeAll, 10, 3);
     expect(expandClearAllTicketIds(sameScopeAll, vis)).toEqual(["OTHER", "C", "B", "A"]);
 
-    const grouped = groupVisibleTaskCards(visibleTaskCards([tk("r1", { originTopicId: undefined, status: "failed" }), tk("o1", { originTopicId: "t2", createdAt: 3 }), tk("r2", { originTopicId: "root", createdAt: 2 })], 10, null), "root");
+    const grouped = groupVisibleTaskCards(
+      visibleTaskCards([
+        tk("r1", { originTopicId: undefined, status: "failed" }),
+        tk("o1", { originTopicId: "t2", createdAt: 3 }),
+        tk("r2", { originTopicId: "root", createdAt: 2 }),
+      ], 10, null),
+      "root",
+    );
     expect(grouped.current.map((t) => t.id)).toEqual(["r1", "r2"]);
     expect(grouped.other.map((t) => t.id)).toEqual(["o1"]);
 
-    const titles = buildTopicTitleMap([makeTopic({ id: "root", master: true, title: "默认" }), makeTopic({ id: "t1", title: "财报" }), makeTopic({ id: "del", title: "删", deletedAt: 5 })], "Kulo · 主会话");
+    const titles = buildTopicTitleMap([
+      makeTopic({ id: "root", master: true, title: "默认" }),
+      makeTopic({ id: "t1", title: "财报" }),
+      makeTopic({ id: "del", title: "删", deletedAt: 5 }),
+    ], "Kulo · 主会话");
     expect(titles?.get("root")).toBe("Kulo · 主会话");
     expect(titles?.get("t1")).toBe("财报");
     expect(titles?.get("del")).toBeUndefined();

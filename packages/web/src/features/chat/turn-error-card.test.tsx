@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { findElements as els, renderWithHooks as renderH, requireButtonByLabel as reqBtn, resetReactHarness as resetH } from "../../../test/helpers/react-harness";
 import { describeLocalizedKuloError as dErr } from "../../kulo-error";
 import { setLanguage as setLang } from "../../kulo-i18n";
-import { KuloTurnErrorCard as Card } from "./turn-error-card";
+import { KuloTurnErrorCard as Card } from "./conversation-scene";
 
 void isValidElement;
 vi.mock("react", async (orig) => {

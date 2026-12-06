@@ -1,21 +1,235 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Disclosure } from "@heroui/react";
-import type { ChatReplyReference, LiveStreamState, UiCardSnapshot, UiValues } from "@kulo/protocol";
-import { useI18n } from "../../kulo-i18n";
+import { Button, Chip, Disclosure, Spinner } from "@heroui/react";
+import {
+  getMessageParts, type ChatDisplayItem, type ChatReplyReference, type KuloLanguage,
+  type LiveStreamState, type ToolActionStatus, type UiCardSnapshot, type UiValues,
+  type VoiceCallSummaryView, type VoiceCallTranscriptTurn,
+} from "@kulo/protocol";
+import { translate as tr, useI18n } from "../../kulo-i18n";
+import { useAbortableResource } from "../../lib/async-hooks";
+import { voiceApi } from "../voice/voice-api";
+import { VoiceIcon } from "../voice/voice-icons";
 import type { PreviewableImage } from "./asset-preview";
-import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./chat-submissions";
 import { ConnectedMessageContent } from "./connected-message-content";
-import { conversationTurnId, isConversationTurn } from "./conversation-outline-model";
-import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./delivery-status";
-import { resolveLiveWaitStatus } from "./live-status";
+import { conversationTurnId, isConversationTurn } from "./conversation-scene";
+import { UserDeliveryStatus, visibleChatDeliveryLabel } from "./conversation-scene";
+import { formatReadSummaryLabel, resolveLiveWaitStatus, resolveToolActionLabel, resolveToolActionStatusLabel } from "./live-status";
 import { MessageMotion, messageMotionKey, responseMotionScopes, StreamingMessage } from "./message-motion";
-import { liveResponseMessageId } from "./response-messages";
+import { submissionKey, type ChatViewItem, type PendingSubmissionBackup } from "./reliable-outbox";
 import { KuloThinkingIndicator } from "./thinking-indicator";
-import { ChatToolStepList } from "./tool-step-list";
-import { VoiceCallSummaryCard } from "./voice-call-summary-card";
+import "./chat-ui.css";
+
+const hasContent = (item: ChatDisplayItem) => Boolean(item.text.trim() || item.parts?.length || item.attachments?.length);
+const mergeBy = <T,>(a: T[] | undefined, b: T[] | undefined, key: (item: T) => string): T[] | undefined =>
+  !a && !b ? undefined : [...new Map([...(a ?? []), ...(b ?? [])].map((i) => [key(i), i])).values()];
+
+export function mergeResponseMessages<T extends ChatDisplayItem>(items: readonly T[]): T[] {
+  const merged: T[] = [];
+  for (const item of items) {
+    if (item.role === "dispatch") continue;
+    const prev = merged.at(-1);
+    if (item.role !== "assistant" || item.responseId === undefined || prev?.role !== "assistant" || prev.responseId !== item.responseId) {
+      merged.push(item);
+      continue;
+    }
+    const prevParts = getMessageParts(prev);
+    const ids = new Set(prevParts.map((p) => p.partId));
+    merged[merged.length - 1] = {
+      ...(hasContent(prev) || !hasContent(item) ? prev : item),
+      text: [prev.text, item.text].filter(Boolean).join("\n\n"),
+      parts: [...prevParts, ...getMessageParts(item).map((p) => (ids.has(p.partId) ? { ...p, partId: `${item.id}:${p.partId}` } : p))],
+      attachments: mergeBy(prev.attachments, item.attachments, (a) => a.id),
+      thinking: [prev.thinking, item.thinking].filter(Boolean).join("\n\n") || undefined,
+      toolCalls: mergeBy(prev.toolCalls, item.toolCalls, (c) => c.id),
+      sources: mergeBy(prev.sources, item.sources, (s) => s.url),
+      searchSuggestions: mergeBy(prev.searchSuggestions, item.searchSuggestions, (s) => s),
+    };
+  }
+  return merged;
+}
+
+export const liveResponseMessageId = (items: readonly ChatDisplayItem[], live: LiveStreamState): number | undefined => {
+  const last = items.at(-1);
+  return live.busy && live.responseId !== undefined && last?.role === "assistant" && last.responseId === live.responseId && hasContent(last) ? last.id : undefined;
+};
+
+export function formatVoiceCallSummaryDuration(durationMs: number): string {
+  const s = Math.max(0, Math.round((Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0) / 1000));
+  if (s < 60) return tr(`${s}秒`, `${s}s`);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? (m ? tr(`${h}小时${m}分`, `${h}h ${m}m`) : tr(`${h}小时`, `${h}h`)) : (r ? tr(`${m}分${r}秒`, `${m}m ${r}s`) : tr(`${m}分`, `${m}m`));
+}
+
+export function formatVoiceCallSummaryHeadline(summary: Pick<VoiceCallSummaryView, "durationMs" | "turnCount" | "delegatedTicketIds">): string {
+  const turns = Math.max(0, Math.floor(summary.turnCount));
+  const count = summary.delegatedTicketIds.length;
+  return [
+    tr("语音通话", "Voice call"), formatVoiceCallSummaryDuration(summary.durationMs),
+    tr(`${turns} 句交流`, turns === 1 ? "1 turn" : `${turns} turns`),
+    ...(count ? [tr(`${count} 项任务`, count === 1 ? "1 task" : `${count} tasks`)] : []),
+  ].join(" · ");
+}
+
+export interface VoiceCallSummaryCardProps {
+  summary: VoiceCallSummaryView; topicId: string; agentName?: string; defaultExpanded?: boolean;
+  loadTranscript?: (callId: string, topicId: string, signal?: AbortSignal) => Promise<{ callId: string; turns: VoiceCallTranscriptTurn[] }>;
+}
+
+export function VoiceCallSummaryCard({ summary, topicId, agentName = "Kulo", defaultExpanded = false, loadTranscript = voiceApi.getCallTranscript }: VoiceCallSummaryCardProps) {
+  useI18n();
+  const hasCompleteInline = Boolean(summary.turns?.length && summary.turns.length >= summary.turnCount);
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const res = useAbortableResource(
+    async (signal) => (await loadTranscript(summary.callId, topicId, signal)).turns,
+    [summary.callId, topicId, hasCompleteInline],
+    {
+      enabled: expanded && !hasCompleteInline && Boolean(summary.callId),
+      initialData: hasCompleteInline ? (summary.turns ?? null) : null,
+      keepPreviousOnReload: false, fallbackError: tr("无法加载通话记录", "Unable to load call transcript"),
+    },
+  );
+  useEffect(() => void (hasCompleteInline && res.setData(summary.turns ?? null)), [hasCompleteInline, summary.turns, res.setData]);
+
+  const turns = res.data ?? summary.turns;
+  return (
+    <Disclosure className="kulo-voice-summary-card" data-voice-call-id={summary.callId} isExpanded={expanded} onExpandedChange={setExpanded}>
+      <Disclosure.Heading>
+        <Disclosure.Trigger className="kulo-voice-summary-trigger">
+          <span className="kulo-voice-summary-heading"><VoiceIcon name="phone" size={14} /><span className="kulo-voice-summary-label">{formatVoiceCallSummaryHeadline(summary)}</span></span>
+          <Disclosure.Indicator />
+        </Disclosure.Trigger>
+      </Disclosure.Heading>
+      <Disclosure.Content>
+        <Disclosure.Body className="kulo-voice-summary-body">
+          {res.loading && !turns?.length ? <div className="kulo-voice-summary-status" role="status"><Spinner size="sm" /><span>{tr("加载通话记录", "Loading transcript")}</span></div>
+            : res.error && !turns?.length ? <div className="kulo-voice-summary-status" role="alert"><span>{tr("无法加载通话记录", "Unable to load call transcript")}</span><Button size="sm" variant="secondary" onPress={() => void res.reload()}>{tr("重试", "Retry")}</Button></div>
+              : turns?.length ? (
+                <div className="kulo-voice-summary-turns scrollbar">
+                  {turns.map((turn, i) => (
+                    <div key={turn.id ?? `${turn.role}-${i}`} className="kulo-voice-summary-turn" data-role={turn.role}>
+                      <div className="kulo-voice-summary-turn-meta">
+                        <span>{turn.role === "user" ? tr("我", "You") : agentName}</span>
+                        {turn.incomplete ? <Chip size="sm" variant="soft">{tr("未说完", "Incomplete")}</Chip> : null}
+                      </div>
+                      <p className="kulo-voice-summary-turn-text">{turn.text}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+          {summary.delegatedTicketIds.length > 0 && (
+            <div className="kulo-voice-summary-tickets">
+              {summary.delegatedTicketIds.map((ticketId) => <Chip key={ticketId} size="sm" variant="soft" className="font-mono">{ticketId}</Chip>)}
+            </div>
+          )}
+        </Disclosure.Body>
+      </Disclosure.Content>
+    </Disclosure>
+  );
+}
+
+export type ChatToolCallItem = NonNullable<ChatDisplayItem["toolCalls"]>[number];
+export type ChatToolStepSegment = { kind: "read_group"; id: string; steps: ChatToolCallItem[] } | { kind: "step"; id: string; step: ChatToolCallItem };
+
+export const effectiveToolStepStatus = (step: ChatToolCallItem, activeToolIds?: ReadonlySet<string>): ToolActionStatus =>
+  activeToolIds?.has(step.id) ? "running" : step.actionMeta ? step.actionMeta.status : step.result?.isError ? "error" : "ok";
+export const isFoldableReadStep = (step: ChatToolCallItem, activeToolIds?: ReadonlySet<string>): boolean =>
+  !activeToolIds?.has(step.id) && step.actionMeta?.category === "read" && step.actionMeta.status === "ok";
+
+export function groupChatToolSteps(
+  toolCalls: readonly ChatToolCallItem[], { activeToolIds, liveBusy = false }: { activeToolIds?: ReadonlySet<string>; liveBusy?: boolean } = {},
+): ChatToolStepSegment[] {
+  const segments: ChatToolStepSegment[] = [];
+  const inFlight = (s: ChatToolCallItem) => liveBusy && s.actionMeta?.category === "read" && effectiveToolStepStatus(s, activeToolIds) === "running";
+  for (let i = 0; i < toolCalls.length; ) {
+    const span: ChatToolCallItem[] = [];
+    let hasRunning = false;
+    while (i < toolCalls.length) {
+      const c = toolCalls[i]!;
+      const running = inFlight(c);
+      if (!isFoldableReadStep(c, activeToolIds) && !running) break;
+      span.push(c);
+      hasRunning ||= running;
+      i++;
+    }
+    if (!span.length) {
+      const step = toolCalls[i++]!;
+      segments.push({ kind: "step", id: step.id, step });
+    } else if (hasRunning || span.length < 2) {
+      for (const step of span) segments.push({ kind: "step", id: step.id, step });
+    } else segments.push({ kind: "read_group", id: `read-group:${span[0]!.id}`, steps: span });
+  }
+  return segments;
+}
+
+export function summarizeReadGroupTargets(steps: readonly ChatToolCallItem[]): string | undefined {
+  const unique = [...new Set(steps.map((s) => s.actionMeta?.targetLabel?.trim()).filter(Boolean))].slice(0, 2);
+  return unique.length ? unique.join(" · ") : undefined;
+}
+
+function ToolStepItem({ step, activeToolIds, language, as: Tag }: { step: ChatToolCallItem; activeToolIds?: ReadonlySet<string>; language: KuloLanguage; as: "div" | "li" }) {
+  const status = effectiveToolStepStatus(step, activeToolIds);
+  const label = resolveToolActionLabel({ name: step.name, actionMeta: step.actionMeta, running: status === "running", language });
+  const statusLabel = resolveToolActionStatusLabel(status, language);
+  const target = step.actionMeta?.targetLabel ?? (!step.actionMeta && label !== step.name ? step.name : undefined);
+  return (
+    <Tag className={Tag === "div" ? "kulo-tool-step-row" : "kulo-tool-step-detail-item"} data-call-id={step.id} data-category={step.actionMeta?.category ?? "other"} data-status={status}>
+      <div className="kulo-tool-step-main">
+        <div className="kulo-tool-step-line">
+          <span className="kulo-tool-step-label">{label}</span>
+          {target && <span className="kulo-tool-step-target" title={target}>{target}</span>}
+          {status === "running" && <Spinner size="sm" aria-label={statusLabel ?? (language === "en" ? "Running" : "执行中")} />}
+          {(status === "awaiting_confirm" || status === "error") && statusLabel && <Chip size="sm" variant="soft" color={status === "error" ? "danger" : "warning"}>{statusLabel}</Chip>}
+        </div>
+        {status === "error" && step.actionMeta?.errorBrief && <p className="kulo-tool-step-error" role="status">{step.actionMeta.errorBrief}</p>}
+      </div>
+    </Tag>
+  );
+}
+
+export function ChatToolStepList({ toolCalls, activeToolIds, liveBusy = false, language: langOverride, defaultExpandedGroupIds }: {
+  toolCalls: readonly ChatToolCallItem[]; activeToolIds?: ReadonlySet<string>; liveBusy?: boolean;
+  language?: KuloLanguage; defaultExpandedGroupIds?: readonly string[];
+}) {
+  const language = langOverride ?? useI18n().language;
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set(defaultExpandedGroupIds ?? []));
+  if (!toolCalls.length) return null;
+  const setOpen = (id: string, open: boolean) => setExpanded((cur) => {
+    if (open === cur.has(id)) return cur;
+    const next = new Set(cur);
+    next[open ? "add" : "delete"](id);
+    return next;
+  });
+  return (
+    <div className="kulo-tool-steps" aria-label={language === "en" ? "Execution steps" : "执行步骤"}>
+      {groupChatToolSteps(toolCalls, { activeToolIds, liveBusy }).map((seg) => {
+        if (seg.kind === "step") return <ToolStepItem key={seg.id} step={seg.step} activeToolIds={activeToolIds} language={language} as="div" />;
+        const preview = summarizeReadGroupTargets(seg.steps);
+        return (
+          <Disclosure key={seg.id} isExpanded={expanded.has(seg.id)} onExpandedChange={(open) => setOpen(seg.id, open)} className="kulo-tool-step-group">
+            <Disclosure.Heading level={4} className="kulo-tool-step-heading">
+              <Disclosure.Trigger className="kulo-tool-step-trigger">
+                <span className="kulo-tool-step-summary-label">{formatReadSummaryLabel(seg.steps.length, language)}</span>
+                {preview && <span className="kulo-tool-step-preview" aria-hidden="true">{preview}</span>}
+                <Disclosure.Indicator className="kulo-tool-step-indicator" />
+              </Disclosure.Trigger>
+            </Disclosure.Heading>
+            <Disclosure.Content className="kulo-tool-step-content">
+              <Disclosure.Body className="kulo-tool-step-body">
+                <ol className="kulo-tool-step-detail-list">
+                  {seg.steps.map((step) => <ToolStepItem key={step.id} step={step} activeToolIds={activeToolIds} language={language} as="li" />)}
+                </ol>
+              </Disclosure.Body>
+            </Disclosure.Content>
+          </Disclosure>
+        );
+      })}
+    </div>
+  );
+}
 
 const isSkipped = (role: string) => role === "dispatch" || role === "relay";
-
 export function localizeSystemNoteText(text: string, t: (zh: string, en: string) => string): string {
   const s = text.trim();
   if (s === "已压缩早期上下文") return t("已压缩早期上下文", "Earlier context compacted");

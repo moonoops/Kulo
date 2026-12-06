@@ -1,11 +1,20 @@
 import { renderToStaticMarkup as ssr } from "react-dom/server";
 import { expect, it } from "vitest";
-import { MessageContent as MC } from "./features/chat/message-content";
+import { MessageContent as MC } from "./features/chat/connected-message-content";
 import { KuloMarkdown as KM } from "./kulo-markdown";
 
-const md = (text: string, sources?: Array<{ id: string; title: string; url: string; snippet?: string }>) => ssr(<KM text={text} sources={sources} />);
-const has = (h: string, ys: string[], ns: string[] = []) => [ys.forEach((s) => expect(h).toContain(s)), ns.forEach((s) => expect(h).not.toContain(s))];
-const [IC, CIT, B, R] = ["kulo-chat-inline-code", "kulo-chat-citation", "<strong>「管理」</strong>", "右侧的**"];
+const md = (
+  text: string,
+  sources?: Array<{ id: string; title: string; url: string; snippet?: string }>,
+) => ssr(<KM text={text} sources={sources} />);
+const has = (h: string, ys: string[], ns: string[] = []) => {
+  ys.forEach((s) => expect(h).toContain(s));
+  ns.forEach((s) => expect(h).not.toContain(s));
+};
+const IC = "kulo-chat-inline-code";
+const CIT = "kulo-chat-citation";
+const B = "<strong>「管理」</strong>";
+const R = "右侧的**";
 const SRC = `${R}「管理」**按钮`;
 
 it.each([
@@ -20,14 +29,25 @@ it.each([
 ])("CJK emphasis: %s", (text, want) => expect(md(text)).toContain(`<p>${want}</p>`));
 
 it("nested, escapes, streaming, soft breaks, MessageContent", () => {
-  const nested = md('点击**「[管理](https://e.t)」**，检查**「`acp`」**。\n\n| A | B |\n| - | - |\n| 点击**「管理」** | ~~「取消」~~ |');
+  const nested = md(
+    '点击**「[管理](https://e.t)」**，检查**「`acp`」**。\n\n| A | B |\n| - | - |\n| 点击**「管理」** | ~~「取消」~~ |',
+  );
   expect(nested).toMatch(/<strong>「<a [^>]*href="https:\/\/e\.t"[^>]*>管理<\/a>」<\/strong>/);
-  has(nested, [`<strong>「<code class="${IC}">acp</code>」</strong>`, `<td>点击${B}</td>`, "<td><del>「取消」</del></td>"]);
+  has(nested, [
+    `<strong>「<code class="${IC}">acp</code>」</strong>`,
+    `<td>点击${B}</td>`,
+    "<td><del>「取消」</del></td>",
+  ]);
   const esc = md(`\`${SRC}\`\n\n\`\`\`markdown\n${SRC}\n\`\`\`\n\n右侧的\\*\\*「管理」\\*\\*按钮`);
   has(esc, [`<code class="${IC}">${SRC}</code>`, `<code>${SRC}</code>`, `<p>${SRC}</p>`], ["<strong>"]);
-  for (const p of [R, `${R}「管理`, `${R}「管理」`, `${R}「管理」*`]) expect(md(p)).toContain(`<p>${p}</p>`);
+  for (const p of [R, `${R}「管理`, `${R}「管理」`, `${R}「管理」*`]) {
+    expect(md(p)).toContain(`<p>${p}</p>`);
+  }
   expect(md(SRC)).toContain(`<p>右侧的${B}按钮</p>`);
-  has(md("第一行\n第二行\n\n**English** and *emphasis* with foo_bar_baz."), ["<p>第一行\n第二行</p>", "<strong>English</strong> and <em>emphasis</em> with foo_bar_baz."]);
+  has(
+    md("第一行\n第二行\n\n**English** and *emphasis* with foo_bar_baz."),
+    ["<p>第一行\n第二行</p>", "<strong>English</strong> and <em>emphasis</em> with foo_bar_baz."],
+  );
   const items = [
     { id: 1, role: "assistant" as const, text: SRC },
     { id: 2, role: "assistant" as const, text: "备用", parts: [{ type: "markdown" as const, partId: "b", text: SRC }] },
@@ -36,18 +56,37 @@ it("nested, escapes, streaming, soft breaks, MessageContent", () => {
 });
 
 it("citations, consecutive groups, prose links, code skip", () => {
-  const [SH, SI] = ["https://www.sohu.com/a", `>搜狐</span><span class="${CIT}-index">`];
-  const [u1, u2, u3, u4] = ["https://cj.sina.com.cn/articles/view/1", `${SH}/2`, `${SH}/3`, "https://feng.ifeng.com/c/4"];
-  const srcs = ([["s1", "价格", u1, "15k"], ["s2", "走势", u2, "200"], ["s3", "销量", u3, "高"], ["s4", "回应", u4]] as const)
-    .map(([id, title, url, snippet]) => ({ id, title, url, snippet }));
+  const SH = "https://www.sohu.com/a";
+  const SI = `>搜狐</span><span class="${CIT}-index">`;
+  const u1 = "https://cj.sina.com.cn/articles/view/1";
+  const u2 = `${SH}/2`;
+  const u3 = `${SH}/3`;
+  const u4 = "https://feng.ifeng.com/c/4";
+  const srcs = (
+    [
+      ["s1", "价格", u1, "15k"],
+      ["s2", "走势", u2, "200"],
+      ["s3", "销量", u3, "高"],
+      ["s4", "回应", u4],
+    ] as const
+  ).map(([id, title, url, snippet]) => ({ id, title, url, snippet }));
   const fold = md(`- **2TB**：26k\n（[价格](${u1})）\n- 渠道（[走势](${u2})、[销量](${u3})）。`, srcs);
-  has(fold, [CIT, ">新浪财经</span>", `${SI}2</span>`, `${SI}3</span>`, 'aria-label="来源 1：价格（cj.sina.com.cn）"'], ["（<a", ">价格<", "</a>、<a"]);
+  has(
+    fold,
+    [CIT, ">新浪财经</span>", `${SI}2</span>`, `${SI}3</span>`, 'aria-label="来源 1：价格（cj.sina.com.cn）"'],
+    ["（<a", ">价格<", "</a>、<a"],
+  );
   const con = md(`加价（[销量](${u3})），随后原价（[回应](${u4})）。`, srcs);
-  expect([con.match(/kulo-chat-citation-label/g)?.length, con.replace(/<[^>]+>/g, "")]).toEqual([2, "加价搜狐3，随后原价。凤凰网"]);
+  expect([con.match(/kulo-chat-citation-label/g)?.length, con.replace(/<[^>]+>/g, "")])
+    .toEqual([2, "加价搜狐3，随后原价。凤凰网"]);
   has(con, [">搜狐</span>", ">凤凰网</span>"]);
   const prose = md(`见 [说明](https://support.apple.com/care)（或参考 [政策](${u1}) 后决定）。`, srcs);
   has(prose, ["说明", "（或参考 ", " 后决定）。"], [`${CIT}-label`]);
   expect(prose.match(/kulo-chat-prose-link/g)).toHaveLength(2);
   const raw = `（[价格](${u1})）`;
-  has(md(`\`${raw}\`\n\n\`\`\`markdown\n${raw}\n\`\`\``, srcs), [`<code class="${IC}">${raw}</code>`, `<code>${raw}</code>`], [CIT]);
+  has(
+    md(`\`${raw}\`\n\n\`\`\`markdown\n${raw}\n\`\`\``, srcs),
+    [`<code class="${IC}">${raw}</code>`, `<code>${raw}</code>`],
+    [CIT],
+  );
 });

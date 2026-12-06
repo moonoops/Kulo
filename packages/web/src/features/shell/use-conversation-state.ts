@@ -5,40 +5,175 @@ import {
 import { toast } from "@heroui/react";
 import {
   parseStandaloneDeviceInvitation, type ChatReplyReference, type ConversationMessageWindow,
-  type KuloLanguage, type LiveStreamState, type TopicSummary, type UiCardSnapshot, type UiValues,
+  type KuloLanguage, type LiveStreamState, type SideQuestionView, type TopicSummary,
+  type UiCardSnapshot, type UiValues,
 } from "@kulo/protocol";
-import { kuloRest } from "../../kulo-api";
-import { useTopicAttachments, type DraftAttachment } from "../../kulo-composer";
+import { errMsg, kuloRest, readStored, writeStored } from "../../kulo-api";
+import { useTopicAttachments } from "../../kulo-composer";
 import { describeLocalizedKuloError } from "../../kulo-error";
 import { translate as t } from "../../kulo-i18n";
-import { mergeChatSubmissions, splitChatTimeline, submissionKey, type PendingSubmissionBackup } from "../chat/chat-submissions";
-import type { ConversationDestination } from "../chat/conversation-files-button";
-import { mergeLocatedMessages, visibleMessageId } from "../chat/conversation-navigation";
-import { buildConversationTurns } from "../chat/conversation-outline-model";
-import { useDeliveryStatusClock } from "../chat/delivery-status";
-import { useLiveResponseEntryMotion, useMessageEntryMotion } from "../chat/message-motion";
-import { consumedOutboxReceipts, outboxSubmissions } from "../chat/outbox-submissions";
-import { restoreReplyDraft, type ReplyDrafts } from "../chat/reply-reference";
-import { mergeResponseMessages } from "../chat/response-messages";
+import { mergeLocatedMessages, visibleMessageId, type ConversationDestination } from "../chat/conversation-files-button";
+import { mergeResponseMessages } from "../chat/conversation-message-row";
+import { buildConversationTurns, useDeliveryStatusClock } from "../chat/conversation-scene";
+import { restoreReplyDraft, type ReplyDrafts } from "../chat/message-actions";
+import { listenAll, useLiveResponseEntryMotion, useMessageEntryMotion } from "../chat/message-motion";
+import {
+  consumedOutboxReceipts, mergeChatSubmissions, newDeliveryId, outboxSubmissions,
+  restoreDraftAttachments, splitChatTimeline, submissionKey, type PendingSubmissionBackup,
+} from "../chat/reliable-outbox";
+import { useTargetDeviceSelection } from "../chat/target-device-menu";
 import { computeChatScrollState, useChatAutoScroll } from "../chat/use-chat-autoscroll";
-import { useChatDeviceJoin } from "../chat/use-chat-device-join";
-import { useSideQuestion } from "../chat/use-side-question";
-import { useTargetDeviceSelection } from "../chat/use-target-device-selection";
+import { useChatDeviceJoin } from "../chat/use-chat-submission";
 import { cardAdjustmentDraft } from "../genui/card-value-summary";
 import { hasBlockingOverlay } from "../shortcuts/shortcuts";
-import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-navigation";
+import { composerDraftKey, resolveTaskChatReturn, restoreComposerDraft, restoredChatScroll, type TaskChatReturn } from "../tasks/task-model";
 import { TopicDraftStore } from "../topics/topic-drafts";
-import { errMsg, focusRef, readStoredPref, writeStoredPref, type HubConnection, type ShellNavState } from "./use-workbench-state";
+import { focusRef, type HubConnection, type ShellNavState } from "./use-workbench-state";
+
+export const isSideQuestionAwaitingReply = (v: SideQuestionView | null): boolean =>
+  Boolean(v?.record.status === "active" && (v.live.busy || v.live.queuedCount > 0 || (!v.live.runFailure && v.messages.at(-1)?.role === "user")));
+
+interface SideState { open: boolean; sideQuestion: SideQuestionView | null; loading: boolean; submitting: boolean; error: string | null }
+const EMPTY_SIDE: SideState = { open: false, sideQuestion: null, loading: false, submitting: false, error: null };
+
+function useSideQuestion(params: {
+  activeTopicId: string; activeTopicConvId?: number; deliveryScope?: string;
+  connected: boolean; topicDrafts: Pick<TopicDraftStore, "isLocal" | "ensure">;
+}) {
+  const [st, setSt] = useState(EMPTY_SIDE);
+  const scopeKey = `${params.deliveryScope ?? ""}:${params.activeTopicId}:${params.activeTopicConvId ?? ""}`;
+  const rt = useRef({ gen: 0, idlePolls: 0, view: null as SideQuestionView | null, json: null as string | null, params });
+  rt.current.view = st.sideQuestion;
+  rt.current.params = params;
+
+  const ctrl = useMemo(() => {
+    const r = rt.current;
+    const patch = (p: Partial<SideState>) => setSt((c) => ({ ...c, ...p }));
+    const applyView = (next: SideQuestionView | null) => {
+      const json = next ? JSON.stringify(next) : null;
+      if (json === r.json) return;
+      r.json = json;
+      patch({ sideQuestion: next });
+    };
+    const resetState = () => {
+      r.gen++;
+      r.idlePolls = 0;
+      r.json = null;
+      setSt(EMPTY_SIDE);
+    };
+    const run = async (gen: number, flag: "loading" | "submitting", fb: string, fn: () => Promise<SideQuestionView | null>) => {
+      try {
+        const view = await fn();
+        if (r.gen !== gen || !view) return false;
+        applyView(view);
+        return true;
+      } catch (e) {
+        if (r.gen === gen) patch({ error: e instanceof Error ? e.message : fb });
+        return false;
+      } finally {
+        if (r.gen === gen) patch({ [flag]: false });
+      }
+    };
+    const start = async (body: Parameters<typeof kuloRest.createSideQuestion>[1]) => {
+      const gen = ++r.gen;
+      const { activeTopicId: tid0, activeTopicConvId: cid, topicDrafts } = r.params;
+      r.idlePolls = 0;
+      r.json = null;
+      setSt({ ...EMPTY_SIDE, open: true, loading: true });
+      await run(gen, "loading", t("开启支线提问失败", "Could not start the side question"), async () => {
+        const tid = topicDrafts.isLocal(tid0) ? (await topicDrafts.ensure(tid0, { draft: true })).id : tid0;
+        return r.gen === gen ? kuloRest.createSideQuestion(tid, { ...body, ...(cid !== undefined ? { expectedParentConversationId: cid } : {}) }) : null;
+      });
+    };
+    return {
+      patch, applyView, resetState,
+      api: {
+        openFromBtw: async (q: string) => {
+          await start({ ...(q.trim() ? { question: q.trim() } : {}), requestId: newDeliveryId("sideq") });
+          return true;
+        },
+        openFromSelection: ({ quoteSnippet, sourceMessageId }: { quoteSnippet: string; sourceMessageId?: number }) => {
+          const snippet = quoteSnippet.trim();
+          if (snippet) void start({ quoteSnippet: snippet, ...(sourceMessageId && sourceMessageId > 0 ? { sourceMessageId } : {}) });
+        },
+        sendMessage: async (raw: string) => {
+          const question = raw.trim();
+          const cur = r.view;
+          if (!question || !cur) return false;
+          r.idlePolls = 0;
+          patch({ submitting: true, error: null });
+          return run(r.gen, "submitting", t("发送支线追问失败", "Could not send the side question"), () =>
+            kuloRest.sendSideQuestionMessage(cur.record.id, { question, requestId: newDeliveryId("sideq") }));
+        },
+        hideDrawer: () => patch({ open: false }),
+        closeAndDiscard: async () => {
+          const cur = r.view;
+          resetState();
+          if (cur) await kuloRest.closeSideQuestion(cur.record.id).catch(() => {});
+        },
+      },
+    };
+  }, []);
+
+  useEffect(ctrl.resetState, [scopeKey, ctrl]);
+  const awaitingReply = isSideQuestionAwaitingReply(st.sideQuestion);
+  const pollRec = st.sideQuestion?.record;
+  const pollTopicId = pollRec?.parentTopicId;
+  const pollSideId = pollRec?.id;
+
+  useEffect(() => {
+    if (!st.open || !params.connected || !awaitingReply || !pollTopicId || !pollSideId) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ac: AbortController | null = null;
+    const gen = rt.current.gen;
+    const active = () => alive && rt.current.gen === gen;
+    const schedule = (ms: number) => {
+      if (!active()) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void pollOnce(), ms);
+    };
+    const pollOnce = async () => {
+      if (!active() || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
+      const latest = rt.current.view;
+      if (!latest || latest.record.id !== pollSideId) return;
+      if (latest.live.busy || latest.live.queuedCount > 0) rt.current.idlePolls = 0;
+      else if (++rt.current.idlePolls > 35) return;
+      ac?.abort();
+      ac = new AbortController();
+      try {
+        const next = await kuloRest.getActiveSideQuestion(pollTopicId, ac.signal);
+        if (!active()) return;
+        if (!next || next.record.id !== pollSideId) {
+          ctrl.applyView(null);
+          return ctrl.patch({ open: false });
+        }
+        ctrl.applyView(next);
+        if (isSideQuestionAwaitingReply(next)) schedule(next.live.busy || next.live.queuedCount > 0 ? 650 : 1000);
+      } catch {
+        if (active()) schedule(1000);
+      }
+    };
+    const unbind = listenAll([[document, "visibilitychange", () => (document.visibilityState !== "hidden" ? schedule(0) : clearTimeout(timer))]]);
+    schedule(650);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      unbind();
+      ac?.abort();
+    };
+  }, [st.open, params.connected, awaitingReply, pollTopicId, pollSideId, ctrl]);
+
+  return { ...st, awaitingReply, ...ctrl.api };
+}
 
 export function focusComposerIfUnblocked(composerRef: RefObject<HTMLTextAreaElement | null>): void {
   if (typeof document === "undefined" || hasBlockingOverlay(document)) return;
-  requestAnimationFrame(() => {
-    if (!hasBlockingOverlay(document)) composerRef.current?.focus({ preventScroll: true });
-  });
+  requestAnimationFrame(() => void (!hasBlockingOverlay(document) && composerRef.current?.focus({ preventScroll: true })));
 }
 
 interface NavState { win?: ConversationMessageWindow; loading: boolean; locating: boolean; jump?: ConversationDestination }
-const toastErr = (zh: string, en: string) => (e: unknown) => { toast.danger(errMsg(e, zh, en)); };
+const toastErr = (zh: string, en: string) => (e: unknown) => void toast.danger(errMsg(e, zh, en));
 
 export function useConversationState(
   hub: HubConnection,
@@ -52,7 +187,7 @@ export function useConversationState(
   const { connected, deliveryScope: scope, topics: persistedTopics, setTopics, projects, outboxRecords: outbox } = hub;
   const { settingsMode: mode, settingsDirty: dirty, projectedTicketId: pid, composerRef, chatScrollRef: scrollRef, returnChatScrollRef: retRef, setActionError, leaveToChat } = sh;
   const [nav, setNav] = useState<NavState>({ loading: false, locating: false });
-  const [dismissed, setDismissed] = useState<string[]>(() => readStoredPref("kulo:dismissed-failures", []));
+  const [dismissed, setDismissed] = useState<string[]>(() => readStored("kulo:dismissed-failures", []));
   const [retryingTurn, setRetryingTurn] = useState(false);
   const [draftRev, setDraftRev] = useState(0);
   const [replyDrafts, setReplyDrafts] = useState<ReplyDrafts>({});
@@ -128,7 +263,7 @@ export function useConversationState(
     const ids = consumedOutboxReceipts(outbox, serverMsgs, activeId, convId);
     if (ids.length) void hub.removeAcceptedWs(ids, outbox[0]!.scope).catch(toastErr("无法保存消息确认", "Could not save the message receipt"));
   }, [outbox, serverMsgs, activeId, convId, hub.removeAcceptedWs]);
-  useEffect(() => { if (mode || pid) topicDrafts.leave(); }, [mode, pid, topicDrafts]);
+  useEffect(() => void ((mode || pid) && topicDrafts.leave()), [mode, pid, topicDrafts]);
   useEffect(() => {
     const projIds = new Set(projects.filter((p) => !p.deletedAt).map((p) => p.id));
     if (topics.length && topicDrafts.pruneMissingProjects(projIds)) selectTopic("root");
@@ -150,7 +285,7 @@ export function useConversationState(
     rt.current.drafts = res;
     setDraftRev((v) => v + 1);
   }, []);
-  const inviteDraft = (v: string, k: string, ok: boolean) => ok && !editSubRef.current.has(k) && parseStandaloneDeviceInvitation(v) ? v : "";
+  const inviteDraft = (v: string, k: string, ok: boolean) => (ok && !editSubRef.current.has(k) && parseStandaloneDeviceInvitation(v) ? v : "");
   const editDraft = (val: string, force: boolean) => {
     const k = rt.current.draftKey;
     editRevRef.current++;
@@ -165,13 +300,12 @@ export function useConversationState(
   const atts = useTopicAttachments();
   const curAtts = atts.getAttachments(draftKey);
   const canJoin = !mode && !pid && !reply && !curAtts.length;
-  rt.current.canJoin = canJoin;
   const joinDraft = inviteDraft(draft, draftKey, canJoin);
-  rt.current.joinDraft = joinDraft;
+  Object.assign(rt.current, { canJoin, joinDraft });
 
   const deviceJoin = useChatDeviceJoin({
     enabled: canJoin && !editSubRef.current.has(draftKey), draftKey, draft: joinDraft,
-    onSource: (v) => { rt.current.firstScope ??= JSON.stringify([window.location.origin, v.hubId, v.currentDeviceId]); },
+    onSource: (v) => void (rt.current.firstScope ??= JSON.stringify([window.location.origin, v.hubId, v.currentDeviceId])),
     onConsume: (k, input) => setDrafts((d) => (d[k] === input ? { ...d, [k]: "" } : d)),
     onJoined: (target) => {
       leaveToChat();
@@ -180,8 +314,10 @@ export function useConversationState(
     },
   });
   const targetDevice = useTargetDeviceSelection({
-    activeTopicId: activeId, activeTopic, topics, setTopics, isLocalTopic: (id) => topicDrafts.isLocal(id),
-    patchTopicTarget: (id, targetDeviceId) => kuloRest.patchTopic(id, { targetDeviceId }), onError: (m) => { toast.danger(m); },
+    activeTopicId: activeId, activeTopic, topics, setTopics,
+    isLocalTopic: (id) => topicDrafts.isLocal(id),
+    patchTopicTarget: (id, targetDeviceId) => kuloRest.patchTopic(id, { targetDeviceId }),
+    onError: (m) => void toast.danger(m),
   });
   const sideQuestion = useSideQuestion({ activeTopicId: activeId, activeTopicConvId: convId, deliveryScope: scope, connected, topicDrafts });
   const entryReady = Boolean(localTopics.selected) || hub.conversationLoaded;
@@ -279,7 +415,7 @@ export function useConversationState(
         const k = scopedKey(r.metadata?.draftKey ?? composerDraftKey("root"), r.scope);
         const text = r.metadata?.rawUserText ?? r.envelope.content;
         if (text) setDrafts((c) => restoreComposerDraft(c, k, text));
-        const items: DraftAttachment[] = r.metadata?.draftAttachments ?? (r.envelope.attachments ?? []).map((a) => ({ localId: `restored:${r.id}:${a.id}`, status: "ready", name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind, attachment: a }));
+        const items = r.metadata?.draftAttachments ?? restoreDraftAttachments(r.id, r.envelope.attachments);
         if (items.length) atts.restoreAttachments(k, items);
         count++;
       }
@@ -288,7 +424,9 @@ export function useConversationState(
     if (count > 0) toast(t("主对话已开启新对话，未发出的消息已放回输入框。", "Main chat started fresh. Your unsent message is back in the composer."));
   }, [outbox, scopedKey, hub.discardFailedWs, setDrafts, atts.restoreAttachments]);
 
-  const orphanSub = topics.length ? pendingSubs.find((i) => i.envelope.type === "chat.send" && i.state === "failed" && !topics.some((tp) => tp.id === i.topicId && !tp.deletedAt)) : undefined;
+  const orphanSub = topics.length
+    ? pendingSubs.find((i) => i.envelope.type === "chat.send" && i.state === "failed" && !topics.some((tp) => tp.id === i.topicId && !tp.deletedAt))
+    : undefined;
   const rawErr = sh.actionError || hub.lastError;
   const topError = rawErr ? { source: "action" as const, desc: describeLocalizedKuloError({ rawMessage: rawErr, modelId: sh.currentModelId }) } : null;
 
@@ -298,7 +436,7 @@ export function useConversationState(
       setDismissed((c) => {
         if (c.includes(k)) return c;
         const next = [...c, k].slice(-80);
-        writeStoredPref("kulo:dismissed-failures", next);
+        writeStored("kulo:dismissed-failures", next);
         return next;
       });
     }
@@ -308,7 +446,10 @@ export function useConversationState(
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const next = computeChatScrollState({ metrics: { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }, nearThreshold: 120, showButtonThreshold: 180, navigating: chatNavRef.current, scrollingToLatest: scrollLatestRef.current });
+    const next = computeChatScrollState({
+      metrics: { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight },
+      nearThreshold: 120, showButtonThreshold: 180, navigating: chatNavRef.current, scrollingToLatest: scrollLatestRef.current,
+    });
     nearBottomRef.current = next.nearBottom;
     scrollLatestRef.current = next.scrollingToLatest;
     setShowToBottom(next.showToBottom);
@@ -337,9 +478,12 @@ export function useConversationState(
         const page = await kuloRest.getTopicHistory(cur.topicId, cur.beforeEntryId);
         if (page.conversationId !== undefined && cur.conversationId !== undefined && page.conversationId !== cur.conversationId) return;
         setNav((c) => (c.win === cur ? { ...c, win: { ...cur, ...page, messages: mergeLocatedMessages(page.messages, cur.messages) } } : c));
-      } finally { setNav((c) => ({ ...c, loading: false })); }
+      } finally {
+        setNav((c) => ({ ...c, loading: false }));
+      }
     })();
-    void req.then(() => requestAnimationFrame(() => { if (node) node.scrollTop = prevT + node.scrollHeight - prevH; })).catch(toastErr("加载历史失败", "Could not load history"));
+    void req.then(() => requestAnimationFrame(() => void (node && (node.scrollTop = prevT + node.scrollHeight - prevH))))
+      .catch(toastErr("加载历史失败", "Could not load history"));
   };
   const recoverSub = (sub: PendingSubmissionBackup, key = scopedKey(sub.draftKey, sub.outboxScope)) => {
     if (sub.state !== "failed" || !sub.outboxScope || !sub.localSequence || sub.outboxScope !== scope) return;
@@ -356,15 +500,14 @@ export function useConversationState(
   const openTopic = (id: string) => ws.runGuarded(() => {
     leaveToChat();
     selectTopic(id);
-    requestAnimationFrame(() => { if (!document.querySelector(".kulo-topic-rename")) composerRef.current?.focus(); });
+    requestAnimationFrame(() => void (!document.querySelector(".kulo-topic-rename") && composerRef.current?.focus()));
   });
   const navigate = (dest: ConversationDestination) => {
     if (dest.messageId === undefined) return openTopic(dest.topicId);
     ws.runGuarded(() => {
       navReq.current?.abort();
-      const ctrl = new AbortController();
+      const ctrl = (navReq.current = new AbortController());
       const srcView = rt.current.view;
-      navReq.current = ctrl;
       setNav((c) => ({ ...c, locating: true }));
       const loaded = dest.topicId === activeId && visibleMessageId(timeline.transcript, respMsgs, dest.messageId!) !== undefined;
       const req = loaded ? Promise.resolve(undefined) : kuloRest.getTopicMessageWindow(dest.topicId, dest.messageId!, ctrl.signal);
@@ -377,9 +520,8 @@ export function useConversationState(
         skipAnchorRef.current = true;
         if (dest.topicId !== activeId) selectTopic(dest.topicId);
         setNav((c) => ({ ...c, ...(res ? { win: res } : {}), jump: dest }));
-      }).catch((e: unknown) => {
-        if (!ctrl.signal.aborted && rt.current.view === srcView) toast.danger(errMsg(e, "无法定位原消息", "Could not locate the original message"));
-      }).finally(() => { if (navReq.current === ctrl) setNav((c) => ({ ...c, locating: false })); });
+      }).catch((e: unknown) => void (!ctrl.signal.aborted && rt.current.view === srcView && toast.danger(errMsg(e, "无法定位原消息", "Could not locate the original message"))))
+        .finally(() => void (navReq.current === ctrl && setNav((c) => ({ ...c, locating: false }))));
     });
   };
   const openFromNotify = useCallback((id: string) => {
@@ -402,7 +544,9 @@ export function useConversationState(
       const updated = await kuloRest.patchTopic(tid, p);
       setTopics((c) => c.map((i) => (i.id === tid ? updated : i)));
       if (p.archived && id === activeId) selectTopic("root");
-    } catch (e) { toast.danger(errMsg(e, "更新话题失败", "Could not update the topic")); }
+    } catch (e) {
+      toast.danger(errMsg(e, "更新话题失败", "Could not update the topic"));
+    }
   };
   const deleteTopic = async (id: string, stopTasks = false) => {
     try {
@@ -425,10 +569,15 @@ export function useConversationState(
     try {
       await targetDevice.waitForPendingTargetDevice(activeId);
       await hub.sendWsWithAck({ type: "chat.retry", topicId: activeId, ...rootPayload });
-    } catch (e) { setActionError(errMsg(e, "重试请求失败", "Could not retry the request")); } finally { setRetryingTurn(false); }
+    } catch (e) {
+      setActionError(errMsg(e, "重试请求失败", "Could not retry the request"));
+    } finally {
+      setRetryingTurn(false);
+    }
   };
   const abort = () => {
-    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...rootPayload }).catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
+    void hub.sendWsWithAck({ type: "chat.abort", topicId: activeId, ...rootPayload })
+      .catch((e: unknown) => setActionError(errMsg(e, "停止生成失败", "Could not stop the response")));
     focusComposerIfUnblocked(composerRef);
   };
   const adjustCard = useCallback((card: UiCardSnapshot, values: UiValues) => {

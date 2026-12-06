@@ -4,11 +4,11 @@ import {
   chatDeliveryLabel, consumedOutboxReceipts, consumePersistedDraft, mergeChatHistory,
   mergeChatSubmissions, outboxSubmissions, reconcileSubmissions, splitChatTimeline,
   type ChatViewItem, type PendingSubmissionBackup,
-} from "./chat-submissions";
+} from "./reliable-outbox";
 import {
   nextTransientDeliveryRevealMs, TRANSIENT_DELIVERY_DELAY_MS,
   visibleChatDeliveryLabel, visibleTaskSubmissionStatus,
-} from "./delivery-status";
+} from "./conversation-scene";
 import {
   deliveryIntentKey, newDeliveryId, sendWithAcknowledgement,
   type PendingWsAcknowledgement, type ReliableOutboxRecord,
@@ -124,7 +124,11 @@ describe("chat submissions, delivery status & WS acknowledgements", () => {
     expect([...pending.keys()]).toEqual(["m3"]);
     pending.get("m3")!.resolve(7);
     expect(await p3).toBe(7);
-    await expect(mk("m4", "chat.send", 100, () => { throw new Error("closed"); })).rejects.toThrow("closed");
+    await expect(
+      mk("m4", "chat.send", 100, () => {
+        throw new Error("closed");
+      }),
+    ).rejects.toThrow("closed");
     expect(pending.size).toBe(0);
   });
 });

@@ -12,37 +12,30 @@ let desktopReadyReported = false;
 
 function KuloApplication() {
   const { locale } = useI18n();
-  useLayoutEffect(() => { document.documentElement.lang = locale; }, [locale]);
+  useLayoutEffect(() => void (document.documentElement.lang = locale), [locale]);
   useLayoutEffect(() => installNavigationMotion(), []);
   useEffect(() => {
     if (desktopReadyReported || !window.kuloDesktop?.ready) return;
     desktopReadyReported = true;
-    void window.kuloDesktop.ready().catch((error: unknown) => {
-      console.error("[KuloStartup] Unable to acknowledge the application mount", error);
-    });
+    void window.kuloDesktop.ready().catch((e: unknown) => console.error("[KuloStartup] Unable to acknowledge the application mount", e));
   }, []);
-  return <I18nProvider locale={locale}>
-    <Toast.Provider placement="bottom end" />
-    <App />
-  </I18nProvider>;
+  return (
+    <I18nProvider locale={locale}>
+      <Toast.Provider placement="bottom end" />
+      <App />
+    </I18nProvider>
+  );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <KuloApplication />
-  </StrictMode>,
-);
+createRoot(document.getElementById("root")!).render(<StrictMode><KuloApplication /></StrictMode>);
 
 if (import.meta.env.PROD) {
   if (!window.isSecureContext || !("serviceWorker" in navigator)) {
     console.warn("[KuloOffline] Offline refresh needs HTTPS or a local address and Service Worker support");
   } else {
-    const registerOfflineShell = () => {
-      void navigator.serviceWorker.register("/kulo-offline.js", { scope: "/", updateViaCache: "none" }).catch((error: unknown) => {
-        console.warn("[KuloOffline] Unable to register the offline shell", error);
-      });
-    };
-    if (document.readyState === "complete") registerOfflineShell();
-    else window.addEventListener("load", registerOfflineShell, { once: true });
+    const reg = () => void navigator.serviceWorker.register("/kulo-offline.js", { scope: "/", updateViaCache: "none" })
+      .catch((e: unknown) => console.warn("[KuloOffline] Unable to register the offline shell", e));
+    if (document.readyState === "complete") reg();
+    else window.addEventListener("load", reg, { once: true });
   }
 }

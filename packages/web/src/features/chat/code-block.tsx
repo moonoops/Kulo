@@ -3,9 +3,9 @@ import { Button, Modal } from "@heroui/react";
 import type { HighlighterCore, LanguageRegistration, ThemedToken } from "shiki/core";
 import { translate as tr, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import { downloadBlob } from "./inline-diagram-export";
+import { downloadBlob } from "./file-actions";
 import { useMessageReply } from "./message-actions";
-import { useContentResize } from "./use-content-motion";
+import { useContentResize } from "./message-motion";
 import "./chat-content.css";
 
 function fencedCodeExcerpt(code: string, lang?: string): string {
@@ -131,8 +131,8 @@ export const CodeBlock = memo(function CodeBlock({ code, language, fileName }: {
     let alive = true;
     patch({ tokens: null, failed: false });
     const t = setTimeout(() => void highlight(code, lang).then(
-      (tokens) => { if (alive) patch({ tokens }); },
-      () => { if (alive) patch({ failed: true }); },
+      (tokens) => void (alive && patch({ tokens })),
+      () => void (alive && patch({ failed: true })),
     ), 180);
     return () => {
       alive = false;

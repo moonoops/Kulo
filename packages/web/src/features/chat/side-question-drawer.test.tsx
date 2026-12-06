@@ -11,7 +11,7 @@ import { makeTopic } from "../../../test/helpers/fixtures";
 import { MessageActions as MA } from "./message-actions";
 import { SideQuestionDrawer as SQD } from "./side-question-drawer";
 import { useChatSubmission as useSub, type UseChatSubmissionParams as SubP } from "./use-chat-submission";
-import { isSideQuestionAwaitingReply as awaiting } from "./use-side-question";
+import { isSideQuestionAwaitingReply as awaiting } from "../shell/use-conversation-state";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const read = (f: string) => fs.readFileSync(path.join(here, f), "utf8");

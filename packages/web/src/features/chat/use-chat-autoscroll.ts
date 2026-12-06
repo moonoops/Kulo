@@ -1,28 +1,38 @@
 import { useEffect, useLayoutEffect, useRef, type DependencyList, type MutableRefObject, type RefObject } from "react";
-import { listenAll } from "./use-content-motion";
+import { listenAll } from "./message-motion";
 
-const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
-export interface ChatScrollMetrics { scrollTop: number; scrollHeight: number; clientHeight: number }
-export interface ChatScrollStateInput { metrics: ChatScrollMetrics; nearThreshold: number; showButtonThreshold?: number; navigating?: boolean; scrollingToLatest?: boolean }
-export interface ChatScrollStateResult { distance: number; nearBottom: boolean; showToBottom: boolean; scrollingToLatest: boolean }
+const useIsoLayout = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-export function computeChatScrollState({ metrics, nearThreshold, showButtonThreshold = nearThreshold, navigating = false, scrollingToLatest = false }: ChatScrollStateInput): ChatScrollStateResult {
+export function computeChatScrollState(input: {
+  metrics: { scrollTop: number; scrollHeight: number; clientHeight: number };
+  nearThreshold: number;
+  showButtonThreshold?: number;
+  navigating?: boolean;
+  scrollingToLatest?: boolean;
+}) {
+  const { metrics, nearThreshold, showButtonThreshold = nearThreshold, navigating = false, scrollingToLatest = false } = input;
   const distance = Math.max(0, metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight);
   const isNear = distance < nearThreshold;
   if (scrollingToLatest) return { distance, nearBottom: isNear ? !navigating : true, showToBottom: false, scrollingToLatest: !isNear };
   return { distance, nearBottom: isNear && !navigating, showToBottom: distance > showButtonThreshold, scrollingToLatest: false };
 }
 
-export interface UseChatAutoScrollOptions {
-  scrollRef: RefObject<HTMLElement | null>; nearBottomRef: MutableRefObject<boolean>; enabled?: boolean;
-  skipRef?: MutableRefObject<boolean>; scrollingToLatestRef?: MutableRefObject<boolean>; onDetach?: () => void;
-}
-
-export function useChatAutoScroll({ scrollRef, nearBottomRef, enabled = true, skipRef, scrollingToLatestRef, onDetach }: UseChatAutoScrollOptions, deps: DependencyList): void {
+export function useChatAutoScroll(
+  opts: {
+    scrollRef: RefObject<HTMLElement | null>;
+    nearBottomRef: MutableRefObject<boolean>;
+    enabled?: boolean;
+    skipRef?: MutableRefObject<boolean>;
+    scrollingToLatestRef?: MutableRefObject<boolean>;
+    onDetach?: () => void;
+  },
+  deps: DependencyList,
+): void {
+  const { scrollRef, nearBottomRef, enabled = true, skipRef, scrollingToLatestRef, onDetach } = opts;
   const rt = useRef({ enabled, onDetach });
   rt.current = { enabled, onDetach };
 
-  useIsomorphicLayoutEffect(() => {
+  useIsoLayout(() => {
     if (!enabled) return;
     if (skipRef?.current) return void (skipRef.current = false);
     const el = scrollRef.current;
@@ -39,18 +49,20 @@ export function useChatAutoScroll({ scrollRef, nearBottomRef, enabled = true, sk
       if (scrollingToLatestRef) scrollingToLatestRef.current = false;
       rt.current.onDetach?.();
     };
-    const clearTouch = () => { touchY = null; };
+    const clearTouch = () => void (touchY = null);
+    const opt = { passive: true };
     const unbind = listenAll([
-      [el, "wheel", ((e: WheelEvent) => { if (e.deltaY < 0) detach(); }) as EventListener, { passive: true }],
+      [el, "wheel", ((e: WheelEvent) => void (e.deltaY < 0 && detach())) as EventListener, opt],
       [el, "touchstart", ((e: TouchEvent) => {
         touchY = e.touches[0]?.clientY ?? null;
         if (scrollingToLatestRef) scrollingToLatestRef.current = false;
-      }) as EventListener, { passive: true }],
+      }) as EventListener, opt],
       [el, "touchmove", ((e: TouchEvent) => {
         const y = e.touches[0]?.clientY;
         if (touchY !== null && y !== undefined && y - touchY > 4) detach();
-      }) as EventListener, { passive: true }],
-      [el, "touchend", clearTouch, { passive: true }], [el, "touchcancel", clearTouch, { passive: true }],
+      }) as EventListener, opt],
+      [el, "touchend", clearTouch, opt],
+      [el, "touchcancel", clearTouch, opt],
     ]);
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => {
       if (el.clientHeight === prevH) return;

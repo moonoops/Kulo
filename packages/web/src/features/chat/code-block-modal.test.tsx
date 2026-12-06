@@ -13,7 +13,7 @@ vi.mock("react", async (orig) => {
   return { ...mockReactModule(await orig<typeof import("react")>()), memo: (c: unknown) => c };
 });
 vi.mock("./message-actions", () => ({ useMessageReply: () => undefined }));
-vi.mock("./use-content-motion", () => ({ useContentResize: () => () => {} }));
+vi.mock("./message-motion", () => ({ useContentResize: () => () => {} }));
 afterEach(() => {
   resetH();
   setLang("zh-CN");

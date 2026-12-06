@@ -5,7 +5,7 @@ import { useI18n } from "../../kulo-i18n";
 import { KuloMarkdown } from "../../kulo-markdown";
 import type { PreviewableImage } from "../chat/asset-preview";
 import { ConnectedMessageContent } from "../chat/connected-message-content";
-import { formatMessageTime } from "../chat/message-time";
+import { formatMessageTime } from "../chat/message-actions";
 
 type Call = NonNullable<Item["toolCalls"]>[number];
 type Entry = { kind: "message"; id: string; item: Item } | { kind: "tools"; id: string; name: string; calls: { id: string; call: Call; createdAt?: number }[] };
@@ -36,10 +36,15 @@ export function toolActionSummary(call: Call) {
   return call.argsSummary;
 }
 
-export const TaskFold = (p: { level?: 2 | 3 | 4; open?: boolean; cls?: string; tCls?: string; bCls?: string; trigger: ReactNode; children: ReactNode }) => (
+export const TaskFold = (p: {
+  level?: 2 | 3 | 4; open?: boolean; cls?: string; tCls?: string; bCls?: string;
+  trigger: ReactNode; trailing?: ReactNode; children: ReactNode;
+}) => (
   <Disclosure defaultExpanded={p.open} className={p.cls}>
     <Disclosure.Heading level={p.level ?? 3}>
-      <Disclosure.Trigger className={p.tCls ?? "kulo-task-event-trigger"}>{p.trigger}<Disclosure.Indicator /></Disclosure.Trigger>
+      <Disclosure.Trigger className={p.tCls ?? "kulo-task-event-trigger"}>
+        {p.trigger}{p.trailing}<Disclosure.Indicator />
+      </Disclosure.Trigger>
     </Disclosure.Heading>
     <Disclosure.Content><Disclosure.Body className={p.bCls}>{p.children}</Disclosure.Body></Disclosure.Content>
   </Disclosure>

@@ -1,16 +1,17 @@
 /** Workbench settings, ticket projection, overlays, and keyboard shortcuts. */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { toast } from "@heroui/react";
-import { redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type KuloSettingsView, type LiveStreamState, type SettingsAssistantContext, type TicketCardView, type TopicSummary } from "@kulo/protocol";
-import { kuloRest, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
+import {
+  redactDeviceInvitationText, type AssistantItemAction, type AssistantItemView, type KuloSettingsView,
+  type LiveStreamState, type SettingsAssistantContext, type TicketCardView, type TopicSummary,
+} from "@kulo/protocol";
+import { errMsg, kuloRest, readStored, writeStored, type TicketDetailSnapshot, type useKuloHubConnection } from "../../kulo-api";
 import type { PreviewableImage } from "../../kulo-composer";
 import { getLanguage, hasStoredLanguage, setLanguage, translate as t } from "../../kulo-i18n";
-import type { ChatViewItem, PendingSubmissionBackup } from "../chat/chat-submissions";
 import { messageQuote } from "../chat/message-actions";
+import { listenAll } from "../chat/message-motion";
 import { getFrozenTargetUnavailableReason, type ModalFooterComposerTarget, type PreviewCommandContextValue } from "../chat/modal-footer-composer";
-import { blockerDraftKey } from "../chat/outbox-submissions";
-import { newDeliveryId } from "../chat/reliable-intents";
-import { listenAll } from "../chat/use-content-motion";
+import { blockerDraftKey, newDeliveryId, type ChatViewItem, type PendingSubmissionBackup } from "../chat/reliable-outbox";
 import { useComputerPreview } from "../computer-preview/use-computer-preview";
 import { unfinishedTicket, type ProjectNavigationRequest } from "../projects/project-model";
 import { isAddImagePrompt, isImageRoutingPrompt, type CapabilityView, type ImageAssistantRequest } from "../settings/capability-views";
@@ -27,14 +28,13 @@ import { useSettingsNavigation } from "../settings/use-settings-navigation";
 import { hasBlockingOverlay, hasNonEmptyTextSelection, isEditableKeyboardTarget, resolveKeyboardShortcut, type AppShortcutCommand } from "../shortcuts/shortcuts";
 import type { SystemPermissionEntry } from "../system-permissions/system-permissions";
 import { isTaskUnfinished } from "../tasks/task-model";
-import type { TaskChatReturn } from "../tasks/task-navigation";
+import type { TaskChatReturn } from "../tasks/task-model";
 import { transitionSettingsLayout } from "./settings-transition";
-import { readSettingsRailWidth, writeSettingsRailWidth } from "./workbench-rail-resize";
-import type { WindowSizeClass } from "./workbench-shell";
+import { readSettingsRailWidth, writeSettingsRailWidth, type WindowSizeClass } from "./workbench-shell";
 
+export { errMsg, readStored as readStoredPref, writeStored as writeStoredPref };
 export type HubConnection = ReturnType<typeof useKuloHubConnection>;
 export type ConversationSearchScope = "all" | "current";
-
 export interface ShellNavState {
   sizeClass: WindowSizeClass; settingsMode: boolean; setSettingsMode: Dispatch<SetStateAction<boolean>>;
   settingsDirty: boolean; setSettingsDirty: Dispatch<SetStateAction<boolean>>;
@@ -42,27 +42,14 @@ export interface ShellNavState {
   setProjectedTicketId: Dispatch<SetStateAction<string | undefined>>;
   setActionError: Dispatch<SetStateAction<string | null>>; leaveToChat: () => void;
 }
-
-export const errMsg = (err: unknown, zh: string, en: string) => (err instanceof Error ? err.message : t(zh, en));
-export const focusRef = (ref: RefObject<HTMLTextAreaElement | null>, preventScroll = false) => {
-  requestAnimationFrame(() => ref.current?.focus(preventScroll ? { preventScroll: true } : undefined));
-};
-export function readStoredPref<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw !== null ? (JSON.parse(raw) as T) : fallback;
-  } catch { return fallback; }
-}
-export function writeStoredPref(key: string, value: unknown): void {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ }
-}
+export const focusRef = (ref: RefObject<HTMLTextAreaElement | null>, preventScroll = false) =>
+  void requestAnimationFrame(() => ref.current?.focus(preventScroll ? { preventScroll: true } : undefined));
 
 interface SettingsNav {
   module: SettingsModuleId; capView: CapabilityView; voiceReq: boolean;
   target?: SettingsAssistantContext["target"]; intent: SettingsAssistantEntryIntent | null;
   perm: SystemPermissionEntry | null; imgReq?: ImageAssistantRequest; focusSeq: number; epoch: number; prep: boolean;
 }
-
 const MEM_INTENTS = new Set(["deploy", "configure", "uninstall"]);
 const PERMS = new Set(["microphone", "accessibility", "screen"]);
 const activeOutbox = (s: string) => s === "queued" || s === "sending";
@@ -74,7 +61,7 @@ const fallbackDetail = (c: TicketCardView): TicketDetailSnapshot => ({
 export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   const { connected, subscriptionsReady, settings, setSettings, settingsAssistant: sa, sendWs, sendWsWithAck } = hub;
   const { sizeClass, settingsMode: mode, setSettingsMode: setMode, settingsDirty: dirty, setSettingsDirty: setDirty, setSheet, setProjectedTicketId: setTicket } = sh;
-  const [rightCollapsed, setRightCollapsed] = useState(() => readStoredPref("kulo:settings-right-collapsed", false));
+  const [rightCollapsed, setRightCollapsed] = useState(() => readStored("kulo:settings-right-collapsed", false));
   const [railWidth, setRailWidth] = useState<number | null>(readSettingsRailWidth);
   const [nav, setNav] = useState<SettingsNav>({ module: "appearance", capView: "image", voiceReq: false, intent: null, perm: null, focusSeq: 0, epoch: 0, prep: false });
 
@@ -105,14 +92,14 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
   };
 
   const rt = useRef({ imgSeq: 0, dirty, synced: false, adopted: false, sizeClass, revealAsst, enterTarget, runGuarded });
-  rt.current = { ...rt.current, dirty, sizeClass, revealAsst, enterTarget, runGuarded };
+  Object.assign(rt.current, { dirty, sizeClass, revealAsst, enterTarget, runGuarded });
 
   useEffect(() => {
     if (!mode || nav.module !== "capabilities" || nav.capView !== "image") patchNav({ imgReq: undefined });
     if (!mode || nav.module !== "permissions") patchNav({ perm: null });
   }, [mode, nav.module, nav.capView, patchNav]);
   useEffect(() => {
-    writeStoredPref("kulo:settings-right-collapsed", rightCollapsed);
+    writeStored("kulo:settings-right-collapsed", rightCollapsed);
     writeSettingsRailWidth(railWidth);
   }, [rightCollapsed, railWidth]);
   useEffect(() => (!mode ? undefined : listenAll([[window, "beforeunload", (e) => {
@@ -121,9 +108,9 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
     (e as BeforeUnloadEvent).returnValue = "";
   }]])), [mode]);
   useEffect(() => listenAll([
-    [window, "kulo:memory-service-intent", (e) => { if (MEM_INTENTS.has((e as CustomEvent<string>).detail)) rt.current.revealAsst(); }],
+    [window, "kulo:memory-service-intent", (e) => void (MEM_INTENTS.has((e as CustomEvent<string>).detail) && rt.current.revealAsst())],
     [window, "kulo:memory-assistant-prefill", () => rt.current.revealAsst()],
-    [window, "kulo:memory-connection-focus", () => { if (rt.current.sizeClass !== "expanded") setSheet(undefined); }],
+    [window, "kulo:memory-connection-focus", () => void (rt.current.sizeClass !== "expanded" && setSheet(undefined))],
     [window, "kulo:system-permission-help", (e) => {
       const d = (e as CustomEvent).detail as Partial<SystemPermissionEntry> | null;
       if (!d || typeof d !== "object" || !PERMS.has(d.kind ?? "")) return;
@@ -172,7 +159,9 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       patchNav({ module: "connections", target: res.connectionId ? { kind: "connection", id: res.connectionId } : undefined });
       revealAsst();
       await conns.refresh();
-    } finally { patchNav({ prep: false }); }
+    } finally {
+      patchNav({ prep: false });
+    }
   };
   const reqCapAsst = (target?: NonNullable<SettingsAssistantContext["target"]>, prompt?: string) => {
     patchNav({ target });
@@ -215,8 +204,8 @@ export function useWorkbenchSettings(hub: HubConnection, sh: ShellNavState) {
       ...common, voiceSettingsRequested: nav.voiceReq,
       scheduledTaskActions: {
         canQueue: hub.outboxReady,
-        stop: async (ticketId: string) => { await sendWsWithAck({ type: "schedule.stop", ticketId }); },
-        delete: async (ticketId: string) => { await sendWsWithAck({ type: "schedule.delete", ticketId }); },
+        stop: (ticketId: string) => sendWsWithAck({ type: "schedule.stop", ticketId }).then(() => undefined),
+        delete: (ticketId: string) => sendWsWithAck({ type: "schedule.delete", ticketId }).then(() => undefined),
       },
       ticketsLoaded: hub.schedulesLoaded, projects: hub.projects, topicsLoaded: hub.topicsLoaded,
       snapshotError: hub.snapshotError, onSnapshotRefresh: hub.refreshSnapshot,
@@ -338,9 +327,9 @@ export function useTicketProjection(
   const shared = {
     connected: hub.connected, canQueueActions: hub.outboxReady, externalClients: hub.settings?.externalClients,
     defaultProvider: hub.settings?.blocks.model.value.defaultProvider, defaultModel: hub.settings?.blocks.model.value.defaultModel,
-    onRetry: async (ticketId: string) => { await sendWsWithAck({ type: "ticket.retry", ticketId }); },
-    onStop: async (ticketId: string, reason?: string) => { await sendWsWithAck({ type: "ticket.stop", ticketId, reason: reason?.trim() || "手动停止" }); },
-    onResumeOverride: async (ticketId: string, body: Parameters<typeof kuloRest.resumeTicketOverride>[1]) => { await kuloRest.resumeTicketOverride(ticketId, body); },
+    onRetry: (ticketId: string) => sendWsWithAck({ type: "ticket.retry", ticketId }).then(() => undefined),
+    onStop: (ticketId: string, reason?: string) => sendWsWithAck({ type: "ticket.stop", ticketId, reason: reason?.trim() || "手动停止" }).then(() => undefined),
+    onResumeOverride: (ticketId: string, body: Parameters<typeof kuloRest.resumeTicketOverride>[1]) => kuloRest.resumeTicketOverride(ticketId, body).then(() => undefined),
   };
   const errMatch = hub.inspectError?.ticketId === pid;
 
@@ -378,7 +367,7 @@ export function useWorkbenchOverlays(p: { connected: boolean; deliveryScope?: st
   const openSearch = useCallback((scope: ConversationSearchScope) => setSearch((c) => ({ open: true, scope, ver: c.ver + 1 })), []);
   useEffect(() => setSearchOpen(false), [p.deliveryScope, setSearchOpen]);
   const preview = useComputerPreview("*", p.connected && !p.settingsMode, !p.settingsMode && p.rightExpanded);
-  const stopPreview = useCallback(async (ticketId: string) => { await p.sendWsWithAck({ type: "ticket.stop", ticketId, reason: "手动停止" }); }, [p.sendWsWithAck]);
+  const stopPreview = useCallback((ticketId: string) => p.sendWsWithAck({ type: "ticket.stop", ticketId, reason: "手动停止" }).then(() => undefined), [p.sendWsWithAck]);
   const previewBinding = useMemo(() => ({ state: preview.state, client: preview.client, onStop: stopPreview }), [preview.state, preview.client, stopPreview]);
   return {
     searchOpen: search.open, setSearchOpen, searchScope: search.scope, searchVer: search.ver, openSearch,
@@ -436,7 +425,7 @@ export function useWorkbenchShortcuts(params: {
         return true;
       }
       if (hasBlockingOverlay(document)) return false;
-      if (cmd === "new-topic") p.runGuarded(() => { void p.onCreateTopic(); });
+      if (cmd === "new-topic") p.runGuarded(() => void p.onCreateTopic());
       else if (cmd === "open-settings") (p.settingsMode ? p.onExitSettings : p.onEnterSettings)();
       else if (cmd === "open-main-chat") p.onOpenChatTopic(p.topics.find((tp) => tp.master)?.id ?? "root");
       else if (cmd === "save-active") {
@@ -466,7 +455,7 @@ export function useWorkbenchShortcuts(params: {
       return true;
     };
     const desk = typeof window === "undefined" ? undefined : window.kuloDesktop?.onCommand;
-    const unsub = desk?.((c) => { run(c); });
+    const unsub = desk?.((c) => void run(c));
     const unbind = listenAll([[document, "keydown", ((e: globalThis.KeyboardEvent) => {
       const a = resolveKeyboardShortcut(e, { platform: typeof navigator === "undefined" ? "" : navigator.platform, desktopManaged: typeof desk === "function" });
       if (a && (a === "escape-layer" ? onEsc(e) : run(a))) e.preventDefault();

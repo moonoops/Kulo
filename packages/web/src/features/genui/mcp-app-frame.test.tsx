@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatDisplayItem, ConnectionSetupInput, McpAppInlineMeta, McpAppResourcePayload, McpAppViewSession } from "@kulo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConnectedMessageContent } from "../chat/connected-message-content";
-import { MessageContent } from "../chat/message-content";
+import { MessageContent } from "../chat/connected-message-content";
 import { ConnectionSetupForm, connectionSaveRequest, createConnectionDraft } from "../settings/connection-setup-inputs";
 import { McpCustomForm } from "../settings/mcp-custom-form";
 import {

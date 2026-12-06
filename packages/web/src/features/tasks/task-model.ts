@@ -9,6 +9,21 @@ type StrSet = Dispatch<SetStateAction<string | undefined>>;
 export type IdSet = ReadonlySet<string>;
 export type TaskTone = "ask" | "run" | "fail" | "done" | "wait";
 export type TaskRow = { ticket: Tk; present: boolean; enter: boolean; instantExit?: boolean };
+export interface TaskChatReturn { topicId: string; top: number; requested: boolean }
+
+export const composerDraftKey = (topicId: string, ticketId?: string) => (ticketId ? `ticket:${ticketId}` : `topic:${topicId}`);
+export const restoreComposerDraft = (drafts: Record<string, string>, key: string, text: string) => ({
+  ...drafts, [key]: drafts[key] ? `${text}\n${drafts[key]}`.trim() : text,
+});
+export const resolveTaskChatReturn = (captured: TaskChatReturn | null, topicId: string, projectionOpen: boolean, settingsOpen: boolean) =>
+  !captured || settingsOpen || captured.topicId !== topicId ? { captured: null, restore: null }
+  : projectionOpen ? { captured, restore: null }
+  : { captured: null, restore: captured.requested ? captured : null };
+export function restoredChatScroll(top: number, scrollHeight: number, clientHeight: number) {
+  const scrollTop = Math.max(0, Math.min(top, scrollHeight - clientHeight));
+  const dist = Math.max(0, scrollHeight - clientHeight - scrollTop);
+  return { scrollTop, nearBottom: dist < 120, showToBottom: dist > 180 };
+}
 
 const WAIT: Record<string, [string, string]> = {
   user: ["等待确认", "Awaiting confirmation"], coordinator: ["主脑研判中", "Coordinating"],
@@ -31,20 +46,25 @@ const norm = (id?: string) => id ?? "root";
 export const normalizeTaskTopicId = norm;
 export const labelFor = (zh: string, en: string, name?: string) => `${t(zh, en)}${name ?? ""}`;
 export const idSet = (ids: readonly (string | undefined)[]) => new Set(ids.filter((x): x is string => Boolean(x)));
-export const focusLater = (getEl: () => Element | null | undefined) => requestAnimationFrame(() => (getEl() as HTMLElement | null)?.focus({ preventScroll: true }));
+export const focusLater = (getEl: () => Element | null | undefined) =>
+  requestAnimationFrame(() => (getEl() as HTMLElement | null)?.focus({ preventScroll: true }));
 export async function runGuarded(fn: () => Promise<void>, onErr: (m: string | null) => void, fb: string, done: () => void) {
   onErr(null);
-  try { await fn(); }
-  catch (e) { onErr(e instanceof Error ? e.message : fb); }
-  finally { done(); }
+  try {
+    await fn();
+  } catch (e) {
+    onErr(e instanceof Error ? e.message : fb);
+  } finally {
+    done();
+  }
 }
 export const updateIdSet = (set: Dispatch<SetStateAction<IdSet>>, id: string, add: boolean) =>
   set((cur) => (cur.has(id) === add ? cur : new Set(add ? [...cur, id] : [...cur].filter((x) => x !== id))));
 export const hoverFocusProps = (id: string, setHov: StrSet, setFoc: StrSet) => ({
-  onPointerEnter: (e: PointerEvent) => { if (e.pointerType !== "touch") setHov(id); },
+  onPointerEnter: (e: PointerEvent) => void (e.pointerType !== "touch" && setHov(id)),
   onPointerLeave: () => setHov((c) => (c === id ? undefined : c)),
   onFocusCapture: () => setFoc(id),
-  onBlurCapture: (e: FocusEvent) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFoc((c) => (c === id ? undefined : c)); },
+  onBlurCapture: (e: FocusEvent) => void (!e.currentTarget.contains(e.relatedTarget as Node | null) && setFoc((c) => (c === id ? undefined : c))),
 });
 
 function fmtTok(n: number) {
@@ -83,7 +103,10 @@ export const isWaitingUser = (tk: StatusTk) => tk.status === "blocked" || (tk.st
 export const isTicketQuotaPaused = (tk: StatusTk) => tk.status === "waiting" && tk.waiting?.reason === "quota";
 export const isTicketRunHealthStuck = (tk: StatusTk) => Boolean(tk.runHealthStuck && !isClosed(tk.status));
 export const ticketHasPendingWorkspaceApply = ({ status, workspaceStaging: w, externalExecution: e }: Partial<P.TicketRecord> & Pick<P.TicketRecord, "status">) =>
-  !isClosed(status) && Boolean((w?.mode === "staged" && !w.appliedAt && !w.discardedAt && w.stagedDiff?.hasChanges) || (e?.workspaceMode === "staged" && !e.stagedAppliedAt && e.stagedDiff?.hasChanges));
+  !isClosed(status) && Boolean(
+    (w?.mode === "staged" && !w.appliedAt && !w.discardedAt && w.stagedDiff?.hasChanges)
+    || (e?.workspaceMode === "staged" && !e.stagedAppliedAt && e.stagedDiff?.hasChanges),
+  );
 export const ticketWaitLabel = (w: Tk["waiting"]) => t(...(w?.reason && WAIT[w.reason] ? WAIT[w.reason]! : STATUS.waiting));
 export const ticketStatusLabel = (s: P.TicketStatus) => t(...STATUS[s]);
 export const taskStatusLabel = (tk: StatusTk) =>

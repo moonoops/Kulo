@@ -5,8 +5,8 @@ import { HTML_ARTIFACT_CSP, htmlArtifactDocument, isHtmlArtifact, type ChatAttac
 import { createDomHarness } from "../../../test/helpers/dom-harness";
 import { UserAttachmentList } from "../../kulo-composer";
 import { MAX_OFFICE_PREVIEW_BYTES } from "./file-actions";
-import { FileMessage } from "./file-message";
-import { MessageContent } from "./message-content";
+import { FileMessage } from "./asset-preview";
+import { MessageContent } from "./connected-message-content";
 import { getFrozenTargetUnavailableReason, PreviewCommandProvider } from "./modal-footer-composer";
 
 vi.mock("./pdf-preview", () => ({ default: () => null }));
@@ -106,7 +106,9 @@ describe("FileMessage Modal.Footer quick-instruction composer", () => {
     await dom.mount(<FileMessage asset={pdf} topicId="topic-a" conversationId={101} onSendToTopic={vi.fn(async () => {})} />);
     await open();
     const esc = Object.assign(new dom.window!.Event("keydown", { bubbles: true, cancelable: true }), { key: "Escape", keyCode: 27 });
-    await act(async () => { dom.document!.dispatchEvent(esc); });
+    await act(async () => {
+      dom.document!.dispatchEvent(esc);
+    });
     expect([esc.defaultPrevented, dom.document!.querySelector("textarea"), Boolean(dom.document!.querySelector(".kulo-artifact-large-stage"))]).toEqual([true, null, true]);
 
     await dom.cleanup();

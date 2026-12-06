@@ -9,7 +9,7 @@ import {
   clampRailWidth as clampW, computeRightRailBounds as bounds, defaultSettingsRailWidth as defW, parseRailWidthPreference as parseW, readSettingsRailWidth as readW,
   RESIZE_KEYBOARD_LARGE_STEP as LARGE, RESIZE_KEYBOARD_STEP as STEP, SETTINGS_RAIL_MAX_WIDTH as MAX, SETTINGS_RAIL_MIN_WIDTH as MIN, SETTINGS_RAIL_WIDTH_STORAGE_KEY as KEY,
   stepRailWidth as stepW, writeSettingsRailWidth as writeW,
-} from "./workbench-rail-resize";
+} from "./workbench-shell";
 
 void isValidElement;
 const flush = vi.hoisted(() => vi.fn((fn: () => void) => fn()));

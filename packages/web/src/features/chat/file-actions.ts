@@ -17,7 +17,9 @@ export interface DesktopFileBridge {
   openFile(assetId: string, target: "default" | "browser"): Promise<void>;
   saveFile(assetId: string): Promise<"saved" | "canceled">;
 }
-declare global { interface Window { kuloDesktop?: DesktopFileBridge } }
+declare global {
+  interface Window { kuloDesktop?: DesktopFileBridge }
+}
 
 export type FilePreviewKind = "html" | "pdf" | "markdown" | "text" | "docx" | "xlsx" | "pptx";
 export const MAX_TEXT_PREVIEW_BYTES = 256 << 10;
@@ -62,7 +64,28 @@ export function concatBytes(chunks: readonly Uint8Array[], total: number): Uint8
   return out;
 }
 
-export async function readBounded(reader: ReadableStreamDefaultReader<Uint8Array>, sig: AbortSignal | undefined, onChunk: (c: Uint8Array) => boolean): Promise<boolean> {
+export function downloadBlob(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement("a"), { href: url, download: fileName });
+  document.body?.append(a);
+  try {
+    a.click();
+  } finally {
+    a.remove?.();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+export function movePreview(node: HTMLElement | null, target: HTMLElement | null): void {
+  if (!node || !target || node.parentElement === target) return;
+  const p = target as HTMLElement & { moveBefore?: (n: Node, before: Node | null) => void };
+  if (node.isConnected && target.isConnected && p.moveBefore) p.moveBefore(node, null);
+  else target.appendChild(node);
+}
+
+export async function readBounded(
+  reader: ReadableStreamDefaultReader<Uint8Array>, sig: AbortSignal | undefined, onChunk: (c: Uint8Array) => boolean,
+): Promise<boolean> {
   try {
     for (;;) {
       sig?.throwIfAborted();
@@ -77,7 +100,11 @@ export async function readBounded(reader: ReadableStreamDefaultReader<Uint8Array
     await reader.cancel().catch(() => {});
     throw e;
   } finally {
-    try { reader.releaseLock(); } catch { /* released */ }
+    try {
+      reader.releaseLock();
+    } catch {
+      // released
+    }
   }
 }
 
@@ -104,7 +131,8 @@ export async function readTextPreview(res: Response, sig?: AbortSignal): Promise
   const reader = res.body?.getReader();
   if (!reader) return { text: "", truncated: false };
   const dec = new TextDecoder();
-  let [text, bytes] = ["", 0];
+  let text = "";
+  let bytes = 0;
   const truncated = await readBounded(reader, sig, (c) => {
     const rem = MAX_TEXT_PREVIEW_BYTES - bytes;
     const hit = c.byteLength > rem;
@@ -121,17 +149,26 @@ export function fileAssetUrl(assetId: string): string {
   return `/api/uploads/${encodeURIComponent(assetId)}`;
 }
 
-export async function readFileAsset(assetId: string, sig?: AbortSignal, preview = false): Promise<Response> {
+export async function fetchAuthFile(url: string, opts?: { signal?: AbortSignal; head?: boolean }): Promise<Response> {
   const token = getAuthTokenFromUrl();
-  const res = await fetch(`${fileAssetUrl(assetId)}${preview ? "/preview" : ""}`, {
-    ...(preview ? { method: "HEAD" } : {}), credentials: "same-origin", redirect: "error", signal: sig,
+  const res = await fetch(url, {
+    ...(opts?.head ? { method: "HEAD" } : {}), credentials: "same-origin", redirect: "error", signal: opts?.signal,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   if (res.ok) return res;
   let msg = tr(`文件读取失败（${res.status}）`, `Unable to read file (${res.status})`);
-  if (!preview) try { msg = (JSON.parse(await res.text()) as { error?: string }).error || msg; } catch { /* non-JSON */ }
+  if (!opts?.head) {
+    try {
+      msg = (JSON.parse(await res.text()) as { error?: string }).error || msg;
+    } catch {
+      // non-JSON
+    }
+  }
   throw new Error(msg);
 }
+
+export const readFileAsset = (assetId: string, sig?: AbortSignal, preview = false) =>
+  fetchAuthFile(`${fileAssetUrl(assetId)}${preview ? "/preview" : ""}`, { signal: sig, head: preview });
 
 export async function prepareHtmlPreview(assetId: string, sig?: AbortSignal): Promise<string> {
   await ensureMediaSession();
@@ -143,10 +180,9 @@ export async function prepareHtmlPreview(assetId: string, sig?: AbortSignal): Pr
 export async function downloadFileAsset(asset: ChatAttachment, sig?: AbortSignal): Promise<void> {
   const desktop = desktopFileBridge();
   if (desktop) return void (await desktop.saveFile(asset.id));
-  const url = URL.createObjectURL(await (await readFileAsset(asset.id, sig)).blob());
+  const blob = await (await readFileAsset(asset.id, sig)).blob();
   sig?.throwIfAborted();
-  Object.assign(document.createElement("a"), { href: url, download: asset.name }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(blob, asset.name);
 }
 
 export async function openFileInDefaultApp(assetId: string, sig?: AbortSignal): Promise<void> {

@@ -1,48 +1,180 @@
-/** Kulo Task Projections: Center Task Projection + re-exports of badges & rail (HeroUI v3). */
+/** Kulo Task Projections: Center Task Projection, deliverables, subagents, & re-exports. */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Button, Chip, Disclosure, ProgressBar, Spinner, TextArea } from "@heroui/react";
-import type { ChatReplyReference, ExternalClientConnection, ProviderCatalogItem, TicketWaitOption } from "@kulo/protocol";
+import { Button, Chip, ProgressBar, Spinner, TextArea } from "@heroui/react";
+import type { ChatReplyReference, ExternalClientConnection, ProviderCatalogItem, SubagentCardView, TicketRecord, TicketWaitOption } from "@kulo/protocol";
 import { ConfirmDialog } from "./components/confirm-dialog";
-import { StatusAlert } from "./components/ui-primitives";
-import { newDeliveryId } from "./features/chat/reliable-intents";
-import { TaskQuotaActions, type TicketResumeOverrideAction } from "./features/tasks/quota-resume-popover";
-import { TaskDeliverables } from "./features/tasks/task-deliverables";
-import { TaskFailureActions, type TicketAction } from "./features/tasks/task-failure-actions";
+import { AppModal, StatusAlert } from "./components/ui-primitives";
+import { formatAssetSize } from "./features/chat/asset-preview";
+import { downloadBlob, fetchAuthFile } from "./features/chat/file-actions";
+import { newDeliveryId } from "./features/chat/reliable-outbox";
+import {
+  TaskFailureActions, TaskQuotaActions, useTaskClock,
+  type TicketAction, type TicketResumeOverrideAction,
+} from "./features/tasks/quota-resume-popover";
 import {
   compactTaskPaths, formatExternalContextUsage, formatExternalSessionMode, isTicketQuotaPaused,
-  isTicketRunHealthStuck, taskIsRecovering, taskStatusLabel, taskTimeLabel, ticketHasPendingWorkspaceApply,
+  isTicketRunHealthStuck, labelFor, taskIsRecovering, taskStatusLabel, taskTimeLabel, ticketHasPendingWorkspaceApply,
 } from "./features/tasks/task-model";
-import { TaskSubagents } from "./features/tasks/task-subagents";
-import { TaskTimeline } from "./features/tasks/task-timeline";
-import { useTaskClock } from "./features/tasks/use-task-clock";
-import type { TicketDetailSnapshot } from "./kulo-api";
+import { TaskFold, TaskTimeline } from "./features/tasks/task-timeline";
+import { kuloRest, type TicketDeliverable, type TicketDetailSnapshot } from "./kulo-api";
 import type { PreviewableImage } from "./kulo-composer";
 import { useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
 import { KuloMarkdown } from "./kulo-markdown";
+import { useAbortableResource as useRes, useAsyncAction } from "./lib/async-hooks";
 import "./features/tasks/task-detail.css";
 
 export { relativeTime, TaskDispatchCard, TaskStatus } from "./components/task-badges";
 export { scopeTickets, ticketStatusLabel, ticketTone, ticketWaitLabel, type TaskTone } from "./features/tasks/task-model";
-export { KuloTaskRail } from "./features/tasks/task-rail";
-export { TaskRailClearAllAction, useTaskRailClearAllHost } from "./features/tasks/task-rail-clear-all";
+export { KuloTaskRail, TaskRailClearAllAction, useTaskRailClearAllHost } from "./features/tasks/task-rail";
 
 const STOPPABLE = new Set(["running", "queued", "pausing", "waiting", "blocked"]);
 type PendingOp = { kind: "answer" | "retry" | "close" | "stop"; optionId?: string };
+type SubColor = "accent" | "success" | "danger" | "default";
+type SubIcon = "check-circle" | "error" | "schedule";
+const SUB_CHIPS: Record<SubagentCardView["state"], [SubColor, string, string, SubIcon?]> = {
+  running: ["accent", "运行中", "Running"], queued: ["default", "排队中", "Queued", "schedule"],
+  waiting: ["default", "等待中", "Waiting", "schedule"], ready: ["success", "已完成", "Done", "check-circle"],
+  failed: ["danger", "异常", "Failed", "error"], stopped: ["default", "已停止", "Stopped", "schedule"],
+};
+
+export const taskPreviewDocument = (html: string) =>
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">${html}`;
+
+const subChip = (color: SubColor, label: string, icon?: SubIcon, aria?: string) => (
+  <Chip size="sm" variant="soft" color={color} className="inline-flex shrink-0 items-center gap-1.5 font-medium">
+    {icon ? <KuloIcon size={14} filled name={icon} /> : <Spinner size="sm" color="current" aria-label={aria ?? label} className="h-3.5 w-3.5" />}
+    <span>{label}</span>
+  </Chip>
+);
+
+export function TaskSubagents({ subagents: subs }: { subagents?: readonly SubagentCardView[] }) {
+  const { t } = useI18n();
+  if (!subs?.length) return null;
+  const run = subs.filter((s) => s.state === "running").length;
+  const rows = subs.map((s) => {
+    const [color, zh, en, icon] = SUB_CHIPS[s.state];
+    const meta = [s.roleLabel || s.role, s.readOnly ? t("只读", "Read-only") : t("可写", "Writable"), s.runs > 1 && `×${s.runs}`].filter(Boolean).join(" · ");
+    return (
+      <div key={s.id} className="flex min-w-0 flex-col gap-1 px-4 py-3" role="listitem">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span className="break-words text-sm font-medium text-foreground">{s.name}</span>
+            <span className="break-words text-xs text-muted">{meta}</span>
+          </div>
+          {subChip(color, t(zh, en), icon)}
+        </div>
+        {s.lastSummary && (
+          <TaskFold cls="min-w-0" tCls="kulo-task-event-trigger min-h-8 py-1" bCls="py-1" trigger={<span className="min-w-0 truncate text-xs text-muted">{s.lastSummary}</span>}>
+            <p className="whitespace-pre-wrap break-words text-xs text-muted">{s.lastSummary}</p>
+          </TaskFold>
+        )}
+      </div>
+    );
+  });
+  const hdr = (
+    <span className="inline-flex min-w-0 flex-wrap items-center gap-2">
+      <span>{t("协作队友", "Teammates")} ({subs.length})</span>
+      {run > 0 && subChip("accent", t(`${run} 运行中`, `${run} active`), undefined, t("队友运行中", "Teammates running"))}
+    </span>
+  );
+  return (
+    <TaskFold level={2} open={run > 0} cls="kulo-task-detail-disclosure" tCls="kulo-task-detail-trigger" bCls="pt-1 pb-4" trigger={hdr}>
+      <div className="kulo-list-surface flex min-w-0 flex-col divide-y divide-separator overflow-hidden" role="list" aria-label={t("协作队友列表", "Teammates list")}>
+        {rows}
+      </div>
+    </TaskFold>
+  );
+}
+
+const Feedback = ({ err, spin, text, children }: { err?: boolean; spin?: boolean; text: string; children?: ReactNode }) => (
+  <div className={`flex min-w-0 flex-wrap items-center gap-2 break-words text-xs ${err ? "text-danger" : "text-muted"}`} role={err ? "alert" : "status"}>
+    {spin && <Spinner size="sm" />}<span>{text}</span>{children}
+  </div>
+);
+
+function TaskDeliverables({ ticket: tk, connected: conn }: { ticket: TicketRecord; connected: boolean }) {
+  const { t } = useI18n();
+  const [pv, setPv] = useState<TicketDeliverable>();
+  const [dlId, setDlId] = useState<string>();
+  const ctrl = useRef<AbortController>(undefined);
+  useEffect(() => () => ctrl.current?.abort(), []);
+  const opts = (fb: string, enabled = true) => ({ enabled, keepPreviousOnReload: false, fallbackError: fb });
+  const list = useRes((s) => kuloRest.getTicketDeliverables(tk.id, s), [tk.id, tk.latestReport?.at], opts(t("交付文件加载失败", "Failed to load delivered files")));
+  const html = useRes((s) => fetchAuthFile(pv!.url, { signal: s }).then((r) => r.text()), [pv], opts(t("预览加载失败", "Failed to load preview"), Boolean(pv)));
+  const dl = useAsyncAction(async (f: TicketDeliverable) => {
+    ctrl.current?.abort();
+    const c = (ctrl.current = new AbortController());
+    setDlId(f.id);
+    try {
+      const blob = await (await fetchAuthFile(f.url, { signal: c.signal })).blob();
+      if (!c.signal.aborted) downloadBlob(blob, f.name);
+    } finally {
+      if (!c.signal.aborted) setDlId(undefined);
+    }
+  }, { fallbackError: t("下载失败", "Download failed") });
+
+  const { files = [], missing = [] } = list.data ?? {};
+  const error = dl.error ?? list.error;
+  return (
+    <>
+      {list.loading && <Feedback spin text={t("正在加载交付文件…", "Loading delivered files…")} />}
+      {files.length > 0 && (
+        <ul className="flex flex-col gap-2" aria-label={t("交付文件", "Delivered files")}>
+          {files.map((f) => (
+            <li key={f.id} className="kulo-task-file">
+              <KuloIcon name="attach" size={20} />
+              <div className="flex min-w-0 flex-1 flex-col gap-1 break-words">
+                <strong className="kulo-item-title">{f.name}</strong>
+                <span className="kulo-item-description">{formatAssetSize(f.size)}</span>
+              </div>
+              <div className="flex flex-wrap gap-2 @max-[480px]:w-full @max-[480px]:justify-end">
+                {f.previewable && (
+                  <Button variant="primary" size="sm" isDisabled={!conn} aria-label={labelFor("预览文件：", "Preview file: ", f.name)} onPress={() => setPv(f)}>
+                    {t("预览", "Preview")}
+                  </Button>
+                )}
+                <Button variant="secondary" size="sm" isDisabled={!conn || dl.busy} isPending={dlId === f.id} aria-label={labelFor("下载文件：", "Download file: ", f.name)} onPress={() => void dl.run(f)}>
+                  {t("下载", "Download")}
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {missing.length > 0 && <p className="kulo-item-description" role="status">{t("文件不可用：", "File unavailable: ")}{missing.join(t("、", ", "))}</p>}
+      {error && (
+        <Feedback err text={error}>
+          <Button size="sm" variant="ghost" isDisabled={!conn} onPress={() => {
+            dl.clearError();
+            void list.reload();
+          }}>{t("重新加载", "Reload")}</Button>
+        </Feedback>
+      )}
+      <AppModal
+        open={Boolean(pv)} onClose={() => setPv(undefined)} title={pv?.name} closeLabel={t("关闭文件预览", "Close file preview")}
+        size="full" scroll="inside" dialogClassName="flex min-w-0 flex-col h-full" bodyClassName="flex-1 min-h-0"
+      >
+        {html.error ? (
+          <Feedback err text={html.error}><Button size="sm" variant="secondary" onPress={() => void html.reload()}>{t("重试", "Retry")}</Button></Feedback>
+        ) : html.data === null ? (
+          <Feedback spin text={t("正在加载预览…", "Loading preview…")} />
+        ) : (
+          <iframe
+            title={labelFor("预览：", "Preview: ", pv?.name)} sandbox="allow-scripts" referrerPolicy="no-referrer"
+            srcDoc={taskPreviewDocument(html.data)} className="h-full min-h-[55dvh] w-full rounded-lg border border-border bg-surface"
+          />
+        )}
+      </AppModal>
+    </>
+  );
+}
 
 const WarnSection = ({ label, chip, children }: { label?: string; chip: string; children: ReactNode }) => (
   <section className="flex flex-col gap-3 rounded-2xl border border-warning/40 bg-warning-soft/30 p-4" aria-label={label}>
     <div className="flex items-center gap-2"><Chip size="sm" variant="soft" color="warning"><KuloIcon name="help" filled size={14} /><span>{chip}</span></Chip></div>
     {children}
   </section>
-);
-const TaskDisclosure = ({ title, level = 2, className, defaultExpanded, bodyClass, trailing, children }: {
-  title: ReactNode; level?: 2 | 3; className?: string; defaultExpanded?: boolean; bodyClass: string; trailing?: ReactNode; children: ReactNode;
-}) => (
-  <Disclosure defaultExpanded={defaultExpanded} className={className}>
-    <Disclosure.Heading level={level}><Disclosure.Trigger className="kulo-task-detail-trigger">{title}{trailing}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
-    <Disclosure.Content><Disclosure.Body className={bodyClass}>{children}</Disclosure.Body></Disclosure.Content>
-  </Disclosure>
 );
 
 export interface KuloTaskProjectionProps {
@@ -57,7 +189,10 @@ export interface KuloTaskProjectionProps {
   onReply?: (reply: ChatReplyReference) => void;
 }
 
-interface UiState { answer: string; submitted: { text: string; atUpdatedAt: number } | null; answerError: string | null; controlError: string | null; confirmDialog: "stop" | "discard" | null }
+interface UiState {
+  answer: string; submitted: { text: string; atUpdatedAt: number } | null;
+  answerError: string | null; controlError: string | null; confirmDialog: "stop" | "discard" | null;
+}
 const EMPTY_UI: UiState = { answer: "", submitted: null, answerError: null, controlError: null, confirmDialog: null };
 
 export function KuloTaskProjection(p: KuloTaskProjectionProps) {
@@ -82,7 +217,7 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
     rt.current.composing = false;
     setUi(EMPTY_UI);
   }, [ticket.id]);
-  useEffect(() => { if (ui.submitted && ticket.updatedAt !== ui.submitted.atUpdatedAt) patchUi({ submitted: null }); }, [ticket.updatedAt, ui.submitted]);
+  useEffect(() => void (ui.submitted && ticket.updatedAt !== ui.submitted.atUpdatedAt && patchUi({ submitted: null })), [ticket.updatedAt, ui.submitted]);
 
   const now = useTaskClock();
   const reportSummary = ticket.latestReport?.summary ?? ticket.userSummary ?? ticket.goal;
@@ -115,7 +250,9 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
     if (disabled || rt.current.flights.has(id)) return;
     rt.current.flights.add(id);
     setOp(id, op);
-    try { await fn(id); } catch (err) {
+    try {
+      await fn(id);
+    } catch (err) {
       if (rt.current.activeId === id) onErr(err);
     } finally {
       rt.current.flights.delete(id);
@@ -160,6 +297,8 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
     [t("草稿目录", "Scratch directory"), ticket.scratchDir, "kulo-task-workspace"],
   ];
   const isStopDialog = ui.confirmDialog === "stop";
+  const stopSuffix = ticket.waiting?.reason === "env" || ticket.cleanupPending
+    ? t("设备重新连接后清理旧执行。", " Previous execution will be cleaned up when the device reconnects.") : "";
 
   return (
     <div className="mc-projection-scroll" data-kulo-navigation-key={`task:${ticket.id}`} data-kulo-navigation="content">
@@ -182,20 +321,29 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             ) : (
               <div className="kulo-task-action-buttons">
                 {STOPPABLE.has(ticket.status) && (
-                  <Button size="sm" variant="tertiary" aria-label={t(`停止任务：${ticket.title}`, `Stop task: ${ticket.title}`)} isDisabled={disabled} isPending={pendingCtrl === "stop" && !stopOptId} onPress={() => patchUi({ confirmDialog: "stop" })}>
+                  <Button
+                    size="sm" variant="tertiary" aria-label={labelFor("停止任务：", "Stop task: ", ticket.title)}
+                    isDisabled={disabled} isPending={pendingCtrl === "stop" && !stopOptId} onPress={() => patchUi({ confirmDialog: "stop" })}
+                  >
                     {pendingCtrl === "stop" && !stopOptId && <Spinner size="sm" color="current" />}{t("停止任务", "Stop task")}
                   </Button>
                 )}
                 {ticket.status === "blocked" && (
-                  <Button size="sm" variant="secondary" aria-label={t(`重试任务：${ticket.title}`, `Retry task: ${ticket.title}`)} isDisabled={disabled} isPending={pendingCtrl === "retry"} onPress={() => void runControl("retry", p.onRetry)}>
+                  <Button
+                    size="sm" variant="secondary" aria-label={labelFor("重试任务：", "Retry task: ", ticket.title)}
+                    isDisabled={disabled} isPending={pendingCtrl === "retry"} onPress={() => void runControl("retry", p.onRetry)}
+                  >
                     {pendingCtrl === "retry" && <Spinner size="sm" color="current" />}{t("重试", "Retry")}
                   </Button>
                 )}
                 {(ticket.status === "ready" || ticket.status === "stopped") && (
-                  <Button size="sm" variant="tertiary" isDisabled={disabled} isPending={pendingCtrl === "close"}
-                    aria-label={pendingApply ? t(`丢弃并关闭任务：${ticket.title}`, `Discard and close task: ${ticket.title}`) : t(`关闭任务：${ticket.title}`, `Close task: ${ticket.title}`)}
-                    onPress={() => (pendingApply ? patchUi({ confirmDialog: "discard" }) : void runControl("close", p.onArchiveClose))}>
-                    {pendingCtrl === "close" ? <Spinner size="sm" color="current" /> : <KuloIcon name="archive" size={15} />}{pendingApply ? t("丢弃并关闭", "Discard & close") : t("关闭任务", "Close task")}
+                  <Button
+                    size="sm" variant="tertiary" isDisabled={disabled} isPending={pendingCtrl === "close"}
+                    aria-label={pendingApply ? labelFor("丢弃并关闭任务：", "Discard and close task: ", ticket.title) : labelFor("关闭任务：", "Close task: ", ticket.title)}
+                    onPress={() => (pendingApply ? patchUi({ confirmDialog: "discard" }) : void runControl("close", p.onArchiveClose))}
+                  >
+                    {pendingCtrl === "close" ? <Spinner size="sm" color="current" /> : <KuloIcon name="archive" size={15} />}
+                    {pendingApply ? t("丢弃并关闭", "Discard & close") : t("关闭任务", "Close task")}
                   </Button>
                 )}
               </div>
@@ -205,7 +353,10 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
         </section>
 
         {(quotaPaused || runStuck) && p.onResumeOverride && (
-          <WarnSection label={quotaPaused ? t("额度暂停处理", "Quota pause recovery") : t("停滞告警恢复", "Stuck task recovery")} chip={quotaPaused ? t("额度暂停", "Quota paused") : t("任务疑似停滞", "Task appears stuck")}>
+          <WarnSection
+            label={quotaPaused ? t("额度暂停处理", "Quota pause recovery") : t("停滞告警恢复", "Stuck task recovery")}
+            chip={quotaPaused ? t("额度暂停", "Quota paused") : t("任务疑似停滞", "Task appears stuck")}
+          >
             <p className="text-sm text-foreground">
               {quotaPaused
                 ? (ticket.quotaPause?.errorMessage ?? ticket.waiting?.detail ?? t("当前模型额度已耗尽，任务已暂停并保留既有改动。", "Model quota exhausted. Progress and staged changes are preserved."))
@@ -229,7 +380,9 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             </div>
             <p className="kulo-task-detail-summary">{summary}</p>
             {(ticket.status === "running" || ticket.status === "pausing" || recovering) && (
-              <ProgressBar aria-label={recovering ? t("正在恢复任务", "Recovering task") : t("任务执行中", "Task running")} isIndeterminate size="sm" className="w-full"><ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track></ProgressBar>
+              <ProgressBar aria-label={recovering ? t("正在恢复任务", "Recovering task") : t("任务执行中", "Task running")} isIndeterminate size="sm" className="w-full">
+                <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+              </ProgressBar>
             )}
           </section>
         )}
@@ -269,7 +422,8 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
                       patchUi({ answer: e.target.value });
                       rt.current.cmd = null;
                     }}
-                    onCompositionStart={() => { rt.current.composing = true; }} onCompositionEnd={() => { rt.current.composing = false; }}
+                    onCompositionStart={() => void (rt.current.composing = true)}
+                    onCompositionEnd={() => void (rt.current.composing = false)}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || rt.current.composing || e.keyCode === 229) return;
                       if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
@@ -296,35 +450,42 @@ export function KuloTaskProjection(p: KuloTaskProjectionProps) {
             <h2 id="task-result-heading" className="kulo-group-title">{completed ? t("交付结果", "Deliverables") : t("执行结果", "Execution result")}</h2>
             {completed && <TaskDeliverables ticket={ticket} connected={connected} />}
             <article className="kulo-task-result-content"><KuloMarkdown text={displayResult!} /></article>
-            {fullReport && fullReport !== displayResult && <TaskDisclosure level={3} title={<span>{t("交付说明", "Delivery notes")}</span>} bodyClass="kulo-task-result-content"><KuloMarkdown text={fullReport} /></TaskDisclosure>}
+            {fullReport && fullReport !== displayResult && (
+              <TaskFold level={3} tCls="kulo-task-detail-trigger" bCls="kulo-task-result-content" trigger={<span>{t("交付说明", "Delivery notes")}</span>}>
+                <KuloMarkdown text={fullReport} />
+              </TaskFold>
+            )}
           </section>
         )}
 
         <TaskSubagents subagents={detail.subagents} />
-        <TaskDisclosure className="kulo-task-detail-disclosure" title={<span>{t("任务信息", "Task information")}</span>} bodyClass="kulo-task-detail-info">
+        <TaskFold level={2} cls="kulo-task-detail-disclosure" tCls="kulo-task-detail-trigger" bCls="kulo-task-detail-info" trigger={<span>{t("任务信息", "Task information")}</span>}>
           <dl>{infoRows.filter((r) => Boolean(r[1])).map(([l, v, c]) => <div key={l}><dt>{l}</dt><dd className={c}>{v}</dd></div>)}</dl>
-        </TaskDisclosure>
-        <TaskDisclosure defaultExpanded={false} className="kulo-task-detail-disclosure" bodyClass="kulo-task-transcript"
-          title={<span className="flex items-center gap-2"><span>{t("执行过程记录", "Execution history")}{!detailLoading ? ` (${transcript.length})` : ""}</span></span>}
-          trailing={(detailLoading || live.busy) && <Spinner size="sm" />}>
+        </TaskFold>
+        <TaskFold
+          level={2} open={false} cls="kulo-task-detail-disclosure" tCls="kulo-task-detail-trigger" bCls="kulo-task-transcript"
+          trigger={<span className="flex items-center gap-2"><span>{t("执行过程记录", "Execution history")}{!detailLoading ? ` (${transcript.length})` : ""}</span></span>}
+          trailing={(detailLoading || live.busy) && <Spinner size="sm" />}
+        >
           {detailError ? (
-            <StatusAlert status="danger" className="rounded-xl p-3"
-              action={p.onRetryInspect && <Button size="sm" variant="secondary" isDisabled={!connected} onPress={p.onRetryInspect}>{t("重试加载", "Retry loading")}</Button>}>
+            <StatusAlert status="danger" className="rounded-xl p-3" action={p.onRetryInspect && <Button size="sm" variant="secondary" isDisabled={!connected} onPress={p.onRetryInspect}>{t("重试加载", "Retry loading")}</Button>}>
               <span className="text-xs">{detailError}</span>
             </StatusAlert>
           ) : detailLoading && !transcript.length ? (
             <div className="flex items-center gap-2 py-4 text-xs text-muted"><Spinner size="sm" /><span>{t("正在加载执行过程记录…", "Loading execution history…")}</span></div>
           ) : !transcript.length && !live.busy ? (
             <p className="py-3 text-xs text-muted">{t("暂无执行过程记录", "No execution history yet")}</p>
-          ) : <TaskTimeline transcript={transcript} live={live} ticketId={ticket.id} roleLabel={roleLabel} onPreviewImage={p.onPreviewImage} onReply={p.onReply} />}
-        </TaskDisclosure>
+          ) : (
+            <TaskTimeline transcript={transcript} live={live} ticketId={ticket.id} roleLabel={roleLabel} onPreviewImage={p.onPreviewImage} onReply={p.onReply} />
+          )}
+        </TaskFold>
 
         <ConfirmDialog
           open={ui.confirmDialog !== null} status="danger" isConfirmDisabled={disabled} onCancel={() => patchUi({ confirmDialog: null })}
           title={isStopDialog ? t("停止当前任务？", "Stop current task?") : t("丢弃未合入改动并关闭？", "Discard unmerged changes and close?")}
           confirmLabel={isStopDialog ? t("停止任务", "Stop task") : t("丢弃并关闭", "Discard & close")}
           description={isStopDialog
-            ? t(`停止「${ticket.title}」，并取消后续执行。${ticket.waiting?.reason === "env" || ticket.cleanupPending ? "设备重新连接后清理旧执行。" : ""}`, `Stop “${ticket.title}” and cancel subsequent execution.${ticket.waiting?.reason === "env" || ticket.cleanupPending ? " Previous execution will be cleaned up when the device reconnects." : ""}`)
+            ? t(`停止「${ticket.title}」，并取消后续执行。${stopSuffix}`, `Stop “${ticket.title}” and cancel subsequent execution.${stopSuffix}`)
             : t(`关闭「${ticket.title}」将丢弃隔离副本中尚未合入的改动并释放项目写锁。`, `Closing “${ticket.title}” will discard unmerged staged changes and release the project write lock.`)}
           onConfirm={() => {
             if (disabled || rt.current.flights.has(ticket.id)) return;

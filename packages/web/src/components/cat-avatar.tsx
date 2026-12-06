@@ -1,5 +1,5 @@
 import { useEffect, useRef, type CSSProperties } from "react";
-import { getReducedContentMotion, listenAll, useReducedContentMotion } from "../features/chat/use-content-motion";
+import { getReducedContentMotion, listenAll, useReducedContentMotion } from "../features/chat/message-motion";
 import { CAT_NATIVE_FRAME_SIZE, CAT_SHEET_GRID, CAT_SHEET_URLS, getCatAppearance, getCatAppearanceCrop, type CatAppearance } from "./cat-catalog";
 import { CAT_REACTION_COOLDOWN_MS, catAppearanceForState, catCanReact, catIsSleeping, catMotion, createCatAnimationLoop, type CatFrame, type CatState } from "./cat-motion";
 import "./cat-avatar.css";

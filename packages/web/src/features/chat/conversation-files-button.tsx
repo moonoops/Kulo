@@ -1,15 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Description, Label, ListBox, Spinner } from "@heroui/react";
-import type { ConversationFilesPage } from "@kulo/protocol";
+import type { ChatDisplayItem, ConversationFilesPage } from "@kulo/protocol";
 import { AppModal } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { KuloIcon } from "../../kulo-icon";
 import { useI18n } from "../../kulo-i18n";
 import { formatAssetSize } from "./asset-preview";
-import "./conversation-library.css";
+import "./chat-ui.css";
 
 export interface ConversationDestination { topicId: string; messageId?: number; assetId?: string }
 export interface PaginatedPage<T> { items: T[]; nextCursor?: string }
+
+export function visibleMessageId(source: readonly ChatDisplayItem[], rendered: readonly ChatDisplayItem[], messageId: number): number | undefined {
+  if (rendered.some((item) => item.id === messageId)) return messageId;
+  const original = source.find((item) => item.id === messageId);
+  if ((original?.role !== "assistant" && original?.role !== "dispatch") || original.responseId === undefined) return undefined;
+  return rendered.find((item) => item.role === "assistant" && item.responseId === original.responseId)?.id;
+}
+
+export const mergeLocatedMessages = (older: readonly ChatDisplayItem[], current: readonly ChatDisplayItem[]): ChatDisplayItem[] =>
+  [...new Map([...older, ...current].map((item) => [item.id, item])).values()].sort((a, b) => a.id - b.id);
+
+export function searchExcerptParts(text: string, query: string): Array<{ text: string; match: boolean }> {
+  const needle = query.trim().toLocaleLowerCase();
+  if (!needle) return [{ text, match: false }];
+  const haystack = text.toLocaleLowerCase();
+  const parts: Array<{ text: string; match: boolean }> = [];
+  let from = 0;
+  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, from)) {
+    if (at > from) parts.push({ text: text.slice(from, at), match: false });
+    parts.push({ text: text.slice(at, at + needle.length), match: true });
+    from = at + needle.length;
+  }
+  if (from < text.length) parts.push({ text: text.slice(from), match: false });
+  return parts;
+}
 
 export function usePaginatedFetch<T, P extends PaginatedPage<T>>({ enabled, fetchDeps, emptyPage, delayMs = 0, immediateEmpty = false, fallbackError, load }: {
   enabled: boolean; fetchDeps: readonly unknown[]; emptyPage: P; delayMs?: number;
@@ -22,8 +47,8 @@ export function usePaginatedFetch<T, P extends PaginatedPage<T>>({ enabled, fetc
   latest.current = { load, emptyPage, fallbackError };
 
   const fetchPage = (cursor: string | undefined, ctrl: AbortController) => void latest.current.load(cursor, ctrl.signal).then(
-    (res) => { if (!ctrl.signal.aborted) setSt((c) => ({ loaded: true, loading: false, error: "", page: cursor ? { ...res, items: [...c.page.items, ...res.items] } : res })); },
-    (err: unknown) => { if (!ctrl.signal.aborted) setSt((c) => ({ ...c, loading: false, error: err instanceof Error ? err.message : latest.current.fallbackError })); },
+    (res) => void (!ctrl.signal.aborted && setSt((c) => ({ loaded: true, loading: false, error: "", page: cursor ? { ...res, items: [...c.page.items, ...res.items] } : res }))),
+    (err: unknown) => void (!ctrl.signal.aborted && setSt((c) => ({ ...c, loading: false, error: err instanceof Error ? err.message : latest.current.fallbackError }))),
   );
 
   useEffect(() => {
@@ -75,7 +100,7 @@ export function ConversationFilesButton({ topicId, revision, scopeKey, isLocal, 
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  useEffect(() => { setOpen(false); }, [topicId, scopeKey]);
+  useEffect(() => setOpen(false), [topicId, scopeKey]);
   const state = usePaginatedFetch({
     enabled: open, fetchDeps: [`${scopeKey ?? ""}:${topicId}:${revision}`, topicId, isLocal],
     emptyPage: EMPTY_FILES, immediateEmpty: Boolean(isLocal),

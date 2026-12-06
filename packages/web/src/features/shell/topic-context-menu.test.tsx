@@ -3,7 +3,7 @@ import { renderToStaticMarkup as ssr } from "react-dom/server";
 import { afterEach, expect, it } from "vitest";
 import { makeTopic } from "../../../test/helpers/fixtures";
 import { setLanguage as setLang } from "../../kulo-i18n";
-import { ArchivedTopicBar as ArchBar } from "./archived-topic-bar";
+import { ArchivedTopicBar as ArchBar } from "./workbench-titlebar";
 import { evaluateTopicConversationFrame as evalFrame } from "./root-rotation";
 import { TopicContextMenu as Menu, formatContextTokens as fmt } from "./topic-context-menu";
 import { WorkbenchTitlebar as Bar } from "./workbench-titlebar";

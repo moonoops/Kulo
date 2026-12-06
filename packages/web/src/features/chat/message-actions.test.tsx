@@ -5,7 +5,7 @@ import type { ChatAttachment, ChatDisplayItem as It } from "@kulo/protocol";
 import { CodeBlock as CB } from "./code-block";
 import { ConnectedMessageContent as CMC } from "./connected-message-content";
 import { extractValidMessageSelection as pickSel, MessageActions as MA, messageQuote as mq } from "./message-actions";
-import { messageReply as mr } from "./reply-reference";
+import { messageReply as mr } from "./message-actions";
 
 const [U, A, ACT] = ["user", "assistant", "kulo-message-action"] as const;
 const al = (s: string) => `aria-label="${s}"`;

@@ -11,8 +11,8 @@ vi.mock("react", async (orig) => {
   const { mockReactModule } = await import("../test/helpers/react-harness");
   return mockReactModule(await orig<typeof import("react")>());
 });
-vi.mock("./features/chat/reliable-outbox-storage", async (orig) => {
-  const s = await orig<typeof import("./features/chat/reliable-outbox-storage")>();
+vi.mock("./features/chat/reliable-outbox", async (orig) => {
+  const s = await orig<typeof import("./features/chat/reliable-outbox")>();
   return { ...s, createIndexedDbOutboxStorage: s.createMemoryOutboxStorage };
 });
 class WS {

@@ -5,12 +5,10 @@ import {
 import { Button, Dropdown, Label, ProgressBar, Spinner, TextArea, Tooltip } from "@heroui/react";
 import { redactSecrets, type ChatAttachment, type ChatReplyReference } from "@kulo/protocol";
 import { useFocusRing } from "react-aria";
-import { AssetImageGallery, AssetPreview, resolveImageThumbUrl, type PreviewableImage } from "./features/chat/asset-preview";
-import { resolveComposerActions } from "./features/chat/composer-actions";
-import { composerEnterAction, insertComposerNewline, isMacComposerPlatform } from "./features/chat/composer-keyboard";
+import { AssetImageGallery, AssetPreview, formatAssetSize, resolveImageThumbUrl, type PreviewableImage } from "./features/chat/asset-preview";
 import { formatMediaTime, MediaMessage } from "./features/chat/media-message";
-import { MessageReply } from "./features/chat/message-reply";
-import type { ComposerDeviceJoin } from "./features/chat/use-chat-device-join";
+import { MessageReply } from "./features/chat/message-actions";
+import type { ComposerDeviceJoin } from "./features/chat/use-chat-submission";
 import { MicrophoneGlyph, RecordingStopGlyph, RecordingWaveform, useVoiceRecorder, type TranscribeVoice } from "./features/chat/voice-recorder";
 import { hasBlockingOverlay } from "./features/shortcuts/shortcuts";
 import { requestSystemPermissionHelp } from "./features/system-permissions/system-permissions";
@@ -23,23 +21,59 @@ import { translate as tr, useI18n } from "./kulo-i18n";
 import { KuloIcon } from "./kulo-icon";
 import { generateClientId } from "./lib/async-hooks";
 import "./features/chat/composer-media.css";
-import "./features/chat/composer-actions.css";
+import "./features/chat/chat-ui.css";
 
 export type { PreviewableImage } from "./features/chat/asset-preview";
-export const composerPlaceholder = () => tr("描述你的想法，提出你的问题···", "Describe your ideas, ask your questions…");
+export type ComposerAction = "stop" | "configure" | "call" | "send";
+export interface ComposerActionState { busy: boolean; canStop: boolean; allowBusySend?: boolean; needsConfiguration: boolean; hasPayload: boolean; hasAttachments: boolean; canCall: boolean }
+export interface ResolvedComposerActions { primary: ComposerAction; showStop: boolean }
+export function resolveComposerActions(s: ComposerActionState): ResolvedComposerActions {
+  const { busy, canStop, allowBusySend = true, needsConfiguration, hasPayload, hasAttachments, canCall } = s;
+  const hasAny = hasPayload || hasAttachments;
+  if (busy) return needsConfiguration ? { primary: canStop ? "stop" : "configure", showStop: false } : allowBusySend && hasAny ? { primary: "send", showStop: canStop } : { primary: canStop ? "stop" : "send", showStop: false };
+  return { primary: needsConfiguration ? "configure" : !hasAny && canCall ? "call" : "send", showStop: false };
+}
+export const resolveComposerAction = (s: ComposerActionState): ComposerAction => resolveComposerActions(s).primary;
 
+interface ComposerKey { key: string; shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey: boolean }
+export const isMacComposerPlatform = (p: string): boolean => /Mac|iPhone|iPad|iPod/i.test(p);
+export function composerEnterAction(e: ComposerKey, platform: string): "send" | "newline" | undefined {
+  if (e.key !== "Enter" || e.metaKey) return undefined;
+  if (e.shiftKey) return !e.ctrlKey && !e.altKey ? "newline" : undefined;
+  if (isMacComposerPlatform(platform) ? e.altKey && !e.ctrlKey : e.ctrlKey && !e.altKey) return "newline";
+  return !e.ctrlKey && !e.altKey ? "send" : undefined;
+}
+export const insertComposerNewline = (text: string, start: number, end: number) => ({ text: `${text.slice(0, start)}\n${text.slice(end)}`, caret: start + 1 });
+export function handleComposerEnter(
+  e: ComposerKey & { currentTarget: HTMLTextAreaElement; preventDefault(): void }, fallback: string, onNewline: (text: string) => void, onSend: () => void,
+): boolean {
+  const act = composerEnterAction(e, typeof navigator !== "undefined" ? navigator.platform : "");
+  if (!act) return false;
+  e.preventDefault();
+  if (act === "send") {
+    onSend();
+    return true;
+  }
+  const el = e.currentTarget;
+  const val = typeof el.value === "string" ? el.value : fallback;
+  const next = insertComposerNewline(val, el.selectionStart ?? val.length, el.selectionEnd ?? val.length);
+  onNewline(next.text);
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => void (el.isConnected && el.value === next.text && el.setSelectionRange(next.caret, next.caret)));
+  return true;
+}
+
+export const composerPlaceholder = () => tr("描述你的想法，提出你的问题···", "Describe your ideas, ask your questions…");
 const RASTER = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
 const MIME_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "audio/webm": "webm", "audio/mp4": "m4a", "audio/ogg": "ogg" };
 const MIB = 1024 * 1024;
 const DEF_LIM = { imageBytes: 25 * MIB, audioBytes: 50 * MIB, videoBytes: 250 * MIB, fileBytes: 25 * MIB, messageBytes: 300 * MIB, maxAttachments: 16 };
 const DEF_KINDS: readonly ChatAttachment["kind"][] = ["image", "audio", "video", "file"];
 type Kind = ChatAttachment["kind"];
-
 export interface DraftAttachment {
   localId: string; status: "uploading" | "ready" | "error"; name: string; mimeType: string; size: number;
   kind: Kind; previewUrl?: string; attachment?: ChatAttachment; progress?: number; duration?: number; error?: string;
 }
-interface UploadSrc { file: File; topicKey: string; ctrl?: AbortController; gen: number; stopProbe?: () => void }
+interface UploadSrc { file: File; topicKey: string; ctrl?: AbortController; gen: number; stopProbe?: () => void; url?: string }
 
 const baseMime = (t?: string) => (t || "").split(";")[0]!.trim().toLowerCase();
 export function draftFileKind(file: Pick<File, "type" | "name">): Kind {
@@ -49,15 +83,14 @@ export function draftFileKind(file: Pick<File, "type" | "name">): Kind {
   if (m.startsWith("video/") || (!m && /\.(mp4|webm|mov|mkv|m4v|ogv)$/i.test(file.name))) return "video";
   return "file";
 }
-export const formatByteSize = (b: number): string => (b < 1024 ? `${b} B` : b < MIB ? `${(b / 1024).toFixed(1)} KB` : `${(b / MIB).toFixed(1)} MB`);
+export const formatByteSize = (b: number): string => formatAssetSize(b) || "0 B";
 
 function validateAtt(size: number, kind: Kind, idx: number, prev: number, lim: typeof DEF_LIM): string | undefined {
   if (!size) return tr("文件为空，请选择有内容的文件", "The file is empty. Choose a file with content.");
   const max = lim[`${kind}Bytes`];
   if (idx >= lim.maxAttachments) return tr(`每条消息最多 ${lim.maxAttachments} 个附件`, `Up to ${lim.maxAttachments} attachments per message`);
   if (size > max) return tr(`文件过大，最大支持 ${formatByteSize(max)}`, `File too large. Maximum size: ${formatByteSize(max)}`);
-  if (prev + size > lim.messageBytes) return tr(`附件总量不能超过 ${formatByteSize(lim.messageBytes)}`, `Total attachment size cannot exceed ${formatByteSize(lim.messageBytes)}`);
-  return undefined;
+  return prev + size > lim.messageBytes ? tr(`附件总量不能超过 ${formatByteSize(lim.messageBytes)}`, `Total attachment size cannot exceed ${formatByteSize(lim.messageBytes)}`) : undefined;
 }
 function probeDuration(kind: "audio" | "video", url: string, receive: (s: number) => void): () => void {
   const m = document.createElement(kind);
@@ -65,71 +98,61 @@ function probeDuration(kind: "audio" | "video", url: string, receive: (s: number
   const stop = () => {
     if (done) return;
     done = true;
-    clearTimeout(t);
-    m.onloadedmetadata = m.onerror = null;
+    clearTimeout(timer);
+    Object.assign(m, { onloadedmetadata: null, onerror: null });
     m.removeAttribute("src");
     m.load();
   };
-  const t = setTimeout(stop, 15_000);
-  m.preload = "metadata";
-  m.onloadedmetadata = () => {
-    if (Number.isFinite(m.duration) && m.duration > 0) receive(m.duration);
-    stop();
-  };
-  m.onerror = stop;
-  m.src = url;
+  const timer = setTimeout(stop, 15_000);
+  Object.assign(m, {
+    preload: "metadata", onerror: stop, src: url,
+    onloadedmetadata: () => {
+      if (Number.isFinite(m.duration) && m.duration > 0) receive(m.duration);
+      stop();
+    },
+  });
   m.load();
   return stop;
 }
 function attStatus(i: DraftAttachment): string | undefined {
   if (i.status === "error") return i.error;
-  if (i.kind === "image" && i.status === "uploading") return i.progress === 100 ? tr("处理中", "Processing") : i.progress !== undefined ? `${i.progress}%` : tr("上传中", "Uploading");
-  const pct = i.progress !== undefined ? ` ${i.progress}%` : "…";
-  const up = i.status === "uploading" ? (i.progress === 100 ? tr("正在处理…", "Processing…") : tr(`上传中${pct}`, `Uploading${pct}`)) : undefined;
+  const pct = i.progress !== undefined ? `${i.progress}%` : "";
+  if (i.kind === "image" && i.status === "uploading") return i.progress === 100 ? tr("处理中", "Processing") : pct || tr("上传中", "Uploading");
+  const up = i.status === "uploading" ? (i.progress === 100 ? tr("正在处理…", "Processing…") : tr(`上传中${pct ? ` ${pct}` : "…"}`, `Uploading${pct ? ` ${pct}` : "…"}`)) : undefined;
   return [formatByteSize(i.size), i.duration !== undefined ? formatMediaTime(i.duration) : undefined, up].filter(Boolean).join(" · ");
+}
+function disposeSrc(s?: UploadSrc): void {
+  s?.ctrl?.abort();
+  s?.stopProbe?.();
+  if (s?.url) URL.revokeObjectURL(s.url);
 }
 
 export function useTopicAttachments() {
   useI18n();
   const [byTopic, setByTopic] = useState<Record<string, DraftAttachment[]>>({});
-  const rt = useRef({ state: byTopic, sources: new Map<string, UploadSrc>(), urls: new Map<string, string>(), lim: DEF_LIM, mounted: true });
-
+  const rt = useRef({ state: byTopic, sources: new Map<string, UploadSrc>(), lim: DEF_LIM, mounted: true });
   useEffect(() => {
     const r = rt.current;
     r.mounted = true;
     return () => {
       r.mounted = false;
-      for (const s of r.sources.values()) {
-        s.ctrl?.abort();
-        s.stopProbe?.();
-      }
+      for (const s of r.sources.values()) disposeSrc(s);
       r.sources.clear();
-      for (const u of r.urls.values()) URL.revokeObjectURL(u);
-      r.urls.clear();
     };
   }, []);
-
   const ops = useMemo(() => {
     const r = rt.current;
     const setList = (key: string, fn: (list: DraftAttachment[]) => DraftAttachment[] | undefined) => {
-      if (!r.mounted) return;
-      const next = fn(r.state[key] ?? []);
+      const next = r.mounted ? fn(r.state[key] ?? []) : undefined;
       if (!next) return;
       r.state = { ...r.state, [key]: next };
       setByTopic(r.state);
     };
     const patch = (key: string, id: string, diff: Partial<DraftAttachment>) =>
-      setList(key, (list) => (list.some((i) => i.localId === id) ? list.map((i) => (i.localId === id ? { ...i, ...diff } : i)) : undefined));
+      setList(key, (l) => (l.some((i) => i.localId === id) ? l.map((i) => (i.localId === id ? { ...i, ...diff } : i)) : undefined));
     const release = (id: string) => {
-      const s = r.sources.get(id);
+      disposeSrc(r.sources.get(id));
       r.sources.delete(id);
-      s?.ctrl?.abort();
-      s?.stopProbe?.();
-      const u = r.urls.get(id);
-      if (u) {
-        URL.revokeObjectURL(u);
-        r.urls.delete(id);
-      }
     };
     const upload = async (id: string) => {
       const s = r.sources.get(id);
@@ -137,8 +160,8 @@ export function useTopicAttachments() {
       if (!s || !cur) return;
       s.ctrl?.abort();
       const ctrl = new AbortController();
-      s.ctrl = ctrl;
       const gen = ++s.gen;
+      s.ctrl = ctrl;
       const alive = () => r.sources.get(id) === s && s.gen === gen && !ctrl.signal.aborted;
       patch(s.topicKey, id, { status: "uploading", progress: 0, error: undefined });
       try {
@@ -148,11 +171,12 @@ export function useTopicAttachments() {
         r.lim = limits;
         const list = r.state[s.topicKey] ?? [];
         const idx = list.findIndex((i) => i.localId === id);
-        const err = validateAtt(s.file.size, cur.kind, idx, list.slice(0, idx).filter((i) => i.status !== "error").reduce((n, i) => n + i.size, 0), limits);
+        const prev = list.slice(0, idx).filter((i) => i.status !== "error").reduce((n, i) => n + i.size, 0);
+        const err = validateAtt(s.file.size, cur.kind, idx, prev, limits);
         if (err) throw new Error(err);
         const up = await kuloRest.uploadFile(s.file, cur.name, {
           signal: ctrl.signal,
-          onProgress: (n, tot) => { if (alive()) patch(s.topicKey, id, { progress: tot > 0 ? Math.min(100, Math.round((n / tot) * 100)) : undefined }); },
+          onProgress: (n, tot) => void (alive() && patch(s.topicKey, id, { progress: tot > 0 ? Math.min(100, Math.round((n / tot) * 100)) : undefined })),
         });
         if (alive()) patch(s.topicKey, id, { ...up, status: "ready", progress: 100, attachment: up, error: undefined });
       } catch (e) {
@@ -168,13 +192,11 @@ export function useTopicAttachments() {
         const prev = r.state[key] ?? [];
         let total = prev.reduce((n, i) => n + i.size, 0);
         const created = files.map((file, idx): DraftAttachment => {
-          const localId = generateClientId("draft");
-          const kind = draftFileKind(file);
+          const [localId, kind] = [generateClientId("draft"), draftFileKind(file)];
           const previewUrl = kind !== "file" ? URL.createObjectURL(file) : undefined;
-          if (previewUrl) r.urls.set(localId, previewUrl);
           const error = validateAtt(file.size, kind, prev.length + idx, total, r.lim);
           if (!error) total += file.size;
-          r.sources.set(localId, { file, topicKey: key, gen: 0 });
+          r.sources.set(localId, { file, topicKey: key, gen: 0, url: previewUrl });
           const mime = baseMime(file.type);
           const ext = MIME_EXT[mime];
           return { localId, status: error ? "error" : "uploading", name: file.name?.trim() || `attachment-${Date.now()}${ext ? `.${ext}` : ""}`, mimeType: mime || "application/octet-stream", size: file.size, kind, previewUrl, progress: 0, error };
@@ -192,12 +214,11 @@ export function useTopicAttachments() {
       cancelAttachment: (key: string, id: string) => {
         const s = r.sources.get(id);
         if (!s || s.topicKey !== key) return;
-        s.gen++;
         s.ctrl?.abort();
-        s.ctrl = undefined;
+        Object.assign(s, { gen: s.gen + 1, ctrl: undefined });
         patch(key, id, { status: "error", error: tr("上传已取消", "Upload cancelled") });
       },
-      retryAttachment: (key: string, id: string) => { if (r.sources.get(id)?.topicKey === key) void upload(id); },
+      retryAttachment: (key: string, id: string) => void (r.sources.get(id)?.topicKey === key && upload(id)),
       clearAttachments: (key: string) => {
         for (const i of r.state[key] ?? []) release(i.localId);
         setList(key, () => []);
@@ -206,7 +227,7 @@ export function useTopicAttachments() {
         if (!items.length) return;
         setList(key, (cur) => {
           const seen = new Set(cur.map((i) => i.localId));
-          return [...cur, ...items.filter((i) => !seen.has(i.localId)).map((i) => ({ ...i, previewUrl: r.urls.get(i.localId) }))];
+          return [...cur, ...items.filter((i) => !seen.has(i.localId)).map((i) => ({ ...i, previewUrl: r.sources.get(i.localId)?.url }))];
         });
       },
     };
@@ -244,8 +265,7 @@ export function KuloComposer(p: KuloComposerProps) {
   useI18n();
   const { busy = false, canQueueMessages = p.connected, placeholder = composerPlaceholder(), allowAttachments = true, isSendDisabled = false, allowVoice = true, uploadMenuKinds = DEF_KINDS } = p;
   const voiceWs = useVoiceWorkspace();
-  const callActive = Boolean(voiceWs?.call.active);
-  const call = voiceWs?.call.call;
+  const [callActive, call] = [Boolean(voiceWs?.call.active), voiceWs?.call.call];
   const inputsRef = useRef<Partial<Record<Kind, HTMLInputElement | null>>>({});
   const micRef = useRef<HTMLButtonElement>(null);
   const voiceBtnRef = useRef<HTMLButtonElement>(null);
@@ -255,8 +275,7 @@ export function KuloComposer(p: KuloComposerProps) {
   const [draft, setDraft] = useState(p.draftText);
   const [ui, setUi] = useState<{ drag: boolean; prep: boolean; err?: string }>({ drag: false, prep: false });
   const rt = useRef({ synced: { t: p.draftText, r: p.draftRevision, k: p.conversationKey }, onChange: p.onDraftTextChange, dragDepth: 0, composing: false, callOp: 0, draft });
-  rt.current.onChange = p.onDraftTextChange;
-  rt.current.draft = draft;
+  Object.assign(rt.current, { onChange: p.onDraftTextChange, draft });
   if (rt.current.synced.t !== p.draftText || rt.current.synced.r !== p.draftRevision || rt.current.synced.k !== p.conversationKey) {
     rt.current.synced = { t: p.draftText, r: p.draftRevision, k: p.conversationKey };
     if (draft !== p.draftText) setDraft(p.draftText);
@@ -265,16 +284,12 @@ export function KuloComposer(p: KuloComposerProps) {
     setDraft(next);
     rt.current.onChange(next);
   };
-
-  const shownDraft = p.deviceJoin?.preview ?? draft;
-  const joining = p.deviceJoin?.phase === "joining";
+  const [shownDraft, joining] = [p.deviceJoin?.preview ?? draft, p.deviceJoin?.phase === "joining"];
   const { chatFontSize } = useKuloAppearance();
   const { focusProps, isFocusVisible } = useFocusRing({ within: true });
   const focusInput = (unblockedOnly = false) => {
-    if (unblockedOnly && typeof document !== "undefined" && hasBlockingOverlay(document)) return;
-    requestAnimationFrame(() => {
-      if (!unblockedOnly || typeof document === "undefined" || !hasBlockingOverlay(document)) inputRef.current?.focus({ preventScroll: true });
-    });
+    const blocked = () => unblockedOnly && typeof document !== "undefined" && hasBlockingOverlay(document);
+    if (!blocked()) requestAnimationFrame(() => void (!blocked() && inputRef.current?.focus({ preventScroll: true })));
   };
 
   const voice = useVoiceRecorder(p.conversationKey, p.onTranscribeVoice, (text) => {
@@ -282,12 +297,13 @@ export function KuloComposer(p: KuloComposerProps) {
     updateDraft(`${cur}${cur && !/\s$/.test(cur) ? "\n" : ""}${text}`);
     focusInput();
   });
-  const isRec = voice.phase === "recording";
-  const isTrans = voice.phase === "transcribing";
+  const [isRec, isTrans] = [voice.phase === "recording", voice.phase === "transcribing"];
   const voiceActive = allowVoice && (voice.phase === "requesting" || isRec || isTrans);
   const callCfg = Boolean(voiceWs?.snapshot?.call.enabled && voiceWs.snapshot.call.hasCredential);
   const callDisabled = !callActive && (!p.connected || Boolean(voiceWs?.loading) || Boolean(voiceWs?.recordingActive) || voiceActive || ui.prep || busy);
-  const callLabel = callActive ? (call?.muted ? tr("返回通话（已静音）", "Return to call (muted)") : tr("返回通话", "Return to call")) : callCfg ? tr("语音通话", "Voice call") : tr("设置语音通话", "Set up voice calls");
+  const callLabel = callActive
+    ? (call?.muted ? tr("返回通话（已静音）", "Return to call (muted)") : tr("返回通话", "Return to call"))
+    : callCfg ? tr("语音通话", "Voice call") : tr("设置语音通话", "Set up voice calls");
 
   const openCall = async () => {
     if (!voiceWs || (!p.voiceCallTarget && !p.onResolveVoiceCallTarget) || callDisabled) return;
@@ -313,21 +329,20 @@ export function KuloComposer(p: KuloComposerProps) {
   useEffect(() => {
     setUi({ drag: false, prep: false });
     rt.current.dragDepth = 0;
-    return () => { rt.current.callOp++; };
+    return () => void rt.current.callOp++;
   }, [p.conversationKey]);
   useEffect(() => {
     if (!p.onTranscribeVoice) return;
     voiceWs?.setRecordingActive(voiceActive);
     return () => voiceWs?.setRecordingActive(false);
   }, [p.onTranscribeVoice, voiceActive, voiceWs?.setRecordingActive]);
-  useEffect(() => { if (voiceActive) voiceBtnRef.current?.focus({ preventScroll: true }); }, [voiceActive]);
+  useEffect(() => void (voiceActive && voiceBtnRef.current?.focus({ preventScroll: true })), [voiceActive]);
 
   const voiceTimeId = useId();
   const discardVoice = () => {
     voice.discard();
     requestAnimationFrame(() => micRef.current?.focus({ preventScroll: true }));
   };
-
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
@@ -335,7 +350,8 @@ export function KuloComposer(p: KuloComposerProps) {
       el.style.height = "auto";
       const s = getComputedStyle(el);
       const minH = parseFloat(s.minHeight);
-      el.style.height = `${Math.min(parseFloat(s.maxHeight), Math.max(minH, el.value ? el.scrollHeight + parseFloat(s.borderTopWidth) + parseFloat(s.borderBottomWidth) : minH))}px`;
+      const pad = parseFloat(s.borderTopWidth) + parseFloat(s.borderBottomWidth);
+      el.style.height = `${Math.min(parseFloat(s.maxHeight), Math.max(minH, el.value ? el.scrollHeight + pad : minH))}px`;
     };
     fit();
     if (typeof ResizeObserver !== "function") return;
@@ -354,11 +370,11 @@ export function KuloComposer(p: KuloComposerProps) {
   const canSend = p.deviceJoin
     ? !voiceActive && (p.deviceJoin.phase === "preview" || p.deviceJoin.phase === "retry")
     : canQueueMessages && !isSendDisabled && !p.onConfigure && !voiceActive && !uploading && !p.attachments.some((i) => i.status === "error") && hasPayload;
-  const { primary: action, showStop } = p.deviceJoin
-    ? { primary: "send" as const, showStop: false }
-    : resolveComposerActions({ busy, canStop: Boolean(p.onAbort), allowBusySend: !isSendDisabled, needsConfiguration: Boolean(p.onConfigure), hasPayload, hasAttachments: p.attachments.length > 0, canCall: Boolean(allowVoice && voiceWs && (p.voiceCallTarget || p.onResolveVoiceCallTarget)) });
-  const stopLbl = tr("停止生成", "Stop generating");
-  const addAttLbl = tr("添加附件", "Add attachment");
+  const { primary: action, showStop } = p.deviceJoin ? { primary: "send" as const, showStop: false } : resolveComposerActions({
+    busy, canStop: Boolean(p.onAbort), allowBusySend: !isSendDisabled, needsConfiguration: Boolean(p.onConfigure),
+    hasPayload, hasAttachments: p.attachments.length > 0, canCall: Boolean(allowVoice && voiceWs && (p.voiceCallTarget || p.onResolveVoiceCallTarget)),
+  });
+  const [stopLbl, addAttLbl] = [tr("停止生成", "Stop generating"), tr("添加附件", "Add attachment")];
   const actionLbl = p.deviceJoin
     ? (joining ? tr("正在接入", "Joining") : p.deviceJoin.phase === "retry" ? tr("重试接入", "Retry joining") : p.deviceJoin.sameHost ? tr("打开主会话", "Open main chat") : tr("接入主 Kulo", "Join host Kulo"))
     : action === "stop" ? stopLbl : action === "call" ? callLabel : tr("发送", "Send");
@@ -374,23 +390,15 @@ export function KuloComposer(p: KuloComposerProps) {
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || rt.current.composing || e.keyCode === 229 || joining) return;
-    const act = composerEnterAction(e, platform);
-    if (!act) return;
-    e.preventDefault();
-    if (act === "send") {
+    handleComposerEnter(e, shownDraft, updateDraft, () => {
       if (canSend) p.onSubmit();
       else if (p.onConfigure && !voiceActive && !p.deviceJoin && (hasPayload || p.attachments.length > 0)) p.onConfigure();
-      return;
-    }
-    const el = e.currentTarget;
-    const next = insertComposerNewline(el.value, el.selectionStart, el.selectionEnd);
-    updateDraft(next.text);
-    requestAnimationFrame(() => { if (inputRef.current === el && el.value === next.text) el.setSelectionRange(next.caret, next.caret); });
+    });
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const cb = e.clipboardData;
-    const files = [...(cb.items ?? [])].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter((f): f is File => Boolean(f && f.size > 0));
-    if (!files.length) files.push(...[...(cb.files ?? [])].filter((f) => f.size > 0));
+    const fromItems = [...(cb.items ?? [])].filter((i) => i.kind === "file").map((i) => i.getAsFile());
+    const files = (fromItems.length ? fromItems : [...(cb.files ?? [])]).filter((f): f is File => Boolean(f && f.size > 0));
     if (!files.length) return;
     if (!cb.getData("text/plain")) e.preventDefault();
     p.onEnqueueFiles(files);
@@ -416,7 +424,10 @@ export function KuloComposer(p: KuloComposerProps) {
     ["video", "video/*", tr("上传视频", "Upload video"), <KuloIcon name="video" size={20} />],
     ["file", undefined, tr("上传文件", "Upload file"), <KuloIcon name="attach" size={20} />],
   ] as const).filter(([k]) => uploadMenuKinds.includes(k));
-  const primaryCls = ["kulo-composer-button", action === "call" && "kulo-composer-call", action === "send" && "kulo-composer-send", (action === "call" || (action === "send" && !canSend)) && "kulo-composer-control"].filter(Boolean).join(" ");
+  const primaryCls = [
+    "kulo-composer-button", action === "call" && "kulo-composer-call", action === "send" && "kulo-composer-send",
+    (action === "call" || (action === "send" && !canSend)) && "kulo-composer-control",
+  ].filter(Boolean).join(" ");
 
   return (
     <div
@@ -435,7 +446,7 @@ export function KuloComposer(p: KuloComposerProps) {
       }}
     >
       {allowAttachments && specs.map(([k, accept]) => (
-        <input key={k} ref={(el) => { inputsRef.current[k] = el; }} type="file" accept={accept} multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => {
+        <input key={k} ref={(el) => void (inputsRef.current[k] = el)} type="file" accept={accept} multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => {
           if (e.currentTarget.files?.length) p.onEnqueueFiles([...e.currentTarget.files]);
           e.currentTarget.value = "";
         }} />
@@ -482,9 +493,7 @@ export function KuloComposer(p: KuloComposerProps) {
                 {i.status === "error" && p.onRetryAttachment && (
                   <CtrlBtn size="sm" className="kulo-composer-retry-upload" aria-label={tr(`重试上传 ${i.name}`, `Retry upload for ${i.name}`)} onPress={() => p.onRetryAttachment!(i.localId)}><KuloIcon name="refresh" size={17} /></CtrlBtn>
                 )}
-                <CtrlBtn size="sm" className="kulo-composer-attachment-action" aria-label={cancel ? tr(`取消上传 ${i.name}`, `Cancel upload for ${i.name}`) : tr(`移除 ${i.name}`, `Remove ${i.name}`)} onPress={() => (cancel ? p.onCancelAttachment!(i.localId) : p.onRemoveAttachment(i.localId))}>
-                  <KuloIcon name={cancel ? "cancel" : "close"} size={17} />
-                </CtrlBtn>
+                <CtrlBtn size="sm" className="kulo-composer-attachment-action" aria-label={cancel ? tr(`取消上传 ${i.name}`, `Cancel upload for ${i.name}`) : tr(`移除 ${i.name}`, `Remove ${i.name}`)} onPress={() => (cancel ? p.onCancelAttachment!(i.localId) : p.onRemoveAttachment(i.localId))}><KuloIcon name={cancel ? "cancel" : "close"} size={17} /></CtrlBtn>
               </div>
             );
           })}
@@ -520,7 +529,7 @@ export function KuloComposer(p: KuloComposerProps) {
               aria-keyshortcuts={`${isMacComposerPlatform(platform) ? "Alt+Enter" : "Control+Enter"} Shift+Enter`}
               variant="secondary" className="kulo-composer-input min-w-0 flex-1 resize-none" placeholder={placeholder} value={shownDraft} readOnly={joining}
               onChange={(e) => updateDraft(e.target.value)} onKeyDown={onKeyDown} onPaste={allowAttachments ? onPaste : undefined}
-              onCompositionStart={() => { rt.current.composing = true; }} onCompositionEnd={() => { rt.current.composing = false; }}
+              onCompositionStart={() => void (rt.current.composing = true)} onCompositionEnd={() => void (rt.current.composing = false)}
             />
             {allowVoice && allowAttachments && !p.onConfigure && !p.deviceJoin && (
               <div className="kulo-composer-voice-control">

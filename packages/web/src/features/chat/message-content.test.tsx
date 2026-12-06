@@ -3,21 +3,47 @@ import { expect, it, vi } from "vitest";
 import type { ChatAttachment as Att, ChatDisplayItem as It, MessagePart as Pt } from "@kulo/protocol";
 import { KuloMarkdown as KM, markdownUrlTransform as tf } from "../../kulo-markdown";
 import { AssetImage as Img, AssetImageGallery as Gal, resolveImageThumbUrl as thumb, safeContentUrl as safe } from "./asset-preview";
-import * as m from "./asset-preview-model";
+import * as m from "./asset-preview";
 import { CodeBlock as CB } from "./code-block";
 import { ConnectedMessageContent as CMC } from "./connected-message-content";
 import { MediaMessage as MM, pauseOtherMedia as pause, registerMedia as reg } from "./media-message";
-import { MessageContent as MC, groupMessageParts as grp, stableUserParts as stbl } from "./message-content";
+import { MessageContent as MC, groupMessageParts as grp, stableUserParts as stbl } from "./connected-message-content";
 
-const [U, TH, AW, BTN, BLOB, K] = ["/api/uploads", "?variant=thumb", "Apple Watch", "<button", "blob:https://k.t/d", "kulo-chat-"];
-const [RU, RA] = ["user", "assistant"] as const;
+const U = "/api/uploads";
+const TH = "?variant=thumb";
+const AW = "Apple Watch";
+const BTN = "<button";
+const BLOB = "blob:https://k.t/d";
+const K = "kulo-chat-";
+const RU = "user" as const;
+const RA = "assistant" as const;
 const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
-const img: Att = { id: "i", name: "图.png", kind: "image", mimeType: "image/png", size: 9, url: `${U}/i`, width: 800, height: 600 };
-const aud: Att = { id: "a", name: "音.wav", kind: "audio", mimeType: "audio/wav", size: 9, url: `${U}/a`, duration: 92 };
+const img: Att = {
+  id: "i",
+  name: "图.png",
+  kind: "image",
+  mimeType: "image/png",
+  size: 9,
+  url: `${U}/i`,
+  width: 800,
+  height: 600,
+};
+const aud: Att = {
+  id: "a",
+  name: "音.wav",
+  kind: "audio",
+  mimeType: "audio/wav",
+  size: 9,
+  url: `${U}/a`,
+  duration: 92,
+};
 const mc = (item: It) => ssr(<MC item={item} />);
 const cmc = (item: It, connected = true) => ssr(<CMC item={item} connected={connected} contentOnly />);
 const mm = (x: Partial<Att> = {}) => ssr(<MM asset={{ ...aud, ...x }} />);
-const has = (h: string, ys: string[], ns: string[] = []) => [ys.forEach((s) => expect(h).toContain(s)), ns.forEach((s) => expect(h).not.toContain(s))];
+const has = (h: string, ys: string[], ns: string[] = []) => {
+  ys.forEach((s) => expect(h).toContain(s));
+  ns.forEach((s) => expect(h).not.toContain(s));
+};
 const imgP = (id: string): Pt => ({ partId: id, type: "image", assetId: id, asset: { ...img, id } });
 const nc = (f: ReturnType<typeof vi.fn>) => f.mock.calls.length;
 
@@ -30,12 +56,31 @@ it("labels watchos, gates invitations, blocks XSS/URLs", () => {
   has(cmc({ ...inv, role: RA }), ["复制接入指令", BTN], ["orig"]);
   has(cmc({ ...inv, role: RU }), [], [BTN]);
   has(cmc({ ...inv, role: RA }, false), ["连接主脑后可复制接入指令"], [BTN]);
-  has(ssr(<KM text={'## H\n\n1. **b**\n2. ~~d~~\n\n- [x] ok\n\n| A |\n| - |\n| 1 |\n\n```tsx\n<span>x</span>'} />),
-    ["<h2>H</h2>", "<ol>", "<strong>b</strong>", "<del>d</del>", 'aria-label="已完成"', `class="${K}table"`, `class="${K}code"`, "&lt;span&gt;x&lt;/span&gt;"]);
-  has(ssr(<KM text={'<script>x</script>\n\n<img src=x onerror=x>\n\n[b](javascript:x)\n\n![x](data:image/svg+xml,a)\n\n[o](https://e.t)'} />),
-    ["b", 'href="https://e.t"', 'rel="noopener noreferrer"'], ["<script", "onerror", 'href="javascript:', 'src="data:']);
-  for (const u of ["//e.t/a", "javascript:x", "data:image/svg+xml,s", "file:///a", "/\\e.t/a", "https://e.t/\nf"]) eq([safe(u), tf(u, "src")], [undefined, ""]);
-  eq([safe(BLOB), safe(BLOB, true), tf("mailto:a@b.c", "href"), tf(`${U}/i`, "src")], [undefined, BLOB, "mailto:a@b.c", `${U}/i`]);
+  has(
+    ssr(<KM text={'## H\n\n1. **b**\n2. ~~d~~\n\n- [x] ok\n\n| A |\n| - |\n| 1 |\n\n```tsx\n<span>x</span>'} />),
+    [
+      "<h2>H</h2>",
+      "<ol>",
+      "<strong>b</strong>",
+      "<del>d</del>",
+      'aria-label="已完成"',
+      `class="${K}table"`,
+      `class="${K}code"`,
+      "&lt;span&gt;x&lt;/span&gt;",
+    ],
+  );
+  has(
+    ssr(<KM text={'<script>x</script>\n\n<img src=x onerror=x>\n\n[b](javascript:x)\n\n![x](data:image/svg+xml,a)\n\n[o](https://e.t)'} />),
+    ["b", 'href="https://e.t"', 'rel="noopener noreferrer"'],
+    ["<script", "onerror", 'href="javascript:', 'src="data:'],
+  );
+  for (const u of ["//e.t/a", "javascript:x", "data:image/svg+xml,s", "file:///a", "/\\e.t/a", "https://e.t/\nf"]) {
+    eq([safe(u), tf(u, "src")], [undefined, ""]);
+  }
+  eq(
+    [safe(BLOB), safe(BLOB, true), tf("mailto:a@b.c", "href"), tf(`${U}/i`, "src")],
+    [undefined, BLOB, "mailto:a@b.c", `${U}/i`],
+  );
 });
 
 it("handles collapse, gallery, thumb fallback, bubbles, media", () => {
@@ -68,10 +113,19 @@ it("handles collapse, gallery, thumb fallback, bubbles, media", () => {
   expect(st(RA, sp)).toBe(sp);
   has(mc({ id: 2, role: RA, text: "old", parts: [{ partId: "u", type: "ui", cardId: "c", fallbackText: "cur" }] }), ["cur"], ["old"]);
   const aHtml = mm();
-  const vHtml = mm({ kind: "video", name: "v.mp4", mimeType: "video/mp4", captions: [{ url: `${U}/c`, label: "中文", language: "zh" }], transcript: { text: "t" } });
+  const vHtml = mm({
+    kind: "video",
+    name: "v.mp4",
+    mimeType: "video/mp4",
+    captions: [{ url: `${U}/c`, label: "中文", language: "zh" }],
+    transcript: { text: "t" },
+  });
   has(aHtml, [`${K}audio`, `<audio src="${U}/a"`, 'controls=""']);
   has(vHtml, [`${K}video`, 'kind="captions"', 'label="中文"', "文字稿"]);
-  eq([/autoPlay|autoplay/.test(aHtml + vHtml), mm({ kind: "video", width: 900, height: 1600 }).includes("--kulo-media-width:225px")], [false, true]);
+  eq(
+    [/autoPlay|autoplay/.test(aHtml + vHtml), mm({ kind: "video", width: 900, height: 1600 }).includes("--kulo-media-width:225px")],
+    [false, true],
+  );
   const [pa1, pa2] = [vi.fn(), vi.fn()];
   const [p1, p2] = [{ paused: false, pause: pa1 }, { paused: false, pause: pa2 }] as unknown as HTMLMediaElement[];
   const [r1, r2] = [reg(p1), reg(p2)];

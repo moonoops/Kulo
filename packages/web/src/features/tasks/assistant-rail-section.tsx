@@ -6,7 +6,7 @@ import { apiRequest } from "../../kulo-api";
 import { translate, useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { localizeNeutralHealthSummary as locHealth } from "../notifications/session-notification-format";
-import { BusyIcon, TipIconButton } from "./task-failure-actions";
+import { BusyIcon, TipIconButton } from "./quota-resume-popover";
 import * as M from "./task-model";
 
 type DismissRes = { dismissedIds: string[] };
@@ -62,7 +62,9 @@ export function AssistantRailSection(p: {
   const [exp, setExp] = useState(false);
   const [clr, setClr] = useState(false);
   const { displayed: disp, hiddenCount: hid, overflowCount: over, dismissibleItems: dism } = useMemo(() => partitionAssistantItems(st.visibleItems, exp, st.busyIds), [st.visibleItems, exp, st.busyIds]);
-  useEffect(() => { if (!over && exp) setExp(false); }, [over, exp]);
+  useEffect(() => {
+    if (!over && exp) setExp(false);
+  }, [over, exp]);
   if (!st.visibleItems.length) return null;
 
   const canRun = Boolean(onAct && conn && !clr);

@@ -25,9 +25,10 @@ function ok(cond: unknown, code: ErrCode, msg: string): asserts cond {
   if (!cond) throw new OfficePreviewError(code, msg, false);
 }
 const hasSig = (b: Uint8Array, off: number, sig: readonly number[]) => b.byteLength >= off + sig.length && sig.every((v, i) => b[off + i] === v);
+const cleanSlash = (s: string) => s.replace(/\\/g, "/").replace(/^\/+/, "");
 const normPath = (raw: string): string | undefined => {
   if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
-  const parts = raw.replace(/\\/g, "/").replace(/^\/+/, "").split("/");
+  const parts = cleanSlash(raw).split("/");
   return parts.some((s) => s === "..") ? undefined : parts.filter((s) => s && s !== ".").join("/") || undefined;
 };
 
@@ -80,7 +81,8 @@ export class OfficeArchive {
     ok(!hasSig(bytes, 0, [0xd0, 0xcf, 0x11, 0xe0]), "encrypted_or_legacy", MSG.enc);
     ok(bytes.byteLength >= 22 && (hasSig(bytes, 0, [0x50, 0x4b, 0x03, 0x04]) || hasSig(bytes, 0, [0x50, 0x4b, 0x05, 0x06])), "invalid_format", MSG.corrupt);
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const [u16, u32] = [(o: number) => dv.getUint16(o, true), (o: number) => dv.getUint32(o, true)];
+    const u16 = (o: number) => dv.getUint16(o, true);
+    const u32 = (o: number) => dv.getUint32(o, true);
     let eocd = -1;
     for (let o = bytes.byteLength - 22; o >= Math.max(0, bytes.byteLength - 65_557); o--) {
       if (u32(o) === 0x06054b50 && o + 22 + u16(o + 20) === bytes.byteLength) {
@@ -94,7 +96,9 @@ export class OfficeArchive {
     ok(disk === 0 && cdDisk === 0 && diskCount === total && cdOff + cdSize <= eocd, "invalid_format", MSG.corrupt);
     ok(total <= LIM.entries, "zip_limit", MSG.lim);
     const dec = new TextDecoder("utf-8", { fatal: false });
-    const [entries, lower, spans] = [new Map<string, ZipEntry>(), new Map<string, ZipEntry>(), [] as [number, number][]];
+    const entries = new Map<string, ZipEntry>();
+    const lower = new Map<string, ZipEntry>();
+    const spans: [number, number][] = [];
     let cur = cdOff;
     const cdEnd = cdOff + cdSize;
     for (let i = 0; i < total; i++) {
@@ -132,7 +136,8 @@ export class OfficeArchive {
     sig?.throwIfAborted();
     const e = this.resolve(p);
     if (!e) return undefined;
-    const [rem, raw] = [LIM.total - this.totalBytes, this.bytes.subarray(e.start, e.end)];
+    const rem = LIM.total - this.totalBytes;
+    const raw = this.bytes.subarray(e.start, e.end);
     if (e.method === 0) ok(raw.byteLength <= maxEntry && raw.byteLength <= rem, "zip_limit", MSG.lim);
     const out = e.method === 0 ? raw : await inflateRawBounded(raw, maxEntry, rem, sig);
     this.totalBytes += out.byteLength;
@@ -141,6 +146,9 @@ export class OfficeArchive {
   async readXml(p: string, dp?: DOMParser, sig?: AbortSignal): Promise<Document | undefined> {
     const b = await this.readBytes(p, LIM.xml, sig);
     return b ? parseOfficeXml(b, dp) : undefined;
+  }
+  readXmlOptional(p: string, dp?: DOMParser, sig?: AbortSignal): Promise<Document | undefined> {
+    return this.readXml(p, dp, sig).catch(() => undefined);
   }
   async requireXml(p: string, msg: string, dp?: DOMParser, sig?: AbortSignal): Promise<Document> {
     const doc = await this.readXml(p, dp, sig);
@@ -219,9 +227,13 @@ export function resolveOpcTarget(src: string, rawTarget: string, mode?: string):
   const base = t.split("#", 1)[0]!.split("?", 1)[0]!;
   if (!base) return undefined;
   let dec = base;
-  try { dec = decodeURIComponent(base); } catch { /* malformed percent */ }
+  try {
+    dec = decodeURIComponent(base);
+  } catch {
+    // malformed percent
+  }
   const uni = dec.replace(/\\/g, "/");
-  const cleanSrc = src.replace(/\\/g, "/").replace(/^\/+/, "");
+  const cleanSrc = cleanSlash(src);
   const slash = cleanSrc.lastIndexOf("/");
   const stack = !uni.startsWith("/") && slash > 0 ? cleanSrc.slice(0, slash).split("/").filter((s) => s && s !== ".") : [];
   for (const seg of uni.split("/")) {
@@ -240,16 +252,20 @@ export function safeOfficeExternalUrl(target: string): string | undefined {
   try {
     const u = new URL(t);
     return u.protocol === "https:" || u.protocol === "http:" || u.protocol === "mailto:" ? u.toString() : undefined;
-  } catch { return undefined; }
+  } catch {
+    return undefined;
+  }
 }
 
 export async function parseRelationships(ar: OfficeArchive, src: string, dp?: DOMParser, sig?: AbortSignal): Promise<Map<string, OpcRelationship>> {
-  const clean = src.replace(/\\/g, "/").replace(/^\/+/, "");
+  const clean = cleanSlash(src);
   const slash = clean.lastIndexOf("/");
   const doc = await ar.readXml(!clean ? "_rels/.rels" : slash < 0 ? `_rels/${clean}.rels` : `${clean.slice(0, slash)}/_rels/${clean.slice(slash + 1)}.rels`, dp, sig);
   const map = new Map<string, OpcRelationship>();
   for (const rel of xmlEffectiveChildren(doc?.documentElement, "Relationship")) {
-    const [id, target, mode] = [xmlAttr(rel, "Id"), xmlAttr(rel, "Target") ?? "", xmlAttr(rel, "TargetMode")];
+    const id = xmlAttr(rel, "Id");
+    const target = xmlAttr(rel, "Target") ?? "";
+    const mode = xmlAttr(rel, "TargetMode");
     if (!id || !target) continue;
     const external = mode?.trim().toLowerCase() === "external";
     map.set(id, { id, type: xmlAttr(rel, "Type") ?? "", target, external, resolvedPath: external ? undefined : resolveOpcTarget(src, target, mode) });
@@ -280,14 +296,18 @@ export class BlobUrlRegistry {
     const rem = LIM.mediaB - this.totalBytes;
     if (this.cache.size >= LIM.mediaN || rem <= 0) return this.omit();
     let bytes: Uint8Array | undefined;
-    try { bytes = await ar.readBytes(path, Math.min(rem, MAX_ENTRY_UNCOMPRESSED_BYTES), sig); } catch (e) {
+    try {
+      bytes = await ar.readBytes(path, Math.min(rem, MAX_ENTRY_UNCOMPRESSED_BYTES), sig);
+    } catch (e) {
       if (e instanceof OfficePreviewError && e.code === "zip_limit") return this.omit();
       throw e;
     }
     const mime = bytes ? detectSafeRasterMime(bytes) : undefined;
     if (!bytes || !mime || this.disposed) return undefined;
     if (this.totalBytes + bytes.byteLength > LIM.mediaB) return this.omit();
-    const img: ResolvedOfficeImage = { url: URL.createObjectURL(new Blob([bytes.slice()], { type: mime })), mime, size: bytes.byteLength, name: path.split("/").at(-1) || "image" };
+    const img: ResolvedOfficeImage = {
+      url: URL.createObjectURL(new Blob([bytes.slice()], { type: mime })), mime, size: bytes.byteLength, name: path.split("/").at(-1) || "image",
+    };
     this.totalBytes += bytes.byteLength;
     this.cache.set(key, img);
     return img;
@@ -298,7 +318,13 @@ export class BlobUrlRegistry {
     const urls = [...this.cache.values()].map((i) => i.url);
     this.cache.clear();
     if (!urls.length) return;
-    const revoke = () => urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch { /* ignore */ } });
+    const revoke = () => urls.forEach((u) => {
+      try {
+        URL.revokeObjectURL(u);
+      } catch {
+        // ignore
+      }
+    });
     if (delayMs > 0) setTimeout(revoke, delayMs);
     else revoke();
   }
