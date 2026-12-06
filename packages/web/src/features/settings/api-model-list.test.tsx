@@ -5,55 +5,48 @@ import { AddedModelsPane, AvailableModelsPane, buildManualModelConfig } from "./
 import { toProviderModelItem } from "./settings-helpers";
 
 const model = toProviderModelItem({ id: "refresh-retained-model" });
-function render({ loading = false, hasFetched = true, models = [model], total = models.length, error, officialCatalog = false }: {
+const noop = () => {};
+const renderAvail = ({ loading = false, hasFetched = true, models = [model], total = models.length, error, officialCatalog = false }: {
   loading?: boolean; hasFetched?: boolean; models?: ProviderModelItem[]; total?: number; error?: string; officialCatalog?: boolean;
-} = {}) {
-  return renderToStaticMarkup(<AvailableModelsPane compact={false} models={models} total={total}
-    selectedKeys={new Set([model.id])} loading={loading} hasFetched={hasFetched} error={error}
-    officialCatalog={officialCatalog} search="" onSearch={() => {}} disabled={false} onDiscover={() => {}} onSelectionChange={() => {}} />);
-}
+} = {}) => renderToStaticMarkup(
+  <AvailableModelsPane
+    compact={false} models={models} total={total} selectedKeys={new Set([model.id])}
+    loading={loading} hasFetched={hasFetched} error={error} officialCatalog={officialCatalog}
+    search="" onSearch={noop} disabled={false} onDiscover={noop} onSelectionChange={noop}
+  />,
+);
 
 describe("available model refresh", () => {
   it("identifies public documentation as an official catalog without claiming account access", () => {
-    const html = render({ officialCatalog: true });
-    expect(html).toContain('aria-label="官方模型目录"');
-    expect(html).toContain('aria-label="官方模型目录列表"');
-    expect(html).toContain("刷新目录");
+    const html = renderAvail({ officialCatalog: true });
+    for (const s of ['aria-label="官方模型目录"', 'aria-label="官方模型目录列表"', "刷新目录"]) expect(html).toContain(s);
     expect(html).not.toContain("可用模型");
   });
 
   it("uses a full loading placeholder only before a catalog has been fetched", () => {
-    const html = render({ loading: true, hasFetched: false, models: [] });
+    const html = renderAvail({ loading: true, hasFetched: false, models: [] });
     expect(html).toContain('aria-label="正在获取模型列表"');
     expect(html).not.toContain('aria-label="可用模型列表"');
     expect(html).not.toContain("尚未获取模型列表");
   });
 
   it("retains the list, selected model and count while fetching again", () => {
-    const html = render({ loading: true });
-    expect(html).toContain('aria-busy="true"');
-    expect(html).toContain('data-pending="true"');
-    expect(html).toContain('aria-label="可用模型列表"');
-    expect(html).toContain(model.id);
-    expect(html).toContain('aria-selected="true"');
+    const html = renderAvail({ loading: true });
+    for (const s of ['aria-busy="true"', 'data-pending="true"', 'aria-label="可用模型列表"', model.id, 'aria-selected="true"']) expect(html).toContain(s);
     expect(html).toMatch(/>1<\/span>/);
     expect(html).not.toContain('aria-label="正在获取模型列表"');
   });
 
   it("keeps the last fetched models visible when a refresh fails", () => {
-    const html = render({ error: "目录读取失败" });
-    expect(html).toContain("目录读取失败");
-    expect(html).toContain("kulo-model-pane-footer");
-    expect(html).toContain('role="alert"');
+    const html = renderAvail({ error: "目录读取失败" });
+    for (const s of ["目录读取失败", "kulo-model-pane-footer", 'role="alert"', 'aria-label="可用模型列表"', model.id]) expect(html).toContain(s);
     expect(html.indexOf('role="alert"')).toBeGreaterThan(html.indexOf('aria-label="可用模型列表"'));
-    expect(html).toContain('aria-label="可用模型列表"');
-    expect(html).toContain(model.id);
   });
 
   it("retains the existing empty or filtered state during a refresh", () => {
-    expect(render({ loading: true, models: [] })).toContain("远端未返回可用模型");
-    expect(render({ loading: true, models: [], total: 3 })).toContain("没有匹配的模型");
-    expect(render({ loading: true, models: [] })).not.toContain('aria-label="正在获取模型列表"');
+    expect(renderAvail({ loading: true, models: [] })).toContain("远端未返回可用模型");
+    expect(renderAvail({ loading: true, models: [], total: 3 })).toContain("没有匹配的模型");
+    expect(renderAvail({ loading: true, models: [] })).not.toContain('aria-label="正在获取模型列表"');
   });
 
   it("renders multi-purpose filter tabs, type badges, and type-specific parameter defaults", () => {
@@ -66,27 +59,12 @@ describe("available model refresh", () => {
 
     const addedHtml = renderToStaticMarkup(
       <AddedModelsPane
-        compact={false}
-        models={[ { id: "gpt-5", contextWindow: 256_000 }, tts, live ]}
-        total={3}
-        availableModels={[]}
-        api="openai-completions"
-        expandedId={null}
-        onExpandedChange={() => {}}
-        search=""
-        onSearch={() => {}}
-        disabled={false}
-        manualModelId=""
-        onManualModelIdChange={() => {}}
-        onAddManual={() => {}}
-        onUpdate={() => {}}
-        onRemove={() => {}}
-        purposeFilter="all"
-        onPurposeFilterChange={() => {}}
+        compact={false} models={[{ id: "gpt-5", contextWindow: 256_000 }, tts, live]} total={3}
+        availableModels={[]} api="openai-completions" expandedId={null} onExpandedChange={noop}
+        search="" onSearch={noop} disabled={false} manualModelId="" onManualModelIdChange={noop}
+        onAddManual={noop} onUpdate={noop} onRemove={noop} purposeFilter="all" onPurposeFilterChange={noop}
       />,
     );
-    expect(addedHtml).toContain("256K");
-    expect(addedHtml).toContain("TTS");
-    expect(addedHtml).toContain("Live");
+    for (const s of ["256K", "TTS", "Live"]) expect(addedHtml).toContain(s);
   });
 });

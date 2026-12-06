@@ -12,7 +12,7 @@ export function roleMutationValue(saved: Record<string, RolePreset>, mutation: R
   if (mutation.kind === "restore") {
     const defaults = defaultRolePresets(mutation.language ?? "en");
     const customExternal = Object.fromEntries(
-      Object.entries(saved).filter(([id, role]) => (role.external || role.externalClientId) && !Object.hasOwn(defaults, id)),
+      Object.entries(saved).filter(([id, r]) => (r.external || r.externalClientId) && !Object.hasOwn(defaults, id)),
     );
     next = { ...defaults, ...customExternal };
   } else if (mutation.kind === "create") {
@@ -25,7 +25,7 @@ export function roleMutationValue(saved: Record<string, RolePreset>, mutation: R
     else { next = { ...saved }; delete next[mutation.id]; }
   }
   const values = Object.values(next);
-  if (!values.length || !values.some((role) => role.enabled !== false)) {
+  if (!values.length || !values.some((r) => r.enabled !== false)) {
     throw new Error(t("至少需保留 1 个启用状态的智能体。", "Keep at least one agent enabled."));
   }
   return next;
@@ -50,9 +50,9 @@ export function rebaseRoleDrafts(
     const edited = draft[id];
     if (!before || !edited) return [id, saved];
     const keys = new Set([...Object.keys(before), ...Object.keys(edited)] as (keyof RolePreset)[]);
-    const changes = Object.fromEntries([...keys]
-      .filter((key) => key !== "enabled" && JSON.stringify(before[key]) !== JSON.stringify(edited[key]))
-      .map((key) => [key, edited[key]]));
+    const changes = Object.fromEntries(
+      [...keys].filter((k) => k !== "enabled" && JSON.stringify(before[k]) !== JSON.stringify(edited[k])).map((k) => [k, edited[k]]),
+    );
     return [id, { ...saved, ...changes }];
   }));
 }

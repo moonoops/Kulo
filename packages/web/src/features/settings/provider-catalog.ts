@@ -16,7 +16,7 @@ export interface ProviderCatalogSnapshot {
 }
 
 export function providerCatalogSettingsKey(settings: KuloSettingsView): string {
-  const { thinkingLevel: _thinking, compaction: _compaction, ...model } = settings.blocks.model.value;
+  const { thinkingLevel: _t, compaction: _c, ...model } = settings.blocks.model.value;
   const roleModels = Object.values(settings.blocks.roles.value)
     .map(({ provider, modelId }) => [provider ?? "", modelId ?? ""])
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
@@ -62,24 +62,17 @@ export class ProviderCatalogCache {
     return this.ensure();
   }
 
-  invalidate(): void {
-    this.#generation++;
-    this.#stale = true;
-  }
-
-  refresh = (): Promise<void> => {
-    this.invalidate();
-    return this.ensure();
-  };
+  invalidate(): void { this.#generation++; this.#stale = true; }
+  refresh = (): Promise<void> => { this.invalidate(); return this.ensure(); };
 
   updateProvider(provider: ProviderCatalogItem | null, providerId = provider?.id): void {
     if (!providerId) return;
     this.#generation++;
     if (this.#request) this.#stale = true;
     if (!this.#snapshot.loaded) { void this.ensure(); return; }
+    const idx = this.#snapshot.providers.findIndex((item) => item.id === providerId);
     const providers = this.#snapshot.providers.filter((item) => item.id !== providerId);
-    const index = this.#snapshot.providers.findIndex((item) => item.id === providerId);
-    if (provider) providers.splice(index < 0 ? providers.length : index, 0, provider);
+    if (provider) providers.splice(idx < 0 ? providers.length : idx, 0, provider);
     this.#publish({ providers, error: null });
   }
 
@@ -87,19 +80,17 @@ export class ProviderCatalogCache {
     if (this.#request) return this.#request;
     if (!this.#stale) return Promise.resolve();
     this.#publish({ refreshing: true, error: null });
-    // A mutation during a request makes that response obsolete. Coalesce a new read
-    // after it finishes instead of running competing scans of the credential vault.
     this.#request = Promise.resolve().then(async () => {
       while (this.#stale) {
-        const generation = this.#generation;
+        const gen = this.#generation;
         try {
-          const result = await this.load();
-          if (generation !== this.#generation) continue;
+          const { providers, presets } = await this.load();
+          if (gen !== this.#generation) continue;
           this.#stale = false;
-          this.#publish({ providers: result.providers, ...(result.presets ? { presets: result.presets } : {}), loaded: true, error: null });
-        } catch (error) {
-          if (generation !== this.#generation) continue;
-          this.#publish({ error: error instanceof Error ? error : new Error(String(error)) });
+          this.#publish({ providers, ...(presets ? { presets } : {}), loaded: true, error: null });
+        } catch (err) {
+          if (gen !== this.#generation) continue;
+          this.#publish({ error: err instanceof Error ? err : new Error(String(err)) });
           break;
         }
       }

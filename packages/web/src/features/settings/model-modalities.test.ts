@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { ProviderModelItem } from "@kulo/protocol";
+import { makeProviderModel } from "../../../test/helpers/fixtures";
 import { getModelModalities, toProviderModelItem } from "./settings-helpers";
 
-const catalog: ProviderModelItem = {
+const catalog = makeProviderModel({
   id: "five", name: "Five", reasoning: false, vision: true,
   modalities: ["text", "image", "audio", "video", "pdf"],
   contextWindow: 100_000, maxTokens: 10_000, supportedThinkingLevels: ["off"],
-};
+});
 
 describe("model input type normalization", () => {
   it("restores discovered defaults for reset without aliasing the catalog array", () => {

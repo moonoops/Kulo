@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { defaultRolePresets, type KuloSettingsView, type RolePreset } from "@kulo/protocol";
+import { defaultRolePresets, type RolePreset } from "@kulo/protocol";
+import { makeSettings } from "../../../test/helpers/fixtures";
 import { commitRoleMutation, rebaseRoleDrafts, roleMutationValue } from "./worker-role-settings";
 import { internalAgentPresets } from "./external-agents-view";
 
@@ -7,25 +8,22 @@ const analyst: RolePreset = {
   id: "analyst", label: "分析师", whenToUse: "检查数据", prompt: "先检查来源。",
   provider: "api-demo", modelId: "saved-model", thinkingLevel: "high", enabled: true,
 };
-const writer: RolePreset = {
-  id: "writer", label: "写作者", whenToUse: "编写文档", prompt: "清楚表达。", enabled: true,
-};
+const writer: RolePreset = { id: "writer", label: "写作者", whenToUse: "编写文档", prompt: "清楚表达。", enabled: true };
 const external: RolePreset = {
   id: "codex-mac", label: "Mac 开发者", whenToUse: "修复代码", prompt: "遵循项目规范。", enabled: true,
   external: { kind: "codex", envId: "mac", version: "1.0", verifiedAt: 123 },
   dispatchPolicy: { defaultFor: ["coding"], projectIds: ["kulo"] },
 };
 const saved = { analyst, writer, [external.id]: external };
-const settings = (revision: number, value: Record<string, RolePreset>) => ({
-  globalRevision: revision, blocks: { roles: { revision, value } },
-} as KuloSettingsView);
+const settings = (revision: number, value: Record<string, RolePreset>) =>
+  makeSettings({ globalRevision: revision, blocks: { roles: { revision, value } } });
+const echoSave = () => vi.fn(async (rev: number, val: Record<string, RolePreset>) => settings(rev + 1, val));
 
 describe("independent agent mutations", () => {
   it("saves only the selected enable flag while retaining every saved manual field and external agent", async () => {
     const response = settings(9, { ...saved, analyst: { ...analyst, enabled: false } });
     const save = vi.fn().mockResolvedValue(response);
     const result = await commitRoleMutation({ revision: 8, value: saved }, { kind: "enabled", id: analyst.id, enabled: false }, save);
-
     expect(save).toHaveBeenCalledExactlyOnceWith(8, response.blocks.roles.value);
     expect(result).toBe(response);
     const [, payload] = save.mock.calls[0]!;
@@ -42,13 +40,9 @@ describe("independent agent mutations", () => {
       analyst: { ...analyst, prompt: "本地未保存提示词。", modelId: "draft-model", readOnly: true },
       writer: { ...writer, label: "本地未保存名称", whenToUse: "本地未保存职责" },
     };
-    const save = vi.fn(async (revision: number, value: Record<string, RolePreset>) => settings(revision + 1, value));
+    const save = echoSave();
     const response = await commitRoleMutation({ revision: 8, value: saved }, { kind: "enabled", id: analyst.id, enabled: false }, save);
-
-    const submitted = save.mock.calls[0]![1];
-    expect(submitted.analyst?.prompt).toBe(analyst.prompt);
-    expect(submitted.analyst?.modelId).toBe(analyst.modelId);
-    expect(submitted.writer?.label).toBe(writer.label);
+    expect(save.mock.calls[0]![1]).toMatchObject({ analyst: { prompt: analyst.prompt, modelId: analyst.modelId }, writer: { label: writer.label } });
     const incoming = internalAgentPresets(response.blocks.roles.value);
     const rebased = rebaseRoleDrafts(previous, draft, incoming);
     expect(rebased).toEqual({ ...draft, analyst: { ...draft.analyst, enabled: false } });
@@ -62,7 +56,6 @@ describe("independent agent mutations", () => {
       const draft = { ...saved, analyst: { ...analyst, prompt: "本地未保存提示词。" } };
       const before = structuredClone({ saved, draft });
       const save = vi.fn().mockRejectedValue(failure);
-
       await expect(commitRoleMutation({ revision: 8, value: saved }, { kind: "enabled", id: analyst.id, enabled: false }, save)).rejects.toBe(failure);
       expect(save).toHaveBeenCalledTimes(1);
       expect({ saved, draft }).toEqual(before);
@@ -72,9 +65,8 @@ describe("independent agent mutations", () => {
   it("creates an agent with one explicit save and leaves existing edits pending", async () => {
     const created = { ...writer, id: "editor", label: "编辑者" };
     const draft = { analyst: { ...analyst, prompt: "未保存的编辑" }, writer };
-    const save = vi.fn(async (revision: number, value: Record<string, RolePreset>) => settings(revision + 1, value));
+    const save = echoSave();
     const response = await commitRoleMutation({ revision: 8, value: saved }, { kind: "create", role: created }, save);
-
     expect(save).toHaveBeenCalledExactlyOnceWith(8, { ...saved, editor: created });
     const rebased = rebaseRoleDrafts(internalAgentPresets(saved), draft, internalAgentPresets(response.blocks.roles.value));
     expect(rebased.editor).toEqual(created);
@@ -84,12 +76,10 @@ describe("independent agent mutations", () => {
 
   it("deletes an agent with one explicit save and preserves another agent's pending edits", async () => {
     const draft = { analyst, writer: { ...writer, prompt: "未保存的写作提示词" } };
-    const save = vi.fn(async (revision: number, value: Record<string, RolePreset>) => settings(revision + 1, value));
+    const save = echoSave();
     const response = await commitRoleMutation({ revision: 8, value: saved }, { kind: "delete", id: analyst.id }, save);
-
     expect(save).toHaveBeenCalledExactlyOnceWith(8, { writer, [external.id]: external });
-    const rebased = rebaseRoleDrafts(internalAgentPresets(saved), draft, internalAgentPresets(response.blocks.roles.value));
-    expect(rebased).toEqual({ writer: draft.writer });
+    expect(rebaseRoleDrafts(internalAgentPresets(saved), draft, internalAgentPresets(response.blocks.roles.value))).toEqual({ writer: draft.writer });
     expect(response.blocks.roles.value.writer?.prompt).toBe(writer.prompt);
   });
 
@@ -109,11 +99,7 @@ describe("independent agent mutations", () => {
   it("restores built-in defaults (including built-in roles switched to external engines) while preserving custom external roles", () => {
     const withBuiltInOnExternal: Record<string, RolePreset> = {
       ...saved,
-      architect: {
-        ...defaultRolePresets().architect!,
-        externalClientId: "codex:mac",
-        external: { kind: "codex", envId: "mac", verifiedAt: 123 },
-      },
+      architect: { ...defaultRolePresets().architect!, externalClientId: "codex:mac", external: { kind: "codex", envId: "mac", verifiedAt: 123 } },
     };
     const restored = roleMutationValue(withBuiltInOnExternal, { kind: "restore" });
     expect(internalAgentPresets(restored)).toEqual(defaultRolePresets());
@@ -128,7 +114,6 @@ describe("manual agent drafts after a live mutation", () => {
     const draft = { analyst: { ...analyst, provider: undefined, prompt: "本地提示词" }, writer };
     const incoming = { analyst: { ...analyst, enabled: false, thinkingLevel: "medium" }, writer };
     const rebased = rebaseRoleDrafts({ analyst, writer }, draft, incoming);
-
     expect(rebased.analyst).toEqual({ ...incoming.analyst, provider: undefined, prompt: "本地提示词" });
     expect(rebased.writer).toBeDefined();
     expect(analyst.enabled).toBe(true);

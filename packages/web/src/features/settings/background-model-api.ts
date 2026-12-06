@@ -1,9 +1,5 @@
-import type {
-  AmbientLocalEngine,
-  AssistantBackgroundModelAdvice,
-  AssistantBackgroundModelStatus,
-} from "@kulo/protocol";
-import { apiRequest } from "../../kulo-api";
+import type { AmbientLocalEngine, AssistantBackgroundModelAdvice, AssistantBackgroundModelStatus } from "@kulo/protocol";
+import { rest } from "../../kulo-api";
 
 export interface BackgroundModelView {
   backgroundModel: AssistantBackgroundModelStatus;
@@ -12,23 +8,10 @@ export interface BackgroundModelView {
   canManageHub?: boolean;
 }
 
+const PATH = "/api/assistant/background-model";
 export const backgroundModelApi = {
   get: (options?: { includeAdvice?: boolean; signal?: AbortSignal }) =>
-    apiRequest<BackgroundModelView>(
-      `/api/assistant/background-model${options?.includeAdvice ? "?includeAdvice=1" : ""}`,
-      { signal: options?.signal },
-    ),
-  configure: (body: {
-    mode: "auto" | "local-managed" | "kulo-provider";
-    engine?: AmbientLocalEngine;
-    modelId?: string;
-    providerId?: string;
-    confirmed?: boolean;
-  }) =>
-    apiRequest<
-      BackgroundModelView & {
-        requiresConfirmation?: boolean;
-        proposal?: Record<string, unknown>;
-      }
-    >("/api/assistant/background-model", { method: "POST", body }),
+    rest.get<BackgroundModelView>(`${PATH}${options?.includeAdvice ? "?includeAdvice=1" : ""}`, { signal: options?.signal }),
+  configure: (body: { mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean }) =>
+    rest.post<BackgroundModelView & { requiresConfirmation?: boolean; proposal?: Record<string, unknown> }>(PATH, body),
 };

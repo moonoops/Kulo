@@ -1,31 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
-import type { KuloSettingsView, ProviderCatalogItem } from "@kulo/protocol";
+import type { ProviderCatalogItem } from "@kulo/protocol";
+import { makeProvider, makeSettings } from "../../../test/helpers/fixtures";
+import { deferred } from "../../../test/helpers/react-harness";
 import { ProviderCatalogCache, providerCatalogSettingsKey } from "./provider-catalog";
 import { toProviderModelItem } from "./settings-helpers";
 
-const provider: ProviderCatalogItem = {
-  id: "api-demo", name: "Demo", builtin: false, authenticated: true, authType: "api_key",
-  supportsApiKey: true, supportsOAuth: false, api: "openai-responses",
+const provider = makeProvider({
+  id: "api-demo", name: "Demo", builtin: false, supportsOAuth: false, api: "openai-responses",
   models: [toProviderModelItem({ id: "demo-chat" })],
-};
-const settings = {
-  globalRevision: 1,
+});
+const settings = makeSettings({
   blocks: {
-    model: { revision: 1, hasApiKey: false, value: {
-      baseUrl: "https://models.example.test/v1", apiMode: "openai-responses", defaultModel: "demo-chat",
-      defaultProvider: "api-demo", thinkingLevel: "medium", gatewayDisabled: true,
-      customProviders: [{ id: "api-demo", name: "Demo", api: "openai-responses", baseUrl: "https://models.example.test/v1", models: [{ id: "demo-chat" }] }],
-    } },
-    roles: { revision: 1, value: {} },
+    model: {
+      value: {
+        baseUrl: "https://models.example.test/v1", apiMode: "openai-responses", defaultModel: "demo-chat",
+        defaultProvider: "api-demo", thinkingLevel: "medium", gatewayDisabled: true,
+        customProviders: [{ id: "api-demo", name: "Demo", api: "openai-responses", baseUrl: "https://models.example.test/v1", models: [{ id: "demo-chat" }] }],
+      },
+    },
   },
-} as KuloSettingsView;
-
-function deferred<T>() {
-  let resolve!: (result: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
+});
 
 describe("shared provider catalog", () => {
   it("preloads once and reuses a complete catalog across consumers and remounts", async () => {
@@ -33,13 +27,11 @@ describe("shared provider catalog", () => {
     const load = vi.fn().mockReturnValue(pending.promise);
     const cache = new ProviderCatalogCache(load);
     const preload = cache.ensure();
-    const consumer = cache.configure(settings);
-    expect(consumer).toBe(preload);
+    expect(cache.configure(settings)).toBe(preload);
     pending.resolve({ providers: [provider] });
     await preload;
     const ready = cache.getSnapshot();
-    const unsubscribe = cache.subscribe(vi.fn());
-    unsubscribe();
+    cache.subscribe(vi.fn())();
     await cache.configure(structuredClone(settings));
     await cache.ensure();
     expect(load).toHaveBeenCalledOnce();
@@ -91,8 +83,7 @@ describe("shared provider catalog", () => {
   it("never lets an older catalog overwrite a completed credential change", async () => {
     const stale = deferred<{ providers: ProviderCatalogItem[] }>();
     const current = { ...provider, authenticated: false, authType: undefined };
-    const load = vi.fn().mockResolvedValueOnce({ providers: [provider] }).mockReturnValueOnce(stale.promise)
-      .mockResolvedValueOnce({ providers: [current] });
+    const load = vi.fn().mockResolvedValueOnce({ providers: [provider] }).mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ providers: [current] });
     const cache = new ProviderCatalogCache(load);
     await cache.ensure();
     const seen: boolean[] = [];
@@ -103,7 +94,7 @@ describe("shared provider catalog", () => {
     seen.length = 0;
     stale.resolve({ providers: [provider] });
     await refresh;
-    expect(seen.every((authenticated) => !authenticated)).toBe(true);
+    expect(seen.every((auth) => !auth)).toBe(true);
     expect(cache.getSnapshot().providers).toEqual([current]);
     expect(load).toHaveBeenCalledTimes(3);
   });
@@ -125,8 +116,7 @@ describe("shared provider catalog", () => {
 
   it("surfaces failures without replacing the last catalog and supports retry", async () => {
     const error = new Error("Catalog unavailable");
-    const load = vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce({ providers: [provider] })
-      .mockRejectedValueOnce(error).mockResolvedValueOnce({ providers: [] });
+    const load = vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce({ providers: [provider] }).mockRejectedValueOnce(error).mockResolvedValueOnce({ providers: [] });
     const cache = new ProviderCatalogCache(load);
     await cache.ensure();
     expect(cache.getSnapshot()).toMatchObject({ loaded: false, refreshing: false, error });
@@ -139,8 +129,7 @@ describe("shared provider catalog", () => {
 
   it("drops another Hub's authentication state and ignores its pending response", async () => {
     const stale = deferred<{ providers: ProviderCatalogItem[] }>();
-    const load = vi.fn().mockResolvedValueOnce({ providers: [provider] }).mockReturnValueOnce(stale.promise)
-      .mockResolvedValueOnce({ providers: [] });
+    const load = vi.fn().mockResolvedValueOnce({ providers: [provider] }).mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ providers: [] });
     const cache = new ProviderCatalogCache(load);
     cache.setScope("first-hub");
     await cache.ensure();

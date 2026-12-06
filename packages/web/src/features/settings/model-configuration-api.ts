@@ -1,14 +1,14 @@
 import type { ModelConfigurationApi } from "@kulo/protocol";
-import { apiRequest } from "../../kulo-api";
+import { rest } from "../../kulo-api";
 
-const path = "/api/settings/model-configuration";
+const P = "/api/settings/model-configuration";
 export const modelConfigurationApi: ModelConfigurationApi = {
-  workspace: (clientId, signal) => apiRequest(`${path}?clientId=${encodeURIComponent(clientId)}`, { signal }),
-  prepare: (body) => apiRequest(`${path}/prepare`, { method: "POST", body }),
-  update: (body) => apiRequest(`${path}/draft`, { method: "PUT", body }),
-  credential: (body) => apiRequest(`${path}/credential`, { method: "POST", body }),
-  discover: (body) => apiRequest(`${path}/discover`, { method: "POST", body }),
-  test: (body, signal) => apiRequest(`${path}/test`, { method: "POST", body, signal }),
-  save: (body) => apiRequest(`${path}/save`, { method: "POST", body }),
-  discard: async (body) => { await apiRequest(`${path}/draft`, { method: "DELETE", body }); },
+  workspace: (clientId, signal) => rest.get(`${P}?clientId=${encodeURIComponent(clientId)}`, { signal }),
+  prepare: (body) => rest.post(`${P}/prepare`, body),
+  update: (body) => rest.put(`${P}/draft`, body),
+  credential: (body) => rest.post(`${P}/credential`, body),
+  discover: (body) => rest.post(`${P}/discover`, body),
+  test: (body, signal) => rest.post(`${P}/test`, body, { signal }),
+  save: (body) => rest.post(`${P}/save`, body),
+  discard: async (body) => { await rest.del(`${P}/draft`, body); },
 };

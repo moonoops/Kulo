@@ -1,64 +1,56 @@
-import { useI18n } from "../../kulo-i18n";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Button, Chip, Disclosure, Dropdown, Label, Spinner, Switch, toast } from "@heroui/react";
 import {
-  Alert,
-  Button,
-  Chip,
-  Disclosure,
-  Dropdown,
-  Label,
-  Spinner,
-  Switch,
-  toast,
-} from "@heroui/react";
-import {
-  BUILTIN_ROLE_TEXTS,
-  areInternalRolesAtDefaults,
-  isSupportedExternalAgentKind,
-  localizeRolePresets,
-  resolveExternalModelEffortPolicy,
-  type EnvNodeDescriptor,
-  type ProjectView,
-  type KuloSettingsView,
-  type ProviderModelItem,
-  type RolePreset,
+  BUILTIN_ROLE_TEXTS, areInternalRolesAtDefaults, localizeRolePresets, resolveExternalModelEffortPolicy,
+  type EnvNodeDescriptor, type ExternalClientConnection, type KuloSettingsView, type ProjectView, type RolePreset,
 } from "@kulo/protocol";
 import { ConfirmDialog } from "../../components/confirm-dialog";
 import { RoleAvatar } from "../../components/role-avatar";
+import { StatusAlert } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
+import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
-import {
-  buildProviderModelGroups,
-  effortLabel,
-  selectedDefaultProvider,
-} from "./settings-helpers";
+import { formatRedactedError } from "../../lib/async-hooks";
 import { AgentPresetFields, externalEffortLabel, externalServiceTierLabel } from "./agent-preset-fields";
-import { useProviderCatalog } from "./use-provider-catalog";
+import { deriveExternalClients, externalClientFlags, formatExternalClientTarget, roleExternalClientId } from "./external-agents-view";
+import { buildProviderModelGroups, effortLabel, selectedDefaultProvider, type ProviderModelGroup } from "./settings-helpers";
 import { SettingsList, SettingsSaveBar, SettingsSection } from "./settings-layout";
-import {
-  deriveExternalClients,
-  formatExternalClientTarget,
-  roleExternalClientId,
-} from "./external-agents-view";
-import { commitRoleMutation, rebaseRoleDrafts, type RoleMutation } from "./worker-role-settings";
 import { useSettingsPending } from "./settings-save-activity";
+import { useProviderCatalog } from "./use-provider-catalog";
+import { commitRoleMutation, rebaseRoleDrafts, type RoleMutation } from "./worker-role-settings";
 
 const EMPTY_AGENT: RolePreset = {
-  id: "", label: "", whenToUse: "", prompt: "", readOnly: false,
-  allowSubagents: false, thinkingLevel: "auto", enabled: true,
+  id: "", label: "", whenToUse: "", prompt: "", readOnly: false, allowSubagents: false, thinkingLevel: "auto", enabled: true,
 };
+type ConfirmState = { kind: "delete"; role: RolePreset } | { kind: "reset" } | { kind: "reload" } | null;
 
-export function WorkersModule({
-  settings,
-  envs = [],
-  onSettingsUpdated,
-  onDirtyChange,
-}: {
-  settings: KuloSettingsView;
-  envs?: EnvNodeDescriptor[];
-  projects?: Pick<ProjectView, "id" | "name">[];
-  onSettingsUpdated: (next: KuloSettingsView) => void;
-  onDirtyChange?: (dirty: boolean) => void;
+function buildRoleSubtitle(
+  role: RolePreset, isExternal: boolean, client: ExternalClientConnection | undefined,
+  envs: readonly EnvNodeDescriptor[], groups: readonly ProviderModelGroup[],
+  mv: KuloSettingsView["blocks"]["model"]["value"], t: (zh: string, en: string) => string,
+): string {
+  if (!isExternal) {
+    const prov = role.provider?.trim() || selectedDefaultProvider(mv);
+    const meta = groups.find((g) => g.providerId === prov)?.models.find((m) => m.id === (role.modelId?.trim() || mv.defaultModel));
+    return [role.modelId?.trim() || t("默认模型", "Default model"), effortLabel(role.thinkingLevel, meta)].filter(Boolean).join(" · ");
+  }
+  const matched = client?.models.find((m) => m.id === role.modelId?.trim())
+    ?? (!role.modelId?.trim() ? client?.models.find((m) => m.isDefault) : undefined);
+  const policy = resolveExternalModelEffortPolicy(matched, client?.kind ?? role.external?.kind, client?.models);
+  const tierId = role.serviceTier?.trim();
+  const matchedTier = tierId ? (matched?.serviceTiers?.find((x) => x.id === tierId) ?? tierId) : undefined;
+  const target = client ? formatExternalClientTarget(client, envs) : role.external ? formatExternalClientTarget(role.external, envs) : undefined;
+  return [
+    target,
+    role.modelId?.trim() || t("客户端默认", "Client default"),
+    policy.showSelector ? externalEffortLabel(role.thinkingLevel ?? "auto", t) : "",
+    matchedTier ? externalServiceTierLabel(matchedTier, t) : "",
+  ].filter(Boolean).join(" · ");
+}
+
+export function WorkersModule({ settings, envs = [], onSettingsUpdated, onDirtyChange }: {
+  settings: KuloSettingsView; envs?: EnvNodeDescriptor[]; projects?: Pick<ProjectView, "id" | "name">[];
+  onSettingsUpdated: (next: KuloSettingsView) => void; onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t, language: activeLanguage } = useI18n();
   const language = activeLanguage === "en" ? "en" : "zh-CN";
@@ -73,160 +65,100 @@ export function WorkersModule({
   const [creatingOpen, setCreatingOpen] = useState(false);
   const [newRole, setNewRole] = useState<RolePreset>(EMPTY_AGENT);
   const [createError, setCreateError] = useState<string>();
-  const [deleteRoleTarget, setDeleteRoleTarget] = useState<RolePreset | null>(null);
-  const [resetRequested, setResetRequested] = useState(false);
-  const [reloadRequested, setReloadRequested] = useState(false);
-
+  const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [busy, setBusy] = useState(false);
-  const savingRef = useRef(false);
-  const latestRolesBlock = useRef(rolesBlock);
-  if (rolesBlock.revision >= latestRolesBlock.current.revision) latestRolesBlock.current = rolesBlock;
   const [activeMutation, setActiveMutation] = useState<RoleMutation | null>(null);
   const [failedToggle, setFailedToggle] = useState<{ id: string; enabled: boolean } | null>(null);
-  const toggleRowRefs = useRef(new Map<string, HTMLDivElement>());
-  const focusAfterToggle = useRef<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [error, setError] = useState<string>();
+
+  const refs = useRef({ saving: false, latestBlock: rolesBlock, rows: new Map<string, HTMLDivElement>(), focusId: null as string | null }).current;
+  if (rolesBlock.revision >= refs.latestBlock.revision) refs.latestBlock = rolesBlock;
   useSettingsPending(busy);
-  const providerError = catalogError ? catalogError instanceof Error ? catalogError.message : t("读取模型目录失败", "Failed to load model catalog") : undefined;
 
-  const localizedBaseRoles = useMemo(() => localizeRolePresets(baseRoles, language), [baseRoles, language]);
-  const externalClients = useMemo(
-    () => deriveExternalClients(roles, settings.externalClients),
-    [roles, settings.externalClients],
-  );
-  const externalClientsById = useMemo(
-    () => new Map(externalClients.map((client) => [client.id, client])),
-    [externalClients],
-  );
-  const defaultScopeRoles = useMemo(
-    () =>
-      Object.fromEntries(
-        Object.entries(roles).filter(
-          ([id, role]) => Object.hasOwn(BUILTIN_ROLE_TEXTS, id) || (!role.external && !role.externalClientId),
-        ),
-      ),
-    [roles],
-  );
-  const atDefaults = useMemo(() => areInternalRolesAtDefaults(defaultScopeRoles), [defaultScopeRoles]);
-  const dirty = JSON.stringify(roles) !== JSON.stringify(localizedBaseRoles);
-  const creatingDirty =
-    creatingOpen && JSON.stringify(newRole) !== JSON.stringify(EMPTY_AGENT);
-  const pageDirty = dirty || creatingDirty;
+  const conflictMsg = t("智能体配置已被其他会话修改，本地草稿已保留。", "Agent settings changed in another session. Your draft has been kept.");
+  const providerError = catalogError ? formatRedactedError(catalogError, t("读取模型目录失败", "Failed to load model catalog")) : undefined;
+  const localizedBase = useMemo(() => localizeRolePresets(baseRoles, language), [baseRoles, language]);
+  const externalClients = useMemo(() => deriveExternalClients(roles, settings.externalClients), [roles, settings.externalClients]);
+  const externalById = useMemo(() => new Map(externalClients.map((c) => [c.id, c])), [externalClients]);
+  const providerGroups = useMemo(() => buildProviderModelGroups(modelBlock.value, providers), [modelBlock.value, providers, t]);
+  const atDefaults = useMemo(() => areInternalRolesAtDefaults(
+    Object.fromEntries(Object.entries(roles).filter(([id, r]) => Object.hasOwn(BUILTIN_ROLE_TEXTS, id) || (!r.external && !r.externalClientId))),
+  ), [roles]);
+
+  const dirty = JSON.stringify(roles) !== JSON.stringify(localizedBase);
+  const pageDirty = dirty || (creatingOpen && JSON.stringify(newRole) !== JSON.stringify(EMPTY_AGENT));
   const roleEntries = Object.entries(roles);
-  const totalRoleCount = roleEntries.length;
-  const enabledRoleCount = Object.values(baseRoles).filter((role) => role.enabled !== false).length;
+  const enabledCount = Object.values(baseRoles).filter((r) => r.enabled !== false).length;
 
-  useEffect(() => {
-    setRoles((current) => localizeRolePresets(current, language));
-  }, [language]);
+  const syncBlock = (block: KuloSettingsView["blocks"]["roles"], nextDraft?: Record<string, RolePreset>) => {
+    refs.latestBlock = block;
+    setBaseRevision(block.revision);
+    setBaseRoles(block.value);
+    setRoles(nextDraft ?? localizeRolePresets(block.value, language));
+    setConflict(false);
+  };
+  const cancelCreate = () => { setCreatingOpen(false); setNewRole(EMPTY_AGENT); setCreateError(undefined); };
 
+  useEffect(() => { setRoles((cur) => localizeRolePresets(cur, language)); }, [language]);
   useEffect(() => {
-    if (busy || !focusAfterToggle.current) return;
-    const row = toggleRowRefs.current.get(focusAfterToggle.current);
+    if (busy || !refs.focusId) return;
+    const row = refs.rows.get(refs.focusId);
     if (document.activeElement === document.body && row?.isConnected) {
       row.querySelector<HTMLElement>('[role="switch"]')?.focus({ preventScroll: true });
     }
-    focusAfterToggle.current = null;
+    refs.focusId = null;
   }, [busy]);
-
-  useEffect(() => {
-    onDirtyChange?.(pageDirty);
-    return () => onDirtyChange?.(false);
-  }, [pageDirty, onDirtyChange]);
-
+  useEffect(() => { onDirtyChange?.(pageDirty); return () => onDirtyChange?.(false); }, [pageDirty, onDirtyChange]);
   useEffect(() => {
     if (rolesBlock.revision <= baseRevision) return;
-    const incoming = rolesBlock.value;
-    if (JSON.stringify(incoming) === JSON.stringify(baseRoles)) {
-      setBaseRevision(rolesBlock.revision);
-      return;
-    }
-    if (!dirty) {
-      setRoles(localizeRolePresets(incoming, language));
-      setBaseRevision(rolesBlock.revision);
-      setBaseRoles(incoming);
-      setConflict(false);
-    } else {
-      setConflict(true);
-    }
+    if (JSON.stringify(rolesBlock.value) === JSON.stringify(baseRoles)) { setBaseRevision(rolesBlock.revision); return; }
+    if (!dirty) syncBlock(rolesBlock); else setConflict(true);
   }, [rolesBlock.revision, rolesBlock.value, baseRevision, baseRoles, dirty, language]);
 
-  const providerModelGroups = useMemo(
-    () => buildProviderModelGroups(modelBlock.value, providers),
-    [modelBlock.value, providers, t],
-  );
-
-  const findRoleModelMeta = (
-    providerOpt: string | undefined,
-    modelOpt: string | undefined,
-  ): ProviderModelItem | undefined => {
-    const targetProv =
-      providerOpt?.trim() || selectedDefaultProvider(modelBlock.value);
-    const targetModel = modelOpt?.trim() || modelBlock.value.defaultModel;
-    const grp = providerModelGroups.find((g) => g.providerId === targetProv);
-    return grp?.models.find((m) => m.id === targetModel);
-  };
-
-  const cancelCreate = () => {
-    setCreatingOpen(false);
-    setNewRole(EMPTY_AGENT);
-    setCreateError(undefined);
-  };
-
-  const persistMutation = async (mutation: RoleMutation): Promise<{ ok: boolean; error?: string }> => {
-    if (savingRef.current || conflict) return { ok: false };
-    const block = latestRolesBlock.current;
-    if (block.revision !== baseRevision) {
-      const conflictMsg = t("智能体配置已被其他会话修改，本地草稿已保留。", "Agent settings changed in another session. Your draft has been kept.");
-      setConflict(true);
-      setError(conflictMsg);
-      return { ok: false, error: conflictMsg };
-    }
-    savingRef.current = true;
+  const withLock = async (work: () => Promise<void>) => {
+    if (refs.saving) return;
+    refs.saving = true;
     setBusy(true);
-    setActiveMutation(mutation);
-    setFailedToggle(null);
-    setError(undefined);
-    if (mutation.kind === "enabled") focusAfterToggle.current = mutation.id;
-    try {
-      const next = await commitRoleMutation(block, mutation, async (revision, value) =>
-        (await kuloRest.saveSettingsBlock("roles", revision, value)).settings);
-      if (next.blocks.roles.revision >= latestRolesBlock.current.revision) {
-        const incoming = next.blocks.roles.value;
-        const localizedIncoming = localizeRolePresets(incoming, language);
-        latestRolesBlock.current = next.blocks.roles;
-        setRoles((current) => mutation.kind === "restore"
-          ? localizedIncoming
-          : rebaseRoleDrafts(localizedBaseRoles, current, localizedIncoming));
-        setBaseRoles(incoming);
-        setBaseRevision(next.blocks.roles.revision);
-        setConflict(false);
-        onSettingsUpdated(next);
-      }
-      return { ok: true };
-    } catch (err) {
-      const changed = err instanceof KuloApiError && err.status === 409;
-      if (changed) setConflict(true);
-      if (mutation.kind === "enabled" && !changed) setFailedToggle({ id: mutation.id, enabled: mutation.enabled });
-      const message = changed ? t("智能体配置已被其他会话修改，本地草稿已保留。", "Agent settings changed in another session. Your draft has been kept.")
-        : err instanceof Error ? err.message : t("保存智能体配置失败", "Failed to save agent settings");
-      if (mutation.kind === "create") {
-        setCreateError(message);
-        if (changed) setError(message);
-      } else {
-        setError(message);
-      }
-      return { ok: false, error: message };
-    } finally {
-      savingRef.current = false;
-      setBusy(false);
-      setActiveMutation(null);
-    }
+    try { await work(); }
+    finally { refs.saving = false; setBusy(false); setActiveMutation(null); }
+  };
+
+  const applySaved = (next: KuloSettingsView, rebase = false) => {
+    if (next.blocks.roles.revision < refs.latestBlock.revision) return;
+    const localized = localizeRolePresets(next.blocks.roles.value, language);
+    syncBlock(next.blocks.roles, rebase ? rebaseRoleDrafts(localizedBase, roles, localized) : localized);
+    onSettingsUpdated(next);
+  };
+
+  const handleSaveErr = (err: unknown, mutation?: RoleMutation) => {
+    const changed = err instanceof KuloApiError && err.status === 409;
+    if (changed) setConflict(true);
+    if (mutation?.kind === "enabled" && !changed) setFailedToggle({ id: mutation.id, enabled: mutation.enabled });
+    const msg = changed ? conflictMsg : formatRedactedError(err, t("保存智能体配置失败", "Failed to save agent settings"));
+    if (mutation?.kind === "create") { setCreateError(msg); if (changed) setError(msg); }
+    else setError(msg);
+  };
+
+  const persistMutation = async (mutation: RoleMutation): Promise<boolean> => {
+    if (refs.saving || conflict) return false;
+    const block = refs.latestBlock;
+    if (block.revision !== baseRevision) { setConflict(true); setError(conflictMsg); return false; }
+    let ok = false;
+    await withLock(async () => {
+      setActiveMutation(mutation); setFailedToggle(null); setError(undefined);
+      if (mutation.kind === "enabled") refs.focusId = mutation.id;
+      try {
+        const next = await commitRoleMutation(block, mutation, async (rev, val) => (await kuloRest.saveSettingsBlock("roles", rev, val)).settings);
+        applySaved(next, mutation.kind !== "restore");
+        ok = true;
+      } catch (err) { handleSaveErr(err, mutation); }
+    });
+    return ok;
   };
 
   const handleCreateRole = async () => {
-    if (savingRef.current || conflict) return;
+    if (refs.saving || conflict) return;
     const cleanId = newRole.id.trim().toLowerCase();
     if (!/^[a-z][a-z0-9_-]{0,39}$/.test(cleanId)) {
       setCreateError(t("标识须以小写字母开头，只能包含字母、数字、下划线或连字符，最多 40 字符。", "Use up to 40 letters, numbers, underscores or hyphens, starting with a lowercase letter."));
@@ -241,106 +173,58 @@ export function WorkersModule({
       return;
     }
     const created: RolePreset = {
-      ...newRole,
-      id: cleanId,
-      label: newRole.label.trim(),
-      whenToUse: newRole.whenToUse.trim(),
-      prompt: newRole.prompt.trim(),
-      ...(newRole.modelId?.trim() ? { modelId: newRole.modelId.trim() } : { modelId: undefined }),
-      ...(newRole.serviceTier?.trim() ? { serviceTier: newRole.serviceTier.trim() } : { serviceTier: undefined }),
+      ...newRole, id: cleanId, label: newRole.label.trim(), whenToUse: newRole.whenToUse.trim(), prompt: newRole.prompt.trim(),
+      modelId: newRole.modelId?.trim() || undefined, serviceTier: newRole.serviceTier?.trim() || undefined,
     };
-    const res = await persistMutation({ kind: "create", role: created });
-    if (res.ok) {
-      setOpenRole(cleanId);
-      cancelCreate();
-    }
+    if (await persistMutation({ kind: "create", role: created })) { setOpenRole(cleanId); cancelCreate(); }
   };
 
-  const handleResetDefaults = async () => {
-    const res = await persistMutation({ kind: "restore", language });
-    if (res.ok) {
-      cancelCreate();
-      setOpenRole(null);
-      setResetRequested(false);
-      toast.success(t("已恢复默认智能体配置", "Default agent settings restored"));
-    }
-  };
-
-  const confirmDeleteRole = async (role: RolePreset) => {
-    if (totalRoleCount <= 1) return;
-    const res = await persistMutation({ kind: "delete", id: role.id });
-    if (res.ok) {
-      if (openRole === role.id) setOpenRole(null);
-      setDeleteRoleTarget(null);
-    }
-  };
-
-  const reloadLatest = async () => {
-    if (savingRef.current) return;
-    savingRef.current = true;
-    setBusy(true);
+  const reloadLatest = () => withLock(async () => {
     try {
       const latest = await kuloRest.getSettings();
-      latestRolesBlock.current = latest.blocks.roles;
+      syncBlock(latest.blocks.roles);
       onSettingsUpdated(latest);
-      setRoles(localizeRolePresets(latest.blocks.roles.value, language));
-      setBaseRevision(latest.blocks.roles.revision);
-      setBaseRoles(latest.blocks.roles.value);
-      setConflict(false);
-      setError(undefined);
-      setFailedToggle(null);
-      cancelCreate();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t("加载最新智能体配置失败", "Failed to load the latest agent settings"));
-    } finally {
-      savingRef.current = false;
-      setBusy(false);
-    }
-  };
+      setError(undefined); setFailedToggle(null); cancelCreate();
+    } catch (err) { setError(formatRedactedError(err, t("加载最新智能体配置失败", "Failed to load the latest agent settings"))); }
+  });
 
-  const discardAll = () => {
-    const latest = latestRolesBlock.current;
-    setRoles(localizeRolePresets(latest.value, language));
-    setBaseRevision(latest.revision);
-    setBaseRoles(latest.value);
-    setConflict(false);
-    setError(undefined);
-    setFailedToggle(null);
-  };
-
-  const saveAll = async (e: FormEvent) => {
+  const saveAll = (e: FormEvent) => {
     e.preventDefault();
-    if (!dirty || savingRef.current || conflict) return;
-    if (enabledRoleCount === 0) {
-      setError(t("请至少保留 1 个已启用的智能体。", "Keep at least one agent enabled."));
-      return;
-    }
-    savingRef.current = true;
-    setBusy(true);
-    setFailedToggle(null);
-    setError(undefined);
-    try {
-      const res = await kuloRest.saveSettingsBlock("roles", baseRevision, roles);
-      if (res.settings.blocks.roles.revision >= latestRolesBlock.current.revision) {
-        latestRolesBlock.current = res.settings.blocks.roles;
-        setBaseRevision(res.settings.blocks.roles.revision);
-        setBaseRoles(res.settings.blocks.roles.value);
-        setRoles(localizeRolePresets(res.settings.blocks.roles.value, language));
-        onSettingsUpdated(res.settings);
-        setConflict(false);
-      }
-      toast.success(t("智能体配置已保存", "Agent settings saved"));
-    } catch (err) {
-      if (err instanceof KuloApiError && err.status === 409) {
-        setConflict(true);
-        setError(t("智能体配置已被其他会话修改，本地草稿已保留。", "Agent settings changed in another session. Your draft has been kept."));
-      } else {
-        setError(err instanceof Error ? err.message : t("保存智能体配置失败", "Failed to save agent settings"));
-      }
-    } finally {
-      savingRef.current = false;
-      setBusy(false);
-    }
+    if (!dirty || refs.saving || conflict) return;
+    if (enabledCount === 0) { setError(t("请至少保留 1 个已启用的智能体。", "Keep at least one agent enabled.")); return; }
+    void withLock(async () => {
+      setFailedToggle(null); setError(undefined);
+      try {
+        const res = await kuloRest.saveSettingsBlock("roles", baseRevision, roles);
+        applySaved(res.settings);
+        toast.success(t("智能体配置已保存", "Agent settings saved"));
+      } catch (err) { handleSaveErr(err); }
+    });
+  };
+
+  const confirmDialogProps = confirm?.kind === "delete" ? {
+    title: t("删除智能体？", "Delete agent?"),
+    description: t("删除「", "Delete “") + confirm.role.label + t("」及其未保存的编辑？", "” and discard its unsaved edits?"),
+    confirmLabel: t("删除智能体", "Delete agent"), status: "danger" as const,
+    onConfirm: () => {
+      const target = confirm.role; setConfirm(null);
+      if (roleEntries.length > 1) void persistMutation({ kind: "delete", id: target.id }).then((ok) => { if (ok && openRole === target.id) setOpenRole(null); });
+    },
+  } : confirm?.kind === "reset" ? {
+    title: t("恢复默认智能体配置？", "Restore default agent settings?"),
+    description: t("内置智能体将恢复默认配置与内置引擎，当前草稿将被替换。", "Built-in agents will return to default settings and the built-in engine, and current drafts will be replaced."),
+    confirmLabel: t("恢复默认", "Restore defaults"), status: "warning" as const,
+    onConfirm: () => {
+      setConfirm(null);
+      void persistMutation({ kind: "restore", language }).then((ok) => {
+        if (ok) { cancelCreate(); setOpenRole(null); toast.success(t("已恢复默认智能体配置", "Default agent settings restored")); }
+      });
+    },
+  } : {
+    title: t("放弃智能体草稿并加载最新配置？", "Discard agent drafts and load the latest settings?"),
+    description: t("当前未保存的智能体编辑和新建草稿将被替换。", "Unsaved agent edits and new-agent drafts will be replaced."),
+    confirmLabel: t("加载最新版本", "Load latest version"), status: "warning" as const,
+    onConfirm: () => { setConfirm(null); void reloadLatest(); },
   };
 
   return (
@@ -348,46 +232,23 @@ export function WorkersModule({
       <div inert={busy || undefined} className="flex min-w-0 flex-col gap-6">
         <SettingsSection
           title={t("智能体列表", "Agents")}
-          action={
+          action={(
             <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="ghost"
-                isDisabled={atDefaults || conflict}
-                isPending={activeMutation?.kind === "restore"}
-                onPress={() => setResetRequested(true)}
-              >
-                <KuloIcon name="refresh" size={15} />
-                {t("恢复默认", "Restore defaults")}
+              <Button size="sm" variant="ghost" isDisabled={atDefaults || conflict} isPending={activeMutation?.kind === "restore"} onPress={() => setConfirm({ kind: "reset" })}>
+                <KuloIcon name="refresh" size={15} />{t("恢复默认", "Restore defaults")}
               </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                isDisabled={creatingOpen}
-                onPress={() => setCreatingOpen(true)}
-              >
-                <KuloIcon name="add" size={16} />
-                {t("新建智能体", "New agent")}
+              <Button size="sm" variant="secondary" isDisabled={creatingOpen} onPress={() => setCreatingOpen(true)}>
+                <KuloIcon name="add" size={16} />{t("新建智能体", "New agent")}
               </Button>
             </div>
-          }
+          )}
         >
           {creatingOpen && (
-            <form
-              aria-label={t("新建智能体", "New agent")}
-              className="mb-2 flex flex-col gap-4 rounded-2xl bg-surface-secondary p-4"
-              onSubmit={(event) => { event.preventDefault(); void handleCreateRole(); }}
-            >
-              <AgentPresetFields
-                value={newRole}
-                onChange={(next) => { setNewRole(next); setCreateError(undefined); }}
-                groups={providerModelGroups}
-                defaultModel={modelBlock.value}
-                externalClients={externalClients}
-                envs={envs}
-                isCreating
-              />
-              {createError && <Alert status="danger"><Alert.Indicator /><Alert.Content className="text-sm">{createError}</Alert.Content></Alert>}
+            <form aria-label={t("新建智能体", "New agent")} className="mb-2 flex flex-col gap-4 rounded-2xl bg-surface-secondary p-4"
+              onSubmit={(ev) => { ev.preventDefault(); void handleCreateRole(); }}>
+              <AgentPresetFields value={newRole} onChange={(next) => { setNewRole(next); setCreateError(undefined); }}
+                groups={providerGroups} defaultModel={modelBlock.value} externalClients={externalClients} envs={envs} isCreating />
+              {createError && <StatusAlert status="danger">{createError}</StatusAlert>}
               <div className="flex items-center justify-end gap-2">
                 <Button type="button" size="sm" variant="tertiary" onPress={cancelCreate}>{t("取消", "Cancel")}</Button>
                 <Button type="submit" size="sm" variant="primary" isPending={activeMutation?.kind === "create"} isDisabled={conflict}>{t("添加智能体", "Add agent")}</Button>
@@ -396,163 +257,76 @@ export function WorkersModule({
           )}
 
           {providerError && (
-            <Alert status="warning" className="mb-4 rounded-2xl">
-              <Alert.Indicator />
-              <Alert.Content className="text-sm">{providerError}</Alert.Content>
-              <Button size="sm" variant="secondary" onPress={() => void refreshProviders()}>
-                {t("重试", "Retry")}
-              </Button>
-            </Alert>
+            <StatusAlert status="warning" className="mb-4 rounded-2xl"
+              action={<Button size="sm" variant="secondary" onPress={() => void refreshProviders()}>{t("重试", "Retry")}</Button>}>
+              {providerError}
+            </StatusAlert>
           )}
 
           <SettingsList label={t("智能体列表", "Agents")}>
             {roleEntries.map(([id, role]) => {
-              const expanded = openRole === id;
-              const savedRole = baseRoles[id] ?? role;
-              const enabled = savedRole.enabled !== false;
-              const disableSwitchOff = enabled && enabledRoleCount <= 1;
-              const clientId = roleExternalClientId(role);
-              const client = clientId ? externalClientsById.get(clientId) : undefined;
-              const isExternal = Boolean(client || role.external || role.externalClientId);
-              const device = isExternal ? envs.find((env) => env.id === (client?.envId ?? role.external?.envId)) : undefined;
-              const externalKind = client?.kind ?? role.external?.kind;
-              const reserved = externalKind === "dots" || externalKind === "muse";
-              const experimental = Boolean(client?.experimental || role.external?.experimental || externalKind === "grok-bot");
-              const externalVerified = Boolean(client?.verifiedAt ?? role.external?.verifiedAt);
-              const canEnableExternal = Boolean(externalVerified && externalKind && isSupportedExternalAgentKind(externalKind) && !reserved && !experimental);
-
-              const roleModelMeta = isExternal ? undefined : findRoleModelMeta(role.provider, role.modelId);
-              const displayModel = isExternal
-                ? role.modelId?.trim() || t("客户端默认", "Client default")
-                : role.modelId?.trim() || t("默认模型", "Default model");
-              const matchedExternalModel = isExternal
-                ? (client?.models.find((m) => m.id === role.modelId?.trim()) ?? (!role.modelId?.trim() ? client?.models.find((m) => m.isDefault) : undefined))
-                : undefined;
-              const externalEffortPolicy = isExternal
-                ? resolveExternalModelEffortPolicy(matchedExternalModel, externalKind, client?.models)
-                : undefined;
-              const displayEffort = isExternal
-                ? externalEffortPolicy?.showSelector
-                  ? externalEffortLabel(role.thinkingLevel ?? "auto", t)
-                  : ""
-                : effortLabel(role.thinkingLevel, roleModelMeta);
-              const matchedTier = isExternal && role.serviceTier?.trim()
-                ? (matchedExternalModel?.serviceTiers?.find((tier) => tier.id === role.serviceTier?.trim()) ?? role.serviceTier.trim())
-                : undefined;
-              const engineTarget = isExternal
-                ? client
-                  ? formatExternalClientTarget(client, envs)
-                  : role.external
-                    ? formatExternalClientTarget(role.external, envs)
-                    : undefined
-                : undefined;
-              const subtitle = [
-                engineTarget,
-                displayModel,
-                displayEffort,
-                matchedTier ? externalServiceTierLabel(matchedTier, t) : "",
-              ].filter(Boolean).join(" · ");
-              const displayLabel = role.label;
+              const enabled = (baseRoles[id] ?? role).enabled !== false;
+              const disableOff = enabled && enabledCount <= 1;
+              const cid = roleExternalClientId(role);
+              const client = cid ? externalById.get(cid) : undefined;
+              const isExt = Boolean(client || role.external || role.externalClientId);
+              const flags = externalClientFlags(client ?? role.external, envs);
+              const badges: Array<[boolean, string, "warning"?]> = [
+                [Boolean(role.readOnly), t("只读", "Read-only")],
+                [Boolean(role.allowSubagents), t("子智能体", "Subagents")],
+                [isExt && flags.reserved, t("待支持", "Reserved")],
+                [isExt && flags.experimental, t("实验", "Experimental"), "warning"],
+                [isExt && !flags.reserved && !flags.experimental && !flags.verified, t("待验证", "Unverified")],
+                [isExt && flags.offline, t("设备离线", "Device offline")],
+                [!enabled, t("已停用", "Disabled")],
+              ];
 
               return (
-                <Disclosure
-                  key={id}
-                  isExpanded={expanded}
-                  onExpandedChange={(next) => setOpenRole(next ? id : null)}
-                  className="flex min-w-0 flex-col"
-                >
-                  <div className="kulo-settings-list-row" ref={(element) => {
-                    if (element) toggleRowRefs.current.set(id, element);
-                    else toggleRowRefs.current.delete(id);
-                  }} aria-busy={activeMutation?.kind === "enabled" && activeMutation.id === id || undefined}>
-                    <RoleAvatar roleId={id} label={displayLabel} size="sm" quiet />
+                <Disclosure key={id} isExpanded={openRole === id} onExpandedChange={(n) => setOpenRole(n ? id : null)} className="flex min-w-0 flex-col">
+                  <div className="kulo-settings-list-row" ref={(el) => { if (el) refs.rows.set(id, el); else refs.rows.delete(id); }}
+                    aria-busy={activeMutation?.kind === "enabled" && activeMutation.id === id || undefined}>
+                    <RoleAvatar roleId={id} label={role.label} size="sm" quiet />
                     <Disclosure.Heading className="min-w-0 flex-1">
-                      <Disclosure.Trigger
-                        className="flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl py-1 text-left"
-                      >
+                      <Disclosure.Trigger className="flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl py-1 text-left">
                         <span className="min-w-0 flex-1">
                           <span className="flex flex-wrap items-center gap-1.5" title={role.whenToUse}>
-                            <strong className="kulo-item-title">
-                              {displayLabel}
-                            </strong>
-                            {role.readOnly && (
-                              <Chip size="sm" variant="soft">{t("只读", "Read-only")}</Chip>
-                            )}
-                            {role.allowSubagents && (
-                              <Chip size="sm" variant="soft">{t("子智能体", "Subagents")}</Chip>
-                            )}
-                            {isExternal && reserved && (
-                              <Chip size="sm" variant="soft">{t("待支持", "Reserved")}</Chip>
-                            )}
-                            {isExternal && experimental && (
-                              <Chip size="sm" variant="soft" color="warning">{t("实验", "Experimental")}</Chip>
-                            )}
-                            {isExternal && !reserved && !experimental && !externalVerified && (
-                              <Chip size="sm" variant="soft">{t("待验证", "Unverified")}</Chip>
-                            )}
-                            {isExternal && device?.online === false && (
-                              <Chip size="sm" variant="soft">{t("设备离线", "Device offline")}</Chip>
-                            )}
-                            {!enabled && (
-                              <Chip size="sm" variant="soft">{t("已停用", "Disabled")}</Chip>
-                            )}
+                            <strong className="kulo-item-title">{role.label}</strong>
+                            {badges.filter(([show]) => show).map(([, text, color]) => <Chip key={text} size="sm" variant="soft" color={color}>{text}</Chip>)}
                           </span>
                           <span className="kulo-item-description mt-0.5 block truncate">
-                            {subtitle}
+                            {buildRoleSubtitle(role, isExt, client, envs, providerGroups, modelBlock.value, t)}
                           </span>
                         </span>
                         <Disclosure.Indicator className="shrink-0 text-muted" />
                       </Disclosure.Trigger>
                     </Disclosure.Heading>
-                    {activeMutation?.kind === "enabled" && activeMutation.id === id && <Spinner size="sm" aria-label={t(`正在保存${displayLabel}启用状态`, `Saving ${displayLabel} status`)} />}
+                    {activeMutation?.kind === "enabled" && activeMutation.id === id && (
+                      <Spinner size="sm" aria-label={t(`正在保存${role.label}启用状态`, `Saving ${role.label} status`)} />
+                    )}
                     <Switch
-                      aria-label={t("启用", "Enable ") + displayLabel}
-                      isSelected={enabled}
-                      isDisabled={busy || conflict || disableSwitchOff || (!enabled && isExternal && !canEnableExternal)}
+                      aria-label={t("启用", "Enable ") + role.label} isSelected={enabled}
+                      isDisabled={busy || conflict || disableOff || (!enabled && isExt && !flags.ready)}
                       onChange={(next) => { if (next !== enabled) void persistMutation({ kind: "enabled", id, enabled: next }); }}
                     >
-                      <Switch.Content>
-                        <Switch.Control><Switch.Thumb /></Switch.Control>
-                      </Switch.Content>
+                      <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
                     </Switch>
                     <Dropdown>
-                      <Button
-                        isIconOnly
-                        size="sm"
-                        variant="ghost"
-                        aria-label={displayLabel + t("智能体操作", " agent actions")}
-                      >
+                      <Button isIconOnly size="sm" variant="ghost" aria-label={role.label + t("智能体操作", " agent actions")}>
                         <KuloIcon name="more-vert" size={18} />
                       </Button>
                       <Dropdown.Popover placement="bottom end">
-                        <Dropdown.Menu
-                          aria-label={displayLabel + t("智能体操作", " agent actions")}
-                          onAction={(key) => {
-                            if (key === "delete") setDeleteRoleTarget(role);
-                          }}
-                        >
-                          <Dropdown.Item
-                            id="delete"
-                            textValue={t("删除智能体", "Delete agent")}
-                            isDisabled={conflict || totalRoleCount <= 1 || disableSwitchOff}
-                          >
+                        <Dropdown.Menu aria-label={role.label + t("智能体操作", " agent actions")} onAction={(k) => { if (k === "delete") setConfirm({ kind: "delete", role }); }}>
+                          <Dropdown.Item id="delete" textValue={t("删除智能体", "Delete agent")} isDisabled={conflict || roleEntries.length <= 1 || disableOff}>
                             <Label>{t("删除智能体", "Delete agent")}</Label>
                           </Dropdown.Item>
                         </Dropdown.Menu>
                       </Dropdown.Popover>
                     </Dropdown>
                   </div>
-
                   <Disclosure.Content>
                     <Disclosure.Body className="kulo-list-editor">
-                      <AgentPresetFields
-                        value={role}
-                        onChange={(next) => setRoles((previous) => ({ ...previous, [id]: next }))}
-                        groups={providerModelGroups}
-                        defaultModel={modelBlock.value}
-                        externalClients={externalClients}
-                        envs={envs}
-                      />
+                      <AgentPresetFields value={role} onChange={(next) => setRoles((prev) => ({ ...prev, [id]: next }))}
+                        groups={providerGroups} defaultModel={modelBlock.value} externalClients={externalClients} envs={envs} />
                     </Disclosure.Body>
                   </Disclosure.Content>
                 </Disclosure>
@@ -561,65 +335,36 @@ export function WorkersModule({
           </SettingsList>
         </SettingsSection>
 
-        <form className="kulo-form-stack" aria-label={t("智能体配置", "Agent settings")} onSubmit={(event) => void saveAll(event)}>
+        <form className="kulo-form-stack" aria-label={t("智能体配置", "Agent settings")} onSubmit={saveAll}>
           {conflict && (
-            <Alert status="warning" className="flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3">
-              <div className="flex items-center gap-2">
-                <Alert.Indicator />
-                <Alert.Content className="text-sm">
-                  {error ?? t("智能体配置已更新，当前草稿已保留。", "Agent settings have changed. Your draft has been kept.")}
-                </Alert.Content>
-              </div>
-              <Button size="sm" variant="secondary" onPress={() => { if (pageDirty) setReloadRequested(true); else void reloadLatest(); }}>
-                {t("加载最新版本", "Load latest version")}
-              </Button>
-            </Alert>
+            <StatusAlert status="warning" className="rounded-2xl p-3"
+              action={(
+                <Button size="sm" variant="secondary" onPress={() => { if (pageDirty) setConfirm({ kind: "reload" }); else void reloadLatest(); }}>
+                  {t("加载最新版本", "Load latest version")}
+                </Button>
+              )}>
+              {error ?? t("智能体配置已更新，当前草稿已保留。", "Agent settings have changed. Your draft has been kept.")}
+            </StatusAlert>
           )}
-
           {error && !conflict && (
-            <Alert status="danger" className="rounded-2xl p-3">
-              <Alert.Indicator />
-              <Alert.Content className="text-sm">{error}</Alert.Content>
-              {failedToggle && <Button type="button" size="sm" variant="secondary" isDisabled={busy} onPress={() => void persistMutation({ kind: "enabled", ...failedToggle })}>{t("重试", "Retry")}</Button>}
-            </Alert>
+            <StatusAlert status="danger" className="rounded-2xl p-3"
+              action={failedToggle ? (
+                <Button type="button" size="sm" variant="secondary" isDisabled={busy} onPress={() => void persistMutation({ kind: "enabled", ...failedToggle })}>
+                  {t("重试", "Retry")}
+                </Button>
+              ) : undefined}>
+              {error}
+            </StatusAlert>
           )}
-
           <SettingsSaveBar
-            dirty={dirty}
-            busy={busy}
-            saving={busy && !activeMutation}
-            disabled={conflict}
-            scopeLabel={t("智能体配置", "Agent settings")}
-            stateLabel={t("智能体配置未保存", "Agent settings not saved")}
+            dirty={dirty} busy={busy} saving={busy && !activeMutation} disabled={conflict}
+            scopeLabel={t("智能体配置", "Agent settings")} stateLabel={t("智能体配置未保存", "Agent settings not saved")}
             saveLabel={t("保存智能体配置", "Save agent settings")}
-            onDiscard={discardAll}
+            onDiscard={() => { syncBlock(refs.latestBlock); setError(undefined); setFailedToggle(null); }}
           />
         </form>
       </div>
-
-      <ConfirmDialog
-        open={Boolean(deleteRoleTarget)}
-        title={t("删除智能体？", "Delete agent?")}
-        description={
-          deleteRoleTarget
-            ? t("删除「", "Delete “") + deleteRoleTarget.label + t("」及其未保存的编辑？", "” and discard its unsaved edits?")
-            : undefined
-        }
-        confirmLabel={t("删除智能体", "Delete agent")}
-        status="danger"
-        onCancel={() => setDeleteRoleTarget(null)}
-        onConfirm={() => {
-          if (deleteRoleTarget) { const target = deleteRoleTarget; setDeleteRoleTarget(null); void confirmDeleteRole(target); }
-        }}
-      />
-      <ConfirmDialog open={resetRequested} title={t("恢复默认智能体配置？", "Restore default agent settings?")}
-        description={t("内置智能体将恢复默认配置与内置引擎，当前草稿将被替换。", "Built-in agents will return to default settings and the built-in engine, and current drafts will be replaced.")}
-        confirmLabel={t("恢复默认", "Restore defaults")} status="warning" onCancel={() => setResetRequested(false)}
-        onConfirm={() => { setResetRequested(false); void handleResetDefaults(); }} />
-      <ConfirmDialog open={reloadRequested} title={t("放弃智能体草稿并加载最新配置？", "Discard agent drafts and load the latest settings?")}
-        description={t("当前未保存的智能体编辑和新建草稿将被替换。", "Unsaved agent edits and new-agent drafts will be replaced.")}
-        confirmLabel={t("加载最新版本", "Load latest version")} status="warning" onCancel={() => setReloadRequested(false)}
-        onConfirm={() => { setReloadRequested(false); void reloadLatest(); }} />
+      <ConfirmDialog open={Boolean(confirm)} {...confirmDialogProps} onCancel={() => setConfirm(null)} />
     </div>
   );
 }
