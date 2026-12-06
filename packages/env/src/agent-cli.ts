@@ -4,139 +4,94 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 export interface AgentCliInvocation {
-  tool: "agent-browser" | "agent-desktop";
-  args: readonly string[];
-  cwd: string;
-  input?: string;
-  signal?: AbortSignal;
-  timeoutMs?: number;
-  env?: NodeJS.ProcessEnv;
+  tool: "agent-browser" | "agent-desktop"; args: readonly string[]; cwd: string;
+  input?: string; signal?: AbortSignal; timeoutMs?: number; env?: NodeJS.ProcessEnv;
 }
-
 export type AgentCliRunner = (invocation: AgentCliInvocation) => Promise<unknown>;
-
 export class AgentCliError extends Error {
   constructor(readonly code: string, message: string) { super(message); this.name = "AgentCliError"; }
 }
 
-const MAX_OUTPUT = 1024 * 1024;
-const require = createRequire(import.meta.url);
+const MAX_OUTPUT = 1024 * 1024, require = createRequire(import.meta.url);
+const cliErr = (code: string, msg: string) => new AgentCliError(code, msg);
 
-function command(invocation: AgentCliInvocation): { executable: string; args: string[] } {
-  const variable = invocation.tool === "agent-browser" ? "KULO_AGENT_BROWSER_PATH" : "KULO_AGENT_DESKTOP_PATH";
-  const override = invocation.env?.[variable] ?? process.env[variable];
+function resolveCliCommand(inv: AgentCliInvocation): { executable: string; args: string[] } {
+  const envVar = inv.tool === "agent-browser" ? "KULO_AGENT_BROWSER_PATH" : "KULO_AGENT_DESKTOP_PATH";
+  const override = inv.env?.[envVar] ?? process.env[envVar];
   let executable: string;
   if (override) {
-    if (!path.isAbsolute(override)) throw new AgentCliError("CLI_CONFIGURATION", `${variable} must be an absolute executable path`);
+    if (!path.isAbsolute(override)) throw cliErr("CLI_CONFIGURATION", `${envVar} must be an absolute executable path`);
     executable = override;
   } else {
     let manifest: string;
-    try { manifest = require.resolve(`${invocation.tool}/package.json`); }
-    catch { throw new AgentCliError("CLI_NOT_INSTALLED", `${invocation.tool} is not installed on this Env`); }
-    const packageDirectory = path.dirname(manifest);
-    const metadata = JSON.parse(fs.readFileSync(manifest, "utf8")) as { bin?: string | Record<string, string> };
-    const entry = typeof metadata.bin === "string" ? metadata.bin : metadata.bin?.[invocation.tool];
-    if (!entry) throw new AgentCliError("CLI_CONFIGURATION", `${invocation.tool} has no executable entry`);
-    executable = path.resolve(packageDirectory, entry);
-    const relative = path.relative(packageDirectory, executable);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new AgentCliError("CLI_CONFIGURATION", `${invocation.tool} has an invalid executable entry`);
+    try { manifest = require.resolve(`${inv.tool}/package.json`); }
+    catch { throw cliErr("CLI_NOT_INSTALLED", `${inv.tool} is not installed on this Env`); }
+    const pkgDir = path.dirname(manifest);
+    const meta = JSON.parse(fs.readFileSync(manifest, "utf8")) as { bin?: string | Record<string, string> };
+    const entry = typeof meta.bin === "string" ? meta.bin : meta.bin?.[inv.tool];
+    if (!entry) throw cliErr("CLI_CONFIGURATION", `${inv.tool} has no executable entry`);
+    executable = path.resolve(pkgDir, entry);
+    const rel = path.relative(pkgDir, executable);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) throw cliErr("CLI_CONFIGURATION", `${inv.tool} has an invalid executable entry`);
   }
   let header: string;
   try {
-    const descriptor = fs.openSync(executable, "r");
-    try {
-      const bytes = Buffer.alloc(128);
-      const length = fs.readSync(descriptor, bytes, 0, bytes.length, 0);
-      header = bytes.subarray(0, length).toString("utf8");
-    } finally { fs.closeSync(descriptor); }
-  } catch { throw new AgentCliError("CLI_NOT_INSTALLED", `${invocation.tool} executable is unavailable on this Env`); }
-  // npm installs may keep a Node launcher or link the entry directly to a native binary.
-  const nodeLauncher = /^#![^\n]*\bnode(?:\s|$)/.test(header) || !header.startsWith("MZ") && /\.(?:c?js|mjs)$/.test(executable) && !header.includes("\0");
-  return nodeLauncher
-    ? { executable: process.execPath, args: [executable, ...invocation.args] }
-    : { executable, args: [...invocation.args] };
+    const fd = fs.openSync(executable, "r");
+    try { const buf = Buffer.alloc(128); header = buf.subarray(0, fs.readSync(fd, buf, 0, 128, 0)).toString("utf8"); }
+    finally { fs.closeSync(fd); }
+  } catch { throw cliErr("CLI_NOT_INSTALLED", `${inv.tool} executable is unavailable on this Env`); }
+  const isNode = /^#![^\n]*\bnode(?:\s|$)/.test(header) || (!header.startsWith("MZ") && /\.(?:c?js|mjs)$/.test(executable) && !header.includes("\0"));
+  return isNode ? { executable: process.execPath, args: [executable, ...inv.args] } : { executable, args: [...inv.args] };
 }
 
-function kill(child: ChildProcess): void {
+function killCli(child: ChildProcess): void {
   if (!child.pid) return;
   if (process.platform === "win32") {
     const root = process.env.SystemRoot ?? process.env.windir;
-    const taskkill = root ? path.join(root, "System32", "taskkill.exe") : "taskkill.exe";
-    const killer = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], { shell: false, windowsHide: true, stdio: "ignore" });
-    killer.on("error", () => { child.kill(); });
-  } else {
-    try { process.kill(-child.pid, "SIGKILL"); }
-    catch { child.kill("SIGKILL"); }
-  }
+    spawn(root ? path.join(root, "System32", "taskkill.exe") : "taskkill.exe", ["/pid", String(child.pid), "/T", "/F"], {
+      shell: false, windowsHide: true, stdio: "ignore",
+    }).on("error", () => child.kill());
+  } else { try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } }
 }
 
-export async function runAgentCli(invocation: AgentCliInvocation): Promise<unknown> {
-  if (invocation.signal?.aborted) throw new AgentCliError("CLI_ABORTED", `${invocation.tool} operation was cancelled`);
-  if (!Number.isSafeInteger(invocation.timeoutMs ?? 30_000) || (invocation.timeoutMs ?? 30_000) < 1 || (invocation.timeoutMs ?? 30_000) > 180_000) {
-    throw new AgentCliError("CLI_CONFIGURATION", "Invalid native tool timeout");
-  }
-  const selected = command(invocation);
+export async function runAgentCli(inv: AgentCliInvocation): Promise<unknown> {
+  if (inv.signal?.aborted) throw cliErr("CLI_ABORTED", `${inv.tool} operation was cancelled`);
+  const timeoutMs = inv.timeoutMs ?? 30_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 180_000) throw cliErr("CLI_CONFIGURATION", "Invalid native tool timeout");
+  const { executable, args } = resolveCliCommand(inv);
   return new Promise((resolve, reject) => {
-    const child = spawn(selected.executable, selected.args, {
-      cwd: invocation.cwd,
-      env: invocation.env ?? process.env,
-      shell: false,
-      detached: process.platform !== "win32",
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
+    const child = spawn(executable, args, {
+      cwd: inv.cwd, env: inv.env ?? process.env, shell: false, detached: process.platform !== "win32", windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
     });
     const chunks: Buffer[] = [];
-    let outputBytes = 0;
-    let errorBytes = 0;
-    let settled = false;
-    let failure: AgentCliError | undefined;
-    let forcedFinish: NodeJS.Timeout | undefined;
+    let outBytes = 0, errBytes = 0, settled = false, failure: AgentCliError | undefined, forced: NodeJS.Timeout | undefined;
     const finish = (error?: AgentCliError, value?: unknown) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (forcedFinish) clearTimeout(forcedFinish);
-      invocation.signal?.removeEventListener("abort", abort);
+      settled = true; clearTimeout(timer); if (forced) clearTimeout(forced); inv.signal?.removeEventListener("abort", abort);
       if (error) reject(error); else resolve(value);
     };
-    const stop = (error: AgentCliError) => {
-      if (settled || failure) return;
-      failure = error;
-      kill(child);
-      forcedFinish = setTimeout(() => finish(error), 1000);
-      forcedFinish.unref();
-    };
-    const abort = () => stop(new AgentCliError("CLI_ABORTED", `${invocation.tool} operation was cancelled; observe before retrying`));
-    const timer = setTimeout(() => stop(new AgentCliError("CLI_TIMEOUT", `${invocation.tool} did not confirm the operation; observe before retrying`)), invocation.timeoutMs ?? 30_000);
-    timer.unref();
-    invocation.signal?.addEventListener("abort", abort, { once: true });
-    if (invocation.signal?.aborted) abort();
-    child.stdout.on("data", (chunk: Buffer) => {
-      outputBytes += chunk.length;
-      if (outputBytes > MAX_OUTPUT) stop(new AgentCliError("CLI_OUTPUT_LIMIT", `${invocation.tool} output exceeds its limit`));
-      else chunks.push(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      errorBytes += chunk.length;
-      if (errorBytes > MAX_OUTPUT) stop(new AgentCliError("CLI_OUTPUT_LIMIT", `${invocation.tool} diagnostic output exceeds its limit`));
-    });
-    child.on("error", (error: NodeJS.ErrnoException) => {
-      finish(new AgentCliError(error.code === "ENOENT" ? "CLI_NOT_INSTALLED" : "CLI_START_FAILED", `${invocation.tool} could not start on this Env`));
-    });
-    child.stdin.on("error", () => { /* A native error may close stdin before its JSON error is written. */ });
+    const stop = (e: AgentCliError) => { if (!settled && !failure) { failure = e; killCli(child); forced = setTimeout(() => finish(e), 1000).unref(); } };
+    const abort = () => stop(cliErr("CLI_ABORTED", `${inv.tool} operation was cancelled; observe before retrying`));
+    const timer = setTimeout(() => stop(cliErr("CLI_TIMEOUT", `${inv.tool} did not confirm the operation; observe before retrying`)), timeoutMs).unref();
+    inv.signal?.addEventListener("abort", abort, { once: true });
+    if (inv.signal?.aborted) abort();
+    child.stdout.on("data", (c: Buffer) => { if ((outBytes += c.length) > MAX_OUTPUT) stop(cliErr("CLI_OUTPUT_LIMIT", `${inv.tool} output exceeds its limit`)); else chunks.push(c); });
+    child.stderr.on("data", (c: Buffer) => { if ((errBytes += c.length) > MAX_OUTPUT) stop(cliErr("CLI_OUTPUT_LIMIT", `${inv.tool} diagnostic output exceeds its limit`)); });
+    child.on("error", (e: NodeJS.ErrnoException) => finish(cliErr(e.code === "ENOENT" ? "CLI_NOT_INSTALLED" : "CLI_START_FAILED", `${inv.tool} could not start on this Env`)));
+    child.stdin.on("error", () => {});
     child.on("close", (code) => {
       if (failure) { finish(failure); return; }
       let value: unknown;
       try { value = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-      catch { finish(new AgentCliError("CLI_INVALID_OUTPUT", `${invocation.tool} returned no valid JSON response`)); return; }
+      catch { finish(cliErr("CLI_INVALID_OUTPUT", `${inv.tool} returned no valid JSON response`)); return; }
       if (code !== 0) {
-        const structuredFailure = Array.isArray(value)
-          ? value.some((row) => row && typeof row === "object" && (row as { success?: unknown }).success === false)
+        const structured = Array.isArray(value)
+          ? value.some((r) => r && typeof r === "object" && (r as { success?: unknown }).success === false)
           : value && typeof value === "object" && ((value as { success?: unknown }).success === false || (value as { ok?: unknown }).ok === false);
-        if (!structuredFailure) { finish(new AgentCliError("CLI_FAILED", `${invocation.tool} did not complete the operation`)); return; }
+        if (!structured) { finish(cliErr("CLI_FAILED", `${inv.tool} did not complete the operation`)); return; }
       }
       finish(undefined, value);
     });
-    child.stdin.end(invocation.input ?? "");
+    child.stdin.end(inv.input ?? "");
   });
 }

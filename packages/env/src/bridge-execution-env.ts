@@ -1,286 +1,155 @@
 import path from "node:path";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { Connection, RemoteExecutionEnv } from "@earendil-works/pi-env";
+import * as P from "@kulo/protocol";
+import { prepareLocalWorkerSandbox } from "./agent-stream-spawn.js";
 import {
-  hasTrustedHostExecutionCapability,
-  isWorkerEnvReady,
-  resolveEffectiveExecutionMode,
-  type ComputerUseRequest,
-  type EnvNodeDescriptor,
-  type ExecutionTrustMode,
-  type HostActionRequest,
-} from "@kulo/protocol";
-import { assertReadOnlyWorkspaceExists } from "./agent-stream-spawn.js";
-import {
-  canonicalExecutionPath,
-  createWorkerSandbox,
-  type WorkerExecutionOptions,
-  type WorkerNetworkPolicy,
-  type WorkerSandbox,
+  canonicalExecutionPath, createWorkerSandbox,
+  type WorkerExecutionOptions, type WorkerNetworkPolicy, type WorkerSandbox,
 } from "./isolation.js";
 import type { ProjectDirectoryRegistry } from "./project-directories.js";
+import { errMsg, omitUndefined } from "./rpc-channel.js";
 import type { StagedWorkspaceService } from "./staged-workspace-service.js";
-import {
-  createTrustedWorkerSession,
-  TrustedLocalExecutionEnv,
-} from "./trusted-execution.js";
-import { cleanupRecordedExecutions, hasOrphanedExecution } from "./worker-supervisor.js";
+import { TrustedLocalExecutionEnv } from "./trusted-execution.js";
+import { cleanupRecordedExecutions } from "./worker-supervisor.js";
 
 export interface WorkerConnectionEntry {
-  envId: string;
-  cwd: string;
-  scratchDir?: string;
-  projectId?: string;
-  executionMode: ExecutionTrustMode;
-  executionKey?: string;
-  isOrchestrator?: boolean;
-  connection: Connection;
-  sandbox?: WorkerSandbox;
-  cleaning?: boolean;
-  retired?: boolean;
+  envId: string; cwd: string; scratchDir?: string; projectId?: string; executionMode: P.ExecutionTrustMode;
+  executionKey?: string; isOrchestrator?: boolean; connection: Connection; sandbox?: WorkerSandbox; cleaning?: boolean; retired?: boolean;
 }
 
 export interface BridgeExecutionContext {
-  closed: boolean;
-  localEnvId: string;
-  localDescriptor?: EnvNodeDescriptor;
-  localConnection: Connection | null;
-  localProjects: ProjectDirectoryRegistry | null;
-  localStagedWorkspaces: StagedWorkspaceService | null;
-  bridgePort: number;
-  bridgeSecret: string;
-  stdioRelayPath: string;
-  workerEnvIds?: readonly string[];
-  workerNetwork?: WorkerNetworkPolicy;
-  deviceTokens: ReadonlyMap<string, string>;
-  revokedProjects: ReadonlySet<string>;
-  workerConnections: Map<string, WorkerConnectionEntry>;
-  retiredWorkerConnections: Set<WorkerConnectionEntry>;
-  cleanupTasks: Set<Promise<boolean>>;
-  executionTrustMode: ExecutionTrustMode;
-  isLocalEnv: (envId: string) => boolean;
-  assertPiEnv: (envId: string) => void;
-  getEnvDescriptor: (envId: string) => EnvNodeDescriptor | undefined;
-  hasWsPeer: (envId: string) => boolean;
-  getWsPeerDescriptor: (envId: string) => EnvNodeDescriptor | undefined;
-  getWsPeerConnection: (envId: string, mode: ExecutionTrustMode) => Connection | null;
-  getSshPeerConnection: (envId: string) => Connection | null;
-  getSandboxProtectedPaths: () => string[];
-  getCoreProtectedPaths: () => string[];
-  getBlockedEnvNames: () => Iterable<string>;
+  closed: boolean; localEnvId: string; localDescriptor?: P.EnvNodeDescriptor; localConnection: Connection | null;
+  localProjects: ProjectDirectoryRegistry | null; localStagedWorkspaces: StagedWorkspaceService | null;
+  bridgePort: number; bridgeSecret: string; stdioRelayPath: string; workerEnvIds?: readonly string[];
+  workerNetwork?: WorkerNetworkPolicy; deviceTokens: ReadonlyMap<string, string>; revokedProjects: ReadonlySet<string>;
+  workerConnections: Map<string, WorkerConnectionEntry>; retiredWorkerConnections: Set<WorkerConnectionEntry>;
+  cleanupTasks: Set<Promise<boolean>>; executionTrustMode: P.ExecutionTrustMode;
+  isLocalEnv: (envId: string) => boolean; assertPiEnv: (envId: string) => void;
+  getEnvDescriptor: (envId: string) => P.EnvNodeDescriptor | undefined; hasWsPeer: (envId: string) => boolean;
+  getWsPeerDescriptor: (envId: string) => P.EnvNodeDescriptor | undefined;
+  getWsPeerConnection: (envId: string, mode: P.ExecutionTrustMode) => Connection | null;
+  getSshPeerConnection?: (envId: string) => Connection | null;
+  getSandboxProtectedPaths: () => string[]; getCoreProtectedPaths: () => string[]; getBlockedEnvNames: () => Iterable<string>;
   abortRemoteStreams: (envId: string, cwd: string, scratchDir?: string, executionKey?: string) => boolean;
   requestRemoteCleanup: (envId: string, cwd: string, scratchDir?: string, executionKey?: string) => Promise<{ cleanupPending: boolean }>;
 }
 
-/**
- * Strip `executionMode` before sending to older Peers without `trusted-host-v1` capability
- * so strict schema allowlists on legacy Peers never reject requests during rolling upgrades.
- */
-export function scopeHostActionForTarget(
-  request: HostActionRequest,
-  targetMode: ExecutionTrustMode,
-  targetCapabilities: readonly string[],
-  isLocal: boolean,
-): HostActionRequest {
-  const mode = request.executionMode ?? targetMode;
-  if (isLocal || hasTrustedHostExecutionCapability(targetCapabilities)) {
-    return { ...request, executionMode: mode };
-  }
-  const { executionMode: _stripped, ...legacy } = request;
-  return legacy as HostActionRequest;
-}
+const shellFor = (p: string) => (p === "win32" ? "powershell.exe" : "/bin/bash");
+const isApproved = (ctx: BridgeExecutionContext, envId: string) =>
+  Boolean(ctx.workerEnvIds?.includes(envId) || ctx.deviceTokens.has(envId));
+const makeRelayConn = (ctx: BridgeExecutionContext, envId: string, scope: Record<string, unknown>) =>
+  new Connection({
+    command: [
+      process.execPath, ctx.stdioRelayPath, String(ctx.bridgePort),
+      envId, ctx.bridgeSecret, JSON.stringify(omitUndefined(scope)),
+    ],
+  });
 
-export function scopeComputerUseForTarget(
-  request: ComputerUseRequest,
-  targetMode: ExecutionTrustMode,
-  targetCapabilities: readonly string[],
-  isLocal: boolean,
-): ComputerUseRequest {
-  const mode = request.executionMode ?? targetMode;
-  if (isLocal || hasTrustedHostExecutionCapability(targetCapabilities)) {
-    return { ...request, executionMode: mode };
-  }
-  const { executionMode: _stripped, ...legacy } = request;
-  return legacy as ComputerUseRequest;
+function scopeForTarget<T extends { executionMode?: P.ExecutionTrustMode }>(
+  req: T, mode: P.ExecutionTrustMode, caps: readonly string[], isLocal: boolean,
+): T {
+  if (isLocal || P.hasTrustedHostExecutionCapability(caps)) return { ...req, executionMode: req.executionMode ?? mode };
+  const { executionMode: _s, ...legacy } = req;
+  return legacy as T;
 }
+export const scopeHostActionForTarget: (
+  req: P.HostActionRequest, mode: P.ExecutionTrustMode, caps: readonly string[], isLocal: boolean,
+) => P.HostActionRequest = scopeForTarget;
+export const scopeComputerUseForTarget: (
+  req: P.ComputerUseRequest, mode: P.ExecutionTrustMode, caps: readonly string[], isLocal: boolean,
+) => P.ComputerUseRequest = scopeForTarget;
 
 export function pickBridgeDefaultWorkerEnvId(ctx: BridgeExecutionContext): string {
   if (ctx.closed) throw new Error("Env manager is closed");
-  const trustMode = ctx.executionTrustMode;
-  if (ctx.localDescriptor?.online && isWorkerEnvReady(ctx.localDescriptor, trustMode, { isLocal: true })) {
-    return ctx.localEnvId;
+  const mode = ctx.executionTrustMode;
+  if (ctx.localDescriptor?.online && P.isWorkerEnvReady(ctx.localDescriptor, mode, { isLocal: true })) return ctx.localEnvId;
+  for (const envId of [...(ctx.workerEnvIds ?? []), ...ctx.deviceTokens.keys()]) {
+    const desc = ctx.getEnvDescriptor(envId);
+    if (desc?.online && P.isWorkerEnvReady(desc, mode, { isLocal: false })) return envId;
   }
-  for (const envId of ctx.workerEnvIds ?? []) {
-    const descriptor = ctx.getEnvDescriptor(envId);
-    if (descriptor?.online && isWorkerEnvReady(descriptor, trustMode, { isLocal: false })) {
-      return envId;
-    }
-  }
-  for (const envId of ctx.deviceTokens.keys()) {
-    const descriptor = ctx.getEnvDescriptor(envId);
-    if (descriptor?.online && isWorkerEnvReady(descriptor, trustMode, { isLocal: false })) {
-      return envId;
-    }
-  }
-  throw new Error(
-    trustMode === "trusted"
-      ? "No ready Worker Env is available. Register an online local or trusted-host-v1 Env before starting a Worker."
-      : "No isolated Worker Env is available. Register an approved sandboxed Env before starting a Worker.",
-  );
+  throw new Error(mode === "trusted"
+    ? "No ready Worker Env is available. Register an online local or trusted-host-v1 Env before starting a Worker."
+    : "No isolated Worker Env is available. Register an approved sandboxed Env before starting a Worker.");
 }
 
-function scheduleEntryCleanup(
-  entry: WorkerConnectionEntry,
-  cleanupTasks: Set<Promise<boolean>>,
-  onClean?: () => void,
-): void {
-  entry.cleaning = true;
-  entry.connection.close();
-  if (entry.sandbox) {
-    const cleanup = entry.sandbox.cleanup().then((pending) => {
-      if (!pending) onClean?.();
-      return pending;
-    });
-    cleanupTasks.add(cleanup);
-    void cleanup
-      .finally(() => cleanupTasks.delete(cleanup))
-      .catch((error: unknown) =>
-        console.error("[KuloEnv:cleanup]", error instanceof Error ? error.message : "Worker cleanup failed"),
-      );
-  } else {
-    onClean?.();
-  }
+async function cleanupEntry(e: WorkerConnectionEntry, remove: () => void): Promise<boolean> {
+  e.cleaning = true; e.connection.close();
+  if (!e.sandbox) { remove(); return false; }
+  const pending = await e.sandbox.cleanup();
+  if (!pending) remove();
+  return pending;
 }
 
-/**
- * Non-destructive retirement for hot-switching executionTrustMode:
- * live Workers move into `retiredWorkerConnections` so they finish cleanly and are never overwritten
- * or leaked when a cacheKey is reused; cached orchestrator sandbox connections are closed & cleaned immediately.
- */
+function scheduleCleanup(e: WorkerConnectionEntry, tasks: Set<Promise<boolean>>, remove: () => void): void {
+  const task = cleanupEntry(e, remove);
+  tasks.add(task);
+  void task.finally(() => tasks.delete(task)).catch((err: unknown) => console.error("[KuloEnv:cleanup]", errMsg(err, "Worker cleanup failed")));
+}
+
 export function retireIdleWorkerConnections(
-  workerConnections: Map<string, WorkerConnectionEntry>,
-  retiredWorkerConnections: Set<WorkerConnectionEntry>,
-  cleanupTasks: Set<Promise<boolean>>,
+  active: Map<string, WorkerConnectionEntry>, retired: Set<WorkerConnectionEntry>, tasks: Set<Promise<boolean>>,
 ): void {
-  for (const [key, entry] of [...workerConnections]) {
-    workerConnections.delete(key);
-    if (entry.isOrchestrator) {
-      retiredWorkerConnections.add(entry);
-      scheduleEntryCleanup(entry, cleanupTasks, () => {
-        retiredWorkerConnections.delete(entry);
-      });
-    } else {
-      entry.retired = true;
-      retiredWorkerConnections.add(entry);
-    }
+  for (const [k, e] of [...active]) {
+    active.delete(k); retired.add(e);
+    if (e.isOrchestrator) scheduleCleanup(e, tasks, () => retired.delete(e));
+    else e.retired = true;
   }
 }
 
 export function invalidateAllWorkerConnections(
-  workerConnections: Map<string, WorkerConnectionEntry>,
-  cleanupTasks: Set<Promise<boolean>>,
-  predicate?: (entry: WorkerConnectionEntry) => boolean,
-  retiredWorkerConnections?: Set<WorkerConnectionEntry>,
+  active: Map<string, WorkerConnectionEntry>, tasks: Set<Promise<boolean>>,
+  pred?: (e: WorkerConnectionEntry) => boolean, retired?: Set<WorkerConnectionEntry>,
 ): void {
-  for (const [key, entry] of [...workerConnections]) {
-    if (predicate && !predicate(entry)) continue;
-    scheduleEntryCleanup(entry, cleanupTasks, () => {
-      if (workerConnections.get(key) === entry) workerConnections.delete(key);
-    });
-  }
-  if (retiredWorkerConnections) {
-    for (const entry of [...retiredWorkerConnections]) {
-      if (predicate && !predicate(entry)) continue;
-      scheduleEntryCleanup(entry, cleanupTasks, () => {
-        retiredWorkerConnections.delete(entry);
-      });
-    }
-  }
+  for (const [k, e] of [...active]) if (!pred || pred(e)) scheduleCleanup(e, tasks, () => { if (active.get(k) === e) active.delete(k); });
+  for (const e of [...(retired ?? [])]) if (!pred || pred(e)) scheduleCleanup(e, tasks, () => retired!.delete(e));
 }
 
 export async function releaseBridgeWorkerEnv(
-  ctx: BridgeExecutionContext,
-  envId: string,
-  cwd: string,
-  options?: { scratchDir?: string; executionMode?: ExecutionTrustMode; executionKey?: string },
+  ctx: BridgeExecutionContext, envId: string, cwd: string,
+  options?: { scratchDir?: string; executionMode?: P.ExecutionTrustMode; executionKey?: string },
 ): Promise<{ cleanupPending: boolean }> {
   ctx.assertPiEnv(envId);
-  const workspaceDir = ctx.isLocalEnv(envId) ? canonicalExecutionPath(cwd) : cwd;
-  const scratchDir =
-    ctx.isLocalEnv(envId) && options?.scratchDir
-      ? canonicalExecutionPath(options.scratchDir)
-      : options?.scratchDir;
-  const matchesEntry = (entry: WorkerConnectionEntry): boolean => {
-    if (entry.envId !== envId || entry.cwd !== workspaceDir) return false;
-    if (options && "scratchDir" in options && entry.scratchDir !== scratchDir) return false;
-    if (options?.executionMode && entry.executionMode !== options.executionMode) return false;
-    if (options?.executionKey && entry.executionKey !== options.executionKey) return false;
-    return true;
-  };
-  const activeMatches = [...ctx.workerConnections].filter(([, entry]) => matchesEntry(entry));
-  const retiredMatches = [...ctx.retiredWorkerConnections].filter((entry) => matchesEntry(entry));
-  const matchedSet = new Set<WorkerConnectionEntry>([
-    ...activeMatches.map(([, entry]) => entry),
-    ...retiredMatches,
+  const { workerConnections: active, retiredWorkerConnections: retired } = ctx;
+  const isLocal = ctx.isLocalEnv(envId), workspaceDir = isLocal ? canonicalExecutionPath(cwd) : cwd;
+  const scratchDir = isLocal && options?.scratchDir ? canonicalExecutionPath(options.scratchDir) : options?.scratchDir;
+  const matches = (e: WorkerConnectionEntry) =>
+    e.envId === envId && e.cwd === workspaceDir && (!options || !("scratchDir" in options) || e.scratchDir === scratchDir) &&
+    (!options?.executionMode || e.executionMode === options.executionMode) && (!options?.executionKey || e.executionKey === options.executionKey);
+  const activeM = [...active].filter(([, e]) => matches(e)), retiredM = [...retired].filter(matches);
+  const matched = new Set<WorkerConnectionEntry>([...activeM.map(([, e]) => e), ...retiredM]);
+  const results = await Promise.all([
+    ...activeM.map(([k, e]) => cleanupEntry(e, () => { if (active.get(k) === e) active.delete(k); })),
+    ...retiredM.map((e) => cleanupEntry(e, () => retired.delete(e))),
   ]);
-
-  const activeResults = await Promise.all(
-    activeMatches.map(async ([key, entry]) => {
-      entry.cleaning = true;
-      entry.connection.close();
-      if (!entry.sandbox) {
-        ctx.workerConnections.delete(key);
-        return false;
-      }
-      const pending = await entry.sandbox.cleanup();
-      if (!pending && ctx.workerConnections.get(key) === entry) ctx.workerConnections.delete(key);
-      return pending;
-    }),
-  );
-  const retiredResults = await Promise.all(
-    retiredMatches.map(async (entry) => {
-      entry.cleaning = true;
-      entry.connection.close();
-      if (!entry.sandbox) {
-        ctx.retiredWorkerConnections.delete(entry);
-        return false;
-      }
-      const pending = await entry.sandbox.cleanup();
-      if (!pending) ctx.retiredWorkerConnections.delete(entry);
-      return pending;
-    }),
-  );
-  const results = [...activeResults, ...retiredResults];
-
-  if (ctx.isLocalEnv(envId)) {
+  if (isLocal) {
     const excludeDirectories = new Set<string>();
-    for (const entry of [...ctx.workerConnections.values(), ...ctx.retiredWorkerConnections]) {
-      if (matchedSet.has(entry)) continue;
-      if (entry.sandbox?.controlDir) excludeDirectories.add(entry.sandbox.controlDir);
-    }
+    for (const e of [...active.values(), ...retired]) if (!matched.has(e) && e.sandbox?.controlDir) excludeDirectories.add(e.sandbox.controlDir);
     const recordedPending = ctx.localProjects
       ? await cleanupRecordedExecutions(path.join(ctx.localProjects.privateDirectory, "executions"), {
-          workspaceDir,
-          ...(options && "scratchDir" in options ? { scratchDir } : {}),
-          ...(options?.executionKey ? { executionKey: options.executionKey } : {}),
-          excludeDirectories,
+          workspaceDir, ...(options && "scratchDir" in options ? { scratchDir } : {}),
+          ...(options?.executionKey ? { executionKey: options.executionKey } : {}), excludeDirectories,
         })
       : false;
     return { cleanupPending: results.some(Boolean) || recordedPending };
   }
-
-  if (ctx.abortRemoteStreams(envId, cwd, options?.scratchDir, options?.executionKey)) {
-    return { cleanupPending: true };
-  }
+  if (ctx.abortRemoteStreams(envId, cwd, options?.scratchDir, options?.executionKey)) return { cleanupPending: true };
   const remote = await ctx.requestRemoteCleanup(envId, cwd, options?.scratchDir, options?.executionKey);
   return { cleanupPending: results.some(Boolean) || remote.cleanupPending };
 }
 
+function cachedRemoteEnv(
+  ctx: BridgeExecutionContext, key: string, envId: string, cwd: string, platform: string,
+  build: () => WorkerConnectionEntry,
+): ExecutionEnv {
+  let e = ctx.workerConnections.get(key);
+  if (e?.cleaning || e?.retired) e = undefined;
+  if (!e) { e = build(); ctx.workerConnections.set(key, e); }
+  return new RemoteExecutionEnv({ connection: e.connection, id: envId, cwd, shellPath: shellFor(platform) });
+}
+
 export function createBridgeWorkerExecutionEnv(
-  ctx: BridgeExecutionContext,
-  envId: string,
-  cwd: string,
-  options: WorkerExecutionOptions = {},
+  ctx: BridgeExecutionContext, envId: string, cwd: string, options: WorkerExecutionOptions = {},
 ): ExecutionEnv {
   if (ctx.closed) throw new Error("Env manager is closed");
   ctx.assertPiEnv(envId);
@@ -289,352 +158,112 @@ export function createBridgeWorkerExecutionEnv(
     cwd = canonicalExecutionPath(cwd);
     if (options.scratchDir) options = { ...options, scratchDir: canonicalExecutionPath(options.scratchDir) };
   }
-
-  if (!isLocal && !ctx.workerEnvIds?.includes(envId) && !ctx.deviceTokens.has(envId)) {
-    throw new Error(`Env '${envId}' has not been approved for Worker execution`);
-  }
-  const descriptor = ctx.getEnvDescriptor(envId);
-  if (!descriptor?.online) throw new Error(`Worker Env '${envId}' is offline`);
+  if (!isLocal && !isApproved(ctx, envId)) throw new Error(`Env '${envId}' has not been approved for Worker execution`);
+  const desc = ctx.getEnvDescriptor(envId);
+  if (!desc?.online) throw new Error(`Worker Env '${envId}' is offline`);
   if (!isLocal && !ctx.hasWsPeer(envId)) {
     throw new Error("SSH Worker execution requires a managed Env agent; direct SSH daemons are not supported for Workers");
   }
-
-  const network: WorkerNetworkPolicy = {
+  const network: WorkerNetworkPolicy = omitUndefined({
     localConnectPorts: [...(ctx.workerNetwork?.localConnectPorts ?? []), ...(options.network?.localConnectPorts ?? [])],
     localListenPorts: [...(ctx.workerNetwork?.localListenPorts ?? []), ...(options.network?.localListenPorts ?? [])],
-    ...(options.network?.offline ? { offline: true } : {}),
-  };
+    offline: options.network?.offline ? true : undefined,
+  });
   const requireStrictNetwork = Boolean(network.offline || network.localConnectPorts?.length);
   const requireOsIsolation = Boolean(options.readOnly || options.stagedTaskId || requireStrictNetwork);
-  const effectiveMode = resolveEffectiveExecutionMode({
-    hubTrustMode: options.executionMode ?? ctx.executionTrustMode,
-    descriptor,
-    isLocal,
-    requireOsIsolation,
-    requireStrictNetwork,
+  const effectiveMode = P.resolveEffectiveExecutionMode({
+    hubTrustMode: options.executionMode ?? ctx.executionTrustMode, descriptor: desc, isLocal, requireOsIsolation, requireStrictNetwork,
   });
-
-  if (!isWorkerEnvReady(descriptor, effectiveMode, { isLocal, requireStrictNetwork, requireOsIsolation })) {
+  if (!P.isWorkerEnvReady(desc, effectiveMode, { isLocal, requireStrictNetwork, requireOsIsolation })) {
     throw new Error(`Worker Env '${envId}' has no ready native isolation backend; update or configure the Env before execution`);
   }
-  if (options.projectId && ctx.revokedProjects.has(JSON.stringify([envId, options.projectId]))) {
-    throw new Error("Project execution has been revoked");
-  }
-
-  const protectedPaths =
-    effectiveMode === "trusted" ? ctx.getCoreProtectedPaths() : ctx.getSandboxProtectedPaths();
-  const protection = JSON.stringify(protectedPaths);
-  const previousExecutions = [...ctx.workerConnections.values(), ...ctx.retiredWorkerConnections].filter(
-    (entry) => entry.envId === envId && entry.cwd === cwd && entry.cleaning,
-  );
-  const cacheKey = JSON.stringify([
-    envId,
-    cwd,
-    options.scratchDir,
-    network,
-    options.projectId,
-    options.grantRevision,
-    options.stagedTaskId,
-    Boolean(options.readOnly),
-    effectiveMode,
-    options.executionKey ?? "",
-    protection,
+  if (options.projectId && ctx.revokedProjects.has(JSON.stringify([envId, options.projectId]))) throw new Error("Project execution has been revoked");
+  const protectedPaths = effectiveMode === "trusted" ? ctx.getCoreProtectedPaths() : ctx.getSandboxProtectedPaths();
+  const prevExecs = [...ctx.workerConnections.values(), ...ctx.retiredWorkerConnections]
+    .filter((e) => e.envId === envId && e.cwd === cwd && e.cleaning);
+  const { scratchDir, projectId, grantRevision, stagedTaskId, readOnly, executionKey } = options;
+  const key = JSON.stringify([
+    envId, cwd, scratchDir, network, projectId, grantRevision, stagedTaskId,
+    Boolean(readOnly), effectiveMode, executionKey ?? "", JSON.stringify(protectedPaths),
   ]);
-  let entry = ctx.workerConnections.get(cacheKey);
-  if (entry?.cleaning || entry?.retired) entry = undefined;
-
-  if (!entry) {
+  return cachedRemoteEnv(ctx, key, `kulo-worker:${envId}:${cwd}`, cwd, desc.platform, () => {
+    const base = { envId, cwd, scratchDir, projectId, executionMode: effectiveMode, executionKey };
     if (isLocal) {
-      if (
-        hasOrphanedExecution(
-          path.join(ctx.localProjects!.privateDirectory, "executions"),
-          canonicalExecutionPath(cwd),
-        )
-      ) {
-        throw new Error("Previous Worker execution cleanup is pending");
-      }
-      let workspaceRoot = canonicalExecutionPath(ctx.localDescriptor!.rootDir);
-      if (options.projectId && options.stagedTaskId) {
-        workspaceRoot = ctx.localStagedWorkspaces!.validateStagedCwd(
-          options.stagedTaskId,
-          options.projectId,
-          cwd,
-          options.grantRevision,
-        ).stagedDir;
-        if (options.scratchDir) ctx.localProjects!.validateScratch(options.scratchDir);
-      } else if (options.projectId) {
-        workspaceRoot = ctx.localProjects!.validate(options.projectId, cwd, options.grantRevision).workspaceDir;
-        if (options.scratchDir) ctx.localProjects!.validateScratch(options.scratchDir);
-      }
-      if (!options.projectId) {
-        ctx.localProjects!.assertUnregistered(cwd);
-        if (options.scratchDir) ctx.localProjects!.assertUnregistered(options.scratchDir);
-      }
-      for (const candidate of options.projectId ? [] : [cwd, ...(options.scratchDir ? [options.scratchDir] : [])]) {
-        const relative = path.relative(workspaceRoot, canonicalExecutionPath(candidate));
-        if (relative.startsWith("..") || path.isAbsolute(relative)) {
-          throw new Error("Worker execution path is outside the local Env's registered root");
-        }
-      }
-      if (options.readOnly && !options.stagedTaskId) assertReadOnlyWorkspaceExists(ctx.localDescriptor!.rootDir, cwd);
-      const controlRoot = path.join(ctx.localProjects!.privateDirectory, "executions");
-      const sandbox =
-        effectiveMode === "trusted"
-          ? createTrustedWorkerSession({
-              workspaceDir: cwd,
-              scratchDir: options.scratchDir,
-              projectId: options.projectId,
-              executionKey: options.executionKey,
-              controlRoot,
-              coreProtectedPaths: [...protectedPaths, ctx.localProjects!.privateDirectory],
-              blockedEnvNames: ctx.getBlockedEnvNames(),
-            })
-          : createWorkerSandbox({
-              ...options,
-              workspaceDir: cwd,
-              workspaceRoot,
-              managedScratchRoot: ctx.localProjects!.scratchRoot,
-              controlRoot,
-              protectedPaths: [...protectedPaths, ctx.localProjects!.privateDirectory],
-              network,
-            });
-      const command = async () => {
-        const pending = await Promise.all(previousExecutions.map((previous) => previous.sandbox?.cleanup() ?? false));
-        if (pending.some(Boolean)) throw new Error("Worker execution cleanup is pending");
+      const sandbox = prepareLocalWorkerSandbox({
+        rootDir: ctx.localDescriptor!.rootDir, workspaceDir: cwd, scratchDir, projectId, grantRevision, stagedTaskId, readOnly,
+        executionKey, effectiveMode, network, projectDirectories: ctx.localProjects!, stagedWorkspaces: ctx.localStagedWorkspaces!,
+        protectedPaths: [...protectedPaths, ctx.localProjects!.privateDirectory], blockedEnvNames: ctx.getBlockedEnvNames(),
+        outsideRootMessage: "Worker execution path is outside the local Env's registered root",
+      });
+      return { ...base, sandbox, connection: new Connection({ command: async () => {
+        if ((await Promise.all(prevExecs.map((p) => p.sandbox?.cleanup() ?? false))).some(Boolean)) throw new Error("Worker execution cleanup is pending");
         return sandbox.command;
-      };
-      entry = {
-        envId,
-        cwd,
-        scratchDir: options.scratchDir,
-        projectId: options.projectId,
-        executionMode: effectiveMode,
-        executionKey: options.executionKey,
-        connection: new Connection({ command }),
-        sandbox,
-      };
-    } else {
-      const supportsTrusted = hasTrustedHostExecutionCapability(descriptor.capabilities);
-      entry = {
-        envId,
-        cwd,
-        scratchDir: options.scratchDir,
-        projectId: options.projectId,
-        executionMode: effectiveMode,
-        executionKey: options.executionKey,
-        connection: new Connection({
-          command: [
-            process.execPath,
-            ctx.stdioRelayPath,
-            String(ctx.bridgePort),
-            envId,
-            ctx.bridgeSecret,
-            JSON.stringify({
-              workspaceDir: cwd,
-              scratchDir: options.scratchDir,
-              projectId: options.projectId,
-              grantRevision: options.grantRevision,
-              ...(options.stagedTaskId ? { stagedTaskId: options.stagedTaskId } : {}),
-              readOnly: options.readOnly,
-              protectedPaths,
-              network,
-              ...(supportsTrusted ? { executionMode: effectiveMode, ...(options.executionKey ? { executionKey: options.executionKey } : {}) } : {}),
-            }),
-          ],
-        }),
-      };
+      } }) };
     }
-    ctx.workerConnections.set(cacheKey, entry);
-  }
-  return new RemoteExecutionEnv({
-    connection: entry.connection,
-    id: `kulo-worker:${envId}:${cwd}`,
-    cwd,
-    shellPath: descriptor.platform === "win32" ? "powershell.exe" : "/bin/bash",
+    const trusted = P.hasTrustedHostExecutionCapability(desc.capabilities);
+    return { ...base, connection: makeRelayConn(ctx, envId, {
+      workspaceDir: cwd, scratchDir, projectId, grantRevision, stagedTaskId: stagedTaskId || undefined, readOnly, protectedPaths, network,
+      executionMode: trusted ? effectiveMode : undefined, executionKey: trusted && executionKey ? executionKey : undefined,
+    }) };
   });
 }
 
 export function createBridgeExecutionEnv(
-  ctx: BridgeExecutionContext,
-  envId: string,
-  cwd: string,
-  options?: { sandboxed?: boolean; readOnly?: boolean; offline?: boolean; executionMode?: ExecutionTrustMode },
+  ctx: BridgeExecutionContext, envId: string, cwd: string,
+  options?: { sandboxed?: boolean; readOnly?: boolean; offline?: boolean; executionMode?: P.ExecutionTrustMode },
 ): ExecutionEnv {
   ctx.assertPiEnv(envId);
-  const isLocal = ctx.isLocalEnv(envId);
-
-  if (isLocal) {
-    if (!ctx.localConnection || !ctx.localDescriptor) {
-      throw new Error("Local execution environment is not enabled on this Hub");
-    }
-    const effectiveMode = resolveEffectiveExecutionMode({
-      hubTrustMode: options?.executionMode ?? ctx.executionTrustMode,
-      descriptor: ctx.localDescriptor,
-      isLocal: true,
-      requireOsIsolation: Boolean(options?.readOnly || options?.offline),
+  const isLocal = ctx.isLocalEnv(envId), requireOsIsolation = Boolean(options?.readOnly || options?.offline);
+  const network: WorkerNetworkPolicy = omitUndefined({ localConnectPorts: [], localListenPorts: [], offline: options?.offline ? true : undefined });
+  if (isLocal || ctx.hasWsPeer(envId)) {
+    const desc = isLocal ? ctx.localDescriptor : ctx.getWsPeerDescriptor(envId);
+    if (isLocal && (!ctx.localConnection || !desc)) throw new Error("Local execution environment is not enabled on this Hub");
+    if (!isLocal && !desc?.online) throw new Error(`Execution environment '${envId}' (${desc?.name ?? envId}) is currently offline`);
+    const effectiveMode = P.resolveEffectiveExecutionMode({
+      hubTrustMode: options?.executionMode ?? ctx.executionTrustMode, descriptor: desc!, isLocal, requireOsIsolation,
     });
-    const wantSandboxed =
-      options?.sandboxed !== undefined ? options.sandboxed : effectiveMode === "sandboxed";
-    if (wantSandboxed) {
-      if (
-        !isWorkerEnvReady(ctx.localDescriptor, "sandboxed", {
-          isLocal: true,
-          requireStrictNetwork: Boolean(options?.offline),
-          requireOsIsolation: true,
-        }) ||
-        !ctx.localProjects
-      ) {
-        throw new Error("Sandboxed execution requires native worker isolation on local Env; refusing unsandboxed fallback.");
-      }
-      const canonicalCwd = canonicalExecutionPath(cwd);
-      const protectedPaths = ctx.getSandboxProtectedPaths();
-      const protection = JSON.stringify(protectedPaths);
-      const network: WorkerNetworkPolicy = {
-        localConnectPorts: [],
-        localListenPorts: [],
-        ...(options?.offline ? { offline: true } : {}),
-      };
-      const cacheKey = JSON.stringify([
-        "orchestrator-local",
-        canonicalCwd,
-        Boolean(options?.readOnly),
-        Boolean(options?.offline),
-        "sandboxed",
-        protection,
-      ]);
-      let entry = ctx.workerConnections.get(cacheKey);
-      if (entry?.cleaning || entry?.retired) entry = undefined;
-      if (!entry) {
-        const workspaceRoot = canonicalExecutionPath(ctx.localDescriptor.rootDir);
+    if (!(options?.sandboxed ?? effectiveMode === "sandboxed")) {
+      if (isLocal) return new TrustedLocalExecutionEnv({ cwd, connection: ctx.localConnection!, getBlockedEnvNames: ctx.getBlockedEnvNames, nonInteractiveSudo: true });
+      const connection = ctx.getWsPeerConnection(envId, effectiveMode);
+      if (!connection) throw new Error(`Execution environment '${envId}' has no Pi Env connection`);
+      return new RemoteExecutionEnv({ connection, id: `pi-env:${envId}`, cwd });
+    }
+    const ready = P.isWorkerEnvReady(desc!, "sandboxed", { isLocal, requireStrictNetwork: Boolean(options?.offline), requireOsIsolation: true });
+    if (isLocal ? !ready || !ctx.localProjects : !ready || !isApproved(ctx, envId)) {
+      throw new Error(isLocal
+        ? "Sandboxed execution requires native worker isolation on local Env; refusing unsandboxed fallback."
+        : `Sandboxed execution requires native worker isolation on Env '${envId}'; refusing unsandboxed fallback.`);
+    }
+    const targetCwd = isLocal ? canonicalExecutionPath(cwd) : cwd, protectedPaths = ctx.getSandboxProtectedPaths();
+    const key = JSON.stringify([
+      isLocal ? "orchestrator-local" : "orchestrator-ws", ...(isLocal ? [] : [envId]), targetCwd,
+      Boolean(options?.readOnly), Boolean(options?.offline), "sandboxed", JSON.stringify(protectedPaths),
+    ]);
+    return cachedRemoteEnv(
+      ctx, key, isLocal ? "node:local" : `pi-env:${envId}`, targetCwd,
+      isLocal ? process.platform : desc!.platform, () => {
+      if (isLocal) {
+        const root = canonicalExecutionPath(desc!.rootDir);
         const sandbox = createWorkerSandbox({
-          workspaceDir: canonicalCwd,
-          workspaceRoot: canonicalCwd.startsWith(workspaceRoot) ? workspaceRoot : canonicalCwd,
-          managedScratchRoot: ctx.localProjects.scratchRoot,
-          controlRoot: path.join(ctx.localProjects.privateDirectory, "executions"),
-          protectedPaths: [...protectedPaths, ctx.localProjects.privateDirectory],
-          readOnly: Boolean(options?.readOnly),
-          network,
+          workspaceDir: targetCwd, workspaceRoot: targetCwd.startsWith(root) ? root : targetCwd,
+          managedScratchRoot: ctx.localProjects!.scratchRoot, controlRoot: path.join(ctx.localProjects!.privateDirectory, "executions"),
+          protectedPaths: [...protectedPaths, ctx.localProjects!.privateDirectory], readOnly: Boolean(options?.readOnly), network,
         });
-        entry = {
-          envId: ctx.localEnvId,
-          cwd: canonicalCwd,
-          executionMode: "sandboxed",
-          isOrchestrator: true,
-          connection: new Connection({ command: async () => sandbox.command }),
-          sandbox,
-        };
-        ctx.workerConnections.set(cacheKey, entry);
+        return { envId: ctx.localEnvId, cwd: targetCwd, executionMode: "sandboxed", isOrchestrator: true, connection: new Connection({ command: async () => sandbox.command }), sandbox };
       }
-      return new RemoteExecutionEnv({
-        connection: entry.connection,
-        id: "node:local",
-        cwd: canonicalCwd,
-        shellPath: process.platform === "win32" ? "powershell.exe" : "/bin/bash",
-      });
-    }
-    return new TrustedLocalExecutionEnv({
-      cwd,
-      connection: ctx.localConnection,
-      getBlockedEnvNames: ctx.getBlockedEnvNames,
-      nonInteractiveSudo: true,
-    });
-  }
-
-  if (ctx.hasWsPeer(envId)) {
-    const wsDesc = ctx.getWsPeerDescriptor(envId);
-    if (!wsDesc?.online) {
-      throw new Error(`Execution environment '${envId}' (${wsDesc?.name ?? envId}) is currently offline`);
-    }
-    const effectiveMode = resolveEffectiveExecutionMode({
-      hubTrustMode: options?.executionMode ?? ctx.executionTrustMode,
-      descriptor: wsDesc,
-      isLocal: false,
-      requireOsIsolation: Boolean(options?.readOnly || options?.offline),
-    });
-    const wantSandboxed =
-      options?.sandboxed !== undefined ? options.sandboxed : effectiveMode === "sandboxed";
-    if (wantSandboxed) {
-      if (
-        !isWorkerEnvReady(wsDesc, "sandboxed", {
-          isLocal: false,
-          requireStrictNetwork: Boolean(options?.offline),
-          requireOsIsolation: true,
-        }) ||
-        !(ctx.workerEnvIds?.includes(envId) || ctx.deviceTokens.has(envId))
-      ) {
-        throw new Error(`Sandboxed execution requires native worker isolation on Env '${envId}'; refusing unsandboxed fallback.`);
-      }
-      const protectedPaths = ctx.getSandboxProtectedPaths();
-      const protection = JSON.stringify(protectedPaths);
-      const network: WorkerNetworkPolicy = {
-        localConnectPorts: [],
-        localListenPorts: [],
-        ...(options?.offline ? { offline: true } : {}),
+      return {
+        envId, cwd: targetCwd, executionMode: "sandboxed", isOrchestrator: true,
+        connection: makeRelayConn(ctx, envId, {
+          workspaceDir: targetCwd, readOnly: Boolean(options?.readOnly), protectedPaths, network,
+          executionMode: P.hasTrustedHostExecutionCapability(desc!.capabilities) ? "sandboxed" : undefined,
+        }),
       };
-      const cacheKey = JSON.stringify([
-        "orchestrator-ws",
-        envId,
-        cwd,
-        Boolean(options?.readOnly),
-        Boolean(options?.offline),
-        "sandboxed",
-        protection,
-      ]);
-      let entry = ctx.workerConnections.get(cacheKey);
-      if (entry?.cleaning || entry?.retired) entry = undefined;
-      if (!entry) {
-        const supportsTrusted = hasTrustedHostExecutionCapability(wsDesc.capabilities);
-        entry = {
-          envId,
-          cwd,
-          executionMode: "sandboxed",
-          isOrchestrator: true,
-          connection: new Connection({
-            command: [
-              process.execPath,
-              ctx.stdioRelayPath,
-              String(ctx.bridgePort),
-              envId,
-              ctx.bridgeSecret,
-              JSON.stringify({
-                workspaceDir: cwd,
-                readOnly: Boolean(options?.readOnly),
-                protectedPaths,
-                network,
-                ...(supportsTrusted ? { executionMode: "sandboxed" } : {}),
-              }),
-            ],
-          }),
-        };
-        ctx.workerConnections.set(cacheKey, entry);
-      }
-      return new RemoteExecutionEnv({
-        connection: entry.connection,
-        id: `pi-env:${envId}`,
-        cwd,
-        shellPath: wsDesc.platform === "win32" ? "powershell.exe" : "/bin/bash",
-      });
-    }
-    const connection = ctx.getWsPeerConnection(envId, effectiveMode);
-    if (!connection) throw new Error(`Execution environment '${envId}' has no Pi Env connection`);
-    return new RemoteExecutionEnv({
-      connection,
-      id: `pi-env:${envId}`,
-      cwd,
     });
   }
-
-  const sshConn = ctx.getSshPeerConnection(envId);
+  const sshConn = ctx.getSshPeerConnection?.(envId);
   if (sshConn) {
-    if (options?.sandboxed) {
-      throw new Error(`Sandboxed execution is not supported on SSH Env '${envId}'; refusing unsandboxed fallback.`);
-    }
-    return new RemoteExecutionEnv({
-      connection: sshConn,
-      id: `pi-env:${envId}`,
-      cwd,
-    });
+    if (options?.sandboxed) throw new Error(`Sandboxed execution is not supported on SSH Env '${envId}'; refusing unsandboxed fallback.`);
+    return new RemoteExecutionEnv({ connection: sshConn, id: `pi-env:${envId}`, cwd });
   }
-
   throw new Error(`Unknown execution environment '${envId}'`);
 }
