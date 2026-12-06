@@ -8,14 +8,7 @@ const { parseHTML } = hubRequire("linkedom") as {
   parseHTML(html: string): { document: Document; window: Window & typeof globalThis };
 };
 
-export interface MockHttpCall {
-  key: string;
-  route: string;
-  method: string;
-  path: string;
-  body?: Record<string, unknown>;
-}
-
+export interface MockHttpCall { key: string; route: string; method: string; path: string; body?: Record<string, unknown> }
 export type MockHttpReply = unknown | ((body?: Record<string, unknown>, init?: RequestInit) => unknown | Promise<unknown>);
 
 export function createDomHarness(options: { html?: string; url?: string; language?: string } = {}) {
@@ -31,9 +24,7 @@ export function createDomHarness(options: { html?: string; url?: string; languag
   function defineMissing(target: object, key: string, value: unknown) {
     if (key in target) return;
     Object.defineProperty(target, key, { configurable: true, value, writable: true });
-    restoreDOM.push(() => {
-      Reflect.deleteProperty(target, key);
-    });
+    restoreDOM.push(() => { Reflect.deleteProperty(target, key); });
   }
 
   async function setup() {
@@ -43,27 +34,31 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     vi.stubGlobal("window", dom.window);
     vi.stubGlobal("document", dom.document);
     Object.defineProperty(dom.document, "oninput", { value: null, configurable: true });
-    for (const key of ["Node", "DocumentFragment", "Element", "HTMLElement", "SVGElement",
+    for (const k of [
+      "Node", "DocumentFragment", "Element", "HTMLElement", "SVGElement",
       "HTMLInputElement", "HTMLButtonElement", "HTMLSelectElement", "HTMLTextAreaElement",
-      "Event", "CustomEvent", "MutationObserver",] as const) {
-      vi.stubGlobal(key, dom.window[key]);
-    }
+      "Event", "CustomEvent", "MutationObserver",
+    ] as const) vi.stubGlobal(k, dom.window[k]);
     vi.stubGlobal("location", new URL(url));
-    vi.stubGlobal("navigator", { userAgent: "Node.js", language, platform: "MacIntel",
-      clipboard: { writeText: async (value: string) => { clipboardWrites.push(value); } }, });
+    vi.stubGlobal("navigator", {
+      userAgent: "Node.js", language, platform: "MacIntel",
+      clipboard: { writeText: async (v: string) => { clipboardWrites.push(v); } },
+    });
     vi.stubGlobal("screen", { width: 1024, height: 768 });
     vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), {
-      width: 1024, height: 768, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1, }));
+      width: 1024, height: 768, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0, scale: 1,
+    }));
     vi.stubGlobal("CSS", { escape: (s: string) => s.replace(/[^\w-]/g, (c) => `\\${c}`), supports: () => false });
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     vi.stubGlobal("NodeFilter", { SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 });
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-    vi.stubGlobal("getComputedStyle", (element: HTMLElement) => element.style);
+    vi.stubGlobal("getComputedStyle", (el: HTMLElement) => el.style);
     defineMissing(Object.getPrototypeOf(dom.document.body.style), "getPropertyPriority", () => "");
     defineMissing(dom.window.Element.prototype, "getAnimations", () => []);
-    for (const key of ["scrollTop", "scrollLeft", "scrollWidth", "scrollHeight", "clientTop", "clientLeft", "clientWidth", "clientHeight", "offsetWidth", "offsetHeight"]) {
-      defineMissing(dom.window.HTMLElement.prototype, key, 0);
-    }
+    for (const k of [
+      "scrollTop", "scrollLeft", "scrollWidth", "scrollHeight",
+      "clientTop", "clientLeft", "clientWidth", "clientHeight", "offsetWidth", "offsetHeight",
+    ]) defineMissing(dom.window.HTMLElement.prototype, k, 0);
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
     vi.stubGlobal("cancelAnimationFrame", clearTimeout);
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -81,8 +76,7 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     vi.useRealTimers();
     domDocument?.body.replaceChildren();
     clipboardWrites.length = 0;
-    const unexpected = unexpectedRequests.splice(0);
-    expect(unexpected).toEqual([]);
+    expect(unexpectedRequests.splice(0)).toEqual([]);
   }
 
   function teardown() {
@@ -96,10 +90,9 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     await act(async () => root!.render(content));
   }
 
-  function find(text: string, selector: string, scope: ParentNode = document): HTMLElement | undefined {
-    return Array.from(scope.querySelectorAll<HTMLElement>(selector)).find((el) =>
+  const find = (text: string, selector: string, scope: ParentNode = document) =>
+    Array.from(scope.querySelectorAll<HTMLElement>(selector)).find((el) =>
       el.getAttribute("aria-label") === text || el.textContent?.trim() === text);
-  }
 
   function named(text: string, selector = "button", scope: ParentNode = document): HTMLElement {
     const el = find(text, selector, scope);
@@ -129,6 +122,23 @@ export function createDomHarness(options: { html?: string; url?: string; languag
     });
   }
 
+  async function toggleInput(input: HTMLInputElement) {
+    input.checked = !input.checked;
+    await press(input);
+  }
+
+  async function toggleSwitch(label: string, scope: ParentNode = document) {
+    await toggleInput(named(label, "label", scope).querySelector<HTMLInputElement>('input[role="switch"]')!);
+  }
+
+  function expectImeEnterGuard(input: HTMLElement) {
+    for (const [isComposing, keyCode, prevented] of [[true, 13, true], [false, 229, true], [false, 13, false]] as const) {
+      const enter = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "Enter", isComposing, keyCode });
+      input.dispatchEvent(enter);
+      expect(enter.defaultPrevented).toBe(prevented);
+    }
+  }
+
   async function submitForm(buttonLabel = "保存") {
     const save = named(buttonLabel);
     expect(save.getAttribute("type")).toBe("submit");
@@ -153,13 +163,21 @@ export function createDomHarness(options: { html?: string; url?: string; languag
         throw new Error(`Unexpected request: ${key}`);
       }
       const reply = routes[key];
-      const result = typeof reply === "function" ? await (reply as (b?: Record<string, unknown>, i?: RequestInit) => unknown)(body, init) : reply;
-      return result instanceof Response ? result : Response.json(result ?? {});
+      const res = typeof reply === "function"
+        ? await (reply as (b?: Record<string, unknown>, i?: RequestInit) => unknown)(body, init)
+        : reply;
+      return res instanceof Response ? res : Response.json(res ?? {});
     });
     return calls;
   }
 
-  return { setup, cleanup, teardown, mount, unmount, find, named, press, field, fill, submitForm, mockHttp,
+  const q = <T extends Element = HTMLElement>(sel: string, scope: ParentNode = document) => scope.querySelector<T>(sel)!;
+  const qa = <T extends Element = HTMLElement>(sel: string, scope: ParentNode = document) => Array.from(scope.querySelectorAll<T>(sel));
+  const click = (text: string, selector = "button", scope: ParentNode = document) => press(named(text, selector, scope));
+
+  return {
+    setup, cleanup, teardown, mount, unmount, find, named, press, click, q, qa, field, fill,
+    toggleInput, toggleSwitch, expectImeEnterGuard, submitForm, mockHttp,
     clipboardWrites, unexpectedRequests,
     get window() { return domWindow; },
     get document() { return domDocument; },
