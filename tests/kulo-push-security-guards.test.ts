@@ -36,6 +36,10 @@ import { createSelfSignedTlsMaterial, stubMockMobileConnector } from "./helpers/
 import { openTestHub } from "./helpers/secure-hub.js";
 import { registerCleanup, useTempDir } from "./helpers/temp-env.js";
 
+const [S, P] = [JSON.stringify, JSON.parse];
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
+const is = (a: unknown, b: unknown) => expect(a).toBe(b);
+const mo = (a: unknown, b: object) => expect(a).toMatchObject(b);
 const hubSrc = path.resolve(import.meta.dirname, "../packages/hub/src");
 const storageIds = [
   "apns-config.json", "apns-devices.json", "push-relay.json", "push-channels.json", "push-privacy-state.json",
@@ -57,55 +61,48 @@ function strVals(src: string): string[] {
 
 const restrictedRefs = (src: string) => strVals(src).filter((v) =>
   pushMods.test(modName(v)) || v.includes("/push-channel-adapters/")
-  || /\/api\/(?:mobile\/push\/config|push\/channels)(?:[/?#]|$)/.test(v)
-  || storageIds.some((id) => v.includes(id)));
+  || /\/api\/(?:mobile\/push\/config|push\/channels)(?:[/?#]|$)/.test(v) || storageIds.some((id) => v.includes(id)));
 
 describe("agent isolation from offline push configuration", () => {
   it("audits Hub tool/assistant modules, self-tests detector, and checks runtime independence", () => {
-    const files = fs.readdirSync(hubSrc, { recursive: true, encoding: "utf8" })
-      .filter((f) => /^(?:tools-.+|settings-assistant.*)\.ts$/.test(path.basename(f)));
-    expect(files).toEqual(expect.arrayContaining(["tools-assistant.ts", "settings-assistant.ts"]));
-    expect(files.flatMap((f) => restrictedRefs(fs.readFileSync(path.join(hubSrc, f), "utf8")).map((v) => ({ f, v })))).toEqual([]);
+    const files = fs.readdirSync(hubSrc, { recursive: true, encoding: "utf8" }).filter((f) => /^(?:tools-.+|settings-assistant.*)\.ts$/.test(path.basename(f)));
+    eq(files, expect.arrayContaining(["tools-assistant.ts", "settings-assistant.ts"]));
+    eq(files.flatMap((f) => restrictedRefs(fs.readFileSync(path.join(hubSrc, f), "utf8")).map((v) => ({ f, v }))), []);
     const probes = [
       'import type { A } from "./apns-new-sender.js";', 'export * from "./push-channels-routes.js";',
       'const m = import("./push-coordinator.js");', 'const m = require("./push-wiring.cjs");',
       'type T = import("./push-privacy.js").T;', 'import "../push-outbound-guard.js";',
       'import "./push-channel-adapters/bark.js";', 'put("/api/mobile/push/config");',
-      'post("/api/push/channels/test-preview");', 'get(`push-channel:${id}`);',
-      ...storageIds.map((id) => `open(${JSON.stringify(id)});`),
+      'post("/api/push/channels/test-preview");', 'get(`push-channel:${id}`);', ...storageIds.map((id) => `open(${S(id)});`),
     ];
     for (const p of probes) expect(restrictedRefs(p), p).toHaveLength(1);
-    expect(restrictedRefs('import type { ApnsPlatform } from "@kulo/protocol";')).toEqual([]);
+    eq(restrictedRefs('import type { ApnsPlatform } from "@kulo/protocol";'), []);
     for (const [owner, other] of [["apns-runtime", "push-channels-runtime"], ["push-channels-runtime", "apns-runtime"]] as const) {
-      expect(strVals(fs.readFileSync(path.join(hubSrc, owner + ".ts"), "utf8")).filter((v) => modName(v) === other)).toEqual([]);
+      eq(strVals(fs.readFileSync(path.join(hubSrc, owner + ".ts"), "utf8")).filter((v) => modName(v) === other), []);
     }
   });
 });
 
 function asHttpSocket(s: Duplex): Socket {
   if (s instanceof Socket) return s;
-  return Object.assign(s, {
-    setTimeout: () => s, setNoDelay: () => s, setKeepAlive: () => s,
-    ref: () => s, unref: () => s, destroySoon: () => s.destroy(),
-  }) as unknown as Socket;
+  return Object.assign(s, { setTimeout: () => s, setNoDelay: () => s, setKeepAlive: () => s, ref: () => s, unref: () => s, destroySoon: () => s.destroy() }) as unknown as Socket;
 }
 
 function jsonReq<T>(agent: http.Agent, url: string, method: string, body: unknown, headers: http.OutgoingHttpHeaders, signal?: AbortSignal) {
   return new Promise<{ status: number; body: T; routeMac?: string }>((resolve, reject) => {
-    const raw = body === undefined ? undefined : JSON.stringify(body);
+    const raw = body === undefined ? undefined : S(body);
     const hdrs = { "content-type": "application/json", ...(raw !== undefined && { "content-length": Buffer.byteLength(raw) }), ...headers };
-    const req = http.request(url, { method, agent, signal, headers: hdrs }, (res) => {
+    http.request(url, { method, agent, signal, headers: hdrs }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (c: Buffer) => chunks.push(c)).once("error", reject).once("end", () => {
         const mac = res.headers[CLUSTER_AUTH_HEADER];
         try {
-          resolve({ status: res.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as T, ...(typeof mac === "string" && { routeMac: mac }) });
+          resolve({ status: res.statusCode!, body: P(Buffer.concat(chunks).toString("utf8")) as T, ...(typeof mac === "string" && { routeMac: mac }) });
         } catch (e) {
           reject(e);
         }
       });
-    });
-    req.once("error", reject).end(raw);
+    }).once("error", reject).end(raw);
   });
 }
 
@@ -146,9 +143,7 @@ async function mkTestNet(autoClean = true) {
     for (const fn of cleanups.splice(0).reverse()) await fn();
   };
   if (autoClean) registerCleanup(close);
-  const request = <T = Record<string, unknown>>(url: string, m = "GET", b?: unknown, h: http.OutgoingHttpHeaders = {}, sig?: AbortSignal) =>
-    jsonReq<T>(agent, url, m, b, h, sig);
-  return { listen, dial, request, close };
+  return { listen, dial, request: <T = Record<string, unknown>>(url: string, m = "GET", b?: unknown, h: http.OutgoingHttpHeaders = {}, sig?: AbortSignal) => jsonReq<T>(agent, url, m, b, h, sig), close };
 }
 
 const pushMutations = [
@@ -161,8 +156,7 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
   it("blocks plaintext non-loopback push mutations locally with zero upstream bytes and preserves oversized 401/403", async () => {
     const net = await mkTestNet();
     const received: string[] = [];
-    let bodyBytes = 0;
-    let wireBytes = 0;
+    let [bodyBytes, wireBytes] = [0, 0];
     const observe: http.RequestListener = (req, res) => {
       received.push(`${req.method} ${req.url}`);
       req.on("data", (c: Buffer) => { bodyBytes += c.length; });
@@ -177,48 +171,44 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
     const realTls = tls.connect.bind(tls);
     const tlsSpy = vi.spyOn(tls, "connect").mockImplementation(((o: tls.ConnectionOptions) => realTls({ ...o, socket: net.dial(o.port) })) as typeof tls.connect);
     const pins = createPinnedHttpsAgent(pin, { nodeId: "fixture" });
-    const httpAgent = new http.Agent();
-    const httpsAgent = new https.Agent();
+    const [httpAgent, httpsAgent] = [new http.Agent(), new https.Agent()];
     registerCleanup(() => {
       tlsSpy.mockRestore();
       for (const a of [pins, httpAgent, httpsAgent]) a.destroy();
     });
-    const mediaSessions = new PeerMediaSessionStore();
-    const activeUpstreams = new Set<http.ClientRequest>();
+    const [mediaSessions, activeUpstreams] = [new PeerMediaSessionStore(), new Set<http.ClientRequest>()];
     let origin = `https://peer.test:${tlsPort}`;
     let selPin: string | undefined = pin;
     const pinBind = { origin, spkiSHA256: pin, agent: pins };
     const local = "http://127.0.0.1:" + await net.listen(http.createServer((request, response) => {
       const activeHub = new URL(origin);
       proxyPeerHttpRequest({
-        request, response, target: new URL(request.url!, activeHub), activeHub, activeUpstreams,
-        httpAgent, httpsAgent: selPin ? pins : httpsAgent, clientToken: "fixture-peer-client",
-        activeSpkiSHA256: selPin, pinnedHttpsRoute: selPin ? pinBind : undefined, mediaSessions, proxyConnectTimeoutMs: 2000,
+        request, response, target: new URL(request.url!, activeHub), activeHub, activeUpstreams, httpAgent,
+        httpsAgent: selPin ? pins : httpsAgent, clientToken: "fixture-peer-client", activeSpkiSHA256: selPin,
+        pinnedHttpsRoute: selPin ? pinBind : undefined, mediaSessions, proxyConnectTimeoutMs: 2000,
       });
     }));
     const body = { sample: "credential-path-fixture" };
     const submit = () => net.request(local + "/api/mobile/push/config", "PUT", body);
-    expect((await submit()).status).toBe(200);
-    expect([received, bodyBytes]).toEqual([["PUT /api/mobile/push/config"], Buffer.byteLength(JSON.stringify(body))]);
+    is((await submit()).status, 200);
+    eq([received, bodyBytes], [["PUT /api/mobile/push/config"], Buffer.byteLength(S(body))]);
     for (const h of ["127.0.0.1", "[::1]", "localhost"]) {
       origin = `http://${h}:${plainPort}`;
       selPin = undefined;
-      expect((await submit()).status).toBe(200);
+      is((await submit()).status, 200);
     }
     const okSnap = [bodyBytes, received.length, wireBytes];
     expect(wireBytes).toBeGreaterThan(0);
     for (const h of ["192.168.20.1", "127.0.0.2"]) {
       origin = `http://${h}:${plainPort}`;
-      for (const [m, r] of pushMutations) {
-        expect(await net.request(local + r, m, body), `${m} ${r}`).toMatchObject({ status: 403, body: { code: "apns_secure_transport_required" } });
-      }
+      for (const [m, r] of pushMutations) expect(await net.request(local + r, m, body), `${m} ${r}`).toMatchObject({ status: 403, body: { code: "apns_secure_transport_required" } });
     }
     origin = pinBind.origin;
-    expect(await submit()).toMatchObject({ status: 403 });
+    mo(await submit(), { status: 403 });
     selPin = pin;
     origin = `https://other-peer.test:${tlsPort}`;
-    expect(await submit()).toMatchObject({ status: 403 });
-    expect([bodyBytes, received.length, wireBytes]).toEqual(okSnap);
+    mo(await submit(), { status: 403 });
+    eq([bodyBytes, received.length, wireBytes], okSnap);
 
     const errPort = await net.listen(http.createServer((req, res) => {
       const [, enc, st] = req.url!.split("/");
@@ -227,37 +217,26 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
     }));
     const send = createPushOutboundRequester({ getForbiddenSelfPorts: () => new Set() });
     for (const status of [401, 403]) {
-      for (const enc of ["length", "chunked"]) {
-        const res = await send({ method: "POST", url: `http://127.0.0.1:${errPort}/${enc}/${status}`, body: "{}", headers: {} });
-        expect(res).toEqual({ ok: false, code: "http_error", status });
-      }
+      for (const enc of ["length", "chunked"]) eq(await send({ method: "POST", url: `http://127.0.0.1:${errPort}/${enc}/${status}`, body: "{}", headers: {} }), { ok: false, code: "http_error", status });
     }
   });
 
   const authDevs: HubAuthorityDevices = {
-    enabled: true, localNodeId: "hub",
-    authenticateClient: (t) => ["phone", "ssh", "peer"].find((id) => t === id + "-sample"),
+    enabled: true, localNodeId: "hub", authenticateClient: (t) => ["phone", "ssh", "peer"].find((id) => t === id + "-sample"),
     isLocalPrincipal: (id) => id === "hub", isActivePairedPrincipal: (id) => ["phone", "ssh", "peer"].includes(id),
     isMobilePrincipal: (id) => id === "phone", isSshPrincipal: (id) => id === "ssh",
   };
   type OwnerOpts = { lan?: boolean; tls?: boolean; conn?: boolean; tok?: string; query?: boolean; hdrs?: http.IncomingHttpHeaders; synEnc?: boolean };
   const ownerCases: Array<[string, boolean, OwnerOpts?]> = [
-    ["local owner", true],
-    ["paired PC loopback", true, { tok: "peer-sample" }],
-    ["direct TLS owner", true, { tls: true, lan: true }],
-    ["paired PC verified connector", true, { conn: true, tok: "peer-sample" }],
-    ["remote plain owner", false, { lan: true }],
-    ["remote plain paired PC", false, { lan: true, tok: "peer-sample" }],
-    ["connector claim non-loopback", false, { lan: true, conn: true, tok: "peer-sample" }],
+    ["local owner", true], ["paired PC loopback", true, { tok: "peer-sample" }], ["direct TLS owner", true, { tls: true, lan: true }],
+    ["paired PC verified connector", true, { conn: true, tok: "peer-sample" }], ["remote plain owner", false, { lan: true }],
+    ["remote plain paired PC", false, { lan: true, tok: "peer-sample" }], ["connector claim non-loopback", false, { lan: true, conn: true, tok: "peer-sample" }],
     ["unverified forwarded proto", false, { hdrs: { "x-forwarded-proto": "https" } }],
     ["unverified connector header", false, { lan: true, hdrs: { "x-kulo-connector": "unverified", "x-forwarded-proto": "https" } }],
     ["extra forwarding header on connector", false, { conn: true, tok: "peer-sample", hdrs: { "x-real-ip": "192.0.2.1" } }],
-    ["synthetic encrypted plain socket", false, { lan: true, synEnc: true }],
-    ["cross-site request", false, { tls: true, hdrs: { "sec-fetch-site": "cross-site" } }],
-    ["different origin", false, { hdrs: { origin: "https://other.test" } }],
-    ["query-only credentials", false, { query: true, tok: "" }],
-    ["Bearer plus query credential", false, { query: true }],
-    ["SSH principal on TLS", false, { tls: true, tok: "ssh-sample" }],
+    ["synthetic encrypted plain socket", false, { lan: true, synEnc: true }], ["cross-site request", false, { tls: true, hdrs: { "sec-fetch-site": "cross-site" } }],
+    ["different origin", false, { hdrs: { origin: "https://other.test" } }], ["query-only credentials", false, { query: true, tok: "" }],
+    ["Bearer plus query credential", false, { query: true }], ["SSH principal on TLS", false, { tls: true, tok: "ssh-sample" }],
     ["mobile principal on connector", false, { conn: true, tok: "phone-sample" }],
   ];
   it.each(ownerCases)("evaluates Hub owner transport: %s", (_name, allowed, c: OwnerOpts = {}) => {
@@ -273,10 +252,7 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
       const requestOrigin = (m: http.IncomingMessage) => resolveHttpRequestOrigin(m, via);
       const parsedUrl = new URL("/api/mobile/push/config", requestOrigin(req));
       if (c.query) parsedUrl.searchParams.set("token", HUB_TEST_ADMIN_TOKEN);
-      const auth = resolveHubRequestAuthority({
-        req, parsedUrl, devices: authDevs, requestOrigin, isMobileConnector: via, hubAdminToken: HUB_TEST_ADMIN_TOKEN,
-      });
-      expect(auth.hasSecureOwnerTransport).toBe(allowed);
+      is(resolveHubRequestAuthority({ req, parsedUrl, devices: authDevs, requestOrigin, isMobileConnector: via, hubAdminToken: HUB_TEST_ADMIN_TOKEN }).hasSecureOwnerTransport, allowed);
     } finally {
       socket.destroy();
     }
@@ -286,14 +262,10 @@ describe("desktop peer credential transport, Hub owner authority, and outbound 4
 const pushHubId = "13c571ef-965e-4dae-83e9-e20bd4476245";
 const ownerHdrs = { authorization: "Bearer " + HUB_TEST_ADMIN_TOKEN };
 const devInfo = { hostname: "computer", platform: "linux", arch: "x64", release: "test", cpu: "test", memoryBytes: 1, ips: [] };
-const mkDev = (id: string, f: Partial<StoredDevice> = {}): StoredDevice => ({
-  id, name: id, kind: "reverse-ws", rootDir: "", pairedAt: 1, clientToken: id + "-client", envToken: id + "-env", ...f,
-});
-const mkPhone = (id: string) => mkDev(id, {
-  mobile: { platform: "ios", invitationId: "d3ef275a-ff8e-4f70-bd91-a5f63953482a", installationHash: "e".repeat(64) },
-});
+const mkDev = (id: string, f: Partial<StoredDevice> = {}): StoredDevice => ({ id, name: id, kind: "reverse-ws", rootDir: "", pairedAt: 1, clientToken: id + "-client", envToken: id + "-env", ...f });
+const mkPhone = (id: string) => mkDev(id, { mobile: { platform: "ios", invitationId: "d3ef275a-ff8e-4f70-bd91-a5f63953482a", installationHash: "e".repeat(64) } });
 const writeDevs = (dir: string, devices: StoredDevice[], extra = {}) =>
-  fs.writeFileSync(path.join(dir, "devices.json"), JSON.stringify({ version: 1, enabled: true, hubId: pushHubId, devices, ...extra }), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, "devices.json"), S({ version: 1, enabled: true, hubId: pushHubId, devices, ...extra }), { mode: 0o600 });
 
 async function bootSharedHub(devices: StoredDevice[], opts: { observeEndpoints?: boolean; observeWaits?: boolean } = {}) {
   const dir = useTempDir("kulo-push-sec-", { autoCleanup: false });
@@ -306,10 +278,7 @@ async function bootSharedHub(devices: StoredDevice[], opts: { observeEndpoints?:
     return [k, prev] as const;
   });
   const defaultCand = { route: "lan" as const, origin: "https://192.168.30.10:7790" };
-  const connStatus: MobileConnectorStatus = {
-    hubId: pushHubId, spkiSHA256: "a".repeat(64), candidates: [defaultCand],
-    tailscale: { mode: "unavailable", state: "unavailable", loginAvailable: false },
-  };
+  const connStatus: MobileConnectorStatus = { hubId: pushHubId, spkiSHA256: "a".repeat(64), candidates: [defaultCand], tailscale: { mode: "unavailable", state: "unavailable", loginAvailable: false } };
   const conn = stubMockMobileConnector(connStatus);
   const spies = [...conn.spies];
   let onChanged: ((s: MobileConnectorStatus) => void) | undefined;
@@ -335,12 +304,9 @@ async function bootSharedHub(devices: StoredDevice[], opts: { observeEndpoints?:
     });
     spies.push(vi.spyOn(clusterRoutes, "createPeerRouteUpdates").mockReturnValue(upd));
   }
-  const hub = await openTestHub({
-    config: { stateDir: dir, identityDir: path.join(dir, "identity"), authToken: HUB_TEST_ADMIN_TOKEN, enableLocalEnv: false, memory: { enabled: false } },
-  });
+  const hub = await openTestHub({ config: { stateDir: dir, identityDir: path.join(dir, "identity"), authToken: HUB_TEST_ADMIN_TOKEN, enableLocalEnv: false, memory: { enabled: false } } });
   const server = await startKuloHubServer(hub, { host: "127.0.0.1", port: 0, enableMcpAppSandboxProxy: false, onJoinPeer: () => {} });
-  const request = <T = Record<string, unknown>>(route: string, m = "GET", b?: unknown, h: http.OutgoingHttpHeaders = ownerHdrs, sig?: AbortSignal) =>
-    net.request<T>(server.url + route, m, b, h, sig);
+  const request = <T = Record<string, unknown>>(route: string, m = "GET", b?: unknown, h: http.OutgoingHttpHeaders = ownerHdrs, sig?: AbortSignal) => net.request<T>(server.url + route, m, b, h, sig);
   const mobileHdrs = (phone: StoredDevice) => ({ authorization: "Bearer " + phone.clientToken, "x-kulo-connector": conn.getToken() });
   const ws = (url: string, headers: http.OutgoingHttpHeaders) => {
     const s = new WebSocket(url, { headers, createConnection: (o: { port?: number | string }) => net.dial(o.port) });
@@ -373,7 +339,7 @@ type SharedHub = Awaited<ReturnType<typeof bootSharedHub>>;
 
 async function nextFrame(ws: WebSocket, type: string) {
   for await (const [raw] of on(ws, "message", { signal: AbortSignal.timeout(4000) })) {
-    const f = JSON.parse(raw.toString());
+    const f = P(raw.toString());
     if (f.type === type) return f as Record<string, unknown>;
   }
   throw new Error("WS closed before " + type);
@@ -385,11 +351,11 @@ async function flushWs(ws: WebSocket) {
 }
 function stubSignedFetch(f: SharedHub) {
   const fn = vi.fn(async (url: URL, init: RequestInit) => {
-    expect([url.origin, url.pathname]).toEqual([f.server.url, "/api/devices/peer-routes"]);
+    eq([url.origin, url.pathname], [f.server.url, "/api/devices/peer-routes"]);
     const hdrs = Object.fromEntries(new Headers(init.headers));
-    expect(hdrs.authorization).toBeUndefined();
+    is(hdrs.authorization, undefined);
     const res = await f.request(url.pathname + url.search, "GET", undefined, hdrs, init.signal ?? undefined);
-    return new Response(JSON.stringify(res.body), { status: res.status, headers: res.routeMac ? { [CLUSTER_AUTH_HEADER]: res.routeMac } : {} });
+    return new Response(S(res.body), { status: res.status, headers: res.routeMac ? { [CLUSTER_AUTH_HEADER]: res.routeMac } : {} });
   });
   const orig = globalThis.fetch;
   globalThis.fetch = fn as unknown as typeof fetch;
@@ -402,12 +368,9 @@ function reqSignedRoutes(f: SharedHub, comp: Pick<StoredDevice, "id" | "clientTo
   const response = f.request(pq, "GET", undefined, { [CLUSTER_AUTH_HEADER]: mac.header }, signal);
   const read = async () => {
     const res = await response;
-    expect(res.status).toBe(200);
-    expect(new ClusterNonceGuard().verifyAndConsume({
-      headerValue: res.routeMac, method: "RESPONSE", pathWithQuery: pq, body: JSON.stringify(res.body),
-      resolveSecret: (id) => (id === comp.id ? comp.clientToken : undefined),
-    })).toEqual({ ok: true, nonce: mac.nonce, nodeId: comp.id });
-    expect(Object.keys(res.body).sort()).toEqual(["hubEndpoints", "hubId", "hubSpkiSHA256"]);
+    is(res.status, 200);
+    eq(new ClusterNonceGuard().verifyAndConsume({ headerValue: res.routeMac, method: "RESPONSE", pathWithQuery: pq, body: S(res.body), resolveSecret: (id) => (id === comp.id ? comp.clientToken : undefined) }), { ok: true, nonce: mac.nonce, nodeId: comp.id });
+    eq(Object.keys(res.body).sort(), ["hubEndpoints", "hubId", "hubSpkiSHA256"]);
     return res.body;
   };
   return { response, read };
@@ -425,28 +388,24 @@ describe("computer-only connector lifecycle and standby handover capability", ()
       writeDevs(dDir, rs, { localNodeId: "primary", revokedIds: ["revoked"] });
       return new DeviceInterconnectionManager(dDir, new EnvManager({ enableLocal: false })).hasPairedComputers();
     };
-    expect([has(excl), has([...excl, mkDev("laptop")])]).toEqual([false, true]);
-
+    eq([has(excl), has([...excl, mkDev("laptop")])], [false, true]);
     expect(f.ensure).not.toHaveBeenCalled();
     const inv = await f.request<{ command: string }>("/api/devices/invitations", "POST", { name: "fixture", hubUrl: "http://192.168.30.10:7788" });
-    expect([inv.status, f.ensure.mock.calls.length]).toEqual([201, 0]);
+    eq([inv.status, f.ensure.mock.calls.length], [201, 0]);
     const tok = /'([A-Za-z0-9_-]+)'$/.exec(inv.body.command)?.[1];
     const pair = await f.request<DevicePeerConfig>("/api/devices/pair", "POST", { inviteToken: tok, info: devInfo }, {});
-    expect(pair.status).toBe(200);
+    is(pair.status, 200);
     expect(f.ensure).toHaveBeenCalled();
-    expect(pair.body).toMatchObject({
-      hubId: pushHubId, hubSpkiSHA256: f.connStatus.spkiSHA256,
-      hubEndpoints: expect.arrayContaining([expect.objectContaining(f.connStatus.candidates[0]!)]),
-    });
+    mo(pair.body, { hubId: pushHubId, hubSpkiSHA256: f.connStatus.spkiSHA256, hubEndpoints: expect.arrayContaining([expect.objectContaining(f.connStatus.candidates[0]!)]) });
     const after = { route: "lan" as const, origin: "https://192.168.30.20:7790" };
     f.connStatus.candidates = [after];
     const refBody = await reqSignedRoutes(f, { id: pair.body.deviceId, clientToken: pair.body.clientToken }).read();
-    expect(refBody).toMatchObject({ hubId: pushHubId, hubSpkiSHA256: f.connStatus.spkiSHA256, hubEndpoints: [expect.objectContaining(after)] });
-    expect((await f.request("/api/devices/peer-routes", "GET", undefined, {})).status).toBe(401);
+    mo(refBody, { hubId: pushHubId, hubSpkiSHA256: f.connStatus.spkiSHA256, hubEndpoints: [expect.objectContaining(after)] });
+    is((await f.request("/api/devices/peer-routes", "GET", undefined, {})).status, 401);
     stubSignedFetch(f);
     const active = { route: "lan" as const, origin: f.server.url };
-    expect(await fetchPairedHubRoutes(pair.body, active, new ClusterNonceGuard(), AbortSignal.timeout(3000))).toEqual(refBody);
-    expect(await fetchPairedHubRoutes({ ...pair.body, hubId: "another-hub" }, active, new ClusterNonceGuard(), AbortSignal.timeout(3000))).toBeUndefined();
+    eq(await fetchPairedHubRoutes(pair.body, active, new ClusterNonceGuard(), AbortSignal.timeout(3000)), refBody);
+    is(await fetchPairedHubRoutes({ ...pair.body, hubId: "another-hub" }, active, new ClusterNonceGuard(), AbortSignal.timeout(3000)), undefined);
   });
 
   it("checks standby push-v2 capability against present state before handover barrier", async () => {
@@ -454,34 +413,27 @@ describe("computer-only connector lifecycle and standby handover capability", ()
     const standby = mkDev("standby", { standby: true, syncToken: "standby-sync", urls: ["http://192.168.30.24:7788"] });
     const spies = [
       vi.spyOn(DeviceInterconnectionManager.prototype, "getStandbyRecord").mockReturnValue(standby),
-      vi.spyOn(f.hub.envManager, "getEnvDescriptor").mockReturnValue(
-        makeEnvDescriptor({ id: standby.id, name: standby.name, kind: "reverse-ws", rootDir: "", capabilities: cap }),
-      ),
+      vi.spyOn(f.hub.envManager, "getEnvDescriptor").mockReturnValue(makeEnvDescriptor({ id: standby.id, name: standby.name, kind: "reverse-ws", rootDir: "", capabilities: cap })),
       vi.spyOn(DeviceInterconnectionManager.prototype, "buildClusterTopology").mockReturnValue({
         version: 1, hubId: pushHubId, epoch: 1, primaryNodeId: "primary", preferredPrimaryNodeId: "primary", updatedAt: 1,
         hubs: [{ nodeId: standby.id, name: standby.name, role: "standby", priority: 1, urls: standby.urls! }],
       }),
     ];
-    const busy = vi.spyOn(f.hub, "inspectActiveWorkForHandover").mockResolvedValue({
-      busy: true, activeTurns: 1, activeTickets: 0, activeVoiceCalls: 0, activeSettingsTurns: 0, activeMediaJobs: 0,
-    });
+    const busy = vi.spyOn(f.hub, "inspectActiveWorkForHandover").mockResolvedValue({ busy: true, activeTurns: 1, activeTickets: 0, activeVoiceCalls: 0, activeSettingsTurns: 0, activeMediaJobs: 0 });
     const barrier = vi.spyOn(f.hub, "beginHandoverBarrier");
     registerCleanup(() => { for (const s of [...spies, busy, barrier]) s.mockRestore(); });
     const go = () => f.request("/api/cluster/handover", "POST", { targetNodeId: standby.id });
     const ok = { status: 409, body: { code: "handover_busy" } };
     const denied = { status: 409, body: { code: "standby_capability_required", error: "目标备用主机版本过旧，不支持新版推送与外部通知同步，请升级后重试。" } };
     const v1Dev = path.join(f.dir, "apns-devices.json");
-    fs.writeFileSync(v1Dev, JSON.stringify({ version: 1, tokenGeneration: 0, devices: {} }));
-    expect(await go()).toMatchObject(ok);
-    const v2Cases = [
-      ["push-relay.json", { version: 1, enabled: false }],
-      ["push-channels.json", { version: 1, channels: [] }],
-      ["push-privacy-state.json", { version: 1, privateTopicIds: [], privateTicketIds: [] }],
-      ["apns-devices.json", { version: 2, tokenGeneration: 0, devices: {} }],
-    ] as const;
-    for (const [file, body] of v2Cases) {
+    fs.writeFileSync(v1Dev, S({ version: 1, tokenGeneration: 0, devices: {} }));
+    mo(await go(), ok);
+    for (const [file, body] of [
+      ["push-relay.json", { version: 1, enabled: false }], ["push-channels.json", { version: 1, channels: [] }],
+      ["push-privacy-state.json", { version: 1, privateTopicIds: [], privateTicketIds: [] }], ["apns-devices.json", { version: 2, tokenGeneration: 0, devices: {} }],
+    ] as const) {
       const target = path.join(f.dir, file);
-      fs.writeFileSync(target, JSON.stringify(body));
+      fs.writeFileSync(target, S(body));
       busy.mockClear();
       expect(await go(), file).toMatchObject(denied);
       expect(busy).not.toHaveBeenCalled();
@@ -496,15 +448,12 @@ describe("computer-only connector lifecycle and standby handover capability", ()
 });
 
 describe("signed route updates and live standalone computer subscriptions", () => {
-  const comp = mkDev("cluster-computer");
-  const legacy = mkDev("legacy");
-  const revokable = mkDev("revokable");
-  const origPin = "a".repeat(64);
-  const rotPin = "b".repeat(64);
-  const lan = { route: "lan" as const, origin: "http://192.168.30.11:7788" };
-  const relay = { route: "relay" as const, origin: "https://relay.example.test", relayNodeId: "relay" };
-  const tsEp = { route: "tailscale" as const, origin: "https://100.64.0.12:7790" };
-  const secLan = { route: "lan" as const, origin: "https://192.168.30.12:7790" };
+  const [comp, legacy, revokable] = [mkDev("cluster-computer"), mkDev("legacy"), mkDev("revokable")];
+  const [origPin, rotPin] = ["a".repeat(64), "b".repeat(64)];
+  const [lan, relay, tsEp, secLan] = [
+    { route: "lan" as const, origin: "http://192.168.30.11:7788" }, { route: "relay" as const, origin: "https://relay.example.test", relayNodeId: "relay" },
+    { route: "tailscale" as const, origin: "https://100.64.0.12:7790" }, { route: "lan" as const, origin: "https://192.168.30.12:7790" },
+  ];
   const topo = (spki: string | undefined, endpoints: PeerConnectionEndpoint[] = [lan, relay]): ClusterTopology => ({
     version: 1, hubId: pushHubId, epoch: 1, updatedAt: 1, primaryNodeId: "primary", preferredPrimaryNodeId: "primary",
     hubs: [{ nodeId: "primary", name: "Primary", role: "primary", priority: 0, online: true, ...(spki && { spkiSHA256: spki }), urls: endpoints.map((e) => e.origin), endpoints }],
@@ -518,10 +467,7 @@ describe("signed route updates and live standalone computer subscriptions", () =
   async function regPeer(active: PeerConnectionEndpoint, pins: ReadonlyMap<string, string | undefined>, init: Pick<DevicePeerConfig, "cluster" | "hubSpkiSHA256" | "hubEndpoints"> = {}) {
     const pDir = useTempDir("kulo-peer-cfg-");
     const file = path.join(pDir, "cluster-peer.json");
-    const cfg: DevicePeerConfig = {
-      version: 1, hubId: pushHubId, deviceId: comp.id, name: comp.name, rootDir: pDir, envToken: comp.envToken, clientToken: comp.clientToken,
-      hubUrl: active.origin, cluster: topo(origPin), hubSpkiSHA256: origPin, hubEndpoints: [relay], ...init,
-    };
+    const cfg: DevicePeerConfig = { version: 1, hubId: pushHubId, deviceId: comp.id, name: comp.name, rootDir: pDir, envToken: comp.envToken, clientToken: comp.clientToken, hubUrl: active.origin, cluster: topo(origPin), hubSpkiSHA256: origPin, hubEndpoints: [relay], ...init };
     peerConfig.savePeerConfig(cfg, file);
     const Orig = envAgent.KuloEnvAgent;
     let reg!: envAgent.KuloEnvAgentOptions;
@@ -559,42 +505,42 @@ describe("signed route updates and live standalone computer subscriptions", () =
     f.publish([tsEp], origPin);
     const w1 = f.nextWait("waiting");
     const p1 = await regPeer(lan, new Map([[secLan.origin, origPin]]));
-    expect(await w1).toEqual([comp.id]);
-    expect([p1.peer.getActiveHubUrl(), p1.reqs.some((r) => r.path === "/api/cluster/node/status")]).toEqual([lan.origin, false]);
-    expect(p1.saved()).toMatchObject({ cluster: topo(origPin), hubEndpoints: [tsEp], hubSpkiSHA256: origPin });
+    eq(await w1, [comp.id]);
+    eq([p1.peer.getActiveHubUrl(), p1.reqs.some((r) => r.path === "/api/cluster/node/status")], [lan.origin, false]);
+    mo(p1.saved(), { cluster: topo(origPin), hubEndpoints: [tsEp], hubSpkiSHA256: origPin });
     f.publish([secLan], origPin);
-    await vi.waitFor(() => expect(p1.peer.getActiveHubUrl()).toBe(secLan.origin));
+    await vi.waitFor(() => is(p1.peer.getActiveHubUrl(), secLan.origin));
     expect(p1.reqs).toContainEqual({ origin: secLan.origin, path: "/api/cluster/node/status", pin: origPin });
     await p1.peer.close();
 
     f.publish([], origPin);
     const p2 = await regPeer(relay, new Map([[relay.origin, origPin], [tsEp.origin, rotPin], [secLan.origin, rotPin]]));
-    expect(p2.reqs).toEqual([]);
+    eq(p2.reqs, []);
     const w2 = f.nextWait("waiting");
     p2.reg.onClusterTopology!(topo(rotPin));
-    expect(await w2).toEqual([comp.id]);
-    expect([p2.reqs[0], p2.saved()?.hubSpkiSHA256]).toEqual([{ origin: relay.origin, path: "/api/devices/peer-routes", pin: origPin }, origPin]);
+    eq(await w2, [comp.id]);
+    eq([p2.reqs[0], p2.saved()?.hubSpkiSHA256], [{ origin: relay.origin, path: "/api/devices/peer-routes", pin: origPin }, origPin]);
     f.publish([tsEp, secLan], rotPin);
-    await vi.waitFor(() => expect(p2.peer.getActiveHubUrl()).toBe(secLan.origin));
-    expect(p2.saved()).toMatchObject({ cluster: topo(rotPin), hubEndpoints: [secLan, tsEp], hubSpkiSHA256: rotPin });
+    await vi.waitFor(() => is(p2.peer.getActiveHubUrl(), secLan.origin));
+    mo(p2.saved(), { cluster: topo(rotPin), hubEndpoints: [secLan, tsEp], hubSpkiSHA256: rotPin });
     expect(p2.reqs).toContainEqual({ origin: secLan.origin, path: "/api/cluster/node/status", pin: rotPin });
-    expect(p2.reqs.some((r) => r.origin === lan.origin || r.origin === tsEp.origin)).toBe(false);
+    is(p2.reqs.some((r) => r.origin === lan.origin || r.origin === tsEp.origin), false);
     await p2.peer.close();
 
     f.publish([secLan], origPin);
     const upd = { route: "lan" as const, origin: "https://192.168.30.13:7790" };
     const w3 = f.nextWait("waiting");
     const p3 = await regPeer(relay, new Map([relay, secLan, upd].map((e) => [e.origin, origPin])), { cluster: undefined });
-    expect(await w3).toEqual([comp.id]);
-    expect(p3.peer.getActiveHubUrl()).toBe(relay.origin);
-    expect(p3.saved()?.hubEndpoints).toMatchObject([secLan]);
+    eq(await w3, [comp.id]);
+    is(p3.peer.getActiveHubUrl(), relay.origin);
+    mo(p3.saved()?.hubEndpoints, [secLan]);
     const w4 = f.nextWait("waiting");
     f.publish([upd], origPin);
-    expect(await w4).toEqual([comp.id]);
-    expect(p3.saved()?.hubEndpoints).toMatchObject([upd]);
-    expect([p3.saved()?.cluster, p3.reqs.some((r) => r.path === "/api/cluster/node/status")]).toEqual([undefined, false]);
+    eq(await w4, [comp.id]);
+    mo(p3.saved()?.hubEndpoints, [upd]);
+    eq([p3.saved()?.cluster, p3.reqs.some((r) => r.path === "/api/cluster/node/status")], [undefined, false]);
     await p3.peer.probeUpgradeNow();
-    expect(p3.peer.getActiveHubUrl()).toBe(upd.origin);
+    is(p3.peer.getActiveHubUrl(), upd.origin);
   });
 
   it.each(["127.0.0.1", "[::1]", "localhost"])("keeps explicit switch to %s and uses cluster topology for pinned relay probe", async (host) => {
@@ -607,12 +553,12 @@ describe("signed route updates and live standalone computer subscriptions", () =
     peer.switchRouteOrigin(lb.origin);
     reg.onHubRegistration!({ hubId: pushHubId });
     await peer.probeUpgradeNow();
-    expect([peer.getActiveHubUrl(), reqs, saved()?.hubEndpoints]).toEqual([lb.origin, [], eps]);
+    eq([peer.getActiveHubUrl(), reqs, saved()?.hubEndpoints], [lb.origin, [], eps]);
     peer.switchRouteOrigin(relay.origin);
     await peer.probeUpgradeNow();
-    expect(reqs).toEqual([expect.objectContaining({ origin: lb.origin, path: "/api/cluster/node/status" })]);
-    expect(peer.getActiveHubUrl()).toBe(lb.origin);
-    expect(saved()).toMatchObject({ cluster: cl, hubEndpoints: eps });
+    eq(reqs, [expect.objectContaining({ origin: lb.origin, path: "/api/cluster/node/status" })]);
+    is(peer.getActiveHubUrl(), lb.origin);
+    mo(saved(), { cluster: cl, hubEndpoints: eps });
   });
 
   it.each([
@@ -626,39 +572,32 @@ describe("signed route updates and live standalone computer subscriptions", () =
       registerCleanup(() => spy.mockRestore());
     }
     const cl = topo(tPin, [active]);
-    const pins = new Map([[active.origin, tPin], [secLan.origin, origPin]]);
-    const { peer, reqs, saved } = await regPeer(active, pins, { cluster: cl, hubSpkiSHA256: undefined, hubEndpoints: [active] });
+    const { peer, reqs, saved } = await regPeer(active, new Map([[active.origin, tPin], [secLan.origin, origPin]]), { cluster: cl, hubSpkiSHA256: undefined, hubEndpoints: [active] });
     const snap = { origin: active.origin, path: "/api/devices/peer-routes", pin: tPin };
     if (retry) {
-      expect([reqs, saved()?.hubSpkiSHA256]).toEqual([[snap], undefined]);
+      eq([reqs, saved()?.hubSpkiSHA256], [[snap], undefined]);
       await peer.probeUpgradeNow();
     }
-    await vi.waitFor(() => expect(peer.getActiveHubUrl()).toBe(secLan.origin));
-    expect(reqs.filter((r) => r.path === snap.path)).toEqual(retry ? [snap, snap] : [snap]);
+    await vi.waitFor(() => is(peer.getActiveHubUrl(), secLan.origin));
+    eq(reqs.filter((r) => r.path === snap.path), retry ? [snap, snap] : [snap]);
     expect(reqs).toContainEqual({ origin: secLan.origin, path: "/api/cluster/node/status", pin: origPin });
-    expect(saved()).toMatchObject({ cluster: cl, hubEndpoints: [secLan], hubSpkiSHA256: origPin });
+    mo(saved(), { cluster: cl, hubEndpoints: [secLan], hubSpkiSHA256: origPin });
   });
 
   it("wakes signed watch without touching legacy Env, ignores identical snapshots, cancels/revokes cleanly, and expires timers", async () => {
     const ws = f.ws(f.server.envWsUrl, {});
     const types: string[] = [];
-    ws.on("message", (raw) => types.push(JSON.parse(raw.toString()).type));
+    ws.on("message", (raw) => types.push(P(raw.toString()).type));
     const regFrame = nextFrame(ws, "hub.registered");
     await once(ws, "open");
-    ws.send(JSON.stringify({
-      type: "env.register", envId: legacy.id, name: legacy.name, rootDir: "",
-      platform: "linux", arch: "x64", capabilities: ["fs", "bash"], info: devInfo, token: legacy.envToken,
-    }));
+    ws.send(S({ type: "env.register", envId: legacy.id, name: legacy.name, rootDir: "", platform: "linux", arch: "x64", capabilities: ["fs", "bash"], info: devInfo, token: legacy.envToken }));
     expect(await regFrame).not.toHaveProperty("cluster");
-    expect(f.hub.envManager.getEnvDescriptor(legacy.id)?.online).toBe(true);
+    is(f.hub.envManager.getEnvDescriptor(legacy.id)?.online, true);
 
     const fetchFn = stubSignedFetch(f);
     const guard = new ClusterNonceGuard();
     const active = { route: "lan" as const, origin: f.server.url };
-    const prof: DevicePeerConfig = {
-      version: 1, deviceId: comp.id, name: comp.name, rootDir: f.dir,
-      envToken: comp.envToken, clientToken: comp.clientToken, hubId: pushHubId, hubUrl: active.origin,
-    };
+    const prof: DevicePeerConfig = { version: 1, deviceId: comp.id, name: comp.name, rootDir: f.dir, envToken: comp.envToken, clientToken: comp.clientToken, hubId: pushHubId, hubUrl: active.origin };
     const woken = Promise.withResolvers<void>();
     const wake = vi.fn(() => woken.resolve());
     const watch = createPeerRouteWatch(guard, wake);
@@ -667,12 +606,12 @@ describe("signed route updates and live standalone computer subscriptions", () =
     const arrived = f.nextWait("waiting");
     watch.observe(prof, active, first);
     watch.observe(prof, active, first);
-    expect(await arrived).toEqual([comp.id]);
+    eq(await arrived, [comp.id]);
     expect(fetchFn.mock.calls.filter(([u]) => u.searchParams.has("after"))).toHaveLength(1);
     f.publish([secLan], origPin);
     await woken.promise;
     expect(wake).toHaveBeenCalledOnce();
-    expect(await reqSignedRoutes(f, comp).read()).toMatchObject({ hubId: pushHubId, hubSpkiSHA256: origPin, hubEndpoints: [expect.objectContaining(secLan)] });
+    mo(await reqSignedRoutes(f, comp).read(), { hubId: pushHubId, hubSpkiSHA256: origPin, hubEndpoints: [expect.objectContaining(secLan)] });
     await flushWs(ws);
     expect(types.filter((t) => t === "hub.registered")).toHaveLength(1);
     expect(types).not.toContain("hub.cluster_topology");
@@ -696,11 +635,11 @@ describe("signed route updates and live standalone computer subscriptions", () =
     await wRearm;
     const rel = f.nextWait("released");
     watch2.cancel();
-    expect(await rel).toEqual([comp.id]);
+    eq(await rel, [comp.id]);
     nowSpy.mockRestore();
 
     const base = await reqSignedRoutes(f, revokable).read();
-    const after = createHash("sha256").update(JSON.stringify(base)).digest("hex");
+    const after = createHash("sha256").update(S(base)).digest("hex");
     const wA = f.nextWait("waiting");
     const origReq = reqSignedRoutes(f, revokable, after);
     await wA;
@@ -708,21 +647,21 @@ describe("signed route updates and live standalone computer subscriptions", () =
     const ac = new AbortController();
     const curReq = reqSignedRoutes(f, revokable, after, ac.signal);
     await wB;
-    expect(await origReq.read()).toEqual(base);
+    eq(await origReq.read(), base);
     const dis = f.nextWait("released");
     const ab = expect(curReq.response).rejects.toMatchObject({ name: "AbortError" });
     ac.abort();
     await ab;
-    expect(await dis).toEqual([revokable.id]);
+    eq(await dis, [revokable.id]);
     const wLast = f.nextWait("waiting");
     const last = reqSignedRoutes(f, revokable, after);
     await wLast;
-    expect((await f.request("/api/devices/" + revokable.id, "DELETE")).status).toBe(200);
+    is((await f.request("/api/devices/" + revokable.id, "DELETE")).status, 200);
     const rej = await last.response;
-    expect(rej).toMatchObject({ status: 401, body: { code: "unauthorized" } });
-    expect(rej.routeMac).toBeUndefined();
+    mo(rej, { status: 401, body: { code: "unauthorized" } });
+    is(rej.routeMac, undefined);
     for (const k of ["hubEndpoints", "hubSpkiSHA256", "hubId"]) expect(rej.body).not.toHaveProperty(k);
-    expect((await reqSignedRoutes(f, revokable).response).status).toBe(401);
+    is((await reqSignedRoutes(f, revokable).response).status, 401);
 
     const updates = clusterRoutes.createPeerRouteUpdates();
     const sock = new Socket();
@@ -730,10 +669,10 @@ describe("signed route updates and live standalone computer subscriptions", () =
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const wait = updates.wait(comp.id, res);
-      expect(res.listenerCount("close")).toBe(1);
+      is(res.listenerCount("close"), 1);
       await vi.advanceTimersByTimeAsync(45_000);
       await wait;
-      expect([res.listenerCount("close"), vi.getTimerCount()]).toEqual([0, 0]);
+      eq([res.listenerCount("close"), vi.getTimerCount()], [0, 0]);
     } finally {
       updates.close();
       sock.destroy();
@@ -746,7 +685,7 @@ async function openSse(url: string, headers: http.OutgoingHttpHeaders) {
   const req = http.get(url, { headers, agent: false });
   registerCleanup(() => { req.destroy(); });
   const [res] = (await once(req, "response", { signal: AbortSignal.timeout(4000) })) as [http.IncomingMessage];
-  expect(res.statusCode).toBe(200);
+  is(res.statusCode, 200);
   expect(res.headers["content-type"]).toMatch(/^text\/event-stream\b/u);
   const reader = createInterface({ input: res, signal: AbortSignal.timeout(10_000) });
   registerCleanup(() => reader.close());
@@ -758,8 +697,8 @@ async function openSse(url: string, headers: http.OutgoingHttpHeaders) {
       if (done) throw new Error("SSE closed before " + type);
       if (value.startsWith("event: ")) ev = value.slice(7);
       if (ev === type && value.startsWith("data: ")) {
-        const m = JSON.parse(value.slice(6));
-        expect(m.type).toBe(type);
+        const m = P(value.slice(6));
+        is(m.type, type);
         return m as Record<string, unknown>;
       }
     }
@@ -767,9 +706,7 @@ async function openSse(url: string, headers: http.OutgoingHttpHeaders) {
 }
 
 describe("Hub push policy broadcast, SSRF channel guards, and revocation resilience", () => {
-  const phoneA = mkPhone("mobile-a");
-  const phoneB = mkPhone("mobile-b");
-  const phoneC = mkPhone("mobile-c");
+  const [phoneA, phoneB, phoneC] = [mkPhone("mobile-a"), mkPhone("mobile-b"), mkPhone("mobile-c")];
   let f: SharedHub;
   beforeAll(async () => { f = await bootSharedHub([phoneA, phoneB, phoneC]); });
   afterAll(() => f?.close());
@@ -779,7 +716,7 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
       apnsToken: "ac".repeat(32), environment: "sandbox", bundleId: "io.kulo.app",
       e2ee: { alg: "A256GCM", kid: "test-key", keyVersion: 1, pushKeyB64Url: Buffer.alloc(32, 1).toString("base64url") },
     }, f.mobileHdrs(phone));
-    expect(r).toMatchObject({ status: 200, body: { registered: true, e2eeStatus: "ready" } });
+    mo(r, { status: 200, body: { registered: true, e2eeStatus: "ready" } });
     return { vault: f.hub.connectionManager.localVault!, ref: "apns:device:" + phone.id };
   }
 
@@ -791,16 +728,15 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
     const disk = () => [read("push-channels.json"), read("connection-vault.json")];
     const bad = { type: "webhook", name: "invalid", url: f.server.url + "/push-test-only" };
     const old = disk();
-    expect(await f.request("/api/push/channels", "POST", bad)).toMatchObject({ status: 400, body: { code: "outbound_blocked" } });
-    expect(disk()).toEqual(old);
-    const okBody = { type: "webhook", name: "fixture", url: "http://192.168.30.24:9550/events", authHeader: "fixture-token" };
-    const ok = await f.request<{ channel: { id: string } }>("/api/push/channels", "POST", okBody);
-    expect(ok.status).toBe(201);
+    mo(await f.request("/api/push/channels", "POST", bad), { status: 400, body: { code: "outbound_blocked" } });
+    eq(disk(), old);
+    const ok = await f.request<{ channel: { id: string } }>("/api/push/channels", "POST", { type: "webhook", name: "fixture", url: "http://192.168.30.24:9550/events", authHeader: "fixture-token" });
+    is(ok.status, 201);
     const after = disk();
-    expect(after.every((x) => x !== undefined)).toBe(true);
+    is(after.every((x) => x !== undefined), true);
     const beforeList = await f.request("/api/push/channels");
-    expect(await f.request("/api/push/channels/" + ok.body.channel.id, "PATCH", bad)).toMatchObject({ status: 400, body: { code: "outbound_blocked" } });
-    expect([disk(), await f.request("/api/push/channels")]).toEqual([after, beforeList]);
+    mo(await f.request("/api/push/channels/" + ok.body.channel.id, "PATCH", bad), { status: 400, body: { code: "outbound_blocked" } });
+    eq([disk(), await f.request("/api/push/channels")], [after, beforeList]);
     await f.request("/api/push/channels/" + ok.body.channel.id, "DELETE");
 
     const dels: string[] = [];
@@ -811,12 +747,11 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
       });
     }));
     const ch = await f.request<{ channel: { id: string } }>("/api/push/channels", "POST", { type: "webhook", name: "Receiver", url: `http://127.0.0.1:${port}/events` });
-    expect(ch.status).toBe(201);
+    is(ch.status, 201);
     fs.writeFileSync(path.join(connDir, "listener.json"), "{");
-    expect(await f.request(`/api/push/channels/${ch.body.channel.id}/test`, "POST")).toMatchObject({ status: 200, body: { ok: true } });
-    expect(dels).toEqual(["/events"]);
-    expect(await f.request("/api/push/channels", "POST", { type: "webhook", name: "Hub", url: f.server.url }))
-      .toMatchObject({ status: 400, body: { code: "outbound_blocked" } });
+    mo(await f.request(`/api/push/channels/${ch.body.channel.id}/test`, "POST"), { status: 200, body: { ok: true } });
+    eq(dels, ["/events"]);
+    mo(await f.request("/api/push/channels", "POST", { type: "webhook", name: "Hub", url: f.server.url }), { status: 400, body: { code: "outbound_blocked" } });
   });
 
   it("broadcasts push policy changes to WS and SSE and preserves foreground socket across owner push unregister", async () => {
@@ -825,24 +760,24 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
     const snap = nextFrame(ws, "hub.snapshot");
     const changes: unknown[] = [];
     ws.on("message", (raw) => {
-      const m = JSON.parse(raw.toString());
+      const m = P(raw.toString());
       if (m.type === "hub.push_config_updated") changes.push(m);
     });
     await once(ws, "open");
     expect((await snap).capabilities).toContain("push-relay-v1");
-    expect((await nextSse("hub.snapshot")).deliveryIdentity).toMatchObject({ principalId: phoneA.id });
+    mo((await nextSse("hub.snapshot")).deliveryIdentity, { principalId: phoneA.id });
     for (const enabled of [true, false]) {
       const [ev, sse, ch] = await Promise.all([
         nextFrame(ws, "hub.push_config_updated"), nextSse("hub.push_config_updated"),
         f.request("/api/mobile/push/config", "PUT", { pushRelayEnabled: enabled }),
       ]);
-      expect(ch.status).toBe(200);
-      expect(ev).toEqual({ type: "hub.push_config_updated", updatedAt: expect.any(Number), directReady: false, pushRelayEnabled: enabled });
-      expect(sse).toEqual(ev);
+      is(ch.status, 200);
+      eq(ev, { type: "hub.push_config_updated", updatedAt: expect.any(Number), directReady: false, pushRelayEnabled: enabled });
+      eq(sse, ev);
     }
-    expect((await f.request("/api/mobile/push/config", "PUT", { pushRelayEnabled: "invalid" })).status).toBe(400);
-    expect((await f.request("/api/mobile/push/config", "PUT", { enabled: true, keyId: "A123456789" })).status).toBe(400);
-    expect((await f.request("/api/mobile/push/config", "DELETE")).status).toBe(405);
+    for (const [m, b, st] of [
+      ["PUT", { pushRelayEnabled: "invalid" }, 400], ["PUT", { enabled: true, keyId: "A123456789" }, 400], ["DELETE", undefined, 405],
+    ] as const) is((await f.request("/api/mobile/push/config", m, b)).status, st);
     await flushWs(ws);
     expect(changes).toHaveLength(2);
     ws.close();
@@ -861,19 +796,19 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
       s2.mockRestore();
     });
     expect(await vault.storedRefs()).toContain(ref);
-    expect(await f.request("/api/mobile/push/devices/" + phoneA.id, "DELETE")).toMatchObject({ status: 200, body: { registeredDevices: [] } });
-    expect([rt.store.getDevice(phoneA.id), rt.isDeviceOnline(phoneA.id), rt.isDeviceActivelyForeground(phoneA.id)]).toEqual([undefined, true, true]);
+    mo(await f.request("/api/mobile/push/devices/" + phoneA.id, "DELETE"), { status: 200, body: { registeredDevices: [] } });
+    eq([rt.store.getDevice(phoneA.id), rt.isDeviceOnline(phoneA.id), rt.isDeviceActivelyForeground(phoneA.id)], [undefined, true, true]);
     expect(await vault.refs()).not.toContain(ref);
     await regEnc(phoneA);
     rt.store.updateDeviceState(phoneA.id, { pendingBadgeCount: 4 });
     const ack = nextFrame(wsFg, "hub.ack");
-    wsFg.send(JSON.stringify({ type: "client.presence", state: "foreground", seq: 1, requestId: "clear-badge" }));
-    expect(await ack).toMatchObject({ action: "client.presence", requestId: "clear-badge" });
-    expect(rt.store.getDeviceState(phoneA.id).pendingBadgeCount).toBe(0);
+    wsFg.send(S({ type: "client.presence", state: "foreground", seq: 1, requestId: "clear-badge" }));
+    mo(await ack, { action: "client.presence", requestId: "clear-badge" });
+    is(rt.store.getDeviceState(phoneA.id).pendingBadgeCount, 0);
     const closed = once(wsFg, "close");
     wsFg.close();
     await closed;
-    await vi.waitFor(() => expect([rt.isDeviceOnline(phoneA.id), rt.isDeviceActivelyForeground(phoneA.id)]).toEqual([false, false]));
+    await vi.waitFor(() => eq([rt.isDeviceOnline(phoneA.id), rt.isDeviceActivelyForeground(phoneA.id)], [false, false]));
   });
 
   it("unpairs immediately with locked vault (collecting orphan on reload) and completes revocation if cleanup throws", async () => {
@@ -884,12 +819,12 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
     await nextFrame(wsB, "hub.snapshot");
     const closedB = once(wsB, "close", { signal: AbortSignal.timeout(4000) });
     const lock = vi.spyOn(vault, "get").mockRejectedValue(new ConnectionVaultError("connection_vault_locked"));
-    expect(await f.request("/api/devices/" + phoneB.id, "DELETE")).toMatchObject({ status: 200, body: { ok: true } });
-    expect((await closedB)[0]).toBe(4001);
+    mo(await f.request("/api/devices/" + phoneB.id, "DELETE"), { status: 200, body: { ok: true } });
+    is((await closedB)[0], 4001);
     expect(lock).toHaveBeenCalledWith(ref);
     expect(warn).toHaveBeenCalledWith("APNs device key cleanup deferred until vault unlock.");
-    expect(JSON.parse(fs.readFileSync(path.join(f.dir, "apns-devices.json"), "utf8")).devices).not.toHaveProperty(phoneB.id);
-    expect((await f.request("/api/mobile/push/status", "GET", undefined, f.mobileHdrs(phoneB))).status).toBe(401);
+    expect(P(fs.readFileSync(path.join(f.dir, "apns-devices.json"), "utf8")).devices).not.toHaveProperty(phoneB.id);
+    is((await f.request("/api/mobile/push/status", "GET", undefined, f.mobileHdrs(phoneB))).status, 401);
     expect(await vault.storedRefs()).toContain(ref);
     lock.mockRestore();
     await f.server.reloadPushFromDisk();
@@ -900,9 +835,9 @@ describe("Hub push policy broadcast, SSRF channel guards, and revocation resilie
     const closedC = once(wsC, "close", { signal: AbortSignal.timeout(4000) });
     const rmSpy = vi.spyOn(ApnsPushRuntime.prototype, "onDeviceRemoved").mockRejectedValueOnce(new Error("cleanup failed"));
     registerCleanup(() => rmSpy.mockRestore());
-    expect(await f.request("/api/devices/" + phoneC.id, "DELETE")).toMatchObject({ status: 200, body: { ok: true } });
-    expect((await closedC)[0]).toBe(4001);
-    expect((await f.request("/api/mobile/push/status", "GET", undefined, f.mobileHdrs(phoneC))).status).toBe(401);
+    mo(await f.request("/api/devices/" + phoneC.id, "DELETE"), { status: 200, body: { ok: true } });
+    is((await closedC)[0], 4001);
+    is((await f.request("/api/mobile/push/status", "GET", undefined, f.mobileHdrs(phoneC))).status, 401);
     expect(warn).toHaveBeenCalledWith("Push cleanup deferred after device removal.");
   });
 });
