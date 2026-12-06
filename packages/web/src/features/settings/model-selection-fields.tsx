@@ -1,22 +1,160 @@
-import { Button, ComboBox, Input, Label, ListBox, Popover, Select } from "@heroui/react";
+import type { ReactNode, Ref } from "react";
+import { Button, Card, ComboBox, Disclosure, Dropdown, Input, Label, ListBox, Popover, Select, Tabs, TextField } from "@heroui/react";
 import type { ProviderModelItem, ThinkingEffort } from "@kulo/protocol";
+import { RoleAvatar } from "../../components/role-avatar";
 import { SelectField } from "../../components/ui-primitives";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { modelEffortOptions, type ProviderModelGroup } from "./settings-helpers";
 
 const UNSELECTED = "__unselected__";
+type FieldLayout3 = "settings" | "form" | "compact";
 
-export function HelpTip({ label, text, inSwitch = false }: { label: string; text: string; inSwitch?: boolean }) {
+export const ActionCard = ({ title, ariaLabel = title, footer, children }: {
+  title: string; ariaLabel?: string; footer?: ReactNode; children: ReactNode;
+}) => (
+  <Card variant="secondary" className="min-w-0 gap-3 rounded-2xl p-4" aria-label={ariaLabel}>
+    <Card.Header><Card.Title className="text-sm">{title}</Card.Title></Card.Header>
+    <Card.Content className="flex min-w-0 flex-col gap-3">{children}</Card.Content>
+    {footer && <Card.Footer className="flex-wrap justify-end gap-2">{footer}</Card.Footer>}
+  </Card>
+);
+
+export const HelpTip = ({ label, text, inSwitch = false }: { label: string; text: string; inSwitch?: boolean }) => (
+  <Popover>
+    <Button type="button" slot={inSwitch ? null : undefined} isIconOnly size="sm" variant="ghost" aria-label={label}>
+      <KuloIcon name="help" size={14} />
+    </Button>
+    <Popover.Content placement="top" className="max-w-[min(320px,calc(100vw-24px))] motion-reduce:animate-none">
+      <Popover.Dialog aria-label={label} className="text-sm outline-none">{text}</Popover.Dialog>
+    </Popover.Content>
+  </Popover>
+);
+
+export function TabStrip<T extends string>({
+  ariaLabel, selectedKey, defaultSelectedKey, onChange, items, size = "md",
+  rootClass = "min-w-0", panelClass = "pt-3", forceMount = false,
+}: {
+  ariaLabel: string; selectedKey?: T; defaultSelectedKey?: T; onChange?: (k: T) => void;
+  items: ReadonlyArray<{ id: T; label: ReactNode; content?: ReactNode }>;
+  size?: "xs" | "sm" | "md"; rootClass?: string; panelClass?: string; forceMount?: boolean;
+}) {
   return (
-    <Popover>
-      <Button type="button" slot={inSwitch ? null : undefined} isIconOnly size="sm" variant="ghost" aria-label={label}>
-        <KuloIcon name="help" size={14} />
-      </Button>
-      <Popover.Content placement="top" className="max-w-[min(320px,calc(100vw-24px))] motion-reduce:animate-none">
-        <Popover.Dialog aria-label={label} className="text-sm outline-none">{text}</Popover.Dialog>
-      </Popover.Content>
-    </Popover>
+    <Tabs
+      selectedKey={selectedKey} defaultSelectedKey={defaultSelectedKey}
+      onSelectionChange={onChange ? (k) => onChange(String(k) as T) : undefined} className={rootClass}
+    >
+      <Tabs.ListContainer className="w-fit max-w-full min-w-0 shrink-0">
+        <Tabs.List aria-label={ariaLabel} className="w-max">
+          {items.map((i) => (
+            <Tabs.Tab
+              key={i.id} id={i.id}
+              className={size === "xs"
+                ? "w-auto shrink-0 whitespace-nowrap px-2.5 text-xs"
+                : size === "sm"
+                  ? "w-auto shrink-0 whitespace-nowrap px-3 text-xs"
+                  : "w-auto shrink-0 whitespace-nowrap px-3"}
+            >
+              {i.label}<Tabs.Indicator />
+            </Tabs.Tab>
+          ))}
+        </Tabs.List>
+      </Tabs.ListContainer>
+      {items.map((i) => i.content !== undefined && (
+        <Tabs.Panel key={i.id} id={i.id} shouldForceMount={forceMount || undefined} className={panelClass}>{i.content}</Tabs.Panel>
+      ))}
+    </Tabs>
+  );
+}
+
+export const FieldInput = ({
+  label, value, onChange, variant = "primary", disabled = false, required, placeholder,
+  type, code, mutedLabel, inputRef, maxLength, pattern, onEnter,
+}: {
+  label: string; value: string; onChange: (v: string) => void; variant?: "primary" | "secondary";
+  disabled?: boolean; required?: boolean; placeholder?: string; type?: "url"; code?: boolean;
+  mutedLabel?: boolean; inputRef?: Ref<HTMLInputElement>; maxLength?: number; pattern?: string; onEnter?: () => void;
+}) => (
+  <TextField
+    className="kulo-form-field" variant={variant === "primary" ? "primary" : "secondary"}
+    type={type} isRequired={required} value={value} onChange={onChange} isDisabled={disabled} fullWidth
+  >
+    <Label className={mutedLabel ? "text-sm font-medium text-muted" : "text-sm text-foreground"}>{label}</Label>
+    <Input
+      ref={inputRef} placeholder={placeholder} maxLength={maxLength} pattern={pattern}
+      autoComplete={code || type === "url" ? "off" : undefined} spellCheck={code || type === "url" ? false : undefined}
+      onKeyDown={onEnter ? (e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); onEnter(); } } : undefined}
+    />
+  </TextField>
+);
+
+export const ActionMenu = ({ ariaLabel, trigger, items, onAction }: {
+  ariaLabel: string; trigger?: ReactNode;
+  items: ReadonlyArray<{ id: string; label: string; disabled?: boolean }>; onAction: (id: string) => void;
+}) => (
+  <Dropdown>
+    {trigger ?? <Button isIconOnly size="sm" variant="ghost" aria-label={ariaLabel}><KuloIcon name="more-vert" size={18} /></Button>}
+    <Dropdown.Popover placement="bottom end">
+      <Dropdown.Menu aria-label={ariaLabel} onAction={(k) => onAction(String(k))}>
+        {items.map((i) => <Dropdown.Item key={i.id} id={i.id} textValue={i.label} isDisabled={i.disabled}><Label>{i.label}</Label></Dropdown.Item>)}
+      </Dropdown.Menu>
+    </Dropdown.Popover>
+  </Dropdown>
+);
+
+export const ExpandableRow = ({
+  open, onOpenChange, rowRef, busy, rowClass, headWrapClass, avatarId, avatarLabel,
+  title, titleTip, badges, subtitle, controls, bodyClass = "kulo-list-editor", children,
+}: {
+  open: boolean; onOpenChange: (open: boolean) => void; rowRef?: Ref<HTMLDivElement>; busy?: boolean;
+  rowClass?: string; headWrapClass?: string; avatarId: string; avatarLabel: string; title: string;
+  titleTip?: string; badges?: ReactNode; subtitle?: string; controls: ReactNode; bodyClass?: string; children: ReactNode;
+}) => {
+  const head = (
+    <>
+      <RoleAvatar roleId={avatarId} label={avatarLabel} size="sm" quiet />
+      <Disclosure.Heading className="min-w-0 flex-1">
+        <Disclosure.Trigger className="flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl py-1 text-left">
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-1.5" title={titleTip}><strong className="kulo-item-title">{title}</strong>{badges}</span>
+            {subtitle && <span className="kulo-item-description mt-0.5 block truncate">{subtitle}</span>}
+          </span>
+          <Disclosure.Indicator className="shrink-0 text-muted" />
+        </Disclosure.Trigger>
+      </Disclosure.Heading>
+    </>
+  );
+  return (
+    <Disclosure isExpanded={open} onExpandedChange={onOpenChange} className="flex min-w-0 flex-col">
+      <div className={rowClass ? `kulo-settings-list-row ${rowClass}` : "kulo-settings-list-row"} ref={rowRef} aria-busy={busy || undefined}>
+        {headWrapClass ? <div className={headWrapClass}>{head}</div> : head}{controls}
+      </div>
+      <Disclosure.Content><Disclosure.Body className={bodyClass}>{children}</Disclosure.Body></Disclosure.Content>
+    </Disclosure>
+  );
+};
+
+export function ProviderSelect({
+  ariaLabel, value, fallbackText, placeholder, options, isDisabled = false, layout = "settings", onChange,
+}: {
+  ariaLabel: string; value: string | null; fallbackText?: string; placeholder: string;
+  options: ReadonlyArray<{ value: string; label: string }>; isDisabled?: boolean;
+  layout?: FieldLayout3; onChange: (key: string | null) => void;
+}) {
+  const { t } = useI18n();
+  const fieldClass = layout === "settings" ? "kulo-settings-row" : layout === "compact" ? "kulo-compact-row" : "kulo-form-field";
+  return (
+    <Select aria-label={ariaLabel} variant="secondary" fullWidth className={fieldClass}
+      placeholder={placeholder} value={value} isDisabled={isDisabled} onChange={(k) => onChange(k === null ? null : String(k))}>
+      <Label className="text-sm font-normal text-foreground">{t("供应商", "Provider")}</Label>
+      <Select.Trigger>
+        <Select.Value className="truncate">{value === null && fallbackText ? fallbackText : undefined}</Select.Value>
+        <Select.Indicator />
+      </Select.Trigger>
+      <Select.Popover className="motion-reduce:animate-none">
+        <ListBox>{options.map((i) => <ListBox.Item key={i.value} id={i.value} textValue={i.label}>{i.label}<ListBox.ItemIndicator /></ListBox.Item>)}</ListBox>
+      </Select.Popover>
+    </Select>
   );
 }
 
@@ -26,16 +164,14 @@ export function ModelComboBox({
 }: {
   providerKey: string; ariaLabel: string; triggerLabel: string; models: readonly ProviderModelItem[];
   selectedId: string | null; activeId: string; placeholder: string;
-  layout?: "settings" | "form" | "compact"; isDisabled?: boolean; onSelect: (id: string) => void;
+  layout?: FieldLayout3; isDisabled?: boolean; onSelect: (id: string) => void;
 }) {
   const { t } = useI18n();
   const fieldClass = layout === "settings" ? "kulo-settings-row" : layout === "compact" ? "kulo-compact-row" : "kulo-form-field";
   return (
-    <ComboBox
-      key={providerKey} aria-label={ariaLabel} selectedKey={selectedId} variant="secondary" fullWidth
+    <ComboBox key={providerKey} aria-label={ariaLabel} selectedKey={selectedId} variant="secondary" fullWidth
       menuTrigger="focus" className={fieldClass} isDisabled={isDisabled}
-      onSelectionChange={(k) => { if (k !== null && models.some((m) => m.id === String(k))) onSelect(String(k)); }}
-    >
+      onSelectionChange={(k) => { if (k !== null && models.some((m) => m.id === String(k))) onSelect(String(k)); }}>
       <Label className="text-sm font-normal text-foreground">{t("模型", "Model")}</Label>
       <ComboBox.InputGroup>
         <Input title={activeId || undefined} placeholder={placeholder} />
@@ -43,12 +179,7 @@ export function ModelComboBox({
       </ComboBox.InputGroup>
       <ComboBox.Popover className="motion-reduce:animate-none">
         <ListBox renderEmptyState={() => <span className="p-3 text-sm text-muted">{t("无匹配模型", "No matching models")}</span>}>
-          {models.map((item) => (
-            <ListBox.Item key={item.id} id={item.id} textValue={item.id}>
-              <span className="min-w-0 whitespace-normal break-all">{item.id}</span>
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          ))}
+          {models.map((i) => <ListBox.Item key={i.id} id={i.id} textValue={i.id}><span className="min-w-0 whitespace-normal break-all">{i.id}</span><ListBox.ItemIndicator /></ListBox.Item>)}
         </ListBox>
       </ComboBox.Popover>
     </ComboBox>
@@ -62,63 +193,34 @@ export function ModelSelectionFields({
   groups: ProviderModelGroup[]; providerId: string; modelId: string; thinkingLevel: ThinkingEffort;
   onProviderChange: (provider: string) => void; onModelChange: (model: string) => void;
   onThinkingChange: (effort: ThinkingEffort) => void;
-  isDisabled?: boolean; isLoading?: boolean; defaults?: boolean; layout?: "settings" | "form" | "compact";
+  isDisabled?: boolean; isLoading?: boolean; defaults?: boolean; layout?: FieldLayout3;
 }) {
   const { t } = useI18n();
-  const group = groups.find((item) => item.providerId === providerId);
+  const group = groups.find((i) => i.providerId === providerId);
   const models = group?.models ?? [];
-  const model = models.find((item) => item.id === modelId);
+  const model = models.find((i) => i.id === modelId);
   const efforts = modelEffortOptions(model);
   const prefix = defaults ? t("默认", "Default ") : "";
   const unavailable = providerId === "kulo-gateway" ? t("兼容网关", "Compatible gateway") : providerId;
-  const fieldClass = layout === "settings" ? "kulo-settings-row" : layout === "compact" ? "kulo-compact-row" : "kulo-form-field";
-  const modelPlaceholder = modelId && !model
-    ? t(`${modelId}（未添加）`, `${modelId} (not added)`)
+  const placeholder = modelId && !model ? t(`${modelId}（未添加）`, `${modelId} (not added)`)
     : group && !models.length ? t("暂无已添加模型", "No models added") : t("未选择", "Not selected");
 
   return (
     <>
-      <Select
-        aria-label={t(`${prefix}供应商`, `${prefix}provider`)} variant="secondary" fullWidth className={fieldClass}
+      <ProviderSelect ariaLabel={t(`${prefix}供应商`, `${prefix}provider`)} layout={layout}
         placeholder={isLoading ? t("加载中…", "Loading…") : t("未选择", "Not selected")}
-        value={group ? providerId : null} isDisabled={isDisabled || isLoading}
-        onChange={(key) => {
-          const next = key === UNSELECTED || key === null ? "" : String(key);
-          if (next !== providerId) onProviderChange(next);
-        }}
-      >
-        <Label className="text-sm font-normal text-foreground">{t("供应商", "Provider")}</Label>
-        <Select.Trigger>
-          <Select.Value className="truncate">{!group && providerId ? unavailable : undefined}</Select.Value>
-          <Select.Indicator />
-        </Select.Trigger>
-        <Select.Popover className="motion-reduce:animate-none">
-          <ListBox>
-            <ListBox.Item id={UNSELECTED} textValue={t("未选择", "Not selected")}>
-              {t("未选择", "Not selected")}<ListBox.ItemIndicator />
-            </ListBox.Item>
-            {groups.map((item) => (
-              <ListBox.Item key={item.providerId} id={item.providerId} textValue={item.label}>
-                {item.label}<ListBox.ItemIndicator />
-              </ListBox.Item>
-            ))}
-          </ListBox>
-        </Select.Popover>
-      </Select>
-      <ModelComboBox
-        providerKey={providerId} ariaLabel={t(`${prefix}模型`, `${prefix}model`)}
-        triggerLabel={t(`展开${prefix}模型列表`, `Open ${prefix}model list`)}
-        models={models} selectedId={model?.id ?? null} activeId={modelId}
-        placeholder={modelPlaceholder} layout={layout} isDisabled={isDisabled || !group || !models.length}
-        onSelect={(id) => { if (id !== modelId) onModelChange(id); }}
-      />
-      <SelectField
-        label={t("思考强度", "Thinking effort")} ariaLabel={t(`${prefix}思考强度`, `${prefix}thinking effort`)}
+        value={group ? providerId : null} fallbackText={providerId ? unavailable : undefined} isDisabled={isDisabled || isLoading}
+        options={[{ value: UNSELECTED, label: t("未选择", "Not selected") }, ...groups.map((i) => ({ value: i.providerId, label: i.label }))]}
+        onChange={(k) => { const next = k === UNSELECTED || k === null ? "" : k; if (next !== providerId) onProviderChange(next); }} />
+      <ModelComboBox providerKey={providerId} ariaLabel={t(`${prefix}模型`, `${prefix}model`)}
+        triggerLabel={t(`展开${prefix}模型列表`, `Open ${prefix}model list`)} models={models}
+        selectedId={model?.id ?? null} activeId={modelId} placeholder={placeholder} layout={layout}
+        isDisabled={isDisabled || !group || !models.length} onSelect={(id) => { if (id !== modelId) onModelChange(id); }} />
+      <SelectField label={t("思考强度", "Thinking effort")} ariaLabel={t(`${prefix}思考强度`, `${prefix}thinking effort`)}
         placeholder={t("未选择", "Not selected")} layout={layout} choice={layout !== "form"} variant="secondary"
-        value={group && model && efforts.some((item) => item.value === thinkingLevel) ? thinkingLevel : null}
+        value={group && model && efforts.some((i) => i.value === thinkingLevel) ? thinkingLevel : null}
         options={efforts} isDisabled={isDisabled || !group || !model || efforts.length <= 1}
-        onChange={(next) => { if (next !== thinkingLevel) onThinkingChange(next); }}
-      />
+        onChange={(next) => { if (next !== thinkingLevel) onThinkingChange(next); }} />
     </>
   );
 }

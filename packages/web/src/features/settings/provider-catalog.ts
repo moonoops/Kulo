@@ -1,18 +1,12 @@
 import type { CustomProviderApi, KuloSettingsView, ProviderCatalogItem } from "@kulo/protocol";
 
 export interface ProviderPresetSnapshotItem {
-  id: string;
-  name: string;
-  api: CustomProviderApi;
-  baseUrl: string;
+  id: string; name: string; api: CustomProviderApi; baseUrl: string;
 }
 
 export interface ProviderCatalogSnapshot {
-  providers: ProviderCatalogItem[];
-  presets?: ProviderPresetSnapshotItem[];
-  loaded: boolean;
-  refreshing: boolean;
-  error: Error | null;
+  providers: ProviderCatalogItem[]; presets?: ProviderPresetSnapshotItem[];
+  loaded: boolean; refreshing: boolean; error: Error | null;
 }
 
 export function providerCatalogSettingsKey(settings: KuloSettingsView): string {
@@ -36,11 +30,7 @@ export class ProviderCatalogCache {
   constructor(private readonly load: () => Promise<{ providers: ProviderCatalogItem[]; presets?: ProviderPresetSnapshotItem[] }>) {}
 
   getSnapshot = (): ProviderCatalogSnapshot => this.#snapshot;
-  subscribe = (listener: () => void): (() => void) => {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  };
-
+  subscribe = (listener: () => void): (() => void) => { this.#listeners.add(listener); return () => this.#listeners.delete(listener); };
   #publish(change: Partial<ProviderCatalogSnapshot>): void {
     this.#snapshot = { ...this.#snapshot, ...change };
     for (const listener of this.#listeners) listener();
@@ -94,10 +84,7 @@ export class ProviderCatalogCache {
           break;
         }
       }
-    }).finally(() => {
-      this.#request = undefined;
-      this.#publish({ refreshing: false });
-    });
+    }).finally(() => { this.#request = undefined; this.#publish({ refreshing: false }); });
     return this.#request;
   };
 }

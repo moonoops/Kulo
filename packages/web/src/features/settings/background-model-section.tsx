@@ -1,16 +1,29 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Chip, Label, ListBox, Select, Spinner } from "@heroui/react";
-import { redactSensitiveText, type AssistantBackgroundModelStatus } from "@kulo/protocol";
+import { Button, Chip, Spinner } from "@heroui/react";
+import { redactSensitiveText, type AmbientLocalEngine, type AssistantBackgroundModelAdvice, type AssistantBackgroundModelStatus } from "@kulo/protocol";
 import { StatusAlert } from "../../components/ui-primitives";
+import { rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
-import { formatRedactedError, useAbortableResource, usePolling } from "../../lib/async-hooks";
-import { backgroundModelApi, type BackgroundModelView } from "./background-model-api";
-import { HelpTip, ModelComboBox } from "./model-selection-fields";
+import { formatRedactedError, useWorkspaceSnapshot } from "../../lib/async-hooks";
+import { HelpTip, ModelComboBox, ProviderSelect } from "./model-selection-fields";
 import type { ProviderModelGroup } from "./settings-helpers";
 import { SettingsList, SettingsSection } from "./settings-layout";
 
-const AUTO_KEY = "__auto__";
-const LOCAL_MANAGED_KEY = "__local_managed__";
+export interface BackgroundModelView {
+  backgroundModel: AssistantBackgroundModelStatus; advice?: AssistantBackgroundModelAdvice; localHost?: boolean; canManageHub?: boolean;
+}
+type BackgroundModelConfigBody = {
+  mode: "auto" | "local-managed" | "kulo-provider"; engine?: AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean;
+};
+const BG_PATH = "/api/assistant/background-model";
+export const backgroundModelApi = {
+  get: (options?: { includeAdvice?: boolean; signal?: AbortSignal }) =>
+    rest.get<BackgroundModelView>(`${BG_PATH}${options?.includeAdvice ? "?includeAdvice=1" : ""}`, { signal: options?.signal }),
+  configure: (body: BackgroundModelConfigBody) =>
+    rest.post<BackgroundModelView & { requiresConfirmation?: boolean; proposal?: Record<string, unknown> }>(BG_PATH, body),
+};
+
+const AUTO_KEY = "__auto__", LOCAL_MANAGED_KEY = "__local_managed__";
 
 export function BackgroundModelSection({
   groups, connected = true, loadingProviders = false, assistantBusy = false,
@@ -21,44 +34,29 @@ export function BackgroundModelSection({
   initialView?: BackgroundModelView | null; onStatusChange?: (status: AssistantBackgroundModelStatus | null) => void;
 }) {
   const { t } = useI18n();
-  const [saving, setSaving] = useState(false);
-  const [restarting, setRestarting] = useState(false);
+  const [busyMode, setBusyMode] = useState<"save" | "restart" | null>(null);
   const [draftProviderId, setDraftProviderId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const prevBusy = useRef(assistantBusy);
+  const [pollActive, setPollActive] = useState(false);
   const onStatusRef = useRef(onStatusChange);
   onStatusRef.current = onStatusChange;
 
-  const { data: view, setData: setView, loading, error: loadError, reload } = useAbortableResource(
-    (signal) => backgroundModelApi.get({ signal }),
-    [modelRevision, providersSignature, refreshToken],
-    {
-      enabled: connected && !initialView, initialData: initialView ?? null,
-      fallbackError: t("加载后台处理模型失败", "Failed to load background processing model"),
-      onSuccess: (next) => onStatusRef.current?.(next.backgroundModel),
-    },
-  );
+  const snap = useWorkspaceSnapshot<BackgroundModelView>({
+    enabled: !initialView, connected, load: (signal) => backgroundModelApi.get({ signal }),
+    pollMs: 2_000, poll: assistantBusy || pollActive || busyMode === "restart", assistantBusy,
+    deps: [modelRevision, providersSignature, refreshToken],
+    fallbackError: t("加载后台处理模型失败", "Failed to load background processing model"),
+  });
 
-  useEffect(() => { if (initialView) onStatusRef.current?.(initialView.backgroundModel); }, [initialView]);
-  useEffect(() => {
-    const wasBusy = prevBusy.current;
-    prevBusy.current = assistantBusy;
-    if (wasBusy && !assistantBusy && connected && !initialView) void reload();
-  }, [assistantBusy, connected, initialView, reload]);
-
+  const view = initialView ?? snap.snapshot;
   const bg = view?.backgroundModel;
   const jobRunning = bg?.job?.status === "queued" || bg?.job?.status === "running";
-  const shouldPoll = !initialView && connected && (assistantBusy || jobRunning || restarting);
-  usePolling(reload, 2_000, { enabled: shouldPoll });
-  useEffect(() => {
-    if (initialView || !connected || shouldPoll || typeof document === "undefined") return;
-    const onVis = () => { if (document.visibilityState === "visible") void reload(); };
-    document.addEventListener("visibilitychange", onVis);
-    return () => document.removeEventListener("visibilitychange", onVis);
-  }, [connected, initialView, reload, shouldPoll]);
-  useEffect(() => {
-    if (draftProviderId !== null && !groups.some((g) => g.providerId === draftProviderId)) setDraftProviderId(null);
-  }, [draftProviderId, groups]);
+  const saving = busyMode === "save";
+  const restarting = busyMode === "restart";
+  const busy = saving || jobRunning || restarting;
+  useEffect(() => { setPollActive(Boolean(jobRunning)); }, [jobRunning]);
+  useEffect(() => { if (view) onStatusRef.current?.(view.backgroundModel); }, [view]);
+  useEffect(() => { if (draftProviderId !== null && !groups.some((g) => g.providerId === draftProviderId)) setDraftProviderId(null); }, [draftProviderId, groups]);
 
   const isLocal = bg?.mode === "local-managed" || jobRunning;
   const effectiveProv = draftProviderId ?? (bg?.mode === "kulo-provider" ? (bg.providerId ?? "") : "");
@@ -73,84 +71,66 @@ export function BackgroundModelSection({
   const selectValue: string | null = draftProviderId !== null ? (selectedGroup ? draftProviderId : null)
     : isLocal ? LOCAL_MANAGED_KEY : bg?.mode === "kulo-provider" ? (selectedGroup ? effectiveProv : null) : AUTO_KEY;
   const unavailableLabel = effectiveProv === "kulo-gateway"
-    ? t("兼容网关（不可用）", "Compatible gateway (unavailable)")
-    : t(`${effectiveProv}（不可用）`, `${effectiveProv} (unavailable)`);
+    ? t("兼容网关（不可用）", "Compatible gateway (unavailable)") : t(`${effectiveProv}（不可用）`, `${effectiveProv} (unavailable)`);
   const managedChip: { color: "success" | "warning" | "default"; label: string } = jobRunning || restarting
     ? { color: "default", label: bg?.job?.progress || t("正在启动…", "Starting…") }
     : bg?.running ? { color: "success", label: t("运行中", "Running") } : { color: "warning", label: t("未运行", "Stopped") };
 
-  const persistConfig = async (payload: Parameters<typeof backgroundModelApi.configure>[0], restart = false) => {
+  const persistConfig = async (payload: BackgroundModelConfigBody, restart = false) => {
     if (!connected || saving || (restart && restarting)) return;
-    if (restart) setRestarting(true); else setSaving(true);
+    setBusyMode(restart ? "restart" : "save");
     setActionError(null);
     try {
       const next = await backgroundModelApi.configure(payload);
       if (!restart) setDraftProviderId(null);
-      setView(next);
+      snap.setSnapshot(next);
       onStatusRef.current?.(next.backgroundModel);
     } catch (cause) {
-      const fallback = restart ? t("启动托管模型失败", "Failed to start managed model") : t("保存后台处理模型失败", "Failed to save background processing model");
-      setActionError(formatRedactedError(cause, fallback));
-      if (restart) void reload();
-    } finally {
-      if (restart) setRestarting(false); else setSaving(false);
-    }
+      const fb = restart
+        ? t("启动托管模型失败", "Failed to start managed model")
+        : t("保存后台处理模型失败", "Failed to save background processing model");
+      setActionError(formatRedactedError(cause, fb));
+      if (restart) void snap.refresh();
+    } finally { setBusyMode(null); }
   };
 
-  const resetToAuto = () => { setDraftProviderId(null); setRestarting(false); return persistConfig({ mode: "auto" }); };
-  const comboPlaceholder = activeModelId && !matchedModel
-    ? t(`${activeModelId}（未添加）`, `${activeModelId} (not added)`)
+  const resetToAuto = () => { setDraftProviderId(null); return persistConfig({ mode: "auto" }); };
+  const comboPlaceholder = activeModelId && !matchedModel ? t(`${activeModelId}（未添加）`, `${activeModelId} (not added)`)
     : selectedGroup && !models.length ? t("暂无已添加模型", "No models added") : t("未选择", "Not selected");
 
   return (
     <SettingsSection
       title={t("后台处理模型", "Background processing model")}
-      status={(
+      status={
         <>
-          <HelpTip
-            label={t("后台处理模型说明", "About background processing model")}
-            text={t(
-              "用于静默处理实时通知、消息分拣与工作记忆整理，仅在需要判断或执行任务时唤起主智能体。未单独指定时跟随默认模型。",
-              "Silently handles live notifications, message triage, and working-memory extraction, waking the main agent only when judgment or action is needed. Follows the default model unless specified.",
-            )}
-          />
-          {((loading && !view) || saving || jobRunning || restarting) && (
-            <Spinner size="sm" aria-label={t("正在同步后台处理模型", "Syncing background processing model")} />
-          )}
+          <HelpTip label={t("后台处理模型说明", "About background processing model")} text={t(
+            "用于静默处理实时通知、消息分拣与工作记忆整理，仅在需要判断或执行任务时唤起主智能体。未单独指定时跟随默认模型。",
+            "Silently handles live notifications, message triage, and working-memory extraction, waking the main agent only when judgment or action is needed. Follows the default model unless specified.",
+          )} />
+          {((snap.loading && !view) || busy) && <Spinner size="sm" aria-label={t("正在同步后台处理模型", "Syncing background processing model")} />}
         </>
-      )}
+      }
     >
       <SettingsList label={t("后台处理模型", "Background processing model")}>
-        <Select
-          aria-label={t("后台处理供应商", "Background processing provider")} variant="secondary" fullWidth
-          className="kulo-settings-row" value={selectValue}
-          placeholder={loading && !view ? t("加载中…", "Loading…") : t("跟随默认模型", "Follow default model")}
-          isDisabled={!connected || !view || loadingProviders || saving || jobRunning || restarting}
+        <ProviderSelect
+          ariaLabel={t("后台处理供应商", "Background processing provider")}
+          placeholder={snap.loading && !view ? t("加载中…", "Loading…") : t("跟随默认模型", "Follow default model")}
+          value={selectValue} fallbackText={effectiveProv ? unavailableLabel : undefined}
+          isDisabled={!connected || !view || loadingProviders || busy}
+          options={[
+            { value: AUTO_KEY, label: t("跟随默认模型", "Follow default model") },
+            ...(isLocal ? [{ value: LOCAL_MANAGED_KEY, label: managedLabel }] : []),
+            ...groups.map((i) => ({ value: i.providerId, label: i.label })),
+          ]}
           onChange={(key) => {
             if (key === null || key === LOCAL_MANAGED_KEY) return;
             if (key === AUTO_KEY) { void resetToAuto(); return; }
-            const g = groups.find((i) => i.providerId === String(key));
+            const g = groups.find((i) => i.providerId === key);
             if (!g) return;
             if (!g.models[0]) { setActionError(null); setDraftProviderId(g.providerId); return; }
             void persistConfig({ mode: "kulo-provider", providerId: g.providerId, modelId: g.models[0].id });
           }}
-        >
-          <Label className="text-sm font-normal text-foreground">{t("供应商", "Provider")}</Label>
-          <Select.Trigger>
-            <Select.Value className="truncate">{selectValue === null && effectiveProv ? unavailableLabel : undefined}</Select.Value>
-            <Select.Indicator />
-          </Select.Trigger>
-          <Select.Popover className="motion-reduce:animate-none">
-            <ListBox>
-              <ListBox.Item id={AUTO_KEY} textValue={t("跟随默认模型", "Follow default model")}>
-                {t("跟随默认模型", "Follow default model")}<ListBox.ItemIndicator />
-              </ListBox.Item>
-              {isLocal && <ListBox.Item id={LOCAL_MANAGED_KEY} textValue={managedLabel}>{managedLabel}<ListBox.ItemIndicator /></ListBox.Item>}
-              {groups.map((i) => <ListBox.Item key={i.providerId} id={i.providerId} textValue={i.label}>{i.label}<ListBox.ItemIndicator /></ListBox.Item>)}
-            </ListBox>
-          </Select.Popover>
-        </Select>
-
+        />
         {isLocal && (
           <div className="kulo-settings-list-row justify-between">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -161,9 +141,7 @@ export function BackgroundModelSection({
             <div className="flex shrink-0 items-center gap-2">
               {!jobRunning && !restarting && !bg?.running && bg?.engine && bg?.modelId && (
                 <Button size="sm" variant="secondary" isDisabled={!connected || saving}
-                  onPress={() => void persistConfig({ mode: "local-managed", engine: bg.engine, modelId: bg.modelId, confirmed: true }, true)}>
-                  {t("重新启动", "Restart")}
-                </Button>
+                  onPress={() => void persistConfig({ mode: "local-managed", engine: bg.engine, modelId: bg.modelId, confirmed: true }, true)}>{t("重新启动", "Restart")}</Button>
               )}
               <Button size="sm" variant="ghost" isDisabled={!connected || saving} onPress={() => void resetToAuto()}>
                 {jobRunning || restarting ? t("取消并切回默认", "Cancel & use default") : t("切回默认", "Use default")}
@@ -171,7 +149,6 @@ export function BackgroundModelSection({
             </div>
           </div>
         )}
-
         {!isLocal && (draftProviderId !== null || bg?.mode === "kulo-provider") && (
           <ModelComboBox
             providerKey={effectiveProv} ariaLabel={t("后台处理模型", "Background processing model")}
@@ -186,14 +163,27 @@ export function BackgroundModelSection({
           />
         )}
       </SettingsList>
-
-      {(actionError || loadError) && (
-        <StatusAlert status="danger" action={!actionError && !view ? <Button className="shrink-0" size="sm" variant="ghost" isDisabled={!connected || loading} onPress={() => void reload()}>{t("重试", "Retry")}</Button> : undefined}>
-          {actionError || loadError}
+      {(actionError || snap.error) && (
+        <StatusAlert
+          status="danger"
+          action={!actionError && !view ? (
+            <Button className="shrink-0" size="sm" variant="ghost" isDisabled={!connected || snap.loading} onPress={() => void snap.refresh()}>
+              {t("重试", "Retry")}
+            </Button>
+          ) : undefined}
+        >
+          {actionError || snap.error}
         </StatusAlert>
       )}
       {bg?.error && !jobRunning && !restarting && (
-        <StatusAlert status="warning" action={bg.mode !== "auto" ? <Button className="shrink-0" size="sm" variant="secondary" isDisabled={!connected || saving} onPress={() => void resetToAuto()}>{t("切回默认", "Use default")}</Button> : undefined}>
+        <StatusAlert
+          status="warning"
+          action={bg.mode !== "auto" ? (
+            <Button className="shrink-0" size="sm" variant="secondary" isDisabled={!connected || saving} onPress={() => void resetToAuto()}>
+              {t("切回默认", "Use default")}
+            </Button>
+          ) : undefined}
+        >
           {redactSensitiveText(bg.error)}
         </StatusAlert>
       )}

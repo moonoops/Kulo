@@ -6,28 +6,19 @@ import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
 import { useAsyncAction, useCopyText, usePolling } from "../../lib/async-hooks";
-import {
-  SUBSCRIPTION_PROVIDERS, normalizeClientOAuthOptionLabel,
-  normalizeClientOAuthProgress, normalizeClientOAuthPromptLabel,
-} from "./settings-helpers";
+import { SUBSCRIPTION_PROVIDERS, normalizeClientOAuthOptionLabel, normalizeClientOAuthProgress, normalizeClientOAuthPromptLabel } from "./settings-helpers";
 
 const SUBSCRIPTION_OPTIONS = SUBSCRIPTION_PROVIDERS.map((s) => ({ value: s.id, label: s.label }));
+const BOX = "rounded-2xl bg-surface-secondary p-4";
 
 export function OAuthSubscriptionModal({
   open, initialProviderId, session, starting, externalError,
   onClearError, onStart, onUpdate, onResetSession, onCompleted, onClose,
 }: {
-  open: boolean;
-  initialProviderId: string;
-  session: OAuthSessionView | null;
-  starting: boolean;
-  externalError?: string;
-  onClearError?: () => void;
-  onStart: (providerId: string) => Promise<void>;
-  onUpdate: (next: OAuthSessionView) => void;
-  onResetSession: () => void;
-  onCompleted: () => void;
-  onClose: () => void;
+  open: boolean; initialProviderId: string; session: OAuthSessionView | null;
+  starting: boolean; externalError?: string; onClearError?: () => void;
+  onStart: (providerId: string) => Promise<void>; onUpdate: (next: OAuthSessionView) => void;
+  onResetSession: () => void; onCompleted: () => void; onClose: () => void;
 }) {
   const { t } = useI18n();
   const [selectedId, setSelectedId] = useState(initialProviderId);
@@ -39,56 +30,29 @@ export function OAuthSubscriptionModal({
   const submitAction = useAsyncAction(
     async (value: string) => {
       if (!session) return;
-      const res = await kuloRest.respondProviderOAuth(session.sessionId, session.prompt?.id, value);
-      onUpdate(res.session);
+      onUpdate((await kuloRest.respondProviderOAuth(session.sessionId, session.prompt?.id, value)).session);
       setPromptInput("");
     },
     { fallbackError: t("提交认证信息失败", "Failed to submit authentication details") },
   );
+  const clearErrors = () => { submitAction.clearError(); setCopyError(null); };
 
-  useEffect(() => {
-    if (open && !session) { setSelectedId(initialProviderId); submitAction.clearError(); setCopyError(null); }
-  }, [open, initialProviderId, session, submitAction.clearError]);
-
-  useEffect(() => {
-    setPromptInput("");
-    submitAction.clearError();
-    setCopyError(null);
-  }, [session?.prompt?.id, session?.sessionId, submitAction.clearError]);
-
+  useEffect(() => { if (open && !session) { setSelectedId(initialProviderId); clearErrors(); } }, [open, initialProviderId, session, submitAction.clearError]);
+  useEffect(() => { setPromptInput(""); clearErrors(); }, [session?.prompt?.id, session?.sessionId, submitAction.clearError]);
   useEffect(() => {
     if (!open || session?.status !== "completed" || completedRef.current === session.sessionId) return;
-    completedRef.current = session.sessionId;
-    onCompleted();
+    completedRef.current = session.sessionId; onCompleted();
   }, [open, session?.sessionId, session?.status, onCompleted]);
 
-  usePolling(
-    async () => {
-      if (!session) return;
-      try {
-        const res = await kuloRest.getProviderOAuth(session.sessionId);
-        onUpdate(res.session);
-      } catch {
-        // Ignore transient poll errors while waiting
-      }
-    },
-    900,
-    { enabled: open && session?.status === "pending", pauseWhenHidden: false },
-  );
+  usePolling(async () => {
+    if (!session) return;
+    try { onUpdate((await kuloRest.getProviderOAuth(session.sessionId)).session); } catch { /* transient poll error */ }
+  }, 900, { enabled: open && session?.status === "pending", pauseWhenHidden: false });
 
   const handleCancel = async () => {
     if (starting) return;
-    if (session?.status === "pending") {
-      await kuloRest.cancelProviderOAuth(session.sessionId).catch(() => {});
-    }
+    if (session?.status === "pending") await kuloRest.cancelProviderOAuth(session.sessionId).catch(() => {});
     onClose();
-  };
-
-  const copyDeviceCode = async () => {
-    const code = session?.deviceCode?.userCode;
-    if (!code) return;
-    setCopyError(null);
-    if (!(await copy(code))) setCopyError(t("复制设备码失败", "Failed to copy device code"));
   };
 
   const providerLabel = session
@@ -96,6 +60,7 @@ export function OAuthSubscriptionModal({
     : t("添加订阅接入", "Add subscription");
   const visibleError = submitAction.error || copyError || externalError;
   const isTerminalFailure = session?.status === "failed" || session?.status === "cancelled";
+  const promptLabel = session?.prompt ? normalizeClientOAuthPromptLabel(session.prompt.message, session.prompt.type) : "";
 
   return (
     <AppModal
@@ -113,24 +78,17 @@ export function OAuthSubscriptionModal({
       ) : (
         <>
           {isTerminalFailure && <Button size="sm" variant="secondary" onPress={onResetSession}>{t("更换类型", "Change type")}</Button>}
-          <Button variant="ghost" onPress={() => void handleCancel()}>
-            {session.status === "pending" ? t("取消", "Cancel") : t("关闭", "Close")}
-          </Button>
+          <Button variant="ghost" onPress={() => void handleCancel()}>{session.status === "pending" ? t("取消", "Cancel") : t("关闭", "Close")}</Button>
         </>
       )}
     >
       {!session ? (
-        <SelectField
-          label={t("订阅类型", "Subscription type")} layout="form" variant="secondary"
-          value={selectedId} options={SUBSCRIPTION_OPTIONS} isDisabled={starting}
-          onChange={(val) => { setSelectedId(val); submitAction.clearError(); setCopyError(null); onClearError?.(); }}
-        />
+        <SelectField label={t("订阅类型", "Subscription type")} layout="form" variant="secondary" value={selectedId} options={SUBSCRIPTION_OPTIONS}
+          isDisabled={starting} onChange={(val) => { setSelectedId(val); clearErrors(); onClearError?.(); }} />
       ) : (
         <>
           {session.status === "pending" && !(session.prompt?.type === "select" && !session.progressMessage) && (
-            <div className="flex items-center gap-2.5 rounded-2xl bg-surface-secondary p-4 text-sm text-foreground">
-              <Spinner size="sm" /><span>{normalizeClientOAuthProgress(session.progressMessage)}</span>
-            </div>
+            <div className={`flex items-center gap-2.5 ${BOX} text-sm text-foreground`}><Spinner size="sm" /><span>{normalizeClientOAuthProgress(session.progressMessage)}</span></div>
           )}
           {session.status === "completed" && <StatusAlert status="success">{t("授权登录成功", "Signed in successfully")}</StatusAlert>}
           {isTerminalFailure && (
@@ -139,7 +97,7 @@ export function OAuthSubscriptionModal({
             </StatusAlert>
           )}
           {session.authUrl && (
-            <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-surface-secondary p-4">
+            <div className={`flex flex-wrap items-center gap-2 ${BOX}`}>
               <a href={session.authUrl} target="_blank" rel="noopener noreferrer"
                 className="inline-flex h-(--kulo-control-height) items-center justify-center rounded-xl bg-accent px-4 text-sm font-medium text-accent-foreground no-underline transition-opacity hover:opacity-90">
                 {t("打开授权页面", "Open sign-in page")}
@@ -148,54 +106,42 @@ export function OAuthSubscriptionModal({
             </div>
           )}
           {session.deviceCode && (
-            <div className="flex flex-col gap-2 rounded-2xl bg-surface-secondary p-4">
+            <div className={`flex flex-col gap-2 ${BOX}`}>
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="text-xs text-muted">{t("设备码", "Device code")}</span>
-                <Chip size="md" variant="soft" color="accent" className="font-mono text-lg font-semibold tracking-wider">
-                  {session.deviceCode.userCode}
-                </Chip>
-                <Button size="sm" variant="ghost" onPress={() => void copyDeviceCode()}>
+                <Chip size="md" variant="soft" color="accent" className="font-mono text-lg font-semibold tracking-wider">{session.deviceCode.userCode}</Chip>
+                <Button size="sm" variant="ghost" onPress={async () => {
+                  setCopyError(null);
+                  if (!(await copy(session.deviceCode!.userCode))) setCopyError(t("复制设备码失败", "Failed to copy device code"));
+                }}>
                   <KuloIcon name={copied ? "check" : "copy"} size={14} />{copied ? t("已复制", "Copied") : t("复制", "Copy")}
                 </Button>
               </div>
               {session.deviceCode.verificationUri && (
-                <a href={session.deviceCode.verificationUri} target="_blank" rel="noopener noreferrer" className="break-all text-xs text-accent underline">
-                  {session.deviceCode.verificationUri}
-                </a>
+                <a href={session.deviceCode.verificationUri} target="_blank" rel="noopener noreferrer" className="break-all text-xs text-accent underline">{session.deviceCode.verificationUri}</a>
               )}
             </div>
           )}
           {session.infoMessages.length > 0 && (
-            <div className="flex flex-col gap-1 rounded-2xl bg-surface-secondary p-4 text-xs text-muted">
-              {session.infoMessages.map((msg, i) => <div key={`${i}-${msg}`}>{msg}</div>)}
-            </div>
+            <div className={`flex flex-col gap-1 ${BOX} text-xs text-muted`}>{session.infoMessages.map((msg, i) => <div key={`${i}-${msg}`}>{msg}</div>)}</div>
           )}
           {session.prompt && session.status === "pending" && (
-            <div className="flex flex-col gap-2.5 rounded-2xl bg-surface-secondary p-4">
-              <span className="text-sm font-semibold text-foreground">
-                {normalizeClientOAuthPromptLabel(session.prompt.message, session.prompt.type)}
-              </span>
+            <div className={`flex flex-col gap-2.5 ${BOX}`}>
+              <span className="text-sm font-semibold text-foreground">{promptLabel}</span>
               {session.prompt.type === "select" && session.prompt.options ? (
                 <div className="flex flex-col gap-1.5">
                   {session.prompt.options.map((opt) => (
                     <Button key={opt.id} size="sm" variant="secondary" className="justify-start" isDisabled={submitAction.busy}
-                      onPress={() => void submitAction.run(opt.id)}>
-                      {normalizeClientOAuthOptionLabel(opt.id, opt.label)}
-                    </Button>
+                      onPress={() => void submitAction.run(opt.id)}>{normalizeClientOAuthOptionLabel(opt.id, opt.label)}</Button>
                   ))}
                 </div>
               ) : (
                 <form className="kulo-field-action-row" onSubmit={(e) => { e.preventDefault(); void submitAction.run(promptInput); }}>
-                  <TextField
-                    variant="primary" className="kulo-context-field min-w-0 flex-1" fullWidth
-                    aria-label={normalizeClientOAuthPromptLabel(session.prompt.message, session.prompt.type)}
-                    type={session.prompt.type === "secret" ? "password" : "text"}
-                    value={promptInput} onChange={setPromptInput}
-                  >
+                  <TextField variant="primary" className="kulo-context-field min-w-0 flex-1" fullWidth aria-label={promptLabel}
+                    type={session.prompt.type === "secret" ? "password" : "text"} value={promptInput} onChange={setPromptInput}>
                     <Input className="kulo-field-action-input" placeholder={session.prompt.placeholder || ""} autoFocus />
                   </TextField>
-                  <Button type="submit" size="sm" variant="primary" className="kulo-field-action-button"
-                    isPending={submitAction.busy} isDisabled={submitAction.busy || !promptInput.trim()}>
+                  <Button type="submit" size="sm" variant="primary" className="kulo-field-action-button" isPending={submitAction.busy} isDisabled={submitAction.busy || !promptInput.trim()}>
                     {submitAction.busy ? t("提交中…", "Submitting…") : t("提交", "Submit")}
                   </Button>
                 </form>

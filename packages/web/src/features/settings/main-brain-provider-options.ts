@@ -12,62 +12,50 @@ type ModelSelectionSnapshot = Pick<
   PublicModelGatewayConfig,
   "defaultProvider" | "defaultModel" | "thinkingLevel" | "gatewayDisabled" | "mainBrain"
 >;
-
 export interface ActiveMainModelSelection {
-  providerId: string;
-  modelId: string;
-  thinkingLevel: ThinkingEffort;
-  isMainBrain: boolean;
+  providerId: string; modelId: string; thinkingLevel: ThinkingEffort; isMainBrain: boolean;
 }
 
-function sortedAntigravityClients(clients?: Readonly<Record<string, ExternalClientConnection>>): ExternalClientConnection[] {
-  return Object.values(clients ?? {})
+const agClients = (clients?: Readonly<Record<string, ExternalClientConnection>>) =>
+  Object.values(clients ?? {})
     .filter((c) => c.kind === "antigravity")
-    .sort((a, b) => (a.envId === "local") !== (b.envId === "local") ? (a.envId === "local" ? -1 : 1) : a.id.localeCompare(b.id));
-}
+    .sort((a, b) => (a.envId === "local") !== (b.envId === "local")
+      ? (a.envId === "local" ? -1 : 1) : a.id.localeCompare(b.id));
 
 export function buildAntigravityMainBrainGroup(
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
   mainBrain?: MainBrainConfig,
 ): ProviderModelGroup | undefined {
-  const clients = sortedAntigravityClients(externalClients);
-  if (clients.length === 0 && !(mainBrain && isMainBrainProviderId(mainBrain.provider))) return undefined;
+  const clients = agClients(externalClients);
+  if (!clients.length && !(mainBrain && isMainBrainProviderId(mainBrain.provider))) return undefined;
 
-  const byId = new Map<string, { id: string; name: string; efforts: string[]; supported: boolean; unknown: boolean; unsupported: boolean }>();
+  const byId = new Map<string, { name: string; efforts: Set<string>; caps: Set<string> }>();
   for (const client of clients) {
     const siblings = client.models ?? [];
-    for (const entry of siblings) {
-      const id = entry.id?.trim();
+    for (const m of siblings) {
+      const id = m.id?.trim();
       if (!id) continue;
       let acc = byId.get(id);
-      if (!acc) {
-        acc = { id, name: entry.name?.trim() || id, efforts: [], supported: false, unknown: false, unsupported: false };
-        byId.set(id, acc);
-      } else if (acc.name === acc.id && entry.name?.trim()) {
-        acc.name = entry.name.trim();
-      }
-      const policy = resolveExternalModelEffortPolicy(entry, "antigravity", siblings);
-      if (policy.capability === "supported") {
-        acc.supported = true;
-        for (const effort of policy.efforts) if (!acc.efforts.includes(effort)) acc.efforts.push(effort);
-      } else if (policy.capability === "unknown") acc.unknown = true;
-      else acc.unsupported = true;
+      if (!acc) { acc = { name: m.name?.trim() || id, efforts: new Set(), caps: new Set() }; byId.set(id, acc); }
+      else if (acc.name === id && m.name?.trim()) acc.name = m.name.trim();
+      const policy = resolveExternalModelEffortPolicy(m, "antigravity", siblings);
+      acc.caps.add(policy.capability);
+      if (policy.capability === "supported") for (const e of policy.efforts) acc.efforts.add(e);
     }
   }
 
-  const fallback = [...(FALLBACK_EXTERNAL_EFFORTS.antigravity ?? ["low", "medium", "high", "xhigh"])];
-  const models: ProviderModelItem[] = [...byId.values()].map((entry) => {
-    const unsupported = !entry.supported && !entry.unknown && entry.unsupported;
-    const efforts = unsupported ? ["off"] : entry.supported ? entry.efforts : fallback;
+  const fallback = FALLBACK_EXTERNAL_EFFORTS.antigravity ?? ["low", "medium", "high", "xhigh"];
+  const models: ProviderModelItem[] = [...byId.entries()].map(([id, e]) => {
+    const unsupported = !e.caps.has("supported") && !e.caps.has("unknown") && e.caps.has("unsupported");
+    const efforts = unsupported ? ["off"] : e.caps.has("supported") ? [...e.efforts] : [...fallback];
     return {
-      id: entry.id, name: entry.name, reasoning: !unsupported, vision: true, modalities: ["text", "image"],
+      id, name: e.name, reasoning: !unsupported, vision: true, modalities: ["text", "image"],
       contextWindow: 0, maxTokens: 0, supportedThinkingLevels: [...efforts],
       ...(unsupported
         ? { thinkingEnabled: false }
-        : { thinkingLevels: efforts.map((effort) => ({ id: effort, label: effortLabel(effort), value: effort })) }),
+        : { thinkingLevels: efforts.map((v) => ({ id: v, label: effortLabel(v), value: v })) }),
     };
   });
-
   return { providerId: MAIN_BRAIN_ANTIGRAVITY_PROVIDER_ID, label: MAIN_BRAIN_ANTIGRAVITY_LABEL, models };
 }
 
@@ -76,7 +64,7 @@ export function withMainBrainProviderGroup(
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
   mainBrain?: MainBrainConfig,
 ): ProviderModelGroup[] {
-  const base = groups.filter((group) => !isMainBrainProviderId(group.providerId));
+  const base = groups.filter((g) => !isMainBrainProviderId(g.providerId));
   const ag = buildAntigravityMainBrainGroup(externalClients, mainBrain);
   return ag ? [...base, ag] : base;
 }
@@ -86,59 +74,49 @@ export function pickDefaultMainBrainModel(
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
 ): ProviderModelItem | undefined {
   if (!models.length) return undefined;
-  const defaults = new Set<string>();
-  for (const client of sortedAntigravityClients(externalClients)) {
-    for (const model of client.models ?? []) if (model.isDefault && model.id?.trim()) defaults.add(model.id.trim());
-  }
+  const defaults = new Set(
+    agClients(externalClients).flatMap((c) => (c.models ?? []).filter((m) => m.isDefault && m.id?.trim()).map((m) => m.id.trim())),
+  );
   return models.find((m) => defaults.has(m.id))
     ?? models.find((m) => m.id.toLowerCase() === "gemini-4-neon")
     ?? models.find((m) => /neon/i.test(m.id))
     ?? models[0];
 }
 
-export function resolveActiveMainModelSelection(modelValue: ModelSelectionSnapshot): ActiveMainModelSelection {
-  if (modelValue.mainBrain && isMainBrainProviderId(modelValue.mainBrain.provider)) {
-    const { provider, modelId, thinkingLevel } = modelValue.mainBrain;
-    return { providerId: provider, modelId, thinkingLevel, isMainBrain: true };
+export function resolveActiveMainModelSelection(mv: ModelSelectionSnapshot): ActiveMainModelSelection {
+  if (mv.mainBrain && isMainBrainProviderId(mv.mainBrain.provider)) {
+    return { providerId: mv.mainBrain.provider, modelId: mv.mainBrain.modelId, thinkingLevel: mv.mainBrain.thinkingLevel, isMainBrain: true };
   }
   return {
-    providerId: selectedDefaultProvider(modelValue as PublicModelGatewayConfig),
-    modelId: modelValue.defaultModel,
-    thinkingLevel: modelValue.thinkingLevel,
-    isMainBrain: false,
+    providerId: selectedDefaultProvider(mv as PublicModelGatewayConfig),
+    modelId: mv.defaultModel, thinkingLevel: mv.thinkingLevel, isMainBrain: false,
   };
 }
 
 export function buildMainProviderChangePatch(
-  modelValue: ModelSelectionSnapshot,
-  nextProviderId: string,
-  groups: readonly ProviderModelGroup[],
+  mv: ModelSelectionSnapshot, nextProviderId: string, groups: readonly ProviderModelGroup[],
   externalClients?: Readonly<Record<string, ExternalClientConnection>>,
 ): Record<string, unknown> | null {
-  const group = groups.find((item) => item.providerId === nextProviderId);
+  const models = groups.find((g) => g.providerId === nextProviderId)?.models ?? [];
   if (isMainBrainProviderId(nextProviderId)) {
-    const chosen = pickDefaultMainBrainModel(group?.models ?? [], externalClients);
-    if (!chosen) return null;
-    const baseEffort = modelValue.mainBrain?.thinkingLevel ?? modelValue.thinkingLevel;
-    return { mainBrain: { provider: nextProviderId, modelId: chosen.id, thinkingLevel: clampModelEffort(baseEffort, chosen) } };
+    const chosen = pickDefaultMainBrainModel(models, externalClients);
+    return chosen
+      ? { mainBrain: { provider: nextProviderId, modelId: chosen.id, thinkingLevel: clampModelEffort(mv.mainBrain?.thinkingLevel ?? mv.thinkingLevel, chosen) } }
+      : null;
   }
   if (!nextProviderId) return { mainBrain: null, defaultProvider: "", defaultModel: "" };
-  const currentApi = selectedDefaultProvider(modelValue as PublicModelGatewayConfig);
-  const preserved = nextProviderId === currentApi && modelValue.defaultModel
-    ? group?.models.find((item) => item.id === modelValue.defaultModel)
-    : undefined;
-  const chosen = preserved ?? group?.models[0];
+  const keep = nextProviderId === selectedDefaultProvider(mv as PublicModelGatewayConfig) && mv.defaultModel
+    ? models.find((m) => m.id === mv.defaultModel) : undefined;
+  const chosen = keep ?? models[0];
   return chosen
-    ? { mainBrain: null, defaultProvider: nextProviderId, defaultModel: chosen.id, thinkingLevel: clampModelEffort(modelValue.thinkingLevel, chosen) }
+    ? { mainBrain: null, defaultProvider: nextProviderId, defaultModel: chosen.id, thinkingLevel: clampModelEffort(mv.thinkingLevel, chosen) }
     : { mainBrain: null, defaultProvider: nextProviderId, defaultModel: "" };
 }
 
 export function buildMainModelChangePatch(
-  modelValue: ModelSelectionSnapshot,
-  nextModelId: string,
-  groups: readonly ProviderModelGroup[],
+  mv: ModelSelectionSnapshot, nextModelId: string, groups: readonly ProviderModelGroup[],
 ): Record<string, unknown> | null {
-  const active = resolveActiveMainModelSelection(modelValue);
+  const active = resolveActiveMainModelSelection(mv);
   const meta = groups.find((g) => g.providerId === active.providerId)?.models.find((m) => m.id === nextModelId);
   if (!meta) return null;
   const thinkingLevel = clampModelEffort(active.thinkingLevel, meta);
@@ -147,12 +125,7 @@ export function buildMainModelChangePatch(
     : { defaultProvider: active.providerId, defaultModel: meta.id, thinkingLevel };
 }
 
-export function buildMainThinkingChangePatch(
-  modelValue: ModelSelectionSnapshot,
-  nextEffort: ThinkingEffort,
-): Record<string, unknown> {
-  if (modelValue.mainBrain && isMainBrainProviderId(modelValue.mainBrain.provider)) {
-    return { mainBrain: { ...modelValue.mainBrain, thinkingLevel: nextEffort } };
-  }
-  return { thinkingLevel: nextEffort };
-}
+export const buildMainThinkingChangePatch = (mv: ModelSelectionSnapshot, nextEffort: ThinkingEffort): Record<string, unknown> =>
+  mv.mainBrain && isMainBrainProviderId(mv.mainBrain.provider)
+    ? { mainBrain: { ...mv.mainBrain, thinkingLevel: nextEffort } }
+    : { thinkingLevel: nextEffort };
