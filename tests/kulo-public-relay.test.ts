@@ -342,7 +342,15 @@ describe("EnvManager connection leases & stream resumption", () => {
 
   async function piStream() {
     resetMgr();
-    const srv = Object.assign(new EventEmitter(), { listen: (_p: number, _h: string, cb: () => void) => cb(), address: () => ({ port: 1 }), close: (cb: () => void) => cb() });
+    const srv: EventEmitter & { listen: (...args: unknown[]) => unknown; address: () => { port: number }; close: (cb?: () => void) => void } = Object.assign(new EventEmitter(), {
+      listen: (...args: unknown[]) => {
+        const cb = args.at(-1);
+        if (typeof cb === "function") cb();
+        return srv;
+      },
+      address: () => ({ port: 1 }),
+      close: (cb?: () => void) => cb?.(),
+    });
     vi.spyOn(net, "createServer").mockImplementationOnce((...a) => {
       srv.on("connection", a.at(-1) as (...x: unknown[]) => void);
       return srv as never;
