@@ -1,1 +1,1 @@
-export * from "./extension-packages.js";
+export * from "./extensions.js";

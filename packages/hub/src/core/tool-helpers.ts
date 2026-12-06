@@ -4,7 +4,7 @@ import {
   defineTool, type ToolControl, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
-  arr, bool, int, num, obj, oneOf, opt, str,
+  arr, bool, compile, int, num, obj, oneOf, opt, str,
   type Annotations, type Optional, type Properties, type Schema, type StaticObject,
 } from "@earendil-works/pi-schema";
 import { isKuloHttpError } from "./errors.js";
@@ -94,5 +94,19 @@ export const optBool = (description?: string): Optional<Schema<boolean>> => opt(
 export const optInt = (description?: string): Optional<Schema<number>> => opt(int(description ? { description } : undefined));
 export const optNum = (description?: string): Optional<Schema<number>> => opt(num(description ? { description } : undefined));
 export const optStrArr = (description?: string): Optional<Schema<string[]>> => opt(arr(str(), description ? { description } : undefined));
-export const strEnum = <const V extends readonly string[]>(values: V, description?: string): Schema<V[number]> => oneOf(values, description ? { description } : undefined);
-export const optEnum = <const V extends readonly string[]>(values: V, options?: Annotations<V[number]>): Optional<Schema<V[number]>> => opt(oneOf(values, options));
+export const strEnum = <const V extends readonly string[]>(values: V, description?: string): Schema<V[number]> =>
+  oneOf(values, description ? { description } : undefined);
+export const optEnum = <const V extends readonly string[]>(values: V, options?: Annotations<V[number]>): Optional<Schema<V[number]>> =>
+  opt(oneOf(values, options));
+export const compileSchemaCheck = <T>(schema: Schema<T>): ((value: unknown) => value is T) => {
+  const compiled = compile(schema);
+  return (value: unknown): value is T => compiled.check(value);
+};
+export const safeJsonParse = <T = unknown>(raw: string, onInvalid: () => never, maxBytes?: number): T => {
+  if (maxBytes !== undefined && Buffer.byteLength(raw, "utf8") > maxBytes) onInvalid();
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    onInvalid();
+  }
+};

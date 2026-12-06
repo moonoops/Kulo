@@ -1,17 +1,24 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Credential, Models } from "@earendil-works/pi-ai";
+import type { Models } from "@earendil-works/pi-ai";
 import type { Conversation } from "@earendil-works/pi-durable";
 import * as P from "@kulo/protocol";
 import { KuloActionConfirmations } from "../action-confirmations.js";
-import { AgentConfigurationDoc, KuloAgentConfiguration } from "../agent-configuration.js";
+import { AmbientModelService } from "../ambient-model-service.js";
 import { KuloAndroidNotifications } from "../android-notifications.js";
 import { AssistantEchoSuppressor } from "../assistant-echo.js";
+import { AssistantCoordinator, AssistantSorter } from "../assistant-engine.js";
 import { AssistantLedger } from "../assistant-ledger.js";
-import { AssistantDoc, ensureAssistantState } from "../assistant-state.js";
-import { createHubAppleHealthWiring, createHubAssistantRuntime, createHubAssistantServices } from "../assistant-wiring.js";
+import { AssistantProactiveWakeService } from "../assistant-proactive.js";
+import { isCriticalSafetyAlert } from "../assistant-proactive-guard.js";
+import {
+  AssistantDoc, createWatchRuleInDoc, deleteWatchRuleInDoc, ensureAssistantState,
+  listEffectiveWatchRules, setQuietHoursInDoc, updateWatchRuleInDoc, type AssistantDurableState,
+} from "../assistant-state.js";
 import { KuloCapabilities } from "../capabilities.js";
 import { HaLanAudioRelay } from "../connectors/ha-lan-audio.js";
 import { HomeAssistantService } from "../connectors/home-assistant.js";
+import { LarkConnectorService } from "../connectors/lark-connector.js";
+import { SparkMailService } from "../connectors/spark-mail-service.js";
 import { HubContextGuard } from "../context-guard.js";
 import { KuloConversationHistory } from "../conversation-history.js";
 import type { KuloCustomizationService } from "../customization.js";
@@ -19,7 +26,7 @@ import type { LoadedBillionContextPackage } from "../extension-packages.js";
 import { ExternalAgentQuotaService } from "../external-agent-quotas.js";
 import { ExternalClientAdminService } from "../external-client-admin.js";
 import { KuloExtensions } from "../extensions.js";
-import { bindHubHealthWatchBridge } from "../health-wiring.js";
+import { bindHubHealthWatchBridge, createHubAppleHealthService } from "../health-wiring.js";
 import { HindsightLocalService } from "../hindsight-service.js";
 import { HubChatPipeline } from "../hub-chat-pipeline.js";
 import type { HubComputerController } from "../hub-computer-controller.js";
@@ -39,10 +46,9 @@ import { McpAppBridgeService } from "../mcp-app-bridge.js";
 import { KuloMediaJobs } from "../media-jobs.js";
 import { MemoryLlmBridge } from "../memory-llm-bridge.js";
 import { KuloMemoryService } from "../memory-service.js";
-import { KuloModelConfiguration, ModelConfigurationDoc } from "../model-configuration.js";
 import { KuloPersonality } from "../personality.js";
 import { KuloProjects } from "../projects.js";
-import { API_KEY_ORIGIN_ENV, type KuloProviderManager } from "../providers.js";
+import type { KuloProviderManager } from "../providers.js";
 import { collectRelationshipInput } from "../relationship-evidence.js";
 import type { BootGateStartResult } from "../restart-gate.js";
 import { PROACTIVE_WAKE_MAX_TURNS } from "../run-health-policy.js";
@@ -51,14 +57,13 @@ import { KuloSearch } from "../search.js";
 import { SettingsAssistant } from "../settings-assistant.js";
 import * as S from "../settings.js";
 import { SideQuestionService } from "../side-questions.js";
-import { stageProjectSkillSource } from "../skill-source-env.js";
+import { stageProjectSkillSource } from "../skill-runtime.js";
 import { KuloSkills } from "../skills.js";
 import type { HubStateOwner } from "../state-owner.js";
 import { KuloStateDoc, isTicketUnfinished, notifySlotWaiters } from "../state.js";
 import { KuloSubagentRunner } from "../subagent-runner.js";
 import { isSilentRecoveryFailure } from "../task-recovery.js";
 import { TicketBoardProjection } from "../ticket-board.js";
-import { cloneDurable } from "../ticket-card-view.js";
 import { TicketControlService } from "../ticket-control-service.js";
 import { TicketDispatchService } from "../ticket-dispatch-service.js";
 import { androidTargetsOf } from "../ticket-dispatch.js";
@@ -68,6 +73,7 @@ import { TicketQuotaResumeService } from "../ticket-quota-pause.js";
 import { TicketReconciler } from "../ticket-reconciler.js";
 import { TicketStagedApplyService } from "../ticket-staged-apply.js";
 import { resolveSettingsPreloadedTools } from "../tool-surface.js";
+import type { AssistantWatchRuleHost } from "../tools-assistant.js";
 import type { HubDeviceController } from "../tools-devices.js";
 import type { SteerTicketParams } from "../tools-router.js";
 import { KuloUiCards, UiCardError } from "../ui-cards.js";
@@ -76,7 +82,8 @@ import { LocalVoiceAsr } from "../voice-asr.js";
 import { KuloVoiceCalls } from "../voice-calls.js";
 import { createVoiceContext } from "../voice-context.js";
 import { KuloVoiceService, VoiceError } from "../voice-service.js";
-import { canReviewRelationship, reviewRelationship } from "./hub-confirmations.js";
+import { createConfigServices, migrateHubNativeSearchPlan } from "./hub-bootstrap.js";
+import { canReviewRelationship, executeAssistantPendingAction, reviewRelationship } from "./hub-confirmations.js";
 import {
   assertMemoryIdentitySeparation, isLoopbackEndpointUrl, resolveAgentModelAndThinking,
   resolveHubOrchestratorTargetEnvId, type HubEventListener, type HubExtensionsBundle,
@@ -118,7 +125,8 @@ export interface HubInternals {
 }
 
 export type HubWiredServices = Omit<HubServiceRegistry, "rootConversation"> & {
-  appleHealth: ReturnType<typeof createHubAppleHealthWiring>; _rt: HubInternals;
+  appleHealth: ReturnType<typeof createHubAppleHealthService>;
+  _rt: HubInternals;
 };
 
 const BG = BACKGROUND_CONTEXT;
@@ -128,39 +136,27 @@ const DEFAULT_MEM_URLS = {
   ollama: "http://127.0.0.1:11434",
 } as const;
 
-const extClientIdOf = (role?: P.RolePreset) =>
-  role?.external ? role.externalClientId?.trim() || P.externalClientConnectionId(role.external) : undefined;
-const hasRoleWithClient = (roles: Record<string, P.RolePreset>, cid: string) =>
-  Object.values(roles).some((r) => extClientIdOf(r) === cid);
-
 export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServices {
   const {
     config, envManager: em, harness, connectionManager: cm, uploads, identityFiles, models,
     providerId, providerManager: pm, defaultIdentityDir, mainWorkspaceDir, settingsStore: ss, ext,
   } = p;
-  const redact = (t: string) => cm.redact(t);
-  const redactAsst = (t: string) => redact(P.redactSensitiveText(t));
-  const live = () => ss.get();
-  const dirty = (k: ClusterDirtyKind) => rt._notifyClusterDirty(k);
-  const bcastCaps = () => rt._broadcastCapabilities();
-  const bcastVoice = () => rt._broadcastVoice();
+  const redact = (t: string) => cm.redact(t), redactAsst = (t: string) => redact(P.redactSensitiveText(t));
+  const live = () => ss.get(), dirty = (k: ClusterDirtyKind) => rt._notifyClusterDirty(k);
+  const bcastCaps = () => rt._broadcastCapabilities(), bcastVoice = () => rt._broadcastVoice();
   const steer = (req: SteerTicketParams, ctx?: Context) => rt.steerTicket(req, ctx);
-  const orchAgent = () => rt._resolveOrchestratorAgent();
-  const effMem = () => rt._effectiveMemoryConfig(live().memory);
-  const settingsView = () => rt.getSettingsView();
-  const providers = () => rt.listProviders();
-  const envs = () => em.listEnvs();
+  const orchAgent = () => rt._resolveOrchestratorAgent(), effMem = () => rt._effectiveMemoryConfig(live().memory);
+  const settingsView = () => rt.getSettingsView(), providers = () => rt.listProviders(), envs = () => em.listEnvs();
   const logErr = (tag: string) => (e: unknown) => console.error(tag, redact(e instanceof Error ? e.message : String(e)));
 
   const listeners = new Set<HubEventListener>();
+  const emit = (fn: (l: HubEventListener) => void) => listeners.forEach(fn);
   const inlineWaiters = new InlineDispatchWaiters();
   const ticketBoard = new TicketBoardProjection();
   const externalTelemetry = new ExternalTelemetryCache();
   const delivery = new HubDeliveryCoordinator(harness);
   const turnContext = new TurnContextReader(harness);
-  const computer = ext.computerController;
-  const mr = ext.memoryRuntime;
-  const bm = mr.builtinMemory;
+  const computer = ext.computerController, mr = ext.memoryRuntime, bm = mr.builtinMemory;
   const assistantEchoSuppressor = new AssistantEchoSuppressor();
 
   const _rt = {
@@ -170,8 +166,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     hasCustomStorage: Boolean(p.hasCustomStorage), activeRootConversation: p.rootConversation,
     listeners, inlineWaiters, ticketBoard, externalTelemetry, delivery, turnContext, computer,
     voiceTranscriptions: new Map<string, Promise<P.ChatAttachment>>(),
-    contextPreferenceUpdates: new Set<Promise<void>>(),
-    contextPackage: null, contextPackageLoad: null,
+    contextPreferenceUpdates: new Set<Promise<void>>(), contextPackage: null, contextPackageLoad: null,
     contextEnabled: false, ttsEnabled: false, webSearchAvailable: true, assistantActive: false,
     uploadCleanupTimer: null, cleanupRetryTimer: null, cleanupRetryDelayMs: 500,
     bootCompleted: false, recovering: true, acceptingNewWork: true, closed: false, androidHubId: "",
@@ -225,7 +220,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   });
   const watchdog = new HubWatchdog({
     harness, getRootConversation: () => _rt.activeRootConversation,
-    revokeTicketConnections: (tid) => { void cm.revoke(tid); },
+    revokeTicketConnections: (tid) => void cm.revoke(tid),
     isClosed: () => _rt.closed, isHandoverBarrierActive: () => _rt.handoverBarrierActive,
     getWatchdogMinutes: () => live().executor.watchdogMinutes ?? 0,
     checkIntervalMs: p.watchdogCheckIntervalMs, ...compact({ stallMsOverride: p.watchdogStallMsOverride }),
@@ -239,12 +234,34 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const history = new KuloConversationHistory({ harness, stateDir: config.stateDir });
   const assistantLedger = new AssistantLedger({ stateDir: config.stateDir });
   assistantLedger.setOnWrite(() => dirty("assistant"));
-  const { ambientModel, sparkMail, larkConnector } = createHubAssistantServices({
-    harness, envManager: em, ledger: assistantLedger, redact: redactAsst,
-    model: { stateDir: config.stateDir, models, defaultModel: () => orchAgent().model, modelConfig: () => live().model },
-    onLarkEvents: (prof, evs) => rt._ingestInternalAssistantEvents("lark-cli", evs, `lark:${prof}`),
+  const snapAsst = () => harness.snapshot(AssistantDoc, BG);
+  const commitAsst = <T>(fn: (doc: AssistantDurableState) => T): Promise<T> =>
+    harness.commit(async (tx) => {
+      const doc = await tx.doc(AssistantDoc);
+      ensureAssistantState(doc);
+      return fn(doc);
+    }, BG);
+  const patchAsst = (mutate: (doc: AssistantDurableState) => void) =>
+    commitAsst((doc) => {
+      mutate(doc);
+      doc.revision += 1;
+    });
+  const ambientModel = new AmbientModelService({
+    stateDir: config.stateDir, models, defaultModel: () => orchAgent().model, modelConfig: () => live().model, redact: redactAsst,
+    persistedConfig: async () => (await snapAsst())?.backgroundModel ?? { mode: "auto", revision: 1 },
+    saveConfig: (next) => patchAsst((doc) => { doc.backgroundModel = next; }),
   });
-  const appleHealth = createHubAppleHealthWiring(harness, {
+  const sparkMail = new SparkMailService({
+    listOnlineEnvs: envs, callConnector: (envId, req, timeoutMs) => em.callConnector(envId, req, timeoutMs),
+    isEnabled: async () => Boolean((await snapAsst())?.spark?.enabled), redact: redactAsst,
+  });
+  const larkConnector = new LarkConnectorService({
+    persistedConfig: async () => (await snapAsst())?.lark ?? { enabled: false, selectedProfiles: [] },
+    saveConfig: (next) => patchAsst((doc) => { doc.lark = { enabled: next.enabled, selectedProfiles: [...next.selectedProfiles] }; }),
+    cursorStore: assistantLedger.larkCursorStore(), redact: redactAsst,
+    onEvents: (prof, evs) => rt._ingestInternalAssistantEvents("lark-cli", evs, `lark:${prof}`),
+  });
+  const appleHealth = createHubAppleHealthService(harness, {
     stateDir: config.stateDir, identityDir: config.identityDir,
     getIdentityDir: () => S.resolveEffectiveIdentityDir(live(), defaultIdentityDir),
     ambientModel, uploads, isAssistantCloudCapped: () => usageCaps.isCappedFor("assistant").capped,
@@ -256,46 +273,50 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const homeAssistant = new HomeAssistantService({
     vault: cm.localVault, ledger: assistantLedger, stateDir: config.stateDir, lanAudioRelay: haLanAudio, redact: redactAsst,
     persistedConfig: async () => {
-      const raw = (await harness.snapshot(AssistantDoc, BG))?.homeAssistant ?? { enabled: false };
-      if (raw.enabled && raw.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused((raw as { boundNodeId?: string }).boundNodeId)) {
-        return { ...raw, enabled: false };
-      }
-      return raw;
+      const raw = (await snapAsst())?.homeAssistant ?? { enabled: false };
+      return raw.enabled && raw.baseUrl && isLoopbackEndpointUrl(raw.baseUrl) && rt._isLoopbackPaused((raw as { boundNodeId?: string }).boundNodeId)
+        ? { ...raw, enabled: false } : raw;
     },
-    saveConfig: async (next) => {
-      await harness.commit(async (tx) => {
-        const doc = await tx.doc(AssistantDoc);
-        ensureAssistantState(doc);
-        const hc = _rt.clusterHostContext;
-        const boundNodeId = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl) && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
-        doc.homeAssistant = compact({
-          enabled: next.enabled, baseUrl: next.baseUrl || undefined,
-          sentinel: next.sentinel, announce: next.announce, boundNodeId,
-        }) as typeof doc.homeAssistant;
-        doc.revision += 1;
-      }, BG);
-    },
-    onAlertEvent: (ev) => { void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(() => {}); },
-    onSituationResolved: (key) => { void assistantRuntime.coordinator.resolveSituationByKey(key).catch(() => {}); },
+    saveConfig: (next) => patchAsst((doc) => {
+      const hc = _rt.clusterHostContext;
+      const boundNodeId = next.baseUrl && isLoopbackEndpointUrl(next.baseUrl) && hc && hc.localNodeId !== "local" ? hc.localNodeId : undefined;
+      doc.homeAssistant = compact({
+        enabled: next.enabled, baseUrl: next.baseUrl || undefined, sentinel: next.sentinel, announce: next.announce, boundNodeId,
+      }) as typeof doc.homeAssistant;
+    }),
+    onAlertEvent: (ev) => void rt._ingestInternalAssistantEvents("home-assistant", [ev]).catch(() => {}),
+    onSituationResolved: (key) => void assistantCoordinator.resolveSituationByKey(key).catch(() => {}),
     synthesizeTts: (text) => voice.synthesize(text).then((o) => ({ bytes: o.bytes, mimeType: o.mimeType }), () => undefined),
     lanHttpEndpoint: () => _rt.lanHttpEndpointProvider?.(),
     completeVisionJson: (inp) => ambientModel.completeZeroToolVisionJson(inp),
   });
   if (homeAssistant.sentinel) em.protectPaths([homeAssistant.sentinel.snapshotDir]);
 
-  const assistantRuntime = createHubAssistantRuntime({
-    harness, ledger: assistantLedger, ambientModel, echoSuppressor: assistantEchoSuppressor,
-    envManager: em, uploads, sparkMail, homeAssistant, larkConnector, redact: redactAsst,
-    agentName: () => live().presentation.agentName,
-    isForegroundBusy: () => voiceCalls.hasActiveCalls() || topics.inspectBusyTopics().length > 0,
-    isVoiceCallActive: () => voiceCalls.hasActiveCalls(),
+  const isAsstCloudCapped = () => usageCaps.isCappedFor("assistant").capped;
+  const asstShared = {
+    harness, redact: redactAsst, agentName: () => live().presentation.agentName,
     canMutateState: () => !_rt.closed && !_rt.recovering && !_rt.handoverBarrierActive,
-    isAssistantCloudCapped: () => usageCaps.isCappedFor("assistant").capped,
-    isMainModelLocal: () => {
-      const a = orchAgent();
-      const m = models.getModel(a.model.provider, a.model.modelId);
-      return Boolean(m?.baseUrl && isPrivateLocalModelEndpoint(m.baseUrl));
+    isVoiceCallActive: () => voiceCalls.hasActiveCalls(),
+    queueChat: <T>(tid: string, fn: () => Promise<T>) => delivery.queueChat(tid, fn),
+    resolveWatchedTopic: (tid: string, ctx: Context) => topics.resolveWatchedTopic(tid, ctx),
+    resumeIfNotRecovering: () => runtimeGates.resumeIfNotRecovering(),
+    onItemsChanged: (rev: number, items: P.AssistantItemView[]) => rt._emitAssistantItems(rev, items),
+    onTopicsChanged: (ts: P.TopicSummary[]) => topics.emitTopics(ts),
+    emitNotification: (ev: P.MainSessionNotificationEvent) => emit((l) => l.onNotification?.(ev)),
+  };
+  const assistantProactiveWake = new AssistantProactiveWakeService({
+    ...asstShared,
+    shouldSkipCloudWake: async () => {
+      if (!isAsstCloudCapped()) return false;
+      const a = orchAgent(), m = models.getModel(a.model.provider, a.model.modelId);
+      return !Boolean(m?.baseUrl && isPrivateLocalModelEndpoint(m.baseUrl));
     },
+    recordSelfNotification: (body) => assistantEchoSuppressor.recordSelfNotification(body),
+  });
+  const assistantCoordinator = new AssistantCoordinator({
+    ...asstShared, ledger: assistantLedger, ambientModel,
+    isForegroundBusy: () => voiceCalls.hasActiveCalls() || topics.inspectBusyTopics().length > 0,
+    onTopicContentChanged: (tid) => topics.refreshTopic(tid),
     createDetachedOrchestratorConversation: async (ctx) => ({
       id: (await harness.createConversation({
         ownership: { kind: "ownerless" },
@@ -305,21 +326,55 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
         },
       }, ctx)).id,
     }),
-    queueChat: (tid, fn) => delivery.queueChat(tid, fn),
-    resolveWatchedTopic: (tid, ctx) => topics.resolveWatchedTopic(tid, ctx),
-    resumeIfNotRecovering: () => runtimeGates.resumeIfNotRecovering(),
-    onItemsChanged: (rev, items) => rt._emitAssistantItems(rev, items),
-    onTopicsChanged: (ts) => topics.emitTopics(ts),
-    onTopicContentChanged: (tid) => topics.refreshTopic(tid),
-    emitNotification: (ev) => { for (const l of listeners) l.onNotification?.(ev); },
+    envDisplayName: (envId) => em.getEnvDescriptor(envId)?.name,
+    shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(true)),
+    materializeSnapshot: async (snapshotRef, convId) => {
+      const s = homeAssistant.sentinel?.readTemporarySnapshot(snapshotRef);
+      if (!s) return undefined;
+      const asset = uploads.saveUpload({
+        name: s.fileName, mimeType: s.mimeType, bytes: s.bytes,
+        ownerId: "assistant:home-assistant", idempotencyKey: `ha-snapshot:${snapshotRef}`,
+      });
+      uploads.bindAttachments([asset], `conversation:${convId}`, "assistant:home-assistant");
+      return asset;
+    },
+    executeProactiveWake: (input) => assistantProactiveWake.executeWake(input),
+    onCardAlertNotification: (input) => assistantProactiveWake.emitCardAlertNotification(input),
+    onAlertSurfaced: (ev) => {
+      const text = ev.summary.includes(ev.title) ? ev.summary : `${ev.title}：${ev.summary}`;
+      void homeAssistant.announce({ text, urgency: ev.urgency, critical: isCriticalSafetyAlert(ev), situationId: ev.situationId }).catch(() => {});
+    },
+    onMutedAppsChanged: (mutedApps) =>
+      void snapAsst().then((s) => em.setConnectorConfig({ driverId: "macos-notifications", enabled: Boolean(s?.enabled), mutedApps })).catch(() => {}),
+    executePendingAction: (action) => executeAssistantPendingAction(rt, action),
   });
-  const closeHealthBridge = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantRuntime.proactiveWake }).close;
+  const assistantSorter = new AssistantSorter({
+    ledger: assistantLedger, ambientModel, echoSuppressor: assistantEchoSuppressor, redact: redactAsst,
+    getWatchConfig: async () => {
+      const s = await snapAsst();
+      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours });
+    },
+    shouldSkipCloudModel: async () => isAsstCloudCapped() && (await ambientModel.willUseCloudModel(false)),
+    isCloudCapped: isAsstCloudCapped,
+    onNotifyBrain: (payload) => assistantCoordinator.enqueueEscalation(payload),
+  });
+  const assistantWatchRules: AssistantWatchRuleHost = {
+    list: async () => {
+      const s = await snapAsst();
+      return compact({ rules: listEffectiveWatchRules(s?.watchRules), quietHours: s?.quietHours, mutedApps: s?.mutedApps ? [...s.mutedApps] : [] });
+    },
+    create: (draft) => commitAsst((doc) => createWatchRuleInDoc(doc, draft, Date.now())),
+    update: (ruleId, patch) => commitAsst((doc) => updateWatchRuleInDoc(doc, ruleId, patch, Date.now())),
+    remove: (ruleId) => commitAsst((doc) => deleteWatchRuleInDoc(doc, ruleId)),
+    setQuietHours: (qh) => commitAsst((doc) => setQuietHoursInDoc(doc, qh)),
+  };
+  const closeHealthBridge = bindHubHealthWatchBridge({ appleHealth, harness, proactiveWake: assistantProactiveWake }).close;
   em.setConnectorHandlers({ onEvents: (envId, batch) => rt._ingestConnectorBatch(envId, batch) });
 
   const extensions = new KuloExtensions({
     harness, stateDir: config.stateDir, operationTask: ext.extensionsExt.operationTask, packages: p.extensionPackages,
     compaction: { enable: () => rt._enableContextExtension(), stop: () => rt._stopContextExtension() },
-    onChange: () => { void bcastCaps().catch(logErr("[KuloExtensions]")); },
+    onChange: () => void bcastCaps().catch(logErr("[KuloExtensions]")),
   });
   const memoryLlmBridge = new MemoryLlmBridge({ stateDir: config.stateDir, models, redact });
   const memoryService = new KuloMemoryService({
@@ -327,7 +382,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     local: new HindsightLocalService({ stateDir: config.stateDir, bridgeFile: memoryLlmBridge.descriptorPath }),
     credentials: p.credentialStore, settings: settingsView, memory: () => live().memory,
     validateMemory: (mem) => assertMemoryIdentitySeparation(mem, config, em),
-    applied: async (doc) => { await rt._applyAndEmitSettings(doc, BG); },
+    applied: async (doc) => void (await rt._applyAndEmitSettings(doc, BG)),
     validateKuloModel: async (cid, mid) => {
       const prov = (await providers()).find((i) => i.id === cid);
       if (!prov) return { ok: false, error: `未找到模型连接 ${cid}，请先在「模型」设置添加。` };
@@ -338,6 +393,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     resolveModelCredential: async (m) => m.provider === "kulo" || !m.connectionId ? undefined
       : pm?.resolveServiceApiKey(m.connectionId, m.model, m.baseUrl ?? DEFAULT_MEM_URLS[m.provider]),
     resolveServiceCredential: async (cid, mid, url) => pm?.resolveProbeApiKey(cid, url) ?? pm?.resolveServiceApiKey(cid, mid, url),
+  });
+  const projects = new KuloProjects({
+    harness, envManager: em, stopTicket: (id, r) => rt.stopTicket(id, r),
+    onChanged: () => void rt._broadcastProjects().catch((e) => console.error("[KuloProjects]", e)),
+    onProjectDeleted: (id, cids, ctx) => mr.onProjectDeleted(id, cids, ctx),
+    onTopicMoved: (id, pid, ctx) => mr.onTopicMoved(id, pid, ctx),
   });
   const skills = new KuloSkills({
     harness, stateDir: config.stateDir,
@@ -354,126 +415,23 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
   const imageConfiguration = new KuloImageConfiguration({
     harness, capabilities, providers, discover: (req) => rt.discoverProviderModels(req), onChanged: bcastCaps,
   });
-
-  const commitAgentOp = async <T extends object>(
-    bucket: "commits" | "clientCommits" | "removals", opKey: string, fp: string, commit: T, conflictMsg: string,
-    apply: (doc: S.KuloDurableSettings, tx: Parameters<Parameters<typeof harness.commit>[0]>[0]) => Promise<void> | void,
-  ) => rt._applyAndEmitSettings(await harness.commit(async (tx) => {
-    const doc = await tx.doc(S.KuloSettingsDoc);
-    const ops = await tx.doc(AgentConfigurationDoc);
-    const prior = (ops[bucket] as Record<string, { fingerprint: string }> | undefined)?.[opKey];
-    if (prior) {
-      if (prior.fingerprint !== fp) throw new S.SettingsUpdateError(409, conflictMsg);
-      return cloneDurable(doc) as S.KuloDurableSettings;
-    }
-    await apply(doc, tx);
-    if (!ops[bucket]) ops[bucket] = {};
-    (ops[bucket] as Record<string, unknown>)[opKey] = cloneDurable(commit);
-    return cloneDurable(doc) as S.KuloDurableSettings;
-  }, BG), BG);
-
-  const modelConfiguration = new KuloModelConfiguration({
-    harness, settings: settingsView, providers, redact, rememberSecrets: (v) => cm.rememberSecrets(v),
-    discover: (r) => rt.discoverProviderModels(r), probe: (r, s) => rt.probeModel(r, s),
-    resolveMetadata: (r) => rt.resolveModelMetadata(r), onChanged: bcastCaps,
-    hasSavedProviderKey: async (id, url) => Boolean(await pm?.resolveProbeApiKey(id, url)),
-    saveProvider: async ({ provider, expectedSettingsRevision, defaultModelId, apiKey, operationKey, fingerprint, commit }) => {
-      let prevCred: Credential | undefined;
-      let wroteCred = false;
-      const origin = new URL(provider.baseUrl).origin;
-      const nextDoc = await harness.commit(async (tx) => {
-        const doc = await tx.doc(S.KuloSettingsDoc);
-        const ops = await tx.doc(ModelConfigurationDoc);
-        const prior = ops.commits?.[operationKey];
-        if (prior) {
-          if (prior.fingerprint !== fingerprint) throw new S.SettingsUpdateError(409, "此模型保存标识已用于另一份配置。");
-          return cloneDurable(doc) as S.KuloDurableSettings;
-        }
-        const model = {
-          ...cloneDurable(doc.model), customProviders: [...(doc.model.customProviders ?? []).filter((i) => i.id !== provider.id), provider],
-          ...(defaultModelId ? { defaultProvider: provider.id, defaultModel: defaultModelId, mainBrain: undefined } : {}),
-        };
-        S.applySettingsBlockUpdate(doc, "model", expectedSettingsRevision, model);
-        if (apiKey) {
-          await p.credentialStore.modify(provider.id, async (cur) => {
-            prevCred = cur;
-            wroteCred = true;
-            return { type: "api_key", key: apiKey, env: { ...(cur?.type === "api_key" ? cur.env : undefined), [API_KEY_ORIGIN_ENV]: origin } };
-          });
-        }
-        ops.commits ??= {};
-        ops.commits[operationKey] = cloneDurable(commit);
-        return cloneDurable(doc) as S.KuloDurableSettings;
-      }, BG).catch(async (cause: unknown) => {
-        if (wroteCred) {
-          await p.credentialStore.modify(provider.id, async (cur) =>
-            cur?.type === "api_key" && cur.key === apiKey && cur.env?.[API_KEY_ORIGIN_ENV] === origin ? prevCred : cur);
-        }
-        throw cause;
-      });
-      return rt._applyAndEmitSettings(nextDoc, BG);
-    },
-  });
   const externalClientQuotas = new ExternalAgentQuotaService({
     getClients: () => P.deriveConnectedExternalClients(live().roles, live().externalClients),
     getEnvDescriptor: (id) => em.getEnvDescriptor(id), getEnvConnectionState: (id) => em.getConnectionState(id),
     requestQuota: (id, binding, sig) => em.requestExternalAgent(id, { operation: "quota", binding }, sig), redact,
   });
-  const agentConfiguration = new KuloAgentConfiguration({
-    harness, settings: settingsView, envs, redact,
-    projects: async () => (await projects.list(BG)).map((pr) => ({ id: pr.id, name: pr.name, envId: pr.deviceId })),
-    request: (id, req) => em.requestExternalAgent(id, req),
-    verifyRoundtrip: (draft, nonce) => externalClientAdmin.verifyRoundtrip(draft, nonce),
-    saveRole: ({ role, models: roleModels, expectedRevision, operationKey, fingerprint, commit }) =>
-      commitAgentOp("commits", operationKey, fingerprint, commit, "此保存标识已用于其他智能体配置。", (doc) => {
-        const cid = role.externalClientId;
-        const oldCid = extClientIdOf(doc.roles[role.id]);
-        const nextRoles = { ...cloneDurable(doc.roles), [role.id]: role };
-        const removeIds = oldCid && oldCid !== cid && !hasRoleWithClient(nextRoles, oldCid) ? [oldCid] : undefined;
-        S.applySettingsBlockUpdate(doc, "roles", expectedRevision, nextRoles, compact({
-          externalAgents: true, clientModels: cid && roleModels ? { [cid]: roleModels } : undefined, removeClientIds: removeIds,
-        }));
-      }),
-    saveClient: ({ client, expectedRevision, operationKey, fingerprint, commit }) =>
-      commitAgentOp("clientCommits", operationKey, fingerprint, commit, "此保存标识已用于另一份客户端连接配置。", (doc) => {
-        S.syncExternalClientsInSettings(doc);
-        const wasVerified = Boolean(doc.externalClients?.[client.id]?.verifiedAt);
-        const nextRoles = cloneDurable(doc.roles);
-        const binding = S.bindingFromExternalClient(client);
-        for (const r of Object.values(nextRoles)) {
-          if (extClientIdOf(r) !== client.id) continue;
-          r.externalClientId = client.id;
-          r.external = cloneDurable(binding);
-          if (!wasVerified && client.verifiedAt && P.isSupportedExternalAgentKind(client.kind) && r.enabled === false) r.enabled = true;
-          else if (!client.verifiedAt || !P.isSupportedExternalAgentKind(client.kind)) r.enabled = false;
-        }
-        S.applySettingsBlockUpdate(doc, "roles", expectedRevision, nextRoles, {
-          externalAgents: true, upsertClients: { [client.id]: cloneDurable(client) }, summaryOverride: `连接外部客户端（${client.kind}）`,
-        });
-      }),
-    removeRole: ({ agentId, expectedRevision, operationKey, fingerprint, commit }) =>
-      commitAgentOp("removals", operationKey, fingerprint, commit, "此移除标识已用于另一项操作。", async (doc, tx) => {
-        const oldCid = extClientIdOf(doc.roles[agentId]);
-        if (!oldCid) throw new S.SettingsUpdateError(400, "外部智能体不存在。");
-        if (Object.values((await tx.doc(KuloStateDoc)).tickets).some((tk) => tk.role === agentId && isTicketUnfinished(tk))) {
-          throw new S.SettingsUpdateError(409, "请先停止或完成该智能体的未结束任务。");
-        }
-        const roles = { ...cloneDurable(doc.roles) };
-        delete roles[agentId];
-        S.applySettingsBlockUpdate(doc, "roles", expectedRevision, roles, compact({
-          externalAgents: true, removeClientIds: !hasRoleWithClient(roles, oldCid) ? [oldCid] : undefined,
-        }));
-      }),
+  const { modelConfiguration, agentConfiguration } = createConfigServices({
+    rt, harness, envManager: em, credentialStore: p.credentialStore, providerManager: pm, projects,
+    getExternalClientAdmin: () => externalClientAdmin, redact, rememberSecrets: (v) => cm.rememberSecrets(v),
   });
-
   const search = new KuloSearch({
     harness, stateDir: config.stateDir, credentials: p.credentialStore,
-    migrateNativePlan: (plan) => rt._migrateNativeSearchPlan(plan), onChanged: bcastCaps,
+    migrateNativePlan: (plan) => migrateHubNativeSearchPlan(rt, plan), onChanged: bcastCaps,
   });
   const voice = new KuloVoiceService({
     harness, credentials: p.credentialStore, onChanged: bcastVoice,
     resolveModel: (pid, mid) => pm?.resolveConfiguredModel(pid, mid) ?? Promise.resolve(undefined),
-    asr: p.voiceAsr ?? new LocalVoiceAsr({ stateDir: config.stateDir, onStatus: () => { void bcastVoice().catch(logErr("[KuloVoice]")); } }),
+    asr: p.voiceAsr ?? new LocalVoiceAsr({ stateDir: config.stateDir, onStatus: () => void bcastVoice().catch(logErr("[KuloVoice]")) }),
   });
   const voiceCalls = new KuloVoiceCalls({
     voice, openLive: p.voiceOpenLive,
@@ -486,8 +444,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       if (topic.archived) throw new VoiceError(409, "topic_archived", "会话已归档，请还原后再发起语音通话。");
     },
     context: async (topicId) => {
-      const cache = await rt._voiceTopic(topicId);
-      const st = await harness.snapshot(KuloStateDoc, BG);
+      const cache = await rt._voiceTopic(topicId), st = await harness.snapshot(KuloStateDoc, BG);
       for (const tk of Object.values(st?.tickets ?? {})) {
         if (tk.originTopicId === topicId && tk.latestReport?.summary && !isSilentRecoveryFailure(st!, tk)) {
           voiceCalls.taskUpdated(topicId, tk.id, redact(tk.latestReport.summary), tk.status);
@@ -506,10 +463,10 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
       const prompt = `[Voice Call Request]\n${text}\nFulfill this spoken request in the active conversation context `
         + "(delegate complex work via kulo_dispatch, or update existing work via kulo_steer). "
         + "Publish full deliverables to this chat and reply with concise, verified facts and status suitable for spoken summary.";
-      await rt.sendUserMessage(
-        prompt,
-        { topicId: target.topicId, expectedConversationId: target.conversationId, principalId, requestId: `voice:${callId}:${delegationId}`, voiceDelegation: true },
-      );
+      await rt.sendUserMessage(prompt, {
+        topicId: target.topicId, expectedConversationId: target.conversationId, principalId,
+        requestId: `voice:${callId}:${delegationId}`, voiceDelegation: true,
+      });
     },
     summary: (inp) => rt._recordVoiceCallSummary(inp),
   });
@@ -519,12 +476,6 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     validateInput: (id, src) => mediaDelivery.validateMediaInput(id, src),
     onCreated: (j) => j.source.ticketId ? rt._recordTicketOutwardAction(j.source.ticketId, undefined, "media", `media:${j.kind}:${j.modelId}`) : undefined,
     onCompleted: (j) => mediaDelivery.onMediaCompleted(j), onSettled: (j) => mediaDelivery.onMediaSettled(j),
-  });
-  const projects = new KuloProjects({
-    harness, envManager: em, stopTicket: (id, r) => rt.stopTicket(id, r),
-    onChanged: () => { void rt._broadcastProjects().catch((e) => console.error("[KuloProjects]", e)); },
-    onProjectDeleted: (id, cids, ctx) => mr.onProjectDeleted(id, cids, ctx),
-    onTopicMoved: (id, pid, ctx) => mr.onTopicMoved(id, pid, ctx),
   });
   const uiCards = new KuloUiCards({
     harness,
@@ -539,12 +490,12 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     },
     onChange: (card) => {
       projection.rememberCard(card);
-      for (const l of listeners) l.onUiCard?.(card);
+      emit((l) => l.onUiCard?.(card));
       topics.refreshByConversation(card.originConversationId);
       void settingsAssistant.refreshIfConversation(card.originConversationId);
     },
     isAcpMainBrainActive: () => mainBrain?.runner.isActiveForSettings() ?? false,
-    onAcpMainBrainCardTurn: (inp) => { mainBrain?.runner.enqueueTurn(inp); },
+    onAcpMainBrainCardTurn: (inp) => mainBrain?.runner.enqueueTurn(inp),
   });
   const actionConfirmations = new KuloActionConfirmations({ harness, uiCards });
   const saSurface = (tc?: P.SettingsAssistantContext | null) =>
@@ -572,9 +523,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     workspaceRead: (cid) => rt.getCapabilitiesSnapshot(cid), extensionsRead: (cid) => extensions.snapshot(cid),
     scheduledTasks: async () => (await rt.getBoardSnapshot(BG)).tickets.filter((t) => t.schedule && t.schedule.deletedAt === undefined),
     applyWorkspaceOperation: async (op) => {
-      if (op.kind === "extension-remove") {
-        return extensions.request({ id: op.id, operation: "remove", expectedRevision: op.expectedRevision, commandId: op.commandId });
-      }
+      if (op.kind === "extension-remove") return extensions.request({ id: op.id, operation: "remove", expectedRevision: op.expectedRevision, commandId: op.commandId });
       if (op.kind === "capability-remove") return capabilities.remove(op.id, op.expectedRevision, op.commandId);
       if (op.kind === "capability-restore") return capabilities.restorePreferences(op);
       const action = op.kind === "skill-enabled" ? (op.enabled ? "enable" : "disable") : "remove";
@@ -587,15 +536,17 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     isOfficialNativeSearchAllowed: (pid) => pm?.isOfficialNativeSearchAllowed(pid) ?? false,
     tools: (ctx, exts) => rt._resolveExtensionsTools(exts ?? [], saSurface(ctx)),
     preloadedToolNames: (ctx) => resolveSettingsPreloadedTools(saSurface(ctx)),
-    removeProviderAuth: async (pid) => { if (pm) await pm.logout(pid); else await models.logout(pid); },
+    removeProviderAuth: async (pid) => {
+      if (pm) await pm.logout(pid);
+      else await models.logout(pid);
+    },
     hydrateConversation: (cid) => projection.hydrateCards(cid), display: (v, cid) => projection.projectSettingsDisplay(v, cid),
     applied: async (doc) => {
-      await rt._applyLiveSettings(doc, BG);
+      await rt._applyAndEmitSettings(doc, BG);
       notifySlotWaiters();
-      rt._emitSettings(settingsView());
       await rt._broadcastTickets(BG);
     },
-    emit: (snap) => { for (const l of listeners) l.onSettingsAssistant?.(snap); },
+    emit: (snap) => emit((l) => l.onSettingsAssistant?.(snap)),
   });
 
   const core = {
@@ -620,7 +571,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     isMainBrainBusy: (cid) => mainBrain?.runner.isBusy(cid) ?? false,
     hasPendingMediaRelay: (cid) => mediaDelivery?.hasPendingRelay(cid) ?? false,
     decorateNotification: (ev, entries, maxId) => {
-      const dec = assistantRuntime.proactiveWake.decorateTopicNotification(ev, entries, maxId);
+      const dec = assistantProactiveWake.decorateTopicNotification(ev, entries, maxId);
       if (dec) assistantEchoSuppressor.recordSelfNotification(dec.summary);
       return dec;
     },
@@ -712,7 +663,7 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     ports: {
       redact, fallbackProviderId: providerId, workerTicketTask: ext.workerTicketTask, reconciler: ticketReconciler,
       syncWorkerConversation: (tk, ctx) => rt._syncSingleWorkerConversation(tk, ctx),
-      refreshExternalQuota: (cid) => { void externalClientQuotas.refresh({ clientId: cid, force: false }).catch(() => {}); },
+      refreshExternalQuota: (cid) => void externalClientQuotas.refresh({ clientId: cid, force: false }).catch(() => {}),
     },
   });
   const externalClientAdmin = new ExternalClientAdminService({
@@ -750,10 +701,8 @@ export function wireHubServices(rt: HubRuntime, p: HubRuntimeInit): HubWiredServ
     uiCards, actionConfirmations, projects, skills, capabilities, imageConfiguration, modelConfiguration,
     agentConfiguration, externalClientQuotas, usageCaps, search, voice, voiceCalls, mediaJobs, memoryLlmBridge,
     memoryService, memoryRuntime: mr, extensions, history, assistantLedger, ambientModel, appleHealth,
-    mainCheckins: ext.healthWiring.mainCheckins, assistantProactiveWake: assistantRuntime.proactiveWake,
-    assistantWatchRules: assistantRuntime.watchRules, assistantSorter: assistantRuntime.sorter,
-    assistantCoordinator: assistantRuntime.coordinator, sparkMail, haLanAudio, homeAssistant, larkConnector,
-    connectionManager: cm, mcpApps, connections: ext.connections, deviceJoinStaging: ext.deviceJoinStaging,
-    assistantEchoSuppressor, _rt,
+    mainCheckins: ext.healthWiring.mainCheckins, assistantProactiveWake, assistantWatchRules, assistantSorter,
+    assistantCoordinator, sparkMail, haLanAudio, homeAssistant, larkConnector, connectionManager: cm,
+    mcpApps, connections: ext.connections, deviceJoinStaging: ext.deviceJoinStaging, assistantEchoSuppressor, _rt,
   };
 }

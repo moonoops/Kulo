@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, type ConversationId, type Harness, type JsonObject, type TaskId } from "@earendil-works/pi-durable";
+import {
+  AssistantEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID,
+  type ConversationId, type Harness, type JsonObject, type TaskId,
+} from "@earendil-works/pi-durable";
 import type * as P from "@kulo/protocol";
 import * as AC from "../action-confirmations.js";
+import { LARK_BUNDLES } from "../assistant-state.js";
 import { submitAutomaticChatInput } from "../chat-control.js";
+import { isHomeAssistantPreDispatchError, sanitizeServiceData } from "../connectors/home-assistant.js";
 import type { CustomizationCaller, KuloCustomizationService } from "../customization.js";
 import { entryTimestamp } from "../hub-display-projection.js";
 import { buildHostActionResultDraft } from "../hub-host-actions.js";
@@ -23,22 +28,68 @@ import { injectEventToolsInTx } from "../tool-surface.js";
 import type { AndroidToolScope } from "../tools-android.js";
 import type { AskUserForTicketParams, BoardToolParams } from "../tools-router.js";
 import { UiCardError } from "../ui-cards.js";
+import { VoiceError } from "../voice-service.js";
 import type { HubRuntime } from "./hub-runtime.js";
-import { asRecord, compact } from "./validation.js";
+import { asRecord, compact, readNonEmptyString } from "./validation.js";
 
 const BG = BACKGROUND_CONTEXT;
 const MANUAL_TOOLS: Record<string, readonly string[]> = {
   host_action: ["kulo_host_action_decide"], external_permission: ["kulo_external_permission"],
   ticket_decision: ["kulo_ticket_ask_user"], staged_apply: ["kulo_apply_staged_changes"],
-  customization_validate: ["kulo_customization"],
-  memory_service_operation: ["kulo_memory_service_read", "kulo_memory_service_prepare"],
+  customization_validate: ["kulo_customization"], memory_service_operation: ["kulo_memory_service_read", "kulo_memory_service_prepare"],
 };
 
-const warnSkip = (label: string, err: unknown) =>
-  console.warn(`[KuloConfirmation] ${label}`, err instanceof Error ? err.message : String(err));
+const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+const warnSkip = (label: string, err: unknown) => console.warn(`[KuloConfirmation] ${label}`, err instanceof Error ? err.message : String(err));
+const injectTools = (rt: HubRuntime, cid: number, tools: string[]) => rt.harness.commit((tx) => injectEventToolsInTx(tx, cid, tools), BG);
 
-const injectTools = (rt: HubRuntime, cid: number, tools: string[]) =>
-  rt.harness.commit((tx) => injectEventToolsInTx(tx, cid, tools), BG);
+const runHa = async (work: () => Promise<unknown>, fallbackError: string) => {
+  try {
+    await work();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, preDispatch: isHomeAssistantPreDispatchError(err), error: err instanceof Error ? err.message : fallbackError };
+  }
+};
+
+export async function executeAssistantPendingAction(rt: HubRuntime, action: P.AssistantPendingAction) {
+  const ap = action.params;
+  switch (action.kind) {
+    case "spark_create_draft": {
+      const res = await rt.sparkMail.executeConfirmedDraft(compact({
+        replyToThreadId: str(ap.replyToThreadId), to: str(ap.to), subject: str(ap.subject), body: str(ap.body) ?? "",
+      }), action.envId);
+      return compact({ ok: res.ok, preDispatch: res.preDispatch, error: res.error || undefined });
+    }
+    case "ha_call_service":
+      return runHa(() => rt.homeAssistant.callService(compact({
+        domain: str(ap.domain) ?? "", service: str(ap.service) ?? "", entityId: str(ap.entityId),
+        serviceData: ap.serviceData !== undefined ? sanitizeServiceData(ap.serviceData) : undefined, triggerSource: "user_confirmed_l2" as const,
+      })), "HA 服务调用失败。");
+    case "ha_upsert_automation": {
+      const configId = str(ap.configId) ?? "", cfg = asRecord(ap.config);
+      return !configId || !cfg ? { ok: false, preDispatch: true, error: "自动化参数缺失。" }
+        : runHa(() => rt.homeAssistant.upsertAutomation({ configId, config: cfg }), "写入 HA 自动化失败。");
+    }
+    case "ha_delete_automation": {
+      const configId = str(ap.configId) ?? "";
+      return !configId ? { ok: false, preDispatch: true, error: "缺少自动化 ID。" }
+        : runHa(() => rt.homeAssistant.deleteAutomation(configId), "删除 HA 自动化失败。");
+    }
+    case "lark_send_reply": {
+      const profile = readNonEmptyString(ap.profile) ?? "default", text = str(ap.text) ?? "";
+      const res = await rt.larkConnector.executeConfirmedReply(compact({ profile: str(ap.profile), chatId: str(ap.chatId) ?? "", text }));
+      if (res.ok) {
+        rt.assistantEchoSuppressor.recordOutgoing({
+          appId: `lark:${profile}`, body: text, selfSenders: rt.larkConnector.getSelfSenderAliases(profile), requireSenderMatch: true,
+        });
+        LARK_BUNDLES.forEach((appId) => rt.assistantEchoSuppressor.recordOutgoing({ appId, body: text }));
+      }
+      return res;
+    }
+    default: return { ok: false, preDispatch: true, error: "不支持的待确认动作。" };
+  }
+}
 
 async function ensureCard(
   rt: HubRuntime,
@@ -81,12 +132,10 @@ export async function confirmCustomizationValidate(
   if (!caller.canModify) return undefined;
   const s = (await service.status(caller)).session;
   if (!s || s.id !== sid || s.status === "pending" || !s.changedFiles?.length) return undefined;
-  const cid = Number(api.conversationId);
-  const fp = AC.customizationValidateFingerprint(s.id, s.revision, s.changedFiles);
+  const cid = Number(api.conversationId), fp = AC.customizationValidateFingerprint(s.id, s.revision, s.changedFiles);
   if ((await rt.actionConfirmations.lookup(cid, "customization_validate", fp))?.status === "approved") return undefined;
-  const built = AC.buildCustomizationConfirmCard(s.summary, s.changedFiles);
   const c = await ensureCard(rt, {
-    cid, callId: api.callId, kind: "customization_validate", fp, built,
+    cid, callId: api.callId, kind: "customization_validate", fp, built: AC.buildCustomizationConfirmCard(s.summary, s.changedFiles),
     payload: { kind: "customization_validate", sessionId: s.id, revision: s.revision, summary: s.summary, changedFiles: [...s.changedFiles] },
   });
   return {
@@ -115,21 +164,15 @@ export async function handleExternalAgentPermission(
     }
     return res;
   }
-  const st = await rt.harness.snapshot(KuloStateDoc, ctx);
-  const tk = st?.tickets[ticketId];
-  const exec = tk?.externalExecution;
-  if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== runEpoch) {
-    throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
-  }
+  const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[ticketId], exec = tk?.externalExecution;
+  if (!tk || !exec?.runId || tk.status !== "running" || tk.waiting || tk.runEpoch !== runEpoch) throw new Error("外部任务的执行资格已改变，请重新查看待授权操作。");
   const pending = exec.pendingPermissions?.find((p) => p.id === permissionId);
   if (!pending?.choices.length) throw new Error("待授权操作或选项已失效，请重新查看。");
   const redact = (t: string) => rt.connectionManager.redact(t);
-  const choices = pending.choices.map((c) => ({ id: c.id, label: redact(c.label) }));
-  const title = redact(pending.title);
-  const built = AC.buildExternalPermissionCard(title, choices, inp.reason ? redact(inp.reason) : undefined);
+  const choices = pending.choices.map((c) => ({ id: c.id, label: redact(c.label) })), title = redact(pending.title);
   const c = await ensureCard(rt, {
-    cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId,
-    callId: src.callId, kind: "external_permission", fp, built,
+    cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId, callId: src.callId,
+    kind: "external_permission", fp, built: AC.buildExternalPermissionCard(title, choices, inp.reason ? redact(inp.reason) : undefined),
     payload: { kind: "external_permission", ticketId, runEpoch, permissionId, title, choices },
   }, ctx);
   return {
@@ -141,26 +184,21 @@ export async function handleExternalAgentPermission(
 export async function askUserForTicket(
   rt: HubRuntime, params: AskUserForTicketParams, src: { conversationId: number; callId: string }, ctx: Context = BG,
 ) {
-  const st = await rt.harness.snapshot(KuloStateDoc, ctx);
-  const tk = st?.tickets[params.ticketId];
+  const st = await rt.harness.snapshot(KuloStateDoc, ctx), tk = st?.tickets[params.ticketId];
   if (!tk || !isTicketUnfinished(tk)) throw new Error(`任务 '${params.ticketId}' 不存在或已结束。`);
   if ((tk.originConversationId ?? Number(ROOT_CONVERSATION_ID)) !== src.conversationId) throw new Error("该任务不属于当前会话。");
-  const redact = (t: string) => rt.connectionManager.redact(t);
-  const question = redact(params.question.trim());
+  const redact = (t: string) => rt.connectionManager.redact(t), question = redact(params.question.trim());
   if (!question) throw new Error("向用户确认时必须提供清晰的问题描述。");
   const options = (params.options ?? []).slice(0, 11).map((o, i) => compact({
     id: o.id.trim() || `opt_${i}`, label: redact(o.label.trim()).slice(0, 120), tone: o.tone,
-    value: o.value?.trim() ? redact(o.value.trim()).slice(0, 400) : undefined,
-    action: o.action === "stop" ? ("stop" as const) : undefined,
+    value: o.value?.trim() ? redact(o.value.trim()).slice(0, 400) : undefined, action: o.action === "stop" ? ("stop" as const) : undefined,
   })).filter((o) => o.label.length > 0);
-  let cardId: string | undefined;
-  let requestId: string | undefined;
+  let cardId: string | undefined, requestId: string | undefined;
   if (params.showCard !== false) {
     const fp = AC.ticketDecisionFingerprint({ ticketId: tk.id, runEpoch: tk.runEpoch, question, options });
-    const built = AC.buildTicketDecisionCard({ title: tk.title, question, options });
     const c = await ensureCard(rt, {
-      cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId: tk.id,
-      callId: src.callId, kind: "ticket_decision", fp, built,
+      cid: src.conversationId, topicId: st?.conversationToTopic?.[String(src.conversationId)], ticketId: tk.id, callId: src.callId,
+      kind: "ticket_decision", fp, built: AC.buildTicketDecisionCard({ title: tk.title, question, options }),
       payload: { kind: "ticket_decision", ticketId: tk.id, runEpoch: tk.runEpoch, question, options },
     }, ctx);
     cardId = c.cardId;
@@ -183,20 +221,14 @@ export async function askUserForTicket(
 export async function confirmMemoryServiceOperation(
   rt: HubRuntime, inp: { conversationId: number; callId: string; job: P.MemoryServiceJob },
 ): Promise<{ cardId: string; status: "pending" | "approved" | "denied" }> {
-  const { job } = inp;
-  const { operation } = job;
-  if (operation !== "deploy" && operation !== "configure" && operation !== "uninstall") {
-    throw new Error("当前记忆服务操作不需要交互确认卡。");
-  }
+  const { job } = inp, { operation } = job;
+  if (operation !== "deploy" && operation !== "configure" && operation !== "uninstall") throw new Error("当前记忆服务操作不需要交互确认卡。");
   const topicId = (await rt.harness.snapshot(KuloStateDoc, BG))?.conversationToTopic?.[String(inp.conversationId)] ?? "root";
-  const fp = AC.memoryServiceOperationFingerprint({ jobId: job.id, clientId: job.clientId, operation });
-  const built = AC.buildMemoryServiceConfirmCard({ operation, title: job.title, deviceName: job.deviceName, changes: job.changes });
   const c = await ensureCard(rt, {
-    cid: inp.conversationId, topicId, callId: inp.callId, kind: "memory_service_operation", fp, built,
-    payload: {
-      kind: "memory_service_operation", jobId: job.id, clientId: job.clientId, operation,
-      deviceName: job.deviceName, title: job.title, changes: [...job.changes],
-    },
+    cid: inp.conversationId, topicId, callId: inp.callId, kind: "memory_service_operation",
+    fp: AC.memoryServiceOperationFingerprint({ jobId: job.id, clientId: job.clientId, operation }),
+    built: AC.buildMemoryServiceConfirmCard({ operation, title: job.title, deviceName: job.deviceName, changes: job.changes }),
+    payload: { kind: "memory_service_operation", jobId: job.id, clientId: job.clientId, operation, deviceName: job.deviceName, title: job.title, changes: [...job.changes] },
   });
   return { cardId: c.cardId!, status: c.status === "pending_orchestrator" ? "pending" : c.status };
 }
@@ -205,8 +237,7 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
   const card = await rt.uiCards.get(input.cardId);
   if (!card) throw new UiCardError("ui_card_not_found", "卡片不存在。", 404);
   if (!rt._rt.settingsStore.getModel().defaultModel.trim()) throw new UiCardError("model_not_selected", "请先选择供应商和模型。", 400);
-  const st = await rt.harness.snapshot(KuloStateDoc, BG);
-  const cid = card.originConversationId;
+  const st = await rt.harness.snapshot(KuloStateDoc, BG), cid = card.originConversationId;
   if (!isOrchestratorConversation(cid, st)) {
     if (!isActiveSettingsConversation(cid, await rt.harness.snapshot(SettingsAssistantDoc, BG))) {
       throw new UiCardError("content_scope_denied", "请在主对话中提交卡片。", 403);
@@ -239,13 +270,11 @@ export async function submitUiAction(rt: HubRuntime, input: P.UiActionInput): Pr
       },
     });
     if (admitted) {
-      const snap = await rt.harness.snapshot(KuloStateDoc, BG);
-      const tk = snap?.tickets[ticketId];
+      const snap = await rt.harness.snapshot(KuloStateDoc, BG), tk = snap?.tickets[ticketId];
       if (tk) {
         await finalizeTicketStop(rt._rt.ticketControl.finalizeTicketStopDeps(), {
           ticketId, reason: admitted.stoppedReason, epoch: admitted.epoch, previousEpoch: admitted.previousEpoch,
-          ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }),
-          snapshot: snap, ticket: tk,
+          ...compact({ activeTaskId: admitted.activeTaskId, priorWaitingCardId: admitted.priorWaitingCardId }), snapshot: snap, ticket: tk,
         }, BG);
       }
     } else if (receipt.deduplicated && (await rt.harness.snapshot(KuloProjectsDoc, BG))?.cancellations?.[ticketId]) {
@@ -270,16 +299,13 @@ async function runDispatched(
   }
 }
 
-async function applyResolvedConfirmation(
-  rt: HubRuntime, receipt: P.UiActionReceipt, cid: number, actionId: string, values?: P.UiValues,
-) {
+async function applyResolvedConfirmation(rt: HubRuntime, receipt: P.UiActionReceipt, cid: number, actionId: string, values?: P.UiValues) {
   if (receipt.deduplicated) return;
   const res = await rt.actionConfirmations.resolveFromUiSubmit(receipt.cardId, actionId, values);
   if (!res) return;
   const p = res.payload;
   if (res.selectedChoiceId === "manual") {
-    const tools = MANUAL_TOOLS[p.kind] ?? [];
-    const ticketId = "ticketId" in p ? p.ticketId : undefined;
+    const tools = MANUAL_TOOLS[p.kind] ?? [], ticketId = "ticketId" in p ? p.ticketId : undefined;
     await rt.harness.commit(async (tx) => {
       if (tools.length) await injectEventToolsInTx(tx, cid, [...tools]);
       const tk = ticketId ? (await tx.doc(KuloStateDoc)).tickets[ticketId] : undefined;
@@ -300,14 +326,13 @@ async function applyResolvedConfirmation(
       await rt.memoryService.decide(p.jobId, p.clientId, decision);
       if (decision === "confirm") await waitBrieflyForMemoryJob(rt.harness, p.jobId, 4_000);
       await rt.actionConfirmations.markExecuted(res.id);
-    } catch (e) { warnSkip("Memory service operation skipped", e); }
+    } catch (e) {
+      warnSkip("Memory service operation skipped", e);
+    }
     await injectTools(rt, cid, ["kulo_memory_service_read"]);
     return;
   }
-  if (p.kind === "computer_handoff") {
-    await rt.resolveComputerHandoff(p.ticketId, res.status === "approved" ? "done" : "cancel", res.manualInstruction);
-    return;
-  }
+  if (p.kind === "computer_handoff") return rt.resolveComputerHandoff(p.ticketId, res.status === "approved" ? "done" : "cancel", res.manualInstruction);
   if (p.kind === "host_action") {
     await waitBriefly(rt._rt.hostActions.executeResolvedHostAction(res, cid).catch((e) => warnSkip("Host action execution failed", e)), 4_000);
     return;
@@ -321,7 +346,9 @@ async function applyResolvedConfirmation(
         ticketId: p.ticketId, commandId: `ticket-decision:${res.cardId ?? res.id}`,
         text: chosen?.value ?? chosen?.label ?? res.selectedChoiceId, decisionOptionId: res.selectedChoiceId,
       });
-    } catch (e) { warnSkip("Ticket decision resume skipped", e); }
+    } catch (e) {
+      warnSkip("Ticket decision resume skipped", e);
+    }
   } else if (p.kind === "external_permission" && res.selectedChoiceId) {
     await runDispatched(rt, res.id, "External permission execution skipped", "外部权限回应失败",
       () => rt.respondExternalAgentPermission(p.ticketId, p.permissionId, res.selectedChoiceId!, p.runEpoch));
@@ -337,8 +364,7 @@ async function applyResolvedConfirmation(
 export async function reconcileDispatchedConfirmations(rt: HubRuntime, ctx: Context = BG): Promise<void> {
   const redact = (t: string) => rt.connectionManager.redact(t);
   for (const rec of await rt.actionConfirmations.reconcileDispatchedOnStartup(ctx)) {
-    const p = rec.payload;
-    const cmdId = `action-recovery:${rec.id}:unknown`;
+    const p = rec.payload, cmdId = `action-recovery:${rec.id}:unknown`;
     try {
       if (p.kind === "host_action") {
         const notice = redact(`服务在执行已批准的本机操作「${p.summary}」（设备 ${p.envName} / ${p.envId}）期间发生重启或切换，操作已发出但未收到最终回执（未自动重放）。请先通过只读方式核验实际状态，切勿盲目重复执行具有副作用的命令。`);
@@ -359,7 +385,9 @@ export async function reconcileDispatchedConfirmations(rt: HubRuntime, ctx: Cont
           text: "服务在应用已批准操作期间发生重启或切换，当前结果未知且未自动重放。请先只读检查工作区或外部任务现状后再决定下一步。",
         }, ctx);
       }
-    } catch (e) { warnSkip(`Startup unknown ${p.kind} recovery skipped`, e); }
+    } catch (e) {
+      warnSkip(`Startup unknown ${p.kind} recovery skipped`, e);
+    }
   }
 }
 
@@ -368,8 +396,7 @@ export async function handleBoardTool(rt: HubRuntime, params: BoardToolParams, s
   if (params.action === "search" || params.action === "read") {
     if (params.action === "read" && !params.boardId?.trim()) throw new ProjectError(400, "board_id_required", "读取交接板须提供 board_id。");
     const [st, pr, sa] = await Promise.all([
-      rt.harness.snapshot(KuloStateDoc, ctx), rt.harness.snapshot(KuloProjectsDoc, ctx),
-      rt.harness.snapshot(SettingsAssistantDoc, ctx),
+      rt.harness.snapshot(KuloStateDoc, ctx), rt.harness.snapshot(KuloProjectsDoc, ctx), rt.harness.snapshot(SettingsAssistantDoc, ctx),
     ]);
     if (params.action === "read") return { board: readTaskBoard(st, pr, sa, src.conversationId, params.boardId!, redact) };
     const boards = searchTaskBoards(st, pr, sa, src.conversationId, params.query ?? "", params.includeArchived !== false, redact);
@@ -386,8 +413,7 @@ export async function handleBoardTool(rt: HubRuntime, params: BoardToolParams, s
 
 export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Readonly<P.TicketRecord>, ctx: Context) {
   if (!tk.boardId && !tk.reviewTicketId) return {};
-  const st = await rt.harness.snapshot(KuloStateDoc, ctx);
-  const redact = (t: string) => rt.connectionManager.redact(t);
+  const st = await rt.harness.snapshot(KuloStateDoc, ctx), redact = (t: string) => rt.connectionManager.redact(t);
   const boardContext = formatTaskBoardWorkerContext(tk.boardId ? st?.boards?.[tk.boardId] : undefined, redact);
   let reviewContext: string | undefined;
   let reviewMaterialized: Array<{ id: string; name: string; mimeType: string; path: string }> | undefined;
@@ -395,8 +421,7 @@ export async function prepareWorkerCollaborationContext(rt: HubRuntime, tk: Read
   if (target) {
     const col = await collectReviewPackAssets({ target, inspectStagedDiff: (tid, fp) => rt.inspectStagedDiff(tid, fp, ctx), redact });
     if (tk.externalExecution) {
-      const safe = target.id.replace(/[^A-Za-z0-9._-]/g, "_");
-      const owner = `agent:${tk.workerConversationId}`;
+      const safe = target.id.replace(/[^A-Za-z0-9._-]/g, "_"), owner = `agent:${tk.workerConversationId}`;
       const uploadIds = col.assets.map((a) => {
         const saved = rt.uploads.saveUpload({
           name: `review-${safe}-${a.name.replace(/\//g, "_")}`, mimeType: a.mimeType, bytes: a.bytes,
@@ -429,7 +454,8 @@ export async function resolveAndroidInput(rt: HubRuntime, scope: AndroidToolScop
   };
   const ref = asRecord(args.audioRef);
   for (const item of [ref, asRecord(ref?.asset)]) {
-    if (item) for (const k of ["id", "resourceId", "attachmentId", "uri", "url"]) if (item[k] !== undefined) addRef(item[k]);
+    if (!item) continue;
+    ["id", "resourceId", "attachmentId", "uri", "url"].filter((k) => item[k] !== undefined).forEach((k) => addRef(item[k]));
   }
   if (args.filePath !== undefined) addRef(args.filePath);
   if (ids.size !== 1) throw new Error("需要一个明确且一致的音频附件引用。");
@@ -440,18 +466,11 @@ export async function resolveAndroidInput(rt: HubRuntime, scope: AndroidToolScop
   await rt._rt.mediaDelivery.validateMediaInput(id, src);
   const loaded = rt.uploads.getUpload(id);
   if (!loaded || loaded.record.kind !== "audio") throw new Error("只能转写当前任务有权访问的音频附件。");
-  const rec = loaded.record;
-  const uri = `/api/uploads/${id}`;
+  const rec = loaded.record, uri = `/api/uploads/${id}`;
   const sha256 = rec.sha256 ?? createHash("sha256").update(rt.uploads.readUploadBytes(loaded)).digest("hex");
   const { filePath: _p, audioRef: _r, ...rest } = args;
   await scope.assertActive();
-  return {
-    ...rest,
-    audioRef: {
-      id, resourceId: id, uri, url: uri, name: rec.name, mimeType: rec.mimeType,
-      bytes: rec.size, size: rec.size, kind: rec.kind, sha256,
-    },
-  };
+  return { ...rest, audioRef: { id, resourceId: id, uri, url: uri, name: rec.name, mimeType: rec.mimeType, bytes: rec.size, size: rec.size, kind: rec.kind, sha256 } };
 }
 
 export async function canReviewRelationship(rt: HubRuntime): Promise<boolean> {
@@ -484,7 +503,7 @@ export async function reviewRelationship(rt: HubRuntime, inp: { current: string;
     const r = await tx.doc(RelationshipReviewsDoc);
     r.conversationIds = [...r.conversationIds, Number(conv.id)].slice(-128);
   }, BG);
-  const abort = () => { void conv.abort(BG).catch((e) => console.error("[KuloRelationshipAbort]", e)); };
+  const abort = () => void conv.abort(BG).catch((e) => console.error("[KuloRelationshipAbort]", e));
   inp.signal.addEventListener("abort", abort, { once: true });
   try {
     if (inp.signal.aborted) throw new Error("协作关系更新已取消。");
@@ -492,10 +511,7 @@ export async function reviewRelationship(rt: HubRuntime, inp: { current: string;
       type: "input", whenBusy: "reject",
       content: JSON.stringify({
         current: inp.current, newConversationEvidence: inp.updates,
-        currentActivity: {
-          foregroundBusy: false,
-          work: buildRecentWorkSnapshot({ state: st, projects: pr, conversationId: Number(rt.rootConversation.id) }).content,
-        },
+        currentActivity: { foregroundBusy: false, work: buildRecentWorkSnapshot({ state: st, projects: pr, conversationId: Number(rt.rootConversation.id) }).content },
         ...(forgotten.length ? { forgottenTerms: forgotten.map((i) => i.term) } : {}),
       }),
     }, BG);
@@ -520,14 +536,11 @@ export async function computeHubUsageStats(rt: HubRuntime, range: "today" | "7" 
     rt.harness.snapshot(KuloStateDoc, ctx), rt.settingsAssistant.conversationIds(), rt.harness.snapshot(RelationshipReviewsDoc, ctx),
   ]);
   const cids = new Set<number>([Number(ROOT_CONVERSATION_ID), ...settingsIds, ...(reviews?.conversationIds ?? [])]);
-  for (const t of Object.values(st?.topics ?? {})) cids.add(t.conversationId);
-  for (const tk of Object.values(st?.tickets ?? {})) if (tk.updatedAt >= fromMs || isTicketUnfinished(tk)) cids.add(tk.workerConversationId);
-  for (const s of Object.values(st?.subagents ?? {})) if (s.updatedAt >= fromMs || s.state === "running" || s.state === "queued") cids.add(s.conversationId);
-  for (const j of Object.values(st?.topicTitles ?? {})) if (j.conversationId !== undefined) cids.add(j.conversationId);
-  let totalTokens = 0;
-  let totalInput = 0;
-  let totalCacheRead = 0;
-  let turns = 0;
+  Object.values(st?.topics ?? {}).forEach((t) => cids.add(t.conversationId));
+  Object.values(st?.tickets ?? {}).filter((tk) => tk.updatedAt >= fromMs || isTicketUnfinished(tk)).forEach((tk) => cids.add(tk.workerConversationId));
+  Object.values(st?.subagents ?? {}).filter((s) => s.updatedAt >= fromMs || s.state === "running" || s.state === "queued").forEach((s) => cids.add(s.conversationId));
+  Object.values(st?.topicTitles ?? {}).filter((j) => j.conversationId !== undefined).forEach((j) => cids.add(j.conversationId!));
+  let totalTokens = 0, totalInput = 0, totalCacheRead = 0, turns = 0;
   const byModel = new Map<string, P.UsageModelItem>();
   for (const cid of cids) {
     try {
@@ -543,19 +556,14 @@ export async function computeHubUsageStats(rt: HubRuntime, range: "today" | "7" 
         const msg = e.model?.[0] as { model?: string; provider?: string; usage?: Record<string, unknown> } | undefined;
         if (!msg) continue;
         turns += 1;
-        const u = msg.usage;
-        const inp = Number(u?.input ?? 0) || 0;
-        const out = Number(u?.output ?? 0) || 0;
-        const cr = Number(u?.cacheRead ?? 0) || 0;
-        const cw = Number(u?.cacheWrite ?? 0) || 0;
+        const u = msg.usage, inp = Number(u?.input ?? 0) || 0, out = Number(u?.output ?? 0) || 0;
+        const cr = Number(u?.cacheRead ?? 0) || 0, cw = Number(u?.cacheWrite ?? 0) || 0;
         const tok = typeof u?.totalTokens === "number" && u.totalTokens > 0 ? u.totalTokens : inp + out + cr + cw;
         totalTokens += tok;
         totalInput += inp + cr + cw;
         totalCacheRead += cr;
-        const model = msg.model || rt._rt.settingsStore.getModel().defaultModel;
-        const provider = msg.provider || rt._rt.providerId;
-        const key = `${provider}/${model}`;
-        const cur = byModel.get(key) ?? { model, provider, totalTokens: 0, turns: 0 };
+        const model = msg.model || rt._rt.settingsStore.getModel().defaultModel, provider = msg.provider || rt._rt.providerId;
+        const key = `${provider}/${model}`, cur = byModel.get(key) ?? { model, provider, totalTokens: 0, turns: 0 };
         cur.totalTokens += tok;
         cur.turns += 1;
         cur.inputTokens = (cur.inputTokens ?? 0) + inp + cr + cw;
@@ -566,6 +574,35 @@ export async function computeHubUsageStats(rt: HubRuntime, range: "today" | "7" 
       }
     } catch { /* ignore missing conversation */ }
   }
-  const models = [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens);
-  return { range, totalTokens, turns, ...(totalInput > 0 ? { cacheHitRate: totalCacheRead / totalInput } : {}), models };
+  return {
+    range, totalTokens, turns, ...(totalInput > 0 ? { cacheHitRate: totalCacheRead / totalInput } : {}),
+    models: [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens),
+  };
+}
+
+export async function transcribeHubVoiceAsset(
+  rt: HubRuntime, assetId: string, opts: { topicId?: string; principalId: string }, c: Context = BG,
+): Promise<P.ChatAttachment> {
+  const cache = await rt._voiceTopic(opts.topicId || "root", true), loaded = rt.uploads.getUpload(assetId);
+  if (!loaded || loaded.record.kind !== "audio") throw new VoiceError(404, "voice_asset_not_found", "语音资源不存在。");
+  if (!rt.uploads.canReadUpload(assetId, opts.principalId, (s) => s === `conversation:${Number(cache.conversation.id)}`)) {
+    throw new VoiceError(403, "voice_asset_forbidden", "无权读取这段语音。");
+  }
+  if (loaded.record.transcript?.text && loaded.record.transcript.status !== "failed") return rt.uploads.toChatAttachment(loaded.record);
+  if (!(await rt.voice.snapshot()).asr.enabled) throw new VoiceError(409, "voice_asr_disabled", "请先开启语音转文本。");
+  const existing = rt._rt.voiceTranscriptions.get(assetId);
+  if (existing) return existing;
+  const job = (async () => {
+    c.abortSignal?.throwIfAborted();
+    const text = (await rt.connectionManager.processText(await rt.voice.transcribe(loaded.filePath, c.abortSignal))).text;
+    const att = rt.uploads.saveTranscript(assetId, { text, status: "ready" });
+    rt._rt.topics.refreshAll();
+    return att;
+  })();
+  rt._rt.voiceTranscriptions.set(assetId, job);
+  try {
+    return await job;
+  } finally {
+    rt._rt.voiceTranscriptions.delete(assetId);
+  }
 }

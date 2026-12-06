@@ -43,7 +43,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
 
   subscribe(l: HubEventListener): () => void {
     this._rt.listeners.add(l);
-    return () => { this._rt.listeners.delete(l); };
+    return () => void this._rt.listeners.delete(l);
   }
   async refreshLiveSettings(c = BG) {
     const next = await this.harness.snapshot(S.KuloSettingsDoc, c);
@@ -60,24 +60,17 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   }
 
   listComputerPreviews(tid: string) { return this._rt.computer.listComputerPreviews(tid); }
-  subscribeComputerPreview(id: string, tid: string, l: (u: P.ComputerPreviewUpdate) => void) {
-    return this._rt.computer.subscribeComputerPreview(id, tid, l);
-  }
-  sendComputerPreviewInput(id: string, tid: string, ev: P.ComputerPreviewInputEvent) {
-    return this._rt.computer.sendComputerPreviewInput(id, tid, ev);
-  }
+  subscribeComputerPreview(id: string, tid: string, l: (u: P.ComputerPreviewUpdate) => void) { return this._rt.computer.subscribeComputerPreview(id, tid, l); }
+  sendComputerPreviewInput(id: string, tid: string, ev: P.ComputerPreviewInputEvent) { return this._rt.computer.sendComputerPreviewInput(id, tid, ev); }
   configureComputerUse(inp: P.ComputerUseConfigurationInput) { return this._rt.computer.configureComputerUse(inp); }
   removeConnection(id: string) { return this._rt.connectionsBridge.removeConnection(id); }
-  setMediaRelayTimingForTest(o: { batchCoalesceMaxMs?: number; busyRecheckMs?: number }) {
-    this._rt.mediaDelivery.setRelayTimingForTest(o);
-  }
+  setMediaRelayTimingForTest(o: { batchCoalesceMaxMs?: number; busyRecheckMs?: number }) { this._rt.mediaDelivery.setRelayTimingForTest(o); }
 
   async testImageCapability(id: string, inp: { clientId: string; commandId: string; prompt?: string }) {
     const src = await this.mediaSource(Number(this.rootConversation.id));
     return this.mediaJobs.create({
       operationId: buildImageTestOperationId(inp.clientId, inp.commandId), capabilityId: id, kind: "image",
-      prompt: inp.prompt?.trim() || DEFAULT_IMAGE_TEST_PROMPT, count: 1,
-      source: { ...src, setupClientId: inp.clientId.trim() },
+      prompt: inp.prompt?.trim() || DEFAULT_IMAGE_TEST_PROMPT, count: 1, source: { ...src, setupClientId: inp.clientId.trim() },
     });
   }
   async getVoiceCallTranscript(tid: string, callId: string, c = BG) {
@@ -100,22 +93,16 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
 
   listTopics(c = BG) { return this._rt.topics.listTopics(c); }
   archiveInactiveTopics(c = BG) { return this._rt.topics.archiveInactiveTopics(c); }
-  createTopic(title?: string, c = BG, pid?: string | null, o?: { draft?: boolean }) {
-    return this._rt.topics.createTopic(title, c, pid, o);
-  }
+  createTopic(title?: string, c = BG, pid?: string | null, o?: { draft?: boolean }) { return this._rt.topics.createTopic(title, c, pid, o); }
   deleteTopic(tid: string, c = BG, o: { stopTasks?: boolean } = {}) { return this._rt.topics.deleteTopic(tid, c, o); }
   compactTopic(tid: string, c = BG) { return this._rt.contextGuard.compactTopic(tid, c); }
   getTopicView(tid = "root", c = BG) { return this._rt.topics.getTopicView(tid, c); }
-  publishCurrentTopicView(tid: string, pub: (v: TopicView) => void, c = BG) {
-    return this._rt.topics.publishCurrentTopicView(tid, pub, c);
-  }
+  publishCurrentTopicView(tid: string, pub: (v: TopicView) => void, c = BG) { return this._rt.topics.publishCurrentTopicView(tid, pub, c); }
   getTopicHistoryBefore(tid: string) { return this._rt.topics.getTopicHistoryBefore(tid); }
   getTopicHistory(tid: string, before: number, c = BG) { return this._rt.topics.getTopicHistory(tid, before, c); }
   searchConversations(inp: P.ConversationSearchInput, c = BG) { return this._rt.topics.searchConversations(inp, c); }
   getTopicMessageWindow(tid: string, mid: number, c = BG) { return this._rt.topics.getTopicMessageWindow(tid, mid, c); }
-  listTopicFiles(tid: string, inp: { cursor?: string; limit?: number } = {}, c = BG) {
-    return this._rt.topics.listTopicFiles(tid, inp, c);
-  }
+  listTopicFiles(tid: string, inp: { cursor?: string; limit?: number } = {}, c = BG) { return this._rt.topics.listTopicFiles(tid, inp, c); }
 
   async #commitSettings(
     c: Context, archive: boolean,
@@ -141,9 +128,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
       const changed = block === "identity" ? privatePath !== doc.identity.directory : block === "memory" && privatePath !== doc.memory.authFile;
       if (changed) {
         const tickets = Object.values((await tx.doc(KuloStateDoc)).tickets);
-        if (tickets.some((t) => t.status === "running")) {
-          throw new S.SettingsUpdateError(400, "请先停止正在运行的后台任务，再切换私有文件路径。");
-        }
+        if (tickets.some((t) => t.status === "running")) throw new S.SettingsUpdateError(400, "请先停止正在运行的后台任务，再切换私有文件路径。");
         if (privatePath) {
           const target = canonicalExecutionPath(privatePath);
           for (const tk of tickets) {
@@ -164,9 +149,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   }
 
   refreshExternalClientModels(cid: string, c = BG) { return this._rt.externalClientAdmin.refreshModels(cid, c); }
-  verifyExternalClient(cid: string, o: { commandId?: string; expectedRevision?: number } = {}, c = BG) {
-    return this._rt.externalClientAdmin.verifyClient(cid, o, c);
-  }
+  verifyExternalClient(cid: string, o: { commandId?: string; expectedRevision?: number } = {}, c = BG) { return this._rt.externalClientAdmin.verifyClient(cid, o, c); }
   removeExternalClient(cid: string, rev?: number, c = BG) { return this._rt.externalClientAdmin.removeClient(cid, rev, c); }
 
   rollbackSettings(toRev: number, expectedRev: number, c = BG, opts?: { allowTrustModeChange?: boolean }) {
@@ -201,9 +184,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     DR.validateReliableClientMessage(m);
     const intent = DR.clientDeliveryIntent(m, pid);
     if (m.type === "assistant.item_action") {
-      const res = await this.assistantCoordinator.performItemAction({
-        itemId: m.itemId, expectedRevision: m.expectedRevision, action: m.action, intent, context: c,
-      });
+      const res = await this.assistantCoordinator.performItemAction({ itemId: m.itemId, expectedRevision: m.expectedRevision, action: m.action, intent, context: c });
       return { ...res.ack, ...(res.deduplicated ? { deduplicated: true } : {}) };
     }
     let fb: DR.DeliveryAck;
@@ -231,8 +212,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
       else if (m.type === "ticket.stop") await this.stopTicket(id, m.reason, c, m.commandId, undefined, intent);
       else if (m.type === "ticket.close") {
         await this.closeTicket({
-          ticketId: id, commandId: m.commandId ?? `close-${randomUUID()}`,
-          reason: m.reason, kind: m.kind, replacementTicketId: m.replacementTicketId,
+          ticketId: id, commandId: m.commandId ?? `close-${randomUUID()}`, reason: m.reason, kind: m.kind, replacementTicketId: m.replacementTicketId,
         }, c, intent);
       } else if (m.type === "schedule.stop") await this.stopScheduledTask(id, c, intent);
       else await this.deleteScheduledTask(id, c, intent);
@@ -251,27 +231,17 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     return Boolean(snap?.processedCommands?.[clean] || snap?.commandIndex[clean]);
   }
 
-  abortForegroundTurn(tid = "root", c = BG, intent?: DR.DeliveryIntent, expCid?: number, src?: ChatMessageSource) {
-    return this._rt.chat.abortForegroundTurn(tid, c, intent, expCid, src);
-  }
-  retryTurn(tid = "root", reqId?: string, c = BG, intent?: DR.DeliveryIntent, expCid?: number) {
-    return this._rt.chat.retryTurn(tid, reqId, c, intent, expCid);
-  }
+  abortForegroundTurn(tid = "root", c = BG, intent?: DR.DeliveryIntent, expCid?: number, src?: ChatMessageSource) { return this._rt.chat.abortForegroundTurn(tid, c, intent, expCid, src); }
+  retryTurn(tid = "root", reqId?: string, c = BG, intent?: DR.DeliveryIntent, expCid?: number) { return this._rt.chat.retryTurn(tid, reqId, c, intent, expCid); }
   async archiveMainConversation(inp: P.ArchiveMainConversationInput, c = BG) {
     if (!this._rt.acceptingNewWork || this._rt.closed) throw new ProjectError(503, "hub_unavailable", "中枢当前不可执行主对话归档，请稍后重试。");
     return this._rt.mainArchive.archiveMainConversation(inp, c);
   }
-  async retryTicket(id: string, c = BG, cmdId?: string, intent?: DR.DeliveryIntent) {
-    return this._rt.ticketControl.retryTicket(id, c, cmdId, intent);
-  }
-  resumeTicketWithOverride(id: string, inp: P.TicketResumeOverrideRequest, c = BG, pid = "local") {
-    return this._rt.ticketQuotaResume.resumeWithOverride(id, inp, c, pid);
-  }
-  async listScheduledTasks(c = BG) {
-    return (await this.getBoardSnapshot(c)).tickets.filter((t) => t.schedule && t.schedule.deletedAt === undefined);
-  }
-  async stopScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.stopScheduledTask(id, c, intent); }
-  async deleteScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.deleteScheduledTask(id, c, intent); }
+  retryTicket(id: string, c = BG, cmdId?: string, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.retryTicket(id, c, cmdId, intent); }
+  resumeTicketWithOverride(id: string, inp: P.TicketResumeOverrideRequest, c = BG, pid = "local") { return this._rt.ticketQuotaResume.resumeWithOverride(id, inp, c, pid); }
+  async listScheduledTasks(c = BG) { return (await this.getBoardSnapshot(c)).tickets.filter((t) => t.schedule && t.schedule.deletedAt === undefined); }
+  stopScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.stopScheduledTask(id, c, intent); }
+  deleteScheduledTask(id: string, c = BG, intent?: DR.DeliveryIntent) { return this._rt.ticketControl.deleteScheduledTask(id, c, intent); }
   getCurrentTicketBoard() {
     if (this._rt.closed) throw new Error("Hub is closed");
     this._refreshTicketState();
@@ -280,8 +250,7 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
 
   async getFullClientSnapshot(tid = "root", c = BG) {
     const [board, topics, view, projects, asst] = await Promise.all([
-      this.getBoardSnapshot(c), this.listTopics(c), this.getTopicView(tid, c),
-      this.projects.list(c), this.harness.snapshot(AssistantDoc, c),
+      this.getBoardSnapshot(c), this.listTopics(c), this.getTopicView(tid, c), this.projects.list(c), this.harness.snapshot(AssistantDoc, c),
     ]);
     const topicIds = new Set(topics.map((t) => t.id));
     const acts = Object.fromEntries(this._rt.topics.listWatchedCaches()
@@ -289,9 +258,8 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
     return {
       activeTopicId: view.topicId, activeConversationId: view.conversationId, topics, messages: view.messages,
       topicActivities: acts, historyBefore: view.historyBefore, live: view.live, ...board,
-      assistantItems: selectActiveAssistantItems(asst?.items, Date.now()),
-      assistantRevision: asst?.assistantRevision ?? 1, projects,
-      expression: this.getActiveExpression(), settings: this.getSettingsView(),
+      assistantItems: selectActiveAssistantItems(asst?.items, Date.now()), assistantRevision: asst?.assistantRevision ?? 1,
+      projects, expression: this.getActiveExpression(), settings: this.getSettingsView(),
     };
   }
   async getAssistantItemsSnapshot(c = BG): Promise<{ assistantRevision: number; items: P.AssistantItemView[] }> {
@@ -313,12 +281,8 @@ export class KuloHub extends HubRuntime implements OrchestratorController {
   }
   setProviderApiKey(pid: string, key: string) { return this.#mutateProviderCred((pm) => pm.setApiKey(pid, key)); }
   logoutProvider(pid: string) { return this.#mutateProviderCred((pm) => pm.logout(pid)); }
-  refreshProviderModels(pid: string) {
-    return this._requireProviderManager("Current Models instance does not manage provider credentials").refreshProvider(pid);
-  }
-  startProviderOAuth(pid: string) {
-    return this._requireProviderManager("Current Models instance does not support OAuth login").startOAuthLogin(pid);
-  }
+  refreshProviderModels(pid: string) { return this._requireProviderManager("Current Models instance does not manage provider credentials").refreshProvider(pid); }
+  startProviderOAuth(pid: string) { return this._requireProviderManager("Current Models instance does not support OAuth login").startOAuthLogin(pid); }
   getProviderOAuth(sid: string) { return this._rt.providerManager?.getOAuthSession(sid) ?? null; }
   respondProviderOAuth(sid: string, pid: string | undefined, val: string) {
     return this._requireProviderManager("Current Models instance does not support OAuth login").respondOAuthPrompt(sid, pid, val);

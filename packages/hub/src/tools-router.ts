@@ -73,21 +73,33 @@ export interface OrchestratorController {
   dispatchTicket(params: DispatchTicketParams, context: Context): Promise<P.TicketCardView>;
   dispatchTicketForModel?(params: DispatchTicketParams, context: Context): Promise<DispatchTicketModelOutcome>;
   steerTicket(params: SteerTicketParams, context: Context): Promise<P.TicketCardView>;
-  stopTicket(ticketId: string, reason: string | undefined, context: Context, commandId?: string, origin?: { conversationId: number; toolTaskId: number }): Promise<P.TicketCardView>;
+  stopTicket(
+    ticketId: string, reason: string | undefined, context: Context, commandId?: string,
+    origin?: { conversationId: number; toolTaskId: number },
+  ): Promise<P.TicketCardView>;
   closeTicket(params: CloseTicketParams, context: Context): Promise<P.TicketCardView>;
   inspectWorker(ticketId: string, context: Context): Promise<P.WorkerInspectResult>;
-  respondExternalAgentPermission?(ticketId: string, permissionId: string, choiceId: string, runEpoch: number, context: Context): Promise<P.WorkerInspectResult>;
-  handleExternalAgentPermission?(input: { ticketId: string; permissionId: string; choiceId?: string; runEpoch: number; mode: "decide" | "ask_user"; reason?: string }, source: ToolSource, context: Context): Promise<P.WorkerInspectResult | Record<string, unknown>>;
+  respondExternalAgentPermission?(
+    ticketId: string, permissionId: string, choiceId: string, runEpoch: number, context: Context,
+  ): Promise<P.WorkerInspectResult>;
+  handleExternalAgentPermission?(
+    input: { ticketId: string; permissionId: string; choiceId?: string; runEpoch: number; mode: "decide" | "ask_user"; reason?: string },
+    source: ToolSource, context: Context,
+  ): Promise<P.WorkerInspectResult | Record<string, unknown>>;
   askUserForTicket?(params: AskUserForTicketParams, source: ToolSource, context: Context): Promise<Record<string, unknown>>;
   inspectStagedDiff?(ticketId: string, filePath: string | undefined, context: Context): Promise<P.StagedWorkspaceDiffDetail>;
   applyStagedChanges?(params: ApplyStagedChangesParams, context: Context): Promise<P.StagedWorkspaceApplyResult>;
-  applyStagedChangesFromTool?(params: ApplyStagedChangesParams, source: ToolSource, context: Context): Promise<P.StagedWorkspaceApplyResult | Record<string, unknown>>;
+  applyStagedChangesFromTool?(
+    params: ApplyStagedChangesParams, source: ToolSource, context: Context,
+  ): Promise<P.StagedWorkspaceApplyResult | Record<string, unknown>>;
   getBoardSnapshot(context: Context): Promise<{ tickets: P.TicketCardView[]; slots: P.SlotSummary; envs: P.EnvNodeDescriptor[] }>;
   readIdentityFiles(file?: P.IdentityFile): Promise<P.IdentityList | P.IdentityRead>;
   proposeIdentity(content: string, summary: string): Promise<P.IdentityProposal>;
   updateRelationship(request: P.RelationshipWriteRequest): Promise<P.IdentitySaved>;
   getForgottenTerms?(): Promise<ForgottenTermEntry[]>;
-  forgetMemory?(term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal): Promise<MemoryForgetOutcome>;
+  forgetMemory?(
+    term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal,
+  ): Promise<MemoryForgetOutcome>;
   setAgentExpression(face: P.AgentFace | "auto", cue: string | undefined, context: Context): Promise<P.AgentExpressionState | null>;
   handleBoardTool?(params: BoardToolParams, source: { conversationId: number }, context: Context): Promise<Record<string, unknown>>;
 }
@@ -126,9 +138,12 @@ const compactEnv = (e: P.EnvNodeDescriptor) => compact({
   android: e.android ? { enabled: e.android.enabled, paused: e.android.paused } : undefined,
 });
 
-const pretty = (v: unknown, opts?: Parameters<typeof H.textToolResult>[1]) => H.textToolResult(JSON.stringify(v, null, 2), opts);
-const cardRes = (card: P.TicketCardView) => H.jsonToolResult({ ticket: card }, { details: { ticket: card } as never });
-const srcOf = (api: ToolExecutionApi): ToolSource => ({ conversationId: Number(api.conversationId), callId: api.callId });
+const pretty = (v: unknown, opts?: Parameters<typeof H.textToolResult>[1]) =>
+  H.textToolResult(JSON.stringify(v, null, 2), opts);
+const cardRes = (card: P.TicketCardView) =>
+  H.jsonToolResult({ ticket: card }, { details: { ticket: card } as never });
+const srcOf = (api: ToolExecutionApi): ToolSource =>
+  ({ conversationId: Number(api.conversationId), callId: api.callId });
 
 export function createOrchestratorToolsExtension(
   ctl: OrchestratorController,
@@ -138,13 +153,18 @@ export function createOrchestratorToolsExtension(
   builtinMemoryTools: readonly ToolRegistration[] = [],
 ) {
   const { toolObj, reqStr, optStr, optBool, optNum, optStrArr, optEnum, strEnum } = H;
-  const mainExec = <A>(ok: unknown, msg: string, fn: (a: A, api: ToolExecutionApi, ctx: Context) => Promise<ReturnType<typeof H.textToolResult>>) =>
-    async (a: A, api: ToolExecutionApi, ctx: Context) =>
-      (await isMainOrchestratorApi(api, ctx)).allowed && ok ? fn(a, api, ctx) : H.toolErrorResult(msg);
+  const mainExec = <A>(
+    ok: unknown, msg: string,
+    fn: (a: A, api: ToolExecutionApi, ctx: Context) => Promise<ReturnType<typeof H.textToolResult>>,
+  ) => async (a: A, api: ToolExecutionApi, ctx: Context) =>
+    (await isMainOrchestratorApi(api, ctx)).allowed && ok ? fn(a, api, ctx) : H.toolErrorResult(msg);
 
   const deviceInviteTool = defineTool({
     name: "kulo_device_invite", deferred: true, replay: "safe", parameters: toolObj({}),
-    description: "Show a copy-invitation button when the user explicitly wants another computer running Kulo to join this Hub (do not trigger on quoted invite strings inside user questions). Clicking creates the invitation for the user to paste into the other Kulo's chat. 关键词：邀请设备 配对码 接入电脑 手机互联",
+    description:
+      "Show a copy-invitation button when the user explicitly wants another computer running Kulo to join "
+      + "this Hub (do not trigger on quoted invite strings inside user questions). Clicking creates the invitation "
+      + "for the user to paste into the other Kulo's chat. 关键词：邀请设备 配对码 接入电脑 手机互联",
     execute: async (_a, api, ctx) => {
       const { allowed, isSettings, state } = await isMainOrchestratorApi(api, ctx);
       const topicId = state?.conversationToTopic?.[String(api.conversationId)];
@@ -166,14 +186,16 @@ export function createOrchestratorToolsExtension(
       attachment_ids: opt(arr(str(), { maxItems: 16, description: "Attachment IDs." })),
       workspace_mode: optEnum(["direct", "staged", "read_only"] as const, { description: "'direct', 'staged', or 'read_only'." }),
       target_scope: optEnum(["hub_local", "sender_device"] as const, { description: "'hub_local' or 'sender_device'." }),
-      execute_at: optStr(KULO_DISPATCH_EXECUTE_AT_DESCRIPTION), repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION),
+      execute_at: optStr(KULO_DISPATCH_EXECUTE_AT_DESCRIPTION),
+      repeat_every_seconds: optNum(KULO_DISPATCH_REPEAT_EVERY_DESCRIPTION),
       role: optStr("Worker or external role."), provider_override: optStr("Provider override."),
       model_override: optStr("Model override."), task_kind: optEnum(P.AGENT_TASK_KINDS, { description: "Task kind." }),
       thinking_level: optEnum(THINKING_LEVELS, { description: "Thinking effort." }), env_id: optStr("Target device ID."),
       execution_domain: optEnum(["computer", "android"] as const, { description: "'computer' or 'android'." }),
       source_request_id: optStr("Source requestId."),
       android_device_ids: opt(arr(str(), { maxItems: 8, description: "Android device IDs." })),
-      project_id: optStr("Project ID."), connection_ids: optStrArr("Connection IDs."), workspace_dir: optStr("Absolute working dir."),
+      project_id: optStr("Project ID."), connection_ids: optStrArr("Connection IDs."),
+      workspace_dir: optStr("Absolute working dir."),
       inline_wait_ms: opt(int({ minimum: 0, maximum: 30_000, description: "Inline wait ms (0-30000)." })),
       supersedes: opt(arr(toolObj({ ticket_id: reqStr(), reason: reqStr() }), { description: "Replaced tickets." })),
       board_id: optStr("TaskBoard ID."), board_title: optStr("New TaskBoard title."),
@@ -198,13 +220,19 @@ export function createOrchestratorToolsExtension(
       const out = ctl.dispatchTicketForModel
         ? await ctl.dispatchTicketForModel(params, ctx)
         : { ticket: await ctl.dispatchTicket(params, ctx) };
-      const details = compact({ ticket: out.ticket, sources: out.inlineDelivery?.sources?.length ? out.inlineDelivery.sources : undefined });
+      const details = compact({
+        ticket: out.ticket,
+        sources: out.inlineDelivery?.sources?.length ? out.inlineDelivery.sources : undefined,
+      });
       return H.jsonToolResult(compact({
         ticket: out.ticket, inline_delivery: out.inlineDelivery,
-        browser_session_inherited: out.browserSessionInherited, browser_session_inherit_reason: out.browserSessionInheritReason,
+        browser_session_inherited: out.browserSessionInherited,
+        browser_session_inherit_reason: out.browserSessionInheritReason,
         blocked_by_pending_merge: out.blockedByPendingMerge ? {
           ticket_id: out.blockedByPendingMerge.ticketId, title: out.blockedByPendingMerge.title,
-          hint: "An earlier ticket on this project still has unmerged staged changes holding the project write lock. Inspect and apply it via kulo_inspect_staged_diff / kulo_apply_staged_changes, steer it in place, or close/discard it via kulo_close before this queued write ticket can run.",
+          hint: "An earlier ticket on this project still has unmerged staged changes holding the project write lock. "
+            + "Inspect and apply it via kulo_inspect_staged_diff / kulo_apply_staged_changes, steer it in place, "
+            + "or close/discard it via kulo_close before this queued write ticket can run.",
         } : undefined,
       }), { details: details as never });
     },
@@ -212,10 +240,13 @@ export function createOrchestratorToolsExtension(
 
   const steerTool = defineTool({
     name: "kulo_steer",
-    description: "Send follow-up guidance or a blocker answer to an existing Ticket (auto-steers if running; resumes if blocked/settled and not stopped). Never use to end/cancel a task—call kulo_stop.",
+    description:
+      "Send follow-up guidance or a blocker answer to an existing Ticket (auto-steers if running; "
+      + "resumes if blocked/settled and not stopped). Never use to end/cancel a task—call kulo_stop.",
     parameters: toolObj({
       command_id: reqStr("Idempotency key."), ticket_id: reqStr("Ticket ID."),
-      text: reqStr("Follow-up direction or blocker answer."), interrupt: optBool("Interrupt running external Agent turn."),
+      text: reqStr("Follow-up direction or blocker answer."),
+      interrupt: optBool("Interrupt running external Agent turn."),
     }),
     execute: async (a, api, ctx) => cardRes(await ctl.steerTicket({
       commandId: a.command_id, ticketId: a.ticket_id, text: a.text, interrupt: a.interrupt,
@@ -227,70 +258,107 @@ export function createOrchestratorToolsExtension(
     name: "kulo_stop", description: KULO_STOP_DESCRIPTION,
     parameters: toolObj({ ticket_id: reqStr("Ticket ID."), reason: optStr("Short reason.") }),
     execute: async (a, api, ctx) => cardRes(await ctl.stopTicket(
-      a.ticket_id, a.reason, ctx, undefined, { conversationId: Number(api.conversationId), toolTaskId: Number(api.taskId) },
+      a.ticket_id, a.reason, ctx, undefined,
+      { conversationId: Number(api.conversationId), toolTaskId: Number(api.taskId) },
     )),
   });
 
   const closeTool = defineTool({
     name: "kulo_close", deferred: true,
-    description: "Administratively close an obsolete or superseded settled non-running Ticket (never close a waiting ticket prematurely while replacement or external dependency is still pending). 关键词：关闭工单 清理已完成工单 归档废弃任务",
+    description:
+      "Administratively close an obsolete or superseded settled non-running Ticket "
+      + "(never close a waiting ticket prematurely while replacement or external dependency is still pending). "
+      + "关键词：关闭工单 清理已完成工单 归档废弃任务",
     parameters: toolObj({
-      command_id: reqStr(), ticket_id: reqStr(), kind: strEnum(["obsolete", "superseded"] as const),
+      command_id: reqStr(), ticket_id: reqStr(),
+      kind: strEnum(["obsolete", "superseded"] as const),
       reason: reqStr(), replacement_ticket_id: optStr(),
     }),
     execute: async (a, api, ctx) => cardRes(await ctl.closeTicket({
-      commandId: a.command_id, originConversationId: Number(api.conversationId), originToolTaskId: Number(api.taskId),
-      ticketId: a.ticket_id, kind: a.kind as P.TicketClosureKind, reason: a.reason, replacementTicketId: a.replacement_ticket_id,
+      commandId: a.command_id, originConversationId: Number(api.conversationId),
+      originToolTaskId: Number(api.taskId), ticketId: a.ticket_id,
+      kind: a.kind as P.TicketClosureKind, reason: a.reason, replacementTicketId: a.replacement_ticket_id,
     }, ctx)),
   });
 
   const statusTool = defineTool({
     name: "kulo_status", replay: "safe",
-    description: "Inspect current time/timezone, compact table tickets (default top 15 non-closed; use kulo_inspect for full details), slots, and execution nodes.",
-    parameters: toolObj({ include_closed: optBool("Include closed tickets."), limit: optNum("Max tickets (1-50, default 15).") }),
+    description:
+      "Inspect current time/timezone, compact table tickets (default top 15 non-closed; "
+      + "use kulo_inspect for full details), slots, and execution nodes.",
+    parameters: toolObj({
+      include_closed: optBool("Include closed tickets."),
+      limit: optNum("Max tickets (1-50, default 15)."),
+    }),
     execute: async (a, api, ctx) => {
       const board = await ctl.getBoardSnapshot(ctx);
-      const limit = a.limit !== undefined && Number.isFinite(a.limit) ? Math.max(1, Math.min(50, Math.trunc(a.limit))) : 15;
-      const filtered = a.include_closed === true ? board.tickets : board.tickets.filter((t) => t.status !== "closed");
-      const ordered = [...filtered].sort((x, y) => statusPrio(x) - statusPrio(y) || y.updatedAt - x.updatedAt || x.id.localeCompare(y.id));
+      const limit = a.limit !== undefined && Number.isFinite(a.limit)
+        ? Math.max(1, Math.min(50, Math.trunc(a.limit))) : 15;
+      const filtered = a.include_closed === true
+        ? board.tickets : board.tickets.filter((t) => t.status !== "closed");
+      const ordered = [...filtered].sort((x, y) =>
+        statusPrio(x) - statusPrio(y) || y.updatedAt - x.updatedAt || x.id.localeCompare(y.id));
       const selected = ordered.slice(0, limit).map(compactTicket);
       return H.jsonToolResult({
         tickets: selected, total_tickets: filtered.length, truncated: ordered.length > selected.length,
         slots: board.slots, envs: board.envs.map(compactEnv),
-        current_time: new Date(api.now()).toISOString(), time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        current_time: new Date(api.now()).toISOString(),
+        time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       });
     },
   });
 
   const inspectTool = defineTool({
     name: "kulo_inspect", deferred: true, replay: "safe",
-    description: "Read-only lightweight inspection of a Worker ticket's live generation stream, active tool calls, run failures, and latest 10 transcript entries. Use upon [KULO_WORKER_WATCHDOG] or when the user asks what a running Worker is doing. 关键词：查看工单详情 运行进度 子任务日志 检查工单",
+    description:
+      "Read-only lightweight inspection of a Worker ticket's live generation stream, active tool calls, "
+      + "run failures, and latest 10 transcript entries. Use upon [KULO_WORKER_WATCHDOG] or when asked what "
+      + "a running Worker is doing. 关键词：查看工单详情 运行进度 子任务日志 检查工单",
     parameters: toolObj({ ticket_id: reqStr("Ticket ID.") }),
     execute: async (a, _api, ctx) => pretty(await ctl.inspectWorker(a.ticket_id, ctx)),
   });
 
   const externalPermissionTool = defineTool({
     name: "kulo_external_permission", deferred: true,
-    description: "Handle a local external Agent's native permission request (main Agent only). Evaluate it against the user's real goal first: call `mode='decide'` (default) with exact `choice_id` to approve/reject directly (prefer single-use allow over permanent global grants, and settle any open card), or call `mode='ask_user'` (omit `choice_id`) to present an interactive confirmation card (native choices + manual input) when risky or needing user choice. 关键词：外部智能体权限审批 授权决定 允许拒绝",
+    description:
+      "Handle a local external Agent's native permission request (main Agent only). Evaluate against the "
+      + "user's goal: `mode='decide'` (default) with exact `choice_id` approves/rejects directly (prefer "
+      + "single-use allow over permanent grants), or `mode='ask_user'` presents an interactive confirmation "
+      + "card when risky or needing user choice. 关键词：外部智能体权限审批 授权决定 允许拒绝",
     parameters: toolObj({
-      ticket_id: reqStr(), run_epoch: num(), permission_id: reqStr(), mode: optEnum(["decide", "ask_user"] as const),
-      choice_id: optStr("Native choice ID for mode='decide'."), reason: optStr("Risk summary for mode='ask_user'."),
+      ticket_id: reqStr(), run_epoch: num(), permission_id: reqStr(),
+      mode: optEnum(["decide", "ask_user"] as const),
+      choice_id: optStr("Native choice ID for mode='decide'."),
+      reason: optStr("Risk summary for mode='ask_user'."),
     }),
-    execute: mainExec(ctl.handleExternalAgentPermission || ctl.respondExternalAgentPermission, "Only the Kulo Orchestrator may handle native Agent permission decisions.", async (a, api, ctx) => {
-      const mode = a.mode ?? "decide";
-      if (mode === "decide" && !a.choice_id?.trim()) return H.toolErrorResult("mode='decide' 时必须提供有效的 choice_id。");
-      return H.jsonToolResult(ctl.handleExternalAgentPermission
-        ? await ctl.handleExternalAgentPermission(
-            compact({ ticketId: a.ticket_id, permissionId: a.permission_id, choiceId: a.choice_id?.trim() || undefined, runEpoch: a.run_epoch as number, mode, reason: a.reason?.trim() || undefined }),
-            srcOf(api), ctx,
-          )
-        : await ctl.respondExternalAgentPermission!(a.ticket_id, a.permission_id, a.choice_id!.trim(), a.run_epoch as number, ctx));
-    }),
+    execute: mainExec(
+      ctl.handleExternalAgentPermission || ctl.respondExternalAgentPermission,
+      "Only the Kulo Orchestrator may handle native Agent permission decisions.",
+      async (a, api, ctx) => {
+        const mode = a.mode ?? "decide";
+        if (mode === "decide" && !a.choice_id?.trim()) {
+          return H.toolErrorResult("mode='decide' 时必须提供有效的 choice_id。");
+        }
+        return H.jsonToolResult(ctl.handleExternalAgentPermission
+          ? await ctl.handleExternalAgentPermission(compact({
+            ticketId: a.ticket_id, permissionId: a.permission_id,
+            choiceId: a.choice_id?.trim() || undefined, runEpoch: a.run_epoch as number,
+            mode, reason: a.reason?.trim() || undefined,
+          }), srcOf(api), ctx)
+          : await ctl.respondExternalAgentPermission!(
+            a.ticket_id, a.permission_id, a.choice_id!.trim(), a.run_epoch as number, ctx,
+          ));
+      },
+    ),
   });
 
   const ticketAskUserTool = defineTool({
     name: "kulo_ticket_ask_user", deferred: true,
-    description: "Escalate a waiting/blocked Worker Ticket to the user ONLY when the main Agent genuinely needs human judgment or risk consent. Provide a concise question in the active conversation language (no internal IDs/logs) and concrete clickable options (e.g. 允许/拒绝 or discrete solution choices; set action='stop' on any option that cancels/declines/ends the ticket directly); shows an interactive card with options + manual input by default and syncs Task Detail without blocking chat. 关键词：向用户确认 任务决策卡片 升级用户确认",
+    description:
+      "Escalate a waiting/blocked Worker Ticket to the user ONLY when human judgment or risk consent is needed. "
+      + "Provide a concise question in the conversation language (no internal IDs/logs) and clickable options "
+      + "(set action='stop' on any option that cancels/declines/ends the ticket); shows an interactive card "
+      + "without blocking chat. 关键词：向用户确认 任务决策卡片 升级用户确认",
     parameters: toolObj({
       ticket_id: reqStr("Ticket ID."), question: reqStr("User-facing question."),
       options: opt(arr(obj({
@@ -300,91 +368,140 @@ export function createOrchestratorToolsExtension(
       }), { maxItems: 11, description: "Quick-action buttons." })),
       show_card: optBool("Show interactive card (default true)."),
     }),
-    execute: mainExec(ctl.askUserForTicket, "Only the Kulo Orchestrator may escalate a ticket to the user.", async (a, api, ctx) =>
-      H.jsonToolResult(await ctl.askUserForTicket!(
-        compact({ ticketId: a.ticket_id, question: a.question, options: a.options?.length ? (a.options as P.TicketWaitOption[]) : undefined, showCard: a.show_card }),
-        srcOf(api), ctx,
-      ))),
+    execute: mainExec(
+      ctl.askUserForTicket, "Only the Kulo Orchestrator may escalate a ticket to the user.",
+      async (a, api, ctx) => H.jsonToolResult(await ctl.askUserForTicket!(compact({
+        ticketId: a.ticket_id, question: a.question,
+        options: a.options?.length ? (a.options as P.TicketWaitOption[]) : undefined,
+        showCard: a.show_card,
+      }), srcOf(api), ctx)),
+    ),
   });
 
   const inspectStagedDiffTool = defineTool({
     name: "kulo_inspect_staged_diff", deferred: true, replay: "safe",
-    description: "Inspect the isolated staged workspace diff produced by a Worker or external Agent Ticket before merging back into the real project directory. Omit file_path for the overall summary and preview, or specify file_path for a file's full unified diff. 关键词：查看暂存改动 代码差异 diff 审查补丁",
+    description:
+      "Inspect the isolated staged workspace diff produced by a Worker or external Agent Ticket before merging "
+      + "back into the project directory. Omit file_path for summary, or specify file_path for full unified diff. "
+      + "关键词：查看暂存改动 代码差异 diff 审查补丁",
     parameters: toolObj({ ticket_id: reqStr("Staged Ticket ID."), file_path: optStr("Optional relative file path.") }),
-    execute: mainExec(ctl.inspectStagedDiff, "Only the Kulo Orchestrator may inspect staged workspace diffs.", async (a, _api, ctx) =>
-      pretty(await ctl.inspectStagedDiff!(a.ticket_id, a.file_path, ctx))),
+    execute: mainExec(
+      ctl.inspectStagedDiff, "Only the Kulo Orchestrator may inspect staged workspace diffs.",
+      async (a, _api, ctx) => pretty(await ctl.inspectStagedDiff!(a.ticket_id, a.file_path, ctx)),
+    ),
   });
 
   const applyStagedChangesTool = defineTool({
     name: "kulo_apply_staged_changes", deferred: true,
-    description: "Merge reviewed Worker or external Agent staged workspace changes back into the authorized project directory and clean up the isolated staged clone. Executes directly with main-Agent authority once you have verified the diff; set `ask_user=true` only when you want user confirmation first (e.g. risky changes or unresolved concurrent conflicts). 关键词：合并暂存改动 应用代码补丁 落地工作区修改",
+    description:
+      "Merge reviewed Worker or external Agent staged workspace changes back into the authorized project directory "
+      + "and clean up the staged clone. Executes with main-Agent authority once diff is verified; set `ask_user=true` "
+      + "only for risky changes or concurrent conflicts. 关键词：合并暂存改动 应用代码补丁 落地工作区修改",
     parameters: toolObj({
       command_id: reqStr("Idempotency key."), ticket_id: reqStr("Settled Ticket ID."),
-      paths: optStrArr("Subset of relative paths."), allow_conflicts: optBool("Override conflicts."), ask_user: optBool("Request confirmation card first."),
+      paths: optStrArr("Subset of relative paths."), allow_conflicts: optBool("Override conflicts."),
+      ask_user: optBool("Request confirmation card first."),
     }),
-    execute: mainExec(ctl.applyStagedChangesFromTool || ctl.applyStagedChanges, "Only the Kulo Orchestrator may apply staged workspace changes.", async (a, api, ctx) => {
-      const input: ApplyStagedChangesParams = {
-        commandId: a.command_id, ticketId: a.ticket_id, paths: a.paths,
-        allowConflicts: a.allow_conflicts, askUser: a.ask_user, originConversationId: Number(api.conversationId),
-      };
-      return pretty(ctl.applyStagedChangesFromTool ? await ctl.applyStagedChangesFromTool(input, srcOf(api), ctx) : await ctl.applyStagedChanges!(input, ctx));
-    }),
+    execute: mainExec(
+      ctl.applyStagedChangesFromTool || ctl.applyStagedChanges,
+      "Only the Kulo Orchestrator may apply staged workspace changes.",
+      async (a, api, ctx) => {
+        const input: ApplyStagedChangesParams = {
+          commandId: a.command_id, ticketId: a.ticket_id, paths: a.paths,
+          allowConflicts: a.allow_conflicts, askUser: a.ask_user,
+          originConversationId: Number(api.conversationId),
+        };
+        return pretty(ctl.applyStagedChangesFromTool
+          ? await ctl.applyStagedChangesFromTool(input, srcOf(api), ctx)
+          : await ctl.applyStagedChanges!(input, ctx));
+      },
+    ),
   });
 
   const identityReadTool = defineTool({
     name: "kulo_identity_read", deferred: true, replay: "safe",
-    description: "Read Kulo's Identity Agreement ('identity-agreement.md') or Working Relationship ('relationship.md') (Orchestrator only). Identity changes require `kulo_identity_propose` and user confirmation; explicit user relationship edits use `kulo_relationship_update`. 关键词：读取身份协议 协作关系 身份文档 人设",
+    description:
+      "Read Kulo's Identity Agreement ('identity-agreement.md') or Working Relationship ('relationship.md') "
+      + "(Orchestrator only). Identity changes require `kulo_identity_propose`; explicit relationship edits use "
+      + "`kulo_relationship_update`. 关键词：读取身份协议 协作关系 身份文档 人设",
     parameters: toolObj({ file: optEnum(P.IDENTITY_FILES, { description: "Document to read, or omit to list." }) }),
-    execute: mainExec(true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.", async (a, api, ctx) => {
-      const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
-      const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_relationship_update"]);
-      return pretty(data, addTools.length ? { control: { addTools } } : undefined);
-    }),
+    execute: mainExec(
+      true, "Forbidden: identity and relationship files are accessible only to the Kulo Orchestrator.",
+      async (a, api, ctx) => {
+        const data = await ctl.readIdentityFiles(a.file as P.IdentityFile | undefined);
+        const addTools = await resolveDeferredAddTools(api, ctx, ["kulo_identity_propose", "kulo_relationship_update"]);
+        return pretty(data, addTools.length ? { control: { addTools } } : undefined);
+      },
+    ),
   });
 
   const identityProposalTool = defineTool({
     name: "kulo_identity_propose", deferred: true,
-    description: "Propose a complete revised Identity Agreement as a reviewable diff without overwriting the active file; ask the user to review and confirm in Identity & Memory. 关键词：修改身份协议 人设提案 自我介绍 语气性格",
+    description:
+      "Propose a complete revised Identity Agreement as a reviewable diff without overwriting the active file; "
+      + "ask the user to review and confirm in Identity & Memory. 关键词：修改身份协议 人设提案 自我介绍 语气性格",
     parameters: toolObj({ content: reqStr(), summary: reqStr() }),
-    execute: mainExec(true, "Forbidden: only the Kulo Orchestrator may propose identity changes.", async (a) =>
-      H.jsonToolResult({ proposal: await ctl.proposeIdentity(a.content, a.summary), requiresUserConfirmation: true })),
+    execute: mainExec(
+      true, "Forbidden: only the Kulo Orchestrator may propose identity changes.",
+      async (a) => H.jsonToolResult({ proposal: await ctl.proposeIdentity(a.content, a.summary), requiresUserConfirmation: true }),
+    ),
   });
 
   const relationshipUpdateTool = defineTool({
     name: "kulo_relationship_update", deferred: true,
-    description: "Save relationship.md when the user explicitly asks to remember or correct their preferences or background. First read relationship.md for its current version. Autonomous maintenance uses the configured schedule. Cannot change identity or principles. 关键词：更新协作关系 记住偏好 相处习惯 称呼背景",
+    description:
+      "Save relationship.md when the user explicitly asks to remember or correct their preferences or background. "
+      + "Read relationship.md first for its current version. Cannot change identity or principles. "
+      + "关键词：更新协作关系 记住偏好 相处习惯 称呼背景",
     parameters: toolObj({
       content: reqStr(), summary: reqStr(), expected_directory_revision: num(),
       expected_sha256: reqStr("Last read SHA-256, or 'missing'."),
     }),
-    execute: mainExec(true, "Forbidden: only the Kulo Orchestrator may edit working relationship.", async (a) =>
-      H.jsonToolResult(await ctl.updateRelationship({
+    execute: mainExec(
+      true, "Forbidden: only the Kulo Orchestrator may edit working relationship.",
+      async (a) => H.jsonToolResult(await ctl.updateRelationship({
         content: a.content, summary: a.summary,
-        expected: { directoryRevision: a.expected_directory_revision as number, sha256: a.expected_sha256 === "missing" ? null : a.expected_sha256 },
-      }))),
+        expected: {
+          directoryRevision: a.expected_directory_revision as number,
+          sha256: a.expected_sha256 === "missing" ? null : a.expected_sha256,
+        },
+      })),
+    ),
   });
 
   const expressionTool = defineTool({
     name: "kulo_expression", deferred: true,
-    description: "Update Kulo's live LED matrix avatar expression in the sidebar ('idle' | 'thinking' | 'working' | 'happy' | 'waiting' | 'error' | 'auto') with an optional short mood cue (<= 24 chars). 关键词：头像表情 猫咪表情 情绪心情 状态提示",
+    description:
+      "Update Kulo's live LED matrix avatar expression in the sidebar ('idle' | 'thinking' | 'working' | "
+      + "'happy' | 'waiting' | 'error' | 'auto') with an optional short mood cue (<= 24 chars). "
+      + "关键词：头像表情 猫咪表情 情绪心情 状态提示",
     parameters: toolObj({
       face: strEnum(["idle", "thinking", "working", "happy", "waiting", "error", "auto"] as const),
       cue: optStr("Short mood cue (<= 24 chars)."),
     }),
-    execute: mainExec(true, "Forbidden: Only Kulo Orchestrator may update avatar expression.", async (a, _api, ctx) =>
-      H.jsonToolResult({ expression: (await ctl.setAgentExpression(a.face as P.AgentFace | "auto", a.cue, ctx)) ?? { face: "auto" } })),
+    execute: mainExec(
+      true, "Forbidden: Only Kulo Orchestrator may update avatar expression.",
+      async (a, _api, ctx) => H.jsonToolResult({
+        expression: (await ctl.setAgentExpression(a.face as P.AgentFace | "auto", a.cue, ctx)) ?? { face: "auto" },
+      }),
+    ),
   });
 
   const boardTool = defineTool({
     name: "kulo_task_board", deferred: true,
-    description: "Search, read, or update coordinator-verified Task Boards that connect multi-ticket workstreams across long conversations (never create boards for trivial one-off tasks). Use action='search' to recall older workstreams, 'read' to inspect verified decisions/constraints, or 'write' (with command_id) after reviewing Worker reports to promote verified conclusions or archive/reopen a board. 关键词：交接板 协作板 历史任务脉络 继续上次任务 归档看板 task board handoff",
+    description:
+      "Search, read, or update coordinator-verified Task Boards connecting multi-ticket workstreams across "
+      + "long conversations (never for trivial one-off tasks). Use action='search', 'read', or 'write' (with "
+      + "command_id) to promote verified conclusions or archive/reopen. "
+      + "关键词：交接板 协作板 历史任务脉络 继续上次任务 归档看板 task board handoff",
     parameters: toolObj({
       action: strEnum(["search", "read", "write"] as const, "'search' | 'read' | 'write'."),
-      query: optStr("Search query."), include_archived: optBool("Include archived boards."), board_id: optStr("TaskBoard ID."),
-      command_id: optStr("Idempotency key for write."), board_title: optStr("Board title (<= 60 chars)."),
-      goal: optStr("Mission goal (<= 240 chars)."), ticket_id: optStr("Linked Ticket ID."),
-      kind: optEnum(BOARD_KINDS, { description: "Entry kind." }), note: optStr("Verified takeaway (<= 320 chars)."),
-      supersedes_seq: optNum("Superseded entry seq."), status: optEnum(["active", "archived"] as const, { description: "Board status." }),
+      query: optStr("Search query."), include_archived: optBool("Include archived boards."),
+      board_id: optStr("TaskBoard ID."), command_id: optStr("Idempotency key for write."),
+      board_title: optStr("Board title (<= 60 chars)."), goal: optStr("Mission goal (<= 240 chars)."),
+      ticket_id: optStr("Linked Ticket ID."), kind: optEnum(BOARD_KINDS, { description: "Entry kind." }),
+      note: optStr("Verified takeaway (<= 320 chars)."), supersedes_seq: optNum("Superseded entry seq."),
+      status: optEnum(["active", "archived"] as const, { description: "Board status." }),
     }),
     execute: async (a, api, ctx) => {
       const main = await isMainOrchestratorApi(api, ctx);
@@ -403,7 +520,8 @@ export function createOrchestratorToolsExtension(
     getMemoryConfig, defaultBank: "private" as const,
     getForgottenTerms: ctl.getForgottenTerms ? () => ctl.getForgottenTerms!() : undefined,
     forgetMemory: ctl.forgetMemory
-      ? (term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal) => ctl.forgetMemory!(term, reason, caller, signal)
+      ? (term: string, reason: string | undefined, caller: MemoryCallerContext, signal?: AbortSignal) =>
+        ctl.forgetMemory!(term, reason, caller, signal)
       : undefined,
   }));
 

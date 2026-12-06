@@ -6,17 +6,21 @@ import * as P from "@kulo/protocol";
 import { KuloHttpError } from "./core/errors.js";
 import { SerialQueue } from "./core/json-store.js";
 import { compact, isRecord } from "./core/validation.js";
-import { cloneDoc as clone, kset, own, PROTO_KEYS, readSafeText, vals } from "./capability-helpers.js";
+import { PROTO_KEYS, cloneDoc as clone, kset, own, readSafeText, vals } from "./capability-helpers.js";
 import { KuloStateDoc, hasPendingWorkspaceApply, isLegacyInternalUserEntry, transitionTicketStatus } from "./state.js";
 import { KuloUserEntry } from "./ui-cards.js";
 
-/** Hub-only tools remain usable while the project's device or directory is unavailable. */
 export function lazyProjectEnvironment(id: string, cwd: string, resolve: () => Promise<ExecutionEnv>): ExecutionEnv {
   return new Proxy({ id, cwd } as ExecutionEnv, {
     get(target, prop, receiver) {
       if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver);
       if (typeof prop !== "string" || prop === "then") return undefined;
-      return async (...args: unknown[]) => { const env = await resolve(), fn = Reflect.get(env, prop); if (typeof fn !== "function") throw new Error(`Unknown project environment operation: ${prop}`); return Reflect.apply(fn, env, args); };
+      return async (...args: unknown[]) => {
+        const env = await resolve();
+        const fn = Reflect.get(env, prop);
+        if (typeof fn !== "function") throw new Error(`Unknown project environment operation: ${prop}`);
+        return Reflect.apply(fn, env, args);
+      };
     },
   });
 }
@@ -24,11 +28,15 @@ export function lazyProjectEnvironment(id: string, cwd: string, resolve: () => P
 type ProjectErrDetails = { ticketIds?: string[]; activeTickets?: string[]; projectId?: string };
 export class ProjectError extends KuloHttpError {
   declare readonly details?: ProjectErrDetails;
-  constructor(status: number, code: string, message: string, details?: ProjectErrDetails) { super(status, code, message, details ? { details } : undefined); this.name = "ProjectError"; }
+  constructor(status: number, code: string, message: string, details?: ProjectErrDetails) {
+    super(status, code, message, details ? { details } : undefined);
+    this.name = "ProjectError";
+  }
 }
 export interface ProjectEnvManager {
   getEnvDescriptor(id: string): { id: string; name: string; online: boolean; capabilities: string[]; executionKind?: "pi-env" | "native-device" } | undefined;
-  getExecutionTrustMode?(): P.ExecutionTrustMode; isLocalEnv?(id: string): boolean;
+  getExecutionTrustMode?(): P.ExecutionTrustMode;
+  isLocalEnv?(id: string): boolean;
   listProjectDirectories(deviceId: string, directory?: string): Promise<P.ProjectDirectoryListing>;
   authorizeProjectDirectory(deviceId: string, input: { projectId: string; path: string; create?: boolean; operationId: string; revision?: number }): Promise<P.ProjectDirectoryGrant>;
   revokeProjectDirectory(deviceId: string, projectId: string): Promise<{ cleanupPending: boolean }>;
@@ -36,8 +44,9 @@ export interface ProjectEnvManager {
 interface CreateOp { projectId: string; input: P.CreateProjectInput }
 interface BindOp { operationId: string; deviceId: string; workspaceDir: string; revision: number; grantRevision: number }
 export interface KuloProjectsState {
-  projects: Record<string, P.ProjectRecord>; commands: Record<string, CreateOp>; bindings: Record<string, BindOp>; needsAuthorization: Record<string, boolean>;
-  cleanup: Record<string, { projectId: string; deviceId: string; since: number }>; errors: Record<string, string>;
+  projects: Record<string, P.ProjectRecord>; commands: Record<string, CreateOp>; bindings: Record<string, BindOp>;
+  needsAuthorization: Record<string, boolean>; cleanup: Record<string, { projectId: string; deviceId: string; since: number }>;
+  errors: Record<string, string>;
   cancellations: Record<string, { projectId?: string; reason: string; requestedAt: number; cancellationId?: string }>;
 }
 export const KuloProjectsDoc = defineDoc<KuloProjectsState & JsonObject>({
@@ -49,22 +58,39 @@ export interface ProjectHistoryMatch { topicId: string; title: string; entryId: 
 export interface RemoveProjectResult { deleted: string; projects: P.ProjectView[]; topics: P.TopicSummary[]; cleanupPending: boolean }
 export interface ProjectPatch { name?: string; notes?: string; workspaceDir?: string; deviceId?: string; expectedRevision?: number }
 export interface KuloProjectsDependencies {
-  harness: Harness; envManager: ProjectEnvManager; stopTicket: (id: string, reason: string) => Promise<unknown>; onChanged?: () => void | Promise<void>;
+  harness: Harness; envManager: ProjectEnvManager; stopTicket: (id: string, reason: string) => Promise<unknown>;
+  onChanged?: () => void | Promise<void>;
   onProjectDeleted?: (projectId: string, conversationIds: readonly number[], context: Context) => Promise<void>;
   onTopicMoved?: (topicId: string, projectId: string | null, context: Context) => Promise<void>;
 }
 
-const UNFINISHED = kset("queued running pausing waiting blocked"), UNAVAIL = kset("project_directory_unavailable ENOENT ENOTDIR EACCES EPERM ELOOP ESTALE");
-function err(status: number, code: string, msg: string, details?: ProjectErrDetails): never { throw new ProjectError(status, code, msg, details); }
-function revErr(): never { err(409, "project_revision_conflict", "项目已更新，请刷新后重试。"); }
-function notFound(msg = "项目不存在。"): never { err(404, "project_not_found", msg); }
+const UNFINISHED = kset("queued running pausing waiting blocked");
+const UNAVAIL = kset("project_directory_unavailable ENOENT ENOTDIR EACCES EPERM ELOOP ESTALE");
+function err(status: number, code: string, msg: string, details?: ProjectErrDetails): never {
+  throw new ProjectError(status, code, msg, details);
+}
+function revErr(): never {
+  err(409, "project_revision_conflict", "项目已更新，请刷新后重试。");
+}
+function notFound(msg = "项目不存在。"): never {
+  err(404, "project_not_found", msg);
+}
 const clean = (v: string, name: string, max: number) => readSafeText(v, max, () => err(400, "invalid_project", `${name}无效。`));
 const isActiveTicket = (t: P.TicketRecord) => UNFINISHED.has(t.status) || hasPendingWorkspaceApply(t);
 const ckey = (deviceId: string, projectId: string) => `${deviceId}:${projectId}`;
-const addCleanup = (s: KuloProjectsState, deviceId: string, projectId: string, since = Date.now()) => { s.cleanup[ckey(deviceId, projectId)] = { projectId, deviceId, since }; };
+const addCleanup = (s: KuloProjectsState, deviceId: string, projectId: string, since = Date.now()) => {
+  s.cleanup[ckey(deviceId, projectId)] = { projectId, deviceId, since };
+};
 const sortDesc = <T extends { id: string; updatedAt: number }>(list: T[]) => list.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
-const applyGrantEnv = (cur: P.ProjectRecord, grant: P.ProjectDirectoryGrant) => { if (grant.scratchRoot) cur.scratchRoot = grant.scratchRoot; if (grant.platform) cur.platform = grant.platform; };
-function reqPatchable(s: KuloProjectsState, id: string, expected: number): P.ProjectRecord { const cur = own(s.projects, id); if (!cur || cur.deletedAt !== undefined || cur.revision !== expected) revErr(); return cur; }
+function applyGrantEnv(cur: P.ProjectRecord, grant: P.ProjectDirectoryGrant) {
+  if (grant.scratchRoot) cur.scratchRoot = grant.scratchRoot;
+  if (grant.platform) cur.platform = grant.platform;
+}
+function reqPatchable(s: KuloProjectsState, id: string, expected: number): P.ProjectRecord {
+  const cur = own(s.projects, id);
+  if (!cur || cur.deletedAt !== undefined || cur.revision !== expected) revErr();
+  return cur;
+}
 
 export function assertProjectBinding(state: Readonly<KuloProjectsState> | undefined, id: string, expectedRevision?: number): P.ProjectRecord {
   const project = own(state?.projects, id);
@@ -74,24 +100,39 @@ export function assertProjectBinding(state: Readonly<KuloProjectsState> | undefi
   return clone(project);
 }
 
+type TxArg = Parameters<Parameters<Harness["commit"]>[0]>[0];
+
 export class KuloProjects {
   readonly #d: KuloProjectsDependencies;
   readonly #q = new SerialQueue();
-  constructor(deps: KuloProjectsDependencies) { this.#d = deps; }
-
+  constructor(deps: KuloProjectsDependencies) {
+    this.#d = deps;
+  }
   #changed = () => this.#d.onChanged?.();
   #online = (deviceId: string) => Boolean(this.#d.envManager.getEnvDescriptor(deviceId)?.online);
   #snap = (ctx: Context) => this.#d.harness.snapshot(KuloProjectsDoc, ctx);
-  #commit = <T>(ctx: Context, fn: (state: KuloProjectsState, tx: Parameters<Parameters<Harness["commit"]>[0]>[0]) => T | Promise<T>) => this.#d.harness.commit(async (tx) => fn(await tx.doc(KuloProjectsDoc), tx), ctx);
-  #mutate = <T>(ctx: Context, fn: (state: KuloProjectsState, tx: Parameters<Parameters<Harness["commit"]>[0]>[0]) => T | Promise<T>) => this.#q.run(async () => { const r = await this.#commit(ctx, fn); await this.#changed(); return r; });
+  #commit = <T>(ctx: Context, fn: (state: KuloProjectsState, tx: TxArg) => T | Promise<T>) =>
+    this.#d.harness.commit(async (tx) => fn(await tx.doc(KuloProjectsDoc), tx), ctx);
+  #mutate = <T>(ctx: Context, fn: (state: KuloProjectsState, tx: TxArg) => T | Promise<T>) =>
+    this.#q.run(async () => {
+      const r = await this.#commit(ctx, fn);
+      await this.#changed();
+      return r;
+    });
 
   #view(project: P.ProjectRecord, state?: Readonly<KuloProjectsState>): P.ProjectView {
-    const trust = this.#d.envManager.getExecutionTrustMode?.() ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE, dev = this.#d.envManager.getEnvDescriptor(project.deviceId);
+    const trust = this.#d.envManager.getExecutionTrustMode?.() ?? P.LEGACY_MIGRATION_EXECUTION_TRUST_MODE;
+    const dev = this.#d.envManager.getEnvDescriptor(project.deviceId);
     const devReady = !dev || P.isWorkerEnvReady(dev, trust, { isLocal: Boolean(this.#d.envManager.isLocalEnv?.(dev.id)) });
-    const error = project.deletedAt !== undefined ? "项目已删除。" : state?.bindings[project.id] ? "项目目录正在重新关联。"
+    const error = project.deletedAt !== undefined ? "项目已删除。"
+      : state?.bindings[project.id] ? "项目目录正在重新关联。"
       : state?.errors[project.id] ?? (state?.needsAuthorization[project.id] ? "项目目录需要重新授权。" : undefined)
-        ?? (!devReady ? "设备执行隔离尚未就绪。" : undefined) ?? (trust === "sandboxed" && dev?.capabilities.includes("worker-network-unavailable") ? "设备执行网络尚未就绪。" : undefined);
-    return compact({ ...clone(project), deviceName: dev?.name ?? project.deviceId, availability: (!dev?.online ? "offline" : error ? "unavailable" : "ready") as P.ProjectView["availability"], error });
+        ?? (!devReady ? "设备执行隔离尚未就绪。" : undefined)
+        ?? (trust === "sandboxed" && dev?.capabilities.includes("worker-network-unavailable") ? "设备执行网络尚未就绪。" : undefined);
+    return compact({
+      ...clone(project), deviceName: dev?.name ?? project.deviceId,
+      availability: (!dev?.online ? "offline" : error ? "unavailable" : "ready") as P.ProjectView["availability"], error,
+    });
   }
   #assertUnique(state: Readonly<KuloProjectsState>, id: string, deviceId: string, directoryId: string) {
     const dup = vals(state.projects).find((p) => p.id !== id && p.deletedAt === undefined && p.deviceId === deviceId && p.directoryId === directoryId);
@@ -102,34 +143,67 @@ export class KuloProjects {
     if (active.length) err(409, "project_tasks_running", "请先完成、合并或关闭相关任务。", { ticketIds: active.map((t) => t.id) });
   }
 
-  async list(ctx: Context = BG, includeDeleted = false): Promise<P.ProjectView[]> { const s = await this.#snap(ctx); return sortDesc(vals(s?.projects).filter((p) => includeDeleted || p.deletedAt === undefined)).map((p) => this.#view(p, s)); }
+  async list(ctx: Context = BG, includeDeleted = false): Promise<P.ProjectView[]> {
+    const s = await this.#snap(ctx);
+    return sortDesc(vals(s?.projects).filter((p) => includeDeleted || p.deletedAt === undefined)).map((p) => this.#view(p, s));
+  }
   async listTopics(projectId: string | null | undefined, ctx: Context = BG, includeDeleted = false): Promise<P.TopicSummary[]> {
     if (projectId) await this.get(projectId, ctx, includeDeleted);
     const [state, projects] = await Promise.all([this.#d.harness.snapshot(KuloStateDoc, ctx), this.#snap(ctx)]);
-    return sortDesc(vals(state?.topics).filter((t) => (projectId === undefined || (t.projectId ?? null) === projectId) && (includeDeleted || (t.deletedAt === undefined && (!t.projectId || own(projects?.projects, t.projectId)?.deletedAt === undefined))))).map(clone);
+    return sortDesc(vals(state?.topics).filter((t) =>
+      (projectId === undefined || (t.projectId ?? null) === projectId)
+      && (includeDeleted || (t.deletedAt === undefined && (!t.projectId || own(projects?.projects, t.projectId)?.deletedAt === undefined))),
+    )).map(clone);
   }
-  async get(id: string, ctx: Context = BG, includeDeleted = false): Promise<P.ProjectRecord> { const s = await this.#snap(ctx); return includeDeleted ? clone(own(s?.projects, id) ?? notFound()) : assertProjectBinding(s, id); }
+  async get(id: string, ctx: Context = BG, includeDeleted = false): Promise<P.ProjectRecord> {
+    const s = await this.#snap(ctx);
+    return includeDeleted ? clone(own(s?.projects, id) ?? notFound()) : assertProjectBinding(s, id);
+  }
 
   create(input: P.CreateProjectInput, ctx: Context = BG): Promise<P.ProjectView> {
     return this.#q.run(async () => {
-      const req: P.CreateProjectInput = compact({ commandId: clean(input.commandId, "操作编号", 256), name: clean(input.name, "项目名称", 120), deviceId: clean(input.deviceId, "设备", 100), workspaceDir: clean(input.workspaceDir, "项目目录", 4096), createDirectory: input.createDirectory ? true : undefined });
+      const req: P.CreateProjectInput = compact({
+        commandId: clean(input.commandId, "操作编号", 256), name: clean(input.name, "项目名称", 120),
+        deviceId: clean(input.deviceId, "设备", 100), workspaceDir: clean(input.workspaceDir, "项目目录", 4096),
+        createDirectory: input.createDirectory ? true : undefined,
+      });
       const op = await this.#commit(ctx, (s) => {
         const prev = own(s.commands, req.commandId);
-        if (prev) { if (JSON.stringify(prev.input) !== JSON.stringify(req)) err(409, "project_command_conflict", "同一操作编号不能用于不同的项目请求。"); return clone(prev); }
+        if (prev) {
+          if (JSON.stringify(prev.input) !== JSON.stringify(req)) err(409, "project_command_conflict", "同一操作编号不能用于不同的项目请求。");
+          return clone(prev);
+        }
         if (PROTO_KEYS.has(req.commandId)) err(400, "invalid_project", "操作编号无效。");
-        const next = { projectId: `project-${randomUUID()}`, input: req }; s.commands[req.commandId] = next; return clone(next);
+        const next = { projectId: `project-${randomUUID()}`, input: req };
+        s.commands[req.commandId] = next;
+        return clone(next);
       });
       const existing = (await this.#snap(ctx))?.projects[op.projectId];
-      if (existing) { if (existing.deletedAt !== undefined) err(409, "project_deleted", "原项目已删除，请通过 Kulo 恢复。"); return this.#view(existing); }
-      const grant = await this.#d.envManager.authorizeProjectDirectory(req.deviceId, { projectId: op.projectId, path: req.workspaceDir, create: req.createDirectory, operationId: req.commandId, revision: 1 });
+      if (existing) {
+        if (existing.deletedAt !== undefined) err(409, "project_deleted", "原项目已删除，请通过 Kulo 恢复。");
+        return this.#view(existing);
+      }
+      const grant = await this.#d.envManager.authorizeProjectDirectory(req.deviceId, {
+        projectId: op.projectId, path: req.workspaceDir, create: req.createDirectory, operationId: req.commandId, revision: 1,
+      });
       try {
         const project = await this.#commit(ctx, (s) => {
           this.#assertUnique(s, op.projectId, req.deviceId, grant.directoryId);
-          const now = Date.now(), rec: P.ProjectRecord = compact({ id: op.projectId, name: req.name, deviceId: req.deviceId, workspaceDir: grant.workspaceDir, directoryId: grant.directoryId, revision: 1, grantRevision: grant.revision, notes: "", createdAt: now, updatedAt: now, scratchRoot: grant.scratchRoot, platform: grant.platform });
-          s.projects[rec.id] = rec; return clone(rec);
+          const now = Date.now();
+          const rec: P.ProjectRecord = compact({
+            id: op.projectId, name: req.name, deviceId: req.deviceId, workspaceDir: grant.workspaceDir,
+            directoryId: grant.directoryId, revision: 1, grantRevision: grant.revision, notes: "",
+            createdAt: now, updatedAt: now, scratchRoot: grant.scratchRoot, platform: grant.platform,
+          });
+          s.projects[rec.id] = rec;
+          return clone(rec);
         });
-        await this.#changed(); return this.#view(project);
-      } catch (e) { if (e instanceof ProjectError && e.code === "project_directory_duplicate") await this.#revoke(req.deviceId, op.projectId, ctx); throw e; }
+        await this.#changed();
+        return this.#view(project);
+      } catch (e) {
+        if (e instanceof ProjectError && e.code === "project_directory_duplicate") await this.#revoke(req.deviceId, op.projectId, ctx);
+        throw e;
+      }
     });
   }
 
@@ -137,88 +211,176 @@ export class KuloProjects {
     return this.#q.run(async () => {
       const project = await this.get(id, ctx, true);
       if (project.deletedAt !== undefined) notFound("项目不存在或已删除。");
-      const prevBind = (await this.#snap(ctx))?.bindings[id], name = patch.name === undefined ? project.name : clean(patch.name, "项目名称", 120);
-      if (patch.notes !== undefined && (typeof patch.notes !== "string" || patch.notes.length > 32_000 || patch.notes.includes("\0"))) err(400, "invalid_project_notes", "项目说明过长或包含无效字符。");
-      const deviceId = patch.deviceId === undefined ? project.deviceId : clean(patch.deviceId, "设备", 100), workspaceDir = patch.workspaceDir === undefined ? project.workspaceDir : clean(patch.workspaceDir, "项目目录", 4096);
-      const rebind = deviceId !== project.deviceId || patch.workspaceDir !== undefined || prevBind !== undefined, expected = patch.expectedRevision ?? project.revision;
+      const prevBind = (await this.#snap(ctx))?.bindings[id];
+      const name = patch.name === undefined ? project.name : clean(patch.name, "项目名称", 120);
+      if (patch.notes !== undefined && (typeof patch.notes !== "string" || patch.notes.length > 32_000 || patch.notes.includes("\0"))) {
+        err(400, "invalid_project_notes", "项目说明过长或包含无效字符。");
+      }
+      const deviceId = patch.deviceId === undefined ? project.deviceId : clean(patch.deviceId, "设备", 100);
+      const workspaceDir = patch.workspaceDir === undefined ? project.workspaceDir : clean(patch.workspaceDir, "项目目录", 4096);
+      const rebind = deviceId !== project.deviceId || patch.workspaceDir !== undefined || prevBind !== undefined;
+      const expected = patch.expectedRevision ?? project.revision;
       if (expected !== project.revision) revErr();
-      const grantRev = prevBind?.deviceId === deviceId && prevBind.workspaceDir === workspaceDir ? prevBind.grantRevision : Math.max(project.grantRevision, prevBind?.grantRevision ?? 0) + 1, opId = `project:bind:${id}:${expected + 1}:${grantRev}`;
+      const grantRev = prevBind?.deviceId === deviceId && prevBind.workspaceDir === workspaceDir
+        ? prevBind.grantRevision : Math.max(project.grantRevision, prevBind?.grantRevision ?? 0) + 1;
+      const opId = `project:bind:${id}:${expected + 1}:${grantRev}`;
       let grant: P.ProjectDirectoryGrant | undefined;
-      const checkTickets = async (tx: Parameters<Parameters<Harness["commit"]>[0]>[0]) => this.#assertNoTickets(vals((await tx.doc(KuloStateDoc)).tickets), (t) => t.projectId === id);
+      const checkTickets = async (tx: TxArg) => this.#assertNoTickets(vals((await tx.doc(KuloStateDoc)).tickets), (t) => t.projectId === id);
       if (rebind) {
-        await this.#commit(ctx, async (s, tx) => { reqPatchable(s, id, expected); await checkTickets(tx); s.bindings[id] = { operationId: opId, deviceId, workspaceDir, revision: expected + 1, grantRevision: grantRev }; });
+        await this.#commit(ctx, async (s, tx) => {
+          reqPatchable(s, id, expected);
+          await checkTickets(tx);
+          s.bindings[id] = { operationId: opId, deviceId, workspaceDir, revision: expected + 1, grantRevision: grantRev };
+        });
         await this.#changed();
-        try { grant = await this.#d.envManager.authorizeProjectDirectory(deviceId, { projectId: id, path: workspaceDir, operationId: opId, revision: grantRev }); }
-        catch (e) { await this.#abortBinding(id, deviceId, grantRev, ctx); throw e; }
+        try {
+          grant = await this.#d.envManager.authorizeProjectDirectory(deviceId, { projectId: id, path: workspaceDir, operationId: opId, revision: grantRev });
+        } catch (e) {
+          await this.#abortBinding(id, deviceId, grantRev, ctx);
+          throw e;
+        }
       }
       let next: P.ProjectRecord;
       try {
         next = await this.#commit(ctx, async (s, tx) => {
           const cur = reqPatchable(s, id, expected);
           if (grant) {
-            await checkTickets(tx); this.#assertUnique(s, id, deviceId, grant.directoryId);
+            await checkTickets(tx);
+            this.#assertUnique(s, id, deviceId, grant.directoryId);
             if (cur.deviceId !== deviceId) addCleanup(s, cur.deviceId, id);
             Object.assign(cur, { deviceId, workspaceDir: grant.workspaceDir, directoryId: grant.directoryId, grantRevision: grant.revision });
-            applyGrantEnv(cur, grant); delete s.bindings[id]; delete s.needsAuthorization[id]; delete s.errors[id];
+            applyGrantEnv(cur, grant);
+            delete s.bindings[id];
+            delete s.needsAuthorization[id];
+            delete s.errors[id];
           }
-          cur.name = name; if (patch.notes !== undefined) cur.notes = patch.notes; cur.revision++; cur.updatedAt = Date.now(); return clone(cur);
+          cur.name = name;
+          if (patch.notes !== undefined) cur.notes = patch.notes;
+          cur.revision++;
+          cur.updatedAt = Date.now();
+          return clone(cur);
         });
-      } catch (e) { if (rebind && e instanceof ProjectError) await this.#abortBinding(id, deviceId, grantRev, ctx); throw e; }
+      } catch (e) {
+        if (rebind && e instanceof ProjectError) await this.#abortBinding(id, deviceId, grantRev, ctx);
+        throw e;
+      }
       if (rebind && project.deviceId !== deviceId) await this.#revoke(project.deviceId, id, ctx);
-      await this.#changed(); return this.#view(next);
+      await this.#changed();
+      return this.#view(next);
     });
   }
 
   async #abortBinding(id: string, deviceId: string, grantRev: number, ctx: Context) {
-    try { await this.#revoke(deviceId, id, ctx); } finally {
-      await this.#commit(ctx, (s) => { const p = own(s.projects, id); if (p && p.deletedAt === undefined) { p.grantRevision = Math.max(p.grantRevision, grantRev) + 1; p.revision++; p.updatedAt = Date.now(); s.needsAuthorization[id] = true; } delete s.bindings[id]; });
+    try {
+      await this.#revoke(deviceId, id, ctx);
+    } finally {
+      await this.#commit(ctx, (s) => {
+        const p = own(s.projects, id);
+        if (p && p.deletedAt === undefined) {
+          p.grantRevision = Math.max(p.grantRevision, grantRev) + 1;
+          p.revision++;
+          p.updatedAt = Date.now();
+          s.needsAuthorization[id] = true;
+        }
+        delete s.bindings[id];
+      });
       await this.#changed();
     }
   }
+
   async #revoke(deviceId: string, projectId: string, ctx: Context): Promise<boolean> {
     await this.#commit(ctx, (s) => addCleanup(s, deviceId, projectId));
     if (!this.#online(deviceId)) return true;
     let res: { cleanupPending: boolean };
-    try { res = await this.#d.envManager.revokeProjectDirectory(deviceId, projectId); } catch (e) { if (!this.#online(deviceId)) return true; throw e; }
-    if (!res.cleanupPending) await this.#commit(ctx, async (s, tx) => { delete s.cleanup[ckey(deviceId, projectId)]; for (const t of vals((await tx.doc(KuloStateDoc)).tickets)) if (t.projectId === projectId && t.envId === deviceId && !UNFINISHED.has(t.status) && !s.cancellations?.[t.id]) t.cleanupPending = false; });
+    try {
+      res = await this.#d.envManager.revokeProjectDirectory(deviceId, projectId);
+    } catch (e) {
+      if (!this.#online(deviceId)) return true;
+      throw e;
+    }
+    if (!res.cleanupPending) {
+      await this.#commit(ctx, async (s, tx) => {
+        delete s.cleanup[ckey(deviceId, projectId)];
+        for (const t of vals((await tx.doc(KuloStateDoc)).tickets)) {
+          if (t.projectId === projectId && t.envId === deviceId && !UNFINISHED.has(t.status) && !s.cancellations?.[t.id]) t.cleanupPending = false;
+        }
+      });
+    }
     return res.cleanupPending;
   }
 
   async remove(id: string, opts: { stopTasks?: boolean } = {}, ctx: Context = BG): Promise<RemoveProjectResult> {
     const transition = await this.#mutate(ctx, async (s, tx) => {
-      const project = own(s.projects, id) ?? notFound(), rt = await tx.doc(KuloStateDoc), topics = vals(rt.topics).filter((t) => t.projectId === id);
+      const project = own(s.projects, id) ?? notFound();
+      const rt = await tx.doc(KuloStateDoc);
+      const topics = vals(rt.topics).filter((t) => t.projectId === id);
       const topicIds = new Set(topics.map((t) => t.id)), convIds = new Set(topics.map((t) => t.conversationId));
-      const tickets = vals(rt.tickets).filter((t) => (t.projectId === id || topicIds.has(t.originTopicId ?? "") || convIds.has(t.originConversationId ?? -1)) && isActiveTicket(t));
-      if (tickets.length && !opts.stopTasks) err(409, "project_tasks_running", "项目仍有进行中或待合入的任务，是否停止相关任务并删除？", { ticketIds: tickets.map((t) => t.id) });
+      const tickets = vals(rt.tickets).filter((t) =>
+        (t.projectId === id || topicIds.has(t.originTopicId ?? "") || convIds.has(t.originConversationId ?? -1)) && isActiveTicket(t));
+      if (tickets.length && !opts.stopTasks) {
+        err(409, "project_tasks_running", "项目仍有进行中或待合入的任务，是否停止相关任务并删除？", { ticketIds: tickets.map((t) => t.id) });
+      }
       const now = Date.now();
-      if (project.deletedAt === undefined) Object.assign(project, { deletedAt: now, deletionId: `project-delete-${randomUUID()}`, revision: project.revision + 1, updatedAt: now });
+      if (project.deletedAt === undefined) {
+        Object.assign(project, { deletedAt: now, deletionId: `project-delete-${randomUUID()}`, revision: project.revision + 1, updatedAt: now });
+      }
       const bind = own(s.bindings, id);
       if (bind && bind.deviceId !== project.deviceId) addCleanup(s, bind.deviceId, id, now);
       delete s.bindings[id];
-      for (const t of vals(rt.topics)) if (t.projectId === id && t.deletedAt === undefined) { t.deletedAt = now; t.deletionId = project.deletionId; t.updatedAt = now; const job = rt.topicTitles?.[t.id]; if (job?.status === "pending") job.status = "cancelled"; }
+      for (const t of vals(rt.topics)) {
+        if (t.projectId !== id || t.deletedAt !== undefined) continue;
+        Object.assign(t, { deletedAt: now, deletionId: project.deletionId, updatedAt: now });
+        const job = rt.topicTitles?.[t.id];
+        if (job?.status === "pending") job.status = "cancelled";
+      }
       addCleanup(s, project.deviceId, id, now);
-      for (const t of tickets) { transitionTicketStatus(t, "stopped", now); t.stoppedReason = "项目已删除"; t.updatedAt = now; t.cleanupPending = true; s.cancellations ??= {}; s.cancellations[t.id] = { projectId: id, reason: "项目已删除", requestedAt: now, cancellationId: randomUUID() }; }
-      return { cleanupDevices: [...new Set(vals(s.cleanup).filter((x) => x.projectId === id).map((x) => x.deviceId))], conversationIds: [...convIds] };
+      for (const t of tickets) {
+        transitionTicketStatus(t, "stopped", now);
+        Object.assign(t, { stoppedReason: "项目已删除", updatedAt: now, cleanupPending: true });
+        if (!s.cancellations) s.cancellations = {};
+        s.cancellations[t.id] = { projectId: id, reason: "项目已删除", requestedAt: now, cancellationId: randomUUID() };
+      }
+      return {
+        cleanupDevices: [...new Set(vals(s.cleanup).filter((x) => x.projectId === id).map((x) => x.deviceId))],
+        conversationIds: [...convIds],
+      };
     });
-    // Release queue before stopTicket() to prevent inverse lock-order deadlock with ensureAuthorized().
     await this.#cancelPending(ctx, id);
     const cleanupPending = await this.#q.run(async () => {
-      let pending = false; const cur = await this.#snap(ctx);
-      for (const devId of transition.cleanupDevices) if (cur?.cleanup[ckey(devId, id)] || cur?.projects[id]?.deletedAt !== undefined) pending = (await this.#revoke(devId, id, ctx)) || pending;
+      let pending = false;
+      const cur = await this.#snap(ctx);
+      for (const devId of transition.cleanupDevices) {
+        if (cur?.cleanup[ckey(devId, id)] || cur?.projects[id]?.deletedAt !== undefined) {
+          pending = (await this.#revoke(devId, id, ctx)) || pending;
+        }
+      }
       return pending;
     });
     const rt = await this.#d.harness.snapshot(KuloStateDoc, ctx);
-    await this.#d.onProjectDeleted?.(id, transition.conversationIds, ctx).catch(() => {}); await this.#changed();
+    await this.#d.onProjectDeleted?.(id, transition.conversationIds, ctx).catch(() => {});
+    await this.#changed();
     return { deleted: id, projects: await this.list(ctx), topics: vals(rt?.topics).filter((t) => t.deletedAt === undefined).map(clone), cleanupPending };
   }
 
   async restore(id: string, ctx: Context = BG): Promise<P.ProjectView> {
     const project = await this.#mutate(ctx, async (s, tx) => {
-      const cur = own(s.projects, id) ?? notFound(); this.#assertUnique(s, id, cur.deviceId, cur.directoryId);
+      const cur = own(s.projects, id) ?? notFound();
+      this.#assertUnique(s, id, cur.deviceId, cur.directoryId);
       if (cur.deletedAt === undefined) return clone(cur);
       const delId = cur.deletionId, now = Date.now();
-      for (const t of vals((await tx.doc(KuloStateDoc)).topics)) if (t.projectId === id && t.deletedAt !== undefined && t.deletionId === delId) { delete t.deletedAt; delete t.deletionId; t.updatedAt = now; }
-      delete cur.deletedAt; delete cur.deletionId; cur.revision++; cur.grantRevision++; cur.updatedAt = now; s.needsAuthorization[id] = true; return clone(cur);
+      for (const t of vals((await tx.doc(KuloStateDoc)).topics)) {
+        if (t.projectId !== id || t.deletedAt === undefined || t.deletionId !== delId) continue;
+        delete t.deletedAt;
+        delete t.deletionId;
+        t.updatedAt = now;
+      }
+      delete cur.deletedAt;
+      delete cur.deletionId;
+      cur.revision++;
+      cur.grantRevision++;
+      cur.updatedAt = now;
+      s.needsAuthorization[id] = true;
+      return clone(cur);
     });
     return this.#view(project, await this.#snap(ctx));
   }
@@ -228,32 +390,64 @@ export class KuloProjects {
       const project = await this.get(id, ctx);
       if (!this.#online(project.deviceId)) err(409, "project_device_offline", "项目设备离线。");
       if ((await this.#snap(ctx))?.cleanup[ckey(project.deviceId, id)]) err(409, "project_cleanup_pending", "项目旧执行仍待清理，请等待设备确认后重试。");
-      const markError = (msg: string) => this.#commit(ctx, (s) => { s.needsAuthorization[id] = true; s.errors[id] = msg; });
+      const markError = (msg: string) => this.#commit(ctx, (s) => {
+        s.needsAuthorization[id] = true;
+        s.errors[id] = msg;
+      });
       let grant: P.ProjectDirectoryGrant;
-      try { grant = await this.#d.envManager.authorizeProjectDirectory(project.deviceId, { projectId: id, path: project.workspaceDir, operationId: `project:authorize:${id}:${project.grantRevision}`, revision: project.grantRevision }); }
-      catch (e) {
+      try {
+        grant = await this.#d.envManager.authorizeProjectDirectory(project.deviceId, {
+          projectId: id, path: project.workspaceDir, operationId: `project:authorize:${id}:${project.grantRevision}`, revision: project.grantRevision,
+        });
+      } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        await markError(`项目目录不可用，请检查路径、权限或重新关联。${msg}`); await this.#changed();
+        await markError(`项目目录不可用，请检查路径、权限或重新关联。${msg}`);
+        await this.#changed();
         const code = isRecord(e) && typeof e.code === "string" ? e.code : undefined;
-        if (code && UNAVAIL.has(code)) { const w = new ProjectError(409, "project_directory_unavailable", `项目目录不可用，请检查路径、权限或通过 Kulo 重新关联。${msg}`); w.cause = e; throw w; }
+        if (code && UNAVAIL.has(code)) {
+          const w = new ProjectError(409, "project_directory_unavailable", `项目目录不可用，请检查路径、权限或通过 Kulo 重新关联。${msg}`);
+          w.cause = e;
+          throw w;
+        }
         throw e;
       }
-      if (grant.directoryId !== project.directoryId) { await this.#revoke(project.deviceId, id, ctx); await markError("项目目录身份已变化，请通过 Kulo 重新关联。"); err(409, "project_directory_changed", "项目目录身份已变化，请通过 Kulo 重新关联。"); }
-      await this.#commit(ctx, (s) => { assertProjectBinding(s, id, project.revision); applyGrantEnv(s.projects[id]!, grant); delete s.needsAuthorization[id]; delete s.errors[id]; });
+      if (grant.directoryId !== project.directoryId) {
+        await this.#revoke(project.deviceId, id, ctx);
+        await markError("项目目录身份已变化，请通过 Kulo 重新关联。");
+        err(409, "project_directory_changed", "项目目录身份已变化，请通过 Kulo 重新关联。");
+      }
+      await this.#commit(ctx, (s) => {
+        assertProjectBinding(s, id, project.revision);
+        applyGrantEnv(s.projects[id]!, grant);
+        delete s.needsAuthorization[id];
+        delete s.errors[id];
+      });
       return this.get(id, ctx);
     });
   }
 
   async reconcileDevice(deviceId: string, ctx: Context = BG): Promise<void> {
     await this.#cancelPending(ctx);
-    await this.#q.run(async () => { if (this.#online(deviceId)) for (const c of vals((await this.#snap(ctx))?.cleanup).filter((x) => x.deviceId === deviceId)) await this.#revoke(deviceId, c.projectId, ctx); });
+    await this.#q.run(async () => {
+      if (!this.#online(deviceId)) return;
+      for (const c of vals((await this.#snap(ctx))?.cleanup).filter((x) => x.deviceId === deviceId)) {
+        await this.#revoke(deviceId, c.projectId, ctx);
+      }
+    });
   }
-  reconcileCancellations(ctx: Context = BG) { return this.#cancelPending(ctx); }
+  reconcileCancellations(ctx: Context = BG) {
+    return this.#cancelPending(ctx);
+  }
   async #cancelPending(ctx: Context, projectId?: string) {
     for (const [ticketId, cancel] of Object.entries((await this.#snap(ctx))?.cancellations ?? {})) {
       if (projectId && cancel.projectId !== projectId) continue;
       await this.#d.stopTicket(ticketId, cancel.reason);
-      await this.#commit(ctx, (s) => { const cur = own(s.cancellations, ticketId); if (cur && cur.projectId === cancel.projectId && cur.requestedAt === cancel.requestedAt && cur.cancellationId === cancel.cancellationId) delete s.cancellations[ticketId]; });
+      await this.#commit(ctx, (s) => {
+        const cur = own(s.cancellations, ticketId);
+        if (cur && cur.projectId === cancel.projectId && cur.requestedAt === cancel.requestedAt && cur.cancellationId === cancel.cancellationId) {
+          delete s.cancellations[ticketId];
+        }
+      });
     }
   }
 
@@ -261,27 +455,37 @@ export class KuloProjects {
     return this.#q.run(async () => {
       const moved = await this.#commit(ctx, async (projects, tx) => {
         if (projectId !== null) assertProjectBinding(projects, projectId);
-        const st = await tx.doc(KuloStateDoc), cur = own(st.topics, topicId);
+        const st = await tx.doc(KuloStateDoc);
+        const cur = own(st.topics, topicId);
         if (!cur || cur.deletedAt !== undefined) err(404, "topic_not_found", "会话不存在或已删除。");
         if (cur.master) err(409, "master_topic_immutable", "默认主会话不能移入项目。");
         if ((cur.projectId ?? null) === projectId) return clone(cur);
         this.#assertNoTickets(vals(st.tickets), (t) => t.originTopicId === topicId || t.originConversationId === cur.conversationId);
-        cur.projectId = projectId; cur.updatedAt = Date.now(); return clone(cur);
+        cur.projectId = projectId;
+        cur.updatedAt = Date.now();
+        return clone(cur);
       });
-      await this.#d.onTopicMoved?.(topicId, projectId, ctx).catch(() => {}); await this.#changed(); return moved;
+      await this.#d.onTopicMoved?.(topicId, projectId, ctx).catch(() => {});
+      await this.#changed();
+      return moved;
     });
   }
+
   restoreTopic(topicId: string, ctx: Context = BG): Promise<P.TopicSummary> {
     return this.#mutate(ctx, async (projects, tx) => {
       const cur = own((await tx.doc(KuloStateDoc)).topics, topicId) ?? err(404, "topic_not_found", "会话不存在。");
       if (cur.projectId) assertProjectBinding(projects, cur.projectId);
-      delete cur.deletedAt; delete cur.deletionId; cur.updatedAt = Date.now(); return clone(cur);
+      delete cur.deletedAt;
+      delete cur.deletionId;
+      cur.updatedAt = Date.now();
+      return clone(cur);
     });
   }
 
   async searchHistory(projectId: string, query: string, ctx: Context = BG): Promise<ProjectHistoryMatch[]> {
     await this.get(projectId, ctx);
-    const q = clean(query, "检索内容", 256).toLocaleLowerCase(), st = await this.#d.harness.snapshot(KuloStateDoc, ctx);
+    const q = clean(query, "检索内容", 256).toLocaleLowerCase();
+    const st = await this.#d.harness.snapshot(KuloStateDoc, ctx);
     const matches: ProjectHistoryMatch[] = [];
     for (const topic of vals(st?.topics).filter((t) => t.projectId === projectId && t.deletedAt === undefined).sort((a, b) => b.updatedAt - a.updatedAt)) {
       const conv = await this.#d.harness.conversation(topic.conversationId as ConversationId, ctx);
@@ -293,8 +497,10 @@ export class KuloProjects {
           if (isLegacyInternalUserEntry(entry)) continue;
           const isUser = UserEntry.is(entry) || KuloUserEntry.is(entry);
           if (!isUser && !AssistantEntry.is(entry)) continue;
-          const content = (entry.model?.[0] as { content?: unknown } | undefined)?.content, stored = KuloUserEntry.is(entry) ? entry.data.text : undefined;
-          const text = typeof stored === "string" ? stored : typeof content === "string" ? content : Array.isArray(content) ? content.flatMap((b) => isRecord(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : []).join("\n") : "";
+          const content = (entry.model?.[0] as { content?: unknown } | undefined)?.content;
+          const stored = KuloUserEntry.is(entry) ? entry.data.text : undefined;
+          const text = typeof stored === "string" ? stored : typeof content === "string" ? content
+            : Array.isArray(content) ? content.flatMap((b) => isRecord(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : []).join("\n") : "";
           if (!isUser && P.isSilentCoordinatorReplyText(text)) continue;
           const at = text.toLocaleLowerCase().indexOf(q);
           if (at >= 0) {
