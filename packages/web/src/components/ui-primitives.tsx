@@ -4,15 +4,15 @@ import {
 } from "react";
 import {
   Alert, Button, Description, Disclosure, FieldError, Input, Label, ListBox, Modal,
-  Select, Spinner, Switch, Table, TextArea, TextField,
+  NumberField, Select, Spinner, Switch, Table, TextArea, TextField,
 } from "@heroui/react";
 import { useI18n } from "../kulo-i18n";
 import { ConfirmDialog } from "./confirm-dialog";
 
-export type FieldLayout = "settings" | "form" | "compact" | "context";
-export type FieldVariant = "primary" | "secondary";
+type FieldLayout = "settings" | "form" | "compact" | "context";
+type FieldVariant = "primary" | "secondary";
 
-export interface AppModalProps {
+export function AppModal(p: {
   open: boolean; onClose: () => void; title: ReactNode; ariaLabel?: string; titleAddon?: ReactNode;
   headerAction?: ReactNode; hideCloseButton?: boolean; closeLabel?: string;
   size?: "xs" | "sm" | "md" | "lg" | "full" | "cover"; placement?: "auto" | "top" | "center" | "bottom";
@@ -20,9 +20,7 @@ export interface AppModalProps {
   confirmDiscardWhenDirty?: boolean; discardTitle?: string; discardDescription?: ReactNode;
   discardConfirmLabel?: string; discardCancelLabel?: string; returnFocusTo?: RefObject<HTMLElement | null>;
   dialogClassName?: string; dialogOverlay?: string; bodyClassName?: string; footerClassName?: string; footer?: ReactNode; children: ReactNode;
-}
-
-export function AppModal(p: AppModalProps) {
+}) {
   const {
     open, onClose, title, ariaLabel, titleAddon, headerAction, hideCloseButton = false, closeLabel,
     size = "md", placement = "center", scroll = "inside", busy = false, dismissable = true,
@@ -102,16 +100,14 @@ export interface SelectOption<T extends string = string> {
   value: T; label: string; description?: string; textValue?: string; disabled?: boolean;
 }
 
-export interface SelectFieldProps<T extends string = string> {
+export function SelectField<T extends string = string>(p: {
   label?: ReactNode; ariaLabel?: string; labelAction?: ReactNode; description?: ReactNode;
   errorMessage?: string; layout?: FieldLayout; choice?: boolean; variant?: FieldVariant;
   value: T | null; valueText?: string; options: readonly SelectOption<T>[]; onChange: (value: T) => void;
   disabledKeys?: readonly string[]; placeholder?: string; isDisabled?: boolean; isRequired?: boolean;
   isInvalid?: boolean; isPending?: boolean; fullWidth?: boolean; triggerRef?: Ref<HTMLButtonElement>;
   popoverRef?: Ref<HTMLDivElement>; onOpenChange?: (open: boolean) => void;
-}
-
-export function SelectField<T extends string = string>(p: SelectFieldProps<T>) {
+}) {
   const {
     label, ariaLabel, labelAction, description, errorMessage, layout = "form", choice = false, variant = "secondary",
     value, valueText, options, onChange, disabledKeys, placeholder, isDisabled = false, isRequired = false,
@@ -163,13 +159,11 @@ export function SelectField<T extends string = string>(p: SelectFieldProps<T>) {
   );
 }
 
-export interface SwitchRowProps {
+export function SwitchRow(p: {
   label: ReactNode; description?: ReactNode; ariaLabel?: string; layout?: "settings" | "compact" | "form";
   isSelected: boolean; onChange: (selected: boolean) => void;
   isDisabled?: boolean; isReadOnly?: boolean; isPending?: boolean; labelAction?: ReactNode;
-}
-
-export function SwitchRow(p: SwitchRowProps) {
+}) {
   const { label, description, ariaLabel, layout = "settings", isSelected, onChange, isDisabled = false, isReadOnly = false, isPending = false, labelAction } = p;
   const { t } = useI18n();
   const contentClass = layout === "compact"
@@ -256,12 +250,10 @@ export function FormField(p: FormFieldProps) {
   );
 }
 
-export interface FoldSectionProps {
+export function FoldSection({ title, defaultExpanded, isExpanded, onExpandedChange, children }: {
   title: string; defaultExpanded?: boolean; isExpanded?: boolean;
   onExpandedChange?: (open: boolean) => void; children: ReactNode;
-}
-
-export function FoldSection({ title, defaultExpanded, isExpanded, onExpandedChange, children }: FoldSectionProps) {
+}) {
   return (
     <Disclosure defaultExpanded={defaultExpanded} isExpanded={isExpanded} onExpandedChange={onExpandedChange} className="min-w-0">
       <Disclosure.Heading level={3}>
@@ -307,11 +299,10 @@ export function SecretField(p: SecretFieldProps) {
     </div>
   );
 }
-export interface StatusAlertProps {
+export function StatusAlert({ status = "default", title, children, action, role, className }: {
   status?: "default" | "accent" | "success" | "warning" | "danger";
   title?: ReactNode; children?: ReactNode; action?: ReactNode; role?: "alert" | "status"; className?: string;
-}
-export function StatusAlert({ status = "default", title, children, action, role, className }: StatusAlertProps) {
+}) {
   return (
     <Alert status={status} role={role ?? (status === "danger" || status === "warning" ? "alert" : undefined)} className={className}>
       <Alert.Indicator />
@@ -320,12 +311,11 @@ export function StatusAlert({ status = "default", title, children, action, role,
     </Alert>
   );
 }
-export interface SettingsTableProps {
+export function SettingsTable({ ariaLabel, columns, children, variant = "secondary", wide = false, busy, emptyState, className, contentClassName }: {
   ariaLabel: string; columns: ComponentProps<typeof Table.Header>["children"];
   children: ComponentProps<typeof Table.Body>["children"];
   variant?: FieldVariant; wide?: boolean; busy?: boolean; emptyState?: ReactNode; className?: string; contentClassName?: string;
-}
-export function SettingsTable({ ariaLabel, columns, children, variant = "secondary", wide = false, busy, emptyState, className, contentClassName }: SettingsTableProps) {
+}) {
   return (
     <Table variant={variant === "primary" ? "primary" : "secondary"} aria-busy={busy} className={className ? `kulo-settings-table ${className}` : "kulo-settings-table"}>
       <Table.ScrollContainer className="kulo-settings-table-scroll scrollbar">
@@ -340,5 +330,33 @@ export function SettingsTable({ ariaLabel, columns, children, variant = "seconda
         </Table.Content>
       </Table.ScrollContainer>
     </Table>
+  );
+}
+/** Guard-safe wrapper around HeroUI NumberField supporting standard field layouts and optional steppers. */
+export function NumberBox({
+  label, ariaLabel, value, onChange, minValue, maxValue, step = 1,
+  layout = "form", variant = "secondary", steppers = true, fullWidth,
+  labelClassName, inputClassName, isDisabled = false,
+}: {
+  label?: ReactNode; ariaLabel?: string; value: number; onChange: (value: number) => void;
+  minValue?: number; maxValue?: number; step?: number; layout?: FieldLayout; variant?: FieldVariant;
+  steppers?: boolean; fullWidth?: boolean; labelClassName?: string; inputClassName?: string; isDisabled?: boolean;
+}) {
+  const layoutClass = layout === "settings" ? "kulo-settings-row"
+    : layout === "compact" ? "kulo-compact-row"
+      : layout === "context" ? "kulo-context-field" : "kulo-form-field";
+  return (
+    <NumberField
+      className={layoutClass} variant={variant === "primary" ? "primary" : "secondary"}
+      aria-label={ariaLabel} value={value} minValue={minValue} maxValue={maxValue} step={step}
+      isDisabled={isDisabled} fullWidth={fullWidth} onChange={onChange}
+    >
+      {label && <Label className={labelClassName}>{label}</Label>}
+      <NumberField.Group>
+        {steppers && <NumberField.DecrementButton />}
+        <NumberField.Input className={inputClassName} />
+        {steppers && <NumberField.IncrementButton />}
+      </NumberField.Group>
+    </NumberField>
   );
 }

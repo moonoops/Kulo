@@ -5,11 +5,11 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { AppModal, SelectField, SettingsTable, StatusAlert, SwitchRow, FoldSection } from "../../components/ui-primitives";
 import { KuloApiError } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, usePolling } from "../../lib/async-hooks";
+import { formatRedactedError, useAbortSlot, usePolling } from "../../lib/async-hooks";
 import { AppleHealthProfileSection, AppleHealthTrainingSection } from "./apple-health-profile-section";
 import * as api from "./health-api";
 import { SettingsList } from "./settings-layout";
-import { focusLater, is409, onFilePick, parseI18nMap, TableCols, td, trMap } from "./settings-shared-utils";
+import { focusLater, is409, onFilePick, parseI18nMap, statusChip, TableCols, td, trMap } from "./settings-shared-utils";
 
 type HealthTab = "overview" | "profile" | "training";
 type Confirm = { kind: "clear"; epoch: number } | { kind: "remove"; src: P.AppleHealthSourceSummary } | { kind: "checkin"; item: P.MainCheckin };
@@ -97,7 +97,7 @@ function HealthRow(p: { title: string; titleCls?: string; chip: string; color?: 
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <span className={p.titleCls ?? "text-sm break-words"}>{p.title}</span>
-          <Chip size="sm" variant="soft" color={p.color}>{p.chip}</Chip>
+          {statusChip(p.chip, p.color)}
         </div>
         {p.sub}
       </div>
@@ -111,7 +111,8 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
   const [tab, setTab] = useState<HealthTab>("overview"), [data, setData] = useState<Loaded>(EMPTY), [reload, setReload] = useState(0);
   const [readErr, setReadErr] = useState<string>(), [actErr, setActErr] = useState<string>(), [confirm, setConfirm] = useState<Confirm>();
   const [pending, setPending] = useState<"config" | "upload" | "delete">();
-  const activeRead = useRef<AbortController | null>(null), refresh = useRef(false), mutating = useRef(false);
+  const readSlot = useAbortSlot();
+  const refresh = useRef(false), mutating = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null), retFocus = useRef<HTMLElement>(null), closeRef = useRef<HTMLButtonElement>(null);
   const { status, ext, coverage, checkins, summary, job, reading } = data;
   const liveJob = job?.status === "running" || job?.status === "queued" ? job.jobId : undefined;
@@ -127,6 +128,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
   useEffect(() => {
     setReadErr(undefined);
     if (!open || !connected) {
+      readSlot.abort();
       setData(EMPTY);
       setConfirm(undefined);
       setActErr(undefined);
@@ -137,8 +139,7 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
       return;
     }
     patch({ reading: true });
-    const ctrl = new AbortController();
-    activeRead.current = ctrl;
+    const { gen, ctrl } = readSlot.start();
     const opt = async <T,>(req: Promise<T>) => {
       try { return await req; }
       catch (c) {
@@ -161,10 +162,10 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
       } catch (c) { if (!ctrl.signal.aborted) readFailed(c); }
       finally {
         if (!ctrl.signal.aborted) patch({ reading: false });
-        if (ctrl === activeRead.current) activeRead.current = null;
+        if (gen === readSlot.slot.gen) readSlot.slot.ctrl = null;
       }
     })();
-    return () => ctrl.abort();
+    return readSlot.abort;
   }, [open, connected, reload]);
 
   usePolling(async () => {
@@ -184,8 +185,8 @@ export function AppleHealthConfigModal({ open, connected, onClose }: { open: boo
   const run = async (kind: NonNullable<typeof pending>, fn: () => Promise<void>) => {
     if (!connected || !status || mutating.current) return;
     mutating.current = true;
-    refresh.current = Boolean(activeRead.current);
-    activeRead.current?.abort();
+    refresh.current = Boolean(readSlot.slot.ctrl);
+    readSlot.abort();
     setPending(kind);
     setActErr(undefined);
     try { await fn(); }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Chip, ProgressBar, Spinner, Table } from "@heroui/react";
+import { Button, Chip, Spinner, Table } from "@heroui/react";
 import {
   isConversationModel, supportsKeylessLocalModel,
   type AssistantBackgroundModelStatus, type CustomModelConfig, type CustomProviderApi,
@@ -26,7 +26,7 @@ import {
   clampModelEffort, countConfiguredModelsForProvider, selectedDefaultProvider, shortApiLabel,
 } from "./settings-helpers";
 import { SettingsList, SettingsNumberField, SettingsSection } from "./settings-layout";
-import { actionBtn, is409, TableCols, td } from "./settings-shared-utils";
+import { actionBtn, is409, progressTrack, TableCols, td } from "./settings-shared-utils";
 import { useProviderCatalog } from "./use-provider-catalog";
 
 export interface ProviderConnectionItem {
@@ -464,14 +464,10 @@ function UsageCapsSection() {
       status={loading ? <Spinner size="sm" aria-label={t("加载后台用量保护", "Loading usage caps")} /> : undefined}
       action={statusText ? <span className="text-sm tabular-nums text-muted" role="status">{statusText}</span> : undefined}
     >
-      {progress && snapshot && (
-        <ProgressBar
-          aria-label={t("后台用量进度", "Background usage progress")} value={progress.pct} size="sm"
-          color={snapshot.capped ? "danger" : progress.pct >= 80 ? "warning" : "accent"} className="w-full"
-        >
-          <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
-        </ProgressBar>
-      )}
+      {progress && snapshot && progressTrack({
+        "aria-label": t("后台用量进度", "Background usage progress"), value: progress.pct,
+        color: snapshot.capped ? "danger" : progress.pct >= 80 ? "warning" : "accent",
+      })}
       {snapshot && (
         <SettingsList label={t("后台用量保护", "Background usage caps")}>
           <SwitchRow

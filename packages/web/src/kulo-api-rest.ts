@@ -127,7 +127,6 @@ type RevCmd = { expectedRevision: number; commandId: string };
 type ConnRes = { connection: P.ConnectionRecordView };
 type McpOAuth = { session: P.McpOAuthSessionView };
 type ProvOAuth = { session: P.OAuthSessionView };
-type ProvRes = { provider: P.ProviderCatalogItem };
 type SetV = P.KuloSettingsView;
 type SetRes = { settings: SetV; summary: string };
 type CapRes = { capability: P.CapabilityRecord; input?: P.SetupInputRequest };
@@ -135,45 +134,12 @@ type Ast = AssistantWorkspaceView;
 type AstConf = { requiresConfirmation?: boolean; snapshot: Ast; localHost?: boolean; canManageHub?: boolean };
 type SecretIn = { clientId: string; secret?: string; cancel?: boolean };
 type CapS = P.CapabilitiesWorkspaceSnapshot;
-type ExtS = P.ExtensionWorkspaceSnapshot;
 type MemS = P.MemoryServiceSnapshot;
 type SrchS = P.SearchSnapshot;
 type SklS = P.SkillSnapshot;
 type IdS = P.IdentitySaved;
 type PrjV = P.ProjectView;
 type TopS = P.TopicSummary;
-type UpOpts = {
-  signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void;
-  presentation?: "voice"; recordedDuration?: number; idempotencyKey?: string;
-};
-type BgModel = {
-  mode: "auto" | "local-managed" | "kulo-provider";
-  engine?: P.AmbientLocalEngine; modelId?: string; providerId?: string; confirmed?: boolean;
-};
-type ImgImp = {
-  clientId: string; discoveryId: string; candidateIds: string[];
-  commandId: string; allowTaskGeneration?: boolean;
-};
-type ImgImpRes = {
-  added: P.CapabilityRecord[];
-  errors: Array<{ candidateId: string; error: string }>;
-};
-type ImgPatch = { enabled?: boolean; isDefault?: boolean; allowTaskGeneration?: boolean } & RevCmd;
-type DeployHa = AstConf & {
-  advice: P.HomeAssistantMigrationAdvice; started?: boolean;
-  xiaomiHomeInstalled?: boolean; url?: string;
-};
-type ImgDraft = {
-  clientId: string; config: Omit<P.CapabilityConfigurationInput, "commandId">;
-  expectedRevision?: number;
-};
-type TopicPatch = { title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null };
-type Preset = { id: string; name: string; api: P.CustomProviderApi; baseUrl: string };
-type NotifyCfg = { enabled?: boolean; muteApp?: string; unmuteApp?: string };
-type HaCfg = { enabled?: boolean; baseUrl?: string; token?: string; clearToken?: boolean };
-type LarkCfg = { enabled?: boolean; selectedProfiles?: string[]; syncNow?: boolean };
-type FlowIn = { clientId: string; envId: string; commandId: string; name?: string };
-type ExtOp = { operation: "install" | "enable" | "stop" | "remove" } & RevCmd;
 
 const enc = encodeURIComponent;
 const qs = (p: Record<string, string | number | undefined>) => {
@@ -189,31 +155,27 @@ export const rest = {
   post: mReq("POST"), put: mReq("PUT"), patch: mReq("PATCH"), del: mReq("DELETE"),
 };
 
-const g = <T>(p: string) =>
-  (signal?: AbortSignal) => rest.get<T>(p, signal ? { signal } : undefined);
-const pB = <B, T>(p: string, m: "post" | "put" = "post") =>
-  (body: B) => rest[m]<T>(p, body);
-const idR = <T>(b: string, tail = "", m: "get" | "post" | "del" = "post") =>
-  (id: string) => rest[m]<T>(`${b}/${enc(id)}${tail}`);
-const idB = <B, T>(b: string, tail = "", m: "post" | "patch" | "del" = "post") =>
-  (id: string, body: B) => rest[m]<T>(`${b}/${enc(id)}${tail}`, body);
-const idOpt = <B, T>(b: string, tail = "") =>
-  (id: string, body: B = {} as B) => rest.post<T>(`${b}/${enc(id)}${tail}`, body);
-const qCli = <T>(b: string) =>
-  (clientId: string, signal?: AbortSignal) => rest.get<T>(`${b}${qs({ clientId })}`, { signal });
-const idCli = <T>(b: string, tail: string) =>
-  (id: string, clientId: string) => rest.post<T>(`${b}/${enc(id)}${tail}`, { clientId });
-const delStop = <T>(b: string) =>
-  (id: string, stopTasks = false) => rest.del<T>(`${b}/${enc(id)}`, { stopTasks });
+const g = <T>(p: string) => (signal?: AbortSignal) => rest.get<T>(p, signal ? { signal } : undefined);
+const pB = <B, T>(p: string, m: "post" | "put" = "post") => (body: B) => rest[m]<T>(p, body);
+const idR = <T>(b: string, tail = "", m: "get" | "post" | "del" = "post") => (id: string) => rest[m]<T>(`${b}/${enc(id)}${tail}`);
+const idB = <B, T>(b: string, tail = "", m: "post" | "patch" | "del" = "post") => (id: string, body: B) => rest[m]<T>(`${b}/${enc(id)}${tail}`, body);
+const idOpt = <B, T>(b: string, tail = "") => (id: string, body: B = {} as B) => rest.post<T>(`${b}/${enc(id)}${tail}`, body);
+const qCli = <T>(b: string) => (clientId: string, signal?: AbortSignal) => rest.get<T>(`${b}${qs({ clientId })}`, { signal });
+const idCli = <T>(b: string, tail: string) => (id: string, clientId: string) => rest.post<T>(`${b}/${enc(id)}${tail}`, { clientId });
+const delStop = <T>(b: string) => (id: string, stopTasks = false) => rest.del<T>(`${b}/${enc(id)}`, { stopTasks });
 const syncProv = <T extends { provider: P.ProviderCatalogItem | null }>(req: Promise<T>, id?: string) =>
   req.then((r) => (providerCatalog.updateProvider(r.provider, id), r));
-const syncSet = (req: Promise<SetRes>) =>
-  req.then((r) => {
-    void providerCatalog.configure(r.settings);
-    return r;
-  });
+const syncSet = (req: Promise<SetRes>) => req.then((r) => (void providerCatalog.configure(r.settings), r));
+const sideQ = <T extends { sideQuestion: P.SideQuestionView | null }>(req: Promise<T>): Promise<T["sideQuestion"]> => req.then((r) => r.sideQuestion);
 
-async function uploadFile(file: File, overrideName?: string, opts: UpOpts = {}): Promise<P.ChatAttachment> {
+async function uploadFile(
+  file: File,
+  overrideName?: string,
+  opts: {
+    signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void;
+    presentation?: "voice"; recordedDuration?: number; idempotencyKey?: string;
+  } = {},
+): Promise<P.ChatAttachment> {
   const { signal, onProgress, presentation, recordedDuration, idempotencyKey } = opts;
   await ensureMediaSession();
   if (signal?.aborted) throw abortErr();
@@ -257,6 +219,7 @@ const API = {
   c: "/api/connections", ast: "/api/assistant", cap: "/api/capabilities", img: "/api/capabilities/image",
   mem: "/api/memory/service", prov: "/api/providers", ec: "/api/external-clients", per: "/api/personality",
   id: "/api/identity", top: "/api/topics", prj: "/api/projects", tkt: "/api/tickets", srch: "/api/search",
+  sk: "/api/skills", ex: "/api/extensions", sd: "/api/side-questions", set: "/api/settings", sh: "/api/scheduled-tasks",
 };
 
 export const kuloRest = {
@@ -280,41 +243,47 @@ export const kuloRest = {
   openConnectionPermissionSettings: (kind: P.NativeAppPermissionKind) =>
     rest.post<{ ok: true }>(`${API.c}/permission-settings`, { kind }),
   getAssistantWorkspace: g<Ast>(API.ast),
-  configureAssistantNotifications: pB<NotifyCfg, Ast>(`${API.ast}/configure`),
-  configureAssistantBackgroundModel: pB<BgModel, AstConf & { proposal?: Record<string, unknown> }>(
-    `${API.ast}/background-model`,
-  ),
+  configureAssistantNotifications: pB<{ enabled?: boolean; muteApp?: string; unmuteApp?: string }, Ast>(`${API.ast}/configure`),
+  configureAssistantBackgroundModel: pB<{
+    mode: "auto" | "local-managed" | "kulo-provider"; engine?: P.AmbientLocalEngine;
+    modelId?: string; providerId?: string; confirmed?: boolean;
+  }, AstConf & { proposal?: Record<string, unknown> }>(`${API.ast}/background-model`),
   configureAssistantSpark: pB<{ enabled: boolean }, Ast>(`${API.ast}/spark`),
-  configureAssistantHomeAssistant: pB<HaCfg, Ast>(`${API.ast}/home-assistant`),
+  configureAssistantHomeAssistant: pB<{ enabled?: boolean; baseUrl?: string; token?: string; clearToken?: boolean }, Ast>(`${API.ast}/home-assistant`),
   getHomeAssistantMigration: g<P.HomeAssistantMigrationAdvice>(`${API.ast}/home-assistant/migration`),
   deployLocalHomeAssistant: (body: { confirmed: boolean; installXiaomiHome?: boolean }) =>
-    rest.post<DeployHa>(`${API.ast}/home-assistant`, { deployLocal: true, ...body }),
-  configureAssistantLark: pB<LarkCfg, Ast>(`${API.ast}/lark`),
+    rest.post<AstConf & { advice: P.HomeAssistantMigrationAdvice; started?: boolean; xiaomiHomeInstalled?: boolean; url?: string }>(
+      `${API.ast}/home-assistant`, { deployLocal: true, ...body },
+    ),
+  configureAssistantLark: pB<{ enabled?: boolean; selectedProfiles?: string[]; syncNow?: boolean }, Ast>(`${API.ast}/lark`),
   getCapabilitiesWorkspace: qCli<CapS>(API.cap),
   updateComputerUse: pB<P.ComputerUseConfigurationInput, { computerUse: P.ComputerUseSettings; revision: number }>(
     `${API.cap}/computer-use`, "put",
   ),
-  updateImageDraft: pB<ImgDraft, P.ImageCapabilityDraft>(`${API.img}/draft`),
+  updateImageDraft: pB<{ clientId: string; config: Omit<P.CapabilityConfigurationInput, "commandId">; expectedRevision?: number }, P.ImageCapabilityDraft>(`${API.img}/draft`),
   deleteImageDraft: (clientId: string, expectedRevision?: number) =>
     rest.del<void>(`${API.img}/draft`, { clientId, expectedRevision }),
   saveImageDraft: pB<{ clientId: string } & RevCmd, CapRes>(`${API.img}/draft/save`),
   discoverImageModels: (clientId: string, providerIds?: string[]) =>
     rest.post<P.ImageModelDiscovery>(`${API.img}/discover`, { clientId, providerIds }),
-  importImageModels: pB<ImgImp, ImgImpRes>(`${API.img}/import`),
+  importImageModels: pB<
+    { clientId: string; discoveryId: string; candidateIds: string[]; commandId: string; allowTaskGeneration?: boolean },
+    { added: P.CapabilityRecord[]; errors: Array<{ candidateId: string; error: string }> }
+  >(`${API.img}/import`),
   saveImageRouting: (settings: P.ImageRoutingSettings, expectedRevision: number, commandId: string) =>
     rest.put<P.ImageRoutingSettings>(`${API.img}/routing`, { settings, expectedRevision, commandId }),
   checkImageCapability: idR<P.CapabilityRecord>(API.img, "/check"),
   testImageCapability: idB<{ clientId: string; commandId: string; prompt?: string }, P.MediaJob>(API.img, "/test"),
-  patchImageCapability: idB<ImgPatch, P.CapabilityRecord>(API.img, "", "patch"),
+  patchImageCapability: idB<{ enabled?: boolean; isDefault?: boolean; allowTaskGeneration?: boolean } & RevCmd, P.CapabilityRecord>(API.img, "", "patch"),
   deleteImageCapability: (id: string, expectedRevision: number, commandId: string) =>
     rest.del<{ removed: true }>(`${API.img}/${enc(id)}`, { expectedRevision, commandId }),
-  getSkills: g<SklS>("/api/skills"),
-  importSkill: pB<{ source: string; audiences?: P.SkillAudience[] } & RevCmd, SklS>("/api/skills/import"),
-  updateSkill: idB<{ enabled: boolean; audiences?: P.SkillAudience[] } & RevCmd, SklS>("/api/skills", "", "patch"),
-  deleteSkill: idB<RevCmd, SklS>("/api/skills", "", "del"),
-  getExtensions: g<ExtS>("/api/extensions"),
-  manageExtension: idB<ExtOp, ExtS>("/api/extensions", "/operations"),
-  connectGoogleFlow: pB<FlowIn, CapRes & { snapshot: CapS }>(`${API.cap}/flow`),
+  getSkills: g<SklS>(API.sk),
+  importSkill: pB<{ source: string; audiences?: P.SkillAudience[] } & RevCmd, SklS>(`${API.sk}/import`),
+  updateSkill: idB<{ enabled: boolean; audiences?: P.SkillAudience[] } & RevCmd, SklS>(API.sk, "", "patch"),
+  deleteSkill: idB<RevCmd, SklS>(API.sk, "", "del"),
+  getExtensions: g<P.ExtensionWorkspaceSnapshot>(API.ex),
+  manageExtension: idB<{ operation: "install" | "enable" | "stop" | "remove" } & RevCmd, P.ExtensionWorkspaceSnapshot>(API.ex, "/operations"),
+  connectGoogleFlow: pB<{ clientId: string; envId: string; commandId: string; name?: string }, CapRes & { snapshot: CapS }>(`${API.cap}/flow`),
   getSearch: g<SrchS>(API.srch),
   saveSearchPlan: pB<P.SearchPlanInput, SrchS>(`${API.srch}/plans`),
   reorderSearchPlans: (ids: string[], expectedRevision: number) => rest.patch<SrchS>(`${API.srch}/order`, { ids, expectedRevision }),
@@ -343,27 +312,27 @@ export const kuloRest = {
     rest.get<P.ProjectDirectoryListing>(`${API.prj}/directories${qs({ deviceId, path: path || undefined })}`, { signal }),
   createTopic: (title?: string, projectId?: string, opts?: { draft?: boolean }) =>
     rest.post<TopS>(API.top, { ...(title ? { title } : {}), ...(projectId ? { projectId } : {}), ...(opts?.draft !== undefined ? { draft: opts.draft } : {}) }),
-  patchTopic: idB<TopicPatch, TopS>(API.top, "", "patch"),
+  patchTopic: idB<{ title?: string; pinned?: boolean; archived?: boolean; targetDeviceId?: string | null }, TopS>(API.top, "", "patch"),
   deleteTopic: delStop<{ deleted: string; topics: TopS[] }>(API.top),
   retryTopic: idR<{ retried: boolean }>(API.top, "/retry"),
   compactTopic: idR<P.TopicCompactResult>(API.top, "/compact"),
   archiveMainConversation: (expectedConversationId: number) => rest.post<P.ArchiveMainConversationResult>(`${API.top}/root/archive`, { expectedConversationId }),
   createSideQuestion: (id: string, body: P.SideQuestionCreateRequest = {}) =>
-    rest.post<P.SideQuestionCreateResponse>(`${API.top}/${enc(id)}/side-questions`, body).then((r) => r.sideQuestion),
+    sideQ(rest.post<P.SideQuestionCreateResponse>(`${API.top}/${enc(id)}/side-questions`, body)),
   getActiveSideQuestion: (id: string, signal?: AbortSignal) =>
-    rest.get<P.SideQuestionActiveResponse>(`${API.top}/${enc(id)}/side-questions/active`, { signal }).then((r) => r.sideQuestion),
+    sideQ(rest.get<P.SideQuestionActiveResponse>(`${API.top}/${enc(id)}/side-questions/active`, { signal })),
   sendSideQuestionMessage: (id: string, body: P.SideQuestionMessageRequest) =>
-    rest.post<P.SideQuestionMessageResponse>(`/api/side-questions/${enc(id)}/messages`, body).then((r) => r.sideQuestion),
-  closeSideQuestion: idR<P.SideQuestionCloseResponse>("/api/side-questions", "", "del"),
+    sideQ(rest.post<P.SideQuestionMessageResponse>(`${API.sd}/${enc(id)}/messages`, body)),
+  closeSideQuestion: idR<P.SideQuestionCloseResponse>(API.sd, "", "del"),
   getUsage: (range: "today" | "7" | "30") => rest.get<P.UsageStatsView>(`/api/usage?range=${range}`),
   getExternalClientQuotas: (opts?: SigOpt) => rest.get<P.ExternalClientQuotasView>(`${API.ec}/quotas`, opts),
   refreshExternalClientQuotas: (body: { clientId?: string; force?: boolean } = {}, opts?: SigOpt) =>
     rest.post<P.ExternalClientQuotasView>(`${API.ec}/quotas/refresh`, body, opts),
   retryTicket: idR<{ ticket: P.TicketCardView }>(API.tkt, "/retry"),
   resumeTicketOverride: idOpt<P.TicketResumeOverrideRequest, P.TicketResumeOverrideResponse>(API.tkt, "/resume-override"),
-  stopScheduledTask: idR<{ task: P.TicketCardView }>("/api/scheduled-tasks", "/stop"),
-  deleteScheduledTask: idR<{ ok: true }>("/api/scheduled-tasks", "", "del"),
-  getSettings: g<SetV>("/api/settings"),
+  stopScheduledTask: idR<{ task: P.TicketCardView }>(API.sh, "/stop"),
+  deleteScheduledTask: idR<{ ok: true }>(API.sh, "", "del"),
+  getSettings: g<SetV>(API.set),
   scanExternalAgents: (body: { envId?: string; kinds?: P.ExternalAgentKind[] } = {}, opts?: SigOpt) =>
     rest.post<P.ExternalAgentScanResult>(`${API.ec}/scan`, body, opts),
   getAcpRegistryTemplates: (opts?: { refresh?: boolean; signal?: AbortSignal }) =>
@@ -373,12 +342,12 @@ export const kuloRest = {
   verifyExternalClient: idOpt<{ commandId?: string; expectedRevision?: number }, P.ExternalAgentVerifyClientResult>(API.ec, "/verify"),
   removeExternalClient: (id: string, expectedRevision?: number) => rest.del<{ settings: SetV }>(`${API.ec}/${enc(id)}${qs({ expectedRevision })}`),
   saveSettingsBlock: (block: P.SettingsBlockName, expectedRevision: number, value: unknown) =>
-    syncSet(rest.post<SetRes>(`/api/settings/${block}`, { expectedRevision, value }).then((r) => {
+    syncSet(rest.post<SetRes>(`${API.set}/${block}`, { expectedRevision, value }).then((r) => {
       if (block === "model" && value !== null && typeof value === "object" && ("apiKey" in value || "clearApiKey" in value)) providerCatalog.invalidate();
       return r;
     })),
   rollbackSettings: (toRevision: number, expectedGlobalRevision: number) =>
-    syncSet(rest.post<SetRes>("/api/settings/rollback", { toRevision, expectedGlobalRevision })),
+    syncSet(rest.post<SetRes>(`${API.set}/rollback`, { toRevision, expectedGlobalRevision })),
   listIdentityFiles: g<P.IdentityList>(`${API.id}/files`),
   getPersonality: g<P.PersonalitySnapshot>(API.per),
   getUsageCaps: g<P.UsageCapsSnapshot>("/api/usage-caps"),
@@ -410,13 +379,13 @@ export const kuloRest = {
   setMemoryEnabled: pB<{ enabled: boolean; expectedRevision: number }, MemS>(`${API.mem}/enabled`),
   setMemoryKnowledgeGuidance: pB<{ enabled: boolean; expectedRevision: number }, MemS>(`${API.mem}/knowledge-guidance`),
   probeModel: (body?: P.ModelProbeRequest) => rest.post<P.ModelProbeResult>("/api/model/probe", body ?? {}),
-  listProviders: g<{ providers: P.ProviderCatalogItem[]; presets?: Preset[] }>(API.prov),
+  listProviders: g<{ providers: P.ProviderCatalogItem[]; presets?: Array<{ id: string; name: string; api: P.CustomProviderApi; baseUrl: string }> }>(API.prov),
   setProviderApiKey: (id: string, apiKey: string) =>
-    syncProv(rest.post<ProvRes>(`${API.prov}/${enc(id)}/api-key`, { apiKey })),
+    syncProv(rest.post<{ provider: P.ProviderCatalogItem }>(`${API.prov}/${enc(id)}/api-key`, { apiKey })),
   logoutProvider: (id: string) =>
     syncProv(rest.del<{ ok: boolean; provider: P.ProviderCatalogItem | null }>(`${API.prov}/${enc(id)}/auth`), id),
   refreshProviderModels: (id: string, opts?: SigOpt) =>
-    syncProv(rest.post<ProvRes>(`${API.prov}/${enc(id)}/refresh`, undefined, opts)),
+    syncProv(rest.post<{ provider: P.ProviderCatalogItem }>(`${API.prov}/${enc(id)}/refresh`, undefined, opts)),
   discoverProviderModels: (body: P.DiscoverModelsRequest, opts?: SigOpt) =>
     rest.post<P.DiscoverModelsResponse>(`${API.prov}/discover-models`, body, opts),
   resolveModelMetadata: (body: P.ResolveModelMetadataRequest, opts?: SigOpt) =>

@@ -1,5 +1,5 @@
 import type { ChangeEvent, Dispatch, FormEvent, ReactNode, Ref, RefObject, SetStateAction } from "react";
-import { Button, Checkbox, CheckboxGroup, Chip, Label, Skeleton, Spinner, Switch, Table, type ChipProps } from "@heroui/react";
+import { Button, Checkbox, CheckboxGroup, Chip, Label, ProgressBar, Skeleton, Spinner, Switch, Table, type ChipProps, type ProgressBarProps } from "@heroui/react";
 import { translate } from "../../kulo-i18n";
 import type { useKeyedAction } from "../../lib/async-hooks";
 
@@ -131,10 +131,10 @@ export const srSwitch = (o: {
 );
 
 export const checkItem = (o: {
-  key?: string; value?: string; isSelected?: boolean; isDisabled?: boolean;
-  variant?: "primary" | "secondary"; className?: string; onChange?: (checked: boolean) => void; children: ReactNode;
+  key?: string; value?: string; ariaLabel?: string; isSelected?: boolean; isDisabled?: boolean;
+  variant?: "primary" | "secondary"; className?: string; onChange?: (checked: boolean) => void; children?: ReactNode;
 }) => (
-  <Checkbox key={o.key} value={o.value} isSelected={o.isSelected} isDisabled={o.isDisabled} variant={o.variant === "primary" ? "primary" : "secondary"} className={o.className} onChange={o.onChange}>
+  <Checkbox key={o.key} value={o.value} aria-label={o.ariaLabel} isSelected={o.isSelected} isDisabled={o.isDisabled} variant={o.variant === "primary" ? "primary" : "secondary"} className={o.className} onChange={o.onChange}>
     <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>{o.children}</Checkbox.Content>
   </Checkbox>
 );
@@ -150,6 +150,16 @@ export const actionBtn = (label: ReactNode, onPress: () => void, o?: {
   >
     {label}
   </Button>
+);
+
+export const kvRow = (label: string, val: ReactNode) => (
+  <div key={label} className="kulo-settings-list-row flex-wrap justify-between">
+    <span>{label}</span><span className="min-w-0 break-all tabular-nums">{val}</span>
+  </div>
+);
+
+export const progressTrack = (o: Omit<ProgressBarProps, "children">) => (
+  <ProgressBar size="sm" className="w-full" {...o}><ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track></ProgressBar>
 );
 
 export const modalFooter = (o: {

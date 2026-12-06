@@ -7,7 +7,7 @@ import {
 import { AppModal, FormField, SecretField, SelectField, StatusAlert, type FormFieldProps } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
-import { formatRedactedError } from "../../lib/async-hooks";
+import { formatRedactedError, useAbortSlot } from "../../lib/async-hooks";
 import {
   AddedModelsPane, AvailableModelsPane, DEFAULT_MODEL_CONTEXT_WINDOW, DEFAULT_MODEL_MAX_TOKENS,
   buildManualModelConfig, enrichManualModelMetadata, modelConfigFromCatalog, type ModelPurposeFilter,
@@ -87,15 +87,10 @@ export function ApiProviderModal({
   const apiKeyRef = useRef<HTMLInputElement>(null);
   const vertexProjectRef = useRef<HTMLInputElement>(null);
   const vertexLocationRef = useRef<HTMLInputElement>(null);
-  const discoverRef = useRef<{ seq: number; abort: AbortController | null }>({ seq: 0, abort: null }).current;
+  const { abort: abortDiscover, start: startDiscover, slot: discoverSlot } = useAbortSlot();
 
   const patchDraft = (patch: Partial<DraftState>) => setDraft((p) => ({ ...p, ...patch }));
   const patchUi = (p: Partial<typeof ui> | ((c: typeof ui) => typeof ui)) => setUi((c) => (typeof p === "function" ? p(c) : { ...c, ...p }));
-  const abortDiscover = () => {
-    discoverRef.seq++;
-    discoverRef.abort?.abort();
-    discoverRef.abort = null;
-  };
   const resetDiscovery = (clear = false, extra?: Partial<typeof ui>) => {
     abortDiscover();
     patchUi((c) => ({
@@ -107,8 +102,7 @@ export function ApiProviderModal({
   const runDiscover = async (target: Pick<ApiProviderModalState, "mode" | "editingProviderId">, src: DraftState, refreshMetadata = false) => {
     const cleanUrl = src.baseUrl.trim();
     if (src.providerKind === "third-party" && !cleanUrl) return patchUi((c) => ({ ...c, discovery: { ...c.discovery, error: t("请先填写 BaseURL", "Enter a Base URL first") } }));
-    discoverRef.abort?.abort();
-    const seq = ++discoverRef.seq, ctrl = (discoverRef.abort = new AbortController());
+    const { gen, ctrl } = startDiscover();
     const officialCatalog = src.api === "google-vertex" && isOfficialVertexBaseUrl(cleanUrl);
     patchUi((c) => ({ ...c, discovery: { models: officialCatalog ? [] : c.discovery.models, fetched: officialCatalog ? false : c.discovery.fetched, loading: true, error: undefined } }));
     try {
@@ -123,16 +117,16 @@ export function ApiProviderModal({
       const res: { ok: boolean; models: ProviderModelItem[]; error?: string } = target.mode === "subscription" && target.editingProviderId
         ? { ok: true, models: await onDiscoverSubscription(target.editingProviderId, ctrl.signal) }
         : await kuloRest.discoverProviderModels(req, { signal: ctrl.signal });
-      if (seq !== discoverRef.seq) return;
+      if (gen !== discoverSlot.gen) return;
       patchUi((c) => ({
         ...c, discovery: res.ok
           ? { models: target.mode === "subscription" ? res.models.filter(isConversationModel) : res.models, fetched: true, loading: false, error: undefined }
           : { ...c.discovery, fetched: true, loading: false, error: res.error || t("获取模型列表失败", "Failed to load models") },
       }));
     } catch (err) {
-      if (seq !== discoverRef.seq || ctrl.signal.aborted) return;
+      if (gen !== discoverSlot.gen || ctrl.signal.aborted) return;
       patchUi((c) => ({ ...c, discovery: { ...c.discovery, fetched: true, loading: false, error: formatRedactedError(err, t("获取模型列表失败", "Failed to load models")) } }));
-    } finally { if (seq === discoverRef.seq) discoverRef.abort = null; }
+    } finally { if (gen === discoverSlot.gen) discoverSlot.ctrl = null; }
   };
 
   useEffect(() => {
@@ -172,7 +166,7 @@ export function ApiProviderModal({
     resetDiscovery(true, { localError: undefined });
     patchDraft(kind === "preset" ? { providerKind: kind, presetId: preset.id, name: preset.name, api: preset.api, baseUrl: preset.baseUrl } : { providerKind: kind });
   };
-  const onVertexField = (p: Partial<DraftState>) => {
+  const resetField = (p: Partial<DraftState>) => {
     if (!officialCatalog) resetDiscovery(true, { localError: undefined });
     else patchUi({ localError: undefined });
     patchDraft(p);
@@ -334,25 +328,19 @@ export function ApiProviderModal({
         )}
         {(draft.providerKind === "third-party" || isGateway) && (
           <div className="kulo-form-grid">
-            <SelectField label={t("API 格式", "API format")} value={draft.api} options={CUSTOM_API_OPTIONS} onChange={(api) => {
-              resetDiscovery(true);
-              patchDraft({ api });
-            }} />
-            <ModalField label="BaseURL" type="url" value={draft.baseUrl} placeholder="https://api.example.com/v1" onChange={(baseUrl) => {
-              resetDiscovery(true);
-              patchDraft({ baseUrl });
-            }} />
+            <SelectField label={t("API 格式", "API format")} value={draft.api} options={CUSTOM_API_OPTIONS} onChange={(api) => resetField({ api })} />
+            <ModalField label="BaseURL" type="url" value={draft.baseUrl} placeholder="https://api.example.com/v1" onChange={(baseUrl) => resetField({ baseUrl })} />
           </div>
         )}
         {isVertex && (
           <div className="kulo-form-grid">
             <ModalField
               label={t("项目 ID / 项目编号", "Project ID / number")} value={draft.vertexProject} isRequired code
-              inputRef={vertexProjectRef} placeholder="my-project-123456" onChange={(vertexProject) => onVertexField({ vertexProject })}
+              inputRef={vertexProjectRef} placeholder="my-project-123456" onChange={(vertexProject) => resetField({ vertexProject })}
             />
             <ModalField
               label={t("区域", "Region")} value={draft.vertexLocation} isRequired code
-              inputRef={vertexLocationRef} placeholder="global" onChange={(vertexLocation) => onVertexField({ vertexLocation })}
+              inputRef={vertexLocationRef} placeholder="global" onChange={(vertexLocation) => resetField({ vertexLocation })}
             />
           </div>
         )}

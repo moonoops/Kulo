@@ -56,12 +56,10 @@ function takeAck(r: HubRuntime, key?: string, match?: (p: PendingWsAcknowledgeme
 const applyTickets = (patch: PatchHubState, topicId: string, tickets: P.TicketCardView[], slots: P.SlotSummary) =>
   patch((s) => ({ ...s, tickets, schedulesLoaded: true, slots, agentTerminal: updateAgentTerminal(s.agentTerminal, { topicId, tickets }) }));
 
+const SIMPLE_PATCH = { "hub.voice": "voiceSnapshot", "hub.projects": "projects", "hub.envs": "envs", "hub.expression": "expression" } as const;
+
 type WsHandlers = { [K in IncomingHubMsg["type"]]?: (msg: Extract<IncomingHubMsg, { type: K }>, ctx: WsCtx) => void };
 const WS_HANDLERS: WsHandlers = {
-  "hub.voice": (m, { ops }) => ops.patch({ voiceSnapshot: m.snapshot }),
-  "hub.projects": (m, { ops }) => ops.patch({ projects: m.projects }),
-  "hub.envs": (m, { ops }) => ops.patch({ envs: m.envs }),
-  "hub.expression": (m, { ops }) => ops.patch({ expression: m.expression }),
   "hub.push_config_updated": (m) => emitWin("kulo:push-config-updated", { updatedAt: m.updatedAt }),
   "hub.cloud_p2p_updated": (m) => emitWin("kulo:cloud-p2p-updated", m),
   "hub.builtin_memory": (m) => emitWin("kulo:builtin-memory-changed", m.state),
@@ -264,5 +262,10 @@ const WS_HANDLERS: WsHandlers = {
 };
 
 export function dispatchHubWsMessage(msg: IncomingHubMsg, ctx: WsCtx): void {
+  const key = SIMPLE_PATCH[msg.type as keyof typeof SIMPLE_PATCH];
+  if (key) {
+    const val = "snapshot" in msg ? msg.snapshot : (msg as Record<string, unknown>)[key];
+    return ctx.ops.patch({ [key]: val } as Partial<HubState>);
+  }
   (WS_HANDLERS[msg.type] as ((m: IncomingHubMsg, c: WsCtx) => void) | undefined)?.(msg, ctx);
 }

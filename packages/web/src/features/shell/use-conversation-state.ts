@@ -55,12 +55,12 @@ function useSideQuestion(params: {
       r.json = json;
       patch({ sideQuestion: next });
     };
-    const resetState = () => {
-      r.gen++;
-      r.idlePolls = 0;
-      r.json = null;
-      setSt(EMPTY_SIDE);
-    };
+  const resetState = () => {
+    r.gen++;
+    r.idlePolls = 0;
+    r.json = null;
+    setSt(EMPTY_SIDE);
+  };
     const run = async (gen: number, flag: "loading" | "submitting", fb: string, fn: () => Promise<SideQuestionView | null>) => {
       try {
         const view = await fn();
@@ -194,12 +194,8 @@ export function useConversationState(
   const [showToBottom, setShowToBottom] = useState(false);
 
   const navReq = useRef<AbortController | null>(null);
-  const editRevRef = useRef(0);
-  const editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
-  const chatNavRef = useRef(false);
-  const skipAnchorRef = useRef(false);
-  const nearBottomRef = useRef(true);
-  const scrollLatestRef = useRef(false);
+  const editRevRef = useRef(0), editSubRef = useRef(new Map<string, { id: string; sequence: number; scope: string }>());
+  const chatNavRef = useRef(false), skipAnchorRef = useRef(false), nearBottomRef = useRef(true), scrollLatestRef = useRef(false);
   const rt = useRef({
     timer: undefined as ReturnType<typeof setTimeout> | undefined, view: "", scope, firstScope: undefined as string | undefined,
     drafts: {} as Record<string, string>, topics: [] as TopicSummary[], draftKey: "", canJoin: false, joinDraft: "",

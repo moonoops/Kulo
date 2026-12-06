@@ -1,11 +1,11 @@
 import { useState, type Key, type ReactNode } from "react";
-import { Button, Chip, Input, Label, ListBox, NumberField, SearchField, Spinner, TextField } from "@heroui/react";
+import { Button, Chip, ListBox, SearchField, Spinner } from "@heroui/react";
 import {
   defaultProtocolAdapterForModel, defaultVoicesForAdapter, getImageModelPreset, inferModelPurpose,
   type CustomModelConfig, type CustomProviderApi, type MediaOutputFormat, type ModelModality,
   type ModelProtocolAdapter, type ModelPurpose, type ProviderModelItem, type ThinkingLevelOption,
 } from "@kulo/protocol";
-import { AppModal, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
+import { AppModal, FormField, NumberBox, SelectField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { KuloIcon } from "../../kulo-icon";
@@ -31,6 +31,10 @@ const ADAPTERS: Record<Exclude<ModelPurpose, "chat">, ReadonlyArray<readonly [Mo
 
 export const toggleListItem = <T,>(list: readonly T[], value: T): T[] =>
   list.includes(value) ? list.filter((i) => i !== value) : [...list, value];
+const toggleNonEmpty = <T,>(list: readonly T[], value: T, apply: (next: T[]) => void) => {
+  const next = toggleListItem(list, value);
+  if (next.length) apply(next);
+};
 
 const defaultImgProfile = (adapter: ModelProtocolAdapter | undefined, id: string) => {
   const native = adapter === "openai-image" || adapter === "gemini-image" || adapter === "vertex-image";
@@ -150,10 +154,11 @@ function InlineAddField({ variant, rowClass, ariaLabel, placeholder, value, onCh
   const { t } = useI18n();
   return (
     <div className={rowClass}>
-      <TextField variant={variant === "primary" ? "primary" : "secondary"} aria-label={ariaLabel} isDisabled={disabled}
-        value={value} onChange={onChange} maxLength={maxLength} className="kulo-context-field min-w-0 flex-1" fullWidth>
-        <Input placeholder={placeholder} onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); onAdd(); } }} />
-      </TextField>
+      <FormField
+        layout="context" flex variant={variant === "primary" ? "primary" : "secondary"}
+        ariaLabel={ariaLabel} isDisabled={disabled} value={value} onChange={onChange}
+        maxLength={maxLength} placeholder={placeholder} onEnter={onAdd}
+      />
       <Button size="sm" variant="secondary" isDisabled={disabled || !value.trim()} onPress={onAdd}><KuloIcon name="add" size={16} />{t("添加", "Add")}</Button>
     </div>
   );
@@ -315,8 +320,10 @@ function ModelParametersDialog({
               options={ADAPTERS[purpose].map(([value, label]) => ({ value, label }))}
               onChange={(next) => {
                 if (purpose === "tts" || purpose === "live") patch({ protocolAdapter: next, voices: defaultVoicesForAdapter(next) });
-                else if (purpose === "image") { const ni = defaultImgProfile(next, model.id); patch({ protocolAdapter: next, imageProfile: ni.profile, imageDefaults: ni.preset?.defaults }); }
-                else patch({ protocolAdapter: next });
+                else if (purpose === "image") {
+                  const ni = defaultImgProfile(next, model.id);
+                  patch({ protocolAdapter: next, imageProfile: ni.profile, imageDefaults: ni.preset?.defaults });
+                } else patch({ protocolAdapter: next });
               }} />
           )}
         </div>
@@ -330,18 +337,18 @@ function ModelParametersDialog({
           </div>
           <TogglePillRow label={t("输入类型", "Input types")} active={modalities} disabled={disabled}
             items={MODALITIES.map((m) => ({ value: m.value, label: settingsBuiltinLabel(m.label) }))}
-            onToggle={(v) => { const next = toggleListItem(modalities, v); if (next.length) patch({ modalities: next, vision: next.includes("image") }); }} />
+            onToggle={(v) => toggleNonEmpty(modalities, v, (next) => patch({ modalities: next, vision: next.includes("image") }))} />
           <div className="kulo-form-grid">
             {([
               ["contextWindow", mAria("上下文窗口", "Context window"), t("上下文窗口 (K)", "Context window (K)"), model.contextWindow ?? DEFAULT_MODEL_CONTEXT_WINDOW, 4, 10000],
               ["maxTokens", mAria("最大输出", "Max output"), t("最大输出 (K)", "Max output (K)"), model.maxTokens ?? DEFAULT_MODEL_MAX_TOKENS, 1, 1000],
             ] as const).map(([key, aria, label, val, min, max]) => (
-              <NumberField key={key} className="kulo-form-field" variant="secondary" aria-label={aria}
+              <NumberBox
+                key={key} layout="form" variant="secondary" label={label} ariaLabel={aria}
                 value={Math.round(val / 1000)} minValue={min} maxValue={max} step={1} isDisabled={disabled} fullWidth
-                onChange={(v) => { if (Number.isFinite(v)) patch({ [key]: Math.round(v * 1000) }); }}>
-                <Label className="text-sm text-muted">{label}</Label>
-                <NumberField.Group><NumberField.DecrementButton /><NumberField.Input className="min-w-0 px-2 text-sm tabular-nums" /><NumberField.IncrementButton /></NumberField.Group>
-              </NumberField>
+                labelClassName="text-sm text-muted" inputClassName="min-w-0 px-2 text-sm tabular-nums"
+                onChange={(v) => { if (Number.isFinite(v)) patch({ [key]: Math.round(v * 1000) }); }}
+              />
             ))}
           </div>
           <ModelNativeToolsFields model={model} api={known?.api ?? api} disabled={disabled} officialSource={officialSource} presetId={presetId} onUpdate={onUpdate} />
@@ -359,10 +366,11 @@ function ModelParametersDialog({
                     ["label", t(`档位 ${idx + 1} 显示名称`, `Level ${idx + 1} Display name`), 80, undefined],
                     ["value", t(`档位 ${idx + 1} 映射值`, `Level ${idx + 1} Mapped value`), 64, "font-mono text-sm"],
                   ] as const).map(([k, aria, maxLen, cls]) => (
-                    <TextField key={k} className="kulo-context-field" variant="secondary" aria-label={aria}
-                      value={lvl[k]} onChange={(v) => updateLevel(lvl.id, { [k]: v })} isDisabled={disabled} maxLength={maxLen} fullWidth>
-                      <Input className={cls} />
-                    </TextField>
+                    <FormField
+                      key={k} layout="context" variant="secondary" ariaLabel={aria}
+                      value={lvl[k]} onChange={(v) => updateLevel(lvl.id, { [k]: v })}
+                      isDisabled={disabled} maxLength={maxLen} inputClassName={cls}
+                    />
                   ))}
                   <Button isIconOnly size="sm" variant="ghost" aria-label={t(`删除档位 ${idx + 1}`, `Remove level ${idx + 1}`)}
                     isDisabled={disabled || levels.length <= 1} onPress={() => patch({ thinkingLevels: levels.filter((i) => i.id !== lvl.id) })}>
@@ -384,7 +392,7 @@ function ModelParametersDialog({
           <TogglePillRow label={t("输出格式", "Output formats")} active={imgFormats} disabled={disabled}
             items={IMAGE_FORMATS.map((f) => ({ value: f, label: f.toUpperCase() }))}
             isLocked={(f) => Boolean(presetProf?.formats && !presetProf.formats.includes(f))}
-            onToggle={(f) => { const next = toggleListItem(imgFormats, f); if (next.length) patch({ imageProfile: { ...baseImg, formats: next } }); }} />
+            onToggle={(f) => toggleNonEmpty(imgFormats, f, (next) => patch({ imageProfile: { ...baseImg, formats: next } }))} />
           <SwitchRow layout="form" label={t("参考图编辑", "Reference image editing")} ariaLabel={mAria("参考图编辑", "Reference image editing")}
             isSelected={supportsEdit} isDisabled={disabled || presetProf?.supportsEdit === false}
             onChange={(nextEdit) => patch({ imageProfile: { ...baseImg, formats: imgFormats, supportsEdit: nextEdit, maxReferences: nextEdit ? (presetProf?.maxReferences ?? 4) : 0 } })} />

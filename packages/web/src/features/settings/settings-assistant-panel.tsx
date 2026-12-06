@@ -60,21 +60,22 @@ const noop = () => {};
 const appearanceName = (m: string) => (m === "system" ? t("跟随系统", "System") : m === "light" ? t("浅色", "Light") : t("深色", "Dark"));
 const secBtn = (label: string, onPress: () => void, o?: { isDisabled?: boolean; isPending?: boolean }) =>
   actionBtn(label, onPress, { variant: "secondary", ...o });
-function focusEnd(ref: RefObject<HTMLTextAreaElement | null>, len?: number) {
+const ACT_STATUS = {
+  submitted: ["已提交", "Submitted"], applied: ["已完成", "Completed"],
+  undone: ["已撤销", "Undone"], rejected: ["已取消", "Cancelled"],
+} as const;
+const focusEnd = (ref: RefObject<HTMLTextAreaElement | null>, len?: number) => {
   const el = ref.current;
   if (!el) return;
   el.focus();
   const pos = len ?? el.value.length;
   el.setSelectionRange(pos, pos);
-}
+};
 function actionStatusLabel(a: Act): string {
   if (a.historical) return t("历史记录", "Historical record");
   if (a.status === "pending") return a.requiresConfirmation ? t("待确认", "Awaiting confirmation") : t("待应用", "Awaiting application");
-  const map: Record<string, string> = {
-    submitted: t("已提交", "Submitted"), applied: t("已完成", "Completed"),
-    undone: t("已撤销", "Undone"), rejected: t("已取消", "Cancelled"),
-  };
-  return map[a.status] ?? t("未完成", "Incomplete");
+  const pair = ACT_STATUS[a.status as keyof typeof ACT_STATUS];
+  return pair ? t(pair[0], pair[1]) : t("未完成", "Incomplete");
 }
 
 function NoteCard({ label, row, content, err, role, footer, footerEnd }: {
@@ -155,8 +156,11 @@ function renderMessageBody(msg: ChatDisplayItem, ctx: {
   }
   if (msg.role === "relay") return null;
   if (msg.role === "dispatch" && msg.dispatch) {
-    const liveTicket = ctx.tickets.find((i) => i.id === msg.dispatch!.ticketId);
-    return <Suspense fallback={null}><LazyTaskDispatchCard dispatch={msg.dispatch} liveTicket={liveTicket} onProject={ctx.onProject ?? noop} /></Suspense>;
+    return (
+      <Suspense fallback={null}>
+        <LazyTaskDispatchCard dispatch={msg.dispatch} liveTicket={ctx.tickets.find((i) => i.id === msg.dispatch!.ticketId)} onProject={ctx.onProject ?? noop} />
+      </Suspense>
+    );
   }
   if (msg.parts?.length || msg.attachments?.length) {
     return (
@@ -178,16 +182,12 @@ function SettingsAssistantHistory({ snapshot: { conversations, topicId }, loaded
   onSelect: (topicId: string) => Promise<boolean>; onDelete: (topicId: string) => Promise<boolean>;
 }) {
   const { locale } = useI18n();
-  const [open, setOpen] = useState(false);
-  const [remove, setRemove] = useState<Conv | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [open, setOpen] = useState(false), [remove, setRemove] = useState<Conv | null>(null), [deleting, setDeleting] = useState(false);
   const delBtns = useRef(new Map<string, HTMLButtonElement>());
   const dialogRef = useRef<HTMLDivElement>(null);
   const restore = useRef<string | null | undefined>(undefined);
   const fmt = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  const histAria = t("设置对话历史", "Settings conversation history");
-  const histTitle = t("历史会话", "Conversation history");
-  const newTitle = t("新对话", "New conversation");
+  const histAria = t("设置对话历史", "Settings conversation history"), histTitle = t("历史会话", "Conversation history"), newTitle = t("新对话", "New conversation");
   const deleteSelected = async () => {
     if (!remove || deleting || disabled) return;
     const idx = conversations.findIndex((c) => c.topicId === remove.topicId);
@@ -318,10 +318,7 @@ export function SettingsAssistantPanel(p: {
   const focusComposer = () => focusLater(() => composerRef.current?.focus());
   const focusDraftEnd = (n?: number) => focusLater(() => focusEnd(composerRef, n));
   const confirmation = (ui.confirm && actions.find((a) => a.id === ui.confirm!.id)) ?? ui.confirm ?? null;
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const imageCardRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLTextAreaElement>(null);
-  const nearBottomRef = useRef(true);
+  const scrollRef = useRef<HTMLDivElement>(null), imageCardRef = useRef<HTMLDivElement>(null), composerRef = useRef<HTMLTextAreaElement>(null), nearBottomRef = useRef(true);
   const meta = useRef({
     consumedImg: undefined as string | undefined, imageAnchor: false, prevTopic: topicId, prevStream: false,
     setDraft: c.setDraft, msgEntries: { topicId, ready: loaded, ids: new Set(messages.map((m) => m.id)) },
@@ -339,30 +336,23 @@ export function SettingsAssistantPanel(p: {
     meta.current.prevStream = Boolean(live.busy && live.streamingText);
   }, [topicId, loaded, messages, live.busy, live.streamingText]);
 
-  const busy = c.sending || switching || live.busy || c.unconfirmedSend;
-  const modelVal = settings?.blocks.model.value;
-  const hasModel = Boolean(modelVal?.defaultModel.trim());
-  const hasApiProvider = (modelVal?.customProviders?.length ?? 0) > 0;
+  const busy = c.sending || switching || live.busy || c.unconfirmedSend, modelVal = settings?.blocks.model.value;
+  const hasModel = Boolean(modelVal?.defaultModel.trim()), hasApiProvider = (modelVal?.customProviders?.length ?? 0) > 0;
   const visibleActions = actions.filter((a) => !(a.fromMainChat && a.kind === "navigate"));
   const hasConv = messages.length > 0 || visibleActions.length > 0 || live.busy;
   const modelRecKey = modelSt.saveKey ? `save:${modelSt.saveKey}` : (modelSt.draftKey ?? "");
-  const showModelCard = module === "models" && (
-    Boolean(ui.model) || ((modelSt.draftKey !== null || Boolean(modelSt.saveKey)) && ui.dismissed !== modelRecKey)
-  );
+  const showModelCard = module === "models" && (Boolean(ui.model) || ((modelSt.draftKey !== null || Boolean(modelSt.saveKey)) && ui.dismissed !== modelRecKey));
   const convDisabled = !connected || !loaded || busy || pendingActionId !== null;
   const shortcuts = getSettingsAssistantShortcuts(module, hasModel, c.appearance, p.capabilityView);
   const imageView = module === "capabilities" && (p.capabilityView ?? "image") === "image";
   const imageDraft = ws?.imageSetup?.draft?.clientId === clientId ? ws.imageSetup.draft : undefined;
   const imageDiscovery = ws?.imageSetup?.discovery?.clientId === clientId ? ws.imageSetup.discovery : undefined;
   const imageKey = `${imageDraft?.id ?? ""}:${imageDiscovery?.id ?? ""}`;
-  const autoPanel: ImagePanel | null = imageDraft && (!imageDiscovery || imageDraft.updatedAt >= imageDiscovery.createdAt)
-    ? "draft" : imageDiscovery ? "discovery" : null;
-  const imagePanel = ui.imgSel?.key === imageKey ? ui.imgSel.panel : autoPanel;
-  const imageDisabled = !connected || Boolean(ui.imgPrep) || busy;
+  const autoPanel: ImagePanel | null = imageDraft && (!imageDiscovery || imageDraft.updatedAt >= imageDiscovery.createdAt) ? "draft" : imageDiscovery ? "discovery" : null;
+  const imagePanel = ui.imgSel?.key === imageKey ? ui.imgSel.panel : autoPanel, imageDisabled = !connected || Boolean(ui.imgPrep) || busy;
   const lastUser = [...messages].reverse().find((i) => i.role === "user");
   const activeConnInput = conns?.inputs.find((i) => i.clientId === clientId && i.status === "pending");
-  const nativeConnInput = conns?.applications?.some((app) => app.id === activeConnInput?.appId && app.authentication === "macos")
-    ? activeConnInput?.id : undefined;
+  const nativeConnInput = conns?.applications?.some((app) => app.id === activeConnInput?.appId && app.authentication === "macos") ? activeConnInput?.id : undefined;
   const hasScrollContent = Boolean(
     hasConv || showModelCard || (imageView && (imagePanel || ui.imgPrep || ui.imgErr))
     || (module === "workers" && ui.agent) || c.localAppearance || (ui.info && (!ui.info.scope || ui.info.scope === module))
@@ -371,8 +361,7 @@ export function SettingsAssistantPanel(p: {
   );
   const runFailure = !live.busy && live.runFailure
     ? describeLocalizedKuloError({ reason: live.runFailure.reason, detail: live.runFailure.detail, modelId: modelVal?.defaultModel }) : null;
-  const failure = runFailure?.isUserAbort ? null : runFailure;
-  const safeError = error ? redactSecrets(error) : null;
+  const failure = runFailure?.isUserAbort ? null : runFailure, safeError = error ? redactSecrets(error) : null;
   const remaining = new Map(visibleActions.map((a) => [a.id, a]));
   const timeline = messages.map((message) => ({
     message,

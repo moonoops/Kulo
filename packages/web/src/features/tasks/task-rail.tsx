@@ -59,12 +59,9 @@ export function buildClearAllDescription(tks: readonly Tk[], t: (zh: string, en:
 export function TaskRailClearAllAction(p: ClearProps) {
   const { t } = useI18n();
   const { canQueueActions: canQ = true, completedTaskDisplayHours: rawHrs, onArchiveAll: arch } = p;
-  const hrs = rawHrs === undefined ? 3 : rawHrs;
-  const now = useTaskClock();
-  const [open, setOpen] = useState(false);
-  const [locClr, setLocClr] = useState(false);
-  const clr = p.clearingAll ?? locClr;
-  const setClr = p.onClearingAllChange ?? setLocClr;
+  const hrs = rawHrs === undefined ? 3 : rawHrs, now = useTaskClock();
+  const [open, setOpen] = useState(false), [locClr, setLocClr] = useState(false);
+  const clr = p.clearingAll ?? locClr, setClr = p.onClearingAllChange ?? setLocClr;
   const vis = useMemo(() => M.visibleTaskCards(p.tickets, now, hrs, M.idSet([p.projectedTicketId])), [p.tickets, now, hrs, p.projectedTicketId]);
   useEffect(() => {
     if (vis.length || clr) return;

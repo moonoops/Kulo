@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Button, Card, ComboBox, Input, Label, ListBox, NumberField, Radio, RadioGroup } from "@heroui/react";
+import { Button, Card, ComboBox, Input, Label, ListBox, Radio, RadioGroup } from "@heroui/react";
 import {
   IMAGE_MODEL_PRESETS as PRESETS, getImageModelPreset as getPreset, normalizeImageGenerationParameters as normParams,
   validateCustomImageAdapter as valAdapter, validateImageModelProfile as valProfile,
@@ -8,7 +8,7 @@ import {
   type ImageModelProfile as Profile, type ImageParameterDefinition as ParamDef, type ImageProviderConnection as Prov,
   type MediaAdapterId as Adapter, type SetupInputRequest,
 } from "@kulo/protocol";
-import { FoldSection, FormField, SelectField, SwitchRow, type SelectOption } from "../../components/ui-primitives";
+import { FoldSection, FormField, NumberBox, SelectField, SwitchRow, type SelectOption } from "../../components/ui-primitives";
 import { kuloRest as api } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
 import { formatRedactedError, generateClientId as genId, useKeyedAction as useAct } from "../../lib/async-hooks";
@@ -198,13 +198,10 @@ export function ImageCapabilityFields(p: {
   const sw = (z: string, e: string, val: boolean, on: (v: boolean) => void) =>
     <SwitchRow key={e} layout="form" label={t(z, e)} isSelected={val} isDisabled={disabled} onChange={on} />;
   const num = (label: string, val: number | undefined, on: (v: number | undefined) => void, min = 1, max = 100, step = 1, key?: string) => (
-    <NumberField
-      key={key} className="kulo-form-field" variant="primary" value={val ?? NaN} minValue={min} maxValue={max} step={step}
-      isDisabled={disabled} onChange={(n) => on(Number.isFinite(n) ? n : undefined)}
-    >
-      <Label>{label}</Label>
-      <NumberField.Group><NumberField.DecrementButton /><NumberField.Input /><NumberField.IncrementButton /></NumberField.Group>
-    </NumberField>
+    <NumberBox
+      key={key} layout="form" variant="primary" label={label} value={val ?? NaN} minValue={min} maxValue={max}
+      step={step} isDisabled={disabled} onChange={(n) => on(Number.isFinite(n) ? n : undefined)}
+    />
   );
   const txt = (
     label: string, val: string, on: (v: string) => void,

@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Checkbox, NumberField, Table } from "@heroui/react";
+import { Button, Table } from "@heroui/react";
 import {
   isConversationModel, type CustomModelConfig, type CustomProviderApi, type ModelConfigurationApi,
   type ModelConfigurationDraft, type ModelConfigurationSaveResult, type ModelConfigurationWorkspace,
 } from "@kulo/protocol";
-import { FormField, SecretField, SelectField, SettingsTable } from "../../components/ui-primitives";
+import { FormField, NumberBox, SecretField, SelectField, SettingsTable } from "../../components/ui-primitives";
 import { KuloApiError, rest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
-import { formatRedactedError, generateClientId, useKeyedAction } from "../../lib/async-hooks";
+import { formatRedactedError, generateClientId, useAbortSlot, useKeyedAction } from "../../lib/async-hooks";
 import { enrichManualModelMetadata, nativeSearchAvailable, toggleListItem } from "./api-model-list";
 import { ActionCard, TabStrip } from "./model-selection-fields";
 import { CUSTOM_API_OPTIONS, MODALITIES, getModelThinkingLevels, isOfficialPresetOrigin } from "./settings-helpers";
-import { actionBtn, Note, statusChip, TableCols, td } from "./settings-shared-utils";
+import { actionBtn, checkItem, Note, statusChip, TableCols, td } from "./settings-shared-utils";
 
 const MC_PATH = "/api/settings/model-configuration";
 export const modelConfigurationApi: ModelConfigurationApi = {
@@ -92,9 +92,10 @@ function OwnedModelConfigurationCard({
     selectedProvider: "", apiKey: "", query: "", manualId: "",
   }));
   const act = useKeyedAction(t("模型操作失败，请重试。", "Model action failed. Please retry."));
+  const testSlot = useAbortSlot();
   const r = useRef({
     loaded: false, clean: undefined as ModelConfigurationDraft | undefined, latest: st.draft,
-    req: undefined as AbortController | undefined, pendingSave: readModelSaveEnvelope(clientId),
+    pendingSave: readModelSaveEnvelope(clientId),
     credScope: undefined as string | undefined, credVal: "",
   }).current;
   r.latest = st.draft;
@@ -146,7 +147,6 @@ function OwnedModelConfigurationCard({
     r.loaded = true;
   };
 
-  useEffect(() => () => r.req?.abort(), [r]);
   useEffect(() => {
     if (!connected || !clientId) return;
     const ctrl = new AbortController();
@@ -158,7 +158,7 @@ function OwnedModelConfigurationCard({
 
   const run = (action: string, work: () => Promise<void>) => {
     if (!connected || disabled) return;
-    r.req = undefined;
+    testSlot.abort();
     void act.run(action, work, {
       onError: (msg, e) => { if (!(e instanceof Error && e.name === "AbortError")) act.setError(msg); },
       onFinally: () => { if (act.mounted.current) onChanged?.(); },
@@ -273,11 +273,10 @@ function OwnedModelConfigurationCard({
 
     return (
       <Table.Row key={m.id} id={m.id}>
-        {td("", (
-          <Checkbox variant="primary" aria-label={t(`添加 ${m.id}`, `Add ${m.id}`)} isSelected={selectedIds.has(m.id)} isDisabled={blocked} onChange={(c) => selectModel(m.id, c)}>
-            <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>
-          </Checkbox>
-        ))}
+        {td("", checkItem({
+          variant: "primary", ariaLabel: t(`添加 ${m.id}`, `Add ${m.id}`), isSelected: selectedIds.has(m.id),
+          isDisabled: blocked, onChange: (c) => selectModel(m.id, c),
+        }))}
         {td("primary", (
           <div className="kulo-settings-table-stack">
             <span className="kulo-item-title">{m.name ?? m.id}</span>
@@ -287,10 +286,10 @@ function OwnedModelConfigurationCard({
         ))}
         {([["contextWindow", mAria("上下文", "context"), m.contextWindow], ["maxTokens", mAria("最大输出", "max output"), m.maxTokens]] as const).map(([f, aria, val]) => (
           <Table.Cell key={f} className="kulo-settings-table-cell kulo-settings-table-meta">
-            <NumberField className="kulo-context-field" variant="primary" aria-label={aria} minValue={1} maxValue={10000000} value={val ?? NaN} isDisabled={blocked}
-              onChange={(v) => patchM({ [f]: Number.isFinite(v) ? v : undefined })}>
-              <NumberField.Group><NumberField.Input /></NumberField.Group>
-            </NumberField>
+            <NumberBox
+              layout="context" variant="primary" ariaLabel={aria} minValue={1} maxValue={10000000} steppers={false}
+              value={val ?? NaN} isDisabled={blocked} onChange={(v) => patchM({ [f]: Number.isFinite(v) ? v : undefined })}
+            />
           </Table.Cell>
         ))}
         {td("", (
@@ -320,8 +319,7 @@ function OwnedModelConfigurationCard({
           <div className="flex flex-col items-start gap-2">
             {actionBtn(t("测试文本（1 次）", "Test text (1 call)"), () => run(`test:${m.id}`, async () => {
               const cur = await sync();
-              r.req = new AbortController();
-              const res = await api.test({ ...revOf(cur), modelId: m.id, commandId: generateClientId("model-test") }, r.req.signal);
+              const res = await api.test({ ...revOf(cur), modelId: m.id, commandId: generateClientId("model-test") }, testSlot.start().ctrl.signal);
               if (act.mounted.current) install(res.draft);
             }), { variant: "secondary", ariaLabel: t(`测试 ${m.id} 文本调用一次`, `Test ${m.id} with one text call`), isDisabled: blocked || !selectedIds.has(m.id) || remoteChanged, isPending: act.busy === `test:${m.id}` })}
             {cand?.catalogModel && !same(cand.catalogModel, m) && actionBtn(t("采用目录参数", "Use catalog values"), () => patchM(cand.catalogModel!), {
@@ -338,7 +336,7 @@ function OwnedModelConfigurationCard({
       title={title} ariaLabel={t("模型自动配置", "Automatic model configuration")}
       footer={
         <>
-          {act.busy?.startsWith("test:") && actionBtn(t("取消测试", "Cancel test"), () => r.req?.abort(), { variant: "secondary" })}
+          {act.busy?.startsWith("test:") && actionBtn(t("取消测试", "Cancel test"), testSlot.abort, { variant: "secondary" })}
           {draft && (
             <Button size="sm" variant="tertiary" isDisabled={blocked} onPress={() => run("discard", async () => {
               const id = draft.id;

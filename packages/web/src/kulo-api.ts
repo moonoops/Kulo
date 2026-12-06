@@ -42,16 +42,12 @@ export const readStored = <T>(k: string, fb: T): T => {
   try {
     const r = localStorage.getItem(k);
     return r !== null ? (JSON.parse(r) as T) : fb;
-  } catch {
-    return fb;
-  }
+  } catch { return fb; }
 };
 export const writeStored = (k: string, v: unknown) => {
   try {
     localStorage.setItem(k, JSON.stringify(v));
-  } catch {
-    // ignore storage errors
-  }
+  } catch { /* ignore */ }
 };
 const scopeErr = () => new KuloWsDisconnectedError(t("中枢身份已改变，待发内容保留在原队列中", "The Hub identity changed. Pending content has been kept in its original queue"));
 
@@ -133,9 +129,7 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
     try {
       r.ws.send(JSON.stringify(msg));
       return true;
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   };
   const transmitAck = (msg: P.ClientToHubMessage, timeoutMs = 15_000): Promise<KuloWsAckResult> => {
     if (!r.ws || r.ws.readyState !== WebSocket.OPEN) {
@@ -215,10 +209,8 @@ function createStableActions(r: HubRuntime, patch: PatchHubState) {
         disposeOutbox(r);
         patch({ outboxRecords: [] });
       }
-      const msg = e instanceof Error
-        ? t(`无法保存待发队列身份：${e.message}`, `Unable to save the pending queue identity: ${e.message}`)
-        : t("无法保存待发队列身份", "Unable to save the pending queue identity");
-      patch({ outboxReady: false, globalError: msg });
+      const m = e instanceof Error ? `: ${e.message}` : "";
+      patch({ outboxReady: false, globalError: t(`无法保存待发队列身份${m}`, `Unable to save the pending queue identity${m}`) });
     }
   };
   const readyOutbox = async (expectedScope?: string, mismatchErr = scopeErr) => {
@@ -374,8 +366,7 @@ export function useKuloHubConnection() {
     listen(window, "focus", refreshCatalog);
     listen(document, "visibilitychange", refreshCatalog);
     try {
-      const saved = localStorage.getItem(SCOPE_KEY);
-      const id: unknown = saved ? JSON.parse(saved) : null;
+      const saved = localStorage.getItem(SCOPE_KEY), id: unknown = saved ? JSON.parse(saved) : null;
       if (saved && Array.isArray(id) && id.length === 3 && id.every((x) => typeof x === "string") && id[0] === window.location.origin) ops.bindOutbox(saved);
     } catch (e) {
       ops.patch({ globalError: e instanceof Error ? t(`无法读取待发队列身份：${e.message}`, `Unable to read the pending queue identity: ${e.message}`) : t("无法读取待发队列身份", "Unable to read the pending queue identity") });
@@ -453,23 +444,25 @@ export function useKuloHubConnection() {
         return res.accept;
       };
       const ctx = { ws, r, ops, isClosed: () => lc.closed, initVer, sock, resetRoot, acceptsFrame, disconnect, markSettings };
-      ws.onopen = () => {
-        if (lc.closed || r.ws !== ws) return;
-        if (lc.connectedOnce) {
-          lc.lastCatalogAt = Date.now();
-          void providerCatalog.refresh();
-        }
-        Object.assign(lc, { connectedOnce: true, lastReceivedAt: Date.now() });
-        clearTimeout(lc.opening);
-        ops.patch({ connected: true, globalError: null, snapshotError: null });
-      };
-      ws.onmessage = (ev) => {
-        if (lc.closed || r.ws !== ws) return;
-        lc.lastReceivedAt = Date.now();
-        try { dispatchHubWsMessage(JSON.parse(String(ev.data)) as IncomingHubMsg, ctx); }
-        catch (e) { ops.patch({ globalError: errMsg(e, "中枢消息无效", "Invalid Hub message") }); }
-      };
-      ws.onclose = () => void (!lc.closed && r.ws === ws && disconnect(t("发送过程中连接中断", "The connection was interrupted while sending")));
+      Object.assign(ws, {
+        onopen: () => {
+          if (lc.closed || r.ws !== ws) return;
+          if (lc.connectedOnce) {
+            lc.lastCatalogAt = Date.now();
+            void providerCatalog.refresh();
+          }
+          Object.assign(lc, { connectedOnce: true, lastReceivedAt: Date.now() });
+          clearTimeout(lc.opening);
+          ops.patch({ connected: true, globalError: null, snapshotError: null });
+        },
+        onmessage: (ev: MessageEvent) => {
+          if (lc.closed || r.ws !== ws) return;
+          lc.lastReceivedAt = Date.now();
+          try { dispatchHubWsMessage(JSON.parse(String(ev.data)) as IncomingHubMsg, ctx); }
+          catch (e) { ops.patch({ globalError: errMsg(e, "中枢消息无效", "Invalid Hub message") }); }
+        },
+        onclose: () => void (!lc.closed && r.ws === ws && disconnect(t("发送过程中连接中断", "The connection was interrupted while sending"))),
+      });
     };
     void connect();
     listen(window, "online", () => {
@@ -489,18 +482,21 @@ export function useKuloHubConnection() {
         .catch(() => void (!lc.closed && r.ws === ws && disconnect(t("中枢连接无响应，正在重新连接", "The Hub connection is unresponsive. Reconnecting"))));
     });
     every(60_000, () => void ensureMediaSession().catch((e: unknown) => void (!lc.closed && ops.patch({ globalError: errMsg(e, "媒体连接已过期", "The media connection has expired") }))));
-    return () => {
-      lc.closed = true;
-      ops.cancelLive();
-      [lc.retry, lc.opening, settingsFallback].forEach((tm) => clearTimeout(tm));
-      r.recovery = undefined;
-      cleanups.forEach((fn) => fn());
-      disposeOutbox(r);
-      rejectAllPending(t("组件已卸载", "The component was unmounted"));
-      const ws = r.ws;
-      Object.assign(r, { ws: null, ready: null });
-      closeSocket(ws);
-    };
+    const offAll = [
+      () => (lc.closed = true),
+      ops.cancelLive,
+      () => [lc.retry, lc.opening, settingsFallback].forEach(clearTimeout),
+      () => (r.recovery = undefined),
+      ...cleanups,
+      () => disposeOutbox(r),
+      () => rejectAllPending(t("组件已卸载", "The component was unmounted")),
+      () => {
+        const ws = r.ws;
+        Object.assign(r, { ws: null, ready: null });
+        closeSocket(ws);
+      },
+    ];
+    return () => offAll.forEach((fn) => fn());
   }, [actions, r]);
 
   const hasHist = state.historyPage.topicId === state.activeTopicId && state.historyPage.messages.length > 0;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Button, Disclosure, Spinner, Switch } from "@heroui/react";
+import { Button, Disclosure, Spinner } from "@heroui/react";
 import {
   redactSecrets, type HindsightAccessMode, type HindsightProbeResult, type KuloSettingsView,
   type MemoryConnectionUpdateRequest, type MemoryServiceSnapshot as Snap, type ProviderCatalogItem,
@@ -8,7 +8,7 @@ import { ConfirmDialog } from "../../components/confirm-dialog";
 import { FormField, SecretField, StatusAlert, SwitchRow } from "../../components/ui-primitives";
 import { KuloApiError, kuloRest } from "../../kulo-api";
 import { translate as t, useI18n } from "../../kulo-i18n";
-import { formatRedactedError, generateClientId, useDirtyEffect, useKeyedAction, usePolling } from "../../lib/async-hooks";
+import { formatRedactedError, generateClientId, useAbortSlot, useDirtyEffect, useKeyedAction, usePolling } from "../../lib/async-hooks";
 import { BuiltinMemorySection } from "./builtin-memory-section";
 import { safeSetupInputError } from "./capability-setup-inputs";
 import { MemoryModelFields } from "./memory-model-fields";
@@ -20,7 +20,7 @@ import {
 } from "./memory-service-models";
 import { SettingsList, SettingsSaveBar, SettingsSection } from "./settings-layout";
 import { useSettingsPending } from "./settings-save-activity";
-import { actionBtn, checkItem, focusLater, onSubmitForm, statusChip } from "./settings-shared-utils";
+import { actionBtn, checkItem, focusLater, onSubmitForm, srSwitch, statusChip } from "./settings-shared-utils";
 
 type MemoryBlock = KuloSettingsView["blocks"]["memory"];
 type MemAction = "probe" | "save" | "reload" | "enabled" | "knowledge";
@@ -154,9 +154,7 @@ export function MemoryConnectionForm(p: MemoryConnectionFormProps) {
           action={
             <div className="flex items-center gap-2">
               {pending === "enabled" && <Spinner size="sm" aria-label={t("保存启用状态", "Saving enabled state")} />}
-              <Switch aria-label={t("启用长期记忆", "Enable long-term memory")} isSelected={enabled} isDisabled={disabled} onChange={track(p.onEnabledChange)}>
-                <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-              </Switch>
+              {srSwitch({ label: t("启用长期记忆", "Enable long-term memory"), isSelected: enabled, isDisabled: disabled, onChange: track(p.onEnabledChange) })}
             </div>
           }
         >
@@ -309,6 +307,7 @@ export function MemoryServicePanel({ settings, connected = true, onSettingsUpdat
     uninstallId: null as string | null, lastOk: undefined as string | undefined, lastRev: settings.blocks.memory.revision,
   });
   Object.assign(ref.current, { settings, providers: svc.providers, onUpdated: onSettingsUpdated, uninstallId: uninstall.jobId });
+  const loadSlot = useAbortSlot();
   const patchSvc = useCallback((p: Partial<typeof svc>) => setSvc((s) => ({ ...s, ...p })), []);
   const patchConn = useCallback((p: Partial<typeof conn>) => setConn((c) => ({ ...c, ...p })), []);
   const patchLocal = useCallback((p: Partial<typeof local>) => setLocal((l) => ({ ...l, ...p })), []);
@@ -363,16 +362,16 @@ export function MemoryServicePanel({ settings, connected = true, onSettingsUpdat
 
   useEffect(() => {
     if (!connected) return;
-    let alive = true;
+    const { ctrl } = loadSlot.start();
     patchSvc({ loading: true });
     void Promise.all([kuloRest.getMemoryService(clientId), fetchMemoryProviders()]).then(([next, cat]) => {
-      if (!alive) return;
+      if (ctrl.signal.aborted) return;
       if (cat) ref.current.providers = cat;
       applySnap(next, cat);
-    }, (c) => { if (alive) patchConn({ loadError: fmtErr(c, "读取服务失败", "Failed to load service") }); })
-      .finally(() => { if (alive) patchSvc({ loading: false }); });
-    return () => { alive = false; };
-  }, [connected, settings.blocks.memory.revision, settings.blocks.model.revision, tick, clientId, applySnap, patchSvc, patchConn]);
+    }, (c) => { if (!ctrl.signal.aborted) patchConn({ loadError: fmtErr(c, "读取服务失败", "Failed to load service") }); })
+      .finally(() => { if (!ctrl.signal.aborted) patchSvc({ loading: false }); });
+    return () => loadSlot.abort();
+  }, [connected, settings.blocks.memory.revision, settings.blocks.model.revision, tick, clientId, applySnap, loadSlot, patchSvc, patchConn]);
 
   const activeUn = uninstall.jobId ? svc.snap?.jobs.find((j) => j.id === uninstall.jobId && j.status === "running") : undefined;
   const hasWork = Boolean(activeUn) || (svc.snap?.jobs.some((j) => j.clientId === clientId && j.status === "running") ?? false);

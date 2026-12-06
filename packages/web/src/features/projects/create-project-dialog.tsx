@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Button, Input, Label, ListBox, Radio, RadioGroup, Select, Spinner, TextField } from "@heroui/react";
+import { Button, Label, ListBox, Radio, RadioGroup, Select, Spinner } from "@heroui/react";
 import type * as P from "@kulo/protocol";
 import { DeviceName, DevicePresence, formatDeviceLabel, orderDevices } from "../../components/device-identity";
-import { AppModal } from "../../components/ui-primitives";
+import { AppModal, FormField } from "../../components/ui-primitives";
 import { kuloRest } from "../../kulo-api";
 import { useI18n } from "../../kulo-i18n";
 import { formatRedactedError } from "../../lib/async-hooks";
@@ -217,26 +217,23 @@ export function CreateProjectDialog(p: Pick<UseCreateProjectDialogOptions, "devi
           ))}
         </ListBox></Select.Popover>
       </Select>
-      <TextField className="kulo-form-field" variant="secondary" fullWidth value={s.name} onChange={s.setNameValue} isDisabled={locked} isRequired>
-        <Label>{nmLbl}</Label><Input autoFocus maxLength={120} autoComplete="off" />
-      </TextField>
+      <FormField label={nmLbl} value={s.name} onChange={s.setNameValue} isDisabled={locked} isRequired autoFocus maxLength={120} autoComplete="off" />
       <RadioGroup aria-label={t("项目目录方式", "Project directory mode")} orientation="horizontal" value={s.mode} onChange={s.setModeValue} isDisabled={locked}>
         {([["existing", t("已有目录", "Existing directory")], ["new", t("新建目录", "New directory")]] as const).map(([v, l]) => (
           <Radio key={v} value={v}><Radio.Content><Radio.Control><Radio.Indicator /></Radio.Control>{l}</Radio.Content></Radio>
         ))}
       </RadioGroup>
       <div className="kulo-field-action-row">
-        <TextField variant="secondary" fullWidth className="kulo-form-field min-w-0 flex-1" value={s.directory} onChange={s.setDirectoryValue} isDisabled={locked} isRequired>
-          <Label>{s.mode === "new" ? t("父目录", "Parent directory") : t("项目目录", "Project directory")}</Label>
-          <Input className="kulo-field-action-input min-w-0 font-mono text-sm" autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} onKeyDown={onDirKey} />
-        </TextField>
+        <FormField
+          label={s.mode === "new" ? t("父目录", "Parent directory") : t("项目目录", "Project directory")}
+          flex actionInput code value={s.directory} onChange={s.setDirectoryValue} isDisabled={locked} isRequired
+          autoComplete="off" spellCheck={false} onKeyDown={onDirKey}
+        />
         <Button ref={browseRef} variant="secondary" className="kulo-field-action-button shrink-0" isPending={s.browsing}
           isDisabled={!dev?.online || s.creating} onPress={goBrowse}>{t("浏览", "Browse")}</Button>
       </div>
       {s.mode === "new" && (
-        <TextField className="kulo-form-field" variant="secondary" fullWidth value={s.folderName} onChange={s.setFolderNameValue} isDisabled={locked}>
-          <Label>{t("目录名称", "Directory name")}</Label><Input placeholder={s.name || nmLbl} autoComplete="off" />
-        </TextField>
+        <FormField label={t("目录名称", "Directory name")} value={s.folderName} onChange={s.setFolderNameValue} isDisabled={locked} placeholder={s.name || nmLbl} autoComplete="off" />
       )}
       {!s.canPickNativeDirectory && s.listing && <ProjectDirectoryBrowser listing={s.listing} browsing={s.browsing} creating={s.creating} onBrowse={(p) => void s.browse(p)} />}
     </AppModal>
